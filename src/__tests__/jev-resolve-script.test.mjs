@@ -19,7 +19,7 @@ import { performance } from 'node:perf_hooks';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterAll, describe, expect, it } from 'vitest';
 
-import { parseJevEnv, pointExcerptChars, readRequestFile, resolveExcerptChars, resolveJevTimeoutMs, resolveRequest, serializeQuestions, validateJevResponse } from '../../scripts/jev-resolve.mjs';
+import { boundExcerpts, parseJevEnv, pointExcerptChars, readRequestFile, resolveExcerptChars, resolveJevTimeoutMs, resolveRequest, serializeQuestions, validateJevResponse } from '../../scripts/jev-resolve.mjs';
 import { isJevShadowOptedIn, jevModeFor } from '../../scripts/lib/jev-shadow.mjs';
 import { excerptCharsFor, parseJevConfig, pointState } from '../hooks/jev/config.ts';
 import { JEV_POINT_NAMES } from '../../scripts/lib/jev-points.mjs';
@@ -378,6 +378,29 @@ describe('wire shape parity with the TS client (#4091)', () => {
       staleness: { type: 'score', criteria: { fresh: 'Fresh', aging: 'Aging', stale: 'Stale' } },
     });
     expect(wire.staleness.criteria).toEqual(['Fresh', 'Aging', 'Stale']);
+  });
+
+  it('keeps question names from data as plain keys: __proto__, constructor, toString and hasOwnProperty are entries of their own', () => {
+    const questions = JSON.parse('{"__proto__":{"type":"score","criteria":{"low":"Low","high":"High"}},"constructor":{"type":"noul","criteria":{"true":"yes"}},"toString":{"type":"noul","criteria":{"true":"on"}},"hasOwnProperty":{"type":"noul","criteria":{"false":"off"}}}');
+    const wire = serializeQuestions(questions);
+    for (const name of ['__proto__', 'constructor', 'toString', 'hasOwnProperty']) expect(Object.hasOwn(wire, name), name).toBe(true);
+    expect(wire['__proto__'].criteria).toEqual(['Low', 'High']);
+    expect(wire.constructor.criteria).toEqual({ true: 'yes' });
+    expect(wire.toString.criteria).toEqual({ true: 'on' });
+    expect(wire.hasOwnProperty.criteria).toEqual({ false: 'off' });
+    expect(Object.keys(JSON.parse(JSON.stringify(wire))).sort()).toEqual(['__proto__', 'constructor', 'hasOwnProperty', 'toString'].sort());
+    expect(Object.prototype).not.toHaveProperty('type');
+  });
+
+  it('bounds state keys from data without dropping them: __proto__ stays an own key of the output', () => {
+    const state = JSON.parse('{"__proto__":{"text":"abcdef"},"constructor":"ghijkl","toString":["mnopqr"],"hasOwnProperty":"stuvwx"}');
+    const bounded = boundExcerpts(state, 3);
+    expect(Object.keys(JSON.parse(JSON.stringify(bounded))).sort()).toEqual(['__proto__', 'constructor', 'hasOwnProperty', 'toString']);
+    expect(bounded['__proto__'].text).toBe('abc');
+    expect(bounded.constructor).toBe('ghi');
+    expect(bounded.toString).toEqual(['mno']);
+    expect(bounded.hasOwnProperty).toBe('stu');
+    expect(Object.prototype).not.toHaveProperty('text');
   });
 
   it('leaves choice and noul criteria as the named map', () => {

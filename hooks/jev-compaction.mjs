@@ -687,7 +687,8 @@ export function boundExcerpts(value, max) {
   if (typeof value === 'string') return value.length > max ? value.slice(0, max) : value;
   if (Array.isArray(value)) return value.map((item) => boundExcerpts(item, max));
   if (value !== null && typeof value === 'object') {
-    const out = {};
+    // State keys are data: no prototype, so a key such as __proto__ stays an entry of its own.
+    const out = Object.create(null);
     for (const [k, v] of Object.entries(value)) out[k] = boundExcerpts(v, max);
     return out;
   }
@@ -1847,7 +1848,9 @@ function readsFile(input, files) {
 function touchesSecretPath(tool, input, privatePaths) {
   if (!input || typeof input !== 'object') return false;
   const values = [];
-  for (const f of [...PATH_FIELDS, ...(TOOL_PATH_FIELDS[tool] || [])]) if (typeof input[f] === 'string') values.push(input[f]);
+  // The tool name is data: a name such as constructor or __proto__ is no field list, so only an own key counts.
+  const toolFields = Object.hasOwn(TOOL_PATH_FIELDS, tool) ? TOOL_PATH_FIELDS[tool] : [];
+  for (const f of [...PATH_FIELDS, ...toolFields]) if (typeof input[f] === 'string') values.push(input[f]);
   if (Array.isArray(input.paths)) for (const p of input.paths) if (typeof p === 'string') values.push(p);
   if (typeof input.url === 'string' && /^file:/i.test(input.url)) values.push(input.url);
   if (values.some((v) => namesSecretPath(v, privatePaths))) return true;
@@ -6328,7 +6331,8 @@ export function seriesRuns(text, protect = false, archive = false) {
     if (cur && !text.slice(cur.end, sp.start).trim()) { cur.end = sp.end; cur.spans.push(sp); } else { cur = { start: sp.start, end: sp.end, spans: [sp] }; runs.push(cur); }
   }
   return runs.filter((r) => r.spans.length >= SERIES_MIN).map((r) => {
-    const stats = { traces: 0, calls: 0, replies: 0, others: 0, tools: {}, errors: 0, file: false };
+    // Tool names are read from the text of the trace: the count map has no prototype (a tool named constructor is a tool of its own)
+    const stats = { traces: 0, calls: 0, replies: 0, others: 0, tools: Object.create(null), errors: 0, file: false };
     for (const sp of r.spans) {
       const line = text.slice(sp.start, sp.end);
       const note = SERIES_NOTE_RE.exec(line);
@@ -6378,7 +6382,7 @@ const STAT_NAME_HIDDEN = 'masked_tool';
 const MCP_NAME = /^mcp__(.*?)__(.*)$/s;
 function statTools(tools) {
   const plain = (text) => [text, `[compacted] ${text}(`].every((s) => maskSecrets(s) === s && cleanForJevLong(s) === s);
-  const out = {};
+  const out = Object.create(null);
   for (const [name, count] of Object.entries(tools)) {
     const key = name.length <= STAT_NAME_MAX && (MCP_NAME.exec(name)?.slice(1) ?? [name]).every(plain) ? name : STAT_NAME_HIDDEN;
     out[key] = (out[key] || 0) + count;

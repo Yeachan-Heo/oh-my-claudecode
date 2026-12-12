@@ -46,6 +46,56 @@ const codexHooksReview = [
   'Press enter to confirm or esc to go back',
 ].join('\n');
 
+const codexResumePickerDefault = [
+  'Working directory · resume',
+  'Session = latest cwd recorded in the resumed session',
+  'Current = your current working directory',
+  '› 1. Use session directory (/private/tmp/other-folder)',
+  '  2. Use current directory (/private/tmp/team-folder)',
+  '  3. Always use session directory',
+  '  4. Always use current directory',
+  'enter continue · esc use session · ⌃c quit',
+].join('\n');
+
+const codexResumePickerSecondChoice = [
+  'Working directory · resume',
+  '  1. Use session directory (/private/tmp/other-folder)',
+  '› 2. Use current directory (/private/tmp/team-folder)',
+  '  3. Always use session directory',
+  '  4. Always use current directory',
+  'enter continue · esc use session · ⌃c quit',
+].join('\n');
+
+// Resume picker with no prompt-marker line (marker removed as if it were a highlight
+// instead of text, like when › renders as visual focus). The picker is still active
+// since there's no idle prompt confirming it was dismissed.
+const codexResumePickerNoPrompt = [
+  'Working directory · resume',
+  'Session = latest cwd recorded in the resumed session',
+  'Current = your current working directory',
+  '1. Use session directory (/private/tmp/other-folder)',
+  '2. Use current directory (/private/tmp/team-folder)',
+  '3. Always use session directory',
+  '4. Always use current directory',
+  'enter continue · esc use session · ⌃c quit',
+].join('\n');
+
+// Resume picker with an earlier prompt line above it. The picker is still active
+// because the last prompt comes before the picker header, so it doesn't confirm
+// the picker was dismissed.
+const codexResumePickerWithEarlierPrompt = [
+  '› earlier command',
+  '',
+  'Working directory · resume',
+  'Session = latest cwd recorded in the resumed session',
+  'Current = your current working directory',
+  '› 1. Use session directory (/private/tmp/other-folder)',
+  '  2. Use current directory (/private/tmp/team-folder)',
+  '  3. Always use session directory',
+  '  4. Always use current directory',
+  'enter continue · esc use session · ⌃c quit',
+].join('\n');
+
 const idlePrompt = ['Some earlier output', '› ready'].join('\n');
 
 const cursorBannerWithDirectoryChoices = [
@@ -130,6 +180,12 @@ const rows: readonly Row[] = [
   ['directory trust, codex', directoryTrust, 'codex', 'directory'],
   ['codex hooks review, provider-agnostic', codexHooksReview, undefined, 'codex_hooks'],
   ['codex hooks review, codex', codexHooksReview, 'codex', 'codex_hooks'],
+  ['codex resume picker with default choice, provider-agnostic', codexResumePickerDefault, undefined, 'codex_resume_picker'],
+  ['codex resume picker with default choice, codex', codexResumePickerDefault, 'codex', 'codex_resume_picker'],
+  ['codex resume picker with default choice is not claimed for claude', codexResumePickerDefault, 'claude', null],
+  ['codex resume picker with second choice selected, codex', codexResumePickerSecondChoice, 'codex', 'codex_resume_picker'],
+  ['codex resume picker with no prompt-marker line (highlight instead), codex', codexResumePickerNoPrompt, 'codex', 'codex_resume_picker'],
+  ['codex resume picker with earlier prompt above header, codex', codexResumePickerWithEarlierPrompt, 'codex', 'codex_resume_picker'],
   ['idle prompt, provider-agnostic', idlePrompt, undefined, null],
   ['idle prompt, claude', idlePrompt, 'claude', null],
   ['empty capture', '', undefined, null],

@@ -1739,6 +1739,41 @@ const guide = () => {
   console.log(found.trimEnd());
 };
 
+// == contained-fs native module ==
+// The native module that graph and team commands need (src/graph/runtime/native-contained-fs.ts looks in the same place: native/ of the package
+// this script belongs to). npm builds it in postinstall; a plugin install does not run that, so it can be missing (#5325).
+const containedFs = () => {
+  let directory = path.dirname(fileURLToPath(import.meta.url));
+  for (;;) {
+    const manifest = path.join(directory, 'package.json');
+    if (fs.existsSync(manifest)) {
+      try {
+        const metadata = JSON.parse(fs.readFileSync(manifest, 'utf8'));
+        if (metadata.name === 'oh-my-claude-sisyphus') {
+          const binary = path.join(directory, 'native', `contained-fs-${process.platform}-${process.arch}.node`);
+          if (fs.existsSync(binary)) {
+            console.log(`contained-fs: present at ${binary}`);
+          } else {
+            console.log(`contained-fs: missing at ${binary}`);
+            // build-contained-fs.mjs builds only on darwin unless --force is given; without it the command exits 0 and builds nothing.
+            const force = process.platform === 'darwin' ? '' : ' --force';
+            console.log(`To build it, run: node "${path.join(directory, 'scripts', 'build-contained-fs.mjs')}"${force}`);
+          }
+          return;
+        }
+      } catch {
+        // If we can't parse package.json, continue walking up
+      }
+    }
+    const parent = path.dirname(directory);
+    if (parent === directory) {
+      console.log('contained-fs: unable to locate the OMC package');
+      return;
+    }
+    directory = parent;
+  }
+};
+
 // == dispatch ==
 const COMMANDS = {
   step1,
@@ -1748,6 +1783,7 @@ const COMMANDS = {
   'cache-versions': cacheVersions,
   'cache-outdated': () => cacheRepair('outdated'),
   'cache-stale': () => cacheRepair('stale'),
+  'contained-fs': containedFs,
   guide,
 };
 const name = process.argv[2];

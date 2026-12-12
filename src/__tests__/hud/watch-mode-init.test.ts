@@ -259,6 +259,17 @@ describe('HUD watch mode initialization', () => {
     expect(readJevStateForHud).not.toHaveBeenCalled();
   });
 
+  it('passes the status-line session_id to render (#5293)', async () => {
+    const hud = await importHudModule({ stdin: { ...makeStdin(), session_id: 'abcd1234-5678' } as ReturnType<typeof makeStdin> });
+
+    await hud.main(true, false);
+
+    expect(render).toHaveBeenCalledWith(
+      expect.objectContaining({ sessionId: 'abcd1234-5678' }),
+      expect.anything(),
+    );
+  });
+
   it('skips HUD initialization during watch polls after the first render', async () => {
     const hud = await importHudModule();
     initializeHUDState.mockClear();

@@ -190,7 +190,9 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard settings tool', { timeout: 90000 
     symlinkSync(PYBIN, link);
     const r = spawnSync(link, ['-I', SETTINGS_TOOL, 'add', '--settings', f.settings, '--pause-file', f.pause, '--hook', HOOK], { encoding: 'utf8', env: ENV, timeout: 60000 });
     expect(r.status, r.stderr).toBe(0);
-    expect(readJson(f.settings).hooks.PreToolUse.at(-1).hooks[0].command).toBe(entryCommand(f, link).replace(` --log ${quote(f.hookLog)}`, ''));
+    // the interpreter that the link runs as: Python reports the link on Linux and the file it points to on macOS
+    const running = spawnSync(link, ['-I', '-c', 'import sys; print(sys.executable)'], { encoding: 'utf8', env: ENV, timeout: 60000 }).stdout.trim();
+    expect(readJson(f.settings).hooks.PreToolUse.at(-1).hooks[0].command).toBe(entryCommand(f, running).replace(` --log ${quote(f.hookLog)}`, ''));
   });
 
   it('a foreign hook that shares a group with ours survives add and remove', () => {

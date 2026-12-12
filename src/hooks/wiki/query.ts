@@ -99,6 +99,7 @@ export function queryWiki(
       const tagOverlap = filterTags.filter(t =>
         page.frontmatter.tags.some(pt => pt.toLowerCase() === t.toLowerCase())
       );
+      if (tagOverlap.length === 0) continue;
       score += tagOverlap.length * 3;
     }
 

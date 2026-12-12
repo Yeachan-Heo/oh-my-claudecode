@@ -254,6 +254,7 @@ jobs:
         run: >-
           npx vitest run
           src/hooks/__tests__/precompact-restore.test.ts
+          src/hooks/__tests__/precompact-session-modes.test.ts
           src/__tests__/session-start-precompact-restore.test.ts
 
       - name: Run Unix state-lock tests
@@ -410,12 +411,10 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      - name: Build
-        run: npm run build
-
       - name: npm pack test
         run: |
           echo "📦 Creating tarball..."
+          # Let the package's prepack hook build it once.
           npm pack
 
           TARBALL=$(ls -t oh-my-claude-sisyphus-*.tgz | head -1)

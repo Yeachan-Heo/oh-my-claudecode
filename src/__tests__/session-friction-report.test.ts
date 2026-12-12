@@ -100,7 +100,7 @@ describe('session friction report', () => {
   });
 
   it('keeps project-local OMC replay artifacts when entries have no cwd', async () => {
-    const report = await generateSessionFrictionReport({ workingDirectory: repoRoot, project: 'oh-my-claudecode' });
+    const report = await generateSessionFrictionReport({ workingDirectory: repoRoot, project: repoRoot });
 
     const session = report.sessions.find((candidate) => candidate.sessionId === 'session-current');
     expect(session?.sources).toContain('omc-session-replay');
@@ -294,31 +294,49 @@ describe('session friction report', () => {
     expect(zeroWindow?.signals.some((signal) => signal.code === 'context-critical')).toBe(true);
   });
 
-  it('a subagent record does not set the context of its parent session: subagents/*.jsonl and isSidechain records are skipped (#5279)', async () => {
-    const currentProjectDir = join(claudeDir, 'projects', encodeProjectPath(repoRoot));
-    const row = (sid: string, minute: number, inputTokens: number, extra: Record<string, unknown> = {}) => ({
-      sessionId: sid, cwd: repoRoot, type: 'assistant', timestamp: `2026-03-09T10:0${minute}:00.000Z`,
-      message: { role: 'assistant', content: 'response', usage: { input_tokens: inputTokens } }, ...extra,
-    });
-    // The targets are read newest file first, so the subagent files are made older than the parent's: read last, they would
-    // overwrite the parent's estimate.
-    const old = new Date('2026-01-01T00:00:00.000Z');
-    writeJsonl(join(currentProjectDir, 'session-with-subagent.jsonl'), [row('session-with-subagent', 0, 20000)]);
-    const subagentFile = join(currentProjectDir, 'session-with-subagent', 'subagents', 'agent-a1.jsonl');
-    writeJsonl(subagentFile, [row('session-with-subagent', 1, 190000)]);
-    utimesSync(subagentFile, old, old);
-    writeJsonl(join(currentProjectDir, 'session-sidechain.jsonl'), [row('session-sidechain', 0, 20000)]);
-    const sidechainFile = join(currentProjectDir, 'session-sidechain-agent.jsonl');
-    writeJsonl(sidechainFile, [row('session-sidechain', 1, 190000, { isSidechain: true })]);
-    utimesSync(sidechainFile, old, old);
+  describe.each([
+    { format: 'top-level tokens', fields: { input_tokens: 190_000 } },
+    { format: 'top-level tokens with a window', fields: { input_tokens: 190_000, context_window: 200_000 } },
+    { format: 'message.usage', usage: { input_tokens: 190_000 } },
+  ])('$format (#5279)', ({ fields, usage }) => {
+    const sessionId = 'session-sidechain';
+    const row = { sessionId, cwd: repoRoot, type: 'assistant' };
+    const parent = { ...row, input_tokens: 20_000, context_window: 200_000 };
+    const highUsage = {
+      ...row, ...fields,
+      message: { role: 'assistant', content: [{ type: 'tool_result', is_error: true }], usage },
+    };
 
-    const report = await generateSessionFrictionReport({ workingDirectory: repoRoot });
-    for (const sid of ['session-with-subagent', 'session-sidechain']) {
-      const session = report.sessions.find((s) => s.sessionId === sid);
-      expect(session?.inputTokens, sid).toBe(20000);
-      expect(session?.estimatedContextPercent, sid).toBe(10);
-      expect(session?.signals.some((signal) => signal.code === 'context-critical'), sid).toBe(false);
-    }
+    it.each(['isSidechain', 'subagents'])('counts %s records without changing the parent context', async (source) => {
+      const projectDir = join(claudeDir, 'projects', encodeProjectPath(repoRoot));
+      const parentFile = join(projectDir, `${sessionId}.jsonl`);
+      if (source === 'isSidechain') {
+        writeJsonl(parentFile, [parent, { ...highUsage, isSidechain: true }]);
+      } else {
+        writeJsonl(parentFile, [parent]);
+        const subagentFile = join(projectDir, sessionId, 'subagents', 'a.jsonl');
+        writeJsonl(subagentFile, [highUsage]);
+        // Targets are read newest first. Read the subagent last so an overwrite is observable.
+        utimesSync(subagentFile, 1, 1);
+      }
+
+      const [session] = (await generateSessionFrictionReport({ workingDirectory: repoRoot, sessionId })).sessions;
+      expect(session).toMatchObject({
+        inputTokens: 20_000, contextWindowTokens: 200_000, estimatedContextPercent: 10,
+        transcriptLines: 2, assistantTurns: 2, toolResults: 1, errorResults: 1,
+      });
+      const codes = session.signals.map((signal) => signal.code);
+      expect(codes).toContain('tool-error-rate');
+      expect(codes).not.toContain('context-critical');
+    });
+
+    it('flags the same usage in the parent session', async () => {
+      const projectDir = join(claudeDir, 'projects', encodeProjectPath(repoRoot));
+      writeJsonl(join(projectDir, `${sessionId}.jsonl`), [parent, highUsage]);
+      const [session] = (await generateSessionFrictionReport({ workingDirectory: repoRoot, sessionId })).sessions;
+      expect(session).toMatchObject({ inputTokens: 190_000, contextWindowTokens: 200_000, estimatedContextPercent: 95 });
+      expect(session.signals.map((signal) => signal.code)).toContain('context-critical');
+    });
   });
 
   it('an advisor-assisted usage is read from its last message iteration, not from the summed top-level fields (#5279)', async () => {

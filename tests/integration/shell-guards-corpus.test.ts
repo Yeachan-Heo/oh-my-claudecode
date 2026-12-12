@@ -42,7 +42,7 @@ const guardrailSource = readFileSync(join(ROOT, 'scripts', 'git-guardrails.mjs')
 
 type RecordedCase = {
   id: string;
-  source: 'cases-txt' | 'local-quotes-file' | 'review-threads' | 'repo-tests' | 'heredoc-parts' | 'destructive-git';
+  source: 'cases-txt' | 'local-quotes-file' | 'review-threads' | 'repo-tests' | 'heredoc-parts' | 'destructive-git' | 'wrappers';
   origin?: string;
   shell: 'bash' | 'powershell';
   command: string;

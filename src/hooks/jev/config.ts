@@ -311,7 +311,8 @@ export function boundExcerpts(value: unknown, max: number): unknown {
     return value.map((item) => boundExcerpts(item, max));
   }
   if (value !== null && typeof value === 'object') {
-    const out: Record<string, unknown> = {};
+    // State keys are data: no prototype, so a key such as __proto__ stays an entry of its own.
+    const out: Record<string, unknown> = Object.create(null);
     for (const [key, val] of Object.entries(value)) {
       out[key] = boundExcerpts(val, max);
     }

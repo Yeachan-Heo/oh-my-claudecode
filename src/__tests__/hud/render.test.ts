@@ -550,6 +550,21 @@ describe('token usage rendering', () => {
 
     expect(result).not.toContain('tok:');
   });
+
+  it('renders the short session ID in the session slot when sessionDisplay is id (#5293)', async () => {
+    const config = createTokenConfig(false);
+    const idConfig = { ...config, elements: { ...config.elements, sessionDisplay: 'id' as const } };
+    const plain = (text: string) => text.replace(/\x1b\[[0-9;]*m/g, '');
+
+    const shown = plain(await render({ ...createTokenContext(), sessionId: 'abcd1234-5678-90ef' }, idConfig));
+    expect(shown).toContain('session:abcd1234');
+    expect(shown).not.toContain('session:10m');
+
+    const missing = plain(await render({ ...createTokenContext(), sessionId: null }, idConfig));
+    expect(missing).not.toContain('session:');
+
+    expect(plain(await render({ ...createTokenContext(), sessionId: 'abcd1234' }, config))).toContain('session:10m');
+  });
 });
 
 
@@ -905,7 +920,7 @@ describe('HUD model display', () => {
 
     expect(output.split('\n')).toHaveLength(1);
     expect(output).toContain('[OMC#4.14.0]');
-    expect(output).toContain('Model: Sonnet 4.5');
+    expect(output).toContain('model:[Sonnet 4.5]');
   });
 
   it('renders full format from raw model id when display name is also available', async () => {
@@ -920,7 +935,7 @@ describe('HUD model display', () => {
       },
     });
 
-    expect(output).toContain('Model: claude-sonnet-4-5-20250929');
+    expect(output).toContain('model:[claude-sonnet-4-5-20250929]');
     expect(output).not.toContain('Claude Sonnet 4.5');
   });
 
@@ -933,8 +948,8 @@ describe('HUD model display', () => {
       },
     });
 
-    expect(output).toContain('模型: Sonnet 4.5');
-    expect(output).not.toContain('Model: Sonnet 4.5');
+    expect(output).toContain('模型:[Sonnet 4.5]');
+    expect(output).not.toContain('model:[Sonnet 4.5]');
   });
 
   it('omits the model segment when model metadata is unavailable', async () => {
