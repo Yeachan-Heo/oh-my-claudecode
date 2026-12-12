@@ -3,8 +3,31 @@ import { mkdtempSync, rmSync, writeFileSync, readFileSync } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
 import { execFileSync } from 'child_process';
-import { checkMergeConflicts, mergeWorkerBranch, mergeAllWorkerBranches, configureHarnessMergeAttributes, HARNESS_MERGE_PATHS } from '../merge-coordinator.js';
+import { checkMergeConflicts, mergeWorkerBranch, mergeAllWorkerBranches, configureHarnessMergeAttributes, HARNESS_MERGE_PATHS, previewDrainMerge } from '../merge-coordinator.js';
 import { createWorkerWorktree, cleanupTeamWorktrees } from '../git-worktree.js';
+
+describe('previewDrainMerge', () => {
+  const fatal = Object.assign(new Error('merge-tree failed'), { status: 128 });
+  function gitWithFailedPreview(version: string) {
+    return async (_cwd: string, command: string, ...args: string[]) => {
+      if (command === 'merge-tree') throw fatal;
+      if (command === '--version') return `git version ${version}`;
+      if (command === 'merge-base') return 'base';
+      if (command === 'diff') return `shared.txt\n${args.at(-1)}.txt`;
+      throw new Error(`unexpected ${command}`);
+    };
+  }
+
+  it('checks overlapping files when Git 2.34 treats --write-tree as an unknown revision', async () => {
+    await expect(previewDrainMerge('worker', 'leader', '.', gitWithFailedPreview('2.34.1')))
+      .resolves.toEqual({ conflicts: ['shared.txt'] });
+  });
+
+  it('propagates fatal merge-tree failures on Git with --write-tree support', async () => {
+    await expect(previewDrainMerge('worker', 'leader', '.', gitWithFailedPreview('2.38.0')))
+      .rejects.toBe(fatal);
+  });
+});
 
 describe('merge-coordinator', () => {
   let repoDir: string;

@@ -93,6 +93,9 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      - name: Check Team Git cancellation and retry on Windows
+        run: npx vitest run src/team/__tests__/drain-git.test.ts
+
       # Scoped to the cross-platform path/encoding suites on a real Windows
       # runner. The ubuntu-only `test` job exercises POSIX separators, so
       # forward-slash assumptions in project-dir encoding and worktree

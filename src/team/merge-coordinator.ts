@@ -5,13 +5,14 @@
  *
  * Provides conflict detection and branch merging for worker worktrees.
  * All merge operations use --no-ff for clear history.
- * Failed merges are always aborted to prevent leaving the repo dirty.
+ * Failed merges are aborted while the drain budget permits.
  */
 
 import { execFileSync } from 'node:child_process';
 import { appendFileSync, mkdirSync, readFileSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
 import { listTeamWorktrees } from './git-worktree.js';
+import { DrainTimeout, type DrainGit } from './drain-git.js';
 
 const BRANCH_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9/_.-]*$/;
 
@@ -118,16 +119,7 @@ export function checkMergeConflicts(
   } catch (err: unknown) {
     const error = err as { status?: number; stdout?: string };
     if (error.status === 1 && typeof error.stdout === 'string') {
-      // Exit code 1 means conflicts — parse conflicting file paths from output
-      const lines = error.stdout.split('\n');
-      const conflicts: string[] = [];
-      for (const line of lines) {
-        const match = line.match(/^CONFLICT\s.*?:\s+.*?\s+in\s+(.+)$/);
-        if (match) {
-          conflicts.push(match[1].trim());
-        }
-      }
-      return conflicts.length > 0 ? conflicts : ['(merge-tree reported conflicts)'];
+      return parseMergeConflicts(error.stdout);
     }
     // If merge-tree --write-tree is not supported, fall back to overlap heuristic
   }
@@ -147,20 +139,102 @@ export function checkMergeConflicts(
     { cwd: repoRoot, encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true }
   ).trim();
 
-  if (!baseDiff || !workerDiff) {
-    return [];
-  }
-
-  const baseFiles = new Set(baseDiff.split('\n').filter(f => f));
-  const workerFiles = workerDiff.split('\n').filter(f => f);
-
-  return workerFiles.filter(f => baseFiles.has(f));
+  return overlappingFiles(baseDiff, workerDiff);
 }
 
-interface PinnedMergeTarget {
+function parseMergeConflicts(stdout: string): string[] {
+  const conflicts: string[] = [];
+  for (const line of stdout.split('\n')) {
+    const match = line.match(/^CONFLICT\s.*?:\s+.*?\s+in\s+(.+)$/);
+    if (match) conflicts.push(match[1].trim());
+  }
+  return conflicts.length > 0 ? conflicts : ['(merge-tree reported conflicts)'];
+}
+
+function overlappingFiles(baseDiff: string, workerDiff: string): string[] {
+  const baseFiles = new Set(baseDiff.split('\n').filter(Boolean));
+  return workerDiff.split('\n').filter(f => baseFiles.has(f));
+}
+
+export async function previewDrainMerge(
+  workerSha: string,
+  leaderSha: string,
+  repoRoot: string,
+  git: DrainGit,
+): Promise<{ conflicts: string[]; tree?: string }> {
+  validateBranchName(workerSha);
+  validateBranchName(leaderSha);
+  try {
+    const output = await git(repoRoot, 'merge-tree', '--write-tree', leaderSha, workerSha);
+    // A merge driver can print diagnostics before Git writes the final tree ID.
+    const tree = output.slice(-workerSha.length);
+    return { conflicts: [], tree: /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(tree) ? tree : undefined };
+  } catch (err) {
+    const { status, stdout } = err as { status?: number; stdout?: string };
+    if (status === 1 && typeof stdout === 'string') return { conflicts: parseMergeConflicts(stdout) };
+    // Git 2.34 parses --write-tree as an unknown revision (128), not a
+    // usage error (129). Never mask fatal errors on Git that supports it.
+    if (status === 128) {
+      const version = /^git version (\d+)\.(\d+)/.exec(await git(repoRoot, '--version'));
+      if (!version || version[1] !== '2' || Number(version[2]) >= 38) throw err;
+    } else if (status !== 129) throw err;
+  }
+
+  const mergeBase = await git(repoRoot, 'merge-base', leaderSha, workerSha);
+  const baseDiff = await git(repoRoot, 'diff', '--name-only', mergeBase, leaderSha);
+  const workerDiff = await git(repoRoot, 'diff', '--name-only', mergeBase, workerSha);
+  return { conflicts: overlappingFiles(baseDiff, workerDiff) };
+}
+
+interface PinnedMergeTarget<T = boolean> {
   workerSha: string;
   leaderSha: string;
-  canMerge: () => boolean;
+  canMerge: () => T;
+}
+
+function mergeArgs(workerBranch: string, baseBranch: string, workerTip: string): string[] {
+  validateBranchName(workerBranch);
+  validateBranchName(baseBranch);
+  validateBranchName(workerTip);
+  return ['merge', '--no-ff', '-m', `Merge ${workerBranch} into ${baseBranch}`, workerTip];
+}
+
+/** Keep every command, including conflict diagnosis and abort, on the same drain deadline. */
+export async function mergeWorkerBranchDuringDrain(
+  workerBranch: string,
+  baseBranch: string,
+  repoRoot: string,
+  target: PinnedMergeTarget<Promise<boolean>>,
+  git: DrainGit,
+): Promise<MergeResult | undefined> {
+  const args = mergeArgs(workerBranch, baseBranch, target.workerSha);
+  const workerName = workerBranch.split('/').pop() || workerBranch;
+  // Drain leaves nested checkouts alone. Check staged gitlinks against HEAD,
+  // but only require ordinary tracked files to match the index on disk.
+  await git(repoRoot, 'diff-index', '--cached', '--quiet', '--ignore-submodules=none', 'HEAD', '--');
+  await git(repoRoot, 'diff-files', '--quiet', '--ignore-submodules=all', '--');
+  await git(repoRoot, 'checkout', baseBranch);
+  const head = await git(repoRoot, 'rev-parse', 'HEAD');
+  if (head !== target.leaderSha || !(await target.canMerge())) return undefined;
+
+  try {
+    await git(repoRoot, ...args);
+  } catch (err) {
+    if (err instanceof DrainTimeout) throw err;
+    // A rejected hook can also exit 1. Only an unmerged index proves a conflict.
+    const files = await git(repoRoot, 'diff', '--name-only', '--diff-filter=U', '-z');
+    try {
+      await git(repoRoot, 'merge', '--abort');
+    } catch (abortError) {
+      // Git may have failed before creating MERGE_HEAD. Keep the original error.
+      if (abortError instanceof DrainTimeout || files) throw abortError;
+    }
+    if (!files) throw err;
+    return { workerName, branch: workerBranch, success: false, conflicts: files.split('\0').filter(Boolean) };
+  }
+
+  const mergeCommit = await git(repoRoot, 'rev-parse', 'HEAD');
+  return { workerName, branch: workerBranch, success: true, conflicts: [], mergeCommit };
 }
 
 /**
@@ -183,9 +257,7 @@ export function mergeWorkerBranch(
   target?: PinnedMergeTarget,
 ): MergeResult | undefined {
   const workerTip = target?.workerSha ?? workerBranch;
-  validateBranchName(workerBranch);
-  validateBranchName(baseBranch);
-  validateBranchName(workerTip);
+  const args = mergeArgs(workerBranch, baseBranch, workerTip);
 
   const workerName = workerBranch.split('/').pop() || workerBranch;
 
@@ -218,7 +290,7 @@ export function mergeWorkerBranch(
     }
 
     // Attempt merge
-    execFileSync('git', ['merge', '--no-ff', '-m', `Merge ${workerBranch} into ${baseBranch}`, workerTip], {
+    execFileSync('git', args, {
       cwd: repoRoot, stdio: 'pipe', windowsHide: true
     });
 

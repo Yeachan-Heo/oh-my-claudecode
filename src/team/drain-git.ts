@@ -1,0 +1,472 @@
+import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import {
+  copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync,
+  renameSync, rmSync, statSync, unlinkSync, writeFileSync,
+} from 'node:fs';
+import { hostname } from 'node:os';
+import { basename, dirname, join, resolve, sep } from 'node:path';
+import { shellQuote } from './tmux-session.js';
+import { startWindowsDrainGit } from './windows-drain-git.js';
+import { killProcessTree } from '../platform/process-utils.js';
+
+export class DrainTimeout extends Error {}
+export type DrainGit = (cwd: string, ...args: string[]) => Promise<string>;
+
+function recoverDrainIndex(scratch: string, dir: string): void {
+  // An interrupted drain from a private Git directory may still have its
+  // split-index backing files there. New drains use the worktree's own files.
+  for (const entry of readdirSync(scratch, { withFileTypes: true })) {
+    if (!entry.isFile() || !/^sharedindex\.(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(entry.name)) continue;
+    const target = join(dir, entry.name);
+    if (!existsSync(target)) linkSync(join(scratch, entry.name), target);
+  }
+  renameSync(join(scratch, 'index'), join(dir, 'index'));
+}
+
+// During 'prepared' Git holds the listed refs and also locks HEAD when
+// updating its checked-out branch. Pin those files before the hook can block.
+function installDrainHooks(hooks: string, scratch: string, ref: string, lock: string): string | undefined {
+  const executable = (file: string) => {
+    const stat = statSync(file, { throwIfNoEntry: false });
+    return stat?.isFile() && (process.platform === 'win32' || (stat.mode & 0o111) !== 0);
+  };
+  if (!executable(join(hooks, 'reference-transaction'))) return;
+  const proxy = mkdtempSync(join(scratch, 'hooks-'));
+  const pathArg = (path: string) => shellQuote(path.split(sep).join('/'));
+  // A shell alias can redirect its Git child to another repository. Let
+  // each Git process match its own gitdir before selecting the proxy.
+  const gitdir = dirname(scratch).split(sep).join('/').replace(/[\\*?[]/g, '\\$&');
+  const scope = join(scratch, 'scope.config');
+  writeFileSync(scope, `[includeIf ${JSON.stringify(`gitdir:${gitdir}`)}]\npath = hooks.config\n`);
+  writeFileSync(join(scratch, 'hooks.config'), `[core]\nhooksPath = ${JSON.stringify(proxy.split(sep).join('/'))}\n`);
+  const marker = basename(scratch);
+  // Hook configuration queries must see the real hooks directory. Reapply
+  // tracking only to nested writers in this worktree, not to other repos
+  // or to a newly selected hook directory. Remove the shim before exec.
+  const bin = mkdtempSync(join(scratch, 'bin-'));
+  writeFileSync(join(bin, 'git'), `#!/bin/sh
+PATH="$OMC_DRAIN_GIT_PATH"
+unset OMC_DRAIN_GIT_PATH
+# Rotate global options behind the command, preserving argument boundaries.
+# Probe with exactly those options so -C and config overrides apply too.
+same_hooks() {
+  shift "$remaining"
+  [ "$(git "$@" rev-parse --absolute-git-dir)" -ef ${pathArg(dirname(scratch))} ] &&
+  [ "$(git "$@" rev-parse --path-format=absolute --git-path hooks/)" -ef ${pathArg(hooks)} ]
+}
+needs_tracking() {
+  command_name=$1
+  shift "$remaining"
+  # Follow simple command aliases without evaluating their arguments. Leave
+  # shell aliases, option-bearing expansions and cycles to Git with tracking.
+  depth=0
+  while [ "$depth" -lt 16 ]; do
+    case "$command_name" in
+      config|rev-parse|show|log|diff|ls-files|for-each-ref|show-ref|status) return 1 ;;
+      update-ref|symbolic-ref|reset|checkout|switch|merge|commit|branch|rebase|cherry-pick|revert|pull|fetch|tag|notes|stash|am) return 0 ;;
+    esac
+    expansion=$(git "$@" config --get "alias.$command_name") || break
+    command_name=\${expansion%%[[:space:]]*}
+    case "$command_name" in
+      ''|-*|*[!a-zA-Z0-9_-]*) return 0 ;;
+    esac
+    depth=$((depth+1))
+  done
+  [ "$depth" -gt 0 ]
+}
+track_writer() {
+  remaining=$#
+  while [ "$remaining" -gt 0 ]; do
+    case "$1" in
+      -C|-c|--git-dir|--work-tree|--namespace|--config-env|--super-prefix)
+        [ "$remaining" -ge 2 ] || return
+        set -- "$@" "$1" "$2"; shift 2
+        remaining=$((remaining-2))
+        ;;
+      -*) set -- "$@" "$1"; shift; remaining=$((remaining-1)) ;;
+      *)
+        needs_tracking "$@" || return
+        same_hooks "$@" || return
+        set -- "$@" -c omc.${marker}-begin=true -c include.path=${pathArg(scope)} -c omc.${marker}-end=true
+        while [ "$remaining" -gt 0 ]; do
+          set -- "$@" "$1"; shift; remaining=$((remaining-1))
+        done
+        export OMC_DRAIN_NESTED=1
+        exec git "$@" ;;
+    esac
+  done
+}
+track_writer "$@"
+exec git "$@"
+`, { mode: 0o700 });
+  const capture = `if [ "$1" = prepared ] && [ "$GIT_DIR" -ef ${pathArg(dirname(scratch))} ]; then
+  scratch=${pathArg(scratch)}
+  pin() {
+    if [ -f "$1" ] && ! [ "$1" -ef "$scratch/$2" ]; then
+      ln -f "$1" "$scratch/$2" || exit 1
+    fi
+  }
+  input="$scratch/transaction-$$"
+  cat > "$input" || exit 1
+  while read -r old new name; do
+    case "$name" in
+      ${shellQuote(ref)}) pin ${pathArg(lock)} leader-pin; pin "$GIT_DIR/HEAD.lock" HEAD-pin ;;
+      HEAD|ORIG_HEAD|AUTO_MERGE) pin "$GIT_DIR/$name.lock" "$name-pin" ;;
+      refs/*)
+        path=$(git rev-parse --git-path "$name.lock") || exit 1
+        mkdir -p "$scratch/\${name%/*}" || exit 1
+        # Git forbids .lock on every ref component, so pins cannot be directories.
+        pin "$path" "$name.lock" ;;
+    esac
+    # A packed deletion prepares both files before invoking the hook (which
+    # may run twice). Never claim a concurrent packer's files on loose writes.
+    case "$name:$new" in
+      refs/*:*[!0]*) ;;
+      refs/*:0*)
+        packed=$(git rev-parse --git-path packed-refs) || exit 1
+        if [ -f "$packed.lock" ] && [ -f "$packed.new" ] &&
+           awk -v ref="$name" '$2 == ref { found = 1 } END { exit !found }' "$packed" &&
+           awk -v ref="$name" '$2 == ref { found = 1 } END { exit found }' "$packed.new"; then
+          pin "$packed.lock" packed-refs.lock
+          pin "$packed.new" packed-refs.new
+        fi ;;
+    esac
+  done < "$input"
+  exec < "$input"
+fi
+`;
+  for (const name of readdirSync(hooks)) {
+    if (!/^[a-z-]+$/.test(name)) continue;
+    const original = join(hooks, name);
+    if (!executable(original)) continue;
+    const preamble = name === 'reference-transaction' ? capture : '';
+    // Git exports its -c overrides to hooks. Nested Git calls in the user's
+    // hook must see the caller's configuration, including the real hooks path.
+    writeFileSync(join(proxy, name), `#!/bin/sh
+${preamble}if [ "$OMC_DRAIN_NESTED" = 1 ]; then
+  # Keep Git's quoting on both sides, including -c added by alias expansion.
+  before=\${GIT_CONFIG_PARAMETERS%\\'omc.${marker}-begin\\'*}
+  after=\${GIT_CONFIG_PARAMETERS#*\\'omc.${marker}-end\\'=\\'true\\'}
+  export GIT_CONFIG_PARAMETERS="$before$after"
+else
+  export GIT_CONFIG_PARAMETERS="$OMC_DRAIN_PARENT_CONFIG"
+fi
+unset OMC_DRAIN_PARENT_CONFIG OMC_DRAIN_NESTED
+export OMC_DRAIN_GIT_PATH="$PATH"
+export PATH="$(cd ${pathArg(bin)} && pwd):$PATH"
+exec ${pathArg(original)} "$@"
+`, { mode: 0o700 });
+  }
+  return proxy;
+}
+
+function sameFile(a: string, b: string): boolean {
+  const left = lstatSync(a, { bigint: true, throwIfNoEntry: false });
+  const right = lstatSync(b, { bigint: true, throwIfNoEntry: false });
+  return !!left?.isFile() && !!right?.isFile() && left.ino !== 0n && left.ino === right.ino && left.dev === right.dev;
+}
+
+function releaseRefPins(scratch: string, prefix = 'refs'): void {
+  const directory = join(scratch, prefix);
+  if (!lstatSync(directory, { throwIfNoEntry: false })?.isDirectory()) return;
+  for (const entry of readdirSync(directory, { withFileTypes: true })) {
+    const name = `${prefix}/${entry.name}`;
+    if (entry.isDirectory()) releaseRefPins(scratch, name);
+    if (!entry.isFile() || !name.endsWith('.lock')) continue;
+    const dir = dirname(scratch);
+    const root = /^refs\/(bisect|worktree|rewritten)\//.test(name) ? dir : commonDir(dir);
+    const lock = checkoutFile(root, name);
+    if (lock && sameFile(join(scratch, name), lock)) unlinkSync(lock);
+  }
+}
+
+function exited(pid: number, group = false): boolean {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(group ? -pid : pid, 0);
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === 'ESRCH';
+  }
+  // Linux still answers signal 0 for unreaped children. A zombie Git leader
+  // alone does not prove that its hooks and filters have stopped.
+  if (process.platform !== 'linux') return false;
+  let found = false;
+  for (const id of group ? readdirSync('/proc') : [String(pid)]) {
+    if (!/^\d+$/.test(id)) continue;
+    let stat: string;
+    try {
+      stat = readFileSync(`/proc/${id}/stat`, 'utf8');
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') continue;
+      return false;
+    }
+    const [state, , pgid] = stat.slice(stat.lastIndexOf(')') + 2).split(' ', 3);
+    if (group && Number(pgid) !== pid) continue;
+    if (state !== 'Z') return false;
+    found = true;
+  }
+  return found;
+}
+
+// The exclusive link to our owner record reserves Git's index.lock name.
+function releaseReservation(scratch: string, leaderLock?: string): void {
+  const owner = join(scratch, 'owner');
+  const lock = join(dirname(scratch), 'index.lock');
+  if (sameFile(owner, lock)) {
+    if (leaderLock) {
+      releaseRefPins(scratch);
+      for (const name of ['packed-refs.new', 'packed-refs.lock']) {
+        const path = join(commonDir(dirname(scratch)), name);
+        if (sameFile(join(scratch, name), path)) unlinkSync(path);
+      }
+      for (const name of ['leader', 'HEAD', 'ORIG_HEAD', 'AUTO_MERGE']) {
+        const path = name === 'leader' ? leaderLock : join(dirname(scratch), name + '.lock');
+        if (sameFile(join(scratch, name + '-pin'), path)) unlinkSync(path);
+      }
+    }
+    unlinkSync(lock);
+  }
+  rmSync(scratch, { recursive: true, force: true });
+}
+
+function commonDir(dir: string): string {
+  return resolve(dir, readFileSync(join(dir, 'commondir'), 'utf8').trim());
+}
+
+export function recoverDrainReservation(dir: string, leaderRef: string): void {
+  const lock = join(dir, 'index.lock');
+  const stat = lstatSync(lock, { throwIfNoEntry: false });
+  if (!stat?.isFile() || stat.nlink < 2 || stat.size > 1024) return;
+  try {
+    const { host, pid, name } = JSON.parse(readFileSync(lock, 'utf8'));
+    if (host !== hostname() || !/^omc-drain-[a-zA-Z0-9]{6}$/.test(name) || !exited(pid)) return;
+    const scratch = join(dir, name);
+    if (!lstatSync(scratch).isDirectory() || !sameFile(join(scratch, 'owner'), lock)) return;
+    // A detached POSIX group or the Windows Job host can outlive the runtime.
+    const child = join(scratch, 'git-pid');
+    if (!exited(Number(readFileSync(child, 'utf8')), process.platform !== 'win32')) return;
+    // A vetoed merge can leave additions tracked only by the private index.
+    // Publish it before claiming cleanup so a failed rename can be retried.
+    if (existsSync(join(scratch, 'index'))) recoverDrainIndex(scratch, dir);
+    // Only one concurrent restart can release this attempt's reservation.
+    unlinkSync(child);
+    releaseReservation(scratch, join(commonDir(dir), leaderRef + '.lock'));
+  } catch {
+    // An unrecognized lock or an unverifiable owner is never ours to remove.
+  }
+}
+
+// Never follow a directory symlink out of the merger when inspecting an
+// incoming Git path. A blocked path cannot be a new checkout file.
+function checkoutFile(root: string, name: string): string | undefined {
+  const parts = name.split('/');
+  if (parts.some(part => !part || part === '.' || part === '..')) return;
+  let parent = root;
+  for (const part of parts.slice(0, -1)) {
+    parent = join(parent, part);
+    const stat = lstatSync(parent, { throwIfNoEntry: false });
+    if (stat && !stat.isDirectory()) return;
+  }
+  return join(root, name);
+}
+
+// A cancelled smudge can leave new files on disk before Git installs the
+// index. Move those paths out of the way, retaining any concurrent edits.
+function setAsideCheckout(merger: string, additions: string[]): void {
+  let saved: string | undefined;
+  for (const name of additions) {
+    const path = checkoutFile(merger, name);
+    if (!path) continue;
+    const stat = lstatSync(path, { throwIfNoEntry: false });
+    if (!stat?.isFile() && !stat?.isSymbolicLink()) continue;
+    saved ??= mkdtempSync(merger + '-interrupted-');
+    const target = join(saved, name);
+    mkdirSync(dirname(target), { recursive: true });
+    renameSync(path, target);
+  }
+  if (saved) console.warn(`[team/merge-orchestrator] Interrupted checkout files preserved in ${saved}`);
+}
+
+/** Drain serializes Git commands. One timer covers both the mutex wait and every child. */
+export function createDrainGit(deadline: number, mergerPath: string, leaderRef: string) {
+  const env = {
+    ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0',
+    OMC_DRAIN_PARENT_CONFIG: process.env.GIT_CONFIG_PARAMETERS,
+  };
+  let leaderLock: string | undefined;
+  let scratch: string | undefined;
+  let additions: string[] = [];
+  let checkout: string[] = [];
+  let active: ChildProcessWithoutNullStreams | undefined;
+  let windows: ReturnType<typeof startWindowsDrainGit> | undefined;
+  let expired = false;
+  let timer: ReturnType<typeof setTimeout>;
+  const timeout = new Promise<'drain-timeout'>(resolve => {
+    timer = setTimeout(() => {
+      expired = true;
+      if (windows) {
+        void windows.stop().then(() => resolve('drain-timeout'));
+        return;
+      }
+      if (!active?.pid) return resolve('drain-timeout');
+      const child = active;
+      const pid = active.pid;
+      // Let Git remove its index lock. Hooks can close their pipes and ignore TERM,
+      // so finish the group even when Git exits before the escalation timer.
+      const force = () => {
+        try {
+          process.kill(-pid, 'SIGKILL');
+        } catch {
+          // The detached group may already be gone. Never signal a recycled PID.
+          if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+        }
+      };
+      void killProcessTree(pid, 'SIGTERM');
+      const escalation = setTimeout(force, 50);
+      child.stdout.destroy();
+      child.stderr.destroy();
+      child.once('close', () => {
+        clearTimeout(escalation);
+        force();
+        resolve('drain-timeout');
+      });
+    }, Math.max(0, deadline - Date.now()));
+    timer.unref();
+  });
+
+  async function run(cwd: string, args: string[], input?: string, hooksPath?: string): Promise<string> {
+    if (expired || Date.now() >= deadline) throw new DrainTimeout();
+    const indexDir = cwd === mergerPath ? scratch : undefined;
+    // Keep the real Git directory for conditional settings. Only the index is private.
+    const argv = indexDir
+      ? ['-c', 'submodule.recurse=false', ...(hooksPath ? ['-c', 'core.hooksPath=' + hooksPath] : []), ...args]
+      : args;
+    try {
+      const { status, stdout } = process.platform === 'win32'
+        ? await (windows ??= startWindowsDrainGit(env)).run(cwd, argv, input, indexDir)
+        : await runPosix(cwd, argv, input, indexDir);
+      if (Date.now() >= deadline) throw new DrainTimeout();
+      if (status !== 0) {
+        throw Object.assign(new Error(`git ${args[0]} exited ${status}`), { status, stdout });
+      }
+      return stdout.trimEnd();
+    } catch (err) {
+      if (expired) throw new DrainTimeout();
+      throw err;
+    }
+  }
+
+  function runPosix(cwd: string, args: string[], input?: string, indexDir?: string) {
+    return new Promise<{ status: number | null; stdout: string }>((resolve, reject) => {
+      // Register the detached group before Git can write. If the runtime
+      // died before registration, do not start work after a restart took over.
+      // The shell execs Git in place and passes every Git argument verbatim.
+      const launch = 'echo "$$" > "$1/git-pid" && kill -0 "$2" && shift 2 && exec git "$@"';
+      const child = spawn(indexDir ? '/bin/sh' : 'git', indexDir
+        ? ['-c', launch, 'omc-drain', indexDir, String(process.pid), ...args]
+        : args, {
+        cwd, windowsHide: true, detached: true,
+        env: indexDir ? { ...env, GIT_INDEX_FILE: join(indexDir, 'index') } : env,
+      });
+      active = child;
+      let stdout = '';
+      let overflow = false;
+      child.stdout.setEncoding('utf8').on('data', (chunk: string) => {
+        if (stdout.length + chunk.length > 1024 * 1024) overflow = true;
+        else if (!overflow) stdout += chunk;
+      });
+      child.stderr.resume();
+      let failure: Error | undefined;
+      child.once('error', err => { failure = err; });
+      child.stdin.on('error', err => { failure = err; });
+      child.stdin.end(input);
+      child.once('close', status => {
+        active = undefined;
+        if (failure) return reject(failure);
+        if (overflow) return reject(new Error(`git ${args[0]} output too large`));
+        resolve({ status, stdout });
+      });
+    });
+  }
+
+  async function prepareCheckout(leaderSha: string, tree: string): Promise<void> {
+    if (!scratch) return;
+    // Resolve candidates under the same deadline, before the final merge guards.
+    const names = await run(mergerPath, [
+      'diff', '--name-only', '--no-renames', '--diff-filter=A', '-z', leaderSha, tree, '--',
+    ]);
+    additions = names.split('\0').filter(Boolean);
+  }
+
+  const git: DrainGit = async (cwd, ...args) => {
+    if (!scratch && cwd === mergerPath && (args[0] === 'reset' || args[0] === 'read-tree')) {
+      const dir = await run(cwd, ['rev-parse', '--absolute-git-dir']);
+      const common = commonDir(dir);
+      recoverDrainReservation(dir, leaderRef);
+      const temp = mkdtempSync(join(dir, 'omc-drain-'));
+      try {
+        const owner = join(temp, 'owner');
+        writeFileSync(owner, JSON.stringify({ host: hostname(), pid: process.pid, name: basename(temp) }));
+        writeFileSync(join(temp, 'git-pid'), String(windows?.pid ?? process.pid));
+        linkSync(owner, join(dir, 'index.lock'));
+        // Recovery must never publish a copy interrupted by a runtime crash.
+        copyFileSync(join(dir, 'index'), join(temp, 'index.lock'));
+        renameSync(join(temp, 'index.lock'), join(temp, 'index'));
+        leaderLock = join(common, leaderRef + '.lock');
+        scratch = temp;
+      } catch (err) {
+        releaseReservation(temp);
+        throw err;
+      }
+    }
+    if (!scratch || !leaderLock || cwd !== mergerPath || !['reset', 'checkout', 'merge'].includes(args[0])) {
+      return run(cwd, args);
+    }
+
+    // Only wrap ref writers. A prior command can change the hook directory
+    // or install new hooks in place, so the proxy belongs to one Git invocation.
+    const hooks = resolve(cwd, await run(cwd, ['rev-parse', '--git-path', 'hooks/']));
+    const proxy = installDrainHooks(hooks, scratch, leaderRef, leaderLock)?.split(sep).join('/');
+    const invoke = () => run(cwd, args, undefined, proxy);
+    if (args[0] === 'merge' && args[1] === '--no-ff') {
+      const missing = additions.filter(name => {
+        const path = checkoutFile(cwd, name);
+        return path && !lstatSync(path, { throwIfNoEntry: false });
+      });
+      if (missing.length) {
+        // Git may replace the index with identical bytes while refreshing it.
+        // Pin the original so only a cancellation needs to compare contents.
+        const before = join(scratch, 'before-merge');
+        linkSync(join(scratch, 'index'), before);
+        checkout = missing;
+        try {
+          return await invoke();
+        } finally {
+          if (!expired) {
+            checkout = [];
+            unlinkSync(before);
+          }
+        }
+      }
+    }
+    return invoke();
+  };
+
+  async function dispose(): Promise<void> {
+    clearTimeout(timer);
+    if (windows) await windows.stop();
+    if (!scratch) return;
+    try {
+      const dir = dirname(scratch);
+      if (!sameFile(join(scratch, 'owner'), join(dir, 'index.lock'))) return;
+      if (checkout.length && readFileSync(join(scratch, 'before-merge')).equals(readFileSync(join(scratch, 'index')))) {
+        setAsideCheckout(mergerPath, checkout);
+      }
+      renameSync(join(scratch, 'index'), join(dir, 'index'));
+    } finally {
+      releaseReservation(scratch, expired ? leaderLock : undefined);
+    }
+  }
+
+  return { deadline, git, run, timeout, prepareCheckout, dispose };
+}
