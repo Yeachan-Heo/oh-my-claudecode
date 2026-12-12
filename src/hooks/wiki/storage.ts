@@ -409,8 +409,7 @@ function asciiSlugBase(title: string): string {
   return title
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, '-')
-    .replace(/^-|-$/g, '')
-    .slice(0, MAX_SLUG_LENGTH);
+    .replace(/^-|-$/g, '');
 }
 
 function hashTitle(text: string): string {
@@ -451,12 +450,13 @@ export function titleToSlug(title: string): string {
     .replace(/^-|-$/g, '')
     .toLowerCase()
     .normalize('NFC');
-  if (!/(?![a-z0-9])[\p{L}\p{N}]/u.test(words)) return `${base}.md`;
+  const mixed = /(?![a-z0-9])[\p{L}\p{N}]/u.test(words);
+  if (!mixed && base.length <= MAX_SLUG_LENGTH) return `${base}.md`;
 
-  // The base drops the non-ASCII letters, so "JWT 만료 정책" and "JWT 서명 키 교체"
-  // would both be "jwt.md". Add a hash of all the words.
-  const prefix = asciiSlugBase(words).slice(0, MAX_SLUG_LENGTH - TITLE_HASH_LENGTH - 1).replace(/-$/, '');
-  return `${prefix || 'page'}-${hashTitle(words)}.md`;
+  // Include the words lost to ASCII conversion or truncation in the hash.
+  const key = mixed ? words : base;
+  const prefix = asciiSlugBase(key).slice(0, MAX_SLUG_LENGTH - TITLE_HASH_LENGTH - 1).replace(/-$/, '');
+  return `${prefix || 'page'}-${hashTitle(key)}.md`;
 }
 
 type PageLookup = (filename: string) => WikiPage | null | undefined;
@@ -466,7 +466,7 @@ type PageLookup = (filename: string) => WikiPage | null | undefined;
  * or a weaker hash when there is none. v4.11.0 used ".md" instead of that hash.
  */
 function legacyFilenames(title: string): string[] {
-  const base = asciiSlugBase(title);
+  const base = asciiSlugBase(title).slice(0, MAX_SLUG_LENGTH);
   return base ? [`${base}.md`] : [`page-${legacyHashTitle(title)}.md`, '.md'];
 }
 
@@ -482,6 +482,7 @@ function findPageFilename(title: string, getPage: PageLookup): string {
 /**
  * Get the filename of the page with this title, whether or not it exists yet.
  *
+ * Long ASCII titles used to be cut to 64 characters without a hash.
  * Titles that mix ASCII and other letters used to be saved under the ASCII part
  * alone ("jwt.md"), and titles without ASCII letters or digits under a shorter
  * hash ("page-569e44af.md"). Such a page keeps its name as long as it has this title.
