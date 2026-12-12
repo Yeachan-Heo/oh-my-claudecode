@@ -5,7 +5,7 @@
  * Minimal continuation enforcer for all OMC modes.
  * Stripped down for reliability — no optional imports, no PRD, no notepad pruning.
  *
- * Supported modes: ralph, autopilot, ultrapilot, swarm, pipeline, team
+ * Supported modes: ralph, autopilot, autoresearch, ultrapilot, swarm, pipeline, team
  */
 
 import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
@@ -870,6 +870,80 @@ function readStateFileWithSession(stateDir, globalStateDir, filename, sessionId)
   return readStateFile(stateDir, globalStateDir, filename);
 }
 
+// Mirror checkAutoresearch in src/hooks/persistent-mode/index.ts. The runtime
+// also writes unbound shared state, so expire the file we actually loaded.
+async function checkAutoresearch(directory, sessionId, data) {
+  const { sessionScopedPath, legacyPath } = await resolveSessionStatePathsForHook(directory, "autoresearch", sessionId);
+  function readOwnedState(path) {
+    const state = readJsonFile(path);
+    const owner = state?._meta?.sessionId || state?.session_id;
+    return sessionId && owner && owner !== sessionId ? null : state;
+  }
+
+  const scoped = sessionScopedPath && readOwnedState(sessionScopedPath);
+  const state = scoped || readOwnedState(legacyPath);
+  if (!state?.active || (sessionId && state.session_id && state.session_id !== sessionId)) return null;
+  const hasTimestamps = [state.updated_at, state.started_at].some(value => typeof value === "string" && value.length > 0);
+  if (hasTimestamps && isStaleState(state)) return null;
+
+  // Match the explicit cancellation bypass in checkPersistentModes before
+  // enforcing a continuation or recording a timeout.
+  const prompt = typeof data.prompt === "string" ? data.prompt.trim() : "";
+  const reasons = [data.stop_reason ?? data.stopReason, data.end_turn_reason ?? data.endTurnReason];
+  const skill = (data.tool_input ?? data.toolInput)?.skill;
+  if (
+    /^\/(?:oh-my-claudecode:)?cancel(?:\s+--force(?:\s+--all)?|\s+--all(?:\s+--force)?)?$/i.test(prompt) ||
+    /^(?:cancelomc|stopomc)$/i.test(prompt) ||
+    reasons.some(reason => /^(?:cancel|cancelled|canceled|user_cancel|cancel_force|force_cancel)$/i.test(reason)) ||
+    (/skill/i.test(data.tool_name ?? data.toolName) && typeof skill === "string" && /:cancel$/i.test(skill))
+  ) return SAFE_CONTINUE;
+
+  const phase = typeof state.current_phase === "string" ? state.current_phase.trim().toLowerCase() : "";
+  if (["completed", "failed", "stopped", "cancelled"].includes(phase)) return SAFE_CONTINUE;
+
+  let deadline = parseTimestamp(state.deadline_at);
+  const started = parseTimestamp(state.started_at);
+  if (deadline === null && started !== null && Number.isFinite(state.max_runtime_ms)) {
+    deadline = started + state.max_runtime_ms;
+  }
+  const now = Date.now();
+  if (deadline !== null && now >= deadline) {
+    const path = scoped ? sessionScopedPath : legacyPath;
+    const locked = withStateFileLockSync(path, () => {
+      if (JSON.stringify(readJsonFile(path)) !== JSON.stringify(state)) return;
+      return writeJsonFile(path, {
+        ...state,
+        active: false,
+        current_phase: "stopped",
+        completed_at: new Date(now).toISOString(),
+        stop_reason: "max-runtime ceiling reached",
+      });
+    });
+    if (!locked.acquired) reportLockFailure("Autoresearch stop");
+    else if (locked.value === false) console.error("[OMC] Failed to persist stopped Autoresearch state.");
+    return SAFE_CONTINUE;
+  }
+
+  const mission = typeof state.mission_slug === "string" && state.mission_slug ? state.mission_slug : "unknown-mission";
+  const remaining = deadline === null ? "unknown" : `${Math.ceil((deadline - now) / 1000)}s`;
+  return {
+    decision: "block",
+    reason: `<autoresearch-continuation>
+
+[AUTORESEARCH - STATEFUL MISSION ACTIVE]
+Mission: ${mission}
+The autoresearch loop is still active and should continue iterating.
+Do not stop just because the latest evaluation did not pass.
+Strict stop boundary: explicit max-runtime ceiling.
+Remaining runtime: ${remaining}
+
+</autoresearch-continuation>
+
+---
+`,
+  };
+}
+
 const WORKFLOW_SLOT_TOMBSTONE_TTL_MS = 24 * 60 * 60 * 1000;
 
 function isWorkflowSlotTombstonedForMode(stateDir, mode, sessionId) {
@@ -1671,6 +1745,13 @@ async function main() {
           }
         }
       }
+    }
+
+    // Priority 2.5: Autoresearch (stateful single-mission runtime)
+    const autoresearch = await checkAutoresearch(directory, stateSessionId, data);
+    if (autoresearch) {
+      console.log(JSON.stringify(autoresearch));
+      return;
     }
 
     // Priority 3: Ultrapilot (parallel autopilot)
