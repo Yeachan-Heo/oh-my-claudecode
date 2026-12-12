@@ -376,8 +376,27 @@ async function fetchProviderInfo(
 }
 
 interface GitHubReview {
-  remote: string;
+  target: string;
+  isOrigin: boolean;
   number: number;
+}
+
+function githubReviewRemote(target: string, remotes: string): string {
+  let prefix = 'https://github.com/';
+  for (const line of remotes.split(/\r?\n/)) {
+    const match = line.match(/^(\S+)\s+(\S+)\s+\(fetch\)(?:\s|$)/);
+    if (!match) continue;
+    const [, name, url] = match;
+    const parsed = parseRemoteUrl(url);
+    if (parsed?.provider !== 'github') continue;
+    if (`${parsed.owner}/${parsed.repo}`.toLowerCase() === target.toLowerCase()) return name;
+
+    // Reuse origin's SSH transport for an unconfigured fork, never its HTTPS credentials.
+    if (name === 'origin') {
+      prefix = url.match(/^(?:git@github\.com:|ssh:\/\/git@github\.com(?::\d+)?\/)/i)?.[0] ?? prefix;
+    }
+  }
+  return `${prefix}${target}.git`;
 }
 
 /**
@@ -405,16 +424,18 @@ function createWorktree(
     if (review) {
       const gitOptions = { cwd: repoRoot, stdio: 'pipe', encoding: 'utf-8', windowsHide: true } as const;
       const remoteOptions = { ...gitOptions, timeout: 30000 };
+      const remote = review.isOrigin ? 'origin'
+        : githubReviewRemote(review.target, execFileSync('git', ['remote', '-v'], gitOptions));
       const ref = `refs/pull/${review.number}/head`;
       // Git can also match a branch ending in the requested ref name.
-      const refs = execFileSync('git', ['ls-remote', '--refs', review.remote, ref], remoteOptions);
+      const refs = execFileSync('git', ['ls-remote', '--refs', '--', remote, ref], remoteOptions);
       const head = refs.split(/\r?\n/).map(line => line.split('\t')).find(([, name]) => name === ref)?.[0];
       if (!head || !/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/.test(head)) {
         throw new Error(`Could not resolve ${ref} to a full commit ID`);
       }
 
       execFileSync('git', [
-        'fetch', '--no-tags', '--no-write-fetch-head', '--refmap=', review.remote, head,
+        'fetch', '--no-tags', '--no-write-fetch-head', '--refmap=', '--', remote, head,
       ], remoteOptions);
       if (execFileSync('git', ['rev-parse', '--verify', `${head}^{commit}`], gitOptions).trim() !== head) {
         throw new Error(`${ref} does not point to a commit`);
@@ -457,7 +478,7 @@ function createWorktree(
     return { success: true };
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
-    const error = review ? `Could not check out GitHub PR #${review.number} from ${review.remote}: ${message}` : message;
+    const error = review ? `Could not check out GitHub PR #${review.number} from ${review.target}: ${message}` : message;
     return { success: false, error };
   }
 }
@@ -560,7 +581,7 @@ export async function teleportCommand(
       if (effectiveProviderName === 'github') {
         const target = `${resolvedOwner}/${resolvedRepo}`;
         const isOrigin = currentRepo.provider === 'github' && target.toLowerCase() === `${owner}/${repo}`.toLowerCase();
-        review = { remote: isOrigin ? 'origin' : `https://github.com/${target}.git`, number: parsed.number };
+        review = { target, isOrigin, number: parsed.number };
       } else if (provider.prRefspec) {
         try {
           const refspec = provider.prRefspec

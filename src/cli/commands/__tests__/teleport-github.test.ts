@@ -87,6 +87,35 @@ describe('teleport GitHub PR worktrees', () => {
     expect(git('-C', result.worktreePath!, 'branch', '--show-current')).toBe('topic');
   });
 
+  it('uses a matching SSH fetch remote even with an HTTPS origin', async () => {
+    const target = publish(upstream);
+    git('remote', 'rename', 'upstream', 'source');
+    git('remote', 'set-url', 'source', 'ssh://git@github.com:2222/parent/repo.git');
+    // Replace the HTTPS rewrite so only the configured SSH transport reaches the bare repo.
+    git('config', `url.${pathToFileURL(root).href}/.insteadOf`, 'ssh://git@github.com:2222/');
+
+    const result = await teleportCommand(prUrl, { worktreePath, json: true });
+
+    expect(result.success).toBe(true);
+    expect(git('-C', result.worktreePath!, 'rev-parse', 'HEAD')).toBe(target);
+  });
+
+  it.each(['git@github.com:', 'ssh://git@github.com:2222/'])(
+    'keeps the origin transport %s for a renamed repository without a matching fetch remote', async prefix => {
+      const target = publish(upstream);
+      git('remote', 'set-url', 'origin', `${prefix}legacy/repo.git`);
+      git('remote', 'set-url', 'upstream', 'https://gitlab.com/parent/repo.git');
+      git('remote', 'set-url', '--push', 'upstream', 'https://github.com/parent/repo.git');
+      git('config', '--unset', `url.${pathToFileURL(root).href}/.insteadOf`);
+      git('config', `url.${pathToFileURL(upstream).href}.insteadOf`, `${prefix}parent/repo.git`);
+
+      const result = await teleportCommand(prUrl, { worktreePath, json: true });
+
+      expect(result.success).toBe(true);
+      expect(git('-C', result.worktreePath!, 'rev-parse', 'HEAD')).toBe(target);
+    },
+  );
+
   it('checks out a PR on origin independently of --base', async () => {
     const head = publish(origin);
     const result = await teleportCommand('#42', { worktreePath, base: 'absent', json: true });
