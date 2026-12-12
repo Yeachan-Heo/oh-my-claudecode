@@ -105,7 +105,7 @@ Nothing is registered by default: `hooks/hooks.json` and the hook set of the plu
 
 ## Lifecycle Events
 
-Claude Code emits events throughout a session. OMC attaches hooks to these events to extend behavior. There are 11 lifecycle events.
+OMC registers hooks for 12 Claude Code lifecycle events.
 
 ### UserPromptSubmit
 
@@ -128,10 +128,15 @@ Fires when a new session begins.
 |--------|---------|------|---------|
 | `session-start.mjs` | `*` | Session initialization, state restoration | 5s |
 | `project-memory-session.mjs` | `*` | Loads project memory | 5s |
+
+### Setup
+
+Run `claude --init-only` to trigger `init` or `claude -p --maintenance` to trigger `maintenance`.
+
+| Script | Matcher | Role | Timeout |
+|--------|---------|------|---------|
 | `setup-init.mjs` | `init` | Initial setup wizard | 30s |
 | `setup-maintenance.mjs` | `maintenance` | Maintenance tasks | 60s |
-
-The `init` and `maintenance` matchers only run in special cases. For normal session starts, only the two `*` matcher scripts execute.
 
 ### PreToolUse
 
