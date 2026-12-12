@@ -624,7 +624,7 @@ function hasActivationIntentNearKeyword(context, keyword) {
     // «включи autopilot»); a negated verb («не запускай ralph») does not count.
     new RegExp(`(?<![\\p{L}\\p{N}_])(?<!(?<![\\p{L}\\p{N}_])не\\s+(?:(?:надо|нужно|стоит|следует|хочу|хотим|буду|будем|можно)\\s+)?)` +
       `(?:(?:запусти|запускай|включи|включай|вруби|активируй|используй|юзай|стартуй|начни|начинай|подключи|давай)(?:те)?|(?:^|(?:можешь|можете|сможешь|сможете|мог(?:ла|ли)?\\s+бы|прошу|нужно|надо|хочу)\\s+)(?:запустить|запускать|включить|включать|врубить|активировать|подключить)|поехали|го)` +
-      `(?![\\p{L}\\p{N}_])[^\\n.!?]{0,28}(?<![\\p{L}\\p{N}_])${escaped}(?![\\p{L}\\p{N}_])`, 'iu'),
+      `[ \\t]+(?:пожалуйста[ \\t]+)?(?:режим[ \\t]+)?${escaped}(?![\\p{L}\\p{N}_])`, 'iu'),
     new RegExp(`\\b(?:fix|debug|investigate|resolve|handle|patch|address)\\b[^\\n]{0,28}\\b(?:issue|bug|problem|error)\\b[^\\n]{0,12}\\b(?:with|in)\\s+\\b${escaped}\\b`, 'i'),
 
   ];
@@ -814,6 +814,9 @@ function getLeadingRequestLine(text, position, keywordLength, line) {
 }
 
 function isInformationalKeywordContext(text, position, keywordLength, keywordText) {
+  // Cancellation is itself the action in «stopomc и объясни, что ...».
+  if (/^(?:stopomc|cancelomc)$/i.test(keywordText) && !text.slice(0, position).trim() &&
+      /^\s+и\s+(?:объясни|расскажи)(?:те)?(?=[\s,])/u.test(text.slice(position + keywordLength))) return false;
   const start = Math.max(0, position - INFORMATIONAL_CONTEXT_WINDOW);
   const end = Math.min(text.length, position + keywordLength + INFORMATIONAL_CONTEXT_WINDOW);
   const context = text.slice(start, end);
@@ -896,6 +899,11 @@ function isInformationalKeywordContext(text, position, keywordLength, keywordTex
     if (checkRussianIntent) {
       // «почини тесты и объясни, что изменилось» asks for work before a report.
       const task = stripQuotedSpans(requestLine);
+      // A leading work command can embed a question as its subject.
+      const work = requestLine === line
+        ? line.slice(position - lineBounds.start + keywordLength).replace(/^\s*[:：]?\s*/u, '')
+        : requestLine.trimStart();
+      if (work.search(OMC_RU_IMPERATIVE_PATTERN) === 0 && !work.startsWith('сравни')) return false;
       const report = task.search(/(?:\sи\s+|,\s*)(?:объясни|расскажи)(?:те)?(?=[\s,])/u);
       if (report > 0 && OMC_RU_IMPERATIVE_PATTERN.test(task.slice(0, report))) return false;
       if (omcRuHasHelpIntent(task) || omcRuIsBareQuestion(task, 0, 0)) return true;

@@ -64,6 +64,8 @@ describe('keyword detector: Russian informational guard', () => {
     'autopilot: расскажи, как устроен',
     'ralplan: объясни, как он устроен',
     'deep interview: как он работает?',
+    'cancelomc: что такое cancelomc?',
+    'autopilot: сравни ralph и autopilot',
   ])('treats a mode name followed by a Russian question as a question: %s', (prompt) => {
     expect(detectedModes(prompt)).toEqual([]);
   });
@@ -100,6 +102,8 @@ describe('keyword detector: Russian informational guard', () => {
     ['$ultragoal review русские строки?', 'ULTRAGOAL'],
     ['ralph: почини тесты и объясни, что изменилось', 'RALPH'],
     ['autopilot: почини тесты и объясни, что изменилось', 'AUTOPILOT'],
+    ['stopomc и объясни, что уже сделано', 'CANCEL'],
+    ['autopilot: напиши статью о том, как работает кэш', 'AUTOPILOT'],
   ])('preserves a command despite question or reporting language: %s', (prompt, mode) => {
     expect(detectedModes(prompt)).toEqual([mode]);
   });
@@ -118,6 +122,8 @@ describe('keyword detector: Russian activation verbs', () => {
     ['запусти ralph и почини логин', 'RALPH'],
     ['включи ralph на этой задаче', 'RALPH'],
     ['давай ralph, почини сборку', 'RALPH'],
+    ['запусти autopilot вместо ralph', 'AUTOPILOT'],
+    ['включи режим ralph', 'RALPH'],
   ])('a Russian activation verb before the mode name starts it: %s', (prompt, mode) => {
     expect(detectedModes(prompt)).toEqual([mode]);
   });
