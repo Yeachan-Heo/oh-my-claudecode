@@ -1,5 +1,5 @@
 import { execFileSync } from 'child_process';
-import { createReadStream, existsSync, statSync } from 'fs';
+import { createReadStream } from 'fs';
 import { dirname, join, normalize, resolve } from 'path';
 import { createInterface } from 'readline';
 import {
@@ -8,6 +8,7 @@ import {
   validateWorkingDirectory,
 } from '../../lib/worktree-paths.js';
 import { listJsonFiles, listSessionArtifacts, sessionIdentity, type SessionTarget } from '../session-artifacts.js';
+import { uniqueSortedTargets, type SessionFile } from '../session-targets.js';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
 import { encodeProjectPath } from '../../utils/encode-project-path.js';
 import type {
@@ -86,22 +87,6 @@ function getClaudeWorktreeParent(projectRoot: string): string | null {
   return normalizedRoot.slice(0, idx) || null;
 }
 
-function uniqueSortedTargets(targets: SessionTarget[]): SessionTarget[] {
-  const seen = new Set<string>();
-  return targets
-    .filter((target) => {
-      const key = `${target.sourceType}:${target.filePath}`;
-      if (seen.has(key)) return false;
-      seen.add(key);
-      return true;
-    })
-    .sort((a, b) => {
-      const aTime = existsSync(a.filePath) ? statSync(a.filePath).mtimeMs : 0;
-      const bTime = existsSync(b.filePath) ? statSync(b.filePath).mtimeMs : 0;
-      return bTime - aTime;
-    });
-}
-
 function buildCurrentProjectTargets(projectRoot: string, transcriptProjectRoots: string[] = [projectRoot]): SessionTarget[] {
   const claudeDir = getClaudeConfigDir();
   const projectRoots = new Set<string>(transcriptProjectRoots);
@@ -126,7 +111,7 @@ function buildCurrentProjectTargets(projectRoot: string, transcriptProjectRoots:
     targets.push({ filePath, sourceType: 'legacy-transcript' });
   }
 
-  return uniqueSortedTargets(targets.concat(listSessionArtifacts(projectRoot)));
+  return targets.concat(listSessionArtifacts(projectRoot));
 }
 
 function buildAllProjectTargets(): SessionTarget[] {
@@ -141,7 +126,7 @@ function buildAllProjectTargets(): SessionTarget[] {
     targets.push({ filePath, sourceType: 'legacy-transcript' });
   }
 
-  return uniqueSortedTargets(targets);
+  return targets;
 }
 
 function isWithinProject(projectPath: string | undefined, projectRoots: string[]): boolean {
@@ -389,7 +374,7 @@ function createMatchRetainer(limit: number): MatchRetainer {
 }
 
 async function collectMatchesFromFile(
-  target: SessionTarget,
+  target: SessionFile,
   options: {
     query: string;
     caseSensitive: boolean;
@@ -401,8 +386,6 @@ async function collectMatchesFromFile(
     onMatch: (match: SessionHistoryMatch) => void;
   },
 ): Promise<void> {
-  const fileMtime = existsSync(target.filePath) ? statSync(target.filePath).mtimeMs : 0;
-
   if (target.sourceType === 'omc-session-summary' && target.filePath.endsWith('.json')) {
     try {
       const payload = JSON.parse(await import('fs/promises').then((fs) => fs.readFile(target.filePath, 'utf-8')));
@@ -411,7 +394,7 @@ async function collectMatchesFromFile(
       if (options.sessionId && entry.sessionId !== options.sessionId) return;
       if (options.projectRoots && options.projectRoots.length > 0 && !isWithinProject(entry.projectPath, options.projectRoots)) return;
       if (!matchesProjectFilter(entry.projectPath, options.projectFilter)) return;
-      const entryEpoch = entry.timestamp ? Date.parse(entry.timestamp) : fileMtime;
+      const entryEpoch = entry.timestamp ? Date.parse(entry.timestamp) : target.mtimeMs;
       if (options.sinceEpoch && Number.isFinite(entryEpoch) && entryEpoch < options.sinceEpoch) return;
 
       for (const text of entry.texts) {
@@ -458,7 +441,7 @@ async function collectMatchesFromFile(
       if (options.projectRoots && options.projectRoots.length > 0 && !isWithinProject(entry.projectPath, options.projectRoots)) continue;
       if (!matchesProjectFilter(entry.projectPath, options.projectFilter)) continue;
 
-      const entryEpoch = entry.timestamp ? Date.parse(entry.timestamp) : fileMtime;
+      const entryEpoch = entry.timestamp ? Date.parse(entry.timestamp) : target.mtimeMs;
       if (options.sinceEpoch && Number.isFinite(entryEpoch) && entryEpoch < options.sinceEpoch) continue;
 
       for (const text of entry.texts) {
@@ -514,12 +497,13 @@ export async function searchSessionHistory(
 
   const transcriptProjectRoots = currentProjectRoots.filter((root) => isWithinProject(root, [currentProjectRoot]));
 
-  const targets = scopeMode === 'all'
+  const candidates = scopeMode === 'all'
     ? buildAllProjectTargets()
-    : uniqueSortedTargets([
+    : [
       ...buildCurrentProjectTargets(currentProjectRoot, transcriptProjectRoots),
       ...(scopeMode === 'project' ? buildAllProjectTargets() : []),
-    ]);
+    ];
+  const targets = uniqueSortedTargets(candidates);
 
   const matchRetainer = createMatchRetainer(limit);
   for (const target of targets) {
