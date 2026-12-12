@@ -16,5 +16,11 @@ describe('team index backward-compat exports', () => {
         expect(instance).toBeInstanceOf(LayoutStabilizer);
         instance.dispose();
     });
+    // a type-only export: the check is that this file compiles (tsc), a consumer of the `./team` entry point imports it the same way
+    it('re-exports the escalation type of a task through the public team entry point', () => {
+        const escalation = { lane: 'architecture', source: 'terminal_result', recorded_at: '2026-01-01T00:00:00.000Z' };
+        const task = { escalation };
+        expect(task.escalation?.lane).toBe('architecture');
+    });
 });
 //# sourceMappingURL=index.compat-exports.test.js.map

@@ -363,7 +363,7 @@ function generateContinuationPrompt(state, directory, sessionId) {
         };
     }
     // Read tool error before generating message
-    const toolError = readLastToolError(directory);
+    const toolError = readLastToolError(directory, sessionId);
     const errorGuidance = getToolErrorRetryGuidance(toolError);
     const runtimeInsight = formatAutopilotRuntimeInsight(directory, sessionId);
     // Increment iteration
@@ -500,7 +500,7 @@ ${stagePrompt}
     }
     // No signal detected — continue current stage
     incrementStageIteration(directory, sessionId);
-    const toolError = readLastToolError(directory);
+    const toolError = readLastToolError(directory, sessionId);
     const errorGuidance = getToolErrorRetryGuidance(toolError);
     const runtimeInsight = formatAutopilotRuntimeInsight(directory, sessionId);
     // Increment overall iteration

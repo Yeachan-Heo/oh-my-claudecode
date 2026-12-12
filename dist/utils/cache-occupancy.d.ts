@@ -7,6 +7,8 @@ export interface CacheOccupancyRecord {
     pid: number;
     processStartIdentity: string;
     pluginRoot: string;
+    /** Where the owner runs; absent in records made before the field existed (a local record). */
+    host?: string;
     updatedAt: string;
 }
 export declare function getCacheOccupancyDir(configDir?: string): string;

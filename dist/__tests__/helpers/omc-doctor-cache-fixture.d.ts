@@ -1,0 +1,57 @@
+export declare const ROOT: string;
+export declare const read: (rel: string) => string;
+export declare const skillText: string;
+export declare const guideText: string;
+export declare const skillAndGuide: string;
+export declare const guideSection: (name: string, text?: string) => string;
+export declare const GUIDE_CALL = "node \"$S\" guide SECTION";
+export declare const GUIDE_GUARD = "node \"$S\" guide cache-guard >/dev/null || exit 1";
+export declare const SCRIPT: string;
+export declare const scriptText: string;
+export declare const STEP1 = "step1";
+export declare const NPM_LATEST = "npm-latest";
+export declare const CLAUDE_MD_OPTOUT = "claude-md-optout";
+export declare const CLAUDE_MD_VERSION = "claude-md-version";
+export declare const CACHE_VERSIONS = "cache-versions";
+export declare const commands: string[];
+export declare const allCommands: string[];
+export declare function scriptSection(name: string, text?: string): string;
+export declare const codeOf: (text?: string) => string;
+export declare const flatCode: (code: string) => string;
+export declare const bashBlocks: (text?: string) => string[];
+export declare const locatorLine: string;
+export declare function runCommand(command: string, configDir: string, options?: {
+    env?: Record<string, string>;
+    preloads?: string[];
+    timeout?: number;
+    cwd?: string;
+    script?: string;
+}): import("child_process").SpawnSyncReturns<string>;
+export declare const blockOf: (command: string) => string;
+export declare function runBlock(command: string, configDir: string, options?: {
+    env?: Record<string, string>;
+    cwd?: string;
+    timeout?: number;
+}): import("child_process").SpawnSyncReturns<string>;
+export declare const digitEntries: (cache: string) => string;
+export declare const digitVersions: (cache: string) => string;
+export declare const realEntries: (dir: string) => string[];
+export declare const backupDir: (dir: string) => string;
+export declare const movedAside: (dir: string) => number;
+export declare const PLUGIN_ID = "oh-my-claudecode@omc";
+export declare function ageTree(entry: string, then: Date): void;
+export declare function ageVersions(cache: string, ageMs?: number): void;
+export declare function addCache(dir: string, versions: string[], market?: string): string;
+export declare function makeCache(versions: string[], market?: string): {
+    dir: string;
+    cache: string;
+};
+export declare function writeRegistryFile(dir: string, content: unknown): void;
+export declare function writeRegistry(dir: string, plugins: Record<string, unknown>): void;
+export declare const caseFoldPreload = "const fs = require('fs'), path = require('path');\nconst fold = (target) => {\n  const abs = path.resolve(String(target));\n  const root = path.parse(abs).root;\n  let current = root;\n  try {\n    for (const part of abs.slice(root.length).split(path.sep).filter(Boolean)) {\n      const exact = path.join(current, part);\n      if (fs.existsSync(exact)) { current = exact; continue; }\n      const hit = fs.readdirSync(current).find((name) => name.toLowerCase() === part.toLowerCase());\n      if (!hit) return abs;\n      current = path.join(current, hit);\n    }\n  } catch (error) { return abs; }\n  return current;\n};\nfor (const name of ['statSync', 'lstatSync', 'readlinkSync']) {\n  const real = fs[name];\n  fs[name] = function (target, ...rest) {\n    try { return real.call(fs, target, ...rest); } catch (error) {\n      if (error && error.code === 'ENOENT' && typeof target === 'string') {\n        const folded = fold(target);\n        if (folded !== path.resolve(target)) return real.call(fs, folded, ...rest);\n      }\n      throw error;\n    }\n  };\n}\n";
+export declare const zeroInodePreload = "const fs = require('fs');\nfor (const name of ['statSync', 'lstatSync']) {\n  const real = fs[name];\n  fs[name] = function (target, options) {\n    const stat = real.call(fs, target, options);\n    if (options && options.bigint) stat.ino = 0n;\n    return stat;\n  };\n}\n";
+export declare function writeZeroInodePreload(dir: string): string;
+export declare function writeCaseFoldPreload(dir: string): string;
+export declare function volumeFoldsCase(dir?: string): boolean;
+export declare const upperBelow: (dir: string, target: string) => string;
+//# sourceMappingURL=omc-doctor-cache-fixture.d.ts.map

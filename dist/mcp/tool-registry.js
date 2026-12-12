@@ -26,6 +26,7 @@ import { sharedMemoryTools } from '../tools/shared-memory-tools.js';
 import { deepinitManifestTool } from '../tools/deepinit-manifest.js';
 import { wikiTools } from '../tools/wiki-tools.js';
 import { skillsTools } from '../tools/skills-tools.js';
+import { taskListTool } from '../tools/task-list-tools.js';
 import { TOOL_CATEGORIES } from '../constants/index.js';
 import { filterDisabledTools, tagCategory } from './disable-tools.js';
 import { z } from 'zod';
@@ -42,6 +43,10 @@ export const allTools = [
     { ...deepinitManifestTool, category: TOOL_CATEGORIES.DEEPINIT },
     ...tagCategory(wikiTools, TOOL_CATEGORIES.WIKI),
     ...tagCategory(skillsTools, TOOL_CATEGORIES.SKILLS),
+    // Opt-in: the task-list tool is registered only when OMC_TASK_LIST=1 is set when the server starts.
+    ...(process.env.OMC_TASK_LIST === '1'
+        ? [{ ...taskListTool, category: TOOL_CATEGORIES.TASK_LIST }]
+        : []),
 ];
 /** Tools currently enabled for standalone ListTools after OMC_DISABLE_TOOLS filtering. */
 export function getEnabledTools(envValue) {

@@ -56,8 +56,10 @@ export declare const ACTIVATED_POINTS: ReadonlySet<string>;
 /**
  * Points that `all` and `all:active` never enable: they send more than the
  * bounded excerpts of the other points (`compaction` sends tool results and
- * user messages from the conversation), so each needs its own entry in
- * OMC_JEV. Mirror of NAMED_ONLY_POINTS in scripts/jev-resolve.mjs.
+ * user messages from the conversation), or are asked outside the hooks' own
+ * judgment path (`delegation` of a coordinator session, `session-routing` of
+ * scripts/jev-session.mjs), so each needs its own entry in OMC_JEV. Mirror of
+ * NAMED_ONLY_POINTS in scripts/jev-resolve.mjs.
  */
 export declare const NAMED_ONLY_POINTS: ReadonlySet<string>;
 export interface JevConfig {

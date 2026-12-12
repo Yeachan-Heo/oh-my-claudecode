@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { spawn } from 'node:child_process';
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:net';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { getOmcRoot } from '../lib/worktree-paths.js';
@@ -12,16 +13,41 @@ const SESSION_END_SCRIPTS = [
     ['wiki-session-end', join(REPO_ROOT, 'scripts', 'wiki-session-end.mjs')],
 ];
 const IS_CI = process.env.CI === 'true' || process.env.CI === '1';
-// Keep the strict local regression ceiling while allowing bounded GitHub-hosted
-// process startup contention during the full parallel suite.
-const COMMAND_CEILING_MS = IS_CI ? 1_500 : 500;
-const SEQUENTIAL_CEILING_MS = IS_CI ? 3_000 : 1_000;
+// A loaded host starts and runs every process more slowly, so a hook is not held
+// to a wall-clock ceiling. It is compared with a control run measured next to it:
+// the same script through run.cjs, given a frame it rejects as soon as it has read
+// it. This much is what the real run may cost on top of that control.
+const OVERHEAD_MARGIN_MS = IS_CI ? 600 : 300;
+// From the budget report of run.cjs to the close of the process. No Node start-up
+// lies in between, so this one is a plain ceiling.
+const EXIT_AFTER_REPORT_MS = 300;
+// A change of load slows one run and not the next, so every limit is checked per
+// sample, a real run against the control measured right before it, and one sample
+// within the limit is enough. On a steady host a slower hook is over it in all.
+const MAX_SAMPLES = 6;
+const SAMPLING_DEADLINE_MS = 30_000;
+// Above the sampling deadline plus a last slow sample, so a failure keeps its diagnostics.
+const SAMPLED_TEST_TIMEOUT_MS = 100_000;
+const CONTROL_INPUT = 'not a SessionEnd frame';
+// What a hook prints when stdin gave it no frame it can use.
+const FALLBACK_OUTPUT = JSON.stringify({ continue: true, suppressOutput: true });
+// The manifest lock gives up after about 4.8s: a contender must be gone before that.
+const MANIFEST_LOCK_WAIT_MS = 4_800;
+// A run.cjs foreground budget that no healthy hook reaches, with a closed stdin
+// or with one that stays open and empty, and the later point at which the test
+// ends a process that never exits. A hook that blocks on something that never
+// answers fails on these whatever the load is.
+const UNREACHED_BUDGET_MS = 20_000;
+const HANG_CEILING_MS = 25_000;
+// Captured before any test points HOME at one of its projects.
+const PROJECT_PARENT = homedir();
 const HAS_GENERATED_DIST = existsSync(join(REPO_ROOT, 'dist', 'hooks', 'session-end', 'worker.js'));
 const TEST_PRODUCER_GRACE_MS = '25';
 // The worker's required actions have a 9s budget; allow that bounded contract
-// plus process-startup/runner contention under the full suite.
-const DETACHED_WORKER_CEILING_MS = IS_CI ? 25_000 : 5_000;
-function runUntilClose(script, cwd, input, ceilingMs = COMMAND_CEILING_MS, extraEnv = {}) {
+// plus process-startup/runner contention under the full suite. The tests that
+// use it check that the work completes, not how fast.
+const DETACHED_WORKER_CEILING_MS = 25_000;
+function runUntilClose(script, cwd, input, ceilingMs, extraEnv = {}) {
     return new Promise((resolve) => {
         const startedAt = Date.now();
         const child = spawn(process.execPath, [RUN_CJS, script], {
@@ -34,27 +60,84 @@ function runUntilClose(script, cwd, input, ceilingMs = COMMAND_CEILING_MS, extra
                 CLAUDE_PLUGIN_ROOT: REPO_ROOT,
                 CLAUDE_CONFIG_DIR: join(cwd, '.claude'),
             },
-            stdio: ['pipe', 'ignore', 'ignore'],
+            stdio: ['pipe', 'pipe', 'pipe'],
             windowsHide: true,
         });
         let timedOut = false;
+        let stdout = '';
+        let stderr = '';
+        let reportMs;
+        child.stdout.on('data', (chunk) => { stdout += chunk; });
+        child.stderr.on('data', (chunk) => {
+            stderr += chunk;
+            if (reportMs === undefined && stderr.includes('exiting fail-open'))
+                reportMs = Date.now() - startedAt;
+        });
         const timer = setTimeout(() => {
             timedOut = true;
             child.kill('SIGKILL');
         }, ceilingMs);
         child.once('close', (code, signal) => {
             clearTimeout(timer);
-            resolve({ elapsedMs: Date.now() - startedAt, code, signal, timedOut });
+            resolve({ elapsedMs: Date.now() - startedAt, code, signal, timedOut, stdout, stderr, reportMs });
         });
         if (input !== undefined)
             child.stdin.end(input);
     });
 }
-function expectPromptExit(result, ceilingMs = COMMAND_CEILING_MS) {
-    expect(result.timedOut).toBe(false);
-    expect(result.signal).toBeNull();
-    expect(result.code).toBe(0);
+function expectCleanExit(result) {
+    expect({ timedOut: result.timedOut, signal: result.signal, code: result.code }, result.stderr)
+        .toEqual({ timedOut: false, signal: null, code: 0 });
+}
+function expectPromptExit(result, ceilingMs) {
+    expectCleanExit(result);
     expect(result.elapsedMs).toBeLessThanOrEqual(ceilingMs);
+}
+/** The hook finished by itself, not through the run.cjs foreground budget. */
+function expectOwnExit(result) {
+    expectCleanExit(result);
+    expect(result.stderr).not.toContain('exiting fail-open');
+}
+function bareNodeStartMs() {
+    return new Promise((resolve, reject) => {
+        const startedAt = Date.now();
+        const child = spawn(process.execPath, ['-e', ''], { stdio: 'ignore', windowsHide: true });
+        child.once('error', reject);
+        child.once('close', () => resolve(Date.now() - startedAt));
+    });
+}
+/** The control run: everything a run pays before and after the work on its input. */
+async function controlRunMs(script, cwd, extraEnv = {}) {
+    const result = await runUntilClose(script, cwd, CONTROL_INPUT, HANG_CEILING_MS, {
+        ...extraEnv,
+        NODE_ENV: 'test',
+        OMC_SESSION_END_TEST_FOREGROUND_TIMEOUT_MS: String(UNREACHED_BUDGET_MS),
+    });
+    expectOwnExit(result);
+    return result.elapsedMs;
+}
+/**
+ * Takes samples until each limit has been met by one of them, and fails with all
+ * the samples when no further one is allowed.
+ */
+async function expectWithinLimits(takeSample, limits) {
+    const startedAt = Date.now();
+    const samples = [];
+    const best = {};
+    let exceeded = [];
+    do {
+        const sample = await takeSample();
+        samples.push(sample);
+        const checks = Object.entries(limits(sample));
+        for (const [name, [value]] of checks)
+            best[name] = Math.min(best[name] ?? value, value);
+        exceeded = checks
+            .filter(([name, [, limit]]) => best[name] > limit)
+            .map(([name, [, limit]]) => `${name}: ${best[name]}ms at best, limit ${limit}ms`);
+        if (exceeded.length === 0)
+            return;
+    } while (samples.length < MAX_SAMPLES && Date.now() - startedAt < SAMPLING_DEADLINE_MS);
+    expect(exceeded, `samples ${JSON.stringify(samples)}`).toEqual([]);
 }
 function validSessionEndInput(cwd, sessionId) {
     return JSON.stringify({
@@ -74,6 +157,23 @@ function configureDeferredAdapters(cwd) {
         stopHookCallbacks: { file: { enabled: true, path: join(cwd, 'callback.md'), format: 'markdown' } },
     }));
 }
+/** A proxy that accepts connections and never answers, so a request through it does not return. */
+async function startSilentProxy() {
+    const sockets = new Set();
+    const server = createServer((socket) => {
+        sockets.add(socket);
+        socket.on('error', () => { });
+    });
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    return {
+        url: `http://127.0.0.1:${server.address().port}`,
+        close: () => new Promise((resolve) => {
+            for (const socket of sockets)
+                socket.destroy();
+            server.close(() => resolve());
+        }),
+    };
+}
 async function waitForTerminalCallback(cwd, sessionId) {
     const callbackPath = join(cwd, 'callback.md');
     const manifestPath = join(getOmcRoot(cwd), 'state', 'session-end-jobs', `${sessionId}.json`);
@@ -88,7 +188,7 @@ async function waitForTerminalCallback(cwd, sessionId) {
                 if (manifest.revision !== lastRevision || manifest.phase !== lastPhase) {
                     lastRevision = manifest.revision;
                     lastPhase = manifest.phase;
-                    deadline = Math.min(hardCeiling, Date.now() + (IS_CI ? 10_000 : 5_000));
+                    deadline = Math.min(hardCeiling, Date.now() + 10_000);
                 }
                 if (manifest.phase === 'complete' && manifest.owner === null && manifest.actions.callback?.status === 'completed') {
                     await new Promise((resolve) => setTimeout(resolve, 250));
@@ -105,7 +205,7 @@ async function waitForTerminalCallback(cwd, sessionId) {
                 if (manifest.revision !== lastRevision || manifest.phase !== lastPhase) {
                     lastRevision = manifest.revision;
                     lastPhase = manifest.phase;
-                    deadline = Math.min(hardCeiling, Date.now() + (IS_CI ? 10_000 : 5_000));
+                    deadline = Math.min(hardCeiling, Date.now() + 10_000);
                 }
             }
             catch {
@@ -137,7 +237,7 @@ describe('SessionEnd run.cjs process exit regressions (#3477)', () => {
         vi.unstubAllEnvs();
     });
     function createProject() {
-        const cwd = mkdtempSync(join(homedir(), 'omc-session-end-process-exit-'));
+        const cwd = mkdtempSync(join(PROJECT_PARENT, 'omc-session-end-process-exit-'));
         tempDirs.push(cwd);
         vi.stubEnv('HOME', cwd);
         vi.stubEnv('USERPROFILE', cwd);
@@ -148,42 +248,84 @@ describe('SessionEnd run.cjs process exit regressions (#3477)', () => {
         mkdirSync(getOmcRoot(cwd), { recursive: true });
         return cwd;
     }
-    it.each(SESSION_END_SCRIPTS)('%s exits with no bytes and an open stdin pipe', async (_name, script) => {
-        // Allow the foreground budget to scale with the test ceiling plus startup overhead
-        const ceilingMs = IS_CI ? 2_000 : 1_000;
-        const result = await runUntilClose(script, createProject(), undefined, ceilingMs, {
-            NODE_ENV: 'test',
-            OMC_SESSION_END_TEST_FOREGROUND_TIMEOUT_MS: String(Math.max(450, ceilingMs - 100)),
-        });
-        expectPromptExit(result, ceilingMs);
-    });
-    it.skipIf(!HAS_GENERATED_DIST).each(SESSION_END_SCRIPTS)('%s terminates a live manifest-lock contender within the foreground ceiling', async (_name, script) => {
-        const cwd = createProject();
-        const sessionId = `live-manifest-lock-${_name}`;
-        const jobsDir = join(cwd, '.omc', 'state', 'session-end-jobs');
-        mkdirSync(jobsDir, { recursive: true });
-        writeFileSync(join(jobsDir, `${sessionId}.json.lock`), JSON.stringify({
-            pid: process.pid, processStartIdentity: null, nonce: 'live-owner', createdAt: new Date().toISOString(),
+    /**
+     * The hook finishes by itself and costs at most the margin more than its control
+     * run. Every sample gets fresh projects; the project of the last one is returned.
+     */
+    async function expectPromptOwnExit(script, sessionId, configure, extraEnv = {}) {
+        let cwd = '';
+        await expectWithinLimits(async () => {
+            const control = await controlRunMs(script, createProject(), extraEnv);
+            cwd = createProject();
+            configure(cwd);
+            const result = await runUntilClose(script, cwd, validSessionEndInput(cwd, sessionId), HANG_CEILING_MS, extraEnv);
+            expectOwnExit(result);
+            return { control, hook: result.elapsedMs };
+        }, (sample) => ({ 'hook over its control run': [sample.hook - sample.control, OVERHEAD_MARGIN_MS] }));
+        return cwd;
+    }
+    /**
+     * The run.cjs foreground budget ends the hook: not before it is due, no later
+     * than the control run explains, and the process closes right after the report.
+     */
+    async function expectPromptBudgetExit(script, prepareInput, lifetimeCeilingMs) {
+        const budgetMs = IS_CI ? 1_900 : 900;
+        const env = { NODE_ENV: 'test', OMC_SESSION_END_TEST_FOREGROUND_TIMEOUT_MS: String(budgetMs) };
+        await expectWithinLimits(async () => {
+            const control = await controlRunMs(script, createProject(), env);
+            const cwd = createProject();
+            const result = await runUntilClose(script, cwd, prepareInput(cwd), HANG_CEILING_MS, env);
+            expectCleanExit(result);
+            expect(result.stderr).toContain(`timed out after ${budgetMs}ms; exiting fail-open`);
+            const reportMs = result.reportMs;
+            expect(reportMs).toBeGreaterThanOrEqual(budgetMs);
+            return { control, lifetime: result.elapsedMs, pastBudget: reportMs - budgetMs, afterReport: result.elapsedMs - reportMs };
+        }, (sample) => ({
+            'report past the budget, over the control run': [sample.pastBudget - sample.control, OVERHEAD_MARGIN_MS],
+            'exit after the report': [sample.afterReport, EXIT_AFTER_REPORT_MS],
+            'process lifetime': [sample.lifetime, lifetimeCeilingMs],
         }));
-        // Allow the foreground budget to scale with the test ceiling plus startup overhead
-        const ceilingMs = IS_CI ? 2_000 : 1_000;
-        expectPromptExit(await runUntilClose(script, cwd, validSessionEndInput(cwd, sessionId), ceilingMs, {
-            NODE_ENV: 'test',
-            OMC_SESSION_END_TEST_FOREGROUND_TIMEOUT_MS: String(Math.max(450, ceilingMs - 100)),
-        }), ceilingMs);
-    });
+    }
+    // What a run pays before it reads its input is part of every control run, so it
+    // has a bound of its own.
+    it.each(SESSION_END_SCRIPTS)('%s starts and rejects a frame for little more than two bare Node starts', async (_name, script) => {
+        await expectWithinLimits(async () => ({ bare: await bareNodeStartMs(), control: await controlRunMs(script, createProject()) }), (sample) => ({ 'control run over two bare Node starts': [sample.control - 2 * sample.bare, OVERHEAD_MARGIN_MS] }));
+    }, SAMPLED_TEST_TIMEOUT_MS);
+    // No byte ever arrives and stdin is never ended: the hook gives up on it at its
+    // own read deadline and prints the fallback. It then has to leave by itself,
+    // well short of the budget that used to end it and discard that output.
+    it.each(SESSION_END_SCRIPTS)('%s exits by itself with no bytes and an open stdin pipe', async (_name, script) => {
+        const env = { NODE_ENV: 'test', OMC_SESSION_END_TEST_FOREGROUND_TIMEOUT_MS: String(UNREACHED_BUDGET_MS) };
+        await expectWithinLimits(async () => {
+            const control = await controlRunMs(script, createProject(), env);
+            const result = await runUntilClose(script, createProject(), undefined, HANG_CEILING_MS, env);
+            expectOwnExit(result);
+            expect(result.stdout.trim()).toBe(FALLBACK_OUTPUT);
+            return { control, hook: result.elapsedMs };
+        }, (sample) => ({
+            'hook over its control run': [sample.hook - sample.control, OVERHEAD_MARGIN_MS],
+            'hook before the budget by less than its control run': [sample.hook + sample.control - UNREACHED_BUDGET_MS, 0],
+        }));
+    }, SAMPLED_TEST_TIMEOUT_MS);
+    it.skipIf(!HAS_GENERATED_DIST).each(SESSION_END_SCRIPTS)('%s terminates a live manifest-lock contender within the foreground ceiling', async (_name, script) => {
+        const sessionId = `live-manifest-lock-${_name}`;
+        await expectPromptBudgetExit(script, (cwd) => {
+            const jobsDir = join(cwd, '.omc', 'state', 'session-end-jobs');
+            mkdirSync(jobsDir, { recursive: true });
+            writeFileSync(join(jobsDir, `${sessionId}.json.lock`), JSON.stringify({
+                pid: process.pid, processStartIdentity: null, nonce: 'live-owner', createdAt: new Date().toISOString(),
+            }));
+            return validSessionEndInput(cwd, sessionId);
+        }, MANIFEST_LOCK_WAIT_MS);
+    }, SAMPLED_TEST_TIMEOUT_MS);
     it.skipIf(!HAS_GENERATED_DIST).each(SESSION_END_SCRIPTS)('%s exits after promptly closed valid SessionEnd JSON with configured adapters', async (_name, script) => {
-        const cwd = createProject();
-        configureDeferredAdapters(cwd);
         const sessionId = `configured-${_name}`;
-        // Preserve the outer process-exit bound while avoiding a load-dependent
-        // fail-open when CI startup contention exceeds run.cjs's production 300ms
-        // foreground budget before the durable manifest can be published.
-        const result = await runUntilClose(script, cwd, validSessionEndInput(cwd, sessionId), COMMAND_CEILING_MS, {
+        // The unreached budget keeps a loaded host from ending the hook before the
+        // durable manifest is published.
+        const cwd = await expectPromptOwnExit(script, sessionId, configureDeferredAdapters, {
             NODE_ENV: 'test',
-            OMC_SESSION_END_TEST_FOREGROUND_TIMEOUT_MS: String(Math.max(450, COMMAND_CEILING_MS - 50)),
+            OMC_SESSION_END_TEST_FOREGROUND_TIMEOUT_MS: String(UNREACHED_BUDGET_MS),
         });
-        expectPromptExit(result);
         if (_name === 'session-end') {
             const manifestPath = join(getOmcRoot(cwd), 'state', 'session-end-jobs', `${sessionId}.json`);
             const deadline = Date.now() + (IS_CI ? 1_000 : 250);
@@ -195,18 +337,17 @@ describe('SessionEnd run.cjs process exit regressions (#3477)', () => {
             expect(manifest.actions.callback.phase).toBe('deferred-best-effort');
             expect(manifest.actions.notification.phase).toBe('deferred-best-effort');
         }
-    });
+    }, SAMPLED_TEST_TIMEOUT_MS);
     it.skipIf(!HAS_GENERATED_DIST)('keeps the detached worker alive through producer grace and exits terminally without SessionStart', async () => {
-        const cwd = createProject();
         const sessionId = 'detached-worker-producer-grace';
-        configureDeferredAdapters(cwd);
-        expectPromptExit(await runUntilClose(join(REPO_ROOT, 'scripts', 'session-end.mjs'), cwd, validSessionEndInput(cwd, sessionId), COMMAND_CEILING_MS, {
+        const cwd = await expectPromptOwnExit(join(REPO_ROOT, 'scripts', 'session-end.mjs'), sessionId, configureDeferredAdapters, {
             NODE_ENV: 'test',
-            OMC_SESSION_END_TEST_FOREGROUND_TIMEOUT_MS: String(Math.max(450, COMMAND_CEILING_MS - 50)),
+            OMC_SESSION_END_TEST_FOREGROUND_TIMEOUT_MS: String(UNREACHED_BUDGET_MS),
             OMC_SESSION_END_TEST_PRODUCER_GRACE_MS: TEST_PRODUCER_GRACE_MS,
-        }));
+        });
         await waitForTerminalCallback(cwd, sessionId);
-    });
+        // The test limit covers the whole wait, so a failed wait reports the manifest.
+    }, SAMPLED_TEST_TIMEOUT_MS + DETACHED_WORKER_CEILING_MS * 2);
     it.skipIf(!HAS_GENERATED_DIST)('uses the generated dist closure: the shipped worker imports and can execute', async () => {
         const distWorker = join(REPO_ROOT, 'dist', 'hooks', 'session-end', 'worker.js');
         const distManifest = join(REPO_ROOT, 'dist', 'hooks', 'session-end', 'cleanup-manifest.js');
@@ -230,16 +371,20 @@ describe('SessionEnd run.cjs process exit regressions (#3477)', () => {
         expect(readSessionEndJob(cwd, sessionId)).toMatchObject({ phase: 'complete', owner: null });
     });
     it.skipIf(!HAS_GENERATED_DIST)('keeps configured callbacks, proxies, and custom CA out of the foreground process', async () => {
-        const cwd = createProject();
-        configureDeferredAdapters(cwd);
-        const caPath = join(cwd, 'test-ca.pem');
+        const caPath = join(createProject(), 'test-ca.pem');
         writeFileSync(caPath, 'not a certificate');
-        const result = await runUntilClose(join(REPO_ROOT, 'scripts', 'session-end.mjs'), cwd, validSessionEndInput(cwd, 'configured-network-routing'), COMMAND_CEILING_MS, {
-            HTTPS_PROXY: 'http://127.0.0.1:9',
-            HTTP_PROXY: 'http://127.0.0.1:9',
-            NODE_EXTRA_CA_CERTS: caPath,
-        });
-        expectPromptExit(result);
+        const proxy = await startSilentProxy();
+        let cwd;
+        try {
+            cwd = await expectPromptOwnExit(join(REPO_ROOT, 'scripts', 'session-end.mjs'), 'configured-network-routing', configureDeferredAdapters, {
+                HTTPS_PROXY: proxy.url,
+                HTTP_PROXY: proxy.url,
+                NODE_EXTRA_CA_CERTS: caPath,
+            });
+        }
+        finally {
+            await proxy.close();
+        }
         const manifestPath = join(getOmcRoot(cwd), 'state', 'session-end-jobs', 'configured-network-routing.json');
         const publicationDeadline = Date.now() + 2_000;
         while (!existsSync(manifestPath) && Date.now() < publicationDeadline) {
@@ -249,17 +394,16 @@ describe('SessionEnd run.cjs process exit regressions (#3477)', () => {
         const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
         expect(manifest.actions.callback.phase).toBe('deferred-best-effort');
         expect(manifest.actions.notification.phase).toBe('deferred-best-effort');
-    });
+    }, SAMPLED_TEST_TIMEOUT_MS);
     it.skipIf(!HAS_GENERATED_DIST)('wiki-session-end exits without waiting for a live wiki lock', async () => {
-        const cwd = createProject();
-        configureDeferredAdapters(cwd);
-        const wikiDir = join(getOmcRoot(cwd), 'wiki');
-        mkdirSync(wikiDir, { recursive: true });
-        writeFileSync(join(getOmcRoot(cwd), '.omc-config.json'), JSON.stringify({ wiki: { autoCapture: true } }));
-        writeFileSync(join(wikiDir, '.wiki-lock.lock'), JSON.stringify({ pid: process.pid, timestamp: Date.now() }));
-        const result = await runUntilClose(join(REPO_ROOT, 'scripts', 'wiki-session-end.mjs'), cwd, validSessionEndInput(cwd, 'wiki-live-lock'));
-        expectPromptExit(result);
-    });
+        await expectPromptOwnExit(join(REPO_ROOT, 'scripts', 'wiki-session-end.mjs'), 'wiki-live-lock', (cwd) => {
+            configureDeferredAdapters(cwd);
+            const wikiDir = join(getOmcRoot(cwd), 'wiki');
+            mkdirSync(wikiDir, { recursive: true });
+            writeFileSync(join(getOmcRoot(cwd), '.omc-config.json'), JSON.stringify({ wiki: { autoCapture: true } }));
+            writeFileSync(join(wikiDir, '.wiki-lock.lock'), JSON.stringify({ pid: process.pid, timestamp: Date.now() }));
+        });
+    }, SAMPLED_TEST_TIMEOUT_MS);
     it('wiki-session-end loads the lean wiki bootstrap, not the full SessionEnd index graph', () => {
         const script = readFileSync(join(REPO_ROOT, 'scripts', 'wiki-session-end.mjs'), 'utf-8');
         // The script may only load lean modules that already ship in the committed
@@ -323,13 +467,22 @@ describe('SessionEnd run.cjs process exit regressions (#3477)', () => {
         }
     }, IS_CI ? 120_000 : 60_000);
     it.skipIf(!HAS_GENERATED_DIST)('runs the SessionEnd pair sequentially within the combined foreground budget', async () => {
-        const cwd = createProject();
-        configureDeferredAdapters(cwd);
-        const startedAt = Date.now();
-        for (const [name, script] of SESSION_END_SCRIPTS) {
-            expectPromptExit(await runUntilClose(script, cwd, validSessionEndInput(cwd, `sequential-${name}`)));
-        }
-        expect(Date.now() - startedAt).toBeLessThanOrEqual(SEQUENTIAL_CEILING_MS);
-    });
+        // Each hook of the pair stays within its own margin, so the pair stays within the sum.
+        await expectWithinLimits(async () => {
+            const timings = {};
+            const cwd = createProject();
+            configureDeferredAdapters(cwd);
+            for (const [name, script] of SESSION_END_SCRIPTS) {
+                // Next to its hook, so both meet what the hook before them left running.
+                timings[`${name} control`] = await controlRunMs(script, createProject());
+                const result = await runUntilClose(script, cwd, validSessionEndInput(cwd, `sequential-${name}`), HANG_CEILING_MS);
+                expectOwnExit(result);
+                timings[`${name} hook`] = result.elapsedMs;
+            }
+            return timings;
+        }, (sample) => Object.fromEntries(SESSION_END_SCRIPTS.map(([name]) => [
+            `${name} hook over its control run`, [sample[`${name} hook`] - sample[`${name} control`], OVERHEAD_MARGIN_MS],
+        ])));
+    }, SAMPLED_TEST_TIMEOUT_MS);
 });
 //# sourceMappingURL=session-end-process-exit.test.js.map

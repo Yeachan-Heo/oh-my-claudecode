@@ -3448,6 +3448,15 @@ function requiresDelegationComplianceEvidence(task) {
   const plan = task.delegation;
   return !!plan && (plan.mode === "auto" || plan.mode === "required" || plan.required_parallel_probe === true);
 }
+function extractEscalationLane(text) {
+  if (typeof text !== "string") return null;
+  for (const line of text.split(/\r?\n/)) {
+    if (line.trim() === "") continue;
+    const match = /^\s*ESCALATE:\s*(.+)$/.exec(line);
+    return match && match[1].trim() ? { lane: match[1].trim(), source: "terminal_result", recorded_at: (/* @__PURE__ */ new Date()).toISOString() } : null;
+  }
+  return null;
+}
 function hasValidLease(claim) {
   if (!claim || typeof claim.owner !== "string" || claim.owner.trim() === "" || typeof claim.token !== "string" || claim.token.trim() === "" || typeof claim.leased_until !== "string" || claim.leased_until.trim() === "") {
     return false;
@@ -3473,6 +3482,7 @@ async function transitionTaskStatus(taskId, from, to, claimToken, terminalData, 
     if (to === "completed" && requiresDelegationComplianceEvidence(v) && !delegationCompliance) {
       return { ok: false, error: "missing_delegation_compliance_evidence" };
     }
+    const escalation = to === "completed" ? extractEscalationLane(terminalData?.result) : to === "failed" ? extractEscalationLane(terminalData?.error) : void 0;
     const updated = {
       ...v,
       status: to,
@@ -3480,6 +3490,7 @@ async function transitionTaskStatus(taskId, from, to, claimToken, terminalData, 
       result: to === "completed" ? normalizedResult : void 0,
       error: to === "failed" ? normalizedError : void 0,
       delegation_compliance: to === "completed" ? delegationCompliance ?? v.delegation_compliance : v.delegation_compliance,
+      ...escalation !== void 0 ? { escalation: escalation ?? void 0 } : {},
       claim: void 0,
       version: v.version + 1,
       ...terminalData && "metadata" in terminalData && terminalData.metadata ? { metadata: { ...v.metadata ?? {}, ...terminalData.metadata } } : {}
@@ -4059,8 +4070,8 @@ async function writeAtomic3(path4, data) {
   await mkdir4(dirname9(path4), { recursive: true });
   try {
     await writeFile3(tmp, data, "utf8");
-    const { rename: rename7 } = await import("node:fs/promises");
-    await rename7(tmp, path4);
+    const { rename: rename8 } = await import("node:fs/promises");
+    await rename8(tmp, path4);
   } finally {
     await rm3(tmp, { force: true }).catch(() => void 0);
   }
@@ -7172,10 +7183,11 @@ var init_semver_compare = __esm({
 });
 
 // src/utils/cache-occupancy.ts
-import { existsSync as existsSync12, readdirSync as readdirSync5, lstatSync as lstatSync4, readFileSync as readFileSync10, unlinkSync as unlinkSync7 } from "fs";
+import { existsSync as existsSync12, readdirSync as readdirSync5, lstatSync as lstatSync4, readFileSync as readFileSync10, readlinkSync as readlinkSync2, unlinkSync as unlinkSync7 } from "fs";
+import { type as osType } from "os";
 import { mkdir as mkdir7, writeFile as writeFile5, rename as rename5, rm as rm5 } from "fs/promises";
 import { createHash as createHash8, randomUUID as randomUUID11 } from "crypto";
-import { dirname as dirname16, join as join14, resolve as resolve5 } from "path";
+import { dirname as dirname16, isAbsolute as isAbsolute3, join as join14, resolve as resolve5, sep as sep4 } from "path";
 var init_cache_occupancy = __esm({
   "src/utils/cache-occupancy.ts"() {
     "use strict";
@@ -7184,8 +7196,8 @@ var init_cache_occupancy = __esm({
 });
 
 // src/utils/plugin-cache-validation.ts
-import { basename as basename8, dirname as dirname17, isAbsolute as isAbsolute3, join as join15, parse as parse3, resolve as resolve6 } from "path";
-import { existsSync as existsSync13, lstatSync as lstatSync5, readFileSync as readFileSync11, readlinkSync as readlinkSync2, readdirSync as readdirSync6, statSync as statSync3 } from "fs";
+import { basename as basename8, dirname as dirname17, isAbsolute as isAbsolute4, join as join15, parse as parse3, resolve as resolve6 } from "path";
+import { existsSync as existsSync13, lstatSync as lstatSync5, readFileSync as readFileSync11, readlinkSync as readlinkSync3, readdirSync as readdirSync6, statSync as statSync3 } from "fs";
 var PLUGIN_ROOT_REQUIREMENTS;
 var init_plugin_cache_validation = __esm({
   "src/utils/plugin-cache-validation.ts"() {
@@ -7264,8 +7276,8 @@ var init_host_load_gate = __esm({
 // src/team/worker-launch-ack.ts
 import { createHash as createHash9, randomBytes, randomUUID as randomUUID12 } from "node:crypto";
 import { constants as constants3, existsSync as existsSync16 } from "node:fs";
-import { link as link3, lstat as lstat5, mkdir as mkdir8, mkdtemp, open as open4, readFile as readFile10, rm as rm6, unlink as unlink5, writeFile as writeFile6 } from "node:fs/promises";
-import { dirname as dirname19, isAbsolute as isAbsolute4, join as join18, relative as relative4, resolve as resolve7, sep as sep4 } from "node:path";
+import { link as link3, lstat as lstat5, mkdir as mkdir8, mkdtemp, open as open4, readFile as readFile10, rename as rename6, rm as rm6, unlink as unlink5, writeFile as writeFile6 } from "node:fs/promises";
+import { dirname as dirname19, isAbsolute as isAbsolute5, join as join18, relative as relative4, resolve as resolve7, sep as sep5 } from "node:path";
 import { tmpdir as tmpdir2 } from "node:os";
 function buildWindowsSupervisorSource() {
   return [
@@ -7557,6 +7569,47 @@ async function writeExclusiveTextAtomic(path4, value) {
   } finally {
     await unlink5(candidate).catch(() => void 0);
   }
+}
+async function persistWorkerLaunchFencedCapture(attempt, capture) {
+  const path4 = `${attempt.decisionPath}.retired.fenced-capture`;
+  const candidate = `${path4}.candidate.${process.pid}.${randomUUID12()}`;
+  try {
+    await mkdir8(dirname19(path4), { recursive: true });
+    const handle = await open4(candidate, "wx", 384);
+    try {
+      await handle.writeFile(JSON.stringify({
+        ...identityOf(attempt),
+        kind: "worker_launch_fenced_capture",
+        capture,
+        written_at: (/* @__PURE__ */ new Date()).toISOString()
+      }), "utf8");
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
+    await rename6(candidate, path4);
+    return true;
+  } catch {
+    await unlink5(candidate).catch(() => void 0);
+    return false;
+  }
+}
+async function addToWorkerLaunchFencedCapture(attempt, items) {
+  const earlier = await readJson(`${attempt.decisionPath}.retired.fenced-capture`);
+  let held = [];
+  if (earlier.kind === "malformed") return false;
+  if (earlier.kind === "value") {
+    const record = earlier.value;
+    if (!identityMatches(earlier.value, attempt) || record.kind !== "worker_launch_fenced_capture" || !Array.isArray(record.capture)) return false;
+    held = record.capture;
+  }
+  const known = new Set(held.map((item) => JSON.stringify(item)));
+  const added = items.filter((item) => !known.has(JSON.stringify(item)));
+  return added.length === 0 || await persistWorkerLaunchFencedCapture(attempt, [...held, ...added]);
+}
+async function discardWorkerLaunchFencedCapture(attempt) {
+  if (existsSync16(`${attempt.decisionPath}.retired`)) return;
+  await unlink5(`${attempt.decisionPath}.retired.fenced-capture`).catch(() => void 0);
 }
 function parseExactInteger(raw) {
   const trimmed = raw.trim();
@@ -7973,8 +8026,9 @@ async function withWorkerLaunchAttemptFence(attempt, fn) {
     return { ok: false };
   }
 }
-async function retireAndCleanupCurrentWorkerLaunchAttempt(attempt, reason, cleanup) {
+async function retireAndCleanupCurrentWorkerLaunchAttempt(attempt, reason, cleanup, beforeProviderTermination) {
   const retiredPath = `${attempt.decisionPath}.retired`;
+  const fencedCapturePath = `${retiredPath}.fenced-capture`;
   const cleanupCompletePath = `${retiredPath}.cleanup-complete`;
   const finalizeCleanupUnlocked = () => finishWorkerLaunchRetirementCleanupUnlocked(attempt);
   const finalizeCleanup = async () => {
@@ -8012,8 +8066,21 @@ async function retireAndCleanupCurrentWorkerLaunchAttempt(attempt, reason, clean
           written_at: (/* @__PURE__ */ new Date()).toISOString()
         });
       }
+      if (beforeProviderTermination) {
+        const earlier = await readJson(fencedCapturePath);
+        const persisted = earlier.kind === "value" && identityMatches(earlier.value, attempt) && earlier.value.kind === "worker_launch_fenced_capture" ? earlier.value.capture : void 0;
+        let capture;
+        try {
+          capture = await beforeProviderTermination(persisted);
+        } catch {
+        }
+        if (capture !== void 0 && capture !== null && !await persistWorkerLaunchFencedCapture(attempt, capture)) {
+          return false;
+        }
+      }
       if (!await terminateWorkerLaunchProvider(attempt)) return false;
       if (!await cleanup()) return false;
+      await unlink5(fencedCapturePath).catch(() => void 0);
       if (!await cleanupWorkerLaunchTransportUnlocked(attempt, reason)) return false;
       const completed = await readJson(cleanupCompletePath);
       if (completed.kind === "absent") {
@@ -8092,7 +8159,7 @@ async function readWorkerLaunchCleanupProof(attempt, started) {
 }
 async function readWorkerLaunchProviderCompletionState(attempt, started) {
   if (started.supervisor_completion_path === void 0) return "absent";
-  if (!isExactText(started.supervisor_completion_path) || !isAbsolute4(started.supervisor_completion_path)) return "invalid";
+  if (!isExactText(started.supervisor_completion_path) || !isAbsolute5(started.supervisor_completion_path)) return "invalid";
   const bindingReceipt = await readJson(`${attempt.startedPath}.completion-binding`);
   if (bindingReceipt.kind !== "value" || !bindingReceipt.value || typeof bindingReceipt.value !== "object" || Array.isArray(bindingReceipt.value)) return "invalid";
   const bindingValue = bindingReceipt.value;
@@ -8107,7 +8174,7 @@ async function readWorkerLaunchProviderCompletionState(attempt, started) {
   const trustedTempRoot = resolve7(tmpdir2());
   const pathParts = [];
   let pathPart = dirname19(absoluteCompletionPath);
-  if (absoluteCompletionPath === trustedTempRoot || absoluteCompletionPath.startsWith(`${trustedTempRoot}${sep4}`)) {
+  if (absoluteCompletionPath === trustedTempRoot || absoluteCompletionPath.startsWith(`${trustedTempRoot}${sep5}`)) {
     while (pathPart !== trustedTempRoot && pathPart !== dirname19(pathPart)) {
       pathParts.push(pathPart);
       pathPart = dirname19(pathPart);
@@ -9021,14 +9088,8 @@ function validateUrlForSSRF(urlString) {
   if (parsed.username || parsed.password) {
     return { allowed: false, reason: "URLs with embedded credentials are not allowed" };
   }
-  const dangerousPaths = [
-    "/metadata",
-    "/meta-data",
-    "/latest/meta-data",
-    "/computeMetadata"
-  ];
   const pathLower = parsed.pathname.toLowerCase();
-  for (const dangerous of dangerousPaths) {
+  for (const dangerous of DANGEROUS_PATHS) {
     if (pathLower.startsWith(dangerous)) {
       return {
         allowed: false,
@@ -9038,7 +9099,28 @@ function validateUrlForSSRF(urlString) {
   }
   return { allowed: true };
 }
-function validateAnthropicBaseUrl(urlString) {
+function isAllowedLoopbackProxyUrl(urlString, port) {
+  if (typeof port !== "number" || !Number.isInteger(port) || port < 1 || port > 65535) {
+    return false;
+  }
+  let parsed;
+  try {
+    parsed = new URL(urlString);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== "http:") return false;
+  const hostname = parsed.hostname.toLowerCase();
+  if (hostname !== "127.0.0.1" && hostname !== "localhost") return false;
+  if (parsed.port !== String(port)) return false;
+  if (parsed.username || parsed.password) return false;
+  const pathLower = parsed.pathname.toLowerCase();
+  return !DANGEROUS_PATHS.some((dangerous) => pathLower.startsWith(dangerous));
+}
+function validateAnthropicBaseUrl(urlString, options) {
+  if (isAllowedLoopbackProxyUrl(urlString, options?.allowLoopbackPort)) {
+    return { allowed: true };
+  }
   const result = validateUrlForSSRF(urlString);
   if (!result.allowed) {
     return result;
@@ -9054,7 +9136,7 @@ function validateAnthropicBaseUrl(urlString) {
   }
   return { allowed: true };
 }
-var BLOCKED_HOST_PATTERNS, ALLOWED_SCHEMES;
+var BLOCKED_HOST_PATTERNS, ALLOWED_SCHEMES, DANGEROUS_PATHS;
 var init_ssrf_guard = __esm({
   "src/utils/ssrf-guard.ts"() {
     "use strict";
@@ -9089,10 +9171,22 @@ var init_ssrf_guard = __esm({
       // IPv6-mapped IPv4 expanded forms
     ];
     ALLOWED_SCHEMES = ["https:", "http:"];
+    DANGEROUS_PATHS = [
+      "/metadata",
+      "/meta-data",
+      "/latest/meta-data",
+      "/computeMetadata"
+    ];
   }
 });
 
 // src/config/models.ts
+function loopbackProxyPort() {
+  const raw = process.env.OMC_ALLOW_LOOPBACK_PROXY_PORT;
+  if (!raw || !/^\d+$/.test(raw)) return void 0;
+  const port = Number(raw);
+  return port >= 1 && port <= 65535 ? port : void 0;
+}
 function isTruthyProviderFlag(value) {
   const normalized = String(value ?? "").trim().toLowerCase();
   return normalized === "1" || normalized === "true";
@@ -9225,7 +9319,7 @@ function shouldAutoForceInherit() {
   }
   const baseUrl = process.env.ANTHROPIC_BASE_URL || "";
   if (baseUrl) {
-    const validation = validateAnthropicBaseUrl(baseUrl);
+    const validation = validateAnthropicBaseUrl(baseUrl, { allowLoopbackPort: loopbackProxyPort() });
     if (!validation.allowed) {
       console.error(`[SSRF Guard] Rejecting ANTHROPIC_BASE_URL: ${validation.reason}`);
       return true;
@@ -10040,7 +10134,7 @@ var init_team_name = __esm({
 import { execFile as execFile2, spawn as spawn2 } from "node:child_process";
 import { promisify as promisify2 } from "node:util";
 import { existsSync as existsSync18 } from "node:fs";
-import { isAbsolute as isAbsolute5 } from "node:path";
+import { isAbsolute as isAbsolute6 } from "node:path";
 function parseHerdrEnvelope(stdout) {
   const trimmed = stdout.trim();
   if (trimmed.length === 0) {
@@ -10074,7 +10168,7 @@ function extractErrorDetail(stderr) {
 }
 function resolveHerdrBinary(env = process.env) {
   const pinned = env.HERDR_BIN_PATH?.trim();
-  if (pinned && isAbsolute5(pinned) && existsSync18(pinned)) {
+  if (pinned && isAbsolute6(pinned) && existsSync18(pinned)) {
     return pinned;
   }
   return "herdr";
@@ -10370,7 +10464,7 @@ import {
   execSync,
   spawnSync as spawnSync2
 } from "child_process";
-import { basename as basename9, isAbsolute as isAbsolute6, win32 as win32Path } from "path";
+import { basename as basename9, isAbsolute as isAbsolute7, win32 as win32Path } from "path";
 import { promisify as promisify3 } from "util";
 function tmuxEnv() {
   const { TMUX: _, PSMUX_SESSION: __, ...env } = process.env;
@@ -10465,7 +10559,7 @@ function resolveTmuxBinaryPath() {
     if (result.status !== 0) return "tmux";
     const candidates = result.stdout?.split(/\r?\n/).map((line) => line.trim()).filter(Boolean) ?? [];
     const first = candidates[0];
-    if (first && (isAbsolute6(first) || win32Path.isAbsolute(first))) {
+    if (first && (isAbsolute7(first) || win32Path.isAbsolute(first))) {
       return first;
     }
   } catch {
@@ -10820,6 +10914,73 @@ var init_pane_readiness = __esm({
   }
 });
 
+// src/team/pane-tree-read.ts
+async function capturePaneProcessTreeOfWorkerPane(ownership, ops) {
+  if (process.env.OMC_TEAM_KILL_PANE_TREE !== "1" || !ownership?.tmuxServerIdentity || !ownership.paneId.startsWith("%") || ownership.paneId === ownership.leaderPaneId || ownership.reservedPaneIds.includes(ownership.paneId))
+    return null;
+  const identity = ownership.tmuxServerIdentity;
+  const isOwned = async () => {
+    try {
+      const membership = await ops.verifyTeamTargetOwnership({
+        provider: ownership.provider,
+        providerTarget: ownership.providerTarget,
+        recipient: "worker",
+        recipientRole: "worker",
+        paneId: ownership.paneId,
+        ...ownership.provider === "tmux" ? { tmuxServerIdentity: identity } : {}
+      });
+      return membership.kind === "owned";
+    } catch {
+      return false;
+    }
+  };
+  if (!await isOwned()) return null;
+  const tree = await ops.capturePaneProcessTree(identity, ownership.paneId);
+  return tree && await isOwned() ? tree : null;
+}
+function serializePaneTree(tree) {
+  return { panePid: tree.panePid, pids: [...tree.pids], startIdentities: [...tree.startIdentities] };
+}
+function revivePaneTree(value) {
+  if (!value || typeof value !== "object") return null;
+  const { panePid, pids, startIdentities } = value;
+  const isPid = (n) => Number.isSafeInteger(n) && n > 1;
+  if (!isPid(panePid) || !Array.isArray(pids) || !pids.every(isPid) || !Array.isArray(startIdentities)) return null;
+  const identities = /* @__PURE__ */ new Map();
+  for (const entry of startIdentities) {
+    if (!Array.isArray(entry) || entry.length !== 2 || !isPid(entry[0]) || !(entry[1] === null || typeof entry[1] === "string")) return null;
+    identities.set(entry[0], entry[1]);
+  }
+  return { panePid, pids: [...pids], startIdentities: identities };
+}
+function revivePaneTrees(value) {
+  if (!Array.isArray(value)) return [];
+  return value.map(revivePaneTree).filter((tree) => tree !== null);
+}
+function uniquePaneTrees(list) {
+  const seen = /* @__PURE__ */ new Set();
+  return list.filter((tree) => {
+    if (!tree) return false;
+    const key = JSON.stringify(serializePaneTree(tree));
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
+async function readFencedPaneTree(ownership, ops, persisted, earlier = []) {
+  const kept = process.env.OMC_TEAM_KILL_PANE_TREE === "1" ? revivePaneTrees(persisted) : [];
+  const fresh = await capturePaneProcessTreeOfWorkerPane(ownership, ops);
+  const all = uniquePaneTrees([...kept, ...earlier, fresh]);
+  const signalledByCaller = new Set(uniquePaneTrees(earlier).map((tree) => JSON.stringify(serializePaneTree(tree))));
+  const toSignal = kept.filter((tree) => !signalledByCaller.has(JSON.stringify(serializePaneTree(tree))));
+  return { trees: uniquePaneTrees([...toSignal, fresh]), record: all.length > uniquePaneTrees(kept).length ? all.map(serializePaneTree) : void 0 };
+}
+var init_pane_tree_read = __esm({
+  "src/team/pane-tree-read.ts"() {
+    "use strict";
+  }
+});
+
 // src/team/tmux-session.ts
 var tmux_session_exports = {};
 __export(tmux_session_exports, {
@@ -10833,6 +10994,7 @@ __export(tmux_session_exports, {
   buildWorkerLaunchSpec: () => buildWorkerLaunchSpec,
   buildWorkerStartCommand: () => buildWorkerStartCommand,
   captureOwnedTeamPane: () => captureOwnedTeamPane,
+  capturePaneProcessTree: () => capturePaneProcessTree,
   captureTeamPane: () => captureTeamPane,
   captureTmuxServerIdentity: () => captureTmuxServerIdentity,
   createTeamSession: () => createTeamSession,
@@ -10854,6 +11016,7 @@ __export(tmux_session_exports, {
   killOwnedWorkerPane: () => killOwnedWorkerPane,
   killTeamPane: () => killTeamPane,
   killTeamSession: () => killTeamSession,
+  killWorkerPaneProcessTree: () => killWorkerPaneProcessTree,
   listActiveSessions: () => listActiveSessions,
   normalizeDetachedSessionTarget: () => normalizeDetachedSessionTarget,
   observeTeamSessionTargetPresence: () => observeTeamSessionTargetPresence,
@@ -10889,6 +11052,7 @@ __export(tmux_session_exports, {
   splitTeamWorkerPaneWithEvidence: () => splitTeamWorkerPaneWithEvidence,
   startupProviderExited: () => startupProviderExited,
   strictIdentityUnavailableError: () => strictIdentityUnavailableError,
+  terminatePaneProcessTree: () => terminatePaneProcessTree,
   tmuxServerGuardCondition: () => tmuxServerGuardCondition,
   tmuxServerGuardConditionPosix: () => tmuxServerGuardConditionPosix,
   tmuxServerGuardConditionPowerShell: () => tmuxServerGuardConditionPowerShell,
@@ -10904,13 +11068,13 @@ import { existsSync as existsSync19, mkdtempSync, rmSync as rmSync2, statSync as
 import { createHash as createHash10, randomUUID as randomUUID13 } from "crypto";
 import { execFile as execFile4 } from "child_process";
 import { promisify as promisify4 } from "util";
-import { join as join20, basename as basename10, dirname as dirname21, isAbsolute as isAbsolute7, win32 } from "path";
+import { join as join20, basename as basename10, dirname as dirname21, isAbsolute as isAbsolute8, win32 } from "path";
 import { tmpdir as tmpdir3 } from "os";
 function tmuxArgsForIdentity(identity, args) {
   return ["-S", identity.socket_path, ...args];
 }
 function buildDetachedTmuxServerKeepaliveArgs(socketPath) {
-  if (!isAbsolute7(socketPath) && !win32.isAbsolute(socketPath)) {
+  if (!isAbsolute8(socketPath) && !win32.isAbsolute(socketPath)) {
     throw new Error("tmux_private_socket_path_not_absolute");
   }
   return [
@@ -10955,11 +11119,11 @@ function resolveTmuxServerGuardRuntime() {
   } catch {
     throw new Error("tmux_server_guard_runtime_path_unavailable");
   }
-  if (!isAbsolute7(runtimePath) && !win32.isAbsolute(runtimePath) || !isRegularFile(runtimePath)) {
+  if (!isAbsolute8(runtimePath) && !win32.isAbsolute(runtimePath) || !isRegularFile(runtimePath)) {
     throw new Error("tmux_server_guard_runtime_path_unavailable");
   }
   const nodePath = process.execPath;
-  if (!isAbsolute7(nodePath) && !win32.isAbsolute(nodePath) || !isRegularFile(nodePath)) {
+  if (!isAbsolute8(nodePath) && !win32.isAbsolute(nodePath) || !isRegularFile(nodePath)) {
     throw new Error("tmux_server_guard_node_path_unavailable");
   }
   return { nodePath, runtimePath };
@@ -12248,7 +12412,7 @@ function assertSafeEnvKey(key) {
   }
 }
 function isAbsoluteLaunchBinaryPath(value) {
-  return isAbsolute7(value) || win32.isAbsolute(value);
+  return isAbsolute8(value) || win32.isAbsolute(value);
 }
 function assertSafeLaunchBinary(launchBinary) {
   if (launchBinary.trim().length === 0) {
@@ -13549,16 +13713,27 @@ async function spawnOwnedWorkerInPane(sessionName2, ownership, config) {
     });
     return { ownership, attempt, provider: config.provider };
   } catch (error) {
+    let fencedTrees = [];
     const cleaned = await retireAndCleanupCurrentWorkerLaunchAttempt(
       attempt,
       "launch_failed",
       async () => {
         try {
+          for (const tree of fencedTrees) await terminatePaneProcessTree(tree);
           await killOwnedWorkerPane(ownership);
           return await getOwnedWorkerLiveness(ownership) === "dead";
         } catch {
           return false;
         }
+      },
+      async (persisted) => {
+        const read = await readFencedPaneTree(
+          ownership,
+          { verifyTeamTargetOwnership, capturePaneProcessTree },
+          persisted
+        );
+        fencedTrees = read.trees;
+        return read.record;
       }
     ).catch(() => false);
     if (!cleaned)
@@ -13697,6 +13872,150 @@ async function killTeamPane(paneId) {
   }
   throw new Error("tmux_server_identity_required");
 }
+async function capturePaneProcessTree(identity, paneId, dependencies = {}) {
+  if (process.env.OMC_TEAM_KILL_PANE_TREE !== "1") return null;
+  try {
+    const readPaneRoot = async () => {
+      const result = await runGuardedNativeTmuxCommand(
+        identity,
+        tmuxCommandString(
+          ["display-message", "-p", "-t", paneId, "#{pane_pid} #{pane_dead}"],
+          ["#{pane_pid} #{pane_dead}"]
+        )
+      );
+      if (result.outcome !== "executed") return null;
+      for (const line of result.stdout.split(/\r?\n/)) {
+        const match = line.trim().match(/^([1-9]\d*) ([01])$/);
+        if (match) return match[2] === "0" ? Number(match[1]) : null;
+      }
+      return null;
+    };
+    const panePid = await readPaneRoot();
+    if (panePid === null || panePid <= 1 || panePid === process.pid) {
+      return null;
+    }
+    const readRecords = dependencies.readProcessRecords ?? readProcessRecords;
+    const readIdentity = dependencies.processIdentity ?? currentStrictProcessStartIdentity;
+    const identityOf2 = (pid) => {
+      try {
+        return readIdentity(pid);
+      } catch {
+        return null;
+      }
+    };
+    const rootIdentity = identityOf2(panePid);
+    if (rootIdentity === null) return null;
+    const records = await readRecords();
+    const byParent = /* @__PURE__ */ new Map();
+    for (const [pid, record] of records) {
+      const children = byParent.get(record.ppid) ?? [];
+      children.push(pid);
+      byParent.set(record.ppid, children);
+    }
+    const pids = [];
+    const seen = /* @__PURE__ */ new Set([panePid]);
+    const queue = [...byParent.get(panePid) ?? []];
+    for (const pid of queue) seen.add(pid);
+    while (queue.length > 0) {
+      const pid = queue.shift();
+      pids.push(pid);
+      for (const child of byParent.get(pid) ?? []) {
+        if (!seen.has(child)) {
+          seen.add(child);
+          queue.push(child);
+        }
+      }
+    }
+    if (pids.length === 0) return null;
+    const startIdentities = /* @__PURE__ */ new Map();
+    for (const pid of pids) startIdentities.set(pid, identityOf2(pid));
+    const again = await readRecords();
+    const keptSet = /* @__PURE__ */ new Set([panePid]);
+    const kept = [];
+    for (const pid of pids) {
+      const parent = records.get(pid)?.ppid;
+      if (parent !== void 0 && again.get(pid)?.ppid === parent && keptSet.has(parent)) {
+        keptSet.add(pid);
+        kept.push(pid);
+      }
+    }
+    if (kept.length === 0) return null;
+    if (await readPaneRoot() !== panePid) return null;
+    if (identityOf2(panePid) !== rootIdentity) return null;
+    return { panePid, pids: kept, startIdentities };
+  } catch {
+    return null;
+  }
+}
+async function terminatePaneProcessTree(tree, dependencies = {}) {
+  if (!tree) return;
+  try {
+    const readIdentity = dependencies.processIdentity ?? currentStrictProcessStartIdentity;
+    const killProcess = dependencies.killProcess ?? ((pid, signal) => process.kill(pid, signal));
+    const sleep4 = dependencies.sleep ?? ((ms) => new Promise((resolve15) => setTimeout(resolve15, ms)));
+    const ownPid = process.pid;
+    const sameIncarnation = (pid) => {
+      const recorded = tree.startIdentities.get(pid);
+      if (!recorded) return false;
+      try {
+        return readIdentity(pid) === recorded;
+      } catch {
+        return false;
+      }
+    };
+    const signalled = [];
+    for (const pid of [...tree.pids].reverse()) {
+      if (pid > 1 && pid !== ownPid && pid !== tree.panePid && sameIncarnation(pid)) {
+        try {
+          killProcess(pid, "SIGTERM");
+          signalled.push(pid);
+        } catch {
+        }
+      }
+    }
+    if (signalled.length === 0) return;
+    await sleep4(2e3);
+    const isAlive = (pid) => {
+      try {
+        killProcess(pid, 0);
+        return true;
+      } catch (error) {
+        return error?.code === "EPERM";
+      }
+    };
+    for (const pid of signalled) {
+      if (isAlive(pid) && sameIncarnation(pid)) {
+        try {
+          killProcess(pid, "SIGKILL");
+        } catch {
+        }
+      }
+    }
+  } catch {
+  }
+}
+async function killWorkerPaneProcessTree(identity, paneId, dependencies = {}) {
+  await terminatePaneProcessTree(
+    await capturePaneProcessTree(identity, paneId, dependencies),
+    dependencies
+  );
+}
+function readProcessRecords() {
+  return execFileAsync3("ps", ["-eo", "pid=,ppid="], { timeout: 2e3 }).then(
+    (result) => {
+      const records = /* @__PURE__ */ new Map();
+      for (const line of result.stdout.split(/\r?\n/)) {
+        const match = line.trim().match(/^(\d+)\s+(\d+)\s*$/);
+        if (!match) continue;
+        const pid = Number(match[1]);
+        const ppid = Number(match[2]);
+        if (pid > 0) records.set(pid, { ppid });
+      }
+      return records;
+    },
+    () => /* @__PURE__ */ new Map()
+  );
+}
 async function killOwnedWorkerPane(ownership) {
   if (ownership.paneId === ownership.leaderPaneId) {
     throw new Error("owned_pane_leader_excluded");
@@ -13716,14 +14035,15 @@ async function killOwnedWorkerPane(ownership) {
       throw new Error("owned_pane_tmux_server_identity_unknown");
     }
   }
-  const membership = await verifyTeamTargetOwnership({
+  const membershipTarget = {
     provider: ownership.provider,
     providerTarget: ownership.providerTarget,
     recipient: "worker",
     recipientRole: "worker",
     paneId: ownership.paneId,
     ...ownership.provider === "tmux" ? { tmuxServerIdentity: ownership.tmuxServerIdentity } : {}
-  });
+  };
+  const membership = await verifyTeamTargetOwnership(membershipTarget);
   if (membership.kind !== "owned")
     throw new Error("owned_pane_membership_unverified");
   if (ownership.provider === "herdr") {
@@ -13734,6 +14054,13 @@ async function killOwnedWorkerPane(ownership) {
     await cmuxCloseSurface(ownership.paneId);
     return;
   }
+  const tree = await capturePaneProcessTree(
+    ownership.tmuxServerIdentity,
+    ownership.paneId
+  );
+  if (tree && (await verifyTeamTargetOwnership(membershipTarget)).kind !== "owned")
+    throw new Error("owned_pane_membership_unverified");
+  await terminatePaneProcessTree(tree);
   const result = await runGuardedNativeTmuxCommand(
     ownership.tmuxServerIdentity,
     tmuxCommandString(["kill-pane", "-t", ownership.paneId])
@@ -14715,6 +15042,7 @@ var init_tmux_session = __esm({
     init_pane_readiness();
     init_worker_launch_ack();
     init_runtime_owner_client();
+    init_pane_tree_read();
     sleep3 = (ms) => new Promise((r) => setTimeout(r, ms));
     execFileAsync3 = promisify4(execFile4);
     TMUX_SESSION_PREFIX = "omc-team";
@@ -15506,7 +15834,7 @@ var init_frontmatter = __esm({
 
 // src/agents/utils.ts
 import { readFileSync as readFileSync14 } from "fs";
-import { join as join22, dirname as dirname23, basename as basename12, resolve as resolve8, relative as relative5, isAbsolute as isAbsolute8 } from "path";
+import { join as join22, dirname as dirname23, basename as basename12, resolve as resolve8, relative as relative5, isAbsolute as isAbsolute9 } from "path";
 import { fileURLToPath as fileURLToPath2 } from "url";
 function getPackageDir() {
   if (typeof __dirname !== "undefined" && __dirname) {
@@ -15551,7 +15879,7 @@ function loadAgentPrompt(agentName) {
     const resolvedPath = resolve8(agentPath);
     const resolvedAgentsDir = resolve8(agentsDir);
     const rel = relative5(resolvedAgentsDir, resolvedPath);
-    if (rel.startsWith("..") || isAbsolute8(rel)) {
+    if (rel.startsWith("..") || isAbsolute9(rel)) {
       throw new Error(`Invalid agent name: path traversal detected`);
     }
     const content = readFileSync14(agentPath, "utf-8");
@@ -16337,7 +16665,7 @@ var init_builtin_skill_entitlements = __esm({
 
 // src/features/builtin-skills/skills.ts
 import { existsSync as existsSync21, readdirSync as readdirSync11, readFileSync as readFileSync15 } from "fs";
-import { join as join24, dirname as dirname26, basename as basename14, resolve as resolve9, relative as relative7, isAbsolute as isAbsolute9, win32 as win322 } from "path";
+import { join as join24, dirname as dirname26, basename as basename14, resolve as resolve9, relative as relative7, isAbsolute as isAbsolute10, win32 as win322 } from "path";
 import { fileURLToPath as fileURLToPath4 } from "url";
 function getPackageDir3() {
   if (typeof __dirname !== "undefined" && __dirname) {
@@ -16403,10 +16731,18 @@ var init_client = __esm({
   }
 });
 
+// scripts/lib/jev-private-paths.mjs
+var init_jev_private_paths = __esm({
+  "scripts/lib/jev-private-paths.mjs"() {
+    "use strict";
+  }
+});
+
 // src/hooks/jev/resolver.ts
 var init_resolver2 = __esm({
   "src/hooks/jev/resolver.ts"() {
     "use strict";
+    init_jev_private_paths();
     init_client();
     init_config();
   }
@@ -16490,7 +16826,7 @@ var init_keyword_detector = __esm({
     );
     PATH_SEGMENT_CHARS = "[\\w.\\-\\u3000-\\u9FFF\\uAC00-\\uD7AF\\u0400-\\u04FF\\u0600-\\u06FF\\u0900-\\u097F\\u0E00-\\u0E7F\\u1000-\\u109F]";
     FILE_PATH_PATTERN = new RegExp(
-      "(^|[\\s\"'`(])(?:\\/)?(?:" + PATH_SEGMENT_CHARS + "+\\/)+(?:" + PATH_SEGMENT_CHARS + "*\\.\\w+|[\\w.\\-]+)",
+      "(^|(?!(?<=[\\s\"'`(])\\u3000)[\\s\"'`(])(?:\\/)?(?:" + PATH_SEGMENT_CHARS + "+\\/)+(?:" + PATH_SEGMENT_CHARS + "*\\.\\w+|[\\w.\\-]+)",
       "gm"
     );
     AUTOPILOT_COMMAND_VERBS = "fix|debug|investigate|resolve|handle|patch|address|implement|build|create|make|run|start|enable|activate|invoke|trigger|launch|plan|add|write|refactor|update|remove|migrate|finish|continue|do|go|test|review|check|verify|audit|analy[sz]e|inspect|deploy|install|configure|document|explain|find|search|generate|convert|ship|release|merge|prepare|design|draft|upgrade|rename|clean|optimi[sz]e|rewrite|summari[sz]e|compare|bring|ping|seed";
@@ -16843,7 +17179,7 @@ var init_security_config = __esm({
 
 // src/team/model-contract.ts
 import { spawnSync as spawnSync4 } from "child_process";
-import { isAbsolute as isAbsolute10, normalize as normalize3, sep as sep5, win32 as win32Path2 } from "path";
+import { isAbsolute as isAbsolute11, normalize as normalize3, sep as sep6, win32 as win32Path2 } from "path";
 function windowsPathExtensions() {
   return new Set(
     (process.env.PATHEXT ?? DEFAULT_PATHEXT).split(";").map((extension) => extension.trim().toLowerCase()).filter(Boolean)
@@ -16862,7 +17198,7 @@ function getTrustedPrefixes() {
     trusted.push(`${home}/.cargo/bin`);
     trusted.push(`${home}/.grok/bin`);
   }
-  const custom = (process.env.OMC_TRUSTED_CLI_DIRS ?? "").split(":").map((part) => part.trim()).filter(Boolean).filter((part) => isAbsolute10(part));
+  const custom = (process.env.OMC_TRUSTED_CLI_DIRS ?? "").split(":").map((part) => part.trim()).filter(Boolean).filter((part) => isAbsolute11(part));
   trusted.push(...custom);
   return trusted;
 }
@@ -16871,7 +17207,7 @@ function isTrustedPrefix(resolvedPath) {
   return getTrustedPrefixes().some((prefix) => {
     const p = normalize3(prefix);
     if (normalized === p) return true;
-    const withSep = p.endsWith(sep5) ? p : p + sep5;
+    const withSep = p.endsWith(sep6) ? p : p + sep6;
     return normalized.startsWith(withSep);
   });
 }
@@ -16901,7 +17237,7 @@ function resolveCliBinaryPath(binary) {
   const windows = process.platform === "win32";
   const selected = windows ? candidates.find((candidate) => windowsPathExtensions().has(win32Path2.extname(candidate).toLowerCase())) ?? candidates[0] : candidates[0];
   const resolvedPath = windows ? win32Path2.normalize(selected) : normalize3(selected);
-  if (!(windows ? win32Path2.isAbsolute(resolvedPath) : isAbsolute10(resolvedPath))) {
+  if (!(windows ? win32Path2.isAbsolute(resolvedPath) : isAbsolute11(resolvedPath))) {
     throw new Error(`Resolved CLI binary '${binary}' to relative path`);
   }
   if (UNTRUSTED_PATH_PATTERNS.some((pattern) => pattern.test(resolvedPath))) {
@@ -16932,13 +17268,13 @@ function getContract(agentType) {
   return contract;
 }
 function validateBinaryRef(binary) {
-  if (isAbsolute10(binary)) return;
+  if (isAbsolute11(binary)) return;
   if (/^[A-Za-z0-9._-]+$/.test(binary)) return;
   throw new Error(`Unsafe CLI binary reference: ${binary}`);
 }
 function resolveBinaryPath(binary) {
   validateBinaryRef(binary);
-  if (isAbsolute10(binary)) return binary;
+  if (isAbsolute11(binary)) return binary;
   try {
     const resolver = process.platform === "win32" ? "where" : "which";
     const searchTarget = process.platform === "win32" ? `$PATH:${binary}` : binary;
@@ -16946,7 +17282,7 @@ function resolveBinaryPath(binary) {
     if (result.status !== 0) return binary;
     const lines = result.stdout?.split(/\r?\n/).map((line) => line.trim()).filter(Boolean) ?? [];
     const firstPath = lines[0];
-    const isResolvedAbsolute = !!firstPath && (isAbsolute10(firstPath) || win32Path2.isAbsolute(firstPath));
+    const isResolvedAbsolute = !!firstPath && (isAbsolute11(firstPath) || win32Path2.isAbsolute(firstPath));
     return isResolvedAbsolute ? firstPath : binary;
   } catch {
     return binary;
@@ -16971,7 +17307,7 @@ function buildWorkerArgv(agentType, config) {
 }
 function validateWorkerLaunchDescriptor(value) {
   const descriptor = value;
-  if (!descriptor || descriptor.schema_version !== 1 || typeof descriptor.provider !== "string" || !Object.prototype.hasOwnProperty.call(descriptor, "model") || descriptor.model !== null && (typeof descriptor.model !== "string" || descriptor.model.length === 0) || typeof descriptor.binary !== "string" || descriptor.binary.length === 0 || descriptor.binary.includes("\0") || !(isAbsolute10(descriptor.binary) || win32Path2.isAbsolute(descriptor.binary)) || !Array.isArray(descriptor.args) || descriptor.args.some((arg) => typeof arg !== "string" || arg.includes("\0"))) {
+  if (!descriptor || descriptor.schema_version !== 1 || typeof descriptor.provider !== "string" || !Object.prototype.hasOwnProperty.call(descriptor, "model") || descriptor.model !== null && (typeof descriptor.model !== "string" || descriptor.model.length === 0) || typeof descriptor.binary !== "string" || descriptor.binary.length === 0 || descriptor.binary.includes("\0") || !(isAbsolute11(descriptor.binary) || win32Path2.isAbsolute(descriptor.binary)) || !Array.isArray(descriptor.args) || descriptor.args.some((arg) => typeof arg !== "string" || arg.includes("\0"))) {
     throw new Error("Invalid worker launch descriptor");
   }
   getContract(descriptor.provider);
@@ -17927,7 +18263,7 @@ var init_phase_controller = __esm({
 // src/lib/worktree-cleanup-safety.ts
 import { existsSync as existsSync26, lstatSync as lstatSync7, realpathSync as realpathSync6 } from "node:fs";
 import { homedir as homedir4 } from "node:os";
-import { isAbsolute as isAbsolute11, join as join29, parse as parse4, relative as relative8, resolve as resolve10 } from "node:path";
+import { isAbsolute as isAbsolute12, join as join29, parse as parse4, relative as relative8, resolve as resolve10 } from "node:path";
 function realpathOrResolve(path4) {
   try {
     return realpathSync6(path4);
@@ -17956,7 +18292,7 @@ function assertSafeBoundary(path4, label) {
 }
 function isInside(parent, child) {
   const rel = relative8(parent, child);
-  return rel.length > 0 && !rel.startsWith("..") && !isAbsolute11(rel);
+  return rel.length > 0 && !rel.startsWith("..") && !isAbsolute12(rel);
 }
 function validateWorktreeRemovalTarget(options) {
   const { candidatePath, expectedRoots, mainRepoRoots = [], requireExisting = true } = options;
@@ -18988,7 +19324,7 @@ var init_runtime_flags = __esm({
 // src/team/merge-coordinator.ts
 import { execFileSync as execFileSync6 } from "node:child_process";
 import { appendFileSync, mkdirSync as mkdirSync7, readFileSync as readFileSync19 } from "node:fs";
-import { isAbsolute as isAbsolute12, join as join31 } from "node:path";
+import { isAbsolute as isAbsolute13, join as join31 } from "node:path";
 function validateBranchName(branch) {
   if (!BRANCH_NAME_RE.test(branch)) {
     throw new Error(`Invalid branch name: "${branch}" \u2014 must match ${BRANCH_NAME_RE}`);
@@ -19006,7 +19342,7 @@ function configureHarnessMergeAttributes(repoRoot) {
     stdio: "pipe",
     windowsHide: true
   }).trim();
-  const resolvedCommonDir = isAbsolute12(commonDir) ? commonDir : join31(repoRoot, commonDir);
+  const resolvedCommonDir = isAbsolute13(commonDir) ? commonDir : join31(repoRoot, commonDir);
   const infoDir = join31(resolvedCommonDir, "info");
   mkdirSync7(infoDir, { recursive: true });
   const attrPath = join31(infoDir, "attributes");
@@ -19345,7 +19681,7 @@ function startFallbackPoller(worktreePath, workerName, opts) {
   };
   const watcher = fsWatch(worktreePath, { recursive: true }, (eventType, filename) => {
     if (stopped) return;
-    if (filename && (filename.startsWith(".git") || filename.startsWith(".git/"))) return;
+    if (filename && filename.split(/[\\/]/)[0] === ".git") return;
     scheduleDebounce();
   });
   return {
@@ -20102,6 +20438,7 @@ var init_scaling = __esm({
     init_types();
     init_monitor();
     init_tmux_session();
+    init_pane_tree_read();
     init_herdr_session();
     init_ready_timeout();
     init_state_paths();
@@ -20210,7 +20547,7 @@ var init_recovery_saga = __esm({
 });
 
 // src/team/worker-activation-gate.ts
-import { mkdir as mkdir15, readFile as readFile15, rename as rename6, writeFile as writeFile10 } from "node:fs/promises";
+import { mkdir as mkdir15, readFile as readFile15, rename as rename7, writeFile as writeFile10 } from "node:fs/promises";
 async function waitForRecoveryGateRecord(path4, expected, timeoutMs, pollIntervalMs = 100) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
@@ -20754,6 +21091,39 @@ function configuredPaneOwnership(config, worker) {
     reservedPaneIds: config.workers.filter((candidate) => candidate.pane_id && candidate.pane_id !== paneId).map((candidate) => candidate.pane_id),
     source: "adopted",
     ...identity ? { tmuxServerIdentity: identity } : {}
+  };
+}
+function readWorkerPaneProcessTree(ownership) {
+  return capturePaneProcessTreeOfWorkerPane(ownership, paneTreeReadOps);
+}
+function readFencedWorkerPaneTree(ownership, persisted, earlier = []) {
+  return readFencedPaneTree(ownership, paneTreeReadOps, persisted, earlier);
+}
+function paneTreeFence(ownership, proved) {
+  let trees = [];
+  return {
+    read: async (persisted) => {
+      const kept = process.env.OMC_TEAM_KILL_PANE_TREE === "1" ? revivePaneTrees(persisted) : [];
+      let fresh = null;
+      if (process.env.OMC_TEAM_KILL_PANE_TREE === "1" && ownership?.tmuxServerIdentity && (!proved || await proved()))
+        fresh = await readWorkerPaneProcessTree(ownership);
+      const same = (a, b) => JSON.stringify(serializePaneTree(a)) === JSON.stringify(serializePaneTree(b));
+      trees = fresh && !kept.some((tree) => same(tree, fresh)) ? [...kept, fresh] : kept;
+      return trees.length > kept.length ? trees.map(serializePaneTree) : void 0;
+    },
+    terminate: async () => {
+      for (const tree of trees) await terminatePaneProcessTree(tree);
+    }
+  };
+}
+function workerPaneOwnershipInput(config, workerName, paneId) {
+  return {
+    provider: providerForTeamTarget(config.tmux_session, paneId),
+    providerTarget: config.tmux_session,
+    paneId,
+    leaderPaneId: config.leader_pane_id ?? "",
+    reservedPaneIds: config.workers.filter((candidate) => candidate.name !== workerName).map((candidate) => candidate.pane_id).filter((id) => Boolean(id)),
+    ...config.tmux_server_identity ? { tmuxServerIdentity: config.tmux_server_identity } : {}
   };
 }
 async function getWorkerExecutionLiveness(teamName, cwd, instanceId, worker) {
@@ -21305,18 +21675,21 @@ async function spawnV2Worker(opts) {
     startupContext.attempt.attempt_id
   );
   const cleanupStartedLaunch = async (reason) => {
+    const fence = paneTreeFence(ownership);
     const cleaned = await retireAndCleanupCurrentWorkerLaunchAttempt(
       startupContext.attempt,
       reason,
       async () => {
         try {
+          await fence.terminate();
           if (await getOwnedWorkerLiveness(ownership) === "dead") return true;
           await killOwnedWorkerPane(ownership);
           return await getOwnedWorkerLiveness(ownership) === "dead";
         } catch {
           return false;
         }
-      }
+      },
+      fence.read
     ).catch(() => false);
     if (!cleaned)
       throw new Error(
@@ -21614,17 +21987,20 @@ async function recordUnaddressableRecoveryPaneFailure(input, recoveryId, paneAtt
 async function cleanupRecoveryPaneAttempt(input, recoveryId, pending, reason) {
   let providerStopped = false;
   if (pending.startupContext) {
+    const fence = paneTreeFence(pending.ownership);
     providerStopped = await retireAndCleanupCurrentWorkerLaunchAttempt(
       pending.startupContext.attempt,
       reason,
       async () => {
         try {
+          await fence.terminate();
           await killOwnedWorkerPane(pending.ownership);
           return await getOwnedWorkerLiveness(pending.ownership) === "dead";
         } catch {
           return false;
         }
-      }
+      },
+      fence.read
     ).catch(() => false);
   }
   if (!providerStopped) {
@@ -23252,39 +23628,44 @@ async function runRecoverDeadWorkerV2OwnerAttempt(input) {
           return { ok: false, error: "worker_cleanup_incomplete" };
         }
         for (const priorLaunch of priorLaunches) {
+          const priorOwnership = configuredPaneOwnership(owner.config, {
+            pane_id: priorLaunch.pane_id
+          });
+          const adoptPrior = async () => owner.config.tmux_session && leaderPaneId ? adoptWorkerPaneOwnership({
+            provider: providerForTeamTarget(
+              owner.config.tmux_session,
+              priorLaunch.pane_id
+            ),
+            providerTarget: owner.config.tmux_session,
+            paneId: priorLaunch.pane_id,
+            leaderPaneId,
+            reservedPaneIds,
+            ...tmuxServerIdentityForTarget(
+              owner.config.tmux_session,
+              owner.config.tmux_server_identity
+            ) ? {
+              tmuxServerIdentity: tmuxServerIdentityForTarget(
+                owner.config.tmux_session,
+                owner.config.tmux_server_identity
+              )
+            } : {}
+          }) : null;
+          const fence = paneTreeFence(
+            priorOwnership,
+            async () => (await adoptPrior())?.ok === true
+          );
           const cleaned = await retireAndCleanupCurrentWorkerLaunchAttempt(
             priorLaunch,
             "recovery_replacement",
             async () => {
-              const priorOwnership = configuredPaneOwnership(owner.config, {
-                pane_id: priorLaunch.pane_id
-              });
+              await fence.terminate();
               let paneLiveness = priorOwnership ? await getOwnedWorkerLiveness(priorOwnership).catch(
                 () => "unknown"
               ) : "unknown";
               if (paneLiveness === "dead") return true;
-              if (paneLiveness !== "alive" || !owner.config.tmux_session || !leaderPaneId)
-                return false;
-              const adopted = await adoptWorkerPaneOwnership({
-                provider: providerForTeamTarget(
-                  owner.config.tmux_session,
-                  priorLaunch.pane_id
-                ),
-                providerTarget: owner.config.tmux_session,
-                paneId: priorLaunch.pane_id,
-                leaderPaneId,
-                reservedPaneIds,
-                ...tmuxServerIdentityForTarget(
-                  owner.config.tmux_session,
-                  owner.config.tmux_server_identity
-                ) ? {
-                  tmuxServerIdentity: tmuxServerIdentityForTarget(
-                    owner.config.tmux_session,
-                    owner.config.tmux_server_identity
-                  )
-                } : {}
-              });
-              if (!adopted.ok) return false;
+              if (paneLiveness !== "alive") return false;
+              const adopted = await adoptPrior();
+              if (!adopted?.ok) return false;
               for (let cleanupAttempt = 0; cleanupAttempt < 2; cleanupAttempt++) {
                 await killOwnedWorkerPane(adopted.ownership).catch(
                   () => void 0
@@ -23296,7 +23677,8 @@ async function runRecoverDeadWorkerV2OwnerAttempt(input) {
                 if (paneLiveness !== "alive") return false;
               }
               return false;
-            }
+            },
+            fence.read
           );
           if (!cleaned)
             return { ok: false, error: "worker_cleanup_incomplete" };
@@ -24051,28 +24433,29 @@ async function rollbackStartedNativeWorktreeStartup(args) {
           `worker_cleanup_incomplete:${worker.name}:launch_attempt_identity_unverified`
         );
       }
+      const ownership = {
+        provider: providerForTeamTarget(args.sessionName, worker.paneId),
+        providerTarget: args.sessionName,
+        paneId: worker.paneId,
+        splitTarget: "",
+        leaderPaneId: args.leaderPaneId ?? "",
+        reservedPaneIds: args.workerPaneIds.filter((p) => p !== worker.paneId),
+        source: "adopted",
+        ...worker.paneId.startsWith("%") && args.tmuxServerIdentity ? { tmuxServerIdentity: args.tmuxServerIdentity } : {}
+      };
+      const fence = paneTreeFence(ownership);
       const cleaned = await retireAndCleanupCurrentWorkerLaunchAttempt(
         attempt,
         "startup_rollback",
         async () => {
-          const ownership = {
-            provider: providerForTeamTarget(args.sessionName, worker.paneId),
-            providerTarget: args.sessionName,
-            paneId: worker.paneId,
-            splitTarget: "",
-            leaderPaneId: args.leaderPaneId ?? "",
-            reservedPaneIds: args.workerPaneIds.filter(
-              (p) => p !== worker.paneId
-            ),
-            source: "adopted",
-            ...worker.paneId.startsWith("%") && args.tmuxServerIdentity ? { tmuxServerIdentity: args.tmuxServerIdentity } : {}
-          };
+          await fence.terminate();
           if (await getOwnedWorkerLiveness(ownership) === "dead") return true;
           await killOwnedWorkerPane({
             ...ownership
           });
           return await getOwnedWorkerLiveness(ownership) === "dead";
-        }
+        },
+        fence.read
       );
       if (cleaned !== true) {
         await writeStartedStartupRollbackEvidence({
@@ -25064,7 +25447,7 @@ async function processCliWorkerVerdictsUnderLock(teamName, cwd, expectedInstance
 `
     ).catch(logCursorTransitionMarkerFailure);
   };
-  const { rename: rename7 } = await import("fs/promises");
+  const { rename: rename8 } = await import("fs/promises");
   const {
     renameSync: renameSync6,
     readFileSync: readFileSync23,
@@ -25078,7 +25461,7 @@ async function processCliWorkerVerdictsUnderLock(teamName, cwd, expectedInstance
     );
     let moved = false;
     try {
-      await rename7(outputFile, stalePath);
+      await rename8(outputFile, stalePath);
       moved = true;
     } catch {
     }
@@ -25293,7 +25676,7 @@ async function processCliWorkerVerdictsUnderLock(teamName, cwd, expectedInstance
       ).catch(logEventFailure);
       if (verdictFile === processingOutputFile) {
         try {
-          await rename7(verdictFile, processedOutputFile);
+          await rename8(verdictFile, processedOutputFile);
         } catch {
         }
       }
@@ -25380,7 +25763,7 @@ async function processCliWorkerVerdictsUnderLock(teamName, cwd, expectedInstance
         const taskAlreadyRecorded = cursorVerdictTask.owner === worker.name && (cursorVerdictTask.status === "completed" || cursorVerdictTask.status === "failed") && typeof cursorVerdictTask.role === "string" && normalizeDelegationRole(cursorVerdictTask.role) === workerRole && metadata?.verdict_source === "cli_worker_output_contract" && metadata.verdict_claim_token === payload.claim_token && metadata.verdict_task_version === payload.task_version && (worker.launch_attempt_id === void 0 || metadata.verdict_worker_launch_attempt_id === worker.launch_attempt_id) && metadata.verdict === payload.verdict;
         let quarantined = true;
         try {
-          await rename7(verdictFile, processedOutputFile);
+          await rename8(verdictFile, processedOutputFile);
         } catch {
           quarantined = false;
         }
@@ -25732,7 +26115,7 @@ Subagent skip reason: ${CURSOR_RUNTIME_POLICY_SKIP_REASON}` : cursorSummary;
             const binding = await readNonCursorVerdictBinding(bindingPath);
             if (binding.kind !== "valid" || binding.binding.artifact_fingerprint !== nonCursorArtifactFingerprint || binding.binding.worker_name !== worker.name || binding.binding.task_id !== targetTaskId || binding.binding.task_version !== observedTaskVersion)
               return;
-            await rename7(verdictFile, processedOutputFile);
+            await rename8(verdictFile, processedOutputFile);
             await rm8(bindingPath, { force: true });
           },
           100
@@ -25741,7 +26124,7 @@ Subagent skip reason: ${CURSOR_RUNTIME_POLICY_SKIP_REASON}` : cursorSummary;
       }
     } else {
       try {
-        await rename7(verdictFile, processedOutputFile);
+        await rename8(verdictFile, processedOutputFile);
       } catch {
       }
     }
@@ -26405,6 +26788,61 @@ async function shutdownTeamV2(teamName, cwd, options = {}) {
       cwd
     ).catch(logEventFailure);
   }
+  const startConfig = config;
+  const earlyPaneTrees = /* @__PURE__ */ new Map();
+  const captureUnsaved = [];
+  const capturedAttempts = /* @__PURE__ */ new Map();
+  const captureEarlyPaneTree = async (worker) => {
+    try {
+      const initialOwnership = configuredPaneOwnership(startConfig, worker);
+      if (!worker.pane_id?.startsWith("%") || !initialOwnership || await getOwnedWorkerLiveness(initialOwnership) === "dead")
+        return;
+      const ownership = await adoptWorkerPaneOwnership(
+        workerPaneOwnershipInput(startConfig, worker.name, worker.pane_id)
+      );
+      if (!ownership.ok || !ownership.ownership.tmuxServerIdentity) return;
+      const tree = await readWorkerPaneProcessTree(ownership.ownership);
+      if (!tree) return;
+      const known = earlyPaneTrees.get(worker.name);
+      const held = known?.paneId === ownership.ownership.paneId ? known.trees : [];
+      const isNew = uniquePaneTrees([...held, tree]).length !== held.length;
+      if (!isNew && !captureUnsaved.includes(worker.name)) return;
+      const trees = isNew ? [...held, tree] : held;
+      if (isNew) earlyPaneTrees.set(worker.name, { paneId: ownership.ownership.paneId, trees });
+      const provider = worker.launch_descriptor?.provider ?? worker.worker_cli;
+      const attempt = capturedAttempts.get(worker.name) ?? (provider && worker.launch_attempt_id ? await loadWorkerLaunchAttempt({
+        cwd,
+        teamName: sanitized,
+        instanceId: shutdownInstance.instance_id,
+        workerName: worker.name,
+        paneId: worker.pane_id,
+        provider,
+        attemptId: worker.launch_attempt_id,
+        runtimeCliPath: resolveRuntimeCliPath()
+      }) : null);
+      if (attempt) capturedAttempts.set(worker.name, attempt);
+      const saved = !!attempt && await addToWorkerLaunchFencedCapture(attempt, trees.map(serializePaneTree)).catch(() => false);
+      const at = captureUnsaved.indexOf(worker.name);
+      if (saved && at >= 0) captureUnsaved.splice(at, 1);
+      else if (!saved && at < 0) captureUnsaved.push(worker.name);
+    } catch {
+    }
+  };
+  const treeKillSwitch = process.env.OMC_TEAM_KILL_PANE_TREE === "1";
+  if (treeKillSwitch) await Promise.all(startConfig.workers.map(captureEarlyPaneTree));
+  const preserveForUnsavedCapture = async () => {
+    process.stderr.write(
+      `[team/runtime-v2] preserving panes/worktrees/state because the pane process tree could not be saved: ${captureUnsaved.join(", ")}
+`
+    );
+    if (!await rollbackShutdownForRetry()) await finalizeAutoMerge();
+    return {
+      outcome: "preserved",
+      reason: "provider_cleanup_unverified",
+      workers: [...captureUnsaved]
+    };
+  };
+  if (captureUnsaved.length > 0) return preserveForUnsavedCapture();
   const shutdownRequestTimes = /* @__PURE__ */ new Map();
   for (const w of config.workers) {
     try {
@@ -26445,6 +26883,7 @@ If you accept, exit your session. If you reject, remain active for task work and
   const rejected = [];
   const ackedWorkers = /* @__PURE__ */ new Set();
   while (Date.now() < deadline) {
+    if (treeKillSwitch) await Promise.all(startConfig.workers.map(captureEarlyPaneTree));
     for (const w of config.workers) {
       if (ackedWorkers.has(w.name)) continue;
       const ack = await readShutdownAck(
@@ -26471,6 +26910,10 @@ If you accept, exit your session. If you reject, remain active for task work and
     }
     if (rejected.length > 0 && !force) {
       const detail = rejected.map((r) => `${r.worker}:${r.reason}`).join(",");
+      for (const { worker } of rejected) {
+        const attempt = capturedAttempts.get(worker);
+        if (attempt) await discardWorkerLaunchFencedCapture(attempt).catch(() => void 0);
+      }
       if (!await rollbackRejectedShutdownFence(config)) {
         throw new Error(`shutdown_rejected_fence_lost:${detail}`);
       }
@@ -26505,14 +26948,9 @@ If you accept, exit your session. If you reject, remain active for task work and
     const initialPaneLiveness = initialOwnership ? await getOwnedWorkerLiveness(initialOwnership) : "unknown";
     let paneOwnership = null;
     if (initialPaneLiveness !== "dead") {
-      const ownership = await adoptWorkerPaneOwnership({
-        provider: providerForTeamTarget(config.tmux_session, worker.pane_id),
-        providerTarget: config.tmux_session,
-        paneId: worker.pane_id,
-        leaderPaneId: config.leader_pane_id ?? "",
-        reservedPaneIds: config.workers.filter((candidate) => candidate.name !== worker.name).map((candidate) => candidate.pane_id).filter((paneId) => Boolean(paneId)),
-        ...config.tmux_server_identity ? { tmuxServerIdentity: config.tmux_server_identity } : {}
-      });
+      const ownership = await adoptWorkerPaneOwnership(
+        workerPaneOwnershipInput(config, worker.name, worker.pane_id)
+      );
       if (!ownership.ok) {
         if (!options.force) {
           providerCleanupFailures.push(worker.name);
@@ -26521,6 +26959,11 @@ If you accept, exit your session. If you reject, remain active for task work and
       }
       paneOwnership = ownership.ownership;
     }
+    const earlyPaneTree = earlyPaneTrees.get(worker.name);
+    const earlyTrees = earlyPaneTree?.paneId === worker.pane_id ? earlyPaneTree.trees : [];
+    const earlyTree = earlyTrees[0] ?? null;
+    const laterEarlyTrees = earlyTrees.slice(1);
+    const paneTree = await readWorkerPaneProcessTree(paneOwnership);
     const attempt = await loadWorkerLaunchAttempt({
       cwd,
       teamName: sanitized,
@@ -26531,11 +26974,16 @@ If you accept, exit your session. If you reject, remain active for task work and
       attemptId: worker.launch_attempt_id,
       runtimeCliPath: resolveRuntimeCliPath()
     });
+    let fencedTrees = [];
     if (!attempt || !await retireAndCleanupCurrentWorkerLaunchAttempt(
       attempt,
       "team_shutdown",
       async () => {
         try {
+          await terminatePaneProcessTree(earlyTree);
+          for (const tree of laterEarlyTrees) await terminatePaneProcessTree(tree);
+          await terminatePaneProcessTree(paneTree);
+          for (const tree of fencedTrees) await terminatePaneProcessTree(tree);
           let lastLiveness = paneOwnership ? await getOwnedWorkerLiveness(paneOwnership) : initialPaneLiveness;
           if (lastLiveness === "dead") return true;
           if (!paneOwnership) return false;
@@ -26555,6 +27003,11 @@ If you accept, exit your session. If you reject, remain active for task work and
           paneCleanupUnknown.push(worker.name);
           return false;
         }
+      },
+      async (persisted) => {
+        const read = await readFencedWorkerPaneTree(paneOwnership, persisted, [...earlyTrees, paneTree]);
+        fencedTrees = read.trees;
+        return read.record;
       }
     ))
       providerCleanupFailures.push(worker.name);
@@ -26854,7 +27307,7 @@ async function findActiveTeamsV2(cwd) {
   }
   return active;
 }
-var runtimeOwnerRecoveryClient, orchestratorByTeam, cadenceByTeam, MONITOR_SIGNAL_STALE_MS, WORKER_STARTUP_EVIDENCE_POLL_INTERVAL_MS, WORKER_STARTUP_EVIDENCE_POLICIES, ENGAGED_PANE_RECHECK_TIMEOUT_ENV, MAX_ENGAGED_PANE_RECHECK_BUDGET_MS, CLAIM_ERROR_CAPTURE_MAX, CLAIM_ERROR_JSON_LINES_MAX, CLAIM_ERROR_LINE_MAX, CLAIM_ERROR_CODES, pendingRecoveryPanes, RECOVERY_OWNER_RETRY_DEADLINE_MS, BOOTSTRAP_RECOVERY_EVIDENCE_POLL_MS, BOOTSTRAP_RECOVERY_EVIDENCE_MAX_WAIT_MS, recoveryOwnerAttempts, TEAM_INSTANCE_FINAL_DISPOSAL_AUTHORIZATION, CIRCUIT_BREAKER_THRESHOLD, CircuitBreakerV2, CURSOR_RUNTIME_POLICY_SKIP_REASON, CURSOR_RUNTIME_POLICY_SKIP_PROVENANCE, CURSOR_DELEGATION_EVIDENCE_LINE;
+var runtimeOwnerRecoveryClient, orchestratorByTeam, cadenceByTeam, MONITOR_SIGNAL_STALE_MS, paneTreeReadOps, WORKER_STARTUP_EVIDENCE_POLL_INTERVAL_MS, WORKER_STARTUP_EVIDENCE_POLICIES, ENGAGED_PANE_RECHECK_TIMEOUT_ENV, MAX_ENGAGED_PANE_RECHECK_BUDGET_MS, CLAIM_ERROR_CAPTURE_MAX, CLAIM_ERROR_JSON_LINES_MAX, CLAIM_ERROR_LINE_MAX, CLAIM_ERROR_CODES, pendingRecoveryPanes, RECOVERY_OWNER_RETRY_DEADLINE_MS, BOOTSTRAP_RECOVERY_EVIDENCE_POLL_MS, BOOTSTRAP_RECOVERY_EVIDENCE_MAX_WAIT_MS, recoveryOwnerAttempts, TEAM_INSTANCE_FINAL_DISPOSAL_AUTHORIZATION, CIRCUIT_BREAKER_THRESHOLD, CircuitBreakerV2, CURSOR_RUNTIME_POLICY_SKIP_REASON, CURSOR_RUNTIME_POLICY_SKIP_PROVENANCE, CURSOR_DELEGATION_EVIDENCE_LINE;
 var init_runtime_v2 = __esm({
   "src/team/runtime-v2.ts"() {
     "use strict";
@@ -26870,6 +27323,7 @@ var init_runtime_v2 = __esm({
     init_contracts();
     init_model_contract();
     init_tmux_session();
+    init_pane_tree_read();
     init_herdr_session();
     init_pane_readiness();
     init_worker_bootstrap();
@@ -26905,6 +27359,10 @@ var init_runtime_v2 = __esm({
     orchestratorByTeam = /* @__PURE__ */ new Map();
     cadenceByTeam = /* @__PURE__ */ new Map();
     MONITOR_SIGNAL_STALE_MS = 3e4;
+    paneTreeReadOps = {
+      verifyTeamTargetOwnership: (target) => verifyTeamTargetOwnership(target),
+      capturePaneProcessTree: (identity, paneId) => capturePaneProcessTree(identity, paneId)
+    };
     WORKER_STARTUP_EVIDENCE_POLL_INTERVAL_MS = 250;
     WORKER_STARTUP_EVIDENCE_POLICIES = {
       // Claude's interactive transport can lose a submit, so retain the existing

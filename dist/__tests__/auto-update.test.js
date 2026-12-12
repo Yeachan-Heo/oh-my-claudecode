@@ -1247,6 +1247,7 @@ describe('auto-update reconciliation', () => {
         expect(result.success).toBe(true);
         expect(mockedExecSync).toHaveBeenCalledWith('npm install -g @anthropic-ai/claude-code@1.2.3', expect.objectContaining({
             windowsHide: true,
+            timeout: 600000,
         }));
         expect(mockedExecFileSync).not.toHaveBeenCalledWith('npm', ['install', '-g', '@anthropic-ai/claude-code@1.2.3'], expect.any(Object));
     });
@@ -1611,6 +1612,135 @@ describe('auto-update reconciliation', () => {
             expect(result?.message).toBe('Updated to 4.1.6, but runtime reconciliation timed out after 60 seconds. '
                 + 'Wait until no "omc update-reconcile" process is running, then run "omc update-reconcile --verbose" to finish runtime reconciliation.');
             expect(mockedWriteFileSync).not.toHaveBeenCalledWith(expect.stringContaining('.omc-version.json'), expect.stringContaining('"version": "4.1.6"'));
+        });
+    });
+    describe('npm install timeout on POSIX', () => {
+        const OMC_PATH = '/usr/local/bin/omc';
+        const CLAUDE_CODE_PACKAGE_JSON = '/usr/lib/node_modules/@anthropic-ai/claude-code/package.json';
+        const SH_TIMEOUT_MESSAGE = 'spawnSync /bin/sh ETIMEDOUT';
+        const MANUAL_STEPS = ' Please run manually:\n'
+            + '  npm install -g oh-my-claude-sisyphus@latest\n'
+            + 'Or use: /plugin install oh-my-claudecode\n'
+            + 'Error: ';
+        const NFS_HOME_INSTALL_MS = 253_546;
+        function timedOut(message) {
+            return Object.assign(new Error(message), { code: 'ETIMEDOUT', signal: 'SIGTERM' });
+        }
+        function arrangeUpdate({ installMs, restoreMs }) {
+            let claudeCodeInstalled = restoreMs !== undefined;
+            mockPlatform('linux');
+            mockedExistsSync.mockImplementation((path) => {
+                const normalized = String(path).replace(/\\/g, '/');
+                if (normalized === CLAUDE_CODE_PACKAGE_JSON) {
+                    return claudeCodeInstalled;
+                }
+                return !normalized.endsWith('/plugins/marketplaces/omc');
+            });
+            const readFile = mockedReadFileSync.getMockImplementation();
+            mockedReadFileSync.mockImplementation(((path, options) => String(path).replace(/\\/g, '/') === CLAUDE_CODE_PACKAGE_JSON
+                ? JSON.stringify({ version: '1.2.3' })
+                : readFile(path, options)));
+            vi.stubGlobal('fetch', vi.fn().mockResolvedValue({
+                ok: true,
+                json: async () => ({
+                    tag_name: 'v4.1.6',
+                    name: '4.1.6',
+                    published_at: '2026-02-10T00:00:00.000Z',
+                    html_url: 'https://example.com/release',
+                    body: 'notes',
+                    prerelease: false,
+                    draft: false,
+                }),
+            }));
+            mockedExecSync.mockImplementation((command, options) => {
+                if (command === 'npm root -g') {
+                    return '/usr/lib/node_modules\n';
+                }
+                if (command === 'npm install -g oh-my-claude-sisyphus@latest') {
+                    if ((options?.timeout || Infinity) < installMs) {
+                        throw timedOut(SH_TIMEOUT_MESSAGE);
+                    }
+                    claudeCodeInstalled = false;
+                    return '';
+                }
+                if (command.startsWith('which omc')) {
+                    return `${OMC_PATH}\n`;
+                }
+                throw new Error(`Unexpected execSync command: ${command}`);
+            });
+            mockedExecFileSync.mockImplementation((command, args, options) => {
+                if (command === 'npm' && args?.join(' ') === 'install -g @anthropic-ai/claude-code@1.2.3') {
+                    if ((options?.timeout || Infinity) < (restoreMs ?? 0)) {
+                        throw timedOut('spawnSync npm ETIMEDOUT');
+                    }
+                    claudeCodeInstalled = true;
+                    return '';
+                }
+                if (command === 'claude') {
+                    throw Object.assign(new Error('spawnSync claude ENOENT'), { code: 'ENOENT' });
+                }
+                if (command === OMC_PATH && args?.[0] === 'update-reconcile') {
+                    return '';
+                }
+                throw new Error(`Unexpected execFileSync command: ${command}`);
+            });
+        }
+        function enableSilentAutoUpdate() {
+            const readFile = mockedReadFileSync.getMockImplementation();
+            mockedReadFileSync.mockImplementation(((path, options) => String(path).endsWith('.omc-config.json')
+                ? JSON.stringify({ silentAutoUpdate: true })
+                : readFile(path, options)));
+        }
+        it('completes the update when npm install takes 253.5 s on an NFS home', async () => {
+            arrangeUpdate({ installMs: NFS_HOME_INSTALL_MS });
+            const result = await performUpdate({ verbose: false });
+            expect(result.success).toBe(true);
+            expect(mockedWriteFileSync).toHaveBeenCalledWith(expect.stringContaining('.omc-version.json'), expect.stringContaining('"version": "4.1.6"'));
+        });
+        it('completes the update when restoring global Claude Code takes 253.5 s', async () => {
+            arrangeUpdate({ installMs: 0, restoreMs: NFS_HOME_INSTALL_MS });
+            const result = await performUpdate({ verbose: false });
+            expect(result.success).toBe(true);
+            expect(mockedExecFileSync).toHaveBeenCalledWith('npm', ['install', '-g', '@anthropic-ai/claude-code@1.2.3'], expect.any(Object));
+        });
+        it('names the 600 s limit when npm install never finishes', async () => {
+            arrangeUpdate({ installMs: Infinity });
+            const result = await performUpdate({ verbose: false });
+            expect(result.success).toBe(false);
+            expect(result.message).toBe(`Update failed: Auto-update via npm timed out after 600 seconds.${MANUAL_STEPS}${SH_TIMEOUT_MESSAGE}`);
+            expect(mockedWriteFileSync).not.toHaveBeenCalledWith(expect.stringContaining('.omc-version.json'), expect.anything());
+        });
+        it('bounds npm install at 120 s when the unattended silent auto-update runs it', async () => {
+            arrangeUpdate({ installMs: NFS_HOME_INSTALL_MS });
+            enableSilentAutoUpdate();
+            const result = await silentAutoUpdate();
+            expect(result?.success).toBe(false);
+            expect(result?.message).toBe(`Update failed: Auto-update via npm timed out after 120 seconds.${MANUAL_STEPS}${SH_TIMEOUT_MESSAGE}`);
+        });
+        it('bounds the global Claude Code restore at 120 s when the unattended silent auto-update runs it', async () => {
+            arrangeUpdate({ installMs: 0, restoreMs: NFS_HOME_INSTALL_MS });
+            enableSilentAutoUpdate();
+            const result = await silentAutoUpdate();
+            expect(result?.success).toBe(false);
+            expect(result?.message).toBe('Updated to 4.1.6, but failed to restore global @anthropic-ai/claude-code');
+            expect(result?.errors).toEqual(['spawnSync npm ETIMEDOUT']);
+        });
+        it.each([
+            { step: 'npm install fails', failingCommand: 'npm install', error: new Error('Command failed: npm install -g oh-my-claude-sisyphus@latest') },
+            { step: 'a signal from outside stops npm install', failingCommand: 'npm install', error: Object.assign(new Error('Command failed: npm install -g oh-my-claude-sisyphus@latest'), { signal: 'SIGTERM', status: null }) },
+            { step: 'which omc times out after npm install finished', failingCommand: 'which omc', error: timedOut(SH_TIMEOUT_MESSAGE) },
+        ])('keeps the npm failure text when $step', async ({ failingCommand, error }) => {
+            arrangeUpdate({ installMs: 0 });
+            const execSyncImpl = mockedExecSync.getMockImplementation();
+            mockedExecSync.mockImplementation((command, options) => {
+                if (command.startsWith(failingCommand)) {
+                    throw error;
+                }
+                return execSyncImpl(command, options);
+            });
+            const result = await performUpdate({ verbose: false });
+            expect(result.success).toBe(false);
+            expect(result.message).toBe(`Update failed: Auto-update via npm failed.${MANUAL_STEPS}${error.message}`);
         });
     });
     it('uses standalone reconciliation flags outside plugin runtime', () => {
