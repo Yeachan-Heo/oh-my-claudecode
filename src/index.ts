@@ -17,7 +17,7 @@ import { resolve } from 'node:path';
 import { loadConfig, findContextFiles, loadContextFromFiles } from './config/loader.js';
 import { getAgentDefinitions, omcSystemPrompt } from './agents/definitions.js';
 import { getDefaultMcpServers, toSdkMcpFormat } from './mcp/servers.js';
-import { omcToolsServer, getOmcToolNames, getOmcToolsServer } from './mcp/omc-tools-server.js';
+import { omcToolsServer, getOmcToolNames } from './mcp/omc-tools-server.js';
 import { createMagicKeywordProcessor, detectMagicKeywords } from './features/magic-keywords.js';
 import { continuationSystemPromptAddition } from './features/continuation-enforcement.js';
 import { appendSkininthegamebrosGuidance } from './agents/skininthegamebros-guidance.js';
@@ -396,8 +396,7 @@ export function createOmcSession(options?: OmcOptions): OmcSession {
         agents,
         mcpServers: {
           ...toSdkMcpFormat(externalMcpServers),
-          // Conditionally include OMC tools server (may be null if async init not complete)
-          ...(omcToolsServer ? { 't': omcToolsServer as any } : {})
+          't': omcToolsServer as any
         },
         allowedTools,
         permissionMode: 'acceptEdits'
@@ -416,14 +415,8 @@ export function createOmcSession(options?: OmcOptions): OmcSession {
   };
 }
 
-/**
- * Create an OMC session with guaranteed tool server initialization.
- * Use this async version when you need custom MCP tool availability (e.g., in CLI commands).
- *
- * For existing synchronous consumers, use the synchronous createOmcSession() instead.
- */
+/** Promise-based counterpart with the same ready in-process server. */
 export async function createOmcSessionAsync(options?: OmcOptions): Promise<OmcSession> {
-  await getOmcToolsServer();
   return createOmcSession(options);
 }
 

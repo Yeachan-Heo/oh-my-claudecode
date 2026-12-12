@@ -22,9 +22,7 @@ import {
   loadConfig,
   getConfigPaths,
 } from '../config/loader.js';
-// Lazy-import createOmcSession to avoid bundling the SDK in cli.cjs
-// The SDK is only loaded if someone runs the info or test-prompt commands
-// import { createOmcSession } from '../index.js';
+
 import {
   checkForUpdates,
   performUpdate,

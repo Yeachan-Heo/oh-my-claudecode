@@ -17,8 +17,6 @@ const sharedExternal = [
   // Avoid bundling jsonc-parser's UMD internals
   'jsonc-parser',
   // Avoid bundling the Agent SDK and its vulnerable fast-uri in the CLI bundle.
-  // The SDK is only needed by the MCP server (bridge/mcp-server.cjs), not by the CLI itself.
-  // The CLI should remain lightweight for command-line operations.
   '@anthropic-ai/claude-agent-sdk',
 ];
 
@@ -30,6 +28,18 @@ const cliConfig = {
   target: 'node18',
   format: 'cjs',
   outfile,
+  // Keep the session factory in the published ESM library. Bundling it here
+  // would turn its static SDK import into require(esm) on older Node versions.
+  plugins: [{
+    name: 'external-session-entry',
+    setup(build) {
+      build.onResolve({ filter: /^\.\.\/index\.js$/ }, ({ importer, kind }) => {
+        if (kind === 'dynamic-import' && /[/\\]src[/\\]cli[/\\]index\.ts$/.test(importer)) {
+          return { path: '../dist/index.js', external: true };
+        }
+      });
+    },
+  }],
   // Inject import.meta.url polyfill for CJS format
   banner: {
     js: 'const importMetaUrl = require("url").pathToFileURL(__filename);',

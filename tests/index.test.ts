@@ -1,18 +1,50 @@
 /**
- * Tests for OMC session factory and deferred MCP initialization
+ * Tests for OMC session factories and the eager MCP singleton
  *
- * Verifies that createOmcSessionAsync() properly waits for MCP server initialization
- * before returning the session, and that getOmcToolsServer() returns a usable server.
+ * Verifies that the first synchronous session has a usable MCP server and that
+ * synchronous and asynchronous callers share the same server.
  *
- * Issue #5055: These tests ensure async initialization does not break existing
- * synchronous consumers and that async consumers get properly initialized servers.
+ * Issue #5055: A cold Node process prevents warmed module caches from hiding
+ * regressions in the synchronous initialization contract.
  */
 
+import { spawnSync } from 'node:child_process';
 import { describe, it, expect, vi } from 'vitest';
 import { createOmcSessionAsync, createOmcSession } from '../src/index.js';
 
-describe('OMC session factory and deferred initialization', () => {
-  it('shares the same server across concurrent cold starts and synchronous callers', async () => {
+describe('OMC session factories and eager MCP initialization', () => {
+  it('provides a usable SDK server in the first synchronous session in a cold Node process', () => {
+    const result = spawnSync(process.execPath, [
+      '--import', 'tsx', '--input-type=module', '--eval', `
+        import assert from 'node:assert/strict';
+        import { createOmcSession, createOmcSessionAsync } from './src/index.ts';
+
+        // No await or asynchronous factory call may precede these assertions.
+        const syncSession = createOmcSession();
+        const server = syncSession.queryOptions.options.mcpServers['t'];
+        assert.ok(server);
+        assert.equal(server.type, 'sdk');
+        assert.equal(server.name, 't');
+        assert.ok(server.instance);
+        assert.equal(typeof server.instance.connect, 'function');
+        assert.equal(typeof server.instance.close, 'function');
+
+        const asyncSession = await createOmcSessionAsync();
+        assert.strictEqual(asyncSession.queryOptions.options.mcpServers['t'], server);
+        assert.strictEqual(createOmcSession().queryOptions.options.mcpServers['t'], server);
+      `,
+    ], {
+      cwd: new URL('../', import.meta.url),
+      encoding: 'utf8',
+      timeout: 30000,
+    });
+
+    expect(result.error).toBeUndefined();
+    expect(result.signal, result.stderr).toBeNull();
+    expect(result.status, result.stderr).toBe(0);
+  }, 35000);
+
+  it('shares the same singleton across concurrent getOmcToolsServer calls', async () => {
     vi.resetModules();
     const tools = await import('../src/mcp/omc-tools-server.js');
     const [first, second] = await Promise.all([
@@ -127,13 +159,18 @@ describe('OMC session factory and deferred initialization', () => {
       expect(asyncSession.queryOptions.options.cwd).toBeDefined();
     });
 
-    it('async should have initialized MCP server while sync may not', async () => {
+    it('sync and async sessions should share the initialized MCP server', async () => {
       const syncSession = createOmcSession();
+      const syncServer = syncSession.queryOptions.options.mcpServers['t'];
+      expect(syncServer).toBeDefined();
+      expect(syncServer).not.toBeNull();
+      expect(syncServer).toMatchObject({ type: 'sdk', name: 't' });
       const asyncSession = await createOmcSessionAsync();
 
-      // Async session MUST have initialized MCP server
+      // Both factories must expose the same ready singleton.
       expect(asyncSession.queryOptions.options.mcpServers['t']).toBeDefined();
       expect(asyncSession.queryOptions.options.mcpServers['t']).not.toBeNull();
+      expect(asyncSession.queryOptions.options.mcpServers['t']).toBe(syncServer);
 
       expect(syncSession.queryOptions.options.cwd).toBe(asyncSession.queryOptions.options.cwd);
       expect(createOmcSession().queryOptions.options.mcpServers['t'])
