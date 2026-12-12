@@ -20,8 +20,7 @@
 //   M5: v2 gate via default-on runtime-v2 flag semantics.
 //   M6: persisted SHA state + restart recovery.
 //
-// All git invocations go through `execFileSync` (sync) so vitest can mock the
-// node:child_process module via `vi.mock(...)` without spawning real processes.
+// Only drain runs Git asynchronously, under one deadline shared by all workers.
 //
 // ## Plan divergences
 //
@@ -64,7 +63,11 @@ import { getOmcRoot } from '../lib/worktree-paths.js';
 import { isRuntimeV2Enabled } from './runtime-flags.js';
 import { sanitizeName } from './tmux-session.js';
 import { listTeamWorktrees, getWorktreePath, getBranchName } from './git-worktree.js';
-import { checkMergeConflicts, mergeWorkerBranch, validateBranchName, configureHarnessMergeAttributes } from './merge-coordinator.js';
+import { createDrainGit, DrainTimeout } from './drain-git.js';
+import {
+  checkDrainConflicts, checkMergeConflicts, configureHarnessMergeAttributes,
+  mergeWorkerBranch, mergeWorkerBranchDuringDrain, validateBranchName,
+} from './merge-coordinator.js';
 import { appendToInbox } from './worker-bootstrap.js';
 import { appendToLeaderInbox, ensureLeaderInbox } from './leader-inbox.js';
 import {
@@ -146,7 +149,8 @@ interface WorkerTips {
   leaderSha: string;
 }
 
-type PendingReason = 'worker-base-unknown' | 'rebase-in-progress' | 'merge-conflict' | 'drain-timeout';
+type PendingReason = 'worker-base-unknown' | 'rebase-in-progress' | 'merge-conflict' | 'git-error' | 'drain-timeout';
+type Drain = ReturnType<typeof createDrainGit>;
 
 const DEFAULT_POLL_INTERVAL_MS = 1000;
 const DEFAULT_DRAIN_TIMEOUT_MS = 10000;
@@ -214,6 +218,7 @@ export type OrchestratorEventType =
   | 'commit_observed'
   | 'merge_attempted'
   | 'merge_succeeded'
+  | 'git_error'
   | 'merge_conflict'
   | 'rebase_triggered'
   | 'rebase_skipped_in_progress'
@@ -261,7 +266,7 @@ function createMutex(): <T>(fn: () => Promise<T>) => Promise<T> {
 }
 
 // ---------------------------------------------------------------------------
-// Git helpers (all sync; mockable via vi.mock('node:child_process'))
+// Git helpers
 // ---------------------------------------------------------------------------
 
 function gitOutput(cwd: string, ...args: string[]): string {
@@ -273,14 +278,17 @@ function gitOutput(cwd: string, ...args: string[]): string {
   }).trim();
 }
 
-function gitRevParseHead(repoRoot: string, branch: string): string {
-  const sha = gitOutput(repoRoot, 'rev-parse', `refs/heads/${branch}`);
+async function gitRevParseHead(repoRoot: string, branch: string, drain?: Drain): Promise<string> {
+  const sha = await (drain?.git ?? gitOutput)(repoRoot, 'rev-parse', `refs/heads/${branch}`);
   if (!sha) throw new Error(`Could not resolve branch ${branch}`);
   return sha;
 }
 
 function rebaseStateDir(worktreePath: string): string | undefined {
-  const gitDir = gitOutput(worktreePath, 'rev-parse', '--absolute-git-dir');
+  return rebaseStateIn(gitOutput(worktreePath, 'rev-parse', '--absolute-git-dir'));
+}
+
+function rebaseStateIn(gitDir: string): string | undefined {
   if (!gitDir) throw new Error('Could not resolve worktree Git directory');
   const mergeDir = join(gitDir, 'rebase-merge');
   if (statSync(mergeDir, { throwIfNoEntry: false })?.isDirectory()) return mergeDir;
@@ -322,11 +330,18 @@ function ensureMergerWorktree(repoRoot: string, mergerPath: string, leaderBranch
   });
 }
 
-function fetchLeaderBranch(worktreePath: string, leaderBranch: string): void {
+async function fetchLeaderBranch(worktreePath: string, leaderBranch: string, drain?: Drain): Promise<void> {
+  // A local-only team can merge without origin. A configured remote failing during drain is actionable.
+  const args = ['fetch', '--no-tags', 'origin', leaderBranch];
+  if (drain) {
+    const remotes = await drain.git(worktreePath, 'remote');
+    if (remotes.split('\n').includes('origin')) await drain.git(worktreePath, ...args);
+    return;
+  }
   try {
-    gitOutput(worktreePath, 'fetch', '--no-tags', 'origin', leaderBranch);
+    gitOutput(worktreePath, ...args);
   } catch {
-    // Offline repositories can still merge and rebase against local refs.
+    // Polling can still merge and rebase offline against local refs.
   }
 }
 
@@ -420,9 +435,9 @@ export async function startMergeOrchestrator(
     return isCurrentWorker(entry) && (deadline === undefined ? !stopped : Date.now() < deadline);
   }
 
-  function isAncestor(ancestor: string, descendant: string): boolean {
+  async function isAncestor(ancestor: string, descendant: string, drain?: Drain): Promise<boolean> {
     try {
-      gitOutput(config.repoRoot, 'merge-base', '--is-ancestor', '--', ancestor, descendant);
+      await (drain?.git ?? gitOutput)(config.repoRoot, 'merge-base', '--is-ancestor', '--', ancestor, descendant);
       return true;
     } catch (err) {
       if ((err as { status?: number }).status === 1) return false;
@@ -430,15 +445,15 @@ export async function startMergeOrchestrator(
     }
   }
 
-  function readTips(entry: WorkerEntry): WorkerTips {
+  async function readTips(entry: WorkerEntry, drain?: Drain): Promise<WorkerTips> {
     return {
-      workerSha: gitRevParseHead(config.repoRoot, entry.workerBranch),
-      leaderSha: gitRevParseHead(config.repoRoot, leaderBranchName),
+      workerSha: await gitRevParseHead(config.repoRoot, entry.workerBranch, drain),
+      leaderSha: await gitRevParseHead(config.repoRoot, leaderBranchName, drain),
     };
   }
 
-  function tipsMatch(entry: WorkerEntry, tips: WorkerTips): boolean {
-    const current = readTips(entry);
+  async function tipsMatch(entry: WorkerEntry, tips: WorkerTips, drain?: Drain): Promise<boolean> {
+    const current = await readTips(entry, drain);
     return current.workerSha === tips.workerSha && current.leaderSha === tips.leaderSha;
   }
 
@@ -450,20 +465,21 @@ export async function startMergeOrchestrator(
     return true;
   }
 
-  function isInheritedTip(entry: WorkerEntry, workerSha: string): boolean {
+  async function isInheritedTip(entry: WorkerEntry, workerSha: string, drain?: Drain): Promise<boolean> {
     const inheritedSha = entry.rebaseBaseSha;
     if (!inheritedSha) return false;
     try {
-      return isAncestor(workerSha, inheritedSha);
+      return await isAncestor(workerSha, inheritedSha, drain);
     } catch (err) {
+      if (err instanceof DrainTimeout) throw err;
       // A reset to a newly verified base can leave the previous rebase target unreachable.
-      const object = execFileSync('git', ['cat-file', '--batch-check'], {
-        cwd: config.repoRoot,
-        input: inheritedSha + '\n',
-        encoding: 'utf-8',
-        stdio: 'pipe',
-        windowsHide: true,
-      }).trim();
+      const args = ['cat-file', '--batch-check'];
+      const input = inheritedSha + '\n';
+      const object = drain
+        ? await drain.run(config.repoRoot, args, input)
+        : execFileSync('git', args, {
+          cwd: config.repoRoot, input, encoding: 'utf-8', stdio: 'pipe', windowsHide: true,
+        }).trim();
       if (object !== inheritedSha + ' missing') throw err;
       entry.rebaseBaseSha = undefined;
       if (entry.baseSha === inheritedSha) entry.baseSha = undefined;
@@ -471,20 +487,21 @@ export async function startMergeOrchestrator(
     }
   }
 
-  function workerStatus(
+  async function workerStatus(
     entry: WorkerEntry,
     tips: WorkerTips,
     freshWorktreeBaseSha?: string,
-  ): 'integrated' | 'inherited' | 'eligible' | 'unknown' {
+    drain?: Drain,
+  ): Promise<'integrated' | 'inherited' | 'eligible' | 'unknown'> {
     const { workerSha, leaderSha } = tips;
-    if (isAncestor(workerSha, leaderSha)) {
+    if (await isAncestor(workerSha, leaderSha, drain)) {
       entry.baseSha = workerSha;
       entry.consecutiveFailures = 0;
       return 'integrated';
     }
-    if (isInheritedTip(entry, workerSha)) return 'inherited';
+    if (await isInheritedTip(entry, workerSha, drain)) return 'inherited';
     const baseSha = freshWorktreeBaseSha ?? entry.baseSha;
-    if (baseSha && isAncestor(baseSha, workerSha) && isAncestor(baseSha, leaderSha)) {
+    if (baseSha && await isAncestor(baseSha, workerSha, drain) && await isAncestor(baseSha, leaderSha, drain)) {
       entry.baseSha = baseSha;
       return 'eligible';
     }
@@ -509,8 +526,8 @@ export async function startMergeOrchestrator(
         }
         if (other.rebase || isHookPaused(wtPath)) continue;
 
-        const tips = readTips(other);
-        const status = workerStatus(other, tips);
+        const tips = await readTips(other);
+        const status = await workerStatus(other, tips);
         if (status !== 'integrated' && status !== 'eligible') continue;
         await logEvent({ type: 'rebase_triggered', worker: other.workerName });
 
@@ -518,8 +535,8 @@ export async function startMergeOrchestrator(
         await pauseHookViaSentinel(wtPath);
         pausedHere = true;
         if (!canProcess(other)) continue;
-        fetchLeaderBranch(wtPath, config.leaderBranch);
-        if (!canProcess(other) || !isHookPaused(wtPath) || rebaseStateDir(wtPath) || !tipsMatch(other, tips)
+        await fetchLeaderBranch(wtPath, config.leaderBranch);
+        if (!canProcess(other) || !isHookPaused(wtPath) || rebaseStateDir(wtPath) || !await tipsMatch(other, tips)
             || gitOutput(wtPath, 'symbolic-ref', '--quiet', 'HEAD') !== `refs/heads/${other.workerBranch}`) {
           continue;
         }
@@ -564,8 +581,8 @@ export async function startMergeOrchestrator(
         }
 
         other.baseSha = undefined;
-        const rebased = readTips(other);
-        if (rebased.leaderSha === tips.leaderSha && isAncestor(tips.leaderSha, rebased.workerSha)) {
+        const rebased = await readTips(other);
+        if (rebased.leaderSha === tips.leaderSha && await isAncestor(tips.leaderSha, rebased.workerSha)) {
           other.baseSha = tips.leaderSha;
           other.rebaseBaseSha = tips.leaderSha;
         }
@@ -608,15 +625,19 @@ export async function startMergeOrchestrator(
     });
   }
 
-  async function processWorker(entry: WorkerEntry, deadline?: number): Promise<PendingReason | undefined> {
+  async function processWorker(entry: WorkerEntry, drain?: Drain): Promise<PendingReason | undefined> {
     return mutex(async () => {
+      const deadline = drain?.deadline;
       if (!canProcess(entry, deadline)) return 'drain-timeout';
-      const draining = deadline !== undefined;
+      const git = drain?.git ?? gitOutput;
       const wtPath = entry.workerWorktreePath;
+      const rebaseDir = async () => rebaseStateIn(await git(wtPath, 'rev-parse', '--absolute-git-dir'));
+      const onLeader = async () => await git(mergerPath, 'symbolic-ref', '--quiet', 'HEAD') === leaderRef;
       let workerSha: string;
       try {
-        workerSha = gitRevParseHead(config.repoRoot, entry.workerBranch);
+        workerSha = await gitRevParseHead(config.repoRoot, entry.workerBranch, drain);
       } catch (err) {
+        if (err instanceof DrainTimeout) return 'drain-timeout';
         entry.consecutiveFailures += 1;
         await logEvent({
           type: 'commit_observed',
@@ -627,39 +648,39 @@ export async function startMergeOrchestrator(
       }
 
       const wasPaused = entry.rebase !== undefined || isHookPaused(wtPath);
-      const idle = !draining && workerSha === entry.lastObservedSha && !wasPaused;
+      const idle = !drain && workerSha === entry.lastObservedSha && !wasPaused;
       if (idle && workerSha === entry.baseSha) return;
       try {
-        const tips = { workerSha, leaderSha: gitRevParseHead(config.repoRoot, leaderBranchName) };
+        const tips = { workerSha, leaderSha: await gitRevParseHead(config.repoRoot, leaderBranchName, drain) };
         if (idle && tips.leaderSha === entry.lastCheckedLeaderSha) return;
 
         if (observeTip(entry, workerSha)) {
           await logEvent({ type: 'commit_observed', worker: entry.workerName, data: { sha: workerSha } });
           if (!canProcess(entry, deadline)) return 'drain-timeout';
-          if (!tipsMatch(entry, tips)) return 'worker-base-unknown';
+          if (!await tipsMatch(entry, tips, drain)) return 'worker-base-unknown';
         }
 
-        if (rebaseStateDir(wtPath)) {
+        if (await rebaseDir()) {
           if (!entry.rebase) entry.baseSha = undefined;
-          if (isAncestor(workerSha, tips.leaderSha) || isInheritedTip(entry, workerSha)) return;
+          if (await isAncestor(workerSha, tips.leaderSha, drain) || await isInheritedTip(entry, workerSha, drain)) return;
           return 'rebase-in-progress';
         }
         if (wasPaused) {
-          await handleRebaseResolution(entry, workerSha, deadline);
+          await handleRebaseResolution(entry, workerSha, drain);
           if (!canProcess(entry, deadline)) return 'drain-timeout';
-          if (!tipsMatch(entry, tips)) return 'worker-base-unknown';
-          if (isHookPaused(wtPath) || rebaseStateDir(wtPath)) return 'rebase-in-progress';
+          if (!await tipsMatch(entry, tips, drain)) return 'worker-base-unknown';
+          if (isHookPaused(wtPath) || await rebaseDir()) return 'rebase-in-progress';
         }
 
-        const status = workerStatus(entry, tips);
-        if (status === 'integrated' || status === 'inherited' || (status === 'unknown' && !draining)) {
+        const status = await workerStatus(entry, tips, undefined, drain);
+        if (status === 'integrated' || status === 'inherited' || (status === 'unknown' && !drain)) {
           entry.lastCheckedLeaderSha = tips.leaderSha;
           return status === 'unknown' ? 'worker-base-unknown' : undefined;
         }
 
         if (status === 'eligible') {
           await logEvent({ type: 'merge_attempted', worker: entry.workerName, data: { targetSha: workerSha } });
-          if (!tipsMatch(entry, tips) || gitOutput(mergerPath, 'symbolic-ref', '--quiet', 'HEAD') !== leaderRef) {
+          if (!await tipsMatch(entry, tips, drain) || !await onLeader()) {
             return 'worker-base-unknown';
           }
         }
@@ -667,54 +688,61 @@ export async function startMergeOrchestrator(
 
         // The conflict preview reads attributes from the merger worktree.
         if (status === 'eligible') {
-          gitOutput(mergerPath, 'reset', '--hard', leaderRef);
+          await git(mergerPath, 'reset', '--hard', leaderRef);
         } else {
           // Refresh the scratch index and files without writing the shared leader ref.
-          gitOutput(mergerPath, 'read-tree', '--reset', '-u', tips.leaderSha);
+          await git(mergerPath, 'read-tree', '--reset', '-u', tips.leaderSha);
         }
 
         // Check the same commits even for unknown work, so drain can hand off actual conflicts.
-        const conflicts = checkMergeConflicts(workerSha, tips.leaderSha, mergerPath);
+        const conflicts = drain
+          ? await checkDrainConflicts(workerSha, tips.leaderSha, mergerPath, drain.git)
+          : checkMergeConflicts(workerSha, tips.leaderSha, mergerPath);
         if (conflicts.length > 0) {
-          if (!tipsMatch(entry, tips)) return 'worker-base-unknown';
-          if (status === 'eligible' && rebaseStateDir(wtPath)) return 'rebase-in-progress';
-          const mergeBaseSha = gitOutput(config.repoRoot, 'merge-base', '--', tips.leaderSha, workerSha);
+          if (!await tipsMatch(entry, tips, drain)) return 'worker-base-unknown';
+          if (status === 'eligible' && await rebaseDir()) return 'rebase-in-progress';
+          const mergeBaseSha = await git(config.repoRoot, 'merge-base', '--', tips.leaderSha, workerSha);
           entry.lastCheckedLeaderSha = tips.leaderSha;
           await reportMergeConflict(entry, conflicts, mergeBaseSha || 'unknown');
-          return draining && !tipsMatch(entry, tips) ? 'worker-base-unknown' : 'merge-conflict';
+          return drain && !await tipsMatch(entry, tips, drain) ? 'worker-base-unknown' : 'merge-conflict';
         }
         if (status === 'unknown') return 'worker-base-unknown';
 
-        fetchLeaderBranch(mergerPath, config.leaderBranch);
-        if (rebaseStateDir(wtPath)) return 'rebase-in-progress';
-        if (isHookPaused(wtPath) || !tipsMatch(entry, tips)
-            || gitOutput(mergerPath, 'symbolic-ref', '--quiet', 'HEAD') !== leaderRef) {
+        await fetchLeaderBranch(mergerPath, config.leaderBranch, drain);
+        if (await rebaseDir()) return 'rebase-in-progress';
+        if (isHookPaused(wtPath) || !await tipsMatch(entry, tips, drain) || !await onLeader()) {
           return 'worker-base-unknown';
         }
         if (!canProcess(entry, deadline)) return 'drain-timeout';
 
         // Checkout can run a hook. Check the worker phase again at the actual merge.
-        const result = mergeWorkerBranch(entry.workerBranch, config.leaderBranch, mergerPath, {
-          ...tips,
-          canMerge: () => !isHookPaused(wtPath) && !rebaseStateDir(wtPath)
-            && gitOutput(mergerPath, 'symbolic-ref', '--quiet', 'HEAD') === leaderRef
-            && canProcess(entry, deadline),
-        });
+        const result = drain
+          ? await mergeWorkerBranchDuringDrain(entry.workerBranch, config.leaderBranch, mergerPath, {
+            ...tips,
+            canMerge: async () => !await rebaseDir() && await onLeader()
+              && !isHookPaused(wtPath) && canProcess(entry, deadline),
+          }, drain.git)
+          : mergeWorkerBranch(entry.workerBranch, config.leaderBranch, mergerPath, {
+            ...tips,
+            canMerge: () => !isHookPaused(wtPath) && !rebaseStateDir(wtPath)
+              && gitOutput(mergerPath, 'symbolic-ref', '--quiet', 'HEAD') === leaderRef
+              && canProcess(entry),
+          });
         if (!result) {
           if (!canProcess(entry, deadline)) return 'drain-timeout';
-          return rebaseStateDir(wtPath) ? 'rebase-in-progress' : 'worker-base-unknown';
+          return await rebaseDir() ? 'rebase-in-progress' : 'worker-base-unknown';
         }
         if (!result.success) {
           entry.lastCheckedLeaderSha = tips.leaderSha;
           const files = result.conflicts.length ? result.conflicts : ['(merge failed after clean check)'];
           await reportMergeConflict(entry, files, 'unknown');
-          return draining && !tipsMatch(entry, tips) ? 'worker-base-unknown' : 'merge-conflict';
+          return drain && !await tipsMatch(entry, tips, drain) ? 'worker-base-unknown' : 'merge-conflict';
         }
 
         // A post-merge hook can undo the merge before Git returns.
         entry.baseSha = undefined;
-        const mergedLeaderSha = gitRevParseHead(config.repoRoot, leaderBranchName);
-        if (!isAncestor(workerSha, mergedLeaderSha)) return 'worker-base-unknown';
+        const mergedLeaderSha = await gitRevParseHead(config.repoRoot, leaderBranchName, drain);
+        if (!await isAncestor(workerSha, mergedLeaderSha, drain)) return 'worker-base-unknown';
         entry.baseSha = workerSha;
         entry.consecutiveFailures = 0;
         await logEvent({
@@ -724,53 +752,59 @@ export async function startMergeOrchestrator(
         });
 
         if (!canProcess(entry, deadline)) return 'drain-timeout';
-        if (draining) {
-          const current = readTips(entry);
+        if (drain) {
+          const current = await readTips(entry, drain);
           observeTip(entry, current.workerSha);
-          if (!isAncestor(current.workerSha, current.leaderSha)) return 'worker-base-unknown';
+          if (!await isAncestor(current.workerSha, current.leaderSha, drain)) return 'worker-base-unknown';
           entry.baseSha = current.workerSha;
         } else {
           await fanOutRebase(entry.workerName);
         }
         return undefined;
       } catch (err) {
+        if (err instanceof DrainTimeout) return 'drain-timeout';
         entry.consecutiveFailures += 1;
         await logEvent({
-          type: 'merge_conflict',
+          type: drain ? 'git_error' : 'merge_conflict',
           worker: entry.workerName,
           reason: `git_check_failed:${err instanceof Error ? err.message : String(err)}`,
         });
-        return 'worker-base-unknown';
+        return drain ? 'git-error' : 'worker-base-unknown';
       }
     });
   }
 
-  async function handleRebaseResolution(entry: WorkerEntry, workerSha: string, deadline?: number): Promise<void> {
+  async function handleRebaseResolution(entry: WorkerEntry, workerSha: string, drain?: Drain): Promise<void> {
+    const git = drain?.git ?? gitOutput;
     const rebase = entry.rebase;
     if (rebase && workerSha !== rebase.originalSha) {
       entry.baseSha = undefined;
       try {
-        if (rebase.onto && isAncestor(rebase.onto, workerSha)) {
+        if (rebase.onto && await isAncestor(rebase.onto, workerSha, drain)) {
           entry.baseSha = rebase.onto;
           entry.rebaseBaseSha = rebase.onto;
         }
-      } catch {
+      } catch (err) {
+        if (err instanceof DrainTimeout) throw err;
         // An unverified tip can still resume cadence once Git leaves the rebase.
       }
     }
     entry.rebase = undefined;
     // Audit dirty files before cadence can include them in an auto-commit.
     try {
-      const status = gitOutput(entry.workerWorktreePath, 'status', '--porcelain');
+      const status = await git(entry.workerWorktreePath, 'status', '--porcelain');
       const dirtyFiles = status.split('\n').map((line) => line.trim().replace(/^\S+\s+/, '')).filter(Boolean);
       if (dirtyFiles.length > 0) {
         const audit = `## Auto-commit audit: the following files were modified during rebase pause and will be folded into the next auto-commit:\n${dirtyFiles.map((f) => `- \`${f}\``).join('\n')}`;
         await appendToInbox(config.teamName, entry.workerName, audit, config.cwd).catch(() => undefined);
       }
-    } catch {
+    } catch (err) {
+      if (err instanceof DrainTimeout) throw err;
       // Status failed. Resume cadence if Git confirms there is no active rebase.
     }
-    if (!canProcess(entry, deadline) || rebaseStateDir(entry.workerWorktreePath)) return;
+    if (!canProcess(entry, drain?.deadline)) return;
+    const gitDir = await git(entry.workerWorktreePath, 'rev-parse', '--absolute-git-dir');
+    if (rebaseStateIn(gitDir) || !canProcess(entry, drain?.deadline)) return;
     await resumeHookViaSentinel(entry.workerWorktreePath);
     await logEvent({ type: 'rebase_resolved', worker: entry.workerName });
   }
@@ -817,10 +851,10 @@ export async function startMergeOrchestrator(
         consecutiveFailures: 0,
       };
       try {
-        entry.lastObservedSha = gitRevParseHead(config.repoRoot, workerBranch);
+        entry.lastObservedSha = await gitRevParseHead(config.repoRoot, workerBranch);
         if (!rebaseStateDir(workerWorktreePath)) {
-          const leaderSha = gitRevParseHead(config.repoRoot, leaderBranchName);
-          const status = workerStatus(
+          const leaderSha = await gitRevParseHead(config.repoRoot, leaderBranchName);
+          const status = await workerStatus(
             entry,
             { workerSha: entry.lastObservedSha, leaderSha },
             freshWorktreeBaseSha,
@@ -831,6 +865,7 @@ export async function startMergeOrchestrator(
       } catch {
         // A live tip can be reconciled on a later poll or drain when Git is readable.
       }
+      if (stopped || !ownsService() || workers.has(workerName)) return;
       workers.set(workerName, entry);
       persistState();
     },
@@ -851,26 +886,16 @@ export async function startMergeOrchestrator(
 
       const deadline = Date.now() + drainTimeoutMs;
       const unmerged: Array<{ workerName: string; reason: string }> = [];
-      for (const entry of workers.values()) {
-        if (!isCurrentWorker(entry)) continue;
-        const remaining = deadline - Date.now();
-        if (remaining <= 0) {
-          unmerged.push({ workerName: entry.workerName, reason: 'drain-timeout' });
-          continue;
-        }
-        let timer: ReturnType<typeof setTimeout> | undefined;
-        try {
-          const reason = await Promise.race([
-            processWorker(entry, deadline),
-            new Promise<'drain-timeout'>((resolve) => {
-              timer = setTimeout(() => resolve('drain-timeout'), remaining);
-              timer.unref?.();
-            }),
-          ]);
+      const drain = createDrainGit(deadline);
+      try {
+        for (const entry of workers.values()) {
+          if (!isCurrentWorker(entry)) continue;
+          const reason = Date.now() >= deadline ? 'drain-timeout'
+            : await Promise.race([processWorker(entry, drain), drain.timeout]);
           if (reason && isCurrentWorker(entry)) unmerged.push({ workerName: entry.workerName, reason });
-        } finally {
-          clearTimeout(timer);
         }
+      } finally {
+        drain.dispose();
       }
 
       // Audit any unmerged drain residue.

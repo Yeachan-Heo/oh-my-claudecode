@@ -257,6 +257,130 @@ describe('M6: restart recovery', () => {
     expect(events().filter((event) => event.type === 'merge_attempted')).toHaveLength(1);
   });
 
+  it.skipIf(process.platform === 'win32').each(['reset', 'fetch', 'merge'])(
+    'bounds Git %s by the remaining drain budget and preserves the worker for restart',
+    async (step) => {
+      const { repoRoot, leaderBranch } = config;
+      const worker = fixture.workers[0];
+      const base = fixture.getBranchSha(leaderBranch);
+      config.drainTimeoutMs = 1000;
+      const handle = await start();
+      await handle.registerWorker(worker.name);
+      await handle.registerWorker('worker-2');
+      const sha = await fixture.commitFile(worker.name, 'pending.txt', 'pending work\n');
+      const queued = await fixture.commitFile('worker-2', 'queued.txt', 'queued work\n');
+      const merger = handle.getState().mergerWorktreePath;
+      const pidFile = join(repoRoot, 'slow-git.pids');
+      vi.stubEnv('OMC_TEST_PID_FILE', pidFile);
+      const slow = [
+        'trap "" TERM',
+        'echo "$PPID $$" > "$OMC_TEST_PID_FILE"',
+        'sleep 1.5',
+        'touch "$OMC_TEST_PID_FILE.finished"',
+      ].join('\n');
+      if (step === 'reset') {
+        // A smudge filter runs while reset holds the merger index lock.
+        const filter = join(repoRoot, 'slow-filter');
+        writeFileSync(filter, '#!/bin/sh\n' + slow + '\ncat\n', { mode: 0o755 });
+        git(repoRoot, 'config', 'filter.slow.smudge', filter);
+        writeFileSync(join(merger, '.gitattributes'), 'README.md filter=slow\n');
+        rmSync(join(merger, 'README.md'));
+      } else {
+        const upload = join(repoRoot, 'upload-pack');
+        writeFileSync(upload, [
+          '#!/bin/sh',
+          step === 'fetch' ? slow : 'sleep 0.6',
+          'exec git-upload-pack "$@"',
+          '',
+        ].join('\n'), { mode: 0o755 });
+        git(repoRoot, 'remote', 'add', 'origin', repoRoot);
+        git(repoRoot, 'config', 'remote.origin.uploadpack', upload);
+        if (step === 'merge') installGitHook('pre-merge-commit', 'exec >/dev/null 2>&1\n' + slow);
+      }
+
+      const startTime = Date.now();
+      const result = await drain(handle);
+      const elapsed = Date.now() - startTime;
+      expect(result.unmerged).toEqual([
+        { workerName: worker.name, reason: 'drain-timeout' },
+        { workerName: 'worker-2', reason: 'drain-timeout' },
+      ]);
+      expect(elapsed).toBeGreaterThanOrEqual(950);
+      expect(elapsed).toBeLessThan(1400);
+      const snapshot = () => [
+        fixture.getBranchSha(leaderBranch),
+        git(repoRoot, 'ls-files', '--stage'),
+        git(merger, 'ls-files', '--stage'),
+      ];
+      const atReturn = snapshot();
+      expect(atReturn[0]).toBe(base);
+      const pids = readFileSync(pidFile, 'utf-8').trim().split(' ').map(Number);
+      for (const pid of pids) {
+        await vi.waitFor(() => expect(() => process.kill(pid, 0)).toThrow(/ESRCH/), { timeout: 500 });
+      }
+      // Wait past the hook's natural finish to catch late writes from surviving descendants.
+      await new Promise(resolve => setTimeout(resolve, 1550));
+      expect(snapshot()).toEqual(atReturn);
+      expect(existsSync(pidFile + '.finished')).toBe(false);
+      expect(fixture.getBranchSha(worker.branch)).toBe(sha);
+      expect(git(worker.worktreePath, 'rev-parse', 'HEAD')).toBe(sha);
+      expect(ancestryStatus(sha)).toBe(1);
+      expect(ancestryStatus(queued)).toBe(1);
+      expect(events().some(event => event.type === 'merge_conflict')).toBe(false);
+      if (step === 'reset') git(repoRoot, 'config', '--unset-all', 'filter.slow.smudge');
+      else git(repoRoot, 'remote', 'remove', 'origin');
+      if (step === 'merge') git(repoRoot, 'config', '--unset-all', 'core.hooksPath');
+      expect(existsSync(join(git(merger, 'rev-parse', '--absolute-git-dir'), 'index.lock'))).toBe(false);
+      // A persisted observation alone cannot establish the worker's base after restart.
+      const recovered = await start();
+      await recovered.registerWorker(worker.name);
+      expect(await drain(recovered)).toEqual({
+        unmerged: [{ workerName: worker.name, reason: 'worker-base-unknown' }],
+      });
+      expect(fixture.getBranchSha(worker.branch)).toBe(sha);
+      const restarted = await start();
+      await restarted.registerWorker(worker.name, base);
+      expect(await drain(restarted)).toEqual({ unmerged: [] });
+      expect(ancestryStatus(sha)).toBe(0);
+    },
+  );
+
+  it.each(['fetch', 'merge'])('reports a failed Git %s separately from conflicts and timeouts', async (step) => {
+    const handle = await start();
+    await handle.registerWorker('worker-1');
+    const sha = await fixture.commitFile('worker-1', 'pending.txt', 'pending work\n');
+    if (step === 'fetch') git(config.repoRoot, 'remote', 'add', 'origin', join(config.repoRoot, 'missing'));
+    else installGitHook('pre-merge-commit', 'exit 2');
+    expect(await drain(handle)).toEqual({
+      unmerged: [{ workerName: 'worker-1', reason: 'git-error' }],
+    });
+    expect(ancestryStatus(sha)).toBe(1);
+    expect(events()).toContainEqual(expect.objectContaining({
+      type: 'git_error', reason: expect.stringContaining('git ' + step + ' exited'),
+    }));
+    expect(events().some(event => event.type === 'merge_conflict')).toBe(false);
+  });
+
+  it('aborts a real index conflict introduced after a clean preview', async () => {
+    const handle = await start();
+    await handle.registerWorker('worker-1');
+    const sha = await fixture.commitFile('worker-1', 'AGENTS.md', 'worker version\n');
+    commit(config.repoRoot, 'AGENTS.md', 'leader version\n');
+    // The preview uses the harness merge driver. Make it fail only at the actual merge.
+    installGitHook('post-checkout', 'git config merge.ours.driver false');
+    expect(await drain(handle)).toEqual({
+      unmerged: [{ workerName: 'worker-1', reason: 'merge-conflict' }],
+    });
+    const merger = handle.getState().mergerWorktreePath;
+    expect(git(merger, 'config', 'merge.ours.driver')).toBe('false');
+    expect(events()).toContainEqual(expect.objectContaining({
+      type: 'merge_conflict', data: expect.objectContaining({ conflictingFiles: ['AGENTS.md'] }),
+    }));
+    expect(git(merger, 'ls-files', '--unmerged')).toBe('');
+    expect(existsSync(join(git(merger, 'rev-parse', '--absolute-git-dir'), 'MERGE_HEAD'))).toBe(false);
+    expect(ancestryStatus(sha)).toBe(1);
+  });
+
   it('drains a new commit on a registered worker without waiting for a poll', async () => {
     const handle = await start();
     await handle.registerWorker('worker-1');

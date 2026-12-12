@@ -103,6 +103,19 @@ vi.mock('child_process', async (importOriginal) => {
   };
 });
 
+// Reuse the same Git scenarios for drain. Real subprocess lifetimes are tested in auto-merge-restart.
+vi.mock('../drain-git.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../drain-git.js')>();
+  return {
+    ...actual,
+    createDrainGit: (deadline: number) => ({
+      ...actual.createDrainGit(deadline),
+      git: async (cwd: string, ...args: string[]) =>
+        String(mocks.execFileSync('git', args, { cwd, encoding: 'utf8', windowsHide: true })).trim(),
+    }),
+  };
+});
+
 // ---------------------------------------------------------------------------
 // Imports of the SUT (after mocks are installed).
 // ---------------------------------------------------------------------------
@@ -1090,14 +1103,18 @@ describe('drainAndStop', () => {
     }
   });
 
-  it('audits unmerged workers when the drain timeout fires', async () => {
+  it.each([
+    [1, 'merge-conflict'],
+    [129, 'merge-conflict'], // Older Git uses the overlapping-files check.
+    [128, 'git-error'],
+  ] as const)('audits merge-tree exit %i as %s during drain', async (status, reason) => {
     const repoRoot = makeRepoRoot();
     try {
-      const cfg = { ...defaultConfig(repoRoot), drainTimeoutMs: 50 };
+      const cfg = { ...defaultConfig(repoRoot), pollIntervalMs: 60_000 };
       defaultHappyPath(repoRoot, cfg.leaderBranch);
 
       const branchName = `omc-team/demo-team/${sanitizeName('alice')}`;
-      // Alice has a SHA change on first poll, but the merge will conflict.
+      // The worker advances between registration and drain.
       let count = 0;
       on(
         (args) => args[0] === 'rev-parse' && args[1] === `refs/heads/${branchName}`,
@@ -1107,24 +1124,15 @@ describe('drainAndStop', () => {
         },
       );
       on(
-        (args) => args[0] === 'merge-tree',
-        () => ({
-          throwStatus: 1,
-          stdout: 'CONFLICT (content): Merge conflict in foo.ts\n',
-        }),
+        args => args[0] === 'merge-tree',
+        () => ({ throwStatus: status, stdout: status === 1 ? 'CONFLICT (content): Merge conflict in foo.ts\n' : '' }),
       );
+      on(args => args[0] === 'diff', () => 'foo.ts\n');
 
       const handle = await startMergeOrchestrator(cfg);
       await handle.registerWorker('alice');
-
-      // Wait long enough for the watcher to observe the SHA change & try to merge.
-      await new Promise((r) => setTimeout(r, 150));
-
-      const result = await handle.drainAndStop();
-      // Alice's lastObservedSha differs from lastMergedSha (merge conflict),
-      // so she's reported as unmerged.
-      expect(result.unmerged.length).toBeGreaterThanOrEqual(1);
-      expect(result.unmerged[0].workerName).toBe('alice');
+      expect(await handle.drainAndStop()).toEqual({ unmerged: [{ workerName: 'alice', reason }] });
+      expect(mocks.calls.some(call => call.args[0] === 'diff')).toBe(status === 129);
 
       // Teardown audit row should have been written.
       const auditPath = omcPath(
@@ -1137,7 +1145,7 @@ describe('drainAndStop', () => {
       expect(existsSync(auditPath)).toBe(true);
       const auditContent = readFileSync(auditPath, 'utf-8');
       expect(auditContent).toContain('"type":"unmerged_at_shutdown"');
-      expect(auditContent).toContain('"worker":"alice"');
+      expect(JSON.parse(auditContent)).toMatchObject({ worker: 'alice', reason });
     } finally {
       rmSync(repoRoot, { recursive: true, force: true });
     }
