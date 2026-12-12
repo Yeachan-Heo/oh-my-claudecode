@@ -2373,7 +2373,7 @@ const OMC_RU_TRIGGERS = [
 ];
 
 const OMC_RU_CLAUSE_BREAK = /[.!?\n…,;:()—–]/u;
-const OMC_RU_QUOTED = /«[^»\n]{0,400}»|"[^"\n]{0,400}"|“[^”\n]{0,400}”|„[^“”\n]{0,400}[“”]/gu;
+const OMC_RU_QUOTED = /«[^»\n]{0,400}»|"[^"\n]{0,400}"|“[^”\n]{0,400}”|„[^“”\n]{0,400}[“”]|'[^'\n]{0,400}'|‘[^’\n]{0,400}’/gu;
 const OMC_RU_PARAGRAPH_BREAK = /\n[^\S\n]*\n/gu;
 const OMC_RU_MAX_CANDIDATES = 100;
 const OMC_RU_NEGATED_BEFORE = /(?:^|[^\p{L}\p{N}_])(?:не|нет|без)(?:\s+(?:надо|нужно|стоит|будем|обязательно|пытайся|старайся|смей|вздумай))?\s+$/u;
@@ -2381,7 +2381,7 @@ const OMC_RU_NEGATED_BEFORE = /(?:^|[^\p{L}\p{N}_])(?:не|нет|без)(?:\s+(
 const OMC_RU_NEGATED_AFTER = /^\s+(?:не\s+(?:надо|нужно|нужен|нужна|нужны|стоит|будем|требуется)|отменяется)(?![\p{L}\p{N}_])/u;
 const OMC_RU_MODAL = omcRuRe('‹(?:надо|нужно|необходимо|хочу|хотим|хочется|давай|давайте|попробуй|попробуйте|постарайся|постарайтесь|прошу|требуется|пора|можешь|можете|сможешь|сможете|мог(?:ла|ли)?\\s+бы|важно|главное|задача)›', 'u');
 const OMC_RU_ACTIVATION = omcRuRe(`${OMC_RU_NOT_NEGATED}(?:(?:запусти|запускай|включи|включай|вруби|активируй|используй|юзай|стартуй|начни|начинай|подключи|давай)(?:те)?|поехали|го)›`, 'u');
-const OMC_RU_MODE_REFERENCE = omcRuRe(`‹${OMC_RU_MODE_NAMES}›`, 'u');
+const OMC_RU_MODE_REFERENCE = omcRuRe(`‹(?:${OMC_RU_MODE_NAMES}|эт(?:от|ого|им|ом)\\s+режим\\p{L}*|как\\s+(?:он|она|оно|это)|(?:использовать|запустить|включить|отменить|выключить|остановить)\\s+его|пользоваться\\s+им)›`, 'u');
 
 // A comparison or embedded how-to can be the task rather than a mode query.
 function omcRuIsExplicitTask(afterKeyword) {
@@ -2391,7 +2391,7 @@ function omcRuIsExplicitTask(afterKeyword) {
 }
 const OMC_RU_NAME_PREFIX = omcRuRe('‹(?:через|в\\s+режиме|режимом|режим)\\s+$', 'u');
 
-// «…» and "…" spans, found once per prompt: sorted and disjoint, as matchAll returns them.
+// Quoted spans, found once per prompt: sorted and disjoint, as matchAll returns them.
 function omcRuQuotedSpans(text) {
   const spans = [];
   for (const quoted of text.matchAll(OMC_RU_QUOTED)) spans.push([quoted.index, quoted.index + quoted[0].length]);
@@ -2410,12 +2410,15 @@ function omcRuIsQuoted(spans, index) {
   return false;
 }
 
-// The phrase is part of content the user asks for: a content verb earlier in its
-// sentence («напиши КП на ремонт под ключ»), or earlier in its paragraph with a «:»
-// after it («напиши пост:\nбольшая цель — …»).
+// «напиши» can govern a build task rather than introduce requested text.
+const OMC_RU_WRITE_BUILD = omcRuRe('‹напиши(?:те)?(?:\\s+§){0,3}?\\s+(?:приложение|бота|сайт|сервис|код|скрипт|тесты|модуль|проект|программу|лендинг|api)›', 'u');
 function omcRuIsRequestedContent(text, index, sentenceFrom, veto) {
-  if (veto.test(text.slice(sentenceFrom, index))) return true;
-  const window = text.slice(omcRuWordStart(text, Math.max(0, index - OMC_RU_SPAN_LIMIT)), index);
+  // A semicolon starts an independent instruction («напиши тесты; стоп режим»).
+  const start = omcRuWordStart(text, Math.max(0, index - OMC_RU_SPAN_LIMIT));
+  const from = start + text.slice(start, index).lastIndexOf(';') + 1;
+  const before = text.slice(Math.max(sentenceFrom, from), index);
+  if (veto.test(before) && (!OMC_RU_WRITE_BUILD.test(before) || OMC_RU_CONTENT_NOUN.test(before))) return true;
+  const window = text.slice(from, index);
   let paragraph = 0;
   for (const blank of window.matchAll(OMC_RU_PARAGRAPH_BREAK)) paragraph = blank.index + blank[0].length;
   const colon = window.lastIndexOf(':');
@@ -2454,10 +2457,12 @@ function omcRuIsActionable(text, index, length, trigger, quoted) {
       const verb = OMC_RU_IMPERATIVE_PATTERN.exec(clauseText);
       return verb ? !OMC_RU_NEGATED_BEFORE.test(clauseText.slice(0, verb.index)) : polite;
     }
-    case 'name':
+    case 'name': {
+      const verb = OMC_RU_IMPERATIVE_PATTERN.exec(before);
       return OMC_RU_ACTIVATION.test(clauseText) ||
-        OMC_RU_NAME_PREFIX.test(before) ||
+        (OMC_RU_NAME_PREFIX.test(before) && verb && !OMC_RU_NEGATED_BEFORE.test(before.slice(0, verb.index))) ||
         (text.slice(sentence.from, index).trim() === '' && /^\s*[:,—–]\s*\S/u.test(text.slice(end, end + 40)));
+    }
     case 'command':
       return omcRuIsCommand(text, index, end, clause, sentence, trigger);
     default:

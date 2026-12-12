@@ -177,6 +177,14 @@ describe.each([SCRIPT_PATH, TEMPLATE_PATH])('Russian routing in %s', (path) => {
     'после запуска автопилота тесты сломались',
     'я запустил автопилот вчера',
     'не запускай автопилот',
+    'не запускай режим автопилота',
+    'я работал в режиме ральфа',
+    'не делай это через автопилот',
+    "В README есть пример 'сделай целиком сам'.",
+    'В README есть пример ‘сделай целиком сам’.',
+    'autopilot: напиши инструкцию, как использовать этот режим',
+    'ralph: напиши, как он работает',
+    'напиши сообщение: сделай целиком сам',
     'autopilot: сравни ralph и autopilot',
   ])('ignores non-commands: %s', (prompt) => {
     expect(detectedModes(prompt, path)).toEqual([]);
@@ -184,6 +192,10 @@ describe.each([SCRIPT_PATH, TEMPLATE_PATH])('Russian routing in %s', (path) => {
 
   it.each([
     ['запусти автопилот', 'AUTOPILOT'],
+    ['сделай это в режиме ральфа', 'RALPH'],
+    ['запусти режим автопилота', 'AUTOPILOT'],
+    ['напиши тесты; стоп режим', 'CANCEL'],
+    ['напиши приложение целиком сам', 'AUTOPILOT'],
     ['включите ральфа', 'RALPH'],
     ['autopilot: сравни два конфига и исправь различия', 'AUTOPILOT'],
     ['autopilot: напиши пример, как использовать API', 'AUTOPILOT'],
