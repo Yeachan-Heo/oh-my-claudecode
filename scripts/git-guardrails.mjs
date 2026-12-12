@@ -25,7 +25,7 @@
 import { existsSync, readFileSync } from 'fs';
 import { readStdin } from './lib/stdin.mjs';
 import { resolveSessionStatePathsForHook } from './lib/state-root.mjs';
-import { ansiValue, tokenizeBash, walkBashParts, walkParts, wordValue } from './lib/shell-parse.mjs';
+import { ansiValue, tokenizeBash, tokenizePowerShell, walkBashParts, walkParts, wordValue } from './lib/shell-parse.mjs';
 import { GIT_WRAPPERS, wrapperTakesValue } from './lib/shell-wrappers.mjs';
 
 const LABELS = {
@@ -126,34 +126,28 @@ function guardMessage(label, activeMode) {
   return lines.join('\n');
 }
 
-// Join logical lines before either shell detector interprets backticks as
-// Bash substitutions. A single-quoted string or line comment keeps its newline.
-function joinPowerShellLines(command) {
-  if (!command.includes('`')) return command;
-  let quote = '';
-  let start = 0;
-  let joined = '';
-  for (let i = 0; i < command.length; i++) {
-    const c = command[i];
-    if (c === '`' && quote !== "'") {
-      if (command[i + 1] === '\n' || command.startsWith('\r\n', i + 1)) {
-        joined += command.slice(start, i);
-        i += command[i + 1] === '\r' ? 2 : 1;
-        start = i + 1;
-      } else {
-        i++; // Escaped character, including another backtick.
-      }
-    } else if (quote) {
-      if (c === quote) quote = '';
-    } else if (c === "'" || c === '"') {
-      quote = c;
-    } else if (c === '#' && (!i || /[\s;|&()]/.test(command[i - 1]))) {
-      const end = command.indexOf('\n', i);
-      if (end === -1) break;
-      i = end;
+// Translate PowerShell escapes before the Bash detectors can pair backticks
+// across commands. Keep escaped punctuation literal, not shell syntax.
+const PS_ESCAPES = { '0': '\0', a: '\x07', b: '\b', e: '\x1b', f: '\f', n: '\n', r: '\r', t: '\t', v: '\v' };
+function normalizePowerShell(command) {
+  return tokenizePowerShell(command).map(({ kind, text, closed }) => {
+    if (kind === 'comment') return ' ';
+    if (kind === 'single') return text;
+    if (kind === 'here-single' || kind === 'here-double') {
+      // A here-string's interior quotes are data. Only double here-strings
+      // expand subexpressions, so retain their $() for the shell walker.
+      const body = text.slice(2, closed ? -2 : undefined);
+      if (kind === 'here-single') return `'${body.replaceAll("'", "'\\''")}'`;
+      return `"${body.replace(/`[$`"]|[\\`"]/g, token => '\\' + token.at(-1))}"`;
     }
-  }
-  return joined + command.slice(start);
+    return text.replace(/`\r?\n|`(.)|\\/gs, (token, escaped) => {
+      if (token === '\\') return '\\\\';
+      if (!escaped) return '';
+      const value = PS_ESCAPES[escaped] ?? escaped;
+      if (kind === 'double') return /["$`\\]/.test(value) ? '\\' + value : value;
+      return /[\w.-]/.test(value) ? value : `'${value.replaceAll("'", "'\\''")}'`;
+    });
+  }).join('');
 }
 
 function commandFromPayload(payload) {
@@ -162,7 +156,7 @@ function commandFromPayload(payload) {
   if (!toolInput || typeof toolInput !== 'object') return '';
   const command = toolInput.command;
   if (typeof command !== 'string') return '';
-  return payload.tool_name === 'PowerShell' ? joinPowerShellLines(command) : command;
+  return payload.tool_name === 'PowerShell' ? normalizePowerShell(command) : command;
 }
 
 async function activeUnattendedMode(directory, sessionId) {
