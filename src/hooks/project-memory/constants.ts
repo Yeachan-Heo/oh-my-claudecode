@@ -15,6 +15,7 @@ export const CONFIG_PATTERNS = [
   { file: 'pnpm-lock.yaml', indicates: { packageManager: 'pnpm' } },
   { file: 'yarn.lock', indicates: { packageManager: 'yarn' } },
   { file: 'package-lock.json', indicates: { packageManager: 'npm' } },
+  { file: 'bun.lock', indicates: { packageManager: 'bun' } },
   { file: 'bun.lockb', indicates: { packageManager: 'bun' } },
 
   // Rust
