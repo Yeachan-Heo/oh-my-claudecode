@@ -146,6 +146,8 @@ describe('test home isolation', () => {
   });
 });
 
+const multirepoEnabled = { OMC_DISABLE_MULTIREPO: '0' };
+
 describe('findExposedWorkspaceMarker', () => {
   let root: string;
   beforeEach(() => {
@@ -169,8 +171,8 @@ describe('findExposedWorkspaceMarker', () => {
     const planted = marker(realHome);
 
     // homedir() reports the link, process.cwd() the real path.
-    expect(findExposedWorkspaceMarker(linkedHome, checkout)).toBe(planted);
-    expect(findExposedWorkspaceMarker(realHome, checkout)).toBe(planted);
+    expect(findExposedWorkspaceMarker(linkedHome, checkout, multirepoEnabled)).toBe(planted);
+    expect(findExposedWorkspaceMarker(realHome, checkout, multirepoEnabled)).toBe(planted);
   });
 
   it('finds a marker above the home', () => {
@@ -178,14 +180,14 @@ describe('findExposedWorkspaceMarker', () => {
     const checkout = join(home, 'repo');
     mkdirSync(checkout, { recursive: true });
     const planted = marker(root);
-    expect(findExposedWorkspaceMarker(home, checkout)).toBe(planted);
+    expect(findExposedWorkspaceMarker(home, checkout, multirepoEnabled)).toBe(planted);
   });
 
   it('checks when the checkout is the home itself', () => {
     const home = join(root, 'home');
     mkdirSync(home);
     const planted = marker(home);
-    expect(findExposedWorkspaceMarker(home, home)).toBe(planted);
+    expect(findExposedWorkspaceMarker(home, home, multirepoEnabled)).toBe(planted);
   });
 
   it('ignores a checkout outside the home, whose walk already reached the root', () => {
@@ -194,14 +196,14 @@ describe('findExposedWorkspaceMarker', () => {
     mkdirSync(home);
     mkdirSync(elsewhere);
     marker(home);
-    expect(findExposedWorkspaceMarker(home, elsewhere)).toBeNull();
+    expect(findExposedWorkspaceMarker(home, elsewhere, multirepoEnabled)).toBeNull();
   });
 
   it('returns null without a marker', () => {
     const home = join(root, 'home');
     const checkout = join(home, 'repo');
     mkdirSync(checkout, { recursive: true });
-    expect(findExposedWorkspaceMarker(home, checkout)).toBeNull();
+    expect(findExposedWorkspaceMarker(home, checkout, multirepoEnabled)).toBeNull();
   });
 
   // findWorkspaceRoot() ignores every marker then, so none can anchor state.
@@ -316,7 +318,7 @@ describe('isInside', () => {
       const checkout = join(home, '..work', 'repo');
       mkdirSync(checkout, { recursive: true });
       writeFileSync(join(home, '.omc-workspace'), '');
-      expect(findExposedWorkspaceMarker(home, checkout)).toBe(join(home, '.omc-workspace'));
+      expect(findExposedWorkspaceMarker(home, checkout, multirepoEnabled)).toBe(join(home, '.omc-workspace'));
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
