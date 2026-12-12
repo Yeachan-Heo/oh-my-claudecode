@@ -1,12 +1,13 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { execFileSync } from "child_process";
-import {
+import fs, {
   mkdtempSync,
   readFileSync,
   writeFileSync,
   rmSync,
   truncateSync,
 } from "fs";
+import { syncBuiltinESMExports } from "module";
 import { join } from "path";
 import { tmpdir } from "os";
 import {
@@ -103,7 +104,67 @@ describe("HUD payload estimate", () => {
     }
   });
 
-  it("counts ordinary transcript content that quotes the local-record prefix", () => {
+  it("bounds reads by transcript size across one and 10,000 lines", () => {
+    const dir = mkdtempSync(join(tmpdir(), "omc-payload-est-"));
+    const transcriptPath = join(dir, "transcript.jsonl");
+    const { readSync } = fs;
+    let reads = 0;
+    const spy = vi.spyOn(fs, "readSync");
+    try {
+      const line = JSON.stringify({ type: "user", text: "example event" });
+      const dense = (line + "\n").repeat(10_000);
+      writeFileSync(transcriptPath, dense);
+      const target = fs.statSync(transcriptPath);
+      spy.mockImplementation((...args) => {
+        const { dev, ino } = fs.fstatSync(args[0]);
+        if (dev === target.dev && ino === target.ino) reads++;
+        return readSync(...args);
+      });
+      syncBuiltinESMExports();
+
+      const countReads = () => {
+        reads = 0;
+        expect(
+          estimatePayloadFromTranscriptPath(transcriptPath)?.estimatedBytes,
+        ).toBe(target.size);
+        return reads;
+      };
+      const denseReads = countReads();
+      writeFileSync(transcriptPath, line.padEnd(dense.length - 1) + "\n");
+      const sparseReads = countReads();
+      expect(sparseReads).toBeGreaterThan(0);
+      expect(denseReads).toBeGreaterThan(0);
+      expect(denseReads).toBeLessThanOrEqual(sparseReads * 2);
+    } finally {
+      spy.mockRestore();
+      syncBuiltinESMExports();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it.each([
+    { type: "api-request-blob", local: true },
+    { type: "api-requesX", local: false },
+  ])("checks the split prefix of $type", ({ type, local }) => {
+    const dir = mkdtempSync(join(tmpdir(), "omc-payload-est-"));
+    try {
+      const transcriptPath = join(dir, "transcript.jsonl");
+      const boundary = '{"type":"compact_boundary"}\n';
+      const split = '{"type":"api-reques'.length;
+      const padding = "{}".padEnd(64 * 1024 - split - 1) + "\n";
+      const record = JSON.stringify({ type, text: "split" }) + "\n";
+      const tail = '\n{}\n{"type":"user","text":"café"}';
+      writeFileSync(transcriptPath, boundary + padding + record + tail);
+
+      expect(
+        estimatePayloadFromTranscriptPath(transcriptPath)?.estimatedBytes,
+      ).toBe(Buffer.byteLength(padding + (local ? "" : record) + tail));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("counts quoted, nested and incomplete local-record prefixes", () => {
     const dir = mkdtempSync(join(tmpdir(), "omc-payload-est-"));
     try {
       const transcriptPath = join(dir, "transcript.jsonl");
@@ -111,11 +172,17 @@ describe("HUD payload estimate", () => {
         type: "message",
         content: 'quoted text: {"type":"api-request',
       });
-      writeJsonl(transcriptPath, [quotedLine]);
+      const nestedLine = JSON.stringify({
+        type: "message",
+        content: { type: "api-request" },
+      });
+      const partialPrefix = '{"type":"api-reques';
+      const transcript = [quotedLine, nestedLine, partialPrefix].join("\n");
+      writeFileSync(transcriptPath, transcript);
 
       expect(
         estimatePayloadFromTranscriptPath(transcriptPath)?.estimatedBytes,
-      ).toBe(Buffer.byteLength(`${quotedLine}\n`));
+      ).toBe(Buffer.byteLength(transcript));
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
