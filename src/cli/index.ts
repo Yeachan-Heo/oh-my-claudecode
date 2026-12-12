@@ -782,16 +782,11 @@ Examples:
     }
 
     try {
-      // Show current version
-      const installed = getInstalledVersion();
       if (!options.quiet) {
+        const installed = getInstalledVersion();
         console.log(chalk.gray(`Current version: ${installed?.version ?? 'unknown'}`));
         console.log(chalk.gray(`Install method: ${installed?.installMethod ?? 'unknown'}`));
         console.log('');
-      }
-
-      // Check for updates
-      if (!options.quiet) {
         console.log('Checking for updates...');
       }
 
@@ -810,7 +805,7 @@ Examples:
 
       // If check-only mode, stop here
       if (options.check) {
-        if (checkResult.updateAvailable) {
+        if (!options.quiet && checkResult.updateAvailable) {
           console.log(chalk.yellow('\nRun without --check to install the update.'));
         }
         return;
