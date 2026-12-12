@@ -857,34 +857,7 @@ export function tokenizePowerShell(src) {
   let codeStart = 0;
   const flushCode = (end) => { if (end > codeStart) segs.push({ kind: 'code', text: s.slice(codeStart, end), start: codeStart, end, closed: true }); };
   const push = (kind, start, end, closed) => { segs.push({ kind, text: s.slice(start, end), start, end, closed }); i = end; codeStart = end; };
-  // End index of a "..." whose opening quote is at j (handles `x escapes, "" and nested $(...)), -1 when unclosed.
-  const doubleEnd = (j, level = 0) => {
-    let k = j + 1;
-    while (k < n) {
-      const c = s[k];
-      if (c === '`') { k += 2; continue; }
-      if (c === '"') { if (s[k + 1] === '"') { k += 2; continue; } return k + 1; }
-      if (c === '$' && s[k + 1] === '(') { k = subexprEnd(k + 2, level + 1); continue; }
-      k++;
-    }
-    return -1;
-  };
-  // End index (after ')') of code starting at j inside $( ... ).
-  const subexprEnd = (j, level) => {
-    if (level > MAX_NESTING) return n;
-    let depth = 0;
-    let k = j;
-    while (k < n) {
-      const c = s[k];
-      if (c === '`') { k += 2; continue; }
-      if (c === "'") { const e = s.indexOf("'", k + 1); k = e < 0 ? n : e + 1; continue; }
-      if (c === '"') { const e = doubleEnd(k, level); k = e < 0 ? n : e; continue; }
-      if (c === '(') depth++;
-      else if (c === ')') { if (depth === 0) return k + 1; depth--; }
-      k++;
-    }
-    return n;
-  };
+  const { doubleEnd } = powerShellBoundaries(s);
   while (i < n) {
     const c = s[i];
     if (c === '`') { i += 2; continue; }
@@ -924,4 +897,54 @@ export function tokenizePowerShell(src) {
   }
   flushCode(n);
   return segs;
+}
+
+function powerShellBoundaries(s) {
+  const n = s.length;
+  // End index of a "..." whose opening quote is at j (handles `x escapes, "" and nested $(...)), -1 when unclosed.
+  const doubleEnd = (j, level = 0) => {
+    let k = j + 1;
+    while (k < n) {
+      const c = s[k];
+      if (c === '`') { k += 2; continue; }
+      if (c === '"') { if (s[k + 1] === '"') { k += 2; continue; } return k + 1; }
+      if (c === '$' && s[k + 1] === '(') { k = subexprEnd(k + 2, level + 1); continue; }
+      k++;
+    }
+    return -1;
+  };
+  // End index (after ')') of code starting at j inside $( ... ).
+  const subexprEnd = (j, level) => {
+    if (level > MAX_NESTING) return n;
+    let depth = 0;
+    let k = j;
+    while (k < n) {
+      const c = s[k];
+      if (c === '`') { k += 2; continue; }
+      if (c === "'") { const e = s.indexOf("'", k + 1); k = e < 0 ? n : e + 1; continue; }
+      if (c === '"') { const e = doubleEnd(k, level); k = e < 0 ? n : e; continue; }
+      if (c === '(') depth++;
+      else if (c === ')') { if (depth === 0) return k + 1; depth--; }
+      k++;
+    }
+    return n;
+  };
+  return { doubleEnd, subexprEnd };
+}
+
+// Expandable string content alternates between literal text and executable $() bodies.
+export function mapPowerShellString(text, literal, expression) {
+  const { subexprEnd } = powerShellBoundaries(text);
+  let result = '';
+  let start = 0;
+  for (let i = 0; i < text.length; i++) {
+    if (text[i] === '`') { i++; continue; }
+    if (!text.startsWith('$(', i)) continue;
+    const end = subexprEnd(i + 2, 1);
+    if (text[end - 1] !== ')') break;
+    result += literal(text.slice(start, i)) + '$(' + expression(text.slice(i + 2, end - 1)) + ')';
+    start = end;
+    i = end - 1;
+  }
+  return result + literal(text.slice(start));
 }

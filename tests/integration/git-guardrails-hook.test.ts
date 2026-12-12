@@ -1108,6 +1108,10 @@ describe('git-guardrails hook', () => {
     ["$text = @'\nDon't run:\ngit reset `\n--hard HEAD\n'@", 0],
     ["$text = @'\nDon't run:\ngit reset `\n--hard HEAD\n'@\ngit reset `\n--hard HEAD", 2],
     ['$text = @"\n"example"\ngit reset `\n--hard HEAD\n"@', 0],
+    ['$text = @"\n$(git reset "--hard" HEAD)\n"@', 2],
+    ['Write-Host "$(Write-Output `); git reset --hard HEAD)"', 2],
+    ['$text = @"\n`$(git reset "--hard" HEAD)\n"@', 0],
+    ["$text = @'\n$(git reset \"--hard\" HEAD)\n'@", 0],
   ])('handles PowerShell escapes and continuations in %j', async (command, code) => {
     const result = await runHookInput(
       JSON.stringify({ tool_name: 'PowerShell', tool_input: { command }, cwd: root }),

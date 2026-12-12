@@ -25,7 +25,7 @@
 import { existsSync, readFileSync } from 'fs';
 import { readStdin } from './lib/stdin.mjs';
 import { resolveSessionStatePathsForHook } from './lib/state-root.mjs';
-import { ansiValue, tokenizeBash, tokenizePowerShell, walkBashParts, walkParts, wordValue } from './lib/shell-parse.mjs';
+import { ansiValue, mapPowerShellString, tokenizeBash, tokenizePowerShell, walkBashParts, walkParts, wordValue } from './lib/shell-parse.mjs';
 import { GIT_WRAPPERS, wrapperTakesValue } from './lib/shell-wrappers.mjs';
 
 const LABELS = {
@@ -129,7 +129,8 @@ function guardMessage(label, activeMode) {
 // Translate PowerShell escapes before the Bash detectors can pair backticks
 // across commands. Keep escaped punctuation literal, not shell syntax.
 const PS_ESCAPES = { '0': '\0', a: '\x07', b: '\b', e: '\x1b', f: '\f', n: '\n', r: '\r', t: '\t', v: '\v' };
-function normalizePowerShell(command) {
+function normalizePowerShell(command, depth = 0) {
+  const expression = body => normalizePowerShell(body, depth + 1);
   return tokenizePowerShell(command).map(({ kind, text, closed }) => {
     if (kind === 'comment') return ' ';
     if (kind === 'single') return text;
@@ -138,15 +139,17 @@ function normalizePowerShell(command) {
       // expand subexpressions, so retain their $() for the shell walker.
       const body = text.slice(2, closed ? -2 : undefined);
       if (kind === 'here-single') return `'${body.replaceAll("'", "'\\''")}'`;
-      return `"${body.replace(/`[$`"]|[\\`"]/g, token => '\\' + token.at(-1))}"`;
+      const literal = part => part.replace(/`[$`"]|[\\`"]/g, token => '\\' + token.at(-1));
+      return `"${depth < 32 ? mapPowerShellString(body, literal, expression) : literal(body)}"`;
     }
-    return text.replace(/`\r?\n|`(.)|\\/gs, (token, escaped) => {
+    const translate = part => part.replace(/`\r?\n|`(.)|\\/gs, (token, escaped) => {
       if (token === '\\') return '\\\\';
       if (!escaped) return '';
       const value = PS_ESCAPES[escaped] ?? escaped;
       if (kind === 'double') return /["$`\\]/.test(value) ? '\\' + value : value;
       return /[\w.-]/.test(value) ? value : `'${value.replaceAll("'", "'\\''")}'`;
     });
+    return kind === 'double' && depth < 32 ? mapPowerShellString(text, translate, expression) : translate(text);
   }).join('');
 }
 
