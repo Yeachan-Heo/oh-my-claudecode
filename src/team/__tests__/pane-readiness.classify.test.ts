@@ -111,6 +111,8 @@ const SIGNALS: Readonly<Record<string, string>> = {
   'codex/0.167.0/trust.txt': 'trust:codex_directory idlePrompt',
   'codex/0.177.3/idle.txt': 'idlePrompt',
   'codex/0.177.3/resume-picker.txt': 'trust:codex_resume_picker idlePrompt',
+  'codex/0.177.3/resume-picker-no-prompt.txt': 'trust:codex_resume_picker idlePrompt',
+  'codex/0.177.3/resume-picker-with-earlier-prompt.txt': 'trust:codex_resume_picker idlePrompt',
   'codex/0.177.3/agent-command-center.txt': 'idlePrompt',
   'codex/0.177.3/trust.txt': 'trust:codex_directory idlePrompt',
   'codex/synthetic/shell-prompt-after-exit-single-angle.txt': 'idlePrompt',

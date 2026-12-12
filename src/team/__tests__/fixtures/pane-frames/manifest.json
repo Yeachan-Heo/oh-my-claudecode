@@ -854,6 +854,30 @@
     "note": "Codex 0.177.3 resume picker with default (1) choice selected. Accepting this moves worker to another folder."
   },
   {
+    "file": "codex/0.177.3/resume-picker-no-prompt.txt",
+    "provider": "codex",
+    "version": "0.177.3",
+    "state": "resume-picker-no-prompt",
+    "cols": 80,
+    "rows": 24,
+    "launch_args": null,
+    "source": "synthetic",
+    "origin": "Codex P1 thread PRRT_kwDOQ2bIec7DM93d: test for picker without prompt-marker line",
+    "note": "Codex 0.177.3 resume picker with no prompt-marker line (marker removed as if rendered as highlight instead of text). Picker is still active since there's no idle prompt confirming it was dismissed."
+  },
+  {
+    "file": "codex/0.177.3/resume-picker-with-earlier-prompt.txt",
+    "provider": "codex",
+    "version": "0.177.3",
+    "state": "resume-picker-with-earlier-prompt",
+    "cols": 80,
+    "rows": 24,
+    "launch_args": null,
+    "source": "synthetic",
+    "origin": "Codex P1 thread PRRT_kwDOQ2bIec7DM93d: test for picker with earlier prompt above header",
+    "note": "Codex 0.177.3 resume picker with an earlier prompt line above it. Picker is still active because the last prompt comes before the picker header."
+  },
+  {
     "file": "codex/0.177.3/agent-command-center.txt",
     "provider": "codex",
     "version": "0.177.3",
