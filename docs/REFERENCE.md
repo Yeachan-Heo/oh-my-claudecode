@@ -16,7 +16,7 @@ For v5.3.0, the plugin ships 19 agents, 40 skills, 21 command files, and one con
 - [Legacy MCP Team Runtime Tools (Deprecated)](#legacy-mcp-team-runtime-tools-deprecated-opt-in-only)
 - [Agents (19 Total)](#agents-19-total)
 - [Goal Workflow UX: `/goal`, Ralph, Team, Ultragoal](#goal-workflow-ux-goal-ralph-team-ultragoal)
-|- [Skills (84 Total)](#skills-84-total)
+|- [Skills (85 Total)](#skills-85-total)
 - [Slash Commands](#slash-commands)
 - [Shipyard Methodology](./shipyard.md) — governed delivery & shared harness map
 - [Claude Code `/goal` Adapter Design](#claude-code-goal-adapter-design)
@@ -146,11 +146,12 @@ For configurable skill reviews in deep-interview, ralplan, and omc-review, see [
 | `OMC_GIT_GUARDRAILS`       | _(unset)_            | `1` force-enables the destructive-git PreToolUse guard in any session; `0` always disables it (immediate exit, wins over everything). With the variable unset, the guard is on by default while an active unattended mode (ralph/autopilot/team/ultragoal) is detected.      |
 | `OMC_RUN_BUDGET_TOKENS`    | _(unset)_            | Opt-in session token budget for unattended modes. Ralph and autopilot compare spend at iteration/phase boundaries (via the `trace_summary` tool): warn at 90%, stop with a resumable budget report at 100%. Advisory today — the model reads the tool output.               |
 | `OMC_STALE_RUN_HOURS`      | `2`                  | Stale-run watchdog threshold in hours. A SessionStart hook reports unattended-mode state files left `active: true` with no mtime progress for this long (the signature of a crashed run). Advisory only — the watchdog never mutates state or resumes runs.                |
+| `OMC_FIVE_HOUR_GUARD_CONFIG` | _(unset)_ | Path of the JSON configuration file of the opt-in five-hour limit guard and its settings tool (`tools/five-hour-guard/`). Nothing reads it unless you run those scripts. See [Five-hour limit guard](HOOKS.md#five-hour-limit-guard-opt-in-not-part-of-the-plugin-hook-set). |
 | `OMC_HOST_LOAD_THRESHOLD` | _(dynamic)_ | CPU load threshold (1-minute average). Gate blocks operations when load exceeds this. Default: 80% of available cores. Zero is valid; empty, malformed, negative, or non-finite values use the default. |
 | `OMC_FREE_MEMORY_THRESHOLD` | `256` | Free memory threshold in MB. Gate blocks operations when free memory falls below this. Zero is valid; empty, malformed, negative, fractional, or unsafe integer values use the default. |
 | `OMC_MAX_SIBLING_SESSIONS` | `8` | Maximum concurrent OMC sessions before gating expensive operations. Zero is valid; empty, malformed, negative, fractional, or unsafe integer values use the default. |
 | `OMC_HOST_LOAD_GATE_DISABLED` | _(unset)_ | Set to any value to disable the host load gate entirely. |
-| `OMC_AGENT_EXTRA_DISALLOWED_TOOLS` | _(unset)_ | Comma-separated tool names or patterns appended to every agent's `disallowedTools` list, for example `mcp__server__*`; the value `desktop` expands to the eight desktop-app patterns. Unset or empty changes nothing. Reaches the SDK agent definitions and the legacy `~/.claude/agents/` copy, not agent files that Claude Code reads from the plugin. See [Extra disallowed tools](#extra-disallowed-tools-omc_agent_extra_disallowed_tools). |
+| `OMC_AGENT_EXTRA_DISALLOWED_TOOLS` | _(unset)_ | Comma-separated tool names or patterns appended to every agent's `disallowedTools` list, for example `mcp__server__*`; the value `desktop` expands to the eight desktop-app patterns. Unset or empty changes nothing. Reaches the SDK agent definitions and the legacy `~/.claude/agents/` copy, not agent files that Claude Code reads from the plugin; the bundled agent files already list the desktop patterns themselves. See [Extra disallowed tools](#extra-disallowed-tools-omc_agent_extra_disallowed_tools). |
 
 #### Headless factory and AFK settings
 
@@ -422,15 +423,15 @@ Bundled OMC agent prompts currently do **not** ship an `effort:` frontmatter fie
 
 #### Extra disallowed tools (`OMC_AGENT_EXTRA_DISALLOWED_TOOLS`)
 
-Set `OMC_AGENT_EXTRA_DISALLOWED_TOOLS` to a comma-separated list of tool names or patterns to add them to the `disallowedTools` list of every agent. Tokens are trimmed, empty tokens and tokens with a line break are ignored, and duplicates are removed. The `~/.claude/agents/` copy is plain YAML text, so there a token that YAML would not read as plain text (a colon followed by a space, a space followed by `#`, a leading `-`, `?`, `#`, `&`, `*`, `!`, `|`, `>`, `%`, `@`, a quote, a backtick, `[` or `{`, an extra line-break character such as U+2028, or a word YAML reads as null, a boolean or a number) is skipped with one line naming it in the install log; a `*` inside a pattern such as `mcp__server__*` is fine. The extra tokens are appended after the agent's own entries (read-only agents keep `Write, Edit`); the option never removes an entry. The value `desktop` expands to `Artifact`, `ArtifactComments`, `ArtifactData`, `ArtifactCheck`, `mcp__ccd_turn__*`, `mcp__ccd_session__*`, `mcp__visualize__*` and `mcp__Claude_Browser__*`, and can be combined with other tokens, for example `desktop,mcp__server__*`. The `desktop` value is the same for every agent, including `designer`, `test-engineer` and `verifier`; if one of these agents needs the browser tool, list the tokens you want explicitly instead of using `desktop`. `omc capabilities lock` records the effective list, so run `lock` and `check` with the same value of the variable. With the variable unset or empty, no agent definition changes. The agent files in `agents/` are not edited. OMC passes each entry through unchanged; how Claude Code matches a name or a `*` pattern is up to Claude Code.
+Set `OMC_AGENT_EXTRA_DISALLOWED_TOOLS` to a comma-separated list of tool names or patterns to add them to the `disallowedTools` list of every agent. Tokens are trimmed, empty tokens and tokens with a line break are ignored, and duplicates are removed. The `~/.claude/agents/` copy is plain YAML text, so there a token that YAML would not read as plain text (a colon followed by a space, a space followed by `#`, a leading `-`, `?`, `#`, `&`, `*`, `!`, `|`, `>`, `%`, `@`, a quote, a backtick, `[` or `{`, an extra line-break character such as U+2028, or a word YAML reads as null, a boolean or a number) is skipped with one line naming it in the install log; a `*` inside a pattern such as `mcp__server__*` is fine. The extra tokens are appended after the agent's own entries (read-only agents keep `Write, Edit`); the option never removes an entry. The value `desktop` expands to `Artifact`, `ArtifactComments`, `ArtifactData`, `ArtifactCheck`, `mcp__ccd_turn__*`, `mcp__ccd_session__*`, `mcp__visualize__*` and `mcp__Claude_Browser__*`, and can be combined with other tokens, for example `desktop,mcp__server__*`. The bundled `agents/*.md` files already list these patterns after their own entries, so the variable is for further tokens. The bundled lists of `designer`, `test-engineer` and `verifier` stop at the seven patterns before `mcp__Claude_Browser__*`, because these agents may need the browser tool; the `desktop` value is the same for every agent and adds that pattern to them, so list the tokens you want explicitly instead of using `desktop` if one of these agents needs the browser tool. `omc capabilities lock` records the effective list, so run `lock` and `check` with the same value of the variable. With the variable unset or empty, every agent keeps the list of its file. OMC passes each entry through unchanged; how Claude Code matches a name or a `*` pattern is up to Claude Code.
 
 | Path of an agent definition | Reached |
 | --- | --- |
 | Agent definitions from `getAgentDefinitions` (SDK use, `omc capabilities`, which shows the effective list) | Yes, read on every call |
 | `omc install` or `omc setup` without the plugin, which copy `agents/*.md` to `~/.claude/agents/` | Yes, when the files are written: run it with the variable set and `--force`, because existing files are skipped without `--force`. The variable must be in the environment of every forced installation, including `omc update` and the automatic update: a forced installation without it rewrites the files from the bundled ones and the additions are gone. A copy that differs from the bundled file is treated like any file you edited, so OMC's cleanup of stale and plugin-duplicate agent files, which compares exact bytes, leaves it in place; when you move to the plugin or an agent is retired, delete such copies from `~/.claude/agents/` yourself. An existing `disallowedTools:` entry that is empty, a block list, a flow list or followed by a comment is left as it is |
-| Plugin install, where Claude Code reads `agents/*.md` from the plugin directory itself | No: no OMC code runs on this path, so the variable has no effect there |
+| Plugin install, where Claude Code reads `agents/*.md` from the plugin directory itself | No: no OMC code runs on this path, so the variable has no effect there; the agents carry the `desktop` patterns (without the browser pattern for `designer`, `test-engineer` and `verifier`) in the `disallowedTools:` line of their own files |
 
-For the plugin path, the effect has to come from the file Claude Code reads. A copy of the agent file in `~/.claude/agents/` with the extra entries on its `disallowedTools:` line (see Agent Customization above) is the way this page documents; which of two agent files with the same name Claude Code uses, and its permission rules, are described in the Claude Code documentation, not here.
+For the plugin path, the list comes from the file Claude Code reads, and a plugin install has no persistent switch for it. An edit of the `disallowedTools:` line in the plugin's agent file is lost when the plugin is updated. A copy of the agent file in `~/.claude/agents/` (see Agent Customization above) has the agent name without the `oh-my-claudecode:` prefix, and it has not been shown to replace the plugin agent. Which agent file Claude Code uses, and its permission rules, are described in the Claude Code documentation, not here.
 
 ### Project-Level Config
 
@@ -733,6 +734,8 @@ omc graph run ./my-graph.json --approval-mode remote --checkpoint
 - `--approval-timeout <seconds>` bounds the wait; an expired gate resolves to `--approval-timeout-policy deny` (default, fail-closed) or `approve`
 - `--checkpoint` snapshots the working tree before the run; after a denial you can restore it: `omc graph approvals decide <runId> <activationId> denied --rollback <checkpointId>`
 - Malformed decision artifacts are ignored, never trusted; the runner journal remains the record of outcomes
+- `omc graph status <run_id> [--runs-root DIR]` prints the derived state of one run as JSON and changes nothing. `--runs-root` defaults to `.omc/graph-runs` relative to the current directory, the same location `omc graph run` writes to; the JSON output reports that default as the relative path `.omc/graph-runs` in `runs_root`. Exit codes: 0 succeeded, 1 failed, 2 missing or usage error, 3 in progress, 4 unreadable. Run ids are 1 to 128 characters.
+- `omc graph gc [--runs-root DIR] [--retention-days N] [--current <run_id>]` removes expired final runs. It is a dry run unless `OMC_GRAPH_GC=1` is set; see the Graph Run Switches in `docs/HOOKS.md`. Exit codes: 0 ok, 1 a removal or repair failed, 2 usage or configuration error.
 
 ### Non-interactive automation and CI/CD
 
@@ -750,14 +753,7 @@ Use OMC's terminal and library surfaces in non-interactive environments:
 
 ## Legacy MCP Team Runtime Tools (Deprecated, Opt-In Only)
 
-The Team MCP runtime server is **not enabled by default**. If manually enabled, runtime tools are still **CLI-only deprecated** and return a deterministic error envelope:
-
-```json
-{
-  "code": "deprecated_cli_only",
-  "message": "Legacy team MCP runtime tools are deprecated. Use the omc team CLI instead."
-}
-```
+The Team MCP runtime server is **not enabled by default**. If manually enabled, its runtime tools still run, but they are deprecated.
 
 Use `omc team ...` replacements instead:
 
@@ -977,7 +973,7 @@ Autopilot continues to own cancel, resume, cleanup, state inspection, HUD, and S
 
 V1 deliberately defers `stageModels` and all model/provider/role routing, inline/no-spawn execution, dynamic commands/modes/state files, arbitrary stages/prompts/plugins and control-flow extensions, and the separate custom-skill inline-array frontmatter parser mismatch. See [ADR 03487](./adr/03487-named-autopilot-stage-profiles.md) for the decision record.
 
-## Skills (84 Total)
+## Skills (85 Total)
 
 Includes bundled workflow, utility, domain, and compatibility skills. Runtime truth comes from the builtin skill loader scanning `skills/*/SKILL.md` and expanding aliases declared in frontmatter.
 
@@ -1048,6 +1044,7 @@ Marketplace/plugin installs compact the native plugin `skills/*/SKILL.md` files 
 | `ralplan`                 | Consensus planning entrypoint                                                   | `/oh-my-claudecode:ralplan`                 |
 | `reflect`                  | Three-reviewer transcript audit proposing concrete skill edits                 | `/oh-my-claudecode:reflect`                 |
 | `recall`                  | Reconstruct working context from artifacts in trust order                      | `/oh-my-claudecode:recall`                  |
+| `reframe`                 | Teach the expert words for what the user is building, then rewrite the description with them | `/oh-my-claudecode:reframe`                 |
 | `release`                 | Automated release workflow                                                      | `/oh-my-claudecode:release`                 |
 | `refit`                   | Cross-session retrospective; instrument evidence to user-approved environment fixes | `/oh-my-claudecode:refit` |
 | `remember`                | Save and retrieve durable session memory                                        | `/oh-my-claudecode:remember`                |
@@ -1141,6 +1138,7 @@ Most installed skills are exposed as `/oh-my-claudecode:<registered-name>`. The 
 | `/oh-my-claudecode:ralph <task>`                         | Persistence loop until task completion (`--critic=architect \| critic \| codex`)             |
 | `/oh-my-claudecode:ralplan <description>`                | Iterative planning with consensus structured deliberation                                     |
 | `/oh-my-claudecode:recall`                               | Reconstruct working context from artifacts in trust order                                     |
+| `/oh-my-claudecode:reframe <description>`                | Teach the expert words for what the user is building, then rewrite the description with them  |
 | `/oh-my-claudecode:sharpen <brief>`                      | Aim a task at its real objective: consumer, expert lens, done-check, non-goals                |
 | `/oh-my-claudecode:show-me-your-work`                    | Start (or read) the append-only decision trail                                                |
 | `/oh-my-claudecode:release`                              | Automated release workflow                                                                    |
@@ -1413,6 +1411,14 @@ stopomc
 
 > **Note**: AST tools use [@ast-grep/napi](https://ast-grep.github.io/) for structural code matching. Supports meta-variables like `$VAR` (single node) and `$$$` (multiple nodes).
 
+### Task List Tool (opt-in)
+
+| Tool        | Status                       | Description                                                                                                                             |
+| ----------- | ---------------------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
+| `task_list` | ✅ Implemented (off by default) | Task list of a subagent: send the whole list as `items`, or `advance`, `done` or `start` as in `update_plan`. The tool checks the shape of the call and confirms it. |
+
+> **Note**: `task_list` is registered only when `OMC_TASK_LIST=1` is set when the MCP server starts, in the standalone server, in the in-process server (`omcToolsServer`, `getOmcToolNames()` and so `createOmcSession()`) and in the exported `allCustomTools` aggregate (the tool surface `omc capabilities` reports; the aggregate reads the variable when its module loads, and a capabilities lockfile made with the variable set differs from one made without it); without it the tool does not exist and the servers and the aggregate expose the same tools as before. With the variable set, `OMC_DISABLE_TOOLS=task-list` hides the tool again in the two MCP servers; the aggregate, like the LSP, AST and Python tools in it, is not filtered by `OMC_DISABLE_TOOLS`. The list itself is saved per agent by the `PostToolUse` hook `scripts/jev-task-list-state.mjs`, which you register yourself and which writes nothing when `OMC_TASK_LIST` is unset (also turned off by `OMC_SKIP_HOOKS=task-list` or `DISABLE_OMC=1`). Details, storage layout and the log files: [HOOKS.md](./HOOKS.md#task-list-scriptslibjev-task-listmjs).
+
 ---
 
 ## Performance Monitoring
@@ -1474,6 +1480,8 @@ Checks for:
 - Agent availability
 - Skill registration
 
+For Jev, `omc jev status` shows the state of its judgment points, and `omc doctor jev` checks the key, the endpoint and the model. The variables are in [settings-schema.md](./settings-schema.md#jev-variables-in-the-env-block).
+
 ### Configure HUD Statusline
 
 ```bash
@@ -1514,6 +1522,7 @@ Configure HUD elements in `~/.claude/settings.json`:
 | `todos`      | Show todo progress                                                                                                   | `true`  |
 | `ralph`      | Show ralph loop status                                                                                               | `true`  |
 | `autopilot`  | Show autopilot status                                                                                                | `true`  |
+| `jev`        | Show Jev judgment-point counts and an open breaker (`jev:2 active 3 shadow`); nothing while Jev is off; by default the last element of the main line | `true`  |
 | `showTokens` | Show transcript-derived token usage (`tok:i1.2k/o340`, plus `r...` reasoning and `s...` session total when reliable) | `false` |
 
 Additional `omcHud` layout and label options (top-level):

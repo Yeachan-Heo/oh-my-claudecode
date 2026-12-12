@@ -191,7 +191,8 @@ jobs:
           set -euo pipefail
           CURRENT_PACKAGE_VERSION="$(node -p "require('./package.json').version")"
           PACK_OUTPUT="$RUNNER_TEMP/npm-pack.stdout"
-          npm pack --pack-destination "$RUNNER_TEMP" --silent > "$PACK_OUTPUT"
+          # Reuse the previous build so prepack never builds with GITHUB_TOKEN.
+          npm pack --ignore-scripts --pack-destination "$RUNNER_TEMP" --silent > "$PACK_OUTPUT"
           TARBALL_NAME="$(node -e '
             const fs = require("node:fs");
             const path = require("node:path");

@@ -153,9 +153,9 @@ describe('denial_log_summary.mjs summary', () => {
     expect(result.outOfSchema).toBe(2);
   });
 
-  it('does not fail on a missing file', () => {
-    const result = summarize([join(dir, 'no-such-file.jsonl')]);
-    expect(result.rows).toBe(0);
+  it('throws an error that names a file that cannot be read', () => {
+    const missing = join(dir, 'no-such-file.jsonl');
+    expect(() => summarize([missing])).toThrow(missing);
   });
 
   it('separates a subagent from its session and names a row without a session', () => {
@@ -184,6 +184,32 @@ describe('denial_log_summary.mjs summary', () => {
     const kinds = result.kinds.map((g: { group: string }) => g.group).sort();
     expect(kinds).toEqual(['release', 'state']);
     expect(result.outOfSchema).toBe(0);
+  });
+
+  it('counts a degree or a result that is a prototype name as plain data, and prints the same counts in the table and in JSON', () => {
+    const file = writeJournal('proto-values/denials.jsonl', [
+      handoff({ degree: 'constructor', result: 'toString' }),
+      handoff({ degree: 'constructor', result: 'passed' }),
+      outcome(hex(4242), { degree: '__proto__', result: '__proto__' }),
+      decision({ key: '9999999999999999', degree: 1, result: 'denied' }),
+    ]);
+    const result = summarize([file]);
+    const byKind = (name: string) => result.kinds.find((g: { group: string }) => g.group === name);
+    expect(Object.entries(byKind('handoff').degree)).toEqual([['constructor', 2]]);
+    expect(Object.entries(byKind('handoff').result)).toEqual([['toString', 1], ['passed', 1]]);
+    expect(Object.entries(byKind('outcome').degree)).toEqual([['__proto__', 1]]);
+    expect(Object.entries(byKind('outcome').result)).toEqual([['__proto__', 1]]);
+    expect(Object.entries(byKind('denial').degree)).toEqual([['1', 1]]);
+    expect(Object.entries(byKind('denial').result)).toEqual([['denied', 1]]);
+    const text = run([file]);
+    expect(text.status).toBe(0);
+    expect(text.stdout).toContain('dconstructor=2');
+    expect(text.stdout).toContain('toString=1 passed=1');
+    expect(text.stdout).toContain('d__proto__=1');
+    const json = JSON.parse(run(['--json', file]).stdout);
+    const jsonHandoff = json.kinds.find((g: { group: string }) => g.group === 'handoff');
+    expect(Object.entries(jsonHandoff.degree)).toEqual([['constructor', 2]]);
+    expect(Object.entries(jsonHandoff.result)).toEqual([['toString', 1], ['passed', 1]]);
   });
 });
 
@@ -256,27 +282,44 @@ describe('denial_log_summary.mjs schema validator', () => {
     expect(validateRow({ ...h, result: 'denied', action: 'handoff-refused' }).ok).toBe(true);
   });
 
+  it('accepts the rows of the ultragoal Stop and the blocked rows of a provider process', () => {
+    const ts = '2026-11-14T10:00:00.000Z';
+    const common = { ts, ts_ms: Date.parse(ts), point: 'denial' };
+    const release = { ...common, id: 'b1b2c3d4e5f60718', kind: 'release', session_id: 's1', agent_id: null, guard: 'ultragoal-stop', key: '0123456789abcdef', n: 7, sessionCount: 7, k: 7, maxSession: 50, degree: 0, result: 'passed', action: 'stop-progress-release', reason_code: 'timeout', effectiveness: null, state: 'ok', tool_name: null, tool_use_id: null };
+    const acknowledged = { ...release, id: 'b1b2c3d4e5f60719', n: null, sessionCount: null, action: 'stop-acknowledged-exit', reason_code: 'stop_release' };
+    const end = { ...common, id: 'b1b2c3d4e5f6071a', kind: 'end', session_id: 's1', agent_id: null, guard: 'ultragoal-stop', key: '0123456789abcdef', sessionCount: 0, degree: 0, result: 'passed', action: 'step-budget', reason_code: 'stop_release', effectiveness: null, state: 'ok', tool_name: null, tool_use_id: null };
+    const blocked = decision({ result: 'blocked', action: 'blocked', degree: 2 });
+    for (const row of [release, acknowledged, end, blocked, outcome(blocked.id as string, { result: 'blocked' })]) {
+      expect(validateRow(row), JSON.stringify(row)).toEqual({ ok: true, errors: [] });
+    }
+    for (const [field, value] of [['guard', ''], ['key', 'short'], ['sessionCount', null], ['degree', 3], ['result', 'ended'], ['action', ''], ['reason_code', 'finished'], ['state', 'gone']] as const) {
+      expect(validateRow({ ...end, [field]: value }).errors, field).toContain(field);
+    }
+    // Only the end row goes without the counter fields.
+    for (const field of ['n', 'k', 'maxSession']) {
+      expect(validateRow({ ...release, [field]: undefined }).errors, field).toContain(field);
+    }
+  });
+
   it('rejects the kinds and values that the writer does not emit', () => {
-    expect(validateRow(decision({ kind: 'end' })).errors).toContain('kind');
     expect(validateRow(decision({ kind: 'nudge' })).errors).toContain('kind');
-    expect(validateRow(decision({ result: 'blocked' })).errors).toContain('result');
+    expect(validateRow(decision({ result: 'allowed' })).errors).toContain('result');
     expect(validateRow(decision({ reason_code: 'missing_fact' })).errors).toContain('reason_code');
   });
 });
 
 describe('denial_log_summary.mjs validator sets', () => {
   // The validator keeps its own copy of the closed vocabularies of the journal rows on purpose (the tool runs from a
-  // plain checkout and does not import the hook library). The denial counter that writes the journal is not part of
-  // this change, so the sets are pinned here: they mirror the denial counter of the session guards change
-  // (scripts/lib/jev-denial-counter.mjs and the handoff rows of scripts/lib/jev-handoff.mjs). A vocabulary change there
-  // has to update the validator and this list together.
+  // plain checkout and does not import the hook library). The sets are pinned here: they mirror the writers of the
+  // journal (scripts/lib/jev-denial-counter.mjs, the handoff rows of scripts/lib/jev-handoff.mjs and the Stop rows of
+  // scripts/persistent-mode.mjs). A vocabulary change there has to update the validator and this list together.
   const sorted = (values: readonly string[]) => [...values].sort();
 
   it('pins the row kinds, results, handoff events, reason codes and states', () => {
-    expect(sorted(KINDS)).toEqual(sorted(['denial', 'release', 'state', 'outcome', 'handoff']));
-    expect(sorted(RESULTS)).toEqual(sorted(['denied', 'passed']));
+    expect(sorted(KINDS)).toEqual(sorted(['denial', 'release', 'state', 'outcome', 'handoff', 'end']));
+    expect(sorted(RESULTS)).toEqual(sorted(['denied', 'passed', 'blocked']));
     expect(sorted(HANDOFF_EVENTS)).toEqual(sorted(['warning', 'handoff-allowed', 'handoff-subagent', 'handoff-refused', 'handed-over-refused']));
-    expect(sorted(REASON_CODES)).toEqual(['guard_denial']);
+    expect(sorted(REASON_CODES)).toEqual(sorted(['guard_denial', 'timeout', 'stop_release']));
     expect(sorted(STATES)).toEqual(sorted(['ok', 'broken', 'nan', 'lock-unavailable']));
   });
 
@@ -305,7 +348,11 @@ describe('denial_log_summary.mjs command line', () => {
 
   it('accepts a positional path and --json output', () => {
     const file = writeJournal('cli/json/denials.jsonl', [decision({ key: '3333333333333333' })]);
-    const r = run([file, '--json']);
+    // A positional path does not switch the default directory off, so the run has a home and a working directory of its own:
+    // the journals that other tests write under the shared one are not read, whatever the order of the tests.
+    const own = join(dir, 'cli/json/home');
+    mkdirSync(own, { recursive: true });
+    const r = run([file, '--json'], { HOME: own }, own);
     expect(r.status).toBe(0);
     const parsed = JSON.parse(r.stdout);
     expect(parsed.rows).toBe(1);
@@ -408,19 +455,16 @@ describe('denial_log_summary.mjs command line', () => {
     expect(r.stdout).toContain('files: 1, rows: 1');
   });
 
-  it('warns on stderr for a file given with --file that does not exist, without changing the summary or the exit code', () => {
+  it('exits 2 and names a file given with --file that does not exist, with no summary', () => {
     const existing = writeJournal('cli/warn/denials.jsonl', [decision({ key: 'abababababababab' })]);
     const missing = join(dir, 'cli/warn/typo.jsonl');
     const r = run(['--file', missing, '--file', existing]);
-    expect(r.status).toBe(0);
-    expect(r.stderr).toContain(`warning: file not found: ${missing}`);
-    expect(r.stdout).toContain('files: 2, rows: 1');
+    expect(r.status).toBe(2);
+    expect(r.stderr).toContain(`cannot read ${missing}`);
+    expect(r.stdout).toBe('');
     const quiet = run(['--file', existing]);
+    expect(quiet.status).toBe(0);
     expect(quiet.stderr).toBe('');
-    const onlyMissing = run(['--file', missing]);
-    expect(onlyMissing.status).toBe(0);
-    expect(onlyMissing.stdout).toContain('files: 1, rows: 0');
-    expect(onlyMissing.stderr).toContain('file not found');
   });
 
   it('exits 2 when no journal file is found', () => {

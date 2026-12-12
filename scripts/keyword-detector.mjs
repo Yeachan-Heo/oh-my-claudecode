@@ -31,8 +31,10 @@ import { atomicWriteFileSync, getStateFileLockFailureMessage, recoverEmergencySt
 import { readStdin } from './lib/stdin.mjs';
 import { resolveOmcStateRoot, resolveSessionStatePathsForHook } from './lib/state-root.mjs';
 import { parseWorkflowInvocation, selectWorkflowProfile, createWorkflowState, isValidWorkflowTrackingState, isWorkflowRuntimeSupported, resolveWorkflowStagePrompt, takeWorkflowTranscriptFailure } from './lib/workflow-profile-runtime.mjs';
+import { JEV_POINTS } from './lib/jev-points.mjs';
 import { isJevShadowOptedIn, jevNoulOf, recordJevApplied, recordJevShadow, setJevHookContext, setJevSessionId } from './lib/jev-shadow.mjs';
-import { initializeRalphStateForSkill, createPrdScaffold } from './lib/ralph-startup.mjs';
+import { choiceOf, isYesProbability } from './lib/jev-answers.mjs';
+import { createPrdScaffold } from './lib/ralph-startup.mjs';
 
 // Resolve OMC package root: CLAUDE_PLUGIN_ROOT (plugin system) or derive from this script's location
 const _omcRoot = process.env.CLAUDE_PLUGIN_ROOT ||
@@ -258,6 +260,12 @@ function isReviewSeedContext(text) {
   return REVIEW_SEED_OUTCOME_RES.filter(re => re.test(preview)).length >= 2;
 }
 
+// A line-anchored pattern that opens with `\s*` rescans one run of blank lines from every line start,
+// which takes quadratic or cubic time on long runs. The block quote and table patterns make everything
+// after that leading whitespace optional: a line start that leads to no match consumes the run once and
+// the replacer puts it back. The text they remove is unchanged.
+const keepUnlessMatched = (run, matched) => (matched === undefined ? run : '');
+
 function sanitizeForKeywordDetection(text) {
   return stripPastedCommandPayloads(text)
     // 0. Strip HTML/markdown comments before tag stripping
@@ -265,13 +273,13 @@ function sanitizeForKeywordDetection(text) {
     // 1. Strip XML-style tag blocks; closing-tag attributes stay on one line and stop at adjacent tags.
     .replace(/<(\w[\w-]*)[\s>][\s\S]*?<\/\1(?:[ \t][^<>\r\n]*)?>/g, '')
     // 2. Strip self-closing XML tags: <tag-name />, <tag-name attr="val" />
-    .replace(/<\w[\w-]*(?:\s[^>]*)?\s*\/>/g, '')
+    .replace(/<\w[\w-]*(?:\s[^>]*)?\/>/g, '')
     // 3. Strip URLs: http://... or https://... up to whitespace
     .replace(/https?:\/\/[^\s)>\]]+/g, '')
     // 3.5 Strip block quotes and markdown table rows - these are usually reference content
-    .replace(/^\s*>\s.*$/gm, '')
-    .replace(/^\s*\|(?:[^|\n]*\|){2,}\s*$/gm, '')
-    .replace(/^\s*\|?(?:\s*:?-{3,}:?\s*\|){1,}\s*$/gm, '')
+    .replace(/^\s*(>\s.*$)?/gm, keepUnlessMatched)
+    .replace(/^\s*(\|(?:[^|\n]*\|){2,}\s*$)?/gm, keepUnlessMatched)
+    .replace(/^\s*((?:\|\s*)?:?-{3,}:?\s*\|(?:\s*:?-{3,}:?\s*\|)*\s*$)?/gm, keepUnlessMatched)
     // 4. Strip file paths — uses lookbehind (Node.js supports it). Requires at least one
     // slash-terminated directory segment (?:SEG+\/)+ so bare slash-commands like /ralph are NOT
     // stripped (the .mjs has no pre-sanitization slash handler for them). Directory/stem segments
@@ -280,7 +288,11 @@ function sanitizeForKeywordDetection(text) {
     // in a .ext, OR an ASCII-only extensionless name — so a no-space CJK directive following a path
     // (e.g. src/auth.tsをコードレビューして) is NOT consumed by a greedy CJK tail and the alias
     // still activates.
-    .replace(/(?<=^|[\s"'`(])(?:\/)?(?:[\w.\-　-鿿가-힯Ѐ-ӿ؀-ۿऀ-ॿ฀-๿က-႟]+\/)+(?:[\w.\-　-鿿가-힯Ѐ-ӿ؀-ۿऀ-ॿ฀-๿က-႟]*\.\w+|[\w.\-]+)/gm, '')
+    // The ideographic space U+3000 is both whitespace and inside the segment ranges, so without the
+    // second lookbehind every character of a long run of them would start another scan of the rest of
+    // the run. A position right after a U+3000 that is itself a possible start never wins over that
+    // earlier one, so it is skipped.
+    .replace(/(?<=^|[\s"'`(])(?<!(?:^|[\s"'`(])\u3000)(?:\/)?(?:[\w.\-\u3000-\u9FFF\uAC00-\uD7AF\u0400-\u04FF\u0600-\u06FF\u0900-\u097F\u0E00-\u0E7F\u1000-\u109F]+\/)+(?:[\w.\-\u3000-\u9FFF\uAC00-\uD7AF\u0400-\u04FF\u0600-\u06FF\u0900-\u097F\u0E00-\u0E7F\u1000-\u109F]*\.\w+|[\w.\-]+)/gm, '')
     // 5. Strip markdown code blocks (existing)
     .replace(/```[\s\S]*?```/g, '')
     // 6. Strip inline code (existing)
@@ -290,7 +302,7 @@ function sanitizeForKeywordDetection(text) {
 const PASTED_MAGIC_KEYWORD_HEADER_PATTERN =
   /^\s*\[MAGIC KEYWORDS?(?: DETECTED)?:.*$/i;
 const ROLE_BOUNDARY_PATTERN =
-  /^<\s*\/?\s*(system|human|assistant|user|tool_use|tool_result)\b[^>]*>/i;
+  /^<\s*(?:\/\s*)?(system|human|assistant|user|tool_use|tool_result)\b[^>]*>/i;
 const SKILL_TRANSCRIPT_LINE_PATTERN =
   /^\s*Skill:\s+oh-my-(?:claudecode|codex):/i;
 const USER_REQUEST_LINE_PATTERN = /^\s*User request(?:\s*\([^)]*\))?:\s*$/i;
@@ -441,7 +453,9 @@ const REFERENCE_META_PATTERNS = [
   /(?:เปรียบเทียบ|ต่างกัน|ความต่าง|เอกสาร|บทความ|ไกด์|คู่มือ|เกี่ยวกับ|เหมือน)/u,
 ];
 const REFERENCE_EXPLANATION_PATTERNS = [
-  /(?:^|\n)\s*(?:결론|특징|예시|요약|장점|단점|설명)\s*[:：]/u,
+  // Korean section labels (conclusion, features, example, summary, pros, cons, explanation). Only the
+  // whitespace of the label's own line is skipped: every earlier line break is its own start position.
+  /(?:^|\n)[^\S\n]*(?:\uACB0\uB860|\uD2B9\uC9D5|\uC608\uC2DC|\uC694\uC57D|\uC7A5\uC810|\uB2E8\uC810|\uC124\uBA85)\s*[:\uFF1A]/u,
   /\b(?:summary|conclusion|key\s+points?|example|examples|pros|cons|overview)\s*:/i,
   /[^\n]{1,80}=\s*["“]/,
   /[→⇒]/,
@@ -1093,7 +1107,7 @@ const AUTOPILOT_MARKDOWN_MARKS = /[*_`#>]+/g;
 const AUTOPILOT_LIST_PREFIX = /^[\s\-+]*(?:\d+[.)]\s+)?/;
 const AUTOPILOT_REFERENCE_LABEL_LINE = /^[ \t]*(?:docs?|documentation|summary|status|logs?|release\s+notes|changelog|readme|examples?|output|result|results|description|title|commit|trigger|triggers|keywords?)[ \t]*:/i;
 // A heading line that is only the label ("## Documentation") also marks what follows as reference text.
-const AUTOPILOT_REFERENCE_HEADING = /^[ \t]*(?:docs?|documentation|summary|status|logs?|release\s+notes|changelog|readme|examples?|output|result|results|description|title|commit|trigger|triggers|keywords?)[ \t]*:?[ \t]*$/i;
+const AUTOPILOT_REFERENCE_HEADING = /^[ \t]*(?:docs?|documentation|summary|status|logs?|release\s+notes|changelog|readme|examples?|output|result|results|description|title|commit|trigger|triggers|keywords?)[ \t]*(?::[ \t]*)?$/i;
 const AUTOPILOT_NOUN_USE_BEFORE = /(?<![\p{L}\d])(?:the|a|an|this|that|these|those|last|previous|our|my|its|your|their)\s+$/iu;
 const AUTOPILOT_COMMIT_LINE_BEFORE = /(?<![\p{L}\d])[0-9a-f]{7,40}\s+$/iu;
 // A line with any non-ASCII letter (Hangul, kana, Han, Thai, Cyrillic, Arabic, Polish diacritics, ...) is not
@@ -1156,7 +1170,7 @@ function hasExplicitAutopilotInvocationContext(text, position, keywordLength, ke
   // "autopilot fix the parser (why it fails)" activates because the keyword is outside the parens.
   // "Please do the following (use autopilot to replace ? with ! in the template)" activates because
   // the parenthesized clause is not a true question (? is an example character, not sentence-final).
-  const sentenceText = text.slice(lineStart, lineEnd).replace(/\s+$/, '');
+  const sentenceText = text.slice(lineStart, lineEnd).trimEnd();
   if (sentenceText.endsWith(')')) {
     const parenStart = sentenceText.lastIndexOf('(');
     if (parenStart >= 0) {
@@ -1234,7 +1248,7 @@ function hasActionableAutopilotKeyword(text, pattern) {
     }
     const afterAlias = searchText.slice(match.index + match[0].length, match.index + match[0].length + 60);
     const ownLine = /^[ \t]*$/.test(linePrefix)
-      && !AUTOPILOT_REFERENCE_HEADING.test(previousLine.replace(AUTOPILOT_MARKDOWN_MARKS, '').replace(AUTOPILOT_LIST_PREFIX, '').replace(/\s+$/, ''))
+      && !AUTOPILOT_REFERENCE_HEADING.test(previousLine.replace(AUTOPILOT_MARKDOWN_MARKS, '').replace(AUTOPILOT_LIST_PREFIX, '').trimEnd())
       && (AUTOPILOT_COMMAND_AFTER.test(afterAlias) || AUTOPILOT_COLON_VERB.test(afterAlias));
     const from = ownLine ? lineStart : Math.max(0, match.index - AUTOPILOT_CONTEXT_WINDOW);
     const to = ownLine ? lineEnd : match.index + match[0].length + AUTOPILOT_CONTEXT_WINDOW;
@@ -2068,54 +2082,11 @@ function createHookOutput(additionalContext) {
   };
 }
 
-const SKILL_TRIGGER_QUESTIONS = {
-  'skill-trigger': {
-    type: 'choice',
-    instructions: 'Which skill or mode should this user prompt trigger?',
-    criteria: {
-      cancel: 'The prompt explicitly invokes the cancel trigger.',
-      ralph: 'The prompt explicitly invokes the ralph trigger.',
-      autopilot: 'The prompt explicitly invokes the autopilot trigger.',
-      ralplan: 'The prompt explicitly invokes the ralplan trigger.',
-      tdd: 'The prompt explicitly invokes the tdd trigger.',
-      'code-review': 'The prompt explicitly invokes the code-review trigger.',
-      'security-review': 'The prompt explicitly invokes the security-review trigger.',
-      ultrathink: 'The prompt explicitly invokes the ultrathink trigger.',
-      deepsearch: 'The prompt explicitly invokes the deepsearch trigger.',
-      analyze: 'The prompt explicitly invokes the analyze trigger.',
-      'deep-interview': 'The prompt explicitly invokes the deep-interview trigger.',
-      codex: 'The prompt explicitly invokes the codex trigger.',
-      ultragoal: 'The prompt explicitly invokes the ultragoal trigger.',
-      'ai-slop-cleaner': 'The prompt explicitly invokes the ai-slop-cleaner trigger.',
-      wiki: 'The prompt explicitly invokes the wiki trigger.',
-      none: 'No trigger fires; handle the prompt without a mode or skill.',
-    },
-  },
-};
+const SKILL_TRIGGER_QUESTIONS = JEV_POINTS['skill-trigger'].variants.script.questionSets[0];
 
-const INTENT_QUESTIONS = {
-  intent: {
-    type: 'noul',
-    instructions:
-      'Does this user prompt start an Intent-intake request (a non-engineer contributor stating a problem/goal/constraints to start the requirements intake flow)?',
-    criteria: {
-      true: 'The prompt states a problem, goal, or constraints from a contributor and starts the Intent intake — a goal-level intent.md with problem/goal/users-and-systems/constraints/open-questions, not a solution design.',
-      false: 'Everything else: solution or engineering work, informational questions, or an existing workflow. Not an Intent-intake request.',
-    },
-  },
-};
+const INTENT_QUESTIONS = JEV_POINTS.intent.variants.script.questionSets[0];
 
-const TASK_SIZE_QUESTIONS = {
-  'task-size': {
-    type: 'choice',
-    instructions: 'What size is this task — how much orchestration does it warrant?',
-    criteria: {
-      small: 'Single-file or few-line change; run directly without heavy modes',
-      medium: 'Multi-file but single-area change; standard delegation',
-      large: 'Multi-area or architectural change; heavy orchestration (ralph/autopilot/team) is warranted',
-    },
-  },
-};
+const TASK_SIZE_QUESTIONS = JEV_POINTS['task-size'].variants.script.questionSets[0];
 
 const INTENT_SLASH_PATTERN = /^\s*\/(?:oh-my-claudecode:|omc:)?intent(?=\s|$|[?!.,;:])/i;
 
@@ -2398,7 +2369,7 @@ async function main() {
       
       // In active mode, use Jev's skill choice
       if (jevResult && jevResult.mode === 'active' && jevResult.answer) {
-        const jevChoice = jevResult.answer.choice?.toLowerCase();
+        const jevChoice = choiceOf(jevResult.answer);
         const keywordsBefore = resolved.map((match) => match.name);
         if (jevChoice && jevChoice !== 'none') {
           // Override with Jev's chosen skill
@@ -2430,8 +2401,7 @@ async function main() {
         !disabledKeywords.has('intent') &&
         !resolved.some((match) => match.name === 'intent')
       ) {
-        const noul = jevNoulOf(jevResult, 'intent');
-        if (noul !== undefined && noul >= 0.5) {
+        if (isYesProbability(jevNoulOf(jevResult, 'intent'))) {
           resolved.push({ name: 'intent', args: '' });
         }
       }
@@ -2454,6 +2424,8 @@ async function main() {
     if (/^\s*\/(?:oh-my-claudecode:)?team(?:\s|$|:)/i.test(cleanPrompt)) slashInvokedByAnyRule.add('team');
 
     let jevTaskSizeResult = null;
+    // An active answer counts for the size prefix and the slash command rules even without a readable choice.
+    let jevAnswerActive = false;
     let heuristicTaskSize = null;
     let gateTaskSize = null;
     if (isJevShadowOptedIn('task-size', process.env, permissionMode)) {
@@ -2476,16 +2448,21 @@ async function main() {
           heuristic: heuristicTaskSize.size,
           permissionMode,
         });
-        // In active mode, consume the Jev answer to suppress heavy keywords for small tasks
+        // In active mode, consume the Jev answer to suppress heavy keywords for small tasks.
+        // An answer without a readable choice leaves the size to the classifier; the size prefix
+        // and the slash command rules still apply to the active answer.
         if (jevResult && jevResult.mode === 'active' && jevResult.answer) {
-          const choice = (jevResult.answer.choice || '').toLowerCase();
-          jevTaskSizeResult = {
-            size: choice === 'small' ? 'small' : choice === 'large' ? 'large' : 'medium',
-            reason: `Jev active-mode classification: ${choice}`,
-            wordCount: 0,
-            hasEscapeHatch: false,
-            confidence: jevResult.answer.confidence,
-          };
+          jevAnswerActive = true;
+          const jevChoice = choiceOf(jevResult.answer);
+          if (jevChoice !== undefined) {
+            jevTaskSizeResult = {
+              size: jevChoice === 'small' ? 'small' : jevChoice === 'large' ? 'large' : 'medium',
+              reason: `Jev active-mode classification: ${jevChoice}`,
+              wordCount: 0,
+              hasEscapeHatch: false,
+              confidence: jevResult.answer.confidence,
+            };
+          }
         }
       } catch {
         // The compiled twin is optional for script-only installs; never affect prompt handling.
@@ -2496,15 +2473,17 @@ async function main() {
     // anywhere counts as the user's confirmation only when an active task-size
     // decision applies. In shadow mode or with Jev off, a mid-prompt slash
     // command keeps the awaiting-confirmation window, as without the variable.
-    const slashAnywhereKeywords = jevTaskSizeResult && isTaskSizeSlashAnywhereEnabled()
+    const slashAnywhereKeywords = jevAnswerActive && isTaskSizeSlashAnywhereEnabled()
       ? heavyModeSlashInvocations(cleanPrompt)
       : new Set();
     for (const name of slashAnywhereKeywords) slashInvokedByAnyRule.add(name);
 
     // Filter heavy keywords if task-size is 'small' (issue #4805)
-    // Only suppress when enabled, confidence >= 0.9, and the heuristic says
-    // small or the prompt has an explicit size prefix (with
-    // OMC_JEV_TASK_SIZE_PREFIX_WINS=1 a classifier prefix alone is enough).
+    // Only suppress when enabled, and either a readable Jev choice of small with
+    // confidence >= 0.9 and the heuristic saying small or the prompt having an explicit
+    // size prefix (with OMC_JEV_TASK_SIZE_PREFIX_WINS=1 a classifier prefix alone is
+    // enough), or an active answer without a readable choice and the classifier saying
+    // small: the classifier decides then, as the TypeScript bridge does.
     // - NEVER suppress slash-invoked modes (with OMC_JEV_TASK_SIZE_SLASH_ANYWHERE=1
     //   a slash command anywhere in the prompt counts)
     // With OMC_JEV_TASK_SIZE_NOTICE=1 the outcome is reported in additionalContext:
@@ -2522,18 +2501,17 @@ async function main() {
     // whatever size Jev answers.
     const classifierSizePrefix = isTaskSizePrefixWinsEnabled() && heuristicTaskSize?.hasEscapeHatch === true;
     const taskSizeSlashAnywhere = isTaskSizeSlashAnywhereEnabled();
+    // The classifier (the heuristic twin) decides when the active answer has no readable choice.
+    const heuristicSaysSmall = Boolean(sizeTwin && (sizeTwin.size === 'small' || sizeTwin.size === 'quick'));
     if (
       taskSizeDetectionConfig.enabled &&
       taskSizeDetectionConfig.suppressHeavyModesForSmallTasks &&
-      jevTaskSizeResult &&
-      ((jevTaskSizeResult.size === 'small' &&
-        jevTaskSizeResult.confidence >= 0.9) ||
-        classifierSizePrefix)
+      ((jevTaskSizeResult &&
+        ((jevTaskSizeResult.size === 'small' && jevTaskSizeResult.confidence >= 0.9) || classifierSizePrefix)) ||
+        (!jevTaskSizeResult && jevAnswerActive && heuristicSaysSmall))
     ) {
       // Check if prompt has a size prefix like "quick:"
       const hasSizePrefix = /^\s*(?:quick|small|tiny|minimal|fast|speed|urgent):/i.test(cleanPrompt);
-      // Check if heuristic classifyTaskSize also says small
-      const heuristicSaysSmall = sizeTwin && (sizeTwin.size === 'small' || sizeTwin.size === 'quick');
       
       // Only suppress if BOTH conditions are true: confidence >= 0.9 AND (heuristic small OR size prefix)
       // (a classifier prefix under OMC_JEV_TASK_SIZE_PREFIX_WINS makes the heuristic say small)
@@ -2556,18 +2534,23 @@ async function main() {
           return false;
         });
         const prefixWon = classifierSizePrefix &&
-          !(jevTaskSizeResult.size === 'small' && jevTaskSizeResult.confidence >= 0.9);
+          !(jevTaskSizeResult?.size === 'small' && jevTaskSizeResult.confidence >= 0.9);
         // A size prefix that won over another answer (OMC_JEV_TASK_SIZE_PREFIX_WINS) dropped the
-        // modes, not Jev's small answer: no applied line.
+        // modes, not Jev's small answer: no applied line. Without a readable choice Jev decided nothing: no applied line either.
         const suppressedForSize = keywordsBeforeSize.filter((name) => !resolved.some((match) => match.name === name));
-        if (suppressedForSize.length > 0 && !prefixWon) {
+        if (suppressedForSize.length > 0 && !prefixWon && jevTaskSizeResult) {
           recordJevApplied('task-size', { size: jevTaskSizeResult.size, confidence: jevTaskSizeResult.confidence, suppressed: suppressedForSize });
         }
+        const prefixDetail = jevTaskSizeResult
+          ? `Jev active-mode classification: ${jevTaskSizeResult.size}, confidence ${jevSizeConfidence ?? 'not given'}`
+          : 'the Jev answer had no readable choice';
         suppressionReason = prefixWon
-          ? `size prefix "${heuristicTaskSize.escapePrefixUsed}" (Jev active-mode classification: ${jevTaskSizeResult.size}, confidence ${jevSizeConfidence ?? 'not given'})`
-          : heuristicSaysSmall
-            ? `Jev active-mode classification: small (confidence ${jevSizeConfidence}); heuristic: ${sizeTwin.reason}`
-            : `Jev active-mode classification: small (confidence ${jevSizeConfidence}); size prefix in the prompt`;
+          ? `size prefix "${heuristicTaskSize.escapePrefixUsed}" (${prefixDetail})`
+          : !jevTaskSizeResult
+            ? `the Jev answer had no readable choice; heuristic: ${sizeTwin.reason}`
+            : heuristicSaysSmall
+              ? `Jev active-mode classification: small (confidence ${jevSizeConfidence}); heuristic: ${sizeTwin.reason}`
+              : `Jev active-mode classification: small (confidence ${jevSizeConfidence}); size prefix in the prompt`;
       } else if (taskSizeNotice) {
         const heuristicSize = sizeTwin?.size ?? 'unknown';
         keptHeavy.push(...heavyInResolved().map((name) => `${name} (the heuristic rates the task ${heuristicSize} and the prompt has no size prefix)`));

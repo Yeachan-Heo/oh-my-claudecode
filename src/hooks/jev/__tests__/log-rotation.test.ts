@@ -22,7 +22,7 @@ import { parseJevConfig } from '../config.js';
 import { resetJevResolverState, resolveJudgment, rotateJevLog } from '../resolver.js';
 import type { JevQuestions } from '../types.js';
 
-const ENV_KEYS = ['TYPESAFE_API_KEY', 'OMC_JEV', 'OMC_JEV_LOG_DIR', 'OMC_JEV_LOG_MAX_MB', 'OMC_JEV_ENDPOINT', 'OMC_JEV_QUIET'] as const;
+const ENV_KEYS = ['TYPESAFE_API_KEY', 'OMC_JEV', 'OMC_JEV_PROFILE', 'OMC_JEV_LOG_DIR', 'OMC_JEV_LOG_MAX_MB', 'OMC_JEV_ENDPOINT', 'OMC_JEV_QUIET'] as const;
 const QUESTIONS: JevQuestions = {
   route: { type: 'choice', criteria: { haiku: 'simple', sonnet: 'standard', opus: 'complex' } },
 };

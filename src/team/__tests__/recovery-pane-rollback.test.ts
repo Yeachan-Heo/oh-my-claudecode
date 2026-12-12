@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdtempSync as createTempDir, readFileSync, readdirSync, rmSync, writeFileSync, mkdirSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync as createTempDir, readFileSync, readdirSync, rmSync, writeFileSync, mkdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { isProcessAlive } from '../../platform/process-utils.js';
@@ -33,7 +33,8 @@ const paneMocks = vi.hoisted(() => {
   setServerIdentity: (identity: { socket_path: string; server_pid: number; process_started_at: string }) => {
     state.serverIdentity = identity;
   },
-  splitTeamWorkerPane: vi.fn(async () => '%2'),
+  capturePaneProcessTree: vi.fn(async (_identity: unknown, _paneId: string): Promise<unknown> => null),
+  terminatePaneProcessTree: vi.fn(async (_tree: unknown): Promise<void> => undefined),
   splitTeamWorkerPaneWithEvidence: vi.fn(async () => ({ commandSucceeded: true, provider: 'tmux' as const,
     splitTarget: '%0', direction: 'right' as const, rawOutput: '%2\n', stderr: '', paneId: '%2' as string | null,
     ...(state.serverIdentity ? { tmuxServerIdentity: state.serverIdentity } : {}) })),
@@ -92,8 +93,8 @@ paneMocks.killOwnedWorkerPane.mockImplementation(async (ownership: { paneId: str
   await paneMocks.killTeamPane(ownership.paneId);
 });
 
-import { reserveRecoveryRequest as persistRecoveryRequest } from '../recovery-request-store.js';
-import { executeRecoverDeadWorkerV2Owner } from '../runtime-v2.js';
+import { canonicalRecoveryPayloadHash, readRecoveryOutcome, reserveRecoveryRequest as persistRecoveryRequest } from '../recovery-request-store.js';
+import { clearRecoveryPaneSplit, executeRecoverDeadWorkerV2Owner, recordRecoveryPaneSplit } from '../runtime-v2.js';
 import {
   activateTeamInstanceUnderLock,
   createTeamInstanceBinding,
@@ -256,6 +257,7 @@ async function activatePersistedTeamInstance(teamName: string, cwd: string, inst
 }
 
 afterEach(() => {
+  delete process.env.OMC_TEAM_KILL_PANE_TREE;
   vi.clearAllMocks();
   paneMocks.clearPaneLiveness();
   paneMocks.blockPane(undefined);
@@ -332,6 +334,12 @@ async function attachPersistedPriorLaunch(teamName: string, configPath: string):
   }
 }
 
+// Records a recovery writes before it splits a pane, one per pane attempt.
+function paneSplitRecords(teamName: string, recoveryId: string): string[] {
+  const dir = absPath(cwd, TeamPaths.recoveryPaneSplits(teamName, recoveryId));
+  return existsSync(dir) ? readdirSync(dir) : [];
+}
+
 describe('recovery pane rollback evidence', () => {
   it('retains the attempt and publishes durable evidence when pane cleanup cannot be verified', async () => {
     cwd = mkdtempSync(join(tmpdir(), 'recovery-pane-orphan-'));
@@ -386,7 +394,11 @@ describe('recovery pane rollback evidence', () => {
     await expectRecoveryLockReleased(teamName, 'worker-1', 'cleanup-failure');
   });
 
-  it('preserves the recovery pane when provider containment cannot be verified', async () => {
+  // With OMC_TEAM_KILL_PANE_TREE the rollback of a recovery pane reads the tree of the pane through the hook of the real retirement, which
+  // runs it under the launch lock right before the provider is terminated: a read after that cannot find a descendant that left the
+  // provider's process group.
+  it.each([['without', false], ['with', true]])('preserves the recovery pane when provider containment cannot be verified, %s OMC_TEAM_KILL_PANE_TREE', async (_what, treeKill) => {
+    if (treeKill) process.env.OMC_TEAM_KILL_PANE_TREE = '1';
     cwd = mkdtempSync(join(tmpdir(), 'recovery-provider-unverified-'));
     const teamName = 'provider-unverified-team';
     const requestId = 'provider-unverified-request';
@@ -443,6 +455,116 @@ describe('recovery pane rollback evidence', () => {
       reason: 'activation record failed:provider_cleanup_unverified',
       liveness: 'alive',
     });
+    if (treeKill) expect(paneMocks.capturePaneProcessTree).toHaveBeenCalledWith(fixtureTmuxServerIdentity(), '%2');
+    else expect(paneMocks.capturePaneProcessTree).not.toHaveBeenCalled();
+  });
+
+  // The rollback of a recovery pane whose provider is live and whose launch is accepted runs its cleanup: with OMC_TEAM_KILL_PANE_TREE the tree of
+  // the pane is read while the provider is still live (the hook of the real retirement), and signalled first in the cleanup, once the provider is
+  // gone and before the pane is killed. The cleanup asks for the kill of the pane without looking at the liveness of the pane first, so a pane
+  // that died with its provider is still asked for a kill, and its tree is signalled all the same.
+  // A pane that has left the target of the team by then (and may have been repurposed) is not read: its tree is neither read nor signalled.
+  it.each([
+    ['with the switch, the pane alive when the provider is gone', true, false, false],
+    ['with the switch, the pane dead when the provider is gone', true, true, false],
+    ['without the switch', false, false, false],
+    ['with the switch, the pane no longer a pane of the team', true, false, true],
+  ])('signals the tree of a rolled back recovery pane first, before the kill of the pane, %s', async (_what, treeKill, paneDiesWithProvider, paneLeftTheTeam) => {
+    if (treeKill) process.env.OMC_TEAM_KILL_PANE_TREE = '1';
+    const verifyDefault = paneMocks.verifyTeamTargetOwnership.getMockImplementation()!;
+    if (paneLeftTheTeam) {
+      paneMocks.verifyTeamTargetOwnership.mockImplementation(async target => (
+        target.paneId === '%2' ? { kind: 'foreign' } as unknown as Awaited<ReturnType<typeof verifyDefault>> : verifyDefault(target)
+      ));
+    }
+    cwd = mkdtempSync(join(tmpdir(), 'recovery-rollback-tree-'));
+    const teamName = 'rollback-tree-team';
+    const requestId = 'rollback-tree-request';
+    const recoveryId = 'rollback-tree-recovery';
+    const configPath = absPath(cwd, TeamPaths.config(teamName));
+    await reservePersistedTeamInstance(teamName, cwd);
+    mkdirSync(join(configPath, '..'), { recursive: true });
+    writeFileSync(configPath, JSON.stringify({
+      name: teamName,
+      worker_count: 1,
+      workers: [{ name: 'worker-1', index: 1, ...launchMetadata, replacement_generation: 1 }],
+      agent_type: 'claude',
+      created_at: new Date().toISOString(),
+      tmux_session: `${teamName}:0`,
+      lifecycle_state: 'active',
+      state_revision: 1,
+      leader_pane_id: '%leader',
+    }));
+    await activatePersistedTeamInstance(teamName, cwd);
+    await attachPersistedPriorLaunch(teamName, configPath);
+    reserveRecoveryRequest(cwd, requestId, { operation: 'recover-worker',
+      workspaceHash: createHash('sha256').update(cwd).digest('hex'), teamName, workerName: 'worker-1', instanceId: TEAM_INSTANCE_ID }, recoveryId);
+    paneMocks.setPaneLiveness('%1', 'dead');
+    paneMocks.setPaneLiveness('%2', 'alive');
+    const events: string[] = [];
+    const detached = { panePid: 4000, pids: [4001], startIdentities: new Map([[4001, 'start-4001']]) };
+    const stopPath = join(cwd, `${teamName}-new-provider-stop`);
+    const providerScript = [
+      "const fs=require('node:fs')",
+      `const stopPath=${JSON.stringify(stopPath)}`,
+      'const deadline=Date.now()+20000',
+      'const timer=setInterval(()=>{if(fs.existsSync(stopPath)||Date.now()>deadline){clearInterval(timer);process.exit(0)}},10)',
+    ].join(';');
+    let providerPid = 0;
+    let bootstrap: Promise<unknown> = Promise.resolve();
+    const providerState = (): string => (isProcessAlive(providerPid) ? 'live' : 'gone');
+    paneMocks.spawnOwnedWorkerInPane.mockImplementationOnce(async (_sessionName, ownership) => {
+      const attempt = await prepareWorkerLaunchAttempt({ cwd, teamName, workerName: 'worker-1', paneId: ownership.paneId,
+        instanceId: TEAM_INSTANCE_ID, provider: 'claude', runtimeCliPath: '/runtime-cli.cjs', context: { kind: 'recovery',
+          recovery_id: recoveryId, replacement_generation: 2, pane_attempt_id: 'test-pane-attempt' } });
+      bootstrap = runWorkerLaunchBootstrap(buildWorkerLaunchBootstrapSpec(attempt, [process.execPath, '-e', providerScript], cwd));
+      await expect(awaitWorkerLaunchAcknowledgement(attempt, { timeoutMs: 1_000, pollIntervalMs: 5 })).resolves.toEqual({ ok: true });
+      await expect(awaitWorkerLaunchProviderStarted(attempt, { timeoutMs: 2_000, pollIntervalMs: 5 })).resolves.toBe(true);
+      providerPid = JSON.parse(readFileSync(attempt.startedPath, 'utf8')).pid as number;
+      let reads = 0;
+      return Object.defineProperty({ ownership }, 'attempt', {
+        enumerable: true,
+        get: () => {
+          if (reads++ === 0) throw new Error('activation record failed');
+          return attempt;
+        },
+      });
+    });
+    const defaultKill = paneMocks.killOwnedWorkerPane.getMockImplementation()!;
+    // The replaced pane (%1) is retired before the new pane (%2) is allocated, and its tree is not the subject here.
+    paneMocks.capturePaneProcessTree.mockImplementation(async (_identity: unknown, paneId: string) => {
+      if (paneId !== '%2') return null;
+      events.push(`capture:${providerState()}`);
+      return detached;
+    });
+    paneMocks.terminatePaneProcessTree.mockImplementation(async (captured: unknown) => {
+      events.push(`terminate:${providerState()}${captured === detached ? '' : ':other'}`);
+      if (paneDiesWithProvider) paneMocks.setPaneLiveness('%2', 'dead');
+    });
+    paneMocks.killOwnedWorkerPane.mockImplementation(async (ownership: { paneId: string }) => {
+      events.push('kill-pane');
+      paneMocks.setPaneLiveness(ownership.paneId, 'dead');
+    });
+    try {
+      await expect(executeRecoverDeadWorkerV2Owner({ teamName, cwd, workerName: 'worker-1', requestId, instanceId: TEAM_INSTANCE_ID }))
+        .resolves.toMatchObject({ outcome: 'failed', error: 'spawn_failed', recoveryId });
+
+      // The kill of the pane comes twice: from the cleanup of the retirement and from the loop that confirms the pane is gone.
+      const treeRead = treeKill && !paneLeftTheTeam;
+      expect(events).toEqual(treeRead ? ['capture:live', 'terminate:gone', 'kill-pane', 'kill-pane'] : ['kill-pane', 'kill-pane']);
+      if (treeRead) expect(paneMocks.capturePaneProcessTree).toHaveBeenCalledWith(fixtureTmuxServerIdentity(), '%2');
+      else expect(paneMocks.capturePaneProcessTree).not.toHaveBeenCalledWith(fixtureTmuxServerIdentity(), '%2');
+      expect(providerState()).toBe('gone');
+      // The rollback ran to its end: nothing is retained as evidence of a pane that could not be cleaned.
+      expect(existsSync(absPath(cwd, `.omc/state/team/${teamName}/recovery/rollback-failures/${recoveryId}`))).toBe(false);
+    } finally {
+      writeFileSync(stopPath, 'stop');
+      await bootstrap.catch(() => undefined);
+      paneMocks.killOwnedWorkerPane.mockImplementation(defaultKill);
+      paneMocks.verifyTeamTargetOwnership.mockImplementation(verifyDefault);
+      paneMocks.capturePaneProcessTree.mockReset();
+      paneMocks.terminatePaneProcessTree.mockReset();
+    }
   });
 
   it('reconciles an accepted initial launch pointer before treating the worker as already running', async () => {
@@ -863,6 +985,7 @@ describe('recovery pane rollback evidence', () => {
     let launchedPath = '';
     let expectedLaunchAttemptId = '';
     let launchAttemptForCleanup: Awaited<ReturnType<typeof prepareWorkerLaunchAttempt>> | undefined;
+    let splitRecordsDuringSpawn: string[] = [];
     paneMocks.spawnOwnedWorkerInPane.mockImplementationOnce(async (
       _sessionName: string,
       ownership: { paneId: string },
@@ -891,6 +1014,7 @@ describe('recovery pane rollback evidence', () => {
         context: config.launchContext,
       });
       launchAttemptForCleanup = attempt;
+      splitRecordsDuringSpawn = paneSplitRecords(teamName, recoveryId);
       const gateSpec = JSON.parse(config.envVars.OMC_RECOVERY_GATE_SPEC);
       launchedPath = `${gateSpec.runPath}.launched`;
       expectedLaunchAttemptId = attempt.attempt_id;
@@ -936,6 +1060,9 @@ describe('recovery pane rollback evidence', () => {
     try {
       await expect(executeRecoverDeadWorkerV2Owner({ teamName, cwd, workerName: 'worker-1', requestId, instanceId: TEAM_INSTANCE_ID }))
         .resolves.toMatchObject({ outcome: 'recovered', committed: true, recoveryId });
+      // The split was recorded before it ran and cleared once the worker row took the pane.
+      expect(splitRecordsDuringSpawn).toHaveLength(1);
+      expect(paneSplitRecords(teamName, recoveryId)).toEqual([]);
       expect(bootstrapResult).toBeDefined();
       expect(existsSync(launchedPath)).toBe(true);
       expect(JSON.parse(readFileSync(launchedPath, 'utf8'))).toMatchObject({
@@ -1085,6 +1212,231 @@ describe('recovery pane rollback evidence', () => {
       split: { provider: 'tmux', paneId: '%10' } });
   });
 
+  async function seedLayoutCleanupFailure(teamName: string): Promise<void> {
+    const configPath = absPath(cwd, TeamPaths.config(teamName));
+    await reservePersistedTeamInstance(teamName, cwd);
+    mkdirSync(join(configPath, '..'), { recursive: true });
+    writeFileSync(configPath, JSON.stringify({
+      name: teamName, worker_count: 1,
+      workers: [{ name: 'worker-1', index: 1, ...launchMetadata, replacement_generation: 1, working_dir: cwd }],
+      agent_type: 'claude', created_at: new Date().toISOString(), tmux_session: `${teamName}:0`,
+      lifecycle_state: 'active', state_revision: 1, leader_pane_id: '%leader',
+    }));
+    await activatePersistedTeamInstance(teamName, cwd);
+    await attachPersistedPriorLaunch(teamName, configPath);
+    paneMocks.setPaneLiveness('%1', 'dead');
+    // The split pane survives the kill, so layout cleanup cannot be verified.
+    paneMocks.setPaneLiveness('%2', 'alive');
+  }
+
+  function writeRecoveryIntent(teamName: string, requestId: string, recoveryId: string, ageMs: number): void {
+    const workspaceHash = createHash('sha256').update(cwd).digest('hex');
+    const path = absPath(cwd, TeamPaths.recoveryIntent(teamName, recoveryId));
+    mkdirSync(join(path, '..'), { recursive: true });
+    writeFileSync(path, JSON.stringify({ schema_version: 1, kind: 'recover-worker', request_id: requestId,
+      recovery_id: recoveryId, operation: 'recover-worker', workspace_hash: workspaceHash,
+      payload_hash: canonicalRecoveryPayloadHash({ operation: 'recover-worker', workspaceHash, teamName,
+        workerName: 'worker-1', instanceId: TEAM_INSTANCE_ID }),
+      team_name: teamName, worker_name: 'worker-1', instance_id: TEAM_INSTANCE_ID,
+      created_at: new Date(Date.now() - ageMs).toISOString() }));
+  }
+
+  it('keeps the recovery active past the deadline after layout cleanup left its split pane alive', async () => {
+    cwd = mkdtempSync(join(tmpdir(), 'recovery-pane-layout-deadline-'));
+    const teamName = 'layout-deadline-team';
+    const requestId = 'layout-deadline-request';
+    const recoveryId = 'layout-deadline-recovery';
+    await seedLayoutCleanupFailure(teamName);
+    reserveRecoveryRequest(cwd, requestId, { operation: 'recover-worker',
+      workspaceHash: createHash('sha256').update(cwd).digest('hex'), teamName, workerName: 'worker-1', instanceId: TEAM_INSTANCE_ID }, recoveryId);
+    writeRecoveryIntent(teamName, requestId, recoveryId, 0);
+    const execute = () => executeRecoverDeadWorkerV2Owner({ teamName, cwd, workerName: 'worker-1', requestId, instanceId: TEAM_INSTANCE_ID });
+    paneMocks.applyMainVerticalLayout.mockRejectedValue(new Error('layout failed'));
+    try {
+      await expect(execute()).resolves.toMatchObject({ outcome: 'failed', error: 'worker_cleanup_incomplete', recoveryId });
+
+      // The retry after the owner deadline must not drop the live, untracked pane.
+      writeRecoveryIntent(teamName, requestId, recoveryId, 301_000);
+      await expect(execute()).resolves.not.toMatchObject({ error: 'recovery_request_timeout' });
+    } finally {
+      paneMocks.applyMainVerticalLayout.mockResolvedValue(undefined);
+    }
+    expect(readRecoveryOutcome(cwd, requestId)?.kind).not.toBe('final');
+    const config = JSON.parse(readFileSync(absPath(cwd, TeamPaths.config(teamName)), 'utf8'));
+    expect(config.active_recovery).toMatchObject({ recovery_id: recoveryId });
+  });
+
+  async function seedSplitRecovery(teamName: string, requestId: string, recoveryId: string): Promise<() => Promise<unknown>> {
+    await seedLayoutCleanupFailure(teamName);
+    reserveRecoveryRequest(cwd, requestId, { operation: 'recover-worker',
+      workspaceHash: createHash('sha256').update(cwd).digest('hex'), teamName, workerName: 'worker-1', instanceId: TEAM_INSTANCE_ID }, recoveryId);
+    writeRecoveryIntent(teamName, requestId, recoveryId, 0);
+    return () => executeRecoverDeadWorkerV2Owner({ teamName, cwd, workerName: 'worker-1', requestId, instanceId: TEAM_INSTANCE_ID });
+  }
+
+  async function expectStillActivePastDeadline(teamName: string, requestId: string, recoveryId: string,
+    execute: () => Promise<unknown>): Promise<void> {
+    writeRecoveryIntent(teamName, requestId, recoveryId, 301_000);
+    await expect(execute()).resolves.not.toMatchObject({ error: 'recovery_request_timeout' });
+    expect(readRecoveryOutcome(cwd, requestId)?.kind).not.toBe('final');
+    const config = JSON.parse(readFileSync(absPath(cwd, TeamPaths.config(teamName)), 'utf8'));
+    expect(config.active_recovery).toMatchObject({ recovery_id: recoveryId });
+  }
+
+  async function expectTimeoutPastDeadline(teamName: string, requestId: string, recoveryId: string,
+    execute: () => Promise<unknown>): Promise<void> {
+    writeRecoveryIntent(teamName, requestId, recoveryId, 301_000);
+    await expect(execute()).resolves.toMatchObject({ outcome: 'failed', error: 'recovery_request_timeout' });
+    const config = JSON.parse(readFileSync(absPath(cwd, TeamPaths.config(teamName)), 'utf8'));
+    expect(config.active_recovery).toBeUndefined();
+  }
+
+  function killPanesCleanly(): () => void {
+    paneMocks.killOwnedWorkerPane.mockImplementation(async (ownership: { paneId: string }) => {
+      paneMocks.setPaneLiveness(ownership.paneId, 'dead');
+    });
+    return () => paneMocks.killOwnedWorkerPane.mockImplementation(async (ownership: { paneId: string }) => {
+      await paneMocks.killTeamPane(ownership.paneId);
+    });
+  }
+
+  // chmod cannot deny writes on Windows or to root.
+  it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)('keeps the recovery active past the deadline when the evidence for an unproven split pane cannot be written', async () => {
+    cwd = mkdtempSync(join(tmpdir(), 'recovery-pane-evidence-unwritable-'));
+    const teamName = 'evidence-unwritable-team';
+    const requestId = 'evidence-unwritable-request';
+    const recoveryId = 'evidence-unwritable-recovery';
+    const execute = await seedSplitRecovery(teamName, requestId, recoveryId);
+    paneMocks.blockPane('%2');
+    const evidenceDir = absPath(cwd, `.omc/state/team/${teamName}/recovery/rollback-failures/${recoveryId}`);
+    mkdirSync(evidenceDir, { recursive: true });
+    chmodSync(evidenceDir, 0o555);
+    try {
+      await expect(execute()).resolves.toMatchObject({ outcome: 'failed', recoveryId });
+      expect(paneMocks.splitTeamWorkerPaneWithEvidence).toHaveBeenCalled();
+      expect(readdirSync(evidenceDir)).toEqual([]);
+
+      await expectStillActivePastDeadline(teamName, requestId, recoveryId, execute);
+    } finally {
+      chmodSync(evidenceDir, 0o755);
+    }
+  });
+
+  it('keeps the recovery active past the deadline when the owner fails right after the split', async () => {
+    cwd = mkdtempSync(join(tmpdir(), 'recovery-pane-split-crash-'));
+    const teamName = 'split-crash-team';
+    const requestId = 'split-crash-request';
+    const recoveryId = 'split-crash-recovery';
+    const execute = await seedSplitRecovery(teamName, requestId, recoveryId);
+    // The pane may exist, but nothing after the split ran to track it.
+    paneMocks.splitTeamWorkerPaneWithEvidence.mockRejectedValueOnce(new Error('owner died after split'));
+
+    await expect(execute()).resolves.toMatchObject({ outcome: 'failed', recoveryId });
+    expect(paneMocks.splitTeamWorkerPaneWithEvidence).toHaveBeenCalled();
+
+    await expectStillActivePastDeadline(teamName, requestId, recoveryId, execute);
+  });
+
+  // chmod cannot deny writes on Windows or to root.
+  it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)('does not split a recovery pane when the split cannot be recorded first', async () => {
+    cwd = mkdtempSync(join(tmpdir(), 'recovery-pane-split-unrecordable-'));
+    const teamName = 'split-unrecordable-team';
+    const requestId = 'split-unrecordable-request';
+    const recoveryId = 'split-unrecordable-recovery';
+    const execute = await seedSplitRecovery(teamName, requestId, recoveryId);
+    const splitsDir = join(absPath(cwd, TeamPaths.recoveryPaneSplits(teamName, recoveryId)), '..');
+    mkdirSync(splitsDir, { recursive: true });
+    chmodSync(splitsDir, 0o555);
+    try {
+      await expect(execute()).resolves.toMatchObject({ outcome: 'failed', error: 'runtime_owner_unavailable', recoveryId });
+    } finally {
+      chmodSync(splitsDir, 0o755);
+    }
+    expect(paneMocks.splitTeamWorkerPaneWithEvidence).not.toHaveBeenCalled();
+    const config = JSON.parse(readFileSync(absPath(cwd, TeamPaths.config(teamName)), 'utf8'));
+    expect(config.active_recovery).toMatchObject({ recovery_id: recoveryId });
+  });
+
+  it('lets the deadline end a recovery once its failed split pane is killed', async () => {
+    cwd = mkdtempSync(join(tmpdir(), 'recovery-pane-split-killed-'));
+    const teamName = 'split-killed-team';
+    const requestId = 'split-killed-request';
+    const recoveryId = 'split-killed-recovery';
+    const execute = await seedSplitRecovery(teamName, requestId, recoveryId);
+    let splitRecordsDuringSpawn: string[] = [];
+    let fixtureFailure: unknown;
+    const stopPath = join(cwd, 'provider-stop');
+    paneMocks.spawnOwnedWorkerInPane.mockImplementationOnce(async (_sessionName, ownership, config) => {
+      splitRecordsDuringSpawn = paneSplitRecords(teamName, recoveryId);
+      let attempt: Awaited<ReturnType<typeof prepareWorkerLaunchAttempt>>;
+      let bootstrap: ReturnType<typeof runWorkerLaunchBootstrap> | undefined;
+      try {
+        attempt = await prepareWorkerLaunchAttempt({ cwd, teamName, workerName: 'worker-1', paneId: ownership.paneId,
+          instanceId: TEAM_INSTANCE_ID, provider: 'claude', runtimeCliPath: '/runtime-cli.cjs',
+          context: (config as { launchContext: Parameters<typeof prepareWorkerLaunchAttempt>[0]['context'] }).launchContext });
+        // The provider runs until the test has seen it start, so the started
+        // check cannot lose a race with its exit.
+        bootstrap = runWorkerLaunchBootstrap(buildWorkerLaunchBootstrapSpec(attempt, [process.execPath, '-e', [
+          "const fs=require('node:fs')",
+          `const stopPath=${JSON.stringify(stopPath)}`,
+          'const deadline=Date.now()+30000',
+          'const timer=setInterval(()=>{if(fs.existsSync(stopPath)){clearInterval(timer);process.exit(0)}if(Date.now()>deadline){clearInterval(timer);process.exit(2)}},10)',
+        ].join(';')], cwd));
+        if (!(await awaitWorkerLaunchAcknowledgement(attempt, { timeoutMs: 10_000, pollIntervalMs: 5 })).ok
+          || !await awaitWorkerLaunchProviderStarted(attempt, { timeoutMs: 10_000, pollIntervalMs: 5 }))
+          throw new Error('fixture provider did not start');
+        writeFileSync(stopPath, 'stop');
+        const exit = await bootstrap;
+        if (exit.outcome !== 'ran' || exit.exitCode !== 0 || exit.signal !== null)
+          throw new Error(`fixture provider ended with ${JSON.stringify(exit)}`);
+      } catch (error) {
+        fixtureFailure = error;
+        throw error;
+      } finally {
+        try { writeFileSync(stopPath, 'stop'); } finally { await bootstrap?.catch(() => undefined); }
+      }
+      let reads = 0;
+      return Object.defineProperty({ ownership }, 'attempt', {
+        enumerable: true,
+        get: () => {
+          if (reads++ === 0) throw new Error('startup failed');
+          return attempt;
+        },
+      });
+    });
+    const restoreKill = killPanesCleanly();
+    try {
+      await expect(execute()).resolves.toMatchObject({ outcome: 'failed', error: 'spawn_failed', recoveryId });
+    } finally {
+      restoreKill();
+    }
+    // A fixture failure inside the mock would also surface as spawn_failed.
+    expect(fixtureFailure).toBeUndefined();
+    expect(splitRecordsDuringSpawn).toHaveLength(1);
+    expect(existsSync(absPath(cwd, `.omc/state/team/${teamName}/recovery/rollback-failures/${recoveryId}`))).toBe(false);
+
+    // Nothing of this split is left alive, so the deadline applies again.
+    await expectTimeoutPastDeadline(teamName, requestId, recoveryId, execute);
+  });
+
+  it('lets the deadline end a recovery once the split pane a failed layout left is killed', async () => {
+    cwd = mkdtempSync(join(tmpdir(), 'recovery-pane-layout-killed-'));
+    const teamName = 'layout-killed-team';
+    const requestId = 'layout-killed-request';
+    const recoveryId = 'layout-killed-recovery';
+    const execute = await seedSplitRecovery(teamName, requestId, recoveryId);
+    paneMocks.applyMainVerticalLayout.mockRejectedValueOnce(new Error('layout failed'));
+    const restoreKill = killPanesCleanly();
+    try {
+      await expect(execute()).resolves.toMatchObject({ outcome: 'failed', error: 'spawn_failed', recoveryId });
+    } finally {
+      restoreKill();
+    }
+    expect(paneMocks.spawnOwnedWorkerInPane).not.toHaveBeenCalled();
+
+    await expectTimeoutPastDeadline(teamName, requestId, recoveryId, execute);
+  });
+
   it('rejects a persisted provider descriptor whose validated path has changed', async () => {
     cwd = mkdtempSync(join(tmpdir(), 'recovery-stale-provider-path-'));
     const teamName = 'stale-provider-team';
@@ -1165,5 +1517,33 @@ describe('recovery pane rollback evidence', () => {
     expect(evidenceFiles).toHaveLength(1);
     const evidence = JSON.parse(readFileSync(join(evidenceRoot, evidenceFiles[0]!), 'utf8'));
     expect(evidence).toMatchObject({ reason: 'pane_identity_leader_alias', pane_id: null, unaddressable: true });
+  });
+});
+
+describe('recovery pane split record ids', () => {
+  // A pane attempt id restored from a persisted launch record is only checked
+  // to be non-empty text, so it can climb out of the record directory.
+  const teamName = 'split-id-team';
+  const recoveryId = 'split-id-recovery';
+  const owner = () => ({ teamName, cwd, workerName: 'worker-1', requestId: 'split-id-request', instanceId: TEAM_INSTANCE_ID });
+  const escaped = () => absPath(cwd, `.omc/state/team/${teamName}/recovery/x.json`);
+
+  it.each(['../../x', '..', 'a/b', ''])('never deletes a file outside the record directory for pane attempt id %j', async (paneAttemptId) => {
+    cwd = mkdtempSync(join(tmpdir(), 'recovery-split-id-clear-'));
+    mkdirSync(join(escaped(), '..'), { recursive: true });
+    writeFileSync(escaped(), 'sentinel');
+
+    await clearRecoveryPaneSplit(owner(), recoveryId, paneAttemptId);
+    expect(readFileSync(escaped(), 'utf8')).toBe('sentinel');
+  });
+
+  it.each([
+    ['pane attempt id', recoveryId, '../../x'],
+    ['recovery id', '../escaped', 'attempt-1'],
+  ])('refuses to record a split with an unsafe %s', async (_label, unsafeRecoveryId, paneAttemptId) => {
+    cwd = mkdtempSync(join(tmpdir(), 'recovery-split-id-record-'));
+
+    await expect(recordRecoveryPaneSplit(owner(), unsafeRecoveryId, paneAttemptId)).rejects.toThrow();
+    expect(existsSync(absPath(cwd, `.omc/state/team/${teamName}/recovery`))).toBe(false);
   });
 });

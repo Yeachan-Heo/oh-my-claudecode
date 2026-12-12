@@ -3,11 +3,14 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { renameSync } from 'fs';
 import fsp from 'fs/promises';
 import path from 'path';
 import os from 'os';
 import { ingestKnowledge } from '../ingest.js';
-import { readPage, readLog } from '../storage.js';
+import { lintWiki } from '../lint.js';
+import { getWikiDir, listPages, readPage, readLog, titleToSlug, writePage } from '../storage.js';
+import { WIKI_SCHEMA_VERSION } from '../types.js';
 
 describe('Wiki Ingest', () => {
   let tempDir: string;
@@ -215,6 +218,144 @@ describe('Wiki Ingest', () => {
 
       const page = readPage(tempDir, 'dedup.md');
       expect(page!.frontmatter.tags).toEqual(['a', 'b']);
+    });
+  });
+
+  describe('titles with hashed filenames', () => {
+    const EXPIRY = 'JWT 만료 정책';
+    const ROTATION = 'JWT 서명 키 교체';
+
+    function ingest(title: string, content = `About ${title}.`) {
+      return ingestKnowledge(tempDir, { title, content, tags: [], category: 'decision' });
+    }
+
+    /** A page as it was saved when only the ASCII part of the title named the file. */
+    function writeLegacyPage(filename: string, title: string) {
+      writePage(tempDir, {
+        filename,
+        frontmatter: {
+          title, tags: [], created: '2026-01-01T00:00:00.000Z', updated: '2026-01-01T00:00:00.000Z',
+          sources: [], links: [], category: 'decision', confidence: 'medium', schemaVersion: WIKI_SCHEMA_VERSION,
+        },
+        content: `\n# ${title}\n\nLegacy content.\n`,
+      });
+    }
+
+    it('keeps two titles with the same ASCII part in separate pages', () => {
+      const first = ingest(EXPIRY);
+      const second = ingest(ROTATION);
+
+      expect(first.created).toEqual([titleToSlug(EXPIRY)]);
+      expect(second.created).toEqual([titleToSlug(ROTATION)]);
+      expect(listPages(tempDir)).toHaveLength(2);
+      expect(readPage(tempDir, second.created[0])!.frontmatter.title).toBe(ROTATION);
+      expect(readPage(tempDir, first.created[0])!.content).not.toContain(ROTATION);
+    });
+
+    it('keeps long titles that differ after the cut in separate pages', () => {
+      const start = 'Authentication and authorization rollout strategy plan';
+      ingest(`${start} AN 정책`);
+      expect(ingest(`${start} C0 정책`).updated).toEqual([]);
+      expect(listPages(tempDir)).toHaveLength(2);
+    });
+
+    it('keeps ASCII titles that differ after character 64 in separate pages', () => {
+      const prefix = 'Authentication and authorization rollout strategy for enterprise clients';
+      const first = ingest(`${prefix} staging`);
+      const second = ingest(`${prefix} production`);
+
+      expect(second.created).toHaveLength(1);
+      expect(second.created).not.toEqual(first.created);
+      expect(ingest(`${prefix.toUpperCase()}: STAGING!`).updated).toEqual(first.created);
+      expect(readPage(tempDir, first.created[0])!.content).not.toContain('production');
+    });
+
+    it('keeps a truncated filename for its original title and resolves both links', () => {
+      const prefix = 'a'.repeat(63);
+      const legacy = `${prefix}-.md`;
+      const a = `${prefix} b`;
+      const b = `${prefix} c`;
+      writeLegacyPage(legacy, a);
+
+      expect(ingest(a).updated).toEqual([legacy]);
+      expect(ingest(b).created).toEqual([titleToSlug(b)]);
+      ingest('Hub', `See [[${a}]] and [[${b}]].`);
+      expect(readPage(tempDir, 'hub.md')!.frontmatter.links).toEqual([legacy, titleToSlug(b)]);
+    });
+
+    it('merges a repeated title into its page', () => {
+      const { created } = ingest(EXPIRY);
+      expect(ingest(EXPIRY).updated).toEqual(created);
+      expect(listPages(tempDir)).toEqual(created);
+    });
+
+    it.each(['Environment 변수 정리', 'Index 설계', 'Log 보관 정책'])(
+      'accepts %s, whose ASCII part is a reserved file name',
+      (title) => {
+        const { created } = ingest(title);
+        expect(readPage(tempDir, created[0])!.frontmatter.title).toBe(title);
+      },
+    );
+
+    it.each([
+      ['jwt.md', EXPIRY],
+      ['caf-menu.md', 'Café menu'],
+    ])('keeps using %s for the title it was saved with', (filename, title) => {
+      writeLegacyPage(filename, title);
+
+      const result = ingest(title, 'New content.');
+
+      expect(result).toEqual({ created: [], updated: [filename], totalAffected: 1 });
+      expect(listPages(tempDir)).toEqual([filename]);
+      const page = readPage(tempDir, filename)!;
+      expect(page.content).toContain('Legacy content.');
+      expect(page.content).toContain('New content.');
+    });
+
+    it('leaves a legacy page with another title alone', () => {
+      writeLegacyPage('jwt.md', EXPIRY);
+      const before = readPage(tempDir, 'jwt.md');
+
+      const { created } = ingest(ROTATION);
+
+      expect(created).toEqual([titleToSlug(ROTATION)]);
+      expect(readPage(tempDir, 'jwt.md')).toEqual(before);
+    });
+
+    it.each([
+      ['environment.md', 'Environment 변수 정리'], // saved before environment.md was reserved
+      ['.md', '인증 방식'], // saved before titles without ASCII letters got a hash
+    ])('does not go back to %s', (filename, title) => {
+      writeLegacyPage('placeholder.md', title);
+      renameSync(path.join(getWikiDir(tempDir), 'placeholder.md'), path.join(getWikiDir(tempDir), filename));
+
+      expect(ingest(title).created).toEqual([titleToSlug(title)]);
+      expect(readPage(tempDir, filename)!.content).toContain('Legacy content.');
+    });
+
+    it('does not take an ASCII-titled page for a legacy page', () => {
+      ingest('JWT');
+      expect(ingest(EXPIRY).created).toEqual([titleToSlug(EXPIRY)]);
+      expect(ingest('JWT').updated).toEqual(['jwt.md']);
+    });
+
+    it('links to legacy pages, existing pages and pages created later', () => {
+      writeLegacyPage('jwt.md', EXPIRY);
+      ingest(ROTATION);
+      const { created } = ingest('Auth', `See [[${EXPIRY}]], [[${ROTATION}]] and [[JWT 라이브러리 선택]].`);
+      ingest('JWT 라이브러리 선택');
+
+      expect(readPage(tempDir, created[0])!.frontmatter.links).toEqual([
+        'jwt.md', titleToSlug(ROTATION), titleToSlug('JWT 라이브러리 선택'),
+      ]);
+      expect(lintWiki(tempDir).stats.brokenRefCount).toBe(0);
+    });
+
+    it('links to a legacy page when merging into another page', () => {
+      writeLegacyPage('jwt.md', EXPIRY);
+      ingest('Auth');
+      ingest('Auth', `See [[${EXPIRY}]].`);
+      expect(readPage(tempDir, 'auth.md')!.frontmatter.links).toEqual(['jwt.md']);
     });
   });
 });

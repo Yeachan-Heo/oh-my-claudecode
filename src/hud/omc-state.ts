@@ -17,6 +17,9 @@ import type { AutopilotStateForHud } from './elements/autopilot.js';
 import { validateNamedWorkflowStateStructure } from '../hooks/autopilot/named-workflow-resume-validator.js';
 import type { AutopilotState } from '../hooks/autopilot/types.js';
 import { getPrdStatus, readPrdFromPath } from '../hooks/ralph/prd.js';
+import { parseJevCore } from '../hooks/jev/config.js';
+import { jevEnvironment, jevEnvironmentFromSettings, readJevLiveState, readPointStates, type JevLiveState } from '../hooks/jev/live-state.js';
+import { JEV_POINT_NAMES } from '../../scripts/lib/jev-points.mjs';
 
 /**
  * Maximum age for state files to be considered "active".
@@ -383,6 +386,26 @@ export function getActiveSkills(directory: string, sessionId?: string): string[]
   }
 
   return skills;
+}
+
+/**
+ * The Jev state for the HUD, read the way `omc jev status` reads it: the environment (settings env block included),
+ * the points and, only while a point runs, the breaker file. Null while no judgment point runs. Never throws: a failed
+ * read shows nothing. `settings` is the settings.json object the HUD has already read; without it the file is read here.
+ */
+export function readJevStateForHud(
+  processEnv: NodeJS.ProcessEnv = process.env,
+  now: number = Date.now(),
+  settings?: unknown,
+): JevLiveState | null {
+  try {
+    const env = settings === undefined ? jevEnvironment(processEnv).env : jevEnvironmentFromSettings(processEnv, settings);
+    const config = parseJevCore(env);
+    if (readPointStates(config, JEV_POINT_NAMES).every((point) => point.state === 'off')) return null;
+    return readJevLiveState(env, config, JEV_POINT_NAMES, now);
+  } catch {
+    return null;
+  }
 }
 
 // Re-export for convenience

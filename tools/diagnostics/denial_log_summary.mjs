@@ -13,19 +13,21 @@
 // and its rotated parts (denials-YYYYMMDD-HHMMSS.jsonl or denials-YYYYMMDD-HHMMSS-<pid>.jsonl); run it from the project root.
 // The state root comes from scripts/lib/state-root.mjs, so it follows OMC_STATE_DIR like the hooks do; when it cannot be
 // resolved the tool asks for --dir or OMC_JEV_LOG_DIR.
-// A file given on the command line that does not exist is reported with a warning on stderr; the summary and the exit
-// code are not changed by it.
-// Exit code: 0 summary printed, 2 no journal file found.
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
+// A file given on the command line that cannot be used (it does not exist, is a directory, cannot be read or is not valid
+// UTF-8), and a journal found in a directory that cannot be read, stop the run: one line on stderr that names the path, no
+// summary, exit 2.
+// Exit code: 0 summary printed, 2 no journal file found or a journal file that cannot be read.
+import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 // The closed vocabularies of the journal rows, as the denial counter writes them (scripts/lib/jev-denial-counter.mjs and the
-// handoff rows of scripts/lib/jev-handoff.mjs in the session guards change). They are a copy on purpose: the tool runs from a
-// plain repository checkout and must not import the hook library, so it also works on a machine that has only the journal.
-export const KINDS = ['denial', 'release', 'state', 'outcome', 'handoff'];
-export const RESULTS = ['denied', 'passed'];
+// handoff rows of scripts/lib/jev-handoff.mjs in the session guards change) and as the ultragoal Stop writes its release and
+// end rows (scripts/persistent-mode.mjs). They are a copy on purpose: the tool runs from a plain repository checkout and
+// must not import the hook library, so it also works on a machine that has only the journal.
+export const KINDS = ['denial', 'release', 'state', 'outcome', 'handoff', 'end'];
+export const RESULTS = ['denied', 'passed', 'blocked'];
 export const HANDOFF_EVENTS = ['warning', 'handoff-allowed', 'handoff-subagent', 'handoff-refused', 'handed-over-refused']; // the "action" of a handoff row
-export const REASON_CODES = ['guard_denial'];
+export const REASON_CODES = ['guard_denial', 'timeout', 'stop_release'];
 export const STATES = ['ok', 'broken', 'nan', 'lock-unavailable'];
 const DECISION_KINDS = ['denial', 'release', 'state']; // the decision rows; one outcome row references each of them
 
@@ -42,13 +44,17 @@ export function validateRow(w) {
   if (w.session_id !== null && typeof w.session_id !== 'string') errors.push('session_id');
   if (w.agent_id !== null && typeof w.agent_id !== 'string') errors.push('agent_id');
   if (w.truncated !== undefined && w.truncated !== true) errors.push('truncated');
-  if (DECISION_KINDS.includes(w.kind)) {
+  if (DECISION_KINDS.includes(w.kind) || w.kind === 'end') {
     if (typeof w.guard !== 'string' || !w.guard) errors.push('guard');
     if (typeof w.key !== 'string' || !/^[0-9a-f]{16}$/.test(w.key)) errors.push('key');
-    if (w.n !== null && typeof w.n !== 'number') errors.push('n');
-    if (w.sessionCount !== null && typeof w.sessionCount !== 'number') errors.push('sessionCount');
-    if (typeof w.k !== 'number' || w.k < 1) errors.push('k');
-    if (typeof w.maxSession !== 'number' || w.maxSession < 1) errors.push('maxSession');
+    if (w.kind === 'end') { // closes a series of Stop blocks: the count of its blocks, no counter fields (n, k, maxSession)
+      if (typeof w.sessionCount !== 'number') errors.push('sessionCount');
+    } else {
+      if (w.n !== null && typeof w.n !== 'number') errors.push('n');
+      if (w.sessionCount !== null && typeof w.sessionCount !== 'number') errors.push('sessionCount');
+      if (typeof w.k !== 'number' || w.k < 1) errors.push('k');
+      if (typeof w.maxSession !== 'number' || w.maxSession < 1) errors.push('maxSession');
+    }
     if (![0, 1, 2].includes(w.degree)) errors.push('degree');
     if (!RESULTS.includes(w.result)) errors.push('result');
     if (typeof w.action !== 'string' || !w.action) errors.push('action');
@@ -75,14 +81,15 @@ export function validateRow(w) {
 }
 
 /** Reading journal files: parseable rows only (a truncated tail of a rotated part is skipped),
- * deduplicated by the stable event id (the same event in two journals counts once). */
+ * deduplicated by the stable event id (the same event in two journals counts once). A file that cannot be read
+ * throws an error that names it: it is never left out of the counts. */
 export function readJournal(files) {
   const byId = new Map();
   let duplicates = 0;
   let unparseable = 0;
   for (const file of files) {
-    let text = '';
-    try { text = readFileSync(file, 'utf8'); } catch { continue; }
+    let text;
+    try { text = readFileSync(file, 'utf8'); } catch (e) { throw new Error(`cannot read ${file}: ${e && e.code ? e.code : e}`); }
     for (const line of text.split('\n')) {
       if (!line.trim()) continue;
       let w;
@@ -102,6 +109,10 @@ const percentile = (data, p) => {
   return s[Math.min(s.length, Math.max(1, Math.ceil((p / 100) * s.length))) - 1];
 };
 
+// A count per value read from the journal (a degree or a result): the value is the key, so the object has no prototype
+// (a value such as __proto__ or constructor is plain data) and a count is read as an own property only.
+const countOf = (counts, value) => (Object.hasOwn(counts, value) ? counts[value] : 0);
+
 const subjectOf = (w) => (w.session_id ? `session ${w.session_id}${w.agent_id ? `/${w.agent_id}` : ''}` : 'no-subject');
 
 /** Aggregation of one group of rows (a kind group or a subject group). */
@@ -119,11 +130,11 @@ export function summarizeRows(rows) {
   // Second pass: process all rows and match outcomes to decisions
   for (const w of rows) {
     for (const [map, g] of [[byKind, w.kind || '?'], [bySubject, subjectOf(w)]]) {
-      if (!map.has(g)) map.set(g, { count: 0, degree: {}, result: {}, keys: new Set() });
+      if (!map.has(g)) map.set(g, { count: 0, degree: Object.create(null), result: Object.create(null), keys: new Set() });
       const group = map.get(g);
       group.count += 1;
-      if (w.degree !== undefined) group.degree[w.degree] = (group.degree[w.degree] || 0) + 1;
-      if (w.result !== undefined) group.result[w.result] = (group.result[w.result] || 0) + 1;
+      if (w.degree !== undefined) group.degree[w.degree] = countOf(group.degree, w.degree) + 1;
+      if (w.result !== undefined) group.result[w.result] = countOf(group.result, w.result) + 1;
       if (typeof w.key === 'string' && w.key) group.keys.add(w.key);
     }
     if (w.kind === 'outcome' && typeof w.ref === 'string' && decisions.has(w.ref) && typeof w.ts_ms === 'number') {
@@ -226,19 +237,35 @@ const main = async () => {
   let dir = opts.dir;
   if (!files.length && !dir) dir = process.env.OMC_JEV_LOG_DIR || await defaultLogDir();
   files.push(...opts.positional); // positional paths come after the default directory decision
+  // A file named on the command line must be readable and valid UTF-8 (the files found in a directory are read leniently:
+  // a rotated part may end in the middle of a character).
+  const strict = new TextDecoder('utf-8', { fatal: true });
   for (const file of files) {
-    if (!existsSync(file)) console.error(`denial_log_summary: warning: file not found: ${file}`);
+    try { strict.decode(readFileSync(file)); } catch (e) {
+      console.error(`denial_log_summary: cannot read ${file}: ${e && e.code === 'ERR_ENCODING_INVALID_ENCODED_DATA' ? 'not valid UTF-8' : e && e.code ? e.code : e}`);
+      process.exit(2);
+    }
   }
   if (dir) {
     let names = [];
-    try { names = readdirSync(dir).filter((n) => n === 'denials.jsonl' || /^denials-\d{8}-\d{6}(-\d+)?\.jsonl$/.test(n)).sort(); } catch { /* no directory */ }
+    try { names = readdirSync(dir).filter((n) => n === 'denials.jsonl' || /^denials-\d{8}-\d{6}(-\d+)?\.jsonl$/.test(n)).sort(); } catch (e) {
+      // The default directory may not exist yet; a directory named with --dir that cannot be read is an error, whatever else is given.
+      if (opts.dir !== null) {
+        console.error(`denial_log_summary: cannot read ${dir}: ${e && e.code ? e.code : e}`);
+        process.exit(2);
+      }
+    }
     for (const n of names) files.push(join(dir, n));
   }
   if (!files.length) {
-    console.error('denial_log_summary: no denials.jsonl journal files found');
+    console.error(`denial_log_summary: no denials.jsonl journal files found${dir ? ` in ${dir}` : ''}`);
     process.exit(2);
   }
-  const result = summarize(files);
+  let result;
+  try { result = summarize(files); } catch (e) {
+    console.error(`denial_log_summary: ${e.message}`);
+    process.exit(2);
+  }
   if (opts.json) {
     console.log(JSON.stringify(result, null, 2));
     return;

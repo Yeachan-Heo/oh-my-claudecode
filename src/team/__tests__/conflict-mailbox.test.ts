@@ -1,12 +1,7 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { mkdirSync, readFileSync, rmSync, existsSync } from 'fs';
-import { join } from 'path';
-import { tmpdir } from 'os';
+import { describe, it, expect } from 'vitest';
 import {
   formatMergeConflictForLeader,
   formatRebaseConflictForWorker,
-  deliverMergeConflictToLeader,
-  deliverRebaseConflictToWorker,
 } from '../conflict-mailbox.js';
 
 // ---------------------------------------------------------------------------
@@ -116,7 +111,7 @@ describe('formatRebaseConflictForWorker', () => {
       - \`src/bar.ts\`
 
       Resolve conflicts in your own pane, then \`git add <files>\` and \`git rebase --continue\`.
-      Cadence stays paused until \`.git/rebase-merge\` is gone.
+      Cadence stays paused until Git clears the rebase state.
 
       Or run \`git rebase --abort\` to bail and return to the pre-rebase state."
     `);
@@ -134,10 +129,9 @@ describe('formatRebaseConflictForWorker', () => {
     expect(result).toContain('git rebase --continue');
   });
 
-  it('includes cadence-paused notice referencing .git/rebase-merge', () => {
+  it('includes a cadence-paused notice tied to Git rebase state', () => {
     const result = formatRebaseConflictForWorker(BASE_REBASE_ARGS);
-    expect(result).toContain('.git/rebase-merge');
-    expect(result).toContain('Cadence stays paused');
+    expect(result).toContain('Cadence stays paused until Git clears the rebase state.');
   });
 
   it('includes git rebase --abort bail instruction', () => {
@@ -154,86 +148,6 @@ describe('formatRebaseConflictForWorker', () => {
     expect(formatRebaseConflictForWorker(BASE_REBASE_ARGS)).toBe(
       formatRebaseConflictForWorker(BASE_REBASE_ARGS)
     );
-  });
-});
-
-// ---------------------------------------------------------------------------
-// Delivery function tests — target path correctness
-// ---------------------------------------------------------------------------
-
-const TEST_CWD = join(tmpdir(), `omc-test-conflict-mailbox-${process.pid}`);
-const TEST_TEAM = 'test-team-mailbox';
-let previousHome: string | undefined;
-let previousUserProfile: string | undefined;
-let previousStateDir: string | undefined;
-
-beforeEach(() => {
-  previousHome = process.env.HOME;
-  previousUserProfile = process.env.USERPROFILE;
-  previousStateDir = process.env.OMC_STATE_DIR;
-  process.env.HOME = TEST_CWD;
-  process.env.USERPROFILE = TEST_CWD;
-  delete process.env.OMC_STATE_DIR;
-  mkdirSync(TEST_CWD, { recursive: true });
-});
-
-afterEach(() => {
-  if (previousHome === undefined) delete process.env.HOME;
-  else process.env.HOME = previousHome;
-  if (previousUserProfile === undefined) delete process.env.USERPROFILE;
-  else process.env.USERPROFILE = previousUserProfile;
-  if (previousStateDir === undefined) delete process.env.OMC_STATE_DIR;
-  else process.env.OMC_STATE_DIR = previousStateDir;
-  rmSync(TEST_CWD, { recursive: true, force: true });
-});
-
-describe('deliverMergeConflictToLeader', () => {
-  it('writes to .omc/state/team/{team}/leader/inbox.md', async () => {
-    const message = formatMergeConflictForLeader(BASE_MERGE_ARGS);
-    await deliverMergeConflictToLeader({ teamName: TEST_TEAM, cwd: TEST_CWD, message });
-
-    const expectedPath = join(TEST_CWD, `.omc/state/team/${TEST_TEAM}/leader/inbox.md`);
-    expect(existsSync(expectedPath)).toBe(true);
-    const content = readFileSync(expectedPath, 'utf-8');
-    expect(content).toContain(message);
-  });
-
-  it('appends separator before message', async () => {
-    const message = 'first message';
-    await deliverMergeConflictToLeader({ teamName: TEST_TEAM, cwd: TEST_CWD, message });
-    const expectedPath = join(TEST_CWD, `.omc/state/team/${TEST_TEAM}/leader/inbox.md`);
-    const content = readFileSync(expectedPath, 'utf-8');
-    expect(content).toContain('\n\n---\n');
-  });
-});
-
-describe('deliverRebaseConflictToWorker', () => {
-  it('writes to .omc/state/team/{team}/workers/{worker}/inbox.md', async () => {
-    const message = formatRebaseConflictForWorker(BASE_REBASE_ARGS);
-    await deliverRebaseConflictToWorker({
-      teamName: TEST_TEAM,
-      workerName: 'writer',
-      cwd: TEST_CWD,
-      message,
-    });
-
-    const expectedPath = join(TEST_CWD, `.omc/state/team/${TEST_TEAM}/workers/writer/inbox.md`);
-    expect(existsSync(expectedPath)).toBe(true);
-    const content = readFileSync(expectedPath, 'utf-8');
-    expect(content).toContain(message);
-  });
-
-  it('appends separator before message', async () => {
-    const message = 'worker message';
-    await deliverRebaseConflictToWorker({
-      teamName: TEST_TEAM,
-      workerName: 'writer',
-      cwd: TEST_CWD,
-      message,
-    });
-    const expectedPath = join(TEST_CWD, `.omc/state/team/${TEST_TEAM}/workers/writer/inbox.md`);
-    const content = readFileSync(expectedPath, 'utf-8');
-    expect(content).toContain('\n\n---\n');
   });
 });
 

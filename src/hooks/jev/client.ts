@@ -1,12 +1,17 @@
 /**
  * Zero-dependency Jev client (TypeSafe System One).
  *
- * POSTs {state, questions, model:"jev-latest"} with bearer auth and an
+ * POSTs {state, questions, model} - the model from options.model, else the
+ * "jev-latest" alias - with bearer auth and an
  * AbortController timeout. No retry — the interactive path degrades instead.
  * Throws JevClientError on any failure; the resolver catches and degrades.
  */
 
+import { isLoopbackJevEndpoint } from '../../../scripts/lib/jev-endpoint.mjs';
 import type { JevAnswer, JevQuestionDef, JevQuestions, JevResponse } from './types.js';
+import { NOUL_YES_THRESHOLD, noulIsYes } from '../../../scripts/lib/jev-answers.mjs';
+
+export { NOUL_YES_THRESHOLD };
 
 /** What a failed request tells about the endpoint (read by the opt-in shared breaker). */
 export interface JevFailureDetails {
@@ -38,7 +43,8 @@ export class JevClientError extends Error {
 
 export interface JevClientOptions {
   endpoint: string;
-  apiKey: string;
+  /** Null only for a literal loopback endpoint, which takes no key; the key is never sent to one. */
+  apiKey: string | null;
   timeoutMs: number;
   /**
    * Opt-in shared breaker: for a 429, called with the Retry-After header; when it
@@ -48,6 +54,11 @@ export interface JevClientOptions {
   bodyForRetry?: (retryAfter: string | undefined) => { maxChars: number } | undefined;
   /** Test hook: injected transport. Defaults to globalThis.fetch. */
   fetchFn?: typeof fetch;
+  /**
+   * Model named in the request body. Defaults to the JEV_MODEL alias; a
+   * pinned version keeps thresholds tuned on it valid (OMC_JEV_MODEL).
+   */
+  model?: string;
 }
 
 export async function queryJev(
@@ -70,9 +81,11 @@ export async function queryJev(
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        Authorization: `Bearer ${options.apiKey}`,
+        ...(options.apiKey !== null && !isLoopbackJevEndpoint(options.endpoint) ? { Authorization: `Bearer ${options.apiKey}` } : {}),
       },
-      body: JSON.stringify({ state, questions: serializeQuestions(questions), model: JEV_MODEL }),
+      body: JSON.stringify({ state, questions: serializeQuestions(questions), model: options.model ?? JEV_MODEL }),
+      // 'manual' hands back a 3xx reply, which is not ok: it fails the request (HTTP <status>) and is never followed to another address.
+      redirect: 'manual',
       signal: controller.signal,
     }), timeoutPromise]);
     responded = true;
@@ -150,7 +163,8 @@ type WireQuestion = Omit<JevQuestionDef, 'criteria'> & { criteria: Record<string
  * index. `choice` and `noul` take the map unchanged.
  */
 export function serializeQuestions(questions: JevQuestions): Record<string, WireQuestion> {
-  const out: Record<string, WireQuestion> = {};
+  // Question names are keys from data: no prototype, so a name such as __proto__ is an entry of its own.
+  const out: Record<string, WireQuestion> = Object.create(null);
   for (const [name, question] of Object.entries(questions)) {
     out[name] = question.type === 'score'
       ? { ...question, criteria: Object.values(question.criteria) }
@@ -183,17 +197,12 @@ export function validateJevResponse(body: unknown): JevResponse {
   return body as JevResponse;
 }
 
-/** A Noul probability at or above this value reads as "yes". */
-export const NOUL_YES_THRESHOLD = 0.5;
-
 /**
  * Read a Noul answer as yes/no. The API returns `noul` as the probability of
  * "yes" (0-1), not as a boolean, so `noul === true` never matches a real
- * answer. A boolean is still accepted; a missing or non-finite value reads as
- * "no". Same rule as jevSaysTaskComplete() in scripts/persistent-mode.mjs.
+ * answer. A boolean is still accepted; a missing, non-finite or out-of-range
+ * (outside 0-1) value reads as "no". The rule lives in scripts/lib/jev-answers.mjs.
  */
 export function noulAnswerIsYes(answer: JevAnswer | undefined): boolean {
-  const noul = answer?.noul;
-  if (typeof noul === 'boolean') return noul;
-  return typeof noul === 'number' && Number.isFinite(noul) && noul >= NOUL_YES_THRESHOLD;
+  return noulIsYes(answer);
 }

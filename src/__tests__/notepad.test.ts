@@ -2,7 +2,8 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { mkdtempSync, mkdirSync, rmSync, existsSync, readFileSync, writeFileSync } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
-import { getOmcRoot } from '../lib/worktree-paths.js';
+import { getOmcRoot, validateWorkingDirectory } from '../lib/worktree-paths.js';
+import { notepadWriteManualTool, notepadWritePriorityTool, notepadWriteWorkingTool } from '../tools/notepad-tools.js';
 import {
   initNotepad,
   readNotepad,
@@ -291,6 +292,91 @@ describe('Notepad Module', () => {
     });
   });
 
+  it.each([
+    ['LF', '\n', '\n'],
+    ['CRLF', '\r\n', '\r\n'],
+    ['mixed body', '\n', '\r\n'],
+  ])('updates and prunes a %s notepad without rewriting other sections', (_label, eol, bodyEol) => {
+    expect(initNotepad(testDir)).toBe(true);
+    expect(setPriorityContext(testDir, 'old priority').success).toBe(true);
+    expect(addWorkingMemoryEntry(testDir, 'old working')).toBe(true);
+    expect(addManualEntry(testDir, 'old manual')).toBe(true);
+
+    const path = getNotepadPath(testDir);
+    const read = () => readFileSync(path, 'utf8');
+    const custom = ['## Custom', '  personal notes  ', '<!-- keep -->', ''].join(eol);
+    const original = read()
+      .replace(/### \d{4}-\d{2}-\d{2} \d{2}:\d{2}/, '### 2000-01-01 00:00')
+      .replace(/\n/g, eol)
+      .replace('old manual', 'old manual' + bodyEol + '<!-- user edit -->') + custom;
+    writeFileSync(path, original);
+
+    expect(getPriorityContext(testDir)).toBe('old priority');
+    expect(getWorkingMemory(testDir)).toBe('### 2000-01-01 00:00' + eol + 'old working');
+    expect(getManualSection(testDir)).toContain('old manual');
+    expect(setPriorityContext(testDir, 'new priority').success).toBe(true);
+    expect(read()).toBe(original.replace('old priority', 'new priority'));
+    expect(setPriorityContext(testDir, 'new priority').success).toBe(true);
+
+    const recent = 'new working' + bodyEol + '### Findings' + eol + 'keep this';
+    expect(addWorkingMemoryEntry(testDir, recent)).toBe(true);
+    expect(addManualEntry(testDir, 'new manual')).toBe(true);
+    const updated = read();
+    expect(updated.split('new working')).toHaveLength(2);
+    expect(updated.split('new manual')).toHaveLength(2);
+    expect(updated).toContain('old manual' + bodyEol + '<!-- user edit -->');
+    expect(updated.endsWith(custom)).toBe(true);
+    expect(getWorkingMemory(testDir)).toContain('old working');
+    expect(getManualSection(testDir)).toContain('new manual');
+
+    expect(pruneOldEntries(testDir)).toEqual({ pruned: 1, remaining: 1 });
+    const pruned = read();
+    expect(pruned).not.toContain('old working');
+    expect(pruned.slice(pruned.indexOf(MANUAL_HEADER))).toBe(updated.slice(updated.indexOf(MANUAL_HEADER)));
+    expect(getPriorityContext(testDir)).toBe('new priority');
+    expect(getWorkingMemory(testDir)).toContain(eol + recent);
+    if (eol === '\r\n') expect(updated + pruned).not.toMatch(/(?<!\r)\n|\r(?!\n)/);
+  });
+
+  it('reports missing sections without writing over lookalike headings', () => {
+    initNotepad(testDir);
+    const path = getNotepadPath(testDir);
+    const original = Buffer.from('# Notepad\r\n## Custom\r\n### Priority Context\r\nUse ## Working Memory\r\n### MANUAL\r\nkeep\r\n');
+    writeFileSync(path, original);
+
+    expect(setPriorityContext(testDir, 'ignored').success).toBe(false);
+    expect(addWorkingMemoryEntry(testDir, 'ignored')).toBe(false);
+    expect(addManualEntry(testDir, 'ignored')).toBe(false);
+    expect(readFileSync(path)).toEqual(original);
+  });
+
+  it('returns tool errors when the requested headings are missing', async () => {
+    const root = validateWorkingDirectory();
+    const path = getNotepadPath(root);
+    expect(path.startsWith(testDir)).toBe(true);
+    initNotepad(root);
+    const original = Buffer.from('# Notepad\r\n## Custom\r\nkeep\r\n');
+    writeFileSync(path, original);
+
+    for (const tool of [notepadWritePriorityTool, notepadWriteWorkingTool, notepadWriteManualTool]) {
+      const result = await tool.handler({ content: 'ignored' });
+      expect(result.isError).toBe(true);
+      expect(readFileSync(path)).toEqual(original);
+    }
+  });
+
+  it('fills an empty priority section without consuming the adjacent heading', () => {
+    initNotepad(testDir);
+    const path = getNotepadPath(testDir);
+    const working = '## Working Memory\r\nkeep this\r\n';
+    writeFileSync(path, '## Priority Context\r\n' + working);
+
+    expect(getPriorityContext(testDir)).toBeNull();
+    expect(setPriorityContext(testDir, 'updated').success).toBe(true);
+    expect(getPriorityContext(testDir)).toBe('updated');
+    expect(readFileSync(path, 'utf8').endsWith(working)).toBe(true);
+  });
+
   describe('pruneOldEntries', () => {
     it('should remove entries older than N days', () => {
       initNotepad(testDir);
@@ -443,6 +529,39 @@ describe('Notepad Module', () => {
         expect(memory).toContain('Notes typed by hand, without a date');
         expect(memory).not.toContain('Old entry');
         expect(memory).toContain('Recent entry');
+      });
+
+      it.each(['\n', '\r\n'])('keeps timestamps inside user comments with %j line endings', (eol) => {
+        const recent = [
+          '### ' + timestampDaysAgo(0), 'keep first',
+          '<!-- revision:', '### 2000-01-01 00:00', '-->', 'keep last',
+        ].join(eol);
+        initNotepad(testDir);
+        const path = getNotepadPath(testDir);
+        writeFileSync(path, [WORKING_MEMORY_HEADER, '### 2000-01-01 00:00', 'expired', recent].join(eol));
+
+        expect(pruneOldEntries(testDir)).toEqual({ pruned: 1, remaining: 1 });
+        expect(readFileSync(path, 'utf8')).toContain(recent);
+        expect(getWorkingMemory(testDir)).toContain('keep last');
+      });
+
+      it.each(['\n', '\r\n'])('prunes by visible timestamp lines and keeps inline comments with %j endings', (eol) => {
+        const heading = '### ' + timestampDaysAgo(0);
+        const first = heading + '<!-- annotation -->';
+        const second = '<!-- header -->' + heading;
+        const suffix = '### 2000-01-01 00:00<!-- annotation -->more text';
+        initNotepad(testDir);
+        const path = getNotepadPath(testDir);
+        writeFileSync(path, [
+          WORKING_MEMORY_HEADER, '### 2000-01-01 00:00', 'expired',
+          first, 'recent', second, 'also recent', suffix, 'keep this',
+        ].join(eol));
+
+        expect(pruneOldEntries(testDir)).toEqual({ pruned: 1, remaining: 2 });
+        const pruned = readFileSync(path, 'utf8');
+        expect(pruned).not.toContain('expired');
+        expect(pruned).toContain(first + eol + 'recent');
+        expect(pruned).toContain([second, 'also recent', suffix, 'keep this'].join(eol));
       });
 
       it('leaves a section without dated entries as it is', () => {

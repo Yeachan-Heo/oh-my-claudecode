@@ -9,9 +9,6 @@
  * team / ralph execution directly.
  */
 
-import { readPlanningArtifacts, isPlanningComplete, readApprovedExecutionLaunchHint } from '../planning/artifacts.js';
-import type { ApprovedExecutionLaunchHint } from '../planning/artifacts.js';
-
 export type FollowupMode = 'team' | 'ralph';
 
 export interface ApprovedExecutionFollowupContext {
@@ -23,17 +20,12 @@ export interface ApprovedExecutionFollowupContext {
   ralplanTerminal?: boolean;
 }
 
-export interface TeamFollowupContext {
-  hint: ApprovedExecutionLaunchHint;
-  launchCommand: string;
-}
-
 /**
  * Short team follow-up patterns.
  * Matches: "team", "team please", "team으로 해줘", "/team", "run team", etc.
  */
 const SHORT_TEAM_PATTERNS: RegExp[] = [
-  /^\s*\/?\s*team\s*$/i,
+  /^\s*(?:\/\s*)?team\s*$/i,
   /^\s*team\s+please\s*$/i,
   /^\s*run\s+team\s*$/i,
   /^\s*start\s+team\s*$/i,
@@ -47,7 +39,7 @@ const SHORT_TEAM_PATTERNS: RegExp[] = [
  * Matches: "ralph", "ralph please", "/ralph", "run ralph", etc.
  */
 const SHORT_RALPH_PATTERNS: RegExp[] = [
-  /^\s*\/?\s*ralph\s*$/i,
+  /^\s*(?:\/\s*)?ralph\s*$/i,
   /^\s*ralph\s+please\s*$/i,
   /^\s*run\s+ralph\s*$/i,
   /^\s*start\s+ralph\s*$/i,
@@ -91,25 +83,4 @@ export function isApprovedExecutionFollowupShortcut(
   if (mode === 'ralph') return isShortRalphFollowupRequest(text);
 
   return false;
-}
-
-/**
- * Resolve the full follow-up context for a short team follow-up.
- * Reads the approved plan and extracts the launch configuration.
- * Returns null when no approved plan is available.
- */
-export function resolveApprovedTeamFollowupContext(
-  cwd: string,
-  _task: string
-): TeamFollowupContext | null {
-  const artifacts = readPlanningArtifacts(cwd);
-  if (!isPlanningComplete(artifacts)) return null;
-
-  const hint = readApprovedExecutionLaunchHint(cwd, 'team');
-  if (!hint) return null;
-
-  return {
-    hint,
-    launchCommand: hint.command,
-  };
 }

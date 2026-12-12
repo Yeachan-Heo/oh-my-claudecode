@@ -405,6 +405,36 @@ describe('tmux command execution parity on Windows', () => {
       expect.any(Function),
     );
   });
+
+  it('uses argv execution for tmux format args on Windows Git Bash (MSYSTEM=MINGW64) instead of POSIX shell quoting', async () => {
+    Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
+    vi.stubEnv('MSYSTEM', 'MINGW64');
+    vi.stubEnv('MINGW_PREFIX', '/mingw64');
+    vi.stubEnv('COMSPEC', 'C:\\Windows\\System32\\cmd.exe');
+    mockedSpawnSync.mockClear();
+    mockedExecFile.mockClear();
+    mockedExec.mockClear();
+    mockedSpawnSync.mockReturnValueOnce({
+      status: 0,
+      stdout: 'C:\\Program Files\\tmux.exe\r\n',
+      stderr: '',
+      pid: 0,
+      output: [],
+      signal: null,
+    } as ReturnType<typeof spawnSync>);
+    mockExecFileAsync('socket_path\tpid\n');
+
+    await tmuxCmdAsync(['display-message', '-p', '#{socket_path}\t#{pid}']);
+
+    // On Windows, even with MSYSTEM=MINGW64, execFile must be called (not exec with shell routing)
+    expect(mockedExec).not.toHaveBeenCalled();
+    expect(mockedExecFile).toHaveBeenLastCalledWith(
+      'C:\\Program Files\\tmux.exe',
+      ['display-message', '-p', '#{socket_path}\t#{pid}'],
+      expect.objectContaining({ encoding: 'utf-8' }),
+      expect.any(Function),
+    );
+  });
 });
 
 // ---------------------------------------------------------------------------

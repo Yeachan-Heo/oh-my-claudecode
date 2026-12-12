@@ -37,22 +37,33 @@
 
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { closeSync, createReadStream, existsSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, rmSync, statSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
-import { setPriority } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { closeSync, createReadStream, existsSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, rmdirSync, rmSync, statSync, unlinkSync, utimesSync } from 'node:fs';
+import { homedir, setPriority } from 'node:os';
+import { delimiter, dirname, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
+import { openRegularFile, readRegularFile, writeRegularFile } from './regular-file.mjs';
 import { fileURLToPath } from 'node:url';
 import { parseJevEnv } from '../jev-resolve.mjs';
 import { resolveOmcStateRoot } from './state-root.mjs';
 import { getClaudeConfigDir } from './config-dir.mjs';
+import { choiceOf, scoreOf } from './jev-answers.mjs';
 
 export const DEFAULT_MIN_TIMEOUT_S = 60;
 export const DELIVERY_ALERT_PERCENT = 95;
+// Breaker alarm (OMC_JEV_GUARD_TIMEOUTS_ALARM=1): more openings of the breaker caused by missing responses per 24 hours than
+// this alarm, and so does more minutes than this of holding back (the union of the openings' time).
+export const TIMEOUTS_ALERT_OPENINGS = 20;
+export const TIMEOUTS_ALERT_MINUTES = 60;
+// Blind alarm (OMC_JEV_GUARD_BLIND_ALARM=1): fewer decisions in the window than this are too few for the alarm.
+const BLIND_MIN_DECISIONS = 10;
 const DAY_MS = 24 * 3600 * 1000;
 const STALE_RESULT_MS = 2 * DAY_MS; // a daily result older than this is not shown
 const SESSION_RECORD_MAX_AGE_MS = 14 * DAY_MS;
 const LOCK_STALE_MS = 30 * 60 * 1000;
 const SETTLE_MS = 120 * 1000; // a decision younger than this may not have an agent yet
+const OPENINGS_KEEP_MS = 7 * DAY_MS;
+const MAX_OPENING_MS = 30 * 60_000; // the longest breaker (1800 s): an opening that began earlier cannot reach into the window
+const LEVELS = ['low', 'medium', 'high', 'xhigh', 'max'];
 const SESSION_ID = /^[A-Za-z0-9._-]{1,200}$/;
 const SELF = fileURLToPath(import.meta.url);
 const PLUGIN_ROOT = join(dirname(SELF), '..', '..');
@@ -62,6 +73,22 @@ export function isGuardEnabled(env = process.env, permissionMode) {
   return ['1', 'true'].includes(String(env.OMC_JEV_GUARD ?? '').trim().toLowerCase())
     && parseJevEnv('model-routing', env, permissionMode) === 'active';
 }
+
+// Sub-switches of the delivery check, each opt-in on top of OMC_JEV_GUARD=1 and each changing the daily result only when set:
+//   OMC_JEV_GUARD_EFFORT=1          compare the effort as well as the model; calls of a named agent (a team member, which
+//                                   the effort may not reach) are counted apart and leave the share
+//   OMC_JEV_GUARD_USE_MARKER=1      leave out the decisions of calls with a `use` marker (applied.jsonl, source "marker")
+//   OMC_JEV_GUARD_TIMEOUTS_ALARM=1  count the breaker's openings caused by missing responses and alarm when there are many
+//   OMC_JEV_GUARD_BLIND_ALARM=1     count the decisions with no agent meta.json found (`noMeta`) and alarm when of 10 or more decisions
+//                                   more than half have none (the guard cannot see the agents, so its share says nothing) or none can
+//                                   be evaluated
+// OMC_JEV_GUARD_PROJECT_DIRS lists more Claude Code project directories to read (see projectDirs); without it only the configuration
+// directory's `projects` is read.
+const switchOn = (env, name) => String(env?.[name] ?? '').trim() === '1';
+export const isEffortCheckEnabled = (env = process.env) => switchOn(env, 'OMC_JEV_GUARD_EFFORT');
+export const isUseMarkerCheckEnabled = (env = process.env) => switchOn(env, 'OMC_JEV_GUARD_USE_MARKER');
+export const isTimeoutsAlarmEnabled = (env = process.env) => switchOn(env, 'OMC_JEV_GUARD_TIMEOUTS_ALARM');
+export const isBlindAlarmEnabled = (env = process.env) => switchOn(env, 'OMC_JEV_GUARD_BLIND_ALARM');
 
 /** OMC_JEV_GUARD_MIN_TIMEOUT_S: a positive number of seconds, else the default. */
 export function minTimeoutSeconds(env = process.env) {
@@ -87,7 +114,7 @@ export const dailyStatePath = (configDir, logDir, kind, cwd) => dailyFile(jevDel
 
 function readJson(path) {
   try {
-    const text = readFileSync(path, 'utf8');
+    const text = readRegularFile(path);
     return JSON.parse(text.charCodeAt(0) === 0xfeff ? text.slice(1) : text);
   } catch {
     return null;
@@ -98,7 +125,7 @@ function writeJson(path, value) {
   const tmp = `${path}.${process.pid}.tmp`;
   try {
     mkdirSync(dirname(path), { recursive: true });
-    writeFileSync(tmp, JSON.stringify(value) + '\n', 'utf8');
+    writeRegularFile(tmp, JSON.stringify(value) + '\n');
     renameSync(tmp, path);
     return true;
   } catch {
@@ -112,7 +139,12 @@ export function hooksJsonHash(pluginRoot = PLUGIN_ROOT) {
   try {
     const path = join(pluginRoot, 'hooks', 'hooks.json');
     if (existsSync(path)) {
-      return digest(readFileSync(path));
+      const fd = openRegularFile(path); // a FIFO or a device is a transient error here, not waited for
+      try {
+        return digest(readFileSync(fd));
+      } finally {
+        closeSync(fd);
+      }
     }
     return 'missing'; // Stable hash for absent manifest: the session baseline records "manifest deleted"
   } catch {
@@ -189,7 +221,7 @@ function pruneSessions(configDir, now) {
     const dir = join(configDir, '.omc', 'state', 'sessions');
     const marker = join(dir, '.swept');
     try { if (now - statSync(marker).mtimeMs < DAY_MS) return; } catch { /* never swept */ }
-    writeFileSync(marker, String(now));
+    writeRegularFile(marker, String(now));
     for (const sessionId of readdirSync(dir)) {
       if (sessionId === '.swept') continue;
       const sessionDir = join(dir, sessionId);
@@ -231,40 +263,97 @@ function changedSinceStartMessage(reasons) {
 export function deliveryMessage(result) {
   if (!result || typeof result !== 'object') return null;
   if (typeof result.error === 'string') return `Jev delivery guard: the daily check failed (${result.error}); it will try again in 24 hours.`;
+  return [deliveryPart(result), timeoutsMessage(result)].filter(Boolean).join('\n') || null;
+}
+
+// The alarm about the breaker opened by missing responses too often; null below the thresholds, or without the
+// fields (the daily result of a guard without OMC_JEV_GUARD_TIMEOUTS_ALARM).
+export function timeoutsMessage(result) {
+  const openings = Number(result?.breakerOpenings) || 0;
+  const minutes = Number(result?.breakerHeldMinutes) || 0;
+  if (!(openings > TIMEOUTS_ALERT_OPENINGS || minutes > TIMEOUTS_ALERT_MINUTES)) return null;
+  return `Jev delivery guard: in the last ${result.windowHours} h missing responses opened the Jev breaker ${openings} times (${minutes} min of held-back requests in all; the alarm is above ${TIMEOUTS_ALERT_OPENINGS} openings or above ${TIMEOUTS_ALERT_MINUTES} min per day). The Jev endpoint answers slowly; the hooks decide with their heuristics meanwhile.`;
+}
+
+function deliveryPart(result) {
   const interrupted = Number(result.interruptedAgentHooks) || 0;
   const percent = typeof result.deliveredPercent === 'number' ? result.deliveredPercent : null;
   // Use full-precision percent if available (production), otherwise fall back to rounded percent (tests/legacy)
   const thresholdPercent = typeof result.deliveredPercentFull === 'number' ? result.deliveredPercentFull : percent;
-  if (!(interrupted > 0 || (thresholdPercent !== null && thresholdPercent < DELIVERY_ALERT_PERCENT))) return null;
+  // The blind alarm fires when, of enough decisions, more than half have no agent meta.json (the guard cannot see the agents) or
+  // none can be evaluated. The `noMeta` field exists only with OMC_JEV_GUARD_BLIND_ALARM=1; without it there is no blind alarm.
+  const decided = Number(result.decisions) || 0;
+  const enough = typeof result.noMeta === 'number' && decided >= BLIND_MIN_DECISIONS;
+  const unseen = enough && result.noMeta / decided > 0.5;
+  const blind = unseen || (enough && !(result.withAgent > 0));
+  if (!(interrupted > 0 || blind || (thresholdPercent !== null && thresholdPercent < DELIVERY_ALERT_PERCENT))) return null;
+  if (blind) {
+    // With at most half of the meta.json files missing and nothing evaluated, the rest are calls the share leaves out.
+    const what = unseen ? 'the guard cannot see the agents' : 'the guard can evaluate none of them';
+    const rest = unseen ? '' : `, ${decided - result.noMeta} named or \`use\` marker calls`;
+    const advice = unseen ? '; check the Claude Code project directories (OMC_JEV_GUARD_PROJECT_DIRS) and OMC_JEV_LOG_DIR' : '';
+    return `Jev delivery guard: of ${decided} decisions in the last ${result.windowHours} h ${what} (${result.withAgent ?? 0} evaluated, ${result.noMeta} without meta.json${rest})${advice}. PreToolUse:Agent hooks interrupted: ${interrupted} (hooks of other commands: ${Number(result.interruptedOtherHooks) || 0}).`;
+  }
+  // With the `use` marker left out of the count the share no longer holds it against the hook.
+  const markerLeftOut = typeof result.markerDecisions === 'number';
+  const alone = markerLeftOut ? 'forceInherit' : 'a `use` marker or forceInherit';
   const share = percent === null
     ? 'no active model-routing decision could be matched to an agent'
-    : `${result.delivered} of ${result.withAgent} Jev model decisions reached the agent (${percent} %; a call the hook leaves alone on purpose, such as a \`use\` marker or forceInherit, counts as not delivered)`;
-  return `Jev delivery guard: in the last ${result.windowHours} h ${share}; PreToolUse:Agent hooks interrupted: ${interrupted} (hooks of other commands: ${Number(result.interruptedOtherHooks) || 0}). An interrupted hook loses Jev's model and effort for that call: check the pre-tool-enforcer timeout in hooks/hooks.json and restart sessions started before it was raised.`;
+    : `${result.delivered} of ${result.withAgent} Jev ${typeof result.namedAgents === 'number' ? 'model and effort' : 'model'} decisions reached the agent (${percent} %; a call the hook leaves alone on purpose, such as ${alone}, counts as not delivered)`;
+  const named = Number(result.namedAgents) > 0 ? ` Named calls (the model only; the effort may not reach them): ${result.namedModelMatching} of ${result.namedAgents}.` : '';
+  return `Jev delivery guard: in the last ${result.windowHours} h ${share}; PreToolUse:Agent hooks interrupted: ${interrupted} (hooks of other commands: ${Number(result.interruptedOtherHooks) || 0}). An interrupted hook loses Jev's model and effort for that call: check the pre-tool-enforcer timeout in hooks/hooks.json and restart sessions started before it was raised.${named}`;
 }
 
 // Takes the slot of the daily check: a lock file created exclusively; a lock older than 30 minutes is a dead check.
-// Serializes stale-lock reclamation to prevent two sessions from both reclaiming and starting workers.
+// An entry at the lock path that is not a regular file (a pipe, a device, a directory, a link: Jev never creates one of
+// them as its lock) is no check in progress: it is set aside and removed, so the claim is not held back by it.
 function claimDailyCheck(dir, logDir, now) {
   const lock = dailyFile(dir, logDir, 'daily.lock');
   for (let attempt = 0; attempt < 2; attempt++) {
     try { closeSync(openSync(lock, 'wx')); return lock; } catch { /* exists or no directory */ }
     try {
-      const stat = statSync(lock);
-      if (now - stat.mtimeMs > LOCK_STALE_MS) {
-        // Stale lock: serialize reclamation by creating a replacement lock first, then deleting the old one.
-        // This ensures only one session claims the slot after a stale lock is reclaimed.
-        const tmpLock = `${lock}.${process.pid}.tmp`;
-        try {
-          closeSync(openSync(tmpLock, 'wx')); // Claim a temp lock
-          unlinkSync(lock); // Delete the stale lock
-          try { renameSync(tmpLock, lock); return lock; } catch { unlinkSync(tmpLock); } // Atomic swap or fail
-        } catch { /* temp lock failed, another session is reclaiming */ }
-      } else {
-        return null; // Fresh lock exists
-      }
+      // lstat, not stat: the exclusive create above never follows a link, so a link at the path is not a lock.
+      const stat = lstatSync(lock);
+      if (stat.isFile() && now - stat.mtimeMs <= LOCK_STALE_MS) return null; // a fresh lock: a check is in progress
+      if (reclaimDailyLock(lock, stat)) return lock;
     } catch { mkdirSync(dir, { recursive: true }); }
   }
   return null;
+}
+
+// Reclaims the lock path while its entry is stale or is not a regular file (`judged` is the lstat of that entry). The entry
+// is moved aside first, and it is removed only when the entry moved is the judged one (same device and inode). Another entry,
+// one that took the path after the judgement, is linked back. The lock is then created exclusively, so a claim that came in
+// between wins. A reclaim that finds another entry than the one it judged puts it back, so two sessions that reclaim the same
+// entry do not both win; a claim that lands in the moment between the move and the link back can still start a second worker.
+// True when this call holds the lock.
+function reclaimDailyLock(lock, judged) {
+  const aside = `${lock}.${process.pid}-${Math.random().toString(36).slice(2, 10)}.aside`;
+  try {
+    renameSync(lock, aside);
+  } catch {
+    return false; // the entry is gone (another session took it) or cannot be moved: the caller looks again
+  }
+  let moved = null;
+  try { moved = lstatSync(aside); } catch { /* gone */ }
+  if (moved && moved.dev === judged.dev && moved.ino === judged.ino) {
+    dropEntry(aside);
+    try { closeSync(openSync(lock, 'wx')); return true; } catch { return false; } // a claim that came in first
+  }
+  try { linkSync(aside, lock); } catch { /* a newer lock took the path, or a link is not possible here */ }
+  dropEntry(aside);
+  return false;
+}
+
+// Removes an entry that was set aside: a file, a link, a pipe or a device is unlinked; a directory is removed only when it is
+// empty. A directory with content stays where it was set aside: it is never removed recursively.
+function dropEntry(path) {
+  try {
+    unlinkSync(path);
+  } catch (error) {
+    if (error?.code !== 'EISDIR' && error?.code !== 'EPERM') return;
+    try { rmdirSync(path); } catch { /* not empty: it stays set aside */ }
+  }
 }
 
 export function startDailyCheck(dir, configDir, logDir, env, now, spawnWorker = spawn) {
@@ -384,6 +473,7 @@ export function promptCheck(data, options = {}) {
 
 /** Files under `dir` (depth-limited) whose name matches and whose mtime is not older than `since`. */
 function listFiles(dir, matches, since, depth = 0, found = []) {
+  if (Array.isArray(dir)) { for (const each of dir) listFiles(each, matches, since, depth, found); return found; } // a list of directories
   let entries;
   try { entries = readdirSync(dir, { withFileTypes: true }); } catch { return found; }
   for (const entry of entries) {
@@ -398,7 +488,10 @@ function listFiles(dir, matches, since, depth = 0, found = []) {
 }
 
 async function* linesOf(path) {
-  const lines = createInterface({ input: createReadStream(path, { encoding: 'utf8' }), crlfDelay: Infinity });
+  // The file is opened without waiting for a writer (a FIFO named like a log is refused): the stream reads the descriptor it is given.
+  let fd;
+  try { fd = openRegularFile(path); } catch { return; }
+  const lines = createInterface({ input: createReadStream(path, { encoding: 'utf8', fd }), crlfDelay: Infinity });
   try {
     for await (const line of lines) yield line;
   } catch { /* unreadable file: the lines read so far stand */ }
@@ -406,7 +499,10 @@ async function* linesOf(path) {
 
 // Active model-routing decisions of the window that carry a tool_use_id field:
 // tool_use_id -> the model Jev chose. Rotated files (shadow-<stamp>-<pid>.jsonl) are read too.
-async function readDecisions(logDir, since, until) {
+// With `withEffort` (OMC_JEV_GUARD_EFFORT) the value is {model, effort}, the effort being the level of the
+// answer's effort score (rounded half to even, capped by OMC_JEV_MAX_EFFORT); a number outside 0-4 leaves the effort
+// undefined and the decision is compared on the model only, while a score that is not a number leaves the decision out.
+async function readDecisions(logDir, since, until, { withEffort = false, env = process.env } = {}) {
   const decisions = new Map();
   if (!logDir) return decisions;
   for (const path of listFiles(logDir, (name) => /^shadow(-\d{8}-\d{6}(-\d+)?)?\.jsonl$/.test(name), since)) {
@@ -415,12 +511,43 @@ async function readDecisions(logDir, since, until) {
       let row;
       try { row = JSON.parse(line); } catch { continue; }
       const at = Date.parse(row?.ts);
-      const choice = row?.answers?.['model-tier']?.choice;
-      if (row.point !== 'model-routing' || row.mode !== 'active' || typeof row.tool_use_id !== 'string' || typeof choice !== 'string') continue;
-      if (at > since && at <= until) decisions.set(row.tool_use_id, choice.toLowerCase());
+      const choice = choiceOf(row?.answers?.['model-tier']);
+      if (row.point !== 'model-routing' || row.mode !== 'active' || typeof row.tool_use_id !== 'string' || choice === undefined) continue;
+      if (!(at > since && at <= until)) continue;
+      if (!withEffort) { decisions.set(row.tool_use_id, choice); continue; }
+      if (typeof row?.answers?.effort?.score !== 'number') continue;
+      const score = scoreOf(row.answers.effort, 0, 4);
+      decisions.set(row.tool_use_id, { model: choice, effort: score === undefined ? undefined : levelFromScore(score, env.OMC_JEV_MAX_EFFORT ?? 'max') });
     }
   }
   return decisions;
+}
+
+// The effort level of a score (0-4): rounded to the nearest level, a half to the even one, at most `cap`.
+export function levelFromScore(score, cap = 'max') {
+  const below = Math.floor(score);
+  const frac = score - below;
+  const index = frac < 0.5 ? below : frac > 0.5 ? below + 1 : (below % 2 === 0 ? below : below + 1);
+  const capped = LEVELS.indexOf(String(cap).trim().toLowerCase());
+  return LEVELS[Math.min(index, 4, capped === -1 ? 4 : capped)];
+}
+
+// Tool use ids of the window's model-routing decisions that carried a `use` marker (applied.jsonl rows whose
+// applied model or effort has source "marker"); those calls are not the hook's to deliver.
+async function readMarkerIds(logDir, since, until) {
+  const ids = new Set();
+  if (!logDir) return ids;
+  for (const path of listFiles(logDir, (name) => /^applied(-\d{8}-\d{6}(-\d+)?)?\.jsonl$/.test(name), since)) {
+    for await (const line of linesOf(path)) {
+      if (!line.includes('"model-routing"') || !line.includes('"marker"')) continue;
+      try {
+        const row = JSON.parse(line);
+        const at = Date.parse(row.ts);
+        if (row.point === 'model-routing' && row.tool_use_id && at > since && at <= until && (row.applied?.model?.source === 'marker' || row.applied?.effort?.source === 'marker')) ids.add(row.tool_use_id);
+      } catch { /* a cut or foreign line */ }
+    }
+  }
+  return ids;
 }
 
 // The variables Claude Code reads to resolve a tier alias to a model id; the first one that is set wins, as in
@@ -463,6 +590,16 @@ function readAgentModels(projectsDir, since) {
   return models;
 }
 
+// Model, effort and name of the agents that ran in the window: tool use id -> {model, effort, name}.
+function readAgentMetas(projectsDir, since) {
+  const metas = new Map();
+  for (const path of listFiles(projectsDir, (name) => /^agent-.+\.meta\.json$/.test(name), since)) {
+    const meta = readJson(path);
+    if (typeof meta?.toolUseId === 'string') metas.set(meta.toolUseId, { model: String(meta.model ?? '').toLowerCase(), effort: String(meta.effort ?? '').toLowerCase(), name: meta.name });
+  }
+  return metas;
+}
+
 // PreToolUse hooks Claude Code interrupted (hook attachments with "timedOut":true in the session
 // transcripts, nested agents included), each hook call counted once.
 async function countInterruptions(projectsDir, since, until) {
@@ -490,28 +627,115 @@ async function countInterruptions(projectsDir, since, until) {
   return counts;
 }
 
+// Directory of the breaker's openings log (scripts/lib/jev-breaker.mjs keeps it next to its per-endpoint directories).
+const openingsDir = (env = process.env) => {
+  let base = env.OMC_JEV_BREAKER_DIR;
+  if (!base) {
+    try { base = join(homedir(), '.omc', 'state', 'jev', 'breaker'); } catch { base = '.omc/state/jev/breaker'; }
+  }
+  return join(base, 'openings');
+};
+
+// Openings of the breaker in the window (one file <epoch ms>-<id>.json per opening: {ts, reason, scope, seconds,
+// until, since}). `timeouts` = openings with reason no-response (any scope) that began in the window, `timeoutsAll` =
+// of those the ones that held back every point, `other` = openings for any other reason, `minutes` = the union of
+// [ts, until] of the no-response openings clipped to the window (an opening that began up to 30 minutes before the
+// window and reaches into it counts for its part in the window). With `prune`, files older than 7 days than `wall`
+// are removed (the compaction module writes there too and does not clean up).
+export function countOpenings(dir, since, until, { prune = false, wall = Date.now() } = {}) {
+  const out = { timeouts: 0, timeoutsAll: 0, other: 0, minutes: 0 };
+  const spans = [];
+  let names = [];
+  try { names = readdirSync(dir); } catch { return out; }
+  for (const name of names) {
+    const at = Number(name.split('-')[0]);
+    if (!Number.isFinite(at)) continue;
+    if (prune && wall - at > OPENINGS_KEEP_MS) { try { unlinkSync(join(dir, name)); } catch { /* gone */ } continue; }
+    if (!(at > since - MAX_OPENING_MS && at <= until)) continue;
+    const row = readJson(join(dir, name));
+    if (!row || typeof row !== 'object') continue;
+    if (row.scope !== undefined && row.scope !== 'low' && row.scope !== 'all') continue; // a breaker of one point held back no other point
+    const begins = at > since;
+    if (row.reason !== 'no-response') { if (begins) out.other++; continue; }
+    if (begins) { out.timeouts++; if (row.scope !== 'low') out.timeoutsAll++; }
+    const end = Number.isFinite(row.until) ? Math.min(row.until, until) : at;
+    const from = Math.max(at, since);
+    if (end > from) spans.push([from, end]);
+  }
+  spans.sort((a, b) => a[0] - b[0]);
+  let total = 0;
+  let reach = -Infinity;
+  for (const [from, to] of spans) {
+    const start = Math.max(from, reach);
+    if (to > start) total += to - start;
+    reach = Math.max(reach, to);
+  }
+  out.minutes = Math.round(total / 6000) / 10;
+  return out;
+}
+
 /**
  * The daily figures for the window ending at `now`: interrupted PreToolUse hooks, and the share of
  * Jev's active model-routing decisions (shadow.jsonl lines with a tool_use_id) whose model is the one
  * in the agent's meta.json. Decisions with no agent found are left out of the share.
  */
-export async function computeDelivery({ logDir, configDir = getClaudeConfigDir(), now = Date.now(), windowMs = DAY_MS, env = process.env } = {}) {
+/**
+ * The Claude Code project directories read for transcripts and agent meta.json: `projects` of the configuration directory,
+ * then the directories listed in OMC_JEV_GUARD_PROJECT_DIRS (separated like PATH), without duplicates.
+ */
+export function projectDirs(configDir, env = process.env) {
+  const dirs = [join(configDir, 'projects')];
+  for (const extra of String(env.OMC_JEV_GUARD_PROJECT_DIRS ?? '').split(delimiter)) if (extra.trim()) dirs.push(extra.trim());
+  const seen = new Set();
+  return dirs.filter((dir) => {
+    const key = process.platform === 'linux' ? resolve(dir) : resolve(dir).toLowerCase(); // case-insensitive file systems
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
+
+export async function computeDelivery({ logDir, configDir = getClaudeConfigDir(), now = Date.now(), windowMs = DAY_MS, env = process.env, pruneOpenings = false } = {}) {
   const since = now - windowMs;
-  const projectsDir = join(configDir, 'projects');
+  const projectsDir = projectDirs(configDir, env);
+  const blindAlarm = isBlindAlarmEnabled(env);
+  let noMeta = 0; // decisions with no agent meta.json found
   // With forceInherit the hook leaves the model of some calls alone: the share would say nothing then.
   // Decisions are read over the settled window (since - SETTLE_MS, now - SETTLE_MS]: a decision younger
   // than SETTLE_MS may not have an agent yet, and shifting the whole window instead of trimming its tail
   // makes back-to-back daily runs cover every decision exactly once.
+  const withEffort = isEffortCheckEnabled(env);
   const decisions = env.OMC_ROUTING_FORCE_INHERIT === 'true'
     ? new Map()
-    : await readDecisions(logDir, since - SETTLE_MS, now - SETTLE_MS);
-  const models = readAgentModels(projectsDir, since - SETTLE_MS - 3600 * 1000);
+    : await readDecisions(logDir, since - SETTLE_MS, now - SETTLE_MS, { withEffort, env });
   const result = { ts: now, windowHours: Math.round(windowMs / 360000) / 10, decisions: decisions.size, withAgent: 0, delivered: 0, deliveredPercent: null };
-  for (const [id, wanted] of decisions) {
-    if (!models.has(id)) continue;
-    result.withAgent++;
-    if (modelMatches(models.get(id), wanted, env)) result.delivered++;
+  if (withEffort || isUseMarkerCheckEnabled(env)) {
+    const markers = isUseMarkerCheckEnabled(env) ? await readMarkerIds(logDir, since - SETTLE_MS, now) : new Set();
+    const metas = readAgentMetas(projectsDir, since - SETTLE_MS - 3600 * 1000);
+    if (isUseMarkerCheckEnabled(env)) result.markerDecisions = 0;
+    if (withEffort) { result.namedAgents = 0; result.namedModelMatching = 0; }
+    for (const [id, wanted] of decisions) {
+      if (markers.has(id)) { result.markerDecisions++; continue; }
+      const meta = metas.get(id);
+      if (!meta) { noMeta++; continue; }
+      const wantedModel = withEffort ? wanted.model : wanted;
+      if (withEffort && typeof meta.name === 'string' && meta.name.trim() !== '') {
+        result.namedAgents++;
+        if (modelMatches(meta.model, wantedModel, env)) result.namedModelMatching++;
+        continue;
+      }
+      result.withAgent++;
+      if (modelMatches(meta.model, wantedModel, env) && (!withEffort || wanted.effort === undefined || meta.effort === wanted.effort)) result.delivered++;
+    }
+  } else {
+    const models = readAgentModels(projectsDir, since - SETTLE_MS - 3600 * 1000);
+    for (const [id, wanted] of decisions) {
+      if (!models.has(id)) { noMeta++; continue; }
+      result.withAgent++;
+      if (modelMatches(models.get(id), wanted, env)) result.delivered++;
+    }
   }
+  if (blindAlarm) result.noMeta = noMeta;
   if (result.withAgent > 0) {
     const fullPercent = (1000 * result.delivered) / result.withAgent / 10;
     result.deliveredPercentFull = fullPercent;
@@ -520,6 +744,13 @@ export async function computeDelivery({ logDir, configDir = getClaudeConfigDir()
   const interrupted = await countInterruptions(projectsDir, since, now);
   result.interruptedAgentHooks = interrupted.agent;
   result.interruptedOtherHooks = interrupted.other;
+  if (isTimeoutsAlarmEnabled(env)) {
+    const opened = countOpenings(openingsDir(env), since, now, { prune: pruneOpenings });
+    result.breakerOpenings = opened.timeouts;
+    result.breakerOpeningsAll = opened.timeoutsAll;
+    result.breakerOpeningsOther = opened.other;
+    result.breakerHeldMinutes = opened.minutes;
+  }
   return result;
 }
 
@@ -550,6 +781,7 @@ async function runDailyCheck(argv) {
       configDir,
       now: Number.isFinite(now) ? now : Date.now(),
       windowMs: hours > 0 ? hours * 3600000 : DAY_MS,
+      pruneOpenings: argv.includes('--write') && !Number.isFinite(now),
     });
   } catch (error) {
     result = { ts: Date.now(), error: String(error?.message ?? error).slice(0, 200) };

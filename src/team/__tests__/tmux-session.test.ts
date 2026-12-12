@@ -10,6 +10,7 @@ import {
   paneLooksReady,
   paneHasActiveTask,
   paneHasTrustPrompt,
+  detectPaneTrustPromptKind,
   verifyTeamTargetOwnership,
   TeamSessionCreationError,
   normalizeDetachedSessionTarget,
@@ -1651,6 +1652,89 @@ describe("pane readiness startup banners", () => {
 
   it("treats a Claude Code spinner status suffix as an active task", () => {
     expect(paneHasActiveTask("✻ Compacting… (12 tokens, 3s)")).toBe(true);
+  });
+
+  it("detects Codex 0.177.3 resume picker with no idle prompt after it", () => {
+    const picker = readFileSync(
+      join(__dirname, "fixtures", "pane-frames", "codex", "0.177.3", "resume-picker.txt"),
+      "utf8",
+    );
+
+    expect(paneHasTrustPrompt(picker, "codex")).toBe(true);
+    expect(detectPaneTrustPromptKind(picker, "codex")).toBe("codex_resume_picker");
+    expect(paneLooksReady(picker, "codex")).toBe(false);
+  });
+
+  it("does not detect resume picker as active when an idle prompt follows it", () => {
+    // Picker text in scrollback, but dismissed or moved on (idle prompt present)
+    const picker = readFileSync(
+      join(__dirname, "fixtures", "pane-frames", "codex", "0.177.3", "resume-picker.txt"),
+      "utf8",
+    );
+    const idle = readFileSync(
+      join(__dirname, "fixtures", "pane-frames", "codex", "0.177.3", "idle.txt"),
+      "utf8",
+    );
+    // Extract idle prompt from idle fixture (last non-empty line with ›)
+    const idleLines = idle.split('\n').map(l => l.trim()).filter(l => l.length > 0);
+    const idlePrompt = idleLines[idleLines.length - 1];
+    // Combine picker with idle prompt at the end
+    const capture = picker + '\n' + idlePrompt;
+
+    expect(paneHasTrustPrompt(capture, "codex")).toBe(false);
+    expect(paneLooksReady(capture, "codex")).toBe(true);
+  });
+
+  it("does not detect resume picker as active when user submits text (not a choice)", () => {
+    // Codex echoes user input as "› <text>", e.g., "› ready".
+    // If the user typed something after the picker header but it's not a picker choice,
+    // the picker should not be considered active.
+    const picker = readFileSync(
+      join(__dirname, "fixtures", "pane-frames", "codex", "0.177.3", "resume-picker.txt"),
+      "utf8",
+    );
+    // Simulate user typing "ready" (Codex echoes as "› ready")
+    const capture = picker + '\n› ready';
+
+    expect(paneHasTrustPrompt(capture, "codex")).toBe(false);
+    expect(paneLooksReady(capture, "codex")).toBe(true);
+  });
+
+  it("detects resume picker as active when focused choice is echoed", () => {
+    // When user interacts with the picker or it's focused on a choice,
+    // the prompt may show the focused choice like "› 2. Use current directory"
+    const picker = readFileSync(
+      join(__dirname, "fixtures", "pane-frames", "codex", "0.177.3", "resume-picker.txt"),
+      "utf8",
+    );
+    // Replace the last line with a focused choice echo
+    const lines = picker.split('\n');
+    lines[lines.length - 1] = "› 2. Use current directory";
+    const capture = lines.join('\n');
+
+    expect(paneHasTrustPrompt(capture, "codex")).toBe(true);
+    expect(detectPaneTrustPromptKind(capture, "codex")).toBe("codex_resume_picker");
+    expect(paneLooksReady(capture, "codex")).toBe(false);
+  });
+
+  it("detects resume picker as inactive when only the header remains", () => {
+    // If only the picker header is visible (all choices scrolled away),
+    // but no idle prompt yet, it's not considered active
+    const picker = readFileSync(
+      join(__dirname, "fixtures", "pane-frames", "codex", "0.177.3", "resume-picker.txt"),
+      "utf8",
+    );
+    // Keep only the header and footer
+    const lines = picker.split('\n');
+    const headerIndex = lines.findIndex(l => /Working\s+directory\s+·\s+resume/i.test(l));
+    const footerIndex = lines.findIndex(l => /enter continue/i.test(l));
+    const truncated = [
+      ...lines.slice(0, headerIndex + 1),
+      ...lines.slice(footerIndex),
+    ].join('\n');
+
+    // With no choices visible and no idle prompt, picker should not be active
+    expect(paneHasTrustPrompt(truncated, "codex")).toBe(false);
   });
 });
 
