@@ -709,16 +709,16 @@ function hasActivationIntentNearKeyword(context, keyword) {
 
   const patterns = [
     new RegExp(`\\b(?:use|run|start|enable|activate|invoke|trigger|launch)\\b[^\\n]{0,28}\\b${escaped}\\b`, 'i'),
-    // A Russian activation verb before an English mode name («запусти ralph»,
-    // «включи autopilot»); a negated verb («не запускай ralph») does not count.
-    new RegExp(`(?<![\\p{L}\\p{N}_])(?<!(?<![\\p{L}\\p{N}_])не\\s+(?:(?:надо|нужно|стоит|следует|хочу|хотим|буду|будем|можно)\\s+)?)` +
-      `(?:(?:запусти|запускай|включи|включай|вруби|активируй|используй|юзай|стартуй|начни|начинай|подключи|давай)(?:те)?|(?:^|(?:можешь|можете|сможешь|сможете|мог(?:ла|ли)?\\s+бы|прошу|нужно|надо|хочу)\\s+)(?:запустить|запускать|включить|включать|врубить|активировать|подключить)|поехали|го)` +
-      `[ \\t]+(?:пожалуйста[ \\t]+)?(?:режим[ \\t]+)?${escaped}(?![\\p{L}\\p{N}_])`, 'iu'),
     new RegExp(`\\b(?:fix|debug|investigate|resolve|handle|patch|address)\\b[^\\n]{0,28}\\b(?:issue|bug|problem|error)\\b[^\\n]{0,12}\\b(?:with|in)\\s+\\b${escaped}\\b`, 'i'),
-
   ];
+  if (patterns.some((pattern) => pattern.test(context))) return true;
 
-  return patterns.some((pattern) => pattern.test(context));
+  // A Russian activation verb before an English mode name («запусти ralph»,
+  // «включи autopilot»); a negated verb («не запускай ralph») does not count.
+  return new RegExp(`(?<![\\p{L}\\p{N}_])(?<!(?<![\\p{L}\\p{N}_])не\\s+(?:(?:надо|нужно|стоит|следует|хочу|хотим|буду|будем|можно)\\s+)?)` +
+      `(?:(?:запусти|запускай|включи|включай|вруби|активируй|используй|юзай|стартуй|начни|начинай|подключи|давай)(?:те)?|(?:^|(?:можешь|можете|сможешь|сможете|мог(?:ла|ли)?\\s+бы|прошу|нужно|надо|хочу)\\s+)(?:запустить|запускать|включить|включать|врубить|активировать|подключить)|поехали|го)` +
+      `[ \\t]+(?:пожалуйста[ \\t]+)?(?:режим[ \\t]+)?${escaped}(?![\\p{L}\\p{N}_/-]|\\.[\\p{L}\\p{N}_])`, 'iu')
+    .test(stripQuotedSpans(context).replace(/«[^»\n]+»/gu, ' '));
 }
 
 function hasDirectInvocationPrefix(text, position) {
@@ -1339,7 +1339,8 @@ function hasActionableAutopilotKeyword(text, pattern) {
     const afterAlias = searchText.slice(match.index + match[0].length, match.index + match[0].length + 60);
     const ownLine = /^[ \t]*$/.test(linePrefix)
       && !AUTOPILOT_REFERENCE_HEADING.test(previousLine.replace(AUTOPILOT_MARKDOWN_MARKS, '').replace(AUTOPILOT_LIST_PREFIX, '').trimEnd())
-      && (AUTOPILOT_COMMAND_AFTER.test(afterAlias) || AUTOPILOT_COLON_VERB.test(afterAlias));
+      && (AUTOPILOT_COMMAND_AFTER.test(afterAlias) || AUTOPILOT_COLON_VERB.test(afterAlias)
+        || afterAlias.match(/^[ \t]*[:：][ \t]*(.*)/u)?.[1].search(OMC_RU_IMPERATIVE_PATTERN) === 0);
     const from = ownLine ? lineStart : Math.max(0, match.index - AUTOPILOT_CONTEXT_WINDOW);
     const to = ownLine ? lineEnd : match.index + match[0].length + AUTOPILOT_CONTEXT_WINDOW;
     if (isInformationalKeywordContext(searchText.slice(from, to), match.index - from, match[0].length, match[0])) continue;

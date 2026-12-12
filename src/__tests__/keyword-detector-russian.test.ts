@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { copyFileSync, cpSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -14,11 +14,17 @@ afterAll(() => {
 });
 
 /** The mode names the hook announces for a prompt, in order. */
-function detectedModes(prompt: string): string[] {
+function detectedModes(prompt: string, script = SCRIPT_PATH): string[] {
   const dir = mkdtempSync(join(tmpdir(), 'keyword-detector-ru-'));
   fixtures.push(dir);
+  if (script !== SCRIPT_PATH) {
+    // Exercise the template entry point with the production hook libraries.
+    cpSync(join(root, 'scripts', 'lib'), join(dir, 'lib'), { recursive: true });
+    copyFileSync(script, join(dir, 'keyword-detector.mjs'));
+    script = join(dir, 'keyword-detector.mjs');
+  }
   execFileSync('git', ['init', '--quiet'], { cwd: dir, stdio: 'pipe' });
-  const raw = execFileSync(process.execPath, [SCRIPT_PATH], {
+  const raw = execFileSync(process.execPath, [script], {
     cwd: dir,
     input: JSON.stringify({ hook_event_name: 'UserPromptSubmit', cwd: dir, session_id: 'ru-keywords', prompt }),
     encoding: 'utf-8',
@@ -106,6 +112,26 @@ describe('keyword detector: Russian informational guard', () => {
     ['autopilot: напиши статью о том, как работает кэш', 'AUTOPILOT'],
   ])('preserves a command despite question or reporting language: %s', (prompt, mode) => {
     expect(detectedModes(prompt)).toEqual([mode]);
+  });
+});
+
+describe.each([SCRIPT_PATH, join(root, 'templates', 'hooks', 'keyword-detector.mjs')])('Russian command boundaries in %s', (script) => {
+  it.each([
+    'запусти ralph-startup.mjs',
+    'запусти ralph-loop',
+    'запусти ralph.mjs',
+    'Please fix the typo in "запусти ralph"',
+    'Please fix the typo in «запусти ralph»',
+  ])('ignores literal examples and compound targets: %s', (prompt) => {
+    expect(detectedModes(prompt, script)).toEqual([]);
+  });
+
+  it('allows sentence punctuation after a complete target', () => {
+    expect(detectedModes('запусти ralph.', script)).toEqual(['RALPH']);
+  });
+
+  it('keeps a separate command after a help question', () => {
+    expect(detectedModes('Что такое ralph?\nautopilot: почини тесты', script)).toEqual(['AUTOPILOT']);
   });
 });
 
