@@ -39,10 +39,14 @@ vi.mock('../../../providers/index.js', () => ({
 
 import { existsSync, readFileSync, rmSync, symlinkSync } from 'fs';
 import { loadConfig } from '../../../config/loader.js';
+import { getProvider, parseRemoteUrl } from '../../../providers/index.js';
+import { GitLabProvider } from '../../../providers/gitlab.js';
 import { teleportCommand, teleportRemoveCommand } from '../teleport.js';
 
 describe('teleportCommand', () => {
-  beforeEach(async () => {
+  const getProviderMock = vi.mocked(getProvider, { partial: true });
+
+  beforeEach(() => {
     vi.resetAllMocks();
 
     (execFileSync as ReturnType<typeof vi.fn>).mockImplementation((command: string, args: string[]) => {
@@ -74,15 +78,13 @@ describe('teleportCommand', () => {
       teleport: { symlinkNodeModules: true },
     });
 
-    const { parseRemoteUrl, getProvider } = await import('../../../providers/index.js');
-
     (parseRemoteUrl as ReturnType<typeof vi.fn>).mockReturnValue({
       owner: 'owner',
       repo: 'repo',
       provider: 'github',
     });
 
-    (getProvider as ReturnType<typeof vi.fn>).mockReturnValue({
+    getProviderMock.mockReturnValue({
       displayName: 'GitHub',
       getRequiredCLI: () => 'gh',
       viewPR: () => null,
@@ -246,22 +248,106 @@ describe('teleportCommand', () => {
     ['https://github.com/owner/repo/pull/13.patch', 13],
     ['https://gitlab.com/group/sub/repo/-/merge_requests/10/diffs', 10],
     ['https://gitlab.com/group/sub/repo/-/merge_requests/14.patch', 14],
+    ['https://gitlab.com/group/sub/repo/-/merge_requests/15.diff', 15],
+    ['https://gitlab.com/group/sub/repo/-/issues/16/?a=1#note_2', 16],
     ['https://bitbucket.org/ws/repo/pull-requests/11/diff', 11],
   ])('reads the number from %s instead of treating it as a feature name', async (ref, number) => {
-    const { getProvider } = await import('../../../providers/index.js');
-    const viewPR = vi.fn(() => ({ title: 'a pr', headBranch: `topic-${number}` }));
-    (getProvider as ReturnType<typeof vi.fn>).mockReturnValue({
-      displayName: 'Provider',
-      getRequiredCLI: () => null,
-      viewPR,
-      viewIssue: () => null,
-      prRefspec: null,
+    const view = vi.fn(() => ({ title: 'resource' }));
+    getProviderMock.mockReturnValue({ viewPR: view, viewIssue: view });
+
+    await teleportCommand(ref, { worktreePath: '/root', json: true });
+
+    expect(view).toHaveBeenCalledWith(number, expect.any(String), 'repo');
+  });
+
+  it('still checks for a PR first for GitHub issue URLs', async () => {
+    getProviderMock.mockReturnValue({
+      viewPR: () => ({ title: 'PR', headBranch: 'topic' }),
+      viewIssue: () => ({ title: 'issue' }),
     });
+
+    const result = await teleportCommand('https://github.com/owner/repo/issues/7/', { worktreePath: '/root', json: true });
+
+    expect(result.branch).toBe('topic');
+  });
+
+  it.each([
+    'https://github.com/owner/repo/pull/13.diff',
+    'https://bitbucket.org/ws/repo/pull-requests/13/diff',
+  ])('still falls back to an issue when the PR lookup for %s misses', async ref => {
+    const viewPR = vi.fn(() => null);
+    const viewIssue = vi.fn(() => ({ title: 'test issue' }));
+    getProviderMock.mockReturnValue({ viewPR, viewIssue, getRequiredCLI: () => null });
 
     const result = await teleportCommand(ref, { worktreePath: '/root', json: true });
 
-    expect(viewPR).toHaveBeenCalledWith(number, expect.any(String), 'repo');
-    expect(result.branch).toBe(`topic-${number}`);
+    expect(viewPR).toHaveBeenCalledBefore(viewIssue);
+    expect(result.branch).toBe('fix/13-test-issue');
+  });
+
+  describe('GitLab references', () => {
+    const issueUrl = 'https://gitlab.com/group/sub/repo/-/issues/13';
+    const mrUrl = 'https://gitlab.com/group/sub/repo/-/merge_requests/13';
+    const options = { worktreePath: '/root', json: true };
+    const provider = new GitLabProvider();
+    const viewPR = vi.spyOn(provider, 'viewPR');
+    const viewIssue = vi.spyOn(provider, 'viewIssue');
+
+    beforeEach(() => {
+      vi.mocked(parseRemoteUrl).mockReturnValue({ provider: 'gitlab', host: 'gitlab.com', owner: 'owner', repo: 'repo' });
+      getProviderMock.mockReturnValue(provider);
+      viewPR.mockReturnValue({ title: 'Open MR', headBranch: 'mr-head' });
+      viewIssue.mockReturnValue({ title: 'Open issue' });
+    });
+
+    it.each([issueUrl, `${issueUrl}/?a=1#note_2`])('uses the issue for %s even when an MR has the same number', async ref => {
+      const result = await teleportCommand(ref, options);
+
+      expect(result).toEqual({ success: true, branch: 'fix/13-open-issue', worktreePath: join('/root', 'issue', 'repo-13') });
+      expect(viewIssue).toHaveBeenCalledExactlyOnceWith(13, 'group/sub', 'repo');
+      expect(viewPR).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      [mrUrl, 'group/sub'],
+      [`${mrUrl}/diffs`, 'group/sub'],
+      [`${mrUrl}.patch`, 'group/sub'],
+      [`${mrUrl}.diff`, 'group/sub'],
+      ['group/repo!13', 'group'],
+      ['13', 'owner'],
+      ['group/repo#13', 'group'],
+    ])('checks out the available MR head for %s', async (ref, owner) => {
+      const result = await teleportCommand(ref, options);
+
+      expect(result).toEqual({ success: true, branch: 'mr-head', worktreePath: join('/root', 'pr', 'repo-13') });
+      expect(viewPR).toHaveBeenCalledExactlyOnceWith(13, owner, 'repo');
+      expect(viewIssue).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      [issueUrl, viewIssue, viewPR],
+      [mrUrl, viewPR, viewIssue],
+      [`${mrUrl}.patch`, viewPR, viewIssue],
+      ['group/repo!13', viewPR, viewIssue],
+    ])('does not switch types when %s is missing', async (ref, requested, other) => {
+      requested.mockReturnValue(null);
+
+      const result = await teleportCommand(ref, options);
+
+      expect(result).toEqual({ success: false, error: expect.stringContaining('Could not fetch info for #13 from GitLab') });
+      expect(requested).toHaveBeenCalledTimes(1);
+      expect(other).not.toHaveBeenCalled();
+      expect(execFileSync).not.toHaveBeenCalledWith('git', expect.arrayContaining(['worktree', 'add']), expect.anything());
+    });
+
+    it.each(['13', 'group/repo#13'])('falls back to the issue for %s when the MR is missing', async ref => {
+      viewPR.mockReturnValue(null);
+
+      const result = await teleportCommand(ref, options);
+
+      expect(viewPR).toHaveBeenCalledBefore(viewIssue);
+      expect(result.branch).toBe('fix/13-open-issue');
+    });
   });
 });
 

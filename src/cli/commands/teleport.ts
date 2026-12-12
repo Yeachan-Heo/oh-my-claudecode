@@ -548,9 +548,12 @@ export async function teleportCommand(
       return { success: false, error };
     }
 
-    // Try to detect if it's a PR or issue
-    const prInfo = await fetchProviderInfo('pr', parsed.number, provider, resolvedOwner, resolvedRepo);
-    const issueInfo = !prInfo
+    // GitLab issues and MRs have independent numbers. Only explicit GitLab refs select a type.
+    const explicitType = parsed.provider === 'gitlab' ? parsed.type : undefined;
+    const prInfo = explicitType === 'issue'
+      ? null
+      : await fetchProviderInfo('pr', parsed.number, provider, resolvedOwner, resolvedRepo);
+    const issueInfo = !prInfo && explicitType !== 'pr'
       ? await fetchProviderInfo('issue', parsed.number, provider, resolvedOwner, resolvedRepo)
       : null;
 
