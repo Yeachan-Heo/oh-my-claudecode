@@ -753,14 +753,7 @@ Use OMC's terminal and library surfaces in non-interactive environments:
 
 ## Legacy MCP Team Runtime Tools (Deprecated, Opt-In Only)
 
-The Team MCP runtime server is **not enabled by default**. If manually enabled, runtime tools are still **CLI-only deprecated** and return a deterministic error envelope:
-
-```json
-{
-  "code": "deprecated_cli_only",
-  "message": "Legacy team MCP runtime tools are deprecated. Use the omc team CLI instead."
-}
-```
+The Team MCP runtime server is **not enabled by default**. If manually enabled, its runtime tools still run, but they are deprecated.
 
 Use `omc team ...` replacements instead:
 
@@ -1487,6 +1480,8 @@ Checks for:
 - Agent availability
 - Skill registration
 
+For Jev, `omc jev status` shows the state of its judgment points, and `omc doctor jev` checks the key, the endpoint and the model. The variables are in [settings-schema.md](./settings-schema.md#jev-variables-in-the-env-block).
+
 ### Configure HUD Statusline
 
 ```bash
@@ -1527,6 +1522,7 @@ Configure HUD elements in `~/.claude/settings.json`:
 | `todos`      | Show todo progress                                                                                                   | `true`  |
 | `ralph`      | Show ralph loop status                                                                                               | `true`  |
 | `autopilot`  | Show autopilot status                                                                                                | `true`  |
+| `jev`        | Show Jev judgment-point counts and an open breaker (`jev:2 active 3 shadow`); nothing while Jev is off; by default the last element of the main line | `true`  |
 | `showTokens` | Show transcript-derived token usage (`tok:i1.2k/o340`, plus `r...` reasoning and `s...` session total when reliable) | `false` |
 
 Additional `omcHud` layout and label options (top-level):

@@ -1,16 +1,12 @@
 // src/team/conflict-mailbox.ts
 //
-// Formats and delivers merge/rebase conflict notifications for omc-teams CLI workers.
+// Formats merge/rebase conflict notifications for omc-teams CLI workers.
 //
 // NOTE: Markdown inbox is canonical for omc-teams CLI; JSONL is for native /team MCP workers
 // (out of scope here). Worker inbox: .omc/state/team/{team}/workers/{worker}/inbox.md.
 // Leader inbox: .omc/state/team/{team}/leader/inbox.md (see leader-inbox.ts).
 //
 // This module is 100% pure (formatMergeConflictForLeader, formatRebaseConflictForWorker).
-// Delivery functions delegate to appendToLeaderInbox / appendToInbox respectively.
-
-import { appendToInbox } from './worker-bootstrap.js';
-import { appendToLeaderInbox } from './leader-inbox.js';
 
 // ---------------------------------------------------------------------------
 // Pure formatters
@@ -99,42 +95,7 @@ export function formatRebaseConflictForWorker(args: RebaseConflictArgs): string 
 ${fileList}
 
 Resolve conflicts in your own pane, then \`git add <files>\` and \`git rebase --continue\`.
-Cadence stays paused until \`.git/rebase-merge\` is gone.
+Cadence stays paused until Git clears the rebase state.
 
 Or run \`git rebase --abort\` to bail and return to the pre-rebase state.`;
-}
-
-// ---------------------------------------------------------------------------
-// Delivery functions
-// ---------------------------------------------------------------------------
-
-export interface DeliverMergeConflictArgs {
-  teamName: string;
-  cwd: string;
-  message: string;
-}
-
-export interface DeliverRebaseConflictArgs {
-  teamName: string;
-  workerName: string;
-  cwd: string;
-  message: string;
-}
-
-/**
- * Deliver a merge conflict message to the leader inbox.
- * Delegates to leader-inbox.appendToLeaderInbox.
- */
-export async function deliverMergeConflictToLeader(args: DeliverMergeConflictArgs): Promise<void> {
-  const { teamName, cwd, message } = args;
-  await appendToLeaderInbox(teamName, message, cwd);
-}
-
-/**
- * Deliver a rebase conflict message to a worker inbox.
- * Delegates to worker-bootstrap.appendToInbox.
- */
-export async function deliverRebaseConflictToWorker(args: DeliverRebaseConflictArgs): Promise<void> {
-  const { teamName, workerName, cwd, message } = args;
-  await appendToInbox(teamName, workerName, message, cwd);
 }

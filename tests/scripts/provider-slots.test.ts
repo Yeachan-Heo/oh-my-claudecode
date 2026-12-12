@@ -3,7 +3,7 @@
 // Everything runs on a temporary directory; the processes the tests start are their own.
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmdirSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmdirSync, rmSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -125,7 +125,16 @@ const probeCalls = (log: string): number[][] => (existsSync(log) ? readFileSync(
 const markerFiles = (): string[] => (existsSync(slotsDir) ? readdirSync(slotsDir).filter((n) => /^\.pause-/.test(n)).sort() : []);
 
 const slotFiles = (): string[] => (existsSync(slotsDir) ? readdirSync(slotsDir).filter((n) => /^slot-/.test(n)).sort() : []);
-const readJson = (file: string) => JSON.parse(readFileSync(file, 'utf8')) as { pid: number };
+// The owner of a listed slot file, undefined when the file is gone or half written: a name from a listing is not a promise that the file is
+// still there and whole (a slot is written in place, and the next taker removes the slot of a dead owner), so a wait that lists and then
+// reads must look again instead of failing with ENOENT. Any other error stays an error.
+const slotPid = (name: string): number | undefined => {
+  try { return (JSON.parse(readFileSync(join(slotsDir, name), 'utf8')) as { pid: number }).pid; } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === 'ENOENT' || e instanceof SyntaxError) return undefined;
+    throw e;
+  }
+};
+const notOwnedBy = (name: string, pid: number | undefined): boolean => { const owner = slotPid(name); return owner !== undefined && owner !== pid; };
 const writeSlot = (name: string, pid: number): string => {
   writeFileSync(join(slotsDir, name), JSON.stringify({ pid, ts: Date.now() }), 'utf8');
   return join(slotsDir, name);
@@ -485,6 +494,65 @@ describe('session slots', () => {
     }
     expect(sessionLimit({ limits: { maxSessions: 8 } })).toBe(8);
   });
+
+  // A taker that is killed inside its first take. `point` names where the child kills itself: 'write' is the first
+  // write of the owner text (into the lock file itself where the lock is created empty first, into the private file
+  // where it is published whole), 'before-link' and 'after-link' the two sides of the atomic publication of the lock.
+  // A lock the dead taker leaves must never block the next taker for the lock lease.
+  const KILLED_TAKER = [
+    'const fs = require("node:fs");',
+    'const [lib, dir, point] = process.argv.slice(1);',
+    'const die = () => process.kill(process.pid, "SIGKILL");',
+    'if (point === "write") { const real = fs.writeSync; fs.writeSync = function (fd, data, ...rest) { if (String(data).includes("token")) die(); return real.call(fs, fd, data, ...rest); }; }',
+    'if (point === "before-link" || point === "after-link") { const real = fs.linkSync; fs.linkSync = function (...args) { if (point === "before-link") die(); const r = real.apply(fs, args); die(); return r; }; }',
+    'require(lib).tryAcquireSlot(dir, 1);',
+  ].join('\n');
+
+  it.each(['write', 'before-link', 'after-link'])('a taker killed at %s leaves no lock that blocks the next taker', (point) => {
+    const r = spawnSync(process.execPath, ['-e', KILLED_TAKER, SLOTS_LIB, slotsDir, point], { encoding: 'utf8', timeout: 30000 });
+    expect(r.signal, `the child killed itself at ${point}: ${r.stderr}`).toBe('SIGKILL');
+    // a lock of a dead owner is taken over by the first attempt that meets it, the slot by the next; an empty lock of the
+    // gap would hold every attempt for the lock lease (LOCK_MAX_AGE_MS, 60 s)
+    const taken = [1, 2, 3].map(() => tryAcquireSlot(slotsDir, 1)).find(Boolean);
+    expect(taken, 'a slot is taken within three attempts after the kill').toBeTruthy();
+  });
+
+  it('the lock path is only ever created whole, by a link: never by an exclusive create that leaves an empty file for a moment', () => {
+    const spy = [
+      'const fs = require("node:fs");',
+      'const calls = { lockCreates: 0, links: 0 };',
+      'const realOpen = fs.openSync; fs.openSync = function (path, flags, ...rest) { if (String(path).endsWith("/.lock") && flags === "wx") calls.lockCreates += 1; return realOpen.call(fs, path, flags, ...rest); };',
+      'const realLink = fs.linkSync; fs.linkSync = function (...args) { calls.links += 1; return realLink.apply(fs, args); };',
+      'require(process.argv[1]).tryAcquireSlot(process.argv[2], 1);',
+      'console.log(JSON.stringify(calls));',
+    ].join('\n');
+    const r = spawnSync(process.execPath, ['-e', spy, SLOTS_LIB, slotsDir], { encoding: 'utf8', timeout: 30000 });
+    expect(JSON.parse(r.stdout), r.stderr).toEqual({ lockCreates: 0, links: 1 });
+  });
+
+  it('a file system without hard links takes the lock by exclusive create and leaves no private file behind', () => {
+    const noLink = [
+      'const fs = require("node:fs");',
+      'fs.linkSync = () => { const e = new Error("EPERM: simulated file system without hard links"); e.code = "EPERM"; throw e; };',
+      'const file = require(process.argv[1]).tryAcquireSlot(process.argv[2], 1);',
+      'console.log(JSON.stringify({ taken: Boolean(file) }));',
+    ].join('\n');
+    const r = spawnSync(process.execPath, ['-e', noLink, SLOTS_LIB, slotsDir], { encoding: 'utf8', timeout: 30000 });
+    expect(JSON.parse(r.stdout), r.stderr).toEqual({ taken: true });
+    expect(readdirSync(slotsDir).filter((n) => n.startsWith('.lock')), 'no lock and no private file stands').toEqual([]);
+  });
+
+  it('a private lock file that a kill left behind is removed once it is older than the lock lease, a fresh one stays', () => {
+    const stale = join(slotsDir, '.lock-1-1-stale');
+    const fresh = join(slotsDir, '.lock-2-2-fresh');
+    writeFileSync(stale, '', 'utf8');
+    writeFileSync(fresh, '', 'utf8');
+    const old = new Date(Date.now() - 120_000);
+    utimesSync(stale, old, old);
+    expect(tryAcquireSlot(slotsDir, 1), 'the take works beside them').toBeTruthy();
+    expect(existsSync(stale), 'the stale private file is gone').toBe(false);
+    expect(existsSync(fresh), 'a fresh one may belong to a taker that is just publishing').toBe(true);
+  });
 });
 
 /** Poll until fn is true (the holder works in another process, so its effects are waited for, not assumed). */
@@ -555,7 +623,7 @@ describe('provider-slot-hold', () => {
     // a pass of the holder removes the dead slot and takes the freed capacity again
     await waitFor(() => {
       const files = slotFiles();
-      return files.length === 2 && files.every((n) => readJson(join(slotsDir, n)).pid !== victim.pid);
+      return files.length === 2 && files.every((n) => notOwnedBy(n, victim.pid));
     }, 10000, 'the holder takes the freed slot again');
     const refused = spawnSync(process.execPath, ['-e', STARTER, SLOTS_LIB], { encoding: 'utf8', env: envOf(), timeout: 30000 });
     expect(JSON.parse(refused.stdout).ok, 'a start finds no free slot after a session freed one').toBe(false);
@@ -682,7 +750,7 @@ describe('provider-task start and overlapping holders', () => {
     expect(markerFiles(), 'only the marker of the holder that is still running stands').toHaveLength(1);
     // The pause of A is still in force: the capacity the ended session frees stays out of reach for a start.
     process.kill(victim.pid as number, 'SIGKILL');
-    await waitFor(() => slotFiles().length === 2 && slotFiles().every((n) => readJson(join(slotsDir, n)).pid !== victim.pid), 10000, 'holder A takes the freed slot again');
+    await waitFor(() => slotFiles().length === 2 && slotFiles().every((n) => notOwnedBy(n, victim.pid)), 10000, 'holder A takes the freed slot again');
     const starter = tracked(spawn(process.execPath, ['-e', STARTER, SLOTS_LIB], {
       env: envOf({ OMC_PROVIDER_SLOT_WAIT_MS: '1500' }), stdio: ['ignore', 'pipe', 'pipe'],
     }));

@@ -109,6 +109,39 @@ function runJson<T>(code: string, args: string[] = []): T {
   return JSON.parse(r.stdout) as T;
 }
 
+// The guard counts a process that started in the cgroup of the victims under a victim, a guard or pid 1 while a kill ran as one
+// started by them, and the kill is then not confirmed. On a machine that runs other test files at the same time, their orphans
+// (re-parented to pid 1 in the same cgroup) start inside that window, so a kill of real children would be unconfirmed at random.
+// A snippet run with this view is a session of its own and reads /proc through the processes of that session only: every child of
+// the snippet stays in it, a zombie and a child re-parented to pid 1 included, and no process of another test is listed.
+const OWN_VIEW = [
+  'os.setsid()',
+  'SESSION_ID = os.getsid(0)',
+  'real_listdir = os.listdir',
+  'def own_view(path="."):',
+  '    names = real_listdir(path)',
+  '    if path != "/proc":',
+  '        return names',
+  '    mine = []',
+  '    for name in names:',
+  '        if not name.isdigit():',
+  '            mine.append(name)',
+  '            continue',
+  '        try:',
+  '            with open(f"/proc/{name}/stat", "rb") as f:',
+  '                text = f.read().decode("utf-8", "replace")',
+  '            if int(text[text.rindex(")") + 2:].split()[3]) == SESSION_ID:',
+  '                mine.append(name)',
+  '        except (OSError, ValueError, IndexError):',
+  '            pass  # gone meanwhile or not readable: no process of this run',
+  '    return mine',
+  'os.listdir = own_view',
+].join('\n');
+
+function runIsolated<T>(code: string, args: string[] = []): T {
+  return runJson<T>(OWN_VIEW + '\n' + code, args);
+}
+
 const readGolden = (name: string): string => readFileSync(join(GOLDEN, name), 'utf8');
 
 describe('python3', () => {
@@ -1215,7 +1248,7 @@ print(json.dumps([p.mem_kib == 3001000, small.mem_kib == 100 * page]))`)).toEqua
 });
 pyDescribe('killing real children of the test', () => {
   it('kills through pidfd and never through os.kill', () => {
-    expect(runJson<string>(`
+    expect(runIsolated<string>(`
 import signal as _signal
 from unittest import mock
 import subprocess, time as _time
@@ -1237,7 +1270,7 @@ print(json.dumps([sent == [_signal.SIGSTOP, _signal.SIGKILL], w.sent == 1 and w.
   });
 
   it('a forked child holds the inherited pages copy-on-write: its plain memory counts them again, the proportional one does not', () => {
-    expect(runJson<unknown>(`
+    expect(runIsolated<unknown>(`
 import subprocess, sys, time
 code = (
     "import os, time\\n"
@@ -1275,7 +1308,7 @@ print(json.dumps(out))`)).toEqual([true, true, true]);
   });
 
   it('no signal when the pid has another start time (a reused pid)', () => {
-    expect(runJson<string>(`
+    expect(runIsolated<string>(`
 import subprocess, time
 d = subprocess.Popen(["sleep", "60"])
 try:
@@ -1290,7 +1323,7 @@ print(json.dumps([w.sent == 0, w.confirmed is False, alive]))`)).toEqual([true, 
   });
 
   it('a pid that no longer exists sends nothing', () => {
-    expect(runJson<string>(`
+    expect(runIsolated<string>(`
 import subprocess
 d = subprocess.Popen(["sleep", "60"])
 try:
@@ -1304,7 +1337,7 @@ print(json.dumps(w.sent == 0))`)).toBe(true);
   });
 
   it('a tree of three children dies in full, one signal each', () => {
-    expect(runJson<string>(`
+    expect(runIsolated<string>(`
 import subprocess
 kids = [subprocess.Popen(["sleep", "60"]) for _ in range(3)]
 try:
@@ -1319,7 +1352,7 @@ print(json.dumps([w.sent == 3, w.confirmed, codes == [-9, -9, -9]]))`)).toEqual(
   });
 
   it('a pidfd that cannot be opened for lack of descriptors is an error, not a vanished victim', () => {
-    expect(runJson<unknown>(`
+    expect(runIsolated<unknown>(`
 import errno, subprocess
 from unittest import mock
 d = subprocess.Popen(["sleep", "60"])
@@ -1342,7 +1375,7 @@ print(json.dumps([w.sent, w.confirmed, w.errors, none.sent, none.errors]))`)).to
   });
 
   it('a signal that failed for every victim is logged as such, not as a vanished process', () => {
-    expect(runJson<unknown>(`
+    expect(runIsolated<unknown>(`
 env = Fake([proc("python", 17.0, start=YOUNG, pid=90, ppid=1)], meminfo(10.0))
 env.result = mg.KillResult(0, False, 1.0, (), 1)
 r = mg.step(cli(), env, mg.State(), 999999)
@@ -1350,7 +1383,7 @@ print(json.dumps([r, [l.split()[0] for l in env.lines]]))`)).toEqual(['no_kill',
   });
 
   it('a signal the kernel refuses is an error, not a vanished victim', () => {
-    expect(runJson<unknown>(`
+    expect(runIsolated<unknown>(`
 import errno, subprocess
 from unittest import mock
 d = subprocess.Popen(["sleep", "60"])
@@ -1364,7 +1397,7 @@ print(json.dumps([w.sent, w.confirmed, w.errors]))`)).toEqual([0, false, 1]);
   });
 
   it('a stop request ends the wait for a kill confirmation at once', () => {
-    expect(runJson<unknown>(`
+    expect(runIsolated<unknown>(`
 import subprocess, threading, time
 from unittest import mock
 d = subprocess.Popen(["sleep", "60"])
@@ -1384,7 +1417,7 @@ print(json.dumps([w.sent, w.confirmed, took < 5.0]))`)).toEqual([1, false, true]
   });
 
   it('an identity read that runs out of descriptors is an error, not a gone victim', () => {
-    expect(runJson<unknown>(`
+    expect(runIsolated<unknown>(`
 import subprocess, resource
 d = subprocess.Popen(["sleep", "60"])
 soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
@@ -1409,7 +1442,7 @@ print(json.dumps([w.sent, w.errors, w.confirmed, alive]))`)).toEqual([0, 1, fals
   });
 
   it('no signal to a process that changed its role after the scan: an exec, a move to another cgroup', () => {
-    expect(runJson<unknown>(`
+    expect(runIsolated<unknown>(`
 import subprocess, time
 from unittest import mock
 code = "import os, sys, time; time.sleep(0.6); os.execv(sys.executable, [sys.executable, '-c', 'import time; time.sleep(60)'])"
@@ -1434,7 +1467,7 @@ print(json.dumps([w.sent, w.errors, m.sent, m.errors, alive]))`)).toEqual([0, 0,
   });
 
   it('no signal to a child whose parent exited after the scan', () => {
-    expect(runJson<unknown>(`
+    expect(runIsolated<unknown>(`
 import subprocess, time
 code = "import subprocess, sys, time; c = subprocess.Popen(['sleep', '60']); print(c.pid, flush=True); time.sleep(0.6)"
 d = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE, text=True)
@@ -1453,7 +1486,7 @@ print(json.dumps([p.ppid == d.pid, w.sent, w.errors, alive]))`)).toEqual([true, 
   });
 
   it('an ancestor or spared root that changed during the wait leaves the kill unconfirmed', () => {
-    expect(runJson<unknown>(`
+    expect(runIsolated<unknown>(`
 import subprocess
 from unittest import mock
 kid = subprocess.Popen(["sleep", "60"])
@@ -1472,7 +1505,7 @@ print(json.dumps([w.sent, w.confirmed, w.changed, len(calls)]))`)).toEqual([1, f
   });
 
   it('an ancestor or spared root that changes while the role of a victim is read before the signal sends it none', () => {
-    expect(runJson<unknown>(`
+    expect(runIsolated<unknown>(`
 import subprocess
 from unittest import mock
 kid = subprocess.Popen(["sleep", "60"])
@@ -1492,7 +1525,7 @@ print(json.dumps([w.sent, w.confirmed, w.changed, alive]))`)).toEqual([0, false,
   });
 
   it('an ancestor or spared root that changes while a victim is read last before the signal sends it none', () => {
-    expect(runJson<unknown>(`
+    expect(runIsolated<unknown>(`
 import subprocess
 from unittest import mock
 kid = subprocess.Popen(["sleep", "60"])
@@ -1515,7 +1548,7 @@ print(json.dumps([w.sent, w.confirmed, w.changed, alive]))`)).toEqual([0, false,
   });
 
   it('a victim run again while the guards are read after its last read gets none', () => {
-    expect(runJson<unknown>(`
+    expect(runIsolated<unknown>(`
 import signal, subprocess, time
 from unittest import mock
 kid = subprocess.Popen(["sleep", "60"])
@@ -1540,7 +1573,7 @@ print(json.dumps([w.sent, w.confirmed, w.resumed, alive]))`)).toEqual([0, false,
   });
 
   it('a victim run again while the guards are read right before its signal gets none', () => {
-    expect(runJson<unknown>(`
+    expect(runIsolated<unknown>(`
 import signal, subprocess, time
 from unittest import mock
 kid = subprocess.Popen(["sleep", "60"])
@@ -1565,7 +1598,7 @@ print(json.dumps([w.sent, w.confirmed, w.resumed, alive]))`)).toEqual([0, false,
   });
 
   it('a wait after the signals that fails leaves the kill sent and unconfirmed', () => {
-    expect(runJson<unknown>(`
+    expect(runIsolated<unknown>(`
 import errno, subprocess
 from unittest import mock
 out = []
@@ -1593,7 +1626,7 @@ print(json.dumps(out))`)).toEqual([[1, false], [1, false]]);
   });
 
   it('a stop poll that fails after the first signal ends the signalling and leaves the kill sent and unconfirmed', () => {
-    expect(runJson<unknown>(`
+    expect(runIsolated<unknown>(`
 import errno, signal, subprocess
 from unittest import mock
 a = subprocess.Popen(["sleep", "60"])
@@ -1620,6 +1653,7 @@ r, wfd = os.pipe()
 try:
     with mock.patch.object(mg.signal, "pidfd_send_signal", side_effect=note), mock.patch.object(mg.select, "poll", side_effect=Poll):
         w = mg.kill_procs([live(a.pid), live(b.pid)], 2.0, r, ready=lambda: True)
+    a.wait(timeout=5)  # the signalled one: the failing poll cut the guard's own wait short, so its end is awaited here
     out = [w.sent, w.confirmed, len(w.victims), [a.poll() is None, b.poll() is None].count(True)]
 finally:
     for x in (a, b):
@@ -1628,7 +1662,7 @@ print(json.dumps(out))`)).toEqual([1, false, 1, 1]);
   });
 
   it('a stop request that ends the wait after the signals leaves the kill unconfirmed without a walk of /proc', () => {
-    expect(runJson<unknown>(`
+    expect(runIsolated<unknown>(`
 import signal, subprocess
 from unittest import mock
 a = subprocess.Popen(["sleep", "60"])
@@ -1649,7 +1683,7 @@ print(json.dumps([w.sent, w.confirmed, walks]))`)).toEqual([1, false, []]);
   });
 
   it('a victim run again while its role is read before the signal gets none', () => {
-    expect(runJson<unknown>(`
+    expect(runIsolated<unknown>(`
 import signal, subprocess, time
 from unittest import mock
 kid = subprocess.Popen(["sleep", "60"])
@@ -1674,7 +1708,7 @@ print(json.dumps([w.sent, w.confirmed, w.resumed, len(reads), alive]))`)).toEqua
   });
 
   it('a stop request while the checks of a victim run sends it no signal', () => {
-    expect(runJson<unknown>(`
+    expect(runIsolated<unknown>(`
 import subprocess
 from unittest import mock
 kid = subprocess.Popen(["sleep", "60"])
@@ -1692,7 +1726,7 @@ print(json.dumps([w.sent, w.confirmed, alive]))`)).toEqual([0, false, true]);
   });
 
   it('a stop request while the stopped victims settle ends the kill at once, with no signal', () => {
-    expect(runJson<unknown>(`
+    expect(runIsolated<unknown>(`
 import subprocess, time
 from unittest import mock
 kids = [subprocess.Popen(["sleep", "60"]) for _ in range(3)]
@@ -1716,7 +1750,7 @@ print(json.dumps([w.sent, took < mg.STOP_WAIT_S / 2, alive]))`)).toEqual([0, tru
   });
 
   it('a stop request that arrives while the victims are signalled leaves the rest unsignalled', () => {
-    expect(runJson<unknown>(`
+    expect(runIsolated<unknown>(`
 import subprocess, time
 from unittest import mock
 kids = [subprocess.Popen(["sleep", "60"]) for _ in range(3)]
@@ -1743,7 +1777,7 @@ print(json.dumps([w.sent, w.confirmed, alive]))`)).toEqual([1, false, [false, tr
   });
 
   it('a parent signalled before its child leaves the child the one chosen, so the whole tree gets the signal', () => {
-    expect(runJson<unknown>(`
+    expect(runIsolated<unknown>(`
 import subprocess, time
 code = "import subprocess, sys, time; c = subprocess.Popen(['sleep', '60']); print(c.pid, flush=True); time.sleep(60)"
 d = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE, text=True)
@@ -1768,7 +1802,7 @@ print(json.dumps([w.sent, w.confirmed, gone]))`)).toEqual([2, true, true]);
   });
 
   it('no signal at all when an ancestor the tree was chosen under changed its role or exited', () => {
-    expect(runJson<unknown>(`
+    expect(runIsolated<unknown>(`
 import subprocess, time
 code = "import os, sys, time; time.sleep(0.6); os.execv(sys.executable, [sys.executable, '-c', 'import time; time.sleep(60)'])"
 a = subprocess.Popen([sys.executable, "-c", code])
@@ -1793,7 +1827,7 @@ print(json.dumps([w.sent, w.changed, v.sent, v.changed, kept.sent, kept.changed]
   });
 
   it('a step hands the ancestors of the tree to the kill, and an ancestor that cannot be read stops it', () => {
-    expect(runJson<unknown>(`
+    expect(runIsolated<unknown>(`
 import errno, subprocess
 from unittest import mock
 shell = proc("bash", 0.01, pid=70, ppid=1, start=OLD)
@@ -1817,7 +1851,7 @@ print(json.dumps([env.killed, env.guards, w.sent, w.changed, alive]))`)).toEqual
   });
 
   it('a victim that exec\'d while later ones were pinned gets no signal, nor do the others: the kill is withdrawn', () => {
-    expect(runJson<unknown>(`
+    expect(runIsolated<unknown>(`
 import subprocess, time
 from unittest import mock
 code = "import os, sys, time; time.sleep(0.4); os.execv('/bin/sleep', ['sleep', '60'])"
@@ -1848,7 +1882,7 @@ print(json.dumps(out))`)).toEqual([0, true, true, true, 'S']);
   });
 
   it('an ancestor that exits while the victims are signalled stops the rest of them', () => {
-    expect(runJson<unknown>(`
+    expect(runIsolated<unknown>(`
 import subprocess
 from unittest import mock
 g = subprocess.Popen(["sleep", "60"])
@@ -1877,7 +1911,7 @@ print(json.dumps(out + [r, env.lines[-1].split()[0], env.lines[-1].endswith("rol
   });
 
   it('an ancestor whose relative entry moved with a chdir since the scan stops the kill', () => {
-    expect(runJson<unknown>(`
+    expect(runIsolated<unknown>(`
 import subprocess, tempfile
 with tempfile.TemporaryDirectory() as d:
     pkg = os.path.join(d, "node_modules", "@anthropic-ai", "claude-code")
@@ -1904,7 +1938,7 @@ print(json.dumps(out))`)).toEqual([1, false, 0, true, true]);
   });
 
   it('a kill throttle counts from the first signal, after the checks before it', () => {
-    expect(runJson<unknown>(`
+    expect(runIsolated<unknown>(`
 env = Fake([proc("python", 17.0, start=YOUNG, pid=90, ppid=1)], meminfo(10.0))
 env.result = mg.KillResult(1, True, 9000.0, (env.procs[0],), 0, False, 7000.0)
 st = mg.State()
@@ -1913,7 +1947,7 @@ print(json.dumps([r, st.last_kill - env.t, [k - env.t for k in st.kills]]))`)).t
   });
 
   it('the lead of a kill ends at its first signal, not at a later one', () => {
-    expect(runJson<unknown>(`
+    expect(runIsolated<unknown>(`
 import subprocess, time
 from unittest import mock
 a = subprocess.Popen(["sleep", "60"])
@@ -1937,7 +1971,7 @@ print(json.dumps(out))`)).toEqual([2, true, true]);
   });
 
   it('a pressure that recovered while the victims were pinned sends no signal', () => {
-    expect(runJson<unknown>(`
+    expect(runIsolated<unknown>(`
 class Slow(Fake):
     def kill(self, victims, wait_s, guards=(), ready=None):
         self.mem = meminfo(80.0)  # another workload ended during the pinning
@@ -1957,7 +1991,7 @@ print(json.dumps([r, [l.split()[0] for l in env.lines], st.history.data, w.sent,
   });
 
   it('a growth whose low sample left the window while the look after the pinning described the tree sends no signal', () => {
-    expect(runJson<unknown>(`
+    expect(runIsolated<unknown>(`
 state = {"m": 0.8, "slow": 0.0, "in_kill": False}
 class P(Fake):
     def collect(self, cfg, fresh=False): return [proc("python", state["m"], start=OLD, pid=86, ppid=1)], 0
@@ -1986,7 +2020,7 @@ print(json.dumps(out))`)).toEqual([['killed', 1, 'KILLED-CONFIRMED'], ['recovere
   });
 
   it('a growth whose low sample left the window while the victims were pinned sends no signal', () => {
-    expect(runJson<unknown>(`
+    expect(runIsolated<unknown>(`
 state = {"m": 0.8, "slow": 0.0}
 class P(Fake):
     def collect(self, cfg, fresh=False): return [proc("python", state["m"], start=OLD, pid=86, ppid=1)], 0
@@ -2008,7 +2042,7 @@ print(json.dumps(out))`)).toEqual([['killed', 1, 'KILLED-CONFIRMED'], ['recovere
   });
 
   it('a tree that shrank while the victims were pinned sends no signal', () => {
-    expect(runJson<unknown>(`
+    expect(runIsolated<unknown>(`
 state = {"m": 17.0}
 class P(Fake):
     def collect(self, cfg, fresh=False): return [proc("python", state["m"], start=YOUNG, pid=87, ppid=1)], 0
@@ -2021,7 +2055,7 @@ print(json.dumps([r, env.lines[-1].split()[0]]))`)).toEqual(['recovered', 'RECHE
   });
 
   it('a tree that forked a member while the victims were pinned sends no signal', () => {
-    expect(runJson<unknown>(`
+    expect(runIsolated<unknown>(`
 root = proc("python", 17.0, start=YOUNG, pid=88, ppid=1)
 class P(Fake):
     def kill(self, victims, wait_s, guards=(), ready=None):
@@ -2033,7 +2067,7 @@ print(json.dumps([r, env.lines[-1].split()[0]]))`)).toEqual(['recovered', 'RECHE
   });
 
   it('a stop during the last pin sends no signal and takes no third look', () => {
-    expect(runJson<unknown>(`
+    expect(runIsolated<unknown>(`
 import subprocess
 from unittest import mock
 a = subprocess.Popen(["sleep", "60"])
@@ -2054,7 +2088,7 @@ print(json.dumps([w.sent, looks, alive]))`)).toEqual([0, [], true]);
   });
 
   it('a directory given with --cwd is a base of the entry, so a Bun main that changed its directory keeps its launcher marker', () => {
-    expect(runJson<unknown>(`
+    expect(runIsolated<unknown>(`
 pkg = "/opt/node_modules/@anthropic-ai/claude-code"
 c = cli()
 out = []
@@ -2066,7 +2100,7 @@ print(json.dumps(out))`)).toEqual([true, true, true]);
   });
 
   it('a path attached to an interpreter option (--require=FILE) is read, so a main that preloads the SDK keeps its protection', () => {
-    expect(runJson<unknown>(`
+    expect(runIsolated<unknown>(`
 sdk = "/opt/n/node_modules/@anthropic-ai/claude-agent-sdk/register.js"
 c = cli()
 out = []
@@ -2079,7 +2113,7 @@ print(json.dumps(out))`)).toEqual([true, true, true, true, false]);
   });
 
   it('the executable decides Node or Bun over a custom argv[0], and a file: URL entry may start with a dash', () => {
-    expect(runJson<unknown>(`
+    expect(runIsolated<unknown>(`
 cli_js = "/opt/n/node_modules/@anthropic-ai/claude-code/cli.js"
 out = [mg.script_arg(["bun", "-prof", cli_js], "/", "/usr/bin/node", "node"),
        mg.script_arg(["node", "-e", cli_js], "/", "/usr/bin/bun", "bun"),
@@ -2089,13 +2123,13 @@ print(json.dumps(out))`)).toEqual(['/opt/n/node_modules/@anthropic-ai/claude-cod
   });
 
   it('a path byte that is no UTF-8 is escaped in a log field', () => {
-    expect(runJson<unknown>(`
+    expect(runIsolated<unknown>(`
 q = mg._q(os.fsdecode(b"/home/ops/a\\x9bb"))
 print(json.dumps([q, q.encode("utf-8").decode("ascii")]))`)).toEqual(['"/home/ops/a\\udc9bb"', '"/home/ops/a\\udc9bb"']);
   });
 
   it('the victims are stopped while the look before the kill reads them, so a fork during the signalling escapes none', () => {
-    expect(runJson<unknown>(`
+    expect(runIsolated<unknown>(`
 import subprocess, time
 from unittest import mock
 code = "import subprocess, time\\nwhile True:\\n    c = subprocess.Popen(['sleep', '60'], stdout=subprocess.DEVNULL)\\n    print(c.pid, flush=True)\\n    time.sleep(0.05)\\n"
@@ -2141,7 +2175,7 @@ finally:
 print(json.dumps(out))`)).toEqual([2, true, ['T', 'T'], []]);
   });
   it('a child that already existed while the victims were held stopped is not one started since, so the kill is not unconfirmed', () => {
-    expect(runJson<unknown>(`
+    expect(runIsolated<unknown>(`
 import subprocess, time
 from unittest import mock
 code = ("import subprocess, time\\n"
@@ -2157,7 +2191,7 @@ try:
     child = int(a.stdout.readline())
     victims = [live(b.pid), live(a.pid)]
     now = mg._boot_ticks()
-    # the child was forked in front of kill_procs: the window the check counts from is pushed 10 s back, so
+    # the child was forked in front of kill_procs: the window the check counts from is pushed 1 s (100 ticks) back, so
     # the child's start tick stays inside it whatever the time the reads in between took
     with mock.patch.object(mg.signal, "pidfd_send_signal", side_effect=swallow), \\
          mock.patch.object(mg, "_boot_ticks", return_value=now - 100):
@@ -2175,8 +2209,31 @@ finally:
 print(json.dumps(out))`)).toEqual([2, false]);
   });
 
+  it('a process of another test that starts in the cgroup of the victims during the kill is none of theirs, so the kill is still confirmed', () => {
+    expect(runIsolated<unknown>(`
+import subprocess
+from unittest import mock
+d = subprocess.Popen(["sleep", "60"])
+strangers = []
+real = mg.signal.pidfd_send_signal
+def send(fd, sig, *x):
+    real(fd, sig, *x)
+    if sig == mg.signal.SIGKILL:
+        # a child of the guard, in the cgroup of the victim, in another session: what another test file leaves behind
+        strangers.append(subprocess.Popen(["sleep", "60"], start_new_session=True))
+try:
+    with mock.patch.object(mg.signal, "pidfd_send_signal", side_effect=send):
+        w = mg.kill_procs([live(d.pid)], 2.0, guards=(live(os.getpid()),), ready=lambda: True)
+    listed = {int(e) for e in os.listdir("/proc") if e.isdigit()}
+    out = [w.sent, w.confirmed, w.resumed, len(strangers), strangers[0].pid in listed, os.path.exists(f"/proc/{strangers[0].pid}")]
+finally:
+    for x in [d] + strangers:
+        x.kill(); x.wait()
+print(json.dumps(out))`)).toEqual([1, true, false, 1, false, true]);
+  });
+
   it('a victim run again (SIGCONT) while the look before the kill reads it withdraws the kill, so its fork escapes no confirmation', () => {
-    expect(runJson<unknown>(`
+    expect(runIsolated<unknown>(`
 import signal, subprocess, time
 code = ("import signal, subprocess, time\\n"
         "def cont(*_):\\n    print(subprocess.Popen(['sleep', '60'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).pid, flush=True)\\n"
@@ -2203,7 +2260,7 @@ print(json.dumps(out))`)).toEqual([0, false, true, true, true]);
   });
 
   it('a victim run again that changes its directory and stops itself again is told by its context switches: no signal', () => {
-    expect(runJson<unknown>(`
+    expect(runIsolated<unknown>(`
 import signal, subprocess, time
 from unittest import mock
 code = ("import os, signal, time\\n"
@@ -2240,7 +2297,7 @@ print(json.dumps(out))`)).toEqual([0, true, true, true, 1, false, true, true]);
   });
 
   it('a victim gone before its signal ends no signalling, and a switch still counted as the stop settles is no run', () => {
-    expect(runJson<unknown>(`
+    expect(runIsolated<unknown>(`
 import signal, subprocess
 from unittest import mock
 a, b, c = (subprocess.Popen(["sleep", "60"]) for _ in range(3))
@@ -2270,7 +2327,7 @@ print(json.dumps(out))`)).toEqual([2, true, false, true, 1, true, false]);
   });
 
   it('a victim still running that was not pinned withdraws the kill, one gone meanwhile does not; a role changed at the signal is unconfirmed', () => {
-    expect(runJson<unknown>(`
+    expect(runIsolated<unknown>(`
 import signal, subprocess, time
 from unittest import mock
 a, b, c, d, e = (subprocess.Popen(["sleep", "60"]) for _ in range(5))
@@ -2300,7 +2357,7 @@ print(json.dumps(out))`)).toEqual([0, true, true, 'S', true, 1, true, 1, false, 
   });
 
   it('a victim not pinned is no reason to withdraw once it is a zombie or its pid is another process now', () => {
-    expect(runJson<unknown>(`
+    expect(runIsolated<unknown>(`
 import subprocess, time
 from unittest import mock
 a, z, r = (subprocess.Popen(["sleep", "60"]) for _ in range(3))
@@ -2325,7 +2382,7 @@ print(json.dumps(out))`)).toEqual([[1, false], [1, false]]);
   });
 
   it('a failure to look for processes started during the kill leaves it sent but unconfirmed, and the step records it', () => {
-    expect(runJson<unknown>(`
+    expect(runIsolated<unknown>(`
 import errno, subprocess
 from unittest import mock
 a = subprocess.Popen(["sleep", "60"])
@@ -2346,7 +2403,7 @@ r = mg.step(cli(), env, st, 999999)
 print(json.dumps(out + [r, len(st.kills), "resumed=1" in env.lines[-1]]))`)).toEqual([1, false, true, 'killed', 1, true]);
   });
   it('an unreadable process during the look for ones started during the kill leaves it unconfirmed', () => {
-    expect(runJson<unknown>(`
+    expect(runIsolated<unknown>(`
 import errno, subprocess
 from unittest import mock
 kid = subprocess.Popen(["sleep", "60"])
@@ -2371,7 +2428,7 @@ print(json.dumps(out))`)).toEqual([1, false, true]);
   });
 
   it('a process that took the pid of a victim after the first stop counts as started from the victims', () => {
-    expect(runJson<unknown>(`
+    expect(runIsolated<unknown>(`
 import subprocess
 x = subprocess.Popen(["sleep", "60"])
 try:
@@ -2385,7 +2442,7 @@ print(json.dumps([reused, itself]))`)).toEqual([true, false]);
   });
 
   it('a child started by the parent of a victim in its own cgroup counts as started from the victims', () => {
-    expect(runJson<unknown>(`
+    expect(runIsolated<unknown>(`
 import subprocess
 x = subprocess.Popen(["sleep", "60"])
 try:
@@ -2401,7 +2458,7 @@ print(json.dumps(out))`)).toEqual([true, false]);
   });
 
   it('a victim run again after an earlier one was killed gets no signal, and the kill stays unconfirmed', () => {
-    expect(runJson<unknown>(`
+    expect(runIsolated<unknown>(`
 import signal, subprocess, time
 from unittest import mock
 a = subprocess.Popen(["sleep", "60"])
@@ -2424,7 +2481,7 @@ print(json.dumps(out))`)).toEqual([1, false, true, [true], true]);
   });
 
   it('a child forked between the last read of a stopped victim and its kill leaves the kill unconfirmed', () => {
-    expect(runJson<unknown>(`
+    expect(runIsolated<unknown>(`
 import ctypes, signal, subprocess, time
 from unittest import mock
 ctypes.CDLL(None).prctl(36, 1, 0, 0, 0)  # PR_SET_CHILD_SUBREAPER: the orphan of the killed victim comes back here
@@ -2467,7 +2524,7 @@ print(json.dumps(out))`)).toEqual([1, false, true, 1, true, false]);
   });
 
   it('a victim that does not stop withdraws the kill; a withdrawn kill continues the victims, but not one stopped before', () => {
-    expect(runJson<unknown>(`
+    expect(runIsolated<unknown>(`
 import signal, subprocess, time
 from unittest import mock
 a = subprocess.Popen(["sleep", "60"])
@@ -2492,7 +2549,7 @@ r = mg.step(cli(), env, mg.State(), 999999)
 print(json.dumps(out + [r, env.lines[-1].split()[0], "did not stop" in env.lines[-1]]))`)).toEqual([0, true, true, 0, true, 'S', 'T', 'recovered', 'RECHECK-NO-KILL', true]);
   });
   it('a pre-stopped victim that ran between the pre-signal stop-state read and our SIGSTOP is continued by a withdrawn kill', () => {
-    expect(runJson<unknown>(`
+    expect(runIsolated<unknown>(`
 import signal, subprocess, time
 from unittest import mock
 c = subprocess.Popen(["sleep", "60"])
@@ -2526,7 +2583,7 @@ print(json.dumps(out))`)).toEqual([0, true, true]);
   });
 
   it('a victim whose entry resolves elsewhere in the look after the pinning sends no signal', () => {
-    expect(runJson<unknown>(`
+    expect(runIsolated<unknown>(`
 root = proc("python", 17.0, start=YOUNG, pid=88, ppid=1, script="/home/ops/work/job.py")
 class P(Fake):
     def kill(self, victims, wait_s, guards=(), ready=None):
@@ -2538,7 +2595,7 @@ print(json.dumps([r, env.lines[-1].split()[0]]))`)).toEqual(['recovered', 'RECHE
   });
 
   it('the kill line records the look that approved the signal, not the one before the pinning', () => {
-    expect(runJson<unknown>(`
+    expect(runIsolated<unknown>(`
 state = {"m": 3.0}
 class P(Fake):
     def collect(self, cfg, fresh=False): return [proc("python", state["m"], start=YOUNG, pid=87, ppid=1)], 0
@@ -2553,7 +2610,7 @@ print(json.dumps([r, env.lines[-1].split()[0], f["mem_mib"], f["avail_percent"]]
   });
 
   it('a victim whose role changed before it was stopped withdraws the kill, so its sibling is not killed under a confirmation', () => {
-    expect(runJson<unknown>(`
+    expect(runIsolated<unknown>(`
 root = proc("python", 17.0, start=YOUNG, pid=88, ppid=1)
 child = proc("python", 4.0, start=YOUNG, pid=89, ppid=88)
 class P(Fake):
@@ -2566,7 +2623,7 @@ print(json.dumps([r, env.lines[-1].split()[0]]))`)).toEqual(['recovered', 'RECHE
   });
 
   it('the kill line describes the largest member of the look that approved the signal', () => {
-    expect(runJson<unknown>(`
+    expect(runIsolated<unknown>(`
 state = {"big": 82}
 class P(Fake):
     def collect(self, cfg, fresh=False):
@@ -2582,7 +2639,7 @@ print(json.dumps([r, line.split()[0], "now_x83.py" in line, "was_x82.py" in line
   });
 
   it('a stop while the victims are pinned ends the kill with no signal', () => {
-    expect(runJson<unknown>(`
+    expect(runIsolated<unknown>(`
 import subprocess
 from unittest import mock
 a = subprocess.Popen(["sleep", "60"])
@@ -2614,7 +2671,7 @@ print(json.dumps([w.sent, len(pinned), alive, res, env.lines[-1].split()[0]]))`)
   });
 
   it('a root shell spared is read like an ancestor during the kill, a root among the victims is not', () => {
-    expect(runJson<unknown>(`
+    expect(runIsolated<unknown>(`
 seen = []
 class P(Fake):
     def kill(self, victims, wait_s, guards=(), ready=None):
@@ -2628,7 +2685,7 @@ print(json.dumps(seen))`)).toEqual([[[96], [95]], [[96, 95], []]]);
   });
 
   it('a kill that spared a root shell is not confirmed: its trap may start a replacement any time after', () => {
-    expect(runJson<unknown>(`
+    expect(runIsolated<unknown>(`
 out = []
 for root in (proc("bash", 0.01, start=YOUNG, pid=95, ppid=1), proc("bash", 0.01, start=YOUNG, pid=95, ppid=1)._replace(runs_script=True)):
     env = Fake([root, proc("python", 17.0, start=YOUNG, pid=96, ppid=95)], meminfo(10.0))
@@ -2639,7 +2696,7 @@ print(json.dumps(out))`)).toEqual([['KILLED-NOT-CONFIRMED', true, true], ['KILLE
   });
 
   it('a kill under ancestors that end at a process the scan did not read is not confirmed: an orphan may go to it', () => {
-    expect(runJson<unknown>(`
+    expect(runIsolated<unknown>(`
 out = []
 for ppid in (1, 77):  # 77: a subreaper whose read failed, so the scan has no entry for it
     env = Fake([proc("bash", 0.01, start=YOUNG, pid=95, ppid=ppid, cgroup=SESSION)._replace(runs_script=True), proc("python", 17.0, start=YOUNG, pid=96, ppid=95)], meminfo(10.0))
@@ -2649,7 +2706,7 @@ for ppid in (1, 77):  # 77: a subreaper whose read failed, so the scan has no en
 print(json.dumps(out))`)).toEqual([['KILLED-CONFIRMED', false, false], ['KILLED-NOT-CONFIRMED', true, true]]);
   });
   it('a scan that hid a process from a look that decided or approved the kill leaves it unconfirmed', () => {
-    expect(runJson<unknown>(`
+    expect(runIsolated<unknown>(`
 root = proc("python", 17.0, start=YOUNG, pid=90, ppid=1)
 class H(Fake):
     def __init__(self, procs, mem, marks):
@@ -2671,14 +2728,14 @@ print(json.dumps(out))`)).toEqual([
   });
 
   it('a pressure still high after the pinning lets the kill go on', () => {
-    expect(runJson<unknown>(`
+    expect(runIsolated<unknown>(`
 env = Fake([proc("python", 17.0, start=YOUNG, pid=90, ppid=1)], meminfo(10.0))
 r = mg.step(cli(), env, mg.State(), 999999)
 print(json.dumps([r, env.lines[-1].split()[0]]))`)).toEqual(['killed', 'KILLED-CONFIRMED']);
   });
 
   it('a victim whose parent exited by itself after the pinning gets no signal, one whose parent the batch signalled does', () => {
-    expect(runJson<unknown>(`
+    expect(runIsolated<unknown>(`
 import subprocess, time
 from unittest import mock
 code = "import subprocess, sys, time; c = subprocess.Popen(['sleep', '60']); print(c.pid, flush=True); sys.stdin.readline()"
@@ -2708,7 +2765,7 @@ print(json.dumps([w.sent, alive]))`)).toEqual([0, true]);
   });
 
   it('the confirmation wait starts after the last signal', () => {
-    expect(runJson<unknown>(`
+    expect(runIsolated<unknown>(`
 import subprocess, time
 from unittest import mock
 k = subprocess.Popen(["sleep", "60"])
@@ -2728,7 +2785,7 @@ print(json.dumps([w.sent, w.confirmed]))`)).toEqual([1, true]);
   });
 
   it('Bun takes the rest of a -c word as its configuration file, so eval letters in it are no eval', () => {
-    expect(runJson<unknown>(`
+    expect(runIsolated<unknown>(`
 out = [mg.script_arg(["bun", "-cep", "/opt/x/cli.js"], "/", "/usr/bin/bun", "bun"),
        mg.script_arg(["bun", "-csettings", "/opt/x/cli.js"], "/", "/usr/bin/bun", "bun"),
        mg.script_arg(["bun", "-e", "/opt/x/cli.js"], "/", "/usr/bin/bun", "bun")]
@@ -2736,7 +2793,7 @@ print(json.dumps(out))`)).toEqual(['/opt/x/cli.js', '/opt/x/cli.js', '']);
   });
 
   it('a relative file: URL entry is resolved against the launch directory as well', () => {
-    expect(runJson<unknown>(`
+    expect(runIsolated<unknown>(`
 import subprocess, tempfile
 cfg = cli()
 with tempfile.TemporaryDirectory() as d:
@@ -2758,7 +2815,7 @@ print(json.dumps(out))`)).toEqual([true, true, '']);
   });
 
   it('a step whose ancestor changed before the signal logs that and kills nothing', () => {
-    expect(runJson<unknown>(`
+    expect(runIsolated<unknown>(`
 env = Fake([proc("python", 17.0, start=YOUNG, pid=90, ppid=1)], meminfo(10.0))
 env.result = mg.KillResult(0, False, 1.0, (), 0, True)
 r = mg.step(cli(), env, mg.State(), 999999)
@@ -2766,7 +2823,7 @@ print(json.dumps([r, [l.split()[0] for l in env.lines]]))`)).toEqual(['no_kill',
   });
 
   it('a zero wait confirms nothing though the signal went out', () => {
-    expect(runJson<string>(`
+    expect(runIsolated<string>(`
 import subprocess
 d = subprocess.Popen(["sleep", "60"])
 try:

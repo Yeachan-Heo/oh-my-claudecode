@@ -82,7 +82,7 @@ function session(steps, extra = () => '', asks = () => undefined) {
   for (let i = 1; i <= steps; i++) {
     const owner = asks(i);
     if (owner) m.push({ role: 'user', text: owner, toolUses: [] }, { role: 'assistant', text: `Answer to the message ${i}.`, toolUses: [] });
-    m.push({ role: 'assistant', text: `Step ${i} note ${fill(`detail${i}`, 900)}${extra(i)}`, toolUses: [{ tool_use_id: `t${i}`, tool: 'Bash', input: { command: `cat notes-${i}.txt` } }] });
+    m.push({ role: 'assistant', text: `Step ${i} note ${fill(`detail${i}`, 900)}${extra(i)}`, toolUses: [{ tool_use_id: `t${i}`, tool: 'Read', input: { file_path: `/work/notes-${i}.txt` } }] });
     m.push({ role: 'user', text: '', toolUses: [], toolResults: [{ tool_use_id: `t${i}`, text: `RESULT-${i} ${'x'.repeat(RESULT_CHARS)}`, isError: false }] });
   }
   m.push({ role: 'user', text: 'Good, now sum up the results.', toolUses: [] }, { role: 'assistant', text: 'Summary: done.', toolUses: [] });

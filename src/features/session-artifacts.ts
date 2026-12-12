@@ -1,0 +1,120 @@
+import { existsSync, lstatSync, readdirSync, statSync } from 'fs';
+import { homedir } from 'os';
+import { basename, dirname, isAbsolute, join } from 'path';
+import {
+  findWorkspaceRoot, getOmcRoot, isSensitiveStateLocation, OmcPaths, probeGitTopLevel, validateSessionId,
+} from '../lib/worktree-paths.js';
+
+export interface SessionTarget {
+  filePath: string;
+  sourceType: 'project-transcript' | 'legacy-transcript' | 'omc-session-summary' | 'omc-session-replay';
+  fileSessionId?: string;
+  artifactProject?: string;
+}
+
+export function listJsonFiles(rootDir: string): string[] {
+  if (!existsSync(rootDir)) return [];
+  const files: string[] = [];
+  const stack = [rootDir];
+  while (stack.length > 0) {
+    const current = stack.pop()!;
+    let entries;
+    try {
+      entries = readdirSync(current, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      const fullPath = join(current, entry.name);
+      if (entry.isDirectory()) {
+        stack.push(fullPath);
+      } else if (entry.isFile() && (entry.name.endsWith('.jsonl') || entry.name.endsWith('.json'))) {
+        files.push(fullPath);
+      }
+    }
+  }
+  return files;
+}
+
+function fileSessionId(name: string, replay: boolean): string | undefined {
+  const id = (replay ? /^agent-replay-(.+)\.jsonl$/ : /^(.+)\.json$/).exec(name)?.[1];
+  if (!id) return undefined;
+  try {
+    validateSessionId(id);
+    return id;
+  } catch {
+    return undefined;
+  }
+}
+
+function isProjectStateRoot(projectRoot: string, root: string): boolean {
+  // getOmcRoot ignores sensitive workspace anchors only for local storage.
+  const workspace = findWorkspaceRoot(projectRoot);
+  if (workspace && (process.env.OMC_STATE_DIR || !isSensitiveStateLocation(workspace))) return false;
+  if (probeGitTopLevel(projectRoot).status !== 'ok') return false;
+
+  try {
+    const state = lstatSync(root, { bigint: true, throwIfNoEntry: false });
+    if (!state?.isDirectory()) return false;
+    if (process.env.OMC_STATE_DIR) return true;
+
+    // Non-Git sessions share ~/.omc even when HOME is a Git repository.
+    // Compare directory identities so aliases of the same location also match.
+    const shared = statSync(join(homedir(), OmcPaths.ROOT), { bigint: true, throwIfNoEntry: false });
+    return !shared || state.dev !== shared.dev || state.ino !== shared.ino;
+  } catch {
+    return false; // Inaccessible paths cannot establish ownership.
+  }
+}
+
+export function listSessionArtifacts(projectRoot: string): SessionTarget[] {
+  const root = getOmcRoot(projectRoot);
+  const targets: SessionTarget[] = [];
+  const projectScoped = isProjectStateRoot(projectRoot, root);
+  for (const sourceType of ['omc-session-summary', 'omc-session-replay'] as const) {
+    const replay = sourceType === 'omc-session-replay';
+    const dir = join(root, replay ? 'state' : 'sessions');
+    const files = listJsonFiles(dir);
+    if (!files.length) continue;
+    // A symlink to another project's state cannot establish ownership.
+    const direct = projectScoped && lstatSync(dir, { throwIfNoEntry: false })?.isDirectory();
+    const artifactProject = direct ? projectRoot : undefined;
+    for (const filePath of files) {
+      if (replay && !(filePath.includes('agent-replay-') && filePath.endsWith('.jsonl'))) continue;
+      // Keep legacy targets, but only the writers' direct files carry identity.
+      const id = dirname(filePath) === dir ? fileSessionId(basename(filePath), replay) : undefined;
+      targets.push({ filePath, sourceType, fileSessionId: id, artifactProject });
+    }
+  }
+  return targets;
+}
+
+export function sessionIdentity(target: SessionTarget, entry: Record<string, unknown>) {
+  if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return null;
+  const message = entry.message as Record<string, unknown> | undefined;
+  let sessionId: string | undefined;
+  if (typeof entry.sessionId === 'string') sessionId = entry.sessionId;
+  else if (typeof entry.session_id === 'string') sessionId = entry.session_id;
+  else if (typeof message?.sessionId === 'string') sessionId = message.sessionId;
+
+  const projectPath = typeof entry.cwd === 'string' ? entry.cwd : undefined;
+  if (target.sourceType === 'project-transcript' || target.sourceType === 'legacy-transcript') {
+    return sessionId ? { sessionId, projectPath } : null;
+  }
+
+  // Never replace malformed or conflicting ownership fields with inferred ones.
+  if (entry.cwd !== undefined && (!projectPath || !isAbsolute(projectPath))) return null;
+  if ([entry.sessionId, entry.session_id, message?.sessionId].some(id => id !== undefined && id !== sessionId)) return null;
+
+  if (sessionId === undefined) {
+    // Only replay events omit the ID. Their t is elapsed time, not a date.
+    if (target.sourceType !== 'omc-session-replay' || !target.fileSessionId) return null;
+    if (typeof entry.event !== 'string' || !entry.event || typeof entry.agent !== 'string' || !Number.isFinite(entry.t)) return null;
+    const owner = projectPath ?? target.artifactProject;
+    return owner ? { sessionId: target.fileSessionId, projectPath: owner } : null;
+  }
+
+  if (!sessionId) return null;
+  const inferredProject = sessionId === target.fileSessionId ? target.artifactProject : undefined;
+  return { sessionId, projectPath: projectPath ?? inferredProject };
+}

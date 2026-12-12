@@ -67,8 +67,29 @@ const BLOCKER_PATTERNS = [
   { kind: 'placeholder implementation', pattern: /\b(?:stub|placeholder|not implemented|unimplemented)\s+(?:implementation|branch|path|test|coverage)\b/i },
 ];
 
+// Korean completion claims mirror the English list, e.g. 완료했다/완성했다 (done,
+// complete), 끝났다/마쳤다 (finished), 구현했다 (implemented), 고쳤다 (fixed), 해결했다
+// (resolved), 다 됐다 (all set), 리뷰 준비가 됐다/병합할 준비가 됐다 (ready for
+// review/merge), and 완료 at the end of a sentence or line. Only declarative past
+// forms count, so the negatives that follow the verb (완료하지 못했다, 끝나지 않았다)
+// never match; 수정했다 (edited) is left out because it reports progress. A claim
+// prefixed by 미, negated by a word such as 안/못 right before it, softened by a word
+// such as 거의/일부/대부분 within two words (markdown emphasis such as **
+// between them does not hide the word), or asked ("끝났나요?", "**고쳤어요**?") does
+// not count. Neither does a claim quoted as reported speech ("완료했습니다"라고
+// 말할 수 없습니다), and the softener also reaches a compound such as 거의
+// 구현완료 by skipping up to six letters glued to the claim; the bound keeps the
+// lookbehind linear on long runs of Hangul. Word tokens leave out _ so they
+// never overlap the emphasis markers, which keeps the lookbehind linear on
+// long ____ rule lines. Word boundaries also read _ as markdown, so
+// __고쳤습니다__ counts and __못__ still negates, while a claim followed by _
+// and a letter (구현됨_여부) is an identifier.
+// Korean compounds without spaces (구현완료), so there is no leading word
+// boundary; \b is ASCII-only in JS anyway.
+const KOREAN_COMPLETION_CLAIM_RE = /(?<!미)(?<!(?<![\p{L}\p{N}])(?:안|못|덜)[*_~]*\s+[*_~]*)(?<!(?<![\p{L}\p{N}])(?:거의|일부분|일부|부분적으로|부분|절반|반쯤|반만|대부분)(?:만|을|를|은|는|의|이|가)?[*_~]*\s+(?:[*_~]*[\p{L}\p{N}-]+[*_~]*\s+){0,2}[*_~]*[\p{L}\p{N}]{0,6})(?:(?:완료|완성|구현|해결|마무리)(?:했|하였|됐|되었)(?:습니다|어요|다|음)|(?:완료|완성|구현|해결|마무리)됨|(?:끝났|끝냈|마쳤|고쳤)(?:습니다|어요|다|음)|(?<![\p{L}\p{N}])다\s+(?:됐|되었)(?:습니다|어요|다|음)|(?:(?:리뷰|검토|QA)\s*|(?:병합|머지|배포|릴리스|출시)\s*(?:할\s+)?)준비가?\s*(?:됐|되었|끝났)(?:습니다|어요|다|음)|완료(?:입니다)?(?=(?:[\s*_~]|\p{Extended_Pictographic}|️)*(?:[.!]|$)))(?!_*[\p{L}\p{N}])(?![*_~]*["'”’」』]\s*(?:이)?라[고는])(?![\s.…*_~]*[?？])/imu;
+
 function claimsCompletion(message) {
-  if (ENGLISH_COMPLETION_RE.test(message)) return true;
+  if (ENGLISH_COMPLETION_RE.test(message) || KOREAN_COMPLETION_CLAIM_RE.test(message)) return true;
   // Strip emphasis at word edges without splitting snake_case identifiers.
   const plain = message.replace(/(?<![\p{L}\p{N}_])(\*{1,3}|_{1,3})([^*_\r\n]+)\1(?![\p{L}\p{N}_])/gu, '$2');
   // A question may extend beyond the matched phrase. Keep separate assertions.

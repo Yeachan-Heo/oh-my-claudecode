@@ -29,6 +29,11 @@ const NOTEPAD_TEMPLATE = '# Notepad\n' +
   '## MANUAL\n' +
   '<!-- User content. Never auto-pruned. -->\n';
 
+// Spaces that make part of a note look like a section or an entry are written as
+// tabs. Keep in sync with keepInsideNote() in src/hooks/notepad/index.ts.
+const NOTE_STRUCTURE_SPACES =
+  /(?<=^\s*##) (?!#)|(?<=##) (?=Working Memory|MANUAL)|(?<=###) (?=\d{4}-\d{2}-\d{2} \d{2}:\d{2})/gm;
+
 // Initialize notepad.md if needed
 async function initNotepad(directory) {
   const omcDir = await resolveOmcStateRoot(directory);
@@ -219,7 +224,7 @@ function processRememberTags(output, notepadPath) {
   const priorityRegex = /<remember\s+priority>([\s\S]*?)<\/remember>/gi;
   let match;
   while ((match = priorityRegex.exec(output)) !== null) {
-    const content = match[1].trim();
+    const content = match[1].trim().replace(NOTE_STRUCTURE_SPACES, '\t');
     if (content) {
       setPriorityContext(notepadPath, content);
     }
@@ -228,7 +233,7 @@ function processRememberTags(output, notepadPath) {
   // Process regular remember tags
   const regularRegex = /<remember>([\s\S]*?)<\/remember>/gi;
   while ((match = regularRegex.exec(output)) !== null) {
-    const content = match[1].trim();
+    const content = match[1].trim().replace(NOTE_STRUCTURE_SPACES, '\t');
     if (content) {
       addWorkingMemoryEntry(notepadPath, content);
     }

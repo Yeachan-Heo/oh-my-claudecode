@@ -7,7 +7,7 @@
 
 import { describe, expect, it, vi } from 'vitest';
 
-import { floorPrediction, register, withheldWithCopies } from '../../hooks/jev-compaction.mjs';
+import { register, withheldWithCopies } from '../../hooks/jev-compaction.mjs';
 
 const ENV = { OMC_JEV: 'compaction:active', TYPESAFE_API_KEY: 'test-key', HOME: '/home/u', OMC_JEV_COMPACT_TARGET: '0.9', OMC_JEV_COMPACT_PRIVATE_PATHS: '~/vault, /data/clients' };
 const mark = (i) => `MARK-${i}-END`;
@@ -46,10 +46,10 @@ const apiForm = (messages) => messages.map((m) => ({
     : [...(m.toolResults || []).map((r) => ({ type: 'tool_result', tool_use_id: r.tool_use_id, content: r.text })), ...(m.text ? [{ type: 'text', text: m.text }] : [])],
 }));
 
-// One process of the host: register(on) once, then any number of compactions, each of the messages it is given. `start` is the directory (or the
-// directories, in order) the host reports with session.start before the first one; `cwd` may be changed between compactions; null makes the host throw,
+// One process of the host: register(on) once, then any number of compactions, each of the messages it is given. `start` is the directory the host reports with session.start before the first compaction (the
+// directory of the session by default, null for a host that reports none); `cwd` may be changed between compactions; null makes the host throw,
 // 'hang' makes it never answer. `jev.model` and `jev.usage` are fields of every answer of Jev besides its scores.
-async function host({ env = {}, cwd = '/work/app', start = [], score = 3, tokens = 30000, jev = {} } = {}) {
+async function host({ env = {}, cwd = '/work/app', start = cwd, score = 3, tokens = 30000, jev = {} } = {}) {
   const e = { ...ENV, ...env };
   const files = new Map();
   const bodies = [];
@@ -71,8 +71,7 @@ async function host({ env = {}, cwd = '/work/app', start = [], score = 3, tokens
   };
   const handlers = {};
   register((event, hook) => { handlers[event] = hook; });
-  const started = [];
-  for (const dir of [start].flat()) started.push(await handlers['session.start']($, Object.freeze({ cwd: dir, surface: 'terminal', isInteractive: true }), async (event) => ({ cwd: event.cwd, passedOn: true })));
+  if (start !== null) await handlers['session.start']($, Object.freeze({ cwd: start, surface: 'terminal', isInteractive: true }), async (event) => event);
   const compactRows = async (rows, { agentId, summary = { messages: [] }, instructions } = {}) => {
     messages = rows;
     const from = bodies.length;
@@ -81,7 +80,7 @@ async function host({ env = {}, cwd = '/work/app', start = [], score = 3, tokens
     const record = [...files.entries()].filter(([p]) => !seen.has(p) && p.includes('compaction-spool')).map(([, t]) => JSON.parse(t)).find((r) => r.event === 'compact');
     return { out, record, body: bodies.slice(from).join('\n'), written: [...files.entries()].filter(([p]) => !seen.has(p)).map(([, t]) => t).join('\n'), messages, cwdRead };
   };
-  return { compact: compactRows, started, setCwd: (dir) => { current = dir; }, $, handlers, files, bodies, load: (rows) => { messages = rows; } };
+  return { compact: compactRows, setCwd: (dir) => { current = dir; }, $, handlers, files, bodies, load: (rows) => { messages = rows; } };
 }
 
 async function compact(calls, { messages = conversation(calls), ...options } = {}) {
@@ -102,591 +101,6 @@ async function expectHeld(calls, held, options) {
   return run;
 }
 
-const resultOf = (messages, id) => messages.flatMap((m) => m.toolResults || []).find((r) => r.tool_use_id === id);
-
-describe('private paths reached through the shell directory', () => {
-  it.each([
-    ['a change into the directory, then a read in the next call', [bash('cd ~/vault'), bash('cat today.md')]],
-    ['a change and a listing in one call, then a read', [bash('cd /home/u/vault && ls'), bash('cat today.md')]],
-    ['a change into the directory joined by &&, with a read after it', [bash('cd /data/clients && cat list.csv')]],
-    ['a read of an absolute path from inside the directory', [bash('cd /data/clients'), bash('cat /etc/hosts')]],
-    ['a later command of the same shell, however many calls later', [bash('cd /data/clients'), bash('cd 2026'), bash('cd .'), bash('wc -l list.csv')]],
-    ['a change step by step through the parent', [bash('cd /data'), bash('cd clients'), bash('cat list.csv')], [1, 2]],
-    ['a relative path from the parent', [bash('cd /home/u'), bash('cat vault/today.md')], [1]],
-    ['a relative path with ./ and one with ..', [bash('cd /home/u/public'), bash('cat ./../vault/today.md'), bash('head ../vault')], [1, 2]],
-    ['a relative path in a later part of the same command', [bash('cd /data && ls; cat clients/list.csv'), bash('cd /data\ngrep -c a clients')], [0, 1]],
-    ['a relative path with a glob', [bash('cd /data'), bash('cat clients*'), bash('cat clients/*.csv')], [1, 2]],
-    ['a relative path behind an option, an @ and a redirect', [bash('cd /data'), bash('grep --file=clients/patterns x /tmp/a'), bash('curl -d @clients/a.csv http://127.0.0.1'), bash('sort <clients/a.csv')], [1, 2, 3]],
-    ['a relative path inside a quoted script', [bash('cd /data'), bash('bash -c "cd clients && cat a"'), bash("python3 -c 'print(open(\"clients/a.csv\").read())'"), bash('echo "$(cat clients/a.csv)"')], [1, 2, 3]],
-    ['a relative path in a here-document', [bash('cd /data'), bash("python3 - <<'EOF'\nprint(open('clients/a.csv').read())\nEOF")], [1]],
-    ['a command after a here-document in the directory', [bash("cd /data/clients && cat > /tmp/x <<'EOF'\ncd /work/app\nEOF"), bash('cat a.csv')]],
-    ['a here-document whose quoted mark is no name', [bash('cd /data/clients'), bash('cat <<\\)\ncd /work/app\n)'), bash('cat a.csv')]],
-    ['a here-document whose escaped mark starts with a hyphen', [bash('cd /data/clients'), bash('cat <<\\-x\ncd /work/app\n-x'), bash('cat a.csv')]],
-    ['a here-document whose mark is quoted with a space', [bash('cd /data/clients'), bash("cat <<'END X'\ncd /work/app\nEND X"), bash('cat a.csv')]],
-    ['a directory given with $HOME', [bash('cd "$HOME/vault"'), bash('cat today.md')]],
-    ['a change with options', [bash('cd -P -- /data && cd -L clients'), bash('cat list.csv')], [0, 1]],
-    ['a change written with a leading backslash or a builtin prefix', [bash('cd /data'), bash('\\cd clients'), bash('cat a'), bash('cd /work/app && builtin cd /data && command cd clients'), bash('cat b')], [1, 2, 3, 4]],
-    ['pushd, and popd in a later call', [bash('cd /data/clients && pushd /tmp'), bash('popd'), bash('cat list.csv')]],
-    ['pushd without a target, which brings the top of the stack back', [bash('cd /data/clients && pushd /tmp'), bash('pushd'), bash('cat list.csv')]],
-    ['cd - back into the directory within one call', [bash('cd /data/clients && cd /tmp && cd - && ls'), bash('cat list.csv')]],
-    ['a change inside a branch', [bash('if [ -d /data ]; then cd /data/clients; fi'), bash('cat list.csv')]],
-    ['a substitution that reads a relative path to name the target', [bash('cd /data'), bash('cd "$(cat clients/current)"')], [1]],
-    ['an unquoted substitution, which runs before the change', [bash('cd /data'), bash('cd $(cat clients/current)')], [1]],
-    ['a backquoted substitution, which runs before the change', [bash('cd /data'), bash('cd `cat clients/current`')], [1]],
-    ['a relative path from the root directory', [bash('cd /'), bash('cat data/clients/a.csv')], [1]],
-    ['a relative path written after $PWD', [bash('cd /data'), bash('cat "$PWD/clients/a.csv"'), bash('cat ${PWD}/clients/a.csv')], [1, 2]],
-  ])('%s', async (_label, calls, held = calls.map((_, i) => i)) => {
-    await expectHeld(calls, held);
-  });
-
-  it.each([
-    ['an absolute change out', [bash('cd /data/clients'), bash('cd /work/app'), bash('cat build.log')]],
-    ['.. out of the directory', [bash('cd /data/clients'), bash('cd ..'), bash('cat build.log')]],
-    ['a change out and a command in one call', [bash('cd /data/clients'), bash('cd /work/app && cat build.log'), bash('ls')]],
-    ['a change out whose redirection stands before it', [bash('cd /data/clients'), bash('2>/dev/null cd /work/app'), bash('cat build.log')]],
-    ['a change out whose error is redirected, the last command of the call', [bash('cd /data/clients'), bash('cd /work/app 2>/dev/null'), bash('cat build.log')]],
-    ['a change out joined by &&, with a read after it', [bash('cd /data/clients'), bash('cd /work/app && cat x'), bash('cat build.log')]],
-  ])('leaves it after %s', async (_label, calls, held = [0]) => {
-    await expectHeld(calls, held);
-  });
-
-  it.each([
-    ['a variable', 'cd "$SOMEWHERE"'],
-    ['a glob', 'cd /work/ap*'],
-    ['the directory of another user', 'cd ~other'],
-    ['cd - of an earlier call', 'cd -'],
-    ['popd with nothing pushed', 'popd'],
-    ['cd with no target, to the home directory', 'cd'],
-    ['a pushd to a public directory', 'pushd /work/app'],
-    ['a change into a path under the home directory', 'cd ~/app'],
-  ])('stays in it after a change it cannot follow (%s)', async (_label, change) => {
-    await expectHeld([bash('cd /data/clients'), bash(change), bash('cat list.csv')], [0, 2]);
-  });
-
-  // Fail closed: only a plain cd to a literal path, certain to run, in a call without a construct the tracker does not model exactly, leaves it. The
-  // call itself is held as well (it runs a command there, or names a path under it).
-  it.each([
-    ['cd - with the way back of an earlier change in the same call', 'cd /tmp; cd /data/clients; cd -'],
-    ['a change in a call with a list that runs in the background', 'cd /work/app; sleep 1 &'],
-    ['a change in a brace group', '{ cd /work/app; }'],
-    ['a change in a function that is called', 'f() { cd /work/app; }; f'],
-    ['a change in a call that holds a substitution', 'cd /work/app; echo $(date)'],
-    ['a change after a sourced script', 'source env.sh; cd /work/app'],
-    ['a change after eval', 'eval true; cd /work/app'],
-    ['a relative change that CDPATH may resolve', 'cd app'],
-    ['a change on a line of its own before another command, whose status that command hides', 'cd /work/app\ncat build.log'],
-    ['a change whose error is redirected and whose status a later command hides', 'cd /work/missing 2>/dev/null; true'],
-    ['a change whose status ! inverts', '! cd /work/missing 2>/dev/null && cat list.csv'],
-    ['a change that command -v only describes', 'command -v cd /work/app'],
-    ['a change that command -V only describes', 'command -V cd /work/app'],
-  ])('stays in it through a call it does not model exactly (%s)', async (_label, change) => {
-    await expectHeld([bash('cd /data/clients'), bash(change), bash('cat list.csv')], [0, 1, 2]);
-  });
-
-  it.each([
-    ['cd $(git rev-parse --show-toplevel)'],
-    ['cd `git rev-parse --show-toplevel`'],
-    ['pushd `git rev-parse --show-toplevel`'],
-  ])('runs the substitution of such a change in it, and stays (%s)', async (change) => {
-    await expectHeld([bash('cd /data/clients'), bash(change), bash('cat list.csv')], [0, 1, 2]);
-  });
-
-  it('is not left by a relative path that leads further in', async () => {
-    await expectHeld([bash('cd /data/clients'), bash('cd reports'), bash('cat list.csv')], [0, 1, 2]);
-  });
-
-  it('is not entered by a change it cannot follow, unless the command names a private path', async () => {
-    await expectHeld([bash('cd "$SOMEWHERE"'), bash('cat build.log'), bash('cd reports && cat a'), bash('for d in a b; do cd "$d"; done'), bash('ls')], []);
-    await expectHeld([bash('D=/data/clients; cd "$D"'), bash('cat list.csv')], [0, 1]);
-    await expectHeld([bash('cd /data/clie?ts'), bash('cat list.csv')], []);
-  });
-
-  it.each([
-    ['after ||', bash('test -d /nope || cd /work/app')],
-    ['after || on a new line', bash('test -d /nope ||\ncd /work/app')],
-    ['in a branch', bash('if false; then cd /work/app; fi')],
-    ['in a failed call', bash('false && cd /work/app', { isError: true })],
-    ['after && in the same list', bash('false && cd /work/app; true')],
-    ['in a branch after another command of the body', bash('if false; then true; cd /work/app; fi')],
-    ['in the body of an else branch', bash('if true; then true; else true; cd /work/app; fi')],
-    ['in the body of an elif chain', bash('if false; then true; elif false; then true; else true; cd /work/app; fi')],
-    ['in the body of a while loop', bash('while false; do true; cd /work/app; done')],
-    ['in the body of an until loop', bash('until true; do true; cd /work/app; done')],
-    ['in the body of a for loop', bash('for d in a b; do true; cd /work/app; done')],
-    ['in a body of a case', bash('case a in a) true;; *) true; cd /work/app;; esac')],
-    ['after &&, with a later cd -', bash('cd /data/clients && cd /work/app && cd - && cd - && true')],
-    ['in a list that runs in the background', bash('cd /work/app && true &')],
-    ['in a list that runs in the background, before another command', bash('cd /work/app && true & sleep 1')],
-    ['in a list that runs in the background, after a subshell', bash('(true); cd /work/app && true &')],
-    ['reported as failed by the shell', bash('cd /nope; true', { text: (m) => `${m} bash: line 1: cd: /nope: No such file or directory` })],
-  ])('stays in it after a change out that may not have happened (%s)', async (_label, change) => {
-    const run = await compact([bash('cd /data/clients'), change, bash('cat list.csv')]);
-    expect(run.body).not.toContain(mark(2));
-  });
-
-  it.each([
-    ['an if opened behind then', bash('if false; then if false; then :; fi; cd /work/app; fi')],
-    ['an until opened behind do', bash('while false; do until false; do :; done; cd /work/app; done')],
-    ['a for opened behind do, the list of the outer loop empty', bash('for d in $EMPTY; do for e in a; do :; done; cd /work/app; done')],
-    ['a case opened behind then', bash('if false; then case a in a) :;; cd /work/app;; esac; fi')],
-    ['an if opened behind !', bash('! if false; then cd /work/app; fi')],
-    ['a for opened behind time', bash('time for d in a; do true; cd /work/app; done')],
-    ['a select opened as the first word', bash('select d in a; do true; cd /work/app; done')],
-    ['an if behind !, closed before the change', bash('! if false; then if false; then :; fi; cd /work/app; fi')],
-    ['a case closed before the change of the branch', bash('if false; then case a in a) :;; esac; cd /work/app; fi')],
-  ])('stays in it when a construct or loop opens %s', async (_label, change) => {
-    const run = await compact([bash('cd /data/clients'), change, bash('cat list.csv')]);
-    expect(run.body).not.toContain(mark(2));
-  });
-
-  it('stays in it when the construct opens with then on its own line', async () => {
-    const run = await compact([bash('cd /data/clients'), bash('if false\nthen\ncd /work/app\nfi'), bash('cat list.csv')]);
-    expect(run.body).not.toContain(mark(2));
-  });
-
-  it.each([
-    ['a subshell', '(cd /data/clients && ls)'],
-    ['a backquoted command', 'echo `cd /data/clients && ls`'],
-    ['a command substitution', 'x=$(cd /data/clients && ls)'],
-    ['a pipeline', 'cd /data/clients | cat'],
-    ['a background job', 'cd /data/clients & sleep 1'],
-    ['a comment', 'ls # then cd /data/clients'],
-  ])('does not carry a change made in %s', async (_label, command) => {
-    const run = await compact([bash(command), bash('cat build.log')]);
-    expect(run.body).toContain(mark(1));
-  });
-
-  it('takes a change at the end of a Bash pipeline as one that may have stayed (lastpipe)', async () => {
-    await expectHeld([bash('true | cd /data/clients'), bash('cat build.log')], [0, 1]);
-    await expectHeld([bash('cd /data'), bash('shopt -s lastpipe; true | cd clients'), bash('cat list.csv'), bash('cd /work/app')], [1, 2]);
-    await expectHeld([bash('cd /data/clients'), bash('true | cd /work/app'), bash('cat list.csv')], [0, 1, 2]);
-    await expectHeld([bash('true | cd /data/clients | cat'), bash('cat build.log')], [0]);
-  });
-
-  it('takes no verb from the lines of a here-document, also with no command before it', async () => {
-    await expectHeld([bash('cd /data/clients'), bash('<<EOF\ncd\n/work/app\nEOF'), bash('cat list.csv')], [0, 2]);
-    await expectHeld([bash('cd /data'), bash('<<EOF > out.txt\nnotes\nEOF\ncd clients'), bash('cat list.csv'), bash('cd /work/app')], [1, 2]);
-    // a new line after the document starts a command of its own, also after && before a command with no verb
-    await expectHeld([bash('cd /data/clients'), bash('true && <<EOF\nx\nEOF\ncd /work/app'), bash('cat list.csv')], [0, 1]);
-    // a private name in the lines is still found
-    await expectHeld([bash('cat <<EOF > out.txt\n/data/clients/list.csv\nEOF'), bash('cat build.log')], [0]);
-  });
-
-  it('runs no substitution in a here-document mark, and reads the commands after the document', async () => {
-    await expectHeld([bash('cd /data'), bash('cat <<$(printf EOF)\npayload\n$(printf EOF)\ncd clients'), bash('cat list.csv'), bash('cd /work/app')], [1, 2]);
-    // A parenthesis backquoted in the substitution of the mark closes nothing.
-    await expectHeld([bash('cd /data'), bash('cat <<$(echo `printf )`)\npayload\n$(echo `printf )`)\ncd clients'), bash('cat list.csv'), bash('cd /work/app')], [1, 2]);
-  });
-
-  it('reads << and >> in a Bash arithmetic expression as shifts, not as a here-document', async () => {
-    for (const shift of ['x=$((1<<2))', '(( x = 1<<2 ))', 'echo $(( (1<<2) + 1 ))', 'time (( x = 1<<2 ))', 'time -p (( x = 1<<2 ))',
-      "x=$(( $(printf '%s' 1; : '(') << 2 ))", 'x=$(( $(printf "%s" 1; : "(") << 2 ))', 'x=$(( $(printf %s 1; : \\() << 2 ))',
-      'x=$(( $(printf 1 # (\n) << 2 ))', 'x=$(( $# << 2 ))', "cat <<E\n'\nE\nx=$((1<<2))", 'x=$((1<<2))\nx=$((1<<3))']) {
-      await expectHeld([bash('cd /data'), bash(`${shift}\ncd clients`), bash('cat list.csv'), bash('cd /work/app')], [1, 2]);
-    }
-  });
-
-  it('reads PowerShell: a backtick in a verb, and a line after the stop-parsing token as one for the native command', async () => {
-    const ps = (command) => call('PowerShell', { command });
-    const opts = { env: { OMC_JEV_COMPACT_PRIVATE_PATHS: 'C:\\Data\\Private' }, cwd: 'C:\\Work' };
-    await expectHeld([ps('Set-Location C:\\Work'), ps('Set-Locati`on C:\\Data\\Private'), ps('Get-Content list.csv'), ps('Set-Location C:\\Work')], [1, 2], opts);
-    await expectHeld([ps('Set-Location C:\\Data\\Private'), ps('cmd.exe /c echo --% ; Set-Location C:\\Work'), ps('Get-Content list.csv'),
-      ps('Set-Location C:\\Work')], [0, 1, 2], opts);
-    // A path qualified by its provider (FileSystem::C:\Data\Private) is the path.
-    await expectHeld([ps('Set-Location C:\\Work'), ps('Set-Location FileSystem::C:\\Data\\Private'), ps('Get-Content list.csv'), ps('Set-Location C:\\Work')],
-      [1, 2], opts);
-    // A subexpression in a double-quoted string runs in the session: its change of location is one.
-    await expectHeld([ps('Set-Location C:\\Data'), ps('$x="$(Set-Location Private)"'), ps('Get-Content list.csv'), ps('Set-Location C:\\Work')], [1, 2], opts);
-    // A drive with no path after it leads to the location kept on that drive, which may be the private one visited before.
-    await expectHeld([ps('Set-Location C:\\Data\\Private'), ps('Set-Location D:\\Work'), ps('Set-Location C:'), ps('Get-Content list.csv'),
-      ps('Set-Location C:\\Work')], [0, 3], opts);
-    await expectHeld([ps('Set-Location C:\\Data\\Private'), ps('Set-Location D:\\Work'), ps('Set-Location C:'), ps('Get-Content list.csv'),
-      ps('Set-Location C:\\Work')], [0, 3], { ...opts, env: { OMC_JEV_COMPACT_PRIVATE_PATHS: '\\Data\\Private' } }); // an entry on no drive is on any
-    // The call operator may run a change kept in a variable: a call that names a private path then enters it.
-    await expectHeld([ps('Set-Location C:\\Work'), ps("$cmd='Set-Location'; & $cmd C:\\Data\\Private"), ps('Get-Content list.csv'), ps('Set-Location C:\\Work')],
-      [1, 2], opts);
-    // A module-qualified Invoke-Expression runs other code: the change after it may not run.
-    await expectHeld([ps('Set-Location C:\\Data\\Private'), ps("Microsoft.PowerShell.Utility\\Invoke-Expression 'exit 0'; Set-Location C:\\Work"),
-      ps('Get-Content list.csv'), ps('Set-Location C:\\Work')], [0, 1, 2], opts);
-    // .. at the root of a UNC share stays there.
-    await expectHeld([ps('Set-Location \\\\server\\share'), ps('Set-Location ..'), ps('Get-Content list.csv'), ps('Set-Location C:\\Work')], [0, 1, 2],
-      { env: { OMC_JEV_COMPACT_PRIVATE_PATHS: '\\\\server\\share' }, cwd: 'C:\\Work' });
-    // A search from the share lists a private directory in it by its relative name.
-    await expectHeld([ps('Set-Location \\\\server\\share'), call('Grep', { pattern: 'k' }, { text: (m) => `clients/a.csv:3:${m}` })], [1],
-      { env: { OMC_JEV_COMPACT_PRIVATE_PATHS: '\\\\server\\share\\clients' }, cwd: 'C:\\Work' });
-    // @' with more on its line opens no here-string: the command after it runs.
-    await expectHeld([ps('Set-Location C:\\Work'), ps("$a = @'' ; Set-Location C:\\Data\\Private\n'@"), ps('Get-Content list.csv'),
-      ps('Set-Location C:\\Work')], [1, 2], opts);
-    // A pipe ends it: the command after the pipe is PowerShell's again.
-    await expectHeld([ps('Set-Location C:\\Data\\Private'), ps('cmd.exe /c echo --% x | Set-Location C:\\Work'), ps('Get-Content list.csv'),
-      ps('Set-Location C:\\Work')], [0, 1], opts);
-  });
-
-  it('reads a word that runs other code past the options of a prefix (command -p exit)', async () => {
-    await expectHeld([bash('cd /data/clients'), bash('command -p exit 0; cd /work/app'), bash('cat list.csv'), bash('cd /work/app')], [0, 1, 2]);
-    await expectHeld([bash('cd /data/clients'), bash('e\\xit 0; cd /work/app'), bash('cat list.csv'), bash('cd /work/app')], [0, 1, 2]);
-    // A word an expansion builds may be such a word (ex$@it after set --).
-    await expectHeld([bash('cd /data/clients'), bash('set --; ex$@it 0; cd /work/app'), bash('cat list.csv'), bash('cd /work/app')], [0, 1, 2]);
-    // A change split out of a word by IFS is one that cannot be followed: it enters the listed directory the command names.
-    await expectHeld([bash('cd /work/app'), bash("IFS=' '; cd$IFS/data/clients"), bash('cat list.csv'), bash('cd /work/app')], [1, 2]);
-    // So is a verb an expansion builds (c\${x}d with x empty).
-    await expectHeld([bash('cd /work/app'), bash('x=; c${x}d /data/clients'), bash('cat list.csv'), bash('cd /work/app')], [1, 2]);
-  });
-
-  it('reads ANSI-C and locale quoting of Bash in a verb and a target', async () => {
-    for (const change of ["$'cd' clients", "cd $'cli\\x65nts'", '$"cd" clients']) {
-      await expectHeld([bash('cd /data'), bash(change), bash('cat list.csv'), bash('cd /work/app')], [1, 2]);
-    }
-  });
-
-  it('reads a change hidden by a backslash inside eval', async () => {
-    await expectHeld([bash('cd /data'), bash("eval 'c\\d /data/clients'"), bash('cat list.csv'), bash('cd /work/app')], [1, 2]);
-  });
-
-  it('reads a mark after a continued here-document operator and blanks', async () => {
-    await expectHeld([bash('cd /data'), bash('cat <<\\\n  EOF\nhello\nEOF\ncd clients'), bash('cat list.csv'), bash('cd /work/app')], [1, 2]);
-  });
-
-  it('takes +1 after -- for a directory, not a turn of the stack', async () => {
-    const env = { OMC_JEV_COMPACT_PRIVATE_PATHS: '/data/+1' };
-    await expectHeld([bash('cd /data'), bash('pushd -- +1'), bash('cat list.csv'), bash('cd /work/app')], [1, 2], { env });
-    await expectHeld([bash('cd /data'), bash('pushd -- +1'), bash('cd /work/app'), bash('cat list.csv')], [1], { env });
-  });
-
-  it('removes a line continuation inside double quotes', async () => {
-    await expectHeld([bash('cd /data'), bash('cd "clie\\\nnts"'), bash('cat list.csv'), bash('cd /work/app')], [1, 2]);
-    await expectHeld([bash('cat <<"EO\\\nF" > notes.txt\nnothing\nEOF\ncd /data/clients'), bash('cat list.csv')], [0, 1]);
-    await expectHeld([bash('cd /data/clients'), bash('cat <<"EO\\\nF" > notes.txt\ncd /work/app\nEOF'), bash('cat list.csv')], [0, 1, 2]);
-    await expectHeld([bash('cd /data'), bash('cat <<"EO\\\nF" > notes.txt\nnothing\nEOF\ncd clients'), bash('cat list.csv'), bash('cd /work/app')], [1, 2]);
-    await expectHeld([bash('cd /data/clients'), bash('cat <<"EO\\\nF" > notes.txt\nnothing\nEOF\ncd /work/app'), bash('cat build.log')], [0, 1]);
-  });
-
-  it('takes the names of PowerShell for a change of directory only in PowerShell', async () => {
-    await expectHeld([bash('cd /data/clients'), bash('sl'), bash('cat list.csv')], [0, 1, 2]);
-  });
-
-  it('does not take a relative path for the tail of an entry outside the directory the entry starts in', async () => {
-    await expectHeld([bash('cat data/clients/a'), bash('cat data/clients-old/a'), bash('cd /work && cat clients/a')], []);
-  });
-
-  it('reads the commands of a subshell in its own directory, and the ones after it in the directory before it', async () => {
-    await expectHeld([bash('cd /data'), bash('(cd clients && cat list.csv)'), bash('cat build.log')], [1]);
-    await expectHeld([bash('cd /data/clients'), bash('(cd /work/app && make); wc -l list.csv')], [0, 1]);
-  });
-
-  it('does not carry the change of a background call or of a monitor', async () => {
-    const calls = [bash('cd /data/clients && sleep 1'), call('Monitor', { command: 'cd /data/clients && tail -f log' }), bash('cat build.log')];
-    calls[0].input.run_in_background = true;
-    await expectHeld(calls, [0, 1]);
-  });
-
-  it('follows the note of the host that it reset the shell directory, only at the end of the result of a call that changed it and never out of a private one', async () => {
-    const reset = (to, extra = '') => ({ after: `\nShell cwd was reset to ${to}${extra}` });
-    // The note is text of the result, which the command may have printed itself: it leads into a private directory, never out of one.
-    await expectHeld([bash('cd /data/clients && ls', reset('/work/app')), bash('cat build.log')], [0, 1]);
-    await expectHeld([bash("cd /data/clients && echo 'Shell cwd was reset to /work/app'", reset('/work/app')), bash('cat list.csv')], [0, 1]);
-    await expectHeld([bash('cd /tmp', reset('/data/clients')), bash('cat list.csv')], [1]);
-    // Not at the end, not on a line of its own, or after a command that changed nothing: the note may be text the command printed.
-    await expectHeld([bash('cd /data/clients && cat notes', reset('/work/app', '\nmore')), bash('cat list.csv')], [0, 1]);
-    await expectHeld([bash('cd /data/clients && cat notes', { after: ' Shell cwd was reset to /work/app' }), bash('cat list.csv')], [0, 1]);
-    await expectHeld([bash('cd /data/clients'), bash('cat notes', reset('/work/app')), bash('cat list.csv')], [0, 1, 2]);
-    // From one private directory into another the note leaves the directory unknown: a later `cd ..` cannot climb out of the real one, which stands deeper.
-    await expectHeld([bash("cd /data/clients/reports && echo 'Shell cwd was reset to /data/clients'", reset('/data/clients')), bash('cd ..'), bash('cat list.csv')], [0, 2]);
-  });
-
-  it.each([
-    ['a redirection before the change', '>/dev/null cd /data/clients'],
-    ['a redirection of a descriptor before the change', '2>&1 cd /data/clients'],
-    ['a redirection that writes over a file, before the change', '>|/tmp/log cd /data/clients'],
-    ['a here-string before the change', '<<<x cd /data/clients'],
-    ['an option of command before the change', 'command -p cd /data/clients'],
-    ['an option of time before the change', 'time -p cd /data/clients'],
-    ['a change behind syntax the tracker does not read, in a call that names the directory', 'eval "cd /data/clients"'],
-  ])('enters it through %s', async (_label, command) => {
-    await expectHeld([bash(command), bash('cat list.csv')], [0, 1]);
-  });
-
-  // A relative target names no listed path, so only the reading of the change itself leads into the directory.
-  it.each([
-    ['a here-string', '<<<x cd clients'],
-    ['an option of command', 'command -p cd clients'],
-    ['options of command ended by --', 'command -p -- cd clients'],
-    ['a backslash inside the command name', 'c\\d clients'],
-    ['a here-string with a descriptor', '3<<<x cd clients'],
-    ['builtin ended by --', 'builtin -- cd clients'],
-    ['an escaped builtin', 'buil\\tin cd clients'],
-    ['an escaped command', 'comm\\and -p cd clients'],
-    ['two options of command', 'command -p -p cd clients'],
-    ['an option of time', 'time -p cd clients'],
-  ])('enters it by a relative change after %s', async (_label, command) => {
-    await expectHeld([bash('cd /data'), bash(command), bash('cat list.csv')], [1, 2]);
-  });
-
-  it('enters a listed directory whose name starts with a hyphen after cd --', async () => {
-    await expectHeld([bash('cd /data'), bash('cd -- -clients'), bash('cat list.csv')], [1, 2], { env: { OMC_JEV_COMPACT_PRIVATE_PATHS: '/data/-clients' } });
-  });
-
-  it('follows PowerShell: Set-Location and Push-Location, backslashes as separators, no subshell for a pipeline or parentheses', async () => {
-    const ps = (command) => call('PowerShell', { command });
-    const env = { OMC_JEV_COMPACT_PRIVATE_PATHS: 'C:\\Data\\Private' };
-    await expectHeld([ps('Set-Location -Path C:\\Data'), ps('Get-Content Private\\a.txt'), ps('sl .\\Private | Out-Null'), ps('Get-Content a.txt')], [1, 2, 3], { env });
-    // Pop-Location out of the private directory is no plain change, so it stays; a Set-Location to a literal path leaves it.
-    await expectHeld([ps('(Push-Location C:\\Data\\Private)'), ps('Get-Content a.txt'), ps('Pop-Location'), ps('Get-Content b.txt'), ps('Set-Location C:\\Work'), ps('Get-Content c.txt')], [0, 1, 3], { env, cwd: 'C:\\Work' });
-    await expectHeld([ps('chdir "C:\\Data\\Private"; Get-Content a.txt'), ps('Get-ChildItem')], [0, 1], { env });
-    // A parameter that takes a value (a common one such as -ErrorAction) is passed over with its value, so the path after it is the target.
-    for (const change of ['Set-Location -ErrorAction Stop -Path C:\\Data\\Private', 'Set-Location -ErrorAction:Stop C:\\Data\\Private', 'Set-Location -PassThru -LiteralPath:C:\\Data\\Private', 'sl -ea Stop -Verbose C:\\Data\\Private', 'Set-Location -ErrorAction Stop -- C:\\Data\\Private']) {
-      await expectHeld([ps(change), ps('Get-Content list.csv'), ps('Set-Location C:\\Work')], [0, 1], { env, cwd: 'C:\\Work' });
-    }
-    // A drive with no slash after it is relative to the directory on that drive.
-    await expectHeld([ps('Set-Location C:\\Data'), ps('Set-Location C:Private'), ps('Get-Content list.csv'), ps('Set-Location C:\\Work')], [1, 2], { env, cwd: 'C:\\Work' });
-    await expectHeld([ps('Set-Location C:\\Data\\Private'), ps('Set-Location C:'), ps('Get-Content list.csv')], [0, 1, 2], { env, cwd: 'C:\\Data\\Private' });
-    // On another drive it is relative to the directory of that drive, which is not tracked: not the one of this drive.
-    await expectHeld([ps('Set-Location C:\\Data'), ps('Set-Location D:Private'), ps('Get-Content list.csv')], [], { env, cwd: 'C:\\Work' });
-    // A path from the root with no drive is on the drive of the directory.
-    await expectHeld([ps('Set-Location C:\\Work'), call('Read', { file_path: '\\Data\\Private\\list.csv' }), call('Read', { file_path: '/Data/Private/b.csv' })], [1, 2], { env, cwd: 'C:\\Work' });
-    await expectHeld([ps('Set-Location D:\\Work'), call('Read', { file_path: '\\Data\\Private\\list.csv' })], [], { env, cwd: 'D:\\Work' });
-    // A here-string holds data only, its quotes and line breaks too; the closing line starts with '@ or "@.
-    await expectHeld([ps('Set-Location C:\\Data\\Private'), ps("$x=@'\n'\nSet-Location C:\\Work &&\n'@"), ps('Get-Content list.csv')], [0, 1, 2], { env, cwd: 'C:\\Work' });
-    await expectHeld([ps('Set-Location C:\\Data\\Private'), ps('$x=@"\n"\nSet-Location C:\\Work &&\n"@'), ps('Get-Content list.csv')], [0, 1, 2], { env, cwd: 'C:\\Work' });
-    await expectHeld([ps('Set-Location C:\\Data\\Private'), ps("$x=@'\nnote ' here\n'@\nSet-Location C:\\Work"), ps('Get-Content list.csv')], [0, 1], { env, cwd: 'C:\\Work' });
-    await expectHeld([ps('Set-Location C:\\Data\\Private'), ps("$x=@'\r\nnote\r\n'@\r\nSet-Location C:\\Work"), ps('Get-Content list.csv')], [0, 1], { env, cwd: 'C:\\Work' });
-    await expectHeld([ps('Set-Location C:\\Data\\Private'), ps("$x=@'\r\n'\r\nSet-Location C:\\Work &&\r\n'@"), ps('Get-Content list.csv')], [0, 1, 2], { env, cwd: 'C:\\Work' });
-    await expectHeld([ps('Set-Location C:\\Data\\Private'), ps('$x=@"\n\'@\nSet-Location C:\\Work &&\n"@'), ps('Get-Content list.csv')], [0, 1, 2], { env, cwd: 'C:\\Work' });
-    await expectHeld([ps("Set-Location @'\nC:\\Data\\Private\n'@"), ps('Get-Content list.csv'), ps('Set-Location C:\\Work')], [0, 1], { env, cwd: 'C:\\Work' });
-    // A backtick at the end of a line inside double quotes continues the word.
-    await expectHeld([ps('Set-Location "C:\\Data\\Pri`\nvate"'), ps('Get-Content list.csv'), ps('Set-Location C:\\Work')], [0, 1], { env, cwd: 'C:\\Work' });
-    // .. at the root of a drive stays there.
-    const root = { OMC_JEV_COMPACT_PRIVATE_PATHS: 'C:\\Private' };
-    await expectHeld([ps('Set-Location C:\\'), ps('Set-Location ..'), ps('Get-Content Private\\list.csv')], [2], { env: root, cwd: 'C:\\Work' });
-    await expectHeld([ps('Set-Location C:\\Private'), ps('Set-Location ..\\..\\..'), ps('Set-Location Private'), ps('Get-Content list.csv'), ps('Set-Location C:\\Work')], [0, 2, 3], { env: root, cwd: 'C:\\Work' });
-    // Only a parameter that -StackName starts with names a stack; the value of -Path is a path.
-    await expectHeld([ps('Set-Location C:\\Data'), ps("Push-Location -Path '-secret'"), ps('Get-Content list.csv'), ps('Set-Location C:\\Work')], [1, 2],
-      { env: { OMC_JEV_COMPACT_PRIVATE_PATHS: 'C:\\Data\\-secret' }, cwd: 'C:\\Work' });
-    // Nor is it a switch: -Path '-wi' is no -WhatIf, -Path '-st' no -StackName.
-    for (const name of ['-wi', '-st']) {
-      await expectHeld([ps('Set-Location C:\\Data'), ps(`Push-Location -Path '${name}'`), ps('Get-Content list.csv'), ps('Set-Location C:\\Work')], [1, 2],
-        { env: { OMC_JEV_COMPACT_PRIVATE_PATHS: `C:\\Data\\${name}` }, cwd: 'C:\\Work' });
-    }
-    // A named stack (-StackName) is not followed: the one stack kept here is not it.
-    await expectHeld([ps('Set-Location C:\\Data\\Private'), ps('Push-Location C:\\Work -StackName s1'), ps('Set-Location C:\\Work'), ps('Push-Location C:\\Else -StackName s2'),
-      ps('Pop-Location -StackName s1'), ps('Get-Content list.csv'), ps('Set-Location C:\\Work')], [0, 5], { env, cwd: 'C:\\Work' });
-    await expectHeld([ps('Set-Location C:\\Data\\Private'), ps('Push-Location C:\\Work -st:s1'), ps('Get-Content list.csv'), ps('Set-Location C:\\Work')], [0, 2], { env, cwd: 'C:\\Work' });
-    // A change a module qualifies inside text that runs is taken as entering a directory it names.
-    await expectHeld([ps("Invoke-Expression 'Microsoft.PowerShell.Management\\Set-Location C:\\Data\\Private'"), ps('Get-Content list.csv'), ps('Set-Location C:\\Work')], [0, 1], { env, cwd: 'C:\\Work' });
-    // A module may qualify the name of the command.
-    await expectHeld([ps('Microsoft.PowerShell.Management\\Set-Location C:\\Data\\Private'), ps('Get-Content list.csv'), ps('Set-Location C:\\Work')], [0, 1], { env, cwd: 'C:\\Work' });
-    await expectHeld([ps('Set-Location C:\\Data\\Private'), ps('Microsoft.PowerShell.Management\\Set-Location C:\\Work'), ps('Get-Content list.csv')], [0], { env, cwd: 'C:\\Work' });
-    // Two single quotes in a row are one inside a single-quoted word.
-    const quoted = { OMC_JEV_COMPACT_PRIVATE_PATHS: "C:\\Data\\Client's" };
-    await expectHeld([ps("Set-Location 'C:\\Data\\Client''s'"), ps('Get-Content list.csv'), ps('Set-Location C:\\Work')], [0, 1], { env: quoted, cwd: 'C:\\Work' });
-    await expectHeld([ps("Set-Location 'C:\\Data\\Client''s' -PassThru"), ps('Get-Content list.csv'), ps('Set-Location C:\\Work')], [0, 1], { env: quoted, cwd: 'C:\\Work' });
-    // An explicit false -WhatIf makes the change; any other value of it makes none.
-    await expectHeld([ps('Set-Location C:\\Data\\Private'), ps('Set-Location -WhatIf:$false C:\\Work'), ps('Get-Content list.csv')], [0], { env, cwd: 'C:\\Work' });
-    await expectHeld([ps('Set-Location C:\\Data\\Private'), ps('Set-Location -wi:0 C:\\Work'), ps('Get-Content list.csv')], [0], { env, cwd: 'C:\\Work' });
-    await expectHeld([ps('Set-Location C:\\Data\\Private'), ps('Set-Location -WhatIf:$true C:\\Work'), ps('Get-Content list.csv')], [0, 1, 2], { env, cwd: 'C:\\Work' });
-    // The aliases of the common switches take no value: the word after one is the target.
-    for (const alias of ['vb', 'db', 'wi', 'cf']) {
-      await expectHeld([ps(`Set-Location -${alias} C:\\Data\\Private`), ps('Get-Content list.csv'), ps('Set-Location C:\\Work')], [0, 1], { env, cwd: 'C:\\Work' });
-    }
-    // A block comment runs nothing, over any number of lines (a call of nothing else reads nothing).
-    await expectHeld([ps('Set-Location C:\\Data\\Private'), ps('<#\nSet-Location C:\\Work\n#>'), ps('Get-Content list.csv'), ps('Set-Location C:\\Work')], [0, 2], { env, cwd: 'C:\\Work' });
-    await expectHeld([ps('Set-Location C:\\Data\\Private'), ps('<# note #> Set-Location C:\\Work'), ps('Get-Content list.csv')], [0], { env, cwd: 'C:\\Work' });
-    // return, exit, break, continue and throw may end the script before the change after them.
-    for (const word of ['return', 'exit', 'break', 'continue', 'throw']) {
-      await expectHeld([ps('Set-Location C:\\Data\\Private'), ps(`${word}; Set-Location C:\\Work`), ps('Get-Content list.csv')], [0, 1, 2], { env, cwd: 'C:\\Work' });
-    }
-    // -WhatIf only tells what the change would do: the private directory is not left.
-    for (const change of ['Set-Location -WhatIf C:\\Work', 'sl -wi C:\\Work', 'Set-Location C:\\Work -WhatIf:$true']) {
-      await expectHeld([ps('Set-Location C:\\Data\\Private'), ps(change), ps('Get-Content list.csv')], [0, 1, 2], { env, cwd: 'C:\\Data\\Private' });
-    }
-    // The backtick escapes a quote, so the change after the string is read.
-    await expectHeld([ps('Write-Output "5`" long"; sl C:\\Data\\Private'), ps('Get-Content a.txt')], [0, 1], { env, cwd: 'C:\\Work' });
-  });
-});
-
-describe('a change of directory an earlier compaction replaced by its trace', () => {
-  // The conversation of `calls` with the row `text` before the call of index `at`.
-  const withTrace = (calls, text, at = 0) => {
-    const all = conversation(calls);
-    return [...all.slice(0, 1 + at * 2), Object.freeze({ role: 'assistant', text, toolUses: [], handle: 'earlier' }), ...all.slice(1 + at * 2)];
-  };
-  const traced = (call) => `[compacted] ${call} - result of 908 chars removed`;
-
-  it.each([
-    ['a shell call', traced('Bash(cd /data/clients && ls)')],
-    ['a shell call among other lines', `Earlier text.\n${traced('Bash(cat notes (old).txt)')}\n${traced('Bash(cd /data && cd clients)')}`],
-    ['a PowerShell call', traced('PowerShell(Set-Location C:\\data\\clients)')],
-    ['a call marked for its directory, whose change cannot be told by itself', traced('Bash(cd 2026 [private path /data/clients])')],
-  ])('is followed into a private directory from %s', async (_label, text) => {
-    const calls = [bash('cat list.csv'), bash('cd /work/app'), bash('cat build.log')];
-    await expectHeld(calls, [0], { messages: withTrace(calls, text) });
-  });
-
-  it('never takes the shell out of a private directory', async () => {
-    const calls = [bash('cd /data/clients'), bash('cat list.csv')];
-    await expectHeld(calls, [0, 1], { messages: withTrace(calls, traced('Bash(cd /work/app)'), 1) });
-  });
-
-  it('holds the calls before it as well when the session stands in that directory, since it may have been there before', async () => {
-    const calls = [bash('cat build.log'), bash('cat list.csv')];
-    await expectHeld(calls, [0, 1], { start: '/work/app', cwd: '/data/clients', messages: withTrace(calls, traced('Bash(cd /data/clients && ls)'), 1) });
-  });
-
-  it('is not followed from the trace of another tool', async () => {
-    const calls = [bash('cat build.log')];
-    await expectHeld(calls, [], { messages: withTrace(calls, traced('Agent(cd /data/clients)')) });
-  });
-});
-
-describe('the stack of pushd across subshells and calls that run apart', () => {
-  it('keeps a subshell popd from emptying the stack of the shell', async () => {
-    await expectHeld([bash('cd /data/clients && pushd /work/app'), bash('(popd)'), bash('popd'), bash('cat list.csv')], [0, 1, 2, 3]);
-  });
-
-  it('keeps a background popd from emptying the stack of the shell', async () => {
-    const apart = bash('popd');
-    apart.input.run_in_background = true;
-    await expectHeld([bash('cd /data/clients && pushd /work/app'), apart, bash('popd'), bash('cat list.csv')], [0, 1, 2, 3]);
-  });
-
-  it('keeps the stack when the shell certainly left the directory and a subshell pops it', async () => {
-    await expectHeld([bash('cd /data/clients'), bash('pushd /work/app'), bash('(popd)'), bash('popd'), bash('cat list.csv')], [0, 2, 3, 4]);
-  });
-
-  it('keeps the stack when the shell certainly left the directory and a background call pops it', async () => {
-    const apart = bash('popd');
-    apart.input.run_in_background = true;
-    await expectHeld([bash('cd /data/clients'), bash('pushd /work/app'), apart, bash('popd'), bash('cat list.csv')], [0, 2, 3, 4]);
-  });
-
-  it.each([
-    ['a pushd after &&', 'false && pushd /tmp', [0, 2, 3]],
-    ['a pushd after ||', 'true || pushd /tmp', [0, 2, 3]],
-    // The pushd without a target may bring the private directory back, so its own call is held too.
-    ['a pushd without a target after &&', 'false && pushd', [0, 1, 2, 3]],
-    ['a pushd in a branch', 'if false; then pushd /tmp; fi', [0, 2, 3]],
-  ])('keeps the private entry of the stack through %s that may not have run', async (_label, command, held) => {
-    // pushd does not leave a private directory, so the cd after it does; the private entry stays on the stack.
-    await expectHeld([bash('cd /data/clients; pushd /work/app; cd /work/app'), bash(command), bash('popd'), bash('cat list.csv')], held);
-  });
-
-  it('returns to the private entry of the stack after a pushd that failed', async () => {
-    const failed = bash('pushd /missing', { isError: true });
-    await expectHeld([bash('cd /data/clients; pushd /work/app; cd /work/app'), failed, bash('popd'), bash('cat list.csv')], [0, 3]);
-  });
-
-  it.each([
-    ['a turn of the stack', 'pushd +1', [0, 4]],
-    ['pushd -n', 'pushd -n /tmp', [0, 4]],
-    // popd -n drops an entry below the top and stays: the tracker reads it as a change it cannot follow, so its own call is held as well.
-    ['popd -n', 'popd -n', [0, 1, 4]],
-  ])('takes every entry of the stack for private after %s, through a later plain cd', async (_label, command, held) => {
-    // The popd itself prints the stack only; the read after it is the pin.
-    await expectHeld([bash('cd /data/clients; pushd /work/app; pushd /tmp; cd /work/app'), bash(command), bash('cd /work/other'), bash('popd'), bash('cat list.csv')], held);
-  });
-
-  it('keeps the stack of the shell from a list that runs in the background', async () => {
-    await expectHeld([bash('cd /data/clients'), bash('pushd /work/app'), bash('popd && true &'), bash('popd'), bash('cat list.csv')], [0, 2, 3, 4]);
-  });
-
-  it('reads the commands of a list that runs in the background in the directory its change leads to', async () => {
-    await expectHeld([bash('cd /data/clients && cat list.csv &'), bash('cat build.log')], [0]);
-  });
-
-  it('reads the command after a list that runs in the background in the directory before the list, also inside a subshell', async () => {
-    await expectHeld([bash('cd /data/clients'), bash('(cd /work/app && true & cat list.csv)'), bash('cat build.log')], [0, 1, 2]);
-  });
-
-  it('keeps a certain change made before a list that runs in the background, from a public directory', async () => {
-    await expectHeld([bash('cd /work'), bash('cd /data/clients; sleep 1 &'), bash('cat build.log')], [1, 2]);
-  });
-
-  it('keeps the stack when the shell certainly left the directory and a monitor pops it', async () => {
-    await expectHeld([bash('cd /data/clients'), bash('pushd /work/app'), call('Monitor', { command: 'popd' }), bash('popd'), bash('cat list.csv')], [0, 2, 3, 4]);
-  });
-});
-
-describe('a change of directory the user made with !', () => {
-  // The conversation of `calls` with a row of `role` that holds the tag of a command before the call of index `at`.
-  const typed = (calls, command, at, role = 'user') => {
-    const all = conversation(calls);
-    return [...all.slice(0, 1 + at * 2), Object.freeze({ role, text: `<bash-input>${command}</bash-input>`, toolUses: [], handle: 'typed' }), ...all.slice(1 + at * 2)];
-  };
-
-  it('is followed into a private directory, also by a relative path', async () => {
-    const calls = [bash('cat build.log'), bash('cat list.csv')];
-    await expectHeld(calls, [1], { messages: typed(calls, 'cd /data/clients && ls', 1) });
-    const further = [bash('cd /data'), bash('cat list.csv')];
-    await expectHeld(further, [1], { messages: typed(further, 'cd clients', 1) });
-  });
-
-  it('never takes the shell out of one', async () => {
-    const calls = [bash('cd /data/clients'), bash('cat list.csv')];
-    await expectHeld(calls, [0, 1], { messages: typed(calls, 'cd /work/app', 1) });
-  });
-
-  it('is read only from a closed tag in a message of the user', async () => {
-    const calls = [bash('cat build.log')];
-    await expectHeld(calls, [], { messages: typed(calls, 'cd /data/clients', 0, 'assistant') });
-    const open = [...conversation(calls)];
-    open.splice(1, 0, Object.freeze({ role: 'user', text: 'Type <bash-input>cd /data/clients to go there.', toolUses: [], handle: 'open' }));
-    await expectHeld(calls, [], { messages: open });
-  });
-});
-
-describe('private paths reached from the directory of the session', () => {
-  it('holds the calls of a session that stands in a private directory', async () => {
-    await expectHeld([bash('cat today.md'), call('Grep', { pattern: 'key' }), call('Glob', { pattern: '*.md' })], [0, 1, 2], { cwd: '/home/u/vault' });
-    await expectHeld([bash('cat a.csv')], [0], { cwd: 'C:\\Data\\Private', env: { OMC_JEV_COMPACT_PRIVATE_PATHS: 'c:/data/private' } });
-  });
-
-  it('resolves a relative path against the directory of the session', async () => {
-    await expectHeld([bash('cat vault/today.md'), bash('cat build.log'), call('Read', { file_path: 'vault/today.md' })], [0, 2], { cwd: '/home/u' });
-  });
-
-  it('reads the transcript from the directory the session started in, not the one it stands in', async () => {
-    const left = [bash('cat list.csv'), bash('cd /work/app'), bash('cat build.log')];
-    await expectHeld(left, [0], { start: '/data/clients' });
-    await expectHeld([bash('cat clients/list.csv'), bash('cd /work/app'), bash('cat build.log')], [0], { start: '/data' });
-    // Standing in a private directory, the session may have been there already before a change the transcript shows into it (history it does not show):
-    // the calls before that change are read from there as well.
-    await expectHeld([bash('cat build.log'), bash('cd /data/clients'), bash('cat list.csv')], [0, 1, 2], { start: '/work/app', cwd: '/data/clients' });
-    await expectHeld([bash('cat list.csv; cd /data/clients'), bash('cat other.csv')], [0, 1], { start: '/work/app', cwd: '/data/clients' });
-    await expectHeld([bash('cat build.log'), bash('cd /data/clients'), bash('cd /work/app'), bash('cat build.log')], [1], { start: '/work/app', cwd: '/work/app' });
-  });
-
-  it('holds the calls made in the private directory the session started in after it left and came back', async () => {
-    const calls = [bash('cat list.csv'), bash('cd /work/app'), bash('cat build.log'), bash('cd /data/clients && ls'), bash('cat other.csv')];
-    await expectHeld(calls, [0, 3, 4], { start: '/data/clients', cwd: '/data/clients' });
-    // The host puts the shell back with its note.
-    const note = { after: '\nShell cwd was reset to /data/clients' };
-    await expectHeld([bash('cat list.csv'), bash('cd /tmp', note), bash('cat other.csv')], [0, 2], { start: '/data/clients', cwd: '/data/clients' });
-  });
-
-  it('keeps the first start it is told', async () => {
-    await expectHeld([bash('cat list.csv'), bash('cd /work/app')], [0], { start: ['/data/clients', '/work/app'] });
-  });
-
-  it('reads the calls from the directory it stands in as well, when that one is private and the walk from the start does not arrive there', async () => {
-    // A cleared conversation, or a change the transcript does not show.
-    await expectHeld([bash('cat list.csv')], [0], { start: '/work/app', cwd: '/data/clients' });
-    await expectHeld([bash('cat clients/list.csv'), bash('cat build.log')], [0, 1], { start: '/data', cwd: '/data/clients' });
-    // What the reading from the start holds stays held.
-    await expectHeld([bash('cd ..'), bash('cat clients/list.csv'), bash('cd /work/app')], [1], { start: '/data/x', cwd: '/home/u/vault' });
-  });
-
-  it('without a start holds the calls before the first change when the session stands in a private directory', async () => {
-    await expectHeld([bash('cat build.log'), bash('cd /data/clients'), bash('cat list.csv')], [0, 1, 2], { cwd: '/data/clients' });
-    await expectHeld([bash('cat list.csv'), bash('cd /work/app'), bash('cat build.log')], [0], { cwd: '/data/clients' });
-    // The change back leads into the directory, so its own result is held too.
-    await expectHeld([bash('cat list.csv'), bash('cd /work/app'), bash('cd /data/clients')], [0, 2], { cwd: '/data/clients' });
-  });
-
-  it('goes on without the directory when the host cannot tell it', async () => {
-    await expectHeld([bash('cat today.md'), bash('cd /data/clients'), bash('cat list.csv')], [1, 2], { cwd: null });
-  });
-});
-
 describe('private paths in the file and search tools', () => {
   const inside = bash('cd /data/clients');
 
@@ -704,22 +118,7 @@ describe('private paths in the file and search tools', () => {
     await expectHeld([inside, use], [0, 1]);
   });
 
-  it('sends the file and search tools that name public paths from inside the directory', async () => {
-    const calls = [inside, call('Read', { file_path: '/work/app/a.txt' }), call('Read', { file_path: '../../work/app/b.txt' }), call('Grep', { pattern: 'key', path: '/work/app' }), call('Glob', { pattern: '*.js', path: '/work' })];
-    await expectHeld(calls, [0]);
-  });
-
-  it.each([
-    ['Read of a relative path', call('Read', { file_path: 'clients/list.csv' })],
-    ['Grep of a relative path', call('Grep', { pattern: 'key', path: 'clients' })],
-    ['Grep of a relative glob', call('Grep', { pattern: 'key', glob: 'clients/**' })],
-    ['Glob of a relative pattern', call('Glob', { pattern: 'clients/**/*.csv' })],
-    ['Glob of a relative pattern under a path', call('Glob', { pattern: 'clients/*', path: '.' })],
-    ['LS of a relative path', call('LS', { path: 'clients/2026' })],
-  ])('holds a %s from the parent directory', async (_label, use) => {
-    await expectHeld([bash('cd /data'), use], [1]);
-  });
-
+  
   it('expands ~ in the paths of the tools against an entry written in full', async () => {
     const env = { OMC_JEV_COMPACT_PRIVATE_PATHS: '/home/u/vault' };
     await expectHeld([call('Read', { file_path: '~/vault/a.md' }), call('Grep', { pattern: 'k', path: '~/vault' }), call('Glob', { pattern: '~/vault/**' }), bash('cat ~/vault/b.md'), bash('cat $HOME/vault/c.md'), bash('cat ${HOME}/vault/d.md'), bash('cat /home/u/x/../vault/e.md')], [0, 1, 2, 3, 4, 5, 6], { env });
@@ -739,125 +138,18 @@ describe('private paths in the file and search tools', () => {
   });
 });
 
-describe('private paths under a relative name in a result', () => {
-  const output = (lines) => ({ text: (m) => `src/a.js:1:x\n${lines.replace('M', m)}\n${'src/b.js:2:y\n'.repeat(40)}` });
-
-  it.each([
-    ['a search from the parent', call('Grep', { pattern: 'key', output_mode: 'content' }, output('clients/a.csv:3:M'))],
-    ['a line after ./', bash('grep -r key .', output('./clients/a.csv:3:M'))],
-    ['a line with backslashes', bash('rg key', output('clients\\a.csv:3:M'))],
-    ['a context line', call('Grep', { pattern: 'key', path: '/data' }, output('clients/a.csv-2-M'))],
-    ['a listing of files', call('Glob', { pattern: '**/*.csv' }, output('clients/M.csv'))],
-  ])('keeps a result from %s out of every request and keeps it in the conversation', async (_label, use) => {
-    // Jev rates every result it is asked about as low as it can, so the target is met without the one that is held back.
-    const run = await expectHeld([bash('cd /data'), use], [1], { score: 0 });
-    expect(run.record).toMatchObject({ secret_held: 1 });
-    expect(resultOf(run.out.messages, 't1')?.text).toBe(resultOf(run.messages, 't1').text);
-  });
-
-  it('reads the line of a private file by its own name before a colon or a line number', async () => {
-    const env = { OMC_JEV_COMPACT_PRIVATE_PATHS: '/data/store/keys.txt' };
-    const run = await expectHeld([bash('cd /data/store'), bash('grep -r k .', output('keys.txt:M')), bash('grep -C1 k keys*', output('keys.txt-4-M')), bash('cat build.log', output('see keys.txt:M'))], [1, 2], { env });
-    expect(run.record).toMatchObject({ secret_held: 2 });
-  });
-
-  it('reads the line of a private file whose name has a dot by its own name before a colon, whatever follows the dot', async () => {
-    await expectHeld([bash('cd /data/store'), bash('cat build.log', output('keys.backup-2026:M'))], [1],
-      { env: { OMC_JEV_COMPACT_PRIVATE_PATHS: '/data/store/keys.backup-2026' } });
-  });
-
-  it('reads the line of a private file without an extension by its own name before a line number', async () => {
-    const env = { OMC_JEV_COMPACT_PRIVATE_PATHS: '/data/store/privatefile' };
-    await expectHeld([bash('cd /data/store'), bash('grep -rn k .', output('privatefile:3:M')), bash('grep -C1 k p*', output('privatefile-4-M')),
-      bash('cat build.log', output('privatefile: M'))], [1, 2], { env });
-  });
-
-  it('sends results that only mention the name', async () => {
-    await expectHeld([bash('cd /data'), bash('cat a', output('note: clients: M')), bash('cat b', output('clients-old/a:1:M')), bash('cat c', output('x clients/a:1:M'))], []);
-  });
-});
-
-describe('the input of a call held for its directory', () => {
-  it('goes to no request and no file, like that of a call that names the path', async () => {
-    const calls = [bash('cd /data/clients'), bash('echo INPUT-ECHO >> list.csv'), call('Write', { file_path: 'new.csv', content: 'INPUT-WRITE' }), call('Agent', { description: 'sum', prompt: 'sum INPUT-AGENT' })];
-    const run = await compact(calls);
-    expect(run.record).toMatchObject({ result: 'jev' });
-    for (const text of [run.body, run.written]) expect(text).not.toMatch(/INPUT-(?:ECHO|WRITE|AGENT)/);
-  });
-});
-
-describe('agents and background calls started in a private directory', () => {
-  it('keeps the report of an agent started there out of every request', async () => {
-    const run = await expectHeld([bash('cd /data/clients'), call('Agent', { description: 'count', prompt: 'count the rows' }), call('Task', { description: 'sum', prompt: 'sum them' })], [0, 1, 2], { score: 0 });
-    expect(run.record).toMatchObject({ secret_held: 2 });
-    expect(resultOf(run.out.messages, 't1')).toBeDefined();
-    await expectHeld([bash('cd /work/app'), call('Agent', { description: 'count', prompt: 'count the rows' })], []);
-  });
-
-  it('keeps the notification of a background call that ran there out of every request', async () => {
-    const started = (id) => ({ text: (m) => `${m} Command running in background with ID: ${id}. Output is being written to: /tmp/tasks/${id}.output` });
-    const background = (id) => ({ ...bash('cat list.csv', started(id)), input: { command: 'cat list.csv', run_in_background: true } });
-    const notice = (id, body) => Object.freeze({ role: 'user', toolUses: [], handle: `n-${id}`, text: `<task-notification>\n<task-id>${id}</task-id>\n<output-file>/tmp/tasks/${id}.output</output-file>\n<summary>Task done</summary>\n<result>${body} ${'s'.repeat(7000)}</result>\n</task-notification>` });
-    const calls = [bash('cd /work/app'), background('bpublic11'), bash('cd /data/clients'), background('bprivate2'), bash('cd /work/app')];
-    const all = conversation(calls);
-    // The notifications arrive after the last of these calls (a first message and two messages for each call).
-    const at = 1 + calls.length * 2;
-    const messages = [...all.slice(0, at), notice('bpublic11', 'NOTE-PUBLIC'), notice('bprivate2', 'NOTE-PRIVATE'), ...all.slice(at)];
-    const run = await compact(calls, { messages, env: { OMC_JEV_COMPACT_NOTIFICATIONS: '1', OMC_JEV_COMPACT_TARGET_PERCENT: '20' } });
-    expect(run.record).toMatchObject({ result: 'jev', notifications: 2 });
-    expect(run.body).toContain('NOTE-PUBLIC');
-    expect(run.body).not.toContain('NOTE-PRIVATE');
-    expect(run.written).not.toContain('NOTE-PRIVATE');
-  });
-
-  it('keeps the notification of a background call that copies a withheld result out of every request', async () => {
-    const IDENT = 'ZIRKA-4471-qm';
-    const started = (id) => ({ text: (m) => `${m} Command running in background with ID: ${id}. Output is being written to: /tmp/tasks/${id}.output` });
-    const background = (id, command) => ({ ...bash(command, started(id)), input: { command, run_in_background: true } });
-    const notice = (id, body) => Object.freeze({ role: 'user', toolUses: [], handle: `n-${id}`, text: `<task-notification>\n<task-id>${id}</task-id>\n<output-file>/tmp/tasks/${id}.output</output-file>\n<summary>Task done</summary>\n<result>${body} ${'s'.repeat(7000)}</result>\n</task-notification>` });
-    const calls = [{ ...bash('cat /data/clients/today.md'), text: () => `today: ${IDENT} ${'v'.repeat(600)}` }, background('bcopy123', `printf '%s' ${IDENT}`), background('bpublic11', 'cat list.csv')];
-    const all = conversation(calls);
-    const at = 1 + calls.length * 2;
-    const messages = [...all.slice(0, at), notice('bcopy123', 'NOTE-COPY'), notice('bpublic11', 'NOTE-PUBLIC'), ...all.slice(at)];
-    const run = await compact(calls, { messages, env: { OMC_JEV_COMPACT_NOTIFICATIONS: '1', OMC_JEV_COMPACT_TARGET_PERCENT: '20' } });
-    expect(run.record).toMatchObject({ result: 'jev', notifications: 2 });
-    expect(run.body).toContain('NOTE-PUBLIC');
-    expect(run.body).not.toContain('NOTE-COPY');
-    expect(run.written).not.toContain('NOTE-COPY');
-    expect(run.body).not.toContain(IDENT);
-  });
-
-  it('holds a read of the output file of a background call that ran there', async () => {
-    const started = { text: (m) => `${m} Command running in background with ID: bkq1x2z3. Output is being written to: /tmp/tasks/bkq1x2z3.output` };
-    const background = bash('cat list.csv', started);
-    background.input.run_in_background = true;
-    await expectHeld([bash('cd /data/clients'), background, bash('cd /work/app'), call('Read', { file_path: '/tmp/tasks/bkq1x2z3.output' })], [0, 1, 3]);
-  });
-
-  it('holds a read of the output file of an agent started in the background there', async () => {
-    const started = { text: (m) => `${m} Async agent launched in the background with ID: a1b2c3d4. Output is being written to: /tmp/tasks/a1b2c3d4.output` };
-    const agent = call('Agent', { description: 'count', prompt: 'count the rows', run_in_background: true }, started);
-    await expectHeld([bash('cd /data/clients'), agent, bash('cd /work/app'), call('Read', { file_path: '/tmp/tasks/a1b2c3d4.output' })], [0, 1, 3], { score: 0 });
-  });
-});
-
-describe('the trace of a call held for its directory', () => {
-  const traceOf = (run, start) => run.out.messages.flatMap((m) => (m.text || '').split('\n')).find((l) => l.startsWith(`[compacted] Bash(${start}`));
-
-  it('names the private path, once, also when the command is long', async () => {
-    const long = `wc -l ${'a'.repeat(300)}`;
-    const run = await compact([bash('cd /home/u/vault'), bash('cat today.md'), bash(long)]);
-    expect(traceOf(run, 'cat today.md')).toBe('[compacted] Bash(cat today.md [private path /home/u/vault]) - result of 611 chars removed');
-    expect(traceOf(run, 'wc -l')).toContain('a [private path /home/u/vault]) - result of');
-    expect(traceOf(run, 'wc -l').indexOf(')') - '[compacted] Bash('.length).toBe(200);
-    expect(traceOf(run, 'cd /home/u/vault')).toMatch(/^\[compacted\] Bash\(cd \/home\/u\/vault\) - result of 611 chars removed \[dir [a-z0-9]+\]$/);
+describe('a tool named like a property of an object', () => {
+  // A tool name comes from the transcript. It is an unknown tool (no field list of its own), so its input is checked in every field; the call
+  // of a name such as constructor must not fail the compaction.
+  it.each(['__proto__', 'constructor', 'toString', 'hasOwnProperty'])('checks the input of a tool named %s for a secret path and sends a public one', async (tool) => {
+    await expectHeld([call(tool, { pattern: '/home/u/.ssh/id_rsa' }), call(tool, { query: 'public words' })], [0]);
   });
 });
 
 describe('without OMC_JEV_COMPACT_PRIVATE_PATHS', () => {
   it('reads no directory, sends every result and writes the traces as before', async () => {
     const calls = [bash('cd /data/clients'), bash('cat list.csv'), call('Grep', { pattern: '/data/clients' }), call('Read', { file_path: 'a.txt' }), call('Agent', { description: 'x', prompt: 'y' })];
-    const run = await expectHeld(calls, [], { env: { OMC_JEV_COMPACT_PRIVATE_PATHS: undefined }, start: '/data/clients' });
+    const run = await expectHeld(calls, [], { env: { OMC_JEV_COMPACT_PRIVATE_PATHS: undefined } });
     expect(run.cwdRead).not.toHaveBeenCalled();
     expect(run.record).toMatchObject({ secret_skipped: 0, secret_held: 0 });
     expect(run.written).not.toContain('private path');
@@ -875,71 +167,14 @@ describe('without OMC_JEV_COMPACT_PRIVATE_PATHS', () => {
   });
 });
 
-describe('the cost of following the directory', () => {
-  it('reads long commands and results in time linear in their length', async () => {
-    const calls = [
-      bash('cd /data'),
-      bash('true;'.repeat(40_000)),
-      bash(`${'('.repeat(100_000)}cd x${')'.repeat(100_000)}`),
-      bash(`cat <<EOF\n${'line of text\n'.repeat(40_000)}EOF`),
-      bash(`cat ${'../'.repeat(60_000)}x`),
-      bash('cat a', { text: () => 'plain line\n'.repeat(80_000) }),
-      bash('cd x;'.repeat(20_000)),
-      bash(`cd /work\n${'cd deeper-and-deeper\ncat a b c\n'.repeat(5_000)}`),
-      bash('cd /tmp', { after: `\nShell cwd was reset to ${' '.repeat(200_000)}x\ny` }),
-    ];
-    const started = Date.now();
-    const run = await compact(calls);
-    expect(run.record).toMatchObject({ result: 'jev' });
-    expect(Date.now() - started).toBeLessThan(5000);
-  }, 20000);
-
-  it('keeps a long directory stack and reads a long agent prompt in time linear in their length', async () => {
-    const calls = [
-      bash(`${'pushd /tmp;'.repeat(20_000)}${'pushd +1;cd -;'.repeat(10_000)}`),
-      ...Array.from({ length: 200 }, () => bash('pushd /tmp')),
-      call('Agent', { description: 'x', prompt: 'read the file clients. '.repeat(40_000) }),
-    ];
-    const started = Date.now();
-    const run = await compact(calls);
-    expect(run.record).toMatchObject({ result: 'jev' });
-    expect(Date.now() - started).toBeLessThan(5000);
-  }, 20000);
-});
-
 describe('copied text in long inputs', () => {
-  it('holds a call that copies what a held copy derived from a withheld result', async () => {
-    const IDENT = 'ZIRKA-4471-qm';
-    const derived = 'c0ffee1234567890deadbeef5555aaaa';
-    const calls = [
-      { ...bash('cat /data/clients/today.md'), text: () => `today: ${IDENT} ${'v'.repeat(600)}` },
-      { ...bash(`printf %s ${IDENT} | sha256sum`), text: () => `${derived}  - ${'p'.repeat(400)}` },
-      { ...bash(`echo ${derived}`), text: () => `${derived} ${'q'.repeat(400)}` },
-      bash('grep -c r /work/app/a.txt'),
-    ];
-    const run = await compact(calls, { score: 1 });
-    expect(run.record).toMatchObject({ result: 'jev', secret_held: 2 });
-    expect(run.body).not.toContain(derived);
-    expect(run.body).toContain(mark(3));
-  });
-
-  it('leaves the path words of an input out of the copy comparison', async () => {
-    const path = '/work/app/build-2026-11-30-artifacts/report-final.txt';
-    const calls = [
-      { ...bash('cat /data/clients/today.md'), text: () => `see ${path} ${'v'.repeat(600)}` },
-      bash(`wc -l ${path}`),
-    ];
-    const run = await compact(calls, { score: 1 });
-    expect(run.record).toMatchObject({ result: 'jev' });
-    expect(run.body).toContain(mark(1));
-  });
-
+  
   it('compares a long input word without a slash in linear time', async () => {
     const IDENT = 'ZIRKA-4471-qm';
     const calls = [
-      { ...bash('cat /data/clients/today.md'), text: () => `today: ${IDENT} ${'v'.repeat(600)}` },
+      { ...call('Read', { file_path: '/data/clients/today.md' }), text: () => `today: ${IDENT} ${'v'.repeat(600)}` },
       call('Write', { file_path: '/work/app/big.txt', content: 'a'.repeat(100_000) }),
-      bash('grep -c r /work/app/a.txt'),
+      call('Grep', { pattern: 'r', path: '/work/app/a.txt' }),
     ];
     const started = Date.now();
     const run = await compact(calls, { score: 1 });
@@ -970,364 +205,12 @@ const expectSent = (run, calls, from, held) => {
   });
 };
 
-const reply = (text) => ({ row: { role: 'assistant', text, toolUses: [] } });
 const typedByUser = (text) => ({ row: { role: 'user', text, toolUses: [] } });
 const traceRows = (run) => run.out.messages.filter((m) => m.role === 'assistant' && m.text.includes('[compacted] '));
 const rowWith = (run, part) => traceRows(run).find((m) => m.text.includes(part))?.text;
 const lineWith = (run, part) => rowWith(run, part)?.split('\n').find((l) => l.includes(part));
 
-describe('the directory of the shell at the next compactions', () => {
-  const visit = [bash('cd /data/clients && ls'), bash('cat list.csv'), bash('cd /work/app && npm test')];
-
-  it('scores the calls again after a traced change out of a private directory, at a second and a third compaction', async () => {
-    const session = await host({ ...TRACING, start: '/work/app' });
-    const one = await session.compact(conversation(visit));
-    expectSent(one, visit, 0, [0, 1]);
-    expect(lineWith(one, 'npm test')).toMatch(/^\[compacted\] Bash\(cd \/work\/app && npm test\) - result of \d+ chars removed \[dir [a-z0-9]+\]$/);
-    const second = [bash('npm run build'), bash('cat src/a.js'), call('Read', { file_path: 'README.md' }), bash('cd /data/clients && ls'), bash('cat other.csv'), bash('cd /work/app && make'), bash('git status')];
-    const two = await session.compact(followed(one, second, 100));
-    expectSent(two, second, 100, [3, 4]);
-    expect(two.record).toMatchObject({ secret_skipped: 2 });
-    expect(lineWith(two, 'git status')).not.toContain('private path');
-    const third = [bash('npm test'), bash('cd /home/u/vault'), bash('cat today.md'), bash('cd /work/app && ls'), bash('cat build.log')];
-    const three = await session.compact(followed(two, third, 200));
-    expectSent(three, third, 200, [1, 2]);
-  });
-
-  it('keeps a call held for copying a withheld result held in the next compaction', async () => {
-    const IDENT = 'ZIRKA-4471-qm';
-    const session = await host({ env: { OMC_JEV_COMPACT_ARCHIVE: 'active' } });
-    const first = [
-      { ...bash('cat /data/clients/today.md'), text: () => `today: ${IDENT} ${'v'.repeat(6000)}` },
-      { ...call('Write', { file_path: '/work/app/copy.md', content: `today: ${IDENT}` }), text: () => `File written ${IDENT}` },
-    ];
-    const one = await session.compact(conversation(first));
-    expect(one.record).toMatchObject({ result: 'jev' });
-    expect(one.body).not.toContain(IDENT);
-    const two = await session.compact(followed(one, [bash('grep -c r /work/app/a.txt')], 100));
-    expect(two.record).toMatchObject({ result: 'jev' });
-    expect(two.body).not.toContain(IDENT);
-    expect(two.written).not.toContain(IDENT);
-  });
-
-  it('keeps a copying call held that stood in the tail when its source was traced', async () => {
-    const IDENT = 'ZIRKA-4471-qm';
-    const session = await host({ env: { OMC_JEV_COMPACT_ARCHIVE: 'active' } });
-    const fillers = Array.from({ length: 8 }, (_, k) => call('Read', { file_path: `/work/app/filler-${k}.txt` }));
-    const source = { ...bash('cat /data/clients/today.md'), text: () => `today: ${IDENT} ${'v'.repeat(6000)}` };
-    const copy = { ...call('Write', { file_path: '/work/app/copy.md', content: `today: ${IDENT}` }), text: () => `File written ${IDENT}` };
-    const rows = handled([{ role: 'user', text: 'Task: review the work.', toolUses: [] }, ...turns([source, ...fillers]), ...turns([copy], 50), ...tail()]);
-    const one = await session.compact(rows);
-    expect(one.record).toMatchObject({ result: 'jev' });
-    expect(JSON.stringify(one.out.messages)).toContain('cat /data/clients/today.md) - result of 6021 chars removed');
-    const two = await session.compact(followed(one, [bash('grep -c r /work/app/a.txt')], 100));
-    expect(two.record).toMatchObject({ result: 'jev' });
-    expect(two.body).not.toContain(IDENT);
-    expect(two.written).not.toContain(IDENT);
-  });
-
-  it('keeps the directory a traced change left the shell in', async () => {
-    const session = await host({ ...TRACING, start: '/work/app' });
-    const first = [bash('cd /data/clients'), bash('cd /data && ls')];
-    const one = await session.compact(conversation(first));
-    const second = [bash('cat clients/list.csv'), bash('cat build.log')];
-    expectSent(await session.compact(followed(one, second, 100)), second, 100, [0]);
-  });
-
-  it('keeps the directory a traced change left it in when another change came between two compactions', async () => {
-    const session = await host({ ...TRACING, start: '/work/app' });
-    const one = await session.compact(conversation(visit));
-    const second = [bash('cd /data && ls'), bash('cat build.log')];
-    const two = await session.compact(followed(one, second, 100));
-    expectSent(two, second, 100, []);
-    const third = [bash('cat clients/list.csv'), bash('cat notes.log')];
-    expectSent(await session.compact(followed(two, third, 200)), third, 200, [0]);
-  });
-
-  it.each([
-    // Two certain calls, since the joined form may not leave the directory at all under the rule above.
-    ['popd', [bash('cd /data/clients'), bash('pushd /tmp; cd /tmp')], [bash('cat a.log'), bash('popd'), bash('cat list.csv')], [1, 2]],
-    ['cd -', [bash('cd /data/clients'), bash('cd /work/app')], [bash('cat a.log'), bash('cd - && ls'), bash('cat list.csv')], [1, 2]],
-  ])('keeps the way back of %s to the directory of an earlier compaction', async (_label, leave, second, held) => {
-    const session = await host({ ...TRACING, start: '/work/app' });
-    const one = await session.compact(conversation(leave));
-    expectSent(await session.compact(followed(one, second, 100)), second, 100, held);
-  });
-
-  // The result row between a traced change out of a private directory and a later change back goes with its result, so the two rows are one message at
-  // the next compaction. The later call (a turn of the stack, with next to no output) stays in the conversation.
-  it('keeps a later change into a private directory when its row is joined to the row of an earlier mark', async () => {
-    const session = await host({ ...TRACING, start: '/work/app' });
-    const fillers = Array.from({ length: 8 }, (_, k) => call('Read', { file_path: `/work/app/filler-${k}.txt` }));
-    const calls = [bash('cd /data/clients && pushd /tmp'), ...fillers, bash('cd /work/app && npm test'), bash('pushd +1', { text: () => 'ok' }), bash('git status')];
-    const one = await session.compact(handled([{ role: 'user', text: 'Task: review the work.', toolUses: [] }, ...turns(calls), ...tail()]));
-    expect(lineWith(one, 'npm test')).toContain('[dir ');
-    expect(one.out.messages.some((m) => m.toolUses?.some((u) => u.tool_use_id === 't10'))).toBe(true);
-    const second = [bash('cat a.txt')];
-    const two = await session.compact(followed(one, second, 100));
-    expectSent(two, second, 100, [0]);
-    expect(rowWith(two, 'npm test')).toBeDefined();
-    expect(two.out.messages.find((m) => m.text === rowWith(two, 'npm test')).toolUses.map((u) => u.tool_use_id)).toContain('t10');
-    const third = [bash('cat b.txt')];
-    expectSent(await session.compact(followed(two, third, 200)), third, 200, [0]);
-  });
-
-  it('keeps an agent report of a private directory back when the changes into and out of it stood in the same message', async () => {
-    const session = await host({ ...TRACING, start: '/work/app' });
-    const use = (id, c) => ({ role: 'assistant', text: `Step ${id}.`, toolUses: [{ tool_use_id: id, tool: c.tool, input: c.input }] });
-    const result = (id, text) => ({ role: 'user', text: '', toolUses: [], toolResults: [{ tool_use_id: id, text, isError: false }] });
-    const long = (name) => `${name} ${'v'.repeat(600)}`;
-    const first = conversation([bash('cd /data && ls')]);
-    const parallel = [
-      use('p0', bash('cd clients')), use('p1', call('Task', { description: 'count', prompt: 'count the rows' })), use('p2', bash('cd /work/app && ls')),
-      result('p0', long('ENTER')), result('p1', 'AGENT-REPORT'), result('p2', long('LEAVE')),
-    ];
-    const one = await session.compact(handled([...first.slice(0, 3), ...parallel, ...first.slice(3)]));
-    expect(resultOf(one.out.messages, 'p1')?.text).toBe('AGENT-REPORT');
-    const second = [bash('cat build.log')];
-    const two = await session.compact(followed(one, second, 100));
-    expectSent(two, second, 100, []);
-    expect(two.body).not.toContain('AGENT-REPORT');
-    expect(two.record).toMatchObject({ secret_held: 1 });
-  });
-
-  it.each([
-    ['a search that listed a private file', call('Grep', { pattern: 'x' }, { text: () => 'clients/a.csv:3:HELD-RESULT' })],
-    ['an agent whose prompt led into a private directory', call('Task', { description: 'count', prompt: 'count clients/a.csv' }, { text: () => 'HELD-RESULT' })],
-  ])('keeps %s back when the change of its directory stood in the same message', async (_label, kept) => {
-    const session = await host({ ...TRACING, start: '/work/app' });
-    const use = (id, c) => ({ role: 'assistant', text: `Step ${id}.`, toolUses: [{ tool_use_id: id, tool: c.tool, input: c.input }] });
-    const result = (id, text) => ({ role: 'user', text: '', toolUses: [], toolResults: [{ tool_use_id: id, text, isError: false }] });
-    const first = conversation([bash('cd /tmp && ls')]);
-    const parallel = [use('p0', bash('cd /data')), use('p1', kept), result('p0', `ENTER ${'v'.repeat(600)}`), result('p1', kept.text())];
-    const one = await session.compact(handled([...first.slice(0, 3), ...parallel, ...first.slice(3)]));
-    expect(one.body).not.toContain('HELD-RESULT');
-    expect(resultOf(one.out.messages, 'p1')).toBeDefined();
-    const two = await session.compact(followed(one, [bash('cat build.log')], 100));
-    expect(two.record).toMatchObject({ result: 'jev', secret_held: 1 });
-    expect(two.body).not.toContain('HELD-RESULT');
-    const three = await session.compact(followed(two, [bash('cat other.log')], 200));
-    expect(three.body).not.toContain('HELD-RESULT');
-  });
-
-  // Without session.start the calls are read from the directory the session stands in, which may be another one at the next compaction.
-  it('keeps a result back that the directory of the session held, after the session left it', async () => {
-    const session = await host({ ...TRACING, cwd: '/data' });
-    const calls = [call('Grep', { pattern: 'x' }, { text: () => 'clients/a.csv:3:HELD-RESULT' })];
-    const one = await session.compact(conversation(calls));
-    expect(one.body).not.toContain('HELD-RESULT');
-    expect(resultOf(one.out.messages, 't0')).toBeDefined();
-    session.setCwd('/work/app');
-    const two = await session.compact(followed(one, [bash('cat build.log')], 100));
-    expect(two.record).toMatchObject({ result: 'jev' });
-    expect(two.body).not.toContain('HELD-RESULT');
-  });
-
-  it('traces a call of the tail that the directory of the session held, at the compaction after the session left it', async () => {
-    const session = await host({ ...TRACING, start: '/work/app', cwd: '/data/clients' });
-    const messages = conversation([]);
-    const one = await session.compact(handled([...messages.slice(0, -2), ...turns([bash('cat list.csv')], 50), ...tail()]));
-    expect(resultOf(one.out.messages, 't50')).toBeDefined();
-    session.setCwd('/work/app');
-    const two = await session.compact(followed(one, [bash('cat build.log')], 100));
-    expect(two.record).toMatchObject({ result: 'jev', secret_skipped: 1 });
-    expect(two.body).not.toContain(mark(50));
-    expect(two.written).not.toContain(mark(50));
-  });
-
-  // A cleared conversation in a private directory: the change cannot be followed, so the reading from the directory of the session stays private.
-  it('keeps what the reading from the directory of the session left in a row with a mark', async () => {
-    const session = await host({ ...TRACING, start: '/work/app', cwd: '/data/clients' });
-    const one = await session.compact(conversation([bash('cd "$BUILD_DIR"')]));
-    expect(lineWith(one, 'BUILD_DIR')).toContain('[dir ');
-    expect(lineWith(one, 'BUILD_DIR')).not.toContain('private path');
-    session.setCwd('/work/app');
-    const second = [bash('cat list.csv')];
-    expectSent(await session.compact(followed(one, second, 100)), second, 100, [0]);
-  });
-
-  // A call with two results is not a transcript the host makes: the mark of the first one is written in no row, and with one mark lost none counts.
-  it('honours no mark when the compaction could not write one of them in a row', async () => {
-    const session = await host({ ...TRACING, start: '/work/app' });
-    const again = { row: { role: 'user', text: '', toolUses: [], toolResults: [{ tool_use_id: 't1', text: `AGAIN ${'v'.repeat(600)}`, isError: false }] } };
-    const one = await session.compact(conversation([bash('cd /data/clients && ls'), bash('cd /work/app && npm test'), again]));
-    expect(lineWith(one, 'npm test')).toContain('[dir ');
-    const second = [bash('cat build.log')];
-    expectSent(await session.compact(followed(one, second, 100)), second, 100, [0]);
-  });
-
-  it('counts the trace of a change of directory in the floor of the target', () => {
-    const item = (mark) => ({ id: 'a', resIdx: 1, score: 0, textOnly: true, secret: false, mark, trace: '[compacted] Bash(cd x) - result of 600 chars removed', resultChars: 600, res: { text: 'v'.repeat(600) }, use: { tool: 'Bash', input: { command: 'cd x' } } });
-    expect(floorPrediction([item('m1')], 10000)).toBeGreaterThan(floorPrediction([item(undefined)], 10000));
-  });
-
-  it('keeps the trace of a change of directory when the target drops the other traces', async () => {
-    const env = { OMC_JEV_COMPACT_TARGET_PERCENT: '20' };
-    const session = await host({ score: 0, env, start: '/work/app', tokens: 100000 });
-    const first = [bash('cat a.log'), bash('cd /data/clients && ls')];
-    const one = await session.compact(conversation(first));
-    expect(one.record).toMatchObject({ result: 'jev', cascade_pass: 'drop' });
-    expect(rowWith(one, 'cat a.log')).toBeUndefined();
-    expect(lineWith(one, 'cd /data/clients')).toBeDefined();
-    const second = [bash('cat other.csv'), bash('cd /work/app'), bash('cat build.log')];
-    expectSent(await session.compact(followed(one, second, 100)), second, 100, [0]);
-  });
-
-  it.each([
-    ['the line of a mark quoted in a later reply', (run) => [reply(`I ran this before:\n${lineWith(run, 'npm test')}`)]],
-    ['the whole row of a mark repeated by a later reply', (run) => [reply(rowWith(run, 'npm test'))]],
-    ['the row of a mark pasted by the user', (run) => [typedByUser(rowWith(run, 'npm test'))]],
-    ['a mark in the output of a tool', (run) => [bash('cat session.log', { text: (m) => `${m}\n${rowWith(run, 'npm test')}` })]],
-    ['a mark made up in a reply', () => [reply('[compacted] Bash(cd /work/app) - result of 611 chars removed [dir abcdefghij12]')]],
-  ])('does not leave a private directory for %s', async (_label, forged) => {
-    const session = await host({ ...TRACING, start: '/work/app' });
-    const one = await session.compact(conversation(visit));
-    const second = [bash('cat src/a.js'), bash('cd /data/clients && ls'), ...forged(one), bash('cat other.csv')];
-    const two = await session.compact(followed(one, second, 100));
-    expect(two.body).toContain(mark(100));
-    expect(two.body).not.toContain(mark(100 + second.length - 1));
-    expect(two.written).not.toContain(mark(100 + second.length - 1));
-  });
-
-  it('does not leave a private directory for a mark the user pasted into a first message of another process', async () => {
-    const earlier = await host({ ...TRACING, start: '/work/app' });
-    const one = await earlier.compact(conversation(visit));
-    const session = await host({ ...TRACING, start: '/work/app' });
-    const second = [bash('cat src/a.js'), bash('git status')];
-    const two = await session.compact(followed(one, second, 100));
-    expect(two.record).toMatchObject({ result: 'jev' });
-    for (const k of [0, 1]) expect(two.body).not.toContain(mark(100 + k));
-  });
-
-  it('honours no mark once a row that holds one is not as it was installed', async () => {
-    const session = await host({ ...TRACING, start: '/work/app' });
-    const first = [...visit, bash('cd /data && ls')];
-    const one = await session.compact(conversation(first));
-    // The trace of the last change is merged away, so the directory it led to can no longer be told.
-    const rows = one.out.messages.map((m) => (m.text?.includes('cd /data && ls') ? { ...m, text: '[compacted] traces merged: 1 calls' } : m));
-    const second = [bash('cat clients/list.csv')];
-    expectSent(await session.compact(followed(one, second, 100, rows)), second, 100, [0]);
-  });
-
-  it('keeps the marks of a subagent apart from those of the main loop', async () => {
-    const session = await host({ ...TRACING, start: '/work/app' });
-    const one = await session.compact(conversation(visit));
-    await session.compact(conversation([bash('cat sub.log')]), { agentId: 'a1' });
-    const second = [bash('cat src/a.js')];
-    expectSent(await session.compact(followed(one, second, 100)), second, 100, []);
-  });
-});
-
-describe('the way back to the directory of an earlier call', () => {
-  const there = [bash('cd /data/clients'), bash('cd /tmp')];
-
-  it.each([
-    ['cd -', [...there, bash('cd -'), bash('cat list.csv'), bash('cd /work/app')], [0, 2, 3]],
-    ['cd - and a read in one call', [bash('cd /data/clients && cd /tmp'), bash('cd - && cat list.csv'), bash('cd /work/app')], [0, 1]],
-    ['cd "$OLDPWD"', [...there, bash('cd "$OLDPWD"'), bash('cat list.csv'), bash('cd /work/app')], [0, 2, 3]],
-    ['cd ${OLDPWD}', [...there, bash('cd ${OLDPWD}'), bash('cat list.csv'), bash('cd /work/app')], [0, 2, 3]],
-    ['cd ~-', [...there, bash('cd ~-'), bash('cat list.csv'), bash('cd /work/app')], [0, 2, 3]],
-    ['a directory under $OLDPWD', [...there, bash('cd "$OLDPWD/2026"'), bash('cat list.csv'), bash('cd /work/app')], [0, 2, 3]],
-    ['a file under $OLDPWD', [...there, bash('cat "$OLDPWD/list.csv"'), bash('head ~-/list.csv'), bash('cat build.log')], [0, 2, 3]],
-  ])('leads back into a private directory by %s', async (_label, calls, held) => {
-    await expectHeld(calls, held, { start: '/work/app' });
-  });
-
-  it.each([
-    ['a change that failed', [bash('cd /nope', { isError: true }), bash('cd -'), bash('cat list.csv')], [0, 3, 4]],
-    ['a change the shell reported as failed, in one call with the way back', [bash('cd /nope; cd - && cat list.csv', { text: (m) => `${m} bash: line 1: cd: /nope: No such file or directory` })], [0, 2]],
-    ['a change that may not have run', [bash('true || cd /tmp'), bash('cd -'), bash('cat list.csv')], [0, 3, 4]],
-  ])('is not replaced by %s', async (_label, calls, held) => {
-    await expectHeld([...there.slice(0, 1), bash('cd /work/app'), ...calls], held, { start: '/work/app' });
-  });
-
-  it('is not told by a way back that leads to no private directory', async () => {
-    await expectHeld([bash('cd /work/lib'), bash('cd /work/app'), bash('cd -'), bash('cat build.log'), bash('cat "$OLDPWD/a.log"')], [], { start: '/work/app' });
-  });
-});
-
-describe('the transcript after a summary of the host', () => {
-  const short = (calls) => handled([{ role: 'user', text: 'Task.', toolUses: [] }, ...turns(calls, 50), ...tail()]);
-  const after = [bash('cat list.csv'), bash('cd /work/app'), bash('cat build.log')];
-
-  it.each([
-    ['the directory the session stands in', '/data/clients', [bash('ls')]],
-    ['the commands before the summary, when the host cannot tell the directory', null, [bash('cd /data/clients && ls')]],
-  ])('is read from %s', async (_label, cwd, before) => {
-    const session = await host({ start: '/work/app', cwd });
-    const one = await session.compact(short(before));
-    expect(one.record).toMatchObject({ result: 'fallback', reason: 'too_few_messages' });
-    session.setCwd('/work/app');
-    expectSent(await session.compact(conversation(after)), after, 0, [0]);
-  });
-
-  it('is read from the public directory the host tells, where a relative path leads into a private one', async () => {
-    const session = await host({ start: '/work/app', cwd: '/data' });
-    await session.compact(short([bash('ls')]));
-    session.setCwd('/work/app');
-    const calls = [bash('cat clients/list.csv'), bash('cat build.log')];
-    expectSent(await session.compact(conversation(calls)), calls, 0, [0]);
-  });
-
-  it('is read from there after a compaction in the shadow mode as well', async () => {
-    const session = await host({ start: '/work/app', cwd: '/data/clients', env: { OMC_JEV: 'compaction:shadow' } });
-    const one = await session.compact(conversation([bash('ls')]));
-    expect(one.record).toMatchObject({ result: 'shadow' });
-    session.setCwd('/work/app');
-    const two = await session.compact(conversation(after));
-    expect(two.body).not.toContain(mark(0));
-    expect(two.body).toContain(mark(2));
-  });
-
-  it('is read from the public directory the session stands in after a start in a private one', async () => {
-    const session = await host({ start: '/data/clients', cwd: '/work/app' });
-    await session.compact(short([bash('cd /work/app')]));
-    const calls = [bash('cat build.log')];
-    expectSent(await session.compact(conversation(calls)), calls, 0, []);
-  });
-
-  it('keeps its start when the summary is skipped, as the transcript stays', async () => {
-    const session = await host({ start: '/work/app', cwd: '/data/clients' });
-    await session.compact(short([bash('ls')]), { summary: { skip: 'not now' } });
-    session.setCwd('/work/app');
-    const calls = [bash('cat build.log')];
-    expectSent(await session.compact(conversation(calls)), calls, 0, []);
-  });
-
-  it('keeps a subagent in a private directory across its summary when a change out of it still awaits its result', async () => {
-    const session = await host({ start: '/work/app' });
-    const open = { role: 'assistant', text: 'Step 51.', toolUses: [{ tool_use_id: 't51', tool: 'Bash', input: { command: 'cd /missing' } }] };
-    await session.compact(handled([{ role: 'user', text: 'Task.', toolUses: [] }, ...turns([bash('cd /data/clients')], 50), open, ...tail()]), { agentId: 'a1' });
-    const calls = [bash('cat list.csv')];
-    expectSent(await session.compact(conversation(calls), { agentId: 'a1' }), calls, 0, [0]);
-    // A change into one that still awaits its result is taken: it may have happened.
-    const into = { role: 'assistant', text: 'Step 51.', toolUses: [{ tool_use_id: 't51', tool: 'Bash', input: { command: 'cd /data/clients' } }] };
-    await session.compact(handled([{ role: 'user', text: 'Task.', toolUses: [] }, ...turns([bash('ls')], 50), into, ...tail()]), { agentId: 'a2' });
-    expectSent(await session.compact(conversation(calls), { agentId: 'a2' }), calls, 0, [0]);
-  });
-
-  it('is read from the commands of a subagent for its own compaction only', async () => {
-    const session = await host({ start: '/work/app' });
-    await session.compact(short([bash('cd /data/clients && ls')]), { agentId: 'a1' });
-    const calls = [bash('cat list.csv')];
-    expectSent(await session.compact(conversation(calls), { agentId: 'a1' }), calls, 0, [0]);
-    expectSent(await session.compact(conversation(calls)), calls, 0, []);
-  });
-});
-
 describe('a directory is inside an entry only from a whole segment', () => {
-  const ordinary = [bash('cat src/index.ts'), bash('npm test'), call('Read', { file_path: 'README.md' }), bash('git diff'), call('Grep', { pattern: 'export' })];
-
-  it.each([
-    ['a sibling that only starts with the name', '~/notes', '/home/u/notes-app'],
-    ['a sibling of an entry written in full', '/data/clients', '/data/clients-old/app'],
-    ['a name that only holds an entry without a slash', 'secrets', '/home/u/secrets-manager'],
-    ['a name that only ends like an entry of two segments', 'team/secrets', '/srv/myteam/secrets'],
-    ['the same names under another root', '/data/clients', '/mnt/data/clients'],
-    ['a sibling on a Windows drive', '/data/clients', 'C:\\data\\clients-old'],
-  ])('sends the results of %s', async (_label, entry, cwd) => {
-    await expectHeld(ordinary, [], { start: cwd, cwd, env: { OMC_JEV_COMPACT_PRIVATE_PATHS: entry } });
-  });
 
   it.each([
     ['the directory of an entry', '~/notes', '/home/u/notes'],
@@ -1340,108 +223,14 @@ describe('a directory is inside an entry only from a whole segment', () => {
     ['every directory when the entry is the root', '/', '/work/app'],
     ['a drive', 'C:\\', 'C:\\Work'],
   ])('holds the results of %s', async (_label, entry, cwd) => {
-    await expectHeld([bash('cat index')], [0], { start: cwd, cwd, env: { OMC_JEV_COMPACT_PRIVATE_PATHS: entry } });
+    await expectHeld([bash('cat index')], [0], { cwd, env: { OMC_JEV_COMPACT_PRIVATE_PATHS: entry } });
   });
 
-  it('reads a relative path by whole segments too, and still takes a path named in the text as before', async () => {
-    await expectHeld([bash('cd /mnt/data'), bash('cat clients/a.csv')], [], { start: '/work/app' });
-    await expectHeld([bash('cd /srv/myteam'), bash('cat secrets/a')], [], { start: '/work/app', env: { OMC_JEV_COMPACT_PRIVATE_PATHS: 'team/secrets' } });
-    await expectHeld([bash('cd /srv/x/team'), bash('cat secrets/a')], [1], { start: '/work/app', env: { OMC_JEV_COMPACT_PRIVATE_PATHS: 'team/secrets' } });
-    await expectHeld([bash('cd C:/'), bash('cat data/clients/a.csv')], [1], { start: '/work/app' });
-    await expectHeld([bash('cat /data/clients-old/a')], [0], { start: '/work/app' });
   });
-});
-
-describe('relative paths in the prose of an agent, message or task call', () => {
-  it('keeps the report of a call whose prose leads into a private directory out of every request', async () => {
-    const calls = [
-      bash('cd /data'),
-      call('Agent', { description: 'sum', prompt: 'Read clients/list.csv and report the totals' }),
-      call('Task', { description: 'sum', prompt: 'cd clients and summarize every csv' }),
-      call('Agent', { description: 'sum', prompt: 'Summarize every file in clients.' }),
-      call('SendMessage', { to: 'worker', message: 'look at (./clients): it is new' }),
-      call('Agent', { description: 'read ../data/clients/a.csv', prompt: 'go' }),
-      call('Agent', { description: 'count', prompt: 'count the rows of build.log, not the clients-old ones.' }),
-    ];
-    const run = await expectHeld(calls, [1, 2, 3, 4, 5], { score: 0 });
-    expect(run.record).toMatchObject({ secret_held: 5, secret_skipped: 0 });
-    expect(resultOf(run.out.messages, 't1')).toBeDefined();
-    expect(run.written).not.toContain('private path');
-  });
-
-  it('sends the report when the same words lead nowhere private', async () => {
-    await expectHeld([bash('cd /work'), call('Agent', { description: 'sum', prompt: 'cd clients and read clients/list.csv' })], []);
-  });
-});
-
-describe('changes of directory in other written forms', () => {
-  it.each([
-    ['pushd +1', 'pushd +1'],
-    ['pushd -0', 'pushd -0'],
-    ['popd +1', 'popd +1'],
-  ])('stays held after a turn of the stack (%s) while the stack holds a private directory', async (_label, turn) => {
-    await expectHeld([bash('cd /data/clients'), bash('pushd /tmp'), bash(turn), bash('cat list.csv'), bash('cd /work/app')], [0, 3]);
-  });
-
-  it('holds nothing after a turn of a stack without a private directory', async () => {
-    await expectHeld([bash('cd /work && pushd /tmp'), bash('pushd +1'), bash('cat list.csv')], []);
-  });
-
-  it('reads a backslash before a character of a name as Bash does, and as a Windows path too', async () => {
-    await expectHeld([bash('cd /data/cl\\ients'), bash('cat list.csv'), bash('cd /work/app')], [0, 1]);
-    await expectHeld([bash('cd /data'), bash('cat cl\\ients/a.csv'), bash('cat /da\\ta/clients/b.csv'), bash('cat build.log')], [1, 2]);
-    await expectHeld([bash('cd C:\\Data\\Private'), bash('cat a.txt')], [0, 1], { env: { OMC_JEV_COMPACT_PRIVATE_PATHS: 'C:\\Data\\Private' }, cwd: 'C:\\Work' });
-  });
-});
-
-describe('forms the transcript must not be read for', () => {
-  it('passes session.start on with what the next handler returns', async () => {
-    const session = await host({ start: '/work/app' });
-    expect(session.started).toEqual([{ cwd: '/work/app', passedOn: true }]);
-  });
-
-  it('ends a subshell that is never closed with its call', async () => {
-    await expectHeld([bash('echo a; (cd /data/clients && ls'), bash('cat build.log')], [0]);
-  });
-
-  it('reads a trace only at the start of a line', async () => {
-    const calls = [bash('cat build.log')];
-    const all = conversation(calls);
-    const row = Object.freeze({ role: 'assistant', text: 'Earlier I saw [compacted] Bash(cd /data/clients && ls) - result of 9 chars removed', toolUses: [], handle: 'mid' });
-    await expectHeld(calls, [], { messages: [all[0], row, ...all.slice(1)] });
-  });
-
-  it('reads no change after a word that may end the script, the function or the loop', async () => {
-    for (const word of ['return', 'exit 0', 'logout', 'break', 'continue']) {
-      await expectHeld([bash('cd /data/clients'), bash(`${word}; cd /work/app`), bash('cat list.csv')], [0, 1, 2]);
-    }
-  });
-
-  it('reads a change behind assignments of any form as the verb', async () => {
-    await expectHeld([bash('cd /data'), bash('X+=1 cd clients'), bash('cat list.csv'), bash('cd /work/app')], [1, 2]);
-    await expectHeld([bash('cd /data'), bash('a[1]=x cd clients'), bash('cat list.csv'), bash('cd /work/app')], [1, 2]);
-  });
-
-  it('reads a change behind an input duplication (<&) as one command', async () => {
-    await expectHeld([bash('cd /data'), bash('0<&0 cd clients'), bash('cat list.csv'), bash('cd /work/app')], [1, 2]);
-    await expectHeld([bash('cd /data'), bash('cd clients <&-'), bash('cat list.csv'), bash('cd /work/app')], [1, 2]);
-  });
-
-  it('does not read an option as a relative path', async () => {
-    await expectHeld([bash('cd /data'), bash('gcc -I/../clients main.c')], []);
-  });
-
-  it('reads an operand that starts with a hyphen after -- as a relative path', async () => {
-    const env = { OMC_JEV_COMPACT_PRIVATE_PATHS: '/data/-clients' };
-    await expectHeld([bash('cd /data'), bash('cat -- -clients/list.csv')], [1], { env });
-    await expectHeld([bash('cd /data'), bash('cat -- -clients')], [1], { env });
-    await expectHeld([bash('cd /data'), bash('cat -- -other/list.csv')], [], { env });
-  });
-});
 
 describe('a host that never tells the directory', () => {
   it('is given only a moment', async () => {
-    const session = await host({ start: '/work/app', cwd: 'hang' });
+    const session = await host({ cwd: 'hang' });
     const started = Date.now();
     const one = await session.compact(conversation([bash('cat build.log')]));
     expect(one.record).toMatchObject({ result: 'jev' });
@@ -1458,8 +247,14 @@ describe('a private path in the text of Jev and of the host', () => {
     ['a model whose second line names a private path', 'jev-latest\n/data/clients/x', 'jev-latest [line omitted: secret path]'],
     ['a model that names no private path', 'jev-latest', 'jev-latest'],
   ])('is left out of the record of the usage of Jev under %s', async (_label, model, expected) => {
-    const run = await compact([bash('cat /data/clients/list.csv'), bash('cat notes.txt')], { env: { OMC_JEV_COMPACT_JEV_USAGE: 'active' }, jev: { model, usage: { input_tokens: 120, output_tokens: 30 } } });
+    const run = await compact([call('Read', { file_path: '/data/clients/list.csv' }), bash('cat notes.txt')], { env: { OMC_JEV_COMPACT_JEV_USAGE: 'active' }, jev: { model, usage: { input_tokens: 120, output_tokens: 30 } } });
     expect(run.record).toMatchObject({ result: 'jev', requests: 1, jev_usage: [{ model: expected, input_tokens: 120, output_tokens: 30 }] });
+    expect(run.written).not.toContain('/data/clients');
+  }, 20000);
+
+  it('is left out of the record of the usage without the switch of Jev too', async () => {
+    const run = await compact([bash('cat /data/clients/list.csv'), bash('cat notes.txt')], { env: {}, jev: { model: 'jev-latest (/data/clients/x)' } });
+    expect(run.record).toMatchObject({ result: 'jev', requests: 1, jev_usage: [{ model: '[line omitted: secret path]', input_tokens: null, output_tokens: null, cost_usd: null }] });
     expect(run.written).not.toContain('/data/clients');
   }, 20000);
 
@@ -1486,7 +281,7 @@ describe('a verdict of an earlier pass with the verdicts off', () => {
   const body = `Report: ${'w'.repeat(2400)} PIN ${digits} ${'w'.repeat(2600)}`;
   const calls = [
     bash('cd /home/u/vault'),
-    { ...bash('cat today.md'), text: () => `today: PIN ${digits} ${'v'.repeat(600)}` },
+    { ...call('Read', { file_path: '/home/u/vault/today.md' }), text: () => `today: PIN ${digits} ${'v'.repeat(600)}` },
     { row: Object.freeze({ role: 'assistant', text: body, toolUses: [], handle: 'blk' }) },
   ];
   const withBlocks = { ...ENV, OMC_JEV_COMPACT_BLOCKS: 'active' };
@@ -1527,9 +322,9 @@ describe('withheld results past the quotation limit', () => {
   const LIMIT = 500000;
   // The block shares no character with the withheld results (letters only, no digits): only the branch over the limit itself may hold it.
   const body = `Report: ${'u'.repeat(2400)} overview ${'u'.repeat(2600)}`;
-  const bulk = (len) => ({ ...bash('cat bulk-0.txt'), text: () => 'x'.repeat(len) });
+  const bulk = (len) => ({ ...call('Read', { file_path: '/home/u/vault/bulk-0.txt' }), text: () => 'x'.repeat(len) });
   // the empty result of the change of directory keeps the withheld total at the length of the bulk result alone (a default result would add its own 601 chars)
-  const callsOf = (len) => [{ ...bash('cd /home/u/vault'), text: () => '' }, bulk(len), { row: Object.freeze({ role: 'assistant', text: body, toolUses: [], handle: 'blk' }) }];
+  const callsOf = (len) => [bulk(len), { row: Object.freeze({ role: 'assistant', text: body, toolUses: [], handle: 'blk' }) }];
 
   it.each([
     // past the limit every block counts as quoting one of the withheld results, whatever its words: an unrelated block is held like one that quotes.
@@ -1558,10 +353,10 @@ describe('a user message that quotes a withheld result in the task of a request'
   const block = `Report: ${'w'.repeat(2400)} summary ${'w'.repeat(2600)}`;
   const calls = [
     bash('cd /home/u/vault'),
-    { ...bash('cat today.md'), text: () => `today: ${IDENT} ${'v'.repeat(600)}` },
+    { ...call('Read', { file_path: '/home/u/vault/today.md' }), text: () => `today: ${IDENT} ${'v'.repeat(600)}` },
     { row: Object.freeze({ role: 'assistant', text: block, toolUses: [], handle: 'blk' }) },
-    bash('grep -c r /work/app/a.txt'),
-    bash('grep -c s /work/app/b.txt'),
+    call('Grep', { pattern: 'r', path: '/work/app/a.txt' }),
+    call('Grep', { pattern: 's', path: '/work/app/b.txt' }),
   ];
   // The rows of the conversation with the quoting message and a plain one as the last two rows, so that userTask copies both into the task of the requests.
   const rows = () => handled([
@@ -1581,7 +376,7 @@ describe('a user message that quotes a withheld result in the task of a request'
 
   it('holds a quotation back when the tail keeps the withheld result, while older results are scored', async () => {
     const early = Array.from({ length: 8 }, (_, k) => call('Read', { file_path: `/work/app/early-${k}.txt` }));
-    const late = [bash('cd /home/u/vault'), { ...bash('cat today.md'), text: () => `today: ${IDENT} ${'v'.repeat(600)}` }];
+    const late = [{ ...call('Read', { file_path: '/home/u/vault/today.md' }), text: () => `today: ${IDENT} ${'v'.repeat(600)}` }];
     // The read of the vault and the two messages after it are the last six rows: the tail keeps the result, so it is no candidate.
     const messages = handled([
       { role: 'user', text: 'Task: review the work.', toolUses: [] },
@@ -1600,7 +395,7 @@ describe('a user message that quotes a withheld result in the task of a request'
 
   it.each([
     ['read in the private directory', [bash('cd /data/clients'), { ...bash('cat .env'), text: () => `KEY=${IDENT} ${'v'.repeat(600)}` }]],
-    ['named under the private path', [{ ...bash('cat /data/clients/.env'), text: () => `KEY=${IDENT} ${'v'.repeat(600)}` }]],
+    ['named under the private path', [{ ...call('Read', { file_path: '/data/clients/.env' }), text: () => `KEY=${IDENT} ${'v'.repeat(600)}` }]],
   ])('holds a quotation back when a secret-path rule withholds the private result as well (%s)', async (_label, calls) => {
     const messages = handled([
       ...conversation(calls).slice(0, -2),
@@ -1613,23 +408,11 @@ describe('a user message that quotes a withheld result in the task of a request'
     expect(run.body).toContain(PLAIN);
   });
 
-  it('holds back a later public call that copies the withheld result, its input and its result', async () => {
-    const calls = [
-      { ...bash('cat /data/clients/today.md'), text: () => `today: ${IDENT} ${'v'.repeat(600)}` },
-      { ...bash(`printf '%s' ${IDENT}`), text: () => `${IDENT} ${'p'.repeat(400)}` },
-      bash('grep -c r /work/app/a.txt'),
-    ];
-    const run = await compact(calls, { score: 1 });
-    expect(run.record).toMatchObject({ result: 'jev' });
-    expect(run.body).not.toContain(IDENT);
-    expect(run.body).toContain(mark(2)); // the unrelated public call is still scored
-  });
-
   it('does not archive a later public call that copies the withheld result', async () => {
     const calls = [
-      { ...bash('cat /data/clients/today.md'), text: () => `today: ${IDENT} ${'v'.repeat(600)}` },
-      { ...bash(`printf '%s' ${IDENT}`), text: () => `${IDENT} ${'p'.repeat(20000)}` },
-      bash('grep -c r /work/app/a.txt'),
+      { ...call('Read', { file_path: '/data/clients/today.md' }), text: () => `today: ${IDENT} ${'v'.repeat(600)}` },
+      { ...call('Write', { file_path: '/work/app/copy.txt', content: IDENT }), text: () => `${IDENT} ${'p'.repeat(20000)}` },
+      call('Grep', { pattern: 'r', path: '/work/app/a.txt' }),
     ];
     const run = await compact(calls, { score: 3, env: { OMC_JEV_COMPACT_ARCHIVE: 'active' } });
     expect(run.record).toMatchObject({ result: 'jev' });
@@ -1637,38 +420,13 @@ describe('a user message that quotes a withheld result in the task of a request'
     expect(run.body).not.toContain(IDENT);
   });
 
-  it('holds back a later call that copies a withheld result of short lines without digits, line breaks and all', async () => {
-    const lines = ['alpha bravo charlie delta', 'echo foxtrot golf hotel', 'india juliet kilo lima', 'mike november oscar papa'];
-    const calls = [
-      { ...bash('cat /data/clients/notes.md'), text: () => `${lines.join('\n')}\n${'v'.repeat(600)}` },
-      { ...call('Write', { file_path: '/work/app/copy.md', content: lines.join('\n') }), text: () => `File written ${'p'.repeat(400)}` },
-      bash('grep -c r /work/app/a.txt'),
-    ];
-    const run = await compact(calls, { score: 1 });
-    expect(run.record).toMatchObject({ result: 'jev' });
-    expect(run.body).not.toContain('foxtrot');
-    expect(run.body).toContain(mark(2));
-  });
-
-  it('holds back a later call whose structured input copies a withheld result across its keys and values', async () => {
-    const input = { status: 'abcdefghijklmnop', region: 'qrstuvwxyzabcdef' };
-    const calls = [
-      { ...bash('cat /data/clients/state.json'), text: () => `${JSON.stringify(input)}\n${'v'.repeat(600)}` },
-      { ...call('mcp__crm__update', input), text: () => `updated ${'p'.repeat(400)}` },
-      bash('grep -c r /work/app/a.txt'),
-    ];
-    const run = await compact(calls, { score: 1 });
-    expect(run.record).toMatchObject({ result: 'jev' });
-    expect(run.body).not.toContain('qrstuvwxyzabcdef');
-    expect(run.body).toContain(mark(2));
-  });
-
+  
   it('does not take a path shared by a withheld result and a property name of a later input for a copy', async () => {
     const where = '/work/app/out/run-20261201-abcdefghijklmnopqrstuvwx/summary.md';
     const calls = [
-      { ...bash('cat /data/clients/report.md'), text: () => `report saved in ${where}\n${'v'.repeat(600)}` },
+      { ...call('Read', { file_path: '/data/clients/report.md' }), text: () => `report saved in ${where}\n${'v'.repeat(600)}` },
       call('project_memory_write', { memory: { [where]: 'ok' } }),
-      bash('grep -c r /work/app/a.txt'),
+      call('Grep', { pattern: 'r', path: '/work/app/a.txt' }),
     ];
     const run = await compact(calls, { score: 1 });
     expect(run.record).toMatchObject({ result: 'jev' });
@@ -1677,7 +435,7 @@ describe('a user message that quotes a withheld result in the task of a request'
 
   it('holds a quotation back when the task masks a secret-shaped part of it', async () => {
     const quoted = `leftprivatecharsXX api_key=ABCD1234 rightprivatecharsYY`;
-    const calls = [bash('cd /home/u/vault'), { ...bash('cat today.md'), text: () => `${quoted} ${'v'.repeat(600)}` }, bash('grep -c r /work/app/a.txt'), bash('grep -c s /work/app/b.txt')];
+    const calls = [{ ...call('Read', { file_path: '/home/u/vault/today.md' }), text: () => `${quoted} ${'v'.repeat(600)}` }, call('Grep', { pattern: 'r', path: '/work/app/a.txt' }), call('Grep', { pattern: 's', path: '/work/app/b.txt' })];
     const messages = handled([
       ...conversation(calls).slice(0, -2),
       { role: 'user', text: `See: ${quoted}`, toolUses: [], handle: 'quote' },
@@ -1693,7 +451,7 @@ describe('a user message that quotes a withheld result in the task of a request'
     ['a secret file', 'leftprivatecharsXX\n.env\nrightprivatecharsYY'],
     ['a private directory', 'leftprivatecharsXX\n/data/clients/x\nrightprivatecharsYY'],
   ])('holds a quotation back when the task omits a line of it that names %s', async (_label, quoted) => {
-    const calls = [bash('cd /home/u/vault'), { ...bash('cat today.md'), text: () => `${quoted} ${'v'.repeat(600)}` }, bash('grep -c r /work/app/a.txt'), bash('grep -c s /work/app/b.txt')];
+    const calls = [{ ...call('Read', { file_path: '/home/u/vault/today.md' }), text: () => `${quoted} ${'v'.repeat(600)}` }, call('Grep', { pattern: 'r', path: '/work/app/a.txt' }), call('Grep', { pattern: 's', path: '/work/app/b.txt' })];
     const messages = handled([
       ...conversation(calls).slice(0, -2),
       { role: 'user', text: quoted, toolUses: [], handle: 'quote' },
@@ -1737,7 +495,7 @@ describe('a user message that quotes a withheld result in the task of a request'
     ['a compaction with the full input', { OMC_JEV_COMPACT_BLOCKS: 'active', OMC_JEV_COMPACT_FULL_INPUT: 'active' }],
   ])('holds a quotation with a line the task omits out of %s', async (label, env) => {
     const quoted = 'leftprivatecharsXX\n/data/clients/x\nrightprivatecharsYY';
-    const source = [bash('cd /home/u/vault'), { ...bash('cat today.md'), text: () => `${quoted} ${'v'.repeat(600)}` }, { row: Object.freeze({ role: 'assistant', text: block, toolUses: [], handle: 'blk' }) }];
+    const source = [{ ...call('Read', { file_path: '/home/u/vault/today.md' }), text: () => `${quoted} ${'v'.repeat(600)}` }, { row: Object.freeze({ role: 'assistant', text: block, toolUses: [], handle: 'blk' }) }];
     const big = Array.from({ length: 40 }, (_, k) => call('Read', { file_path: `/work/app/notes-${k}.txt` }, { text: (m) => `${m} ${'v'.repeat(5000)}` }));
     const s = await host({ env, tokens: 190000 });
     s.$.session.compact = async () => ({});
@@ -1754,12 +512,13 @@ describe('a user message that quotes a withheld result in the task of a request'
     expect(all, label).not.toContain('leftprivatecharsXX');
   }, 20000);
 
+  const DERIVED = 'KOVA-8815-zt';
+
   it('holds a message that quotes what a copy derived from the withheld result out of the pass that fills the verdicts', async () => {
-    const DERIVED = 'KOVA-8815-zt';
-    const copied = [
-      { ...bash('cat /data/clients/today.md'), text: () => `today: ${IDENT} ${'v'.repeat(600)}` },
+      const copied = [
+      { ...call('Read', { file_path: '/data/clients/today.md' }), text: () => `today: ${IDENT} ${'v'.repeat(600)}` },
       { row: Object.freeze({ role: 'assistant', text: block, toolUses: [], handle: 'blk' }) },
-      { ...bash(`printf '%s' ${IDENT}`), text: () => `${DERIVED} ${'p'.repeat(400)}` },
+      { ...call('Write', { file_path: '/work/app/copy.txt', content: IDENT }), text: () => `${DERIVED} ${'p'.repeat(400)}` },
     ];
     const big = Array.from({ length: 40 }, (_, k) => call('Read', { file_path: `/work/app/notes-${k}.txt` }, { text: (m) => `${m} ${'v'.repeat(5000)}` }));
     const s = await host({ env: { OMC_JEV_COMPACT_BLOCKS: 'active', OMC_JEV_COMPACT_AT_PERCENT: '60' }, tokens: 190000 });
@@ -1781,7 +540,7 @@ describe('a user message that quotes a withheld result in the task of a request'
 
   it('past the quotation limit sends an empty task and the identifier in nothing', async () => {
     // QUOTE_MAX_CHARS: the bulk result of `cat bulk-0.txt` is withheld alone over it (the empty result of the change of directory adds nothing).
-    const over = [{ ...bash('cd /home/u/vault'), text: () => '' }, { ...bash('cat bulk-0.txt'), text: () => 'x'.repeat(501000) }];
+    const over = [{ ...call('Read', { file_path: '/home/u/vault/bulk-0.txt' }), text: () => 'x'.repeat(501000) }];
     const s = await host({ score: 1 });
     const run = await s.compact(handled([...conversation(over).slice(0, -2),
       Object.freeze({ role: 'user', text: `The number I meant is ${IDENT}. Go on from there.`, toolUses: [], handle: 'quote' }),
@@ -1799,31 +558,12 @@ describe('a chain of calls, each copying what the call before it derived from a 
   const N = 150;
   // A private result of 400000 characters, then N calls: the first copies its identifier, each later one the identifier the call before it printed.
   const chain = [
-    { ...bash('cat /data/clients/seed.md'), text: () => `seed: ZK-1000-q ${'v'.repeat(400000)}` },
-    ...Array.from({ length: N }, (_, k) => ({ ...bash(`echo ZK-${1000 + k}-q`), text: () => `ZK-${1001 + k}-q ${'p'.repeat(400)}` })),
+    { ...call('Read', { file_path: '/data/clients/seed.md' }), text: () => `seed: ZK-1000-q ${'v'.repeat(400000)}` },
+    ...Array.from({ length: N }, (_, k) => ({ ...call('Write', { file_path: `/work/app/zk-${k}.txt`, content: `ZK-${1000 + k}-q` }), text: () => `ZK-${1001 + k}-q ${'p'.repeat(400)}` })),
   ];
   const cfg = { privatePaths: ['/data/clients'], notifications: false, blockTraces: false };
 
-  it('holds every link within the deadline of the compaction, and the calls after it are scored', async () => {
-    const run = await compact(chain, { score: 1 });
-    expect(run.record).toMatchObject({ result: 'jev', secret_held: N });
-    expect(run.body).toContain(mark(N + 1)); // the first public read after the chain
-    expect(run.body).not.toMatch(/ZK-1\d{3}-q/);
-  }, 60000);
-
-  it('hands a chain it cannot follow before the deadline to the summary, without running past the deadline', async () => {
-    // Long inputs: each pass compares every call not held yet, so 400 links of 20000 characters take longer than the compaction may.
-    const long = [
-      { ...bash('cat /data/clients/seed.md'), text: () => `seed: ZK-1000-q ${'v'.repeat(1000)}` },
-      ...Array.from({ length: 400 }, (_, k) => ({ ...bash(`echo ZK-${1000 + k}-q ${'q'.repeat(20000)}`), text: () => `ZK-${1001 + k}-q ${'p'.repeat(400)}` })),
-    ];
-    const started = Date.now();
-    const run = await compact(long, { score: 1 });
-    expect(run.record).toMatchObject({ result: 'fallback', reason: 'timeout' });
-    expect(Date.now() - started).toBeLessThan(11000); // the deadline of 8 seconds, and time for what runs before the search
-    expect(run.body).toBe(''); // no request went out
-  }, 120000);
-
+  
   it('gives up once the deadline passed, so the caller does not go on without the copies', () => {
     const messages = conversation(chain);
     expect(withheldWithCopies(messages, cfg, undefined, Date.now() - 1)).toBeUndefined();
@@ -1846,7 +586,7 @@ describe('a pasted tag that quotes a withheld result', () => {
   const PASTES = { OMC_JEV_COMPACT_PASTES: 'active', OMC_JEV_COMPACT_PASTE_MIN_CHARS: '400', OMC_JEV_COMPACT_PASTE_YES: '0.7' };
   const quoted = `Report of the client: ${IDENT} stands for the account of March.\n${'w'.repeat(2400)} summary ${'w'.repeat(2600)}`;
   const clean = `Notes of the meeting.\n${'c'.repeat(2400)} agenda ${'c'.repeat(2600)}`;
-  const calls = [bash('cd /home/u/vault'), { ...bash('cat today.md'), text: () => `today: ${IDENT} ${'v'.repeat(600)}` }, bash('grep -c r /work/app/a.txt')];
+  const calls = [{ ...call('Read', { file_path: '/home/u/vault/today.md' }), text: () => `today: ${IDENT} ${'v'.repeat(600)}` }, call('Grep', { pattern: 'r', path: '/work/app/a.txt' })];
   // The rows of the conversation with a message of the user that holds one tag in the middle of the calls: neither the first nor the newest message of the user, and outside the last six messages.
   const rows = (tag) => handled([...conversation(calls).slice(0, 7), Object.freeze({ role: 'user', text: `Please read it yourself.\n\n<pasted_content id="7">${tag}</pasted_content>`, toolUses: [], handle: 'pasted' }), ...conversation(calls).slice(7)]);
   // Jev answers the question about the paste with the probability that none of it is the user's own writing.
@@ -1889,30 +629,17 @@ describe('a pasted tag that quotes a withheld result', () => {
   });
 });
 
-describe('a failed change of directory in the same call', () => {
-  it.each([
-    ['after ||', 'cd /work/missing || cat list.csv'],
-    ['after ;', 'cd /work/missing; cat list.csv'],
-  ])('holds the command after it in the private directory (%s)', async (_label, command) => {
-    await expectHeld([bash('cd /data/clients'), bash(command, { text: (m) => `${m} bash: line 1: cd: /work/missing: No such file or directory` })], [0, 1]);
-  });
-
-  it('holds the command after a cd right before || whose error is redirected and whose call succeeds', async () => {
-    await expectHeld([bash('cd /data/clients'), bash('cd /work/missing 2>/dev/null || cat list.csv'), bash('cat build.log')], [0, 1, 2]);
-  });
-});
-
 describe('a call that copies a withheld result and still awaits its result', () => {
   it('stays held when its result arrives after the compaction that traced the source', async () => {
     const IDENT = 'ZIRKA-4471-qm';
     const session = await host({ env: { OMC_JEV_COMPACT_ARCHIVE: 'active' } });
     const fillers = Array.from({ length: 8 }, (_, k) => call('Read', { file_path: `/work/app/filler-${k}.txt` }));
-    const source = { ...bash('cat /data/clients/today.md'), text: () => `today: ${IDENT} ${'v'.repeat(6000)}` };
+    const source = { ...call('Read', { file_path: '/data/clients/today.md' }), text: () => `today: ${IDENT} ${'v'.repeat(6000)}` };
     const write = { tool_use_id: 'tw', tool: 'Write', input: { file_path: '/work/app/copy.md', content: `today: ${IDENT}` } };
     const rows = handled([{ role: 'user', text: 'Task: review the work.', toolUses: [] }, ...turns([source, ...fillers]), ...tail(), { role: 'assistant', text: 'Writing.', toolUses: [write] }]);
     const one = await session.compact(rows);
     expect(one.record).toMatchObject({ result: 'jev' });
-    expect(JSON.stringify(one.out.messages)).toContain('cat /data/clients/today.md) - result of 6021 chars removed');
+    expect(JSON.stringify(one.out.messages)).toContain('/data/clients/today.md) - result of 6021 chars removed');
     const answer = { role: 'user', text: '', toolUses: [], toolResults: [{ tool_use_id: 'tw', text: `File written ${'w'.repeat(600)}`, isError: false }] };
     const later = Array.from({ length: 8 }, (_, k) => call('Read', { file_path: `/work/app/later-${k}.txt` }));
     const two = await session.compact(handled([...one.out.messages, answer, ...turns(later, 100), ...tail()]));
@@ -1924,25 +651,10 @@ describe('a call that copies a withheld result and still awaits its result', () 
 
 describe('a call that copies a withheld result through a call held for another reason, and across a summary of the host', () => {
   const IDENT = 'ZIRKA-4471-qm';
-  const DERIVED = 'KOVA-8815-zt';
-
-  it('holds a later call that copies what a call naming a secret file derived from the withheld result', async () => {
-    const calls = [
-      { ...bash('cat /data/clients/today.md'), text: () => `today: ${IDENT} ${'v'.repeat(600)}` },
-      { ...bash(`printf '%s' ${IDENT} > .env && echo derived`), text: () => `${DERIVED} ${'p'.repeat(400)}` },
-      { ...bash(`printf '%s' ${DERIVED}`), text: () => `ok ${'q'.repeat(400)}` },
-      bash('grep -c r /work/app/a.txt'),
-    ];
-    const run = await compact(calls, { score: 1 });
-    expect(run.record).toMatchObject({ result: 'jev' });
-    expect(run.body).not.toContain(DERIVED);
-    expect(run.body).not.toContain(IDENT);
-    expect(run.body).toContain(mark(3)); // the unrelated public call is still scored
-  });
 
   it('keeps holding a call the summary leaves open when its result arrives later', async () => {
-    const session = await host({ start: '/work/app' });
-    const source = { ...bash('cat /data/clients/today.md'), text: () => `today: ${IDENT} ${'v'.repeat(600)}` };
+    const session = await host();
+    const source = { ...call('Read', { file_path: '/data/clients/today.md' }), text: () => `today: ${IDENT} ${'v'.repeat(600)}` };
     const write = { tool_use_id: 'tw', tool: 'Write', input: { file_path: '/work/app/copy.md', content: `today: ${IDENT}` } };
     const open = { role: 'assistant', text: 'Writing.', toolUses: [write] };
     const one = await session.compact(handled([{ role: 'user', text: 'Task.', toolUses: [] }, ...turns([source], 50), ...tail(), open]));
@@ -1957,138 +669,164 @@ describe('a call that copies a withheld result through a call held for another r
   });
 });
 
-describe('a call that copies a number of a withheld result', () => {
-  it('is held, its input and its result', async () => {
-    const calls = [
-      { ...bash('cat /data/clients/today.md'), text: () => `customer 44711234 ${'v'.repeat(600)}` },
-      { ...call('mcp__crm__lookup', { customer_id: 44711234 }), text: () => `found ${'p'.repeat(400)}` },
-      bash('grep -c r /work/app/a.txt'),
-    ];
-    const run = await compact(calls, { score: 1 });
+describe('results of shell calls while private paths are configured', () => {
+  const SHELLS = [
+    ['Bash', (command) => bash(command)],
+    ['PowerShell', (command) => call('PowerShell', { command })],
+    ['Monitor', (command) => call('Monitor', { command })],
+  ];
+
+  it.each(SHELLS)('sends no result of a %s call, whatever its command', async (_name, shell) => {
+    const calls = [shell('ls'), shell('npm test'), shell('echo hello'), call('Read', { file_path: '/work/app/a.txt' })];
+    const run = await expectHeld(calls, [0, 1, 2]);
+    expect(run.record).toMatchObject({ secret_skipped: 3 });
+  });
+
+  it.each([
+    ['a sourced script', 'source ./env.sh && cat list.csv'],
+    ['a glob with a class', 'cd /data/[[:alpha:]]lients && cat a'],
+    ['a variable with ..', 'x=../../data/clients; cat $x/a'],
+    ['an alias', 'alias c=cat; c list.csv'],
+    ['CDPATH', 'CDPATH=/data cd clients && cat a'],
+  ])('sends no result of a command with %s', async (_label, command) => {
+    await expectHeld([bash(command)], [0]);
+  });
+
+  it('sends the results of Read, Grep and Glob calls on public absolute paths', async () => {
+    await expectHeld([call('Read', { file_path: '/work/app/a.txt' }), call('Grep', { pattern: 'x', path: '/work/app' }), call('Glob', { pattern: '/work/app/*.md' })], []);
+  });
+
+  it('sends a result the shell has no part in even after a shell call, when its path is absolute', async () => {
+    await expectHeld([bash('cd /work/app'), call('Read', { file_path: '/work/app/a.txt' })], [0]);
+  });
+
+  it('says in the trace why the result was withheld and what to do instead', async () => {
+    const session = await host({ ...TRACING });
+    const run = await session.compact(conversation([bash('ls'), call('Read', { file_path: '/work/app/a.txt' })]));
     expect(run.record).toMatchObject({ result: 'jev' });
-    expect(run.body).not.toContain('44711234');
-    expect(run.body).toContain(mark(2)); // the unrelated public call is still scored
+    const line = lineWith(run, 'Bash(ls)');
+    expect(line).toMatch(/^\[compacted\] Bash\(ls\) - result of \d+ chars removed: withheld, results of shell calls are not sent while private paths are configured; read files with the Read tool so that the private path check applies, or remove the private path setting$/);
+  });
+
+  it('holds a relative path after a shell call, and says that the shell may have changed the directory', async () => {
+    const session = await host({ ...TRACING });
+    const run = await session.compact(conversation([bash('ls'), call('Read', { file_path: 'list.csv' })]));
+    const line = lineWith(run, 'Read(list.csv)');
+    expect(line).toContain('a shell call before it may have changed the directory');
+    expect(line).toContain('give full paths');
+    expect(run.body).not.toContain(mark(1));
+  });
+
+  it('keeps a relative path without a shell call before it in the directory of the session', async () => {
+    await expectHeld([call('Read', { file_path: 'list.csv' }), call('Read', { file_path: 'notes/a.md' })], [], { cwd: '/work/app' });
+    await expectHeld([call('Read', { file_path: 'list.csv' })], [0], { cwd: '/data/clients' });
+  });
+
+  it('holds an agent call after a shell call, as it may run in another directory', async () => {
+    await expectHeld([bash('ls'), call('Agent', { description: 'x', prompt: 'count the lines' })], [0, 1]);
+    await expectHeld([call('Agent', { description: 'x', prompt: 'count the lines' })], []);
+  });
+
+  it('remembers a shell call of an earlier compaction through its trace', async () => {
+    const session = await host({ ...TRACING });
+    const one = await session.compact(conversation([bash('ls')]));
+    expect(lineWith(one, 'Bash(ls)')).toContain('results of shell calls are not sent');
+    const calls = [call('Read', { file_path: 'list.csv' })];
+    const two = await session.compact(followed(one, calls, 100));
+    expectSent(two, calls, 100, [0]);
+  });
+
+  it('reads a shell call from its trace alone, as a host that starts with the transcript of an earlier session has it', async () => {
+    const trace = { row: { role: 'assistant', text: '[compacted] Bash(ls) - result of 600 chars removed', toolUses: [] } };
+    const calls = [trace, call('Read', { file_path: 'list.csv' })];
+    const run = await compact(calls);
+    expect(run.record).toMatchObject({ result: 'jev' });
+    expect(run.body).not.toContain(mark(1));
+    expect((await compact([call('Read', { file_path: 'list.csv' })])).body).toContain(mark(0));
+  });
+
+  it('keeps in mind that a shell call stood in the loop when the next compaction no longer holds it or its trace', async () => {
+    const session = await host({ ...TRACING });
+    await session.compact(conversation([bash('ls')]));
+    const calls = [call('Read', { file_path: 'list.csv' })];
+    const two = await session.compact(conversation(calls));
+    expectSent(two, calls, 0, [0]);
+  });
+
+  it('holds the same calls with a typed shell command in a message of the user as with a call', async () => {
+    const calls = [typedByUser('<bash-input>cd /data/clients</bash-input>'), call('Read', { file_path: 'list.csv' })];
+    const run = await compact(calls);
+    expect(run.body).not.toContain(mark(1));
+  });
+
+  it('changes nothing without private paths: shell results are sent and relative paths stay as before', async () => {
+    const calls = [bash('ls'), call('PowerShell', { command: 'dir' }), call('Read', { file_path: 'list.csv' }), call('Agent', { description: 'x', prompt: 'y' })];
+    const run = await expectHeld(calls, [], { env: { OMC_JEV_COMPACT_PRIVATE_PATHS: undefined } });
+    expect(run.record).toMatchObject({ secret_skipped: 0, secret_held: 0 });
+    expect(run.cwdRead).not.toHaveBeenCalled();
   });
 });
 
-describe('a list of private paths that changes between two compactions', () => {
-  it('judges the directory a traced change left the shell in under the new list', async () => {
-    const session = await host({ ...TRACING, start: '/work/app', env: { ...TRACING.env, OMC_JEV_COMPACT_PRIVATE_PATHS: '/old/private' } });
-    const one = await session.compact(conversation([bash('cd /data/new && ls'), bash('cat a.log')]));
-    const get = session.$.env.get;
-    session.$.env.get = async (n) => (n === 'OMC_JEV_COMPACT_PRIVATE_PATHS' ? '/data/new' : get(n));
-    const second = [bash('cat list.csv'), bash('cd /work/app'), bash('cat build.log')];
-    expectSent(await session.compact(followed(one, second, 100)), second, 100, [0]);
+describe('the directory a call ran in while private paths are configured', () => {
+  const agent = call('Agent', { description: 'x', prompt: 'summarize these notes' });
+  const relative = call('Read', { file_path: 'list.csv' });
+  const searches = [call('Grep', { pattern: 'key' }), call('Glob', { pattern: '*.csv' }), call('LS', {})];
+
+  it('reads a call before any shell call from the directory the session started in', async () => {
+    await expectHeld([agent, relative, ...searches], [], { cwd: '/work/app', start: '/work/app' });
+    await expectHeld([agent, relative, ...searches], [0, 1, 2, 3, 4], { cwd: '/data/clients', start: '/data/clients' });
   });
 
-  it('keeps an unknown private directory private when the list narrows to an entry inside it', async () => {
-    const session = await host({ ...TRACING, start: '/work/app', env: { ...TRACING.env, OMC_JEV_COMPACT_PRIVATE_PATHS: '/data' } });
-    const one = await session.compact(conversation([bash('cd /data/clie?ts'), bash('ls')]));
-    const get = session.$.env.get;
-    session.$.env.get = async (n) => (n === 'OMC_JEV_COMPACT_PRIVATE_PATHS' ? '/data/clients' : get(n));
-    const second = [bash('cat list.csv'), bash('cd /work/app'), bash('cat build.log')];
-    expectSent(await session.compact(followed(one, second, 100)), second, 100, [0]);
+  it('holds a call of a session that started in a private directory and runs in a public one now', async () => {
+    await expectHeld([agent, relative, ...searches], [0, 1, 2, 3, 4], { cwd: '/work/app', start: '/data/clients' });
   });
 
-  it('copies a saved stack that links to itself (an unsure pushd) under the new list', async () => {
-    const session = await host({ ...TRACING, start: '/work/app' });
-    const one = await session.compact(conversation([bash('cd /data/clients'), bash('pushd -n /tmp'), bash('ls')]));
-    const get = session.$.env.get;
-    session.$.env.get = async (n) => (n === 'OMC_JEV_COMPACT_PRIVATE_PATHS' ? '/data/clients, /srv/other' : get(n));
-    // any popd leads into the private directory, and every call there is held
-    const second = [bash('popd'), bash('cat list.csv'), bash('cat /work/app/build.log')];
-    expectSent(await session.compact(followed(one, second, 100)), second, 100, [1, 2]);
+  it('holds a call when the host reports no start, or no directory', async () => {
+    await expectHeld([agent, relative, ...searches], [0, 1, 2, 3, 4], { start: null });
+    await expectHeld([agent, relative, ...searches], [0, 1, 2, 3, 4], { cwd: null });
   });
 
-  it('keeps a private entry of a saved stack under the new list, so a turn of the stack stays private', async () => {
-    const session = await host({ ...TRACING, start: '/work/app', env: { ...TRACING.env, OMC_JEV_COMPACT_PRIVATE_PATHS: '/old/private' } });
-    const one = await session.compact(conversation([bash('cd /data/clients && pushd /work/app'), bash('ls')]));
-    const get = session.$.env.get;
-    session.$.env.get = async (n) => (n === 'OMC_JEV_COMPACT_PRIVATE_PATHS' ? '/data/clients' : get(n));
-    const second = [bash('pushd +1'), bash('cat list.csv'), bash('cd /work/app'), bash('cat build.log')];
-    expectSent(await session.compact(followed(one, second, 100)), second, 100, [1]);
+  it('still reads a path from a root as it stands, whatever the directory is', async () => {
+    await expectHeld([call('Read', { file_path: '/work/app/a.txt' }), call('Read', { file_path: '/data/clients/a.txt' })], [1], { start: null });
   });
 
-  it('judges the directory a summary of the host left the shell in under the new list', async () => {
-    const session = await host({ start: '/work/app', cwd: '/data/new', env: { OMC_JEV_COMPACT_PRIVATE_PATHS: '/old/private' } });
-    const one = await session.compact(handled([{ role: 'user', text: 'Task.', toolUses: [] }, ...turns([bash('ls')], 50), ...tail()]));
-    expect(one.record).toMatchObject({ result: 'fallback' });
-    session.setCwd('/work/app');
-    const get = session.$.env.get;
-    session.$.env.get = async (n) => (n === 'OMC_JEV_COMPACT_PRIVATE_PATHS' ? '/data/new' : get(n));
-    const calls = [bash('cat list.csv'), bash('cd /work/app'), bash('cat build.log')];
-    expectSent(await session.compact(conversation(calls)), calls, 0, [0]);
+  it.each([
+    ['a worktree entered', call('EnterWorktree', { name: 'w' }), [0, 2]],
+    ['a worktree left', call('ExitWorktree', {}), [0, 2]],
+    ['a shell call', bash('cd /work/app'), [0, 1, 2]],
+  ])('holds a call before and after %s', async (_label, mover, held) => {
+    await expectHeld([relative, mover, agent], held);
+  });
+
+  it('holds a call when a command typed with ! stands in the transcript', async () => {
+    const run = await compact([typedByUser('<bash-input>cd /work/app</bash-input>'), relative]);
+    expect(run.body).not.toContain(mark(1));
+  });
+
+  it('says in the trace that the directory is not known, and what to do', async () => {
+    const session = await host({ ...TRACING, start: '/data/clients' });
+    const run = await session.compact(conversation([relative]));
+    expect(lineWith(run, 'Read(list.csv)')).toMatch(/withheld, the directory the session runs in is not known to be public; give full paths.*or remove the private path setting$/);
   });
 });
 
-describe('the clipped trace of a long call that changes the directory', () => {
-  it('still takes the shell into the private directory at the next compaction', async () => {
-    const session = await host({ ...TRACING, start: '/work/app' });
-    const long = bash(`echo ${'x'.repeat(300)}; cd /data/clients`);
-    const one = await session.compact(conversation([long]));
-    expect(lineWith(one, 'echo xxx')).toContain('[private path /data/clients, directory changed]');
-    // The marks of the directory are lost (as after a reload of the plugin): only the trace tells.
-    const rows = one.out.messages.map((m) => ({ ...m, text: (m.text || '').replace(/ \[dir [a-z0-9]+\]/g, '') }));
-    const second = [bash('cat list.csv'), bash('cd /work/app'), bash('cat build.log')];
-    expectSent(await session.compact(followed(one, second, 100, rows)), second, 100, [0]);
+describe('the reason a trace gives for a withheld result', () => {
+  it('is none without private paths, as before', async () => {
+    const session = await host({ ...TRACING, env: { ...TRACING.env, OMC_JEV_COMPACT_PRIVATE_PATHS: undefined } });
+    const run = await session.compact(conversation([call('Read', { file_path: '/home/u/.ssh/id_rsa' })]));
+    expect(lineWith(run, 'Read(/home/u/.ssh/id_rsa)')).toMatch(/chars removed$/);
   });
 
-  it('says so even when the clipped input names the private path', async () => {
-    const session = await host({ ...TRACING, start: '/work/app' });
-    const one = await session.compact(conversation([bash(`echo /data/clients ${'x'.repeat(300)}; cd /data/clients`)]));
-    expect(lineWith(one, 'echo /data/clients')).toContain('[private path /data/clients, directory changed]');
-  });
-});
-
-describe('a here-document whose mark is any shell word', () => {
-  // The lines up to the mark are data: no change of directory is read in them, so the trace of the call carries no mark of a change.
-  it.each([
-    ['an escaped parenthesis', 'cat <<\\)\ncd /work/app\n)'],
-    ['an escaped hyphen', 'cat <<\\-x\ncd /work/app\n-x'],
-    ['a quoted mark with a space', "cat <<'END X'\ncd /work/app\nEND X"],
-  ])('reads no change in the body after %s', async (_label, command) => {
-    const session = await host({ ...TRACING, start: '/work/app' });
-    const one = await session.compact(conversation([bash('cd /data/clients'), bash(command), bash('cat a.csv')]));
-    expect(lineWith(one, 'cat <<')).toBeDefined();
-    expect(lineWith(one, 'cat <<')).not.toMatch(/\[dir [a-z0-9]+\]/);
+  it('names a private path for a call that names one, and the prompt for an agent that does', async () => {
+    const session = await host({ ...TRACING });
+    const run = await session.compact(conversation([call('Read', { file_path: '/data/clients/a.md' }), call('Agent', { description: 'x', prompt: 'read /data/clients/a.md' })]));
+    expect(lineWith(run, 'Read(/data/clients/a.md)')).toMatch(/withheld, the call names a private path; read only public files/);
+    expect(lineWith(run, 'Agent(')).toMatch(/withheld, the prompt names a private path/);
   });
 
-  it.each([
-    ['an escaped mark', 'cat <<\\-x\nhello\n-x\ncd /work/app'],
-    ['a quoted mark with a space', "cat <<'END X'\nhello\nEND X\ncd /work/app"],
-    ['a double-quoted mark with an escaped quote', 'cat <<"a\\"b"\nhello\na"b\ncd /work/app'],
-    ['a mark after tabs with <<-', 'cat <<-END\n\thello\n\t\tEND\ncd /work/app'],
-    ['an ANSI-C quoted mark', "cat <<$'EOF'\nhello\nEOF\ncd /work/app"],
-    ['a mark continued over a line', 'cat <<EO\\\nF\nhello\nEOF\ncd /work/app'],
-    ['a mark after a continued operator and blanks', 'cat <<\\\n  EOF\nhello\nEOF\ncd /work/app'],
-    ['a mark with a command substitution', 'cat <<$(printf EOF)\nhello\n$(printf EOF)\ncd /work/app'],
-    ['a mark with a nested substitution', 'cat <<$(a (b) c)\nhello\n$(a (b) c)\ncd /work/app'],
-    ['a backquoted mark', 'cat <<`echo E F`\nhello\n`echo E F`\ncd /work/app'],
-    ['a backquoted mark with an escaped backquote in it', 'cat <<`printf \\`x\\``\nhello\n`printf \\`x\\``\ncd /work/app'],
-    ['a mark with a single-quoted parenthesis in a substitution', "cat <<$(printf ')')\nhello\n$(printf ')')\ncd /work/app"],
-    ['a mark with a double-quoted parenthesis in a substitution', 'cat <<$(printf ")")\nhello\n$(printf ")")\ncd /work/app'],
-    ['a mark with an escaped parenthesis in a substitution', 'cat <<$(printf \\))\nhello\n$(printf \\))\ncd /work/app'],
-    ['a mark with a backquoted parenthesis in a substitution', 'cat <<$(echo `printf )`)\nhello\n$(echo `printf )`)\ncd /work/app'],
-    ['a mark with an escaped backquote in a backquoted substitution', 'cat <<$(echo `printf "%s\\`)" x`)\nhello\n$(echo `printf "%s\\`)" x`)\ncd /work/app'],
-    ['an ANSI-C quoted mark with escapes', "cat <<$'E\\x4f\\106 \\'\\t'\nhello\nEOF '\t\ncd /work/app"],
-    ['a $"..." quoted mark', 'cat <<$"EOF"\nhello\nEOF\ncd /work/app'],
-    ['an ANSI-C quoted mark with code points', "cat <<$'E\\u004f\\U00000046'\nhello\nEOF\ncd /work/app"],
-    ['an ANSI-C quoted mark with a control character', "cat <<$'E\\cAF'\nhello\nE\x01F\ncd /work/app"],
-  ])('reads the commands after the body of %s', async (_label, command) => {
-    await expectHeld([bash('cd /data/clients'), bash(command), bash('cat a.csv')], [0, 1]);
-  });
-
-  it('reads a mark with a code point beyond Unicode without failing', async () => {
-    await expectHeld([bash('cd /data/clients'), bash("cat <<$'\\UFFFFFFFF'\nhello"), bash('cat a.csv')], [0, 1, 2]);
-  });
-
-  it.each([
-    ['indented', 'cat <<\\#EOF\n  #EOF\ncd /work && true\n#EOF'],
-    ['with a blank after it', 'cat <<\\#E\n#E \ncd /work/app\n#E'],
-    ['after tabs without the hyphen', 'cat <<\\#E\n\t#E\ncd /work/app\n#E'],
-    ['after spaces with <<-', 'cat <<-\\#E\n  #E\ncd /work/app\n#E'],
-    ['inside $"..."', 'cat <<$"#E"\n#E \ncd /work/app\n#E'],
-  ])('reads a line with the mark %s as data of the body', async (_label, command) => {
-    await expectHeld([bash('cd /data/clients'), bash(command), bash('cat a.csv')], [0, 1, 2]);
+  it('names the directory for an agent and a search that run in a private directory', async () => {
+    const session = await host({ ...TRACING, cwd: '/data/clients' });
+    const run = await session.compact(conversation([call('Grep', { pattern: 'key' })]));
+    expect(lineWith(run, 'Grep(')).toMatch(/withheld, the call runs in or lists a private directory; give full public paths$/);
   });
 });

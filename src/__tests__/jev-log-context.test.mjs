@@ -24,7 +24,7 @@ const root = join(fileURLToPath(import.meta.url), '..', '..', '..');
 const NODE = process.execPath;
 const JEV_SHADOW_URL = pathToFileURL(join(root, 'scripts', 'lib', 'jev-shadow.mjs')).href;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
-const DEV_LINE_KEYS = ['ts', 'point', 'mode', 'state', 'heuristic', 'jev', 'answers', 'confidence', 'durationMs'];
+const DEV_LINE_KEYS = ['ts', 'point', 'mode', 'state', 'heuristic', 'jev', 'answers', 'confidence', 'durationMs', 'model'];
 
 const tmp = mkdtempSync(join(tmpdir(), 'jev-log-context-test-'));
 const afterHooks = [];
@@ -136,7 +136,7 @@ describe('resolveRequest shadow-log line', () => {
     expect(line.jev).toEqual({ type: 'score', score: 3, confidence: 0.4 });
     expect(line.confidence).toBe(0.4);
     expect(result).not.toHaveProperty('request_id');
-    expect(Object.keys(result)).toEqual(['mode', 'answer', 'answers', 'confidence', 'durationMs']);
+    expect(Object.keys(result)).toEqual(['mode', 'answer', 'answers', 'confidence', 'durationMs', 'jevModel']);
   });
 
   it('with the variable carries the ids right after point and echoes request_id', async () => {
@@ -146,7 +146,7 @@ describe('resolveRequest shadow-log line', () => {
     const [line] = readLines(join(dir, 'shadow.jsonl'));
     expect(Object.keys(line)).toEqual([
       'ts', 'point', 'tool_use_id', 'session_id', 'cwd', 'agent_id', 'agent_type', 'request_id',
-      'mode', 'state', 'heuristic', 'jev', 'answers', 'confidence', 'durationMs',
+      'mode', 'state', 'heuristic', 'jev', 'answers', 'confidence', 'durationMs', 'model',
     ]);
     expect(line).toMatchObject({ session_id: 'session-1', request_id: 'req-1', jev: { choice: 'opus' }, confidence: 0.9 });
     expect(result).toMatchObject({ mode: 'active', answer: { choice: 'opus' }, request_id: 'req-1' });
@@ -205,7 +205,7 @@ describe('resolveRequest shadow-log line', () => {
     await resolveRequest({ ...request, context: { session_id: { nested: true }, cwd: 3 } }, envFor(dir, { OMC_JEV_LOG_CONTEXT: '1' }), fn);
     await resolveRequest({ ...request, context: 'session-1' }, envFor(dir, { OMC_JEV_LOG_CONTEXT: '1' }), fn);
     for (const line of readLines(join(dir, 'shadow.jsonl'))) {
-      expect(Object.keys(line)).toEqual(DEV_LINE_KEYS.filter((key) => key !== 'confidence'));
+      expect(Object.keys(line)).toEqual(DEV_LINE_KEYS.filter((key) => key !== 'confidence' || line.confidence !== undefined));
     }
   });
 });
@@ -319,7 +319,7 @@ describe('recordJevShadow with OMC_JEV_LOG_CONTEXT', () => {
     const stub = await startStub({ route: { type: 'choice', choice: 'opus', confidence: 0.8 } });
     const dir = freshDir();
     const result = await runRecord({ cwd: dir, env: baseEnv(dir, { OMC_JEV_ENDPOINT: stub.endpoint, OMC_JEV_LOG_DIR: join(dir, 'log') }) });
-    expect(Object.keys(result)).toEqual(['mode', 'answer', 'answers', 'confidence', 'durationMs']);
+    expect(Object.keys(result)).toEqual(['mode', 'answer', 'answers', 'confidence', 'durationMs', 'jevModel']);
     const [line] = readLines(join(dir, 'log', 'shadow.jsonl'));
     expect(Object.keys(line)).toEqual(DEV_LINE_KEYS);
   }, 60_000);

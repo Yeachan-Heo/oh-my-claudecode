@@ -105,6 +105,11 @@ function zodTypeToJsonSchema(zodType: z.ZodTypeAny): Record<string, unknown> {
     result.description = description;
   }
 
+  if (zodType instanceof z.ZodUnknown) {
+    // A schema without validation keywords accepts any JSON value.
+    return result;
+  }
+
   if (zodType instanceof z.ZodString) {
     result.type = 'string';
   } else if (zodType instanceof z.ZodNumber) {

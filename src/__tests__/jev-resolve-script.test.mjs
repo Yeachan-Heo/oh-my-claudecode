@@ -10,18 +10,19 @@
  * on stdin against a stub endpoint, reading one JSON result on stdout.
  */
 
-import { execFile } from 'node:child_process';
+import { execFile, spawnSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { performance } from 'node:perf_hooks';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterAll, describe, expect, it } from 'vitest';
 
-import { parseJevEnv, pointExcerptChars, readRequestFile, resolveExcerptChars, resolveJevTimeoutMs, resolveRequest, serializeQuestions, validateJevResponse } from '../../scripts/jev-resolve.mjs';
+import { boundExcerpts, parseJevEnv, pointExcerptChars, readRequestFile, resolveExcerptChars, resolveJevTimeoutMs, resolveRequest, serializeQuestions, validateJevResponse } from '../../scripts/jev-resolve.mjs';
 import { isJevShadowOptedIn, jevModeFor } from '../../scripts/lib/jev-shadow.mjs';
 import { excerptCharsFor, parseJevConfig, pointState } from '../hooks/jev/config.ts';
+import { JEV_POINT_NAMES } from '../../scripts/lib/jev-points.mjs';
 
 const root = join(fileURLToPath(import.meta.url), '..', '..', '..');
 const NODE = process.execPath;
@@ -270,12 +271,136 @@ describe('parseJevEnv plan mode (OMC_JEV_PLAN_MODE)', () => {
   });
 });
 
+describe('OMC_JEV_PROFILE: the script channel and the TS channel agree on every point', () => {
+  // Every registered point: a point a later change adds joins the matrix without an edit here.
+  const POINTS = JEV_POINT_NAMES;
+  const ALL_SHADOW = ['loop-continuation', 'skill-trigger', 'model-routing', 'context-pruning', 'ralph-verdict', 'task-size', 'learner-extraction', 'slop-warning', 'simplifier-trigger'];
+  const PROFILES = [undefined, '', 'evidenced', 'all-shadow', 'minimal', 'off'];
+  const OMC_JEV_VALUES = [
+    undefined, '', 'off', 'all', 'all:active', 'all:off', 'intent:active', 'learner-extraction:off', 'learner-extraction:active',
+    'compaction:active', 'session-routing:shadow', 'all:active,learner-extraction:off', 'all:off,task-size:active', 'slop-warning:shadow,all:active',
+  ];
+
+  /** One environment: the key and the log directory are set; the profile and OMC_JEV only when given. Quiet, so the unknown-profile line stays out of the output. */
+  const profileEnv = (profile, omcJev) => ({
+    TYPESAFE_API_KEY: 'test-key',
+    OMC_JEV_LOG_DIR: tmp,
+    OMC_JEV_QUIET: '1',
+    ...(profile === undefined ? {} : { OMC_JEV_PROFILE: profile }),
+    ...(omcJev === undefined ? {} : { OMC_JEV: omcJev }),
+  });
+
+  it.each(PROFILES.flatMap((profile) => OMC_JEV_VALUES.map((omcJev) => [profile, omcJev])))(
+    'profile %j with OMC_JEV %j: the same state for every point on both channels',
+    (profile, omcJev) => {
+      const env = profileEnv(profile, omcJev);
+      const config = parseJevConfig(env);
+      for (const point of POINTS) {
+        expect(parseJevEnv(point, env), point).toBe(pointState(point, config));
+      }
+    },
+  );
+
+  it('each profile opts in exactly its points, in shadow, on the script channel', () => {
+    const statesOf = (profile) => Object.fromEntries(POINTS.map((point) => [point, parseJevEnv(point, profileEnv(profile, undefined))]));
+    expect(statesOf('evidenced')).toEqual(Object.fromEntries(POINTS.map((point) => [point, point === 'learner-extraction' ? 'shadow' : 'off'])));
+    expect(statesOf('all-shadow')).toEqual(Object.fromEntries(POINTS.map((point) => [point, ALL_SHADOW.includes(point) ? 'shadow' : 'off'])));
+  });
+
+  it('no profile alone gives active, named-only or retired points any state but off', () => {
+    for (const profile of ['evidenced', 'all-shadow']) {
+      expect(POINTS.map((point) => parseJevEnv(point, profileEnv(profile, undefined)))).not.toContain('active');
+      for (const point of ['compaction', 'delegation', 'session-routing', 'intent']) {
+        expect(parseJevEnv(point, profileEnv(profile, undefined)), `${profile} ${point}`).toBe('off');
+      }
+    }
+  });
+
+  it('OMC_JEV=off and a missing key turn a profile off', () => {
+    expect(POINTS.map((point) => parseJevEnv(point, profileEnv('all-shadow', 'off')))).toEqual(POINTS.map(() => 'off'));
+    expect(POINTS.map((point) => parseJevEnv(point, { ...profileEnv('all-shadow', undefined), TYPESAFE_API_KEY: undefined }))).toEqual(POINTS.map(() => 'off'));
+  });
+
+  it('a literal loopback endpoint needs no key: the profile opts its points in, in shadow, on the script channel', () => {
+    const loopbackEnv = (profile, omcJev) => ({ ...profileEnv(profile, omcJev), TYPESAFE_API_KEY: undefined, OMC_JEV_ENDPOINT: 'http://127.0.0.1:9/v1/systemone' });
+    expect(POINTS.map((point) => parseJevEnv(point, loopbackEnv('all-shadow', undefined)))).toEqual(POINTS.map((point) => (ALL_SHADOW.includes(point) ? 'shadow' : 'off')));
+    expect(POINTS.map((point) => parseJevEnv(point, loopbackEnv('all-shadow', 'off')))).toEqual(POINTS.map(() => 'off'));
+  });
+
+  it.each(PROFILES.flatMap((profile) => [undefined, 'all:active', 'off', 'learner-extraction:off'].map((omcJev) => [profile, omcJev])))(
+    'a literal loopback endpoint with no key: profile %j with OMC_JEV %j gives the same state for every point on both channels',
+    (profile, omcJev) => {
+      const env = { ...profileEnv(profile, omcJev), TYPESAFE_API_KEY: undefined, OMC_JEV_ENDPOINT: 'http://127.0.0.1:9/v1/systemone' };
+      const config = parseJevConfig(env);
+      for (const point of POINTS) {
+        expect(parseJevEnv(point, env), point).toBe(pointState(point, config));
+      }
+    },
+  );
+
+  it('an unknown profile changes nothing: the same states as with the variable unset', () => {
+    expect(POINTS.map((point) => parseJevEnv(point, profileEnv('minimal', 'all:active')))).toEqual(POINTS.map((point) => parseJevEnv(point, profileEnv(undefined, 'all:active'))));
+    expect(POINTS.map((point) => parseJevEnv(point, profileEnv('minimal', undefined)))).toEqual(POINTS.map(() => 'off'));
+  });
+
+  // Prints the state of three points: the profile is read on the first of them.
+  const UNKNOWN_PROFILE_CODE = `import(${JSON.stringify(pathToFileURL(SCRIPT).href)}).then((m) => {\n` +
+    "  for (const point of ['intent', 'task-size', 'model-routing']) console.log(m.parseJevEnv(point, process.env));\n" +
+    '});';
+
+  it('reports an unknown profile once per process, and not under OMC_JEV_QUIET=1', () => {
+    const run = (quiet) => spawnSync(NODE, ['-e', UNKNOWN_PROFILE_CODE], {
+      env: { ...process.env, TYPESAFE_API_KEY: 'test-key', OMC_JEV: '', OMC_JEV_PROFILE: 'minimal', OMC_JEV_QUIET: quiet },
+      encoding: 'utf8',
+    });
+    const loud = run('');
+    expect(loud.stdout.trim().split('\n')).toEqual(['off', 'off', 'off']);
+    expect(loud.stderr.split('\n').filter((line) => line.includes('OMC_JEV_PROFILE'))).toHaveLength(1);
+    expect(run('1').stderr).not.toContain('OMC_JEV_PROFILE');
+  });
+
+  it.each([
+    ['equal to the key', 'test-key'],
+    ['holding the key', 'minimal-test-key'],
+  ])('prints no part of the value on stderr when the profile is %s', (_case, profile) => {
+    const run = spawnSync(NODE, ['-e', UNKNOWN_PROFILE_CODE], {
+      env: { ...process.env, TYPESAFE_API_KEY: 'test-key', OMC_JEV: '', OMC_JEV_PROFILE: profile, OMC_JEV_QUIET: '' },
+      encoding: 'utf8',
+    });
+    expect(run.stderr.split('\n').filter((line) => line.includes('OMC_JEV_PROFILE'))).toEqual(['[jev] OMC_JEV_PROFILE is not a known profile (evidenced, all-shadow): ignored']);
+    expect(run.stdout + run.stderr).not.toContain('test-key');
+  });
+});
+
 describe('wire shape parity with the TS client (#4091)', () => {
   it('serializes score criteria to the ordered list the API requires', () => {
     const wire = serializeQuestions({
       staleness: { type: 'score', criteria: { fresh: 'Fresh', aging: 'Aging', stale: 'Stale' } },
     });
     expect(wire.staleness.criteria).toEqual(['Fresh', 'Aging', 'Stale']);
+  });
+
+  it('keeps question names from data as plain keys: __proto__, constructor, toString and hasOwnProperty are entries of their own', () => {
+    const questions = JSON.parse('{"__proto__":{"type":"score","criteria":{"low":"Low","high":"High"}},"constructor":{"type":"noul","criteria":{"true":"yes"}},"toString":{"type":"noul","criteria":{"true":"on"}},"hasOwnProperty":{"type":"noul","criteria":{"false":"off"}}}');
+    const wire = serializeQuestions(questions);
+    for (const name of ['__proto__', 'constructor', 'toString', 'hasOwnProperty']) expect(Object.hasOwn(wire, name), name).toBe(true);
+    expect(wire['__proto__'].criteria).toEqual(['Low', 'High']);
+    expect(wire.constructor.criteria).toEqual({ true: 'yes' });
+    expect(wire.toString.criteria).toEqual({ true: 'on' });
+    expect(wire.hasOwnProperty.criteria).toEqual({ false: 'off' });
+    expect(Object.keys(JSON.parse(JSON.stringify(wire))).sort()).toEqual(['__proto__', 'constructor', 'hasOwnProperty', 'toString'].sort());
+    expect(Object.prototype).not.toHaveProperty('type');
+  });
+
+  it('bounds state keys from data without dropping them: __proto__ stays an own key of the output', () => {
+    const state = JSON.parse('{"__proto__":{"text":"abcdef"},"constructor":"ghijkl","toString":["mnopqr"],"hasOwnProperty":"stuvwx"}');
+    const bounded = boundExcerpts(state, 3);
+    expect(Object.keys(JSON.parse(JSON.stringify(bounded))).sort()).toEqual(['__proto__', 'constructor', 'hasOwnProperty', 'toString']);
+    expect(bounded['__proto__'].text).toBe('abc');
+    expect(bounded.constructor).toBe('ghi');
+    expect(bounded.toString).toEqual(['mno']);
+    expect(bounded.hasOwnProperty).toBe('stu');
+    expect(Object.prototype).not.toHaveProperty('text');
   });
 
   it('leaves choice and noul criteria as the named map', () => {
@@ -338,6 +463,18 @@ describe('resolveRequest', () => {
     expect(result.answer).toEqual({ type: 'choice', choice: 'opus' });
     const line = JSON.parse(readFileSync(join(tmp, 'shadow.jsonl'), 'utf8').trim().split('\n').pop());
     expect(line).toMatchObject({ point: 'model-routing', mode: 'shadow', heuristic: 'sonnet', jev: { choice: 'opus' } });
+  });
+
+  it('a served model that holds part of the key is withheld in the result and in the log line, where the 100-character cut would split the key run', async () => {
+    const key = 'tsk-test-SECRET-KEY-8f3a2c91';
+    // 95 characters that hold no part of the key, then 12 of it: the cut would keep 5 of them.
+    const model = 'm'.repeat(95) + key.slice(0, 12);
+    const fetchFn = async () => ({ ok: true, status: 200, json: async () => ({ answers: { route: { type: 'choice', choice: 'opus' } }, model }) });
+    const result = await resolveRequest({ point: 'model-routing', state: { prompt: 'hi' }, questions: QUESTIONS, heuristic: 'sonnet' }, baseEnv({ TYPESAFE_API_KEY: key }), fetchFn);
+    expect(result.jevModel).toBe('[withheld]');
+    const line = JSON.parse(readFileSync(join(tmp, 'shadow.jsonl'), 'utf8').trim().split('\n').pop());
+    expect(line.model).toBe('[withheld]');
+    expect(JSON.stringify(line)).not.toContain(key.slice(0, 5));
   });
 
   it('active-by-env: Jev decides (mode active, answer returned)', async () => {
@@ -505,6 +642,63 @@ describe('resolveRequest', () => {
     await resolveRequest({ point: 'model-routing', state: {}, questions, heuristic }, baseEnv(), fetchFn);
     const line = JSON.parse(readFileSync(join(tmp, 'shadow.jsonl'), 'utf8').trim().split('\n').pop());
     expect(line.heuristic).toBeNull();
+  });
+});
+
+describe('literal loopback endpoint: the key rule (no key needed, none sent)', () => {
+  const LOOPBACK = 'http://127.0.0.1:9/v1/systemone';
+  const answered = () => ({ ok: true, status: 200, json: async () => ({ answers: { route: { type: 'choice', choice: 'opus' } } }) });
+
+  it('parseJevEnv: a loopback endpoint enables a point without a key; localhost and the default endpoint do not', () => {
+    const noKey = { OMC_JEV: 'model-routing', OMC_JEV_LOG_DIR: tmp };
+    expect(parseJevEnv('model-routing', { ...noKey, OMC_JEV_ENDPOINT: LOOPBACK })).toBe('shadow');
+    expect(parseJevEnv('model-routing', { ...noKey, OMC_JEV_ENDPOINT: 'http://[::1]:9/v1' })).toBe('shadow');
+    expect(parseJevEnv('model-routing', { ...noKey, OMC_JEV_ENDPOINT: 'http://localhost:9/v1' })).toBe('off');
+    expect(parseJevEnv('model-routing', noKey)).toBe('off');
+    expect(parseJevEnv('model-routing', { ...noKey, OMC_JEV_ENDPOINT: LOOPBACK, OMC_JEV: 'off' })).toBe('off');
+  });
+
+  it('jevModeFor and isJevShadowOptedIn, the entry points of the hooks, follow the same rule without a key', () => {
+    const noKey = { OMC_JEV: 'model-routing', OMC_JEV_LOG_DIR: tmp };
+    expect(jevModeFor('model-routing', { ...noKey, OMC_JEV_ENDPOINT: LOOPBACK })).toBe('shadow');
+    expect(isJevShadowOptedIn('model-routing', { ...noKey, OMC_JEV_ENDPOINT: LOOPBACK })).toBe(true);
+    expect(jevModeFor('model-routing', { ...noKey, OMC_JEV_ENDPOINT: 'http://[::1]:9/v1' })).toBe('shadow');
+    expect(jevModeFor('model-routing', { ...noKey, OMC_JEV_ENDPOINT: 'http://localhost:9/v1' })).toBe('off');
+    expect(isJevShadowOptedIn('model-routing', { ...noKey, OMC_JEV_ENDPOINT: 'http://localhost:9/v1' })).toBe(false);
+    expect(jevModeFor('model-routing', noKey)).toBe('off');
+    expect(isJevShadowOptedIn('model-routing', noKey)).toBe(false);
+  });
+
+  it('parseJevEnv agrees with pointState for every combination of key and endpoint', () => {
+    for (const endpoint of [LOOPBACK, 'http://[::1]:9/v1', 'http://localhost:9/v1', undefined]) {
+      for (const key of [undefined, 'test-key']) {
+        const env = { OMC_JEV: 'model-routing:active', OMC_JEV_LOG_DIR: tmp, TYPESAFE_API_KEY: key, OMC_JEV_ENDPOINT: endpoint };
+        expect(parseJevEnv('model-routing', env), `${endpoint} / ${key}`).toBe(pointState('model-routing', parseJevConfig(env)));
+      }
+    }
+  });
+
+  it('resolveRequest: a loopback endpoint gets no Authorization header, with or without a key', async () => {
+    for (const key of [undefined, 'test-key']) {
+      const seen = [];
+      const fetchFn = async (url, init) => { seen.push({ url, headers: init.headers }); return answered(); };
+      const result = await resolveRequest({ point: 'model-routing', state: {}, questions: QUESTIONS, heuristic: 'sonnet' }, baseEnv({ TYPESAFE_API_KEY: key, OMC_JEV_ENDPOINT: LOOPBACK }), fetchFn);
+      expect(result.mode).toBe('shadow');
+      expect(seen).toHaveLength(1);
+      expect(seen[0].url).toBe(LOOPBACK);
+      expect(seen[0].headers).not.toHaveProperty('Authorization');
+    }
+  });
+
+  it('resolveRequest: localhost sends the key with a key and nothing without one', async () => {
+    const seen = [];
+    const fetchFn = async (url, init) => { seen.push({ url, headers: init.headers }); return answered(); };
+    await resolveRequest({ point: 'model-routing', state: {}, questions: QUESTIONS, heuristic: 'sonnet' }, baseEnv({ OMC_JEV_ENDPOINT: 'http://localhost:9/v1' }), fetchFn);
+    expect(seen[0].headers.Authorization).toBe('Bearer test-key');
+    let fetched = false;
+    const result = await resolveRequest({ point: 'model-routing', state: {}, questions: QUESTIONS, heuristic: 'sonnet' }, baseEnv({ TYPESAFE_API_KEY: undefined, OMC_JEV_ENDPOINT: 'http://localhost:9/v1' }), async () => { fetched = true; return answered(); });
+    expect(result.mode).toBe('off');
+    expect(fetched).toBe(false);
   });
 });
 

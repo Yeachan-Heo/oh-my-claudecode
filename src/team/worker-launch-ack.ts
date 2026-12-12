@@ -13,6 +13,7 @@ import { absPath, TeamPaths } from './state-paths.js';
 import { atomicWriteJson } from '../lib/atomic-write.js';
 import { lockPathFor, withFileLock } from '../lib/file-lock.js';
 import { checkHostLoadGate } from '../lib/host-load-gate.js';
+import { isHerdrPaneId } from './pane-id.js';
 import { gzipSync } from 'node:zlib';
 
 const WORKER_LAUNCH_SCHEMA_VERSION = 1 as const;
@@ -2148,18 +2149,6 @@ export function buildWindowsBatchProviderLine(providerArgv: readonly string[]): 
   return line;
 }
 
-export function quoteWindowsCreateProcessArgument(value: string): string {
-  if (/[\r\n]/.test(value)) throw new Error('worker_launch_provider_argv_invalid');
-  let result = '"';
-  let slashes = 0;
-  for (const char of value) {
-    if (char === '\\') { slashes++; continue; }
-    if (char === '"') { result += '\\'.repeat(slashes * 2 + 1) + '"'; slashes = 0; continue; }
-    result += '\\'.repeat(slashes) + char; slashes = 0;
-  }
-  return result + '\\'.repeat(slashes * 2) + '"';
-}
-
 /**
  * On a win32 host SystemRoot is read from the host process and `env` is
  * ignored; other hosts (tests of the pure builder) take it from `env`.
@@ -2363,6 +2352,22 @@ async function publishProviderStarted(
   }
 }
 
+export function workerSupervisorCommand(
+  command: string, args: string[], paneId: string | undefined, platform: NodeJS.Platform, tty: boolean,
+): { command: string; args: string[]; detached: boolean } {
+  if (platform !== 'win32' && tty && isHerdrPaneId(paneId)) {
+    // Bash monitor mode takes the foreground in a new group within the
+    // pane session. Disable job splitting before running the gated wrapper
+    // so it and the provider stay in that group. Keep Bash as its leader.
+    return {
+      command: '/bin/bash',
+      args: ['--noprofile', '--norc', '-mc', 'set +m; "$0" "$@"; exit $?', command, ...args],
+      detached: false,
+    };
+  }
+  return { command, args, detached: platform !== 'win32' };
+}
+
 export async function runWorkerLaunchBootstrap(value: unknown): Promise<WorkerLaunchBootstrapResult> {
   if (!isValidBootstrapSpec(value)) return { outcome: 'invalid_spec' };
   const spec = value;
@@ -2419,7 +2424,10 @@ export async function runWorkerLaunchBootstrap(value: unknown): Promise<WorkerLa
         // Log is for observability; the gate is advisory, not hard-blocking
         // Uncomment for debugging: console.warn(`Worker launch proceeding despite host load saturation: ${gateResult.reason}`);
       }
-      const child = spawn(invocation.command, invocation.args, {
+      const supervisor = workerSupervisorCommand(
+        invocation.command, invocation.args, spec.pane_id, process.platform, Boolean(process.stdin.isTTY),
+      );
+      const child = spawn(supervisor.command, supervisor.args, {
         cwd: spec.cwd,
         env: providerEnv,
         stdio: process.platform === 'win32'
@@ -2427,7 +2435,7 @@ export async function runWorkerLaunchBootstrap(value: unknown): Promise<WorkerLa
           : invocation.providerGateFd === undefined
             ? 'inherit'
             : ['inherit', 'inherit', 'inherit', 'pipe'],
-        detached: process.platform !== 'win32',
+        detached: supervisor.detached,
       });
       let settled = false;
       let providerPid: number | null = null;
@@ -2832,7 +2840,18 @@ export async function runWorkerLaunchBootstrap(value: unknown): Promise<WorkerLa
           return cleanupProvider('provider_spawn_failed');
         }
         try {
-          launchGroup = captureOwnedProcessGroup(child.pid);
+          // spawn can fire before Bash has left the bootstrap's group.
+          // Never retain or signal that shared PGID, even on gate failure.
+          const deadline = Date.now() + 1_000;
+          do {
+            const group = captureOwnedProcessGroup(child.pid);
+            if (group?.processGroupId === child.pid && group.processStartIdentity === providerStartIdentity) {
+              launchGroup = group;
+              break;
+            }
+            if (supervisor.detached || !group || group.processStartIdentity !== providerStartIdentity) break;
+            await sleep(10);
+          } while (!settled && Date.now() < deadline);
         } catch {
           launchGroup = null;
         }

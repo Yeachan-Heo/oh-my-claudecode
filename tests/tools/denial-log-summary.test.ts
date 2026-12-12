@@ -185,6 +185,32 @@ describe('denial_log_summary.mjs summary', () => {
     expect(kinds).toEqual(['release', 'state']);
     expect(result.outOfSchema).toBe(0);
   });
+
+  it('counts a degree or a result that is a prototype name as plain data, and prints the same counts in the table and in JSON', () => {
+    const file = writeJournal('proto-values/denials.jsonl', [
+      handoff({ degree: 'constructor', result: 'toString' }),
+      handoff({ degree: 'constructor', result: 'passed' }),
+      outcome(hex(4242), { degree: '__proto__', result: '__proto__' }),
+      decision({ key: '9999999999999999', degree: 1, result: 'denied' }),
+    ]);
+    const result = summarize([file]);
+    const byKind = (name: string) => result.kinds.find((g: { group: string }) => g.group === name);
+    expect(Object.entries(byKind('handoff').degree)).toEqual([['constructor', 2]]);
+    expect(Object.entries(byKind('handoff').result)).toEqual([['toString', 1], ['passed', 1]]);
+    expect(Object.entries(byKind('outcome').degree)).toEqual([['__proto__', 1]]);
+    expect(Object.entries(byKind('outcome').result)).toEqual([['__proto__', 1]]);
+    expect(Object.entries(byKind('denial').degree)).toEqual([['1', 1]]);
+    expect(Object.entries(byKind('denial').result)).toEqual([['denied', 1]]);
+    const text = run([file]);
+    expect(text.status).toBe(0);
+    expect(text.stdout).toContain('dconstructor=2');
+    expect(text.stdout).toContain('toString=1 passed=1');
+    expect(text.stdout).toContain('d__proto__=1');
+    const json = JSON.parse(run(['--json', file]).stdout);
+    const jsonHandoff = json.kinds.find((g: { group: string }) => g.group === 'handoff');
+    expect(Object.entries(jsonHandoff.degree)).toEqual([['constructor', 2]]);
+    expect(Object.entries(jsonHandoff.result)).toEqual([['toString', 1], ['passed', 1]]);
+  });
 });
 
 describe('denial_log_summary.mjs schema validator', () => {

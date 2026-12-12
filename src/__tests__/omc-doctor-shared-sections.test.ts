@@ -31,8 +31,8 @@ describe('omc-doctor: the skill calls the script through one locator, and holds 
   // npm with a limit, because the plain command has none (and `timeout` of the shell is not on every system).
   test('the only inline program of the skill is the global package lookup of the locator, and it has a time limit', () => {
     const inline = skillText.split('\n').filter((line) => /\bnode -[pe]\b/.test(line));
-    // The locator line of the six blocks that run the commands, and of the Guide block.
-    expect(inline).toHaveLength(7);
+    // The locator line of the seven blocks that run the commands, and of the Guide block.
+    expect(inline).toHaveLength(8);
     for (const line of inline) expect(line).toBe(locatorLine);
     expect(locatorLine).toContain('spawnSync("npm root -g",');
     expect(locatorLine).toContain('timeout:5000');
@@ -44,8 +44,8 @@ describe('omc-doctor: the skill calls the script through one locator, and holds 
     const withLocator = bashBlocks().filter((block) => block.split('\n').some((line) => line.startsWith('S=; ')));
     const callers = bashBlocks().filter((block) => block.includes('node "$S" '));
     expect(withLocator).toEqual(callers);
-    // Six blocks run the seven commands (Step 1 and its npm line share one block), and the Guide block prints a section.
-    expect(callers).toHaveLength(7);
+    // Seven blocks run the eight commands (Step 1 and its npm line share one block), and the Guide block prints a section.
+    expect(callers).toHaveLength(8);
     for (const block of callers) {
       const lines = block.split('\n');
       expect(lines.filter((line) => line.startsWith('S=; '))).toEqual([locatorLine]);
@@ -64,7 +64,7 @@ describe('omc-doctor: the skill calls the script through one locator, and holds 
     expect(locatorLine).toContain('exit 1');
   });
 
-  test('each of the seven commands is called once, and the script knows every command the skill calls', () => {
+  test('each of the eight commands is called once, and the script knows every command the skill calls', () => {
     const called = [...skillText.matchAll(/^node "\$S" ([a-z0-9-]+)$/gm)].map((match) => match[1]);
     expect([...called].sort()).toEqual([...allCommands].sort());
     const dispatch = scriptSection('dispatch');

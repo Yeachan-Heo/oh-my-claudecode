@@ -144,9 +144,9 @@ describe('TAIL_BY_LOOP: secrets in the last rows do not leave', () => {
   const messages = () => ending([
     ...step('s-env', { command: 'cat .env' }, body(`ENVSTART ${ENV_VALUE}`)),
     ...step('s-private', { file_path: '/home/u/private/notes.txt' }, body(`PRIVATESTART ${PRIVATE_VALUE}`), 'Read'),
-    ...step('s-token', { command: 'cat build.log' }, body(`TOKENSTART token: ${TOKEN}`)),
-    ...step('s-word', { command: 'cat mail.txt' }, body(`WORDSTART the password is ${PASSWORD}`)),
-    ...step('s-plain', { command: 'cat plain.txt' }, body('PLAINSTART nothing to hide')),
+    ...step('s-token', { file_path: '/work/build.log' }, body(`TOKENSTART token: ${TOKEN}`), 'Read'),
+    ...step('s-word', { file_path: '/work/mail.txt' }, body(`WORDSTART the password is ${PASSWORD}`), 'Read'),
+    ...step('s-plain', { file_path: '/work/plain.txt' }, body('PLAINSTART nothing to hide'), 'Read'),
     assistantRow('Done.'),
   ]);
   const env = { ...ON, OMC_JEV_COMPACT_ARCHIVE: 'active', OMC_JEV_COMPACT_PRIVATE_PATHS: '/home/u/private', OMC_JEV_COMPACT_TARGET_PERCENT: '20' };

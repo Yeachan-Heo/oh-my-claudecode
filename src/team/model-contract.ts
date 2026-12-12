@@ -288,6 +288,9 @@ const CONTRACTS: Record<CliAgentType, CliAgentContract> = {
     buildLaunchArgs(model?: string, reasoningEffort?: string, extraFlags: string[] = []): string[] {
       const args = ['--always-approve'];
       if (model) args.push('--model', model);
+      if (reasoningEffort) {
+        args.push('--reasoning-effort', reasoningEffort);
+      }
       return [...args, ...extraFlags];
     },
     parseOutput(rawOutput: string): string {
@@ -357,6 +360,11 @@ export function getContract(agentType: CliAgentType): CliAgentContract {
     );
   }
   return contract;
+}
+
+/** Return the provider's executable name without applying runtime policy gates. */
+export function getCliBinaryName(agentType: CliAgentType): string {
+  return CONTRACTS[agentType].binary;
 }
 
 function validateBinaryRef(binary: string): void {

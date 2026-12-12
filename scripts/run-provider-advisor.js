@@ -215,6 +215,7 @@ function ensureBinary(provider, binary) {
     encoding: 'utf8',
     env: buildProviderEnv(provider),
     shell: SHOULD_USE_WINDOWS_SHELL,
+    windowsHide: true,
   });
 
   const isMissingOnWindowsShell = SHOULD_USE_WINDOWS_SHELL
@@ -223,6 +224,7 @@ function ensureBinary(provider, binary) {
       const whereResult = spawnSync('where', [binary], {
         encoding: 'utf8',
         env: buildProviderEnv(provider),
+        windowsHide: true,
       });
       return whereResult.status !== 0 || !whereResult.stdout?.trim();
     })();
@@ -356,6 +358,7 @@ async function main() {
       maxBuffer: 10 * 1024 * 1024,
       env: buildProviderEnv(provider),
       shell: useShell,
+      windowsHide: true,
       // Bound antigravity so an upstream non-TTY hang (#76) fails cleanly instead of
       // blocking forever; agy's own --print-timeout does not work. SIGKILL (not a
       // catchable SIGTERM) guarantees spawnSync returns even if agy traps signals.

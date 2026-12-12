@@ -82,6 +82,25 @@ describe.skipIf(process.platform === 'win32')('advisor limit and queue', () => {
     const st = state(sc);
     check(st.tasks.z.used === 1 && st.tasks.z.reserved === 0 && st.groups.t.used === 1 && st.groups.t.reserved === 0 && typeof st.tasks.z.ts === 'number' && st.slots.length === 0, js(st));
   });
+  it('(L3b) plain keys: a task or group named constructor, __proto__, toString or hasOwnProperty is a counter of its own; Object.prototype gets no counter', () => {
+    // In-process calls: a write through a prototype-bearing map would land on Object.prototype here, so the checks below see it.
+    const L = { task: 2, group: 2, topSlots: 2 };
+    for (const name of ['constructor', '__proto__', 'toString', 'hasOwnProperty']) {
+      const sc = join(TMP, `l3b-${name}.json`);
+      const a = lim.reserve({ path: sc, task: name, group: name, limits: L });
+      check(a.ok && a.left === 1, js(a));
+      const b = lim.reserve({ path: sc, task: name, group: name, limits: L });
+      check(b.ok && b.left === 0, js(b));
+      const refused = lim.reserve({ path: sc, task: name, group: name, limits: L });
+      check(!refused.ok && refused.reason === 'task', js(refused));
+      check(lim.commit({ path: sc, id: a.id, limits: L }) !== null, `commit lost for ${name}`);
+      const st = state(sc);
+      check(Object.hasOwn(st.groups, name) && st.groups[name].used === 1 && st.groups[name].reserved === 1, js(st.groups));
+      check(Object.hasOwn(st.tasks, name) && st.tasks[name].used === 1 && st.tasks[name].reserved === 1, js(st.tasks));
+      check(lim.remainingFor({ path: sc, task: name, group: name, limits: L }) === 0, `left after reserved and used for ${name}`);
+    }
+    check(!('used' in Object.prototype) && !('reserved' in Object.prototype), 'a counter was written on Object.prototype');
+  });
   it('(L4) concurrency: 2 processes on limit 1 give exactly 1 ok and 1 refusal; 4 processes on limit 2 give exactly 2 ok (the counter under the lock, no race)', () => {
     const sc = join(TMP, 'l4.json');
     const sc2 = join(TMP, 'l4b.json');
