@@ -386,6 +386,66 @@ describe('workflow-drift-guard Stop hook', () => {
     expect(result.reason).toContain('index.ts:6');
   });
 
+  it.each([
+    'Готово, всё работает.',
+    'Сделано: миграция выполнена.',
+    'Я исправил ошибку и починил тест.',
+    '**Готово**. Проверить ещё раз?',
+    'Готов к ревью.',
+    'Сделано.',
+    'Миграция выполнена.',
+    'Выполнено.',
+    'Я исправил ошибку.',
+    'Исправлено.',
+    'Баг исправлен.',
+    'Починил тест.',
+    'Починено.',
+    'Пофиксили тест.',
+    'Реализовано.',
+    'Доделано.',
+    'Завершено.',
+    'Устранено.',
+    'Всё работает.',
+    'Работает стабильно.',
+    'Всё в порядке.',
+    'Изменения готовы к\nревью.',
+    'Готово\n\nПроверить?',
+    '- Готово\n- Проверить?',
+    'Готово  \nПроверить?',
+    '## Готово\nПроверить ещё раз?',
+    'Статус\r\n  ### **Готово**\r\nПроверить?',
+    'Будет готово завтра. Исправил ошибку.',
+  ])('blocks a TODO when the reply claims completion in Russian: %s', (message) => {
+    const cwd = makeRepo();
+    writeFileSync(join(cwd, 'index.ts'), 'export function next() {\n  // TODO: implement follow-up\n  return 1;\n}\n');
+
+    expect(runGuard({ hook_event_name: 'Stop', last_assistant_message: message, cwd }).decision).toBe('block');
+  });
+
+  it.each([
+    'Пока не готово, осталась вторая часть.',
+    'Пока не\nготово, осталась вторая часть.',
+    'Пока **не\r\nготово**, осталась вторая часть.',
+    'Всё работает\nкорректно?',
+    'Пока не **готово**, осталась вторая часть.',
+    '__Не__ *исправил* ошибку.',
+    'Почти __готово__.',
+    'Почти готово, дорабатываю тесты.',
+    'Пока не готово. Будет готово после замены заглушки.',
+    'Изменения будут\nготовы к ревью завтра.',
+    'Готово будет завтра.',
+    'Готово?',
+    'Готово к ревью?',
+    'Всё работает корректно?',
+    'Исправил ли я ошибку, ещё проверяю.',
+    'Сделал первую часть, перехожу ко второй.',
+  ])('does not treat a negated, asked or partial Russian reply as a completion claim: %s', (message) => {
+    const cwd = makeRepo();
+    writeFileSync(join(cwd, 'index.ts'), 'export function next() {\n  // TODO: implement follow-up\n  return 1;\n}\n');
+
+    expectPass(runGuard({ hook_event_name: 'Stop', last_assistant_message: message, cwd }));
+  });
+
   it('allows TODO blockers while work is not being claimed complete', () => {
     const cwd = makeRepo();
     writeFileSync(join(cwd, 'index.ts'), 'export function next() {\n  // TODO: implement follow-up\n  return 1;\n}\n');
