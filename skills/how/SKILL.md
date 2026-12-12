@@ -20,10 +20,11 @@ redirect.
 
 ## Workflow
 
-1. **Explain**: dispatch one read-only subagent (`oh-my-claudecode:explore`)
-   that explores and explains in one pass. Give it the user's question and
-   this brief:
+1. **Explain**: dispatch one `general-purpose` subagent to explore and
+   explain in one pass. Give it the user's question and this brief:
 
+   > Stay read-only: inspect files and search the codebase without making
+   > changes. Return your explanation directly.
    > You are writing an architectural explanation for a senior engineer.
    > Explore the codebase and write an explanation that a senior engineer
    > unfamiliar with this area could read and walk away with a solid mental

@@ -1,6 +1,6 @@
 ---
 name: reflect
-description: "Mine the session transcript for durable learnings and route each to a concrete edit on an existing skill. Findings feed skillify. For banking marathon-session lessons."
+description: "Mine the session transcript for durable lessons. Propose skill edits, fix missed activations or suggest new skills via skillify. For banking marathon-session lessons."
 aliases: []
 metadata:
   credits:
@@ -14,8 +14,8 @@ metadata:
 
 # Reflect
 
-Mine this session's transcript for durable learnings and route each to an
-edit on an existing skill — before the lessons evaporate.
+Mine this session's transcript for durable lessons and propose concrete
+skill edits or new skills before the lessons evaporate.
 
 ## When to use
 
@@ -37,9 +37,11 @@ edit on an existing skill — before the lessons evaporate.
    fetched, checks that were skipped or never run on the real artifact, and
    skills that should have fired. A skill that should have fired gets its
    description tuned.
-3. **Filter**: keep a finding only if it will still hold in six months,
-   would change what a future agent does, and routes to a skill the session
-   used. Read that skill first and drop what it already says clearly. Drop
+3. **Filter**: keep a finding only if it will still hold in six months and
+   would change what a future agent does. Target a skill the session used,
+   except for a missed activation (target the skill that should have fired)
+   or a new skill proposal (when no existing skill fits). Read any target
+   skill first and drop what it already says clearly. Drop
    one-offs and details that drift, such as SHAs, versions and counts. What
    a lint, script or check could enforce goes to the backlog, not into
    prose (`principles` skill, Encode lessons in structure).

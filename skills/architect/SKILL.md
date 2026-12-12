@@ -18,9 +18,6 @@ Design before steel. When a change crosses a function boundary, explore
 competing shapes first and commit to one with a written rationale — the
 cheapest moment to reject a design is before it has code on it.
 
-For a large or contested design, run the `arena` skill instead of sketching
-alone.
-
 ## When to use
 
 - new module, new API, changed signature other files call
@@ -36,6 +33,10 @@ alone.
 
 1. **Trace** every system the change touches — entry points, the data each
    owns, who calls it. Naming a file is not grounding.
+   For a large or contested design, run `arena` instead of steps 2 and 3.
+   Ask for design only, not code. Judge candidates by the criteria in
+   step 3, then resume at step 4 with the chosen shape and the reasons
+   for rejecting alternatives. Otherwise continue with step 2.
 2. **Sketch two structurally distinct shapes** — types, signatures, module
    boundaries — whole-shape alternatives, not point fixes inside one idea.
 3. **Pick** the shape where each piece of state has one owner, each task has
