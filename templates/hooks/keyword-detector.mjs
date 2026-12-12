@@ -360,9 +360,15 @@ const OMC_RU_MODE_KEYWORD = /^(?:ralph|autopilot|auto[\s-]?pilot|fullsend|ultrag
 function omcRuIsModeKeyword(keywordText) {
   return OMC_RU_MODE_KEYWORD.test(String(keywordText || '').trim());
 }
-const OMC_RU_INFORMATIONAL_PATTERN = /(?<![\p{L}\p{N}_])(?:что\s+(?:такое|за\s+(?:режим|штука)|значит|означает|делает|умеет|лучше)|как\s+(?:(?:он|она|оно|они|это|этот|эта|режим)\s+)?(?:работает|работают|устроен\p{L}*|пользоваться|использовать|запустить|включить|вызвать|отменить|выключить|остановить|понять)|расскажи(?:те)?\s+(?:(?:мне|нам|подробнее|подробно|немного|вкратце)\s+)*(?:про|о|об|обо)|объясни(?:те)?(?:\s+(?:мне|нам))?[\s,]+(?:что|как|зачем|почему|чем|в\s+ч[её]м|разниц\p{L}*|про|смысл)|в\s+ч[её]м\s+(?:разница|смысл|отличие)|разница\s+между|чем\s+отлича\p{L}*|сравни(?:те)?|(?:зачем|для\s+чего)\s+(?:нужен|нужна|нужно|нужны))(?![\p{L}\p{N}_])/u;
+const OMC_RU_INFORMATIONAL_PATTERN = /(?<![\p{L}\p{N}_])(?:что\s+(?:такое|за\s+(?:режим|штука)|значит|означает|делает|умеет|лучше)|как\s+(?:(?:он|она|оно|они|это|этот|эта|режим)\s+)?(?:работает|работают|устроен\p{L}*|пользоваться|использовать|запустить|включить|вызвать|отменить|выключить|остановить|понять)|расскажи(?:те)?\s+(?:(?:мне|нам|подробнее|подробно|немного|вкратце)\s+)*(?:про|о|об|обо)|объясни(?:те)?(?:\s+(?:мне|нам))?[\s,]+(?:что|как|зачем|почему|чем|в\s+ч[её]м|разниц\p{L}*|про|смысл)|в\s+ч[её]м\s+(?:разница|смысл|отличие)|разница\s+между|чем\s+отлича\p{L}*|(?:зачем|для\s+чего)\s+(?:нужен|нужна|нужно|нужны))(?![\p{L}\p{N}_])/u;
+function omcRuHasHelpIntent(text) {
+  // Comparing modes asks for help; comparing branches or files is work.
+  const comparison = text.match(/(?<![\p{L}\p{N}_])сравни(?:те)?\s+(?:режимы?\s+)?([\w-]+)/u);
+  return OMC_RU_INFORMATIONAL_PATTERN.test(text) || Boolean(comparison && omcRuIsModeKeyword(comparison[1]));
+}
+
 // Imperatives and polite requests that make a «…?» sentence a command.
-const OMC_RU_IMPERATIVE_PATTERN = /(?<![\p{L}\p{N}_])(?:сделай|делай|доделай|доведи|доводи|добей|дожми|запусти|запускай|включи|включай|начни|начинай|давай|проведи|разбери|составь|поставь|заведи|оформи|работай|продолжай|реализуй|собери|напиши|почини|исправь|построй|используй|юзай|стартуй|активируй|подключи|вруби|возьми|веди|отмени|останови|выключи|отключи|сбрось|прекрати|заверши|стоп|запили|чини|жми|гони|го|поехали|создай|разработай|настрой|перенеси|сверстай|переведи|перепиши|зафиксируй)(?:те)?(?![\p{L}\p{N}_])/u;
+const OMC_RU_IMPERATIVE_PATTERN = /(?<![\p{L}\p{N}_])(?:сделай|делай|доделай|доведи|доводи|добей|дожми|запусти|запускай|включи|включай|начни|начинай|давай|проведи|разбери|составь|поставь|заведи|оформи|работай|продолжай|реализуй|собери|напиши|почини|исправь|построй|используй|юзай|стартуй|активируй|подключи|вруби|возьми|веди|отмени|останови|выключи|отключи|сбрось|прекрати|заверши|стоп|запили|чини|жми|гони|го|поехали|создай|разработай|настрой|перенеси|сверстай|переведи|перепиши|зафиксируй|сравни)(?:те)?(?![\p{L}\p{N}_])/u;
 const OMC_RU_POLITE_PATTERN = /(?<![\p{L}\p{N}_])(?:можешь|можете|сможешь|сможете|мог(?:ла|ли)?\s+бы)(?![\p{L}\p{N}_])/u;
 const OMC_RU_SENTENCE_BREAK = /[.!?\n…]/u;
 
@@ -617,7 +623,7 @@ function hasActivationIntentNearKeyword(context, keyword) {
     // A Russian activation verb before an English mode name («запусти ralph»,
     // «включи autopilot»); a negated verb («не запускай ralph») does not count.
     new RegExp(`(?<![\\p{L}\\p{N}_])(?<!(?<![\\p{L}\\p{N}_])не\\s+(?:(?:надо|нужно|стоит|следует|хочу|хотим|буду|будем|можно)\\s+)?)` +
-      `(?:(?:запусти|запускай|включи|включай|вруби|активируй|используй|юзай|стартуй|начни|начинай|подключи|давай)(?:те)?|запустить|запускать|включить|включать|врубить|активировать|подключить|поехали|го)` +
+      `(?:(?:запусти|запускай|включи|включай|вруби|активируй|используй|юзай|стартуй|начни|начинай|подключи|давай)(?:те)?|(?:^|(?:можешь|можете|сможешь|сможете|мог(?:ла|ли)?\\s+бы|прошу|нужно|надо|хочу)\\s+)(?:запустить|запускать|включить|включать|врубить|активировать|подключить)|поехали|го)` +
       `(?![\\p{L}\\p{N}_])[^\\n.!?]{0,28}(?<![\\p{L}\\p{N}_])${escaped}(?![\\p{L}\\p{N}_])`, 'iu'),
     new RegExp(`\\b(?:fix|debug|investigate|resolve|handle|patch|address)\\b[^\\n]{0,28}\\b(?:issue|bug|problem|error)\\b[^\\n]{0,12}\\b(?:with|in)\\s+\\b${escaped}\\b`, 'i'),
 
@@ -816,7 +822,7 @@ function isInformationalKeywordContext(text, position, keywordLength, keywordTex
   const checkRussianIntent = omcRuIsModeKeyword(keywordText) &&
     !(hasDirectInvocationPrefix(text, position) && text.slice(0, position).trim());
   const hasInformationalIntent = INFORMATIONAL_INTENT_PATTERNS.some((pattern) => pattern.test(context)) ||
-    (checkRussianIntent && OMC_RU_INFORMATIONAL_PATTERN.test(context));
+    (checkRussianIntent && omcRuHasHelpIntent(stripQuotedSpans(context)));
   const hasStrongHelpQueryIntent = STRONG_HELP_QUERY_PATTERN.test(context);
   const lineBounds = getLineBounds(text, position);
   const line = text.slice(lineBounds.start, lineBounds.end);
@@ -892,7 +898,7 @@ function isInformationalKeywordContext(text, position, keywordLength, keywordTex
       const task = stripQuotedSpans(requestLine);
       const report = task.search(/(?:\sи\s+|,\s*)(?:объясни|расскажи)(?:те)?(?=[\s,])/u);
       if (report > 0 && OMC_RU_IMPERATIVE_PATTERN.test(task.slice(0, report))) return false;
-      if (OMC_RU_INFORMATIONAL_PATTERN.test(task) || omcRuIsBareQuestion(task, 0, 0)) return true;
+      if (omcRuHasHelpIntent(task) || omcRuIsBareQuestion(task, 0, 0)) return true;
     }
     return INFORMATIONAL_INTENT_PATTERNS.slice(1).some((pattern) => pattern.test(requestLine)) ||
       MULTILINGUAL_HELP_REQUEST_PATTERN.test(requestLine) ||
@@ -916,6 +922,7 @@ function isInformationalKeywordContext(text, position, keywordLength, keywordTex
     }
     // Preserve mixed-language commands, but not help queries like «как запустить ralph?».
     if (checkRussianIntent && (!hasActivationIntent || hasInformationalIntent) &&
+        !hasConversationalInvocationNearKeyword(text, position, keywordLength, keywordText) &&
         omcRuIsBareQuestion(text, position, keywordLength)) {
       return true;
     }

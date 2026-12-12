@@ -90,6 +90,9 @@ describe('keyword detector: Russian informational guard', () => {
   it.each([
     ['Can you run ralph на этой задаче?', 'RALPH'],
     ['Could you use autopilot для этой задачи?', 'AUTOPILOT'],
+    ['Could you autopilot эту задачу?', 'AUTOPILOT'],
+    ['Please use autopilot to set the label to "что такое ошибка?"', 'AUTOPILOT'],
+    ['autopilot: сравни текущую ветку с main и исправь регрессии', 'AUTOPILOT'],
     ['ralph: исправь сообщение на "что такое ошибка?"', 'RALPH'],
     ['ralph: почини тесты?', 'RALPH'],
     ['можешь запустить ralph на этой задаче?', 'RALPH'],
@@ -106,6 +109,7 @@ describe('keyword detector: Russian activation verbs', () => {
   it.each([
     'вчера я запускал ralph на этой задаче',
     'после запуска ralph сборка упала',
+    'если запустить ralph, он зависает',
   ])('does not restart a mode from a report: %s', (prompt) => {
     expect(detectedModes(prompt)).toEqual([]);
   });
