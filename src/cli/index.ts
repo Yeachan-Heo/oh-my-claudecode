@@ -37,6 +37,7 @@ import {
   isInstalled,
   getInstallInfo
 } from '../installer/index.js';
+import { DEFAULT_POLL_INTERVAL_SECONDS } from '../features/rate-limit-wait/types.js';
 import {
   waitCommand,
   waitStatusCommand,
@@ -1047,7 +1048,7 @@ waitCmd
   .description('Start or stop the auto-resume daemon')
   .option('-v, --verbose', 'Enable verbose logging')
   .option('-f, --foreground', 'Run in foreground (blocking)')
-  .option('-i, --interval <seconds>', 'Poll interval in seconds', integerOption(1), 60)
+  .option('-i, --interval <seconds>', 'Poll interval in seconds', integerOption(1), DEFAULT_POLL_INTERVAL_SECONDS)
   .addHelpText('after', `
 Examples:
   $ omc wait daemon start            Start background daemon
