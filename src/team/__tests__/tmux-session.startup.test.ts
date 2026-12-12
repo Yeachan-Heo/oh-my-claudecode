@@ -752,6 +752,30 @@ describe('worker pane startup safety', () => {
     expect(tmuxState.args.some(args => args.includes('send-keys'))).toBe(false);
   });
 
+  strictTmuxIt('refuses the resume picker when it appears after readiness check but before submission', async () => {
+    const context = await acceptedContext('codex');
+    const idle = readFileSync(
+      join(dirname(fileURLToPath(import.meta.url)), 'fixtures', 'pane-frames', 'codex', '0.177.3', 'idle.txt'),
+      'utf8',
+    );
+    const picker = readFileSync(
+      join(dirname(fileURLToPath(import.meta.url)), 'fixtures', 'pane-frames', 'codex', '0.177.3', 'resume-picker.txt'),
+      'utf8',
+    );
+
+    // Pane is ready initially (returns idle prompt), but picker appears before
+    // the message is sent. This tests the preInputBlockReason path in
+    // deliverStartupInbox, which calls startupPaneSubmitBlockReason after
+    // confirming readiness but before sending text.
+    tmuxState.args = [];
+    tmuxState.captures = [idle, picker];
+    await expect(deliverStartupInbox(context, 'List files and report the result.')).resolves.toEqual({
+      ok: false,
+      reason: 'codex_resume_picker_active',
+    });
+    expect(tmuxState.args.some(args => args.includes('send-keys'))).toBe(false);
+  });
+
   strictTmuxIt('refuses Codex folder trust without selecting trust or delivering task text', async () => {
     const context = await acceptedContext('codex');
     const capture = [

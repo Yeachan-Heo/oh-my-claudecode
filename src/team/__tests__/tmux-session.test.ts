@@ -10,6 +10,7 @@ import {
   paneLooksReady,
   paneHasActiveTask,
   paneHasTrustPrompt,
+  detectPaneTrustPromptKind,
   verifyTeamTargetOwnership,
   TeamSessionCreationError,
   normalizeDetachedSessionTarget,
@@ -1651,6 +1652,37 @@ describe("pane readiness startup banners", () => {
 
   it("treats a Claude Code spinner status suffix as an active task", () => {
     expect(paneHasActiveTask("✻ Compacting… (12 tokens, 3s)")).toBe(true);
+  });
+
+  it("detects Codex 0.177.3 resume picker with no idle prompt after it", () => {
+    const picker = readFileSync(
+      join(__dirname, "fixtures", "pane-frames", "codex", "0.177.3", "resume-picker.txt"),
+      "utf8",
+    );
+
+    expect(paneHasTrustPrompt(picker, "codex")).toBe(true);
+    expect(detectPaneTrustPromptKind(picker, "codex")).toBe("codex_resume_picker");
+    expect(paneLooksReady(picker, "codex")).toBe(false);
+  });
+
+  it("does not detect resume picker as active when an idle prompt follows it", () => {
+    // Picker text in scrollback, but dismissed or moved on (idle prompt present)
+    const picker = readFileSync(
+      join(__dirname, "fixtures", "pane-frames", "codex", "0.177.3", "resume-picker.txt"),
+      "utf8",
+    );
+    const idle = readFileSync(
+      join(__dirname, "fixtures", "pane-frames", "codex", "0.177.3", "idle.txt"),
+      "utf8",
+    );
+    // Extract idle prompt from idle fixture (last non-empty line with ›)
+    const idleLines = idle.split('\n').map(l => l.trim()).filter(l => l.length > 0);
+    const idlePrompt = idleLines[idleLines.length - 1];
+    // Combine picker with idle prompt at the end
+    const capture = picker + '\n' + idlePrompt;
+
+    expect(paneHasTrustPrompt(capture, "codex")).toBe(false);
+    expect(paneLooksReady(capture, "codex")).toBe(true);
   });
 });
 

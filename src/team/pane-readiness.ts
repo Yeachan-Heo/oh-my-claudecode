@@ -174,13 +174,37 @@ function codexResumePickerIsActive(lines: readonly string[]): boolean {
   // numbered choices starting with "1. Use session directory" and
   // "2. Use current directory". The picker is focused with ❯ marker.
   // This is a Codex 0.177.3+ screen that moves the worker to another folder
-  // if the default is accepted.
-  const tail = lines.join('\n');
-  return (
-    /Working\s+directory\s+·\s+resume/i.test(tail) &&
-    /Use\s+session\s+directory/i.test(tail) &&
-    /Use\s+current\s+directory/i.test(tail)
+  // if the default is accepted. The picker is active only if its header is
+  // present and no idle prompt line follows it; picker text left in scrollback
+  // above a fresh idle prompt does not count as active.
+  const codexPromptLine = PANE_PATTERNS.codex.idlePromptLine;
+  const promptText = (line: string) => line.replace(codexPromptLine, '');
+  
+  const lastPickerHeaderIndex = lines.findLastIndex((line) =>
+    /Working\s+directory\s+·\s+resume/i.test(line)
   );
+  if (lastPickerHeaderIndex < 0) return false;
+  
+  // Check that the required choice lines are present in the picker area
+  const pickerContent = lines.slice(lastPickerHeaderIndex).join('\n');
+  if (!/Use\s+session\s+directory/i.test(pickerContent) ||
+      !/Use\s+current\s+directory/i.test(pickerContent)) {
+    return false;
+  }
+  
+  const lastPromptIndex = lines.findLastIndex((line) =>
+    codexPromptLine.test(line)
+  );
+  
+  // If no prompt at all, or prompt is before picker, then picker is active
+  if (lastPromptIndex < lastPickerHeaderIndex) return true;
+  
+  // If there's a prompt after the picker header, check if it's an idle prompt.
+  // A true idle prompt has no meaningful text after the prompt marker (just ›).
+  // If so, the picker was dismissed and is not active. If the prompt has text
+  // (like "› 1. Use..."), it's part of the picker, not a separate idle state.
+  const activePrompt = promptText(lines[lastPromptIndex]!);
+  return activePrompt !== '';
 }
 
 // True when the question, wrapped over at most 3 lines, is in the lines from index on.
