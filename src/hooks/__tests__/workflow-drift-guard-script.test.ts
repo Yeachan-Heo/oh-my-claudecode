@@ -1,5 +1,5 @@
 import { execFileSync } from 'child_process';
-import { mkdtempSync, readFileSync, writeFileSync } from 'fs';
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { describe, expect, it } from 'vitest';
@@ -395,6 +395,103 @@ describe('workflow-drift-guard Stop hook', () => {
       last_assistant_message: 'I found the next implementation step and will continue after checking tests.',
       cwd,
     }));
+  });
+
+  it('finds the blocker among many changed tracked files with one batched diff', () => {
+    const cwd = makeRepo();
+    for (let index = 0; index < 60; index += 1) {
+      writeFileSync(join(cwd, `module-${index}.ts`), `export const value${index} = ${index};\n`);
+    }
+    mkdirSync(join(cwd, 'nested', 'deeper'), { recursive: true });
+    writeFileSync(join(cwd, 'nested', 'deeper', 'late.ts'), 'export const late = 1;\n');
+    execFileSync('git', ['add', '.'], { cwd });
+    execFileSync('git', ['commit', '-m', 'many files'], { cwd, stdio: 'ignore' });
+    for (let index = 0; index < 60; index += 1) {
+      writeFileSync(join(cwd, `module-${index}.ts`), `export const value${index} = ${index + 1};\n`);
+    }
+    writeFileSync(join(cwd, 'nested', 'deeper', 'late.ts'), 'export const late = 1;\n// TODO: implement the rest\n');
+
+    const result = runGuard({ hook_event_name: 'Stop', last_assistant_message: 'Implemented and complete.', cwd });
+
+    expect(result.decision).toBe('block');
+    expect(result.reason).toContain('nested/deeper/late.ts:2');
+  });
+
+  it.each(['fails', 'omits the path'])('checks only added lines when the batch %s', (mode) => {
+    const cwd = makeRepo();
+    const old = '// TODO: implement later\n';
+    writeFileSync(join(cwd, 'index.ts'), old);
+    execFileSync('git', ['commit', '-am', 'old todo'], { cwd, stdio: 'ignore' });
+
+    // Intercept only the batch; discovery and the per-file fallback use real Git.
+    const preload = join(cwd, 'batch.cjs');
+    writeFileSync(preload, `
+      const cp = require('node:child_process');
+      const exec = cp.execFileSync;
+      cp.execFileSync = (cmd, args, opts) => {
+        if (cmd === 'git' && args[0] === 'diff' && args.includes('--no-renames')) {
+          require('node:fs').appendFileSync(__dirname + '/batch.log', 'batch\\n');
+          if (process.env.BATCH_MODE === 'fails') throw new Error('batch failed');
+          return '';
+        }
+        return exec(cmd, args, opts);
+      };
+      require('node:module').syncBuiltinESMExports();
+    `);
+    const env = { NODE_OPTIONS: `--require "${preload.replaceAll('\\', '/')}"`, BATCH_MODE: mode };
+    const input = guardInput('Implemented and complete.', { cwd });
+    writeFileSync(join(cwd, 'index.ts'), old + 'export const x = 1;\n');
+    expectPass(runGuard(input, env));
+    writeFileSync(join(cwd, 'index.ts'), old + '// TODO: implement the rest\n');
+    const result = runGuard(input, env);
+    expect(result.decision).toBe('block');
+    expect(result.reason).toContain('index.ts:2');
+    expect(result.reason).not.toContain('index.ts:1');
+    expect(readFileSync(join(cwd, 'batch.log'), 'utf8')).toBe('batch\nbatch\n');
+  });
+
+  it('scans added lines in UTF-16 source through the configured Git textconv', () => {
+    const cwd = makeRepo();
+    writeFileSync(join(cwd, '.gitattributes'), '*.cs diff=utf16\n');
+    writeFileSync(join(cwd, 'decode.cjs'),
+      "process.stdout.write(require('node:fs').readFileSync(process.argv[2], 'utf16le'));");
+    execFileSync('git', ['config', 'diff.utf16.textconv', 'node decode.cjs'], { cwd });
+    const old = '// TODO: implement later\n';
+    writeFileSync(join(cwd, 'Source.cs'), old, 'utf16le');
+    execFileSync('git', ['add', '.'], { cwd });
+    execFileSync('git', ['commit', '-m', 'encoded source'], { cwd, stdio: 'ignore' });
+    writeFileSync(join(cwd, 'Source.cs'), old + '// TODO: implement the rest\n', 'utf16le');
+    const result = runGuard(guardInput('Implemented and complete.', { cwd }));
+    expect(result.decision).toBe('block');
+    expect(result.reason).toContain('Source.cs:2');
+    expect(result.reason).not.toContain('Source.cs:1');
+  });
+
+  it('does not report a blocker that was already committed before the change', () => {
+    const cwd = makeRepo();
+    writeFileSync(join(cwd, 'old.ts'), 'export const old = 1;\n// TODO: implement later\n');
+    execFileSync('git', ['add', '.'], { cwd });
+    execFileSync('git', ['commit', '-m', 'old todo'], { cwd, stdio: 'ignore' });
+    writeFileSync(join(cwd, 'old.ts'), 'export const old = 2;\n// TODO: implement later\n');
+
+    expectPass(runGuard({ hook_event_name: 'Stop', last_assistant_message: 'Implemented and complete.', cwd }));
+  });
+
+  it('reads a tracked file with a non-ASCII name from the batched diff', () => {
+    const cwd = makeRepo();
+    // With the default core.quotePath, git quotes this name in --name-only as well,
+    // and the guard skips the file on dev too. Pin the setting so the test checks
+    // the batched parse and does not depend on the machine's git config.
+    execFileSync('git', ['config', 'core.quotePath', 'false'], { cwd });
+    writeFileSync(join(cwd, 'файл.ts'), 'export const x = 1;\n');
+    execFileSync('git', ['add', '.'], { cwd });
+    execFileSync('git', ['commit', '-m', 'unicode name'], { cwd, stdio: 'ignore' });
+    writeFileSync(join(cwd, 'файл.ts'), 'export const x = 1;\n// TODO: implement this\n');
+
+    const result = runGuard({ hook_event_name: 'Stop', last_assistant_message: 'Implemented and complete.', cwd });
+
+    expect(result.decision).toBe('block');
+    expect(result.reason).toContain('TODO');
   });
 
   it('allows detector and test fixture literals that mention blocker patterns', () => {

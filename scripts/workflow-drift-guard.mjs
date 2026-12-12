@@ -207,10 +207,109 @@ function blockerScanText(text) {
   return stripped;
 }
 
+// One `git diff` for all changed code files instead of one spawn per path
+// (addedLinesForPath). A git spawn costs about 45 ms on Windows, so with 50
+// changed files the per-path route overran the 2500 ms inner budget run.cjs gives
+// this 3 s Stop hook, and the guard failed open without checking anything.
+// The diff selects code files by extension pathspecs instead of listing paths, so
+// its command line stays short however many files changed: 200 long paths pass
+// the 32,767-character Windows limit, and `git diff` has no --pathspec-from-file.
+// --src-prefix/--dst-prefix pin the "a/" and "b/" header prefixes, which
+// diff.mnemonicPrefix, diff.noprefix and diff.srcPrefix/dstPrefix otherwise change.
+// --no-renames keeps the per-file view: upstream diffs each path alone, where a
+// renamed file reads as added in full.
+// Returns null when git fails, so the caller keeps the upstream per-path route.
+const DIFF_CODE_PATHSPECS = [...CODE_EXTENSIONS].map((extension) => `:(top,glob,icase)**/*${extension}`);
+
+// The path of a `diff --git a/<path> b/<path>` line when both sides name it; null
+// for a quoted path.
+function diffGitPath(pair) {
+  const half = (pair.length - 5) / 2;
+  if (!Number.isInteger(half) || half < 1 || !pair.startsWith('a/') || pair.slice(2 + half, 5 + half) !== ' b/') return null;
+  const path = pair.slice(2, 2 + half);
+  return path === pair.slice(5 + half) ? path : null;
+}
+
+function addedLinesByPath(cwd) {
+  let diff;
+  try {
+    diff = execFileSync('git', ['diff', '--unified=0', '--no-color', '--no-ext-diff', '--no-renames', '--src-prefix=a/', '--dst-prefix=b/', 'HEAD', '--', ...DIFF_CODE_PATHSPECS], { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 2000, windowsHide: true, maxBuffer: 64 * 1024 * 1024 });
+  } catch { return null; }
+  // Every file the diff names is recorded, also with no added lines (deleted,
+  // mode-only, binary), so it is not taken for a path the parse missed.
+  const byPath = new Map();
+  const record = (path) => {
+    if (!byPath.has(path)) byPath.set(path, []);
+    return path;
+  };
+  let current = null;
+  let inHeader = false;
+  let newLine = 0;
+  for (const line of diff.split('\n')) {
+    if (line.startsWith('diff --git ')) {
+      const path = diffGitPath(line.slice('diff --git '.length));
+      current = path === null ? null : record(path);
+      inHeader = true;
+      newLine = 0;
+      continue;
+    }
+    if (inHeader) {
+      if (line.startsWith('+++ ')) {
+        const target = line.slice(4).replace(/\t$/, '');
+        current = target.startsWith('b/') ? record(target.slice(2)) : null;
+        continue;
+      }
+      if (!line.startsWith('@@')) continue;
+      inHeader = false;
+    }
+    const hunk = line.match(/^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@/);
+    if (hunk) {
+      newLine = Number.parseInt(hunk[1], 10);
+      continue;
+    }
+    if (current === null || newLine === 0) continue;
+    if (line.startsWith('+')) {
+      byPath.get(current).push({ lineNumber: newLine, text: line.slice(1) });
+      newLine += 1;
+    } else if (!line.startsWith('-') && !line.startsWith('\\')) {
+      newLine += 1;
+    }
+  }
+  return byPath;
+}
+
+// Untracked files have no diff against HEAD: scan them whole, as upstream does.
+function wholeFileLines(cwd, path) {
+  const fullPath = join(cwd, path);
+  if (!existsSync(fullPath)) return [];
+  try {
+    return readFileSync(fullPath, 'utf8')
+      .split('\n')
+      .map((text, index) => ({ lineNumber: index + 1, text }));
+  } catch { return []; }
+}
+
+// changedCodePaths split by source, so only untracked files get the whole-file scan.
+function changedCodePathGroups(cwd) {
+  const pick = (output) => output.split('\n').map((line) => line.trim()).filter((path) => path && isCodePath(path));
+  return {
+    tracked: pick(git(cwd, ['diff', '--name-only', 'HEAD', '--'])),
+    untracked: pick(git(cwd, ['ls-files', '--others', '--exclude-standard'])),
+  };
+}
+
 function findCompletionBlockers(cwd) {
   const blockers = [];
-  for (const path of changedCodePaths(cwd)) {
-    const lines = addedLinesForPath(cwd, path);
+  const { tracked, untracked } = changedCodePathGroups(cwd);
+  const trackedPaths = new Set(tracked);
+  const batched = tracked.length > 0 ? addedLinesByPath(cwd) : new Map();
+  for (const path of new Set([...tracked, ...untracked])) {
+    // A tracked path the batched diff did not name (one it quotes, say) takes the
+    // upstream per-path diff; it never falls back to a whole-file scan, which would
+    // report TODOs committed before this session as new work.
+    const lines = !trackedPaths.has(path)
+      ? wholeFileLines(cwd, path)
+      : (batched && batched.has(path) ? batched.get(path) : addedLinesForPath(cwd, path));
     lines.forEach(({ lineNumber, text }) => {
       const scanText = blockerScanText(text);
       for (const { kind, pattern } of BLOCKER_PATTERNS) {
