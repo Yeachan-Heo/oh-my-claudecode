@@ -25,9 +25,10 @@ const CODE_EXTENSIONS = new Set(['.js', '.jsx', '.ts', '.tsx', '.mjs', '.cjs', '
 // before it ("не готово", "ещё не исправил", "почти готово") or asked ("Готово?",
 // "Исправил ли …") does not count, and neither does bare past tense such as
 // "сделал первую часть", which reports progress. \b is ASCII-only in JS, so the
-// Russian branch uses \p{L} lookarounds.
+// Russian branch uses \p{L} lookarounds. Future auxiliaries can precede or
+// follow the predicate ("будет готово", "готово будет").
 const ENGLISH_COMPLETION_RE = /\b(?:done|complete[sd]?|finished|implemented|fixed|resolved|all set|ready\s+(?:for\s+(?:review|merge|release|qa|testing)|to\s+(?:merge|ship|release|submit)))\b/iu;
-const RUSSIAN_COMPLETION_RE = /(?<![\p{L}\p{N}_])(?<!(?<![\p{L}\p{N}_])(?:не|почти|частично|наполовину)\s+(?:[\p{L}\p{N}_-]+\s+){0,2})(?:готово|готов[аы]?\s+к\s+(?:ревью|мерж\p{L}*|слиянию|релизу|деплою|выкатке|проверке|review|merge)|сделано|выполнено|выполнен[аы]?|исправлено|исправлен[аы]?|исправил[аи]?|починено|починил[аи]?|пофиксил[аи]?|реализовано|доделано|завершено|устранено|(?:вс[её]|теперь|снова|опять|уже|наконец)\s+работает|работает\s+(?:корректно|правильно|как\s+надо|как\s+ожидалось|исправно|стабильно)|вс[её]\s+(?:ок|окей|в\s+порядке))(?![\p{L}\p{N}_])(?!\s+ли(?![\p{L}\p{N}_]))/iu;
+const RUSSIAN_COMPLETION_RE = /(?<![\p{L}\p{N}_])(?<!(?<![\p{L}\p{N}_])(?:не|почти|частично|наполовину|буду|будешь|будет|будем|будете|будут)\s+(?:[\p{L}\p{N}_-]+\s+){0,2})(?:готово|готов[аы]?\s+к\s+(?:ревью|мерж\p{L}*|слиянию|релизу|деплою|выкатке|проверке|review|merge)|сделано|выполнено|выполнен[аы]?|исправлено|исправлен[аы]?|исправил[аи]?|починено|починил[аи]?|пофиксил[аи]?|реализовано|доделано|завершено|устранено|(?:вс[её]|теперь|снова|опять|уже|наконец)\s+работает|работает\s+(?:корректно|правильно|как\s+надо|как\s+ожидалось|исправно|стабильно)|вс[её]\s+(?:ок|окей|в\s+порядке))(?![\p{L}\p{N}_])(?!\s+(?:ли|буду|будешь|будет|будем|будете|будут)(?![\p{L}\p{N}_]))/iu;
 const WORD_RE = /^[A-Za-z0-9][A-Za-z0-9._/-]*$/;
 const NAME_TOKEN_RE = /^[A-Za-z0-9][A-Za-z0-9._/+:-]*$/;
 const RESERVED_CANDIDATES = new Set(['this', 'that', 'it', 'something', 'yes', 'no', 'not']);
@@ -93,6 +94,8 @@ function claimsCompletion(message) {
   // Fold soft wraps before stripping emphasis. Preserve paragraph breaks,
   // explicit hard breaks and new Markdown blocks as clause boundaries.
   const folded = message.replace(/\r\n?/g, '\n')
+    // A heading ends its own block even when ordinary prose follows.
+    .replace(/^[ \t]*#{1,6}[ \t][^\n]*\n/gm, '$&\n')
     .replace(/(?<!  |\\|\n)\n(?![ \t]*(?:\n|>|(?:[-+*]|\d+[.)]|#{1,6})[ \t]))/g, ' ');
   // Strip emphasis at word edges without splitting snake_case identifiers.
   const plain = folded.replace(/(?<![\p{L}\p{N}_])(\*{1,3}|_{1,3})([^*_\r\n]+)\1(?![\p{L}\p{N}_])/gu, '$2');
