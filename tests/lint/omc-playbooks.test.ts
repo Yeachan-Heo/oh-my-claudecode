@@ -252,6 +252,40 @@ describe('check-omc-playbooks', () => {
     rmSync(root, { recursive: true, force: true });
   });
 
+  it('parses CRLF frontmatter and excludes metadata from body anchors', () => {
+    const { root, skillsRoot } = buildProject();
+    writePlaybook(root, 'crlf.md', [
+      '---',
+      'extends: tdd',
+      'when: Requests using **After** "metadata".',
+      '---',
+      '',
+      '**After** "Write the failing test first." keep the output path.',
+      '',
+    ].join('\r\n'));
+    const r = runChecker(root, skillsRoot);
+    expect(r.status, r.stderr).toBe(0);
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  it.each([
+    ['tdd, verify', 0],
+    ['"tdd, verify"', 0],
+    ["'tdd, verify'", 0],
+    ['[tdd, verify]  \t', 0],
+    ["tdd, 'verify'", 1],
+    [`"tdd, 'verify'"`, 1],
+  ])('validates extends: %s without decoding CSV items twice', (value, status) => {
+    const { root, skillsRoot } = buildProject();
+    mkdirSync(join(skillsRoot, 'verify'));
+    writeFileSync(join(skillsRoot, 'verify', 'SKILL.md'), '---\nname: verify\n---\n\nCheck the result.\n');
+    writePlaybook(root, 'bases.md', `---\nextends: ${value}\nwhen: Both bases.\n---\n\nBody.\n`);
+    const r = runChecker(root, skillsRoot);
+    expect(r.status, r.stderr).toBe(status);
+    if (status === 1) expect(r.stderr).toContain(`invalid extended skill name "'verify'"`);
+    rmSync(root, { recursive: true, force: true });
+  });
+
   it('parses quoted items in a flow list independently', () => {
     const { root, skillsRoot } = buildProject();
     mkdirSync(join(skillsRoot, 'verify'), { recursive: true });

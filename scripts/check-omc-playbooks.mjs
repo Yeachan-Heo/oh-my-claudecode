@@ -283,10 +283,10 @@ async function main() {
           .map(yamlScalar)
           .filter(Boolean);
       } else {
-        // Plain value or comma-separated: split by comma and unquote each
+        // Plain CSV is one YAML scalar. Quotes inside it are literal.
         baseNames = extendsValue
           .split(",")
-          .map(yamlScalar)
+          .map((s) => s.trim())
           .filter(Boolean);
       }
       if (baseNames.length === 0) {
