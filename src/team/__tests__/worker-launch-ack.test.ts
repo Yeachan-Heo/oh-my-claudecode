@@ -34,6 +34,7 @@ import {
   buildProviderSpawnInvocation,
   buildProviderSpawnEnvironment,
   materializeProviderSpawnInvocation,
+  workerSupervisorCommand,
 } from '../worker-launch-ack.js';
 import type { WorkerLaunchBootstrapSpec } from '../worker-launch-ack.js';
 import {
@@ -113,14 +114,14 @@ afterEach(async () => {
   cwd = '';
 });
 
-async function attempt() {
+async function attempt(paneId = '%2') {
   cwd = await createFixture('worker-launch-ack-');
   return prepareWorkerLaunchAttempt({
     cwd,
     teamName: 'launch-team',
     workerName: 'worker-1',
     instanceId: randomUUID(),
-    paneId: '%2',
+    paneId,
     provider: 'codex',
     runtimeCliPath: '/runtime-cli.cjs',
   });
@@ -618,20 +619,27 @@ describe('worker launch acknowledgement', () => {
     }
   });
 
-  it('kills provider descendants when the provider exits after start publication', async () => {
-    const launchAttempt = await attempt();
+  it.each(['%2', 'w123:p456'])('kills provider descendants when the provider exits after start publication (%s)', async (paneId) => {
+    const launchAttempt = await attempt(paneId);
     const childPidPath = join(cwd, 'early-exit-child-pid');
     const providerReadyPath = join(cwd, 'early-exit-provider-ready');
     const providerStopPath = join(cwd, 'early-exit-provider-stop');
+    const childScript = [
+      "const fs=require('node:fs')",
+      ...(paneId === 'w123:p456' ? ["process.on('SIGTERM',()=>{})"] : []),
+      `fs.writeFileSync(${JSON.stringify(childPidPath)},JSON.stringify({parent:process.ppid,child:process.pid}))`,
+      `fs.writeFileSync(${JSON.stringify(providerReadyPath)},'ready')`,
+      'setInterval(()=>{},1000)',
+    ].join(';');
     const providerScript = [
       "const fs=require('node:fs')",
       "const cp=require('node:child_process')",
-      "const child=cp.spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{stdio:'ignore'});child.unref()",
-      `child.once('spawn',()=>fs.writeFileSync(${JSON.stringify(childPidPath)},JSON.stringify({parent:process.pid,child:child.pid})))`,
-      `child.once('spawn',()=>fs.writeFileSync(${JSON.stringify(providerReadyPath)},'ready'))`,
-      `const timer=setInterval(()=>{if(fs.existsSync(${JSON.stringify(providerStopPath)})){clearInterval(timer);process.exit(0)}},5)`,
+      `const child=cp.spawn(process.execPath,['-e',${JSON.stringify(childScript)}],{stdio:'ignore'});child.unref()`,
+      `const timer=setInterval(()=>{if(fs.existsSync(${JSON.stringify(providerReadyPath)})&&fs.existsSync(${JSON.stringify(providerStopPath)})){clearInterval(timer);process.exit(0)}},5)`,
     ].join(';');
     let bootstrap: ReturnType<typeof runWorkerLaunchBootstrap> | undefined;
+    let bootstrapSettled = false;
+    let ownedGroup: ReturnType<typeof captureOwnedProcessGroup> = null;
     try {
       bootstrap = runWorkerLaunchBootstrap(buildWorkerLaunchBootstrapSpec(
         launchAttempt,
@@ -639,6 +647,7 @@ describe('worker launch acknowledgement', () => {
         cwd,
         { releaseAfterSpawn: true },
       ));
+      void bootstrap.then(() => { bootstrapSettled = true; }, () => { bootstrapSettled = true; });
       await expect(awaitWorkerLaunchAcknowledgement(launchAttempt, {
         timeoutMs: LAUNCH_WAIT_TIMEOUT_MS,
         pollIntervalMs: 5,
@@ -653,8 +662,12 @@ describe('worker launch acknowledgement', () => {
       const pids = JSON.parse(await readFile(childPidPath, 'utf8')) as { parent: number; child: number };
       expect(pids.parent).toBeGreaterThan(0);
       expect(pids.child).toBeGreaterThan(0);
+      const started = JSON.parse(await readFile(launchAttempt.startedPath, 'utf8')) as { pid: number };
+      ownedGroup = captureOwnedProcessGroup(started.pid);
+      expect(ownedGroup?.processGroupId).toBe(started.pid);
       await writeFile(providerStopPath, 'stop', 'utf8');
 
+      await vi.waitFor(() => expect(bootstrapSettled).toBe(true), { timeout: LAUNCH_WAIT_TIMEOUT_MS, interval: 20 });
       await expect(bootstrap).resolves.toEqual({ outcome: 'ran', exitCode: 0, signal: null });
       await vi.waitFor(() => {
         expect(isProcessAlive(pids.parent)).toBe(false);
@@ -678,7 +691,28 @@ describe('worker launch acknowledgement', () => {
     } finally {
       await writeFile(providerStopPath, 'stop', 'utf8').catch(() => undefined);
       await terminateWorkerLaunchProvider(launchAttempt, 2_000).catch(() => false);
-      await bootstrap?.catch(() => undefined);
+      if (ownedGroup && ownedGroup.processGroupId === ownedGroup.pid) {
+        await terminateOwnedProcessGroup({
+          pid: ownedGroup.pid,
+          expectedStartIdentity: ownedGroup.processStartIdentity,
+          processGroupId: ownedGroup.processGroupId,
+          deadlineAt: new Date(Date.now() + 2_000).toISOString(),
+          force: true,
+        }).catch(() => undefined);
+      }
+      // Dispose of descendants even when the production cleanup under test fails.
+      const pids = await readFile(childPidPath, 'utf8')
+        .then(raw => JSON.parse(raw) as { parent: number; child: number })
+        .catch(() => undefined);
+      for (const pid of [pids?.child, pids?.parent]) {
+        if (pid && pid !== process.pid && isProcessAlive(pid)) {
+          try { process.kill(pid, 'SIGKILL'); } catch { /* Already exited. */ }
+        }
+      }
+      if (bootstrap) {
+        await vi.waitFor(() => expect(bootstrapSettled).toBe(true), { timeout: 2_000, interval: 20 });
+        await bootstrap.catch(() => undefined);
+      }
     }
   });
 
@@ -3543,7 +3577,7 @@ describe('worker launch acknowledgement', () => {
     )).toThrow('worker_launch_env_passthrough_key_reserved');
   });
 
-  it('sets detached: false for herdr pane workers and detached: true for tmux pane workers', async () => {
+  it('recognizes herdr pane IDs without matching tmux or invalid IDs', async () => {
     const paneIdModule = await import('../pane-id.js');
     const { isHerdrPaneId } = paneIdModule;
 
@@ -3563,15 +3597,30 @@ describe('worker launch acknowledgement', () => {
     expect(isHerdrPaneId('')).toBe(false);
     expect(isHerdrPaneId(undefined)).toBe(false);
 
-    // Test detached flag calculation
-    // For herdr panes on POSIX: detached = false
-    const herdrPaneId = 'w123:p456';
-    const detachedForHerdr = process.platform !== 'win32' && !isHerdrPaneId(herdrPaneId);
-    expect(detachedForHerdr).toBe(false);
+  });
 
-    // For tmux panes on POSIX: detached = true
-    const tmuxPaneId = '%2';
-    const detachedForTmux = process.platform !== 'win32' && !isHerdrPaneId(tmuxPaneId);
-    expect(detachedForTmux).toBe(true);
+  it('uses a foreground bash supervisor for Linux tty herdr workers', () => {
+    const args = ['/tmp/worker wrapper.sh', 'provider', 'argument with spaces', "quote'and;$literal"];
+    const supervisor = workerSupervisorCommand('/bin/sh', args, 'w123:p456', 'linux', true);
+    expect(supervisor.command).toBe('/bin/bash');
+    expect(supervisor.detached).toBe(false);
+    expect(supervisor.args.slice(-(args.length + 1))).toEqual(['/bin/sh', ...args]);
+  });
+
+  it.each([
+    { paneId: 'w123:p456', tty: false },
+    { paneId: '%2', tty: true },
+  ])('keeps a detached sh supervisor on Linux for $paneId with tty=$tty', ({ paneId, tty }) => {
+    const args = ['/tmp/worker wrapper.sh', 'provider', 'argument with spaces'];
+    expect(workerSupervisorCommand('/bin/sh', args, paneId, 'linux', tty)).toEqual({
+      command: '/bin/sh', args, detached: true,
+    });
+  });
+
+  it.each(['w123:p456', '%2', undefined])('leaves Windows supervisor commands unchanged for %s', (paneId) => {
+    const args = ['-NoProfile', '-Command', 'provider argument'];
+    expect(workerSupervisorCommand('powershell.exe', args, paneId, 'win32', true)).toEqual({
+      command: 'powershell.exe', args, detached: false,
+    });
   });
 });
