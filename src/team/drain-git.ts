@@ -1,17 +1,26 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { constants, copyFileSync, existsSync, renameSync, rmSync } from 'node:fs';
+import { join } from 'node:path';
+import { startWindowsDrainGit } from './windows-drain-git.js';
 import { killProcessTree } from '../platform/process-utils.js';
 
 export class DrainTimeout extends Error {}
 export type DrainGit = (cwd: string, ...args: string[]) => Promise<string>;
 
 /** Drain serializes Git commands. One timer covers both the mutex wait and every child. */
-export function createDrainGit(deadline: number) {
+export function createDrainGit(deadline: number, mergerPath: string) {
+  let index: string | undefined;
   let active: ChildProcessWithoutNullStreams | undefined;
+  let windows: ReturnType<typeof startWindowsDrainGit> | undefined;
   let expired = false;
   let timer: ReturnType<typeof setTimeout>;
   const timeout = new Promise<'drain-timeout'>(resolve => {
     timer = setTimeout(() => {
       expired = true;
+      if (windows) {
+        void windows.stop().then(() => resolve('drain-timeout'));
+        return;
+      }
       if (!active?.pid) return resolve('drain-timeout');
       const child = active;
       const pid = active.pid;
@@ -25,32 +34,45 @@ export function createDrainGit(deadline: number) {
           if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
         }
       };
-      let escalation: ReturnType<typeof setTimeout> | undefined;
-      if (process.platform === 'win32') {
-        void killProcessTree(pid, 'SIGKILL').then(killed => {
-          if (!killed) child.kill('SIGKILL');
-        });
-      } else {
-        void killProcessTree(pid, 'SIGTERM');
-        escalation = setTimeout(force, 50);
-      }
+      void killProcessTree(pid, 'SIGTERM');
+      const escalation = setTimeout(force, 50);
       child.stdout.destroy();
       child.stderr.destroy();
       child.once('close', () => {
         clearTimeout(escalation);
-        if (escalation) force();
+        force();
         resolve('drain-timeout');
       });
     }, Math.max(0, deadline - Date.now()));
     timer.unref();
   });
 
-  function run(cwd: string, args: string[], input?: string): Promise<string> {
-    return new Promise((resolve, reject) => {
-      if (expired || Date.now() >= deadline) return reject(new DrainTimeout());
+  async function run(cwd: string, args: string[], input?: string): Promise<string> {
+    if (expired || Date.now() >= deadline) throw new DrainTimeout();
+    const indexFile = index && cwd === mergerPath ? index + '.lock' : undefined;
+    try {
+      const { status, stdout } = process.platform === 'win32'
+        ? await (windows ??= startWindowsDrainGit()).run(cwd, args, input, indexFile)
+        : await runPosix(cwd, args, input, indexFile);
+      if (Date.now() >= deadline) throw new DrainTimeout();
+      if (status !== 0) {
+        throw Object.assign(new Error(`git ${args[0]} exited ${status}`), { status, stdout });
+      }
+      return stdout.trimEnd();
+    } catch (err) {
+      if (expired) throw new DrainTimeout();
+      throw err;
+    }
+  }
+
+  function runPosix(cwd: string, args: string[], input?: string, indexFile?: string) {
+    return new Promise<{ status: number | null; stdout: string }>((resolve, reject) => {
       const child = spawn('git', args, {
-        cwd, windowsHide: true, detached: process.platform !== 'win32',
-        env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
+        cwd, windowsHide: true, detached: true,
+        env: {
+          ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0',
+          ...(indexFile ? { GIT_INDEX_FILE: indexFile } : {}),
+        },
       });
       active = child;
       let stdout = '';
@@ -66,17 +88,32 @@ export function createDrainGit(deadline: number) {
       child.stdin.end(input);
       child.once('close', status => {
         active = undefined;
-        if (expired || Date.now() >= deadline) return reject(new DrainTimeout());
         if (failure) return reject(failure);
         if (overflow) return reject(new Error(`git ${args[0]} output too large`));
-        if (status !== 0) {
-          return reject(Object.assign(new Error(`git ${args[0]} exited ${status}`), { status, stdout }));
-        }
-        resolve(stdout.trimEnd());
+        resolve({ status, stdout });
       });
     });
   }
 
-  const git: DrainGit = (cwd, ...args) => run(cwd, args);
-  return { deadline, git, run, timeout, dispose: () => clearTimeout(timer) };
+  const git: DrainGit = async (cwd, ...args) => {
+    if (!index && cwd === mergerPath && (args[0] === 'reset' || args[0] === 'read-tree')) {
+      // Reserve the scratch index exclusively. Git writes its own lock alongside
+      // our copy, so a forced exit never requires guessing who owns index.lock.
+      const path = join(await run(cwd, ['rev-parse', '--absolute-git-dir']), 'index');
+      if (existsSync(path + '.lock.lock')) throw new Error('Merger index is locked');
+      copyFileSync(path, path + '.lock', constants.COPYFILE_EXCL);
+      index = path;
+    }
+    return run(cwd, args);
+  };
+
+  async function dispose(): Promise<void> {
+    clearTimeout(timer);
+    if (windows) await windows.stop();
+    if (!index) return;
+    rmSync(index + '.lock.lock', { force: true });
+    renameSync(index + '.lock', index);
+  }
+
+  return { deadline, git, run, timeout, dispose };
 }

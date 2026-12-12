@@ -56,7 +56,7 @@
 import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { mkdir, appendFile } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { dirname, join, normalize } from 'node:path';
 
 import { atomicWriteJson, ensureDirWithMode, validateResolvedPath } from './fs-utils.js';
 import { getOmcRoot } from '../lib/worktree-paths.js';
@@ -307,7 +307,7 @@ function isWorktreeRegistered(repoRoot: string, wtPath: string): boolean {
     });
     for (const line of out.split('\n')) {
       if (line.startsWith('worktree ')) {
-        if (line.slice('worktree '.length).trim() === wtPath) return true;
+        if (normalize(line.slice('worktree '.length).trim()) === wtPath) return true;
       }
     }
   } catch {
@@ -886,7 +886,7 @@ export async function startMergeOrchestrator(
 
       const deadline = Date.now() + drainTimeoutMs;
       const unmerged: Array<{ workerName: string; reason: string }> = [];
-      const drain = createDrainGit(deadline);
+      const drain = createDrainGit(deadline, mergerPath);
       try {
         for (const entry of workers.values()) {
           if (!isCurrentWorker(entry)) continue;
@@ -895,7 +895,7 @@ export async function startMergeOrchestrator(
           if (reason && isCurrentWorker(entry)) unmerged.push({ workerName: entry.workerName, reason });
         }
       } finally {
-        drain.dispose();
+        await drain.dispose();
       }
 
       // Audit any unmerged drain residue.

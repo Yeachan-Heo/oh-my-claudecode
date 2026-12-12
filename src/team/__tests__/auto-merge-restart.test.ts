@@ -257,13 +257,27 @@ describe('M6: restart recovery', () => {
     expect(events().filter((event) => event.type === 'merge_attempted')).toHaveLength(1);
   });
 
-  it.skipIf(process.platform === 'win32').each(['reset', 'fetch', 'merge'])(
+  it('preserves a merger index lock held before drain', async () => {
+    const handle = await start();
+    await handle.registerWorker('worker-1');
+    const sha = await fixture.commitFile('worker-1', 'pending.txt', 'pending work\n');
+    const merger = handle.getState().mergerWorktreePath;
+    const lock = join(git(merger, 'rev-parse', '--absolute-git-dir'), 'index.lock');
+    writeFileSync(lock, 'other writer', { flag: 'wx' });
+    expect(await drain(handle)).toEqual({ unmerged: [{ workerName: 'worker-1', reason: 'git-error' }] });
+    expect(readFileSync(lock, 'utf-8')).toBe('other writer');
+    expect(ancestryStatus(sha)).toBe(1);
+  });
+
+  it.each(['reset', 'fetch', 'merge'])(
     'bounds Git %s by the remaining drain budget and preserves the worker for restart',
     async (step) => {
       const { repoRoot, leaderBranch } = config;
       const worker = fixture.workers[0];
       const base = fixture.getBranchSha(leaderBranch);
-      config.drainTimeoutMs = 1000;
+      // Allow for Git for Windows startup while keeping the same delay-to-budget ratio.
+      const budget = process.platform === 'win32' ? 5000 : 1000;
+      config.drainTimeoutMs = budget;
       const handle = await start();
       await handle.registerWorker(worker.name);
       await handle.registerWorker('worker-2');
@@ -271,31 +285,45 @@ describe('M6: restart recovery', () => {
       const queued = await fixture.commitFile('worker-2', 'queued.txt', 'queued work\n');
       const merger = handle.getState().mergerWorktreePath;
       const pidFile = join(repoRoot, 'slow-git.pids');
-      vi.stubEnv('OMC_TEST_PID_FILE', pidFile);
+      vi.stubEnv('OMC_TEST_PID_FILE', pidFile.replaceAll('\\', '/'));
       const slow = [
         'trap "" TERM',
         'echo "$PPID $$" > "$OMC_TEST_PID_FILE"',
-        'sleep 1.5',
+        `sleep ${budget * 1.5 / 1000}`,
         'touch "$OMC_TEST_PID_FILE.finished"',
       ].join('\n');
       if (step === 'reset') {
         // A smudge filter runs while reset holds the merger index lock.
-        const filter = join(repoRoot, 'slow-filter');
-        writeFileSync(filter, '#!/bin/sh\n' + slow + '\ncat\n', { mode: 0o755 });
-        git(repoRoot, 'config', 'filter.slow.smudge', filter);
+        // Stop only this fixture's Git so TERM cannot release the lock before force-kill.
+        writeFileSync(pidFile + '.filter', [
+          '#!/bin/sh',
+          'cat',
+          ...(process.platform === 'linux' ? [
+            '[ "$(cat /proc/$PPID/comm)" = git ] && [ /proc/$PPID/cwd -ef . ] || exit 1',
+            'trap \'[ /proc/$PPID/cwd -ef . ] && kill -CONT "$PPID"\' EXIT',
+            'kill -STOP "$PPID" || exit 1',
+          ] : []),
+          slow,
+        ].join('\n'), { mode: 0o755 });
+        git(repoRoot, 'config', 'filter.slow.smudge', 'exec "$OMC_TEST_PID_FILE.filter"');
         writeFileSync(join(merger, '.gitattributes'), 'README.md filter=slow\n');
         rmSync(join(merger, 'README.md'));
       } else {
-        const upload = join(repoRoot, 'upload-pack');
-        writeFileSync(upload, [
+        writeFileSync(pidFile + '.upload', [
           '#!/bin/sh',
           step === 'fetch' ? slow : 'sleep 0.6',
           'exec git-upload-pack "$@"',
           '',
         ].join('\n'), { mode: 0o755 });
         git(repoRoot, 'remote', 'add', 'origin', repoRoot);
-        git(repoRoot, 'config', 'remote.origin.uploadpack', upload);
-        if (step === 'merge') installGitHook('pre-merge-commit', 'exec >/dev/null 2>&1\n' + slow);
+        git(repoRoot, 'config', 'remote.origin.uploadpack', 'exec "$OMC_TEST_PID_FILE.upload"');
+        if (step === 'merge') {
+          installGitHook('pre-merge-commit', [
+            'exec >/dev/null 2>&1',
+            slow,
+            `git update-ref refs/heads/${leaderBranch} ${sha} ${base}`,
+          ].join('\n'));
+        }
       }
 
       const startTime = Date.now();
@@ -305,8 +333,8 @@ describe('M6: restart recovery', () => {
         { workerName: worker.name, reason: 'drain-timeout' },
         { workerName: 'worker-2', reason: 'drain-timeout' },
       ]);
-      expect(elapsed).toBeGreaterThanOrEqual(950);
-      expect(elapsed).toBeLessThan(1400);
+      expect(elapsed).toBeGreaterThanOrEqual(budget - 50);
+      expect(elapsed).toBeLessThan(budget * 1.4);
       const snapshot = () => [
         fixture.getBranchSha(leaderBranch),
         git(repoRoot, 'ls-files', '--stage'),
@@ -315,11 +343,13 @@ describe('M6: restart recovery', () => {
       const atReturn = snapshot();
       expect(atReturn[0]).toBe(base);
       const pids = readFileSync(pidFile, 'utf-8').trim().split(' ').map(Number);
-      for (const pid of pids) {
-        await vi.waitFor(() => expect(() => process.kill(pid, 0)).toThrow(/ESRCH/), { timeout: 500 });
+      if (process.platform !== 'win32') {
+        for (const pid of pids) {
+          await vi.waitFor(() => expect(() => process.kill(pid, 0)).toThrow(/ESRCH/), { timeout: 500 });
+        }
       }
       // Wait past the hook's natural finish to catch late writes from surviving descendants.
-      await new Promise(resolve => setTimeout(resolve, 1550));
+      await new Promise(resolve => setTimeout(resolve, budget * 1.5 + 50));
       expect(snapshot()).toEqual(atReturn);
       expect(existsSync(pidFile + '.finished')).toBe(false);
       expect(fixture.getBranchSha(worker.branch)).toBe(sha);
@@ -332,6 +362,7 @@ describe('M6: restart recovery', () => {
       if (step === 'merge') git(repoRoot, 'config', '--unset-all', 'core.hooksPath');
       expect(existsSync(join(git(merger, 'rev-parse', '--absolute-git-dir'), 'index.lock'))).toBe(false);
       // A persisted observation alone cannot establish the worker's base after restart.
+      config.drainTimeoutMs = 10_000;
       const recovered = await start();
       await recovered.registerWorker(worker.name);
       expect(await drain(recovered)).toEqual({
@@ -342,6 +373,7 @@ describe('M6: restart recovery', () => {
       await restarted.registerWorker(worker.name, base);
       expect(await drain(restarted)).toEqual({ unmerged: [] });
       expect(ancestryStatus(sha)).toBe(0);
+      expect(git(merger, 'diff', '--cached', '--name-only', 'HEAD')).toBe('');
     },
   );
 
