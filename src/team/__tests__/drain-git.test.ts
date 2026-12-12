@@ -1,8 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createHook } from 'node:async_hooks';
-import { spawn, spawnSync } from 'node:child_process';
+import childProcess, { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import { existsSync, linkSync, mkdirSync, readdirSync, readFileSync, readlinkSync, rmSync, writeFileSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { hostname } from 'node:os';
 import { dirname, join } from 'node:path';
 
@@ -332,6 +333,49 @@ describe('Team drain Git operations', () => {
       if (!child.killed) child.kill('SIGKILL');
       await exited;
     }
+  });
+
+  it.runIf(process.platform === 'win32').each([
+    ['SetInformationJobObject', 'Cannot configure drain job'],
+    ['AssignProcessToJobObject', 'Cannot join drain job'],
+  ])('keeps work pending without launching Git when %s fails', async (operation, diagnostic) => {
+    const worker = fixture.workers[0];
+    const base = fixture.getBranchSha(config.leaderBranch);
+    const handle = await start();
+    await handle.registerWorker(worker.name);
+    const sha = await fixture.commitFile(worker.name, 'pending.txt', 'pending work\n');
+    const trace = join(config.repoRoot, 'git-trace.json').replaceAll('\\', '/');
+
+    // Pass a null Job handle to one real Windows API, keeping the host's
+    // failure checks and process protocol intact.
+    const launch = childProcess.spawn;
+    let stderr = '';
+    const spy = vi.spyOn(childProcess, 'spawn').mockImplementationOnce((command, args, options) => {
+      const script = Buffer.from(args.at(-1)!, 'base64').toString('utf16le');
+      const fault = script.replace(`::${operation}($job,`, `::${operation}([IntPtr]::Zero,`);
+      const host = launch(command, [...args.slice(0, -1), Buffer.from(fault, 'utf16le').toString('base64')], {
+        ...options, env: { ...options.env, GIT_TRACE2_EVENT: trace },
+      });
+      host.stderr?.on('data', chunk => { stderr += chunk; });
+      return host;
+    });
+    syncBuiltinESMExports();
+    try {
+      const result = await drain(handle);
+      expect(result.unmerged.map(entry => entry.workerName)).toEqual([worker.name]);
+      expect(stderr).toContain(diagnostic);
+      expect(existsSync(trace)).toBe(false);
+    } finally {
+      spy.mockRestore();
+      syncBuiltinESMExports();
+    }
+    expect(fixture.getBranchSha(config.leaderBranch)).toBe(base);
+    const retry = await start();
+    await retry.registerWorker(worker.name, base);
+    vi.stubEnv('GIT_TRACE2_EVENT', trace);
+    expect(await drain(retry)).toEqual({ unmerged: [] });
+    expect(existsSync(trace)).toBe(true);
+    expect(ancestryStatus(sha)).toBe(0);
   });
 
   it.each(['reset', 'ORIG_HEAD', 'leader ref', 'fetch', 'merge', 'merge checkout'])(
