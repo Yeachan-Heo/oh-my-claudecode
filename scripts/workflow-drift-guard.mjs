@@ -26,7 +26,8 @@ const CODE_EXTENSIONS = new Set(['.js', '.jsx', '.ts', '.tsx', '.mjs', '.cjs', '
 // "Исправил ли …") does not count, and neither does bare past tense such as
 // "сделал первую часть", which reports progress. \b is ASCII-only in JS, so the
 // Russian branch uses \p{L} lookarounds.
-const COMPLETION_CLAIM_RE = /\b(?:done|complete[sd]?|finished|implemented|fixed|resolved|all set|ready\s+(?:for\s+(?:review|merge|release|qa|testing)|to\s+(?:merge|ship|release|submit)))\b|(?<![\p{L}\p{N}_])(?<!(?<![\p{L}\p{N}_])(?:не|почти|частично|наполовину)\s+(?:[\p{L}\p{N}_-]+\s+){0,2})(?:готово|готов[аы]?\s+к\s+(?:ревью|мерж\p{L}*|слиянию|релизу|деплою|выкатке|проверке|review|merge)|сделано|выполнено|выполнен[аы]?|исправлено|исправлен[аы]?|исправил[аи]?|починено|починил[аи]?|пофиксил[аи]?|реализовано|доделано|завершено|устранено|(?:вс[её]|теперь|снова|опять|уже|наконец)\s+работает|работает\s+(?:корректно|правильно|как\s+надо|как\s+ожидалось|исправно|стабильно)|вс[её]\s+(?:ок|окей|в\s+порядке))(?![\p{L}\p{N}_])(?!\s*\?)(?!\s+ли(?![\p{L}\p{N}_]))/iu;
+const ENGLISH_COMPLETION_RE = /\b(?:done|complete[sd]?|finished|implemented|fixed|resolved|all set|ready\s+(?:for\s+(?:review|merge|release|qa|testing)|to\s+(?:merge|ship|release|submit)))\b/iu;
+const RUSSIAN_COMPLETION_RE = /(?<![\p{L}\p{N}_])(?<!(?<![\p{L}\p{N}_])(?:не|почти|частично|наполовину)\s+(?:[\p{L}\p{N}_-]+\s+){0,2})(?:готово|готов[аы]?\s+к\s+(?:ревью|мерж\p{L}*|слиянию|релизу|деплою|выкатке|проверке|review|merge)|сделано|выполнено|выполнен[аы]?|исправлено|исправлен[аы]?|исправил[аи]?|починено|починил[аи]?|пофиксил[аи]?|реализовано|доделано|завершено|устранено|(?:вс[её]|теперь|снова|опять|уже|наконец)\s+работает|работает\s+(?:корректно|правильно|как\s+надо|как\s+ожидалось|исправно|стабильно)|вс[её]\s+(?:ок|окей|в\s+порядке))(?![\p{L}\p{N}_])(?!\s+ли(?![\p{L}\p{N}_]))/iu;
 const WORD_RE = /^[A-Za-z0-9][A-Za-z0-9._/-]*$/;
 const NAME_TOKEN_RE = /^[A-Za-z0-9][A-Za-z0-9._/+:-]*$/;
 const RESERVED_CANDIDATES = new Set(['this', 'that', 'it', 'something', 'yes', 'no', 'not']);
@@ -65,6 +66,17 @@ const BLOCKER_PATTERNS = [
   { kind: 'placeholder return', pattern: /\breturn\s+(?:null|undefined)\s*;?\s*\/\/\s*(?:TODO|stub|placeholder|not implemented)/i },
   { kind: 'placeholder implementation', pattern: /\b(?:stub|placeholder|not implemented|unimplemented)\s+(?:implementation|branch|path|test|coverage)\b/i },
 ];
+
+function claimsCompletion(message) {
+  if (ENGLISH_COMPLETION_RE.test(message)) return true;
+  // Strip emphasis at word edges without splitting snake_case identifiers.
+  const plain = message.replace(/(?<![\p{L}\p{N}_])(\*{1,3}|_{1,3})([^*_\r\n]+)\1(?![\p{L}\p{N}_])/gu, '$2');
+  // A question may extend beyond the matched phrase. Keep separate assertions.
+  for (const [clause] of plain.matchAll(/[^.!?;\r\n]+\??/gu)) {
+    if (!clause.endsWith('?') && RUSSIAN_COMPLETION_RE.test(clause)) return true;
+  }
+  return false;
+}
 
 function skippedByEnv() {
   if (process.env.DISABLE_OMC === '1' || process.env.DISABLE_OMC === 'true') return true;
@@ -929,7 +941,7 @@ async function main() {
   }
 
   const cwd = typeof input.cwd === 'string' ? input.cwd : (typeof input.directory === 'string' ? input.directory : process.cwd());
-  if (message && COMPLETION_CLAIM_RE.test(message)) {
+  if (message && claimsCompletion(message)) {
     const blockers = findCompletionBlockers(cwd);
     if (blockers.length > 0) {
       const details = blockers.map(b => `${b.path}:${b.line} ${b.kind} — ${b.text}`).join('\n');
