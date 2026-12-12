@@ -246,28 +246,31 @@ function stripNodeProperties(text: string): string {
 /**
  * Whether a quote right after `before` opens a scalar: at the start of the
  * value, after `[`, `{` or `,` (also with the `? ` of an explicit key), after a
- * `:` that whitespace follows, or right after `]:` or `}:`.
+ * `:` that whitespace follows, or after a compact collection or alias key.
  */
 function opensScalar(before: string): boolean {
   const end = trimEndIndex(before, before.length);
   if (end === 0 || "[{,".includes(before[end - 1])) return true;
-  if (end < before.length && before[end - 1] === "?") {
+  if (before[end - 1] === "?") {
     const keyEnd = trimEndIndex(before, end - 1);
-    if (keyEnd === 0 || "[{,".includes(before[keyEnd - 1])) return true;
+    return keyEnd === 0 ? end < before.length : "[{,".includes(before[keyEnd - 1]);
   }
   if (end < before.length && before[end - 1] === ":") return true;
-  if (before.endsWith(":")) {
-    const keyEnd = trimEndIndex(before, before.length - 1);
-    return keyEnd > 0 && "]}".includes(before[keyEnd - 1]);
-  }
-  return false;
+  return isCompactKeyColon(before, before.length - 1);
 }
 
-/** Whether `text[colon]` is the `:` right after a flow collection key, as in `[k]:` or `{a: 1}:`. */
-function isColonAfterCollectionKey(text: string, colon: number): boolean {
+/** Recognize collection keys and permissive frontmatter forms like `{*k :"v"}`. */
+function isCompactKeyColon(text: string, colon: number): boolean {
   if (text[colon] !== ":") return false;
   const keyEnd = trimEndIndex(text, colon);
-  return keyEnd > 0 && "]}".includes(text[keyEnd - 1]);
+  if (keyEnd > 0 && "]}".includes(text[keyEnd - 1])) return true;
+
+  // Stop at the previous colon too, so successive probes never rescan a long prefix.
+  let start = keyEnd;
+  while (start > 0 && !/[\s,:[\]{}]/.test(text[start - 1])) start--;
+  if (text[start] !== "*" || start + 1 >= keyEnd) return false;
+  const boundary = trimEndIndex(text, start);
+  return boundary > 0 && "[{,".includes(text[boundary - 1]);
 }
 
 /**
@@ -299,7 +302,7 @@ function stripTrailingComment(value: string): string {
       continue;
     }
     // A verbatim tag (`!<tag:example.com,2026:a'b> `) may hold quotes, so skip it whole.
-    // It may also sit right after the `:` of a quoted or collection key, as in
+    // It may also sit right after the `:` of a quoted, alias or collection key, as in
     // `{"k":!<tag> 'v'}` or `{[k]:!<tag> 'v'}`.
     if (
       char === "!" &&
@@ -307,7 +310,7 @@ function stripTrailingComment(value: string): string {
       (i === 0 ||
         /[\s[{,]/.test(value[i - 1]) ||
         keyColon === i - 1 ||
-        isColonAfterCollectionKey(value, i - 1))
+        isCompactKeyColon(value, i - 1))
     ) {
       if (tagScan < i + 2) {
         tagScan = i + 2;

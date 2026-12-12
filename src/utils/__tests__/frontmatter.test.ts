@@ -637,6 +637,21 @@ describe("parseFrontmatter trailing comments", () => {
     expect(parse('note: a?"b # c"').note).toBe('a?"b');
   });
 
+  it.each([
+    '{*k:"v # z"}',
+    '{*k :"v # z"}',
+    `{*k :!<tag:x,'y> 'v # z'}`,
+    '{?"label # x": value}',
+    "{?'label # x':'v # z'}",
+  ])("preserves quoted hashes in permissive flow syntax: %s", (value) => {
+    expect(parse(`base: &k name\nmetadata: ${value} # outside`).metadata).toBe(value);
+  });
+
+  it("does not treat embedded alias or question marks as flow boundaries", () => {
+    expect(parse('note: prefix*k:"v # outside').note).toBe('prefix*k:"v');
+    expect(parse('note: ?"v # outside').note).toBe('?"v');
+  });
+
   it("opens a quote after a YAML tag or anchor", () => {
     expect(parse('description: !!str "Use # carefully"').description).toBe('!!str "Use # carefully"');
     expect(parse("description: &d 'Use # carefully' # c").description).toBe("&d 'Use # carefully'");
