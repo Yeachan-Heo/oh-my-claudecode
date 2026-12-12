@@ -1,4 +1,4 @@
-/* global setTimeout, clearTimeout, performance */
+/* global setTimeout, clearTimeout, performance, URL */
 /**
  * Tests for hooks/jev-compaction.mjs, the Claude Code hooks module of the named-only Jev point
  * `compaction`.
@@ -13,9 +13,9 @@ import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { afterAll, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
 
-import { boundExcerpts, classifyFailure, readConfig, wellFormedBody, DEFAULT_EXCERPT_CHARS, mediumThreshold, omitSecretLines, pairingOk, parseMaxRpm, pointMode, QUESTION_CRITERIA, QUESTION_INSTRUCTIONS, register, retryAfterFromBody, retryAfterMs, sharedFailureClass, tailRedacted, pasteMode, pasteTags, ownerMarkerTexts, ownerMarked, replyRuns, replyTrace, directReplyRows } from '../../hooks/jev-compaction.mjs';
+import { boundExcerpts, classifyFailure, readConfig, wellFormedBody, mediumThreshold, omitSecretLines, pairingOk, parallelGateOf, failedInRowOf, blockedReasonOf, parseMaxRpm, pointMode, register, retryAfterFromBody, retryAfterMs, sharedFailureClass, tailRedacted, pasteMode, pasteTags, ownerMarkerTexts, ownerMarked, replyRuns, replyTrace, directReplyRows } from '../../hooks/jev-compaction.mjs';
 import { breakerSettings, classifyFailure as sharedClassifyFailure, parseMaxRpm as sharedParseMaxRpm, readBreaker, recordFailure, reserveRequest, retryAfterFromBody as sharedRetryAfterFromBody, thresholdFor } from '../../scripts/lib/jev-breaker.mjs';
 import { sweepPastes } from '../../scripts/lib/jev-compaction-state.mjs';
 import { maskSecrets } from '../../scripts/lib/jev-mask.mjs';
@@ -23,7 +23,15 @@ import { admitRequest } from '../../scripts/lib/jev-breaker.mjs';
 import { parseJevEnv, resolveExcerptChars, serializeQuestions } from '../../scripts/jev-resolve.mjs';
 import { boundExcerpts as tsBoundExcerpts, excerptCharsFor, parseJevConfig } from '../hooks/jev/config.ts';
 import { JUDGMENT_POINTS } from '../hooks/jev/points.ts';
+import { apiOf, assistantRow, frozen, hostUsage, jevAnswers, ownerRow, para, pastedTag, until, withRows, conversation as tailConversation } from './jev-compaction-tail-harness.mjs';
+import { JEV_POINTS, POINT_DEFAULT_EXCERPT_CHARS } from '../../scripts/lib/jev-points.mjs';
+import { jevEnvironmentFromSettings } from '../hooks/jev/live-state.ts';
+import { collectJevStatus, displayEndpoint } from '../cli/commands/jev-status.ts';
+import { diagnoseJev } from '../cli/commands/doctor-jev.ts';
 
+const DEFAULT_EXCERPT_CHARS = POINT_DEFAULT_EXCERPT_CHARS.compaction;
+const QUESTION_INSTRUCTIONS = JEV_POINTS.compaction.variants.hook.main.instructions;
+const QUESTION_CRITERIA = JEV_POINTS.compaction.variants.hook.main.criteria;
 const root = join(fileURLToPath(import.meta.url), '..', '..', '..');
 const STATE = '/home/u/.omc/state/jev';
 const SPOOL = `${STATE}/compaction-spool`;
@@ -89,11 +97,15 @@ function fakeDollar({ env = ACTIVE_ENV, settingsEnv, respond = (body) => okRespo
       },
     },
     clock: {
-      after: (ms, fn) => { const t = setTimeout(fn, clockAfter !== undefined && ms >= 5000 ? clockAfter : ms); return { cancel: () => clearTimeout(t) }; },
+      after: (ms, fn) => {
+        const t = setTimeout(fn, clockAfter !== undefined && ms >= 5000 ? clockAfter : ms);
+        return { cancel: () => clearTimeout(t) };
+      },
       sleep: async () => { throw new Error('the module must not use $.clock.sleep'); },
     },
     session: {
       id: async () => sessionId,
+      cwd: async () => '/work/app',
       usage: async (opts) => { calls.usage++; return usage ? usage(opts) : { context: { tokens: 1000, window: 200000 } }; },
       messages: async () => { calls.messages++; return messages; },
       compact: async () => { calls.compact++; if (compactResult instanceof Error) throw compactResult; return compactResult ?? {}; },
@@ -140,6 +152,7 @@ const sentResults = (calls) => calls.fetch.flatMap((c) => Object.values(c.body.s
 async function compactOnce(messages, options = {}, event = {}) {
   const handlers = options.handlers ?? load();
   const fake = fakeDollar(options);
+  if (!options.handlers) await handlers['session.start'](fake.$, Object.freeze({ cwd: '/work/app' }), async (x) => x);
   const next = summaryNext();
   const e = Object.freeze({ trigger: 'auto', messages, ...event });
   const out = await handlers['session.compact'](fake.$, e, next);
@@ -283,6 +296,17 @@ describe('jev-compaction module: active compaction', () => {
     for (const q of Object.values(body.questions)) expect(q).toEqual({ type: 'score', instructions: declared.instructions, criteria: declared.criteria });
   });
 
+  it('OMC_JEV_MODEL names the model in the request body; blank keeps the alias', async () => {
+    const pinned = await compactOnce(conversation(20, { chars: 5000 }), { env: { ...ACTIVE_ENV, OMC_JEV_MODEL: 'jev-2026.2' } });
+    expect(pinned.calls.fetch[0].body.model).toBe('jev-2026.2');
+    const spaced = await compactOnce(conversation(20, { chars: 5000 }), { env: { ...ACTIVE_ENV, OMC_JEV_MODEL: '  jev-2026.3  ' } });
+    expect(spaced.calls.fetch[0].body.model).toBe('jev-2026.3');
+    for (const value of [undefined, '', '   ']) {
+      const run = await compactOnce(conversation(20, { chars: 5000 }), { env: { ...ACTIVE_ENV, ...(value === undefined ? {} : { OMC_JEV_MODEL: value }) } });
+      expect(run.calls.fetch[0].body.model).toBe('jev-latest');
+    }
+  });
+
   it('does not send messages the Claude desktop app adds as the user\'s words', async () => {
     const messages = conversation(20);
     const notices = [
@@ -338,16 +362,16 @@ describe('jev-compaction module: active compaction', () => {
       11: ['Read', { file_path: '/work/.envrc' }],
     };
     const messages = conversation(20, {
-      tool: (i) => (calls[i] ? calls[i][0] : 'Bash'),
-      input: (i) => (calls[i] ? calls[i][1] : { command: `cat notes-${i}.txt` }),
+      tool: (i) => (calls[i] ? calls[i][0] : 'Read'),
+      input: (i) => (calls[i] ? calls[i][1] : { file_path: `/work/notes-${i}.txt` }),
     }).map((m) => (m.toolResults?.[0]?.tool_use_id === 't10' ? Object.freeze({ ...m, toolResults: [{ ...m.toolResults[0], result: [{ type: 'image', source: { type: 'base64', data: 'AAAA' } }] }] }) : m));
     const env = { ...ACTIVE_ENV, OMC_JEV_COMPACT_PRIVATE_PATHS: 'c:\\vault\\, ~/secret-notes' };
     const run = await compactOnce(messages, { env });
     const inputs = sentResults(run.calls).map((r) => JSON.parse(r.input));
-    expect(inputs.filter((i) => i.file_path || i.path).map((i) => i.file_path || i.path)).toEqual(['/work/.env.example']);
+    expect(inputs.filter((i) => i.file_path || i.path).map((i) => i.file_path || i.path).filter((f) => !f.startsWith('/work/notes-'))).toEqual(['/work/.env.example']);
     expect(inputs.some((i) => /secret-notes/.test(i.command || ''))).toBe(false);
     for (const id of ['t2', 't4', 't5', 't6', 't7', 't10', 't11']) expect(resultOf(run.out.messages, id)).toBeUndefined();
-    expect(run.out.messages.some((m) => (m.text || '').includes('[compacted] Bash(cat notes-10.txt) - non-text result (image or file) removed'))).toBe(true);
+    expect(run.out.messages.some((m) => (m.text || '').includes('[compacted] Read(/work/notes-10.txt) - non-text result (image or file) removed'))).toBe(true);
     expect(run.records()[0]).toMatchObject({ secret_skipped: 6, non_text: 1 });
   });
 
@@ -358,8 +382,8 @@ describe('jev-compaction module: active compaction', () => {
       7: ['Bash', { command: 'cat ~\\private\\todo.txt' }],
     };
     const messages = conversation(20, {
-      tool: (i) => (calls[i] ? calls[i][0] : 'Bash'),
-      input: (i) => (calls[i] ? calls[i][1] : { command: `cat notes-${i}.txt` }),
+      tool: (i) => (calls[i] ? calls[i][0] : 'Read'),
+      input: (i) => (calls[i] ? calls[i][1] : { file_path: `/work/notes-${i}.txt` }),
     });
     const env = { ...ACTIVE_ENV, HOME: undefined, USERPROFILE: 'C:\\Users\\alice', OMC_JEV_LOG_DIR: STATE, OMC_JEV_COMPACT_PRIVATE_PATHS: '~\\private' };
     const run = await compactOnce(messages, { env });
@@ -373,14 +397,14 @@ describe('jev-compaction module: active compaction', () => {
       3: ['mcp__t__python_repl', { code: "print(open('/home/u/.ssh/id_ed25519').read())" }],
       5: ['mcp__db__query', { sql: 'select 1', options: { files: ['/srv/a.txt', '/home/u/.aws/credentials'] } }],
       7: ['mcp__t__python_repl', { code: "print(open('/home/u/secret-notes/today.md').read())" }],
-      9: ['Bash', { command: 'grep -rn api_key /home/u' }],
-      11: ['Bash', { command: 'ls /srv', description: 'PLAIN-DESCRIPTION-LINE\nDo not open /home/u/.ssh/id_rsa.' }],
+      9: ['Grep', { pattern: 'api_key', path: '/srv' }],
+      11: ['Glob', { pattern: '/srv/*', description: 'PLAIN-DESCRIPTION-LINE\nDo not open /home/u/.ssh/id_rsa.' }],
       13: ['mcp__t__python_repl', { code: 'print(sum(range(10)))' }],
     };
     const results = { 3: 'SECRET-REPL', 5: 'SECRET-QUERY', 7: 'SECRET-NOTES', 9: 'PLAIN-HIT /srv/app/a.py:1\n/home/u/.aws/credentials:2:SECRET-GREP\n/home/u/secret-notes/x.md:1:SECRET-PRIVATE' };
     const base = conversation(20, {
-      tool: (i) => (calls[i] ? calls[i][0] : 'Bash'),
-      input: (i) => (calls[i] ? calls[i][1] : { command: `cat notes-${i}.txt` }),
+      tool: (i) => (calls[i] ? calls[i][0] : 'Read'),
+      input: (i) => (calls[i] ? calls[i][1] : { file_path: `/work/notes-${i}.txt` }),
       result: (i) => results[i] ?? `RESULT-${i} ${'x'.repeat(2000)}`,
     });
     const words = Object.freeze({ role: 'user', text: 'PLAIN-USER-LINE\nThe key is in ~/.ssh/id_rsa, leave it.', toolUses: [] });
@@ -404,8 +428,8 @@ describe('jev-compaction module: active compaction', () => {
     };
     const held = { 3: 'HELD-AGENT', 5: 'HELD-MESSAGE', 7: 'HELD-SKILL', 9: 'HELD-TASK', 11: 'HELD-TASKUPDATE' };
     const messages = conversation(20, {
-      tool: (i) => (calls[i] ? calls[i][0] : 'Bash'),
-      input: (i) => (calls[i] ? calls[i][1] : { command: `cat notes-${i}.txt` }),
+      tool: (i) => (calls[i] ? calls[i][0] : 'Read'),
+      input: (i) => (calls[i] ? calls[i][1] : { file_path: `/work/notes-${i}.txt` }),
       result: (i) => (held[i] ? `${held[i]} ${'x'.repeat(2000)}` : `RESULT-${i} ${'x'.repeat(2000)}`),
     });
     const run = await compactOnce(messages, { env: { ...ACTIVE_ENV, OMC_JEV_COMPACT_PRIVATE_PATHS: '~/secret-notes' } });
@@ -439,8 +463,8 @@ describe('jev-compaction module: active compaction', () => {
       ].join('\n'),
     };
     const messages = conversation(20, {
-      tool: (i) => (calls[i] ? calls[i][0] : 'Bash'),
-      input: (i) => (calls[i] ? calls[i][1] : { command: `cat notes-${i}.txt` }),
+      tool: (i) => (calls[i] ? calls[i][0] : 'Read'),
+      input: (i) => (calls[i] ? calls[i][1] : { file_path: `/work/notes-${i}.txt` }),
       result: (i) => results[i] ?? `RESULT-${i} ${'x'.repeat(2000)}`,
     });
     const env = { ...ACTIVE_ENV, OMC_JEV_COMPACT_PRIVATE_PATHS: 'C:\\Users\\x\\private, ~/secret-notes' };
@@ -517,18 +541,57 @@ describe('jev-compaction module: active compaction', () => {
     }
     const calls = {
       3: ['mcp__fs__read', { path: '/'.repeat(1_000_000) }],
-      5: ['Bash', { command: `cat ${'/'.repeat(1_000_000)}notes-5.txt` }],
-      7: ['Bash', { command: `cat ${'a'.repeat(1_000_000)}` }],
+      5: ['Read', { file_path: `${'/'.repeat(1_000_000)}notes-5.txt` }],
+      7: ['Read', { file_path: `/${'a'.repeat(1_000_000)}` }],
     };
     const messages = conversation(20, {
-      tool: (i) => (calls[i] ? calls[i][0] : 'Bash'),
-      input: (i) => (calls[i] ? calls[i][1] : { command: `cat notes-${i}.txt` }),
+      tool: (i) => (calls[i] ? calls[i][0] : 'Read'),
+      input: (i) => (calls[i] ? calls[i][1] : { file_path: `/work/notes-${i}.txt` }),
       last: 'The value inside notes-5.txt will be needed later.',
     });
     const t0 = performance.now();
     const run = await compactOnce(messages, { env: { ...ACTIVE_ENV, OMC_JEV_COMPACT_PRIVATE_PATHS: '~/secret-notes' } });
     expect(performance.now() - t0).toBeLessThan(2000);
     expect(run.records()[0].mentioned).toBe(1);
+  });
+
+  it('reads the escapes of a long text in linear time in a private-path check', () => {
+    const pp = ['/home/u/secret-notes'];
+    // Each shape holds `\u` or `%`, so the escapes are read. A scan that starts over at each backslash takes many times the bound here; a linear one a small
+    // part of it, so the bound holds on a loaded machine.
+    const n = 200_000;
+    for (const s of [`${'\\'.repeat(n)}u`, '\\u'.repeat(n / 2), '%'.repeat(n), '%E2%82'.repeat(n / 6), '%C0%AF'.repeat(n / 6)]) {
+      const t0 = performance.now();
+      expect(omitSecretLines(s, pp)).toBe(s);
+      expect(performance.now() - t0).toBeLessThan(5000);
+    }
+  });
+
+  it('decodes only escapes that are characters, so no decoding throws', () => {
+    // Every pair of a leading and a second byte with continuation bytes after them, and the bytes that start no character.
+    const hex = (b) => `%${b.toString(16).padStart(2, '0')}`;
+    const parts = [];
+    for (let lead = 0x80; lead <= 0xff; lead++) for (let next = 0x70; next <= 0xcf; next++) parts.push(`${hex(lead)}${hex(next)}%80%80`, `${hex(lead).toUpperCase()}${hex(next).toUpperCase()}%BF%BF`);
+    const spy = vi.spyOn(globalThis, 'decodeURIComponent');
+    try {
+      const text = parts.join(' ');
+      expect(omitSecretLines(text, ['/home/u/secret-notes'])).toBe(text);
+      expect(spy.mock.calls.length).toBeGreaterThan(0);
+      expect(spy.mock.results.filter((r) => r.type === 'throw')).toEqual([]);
+    } finally { spy.mockRestore(); }
+  });
+
+  it('reads the escapes of a text up to a bound: a longer one that holds some counts as naming a private path', () => {
+    const pp = ['/home/u/secret-notes'];
+    const bound = 4 * 1024 * 1024;
+    const at = (escape, length) => `${escape}${'x'.repeat(length - escape.length)}`;
+    for (const escape of ['%20', '\\u0020']) {
+      expect(omitSecretLines(at(escape, bound), pp)).toBe(at(escape, bound));
+      expect(omitSecretLines(at(escape, bound + 1), pp)).toBe('[line omitted: secret path]');
+      expect(omitSecretLines(`${at(escape, bound + 1)}\nplain line`, pp)).toBe('[line omitted: secret path]\nplain line');
+      expect(omitSecretLines(at(escape, bound + 1), [])).toBe(at(escape, bound + 1));
+    }
+    expect(omitSecretLines(at('', bound + 1), pp)).toBe(at('', bound + 1));
   });
 
   it('checks the keys of an MCP input, counts only strings and keys toward the walk limit, fails closed beyond it or below depth 8, and sends a named-field tool\'s input with a key naming a secret path omitted', async () => {
@@ -600,17 +663,19 @@ describe('jev-compaction module: active compaction', () => {
       17: `SECRET-CAT ${'x'.repeat(2000)}`,
     };
     const messages = conversation(20, {
-      tool: (i) => (calls[i] ? calls[i][0] : 'Bash'),
-      input: (i) => (calls[i] ? calls[i][1] : { command: `cat notes-${i}.txt` }),
+      tool: (i) => (calls[i] ? calls[i][0] : 'Read'),
+      input: (i) => (calls[i] ? calls[i][1] : { file_path: `/work/notes-${i}.txt` }),
       result: (i) => results[i] ?? `RESULT-${i} ${'x'.repeat(2000)}`,
     });
     const run = await compactOnce(messages, { env: { ...ACTIVE_ENV, OMC_JEV_COMPACT_PRIVATE_PATHS: '~/secret-notes' } });
     const body = JSON.stringify(run.calls.fetch.map((c) => c.body));
     expect(body).not.toMatch(/SECRET-|HELD-|\.ssh|secret-notes|bkxqmzpw|a31f77edb6dc2a0ac/);
-    for (const kept of ['PLAIN-JOB-OUTPUT', 'bplainjob', 'PLAIN-PROJECT-FILE', 'RESULT-4', 'RESULT-18']) expect(body).toContain(kept);
-    for (const id of ['t3', 't5', 't17']) expect(resultOf(run.out.messages, id)).toBeUndefined();
-    for (const id of ['t7', 't9', 't11']) expect(resultOf(run.out.messages, id)?.text).toBe(resultOf(messages, id).text);
-    expect(run.records()[0]).toMatchObject({ secret_skipped: 3, secret_held: 2, task_output_held: 1 });
+    for (const kept of ['PLAIN-PROJECT-FILE', 'RESULT-4', 'RESULT-18']) expect(body).toContain(kept);
+    // The output file of a shell call is a result of that shell call, so it is held too, whatever the command was.
+    expect(body).not.toMatch(/PLAIN-JOB-OUTPUT|bplainjob/);
+    for (const id of ['t3', 't5', 't9', 't13', 't15', 't17']) expect(resultOf(run.out.messages, id)).toBeUndefined();
+    for (const id of ['t7', 't11']) expect(resultOf(run.out.messages, id)?.text).toBe(resultOf(messages, id).text);
+    expect(run.records()[0]).toMatchObject({ secret_skipped: 6, secret_held: 1, task_output_held: 1 });
   });
 
   it('a .env or .netrc name also ends at a backtick, a bracket, a glob or backup mark or a sentence\'s final dot and starts after one, and a .env name takes several suffixes, so such a line is never sent', async () => {
@@ -694,8 +759,8 @@ describe('jev-compaction module: active compaction', () => {
     };
     const secret = [3, 5, 7, 9, 11, 13, 15, 17, 19, 21];
     const messages = conversation(30, {
-      tool: (i) => (calls[i] ? calls[i][0] : 'Bash'),
-      input: (i) => (calls[i] ? calls[i][1] : { command: `cat notes-${i}.txt` }),
+      tool: (i) => (calls[i] ? calls[i][0] : 'Read'),
+      input: (i) => (calls[i] ? calls[i][1] : { file_path: `/work/notes-${i}.txt` }),
       result: (i) => (calls[i] ? `MCP-${i}-END ${'x'.repeat(2000)}` : `RESULT-${i} ${'x'.repeat(2000)}`),
     });
     const run = await compactOnce(messages, { env: { ...ACTIVE_ENV, OMC_JEV_COMPACT_PRIVATE_PATHS: '~/secret-notes' } });
@@ -709,8 +774,8 @@ describe('jev-compaction module: active compaction', () => {
   it('joins the .config parts of the gh credentials (a root and a relative path, segments, three fields, nested objects, CRLF) and a private path in three parts before it classifies them; a relative path that is not a secret stays clean; the joins stay bounded', async () => {
     const runCalls = async (calls, env) => {
       const messages = conversation(40, {
-        tool: (i) => (calls[i] ? calls[i][0] : 'Bash'),
-        input: (i) => (calls[i] ? calls[i][1] : { command: `cat notes-${i}.txt` }),
+        tool: (i) => (calls[i] ? calls[i][0] : 'Read'),
+        input: (i) => (calls[i] ? calls[i][1] : { file_path: `/work/notes-${i}.txt` }),
         result: (i) => (calls[i] ? `MCP-${i}-END ${'x'.repeat(2000)}` : `RESULT-${i} ${'x'.repeat(2000)}`),
       });
       const t0 = performance.now();
@@ -833,8 +898,8 @@ describe('jev-compaction module: active compaction', () => {
     const line = 'q'.repeat(1_000_000);
     const calls = { 3: ['mcp__fs__read', { a: `/${'/'.repeat(1_000_000)}`, b: 'x'.repeat(1_000_000), c: '/.ssh'.repeat(200_000) }] };
     const base = conversation(20, {
-      tool: (i) => (calls[i] ? calls[i][0] : 'Bash'),
-      input: (i) => (calls[i] ? calls[i][1] : { command: `cat notes-${i}.txt` }),
+      tool: (i) => (calls[i] ? calls[i][0] : 'Read'),
+      input: (i) => (calls[i] ? calls[i][1] : { file_path: `/work/notes-${i}.txt` }),
       result: (i) => (i === 5 ? line : `RESULT-${i} ${'x'.repeat(2000)}`),
     });
     const words = Object.freeze({ role: 'user', text: line, toolUses: [] });
@@ -1956,6 +2021,7 @@ describe('jev-compaction module: endpoint failures', () => {
     expect(classifyFailure({ error: { status: 429 } }, now).pauseMs).toBe(60_000);
     expect(classifyFailure({ error: { status: 400 } }, now)).toEqual({ kind: 'http_400' });
     expect(classifyFailure({ timeout: true }, now)).toEqual({ kind: 'timeout', noResponse: true });
+    expect(classifyFailure({ queued: true })).toEqual({ kind: 'timeout' });
     expect(classifyFailure({ error: new Error('network down') }, now)).toEqual({ kind: 'no_response', noResponse: true });
     expect(retryAfterMs('soon', now)).toBeUndefined();
   });
@@ -2803,6 +2869,40 @@ describe('jev-compaction module: mirrors and mods API', () => {
     expect(pointMode('compaction:off,compaction:active', 'k')).toBe('active');
   });
 
+  it('pointMode with an endpoint matches parseJevEnv: a literal loopback endpoint enables the point without a key', () => {
+    for (const endpoint of ['http://127.0.0.1:9/v1', 'http://[::1]:9/v1', 'http://localhost:9/v1', undefined]) {
+      for (const value of ['compaction:active', 'compaction', 'all:active', 'compaction:off', 'off']) {
+        for (const key of [undefined, 'k']) {
+          const env = { OMC_JEV: value, TYPESAFE_API_KEY: key, OMC_JEV_ENDPOINT: endpoint };
+          expect(pointMode(value, key, endpoint), `${endpoint} / ${value} / ${key}`).toBe(parseJevEnv('compaction', env));
+        }
+      }
+    }
+    expect(pointMode('compaction:active', undefined, 'http://127.0.0.1:9/v1')).toBe('active');
+    expect(pointMode('compaction:active', undefined, 'http://localhost:9/v1')).toBe('off');
+    expect(pointMode('compaction:active', undefined)).toBe('off');
+  });
+
+  it('sends no Authorization header to a literal loopback endpoint, with or without a key; localhost with a key gets it', async () => {
+    const LOOPBACK = 'http://127.0.0.1:9/v1/systemone';
+    for (const env of [
+      { OMC_JEV: 'compaction:active', OMC_JEV_ENDPOINT: LOOPBACK, HOME: '/home/u' },
+      { OMC_JEV: 'compaction:active', OMC_JEV_ENDPOINT: LOOPBACK, TYPESAFE_API_KEY: 'test-key', HOME: '/home/u' },
+    ]) {
+      const { calls } = await compactOnce(conversation(300, { chars: 400 }), { env });
+      expect(calls.fetch.length).toBeGreaterThan(0);
+      for (const call of calls.fetch) {
+        expect(call.url).toBe(LOOPBACK);
+        expect(call.init.headers).not.toHaveProperty('authorization');
+      }
+    }
+    const local = await compactOnce(conversation(300, { chars: 400 }), { env: { OMC_JEV: 'compaction:active', OMC_JEV_ENDPOINT: 'http://localhost:9/v1/systemone', TYPESAFE_API_KEY: 'test-key', HOME: '/home/u' } });
+    expect(local.calls.fetch.length).toBeGreaterThan(0);
+    expect(local.calls.fetch[0].init.headers.authorization).toBe('Bearer test-key');
+    const noKeyLocal = await compactOnce(conversation(30), { env: { OMC_JEV: 'compaction:active', OMC_JEV_ENDPOINT: 'http://localhost:9/v1/systemone', HOME: '/home/u' } });
+    expect(noKeyLocal.calls.fetch).toHaveLength(0);
+  }, 60000);
+
   it('the question is the registry\'s compaction question; boundExcerpts matches config.ts', () => {
     const [question] = Object.values(JUDGMENT_POINTS.compaction.questions[0]);
     expect(question.type).toBe('score');
@@ -2810,6 +2910,15 @@ describe('jev-compaction module: mirrors and mods API', () => {
     expect(QUESTION_CRITERIA).toEqual(Object.values(question.criteria));
     const sample = { a: 'x'.repeat(30), b: ['y'.repeat(5), 'z'.repeat(40), 7, null], c: { d: 'w'.repeat(12), e: true } };
     for (const max of [1, 10, 50]) expect(boundExcerpts(sample, max)).toEqual(tsBoundExcerpts(sample, max));
+    // State keys from data: a key such as __proto__ is an own key of both copies, with its bounded value.
+    const named = JSON.parse('{"__proto__":{"text":"abcdef"},"constructor":"ghijkl","toString":["mnopqr"],"hasOwnProperty":"stuvwx"}');
+    for (const max of [3, 50]) {
+      const ours = boundExcerpts(named, max);
+      const theirs = tsBoundExcerpts(named, max);
+      expect(Object.keys(ours)).toEqual(['__proto__', 'constructor', 'toString', 'hasOwnProperty']);
+      expect(Object.keys(theirs)).toEqual(['__proto__', 'constructor', 'toString', 'hasOwnProperty']);
+      expect(JSON.stringify(ours)).toBe(JSON.stringify(theirs));
+    }
   });
 
   it('masks common secrets', () => {
@@ -2834,13 +2943,13 @@ describe('jev-compaction module: mirrors and mods API', () => {
     expect(hooks.modules).toEqual(['./jev-compaction.mjs']);
     const source = readFileSync(join(root, 'hooks', 'jev-compaction.mjs'), 'utf8');
     const registrations = [...source.matchAll(/\bon\(\s*'([^']+)'\s*,\s*([A-Za-z_$][\w$]*)\s*\)/g)];
-    expect(registrations.map((m) => m[1])).toEqual(['session.compact', 'turn.complete', 'turn.step']);
+    expect(registrations.map((m) => m[1])).toEqual(['session.compact', 'turn.complete', 'turn.step', 'session.start']);
     for (const [, , name] of registrations) expect(source).toMatch(new RegExp(`^(?:async )?function\\*? ?${name}\\(`, 'm'));
     const envReads = [...source.matchAll(/\$\.env\.get\(([^)]*)\)/g)].map((m) => m[1].trim());
     expect(envReads.length).toBeGreaterThan(5);
     for (const arg of envReads) expect(arg).toMatch(/^'[A-Z_]+'$/);
-    expect([...source.matchAll(/^\s*import\s.*from\s+'([^']+)'/gm)].map((m) => m[1])).toEqual(['../scripts/lib/jev-mask.mjs']);
-    expect(readFileSync(join(root, 'scripts', 'lib', 'jev-mask.mjs'), 'utf8')).not.toMatch(/^\s*import\s/m);
+    expect([...source.matchAll(/^\s*import\s.*from\s+'([^']+)'/gm)].map((m) => m[1])).toEqual(['../scripts/lib/jev-mask.mjs', '../scripts/lib/jev-series-mask.mjs', '../scripts/lib/jev-points.mjs', '../scripts/lib/jev-key-check.mjs', '../scripts/lib/jev-answers.mjs']);
+    for (const lib of ['jev-mask.mjs', 'jev-series-mask.mjs', 'jev-points.mjs', 'jev-key-check.mjs', 'jev-answers.mjs']) expect(readFileSync(join(root, 'scripts', 'lib', lib), 'utf8')).not.toMatch(/^\s*import\s/m);
     expect(source).not.toMatch(/\bimport\s*\(|\brequire\s*\(|\bprocess\.(?:env|argv|cwd|exit|platform)\b/);
     expect(source).not.toMatch(/\$\.ui\.log\s*\(|\$\.clock\.sleep\s*\(/);
   });
@@ -2871,10 +2980,211 @@ describe('jev-compaction module: settings fallback for the options of the stages
     ['OMC_JEV_COMPACT_OWNER_MARKERS', 'my marker', (c) => c.ownerMarkers, ['my marker'], []],
     ['OMC_JEV_COMPACT_LONG_REPLIES', 'active', (c) => c.replies, 'active', 'off'],
     ['OMC_JEV_COMPACT_HOOK_ROW_PREFIXES', 'Custom note:', (c) => c.hookRowPrefixes.includes('Custom note:'), true, false],
+    ['OMC_JEV_COMPACT_BLOCKS', 'active', (c) => c.blocks, 'active', 'off'],
+    ['OMC_JEV_COMPACT_VERDICTS', 'off', (c) => c.verdicts, 'off', 'active'],
+    ['OMC_JEV_COMPACT_BLOCK_QUESTIONS', 'shared', (c) => c.blockQuestions, 'shared', 'full'],
+    ['OMC_JEV_COMPACT_WINDOW_CHARS', '9000', (c) => c.windowChars, 9000, undefined],
+    ['OMC_JEV_COMPACT_MAX_PARALLEL', '2', (c) => c.maxParallel, 2, 0],
+    ['OMC_JEV_COMPACT_BLOCK_RETRY_MS', '123000', (c) => c.blockRetryMs, 123000, 600000],
+    ['OMC_JEV_COMPACT_BLOCK_RETRY_MAX_MS', '999000', (c) => c.blockRetryMaxMs, 999000, 21600000],
+    ['OMC_JEV_COMPACT_FULL_INPUT', 'active', (c) => c.fullInput, true, false],
+    ['OMC_JEV_COMPACT_JEV_STAGES', 'active', (c) => c.jevStages, true, false],
+    ['OMC_JEV_COMPACT_OWNER_LAST', 'active', (c) => c.ownerLast, true, false],
+    ['OMC_JEV_COMPACT_ARCHIVE', 'active', (c) => c.archive, 'active', 'off'],
+    ['OMC_JEV_COMPACT_JEV_USAGE', '1', (c) => c.jevUsage, true, false],
+    ['OMC_JEV_COMPACT_TAIL_BY_LOOP', 'active', (c) => c.tailByLoop, true, false],
+    ['OMC_JEV_COMPACT_HOST_ATTACHMENTS', '1', (c) => c.hostAttachments, true, false],
+    ['OMC_JEV_COMPACT_OWNER_TAIL', 'active', (c) => c.ownerTail, true, false],
+    ['OMC_JEV_COMPACT_OWNER_TAIL_CROSS_SESSION', 'on', (c) => c.ownerTailCrossSession, 'on', 'fallback'],
+    ['OMC_JEV_COMPACT_OWNER_TAIL_AGENTS', 'active', (c) => c.ownerTailAgents, true, false],
+    ['OMC_JEV_COMPACT_OWNER_TAIL_OVERFLOW', 'keep', (c) => c.ownerTailOverflow, 'keep', 'revert'],
   ];
   // The keys readConfig read before those options (the other keys of its environment table).
-  const READ_BEFORE = ['OMC_JEV', 'TYPESAFE_API_KEY', 'OMC_JEV_ENDPOINT', 'OMC_JEV_LOG_DIR', 'OMC_JEV_MAX_REQUESTS', 'OMC_JEV_EXCERPT_CHARS_COMPACTION', 'OMC_JEV_COMPACT_AT_PERCENT', 'OMC_JEV_COMPACT_TARGET', 'OMC_JEV_COMPACT_TOAST', 'OMC_JEV_COMPACT_PRIVATE_PATHS', 'OMC_JEV_BREAKER', 'OMC_JEV_MAX_RPM', 'OMC_JEV_BREAKER_DIR', 'OS', 'USERPROFILE', 'HOME'];
+  const READ_BEFORE = ['OMC_JEV', 'TYPESAFE_API_KEY', 'OMC_JEV_ENDPOINT', 'OMC_JEV_MODEL', 'OMC_JEV_LOG_DIR', 'OMC_JEV_MAX_REQUESTS', 'OMC_JEV_EXCERPT_CHARS_COMPACTION', 'OMC_JEV_COMPACT_AT_PERCENT', 'OMC_JEV_COMPACT_TARGET', 'OMC_JEV_COMPACT_TOAST', 'OMC_JEV_COMPACT_PRIVATE_PATHS', 'OMC_JEV_BREAKER', 'OMC_JEV_MAX_RPM', 'OMC_JEV_BREAKER_DIR', 'OS', 'USERPROFILE', 'HOME'];
   const configFor = (env, settingsEnv) => { const fake = fakeDollar({ env, settingsEnv }); return readConfig(fake.$).then((cfg) => ({ cfg, calls: fake.calls })); };
+
+  it('the shared breaker of a literal loopback endpoint with no key is the directory breakerSettings gives for that endpoint, and differs from the keyed one', async () => {
+    const LOOPBACK = 'http://127.0.0.1:9/v1/systemone';
+    const breaker = { OMC_JEV_BREAKER: '1', OMC_JEV_BREAKER_DIR: '/home/u/jev-breaker-test' };
+    const { cfg } = await configFor({ OMC_JEV: 'compaction:active', OMC_JEV_ENDPOINT: LOOPBACK, HOME: '/home/u', ...breaker });
+    expect(cfg.mode).toBe('active');
+    expect(cfg.key).toBeUndefined();
+    expect(cfg.shared).toMatchObject({ breaker: true });
+    expect(cfg.shared.dir).toBe(breakerSettings(breaker, LOOPBACK, undefined).dir);
+    expect(cfg.shared.dir).toBe(breakerSettings(breaker, LOOPBACK, '').dir);
+    const keyed = await configFor({ OMC_JEV: 'compaction:active', OMC_JEV_ENDPOINT: LOOPBACK, TYPESAFE_API_KEY: 'test-key', HOME: '/home/u', ...breaker });
+    expect(keyed.cfg.shared.dir).not.toBe(cfg.shared.dir);
+    expect(keyed.cfg.shared.dir).toBe(breakerSettings(breaker, LOOPBACK, 'test-key').dir);
+  });
+
+  it('a blank key with the loopback endpoint only in settings: the point is on and the requests go to that endpoint with no key', async () => {
+    const LOOPBACK = 'http://127.0.0.1:9/v1/systemone';
+    const blank = { OMC_JEV: 'compaction:active', TYPESAFE_API_KEY: '', HOME: '/home/u' };
+    // The settings hold a key as well: a blank key in the process environment stays blank, so no key is sent.
+    const settingsEnv = { OMC_JEV_ENDPOINT: LOOPBACK, TYPESAFE_API_KEY: 'k' };
+    const { cfg } = await configFor(blank, settingsEnv);
+    expect(cfg.mode).toBe('active');
+    expect(cfg.endpoint).toBe(LOOPBACK);
+    expect(cfg.key).toBe('');
+    const { calls } = await compactOnce(conversation(300, { chars: 400 }), { env: blank, settingsEnv });
+    expect(calls.fetch.length).toBeGreaterThan(0);
+    for (const call of calls.fetch) {
+      expect(call.url).toBe(LOOPBACK);
+      expect(call.init.headers).not.toHaveProperty('authorization');
+    }
+  });
+
+  it('a blank key keeps the endpoint rule: a remote endpoint in settings or none at all is off, and the endpoint in the process environment wins over the settings', async () => {
+    const LOOPBACK = 'http://127.0.0.1:9/v1/systemone';
+    const REMOTE = 'https://api.typesafe.ai/v1/systemone';
+    const blank = { OMC_JEV: 'compaction:active', TYPESAFE_API_KEY: '', HOME: '/home/u' };
+    // A blank key reads the settings for the endpoint (one read), and a remote endpoint or none stays off.
+    const remote = await configFor(blank, { OMC_JEV_ENDPOINT: REMOTE });
+    expect(remote.cfg.mode).toBe('off');
+    expect(remote.calls.settings).toBe(1);
+    const none = await configFor(blank);
+    expect(none.cfg.mode).toBe('off');
+    expect(none.calls.settings).toBe(1);
+    const fromProcess = await configFor({ ...blank, OMC_JEV_ENDPOINT: LOOPBACK }, { OMC_JEV_ENDPOINT: REMOTE });
+    expect(fromProcess.cfg.mode).toBe('active');
+    expect(fromProcess.cfg.endpoint).toBe(LOOPBACK);
+  });
+
+  it('a blank OMC_JEV in the process takes the activation from the settings', async () => {
+    const { cfg } = await configFor({ OMC_JEV: '', TYPESAFE_API_KEY: 'k', HOME: '/home/u' }, { OMC_JEV: 'compaction:active' });
+    expect(cfg.mode).toBe('active');
+  });
+
+  it('an endpoint only in the settings is the target of the requests, with the key and the activation in the process', async () => {
+    const REMOTE = 'https://gateway.example/v1/systemone';
+    const env = { OMC_JEV: 'compaction:active', TYPESAFE_API_KEY: 'test-key', HOME: '/home/u' };
+    const settingsEnv = { OMC_JEV_ENDPOINT: REMOTE };
+    const { cfg } = await configFor(env, settingsEnv);
+    expect(cfg.endpoint).toBe(REMOTE);
+    const { calls } = await compactOnce(conversation(300, { chars: 400 }), { env, settingsEnv });
+    expect(calls.fetch.length).toBeGreaterThan(0);
+    for (const call of calls.fetch) {
+      expect(call.url).toBe(REMOTE);
+      expect(call.init.headers.authorization).toBe('Bearer test-key');
+    }
+  });
+
+  it('a blank endpoint in the process takes the endpoint from the settings, and a loopback one gets no key', async () => {
+    const LOOPBACK = 'http://127.0.0.1:9/v1/systemone';
+    const env = { OMC_JEV: 'compaction:active', TYPESAFE_API_KEY: 'k', OMC_JEV_ENDPOINT: '', HOME: '/home/u' };
+    const settingsEnv = { OMC_JEV_ENDPOINT: LOOPBACK };
+    const { cfg } = await configFor(env, settingsEnv);
+    expect(cfg.endpoint).toBe(LOOPBACK);
+    const { calls } = await compactOnce(conversation(300, { chars: 400 }), { env, settingsEnv });
+    expect(calls.fetch.length).toBeGreaterThan(0);
+    for (const call of calls.fetch) {
+      expect(call.url).toBe(LOOPBACK);
+      expect(call.init.headers).not.toHaveProperty('authorization');
+    }
+  });
+
+  it('a blank option takes the settings value also when the breaker variables stand in the process', async () => {
+    // The endpoint is in the process, so the first read is not due: only the second read can fill the blank options.
+    const breakerInProcess = { OMC_JEV: 'compaction:active', TYPESAFE_API_KEY: 'k', OMC_JEV_ENDPOINT: 'https://gateway.example/v1/systemone', HOME: '/home/u', OMC_JEV_BREAKER: '1', OMC_JEV_MAX_RPM: '10' };
+    const model = await configFor({ ...breakerInProcess, OMC_JEV_MODEL: '' }, { OMC_JEV_MODEL: 'jev-2026.2' });
+    expect(model.cfg.model).toBe('jev-2026.2');
+    const blocks = await configFor({ ...breakerInProcess, OMC_JEV_COMPACT_BLOCKS: '' }, { OMC_JEV_COMPACT_BLOCKS: 'active' });
+    expect(blocks.cfg.blocks).toBe('active');
+  });
+
+  it('reads the settings once per config, also when the mode and an option both need them', async () => {
+    // The endpoint and the model are missing from the process: the mode needs the first round, the model the second one. One read serves both.
+    const on = { OMC_JEV: 'compaction:active', TYPESAFE_API_KEY: 'k', HOME: '/home/u' };
+    const settingsEnv = { OMC_JEV_ENDPOINT: 'https://gateway.example/v1/systemone', OMC_JEV_MODEL: 'jev-2026.2' };
+    const unset = await configFor(on, settingsEnv);
+    expect(unset.calls.settings).toBe(1);
+    expect(unset.cfg.endpoint).toBe('https://gateway.example/v1/systemone');
+    expect(unset.cfg.model).toBe('jev-2026.2');
+    const blank = await configFor({ ...on, OMC_JEV_ENDPOINT: '', OMC_JEV_MODEL: '' }, settingsEnv);
+    expect(blank.calls.settings).toBe(1);
+    expect(blank.cfg.endpoint).toBe('https://gateway.example/v1/systemone');
+    expect(blank.cfg.model).toBe('jev-2026.2');
+  });
+
+  it('a settings read that rejects is not repeated: the mode and the endpoint stand in the process, and nothing is filled from the settings', async () => {
+    const env = { OMC_JEV: 'compaction:active', TYPESAFE_API_KEY: 'k', OMC_JEV_ENDPOINT: '', HOME: '/home/u' };
+    const fake = fakeDollar({ env, settingsEnv: { OMC_JEV_ENDPOINT: 'https://gateway.example/v1/systemone', OMC_JEV_MODEL: 'jev-2026.2' } });
+    fake.$.settings.read = async () => { fake.calls.settings++; throw new Error('settings unreadable'); };
+    const cfg = await readConfig(fake.$);
+    expect(fake.calls.settings).toBe(1);
+    expect(cfg.mode).toBe('active');
+    expect(cfg.key).toBe('k');
+    expect(cfg.endpoint).toBe('https://api.typesafe.ai/v1/systemone');
+    expect(cfg.model).toBe('jev-latest');
+  });
+
+  it('the endpoint the status, the doctor and the hook show is the same for each settings and process combination', async () => {
+    const LOOPBACK = 'http://127.0.0.1:9/v1/systemone';
+    const GATEWAY = 'https://gateway.example/v1/systemone';
+    const KEY = 'parity-key-9f3a7c21';
+    const NOW = Date.parse('2026-12-07T09:00:00.000Z');
+    const ON = { OMC_JEV: 'compaction:active', HOME: '/home/u' };
+    const cases = [
+      [{ ...ON, TYPESAFE_API_KEY: KEY }, { OMC_JEV_ENDPOINT: GATEWAY }],
+      [{ ...ON, TYPESAFE_API_KEY: KEY, OMC_JEV_ENDPOINT: '' }, { OMC_JEV_ENDPOINT: GATEWAY }],
+      [{ ...ON, TYPESAFE_API_KEY: KEY, OMC_JEV_BREAKER: '1', OMC_JEV_MAX_RPM: '10' }, { OMC_JEV_ENDPOINT: GATEWAY }],
+      [{ ...ON, TYPESAFE_API_KEY: '' }, { OMC_JEV_ENDPOINT: LOOPBACK }],
+      [{ ...ON, TYPESAFE_API_KEY: '', OMC_JEV_ENDPOINT: '' }, { OMC_JEV_ENDPOINT: LOOPBACK, TYPESAFE_API_KEY: KEY }],
+      [{ ...ON, TYPESAFE_API_KEY: KEY }, {}],
+      // the endpoint in the process differs from the one in the settings: the process wins
+      [{ ...ON, TYPESAFE_API_KEY: KEY, OMC_JEV_ENDPOINT: LOOPBACK }, { OMC_JEV_ENDPOINT: GATEWAY }],
+      // a loopback endpoint in the process and the key only in the settings: the key is filled, and the doctor probe sends no key to the loopback address
+      [{ ...ON, OMC_JEV_ENDPOINT: LOOPBACK }, { TYPESAFE_API_KEY: KEY }],
+      // the key and the endpoint only in the settings
+      [{ ...ON }, { TYPESAFE_API_KEY: KEY, OMC_JEV_ENDPOINT: GATEWAY }],
+      // an empty value in the settings: an empty endpoint falls back to the default one
+      [{ ...ON, TYPESAFE_API_KEY: KEY }, { OMC_JEV_ENDPOINT: '' }],
+      // an empty key in the settings: the key stays missing, and the remote endpoint with no key sends nothing
+      [{ ...ON }, { TYPESAFE_API_KEY: '', OMC_JEV_ENDPOINT: GATEWAY }],
+    ];
+    for (const [processEnv, settingsEnv] of cases) {
+      const { cfg } = await configFor(processEnv, settingsEnv);
+      const tsEnv = jevEnvironmentFromSettings(processEnv, { env: settingsEnv });
+      const probes = [];
+      const checks = await diagnoseJev(tsEnv, async (url, init) => { probes.push({ url, init }); throw new Error('no network in the test'); });
+      const status = collectJevStatus(tsEnv, NOW);
+      expect(status.endpoint).toBe(displayEndpoint(cfg.endpoint));
+      expect(status.apiKey).toBe(cfg.key ? 'set' : 'missing');
+      expect(checks.find((check) => check.id === 'endpoint').message).toBe(displayEndpoint(cfg.endpoint));
+      const sent = checks.find((check) => check.id === 'probe').status !== 'skip';
+      expect(probes.map((probe) => probe.url)).toEqual(sent ? [cfg.endpoint] : []);
+      // The key goes to a remote endpoint only: a literal loopback address gets none, whichever side the key came from.
+      const loopback = ['127.0.0.1', '[::1]'].includes(new URL(cfg.endpoint).hostname);
+      for (const probe of probes) {
+        if (loopback) expect(JSON.stringify(probe.init.headers)).not.toContain(KEY);
+        else expect(probe.init.headers.Authorization).toBe(`Bearer ${KEY}`);
+      }
+    }
+  });
+
+  it('a blank key is not filled from the settings: a key held only in the settings, with no endpoint, is off and sends nothing', async () => {
+    const blank = { OMC_JEV: 'compaction:active', TYPESAFE_API_KEY: '', HOME: '/home/u' };
+    const settingsEnv = { TYPESAFE_API_KEY: 'k' };
+    const { cfg } = await configFor(blank, settingsEnv);
+    expect(cfg.key).toBe('');
+    expect(cfg.mode).toBe('off');
+    const { calls } = await compactOnce(conversation(300, { chars: 400 }), { env: blank, settingsEnv });
+    expect(calls.fetch).toHaveLength(0);
+  });
+
+  it('blockTraces (the lines of moved blocks read as traces by the long replies, the direct replies, the estimate and the words of the user) is on only for the blocks switch active with the point active', async () => {
+    const point = { OMC_JEV: 'compaction:active', TYPESAFE_API_KEY: 'test-key' };
+    const traces = async (env) => { const { cfg } = await configFor(env); expect(cfg.rates.blockTraces).toBe(cfg.blockTraces); return cfg.blockTraces; };
+    expect(await traces({ ...point, OMC_JEV_COMPACT_BLOCKS: 'active' })).toBe(true);
+    expect(await traces({ ...point, OMC_JEV_COMPACT_BLOCKS: ' ACTIVE ' })).toBe(true);
+    for (const value of [undefined, 'off', 'shadow', '1', 'bogus']) expect(await traces({ ...point, ...(value === undefined ? {} : { OMC_JEV_COMPACT_BLOCKS: value }) }), String(value)).toBe(false);
+    expect(await traces({ OMC_JEV_COMPACT_BLOCKS: 'active' })).toBe(false);
+    // The user's words read for the question to Jev skip a row that opens with a moved block only while the blocks act (the stages that are on keep their own list).
+    const skips = async (env) => (await configFor(env)).cfg.notUserPrefixes.includes('[block moved at compaction');
+    expect(await skips({ ...point, OMC_JEV_COMPACT_BLOCKS: 'active' })).toBe(true);
+    for (const value of [undefined, 'off', 'shadow', 'bogus']) expect(await skips({ ...point, OMC_JEV_COMPACT_PASTES: 'active', ...(value === undefined ? {} : { OMC_JEV_COMPACT_BLOCKS: value }) }), String(value)).toBe(false);
+    expect((await configFor({ ...point, OMC_JEV_COMPACT_PASTES: 'active' })).cfg.notUserPrefixes).toContain('[agent message moved at compaction');
+  });
 
   it('lists every option readConfig reads beyond the ones it read before', () => {
     const source = readFileSync(join(root, 'hooks', 'jev-compaction.mjs'), 'utf8');
@@ -2893,16 +3203,18 @@ describe('jev-compaction module: settings fallback for the options of the stages
     expect(field(both.cfg), 'from the environment').not.toEqual(expected);
   });
 
-  it('keeps the older options as they were: the extra read fills only the options of the stages', async () => {
+  it('an unset variable the process leaves out takes the settings value with the key and the activation in the process, the endpoint included', async () => {
     const { cfg } = await configFor(GATES, { OMC_JEV_COMPACT_TOAST: '1', OMC_JEV_COMPACT_AT_PERCENT: '10', OMC_JEV_ENDPOINT: 'https://example.test/x', OMC_JEV_COMPACT_PRIVATE_PATHS: '/secret', OMC_JEV_COMPACT_AGENT_TRIM: '1' });
-    expect(cfg).toMatchObject({ toast: false, atPercent: undefined, endpoint: expect.not.stringContaining('example.test'), privatePaths: [], agentTrim: true });
+    expect(cfg).toMatchObject({ toast: true, endpoint: 'https://example.test/x', privatePaths: ['/secret'], agentTrim: true });
+    expect(cfg.atPercent).toBeDefined();
   });
 
   it('reads the settings only while the point is on, and not at all when every option is in the process environment', async () => {
     const off = await configFor({ ...GATES, OMC_JEV: 'off' }, { OMC_JEV_COMPACT_AGENT_TRIM: '1' });
     expect(off.calls.settings).toBe(0);
     expect(off.cfg.agentTrim).toBe(false);
-    const every = Object.fromEntries(OPTIONS.map((o) => [o[0], '0']));
+    // Every variable readConfig reads is in the process environment (the options and the rest), so no settings read is due.
+    const every = Object.fromEntries([...OPTIONS.map((o) => o[0]), ...READ_BEFORE].filter((name) => !(name in GATES)).map((name) => [name, '0']));
     const full = await configFor({ ...GATES, ...every }, { OMC_JEV_COMPACT_AGENT_TRIM: '1' });
     expect(full.calls.settings).toBe(0);
     expect(full.cfg.agentTrim).toBe(false);
@@ -3382,6 +3694,20 @@ describe('jev-compaction module: refused batches, unrated results, well-formed b
     expect(Date.now() - t1).toBeLessThan(1500);
   });
 
+  it('a score that is a boolean or outside 0-3 leaves its result unrated: only the numbers in range are answers', async () => {
+    const scores = new Map();
+    const answers = (body) => Object.fromEntries(Object.keys(body.questions).map((q, k) => {
+      const score = [4, true, 3][k % 3];
+      scores.set(q, score);
+      return [q, { type: 'score', score, confidence: 0.9 }];
+    }));
+    const run = await compactOnce(conversation(30, { chars: 600 }), { env: { ...ACTIVE_ENV, OMC_JEV_COMPACT_TARGET: '0.2' }, respond: (body) => okResponse({ answers: answers(body) }) });
+    const threes = [...scores.values()].filter((s) => s === 3).length;
+    expect(threes).toBeGreaterThan(0);
+    expect(threes).toBeLessThan(scores.size);
+    expect(run.records()[0]).toMatchObject({ asked: scores.size, answered: threes, unanswered: scores.size - threes });
+  });
+
   it('an answer that lacks some of the asked results leaves them unrated: they may be kept short, the rated-0 ones are traces', async () => {
     const answers = (body) => Object.fromEntries(Object.keys(body.questions).filter((q, k) => k % 2 === 0).map((q) => [q, { type: 'score', score: 0, confidence: 0.9 }]));
     const run = await compactOnce(conversation(30, { chars: 600 }), { env: { ...ACTIVE_ENV, OMC_JEV_COMPACT_TARGET: '0.2' }, respond: (body) => okResponse({ answers: answers(body) }) });
@@ -3435,10 +3761,10 @@ describe('jev-compaction module: refused batches, unrated results, well-formed b
     expect(known.calls.fetch).toHaveLength(1);
   });
 
-  it('a host that rejects the turn.step registration still gets the other two handlers', () => {
+  it('a host that rejects the turn.step registration still gets the other handlers', () => {
     const seen = [];
     register((event) => { if (event === 'turn.step') throw new Error('unknown event'); seen.push(event); });
-    expect(seen).toEqual(['session.compact', 'turn.complete']);
+    expect(seen).toEqual(['session.compact', 'turn.complete', 'session.start']);
   });
 
   it('without String.prototype.toWellFormed the regular expression gives the same result as the native method', () => {
@@ -3815,6 +4141,17 @@ describe('jev-compaction module: pasted text (OMC_JEV_COMPACT_PASTES)', () => {
     expect(userRow(run.out, OUTSIDE).text).toBe(text);
     expect(run.written).toHaveLength(0);
     expect(run.record.pastes).toMatchObject({ asked: 1, yes: 0, moved: 0, installed: false });
+  });
+
+  it('reads a boolean Noul as 1 for yes and 0 for no, and moves the tag by it like any probability', async () => {
+    const text = `${OUTSIDE} ${sized(3000)}`;
+    const yes = await compactPastes(withPastes([text]), { jev: jevSays(true) });
+    expect(yes.record.pastes).toMatchObject({ yes: 1, no: 0, moved: 1 });
+    expect(yes.record.pastes.answers).toMatchObject([{ p: 1 }]);
+    const no = await compactPastes(withPastes([text]), { jev: jevSays(false) });
+    expect(no.record.pastes).toMatchObject({ yes: 0, no: 1, unanswered: 0, moved: 0 });
+    expect(no.record.pastes.answers).toMatchObject([{ p: 0 }]);
+    expect(userRow(no.out, OUTSIDE).text).toBe(text);
   });
 
   it('moves a tag at 0.7 and keeps it when the request fails or times out', async () => {
@@ -4334,13 +4671,13 @@ describe('jev-compaction module: pasted text (OMC_JEV_COMPACT_PASTES)', () => {
     // a user message directly, the newest turns and rows the host could not rebuild from text stay; the default is off.
     const REPLIES = { ...ACTIVE_ENV, OMC_JEV_COMPACT_LONG_REPLIES: 'active' };
     const long = (word, n = 1200) => `${word}-START ${filler(word, n)} ${word}-END`;
-    const A = (text, id) => ({ role: 'assistant', text, toolUses: id ? [{ tool_use_id: id, tool: 'Bash', input: { command: `cat ${id}.txt` } }] : [] });
+    const A = (text, id) => ({ role: 'assistant', text, toolUses: id ? [{ tool_use_id: id, tool: 'Read', input: { file_path: `/work/app/${id}.txt` } }] : [] });
     const U = (text) => ({ role: 'user', text, toolUses: [] });
     const Rr = (id) => ({ role: 'user', text: '', toolUses: [], toolResults: [{ tool_use_id: id, text: `RESULT-${id} ${'x'.repeat(2000)}`, isError: false }] });
 
     /** `turns` user questions; in each the assistant opens, works with a long middle reply, and closes. */
     function replyConversation(turns, { middle = (k) => long(`reply${k}`), chars } = {}) {
-      const rows = conversation(30, chars ? { chars } : {}).slice(0, -2).map((m) => ({ ...m }));
+      const rows = conversation(30, { tool: () => 'Read', input: (i) => ({ file_path: `/work/notes-${i}.txt` }), ...(chars ? { chars } : {}) }).slice(0, -2).map((m) => ({ ...m }));
       for (let k = 1; k <= turns; k++) rows.push(U(`Question ${k}: what about part ${k}?`), A(`Looking at part ${k}.`, `a${k}`), Rr(`a${k}`), A(middle(k), `b${k}`), Rr(`b${k}`), A(`Part ${k} is done.`));
       return rows.map((m, k) => Object.freeze({ ...m, handle: `h${k}` }));
     }
@@ -4435,6 +4772,62 @@ describe('jev-compaction module: pasted text (OMC_JEV_COMPACT_PASTES)', () => {
       const runs = replyRuns(text);
       expect(runs.map((r) => text.slice(r.start, r.end).length)).toEqual([602, 500]);
       expect(replyRuns(text, 100).map((r) => text.slice(r.start, r.end).length)).toEqual([602, 100, 500]);
+    });
+
+    it('a moved block and the header of the trace files end a run only when the caller says the blocks act', () => {
+      const moved = '[block moved at compaction: 5000 chars in b/abc.txt]';
+      const header = '[compaction trace files: b/ = /p]';
+      const text = `${'a'.repeat(300)}\n${moved}\n${'b'.repeat(300)}\n${header}\n${'c'.repeat(300)}\n`;
+      const sizes = (runs) => runs.map((r) => text.slice(r.start, r.end).length);
+      expect(sizes(replyRuns(text))).toEqual([300 + 1 + moved.length + 1 + 300 + 1 + header.length + 1 + 300]);
+      expect(sizes(replyRuns(text, 200, false))).toEqual([300 + 1 + moved.length + 1 + 300 + 1 + header.length + 1 + 300]);
+      expect(sizes(replyRuns(text, 200, true))).toEqual([300, 300, 300]);
+    });
+
+    it('a row of a moved block alone is a reply row for directReplyRows until the caller says the blocks act', () => {
+      const moved = '[block moved at compaction: 5000 chars in b/abc.txt]';
+      const rows = [U('first'), A('answer'), A(moved), A('final'), A(moved)];
+      expect([...directReplyRows(rows, [0])].sort((a, b) => a - b)).toEqual([1, 4]);
+      expect([...directReplyRows(rows, [0], [], false)].sort((a, b) => a - b)).toEqual([1, 4]);
+      expect([...directReplyRows(rows, [0], [], true)].sort((a, b) => a - b)).toEqual([1, 3]);
+    });
+
+    it('the long replies split a reply at the lines of moved blocks only while the blocks switch acts: unset, off and any other value read as in the module without blocks', async () => {
+      const part = (name) => long(name, 700);
+      const line = '[block moved at compaction: 5000 chars in b/abc.txt]';
+      const mixed = `${part('one')}\n${line}\n${part('two')}\n[compaction trace files: b/ = /p]\n${part('three')}`;
+      const messages = replyConversation(8, { middle: (k) => (k === 1 ? mixed : long(`reply${k}`)) });
+      const runFor = async (blocks) => compactPastes(messages, { env: { ...REPLIES, OMC_JEV_COMPACT_VERDICTS: 'off', ...(blocks === undefined ? {} : { OMC_JEV_COMPACT_BLOCKS: blocks }) } });
+      const movedBlockLines = (run) => [...run.files.values()].filter((text) => text.includes('[block moved at compaction') || text.includes('[compaction trace files')).length;
+      for (const blocks of [undefined, 'off', 'bogus', '1', 'shadow']) {
+        const run = await runFor(blocks);
+        expect(movedBlockLines(run), String(blocks)).toBe(1);
+        expect(run.record.replies.moved, String(blocks)).toBe(2);
+      }
+      const active = await runFor('active');
+      expect(movedBlockLines(active)).toBe(0);
+      expect(active.record.replies.moved).toBe(4);
+    });
+
+    it('a user row that opens with a moved block is the user\'s words, so a reply before it is a direct reply, until the blocks act', async () => {
+      const base = replyConversation(8, { middle: (k) => (k <= 2 ? long(`reply${k}`) : `Part ${k} notes.`) });
+      const at = base.findIndex((m) => m.text === 'Part 1 is done.');
+      const rows = [...base.slice(0, at), U('[block moved at compaction: 900 chars in b/abc.txt]'), ...base.slice(at)].map((m, k) => Object.freeze({ ...m, handle: `h${k}` }));
+      const runFor = (blocks) => compactPastes(rows, { env: { ...REPLIES, OMC_JEV_COMPACT_VERDICTS: 'off', ...(blocks === undefined ? {} : { OMC_JEV_COMPACT_BLOCKS: blocks }) } });
+      // Without the extra row two old middle replies move. With it as the user's words the question before it ends at the first middle reply, which becomes its last reply and stays,
+      // and the replies after the row make one more interval with one direct reply: one more direct reply than without the row.
+      const plain = await compactPastes(base, { env: { ...REPLIES, OMC_JEV_COMPACT_VERDICTS: 'off' } });
+      expect(plain.record.replies.moved).toBe(2);
+      const direct = plain.record.replies.direct_replies;
+      for (const blocks of [undefined, 'off', 'bogus', 'shadow']) {
+        const run = await runFor(blocks);
+        expect(run.record.replies, String(blocks)).toMatchObject({ moved: 1, direct_replies: direct + 1 });
+        expect(replyOf(run.out, long('reply1')), String(blocks)).toBeDefined();
+      }
+      // With the blocks acting the row is a trace, not words: as without it.
+      const active = await runFor('active');
+      expect(active.record.replies).toMatchObject({ moved: 2, direct_replies: direct });
+      expect(replyOf(active.out, long('reply1'))).toBeUndefined();
     });
 
     it('keeps a run that names a secret or that masking changes, and a reply that saves less than 150 characters', async () => {
@@ -4628,5 +5021,802 @@ describe('jev-compaction module: pasted text (OMC_JEV_COMPACT_PASTES)', () => {
         }
       });
     });
+  });
+});
+describe('jev-compaction module: the limit of concurrent requests (OMC_JEV_COMPACT_MAX_PARALLEL)', () => {
+  // The limit keeps the transport of a slow endpoint free of a burst: at most N requests of the module wait
+  // for an answer at once in one process, and a request over the limit waits for a slot within its own
+  // timeout capped by the deadline of its caller (never held back for good: with answers at once everything is asked and the compaction ends
+  // in jev). The scenarios here are the places a request starts: the scoring of the results, the questions
+  // about the pasted tags, the verdicts of the blocks (in the decision, before the module's own request and
+  // in the background), the tie of the second round and the rating of a series, for one compaction of the
+  // main loop, one of a subagent, and several at once in one process.
+  const STAGES = { ...ACTIVE_ENV, OMC_JEV_COMPACT_PASTES: 'active', OMC_JEV_COMPACT_BLOCKS: 'active' };
+  const LIMIT1 = { ...STAGES, OMC_JEV_COMPACT_MAX_PARALLEL: '1' };
+  const kindOf = (body) => (body.questions?.pasted ? 'pastes' : body.state?.items ? 'items' : body.state?.blocks ? 'blocks' : 'scoring');
+  // The granted lines of a minute file of RPM, as the module's own fold counts them: "<token> <threshold>" grants until the threshold, "-<token> 0" takes a grant back.
+  const grantedOf = (text) => {
+    let granted = 0;
+    const taken = new Set();
+    for (const line of String(text ?? '').split('\n')) {
+      const [token, threshold] = line.split(' ');
+      if (!token || threshold === undefined) continue;
+      if (token[0] === '-' && taken.delete(token.slice(1))) { granted -= 1; continue; }
+      if (granted < Number(threshold)) { granted += 1; taken.add(token); }
+    }
+    return granted;
+  };
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const tieCount = (run) => run.fake.calls.fetch.filter((c) => c.body.state?.items && c.body.state.f2?.tie_group).length;
+  const seriesCount = (run) => run.fake.calls.fetch.filter((c) => c.body.state?.items && !c.body.state.f2?.tie_group).length;
+  // A clock of the test: its timers run only when the test fires them, so the order of the deadline of a request and the wait of the same request is the
+  // one the test sets. pending() lists the timers still set, in the order they were set. The Date stays the real one: this clock serves the tests where only the
+  // order of the timers matters (a waiter that exits through its abandon reads no Date). dueClock below also moves the Date, for the waiters that check it.
+  const manualClock = (fake) => {
+    const timers = [];
+    fake.$.clock.after = (ms, fn) => {
+      const timer = { ms, fn, done: false };
+      timers.push(timer);
+      return { cancel: () => { timer.done = true; } };
+    };
+    return {
+      pending: () => timers.filter((timer) => !timer.done),
+      fire: (timer) => { if (!timer.done) { timer.done = true; timer.fn(); } },
+    };
+  };
+
+  // The clock of the tests whose order is the order of the deadlines: a timer of 1 s or more (a request, a wait for a slot) is due at the time it was set plus
+  // its ms and runs only when the test fires it; firing it moves the Date to its due time (never back), as the host's clock does. The short pauses of the state
+  // files run on the real clock. The Date is faked for the test; afterEach gives the real one back.
+  // The base is a minute's start plus 30 s, so the requests of one test stay in one minute of RPM. waitReal polls on the real clock: a faked Date never ends
+  // the polls of the harness' until.
+  const realNow = Date.now;
+  const waitReal = async (cond, ms = 3000) => { const stop = realNow() + ms; while (!cond() && realNow() < stop) await sleep(10); return cond(); };
+  const flush = () => sleep(5); // the chains of promises of the module settle before the next firing
+  const dueClock = (fake) => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(Math.floor(realNow() / 60000) * 60000 + 30000);
+    const timers = [];
+    fake.$.clock.after = (ms, fn) => {
+      if (ms < 1000) { const t = setTimeout(fn, ms); return { cancel: () => clearTimeout(t) }; }
+      const timer = { ms, due: Date.now() + ms, fn, done: false };
+      timers.push(timer);
+      return { cancel: () => { timer.done = true; } };
+    };
+    return {
+      pending: () => timers.filter((timer) => !timer.done),
+      fire: (timer) => { if (timer.done) return; timer.done = true; if (timer.due > Date.now()) vi.setSystemTime(timer.due); timer.fn(); },
+    };
+  };
+  afterEach(() => { vi.useRealTimers(); });
+  // Runs the queue of a dueClock out. The first timer of 6 s that was set fires first: the deadline of the request that went out, or, with none sent, the wait of
+  // the first waiter, which then exits (a waiter exits once its deadline has passed). Then the timers of `ms` fire, round after round, until the compaction has returned:
+  // a waiter whose wait and deadline are due has no time left to send. `step` moves the Date forward by that many ms before each firing (only when > 0), and every
+  // firing is followed by a flush, so a record written by a firing carries the time of that firing. `ms` lists the lengths that fire: the 6 s of the requests by
+  // default, and in the full-pipeline test also the 2 s of the request that a block worker starts once a slot frees. The other lengths keep their own pace: the 3 s
+  // of the shared-breaker steps, and the 2 s host checks, which settle in microtasks and cancel their timers, so none of them is pending when a round runs (a test
+  // that lists 2 s fires such a timer if one is still pending).
+  const expireQueue = async (clock, run, { step = 0, ms = [6000] } = {}) => {
+    let done = false;
+    run.then(() => { done = true; }, () => { done = true; });
+    const fire = async (timer) => {
+      if (timer.done) return;
+      if (step > 0) vi.setSystemTime(Date.now() + step);
+      clock.fire(timer);
+      await flush();
+    };
+    const first = clock.pending().find((timer) => timer.ms === 6000);
+    if (first) await fire(first);
+    for (let round = 0; round < 1000 && !done; round++) {
+      for (const timer of clock.pending()) {
+        if (done) break;
+        if (ms.includes(timer.ms)) await fire(timer);
+      }
+      if (!done) await sleep(10);
+    }
+    expect(done, 'the compaction ends once the queue has expired').toBe(true);
+    return run;
+  };
+
+  // The conversation of the peak measurement: 240 results of 600 characters (six requests of scoring),
+  // 8 blocks of 15000 characters (four requests of verdicts) and 6 pasted tags, of which the 4 largest
+  // are asked (PASTE_MAX_ASKS); the blocks and the tags stand old, outside the tail.
+  const fullMessages = () => {
+    const base = tailConversation(240, { chars: 600 });
+    const rows = [];
+    for (let i = 1; i <= 8; i++) rows.push({ role: 'assistant', text: `Step block ${i} LV2 ${para('blockfill', 15000)}` });
+    for (let k = 1; k <= 6; k++) rows.push(ownerRow(`Report from the owner, keep the numbers in it: ${pastedTag('p'.repeat(2000 + k * 100), k)}`));
+    return frozen([base[0], ...rows, ...base.slice(1)]);
+  };
+
+  // A conversation for the token cascade: results of one score and blocks whose level repeats, so the
+  // choice at the target ends in a tie and the tie goes to Jev (the second round), and — with series of
+  // traces in the text of two steps — the series are rated first (the rating with rateOnly).
+  const cascadeMessages = (extra = () => '') => {
+    const rows = [ownerRow('Task: look at the notes and report.')];
+    for (let i = 1; i <= 40; i++) {
+      if (i % 8 === 0) rows.push(ownerRow(`Request ${i} (LV2) ${para('ask', 900)}`), { role: 'assistant', text: `Answer to the message ${i}.` });
+      rows.push({ role: 'assistant', text: `Step ${i} note (${['', 'LV1', 'LV2', 'LV3'][i % 4]}) ${para('detail', 900)}${extra(i)}`, toolUses: [{ tool_use_id: `t${i}`, tool: 'Bash', input: { command: `cat notes-${i}.txt` } }] });
+      rows.push({ role: 'user', text: '', toolResults: [{ tool_use_id: `t${i}`, text: `RESULT-${i} ${'x'.repeat(5000)}`, isError: false }] });
+    }
+    rows.push(ownerRow('Good, now sum up the results.'), { role: 'assistant', text: 'Summary: done.' });
+    return frozen(rows);
+  };
+  const callTrace = (n) => `[compacted] Read(file-${n}.txt) - result of ${1000 + n} chars removed`;
+  const seriesOf = (from) => [callTrace(from), callTrace(from + 1), callTrace(from + 2), callTrace(from + 3)].join('\n');
+  // The answers that keep everything (the fixture of the measured second round): every result and every
+  // block keeps the highest score, so the prediction stays above the target and the queue of the second
+  // round fills with equal scores, whose edge goes to Jev as a tie.
+  const keepAnswer = (body) => {
+    const each = (answer) => Object.fromEntries(Object.keys(body.questions).map((name) => [name, answer(name)]));
+    if (body.questions.pasted) return { pasted: { type: 'noul', noul: 0.95 } };
+    if (body.state.items) return each(() => ({ type: 'score', score: 0.5, confidence: 0.9 }));
+    return each(() => ({ type: 'score', score: 3, confidence: 0.9 }));
+  };
+
+  // Blocks that lived a turn, for the pass of the verdicts (in the background it asks only about those).
+  const bgMessages = () => withRows([ownerRow([para('pi', 700, 'LV1'), para('tau', 700, 'LV3'), para('rho', 700)].join('\n\n'))], 30, { chars: 4000 });
+
+  /**
+   * Drives the module on a fake host whose transport counts the requests open at once (peak) and of what
+   * kind. `holdMs` > 0 keeps every answer of the first wave back (the peak then does not depend on the
+   * speed of the answers) until `release()` of the drive; after it every new answer comes at once.
+   */
+  async function peakRun({ env, messages, usage, event = {}, holdMs = 0, answer }, drive) {
+    const handlers = load();
+    const t = { open: 0, peak: 0, started: 0, kinds: {} };
+    const gates = [];
+    let holding = holdMs > 0;
+    const fake = fakeDollar({
+      env, ...(usage ? { usage } : {}), messages,
+      respond: async (body) => {
+        const k = kindOf(body);
+        t.started++;
+        t.kinds[k] = (t.kinds[k] ?? 0) + 1;
+        t.open++;
+        if (t.open > t.peak) t.peak = t.open;
+        const reply = okResponse({ answers: answer ? answer(body) : jevAnswers(body) });
+        if (holding) await new Promise((resolve) => gates.push(resolve));
+        t.open--;
+        return reply;
+      },
+    });
+    const form = apiOf(messages);
+    fake.$.session.messages = async (opts) => (opts?.as === 'api' ? form : messages);
+    const release = () => { holding = false; for (const g of gates.splice(0)) g(); };
+    await drive({ handlers, fake, t, release, event, messages });
+    return { ...t, fake, records: fake.records(), record: fake.records().find((r) => r.event === 'compact') };
+  }
+
+  /** One compaction; with `holdMs` the first wave is held back that long, then released. */
+  const compactPeak = (messages, { env = LIMIT1, event, holdMs = 0, holdUntil, usage, answer } = {}) => peakRun({ env, messages, event, holdMs, usage, answer }, async ({ handlers, fake, t, release }) => {
+    const done = handlers['session.compact'](fake.$, Object.freeze({ trigger: 'auto', messages, ...event }), summaryNext());
+    if (holdUntil) { expect(await until(() => holdUntil(t), 10000), 'the first wave is on the transport').toBe(true); release(); } else if (holdMs) { await sleep(holdMs); release(); }
+    await done;
+  });
+
+  it('with the limit 1 one compaction of the main loop never keeps two requests open and still asks everything', async () => {
+    const run = await compactPeak(fullMessages(), { holdMs: 800, holdUntil: (t) => t.open === 1 && parallelGateOf().waiting >= 13 });
+    expect(run.peak).toBe(1);
+    expect(run.record).toMatchObject({ result: 'jev' });
+    expect(run.kinds).toEqual({ scoring: 6, pastes: 4, blocks: 5 });
+  }, 20000);
+
+  it('with the limit 1 a compaction of a subagent never keeps two requests open and still asks everything', async () => {
+    const run = await compactPeak(fullMessages(), { event: { agentId: 'agent-1' }, holdMs: 800, holdUntil: (t) => t.open === 1 && parallelGateOf().waiting >= 9 });
+    expect(run.peak).toBe(1);
+    expect(run.record).toMatchObject({ result: 'jev', agent_id: 'agent-1' });
+  }, 20000);
+
+  it('with the limit 1 the pass of the verdicts in the background asks one by one', async () => {
+    const messages = bgMessages();
+    const run = await peakRun({ env: { ...ACTIVE_ENV, OMC_JEV_COMPACT_BLOCKS: 'active', OMC_JEV_COMPACT_JEV_USAGE: '1' }, messages }, async ({ handlers, fake }) => {
+      const turn = () => handlers['turn.complete'](fake.$, Object.freeze({}), async () => ({}));
+      await turn();
+      await turn();
+      await until(() => fake.records().some((r) => r.event === 'verdicts_fill' && r.asked > 0));
+    });
+    const fill = run.records.find((r) => r.event === 'verdicts_fill');
+    expect(fill.asked).toBeGreaterThan(0);
+    expect(run.kinds.blocks).toBeGreaterThan(0);
+    expect(run.peak).toBe(1);
+  }, 20000);
+
+  it('with the limit 1 the verdicts before the own request of the module ask one by one', async () => {
+    const run = await peakRun({ env: { ...ACTIVE_ENV, OMC_JEV_COMPACT_BLOCKS: 'active', OMC_JEV_COMPACT_AT_PERCENT: '50' }, messages: bgMessages(), usage: hostUsage(150000) }, async ({ handlers, fake }) => {
+      await handlers['turn.complete'](fake.$, Object.freeze({}), async () => ({}));
+    });
+    const fill = run.records.find((r) => r.event === 'verdicts_fill');
+    expect(fill.asked).toBeGreaterThan(0);
+    expect(run.kinds.blocks).toBeGreaterThan(0);
+    expect(run.peak).toBe(1);
+  }, 20000);
+
+  it('with the limit 1 two compactions in one process never keep two requests open', async () => {
+    const messages = fullMessages();
+    const run = await peakRun({ env: LIMIT1, messages, holdMs: 1000 }, async ({ handlers, fake, release }) => {
+      const main = handlers['session.compact'](fake.$, Object.freeze({ trigger: 'auto', messages }), summaryNext());
+      const sub = handlers['session.compact'](fake.$, Object.freeze({ trigger: 'auto', messages, agentId: 'agent-1' }), summaryNext());
+      await sleep(800);
+      release();
+      await Promise.all([main, sub]);
+    });
+    expect(run.peak).toBe(1);
+    const compacts = run.records.filter((r) => r.event === 'compact');
+    expect(compacts).toHaveLength(2);
+    for (const r of compacts) expect(r.result).toBe('jev');
+  }, 20000);
+
+  it('with the limit 1 the pass in the background beside two compactions never keeps two requests open', async () => {
+    const messages = bgMessages();
+    const run = await peakRun({ env: LIMIT1, messages, holdMs: 1000 }, async ({ handlers, fake, release }) => {
+      const turn = () => handlers['turn.complete'](fake.$, Object.freeze({}), async () => ({}));
+      await turn();
+      await turn();
+      await sleep(150); // the pass in the background has started its wave and holds the answers
+      const main = handlers['session.compact'](fake.$, Object.freeze({ trigger: 'auto', messages }), summaryNext());
+      const sub = handlers['session.compact'](fake.$, Object.freeze({ trigger: 'auto', messages, agentId: 'agent-1' }), summaryNext());
+      await sleep(800);
+      release();
+      await Promise.all([main, sub]);
+      await until(() => fake.records().some((r) => r.event === 'verdicts_fill' && r.asked > 0));
+    });
+    expect(run.peak).toBe(1);
+    const compacts = run.records.filter((r) => r.event === 'compact');
+    expect(compacts).toHaveLength(2);
+    for (const r of compacts) expect(r.result).toBe('jev');
+  }, 20000);
+
+  it('with the limit 1 the tie of the second round is asked one by one', async () => {
+    const run = await compactPeak(cascadeMessages(), { env: { ...LIMIT1, OMC_JEV_COMPACT_TARGET_PERCENT: '55' }, usage: hostUsage(190000), holdMs: 800, holdUntil: (t) => t.open === 1, answer: keepAnswer });
+    expect(tieCount(run)).toBeGreaterThan(0);
+    expect(run.peak).toBe(1);
+    expect(run.record).toMatchObject({ result: 'jev' });
+  }, 20000);
+
+  it('with the limit 1 the rating of a series of traces is asked one by one', async () => {
+    const messages = cascadeMessages((i) => (i === 3 ? `\n\n${seriesOf(1)}` : i === 5 ? `\n\n${seriesOf(11)}` : ''));
+    const run = await compactPeak(messages, { env: { ...LIMIT1, OMC_JEV_COMPACT_TARGET_PERCENT: '40' }, usage: hostUsage(190000), holdMs: 800, holdUntil: (t) => t.open === 1, answer: keepAnswer });
+    expect(seriesCount(run)).toBeGreaterThan(0);
+    expect(run.record.f2.series_question.items).toBeGreaterThan(0);
+    expect(run.peak).toBe(1);
+    expect(run.record).toMatchObject({ result: 'jev' });
+  }, 20000);
+
+  it('without the variable the peaks stay as measured: 14 in one compaction and 24 in two', async () => {
+    const messages = fullMessages();
+    const one = await compactPeak(messages, { env: STAGES, holdMs: 800, holdUntil: (t) => t.open === 14 });
+    expect(one.peak).toBe(14);
+    expect(one.record).toMatchObject({ result: 'jev' });
+    const two = await peakRun({ env: STAGES, messages, holdMs: 1000 }, async ({ handlers, fake, t, release }) => {
+      const main = handlers['session.compact'](fake.$, Object.freeze({ trigger: 'auto', messages }), summaryNext());
+      const sub = handlers['session.compact'](fake.$, Object.freeze({ trigger: 'auto', messages, agentId: 'agent-1' }), summaryNext());
+      expect(await until(() => t.open === 24, 10000), 'both first waves are on the transport').toBe(true);
+      release();
+      await Promise.all([main, sub]);
+    });
+    expect(two.peak).toBe(24);
+  }, 30000);
+
+  it('with the limit 1 and answers at once every question is asked and the compaction ends in jev', async () => {
+    const run = await compactPeak(fullMessages());
+    expect(run.record).toMatchObject({ result: 'jev' });
+    expect(run.kinds).toEqual({ scoring: 6, pastes: 4, blocks: 5 });
+    expect(run.peak).toBe(1);
+  }, 30000);
+
+  it('the record of the compaction keeps the same keys with the limit 1 and without the variable', async () => {
+    const keysOf = async (env) => Object.keys((await compactPeak(fullMessages(), { env })).record).sort();
+    expect(await keysOf(LIMIT1)).toEqual(await keysOf(STAGES));
+  }, 60000);
+
+  it('with the limit 1 and a server that never answers, scoring alone: the handler returns in time with a fallback, and the holding request gives its slot back at its deadline: no other request goes out', async () => {
+    // Scoring only: the block workers (BLOCK_PARALLEL) and the pastes would add requests whose timing this test does not fix; the full pipeline is the next test.
+    const messages = conversation(240, { chars: 600 });
+    const handlers = load();
+    const t = { started: 0 };
+    const fake = fakeDollar({ env: { ...ACTIVE_ENV, OMC_JEV_COMPACT_MAX_PARALLEL: '1' }, messages, respond: async () => { t.started++; return new Promise(() => {}); } });
+    const form = apiOf(messages);
+    fake.$.session.messages = async (opts) => (opts?.as === 'api' ? form : messages);
+    const clock = dueClock(fake);
+    const startedAt = Date.now();
+    const run = handlers['session.compact'](fake.$, Object.freeze({ trigger: 'auto', messages }), summaryNext());
+    expect(await waitReal(() => t.started === 1 && parallelGateOf().waiting === 5, 10000), 'one request goes out and five wait behind it').toBe(true);
+    expect(parallelGateOf()).toEqual({ open: 1, waiting: 5 });
+    // Every request has the same deadline (the request timeout of 6 s, before the 8 s of the compaction): the one that went out gives its slot back there,
+    // and the waiters are due at that moment, with no time left to send.
+    expect(clock.pending()[0].ms, 'the first timer set is the deadline of the request that went out').toBe(6000);
+    const out = await expireQueue(clock, run);
+    expect(Date.now() - startedAt, 'the compaction returns at the deadline of the request that went out').toBe(6000);
+    const record = fake.records().find((r) => r.event === 'compact');
+    expect(record).toMatchObject({ result: 'fallback', reason: 'timeout', requests: 6, requests_ok: 0 });
+    expect(t.started, 'no queued request goes out when the slot comes back').toBe(1);
+    expect(parallelGateOf()).toEqual({ open: 0, waiting: 0 });
+    expect(out?.messages).toBeDefined();
+  }, 20000);
+
+  it('with the limit 1 and a server that never answers, every kind of question waits behind the one request that went out: when it gives its slot back one block request goes out, and nothing else', async () => {
+    // The request that went out is the first scoring batch: the scoring loop sends it before the pastes and the blocks start. Behind it wait the five other scoring
+    // batches, the four pasted tags asked and the four block requests that the four workers take (five block requests in all). When its deadline passes, all of them
+    // give up in the queue except the fifth block request: the worker that frees up takes it with the 2 s left of the compaction's 8 s, and it goes out once.
+    const messages = fullMessages();
+    const handlers = load();
+    const t = { started: 0, kinds: {} };
+    const fake = fakeDollar({
+      env: LIMIT1, messages,
+      respond: async (body) => {
+        t.started++;
+        const kind = kindOf(body);
+        t.kinds[kind] = (t.kinds[kind] ?? 0) + 1;
+        return new Promise(() => {});
+      },
+    });
+    const form = apiOf(messages);
+    fake.$.session.messages = async (opts) => (opts?.as === 'api' ? form : messages);
+    const clock = dueClock(fake);
+    const run = handlers['session.compact'](fake.$, Object.freeze({ trigger: 'auto', messages }), summaryNext());
+    expect(await waitReal(() => t.started === 1 && parallelGateOf().waiting === 13, 10000), 'one request goes out and thirteen wait for the slot').toBe(true);
+    expect(clock.pending()[0].ms, 'the first timer set is the deadline of the request that went out').toBe(6000);
+    await expireQueue(clock, run, { ms: [6000, 2000] });
+    await sleep(50); // a request that came late would be on the transport by now
+    expect(t.started, 'the scoring request and the fifth block request went out, nothing else').toBe(2);
+    expect(t.kinds).toEqual({ scoring: 1, blocks: 1 });
+    expect(fake.records().find((r) => r.event === 'compact')).toMatchObject({ result: 'fallback', reason: 'timeout', requests: 6, requests_ok: 0 });
+    expect(parallelGateOf()).toEqual({ open: 0, waiting: 0 });
+  }, 30000);
+
+  it('with the limit 1 a block whose verdict request gave up in the queue is no attempt: the pass after it asks the block again', async () => {
+    const handlers = load();
+    const t = { started: 0 };
+    let answerFirst;
+    // Two blocks of 25000 characters: a request holds one of them (the window is 40000 bytes), so the pass sends two requests and the second waits for the slot.
+    const messages = withRows([assistantRow(para('alpha', 25000, 'Step block 1 LV2')), assistantRow(para('beta', 25000, 'Step block 2 LV1'))], 30, { chars: 600 });
+    const fake = fakeDollar({
+      env: { ...LIMIT1, OMC_JEV_COMPACT_JEV_USAGE: '1', OMC_JEV_MAX_REQUESTS: '2' }, // the pass in the background leaves its record only with the usage switch; the process cap of two shows a request that gave up in the queue still holding its place
+      messages,
+      respond: async (body) => {
+        t.started++;
+        if (t.started === 1) return new Promise((resolve) => { answerFirst = () => resolve(okResponse({ answers: jevAnswers(body) })); });
+        return okResponse({ answers: jevAnswers(body) });
+      },
+    });
+    const form = apiOf(messages);
+    fake.$.session.messages = async (opts) => (opts?.as === 'api' ? form : messages);
+    const clock = dueClock(fake);
+    const blockRequests = () => fake.calls.fetch.filter((c) => kindOf(c.body) === 'blocks');
+    const blocksOf = (body) => Object.values(body.state.blocks).map((b) => b.text.slice(0, 12));
+    const passes = () => fake.records().filter((r) => r.event === 'verdicts_fill' && r.background);
+    await handlers['turn.complete'](fake.$, Object.freeze({}), async () => ({})); // the first turn reads the configuration
+    handlers['turn.complete'](fake.$, Object.freeze({}), async () => ({})); // the second starts the pass in the background
+    expect(await waitReal(() => t.started === 1 && parallelGateOf().waiting === 1, 10000), 'one block goes out and the other waits for the slot').toBe(true);
+    const pending = clock.pending(); // in the order they were set: the deadline of the request that went out, then the wait and the deadline of the waiting one
+    expect(pending.map((timer) => timer.ms)).toEqual([3000, 3000, 3000]);
+    clock.fire(pending[2]); // the waiting block gives up at its deadline: it never went out
+    clock.fire(pending[1]);
+    await flush();
+    expect(parallelGateOf(), 'the waiter left the queue, the request that went out keeps the slot').toEqual({ open: 1, waiting: 0 });
+    answerFirst(); // the answer of the block that went out comes after the other one gave up
+    expect(await waitReal(() => passes().length === 1, 10000), 'the first pass ends').toBe(true);
+    // the block that gave up counts no attempt, so no retry interval holds it back
+    expect(passes()[0]).toMatchObject({ attempts: 0, ask: { started: 1 } });
+    expect(blockRequests()).toHaveLength(1);
+    vi.setSystemTime(Date.now() + 60000); // past the gap between two passes in the background, far below the first retry interval of ten minutes
+    handlers['turn.complete'](fake.$, Object.freeze({}), async () => ({}));
+    expect(await waitReal(() => passes().length === 2 && blockRequests().length === 2, 10000), 'the next pass asks the block that gave up').toBe(true);
+    expect([...blocksOf(blockRequests()[0].body), ...blocksOf(blockRequests()[1].body)].sort()).toEqual(['Step block 1', 'Step block 2']);
+    expect(passes()[1]).toMatchObject({ attempts: 0, ask: { started: 1 } });
+    expect(parallelGateOf()).toEqual({ open: 0, waiting: 0 });
+  }, 20000);
+
+  it('with the limit 1 a request timed out in the queue starts nothing when its slot would come, and the next request still gets it', async () => {
+    const handlers = load();
+    const t = { started: 0 };
+    let release;
+    const fake = fakeDollar({
+      env: { ...LIMIT1, OMC_JEV_COMPACT_JEV_USAGE: '1' }, messages: bgMessages(), // the pass in the background leaves its record only with the usage switch
+      respond: async (body) => {
+        t.started++;
+        if (t.started === 1) return new Promise((resolve) => { release = () => resolve(okResponse({ answers: jevAnswers(body) })); });
+        return okResponse({ answers: jevAnswers(body) });
+      },
+    });
+    const clock = dueClock(fake);
+    const compacted = tailConversation(240, { chars: 600 });
+    fake.$.session.messages = async (opts) => (opts?.as === 'api' ? apiOf(compacted) : compacted);
+    const main = handlers['session.compact'](fake.$, Object.freeze({ trigger: 'auto', messages: compacted }), summaryNext());
+    expect(await waitReal(() => t.started === 1 && parallelGateOf().waiting === 5, 10000), 'the first request holds the slot and five batches wait behind it').toBe(true);
+    const pending = clock.pending(); // in the order they were set: the deadline of the held request, then a wait and a deadline per waiter
+    expect(pending).toHaveLength(1 + 2 * 5);
+    for (let k = 1; k <= 5; k++) { clock.fire(pending[2 * k]); clock.fire(pending[2 * k - 1]); } // the waiters expire in the queue
+    await flush();
+    expect(parallelGateOf(), 'the expired waiters leave the queue and the held request keeps its slot').toEqual({ open: 1, waiting: 0 });
+    clock.fire(pending[0]); // the held request gives up at its deadline: its slot comes back, and nobody is waiting for it
+    await main;
+    release(); // the late answer gives nothing back
+    await flush();
+    expect(t.started, 'a request whose own timeout passed in the queue starts no fetch when the slot frees').toBe(1);
+    expect(parallelGateOf()).toEqual({ open: 0, waiting: 0 });
+    const sessionMessages = bgMessages(); // the pass in the background reads the blocks of this conversation
+    const form = apiOf(sessionMessages);
+    fake.$.session.messages = async (opts) => (opts?.as === 'api' ? form : sessionMessages);
+    await handlers['turn.complete'](fake.$, Object.freeze({}), async () => ({})); // the pass takes the configuration an earlier turn read
+    handlers['turn.complete'](fake.$, Object.freeze({}), async () => ({}));
+    expect(await waitReal(() => fake.records().some((r) => r.event === 'verdicts_fill' && r.background && r.asked > 0), 10000), 'the pass in the background gets the free slot').toBe(true);
+    expect(t.started).toBeGreaterThanOrEqual(2);
+  }, 20000);
+
+  it('with the limit 1 and a server that never answers the waiters whose deadline passes leave the queue: it holds no entry, and the request that went out gives its slot back at its deadline', async () => {
+    const handlers = load();
+    const t = { started: 0 };
+    const messages = conversation(240, { chars: 600 });
+    const fake = fakeDollar({ env: LIMIT1, messages, respond: async () => { t.started++; return new Promise(() => {}); } });
+    const clock = dueClock(fake);
+    const run = handlers['session.compact'](fake.$, Object.freeze({ trigger: 'auto', messages }), summaryNext());
+    expect(await waitReal(() => t.started === 1 && parallelGateOf().waiting === 5, 10000), 'one request goes out and five wait behind it').toBe(true);
+    const pending = clock.pending(); // in the order they were set: the deadline of the request that went out, then a wait and a deadline per waiter
+    expect(pending).toHaveLength(1 + 2 * 5);
+    for (let k = 1; k <= 5; k++) { clock.fire(pending[2 * k]); clock.fire(pending[2 * k - 1]); } // each waiter: its deadline, then the end of its wait
+    await flush();
+    expect(parallelGateOf(), 'the expired waiters hold nothing, the request that went out keeps its slot').toEqual({ open: 1, waiting: 0 });
+    clock.fire(pending[0]); // the request that went out gives up at its deadline and gives its slot back
+    await run;
+    const record = fake.records().find((r) => r.event === 'compact');
+    expect(record).toMatchObject({ result: 'fallback', reason: 'timeout', requests: 6, requests_ok: 0 }); // one request went out, five expired in the queue
+    expect(t.started, 'no expired waiter starts a request of its own').toBe(1);
+    expect(parallelGateOf(), 'the suspended request gave its slot back at its deadline, the expired waiters hold nothing').toEqual({ open: 0, waiting: 0 });
+  }, 20000);
+
+  it('with the limit 1 three requests that expire in the queue arm neither the no-response pause nor the shared breaker', async () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'jev-compaction-queued-'));
+    const diskPrefix = tmp.replace(/\\/g, '/');
+    try {
+      const dir = `${diskPrefix}/queued-breaker`;
+      const env = { ...LIMIT1, OMC_JEV_BREAKER: '1', OMC_JEV_BREAKER_DIR: dir };
+      const settings = breakerSettings({ OMC_JEV_BREAKER: '1', OMC_JEV_BREAKER_DIR: dir }, 'https://api.typesafe.ai/v1/systemone', ACTIVE_ENV.TYPESAFE_API_KEY);
+      const handlers = load();
+      const t = { started: 0 };
+      let release;
+      const messages = conversation(160, { chars: 600 });
+      const fake = fakeDollar({
+        env, diskPrefix, messages,
+        respond: async (body) => {
+          t.started++;
+          if (t.started === 1) return new Promise((resolve) => { release = () => resolve(okResponse({ answers: jevAnswers(body) })); });
+          return okResponse({ answers: jevAnswers(body) });
+        },
+      });
+      const clock = dueClock(fake);
+      const run = handlers['session.compact'](fake.$, Object.freeze({ trigger: 'auto', messages }), summaryNext());
+      expect(await waitReal(() => t.started === 1 && parallelGateOf().waiting === 3, 10000), 'one request goes out and three wait for the slot').toBe(true);
+      // The Date steps 1 ms before each firing: the holder's record carries its deadline, the three waiters' records the next three milliseconds. Without the guard
+      // of recordSharedFailure those records are distinct lines whenever their times differ: four lines when each record is written before the next step (count 4,
+      // the breaker opens); at least two otherwise, which the first assertion still catches. With the guard only the holder's line is written.
+      await expireQueue(clock, run, { step: 1 });
+      const record = fake.records().find((r) => r.event === 'compact');
+      expect(record).toMatchObject({ result: 'fallback', reason: 'timeout', requests: 4, requests_ok: 0 }); // one request went out, three expired in the queue
+      release(); // the late answer of the request that went out is dropped
+      await flush();
+      // The one request that really went out counts as without an answer; the three queue expirations write nothing.
+      const noresp = () => (existsSync(settings.dir) ? readdirSync(settings.dir).filter((n) => n.startsWith('noresp-')) : []);
+      let lines = [];
+      for (let waited = 0; waited < 2000 && !lines.length; waited += 20) {
+        await sleep(20);
+        lines = noresp().flatMap((n) => readFileSync(join(settings.dir, n), 'utf8').split('\n').filter(Boolean));
+      }
+      expect(lines, 'only the request that went out is counted without an answer').toHaveLength(1);
+      expect(readBreaker(settings, Date.now()), 'the shared breaker stays closed').toBeUndefined();
+      // Without a pause and without the breaker the next compaction asks again and ends in jev.
+      await handlers['session.compact'](fake.$, Object.freeze({ trigger: 'auto', messages: conversation(30) }), summaryNext());
+      const compacts = fake.records().filter((r) => r.event === 'compact');
+      expect(compacts[compacts.length - 1], 'the next compaction runs the requests').toMatchObject({ result: 'jev' });
+    } finally {
+      rmSync(tmp, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+    }
+  }, 20000);
+
+  it('with the limit 1 three requests that expire in the queue give their admission back: the cap and the minute of RPM hold the place of the sent request only', async () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'jev-compaction-queued-limits-'));
+    const diskPrefix = tmp.replace(/\\/g, '/');
+    try {
+      const dir = `${diskPrefix}/queued-limits`;
+      const env = { ...LIMIT1, OMC_JEV_BREAKER: '1', OMC_JEV_BREAKER_DIR: dir, OMC_JEV_MAX_REQUESTS: '4', OMC_JEV_MAX_RPM: '5' };
+      const settings = breakerSettings({ OMC_JEV_BREAKER: '1', OMC_JEV_BREAKER_DIR: dir }, 'https://api.typesafe.ai/v1/systemone', ACTIVE_ENV.TYPESAFE_API_KEY);
+      const handlers = load();
+      const t = { started: 0 };
+      let release;
+      const messages = conversation(160, { chars: 600 });
+      const fake = fakeDollar({
+        env, diskPrefix, messages,
+        respond: async (body) => {
+          t.started++;
+          if (t.started === 1) return new Promise((resolve) => { release = () => resolve(okResponse({ answers: jevAnswers(body) })); });
+          return okResponse({ answers: jevAnswers(body) });
+        },
+      });
+      const clock = dueClock(fake);
+      const run = handlers['session.compact'](fake.$, Object.freeze({ trigger: 'auto', messages }), summaryNext());
+      expect(await waitReal(() => t.started === 1 && parallelGateOf().waiting === 3, 10000), 'one request goes out and three wait for the slot').toBe(true);
+      await expireQueue(clock, run);
+      const record = fake.records().find((r) => r.event === 'compact');
+      expect(record).toMatchObject({ result: 'fallback', reason: 'timeout', requests: 4, requests_ok: 0 }); // one request went out, three expired in the queue
+      release(); // the late answer of the request that went out is dropped
+      await flush();
+      // The three queue expirations took their reservations back: the minute of RPM holds the grant of the sent request only.
+      const granted = () => (existsSync(settings.dir) ? readdirSync(settings.dir).filter((n) => n.startsWith('rpm-'))
+        .map((n) => readFileSync(join(settings.dir, n), 'utf8')).reduce((sum, text) => sum + grantedOf(text), 0) : 0);
+      expect(granted(), 'the minute of RPM holds the slot of the sent request only').toBe(1);
+      // The cap of 4 held the four admissions and, with the releases in, still has room for the next compaction.
+      await handlers['session.compact'](fake.$, Object.freeze({ trigger: 'auto', messages: conversation(30) }), summaryNext());
+      const compacts = fake.records().filter((r) => r.event === 'compact');
+      expect(compacts[compacts.length - 1], 'the next compaction runs under the cap and the minute as they stand after the releases').toMatchObject({ result: 'jev' });
+    } finally {
+      rmSync(tmp, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+    }
+  }, 20000);
+
+  it('with the limit 1 and a literal loopback endpoint with no key: the requests go out one at a time with no Authorization header, and the three that expire in the queue give their RPM grant back', async () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'jev-compaction-loopback-queued-'));
+    const diskPrefix = tmp.replace(/\\/g, '/');
+    try {
+      const LOOPBACK = 'http://127.0.0.1:9/v1/systemone';
+      const dir = `${diskPrefix}/loopback-queued`;
+      const settings = breakerSettings({ OMC_JEV_BREAKER: '1', OMC_JEV_BREAKER_DIR: dir }, LOOPBACK, undefined);
+      // No key variable: the endpoint is literal loopback, so the module sends with no key and the limit still holds one request at a time.
+      const env = { ...LIMIT1, TYPESAFE_API_KEY: undefined, OMC_JEV_ENDPOINT: LOOPBACK, OMC_JEV_BREAKER: '1', OMC_JEV_BREAKER_DIR: dir, OMC_JEV_MAX_RPM: '5' };
+      const handlers = load();
+      const t = { started: 0 };
+      let release;
+      const messages = conversation(160, { chars: 600 });
+      const fake = fakeDollar({
+        env, diskPrefix, messages,
+        respond: async (body) => {
+          t.started++;
+          if (t.started === 1) return new Promise((resolve) => { release = () => resolve(okResponse({ answers: jevAnswers(body) })); });
+          return okResponse({ answers: jevAnswers(body) });
+        },
+      });
+      const clock = dueClock(fake);
+      const run = handlers['session.compact'](fake.$, Object.freeze({ trigger: 'auto', messages }), summaryNext());
+      expect(await waitReal(() => t.started === 1 && parallelGateOf().waiting === 3, 10000), 'one request goes out and three wait for the slot').toBe(true);
+      await expireQueue(clock, run);
+      const record = fake.records().find((r) => r.event === 'compact');
+      expect(record).toMatchObject({ result: 'fallback', reason: 'timeout', requests: 4, requests_ok: 0 }); // one request went out, three expired in the queue
+      release(); // the late answer of the request that went out is dropped
+      await flush();
+      expect(fake.calls.fetch.length).toBeGreaterThan(0);
+      for (const call of fake.calls.fetch) {
+        expect(call.url).toBe(LOOPBACK);
+        expect(call.init.headers, 'no key is sent to a literal loopback endpoint').not.toHaveProperty('authorization');
+      }
+      // The three queue expirations gave their reservations back: the minute of RPM holds the grant of the sent request only.
+      const granted = () => (existsSync(settings.dir) ? readdirSync(settings.dir).filter((n) => n.startsWith('rpm-'))
+        .map((n) => readFileSync(join(settings.dir, n), 'utf8')).reduce((sum, text) => sum + grantedOf(text), 0) : 0);
+      expect(granted(), 'the minute of RPM holds the slot of the sent request only').toBe(1);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+    }
+  }, 20000);
+
+  it('with the limit 1 and the usage switch three requests that expire in the queue leave no entry of usage', async () => {
+    const handlers = load();
+    const t = { started: 0 };
+    const messages = conversation(160, { chars: 600 });
+    const fake = fakeDollar({
+      env: { ...LIMIT1, OMC_JEV_COMPACT_JEV_USAGE: '1' }, messages,
+      respond: async (body) => {
+        t.started++;
+        if (t.started === 1) return new Promise(() => {});
+        return okResponse({ answers: jevAnswers(body) });
+      },
+    });
+    const clock = dueClock(fake);
+    const run = handlers['session.compact'](fake.$, Object.freeze({ trigger: 'auto', messages }), summaryNext());
+    expect(await waitReal(() => t.started === 1 && parallelGateOf().waiting === 3, 10000), 'one request goes out and three wait for the slot').toBe(true);
+    await expireQueue(clock, run);
+    const record = fake.records().find((r) => r.event === 'compact');
+    expect(record).toMatchObject({ result: 'fallback', reason: 'timeout', requests: 4, requests_ok: 0 }); // one request went out, three expired in the queue
+    // One entry per request sent: the request that went out keeps its entry (no data of it, the answer never arrived), the queued-out ones keep none.
+    expect(record.jev_usage, 'the queued-out requests leave no entry of usage').toHaveLength(1);
+    expect(record.jev_usage[0].purpose, 'the entry is one of the scoring, without a purpose').toBeUndefined();
+    expect(record.jev_ms, 'the times stay parallel to the entries').toHaveLength(1);
+  }, 20000);
+
+  it('three compactions whose batches expire in the queue behind a request of another that is answered leave failedInRow and the blocked reason as they were', async () => {
+    // The request of the other compaction holds the one slot until the test answers it. Each of the three compactions sends its four batches behind it, and the
+    // test fires their timers: they expire in the queue while the other request still holds the slot. Nothing goes out, and an expiry in the queue is no failure
+    // and no pause.
+    const env = { ...ACTIVE_ENV, OMC_JEV_COMPACT_MAX_PARALLEL: '1' };
+    let answerOther;
+    let holding;
+    try {
+      const handlers = load();
+      const t = { started: 0 };
+      const otherMessages = conversation(30);
+      const other = fakeDollar({
+        env, messages: otherMessages,
+        respond: async (body) => {
+          t.started++;
+          return new Promise((resolve) => { answerOther = () => resolve(okResponse({ answers: jevAnswers(body) })); });
+        },
+      });
+      other.$.session.messages = async (opts) => (opts?.as === 'api' ? apiOf(otherMessages) : otherMessages);
+      dueClock(other); // the deadlines of this request are the test's: they are never fired, because the answer comes first
+      const otherBase = Date.now();
+      holding = handlers['session.compact'](other.$, Object.freeze({ trigger: 'auto', messages: otherMessages }), summaryNext());
+      expect(await waitReal(() => t.started === 1, 10000), 'the request of the other compaction takes the slot').toBe(true);
+      for (let k = 1; k <= 3; k++) {
+        const messages = conversation(160, { chars: 600 });
+        const fake = fakeDollar({ env, messages });
+        fake.$.session.messages = async (opts) => (opts?.as === 'api' ? apiOf(messages) : messages);
+        const clock = dueClock(fake);
+        const run = handlers['session.compact'](fake.$, Object.freeze({ trigger: 'auto', messages }), summaryNext());
+        expect(await waitReal(() => parallelGateOf().waiting === 4, 10000), `compaction ${k}: its four batches wait behind the other request`).toBe(true);
+        await expireQueue(clock, run);
+        const record = fake.records().find((r) => r.event === 'compact');
+        expect(record, `compaction ${k}`).toMatchObject({ result: 'fallback', reason: 'timeout', requests: 4, requests_ok: 0 });
+        expect(fake.calls.fetch, `compaction ${k} sends no request`).toHaveLength(0);
+        expect(failedInRowOf(), `failedInRow after compaction ${k}`).toBe(0);
+        expect(await blockedReasonOf(fake.$, await readConfig(fake.$)), `blockedReason after compaction ${k}: no pause, no cap, no breaker`).toBeUndefined();
+      }
+      expect(parallelGateOf(), 'the other request keeps the slot and the queue holds nothing').toEqual({ open: 1, waiting: 0 });
+      vi.setSystemTime(otherBase); // the answer comes at the time the request was sent, inside its deadline (the compactions above moved the Date on)
+      answerOther();
+      await holding;
+      expect(other.records().find((r) => r.event === 'compact'), 'the other compaction got its answer').toMatchObject({ requests: 1, requests_ok: 1 });
+      expect(parallelGateOf()).toEqual({ open: 0, waiting: 0 });
+    } finally {
+      answerOther?.();
+      await holding?.catch(() => {});
+      vi.useRealTimers();
+    }
+  }, 20000);
+
+  it('a request sent with no limit holds a slot: a limit set while it is open makes the requests after it wait for it', async () => {
+    const handlers = load();
+    const t = { inFlight: 0, maxInFlight: 0 };
+    const onTransport = () => { t.inFlight++; t.maxInFlight = Math.max(t.maxInFlight, t.inFlight); };
+    let answerOther;
+    const otherMessages = conversation(30);
+    const other = fakeDollar({
+      env: ACTIVE_ENV, messages: otherMessages,
+      respond: (body) => new Promise((resolve) => {
+        onTransport();
+        answerOther = () => { t.inFlight--; resolve(okResponse({ answers: jevAnswers(body) })); };
+      }),
+    });
+    other.$.session.messages = async (opts) => (opts?.as === 'api' ? apiOf(otherMessages) : otherMessages);
+    const holding = handlers['session.compact'](other.$, Object.freeze({ trigger: 'auto', messages: otherMessages }), summaryNext());
+    expect(await until(() => t.inFlight === 1), 'the request of the compaction without a limit is on the transport').toBe(true);
+    const mineMessages = conversation(160, { chars: 600 });
+    const mine = fakeDollar({
+      env: { ...ACTIVE_ENV, OMC_JEV_COMPACT_MAX_PARALLEL: '1' }, messages: mineMessages,
+      respond: async (body) => {
+        onTransport();
+        await sleep(20);
+        t.inFlight--;
+        return okResponse({ answers: jevAnswers(body) });
+      },
+    });
+    const compacting = handlers['session.compact'](mine.$, Object.freeze({ trigger: 'auto', messages: mineMessages }), summaryNext());
+    expect(await until(() => parallelGateOf().waiting === 4, 10000), 'the four requests with the limit wait behind the open one').toBe(true);
+    expect(mine.calls.fetch, 'none of them goes out').toHaveLength(0);
+    expect(parallelGateOf()).toEqual({ open: 1, waiting: 4 });
+    answerOther();
+    await holding;
+    await compacting;
+    expect(t.maxInFlight, 'never two requests on the transport at once').toBe(1);
+    expect(mine.records().find((r) => r.event === 'compact'), 'the compaction with the limit goes on once the slot is free').toMatchObject({ requests: 4, requests_ok: 4 });
+    expect(parallelGateOf()).toEqual({ open: 0, waiting: 0 });
+  }, 20000);
+
+  it('a request sent with no limit that never answers gives its slot back once, at its deadline: a limit set later sends its request at once, and the late answer gives nothing back', async () => {
+    const handlers = load();
+    const t = { oldSent: 0, newSent: 0 };
+    let settleOld;
+    let answerNew;
+    const oldMessages = conversation(30);
+    const old = fakeDollar({
+      env: ACTIVE_ENV, messages: oldMessages,
+      respond: (body) => { t.oldSent++; return new Promise((resolve) => { settleOld = () => resolve(okResponse({ answers: jevAnswers(body) })); }); },
+    });
+    old.$.session.messages = async (opts) => (opts?.as === 'api' ? apiOf(oldMessages) : oldMessages);
+    const clock = manualClock(old);
+    const first = handlers['session.compact'](old.$, Object.freeze({ trigger: 'auto', messages: oldMessages }), summaryNext());
+    expect(await until(() => t.oldSent === 1), 'the request without a limit is on the transport').toBe(true);
+    expect(parallelGateOf()).toEqual({ open: 1, waiting: 0 });
+    const deadlines = clock.pending().filter((timer) => timer.ms === 6000);
+    expect(deadlines, 'the deadline of the request is the one timer of 6 s').toHaveLength(1);
+    clock.fire(deadlines[0]); // the caller gives up, the request never answered
+    await first;
+    expect(old.records().find((r) => r.event === 'compact'), 'the caller got its timeout').toMatchObject({ result: 'fallback', reason: 'timeout' });
+    expect(parallelGateOf(), 'the slot is back at the deadline while the request stays open').toEqual({ open: 0, waiting: 0 });
+    const nextMessages = conversation(30);
+    const next = fakeDollar({
+      env: { ...ACTIVE_ENV, OMC_JEV_COMPACT_MAX_PARALLEL: '1' }, messages: nextMessages,
+      respond: (body) => { t.newSent++; return new Promise((resolve) => { answerNew = () => resolve(okResponse({ answers: jevAnswers(body) })); }); },
+    });
+    next.$.session.messages = async (opts) => (opts?.as === 'api' ? apiOf(nextMessages) : nextMessages);
+    const second = handlers['session.compact'](next.$, Object.freeze({ trigger: 'auto', messages: nextMessages }), summaryNext());
+    expect(await until(() => t.newSent === 1), 'the request with the limit goes out at once, it does not end queued').toBe(true);
+    expect(parallelGateOf()).toEqual({ open: 1, waiting: 0 });
+    settleOld(); // the late answer of the request that gave up: it returns no slot again
+    await sleep(30);
+    expect(parallelGateOf(), 'the late answer does not give back the slot of the request in flight').toEqual({ open: 1, waiting: 0 });
+    answerNew();
+    await second;
+    expect(next.records().find((r) => r.event === 'compact'), 'the second compaction got its answer').toMatchObject({ requests: 1, requests_ok: 1 });
+    expect(parallelGateOf()).toEqual({ open: 0, waiting: 0 });
+  }, 20000);
+
+  it('a request whose caller gives up while it waits in the queue is answered as queued, never goes out, and does not count as a failure', async () => {
+    const handlers = load();
+    const t = { scoring: 0 };
+    let release;
+    const messages = conversation(80, { chars: 600 });
+    const fake = fakeDollar({
+      env: LIMIT1, messages,
+      respond: (body) => {
+        if (!body.state.results) return okResponse({ answers: jevAnswers(body) });
+        t.scoring++;
+        return new Promise((resolve) => { release = () => resolve(okResponse({ answers: jevAnswers(body) })); });
+      },
+    });
+    const clock = manualClock(fake);
+    const compacting = handlers['session.compact'](fake.$, Object.freeze({ trigger: 'auto', messages }), summaryNext());
+    expect(await until(() => t.scoring === 1 && parallelGateOf().waiting === 1), 'the first batch holds the slot and the second waits').toBe(true);
+    // The timers in the order they were set: the deadline of the first batch, the wait of the second and the deadline of the second.
+    const pending = clock.pending();
+    expect(pending, 'three timers are set').toHaveLength(3);
+    clock.fire(pending[2]); // the caller of the second batch gives up while it still waits
+    release(); // a slot frees after that: the second batch must not take it
+    await compacting;
+    expect(t.scoring, 'the second batch never goes out').toBe(1);
+    const record = fake.records().find((r) => r.event === 'compact');
+    expect(record, 'the first batch answered, the second one is queued').toMatchObject({ requests: 2, requests_ok: 1 });
+    expect(record.failure, 'the queued batch is no failure of the server').toBeUndefined();
+    expect(record.jev_ms, 'only the batch that went out has a time').toHaveLength(1);
+    expect(failedInRowOf()).toBe(0);
+    expect(parallelGateOf()).toEqual({ open: 0, waiting: 0 });
+  }, 20000);
+
+  it('with the limit 1 a pass whose batches are answered and one that gave up in the queue fails nothing: failedInRow stays 0 and no fallback is chosen', async () => {
+    const handlers = load();
+    const t = { scoring: 0 };
+    const releases = [];
+    const messages = conversation(120, { chars: 600 });
+    const fake = fakeDollar({
+      env: LIMIT1, messages,
+      respond: (body) => {
+        if (!body.state.results) return okResponse({ answers: jevAnswers(body) });
+        t.scoring++;
+        return new Promise((resolve) => { releases.push(() => resolve(okResponse({ answers: jevAnswers(body) }))); });
+      },
+    });
+    const clock = manualClock(fake);
+    const compacting = handlers['session.compact'](fake.$, Object.freeze({ trigger: 'auto', messages }), summaryNext());
+    expect(await until(() => t.scoring === 1 && parallelGateOf().waiting === 2), 'the first batch holds the slot, the second and the third wait').toBe(true);
+    // The timers in the order they were set: the deadline and the wait of each of the three batches, the deadline of the first with no wait.
+    const pending = clock.pending();
+    expect(pending, 'five timers are set').toHaveLength(5);
+    clock.fire(pending[4]); // the caller of the third batch gives up in the queue
+    releases[0](); // the first batch is answered and the second takes the slot
+    expect(await until(() => t.scoring === 2), 'the second batch goes out').toBe(true);
+    releases[1]();
+    await compacting;
+    expect(t.scoring, 'the third batch never goes out').toBe(2);
+    const record = fake.records().find((r) => r.event === 'compact');
+    expect(record, 'two batches answered, one queued').toMatchObject({ requests: 3, requests_ok: 2, answered: 80 });
+    expect(record.failure, 'the queued batch is no failure of the server').toBeUndefined();
+    expect(record.reason, 'no fallback').toBeUndefined();
+    expect(failedInRowOf()).toBe(0);
+    expect(parallelGateOf()).toEqual({ open: 0, waiting: 0 });
+  }, 20000);
+
+  it('readConfig: only a positive whole number is a limit; 0, an empty or a wrong value and no variable mean no limit', async () => {
+    const of = async (value) => (await readConfig(fakeDollar({ env: { ...ACTIVE_ENV, ...(value === undefined ? {} : { OMC_JEV_COMPACT_MAX_PARALLEL: value }) } }).$)).maxParallel;
+    expect(await of(undefined)).toBe(0);
+    for (const value of ['0', '', '(', '2.5', '1x', '-1', ' 2 ']) expect(await of(value), value).toBe(0);
+    expect(await of('1')).toBe(1);
+    expect(await of('12')).toBe(12);
   });
 });

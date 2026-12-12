@@ -2,6 +2,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { getOmcRoot, probeGitTopLevel } from '../../lib/worktree-paths.js';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
+import { tokenizeBash, wordValue } from '../../../scripts/lib/shell-parse.mjs';
 
 export interface PermissionRequestInput {
   session_id: string;
@@ -23,16 +24,15 @@ export interface HookOutput {
   continue: boolean;
   hookSpecificOutput?: {
     hookEventName: string;
-    decision?: {
-      behavior: 'allow' | 'deny' | 'ask';
-      reason?: string;
-    };
+    decision?:
+      | { behavior: 'allow'; updatedInput?: unknown; updatedPermissions?: unknown }
+      | { behavior: 'deny'; message?: string; interrupt?: boolean };
   };
 }
 
 const SAFE_PATTERNS = [
   /^git status$/,
-  /^gh (issue|pr) (view|list|status)(?=$|\s)/,
+  /^gh (issue|pr) (view|list|status)(?=$| )/,
   /^ls( |$)/,
   // REMOVED: cat, head, tail - they allow reading arbitrary files
 ];
@@ -42,6 +42,26 @@ const SAFE_PATTERNS = [
 // Note: Quotes ("') intentionally excluded - they're needed for paths with spaces
 // and command substitution is already caught by $ detection
 const DANGEROUS_SHELL_CHARS = /[;&|`$()<>\n\r\t\0\\{}\[\]*?~!#]/;
+
+// Whitespace other than the bash blanks: Unicode spaces, vertical tab, form feed and carriage return. The shell keeps
+// such a character inside a word, so a command that contains one is never auto-allowed.
+const NON_BASH_SPACE_CHARS = /[^\S \t\n]/;
+
+const BASH_BLANKS = new Set([' ', '\t', '\n']);
+
+// Bash splits words on space, tab and newline only. String.prototype.trim() also removes U+00A0, U+FEFF, U+2028 and other
+// Unicode spaces that the shell keeps inside a word, so the checked command would differ from the one that runs.
+function trimBashBlanks(text: string): string {
+  let start = 0;
+  let end = text.length;
+  while (start < end && BASH_BLANKS.has(text.charAt(start))) {
+    start += 1;
+  }
+  while (end > start && BASH_BLANKS.has(text.charAt(end - 1))) {
+    end -= 1;
+  }
+  return text.slice(start, end);
+}
 
 const SAFE_RIPGREP_FLAGS = new Set([
   '-n',
@@ -123,7 +143,7 @@ export function hasClaudePermissionApproval(
     return true;
   }
 
-  const trimmedCommand = command?.trim();
+  const trimmedCommand = command && trimBashBlanks(command);
   if (!trimmedCommand) {
     return false;
   }
@@ -186,7 +206,7 @@ export function hasClaudePermissionAsk(
     return hasGenericToolPermission(askEntries, toolName);
   }
 
-  const trimmedCommand = command?.trim();
+  const trimmedCommand = command && trimBashBlanks(command);
   if (!trimmedCommand) {
     return false;
   }
@@ -249,46 +269,30 @@ export function getBackgroundBashPermissionFallback(
     : { shouldFallback: true, missingTools: ['Bash'] };
 }
 
+// Words of a command as the shell splits them (scripts/lib/shell-parse.mjs, shared with the other shell guards).
+// Returns null for anything that is not a plain run of words: an unclosed quote, an operator or a redirection, an
+// empty word (the shell passes it as an argument, and dropping it would move the words after it into other argument
+// positions, such as the pattern of rg), or a word with whitespace other than the space (the shell keeps it inside the
+// word, and this guard does not check such names). Expansions do not reach this function: DANGEROUS_SHELL_CHARS
+// rejects $, backtick, backslash and the glob, brace and tilde characters before it runs.
 function tokenizeShellCommand(command: string): string[] | null {
-  const tokens: string[] = [];
-  let current = '';
-  let quote: '"' | "'" | null = null;
-
-  for (const char of command.trim()) {
-    if (quote) {
-      if (char === quote) {
-        quote = null;
-      } else {
-        current += char;
-      }
-      continue;
-    }
-
-    if (char === '"' || char === "'") {
-      quote = char;
-      continue;
-    }
-
-    if (/\s/.test(char)) {
-      if (current) {
-        tokens.push(current);
-        current = '';
-      }
-      continue;
-    }
-
-    current += char;
-  }
-
-  if (quote) {
+  const parsed = tokenizeBash(command);
+  if (parsed.errors.length > 0 || parsed.tokens.length === 0) {
     return null;
   }
 
-  if (current) {
-    tokens.push(current);
+  const words: string[] = [];
+  for (const token of parsed.tokens) {
+    if (token.type !== 'word') {
+      return null;
+    }
+    const word = wordValue(token, command);
+    if (word === '' || /[^\S ]/.test(word)) {
+      return null;
+    }
+    words.push(word);
   }
-
-  return tokens.length > 0 ? tokens : null;
+  return words;
 }
 
 const SENSITIVE_REPO_BASENAMES = new Set([
@@ -467,8 +471,8 @@ function isSafeRipgrepInspectionCommand(tokens: string[], cwd: string): boolean 
 }
 
 export function isSafeRepoInspectionCommand(command: string, cwd: string): boolean {
-  const trimmed = command.trim();
-  if (!trimmed || DANGEROUS_SHELL_CHARS.test(trimmed)) {
+  const trimmed = trimBashBlanks(command);
+  if (!trimmed || DANGEROUS_SHELL_CHARS.test(trimmed) || NON_BASH_SPACE_CHARS.test(trimmed)) {
     return false;
   }
 
@@ -492,11 +496,11 @@ export function isSafeAutoApprovedCommand(command: string, cwd: string): boolean
  * Check if a command matches safe patterns
  */
 export function isSafeCommand(command: string): boolean {
-  const trimmed = command.trim();
+  const trimmed = trimBashBlanks(command);
 
-  // SECURITY: Reject ANY command with shell metacharacters
+  // SECURITY: Reject ANY command with shell metacharacters or whitespace the shell does not split on
   // These allow command chaining that bypasses safe pattern checks
-  if (DANGEROUS_SHELL_CHARS.test(trimmed)) {
+  if (DANGEROUS_SHELL_CHARS.test(trimmed) || NON_BASH_SPACE_CHARS.test(trimmed)) {
     return false;
   }
 
@@ -568,7 +572,6 @@ export function processPermissionRequest(input: PermissionRequestInput): HookOut
         hookEventName: 'PermissionRequest',
         decision: {
           behavior: 'allow',
-          reason: 'Safe read-only command',
         },
       },
     };

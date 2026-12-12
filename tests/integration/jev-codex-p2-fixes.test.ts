@@ -7,8 +7,10 @@
  * rotated file, one file in memory at a time. These tests make the rotation
  * happen during the read: a preload (`node --require`) wraps `fs.readFileSync`
  * in the evaluator process and, right after the Nth read of a named file,
- * renames the live log and starts a new one. The production script is run
- * unchanged.
+ * renames the live log and starts a new one. The evaluator reads a file through
+ * a descriptor (opened without waiting for a writer, then read), so the preload
+ * keeps the path of each descriptor from its open: a read of the descriptor is
+ * a read of that path. The production script is run unchanged.
  */
 import { spawnSync } from 'node:child_process';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
@@ -36,10 +38,23 @@ const fs = require('node:fs');
 const { syncBuiltinESMExports } = require('node:module');
 const steps = JSON.parse(process.env.JEV_TEST_ROTATIONS);
 const reads = new Map();
+const pathOf = new Map();
+const openSync = fs.openSync;
+fs.openSync = function (file, ...args) {
+  const fd = openSync.call(this, file, ...args);
+  pathOf.set(fd, String(file));
+  return fd;
+};
+const closeSync = fs.closeSync;
+fs.closeSync = function (fd) {
+  pathOf.delete(fd);
+  return closeSync.call(this, fd);
+};
 const readFileSync = fs.readFileSync;
 fs.readFileSync = function (file, ...args) {
   const result = readFileSync.call(this, file, ...args);
-  const key = String(file);
+  const key = typeof file === 'number' ? pathOf.get(file) : String(file);
+  if (key === undefined) return result;
   const count = (reads.get(key) || 0) + 1;
   reads.set(key, count);
   for (const step of steps) {

@@ -278,6 +278,22 @@ describe('jev-breaker library', () => {
     expect(minutes).toEqual(['rpm-' + minuteKey(start + 5 * 60_000), 'rpm-' + minuteKey(start + 11 * 60_000)]);
   });
 
+  it('folds a release line like the compaction module: a slot given back in the queue is free again', () => {
+    const settings = breakerSettings({ OMC_JEV_MAX_RPM: '1', OMC_JEV_BREAKER_DIR: caseDir }, ENDPOINT, 'k');
+    const now = Date.parse('2026-11-09T12:00:10Z');
+    mkdirSync(settings.dir, { recursive: true });
+    const minute = join(settings.dir, 'rpm-' + minuteKey(now));
+    // The grant of the only slot the minute has (threshold 1) holds the next request back.
+    writeFileSync(minute, 'queued 1\n');
+    expect(reserveRequest(settings, 'intent', now)).toEqual({ ok: false, priority: 'medium', count: 1, threshold: 1, limit: 1 });
+    // The compaction module's release line "-<token> 0" (releaseRpmSlot) takes that grant back for the breaker too.
+    writeFileSync(minute, 'queued 1\n-queued 0\n');
+    expect(reserveRequest(settings, 'intent', now)).toEqual({ ok: true, priority: 'medium', count: 1, threshold: 1, limit: 1 });
+    // A release naming a token the file never granted changes nothing.
+    writeFileSync(minute, '-ghost 0\nqueued 1\n-queued 0\n');
+    expect(reserveRequest(settings, 'intent', now)).toEqual({ ok: true, priority: 'medium', count: 1, threshold: 1, limit: 1 });
+  });
+
   it('opens on three requests without a response within a minute, not on two or on old ones', () => {
     const settings = breakerSettings({ OMC_JEV_BREAKER: '1', OMC_JEV_BREAKER_DIR: caseDir }, ENDPOINT, 'k');
     const now = Date.parse('2026-11-09T12:00:00Z');
@@ -455,12 +471,13 @@ describe('jev-breaker library', () => {
     const now = Date.now();
     const longer = recordFailure(settings, classifyFailure({ status: 402 }), now);
     expect(longer).toMatchObject({ reason: 'http-402' });
-    // Every read of breaker.json fails with EPERM (Windows: a rename landing, a scanner holding the file), however often it is retried.
+    // Every open of breaker.json fails with EPERM (Windows: a rename landing, a scanner holding the file), however often it is retried.
+    // The breaker reads the file through openRegularFile (scripts/lib/regular-file.mjs), so the open is what fails.
     const child = await openInChild('unreadable', String((fs) => {
-      const read = fs.readFileSync;
-      fs.readFileSync = function (path, ...rest) {
+      const open = fs.openSync;
+      fs.openSync = function (path, ...rest) {
         if (String(path).endsWith('breaker.json')) throw Object.assign(new Error('EPERM: operation not permitted'), { code: 'EPERM' });
-        return read.call(this, path, ...rest);
+        return open.call(this, path, ...rest);
       };
     }), 429);
     expect(child.opened).toBeNull();
@@ -695,7 +712,7 @@ describe('resolveRequest with the shared breaker and limit', () => {
     const rows = logRows(env);
     expect(rows.map((row) => row.mode)).toEqual(['degraded', 'shadow']);
     for (const row of rows) {
-      expect(Object.keys(row).sort()).toEqual(['answers', 'confidence', 'durationMs', 'heuristic', 'jev', 'mode', 'point', 'state', 'ts'].filter((key) => key !== 'confidence' || row.confidence !== undefined));
+      expect(Object.keys(row).sort()).toEqual(['answers', 'confidence', 'durationMs', 'heuristic', 'jev', 'mode', 'model', 'point', 'state', 'ts'].filter((key) => (key !== 'confidence' || row.confidence !== undefined) && (key !== 'model' || row.mode !== 'degraded')));
     }
   });
 
@@ -717,6 +734,21 @@ describe('resolveRequest with the shared breaker and limit', () => {
     expect(rows.map((row) => row.mode)).toEqual(['degraded', 'circuit-open', 'circuit-open', 'circuit-open', 'circuit-open', 'circuit-open']);
     expect(rows[1]).toMatchObject({ point: 'slop-warning', reason: 'http-429', jev: null, answers: null, heuristic: false, state: { toolName: 'Bash' } });
     expect(new Date(rows[1].until).getTime()).toBe(first.breaker.until);
+  });
+
+  it('a loopback endpoint without a key: the breaker opens in the state directory of the empty key, and the request carries no key', async () => {
+    const env = jevEnv({ TYPESAFE_API_KEY: undefined, OMC_JEV_BREAKER: '1' });
+    const settings = breakerSettings(env, ENDPOINT, undefined);
+    const { fetchFn, calls } = countingFetch(() => errorResponse(429, { 'Retry-After': '120' }));
+    const first = await resolveRequest(request(), env, fetchFn);
+    expect(first).toMatchObject({ mode: 'degraded', breaker: { reason: 'http-429' } });
+    expect(calls[0].init.headers).toEqual({ 'Content-Type': 'application/json' });
+    expect(readBreaker(settings)).toMatchObject({ reason: 'http-429' });
+    expect(readBreaker(breakerSettings(env, ENDPOINT, 'test-key'))).toBeUndefined();
+    const held = await resolveRequest(request(), env, fetchFn);
+    expect(held).toMatchObject({ mode: 'circuit-open' });
+    expect(calls).toHaveLength(1);
+    expect(logRows(env).map((row) => row.mode)).toEqual(['degraded', 'circuit-open']);
   });
 
   it('a 429 without a usable Retry-After takes the retry time from its body; the header wins; other statuses and an off breaker read no body', async () => {
@@ -974,6 +1006,34 @@ function runResolver(input, env) {
   });
 }
 
+describe('a redirect of a Jev request is a failed request, never followed', () => {
+  for (const status of [307, 308]) {
+    it(`a ${status} from a literal loopback endpoint with no key: the request fails, and the address it names gets no request`, async () => {
+      const elsewhere = await startStub(() => ({ status: 200 }));
+      const redirecting = await startStub(() => ({ status, headers: { Location: elsewhere.endpoint } }));
+      const env = jevEnv({ TYPESAFE_API_KEY: undefined, OMC_JEV_ENDPOINT: redirecting.endpoint });
+      const result = await resolveRequest(request(), env);
+      expect(result.mode).toBe('degraded');
+      expect(redirecting.count()).toBe(1);
+      expect(elsewhere.count()).toBe(0);
+    });
+  }
+
+  it('with OMC_JEV_BREAKER=1 a 307 is an http-307 row with no retry, opens no breaker, and the next request is still sent', async () => {
+    const elsewhere = await startStub(() => ({ status: 200 }));
+    const redirecting = await startStub(() => ({ status: 307, headers: { Location: elsewhere.endpoint } }));
+    const env = jevEnv({ TYPESAFE_API_KEY: undefined, OMC_JEV_BREAKER: '1', OMC_JEV_ENDPOINT: redirecting.endpoint });
+    await resolveRequest(request(), env);
+    const row = logRows(env).at(-1);
+    expect(row).toMatchObject({ mode: 'degraded', error: { status: 307, kind: 'http-307' } });
+    expect(row.error).not.toHaveProperty('retry_s');
+    expect(readBreaker(settingsFor(env))).toBeUndefined();
+    await resolveRequest(request(), env);
+    expect(redirecting.count()).toBe(2);
+    expect(elsewhere.count()).toBe(0);
+  });
+});
+
 describe('shared between processes', () => {
   it('after one 429, ten concurrent resolver processes send no request', async () => {
     const stub = await startStub(() => ({ status: 429, headers: { 'Retry-After': '120' } }));
@@ -1205,7 +1265,7 @@ describe('outage notice in a hook script', () => {
 
   it('active mode: the request that opens the breaker shows the notice in the same hook output', async () => {
     const stub = await startStub(() => ({ status: 503, headers: { 'Retry-After': '30' } }));
-    const env = jevEnv({ OMC_JEV: 'slop-warning:active', OMC_JEV_BREAKER: '1', OMC_JEV_ENDPOINT: stub.endpoint, OMC_JEV_TIMEOUT_MS: '5000' });
+    const env = jevEnv({ OMC_JEV: 'slop-warning:active', OMC_JEV_SLOP_WARNING_APPLY: '1', OMC_JEV_BREAKER: '1', OMC_JEV_ENDPOINT: stub.endpoint, OMC_JEV_TIMEOUT_MS: '5000' });
     const first = await runEnforcer('session-a', env);
     expect(first.systemMessage).toMatch(/^\[OMC\] Jev requests paused until \d\d:\d\d \(HTTP 503\); hooks decide without Jev until then\.$/);
     expect((await runEnforcer('session-a', env)).systemMessage).toBeUndefined();
@@ -1214,7 +1274,7 @@ describe('outage notice in a hook script', () => {
 
   it('active mode with an open breaker: no request, no wait for the resolver, no missing-response count', async () => {
     const stub = await startStub(() => ({ status: 200, delayMs: 8000 }));
-    const env = jevEnv({ OMC_JEV: 'slop-warning:active', OMC_JEV_BREAKER: '1', OMC_JEV_ENDPOINT: stub.endpoint, OMC_JEV_TIMEOUT_MS: '100' });
+    const env = jevEnv({ OMC_JEV: 'slop-warning:active', OMC_JEV_SLOP_WARNING_APPLY: '1', OMC_JEV_BREAKER: '1', OMC_JEV_ENDPOINT: stub.endpoint, OMC_JEV_TIMEOUT_MS: '100' });
     const state = openBreakerFile(env);
     for (const session of ['session-a', 'session-b', 'session-c', 'session-d']) {
       const output = await runEnforcer(session, env);
@@ -1281,6 +1341,7 @@ describe('active hook and its resolver process', () => {
   function preloadEnv(mode, overrides = {}) {
     return jevEnv({
       OMC_JEV: 'slop-warning:active',
+      OMC_JEV_SLOP_WARNING_APPLY: '1',
       OMC_JEV_BREAKER: '1',
       OMC_JEV_TIMEOUT_MS: '1000',
       NODE_OPTIONS: '--require ' + writePreload(),
@@ -1359,6 +1420,7 @@ describe('active hook and its resolver process', () => {
     }));
     const env = jevEnv({
       OMC_JEV: 'slop-warning:active',
+      OMC_JEV_SLOP_WARNING_APPLY: '1',
       OMC_JEV_BREAKER: '1',
       OMC_JEV_TIMEOUT_MS: '5000',
       OMC_JEV_ENDPOINT: 'http://127.0.0.1:' + server.address().port + '/v1/systemone',

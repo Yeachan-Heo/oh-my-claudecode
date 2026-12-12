@@ -58,7 +58,7 @@ describe('LspClient Windows spawn shell option (#569)', () => {
 
     expect(mockSpawn).toHaveBeenCalledOnce();
     const spawnOpts = mockSpawn.mock.calls[0][2];
-    expect(spawnOpts).toMatchObject({ shell: true });
+    expect(spawnOpts).toMatchObject({ shell: true, windowsHide: true });
   });
 
   it('should pass shell: false on linux', async () => {

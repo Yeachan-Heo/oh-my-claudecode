@@ -179,7 +179,11 @@ export function splitFitHoldout(ids, fraction) {
   return { fit, holdout };
 }
 
-/** TSV parser with a header: { columns, rows }; rows with a wrong field count get the marker __badFormat (missing fields are undefined). */
+// Marker of a row with a wrong field count. It is a symbol, not a string key, so no column name can take its place.
+const BAD_FORMAT = Symbol('badFormat');
+
+/** TSV parser with a header: { columns, rows }. A row is an object without a prototype keyed by the column names, so a column
+ * named __proto__ or constructor is plain data; a missing field is ''. A row with a wrong field count carries BAD_FORMAT. */
 export function parseTsv(text) {
   const lines = text.replace(/\r\n?/g, '\n').split('\n');
   while (lines.length > 0 && lines[lines.length - 1] === '') lines.pop();
@@ -188,9 +192,9 @@ export function parseTsv(text) {
   const rows = [];
   for (let i = 1; i < lines.length; i += 1) {
     const fields = lines[i].split('\t');
-    const row = {};
+    const row = Object.create(null);
     columns.forEach((name, j) => { row[name] = fields[j] ?? ''; });
-    row.__badFormat = fields.length !== columns.length;
+    row[BAD_FORMAT] = fields.length !== columns.length;
     rows.push(row);
   }
   return { columns, rows };
@@ -231,8 +235,9 @@ export function analyze({ columns, rows }, options = {}) {
   const DEFAULT_GROUP_FIELDS = ['point', 'spec_version', 'jev_model'];
   const hasDefaults = DEFAULT_GROUP_FIELDS.some((p) => columns.includes(p));
   const groupFields = groupBy !== null ? groupBy : hasDefaults ? DEFAULT_GROUP_FIELDS : [];
+  // A field name is looked up as an own column only: constructor or toString without such a column is the group "no field".
   const groupKey = (row) => groupFields.map((p) => {
-    const raw = p === 'mode' ? row.mode : p === 'session' ? row.session : row[p];
+    const raw = Object.hasOwn(row, p) ? row[p] : undefined;
     const value = String(raw ?? '').trim();
     return value === '' ? 'no field' : value;
   });
@@ -256,7 +261,7 @@ export function analyze({ columns, rows }, options = {}) {
       groups.set(key, group);
     }
     group.total += 1;
-    if (row.__badFormat) {
+    if (row[BAD_FORMAT]) {
       group.badFormat += 1;
       continue;
     }

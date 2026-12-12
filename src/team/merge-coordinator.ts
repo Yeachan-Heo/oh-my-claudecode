@@ -157,18 +157,35 @@ export function checkMergeConflicts(
   return workerFiles.filter(f => baseFiles.has(f));
 }
 
+interface PinnedMergeTarget {
+  workerSha: string;
+  leaderSha: string;
+  canMerge: () => boolean;
+}
+
 /**
  * Merge a worker's branch back to the base branch.
  * Uses --no-ff to preserve merge history.
  * On failure, always aborts to prevent leaving repo dirty.
+ * A pinned merge returns undefined when it can no longer use the checked snapshot.
  */
+export function mergeWorkerBranch(workerBranch: string, baseBranch: string, repoRoot: string): MergeResult;
 export function mergeWorkerBranch(
   workerBranch: string,
   baseBranch: string,
-  repoRoot: string
-): MergeResult {
+  repoRoot: string,
+  target: PinnedMergeTarget,
+): MergeResult | undefined;
+export function mergeWorkerBranch(
+  workerBranch: string,
+  baseBranch: string,
+  repoRoot: string,
+  target?: PinnedMergeTarget,
+): MergeResult | undefined {
+  const workerTip = target?.workerSha ?? workerBranch;
   validateBranchName(workerBranch);
   validateBranchName(baseBranch);
+  validateBranchName(workerTip);
 
   const workerName = workerBranch.split('/').pop() || workerBranch;
 
@@ -188,8 +205,20 @@ export function mergeWorkerBranch(
       cwd: repoRoot, stdio: 'pipe', windowsHide: true
     });
 
+    if (target) {
+      try {
+        // Checkout can run a hook that changes the leader ref or starts a worker rebase.
+        const head = execFileSync('git', ['rev-parse', 'HEAD'], {
+          cwd: repoRoot, encoding: 'utf-8', stdio: 'pipe', windowsHide: true
+        }).trim();
+        if (head !== target.leaderSha || !target.canMerge()) return undefined;
+      } catch {
+        return undefined;
+      }
+    }
+
     // Attempt merge
-    execFileSync('git', ['merge', '--no-ff', '-m', `Merge ${workerBranch} into ${baseBranch}`, workerBranch], {
+    execFileSync('git', ['merge', '--no-ff', '-m', `Merge ${workerBranch} into ${baseBranch}`, workerTip], {
       cwd: repoRoot, stdio: 'pipe', windowsHide: true
     });
 
@@ -212,7 +241,7 @@ export function mergeWorkerBranch(
     } catch { /* may not be in merge state */ }
 
     // Try to detect conflicting files
-    const conflicts = checkMergeConflicts(workerBranch, baseBranch, repoRoot);
+    const conflicts = checkMergeConflicts(workerTip, target?.leaderSha ?? baseBranch, repoRoot);
 
     return {
       workerName,

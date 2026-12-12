@@ -26,13 +26,17 @@
 // checked command, errors.jsonl one row per tool result that shows a known shell error class. The command text is
 // logged only for a denial, at most 300 characters, after masking secrets.
 //
-// The tokenizer documents its token shapes so other hooks can reuse it.
+// The tokenizers are in shell-parse.mjs, which documents its token shapes so other hooks can reuse it.
 
 import { spawnSync } from 'node:child_process';
 import { appendFileSync, existsSync, mkdirSync, readdirSync, renameSync, statSync, unlinkSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { DEV_FILE_TOOLS, checkBashDevPath, checkDevFileTool } from './dev-guard.mjs';
+import { tokenizeBash, tokenizePowerShell, walkBashParts, walkParts } from './shell-parse.mjs';
+
+// The tokenizers, their walkers and MAX_NESTING are defined in shell-parse.mjs. They stay exported from this module for dev-guard.mjs and the tests that import it.
+export { MAX_NESTING, tokenizeBash, tokenizePowerShell, walkBashParts, walkParts, wordText, wordValue } from './shell-parse.mjs';
 
 export const SHELL_CHECKS_ENV = 'OMC_SHELL_CHECKS';
 export const LENGTH_DENY_AT = 7700; // effective length from which a Bash command is denied on Windows
@@ -57,525 +61,10 @@ export function lengthDenyAt(env = process.env) {
   return Number.isInteger(value) && value >= 1000 && value <= 100000 ? value : LENGTH_DENY_AT;
 }
 export const SYNTAX_MIN_CHARS = { win32: 200, default: 0 };
-export const MAX_NESTING = 64; // deeper $( ${ " ` nesting stops the tokenizer (error too-deep) instead of overflowing the stack
-const ARITH_SCAN_MAX = 2000; // longest (( ... )) or $(( ... )) the tokenizer looks for
-const ARITH_SCAN_TOTAL = 200000; // all such scans of one text together: a run of thousands of '(' stays cheap
 const EXCERPT_CHARS = 300;
 
 export function shellChecksEnabled(env = process.env) {
   return env[SHELL_CHECKS_ENV] === '1';
-}
-
-// ---------------------------------------------------------------------------------------------------------------------------
-// Bash tokenizer.
-// tokenizeBash(src) -> { tokens, heredocs, errors }
-//   token: { type: 'word', start, end, parts } | { type: 'op', value, start, end } (value: ';' '&&' '||' '|' '|&' '&' ';;' ';&'
-//          ';;&' '(' ')' '\n') | { type: 'redir', value, fd, start, end, target? } (value: '<' '>' '>>' '>|' '<>' '<&' '>&' '&>'
-//          '&>>' '<<' '<<-' '<<<'; target: the delimiter word of a here-document) | { type: 'comment', text, start, end }
-//          An arithmetic command (( ... )) is a word with one 'arith' part.
-//   part:  { kind: 'lit', text, start, end } (unquoted text, backslash escapes kept as written)
-//          { kind: 'single', text, start, end, closed }            '...'
-//          { kind: 'ansi', text, start, end, closed }              $'...'
-//          { kind: 'double', parts, start, end, closed, locale }   "..." or $"..."
-//          { kind: 'param', text, start, end, parts?, closed? }    $x, $1, ${...} (parts: nested parts of ${...})
-//          { kind: 'cmdsub', tokens, start, end, closed }          $(...)
-//          { kind: 'procsub', op, tokens, start, end, closed }     <(...) >(...)
-//          { kind: 'arith', text, start, end, closed }             $((...)), $[...], ((...))
-//          { kind: 'backtick', text, tokens, start, end, closed }  `...` (tokens of the text after \` \\ \$ unescaping; their
-//                                                                  offsets are relative to that unescaped text, not to src)
-//          { kind: 'group', text, start, end, closed }             extglob @(...) and array assignment a=(...)
-//   heredoc: { delimiter, quoted, strip, start, end, body, terminated, nested, redirStart, parts? } (body = text between the
-//          operator line and the closing line, start/end index it in src; parts: expansions of an unquoted body, offsets in src)
-//   errors: [{ kind: 'unterminated' | 'too-deep', what?, start }]
-// The tokenizer never throws on bad input: unterminated constructs end at the end of the text with closed: false.
-// ---------------------------------------------------------------------------------------------------------------------------
-
-const BASH_META = new Set([' ', '\t', '\n', ';', '&', '|', '<', '>', '(', ')']);
-const BASH_OPS = ['&&', '||', ';;&', ';;', ';&', '|&', '|', '&', ';', '(', ')'];
-const BASH_REDIRS = ['<<<', '<<-', '<<', '&>>', '&>', '>>', '>|', '>&', '<&', '<>', '<', '>'];
-const RESERVED_BEFORE_COMMAND = new Set(['then', 'do', 'else', 'elif', '{', '!', 'time', 'if', 'while', 'until']);
-
-class BashLexer {
-  constructor(src, level = 0) {
-    this.s = String(src ?? '');
-    this.n = this.s.length;
-    this.i = 0;
-    this.errors = [];
-    this.heredocs = [];
-    this.pending = [];
-    this.depth = 0; // inside $( ) or <( ): here-document bodies may end at "EOF)"
-    this.level = level; // any nesting, limited by MAX_NESTING
-    this.arithBudget = ARITH_SCAN_TOTAL; // characters the (( ... )) scans may still read in this text
-  }
-
-  enter() {
-    if (this.level >= MAX_NESTING) {
-      this.errors.push({ kind: 'too-deep', start: this.i });
-      this.i = this.n;
-      return false;
-    }
-    this.level++;
-    return true;
-  }
-
-  leave() {
-    this.level--;
-  }
-
-  nested() {
-    if (!this.enter()) return { tokens: [], closed: false };
-    this.depth++;
-    try { return this.list(true); } finally { this.depth--; this.leave(); }
-  }
-
-  // A command list until the end of the text or, with untilParen, until the ')' that closes it (not consumed). Subshell
-  // parentheses are counted, and inside case ... esac a ')' ends a pattern, so neither closes $( early.
-  list(untilParen) {
-    const tokens = [];
-    let caseDepth = 0;
-    let parenDepth = 0;
-    const s = this.s;
-    while (this.i < this.n) {
-      const c = s[this.i];
-      if (c === ' ' || c === '\t') { this.i++; continue; }
-      if (c === '\\' && s[this.i + 1] === '\n') { this.i += 2; continue; }
-      if (c === '\n') {
-        tokens.push({ type: 'op', value: '\n', start: this.i, end: this.i + 1 });
-        this.i++;
-        this.readHeredocBodies();
-        continue;
-      }
-      if (c === '#') {
-        const end = s.indexOf('\n', this.i);
-        const stop = end < 0 || end > this.n ? this.n : end;
-        tokens.push({ type: 'comment', text: s.slice(this.i, stop), start: this.i, end: stop });
-        this.i = stop;
-        continue;
-      }
-      if (untilParen && c === ')' && caseDepth <= 0 && parenDepth === 0) return { tokens, closed: true };
-      const prev = tokens.length ? tokens[tokens.length - 1] : null;
-      const atCommand = !prev || prev.type === 'op' || (prev.type === 'word' && RESERVED_BEFORE_COMMAND.has(wordText(prev)));
-      if (c === '(' && s[this.i + 1] === '(' && (atCommand || (prev?.type === 'word' && wordText(prev) === 'for'))) {
-        const end = this.arithmeticEnd(this.i + 2);
-        if (end > 0) {
-          tokens.push({ type: 'word', start: this.i, end, parts: [{ kind: 'arith', text: s.slice(this.i + 2, end - 2), start: this.i, end, closed: true }] });
-          this.i = end;
-          continue;
-        }
-      }
-      if ((c === '<' || c === '>') && s[this.i + 1] === '(') {
-        tokens.push(this.word());
-        continue;
-      }
-      const redir = BASH_REDIRS.find((r) => s.startsWith(r, this.i));
-      if (redir) {
-        tokens.push(this.redirection(redir, null));
-        continue;
-      }
-      const op = BASH_OPS.find((o) => s.startsWith(o, this.i));
-      if (op) {
-        if (caseDepth <= 0 && op === '(') parenDepth++;
-        else if (caseDepth <= 0 && op === ')' && parenDepth > 0) parenDepth--;
-        tokens.push({ type: 'op', value: op, start: this.i, end: this.i + op.length });
-        this.i += op.length;
-        continue;
-      }
-      const word = this.word();
-      // An all-digit word glued to < or > is the file descriptor of the redirection that follows (2>&1, 3<file).
-      if (/^\d+$/.test(s.slice(word.start, word.end)) && (s[this.i] === '<' || s[this.i] === '>')) {
-        const r = BASH_REDIRS.find((x) => s.startsWith(x, this.i));
-        if (r) { tokens.push(this.redirection(r, s.slice(word.start, word.end), word.start)); continue; }
-      }
-      const text = wordText(word);
-      if (atCommand && text === 'case') caseDepth++;
-      else if (atCommand && text === 'esac') caseDepth--;
-      tokens.push(word);
-    }
-    if (untilParen) this.errors.push({ kind: 'unterminated', what: '$(', start: this.i });
-    return { tokens, closed: !untilParen };
-  }
-
-  redirection(op, fd, start = this.i) {
-    this.i += op.length;
-    const token = { type: 'redir', value: op, fd, start, end: this.i };
-    if (op === '<<' || op === '<<-') {
-      while (this.s[this.i] === ' ' || this.s[this.i] === '\t') this.i++;
-      if (this.i < this.n && !BASH_META.has(this.s[this.i])) {
-        const word = this.word();
-        token.target = word;
-        token.end = word.end;
-        this.pending.push({ delimiter: wordValue(word, this.s), quoted: word.parts.some((p) => p.kind === 'single' || p.kind === 'ansi' || p.kind === 'double') || /\\/.test(this.s.slice(word.start, word.end)), strip: op === '<<-', redirStart: start });
-      }
-    }
-    return token;
-  }
-
-  // Bodies of here-documents opened on the line that just ended, in order.
-  readHeredocBodies() {
-    const s = this.s;
-    while (this.pending.length) {
-      const h = this.pending.shift();
-      const start = this.i;
-      let terminated = false;
-      let end = this.n;
-      let next = this.n;
-      let pos = this.i;
-      while (pos < this.n) {
-        const nl = s.indexOf('\n', pos);
-        const lineEnd = nl < 0 || nl > this.n ? this.n : nl;
-        const line = s.slice(pos, lineEnd);
-        const check = h.strip ? line.replace(/^\t+/, '') : line;
-        if (check === h.delimiter || check === `${h.delimiter}\r`) {
-          terminated = true;
-          end = pos;
-          next = lineEnd < this.n ? lineEnd + 1 : this.n;
-          break;
-        }
-        // Inside $(...) bash also ends the body at "EOF)" (with a warning, but the command works): the ')' closes the $(.
-        if (this.depth > 0 && h.delimiter && check.startsWith(h.delimiter) && /^[ \t]*\)/.test(check.slice(h.delimiter.length))) {
-          terminated = true;
-          end = pos;
-          next = s.indexOf(')', pos + (line.length - check.length) + h.delimiter.length);
-          break;
-        }
-        pos = lineEnd < this.n ? lineEnd + 1 : this.n;
-      }
-      const doc = { ...h, start, end, body: s.slice(start, end), terminated, nested: this.depth > 0 };
-      if (!h.quoted) doc.parts = this.bodyParts(start, end);
-      this.heredocs.push(doc);
-      this.i = next;
-    }
-  }
-
-  // Expansions of an unquoted here-document body (start..end of src), like "..." without the closing quote.
-  bodyParts(start, end) {
-    const save = { n: this.n, i: this.i, pending: this.pending };
-    this.n = end;
-    this.i = start;
-    this.pending = [];
-    try {
-      return this.expansions(null);
-    } finally {
-      this.n = save.n;
-      this.i = save.i;
-      this.pending = save.pending;
-    }
-  }
-
-  // Parts of "..." (closing = '"') or of a here-document body (closing = null) from this.i: \ escapes $ ` " \ and newline,
-  // $... and `...` expand. Stops after the closing quote (returns closed: true) or at the end of the text.
-  expansions(closing) {
-    const s = this.s;
-    const parts = [];
-    let lit = null;
-    const flush = (end = this.i) => { if (lit) { lit.end = end; lit.text = s.slice(lit.start, end); parts.push(lit); lit = null; } };
-    while (this.i < this.n) {
-      const c = s[this.i];
-      if (closing && c === closing) {
-        flush();
-        this.i++;
-        parts.closed = true;
-        return parts;
-      }
-      if (c === '\\') { if (!lit) lit = { kind: 'lit', start: this.i }; this.i = Math.min(this.n, this.i + 2); continue; }
-      if (c === '`') { flush(); parts.push(this.backtick()); continue; }
-      if (c === '$') {
-        const at = this.i;
-        const p = this.dollar();
-        if (p) { flush(at); parts.push(p); continue; }
-      }
-      if (!lit) lit = { kind: 'lit', start: this.i };
-      this.i++;
-    }
-    flush();
-    parts.closed = false;
-    return parts;
-  }
-
-  // One word (possibly empty when called on a metacharacter that starts a process substitution).
-  word() {
-    const s = this.s;
-    const start = this.i;
-    const parts = [];
-    let lit = null;
-    const flush = (end = this.i) => { if (lit) { lit.end = end; lit.text = s.slice(lit.start, end); parts.push(lit); lit = null; } };
-    const addLit = (len) => { if (!lit) lit = { kind: 'lit', start: this.i }; this.i += len; };
-    while (this.i < this.n) {
-      const c = s[this.i];
-      if ((c === '<' || c === '>') && s[this.i + 1] === '(' && this.i === start) {
-        flush();
-        const p = { kind: 'procsub', op: c + '(', start: this.i };
-        this.i += 2;
-        const inner = this.nested();
-        p.tokens = inner.tokens;
-        p.closed = inner.closed && s[this.i] === ')';
-        if (p.closed) this.i++;
-        p.end = this.i;
-        parts.push(p);
-        continue;
-      }
-      if (c === '(' && (lit || parts.length)) {
-        const before = s[this.i - 1];
-        if ('?*+@!'.includes(before) || before === '=') {
-          flush();
-          parts.push(this.balancedGroup());
-          continue;
-        }
-      }
-      if (BASH_META.has(c)) break;
-      if (c === '\\') {
-        if (s[this.i + 1] === '\n') { flush(); this.i += 2; continue; }
-        addLit(Math.min(2, this.n - this.i));
-        continue;
-      }
-      if (c === "'") { flush(); parts.push(this.single()); continue; }
-      if (c === '"') { flush(); parts.push(this.double(false)); continue; }
-      if (c === '`') { flush(); parts.push(this.backtick()); continue; }
-      if (c === '$') {
-        const d = s[this.i + 1];
-        if (d === "'") { flush(); parts.push(this.ansi()); continue; }
-        if (d === '"') { flush(); this.i++; parts.push(this.double(true)); continue; }
-        const at = this.i;
-        const p = this.dollar();
-        if (p) { flush(at); parts.push(p); continue; }
-      }
-      addLit(1);
-    }
-    flush();
-    return { type: 'word', start, end: this.i, parts };
-  }
-
-  single() {
-    const start = this.i;
-    const close = this.s.indexOf("'", this.i + 1);
-    if (close < 0 || close >= this.n) {
-      this.errors.push({ kind: 'unterminated', what: "'", start });
-      this.i = this.n;
-      return { kind: 'single', text: this.s.slice(start + 1, this.n), start, end: this.n, closed: false };
-    }
-    this.i = close + 1;
-    return { kind: 'single', text: this.s.slice(start + 1, close), start, end: this.i, closed: true };
-  }
-
-  ansi() {
-    const s = this.s;
-    const start = this.i;
-    let j = this.i + 2;
-    while (j < this.n && s[j] !== "'") j += s[j] === '\\' ? 2 : 1;
-    if (j >= this.n) {
-      this.errors.push({ kind: 'unterminated', what: "$'", start });
-      this.i = this.n;
-      return { kind: 'ansi', text: s.slice(start + 2, this.n), start, end: this.n, closed: false };
-    }
-    this.i = j + 1;
-    return { kind: 'ansi', text: s.slice(start + 2, j), start, end: this.i, closed: true };
-  }
-
-  backtick() {
-    const s = this.s;
-    const start = this.i;
-    let j = this.i + 1;
-    while (j < this.n && s[j] !== '`') j += s[j] === '\\' ? 2 : 1;
-    const closed = j < this.n;
-    if (!closed) this.errors.push({ kind: 'unterminated', what: '`', start });
-    const text = s.slice(start + 1, Math.min(j, this.n));
-    this.i = closed ? j + 1 : this.n;
-    return { kind: 'backtick', text, tokens: this.subTokens(text.replace(/\\([`\\$])/g, '$1')), start, end: this.i, closed };
-  }
-
-  // Tokens of a separate text (the inside of `...`), with the same nesting limit.
-  subTokens(text) {
-    if (this.level >= MAX_NESTING) {
-      this.errors.push({ kind: 'too-deep', start: this.i });
-      return [];
-    }
-    const sub = new BashLexer(text, this.level + 1);
-    const { tokens } = sub.list(false);
-    for (const e of sub.errors) if (e.kind === 'too-deep') this.errors.push({ kind: 'too-deep', start: this.i });
-    return tokens;
-  }
-
-  // "..." (this.i at the quote).
-  double(locale) {
-    const start = locale ? this.i - 1 : this.i;
-    if (!this.enter()) return { kind: 'double', parts: [], start, end: this.n, closed: false, locale };
-    try {
-      this.i++;
-      const parts = this.expansions('"');
-      const closed = parts.closed;
-      delete parts.closed;
-      if (!closed) this.errors.push({ kind: 'unterminated', what: '"', start });
-      return { kind: 'double', parts, start, end: this.i, closed, locale };
-    } finally {
-      this.leave();
-    }
-  }
-
-  // $(...), $((...)), $[...], ${...}, $name, $1, $@ ... at this.i (a '$'); null for a lone '$'.
-  dollar() {
-    const s = this.s;
-    const start = this.i;
-    const d = s[this.i + 1];
-    if (d === '(') {
-      if (s[this.i + 2] === '(') {
-        const end = this.arithmeticEnd(this.i + 3);
-        if (end > 0) {
-          this.i = end;
-          return { kind: 'arith', text: s.slice(start + 3, end - 2), start, end, closed: true };
-        }
-      }
-      this.i += 2;
-      const inner = this.nested();
-      const closed = inner.closed && s[this.i] === ')';
-      if (closed) this.i++;
-      return { kind: 'cmdsub', tokens: inner.tokens, start, end: this.i, closed };
-    }
-    if (d === '[') {
-      let depth = 0;
-      let j = this.i + 2;
-      for (; j < this.n; j++) {
-        if (s[j] === '[') depth++;
-        else if (s[j] === ']') { if (depth === 0) break; depth--; }
-      }
-      const closed = j < this.n;
-      if (!closed) this.errors.push({ kind: 'unterminated', what: '$[', start });
-      this.i = closed ? j + 1 : this.n;
-      return { kind: 'arith', text: s.slice(start + 2, Math.min(j, this.n)), start, end: this.i, closed };
-    }
-    if (d === '{') return this.brace();
-    if (d !== undefined && /[A-Za-z_]/.test(d)) {
-      let j = this.i + 2;
-      while (j < this.n && /[A-Za-z0-9_]/.test(s[j])) j++;
-      this.i = j;
-      return { kind: 'param', text: s.slice(start, j), start, end: j };
-    }
-    if (d !== undefined && /[0-9@*#?$!-]/.test(d)) {
-      this.i += 2;
-      return { kind: 'param', text: s.slice(start, this.i), start, end: this.i };
-    }
-    return null;
-  }
-
-  // End index (after '))') of an arithmetic expression whose text starts at from, or -1 when the (( are two subshells. The scan
-  // stops after ARITH_SCAN_MAX characters (no real expression is that long), so a run of thousands of '(' stays linear.
-  arithmeticEnd(from) {
-    let depth = 0;
-    const stop = Math.min(this.n, from + ARITH_SCAN_MAX, from + this.arithBudget);
-    this.arithBudget -= Math.max(0, stop - from);
-    for (let j = from; j < stop; j++) {
-      const c = this.s[j];
-      if (c === '(') depth++;
-      else if (c === ')') {
-        if (depth === 0) return this.s[j + 1] === ')' ? j + 2 : -1;
-        depth--;
-      }
-    }
-    return -1;
-  }
-
-  // ${...} with nested quotes and expansions; this.i at '$'.
-  brace() {
-    const s = this.s;
-    const start = this.i;
-    if (!this.enter()) return { kind: 'param', text: s.slice(start, this.n), start, end: this.n, parts: [], closed: false };
-    try {
-      this.i += 2;
-      const parts = [];
-      let lit = null;
-      const flush = (end = this.i) => { if (lit) { lit.end = end; lit.text = s.slice(lit.start, end); parts.push(lit); lit = null; } };
-      while (this.i < this.n) {
-        const c = s[this.i];
-        if (c === '}') {
-          flush();
-          this.i++;
-          return { kind: 'param', text: s.slice(start, this.i), start, end: this.i, parts, closed: true };
-        }
-        if (c === '\\') { if (!lit) lit = { kind: 'lit', start: this.i }; this.i = Math.min(this.n, this.i + 2); continue; }
-        if (c === "'") { flush(); parts.push(this.single()); continue; }
-        if (c === '"') { flush(); parts.push(this.double(false)); continue; }
-        if (c === '`') { flush(); parts.push(this.backtick()); continue; }
-        if (c === '$') {
-          if (s[this.i + 1] === "'") { flush(); parts.push(this.ansi()); continue; }
-          const at = this.i;
-          const p = this.dollar();
-          if (p) { flush(at); parts.push(p); continue; }
-        }
-        if (!lit) lit = { kind: 'lit', start: this.i };
-        this.i++;
-      }
-      flush();
-      this.errors.push({ kind: 'unterminated', what: '${', start });
-      return { kind: 'param', text: s.slice(start, this.n), start, end: this.n, parts, closed: false };
-    } finally {
-      this.leave();
-    }
-  }
-
-  // (...) glued to a word: extglob pattern or array assignment; quotes inside are skipped as units.
-  balancedGroup() {
-    const s = this.s;
-    const start = this.i;
-    let depth = 0;
-    let j = this.i;
-    while (j < this.n) {
-      const c = s[j];
-      if (c === '\\') { j += 2; continue; }
-      if (c === "'") { const k = s.indexOf("'", j + 1); j = k < 0 || k >= this.n ? this.n : k + 1; continue; }
-      if (c === '"') { const save = this.i; this.i = j; this.double(false); j = this.i; this.i = save; continue; }
-      if (c === '(') depth++;
-      else if (c === ')') { depth--; if (depth === 0) { j++; break; } }
-      j++;
-    }
-    const closed = depth === 0;
-    this.i = Math.min(j, this.n);
-    if (!closed) this.errors.push({ kind: 'unterminated', what: '(', start });
-    return { kind: 'group', text: s.slice(start, this.i), start, end: this.i, closed };
-  }
-}
-
-// Unquoted literal text of a word, with \u0000 in place of every quoted or expanded part (for reserved words like case, for).
-export function wordText(word) {
-  return word.parts.map((p) => (p.kind === 'lit' ? p.text : '\u0000')).join('');
-}
-
-// Text of a word after quote removal. Expansions give '' unless src (the text the word was cut from) is passed, which keeps them
-// as written: a here-document delimiter is taken literally ($EOF is the delimiter "$EOF"). Command names need no src.
-export function wordValue(word, src) {
-  const written = (q) => (src === undefined ? '' : src.slice(q.start, q.end));
-  return word.parts.map((p) => {
-    if (p.kind === 'lit') return p.text.replace(/\\(.)/gs, '$1');
-    if (p.kind === 'single' || p.kind === 'ansi') return p.text;
-    if (p.kind === 'double') return p.parts.map((q) => (q.kind === 'lit' ? q.text.replace(/\\([$`"\\\n])/g, '$1') : written(q))).join('');
-    return written(p);
-  }).join('');
-}
-
-export function tokenizeBash(src) {
-  const lexer = new BashLexer(src);
-  const { tokens } = lexer.list(false);
-  if (lexer.pending.length) {
-    // Here-documents opened on the last line with no newline after it: no body, never terminated.
-    for (const h of lexer.pending) lexer.heredocs.push({ ...h, start: lexer.n, end: lexer.n, body: '', terminated: false, nested: false });
-    lexer.pending = [];
-  }
-  return { tokens, heredocs: lexer.heredocs, errors: lexer.errors };
-}
-
-// Calls fn(part, ancestors) for every part of every word in the token list, depth first. ancestors: parts that contain it.
-export function walkBashParts(tokens, fn, ancestors = []) {
-  for (const t of tokens) {
-    if (t.type === 'word') walkParts(t.parts, fn, ancestors);
-    else if (t.type === 'redir' && t.target) walkParts(t.target.parts, fn, ancestors);
-  }
-}
-
-export function walkParts(parts, fn, ancestors = []) {
-  for (const p of parts) {
-    fn(p, ancestors);
-    const inner = [...ancestors, p];
-    if (p.parts) walkParts(p.parts, fn, inner);
-    if (p.tokens) walkBashParts(p.tokens, fn, inner);
-  }
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------
@@ -658,9 +147,14 @@ export function ansiProducesCarriageReturn(text) {
 export function findCrParserBug(command, tokenized = tokenizeBash(command)) {
   const text = String(command ?? '');
   let found = null;
+  // The measurement above covers the substitutions of double quotes and their parameters. The words of an array assignment or
+  // extglob group, and the expansions of an arithmetic expression, are not read here: neither form has been measured on Git Bash.
   const hasCr = (unit) => {
     let cr = false;
-    const visit = (q) => { if (q.kind === 'ansi' && ansiProducesCarriageReturn(q.text)) cr = true; };
+    const visit = (q, ancestors) => {
+      if (ancestors.some((a) => a.kind === 'group' || a.kind === 'arith')) return;
+      if (q.kind === 'ansi' && ansiProducesCarriageReturn(q.text)) cr = true;
+    };
     if (unit.kind === 'cmdsub') walkBashParts(unit.tokens, visit);
     else walkParts(unit.parts || [], visit);
     return cr;
@@ -697,89 +191,6 @@ export function findCrParserBug(command, tokenized = tokenizeBash(command)) {
     else if (t.type === 'redir' && t.target) scan(t.target.parts);
   }
   return found;
-}
-
-// ---------------------------------------------------------------------------------------------------------------------------
-// PowerShell tokenizer (enough to tell code from strings and comments).
-// tokenizePowerShell(src) -> [{ kind: 'code' | 'single' | 'double' | 'here-single' | 'here-double' | 'comment', text, start, end,
-//   closed }]. In "..." and @"..."@ a $(...) subexpression may hold its own quotes; it stays inside the double segment.
-// ---------------------------------------------------------------------------------------------------------------------------
-
-export function tokenizePowerShell(src) {
-  const s = String(src ?? '');
-  const n = s.length;
-  const segs = [];
-  let i = 0;
-  let codeStart = 0;
-  const flushCode = (end) => { if (end > codeStart) segs.push({ kind: 'code', text: s.slice(codeStart, end), start: codeStart, end, closed: true }); };
-  const push = (kind, start, end, closed) => { segs.push({ kind, text: s.slice(start, end), start, end, closed }); i = end; codeStart = end; };
-  // End index of a "..." whose opening quote is at j (handles `x escapes, "" and nested $(...)), -1 when unclosed.
-  const doubleEnd = (j, level = 0) => {
-    let k = j + 1;
-    while (k < n) {
-      const c = s[k];
-      if (c === '`') { k += 2; continue; }
-      if (c === '"') { if (s[k + 1] === '"') { k += 2; continue; } return k + 1; }
-      if (c === '$' && s[k + 1] === '(') { k = subexprEnd(k + 2, level + 1); continue; }
-      k++;
-    }
-    return -1;
-  };
-  // End index (after ')') of code starting at j inside $( ... ).
-  const subexprEnd = (j, level) => {
-    if (level > MAX_NESTING) return n;
-    let depth = 0;
-    let k = j;
-    while (k < n) {
-      const c = s[k];
-      if (c === '`') { k += 2; continue; }
-      if (c === "'") { const e = s.indexOf("'", k + 1); k = e < 0 ? n : e + 1; continue; }
-      if (c === '"') { const e = doubleEnd(k, level); k = e < 0 ? n : e; continue; }
-      if (c === '(') depth++;
-      else if (c === ')') { if (depth === 0) return k + 1; depth--; }
-      k++;
-    }
-    return n;
-  };
-  while (i < n) {
-    const c = s[i];
-    if (c === '`') { i += 2; continue; }
-    if (c === '@' && (s[i + 1] === "'" || s[i + 1] === '"') && /^[ \t]*\r?\n/.test(s.slice(i + 2, i + 64))) {
-      flushCode(i);
-      const quote = s[i + 1];
-      const close = s.indexOf(`\n${quote}@`, i + 2);
-      push(quote === "'" ? 'here-single' : 'here-double', i, close >= 0 ? close + 3 : n, close >= 0);
-      continue;
-    }
-    if (c === "'") {
-      flushCode(i);
-      let k = i + 1;
-      while (k < n) { if (s[k] === "'") { if (s[k + 1] === "'") { k += 2; continue; } break; } k++; }
-      push('single', i, k < n ? k + 1 : n, k < n);
-      continue;
-    }
-    if (c === '"') {
-      flushCode(i);
-      const e = doubleEnd(i);
-      push('double', i, e < 0 ? n : e, e >= 0);
-      continue;
-    }
-    if (c === '<' && s[i + 1] === '#') {
-      flushCode(i);
-      const e = s.indexOf('#>', i + 2);
-      push('comment', i, e < 0 ? n : e + 2, e >= 0);
-      continue;
-    }
-    if (c === '#' && (i === 0 || /[\s;|&(]/.test(s[i - 1]))) {
-      flushCode(i);
-      const e = s.indexOf('\n', i);
-      push('comment', i, e < 0 ? n : e, true);
-      continue;
-    }
-    i++;
-  }
-  flushCode(n);
-  return segs;
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------
@@ -862,7 +273,7 @@ const delimiterLooksReal = (h) => h.quoted || /^[A-Za-z_][A-Za-z0-9_]*$/.test(h.
 // All checks for one Bash command. Returns { decision: 'allow' | 'deny', reason, context, checks, length, syntax }.
 // timeoutMs: limit of bash -n; the hook passes syntaxTimeoutMs(env) (OMC_SHELL_SYNTAX_TIMEOUT_MS, default 1 s).
 // devNullProbe: replaces the lstat probe of /dev/null that the repair recipe of the /dev guard consults.
-export function checkBashCommand(command, { platform = process.platform, env = process.env, syntax = true, bashPath, timeoutMs = SYNTAX_TIMEOUT_MS, devNullProbe } = {}) {
+export function checkBashCommand(command, { platform = process.platform, env = process.env, syntax = true, bashPath, timeoutMs = SYNTAX_TIMEOUT_MS, devNullProbe, cwd } = {}) {
   const text = String(command ?? '');
   const win = platform === 'win32';
   const checks = [];
@@ -887,7 +298,7 @@ export function checkBashCommand(command, { platform = process.platform, env = p
 
   if (!denials.length) {
     const tokenized = tokenizeBash(halved);
-    const dev = checkBashDevPath(text, tokenized, { platform, devNullProbe });
+    const dev = checkBashDevPath(text, tokenized, { platform, devNullProbe, cwd });
     checks.push(...dev.checks);
     if (dev.denial) denials.push(dev.denial);
     if (win && !denials.length) { // one denial at a time, as without the /dev guard
@@ -1026,7 +437,9 @@ export function maskSecrets(text) {
     // Token prefixes:
     [/\b(sk-(?:ant-|proj-)?)[A-Za-z0-9_-]{12,}/g],
     [/\b(gh[pousr]_|github_pat_|glpat-|xox[abprs]-)[A-Za-z0-9_-]{10,}/g],
-    [/\bAKIA[0-9A-Z]{16}\b/g, 4],
+    // `gsk_` also starts the functions of GTK's GSK library and `xai-` ordinary package names: a key has 20 letters and digits.
+    [/\b(gsk_|xai-)[A-Za-z0-9]{20}[A-Za-z0-9_-]*/g],
+    [/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, 4], // ASIA: temporary AWS keys
     // A JWT, or else the rest of the run kept unchanged; the run class has no dot, so a match with a dot is the JWT.
     [/\beyJ(?:[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}|[A-Za-z0-9_-]*)/g, (m) => m[0].includes('.') ? 3 : Infinity],
     // A whole word containing a keyword: the lookahead finds the keyword once, then the word is read to its end.
@@ -1336,7 +749,7 @@ export function runShellChecks(toolName, data, { platform = process.platform, en
   const input = data?.tool_input || data?.toolInput || {};
   const command = typeof input.command === 'string' ? input.command : '';
   if (!command) return { decision: 'allow', reason: '', context: '', checks: [] };
-  const verdict = toolName === 'Bash' ? checkBashCommand(command, { platform, env, timeoutMs: syntaxTimeoutMs(env) }) : checkPowerShellCommand(command, { platform });
+  const verdict = toolName === 'Bash' ? checkBashCommand(command, { platform, env, timeoutMs: syntaxTimeoutMs(env), cwd: data?.cwd }) : checkPowerShellCommand(command, { platform });
   const durationMs = Math.round(Number(process.hrtime.bigint() - started) / 1e5) / 10;
   const row = {
     ts: new Date().toISOString(),

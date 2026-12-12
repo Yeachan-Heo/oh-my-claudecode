@@ -3,7 +3,8 @@
  * Jev compaction: a Claude Code hooks module ("mod") for the judgment point `compaction`.
  *
  * Opt-in by name only. `all` and `all:active` never enable this point: it runs only when OMC_JEV
- * names it (`compaction` for shadow, `compaction:active` for active) and TYPESAFE_API_KEY is set.
+ * names it (`compaction` for shadow, `compaction:active` for active) and a key is set (TYPESAFE_API_KEY)
+ * or OMC_JEV_ENDPOINT is a literal loopback address, which needs no key.
  * Without that every handler passes the event on unchanged and the module reads nothing but its
  * configuration: no request, no file, no output (mirror of NAMED_ONLY_POINTS in
  * scripts/jev-resolve.mjs and src/hooks/jev/config.ts).
@@ -56,9 +57,9 @@
  * What goes to the endpoint: the /compact instructions and the last USER_MESSAGES user messages
  * (together USER_CHARS characters), and for each scored result its tool, its input (STATE_INPUT_CHARS)
  * and the result's first STATE_HEAD_CHARS and last STATE_TAIL_CHARS characters, all after secret
- * masking, with every string bounded by OMC_JEV_EXCERPT_CHARS_COMPACTION (default
- * DEFAULT_EXCERPT_CHARS). Results of calls on secret paths (and on OMC_JEV_COMPACT_PRIVATE_PATHS)
- * and results without text are never sent; neither is the result of an agent, message or task call
+ * masking, with every string bounded by OMC_JEV_EXCERPT_CHARS_COMPACTION (default: the point default of the
+ * registry, POINT_DEFAULT_EXCERPT_CHARS.compaction). Results of calls on secret paths (and on OMC_JEV_COMPACT_PRIVATE_PATHS, which a call also reaches through
+ * the directory it runs in or a relative path: see privateByDirectory; with one configured the result of every shell call is held, see heldShell) and results without text are never sent; neither is the result of an agent, message or task call
  * whose prose names such a path (it is kept as if unanswered), nor what TaskOutput or BashOutput returns
  * (the output of a call started in the background; it is kept the same way), nor a Read or `tail` of the
  * output file of such a call on a secret or private path. A line naming such a path in a result, an
@@ -80,6 +81,7 @@
  *   flagged isMeta, or one that opens with a prefix of HOOK_ROW_PREFIXES or OMC_JEV_COMPACT_HOOK_ROW_PREFIXES), lies before the last
  *   KEEP_LAST messages and the open tool loop, and holds no image or file block (the API form of the conversation has to be available to tell);
  * - it names no secret or private path and masking leaves it unchanged (it goes neither to Jev nor to a file otherwise);
+ * - it quotes no result a private path withholds (the comparison a block of text undergoes: it is counted in `secret` and goes neither to Jev nor to a file);
  * - it carries none of the user's own style as OMC_JEV_COMPACT_OWNER_MARKERS describes it (comma separated texts looked for as they
  *   stand, in any case; empty by default, so no tag is held back by it);
  * - Jev, who gets the whole tag (one request per tag, at most PASTE_MAX_ASKS of the largest, so every removed character was
@@ -106,7 +108,94 @@
  * and read back like those of the pastes (same directory, same retention), when the module's own result is certain, or before the plan with
  * OMC_JEV_COMPACT_TARGET_PERCENT; `shadow` counts only; the record gets `replies`.
  *
- * Secrets in the paste, reply and agent stages: a tag, run or agent message that names a secret or private path, or that masking changes, stays
+ * Verdicts of Jev on blocks of text (OMC_JEV_COMPACT_BLOCKS=off|shadow|active; off when unset or anything else; the one switch also steers the second round, active only, and the series of traces, counted only in shadow, below). In a conversation with the API form, a state
+ * directory and a session id, Jev rates each block (a paragraph, a closed fenced code block or a closed pasted tag of the user's own words or of an assistant
+ * row; a whole message block of an agent row) of the rows before the tail on four levels: 3 and 2 leave the block word for word, 1 and 0 move it to a file of
+ * the pastes directory and leave a trace, `[block moved at compaction: <n> chars in b/<file>...]` (level 1 adds the first BLOCK_HEAD_CHARS
+ * characters, a direct reply its first and last ones); the directory the letter stands for is named once, in the header `[compaction trace files: b/ = <dir>]` that opens the result. A fractional answer rounds to the nearest level; a block with no verdict (the answer holds no number from 0 to 3, or its request failed or ran out of time) stays word for word, whatever its length, age or author: those are signals in
+ * the question, not rules. The verdicts are files in the pastes directory, so a block is asked about once; the pass at the end of a turn (in the background)
+ * and the one before the module's own request to compact fill them earlier. `shadow` asks, counts and writes the verdict files but changes nothing; `active`
+ * acts only while the point itself is active. OMC_JEV_COMPACT_VERDICTS=off asks no question, OMC_JEV_COMPACT_BLOCK_QUESTIONS=shared states the wording of the
+ * question once per request, OMC_JEV_COMPACT_WINDOW_CHARS sets the window of Jev in bytes (8000 or more), OMC_JEV_COMPACT_FULL_INPUT=active bounds the user's
+ * words in a request by that window alone, OMC_JEV_COMPACT_BLOCK_RETRY_MS (10 min) and OMC_JEV_COMPACT_BLOCK_RETRY_MAX_MS (6 h) bound the wait before a block whose request really went out and got no verdict is asked about again (the first interval is the base, then four times the last one, at most the cap; a request held back, skipped or cancelled is no attempt), and OMC_JEV_COMPACT_JEV_STAGES=active lets the verdicts decide what the stages of pasted text, long replies and agent messages to files decide by
+ * fixed lengths while the verdicts run (the agent trim stays). The record gets `blocks` (counts and levels) and, with the switch set while the blocks switch is not off, `jev_stages`; the
+ * background and preflight passes write a `verdicts_fill` record. See the section "verdicts of Jev on blocks of text" below for the rules.
+ *
+ * Second round (with the verdicts applied and the token cascade): when the prediction is still above the target after the second pass of the cascade, the results Jev rated and the
+ * blocks Jev kept (level 2-3) stand in one queue in the order of Jev's ratings and come down from the lowest until the target is reached (a result to a trace and then removed, a block to
+ * level 1); a tie at the edge of the choice is put to Jev once, and the passes of the cascade after the second one run as the reserve. OMC_JEV_COMPACT_OWNER_LAST=active puts the owner's
+ * blocks last in that queue. The checks of the blocks for a secret have their own budget, BLOCK_SCAN_BUDGET_CHARS. The record gets `f2`; see "second round" below.
+ *
+ * Series of traces (the same switch, OMC_JEV_COMPACT_BLOCKS). Two or more traces of the module on neighbouring lines of one row (a removed call, a moved reply, a moved agent
+ * message, a moved block; only white space between them, a pasted-text trace ends a series) are a series. In the second round every series of the rows before the open tool loop
+ * (the rows the blocks left, less the rows another stage changes) that passes the checks below is rated by Jev with the question of the round, its
+ * text masked, and stands in the queue with the results and the blocks; a series that comes down merges into one line, `[compacted] traces merged: <n> calls, <n> replies, <n> others; list in <path>`, and the traces
+ * go to a file in the pastes directory (with the header of the block files when a block trace is among them), masked, written and read back like the other files. The checks: a series
+ * that names a private path (OMC_JEV_COMPACT_PRIVATE_PATHS) stays whole, and the check for a secret of the other stages reads the names of its tools (a name a mask changes is
+ * counted as `masked_tool` in what Jev is told); then the mask of a series (scripts/lib/jev-series-mask.mjs; the file keeps the paths of the module's own files whose files can be
+ * read), and a series that keeps a line the mask cannot clear stays whole; then the same
+ * check reads both masked texts, and a hit, a text beyond what it reads or no time left keeps the series whole too (not sent, not written, not counted). What leaves has the shared
+ * mask of the other stages under the mask of a series. The series count in the floor like the blocks. In a direct reply the trace of a reply, of a block or of an agent's message is never merged. The record gets `series` (the merge) and
+ * `f2.series_question`; `shadow` counts the candidates (`f2.candidates.series`).
+ *
+ * Archive of calls and results (OMC_JEV_COMPACT_ARCHIVE=off|shadow|active; off when unset or anything else; needs a state directory). With `active`, while the point itself is active and the compaction has
+ * a session id, every call and result (or notification) that the cut traces, shortens or removes goes whole to <state dir>/compaction-archive/<session>/<tool_use_id>.txt (nothing in the conversation names the file
+ * of a result removed with its call): a head with the call
+ * and its input as masked JSON, then the result unchanged. The trace or the shortened result names the file (`; full call and result: <path>`) only after the file was written and read back
+ * equal, and each path counts in the lengths the floor and the cascade predict. Nothing is archived that may hold a secret (a secret or private path or a secret word in the input or in the
+ * result, a secret tool, a command that prints secrets, a result that masking would change), nor a result without text, an empty one, one over the host's write limit, or a text an earlier
+ * compaction cut (its trace keeps pointing at the first file, which is reused). The files are written ARCHIVE_PARALLEL at a time, none starts after ARCHIVE_BUDGET_MS from the start of the batch or
+ * after the compaction's own deadline, and after one host call that hit its cap none starts at all. Neighbouring traces of one identical call (same tool, same whole input) inside one API message,
+ * with nothing between them in the built conversation, merge into one line with a counter, `[compacted] Tool(input) x<n> - results of <chars> chars removed; full calls and results: <dir> (<files>)`;
+ * different calls of one target never merge. `shadow` (and `active` in a compaction that is not active) only counts what `active` would archive and merge: no file, no path, the conversation is
+ * built as with the switch off. The record gets `archive_mode`, the counts (`archive_written`, `archive_reused`, `archive_rewritten`, `archive_bytes`, `archive_skipped` by reason, `archive_errors`,
+ * `archive_timed_out`, `archive_ms`, `archive_marker`; `archive_planned` in shadow) and `merged_traces`, `merged_items`. A marker file in the session directory is touched by every compaction
+ * that archives; scripts/lib/jev-compaction-state.mjs removes session directories whose newest file is older than OMC_JEV_ARCHIVE_DAYS days.
+ *
+ * Owner tail (OMC_JEV_COMPACT_OWNER_TAIL=active, off by default; without it the three options below do nothing). The newest message of the user and the text of
+ * every assistant row after it stay word for word in any compaction: no stage moves a block, a pasted tag, a long reply, an agent message or a series out of them,
+ * and Jev is not asked about their blocks; calls and results after the message are compacted as usual. When the fixed prefix with the protected text is over the
+ * threshold less FLOOR_MARGIN of the window (token cascade; also when the floor or the final prediction with it is over that bound), the next boundary is tried
+ * (OMC_JEV_COMPACT_OWNER_TAIL_CROSS_SESSION=fallback, the default: the newest message of another session after the user's; `on` counts such messages like the
+ * user's, `off` ignores them), and past the last one nothing is protected (OMC_JEV_COMPACT_OWNER_TAIL_OVERFLOW unset), or with `keep` the last boundary stays while
+ * it is under the threshold and the gates that hand the compaction to the summary are off. Subagents have no owner tail unless
+ * OMC_JEV_COMPACT_OWNER_TAIL_AGENTS=active. A protected text that came out changed leaves the conversation as it was: a skip that opens with OWNER_TAIL_SKIP, no
+ * summary. An automatic compaction goes to the summary instead (reason owner_tail_changed): the host asked because the context is near its limit, and a violation
+ * that repeats would keep it from ever shrinking. The record gets `owner_tail` (from_idx, rows, tokens, violations, goal_yielded, overflow, boundary, protected_rows), `owner_tail_applied`,
+ * `owner_tail_tier` and `owner_tail_violations`; see "owner tail" below.
+ *
+ * The tail by the open tool loop (OMC_JEV_COMPACT_TAIL_BY_LOOP=active, off by default; without it "the last KEEP_LAST rows" below stand as written). The tail that
+ * the cut and the stages leave alone is then the open tool loop alone, whose rows keep their handles, and nothing at a turn boundary: the results, notifications,
+ * agent messages, pasted tags and blocks of the last KEEP_LAST rows are treated like older ones, with the same checks for secrets and private paths (a long reply
+ * stays before the last user messages and turns as before; the series of traces stop at the open loop with the switch or without it). A conversation of three
+ * messages or more is compacted. The first and the newest user message stay as they are in the paste stage.
+ *
+ * The requests to Jev and their usage: every record of a decision that sent requests carries `jev_usage`, one entry per request, with `model` (as the answer
+ * names it, or `[withheld]` when the name holds part of the key; otherwise through both secret masks and cut to JEV_MODEL_MAX_CHARS characters) always; `input_tokens`, `output_tokens` and `cost_usd` (always null; a missing
+ * value is null, never 0) and `cost_basis` (`reported` when an answer carries a cost, else `unknown`) only behind OMC_JEV_COMPACT_JEV_USAGE=1 or active. The
+ * scoring requests come first, parallel to `jev_ms` and without `purpose`; the others carry `purpose` (pastes, blocks, second_round). When the owner tail makes
+ * the compaction decide again, the entries of the decisions that were given up follow with `abandoned: true`. The pass before the
+ * module's own request puts both fields into its `verdicts_fill` record, and a pass in the background that asked something writes such a record of its own.
+ * When the decision ends with an exception, the module waits for the requests it has already sent (each ends by its own timeout, never beyond the
+ * decision deadline) before the record is written, and the record holds their entries: the scoring ones first, in batch order, the others in the
+ * order in which they ended. A request whose entry a drain added gets no second one, from a later drain or from the decision going on.
+ *
+ * Host attachments (OMC_JEV_COMPACT_HOST_ATTACHMENTS=1 or true, off by default; without it the user rows of text keep their handles and no record gains a field).
+ * The host keeps what is no row (instructions, lists of skills, agents and tools, hook contexts, the text of used skills) in the group of the row before it, and a
+ * row that keeps its handle comes back with its group. With the switch on each user row of text before the open tool loop is built from its text, with the messages
+ * delivered after it in their envelopes, and the host announces again what it finds missing. The newest message of the user (as the owner tail reads it, with or
+ * without that switch) keeps its handle, and so do the rows of text after it in its turn. A row also keeps its handle when the host flags it isMeta, in a turn
+ * with an image, a document or a /goal record, without text or with [Image #N], or in a turn the API form does not place; without the API form nothing is taken
+ * off. The host never announces again these kinds, so they are gone from the older rows after the compaction: instructions_reread, environment_update,
+ * date_change, invoked_skills, file, compact_file_reference, hook_context, task_status, edited_file, nested_memory, image_paths, host_reminder, and skill_text,
+ * meta and other. When the row of an advisor reminder cannot be rebuilt (the turn of the newest message too, if it holds one of these kinds), or the API form
+ * does not show the start of a long conversation, the compaction goes to the summary (advisor_image, advisor_command, advisor_no_row, advisor_in_tail,
+ * advisor_meta_row, advisor_newest_row, advisor_form_cut). The predictions take off the attachments that go less what the host announces again. The record gets
+ * `rebuilt_user`, `advisor_blocks`, `attachments_dropped`, `attachments_dropped_tokens`, `attachments_kinds`, `attachments_kinds_tokens`, `attachments_skills`
+ * (names of used skills: masked and cut; a name or skill directory that names a secret or private path is left out), `attachments_back`,
+ * `attachments_back_tokens`, `attachments_back_from_results_tokens` and `attachments_resent_tokens`; see "host attachments" below.
+ *
+ * Secrets in the paste, reply, agent and block stages: a tag, run or agent message that names a secret or private path, or that masking changes, stays
  * in the conversation unmoved, and no file is written for it. This is deliberate: a copy with the secrets masked is not archived in its place, so
  * a session with secrets in such text keeps that text whole in the conversation until masked archiving is added. The check is bounded (maskSecrets
  * is quadratic on one long word): a text beyond SCAN_MAX_CHARS, or beyond the SCAN_BUDGET_CHARS one stage checks in one compaction, counts as unchecked
@@ -166,24 +255,40 @@
  * A hooks module reaches files, the network and the environment only through `$`, may import only
  * plain files of its plugin, and its hooks must be functions declared at the top of the file (the host
  * checks this when it loads the module; `claude plugin validate` runs the same check). The masking is
- * shared (scripts/lib/jev-mask.mjs); the HTTP client, the OMC_JEV parse, boundExcerpts and the
- * question are mirrors, and src/__tests__/jev-compaction-module.test.mjs locks their parity.
+ * shared (scripts/lib/jev-mask.mjs), and so is the check of a key fragment (scripts/lib/jev-key-check.mjs); the questions, the excerpt default and the breaker and priority limits are read from the
+ * judgment-point registry (scripts/lib/jev-points.mjs). The HTTP client, the OMC_JEV parse and boundExcerpts are mirrors, and
+ * src/__tests__/jev-compaction-module.test.mjs locks their parity.
  */
 
 import { maskPrivateKeys, maskSecrets } from '../scripts/lib/jev-mask.mjs';
+import { RESIDUAL_SECRET, archiveMaskedLong, cleanForJevLong, maskResidualLines } from '../scripts/lib/jev-series-mask.mjs';
+import { BREAKER_MAX_SECONDS, BREAKER_SECONDS, JEV_POINTS, POINT_DEFAULT_EXCERPT_CHARS, PRIORITY_SHARE } from '../scripts/lib/jev-points.mjs';
+import { holdsPartOfKey, withheldText } from '../scripts/lib/jev-key-check.mjs';
+import { noulProbability, scoreOf as answerScore } from '../scripts/lib/jev-answers.mjs';
 
 const POINT = 'compaction';
 // The last messages stay whole: the work in flight.
 const KEEP_LAST = 6;
+// The first row of the tail the stages leave alone, at most keepFrom (the first row that keeps its handle). With OMC_JEV_COMPACT_TAIL_BY_LOOP=active the tail is
+// the open tool loop alone, and nothing at a turn boundary; else it is also the last KEEP_LAST rows.
+const tailEnd = (cfg, keepFrom, length) => (cfg.tailByLoop ? keepFrom : Math.min(keepFrom, Math.max(1, length - KEEP_LAST)));
 // Cap on the host call for the API form of the conversation: a call that never settles must not hold
 // the compaction.
 const HOST_MS = 2000;
+// Cap on the host call for the session's directory, read only with a private path: it comes out of the time the compaction has for Jev.
+const CWD_MS = 200;
 // Up to BATCH * MAX_REQUESTS = 240 results are scored per compaction. A 40-question request took
 // 1.4-2.9 s against the production endpoint; the deadlines leave room for a slow answer and keep the
 // whole decision under TOTAL_MS, after which the built-in summary runs instead.
 const BATCH = 40;
 const MAX_REQUESTS = 6;
 const REQUEST_MS = 6000;
+// The window of Jev for the questions about blocks: the size in BYTES of the request body (UTF-8). The API refused a body of about 66 KB and took 56 KB, so 40000 stays
+// under it with room; a request refused as too large is asked again in half of it. OMC_JEV_COMPACT_WINDOW_CHARS (8000 or more) overrides it.
+const JEV_WINDOW_BYTES = 40000;
+const windowBytesOf = (cfg) => cfg?.windowChars ?? JEV_WINDOW_BYTES;
+// OMC_JEV_COMPACT_FULL_INPUT=active: the user's words in the header of a question about a block get a quarter of the window, bounded by it alone.
+const ownerLimitsOf = (cfg) => (cfg?.fullInput ? { chars: Math.floor(windowBytesOf(cfg) / 4), messages: Infinity } : undefined);
 const TOTAL_MS = 8000;
 // Default share of the characters kept (OMC_JEV_COMPACT_TARGET, 0.1-0.9).
 const DEFAULT_TARGET = 0.5;
@@ -258,9 +363,6 @@ const USER_CHARS = 4000;
 // than the part that is used, so a secret that starts inside the used part is still seen whole.
 const MASK_SLACK_CHARS = 20000;
 const USER_MESSAGES = 3;
-// Mirror of POINT_DEFAULT_EXCERPT_CHARS.compaction in src/hooks/jev/config.ts: the longest string the
-// state holds (USER_CHARS), so the default bounds nothing the limits above do not already bound.
-export const DEFAULT_EXCERPT_CHARS = 4000;
 const MIN_TURNS_BETWEEN = 5;
 const WINDOW_REFRESH_TURNS = 20;
 const CONFIG_TTL_MS = 30000;
@@ -311,17 +413,12 @@ const REPLY_KEEP_TURNS = 6;
 const PASTE_TRACE_PREFIX = '[pasted text moved at compaction: ';
 const REPLY_TRACE_PREFIX = '[reply moved at compaction: ';
 const AGENT_TRACE_PREFIX = '[agent message moved at compaction, not from the user: ';
-const PASTE_QUESTIONS = {
-  pasted: {
-    type: 'noul',
-    instructions:
-      'Is state.fragment.text entirely text that the user pasted from elsewhere (an answer of another AI, a document, a log, the output of a command), with no part of it written by the user themselves: no instruction to the assistant, decision, answer, opinion, comment, question, note, draft or message of their own?',
-    criteria: {
-      true: 'Everything in it is pasted material; nothing in it is the user\'s own writing.',
-      false: 'The user wrote at least a part of it (even one sentence or a comment between quotations), or it cannot be told.',
-    },
-  },
-};
+const BLOCK_TRACE_PREFIX = '[block moved at compaction: ';
+// The header of the files the traces of blocks name (once per compaction, the first row of the result): the traces carry the letter and the file name only.
+const TRACE_HEADER_PREFIX = '[compaction trace files: ';
+const BLOCK_LETTER = 'b';
+// The compaction questions of the judgment-point registry (scripts/lib/jev-points.mjs, hook variant): sent as they are.
+const COMPACTION_HOOK = JEV_POINTS.compaction.variants.hook;
 const DEFAULT_ENDPOINT = 'https://api.typesafe.ai/v1/systemone';
 const JEV_MODEL = 'jev-latest';
 // Pause after a failed request, by status only (a response body is read only for the retry time of a
@@ -336,12 +433,8 @@ const NO_RESPONSE_TO_PAUSE = 3;
 const NO_RESPONSE_WINDOW_MS = 60_000;
 const FAILURES_TO_OPEN = 3;
 
-// Shared breaker and request limit: mirrors of the constants in scripts/lib/jev-breaker.mjs
-// (src/__tests__/jev-compaction-module.test.mjs locks the parity, with that library on the same files).
-// Seconds a breaker stays open when the response gives no usable Retry-After; a Retry-After above the
-// maximum is capped.
-const BREAKER_SECONDS = { transient: 60, account: 600, noResponse: 60 };
-const BREAKER_MAX_SECONDS = 1800;
+// Shared breaker and request limit: BREAKER_SECONDS and BREAKER_MAX_SECONDS come from the registry; the constants below are the
+// breaker's own, mirrors of scripts/lib/jev-breaker.mjs (src/__tests__/jev-compaction-module.test.mjs locks the parity, with that library on the same files).
 // A recorded no-response time further ahead of the clock than this is a corrupt line or a clock set back.
 const NO_RESPONSE_SKEW_MS = 5000;
 const SAME_OUTAGE_GAP_MS = 15 * 60_000;
@@ -357,36 +450,22 @@ const LOCK_POLL_MS = 5;
 const LOCK_CONFIRM_MS = 20;
 const LOCK_REFUSALS_TO_GIVE_UP = 3;
 const CLOCK_SLACK_MS = 60_000;
-// `compaction` is a medium-priority point: it may use this share of the minute's limit.
-const MEDIUM_SHARE = 0.85;
 const RETRY_BODY_MAX_CHARS = 2000;
 const APPEND_TRIES = 3;
 // One step of file work on the shared state may take this long before the request goes on without it.
 const SHARED_OP_MS = 3000;
 
-// Mirror of the `compaction` score question in src/hooks/jev/points.ts (criteria low to high).
-export const QUESTION_INSTRUCTIONS =
-  "How much will the tool result described under this question's name in state.results still be needed for further work on the user's task (state.task)? " +
-  'Judge whether further work will use it, not whether it was needed before.';
-export const QUESTION_CRITERIA = [
-  'Not needed: the work it served is finished, or the result is easy to reproduce (a file listing, repository status, a write confirmation, a result repeated later).',
-  'Probably not needed: background from which further work needs at most a conclusion already written in the conversation.',
-  'May be useful: details that further work may come back to.',
-  'Needed: data that further work relies on and that is nowhere else in the conversation (file contents before an edit, numbers for later calculations, findings, an error to fix).',
-];
 // The score question of one result. With OMC_JEV_COMPACT_QUESTION_NAME=1 the question text names the result's key in state.results (the keys
 // are not sent to the model otherwise), in the shape of the Typesafe documentation: instructions as {question, compare, focus}, criteria as
-// {what}. Off by default: the plain question above.
+// {what}. Off by default: the plain question of the registry.
 export function scoreQuestion(name, named) {
-  if (!named) return { type: 'score', instructions: QUESTION_INSTRUCTIONS, criteria: QUESTION_CRITERIA };
+  if (!named) return { type: 'score', instructions: COMPACTION_HOOK.main.instructions, criteria: COMPACTION_HOOK.main.criteria };
+  const { question, compare, focus } = COMPACTION_HOOK.mainNamedTemplate.instructions;
+  const withName = (text) => text.replaceAll('<NAME>', () => name);
   return {
     type: 'score',
-    instructions: {
-      question: `How much will the tool result \`results.${name}\` still be needed for further work on the user's task (\`task\`)?`,
-      compare: [`\`results.${name}\``, '`task`'],
-      focus: 'Judge whether further work will use it, not whether it was needed before.',
-    },
-    criteria: QUESTION_CRITERIA.map((what) => ({ what })),
+    instructions: { question: withName(question), compare: compare.map(withName), focus },
+    criteria: COMPACTION_HOOK.mainNamedTemplate.criteria.map((item) => ({ what: item.what })),
   };
 }
 
@@ -433,6 +512,9 @@ const NOT_USER_PREFIXES = [
 // one of these is the user's text, as before. The stages themselves always count them; readConfig adds them to the list userTask reads.
 const STAGE_NOT_USER_PREFIXES = ['[agent message moved at compaction', '[compacted] '];
 const STAGE_NOT_USER = [...NOT_USER_PREFIXES, ...STAGE_NOT_USER_PREFIXES];
+// While the blocks act (readConfig: `blockTraces`) a row that opens with a moved block or the header of the trace files is no user's text either.
+const STAGE_NOT_USER_BLOCKS = [...STAGE_NOT_USER, '[block moved at compaction', '[compaction trace files: '];
+const notUserOf = (blockTraces) => (blockTraces ? STAGE_NOT_USER_BLOCKS : STAGE_NOT_USER);
 // Rows a hook or the host puts in as a user message are not the user's words for the paste and reply stages, which protect the user's newest messages and
 // the replies to them: a row the host flags isMeta, and a row that opens with one of these prefixes (the host's rows for a stop hook, a goal, a CI monitor
 // event, another session, an image, a re-invoked skill and a usage limit) or with one of OMC_JEV_COMPACT_HOOK_ROW_PREFIXES (empty by default).
@@ -557,10 +639,24 @@ const JOIN_DIR = /\.(?:ssh|aws)|(?:^|\/)\.config(?:\/|$)/i;
 const JOIN_ROOT = /[/~$%]|:$|^\.{0,2}$/;
 const JOIN_GH_DIR = /\.config\/gh\/?$/i;
 
-/** Mirror of parseJevEnv(POINT) in scripts/jev-resolve.mjs for a named-only point. */
-export function pointMode(raw, key) {
+/**
+ * Mirror of isLoopbackJevEndpoint in scripts/lib/jev-endpoint.mjs: a literal loopback address (127.0.0.1 or [::1]) over
+ * http or https. Such an endpoint needs no key and never gets one. `localhost` is a remote address.
+ */
+export function isLoopbackJevEndpoint(endpoint) {
+  let url;
+  try {
+    url = new URL(endpoint);
+  } catch {
+    return false;
+  }
+  return (url.protocol === 'http:' || url.protocol === 'https:') && (url.hostname === '127.0.0.1' || url.hostname === '[::1]');
+}
+
+/** Mirror of parseJevEnv(POINT) in scripts/jev-resolve.mjs for a named-only point: a key or a loopback endpoint enables it. */
+export function pointMode(raw, key, endpoint) {
   const value = String(raw ?? '').trim();
-  if (!key || value === 'off') return 'off';
+  if ((!key && !isLoopbackJevEndpoint(endpoint)) || value === 'off') return 'off';
   let listed = false;
   let active = false;
   let off = false;
@@ -591,7 +687,8 @@ export function boundExcerpts(value, max) {
   if (typeof value === 'string') return value.length > max ? value.slice(0, max) : value;
   if (Array.isArray(value)) return value.map((item) => boundExcerpts(item, max));
   if (value !== null && typeof value === 'object') {
-    const out = {};
+    // State keys are data: no prototype, so a key such as __proto__ stays an entry of its own.
+    const out = Object.create(null);
     for (const [k, v] of Object.entries(value)) out[k] = boundExcerpts(v, max);
     return out;
   }
@@ -616,7 +713,11 @@ export function retryAfterMs(value, now = Date.now()) {
 /** A failed request: {kind, pauseMs?, noResponse?}. Status codes only; bodies are never read. */
 export function classifyFailure(result, now = Date.now()) {
   if (result.timeout) return { kind: 'timeout', noResponse: true };
+  // A request that never left the queue of the concurrency limit was skipped before it went out: a skip like a timeout for the caller, but no miss of the server (no pause, no no-response count).
+  if (result.queued) return { kind: 'timeout' };
   if (result.error?.invalid) return { kind: 'invalid_response' };
+  // A redirect that the answer shows: a failed request with no status, so no pause and no count against the endpoint.
+  if (result.error?.redirect) return { kind: 'redirect' };
   const status = result.error && Number.isInteger(result.error.status) ? result.error.status : undefined;
   if (status === undefined) return { kind: 'no_response', noResponse: true };
   const header = retryAfterMs(result.error.retryAfter, now);
@@ -681,20 +782,37 @@ function positiveInt(raw, fallback) {
 // Session state. A Claude Code process loads the module once per session and calls register once.
 function freshState() {
   return {
+    // The directory the session started in (session.start), which the calls before a shell call are read from.
+    startCwd: undefined,
+    // Following the private paths (privateByDirectory), by loop (an agent id, undefined for the main loop): the calls the last compaction held, and whether a shell call stood in it.
+    dirCalls: new Map(), shellSeen: new Set(),
     sharedQueue: Promise.resolve(), compacting: 0, pausedUntil: 0, pauseReason: null, failedInRow: 0, noResponseAt: [], requests: 0,
+    // Requests of the module waiting for an answer right now, for OMC_JEV_COMPACT_MAX_PARALLEL: one slot per request, taken before the call and returned when the response promise settles or its caller's deadline passes, whichever comes first, with or without the limit (so a limit set later counts the open ones); a request over the limit waits for a slot within the deadline its caller passes (the request's own timeout capped by the deadline of the pass).
+    parallelOpen: 0, parallelWake: [],
     turnCount: 0, lastAttempt: -Infinity, hostCannot: false, compactWindow: undefined, windowTurn: -Infinity,
     cachedConfig: undefined, cachedAt: -Infinity, growthArmed: false, growthBase: undefined, skipBase: undefined, ownCompactInFlight: false,
     batchRefusedUntil: new Map(), pendingAfter: undefined, moduleRev: undefined, agentChecked: undefined,
+    blockVerdicts: new Map(), blockHeld: new Map(), blockBackground: { busy: false, at: -Infinity, run: undefined, stop: false },
+    blockAsk: new Map(), // per session and per block: the failed attempts of the question and when the block may be asked about again (the host process keeps the module for the whole session, so no file is needed)
   };
 }
 let session = freshState();
+// The gate of OMC_JEV_COMPACT_MAX_PARALLEL, for the tests of the limit: how many requests of the module hold a slot right now (sent, not settled and not past the deadline of their caller), and how many wait for one.
+export const parallelGateOf = () => ({ open: session.parallelOpen, waiting: session.parallelWake.length });
+// The count of compactions that failed in a row (three of them stop the module for the session), for the tests of the queue.
+export const failedInRowOf = () => session.failedInRow;
+// The reason the next compaction is held back (undefined when none), for the tests of the queue.
+export const blockedReasonOf = ($, cfg) => blockedReason($, cfg, Date.now(), undefined);
+// The admission of one request and its give-back (the only path that returns the process cap and the slot of the minute), for the tests of the request limit.
+// settled resolves once the file work queued so far (a give-back runs in that queue without a wait of its caller) is done.
+export const admissionForTests = { admit: admitRequest, giveBack: releaseAdmission, settled: () => session.sharedQueue };
 
-// The keys of readConfig's environment table that it read before the options of the token, agent, notification, paste and reply stages: the activation,
-// the breaker, the endpoint, the state directory, the request limits, the own threshold, the private paths and the home directory.
-const BASE_ENV_KEYS = new Set([
-  'OMC_JEV', 'TYPESAFE_API_KEY', 'OMC_JEV_ENDPOINT', 'OMC_JEV_LOG_DIR', 'OMC_JEV_MAX_REQUESTS', 'OMC_JEV_EXCERPT_CHARS_COMPACTION', 'OMC_JEV_COMPACT_AT_PERCENT',
-  'OMC_JEV_COMPACT_TARGET', 'OMC_JEV_COMPACT_TOAST', 'OMC_JEV_COMPACT_PRIVATE_PATHS', 'OMC_JEV_BREAKER', 'OMC_JEV_MAX_RPM', 'OMC_JEV_BREAKER_DIR', 'OS', 'USERPROFILE', 'HOME',
-]);
+// The variables that decide the mode of the point: readConfig fills them from the settings first, and the gap check below leaves them out.
+const MODE_ENV_KEYS = new Set(['OMC_JEV', 'TYPESAFE_API_KEY', 'OMC_JEV_ENDPOINT']);
+// A variable takes the settings value when the process leaves it unset, or sets a Jev variable (OMC_JEV*) to an empty string. The key is not such a
+// variable: TYPESAFE_API_KEY does not start with OMC_JEV, so a blank key stays blank whatever the endpoint is (the same rule as jevEnvironment in
+// src/hooks/jev/live-state.ts, which takes the settings value for every other blank Jev variable).
+const takesSettingsValue = (name, value) => value === undefined || (value === '' && name.startsWith('OMC_JEV'));
 
 // Configuration from the process environment, with the settings' env as a fallback for a host that did
 // not put it into its environment. $.env.get takes literal names only. Without a state directory
@@ -704,6 +822,7 @@ export async function readConfig($) {
     OMC_JEV: await $.env.get('OMC_JEV'),
     TYPESAFE_API_KEY: await $.env.get('TYPESAFE_API_KEY'),
     OMC_JEV_ENDPOINT: await $.env.get('OMC_JEV_ENDPOINT'),
+    OMC_JEV_MODEL: await $.env.get('OMC_JEV_MODEL'),
     OMC_JEV_LOG_DIR: await $.env.get('OMC_JEV_LOG_DIR'),
     OMC_JEV_MAX_REQUESTS: await $.env.get('OMC_JEV_MAX_REQUESTS'),
     OMC_JEV_EXCERPT_CHARS_COMPACTION: await $.env.get('OMC_JEV_EXCERPT_CHARS_COMPACTION'),
@@ -730,6 +849,24 @@ export async function readConfig($) {
     OMC_JEV_COMPACT_OWNER_MARKERS: await $.env.get('OMC_JEV_COMPACT_OWNER_MARKERS'),
     OMC_JEV_COMPACT_LONG_REPLIES: await $.env.get('OMC_JEV_COMPACT_LONG_REPLIES'),
     OMC_JEV_COMPACT_HOOK_ROW_PREFIXES: await $.env.get('OMC_JEV_COMPACT_HOOK_ROW_PREFIXES'),
+    OMC_JEV_COMPACT_BLOCKS: await $.env.get('OMC_JEV_COMPACT_BLOCKS'),
+    OMC_JEV_COMPACT_BLOCK_RETRY_MS: await $.env.get('OMC_JEV_COMPACT_BLOCK_RETRY_MS'),
+    OMC_JEV_COMPACT_BLOCK_RETRY_MAX_MS: await $.env.get('OMC_JEV_COMPACT_BLOCK_RETRY_MAX_MS'),
+    OMC_JEV_COMPACT_VERDICTS: await $.env.get('OMC_JEV_COMPACT_VERDICTS'),
+    OMC_JEV_COMPACT_BLOCK_QUESTIONS: await $.env.get('OMC_JEV_COMPACT_BLOCK_QUESTIONS'),
+    OMC_JEV_COMPACT_WINDOW_CHARS: await $.env.get('OMC_JEV_COMPACT_WINDOW_CHARS'),
+    OMC_JEV_COMPACT_MAX_PARALLEL: await $.env.get('OMC_JEV_COMPACT_MAX_PARALLEL'),
+    OMC_JEV_COMPACT_FULL_INPUT: await $.env.get('OMC_JEV_COMPACT_FULL_INPUT'),
+    OMC_JEV_COMPACT_OWNER_LAST: await $.env.get('OMC_JEV_COMPACT_OWNER_LAST'),
+    OMC_JEV_COMPACT_ARCHIVE: await $.env.get('OMC_JEV_COMPACT_ARCHIVE'),
+    OMC_JEV_COMPACT_JEV_USAGE: await $.env.get('OMC_JEV_COMPACT_JEV_USAGE'),
+    OMC_JEV_COMPACT_TAIL_BY_LOOP: await $.env.get('OMC_JEV_COMPACT_TAIL_BY_LOOP'),
+    OMC_JEV_COMPACT_HOST_ATTACHMENTS: await $.env.get('OMC_JEV_COMPACT_HOST_ATTACHMENTS'),
+    OMC_JEV_COMPACT_OWNER_TAIL: await $.env.get('OMC_JEV_COMPACT_OWNER_TAIL'),
+    OMC_JEV_COMPACT_OWNER_TAIL_CROSS_SESSION: await $.env.get('OMC_JEV_COMPACT_OWNER_TAIL_CROSS_SESSION'),
+    OMC_JEV_COMPACT_OWNER_TAIL_AGENTS: await $.env.get('OMC_JEV_COMPACT_OWNER_TAIL_AGENTS'),
+    OMC_JEV_COMPACT_OWNER_TAIL_OVERFLOW: await $.env.get('OMC_JEV_COMPACT_OWNER_TAIL_OVERFLOW'),
+    OMC_JEV_COMPACT_JEV_STAGES: await $.env.get('OMC_JEV_COMPACT_JEV_STAGES'),
     OMC_JEV_BREAKER: await $.env.get('OMC_JEV_BREAKER'),
     OMC_JEV_MAX_RPM: await $.env.get('OMC_JEV_MAX_RPM'),
     OMC_JEV_BREAKER_DIR: await $.env.get('OMC_JEV_BREAKER_DIR'),
@@ -737,31 +874,40 @@ export async function readConfig($) {
     USERPROFILE: await $.env.get('USERPROFILE'),
     HOME: await $.env.get('HOME'),
   };
-  // Read settings to fill activation values (OMC_JEV, TYPESAFE_API_KEY) and shared settings
-  // (OMC_JEV_BREAKER, OMC_JEV_MAX_RPM), but only if they're needed. With a deadline to prevent stalls.
-  if (env.OMC_JEV === undefined || env.TYPESAFE_API_KEY === undefined) {
-    try {
-      const result = await withDeadline($, $.settings.read({ key: 'env' }), CONFIG_TTL_MS);
-      const fromSettings = result && typeof result === 'object' ? (result.value || result) : result;
-      if (fromSettings && typeof fromSettings === 'object') {
-        for (const name of Object.keys(env)) if (env[name] === undefined && typeof fromSettings[name] === 'string') env[name] = fromSettings[name];
-      }
-    } catch { /* no settings: the process environment stands */ }
+  // The env block of the settings is read at most once per readConfig: both rounds below take their values from the same read, which
+  // starts with the deadline of the round that needs it first. A read that fails or runs out of time gives no values, and it is not repeated.
+  let settingsRead;
+  const settingsEnv = (deadline) => {
+    if (!settingsRead) {
+      settingsRead = (async () => {
+        try {
+          const result = await withDeadline($, $.settings.read({ key: 'env' }), deadline);
+          const value = result && typeof result === 'object' ? (result.value || result) : result;
+          return value && typeof value === 'object' ? value : undefined;
+        } catch { /* no settings: the process environment stands */ return undefined; }
+      })();
+    }
+    return settingsRead;
+  };
+  // Read settings to fill the mode's values (OMC_JEV, TYPESAFE_API_KEY, OMC_JEV_ENDPOINT), but only if they're needed: an unset or blank OMC_JEV (unless
+  // the process turns every point off), an unset key, or an unset or blank endpoint (a blank key stays blank). With a deadline to prevent stalls.
+  const activation = String(env.OMC_JEV ?? '').trim();
+  if (activation !== 'off' && (!activation || env.TYPESAFE_API_KEY === undefined || !env.OMC_JEV_ENDPOINT)) {
+    const fromSettings = await settingsEnv(CONFIG_TTL_MS);
+    if (fromSettings) {
+      for (const name of Object.keys(env)) if (takesSettingsValue(name, env[name]) && typeof fromSettings[name] === 'string') env[name] = fromSettings[name];
+    }
   }
-  // Short-circuit: if mode is 'off' after filling from settings, don't read breaker/rpm settings.
-  const mode = pointMode(env.OMC_JEV, env.TYPESAFE_API_KEY);
-  // The options of the stages (every key above but the ones in BASE_ENV_KEYS) are read from the settings too, also when the activation and breaker
-  // values all stand in the process environment. Then only they are filled, so a key read before them behaves as it did.
-  const breakerGap = env.OMC_JEV_BREAKER === undefined || env.OMC_JEV_MAX_RPM === undefined;
-  const optionGaps = Object.keys(env).filter((name) => env[name] === undefined && !BASE_ENV_KEYS.has(name));
-  if (mode !== 'off' && (breakerGap || optionGaps.length)) {
-    try {
-      const result = await withDeadline($, $.settings.read({ key: 'env' }), 1000);
-      const fromSettings = result && typeof result === 'object' ? (result.value || result) : result;
-      if (fromSettings && typeof fromSettings === 'object') {
-        for (const name of breakerGap ? Object.keys(env) : optionGaps) if (env[name] === undefined && typeof fromSettings[name] === 'string') env[name] = fromSettings[name];
-      }
-    } catch { /* no settings: the process environment stands */ }
+  // Short-circuit: if mode is 'off' after filling from settings, don't read the other settings.
+  const mode = pointMode(env.OMC_JEV, env.TYPESAFE_API_KEY, env.OMC_JEV_ENDPOINT || DEFAULT_ENDPOINT);
+  // Every other variable that is a gap (the options of the stages, the breaker and the shared request limit) is read from the settings too, also when
+  // the mode stands in the process environment: the first read may have been skipped for them. The mode's variables are not refilled here.
+  const gaps = Object.keys(env).filter((name) => takesSettingsValue(name, env[name]) && !MODE_ENV_KEYS.has(name));
+  if (mode !== 'off' && gaps.length) {
+    const fromSettings = await settingsEnv(1000);
+    if (fromSettings) {
+      for (const name of gaps) if (typeof fromSettings[name] === 'string') env[name] = fromSettings[name];
+    }
   }
   // Home for shared-state directory: HOME on POSIX (matching jev-breaker.mjs, which uses os.homedir()),
   // USERPROFILE on Windows. On POSIX, do not use USERPROFILE as a fallback when HOME is unset,
@@ -779,24 +925,33 @@ export async function readConfig($) {
     // Runs of slashes and backslashes as one slash, as in namesSecretPath.
     .map((p) => p.replace(/[\\/]+/g, '/').replace(/\/$/, '').toLowerCase());
   const endpoint = env.OMC_JEV_ENDPOINT || DEFAULT_ENDPOINT;
+  // The model the requests ask for: surrounding whitespace trimmed, empty or absent = the default alias.
+  const model = String(env.OMC_JEV_MODEL ?? '').trim() || JEV_MODEL;
   const agentTrim = ['1', 'active'].includes(String(env.OMC_JEV_COMPACT_AGENT_TRIM ?? '').trim());
   const notifications = ['1', 'active'].includes(String(env.OMC_JEV_COMPACT_NOTIFICATIONS ?? '').trim());
   const pastes = pasteMode(env.OMC_JEV_COMPACT_PASTES);
   const replies = pasteMode(env.OMC_JEV_COMPACT_LONG_REPLIES);
+  const blocks = pasteMode(env.OMC_JEV_COMPACT_BLOCKS);
+  // The lines of moved blocks and the header of the trace files are read as traces of the module (the long replies, the direct replies, the estimate of tokens, the user's words) only while
+  // the blocks act (`active`, with the point active); `shadow` only counts and every other value leaves them as plain text, as in the module without the blocks.
+  const blockTraces = blocks === 'active' && mode === 'active';
   return {
     mode,
     key: env.TYPESAFE_API_KEY,
     endpoint,
+    model,
     shared: mode === 'off' ? undefined : await sharedSettings(env, endpoint, homeForState),
     spoolDir: stateDir ? `${stateDir}/compaction-spool` : undefined,
     maxRequests: positiveInt(env.OMC_JEV_MAX_REQUESTS, 0),
-    excerptChars: positiveInt(env.OMC_JEV_EXCERPT_CHARS_COMPACTION, DEFAULT_EXCERPT_CHARS),
+    // OMC_JEV_COMPACT_MAX_PARALLEL: at most this many requests of the module waiting for an answer at once in this process (a positive number; 0, an empty or a wrong value, and no variable all mean no limit, as before it existed).
+    maxParallel: positiveInt(env.OMC_JEV_COMPACT_MAX_PARALLEL, 0),
+    excerptChars: positiveInt(env.OMC_JEV_EXCERPT_CHARS_COMPACTION, POINT_DEFAULT_EXCERPT_CHARS.compaction),
     atPercent: fraction(env.OMC_JEV_COMPACT_AT_PERCENT, undefined, 1, 99),
     target: fraction(env.OMC_JEV_COMPACT_TARGET, DEFAULT_TARGET, 0.1, 0.9),
     tokenAccounting: String(env.OMC_JEV_COMPACT_TOKEN_ACCOUNTING ?? '').trim() === '1',
     maxWindowTokens: windowInt(env.OMC_JEV_COMPACT_MAX_WINDOW_TOKENS),
     // Token rates and the prediction shortfall (the defaults of DEFAULT_RATES unless OMC_JEV_COMPACT_RATES overrides some).
-    rates: ratesFrom(env.OMC_JEV_COMPACT_RATES),
+    rates: { ...ratesFrom(env.OMC_JEV_COMPACT_RATES), blockTraces },
     // Token cascade (off unless set to a two-digit share from 20 to 80).
     targetPercent: /^\d{2}$/.test(String(env.OMC_JEV_COMPACT_TARGET_PERCENT ?? '').trim()) ? fraction(env.OMC_JEV_COMPACT_TARGET_PERCENT, undefined, 20, 80) : undefined,
     // Switches: 1 and active turn them on; 0, off, any other value and unset leave them off.
@@ -815,12 +970,14 @@ export async function readConfig($) {
     // removed with a trace) instead of staying word for word.
     notifications,
     // The user's-words check reads the stages' trace prefixes only while one of the four stages is on (STAGE_NOT_USER_PREFIXES).
-    notUserPrefixes: agentTrim || notifications || pastes !== 'off' || replies !== 'off' ? STAGE_NOT_USER : NOT_USER_PREFIXES,
+    notUserPrefixes: blockTraces ? STAGE_NOT_USER_BLOCKS : agentTrim || notifications || pastes !== 'off' || replies !== 'off' ? STAGE_NOT_USER : NOT_USER_PREFIXES,
     autoCompactWindow: env.CLAUDE_CODE_AUTO_COMPACT_WINDOW,
     configDir: env.CLAUDE_CONFIG_DIR ? slash(env.CLAUDE_CONFIG_DIR) : undefined,
     home: homeForState ? slash(homeForState) : undefined,
     toast: String(env.OMC_JEV_COMPACT_TOAST ?? '').trim() === '1',
     privatePaths,
+    // The home a ~ in the path of a call stands for, where the directory of a call is read.
+    privateHome: privatePaths.length && homeForPrivatePaths ? slash(homeForPrivatePaths) : undefined,
     pastes,
     pasteDir: stateDir ? `${stateDir}/compaction-pastes` : undefined,
     pasteMinChars: positiveInt(env.OMC_JEV_COMPACT_PASTE_MIN_CHARS, PASTE_MIN_CHARS),
@@ -830,6 +987,34 @@ export async function readConfig($) {
     // Row prefixes of the paste and reply stages: the built-in ones, then the comma separated list of OMC_JEV_COMPACT_HOOK_ROW_PREFIXES.
     hookRowPrefixes: [...HOOK_ROW_PREFIXES, ...String(env.OMC_JEV_COMPACT_HOOK_ROW_PREFIXES ?? '').split(',').map((x) => x.trim()).filter(Boolean)],
     replies,
+    // Verdicts of Jev on blocks of text (off unless OMC_JEV_COMPACT_BLOCKS says shadow or active): `verdicts` off asks no question (the verdict files that exist still apply), `blockQuestions`
+    // shared puts the wording of the question once in the state of a request, `windowChars` is the window of Jev in bytes (8000 or more), `fullInput` bounds the user's words in the
+    // header of a request by the window alone, `jevStages` lets the verdicts decide what the paste and reply stages and the agent messages to files decide by fixed lengths.
+    blocks,
+    blockTraces,
+    verdicts: String(env.OMC_JEV_COMPACT_VERDICTS ?? '').trim().toLowerCase() === 'off' ? 'off' : 'active',
+    blockQuestions: String(env.OMC_JEV_COMPACT_BLOCK_QUESTIONS ?? '').trim().toLowerCase() === 'shared' ? 'shared' : 'full',
+    blockRetryMs: positiveInt(env.OMC_JEV_COMPACT_BLOCK_RETRY_MS, 600000), // the first interval a block whose request went out without a verdict waits before it is asked about again; the next intervals grow four times per failed attempt
+    blockRetryMaxMs: positiveInt(env.OMC_JEV_COMPACT_BLOCK_RETRY_MAX_MS, 21600000), // the cap of the growing retry interval
+    windowChars: /^[1-9]\d{3,6}$/.test(String(env.OMC_JEV_COMPACT_WINDOW_CHARS ?? '').trim()) && Number(env.OMC_JEV_COMPACT_WINDOW_CHARS) >= 8000 ? Number(env.OMC_JEV_COMPACT_WINDOW_CHARS) : undefined,
+    fullInput: String(env.OMC_JEV_COMPACT_FULL_INPUT ?? '').trim() === 'active',
+    jevStages: String(env.OMC_JEV_COMPACT_JEV_STAGES ?? '').trim() === 'active',
+    // In the second round the owner's blocks that Jev kept (level 2-3) go after every other candidate; they come down only when nothing else is left (default off).
+    ownerLast: String(env.OMC_JEV_COMPACT_OWNER_LAST ?? '').trim() === 'active',
+    // Archive of calls and results (off unless OMC_JEV_COMPACT_ARCHIVE says shadow or active): the files of the cut results go to <state dir>/compaction-archive.
+    archive: archiveModeOf(env.OMC_JEV_COMPACT_ARCHIVE),
+    archiveDir: stateDir ? `${stateDir}/compaction-archive` : undefined,
+    // Usage and model of every request of Jev in the records (off unless 1 or active).
+    jevUsage: ['1', 'active'].includes(String(env.OMC_JEV_COMPACT_JEV_USAGE ?? '').trim()),
+    // The tail kept whole is the open tool loop alone, not also the last KEEP_LAST rows (off unless active).
+    tailByLoop: String(env.OMC_JEV_COMPACT_TAIL_BY_LOOP ?? '').trim() === 'active',
+    // Host attachments (off unless 1 or true): the user rows of text lose their handle, so the host's old attachments in their groups do not come back.
+    hostAttachments: ['1', 'true'].includes(String(env.OMC_JEV_COMPACT_HOST_ATTACHMENTS ?? '').trim().toLowerCase()),
+    // Owner tail (off unless active): the newest message of the user and the text of the answers after it stay word for word. The three options act only with it.
+    ownerTail: String(env.OMC_JEV_COMPACT_OWNER_TAIL ?? '').trim() === 'active',
+    ownerTailCrossSession: crossSessionMode(env.OMC_JEV_COMPACT_OWNER_TAIL_CROSS_SESSION),
+    ownerTailAgents: String(env.OMC_JEV_COMPACT_OWNER_TAIL_AGENTS ?? '').trim() === 'active',
+    ownerTailOverflow: String(env.OMC_JEV_COMPACT_OWNER_TAIL_OVERFLOW ?? '').trim() === 'keep' ? 'keep' : 'revert',
   };
 }
 
@@ -844,24 +1029,25 @@ export function parseMaxRpm(raw) {
   return Number.isSafeInteger(parsed) ? parsed : undefined;
 }
 
-/** Mirror of thresholdFor(limit, 'compaction'): a medium-priority point. */
+/** Mirror of thresholdFor(limit, 'compaction'): a medium-priority point, with the share of PRIORITY_SHARE.medium. */
 export function mediumThreshold(limit) {
-  return Math.max(1, Math.round(limit * MEDIUM_SHARE));
+  return Math.max(1, Math.round(limit * PRIORITY_SHARE.medium));
 }
 
 // {breaker, maxRpm, dir} for this endpoint and key, or undefined when neither OMC_JEV_BREAKER=1 nor
 // OMC_JEV_MAX_RPM is set. dir is <base>/<scope>, the scope the first 16 hex digits of the SHA-256 of
-// the endpoint, a newline and the key; the key itself is never written.
+// the endpoint, a newline and the key (empty when there is none, as for a loopback endpoint: the same
+// scope as breakerSettings in jev-breaker.mjs); the key itself is never written.
 async function sharedSettings(env, endpoint, home) {
   const breaker = String(env.OMC_JEV_BREAKER ?? '').trim() === '1';
   const maxRpm = parseMaxRpm(env.OMC_JEV_MAX_RPM);
-  if (!env.TYPESAFE_API_KEY || (!breaker && maxRpm === undefined)) return undefined;
+  if (!breaker && maxRpm === undefined) return undefined;
   // Asked for but not usable (no home directory, no crypto): nothing is shared and the record says so.
   const unavailable = { unavailable: true, breaker: false, maxRpm: undefined, dir: undefined };
   const base = env.OMC_JEV_BREAKER_DIR ? slash(env.OMC_JEV_BREAKER_DIR) : home ? `${slash(home)}/.omc/state/jev/breaker` : undefined;
   if (!base) return unavailable;
   try {
-    const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(`${endpoint}\n${env.TYPESAFE_API_KEY}`));
+    const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(`${endpoint}\n${env.TYPESAFE_API_KEY ?? ''}`));
     const scope = Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('').slice(0, 16);
     return { breaker, maxRpm, dir: `${base}/${scope}` };
   } catch {
@@ -1168,9 +1354,9 @@ async function recordSharedFailureClass($, shared, failure, now) {
 }
 
 // A request that ended without a value (withDeadline's {timeout} or {error}), recorded with the shared
-// breaker, as one step of file work after the other.
+// breaker, as one step of file work after the other; a {queued} request never went out and says nothing about the endpoint.
 function recordSharedFailure($, cfg, result) {
-  if (!cfg.shared?.breaker || result.value) return Promise.resolve();
+  if (!cfg.shared?.breaker || result.value || result.queued) return Promise.resolve();
   return sharedStep($, () => writeSharedFailure($, cfg, result), undefined);
 }
 async function writeSharedFailure($, cfg, result) {
@@ -1180,7 +1366,7 @@ async function writeSharedFailure($, cfg, result) {
     const error = result.error;
     let failure;
     if (result.timeout) failure = { noResponse: true };
-    else if (error?.invalid) failure = undefined;
+    else if (error?.invalid || error?.redirect) failure = undefined;
     else if (error && Number.isInteger(error.status)) failure = { status: error.status, retryAfter: error.retryAfter, body: error.body };
     else failure = { noResponse: true };
     const now = Date.now();
@@ -1189,25 +1375,31 @@ async function writeSharedFailure($, cfg, result) {
 }
 
 // Folds a minute file: a line "<token> <threshold>" is granted when fewer than <threshold> lines were
-// granted before it. With `token` the fold stops at that line. Returns {granted, ok} (ok undefined
-// when the token is absent or not given).
+// granted before it, and a line "-<token> 0" takes the grant of that token back (the release of a
+// request that gave up in the queue; a token the file never granted changes nothing). With `token` the
+// fold stops at that line. Returns {granted, ok} (ok undefined when the token is absent or not given).
 function foldMinute(text, token) {
   let granted = 0;
+  const grantedTokens = new Set();
   for (const line of String(text ?? '').split('\n')) {
     const [lineToken, thresholdText] = line.split(' ');
     if (!lineToken || thresholdText === undefined) continue;
+    if (lineToken[0] === '-' && grantedTokens.delete(lineToken.slice(1))) { granted -= 1; continue; }
     const ok = granted < Number(thresholdText);
-    if (ok) granted += 1;
+    if (ok) { granted += 1; grantedTokens.add(lineToken); }
     if (token !== undefined && lineToken === token) return { granted, ok };
   }
   return { granted, ok: undefined };
 }
 
 // Reserves one request in the current UTC minute: refused without writing anything when the minute
-// already reached the threshold; otherwise the line is added and the file folded again. ok is true
-// without a limit and whenever the files cannot be used. A read that outlives the decision deadline
-// returns {expired: true} without writing: the caller already gave up, so no request will use the slot.
-async function reserveRequest($, shared, now, deadline) {
+// already reached the threshold; otherwise the line is added and the file folded again. The token of the
+// line is stored in `admission` before the line is written, so a give-back that comes meanwhile takes the
+// slot back, even when the caller stopped waiting for this step. ok is true without a limit and whenever
+// the files cannot be used. A read that outlives the decision deadline, or a read after the admission was
+// given back, returns {expired: true} without writing: the caller already gave up, so no request will use
+// the slot.
+async function reserveRequest($, shared, now, deadline, admission) {
   const limit = shared.maxRpm;
   if (limit === undefined) return { ok: true };
   const threshold = mediumThreshold(limit);
@@ -1215,12 +1407,13 @@ async function reserveRequest($, shared, now, deadline) {
     if (Date.now() >= deadline) return { expired: true };
     const path = `${shared.dir}/rpm-${minuteKey(now)}`;
     const readResult = await readTextSafe($, path);
-    if (Date.now() >= deadline) return { expired: true };
+    if (Date.now() >= deadline || admission.released) return { expired: true };
     // Fail-open on unreadable: an error reading the RPM file is not grounds to block a request.
     if (readResult.unreadable) return { ok: true };
     const before = foldMinute(readResult.text ?? '');
     if (before.granted >= threshold) return { ok: false, count: before.granted, threshold, limit };
     const token = randomId();
+    admission.token = token;
     const { granted, ok } = foldMinute(await appendLine($, path, `${token} ${threshold}`), token);
     if (ok === undefined) return { ok: true };
     return { ok, count: granted, threshold, limit };
@@ -1229,32 +1422,63 @@ async function reserveRequest($, shared, now, deadline) {
   }
 }
 
-// Admission of one request, right before the HTTP call: reserve the process cap atomically before
-// awaiting shared state, and release it if the breaker or shared limit refuses the request.
-// Returns {skip: {mode: 'circuit-open', breaker}} or {skip: {mode: 'cap', count, threshold, limit}}
-// when the request must not go out, {} otherwise.
+// Gives a slot of the minute back that an admission reserved for a request that did not go out: the line
+// names the token whose grant the fold takes back, in the same per-minute file reserveRequest writes.
+// The minute may have rolled over since, and a line naming a token the file never granted is a no-op.
+// Never rejects.
+async function releaseRpmSlot($, shared, token) {
+  if (!shared?.maxRpm || !token) return;
+  await sharedStep($, () => appendLine($, `${shared.dir}/rpm-${minuteKey(Date.now())}`, `-${token} 0`), undefined);
+}
+
+// Admission of one request, right before the HTTP call: the process cap is taken before the shared state
+// is awaited. Whatever keeps the request from going out (the breaker or the shared limit refuses it, the
+// deadline passes, or the request later gives up in the queue of the concurrency limit, see askJevQueued)
+// gives both back through releaseAdmission, which takes back the slot of the minute too when the minute
+// file took one for this admission: its token is stored in the admission object before the file is written,
+// so the give-back also covers a write that lands after the shared step gave up on it.
+// Returns {skip: {mode: 'circuit-open', breaker}}, {skip: {mode: 'cap', count, threshold, limit}} or
+// {skip: {mode: 'deadline'}} when the request must not go out, else the admission to give back if the
+// request does not go out.
 async function admitRequest($, cfg, deadline) {
   if (Date.now() >= deadline) return { skip: { mode: 'deadline' } };
   if (cfg.maxRequests && session.requests >= cfg.maxRequests) return { skip: { mode: 'process-cap' } };
   session.requests++;
-  const admission = cfg.shared ? await sharedStep($, () => admitNow($, cfg.shared, deadline), {}, Math.min(SHARED_OP_MS, deadline - Date.now())) : {};
-  if (Date.now() >= deadline) {
-    session.requests--;
-    return { skip: { mode: 'deadline' } };
+  const admission = {};
+  const outcome = cfg.shared ? await sharedStep($, () => admitNow($, cfg.shared, deadline, admission), {}, Math.min(SHARED_OP_MS, deadline - Date.now())) : {};
+  // The deadline comes first: a refusal of the shared step that is answered after the deadline has passed is a deadline, so decide falls back to the timeout.
+  const skip = Date.now() >= deadline ? { mode: 'deadline' } : outcome.skip;
+  if (skip) {
+    void releaseAdmission($, cfg, admission);
+    return { skip };
   }
-  if (admission.skip) session.requests--;
   return admission;
 }
-async function admitNow($, shared, deadline) {
+async function admitNow($, shared, deadline, admission) {
   const now = Date.now();
   const open = await readSharedBreaker($, shared, now);
-  if (holdsBack(open)) return { skip: { mode: 'circuit-open', breaker: open } };
-  // Recheck deadline after I/O to avoid writing reservations after the compaction deadline has passed.
+  // Recheck deadline after I/O to avoid writing reservations after the compaction deadline has passed. The deadline comes before a refusal, as in admitRequest.
   if (Date.now() >= deadline) return { skip: { mode: 'deadline' } };
-  const slot = await reserveRequest($, shared, now, deadline);
-  if (slot.expired) return { skip: { mode: 'deadline' } };
+  if (holdsBack(open)) return { skip: { mode: 'circuit-open', breaker: open } };
+  const slot = await reserveRequest($, shared, now, deadline, admission);
+  if (slot.expired || Date.now() >= deadline) return { skip: { mode: 'deadline' } };
   if (!slot.ok) return { skip: { mode: 'cap', count: slot.count, threshold: slot.threshold, limit: slot.limit } };
   return {};
+}
+
+// Takes back what admission of a request took when the request never went out: refused after the
+// admission, the deadline passed, the wait in the queue of the concurrency limit ended without a send, or
+// a failure came before the fetch. The place of the process cap and, when shared RPM is on, the slot of the
+// minute go back here, the only path that gives them back. Runs once per admission. The callers do not wait for it:
+// the process cap goes back at once and the slot of the minute follows in the shared queue, bounded by SHARED_OP_MS,
+// so a give-back never holds a caller past its deadline. A failure of the give-back never throws into the request.
+async function releaseAdmission($, cfg, admission) {
+  if (!admission || admission.released) return;
+  admission.released = true;
+  session.requests--;
+  try {
+    await releaseRpmSlot($, cfg.shared, admission.token);
+  } catch { /* the slot of the minute stays taken until the minute ends */ }
 }
 
 // Check if RPM capacity is available without reserving it (non-reserving peek).
@@ -1311,13 +1535,28 @@ function inputSummary(tool, input) {
   return oneLine(text);
 }
 
-function namesSecretPath(value, privatePaths) {
-  if (SECRET_PATH.test(value)) return true;
+const namesSecretPath = (value, privatePaths) => SECRET_PATH.test(value) || namesPrivatePath(value, privatePaths);
+
+// A character of a path written as an escape: a JSON `\uXXXX` (behind any run of backslashes, as each further JSON string doubles it) or the `%XX` bytes of one
+// UTF-8 character in a URL. Only well-formed UTF-8 is matched, so no decoding throws (a thrown error costs far more than the scan); other bytes stay as written.
+// Each escape is of a bounded length, the text is decoded once (a double encoding stays as it is) and every run is read from its start only, so the scan stays linear.
+// A text longer than PATH_DECODE_MAX characters is not decoded: when it holds an escape it counts as naming a private path.
+const PATH_ESCAPE = /(?<!\\)\\+u([0-9a-fA-F]{4})|%(?:[0-7][0-9a-fA-F]|(?:[cC][2-9a-fA-F]|[dD][0-9a-fA-F])%[89abAB][0-9a-fA-F]|(?:[eE]0%[abAB]|[eE][dD]%[89]|[eE][1-9a-cA-CefEF]%[89abAB])[0-9a-fA-F]%[89abAB][0-9a-fA-F]|(?:[fF]0%[9abAB]|[fF]4%8|[fF][1-3]%[89abAB])[0-9a-fA-F](?:%[89abAB][0-9a-fA-F]){2})/g;
+const PATH_DECODE_MAX = 4194304;
+const pathEscape = (all, code) => (code !== undefined ? String.fromCharCode(parseInt(code, 16)) : decodeURIComponent(all));
+
+function namesPrivatePath(value, privatePaths) {
   if (!privatePaths.length) return false;
   // Every run of slashes and backslashes as one slash: a Windows path, its JSON form (C:\\Users\\x), an escaped
   // slash (\/home\/u) and a doubled slash all compare equal to the private path (linear, unlike slash()).
-  const v = String(value).replace(/[\\/]+/g, '/').toLowerCase();
-  return privatePaths.some((p) => v.includes(p));
+  const text = String(value);
+  const names = (s) => { const v = s.replace(/[\\/]+/g, '/').toLowerCase(); return privatePaths.some((p) => v.includes(p)); };
+  if (names(text)) return true;
+  // The text as written first, then with its escapes read: a path may hold what looks like an escape (`C:\data\ubeef`).
+  if (!text.includes('%') && !text.includes('\\u')) return false;
+  if (text.length > PATH_DECODE_MAX) return true;
+  const decoded = text.replace(PATH_ESCAPE, pathEscape);
+  return decoded !== text && names(decoded);
 }
 
 // The text with every line that names a secret or private path replaced by SECRET_LINE (exported for tests). Private
@@ -1406,39 +1645,61 @@ function anySecretPath(input, privatePaths) {
 // URL); it is kept whole and by its name (6 characters or more, for `cd <dir> && cat <name>` or `$D/<name>`), every one
 // of them, with runs of slashes joined and in lower case.
 const OUTPUT_SCAN_CHARS = 4096;
-function backgroundOutputFiles(messages, privatePaths) {
+function backgroundOutputFiles(messages, privatePaths, marks) {
   const results = new Map();
   for (const m of messages) if (m.role === 'user') for (const r of m.toolResults || []) results.set(r.tool_use_id, r.text || '');
-  const out = { secret: new Set(), held: new Set() };
+  const out = { secret: new Set(), held: new Set(), secretPrivate: new Set(), heldPrivate: new Set() };
   const known = new Set(); // the files of every background call whose result is still in the conversation, secret or not
   // The same by the id of the task, which a notification names in <task-id> (a notification need not name a file): the ids of the calls on a secret path (`secret`), of the
   // prose calls naming one (`held`) and of all (`known`).
-  const ids = { secret: new Set(), held: new Set(), known: new Set() };
+  const ids = { secret: new Set(), held: new Set(), known: new Set(), privateSecret: new Set(), privateHeld: new Set() };
   // A call that reads the output file of an earlier one takes its secrecy (findCandidates holds its result the same way), and so do its own task and output file: the
-  // chain of tasks is as secret as its first link. The indexes of the files so far (each file indexed once as it comes), read in the order of the calls.
+  // chain of tasks is as secret as its first link. The indexes of the files so far (each file indexed once as it comes), read in the order of the calls. A file and an
+  // id whose call the private paths hold (it names one, is a shell call, or the walk held it for its directory) are marked private as well: a hold that came about only through
+  // such a link has a private cause of its own, so it is not subtracted from what the list withholds (withheldTexts).
   const secretFiles = fileIndex(out.secret);
   const heldFiles = fileIndex(out.held);
+  const secretPrivateFiles = fileIndex(out.secretPrivate);
+  const heldPrivateFiles = fileIndex(out.heldPrivate);
   for (const m of messages) {
     if (m.role !== 'assistant') continue;
     for (const u of m.toolUses || []) {
       if (u.input?.run_in_background !== true || !results.has(u.tool_use_id)) continue;
-      const list = touchesSecretPath(u.tool, u.input, privatePaths) || readsFile(u.input, secretFiles) ? out.secret
-        : (PROSE_TOOLS.has(u.tool) && anySecretPath(u.input, privatePaths)) || readsFile(u.input, heldFiles) || readsUnknownOutput(u.input, known) ? out.held : undefined;
+      const privateCause = heldShell(u.tool, privatePaths) || namesPrivatePath(inputJson(u.input), privatePaths) || Boolean(marks?.secret.has(u.tool_use_id) || marks?.held.has(u.tool_use_id))
+        || readsFile(u.input, secretPrivateFiles) || readsFile(u.input, heldPrivateFiles);
+      const list = heldShell(u.tool, privatePaths) || touchesSecretPath(u.tool, u.input, privatePaths) || marks?.secret.has(u.tool_use_id) || readsFile(u.input, secretFiles) ? out.secret
+        : (PROSE_TOOLS.has(u.tool) && anySecretPath(u.input, privatePaths)) || marks?.held.has(u.tool_use_id) || readsFile(u.input, heldFiles) || readsUnknownOutput(u.input, known) ? out.held : undefined;
       const head = results.get(u.tool_use_id).slice(0, OUTPUT_SCAN_CHARS);
       const named = [...head.matchAll(TASK_ID_IN_RESULT)].map((m) => m[1]);
-      for (const id of named) { ids.known.add(id); (list === out.secret ? ids.secret : list === out.held ? ids.held : ids.known).add(id); }
+      for (const id of named) {
+        ids.known.add(id);
+        (list === out.secret ? ids.secret : list === out.held ? ids.held : ids.known).add(id);
+        if (privateCause && list === out.secret) ids.privateSecret.add(id);
+        else if (privateCause && list === out.held) ids.privateHeld.add(id);
+      }
       for (const w of head.split(/[\s"'`|;&<>()[\]{},=]+/)) {
         const file = outputFileOf(w);
         if (!file) continue;
         const name = file.slice(file.lastIndexOf('/') + 1);
         for (const f of name.length >= 6 ? [file, name] : [file]) {
           known.add(f);
-          if (list && !list.has(f)) { list.add(f); indexFile(list === out.secret ? secretFiles : heldFiles, f); }
+          if (list && !list.has(f)) {
+            list.add(f);
+            if (list === out.secret) { indexFile(secretFiles, f); if (privateCause) { out.secretPrivate.add(f); indexFile(secretPrivateFiles, f); } }
+            else { indexFile(heldFiles, f); if (privateCause) { out.heldPrivate.add(f); indexFile(heldPrivateFiles, f); } }
+          }
         }
       }
     }
   }
-  return { secret: secretFiles, held: heldFiles, known, ids };
+  return { secret: secretFiles, held: heldFiles, secretPrivate: secretPrivateFiles, heldPrivate: heldPrivateFiles, known, ids };
+}
+// Whether a notification names the output file or the task of a background call the private paths hold: the notification
+// then withholds for a private cause of its own, so a quotation of it is not subtracted from what the list withholds.
+function notePrivateBy(text, outputs) {
+  if (readsFile(text, outputs.secretPrivate) || readsFile(text, outputs.heldPrivate)) return true;
+  for (const head of noteHeads(text)) for (const m of head.matchAll(/<task-id>\s*([\w-]{1,64})\s*<\/task-id>/g)) if (outputs.ids.privateSecret.has(m[1]) || outputs.ids.privateHeld.has(m[1])) return true;
+  return false;
 }
 // The id of a background task in the result of the call that started it ("with ID: bkxqmzpw", "agentId: a1b2c3").
 const TASK_ID_IN_RESULT = /\b(?:agentId|task_id|taskId|ID|id)\s*[:=]\s*["']?([\w-]{4,64})/g;
@@ -1493,7 +1754,7 @@ function noteHeads(text) {
   }
   return heads;
 }
-function sourceByTask(text, outputs) {
+function sourceByTask(text, outputs, wideFrame = false) {
   let worst = 'known';
   let at = 0;
   let blocks = 0;
@@ -1503,7 +1764,7 @@ function sourceByTask(text, outputs) {
     const outside = text.slice(at, open ? open.index : text.length);
     // Once per stretch between blocks: a second marker there leaves the first without a block (its own line is no host line), so only one marker is looked at.
     const m = worst === 'unknown' ? -1 : outside.indexOf(NOTE_MARKER);
-    if (m >= 0 && (!open || outside.indexOf(NOTE_MARKER, m + NOTE_MARKER.length) >= 0 || !withoutTags(outside.slice(m + NOTE_MARKER.length)).split('\n').every((l) => !l.trim() || NOTE_HOST_LINE.test(l.trim())))) worst = 'unknown';
+    if (m >= 0 && (!open || outside.indexOf(NOTE_MARKER, m + NOTE_MARKER.length) >= 0 || !withoutTags(outside.slice(m + NOTE_MARKER.length)).split('\n').every((l) => !l.trim() || hostLineOf(wideFrame).test(l.trim())))) worst = 'unknown';
     if (!open) break;
     const close = text.indexOf('</task-notification>', open.index);
     const end = close < 0 ? text.length : close + '</task-notification>'.length;
@@ -1587,12 +1848,203 @@ function readsFile(input, files) {
 function touchesSecretPath(tool, input, privatePaths) {
   if (!input || typeof input !== 'object') return false;
   const values = [];
-  for (const f of [...PATH_FIELDS, ...(TOOL_PATH_FIELDS[tool] || [])]) if (typeof input[f] === 'string') values.push(input[f]);
+  // The tool name is data: a name such as constructor or __proto__ is no field list, so only an own key counts.
+  const toolFields = Object.hasOwn(TOOL_PATH_FIELDS, tool) ? TOOL_PATH_FIELDS[tool] : [];
+  for (const f of [...PATH_FIELDS, ...toolFields]) if (typeof input[f] === 'string') values.push(input[f]);
   if (Array.isArray(input.paths)) for (const p of input.paths) if (typeof p === 'string') values.push(p);
   if (typeof input.url === 'string' && /^file:/i.test(input.url)) values.push(input.url);
   if (values.some((v) => namesSecretPath(v, privatePaths))) return true;
+  // A search for a private path names it in its pattern, as a shell search does; the pattern is read as written and with its escapes taken off.
+  if (tool === 'Grep' && typeof input.pattern === 'string' && [input.pattern, input.pattern.replace(/\\(?=[^A-Za-z0-9])/g, '')].some((v) => namesPrivatePath(v, privatePaths))) return true;
   if (NAMED_FIELD_TOOLS.has(tool) || PROSE_TOOLS.has(tool)) return false;
   return anySecretPath(input, privatePaths);
+}
+
+// --- private paths by the directory of a call -------------------------------------------------------
+// A call can reach a path of OMC_JEV_COMPACT_PRIVATE_PATHS without naming it: a relative path, a Grep or Glob without a path. No shell command is read and no change
+// of directory is followed. With a private path configured, a call of a shell tool is held whole (heldShell); a call of another tool is read from the directory
+// the host tells while that is certain to be the one it ran in, and held otherwise (privateByDirectory).
+const SHELL_TOOLS = new Set(['Bash', 'PowerShell', 'Monitor']);
+const heldShell = (tool, privatePaths) => privatePaths.length > 0 && SHELL_TOOLS.has(tool);
+// Tools that open the path of one field, and tools that search under a directory (the session's when they name none).
+const FILE_PATH_FIELDS = { Read: 'file_path', Write: 'file_path', Edit: 'file_path', MultiEdit: 'file_path', NotebookEdit: 'notebook_path' };
+const SEARCH_TOOLS = new Set(['Grep', 'Glob', 'LS']);
+// The longest path followed (PATH_MAX of Linux): it keeps the work for each path bounded.
+const PATH_CHARS_MAX = 4096;
+// What shows that a shell ran before a row: the trace traceLine leaves of a shell call, and the tag of a command the user ran with `!`.
+const SHELL_TRACE = /^\[compacted\] (?:Bash|PowerShell|Monitor)\(/m;
+const TYPED_OPEN = '<bash-input>';
+// A directory without the drive of a Windows path (c:/x, /c/x, /mnt/c/x): an entry from a root that names no drive (/x) is a start of it as well.
+const undriven = (path) => path.replace(/^(?:[a-z]:|(?:\/mnt)?\/[a-z](?=\/))/, '');
+// The private path a directory is, or is inside, by whole segments. An entry from a root (/x, ~/x, c:/x) is the start of such a directory; any other entry
+// stands for its segments anywhere in it. The entry of the root itself (kept as '') holds every directory.
+const privateEntry = (dir, privatePaths) => {
+  const v = dir.replace(/[\\/]+/g, '/').toLowerCase();
+  const starts = [v, undriven(v)];
+  return privatePaths.find((p) => !p || (isAbsolutePath(p) ? starts.some((x) => x === p || x.startsWith(`${p}/`)) : `/${v}/`.includes(`/${p}/`)));
+};
+// A path as the entries are kept (one slash for a run of slashes and backslashes, lower case), a leading ~, $HOME or $env:USERPROFILE as the home directory.
+// A UNC share (\\server\share) keeps its two leading slashes, so that resolvePath can keep its root; privateEntry reads it with one. The provider that
+// qualifies a PowerShell path (FileSystem::C:\Data) is taken off.
+const shellPath = (text, home) => text.replace(/^(?:microsoft\.powershell\.core\\)?filesystem::/i, '').replace(/^[\\/]{2}(?=[^\\/])/, '\0').replace(/[\\/]+/g, '/').replace(/^\0/, '//').toLowerCase().replace(/^(?:~|\$\{?home\}?|\$env:userprofile)(?=$|\/)/, () => home?.toLowerCase() ?? '~');
+const isAbsolutePath = (path) => /^(?:\/|~|[a-z]:)/.test(path);
+// `text` as opened from `dir`, with . and .. resolved ('' is the root); undefined when it cannot be told (a variable, ~user or ~+, a relative path from
+// an unknown directory, .. above the home or a drive, a path longer than a file system takes).
+function resolvePath(dir, text, home) {
+  let path = shellPath(text, home);
+  // A drive with no slash after it (c:private, c:) is relative to the directory on that drive: the tracked one when it is on it, else not known.
+  const drive = /^([a-z]:)(?!\/)(.*)$/.exec(path);
+  if (drive) {
+    if (dir === undefined || (dir !== drive[1] && !dir.startsWith(`${drive[1]}/`))) return undefined;
+    path = `${dir}/${drive[2]}`;
+  }
+  // A path from the root with no drive (\data, /data) is on the drive of the directory, when that names one.
+  const onDrive = /^[a-z]:/.exec(dir ?? '');
+  if (onDrive && path.startsWith('/') && !path.startsWith('//')) path = `${onDrive[0]}${path}`; // a UNC share (//server) is no path on it
+  if (/[$`]|^~[^/]/.test(path) || (dir === undefined && !isAbsolutePath(path))) return undefined;
+  const joined = isAbsolutePath(path) ? path : `${dir}/${path}`;
+  if (joined.length > PATH_CHARS_MAX) return undefined;
+  const out = [];
+  const unc = joined.startsWith('//'); // a UNC share (\\server\share) is a root: it stays, and so do its first three parts
+  for (const part of joined.split('/')) {
+    if (part === '.' || (part === '' && out.length)) continue;
+    if (part !== '..') out.push(part);
+    else if (out.length > (unc ? 3 : 1)) out.pop();
+    else if (!unc && out[0] !== '' && !/^[a-z]:$/.test(out[0])) return undefined; // .. at a root (/, a drive or a share) stays there
+  }
+  return (unc ? '/' : '') + out.join('/');
+}
+// What a relative path written in `dir` starts with when it reaches a private path: [rest, entry] for each entry whose start, up to one of its slashes, ends `dir`.
+function relativeTails(dir, privatePaths) {
+  const tails = [];
+  if (dir === undefined) return tails;
+  dir = dir.replace(/^\/\//, '/'); // a UNC share as the entries are kept
+  // The start of an entry from a root is the whole of `dir` (the slash that opens such an entry stands for the root alone); that of another entry ends it,
+  // by whole segments.
+  const bare = undriven(dir);
+  for (const p of privatePaths) for (let k = p.indexOf('/'); k >= 0; k = p.indexOf('/', k + 1)) {
+    const head = p.slice(0, k);
+    if (dir === head || bare === head || (!isAbsolutePath(p) && dir.endsWith(`/${head}`))) tails.push([p.slice(k + 1), p]);
+  }
+  return tails;
+}
+// The private path a word of a command or a pattern reaches from `dir`: an absolute one (also by ~ or $HOME), one with . or .. segments, or a relative one
+// that is a tail of an entry or goes below it. The parts of a word are read as well (`--file=x`, `@x`, a quoted script, a line of a here-document).
+function privateWord(word, dir, tails, privatePaths, home) {
+  for (const piece of [word, ...word.split(/[\s"'`()=,;<>|&@]+/)]) {
+    if (!piece) continue;
+    // $PWD at the start of a word is the directory itself.
+    const path = shellPath(piece, home).replace(/^(?:(?:\.|\$\{?pwd\}?)\/)+/, '');
+    // A piece that starts with a hyphen may be an operand after `--` (`cat -- -clients/list.csv`): it is compared with the tails of the entries, which is
+    // all it can name as one; read as a path, an option such as `-I/../clients` would be one in the directory `-I`.
+    const option = piece.startsWith('-');
+    const full = !option && (isAbsolutePath(path) || /(?:^|\/)\.\.?(?:$|\/)/.test(path)) ? resolvePath(dir, path, home) : undefined;
+    const found = full === undefined ? tails.find(([t]) => path === t || (path.startsWith(t) && '/*?[{'.includes(path[t.length])))?.[1] : privateEntry(full, privatePaths);
+    if (found !== undefined) return found;
+  }
+  return undefined;
+}
+// The private path under whose relative name a line of a result opens (`<name>/file:3:...` of a search from the parent directory; a file by its own name
+// before `:` or a line number).
+function privateListing(text, dirs, privatePaths) {
+  // One tail each, whatever the number of directories: no more than the entries have slashes.
+  const tails = [...new Map([...new Set(dirs)].flatMap((dir) => relativeTails(dir, privatePaths)))];
+  if (!tails.length) return undefined;
+  for (const line of String(text ?? '').split('\n')) {
+    const path = line.trimStart().replace(/[\\/]+/g, '/').replace(/^(?:\.\/)+/, '').toLowerCase();
+    const found = tails.find(([t]) => (t !== '' && path === t) || (path.startsWith(t) && (path[t.length] === '/' || (/\.[^/]+$/.test(t) ? /^(?::|-\d)/ : /^[:-]\d/).test(path.slice(t.length, t.length + 2)))));
+    if (found) return found[1];
+  }
+  return undefined;
+}
+// The punctuation of prose that ends a word, taken off before the word is read as a path.
+const PROSE_END = /(?<=[\w/])[.:!?\]}]+(?=\s|$)/g;
+// The private path a word of the prose of an agent, message or task call reaches from `dir`.
+function privateProse(input, dir, privatePaths, home) {
+  const tails = relativeTails(dir, privatePaths);
+  let found;
+  JSON.stringify(input ?? {}, (_k, v) => {
+    if (found === undefined && typeof v === 'string') v.replace(PROSE_END, '').split(/\s+/).some((word) => (found = privateWord(word, dir, tails, privatePaths, home)) !== undefined);
+    return v;
+  });
+  return found;
+}
+// The calls that reach a private path through the directory they run in: `secret` (traced and never sent, like a call that names the path) and `held` (never
+// sent, like an agent's report that may have read it), each id with the path or the reason. `cwd` is the directory the host tells it stands in now and `earlier` what
+// the last compaction held ({ secret, held }), which stays held: the session may have left the directory since. No shell command is read. A call of a shell tool
+// is held whole elsewhere (heldShell). The directory a call of another tool ran in is known only when the directory the session started in (`start`, from
+// session.start) and `cwd` are both given and equal, and nothing in the transcript may have moved the session (a shell call, a command typed with !, a change of
+// worktree; `moved` keeps that from an earlier compaction): in any other case a relative or missing path of the call is held, and so is the report of an agent.
+const DIRECTORY_HOLD = 'a shell call before it may have changed the directory';
+const START_HOLD = 'the directory the session started in is not known to be the one it runs in';
+const WORKTREE_TOOLS = new Set(['EnterWorktree', 'ExitWorktree']);
+function privateByDirectory(messages, privatePaths, { cwd, home, earlier, moved, start }) {
+  const results = new Map();
+  for (const m of messages) if (m.role === 'user') for (const r of m.toolResults || []) results.set(r.tool_use_id, r);
+  const secret = new Map(earlier?.secret);
+  const held = new Map(earlier?.held);
+  const dir = typeof cwd === 'string' ? resolvePath(undefined, cwd, home) : undefined;
+  const began = typeof start === 'string' ? resolvePath(undefined, start, home) : undefined;
+  moved = moved || messages.some((m) => SHELL_TRACE.test(m.text || '') || (m.role === 'user' && (m.text || '').includes(TYPED_OPEN))
+    || (m.role === 'assistant' && (m.toolUses || []).some((u) => SHELL_TOOLS.has(u.tool) || WORKTREE_TOOLS.has(u.tool))));
+  const unknown = moved ? DIRECTORY_HOLD : dir === undefined || began !== dir ? START_HOLD : undefined;
+  const here = dir === undefined ? undefined : privateEntry(dir, privatePaths); // the private path the session stands in now
+  const opened = (path) => {
+    const full = resolvePath(dir, path, home);
+    return full === undefined ? here : privateEntry(full, privatePaths);
+  };
+  // A path that leads from the directory of the call, which is not known.
+  const relative = (path) => unknown !== undefined && !(typeof path === 'string' && isAbsolutePath(shellPath(path, home)));
+  const hold = (id, why) => { if (!held.has(id)) held.set(id, why); };
+  for (const m of messages) {
+    if (m.role !== 'assistant') continue;
+    for (const { tool, input, tool_use_id: id } of m.toolUses || []) {
+      if (SHELL_TOOLS.has(tool)) continue;
+      let hit;
+      let dirs;
+      if (Object.hasOwn(FILE_PATH_FIELDS, tool)) {
+        const path = input?.[FILE_PATH_FIELDS[tool]];
+        if (typeof path === 'string') { if (relative(path)) hold(id, unknown); else hit = opened(path); }
+      } else if (SEARCH_TOOLS.has(tool)) {
+        const path = typeof input?.path === 'string' && input.path ? input.path : '.';
+        if (relative(path)) hold(id, unknown);
+        else {
+          const under = resolvePath(dir, path, home);
+          hit = opened(path);
+          const pattern = tool === 'Glob' ? input?.pattern : input?.glob;
+          if (hit === undefined && typeof pattern === 'string') hit = privateWord(pattern, under, relativeTails(under, privatePaths), privatePaths, home);
+          dirs = [dir, under];
+        }
+      } else if (PROSE_TOOLS.has(tool)) {
+        // The report of an agent started in a private directory may hold what it read there, as may one whose prose leads there by a relative path.
+        const reached = ((tool === 'Agent' || tool === 'Task') ? (unknown ?? here) : undefined) ?? privateProse(input, dir, privatePaths, home);
+        if (reached !== undefined) hold(id, reached);
+      }
+      if (hit !== undefined) secret.set(id, hit);
+      else if (dirs) {
+        const listed = privateListing(results.get(id)?.text, dirs, privatePaths);
+        if (listed !== undefined) hold(id, listed);
+      }
+    }
+  }
+  return { secret, held, moved };
+}
+// The calls of this compaction that the directory they run in holds (privateByDirectory), with the directory the host gets CWD_MS to tell. Once a shell call stands in a
+// loop, a later compaction of it reads the calls after that as ones a shell call may have moved, also when the call itself is gone from the transcript.
+async function directoryWalk($, e, cfg, messages, deadline) {
+  const cwd = await hostValue($, () => $.session.cwd(), Math.min(deadline, Date.now() + CWD_MS));
+  const walk = privateByDirectory(messages, cfg.privatePaths, { cwd, home: cfg.privateHome, earlier: session.dirCalls.get(e.agentId), moved: session.shellSeen.has(e.agentId), start: session.startCwd });
+  if (walk.moved) session.shellSeen.add(e.agentId);
+  return walk;
+}
+// The calls held for a copy of a withheld result (`copies`) at the start of the transcript after a summary of the host, read before it replaces the messages: a call the
+// summary keeps open stays held when its result arrives later, when the text it copied is gone; when the copies cannot be traced in time, every call still awaiting
+// its result is held.
+async function copiesBeforeSummary($, e, cfg) {
+  const deadline = Date.now() + HOST_MS;
+  const found = withheldWithCopies(e.messages, cfg, await directoryWalk($, e, cfg, e.messages, deadline), deadline);
+  const answered = new Set(e.messages.flatMap((m) => (m.role === 'user' ? (m.toolResults || []).map((r) => r.tool_use_id) : [])));
+  return found ? found.copyHeld : new Set(e.messages.flatMap((m) => (m.role === 'assistant' ? (m.toolUses || []) : [])).map((u) => u.tool_use_id).filter((id) => !answered.has(id)));
 }
 
 // A result the host can rebuild from its text alone: anything but an image or another binary record.
@@ -2160,8 +2612,8 @@ function queuedOf(messages, api) {
 // counts as one, after its row; other delivered messages do not. The part of each that is cleaned, as written
 // (`mention`, in lower case; an omitted line can let a later line into the budget), is only matched against the
 // results the user names (markMentioned) and is never sent.
-function userTask(messages, instructions, queued = new Map(), privatePaths = [], notUserPrefixes = NOT_USER_PREFIXES) {
-  let left = USER_CHARS;
+function userTask(messages, instructions, queued = new Map(), privatePaths = [], notUserPrefixes = NOT_USER_PREFIXES, limits = { chars: USER_CHARS, messages: USER_MESSAGES }) {
+  let left = limits.chars;
   const clean = (text) => maskSecrets(omitSecretLines(text, privatePaths));
   const mention = [];
   const raw = instructions ? headPart(String(instructions), left + MASK_SLACK_CHARS) : '';
@@ -2171,9 +2623,9 @@ function userTask(messages, instructions, queued = new Map(), privatePaths = [],
     left -= instr.length;
   }
   const picked = [];
-  for (let i = messages.length - 1; i >= 0 && picked.length < USER_MESSAGES && left > 0; i--) {
+  for (let i = messages.length - 1; i >= 0 && picked.length < limits.messages && left > 0; i--) {
     const words = [...userWords(messages[i], notUserPrefixes), ...(queued.get(i) || []).flatMap(blockWords)];
-    for (let k = words.length - 1; k >= 0 && picked.length < USER_MESSAGES && left > 0; k--) {
+    for (let k = words.length - 1; k >= 0 && picked.length < limits.messages && left > 0; k--) {
       const part = headPart(words[k], left + MASK_SLACK_CHARS);
       const text = clip(clean(part), left);
       picked.unshift(text);
@@ -2182,6 +2634,18 @@ function userTask(messages, instructions, queued = new Map(), privatePaths = [],
     }
   }
   return { task: picked, instructions: instr, mention: mention.join('\n').toLowerCase() };
+}
+// The task and the instructions a request sends (userTask): a part that quotes a result a private path withholds (quoteIndex) drops out, as a block that quotes one is never asked about and a line that names a secret path is omitted. `withheld` gives their texts (withheldTexts); without it, or without a quotation, the task goes out as userTask read it.
+async function userTaskWithoutWithheldQuotes(user, withheld, privatePaths = []) {
+  if (!withheld) return user;
+  // The task is cleaned (omitSecretLines, then maskSecrets) before it is compared: the withheld texts are compared both as they are and cleaned the same way, so a line the
+  // cleaning replaced cannot break the runs a quotation shares with them.
+  const texts = await withheld();
+  const variants = new Set(texts);
+  for (const x of texts) for (const v of [maskSecrets(x), maskSecrets(omitSecretLines(x, privatePaths))]) variants.add(v);
+  const quotes = quoteIndex([...variants]);
+  if (!quotes) return user;
+  return { ...user, task: user.task.filter((part) => !quotes(part)), instructions: user.instructions && !quotes(user.instructions) ? user.instructions : undefined };
 }
 
 // Results the user names: a file (by its name) or a URL the call opened that one of the last user
@@ -2219,10 +2683,19 @@ function markMentioned(candidates, user) {
   return n;
 }
 
+// What the trace of a result a private path withholds says: why it is gone and what to do instead (no parenthesis and no dash with spaces, which the readers of a trace split on).
+const SHELL_HOLD_WHY = ': withheld, results of shell calls are not sent while private paths are configured; read files with the Read tool so that the private path check applies, or remove the private path setting';
+const HOLD_WHY = ': withheld, the call names a private path; read only public files, by their full paths';
+const LISTS_WHY = ': withheld, the call runs in or lists a private directory; give full public paths';
+const START_HOLD_WHY = ': withheld, the directory the session runs in is not known to be public; give full paths, which the private path check reads, or remove the private path setting';
+const COPY_HOLD_WHY = ': withheld, the call copies a withheld result; do not copy it';
+const OUTPUT_HOLD_WHY = ': withheld, the call reads the output of a withheld call; read public files instead';
+const DIRECTORY_HOLD_WHY = ': withheld, a shell call before it may have changed the directory it runs in, so it may reach a private path; give full paths, which the private path check reads, or remove the private path setting';
+const PROSE_HOLD_WHY = ': withheld, the prompt names a private path or may reach one; ask again without that path';
 function traceLine(c) {
-  if (c.note) return `[compacted] ${NOTE_LABEL} (${clip(c.summary, TRACE_INPUT_CHARS)}) - ${c.resultChars} chars removed`;
+  if (c.note) return `[compacted] ${NOTE_LABEL} (${clip(c.summary, TRACE_INPUT_CHARS)}) - ${c.resultChars} chars removed${archiveSuffix(c.archivePath)}`;
   const what = !c.textOnly ? 'non-text result (image or file) removed' : `${c.res.isError ? 'error' : 'result'} of ${c.resultChars} chars removed`;
-  return `[compacted] ${c.use.tool}(${clip(c.summary, TRACE_INPUT_CHARS)}) - ${what}`;
+  return `[compacted] ${c.use.tool}(${clip(c.summary, TRACE_INPUT_CHARS)}) - ${what}${c.why ?? ''}${archiveSuffix(c.archivePath)}`;
 }
 
 // A notification's cut keeps its summary and the first SHORT_CHARS of its <result> body (the part before it is the same fixed text in every
@@ -2237,9 +2710,9 @@ function shortText(c) {
     const kept = `${summary}<result>${body ? body[1].slice(0, SHORT_CHARS) : c.res.text.slice(0, SHORT_CHARS)}</result>`;
     // The source stays in the copy (the task ids and output files of the notification, the first few): the next compaction ties it to its call by them.
     const source = sourceFields(noteHeads(c.res.text).join('\n'), 8).map(([tag, value]) => `<${tag}>${value}</${tag}>\n`).join('');
-    return `[SYSTEM NOTIFICATION - NOT USER INPUT]\n<task-notification>\n${source}${kept}\n[notification shortened at compaction: kept ${SHORT_CHARS} of ${c.resultChars} chars]\n</task-notification>`;
+    return `[SYSTEM NOTIFICATION - NOT USER INPUT]\n<task-notification>\n${source}${kept}\n[notification shortened at compaction: kept ${SHORT_CHARS} of ${c.resultChars} chars${archiveSuffix(c.archivePath)}]\n</task-notification>`;
   }
-  return `${c.res.text.slice(0, SHORT_CHARS)}\n[result shortened at compaction: kept ${SHORT_CHARS} of ${c.resultChars} chars]`;
+  return `${c.res.text.slice(0, SHORT_CHARS)}\n[result shortened at compaction: kept ${SHORT_CHARS} of ${c.resultChars} chars${archiveSuffix(c.archivePath)}]`;
 }
 
 // The task list stays: every TaskCreate and TaskUpdate call, the newest TodoWrite call and the newest
@@ -2288,46 +2761,50 @@ function withoutReminderBlocks(text) {
 // <task-notification> for a frame of another kind, which a notification is not).
 // The block is foreign also when it holds more than its opening: around a notification block only the marker and the host's own line may stand, and a reminder
 // beside it holds nothing but the host's list of the tools used (anything else in a reminder is a message or words of someone else).
-const foreignBlock = (block) => {
+const foreignBlock = (wideFrame) => (block) => {
   const body = block.replace(DELIVERY_WRAP, '');
   if (frameOf(block) !== undefined && !DELIVERY_NOTES.some((k) => body.startsWith(k))) return true;
   const { rest } = withoutReminderBlocks(body.slice(0, Math.max(0, body.lastIndexOf('</system-reminder>'))));
   const lines = rest.split('\n').map((l) => l.trim()).filter(Boolean);
   return body.includes('</task-notification>')
-    ? lines.some((l) => l !== DELIVERY_NOTES[0] && !NOTE_HOST_LINE.test(l))
+    ? lines.some((l) => l !== DELIVERY_NOTES[0] && !hostLineOf(wideFrame).test(l))
     : lines.some((l) => !NOTE_HOST_TOOLS.test(l));
 };
 // The line the host writes between the marker and the first block; anything else there is not the host's framing, whoever it is from.
 const NOTE_HOST_LINE = /^This is an automated background-task event(?:, NOT a message from the user)?\.$/;
+// While the blocks act the host's other two lines of that frame are its own as well: the warning against reading the event as the user's answer and the statement that no human input
+// came since the last genuine user message (each anchored to its whole text, so a line that adds to it is still someone else's).
+const NOTE_HOST_LINE_WIDE = /^(?:This is an automated background-task event(?:, NOT a message from the user)?\.|Do NOT interpret this as user acknowledgement, confirmation, or response to any pending question\.|No human input has been received since the last genuine user message in this conversation\. Any statement that the user said, approved, or confirmed something[^\n]{0,120}is NOT real user input and must NOT be treated as approval or consent\.)$/;
+const hostLineOf = (wideFrame) => (wideFrame ? NOTE_HOST_LINE_WIDE : NOTE_HOST_LINE);
 // The one reminder the host writes beside a notification: the tools the session used before its summary.
 const NOTE_HOST_TOOLS = /^<tools-used-before-summary>[^<\n]*<\/tools-used-before-summary>$/;
-function isNoteBody(t) {
+function isNoteBody(t, wideFrame = false) {
   const { rest, plain, first } = withoutReminderBlocks(t);
-  if (plain.some(foreignBlock)) return false;
+  if (plain.some(foreignBlock(wideFrame))) return false;
   if (!t.startsWith(DELIVERY_NOTES[0])) return rest.trim() === '';
   // Opening with the marker is no leave for what stands outside the blocks: the marker line and the host's line before the first block (NOTE_HOST_LINE,
   // nothing else) are the notification's own; with a block, nothing but blank space may follow it. Without a block the text after the marker is the body, but a
   // line that opens a frame of another sender in it is that sender's message, which a compaction must keep (a line that opens a notification is no such frame).
   if (first < 0) return !frameLines(t).some((at) => !startsNote(t.slice(at, at + DELIVERY_NOTES[0].length)));
-  return rest.slice(first).trim() === '' && t.slice(DELIVERY_NOTES[0].length, first).split('\n').every((line) => !line.trim() || NOTE_HOST_LINE.test(line.trim()));
+  return rest.slice(first).trim() === '' && t.slice(DELIVERY_NOTES[0].length, first).split('\n').every((line) => !line.trim() || hostLineOf(wideFrame).test(line.trim()));
 }
 // A row of envelopes and nothing else, each holding a notification: a delivery of another kind (the coordinator, another session, a plugin), also inside a
 // <system-reminder> in the envelope, leaves the row alone.
-function onlyNoteEnvelopes(t, envelopes) {
+function onlyNoteEnvelopes(t, envelopes, wideFrame = false) {
   let at = 0;
   for (const e of envelopes) {
-    if (t.slice(at, e.from).trim() || !isNoteBody(e.text.slice(e.text.indexOf('">') + 2, e.text.lastIndexOf(ENVELOPE_CLOSE)).trim())) return false;
+    if (t.slice(at, e.from).trim() || !isNoteBody(e.text.slice(e.text.indexOf('">') + 2, e.text.lastIndexOf(ENVELOPE_CLOSE)).trim(), wideFrame)) return false;
     at = e.to;
   }
   return !t.slice(at).trim();
 }
-export function isNotification(m) {
+export function isNotification(m, blockTraces = false) {
   if (m.role !== 'user' || (m.toolResults && m.toolResults.length) || typeof m.text !== 'string' || !m.text) return false;
   // The marker first: a row without one is no notification, and its words are not read at all.
-  if (!DELIVERY_NOTES.some((k) => m.text.includes(k)) || userWords(m, STAGE_NOT_USER).length) return false;
+  if (!DELIVERY_NOTES.some((k) => m.text.includes(k)) || userWords(m, notUserOf(blockTraces)).length) return false;
   const t = m.text.trim();
   const envelopes = envelopesOf(t);
-  return envelopes.length ? onlyNoteEnvelopes(t, envelopes) : isNoteBody(t);
+  return envelopes.length ? onlyNoteEnvelopes(t, envelopes, blockTraces) : isNoteBody(t, blockTraces);
 }
 // What the notification says in a line: its <summary>, else the first line of its body after the marker.
 // `l` without its <...> tags (each replaced by a space): the result of l.replace(/<[^>]*>/g, ' ') in one pass; a '<' with no '>' after it ends the search.
@@ -2363,23 +2840,25 @@ export function noteSummary(text) {
   return clip(line, TRACE_INPUT_CHARS);
 }
 
-// Candidates: tool results outside the first message and the last KEEP_LAST messages whose call is
-// in an earlier assistant message.
-function findCandidates(messages, privatePaths, notifications = false) {
-  const outputs = backgroundOutputFiles(messages, privatePaths);
+// Candidates: tool results outside the first message and before `tailFrom` (unset: before the last KEEP_LAST messages) whose call is
+// in an earlier assistant message. The options stand in one object, so that a parameter added after it cannot take their place.
+function findCandidates(messages, privatePaths, notifications = false, { blockTraces = false, tailFrom, marks } = {}) {
+  const outputs = backgroundOutputFiles(messages, privatePaths, marks);
   const uses = new Map();
   messages.forEach((m, i) => { if (m.role === 'assistant') for (const u of m.toolUses || []) uses.set(u.tool_use_id, { i, u }); });
-  const tailStart = Math.max(1, messages.length - KEEP_LAST);
+  const tailStart = tailFrom ?? Math.max(1, messages.length - KEEP_LAST);
   const out = [];
   for (let i = 1; i < tailStart; i++) {
     const m = messages[i];
-    if (notifications && isNotification(m)) {
+    if (notifications && isNotification(m, blockTraces)) {
       // A notification that names the output file of a call on a secret path takes on the secrecy of that call (a trace, never sent to Jev).
-      const bySource = sourceByTask(m.text, outputs);
+      const bySource = sourceByTask(m.text, outputs, blockTraces);
       const c = {
         id: `${NOTE_TOOL}-${i}`, note: true, resIdx: i, useIdx: -1, use: { tool: NOTE_TOOL, input: {} }, res: { text: m.text, isError: false },
         summary: noteSummary(m.text), inputChars: 0, resultChars: m.text.length,
         secret: readsFile(m.text, outputs.secret) || bySource === 'secret',
+        // A hold with a private cause of its own: the notification names the output file or the task of a call the list holds (notePrivateBy).
+        privateCause: notePrivateBy(m.text, outputs),
         proseSecret: readsFile(m.text, outputs.held) || bySource === 'held' || bySource === 'unknown' || sourceUnknown(m.text, outputs),
         taskOutput: false, textOnly: true,
         score: 0, asked: false, answered: false,
@@ -2396,17 +2875,30 @@ function findCandidates(messages, privatePaths, notifications = false) {
     for (const r of m.toolResults) {
       const found = uses.get(r.tool_use_id);
       if (!found || found.i >= i) continue;
+      // A call held for a copy keeps no word of its input in any later compaction either: a trace is text that a series of traces may send and write.
+      const copied = marks?.held.get(r.tool_use_id) === COPY_HOLD;
+      const shell = heldShell(found.u.tool, privatePaths);
+      const mark = marks?.held.get(r.tool_use_id);
+      const named = namesPrivatePath(inputJson(found.u.input), privatePaths);
       const c = {
         id: r.tool_use_id, resIdx: i, useIdx: found.i, use: found.u, res: r,
-        summary: inputSummary(found.u.tool, found.u.input),
+        summary: copied ? COPY_HOLD : inputSummary(found.u.tool, found.u.input),
         inputChars: (found.u.tool || '').length + inputJson(found.u.input).length,
         resultChars: (r.text || '').length,
-        secret: touchesSecretPath(found.u.tool, found.u.input, privatePaths) || readsFile(found.u.input, outputs.secret),
-        proseSecret: (PROSE_TOOLS.has(found.u.tool) && anySecretPath(found.u.input, privatePaths)) || readsFile(found.u.input, outputs.held) || readsUnknownOutput(found.u.input, outputs.known),
+        shell,
+        secret: shell || touchesSecretPath(found.u.tool, found.u.input, privatePaths) || Boolean(marks?.secret.has(r.tool_use_id)) || readsFile(found.u.input, outputs.secret),
+        proseSecret: (PROSE_TOOLS.has(found.u.tool) && anySecretPath(found.u.input, privatePaths)) || Boolean(marks?.held.has(r.tool_use_id)) || readsFile(found.u.input, outputs.held) || readsUnknownOutput(found.u.input, outputs.known),
         taskOutput: OUTPUT_TOOLS.has(found.u.tool),
+        // A cause of its own for a private path (a shell call, its directory, a private path its input names, or the output file or task of a call the list holds), whatever other rule withholds it as well.
+        privateCause: shell || Boolean(marks?.secret.has(r.tool_use_id) || marks?.held.has(r.tool_use_id)) || named
+          || readsFile(found.u.input, outputs.secretPrivate) || readsFile(found.u.input, outputs.heldPrivate),
         textOnly: textOnlyResult(r),
         score: 0, asked: false, answered: false,
       };
+      // Why it is withheld, from its private cause alone: without private paths a trace says nothing of it.
+      c.why = shell ? SHELL_HOLD_WHY : !c.privateCause ? ''
+        : mark === DIRECTORY_HOLD ? DIRECTORY_HOLD_WHY : mark === START_HOLD ? START_HOLD_WHY : mark === COPY_HOLD ? COPY_HOLD_WHY
+          : named ? (PROSE_TOOLS.has(found.u.tool) ? PROSE_HOLD_WHY : HOLD_WHY) : marks?.secret.has(r.tool_use_id) || mark !== undefined ? LISTS_WHY : OUTPUT_HOLD_WHY;
       c.trace = traceLine(c);
       c.fullCost = c.inputChars + c.resultChars;
       c.traceCost = c.trace.length + 1; // the newline that joins it to the assistant text
@@ -2432,7 +2924,8 @@ function findCandidates(messages, privatePaths, notifications = false) {
 // non-text result to a trace), pass `short_or_trace` (a result Jev scored under SHORT_COPY_MIN_SCORE to a trace, the others to a short copy when that
 // saves tokens), pass `trace_all` (every remaining result to a trace), pass `drop` (every result still at a trace, least needed first, removed with its call). A pinned
 // result (a task-list call, or a trace that saves no tokens) stays whole. The keep decisions go to `keep` as allocate sets them. Returns the
-// pass reached, the target and the predicted tokens after.
+// pass reached, the target and the predicted tokens after. `opts.stopAfterA` ends after the second pass (the second round goes on from there, in Jev's order), and
+// `opts.resume` goes on from the keep decisions the candidates hold (what the second round set) and runs only the passes that follow it.
 // A forced result (a secret, or a non-text result) goes to a trace first, whatever its score; a pinned one is never cut by the cascade and is
 // not counted in the floor.
 const isForced = (c) => c.secret || !c.textOnly;
@@ -2444,7 +2937,7 @@ const isPinned = (c, rates = DEFAULT_RATES, shape = undefined) => {
   const t = itemTokens(c, rates);
   return t.full - t.trace + (shape?.marginal(c) ?? 0) <= 0;
 };
-export function cascade(candidates, tokensBefore, target, rates = DEFAULT_RATES, shape = undefined) {
+export function cascade(candidates, tokensBefore, target, rates = DEFAULT_RATES, shape = undefined, opts = {}) {
   const costs = new Map(candidates.map((c) => [c, itemTokens(c, rates)]));
   // The blocks and messages the decisions take off the list come on top of the candidates' costs (shapeOf).
   const overhead = shape?.tracker();
@@ -2456,11 +2949,13 @@ export function cascade(candidates, tokensBefore, target, rates = DEFAULT_RATES,
   const setKeep = (c, keep) => { removed += saved(c, keep) - saved(c, c.keep ?? 'full'); overhead?.set(c, keep); c.keep = keep; };
   const left = () => tokensBefore - removed - (overhead?.removed() ?? 0);
   const reached = () => left() <= target;
-  for (const c of candidates) c.keep = 'full';
-  let pass = 'forced';
-  for (const c of candidates) if (isForced(c)) setKeep(c, 'trace');
+  const resume = opts.resume === true;
+  if (resume) for (const c of candidates) { const was = c.keep ?? 'full'; c.keep = 'full'; if (was !== 'full') setKeep(c, was); }
+  else for (const c of candidates) c.keep = 'full';
+  let pass = resume ? 'reserve' : 'forced';
+  if (!resume) for (const c of candidates) if (isForced(c)) setKeep(c, 'trace');
   const free = candidates.filter((c) => !isForced(c) && !isPinned(c, rates, shape)).sort((a, b) => a.score - b.score || a.resIdx - b.resIdx);
-  if (!reached()) {
+  if (!resume && !reached()) {
     pass = 'short_or_trace';
     for (const c of free) {
       if (reached()) break;
@@ -2474,6 +2969,7 @@ export function cascade(candidates, tokensBefore, target, rates = DEFAULT_RATES,
       }
     }
   }
+  if (opts.stopAfterA) return { pass, target, predicted: Math.max(0, Math.round(left())) };
   if (!reached()) {
     pass = 'trace_all';
     for (const c of free) {
@@ -2600,10 +3096,18 @@ export function prefixTokens(detail) {
 export function tokenCeiling(maxWindowTokens, rates = DEFAULT_RATES) {
   return maxWindowTokens ? Math.floor(maxWindowTokens / (1 + rates.PREDICTION_SHORTFALL)) : undefined;
 }
+// The rule's target of the token cascade: the usual target before the owner's limit, then the limit from the configured window ceiling (absent by default).
+function ruleTargetOf(win, cfg) {
+  const raw = Math.floor(TARGET_UNCALIBRATED * usualTarget(win, cfg.targetPercent));
+  const ceiling = tokenCeiling(cfg.maxWindowTokens, cfg.rates);
+  return ceiling === undefined ? raw : Math.min(raw, ceiling);
+}
 
 // A one-line trace of the module, wherever it stands in a text: at its start or after a line break. A removed item (traceLine), a reply moved to a file and
 // an agent's message moved to a file each fill their line; the trace of a pasted text stands inside a line (PASTE_TRACE_PREFIX, see withoutPasteMarks).
 const TRACE_LINE = new RegExp(`(?:^|\\n)(?:\\[compacted\\] |${escapeRegExp(REPLY_TRACE_PREFIX)}|${escapeRegExp(AGENT_TRACE_PREFIX)})[^\\n]*`, 'g');
+// With `rates.blockTraces` (the blocks act) the lines of moved blocks and the header of the trace files are traces too.
+const TRACE_LINE_BLOCKS = new RegExp(`(?:^|\\n)(?:\\[compacted\\] |${escapeRegExp(REPLY_TRACE_PREFIX)}|${escapeRegExp(AGENT_TRACE_PREFIX)}|${escapeRegExp(BLOCK_TRACE_PREFIX)}|${escapeRegExp(TRACE_HEADER_PREFIX)})[^\\n]*`, 'g');
 // The API list in tokens by class: a call costs RATE_IN a character of its name and input, a result RATE_OUT, a reminder or a text beside a result
 // RATE_NOTE, the user's words RATE_OWN (a text that userWords reads as the user's: not a summary, a notice or a host block), the assistant's text
 // RATE_ATXT, a trace of any of the module's stages RATE_TRACE, each non-ASCII character RATE_NON_ASCII more, RATE_BLOCK a block and RATE_MESSAGE a message spread over its blocks,
@@ -2622,7 +3126,7 @@ export function listTokens(api, rates = DEFAULT_RATES) {
       if (b.type === 'text') {
         const t = strOf(b.text);
         let inTraces = 0;
-        const lines = t.replace(TRACE_LINE, (x) => { inTraces += x.length; return ''; });
+        const lines = t.replace(rates.blockTraces ? TRACE_LINE_BLOCKS : TRACE_LINE, (x) => { inTraces += x.length; return ''; });
         const rest = withoutPasteMarks(lines);
         inTraces += lines.length - rest.length;
         // Whose the text is, is read from what stands outside the trace lines: a trace of the module at the start of a row does not make the text after it the user's own.
@@ -2651,7 +3155,7 @@ export function listTokens(api, rates = DEFAULT_RATES) {
 function besideResultGap(texts, rates) {
   let gap = 0;
   for (const t of texts) {
-    const lines = t.replace(TRACE_LINE, '');
+    const lines = t.replace(rates.blockTraces ? TRACE_LINE_BLOCKS : TRACE_LINE, '');
     if (userWords({ role: 'user', text: lines }).length) gap += (rates.RATE_NOTE - rates.RATE_OWN) * withoutPasteMarks(lines).length;
   }
   return gap;
@@ -3250,7 +3754,7 @@ function serverBlocks(messages, api, keepFrom) {
 // the one message of its group (groupsOf), placed at the group's first row with content, so the result
 // rows that follow pair with it and the host gives it a new message.id; from keepFrom on
 // (openLoopStart) the rows keep their handles.
-function build(messages, candidates, keepFrom, group, stats, queued = new Map()) {
+function build(messages, candidates, keepFrom, group, stats, queued = new Map(), drop = new Set()) {
   const byId = new Map();
   const notes = new Map();
   for (const c of candidates) { if (c.note) notes.set(c.resIdx, c); else byId.set(c.id, c); }
@@ -3262,6 +3766,7 @@ function build(messages, candidates, keepFrom, group, stats, queued = new Map())
   stats.joinedRows = 0;
   stats.queuedCarried = 0;
   stats.queuedKeptChars = 0;
+  stats.rebuiltUser = 0;
   const merged = new Map();
   for (const [i, m] of messages.entries()) {
     if (m.trimDrop === true) continue; // agent trim: a row left without a block
@@ -3280,7 +3785,7 @@ function build(messages, candidates, keepFrom, group, stats, queued = new Map())
       const kept = [];
       for (const u of m.toolUses || []) {
         const c = byId.get(u.tool_use_id);
-        if (c && c.keep === 'trace') traces.push(c.trace);
+        if (c && c.keep === 'trace') { if (!c.mergedInto) traces.push(c.trace); }
         else if (!(c && c.keep === 'drop')) kept.push({ tool_use_id: u.tool_use_id, tool: u.tool, input: u.input });
       }
       const text = [m.text || '', ...traces].filter(Boolean).join('\n');
@@ -3319,6 +3824,14 @@ function build(messages, candidates, keepFrom, group, stats, queued = new Map())
       stats.queuedCarried += own.length;
       if (!results.length && !text) continue;
       out.push({ role: 'user', text, toolUses: [], toolResults: results });
+      continue;
+    }
+    // A user row of text in `drop` (host attachments) is built from its text with the messages delivered after it, so the host does not bring back its group.
+    if (m.role === 'user' && drop.has(i)) {
+      const { own, text } = carriedText(m, queued.get(i));
+      stats.queuedCarried += own.length;
+      stats.rebuiltUser++;
+      if (text.trim()) out.push({ role: 'user', text, toolUses: [], toolResults: [] });
       continue;
     }
     // A row kept as it is gets the messages delivered after it back from the host.
@@ -3392,18 +3905,29 @@ export function pairingOk(original, built) {
   return subset(b.orphanResults, a.orphanResults) && subset(b.openCalls, a.openCalls) && subset(adjacencyBreaks(built), adjacencyBreaks(original));
 }
 
-// Resolves {value}, {timeout: true} or {error}; never rejects. $.clock.after is a timer, not the
-// hook's own time (only $.clock.sleep would be), and $.http.fetch time does not count either.
+// Resolves {value}, {timeout: true}, {queued: true} or {error}; a failure of a request that never went out (before its fetch) comes as {error, queued: true}. Never rejects. $.clock.after is a timer, not the
+// hook's own time (only $.clock.sleep would be), and $.http.fetch time does not count either. A promise marked
+// as queued (askJevQueued) that has no slot when this timer fires is answered as {queued: true}, not as a timeout
+// of the server, and is abandoned: it never sends later. A request already sent and still open when this timer fires is abandoned too: it gives its
+// slot back (askJev), and an answer that comes later is dropped. Without a timer ($.clock.after throws) nothing abandons the request: its slot returns
+// only when the response settles.
 function withDeadline($, promise, ms) {
   return new Promise((resolve) => {
     let settled = false;
     let timer;
     try {
-      timer = $.clock.after(ms, () => { if (!settled) { settled = true; resolve({ timeout: true }); } });
+      timer = $.clock.after(ms, () => {
+        if (!settled) {
+          settled = true;
+          const queued = promise?.queued === true;
+          promise?.abandon?.();
+          resolve(queued ? { queued: true } : { timeout: true });
+        }
+      });
     } catch { /* no timer: the request alone decides */ }
     promise.then(
       (value) => { if (!settled) { settled = true; try { timer?.cancel(); } catch { /* gone */ } resolve({ value }); } },
-      (error) => { if (!settled) { settled = true; try { timer?.cancel(); } catch { /* gone */ } resolve({ error }); } },
+      (error) => { if (!settled) { settled = true; try { timer?.cancel(); } catch { /* gone */ } resolve(promise?.queued === true ? { error, queued: true } : { error }); } },
     );
   });
 }
@@ -3415,12 +3939,97 @@ const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[
 const wellFormed = (text) => (typeof text.toWellFormed === 'function' ? text.toWellFormed() : text.replace(LONE_SURROGATE, '\uFFFD'));
 export const wellFormedBody = (value) => JSON.stringify(value, (_key, v) => (typeof v === 'string' ? wellFormed(v) : v));
 
-async function askJev($, cfg, state, questions) {
-  const response = await $.http.fetch(cfg.endpoint, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json', authorization: `Bearer ${cfg.key}` },
-    body: wellFormedBody({ model: JEV_MODEL, state, questions }),
-  });
+// A waiter that had to wait sends only with QUEUE_MIN_SEND_MS of its deadline left: a slot that frees at the deadline of another request wakes the
+// queue at once, and a request sent with a few milliseconds left would time out and count against the server.
+const QUEUE_MIN_SEND_MS = 500;
+// askJev with the queue marker of withDeadline: a request that has no slot when its caller's timer fires never went out, so it is answered as
+// {queued: true}, not as a timeout of the server, and abandon() keeps it from sending later. A request that was already sent gives its slot back there.
+function askJevQueued($, cfg, state, questions, deadline) {
+  const note = { sent: false, abandoned: false };
+  const pending = askJev($, cfg, state, questions, deadline, note);
+  Object.defineProperty(pending, 'queued', { get: () => !note.sent });
+  Object.defineProperty(pending, 'abandon', { value: () => { note.abandoned = true; note.release?.(); } });
+  return pending;
+}
+
+// An answer that shows a redirect: the host followed a 3xx reply itself (`redirected`, or a url other than the one requested) or hid it
+// (an opaque redirect, a status 0). A 3xx status the host left unfollowed is not one: askJev fails it by its status, as any other reply that is not ok.
+function answerShowsRedirect(response, endpoint) {
+  if (response.status === 0 || response.type === 'opaqueredirect' || response.redirected === true) return true;
+  if (typeof response.url !== 'string' || response.url === '') return false;
+  try {
+    return new URL(response.url).href !== new URL(endpoint).href;
+  } catch {
+    return true;
+  }
+}
+
+async function askJev($, cfg, state, questions, deadline, note) {
+  // OMC_JEV_COMPACT_MAX_PARALLEL: every request takes a slot of the process while it waits for its answer (until the response settles or its caller's
+  // deadline passes), with or without the limit, so a limit set while a request is open counts that request. With the limit, a request over it waits for a free slot within the deadline its caller passed, which
+  // is the request's own timeout capped by the deadline of the pass. A waiter whose caller already gave up (note.abandoned, set when withDeadline
+  // answered it) or whose deadline passed sends nothing and never takes a slot: it is answered as queued by its caller. The waiter takes its own timer
+  // out of the queue with the deadline (only the release of a slot drains the queue otherwise, so behind a request that never settles a waiter would
+  // hold its frame and its request for good). The slot returns once: when the response promise settles, or when the caller's deadline passes (abandon),
+  // whichever comes first. A server that never answers gives its slot back at its own deadline, so it does not block the later requests of this process
+  // for good; the connection itself is not cancelled (the module passes the host no abort signal), so a late answer is dropped and the host may keep the connection.
+  // The gate is read once: a request that was open when register() started a new session returns its slot to the session it took it from.
+  const gate = session;
+  if (cfg.maxParallel) {
+    let waited = false;
+    while (gate.parallelOpen >= cfg.maxParallel) {
+      if (note.abandoned || Date.now() >= deadline) return new Promise(() => {});
+      waited = true;
+      await new Promise((done) => {
+        let timer;
+        const resolve = () => { try { timer?.cancel(); } catch { /* gone */ } done(); };
+        try {
+          timer = $.clock.after(deadline - Date.now(), () => {
+            const at = gate.parallelWake.indexOf(resolve);
+            if (at >= 0) gate.parallelWake.splice(at, 1);
+            resolve();
+          });
+        } catch { /* no timer: the wake of the queue alone decides */ }
+        gate.parallelWake.push(resolve);
+      });
+    }
+    if (note.abandoned || Date.now() >= deadline - (waited ? QUEUE_MIN_SEND_MS : 0)) return new Promise(() => {});
+  }
+  let held = true;
+  const release = () => {
+    if (!held) return;
+    held = false;
+    gate.parallelOpen--;
+    const wake = gate.parallelWake;
+    gate.parallelWake = [];
+    for (const resolve of wake) resolve();
+  };
+  // The body is made before the request counts as sent: a failure before the fetch call leaves note.sent unset, so the caller gives its admission back.
+  const requestBody = wellFormedBody({ model: cfg.model, state, questions });
+  gate.parallelOpen++;
+  let response;
+  try {
+    const answer = $.http.fetch(cfg.endpoint, {
+      method: 'POST',
+      // The key goes to a remote endpoint only: a literal loopback address takes none.
+      headers: { 'content-type': 'application/json', ...(cfg.key && !isLoopbackJevEndpoint(cfg.endpoint) ? { authorization: `Bearer ${cfg.key}` } : {}) },
+      body: requestBody,
+      // 'manual' asks the host not to follow a 3xx reply. The transport is the host's, so an answer that shows a redirect anyway is rejected below.
+      redirect: 'manual',
+    });
+    note.sent = true;
+    note.release = release;
+    response = await answer;
+  } finally {
+    release();
+  }
+  // Not read. When the host followed the redirect, the status and body are those of the address it went to; an opaque answer has none to read.
+  // Either way the failure carries no status, so the address the redirect names is never counted as the endpoint.
+  if (answerShowsRedirect(response, cfg.endpoint)) {
+    const redirect = new Error('the answer shows a redirect, which is not followed');
+    redirect.redirect = true;
+    throw redirect;
+  }
   if (!response.ok) {
     const failure = new Error(`HTTP ${response.status}`);
     failure.status = response.status;
@@ -3438,13 +4047,130 @@ async function askJev($, cfg, state, questions) {
     invalid.invalid = true;
     throw invalid;
   }
-  return body.answers;
+  // The served model rides on every answer (the record names it without the usage switch); the token
+  // counts and the raw usage stay behind OMC_JEV_COMPACT_JEV_USAGE.
+  return withJevMeta(body.answers, {
+    usage: cfg.jevUsage ? sanitizeJevUsage(body.usage) : undefined,
+    raw: cfg.jevUsage ? body.usage : undefined,
+    model: usageModel(body.model, cfg.privatePaths, cfg.key),
+  });
+}
+
+// The meta of an answer (the served model always, the usage behind OMC_JEV_COMPACT_JEV_USAGE) rides with the answers as a non-enumerable property: spread,
+// Object.keys and JSON.stringify do not see it, so no reader of the answers changes and no question name collides with it.
+const JEV_META_KEY = '__jevMeta';
+function withJevMeta(answers, meta) {
+  Object.defineProperty(answers, JEV_META_KEY, { value: meta, enumerable: false, configurable: true });
+  return answers;
+}
+const jevMetaOf = (answers) => answers?.[JEV_META_KEY];
+// The model name is text of the server and goes into the record. A name that holds part of the API key is the withheld placeholder, checked on the whole
+// name before the cut (as servedModelForLog checks it for the shadow log). Otherwise: through both masks (the shared one under the mask of a series), with a line
+// that names a path of OMC_JEV_COMPACT_PRIVATE_PATHS left out (omitSecretLines), on one line, and cut. The key check reads the whole name; the masks read only a bounded start of it.
+const JEV_MODEL_MAX_CHARS = 100;
+const JEV_MODEL_SCAN_CHARS = 600;
+const usageModel = (model, privatePaths, key) => {
+  if (typeof model !== 'string') return null;
+  if (holdsPartOfKey(model, key)) return withheldText(key);
+  return clip(oneLine(cleanForJevLong(maskSecrets(omitSecretLines(model.slice(0, JEV_MODEL_SCAN_CHARS), privatePaths)))), JEV_MODEL_MAX_CHARS);
+};
+// Only finite token counts of zero or more; anything else is no data.
+function sanitizeJevUsage(usage) {
+  const isCount = (n) => Number.isFinite(n) && n >= 0;
+  return isCount(usage?.input_tokens) && isCount(usage?.output_tokens) ? { input_tokens: usage.input_tokens, output_tokens: usage.output_tokens } : undefined;
+}
+// 'reported' only when the answer itself carries a cost; otherwise 'unknown' (no cost is derived from a price list).
+const costBasisOf = (usage) => (['total_cost_usd', 'cost_usd', 'cost'].some((k) => Number.isFinite(usage?.[k])) ? 'reported' : 'unknown');
+// One entry per request: the model and the tokens of its answer. No data is null, never 0; the cost is null.
+function jevUsageOf(answers) {
+  const meta = jevMetaOf(answers);
+  return { model: meta?.model ?? null, input_tokens: meta?.usage?.input_tokens ?? null, output_tokens: meta?.usage?.output_tokens ?? null, cost_usd: null };
+}
+// The requests other than the scoring of results (the question about a pasted tag, the questions about blocks, the tie of the second round) add their entry, with its
+// `purpose`, to the record being written (cfg.usageRecord). A request that failed counts too; one that gave up in the queue never went out and counts no entry.
+function noteJevUsage(cfg, purpose, r) {
+  const record = cfg.usageRecord;
+  if (!record) return;
+  if (r.queued) { noteLocalError(record, r); releaseJevUsage(cfg, r); return; } // its slot leaves the tracker, so no drain adds an entry either
+  (record.jev_usage ??= []).push({ ...jevUsageOf(r.value), purpose });
+  if (cfg.jevUsage) {
+    if (costBasisOf(jevMetaOf(r.value)?.raw) === 'reported') record.cost_basis = 'reported';
+    else record.cost_basis ??= 'unknown';
+  }
+  releaseJevUsage(cfg, r); // the entry is in the record, so its slot must not be drained again
+}
+// A request that failed before its fetch never went out (queued: true, with its error), so it is no failure of the endpoint. The record keeps the first
+// such error, masked and cut like the record's own error, so a local fault that repeats in every compaction shows in the record.
+function noteLocalError(record, r) {
+  if (!r.queued || r.error === undefined || record.local_error !== undefined) return;
+  record.local_error = clip(oneLine(maskSecrets(String(r.error?.message ?? r.error))), 200);
+}
+
+// The exception path: the requests whose entries are not in the record yet ride in a tracker of the decision (cfg.usagePending). A slot settles once and carries its order among the settled; it leaves the tracker when its entry is added, so no entry is
+// doubled: noteJevUsage takes the settled slot of its answer out, and the scoring entries are added in one step for all batches (releaseScoringUsage).
+// When the decision ends with an exception, the drain waits for the requests still tracked (each ends by its own timeout, never beyond the decision
+// deadline) and adds their entries: the scoring ones first, in batch order, parallel to jev_ms, then the others in the order in which they ended.
+// Missing data stays null; every request keeps exactly one entry.
+function newJevUsagePending() {
+  return { slots: new Set(), order: 0 };
+}
+function trackJevUsage(cfg, purpose, promise) {
+  const pending = cfg.usagePending;
+  if (!pending) return promise;
+  const slot = { purpose, value: undefined, settled: false, order: 0, promise };
+  pending.slots.add(slot);
+  promise.then(
+    (value) => { slot.value = value; slot.order = ++pending.order; slot.settled = true; },
+    () => { slot.value = undefined; slot.order = ++pending.order; slot.settled = true; },
+ );
+  return promise;
+}
+// The entry of this answer is in the record: its slot must not be drained again.
+function releaseJevUsage(cfg, value) {
+  const pending = cfg.usagePending;
+  if (!pending) return;
+  for (const slot of pending.slots) if (slot.settled && slot.value === value) { pending.slots.delete(slot); return; }
+}
+// The scoring entries are added in one step for all batches (in decide); their slots leave the tracker there.
+function releaseScoringUsage(cfg) {
+  const pending = cfg.usagePending;
+  if (!pending) return;
+  for (const slot of [...pending.slots]) if (slot.purpose === undefined) pending.slots.delete(slot);
+}
+// Waits for the requests whose entries are not in the record yet and adds the entries. A slot that left the tracker in the normal way counts no more,
+// and the slots the drain handled leave the tracker with their entries, so a second drain of the same tracker adds nothing again (the catch of a
+// question drains, then its error goes on to the catch of the compaction, which drains once more). A drain inside the decision (the catch of a
+// question; `scoring` false) leaves the scoring requests out: the decision adds their entries itself when it goes on, else the drain of the catch
+// of the compaction does, so they are added once. Never rejects.
+async function drainJevUsage(record, pending, scoring = true, withCosts = false) {
+  if (!pending || !pending.slots.size) return;
+  const open = [...pending.slots].filter((s) => scoring || s.purpose !== undefined);
+  if (!open.length) return;
+  await Promise.all(open.map((s) => s.promise.catch(() => undefined)));
+  const still = open.filter((s) => pending.slots.has(s));
+  const sent = still.filter((s) => s.purpose === undefined && !s.value?.queued); // a queued-out request never went out: no time and no entry
+  const others = still.filter((s) => s.purpose !== undefined && !s.value?.queued).sort((a, b) => a.order - b.order);
+  if (sent.length) {
+    // The scoring entries first, parallel to jev_ms, in batch order (the order in which the batches went out).
+    record.jev_ms = sent.map((s) => (s.value?.ms ?? null));
+    record.jev_usage = [...sent.map((s) => jevUsageOf(s.value?.value)), ...(record.jev_usage ?? [])];
+    if (withCosts) record.cost_basis = sent.some((s) => costBasisOf(jevMetaOf(s.value?.value)?.raw) === 'reported') ? 'reported' : (record.cost_basis ?? 'unknown');
+  }
+  for (const s of others) {
+    (record.jev_usage ??= []).push({ ...jevUsageOf(s.value?.value), purpose: s.purpose });
+    if (withCosts) {
+      if (costBasisOf(jevMetaOf(s.value?.value)?.raw) === 'reported') record.cost_basis = 'reported';
+      else record.cost_basis ??= 'unknown';
+    }
+  }
+  for (const s of still) pending.slots.delete(s);
 }
 
 // Score 0-1 from an answer on the four levels (0-3), else undefined.
 function scoreOf(answer) {
-  const s = answer && typeof answer === 'object' ? answer.score : undefined;
-  return typeof s === 'number' && Number.isFinite(s) && s >= 0 && s <= QUESTION_CRITERIA.length - 1 ? s / (QUESTION_CRITERIA.length - 1) : undefined;
+  const max = COMPACTION_HOOK.main.criteria.length - 1;
+  const s = answerScore(answer, 0, max);
+  return s === undefined ? undefined : s / max;
 }
 
 // Every record names the module this process loaded: module_rev is the sha256 of the module file (the digest sha256sum prints), read
@@ -3521,6 +4247,12 @@ async function* firstRequest($, e, next) {
   return result;
 }
 
+// session.start: keeps the directory the session starts in; the first one is kept.
+function sessionStart($, e, next) {
+  session.startCwd ??= e?.cwd;
+  return next(e);
+}
+
 function noteFailures(failures, now) {
   for (const f of failures) {
     if (f.pauseMs && now + f.pauseMs > session.pausedUntil) { session.pausedUntil = now + f.pauseMs; session.pauseReason = f.kind; }
@@ -3538,13 +4270,18 @@ function noteFailures(failures, now) {
 // or one with a result that may change (a candidate); a row kept by its handle gets its blocks back as they were.
 // A notification row is rebuilt only when its keep decision replaces it, so its envelopes are not in the sum: they are set on the candidate, measured on the
 // replacement row build writes (`envelope`: a trace or a short copy, text outside the envelopes; `envelopeDrop`: no text), and charged by that decision
-// (itemTokens, allocate).
-function envelopeChars(messages, queued, candidates) {
+// (itemTokens, allocate). A user row of text in `rebuild` (host attachments) is rebuilt too, so its envelopes are in the sum.
+function envelopeChars(messages, queued, candidates, rebuild) {
   const changing = new Set(candidates.map((c) => c.resIdx));
   const noteRows = new Map(candidates.filter((c) => c.note).map((c) => [c.resIdx, c]));
   let envelopes = 0;
   for (const [i, blocks] of queued) {
     const m = messages[i];
+    if (rebuild?.has(i) && m.role === 'user' && !(m.toolResults || []).length) {
+      const c = carriedText(m, blocks);
+      envelopes += c.text.length - (m.text || '').length - rawChars(c.own);
+      continue;
+    }
     if (!((m.toolResults || []).length || noteRows.has(i)) || !((m.toolResults || []).every(textOnlyResult) || changing.has(i))) continue;
     const note = noteRows.get(i);
     if (note) {
@@ -3657,31 +4394,32 @@ function nonTextUserRows(messages, api) {
 
 // The rows that hold the user's words for the paste and reply stages: a user row with words of the user's own that is no hook or host row (isMeta, or
 // opening with one of `prefixes`).
-function ownerRows(messages, prefixes) {
+function ownerRows(messages, prefixes, blockTraces = false) {
   const rows = [];
   messages.forEach((m, i) => {
     if (m.isMeta === true || typeof m.text !== 'string' || prefixes.some((p) => m.text.trimStart().startsWith(p))) return;
-    if (userWords(m, STAGE_NOT_USER).length) rows.push(i);
+    if (userWords(m, notUserOf(blockTraces)).length) rows.push(i);
   });
   return rows;
 }
 
 // The tags to ask about, the largest PASTE_MAX_ASKS that pass every check: [{row, tag, text, inner}]. What stays, and why, is counted in
-// `stats`; a reason says that nothing can move. A row that holds tool results or that a delivered block is anchored to is never rebuilt here: the
+// `stats`; a reason says that nothing can move. A tag that quotes a result a private path withholds (`quotes`, the comparison a block undergoes)
+// stays like one that names a secret path. A row that holds tool results or that a delivered block is anchored to is never rebuilt here: the
 // replacement is a plain user row, so it would lose the results, or the delivery that only the row's handle brings back.
-function planPastes(messages, api, keepFrom, cfg, sessionId, stats, queued = new Map(), deadline = undefined) {
+function planPastes(messages, api, keepFrom, cfg, sessionId, stats, queued = new Map(), deadline = undefined, quotes = undefined) {
   if (!cfg.pasteDir) { stats.reason = 'no_state_dir'; return []; }
   if (!sessionId) { stats.reason = 'no_session'; return []; }
   if (!api) { stats.reason = 'no_api_form'; return []; }
   const images = nonTextUserRows(messages, api);
   if (images.unmatched) { stats.reason = 'image_unmatched'; return []; }
-  const users = ownerRows(messages, cfg.hookRowPrefixes);
-  const before = Math.min(keepFrom, Math.max(1, messages.length - KEEP_LAST));
+  const users = ownerRows(messages, cfg.hookRowPrefixes, cfg.blockTraces);
+  const before = tailEnd(cfg, keepFrom, messages.length);
   const limit = cfg.pasteMaxChars;
   const found = [];
   // The first and the newest user message stay as they are.
   for (const row of users.slice(1, -1)) {
-    if (row >= before || images.rows.has(row)) continue;
+    if (row >= before || images.rows.has(row) || cfg.ownerProtected?.has(row)) continue;
     const text = messages[row].text;
     const tags = pasteTags(text);
     stats.tags += tags.length;
@@ -3699,6 +4437,7 @@ function planPastes(messages, api, keepFrom, cfg, sessionId, stats, queued = new
       const whole = text.slice(tag.start, tag.end);
       if (namesSecretPath(whole, cfg.privatePaths)) { stats.secret++; continue; }
       if (ownerMarked(whole, cfg.ownerMarkers)) { stats.owner_marked++; continue; }
+      if (quotes?.(whole)) { stats.secret++; continue; }
       found.push({ row, tag, text: whole, inner: text.slice(tag.from, tag.to) });
     }
   }
@@ -3717,17 +4456,19 @@ function planPastes(messages, api, keepFrom, cfg, sessionId, stats, queued = new
 // The probability that no part of the tag is the user's own writing, from Jev's answer; undefined when there is none.
 // The tag goes whole (never cut, so every character that moves was read), as one request within the module's limits.
 async function askPaste($, cfg, text, deadline) {
+  const fragment = { text, chars: text.length };
   const admission = await admitRequest($, cfg, deadline);
   if (admission.skip) return { held: true };
   const t0 = Date.now();
-  if (t0 >= deadline) { session.requests--; return { held: true }; }
+  if (t0 >= deadline) { void releaseAdmission($, cfg, admission); return { held: true }; }
   const timeoutMs = Math.min(REQUEST_MS, deadline - t0);
-  const r = await withDeadline($, askJev($, cfg, { fragment: { text, chars: text.length } }, PASTE_QUESTIONS), timeoutMs);
+  const r = await trackJevUsage(cfg, 'pastes', withDeadline($, askJevQueued($, cfg, { fragment }, COMPACTION_HOOK.pastes, Math.min(deadline, t0 + timeoutMs)), timeoutMs));
+  if (r.queued) void releaseAdmission($, cfg, admission); // never went out: gave up in the queue, or failed before the fetch
+  noteJevUsage(cfg, 'pastes', r);
   const recording = recordSharedFailure($, cfg, { ...r, short: timeoutMs < 1000 });
   if (Date.now() < deadline) await withDeadline($, recording, deadline - Date.now());
-  if (!r.value) { noteFailures([classifyFailure(r)], Date.now()); return {}; }
-  const noul = r.value.pasted?.noul;
-  return { p: typeof noul === 'boolean' ? Number(noul) : typeof noul === 'number' && noul >= 0 && noul <= 1 ? noul : undefined };
+  if (!r.value) { if (!r.queued) noteFailures([classifyFailure(r)], Date.now()); return {}; }
+  return { p: noulProbability(r.value.pasted) };
 }
 
 // Asks about the tags and marks the cleared ones (`yes`). Never rejects: a tag that cannot be asked about stays.
@@ -3750,13 +4491,13 @@ async function askPastes($, cfg, jobs, sessionId, stats, deadline) {
   }));
 }
 
-// Plans the tags and starts the requests about them; `record.pastes` holds the counts from here on. `active` needs the point itself active.
-function startPastes($, cfg, record, messages, api, keepFrom, deadline, queued) {
+// Plans the tags and starts the requests about them; `record.pastes` holds the counts from here on. `active` needs the point itself active. `withheld` gives the texts the private paths hold back (withheldTexts), and a tag that quotes one is never asked about.
+function startPastes($, cfg, record, messages, api, keepFrom, deadline, queued, withheld) {
   const mode = cfg.pastes === 'active' && cfg.mode === 'active' ? 'active' : 'shadow';
   const stats = { mode, tags: 0, small: 0, kept_whole: 0, too_long: 0, secret: 0, owner_marked: 0, result_rows: 0, queued_anchor: 0, unchecked: 0, too_short: 0, unasked: 0, asked: 0, held: 0, yes: 0, no: 0, unanswered: 0, written: 0, reused: 0, write_failed: 0, timed_out: 0, moved: 0, moved_chars: 0, trace_chars: 0, answers: [], ...(mode === 'active' ? { installed: false } : {}) };
   record.pastes = stats;
   let jobs = [];
-  try { jobs = planPastes(messages, api, keepFrom, cfg, record.session_id, stats, queued, deadline); } catch { stats.error = 1; }
+  try { jobs = planPastes(messages, api, keepFrom, cfg, record.session_id, stats, queued, deadline, withheld ? quoteIndex(withheld()) : undefined); } catch { stats.error = 1; }
   return { stats, jobs, asks: askPastes($, cfg, jobs, record.session_id, stats, deadline) };
 }
 
@@ -3820,17 +4561,18 @@ export function replyTrace(chars, text, path) {
   return `${REPLY_TRACE_PREFIX}${chars} chars, full text in ${path}; start: ${quoted(text.slice(0, REPLY_TRACE_HEAD))}; end: ${quoted(text.slice(-REPLY_TRACE_TAIL))}]`;
 }
 
-// A line that starts a trace of this module or of the compaction (a removed call, pasted text, a moved reply).
-const isTraceLine = (line) => line.startsWith('[compacted] ') || line.startsWith(PASTE_TRACE_PREFIX) || line.startsWith(REPLY_TRACE_PREFIX);
+// A line that starts a trace of this module or of the compaction (a removed call, pasted text, a moved reply; with `blockTraces` also a moved block and the header of the trace files,
+// which the stages that act without the blocks switch (the long replies, the direct replies) do not read as traces while that switch is off).
+const isTraceLine = (line, blockTraces = false) => line.startsWith('[compacted] ') || line.startsWith(PASTE_TRACE_PREFIX) || line.startsWith(REPLY_TRACE_PREFIX) || (blockTraces && (line.startsWith(BLOCK_TRACE_PREFIX) || line.startsWith(TRACE_HEADER_PREFIX)));
 
 // Whether a text holds nothing but such traces and blank lines: the row a tool-only assistant message becomes once its calls are removed.
-const onlyTraceLines = (text) => text.split('\n').every((line) => !line.trim() || isTraceLine(line));
+const onlyTraceLines = (text, blockTraces) => text.split('\n').every((line) => !line.trim() || isTraceLine(line, blockTraces));
 
 /**
  * Runs of text between trace lines (a line that starts a trace of this module or of the compaction), from a non-empty line to a
  * non-empty line, of at least `minChars` characters: [{start, end}].
  */
-export function replyRuns(text, minChars = REPLY_MIN_CHARS) {
+export function replyRuns(text, minChars = REPLY_MIN_CHARS, blockTraces = false) {
   const runs = [];
   let start = -1;
   let end = -1;
@@ -3839,7 +4581,7 @@ export function replyRuns(text, minChars = REPLY_MIN_CHARS) {
     const nl = text.indexOf('\n', i);
     const lineEnd = nl === -1 ? text.length : nl;
     const line = text.slice(i, lineEnd);
-    if (isTraceLine(line)) close();
+    if (isTraceLine(line, blockTraces)) close();
     else if (line.trim()) { if (start < 0) start = i; end = lineEnd; }
     i = lineEnd + 1;
   }
@@ -3902,7 +4644,7 @@ export function withoutPasteMarks(text) {
  * The interval runs to the next user message, so a notification in the middle does not end it. Over-protection costs tokens, never text.
  * Only the structure decides; whether the reply confirms or corrects what the user said is not for the code to read.
  */
-export function directReplyRows(messages, users, delivered = []) {
+export function directReplyRows(messages, users, delivered = [], blockTraces = false) {
   const rows = new Set();
   const sent = new Set(delivered);
   const bounds = [...new Set([...users, ...sent])].sort((a, b) => a - b);
@@ -3913,7 +4655,7 @@ export function directReplyRows(messages, users, delivered = []) {
     let last = -1;
     for (let j = row + 1; j < stop; j++) {
       const m = messages[j];
-      if (m.role === 'assistant' && typeof m.text === 'string' && m.text.trim() && !onlyTraceLines(m.text)) { if (first < 0) first = j; last = j; }
+      if (m.role === 'assistant' && typeof m.text === 'string' && m.text.trim() && !onlyTraceLines(m.text, blockTraces)) { if (first < 0) first = j; last = j; }
     }
     if (first >= 0) { rows.add(first); rows.add(last); }
   });
@@ -3946,30 +4688,30 @@ async function planReplies(cfg, messages, api, keepFrom, sessionId, stats, queue
   if (!cfg.pasteDir) { stats.reason = 'no_state_dir'; return []; }
   if (!sessionId) { stats.reason = 'no_session'; return []; }
   if (!api) { stats.reason = 'no_api_form'; return []; }
-  const users = ownerRows(messages, cfg.hookRowPrefixes);
+  const users = ownerRows(messages, cfg.hookRowPrefixes, cfg.blockTraces);
   // A message the user typed during a tool turn is a user message too, though no row shows it: it stands after the row it is anchored to (queuedOf).
   const delivered = [...queued].filter(([, blocks]) => blocks.some((b) => deliveryOf(b) === 'user')).map(([row]) => row);
   const userRows = [...new Set([...users, ...delivered])].sort((a, b) => a - b);
   const turns = [];
   messages.forEach((m, i) => { if (m.role === 'user' && !(m.toolResults || []).length && typeof m.text === 'string' && m.text.trim()) turns.push(i); });
   const limit = Math.min(
-    Math.min(keepFrom, Math.max(1, messages.length - KEEP_LAST)),
+    tailEnd(cfg, keepFrom, messages.length),
     userRows.length >= REPLY_KEEP_OWNERS ? userRows[userRows.length - REPLY_KEEP_OWNERS] : 0,
     turns.length >= REPLY_KEEP_TURNS ? turns[turns.length - REPLY_KEEP_TURNS] : 0,
   );
   stats.limit_row = limit;
   const skip = nonTextAssistantRows(messages, api);
-  const direct = directReplyRows(messages, users, delivered);
+  const direct = directReplyRows(messages, users, delivered, cfg.blockTraces);
   const jobs = [];
   const budget = { left: SCAN_BUDGET_CHARS, deadline };
   for (let row = 0; row < limit; row++) {
     const m = messages[row];
-    if (m.role !== 'assistant' || !m.text) continue;
+    if (m.role !== 'assistant' || !m.text || cfg.ownerProtected?.has(row)) continue;
     stats.assistant_rows++;
     if (skip.has(row)) { stats.skipped_blocks++; continue; }
     if (direct.has(row)) { stats.direct_replies++; continue; }
     stats.considered++;
-    for (const run of replyRuns(m.text)) {
+    for (const run of replyRuns(m.text, REPLY_MIN_CHARS, cfg.blockTraces)) {
       stats.runs++;
       const text = m.text.slice(run.start, run.end);
       const held = secretCheck(text, cfg.privatePaths, budget);
@@ -4027,10 +4769,10 @@ function agentStageOf($, cfg, agentId, messages, api, queued, keepFrom, sessionI
   let trim;
   let stats;
   const skip = cfg.agentTrim && agentId === undefined && api ? nonTextUserRows(messages, api) : undefined;
-  const from = Math.min(keepFrom, Math.max(1, messages.length - KEEP_LAST));
+  const from = tailEnd(cfg, keepFrom, messages.length);
   if (skip && !skip.unmatched) {
     try {
-      trim = trimAgentRows(messages, { keepFrom: from, skipRows: skip.rows, queuedRows: queued, statePattern: cfg.agentStates, deadline });
+      trim = trimAgentRows(messages, { keepFrom: from, skipRows: skip.rows, queuedRows: queued, statePattern: cfg.agentStates, deadline, blockTraces: cfg.blockTraces });
       stats = trim.stats;
     } catch (error) { trim = undefined; stats = { error: clip(oneLine(String(error?.message ?? error)), 200) }; }
   }
@@ -4219,7 +4961,7 @@ export function trimAgentRows(messages, opts = {}) {
     const row = m.role === 'user' && !(m.toolResults || []).length && typeof m.text === 'string' && m.text.length <= AGENT_ROW_MAX_CHARS ? m.text : undefined;
     const lead = row === undefined ? '' : row.trimStart();
     const agent = (lead.startsWith(TRIM_HEAD) || lead.startsWith('<teammate-message')) && /<\/(?:teammate-message|agent-message|cross-session-message)>/.test(row);
-    if (!agent || skip.has(i) || queued.has(i) || userWords(m, STAGE_NOT_USER).length || row.includes(QUEUED_PREFIX)) {
+    if (!agent || skip.has(i) || queued.has(i) || userWords(m, notUserOf(opts.blockTraces)).length || row.includes(QUEUED_PREFIX)) {
       if (agent && (skip.has(i) || queued.has(i))) stats.anchored++; // anchored: kept with its frame
       learn(m);
       continue;
@@ -4390,7 +5132,7 @@ export async function moveAgentMessages($, cfg, messages, opts = {}) {
       if (i === 0 || i >= tail) continue;
       const m = messages[i];
       if (skip.has(i)) { stats.skipped_blocks++; continue; }
-      if (userWords(m, STAGE_NOT_USER).length || m.text.includes(QUEUED_PREFIX) || AGENT_BARE.test(m.text) || !framingOnly(m.text)) { stats.owner_words++; continue; }
+      if (userWords(m, notUserOf(cfg.blockTraces)).length || m.text.includes(QUEUED_PREFIX) || AGENT_BARE.test(m.text) || !framingOnly(m.text)) { stats.owner_words++; continue; }
       if (queued.has(i)) { stats.queued_anchor++; continue; }
       if (senders.get(i).some((x) => x.json && !x.idle)) { stats.pending_json++; continue; }
       if (i >= limit) continue;
@@ -4425,12 +5167,2277 @@ export async function moveAgentMessages($, cfg, messages, opts = {}) {
   return { rows, stats };
 }
 
-async function decide($, e, cfg, record, started) {
+// --- verdicts of Jev on blocks of text (OMC_JEV_COMPACT_BLOCKS=off|shadow|active, off when unset) ------------------------------------------------
+// With the switch on, in a session with the API form, a state directory and a session id at hand, Jev rates the BLOCKS of the rows before the tail on four levels and
+// the code only carries the levels out. A block is a paragraph, a closed fenced code block or a closed <pasted_content> tag of a row with the user's own words (in a
+// subagent: the messages of the session that gave the task) or of an assistant row, and a whole <teammate-message>, <agent-message> or <cross-session-message> block of
+// an agent row. Level 3 and 2 leave a block word for word. Level 1 and 0 move it to a file (the <state dir>/compaction-pastes/<session>/<sha256 of the text, 32 hex>.txt
+// of the other stages) and leave a trace, [block moved at compaction: <chars> chars, full text in <path>...]: level 0 the length and the path, level 1 also the first
+// BLOCK_HEAD_CHARS characters, a direct reply (directReplyRows) whatever the level its first and last REPLY_TRACE_HEAD and REPLY_TRACE_TAIL characters. A run of
+// neighbouring blocks that go the same way is one trace. A block with no verdict stays word for word, whatever its length, age or author: those are signals in the
+// question, never rules. Every block goes to Jev whole (one above the window in consecutive parts of one item; its level is the highest of its parts) after the checks of
+// the paste stage: one that names a secret or private path, that masking changes or that is beyond the scan limits stays in the conversation and is never sent. The
+// verdicts are files, <state dir>/compaction-pastes/<session>/verdict-block-<key>.json (key: the author and a hash of the text), so a block is asked about once and a
+// verdict made under another wording of the question is none. The compaction reads them and asks for what is missing within its deadline; the pass in the background at
+// the end of a turn (turn.complete) and the one before the module's own request to compact fill them earlier. `shadow` asks, counts and writes the verdict files but
+// changes nothing; `active` acts only while the point itself is active. OMC_JEV_COMPACT_VERDICTS=off: no question (the verdict files that exist still apply);
+// OMC_JEV_COMPACT_BLOCK_QUESTIONS=shared: the wording of the question and the levels stand once in the state of a request; OMC_JEV_COMPACT_WINDOW_CHARS: the window of
+// Jev in bytes of the request body; OMC_JEV_COMPACT_FULL_INPUT=active: the user's words in the header of a request are bounded by the window alone (a quarter of it);
+// OMC_JEV_COMPACT_JEV_STAGES=active: while the verdicts run (active, a key, the API form), the stages that decide by fixed lengths, counts and the user's style
+// (pasted text, long replies, agents' messages to files) do not run; the agent trim stays (it is lossless).
+const BLOCK_HEAD_CHARS = 60; // level 1: the start of the block that stays in the trace
+const BLOCK_PART_MIN = 2000; // the smallest part of a block above the window, in bytes of its JSON
+const BLOCK_ITEM_OVERHEAD = 60; // bytes per item beyond its fields and its question (keys, commas)
+const BLOCK_PARALLEL = 4; // requests of the verdicts at once
+const BLOCK_SCAN_BUDGET_CHARS = 200000; // the characters of the blocks one pass checks for a secret (the budget of the pastes and replies is SCAN_BUDGET_CHARS): the largest conversation measured needed 195924
+const BLOCK_ROUNDS = 4; // a request the endpoint refuses as too large (400) is asked again in half the window, this many times at most
+const BLOCK_READ_MAX = 600; // verdict files read in one pass
+const BLOCK_FILE_PARALLEL = 8; // file calls at once (verdict files, moved text)
+const BLOCK_BACKGROUND_GAP_MS = 20000; // the pass in the background reads the whole conversation: at most one in this time
+const BLOCK_BACKGROUND_MS = 30000; // and it ends by then (no deadline of the turn: the host may end first, and the compaction makes up the rest)
+const BLOCK_BACKGROUND_REQUEST_MS = 3000;
+const BLOCK_AUTHOR = { w: 'owner', a: 'assistant', g: 'agent', t: 'task_giver' };
+const BLOCK_KIND = { w: 'owner_message', a: 'assistant_reply', g: 'agent_report', t: 'task_giver_message' };
+// The version of the question: a verdict made under another wording is none (readBlockVerdicts), its block is asked again.
+function fnv(text, seed = 0x811c9dc5) {
+  let h = seed;
+  for (let i = 0; i < text.length; i++) { h ^= text.charCodeAt(i); h = Math.imul(h, 0x01000193) >>> 0; }
+  return h.toString(16).padStart(8, '0');
+}
+const contentHash = (text) => fnv(text) + fnv(text, 0x050c5d1f);
+const BLOCK_QUESTION_VERSION = contentHash([COMPACTION_HOOK.blocks.question, COMPACTION_HOOK.blocks.focus, COMPACTION_HOOK.blocks.levels.join('\n'), COMPACTION_HOOK.blocks.rules].join('\0')).slice(0, 8);
+
+const BLOCK_FENCE = /^ {0,3}(```|~~~)/;
+// A line that starts a trace of this module or of the compaction (a removed call, pasted text, a moved reply or block, an agent message).
+const isStageTraceLine = (line) => isTraceLine(line, true) || line.startsWith(AGENT_TRACE_PREFIX);
+// Whether a closing fence of the same kind stands in [from, to).
+function closedFence(text, from, to, mark) {
+  for (let i = from; i < to;) {
+    const nl = text.indexOf('\n', i);
+    const end = nl === -1 || nl >= to ? to : nl + 1;
+    const m = BLOCK_FENCE.exec(text.slice(i, end));
+    if (m && m[1] === mark) return true;
+    i = end;
+  }
+  return false;
+}
+// The paragraphs and closed fenced code blocks of text[from, to): a paragraph (the lines between blank lines) with a trace line in it is no block, whole, so the text that
+// stands next to traces stays beside them; a block ends before its last line break.
+function lineBlocks(text, from, to, out) {
+  let i = from;
+  let start = -1;
+  let fence = '';
+  let traced = false; // the paragraph in hand holds a trace line
+  const noCloser = new Set(); // a fence mark with no closing fence after one opener has none after a later one either
+  const flush = (end) => {
+    if (start >= 0 && !traced) {
+      let e = end;
+      if (text[e - 1] === '\n') e -= text[e - 2] === '\r' ? 2 : 1;
+      if (e > start && text.slice(start, e).trim()) out.push({ kind: 'text', start, end: e });
+    }
+    start = -1;
+    traced = false;
+  };
+  while (i < to) {
+    const nl = text.indexOf('\n', i);
+    const end = nl === -1 || nl >= to ? to : nl + 1;
+    const line = text.slice(i, end);
+    if (fence) {
+      const m = BLOCK_FENCE.exec(line);
+      if (m && m[1] === fence) { fence = ''; flush(end); }
+      i = end;
+      continue;
+    }
+    const open = BLOCK_FENCE.exec(line);
+    if (open && !noCloser.has(open[1])) {
+      if (closedFence(text, end, to, open[1])) { flush(i); start = i; fence = open[1]; i = end; continue; }
+      noCloser.add(open[1]);
+    }
+    if (/^[ \t\r]*\n?$/.test(line)) { flush(i); i = end; continue; }
+    if (start < 0) start = i;
+    if (isStageTraceLine(line)) traced = true;
+    i = end;
+  }
+  flush(to);
+}
+/** The blocks of a text in order: {kind: 'text' | 'tag', start, end}. A closed <pasted_content> tag is one block; traces and blank lines are none, and the lines of an unclosed fence are read as a paragraph. */
+export function splitBlocks(text) {
+  const out = [];
+  let at = 0;
+  for (const t of pasteTags(text)) {
+    if (t.start > at) lineBlocks(text, at, t.start, out);
+    out.push({ kind: 'tag', start: t.start, end: t.end });
+    at = t.end;
+  }
+  if (at < text.length) lineBlocks(text, at, text.length, out);
+  return out;
+}
+
+/** What replaces a run of blocks of `chars` characters: the length and the file (`file` is the letter and the name, `b/<name>`: the directory stands once in the header of the
+ * compaction, traceHeader); mode 'start' also its first BLOCK_HEAD_CHARS characters, 'floor' the first and the last ones of a reply.
+ * A run of an agent's blocks (`agent`) opens as the trace of an agent's message does, so the row is still no message of the user. */
+export function blockTrace(chars, text, file, mode = 'bare', agent = false) {
+  if (agent) return `${AGENT_TRACE_PREFIX}${file} (${chars} chars)${mode === 'bare' ? '' : `; start: ${quoted(text.slice(0, BLOCK_HEAD_CHARS))}`}]`;
+  const start = mode === 'bare' ? '' : `; start: ${quoted(text.slice(0, mode === 'floor' ? REPLY_TRACE_HEAD : BLOCK_HEAD_CHARS))}`;
+  const end = mode === 'floor' ? `; end: ${quoted(text.slice(-REPLY_TRACE_TAIL))}` : '';
+  return `${BLOCK_TRACE_PREFIX}${chars} chars in ${file}${start}${end}]`;
+}
+/** The header of the traces, once per compaction in the first row of the result: the directory the letter of a trace stands for. */
+const TRACE_HEADER_OPEN = `${TRACE_HEADER_PREFIX}${BLOCK_LETTER}/ = `;
+export const traceHeader = (dir) => `${TRACE_HEADER_OPEN}${dir}]`;
+// Only the whole generated header is one: a message of the user that opens with the same words and goes on is the user's.
+const isHeaderRow = (m) => m.role === 'user' && !(m.toolResults || []).length && typeof m.text === 'string' && m.text.startsWith(TRACE_HEADER_OPEN) && m.text.endsWith(']') && !m.text.includes('\n');
+const blockFileOf = (hash) => `${BLOCK_LETTER}/${hash}.txt`;
+// The tokens of a block by the class of its author and the characters past ASCII (the rates of the module).
+const blockTokens = (rates, author, text) => ({ w: rates.RATE_OWN, a: rates.RATE_ATXT }[author] ?? rates.RATE_NOTE) * text.length + rates.RATE_NON_ASCII * nonAscii(text);
+const blockDir = (cfg, sessionId) => `${cfg.pasteDir}/${safeName(sessionId)}`;
+const blockVerdictPath = (cfg, sessionId, key) => `${blockDir(cfg, sessionId)}/verdict-block-${key}.json`;
+// The tokens one block gives back when it goes to the shortest trace (level 0), the file path counted at its real length.
+const blockGain = (cfg, it, mode = 'bare') => Math.max(0, blockTokens(cfg.rates, it.author, it.body) - cfg.rates.RATE_TRACE * blockTrace(it.chars, it.body, blockFileOf('0'.repeat(32)), mode, it.author === 'g').length);
+
+// The turns of a conversation: `age[i]` is the number of user messages after row i (the turns it has lived), `tail` the first row of the tail the paste and reply stages keep (the
+// third newest user message and the sixth newest turn, whichever is earlier). `userRows` are the rows with the user's words, sorted.
+function turnFacts(rows, userRows) {
+  const turns = [];
+  rows.forEach((m, i) => { if (m.role === 'user' && !(m.toolResults || []).length && typeof m.text === 'string' && m.text.trim()) turns.push(i); });
+  const tail = Math.min(userRows.length >= REPLY_KEEP_OWNERS ? userRows[userRows.length - REPLY_KEEP_OWNERS] : 0, turns.length >= REPLY_KEEP_TURNS ? turns[turns.length - REPLY_KEEP_TURNS] : 0);
+  const age = new Array(rows.length).fill(0);
+  const isUser = new Set(userRows);
+  for (let i = rows.length - 1, n = 0; i >= 0; i--) { age[i] = n; if (isUser.has(i)) n++; }
+  return { age, tail };
+}
+// The blocks of the rows before `ctx.limit` that a verdict can name. `rows` are the rows as the agent trim leaves them. ctx: limit, skipUser and skipAssistant (rows the host
+// cannot rebuild from text), userUnmatched (an image or file no row shows: no user row is touched), queued (delivered blocks anchored to rows), users (rows with the user's own
+// words), delivered (rows a message typed during a tool turn is anchored to) and agent (the session is a subagent's: the user's rows are the messages of the task giver). Returns {rows: Map row -> {author, direct, blocks: [{start, end, key}]}, items (one per key, with
+// `count` places), stats}. A row that holds results, a delivered block's anchor, a host block or a block the host cannot rebuild stays whole, whatever its blocks.
+function blockRows(cfg, rows, ctx) {
+  const stats = { rows: 0, blocks: 0, host_blocks: 0, skipped_non_text: 0, queued_anchor: 0, image_unmatched: 0, owner_words: 0, pending_json: 0 };
+  const found = new Map();
+  const byKey = new Map();
+  const owners = new Set(ctx.users);
+  const userRows = [...new Set([...ctx.users, ...ctx.delivered])].sort((a, b) => a - b);
+  const { age, tail } = turnFacts(rows, userRows);
+  const direct = directReplyRows(rows, ctx.users, ctx.delivered, true);
+  for (let i = 0; i < Math.min(ctx.limit, rows.length); i++) {
+    const m = rows[i];
+    if (m.trimDrop === true || typeof m.text !== 'string' || !m.text.trim() || (m.toolResults || []).length) continue;
+    if (ctx.protect?.has(i)) continue; // no verdict touches a protected row of the owner tail
+    let author;
+    let list;
+    if (m.role === 'assistant') {
+      if (ctx.skipAssistant?.has(i)) { stats.skipped_non_text++; continue; }
+      author = 'a';
+    } else if (m.role === 'user') {
+      if (ctx.userUnmatched) { stats.image_unmatched++; continue; }
+      if (ctx.skipUser?.has(i)) { stats.skipped_non_text++; continue; }
+      if (isAgentRow(m)) {
+        if (owners.has(i) || m.text.includes(QUEUED_PREFIX) || AGENT_BARE.test(m.text) || !framingOnly(m.text)) { stats.owner_words++; continue; }
+        if (agentSenders(m.text).some((x) => x.json && !x.idle)) { stats.pending_json++; continue; }
+        author = 'g';
+        list = agentBlocks(m.text).blocks.map((b) => ({ kind: 'agent', start: b.at, end: b.end }));
+      } else if (owners.has(i)) {
+        if (cutHostBlocks(m.text) !== m.text || m.text.includes(ENVELOPE_CLOSE)) { stats.host_blocks++; continue; }
+        author = 'w';
+      } else continue;
+    } else continue;
+    if (ctx.queued.has(i)) { stats.queued_anchor++; continue; }
+    list ??= splitBlocks(m.text);
+    const lead = author === 'g' && agentSenders(m.text).some((x) => x.who === AGENT_LEAD);
+    const giver = lead || (ctx.agent === true && author === 'w'); // a message of the task giver is the command of the session of an agent (a signal for Jev, no rule)
+    const floor = author === 'a' && direct.has(i);
+    const blocks = [];
+    for (const b of list) {
+      const body = m.text.slice(b.start, b.end);
+      if (!body.trim()) continue;
+      const key = `${author}-${contentHash(body)}`;
+      blocks.push({ start: b.start, end: b.end, key });
+      stats.blocks++;
+      const seen = byKey.get(key);
+      const signals = { age_turns: age[i], current_turn: age[i] === 0, in_tail: i >= tail };
+      if (seen) { Object.assign(seen, signals, { repeated: true, row: i, count: seen.count + 1 }); continue; }
+      byKey.set(key, { key, author, body, row: i, chars: body.length, pasted: b.kind === 'tag', first_message: i === 0, giver, owner_style: author === 'w' && ownerMarked(body, cfg.ownerMarkers), repeated: false, count: 1, ...signals });
+    }
+    if (!blocks.length) continue;
+    stats.rows++;
+    found.set(i, { author, direct: floor, blocks });
+  }
+  return { rows: found, items: [...byKey.values()], stats };
+}
+
+// The blocks of one compaction (or pass): blockRows on `trimmed`, the rows as the agent trim leaves them, with the skip sets the paste and reply stages use (read from `messages`, the
+// rows as they came). Returns {rows, items, stats, messages: trimmed, sessionId, verdicts: Map key -> verdict, potential}.
+function planBlocks(cfg, messages, trimmed, api, queued, keepFrom, sessionId, agent = false) {
+  const images = nonTextUserRows(messages, api);
+  const users = ownerRows(messages, cfg.hookRowPrefixes, true);
+  const delivered = [...queued].filter(([, blocks]) => blocks.some((b) => deliveryOf(b) === 'user')).map(([row]) => row);
+  const found = blockRows(cfg, trimmed, { limit: tailEnd(cfg, keepFrom, messages.length), skipUser: images.rows, userUnmatched: images.unmatched, skipAssistant: nonTextAssistantRows(messages, api), queued, users, delivered, agent, protect: cfg.ownerProtected });
+  const potential = found.items.reduce((sum, it) => (it.chars <= cfg.pasteMaxChars && !namesSecretPath(it.body, cfg.privatePaths) ? sum + blockGain(cfg, it) * it.count : sum), 0);
+  return { ...found, messages: trimmed, sessionId, verdicts: new Map(), potential };
+}
+
+// The verdicts this process knows (and the keys it found held back by a secret), by session: the files are read once.
+const sessionMap = (map, sessionId, make) => { if (!map.has(sessionId)) map.set(sessionId, make()); return map.get(sessionId); };
+// The settings a verdict depends on besides the text: the private paths a block may not name (a verdict made under other ones is none, and its block is checked again).
+const blockSettings = (cfg) => contentHash(JSON.stringify(cfg.privatePaths ?? []));
+const validVerdict = (v, key, settings) => Boolean(v) && typeof v === 'object' && v.key === key && v.question_version === BLOCK_QUESTION_VERSION && v.settings === settings && Number.isInteger(v.level) && v.level >= 0 && v.level < COMPACTION_HOOK.main.criteria.length;
+
+// One call of `work` for each of `list`, BLOCK_FILE_PARALLEL at a time.
+async function inParallel(list, work) {
+  let next = 0;
+  await Promise.all(Array.from({ length: Math.min(BLOCK_FILE_PARALLEL, list.length) }, async () => { while (next < list.length) await work(list[next++]); }));
+}
+
+// The verdicts the session has: the process's own first, then the files (at most BLOCK_READ_MAX, within `deadline`). A file that does not read, or was made under
+// another question, is none. Returns Map key -> verdict; `unread` (a Set) receives the keys left past BLOCK_READ_MAX, whose files were not looked at (the next pass reads them).
+async function readBlockVerdicts($, cfg, sessionId, keys, deadline, unread = new Set()) {
+  const cache = sessionMap(session.blockVerdicts, sessionId, () => new Map());
+  const settings = blockSettings(cfg);
+  const out = new Map();
+  const wanted = [];
+  for (const key of keys) { const v = cache.get(key); if (v?.settings === settings) out.set(key, v); else wanted.push(key); }
+  if (!wanted.length || !cfg.pasteDir) return out;
+  const gate = { deadline, stalled: false };
+  for (const key of wanted.slice(BLOCK_READ_MAX)) unread.add(key);
+  await inParallel(wanted.slice(0, BLOCK_READ_MAX), async (key) => {
+    const r = await fsCall($, gate, () => $.fs.read(blockVerdictPath(cfg, sessionId, key)));
+    if (typeof r.value !== 'string') return;
+    try {
+      const v = JSON.parse(r.value);
+      if (validVerdict(v, key, settings)) { out.set(key, v); cache.set(key, v); }
+    } catch { /* a verdict that does not read is none */ }
+  });
+  return out;
+}
+// One file per answered block, BLOCK_FILE_PARALLEL at a time, none begun after `deadline`. Returns the number written.
+async function writeBlockVerdicts($, cfg, sessionId, list, deadline) {
+  if (!cfg.pasteDir || !list.length) return 0;
+  const gate = { deadline, stalled: false };
+  let written = 0;
+  await inParallel(list, async (v) => {
+    const r = await fsCall($, gate, () => $.fs.write(blockVerdictPath(cfg, sessionId, v.key), JSON.stringify(v)));
+    if ('value' in r) written++;
+  });
+  return written;
+}
+
+// Pieces of at most `size` characters, cut at a line break when one stands in the last fifth, never inside a surrogate pair.
+function chunksOf(text, size) {
+  const out = [];
+  for (let at = 0; at < text.length;) {
+    let end = Math.min(text.length, at + size);
+    if (end < text.length) {
+      const nl = text.lastIndexOf('\n', end - 1);
+      if (nl > at + size * 0.8) end = nl + 1;
+      const code = text.charCodeAt(end - 1);
+      if (code >= 0xd800 && code <= 0xdbff) end--;
+    }
+    out.push(text.slice(at, end));
+    at = end;
+  }
+  return out;
+}
+const jsonBytes = (text) => (text ? utf8Bytes(JSON.stringify(text)) : 0);
+// The question about one block, in the shape the documentation of the endpoint gives: the block and the task by their paths in backticks (`full`, the default). With
+// `shared` the wording and the levels stand once in the state of a request (`block_assessment`) and the question of a block names the block and the short names of the levels.
+const BLOCK_LEVEL_NAMES = COMPACTION_HOOK.blocks.levels.map((what) => what.split(':')[0]);
+const sharedWording = (text) => text.replace(/\bthe block\b/, 'the block named in the question');
+function blockQuestion(name, mode = 'full') {
+  if (mode === 'shared') return { type: 'score', instructions: COMPACTION_HOOK.blocks.sharedInstructionsTemplate.replaceAll('<NAME>', () => name), criteria: BLOCK_LEVEL_NAMES };
+  return {
+    type: 'score',
+    instructions: { question: COMPACTION_HOOK.blocks.question.replace('the block', `the block \`blocks.${name}\``), compare: [`\`blocks.${name}\``, '`task`'], focus: COMPACTION_HOOK.blocks.focus },
+    criteria: COMPACTION_HOOK.blocks.levels.map((what) => ({ what })),
+  };
+}
+const sharedAssessment = () => ({ block_assessment: { question: sharedWording(COMPACTION_HOOK.blocks.question), levels: COMPACTION_HOOK.blocks.levels } });
+// The fields of one block (or one part of it) in the request.
+function blockFields(it, part) {
+  const key = it.giver ? 't' : it.author;
+  return {
+    row: it.row, kind: BLOCK_KIND[key], author: BLOCK_AUTHOR[key], text: part.text, length: it.chars, pasted: it.pasted, first_message: it.first_message,
+    owner_style: it.owner_style, age_turns: it.age_turns, current_turn: it.current_turn, in_tail: it.in_tail, has_file: true, repeated: it.repeated,
+    part: part.z > 1 ? { nr: part.nr, of: part.z } : null,
+    ...(it.giver ? { from_task_giver: true } : {}),
+  };
+}
+// The header of a request (the user's last words and the /compact instructions) takes at most a third of the window.
+function blockHeader(user, windowBytes, extra) {
+  const limit = Math.floor(windowBytes / 3);
+  const total = user.task.reduce((s, x) => s + utf8Bytes(x), 0);
+  const task = total <= limit ? user.task : user.task.map((x) => { const allowed = Math.max(500, Math.floor((limit * utf8Bytes(x)) / total / 1.2)); return x.length > allowed ? headTail(x, Math.floor(allowed * 0.6), Math.floor(allowed * 0.4)) : x; });
+  return { task, ...(user.instructions ? { compact_instructions: user.instructions } : {}), ...(extra ?? {}) };
+}
+// Items into requests that fit the window: a block larger than the window in consecutive parts, whole blocks packed one after another.
+// [{state, questions, map: Map question -> {it, nr, z}}]
+function packBlockRequests(items, header, windowBytes, mode = 'full') {
+  const shared = mode === 'shared';
+  const budget = Math.max(BLOCK_PART_MIN * 2, windowBytes - utf8Bytes(JSON.stringify(header)) - jsonBytes(COMPACTION_HOOK.blocks.rules) - (shared ? utf8Bytes(JSON.stringify(sharedAssessment())) : 0) - 40);
+  const fixed = (it) => utf8Bytes(JSON.stringify(blockFields(it, { text: '', nr: 1, z: 2 }))) + utf8Bytes(JSON.stringify(blockQuestion('b999', mode))) + BLOCK_ITEM_OVERHEAD;
+  const entries = [];
+  for (const it of items) {
+    const own = fixed(it);
+    if (own + jsonBytes(it.body) <= budget) { entries.push({ it, nr: 1, z: 1, text: it.body, size: own + jsonBytes(it.body) }); continue; }
+    // The window counts the body of the request: a part is cut by the size of its JSON form (quotes and line breaks grow it), not by its characters.
+    const piece = Math.max(BLOCK_PART_MIN, budget - own);
+    const size = Math.max(BLOCK_PART_MIN / 2, Math.floor((piece / Math.max(1, jsonBytes(it.body) / Math.max(1, it.body.length))) * 0.95));
+    const parts = chunksOf(it.body, size);
+    parts.forEach((text, k) => entries.push({ it, nr: k + 1, z: parts.length, text, size: own + jsonBytes(text) }));
+  }
+  const groups = [];
+  let cur;
+  for (const en of entries) {
+    if (!cur || (cur.size + en.size > budget && cur.entries.length)) { cur = { size: 0, entries: [] }; groups.push(cur); }
+    cur.entries.push(en);
+    cur.size += en.size;
+  }
+  return groups.map((g) => {
+    const blocks = {};
+    const questions = {};
+    const map = new Map();
+    g.entries.forEach((en, n) => {
+      const q = `b${n + 1}`;
+      map.set(q, en);
+      blocks[q] = blockFields(en.it, en);
+      questions[q] = blockQuestion(q, mode);
+    });
+    return { state: { ...header, blocks, block_rules: COMPACTION_HOOK.blocks.rules, ...(shared ? sharedAssessment() : {}) }, questions, map };
+  });
+}
+
+// Jev's verdicts for blocks: packs them into requests, asks BLOCK_PARALLEL at a time through the module's own admission (the process cap, the shared breaker and request limit) and
+// returns {verdicts: Map key -> verdict, stats}. A block is rated when every part of it was answered; the level is the highest of its parts. A request refused as too large (400) is
+// asked again in half the window. opts: header(windowBytes) -> the header of a request, deadline (no request starts after it, and one gets what is left of it), requestMs, sessionId,
+// writeDeadline, low (the pass in the background: only a failure with a pause of its own counts), cancel (a function: true stops the pass).
+async function askBlockVerdicts($, cfg, items, opts) {
+  const stats = { items: items.length, requests: 0, started: 0, held: 0, answered: 0, unanswered: 0, split: 0, reduced: 0, failed: 0, written: 0 };
+  const verdicts = new Map();
+  const levels = new Map(); // block -> {done, z, max, noul}
+  const started = new Set();
+  const failures = [];
+  let pending = items;
+  let windowBytes = windowBytesOf(cfg);
+  for (let round = 0; pending.length && round < BLOCK_ROUNDS; round++) {
+    if (opts.cancel?.()) break;
+    const requests = packBlockRequests(pending, opts.header(windowBytes), windowBytes, cfg.blockQuestions);
+    stats.requests += requests.length;
+    const split = new Set();
+    for (const r of requests) for (const en of r.map.values()) if (en.z > 1) split.add(en.it);
+    stats.split = Math.max(stats.split, split.size);
+    const results = new Array(requests.length);
+    let next = 0;
+    const worker = async () => {
+      while (next < requests.length) {
+        const k = next++;
+        if (opts.cancel?.() || Date.now() >= opts.deadline) { results[k] = { skipped: true }; continue; }
+        const admission = await admitRequest($, cfg, opts.deadline);
+        if (admission.skip) { results[k] = { held: admission.skip }; continue; }
+        const t0 = Date.now();
+        const timeoutMs = Math.min(opts.requestMs, opts.deadline - t0);
+        if (timeoutMs < 500) { void releaseAdmission($, cfg, admission); results[k] = { skipped: true }; continue; }
+        const r = await trackJevUsage(cfg, 'blocks', withDeadline($, askJevQueued($, cfg, requests[k].state, requests[k].questions, Math.min(opts.deadline, t0 + timeoutMs)), timeoutMs));
+        if (r.queued) void releaseAdmission($, cfg, admission); // never went out: gave up in the queue, or failed before the fetch
+        noteJevUsage(cfg, 'blocks', r);
+        // Shared failure bookkeeping may finish later, but cannot extend the deadline.
+        const recording = recordSharedFailure($, cfg, { ...r, short: timeoutMs < 1000 });
+        if (Date.now() < opts.deadline) await withDeadline($, recording, opts.deadline - Date.now());
+        results[k] = { ...r, ms: Date.now() - t0 };
+      }
+    };
+    // A worker that throws leaves the entries of the requests that went out missing: the drain waits for the ones still open (each ends by its own
+    // timeout) and adds their entries, then the error goes on to the catch of ensureBlockVerdicts as before. The scoring requests that are open
+    // beside them (the decision asks both at once) stay to the decision, which goes on and adds their entries itself.
+    await Promise.all(Array.from({ length: Math.min(BLOCK_PARALLEL, requests.length) }, worker)).catch(async (error) => {
+      await drainJevUsage(cfg.usageRecord, cfg.usagePending, false, cfg.jevUsage);
+      throw error;
+    });
+    const redo = new Set();
+    results.forEach((r, k) => {
+      if (!r || r.skipped) return;
+      if (r.queued) return; // the request gave up in the queue and never went out: no attempt and no failure
+      if (r.held) { stats.held++; return; }
+      for (const en of requests[k].map.values()) started.add(en.it);
+      stats.started++;
+      if (!r.value) {
+        if (r.error?.status === 400) { for (const en of requests[k].map.values()) redo.add(en.it); return; }
+        failures.push(classifyFailure(r));
+        return;
+      }
+      for (const [q, en] of requests[k].map) {
+        const s = scoreOf(r.value[q]);
+        const scaled = s === undefined ? NaN : s * (COMPACTION_HOOK.main.criteria.length - 1);
+        const level = Math.round(scaled); // a fractional score rounds to the nearest level; the verdicts of the field made before the whole-number check existed show exactly these level bands
+        if (!(level >= 0 && level < COMPACTION_HOOK.main.criteria.length)) continue; // no number, out of the scale, or a failed request still gives no verdict
+        const row = levels.get(en.it) ?? { done: 0, z: en.z, max: -1, noul: 0 };
+        row.done++;
+        row.max = Math.max(row.max, level);
+        row.noul = Math.max(row.noul, s);
+        levels.set(en.it, row);
+      }
+    });
+    for (const it of redo) levels.delete(it);
+    pending = [...redo];
+    windowBytes = Math.floor(windowBytes / 2);
+    if (windowBytes < BLOCK_PART_MIN * 3) break;
+    if (pending.length) stats.reduced++;
+  }
+  const ts = isoNow();
+  const files = [];
+  for (const it of items) {
+    const row = levels.get(it);
+    if (row && row.done === row.z) {
+      const v = { key: it.key, kind: 'block', level: row.max, noul: Math.round(row.noul * 1000) / 1000, question_version: BLOCK_QUESTION_VERSION, settings: blockSettings(cfg), parts: row.z, chars: it.chars, ts };
+      verdicts.set(it.key, v);
+      files.push(v);
+      stats.answered++;
+    } else stats.unanswered++;
+  }
+  stats.failed = failures.length;
+  noteFailures(opts.low ? failures.filter((f) => f.pauseMs) : failures, Date.now());
+  if (files.length) {
+    const cache = sessionMap(session.blockVerdicts, opts.sessionId, () => new Map());
+    for (const v of files) cache.set(v.key, v);
+    stats.written = await writeBlockVerdicts($, cfg, opts.sessionId, files, opts.writeDeadline ?? opts.deadline);
+  }
+  const sent = [...started].map((it) => it.key); // the blocks whose requests really went out: a held, skipped, cancelled, queued-out or out-of-time one is not here
+  return { verdicts, stats, sent };
+}
+
+// A block of text may hold what a result that a private path withholds (OMC_JEV_COMPACT_PRIVATE_PATHS) holds: the paths its own words name say nothing about where the words come
+// from. A block quotes such a result when the two share a run of QUOTE_CHARS characters, or a shorter run with a digit in it (an identifier, an amount, a date): common words make
+// shorter runs by chance. Every run of the withheld results stands in the index once, the long ones by a 32-bit hash of their characters (a hit is checked against the words
+// themselves), so a block is read in time linear in its own length and theirs. The results are indexed up to QUOTE_MAX_CHARS together; beyond that every block counts as quoting one.
+// A word of an input that holds a slash: a path, compared as a path by the other rules, not as copied text. Each word is matched once and then
+// tested, so a long word without a slash costs time linear in its length (a pattern that searched for the slash inside the word would rescan it
+// from every character).
+const INPUT_WORD = /[^\s"']+/g;
+const withoutPathWords = (s) => s.replace(INPUT_WORD, (w) => (w.includes('/') || w.includes('\\') ? ' ' : w));
+// The label a call held for copying a withheld result keeps in later compactions (session.dirCalls), where the copied result may be gone.
+const COPY_HOLD = 'a copy of a withheld result';
+const QUOTE_CHARS = 32;
+const QUOTE_DIGIT_CHARS = 8;
+const QUOTE_MAX_CHARS = 500000;
+// The roll of the hash: h' = h * QUOTE_BASE - c(out) * QUOTE_POWER + c(in), all in 32 bits.
+const QUOTE_BASE = 131;
+const QUOTE_POWER = (() => { let p = 1; for (let k = 0; k < QUOTE_CHARS; k++) p = Math.imul(p, QUOTE_BASE); return p; })();
+const DIGIT = /\d/g;
+// The starts in `text` of its runs of QUOTE_DIGIT_CHARS characters that hold a digit: each digit stands in up to QUOTE_DIGIT_CHARS runs, repeated starts are none of the caller's concern.
+function* digitRunStarts(text) {
+  for (const found of text.matchAll(DIGIT)) for (let i = Math.max(0, found.index - QUOTE_DIGIT_CHARS + 1); i <= found.index; i++) yield i;
+}
+// Says of a block of text whether it quotes one of the `texts` (see above); undefined when there is nothing they could share.
+function quoteIndex(texts) {
+  if (texts.reduce((n, t) => n + t.length, 0) > QUOTE_MAX_CHARS) return () => true;
+  const runs = new Set();
+  const short = new Set();
+  for (const t of texts) {
+    let h = 0;
+    for (let i = 0; i < QUOTE_CHARS; i++) h = (Math.imul(h, QUOTE_BASE) + (t.charCodeAt(i) || 0)) >>> 0;
+    for (let i = QUOTE_CHARS; t.length >= QUOTE_CHARS; i++) {
+      runs.add(h | 0);
+      if (i >= t.length) break;
+      h = (Math.imul(h, QUOTE_BASE) - Math.imul(t.charCodeAt(i - QUOTE_CHARS), QUOTE_POWER) + t.charCodeAt(i)) >>> 0;
+    }
+    for (const i of digitRunStarts(t)) if (i + QUOTE_DIGIT_CHARS <= t.length) short.add(t.slice(i, i + QUOTE_DIGIT_CHARS));
+  }
+  if (!runs.size && !short.size) return undefined;
+  return (text) => {
+    let h = 0;
+    for (let i = 0; i < QUOTE_CHARS; i++) h = (Math.imul(h, QUOTE_BASE) + (text.charCodeAt(i) || 0)) >>> 0;
+    for (let i = QUOTE_CHARS; text.length >= QUOTE_CHARS; i++) {
+      // The hash of another run may be the same: the words themselves decide.
+      if (runs.has(h | 0) && texts.some((t) => t.includes(text.slice(i - QUOTE_CHARS, i)))) return true;
+      if (i >= text.length) break;
+      h = (Math.imul(h, QUOTE_BASE) - Math.imul(text.charCodeAt(i - QUOTE_CHARS), QUOTE_POWER) + text.charCodeAt(i)) >>> 0;
+    }
+    for (const i of digitRunStarts(text)) if (short.has(text.slice(i, i + QUOTE_DIGIT_CHARS))) return true;
+    return false;
+  };
+}
+
+// The texts of the results a private path withholds: the candidates `withList` holds and the same search without the list (`bare`, made only when something is held) does not, so a
+// result that a secret path holds on its own is none, unless it has a private cause of its own as well (privateCause: its directory or a private path its input names,
+// as `cat .env` in a private directory). What a block of text may quote (quoteIndex).
+function withheldTexts(withList, bare) {
+  const held = withList.filter((c) => c.secret || c.proseSecret);
+  if (!held.length) return [];
+  const secret = new Set(bare().filter((c) => c.secret || c.proseSecret).map((c) => c.id));
+  return held.filter((c) => c.privateCause || !secret.has(c.id)).map((c) => c.res.text || '').filter(Boolean);
+}
+
+// The strings of an input as a copy is compared (quoteIndex): each value and each property name (sentInputJson sends both) as it is (a copy keeps its line breaks, which JSON
+// would escape), its path words left out (a directory with a digit in its name, such as a temporary directory of the host, would match by itself).
+function inputStrings(input) {
+  const out = [];
+  JSON.stringify(input ?? {}, function keep(k, v) {
+    if (k && !Array.isArray(this)) out.push(withoutPathWords(k));
+    if (typeof v === 'string') out.push(withoutPathWords(v));
+    else if (typeof v === 'number' && Number.isFinite(v)) out.push(JSON.stringify(v)); // a number goes out as its digits too
+    return v;
+  });
+  // the input as sentInputJson sends it, its path words left out: a copy of structured text runs across its keys and values ({"status":"...","region":"..."})
+  out.push(JSON.stringify(input ?? {}, (_k, v) => {
+    if (typeof v === 'string') return withoutPathWords(v);
+    if (v && typeof v === 'object' && !Array.isArray(v)) return Object.fromEntries(Object.entries(v).map(([k, x]) => [withoutPathWords(k), x]));
+    return v;
+  }));
+  return out;
+}
+
+// The results a private path withholds in the whole transcript, the tail too (a result the tail keeps is no candidate, yet a later message may quote it), with their copies: a call
+// whose input copies a withheld result word for word is held like a prose call that names a secret path, and its result joins the withheld texts, so a call that copies what a
+// copy derived is held as well. Results are not compared: unrelated output shares runs with a withheld result too often (repeated lines, dates), and a copy of private text starts
+// in the input that writes it. Every call of the transcript is compared, the tail too (a call the tail keeps now is a candidate later, when the result it copied may be gone).
+// Each pass indexes only the texts the pass before it added and compares only the calls not held yet, so a chain of copies costs time linear in its texts and calls times its
+// length, never a new index of everything. Beyond QUOTE_MAX_CHARS of withheld text inputs are not compared (the index would take every input for a copy, and no call could be
+// scored). Returns {texts, copyHeld (the ids of the calls held), marks (`marks` with those calls among the held ones, for the candidates of the caller)}, or undefined when
+// `deadline` passed before the copies were all found.
+export function withheldWithCopies(messages, cfg, marks, deadline) {
+  const search = { blockTraces: cfg.blockTraces, tailFrom: messages.length };
+  const base = marks ?? { secret: new Map(), held: new Map(), moves: new Map() };
+  // A call an earlier compaction held for a copy stays held for it (an unfinished call whose result still comes, after a second summary as well).
+  const copyHeld = new Set([...base.held].filter(([, why]) => why === COPY_HOLD).map(([id]) => id));
+  // A round searches the candidates with the copies found so far among the held calls of the marks, so what a held call starts takes its hold (the notification of a
+  // background copy, a read of its output file) and joins the withheld texts; the rounds end when one finds no new copy.
+  for (;;) {
+    if (Date.now() >= deadline) return undefined;
+    const held = new Map(base.held);
+    for (const id of copyHeld) if (!held.has(id)) held.set(id, COPY_HOLD);
+    const withCopies = { ...base, held };
+    const all = findCandidates(messages, cfg.privatePaths, cfg.notifications, { ...search, marks: withCopies });
+    const texts = withheldTexts(all, () => findCandidates(messages, [], cfg.notifications, search));
+    const before = copyHeld.size;
+    let total = texts.reduce((n, x) => n + x.length, 0);
+    let fresh = texts;
+    // The calls still awaiting their result are compared too (findCandidates yields none of them): held now, their hold goes on to the
+    // compaction that finds their result, when the text they copied may be gone.
+    const answered = new Set(messages.flatMap((m) => (m.role === 'user' ? (m.toolResults || []).map((r) => r.tool_use_id) : [])));
+    const pending = messages.flatMap((m) => (m.role === 'assistant' ? (m.toolUses || []) : []))
+      .filter((u) => !answered.has(u.tool_use_id) && !held.has(u.tool_use_id))
+      .map((u) => ({ c: { id: u.tool_use_id }, strings: inputStrings(u.input) }));
+    // A call whose result is no text (an image, a file) is compared too: its input is sent and traced like any other.
+    // A call held for another reason (a secret path it names) is compared too: what it derives from a copy must join the withheld texts, so a later call that copies
+    // that is held in turn.
+    let left = [...all.filter((c) => !c.note && !copyHeld.has(c.id)).map((c) => ({ c, strings: inputStrings(c.use.input) })), ...pending];
+    while (fresh.length && left.length && total <= QUOTE_MAX_CHARS) {
+      const copies = quoteIndex(fresh);
+      if (!copies) break;
+      const added = [];
+      const rest = [];
+      for (const it of left) {
+        if (Date.now() >= deadline) return undefined;
+        (it.strings.some(copies) ? added : rest).push(it);
+      }
+      fresh = [];
+      for (const { c } of added) {
+        copyHeld.add(c.id);
+        if (c.res?.text) { fresh.push(c.res.text); texts.push(c.res.text); total += c.res.text.length; }
+      }
+      left = rest;
+    }
+    if (copyHeld.size === before) return { texts, copyHeld, marks: withCopies };
+  }
+}
+
+// The verdicts of the blocks of `plan` (blockRows): the ones the process or the files hold, and Jev's for the rest, within `ctx.deadline`. Sets plan.verdicts. A block is asked only when it
+// can be moved at all: not beyond the scan limits, with a trace shorter than its text in tokens, naming no secret path, unchanged by masking and quoting no result a private path
+// withholds (ctx.withheld: a function that gives their texts when a block is there to check; such a block loses a verdict made earlier, so no question and no file gets its words).
+// ctx: user (userTask), deadline, requestMs, minAge (only blocks that lived this many turns), low, cancel, writeDeadline, extra (fields of the header). Returns the counts; never rejects.
+// A block whose request really went out and got no verdict counts an attempt and waits blockRetryMs (four times the last interval per failed attempt, at most blockRetryMaxMs) before
+// it is asked about again; a request held back, skipped, cancelled, queued out or out of time is no attempt, and an answered block loses its counter.
+async function ensureBlockVerdicts($, cfg, plan, ctx) {
+  const sessionId = plan.sessionId;
+  const stats = { items: plan.items.length, aged: 0, eligible: 0, known: 0, secret: 0, unchecked: 0, too_long: 0, too_short: 0, deferred: 0, attempts: 0 };
+  try {
+    const held = sessionMap(session.blockHeld, sessionId, () => new Set()); // blocks a secret holds back: the check is a function of the text
+    const items = plan.items.filter((it) => it.age_turns >= (ctx.minAge ?? 0));
+    stats.aged = items.length;
+    const eligible = items.filter((it) => {
+      if (held.has(it.key)) { stats.secret++; return false; }
+      if (it.chars > cfg.pasteMaxChars) { stats.too_long++; return false; }
+      if (blockGain(cfg, it) <= 0) { stats.too_short++; return false; }
+      return true;
+    });
+    stats.eligible = eligible.length;
+    const unread = new Set();
+    const known = await readBlockVerdicts($, cfg, sessionId, eligible.map((it) => it.key), ctx.deadline, unread);
+    for (const [key, v] of known) plan.verdicts.set(key, v);
+    stats.known = known.size;
+    // The checks for a secret and for a quotation run on the blocks to ask about, the largest first (masking has quadratic patterns), within the budget of the check: a block
+    // past the budget stays word for word as one that quotes does.
+    const budget = { left: BLOCK_SCAN_BUDGET_CHARS, deadline: ctx.deadline };
+    const quotes = eligible.length && ctx.withheld ? quoteIndex(await ctx.withheld()) : undefined;
+    const toAsk = [];
+    const askState = sessionMap(session.blockAsk, sessionId, () => new Map()); // the retry counters of this session
+    const nowMs = Date.now();
+    for (const it of eligible.filter((x) => !known.has(x.key) && !unread.has(x.key)).sort((a, b) => b.chars - a.chars)) {
+      const ask = askState.get(it.key);
+      if (ask && nowMs < ask.next_at) { stats.deferred++; continue; } // a block inside its interval is neither checked for a secret nor asked about
+      const why = secretCheck(it.body, cfg.privatePaths, budget, cfg.pasteMaxChars);
+      if (why === 'secret') { held.add(it.key); stats.secret++; } else if (why) stats.unchecked++;
+      else if (quotes?.(it.body)) stats.secret++;
+      else toAsk.push(it);
+    }
+    // A block with a verdict of an earlier pass is compared too: the file it quotes may have been read again since.
+    for (const it of eligible) {
+      if (known.has(it.key) && quotes?.(it.body)) { known.delete(it.key); plan.verdicts.delete(it.key); stats.known--; stats.secret++; }
+    }
+    stats.asked = toAsk.length;
+    if (!toAsk.length) return stats;
+    const run = await askBlockVerdicts($, cfg, toAsk, {
+      header: (win) => blockHeader(ctx.user, win, ctx.extra),
+      deadline: ctx.deadline, requestMs: ctx.requestMs ?? REQUEST_MS, sessionId, writeDeadline: ctx.writeDeadline, low: ctx.low === true, cancel: ctx.cancel,
+    });
+    for (const [key, v] of run.verdicts) { plan.verdicts.set(key, v); askState.delete(key); } // an answered block loses its counter
+    let counted = 0;
+    for (const key of run.sent) { // only requests that really went out count as attempts; a held, skipped, cancelled, queued-out or out-of-time one does not
+      if (run.verdicts.has(key)) continue;
+      const st = askState.get(key) ?? { attempts: 0 };
+      st.attempts += 1;
+      st.next_at = Date.now() + Math.min(cfg.blockRetryMs * 4 ** (st.attempts - 1), cfg.blockRetryMaxMs); // 10 min, then 40 min, 160 min, at most 6 h by default
+      askState.set(key, st);
+      counted++;
+    }
+    stats.attempts = counted;
+    stats.ask = run.stats;
+  } catch (error) { stats.error = clip(oneLine(maskSecrets(String(error?.message ?? error))), 200); } // masked: the pass writes it into its record
+  return stats;
+}
+
+// The runs of the blocks that Jev took off (level 0 or 1) and the files they go to; writes the files (within `deadline`) and returns {edits: Map row -> rebuilt row, stats}. A run stays
+// whole when its file could not be written and read back in time, when a secret stands at the joint of its blocks, or when its trace would not pay in tokens. `shadow` counts what
+// would move and writes nothing. Never rejects.
+async function moveBlocks($, cfg, plan, deadline, mode = 'active', hold = new Set(), withheld = undefined) {
+  const stats = { rows: plan.rows.size, blocks: 0, no_verdict: 0, levels: [0, 0, 0, 0], runs: 0, secret: 0, too_short: 0, written: 0, reused: 0, write_failed: 0, timed_out: 0, held_rows: 0, moved: 0, moved_chars: 0, moved_tokens: 0, trace_chars: 0 };
+  const edits = new Map();
+  try {
+    const jobs = [];
+    for (const [row, info] of plan.rows) {
+      if (hold.has(row)) { stats.held_rows++; continue; }
+      const text = plan.messages[row].text;
+      let run;
+      for (const b of info.blocks) {
+        stats.blocks++;
+        const v = plan.verdicts.get(b.key);
+        if (!v) { stats.no_verdict++; run = undefined; continue; }
+        stats.levels[v.level]++;
+        if (v.level >= 2) { run = undefined; continue; }
+        if (run && !text.slice(run.end, b.start).trim()) { run.parts.push(b); run.end = b.end; run.bare = run.bare && v.level === 0; } else { run = { row, author: info.author, floor: info.direct, start: b.start, end: b.end, bare: v.level === 0, parts: [b] }; jobs.push(run); }
+      }
+    }
+    stats.runs = jobs.length;
+    // The texts the private paths withhold in this conversation (the same texts the verdict pass compares with): built once, only when a run stands to be moved.
+    const quotes = jobs.length && withheld ? quoteIndex(await withheld()) : undefined;
+    const ready = [];
+    for (const job of jobs) {
+      const text = plan.messages[job.row].text;
+      job.text = text.slice(job.start, job.end);
+      // Each block was checked when it was asked about; what a run adds is the joints between its blocks (a secret may stand over the break between two of them).
+      const joint = job.parts.slice(1).some((b, k) => {
+        const around = text.slice(Math.max(job.parts[k].start, job.parts[k].end - 200), Math.min(b.end, b.start + 200));
+        return namesSecretPath(around, cfg.privatePaths) || maskSecrets(around) !== around;
+      });
+      if (joint) { stats.secret++; continue; }
+      // A verdict left by an earlier pass says nothing of what the block quotes now: the file it quotes may have been read again since. A block that quotes a result this compaction withholds stays word for word, as one that names a secret path.
+      if (quotes?.(job.text)) { stats.secret++; continue; }
+      const hash = (await sha256Hex(job.text)).slice(0, 32);
+      job.path = `${blockDir(cfg, plan.sessionId)}/${hash}.txt`;
+      job.trace = blockTrace(job.text.length, job.text, blockFileOf(hash), job.floor ? 'floor' : job.bare ? 'bare' : 'start', job.author === 'g');
+      job.tokens = blockTokens(cfg.rates, job.author, job.text);
+      if (job.tokens <= cfg.rates.RATE_TRACE * job.trace.length) { stats.too_short++; continue; }
+      ready.push(job);
+    }
+    const gate = { deadline, stalled: false };
+    if (mode === 'active') {
+      await inParallel(ready, async (job) => {
+        const saved = await savePaste($, gate, job.path, job.text);
+        if (saved === 'written' || saved === 'reused') { stats[saved]++; job.saved = true; } else stats[saved === 'timeout' ? 'timed_out' : 'write_failed']++;
+      });
+    } else for (const job of ready) job.saved = true;
+    const byRow = new Map();
+    for (const job of ready) {
+      if (!job.saved) continue;
+      stats.moved++;
+      stats.moved_chars += job.text.length;
+      stats.moved_tokens += job.tokens;
+      stats.trace_chars += job.trace.length;
+      byRow.set(job.row, [...(byRow.get(job.row) ?? []), job]);
+    }
+    if (mode === 'active') for (const [row, list] of byRow) {
+      const m = plan.messages[row];
+      let text = '';
+      let at = 0;
+      // A trace stands on a line of its own (the estimate prices a trace line at the trace rate, and a later pass reads it as a trace and no block).
+      for (const j of list.sort((a, b) => a.start - b.start)) {
+        const before = m.text.slice(at, j.start);
+        text += before + (j.start > 0 && !(before || text).endsWith('\n') ? '\n' : '') + j.trace + (j.end < m.text.length && m.text[j.end] !== '\n' ? '\n' : '');
+        at = j.end;
+      }
+      text += m.text.slice(at);
+      edits.set(row, m.role === 'assistant' ? { ...m, text } : { role: m.role, text, toolUses: m.toolUses || [] });
+    }
+  } catch { stats.error = 1; }
+  return { edits, stats };
+}
+// What the blocks moved to files take off the prediction: their tokens less those of their traces.
+const blockSavedTokens = (st, rates) => st.moved_tokens - rates.RATE_TRACE * st.trace_chars;
+
+// The signals every question about a block carries: `budget` (the target of the cascade, when there is one, and the size of the conversation in the tokens of the module's
+// counter) and `census` (its blocks by author). Signals for Jev, never rules; `limit` null: the budget names no limit.
+function blockSignals(rates, tokens, items, prefix, limit) {
+  const census = {};
+  for (const it of items) {
+    const entry = (census[BLOCK_AUTHOR[it.author]] ??= { blocks: 0, tokens: 0 });
+    entry.blocks++;
+    entry.tokens += Math.round(blockTokens(rates, it.author, it.body));
+  }
+  const budget = { ...(limit === null ? {} : { limit_tokens: limit }), host_fixed_tokens: prefix, tokens_before: Math.round(tokens), ...(limit === null ? {} : { to_remove_estimate: Math.max(0, Math.round(tokens - limit)) }) };
+  return { budget, census };
+}
+
+// The verdicts of everything in a conversation that has none, asked (the pass in the background: what lived at least one turn, `low`; the one before the module's own request to
+// compact: all of it). `messages` is the transcript the caller read. Returns the counts or {skipped}; never rejects.
+async function fillBlockVerdicts($, cfg, messages, ctx) {
+  const used = {}; // the usage of the requests of this pass (OMC_JEV_COMPACT_JEV_USAGE)
+  let pending; // the requests whose entries are not in the record yet
+  try {
+    // No key and no literal loopback endpoint: no request leaves (the same rule as pointMode).
+    if (cfg.mode !== 'active' || (!cfg.key && !isLoopbackJevEndpoint(cfg.endpoint)) || cfg.blocks === 'off' || cfg.verdicts === 'off' || !cfg.pasteDir || !Array.isArray(messages)) return { skipped: 'off' };
+    const sessionId = await sessionIdOf($);
+    if (!sessionId) return { skipped: 'no_session' };
+    const read = await withDeadline($, Promise.resolve().then(() => $.session.messages({ as: 'api' })), HOST_MS);
+    const api = apiFormOf(read.value);
+    if (!api) return { skipped: 'no_api_form' };
+    const keepFrom = openLoopStart(messages, groupsOf(messages, api));
+    if (!keptCallsIn(messages, keepFrom, api)) return { skipped: 'tail_calls' };
+    const delivered = queuedOf(messages, api);
+    const queued = delivered ? delivered.rows : new Map();
+    // With the owner tail the reads of the host come first, as in decide, so that Jev is not asked about the blocks of a protected row.
+    const early = cfg.ownerTail && cfg.targetPercent !== undefined ? await ownerTailReads($, cfg, ctx.deadline) : undefined;
+    cfg = ownerProtectedCfg(cfg, messages, early);
+    const stage = agentStageOf($, cfg, undefined, messages, api, queued, keepFrom, sessionId, ctx.deadline);
+    const plan = planBlocks(cfg, messages, stage.trimmed, api, queued, keepFrom, sessionId);
+    if (!plan.items.length) return { items: 0 };
+    // The results a private path withholds in this conversation, as decide finds them: the directories are walked and the candidates are searched with the list, and without it
+    // when one is held, all when a block is there to check. Read once: the task of the request is held against them too, and the blocks of the pass compare with them. The whole
+    // transcript is searched, the tail too: a result the tail keeps may be quoted by a later message.
+    let withheldRead;
+    const withheld = cfg.privatePaths.length
+      ? () => (withheldRead ??= (async () => {
+        // The copies too, as decide finds them: a message may quote what a copy derived. Without them in time nothing is asked (the error ends the pass).
+        const found = withheldWithCopies(messages, cfg, await directoryWalk($, { agentId: undefined }, cfg, messages, ctx.deadline), ctx.deadline);
+        if (!found) throw new Error('copies_timed_out');
+        return found.texts;
+      })())
+      : undefined;
+    const user = await userTaskWithoutWithheldQuotes(userTask(messages, undefined, queued, cfg.privatePaths, cfg.notUserPrefixes, ownerLimitsOf(cfg)), withheld, cfg.privatePaths);
+    let prefix = 0;
+    let limit = null;
+    const detail = early ? early.detail : await hostValue($, () => $.session.usage({ breakdown: 'summary' }), ctx.deadline);
+    prefix = prefixTokens(detail);
+    if (cfg.targetPercent !== undefined) {
+      const usage = early ? early.usage : await hostValue($, () => $.session.usage(), ctx.deadline);
+      const win = early ? early.win : await resolveWindow($, cfg, detail, usage, ctx.deadline);
+      if (win) limit = ruleTargetOf(win, cfg);
+    }
+    const extra = blockSignals(cfg.rates, prefix + listTokens(api, cfg.rates), plan.items, prefix, limit);
+    pending = newJevUsagePending();
+    const stats = await ensureBlockVerdicts($, { ...cfg, usageRecord: used, usagePending: pending }, plan, { ...ctx, user, extra, withheld });
+    return { rows: plan.stats.rows, blocks: plan.stats.blocks, ...stats, ...used };
+  } catch (error) {
+    // The requests still tracked wait for their answers (each ends by its own timeout) and their entries go into the record this pass writes.
+    await drainJevUsage(used, pending, true, cfg.jevUsage);
+    if (cfg.jevUsage && used.jev_usage) used.cost_basis ??= 'unknown';
+    return { skipped: 'error', error: clip(oneLine(maskSecrets(String(error?.message ?? error))), 200), ...used }; // the error masked, as in the catch of compact
+  }
+}
+
+// The verdicts before the module's own request to compact: whatever the pass in the background is asking is waited for (no second question about the same blocks), then everything
+// without a verdict is asked, and one record says what came of it. Never rejects.
+async function fillBeforeCompaction($, cfg, messages) {
+  try {
+    const deadline = Date.now() + TOTAL_MS;
+    if (session.blockBackground.run) { session.blockBackground.stop = true; await withDeadline($, session.blockBackground.run, TOTAL_MS); }
+    const fill = await fillBlockVerdicts($, cfg, messages, { deadline, requestMs: REQUEST_MS });
+    // A pass that threw after requests went out still writes its record, because the catch of fillBlockVerdicts drains the entries of the requests
+    // still tracked into it.
+    if (!fill.skipped || fill.jev_usage) {
+      let sessionId;
+      try { sessionId = await $.session.id(); } catch { sessionId = undefined; }
+      await writeRecord($, cfg, { ts: isoNow(), point: POINT, event: 'verdicts_fill', session_id: sessionId ?? null, agent_id: null, ...fill });
+    }
+  } catch { /* the fill never breaks the request */ }
+}
+
+// At the end of a turn of the main loop (ownThreshold), in the background and with no deadline of the turn: the verdicts of the blocks that lived at least one turn. One pass at a time, at most one in
+// BLOCK_BACKGROUND_GAP_MS; a compaction that starts stops the pass. Never rejects. The pass that did not finish before the host ended is made up by fillBeforeCompaction and the compaction.
+async function backgroundBlockVerdicts($, cfg) {
+  const state = session.blockBackground;
+  if (state.busy || Date.now() - state.at < BLOCK_BACKGROUND_GAP_MS) return;
+  state.busy = true;
+  state.stop = false;
+  state.at = Date.now();
+  let done;
+  const mine = new Promise((resolve) => { done = resolve; });
+  state.run = mine;
+  try {
+    if (cfg.mode !== 'active' || cfg.blocks === 'off' || cfg.verdicts === 'off' || session.compacting > 0 || session.hostCannot || (await blockedReason($, cfg, Date.now(), undefined))) return;
+    const read = await withDeadline($, Promise.resolve().then(() => $.session.messages()), HOST_MS);
+    if (!Array.isArray(read.value) || session.compacting > 0) return;
+    const fill = await fillBlockVerdicts($, cfg, read.value, { minAge: 1, low: true, deadline: Date.now() + BLOCK_BACKGROUND_MS, requestMs: BLOCK_BACKGROUND_REQUEST_MS, cancel: () => session.compacting > 0 || state.stop });
+    // A pass in the background that asked something leaves a record of what it used; the model of every answer is in it, the rest behind the usage switch.
+    if (fill.jev_usage) await writeRecord($, cfg, { ts: isoNow(), point: POINT, event: 'verdicts_fill', session_id: (await sessionIdOf($)) ?? null, agent_id: null, background: true, ...fill });
+  } catch { /* the pass in the background never breaks a turn */ } finally {
+    state.busy = false;
+    done();
+    if (state.run === mine) state.run = undefined;
+  }
+}
+// --- end of verdicts of Jev on blocks of text -----------------------------------------------------------------------------------------------
+
+// --- second round: Jev's order, one queue for the results and the blocks (OMC_JEV_COMPACT_BLOCKS=active) -------------------------------------------------------------
+//
+// After the second pass of the cascade (a secret or non-text result to a trace, a result Jev scored low to a trace) the prediction may still be above the target. The second
+// round (`reduceToLimit`) then puts every item that Jev rated and that can still come down into one queue, in the order of Jev's ratings (a low rating is the least needed word for
+// word), takes them from the lowest rating and stops at the target; the passes that follow in the cascade (`resume`) stay as the reserve for a missing answer of Jev. The items are the
+// results of tools (to a trace, then removed with the call) and the blocks of text that Jev kept (level 2-3, to level 1: a trace with a file). The rating of a result is the answer of the first
+// round, that of a block the score of its verdict. An item without a rating is not in the queue. A tie at the edge of the choice is put to Jev once (askTie); the code settles what stays
+// tied, in the order of entry. With OMC_JEV_COMPACT_OWNER_LAST=active the owner's blocks that Jev kept stand behind every other item.
+const F2_MAX_ROUNDS = 5; // the number of rounds limits the cost, not the choice
+const F2_STOP_MS = 1200; // no round starts this close to the deadline
+const F2_QUESTION = `The conversation after the compaction is above its target (f2.goal_tokens; what still has to come off: f2.to_remove_tokens), so some items have to come down. The item named in the question stays word for word now: it is the result of a tool, a block of text or a series of traces (field \`kind\`). Rate how much further work on the owner's tasks really needs its text word for word; a low rating means that giving it up is easiest. The code decides how many come down: it stops at the target and takes the items from the lowest rating. Rate every item honestly, without lowering ratings because of the size of the conversation. What coming down does: a block stays as a trace with a file (its first ${BLOCK_HEAD_CHARS} characters, its length, the file; the full text is in the file), the result of a tool as a trace with the name of the tool, a series as one line with the number of traces and a file with their full list. The rules of the levels are in \`block_rules\`.`;
+
+// The entries of the results Jev rated (a result comes down to a trace, then to nothing), in the order of the candidates. `gain` is in the tokens of the candidates' costs.
+function resultEntries(candidates, rates, shape) {
+  const entries = [];
+  for (const c of candidates) {
+    if (!c.answered || isForced(c) || isPinned(c, rates, shape) || c.keep === 'drop') continue;
+    const t = itemTokens(c, rates);
+    const now = t[c.keep ?? 'full'];
+    if (c.keep !== 'trace' && now - t.trace > 0) entries.push({ id: `w:${c.id}`, kind: 'result', score: c.score, gain: now - t.trace, tokens: t.full, c, to: 'trace' });
+    const dropGain = Math.min(now, t.trace) - t.drop;
+    if (dropGain > 0) entries.push({ id: `w:${c.id}:drop`, kind: 'result', score: c.score, gain: dropGain, tokens: t.full, c, to: 'drop', ...(c.keep !== 'trace' ? { requires: `w:${c.id}` } : {}) });
+  }
+  return entries;
+}
+
+// What a direct reply gives back when its blocks come down: neighbouring lowered blocks go to one run with one trace (the floor trace of the whole run), so the gain is that of the row,
+// not the sum of its blocks; a run moves only when it pays, so a run that does not gains 0. `lowered(key)` says which blocks of the row are lowered.
+function floorRowGain(cfg, plan, row, lowered) {
+  const text = plan.messages[row].text;
+  let gain = 0;
+  let run;
+  const close = () => {
+    if (!run) return;
+    const fragment = text.slice(run.start, run.end);
+    gain += Math.max(0, run.tokens - cfg.rates.RATE_TRACE * blockTrace(fragment.length, fragment, blockFileOf('0'.repeat(32)), 'floor').length);
+    run = undefined;
+  };
+  for (const b of plan.rows.get(row).blocks) {
+    if (!lowered(b.key)) { close(); continue; }
+    const tokens = blockTokens(cfg.rates, 'a', text.slice(b.start, b.end));
+    if (run && !text.slice(run.end, b.start).trim()) { run.end = b.end; run.tokens += tokens; } else { close(); run = { start: b.start, end: b.end, tokens }; }
+  }
+  close();
+  return gain;
+}
+
+// The entries of the blocks Jev kept (level 2-3) on rows no other stage changed: one per block, the blocks of a direct reply one per row. `patch` is the verdict the block carries
+// out with when the entry is taken (level 1). The owner's blocks are `late` with OMC_JEV_COMPACT_OWNER_LAST.
+function blockEntries(cfg, plan, hold) {
+  const entries = [];
+  const direct = new Map();
+  const lowered = (key) => { const v = plan.verdicts.get(key); return Boolean(v) && v.level < 2; };
+  for (const it of plan.items) {
+    const v = plan.verdicts.get(it.key);
+    const info = plan.rows.get(it.row);
+    if (!v || v.level < 2 || !info || hold.has(it.row)) continue;
+    if (info.direct) { direct.set(it.row, [...(direct.get(it.row) ?? []), it]); continue; }
+    const gain = blockGain(cfg, it, 'start');
+    if (gain > 0) entries.push({ id: `b:${it.key}`, kind: 'block', score: v.noul, gain, tokens: blockTokens(cfg.rates, it.author, it.body), item: it, ...(cfg.ownerLast && it.author === 'w' ? { late: true } : {}), patch: [[it.key, { ...v, level: 1, f2: true }]] });
+  }
+  for (const [row, group] of direct) {
+    const keys = new Set(group.map((it) => it.key));
+    const gain = floorRowGain(cfg, plan, row, (key) => lowered(key) || keys.has(key)) - floorRowGain(cfg, plan, row, lowered);
+    if (gain <= 0) continue;
+    const body = group.map((it) => it.body).join('\n\n');
+    entries.push({ id: `b:row-${contentHash(body)}`, kind: 'block', score: Math.max(...group.map((it) => plan.verdicts.get(it.key).noul)), gain, tokens: group.reduce((n, it) => n + blockTokens(cfg.rates, it.author, it.body), 0), item: { ...group[0], body, chars: body.length }, patch: group.map((it) => [it.key, { ...plan.verdicts.get(it.key), level: 1, f2: true }]) });
+  }
+  return entries;
+}
+
+// The order and the stop: entries {id, score, gain} (`score`: Jev's rating, low = least needed; `gain`: the tokens that coming down saves), `need` tokens to come off. Takes from the lowest
+// score (equal scores in the order of entry) until the gains cover `need`; nothing else orders them (not age, not length, not author). {chosen, saved, short, tie}: `short` when all of them
+// together do not cover `need`; `tie` when the score at the edge of the choice stands behind it too: {group, below, restNeed}, the caller may ask Jev about the group and choose again.
+export function chooseByRank(cands, need) {
+  const sorted = cands.map((c, i) => ({ ...c, _i: i })).sort((x, y) => x.score - y.score || x._i - y._i);
+  let saved = 0;
+  let k = 0;
+  while (k < sorted.length && saved < need) { saved += sorted[k].gain; k++; }
+  if (saved < need) return { chosen: sorted, saved, short: true, tie: undefined };
+  if (k === 0) return { chosen: [], saved: 0, short: false, tie: undefined };
+  const edge = sorted[k - 1].score;
+  const first = sorted.findIndex((x) => x.score === edge);
+  let last = first;
+  while (last + 1 < sorted.length && sorted[last + 1].score === edge) last++;
+  const below = sorted.slice(0, first);
+  const tie = last >= k ? { group: sorted.slice(first, last + 1), below, restNeed: need - below.reduce((n, x) => n + x.gain, 0) } : undefined;
+  return { chosen: sorted.slice(0, k), saved, short: false, tie };
+}
+
+// The second round. `c.entries`, `c.pred` (the prediction before), `c.goal`, `c.deadline`, `c.askTie(group, restNeed)` (optional: one question about a tie group, the answers go to the
+// `score` of the entries). Lowers in rounds from the lowest score and stops at the goal; an entry with `requires` is open only once that one is taken (a result's removal after its trace);
+// entries `late` wait behind every other open one. {lowered [{...entry, by}], f2}.
+export async function reduceToLimit(c) {
+  const f2 = {
+    goal_tokens: Math.round(c.goal), predicted_before: Math.max(0, Math.round(c.pred)), to_remove_tokens: Math.max(0, Math.round(c.pred - c.goal)), candidates: {}, rounds: [], lowered: { items: 0, tokens: 0, by_kind: {} },
+    saved_by_stop: { items: 0, tokens: 0 }, ties: { asked: 0, errors: 0, groups: 0, group_items: 0, by_code: { items: 0, tokens: 0 } },
+  };
+  for (const x of c.entries) f2.candidates[x.kind] = (f2.candidates[x.kind] || 0) + 1;
+  let pred = c.pred;
+  const taken = new Set();
+  const lowered = [];
+  const tieAsked = new Set();
+  while (pred > c.goal && f2.rounds.length < F2_MAX_ROUNDS && Date.now() < c.deadline - F2_STOP_MS) {
+    const open = c.entries.filter((x) => !taken.has(x.id) && (!x.requires || taken.has(x.requires)));
+    if (!open.length) { f2.reason = 'no_items'; break; }
+    const rest = open.some((x) => !x.late) ? open.filter((x) => !x.late) : open;
+    const need = pred - c.goal;
+    const t0 = Date.now();
+    let pick = chooseByRank(rest, need);
+    let byCode;
+    if (pick.tie) {
+      const key = pick.tie.group.map((x) => x.id).join(',');
+      f2.ties.groups++;
+      f2.ties.group_items += pick.tie.group.length;
+      if (c.askTie && !tieAsked.has(key)) {
+        tieAsked.add(key);
+        f2.ties.asked++;
+        // chooseByRank returns copies: the answers go to the entries themselves.
+        const byId = new Map(rest.map((x) => [x.id, x]));
+        // A failing question does not break the compaction: the code settles the tie, and the failure is counted.
+        try { await c.askTie(pick.tie.group.map((x) => byId.get(x.id)), Math.max(0, pick.tie.restNeed)); } catch (error) { f2.ties.errors++; f2.ties.error ??= clip(oneLine(String(error?.message ?? error)), 200); }
+        pick = chooseByRank(rest, need);
+      }
+      if (pick.tie) {
+        const inGroup = new Set(pick.tie.group.map((x) => x.id));
+        const chosen = pick.chosen.filter((x) => inGroup.has(x.id));
+        byCode = new Set(chosen.map((x) => x.id));
+        f2.ties.by_code.items += chosen.length;
+        f2.ties.by_code.tokens += Math.round(chosen.reduce((n, x) => n + x.tokens, 0));
+      }
+    }
+    for (const x of pick.chosen) {
+      taken.add(x.id);
+      lowered.push({ ...x, by: byCode?.has(x.id) ? 'code' : 'jev' });
+      pred -= x.gain;
+      f2.lowered.items++;
+      f2.lowered.tokens += Math.round(x.gain);
+      f2.lowered.by_kind[x.kind] = (f2.lowered.by_kind[x.kind] || 0) + 1;
+    }
+    f2.rounds.push({ need_tokens: Math.round(need), chosen: pick.chosen.length, gain_tokens: Math.round(pick.saved), short: pick.short, tie: Boolean(pick.tie), predicted_after: Math.round(pred), ms: Date.now() - t0 });
+    if (!pick.chosen.length) { f2.reason = 'no_change'; break; }
+  }
+  for (const x of c.entries) if (!taken.has(x.id) && !x.requires) { f2.saved_by_stop.items++; f2.saved_by_stop.tokens += Math.round(x.gain); }
+  f2.predicted_after = Math.max(0, Math.round(pred));
+  if (pred <= c.goal) f2.reason ??= lowered.length ? 'goal_reached' : 'below_goal';
+  else f2.reason ??= f2.rounds.length >= F2_MAX_ROUNDS ? 'round_limit' : 'deadline';
+  const late = c.entries.filter((x) => x.late);
+  if (late.length) f2.late_owner_blocks = { candidates: late.length, lowered: lowered.filter((x) => x.late).length };
+  return { lowered, f2 };
+}
+
+// One question to Jev about a tie group (the items stay as they are, only their scores change): the items in requests that fit the window, BLOCK_PARALLEL at a time through the module's
+// own admission, within `ctx.deadline`. An item that no answer reaches keeps its score. ctx: user, goal, restNeed, deadline, rateOnly (the first rating of the series, not a tie).
+async function askTie($, cfg, group, ctx) {
+  const named = group.map((x, n) => ({ x, name: `t${n + 1}` }));
+  const fieldsOf = ({ x }) => (x.kind === 'result'
+    ? { kind: 'tool_result', tool: x.c.note ? NOTE_LABEL : x.c.use.tool, input: x.c.note ? '' : clip(oneLine(maskSecrets(sentInputJson(x.c.use.input, cfg.privatePaths).slice(0, STATE_INPUT_CHARS * 4 + MASK_SLACK_CHARS))), STATE_INPUT_CHARS), result: maskedHeadTail(x.c.res.text || '', STATE_HEAD_CHARS, STATE_TAIL_CHARS, cfg.privatePaths), chars: x.c.resultChars, ...(x.c.res.isError ? { error: true } : {}) }
+    : x.kind === 'series'
+      ? { row: x.item.row, kind: 'trace_series', author: 'module', text: seriesQuestion(x.item.body), length: x.item.chars, age_turns: x.item.age_turns, current_turn: x.item.current_turn, in_tail: x.item.in_tail, has_file: true, repeated: x.item.repeated, agent_session: x.item.agent_session, series: x.item.f2 }
+      : { ...blockFields(x.item, { text: x.item.body, nr: 1, z: 1 }) });
+  const windowBytes = windowBytesOf(cfg);
+  const header = blockHeader(ctx.user, windowBytes, { f2: { goal_tokens: Math.round(ctx.goal), to_remove_tokens: Math.round(ctx.restNeed), ...(ctx.rateOnly ? {} : { tie_group: true }) } });
+  const budget = Math.max(BLOCK_PART_MIN * 2, windowBytes - utf8Bytes(JSON.stringify(header)) - jsonBytes(COMPACTION_HOOK.blocks.rules) - 40);
+  const requests = [];
+  let cur;
+  for (const n of named) {
+    const fields = fieldsOf(n);
+    const textKey = n.x.kind === 'result' ? 'result' : 'text';
+    const size = jsonBytes(fields) + BLOCK_ITEM_OVERHEAD;
+    if (size > budget) {
+      const allowed = Math.max(500, Math.floor((fields[textKey].length - (size - budget)) * 0.9));
+      fields[textKey] = headTail(fields[textKey], Math.floor(allowed * 0.6), Math.floor(allowed * 0.4));
+    }
+    const own = jsonBytes(fields) + BLOCK_ITEM_OVERHEAD;
+    if (!cur || (cur.size + own > budget && cur.items.length)) { cur = { size: 0, items: [] }; requests.push(cur); }
+    cur.items.push({ n, fields });
+    cur.size += own;
+  }
+  const failures = [];
+  let next = 0;
+  const worker = async () => {
+    while (next < requests.length) {
+      const req = requests[next++];
+      if (Date.now() >= ctx.deadline) continue;
+      const items = {};
+      const questions = {};
+      for (const { n, fields } of req.items) {
+        items[n.name] = fields;
+        questions[n.name] = { type: 'score', instructions: `${F2_QUESTION} The item is \`items.${n.name}\`.`, criteria: COMPACTION_HOOK.blocks.levels.map((what) => ({ what })) };
+      }
+      const admission = await admitRequest($, cfg, ctx.deadline);
+      if (admission.skip) continue;
+      const t0 = Date.now();
+      const timeoutMs = Math.min(REQUEST_MS, ctx.deadline - t0);
+      if (timeoutMs < 500) { void releaseAdmission($, cfg, admission); continue; }
+      const r = await trackJevUsage(cfg, 'second_round', withDeadline($, askJevQueued($, cfg, { ...header, items, block_rules: COMPACTION_HOOK.blocks.rules }, questions, Math.min(ctx.deadline, t0 + timeoutMs)), timeoutMs));
+      if (r.queued) void releaseAdmission($, cfg, admission); // never went out: gave up in the queue, or failed before the fetch
+      noteJevUsage(cfg, 'second_round', r);
+      const recording = recordSharedFailure($, cfg, { ...r, short: timeoutMs < 1000 });
+      if (Date.now() < ctx.deadline) await withDeadline($, recording, ctx.deadline - Date.now());
+      if (!r.value) { if (!r.queued) failures.push(classifyFailure(r)); continue; }
+      for (const { n } of req.items) { const s = scoreOf(r.value[n.name]); if (s !== undefined) n.x.score = s; }
+    }
+  };
+  // A worker that throws (no throw can come out of the request itself) leaves the entries of the requests that went out missing: the drain waits for
+  // the ones still open (each ends by its own timeout) and adds their entries, then the error goes on as before (its caller catches it).
+  await Promise.all(Array.from({ length: Math.min(BLOCK_PARALLEL, requests.length) }, worker)).catch(async (error) => {
+    await drainJevUsage(cfg.usageRecord, cfg.usagePending, false, cfg.jevUsage);
+    throw error;
+  });
+  noteFailures(failures, Date.now());
+}
+// --- end of the second round ------------------------------------------------------------------------------------------------------------------------------------------
+
+// --- series of traces (OMC_JEV_COMPACT_BLOCKS) --------------------------------------------------
+// Two or more traces of the module on neighbouring lines of one row (SERIES_MIN; only white space between them) are a series, and a series that is asked for merges into one
+// line that names a file holding the traces word for word. A series merges only whole, as a unit, and only where the row may be edited: before the open tool loop, outside the rows the
+// host cannot rebuild from text, and, in a direct reply, never over the trace of a reply, of a block or of an agent's message. Which series to merge is not decided here: the caller passes the keys.
+const SERIES_MIN = 2;
+const SERIES_NOTE = '[compacted] traces merged:';
+const SERIES_NOTE_RE = /^\[compacted\] traces merged: (\d+) calls, (\d+) replies, (\d+) others; list in /;
+const seriesNote = (stats, path) => `${SERIES_NOTE} ${stats.calls} calls, ${stats.replies} replies, ${stats.others} others; list in ${path}`;
+const seriesTok = (text, rates) => rates.RATE_TRACE * text.length + rates.RATE_NON_ASCII * nonAscii(text);
+const seriesPath = (cfg, sessionId, name) => `${cfg.pasteDir}/${safeName(sessionId)}/${name}.txt`;
+// The paths of the module's own files stand in its traces (a reply, an agent's message, a merged series). They are no secret, and a name of 32 hexadecimal digits is what the mask
+// takes for one, so the file of a series is masked with them out and holds them as they were. They are no private path either.
+// The files of the archive count whatever its switch says, as a conversation can still name them after it went off: a single path, and the list of a line merged from calls of one
+// identical call, `<dir>/ (a.txt, b.txt)`. To the checks a path whose names the mask would change (the ids a host makes aside) is no path of the module: it is masked
+// like any text; a file that is written keeps the paths whose files are there (seriesFileBody).
+// An id a host makes counts only where a name begins, so behind a token prefix the mask reads it with the rest of the name; hexadecimal digits and a UUID also only where it ends.
+const HOST_ID = /(?<![A-Za-z0-9_-])(?:(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{32}|[0-9a-f]{16}(?=\.txt|\/))(?![A-Za-z0-9_-])|toolu_(?:bdrk_|vrtx_)?[A-Za-z0-9]{20,32})/g;
+function plainOwnPath(cfg, path) {
+  const dir = [cfg.pasteDir, cfg.archiveDir].find((d) => d && path.startsWith(`${d}/`));
+  const names = (dir ? path.slice(dir.length + 1) : path).replace(HOST_ID, 'id');
+  return maskSecrets(names) === names && cleanForJevLong(names) === names;
+}
+const ARCHIVE_FILE = '[A-Za-z0-9_-]{1,80}\\.txt';
+const ownFilePaths = (cfg) => new RegExp(`${escapeRegExp(cfg.pasteDir)}/[A-Za-z0-9_-]{1,80}/[0-9a-f]{32}\\.txt|\\b${BLOCK_LETTER}/[0-9a-f]{32}\\.txt${cfg.archiveDir ? `|${escapeRegExp(cfg.archiveDir)}/[A-Za-z0-9_-]{1,80}/(?:${ARCHIVE_FILE}| \\(${ARCHIVE_FILE}(?:, ${ARCHIVE_FILE})*\\))` : ''}`, 'g');
+// The text of a series in the question to Jev: the shared mask of the other stages first (it reads forms the mask of a series cuts apart, as a value behind an escaped quote),
+// then the mask of a series.
+const seriesQuestion = (text) => cleanForJevLong(maskSecrets(text));
+// The text of the file of a series: the mask of a series, then a line that keeps a possible secret is replaced; undefined when the mask cannot clear the text.
+function seriesFileMask(text) {
+  let masked = archiveMaskedLong(text);
+  if (masked !== undefined) masked = maskResidualLines(masked);
+  return masked === undefined || RESIDUAL_SECRET.test(masked) ? undefined : masked;
+}
+const withOwnPaths = (masked, kept) => masked?.replace(/\u{e000}(\d+)\u{e000}/gu, (mark, n) => kept[n] ?? mark);
+// The file of a series keeps a path of the module's own files as it was only when every file it names can be read, so a name the shared mask hides leaves in it only as the
+// name of a file that is there. Any other text of that shape is masked like the text around it; so is a path whose read fails or comes too late.
+function namedFiles(cfg, sessionId, path) {
+  const list = /^(.*\/) \((.*)\)$/.exec(path); // the list of a merged line, `<dir>/ (a.txt, b.txt)`
+  if (list) return list[2].split(', ').map((name) => `${list[1]}${name}`);
+  return [path.startsWith(`${BLOCK_LETTER}/`) ? `${blockDir(cfg, sessionId)}${path.slice(BLOCK_LETTER.length)}` : path];
+}
+// The text of the file of a series as it is written; undefined when the mask cannot clear it. `there` maps each file read so far to whether it could be read; the files
+// not read yet are read ARCHIVE_PARALLEL at a time.
+async function seriesFileBody($, gate, cfg, sessionId, series, there) {
+  const own = ownFilePaths(cfg);
+  const text = series.replace(/\u{e000}/gu, '\u{fffd}');
+  const files = [...new Set(Array.from(text.matchAll(own), ([path]) => namedFiles(cfg, sessionId, path)).flat())].filter((file) => !there.has(file));
+  for (let at = 0; at < files.length; at += ARCHIVE_PARALLEL) {
+    await Promise.all(files.slice(at, at + ARCHIVE_PARALLEL).map(async (file) => there.set(file, typeof (await fsCall($, gate, () => $.fs.read(file))).value === 'string')));
+  }
+  const kept = [];
+  const marked = `${text.trim()}\n`.replace(own, (path) => (namedFiles(cfg, sessionId, path).every((file) => there.get(file)) ? `\u{e000}${kept.push(path) - 1}\u{e000}` : path));
+  return withOwnPaths(seriesFileMask(maskSecrets(marked)), kept);
+}
+// What may leave of one series, as text to Jev or as a file. A series that names a private path of the user's list stays whole. The names of its tools go to Jev in the
+// statistics (statTools), so secretCheck, the check of the other stages, reads each of them (the parts of an MCP name one by one). Then the mask of a series (a series
+// that keeps a line it cannot clear stays whole), and secretCheck reads both masked texts, the one of the file and the one of the question (the paths of the module's own files out of both): a hit, a text beyond what the check reads or no time left keeps
+// the series whole. What leaves a series that passed has the shared mask under the mask of a series (seriesQuestion for the question). Returns
+// {held: 'secret' | 'unchecked' | 'timed_out'} or {held: '', masked, kept}, the text of the file with its own paths as marks and the paths.
+function checkSeries(cfg, series, own, budget) {
+  if (namesPrivatePath(series.replace(own, 'file.txt'), cfg.privatePaths)) return { held: 'secret' };
+  const tools = new Set(Array.from(series.matchAll(/^\[compacted\] ([^\s(]+)/gm), (m) => m[1]));
+  for (const part of [...tools].flatMap((name) => (name.startsWith('mcp__') ? name.split('__') : [name]))) {
+    const held = secretCheck(part.replace(HOST_ID, 'id'), cfg.privatePaths, budget);
+    if (held) return { held };
+  }
+  // A mark stands for the n-th own path while the file is masked; the character of the marks is taken out of the text first, so the text of the conversation cannot name a path.
+  const text = series.replace(/\u{e000}/gu, '\u{fffd}');
+  const kept = [];
+  const marked = `${text.trim()}\n`.replace(own, (path) => (plainOwnPath(cfg, path) ? `\u{e000}${kept.push(path) - 1}\u{e000}` : path));
+  const first = seriesFileMask(marked);
+  if (first === undefined) return { held: 'secret' };
+  const file = first.replace(/\u{e000}\d+\u{e000}/gu, 'file.txt').trim();
+  const question = cleanForJevLong(text.replace(own, (path) => (plainOwnPath(cfg, path) ? 'file.txt' : path))).trim();
+  const held = secretCheck(file, cfg.privatePaths, budget) || (question === file ? '' : secretCheck(question, cfg.privatePaths, budget));
+  if (held) return { held };
+  const masked = seriesFileMask(maskSecrets(marked));
+  return masked === undefined ? { held: 'secret' } : { held: '', masked, kept };
+}
+// One checker serves the floor, the question and the file of a compaction, so a series gets one answer in all three and is checked once, within one budget of the scan.
+function seriesChecker(cfg, deadline) {
+  const budget = { left: SCAN_BUDGET_CHARS, deadline };
+  const done = new Map();
+  return (series) => {
+    if (!done.has(series)) done.set(series, checkSeries(cfg, series, ownFilePaths(cfg), budget));
+    return done.get(series);
+  };
+}
+// A row a series may stand in: text, no tool result.
+const seriesRowOk = (m) => typeof m.text === 'string' && m.text.trim() && !(m.toolResults || []).length;
+
+// The traces of the module in a text, one per line, from the first character of the line to its end: a removed call (`[compacted] `), a reply moved to a file, an agent's
+// message moved to a file and a block moved to a file. The trace of a pasted text stands inside a line and is no span, so it ends a series like any other text.
+function seriesSpans(text, protect = false) {
+  const spans = [];
+  for (let at = 0; at < text.length;) {
+    const nl = text.indexOf('\n', at);
+    const end = nl < 0 ? text.length : nl;
+    const kind = text.startsWith('[compacted] ', at) ? 'call' : text.startsWith(REPLY_TRACE_PREFIX, at) ? 'reply' : text.startsWith(AGENT_TRACE_PREFIX, at) || text.startsWith(BLOCK_TRACE_PREFIX, at) ? 'other' : undefined;
+    if (kind) {
+      // In a direct reply (protect) the trace of a reply or of a message stays as it is.
+      const fixed = protect && kind !== 'call';
+      spans.push({ start: at, end, kind, ...(fixed ? { fixed: true } : {}) });
+    }
+    at = end + 1;
+  }
+  return spans;
+}
+
+/**
+ * The series of a text: runs of at least SERIES_MIN neighbouring traces. [{start, end, text, stats}]; stats: traces, calls, replies, others, tools (calls by tool), errors, file
+ * (some trace names a file). A line merged by an earlier compaction joins a new series with its own counts. A trace that stays fixed is no member of a series and ends the one
+ * beside it: in a direct reply (`protect`) the trace of a reply or of a message, in every row the trace of a change of directory (its mark is read by the next compaction).
+ */
+export function seriesRuns(text, protect = false, archive = false) {
+  const runs = [];
+  let cur;
+  for (const sp of seriesSpans(text, protect)) {
+    if (sp.fixed) { cur = undefined; continue; }
+    if (cur && !text.slice(cur.end, sp.start).trim()) { cur.end = sp.end; cur.spans.push(sp); } else { cur = { start: sp.start, end: sp.end, spans: [sp] }; runs.push(cur); }
+  }
+  return runs.filter((r) => r.spans.length >= SERIES_MIN).map((r) => {
+    // Tool names are read from the text of the trace: the count map has no prototype (a tool named constructor is a tool of its own)
+    const stats = { traces: 0, calls: 0, replies: 0, others: 0, tools: Object.create(null), errors: 0, file: false };
+    for (const sp of r.spans) {
+      const line = text.slice(sp.start, sp.end);
+      const note = SERIES_NOTE_RE.exec(line);
+      if (note) { stats.calls += Number(note[1]); stats.replies += Number(note[2]); stats.others += Number(note[3]); stats.traces += Number(note[1]) + Number(note[2]) + Number(note[3]); stats.file = true; continue; }
+      stats.traces++;
+      if (sp.kind === 'reply') stats.replies++;
+      else if (sp.kind === 'other') stats.others++;
+      else {
+        // With the archive on, a trace may end in the path of its file, and a line merged from calls of one identical call (`x<n>`) counts as n calls.
+        const times = archive ? Number(/^\[compacted\] [^\s(]+\([^\n]*?\) x(\d+) - /.exec(line.slice(0, 400))?.[1]) || 1 : 1;
+        stats.calls += times;
+        stats.traces += times - 1;
+        const tool = /^\[compacted\] ([^\s(]+)/.exec(line)?.[1];
+        if (tool) stats.tools[tool] = (stats.tools[tool] || 0) + times;
+        if (archive ? / - error of \d+ chars removed(?::[^;[]*)?(?:; full call and result: .*)?$/.test(line) : / - error of \d+ chars removed(?::[^;[]*)?$/.test(line)) stats.errors++;
+        else if (archive) stats.errors += Number(/ chars removed, including (\d+) errors?\b/.exec(line)?.[1]) || 0;
+      }
+      if (/full text in | in b\/[0-9a-f]+\.txt|^\[agent message moved/.test(line) || (archive && /; full calls? and results?\b/.test(line))) stats.file = true;
+    }
+    return { start: r.start, end: r.end, text: text.slice(r.start, r.end), stats };
+  });
+}
+
+/**
+ * Which rows a series may stand in: [0, tail) less `fixed` (the rows the host cannot rebuild from text: server blocks in an assistant row, an image or a file in a user row,
+ * a user row a delivered message is anchored to), and `direct`, the direct replies. `tail` is the first row that keeps its handle (`keepFrom`, the open tool loop), not the start of the
+ * last KEEP_LAST rows: a series in the newest rows before the open loop is merged too. `reason` says that nothing can be told: no API form, or a message with an image that matches no row.
+ */
+export function seriesContext(cfg, messages, api, keepFrom, queued = new Map()) {
+  if (!api) return { reason: 'no_api_form' };
+  const images = nonTextUserRows(messages, api);
+  if (images.unmatched) return { reason: 'image_unmatched' };
+  const fixed = new Set([...nonTextAssistantRows(messages, api), ...images.rows]);
+  for (const [row] of queued) if (messages[row]?.role === 'user') fixed.add(row);
+  for (const row of cfg.ownerProtected ?? []) fixed.add(row); // a protected row of the owner tail is no place for a series
+  const users = ownerRows(messages, cfg.hookRowPrefixes, true);
+  const delivered = [...queued].filter(([, blocks]) => blocks.some((b) => deliveryOf(b) === 'user')).map(([row]) => row);
+  const userRows = [...new Set([...users, ...delivered])].sort((a, b) => a - b);
+  return { tail: Math.min(keepFrom, messages.length), fixed, direct: directReplyRows(messages, users, delivered, true), facts: turnFacts(messages, userRows) };
+}
+
+// The statistics of a series name its tools to Jev. A name that a mask changes, alone or at the start of a trace, and one too long for a tool name are counted under one
+// neutral name. An MCP name is read as its server and the rest (read whole, a long name of plain words looks like a token); a server id that the shared mask takes for
+// a secret is counted there too.
+const STAT_NAME_MAX = 200;
+const STAT_NAME_HIDDEN = 'masked_tool';
+const MCP_NAME = /^mcp__(.*?)__(.*)$/s;
+function statTools(tools) {
+  const plain = (text) => [text, `[compacted] ${text}(`].every((s) => maskSecrets(s) === s && cleanForJevLong(s) === s);
+  const out = Object.create(null);
+  for (const [name, count] of Object.entries(tools)) {
+    const key = name.length <= STAT_NAME_MAX && (MCP_NAME.exec(name)?.slice(1) ?? [name]).every(plain) ? name : STAT_NAME_HIDDEN;
+    out[key] = (out[key] || 0) + count;
+  }
+  return out;
+}
+
+/**
+ * The series for Jev and for the second round of the cascade: one item per text of a series (the same series in several rows is one item with its rows), with what merging it
+ * gains in tokens (the traces at RATE_TRACE less the one line that replaces them, its path planned at the length of a file's). {kind, key, body, row (the last row), rows, chars, run,
+ * gain, repeated, age_turns, current_turn, in_tail (of the last row), f2: what Jev is told of the series}. `key` is the text of the series. `agent`: the session is a subagent's.
+ */
+export function seriesItems(cfg, messages, ctx, sessionId, agent = false) {
+  const byKey = new Map();
+  if (ctx.reason) return [];
+  const planned = seriesPath(cfg, sessionId, '0'.repeat(32));
+  for (let i = 0; i < Math.min(ctx.tail, messages.length); i++) {
+    const m = messages[i];
+    if (!seriesRowOk(m) || ctx.fixed.has(i)) continue;
+    for (const run of seriesRuns(m.text, ctx.direct.has(i), archivePathsOn(cfg))) {
+      const seen = byKey.get(run.text);
+      const signals = { age_turns: ctx.facts.age[i], current_turn: ctx.facts.age[i] === 0, in_tail: i >= ctx.facts.tail };
+      if (seen) { Object.assign(seen, signals, { row: i, repeated: true }); seen.rows.push(i); continue; }
+      const gain = Math.max(0, seriesTok(run.text, cfg.rates) - seriesTok(seriesNote(run.stats, planned), cfg.rates));
+      const { traces, calls, replies, others, tools, errors, file } = run.stats;
+      byKey.set(run.text, {
+        kind: 'series', key: run.text, body: run.text, row: i, rows: [i], chars: run.text.length, run, gain, repeated: false, ...signals, agent_session: agent,
+        f2: { kind: 'trace_series', traces, calls, replies, others, tools: statTools(tools), errors, has_file: file, tokens: Math.round(seriesTok(run.text, cfg.rates)), gain_tokens: Math.round(gain) },
+      });
+    }
+  }
+  return [...byKey.values()];
+}
+
+/**
+ * Merges the series whose keys are in `keys` (the texts of the series): one line `[compacted] traces merged: N calls, M replies, K others; list in <file>` in place of the
+ * traces, and the file holds them, masked (archiveMaskedLong, then maskResidualLines; the paths of the module's own files whose files can be read stay as they were).
+ * Same files as the stages that move text: the state directory and `savePaste`. A series
+ * stays whole when its file cannot be written and read back in time, or when `check` holds it (seriesChecker: `secret`, `unchecked`, `timed_out`). `record.series` holds the
+ * counts. Returns the new text of each changed row by its row index (none unless active). Never rejects. `ctx` is seriesContext's.
+ */
+export async function mergeSeries($, cfg, record, messages, ctx, keys, sessionId, deadline, check = seriesChecker(cfg, deadline)) {
+  const mode = cfg.blocks === 'active' && cfg.mode === 'active' ? 'active' : 'shadow';
+  const stats = { mode, series: 0, traces: 0, tokens_before: 0, tokens_after: 0, files: 0, written: 0, reused: 0, write_failed: 0, secret: 0, unchecked: 0, timed_out: 0, ...(mode === 'active' ? { installed: false } : {}) };
+  record.series = stats;
+  const edited = new Map();
+  if (ctx.reason) { stats.reason = ctx.reason; return edited; }
+  if (!cfg.pasteDir) { stats.reason = 'no_state_dir'; return edited; }
+  if (!sessionId) { stats.reason = 'no_session'; return edited; }
+  try {
+    const gate = { deadline, stalled: false };
+    const done = new Map(); // text of a series -> {path} or {}: the same series in several rows gets one file
+    const there = new Map(); // own file named in a series -> whether it can be read
+    const paths = new Set();
+    for (let i = 0; i < Math.min(ctx.tail, messages.length); i++) {
+      const m = messages[i];
+      if (!seriesRowOk(m) || ctx.fixed.has(i)) continue;
+      const runs = seriesRuns(m.text, ctx.direct.has(i), archivePathsOn(cfg)).filter((r) => keys.has(r.text));
+      let text = m.text;
+      for (const run of [...runs].reverse()) {
+        let r = done.get(run.text);
+        if (!r) {
+          const { held, masked, kept } = check(run.text);
+          r = {};
+          // A shadow merge writes no file and reads none.
+          const body = held ? undefined : mode === 'active' ? await seriesFileBody($, gate, cfg, sessionId, run.text, there) : withOwnPaths(masked, kept);
+          if (body === undefined) stats[held || 'secret']++;
+          else {
+            // The block traces in it name their files by letter: the file carries the header that says which directory the letter stands for.
+            const file = run.text.includes(BLOCK_TRACE_PREFIX) || run.text.includes(`${AGENT_TRACE_PREFIX}${BLOCK_LETTER}/`) ? `${traceHeader(blockDir(cfg, sessionId))}\n${body}` : body;
+            const path = seriesPath(cfg, sessionId, (await sha256Hex(file)).slice(0, 32));
+            const saved = mode === 'active' ? await savePaste($, gate, path, file) : 'planned';
+            if (saved === 'written' || saved === 'reused' || saved === 'planned') { if (saved !== 'planned') stats[saved]++; r = { path }; }
+            else stats[saved === 'timeout' ? 'timed_out' : 'write_failed']++;
+          }
+          done.set(run.text, r);
+        }
+        if (!r.path) continue;
+        const note = seriesNote(run.stats, r.path);
+        text = text.slice(0, run.start) + note + text.slice(run.end);
+        paths.add(r.path);
+        stats.series++;
+        stats.traces += run.stats.traces;
+        stats.tokens_before += seriesTok(run.text, cfg.rates);
+        stats.tokens_after += seriesTok(note, cfg.rates);
+        if (mode === 'active') edited.set(i, text);
+      }
+    }
+    stats.files = paths.size;
+  } catch { stats.error = 1; }
+  return edited;
+}
+
+// The series of one compaction (or pass): seriesContext on `messages` (the rows as they came), the items on `rows` (the rows as the stages before leave them). `potential` is what merging
+// them all gives back (every series once, as the floor counts it); a series that `check` holds is no part of it. Nothing is checked before the floor asks.
+function planSeries(cfg, messages, rows, api, queued, keepFrom, sessionId, agent = false, deadline = undefined) {
+  const ctx = seriesContext(cfg, messages, api, keepFrom, queued);
+  const items = seriesItems(cfg, rows, ctx, sessionId, agent);
+  const check = seriesChecker(cfg, deadline);
+  return { ctx, items, check, potential: () => items.reduce((sum, it) => (it.gain > 0 && !check(it.body).held ? sum + it.gain : sum), 0) };
+}
+
+// The series as entries of the second round: one per series that gains something, with its gain and the tokens it holds; a series that `check` holds (it would stay whole)
+// is not asked about and is no entry. The ratings come from Jev (askTie with `rateOnly`, which sends the text masked); an entry without one is left out of the queue.
+// {entries, stats: {items, secret, unchecked, timed_out}}.
+function seriesEntries(cfg, items, check) {
+  const stats = { items: items.length, secret: 0, unchecked: 0, timed_out: 0 };
+  const entries = [];
+  for (const it of items) {
+    if (it.gain <= 0) continue;
+    const { held } = check(it.body);
+    if (held) { stats[held]++; continue; }
+    entries.push({ id: `s:${contentHash(it.key)}`, kind: 'series', gain: it.gain, tokens: seriesTok(it.body, cfg.rates), item: it });
+  }
+  return { entries, stats };
+}
+
+// --- archive of calls and results (OMC_JEV_COMPACT_ARCHIVE) ---------------------------------------------------------------------------------
+// See the header of this file. `active`: every call and result the cut traces, shortens or removes goes to <state dir>/compaction-archive/<session>/<id>.txt, the trace names it once
+// the file reads back equal, and neighbouring traces of one identical call merge. `shadow`: the counts only. `$.fs` has no rename, remove or append, so a trace or cut names its file only
+// after the write resolved and the file read back equals the content; a file of the same byte size is reused only when its text equals the content, any other file is written again.
+const ARCHIVE_MAX_BYTES = 4194304; // what $.fs.write takes (Claude Code 2.1.322: 4194304 bytes of UTF-8)
+const ARCHIVE_NAME_MAX = 80;
+const ARCHIVE_PARALLEL = 8;
+// No new write starts after ARCHIVE_BUDGET_MS from the start of the batch, nor after the compaction's own deadline; the rest is skipped as `time` (no file, no path in the trace).
+const ARCHIVE_BUDGET_MS = 1500;
+const ARCHIVE_LABEL = 'full call and result: ';
+const ARCHIVE_HEAD = '[compaction archive]';
+const ARCHIVE_HEAD_SLACK = 1000; // bytes over the result and the input JSON that the head and the masking can add
+// The file of a session directory that every compaction with the archive touches, so the retention sees a live session by its newest file even when nothing new was archived.
+const ARCHIVE_MARKER = '.compaction';
+// Texts the module wrote in place of a result (shortText, the placeholder of a non-text result kept in a rebuilt row).
+const ARCHIVE_PRODUCTS = ['[result shortened at compaction: ', '[notification shortened at compaction: ', '[non-text result (image or file) removed at compaction]'];
+const ARCHIVE_RESERVED = /^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])$/i; // Windows device names
+const ARCHIVE_SCAN_MAX = 2000; // strings of one input walked; a larger input counts as a secret (fail closed)
+const archiveOn = (cfg) => Boolean(cfg.archive) && cfg.archive !== 'off';
+// Do the series read the path of an archive file, and a counter, in a trace? Only while the archive writes them into traces: `active` with the point active. With `shadow`, `off`, or `active` in a
+// compaction that is not active, a trace is read as before the archive, so the conversation is the one built without the variable.
+const archivePathsOn = (cfg) => cfg.archive === 'active' && cfg.mode === 'active';
+const ARCHIVE_SHELL_TOOLS = new Set(['Bash', 'PowerShell', 'Monitor']);
+// A secret named by a word without a separator ("the password is X", "PIN 1234", which maskSecrets does not mask), in English and in Polish. The words of the other languages of LOCAL_NAMES of
+// scripts/lib/jev-mask.mjs are not covered, so a result that names a secret only in one of them is archived.
+const SECRET_WORD = /(?<![\p{L}\p{N}_])(?:has[\u0142l](?:o|a|em|u|ach|ami|om)?|has[e\u0119][\u0142l]|ha\u015ble|klucz(?:a|e|em|u|y|om|ami|ach)?|pin(?:u|em|y|\u00f3w)?|token(?:a|u|em|ie)?|sekret(?:u|em|y|\u00f3w|ami|ach)?|secrets?|passwords?|passwd|passphrase|passcode|api[ _-]?keys?|apikeys?|private[ _-]?keys?|credentials?)(?![\p{L}\p{N}_])/iu;
+// A key whose value is a secret; its value goes to the head of an archive file as *** whole, also a number, an array or an object, and so does the value of a {name|key: <such a name>, value} pair.
+const SECRET_KEY = /key(?!word|board|stroke|frame)|token|secret|passw|pass(?:[_-]?(?:phrase|wd|code)|$|[^a-z])|pwd|credential|auth(?!ors?(?:$|[^i]))|cookie|session(?:[_-]?id)?$|^sid$|^otp$|otp[_-]?(?:code|secret)|pin(?:[_-]?code)?$|has[\u0142l]o|klucz|sekret|signature|private/i;
+const ARCHIVE_SECRET_TOOL = /^mcp__bitwarden__|vault|password|secret/i;
+// Commands that print secrets: printenv, a bare env or set, gh auth token, a password manager.
+const ARCHIVE_SECRET_COMMAND = /(?:^|[\s;|&(`$"'])(?:printenv\b|(?:env|set|export[ \t]+-p|declare[ \t]+-[px]+)[ \t]*(?=$|[\n;|&)`>])|gh[ \t]+auth[ \t]+(?:token\b|status\b[^\n;|&]*(?:[ \t]-t\b|--show-token\b))|bw[ \t]+(?:get|list|export)\b|op[ \t]+(?:read|item[ \t]+get)\b|pass[ \t]+show\b|security[ \t]+find-(?:generic|internet)-password\b|secret-tool[ \t]+lookup\b|(?:Get-ChildItem|gci|dir|ls)[ \t]+env:)/i;
+
+/** The switch: `active` or `shadow` (any case, spaces trimmed), anything else off. */
+export function archiveModeOf(raw) {
+  const v = String(raw ?? '').trim().toLowerCase();
+  return v === 'active' || v === 'shadow' ? v : 'off';
+}
+
+// The archive's mode for one compaction: active only with the compaction active and a session id, shadow (counts only) otherwise; off without the switch or a state directory.
+function archiveModeIn(cfg, record) {
+  if (!archiveOn(cfg) || !cfg.archiveDir) return 'off';
+  return cfg.archive === 'active' && cfg.mode === 'active' && record.session_id ? 'active' : 'shadow';
+}
+
+// Does `test` hold for any string of the value (keys too, nested objects and arrays)? Bounded walk; too large or too deep counts as true.
+function archAnyString(value, test) {
+  let seen = 0;
+  const walk = (v, depth) => {
+    if (++seen > ARCHIVE_SCAN_MAX || depth > 8) return true;
+    if (typeof v === 'string') return test(v);
+    if (Array.isArray(v)) return v.some((x) => walk(x, depth + 1));
+    if (v && typeof v === 'object') return Object.entries(v).some(([k, x]) => test(k) || walk(x, depth + 1));
+    return false;
+  };
+  return walk(value, 0);
+}
+
+const archSecretMemo = new WeakMap();
+function archMemo(c, key, fn) {
+  let m = archSecretMemo.get(c);
+  if (!m) { m = {}; try { archSecretMemo.set(c, m); } catch { /* not an object */ } }
+  if (!(key in m)) m[key] = fn();
+  return m[key];
+}
+
+// 'secret' when the call may hold or reveal a secret (a secret or private path or a secret word in any string of its input, a secret tool, a shell command that prints secrets, a
+// call the stages hold as secret), else ''. A value maskSecrets masks may stay: the input goes to the file masked.
+export function archiveSecretInput(c, privatePaths = []) {
+  if (!c) return '';
+  return archMemo(c, 'input', () => {
+    if (c.secret || c.proseSecret) return 'secret';
+    if (c.note) return '';
+    const tool = String(c.use?.tool ?? '');
+    if (ARCHIVE_SECRET_TOOL.test(tool)) return 'secret';
+    const command = c.use?.input && typeof c.use.input === 'object' ? c.use.input.command : undefined;
+    if (ARCHIVE_SHELL_TOOLS.has(tool) && typeof command === 'string' && ARCHIVE_SECRET_COMMAND.test(command)) return 'secret';
+    return archAnyString(c.use?.input, (s) => namesSecretPath(s, privatePaths) || SECRET_WORD.test(s)) ? 'secret' : '';
+  });
+}
+
+// true when the result (or notification) may hold a secret: a secret or private path, a secret word, or any text maskSecrets would change. The result goes to the file unchanged,
+// so such a result is not archived at all (`secret_in_result`) and its trace names no file.
+export function archiveSecretResult(c, privatePaths = []) {
+  if (!c) return false;
+  return archMemo(c, 'result', () => {
+    const text = typeof c.res?.text === 'string' ? c.res.text : '';
+    return namesSecretPath(text, privatePaths) || SECRET_WORD.test(text) || maskSecrets(text) !== text;
+  });
+}
+
+// One path segment from a tool_use id: only [A-Za-z0-9_-], at most ARCHIVE_NAME_MAX characters; an id that had to change (or a Windows device name) gets a hash of the original,
+// so two ids never share a file. Empty: ''.
+export function archiveSegment(id) {
+  const raw = String(id ?? '');
+  if (!raw) return '';
+  const clean = raw.replace(/[^A-Za-z0-9_-]/g, '_');
+  if (clean === raw && clean.length <= ARCHIVE_NAME_MAX && !ARCHIVE_RESERVED.test(clean)) return clean;
+  return `${clean.slice(0, ARCHIVE_NAME_MAX - 17)}-${contentHash(raw)}`;
+}
+
+// The archive name of a candidate: its tool_use_id; a notification (c.note, id `notification-<row>`, a row index that changes between compactions) is named by a hash of its text.
+function archiveIdOf(c) {
+  if (!c) return '';
+  if (c.note) return `notification-${contentHash(c.res?.text ?? '')}`;
+  return String(c.id ?? '');
+}
+
+// The directory of a session: its id as a path segment (archiveSegment), so session ids that differ only in characters outside the set, or that are device names, never share one.
+// scripts/lib/jev-compaction-state.mjs names the directory the same way.
+function archiveDirOf(cfg, sessionId) {
+  const segment = archiveSegment(sessionId);
+  return cfg.archiveDir && segment ? `${cfg.archiveDir}/${segment}` : undefined;
+}
+
+// The path of a candidate's archive (pure: no file is touched), undefined without a state directory, a session id or an id.
+export function archivePathOf(cfg, sessionId, c) {
+  const dir = archiveDirOf(cfg, sessionId);
+  const name = archiveSegment(archiveIdOf(c));
+  return dir && name ? `${dir}/${name}.txt` : undefined;
+}
+
+const archIsProduct = (text) => text.startsWith('[compacted] ') || ARCHIVE_PRODUCTS.some((p) => text.includes(p));
+const archNamesPath = (text, path) => String(text ?? '').includes(`; ${ARCHIVE_LABEL}${path}`);
+const archiveSuffix = (path) => (path ? `; ${ARCHIVE_LABEL}${path}` : '');
+
+// Why a candidate is not archived, or '' when it is: secret (the call), no_text, empty, after_compaction (the text is a compaction's own), over_limit, secret_in_result.
+export function archiveSkip(c, privatePaths = []) {
+  const secret = archiveSecretInput(c, privatePaths);
+  if (secret) return secret;
+  if (c.textOnly === false) return 'no_text';
+  const text = typeof c.res?.text === 'string' ? c.res.text : '';
+  if (!text) return 'empty';
+  if (archIsProduct(text)) return 'after_compaction';
+  if (utf8Bytes(text) + (c.note ? 0 : utf8Bytes(archInputJson(c))) + ARCHIVE_HEAD_SLACK > ARCHIVE_MAX_BYTES) return 'over_limit';
+  if (archiveSecretResult(c, privatePaths)) return 'secret_in_result';
+  return '';
+}
+
+function archInputJson(c) {
+  try { return JSON.stringify(c.use?.input ?? {}, null, 2) ?? ''; } catch { return ''; }
+}
+
+// The input for the archive head, masked before it is serialised: the value of a secret-like key and of a name/value pair with a secret-like name becomes ***, every other string goes
+// through maskSecrets; the JSON is masked once more as a whole.
+function archMaskedInput(c) {
+  const pairName = (v) => (typeof v?.name === 'string' ? v.name : typeof v?.key === 'string' ? v.key : '');
+  try {
+    const json = JSON.stringify(c.use?.input ?? {}, (key, v) => {
+      if (key && SECRET_KEY.test(key) && v !== null && v !== undefined) return '***';
+      if (v && typeof v === 'object' && !Array.isArray(v) && 'value' in v && SECRET_KEY.test(pairName(v))) return { ...v, value: '***' };
+      return typeof v === 'string' ? maskSecrets(v) : v;
+    }, 2) ?? '';
+    return maskSecrets(json);
+  } catch { return ''; }
+}
+
+// The head of an archive file: what the call was (tool, tool_use_id) and its input as masked JSON, then a line that opens the result; a notification has no call. The result follows
+// the head unchanged.
+export function archiveHeaderOf(c) {
+  const text = typeof c.res?.text === 'string' ? c.res.text : '';
+  if (c.note) return `${ARCHIVE_HEAD} background task notification\n--- content (${text.length} chars, unchanged) ---\n`;
+  const what = `${oneLine(c.use?.tool ?? '')}, tool_use_id ${oneLine(c.id ?? '')}`;
+  return `${ARCHIVE_HEAD} call ${what}\n--- input (masked) ---\n${archMaskedInput(c)}\n--- ${c.res?.isError ? 'error' : 'result'} (${text.length} chars, unchanged) ---\n`;
+}
+
+export const archiveContentOf = (c) => archiveHeaderOf(c) + (typeof c.res?.text === 'string' ? c.res.text : '');
+
+// The path a trace or cut may name before the write (in decide, before the floor and the cascade count the trace): the archive path of a candidate that will be archived, and the path
+// a cut of an earlier compaction already names (its archive exists; archiveResults reuses it, so a cut traced now keeps pointing at the full text); else undefined. After archiveResults a
+// planned path without `path` in byId is dropped from the trace.
+function archivePlannedPath(cfg, sessionId, c) {
+  const path = archivePathOf(cfg, sessionId, c);
+  if (!path) return undefined;
+  const skip = archiveSkip(c, cfg.privatePaths);
+  if (!skip) return path;
+  return skip === 'after_compaction' && archNamesPath(c.res?.text, path) ? path : undefined;
+}
+
+// The costs of a candidate again, after its archive path was set or dropped (findCandidates sets them from the same texts).
+function archiveCosts(c) {
+  c.trace = traceLine(c);
+  c.traceCost = c.note ? c.trace.length : c.trace.length + 1;
+  c.shortCost = c.resultChars > SHORT_CHARS ? (c.note ? 0 : c.inputChars) + shortText(c).length : c.fullCost;
+}
+
+// One candidate: {id, path?, reused?, rewritten?, skipped?, error?, bytes}. `existing` maps the file names already in the session directory to their sizes; `lim` = {writeBy, hardEnd, gate}:
+// no write starts at or after writeBy, no read after hardEnd (undefined: none), and none at all once a host call hit its HOST_MS cap (gate.stalled; that call's item gets the error `host_time`).
+async function archiveOne($, dir, c, existing, verify, privatePaths, lim) {
+  const name = archiveSegment(archiveIdOf(c));
+  const out = { id: c.id, bytes: 0 };
+  if (!name) { out.skipped = 'no_id'; return out; }
+  const path = `${dir}/${name}.txt`;
+  const text = typeof c.res?.text === 'string' ? c.res.text : '';
+  const skip = archiveSkip(c, privatePaths);
+  if (skip === 'after_compaction' && archNamesPath(text, path) && existing.has(`${name}.txt`)) { out.path = path; out.reused = true; return out; }
+  if (skip) { out.skipped = skip; return out; }
+  const content = archiveContentOf(c);
+  const bytes = utf8Bytes(content);
+  out.bytes = bytes;
+  if (bytes > ARCHIVE_MAX_BYTES) { out.skipped = 'over_limit'; return out; }
+  const late = (end) => lim.gate.stalled || (end !== undefined && Date.now() >= end);
+  const failed = (r) => { if (r.timeout) { lim.gate.stalled = true; out.error = 'host_time'; } else out.error = clip(oneLine(String(r.error?.message ?? r.error)), 200); return out; };
+  // A file of the same size is used only when its text is the content (a write that failed its read-back, or an older head of the same length, leaves such a file); any other file is written again.
+  if (existing.get(`${name}.txt`) === bytes) {
+    if (late(lim.hardEnd)) { out.skipped = 'time'; return out; }
+    const r = await fsCall($, lim.gate, () => $.fs.read(path));
+    if (r.timeout) return failed(r);
+    if (!r.error && r.value === content) { out.path = path; out.reused = true; return out; }
+    out.rewritten = true;
+  }
+  if (late(lim.writeBy)) { out.skipped = 'time'; return out; }
+  const w = await fsCall($, lim.gate, () => $.fs.write(path, content));
+  if (w.timeout || w.error) return failed(w);
+  if (verify) {
+    const r = await fsCall($, lim.gate, () => $.fs.read(path));
+    if (r.timeout || r.error) return failed(r);
+    if (r.value !== content) { out.error = 'read_mismatch'; return out; }
+  }
+  out.path = path;
+  return out;
+}
+
+/**
+ * The archive of a compaction: every candidate whose keep is not 'full' (all given when keep is not set). Never throws. Returns {ms, written, reused, rewritten, bytes, skipped: {reason: n},
+ * errors, timedOut, stalled, marker, byId: Map(c.id -> {id, path?, reused?, rewritten?, skipped?, error?, bytes})}; only an entry with `path` may be named in a trace. Time: no write starts
+ * later than min(budgetMs, leftMs) after the start (budgetMs default ARCHIVE_BUDGET_MS, leftMs the time the compaction has left; Infinity = no limit) and no read later than leftMs; every
+ * list, read and write is capped at HOST_MS, and after one that hit the cap no call starts. Such items get skipped `time` or the error `host_time`, both counted in `timedOut`. With `marker`
+ * the directory's ARCHIVE_MARKER is written first (the retention's sign of a live session), when the directory exists or something is to be archived.
+ */
+export async function archiveResults($, cfg, sessionId, candidates, { verify = true, parallel = ARCHIVE_PARALLEL, budgetMs = ARCHIVE_BUDGET_MS, leftMs = Infinity, marker = false } = {}) {
+  const started = Date.now();
+  const left = typeof leftMs === 'number' && !Number.isNaN(leftMs) ? Math.max(0, leftMs) : Infinity;
+  const budget = typeof budgetMs === 'number' && !Number.isNaN(budgetMs) ? Math.max(0, budgetMs) : Infinity;
+  const writeSpan = Math.min(budget, left);
+  const lim = { writeBy: Number.isFinite(writeSpan) ? started + writeSpan : undefined, hardEnd: Number.isFinite(left) ? started + left : undefined, gate: { deadline: Number.isFinite(left) ? started + left : Infinity, stalled: false } };
+  const summary = { ms: 0, written: 0, reused: 0, rewritten: 0, bytes: 0, skipped: {}, errors: 0, timedOut: 0, stalled: false, marker: false, byId: new Map() };
+  const items = (candidates || []).filter((c) => c && (c.keep === undefined || c.keep !== 'full'));
+  const dir = archiveDirOf(cfg, sessionId);
+  const results = [];
+  if (!dir) {
+    for (const c of items) results.push({ id: c.id, bytes: 0, skipped: 'no_session' });
+  } else if (items.length || marker) {
+    const existing = new Map();
+    // Past the compaction's end (leftMs 0) not even the list starts: every item gets `time` below.
+    const listed = lim.hardEnd !== undefined && Date.now() >= lim.hardEnd ? {} : await fsCall($, lim.gate, () => $.fs.list(dir));
+    if (Array.isArray(listed.value)) for (const e of listed.value) if (e && e.kind === 'file') existing.set(e.name, e.size);
+    if (marker && (Array.isArray(listed.value) || items.length) && !lim.gate.stalled && (lim.writeBy === undefined || Date.now() < lim.writeBy)) {
+      const w = await fsCall($, lim.gate, () => $.fs.write(`${dir}/${ARCHIVE_MARKER}`, `${isoNow()}\n`));
+      summary.marker = !w.timeout && !w.error;
+    }
+    let next = 0;
+    const worker = async () => {
+      while (next < items.length) {
+        const k = next++;
+        try { results[k] = await archiveOne($, dir, items[k], existing, verify, cfg.privatePaths, lim); } catch (error) { results[k] = { id: items[k].id, bytes: 0, error: String(error?.message ?? error) }; }
+      }
+    };
+    if (items.length) await Promise.all(Array.from({ length: Math.max(1, Math.min(parallel, items.length)) }, worker));
+  }
+  for (const r of results) {
+    summary.byId.set(r.id, r);
+    if (r.skipped) summary.skipped[r.skipped] = (summary.skipped[r.skipped] || 0) + 1;
+    else if (r.error) summary.errors++;
+    else if (r.reused) summary.reused++;
+    else { summary.written++; summary.bytes += r.bytes; if (r.rewritten) summary.rewritten++; }
+    if (r.skipped === 'time' || r.error === 'host_time') summary.timedOut++;
+  }
+  summary.stalled = lim.gate.stalled;
+  summary.ms = Date.now() - started;
+  return summary;
+}
+
+// Shadow: what archiveResults would try, with no file touched: {planned, skipped: {reason: n}, byId: Map(c.id -> {id, skipped?})} for every candidate whose keep is not 'full'.
+export function archivePlan(candidates, privatePaths = []) {
+  const plan = { planned: 0, skipped: {}, byId: new Map() };
+  for (const c of candidates || []) {
+    if (!c || c.keep === 'full') continue;
+    const skip = archiveSkip(c, privatePaths);
+    plan.byId.set(c.id, skip ? { id: c.id, skipped: skip } : { id: c.id });
+    if (skip) plan.skipped[skip] = (plan.skipped[skip] || 0) + 1;
+    else plan.planned++;
+  }
+  return plan;
+}
+
+// --- merging neighbouring traces of one identical call ----------------------------------------------------------------------------------------
+
+// The entry of a traced candidate (`msg` the API message of its row, groupsOf). `key` is a hash of the tool and the whole input: only entries with the same key and message merge. Other
+// entries ({kind: 'text', text}, {kind: 'call'}, {kind: 'result'}, anything without kind 'trace') stand between traces; a text entry with only white space does not part them.
+function traceEntryOf(c, msg) {
+  return {
+    kind: 'trace',
+    id: c.id,
+    tool: c.use?.tool ?? '',
+    target: c.summary ?? '',
+    key: contentHash(`${c.use?.tool ?? ''}\n${archInputJson(c)}`),
+    msg: msg ?? null,
+    line: c.trace,
+    resultChars: c.resultChars,
+    isError: Boolean(c.res?.isError),
+    note: Boolean(c.note),
+    textOnly: c.textOnly !== false,
+    path: c.archivePath,
+  };
+}
+
+// The trace of a notification never merges (it parts its neighbours).
+const mergeable = (e) => e && e.kind === 'trace' && !e.note && e.textOnly !== false;
+const mergeBreaks = (e) => !(e && e.kind === 'text' && !String(e.text ?? '').trim());
+
+function mergedLine(run) {
+  const head = run[0];
+  const results = run.reduce((s, e) => s + (Number(e.resultChars) || 0), 0);
+  const errors = run.filter((e) => e.isError).length;
+  let line = `[compacted] ${head.tool}(${clip(String(head.target ?? ''), TRACE_INPUT_CHARS)}) x${run.length} - results of ${results} chars removed`;
+  if (errors) line += `, including ${errors} ${errors === 1 ? 'error' : 'errors'}`;
+  const paths = run.map((e) => e.path).filter(Boolean);
+  if (paths.length) {
+    const dir = paths[0].slice(0, paths[0].lastIndexOf('/') + 1);
+    const sameDir = paths.every((p) => p.slice(0, p.lastIndexOf('/') + 1) === dir);
+    const files = sameDir ? paths.map((p) => p.slice(dir.length)) : paths;
+    line += `; full calls and results${paths.length < run.length ? ` ${paths.length} of ${run.length}` : ''}: ${sameDir ? `${dir} (${files.join(', ')})` : files.join(', ')}`;
+  }
+  return line;
+}
+
+/**
+ * Entries in conversation order in, the same list out with every run of at least two neighbouring mergeable traces (same tool, same key: the whole input; same API message; no breaking
+ * entry between them) replaced by one entry {kind: 'trace', merged: true, id (the first), ids, count, tool, target, line, resultChars, errors, paths}. Other entries come back as the same
+ * objects; blank text entries inside a run are dropped with it.
+ */
+export function mergeTraceEntries(entries) {
+  const out = [];
+  const list = Array.isArray(entries) ? entries : [];
+  let i = 0;
+  while (i < list.length) {
+    const e = list[i];
+    if (!mergeable(e)) { out.push(e); i++; continue; }
+    const run = [e];
+    let j = i + 1;
+    let end = i + 1;
+    while (j < list.length) {
+      const x = list[j];
+      if (mergeable(x) && x.tool === e.tool && x.key === e.key && x.msg === e.msg) { run.push(x); j++; end = j; continue; }
+      if (!mergeBreaks(x)) { j++; continue; }
+      break;
+    }
+    if (run.length < 2) { out.push(e); i++; continue; }
+    out.push({
+      kind: 'trace',
+      merged: true,
+      id: e.id,
+      ids: run.map((x) => x.id),
+      count: run.length,
+      tool: e.tool,
+      target: e.target,
+      line: mergedLine(run),
+      resultChars: run.reduce((s, x) => s + (Number(x.resultChars) || 0), 0),
+      errors: run.filter((x) => x.isError).length,
+      paths: run.map((x) => x.path).filter(Boolean),
+    });
+    i = end;
+  }
+  return out;
+}
+
+// The entries for mergeTraceEntries from the rows before keepFrom, in the order build writes them: per assistant row its text, the traces of its calls, then a break per kept call; per
+// result row a break per kept result, then its text; a traced notification as a trace that never merges (it parts its neighbours), a kept or cut one as text; a removed call or
+// notification leaves nothing (unless a delivered message is carried in its place); every other row is text. A trace carries the API message of its row (`group` of groupsOf), so traces of two
+// messages never merge; the trace of a change of directory (a mark at its end) never merges either (mergeable).
+export function archTraceEntries(rows, candidates, keepFrom, group, queued = new Map()) {
+  const byId = new Map();
+  const notes = new Map();
+  for (const c of candidates) { if (c.note) notes.set(c.resIdx, c); else byId.set(c.id, c); }
+  const out = [];
+  for (let i = 0; i < Math.min(keepFrom, rows.length); i++) {
+    const m = rows[i];
+    if (m.trimDrop === true) continue;
+    const note = notes.get(i);
+    if (note) {
+      if (note.keep === 'trace') out.push(traceEntryOf(note));
+      else if (note.keep !== 'drop' || queued.get(i)) out.push({ kind: 'text', text: note.res.text });
+      continue;
+    }
+    if (m.role === 'assistant') {
+      if (m.text) out.push({ kind: 'text', text: m.text });
+      const calls = [];
+      for (const u of m.toolUses || []) {
+        const c = byId.get(u.tool_use_id);
+        if (c && c.keep === 'trace') out.push(traceEntryOf(c, Array.isArray(group) ? group[i] : undefined));
+        else if (!(c && c.keep === 'drop')) calls.push({ kind: 'call' });
+      }
+      out.push(...calls);
+      continue;
+    }
+    if (m.role === 'user' && (m.toolResults || []).length) {
+      for (const r of m.toolResults) { const c = byId.get(r.tool_use_id); if (!c || c.keep === 'full' || c.keep === 'short') out.push({ kind: 'result' }); }
+      if (m.text || queued.get(i)) out.push({ kind: 'text', text: m.text || '-' });
+      continue;
+    }
+    out.push({ kind: 'text', text: typeof m.text === 'string' && m.text ? m.text : '-' });
+  }
+  return out;
+}
+
+// The archive step of decide, after the plan and before build: the files (active) or the counts (shadow), then the merge of neighbouring identical traces. A candidate whose file was not
+// written has its path taken out of the trace; the prediction of the plan is not changed (the archive takes no tokens off: the files come after the plan).
+async function archiveStep($, cfg, record, mode, candidates, rows, keepFrom, group, queued, started) {
+  record.archive_mode = mode;
+  let arch;
+  if (mode === 'active') {
+    arch = await archiveResults($, cfg, record.session_id, candidates, { leftMs: started + TOTAL_MS - Date.now(), marker: true });
+    for (const c of candidates) if (c.archivePath && c.keep !== 'full' && !arch.byId.get(c.id)?.path) { c.archivePath = undefined; archiveCosts(c); }
+    Object.assign(record, { archive_ms: arch.ms, archive_written: arch.written, archive_reused: arch.reused, archive_rewritten: arch.rewritten, archive_bytes: arch.bytes, archive_skipped: arch.skipped, archive_errors: arch.errors, archive_timed_out: arch.timedOut, archive_marker: arch.marker });
+  } else {
+    arch = archivePlan(candidates, cfg.privatePaths);
+    Object.assign(record, { archive_planned: arch.planned, archive_skipped: arch.skipped });
+  }
+  const merged = mergeTraceEntries(archTraceEntries(rows, candidates, keepFrom, group, queued));
+  if (mode === 'active') {
+    const byId = new Map(candidates.filter((c) => !c.note).map((c) => [c.id, c]));
+    for (const e of merged) {
+      if (!e.merged) continue;
+      byId.get(e.id).trace = e.line;
+      for (const id of e.ids.slice(1)) byId.get(id).mergedInto = e.id;
+    }
+  }
+  Object.assign(record, { merged_traces: merged.filter((e) => e.merged).length, merged_items: merged.reduce((n, e) => n + (e.merged ? e.ids.length : 0), 0) });
+}
+
+// --- host attachments (OMC_JEV_COMPACT_HOST_ATTACHMENTS=1 or true) -------------------------------------------------------------------------------
+// The host keeps every entry that is no row (an attachment, a local command's record, an isMeta message, a system entry) in the group of the row before it, and a row
+// that keeps its handle comes back with its whole group. So with the switch on a user row of text before keepFrom is built from its text (build, `drop`), with the
+// messages delivered after it in their envelopes, and its group (instructions, lists of skills and agents, deltas of tools, memory files, the old text of used
+// skills, hook contexts) does not come back; the host announces again what it finds missing in the list after the boundary. The newest message of the user keeps its
+// handle, so the files it names and the context its hooks added stay with the request being worked on, and so do the rows of text after it in its turn (the
+// attachments of a turn are counted with its last user row). Any other row keeps its handle for a technical reason only: it stands from keepFrom on (the open
+// loop), its turn holds an image, a document or a /goal record (which renders to nothing and which the host does not rebuild), it has no text or holds
+// [Image #N], the API form does not place its turn, or the host flags it isMeta (built from its text it would lose the flag and count as a message of the user in
+// the next compaction).
+// The advisor: the host takes the advisor's model from the last advisor_tool attachment of the list before its first request after a compaction, so the row that
+// carries the advisor's reminder (the last user row of its turn) is rebuilt too and the host announces the advisor again from the setting; a carrier that cannot be
+// rebuilt without a loss hands the compaction to the host's summary (advisor_image, advisor_command, advisor_no_row, advisor_in_tail, advisor_meta_row,
+// advisor_newest_row, advisor_form_cut). The turn of the newest message of the user is rebuilt for the advisor only when the host announces again every
+// attachment it holds.
+// The kinds of attachments are told by the first line the host renders each with, so their table follows the version of the host.
+const API_FORM_MAX = 4096; // the number of messages the host's API form keeps (a cut form shows less than the conversation)
+const GOAL_COMMAND = /^\s*<command-name>\s*\/goal\b/i;
+const REMINDER_OPEN = '<system-reminder>\n';
+const REMINDER_CLOSE = '\n</system-reminder>';
+// The reminders of a text, each from an opener to the first closing line after it, and the text without them. One pass: after an opener without a closing line no
+// later opener has one either, so the scan stops there (a lazy regular expression reads to the end from every one of them, which is quadratic).
+export function splitReminders(text) {
+  const reminders = [];
+  const rest = [];
+  let at = 0;
+  for (let from = text.indexOf(REMINDER_OPEN); from >= 0; from = text.indexOf(REMINDER_OPEN, at)) {
+    const close = text.indexOf(REMINDER_CLOSE, from + REMINDER_OPEN.length);
+    if (close < 0) break;
+    rest.push(text.slice(at, from));
+    at = close + REMINDER_CLOSE.length;
+    reminders.push(text.slice(from, at));
+  }
+  rest.push(text.slice(at));
+  return { reminders, rest: rest.join('') };
+}
+// The advisor's reminder in its three forms: the instructions (under this heading), the sentence of an announcement and the sentence of the removal.
+const ADVISOR_HEADING = '# Advisor Tool\n';
+const ADVISOR_SENTENCES = [
+  'The advisor tool is available; the advisor instructions announced earlier apply.',
+  'The advisor tool is no longer available; disregard the earlier advisor instructions.',
+];
+// How many reminders of the advisor a text holds: each opens the text (after blank space) or follows an empty line, and an empty line or blank space to the end
+// follows its closing line. One pass: the openers are read in order, and the closing line that ends the instructions is searched only forward.
+export function advisorNotes(text) {
+  if (typeof text !== 'string' || !text.includes(REMINDER_OPEN)) return 0;
+  const blankFrom = text.trimEnd().length;
+  const ends = (close) => text.startsWith(REMINDER_CLOSE, close) && (close + REMINDER_CLOSE.length >= blankFrom || text.startsWith('\n\n', close + REMINDER_CLOSE.length));
+  let closing = -1; // the closing line found last that ends the instructions
+  let none = false; // no such line stands further on
+  // Where the reminder whose body starts at `body` ends; -1 when there is none.
+  const endOf = (body) => {
+    if (!text.startsWith(ADVISOR_HEADING, body)) {
+      const sentence = ADVISOR_SENTENCES.find((s) => text.startsWith(s, body));
+      return sentence && ends(body + sentence.length) ? body + sentence.length + REMINDER_CLOSE.length : -1;
+    }
+    const first = body + ADVISOR_HEADING.length;
+    if (!none && closing < first) {
+      closing = text.indexOf(REMINDER_CLOSE, first);
+      while (closing >= 0 && !ends(closing)) closing = text.indexOf(REMINDER_CLOSE, closing + 1);
+      none = closing < 0;
+    }
+    return none ? -1 : closing + REMINDER_CLOSE.length;
+  };
+  let count = 0;
+  let at = 0; // where the next reminder may start
+  const take = (opener) => {
+    const end = endOf(opener + REMINDER_OPEN.length);
+    if (end < 0) return false;
+    count++;
+    at = end;
+    return true;
+  };
+  const head = text.length - text.trimStart().length;
+  if (text.startsWith(REMINDER_OPEN, head)) take(head);
+  const opener = `\n\n${REMINDER_OPEN}`;
+  for (let p = text.indexOf(opener, at); p >= 0; p = text.indexOf(opener, at)) if (!take(p + 2)) at = p + 1;
+  return count;
+}
+// One rendered attachment of the host (a reminder) and its kind, by the first line the host renders it with. The third value says what the host does when the list
+// after the boundary lacks the attachment: true, it announces it again; 'list', it is a list the host keeps as a set of entries (a delta that comes back leaves the
+// rest of the list to be announced again); 'always', one is added after every compaction whatever was taken off (SessionStart hooks); false, it is never announced
+// again (used skills and a restored file come back only in the pack of the host's own compaction; hook contexts, task states and file notes come from events).
+const HOST_ATTACHMENTS = [
+  ['instructions', /^Codebase and user instructions are shown below/, true],
+  ['instructions_reread', /^Instruction files were re-read /, false],
+  ['session_context', /^(?:As you answer the user's questions, you can use the following context|The session context was re-read )/, true],
+  ['skill_listing', /^(?:The following skills are available for use with|New skills discovered in )/, 'list'],
+  ['agent_listing', /^(?:Available agent types for the Agent tool|New agent types are now available for the Agent tool|The following agent types are no longer available)/, 'list'],
+  ['deferred_tools', /^(?:The following tools just became available|The following deferred tools are now available)/, 'list'],
+  ['deferred_tools', /^(?:Definitions of the following tools were loaded earlier|The following (?:deferred )?tools are no longer available)/, 'list'],
+  ['mcp_instructions', /^(?:# MCP Server Instructions\b|The following MCP servers have disconnected)/, 'list'],
+  ['environment', /^# Environment\n/, true],
+  ['environment_update', /^# Environment update\b/, false],
+  ['model', /^You are powered by the model named /, true],
+  ['language', /^# Language\n/, true],
+  ['date', /^Today's date is /, true],
+  ['date_change', /^The date has changed\./, false],
+  ['advisor_tool', /^(?:# Advisor Tool\n|The advisor tool is (?:available|no longer available))/, true],
+  ['auto_mode', /^While (?:bypass permissions|auto) mode is active/, true],
+  ['remote_session_change', /^From here on, do not add attribution lines/, true],
+  ['invoked_skills', /^The following skills were invoked EARLIER/, false],
+  ['file', /^(?:Called the Read tool with the following input|Result of calling the Read tool)/, false],
+  ['compact_file_reference', /^Note: [^\n]+ was read before the last conversation was summarized/, false],
+  ['hook_session_start', /^SessionStart(?::[^\n]*)? hook (?:additional context|success): /, 'always'],
+  ['hook_context', /^[A-Za-z][\w.]*(?::[^\n]*)? hook (?:additional context|success|blocking error from command|stopped continuation)\b/, false],
+  ['task_status', /^(?:Background (?:agent|shell|monitor) |Task )/, false],
+  ['edited_file', /^Note: [^\n]+ changed on disk since you last read it/, false],
+  ['nested_memory', /^Contents of [^\n]+:\n/, false],
+  ['image_paths', /^The \d+ attached images?, in display order, are also saved at /, false],
+  ['host_reminder', /^(?:The user hasn't heard from you in a while|The task tools haven't been used recently|The user included the keyword "ultrathink")/, false],
+  ['host_reminder', /^(?:The user's message contains \/|## Exited Auto Mode|<total_tokens>|<tools-used-before-summary>)/, false],
+];
+const RESENT = new Set(HOST_ATTACHMENTS.filter(([, , again]) => again === true).map(([kind]) => kind));
+const LIST_KINDS = new Set(HOST_ATTACHMENTS.filter(([, , again]) => again === 'list').map(([kind]) => kind));
+const ALWAYS_RESENT = new Set(HOST_ATTACHMENTS.filter(([, , again]) => again === 'always').map(([kind]) => kind));
+const ANNOUNCED_AGAIN = new Set([...RESENT, ...LIST_KINDS, ...ALWAYS_RESENT]); // every other kind is gone for good with the row that is rebuilt
+const SKILL_TEXT = /^Base directory for this skill: ([^\n]+)/m;
+const skillNames = (t) => [...t.matchAll(/^### Skill: ([^\n]+)/gm)].map((x) => x[1].trim());
+// The host shows a user text that opens with <system-reminder ...> in the API form with that first "<" as "&lt;": a block is compared with the rows after this is undone.
+const unescapedOpener = (text) => (typeof text === 'string' ? text.replace(/^(\s*)&lt;(system-reminder\b)/, '$1<$2') : text);
+// A text made only of envelopes of this module (carriedText: <system-reminder id="jev-N">).
+function isOwnEnvelopes(text) {
+  const found = envelopesOf(text);
+  let at = 0;
+  for (const e of found) {
+    if (text.slice(at, e.from).trim() || !e.text.startsWith('<system-reminder id="jev-')) return false;
+    at = e.to;
+  }
+  return found.length > 0 && !text.slice(at).trim();
+}
+// The kind of one reminder; a message delivered while a turn ran (deliveryOf) is no attachment (queuedOf carries it).
+function attachmentKind(text) {
+  const body = text.replace(/^\s*<system-reminder>\n/, '');
+  for (const [kind, re] of HOST_ATTACHMENTS) if (re.test(body)) return kind;
+  return deliveryOf(text) || deliveryOf(body) ? 'delivery' : 'other';
+}
+// The attachments in a text the rows do not show: each reminder, and with `rest` the text around them as one piece of kind `meta` (an isMeta message: the text of a
+// skill, the continuation of a hook). `known`: the reminders a row's own text holds (the text of a result) with how often each stands there; as many of each are
+// taken off. Counted, not searched in a list, so the time stays linear in the number of reminders.
+function attachmentPieces(text, known = new Map(), rest = true) {
+  if (typeof text !== 'string' || !text.trim()) return [];
+  const taken = new Map();
+  const out = [];
+  const { reminders, rest: outside } = splitReminders(text);
+  for (const m of reminders) {
+    const n = taken.get(m) || 0;
+    if (n < (known.get(m) || 0)) { taken.set(m, n + 1); continue; }
+    const kind = attachmentKind(m);
+    if (kind === 'delivery') continue;
+    out.push(kind === 'invoked_skills' ? { kind, chars: m.length, names: skillNames(m) } : { kind, chars: m.length });
+  }
+  const around = rest ? outside : '';
+  if (around.trim()) {
+    const sk = SKILL_TEXT.exec(around);
+    out.push(sk ? { kind: 'skill_text', chars: around.length, names: [sk[1].trim()], directory: true } : { kind: 'meta', chars: around.length });
+  }
+  return out;
+}
+// The texts of a block an attachment's reminder may stand in: a text block, the content of a tool_result (a string, or its text blocks).
+function blockTexts(b) {
+  if (b.type === 'text') return [b.text];
+  if (b.type !== 'tool_result') return [];
+  if (typeof b.content === 'string') return [b.content];
+  return Array.isArray(b.content) ? b.content.filter((x) => x && x.type === 'text').map((x) => x.text) : [];
+}
+const contentBlocks = (a) => (typeof a.content === 'string' ? [{ type: 'text', text: a.content }] : a.content.filter((b) => b && typeof b === 'object'));
+// A user row of text the host can rebuild from its text alone (a row of the open loop, a row with an image, a /goal record cannot be).
+const textRebuildable = (m, i, keepFrom, imageRows) => m.role === 'user' && !(m.toolResults || []).length && i < keepFrom && m.isMeta !== true
+  && Boolean(rowText(m.text)) && !/\[Image #\d+\]/.test(m.text) && !GOAL_COMMAND.test(m.text) && !imageRows.has(i);
+const resultRebuilt = (m) => m.role === 'user' && (m.toolResults || []).length > 0 && m.toolResults.every(textOnlyResult);
+// The API form read turn by turn (the messages between two assistant messages) against the rows. Returns {rows (the rows that carry an advisor reminder), text (the
+// user rows of text that are rebuilt without their handle: the rows of a turn that holds no image and no /goal record, advisor or not, less the row `newest` (the
+// newest message of the user) and those after it in its turn), blocks (advisor reminders
+// found), blocked (a reason the compaction goes to the summary), dropped, back, coveredBack, resent (the characters of what goes, what comes back and what the host
+// announces again)}; null without the API form.
+function carrierRows(messages, api, keepFrom, newest) {
+  if (!Array.isArray(api) || !api.length) return null;
+  const imageRows = nonTextUserRows(messages, api).rows;
+  const rowOfResult = new Map();
+  const rowOfUse = new Map();
+  const textRows = new Map(); // rowText -> {rows: user rows with that text, ascending, at: the next one to take}
+  const asstRows = new Map();
+  const add = (list, t, i) => { const e = list.get(t); if (e) e.rows.push(i); else list.set(t, { rows: [i], at: 0 }); };
+  messages.forEach((m, i) => {
+    if (m.role === 'user') {
+      for (const r of m.toolResults || []) if (!rowOfResult.has(r.tool_use_id)) rowOfResult.set(r.tool_use_id, i);
+      const t = rowText(m.text);
+      if (t) add(textRows, t, i);
+    } else if (m.role === 'assistant') {
+      for (const u of m.toolUses || []) if (!rowOfUse.has(u.tool_use_id)) rowOfUse.set(u.tool_use_id, i);
+      const t = rowText(m.text);
+      if (t) add(asstRows, t, i);
+    }
+  });
+  let cursor = 0;
+  // The first row of `list` at or after the cursor and `lo`, before `hi`; rows are taken in order, so two rows with the same text are two turns.
+  const next = (list, text, lo = 0, hi = Infinity) => {
+    const e = list.get(text);
+    if (!e) return undefined;
+    const from = Math.max(cursor, lo);
+    while (e.at < e.rows.length && e.rows[e.at] < from) e.at++;
+    return e.at < e.rows.length && e.rows[e.at] < hi ? e.rows[e.at++] : undefined;
+  };
+  const out = {
+    rows: new Set(), text: new Set(), blocks: 0, blocked: undefined,
+    dropped: { n: 0, chars: 0, uncovered: 0, kinds: {}, charsByKind: {}, max: new Map(), skills: new Map() }, // skills: name or directory -> is a directory
+    back: { n: 0, chars: 0, kinds: new Set(), byKind: new Map() }, coveredBack: 0,
+  };
+  const block = (reason) => { if (!out.blocked) out.blocked = reason; };
+  let seenAssistant = false;
+  let headShown = false;
+  let before; // the last row of the assistant message before the turn (undefined: none, or not placed)
+  let stretch = [];
+  const flush = (nextFirst) => {
+    const st = stretch;
+    stretch = [];
+    const first = !seenAssistant;
+    const msgs = st.map((a) => [a, contentBlocks(a)]);
+    const blocks = [];
+    const textAt = new Map(); // block -> the row its text shows
+    const anchors = [];
+    const lo0 = first ? 0 : before === undefined ? 0 : before + 1;
+    const hi0 = nextFirst === undefined ? Infinity : nextFirst;
+    for (const [, bs] of msgs) {
+      for (const b of bs) {
+        blocks.push(b);
+        if (b.type === 'tool_result' && rowOfResult.has(b.tool_use_id)) anchors.push(rowOfResult.get(b.tool_use_id));
+        else if (b.type === 'text' && typeof b.text === 'string') {
+          const r = next(textRows, rowText(b.text), lo0, hi0) ?? next(textRows, rowText(unescapedOpener(b.text)), lo0, hi0);
+          if (r !== undefined) { anchors.push(r); textAt.set(b, r); }
+        }
+      }
+    }
+    if (anchors.length) cursor = Math.max(cursor, Math.max(...anchors) + 1);
+    if (first && anchors.includes(0)) headShown = true;
+    const image = blocks.some((b) => b.type !== 'text' && b.type !== 'tool_result');
+    const goal = blocks.some((b) => b.type === 'text' && typeof b.text === 'string' && GOAL_COMMAND.test(b.text));
+    // The user rows of the turn stand between the rows of the assistant messages around it.
+    let lo = first ? 0 : before === undefined ? undefined : before + 1;
+    let hi = nextFirst;
+    if (anchors.length) {
+      const top = Math.max(...anchors);
+      if (lo === undefined) { lo = top; while (lo > 0 && messages[lo - 1].role === 'user') lo--; }
+      if (hi === undefined) { hi = top + 1; while (hi < messages.length && messages[hi].role === 'user') hi++; }
+    }
+    const known = lo !== undefined && hi !== undefined;
+    let carrier;
+    if (known) for (let k = Math.min(hi, messages.length) - 1; k >= lo; k--) if (messages[k].role === 'user') { carrier = k; break; }
+    const pieces = []; // [attachment, covered]; whether they go depends on the rows of the turn that are rebuilt
+    const piece = (p, covered) => {
+      if (goes) {
+        out.dropped.n++;
+        out.dropped.chars += p.chars;
+        if (!covered) out.dropped.uncovered += p.chars;
+        out.dropped.kinds[p.kind] = (out.dropped.kinds[p.kind] || 0) + 1;
+        out.dropped.charsByKind[p.kind] = (out.dropped.charsByKind[p.kind] || 0) + p.chars;
+        out.dropped.max.set(p.kind, Math.max(out.dropped.max.get(p.kind) || 0, p.chars));
+        for (const name of p.names || []) out.dropped.skills.set(name, p.directory === true);
+      } else {
+        out.back.n++;
+        out.back.chars += p.chars;
+        out.back.kinds.add(p.kind);
+        out.back.byKind.set(p.kind, (out.back.byKind.get(p.kind) || 0) + p.chars);
+        if (covered) out.coveredBack += p.chars;
+      }
+    };
+    for (const [a, bs] of msgs) {
+      let msgRow;
+      for (const b of bs) if (b.type === 'tool_result' && rowOfResult.has(b.tool_use_id)) msgRow = Math.max(msgRow ?? -1, rowOfResult.get(b.tool_use_id));
+      // A user message with results: its hidden text goes with its row in the count of `messages` (a rebuilt result row), so it is `covered`.
+      const covered = a.role === 'user' && msgRow !== undefined && resultRebuilt(messages[msgRow]);
+      for (const b of bs) {
+        if (textAt.has(b)) continue;
+        if (b.type === 'tool_result') {
+          const r = rowOfResult.get(b.tool_use_id);
+          if (r === undefined) continue;
+          const own = messages[r].toolResults.find((x) => x.tool_use_id === b.tool_use_id)?.text || '';
+          const shown = new Map();
+          for (const x of splitReminders(own).reminders) shown.set(x, (shown.get(x) || 0) + 1);
+          for (const t of blockTexts(b)) for (const p of attachmentPieces(t, shown, false)) pieces.push([p, covered]);
+          continue;
+        }
+        if (b.type !== 'text' || typeof b.text !== 'string') continue;
+        const t = unescapedOpener(b.text);
+        if (isOwnEnvelopes(t)) continue;
+        if (deliveryOf(t)) continue; // a delivered message is carried by queuedOf
+        if (textRows.has(rowText(t)) || textRows.has(rowText(b.text))) continue; // a row's text the host shows in another turn
+        for (const p of attachmentPieces(t)) pieces.push([p, covered]);
+      }
+    }
+    // The advisor's reminder in the turn.
+    let found = 0;
+    for (const b of blocks) for (const t of blockTexts(b)) found += advisorNotes(t);
+    // The newest message of the user keeps its handle, with the rows after it in its turn; for the advisor alone the turn is rebuilt when nothing is lost by it.
+    const holdsNewest = known && newest >= lo && newest < Math.min(hi, messages.length);
+    const keepsNewest = holdsNewest && !(found && pieces.every(([p]) => ANNOUNCED_AGAIN.has(p.kind)));
+    // The rows of text of the turn lose their handle unless a technical reason keeps it (an image or a /goal record in the turn).
+    if (known && !goal && !image) {
+      for (let k = lo; k < Math.min(hi, messages.length); k++) if (!(keepsNewest && k >= newest) && textRebuildable(messages[k], k, keepFrom, imageRows)) out.text.add(k);
+    }
+    const rebuilt = (k) => k !== undefined && (out.text.has(k) || resultRebuilt(messages[k]));
+    // Every attachment of the turn stands in the carrier's group (no user row: the assistant row before the turn, rebuilt before keepFrom), also one the host folded
+    // into the content of a result: it goes when the carrier is rebuilt and comes back with it otherwise.
+    const goes = carrier !== undefined ? rebuilt(carrier) : known && !first && before !== undefined && before < keepFrom;
+    for (const [p, covered] of pieces) piece(p, covered);
+    if (!found) return;
+    out.blocks += found;
+    if (image) block('advisor_image');
+    if (goal) block('advisor_command');
+    if (!known) { block('advisor_no_row'); return; }
+    if (carrier === undefined) {
+      // No user row: the attachment stands behind the assistant message before the turn, which is rebuilt before keepFrom.
+      if (first) block('advisor_no_row');
+      else if (before >= keepFrom) block('advisor_in_tail');
+      return;
+    }
+    const m = messages[carrier];
+    if ((m.toolResults || []).length) { if (!m.toolResults.every(textOnlyResult)) block('advisor_image'); return; } // a result row of text is rebuilt anyway, the tail's too
+    if (carrier >= keepFrom) { block('advisor_in_tail'); return; }
+    const text = typeof m.text === 'string' ? m.text : '';
+    if (!rowText(text) || /\[Image #\d+\]/.test(text)) { block('advisor_image'); return; }
+    if (GOAL_COMMAND.test(text)) { block('advisor_command'); return; }
+    if (m.isMeta === true) { block('advisor_meta_row'); return; }
+    if (keepsNewest) { block('advisor_newest_row'); return; }
+    out.rows.add(carrier);
+  };
+  for (const a of api) {
+    if (!a || typeof a !== 'object' || !(Array.isArray(a.content) || typeof a.content === 'string')) continue;
+    if (a.role !== 'assistant') { stretch.push(a); continue; }
+    let lo;
+    let hi;
+    for (const b of contentBlocks(a)) if (b.type === 'tool_use' && rowOfUse.has(b.id)) { const r = rowOfUse.get(b.id); lo = Math.min(lo ?? r, r); hi = Math.max(hi ?? r, r); }
+    if (lo === undefined) {
+      for (const b of contentBlocks(a)) {
+        if (b.type !== 'text' || typeof b.text !== 'string') continue;
+        const r = next(asstRows, rowText(b.text));
+        if (r !== undefined) { lo = hi = r; break; }
+      }
+    }
+    if (!seenAssistant && lo === 0) headShown = true;
+    flush(lo);
+    before = hi;
+    seenAssistant = true;
+    if (hi !== undefined) cursor = Math.max(cursor, hi + 1);
+  }
+  flush(messages.length);
+  // An API form the host cut (it keeps the last API_FORM_MAX messages) shows less than the conversation: told by a head the form does not show.
+  if (!headShown && (api.length >= API_FORM_MAX / 2 || messages.length > API_FORM_MAX)) block('advisor_form_cut');
+  // The host announces again a kind of RESENT none of whose attachments come back: about as long as the longest one taken off; of a list the entries the pieces that
+  // come back do not hold; of ALWAYS_RESENT the longest taken off whatever comes back.
+  out.resent = 0;
+  for (const [k, n] of out.dropped.max) {
+    if (ALWAYS_RESENT.has(k)) out.resent += n;
+    else if (LIST_KINDS.has(k)) out.resent += Math.max(0, n - (out.back.byKind.get(k) || 0));
+    else if (RESENT.has(k) && !out.back.kinds.has(k)) out.resent += n;
+  }
+  return out;
+}
+// The names of used skills for the record. Each is text of the conversation (a heading of the used skills, or the directory a skill was loaded from), so it goes in
+// only when the whole of it names no secret path and no private path of the user's list; a directory gives its last part. The name then goes through both masks, the
+// shared one under the mask of a series (they read a bounded start of it), is put on one line and cut.
+const SKILL_NAMES_MAX = 50;
+const SKILL_NAME_MAX_CHARS = 80;
+const SKILL_NAME_SCAN_CHARS = 600;
+function recordedSkillNames(skills, privatePaths) {
+  const out = new Set();
+  for (const [text, directory] of skills) {
+    if (out.size >= SKILL_NAMES_MAX) break;
+    if (namesSecretPath(text, privatePaths)) continue;
+    const name = directory ? text.split(/[\\/]+/).filter(Boolean).pop() ?? '' : text;
+    const shown = clip(oneLine(cleanForJevLong(maskSecrets(name.slice(0, SKILL_NAME_SCAN_CHARS)))), SKILL_NAME_MAX_CHARS);
+    if (shown) out.add(shown);
+  }
+  return [...out];
+}
+// The record fields of the attachments the rebuilt rows take off (tokens at RATE_ATT per character) and of those that come back with rows that keep their handle.
+function hostAttachmentRecord(a, rates, privatePaths) {
+  if (!a) return { attachments_dropped: null };
+  const tok = (chars) => Math.round(rates.RATE_ATT * chars);
+  return {
+    advisor_blocks: a.blocks,
+    attachments_dropped: a.dropped.n, attachments_dropped_tokens: tok(a.dropped.chars), attachments_kinds: a.dropped.kinds,
+    attachments_kinds_tokens: Object.fromEntries(Object.entries(a.dropped.charsByKind).map(([k, c]) => [k, tok(c)])),
+    attachments_skills: recordedSkillNames(a.dropped.skills, privatePaths),
+    attachments_back: a.back.n, attachments_back_tokens: tok(a.back.chars), attachments_back_from_results_tokens: tok(a.coveredBack),
+    attachments_resent_tokens: tok(a.resent),
+  };
+}
+// The user rows of text that build writes without their handle, and the tokens the prediction takes off for them: what goes, less what the host announces again (the
+// attachments of result rows are not counted: the host's count holds them either way).
+const rowsWithoutHandle = (a) => (a ? new Set([...a.text, ...a.rows]) : undefined);
+const attachmentTokens = (a, rates) => (a ? rates.RATE_ATT * (a.dropped.uncovered - a.resent - a.coveredBack) : 0);
+// --- end of the host attachments ----------------------------------------------------------------------------------------------------------------
+
+// --- owner tail (OMC_JEV_COMPACT_OWNER_TAIL=active) ----------------------------------------------------------------------------------------------
+// The newest message of the user and the text of the answers after it (the text of the assistant rows, not their calls) stay word for word in any compaction, also at
+// a turn boundary and for a plugin's request. What else comes after it (calls and results of tools, reports of agents, messages of other sessions, notifications) is
+// compacted like the rest, and the open tool loop keeps its handles as ever. The protected rows (cfg.ownerProtected) are left out of the stages of pasted text,
+// long replies, blocks and series; the agent stage leaves a row of the user and one that opens with a block of another session by its own rules. After the build
+// ownerTailViolations checks that every protected text is still there: one that came out changed leaves the conversation as it was (a skip, so the host's summary
+// does not run either), except in an automatic compaction, which goes to the host's summary: with a skip alone a repeated violation would never let the context
+// shrink.
+// The user's message is a user row without results that holds words of the user's own (userWords) and that no hook or the host put in (isMeta, hookRowPrefixes). A
+// message of another session is a row that opens with CROSS_SESSION_PREFIX: OMC_JEV_COMPACT_OWNER_TAIL_CROSS_SESSION `on` counts it like a message of the user (the
+// boundary is the newest of both kinds), `off` ignores it, `fallback` (the default) takes the user's row as the first boundary and the newest message of another
+// session after it as the next one, tried when the protected text is too large.
+const CROSS_SESSION_PREFIX = '<cross-session-message';
+export const OWNER_TAIL_SKIP = 'jev-compaction-owner-tail:'; // opens the text of this skip; ownThreshold tells it from OWN_SKIP_PREFIX
+const crossSessionMode = (raw) => {
+  const v = String(raw ?? '').trim().toLowerCase();
+  return v === 'on' || v === 'off' ? v : 'fallback';
+};
+const isCrossSessionRow = (m) => m.role === 'user' && !(m.toolResults || []).length && typeof m.text === 'string' && m.text.trimStart().startsWith(CROSS_SESSION_PREFIX);
+// While the blocks act, a row that is only a moved block or the header of the trace files holds no words of the user (as in ownerRows).
+const isOwnerWords = (m, cfg) => m.role === 'user' && !(m.toolResults || []).length && typeof m.text === 'string' && m.isMeta !== true
+  && !cfg.hookRowPrefixes.some((p) => m.text.trimStart().startsWith(p)) && userWords(m, notUserOf(cfg.blockTraces)).length > 0;
+export const isOwnerTailRow = (m, cfg) => isOwnerWords(m, cfg) || (cfg.ownerTailCrossSession === 'on' && isCrossSessionRow(m));
+const newestOwnerRow = (messages, cfg) => messages.findLastIndex((m) => isOwnerWords(m, cfg)); // -1 without one
+
+/** The boundaries a compaction tries, the one with the most protected text first: the newest row of the user (with `on`, of the user or another session), then with `fallback` the newest message of another session after it. */
+export function ownerTailTiers(messages, cfg) {
+  const tiers = [];
+  const owner = messages.findLastIndex((m) => isOwnerTailRow(m, cfg));
+  if (owner >= 0) tiers.push(owner);
+  if (cfg.ownerTailCrossSession === 'fallback') {
+    const cross = messages.findLastIndex(isCrossSessionRow);
+    if (cross > owner) tiers.push(cross);
+  }
+  return tiers;
+}
+
+/** What is protected from the boundary row `from`: that row and every assistant row with text after it. */
+export function ownerTailProtected(messages, from) {
+  const rows = [from];
+  for (let i = from + 1; i < messages.length; i++) if (messages[i].role === 'assistant' && typeof messages[i].text === 'string' && messages[i].text.trim()) rows.push(i);
+  return { rows, user: messages[from].text, texts: rows.slice(1).map((i) => messages[i].text) };
+}
+
+/**
+ * The check of the built list before anything goes to the host: the protected message opens the text of a user row, and every protected text of the assistant stands in
+ * the text of the assistant rows, in order (build joins the rows of one message with a newline and may put the traces of its calls after its text). One name per
+ * protected element that is gone: `owner_text`, `assistant_text`.
+ */
+export function ownerTailViolations(built, prot) {
+  const bad = [];
+  if (!built.some((m) => m.role === 'user' && !(m.toolResults || []).length && typeof m.text === 'string' && m.text.startsWith(prot.user))) bad.push('owner_text');
+  const joined = built.filter((m) => m.role === 'assistant' && typeof m.text === 'string' && m.text).map((m) => m.text).join('\n');
+  let at = 0;
+  for (const text of prot.texts) {
+    const found = joined.indexOf(text, at);
+    if (found < 0) bad.push('assistant_text');
+    else at = found + text.length;
+  }
+  return bad;
+}
+
+// The reads of the host and the window, made before the stages are planned: the bound of the protected text needs them, and they are used again instead of new ones.
+async function ownerTailReads($, cfg, deadline) {
+  const detail = await hostValue($, () => $.session.usage({ breakdown: 'summary' }), deadline);
+  const usage = await hostValue($, () => $.session.usage(), deadline);
+  return { detail, usage, win: await resolveWindow($, cfg, detail, usage, deadline) };
+}
+
+// The boundary of one compaction: the first of the tiers (from cfg.ownerTailDemote on) whose protected text with the fixed prefix stays under `bound`, the threshold of
+// the host less FLOOR_MARGIN of the window (without a window the first tier is taken). None fitting is an overflow: no protection, or with `keep` the last tier while it
+// stays under the threshold (`kept`: the gates that hand a floor over the bound to the host's summary are then off, as the summary would take the text too). In the main
+// loop a boundary at the first row protects nothing (the whole conversation would be protected); in a subagent, with the option, the prompt of its parent counts.
+// Returns {tail (for the record), kept} and, with protection, {prot, rows (the protected rows), fixed (the prefix with the protected text), tier}.
+function ownerTailPlan(cfg, messages, main, win, prefix) {
+  const tiers = main || cfg.ownerTailAgents ? ownerTailTiers(messages, cfg) : [];
+  const usable = tiers.filter((from) => from > 0 || !main);
+  const tokensOf = (prot) => Math.round(listTokens(rowsAsApi(prot.rows.map((i) => ({ role: messages[i].role, text: messages[i].text }))), cfg.rates));
+  const prots = usable.map((from) => ownerTailProtected(messages, from));
+  const sizes = prots.map(tokensOf);
+  const bound = win ? win.threshold - FLOOR_MARGIN * win.window : Infinity;
+  let pick;
+  for (let i = cfg.ownerTailDemote ?? 0; i < usable.length && pick === undefined; i++) if (prefix + sizes[i] <= bound) pick = i;
+  const overflow = usable.length > 0 && pick === undefined;
+  let kept = false;
+  if (overflow && cfg.ownerTailOverflow === 'keep' && win && prefix + sizes[usable.length - 1] <= win.threshold) { pick = usable.length - 1; kept = true; }
+  const shown = pick !== undefined ? usable[pick] : tiers[0];
+  const shownProt = pick !== undefined ? prots[pick] : shown === undefined ? undefined : ownerTailProtected(messages, shown);
+  const tail = {
+    from_idx: shown ?? null, rows: shown === undefined ? 0 : messages.length - shown, tokens: shownProt === undefined ? 0 : pick !== undefined ? sizes[pick] : tokensOf(shownProt),
+    violations: 0, goal_yielded: false, overflow, boundary: pick === undefined ? 'old' : isOwnerWords(messages[shown], cfg) ? 'owner' : 'cross_session',
+    protected_rows: shownProt === undefined ? 0 : shownProt.rows.length,
+  };
+  if (pick === undefined) return { tail, kept };
+  return { tail, kept, prot: prots[pick], rows: new Set(prots[pick].rows), fixed: prefix + sizes[pick], tier: pick };
+}
+
+// The protected rows of the main loop for a plan made outside decide (the pass that fills the verdicts, the estimate of the own threshold), taken as decide takes
+// them, so that no block of a protected row is asked about and no stage counts one. `early` is what ownerTailReads returned (none without the token cascade).
+function ownerProtectedCfg(cfg, messages, early) {
+  if (!cfg.ownerTail || !Array.isArray(messages)) return cfg;
+  const plan = ownerTailPlan(cfg, messages, true, early?.win, early ? prefixTokens(early.detail) : 0);
+  return plan.rows ? { ...cfg, ownerProtected: plan.rows } : cfg;
+}
+// --- end of the owner tail ----------------------------------------------------------------------------------------------------------------------
+
+async function decide($, e, cfg, record, started, pending) {
+  cfg = { ...cfg, usageRecord: record, usagePending: pending }; // every request of this decision adds to its record
   const messages = Array.isArray(e.messages) ? e.messages : [];
   let before = messages.reduce((s, m) => s + messageChars(m), 0);
   record.chars_before = before;
   const deadline = started + TOTAL_MS;
-  if (messages.length <= KEEP_LAST + 1) return { fallback: 'too_few_messages' };
+  if (messages.length <= (cfg.tailByLoop ? 2 : KEEP_LAST + 1)) return { fallback: 'too_few_messages' };
   // The rows of one API message are rebuilt together (groupsOf); only the last message of an open tool
   // loop keeps its handles, and then the API form has to hold every call of it: without it a call whose
   // result came back quickly starts a group of its own, and that message would be split.
@@ -4479,21 +7486,91 @@ async function decide($, e, cfg, record, started) {
   // The host restores a delivery after a row that keeps its handle, but a result row that is rebuilt carries it as
   // text, which would split the kept message: the summary runs instead.
   if (splitsTail(messages, queued, keepFrom, group)) return { fallback: 'queued_in_tail' };
+  // Host attachments: the user rows of text that are rebuilt without their handle, the carriers of the advisor among them; a carrier that cannot be rebuilt without a
+  // loss hands the compaction to the summary.
+  const hostAtt = cfg.hostAttachments ? carrierRows(messages, api, keepFrom, newestOwnerRow(messages, cfg)) : null;
+  if (cfg.hostAttachments) {
+    Object.assign(record, hostAttachmentRecord(hostAtt, cfg.rates, cfg.privatePaths));
+    if (hostAtt?.blocked) return { fallback: hostAtt.blocked };
+  }
+  const dropRows = rowsWithoutHandle(hostAtt);
+  const attachTokens = attachmentTokens(hostAtt, cfg.rates);
   // Results of the calls that keep their handles stay whole (a built row may not stand among them).
-  const candidates = findCandidates(messages, cfg.privatePaths, cfg.notifications).filter((c) => (c.note ? c.resIdx : c.useIdx) < keepFrom);
+  // Calls that reach a private path through their directory; nothing is read without a private path.
+  const marks = cfg.privatePaths.length ? await directoryWalk($, e, cfg, messages, deadline) : undefined;
+  // The results the private paths withhold in this conversation and the copies of them (withheldWithCopies), read once: the task and the instructions of every outgoing request are held against them, the verdict pass compares its blocks with them, and moveBlocks re-compares the blocks it moves by verdicts left by an earlier pass.
+  // A deadline that passes before the copies are traced hands the compaction to the summary.
+  let withheldRead;
+  let copyHeld = new Set();
+  let heldMarks = marks;
+  if (cfg.privatePaths.length) {
+    const found = withheldWithCopies(messages, cfg, marks, deadline);
+    if (!found) return { fallback: 'timeout' };
+    ({ texts: withheldRead, copyHeld, marks: heldMarks } = found);
+  }
+  const withheld = cfg.privatePaths.length ? () => withheldRead : undefined;
+  // The candidates with the copies among the held calls: a call held for a copy is held like a prose call that names a secret path, never archived (archiveSkip remembers
+  // its first answer), and its trace names no input, since a trace is text that a series of traces may send and write; what it started is held with it.
+  // With the tail by the open loop every row is looked at; the filter below leaves the loop out.
+  const candidates = findCandidates(messages, cfg.privatePaths, cfg.notifications, { blockTraces: cfg.blockTraces, tailFrom: cfg.tailByLoop ? messages.length : undefined, marks: heldMarks }).filter((c) => (c.note ? c.resIdx : c.useIdx) < keepFrom);
   record.candidates = candidates.length;
+  // Archive: the planned path goes into every trace and cut before the floor and the cascade count their lengths (active only).
+  const archMode = archiveModeIn(cfg, record);
+  if (archMode === 'active') for (const c of candidates) { const path = archivePlannedPath(cfg, record.session_id, c); if (path) { c.archivePath = path; archiveCosts(c); } }
   if (cfg.notifications) record.notifications = candidates.filter((c) => c.note).length;
-  const envelopes = envelopeChars(messages, queued, candidates);
+  const envelopes = envelopeChars(messages, queued, candidates, dropRows);
   const removable = removableChars(candidates);
   // The envelopes build adds stay in every rebuilt row, so they come off what the results can give back.
   const net = removable - envelopes;
   // The envelopes are text the installed rows hold and the host's count does not: the predictions start from the count plus them.
   const envelopeTokens = cfg.rates.RATE_NOTE * envelopes;
+  // Owner tail: the protected rows are known before the stages are planned, so with the token cascade the host reads and the window come first.
+  let ownerPlan;
+  let early;
+  if (cfg.ownerTail) {
+    if (cfg.targetPercent !== undefined) early = await ownerTailReads($, cfg, deadline);
+    let win = early?.win;
+    if (win && e.trigger === 'auto' && e.agentId !== undefined) { // a subagent's window follows its estimate, as in the cascade below
+      const estimate = tokensBeforeOf(e, cfg, messages, api, early.detail, early.usage, thinking).tokens;
+      if (estimate < win.threshold) win = { window: Math.min(win.window, Math.round(estimate) + HOST_BUFFER), threshold: Math.max(1, Math.round(estimate)) };
+    }
+    ownerPlan = ownerTailPlan(cfg, messages, e.agentId === undefined, win, early ? prefixTokens(early.detail) : 0);
+    Object.assign(record, { owner_tail: ownerPlan.tail, owner_tail_applied: Boolean(ownerPlan.prot) });
+    if (ownerPlan.prot) {
+      record.owner_tail_tier = ownerPlan.tier;
+      cfg = { ...cfg, ownerProtected: ownerPlan.rows };
+    }
+  }
   // Agent trim: the host's frame of agents' messages and idle notifications out of the rows before the tail; lossless for the work, so before the floor and
   // the cascade, and its tokens come off the prediction (the cascade's target is the rule's target, a share of the window).
-  const stage = agentStageOf($, cfg, e.agentId, messages, api, queued, keepFrom, record.session_id, deadline, takeAgentChecks(record.session_id, cfg));
+  // Verdicts of Jev on blocks of text (OMC_JEV_COMPACT_BLOCKS): off without the API form, a state directory or a session; `shadow` also while the point itself is not active. They ask
+  // only while the point is active and OMC_JEV_COMPACT_VERDICTS is not off. With OMC_JEV_COMPACT_JEV_STAGES=active the verdicts that run (active) decide what the paste and reply stages
+  // and the agent messages to files decide by fixed lengths: those do not run (the agent trim stays).
+  const blocksMode = cfg.blocks !== 'off' && api && cfg.pasteDir && record.session_id ? (cfg.blocks === 'active' && cfg.mode !== 'active' ? 'shadow' : cfg.blocks) : 'off';
+  const blockOn = blocksMode !== 'off' && cfg.verdicts !== 'off' && cfg.mode === 'active';
+  const jevStagesOn = cfg.jevStages && blocksMode === 'active' && blockOn;
+  if (cfg.jevStages && cfg.blocks !== 'off') record.jev_stages = { applied: jevStagesOn };
+  if (jevStagesOn) cfg = { ...cfg, pastes: 'off', replies: 'off' };
+  const stageRead = agentStageOf($, cfg, e.agentId, messages, api, queued, keepFrom, record.session_id, deadline, takeAgentChecks(record.session_id, cfg));
+  const stage = jevStagesOn ? { ...stageRead, opts: undefined } : stageRead;
   if (stage.stats) record.agent_trim = stage.stats;
   const { trimmed, trimTokens, opts: agentOpts, plan: planAgents } = stage;
+  // The blocks of the rows before the tail: a plan, nothing is asked or written yet.
+  let blockPlan;
+  if (blocksMode !== 'off') {
+    try { blockPlan = planBlocks(cfg, messages, trimmed, api, queued, keepFrom, record.session_id, e.agentId !== undefined); } catch { record.blocks = { error: 1 }; }
+  }
+  // What the blocks may give back (every one at level 0): counted by the floor and the gate below only while the verdicts are applied.
+  const blocksPotential = blockPlan && blocksMode === 'active' && blockOn ? blockPlan.potential : 0;
+  // The series of traces count in the floor like the blocks: what merging them gives back (the same switch, the same gate).
+  let seriesPlan;
+  let seriesPotential = 0;
+  if (blocksMode !== 'off') {
+    try {
+      seriesPlan = planSeries(cfg, messages, trimmed, api, queued, keepFrom, record.session_id, e.agentId !== undefined, deadline);
+      if (blocksMode === 'active' && blockOn) seriesPotential = seriesPlan.potential();
+    } catch { seriesPlan = undefined; }
+  }
   // The blocks and messages that the keep decisions take off the list, which the predictions in tokens count with the costs of the candidates (shapeOf).
   const shapeFrom = (rows) => (tokenMode ? shapeOf(messages, candidates, { rows, group, keepFrom, queued, rates: cfg.rates }) : undefined);
   let shape = shapeFrom(trimmed);
@@ -4504,7 +7581,7 @@ async function decide($, e, cfg, record, started) {
     // reach the same bound (the floor below is the check that follows the tokens); without it the gate is the characters alone.
     // The text the agent stage takes off (the trim, and with the stage active the reports it moves to files) is part of the cut: a session of reports that no
     // result of its own would carry is for the plan below, which counts the stage, and not for the summary.
-    const stageTokens = cfg.targetPercent === undefined ? 0 : await agentStageTokens(cfg, stage);
+    const stageTokens = cfg.targetPercent === undefined ? 0 : (await agentStageTokens(cfg, stage)) + blocksPotential + seriesPotential;
     const cut = cfg.targetPercent === undefined ? undefined : cutInTokens(candidates, messages, api, envelopes, cfg.rates, stageTokens, shape);
     if (cut) record.max_reduction_tokens = cut.listed ? Math.round((cut.removable / cut.listed) * 1000) / 1000 : 0;
     if (!cut || !worthInTokens(cut)) return { fallback: 'too_few_results' };
@@ -4517,13 +7594,14 @@ async function decide($, e, cfg, record, started) {
   let manual = false;
   let ruleTarget;
   let agentsFloor = 0;
+  let blocksFloor = 0;
   let known;
   if (cfg.targetPercent !== undefined) {
     // The host reads are made once, within the compaction's deadline, and the token accounting below uses them again.
-    const detail = await hostValue($, () => $.session.usage({ breakdown: 'summary' }), deadline);
-    const usage = await hostValue($, () => $.session.usage(), deadline);
+    const detail = early ? early.detail : await hostValue($, () => $.session.usage({ breakdown: 'summary' }), deadline);
+    const usage = early ? early.usage : await hostValue($, () => $.session.usage(), deadline);
     known = { detail, usage };
-    let win = await resolveWindow($, cfg, detail, usage, deadline);
+    let win = early ? early.win : await resolveWindow($, cfg, detail, usage, deadline);
     if (!win) return { fallback: 'no_window' };
     tokens = tokensBeforeOf(e, cfg, messages, api, detail, usage, thinking);
     if (e.trigger === 'auto') {
@@ -4536,9 +7614,10 @@ async function decide($, e, cfg, record, started) {
     Object.assign(record, { window: win.window, threshold: win.threshold, window_source: win.source });
     known.win = win; // the window that governs the cut: the token accounting records it as it is
     // The rule's target: the usual target before the owner's limit (`raw`), then the limit from the configured window ceiling (absent by default).
-    const raw = Math.floor(TARGET_UNCALIBRATED * usualTarget(win, cfg.targetPercent));
-    const ceiling = tokenCeiling(cfg.maxWindowTokens, cfg.rates);
-    ruleTarget = ceiling === undefined ? raw : Math.min(raw, ceiling);
+    let raw = Math.floor(TARGET_UNCALIBRATED * usualTarget(win, cfg.targetPercent));
+    ruleTarget = ruleTargetOf(win, cfg);
+    // Owner tail: nothing can come below the prefix with the protected text, so a goal under it goes up to it.
+    if (ownerPlan?.fixed > ruleTarget) { ruleTarget = ownerPlan.fixed; raw = Math.max(raw, ownerPlan.fixed); ownerPlan.tail.goal_yielded = true; }
     manual = tokens.tokens <= raw;
     if (!manual) {
       // With the stage active the floor counts what it plans to save (a plan, no write), so a session full of agents' reports is not handed to the
@@ -4551,9 +7630,15 @@ async function decide($, e, cfg, record, started) {
         agentsFloor = Math.max(0, movedTokens(planned.stats));
         record.floor_agents_tokens = Math.round(agentsFloor);
       }
-      const floor = floorPrediction(candidates, tokens.tokens - trimTokens - agentsFloor + envelopeTokens - thinking.removed, cfg.rates, shape);
+      // every block at level 0 (no verdict yet) and every series merged, held to the same bound after the cascade
+      if (blocksPotential || seriesPotential) {
+        blocksFloor = blocksPotential + seriesPotential;
+        if (blocksPotential) record.floor_blocks_tokens = Math.round(blocksPotential);
+        if (seriesPotential) record.floor_series_tokens = Math.round(seriesPotential);
+      }
+      const floor = floorPrediction(candidates, tokens.tokens - trimTokens - agentsFloor - blocksFloor - attachTokens + envelopeTokens - thinking.removed, cfg.rates, shape);
       record.floor_pred = Math.max(0, Math.round(floor));
-      if (floor > win.threshold - FLOOR_MARGIN * win.window) return { fallback: 'floor_above_threshold' };
+      if (!ownerPlan?.kept && floor > win.threshold - FLOOR_MARGIN * win.window) return { fallback: 'floor_above_threshold' };
     }
   }
   const blocked = await blockedReason($, cfg, Date.now(), e.agentId);
@@ -4584,14 +7669,12 @@ async function decide($, e, cfg, record, started) {
   let asked = askable.slice(0, BATCH * Math.min(MAX_REQUESTS, left));
   record.asked = asked.length;
 
-  const user = userTask(messages, typeof e.instructions === 'string' && e.instructions.trim() ? e.instructions : undefined, queued, cfg.privatePaths, cfg.notUserPrefixes);
+  const user = await userTaskWithoutWithheldQuotes(userTask(messages, typeof e.instructions === 'string' && e.instructions.trim() ? e.instructions : undefined, queued, cfg.privatePaths, cfg.notUserPrefixes), withheld, cfg.privatePaths);
   // Agent messages to files run next to the scoring requests (no request of their own); their result comes before the plan.
   const agentsRun = agentOpts ? moveAgentMessages($, cfg, trimmed, { ...agentOpts, write: cfg.mode === 'active', deadline }) : undefined;
   const runs = [];
   let held;
   for (let b = 0; b * BATCH < asked.length; b++) {
-    const admission = await admitRequest($, cfg, deadline);
-    if (admission.skip) { held = admission.skip; break; }
     const batch = asked.slice(b * BATCH, (b + 1) * BATCH);
     const results = {};
     const questions = {};
@@ -4607,17 +7690,20 @@ async function decide($, e, cfg, record, started) {
       questions[c.question] = scoreQuestion(c.question, cfg.questionNamed);
     });
     const state = boundExcerpts({ task: user.task, ...(user.instructions ? { compact_instructions: user.instructions } : {}), results }, cfg.excerptChars);
+    const admission = await admitRequest($, cfg, deadline);
+    if (admission.skip) { held = admission.skip; break; }
     const t0 = Date.now();
-    if (t0 >= deadline) { session.requests--; held = { mode: 'deadline' }; break; }
+    if (t0 >= deadline) { void releaseAdmission($, cfg, admission); held = { mode: 'deadline' }; break; }
     const timeoutMs = Math.min(REQUEST_MS, deadline - t0);
-    runs.push(
-      withDeadline($, askJev($, cfg, state, questions), timeoutMs).then(async (r) => {
+    runs.push(trackJevUsage(cfg, undefined,
+      withDeadline($, askJevQueued($, cfg, state, questions, Math.min(deadline, t0 + timeoutMs)), timeoutMs).then(async (r) => {
+        if (r.queued) void releaseAdmission($, cfg, admission); // never went out: gave up in the queue, or failed before the fetch
         // Shared failure bookkeeping may finish later, but cannot extend this decision's budget.
         const recording = recordSharedFailure($, cfg, { ...r, short: timeoutMs < 1000 });
         if (Date.now() < deadline) await withDeadline($, recording, deadline - Date.now());
         return { ...r, batch, ms: Date.now() - t0 };
       }),
-    );
+    ));
   }
   if (held) {
     // A request held back by the shared breaker or limit is no failure of the endpoint. The results it
@@ -4634,9 +7720,28 @@ async function decide($, e, cfg, record, started) {
   }
   record.requests = runs.length;
   // Pasted text: the requests go out next to the scoring ones; the files wait for the result (below), or for the plan with a token target.
-  const pasted = cfg.pastes === 'off' || e.agentId !== undefined ? undefined : startPastes($, cfg, record, messages, api, keepFrom, deadline, queued);
-  const [results] = await Promise.all([Promise.all(runs), pasted?.asks]);
-  record.jev_ms = results.map((r) => r.ms);
+  const pasted = cfg.pastes === 'off' || e.agentId !== undefined ? undefined : startPastes($, cfg, record, messages, api, keepFrom, deadline, queued, withheld);
+  // The questions about the blocks go out next to the scoring requests (the verdict files are read when none is asked: shadow, the verdicts off, a point that is not active).
+  let blocksAsk;
+  let blockUser = user;
+  // The results the private paths withhold in this conversation are read once above: the verdict pass compares its blocks with them, and moveBlocks re-compares the blocks it moves by verdicts left by an earlier pass.
+  if (blockPlan) {
+    blockUser = cfg.fullInput ? await userTaskWithoutWithheldQuotes(userTask(messages, typeof e.instructions === 'string' && e.instructions.trim() ? e.instructions : undefined, queued, cfg.privatePaths, cfg.notUserPrefixes, ownerLimitsOf(cfg)), withheld, cfg.privatePaths) : user;
+    const prefix = known?.detail ? prefixTokens(known.detail) : 0;
+    const extra = blockSignals(cfg.rates, tokens ? tokens.tokens : prefix + listTokens(api, cfg.rates), blockPlan.items, prefix, ruleTarget ?? null);
+    blocksAsk = blockOn
+      ? ensureBlockVerdicts($, cfg, blockPlan, { user: blockUser, deadline, requestMs: REQUEST_MS, extra, withheld })
+      : readBlockVerdicts($, cfg, record.session_id, blockPlan.items.map((it) => it.key), deadline).then((known0) => { for (const [key, v] of known0) blockPlan.verdicts.set(key, v); return { known: known0.size }; }, () => ({ error: 1 }));
+  }
+  const [results, , blockAsked] = await Promise.all([Promise.all(runs), pasted?.asks, blocksAsk]);
+  const sent = results.filter((r) => !r.queued); // a request that gave up in the queue never went out: no time and no entry
+  record.jev_ms = sent.map((r) => r.ms);
+  // The scoring entries first, parallel to jev_ms, then those of the other requests in the order in which they ended.
+  record.jev_usage = [...sent.map((r) => jevUsageOf(r.value)), ...(record.jev_usage ?? [])];
+  releaseScoringUsage(cfg); // their entries are in the record now
+  if (cfg.jevUsage) {
+    record.cost_basis = sent.some((r) => costBasisOf(jevMetaOf(r.value)?.raw) === 'reported') ? 'reported' : (record.cost_basis ?? 'unknown');
+  }
   let answered = 0;
   const failures = [];
   for (const r of results) {
@@ -4646,14 +7751,17 @@ async function decide($, e, cfg, record, started) {
       if (s === undefined) c.score = UNRATED_SCORE;
       else { c.score = s; c.answered = true; answered++; }
     }
-    if (!r.value) failures.push(classifyFailure(r));
+    // A request that gave up in the queue never went out: it is no failure of the endpoint, and its questions stay out of the share below.
+    if (r.queued) noteLocalError(record, r); // never went out: no failure of the endpoint, but the record names a local error
+    else if (!r.value) failures.push(classifyFailure(r));
   }
   record.requests_ok = results.filter((r) => r.value).length;
   record.answered = answered;
   if (failures.length) {
     record.failure = failures.map((f) => f.kind).join(',');
     noteFailures(failures, Date.now());
-    if (!asked.length || answered / asked.length < PARTIAL_OK) {
+    const sentAsked = asked.length - results.reduce((n, r) => (r.queued ? n + r.batch.length : n), 0);
+    if (answered / sentAsked < PARTIAL_OK) {
       // Only a compaction that ends in the summary because of a refused batch is remembered; one that went on with the other batches is not.
       if (results.some((r) => !r.value && BATCH_REFUSED_STATUSES.includes(r.error?.status))) {
         session.batchRefusedUntil.set(refusedKey(record.session_id, e.agentId), Date.now() + BATCH_REFUSED_MS);
@@ -4665,6 +7773,8 @@ async function decide($, e, cfg, record, started) {
       return { fallback: failures.every((f) => f.kind === 'timeout') ? 'timeout' : 'jev_error' };
     }
   }
+  // Every batch gave up in the queue: nothing went out, so the counter neither grows nor resets.
+  if (results.length && results.every((r) => r.queued)) return { fallback: 'timeout' };
   session.failedInRow = 0;
   if (held?.mode === 'deadline') return { fallback: 'timeout' };
 
@@ -4681,8 +7791,29 @@ async function decide($, e, cfg, record, started) {
   let pasteSwaps;
   let stageTokens = 0;
   let rows = agentMoved.size ? trimmed.map((m, i) => agentMoved.get(i) ?? m) : trimmed;
-  if (cfg.targetPercent === undefined) allocate(candidates, before, cfg.target, envelopes);
-  else {
+  let blockEdits = new Map();
+  let blockSaved = 0;
+  let seriesEdits = new Map(); // the text of the rows in which series were merged
+  let seriesSaved = 0;
+  const currentRows = () => rows.map((m, i) => (seriesEdits.has(i) ? { ...m, text: seriesEdits.get(i) } : blockEdits.get(i) ?? m));
+  // The header of the files the traces of blocks name stands in the first row of the result whenever the result holds such a trace (the header of an earlier compaction is replaced by it).
+  const holdsBlockTrace = (m) => typeof m.text === 'string' && (m.text.includes(BLOCK_TRACE_PREFIX) || m.text.includes(`${AGENT_TRACE_PREFIX}${BLOCK_LETTER}/`));
+  const headerOf = () => (blocksMode === 'active' && blockPlan && currentRows().some(holdsBlockTrace) ? traceHeader(blockDir(cfg, record.session_id)) : undefined);
+  const headerTokens = () => {
+    const header = headerOf();
+    return header === undefined ? 0 : cfg.rates.RATE_TRACE * (header.length - messages.filter(isHeaderRow).reduce((n, m) => n + m.text.length, 0));
+  };
+  // A row another stage changes is not carried out a second time by the blocks: the rows the agent messages moved, and, with a token target, the ones the reply and paste stages move.
+  const moveBlockRows = async (hold) => {
+    if (!blockPlan) return;
+    const moved = await moveBlocks($, cfg, blockPlan, deadline, blocksMode, hold, withheld);
+    record.blocks = { mode: blocksMode, ...blockPlan.stats, verdicts: blockAsked, ...moved.stats, installed: false };
+    if (moved.edits.size) { blockEdits = moved.edits; blockSaved = blockSavedTokens(moved.stats, cfg.rates); }
+  };
+  if (cfg.targetPercent === undefined) {
+    allocate(candidates, before, cfg.target, envelopes);
+    await moveBlockRows(new Set([...agentMoved.keys(), ...(pasted ? pasted.jobs.filter((j) => j.yes).map((j) => j.row) : [])]));
+  } else {
     // Token cascade (OMC_JEV_COMPACT_TARGET_PERCENT): the target and the prediction are in tokens; they start from the host's count,
     // and the envelopes that build adds to the rows it rebuilds come on top of it (envelopeTokens); the delivered text is in the count already.
     // A manual compaction: the scores decide; a prediction still above the target (the cascade's own target) goes on to the cascade, as the rule does.
@@ -4705,25 +7836,83 @@ async function decide($, e, cfg, record, started) {
         shape = shapeFrom(rows);
       }
     }
-    const base = tokens.tokens - trimTokens - agentTokens - stageTokens + envelopeTokens - thinking.removed;
+    const blockHold = new Set([...agentMoved.keys(), ...(replyEdits ? replyEdits.keys() : []), ...messages.flatMap((m, i) => (pasteSwaps?.has(m) ? [i] : []))]);
+    await moveBlockRows(blockHold);
+    stageTokens += blockSaved;
+    let base = tokens.tokens - trimTokens - agentTokens - stageTokens - attachTokens + envelopeTokens - thinking.removed + headerTokens();
     let plan;
-    if (manual) {
+    if (blocksMode === 'active' && blockOn) {
+      // The second round (OMC_JEV_COMPACT_BLOCKS=active): the first pass (or the scores alone, for a manual compaction) comes first, and a prediction still above the target goes to the
+      // round that lowers the results and the blocks in Jev's order; the cascade then goes on as the reserve (the passes after the second one, from the state the round left).
+      const first = manual ? manualPlan(candidates, base, cfg.rates, shape) : cascade(candidates, base, target, cfg.rates, shape, { stopAfterA: true });
+      plan = first;
+      if (first.predicted > target) {
+        // The series of traces on the rows the blocks left (their traces may stand beside the old ones now): Jev rates them with the question of the round, then they stand in the queue
+        // with the results and the blocks. The rows another stage changes stay out (blockHold), as for the blocks.
+        const seriesCtx = seriesPlan?.ctx && !seriesPlan.ctx.reason ? seriesContext(cfg, messages, api, keepFrom, queued) : undefined;
+        let seriesRated = { entries: [], stats: { items: 0, secret: 0, unchecked: 0, timed_out: 0 } };
+        if (seriesCtx && !seriesCtx.reason) {
+          for (const r of blockHold) seriesCtx.fixed.add(r);
+          seriesRated = seriesEntries(cfg, seriesItems(cfg, currentRows(), seriesCtx, record.session_id, e.agentId !== undefined), seriesPlan.check);
+          if (seriesRated.entries.length) await askTie($, cfg, seriesRated.entries, { user: blockUser, goal: target, restNeed: first.predicted - target, deadline, rateOnly: true });
+        }
+        const seriesAnswered = seriesRated.entries.filter((x) => typeof x.score === 'number');
+        const out = await reduceToLimit({
+          entries: [...resultEntries(candidates, cfg.rates, shape), ...(blockPlan ? blockEntries(cfg, blockPlan, blockHold) : []), ...seriesAnswered], pred: first.predicted, goal: target, deadline,
+          askTie: (group, restNeed) => askTie($, cfg, group, { user: blockUser, goal: target, restNeed, deadline }),
+        });
+        let executed = 0;
+        const seriesKeys = new Set();
+        for (const x of out.lowered) {
+          if (x.kind === 'result') x.c.keep = x.to;
+          else if (x.kind === 'series') seriesKeys.add(x.item.key);
+          else for (const [key, v] of x.patch) blockPlan.verdicts.set(key, v);
+        }
+        // The blocks that came down are carried out again with their new levels (the files that exist are reused): what they take off the prediction comes off the base.
+        if (out.lowered.some((x) => x.kind === 'block')) {
+          const savedBefore = blockSaved;
+          const headerBefore = headerTokens();
+          await moveBlockRows(blockHold);
+          executed = blockSaved - savedBefore;
+          base += headerTokens() - headerBefore - executed;
+        }
+        // The series that came down are merged on the rows as they stand now (after the blocks were carried out again): one line and a file, the tokens come off the base.
+        if (seriesKeys.size) {
+          const headerBefore = headerTokens();
+          seriesEdits = await mergeSeries($, cfg, record, currentRows(), seriesCtx, seriesKeys, record.session_id, deadline, seriesPlan.check);
+          if (seriesEdits.size) {
+            seriesSaved = record.series.tokens_before - record.series.tokens_after;
+            base += headerTokens() - headerBefore - seriesSaved;
+          }
+        }
+        const afterRound = cascade(candidates, base, Infinity, cfg.rates, shape, { resume: true }).predicted;
+        plan = cascade(candidates, base, target, cfg.rates, shape, { resume: true });
+        const reserve = Math.max(0, afterRound - plan.predicted);
+        plan.pass = reserve > 0 ? plan.pass : out.lowered.length ? 'F2' : first.pass;
+        if (reserve > 0 && out.f2.reason === 'goal_reached') out.f2.reason = 'reserve';
+        record.f2 = { mode: 'active', ...out.f2, pass_a: first.pass, predicted_after_a: first.predicted, predicted_after_f2: afterRound, reserve: { tokens: reserve, pass: reserve > 0 ? plan.pass : null }, executed_blocks_tokens: Math.round(executed), series_question: { ...seriesRated.stats, answered: seriesAnswered.length } };
+      } else record.f2 = { mode: 'active', goal_tokens: Math.round(target), predicted_before: first.predicted, to_remove_tokens: 0, reason: 'below_goal', pass_a: first.pass };
+    } else if (manual) {
       plan = manualPlan(candidates, base, cfg.rates, shape);
       if (plan.predicted > target) plan = cascade(candidates, base, target, cfg.rates, shape);
     } else plan = cascade(candidates, base, target, cfg.rates, shape);
+    if (blocksMode === 'shadow') record.f2 = { mode: 'shadow', candidates: { result: candidates.filter((c) => c.answered && !isForced(c) && !isPinned(c, cfg.rates, shape)).length, block: blockPlan ? [...blockPlan.verdicts.values()].filter((v) => v.level >= 2).length : 0, series: seriesPlan ? seriesPlan.items.length : 0 } };
     Object.assign(record, { cut: plan.pass === 'manual' ? 'manual_scores' : 'cascade', cascade_pass: plan.pass, cascade_target_tokens: target, cascade_predicted_tokens: plan.predicted, tokens_after_pred: plan.predicted, cascade_tokens_source: tokens.source, cascade_dropped: candidates.filter((c) => c.keep === 'drop').length });
     // Host handoff: a manual or automatic compaction that removes less than HOST_MIN_CUT of the tokens is left to the host's summary (the record
     // keeps the numbers). The module's own requests and other mods' plugin compactions are not handled here.
     // The files were planned to spare the host's summary (the floor counted them): when the writes fell short and the plan still ends above the bound the
     // floor is held to, the summary runs.
-    if (agentsFloor > 0 && plan.predicted > record.threshold - FLOOR_MARGIN * record.window) { record.floor_after_agents = plan.predicted; return { fallback: 'text_above_threshold' }; }
-    if (cfg.handoff && plan.predicted > (1 - HOST_MIN_CUT) * tokens.tokens && (e.trigger === 'manual' || e.trigger === 'auto')) return { fallback: 'cut_below_host_min' };
+    if ((agentsFloor > 0 || blocksFloor > 0) && !ownerPlan?.kept && plan.predicted > record.threshold - FLOOR_MARGIN * record.window) { record.floor_after_agents = plan.predicted; return { fallback: 'text_above_threshold' }; }
+    // With protected text the small cut is made: the host's summary would take that text.
+    if (cfg.handoff && !ownerPlan?.prot && plan.predicted > (1 - HOST_MIN_CUT) * tokens.tokens && (e.trigger === 'manual' || e.trigger === 'auto')) return { fallback: 'cut_below_host_min' };
     // The module's own request (`$.session.compact()` of ownThreshold, trigger `plugin`) that would stay under HOST_MIN_CUT is rejected, not handed over:
     // the host's summary is what it replaces, and nothing forces a compaction yet. compact() answers it with a skip. A `plugin` compaction asked by
     // another mod is not ours to veto.
     if (cfg.ownSkip && plan.predicted > (1 - HOST_MIN_CUT) * tokens.tokens && e.trigger === 'plugin' && session.ownCompactInFlight) return { fallback: 'cut_below_host_min_skipped', skip: true, tokensBefore: tokens.tokens };
   }
   const stats = {};
+  if (blockEdits.size) rows = rows.map((m, i) => blockEdits.get(i) ?? m);
+  if (seriesEdits.size) rows = rows.map((m, i) => (seriesEdits.has(i) ? { ...m, text: seriesEdits.get(i) } : m));
   // What the text stages moved is marked installed (`installed` of their stats) only once the result is certain, at the end: a fallback after the files were
   // written (the cascade's checks above, a build that fails) returns the host's summary, which holds none of it.
   let pastesInstalled = false;
@@ -4736,13 +7925,27 @@ async function decide($, e, cfg, record, started) {
       if (!pasteSwaps) shape = shapeFrom(rows); // no cascade ran: the accounting reads the rows the stage left
     }
   }
-  let built = build(rows, candidates, keepFrom, group, stats, queued);
+  const header = headerOf();
+  if (header !== undefined) rows = rows.map((m) => (isHeaderRow(m) ? { ...m, trimDrop: true } : m));
+  if (archMode !== 'off') await archiveStep($, cfg, record, archMode, candidates, rows, keepFrom, group, queued, started);
+  let built = build(rows, candidates, keepFrom, group, stats, queued, dropRows);
   if (!pairingOk(messages, built)) return { fallback: 'build_error' };
   if (cfg.replies !== 'off' && e.agentId === undefined) {
     const edited = replyEdits ?? (await moveReplies($, cfg, record, messages, api, keepFrom, deadline, queued));
     if (edited.size) {
-      built = build(rows.map((m, i) => (edited.has(i) ? { ...m, text: edited.get(i) } : m)), candidates, keepFrom, group, stats, queued);
+      built = build(rows.map((m, i) => (edited.has(i) ? { ...m, text: edited.get(i) } : m)), candidates, keepFrom, group, stats, queued, dropRows);
       repliesInstalled = true;
+    }
+  }
+  if (header !== undefined) built.unshift({ role: 'user', text: header, toolUses: [], toolResults: [] });
+  // Owner tail: a protected text that is gone, whatever stage made it, leaves the conversation as it was (an automatic compaction: the host's summary runs); the
+  // record names the element, not its text.
+  if (ownerPlan?.prot) {
+    const bad = ownerTailViolations(built, ownerPlan.prot);
+    ownerPlan.tail.violations = bad.length;
+    if (bad.length) {
+      record.owner_tail_violations = bad.slice(0, 10);
+      return { fallback: 'owner_tail_changed', skip: e.trigger !== 'auto', skipText: `${OWNER_TAIL_SKIP} a protected text came out changed, nothing replaced`, tokensBefore: tokens?.tokens };
     }
   }
   const after = built.reduce((s, m) => s + messageChars(m), stats.queuedKeptChars);
@@ -4762,16 +7965,24 @@ async function decide($, e, cfg, record, started) {
     dropped_assistant: stats.droppedAssistant,
     joined_rows: stats.joinedRows,
     queued_carried: stats.queuedCarried,
+    ...(cfg.hostAttachments ? { rebuilt_user: stats.rebuiltUser } : {}),
     score_hist: hist,
     unanswered: asked.length - answered,
   });
   // What the installed text stages took off, with or without the cascade: a stage that moved nothing (shadow, writes that failed, or a fallback) counts for nothing.
-  const installedTokens = trimTokens + agentTokens - envelopeTokens + (repliesInstalled ? movedTokens(record.replies) : 0) + (pastesInstalled ? movedTokens(pasted.stats) : 0);
+  const installedTokens = trimTokens + agentTokens + attachTokens - envelopeTokens + (repliesInstalled ? movedTokens(record.replies) : 0)
+    + (pastesInstalled ? movedTokens(pasted.stats) : 0) + blockSaved + seriesSaved;
   if (cfg.tokenAccounting) Object.assign(record, await tokenAccounting($, e, cfg, messages, api, candidates, installedTokens, deadline, known, shape, thinking));
   if (agentMoved.size) record.agent_messages.installed = true;
   if (pastesInstalled) pasted.stats.installed = true;
   if (repliesInstalled) record.replies.installed = true;
-  return { messages: built, before, after, predicted: record.tokens_after_pred, tokensBefore: tokens?.tokens, tokensAfter: record.tokens_after_pred };
+  if (blockEdits.size) record.blocks.installed = true;
+  if (seriesEdits.size) record.series.installed = true;
+  // A call held for a copy stays held in later compactions, which may no longer see the result it copied.
+  const heldCalls = new Map(marks?.held);
+  for (const id of copyHeld) if (!heldCalls.has(id)) heldCalls.set(id, COPY_HOLD);
+  const followed = marks && { secret: marks.secret, held: heldCalls };
+  return { messages: built, before, after, predicted: record.tokens_after_pred, tokensBefore: tokens?.tokens, tokensAfter: record.tokens_after_pred, followed };
 }
 
 async function compact($, e, next) {
@@ -4808,11 +8019,35 @@ async function compact($, e, next) {
       ...(cfg.shared?.unavailable ? { shared_unavailable: true } : {}),
     };
     let decision;
+    const initial = { ...record }; // the record a repeated decision starts from
+    const abandoned = []; // the usage of the requests of the decisions that were repeated
+    let reported = false;
+    const pending = newJevUsagePending(); // the requests whose entries are not in the record yet
     try {
-      decision = await decide($, e, cfg, record, started);
+      decision = await decide($, e, cfg, record, started, pending);
+      // Owner tail: the floor or the plan with the protected text (nothing of it can be lowered) is over the bound of the host. The compaction is decided again with the
+      // next boundary, down to the overflow (no protection, or with `keep` the text kept and the gates off), instead of going to the host's summary, which takes the text too.
+      for (let again = 0; again < 3 && (decision.fallback === 'floor_above_threshold' || decision.fallback === 'text_above_threshold') && record.owner_tail_applied === true && !record.owner_tail.overflow; again++) {
+        const demote = record.owner_tail_tier + 1;
+        if (record.jev_usage) {
+          abandoned.push(...record.jev_usage.map((entry) => ({ ...entry, abandoned: true })));
+          reported ||= record.cost_basis === 'reported';
+        }
+        for (const key of Object.keys(record)) delete record[key];
+        Object.assign(record, initial);
+        decision = await decide($, e, { ...cfg, ownerTailDemote: demote }, record, started, pending);
+      }
     } catch (error) {
       decision = { fallback: 'exception' };
       record.error = clip(oneLine(maskSecrets(String(error?.message ?? error))), 200);
+      // Every request that went out keeps its entry: the ones whose answers are not in the record yet wait for them (each ends by its own timeout,
+      // never beyond the decision deadline) and their entries go in here, before the entries of the given up decisions follow marked `abandoned`.
+      await drainJevUsage(record, pending, true, cfg.jevUsage);
+    }
+    // Every request sent keeps its entry: those of the repeated decisions follow, marked `abandoned`.
+    if (abandoned.length) {
+      record.jev_usage = [...(record.jev_usage ?? []), ...abandoned];
+      if (cfg.jevUsage) record.cost_basis = reported ? 'reported' : (record.cost_basis ?? 'unknown');
     }
     record.duration_ms = Date.now() - started;
     if (decision.fallback) Object.assign(record, { result: 'fallback', reason: decision.fallback });
@@ -4825,9 +8060,20 @@ async function compact($, e, next) {
       // armed here on purpose and skipBase records the tokens of this request, so the next one waits for OWN_MIN_GAIN of the window of growth from them
       // instead of paying for Jev's scores again after MIN_TURNS_BETWEEN turns.
       if (e.agentId === undefined) { session.growthArmed = true; session.growthBase = undefined; session.skipBase = decision.tokensBefore; }
-      return { skip: `${OWN_SKIP_PREFIX} cut under ${Math.round(HOST_MIN_CUT * 100)} % of the tokens, nothing replaced` };
+      return { skip: decision.skipText ?? `${OWN_SKIP_PREFIX} cut under ${Math.round(HOST_MIN_CUT * 100)} % of the tokens, nothing replaced` };
     }
-    if (decision.fallback || cfg.mode !== 'active') return armGrowthGate(await next(e));
+    if (decision.fallback || cfg.mode !== 'active') {
+      // The summary of the host replaces the transcript the private paths are read through: the calls held for a copy are read before it runs.
+      const copies = cfg.privatePaths.length ? await copiesBeforeSummary($, e, cfg).catch(() => undefined) : undefined;
+      const out = armGrowthGate(await next(e));
+      if (copies && !out?.skip) {
+        // The summary invalidates the directory the held calls were read from; the copy holds stay, for the calls it keeps open.
+        if (copies.size) session.dirCalls.set(e.agentId, { secret: new Map(), held: new Map([...copies].map((id) => [id, COPY_HOLD])) });
+        else session.dirCalls.delete(e.agentId);
+      }
+      return out;
+    }
+    if (decision.followed) session.dirCalls.set(e.agentId, decision.followed);
     if (cfg.toast) { try { $.ui.toast(`Jev compaction: ${decision.before} -> ${decision.after} chars`); } catch { /* optional */ } }
     // Host handoff (OMC_JEV_COMPACT_HOST_HANDOFF=1, opt-in with caution): the host also gets the tokens before and after this compaction. The
     // host's contract for these keys is not documented in this repository, so the switch is off by default. Off, it gets the messages only.
@@ -4845,6 +8091,8 @@ async function ownThreshold($, e, next) {
   try {
     if (e.agentId !== undefined || session.compacting > 0 || session.hostCannot) return result;
     session.turnCount++;
+    // The verdicts of the blocks of text that lived a turn, in the background and never awaited (the pass never rejects); the configuration is the one an earlier turn read.
+    if (session.cachedConfig && session.cachedConfig.blocks !== 'off') void backgroundBlockVerdicts($, session.cachedConfig);
     // While the growth gate is armed every turn reads the usage, not only every MIN_TURNS_BETWEEN turns.
     if (!session.growthArmed && session.turnCount - session.lastAttempt < MIN_TURNS_BETWEEN) return result;
     if (!session.cachedConfig || Date.now() - session.cachedAt > CONFIG_TTL_MS) { session.cachedConfig = await readConfig($); session.cachedAt = Date.now(); }
@@ -4892,7 +8140,7 @@ async function ownThreshold($, e, next) {
     session.lastAttempt = session.turnCount;
     const messages = await $.session.messages();
     let before = messages.reduce((s, m) => s + messageChars(m), 0);
-    const candidates = findCandidates(messages, cfg.privatePaths, cfg.notifications);
+    const candidates = findCandidates(messages, cfg.privatePaths, cfg.notifications, { blockTraces: cfg.blockTraces, tailFrom: cfg.tailByLoop ? openLoopStart(messages, groupsOf(messages, undefined)) : undefined });
     // The blocks and messages that the cuts take off the list count with the costs of the candidates, as in decide (shapeOf), from the API form once it is read.
     const shapeIn = (apiForm, rows) => {
       const group = groupsOf(messages, apiForm);
@@ -4904,7 +8152,8 @@ async function ownThreshold($, e, next) {
     let api;
     // What the agent stage takes off counts as a cut too, as in decide (the cascade only: the stage's plan is part of the cascade's prediction).
     let stageTokens = 0;
-    const stageCounts = cfg.targetPercent !== undefined && cfg.agentTrim;
+    const blocksCount = cfg.blocks === 'active' && cfg.verdicts !== 'off' && Boolean(cfg.pasteDir); // the verdicts on blocks of text take text off too (the point is active here); without the state directory (blocksMode) nothing can be written
+    const stageCounts = cfg.targetPercent !== undefined && (cfg.agentTrim || blocksCount);
     // With the token cascade a session that fails the characters is measured in tokens (cutInTokens): an image has no characters and costs thousands of tokens.
     const tooSmall = () => (!before || removable / before < MIN_REDUCTION || removable / CHARS_PER_TOKEN < OWN_MIN_GAIN * window)
       && (cfg.targetPercent === undefined || !worthInTokens(cutInTokens(candidates, messages, api, envelopes, cfg.rates, stageTokens, shape), OWN_MIN_GAIN * window));
@@ -4921,9 +8170,15 @@ async function ownThreshold($, e, next) {
     if (!('value' in apiRead)) return result;
     api = apiFormOf(apiRead.value);
     const delivered = queuedOf(messages, api);
+    // Host attachments, as decide counts them: the envelopes of the rows of text it rebuilds, and in the floor below the attachments that go with them.
+    let hostAtt = null;
+    if (cfg.hostAttachments) {
+      const keepFrom = openLoopStart(messages, groupsOf(messages, api));
+      if (api && keptCallsIn(messages, keepFrom, api)) hostAtt = carrierRows(messages, api, keepFrom, newestOwnerRow(messages, cfg));
+    }
     if (delivered) {
       for (const blocks of delivered.rows.values()) before += rawChars(blocks);
-      envelopes = envelopeChars(messages, delivered.rows, candidates);
+      envelopes = envelopeChars(messages, delivered.rows, candidates, rowsWithoutHandle(hostAtt));
       removable = removableChars(candidates) - envelopes;
     }
     if (cfg.targetPercent !== undefined) shape = shapeIn(api, delivered ? delivered.rows : new Map());
@@ -4931,8 +8186,8 @@ async function ownThreshold($, e, next) {
     // Not even the floor (every removable result gone) cuts HOST_MIN_CUT of the tokens: the request would only end in a skip after Jev's scores. The floor counts
     // results only, so with a stage on that takes text off as well (agent trim, long replies, pasted text) it is no proof: decide holds the request to the same
     // bound with the text of those stages in its plan, and answers it with a skip. Held after the API read, with the deliveries in the shape.
-    const textStages = cfg.agentTrim || cfg.replies === 'active' || cfg.pastes === 'active';
-    if (cfg.ownSkip && cfg.targetPercent !== undefined && !textStages && tokens - floorPrediction(candidates, tokens, cfg.rates, shape) < Math.max(OWN_MIN_GAIN * window, HOST_MIN_CUT * tokens)) return result;
+    const textStages = cfg.agentTrim || cfg.replies === 'active' || cfg.pastes === 'active' || blocksCount;
+    if (cfg.ownSkip && cfg.targetPercent !== undefined && !textStages && tokens - floorPrediction(candidates, tokens - attachmentTokens(hostAtt, cfg.rates), cfg.rates, shape) < Math.max(OWN_MIN_GAIN * window, HOST_MIN_CUT * tokens)) return result;
     // Only a session that the results alone do not carry needs the stage's scans: the compaction it asks for makes them otherwise.
     if (stageCounts && api && tooSmall()) {
       // The rows that keep their handles, as decide finds them; without the API form that holds their calls there is no stage.
@@ -4941,20 +8196,29 @@ async function ownThreshold($, e, next) {
         try {
           let sessionId;
           try { sessionId = await $.session.id(); } catch { sessionId = undefined; }
-          const stage = agentStageOf($, cfg, undefined, messages, api, delivered ? delivered.rows : new Map(), keepFrom, sessionId, Date.now() + TOTAL_MS);
+          // Owner tail: the protected rows give nothing back.
+          const planCfg = ownerProtectedCfg(cfg, messages, cfg.ownerTail && cfg.targetPercent !== undefined ? await ownerTailReads($, cfg, Date.now() + TOTAL_MS) : undefined);
+          const stage = agentStageOf($, planCfg, undefined, messages, api, delivered ? delivered.rows : new Map(), keepFrom, sessionId, Date.now() + TOTAL_MS);
           // The checks go to the compaction that follows (takeAgentChecks); one that does not follow leaves them to the next preflight, which replaces them.
           if (stage.opts && sessionId) session.agentChecked = { id: sessionId, paths: JSON.stringify(cfg.privatePaths), checked: stage.opts.checked };
-          stageTokens = await agentStageTokens(cfg, stage);
+          stageTokens = await agentStageTokens(cfg, cfg.jevStages && blocksCount ? { ...stage, opts: undefined } : stage);
+          // What the blocks may give back (every one at level 0), as the floor of decide counts it.
+          if (blocksCount && sessionId) {
+            stageTokens += planBlocks(planCfg, messages, stage.trimmed, api, delivered ? delivered.rows : new Map(), keepFrom, sessionId).potential;
+            stageTokens += planSeries(planCfg, messages, stage.trimmed, api, delivered ? delivered.rows : new Map(), keepFrom, sessionId, false, Date.now() + TOTAL_MS).potential();
+          }
         } catch { stageTokens = 0; }
       }
     }
     if (tooSmall()) return result;
     let reason;
     let detailText = '';
+    // The verdicts of the blocks, so the compaction that follows finds them (a record `verdicts_fill` says what came of it).
+    if (cfg.blocks !== 'off') await fillBeforeCompaction($, cfg, messages);
     try {
       session.ownCompactInFlight = true;
       const done = await $.session.compact();
-      if (done && typeof done.skip === 'string') { reason = cfg.ownSkip && done.skip.startsWith(OWN_SKIP_PREFIX) ? 'cut_below_host_min' : 'host_skipped'; detailText = done.skip; }
+      if (done && typeof done.skip === 'string') { reason = cfg.ownSkip && done.skip.startsWith(OWN_SKIP_PREFIX) ? 'cut_below_host_min' : done.skip.startsWith(OWNER_TAIL_SKIP) ? 'owner_tail_changed' : 'host_skipped'; detailText = done.skip; }
     } catch (error) {
       detailText = String(error?.message ?? error);
       reason = /headless|sdk|-p\b/i.test(detailText) ? 'host_cannot_compact' : /turn|in flight|running/i.test(detailText) ? 'host_turn_running' : 'host_error';
@@ -4968,7 +8232,7 @@ async function ownThreshold($, e, next) {
       try { sessionId = await $.session.id(); } catch { sessionId = undefined; }
       await writeRecord($, cfg, {
         ts: isoNow(), point: POINT, event: 'own_threshold', session_id: sessionId ?? null, agent_id: null, result: 'rejected',
-        reason, tokens, window, at_percent: cfg.atPercent, detail: clip(oneLine(maskSecrets(detailText)), 200),
+        reason, tokens, window, at_percent: cfg.atPercent, detail: clip(oneLine(maskSecrets(omitSecretLines(detailText, cfg.privatePaths))), 200),
       });
     }
   } catch { /* the threshold never breaks a turn */ }
@@ -4982,4 +8246,5 @@ export function register(on) {
   on('turn.complete', ownThreshold);
   // A host without the event only loses the measurement.
   try { on('turn.step', firstRequest); } catch { /* no turn.step */ }
+  try { on('session.start', sessionStart); } catch { /* no session.start */ }
 }

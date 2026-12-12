@@ -10,10 +10,11 @@
 
 import { createHash, randomBytes } from 'node:crypto';
 import { homedir } from 'node:os';
-import { appendFileSync, closeSync, existsSync, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, rmSync, statSync, unlinkSync, writeSync } from 'node:fs';
+import { closeSync, existsSync, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, rmSync, statSync, unlinkSync, writeSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { atomicWriteFileSync } from './atomic-write.mjs';
 import { rotateJevLog } from '../jev-resolve.mjs';
+import { appendRegularFile, openRegularFile, readRegularFile } from './regular-file.mjs';
 import { resolveOmcStateRoot } from './state-root.mjs';
 
 export const LIST_TOOL_RE = /^mcp__(?:plugin_oh-my-claudecode_)?t__task_list$/; // also the bare server name without the plugin prefix
@@ -82,7 +83,7 @@ function readRecord(path) {
     if (!path || !existsSync(path)) return { record: null, broken: false };
     const link = lstatSync(path);
     if (link.isSymbolicLink() || !link.isFile() || link.size > RECORD_MAX_BYTES) return { record: null, broken: true };
-    const record = JSON.parse(readFileSync(path, 'utf8'));
+    const record = JSON.parse(readRegularFile(path));
     return record && typeof record === 'object' && !Array.isArray(record) ? { record, broken: false } : { record: null, broken: true };
   } catch {
     return { record: null, broken: true };
@@ -96,7 +97,7 @@ function appendLog(name, row, env = process.env) {
     mkdirSync(dir, { recursive: true });
     const path = join(dir, name);
     rotateJevLog(path, LOG_MAX_BYTES);
-    appendFileSync(path, JSON.stringify(row) + '\n', 'utf8');
+    appendRegularFile(path, JSON.stringify(row) + '\n');
   } catch { /* logging never breaks the hook */ }
 }
 
@@ -105,7 +106,7 @@ function storeEvent(event, path, env, extra = {}) {
   appendLog('task-list.jsonl', { ts: new Date().toISOString(), event, file: basename(String(path)), ...extra }, env);
 }
 
-const readToken = (lockPath) => { try { return readFileSync(lockPath, 'utf8'); } catch { return null; } };
+const readToken = (lockPath) => { try { return readRegularFile(lockPath); } catch { return null; } };
 
 // A file by what survives a replacement: device, inode, modification time (ns) and size. A recycled inode alone proves nothing.
 const statExact = (path) => { try { return lstatSync(path, { bigint: true }); } catch { return null; } };
@@ -133,11 +134,14 @@ function breakStaleLock(lockPath, staleMs = LOCK_STALE_MS) {
   let token;
   let fd;
   try {
-    fd = openSync(lockPath, 'r');
+    fd = openRegularFile(lockPath);
     seen = fstatSync(fd, { bigint: true });
     if (!seen.isFile() || Date.now() - Number(seen.mtimeMs) <= staleMs) return;
     token = readFileSync(fd, 'utf8');
-  } catch {
+  } catch (error) {
+    // A non-regular entry, also one whose open the system refused, and a link that leads nowhere (ENOENT while an entry is at the path):
+    // it is no lock (see breakNonRegularLock). Nothing at the path is nothing to break, and breakNonRegularLock does nothing then.
+    if (error?.code === 'ENOTREG' || error?.code === 'ENOENT') breakNonRegularLock(lockPath);
     return; // gone or unreadable: nothing to break
   } finally {
     if (fd !== undefined) { try { closeSync(fd); } catch { /* closed */ } }
@@ -147,6 +151,19 @@ function breakStaleLock(lockPath, staleMs = LOCK_STALE_MS) {
   removeLockIf(lockPath, (moved) => {
     const now = statExact(moved);
     return Boolean(now) && sameFile(now, seen) && readToken(moved) === token;
+  });
+}
+
+// An entry at the lock path that is not a regular file (a pipe, a device, a directory, a link to one of them, also one whose open
+// the system refused, or a link that leads nowhere) is no lock: Jev creates its lock with an exclusive create, which never takes such an entry over. It is moved
+// aside and removed the way a released lock is, and only when the entry moved is the one judged. The judgement is an lstat, so a link
+// is compared as a link. An entry that is a regular file now (a new lock took the path after the judgement) is left alone.
+function breakNonRegularLock(lockPath) {
+  const judged = statExact(lockPath);
+  if (!judged || judged.isFile()) return;
+  removeLockIf(lockPath, (moved) => {
+    const now = statExact(moved);
+    return Boolean(now) && !now.isFile() && sameFile(now, judged);
   });
 }
 
@@ -252,6 +269,10 @@ const LIST_SECRET_RULES = [
   [/\b(github_pat_)[A-Za-z0-9_]{8,}/g, '$1***'],
   [/\b(xox[a-z]-)[A-Za-z0-9-]{8,}/g, '$1***'], // also xoxe- and the other letters
   [/\b(AKIA)[0-9A-Z]{12,}/g, '$1***'],
+  // Temporary AWS keys. The whole key shape only: "ASIA" also starts ordinary words in capitals.
+  [/\b(ASIA)[0-9A-Z]{16}\b/g, '$1***'],
+  // `gsk_` also starts the functions of GTK's GSK library and `xai-` ordinary package names: a key has 20 letters and digits.
+  [/\b(gsk_|xai-)[A-Za-z0-9]{20}[A-Za-z0-9_-]*/g, '$1***'],
   [/\b(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi, '$1***'],
 ];
 // "name = value" pairs. The head is matched only where a name starts (the character before is not a name character), so the work

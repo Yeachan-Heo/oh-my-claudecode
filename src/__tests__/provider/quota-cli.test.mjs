@@ -3,7 +3,7 @@
 // and the gate on HTTP 200 with success false. Loopback servers run in this process; the CLI runs as a child.
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync, chmodSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
@@ -21,6 +21,7 @@ const QUOTA_PATH = '/api/monitor/usage/quota/limit';
 const limit5h = (percentage) => ({ type: 'TOKENS_LIMIT', unit: 3, number: 5, percentage, nextResetTime: Date.now() + 3600_000 });
 const limitWeek = (percentage) => ({ type: 'TOKENS_LIMIT', unit: 6, number: 1, percentage, nextResetTime: Date.now() + 3 * 86400_000 });
 const answer = (res, status, body) => { res.statusCode = status; res.setHeader('content-type', 'application/json'); res.end(JSON.stringify(body)); };
+const answerRaw = (res, status, contentType, body) => { res.statusCode = status; res.setHeader('content-type', contentType); res.end(body); };
 
 // Loopback endpoint in this process. hits records the path and the Authorization header of every request.
 function serve(handler) {
@@ -152,6 +153,41 @@ describe.skipIf(process.platform === 'win32')('provider quota reads', () => {
     }
   }, 60_000);
 
+  it('(16e) HTTP 200 with JSON null, a number or a string is a read error: no throw, fail-open start allowed, nothing cached, no breaker written', async () => {
+    for (const body of [null, 42, 'ok']) {
+      const srv = await serve((req, res) => answer(res, 200, body));
+      try {
+        const p = profileIn(`q16e-${String(body)}`);
+        const env = { ...p.env, OMC_PROVIDER_QUOTA_URL: srv.origin };
+        const profile = loadProfile(env).profile;
+        const read = await readQuota(profile, env, PLACEHOLDER_KEY, { fresh: true });
+        expect(read, String(body)).toEqual({ error: 'quota endpoint answer (HTTP 200) is not a valid object', status: 200 });
+        expect(existsSync(join(p.dir, 'state', 'quota-cache.json')), String(body)).toBe(false);
+        expect((await gate(profile, env, PLACEHOLDER_KEY)).refuse, String(body)).toBe(false);
+        expect(readBreaker(profile, env)).toBeNull();
+      } finally {
+        await srv.close();
+      }
+    }
+  }, 60_000);
+
+  it('(16f) HTTP 401 or 403 with a JSON body that is not an object (a string, a number, null) is still an authentication refusal: the gate refuses the start', async () => {
+    for (const [status, body] of [[401, 'unauthorized'], [403, 42], [401, null]]) {
+      const srv = await serve((req, res) => answer(res, status, body));
+      try {
+        const p = profileIn(`q16f-${status}-${String(body)}`);
+        const env = { ...p.env, OMC_PROVIDER_QUOTA_URL: srv.origin };
+        const profile = loadProfile(env).profile;
+        const read = await readQuota(profile, env, PLACEHOLDER_KEY, { fresh: true });
+        expect(read.error, `${status} ${String(body)}`).toMatch(/quota endpoint refused/);
+        expect(read.auth, `${status} ${String(body)}`).toBe(true);
+        expect((await gate(profile, env, PLACEHOLDER_KEY)).refuse, `${status} ${String(body)}`).toBe(true);
+      } finally {
+        await srv.close();
+      }
+    }
+  }, 60_000);
+
   it('(opt-in) profile without a quota adapter (the default): the gate refuses nothing, reads nothing and writes no breaker or cache file', async () => {
     const srv = await serve((req, res) => answer(res, 200, { success: true, data: { level: 'lite', limits: [limit5h(100), limitWeek(100)] } }));
     try {
@@ -163,6 +199,81 @@ describe.skipIf(process.platform === 'win32')('provider quota reads', () => {
       expect(srv.hits.length).toBe(0);
       expect(existsSync(join(p.dir, 'state', 'breaker.json'))).toBe(false);
       expect(existsSync(join(p.dir, 'state', 'quota-cache.json'))).toBe(false);
+    } finally {
+      await srv.close();
+    }
+  }, 60_000);
+
+  it('(16g) HTTP 401 or 403 with an empty or non-JSON body (e.g. HTML) is an authentication refusal: auth:true', async () => {
+    for (const [status, body, contentType] of [
+      [401, '', 'application/json'],
+      [403, '', 'application/json'],
+      [401, '<html>Unauthorized</html>', 'text/html'],
+      [403, '<html>Forbidden</html>', 'text/html'],
+    ]) {
+      const srv = await serve((req, res) => answerRaw(res, status, contentType, body));
+      try {
+        const p = profileIn(`q16g-${status}-${contentType.split('/')[1]}`);
+        const env = { ...p.env, OMC_PROVIDER_QUOTA_URL: srv.origin };
+        const profile = loadProfile(env).profile;
+        const read = await readQuota(profile, env, PLACEHOLDER_KEY, { fresh: true });
+        expect(read.auth, `${status} ${contentType} with empty/HTML body`).toBe(true);
+        expect(read.error, `${status} ${contentType} with empty/HTML body`).toMatch(/quota endpoint refused/);
+        expect((await gate(profile, env, PLACEHOLDER_KEY)).refuse, `${status} ${contentType} with empty/HTML body`).toBe(true);
+      } finally {
+        await srv.close();
+      }
+    }
+  }, 60_000);
+
+  it('(16h) HTTP 2xx with non-JSON body is a read error (not an auth error)', async () => {
+    const srv = await serve((req, res) => answerRaw(res, 200, 'text/html', '<html>OK</html>'));
+    try {
+      const p = profileIn('q16h');
+      const env = { ...p.env, OMC_PROVIDER_QUOTA_URL: srv.origin };
+      const profile = loadProfile(env).profile;
+      const read = await readQuota(profile, env, PLACEHOLDER_KEY, { fresh: true });
+      expect(read.auth).toBeUndefined();
+      expect(read.error).toMatch(/is not JSON/);
+    } finally {
+      await srv.close();
+    }
+  }, 60_000);
+
+  // chmod 0500 does not stop root, and Windows has no POSIX modes: there the write would succeed.
+  it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)('(16i) unwritable cache directory with a successful endpoint read: gate passes and returns the data, cache write failure is silent', async () => {
+    const srv = await serve((req, res) => answer(res, 200, {
+      success: true,
+      data: { level: 'lite', limits: [limit5h(50), limitWeek(60)] },
+    }));
+    try {
+      const p = profileIn('q16i');
+      const env = { ...p.env, OMC_PROVIDER_QUOTA_URL: srv.origin };
+      const profile = loadProfile(env).profile;
+
+      // Make the state directory unwritable
+      const stateDir = join(p.dir, 'state');
+      mkdirSync(stateDir, { recursive: true });
+      chmodSync(stateDir, 0o500);
+
+      try {
+        // The read should succeed despite cache write failure
+        const read = await readQuota(profile, env, PLACEHOLDER_KEY, { fresh: true });
+        expect(read.data).toBeDefined();
+        expect(read.data.data).toBeDefined();
+        expect(read.data.data.level).toBe('lite');
+        expect(read.error).toBeUndefined();
+
+        // The gate should not refuse
+        const gateResult = await gate(profile, env, PLACEHOLDER_KEY);
+        expect(gateResult.refuse).toBe(false);
+
+        // Cache file should not exist (write failed)
+        expect(existsSync(join(stateDir, 'quota-cache.json'))).toBe(false);
+      } finally {
+        // Restore permissions for cleanup
+        chmodSync(stateDir, 0o700);
+      }
     } finally {
       await srv.close();
     }

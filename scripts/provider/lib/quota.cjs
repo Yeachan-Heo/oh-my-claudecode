@@ -95,7 +95,16 @@ async function readQuota(profile, env = process.env, key, { fresh = false } = {}
   }
   let data;
   try { data = await response.json(); } catch {
+    // 401/403 is an authentication refusal even if the body is not JSON (empty or non-JSON such as HTML)
+    if (response.status === 401 || response.status === 403) {
+      return { error: `quota endpoint refused (HTTP ${response.status})`, status: response.status, auth: true };
+    }
     return { error: `quota endpoint answer (HTTP ${response.status}) is not JSON`, status: response.status };
+  }
+  // A refusal is told by the status first, whatever the shape of the body (a 401 with a JSON string is still a refused key).
+  const isObject = data !== null && typeof data === 'object';
+  if (response.ok && !isObject) {
+    return { error: `quota endpoint answer (HTTP ${response.status}) is not a valid object`, status: response.status };
   }
   if (!response.ok || data.success === false) {
     const msg = mask(String(data?.msg ?? data?.message ?? '')).slice(0, 80);
@@ -105,7 +114,11 @@ async function readQuota(profile, env = process.env, key, { fresh = false } = {}
       auth: response.status === 401 || response.status === 403,
     };
   }
-  writeJsonAtomic(cachePath, { ts: Date.now(), response: data });
+  try {
+    writeJsonAtomic(cachePath, { ts: Date.now(), response: data });
+  } catch {
+    // Cache write failure must not turn a successful read into a failure.
+  }
   return { data };
 }
 

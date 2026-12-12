@@ -154,6 +154,7 @@ function writeSpawnSyncCapturePrelude(dir: string): string {
       "      shell: options.shell ?? false,",
       "      encoding: options.encoding ?? null,",
       "      stdio: options.stdio ?? null,",
+      "      windowsHide: options.windowsHide ?? false,",
       "      input: options.input ?? null,",
       '      env: {',
       "        CLAUDECODE: options.env?.CLAUDECODE ?? null,",
@@ -223,6 +224,7 @@ function writeSpawnSyncCapturePreludeNative(dir: string): string {
       "      shell: options.shell ?? false,",
       "      encoding: options.encoding ?? null,",
       "      stdio: options.stdio ?? null,",
+      "      windowsHide: options.windowsHide ?? false,",
       "      input: options.input ?? null,",
       "      timeout: options.timeout ?? null,",
       "      killSignal: options.killSignal ?? null,",
@@ -870,12 +872,12 @@ describe('run-provider-advisor script contract', () => {
       expect(calls[0]).toMatchObject({
         command: 'codex',
         args: ['--version'],
-        options: { shell: true, encoding: 'utf8', stdio: 'ignore', input: null },
+        options: { shell: true, encoding: 'utf8', stdio: 'ignore', input: null, windowsHide: true },
       });
       expect(calls[1]).toMatchObject({
         command: 'codex',
         args: ['exec', '--dangerously-bypass-approvals-and-sandbox', '-'],
-        options: { shell: true, encoding: 'utf8', stdio: null, input: 'windows cmd support 你好' },
+        options: { shell: true, encoding: 'utf8', stdio: null, input: 'windows cmd support 你好', windowsHide: true },
       });
     } finally {
       rmSync(wd, { recursive: true, force: true });
@@ -1213,12 +1215,89 @@ describe('run-provider-advisor script contract', () => {
         { SPAWN_CAPTURE_PATH: capturePath, OMC_ANTIGRAVITY_TIMEOUT_MS: '-5' },
       );
       expect(result.status).toBe(0);
-      expect(`${result.stderr ?? ''}`).toContain('Ignoring invalid OMC_ANTIGRAVITY_TIMEOUT_MS');
+      expect(`${result.stderr ?? ''}`).toContain('[ask-antigravity] Ignoring invalid OMC_ANTIGRAVITY_TIMEOUT_MS');
 
       const calls = JSON.parse(readFileSync(capturePath, 'utf8')) as Array<{
         command: string; args: string[]; options: { timeout: number | null };
       }>;
       const providerRun = calls.find((c) => c.command === 'agy' && !c.args.includes('--version'));
+      expect(providerRun!.options.timeout).toBe(300000);
+    } finally {
+      rmSync(wd, { recursive: true, force: true });
+    }
+  });
+
+  it('treats a muse timeout/hang (SIGKILL/ETIMEDOUT) as a failure (#5176)', () => {
+    const wd = mkdtempSync(join(tmpdir(), 'omc-ask-muse-timeout-'));
+    try {
+      const capturePath = join(wd, 'spawn-sync-calls.json');
+      const preludePath = writeSpawnSyncCapturePreludeNative(wd);
+      const result = runAdvisorScriptWithPrelude(
+        preludePath,
+        ['muse', '--prompt', 'reply please'],
+        wd,
+        { SPAWN_CAPTURE_PATH: capturePath, SPAWN_CAPTURE_MODE: 'timeout' },
+      );
+
+      // A killed/timed-out muse run must fail, not hang or record success.
+      expect(result.status).toBe(1);
+      const stderr = `${result.stderr ?? ''}`;
+      expect(stderr).toContain('timed out');
+      expect(stderr).toContain('[ask-muse]');
+      // The failure is still recorded as an artifact so callers can recover.
+      const artifactPath = `${result.stdout ?? ''}`.trim();
+      expect(artifactPath).toContain(join('.omc', 'artifacts', 'ask', 'muse-'));
+      expect(existsSync(artifactPath)).toBe(true);
+    } finally {
+      rmSync(wd, { recursive: true, force: true });
+    }
+  });
+
+  it('spawns muse with a hard-kill timeout bound (SIGKILL) so a hung muse cannot block forever (#5176)', () => {
+    const wd = mkdtempSync(join(tmpdir(), 'omc-ask-muse-killcfg-'));
+    try {
+      const capturePath = join(wd, 'spawn-sync-calls.json');
+      const preludePath = writeSpawnSyncCapturePreludeNative(wd);
+      const result = runAdvisorScriptWithPrelude(
+        preludePath,
+        ['muse', '--prompt', 'reply please'],
+        wd,
+        { SPAWN_CAPTURE_PATH: capturePath },
+      );
+      expect(result.status).toBe(0);
+
+      const calls = JSON.parse(readFileSync(capturePath, 'utf8')) as Array<{
+        command: string; args: string[]; options: { timeout: number | null; killSignal: string | null };
+      }>;
+      const providerRun = calls.find((c) => c.command === 'muse' && !c.args.includes('--version'));
+      expect(providerRun).toBeDefined();
+      // The kill must be SIGKILL (terminal): a catchable SIGTERM would let a
+      // signal-trapping muse hang past the timeout and block spawnSync.
+      expect(providerRun!.options.killSignal).toBe('SIGKILL');
+      expect(providerRun!.options.timeout).toBe(300000);
+    } finally {
+      rmSync(wd, { recursive: true, force: true });
+    }
+  });
+
+  it('ignores an invalid OMC_MUSE_TIMEOUT_MS override and falls back to the default bound', () => {
+    const wd = mkdtempSync(join(tmpdir(), 'omc-ask-muse-badtimeout-'));
+    try {
+      const capturePath = join(wd, 'spawn-sync-calls.json');
+      const preludePath = writeSpawnSyncCapturePreludeNative(wd);
+      const result = runAdvisorScriptWithPrelude(
+        preludePath,
+        ['muse', '--prompt', 'reply please'],
+        wd,
+        { SPAWN_CAPTURE_PATH: capturePath, OMC_MUSE_TIMEOUT_MS: '-5' },
+      );
+      expect(result.status).toBe(0);
+      expect(`${result.stderr ?? ''}`).toContain('[ask-muse] Ignoring invalid OMC_MUSE_TIMEOUT_MS');
+
+      const calls = JSON.parse(readFileSync(capturePath, 'utf8')) as Array<{
+        command: string; args: string[]; options: { timeout: number | null };
+      }>;
+      const providerRun = calls.find((c) => c.command === 'muse' && !c.args.includes('--version'));
       expect(providerRun!.options.timeout).toBe(300000);
     } finally {
       rmSync(wd, { recursive: true, force: true });

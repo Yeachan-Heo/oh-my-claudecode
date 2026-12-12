@@ -2,7 +2,6 @@ import { describe, expect, it } from 'vitest';
 import { mkdtempSync, rmSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { getTeamSummary } from '../monitor.js';
 import { executeTeamApiOperation } from '../api-interop.js';
 
 function isolateFixtureRoot(root: string): () => void {
@@ -64,21 +63,6 @@ describe('team summary worktree metadata', () => {
         resize_hook_name: null,
         resize_hook_target: null,
       }, null, 2), 'utf-8');
-
-      const summary = await getTeamSummary(teamName, cwd);
-
-      expect(summary?.workspace_mode).toBe('worktree');
-      expect(summary?.worktree_mode).toBe('named');
-      expect(summary?.team_state_root).toBe(teamStateRoot);
-      expect(summary?.workers[0]).toMatchObject({
-        working_dir: worktreePath,
-        worktree_repo_root: cwd,
-        worktree_path: worktreePath,
-        worktree_branch: 'omc-team/summary-team/worker-1',
-        worktree_detached: false,
-        worktree_created: true,
-        team_state_root: teamStateRoot,
-      });
 
       const apiResult = await executeTeamApiOperation('get-summary', { team_name: teamName }, cwd);
       expect(apiResult.ok).toBe(true);

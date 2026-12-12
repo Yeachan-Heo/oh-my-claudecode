@@ -31,10 +31,11 @@
  *   denialMarker(key, n)  -> "[denial <16-hex hash> #<n>]", #0 when n is unknown
  */
 import { createHash } from 'node:crypto';
-import { appendFileSync, closeSync, mkdirSync, openSync, readFileSync, readSync, statSync } from 'node:fs';
+import { closeSync, mkdirSync, readSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { rotateJevLog } from '../jev-resolve.mjs';
 import { atomicWriteFileSync, withStateFileLockAtPathSync } from './atomic-write.mjs';
+import { appendRegularFile, openRegularFile, readRegularFile } from './regular-file.mjs';
 
 const DEFAULT_K = 3;
 const DEFAULT_WINDOW_S = 120;
@@ -97,7 +98,7 @@ export function lastAssistantMessageId(transcriptPath) {
     const st = statSync(transcriptPath);
     if (!st.isFile() || st.size === 0) return null;
     const length = Math.min(st.size, TRANSCRIPT_TAIL_BYTES);
-    const fd = openSync(transcriptPath, 'r');
+    const fd = openRegularFile(transcriptPath);
     let text = '';
     try {
       const buffer = Buffer.alloc(length);
@@ -155,7 +156,7 @@ export function writeDenialRow(row, logDir) {
       }
       full = cut;
     }
-    appendFileSync(path, line + '\n', 'utf8');
+    appendRegularFile(path, line + '\n');
     return full.id;
   } catch {
     return null;
@@ -171,7 +172,7 @@ export function denialStateFileName(agentId) {
 /** Read the state: 'ok' (usable), 'missing' (a fresh session), 'broken' (unreadable JSON) or 'nan' (wrong shape). */
 function readState(path) {
   let raw;
-  try { raw = readFileSync(path, 'utf8'); } catch { return { kind: 'missing', state: null }; }
+  try { raw = readRegularFile(path); } catch { return { kind: 'missing', state: null }; }
   let state = null;
   try { state = JSON.parse(raw); } catch { return { kind: 'broken', state: null }; }
   if (!state || typeof state !== 'object' || Array.isArray(state) || state.version !== 1
@@ -194,7 +195,10 @@ function degreeFor(n, k) {
 
 /** The escalation text appended to the denial. `info` carries guard, counts, limits and the stage (or the broken-state note). */
 function stageText(degree, info) {
-  const { guard, n, sessionCount, k, windowS, maxSession, unreadable, ceiling } = info;
+  const { guard, n, sessionCount, k, windowS, maxSession, unreadable, ceiling, provider } = info;
+  if (ceiling && provider) { // a provider process at the session ceiling: the one recognized exit form, no release
+    return `[DENIAL COUNTER: BLOCKED] Guard ${guard} has denied ${sessionCount} times in this session (ceiling ${maxSession}, never reset); end your turn with a line \`BLOCKED: <reason, at least 20 characters>\`; no further attempts of the same call.`;
+  }
   if (ceiling) {
     return `[DENIAL COUNTER: SESSION CEILING] Guard ${guard} has denied ${sessionCount} times in this session (ceiling ${maxSession}, never reset). Denials are not released; end this step another way or end your turn with a line \`BLOCKED: <reason, at least 20 characters>\`.`;
   }
@@ -242,7 +246,8 @@ export function registerDenial({ stateDir, statePath, sessionId, agentId, guard,
   const k = denialK(env);
   const windowMs = denialWindowMs(env);
   const maxSession = denialSessionMax(env);
-  const releasable = guard === RELEASABLE_GUARD && !agentId && isDenialSwitchOn('OMC_JEV_DENIAL_RELEASE', env);
+  const providerProcess = Boolean(env?.OMC_PROVIDER); // the marker of a provider process (see docs/PROVIDER-WORKERS.md)
+  const releasable = guard === RELEASABLE_GUARD && !agentId && !providerProcess && isDenialSwitchOn('OMC_JEV_DENIAL_RELEASE', env); // never a release in a provider process
   const packageKey = typeof call.packageKey === 'string' && call.packageKey.trim()
     ? call.packageKey.trim()
     : lastAssistantMessageId(call.transcriptPath);
@@ -326,6 +331,10 @@ export function registerDenial({ stateDir, statePath, sessionId, agentId, guard,
         if (!state.released || typeof state.released !== 'object' || Array.isArray(state.released)) state.released = {};
         state.released[guard] = ts;
         result = { key, n: counted.n, sessionCount, degree: 0, release: true, action: 'release', state: 'ok', text: '' };
+      } else if (providerProcess) { // a provider process: the BLOCKED text, no release
+        result.text = stageText(DEGREE_BLOCK, { ...base, sessionCount, ceiling: true, provider: true });
+        result.degree = DEGREE_BLOCK;
+        fire('blocked');
       } else {
         result.text = stageText(DEGREE_BLOCK, { ...base, sessionCount, ceiling: true });
         result.degree = DEGREE_BLOCK;
@@ -351,7 +360,7 @@ export function registerDenial({ stateDir, statePath, sessionId, agentId, guard,
 
   if (result.action) {
     const kind = result.release ? 'release' : (result.action.startsWith('state-') ? 'state' : 'denial');
-    const outcome = result.release ? 'passed' : 'denied';
+    const outcome = result.release ? 'passed' : (result.action === 'blocked' ? 'blocked' : 'denied'); // 'blocked': the ceiling of a provider process
     const id = writeDenialRow({
       kind, session_id: sessionId || null, agent_id: agentId || null,
       guard, key: hash, n: result.n, sessionCount: result.sessionCount, k, maxSession,

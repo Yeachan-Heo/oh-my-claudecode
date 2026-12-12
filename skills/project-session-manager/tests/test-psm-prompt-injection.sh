@@ -113,6 +113,32 @@ printf '{{VAL}}' > "$TEMPLATE_TMP"
 result=$(psm_render_template "$TEMPLATE_TMP" "VAL=foo&bar")
 assert_equals "handles ampersand in value" "foo&bar" "$result"
 
+# 7b. The caller's patsub_replacement setting (bash 5.2+) is left as it was
+if shopt -q patsub_replacement 2>/dev/null; then
+    psm_render_template "$TEMPLATE_TMP" "VAL=foo&bar" > /dev/null
+    if shopt -q patsub_replacement; then
+        pass "restores patsub_replacement"
+    else
+        fail "restores patsub_replacement" "left disabled after rendering"
+    fi
+fi
+
+# 7c. A caller that disabled patsub_replacement (bash 5.2+) keeps it disabled, and & stays literal
+if compgen -A shopt | grep -qx patsub_replacement; then
+    patsub_was_on=false
+    shopt -q patsub_replacement && patsub_was_on=true
+    shopt -u patsub_replacement
+    psm_render_template "$TEMPLATE_TMP" "VAL=foo&bar" > "$TEMPLATE_TMP.out"
+    assert_equals "handles ampersand with patsub_replacement disabled" "foo&bar" "$(cat "$TEMPLATE_TMP.out")"
+    if shopt -q patsub_replacement; then
+        fail "keeps patsub_replacement disabled" "enabled after rendering"
+    else
+        pass "keeps patsub_replacement disabled"
+    fi
+    rm -f "$TEMPLATE_TMP.out"
+    if [[ "$patsub_was_on" == true ]]; then shopt -s patsub_replacement; fi
+fi
+
 # ── _psm_pane_has_claude_prompt ───────────────────────────────────────────────
 
 echo ""

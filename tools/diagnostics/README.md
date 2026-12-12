@@ -323,6 +323,78 @@ Exit codes: `0` valid run (also `no threshold`), `2` argument or input error, in
 - Without it the ratio is judged directly. `too little data` means fewer rows than `min_support`.
 - A warning `small sample` is printed when `n < 100`; the status does not change.
 
+# Jev replay
+
+`jev_replay.mjs` replays the rows of a Jev shadow log (`shadow.jsonl`) against two endpoints, with the same questions for each row,
+and writes the comparison as a TSV that `wilson_threshold.mjs` reads. Endpoint A is the reference and endpoint B the one under test:
+`result` is `1` when B gives the same decision as A for the first question, `0` when it gives another one, and empty when either
+endpoint failed. It is a standalone diagnostic run by hand. It does not change OMC behaviour and is not shipped in the npm package.
+
+**Every replayed row sends its state to both endpoints, as the log holds it.** The hook masks the state before it writes the log line,
+but that mask is not verified to cover every secret, and a secret written in prose is masked only with `OMC_JEV_MASK_PROSE=1`. Name only
+endpoints that may receive that state. There is no default endpoint. A redirect is not followed: the 3xx reply counts as a failed request
+(`http-<status>`), so give an endpoint URL in its final form (for example with the trailing slash the server redirects to).
+
+## Requirements and usage
+
+- Node 20 or later. Built-in modules, and `scripts/lib/jev-endpoint.mjs` of this repository (the loopback check the hooks use), so run it from a checkout.
+
+```
+JEV_REPLAY_KEY_A=<key> node tools/diagnostics/jev_replay.mjs --log shadow.jsonl --questions questions.json \
+  --endpoint-a https://reference.example/v1 --endpoint-b http://127.0.0.1:8080/v1 --out replay.tsv
+node tools/diagnostics/wilson_threshold.mjs --input replay.tsv --target 0.9
+```
+
+| Option | Meaning |
+|---|---|
+| `--log <file>` | the shadow log, one JSON object per line; only rows with a point, a logged answer to the first question of `--questions` and a `state` are replayed |
+| `--questions <file>` | a JSON object of questions (`type` `choice`, `score` or `noul`, and `criteria`), sent as the hooks send them |
+| `--endpoint-a <url>`, `--endpoint-b <url>` | the reference and the endpoint under test: https, or http on `127.0.0.1` or `[::1]`; no user information in the URL; a literal loopback endpoint takes no key |
+| `--model-a <name>`, `--model-b <name>` | the model named in each request (default `jev-latest`) |
+| `--point <name>` | replay only the rows of this point |
+| `--concurrency <1-16>` | requests in flight at once, across both endpoints (default 1) |
+| `--timeout-ms <1-60000>` | timeout of one request (default 2000) |
+| `--out <file>` | write the TSV to this file instead of standard output; it must not be the log or the questions file, nor a symbolic or hard link to one (checked before any request and again before the write: by the real path, links followed, and by device and inode where the file system reports inode numbers; on a file system that reports inode 0 a hard link is not detected) |
+
+Keys are read only from `JEV_REPLAY_KEY_A` (endpoint A) and `JEV_REPLAY_KEY_B` (endpoint B), sent as bearer tokens to a remote endpoint. A literal
+loopback endpoint (`127.0.0.1` or `[::1]`) takes no key: no `Authorization` header is sent to it, even when its variable is set, and none is
+required for it, as in the hooks. A key is needed for a remote endpoint only, and only when a row has to be sent. Keys are never read from an
+argument, never written to the output and never printed in a message. In the example above endpoint B is a loopback address and needs no key.
+
+Exit codes: `0` run done (a failed request is counted, not an error); `2` argument or input error, including an endpoint that is not allowed,
+an input file that is missing, a directory, unreadable or not valid UTF-8, and the key variable of a remote endpoint that is not set while rows are sent; `1` internal error.
+
+## Input format
+
+- The log: a line is used when it is a JSON object with a `point` (letters, digits, `-` and `_`), a logged answer to the first question of the file (`answers` is an object:
+  a degraded row has none) and a `state`. Other lines are counted by reason (not JSON, bad point, other point, no answer, other question set,
+  no state) and skipped. The model of a row is not needed: the models compared are the ones named by `--model-a` and `--model-b`.
+- The questions file: the shape the hooks write. The criteria of a `score` question are sent as the ordered list of their values.
+  The log holds no question-set id, only the names of the answers. So a row is replayed only when its `answers` has an answer to the
+  first question of the file (the first name in the order of `Object.keys`: an array index, a whole number without leading zeros from
+  0 to 4294967294 such as `1`, comes first, in ascending order; the other names follow in file order). A row of another question set
+  is counted as `other question set` and not sent: a `loop-continuation` log holds the Noul call (answer `task_complete`) and the Score call (answer `iteration_progress`)
+  of each state, and with the file of one set each state is replayed once. A row with no answer names counts the same way. Two points
+  that share question names are not told apart by their answers: a log with more than one point needs `--point`, and without it the
+  run warns on standard error. When no row is replayed and some row was skipped as another question set, the run says so on standard error.
+
+## Output
+
+- A TSV with the header `result`, `confidence`, `point`, `jev_model` and one line per replayed row, in log order. It is the input of
+  `wilson_threshold.mjs`; the other columns are not written.
+- A decision is `yes` or `no` for a `noul` answer (a probability of yes at or above 0.5 is `yes`), otherwise the choice or the score.
+  A `noul` answer with no boolean or numeric `noul` has no decision: the hook reads it as no, the replay leaves the row undetermined (empty `result`).
+  A `choice` answer that is not a string, and a `score` outside the scale of the first question (0 up to its number of criteria minus one,
+  as the hooks read it), have no decision either: the row is undetermined, so two equal unreadable answers are not counted as agreement.
+- A row whose request to either endpoint failed (HTTP error, timeout, invalid reply or network error) has an empty `result`. The
+  `wilson_threshold.mjs` reads an empty `result` as undetermined, outside its denominator. The failures are counted only on standard
+  error, so read them before judging the agreement: an endpoint that often fails looks as agreeing as one that never does.
+- `confidence` is the confidence B gives for the first question (0-1, six decimals); empty when B gives none.
+- `jev_model` is the model B names in its answer when it fits (letters, digits and `. _ : / -`, at most 128 characters); otherwise empty.
+- The output holds only these identifiers and numbers. Standard error carries counts: rows read and skipped per reason, requests per
+  endpoint, failures per kind, and requests that took more than 2000 ms or timed out. A failure also names the option or the input file
+  and the reason. Neither carries the state, an answer, a reply body or a key.
+
 # Jev outcome labels
 
 `jev_outcome_labels.mjs` labels the outcome of each learner hint (`learner-extraction` in `applied.jsonl`) and each denial of an

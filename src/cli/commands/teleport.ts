@@ -375,6 +375,30 @@ async function fetchProviderInfo(
   return issue ? { title: issue.title } : null;
 }
 
+interface GitHubReview {
+  target: string;
+  isOrigin: boolean;
+  number: number;
+}
+
+function githubReviewRemote(target: string, remotes: string): string {
+  let prefix = 'https://github.com/';
+  for (const line of remotes.split(/\r?\n/)) {
+    const match = line.match(/^(\S+)\s+(\S+)\s+\(fetch\)(?:\s|$)/);
+    if (!match) continue;
+    const [, name, url] = match;
+    const parsed = parseRemoteUrl(url);
+    if (parsed?.provider !== 'github') continue;
+    if (`${parsed.owner}/${parsed.repo}`.toLowerCase() === target.toLowerCase()) return name;
+
+    // Reuse origin's SSH transport for an unconfigured fork, never its HTTPS credentials.
+    if (name === 'origin') {
+      prefix = url.match(/^(?:git@github\.com:|ssh:\/\/git@github\.com(?::\d+)?\/)/i)?.[0] ?? prefix;
+    }
+  }
+  return `${prefix}${target}.git`;
+}
+
 /**
  * Create a git worktree
  */
@@ -382,7 +406,8 @@ function createWorktree(
   repoRoot: string,
   worktreePath: string,
   branchName: string,
-  baseBranch: string
+  baseBranch: string,
+  review?: GitHubReview
 ): { success: boolean; error?: string } {
   try {
     // Ensure worktree parent directory exists
@@ -394,6 +419,35 @@ function createWorktree(
     // Check if worktree already exists
     if (existsSync(worktreePath)) {
       return { success: false, error: `Worktree already exists at ${worktreePath}` };
+    }
+
+    if (review) {
+      const gitOptions = { cwd: repoRoot, stdio: 'pipe', encoding: 'utf-8', windowsHide: true } as const;
+      const remoteOptions = { ...gitOptions, timeout: 30000 };
+      const remote = review.isOrigin ? 'origin'
+        : githubReviewRemote(review.target, execFileSync('git', ['remote', '-v'], gitOptions));
+      const ref = `refs/pull/${review.number}/head`;
+      // Git can also match a branch ending in the requested ref name.
+      const refs = execFileSync('git', ['ls-remote', '--refs', '--', remote, ref], remoteOptions);
+      const head = refs.split(/\r?\n/).map(line => line.split('\t')).find(([, name]) => name === ref)?.[0];
+      if (!head || !/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/.test(head)) {
+        throw new Error(`Could not resolve ${ref} to a full commit ID`);
+      }
+
+      execFileSync('git', [
+        'fetch', '--no-tags', '--no-write-fetch-head', '--refmap=', '--', remote, head,
+      ], remoteOptions);
+      if (execFileSync('git', ['rev-parse', '--verify', `${head}^{commit}`], gitOptions).trim() !== head) {
+        throw new Error(`${ref} does not point to a commit`);
+      }
+
+      // -b refuses an existing branch, even when it could be fast-forwarded.
+      execFileSync('git', ['worktree', 'add', '-b', branchName, '--', worktreePath, head], gitOptions);
+      const actual = execFileSync('git', ['-C', worktreePath, 'rev-parse', '--verify', 'HEAD'], gitOptions).trim();
+      if (actual !== head) {
+        throw new Error(`Expected worktree HEAD ${head}, got ${actual}`);
+      }
+      return { success: true };
     }
 
     // Fetch latest from origin
@@ -424,7 +478,8 @@ function createWorktree(
     return { success: true };
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
-    return { success: false, error: message };
+    const error = review ? `Could not check out GitHub PR #${review.number} from ${review.target}: ${message}` : message;
+    return { success: false, error };
   }
 }
 
@@ -460,6 +515,7 @@ export async function teleportCommand(
   let branchName: string;
   let worktreeDirName: string;
   let title: string | undefined;
+  let review: GitHubReview | undefined;
 
   if (parsed.type === 'feature') {
     // Feature branch
@@ -492,9 +548,12 @@ export async function teleportCommand(
       return { success: false, error };
     }
 
-    // Try to detect if it's a PR or issue
-    const prInfo = await fetchProviderInfo('pr', parsed.number, provider, resolvedOwner, resolvedRepo);
-    const issueInfo = !prInfo
+    // GitLab issues and MRs have independent numbers. Only explicit GitLab refs select a type.
+    const explicitType = parsed.provider === 'gitlab' ? parsed.type : undefined;
+    const prInfo = explicitType === 'issue'
+      ? null
+      : await fetchProviderInfo('pr', parsed.number, provider, resolvedOwner, resolvedRepo);
+    const issueInfo = !prInfo && explicitType !== 'pr'
       ? await fetchProviderInfo('issue', parsed.number, provider, resolvedOwner, resolvedRepo)
       : null;
 
@@ -522,8 +581,11 @@ export async function teleportCommand(
         console.log(chalk.blue(`Creating PR review worktree: #${parsed.number} - ${title}`));
       }
 
-      // Fetch the PR branch using provider-specific refspec or head branch
-      if (provider.prRefspec) {
+      if (effectiveProviderName === 'github') {
+        const target = `${resolvedOwner}/${resolvedRepo}`;
+        const isOrigin = currentRepo.provider === 'github' && target.toLowerCase() === `${owner}/${repo}`.toLowerCase();
+        review = { target, isOrigin, number: parsed.number };
+      } else if (provider.prRefspec) {
         try {
           const refspec = provider.prRefspec
             .replace('{number}', String(parsed.number))
@@ -567,7 +629,7 @@ export async function teleportCommand(
   }
 
   // Create the worktree
-  const result = createWorktree(repoRoot, worktreePath, branchName, baseBranch);
+  const result = createWorktree(repoRoot, worktreePath, branchName, baseBranch, review);
 
   if (!result.success) {
     if (!options.json) {

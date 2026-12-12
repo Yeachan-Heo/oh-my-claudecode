@@ -243,6 +243,7 @@ export async function askCommand(args: string[]): Promise<void> {
         [ASK_ORIGINAL_TASK_ENV]: parsed.prompt,
       },
       stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true,
     },
   );
 

@@ -85,32 +85,33 @@ export const PRIORITY_HEADER = "## Priority Context";
 export const WORKING_MEMORY_HEADER = "## Working Memory";
 export const MANUAL_HEADER = "## MANUAL";
 
-interface SectionRegexSet {
-  extract: RegExp;
-  replace: RegExp;
-  comment: RegExp;
-}
-
-const SECTION_REGEXES: Record<string, SectionRegexSet> = {
-  [PRIORITY_HEADER]: createSectionRegexSet(PRIORITY_HEADER),
-  [WORKING_MEMORY_HEADER]: createSectionRegexSet(WORKING_MEMORY_HEADER),
-  [MANUAL_HEADER]: createSectionRegexSet(MANUAL_HEADER),
+const SECTION_REGEXES: Record<string, RegExp> = {
+  [PRIORITY_HEADER]: createSectionRegex(PRIORITY_HEADER),
+  [WORKING_MEMORY_HEADER]: createSectionRegex(WORKING_MEMORY_HEADER),
+  [MANUAL_HEADER]: createSectionRegex(MANUAL_HEADER),
 };
 
-function createSectionRegexSet(header: string): SectionRegexSet {
-  return {
-    extract: new RegExp(`${header}\\n([\\s\\S]*?)(?=\\n## [^#]|$)`),
-    // Mirrors `extract`: the boundary lookahead is anchored to a line start and
-    // excludes `### ` subsections, so a section body is never cut short at the
-    // first entry heading. Trailing blank lines are absorbed so the replacement
-    // can emit a single deterministic separator.
-    replace: new RegExp(`(${header}\\n)([\\s\\S]*?)\\n*(?=\\n## [^#]|$)`),
-    comment: new RegExp(`${header}\\n(<!--[\\s\\S]*?-->)`),
-  };
+function createSectionRegex(header: string): RegExp {
+  // Stop at the next level-two heading (even for an empty section) or EOF.
+  // With multiline anchors, $ alone would also match the end of every line.
+  return new RegExp(`^${header}(\\r?\\n)([\\s\\S]*?)(?=^## [^#]|(?![\\s\\S]))`, "m");
 }
 
-function getSectionRegexSet(header: string): SectionRegexSet {
-  return SECTION_REGEXES[header] ?? createSectionRegexSet(header);
+/**
+ * Spaces that make part of a note look like notepad structure. A line that
+ * starts with `## ` ends the section. Later section headings and entry
+ * timestamps are also found inside a line, so `### MANUAL` would be taken for `## MANUAL`.
+ */
+const NOTE_STRUCTURE_SPACES =
+  /(?<=^\s*##) (?!#)|(?<=##) (?=Working Memory|MANUAL)|(?<=###) (?=\d{4}-\d{2}-\d{2} \d{2}:\d{2})/gm;
+
+/**
+ * Write these spaces as tabs. `##<tab>Title` is the same Markdown heading, but
+ * no reader of notepad.md takes it for a section or an entry.
+ * Keep in sync with templates/hooks/post-tool-use.mjs.
+ */
+function keepInsideNote(content: string): string {
+  return content.replace(NOTE_STRUCTURE_SPACES, "\t");
 }
 
 // ============================================================================
@@ -181,45 +182,35 @@ export function readNotepad(directory: string): string | null {
 }
 
 /**
- * Extract a section from notepad content using regex
+ * Keep the raw body for edits. Only the read API should strip user comments.
  */
-function extractSection(content: string, header: string): string | null {
-  // Match from header to next section (## followed by space, at start of line)
-  // We need to match ## at the start of a line, not ### which is a subsection
-  const match = content.match(getSectionRegexSet(header).extract);
+function findSection(content: string, header: string) {
+  const match = SECTION_REGEXES[header].exec(content);
   if (!match) {
     return null;
   }
 
-  // Clean up the content - remove HTML comments and trim
-  let section = match[1];
-  section = section.replace(/<!--[\s\S]*?-->/g, "").trim();
-
-  return section || null;
+  const [section, eol, raw] = match;
+  const comment = raw.match(/^<!--[\s\S]*?-->/)?.[0] ?? "";
+  const body = comment ? raw.slice(comment.length).replace(/^\r?\n/, "") : raw;
+  const start = match.index;
+  return {
+    eol,
+    body: body.replace(/[\r\n]+$/, ""),
+    replace(next: string) {
+      // Splice literal text so dollar sequences in notes are never expanded.
+      const prefix = comment ? comment + eol : "";
+      return content.slice(0, start) + header + eol + prefix + next + eol + eol +
+        content.slice(start + section.length);
+    },
+  };
 }
 
-/**
- * Replace a section in notepad content
- */
-function replaceSection(
-  content: string,
-  header: string,
-  newContent: string,
-): string {
-  const { replace, comment: commentPattern } = getSectionRegexSet(header);
+const HTML_COMMENTS = /<!--[\s\S]*?-->/g;
 
-  // Preserve comment if it exists
-  const commentMatch = content.match(commentPattern);
-  const preservedComment = commentMatch ? commentMatch[1] + "\n" : "";
-
-  // Function replacement: `newContent` and `preservedComment` are user/section
-  // text and must never be interpreted as replacement patterns (`$1`, `$&`,
-  // `` $` ``, `$'`).
-  return content.replace(
-    replace,
-    (_match, matchedHeader: string) =>
-      `${matchedHeader}${preservedComment}${newContent}\n`,
-  );
+function extractSection(content: string, header: string): string | null {
+  const section = findSection(content, header)?.body.replace(HTML_COMMENTS, "").trim();
+  return section || null;
 }
 
 // ============================================================================
@@ -285,7 +276,10 @@ export function setPriorityContext(
 
   try {
     return withFileLockSync(lockPathFor(notepadPath), () => {
-      let notepadContent = readFileSync(notepadPath, "utf-8");
+      const section = findSection(readFileSync(notepadPath, "utf-8"), PRIORITY_HEADER);
+      if (!section) {
+        return { success: false };
+      }
 
       // Check size
       const warning =
@@ -293,10 +287,7 @@ export function setPriorityContext(
           ? `Priority Context exceeds ${config.priorityMaxChars} chars (${content.length} chars). Consider condensing.`
           : undefined;
 
-      // Replace the section
-      notepadContent = replaceSection(notepadContent, PRIORITY_HEADER, content);
-
-      atomicWriteFileSync(notepadPath, notepadContent);
+      atomicWriteFileSync(notepadPath, section.replace(keepInsideNote(content)));
       return { success: true, warning } as PriorityContextResult;
     }, { timeoutMs: 5000 });
   } catch {
@@ -311,52 +302,17 @@ export function addWorkingMemoryEntry(
   directory: string,
   content: string,
 ): boolean {
-  // Initialize if needed
-  if (!existsSync(getNotepadPath(directory))) {
-    if (!initNotepad(directory)) {
-      return false;
-    }
-  }
-
-  const notepadPath = getNotepadPath(directory);
-
-  try {
-    return withFileLockSync(lockPathFor(notepadPath), () => {
-      let notepadContent = readFileSync(notepadPath, "utf-8");
-
-      // Get current Working Memory content
-      const currentMemory =
-        extractSection(notepadContent, WORKING_MEMORY_HEADER) || "";
-
-      // Format timestamp
-      const now = new Date();
-      const timestamp = now.toISOString().slice(0, 16).replace("T", " "); // YYYY-MM-DD HH:MM
-
-      // Add new entry
-      const newEntry = `### ${timestamp}\n${content}\n`;
-      const updatedMemory = currentMemory
-        ? currentMemory + "\n" + newEntry
-        : newEntry;
-
-      // Replace the section
-      notepadContent = replaceSection(
-        notepadContent,
-        WORKING_MEMORY_HEADER,
-        updatedMemory,
-      );
-
-      atomicWriteFileSync(notepadPath, notepadContent);
-      return true;
-    }, { timeoutMs: 5000 });
-  } catch {
-    return false;
-  }
+  return appendEntry(directory, WORKING_MEMORY_HEADER, content);
 }
 
 /**
  * Add to MANUAL section
  */
 export function addManualEntry(directory: string, content: string): boolean {
+  return appendEntry(directory, MANUAL_HEADER, content);
+}
+
+function appendEntry(directory: string, header: string, content: string): boolean {
   // Initialize if needed
   if (!existsSync(getNotepadPath(directory))) {
     if (!initNotepad(directory)) {
@@ -368,23 +324,15 @@ export function addManualEntry(directory: string, content: string): boolean {
 
   try {
     return withFileLockSync(lockPathFor(notepadPath), () => {
-      let notepadContent = readFileSync(notepadPath, "utf-8");
+      const section = findSection(readFileSync(notepadPath, "utf-8"), header);
+      if (!section) {
+        return false;
+      }
 
-      // Get current MANUAL content
-      const currentManual = extractSection(notepadContent, MANUAL_HEADER) || "";
-
-      // Add new entry with timestamp
-      const now = new Date();
-      const timestamp = now.toISOString().slice(0, 16).replace("T", " "); // YYYY-MM-DD HH:MM
-      const newEntry = `### ${timestamp}\n${content}\n`;
-      const updatedManual = currentManual
-        ? currentManual + "\n" + newEntry
-        : newEntry;
-
-      // Replace the section
-      notepadContent = replaceSection(notepadContent, MANUAL_HEADER, updatedManual);
-
-      atomicWriteFileSync(notepadPath, notepadContent);
+      const { body, eol } = section;
+      const timestamp = new Date().toISOString().slice(0, 16).replace("T", " ");
+      const entry = `### ${timestamp}${eol}${keepInsideNote(content)}`;
+      atomicWriteFileSync(notepadPath, section.replace(body ? body + eol + entry : entry));
       return true;
     }, { timeoutMs: 5000 });
   } catch {
@@ -410,61 +358,47 @@ export function pruneOldEntries(
 
   try {
     return withFileLockSync(lockPathFor(notepadPath), () => {
-      let notepadContent = readFileSync(notepadPath, "utf-8");
-      const workingMemory = extractSection(notepadContent, WORKING_MEMORY_HEADER);
-
-      if (!workingMemory) {
+      const section = findSection(readFileSync(notepadPath, "utf-8"), WORKING_MEMORY_HEADER);
+      if (!section?.body) {
         return { pruned: 0, remaining: 0 } as PruneResult;
       }
+      const { body } = section;
 
-      // Parse entries. Only a whole `### YYYY-MM-DD HH:MM` line starts an
-      // entry, so `###` subheadings and `###` inside a line stay in their
-      // entry. Text before the first entry is kept.
+      // Match visible timestamps outside comments, but keep offsets into the original text.
       const entryHeading = /^### (\d{4}-\d{2}-\d{2} \d{2}:\d{2})$/;
-      const preamble: string[] = [];
-      const entries: Array<{ timestamp: string; lines: string[] }> = [];
-
-      for (const line of workingMemory.split("\n")) {
-        const heading = entryHeading.exec(line);
+      const entries: Array<{ timestamp: string; start: number }> = [];
+      let start = 0;
+      for (const token of body.matchAll(/<!--[\s\S]*?-->|\r?\n|$/g)) {
+        if (token[0].startsWith("<!--")) continue;
+        const line = body.slice(start, token.index);
+        const heading = entryHeading.exec(line.replace(HTML_COMMENTS, ""));
         if (heading) {
-          entries.push({ timestamp: heading[1], lines: [] });
-        } else if (entries.length > 0) {
-          entries[entries.length - 1].lines.push(line);
-        } else {
-          preamble.push(line);
+          entries.push({ timestamp: heading[1], start });
         }
+        start = token.index + token[0].length;
       }
 
-      // Calculate cutoff date
+      // Calculate cutoff date. Days are counted in UTC, like the entry times.
       const cutoff = new Date();
-      cutoff.setDate(cutoff.getDate() - daysOld);
+      cutoff.setUTCDate(cutoff.getUTCDate() - daysOld);
 
-      // Filter entries
-      const kept = entries.filter((entry) => {
-        const entryDate = new Date(entry.timestamp);
-        return entryDate >= cutoff;
-      });
+      // Copy retained ranges verbatim so pruning cannot change Markdown indentation.
+      const kept: string[] = [];
+      let from = 0;
+      let pruned = 0;
+      for (const [i, entry] of entries.entries()) {
+        if (new Date(`${entry.timestamp}Z`) >= cutoff) continue;
+        kept.push(body.slice(from, entry.start));
+        from = entries[i + 1]?.start ?? body.length;
+        pruned++;
+      }
 
-      const pruned = entries.length - kept.length;
-
-      // Rebuild Working Memory section
-      const newContent = [
-        preamble.join("\n").trim(),
-        ...kept.map(
-          (entry) => `### ${entry.timestamp}\n${entry.lines.join("\n").trim()}`,
-        ),
-      ]
-        .filter(Boolean)
-        .join("\n\n");
-
-      notepadContent = replaceSection(
-        notepadContent,
-        WORKING_MEMORY_HEADER,
-        newContent,
-      );
-
-      atomicWriteFileSync(notepadPath, notepadContent);
-      return { pruned, remaining: kept.length } as PruneResult;
+      if (pruned > 0) {
+        kept.push(body.slice(from));
+        const newContent = kept.join("").replace(/[\r\n]+$/, "");
+        atomicWriteFileSync(notepadPath, section.replace(newContent));
+      }
+      return { pruned, remaining: entries.length - pruned };
     }, { timeoutMs: 5000 });
   } catch {
     return { pruned: 0, remaining: 0 };

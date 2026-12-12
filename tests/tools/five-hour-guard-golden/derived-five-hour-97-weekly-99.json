@@ -1,0 +1,21 @@
+{
+  "timestamp": 1795854900516,
+  "data": {
+    "fiveHourPercent": 97,
+    "fiveHourResetsAt": "2026-11-28T11:40:00.412Z",
+    "weeklyPercent": 99,
+    "weeklyResetsAt": "2026-12-04T08:59:59.412Z",
+    "scopedWeeklyBuckets": [
+      {
+        "id": "fable",
+        "label": "Fable",
+        "percent": 9,
+        "resetsAt": "2026-12-04T09:00:00.413Z",
+        "isActive": false
+      }
+    ]
+  },
+  "error": false,
+  "source": "anthropic",
+  "lastSuccessAt": 1795854900515
+}

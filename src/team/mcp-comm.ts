@@ -771,29 +771,3 @@ export async function queueBroadcastMailboxMessage(params: QueueBroadcastParams)
 
   return outcomes;
 }
-
-export async function waitForDispatchReceipt(
-  teamName: string,
-  requestId: string,
-  cwd: string,
-  options: { timeoutMs: number; pollMs?: number },
-): Promise<TeamDispatchRequest | null> {
-  const timeoutMs = Math.max(0, Math.floor(options.timeoutMs));
-  let currentPollMs = Math.max(25, Math.floor(options.pollMs ?? 50));
-  const maxPollMs = 500;
-  const backoffFactor = 1.5;
-  const deadline = Date.now() + timeoutMs;
-
-  while (Date.now() <= deadline) {
-    const request = await readDispatchRequest(teamName, requestId, cwd);
-    if (!request) return null;
-    if (request.status === 'notified' || request.status === 'delivered' || request.status === 'failed') {
-      return request;
-    }
-    const jitter = Math.random() * currentPollMs * 0.3;
-    await new Promise((resolve) => setTimeout(resolve, currentPollMs + jitter));
-    currentPollMs = Math.min(currentPollMs * backoffFactor, maxPollMs);
-  }
-
-  return await readDispatchRequest(teamName, requestId, cwd);
-}

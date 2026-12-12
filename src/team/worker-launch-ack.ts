@@ -2148,18 +2148,6 @@ export function buildWindowsBatchProviderLine(providerArgv: readonly string[]): 
   return line;
 }
 
-export function quoteWindowsCreateProcessArgument(value: string): string {
-  if (/[\r\n]/.test(value)) throw new Error('worker_launch_provider_argv_invalid');
-  let result = '"';
-  let slashes = 0;
-  for (const char of value) {
-    if (char === '\\') { slashes++; continue; }
-    if (char === '"') { result += '\\'.repeat(slashes * 2 + 1) + '"'; slashes = 0; continue; }
-    result += '\\'.repeat(slashes) + char; slashes = 0;
-  }
-  return result + '\\'.repeat(slashes * 2) + '"';
-}
-
 /**
  * On a win32 host SystemRoot is read from the host process and `env` is
  * ignored; other hosts (tests of the pure builder) take it from `env`.

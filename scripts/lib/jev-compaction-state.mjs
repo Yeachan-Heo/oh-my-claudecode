@@ -3,7 +3,8 @@
  * Classic-hook side of the Jev compaction module (hooks/jev-compaction.mjs, point `compaction`).
  *
  * Everything here runs only when OMC_JEV names the point `compaction` (named-only: `all` does not
- * enable it) and TYPESAFE_API_KEY is set, like the module itself. Every function is fail-open: an
+ * enable it) and a key is set or the endpoint is a literal loopback address, like the module itself.
+ * Every function is fail-open: an
  * error never changes what a hook outputs otherwise.
  *
  * 1. Work-state registry. PostToolUse (post-tool-verifier.mjs) and PostToolUseFailure
@@ -20,7 +21,11 @@
  *    session explains it. When the record says the built-in summary ran (fallback, shadow) or there is
  *    no record (`module_missing`), the registry goes to the model as additional context (at most
  *    REGISTRY_CHARS characters); after a Jev compaction the messages stayed verbatim, so it is left
- *    out. MISSING_TO_NOTIFY `module_missing` within a day give one systemMessage.
+ *    out. MISSING_TO_NOTIFY `module_missing` within a day give one systemMessage. With
+ *    OMC_JEV_COMPACT_REGISTRY_BY_WINDOW=1 the limits of that text (characters, changed files, git
+ *    lines, tasks) are multiplied by window / REFERENCE_WINDOW, `window` being that of the claimed
+ *    record (see registryBudgets), a task list is written with up to TASKS_RECORD_CAP entries, and the
+ *    text of every task is masked before it is written (see taskText).
  *
  * 4. Pasted-text retention. With OMC_JEV_COMPACT_PASTES the module writes the pasted text it moves out of the conversation to
  *    <state dir>/compaction-pastes/<session>/<hash>.txt (see its header). SessionStart (any source but `compact`) first touches
@@ -29,20 +34,32 @@
  *    everything). A link and anything outside that directory stay, and without a session id nothing is touched or removed. It
  *    runs only while the compaction point is enabled, and a session idle for longer than the days can find that a trace names a
  *    file that is gone.
+ * 5. Archive retention. With OMC_JEV_COMPACT_ARCHIVE the module writes the calls and results it cuts to
+ *    <state dir>/compaction-archive/<session>/<tool_use_id>.txt (see its header), and every compaction that archives touches
+ *    `.compaction` in the session's directory. SessionStart (any source but `compact`) removes the other session directories whose
+ *    newest file is older than OMC_JEV_ARCHIVE_DAYS days (default 14; a whole number from 1 to 99999; `0` or any other value keeps
+ *    everything): the directory is renamed first, its plain files and then the empty directory are removed, a link is never followed
+ *    or removed, the current session's directory stays, and nothing is removed without a session id. The work stops after
+ *    ARCHIVE_SWEEP_MS (the rest waits for the next start); an error never changes what the hook outputs. A session idle for longer
+ *    than the days can find that a trace names a file that is gone.
  *
  * <state dir> is OMC_JEV_LOG_DIR when set, else ~/.omc/state/jev: the module knows only the home
  * directory, not the project's state root. Registry text is masked with scripts/lib/jev-mask.mjs, the
- * masking the module uses for what it sends.
+ * masking the module uses for what it sends; task texts only with OMC_JEV_COMPACT_REGISTRY_BY_WINDOW=1,
+ * then also with scripts/lib/jev-series-mask.mjs.
  */
 
-import { appendFileSync, closeSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, lstatSync, mkdirSync, readdirSync, readSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, unlinkSync, utimesSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, join, sep } from 'node:path';
+import { performance } from 'node:perf_hooks';
+import { appendRegularFile, openRegularFile, readRegularFile, writeRegularFile } from './regular-file.mjs';
 import { fileURLToPath } from 'node:url';
 
 import { parseJevEnv, resolveJevLogMaxBytes, rotateJevLog } from '../jev-resolve.mjs';
 import { atomicWriteFileSync } from './atomic-write.mjs';
 import { maskSecrets } from './jev-mask.mjs';
+import { cleanForJevLong } from './jev-series-mask.mjs';
 
 export const POINT = 'compaction';
 export const REGISTRY_CHARS = 1500;
@@ -56,11 +73,29 @@ const MISSING_WINDOW_MS = 24 * 3600_000;
 const MISSING_TO_NOTIFY = 3;
 const MAX_AGE_MS = 7 * 24 * 3600_000;
 const PASTES_DAYS_DEFAULT = 14;
+const ARCHIVE_DAYS_DEFAULT = 14;
+const ARCHIVE_SWEEP_MS = 200;
+// A session directory the sweep renamed to be removed: the module names a session directory with [A-Za-z0-9_-] only, so this suffix never names a live one.
+const ARCHIVE_DOOMED = '.removing';
+// The file of a session directory that every compaction with the archive touches (the module's ARCHIVE_MARKER).
+const ARCHIVE_MARKER = '.compaction';
 const FILE_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit']);
 const SHELL_TOOLS = new Set(['Bash', 'PowerShell']);
 // git subcommands that change the repository or its remote (status, log and diff are not worth a line).
 const GIT_CHANGE = /\bgit(?:\.exe)?(?:\s+(?:-C\s+(?:"[^"]*"|'[^']*'|\S+)|-c\s+\S+|--[a-z-]+(?:=\S+)?))*\s+(commit|push|pull|fetch|merge|rebase|reset|checkout|switch|restore|add|rm|mv|stash|tag|cherry-pick|revert|apply|am|worktree|clone|init|branch\s+(?:-[dDmMcC]\b|--delete|--move|[^-\s]))/;
 const MODULE_FILE = join(dirname(dirname(dirname(fileURLToPath(import.meta.url)))), 'hooks', 'jev-compaction.mjs');
+
+// The context window, in tokens, at which the registry limits above apply as they are.
+const REFERENCE_WINDOW = 400_000;
+const REFERENCE_BUDGETS = { chars: REGISTRY_CHARS, files: MAX_FILES, git: MAX_GIT, tasks: MAX_TASKS };
+// With the switch on, a task list is written with up to this many entries; the limit of the text applies when the file is read.
+const TASKS_RECORD_CAP = 100;
+// The characters of one task written to the registry, and those of its start the masks read.
+const TASK_TEXT_CHARS = 150;
+const TASK_SCAN_CHARS = 600;
+// A window outside this range, in tokens, does not scale the limits.
+const REGISTRY_WINDOW_MIN = 10_000;
+const REGISTRY_WINDOW_MAX = 10_000_000;
 
 export const MISSING_MESSAGE =
   '[OMC] The Jev compaction module (hooks/jev-compaction.mjs) left no record for 3 compactions in the last day, so they used the built-in summary. ' +
@@ -71,12 +106,50 @@ export function compactionEnabled(env = process.env) {
   try { return parseJevEnv(POINT, env) !== 'off'; } catch { return false; }
 }
 
+/** OMC_JEV_COMPACT_REGISTRY_BY_WINDOW: on only for exactly `1` (surrounding spaces ignored). */
+export function registryByWindowOn(env = process.env) {
+  return String(env.OMC_JEV_COMPACT_REGISTRY_BY_WINDOW ?? '').trim() === '1';
+}
+
+/**
+ * The registry limits for one context window: the values at REFERENCE_WINDOW multiplied by window / REFERENCE_WINDOW, each count at least 1.
+ * A window that is not an integer from REGISTRY_WINDOW_MIN to REGISTRY_WINDOW_MAX gives the values at REFERENCE_WINDOW.
+ */
+export function registryBudgets(window) {
+  const scalable = Number.isInteger(window) && window >= REGISTRY_WINDOW_MIN && window <= REGISTRY_WINDOW_MAX;
+  const factor = scalable ? window / REFERENCE_WINDOW : 1;
+  const scale = (n) => Math.max(1, Math.round(n * factor));
+  return { chars: Math.round(REGISTRY_CHARS * factor), files: scale(MAX_FILES), git: scale(MAX_GIT), tasks: scale(MAX_TASKS) };
+}
+
+// How many entries of a task list are written per event.
+const taskRecordCap = (env) => (registryByWindowOn(env) ? TASKS_RECORD_CAP : MAX_TASKS);
+
+// The text of a task as it is written. With the switch on more tasks are written and shown, so each goes through both masks first, the shared one under the mask of a
+// series (they read a bounded start of it).
+const taskText = (text, env) => oneLine(registryByWindowOn(env) ? cleanForJevLong(maskSecrets(String(text ?? '').slice(0, TASK_SCAN_CHARS))) : text, TASK_TEXT_CHARS);
+
 /** Directory of the registry and the module's spool. */
 export function stateDirOf(env = process.env) {
   return env.OMC_JEV_LOG_DIR || join(homedir(), '.omc', 'state', 'jev');
 }
 
 const safeName = (s) => String(s ?? '').replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 80);
+
+// The directory name of a session in compaction-archive: the same as archiveSegment of hooks/jev-compaction.mjs (an id that had to change, a Windows device name or an id of
+// more than 80 characters gets a hash of the original, so two ids never share a directory).
+const archiveFnv = (text, seed = 0x811c9dc5) => {
+  let h = seed;
+  for (let i = 0; i < text.length; i++) { h ^= text.charCodeAt(i); h = Math.imul(h, 0x01000193) >>> 0; }
+  return h.toString(16).padStart(8, '0');
+};
+function archiveSegment(id) {
+  const raw = String(id ?? '');
+  if (!raw) return '';
+  const clean = raw.replace(/[^A-Za-z0-9_-]/g, '_');
+  if (clean === raw && clean.length <= 80 && !/^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])$/i.test(clean)) return clean;
+  return `${clean.slice(0, 63)}-${archiveFnv(raw) + archiveFnv(raw, 0x050c5d1f)}`;
+}
 const oneLine = (s, max) => { const t = String(s ?? '').replace(/\s+/g, ' ').trim(); return t.length > max ? t.slice(0, max - 1) + '…' : t; };
 const sleepSync = (ms) => { try { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); } catch { /* no wait */ } };
 
@@ -91,7 +164,7 @@ function writeAtomic(path, text) {
 
 function readJson(path, fallback) {
   for (let attempt = 0; attempt < 3; attempt++) {
-    try { return JSON.parse(readFileSync(path, 'utf8')); } catch (error) { if (error?.code === 'ENOENT') return fallback; sleepSync(3); }
+    try { return JSON.parse(readRegularFile(path)); } catch (error) { if (error?.code === 'ENOENT') return fallback; sleepSync(3); }
   }
   return fallback;
 }
@@ -148,33 +221,33 @@ export function recordCompactionState(kind, data, env = process.env) {
       } else if (SHELL_TOOLS.has(tool) && typeof input.command === 'string' && GIT_CHANGE.test(input.command)) {
         events.push({ t: 'git', v: oneLine(maskSecrets(input.command, { keepGitHashes: true }), 200) });
       } else if (tool === 'TodoWrite' && Array.isArray(input.todos)) {
-        events.push({ t: 'tasks', v: input.todos.filter((x) => x && x.status !== 'completed').slice(0, MAX_TASKS).map((x) => ({ text: oneLine(x.content ?? x.activeForm, 150), status: String(x.status ?? '') })) });
+        events.push({ t: 'tasks', v: input.todos.filter((x) => x && x.status !== 'completed').slice(0, taskRecordCap(env)).map((x) => ({ text: taskText(x.content ?? x.activeForm, env), status: String(x.status ?? '') })) });
       } else if (/(^|__)update_plan$/.test(tool) && Array.isArray(input.items)) {
-        events.push({ t: 'tasks', v: input.items.filter((x) => x && x.status !== 'completed').slice(0, MAX_TASKS).map((x) => ({ text: oneLine(x.content, 150), status: String(x.status ?? '') })) });
+        events.push({ t: 'tasks', v: input.items.filter((x) => x && x.status !== 'completed').slice(0, taskRecordCap(env)).map((x) => ({ text: taskText(x.content, env), status: String(x.status ?? '') })) });
       } else if (tool === 'TaskCreate' && (input.subject || input.description)) {
-        events.push({ t: 'task+', id: taskIdOf(data.tool_response) ?? null, text: oneLine(input.subject || input.description, 150) });
+        events.push({ t: 'task+', id: taskIdOf(data.tool_response) ?? null, text: taskText(input.subject || input.description, env) });
       } else if (tool === 'TaskUpdate' && input.taskId !== undefined) {
-        events.push({ t: 'task~', id: String(input.taskId), status: String(input.status ?? ''), ...(input.subject ? { text: oneLine(input.subject, 150) } : {}) });
+        events.push({ t: 'task~', id: String(input.taskId), status: String(input.status ?? ''), ...(input.subject ? { text: taskText(input.subject, env) } : {}) });
       }
     }
     if (!events.length) return;
     mkdirSync(dirname(path), { recursive: true });
-    appendFileSync(path, events.map((ev) => JSON.stringify(ev)).join('\n') + '\n', 'utf8');
+    appendRegularFile(path, events.map((ev) => JSON.stringify(ev)).join('\n') + '\n');
   } catch { /* the registry never breaks a hook */ }
 }
 
-/** The registry folded from its event file: {files, git, tasks, error}, or undefined without a file. */
-export function foldRegistry(sessionId, agentId, env = process.env) {
+/** The registry folded from its event file: {files, git, tasks, error}, its lists within `budgets`, or undefined without a file. */
+export function foldRegistry(sessionId, agentId, env = process.env, budgets = REFERENCE_BUDGETS) {
   let text;
-  try { text = readFileSync(registryPath(sessionId, agentId, env), 'utf8'); } catch { return undefined; }
+  try { text = readRegularFile(registryPath(sessionId, agentId, env)); } catch { return undefined; }
   const reg = { files: [], git: [], tasks: [], error: null };
   for (const line of text.split('\n').slice(-MAX_REGISTRY_LINES)) {
     let ev;
     try { ev = JSON.parse(line); } catch { continue; }
-    if (ev.t === 'file') reg.files = reg.files.filter((p) => p !== ev.v).concat(ev.v).slice(-MAX_FILES);
-    else if (ev.t === 'git') reg.git = reg.git.concat(ev.v).slice(-MAX_GIT);
-    else if (ev.t === 'tasks' && Array.isArray(ev.v)) reg.tasks = ev.v;
-    else if (ev.t === 'task+') reg.tasks = reg.tasks.filter((x) => !ev.id || x.id !== ev.id).concat({ ...(ev.id ? { id: ev.id } : {}), text: ev.text, status: 'pending' }).slice(-MAX_TASKS);
+    if (ev.t === 'file') reg.files = reg.files.filter((p) => p !== ev.v).concat(ev.v).slice(-budgets.files);
+    else if (ev.t === 'git') reg.git = reg.git.concat(ev.v).slice(-budgets.git);
+    else if (ev.t === 'tasks' && Array.isArray(ev.v)) reg.tasks = ev.v.slice(0, budgets.tasks); // the first tasks of a list stay
+    else if (ev.t === 'task+') reg.tasks = reg.tasks.filter((x) => !ev.id || x.id !== ev.id).concat({ ...(ev.id ? { id: ev.id } : {}), text: ev.text, status: 'pending' }).slice(-budgets.tasks);
     else if (ev.t === 'task~') {
       if (ev.status === 'completed' || ev.status === 'deleted') reg.tasks = reg.tasks.filter((x) => x.id !== ev.id);
       else reg.tasks = reg.tasks.map((x) => (x.id === ev.id ? { ...x, ...(ev.status ? { status: ev.status } : {}), ...(ev.text ? { text: ev.text } : {}) } : x));
@@ -186,9 +259,9 @@ export function foldRegistry(sessionId, agentId, env = process.env) {
 
 const STATUS_LABEL = { in_progress: 'in progress', pending: 'pending' };
 
-/** The registry as text for the model, at most REGISTRY_CHARS characters; '' when there is nothing to say. */
-export function renderRegistry(sessionId, agentId, env = process.env, writers) {
-  const reg = foldRegistry(sessionId, agentId, env);
+/** The registry as text for the model, at most `budgets.chars` characters (REGISTRY_CHARS by default); '' when there is nothing to say. */
+export function renderRegistry(sessionId, agentId, env = process.env, writers, budgets = REFERENCE_BUDGETS) {
+  const reg = foldRegistry(sessionId, agentId, env, budgets);
   if (!reg) return '';
   const lines = [];
   if (reg.tasks.length) lines.push('Open tasks: ' + reg.tasks.map((x) => `[${STATUS_LABEL[x.status] || x.status || '?'}] ${x.text}`).join('; '));
@@ -203,11 +276,11 @@ export function renderRegistry(sessionId, agentId, env = process.env, writers) {
   for (;;) { // drop the oldest changed files first until the text fits
     const fileLine = files.length ? [`Changed files (newest last): ${files.join('; ')}`] : [];
     text = [head, ...lines, ...fileLine].join('\n');
-    if (text.length <= REGISTRY_CHARS || !files.length) break;
+    if (text.length <= budgets.chars || !files.length) break;
     files.shift();
   }
-  if (writers) return writers.fitLines(text, REGISTRY_CHARS);
-  return text.length > REGISTRY_CHARS ? text.slice(0, REGISTRY_CHARS - 1) + '…' : text;
+  if (writers) return writers.fitLines(text, budgets.chars);
+  return text.length > budgets.chars ? text.slice(0, budgets.chars - 1) + '\u2026' : text;
 }
 
 function appendRows(logDir, rows, env = process.env) {
@@ -217,7 +290,7 @@ function appendRows(logDir, rows, env = process.env) {
     const compactionPath = join(logDir, 'compaction.jsonl');
     // Apply the rotation limit to the compaction log like other Jev logs (OMC_JEV_LOG_MAX_MB)
     rotateJevLog(compactionPath, resolveJevLogMaxBytes(env));
-    appendFileSync(compactionPath, rows.map((r) => JSON.stringify(r)).join('\n') + '\n', 'utf8');
+    appendRegularFile(compactionPath, rows.map((r) => JSON.stringify(r)).join('\n') + '\n');
     return true;
   } catch { return false; }
 }
@@ -233,7 +306,7 @@ function startedBeforeModule(transcriptPath) {
   if (!transcriptPath) return false;
   let head = '';
   try {
-    const fd = openSync(transcriptPath, 'r');
+    const fd = openRegularFile(transcriptPath);
     try { const buf = Buffer.alloc(65536); head = buf.toString('utf8', 0, readSync(fd, buf, 0, buf.length, 0)); } finally { closeSync(fd); }
   } catch { return false; }
   const m = /"timestamp"\s*:\s*"([^"]+)"/.exec(head);
@@ -291,7 +364,7 @@ export function sweepPastes(sessionId, now = Date.now(), env = process.env) {
     try {
       const marker = join(root, current, '.compaction');
       if (lstatSync(join(root, current)).isDirectory()) {
-        writeFileSync(marker, `${new Date(now).toISOString()}\n`);
+        writeRegularFile(marker, `${new Date(now).toISOString()}\n`);
         utimesSync(marker, new Date(now), new Date(now));
       }
     } catch { /* no directory of this session */ }
@@ -308,13 +381,104 @@ export function sweepPastes(sessionId, now = Date.now(), env = process.env) {
   return removed;
 }
 
+/** OMC_JEV_ARCHIVE_DAYS: days a session directory of compaction-archive is kept, a whole number from 1 to 99999 (unset or empty: the default); 0 or any other value: no removal. */
+export function archiveDays(env = process.env) {
+  const raw = String(env.OMC_JEV_ARCHIVE_DAYS ?? '').trim();
+  if (!raw) return ARCHIVE_DAYS_DEFAULT;
+  return /^[1-9]\d{0,4}$/.test(raw) ? Number(raw) : 0;
+}
+
+// "old" when every plain file of the directory changed before the cutoff (the marker first), "new" when one is newer or the directory cannot be read, "stop" when `stop()` says the budget is
+// over during the check (the directory waits for the next start).
+function archiveFilesAge(dir, cutoff, stop) {
+  try {
+    const names = readdirSync(dir).sort((a, b) => (a === ARCHIVE_MARKER ? -1 : b === ARCHIVE_MARKER ? 1 : 0));
+    for (const f of names) {
+      if (stop()) return 'stop';
+      const st = lstatSync(join(dir, f));
+      if (st.isFile() && st.mtimeMs >= cutoff) return 'new';
+    }
+    return 'old';
+  } catch { return 'new'; }
+}
+
+const insideDir = (path, dir) => path.toLowerCase().startsWith(dir.toLowerCase().replace(/[\\/]+$/, '') + sep);
+
+/**
+ * Removes the session directories of compaction-archive whose newest file is older than OMC_JEV_ARCHIVE_DAYS days: the directory is renamed to <name>.<random>.removing, its plain files are
+ * removed, then the empty directory. Never the current session's directory, never a link (not followed, not removed), nothing outside the root (the real path stays inside it), nothing
+ * without the current session's id. A directory already renamed is finished first, whatever its age. At most `budgetMs` of work (at least one file); the rest waits for the next start.
+ * Returns the counts, or undefined when the retention is off, there is no root or no session id.
+ */
+export function sweepArchive(sessionId, now = Date.now(), env = process.env, budgetMs = ARCHIVE_SWEEP_MS) {
+  const days = archiveDays(env);
+  if (!days || !sessionId) return undefined;
+  const t0 = performance.now();
+  const root = join(stateDirOf(env), 'compaction-archive');
+  let realRoot;
+  try {
+    if (lstatSync(root).isSymbolicLink()) return undefined;
+    realRoot = realpathSync(root);
+  } catch { return undefined; }
+  const out = { days, removed_dirs: 0, removed_files: 0, removed_bytes: 0, links_skipped: 0, stopped: false, ms: 0 };
+  const over = () => performance.now() - t0 >= budgetMs;
+  const current = archiveSegment(sessionId);
+  const cutoff = now - days * 24 * 3600_000;
+  let names = [];
+  try { names = readdirSync(root).sort(); } catch { return undefined; }
+  const queue = names.filter((n) => n.endsWith(ARCHIVE_DOOMED));
+  let checked = 0; // directories whose files were checked: the first check always runs
+  for (const n of names) {
+    if (n.endsWith(ARCHIVE_DOOMED) || n === current) continue;
+    let st;
+    try { st = lstatSync(join(root, n)); } catch { continue; }
+    if (st.isSymbolicLink()) { out.links_skipped++; continue; }
+    if (!st.isDirectory() || st.mtimeMs >= cutoff) continue;
+    const age = archiveFilesAge(join(root, n), cutoff, () => over() && (checked > 0 || out.removed_files > 0));
+    checked++;
+    if (age === 'stop') { out.stopped = true; break; }
+    if (age === 'old') queue.push(n);
+  }
+  for (let q = 0; q < queue.length; q++) {
+    const n = queue[q];
+    let dir = join(root, n);
+    try {
+      const st = lstatSync(dir);
+      if (st.isSymbolicLink()) { out.links_skipped++; continue; }
+      if (!st.isDirectory() || !insideDir(realpathSync(dir), realRoot)) continue;
+      if (!n.endsWith(ARCHIVE_DOOMED)) {
+        const doomed = `${dir}.${Math.random().toString(36).slice(2, 8)}${ARCHIVE_DOOMED}`;
+        renameSync(dir, doomed);
+        dir = doomed;
+      }
+      let left = 0;
+      let halted = false;
+      for (const f of readdirSync(dir)) {
+        if (over() && (out.removed_files || out.removed_dirs)) { out.stopped = true; halted = true; break; }
+        const p = join(dir, f);
+        const fst = lstatSync(p);
+        if (fst.isSymbolicLink()) { out.links_skipped++; left++; continue; }
+        if (!fst.isFile()) { left++; continue; }
+        unlinkSync(p);
+        out.removed_files++;
+        out.removed_bytes += fst.size;
+      }
+      if (halted) break;
+      if (!left) { rmdirSync(dir); out.removed_dirs++; }
+    } catch { /* in use or removed meanwhile: the next start tries again */ }
+    if (over()) { out.stopped = out.stopped || q < queue.length - 1; break; }
+  }
+  out.ms = Math.round(performance.now() - t0);
+  return out;
+}
+
 // The session's spool files: [{name, record}], record undefined for an unreadable file.
 function readSpool(spoolDir, sessionId) {
   let names = [];
   try { names = readdirSync(spoolDir).filter((n) => n.startsWith(`${safeName(sessionId)}--`) && n.endsWith('.json')).sort(); } catch { return []; }
   return names.map((name) => {
     let record;
-    try { record = JSON.parse(readFileSync(join(spoolDir, name), 'utf8')); } catch { record = undefined; }
+    try { record = JSON.parse(readRegularFile(join(spoolDir, name))); } catch { record = undefined; }
     return { name, record: record && typeof record === 'object' ? record : undefined };
   });
 }
@@ -367,7 +531,8 @@ export function afterSessionStart(data, { logDir, writers } = {}, env = process.
         if (noteMissing(stateDir, now)) out.systemMessage = MISSING_MESSAGE;
       }
       if (!claimed || claimed.record.result !== 'jev') {
-        const text = renderRegistry(sessionId, agent, env, writers);
+        const budgets = registryByWindowOn(env) && claimed ? registryBudgets(claimed.record.window) : undefined;
+        const text = renderRegistry(sessionId, agent, env, writers, budgets);
         if (text) out.context = text;
       }
     }
@@ -378,7 +543,16 @@ export function afterSessionStart(data, { logDir, writers } = {}, env = process.
       sweep(spoolDir, now);
       sweep(join(stateDir, 'compaction-registry'), now);
     }
-    if (data.source !== 'compact') sweepPastes(sessionId, now, env);
+    if (data.source !== 'compact') {
+      sweepPastes(sessionId, now, env);
+      // The archive's retention never changes what the hook outputs; a row says what it removed (a link or a subdirectory that stays is no news at the next start).
+      try {
+        const swept = sweepArchive(sessionId, now, env);
+        if (swept && (swept.removed_dirs || swept.removed_files || swept.stopped)) {
+          appendRows(target, [{ ts: new Date(now).toISOString(), point: POINT, event: 'archive_retention', session_id: sessionId, agent_id: null, ...swept }], env);
+        }
+      } catch { /* retention never changes the hook output */ }
+    }
     return out;
   } catch { return {}; }
 }

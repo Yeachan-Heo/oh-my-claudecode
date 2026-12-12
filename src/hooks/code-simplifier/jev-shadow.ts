@@ -47,7 +47,8 @@ export function computeSimplifierTriggerTwin(
 /**
  * Record the shadow comparison for one stop event and return the decision
  * (twin in shadow/off mode, Jev-mapped in active mode). With no
- * TYPESAFE_API_KEY (or OMC_JEV not naming this point) the resolver
+ * TYPESAFE_API_KEY and no literal loopback endpoint (or OMC_JEV not naming
+ * this point) the resolver
  * short-circuits: zero HTTP calls, no logging, same decision. Jev errors
  * degrade inside the resolver and fall back to the twin.
  */

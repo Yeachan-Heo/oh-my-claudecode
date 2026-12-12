@@ -21,12 +21,13 @@ import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 // The closed vocabularies of the journal rows, as the denial counter writes them (scripts/lib/jev-denial-counter.mjs and the
-// handoff rows of scripts/lib/jev-handoff.mjs in the session guards change). They are a copy on purpose: the tool runs from a
-// plain repository checkout and must not import the hook library, so it also works on a machine that has only the journal.
-export const KINDS = ['denial', 'release', 'state', 'outcome', 'handoff'];
-export const RESULTS = ['denied', 'passed'];
+// handoff rows of scripts/lib/jev-handoff.mjs in the session guards change) and as the ultragoal Stop writes its release and
+// end rows (scripts/persistent-mode.mjs). They are a copy on purpose: the tool runs from a plain repository checkout and
+// must not import the hook library, so it also works on a machine that has only the journal.
+export const KINDS = ['denial', 'release', 'state', 'outcome', 'handoff', 'end'];
+export const RESULTS = ['denied', 'passed', 'blocked'];
 export const HANDOFF_EVENTS = ['warning', 'handoff-allowed', 'handoff-subagent', 'handoff-refused', 'handed-over-refused']; // the "action" of a handoff row
-export const REASON_CODES = ['guard_denial'];
+export const REASON_CODES = ['guard_denial', 'timeout', 'stop_release'];
 export const STATES = ['ok', 'broken', 'nan', 'lock-unavailable'];
 const DECISION_KINDS = ['denial', 'release', 'state']; // the decision rows; one outcome row references each of them
 
@@ -43,13 +44,17 @@ export function validateRow(w) {
   if (w.session_id !== null && typeof w.session_id !== 'string') errors.push('session_id');
   if (w.agent_id !== null && typeof w.agent_id !== 'string') errors.push('agent_id');
   if (w.truncated !== undefined && w.truncated !== true) errors.push('truncated');
-  if (DECISION_KINDS.includes(w.kind)) {
+  if (DECISION_KINDS.includes(w.kind) || w.kind === 'end') {
     if (typeof w.guard !== 'string' || !w.guard) errors.push('guard');
     if (typeof w.key !== 'string' || !/^[0-9a-f]{16}$/.test(w.key)) errors.push('key');
-    if (w.n !== null && typeof w.n !== 'number') errors.push('n');
-    if (w.sessionCount !== null && typeof w.sessionCount !== 'number') errors.push('sessionCount');
-    if (typeof w.k !== 'number' || w.k < 1) errors.push('k');
-    if (typeof w.maxSession !== 'number' || w.maxSession < 1) errors.push('maxSession');
+    if (w.kind === 'end') { // closes a series of Stop blocks: the count of its blocks, no counter fields (n, k, maxSession)
+      if (typeof w.sessionCount !== 'number') errors.push('sessionCount');
+    } else {
+      if (w.n !== null && typeof w.n !== 'number') errors.push('n');
+      if (w.sessionCount !== null && typeof w.sessionCount !== 'number') errors.push('sessionCount');
+      if (typeof w.k !== 'number' || w.k < 1) errors.push('k');
+      if (typeof w.maxSession !== 'number' || w.maxSession < 1) errors.push('maxSession');
+    }
     if (![0, 1, 2].includes(w.degree)) errors.push('degree');
     if (!RESULTS.includes(w.result)) errors.push('result');
     if (typeof w.action !== 'string' || !w.action) errors.push('action');
@@ -104,6 +109,10 @@ const percentile = (data, p) => {
   return s[Math.min(s.length, Math.max(1, Math.ceil((p / 100) * s.length))) - 1];
 };
 
+// A count per value read from the journal (a degree or a result): the value is the key, so the object has no prototype
+// (a value such as __proto__ or constructor is plain data) and a count is read as an own property only.
+const countOf = (counts, value) => (Object.hasOwn(counts, value) ? counts[value] : 0);
+
 const subjectOf = (w) => (w.session_id ? `session ${w.session_id}${w.agent_id ? `/${w.agent_id}` : ''}` : 'no-subject');
 
 /** Aggregation of one group of rows (a kind group or a subject group). */
@@ -121,11 +130,11 @@ export function summarizeRows(rows) {
   // Second pass: process all rows and match outcomes to decisions
   for (const w of rows) {
     for (const [map, g] of [[byKind, w.kind || '?'], [bySubject, subjectOf(w)]]) {
-      if (!map.has(g)) map.set(g, { count: 0, degree: {}, result: {}, keys: new Set() });
+      if (!map.has(g)) map.set(g, { count: 0, degree: Object.create(null), result: Object.create(null), keys: new Set() });
       const group = map.get(g);
       group.count += 1;
-      if (w.degree !== undefined) group.degree[w.degree] = (group.degree[w.degree] || 0) + 1;
-      if (w.result !== undefined) group.result[w.result] = (group.result[w.result] || 0) + 1;
+      if (w.degree !== undefined) group.degree[w.degree] = countOf(group.degree, w.degree) + 1;
+      if (w.result !== undefined) group.result[w.result] = countOf(group.result, w.result) + 1;
       if (typeof w.key === 'string' && w.key) group.keys.add(w.key);
     }
     if (w.kind === 'outcome' && typeof w.ref === 'string' && decisions.has(w.ref) && typeof w.ts_ms === 'number') {
