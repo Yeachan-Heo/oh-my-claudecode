@@ -2417,7 +2417,7 @@ export async function runWorkerLaunchBootstrap(value: unknown): Promise<WorkerLa
           : invocation.providerGateFd === undefined
             ? 'inherit'
             : ['inherit', 'inherit', 'inherit', 'pipe'],
-        detached: process.platform !== 'win32' && !isHerdrPaneId(spec.pane_id),
+        detached: process.platform !== 'win32',
       });
       let settled = false;
       let providerPid: number | null = null;
@@ -2656,17 +2656,18 @@ export async function runWorkerLaunchBootstrap(value: unknown): Promise<WorkerLa
               if (retryResult !== 'terminated' && retryResult !== 'already-dead') return false;
               return await waitForProcessGroupAbsence(launchGroup.processGroupId, Date.now() + 2_000);
             } else if (providerPid && providerStartIdentity) {
-              // PID-only termination for herdr panes (detached:false)
+              // Process-group termination for herdr panes: kill the process group including descendants
               try {
                 const liveness = await isProcessIdentityLive(providerPid, providerStartIdentity);
                 if (liveness === 'dead') return true;
                 if (liveness === 'live') {
                   try {
-                    process.kill(providerPid, 'SIGTERM');
+                    // Send signal to process group: -pid sends to pgid=pid for detached processes
+                    process.kill(-providerPid, 'SIGTERM');
                   } catch {
                     // Process may have already exited
                   }
-                  // Wait for PID absence
+                  // Wait for process group absence
                   const deadline = Date.now() + 2_000;
                   while (Date.now() < deadline && isProcessAlive(providerPid)) {
                     await new Promise(resolve => setTimeout(resolve, 50));
@@ -2674,7 +2675,7 @@ export async function runWorkerLaunchBootstrap(value: unknown): Promise<WorkerLa
                   if (!isProcessAlive(providerPid)) return true;
                   // Force kill if still alive
                   try {
-                    process.kill(providerPid, 'SIGKILL');
+                    process.kill(-providerPid, 'SIGKILL');
                   } catch {
                     // Process may have already exited
                   }
@@ -2718,7 +2719,7 @@ export async function runWorkerLaunchBootstrap(value: unknown): Promise<WorkerLa
           });
           return completed;
         } else if (child.pid && providerStartIdentity && !launchGroup) {
-          // Herdr pane case (detached:false): terminate by specific PID only
+          // Herdr pane case: kill the shell process group (which includes provider descendants)
           try {
             const pid = child.pid; // Capture for closure
             terminationResult ??= (async () => {
@@ -2726,11 +2727,12 @@ export async function runWorkerLaunchBootstrap(value: unknown): Promise<WorkerLa
               if (liveness === 'dead') return 'already-dead';
               if (liveness === 'live') {
                 try {
-                  process.kill(pid, 'SIGTERM');
+                  // Send signal to process group: -pid sends to pgid=pid for detached processes
+                  process.kill(-pid, 'SIGTERM');
                 } catch {
                   // Process may have already exited
                 }
-                // Wait for PID absence
+                // Wait for process group absence
                 const deadline = Date.now() + 2_000;
                 while (Date.now() < deadline && isProcessAlive(pid)) {
                   await new Promise(resolve => setTimeout(resolve, 50));
@@ -2738,7 +2740,7 @@ export async function runWorkerLaunchBootstrap(value: unknown): Promise<WorkerLa
                 if (!isProcessAlive(pid)) return 'terminated';
                 // Force kill if still alive
                 try {
-                  process.kill(pid, 'SIGKILL');
+                  process.kill(-pid, 'SIGKILL');
                 } catch {
                   // Process may have already exited
                 }
