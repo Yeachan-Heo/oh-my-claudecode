@@ -1,6 +1,8 @@
 #!/usr/bin/env node
 import * as esbuild from 'esbuild';
 import { mkdir } from 'fs/promises';
+import console from 'node:console';
+import process from 'node:process';
 
 const watchMode = process.argv.includes('--watch');
 const outfile = 'bridge/cli.cjs';

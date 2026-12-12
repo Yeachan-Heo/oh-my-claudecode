@@ -63,22 +63,24 @@ const allTools: ToolDef[] = [
 // Read OMC_DISABLE_TOOLS once at startup and filter tools accordingly
 const enabledTools: ToolDef[] = filterDisabledTools(allTools);
 
-// Lazy-initialized server to defer SDK imports until first use (avoids require(esm) errors)
-let _omcToolsServerCache: any = null;
+type ToolsServer = ReturnType<typeof import('@anthropic-ai/claude-agent-sdk').createSdkMcpServer>;
 
 /**
  * Initialize the OMC tools server by dynamically importing the Agent SDK.
  * This is deferred from module load time to preserve ESM loading in CJS bundles.
  */
 async function initializeOmcToolsServer() {
-  if (_omcToolsServerCache !== null) {
-    return _omcToolsServerCache;
+  if (omcToolsServer !== null) {
+    return omcToolsServer;
   }
 
   // Dynamic import to preserve ESM loading for the external Agent SDK
   const { createSdkMcpServer, tool } = await import(
     "@anthropic-ai/claude-agent-sdk"
   );
+
+  // Another caller may have finished initialization while the SDK was loading.
+  if (omcToolsServer !== null) return omcToolsServer;
 
   // Convert to SDK tool format
   // The SDK's tool() expects a ZodRawShape directly (not wrapped in z.object())
@@ -92,13 +94,13 @@ async function initializeOmcToolsServer() {
   );
 
   // Create and cache the server
-  _omcToolsServerCache = createSdkMcpServer({
+  omcToolsServer = createSdkMcpServer({
     name: "t",
     version: "1.0.0",
     tools: sdkTools,
   });
 
-  return _omcToolsServerCache;
+  return omcToolsServer;
 }
 
 /**
@@ -119,13 +121,11 @@ export async function getOmcToolsServer() {
  * Tools will be available as mcp__t__<tool_name>.
  * Tools in disabled groups (via OMC_DISABLE_TOOLS) are excluded at startup.
  */
-export let omcToolsServer: any = null;
+export let omcToolsServer: ToolsServer | null = null;
 
 // Initialize on first import for backward compatibility with existing code
 // This runs asynchronously and doesn't block module load
-initializeOmcToolsServer().then((server) => {
-  omcToolsServer = server;
-}).catch((err) => {
+initializeOmcToolsServer().catch((err) => {
   // If initialization fails, log it but don't crash module load
   // The error will be caught when someone tries to actually use the server
   if (process.env.DEBUG) {
@@ -230,5 +230,5 @@ export function _getAllToolNamesForTests(options?: ToolNameFilterOptions): strin
  * This is a synchronous check for tests and other code that needs to know if the server is ready.
  */
 export function isOmcToolsServerReady(): boolean {
-  return _omcToolsServerCache !== null && omcToolsServer !== null;
+  return omcToolsServer !== null;
 }
