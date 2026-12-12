@@ -142,6 +142,43 @@ describe("HUD payload estimate", () => {
     }
   });
 
+  it("excludes only complete local records if the transcript shrinks mid-scan", () => {
+    const dir = mkdtempSync(join(tmpdir(), "omc-payload-est-"));
+    const { readSync } = fs;
+    const spy = vi.spyOn(fs, "readSync");
+    try {
+      const transcriptPath = join(dir, "transcript.jsonl");
+      const complete = '{"type":"api-request"}\n';
+      const live = '{"type":"user","text":"live"}\n';
+      const interrupted = '{"type":"api-request-blob","blob":"unread tail"}\n';
+      writeFileSync(transcriptPath, complete + live + interrupted);
+      const target = fs.statSync(transcriptPath);
+      const cut = Buffer.byteLength(complete + live + '{"type":"api-request');
+      const reads: number[] = [];
+      spy.mockImplementation((...args) => {
+        const { dev, ino } = fs.fstatSync(args[0]);
+        if (dev !== target.dev || ino !== target.ino) return readSync(...args);
+        if (reads.at(-1) === 0) throw new Error("Retried read after EOF");
+        const bytes = readSync(...args);
+        reads.push(bytes);
+        // Truncate after the boundary scan, leaving a matching but unfinished line.
+        if (bytes === target.size) truncateSync(transcriptPath, cut);
+        return bytes;
+      });
+      syncBuiltinESMExports();
+
+      const estimate = estimatePayloadFromTranscriptPath(transcriptPath);
+      expect(reads.slice(-2)).toEqual([cut, 0]);
+      expect(estimate?.estimatedBytes).toBe(
+        Buffer.byteLength(live + interrupted),
+      );
+    } finally {
+      spy.mockRestore();
+      syncBuiltinESMExports();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it.each([
     { type: "api-request-blob", local: true },
     { type: "api-requesX", local: false },
