@@ -40,15 +40,36 @@ function installDrainHooks(hooks: string, scratch: string, ref: string, lock: st
   writeFileSync(join(bin, 'git'), `#!/bin/sh
 PATH="$OMC_DRAIN_GIT_PATH"
 unset OMC_DRAIN_GIT_PATH
-case "$1" in
-  update-ref|symbolic-ref|reset|checkout|switch|merge|commit|branch|rebase|cherry-pick|revert|pull|fetch) ;;
-  *) exec git "$@" ;;
-esac
-if [ "$(git rev-parse --absolute-git-dir)" -ef ${pathArg(dirname(scratch))} ] &&
-   [ "$(git rev-parse --git-path hooks/)" -ef ${pathArg(hooks)} ]; then
-  export OMC_DRAIN_PARENT_CONFIG="$GIT_CONFIG_PARAMETERS"
-  exec git -c core.hooksPath=${pathArg(proxy)} "$@"
-fi
+# Rotate global options behind the command, preserving argument boundaries.
+# Probe with exactly those options so -C and config overrides apply too.
+same_hooks() {
+  shift "$remaining"
+  [ "$(git "$@" rev-parse --absolute-git-dir)" -ef ${pathArg(dirname(scratch))} ] &&
+  [ "$(git "$@" rev-parse --path-format=absolute --git-path hooks/)" -ef ${pathArg(hooks)} ]
+}
+track_writer() {
+  remaining=$#
+  while [ "$remaining" -gt 0 ]; do
+    case "$1" in
+      -C|-c|--git-dir|--work-tree|--namespace|--config-env|--super-prefix)
+        [ "$remaining" -ge 2 ] || return
+        set -- "$@" "$1" "$2"; shift 2
+        remaining=$((remaining-2))
+        ;;
+      -*) set -- "$@" "$1"; shift; remaining=$((remaining-1)) ;;
+      update-ref|symbolic-ref|reset|checkout|switch|merge|commit|branch|rebase|cherry-pick|revert|pull|fetch|tag|notes|stash|am)
+        same_hooks "$@" || return
+        set -- "$@" -c omc.drainProxy=true -c core.hooksPath=${pathArg(proxy)}
+        while [ "$remaining" -gt 0 ]; do
+          set -- "$@" "$1"; shift; remaining=$((remaining-1))
+        done
+        export OMC_DRAIN_NESTED=1
+        exec git "$@" ;;
+      *) return ;;
+    esac
+  done
+}
+track_writer "$@"
 exec git "$@"
 `, { mode: 0o700 });
   const capture = `if [ "$1" = prepared ] && [ "$GIT_DIR" -ef ${pathArg(dirname(scratch))} ]; then
@@ -62,6 +83,10 @@ exec git "$@"
     case "$name" in
       ${shellQuote(ref)}) pin ${pathArg(lock)} leader; pin "$GIT_DIR/HEAD.lock" HEAD ;;
       HEAD|ORIG_HEAD|AUTO_MERGE) pin "$GIT_DIR/$name.lock" "$name" ;;
+      refs/*)
+        path=$(git rev-parse --git-path "$name.lock") || exit 1
+        mkdir -p "$scratch/\${name%/*}" || exit 1
+        pin "$path" "$name" ;;
     esac
   done < "$input"
   exec < "$input"
@@ -75,8 +100,13 @@ fi
     // Git exports its -c overrides to hooks. Nested Git calls in the user's
     // hook must see the caller's configuration, including the real hooks path.
     writeFileSync(join(proxy, name), `#!/bin/sh
-${preamble}export GIT_CONFIG_PARAMETERS="$OMC_DRAIN_PARENT_CONFIG"
-unset OMC_DRAIN_PARENT_CONFIG
+${preamble}if [ "$OMC_DRAIN_NESTED" = 1 ]; then
+  # Keep Git's own quoting of the nested caller's -c and --config-env values.
+  export GIT_CONFIG_PARAMETERS="\${GIT_CONFIG_PARAMETERS%\\'omc.drainProxy\\'*}"
+else
+  export GIT_CONFIG_PARAMETERS="$OMC_DRAIN_PARENT_CONFIG"
+fi
+unset OMC_DRAIN_PARENT_CONFIG OMC_DRAIN_NESTED
 export OMC_DRAIN_GIT_PATH="$PATH"
 export PATH="$(cd ${pathArg(bin)} && pwd):$PATH"
 exec ${pathArg(original)} "$@"
@@ -89,6 +119,20 @@ function sameFile(a: string, b: string): boolean {
   const left = lstatSync(a, { bigint: true, throwIfNoEntry: false });
   const right = lstatSync(b, { bigint: true, throwIfNoEntry: false });
   return !!left?.isFile() && !!right?.isFile() && left.ino !== 0n && left.ino === right.ino && left.dev === right.dev;
+}
+
+function releaseRefPins(scratch: string, prefix = 'refs'): void {
+  const directory = join(scratch, prefix);
+  if (!lstatSync(directory, { throwIfNoEntry: false })?.isDirectory()) return;
+  for (const entry of readdirSync(directory, { withFileTypes: true })) {
+    const name = `${prefix}/${entry.name}`;
+    if (entry.isDirectory()) releaseRefPins(scratch, name);
+    if (!entry.isFile() || !name.endsWith('-pin')) continue;
+    const dir = dirname(scratch);
+    const root = /^refs\/(bisect|worktree|rewritten)\//.test(name) ? dir : commonDir(dir);
+    const lock = checkoutFile(root, name.slice(0, -4) + '.lock');
+    if (lock && sameFile(join(scratch, name), lock)) unlinkSync(lock);
+  }
 }
 
 function exited(pid: number, group = false): boolean {
@@ -125,6 +169,7 @@ function releaseReservation(scratch: string, leaderLock?: string): void {
   const lock = join(dirname(scratch), 'index.lock');
   if (sameFile(owner, lock)) {
     if (leaderLock) {
+      releaseRefPins(scratch);
       for (const name of ['leader', 'HEAD', 'ORIG_HEAD', 'AUTO_MERGE']) {
         const path = name === 'leader' ? leaderLock : join(dirname(scratch), name + '.lock');
         if (sameFile(join(scratch, name + '-pin'), path)) unlinkSync(path);
