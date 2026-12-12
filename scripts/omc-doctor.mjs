@@ -1739,6 +1739,39 @@ const guide = () => {
   console.log(found.trimEnd());
 };
 
+// == contained-fs native module ==
+// Check if the native contained-fs module is built and available.
+// The module is built by scripts/build-contained-fs.mjs during postinstall.
+const containedFs = () => {
+  let directory = path.dirname(fileURLToPath(import.meta.url));
+  for (;;) {
+    const manifest = path.join(directory, 'package.json');
+    if (fs.existsSync(manifest)) {
+      try {
+        const metadata = JSON.parse(fs.readFileSync(manifest, 'utf8'));
+        if (metadata.name === 'oh-my-claude-sisyphus') {
+          const binary = path.join(directory, 'native', `contained-fs-${process.platform}-${process.arch}.node`);
+          if (fs.existsSync(binary)) {
+            console.log(`contained-fs: present at ${binary}`);
+          } else {
+            console.log(`contained-fs: missing at ${binary}`);
+            console.log(`To build it, run: node scripts/build-contained-fs.mjs`);
+          }
+          return;
+        }
+      } catch {
+        // If we can't parse package.json, continue walking up
+      }
+    }
+    const parent = path.dirname(directory);
+    if (parent === directory) {
+      console.log('contained-fs: unable to locate the OMC package');
+      return;
+    }
+    directory = parent;
+  }
+};
+
 // == dispatch ==
 const COMMANDS = {
   step1,
@@ -1748,6 +1781,7 @@ const COMMANDS = {
   'cache-versions': cacheVersions,
   'cache-outdated': () => cacheRepair('outdated'),
   'cache-stale': () => cacheRepair('stale'),
+  'contained-fs': containedFs,
   guide,
 };
 const name = process.argv[2];
