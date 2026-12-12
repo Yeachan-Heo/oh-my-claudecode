@@ -7,7 +7,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, linkSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { hostname } from 'node:os';
 import { dirname, join } from 'node:path';
 
 import {
@@ -22,6 +23,7 @@ import {
   type OrchestratorConfig,
   type OrchestratorHandle,
 } from '../merge-orchestrator.js';
+import { recoverDrainReservation } from '../drain-git.js';
 import { atomicWriteJson } from '../fs-utils.js';
 import { createWorkerWorktree } from '../git-worktree.js';
 
@@ -54,6 +56,17 @@ describe('M6: restart recovery', () => {
 
   function git(cwd: string, ...args: string[]): string {
     return execFileSync('git', args, { cwd, encoding: 'utf-8', stdio: 'pipe' }).trim();
+  }
+
+  function hasExited(pid: number): boolean {
+    try {
+      process.kill(pid, 0);
+    } catch (err) {
+      return (err as NodeJS.ErrnoException).code === 'ESRCH';
+    }
+    if (process.platform !== 'linux') return false;
+    const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+    return stat[stat.lastIndexOf(')') + 2] === 'Z';
   }
 
   function commit(cwd: string, path: string, content: string): string {
@@ -206,7 +219,11 @@ describe('M6: restart recovery', () => {
 
     const workerSha = await fixture.commitFile(worker.name, 'README.md', '# worker edit\n');
     commit(repoRoot, 'README.md', '# leader edit\n');
-    git(repoRoot, 'config', 'merge.keep-leader.driver', 'echo merge-diagnostic && true');
+    const merger = initial.getState().mergerWorktreePath;
+    const dir = git(merger, 'rev-parse', '--absolute-git-dir');
+    git(merger, 'config', 'extensions.worktreeConfig', 'true');
+    git(merger, 'config', '--worktree', `includeIf.gitdir:${dir}.path`, 'merge.conf');
+    git(merger, 'config', '--file', join(dir, 'merge.conf'), 'merge.keep-leader.driver', 'echo merge-diagnostic && true');
     const leaderSha = commit(repoRoot, '.gitattributes', 'README.md merge=keep-leader\n');
     expect(ancestryStatus(workerSha)).toBe(1);
 
@@ -363,6 +380,7 @@ describe('M6: restart recovery', () => {
   });
 
   it.each(['index', 'ORIG_HEAD'])('preserves a merger %s lock held before drain', async (name) => {
+    const base = fixture.getBranchSha(config.leaderBranch);
     const handle = await start();
     await handle.registerWorker('worker-1');
     const sha = await fixture.commitFile('worker-1', 'pending.txt', 'pending work\n');
@@ -371,13 +389,13 @@ describe('M6: restart recovery', () => {
     writeFileSync(lock, 'other writer', { flag: 'wx' });
     const result = await drain(handle);
     expect(readFileSync(lock, 'utf-8')).toBe('other writer');
-    if (name === 'index') {
-      expect(result).toEqual({ unmerged: [{ workerName: 'worker-1', reason: 'git-error' }] });
-      expect(ancestryStatus(sha)).toBe(1);
-    } else {
-      expect(result).toEqual({ unmerged: [] });
-      expect(ancestryStatus(sha)).toBe(0);
-    }
+    expect(result).toEqual({ unmerged: [{ workerName: 'worker-1', reason: 'git-error' }] });
+    expect(ancestryStatus(sha)).toBe(1);
+    rmSync(lock);
+    const retry = await start();
+    await retry.registerWorker('worker-1', base);
+    expect(await drain(retry)).toEqual({ unmerged: [] });
+    expect(ancestryStatus(sha)).toBe(0);
   });
 
   it('preserves checkout hooks and respects a prepared leader update veto during drain', async () => {
@@ -400,6 +418,42 @@ describe('M6: restart recovery', () => {
     expect(existsSync(checkout + '.called')).toBe(true);
     expect(existsSync(hook + '.veto')).toBe(true);
     expect(ancestryStatus(sha)).toBe(1);
+  });
+
+  it.runIf(process.platform === 'linux')('reclaims a zombie-only Git group but preserves a live one', async () => {
+    const handle = await start();
+    const merger = handle.getState().mergerWorktreePath;
+    await drain(handle);
+    const dir = git(merger, 'rev-parse', '--absolute-git-dir');
+    const ref = 'refs/heads/' + config.leaderBranch;
+    const name = 'omc-drain-ABC123';
+    const scratch = join(dir, name);
+    const lock = join(dir, 'index.lock');
+    const owner = spawnSync('git', ['--version']).pid;
+    mkdirSync(scratch);
+    writeFileSync(join(scratch, 'owner'), JSON.stringify({ host: hostname(), pid: owner, name }));
+    linkSync(join(scratch, 'owner'), lock);
+
+    const child = spawn('git', ['hash-object', '--stdin'], { cwd: merger, detached: true });
+    const exited = once(child, 'exit');
+    try {
+      const pid = child.pid!;
+      writeFileSync(join(scratch, 'git-pid'), String(pid));
+      recoverDrainReservation(dir, ref);
+      expect(existsSync(lock)).toBe(true);
+
+      // Keep the event loop synchronous until recovery so Node cannot reap Git yet.
+      child.kill('SIGKILL');
+      const deadline = Date.now() + 2000;
+      while (!hasExited(pid) && Date.now() < deadline) spawnSync('sleep', ['0.01']);
+      expect(hasExited(pid)).toBe(true);
+      expect(() => process.kill(-pid, 0)).not.toThrow();
+      recoverDrainReservation(dir, ref);
+      expect(existsSync(lock)).toBe(false);
+    } finally {
+      if (!child.killed) child.kill('SIGKILL');
+      await exited;
+    }
   });
 
   it.skipIf(process.platform === 'win32')('retries a crashed drain only after its vetoed merge has exited', async () => {
@@ -435,7 +489,7 @@ describe('M6: restart recovery', () => {
       expect(ancestryStatus(sha)).toBe(1);
 
       writeFileSync(hook + '.release', '');
-      await vi.waitFor(() => expect(() => process.kill(pid, 0)).toThrow(/ESRCH/), { timeout: 3000 });
+      await vi.waitFor(() => expect(hasExited(pid)).toBe(true), { timeout: 3000 });
       expect(ancestryStatus(sha)).toBe(1);
       const retry = await start();
       expect(git(merger, 'ls-files', '--', 'pending.txt')).toBe('pending.txt');
@@ -553,7 +607,7 @@ describe('M6: restart recovery', () => {
       const pids = readFileSync(pidFile, 'utf-8').trim().split(' ').map(Number);
       if (process.platform !== 'win32') {
         for (const pid of pids) {
-          await vi.waitFor(() => expect(() => process.kill(pid, 0)).toThrow(/ESRCH/), { timeout: 500 });
+          await vi.waitFor(() => expect(hasExited(pid)).toBe(true), { timeout: 500 });
         }
       }
       // Wait past the hook's natural finish to catch late writes from surviving descendants.

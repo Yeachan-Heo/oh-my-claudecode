@@ -1,6 +1,6 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import {
-  copyFileSync, cpSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync,
+  copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync,
   renameSync, rmSync, statSync, unlinkSync, writeFileSync,
 } from 'node:fs';
 import { hostname } from 'node:os';
@@ -12,40 +12,40 @@ import { killProcessTree } from '../platform/process-utils.js';
 export class DrainTimeout extends Error {}
 export type DrainGit = (cwd: string, ...args: string[]) => Promise<string>;
 
-// Git stores split-index entries in immutable, content-addressed files beside
-// the index. Link them before the index can be read in either Git directory.
-function linkSharedIndexes(from: string, to: string): void {
-  for (const entry of readdirSync(from, { withFileTypes: true })) {
-    if (!entry.isFile() || !/^sharedindex\.(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(entry.name)) continue;
-    const target = join(to, entry.name);
-    if (!existsSync(target)) linkSync(join(from, entry.name), target);
-  }
-}
-
 function installDrainIndex(scratch: string, dir: string): void {
-  linkSharedIndexes(scratch, dir);
+  // An interrupted drain from a private Git directory may still have its
+  // split-index backing files there. New drains use the worktree's own files.
+  for (const entry of readdirSync(scratch, { withFileTypes: true })) {
+    if (!entry.isFile() || !/^sharedindex\.(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(entry.name)) continue;
+    const target = join(dir, entry.name);
+    if (!existsSync(target)) linkSync(join(scratch, entry.name), target);
+  }
   renameSync(join(scratch, 'index'), join(dir, 'index'));
 }
 
-// During 'prepared' Git holds the listed refs. Keep a hard link to the
-// leader lock so we can distinguish it from a later writer's file even if
-// Git dies in the hook. Forward the original arguments, stdin and exit code.
-function installDrainHooks(hooks: string, scratch: string, ref: string, lock: string): string {
+// During 'prepared' Git holds the listed refs and also locks HEAD when
+// updating its checked-out branch. Pin those files before the hook can block.
+function installDrainHooks(hooks: string, scratch: string, ref: string, lock: string): string | undefined {
   const executable = (file: string) => {
     const stat = statSync(file, { throwIfNoEntry: false });
     return stat?.isFile() && (process.platform === 'win32' || (stat.mode & 0o111) !== 0);
   };
-  if (!executable(join(hooks, 'reference-transaction'))) return hooks;
+  if (!executable(join(hooks, 'reference-transaction'))) return;
   const proxy = join(scratch, 'hooks');
   mkdirSync(proxy);
   const pathArg = (path: string) => shellQuote(path.split(sep).join('/'));
-  const capture = `if [ "$1" = prepared ] && [ "$GIT_DIR" -ef ${pathArg(scratch)} ]; then
-  input="$GIT_DIR/transaction-$$"
+  const capture = `if [ "$1" = prepared ] && [ "$GIT_DIR" -ef ${pathArg(dirname(scratch))} ]; then
+  scratch=${pathArg(scratch)}
+  pin() {
+    if [ -f "$1" ]; then ln -f "$1" "$scratch/$2-pin" || exit 1; fi
+  }
+  input="$scratch/transaction-$$"
   cat > "$input" || exit 1
   while read -r old new name; do
-    if [ "$name" = ${shellQuote(ref)} ] && [ -f ${pathArg(lock)} ]; then
-      ln -f ${pathArg(lock)} "$GIT_DIR/leader-pin" || exit 1
-    fi
+    case "$name" in
+      ${shellQuote(ref)}) pin ${pathArg(lock)} leader; pin "$GIT_DIR/HEAD.lock" HEAD ;;
+      HEAD|ORIG_HEAD|AUTO_MERGE) pin "$GIT_DIR/$name.lock" "$name" ;;
+    esac
   done < "$input"
   exec < "$input"
 fi
@@ -70,10 +70,28 @@ function exited(pid: number, group = false): boolean {
   if (!Number.isSafeInteger(pid) || pid <= 0) return false;
   try {
     process.kill(group ? -pid : pid, 0);
-    return false;
   } catch (err) {
     return (err as NodeJS.ErrnoException).code === 'ESRCH';
   }
+  // Linux still answers signal 0 for unreaped children. A zombie Git leader
+  // alone does not prove that its hooks and filters have stopped.
+  if (process.platform !== 'linux') return false;
+  let found = false;
+  for (const id of group ? readdirSync('/proc') : [String(pid)]) {
+    if (!/^\d+$/.test(id)) continue;
+    let stat: string;
+    try {
+      stat = readFileSync(`/proc/${id}/stat`, 'utf8');
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') continue;
+      return false;
+    }
+    const [state, , pgid] = stat.slice(stat.lastIndexOf(')') + 2).split(' ', 3);
+    if (group && Number(pgid) !== pid) continue;
+    if (state !== 'Z') return false;
+    found = true;
+  }
+  return found;
 }
 
 // The exclusive link to our owner record reserves Git's index.lock name.
@@ -81,7 +99,12 @@ function releaseReservation(scratch: string, leaderLock?: string): void {
   const owner = join(scratch, 'owner');
   const lock = join(dirname(scratch), 'index.lock');
   if (sameFile(owner, lock)) {
-    if (leaderLock && sameFile(join(scratch, 'leader-pin'), leaderLock)) unlinkSync(leaderLock);
+    if (leaderLock) {
+      for (const name of ['leader', 'HEAD', 'ORIG_HEAD', 'AUTO_MERGE']) {
+        const path = name === 'leader' ? leaderLock : join(dirname(scratch), name + '.lock');
+        if (sameFile(join(scratch, name + '-pin'), path)) unlinkSync(path);
+      }
+    }
     unlinkSync(lock);
   }
   rmSync(scratch, { recursive: true, force: true });
@@ -147,7 +170,7 @@ function setAsideCheckout(merger: string, additions: string[]): void {
 
 /** Drain serializes Git commands. One timer covers both the mutex wait and every child. */
 export function createDrainGit(deadline: number, mergerPath: string, leaderRef: string) {
-  let hooksPath: string;
+  let hooksPath: string | undefined;
   let leaderLock: string | undefined;
   let scratch: string | undefined;
   let additions: string[] = [];
@@ -191,15 +214,15 @@ export function createDrainGit(deadline: number, mergerPath: string, leaderRef: 
 
   async function run(cwd: string, args: string[], input?: string): Promise<string> {
     if (expired || Date.now() >= deadline) throw new DrainTimeout();
-    const gitDir = cwd === mergerPath ? scratch : undefined;
-    // The private Git directory must never become the home of initialized submodules.
-    const argv = gitDir
-      ? ['-c', 'submodule.recurse=false', '-c', 'core.hooksPath=' + hooksPath, ...args]
+    const indexDir = cwd === mergerPath ? scratch : undefined;
+    // Keep the real Git directory for conditional settings. Only the index is private.
+    const argv = indexDir
+      ? ['-c', 'submodule.recurse=false', ...(hooksPath ? ['-c', 'core.hooksPath=' + hooksPath] : []), ...args]
       : args;
     try {
       const { status, stdout } = process.platform === 'win32'
-        ? await (windows ??= startWindowsDrainGit()).run(cwd, argv, input, gitDir)
-        : await runPosix(cwd, argv, input, gitDir);
+        ? await (windows ??= startWindowsDrainGit()).run(cwd, argv, input, indexDir)
+        : await runPosix(cwd, argv, input, indexDir);
       if (Date.now() >= deadline) throw new DrainTimeout();
       if (status !== 0) {
         throw Object.assign(new Error(`git ${args[0]} exited ${status}`), { status, stdout });
@@ -211,19 +234,19 @@ export function createDrainGit(deadline: number, mergerPath: string, leaderRef: 
     }
   }
 
-  function runPosix(cwd: string, args: string[], input?: string, gitDir?: string) {
+  function runPosix(cwd: string, args: string[], input?: string, indexDir?: string) {
     return new Promise<{ status: number | null; stdout: string }>((resolve, reject) => {
       // Register the detached group before Git can write. If the runtime
       // died before registration, do not start work after a restart took over.
       // The shell execs Git in place and passes every Git argument verbatim.
-      const launch = 'echo "$$" > "$GIT_DIR/git-pid" && kill -0 "$1" && shift && exec git "$@"';
-      const child = spawn(gitDir ? '/bin/sh' : 'git', gitDir
-        ? ['-c', launch, 'omc-drain', String(process.pid), ...args]
+      const launch = 'echo "$$" > "$1/git-pid" && kill -0 "$2" && shift 2 && exec git "$@"';
+      const child = spawn(indexDir ? '/bin/sh' : 'git', indexDir
+        ? ['-c', launch, 'omc-drain', indexDir, String(process.pid), ...args]
         : args, {
         cwd, windowsHide: true, detached: true,
         env: {
           ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0',
-          ...(gitDir ? { GIT_DIR: gitDir, GIT_WORK_TREE: cwd, GIT_INDEX_FILE: join(gitDir, 'index') } : {}),
+          ...(indexDir ? { GIT_INDEX_FILE: join(indexDir, 'index') } : {}),
         },
       });
       active = child;
@@ -260,7 +283,6 @@ export function createDrainGit(deadline: number, mergerPath: string, leaderRef: 
     if (!scratch && cwd === mergerPath && (args[0] === 'reset' || args[0] === 'read-tree')) {
       const dir = await run(cwd, ['rev-parse', '--absolute-git-dir']);
       const common = commonDir(dir);
-      // A gitdir-specific include can select hooks only in the real worktree.
       const hooks = resolve(cwd, await run(cwd, ['rev-parse', '--git-path', 'hooks/']));
       recoverDrainReservation(dir, leaderRef);
       const temp = mkdtempSync(join(dir, 'omc-drain-'));
@@ -269,23 +291,11 @@ export function createDrainGit(deadline: number, mergerPath: string, leaderRef: 
         writeFileSync(owner, JSON.stringify({ host: hostname(), pid: process.pid, name: basename(temp) }));
         writeFileSync(join(temp, 'git-pid'), String(windows?.pid ?? process.pid));
         linkSync(owner, join(dir, 'index.lock'));
-        writeFileSync(join(temp, 'commondir'), common + '\n');
-        cpSync(join(dir, 'HEAD'), join(temp, 'HEAD'), { verbatimSymlinks: true });
-        // Let Git resolve relative includes from the original worktree config.
-        if (existsSync(join(dir, 'config.worktree'))) {
-          writeFileSync(join(temp, 'config.worktree'), '[include]\n\tpath = ../config.worktree\n');
-        }
-        const sparse = join(dir, 'info', 'sparse-checkout');
-        if (existsSync(sparse)) {
-          mkdirSync(join(temp, 'info'));
-          copyFileSync(sparse, join(temp, 'info', 'sparse-checkout'));
-        }
-        linkSharedIndexes(dir, temp);
         // Recovery must never publish a copy interrupted by a runtime crash.
         copyFileSync(join(dir, 'index'), join(temp, 'index.lock'));
         renameSync(join(temp, 'index.lock'), join(temp, 'index'));
         leaderLock = join(common, leaderRef + '.lock');
-        hooksPath = installDrainHooks(hooks, temp, leaderRef, leaderLock).split(sep).join('/');
+        hooksPath = installDrainHooks(hooks, temp, leaderRef, leaderLock)?.split(sep).join('/');
         scratch = temp;
       } catch (err) {
         releaseReservation(temp);
