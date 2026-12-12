@@ -179,6 +179,8 @@ function findLastCompactBoundaryEndOffset(
         if (line && isCompactBoundaryLine(line.line)) {
           return line.endOffset;
         }
+        // A negative lastIndexOf offset would restart the search from the end.
+        if (index === 0) break;
         index = chunk.lastIndexOf(COMPACT_BOUNDARY_MARKER_BYTES, index - 1);
       }
 
