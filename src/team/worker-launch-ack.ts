@@ -1637,6 +1637,8 @@ async function readWorkerLaunchTerminationProofState(
  */
 export async function observeWorkerLaunchProvider(
   attempt: WorkerLaunchAttempt,
+  // Past it, the process probes answer 'unknown' instead of running on after the caller stopped waiting.
+  deadlineAt?: number,
 ): Promise<'alive' | 'dead' | 'unknown'> {
   try {
     if (!isValidIdentity(attempt)) return 'unknown';
@@ -1696,7 +1698,7 @@ export async function observeWorkerLaunchProvider(
     if (terminationProof === 'invalid') return 'unknown';
     if (terminalState === 'reaped' || terminationProof === 'valid') return 'dead';
 
-    const liveness = await isProcessIdentityLive(startedPid, started.process_start_identity);
+    const liveness = await isProcessIdentityLive(startedPid, started.process_start_identity, deadlineAt);
 
     const finalExpected = await readJson(attempt.expectedPath);
     if (finalExpected.kind !== 'value' || !identityMatches(finalExpected.value, attempt)) return 'unknown';
@@ -1749,7 +1751,7 @@ export async function observeWorkerLaunchProvider(
 
     let finalLiveness = liveness;
     if (liveness === 'live') {
-      const recheck = await isProcessIdentityLive(finalStartedPid, finalStarted.process_start_identity);
+      const recheck = await isProcessIdentityLive(finalStartedPid, finalStarted.process_start_identity, deadlineAt);
       finalLiveness = recheck === 'live' || recheck === 'dead' ? recheck : 'unknown';
     }
     return finalLiveness === 'live' ? 'alive' : finalLiveness === 'dead' ? 'dead' : 'unknown';

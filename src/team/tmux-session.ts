@@ -97,6 +97,7 @@ import {
 import { resolveRuntimeCliPath } from "./runtime-owner-client.js";
 import { isHerdrPaneId as _isHerdrPaneId } from "./pane-id.js";
 import { readFencedPaneTree } from "./pane-tree-read.js";
+import { readProviderExitError } from "./provider-exit-errors.js";
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 const execFileAsync = promisify(execFile);
@@ -979,8 +980,12 @@ export function providerForTeamTarget(
 
 async function cmuxExecAsync(
   args: string[],
+  timeoutMs?: number,
 ): Promise<{ stdout: string; stderr: string }> {
-  const result = await execFileAsync("cmux", args, { encoding: "utf-8" });
+  const result = await execFileAsync("cmux", args, {
+    encoding: "utf-8",
+    ...(timeoutMs !== undefined ? { timeout: timeoutMs, killSignal: "SIGKILL" as const } : {}),
+  });
   return {
     stdout:
       typeof result.stdout === "string"
@@ -1039,9 +1044,10 @@ function redactCmuxFailureMessage(
 async function cmuxExecPrimaryWithLegacyFallback(
   primaryArgs: string[],
   legacyArgs: string[],
+  timeoutMs?: number,
 ): Promise<{ stdout: string; stderr: string }> {
   try {
-    return await cmuxExecAsync(primaryArgs);
+    return await cmuxExecAsync(primaryArgs, timeoutMs);
   } catch (primaryError) {
     if (!isCmuxDialectFailure(primaryError)) {
       const primaryMessage = redactCmuxFailureMessage(primaryError, [
@@ -1055,7 +1061,7 @@ async function cmuxExecPrimaryWithLegacyFallback(
     }
 
     try {
-      return await cmuxExecAsync(legacyArgs);
+      return await cmuxExecAsync(legacyArgs, timeoutMs);
     } catch (legacyError) {
       const primaryMessage = redactCmuxFailureMessage(primaryError, [
         primaryArgs,
@@ -1154,9 +1160,11 @@ async function cmuxSendSurfaceKey(
 }
 
 async function cmuxCaptureSurface(surfaceId: string): Promise<string> {
+  // A capture is a read: a hung `cmux read-screen` is killed rather than left running behind a caller that stopped waiting.
   const result = await cmuxExecPrimaryWithLegacyFallback(
     ["read-screen", "--surface", surfaceId],
     ["capture-pane", "--surface", surfaceId, "--scrollback"],
+    5_000,
   );
   return result.stdout;
 }
@@ -3902,8 +3910,20 @@ export async function spawnWorkerInPane(
       );
     }
     if (!(await awaitWorkerLaunchProviderStarted(config.launchAttempt))) {
+      // A provider that exits at once (grok when not signed in) never reports started; its pane still
+      // shows why, until the spawn cleanup removes it. Only a fixed code is added, never the pane text.
+      const providerError = await readProviderExitError(
+        config.launchAttempt.provider,
+        config.launchAttempt.attempt_id,
+        () =>
+          captureTeamPane(paneId, {
+            joinWrappedLines: true,
+            ...(ownedTmuxIdentity ? { tmuxServerIdentity: ownedTmuxIdentity } : {}),
+          }),
+      );
       throw new Error(
-        `worker_start_provider_failed:${config.workerName}:${paneId}:${config.launchAttempt.attempt_id.slice(0, 12)}`,
+        `worker_start_provider_failed:${config.workerName}:${paneId}:${config.launchAttempt.attempt_id.slice(0, 12)}` +
+          (providerError ? ` provider_error=${providerError}` : ""),
       );
     }
   };
@@ -4287,6 +4307,12 @@ export async function captureOwnedTeamPane(
 ): Promise<string> {
   if (ownership.provider === "cmux")
     return captureTeamPane(ownership.paneId, options);
+  // herdr ownership carries no tmux server identity and captures by pane id, as getOwnedWorkerLiveness
+  // reads it. A pane id that is not a herdr id would reach the unguarded tmux capture of another pane.
+  if (ownership.provider === "herdr")
+    return isHerdrPaneId(ownership.paneId)
+      ? captureTeamPane(ownership.paneId, options)
+      : "";
   if (
     !isValidTmuxServerIdentity(ownership.tmuxServerIdentity) ||
     !TMUX_MAILBOX_PANE_ID.test(ownership.paneId)

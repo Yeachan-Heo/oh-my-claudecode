@@ -193,6 +193,18 @@ export interface TaskRecoveryRequeueSidecar {
   replacement_generation: number;
   adoption_token_hash: string;
   created_at: string;
+  /** Present when the requeued claim had no checkpoint of its own and the adoption's checkpoint was selected. */
+  adopted_from?: TaskRecoveryRequeueAdoptedFrom;
+}
+
+/** The adoption that selected a checkpoint written under an earlier claim, with that checkpoint's own claim identity. */
+export interface TaskRecoveryRequeueAdoptedFrom {
+  recovery_id: string;
+  continuation_sequence: number;
+  checkpoint_path: string;
+  checkpoint_hash: string;
+  claim_token_hash: string;
+  task_version: number;
 }
 
 export type TaskRecoveryCheckpointValidation =
