@@ -100,7 +100,7 @@ describe('session friction report', () => {
   });
 
   it('keeps project-local OMC replay artifacts when entries have no cwd', async () => {
-    const report = await generateSessionFrictionReport({ workingDirectory: repoRoot, project: 'oh-my-claudecode' });
+    const report = await generateSessionFrictionReport({ workingDirectory: repoRoot, project: repoRoot });
 
     const session = report.sessions.find((candidate) => candidate.sessionId === 'session-current');
     expect(session?.sources).toContain('omc-session-replay');

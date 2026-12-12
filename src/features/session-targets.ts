@@ -1,10 +1,5 @@
 import { existsSync, statSync } from 'fs';
-import type { SessionHistoryMatch } from './session-history-search/types.js';
-
-export interface SessionTarget {
-  filePath: string;
-  sourceType: SessionHistoryMatch['sourceType'];
-}
+import type { SessionTarget } from './session-artifacts.js';
 
 export interface SessionFile extends SessionTarget {
   mtimeMs: number;

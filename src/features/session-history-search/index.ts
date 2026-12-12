@@ -1,16 +1,16 @@
 import { execFileSync } from 'child_process';
-import { createReadStream, existsSync, readdirSync } from 'fs';
+import { createReadStream } from 'fs';
 import { dirname, join, normalize, resolve } from 'path';
 import { createInterface } from 'readline';
 import {
   resolveToWorktreeRoot,
   validateSessionId,
   validateWorkingDirectory,
-  getOmcRoot,
 } from '../../lib/worktree-paths.js';
+import { listJsonFiles, listSessionArtifacts, sessionIdentity, type SessionTarget } from '../session-artifacts.js';
+import { uniqueSortedTargets, type SessionFile } from '../session-targets.js';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
 import { encodeProjectPath } from '../../utils/encode-project-path.js';
-import { uniqueSortedTargets, type SessionFile, type SessionTarget } from '../session-targets.js';
 import type {
   SessionHistoryMatch,
   SessionHistorySearchOptions,
@@ -87,38 +87,6 @@ function getClaudeWorktreeParent(projectRoot: string): string | null {
   return normalizedRoot.slice(0, idx) || null;
 }
 
-function listJsonlFiles(rootDir: string): string[] {
-  if (!existsSync(rootDir)) {
-    return [];
-  }
-
-  const files: string[] = [];
-  const stack = [rootDir];
-
-  while (stack.length > 0) {
-    const current = stack.pop()!;
-    let entries;
-    try {
-      entries = readdirSync(current, { withFileTypes: true });
-    } catch {
-      continue;
-    }
-
-    for (const entry of entries) {
-      const fullPath = join(current, entry.name);
-      if (entry.isDirectory()) {
-        stack.push(fullPath);
-        continue;
-      }
-      if (entry.isFile() && (entry.name.endsWith('.jsonl') || entry.name.endsWith('.json'))) {
-        files.push(fullPath);
-      }
-    }
-  }
-
-  return files;
-}
-
 function buildCurrentProjectTargets(projectRoot: string, transcriptProjectRoots: string[] = [projectRoot]): SessionTarget[] {
   const claudeDir = getClaudeConfigDir();
   const projectRoots = new Set<string>(transcriptProjectRoots);
@@ -133,43 +101,28 @@ function buildCurrentProjectTargets(projectRoot: string, transcriptProjectRoots:
 
   for (const root of projectRoots) {
     const encodedDir = join(claudeDir, 'projects', encodeProjectPath(root));
-    for (const filePath of listJsonlFiles(encodedDir)) {
+    for (const filePath of listJsonFiles(encodedDir)) {
       targets.push({ filePath, sourceType: 'project-transcript' });
     }
   }
 
   const legacyTranscriptsDir = join(claudeDir, 'transcripts');
-  for (const filePath of listJsonlFiles(legacyTranscriptsDir)) {
+  for (const filePath of listJsonFiles(legacyTranscriptsDir)) {
     targets.push({ filePath, sourceType: 'legacy-transcript' });
   }
 
-  const omcRoot = getOmcRoot(projectRoot);
-  const sessionSummariesDir = join(omcRoot, 'sessions');
-  for (const filePath of listJsonlFiles(sessionSummariesDir)) {
-    targets.push({ filePath, sourceType: 'omc-session-summary' });
-  }
-
-  const replayDir = join(omcRoot, 'state');
-  if (existsSync(replayDir)) {
-    for (const filePath of listJsonlFiles(replayDir)) {
-      if (filePath.includes('agent-replay-') && filePath.endsWith('.jsonl')) {
-        targets.push({ filePath, sourceType: 'omc-session-replay' });
-      }
-    }
-  }
-
-  return targets;
+  return targets.concat(listSessionArtifacts(projectRoot));
 }
 
 function buildAllProjectTargets(): SessionTarget[] {
   const claudeDir = getClaudeConfigDir();
   const targets: SessionTarget[] = [];
 
-  for (const filePath of listJsonlFiles(join(claudeDir, 'projects'))) {
+  for (const filePath of listJsonFiles(join(claudeDir, 'projects'))) {
     targets.push({ filePath, sourceType: 'project-transcript' });
   }
 
-  for (const filePath of listJsonlFiles(join(claudeDir, 'transcripts'))) {
+  for (const filePath of listJsonFiles(join(claudeDir, 'transcripts'))) {
     targets.push({ filePath, sourceType: 'legacy-transcript' });
   }
 
@@ -261,45 +214,24 @@ function extractTranscriptTexts(entry: Record<string, unknown>): string[] {
   return texts;
 }
 
-function buildTranscriptEntry(entry: Record<string, unknown>): SearchableEntry | null {
-  const texts = extractTranscriptTexts(entry);
-  if (texts.length === 0) {
-    return null;
-  }
+function buildSearchableEntry(entry: Record<string, unknown>, target: SessionTarget): SearchableEntry | null {
+  const identity = sessionIdentity(target, entry);
+  if (!identity) return null;
 
-  const message = entry.message as Record<string, unknown> | undefined;
-  const sessionId = typeof entry.sessionId === 'string'
-    ? entry.sessionId
-    : typeof entry.session_id === 'string'
-      ? entry.session_id
-      : typeof message?.sessionId === 'string'
-        ? message.sessionId
-        : undefined;
-
-  if (!sessionId) {
-    return null;
-  }
-
-  return {
-    sessionId,
-    agentId: typeof entry.agentId === 'string' ? entry.agentId : undefined,
-    timestamp: typeof entry.timestamp === 'string' ? entry.timestamp : undefined,
-    projectPath: typeof entry.cwd === 'string' ? entry.cwd : undefined,
-    role: typeof message?.role === 'string' ? message.role : undefined,
-    entryType: typeof entry.type === 'string' ? entry.type : undefined,
-    texts,
-  };
-}
-
-function buildJsonArtifactEntry(entry: Record<string, unknown>, sourceType: SessionTarget['sourceType']): SearchableEntry | null {
-  const sessionId = typeof entry.session_id === 'string'
-    ? entry.session_id
-    : typeof entry.sessionId === 'string'
-      ? entry.sessionId
-      : undefined;
-
-  if (!sessionId) {
-    return null;
+  if (target.sourceType !== 'omc-session-summary') {
+    const texts = extractTranscriptTexts(entry);
+    if (texts.length > 0) {
+      const message = entry.message as Record<string, unknown> | undefined;
+      return {
+        ...identity,
+        agentId: typeof entry.agentId === 'string' ? entry.agentId : undefined,
+        timestamp: typeof entry.timestamp === 'string' ? entry.timestamp : undefined,
+        role: typeof message?.role === 'string' ? message.role : undefined,
+        entryType: typeof entry.type === 'string' ? entry.type : undefined,
+        texts,
+      };
+    }
+    if (target.sourceType !== 'omc-session-replay') return null;
   }
 
   const texts = stringLeaves(entry);
@@ -315,27 +247,12 @@ function buildJsonArtifactEntry(entry: Record<string, unknown>, sourceType: Sess
         ? entry.timestamp
         : undefined;
 
-  const entryType = sourceType === 'omc-session-summary' ? 'session-summary' : 'session-replay';
-
   return {
-    sessionId,
+    ...identity,
     timestamp,
-    projectPath: typeof entry.cwd === 'string' ? entry.cwd : undefined,
-    entryType,
+    entryType: target.sourceType === 'omc-session-summary' ? 'session-summary' : 'session-replay',
     texts,
   };
-}
-
-function buildSearchableEntry(entry: Record<string, unknown>, sourceType: SessionTarget['sourceType']): SearchableEntry | null {
-  if (sourceType === 'project-transcript' || sourceType === 'legacy-transcript' || sourceType === 'omc-session-replay') {
-    return buildTranscriptEntry(entry) ?? (sourceType === 'omc-session-replay' ? buildJsonArtifactEntry(entry, sourceType) : null);
-  }
-
-  if (sourceType === 'omc-session-summary') {
-    return buildJsonArtifactEntry(entry, sourceType);
-  }
-
-  return null;
 }
 
 function findMatchIndex(text: string, query: string, caseSensitive: boolean): number {
@@ -472,7 +389,7 @@ async function collectMatchesFromFile(
   if (target.sourceType === 'omc-session-summary' && target.filePath.endsWith('.json')) {
     try {
       const payload = JSON.parse(await import('fs/promises').then((fs) => fs.readFile(target.filePath, 'utf-8')));
-      const entry = buildSearchableEntry(payload as Record<string, unknown>, target.sourceType);
+      const entry = buildSearchableEntry(payload as Record<string, unknown>, target);
       if (!entry) return;
       if (options.sessionId && entry.sessionId !== options.sessionId) return;
       if (options.projectRoots && options.projectRoots.length > 0 && !isWithinProject(entry.projectPath, options.projectRoots)) return;
@@ -518,7 +435,7 @@ async function collectMatchesFromFile(
         continue;
       }
 
-      const entry = buildSearchableEntry(parsed, target.sourceType);
+      const entry = buildSearchableEntry(parsed, target);
       if (!entry) continue;
       if (options.sessionId && entry.sessionId !== options.sessionId) continue;
       if (options.projectRoots && options.projectRoots.length > 0 && !isWithinProject(entry.projectPath, options.projectRoots)) continue;
