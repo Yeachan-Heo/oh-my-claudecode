@@ -350,6 +350,331 @@ function stripPastedCommandPayloads(text) {
   return sanitized.join('\n');
 }
 
+// Russian informational intent. A question about a mode («что такое ralph?»,
+// «как работает autopilot», «расскажи про ultragoal») must not start it.
+// isInformationalKeywordContext applies these patterns to the mode names only
+// (omcRuIsModeKeyword), not to modifiers such as ultrathink, which people also
+// type inside ordinary Russian questions.
+// Cyrillic word boundaries use \p{L} lookarounds: \b is ASCII-only in JS.
+const OMC_RU_MODE_KEYWORD = /^(?:ralph|autopilot|auto[\s-]?pilot|fullsend|ultragoal|ralplan|deep[\s-]interview|ouroboros|cancelomc|stopomc)$/i;
+function omcRuIsModeKeyword(keywordText) {
+  return OMC_RU_MODE_KEYWORD.test(String(keywordText || '').trim());
+}
+const OMC_RU_INFORMATIONAL_PATTERN = /(?<![\p{L}\p{N}_])(?:что\s+(?:такое|за\s+(?:режим|штука)|значит|означает|делает|умеет|лучше)|как\s+(?:(?:он|она|оно|они|это|этот|эта|режим)\s+)?(?:работает|работают|устроен\p{L}*|пользоваться|использовать|запустить|включить|вызвать|отменить|выключить|остановить|понять)|расскажи(?:те)?\s+(?:(?:мне|нам|подробнее|подробно|немного|вкратце)\s+)*(?:про|о|об|обо)|объясни(?:те)?(?:\s+(?:мне|нам))?[\s,]+(?:что|как|зачем|почему|чем|в\s+ч[её]м|разниц\p{L}*|про|смысл)|в\s+ч[её]м\s+(?:разница|смысл|отличие)|разница\s+между|чем\s+отлича\p{L}*|сравни(?:те)?|(?:зачем|для\s+чего)\s+(?:нужен|нужна|нужно|нужны))(?![\p{L}\p{N}_])/u;
+// Imperatives and polite requests that make a «…?» sentence a command.
+const OMC_RU_IMPERATIVE_PATTERN = /(?<![\p{L}\p{N}_])(?:сделай|делай|доделай|доведи|доводи|добей|дожми|запусти|запускай|включи|включай|начни|начинай|давай|проведи|разбери|составь|поставь|заведи|оформи|работай|продолжай|реализуй|собери|напиши|почини|исправь|построй|используй|юзай|стартуй|активируй|подключи|вруби|возьми|веди|отмени|останови|выключи|отключи|сбрось|прекрати|заверши|стоп|запили|чини|жми|гони|го|поехали|создай|разработай|настрой|перенеси|сверстай|переведи|перепиши|зафиксируй)(?:те)?(?![\p{L}\p{N}_])/u;
+const OMC_RU_POLITE_PATTERN = /(?<![\p{L}\p{N}_])(?:можешь|можете|сможешь|сможете|мог(?:ла|ли)?\s+бы)(?![\p{L}\p{N}_])/u;
+const OMC_RU_SENTENCE_BREAK = /[.!?\n…]/u;
+
+// A clause or sentence around [start, end): it stops at a break character, or
+// OMC_RU_SPAN_LIMIT characters out at a word boundary, so every check on a match
+// reads bounded text and a long pasted prompt costs linear time.
+const OMC_RU_SPAN_LIMIT = 400;
+const OMC_RU_WORD_CHAR = /[\p{L}\p{N}_]/u;
+
+// The first word start at or after position.
+function omcRuWordStart(text, position) {
+  let start = position;
+  while (start > 0 && start < text.length && OMC_RU_WORD_CHAR.test(text[start - 1])) start += 1;
+  return start;
+}
+
+function omcRuSpan(text, start, end, breakPattern) {
+  const floor = Math.max(0, start - OMC_RU_SPAN_LIMIT);
+  let from = start;
+  while (from > floor && !breakPattern.test(text[from - 1])) from -= 1;
+  if (from === floor) from = Math.min(start, omcRuWordStart(text, from));
+  const ceiling = Math.min(text.length, end + OMC_RU_SPAN_LIMIT);
+  let to = end;
+  while (to < ceiling && !breakPattern.test(text[to])) to += 1;
+  if (to === ceiling) {
+    while (to > end && to < text.length && OMC_RU_WORD_CHAR.test(text[to]) && OMC_RU_WORD_CHAR.test(text[to - 1])) to -= 1;
+  }
+  return { from, to };
+}
+
+// A Russian sentence that ends in "?" and holds no imperative or polite request
+// («autopilot сейчас активен?», «ralph уже работает?») only mentions the mode.
+function omcRuIsBareQuestion(text, position, length) {
+  const sentence = omcRuSpan(text, position, position + length, OMC_RU_SENTENCE_BREAK);
+  if (!text.slice(sentence.to, sentence.to + 2).includes('?')) return false;
+  const body = text.slice(sentence.from, sentence.to).replace(/ё/g, 'е');
+  return /[а-я]/u.test(body) && !OMC_RU_IMPERATIVE_PATTERN.test(body) && !OMC_RU_POLITE_PATTERN.test(body);
+}
+
+// ---------------------------------------------------------------------------
+// Russian mode triggers.
+// Stem families, so close paraphrases of a command fire:
+//   ralph           «доведи до конца», «не останавливайся», «до победного»
+//   autopilot       «сделай под ключ», «сделай целиком сам»
+//   deep-interview  «разбери задачу со мной», «проведи уточняющее интервью»
+//   ralplan         «составь план втроём», «консенсус-план»
+//   ultragoal       «поставь большую цель», «цель на несколько дней: …»
+//   cancel          «стоп режим», «отмени режим»
+// Only command forms addressed to the agent fire. A content request
+// («напиши КП на ремонт под ключ», «подготовь меня к интервью по требованиям») or
+// a statement («мы втроём делали план») fires nothing; paraphrases without a
+// command form are left to the semantic layer.
+// Input: the lowercased cleanPrompt. ё folds to е here; the length stays the
+// same, so match indexes stay valid. Every match then passes omcRuIsActionable:
+// not inside «…» or "…", not negated («не», «нет», «без» right before it), no
+// informational intent in its clause (OMC_RU_INFORMATIONAL_PATTERN),
+// and a sentence that ends in "?" needs an imperative or a polite «можешь …?».
+// Kinds:
+//   imperative  the match is itself a command («доведи … до конца»)
+//   infinitive  needs a modal such as «надо» before it, or the clause start
+//   phrase+imp  needs an imperative in its clause («сделай это на автопилоте»)
+//   name        a Cyrillic mode name: needs an activation verb, «через»/«в режиме»
+//               before it, or «name:» opening the sentence
+//   command     a noun phrase that is a command only in a command form: governed
+//               by an addressed verb right before it in its clause (trigger.lead)
+//               or right after it (trigger.trail), or a bare label that opens its
+//               sentence and ends as trigger.label allows («большая цель: …»,
+//               «план втроём»). A content verb (trigger.veto) earlier in the
+//               sentence, or earlier in the paragraph before a «:», or a text
+//               product such as «КП» or «смета» in its clause (trigger.object),
+//               marks the match as requested content, and it does not fire.
+// Cost stays linear in the prompt length: quoted spans are found once per prompt,
+// spans stop OMC_RU_SPAN_LIMIT characters from a match, and a trigger
+// examines at most OMC_RU_MAX_CANDIDATES matches.
+// Shared with the informational guard above: OMC_RU_INFORMATIONAL_PATTERN, OMC_RU_IMPERATIVE_PATTERN,
+// OMC_RU_POLITE_PATTERN, OMC_RU_SENTENCE_BREAK, OMC_RU_SPAN_LIMIT, omcRuSpan.
+// ---------------------------------------------------------------------------
+const OMC_RU_L = '\\p{L}\\p{N}_';
+const OMC_RU_WORD = `(?!(?:не|нет)(?![${OMC_RU_L}]))[${OMC_RU_L}-]+`;
+
+// ‹ and › are Cyrillic-aware word boundaries; § is one word other than «не».
+function omcRuRe(source, flags = 'gu') {
+  return new RegExp(
+    source
+      .replace(/‹/g, `(?<![${OMC_RU_L}])`)
+      .replace(/›/g, `(?![${OMC_RU_L}])`)
+      .replace(/§/g, OMC_RU_WORD),
+    flags,
+  );
+}
+
+// «до конца недели/файла» is a deadline or a place, not «finish it».
+const OMC_RU_END_NOUN = 'до\\s+(?:самого\\s+|полного\\s+)?(?:конца›(?!\\s+(?:недели|дня|месяца|года|спринта|квартала|часа|сессии|рабочего|сегодняшнего|сегодня|завтра|вечера|утра|файла|строки|списка|страницы|лога|документа|главы|таблицы|видео|ролика)›)|финала|финиша|результата|ума|упора|победного|победы|готовности|завершения|рабочего\\s+состояния|зелен\\p{L}*|прода)›';
+// «от начала до конца» is a span («сделай сам от начала до конца»), not «finish it».
+const OMC_RU_END_TARGET = `(?<!‹от\\s+(?:самого\\s+)?начала\\s+)${OMC_RU_END_NOUN}`;
+// Between the verb and its words: a space, or «, пожалуйста,» («доведи, пожалуйста, до конца»).
+const OMC_RU_GAP = '(?:\\s*,\\s*(?:пожалуйста|плиз)\\s*,?\\s*|\\s+)';
+const OMC_RU_FINISH_IMP = '(?:довед(?:и|ите|ем)|довод(?:и|ите|им)|добей(?:те)?|добивай(?:те)?|дожми(?:те)?|дожимай(?:те)?|дотащи(?:те)?|дотяни(?:те)?|доделай(?:те)?|доделывай(?:те)?|сделай(?:те)?|делай(?:те)?|продолжай(?:те)?|продолжи(?:те)?|работай(?:те)?|чини(?:те)?|фикси(?:те)?|иди(?:те)?|копай(?:те)?|жми(?:те)?|гони(?:те)?)';
+const OMC_RU_FINISH_INF = '(?:довести|доводить|добить|добивать|дожать|дожимать|дотащить|дотянуть|доделать|доделывать|сделать|делать|работать|чинить)';
+const OMC_RU_SELF = '(?:сам|сама|сами|самостоятельно|автономно|без\\s+меня|без\\s+моего\\s+участия)';
+const OMC_RU_WHOLE = '(?:целиком|полностью|от\\s+начала\\s+до\\s+конца|от\\s+а\\s+до\\s+я|от\\s+и\\s+до|с\\s+нуля\\s+до\\s+(?:конца|результата|релиза|прода|деплоя))';
+const OMC_RU_BUILD_IMP = '(?:сделай|делай|реализуй|собери|построй|напиши|запили|разработай|создай)(?:те)?';
+const OMC_RU_MODE_NAMES = '(?:ральф\\p{L}*|ralph|автопилот\\p{L}*|autopilot|ралплан\\p{L}*|ralplan|ultragoal|ультраго[аоу]?л\\p{L}*|ультрацел\\p{L}*|ultrawork|deep[\\s-]interview|дип[\\s-]?интервью|omc|омс)';
+const OMC_RU_CANCEL_VERB = '(?:стоп|останови(?:те)?|отмени(?:те)?|выключи(?:те)?|выключай(?:те)?|отключи(?:те)?|отключай(?:те)?|прекрати(?:те)?|заверши(?:те)?|сбрось(?:те)?|сбрасывай(?:те)?|выруби(?:те)?|убери(?:те)?|сними(?:те)?|заглуши(?:те)?|отмена|хватит)';
+// «режим» as the object of a cancel verb, not «режим отладки» or «тёмный режим».
+const OMC_RU_MODE_WORD = `режим\\p{L}*›(?=\\s*(?:$|[.,!?;:)\\n—–-]|(?:и|а|но|пожалуйста|плиз|сейчас|срочно|немедленно|уже|тоже|целиком|полностью|все|${OMC_RU_MODE_NAMES})›))`;
+const OMC_RU_PLAN = '(?:план|спланир|распланир|планир)\\p{L}*';
+
+// Command forms for the noun-phrase families (kind 'command').
+const OMC_RU_POLITE_VERB = '(?:можешь|можете|сможешь|сможете|мог(?:ла|ли)?\\s+бы)';
+// A word between a verb and its object: not «не», a preposition or a conjunction.
+const OMC_RU_OBJECT_WORD = `(?!(?:не|нет|на|для|про|о|об|обо|по|к|ко|в|во|из|от|с|со|у|за|под|над|при|через|что|чтобы|как|кто|где|и|или|а|но|либо)(?![${OMC_RU_L}]))[${OMC_RU_L}-]+`;
+const OMC_RU_NOT_NEGATED = '(?<!‹(?:не|нет)\\s+)‹';
+const OMC_RU_TURNKEY_VERB = '(?:сделай|делай|собери|реализуй|разработай|запили|доведи|построй|создай|сверстай|настрой|разверни|подними)(?:те)?';
+const OMC_RU_TURNKEY_INF = '(?:сделать|собрать|реализовать|разработать|запилить|довести|построить|создать|сверстать|настроить|развернуть|поднять)';
+const OMC_RU_WANT = '(?:нужен|нужна|нужно|нужны|надо|хочу|хотим|давай|давайте)';
+// Between a build verb and «под ключ»: up to five words, prepositions included
+// («сделай сайт для барбершопа под ключ»), but no conjunction that opens a new clause.
+const OMC_RU_FILLER_WORD = `(?!(?:не|нет|что|чтобы|как|кто|где|и|или|а|но|либо)(?![${OMC_RU_L}]))[${OMC_RU_L}-]+`;
+// Text products: «сделай КП на сайты под ключ», «нужна смета на ремонт под ключ».
+const OMC_RU_CONTENT_NOUN = omcRuRe('‹(?:кп|коммерческ\\p{L}*|предложени\\p{L}*|текст\\p{L}*|пост|поста|посту|постом|посте|посты|постов|стать(?:я|ю|и|е|ей)|смет\\p{L}*|прайс\\p{L}*|оффер\\p{L}*|резюме|письм\\p{L}*|заголов\\p{L}*|описани\\p{L}*|презентаци\\p{L}*|слайд\\p{L}*|объявлени\\p{L}*|реклам\\p{L}*|баннер\\p{L}*|слоган\\p{L}*|рассылк\\p{L}*|расчет\\p{L}*|калькуляци\\p{L}*|договор\\p{L}*|отзыв\\p{L}*|кейс\\p{L}*|ваканси\\p{L}*|обзор\\p{L}*|отчет\\p{L}*|анализ\\p{L}*|перевод\\p{L}*|контент\\p{L}*)›', 'u');
+// What may follow a bare label: the end of its clause, optionally after «со мной» and
+// up to three «по/для/на … <one or two words>» complements («консенсус-план для миграции базы»).
+const OMC_RU_TAIL_END = '(?:\\s*(?:$|[.!?…,;:—–\\n()])|\\s+-\\s)';
+const OMC_RU_PREP = '(?:по|для|перед|прежде|про|о|об|на|с|со|к|в|во|из|от|через|до|после|под|без|между)›';
+const OMC_RU_TAIL_COMPLEMENT = omcRuRe(`^(?:\\s+(?:со\\s+мной|мне|сначала|сперва|сейчас))?(?:\\s+${OMC_RU_PREP}(?:\\s+§){1,2}?){0,3}?${OMC_RU_TAIL_END}`, 'u');
+// A bare label opens its sentence; only these words may come before it.
+const OMC_RU_LABEL_LEAD = omcRuRe('^\\s*(?:(?:вот|итак|ок|окей|ладно|теперь|так|ну|короче|слушай|смотри|сначала|сперва|для\\s+начала|еще|новая|новую|новый|новое|следующая|следующую|следующий|следующее)›(?:\\s*[,:—–-])?\\s*)*$', 'u');
+// Content verbs: the phrase is part of text the user asks for, not a mode to run.
+const OMC_RU_CONTENT_VERBS = 'напиши|перепиши|допиши|дополни|опиши|проанализируй|посчитай|подсчитай|рассчитай|добавь|укажи|составь|подготовь|расшифруй|переведи|сформулируй|придумай|отредактируй|сократи|перескажи|резюмируй|вставь|впиши|пропиши|прочитай|прочти|оформи';
+function omcRuContentVeto(...ownVerbs) {
+  const verbs = OMC_RU_CONTENT_VERBS.split('|').filter((verb) => !ownVerbs.includes(verb));
+  return omcRuRe(`‹(?:${verbs.join('|')})(?:те)?›`, 'u');
+}
+const OMC_RU_COMMAND = {
+  turnkey: {
+    lead: omcRuRe(`${OMC_RU_NOT_NEGATED}(?:${OMC_RU_TURNKEY_VERB}|${OMC_RU_WANT}|${OMC_RU_POLITE_VERB}\\s+${OMC_RU_TURNKEY_INF})(?:\\s+${OMC_RU_FILLER_WORD}){0,5}?\\s+$`, 'u'),
+    trail: omcRuRe(`^(?:\\s+${OMC_RU_OBJECT_WORD}){0,3}?\\s+${OMC_RU_TURNKEY_VERB}›`, 'u'),
+    label: omcRuRe('^(?:\\s*[:—–]|\\s+-\\s)', 'u'),
+    object: OMC_RU_CONTENT_NOUN,
+    veto: omcRuContentVeto(),
+  },
+  interview: {
+    lead: omcRuRe(`${OMC_RU_NOT_NEGATED}(?:(?:проведи|проводи|устрой|начни|начинай|запусти|сделай|включи|организуй)(?:те)?|(?:начни|начинай)(?:те)?\\s+с|(?:начнем|начинаем)\\s+с|проведем|устроим|давай(?:те)?|хочу|хотим|нужно|нужен|надо|${OMC_RU_POLITE_VERB}\\s+(?:провести|устроить|начать|запустить|сделать|организовать))(?:\\s+(?:мне|нам|со\\s+мной|с\\s+нами|сначала|сперва|сейчас|еще|одно|короткое|небольшое|быстрое|новое))*\\s+$`, 'u'),
+    label: OMC_RU_TAIL_COMPLEMENT,
+    veto: omcRuContentVeto(),
+  },
+  plan: {
+    lead: omcRuRe(`${OMC_RU_NOT_NEGATED}(?:(?:составь|сделай|подготовь|набросай|распиши|собери|построй|разработай|запусти|начни|оформи)(?:те)?|составим|сделаем|подготовим|набросаем|распишем|соберем|давай(?:те)?|нужен|нужна|нужно|надо|хочу|хотим|${OMC_RU_POLITE_VERB}\\s+(?:составить|сделать|подготовить|набросать|расписать|собрать|построить|разработать|запустить))(?:\\s+(?:мне|нам|сначала|сперва|сейчас|еще|один|новый))*\\s+$`, 'u'),
+    label: OMC_RU_TAIL_COMPLEMENT,
+    veto: omcRuContentVeto('составь', 'подготовь', 'оформи'),
+  },
+  goal: {
+    lead: omcRuRe(`${OMC_RU_NOT_NEGATED}(?:(?:поставь|заведи|создай|запусти|оформи|зафиксируй|возьми|бери|начни|веди|включи|ставь)(?:те)?|поставим|заведем|зафиксируем|давай(?:те)?|новая|новую|ставим|ставлю|хочу|нужна|${OMC_RU_POLITE_VERB}\\s+(?:поставить|завести|создать|запустить|оформить|зафиксировать|взять|начать|вести))(?:\\s+(?:это|мне|нам|ее|его|как|себе|новую|одну|еще|в\\s+работу))*\\s+$`, 'u'),
+    label: omcRuRe('^(?:(?:\\s+§){0,4}?(?:\\s*[:—–]|\\s+-\\s)|\\s*(?:$|[.!?…\\n]))', 'u'),
+    veto: omcRuContentVeto('оформи'),
+  },
+  victory: {
+    lead: omcRuRe(`${OMC_RU_NOT_NEGATED}(?:вперед|погнали|поехали|го|давай(?:те)?)\\s+$`, 'u'),
+    label: omcRuRe(`^${OMC_RU_TAIL_END}`, 'u'),
+    veto: omcRuContentVeto(),
+  },
+};
+
+const OMC_RU_TRIGGERS = [
+  { mode: 'cancel', kind: 'imperative', re: omcRuRe(`‹${OMC_RU_CANCEL_VERB}\\s+(?:(?:этот|текущий|активный|все|любой|омс|omc)\\s+)?${OMC_RU_MODE_WORD}`) },
+  { mode: 'cancel', kind: 'imperative', re: omcRuRe(`‹(?:выйди|выйдите|выходи|выход)\\s+из\\s+(?:(?:этого|текущего|всех)\\s+)?${OMC_RU_MODE_WORD}`) },
+  { mode: 'cancel', kind: 'imperative', re: omcRuRe(`‹${OMC_RU_CANCEL_VERB}\\s+${OMC_RU_MODE_NAMES}›`) },
+
+  { mode: 'ralph', kind: 'imperative', re: omcRuRe(`‹${OMC_RU_FINISH_IMP}(?:${OMC_RU_GAP}§){0,4}?${OMC_RU_GAP}${OMC_RU_END_TARGET}`) },
+  { mode: 'ralph', kind: 'imperative', re: omcRuRe(`‹${OMC_RU_END_NOUN}(?:\\s+§){0,2}?\\s+${OMC_RU_FINISH_IMP}›`) },
+  { mode: 'ralph', kind: 'infinitive', re: omcRuRe(`‹${OMC_RU_FINISH_INF}(?:${OMC_RU_GAP}§){0,4}?${OMC_RU_GAP}${OMC_RU_END_TARGET}`) },
+  { mode: 'ralph', kind: 'imperative', re: omcRuRe('‹не\\s+(?:(?:надо|нужно|стоит)\\s+останавливаться|останавливайся|останавливайтесь)›') },
+  { mode: 'ralph', kind: 'phrase+imp', re: omcRuRe('‹(?:не\\s+останавливаясь|без\\s+останов\\p{L}*)›') },
+  { mode: 'ralph', kind: 'command', ...OMC_RU_COMMAND.victory, re: omcRuRe('‹до\\s+победного›') },
+  { mode: 'ralph', kind: 'imperative', re: omcRuRe(`‹доде(?:лай|лывай)(?:те)?${OMC_RU_GAP}все›`) },
+  { mode: 'ralph', kind: 'imperative', re: omcRuRe('‹(?:работай|продолжай|продолжи|итерируй|крути|долби|копай|чини|фикси|повторяй|гоняй|дорабатывай)(?:те)?›[^.!?\\n]{0,60}‹пока(?:\\s+§){0,4}?\\s+не›') },
+  { mode: 'ralph', kind: 'name', re: omcRuRe('‹ральф\\p{L}*›(?!\\s+лорен)') },
+
+  { mode: 'autopilot', kind: 'command', ...OMC_RU_COMMAND.turnkey, re: omcRuRe(`‹под\\s+ключ›(?!\\s*[\`'"«]|\\s+[\\p{L}\\p{N}-]*[_.$/\\d])`) },
+  { mode: 'autopilot', kind: 'phrase+imp', re: omcRuRe(`‹${OMC_RU_WHOLE}(?:\\s+§){0,3}?\\s+${OMC_RU_SELF}›|‹${OMC_RU_SELF}(?:\\s+§){0,3}?\\s+${OMC_RU_WHOLE}›`) },
+  { mode: 'autopilot', kind: 'imperative', re: omcRuRe(`‹${OMC_RU_BUILD_IMP}(?:\\s+§){0,3}?\\s+(?:все(?:\\s+§){0,2}?\\s+${OMC_RU_SELF}|${OMC_RU_SELF}(?:\\s+§){0,2}?\\s+все)›|‹все\\s+${OMC_RU_BUILD_IMP}\\s+${OMC_RU_SELF}›`) },
+  { mode: 'autopilot', kind: 'phrase+imp', re: omcRuRe('‹на\\s+автопилоте›') },
+  { mode: 'autopilot', kind: 'name', re: omcRuRe('‹автопилот\\p{L}*›') },
+
+  { mode: 'deep-interview', kind: 'command', ...OMC_RU_COMMAND.interview, re: omcRuRe('‹(?:(?:уточняющ|глубок)\\p{L}*\\s+интервью|дип[\\s-]?интервью)\\p{L}*›') },
+  { mode: 'deep-interview', kind: 'command', ...OMC_RU_COMMAND.interview, re: omcRuRe('‹интервью\\p{L}*(?:\\s+§){0,2}?\\s+(?:со\\s+мной|меня)›|‹интервью\\p{L}*\\s+по\\s+(?:задач|требовани|фич|тз|техзадани|проект|иде|спек)\\p{L}*›') },
+  { mode: 'deep-interview', kind: 'imperative', re: omcRuRe('‹(?:проведи|устрой|начни|сделай|давай)(?:те)?\\s+(?:со\\s+мной|мне)\\s+(?:§\\s+)?интервью›|‹(?:про)?интервьюир\\p{L}*\\s+меня›') },
+  {
+    mode: 'deep-interview',
+    kind: 'imperative',
+    re: omcRuRe('‹(?:разбери|разберите|разберем|разбирай|разбирайте|проработай|проработайте|проработаем|обсуди|обсудите|обсудим|уточни|уточните|уточним|продумай|продумайте|продумаем|распиши|распишем|разложи|разложим)›'),
+    clause: [
+      omcRuRe('‹(?:со\\s+мной|вместе|совместно)›', 'u'),
+      omcRuRe('‹(?:задач|требовани|тз|техзадани|фич|иде|спек|постановк|скоуп)\\p{L}*›', 'u'),
+    ],
+  },
+
+  // «план консенсуса» (genitive) is a plan to reach consensus with someone, not a mode.
+  { mode: 'ralplan', kind: 'command', ...OMC_RU_COMMAND.plan, re: omcRuRe(`‹консенсус\\p{L}*[\\s-]+${OMC_RU_PLAN}›|‹${OMC_RU_PLAN}(?:\\s+(?:через|по|на|с|со|в|путем))?\\s+консенсус(?:ом|у|е)?›`) },
+  { mode: 'ralplan', kind: 'command', ...OMC_RU_COMMAND.plan, re: omcRuRe(`‹втроем(?:\\s+§){0,3}?\\s+${OMC_RU_PLAN}›|‹${OMC_RU_PLAN}(?:\\s+§){0,3}?\\s+втроем›`) },
+  { mode: 'ralplan', kind: 'imperative', re: omcRuRe('‹(?:с|рас)?планируй(?:те)?(?:\\s+§){0,3}?\\s+(?:втроем|консенсусом|через\\s+консенсус)›|‹(?:втроем|консенсусом)\\s+(?:с|рас)?планируй(?:те)?›') },
+  { mode: 'ralplan', kind: 'name', re: omcRuRe('‹ралплан\\p{L}*›') },
+
+  { mode: 'ultragoal', kind: 'command', ...OMC_RU_COMMAND.goal, re: omcRuRe('‹(?:больш\\p{L}*\\s+цел\\p{L}*|цел\\p{L}*\\s+на\\s+(?:неделю|месяц|спринт|квартал))›') },
+  { mode: 'ultragoal', kind: 'command', ...OMC_RU_COMMAND.goal, re: omcRuRe('‹(?:цел\\p{L}*\\s+на\\s+(?:несколько|пару|много|\\d+|два|три|четыре|пять|шесть|семь)\\s+(?:дн|сут|недел|сесси)\\p{L}*|многоднев\\p{L}*\\s+цел\\p{L}*)›') },
+  { mode: 'ultragoal', kind: 'name', re: omcRuRe('‹(?:ультраго[аоу]?л|ультрацел)\\p{L}*›') },
+];
+
+const OMC_RU_CLAUSE_BREAK = /[.!?\n…,;:()—–]/u;
+const OMC_RU_QUOTED = /«[^»\n]{0,400}»|"[^"\n]{0,400}"|“[^”\n]{0,400}”|„[^“”\n]{0,400}[“”]/gu;
+const OMC_RU_PARAGRAPH_BREAK = /\n[^\S\n]*\n/gu;
+const OMC_RU_MAX_CANDIDATES = 100;
+const OMC_RU_NEGATED_BEFORE = /(?:^|[^\p{L}\p{N}_])(?:не|нет|без)(?:\s+(?:надо|нужно|стоит|будем|обязательно|пытайся|старайся|смей|вздумай))?\s+$/u;
+// «под ключ не надо», «план втроём не нужен»: negated right after, with no comma.
+const OMC_RU_NEGATED_AFTER = /^\s+(?:не\s+(?:надо|нужно|нужен|нужна|нужны|стоит|будем|требуется)|отменяется)(?![\p{L}\p{N}_])/u;
+const OMC_RU_MODAL = omcRuRe('‹(?:надо|нужно|необходимо|хочу|хотим|хочется|давай|давайте|попробуй|попробуйте|постарайся|постарайтесь|прошу|требуется|пора|можешь|можете|сможешь|сможете|мог(?:ла|ли)?\\s+бы|важно|главное|задача)›', 'u');
+const OMC_RU_ACTIVATION = omcRuRe('(?<!‹не\\s+)‹(?:запуст|запуск|включ|вруб|активир|используй|юзай|стартуй|начни|начинай|подключ|давай|поехали|го›)\\p{L}*', 'u');
+const OMC_RU_NAME_PREFIX = omcRuRe('‹(?:через|в\\s+режиме|режимом|режим)\\s+$', 'u');
+
+// «…» and "…" spans, found once per prompt: sorted and disjoint, as matchAll returns them.
+function omcRuQuotedSpans(text) {
+  const spans = [];
+  for (const quoted of text.matchAll(OMC_RU_QUOTED)) spans.push([quoted.index, quoted.index + quoted[0].length]);
+  return spans;
+}
+
+function omcRuIsQuoted(spans, index) {
+  let low = 0;
+  let high = spans.length - 1;
+  while (low <= high) {
+    const middle = (low + high) >> 1;
+    if (index < spans[middle][0]) high = middle - 1;
+    else if (index >= spans[middle][1]) low = middle + 1;
+    else return true;
+  }
+  return false;
+}
+
+// The phrase is part of content the user asks for: a content verb earlier in its
+// sentence («напиши КП на ремонт под ключ»), or earlier in its paragraph with a «:»
+// after it («напиши пост:\nбольшая цель — …»).
+function omcRuIsRequestedContent(text, index, sentenceFrom, veto) {
+  if (veto.test(text.slice(sentenceFrom, index))) return true;
+  const window = text.slice(omcRuWordStart(text, Math.max(0, index - OMC_RU_SPAN_LIMIT)), index);
+  let paragraph = 0;
+  for (const blank of window.matchAll(OMC_RU_PARAGRAPH_BREAK)) paragraph = blank.index + blank[0].length;
+  const colon = window.lastIndexOf(':');
+  return colon >= paragraph && veto.test(window.slice(paragraph, colon));
+}
+
+function omcRuIsCommand(text, index, end, clause, sentence, trigger) {
+  if (omcRuIsRequestedContent(text, index, sentence.from, trigger.veto)) return false;
+  if (trigger.object && trigger.object.test(text.slice(clause.from, clause.to))) return false;
+  if (trigger.lead && trigger.lead.test(text.slice(clause.from, index))) return true;
+  if (trigger.trail && trigger.trail.test(text.slice(end, clause.to))) return true;
+  return OMC_RU_LABEL_LEAD.test(text.slice(sentence.from, index)) &&
+    trigger.label.test(text.slice(end, Math.min(text.length, sentence.to + 1)));
+}
+
+function omcRuIsActionable(text, index, length, trigger, quoted) {
+  const end = index + length;
+  if (omcRuIsQuoted(quoted, index)) return false;
+  const clause = omcRuSpan(text, index, end, OMC_RU_CLAUSE_BREAK);
+  const before = text.slice(clause.from, index);
+  if (OMC_RU_NEGATED_BEFORE.test(before) || OMC_RU_NEGATED_AFTER.test(text.slice(end, end + 40))) return false;
+  const clauseText = text.slice(clause.from, clause.to);
+  if (OMC_RU_INFORMATIONAL_PATTERN.test(clauseText)) return false;
+  const sentence = omcRuSpan(text, index, end, OMC_RU_SENTENCE_BREAK);
+  const sentenceText = text.slice(sentence.from, sentence.to);
+  const polite = OMC_RU_POLITE_PATTERN.test(sentenceText);
+  const isQuestion = text.slice(sentence.to, sentence.to + 2).includes('?');
+  if (isQuestion && trigger.kind !== 'imperative' && !polite && !OMC_RU_IMPERATIVE_PATTERN.test(sentenceText)) {
+    return false;
+  }
+  if (trigger.clause && !trigger.clause.every((pattern) => pattern.test(clauseText))) return false;
+  switch (trigger.kind) {
+    case 'infinitive':
+      return before.trim() === '' || OMC_RU_MODAL.test(before);
+    case 'phrase+imp':
+      return polite || OMC_RU_IMPERATIVE_PATTERN.test(clauseText);
+    case 'name':
+      return OMC_RU_ACTIVATION.test(clauseText) ||
+        OMC_RU_NAME_PREFIX.test(before) ||
+        (text.slice(sentence.from, index).trim() === '' && /^\s*[:,—–]\s*\S/u.test(text.slice(end, end + 40)));
+    case 'command':
+      return omcRuIsCommand(text, index, end, clause, sentence, trigger);
+    default:
+      return true;
+  }
+}
+
+function detectRussianModeTriggers(prompt) {
+  if (typeof prompt !== 'string' || !/[а-яё]/u.test(prompt)) return [];
+  const text = prompt.replace(/ё/g, 'е');
+  const quoted = omcRuQuotedSpans(text);
+  const modes = [];
+  for (const trigger of OMC_RU_TRIGGERS) {
+    if (modes.includes(trigger.mode)) continue;
+    let examined = 0;
+    for (const match of text.matchAll(trigger.re)) {
+      if (omcRuIsActionable(text, match.index, match[0].length, trigger, quoted)) {
+        modes.push(trigger.mode);
+        break;
+      }
+      examined += 1;
+      if (examined >= OMC_RU_MAX_CANDIDATES) break;
+    }
+  }
+  return modes;
+}
+
 const INFORMATIONAL_INTENT_PATTERNS = [
   /\b(?:what(?:'s|\s+is)|what\s+are|how\s+(?:to|do\s+i)\s+use|explain|explanation|tell\s+me\s+about|describe)\b/i,
   /(?:뭐야|뭔데|무엇(?:이야|인가요)?|어떻게|설명(?!서\s*(?:작성|만들|생성|추가|업데이트|수정|편집|쓰))|사용법|알려\s?줘|알려줄래|소개해?\s?줘|소개\s*부탁|설명해\s?줘|뭐가\s*달라|어떤\s*기능|기능\s*(?:알려|설명|뭐)|방법\s*(?:알려|설명|뭐))/u,
@@ -567,6 +892,9 @@ function hasActivationIntentNearKeyword(context, keyword) {
 
   const patterns = [
     new RegExp(`\\b(?:use|run|start|enable|activate|invoke|trigger|launch)\\b[^\\n]{0,28}\\b${escaped}\\b`, 'i'),
+    // A Russian activation verb before an English mode name («запусти ralph»,
+    // «включи autopilot»); a negated verb («не запускай ralph») does not count.
+    new RegExp(`(?<![\\p{L}\\p{N}_])(?<!(?<![\\p{L}\\p{N}_])не\\s+)(?:запуст|запуск|включ|вруб|активир|используй|юзай|стартуй|начни|начинай|подключ|давай|поехали|го(?![\\p{L}]))\\p{L}*[^\\n.!?]{0,28}(?<![\\p{L}\\p{N}_])${escaped}(?![\\p{L}\\p{N}_])`, 'iu'),
     new RegExp(`\\b(?:fix|debug|investigate|resolve|handle|patch|address)\\b[^\\n]{0,28}\\b(?:issue|bug|problem|error)\\b[^\\n]{0,12}\\b(?:with|in)\\s+\\b${escaped}\\b`, 'i'),
 
   ];
@@ -759,7 +1087,10 @@ function isInformationalKeywordContext(text, position, keywordLength, keywordTex
   const start = Math.max(0, position - INFORMATIONAL_CONTEXT_WINDOW);
   const end = Math.min(text.length, position + keywordLength + INFORMATIONAL_CONTEXT_WINDOW);
   const context = text.slice(start, end);
-  const hasInformationalIntent = INFORMATIONAL_INTENT_PATTERNS.some((pattern) => pattern.test(context));
+  // Russian informational intent counts for the mode names only; ultrathink and
+  // other modifiers also appear in ordinary Russian questions.
+  const hasInformationalIntent = INFORMATIONAL_INTENT_PATTERNS.some((pattern) => pattern.test(context)) ||
+    (omcRuIsModeKeyword(keywordText) && OMC_RU_INFORMATIONAL_PATTERN.test(context));
   const hasStrongHelpQueryIntent = STRONG_HELP_QUERY_PATTERN.test(context);
   const lineBounds = getLineBounds(text, position);
   const line = text.slice(lineBounds.start, lineBounds.end);
@@ -827,6 +1158,13 @@ function isInformationalKeywordContext(text, position, keywordLength, keywordTex
     if (hasActionableRequestLine(requestLine)) {
       return false;
     }
+    // The same line rule in Russian, for the mode names only: a Russian help
+    // request («ralph: что такое ralph?», «autopilot: расскажи, как устроен») or a
+    // Russian question with no imperative stays informational.
+    if (omcRuIsModeKeyword(keywordText) &&
+      (OMC_RU_INFORMATIONAL_PATTERN.test(requestLine) || omcRuIsBareQuestion(requestLine, 0, 0))) {
+      return true;
+    }
     return INFORMATIONAL_INTENT_PATTERNS.slice(1).some((pattern) => pattern.test(requestLine)) ||
       MULTILINGUAL_HELP_REQUEST_PATTERN.test(requestLine) ||
       (INFORMATIONAL_INTENT_PATTERNS[0].test(requestLine) && STRONG_HELP_QUERY_PATTERN.test(requestLine));
@@ -845,6 +1183,10 @@ function isInformationalKeywordContext(text, position, keywordLength, keywordTex
       return false;
     }
     if (hasInformationalIntent && hasStrongHelpQueryIntent) {
+      return true;
+    }
+    // A Russian question with no imperative only mentions the mode.
+    if (omcRuIsModeKeyword(keywordText) && omcRuIsBareQuestion(text, position, keywordLength)) {
       return true;
     }
     if (hasActivationIntent) {
@@ -1966,6 +2308,11 @@ async function main() {
     // Analyze keywords
     if (hasActionableKeyword(cleanPrompt, /\b(deep[\s-]?analyze|deepanalyze)\b|(딥\s?분석)|(ディープ\s?アナライズ)/i)) {
       matches.push({ name: 'analyze', args: '' });
+    }
+
+    // Russian mode triggers; the English ones above stay as they are.
+    for (const name of detectRussianModeTriggers(cleanPrompt)) {
+      matches.push({ name, args: '' });
     }
 
     // Drop user-disabled keywords, then pass through if nothing is left.
