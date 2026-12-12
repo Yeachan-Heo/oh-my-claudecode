@@ -289,6 +289,16 @@ describe('check-omc-playbooks', () => {
     rmSync(root, { recursive: true, force: true });
   });
 
+  it('validates continued block-list scalars and subsequent bases', () => {
+    const { root, skillsRoot } = buildProject();
+    writePlaybook(root, 'continued.md', '---\nextends:\n  - tdd\n    missing\n  - unknown-base\nwhen: Continued base.\n---\n\nBody.\n');
+    const r = runChecker(root, skillsRoot);
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain('invalid extended skill name "tdd missing"');
+    expect(r.stderr).toContain('unknown-base');
+    rmSync(root, { recursive: true, force: true });
+  });
+
   it('does not replace a scalar extends with a following block item', () => {
     const { root, skillsRoot } = buildProject();
     writePlaybook(root, 'mixed.md', '---\nextends: missing\n  - tdd\nwhen: Mixed bases.\n---\n\nBody.\n');

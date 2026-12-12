@@ -90,17 +90,26 @@ function parseFrontmatter(source) {
   if (!match) return {};
   const fields = {};
   let collectingBases = false;
+  let itemIndent;
   for (const line of match[1].split(/\r?\n/)) {
     if (!line.trim() || line.trimStart().startsWith("#")) continue;
     const kv = line.match(/^([A-Za-z][\w-]*):\s*(.*)$/);
     if (kv) {
       // Only an empty `extends:` can introduce a block sequence.
       collectingBases = kv[1] === "extends" && kv[2] === "";
+      itemIndent = undefined;
       fields[kv[1]] = collectingBases ? [] : kv[2];
     } else if (collectingBases) {
-      const item = line.match(/^ +- +(.*)$/);
-      if (item) fields.extends.push(item[1].trim());
-      else collectingBases = false;
+      const item = line.match(/^( +)- +(.*)$/);
+      if (item && (itemIndent === undefined || item[1] === itemIndent)) {
+        itemIndent = item[1];
+        fields.extends.push(item[2].trim());
+      } else if (fields.extends.length) {
+        // Fold continuations before validating the name, without losing later items.
+        fields.extends[fields.extends.length - 1] += ` ${line.trim()}`;
+      } else {
+        collectingBases = false;
+      }
     }
   }
   return fields;
