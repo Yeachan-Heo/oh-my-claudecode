@@ -78,6 +78,7 @@ export function startWindowsDrainGit() {
   host.stderr.resume();
 
   return {
+    pid: host.pid,
     async run(cwd: string, args: string[], input?: string, gitDir?: string) {
       // Drain only passes fixed options, validated refs, SHAs and merge messages.
       // Paths and stdin travel separately from the Windows command line.

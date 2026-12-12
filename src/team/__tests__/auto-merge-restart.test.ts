@@ -4,7 +4,8 @@
 // Uses real git via git-fixture helper.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import { once } from 'node:events';
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -300,7 +301,74 @@ describe('M6: restart recovery', () => {
     }
   });
 
-  it.each(['reset', 'ORIG_HEAD', 'fetch', 'merge'])(
+  it('preserves checkout hooks and respects a prepared leader update veto during drain', async () => {
+    const handle = await start();
+    await handle.registerWorker('worker-1');
+    const sha = await fixture.commitFile('worker-1', 'pending.txt', 'pending work\n');
+    const hook = installGitHook('reference-transaction', [
+      '[ "$1" = prepared ] || exit 0',
+      'while read -r old new name; do',
+      `  if [ "$name" = "refs/heads/${config.leaderBranch}" ] && [ "$old" != "$new" ]; then`,
+      '    touch "$0.veto"',
+      '    exit 1',
+      '  fi',
+      'done',
+    ].join('\n'));
+    const checkout = join(config.repoRoot, 'fixture-hooks', 'post-checkout');
+    writeFileSync(checkout, '#!/bin/sh\ntouch "$0.called"\n', { mode: 0o755 });
+
+    expect(await drain(handle)).toEqual({ unmerged: [{ workerName: 'worker-1', reason: 'git-error' }] });
+    expect(existsSync(checkout + '.called')).toBe(true);
+    expect(existsSync(hook + '.veto')).toBe(true);
+    expect(ancestryStatus(sha)).toBe(1);
+  });
+
+  it.skipIf(process.platform === 'win32')('retries a crashed drain only after its checkout has exited', async () => {
+    const worker = fixture.workers[0];
+    const base = fixture.getBranchSha(config.leaderBranch);
+    const initial = await start();
+    const merger = initial.getState().mergerWorktreePath;
+    await drain(initial);
+    const sha = await fixture.commitFile(worker.name, 'pending.txt', 'pending work\n');
+    const hook = installGitHook('post-checkout', [
+      'echo "$PPID" > "$0.pid"',
+      'i=0; while [ ! -f "$0.release" ] && [ "$i" -lt 200 ]; do sleep 0.05; i=$((i+1)); done',
+    ].join('\n'));
+    const program = `
+      import { startMergeOrchestrator } from ${JSON.stringify(new URL('../merge-orchestrator.ts', import.meta.url).href)};
+      const handle = await startMergeOrchestrator(${JSON.stringify(config)});
+      await handle.registerWorker(${JSON.stringify(worker.name)}, ${JSON.stringify(base)});
+      await handle.drainAndStop();
+    `;
+    const child = spawn(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', program], { stdio: 'ignore' });
+    const exited = once(child, 'exit');
+    try {
+      await vi.waitFor(() => expect(existsSync(hook + '.pid')).toBe(true), { timeout: 8000 });
+      const pid = Number(readFileSync(hook + '.pid', 'utf8'));
+      child.kill('SIGKILL');
+      await exited;
+      git(config.repoRoot, 'config', '--unset-all', 'core.hooksPath');
+      const busy = await start();
+      await busy.registerWorker(worker.name, base);
+      expect(await drain(busy)).toEqual({ unmerged: [{ workerName: worker.name, reason: 'git-error' }] });
+      expect(ancestryStatus(sha)).toBe(1);
+
+      writeFileSync(hook + '.release', '');
+      await vi.waitFor(() => expect(() => process.kill(pid, 0)).toThrow(/ESRCH/), { timeout: 3000 });
+      const retry = await start();
+      await retry.registerWorker(worker.name, base);
+      expect(existsSync(join(git(merger, 'rev-parse', '--absolute-git-dir'), 'index.lock'))).toBe(false);
+      expect(await drain(retry)).toEqual({ unmerged: [] });
+      expect(ancestryStatus(sha)).toBe(0);
+      expect(git(merger, 'diff', '--cached', '--name-only', 'HEAD')).toBe('');
+    } finally {
+      writeFileSync(hook + '.release', '');
+      if (!child.killed) child.kill('SIGKILL');
+      await exited;
+    }
+  });
+
+  it.each(['reset', 'ORIG_HEAD', 'leader ref', 'fetch', 'merge'])(
     'bounds Git %s by the remaining drain budget and preserves the worker for restart',
     async (step) => {
       const { repoRoot, leaderBranch } = config;
@@ -315,6 +383,8 @@ describe('M6: restart recovery', () => {
       const sha = await fixture.commitFile(worker.name, 'pending.txt', 'pending work\n');
       const queued = await fixture.commitFile('worker-2', 'queued.txt', 'queued work\n');
       const merger = handle.getState().mergerWorktreePath;
+      const leaderRef = 'refs/heads/' + leaderBranch;
+      const leaderLock = git(repoRoot, 'rev-parse', '--path-format=absolute', '--git-path', leaderRef + '.lock');
       const pidFile = join(repoRoot, 'slow-git.pids');
       vi.stubEnv('OMC_TEST_PID_FILE', pidFile.replaceAll('\\', '/'));
       const slow = [
@@ -332,9 +402,10 @@ describe('M6: restart recovery', () => {
         ] : []),
         slow,
       ].join('\n');
-      if (step === 'ORIG_HEAD') {
+      if (step === 'ORIG_HEAD' || step === 'leader ref') {
+        const ref = step === 'ORIG_HEAD' ? step : leaderRef;
         installGitHook('reference-transaction', [
-          '[ "$1" = prepared ] && grep -q " ORIG_HEAD$" || exit 0',
+          `[ "$1" = prepared ] && grep -q ' ${ref}$' || exit 0`,
           forceKill,
         ].join('\n'));
       } else if (step === 'reset') {
@@ -362,8 +433,20 @@ describe('M6: restart recovery', () => {
       }
 
       const startTime = Date.now();
-      const result = await drain(handle);
+      const pending = drain(handle);
+      if (step === 'ORIG_HEAD') {
+        // A separate writer acquires the shared lock while Git holds only ORIG_HEAD.
+        await vi.waitFor(() => expect(existsSync(pidFile)).toBe(true), { timeout: budget });
+        writeFileSync(leaderLock, base + '\n', { flag: 'wx' });
+      }
+      const result = await pending;
       const elapsed = Date.now() - startTime;
+      if (step === 'ORIG_HEAD') {
+        expect(readFileSync(leaderLock, 'utf-8')).toBe(base + '\n');
+        rmSync(leaderLock);
+      } else if (step === 'leader ref') {
+        expect(existsSync(leaderLock)).toBe(false);
+      }
       expect(result.unmerged).toEqual([
         { workerName: worker.name, reason: 'drain-timeout' },
         { workerName: 'worker-2', reason: 'drain-timeout' },
@@ -394,7 +477,7 @@ describe('M6: restart recovery', () => {
       expect(events().some(event => event.type === 'merge_conflict')).toBe(false);
       if (step === 'reset') git(repoRoot, 'config', '--unset-all', 'filter.slow.smudge');
       if (step === 'fetch' || step === 'merge') git(repoRoot, 'remote', 'remove', 'origin');
-      if (step === 'merge' || step === 'ORIG_HEAD') git(repoRoot, 'config', '--unset-all', 'core.hooksPath');
+      if (step === 'merge' || step === 'ORIG_HEAD' || step === 'leader ref') git(repoRoot, 'config', '--unset-all', 'core.hooksPath');
       const gitDir = git(merger, 'rev-parse', '--absolute-git-dir');
       expect(existsSync(join(gitDir, 'index.lock'))).toBe(false);
       expect(existsSync(join(gitDir, 'ORIG_HEAD.lock'))).toBe(false);

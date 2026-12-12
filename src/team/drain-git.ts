@@ -1,8 +1,11 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import {
-  copyFileSync, existsSync, linkSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync,
+  copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync,
+  renameSync, rmSync, statSync, unlinkSync, writeFileSync,
 } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { hostname } from 'node:os';
+import { basename, dirname, join, resolve, sep } from 'node:path';
+import { shellQuote } from './tmux-session.js';
 import { startWindowsDrainGit } from './windows-drain-git.js';
 import { killProcessTree } from '../platform/process-utils.js';
 
@@ -19,8 +22,94 @@ function linkSharedIndexes(from: string, to: string): void {
   }
 }
 
+// During 'prepared' Git holds the listed refs. Keep a hard link to the
+// leader lock so we can distinguish it from a later writer's file even if
+// Git dies in the hook. Forward the original arguments, stdin and exit code.
+function installDrainHooks(hooks: string, scratch: string, ref: string, lock: string): string | undefined {
+  const executable = (file: string) => {
+    const stat = statSync(file, { throwIfNoEntry: false });
+    return stat?.isFile() && (process.platform === 'win32' || (stat.mode & 0o111) !== 0);
+  };
+  if (!executable(join(hooks, 'reference-transaction'))) return;
+  const proxy = join(scratch, 'hooks');
+  mkdirSync(proxy);
+  const pathArg = (path: string) => shellQuote(path.split(sep).join('/'));
+  const capture = `if [ "$1" = prepared ] && [ "$GIT_DIR" -ef ${pathArg(scratch)} ]; then
+  input="$GIT_DIR/transaction-$$"
+  cat > "$input" || exit 1
+  while read -r old new name; do
+    if [ "$name" = ${shellQuote(ref)} ] && [ -f ${pathArg(lock)} ]; then
+      ln -f ${pathArg(lock)} "$GIT_DIR/leader-pin" || exit 1
+    fi
+  done < "$input"
+  exec < "$input"
+fi
+`;
+  for (const name of readdirSync(hooks)) {
+    if (!/^[a-z-]+$/.test(name)) continue;
+    const original = join(hooks, name);
+    if (!executable(original)) continue;
+    const preamble = name === 'reference-transaction' ? capture : '';
+    writeFileSync(join(proxy, name), `#!/bin/sh\n${preamble}exec ${pathArg(original)} "$@"\n`, { mode: 0o700 });
+  }
+  return proxy.split(sep).join('/');
+}
+
+function sameFile(a: string, b: string): boolean {
+  const left = lstatSync(a, { bigint: true, throwIfNoEntry: false });
+  const right = lstatSync(b, { bigint: true, throwIfNoEntry: false });
+  return !!left?.isFile() && !!right?.isFile() && left.ino !== 0n && left.ino === right.ino && left.dev === right.dev;
+}
+
+function exited(pid: number, group = false): boolean {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(group ? -pid : pid, 0);
+    return false;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === 'ESRCH';
+  }
+}
+
+// The exclusive link to our owner record reserves Git's index.lock name.
+function releaseReservation(scratch: string, leaderLock?: string): void {
+  const owner = join(scratch, 'owner');
+  const lock = join(dirname(scratch), 'index.lock');
+  if (sameFile(owner, lock)) {
+    if (leaderLock && sameFile(join(scratch, 'leader-pin'), leaderLock)) unlinkSync(leaderLock);
+    unlinkSync(lock);
+  }
+  rmSync(scratch, { recursive: true, force: true });
+}
+
+function commonDir(dir: string): string {
+  return resolve(dir, readFileSync(join(dir, 'commondir'), 'utf8').trim());
+}
+
+export function recoverDrainReservation(dir: string, leaderRef: string): void {
+  const lock = join(dir, 'index.lock');
+  const stat = lstatSync(lock, { throwIfNoEntry: false });
+  if (!stat?.isFile() || stat.nlink < 2 || stat.size > 1024) return;
+  try {
+    const { host, pid, name } = JSON.parse(readFileSync(lock, 'utf8'));
+    if (host !== hostname() || !/^omc-drain-[a-zA-Z0-9]{6}$/.test(name) || !exited(pid)) return;
+    const scratch = join(dir, name);
+    if (!lstatSync(scratch).isDirectory() || !sameFile(join(scratch, 'owner'), lock)) return;
+    // A detached POSIX group or the Windows Job host can outlive the runtime.
+    const child = join(scratch, 'git-pid');
+    if (!exited(Number(readFileSync(child, 'utf8')), process.platform !== 'win32')) return;
+    // Only one concurrent restart can claim this attempt's unique record.
+    unlinkSync(child);
+    releaseReservation(scratch, join(commonDir(dir), leaderRef + '.lock'));
+  } catch {
+    // An unrecognized lock or an unverifiable owner is never ours to remove.
+  }
+}
+
 /** Drain serializes Git commands. One timer covers both the mutex wait and every child. */
-export function createDrainGit(deadline: number, mergerPath: string) {
+export function createDrainGit(deadline: number, mergerPath: string, leaderRef: string) {
+  let hooksPath: string | undefined;
+  let leaderLock: string | undefined;
   let scratch: string | undefined;
   let active: ChildProcessWithoutNullStreams | undefined;
   let windows: ReturnType<typeof startWindowsDrainGit> | undefined;
@@ -62,10 +151,11 @@ export function createDrainGit(deadline: number, mergerPath: string) {
   async function run(cwd: string, args: string[], input?: string): Promise<string> {
     if (expired || Date.now() >= deadline) throw new DrainTimeout();
     const gitDir = cwd === mergerPath ? scratch : undefined;
+    const argv = gitDir && hooksPath ? ['-c', 'core.hooksPath=' + hooksPath, ...args] : args;
     try {
       const { status, stdout } = process.platform === 'win32'
-        ? await (windows ??= startWindowsDrainGit()).run(cwd, args, input, gitDir)
-        : await runPosix(cwd, args, input, gitDir);
+        ? await (windows ??= startWindowsDrainGit()).run(cwd, argv, input, gitDir)
+        : await runPosix(cwd, argv, input, gitDir);
       if (Date.now() >= deadline) throw new DrainTimeout();
       if (status !== 0) {
         throw Object.assign(new Error(`git ${args[0]} exited ${status}`), { status, stdout });
@@ -79,7 +169,13 @@ export function createDrainGit(deadline: number, mergerPath: string) {
 
   function runPosix(cwd: string, args: string[], input?: string, gitDir?: string) {
     return new Promise<{ status: number | null; stdout: string }>((resolve, reject) => {
-      const child = spawn('git', args, {
+      // Register the detached group before Git can write. If the runtime
+      // died before registration, do not start work after a restart took over.
+      // The shell execs Git in place and passes every Git argument verbatim.
+      const launch = 'echo "$$" > "$GIT_DIR/git-pid" && kill -0 "$1" && shift && exec git "$@"';
+      const child = spawn(gitDir ? '/bin/sh' : 'git', gitDir
+        ? ['-c', launch, 'omc-drain', String(process.pid), ...args]
+        : args, {
         cwd, windowsHide: true, detached: true,
         env: {
           ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0',
@@ -109,23 +205,27 @@ export function createDrainGit(deadline: number, mergerPath: string) {
 
   const git: DrainGit = async (cwd, ...args) => {
     if (!scratch && cwd === mergerPath && (args[0] === 'reset' || args[0] === 'read-tree')) {
-      // Reserve index.lock exclusively and use it as a private Git directory.
-      // The merger shares branches and objects, but a killed reference hook
-      // leaves worktree-local locks (e.g. ORIG_HEAD.lock) only in our directory.
       const dir = await run(cwd, ['rev-parse', '--absolute-git-dir']);
-      const common = resolve(dir, readFileSync(join(dir, 'commondir'), 'utf8').trim());
-      const lock = join(dir, 'index.lock');
-      mkdirSync(lock, { mode: 0o700 });
+      const common = commonDir(dir);
+      const hooks = resolve(cwd, await run(cwd, ['rev-parse', '--git-path', 'hooks']));
+      recoverDrainReservation(dir, leaderRef);
+      const temp = mkdtempSync(join(dir, 'omc-drain-'));
       try {
-        writeFileSync(join(lock, 'commondir'), common + '\n');
-        copyFileSync(join(dir, 'HEAD'), join(lock, 'HEAD'));
+        const owner = join(temp, 'owner');
+        writeFileSync(owner, JSON.stringify({ host: hostname(), pid: process.pid, name: basename(temp) }));
+        writeFileSync(join(temp, 'git-pid'), String(windows?.pid ?? process.pid));
+        linkSync(owner, join(dir, 'index.lock'));
+        writeFileSync(join(temp, 'commondir'), common + '\n');
+        copyFileSync(join(dir, 'HEAD'), join(temp, 'HEAD'));
         const config = join(dir, 'config.worktree');
-        if (existsSync(config)) copyFileSync(config, join(lock, 'config.worktree'));
-        linkSharedIndexes(dir, lock);
-        copyFileSync(join(dir, 'index'), join(lock, 'index'));
-        scratch = lock;
+        if (existsSync(config)) copyFileSync(config, join(temp, 'config.worktree'));
+        linkSharedIndexes(dir, temp);
+        copyFileSync(join(dir, 'index'), join(temp, 'index'));
+        leaderLock = join(common, leaderRef + '.lock');
+        hooksPath = installDrainHooks(hooks, temp, leaderRef, leaderLock);
+        scratch = temp;
       } catch (err) {
-        rmSync(lock, { recursive: true, force: true });
+        releaseReservation(temp);
         throw err;
       }
     }
@@ -137,11 +237,12 @@ export function createDrainGit(deadline: number, mergerPath: string) {
     if (windows) await windows.stop();
     if (!scratch) return;
     try {
-      const dir = join(scratch, '..');
+      const dir = dirname(scratch);
+      if (!sameFile(join(scratch, 'owner'), join(dir, 'index.lock'))) return;
       linkSharedIndexes(scratch, dir);
       renameSync(join(scratch, 'index'), join(dir, 'index'));
     } finally {
-      rmSync(scratch, { recursive: true, force: true });
+      releaseReservation(scratch, expired ? leaderLock : undefined);
     }
   }
 

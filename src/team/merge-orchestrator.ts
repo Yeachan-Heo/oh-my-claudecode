@@ -64,7 +64,7 @@ import { getOmcRoot } from '../lib/worktree-paths.js';
 import { isRuntimeV2Enabled } from './runtime-flags.js';
 import { sanitizeName } from './tmux-session.js';
 import { listTeamWorktrees, getWorktreePath, getBranchName } from './git-worktree.js';
-import { createDrainGit, DrainTimeout } from './drain-git.js';
+import { createDrainGit, DrainTimeout, recoverDrainReservation } from './drain-git.js';
 import {
   checkDrainConflicts, checkMergeConflicts, configureHarnessMergeAttributes,
   mergeWorkerBranch, mergeWorkerBranchDuringDrain, validateBranchName,
@@ -318,6 +318,8 @@ function isWorktreeRegistered(repoRoot: string, wtPath: string): boolean {
 function ensureMergerWorktree(repoRoot: string, mergerPath: string, leaderBranch: string): void {
   ensureDirWithMode(dirname(mergerPath));
   if (existsSync(mergerPath) && isWorktreeRegistered(repoRoot, mergerPath)) {
+    const dir = gitOutput(mergerPath, 'rev-parse', '--absolute-git-dir');
+    recoverDrainReservation(dir, leaderBranch.startsWith('refs/heads/') ? leaderBranch : 'refs/heads/' + leaderBranch);
     return; // reuse
   }
   // First-time create — allow the hidden merger worktree to check out the
@@ -885,7 +887,7 @@ export async function startMergeOrchestrator(
 
       const deadline = Date.now() + drainTimeoutMs;
       const unmerged: Array<{ workerName: string; reason: string }> = [];
-      const drain = createDrainGit(deadline, mergerPath);
+      const drain = createDrainGit(deadline, mergerPath, leaderRef);
       try {
         for (const entry of workers.values()) {
           if (!isCurrentWorker(entry)) continue;

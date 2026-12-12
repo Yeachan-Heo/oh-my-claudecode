@@ -108,8 +108,8 @@ vi.mock('../drain-git.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../drain-git.js')>();
   return {
     ...actual,
-    createDrainGit: (deadline: number, mergerPath: string) => ({
-      ...actual.createDrainGit(deadline, mergerPath),
+    createDrainGit: (...args: Parameters<typeof actual.createDrainGit>) => ({
+      ...actual.createDrainGit(...args),
       git: async (cwd: string, ...args: string[]) =>
         String(mocks.execFileSync('git', args, { cwd, encoding: 'utf8', windowsHide: true })).trim(),
     }),
