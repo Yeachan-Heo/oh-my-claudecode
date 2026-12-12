@@ -33,6 +33,24 @@ function installDrainHooks(hooks: string, scratch: string, ref: string, lock: st
   if (!executable(join(hooks, 'reference-transaction'))) return;
   const proxy = mkdtempSync(join(scratch, 'hooks-'));
   const pathArg = (path: string) => shellQuote(path.split(sep).join('/'));
+  // Hook configuration queries must see the real hooks directory. Reapply
+  // tracking only to nested writers in this worktree, not to other repos
+  // or to a newly selected hook directory. Remove the shim before exec.
+  const bin = mkdtempSync(join(scratch, 'bin-'));
+  writeFileSync(join(bin, 'git'), `#!/bin/sh
+PATH="$OMC_DRAIN_GIT_PATH"
+unset OMC_DRAIN_GIT_PATH
+case "$1" in
+  update-ref|symbolic-ref|reset|checkout|switch|merge|commit|branch|rebase|cherry-pick|revert|pull|fetch) ;;
+  *) exec git "$@" ;;
+esac
+if [ "$(git rev-parse --absolute-git-dir)" -ef ${pathArg(dirname(scratch))} ] &&
+   [ "$(git rev-parse --git-path hooks/)" -ef ${pathArg(hooks)} ]; then
+  export OMC_DRAIN_PARENT_CONFIG="$GIT_CONFIG_PARAMETERS"
+  exec git -c core.hooksPath=${pathArg(proxy)} "$@"
+fi
+exec git "$@"
+`, { mode: 0o700 });
   const capture = `if [ "$1" = prepared ] && [ "$GIT_DIR" -ef ${pathArg(dirname(scratch))} ]; then
   scratch=${pathArg(scratch)}
   pin() {
@@ -59,6 +77,8 @@ fi
     writeFileSync(join(proxy, name), `#!/bin/sh
 ${preamble}export GIT_CONFIG_PARAMETERS="$OMC_DRAIN_PARENT_CONFIG"
 unset OMC_DRAIN_PARENT_CONFIG
+export OMC_DRAIN_GIT_PATH="$PATH"
+export PATH="$(cd ${pathArg(bin)} && pwd):$PATH"
 exec ${pathArg(original)} "$@"
 `, { mode: 0o700 });
   }

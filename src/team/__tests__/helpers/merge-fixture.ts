@@ -72,7 +72,7 @@ export function createMergeFixture() {
 
   function installGitHook(name: string, command: string, configFile?: string): string {
     const hooks = join(config.repoRoot, 'fixture-hooks');
-    mkdirSync(hooks);
+    mkdirSync(hooks, { recursive: true });
     git(config.repoRoot, 'config', ...(configFile ? ['--file', configFile] : []), 'core.hooksPath', hooks);
     const path = join(hooks, name);
     writeFileSync(path, ['#!/bin/sh', command, 'exit 0', ''].join('\n'), { mode: 0o755 });

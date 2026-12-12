@@ -378,7 +378,7 @@ describe('Team drain Git operations', () => {
     expect(ancestryStatus(sha)).toBe(0);
   });
 
-  it.each(['reset', 'ORIG_HEAD', 'leader ref', 'fetch', 'merge', 'merge checkout'])(
+  it.each(['reset', 'ORIG_HEAD', 'leader ref', 'nested ref', 'fetch', 'merge', 'merge checkout'])(
     'bounds Git %s by the remaining drain budget and preserves the worker for restart',
     async (step) => {
       const { repoRoot, leaderBranch } = config;
@@ -414,9 +414,16 @@ describe('Team drain Git operations', () => {
         ] : []),
         slow,
       ].join('\n');
-      if (step === 'ORIG_HEAD' || step === 'leader ref') {
+      if (step === 'ORIG_HEAD' || step === 'leader ref' || step === 'nested ref') {
         const ref = step === 'ORIG_HEAD' ? step : leaderRef;
+        if (step === 'nested ref') {
+          installGitHook('pre-merge-commit', [
+            '[ "$(git rev-parse --git-path hooks/)" -ef "$(dirname "$0")" ] || exit 1',
+            `NESTED_UPDATE=1 git update-ref ${leaderRef} ${sha} ${base}`,
+          ].join('\n'));
+        }
         installGitHook('reference-transaction', [
+          step === 'nested ref' ? '[ "$NESTED_UPDATE" = 1 ] || exit 0' : '',
           `[ "$1" = prepared ] && grep -q ' ${ref}$' || exit 0`,
           forceKill,
         ].join('\n'));
@@ -461,7 +468,7 @@ describe('Team drain Git operations', () => {
       if (step === 'ORIG_HEAD') {
         expect(readFileSync(leaderLock, 'utf-8')).toBe(base + '\n');
         rmSync(leaderLock);
-      } else if (step === 'leader ref') {
+      } else if (step === 'leader ref' || step === 'nested ref') {
         expect(existsSync(leaderLock)).toBe(false);
       }
       expect(result.unmerged).toEqual([
@@ -501,8 +508,9 @@ describe('Team drain Git operations', () => {
       }
       if (step === 'reset' || checkout) git(repoRoot, 'config', '--unset-all', 'filter.slow.smudge');
       if (step === 'fetch' || step === 'merge') git(repoRoot, 'remote', 'remove', 'origin');
-      if (step === 'merge' || step === 'ORIG_HEAD' || step === 'leader ref') git(repoRoot, 'config', '--unset-all', 'core.hooksPath');
+      if (['merge', 'ORIG_HEAD', 'leader ref', 'nested ref'].includes(step)) git(repoRoot, 'config', '--unset-all', 'core.hooksPath');
       const gitDir = git(merger, 'rev-parse', '--absolute-git-dir');
+      expect(existsSync(join(gitDir, 'HEAD.lock'))).toBe(false);
       expect(existsSync(join(gitDir, 'index.lock'))).toBe(false);
       expect(existsSync(join(gitDir, 'ORIG_HEAD.lock'))).toBe(false);
       // A persisted observation alone cannot establish the worker's base after restart.
