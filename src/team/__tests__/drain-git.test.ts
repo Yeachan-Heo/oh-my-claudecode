@@ -378,7 +378,7 @@ describe('Team drain Git operations', () => {
     expect(ancestryStatus(sha)).toBe(0);
   });
 
-  it.each(['reset', 'ORIG_HEAD', 'leader ref', 'nested ref', 'nested ref options', 'nested bookkeeping ref', 'fetch', 'merge', 'merge checkout'])(
+  it.each(['reset', 'ORIG_HEAD', 'leader ref', 'nested ref', 'nested ref options', 'nested bookkeeping ref', 'nested alias', 'nested packed deletion', 'nested pin prefix', 'fetch', 'merge', 'merge checkout'])(
     'bounds Git %s by the remaining drain budget and preserves the worker for restart',
     async (step) => {
       const { repoRoot, leaderBranch } = config;
@@ -397,10 +397,21 @@ describe('Team drain Git operations', () => {
       const merger = handle.getState().mergerWorktreePath;
       const leaderRef = 'refs/heads/' + leaderBranch;
       const leaderLock = git(repoRoot, 'rev-parse', '--path-format=absolute', '--git-path', leaderRef + '.lock');
-      const nested = step === 'nested ref' || step === 'nested ref options' || step === 'nested bookkeeping ref';
+      const nested = step.startsWith('nested ');
+      const bookkeeping = ['nested bookkeeping ref', 'nested alias', 'nested packed deletion'].includes(step);
+      const packedDeletion = step === 'nested packed deletion';
+      const pinPrefix = step === 'nested pin prefix';
       const bookkeepingRef = 'refs/heads/bookkeeping';
-      const nestedRef = step === 'nested bookkeeping ref' ? bookkeepingRef : leaderRef;
+      const nestedRef = bookkeeping ? bookkeepingRef : pinPrefix ? 'refs/heads/x' : leaderRef;
       const nestedLock = git(repoRoot, 'rev-parse', '--path-format=absolute', '--git-path', nestedRef + '.lock');
+      const packedRefs = git(repoRoot, 'rev-parse', '--path-format=absolute', '--git-path', 'packed-refs');
+      const pinPrefixLock = git(repoRoot, 'rev-parse', '--path-format=absolute', '--git-path', 'refs/heads/x-pin/y.lock');
+      if (packedDeletion) {
+        git(repoRoot, 'update-ref', bookkeepingRef, base);
+        git(repoRoot, 'pack-refs', '--all', '--prune');
+        expect(readFileSync(packedRefs, 'utf8')).toContain(`${base} ${bookkeepingRef}`);
+        expect(existsSync(nestedLock.slice(0, -'.lock'.length))).toBe(false);
+      }
       const pidFile = join(repoRoot, 'slow-git.pids');
       vi.stubEnv('OMC_TEST_PID_FILE', pidFile.replaceAll('\\', '/'));
       const slow = [
@@ -423,7 +434,10 @@ describe('Team drain Git operations', () => {
         if (nested) {
           installGitHook('pre-merge-commit', [
             '[ "$(git rev-parse --git-path hooks/)" -ef "$(dirname "$0")" ] || exit 1',
-            `NESTED_UPDATE=1 git ${step === 'nested ref options' ? '-C . -c review.option=true ' : ''}update-ref ${nestedRef} ${sha}${step === 'nested bookkeeping ref' ? '' : ` ${base}`}`,
+            pinPrefix ? `NESTED_UPDATE=1 git update-ref refs/heads/x-pin/y ${sha} || exit 1` : '',
+            packedDeletion
+              ? `NESTED_UPDATE=1 git update-ref -d ${nestedRef} ${base}`
+              : `NESTED_UPDATE=1 git ${step === 'nested ref options' ? '-C . -c review.option=true ' : ''}${step === 'nested alias' ? '-c alias.record=update-ref record' : 'update-ref'} ${nestedRef} ${sha}${bookkeeping || pinPrefix ? '' : ` ${base}`}`,
           ].join('\n'));
         }
         installGitHook('reference-transaction', [
@@ -477,6 +491,16 @@ describe('Team drain Git operations', () => {
         expect(existsSync(leaderLock)).toBe(false);
         expect(existsSync(nestedLock)).toBe(false);
       }
+      if (packedDeletion) {
+        expect(existsSync(packedRefs + '.lock')).toBe(false);
+        expect(existsSync(packedRefs + '.new')).toBe(false);
+        expect(fixture.getBranchSha('bookkeeping')).toBe(base);
+      }
+      if (pinPrefix) {
+        expect(fixture.getBranchSha('x-pin/y')).toBe(sha);
+        expect(git(repoRoot, 'for-each-ref', '--format=%(refname)', 'refs/heads/x')).toBe('');
+        expect(existsSync(pinPrefixLock)).toBe(false);
+      }
       expect(result.unmerged).toEqual([
         { workerName: worker.name, reason: 'drain-timeout' },
         { workerName: 'worker-2', reason: 'drain-timeout' },
@@ -514,7 +538,7 @@ describe('Team drain Git operations', () => {
       }
       if (step === 'reset' || checkout) git(repoRoot, 'config', '--unset-all', 'filter.slow.smudge');
       if (step === 'fetch' || step === 'merge') git(repoRoot, 'remote', 'remove', 'origin');
-      if (step === 'nested bookkeeping ref') {
+      if (bookkeeping || pinPrefix) {
         // Retry the same nested write, replacing only its blocking transaction hook.
         installGitHook('reference-transaction', 'exit 0');
       }
@@ -537,7 +561,18 @@ describe('Team drain Git operations', () => {
       expect(await drain(restarted)).toEqual({ unmerged: [] });
       expect(ancestryStatus(sha)).toBe(0);
       if (nested) expect(existsSync(nestedLock)).toBe(false);
-      if (step === 'nested bookkeeping ref') expect(fixture.getBranchSha('bookkeeping')).toBe(sha);
+      if (bookkeeping && !packedDeletion) expect(fixture.getBranchSha('bookkeeping')).toBe(sha);
+      if (packedDeletion) {
+        expect(git(repoRoot, 'for-each-ref', '--format=%(refname)', bookkeepingRef)).toBe('');
+        expect(readFileSync(packedRefs, 'utf8')).not.toContain(` ${bookkeepingRef}\n`);
+        expect(existsSync(packedRefs + '.lock')).toBe(false);
+        expect(existsSync(packedRefs + '.new')).toBe(false);
+      }
+      if (pinPrefix) {
+        expect(fixture.getBranchSha('x')).toBe(sha);
+        expect(fixture.getBranchSha('x-pin/y')).toBe(sha);
+        expect(existsSync(pinPrefixLock)).toBe(false);
+      }
       if (checkout) {
         expect(git(repoRoot, 'show', leaderRef + ':a-first.txt')).toBe('first');
         expect(git(repoRoot, 'show', leaderRef + ':z-slow.bin')).toBe('pending work');
@@ -593,7 +628,7 @@ describe('Team drain Git operations', () => {
     expect(ancestryStatus(sha)).toBe(1);
   });
 
-  it('drains a new commit on a registered worker without waiting for a poll', async () => {
+  it.each([false, true])('drains a new commit on a registered worker without waiting for a poll (nested pin prefix: %s)', async (pinPrefix) => {
     if (process.platform !== 'win32') git(config.repoRoot, 'config', 'core.preferSymlinkRefs', 'true');
     const handle = await start();
     if (process.platform !== 'win32') {
@@ -602,8 +637,22 @@ describe('Team drain Git operations', () => {
     }
     await handle.registerWorker('worker-1');
     const sha = await fixture.commitFile('worker-1', 'worker.txt', 'worker result\n');
+    if (pinPrefix) {
+      installGitHook('reference-transaction', 'cat >/dev/null');
+      installGitHook('pre-merge-commit', [
+        `git update-ref refs/heads/x ${sha} || exit 1`,
+        `git update-ref refs/heads/x-pin/y ${sha}`,
+      ].join('\n'));
+    }
 
     expect(await drain(handle)).toEqual({ unmerged: [] });
     expect(ancestryStatus(sha)).toBe(0);
+    if (pinPrefix) {
+      expect(fixture.getBranchSha('x')).toBe(sha);
+      expect(fixture.getBranchSha('x-pin/y')).toBe(sha);
+      for (const ref of ['refs/heads/x', 'refs/heads/x-pin/y']) {
+        expect(existsSync(git(config.repoRoot, 'rev-parse', '--path-format=absolute', '--git-path', ref + '.lock'))).toBe(false);
+      }
+    }
   });
 });

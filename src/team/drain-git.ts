@@ -47,6 +47,11 @@ same_hooks() {
   [ "$(git "$@" rev-parse --absolute-git-dir)" -ef ${pathArg(dirname(scratch))} ] &&
   [ "$(git "$@" rev-parse --path-format=absolute --git-path hooks/)" -ef ${pathArg(hooks)} ]
 }
+is_alias() {
+  command_name=$1
+  shift "$remaining"
+  git "$@" config --get "alias.$command_name" >/dev/null
+}
 track_writer() {
   remaining=$#
   while [ "$remaining" -gt 0 ]; do
@@ -57,7 +62,13 @@ track_writer() {
         remaining=$((remaining-2))
         ;;
       -*) set -- "$@" "$1"; shift; remaining=$((remaining-1)) ;;
-      update-ref|symbolic-ref|reset|checkout|switch|merge|commit|branch|rebase|cherry-pick|revert|pull|fetch|tag|notes|stash|am)
+      *)
+        # Let Git expand aliases (including chained aliases) with the caller's
+        # options intact. Treat any configured alias as a potential writer.
+        case "$1" in
+          update-ref|symbolic-ref|reset|checkout|switch|merge|commit|branch|rebase|cherry-pick|revert|pull|fetch|tag|notes|stash|am) ;;
+          *) is_alias "$@" || return ;;
+        esac
         same_hooks "$@" || return
         set -- "$@" -c omc.drainProxy=true -c core.hooksPath=${pathArg(proxy)}
         while [ "$remaining" -gt 0 ]; do
@@ -65,7 +76,6 @@ track_writer() {
         done
         export OMC_DRAIN_NESTED=1
         exec git "$@" ;;
-      *) return ;;
     esac
   done
 }
@@ -75,18 +85,34 @@ exec git "$@"
   const capture = `if [ "$1" = prepared ] && [ "$GIT_DIR" -ef ${pathArg(dirname(scratch))} ]; then
   scratch=${pathArg(scratch)}
   pin() {
-    if [ -f "$1" ]; then ln -f "$1" "$scratch/$2-pin" || exit 1; fi
+    if [ -f "$1" ] && ! [ "$1" -ef "$scratch/$2" ]; then
+      ln -f "$1" "$scratch/$2" || exit 1
+    fi
   }
   input="$scratch/transaction-$$"
   cat > "$input" || exit 1
   while read -r old new name; do
     case "$name" in
-      ${shellQuote(ref)}) pin ${pathArg(lock)} leader; pin "$GIT_DIR/HEAD.lock" HEAD ;;
-      HEAD|ORIG_HEAD|AUTO_MERGE) pin "$GIT_DIR/$name.lock" "$name" ;;
+      ${shellQuote(ref)}) pin ${pathArg(lock)} leader-pin; pin "$GIT_DIR/HEAD.lock" HEAD-pin ;;
+      HEAD|ORIG_HEAD|AUTO_MERGE) pin "$GIT_DIR/$name.lock" "$name-pin" ;;
       refs/*)
         path=$(git rev-parse --git-path "$name.lock") || exit 1
         mkdir -p "$scratch/\${name%/*}" || exit 1
-        pin "$path" "$name" ;;
+        # Git forbids .lock on every ref component, so pins cannot be directories.
+        pin "$path" "$name.lock" ;;
+    esac
+    # A packed deletion prepares both files before invoking the hook (which
+    # may run twice). Never claim a concurrent packer's files on loose writes.
+    case "$name:$new" in
+      refs/*:*[!0]*) ;;
+      refs/*:0*)
+        packed=$(git rev-parse --git-path packed-refs) || exit 1
+        if [ -f "$packed.lock" ] && [ -f "$packed.new" ] &&
+           awk -v ref="$name" '$2 == ref { found = 1 } END { exit !found }' "$packed" &&
+           awk -v ref="$name" '$2 == ref { found = 1 } END { exit found }' "$packed.new"; then
+          pin "$packed.lock" packed-refs.lock
+          pin "$packed.new" packed-refs.new
+        fi ;;
     esac
   done < "$input"
   exec < "$input"
@@ -127,10 +153,10 @@ function releaseRefPins(scratch: string, prefix = 'refs'): void {
   for (const entry of readdirSync(directory, { withFileTypes: true })) {
     const name = `${prefix}/${entry.name}`;
     if (entry.isDirectory()) releaseRefPins(scratch, name);
-    if (!entry.isFile() || !name.endsWith('-pin')) continue;
+    if (!entry.isFile() || !name.endsWith('.lock')) continue;
     const dir = dirname(scratch);
     const root = /^refs\/(bisect|worktree|rewritten)\//.test(name) ? dir : commonDir(dir);
-    const lock = checkoutFile(root, name.slice(0, -4) + '.lock');
+    const lock = checkoutFile(root, name);
     if (lock && sameFile(join(scratch, name), lock)) unlinkSync(lock);
   }
 }
@@ -170,6 +196,10 @@ function releaseReservation(scratch: string, leaderLock?: string): void {
   if (sameFile(owner, lock)) {
     if (leaderLock) {
       releaseRefPins(scratch);
+      for (const name of ['packed-refs.new', 'packed-refs.lock']) {
+        const path = join(commonDir(dirname(scratch)), name);
+        if (sameFile(join(scratch, name), path)) unlinkSync(path);
+      }
       for (const name of ['leader', 'HEAD', 'ORIG_HEAD', 'AUTO_MERGE']) {
         const path = name === 'leader' ? leaderLock : join(dirname(scratch), name + '.lock');
         if (sameFile(join(scratch, name + '-pin'), path)) unlinkSync(path);
