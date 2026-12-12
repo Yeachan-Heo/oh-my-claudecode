@@ -126,11 +126,43 @@ function guardMessage(label, activeMode) {
   return lines.join('\n');
 }
 
+// Join logical lines before either shell detector interprets backticks as
+// Bash substitutions. A single-quoted string or line comment keeps its newline.
+function joinPowerShellLines(command) {
+  if (!command.includes('`')) return command;
+  let quote = '';
+  let start = 0;
+  let joined = '';
+  for (let i = 0; i < command.length; i++) {
+    const c = command[i];
+    if (c === '`' && quote !== "'") {
+      if (command[i + 1] === '\n' || command.startsWith('\r\n', i + 1)) {
+        joined += command.slice(start, i);
+        i += command[i + 1] === '\r' ? 2 : 1;
+        start = i + 1;
+      } else {
+        i++; // Escaped character, including another backtick.
+      }
+    } else if (quote) {
+      if (c === quote) quote = '';
+    } else if (c === "'" || c === '"') {
+      quote = c;
+    } else if (c === '#' && (!i || /[\s;|&()]/.test(command[i - 1]))) {
+      const end = command.indexOf('\n', i);
+      if (end === -1) break;
+      i = end;
+    }
+  }
+  return joined + command.slice(start);
+}
+
 function commandFromPayload(payload) {
   if (!payload || typeof payload !== 'object') return '';
   const toolInput = payload.tool_input;
   if (!toolInput || typeof toolInput !== 'object') return '';
-  return typeof toolInput.command === 'string' ? toolInput.command : '';
+  const command = toolInput.command;
+  if (typeof command !== 'string') return '';
+  return payload.tool_name === 'PowerShell' ? joinPowerShellLines(command) : command;
 }
 
 async function activeUnattendedMode(directory, sessionId) {

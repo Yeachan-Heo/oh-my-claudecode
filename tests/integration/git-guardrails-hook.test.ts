@@ -1096,6 +1096,20 @@ describe('git-guardrails hook', () => {
     );
   });
 
+  it.each([
+    ['git push `\n  --dry-run origin main', 0],
+    ['git reset `\n  --hard HEAD', 2],
+    ['git push `\r\n  --dry-run origin main', 0],
+    ['git reset `\r\n  --hard HEAD', 2],
+    ['git push # comment `\n--dry-run', 2],
+  ])('handles PowerShell continuations in %j', async (command, code) => {
+    const result = await runHookInput(
+      JSON.stringify({ tool_name: 'PowerShell', tool_input: { command }, cwd: root }),
+      enabled,
+    );
+    expect(result.code).toBe(code);
+  });
+
   it('blocks destructive git sent through the PowerShell tool', async () => {
     const result = await runHookInput(
       JSON.stringify({
