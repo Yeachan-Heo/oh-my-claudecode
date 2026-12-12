@@ -439,7 +439,7 @@ describe.each(['registered', 'template', 'TypeScript'])('autoresearch Stop lifec
     await rm(repo, { recursive: true, force: true });
   });
 
-  async function stop(context: StopContext) {
+  async function stop(context: StopContext & { stop_hook_active?: boolean }) {
     if (entry === 'TypeScript') return checkPersistentModes(sessionId, repo, context);
 
     const output = JSON.parse(execFileSync(command, args, {
@@ -466,7 +466,7 @@ describe.each(['registered', 'template', 'TypeScript'])('autoresearch Stop lifec
     await mkdir(dirname(path), { recursive: true });
     await writeFile(path, JSON.stringify(state));
     const result = await stop(context);
-    return { ...result, state, saved: JSON.parse(await readFile(path, 'utf8')) };
+    return { ...result, path, state, saved: JSON.parse(await readFile(path, 'utf8')) };
   }
 
   it('blocks a running shared mission until the explicit deadline', async () => {
@@ -530,6 +530,41 @@ describe.each(['registered', 'template', 'TypeScript'])('autoresearch Stop lifec
     expect(result.shouldBlock).toBe(false);
     expect(result.saved).toEqual(result.state);
   });
+
+  it.each([
+    { context: { stop_reason: 'end_turn', end_turn_reason: 'user_interrupt' } },
+    { context: { endTurnReason: 'aborted' }, expired: true },
+    { context: { stop_reason: 'rate_limit' } },
+    { context: { end_turn_reason: 'quota_exhausted' } },
+  ])('bypasses interruption or throttling %j without changing state', async ({ context, expired }) => {
+    const result = await run(expired ? { deadline_at: new Date(0).toISOString() } : {}, { context });
+    expect(result.shouldBlock).toBe(false);
+    expect(result.saved).toEqual(result.state);
+  });
+
+  if (entry !== 'TypeScript') {
+    it('persists expiry on re-entry without reblocking or overriding cancellation', async () => {
+      const { path, state, shouldBlock } = await run();
+      expect(shouldBlock).toBe(true);
+      const reentry = { stop_hook_active: true };
+      expect((await stop(reentry)).shouldBlock).toBe(false);
+      expect(JSON.parse(await readFile(path, 'utf8'))).toEqual(state);
+
+      const expired = { ...state, deadline_at: new Date(0).toISOString() };
+      await writeFile(path, JSON.stringify(expired));
+      const signal = resolveSessionStatePaths('cancel-signal', sessionId, repo).effectiveWrite;
+      await writeFile(signal, JSON.stringify({ active: true, requested_at: new Date().toISOString() }));
+      expect((await stop(reentry)).shouldBlock).toBe(false);
+      expect(JSON.parse(await readFile(path, 'utf8'))).toEqual(expired);
+
+      await rm(signal, { force: true });
+      expect((await stop(reentry)).shouldBlock).toBe(false);
+      expect(JSON.parse(await readFile(path, 'utf8'))).toMatchObject({
+        ...expired, active: false, current_phase: 'stopped', stop_reason: 'max-runtime ceiling reached',
+        completed_at: expect.any(String),
+      });
+    });
+  }
 
   it('keeps Ralph blocking ahead of autoresearch', async () => {
     const path = resolveSessionStatePaths('ralph', sessionId, repo).effectiveWrite;

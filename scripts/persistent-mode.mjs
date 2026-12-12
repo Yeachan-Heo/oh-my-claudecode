@@ -1027,15 +1027,23 @@ async function checkAutoresearch(directory, sessionId, data) {
   const hasTimestamps = [state.updated_at, state.started_at].some(value => typeof value === "string" && value.length > 0);
   if (hasTimestamps && isStaleState(state)) return null;
 
-  // Match the explicit cancellation bypass in checkPersistentModes before
-  // enforcing a continuation or recording a timeout.
+  // Match the cancellation, user-abort and rate-limit bypasses in
+  // checkPersistentModes before continuing or expiring the mission.
   const prompt = typeof data.prompt === "string" ? data.prompt.trim() : "";
-  const reasons = [data.stop_reason ?? data.stopReason, data.end_turn_reason ?? data.endTurnReason];
+  const reasons = [data.stop_reason ?? data.stopReason, data.end_turn_reason ?? data.endTurnReason]
+    .filter(reason => typeof reason === "string").map(reason => reason.toLowerCase());
+  const pausePatterns = [
+    "user_cancel", "user_interrupt", "ctrl_c", "manual_stop",
+    "rate_limit", "ratelimit", "too_many_requests", "429",
+    "quota_exceeded", "quota_limit", "quota_exhausted", "request_limit", "api_limit",
+    "overloaded", "capacity",
+  ];
   const skill = (data.tool_input ?? data.toolInput)?.skill;
   if (
     /^\/(?:oh-my-claudecode:)?cancel(?:\s+--force(?:\s+--all)?|\s+--all(?:\s+--force)?)?$/i.test(prompt) ||
     /^(?:cancelomc|stopomc)$/i.test(prompt) ||
-    reasons.some(reason => /^(?:cancel|cancelled|canceled|user_cancel|cancel_force|force_cancel)$/i.test(reason)) ||
+    reasons.some(reason => /^(?:abort|aborted|cancel|cancelled|canceled|cancel_force|force_cancel)$/.test(reason)) ||
+    reasons.some(reason => pausePatterns.some(pattern => reason.includes(pattern))) ||
     (/skill/i.test(data.tool_name ?? data.toolName) && typeof skill === "string" && /:cancel$/i.test(skill))
   ) return SAFE_CONTINUE;
 
@@ -1048,7 +1056,12 @@ async function checkAutoresearch(directory, sessionId, data) {
     deadline = started + state.max_runtime_ms;
   }
   const now = Date.now();
-  if (deadline !== null && now >= deadline) {
+  const expired = deadline !== null && now >= deadline;
+  if (data.stop_hook_active === true) {
+    // Re-entry skips the normal cancellation check and must never re-block.
+    if (!expired || isSessionCancelInProgress(dirname(legacyPath), sessionId).active) return SAFE_CONTINUE;
+  }
+  if (expired) {
     const path = scoped ? sessionScopedPath : legacyPath;
     const locked = withStateFileLockSync(path, () => {
       if (JSON.stringify(readJsonFile(path)) !== JSON.stringify(state)) return;
@@ -2032,6 +2045,8 @@ async function main() {
         }
       }
 
+      // Finalize a mission that expired during the forced continuation.
+      await checkAutoresearch(directory, stateSessionId, data);
       if (stopProgressEnabled()) {
         emit({ continue: true, suppressOutput: true, systemMessage: "[OMC] Stop released: Stop already handled this turn (stop_hook_active)." });
       } else {
