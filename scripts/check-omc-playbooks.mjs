@@ -89,22 +89,18 @@ function parseFrontmatter(source) {
   const match = source.match(/^---[ \t]*\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/);
   if (!match) return {};
   const fields = {};
-  let currentKey;
+  let collectingBases = false;
   for (const line of match[1].split(/\r?\n/)) {
-    // A block-list item continues the most recent key: `extends:` followed by
-    // `- tdd` lines is one list, the way a YAML block sequence reads.
-    const item = line.match(/^ +- +(.*)$/);
-    if (currentKey && item && !line.match(/^[A-Za-z][\w-]*:/)) {
-      if (!Array.isArray(fields[currentKey])) fields[currentKey] = [];
-      fields[currentKey].push(item[1].trim());
-      continue;
-    }
+    if (!line.trim() || line.trimStart().startsWith("#")) continue;
     const kv = line.match(/^([A-Za-z][\w-]*):\s*(.*)$/);
     if (kv) {
-      currentKey = kv[1];
-      fields[kv[1]] = kv[2];
-    } else if (line.trim() && currentKey && !Array.isArray(fields[currentKey])) {
-      currentKey = undefined;
+      // Only an empty `extends:` can introduce a block sequence.
+      collectingBases = kv[1] === "extends" && kv[2] === "";
+      fields[kv[1]] = collectingBases ? [] : kv[2];
+    } else if (collectingBases) {
+      const item = line.match(/^ +- +(.*)$/);
+      if (item) fields.extends.push(item[1].trim());
+      else collectingBases = false;
     }
   }
   return fields;

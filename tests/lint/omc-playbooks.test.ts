@@ -289,6 +289,25 @@ describe('check-omc-playbooks', () => {
     rmSync(root, { recursive: true, force: true });
   });
 
+  it('does not replace a scalar extends with a following block item', () => {
+    const { root, skillsRoot } = buildProject();
+    writePlaybook(root, 'mixed.md', '---\nextends: missing\n  - tdd\nwhen: Mixed bases.\n---\n\nBody.\n');
+    const r = runChecker(root, skillsRoot);
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain('no bundled skill');
+    expect(r.stderr).toContain('missing');
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  it.each(['""', 'A request.'])('rejects a block-list when containing %s', (item) => {
+    const { root, skillsRoot } = buildProject();
+    writePlaybook(root, 'list.md', `---\nextends: tdd\nwhen:\n  - ${item}\n---\n\nBody.\n`);
+    const r = runChecker(root, skillsRoot);
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain('missing a "when:"');
+    rmSync(root, { recursive: true, force: true });
+  });
+
   it('rejects an empty block-list extends', () => {
     const { root, skillsRoot } = buildProject();
     writePlaybook(
