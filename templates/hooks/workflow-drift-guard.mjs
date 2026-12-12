@@ -212,7 +212,7 @@ function diffGitPath(pair) {
 function addedLinesByPath(cwd) {
   let diff;
   try {
-    diff = execFileSync('git', ['diff', '--unified=0', '--no-color', '--no-ext-diff', '--no-textconv', '--no-renames', '--src-prefix=a/', '--dst-prefix=b/', 'HEAD', '--', ...DIFF_CODE_PATHSPECS], { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 2000, windowsHide: true, maxBuffer: 64 * 1024 * 1024 });
+    diff = execFileSync('git', ['diff', '--unified=0', '--no-color', '--no-ext-diff', '--no-renames', '--src-prefix=a/', '--dst-prefix=b/', 'HEAD', '--', ...DIFF_CODE_PATHSPECS], { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 2000, windowsHide: true, maxBuffer: 64 * 1024 * 1024 });
   } catch { return null; }
   // Every file the diff names is recorded, also with no added lines (deleted,
   // mode-only, binary), so it is not taken for a path the parse missed.
