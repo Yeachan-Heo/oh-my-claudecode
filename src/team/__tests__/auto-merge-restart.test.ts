@@ -197,7 +197,7 @@ describe('M6: restart recovery', () => {
     expect(events().filter((event) => event.type === 'merge_attempted')).toHaveLength(1);
   });
 
-  it.each(['poll', 'drain', 'restart'])('uses the current leader merge attributes during %s', async (mode) => {
+  it.each(['poll', 'drain', 'restart'])('uses the current leader merge attributes during %s even with driver diagnostics', async (mode) => {
     const { repoRoot, leaderBranch } = config;
     const worker = fixture.workers[0];
     const initial = await start();
@@ -206,7 +206,8 @@ describe('M6: restart recovery', () => {
 
     const workerSha = await fixture.commitFile(worker.name, 'README.md', '# worker edit\n');
     commit(repoRoot, 'README.md', '# leader edit\n');
-    const leaderSha = commit(repoRoot, '.gitattributes', 'README.md merge=ours\n');
+    git(repoRoot, 'config', 'merge.keep-leader.driver', 'echo merge-diagnostic && true');
+    const leaderSha = commit(repoRoot, '.gitattributes', 'README.md merge=keep-leader\n');
     expect(ancestryStatus(workerSha)).toBe(1);
 
     if (mode === 'restart') {
@@ -258,11 +259,16 @@ describe('M6: restart recovery', () => {
     expect(events().filter((event) => event.type === 'merge_attempted')).toHaveLength(1);
   });
 
-  it('preserves an initialized submodule when draining unrelated work with recursion enabled', async () => {
+  it('preserves an initialized submodule that lags the leader gitlink during drain', async () => {
     const { repoRoot } = config;
     const source = join(repoRoot, '..', 'library');
     git(repoRoot, 'clone', '--local', repoRoot, source);
+    git(source, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.org',
+      'commit', '--no-gpg-sign', '--allow-empty', '-m', 'Library update');
+    const next = git(source, 'rev-parse', 'HEAD');
     git(repoRoot, '-c', 'protocol.file.allow=always', 'submodule', 'add', source, 'lib');
+    git(join(repoRoot, 'lib'), 'checkout', '--detach', 'HEAD^');
+    git(repoRoot, 'add', 'lib');
     git(repoRoot, 'commit', '-m', 'Add library submodule');
     const handle = await start();
     const merger = handle.getState().mergerWorktreePath;
@@ -272,14 +278,38 @@ describe('M6: restart recovery', () => {
     const pointer = join(submodule, '.git');
     const original = readFileSync(pointer, 'utf-8');
     const head = git(submodule, 'rev-parse', 'HEAD');
+    expect(head).not.toBe(next);
+    git(join(repoRoot, 'lib'), 'checkout', '--detach', next);
+    git(repoRoot, 'commit', '-m', 'Advance leader gitlink', '--', 'lib');
 
     await handle.registerWorker('worker-1');
     const sha = await fixture.commitFile('worker-1', 'worker.txt', 'worker result\n');
     expect(await drain(handle)).toEqual({ unmerged: [] });
     expect(ancestryStatus(sha)).toBe(0);
+    expect(git(repoRoot, 'rev-parse', 'HEAD:lib')).toBe(next);
     expect(git(merger, 'config', '--bool', 'submodule.recurse')).toBe('true');
     expect(readFileSync(pointer, 'utf-8')).toBe(original);
     expect(git(submodule, 'rev-parse', 'HEAD')).toBe(head);
+  });
+
+  it('respects the merger sparse checkout when draining new files', async () => {
+    commit(config.repoRoot, '.gitattributes', 'skip/new.bin filter=excluded\n');
+    const handle = await start();
+    const merger = handle.getState().mergerWorktreePath;
+    git(merger, 'sparse-checkout', 'set', '--cone', 'keep');
+    await handle.registerWorker('worker-1');
+    await fixture.commitFile('worker-1', 'keep/in.txt', 'included\n');
+    const sha = await fixture.commitFile('worker-1', 'skip/new.bin', 'excluded\n');
+    git(merger, 'config', 'filter.excluded.smudge', 'touch smudge-called; exit 1');
+    git(merger, 'config', 'filter.excluded.required', 'true');
+
+    expect(await drain(handle)).toEqual({ unmerged: [] });
+    expect(existsSync(join(merger, 'smudge-called'))).toBe(false);
+    expect(ancestryStatus(sha)).toBe(0);
+    expect(git(merger, 'show', 'HEAD:skip/new.bin')).toBe('excluded');
+    expect(git(merger, 'ls-files', '-t', '--', 'skip/new.bin')).toBe('S skip/new.bin');
+    expect(existsSync(join(merger, 'skip', 'new.bin'))).toBe(false);
+    expect(readFileSync(join(merger, 'keep', 'in.txt'), 'utf-8').trim()).toBe('included');
   });
 
   it('fetches leader objects without updating remote-tracking refs during drain', async () => {

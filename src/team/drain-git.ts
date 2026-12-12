@@ -264,6 +264,11 @@ export function createDrainGit(deadline: number, mergerPath: string, leaderRef: 
         copyFileSync(join(dir, 'HEAD'), join(temp, 'HEAD'));
         const config = join(dir, 'config.worktree');
         if (existsSync(config)) copyFileSync(config, join(temp, 'config.worktree'));
+        const sparse = join(dir, 'info', 'sparse-checkout');
+        if (existsSync(sparse)) {
+          mkdirSync(join(temp, 'info'));
+          copyFileSync(sparse, join(temp, 'info', 'sparse-checkout'));
+        }
         linkSharedIndexes(dir, temp);
         copyFileSync(join(dir, 'index'), join(temp, 'index'));
         leaderLock = join(common, leaderRef + '.lock');

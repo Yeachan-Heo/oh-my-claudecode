@@ -165,8 +165,10 @@ export async function previewDrainMerge(
   validateBranchName(workerSha);
   validateBranchName(leaderSha);
   try {
-    const tree = await git(repoRoot, 'merge-tree', '--write-tree', leaderSha, workerSha);
-    return { conflicts: [], tree };
+    const output = await git(repoRoot, 'merge-tree', '--write-tree', leaderSha, workerSha);
+    // A merge driver can print diagnostics before Git writes the final tree ID.
+    const tree = output.slice(-workerSha.length);
+    return { conflicts: [], tree: /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(tree) ? tree : undefined };
   } catch (err) {
     const { status, stdout } = err as { status?: number; stdout?: string };
     if (status === 1 && typeof stdout === 'string') return { conflicts: parseMergeConflicts(stdout) };
@@ -203,7 +205,10 @@ export async function mergeWorkerBranchDuringDrain(
 ): Promise<MergeResult | undefined> {
   const args = mergeArgs(workerBranch, baseBranch, target.workerSha);
   const workerName = workerBranch.split('/').pop() || workerBranch;
-  await git(repoRoot, 'diff-index', '--quiet', 'HEAD', '--');
+  // Drain leaves nested checkouts alone. Check staged gitlinks against HEAD,
+  // but only require ordinary tracked files to match the index on disk.
+  await git(repoRoot, 'diff-index', '--cached', '--quiet', '--ignore-submodules=none', 'HEAD', '--');
+  await git(repoRoot, 'diff-files', '--quiet', '--ignore-submodules=all', '--');
   await git(repoRoot, 'checkout', baseBranch);
   const head = await git(repoRoot, 'rev-parse', 'HEAD');
   if (head !== target.leaderSha || !(await target.canMerge())) return undefined;
