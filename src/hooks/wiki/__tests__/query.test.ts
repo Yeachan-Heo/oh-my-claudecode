@@ -91,6 +91,24 @@ describe('Wiki Query', () => {
     expect(results[0].page.filename).toBe('tagged.md');
   });
 
+  it('requires any requested tag before ranking and limiting keyword matches', () => {
+    writePage(tempDir, makePage('login.md', { title: 'Login', tags: ['auth-ui'] }));
+    writePage(tempDir, makePage('session.md', { tags: ['Auth'], content: 'Login sessions' }));
+    writePage(tempDir, makePage('keys.md', { tags: ['security'] }));
+
+    const tags = ['security', 'auth'];
+    const results = queryWiki(tempDir, 'login', { tags });
+    expect(results.map(r => r.page.filename)).toEqual(['session.md', 'keys.md']);
+    expect(queryWiki(tempDir, 'login', { tags, limit: 1 })[0].page.filename).toBe('session.md');
+  });
+
+  it('distinguishes an empty tag filter from one with no matches', () => {
+    writePage(tempDir, makePage('login.md', { title: 'Login' }));
+
+    expect(queryWiki(tempDir, 'login', { tags: ['auth'] })).toEqual([]);
+    expect(queryWiki(tempDir, 'login', { tags: [] })).toEqual(queryWiki(tempDir, 'login'));
+  });
+
   it('should filter by category', () => {
     writePage(tempDir, makePage('arch.md', { title: 'Architecture', category: 'architecture' }));
     writePage(tempDir, makePage('debug.md', { title: 'Debug Info', category: 'debugging' }));
