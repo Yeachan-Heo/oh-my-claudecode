@@ -54,10 +54,25 @@ same_hooks() {
   [ "$(git "$@" rev-parse --absolute-git-dir)" -ef ${pathArg(dirname(scratch))} ] &&
   [ "$(git "$@" rev-parse --path-format=absolute --git-path hooks/)" -ef ${pathArg(hooks)} ]
 }
-is_alias() {
+needs_tracking() {
   command_name=$1
   shift "$remaining"
-  git "$@" config --get "alias.$command_name" >/dev/null
+  # Follow simple command aliases without evaluating their arguments. Leave
+  # shell aliases, option-bearing expansions and cycles to Git with tracking.
+  depth=0
+  while [ "$depth" -lt 16 ]; do
+    case "$command_name" in
+      config|rev-parse|show|log|diff|ls-files|for-each-ref|show-ref|status) return 1 ;;
+      update-ref|symbolic-ref|reset|checkout|switch|merge|commit|branch|rebase|cherry-pick|revert|pull|fetch|tag|notes|stash|am) return 0 ;;
+    esac
+    expansion=$(git "$@" config --get "alias.$command_name") || break
+    command_name=\${expansion%%[[:space:]]*}
+    case "$command_name" in
+      ''|-*|*[!a-zA-Z0-9_-]*) return 0 ;;
+    esac
+    depth=$((depth+1))
+  done
+  [ "$depth" -gt 0 ]
 }
 track_writer() {
   remaining=$#
@@ -70,12 +85,7 @@ track_writer() {
         ;;
       -*) set -- "$@" "$1"; shift; remaining=$((remaining-1)) ;;
       *)
-        # Let Git expand aliases (including chained aliases) with the caller's
-        # options intact. Treat any configured alias as a potential writer.
-        case "$1" in
-          update-ref|symbolic-ref|reset|checkout|switch|merge|commit|branch|rebase|cherry-pick|revert|pull|fetch|tag|notes|stash|am) ;;
-          *) is_alias "$@" || return ;;
-        esac
+        needs_tracking "$@" || return
         same_hooks "$@" || return
         set -- "$@" -c omc.${marker}-begin=true -c include.path=${pathArg(scope)} -c omc.${marker}-end=true
         while [ "$remaining" -gt 0 ]; do

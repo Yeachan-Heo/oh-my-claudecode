@@ -628,6 +628,24 @@ describe('Team drain Git operations', () => {
     expect(ancestryStatus(sha)).toBe(1);
   });
 
+  it('preserves the configured hooks directory for read-only aliases during drain', async () => {
+    const handle = await start();
+    await handle.registerWorker('worker-1');
+    const sha = await fixture.commitFile('worker-1', 'worker.txt', 'worker result\n');
+    installGitHook('reference-transaction', 'cat >/dev/null');
+    git(config.repoRoot, 'config', 'alias.hooks', 'config --get core.hooksPath');
+    const hook = installGitHook('pre-merge-commit', [
+      'git hooks > "$0.observed" || exit 1',
+      '[ "$(cat "$0.observed")" -ef "$(dirname "$0")" ] || exit 1',
+      '[ "$(git -c alias.directory=hooks directory)" -ef "$(dirname "$0")" ]',
+    ].join('\n'));
+
+    const result = await drain(handle);
+    expect(readFileSync(hook + '.observed', 'utf8').trim()).toBe(git(config.repoRoot, 'config', 'core.hooksPath'));
+    expect(result.unmerged).toEqual([]);
+    expect(ancestryStatus(sha)).toBe(0);
+  });
+
   it.each(['strict', 'foreign'])('honors the nested alias veto (%s) during drain', async (mode) => {
     const { repoRoot } = config;
     const handle = await start();
