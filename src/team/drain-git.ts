@@ -1,4 +1,4 @@
-import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import {
   copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync,
   renameSync, rmSync, statSync, unlinkSync, writeFileSync,
@@ -64,7 +64,7 @@ needs_tracking() {
   while [ "$depth" -lt 16 ]; do
     case "$command_name" in
       config|rev-parse|show|log|diff|ls-files|for-each-ref|show-ref|status) return 1 ;;
-      update-ref|symbolic-ref|replace|reset|checkout|switch|merge|commit|branch|rebase|cherry-pick|revert|pull|fetch|push|tag|notes|stash|am) return 0 ;;
+      pack-refs|update-ref|symbolic-ref|replace|reset|checkout|switch|merge|commit|branch|rebase|cherry-pick|revert|pull|fetch|push|tag|notes|stash|am) return 0 ;;
     esac
     expansion=$(git "$@" config --get "alias.$command_name") || break
     command_name=
@@ -126,7 +126,7 @@ exec git "$@"
   cat > "$input" || exit 1
   while read -r old new name; do
     case "$name" in
-      ${shellQuote(ref)}) pin ${pathArg(lock)} leader-pin; pin "$GIT_DIR/HEAD.lock" HEAD-pin ;;
+      ${shellQuote(ref)}) path=${pathArg(lock)}; pin "$path" leader-pin; pin "$GIT_DIR/HEAD.lock" HEAD-pin ;;
       HEAD|ORIG_HEAD|AUTO_MERGE) pin "$GIT_DIR/$name.lock" "$name-pin" ;;
       refs/*)
         path=$(git rev-parse --git-path "$name.lock") || exit 1
@@ -134,10 +134,18 @@ exec git "$@"
         # Git forbids .lock on every ref component, so pins cannot be directories.
         pin "$path" "$name.lock" ;;
     esac
-    # A packed deletion prepares both files before invoking the hook (which
-    # may run twice). Never claim a concurrent packer's files on loose writes.
+    # A pack operation prepares the new store without locking individual
+    # loose refs. Never claim a concurrent packer's files on loose writes.
     case "$name:$new" in
-      refs/*:*[!0]*) ;;
+      refs/*:*[!0]*)
+        [ ! -e "$path" ] || continue
+        packed=$(git rev-parse --git-path packed-refs) || exit 1
+        if [ -f "$packed.lock" ] && [ -f "$packed.new" ] &&
+           awk -v ref="$name" -v oid="$new" '$1 == oid && $2 == ref { found = 1 } END { exit !found }' "$packed.new"; then
+          pin "$packed.lock" packed-refs.lock
+          pin "$packed.new" packed-refs.new
+          break
+        fi ;;
       refs/*:0*)
         packed=$(git rev-parse --git-path packed-refs) || exit 1
         if [ -f "$packed.lock" ] && [ -f "$packed.new" ] &&
@@ -450,18 +458,11 @@ export function createDrainGit(deadline: number, mergerPath: string, leaderRef: 
         return path && !lstatSync(path, { throwIfNoEntry: false });
       });
       if (missing.length) {
-        // Git may replace the index with identical bytes while refreshing it.
-        // Pin the original so only a cancellation needs to compare contents.
-        const before = join(scratch, 'before-merge');
-        linkSync(join(scratch, 'index'), before);
         checkout = missing;
         try {
           return await invoke();
         } finally {
-          if (!expired) {
-            checkout = [];
-            unlinkSync(before);
-          }
+          if (!expired) checkout = [];
         }
       }
     }
@@ -475,8 +476,18 @@ export function createDrainGit(deadline: number, mergerPath: string, leaderRef: 
     try {
       const dir = dirname(scratch);
       if (!sameFile(join(scratch, 'owner'), join(dir, 'index.lock'))) return;
-      if (checkout.length && readFileSync(join(scratch, 'before-merge')).equals(readFileSync(join(scratch, 'index')))) {
-        setAsideCheckout(mergerPath, checkout);
+      if (checkout.length) {
+        // Refreshing stat data rewrites the index even before checkout.
+        // Inspect membership instead; fail closed if cleanup cannot read it.
+        const files = spawnSync('git', ['-c', 'core.fsmonitor=false', 'ls-files', '-z'], {
+          cwd: mergerPath, env: { ...env, GIT_INDEX_FILE: join(scratch, 'index') },
+          encoding: 'utf8', windowsHide: true, timeout: 100, killSignal: 'SIGKILL',
+          maxBuffer: 16 * 1024 * 1024,
+        });
+        if (!files.error && files.status === 0) {
+          const tracked = new Set(files.stdout.split('\0'));
+          setAsideCheckout(mergerPath, checkout.filter(name => !tracked.has(name)));
+        }
       }
       renameSync(join(scratch, 'index'), join(dir, 'index'));
     } finally {

@@ -378,7 +378,7 @@ describe('Team drain Git operations', () => {
     expect(ancestryStatus(sha)).toBe(0);
   });
 
-  it.each(['reset', 'ORIG_HEAD', 'leader ref', 'nested ref', 'nested ref options', 'nested bookkeeping ref', 'nested alias', 'nested replace', 'nested push', 'nested packed deletion', 'nested pin prefix', 'fetch', 'merge', 'merge checkout'])(
+  it.each(['reset', 'ORIG_HEAD', 'leader ref', 'nested ref', 'nested ref options', 'nested bookkeeping ref', 'nested alias', 'nested replace', 'nested push', 'nested packed deletion', 'nested packed creation', 'nested pin prefix', 'fetch', 'merge', 'merge checkout', 'merge checkout refresh'])(
     'bounds Git %s by the remaining drain budget and preserves the worker for restart',
     async (step) => {
       const { repoRoot, leaderBranch } = config;
@@ -392,7 +392,7 @@ describe('Team drain Git operations', () => {
       const handle = await start();
       await handle.registerWorker(worker.name);
       await handle.registerWorker('worker-2');
-      const checkout = step === 'merge checkout';
+      const checkout = step === 'merge checkout' || step === 'merge checkout refresh';
       if (checkout) await fixture.commitFile(worker.name, 'a-first.txt', 'first\n');
       const sha = await fixture.commitFile(worker.name, checkout ? 'z-slow.bin' : 'pending.txt', 'pending work\n');
       const queued = await fixture.commitFile('worker-2', 'queued.txt', 'queued work\n');
@@ -402,8 +402,9 @@ describe('Team drain Git operations', () => {
       const replace = step === 'nested replace';
       const oldBlob = replace ? git(repoRoot, 'rev-parse', `${sha}:pending.txt`) : '';
       const newBlob = replace ? git(repoRoot, 'rev-parse', `${queued}:queued.txt`) : '';
-      const bookkeeping = ['nested bookkeeping ref', 'nested alias', 'nested packed deletion'].includes(step);
+      const bookkeeping = ['nested bookkeeping ref', 'nested alias', 'nested packed deletion', 'nested packed creation'].includes(step);
       const packedDeletion = step === 'nested packed deletion';
+      const packedCreation = step === 'nested packed creation';
       const pinPrefix = step === 'nested pin prefix';
       const bookkeepingRef = 'refs/heads/bookkeeping';
       const push = step === 'nested push';
@@ -418,6 +419,11 @@ describe('Team drain Git operations', () => {
       const nestedLock = git(repoRoot, 'rev-parse', '--path-format=absolute', '--git-path', nestedRef + '.lock');
       const packedRefs = git(repoRoot, 'rev-parse', '--path-format=absolute', '--git-path', 'packed-refs');
       const pinPrefixLock = git(repoRoot, 'rev-parse', '--path-format=absolute', '--git-path', 'refs/heads/x-pin/y.lock');
+      if (packedCreation) {
+        git(repoRoot, 'update-ref', bookkeepingRef, base);
+        expect(readFileSync(nestedLock.slice(0, -'.lock'.length), 'utf8').trim()).toBe(base);
+        expect(existsSync(packedRefs)).toBe(false);
+      }
       if (packedDeletion) {
         git(repoRoot, 'update-ref', bookkeepingRef, base);
         git(repoRoot, 'pack-refs', '--all', '--prune');
@@ -448,6 +454,7 @@ describe('Team drain Git operations', () => {
             '[ "$(git rev-parse --git-path hooks/)" -ef "$(dirname "$0")" ] || exit 1',
             pinPrefix ? `NESTED_UPDATE=1 git update-ref refs/heads/x-pin/y ${sha} || exit 1` : '',
             push ? `NESTED_UPDATE=1 git push origin HEAD:${bookkeepingRef}`
+              : packedCreation ? 'NESTED_UPDATE=1 git -c alias.pack="pack-refs --all" pack'
               : replace ? `NESTED_UPDATE=1 git replace ${oldBlob} ${newBlob}` : packedDeletion
               ? `NESTED_UPDATE=1 git update-ref -d ${nestedRef} ${base}`
               : `NESTED_UPDATE=1 git ${step === 'nested ref options' ? '-C . -c review.option=true ' : ''}${step === 'nested alias' ? '-c alias.record=update-ref record' : 'update-ref'} ${nestedRef} ${sha}${bookkeeping || pinPrefix ? '' : ` ${base}`}`,
@@ -470,6 +477,7 @@ describe('Team drain Git operations', () => {
         writeFileSync(join(merger, '.gitattributes'), (checkout ? 'z-slow.bin' : 'README.md') + ' filter=slow\n');
         if (checkout) writeFileSync(join(merger, 'notes.txt'), 'untracked notes\n');
         else rmSync(join(merger, 'README.md'));
+        if (step === 'merge checkout refresh') installGitHook('post-checkout', 'touch -t 200001010000 README.md');
       } else {
         writeFileSync(pidFile + '.upload', [
           '#!/bin/sh',
@@ -504,11 +512,12 @@ describe('Team drain Git operations', () => {
         expect(existsSync(leaderLock)).toBe(false);
         expect(existsSync(nestedLock)).toBe(false);
       }
-      if (packedDeletion) {
+      if (packedDeletion || packedCreation) {
         expect(existsSync(packedRefs + '.lock')).toBe(false);
         expect(existsSync(packedRefs + '.new')).toBe(false);
         expect(fixture.getBranchSha('bookkeeping')).toBe(base);
       }
+      if (packedCreation) expect(existsSync(packedRefs)).toBe(false);
       if (pinPrefix) {
         expect(fixture.getBranchSha('x-pin/y')).toBe(sha);
         expect(git(repoRoot, 'for-each-ref', '--format=%(refname)', 'refs/heads/x')).toBe('');
@@ -582,7 +591,13 @@ describe('Team drain Git operations', () => {
       expect(ancestryStatus(sha)).toBe(0);
       if (nested) expect(existsSync(nestedLock)).toBe(false);
       if (replace) expect(git(repoRoot, 'rev-parse', nestedRef)).toBe(newBlob);
-      if (bookkeeping && !packedDeletion) expect(fixture.getBranchSha('bookkeeping')).toBe(sha);
+      if (bookkeeping && !packedDeletion && !packedCreation) expect(fixture.getBranchSha('bookkeeping')).toBe(sha);
+      if (packedCreation) {
+        expect(fixture.getBranchSha('bookkeeping')).toBe(base);
+        expect(readFileSync(packedRefs, 'utf8')).toContain(`${base} ${bookkeepingRef}`);
+        expect(existsSync(packedRefs + '.lock')).toBe(false);
+        expect(existsSync(packedRefs + '.new')).toBe(false);
+      }
       if (packedDeletion) {
         expect(git(repoRoot, 'for-each-ref', '--format=%(refname)', bookkeepingRef)).toBe('');
         expect(readFileSync(packedRefs, 'utf8')).not.toContain(` ${bookkeepingRef}\n`);
