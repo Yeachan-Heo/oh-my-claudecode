@@ -90,8 +90,12 @@ const KOREAN_COMPLETION_CLAIM_RE = /(?<!미)(?<!(?<![\p{L}\p{N}])(?:안|못|덜)
 
 function claimsCompletion(message) {
   if (ENGLISH_COMPLETION_RE.test(message) || KOREAN_COMPLETION_CLAIM_RE.test(message)) return true;
+  // Fold soft wraps before stripping emphasis. Preserve paragraph breaks,
+  // explicit hard breaks and new Markdown blocks as clause boundaries.
+  const folded = message.replace(/\r\n?/g, '\n')
+    .replace(/(?<!  |\\|\n)\n(?![ \t]*(?:\n|>|(?:[-+*]|\d+[.)]|#{1,6})[ \t]))/g, ' ');
   // Strip emphasis at word edges without splitting snake_case identifiers.
-  const plain = message.replace(/(?<![\p{L}\p{N}_])(\*{1,3}|_{1,3})([^*_\r\n]+)\1(?![\p{L}\p{N}_])/gu, '$2');
+  const plain = folded.replace(/(?<![\p{L}\p{N}_])(\*{1,3}|_{1,3})([^*_\r\n]+)\1(?![\p{L}\p{N}_])/gu, '$2');
   // A question may extend beyond the matched phrase. Keep separate assertions.
   for (const [clause] of plain.matchAll(/[^.!?;\r\n]+\??/gu)) {
     if (!clause.endsWith('?') && RUSSIAN_COMPLETION_RE.test(clause)) return true;

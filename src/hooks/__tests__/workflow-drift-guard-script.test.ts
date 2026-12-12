@@ -408,6 +408,10 @@ describe('workflow-drift-guard Stop hook', () => {
     'Всё работает.',
     'Работает стабильно.',
     'Всё в порядке.',
+    'Изменения готовы к\nревью.',
+    'Готово\n\nПроверить?',
+    '- Готово\n- Проверить?',
+    'Готово  \nПроверить?',
   ])('blocks a TODO when the reply claims completion in Russian: %s', (message) => {
     const cwd = makeRepo();
     writeFileSync(join(cwd, 'index.ts'), 'export function next() {\n  // TODO: implement follow-up\n  return 1;\n}\n');
@@ -417,6 +421,9 @@ describe('workflow-drift-guard Stop hook', () => {
 
   it.each([
     'Пока не готово, осталась вторая часть.',
+    'Пока не\nготово, осталась вторая часть.',
+    'Пока **не\r\nготово**, осталась вторая часть.',
+    'Всё работает\nкорректно?',
     'Пока не **готово**, осталась вторая часть.',
     '__Не__ *исправил* ошибку.',
     'Почти __готово__.',
