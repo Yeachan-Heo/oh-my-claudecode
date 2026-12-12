@@ -628,6 +628,36 @@ describe('Team drain Git operations', () => {
     expect(ancestryStatus(sha)).toBe(1);
   });
 
+  it.each(['strict', 'foreign'])('honors the nested alias veto (%s) during drain', async (mode) => {
+    const { repoRoot } = config;
+    const handle = await start();
+    await handle.registerWorker('worker-1');
+    const sha = await fixture.commitFile('worker-1', 'worker.txt', 'worker result\n');
+    const target = mode === 'foreign' ? join(repoRoot, '..', 'foreign') : repoRoot;
+    const ref = 'refs/heads/bookkeeping';
+    const veto = [
+      `[ "$1" = prepared ] && grep -q ' ${ref}$' || exit 0`,
+      mode === 'strict' ? '[ "$(git config review.strict)" = true ] || exit 0' : '',
+      'echo veto > "$VETO_FILE"',
+      'exit 1',
+    ].join('\n');
+    vi.stubEnv('VETO_FILE', join(repoRoot, 'veto').replaceAll('\\', '/'));
+    if (mode === 'foreign') {
+      git(repoRoot, 'clone', '--local', repoRoot, target);
+      vi.stubEnv('OTHER_DIR', join(target, '.git').replaceAll('\\', '/'));
+      writeFileSync(join(target, '.git/hooks/reference-transaction'), `#!/bin/sh\n${veto}\n`, { mode: 0o755 });
+    }
+    installGitHook('reference-transaction', mode === 'strict' ? veto : 'exit 0');
+    const alias = mode === 'strict' ? '-c review.strict=true update-ref' : '!git --git-dir="$OTHER_DIR" update-ref';
+    installGitHook('pre-merge-commit', `git -c 'alias.record=${alias}' record ${ref} HEAD || exit 1`);
+
+    const result = await drain(handle);
+    expect(existsSync(join(repoRoot, 'veto'))).toBe(true);
+    expect(git(target, 'for-each-ref', '--format=%(refname)', ref)).toBe('');
+    expect(result.unmerged).toHaveLength(1);
+    expect(ancestryStatus(sha)).toBe(1);
+  });
+
   it.each([false, true])('drains a new commit on a registered worker without waiting for a poll (nested pin prefix: %s)', async (pinPrefix) => {
     if (process.platform !== 'win32') git(config.repoRoot, 'config', 'core.preferSymlinkRefs', 'true');
     const handle = await start();

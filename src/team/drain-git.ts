@@ -33,6 +33,13 @@ function installDrainHooks(hooks: string, scratch: string, ref: string, lock: st
   if (!executable(join(hooks, 'reference-transaction'))) return;
   const proxy = mkdtempSync(join(scratch, 'hooks-'));
   const pathArg = (path: string) => shellQuote(path.split(sep).join('/'));
+  // A shell alias can redirect its Git child to another repository. Let
+  // each Git process match its own gitdir before selecting the proxy.
+  const gitdir = dirname(scratch).split(sep).join('/').replace(/[\\*?[]/g, '\\$&');
+  const scope = join(scratch, 'scope.config');
+  writeFileSync(scope, `[includeIf ${JSON.stringify(`gitdir:${gitdir}`)}]\npath = hooks.config\n`);
+  writeFileSync(join(scratch, 'hooks.config'), `[core]\nhooksPath = ${JSON.stringify(proxy.split(sep).join('/'))}\n`);
+  const marker = basename(scratch);
   // Hook configuration queries must see the real hooks directory. Reapply
   // tracking only to nested writers in this worktree, not to other repos
   // or to a newly selected hook directory. Remove the shim before exec.
@@ -70,7 +77,7 @@ track_writer() {
           *) is_alias "$@" || return ;;
         esac
         same_hooks "$@" || return
-        set -- "$@" -c omc.drainProxy=true -c core.hooksPath=${pathArg(proxy)}
+        set -- "$@" -c omc.${marker}-begin=true -c include.path=${pathArg(scope)} -c omc.${marker}-end=true
         while [ "$remaining" -gt 0 ]; do
           set -- "$@" "$1"; shift; remaining=$((remaining-1))
         done
@@ -127,8 +134,10 @@ fi
     // hook must see the caller's configuration, including the real hooks path.
     writeFileSync(join(proxy, name), `#!/bin/sh
 ${preamble}if [ "$OMC_DRAIN_NESTED" = 1 ]; then
-  # Keep Git's own quoting of the nested caller's -c and --config-env values.
-  export GIT_CONFIG_PARAMETERS="\${GIT_CONFIG_PARAMETERS%\\'omc.drainProxy\\'*}"
+  # Keep Git's quoting on both sides, including -c added by alias expansion.
+  before=\${GIT_CONFIG_PARAMETERS%\\'omc.${marker}-begin\\'*}
+  after=\${GIT_CONFIG_PARAMETERS#*\\'omc.${marker}-end\\'=\\'true\\'}
+  export GIT_CONFIG_PARAMETERS="$before$after"
 else
   export GIT_CONFIG_PARAMETERS="$OMC_DRAIN_PARENT_CONFIG"
 fi
