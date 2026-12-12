@@ -289,13 +289,15 @@ function getStats(map: Map<string, MutableSessionStats>, sessionId: string): Mut
 }
 
 function updateContextEstimate(stats: MutableSessionStats, record: Record<string, unknown>, sidechain: boolean): void {
+  // Subagents share the parent's sessionId but have their own context windows.
+  if (sidechain || record.isSidechain === true) return;
+
   // Try top-level input_tokens and context_window first (legacy format)
   let inputValue = typeof record.input_tokens === 'number' ? record.input_tokens : null;
   let windowValue = typeof record.context_window === 'number' ? record.context_window : null;
 
-  // If top-level tokens not found, read from message.usage (Claude Code format). A subagent record (isSidechain, from
-  // <session>/subagents/*.jsonl, merged here by its parent's sessionId) has a context window of its own: its usage is not the session's.
-  if (inputValue === null && !sidechain && record.isSidechain !== true) {
+  // If top-level tokens not found, read from message.usage (Claude Code format).
+  if (inputValue === null) {
     const message = record.message;
     if (message !== null && typeof message === 'object' && message !== undefined) {
       const usage = (message as Record<string, unknown>).usage;
