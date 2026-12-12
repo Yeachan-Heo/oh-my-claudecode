@@ -63,11 +63,11 @@ while ($null -ne ($line = $reader.ReadLine())) {
 }
 `;
 
-export function startWindowsDrainGit() {
+export function startWindowsDrainGit(env: NodeJS.ProcessEnv) {
   if (!process.env.SystemRoot) throw new Error('Cannot locate Windows PowerShell for Git drain');
   const host = spawn(join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'), [
     '-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(source, 'utf16le').toString('base64'),
-  ], { windowsHide: true, env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0' } });
+  ], { windowsHide: true, env });
   const replies = createInterface({ input: host.stdout })[Symbol.asyncIterator]();
   const closed = new Promise<void>(resolve => host.once('close', () => resolve()));
   let failure: Error | undefined;

@@ -279,12 +279,6 @@ function gitOutput(cwd: string, ...args: string[]): string {
   }).trim();
 }
 
-async function gitRevParseHead(repoRoot: string, branch: string, drain?: Drain): Promise<string> {
-  const sha = await (drain?.git ?? gitOutput)(repoRoot, 'rev-parse', `refs/heads/${branch}`);
-  if (!sha) throw new Error(`Could not resolve branch ${branch}`);
-  return sha;
-}
-
 function rebaseStateDir(worktreePath: string): string | undefined {
   return rebaseStateIn(gitOutput(worktreePath, 'rev-parse', '--absolute-git-dir'));
 }
@@ -438,9 +432,22 @@ export async function startMergeOrchestrator(
     return isCurrentWorker(entry) && (deadline === undefined ? !stopped : Date.now() < deadline);
   }
 
+  // A poll may resume after shutdown at any await. Once stopped, only the
+  // deadline-bound drain is allowed to start more Git commands.
+  function pollGit(cwd: string, ...args: string[]): string {
+    if (stopped || !ownsService()) throw new DrainTimeout();
+    return gitOutput(cwd, ...args);
+  }
+
+  async function readHead(branch: string, drain?: Drain): Promise<string> {
+    const sha = await (drain?.git ?? pollGit)(config.repoRoot, 'rev-parse', `refs/heads/${branch}`);
+    if (!sha) throw new Error(`Could not resolve branch ${branch}`);
+    return sha;
+  }
+
   async function isAncestor(ancestor: string, descendant: string, drain?: Drain): Promise<boolean> {
     try {
-      await (drain?.git ?? gitOutput)(config.repoRoot, 'merge-base', '--is-ancestor', '--', ancestor, descendant);
+      await (drain?.git ?? pollGit)(config.repoRoot, 'merge-base', '--is-ancestor', '--', ancestor, descendant);
       return true;
     } catch (err) {
       if ((err as { status?: number }).status === 1) return false;
@@ -450,8 +457,8 @@ export async function startMergeOrchestrator(
 
   async function readTips(entry: WorkerEntry, drain?: Drain): Promise<WorkerTips> {
     return {
-      workerSha: await gitRevParseHead(config.repoRoot, entry.workerBranch, drain),
-      leaderSha: await gitRevParseHead(config.repoRoot, leaderBranchName, drain),
+      workerSha: await readHead(entry.workerBranch, drain),
+      leaderSha: await readHead(leaderBranchName, drain),
     };
   }
 
@@ -475,6 +482,7 @@ export async function startMergeOrchestrator(
       return await isAncestor(workerSha, inheritedSha, drain);
     } catch (err) {
       if (err instanceof DrainTimeout) throw err;
+      if (!canProcess(entry, drain?.deadline)) throw new DrainTimeout();
       // A reset to a newly verified base can leave the previous rebase target unreachable.
       const args = ['cat-file', '--batch-check'];
       const input = inheritedSha + '\n';
@@ -539,7 +547,7 @@ export async function startMergeOrchestrator(
         pausedHere = true;
         if (!canProcess(other)) continue;
         await fetchLeaderBranch(wtPath, config.leaderBranch);
-        if (!canProcess(other) || !isHookPaused(wtPath) || rebaseStateDir(wtPath) || !await tipsMatch(other, tips)
+        if (!await tipsMatch(other, tips) || !canProcess(other) || !isHookPaused(wtPath) || rebaseStateDir(wtPath)
             || gitOutput(wtPath, 'symbolic-ref', '--quiet', 'HEAD') !== `refs/heads/${other.workerBranch}`) {
           continue;
         }
@@ -632,13 +640,13 @@ export async function startMergeOrchestrator(
     return mutex(async () => {
       const deadline = drain?.deadline;
       if (!canProcess(entry, deadline)) return 'drain-timeout';
-      const git = drain?.git ?? gitOutput;
+      const git = drain?.git ?? pollGit;
       const wtPath = entry.workerWorktreePath;
       const rebaseDir = async () => rebaseStateIn(await git(wtPath, 'rev-parse', '--absolute-git-dir'));
       const onLeader = async () => await git(mergerPath, 'symbolic-ref', '--quiet', 'HEAD') === leaderRef;
       let workerSha: string;
       try {
-        workerSha = await gitRevParseHead(config.repoRoot, entry.workerBranch, drain);
+        workerSha = await readHead(entry.workerBranch, drain);
       } catch (err) {
         if (err instanceof DrainTimeout) return 'drain-timeout';
         entry.consecutiveFailures += 1;
@@ -654,7 +662,7 @@ export async function startMergeOrchestrator(
       const idle = !drain && workerSha === entry.lastObservedSha && !wasPaused;
       if (idle && workerSha === entry.baseSha) return;
       try {
-        const tips = { workerSha, leaderSha: await gitRevParseHead(config.repoRoot, leaderBranchName, drain) };
+        const tips = { workerSha, leaderSha: await readHead(leaderBranchName, drain) };
         if (idle && tips.leaderSha === entry.lastCheckedLeaderSha) return;
 
         if (observeTip(entry, workerSha)) {
@@ -696,6 +704,9 @@ export async function startMergeOrchestrator(
           // Refresh the scratch index and files without writing the shared leader ref.
           await git(mergerPath, 'read-tree', '--reset', '-u', tips.leaderSha);
         }
+
+        // Yield the mutex before the synchronous poll preview and fetch.
+        if (!canProcess(entry, deadline)) return 'drain-timeout';
 
         // Check the same commits even for unknown work, so drain can hand off actual conflicts.
         const { conflicts, tree } = drain
@@ -746,7 +757,7 @@ export async function startMergeOrchestrator(
 
         // A post-merge hook can undo the merge before Git returns.
         entry.baseSha = undefined;
-        const mergedLeaderSha = await gitRevParseHead(config.repoRoot, leaderBranchName, drain);
+        const mergedLeaderSha = await readHead(leaderBranchName, drain);
         if (!await isAncestor(workerSha, mergedLeaderSha, drain)) return 'worker-base-unknown';
         entry.baseSha = workerSha;
         entry.consecutiveFailures = 0;
@@ -780,7 +791,7 @@ export async function startMergeOrchestrator(
   }
 
   async function handleRebaseResolution(entry: WorkerEntry, workerSha: string, drain?: Drain): Promise<void> {
-    const git = drain?.git ?? gitOutput;
+    const git = drain?.git ?? pollGit;
     const rebase = entry.rebase;
     if (rebase && workerSha !== rebase.originalSha) {
       entry.baseSha = undefined;
@@ -856,9 +867,9 @@ export async function startMergeOrchestrator(
         consecutiveFailures: 0,
       };
       try {
-        entry.lastObservedSha = await gitRevParseHead(config.repoRoot, workerBranch);
-        if (!rebaseStateDir(workerWorktreePath)) {
-          const leaderSha = await gitRevParseHead(config.repoRoot, leaderBranchName);
+        entry.lastObservedSha = await readHead(workerBranch);
+        if (!stopped && ownsService() && !rebaseStateDir(workerWorktreePath)) {
+          const leaderSha = await readHead(leaderBranchName);
           const status = await workerStatus(
             entry,
             { workerSha: entry.lastObservedSha, leaderSha },

@@ -12,7 +12,7 @@ import { killProcessTree } from '../platform/process-utils.js';
 export class DrainTimeout extends Error {}
 export type DrainGit = (cwd: string, ...args: string[]) => Promise<string>;
 
-function installDrainIndex(scratch: string, dir: string): void {
+function recoverDrainIndex(scratch: string, dir: string): void {
   // An interrupted drain from a private Git directory may still have its
   // split-index backing files there. New drains use the worktree's own files.
   for (const entry of readdirSync(scratch, { withFileTypes: true })) {
@@ -31,8 +31,7 @@ function installDrainHooks(hooks: string, scratch: string, ref: string, lock: st
     return stat?.isFile() && (process.platform === 'win32' || (stat.mode & 0o111) !== 0);
   };
   if (!executable(join(hooks, 'reference-transaction'))) return;
-  const proxy = join(scratch, 'hooks');
-  mkdirSync(proxy);
+  const proxy = mkdtempSync(join(scratch, 'hooks-'));
   const pathArg = (path: string) => shellQuote(path.split(sep).join('/'));
   const capture = `if [ "$1" = prepared ] && [ "$GIT_DIR" -ef ${pathArg(dirname(scratch))} ]; then
   scratch=${pathArg(scratch)}
@@ -55,7 +54,13 @@ fi
     const original = join(hooks, name);
     if (!executable(original)) continue;
     const preamble = name === 'reference-transaction' ? capture : '';
-    writeFileSync(join(proxy, name), `#!/bin/sh\n${preamble}exec ${pathArg(original)} "$@"\n`, { mode: 0o700 });
+    // Git exports its -c overrides to hooks. Nested Git calls in the user's
+    // hook must see the caller's configuration, including the real hooks path.
+    writeFileSync(join(proxy, name), `#!/bin/sh
+${preamble}export GIT_CONFIG_PARAMETERS="$OMC_DRAIN_PARENT_CONFIG"
+unset OMC_DRAIN_PARENT_CONFIG
+exec ${pathArg(original)} "$@"
+`, { mode: 0o700 });
   }
   return proxy;
 }
@@ -128,7 +133,7 @@ export function recoverDrainReservation(dir: string, leaderRef: string): void {
     if (!exited(Number(readFileSync(child, 'utf8')), process.platform !== 'win32')) return;
     // A vetoed merge can leave additions tracked only by the private index.
     // Publish it before claiming cleanup so a failed rename can be retried.
-    if (existsSync(join(scratch, 'index'))) installDrainIndex(scratch, dir);
+    if (existsSync(join(scratch, 'index'))) recoverDrainIndex(scratch, dir);
     // Only one concurrent restart can release this attempt's reservation.
     unlinkSync(child);
     releaseReservation(scratch, join(commonDir(dir), leaderRef + '.lock'));
@@ -170,7 +175,10 @@ function setAsideCheckout(merger: string, additions: string[]): void {
 
 /** Drain serializes Git commands. One timer covers both the mutex wait and every child. */
 export function createDrainGit(deadline: number, mergerPath: string, leaderRef: string) {
-  let hooksPath: string | undefined;
+  const env = {
+    ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0',
+    OMC_DRAIN_PARENT_CONFIG: process.env.GIT_CONFIG_PARAMETERS,
+  };
   let leaderLock: string | undefined;
   let scratch: string | undefined;
   let additions: string[] = [];
@@ -212,7 +220,7 @@ export function createDrainGit(deadline: number, mergerPath: string, leaderRef: 
     timer.unref();
   });
 
-  async function run(cwd: string, args: string[], input?: string): Promise<string> {
+  async function run(cwd: string, args: string[], input?: string, hooksPath?: string): Promise<string> {
     if (expired || Date.now() >= deadline) throw new DrainTimeout();
     const indexDir = cwd === mergerPath ? scratch : undefined;
     // Keep the real Git directory for conditional settings. Only the index is private.
@@ -221,7 +229,7 @@ export function createDrainGit(deadline: number, mergerPath: string, leaderRef: 
       : args;
     try {
       const { status, stdout } = process.platform === 'win32'
-        ? await (windows ??= startWindowsDrainGit()).run(cwd, argv, input, indexDir)
+        ? await (windows ??= startWindowsDrainGit(env)).run(cwd, argv, input, indexDir)
         : await runPosix(cwd, argv, input, indexDir);
       if (Date.now() >= deadline) throw new DrainTimeout();
       if (status !== 0) {
@@ -244,10 +252,7 @@ export function createDrainGit(deadline: number, mergerPath: string, leaderRef: 
         ? ['-c', launch, 'omc-drain', indexDir, String(process.pid), ...args]
         : args, {
         cwd, windowsHide: true, detached: true,
-        env: {
-          ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0',
-          ...(indexDir ? { GIT_INDEX_FILE: join(indexDir, 'index') } : {}),
-        },
+        env: indexDir ? { ...env, GIT_INDEX_FILE: join(indexDir, 'index') } : env,
       });
       active = child;
       let stdout = '';
@@ -283,7 +288,6 @@ export function createDrainGit(deadline: number, mergerPath: string, leaderRef: 
     if (!scratch && cwd === mergerPath && (args[0] === 'reset' || args[0] === 'read-tree')) {
       const dir = await run(cwd, ['rev-parse', '--absolute-git-dir']);
       const common = commonDir(dir);
-      const hooks = resolve(cwd, await run(cwd, ['rev-parse', '--git-path', 'hooks/']));
       recoverDrainReservation(dir, leaderRef);
       const temp = mkdtempSync(join(dir, 'omc-drain-'));
       try {
@@ -295,14 +299,22 @@ export function createDrainGit(deadline: number, mergerPath: string, leaderRef: 
         copyFileSync(join(dir, 'index'), join(temp, 'index.lock'));
         renameSync(join(temp, 'index.lock'), join(temp, 'index'));
         leaderLock = join(common, leaderRef + '.lock');
-        hooksPath = installDrainHooks(hooks, temp, leaderRef, leaderLock)?.split(sep).join('/');
         scratch = temp;
       } catch (err) {
         releaseReservation(temp);
         throw err;
       }
     }
-    if (scratch && cwd === mergerPath && args[0] === 'merge' && args[1] === '--no-ff') {
+    if (!scratch || !leaderLock || cwd !== mergerPath || !['reset', 'checkout', 'merge'].includes(args[0])) {
+      return run(cwd, args);
+    }
+
+    // Only wrap ref writers. A prior command can change the hook directory
+    // or install new hooks in place, so the proxy belongs to one Git invocation.
+    const hooks = resolve(cwd, await run(cwd, ['rev-parse', '--git-path', 'hooks/']));
+    const proxy = installDrainHooks(hooks, scratch, leaderRef, leaderLock)?.split(sep).join('/');
+    const invoke = () => run(cwd, args, undefined, proxy);
+    if (args[0] === 'merge' && args[1] === '--no-ff') {
       const missing = additions.filter(name => {
         const path = checkoutFile(cwd, name);
         return path && !lstatSync(path, { throwIfNoEntry: false });
@@ -314,7 +326,7 @@ export function createDrainGit(deadline: number, mergerPath: string, leaderRef: 
         linkSync(join(scratch, 'index'), before);
         checkout = missing;
         try {
-          return await run(cwd, args);
+          return await invoke();
         } finally {
           if (!expired) {
             checkout = [];
@@ -323,7 +335,7 @@ export function createDrainGit(deadline: number, mergerPath: string, leaderRef: 
         }
       }
     }
-    return run(cwd, args);
+    return invoke();
   };
 
   async function dispose(): Promise<void> {
@@ -336,7 +348,7 @@ export function createDrainGit(deadline: number, mergerPath: string, leaderRef: 
       if (checkout.length && readFileSync(join(scratch, 'before-merge')).equals(readFileSync(join(scratch, 'index')))) {
         setAsideCheckout(mergerPath, checkout);
       }
-      installDrainIndex(scratch, dir);
+      renameSync(join(scratch, 'index'), join(dir, 'index'));
     } finally {
       releaseReservation(scratch, expired ? leaderLock : undefined);
     }

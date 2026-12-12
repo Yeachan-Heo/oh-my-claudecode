@@ -103,7 +103,7 @@ vi.mock('child_process', async (importOriginal) => {
   };
 });
 
-// Reuse the same Git scenarios for drain. Real subprocess lifetimes are tested in auto-merge-restart.
+// Reuse the same Git scenarios for drain. Real subprocess lifetimes are tested in drain-git.test.ts.
 vi.mock('../drain-git.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../drain-git.js')>();
   return {
