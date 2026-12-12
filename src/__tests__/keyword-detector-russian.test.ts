@@ -1,8 +1,9 @@
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { runInNewContext } from 'node:vm';
 import { afterAll, describe, expect, it } from 'vitest';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
@@ -42,6 +43,7 @@ function detectedModes(prompt: string): string[] {
 describe('keyword detector: Russian informational guard', () => {
   it.each([
     'что такое ralph?',
+    'как запустить ralph?',
     'как работает autopilot?',
     'расскажи про ultragoal',
     'объясни, что делает deep interview',
@@ -74,7 +76,21 @@ describe('keyword detector: Russian informational guard', () => {
     expect(detectedModes('ralph: что такое ' + 'яralphя'.repeat(2000) + '?')).toEqual([]);
   }, 10000);
 
+  it.each([SCRIPT_PATH, join(root, 'templates', 'hooks', 'keyword-detector.mjs')])(
+    'bounds the left word scan at the keyword in %s', (path) => {
+      // Embedded matches are filtered before the hook reaches the scanner.
+      const source = readFileSync(path, 'utf8');
+      const scanner = source.slice(source.indexOf('const OMC_RU_SPAN_LIMIT'), source.indexOf('function omcRuIsBareQuestion'));
+      const text = 'я'.repeat(500) + 'ralph' + 'я'.repeat(500);
+      expect(runInNewContext(`${scanner}\nomcRuSpan(text, 500, 505, /[.!?]/u)`, { text }))
+        .toEqual({ from: 500, to: 505 });
+    },
+  );
+
   it.each([
+    ['Can you run ralph на этой задаче?', 'RALPH'],
+    ['Could you use autopilot для этой задачи?', 'AUTOPILOT'],
+    ['ralph: исправь сообщение на "что такое ошибка?"', 'RALPH'],
     ['ralph: почини тесты?', 'RALPH'],
     ['можешь запустить ralph на этой задаче?', 'RALPH'],
     ['$ralph review русские строки?', 'RALPH'],
@@ -87,6 +103,13 @@ describe('keyword detector: Russian informational guard', () => {
 });
 
 describe('keyword detector: Russian activation verbs', () => {
+  it.each([
+    'вчера я запускал ralph на этой задаче',
+    'после запуска ralph сборка упала',
+  ])('does not restart a mode from a report: %s', (prompt) => {
+    expect(detectedModes(prompt)).toEqual([]);
+  });
+
   it.each([
     ['запусти ralph и почини логин', 'RALPH'],
     ['включи ralph на этой задаче', 'RALPH'],

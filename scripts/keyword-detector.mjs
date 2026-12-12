@@ -705,7 +705,9 @@ function hasActivationIntentNearKeyword(context, keyword) {
     new RegExp(`\\b(?:use|run|start|enable|activate|invoke|trigger|launch)\\b[^\\n]{0,28}\\b${escaped}\\b`, 'i'),
     // A Russian activation verb before an English mode name («запусти ralph»,
     // «включи autopilot»); a negated verb («не запускай ralph») does not count.
-    new RegExp(`(?<![\\p{L}\\p{N}_])(?<!(?<![\\p{L}\\p{N}_])не\\s+(?:(?:надо|нужно|стоит|следует|хочу|хотим|буду|будем|можно)\\s+)?)(?:запуст|запуск|включ|вруб|активир|используй|юзай|стартуй|начни|начинай|подключ|давай|поехали|го(?![\\p{L}]))\\p{L}*[^\\n.!?]{0,28}(?<![\\p{L}\\p{N}_])${escaped}(?![\\p{L}\\p{N}_])`, 'iu'),
+    new RegExp(`(?<![\\p{L}\\p{N}_])(?<!(?<![\\p{L}\\p{N}_])не\\s+(?:(?:надо|нужно|стоит|следует|хочу|хотим|буду|будем|можно)\\s+)?)` +
+      `(?:(?:запусти|запускай|включи|включай|вруби|активируй|используй|юзай|стартуй|начни|начинай|подключи|давай)(?:те)?|запустить|запускать|включить|включать|врубить|активировать|подключить|поехали|го)` +
+      `(?![\\p{L}\\p{N}_])[^\\n.!?]{0,28}(?<![\\p{L}\\p{N}_])${escaped}(?![\\p{L}\\p{N}_])`, 'iu'),
     new RegExp(`\\b(?:fix|debug|investigate|resolve|handle|patch|address)\\b[^\\n]{0,28}\\b(?:issue|bug|problem|error)\\b[^\\n]{0,12}\\b(?:with|in)\\s+\\b${escaped}\\b`, 'i'),
 
   ];
@@ -979,7 +981,7 @@ function isInformationalKeywordContext(text, position, keywordLength, keywordTex
       const task = stripQuotedSpans(requestLine);
       const report = task.search(/(?:\sи\s+|,\s*)(?:объясни|расскажи)(?:те)?(?=[\s,])/u);
       if (report > 0 && OMC_RU_IMPERATIVE_PATTERN.test(task.slice(0, report))) return false;
-      if (OMC_RU_INFORMATIONAL_PATTERN.test(requestLine) || omcRuIsBareQuestion(requestLine, 0, 0)) return true;
+      if (OMC_RU_INFORMATIONAL_PATTERN.test(task) || omcRuIsBareQuestion(task, 0, 0)) return true;
     }
     return INFORMATIONAL_INTENT_PATTERNS.slice(1).some((pattern) => pattern.test(requestLine)) ||
       MULTILINGUAL_HELP_REQUEST_PATTERN.test(requestLine) ||
@@ -1001,8 +1003,9 @@ function isInformationalKeywordContext(text, position, keywordLength, keywordTex
     if (hasInformationalIntent && hasStrongHelpQueryIntent) {
       return true;
     }
-    // A Russian question with no imperative only mentions the mode.
-    if (checkRussianIntent && omcRuIsBareQuestion(text, position, keywordLength)) {
+    // Preserve mixed-language commands, but not help queries like «как запустить ralph?».
+    if (checkRussianIntent && (!hasActivationIntent || hasInformationalIntent) &&
+        omcRuIsBareQuestion(text, position, keywordLength)) {
       return true;
     }
     if (hasActivationIntent) {
