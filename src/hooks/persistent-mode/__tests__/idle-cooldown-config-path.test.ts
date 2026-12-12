@@ -75,6 +75,10 @@ beforeEach(() => {
   mkdirSync(join(root, 'project'), { recursive: true });
   mkdirSync(join(root, 'plugin', 'dist', 'notifications'), { recursive: true });
   writeFileSync(
+    join(root, 'plugin', 'dist', 'notifications', 'package.json'),
+    JSON.stringify({ type: 'module' }, null, 2),
+  );
+  writeFileSync(
     join(root, 'plugin', 'dist', 'notifications', 'index.js'),
     `export async function notify(event) {\n` +
       `  const { appendFileSync } = await import('node:fs');\n` +
