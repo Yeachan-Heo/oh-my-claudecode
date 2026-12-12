@@ -730,6 +730,28 @@ describe('worker pane startup safety', () => {
     expect(tmuxState.args.some(args => args[0] === 'send-keys' && args.at(-1) === 'C-m')).toBe(false);
   });
 
+  strictTmuxIt('refuses the Codex 0.177.3 resume picker without choosing a folder or delivering task text (#5324)', async () => {
+    const context = await acceptedContext('codex');
+    const picker = readFileSync(
+      join(dirname(fileURLToPath(import.meta.url)), 'fixtures', 'pane-frames', 'codex', '0.177.3', 'resume-picker.txt'),
+      'utf8',
+    );
+
+    tmuxState.args = [];
+    tmuxState.captures = [picker];
+    await expect(waitForStartupPaneReady(context, { timeoutMs: 3_000, pollIntervalMs: 1, attemptAlreadyFenced: true }))
+      .resolves.toEqual({ ok: false, reason: 'codex_resume_picker_active' });
+    expect(tmuxState.args.some(args => args.includes('send-keys'))).toBe(false);
+
+    tmuxState.args = [];
+    tmuxState.captures = [picker];
+    await expect(deliverStartupInbox(context, 'List files and report the result.')).resolves.toEqual({
+      ok: false,
+      reason: 'codex_resume_picker_active',
+    });
+    expect(tmuxState.args.some(args => args.includes('send-keys'))).toBe(false);
+  });
+
   strictTmuxIt('refuses Codex folder trust without selecting trust or delivering task text', async () => {
     const context = await acceptedContext('codex');
     const capture = [
