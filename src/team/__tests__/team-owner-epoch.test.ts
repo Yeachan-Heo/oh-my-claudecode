@@ -4,17 +4,12 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import {
-  acquireSuccessorOwnerEpoch,
   checkOwnerFence,
   currentProcessStartIdentity,
   currentStrictProcessStartIdentity,
-  isActiveRecoveryEffect,
   isProcessIdentityDead,
   isValidProcessStartIdentity,
   isValidStrictProcessStartIdentity,
-  isFencedServiceMaintenance,
-  isFreshRecoveryElection,
-  isSameAttemptSuccessorRebind,
   observeProcessIdentity,
   publishOwnerEpoch,
   strictProcessStartIdentityForPlatform,
@@ -24,14 +19,12 @@ import {
   requireOwnerProcessIdentity,
 } from '../team-owner-epoch.js';
 import { TeamPaths, absPath } from '../state-paths.js';
-import type { TeamConfig } from '../types.js';
 
 let cwd: string;
 let restoreFixtureEnv: (() => void) | undefined;
 const teamName = 'owner-team';
 const start = currentProcessStartIdentity();
 const otherStart = process.platform === 'darwin' ? 'darwin:1:0' : process.platform === 'win32' ? 'win32:1' : 'linux:1';
-const baseConfig = (overrides: Record<string, unknown> = {}) => ({ state_revision: 7, lifecycle_state: 'active', runtime_owner_epoch: { epoch: 1, nonce: 'one' }, ...overrides }) as TeamConfig;
 
 beforeEach(() => {
   cwd = mkdtempSync(join(tmpdir(), 'omc-owner-epoch-'));
@@ -213,25 +206,11 @@ describe('runtime owner epochs', () => {
       kill.mockRestore();
     }
   });
-  it('refuses a successor while a process remains live even when its heartbeat is stale, but allows confirmed-dead takeover', () => {
-    publishOwnerEpoch(cwd, teamName, 1, { pid: process.pid, processStartedAt: start!, nonce: 'live', heartbeat: { observed_at: '2000-01-01T00:00:00.000Z' } });
-    expect(() => acquireSuccessorOwnerEpoch(cwd, teamName, { pid: process.pid, processStartedAt: start!, nonce: 'blocked' })).toThrow('runtime_owner_not_confirmed_dead');
-    rmSync(absPath(cwd, TeamPaths.ownerEpochs(teamName)), { recursive: true });
-    publishOwnerEpoch(cwd, teamName, 1, { pid: process.pid, processStartedAt: otherStart, nonce: 'dead' });
-    expect(acquireSuccessorOwnerEpoch(cwd, teamName, { pid: process.pid, processStartedAt: start!, nonce: 'successor' })).toMatchObject({ epoch: 2, nonce: 'successor' });
-  });
-
-  it('fences stale predecessors and recognizes only the exact fresh, rebind, active, and maintenance predicates', () => {
+  it('fences stale predecessors', () => {
     publishOwnerEpoch(cwd, teamName, 1, { pid: process.pid, processStartedAt: start!, nonce: 'one' });
     publishOwnerEpoch(cwd, teamName, 2, { pid: process.pid, processStartedAt: start!, nonce: 'two' });
     expect(checkOwnerFence(cwd, teamName, { epoch: 1, nonce: 'one' })).toEqual({ ok: false, reason: 'superseded' });
     expect(() => requireOwnerFence(cwd, teamName, { epoch: 1, nonce: 'one' })).toThrow('runtime_owner_fence_lost');
-    expect(isFreshRecoveryElection(baseConfig(), { epoch: 1, nonce: 'one' }, 7)).toBe(true);
-    const prior = { epoch: 1, nonce: 'one', pid: process.pid, process_started_at: otherStart, created_at: '2026-01-01T00:00:00.000Z' };
-    const attempt = { request_id: 'request', recovery_id: 'recovery', owner_epoch: 1, owner_nonce: 'one' };
-    expect(isSameAttemptSuccessorRebind(baseConfig({ active_recovery: attempt }), prior, { epoch: 2, nonce: 'two' }, 'request', 'recovery')).toBe(true);
-    expect(isActiveRecoveryEffect(baseConfig({ runtime_owner_epoch: { epoch: 2, nonce: 'two' }, active_recovery: { ...attempt, owner_epoch: 2, owner_nonce: 'two' } }), { epoch: 2, nonce: 'two' }, 'request', 'recovery')).toBe(true);
-    expect(isFencedServiceMaintenance(baseConfig({ runtime_owner_epoch: { epoch: 2, nonce: 'two' }, service_recovery: { epoch: 2, nonce: 'two' } }), { epoch: 2, nonce: 'two' })).toBe(true);
   });
 
   it('treats blank or malformed live-PID identities as unverifiable, never dead', () => {

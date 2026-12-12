@@ -103,6 +103,9 @@ describe("pre-tool-enforcer.mjs: OMC_JEV_MAX_EFFORT_ALWAYS caps every explicit T
   let requests: unknown[];
   let status: number;
   let answersFor: () => Answers;
+  let port: number;
+  // The stub through localhost: a remote address for the key rule. The stub listens on 127.0.0.1, so a positive control in each describe shows that localhost reaches it.
+  const localhostEndpoint = () => `http://localhost:${port}/v1/systemone`;
 
   beforeAll(() => {
     root = mkdtempSync(join(tmpdir(), "jev-effort-always-"));
@@ -135,6 +138,7 @@ describe("pre-tool-enforcer.mjs: OMC_JEV_MAX_EFFORT_ALWAYS caps every explicit T
     });
     const address = server.address();
     if (!address || typeof address === "string") throw new Error("Expected local TCP endpoint");
+    port = address.port;
 
     // Only model-routing is opted in, so no detached shadow children outlive a test.
     env = {
@@ -243,11 +247,22 @@ describe("pre-tool-enforcer.mjs: OMC_JEV_MAX_EFFORT_ALWAYS caps every explicit T
     it.each([
       ["the point is off", { OMC_JEV: undefined }],
       ["OMC_JEV=off", { OMC_JEV: "off" }],
-      ["there is no TYPESAFE_API_KEY", { TYPESAFE_API_KEY: undefined }],
     ])("leaves an explicit effort above the cap as it was when %s", async (_label, extraEnv) => {
       const input = agentInput({ effort: "max" });
       expect(await routedInput(input, extraEnv)).toEqual(input.tool_input);
       expect(requests).toHaveLength(0);
+    }, 15000);
+
+    it("leaves an explicit effort above the cap without a key on localhost, a remote address for the key rule", async () => {
+      const input = agentInput({ effort: "max" });
+      expect(await routedInput(input, { TYPESAFE_API_KEY: undefined, OMC_JEV_ENDPOINT: localhostEndpoint() })).toEqual(input.tool_input);
+      expect(requests).toHaveLength(0);
+    }, 15000);
+
+    it("asks the same localhost endpoint with the key, so the request count above is not vacuous", async () => {
+      const input = agentInput({ effort: "max" });
+      await routedInput(input, { OMC_JEV_ENDPOINT: localhostEndpoint() });
+      expect(requests).toHaveLength(1);
     }, 15000);
 
     it.each(["0", "false", "no", "", " "])("treats OMC_JEV_MAX_EFFORT_ALWAYS=%j as off", async (value) => {
@@ -288,11 +303,22 @@ describe("pre-tool-enforcer.mjs: OMC_JEV_MAX_EFFORT_ALWAYS caps every explicit T
     it.each([
       ["the point is off", { OMC_JEV: undefined }],
       ["OMC_JEV=off", { OMC_JEV: "off" }],
-      ["there is no TYPESAFE_API_KEY", { TYPESAFE_API_KEY: undefined }],
     ])("caps an explicit effort when %s, and changes nothing else", async (_label, extraEnv) => {
       const input = agentInput({ effort: "max" });
       expect(await routedInput(input, { ...ALWAYS, ...extraEnv })).toEqual({ ...input.tool_input, effort: "high" });
       expect(requests).toHaveLength(0);
+    }, 15000);
+
+    it("caps an explicit effort without a key on localhost, a remote address for the key rule, and sends nothing", async () => {
+      const input = agentInput({ effort: "max" });
+      expect(await routedInput(input, { ...ALWAYS, TYPESAFE_API_KEY: undefined, OMC_JEV_ENDPOINT: localhostEndpoint() })).toEqual({ ...input.tool_input, effort: "high" });
+      expect(requests).toHaveLength(0);
+    }, 15000);
+
+    it("with the key, the same localhost endpoint is asked and the effort is capped: the request count above is not vacuous", async () => {
+      const input = agentInput({ effort: "max" });
+      expect((await routedInput(input, { ...ALWAYS, OMC_JEV_ENDPOINT: localhostEndpoint() })).effort).toBe("high");
+      expect(requests).toHaveLength(1);
     }, 15000);
 
     it.each([

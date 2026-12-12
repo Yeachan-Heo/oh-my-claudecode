@@ -3,7 +3,6 @@
 import { spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import {
-  appendFileSync,
   closeSync,
   constants,
   fstatSync,
@@ -13,7 +12,6 @@ import {
   mkdtempSync,
   openSync,
   readdirSync,
-  readFileSync,
   rmSync,
   unlinkSync,
   writeFileSync,
@@ -21,10 +19,15 @@ import {
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { appendRegularFile, readRegularFile } from "./regular-file.mjs";
 import {
   isJevLogContextEnabled,
+  isJevRowTelemetryEnabled,
   isJevStateOmitIdsEnabled,
+  JEV_ROW_NO_ANSWER,
   jevLogContextOf,
+  jevMayAsk,
+  jevProfilePoints,
   parseJevEnv,
   resolveJevEndpoint,
   resolveJevLogDir,
@@ -32,6 +35,8 @@ import {
   resolveJevTimeoutMs,
   rotateJevLog,
 } from "../jev-resolve.mjs";
+import { privatePathMask } from "./jev-private-paths.mjs";
+import { noulProbability } from "./jev-answers.mjs";
 
 const SWEEP_THROTTLE_MS = 60 * 60 * 1000; // 1 hour
 const ACTIVE_RESOLVER_TIMEOUT_BUFFER_MS = 500;
@@ -144,17 +149,17 @@ function recordResolverEnded(point, result, durationMs) {
     if (Number.isInteger(result?.status)) how.exit_status = result.status;
     if (typeof result?.signal === "string") how.exit_signal = result.signal;
     if (typeof code === "string" && code !== "ETIMEDOUT") how.spawn_error = code;
-    appendFileSync(
+    appendRegularFile(
       join(logDir, "shadow.jsonl"),
       JSON.stringify({
         ts: new Date().toISOString(),
         point,
         mode: "degraded",
         reason: code === "ETIMEDOUT" ? "resolver-timeout" : "resolver-exit",
+        ...(isJevRowTelemetryEnabled(process.env) ? JEV_ROW_NO_ANSWER : {}),
         ...how,
         durationMs,
       }) + "\n",
-      "utf8",
     );
   } catch {
     // A logging failure must never affect the hook.
@@ -228,9 +233,11 @@ function updateSweepMarker(markerPath) {
   if (!markerPath) return false;
 
   const noFollow = constants.O_NOFOLLOW ?? 0;
+  // O_NONBLOCK: a FIFO at the marker has no reader here, so the open fails at once (ENXIO) instead of waiting for one.
+  const nonBlock = constants.O_NONBLOCK ?? 0;
   let descriptor;
   try {
-    descriptor = openSync(markerPath, constants.O_WRONLY | noFollow);
+    descriptor = openSync(markerPath, constants.O_WRONLY | nonBlock | noFollow);
   } catch (error) {
     if (error?.code !== "ENOENT") return false;
   }
@@ -332,14 +339,17 @@ function removeExpiredSweepLocks(markerPath, now = Date.now()) {
   }
 }
 
-function hasActivePreviousSweepLock(markerPath, now = Date.now()) {
+// A pipe, a device, a directory or a link at the path is no sweep lock: Jev creates its locks with O_EXCL and O_NOFOLLOW,
+// so none of those is one of them, and it does not hold the sweep back.
+export function hasActivePreviousSweepLock(markerPath, now = Date.now()) {
   if (!markerPath) return true;
   const currentBucket = Math.floor(now / SWEEP_THROTTLE_MS);
   const previousPath = `${markerPath}.lock-${currentBucket - 1}`;
   try {
     const stats = lstatSync(previousPath);
+    if (!stats.isFile()) return false;
     if (!isOwnedMarkerFile(stats)) return true;
-    const pid = Number(readFileSync(previousPath, "utf8"));
+    const pid = Number(readRegularFile(previousPath));
     if (!Number.isSafeInteger(pid) || pid <= 0) {
       return now - stats.mtimeMs < SWEEP_THROTTLE_MS;
     }
@@ -350,7 +360,8 @@ function hasActivePreviousSweepLock(markerPath, now = Date.now()) {
       return error?.code !== "ESRCH";
     }
   } catch (error) {
-    return error?.code !== "ENOENT";
+    // A regular file that became a pipe between the lstat and the read is no lock either (ENOTREG).
+    return error?.code !== "ENOENT" && error?.code !== "ENOTREG";
   }
 }
 
@@ -441,33 +452,37 @@ export function jevNoulOf(result, questionName) {
         : undefined
       : result.answer;
   if (answer?.type !== "noul") return undefined;
-  const noul = answer.noul;
-  if (typeof noul === "boolean") return noul ? 1 : 0;
-  return typeof noul === "number" && Number.isFinite(noul) && noul >= 0 && noul <= 1 ? noul : undefined;
+  return noulProbability(answer);
 }
 
 /**
  * Fire-and-record one script-side judgment.
  * - Shadow mode: fire-and-forget, returns undefined immediately
  * - Active mode: waits (sync) for Jev answer, returns { mode, answer, answers, ... }
- *   (not while the opt-in shared breaker is open: then as in shadow mode)
  *   (`answers` maps every question name to its answer; read multi-question
  *   points by name, never by position)
  * - Off mode: returns undefined
+ * An opted-in point dispatches in shadow mode if waitForAnswer is false or
+ * the shared breaker is open and covers the point.
  * Falls back to undefined (caller uses heuristic) on timeout/error/parse-failure.
  * permissionMode is the hook input's permission_mode; it travels in the
  * request so the resolver logs the same mode the caller acted on.
+ * pointer ({expanded, unexpanded}) is the pointer telemetry of the
+ * request; it travels in the request file only when given.
  */
-export function recordJevShadow({ point, state, questions, heuristic, permissionMode, toolUseId }) {
+export function recordJevShadow({ point, state, questions, heuristic, permissionMode, toolUseId, pointer, waitForAnswer = true }) {
   const mode = jevModeFor(point, process.env, permissionMode);
   if (mode === "off") return undefined;
   // Opt-in shared breaker: the resolver holds the call back itself and logs
   // it. While the breaker is open an active hook does not wait for that: the
   // resolver runs in the background as in shadow mode and the twin decides.
   const breakerSettings = hookBreakerSettings();
+  // A breaker of scope "low" (opt-in, OMC_JEV_BREAKER_TIMEOUT_LOW=1) holds back only
+  // low-priority points: for any other point the hook keeps its mode.
   const openBreaker = breakerSettings && jevBreaker.readBreaker(breakerSettings);
-  if (openBreaker) armOutageNotice(breakerSettings, openBreaker);
-  const spawnMode = openBreaker ? "shadow" : mode;
+  const heldBack = Boolean(openBreaker) && jevBreaker.breakerCovers(openBreaker, point);
+  if (heldBack) armOutageNotice(breakerSettings, openBreaker);
+  const spawnMode = heldBack || !waitForAnswer ? "shadow" : mode;
 
   // Throttled best-effort sweep of stale temp directories (once per hour)
   // This cleans up leftovers from killed resolvers that couldn't clean themselves
@@ -502,7 +517,24 @@ export function recordJevShadow({ point, state, questions, heuristic, permission
 
     writeFileSync(
       requestFile,
-      JSON.stringify({ point, state, questions, heuristic, permissionMode, spawnMode, ...(toolUseId ? { tool_use_id: toolUseId } : {}), ...(logContext ? { context: logContext } : {}) }),
+      JSON.stringify({
+        point,
+        state,
+        questions,
+        heuristic,
+        permissionMode,
+        spawnMode,
+        ...(toolUseId ? { tool_use_id: toolUseId } : {}),
+        ...(logContext ? { context: logContext } : {}),
+        ...(pointer
+          ? {
+              pointer: {
+                expanded: pointer.expanded === true,
+                unexpanded: typeof pointer.unexpanded === "string" && pointer.unexpanded !== "" ? pointer.unexpanded : null,
+              },
+            }
+          : {}),
+      }),
       {
         encoding: "utf8",
         mode: 0o600,
@@ -554,6 +586,7 @@ export function recordJevShadow({ point, state, questions, heuristic, permission
           ],
           {
             stdio: ["ignore", "pipe", "ignore"],
+            windowsHide: true,
             // With the breaker the resolver learns when this hook kills it and
             // ends its own request 100 ms earlier (OMC_JEV_HOOK_DEADLINE).
             env: breakerSettings?.breaker
@@ -575,6 +608,7 @@ export function recordJevShadow({ point, state, questions, heuristic, permission
             // This request opened the shared breaker.
             if (breakerSettings && parsed?.breaker) armOutageNotice(breakerSettings, parsed.breaker);
             resolverWroteRow = Boolean(parsed?.reason); // Resolver row has a reason field.
+            rememberJevModel(point, parsed);
             return parsed;
           } catch {
             // Parse error: fall back to heuristic (output cut by the kill: recorded below)
@@ -620,6 +654,11 @@ let hookLogDir;
 // request_id of the last request per point in this process, for applied.jsonl.
 const lastRequestIds = new Map();
 
+// The served model of this process's answered requests: by request_id where the ids travel
+// (OMC_JEV_LOG_CONTEXT=1), else the last answer per point, for the applied rows' jev_model.
+const modelsByRequestId = new Map();
+const lastModelByPoint = new Map();
+
 /**
  * OMC_JEV_APPLIED_LOG=1 (or `true`): a hook that acts on an active Jev answer
  * writes what the answer changed to applied.jsonl (see recordJevApplied).
@@ -637,10 +676,10 @@ export function jevStateIds(ids) {
   return isJevStateOmitIdsEnabled(process.env) ? {} : ids;
 }
 
-/** True when this configuration can send a Jev request at all (a key and OMC_JEV entries). */
+/** True when this configuration can send a Jev request at all (a key or a loopback endpoint, and OMC_JEV entries or a known OMC_JEV_PROFILE). */
 function mayRequestJev(env) {
   const raw = (env.OMC_JEV || "").trim();
-  return Boolean(env.TYPESAFE_API_KEY) && raw !== "" && raw !== "off";
+  return jevMayAsk(env) && raw !== "off" && (raw !== "" || jevProfilePoints(env).length > 0);
 }
 
 /**
@@ -656,24 +695,36 @@ export async function setJevHookContext(data) {
   hookLogContext = undefined;
   hookLogDir = undefined;
   lastRequestIds.clear();
+  modelsByRequestId.clear();
+  lastModelByPoint.clear();
   const logContext = isJevLogContextEnabled(process.env);
-  if ((!logContext && !isJevAppliedLogEnabled(process.env)) || !mayRequestJev(process.env)) return;
-  if (logContext) {
+  const appliedLog = isJevAppliedLogEnabled(process.env);
+  // Capture context if log context is needed, or for applied logging even when Jev is off
+  if (logContext || appliedLog) {
     const context = jevLogContextOf(data);
     delete context.request_id;
     if (context.cwd === undefined) {
       try {
-        context.cwd = process.cwd();
+        const cwd = process.cwd();
+        context.cwd = privatePathMask(process.env)?.(cwd) ?? cwd; // hidden as the input's own cwd is
       } catch {
         // No working directory: the field is left out.
       }
     }
-    hookLogContext = context;
+    // Store context for applied logging and log context (OMC_JEV_LOG_CONTEXT=1)
+    if (logContext) {
+      hookLogContext = context;
+    }
   }
-  try {
-    hookLogDir = await resolveJevLogDir(process.env);
-  } catch {
-    // Without a log directory the hook writes no lines itself.
+  // Resolve log directory only when Jev can be requested or when OMC_JEV_LOG_DIR is explicitly set.
+  // For marker-only applied logging (Jev off, OMC_JEV_APPLIED_LOG=1), let recordJevApplied use
+  // the fallbackLogDir from the payload's project so applied.jsonl goes to the right place.
+  if (logContext || (appliedLog && mayRequestJev(process.env))) {
+    try {
+      hookLogDir = await resolveJevLogDir(process.env);
+    } catch {
+      // Without a log directory the hook writes no lines itself.
+    }
   }
 }
 
@@ -691,6 +742,28 @@ export function jevLastRequestId(point) {
 }
 
 /**
+ * The served model of this process's last answer for the point. Capture it
+ * with an answer the caller keeps for later, whose row is written only after
+ * further requests for the point replaced the point's last answer, and pass
+ * it to recordJevApplied as `servedModel`.
+ */
+export function jevLastModel(point) {
+  return lastModelByPoint.get(point);
+}
+
+/**
+ * Remember the served model of an answered request (the resolver result carries it without
+ * OMC_JEV_ROW_TELEMETRY), for the applied rows of this process: by request_id where the result
+ * echoes one, else as the point's last answer. A degraded result (no answer) remembers nothing.
+ */
+function rememberJevModel(point, parsed) {
+  if (parsed?.mode !== "active") return;
+  const model = typeof parsed.jevModel === "string" && parsed.jevModel !== "" ? parsed.jevModel : null;
+  if (typeof parsed.request_id === "string") modelsByRequestId.set(parsed.request_id, model);
+  lastModelByPoint.set(point, model);
+}
+
+/**
  * Record that this hook acted on an active Jev answer: one line in
  * applied.jsonl next to shadow.jsonl, {ts, point, ...ids, applied}, where
  * `applied` says what the answer changed, typically as {from, to}. Advisory
@@ -703,31 +776,50 @@ export function jevLastRequestId(point) {
  * that request's shadow.jsonl line; a caller that records after a later request
  * for the same point passes the earlier request's id (jevLastRequestId) as
  * `requestId`. Only with OMC_JEV_APPLIED_LOG=1; never throws.
+ * The line names the served model itself (`jev_model`): the model of the point's last answer in
+ * this process (by `requestId` where the ids travel), `null` when the response named none, and no
+ * field at all when no request of the point was answered here (a marker-only line). An explicit
+ * `servedModel` (a string or null from jevLastModel, captured with the answer the row applies)
+ * replaces the point's last answer: a caller that keeps the row for later, until further requests
+ * for the point have been answered, names the model of its own answer this way. `extra` holds
+ * further top-level fields of the line. `fallbackLogDir` is the
+ * directory used when the hook has no Jev log directory (a line written
+ * without a Jev request, such as a `use` marker's).
  */
-export function recordJevApplied(point, applied, requestId = lastRequestIds.get(point)) {
+export function recordJevApplied(point, applied, requestId = lastRequestIds.get(point), extra = {}, fallbackLogDir = undefined, servedModel = undefined) {
   if (!isJevAppliedLogEnabled(process.env)) return;
+  const byRequest = typeof requestId === "string" ? modelsByRequestId.get(requestId) : undefined;
+  const served =
+    servedModel !== undefined
+      ? servedModel
+      : byRequest !== undefined
+        ? byRequest
+        : lastModelByPoint.get(point);
   appendJevLogLine("applied.jsonl", {
     ts: new Date().toISOString(),
     point,
     ...(isJevLogContextEnabled(process.env) ? { ...hookLogContext, ...(requestId ? { request_id: requestId } : {}) } : {}),
+    ...(served !== undefined ? { jev_model: served } : {}),
+    ...extra,
     applied,
-  });
+  }, fallbackLogDir);
 }
 
 /**
  * Append one line to a Jev log file in the hook's log directory
- * (OMC_JEV_LOG_DIR when setJevHookContext did not resolve one), rotated like
+ * (OMC_JEV_LOG_DIR when setJevHookContext did not resolve one, else the
+ * optional fallback directory), rotated like
  * the resolver's lines (OMC_JEV_LOG_MAX_MB). Every file a hook script writes
  * next to shadow.jsonl goes through this. Never throws.
  */
-export function appendJevLogLine(fileName, entry) {
-  const logDir = hookLogDir || process.env.OMC_JEV_LOG_DIR;
+export function appendJevLogLine(fileName, entry, fallbackLogDir = undefined) {
+  const logDir = hookLogDir || process.env.OMC_JEV_LOG_DIR || fallbackLogDir;
   if (!logDir) return;
   try {
     mkdirSync(logDir, { recursive: true });
     const path = join(logDir, fileName);
     rotateJevLog(path, resolveJevLogMaxBytes(process.env));
-    appendFileSync(path, JSON.stringify(entry) + "\n", "utf8");
+    appendRegularFile(path, JSON.stringify(entry) + "\n");
   } catch {
     // Best-effort logging: a logging failure must never affect the hook.
   }
@@ -750,6 +842,7 @@ function recordResolverFailure(point, result, durationMs, logContext) {
     ...logContext,
     mode: "degraded",
     reason: code === "ETIMEDOUT" ? "resolver-timeout" : result?.error ? "resolver-spawn" : "resolver-exit",
+    ...(isJevRowTelemetryEnabled(process.env) ? JEV_ROW_NO_ANSWER : {}),
     ...(typeof result?.status === "number" ? { status: result.status } : {}),
     ...(result?.signal ? { signal: result.signal } : {}),
     durationMs,

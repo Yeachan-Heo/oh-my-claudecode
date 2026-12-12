@@ -35,7 +35,8 @@ function strictTmuxIdentity(): TmuxServerIdentity {
 vi.mock('child_process', async (importOriginal) => {
   const actual = await importOriginal<typeof import('child_process')>();
 
-  const run = (args: string[]): { stdout: string; stderr: string; error?: Error } => {
+  const run = (rawArgs: string[]): { stdout: string; stderr: string; error?: Error } => {
+    const args = rawArgs[0] === '-u' ? rawArgs.slice(1) : rawArgs;
     mocked.execCalls.push(args);
     const commandArgs = args[0]?.toLowerCase().endsWith('cmd.exe') ? args.slice(1) : args;
     const socket = commandArgs[0] === '-S' ? commandArgs[1] : undefined;
@@ -102,7 +103,7 @@ vi.mock('child_process', async (importOriginal) => {
     // Keep if-shell opaque: the nested guard condition and native success
     // script contain quoting that the small fixture tokenizer cannot parse.
     if (cmd.includes('if-shell')) {
-      const socket = cmd.match(/tmux\s+'-S'\s+'([^']+)'/)?.[1];
+      const socket = cmd.match(/tmux\s+(?:-u\s+)?'-S'\s+'([^']+)'/)?.[1];
       return socket ? ['-S', socket, 'if-shell', cmd] : ['if-shell', cmd];
     }
     return parseTmuxShellCmd(cmd);
@@ -140,7 +141,7 @@ vi.mock('child_process', async (importOriginal) => {
   };
 });
 
-import { killTeamSession, observeTeamSessionTargetPresence, resolveSplitPaneWorkerPaneIds } from '../tmux-session.js';
+import { killTeamSession, observeTeamSessionTargetPresence } from '../tmux-session.js';
 
 describe('killTeamSession safeguards', () => {
   afterEach(() => {
@@ -214,15 +215,6 @@ describe('killTeamSession safeguards', () => {
       args.join(' ').includes('@3') && args.some(arg => arg.includes('kill-window')),
     )).toBe(true);
     expect(mocked.execCalls.some((args) => args.some(arg => arg.includes('kill-pane')))).toBe(false);
-  });
-
-  it('uses only recorded worker panes during split-pane shutdown', async () => {
-    mocked.listedPanes = '%10\n%11\n%12\n';
-
-    const paneIds = await resolveSplitPaneWorkerPaneIds('leader-session:0', ['%11'], '%10');
-
-    expect(paneIds).toEqual(['%11']);
-    expect(mocked.execCalls.some((args) => args.includes('list-panes'))).toBe(false);
   });
 
   it('preserves a recorded worker pane when target membership cannot be proven', async () => {

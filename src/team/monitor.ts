@@ -13,7 +13,6 @@ import { existsSync } from 'fs';
 import { readFile, mkdir, rm, writeFile, rename } from 'fs/promises';
 import { randomUUID } from 'node:crypto';
 import { dirname } from 'path';
-import { performance } from 'perf_hooks';
 import { CANONICAL_TEAM_ROLES, KNOWN_AGENT_NAMES } from '../shared/types.js';
 import type { RoleAssignment } from '../shared/types.js';
 
@@ -24,23 +23,15 @@ import { withProcessIdentityFileLock } from './process-identity-lock.js';
 import type {
   TeamConfig,
   TeamInstanceBinding,
-  TeamInstanceDisposalAuthorization,
-  TeamInstanceId,
   TeamInstancePendingConfig,
   TeamManifestV2,
-  TeamMonitorSnapshotState,
-  TeamPhaseState,
   TmuxServerIdentity,
   WorkerStatus,
   WorkerHeartbeat,
-  WorkerInfo,
-  TeamSummary,
-  TeamSummaryPerformance,
 } from './types.js';
-import type { TeamPhase } from './phase-controller.js';
 import { normalizeTeamManifest, resolveMaxWorkers } from './governance.js';
 import { canonicalizeTeamConfigWorkers } from './worker-canonicalization.js';
-import { assertTeamInstanceUnderLock, createTeamInstanceBinding, disposeTeamInstanceUnderLock } from './team-instance.js';
+import { assertTeamInstanceUnderLock } from './team-instance.js';
 import { isValidLeaderSessionId, isValidTeamInstanceId, isValidTmuxServerIdentity } from './types.js';
 
 // ---------------------------------------------------------------------------
@@ -359,7 +350,7 @@ function hasMatchingActiveFenceRevisions(value: Record<string, unknown>): boolea
     .every(fence => fence === undefined || (isRecord(fence) && fence.state_revision === revision));
 }
 
-export function alignActiveFenceRevisions(config: TeamConfig, revision: number): TeamConfig {
+function alignActiveFenceRevisions(config: TeamConfig, revision: number): TeamConfig {
   return {
     ...config,
     ...(config.active_recovery ? { active_recovery: { ...config.active_recovery, state_revision: revision } } : {}),
@@ -401,7 +392,7 @@ function isPendingTeamInstanceConfig(
  * cannot be upgraded by a CAS writer because that would turn unknown
  * ownership into delete authority.
  */
-export function assertTeamInstanceConfigImmutable(
+function assertTeamInstanceConfigImmutable(
   current: Pick<TeamConfig, 'instance_id' | 'tmux_server_identity'>,
   proposed: Pick<TeamConfig, 'instance_id' | 'tmux_server_identity'>,
 ): void {
@@ -805,56 +796,12 @@ export async function readWorkerStatus(
   return data ?? { state: 'unknown', updated_at: '' };
 }
 
-export async function writeWorkerStatus(
-  teamName: string,
-  workerName: string,
-  status: WorkerStatus,
-  cwd: string,
-): Promise<void> {
-  const launchAttemptId = process.env.OMC_WORKER_LAUNCH_ATTEMPT_ID;
-  const persisted = launchAttemptId && !status.launch_attempt_id
-    ? { ...status, launch_attempt_id: launchAttemptId }
-    : status;
-  await writeAtomic(absPath(cwd, TeamPaths.workerStatus(teamName, workerName)), JSON.stringify(persisted, null, 2));
-}
-
 export async function readWorkerHeartbeat(
   teamName: string,
   workerName: string,
   cwd: string,
 ): Promise<WorkerHeartbeat | null> {
   return readJsonSafe<WorkerHeartbeat>(absPath(cwd, TeamPaths.heartbeat(teamName, workerName)));
-}
-
-// ---------------------------------------------------------------------------
-// Phase state persistence
-// ---------------------------------------------------------------------------
-
-export async function readTeamPhaseState(teamName: string, cwd: string): Promise<TeamPhaseState | null> {
-  const p = absPath(cwd, TeamPaths.phaseState(teamName));
-  if (!existsSync(p)) return null;
-  try {
-    const raw = await readFile(p, 'utf-8');
-    const parsed = JSON.parse(raw) as Partial<TeamPhaseState>;
-    if (!parsed || typeof parsed !== 'object') return null;
-    return {
-      current_phase: (parsed.current_phase as TeamPhase) ?? 'executing',
-      max_fix_attempts: typeof parsed.max_fix_attempts === 'number' ? parsed.max_fix_attempts : 3,
-      current_fix_attempt: typeof parsed.current_fix_attempt === 'number' ? parsed.current_fix_attempt : 0,
-      transitions: Array.isArray(parsed.transitions) ? parsed.transitions : [],
-      updated_at: typeof parsed.updated_at === 'string' ? parsed.updated_at : new Date().toISOString(),
-    };
-  } catch {
-    return null;
-  }
-}
-
-export async function writeTeamPhaseState(
-  teamName: string,
-  phaseState: TeamPhaseState,
-  cwd: string,
-): Promise<void> {
-  await writeAtomic(absPath(cwd, TeamPaths.phaseState(teamName)), JSON.stringify(phaseState, null, 2));
 }
 
 // ---------------------------------------------------------------------------
@@ -898,19 +845,6 @@ export async function readShutdownAck(
 }
 
 // ---------------------------------------------------------------------------
-// Worker identity I/O
-// ---------------------------------------------------------------------------
-
-export async function writeWorkerIdentity(
-  teamName: string,
-  workerName: string,
-  workerInfo: WorkerInfo,
-  cwd: string,
-): Promise<void> {
-  await writeAtomic(absPath(cwd, TeamPaths.workerIdentity(teamName, workerName)), JSON.stringify(workerInfo, null, 2));
-}
-
-// ---------------------------------------------------------------------------
 // Worker inbox I/O
 // ---------------------------------------------------------------------------
 
@@ -921,92 +855,6 @@ export async function writeWorkerInbox(
   cwd: string,
 ): Promise<void> {
   await writeAtomic(absPath(cwd, TeamPaths.inbox(teamName, workerName)), content);
-}
-
-// ---------------------------------------------------------------------------
-// Team summary (lightweight status for HUD/monitoring)
-// ---------------------------------------------------------------------------
-
-export async function getTeamSummary(
-  teamName: string,
-  cwd: string,
-): Promise<TeamSummary | null> {
-  const summaryStartMs = performance.now();
-  const config = await readTeamConfig(teamName, cwd);
-  if (!config) return null;
-
-  const tasksStartMs = performance.now();
-  const { teamListTasks } = await import('./team-ops.js');
-  const tasks = await teamListTasks(teamName, cwd);
-  const tasksLoadedMs = performance.now() - tasksStartMs;
-
-  const counts = { total: tasks.length, pending: 0, blocked: 0, in_progress: 0, completed: 0, failed: 0 };
-  for (const t of tasks) {
-    if (t.status === 'pending') counts.pending++;
-    else if (t.status === 'blocked') counts.blocked++;
-    else if (t.status === 'in_progress') counts.in_progress++;
-    else if (t.status === 'completed') counts.completed++;
-    else if (t.status === 'failed') counts.failed++;
-  }
-
-  const workerSummaries: TeamSummary['workers'] = [];
-  const nonReportingWorkers: string[] = [];
-
-  const workerPollStartMs = performance.now();
-  const workerSignals = await Promise.all(
-    config.workers.map(async (worker) => {
-      const [hb, status] = await Promise.all([
-        readWorkerHeartbeat(teamName, worker.name, cwd),
-        readWorkerStatus(teamName, worker.name, cwd),
-      ]);
-      return { worker, hb, status };
-    }),
-  );
-  const workersPolledMs = performance.now() - workerPollStartMs;
-
-  for (const { worker, hb, status } of workerSignals) {
-    const alive = hb?.alive ?? false;
-    const lastTurnAt = hb?.last_turn_at ?? null;
-    const turnsWithoutProgress = 0; // Simplified; full delta tracking done in monitorTeam
-
-    if (alive && status.state === 'working' && (hb?.turn_count ?? 0) > 5) {
-      nonReportingWorkers.push(worker.name);
-    }
-
-    workerSummaries.push({
-      name: worker.name,
-      alive,
-      lastTurnAt,
-      turnsWithoutProgress,
-      working_dir: worker.working_dir,
-      worktree_repo_root: worker.worktree_repo_root,
-      worktree_path: worker.worktree_path,
-      worktree_branch: worker.worktree_branch,
-      worktree_detached: worker.worktree_detached,
-      worktree_created: worker.worktree_created,
-      team_state_root: worker.team_state_root,
-    });
-  }
-
-  const perf: TeamSummaryPerformance = {
-    total_ms: Number((performance.now() - summaryStartMs).toFixed(2)),
-    tasks_loaded_ms: Number(tasksLoadedMs.toFixed(2)),
-    workers_polled_ms: Number(workersPolledMs.toFixed(2)),
-    task_count: tasks.length,
-    worker_count: config.workers.length,
-  };
-
-  return {
-    teamName: config.name,
-    workerCount: config.worker_count,
-    team_state_root: config.team_state_root,
-    workspace_mode: config.workspace_mode,
-    worktree_mode: config.worktree_mode,
-    tasks: counts,
-    workers: workerSummaries,
-    nonReportingWorkers,
-    performance: perf,
-  };
 }
 
 // ---------------------------------------------------------------------------
@@ -1166,99 +1014,4 @@ export async function withScalingLock<T>(
   timeoutMs: number = 10_000,
 ): Promise<T> {
   return withProcessIdentityFileLock(absPath(cwd, TeamPaths.scalingLock(teamName)), fn, timeoutMs);
-}
-
-// ---------------------------------------------------------------------------
-// Snapshot diffing — derive events from two consecutive snapshots
-// ---------------------------------------------------------------------------
-
-export interface DerivedEvent {
-  type: 'task_completed' | 'task_failed' | 'worker_idle' | 'worker_stopped';
-  worker: string;
-  task_id?: string;
-  reason: string;
-}
-
-/**
- * Compare two consecutive monitor snapshots and derive events.
- * O(N) where N = max(task count, worker count).
- */
-export function diffSnapshots(
-  prev: TeamMonitorSnapshotState,
-  current: TeamMonitorSnapshotState,
-): DerivedEvent[] {
-  const events: DerivedEvent[] = [];
-
-  // Task status transitions
-  for (const [taskId, currentStatus] of Object.entries(current.taskStatusById)) {
-    const prevStatus = prev.taskStatusById[taskId];
-    if (!prevStatus || prevStatus === currentStatus) continue;
-
-    if (currentStatus === 'completed' && !prev.completedEventTaskIds[taskId]) {
-      events.push({
-        type: 'task_completed',
-        worker: 'leader-fixed',
-        task_id: taskId,
-        reason: `status_transition:${prevStatus}->${currentStatus}`,
-      });
-    } else if (currentStatus === 'failed') {
-      events.push({
-        type: 'task_failed',
-        worker: 'leader-fixed',
-        task_id: taskId,
-        reason: `status_transition:${prevStatus}->${currentStatus}`,
-      });
-    }
-  }
-
-  // Worker state transitions
-  for (const [workerName, currentAlive] of Object.entries(current.workerAliveByName)) {
-    const prevAlive = prev.workerAliveByName[workerName];
-    const currentLiveness = current.workerLivenessByName?.[workerName] ?? (currentAlive ? 'alive' : 'dead');
-    if (prevAlive === true && currentLiveness === 'dead') {
-      events.push({
-        type: 'worker_stopped',
-        worker: workerName,
-        reason: 'pane_exited',
-      });
-    }
-  }
-
-  for (const [workerName, currentState] of Object.entries(current.workerStateByName)) {
-    const prevState = prev.workerStateByName[workerName];
-    if (prevState === 'working' && currentState === 'idle') {
-      events.push({
-        type: 'worker_idle',
-        worker: workerName,
-        reason: `state_transition:${prevState}->${currentState}`,
-      });
-    }
-  }
-
-  return events;
-}
-
-// ---------------------------------------------------------------------------
-// State cleanup
-// ---------------------------------------------------------------------------
-
-/**
- * Cleanup entry point retained for monitor callers.  It deliberately requires
- * the immutable instance id and caller-owned final-state proof; callers must
- * already hold `teamInstanceLifecycleLockPath(cwd, teamName)`.  The under-lock
- * call avoids recursively acquiring the same external name lock.
- */
-export async function cleanupTeamState(
-  teamName: string,
-  cwd: string,
-  instanceId: TeamInstanceId,
-  authorization: TeamInstanceDisposalAuthorization,
-): Promise<boolean> {
-  try {
-    const binding = createTeamInstanceBinding({ teamName, cwd, instanceId });
-    await disposeTeamInstanceUnderLock(binding, authorization);
-    return true;
-  } catch {
-    return false;
-  }
 }

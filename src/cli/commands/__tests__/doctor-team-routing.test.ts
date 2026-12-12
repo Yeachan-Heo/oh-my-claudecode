@@ -3,7 +3,7 @@ import type { TeamRoleProvider } from '../../../shared/types.js';
 
 const mocks = vi.hoisted(() => ({
   loadConfig: vi.fn(),
-  probeCli: vi.fn(),
+  probeTeamCli: vi.fn(),
 }));
 
 vi.mock('../../../config/loader.js', () => ({
@@ -11,7 +11,7 @@ vi.mock('../../../config/loader.js', () => ({
 }));
 
 vi.mock('../../../team/cli-detection.js', () => ({
-  probeCli: mocks.probeCli,
+  probeTeamCli: mocks.probeTeamCli,
 }));
 
 import { doctorTeamRoutingCommand } from '../doctor-team-routing.js';
@@ -43,9 +43,9 @@ describe('doctorTeamRoutingCommand', () => {
 
   beforeEach(() => {
     mocks.loadConfig.mockReset();
-    mocks.probeCli.mockReset();
+    mocks.probeTeamCli.mockReset();
     mocks.loadConfig.mockReturnValue(configWithProviders([]));
-    mocks.probeCli.mockReturnValue({ found: false, error: 'CLI resolver failed' });
+    mocks.probeTeamCli.mockReturnValue({ found: false, error: 'CLI resolver failed' });
     logSpy = vi.spyOn(console, 'log').mockImplementation(() => undefined);
     errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
   });
@@ -62,7 +62,7 @@ describe('doctorTeamRoutingCommand', () => {
       codex: { found: true, path: '/opt/codex', version: 'codex 2.0.0' },
       gemini: { found: false, error: 'CLI resolver failed' },
     };
-    mocks.probeCli.mockImplementation((binary: string) => probeResults[binary]);
+    mocks.probeTeamCli.mockImplementation((binary: string) => probeResults[binary]);
 
     const exitCode = await doctorTeamRoutingCommand({ json: true });
     const json = JSON.parse(String(logSpy.mock.calls[0]?.[0])) as {
@@ -91,7 +91,7 @@ describe('doctorTeamRoutingCommand', () => {
 
   it('keeps the all-available human output concise', async () => {
     mocks.loadConfig.mockReturnValue(configWithProviders(['codex']));
-    mocks.probeCli.mockImplementation((binary: string) => ({
+    mocks.probeTeamCli.mockImplementation((binary: string) => ({
       found: true,
       path: `/opt/${binary}`,
       version: `${binary} 1.0.0`,
@@ -108,54 +108,36 @@ describe('doctorTeamRoutingCommand', () => {
     expect(text).not.toContain('fallback');
   });
 
-  it('says an external route can fall back when Claude is found', async () => {
-    mocks.loadConfig.mockReturnValue(configWithProviders(['codex']));
-    mocks.probeCli.mockImplementation((binary: string) => binary === 'claude'
+  it.each([true, false])('reports missing Grok when Claude availability is %s', async (claudeFound) => {
+    mocks.loadConfig.mockReturnValue(configWithProviders(['grok']));
+    mocks.probeTeamCli.mockImplementation((provider: TeamRoleProvider) => provider === 'claude' && claudeFound
       ? { found: true, path: '/opt/claude' }
-      : { found: false, error: 'CLI resolver failed' });
+      : { found: false, error: `CLI binary '${provider}' not found in PATH` });
 
-    const exitCode = await doctorTeamRoutingCommand({});
+    expect(await doctorTeamRoutingCommand({})).toBe(0);
+
     const text = output(logSpy);
-
-    expect(exitCode).toBe(0);
-    expect(text).toContain('codex: not found on PATH');
-    expect(text).toContain('can fall back to Claude');
-    expect(text).not.toContain('no available Claude fallback');
-    expect(text).not.toContain('orchestrator/fallback unavailable');
+    expect(text).toContain("grok: unavailable for /team workers — CLI binary 'grok' not found in PATH");
+    expect(text).toContain('Team startup fails if a worker selects an unavailable provider');
+    expect(text).toContain('team.roleRouting');
+    expect(text).not.toMatch(/fall\s?back/i);
   });
 
-  it('reports no available Claude fallback when an external route and Claude are missing', async () => {
-    mocks.loadConfig.mockReturnValue(configWithProviders(['codex']));
-    mocks.probeCli.mockReturnValue({ found: false, error: 'CLI resolver failed' });
+  it('keeps executable names for external routes blocked by policy', async () => {
+    mocks.loadConfig.mockReturnValue(configWithProviders(['cursor', 'antigravity']));
+    mocks.probeTeamCli.mockReturnValue({ found: false, error: 'blocked by policy' });
 
-    const exitCode = await doctorTeamRoutingCommand({});
-    const text = output(logSpy);
-
-    expect(exitCode).toBe(0);
-    expect(text).toContain('codex: not found on PATH');
-    expect(text).toContain('no available Claude fallback');
-    expect(text).toContain('orchestrator/fallback unavailable');
-    expect(text).not.toContain('can fall back to Claude');
-  });
-
-  it('reports orchestrator and fallback unavailability without promising Claude fallback', async () => {
-    mocks.loadConfig.mockReturnValue(configWithProviders(['codex']));
-    mocks.probeCli.mockImplementation((binary: string) => binary === 'claude'
-      ? { found: false, error: 'CLI resolver failed' }
-      : { found: true, path: '/opt/codex', version: 'codex 2.0.0' });
-
-    const exitCode = await doctorTeamRoutingCommand({});
-    const text = output(logSpy);
-
-    expect(exitCode).toBe(0);
-    expect(text).toContain('claude: not found on PATH');
-    expect(text).toContain('orchestrator/fallback unavailable');
-    expect(text).not.toContain('Claude falls back to Claude');
+    expect(await doctorTeamRoutingCommand({ json: true })).toBe(0);
+    const { probes } = JSON.parse(String(logSpy.mock.calls[0]?.[0]));
+    expect(probes.slice(1)).toEqual([
+      { provider: 'cursor', binary: 'cursor-agent', found: false, error: 'blocked by policy' },
+      { provider: 'antigravity', binary: 'agy', found: false, error: 'blocked by policy' },
+    ]);
   });
 
   it('keeps resolved providers found when version enrichment fails or returns blank output', async () => {
     mocks.loadConfig.mockReturnValue(configWithProviders(['codex']));
-    mocks.probeCli.mockImplementation((binary: string) => binary === 'claude'
+    mocks.probeTeamCli.mockImplementation((binary: string) => binary === 'claude'
       ? { found: true, path: '/opt/claude', error: 'version probe returned no output' }
       : { found: true, path: '/opt/codex', error: 'version probe failed' });
 
@@ -200,6 +182,6 @@ describe('doctorTeamRoutingCommand', () => {
 
     expect(exitCode).toBe(1);
     expect(errorSpy).toHaveBeenCalledWith('[OMC] Failed to load config: invalid config');
-    expect(mocks.probeCli).not.toHaveBeenCalled();
+    expect(mocks.probeTeamCli).not.toHaveBeenCalled();
   });
 });

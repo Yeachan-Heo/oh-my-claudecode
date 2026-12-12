@@ -161,6 +161,12 @@ export const TeamPaths = {
   dispatchRequests: (teamName: string) =>
     `.omc/state/team/${teamName}/dispatch/requests.json`,
 
+  // Not `.lock`: that name holds pre-identity-lock mkdir directories, which the file lock cannot read or reclaim.
+  dispatchLock: (teamName: string) =>
+    `.omc/state/team/${teamName}/dispatch/requests.lock`,
+  dispatchLegacyLockDir: (teamName: string) =>
+    `.omc/state/team/${teamName}/dispatch/.lock`,
+  /** @deprecated Use `dispatchLegacyLockDir` instead. Kept for public API compatibility. */
   dispatchLockDir: (teamName: string) =>
     `.omc/state/team/${teamName}/dispatch/.lock`,
   mailboxNotificationLock: (teamName: string, requestId: string) =>
@@ -278,6 +284,12 @@ export const TeamPaths = {
     `.omc/state/team-recovery/index-locks/${workspaceHash}/${teamName}/${recoveryId}.lock`,
   scalingRollbackFailure: (teamName: string, recordedAt: number) =>
     `.omc/state/team/${teamName}/scaling-rollback/${recordedAt}.json`,
+  recoveryPaneRollbackFailures: (teamName: string, recoveryId: string) =>
+    `.omc/state/team/${teamName}/recovery/rollback-failures/${recoveryId}`,
+  recoveryPaneSplits: (teamName: string, recoveryId: string) =>
+    `.omc/state/team/${teamName}/recovery/pane-splits/${recoveryId}`,
+  recoveryPaneSplit: (teamName: string, recoveryId: string, paneAttemptId: string) =>
+    `.omc/state/team/${teamName}/recovery/pane-splits/${recoveryId}/${paneAttemptId}.json`,
   recoveryPaneRollbackFailure: (teamName: string, recoveryId: string, paneAttemptId: string, recordedAt: number) =>
     `.omc/state/team/${teamName}/recovery/rollback-failures/${recoveryId}/${paneAttemptId}-${recordedAt}.json`,
   recoveryAuditIndex: () => '.omc/state/team-recovery/audit.jsonl',
@@ -402,42 +414,4 @@ export function assertTeamStatePathSafeSync(cwd: string, path: string): void {
       throw new Error('team_instance_path_unreadable', { cause: error });
     }
   }
-}
-
-/**
- * Canonical task storage path builder.
- *
- * All task files live at:
- *   {cwd}/.omc/state/team/{teamName}/tasks/task-{taskId}.json
- *
- * When taskId is omitted, returns the tasks directory:
- *   {cwd}/.omc/state/team/{teamName}/tasks/
- *
- * Use this as the single source of truth for task file locations.
- * New writes always use this canonical path.
- */
-export function getTaskStoragePath(cwd: string, teamName: string, taskId?: string): string {
-  const tasksRoot = join(getOmcRoot(cwd), 'state', 'team', teamName, 'tasks');
-  if (taskId !== undefined) {
-    return join(tasksRoot, normalizeTaskFileStem(taskId) + '.json');
-  }
-  return tasksRoot;
-}
-
-/**
- * Legacy task storage path builder (deprecated).
- *
- * Old location: ~/.claude/tasks/{teamName}/{taskId}.json
- *
- * Used only by the compatibility shim in task-file-ops.ts to check
- * for data written by older versions during reads. New code must not
- * write to this path.
- *
- * @deprecated Use getTaskStoragePath instead.
- */
-export function getLegacyTaskStoragePath(claudeConfigDir: string, teamName: string, taskId?: string): string {
-  if (taskId !== undefined) {
-    return join(claudeConfigDir, 'tasks', teamName, `${taskId}.json`);
-  }
-  return join(claudeConfigDir, 'tasks', teamName);
 }

@@ -1,0 +1,23 @@
+  › earlier command
+  
+  Working directory · resume
+  Session = latest cwd recorded in the resumed session
+  Current = your current working directory
+  › 1. Use session directory (/private/tmp/other-folder)
+  2. Use current directory (/private/tmp/team-folder)
+  3. Always use session directory
+  4. Always use current directory
+  enter continue · esc use session · ⌃c quit
+
+                                                                     
+                                                                     
+                                                                     
+                                                                     
+                                                                     
+                                                                     
+                                                                     
+                                                                     
+                                                                     
+                                                                     
+                                                                     
+                                                                     

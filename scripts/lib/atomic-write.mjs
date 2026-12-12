@@ -3,11 +3,29 @@
  * Self-contained module with no external dependencies.
  */
 
-import { openSync, writeSync, fsyncSync, closeSync, renameSync, unlinkSync, mkdirSync, existsSync, readFileSync, readdirSync, linkSync, statSync, fstatSync } from 'fs';
+import { openSync, writeSync, fsyncSync, closeSync, renameSync, unlinkSync, mkdirSync, existsSync, readFileSync, readdirSync, linkSync, statSync, fstatSync, constants } from 'fs';
 import { dirname, basename, join } from 'path';
 import { createHash, randomUUID } from 'crypto';
 import { processStartIdentity, acquireStateFileLockSync, acquireStateFileLockAtPathSync, releaseStateFileLockSync, withStateFileLockSync, withStateFileLockAtPathSync, isStateFileLockingSupported, isExclusiveStateLockingAvailable, getStateFileLockDiagnostic, getStateFileLockFailureMessage, getStateFileLockFailureKind, acquireRecoveryClaim, readRecoveryClaim, releaseRecoveryClaim, sameRecoveryClaim, isEmergencyOwnerLive } from './state-lock.mjs';
 export { acquireStateFileLockSync, acquireStateFileLockAtPathSync, releaseStateFileLockSync, withStateFileLockSync, withStateFileLockAtPathSync, isStateFileLockingSupported, isExclusiveStateLockingAvailable, getStateFileLockDiagnostic, getStateFileLockFailureMessage, getStateFileLockFailureKind };
+// The text of a regular file, opened without waiting for a writer: a FIFO, a device or a directory is refused (ENOTREG) and
+// never read. A mirror of the fstat check of readRegularFile in scripts/lib/regular-file.mjs; the mapping of a refused open to
+// ENOTREG is not mirrored, since every caller here treats any error alike. The template copies ship without that module, so
+// this function is kept byte for byte in both copies of the file (tests/lint/hook-lib-parity.test.ts checks that).
+function readRegularText(path) {
+  const fd = openSync(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0) | (constants.O_NOCTTY ?? 0));
+  try {
+    if (!fstatSync(fd).isFile()) {
+      const error = new Error(`${path} is not a regular file`);
+      error.code = 'ENOTREG';
+      throw error;
+    }
+    return readFileSync(fd, 'utf8');
+  } finally {
+    closeSync(fd);
+  }
+}
+
 function journalIsOwned(path, transactionId, owner) { const current = readEmergencyJournal(path); return current !== null && current.transactionId === transactionId && isSameEmergencyOwner(current.owner, owner); }
 function isSameEmergencyOwner(left, right) { return left && right && left.pid === right.pid && left.processStart === right.processStart && left.nonce === right.nonce; }
 function emergencyJournalPath(path) { return `${path}.emergency-journal.json`; }
@@ -131,7 +149,7 @@ export function atomicWriteFileSync(filePath, content) {
 
 function readEmergencyJournal(path) {
   try {
-    const journal = JSON.parse(readFileSync(path, 'utf8'));
+    const journal = JSON.parse(readRegularText(path));
     if (journal.version !== 1 || typeof journal.transactionId !== 'string' || !/^[0-9a-f-]{36}$/i.test(journal.transactionId) || !journal.owner || !Number.isInteger(journal.owner.pid) || journal.owner.pid <= 0 || typeof journal.owner.processStart !== 'string' || typeof journal.owner.nonce !== 'string' || !/^[0-9a-f-]{36}$/i.test(journal.owner.nonce) || (journal.originalDigest !== undefined && (typeof journal.originalDigest !== 'string' || !/^[0-9a-f]{64}$/i.test(journal.originalDigest))) || (journal.intendedDigest !== undefined && (typeof journal.intendedDigest !== 'string' || !/^[0-9a-f]{64}$/i.test(journal.intendedDigest))) || (journal.intent !== undefined && journal.intent !== 'clear' && journal.intent !== 'publish') || typeof journal.quarantinePath !== 'string' || (journal.phase !== 'preparing' && journal.phase !== 'prepared' && journal.phase !== 'quarantined' && journal.phase !== 'published')) return null;
     const complete = typeof journal.originalDigest === 'string' && (journal.intent === 'clear' || (journal.intent === 'publish' && typeof journal.intendedDigest === 'string'));
     return journal.phase === 'preparing' || complete ? journal : null;
@@ -188,7 +206,7 @@ function reconcileEmergencyPublicationTemps(filePath, authorizeState) {
     const generation = fileIdentity(path);
     try {
       if (!generation) return false;
-      const raw = readFileSync(path, 'utf8');
+      const raw = readRegularText(path);
       if (authorizeState) {
         if (match[1] === 'journal.json') {
           const journal = readEmergencyJournal(path);
@@ -201,7 +219,7 @@ function reconcileEmergencyPublicationTemps(filePath, authorizeState) {
           if (!claim || claim.pid !== Number(match[2]) || claim.processStart !== decodeProcessStartFromFilename(match[3]) || claim.nonce !== match[4]) return false;
         }
       }
-      if (!sameFile(path, generation) || stateDigest(readFileSync(path, 'utf8')) !== stateDigest(raw)) return false;
+      if (!sameFile(path, generation) || stateDigest(readRegularText(path)) !== stateDigest(raw)) return false;
       unlinkSync(path);
     } catch { return false; }
   }
@@ -217,7 +235,7 @@ function recoveryGenerationsAuthorized(filePath, journal, authorizeState) {
     let raw;
     let state;
     try {
-      raw = readFileSync(path, 'utf8');
+      raw = readRegularText(path);
       const parsed = JSON.parse(raw);
       if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return false;
       state = parsed;
@@ -253,7 +271,7 @@ function sharedRecoveryArtifactsAuthorized(filePath, authorizeState, recoveryCla
   if (!existsSync(journalPath)) {
     if (!existsSync(filePath)) return true;
     try {
-      const state = JSON.parse(readFileSync(filePath, 'utf8'));
+      const state = JSON.parse(readRegularText(filePath));
       return state !== null && typeof state === 'object' && !Array.isArray(state) && authorizeState(state);
     } catch { return false; }
   }
@@ -276,9 +294,9 @@ function captureAndUnlinkPrimary(filePath, quarantinePath, expectedDigest) {
   try {
     linkSync(filePath, quarantinePath);
     const captured = fileIdentity(quarantinePath);
-    if (!captured || stateDigest(readFileSync(quarantinePath, 'utf8')) !== expectedDigest || !sameFile(filePath, captured)) return false;
+    if (!captured || stateDigest(readRegularText(quarantinePath)) !== expectedDigest || !sameFile(filePath, captured)) return false;
     replacePrimaryDuringRecoveryForTest(filePath);
-    if (!sameFile(filePath, captured) || stateDigest(readFileSync(filePath, 'utf8')) !== expectedDigest) return false;
+    if (!sameFile(filePath, captured) || stateDigest(readRegularText(filePath)) !== expectedDigest) return false;
     unlinkSync(filePath);
     return true;
   } catch { return false; }
@@ -350,7 +368,7 @@ function recoverDeadEmergencyStateFile(filePath, authorizeState) {
   const owned = () => journalIsOwned(journalPath, journal.transactionId, journal.owner);
   if (!owned()) return false;
   const payloadPath = `${journal.quarantinePath}.payload`;
-  const digest = (path) => { try { return stateDigest(readFileSync(path, 'utf8')); } catch { return null; } };
+  const digest = (path) => { try { return stateDigest(readRegularText(path)); } catch { return null; } };
   if (journal.phase === 'preparing') {
     const complete = typeof journal.originalDigest === 'string' && (journal.intent === 'clear' || (journal.intent === 'publish' && typeof journal.intendedDigest === 'string'));
     if (!complete) {
@@ -390,7 +408,7 @@ function recoverDeadEmergencyStateFile(filePath, authorizeState) {
   if (digest(journal.quarantinePath) !== originalDigest || !owned()) return false;
   try {
     if (intent === 'clear') return removeOwnedEmergencyArtifacts(journalPath, journal, true);
-    const payload = readFileSync(payloadPath, 'utf8');
+    const payload = readRegularText(payloadPath);
     if (stateDigest(payload) !== intendedDigest || !owned()) return false;
     linkSync(payloadPath, filePath);
     journal.phase = 'published';

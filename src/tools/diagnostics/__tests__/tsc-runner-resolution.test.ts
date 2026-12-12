@@ -64,7 +64,7 @@ describe('tsc executable resolution', () => {
     const [file, args, options] = execFileSyncMock.mock.calls[0];
     expect(file).toBe(process.execPath);
     expect(args).toEqual([join(directory, 'node_modules', 'typescript', 'bin', 'tsc'), '--noEmit', '--pretty', 'false']);
-    expect(options).toMatchObject({ cwd: directory });
+    expect(options).toMatchObject({ cwd: directory, windowsHide: true });
     expect(options).not.toHaveProperty('shell');
   });
 
