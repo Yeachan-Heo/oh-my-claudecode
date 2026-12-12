@@ -48,7 +48,11 @@ while ($null -ne ($line = $reader.ReadLine())) {
     $info.CreateNoWindow = $true
     $info.RedirectStandardInput = $info.RedirectStandardOutput = $true
     $info.StandardOutputEncoding = $utf8
-    if ($request.index) { $info.EnvironmentVariables['GIT_INDEX_FILE'] = $request.index }
+    if ($request.gitDir) {
+        $info.EnvironmentVariables['GIT_DIR'] = $request.gitDir
+        $info.EnvironmentVariables['GIT_WORK_TREE'] = $request.cwd
+        $info.EnvironmentVariables['GIT_INDEX_FILE'] = [IO.Path]::Combine($request.gitDir, 'index')
+    }
     $child = [Diagnostics.Process]::Start($info)
     $child.StandardInput.Write([string]$request.input)
     $child.StandardInput.Close()
@@ -74,12 +78,12 @@ export function startWindowsDrainGit() {
   host.stderr.resume();
 
   return {
-    async run(cwd: string, args: string[], input?: string, index?: string) {
+    async run(cwd: string, args: string[], input?: string, gitDir?: string) {
       // Drain only passes fixed options, validated refs, SHAs and merge messages.
       // Paths and stdin travel separately from the Windows command line.
       if (args.some(arg => /["\\\0]/.test(arg))) throw new Error('Unexpected Git argument');
       const command = args.map(arg => '"' + arg + '"').join(' ');
-      host.stdin.write(JSON.stringify({ cwd, arguments: command, input, index }) + '\n');
+      host.stdin.write(JSON.stringify({ cwd, arguments: command, input, gitDir }) + '\n');
       const line = await replies.next();
       if (line.done) throw failure ?? new Error('Windows Git drain host exited');
       return JSON.parse(line.value) as { status: number; stdout: string };

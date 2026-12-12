@@ -257,19 +257,25 @@ describe('M6: restart recovery', () => {
     expect(events().filter((event) => event.type === 'merge_attempted')).toHaveLength(1);
   });
 
-  it('preserves a merger index lock held before drain', async () => {
+  it.each(['index', 'ORIG_HEAD'])('preserves a merger %s lock held before drain', async (name) => {
     const handle = await start();
     await handle.registerWorker('worker-1');
     const sha = await fixture.commitFile('worker-1', 'pending.txt', 'pending work\n');
     const merger = handle.getState().mergerWorktreePath;
-    const lock = join(git(merger, 'rev-parse', '--absolute-git-dir'), 'index.lock');
+    const lock = join(git(merger, 'rev-parse', '--absolute-git-dir'), name + '.lock');
     writeFileSync(lock, 'other writer', { flag: 'wx' });
-    expect(await drain(handle)).toEqual({ unmerged: [{ workerName: 'worker-1', reason: 'git-error' }] });
+    const result = await drain(handle);
     expect(readFileSync(lock, 'utf-8')).toBe('other writer');
-    expect(ancestryStatus(sha)).toBe(1);
+    if (name === 'index') {
+      expect(result).toEqual({ unmerged: [{ workerName: 'worker-1', reason: 'git-error' }] });
+      expect(ancestryStatus(sha)).toBe(1);
+    } else {
+      expect(result).toEqual({ unmerged: [] });
+      expect(ancestryStatus(sha)).toBe(0);
+    }
   });
 
-  it.each(['reset', 'fetch', 'merge'])(
+  it.each(['reset', 'ORIG_HEAD', 'fetch', 'merge'])(
     'bounds Git %s by the remaining drain budget and preserves the worker for restart',
     async (step) => {
       const { repoRoot, leaderBranch } = config;
@@ -292,19 +298,23 @@ describe('M6: restart recovery', () => {
         `sleep ${budget * 1.5 / 1000}`,
         'touch "$OMC_TEST_PID_FILE.finished"',
       ].join('\n');
-      if (step === 'reset') {
+      // Stop only this fixture's Git so TERM cannot release locks before force-kill.
+      const forceKill = [
+        ...(process.platform === 'linux' ? [
+          '[ "$(cat /proc/$PPID/comm)" = git ] && [ /proc/$PPID/cwd -ef . ] || exit 1',
+          'trap \'[ /proc/$PPID/cwd -ef . ] && kill -CONT "$PPID"\' EXIT',
+          'kill -STOP "$PPID" || exit 1',
+        ] : []),
+        slow,
+      ].join('\n');
+      if (step === 'ORIG_HEAD') {
+        installGitHook('reference-transaction', [
+          '[ "$1" = prepared ] && grep -q " ORIG_HEAD$" || exit 0',
+          forceKill,
+        ].join('\n'));
+      } else if (step === 'reset') {
         // A smudge filter runs while reset holds the merger index lock.
-        // Stop only this fixture's Git so TERM cannot release the lock before force-kill.
-        writeFileSync(pidFile + '.filter', [
-          '#!/bin/sh',
-          'cat',
-          ...(process.platform === 'linux' ? [
-            '[ "$(cat /proc/$PPID/comm)" = git ] && [ /proc/$PPID/cwd -ef . ] || exit 1',
-            'trap \'[ /proc/$PPID/cwd -ef . ] && kill -CONT "$PPID"\' EXIT',
-            'kill -STOP "$PPID" || exit 1',
-          ] : []),
-          slow,
-        ].join('\n'), { mode: 0o755 });
+        writeFileSync(pidFile + '.filter', '#!/bin/sh\ncat\n' + forceKill, { mode: 0o755 });
         git(repoRoot, 'config', 'filter.slow.smudge', 'exec "$OMC_TEST_PID_FILE.filter"');
         writeFileSync(join(merger, '.gitattributes'), 'README.md filter=slow\n');
         rmSync(join(merger, 'README.md'));
@@ -358,9 +368,11 @@ describe('M6: restart recovery', () => {
       expect(ancestryStatus(queued)).toBe(1);
       expect(events().some(event => event.type === 'merge_conflict')).toBe(false);
       if (step === 'reset') git(repoRoot, 'config', '--unset-all', 'filter.slow.smudge');
-      else git(repoRoot, 'remote', 'remove', 'origin');
-      if (step === 'merge') git(repoRoot, 'config', '--unset-all', 'core.hooksPath');
-      expect(existsSync(join(git(merger, 'rev-parse', '--absolute-git-dir'), 'index.lock'))).toBe(false);
+      if (step === 'fetch' || step === 'merge') git(repoRoot, 'remote', 'remove', 'origin');
+      if (step === 'merge' || step === 'ORIG_HEAD') git(repoRoot, 'config', '--unset-all', 'core.hooksPath');
+      const gitDir = git(merger, 'rev-parse', '--absolute-git-dir');
+      expect(existsSync(join(gitDir, 'index.lock'))).toBe(false);
+      expect(existsSync(join(gitDir, 'ORIG_HEAD.lock'))).toBe(false);
       // A persisted observation alone cannot establish the worker's base after restart.
       config.drainTimeoutMs = 10_000;
       const recovered = await start();

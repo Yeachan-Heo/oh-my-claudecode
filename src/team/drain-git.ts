@@ -1,6 +1,6 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
-import { constants, copyFileSync, existsSync, renameSync, rmSync } from 'node:fs';
-import { join } from 'node:path';
+import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
 import { startWindowsDrainGit } from './windows-drain-git.js';
 import { killProcessTree } from '../platform/process-utils.js';
 
@@ -9,7 +9,7 @@ export type DrainGit = (cwd: string, ...args: string[]) => Promise<string>;
 
 /** Drain serializes Git commands. One timer covers both the mutex wait and every child. */
 export function createDrainGit(deadline: number, mergerPath: string) {
-  let index: string | undefined;
+  let scratch: string | undefined;
   let active: ChildProcessWithoutNullStreams | undefined;
   let windows: ReturnType<typeof startWindowsDrainGit> | undefined;
   let expired = false;
@@ -49,11 +49,11 @@ export function createDrainGit(deadline: number, mergerPath: string) {
 
   async function run(cwd: string, args: string[], input?: string): Promise<string> {
     if (expired || Date.now() >= deadline) throw new DrainTimeout();
-    const indexFile = index && cwd === mergerPath ? index + '.lock' : undefined;
+    const gitDir = cwd === mergerPath ? scratch : undefined;
     try {
       const { status, stdout } = process.platform === 'win32'
-        ? await (windows ??= startWindowsDrainGit()).run(cwd, args, input, indexFile)
-        : await runPosix(cwd, args, input, indexFile);
+        ? await (windows ??= startWindowsDrainGit()).run(cwd, args, input, gitDir)
+        : await runPosix(cwd, args, input, gitDir);
       if (Date.now() >= deadline) throw new DrainTimeout();
       if (status !== 0) {
         throw Object.assign(new Error(`git ${args[0]} exited ${status}`), { status, stdout });
@@ -65,13 +65,13 @@ export function createDrainGit(deadline: number, mergerPath: string) {
     }
   }
 
-  function runPosix(cwd: string, args: string[], input?: string, indexFile?: string) {
+  function runPosix(cwd: string, args: string[], input?: string, gitDir?: string) {
     return new Promise<{ status: number | null; stdout: string }>((resolve, reject) => {
       const child = spawn('git', args, {
         cwd, windowsHide: true, detached: true,
         env: {
           ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0',
-          ...(indexFile ? { GIT_INDEX_FILE: indexFile } : {}),
+          ...(gitDir ? { GIT_DIR: gitDir, GIT_WORK_TREE: cwd, GIT_INDEX_FILE: join(gitDir, 'index') } : {}),
         },
       });
       active = child;
@@ -96,13 +96,25 @@ export function createDrainGit(deadline: number, mergerPath: string) {
   }
 
   const git: DrainGit = async (cwd, ...args) => {
-    if (!index && cwd === mergerPath && (args[0] === 'reset' || args[0] === 'read-tree')) {
-      // Reserve the scratch index exclusively. Git writes its own lock alongside
-      // our copy, so a forced exit never requires guessing who owns index.lock.
-      const path = join(await run(cwd, ['rev-parse', '--absolute-git-dir']), 'index');
-      if (existsSync(path + '.lock.lock')) throw new Error('Merger index is locked');
-      copyFileSync(path, path + '.lock', constants.COPYFILE_EXCL);
-      index = path;
+    if (!scratch && cwd === mergerPath && (args[0] === 'reset' || args[0] === 'read-tree')) {
+      // Reserve index.lock exclusively and use it as a private Git directory.
+      // The merger shares branches and objects, but a killed reference hook
+      // leaves worktree-local locks (e.g. ORIG_HEAD.lock) only in our directory.
+      const dir = await run(cwd, ['rev-parse', '--absolute-git-dir']);
+      const common = resolve(dir, readFileSync(join(dir, 'commondir'), 'utf8').trim());
+      const lock = join(dir, 'index.lock');
+      mkdirSync(lock, { mode: 0o700 });
+      try {
+        writeFileSync(join(lock, 'commondir'), common + '\n');
+        copyFileSync(join(dir, 'HEAD'), join(lock, 'HEAD'));
+        const config = join(dir, 'config.worktree');
+        if (existsSync(config)) copyFileSync(config, join(lock, 'config.worktree'));
+        copyFileSync(join(dir, 'index'), join(lock, 'index'));
+        scratch = lock;
+      } catch (err) {
+        rmSync(lock, { recursive: true, force: true });
+        throw err;
+      }
     }
     return run(cwd, args);
   };
@@ -110,9 +122,12 @@ export function createDrainGit(deadline: number, mergerPath: string) {
   async function dispose(): Promise<void> {
     clearTimeout(timer);
     if (windows) await windows.stop();
-    if (!index) return;
-    rmSync(index + '.lock.lock', { force: true });
-    renameSync(index + '.lock', index);
+    if (!scratch) return;
+    try {
+      renameSync(join(scratch, 'index'), join(scratch, '..', 'index'));
+    } finally {
+      rmSync(scratch, { recursive: true, force: true });
+    }
   }
 
   return { deadline, git, run, timeout, dispose };
