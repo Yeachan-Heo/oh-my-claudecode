@@ -913,18 +913,31 @@ describe('shutdownTeamV2 detached worktree cleanup', () => {
     return teamRoot;
   }
 
-  it('stops waiting for a shutdown ack from a worker whose provider already exited', async () => {
-    const teamName = 'shutdown-provider-exited';
+  async function prepareExitedPromptWorker(teamName: string): Promise<string> {
     await reserveFixtureInstance(teamName, repoDir);
-    // A prompt-mode provider (`grok -p`) finishes its one turn and exits: it can never write an ack.
+    // Let the provider finish its turn only after the launcher has recorded startup.
+    // A fixed lifetime can end before the process identity probe runs on a busy host.
+    const finish = join(repoDir, 'finish-turn');
     const attempt = await prepareAcceptedLaunch(repoDir, teamName, 'worker-1', '%78', {
-      provider: 'grok', providerScript: 'setTimeout(()=>{},200)',
+      provider: 'grok',
+      providerScript: `
+        const { existsSync } = require('node:fs');
+        const poll = setInterval(() => {
+          if (existsSync(${JSON.stringify(finish)})) clearInterval(poll);
+        }, 25);
+      `,
     });
+    writeFileSync(finish, '');
     const { observeWorkerLaunchProvider } = await import('../worker-launch-ack.js');
     await vi.waitFor(async () => {
       expect(await observeWorkerLaunchProvider(attempt)).toBe('dead');
     }, { timeout: 10_000, interval: 50 });
-    const teamRoot = await writePromptModeWorkerConfig(teamName, attempt);
+    return writePromptModeWorkerConfig(teamName, attempt);
+  }
+
+  it('stops waiting for a shutdown ack from a worker whose provider already exited', async () => {
+    const teamName = 'shutdown-provider-exited';
+    const teamRoot = await prepareExitedPromptWorker(teamName);
 
     const { shutdownTeamV2 } = await import('../runtime-v2.js');
     const startedAt = Date.now();
@@ -938,15 +951,7 @@ describe('shutdownTeamV2 detached worktree cleanup', () => {
   it('honors a rejection from an exited worker whose ack could not be read once', async () => {
     tmuxMocks.killOwnedWorkerPane.mockClear();
     const teamName = 'shutdown-exited-reject';
-    await reserveFixtureInstance(teamName, repoDir);
-    const attempt = await prepareAcceptedLaunch(repoDir, teamName, 'worker-1', '%78', {
-      provider: 'grok', providerScript: 'setTimeout(()=>{},200)',
-    });
-    const { observeWorkerLaunchProvider } = await import('../worker-launch-ack.js');
-    await vi.waitFor(async () => {
-      expect(await observeWorkerLaunchProvider(attempt)).toBe('dead');
-    }, { timeout: 10_000, interval: 50 });
-    const teamRoot = await writePromptModeWorkerConfig(teamName, attempt);
+    const teamRoot = await prepareExitedPromptWorker(teamName);
     writeFileSync(join(teamRoot, 'workers', 'worker-1', 'shutdown-ack.json'), JSON.stringify({
       status: 'reject', reason: 'still working', updated_at: '2099-01-01T00:00:00.000Z',
     }));
