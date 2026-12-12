@@ -1755,7 +1755,9 @@ const containedFs = () => {
             console.log(`contained-fs: present at ${binary}`);
           } else {
             console.log(`contained-fs: missing at ${binary}`);
-            console.log(`To build it, run: node "${path.join(directory, 'scripts', 'build-contained-fs.mjs')}"`);
+            // build-contained-fs.mjs builds only on darwin unless --force is given; without it the command exits 0 and builds nothing.
+            const force = process.platform === 'darwin' ? '' : ' --force';
+            console.log(`To build it, run: node "${path.join(directory, 'scripts', 'build-contained-fs.mjs')}"${force}`);
           }
           return;
         }

@@ -30,13 +30,16 @@ afterEach(() => {
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
 
+// The build script skips every platform but darwin unless it gets --force (scripts/build-contained-fs.mjs).
+const FORCE = process.platform === 'darwin' ? '' : ' --force';
+
 describe('omc-doctor contained-fs', () => {
   it('reports a missing module and the build command of that package', () => {
     const root = installedPackage();
     const result = run(root);
     expect(result.status).toBe(0);
     expect(result.stdout).toBe(
-      `contained-fs: missing at ${join(root, 'native', BINARY)}\nTo build it, run: node "${join(root, 'scripts', 'build-contained-fs.mjs')}"\n`,
+      `contained-fs: missing at ${join(root, 'native', BINARY)}\nTo build it, run: node "${join(root, 'scripts', 'build-contained-fs.mjs')}"${FORCE}\n`,
     );
   });
 
