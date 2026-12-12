@@ -172,8 +172,12 @@ export async function previewDrainMerge(
   } catch (err) {
     const { status, stdout } = err as { status?: number; stdout?: string };
     if (status === 1 && typeof stdout === 'string') return { conflicts: parseMergeConflicts(stdout) };
-    // Only a usage error on older Git justifies the overlap heuristic.
-    if (status !== 129) throw err;
+    // Git 2.34 parses --write-tree as an unknown revision (128), not a
+    // usage error (129). Never mask fatal errors on Git that supports it.
+    if (status === 128) {
+      const version = /^git version (\d+)\.(\d+)/.exec(await git(repoRoot, '--version'));
+      if (!version || version[1] !== '2' || Number(version[2]) >= 38) throw err;
+    } else if (status !== 129) throw err;
   }
 
   const mergeBase = await git(repoRoot, 'merge-base', leaderSha, workerSha);
