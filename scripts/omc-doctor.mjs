@@ -1740,8 +1740,8 @@ const guide = () => {
 };
 
 // == contained-fs native module ==
-// Check if the native contained-fs module is built and available.
-// The module is built by scripts/build-contained-fs.mjs during postinstall.
+// The native module that graph and team commands need (src/graph/runtime/native-contained-fs.ts looks in the same place: native/ of the package
+// this script belongs to). npm builds it in postinstall; a plugin install does not run that, so it can be missing (#5325).
 const containedFs = () => {
   let directory = path.dirname(fileURLToPath(import.meta.url));
   for (;;) {
@@ -1755,7 +1755,7 @@ const containedFs = () => {
             console.log(`contained-fs: present at ${binary}`);
           } else {
             console.log(`contained-fs: missing at ${binary}`);
-            console.log(`To build it, run: node scripts/build-contained-fs.mjs`);
+            console.log(`To build it, run: node "${path.join(directory, 'scripts', 'build-contained-fs.mjs')}"`);
           }
           return;
         }

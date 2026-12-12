@@ -1,55 +1,56 @@
 /**
- * Tests for omc-doctor contained-fs check (issue #5325)
- *
- * Verifies that omc-doctor detects whether the contained-fs native module is present,
- * reports the expected path, and provides the build command when missing.
+ * omc-doctor contained-fs (#5325): reports whether native/contained-fs-<platform>-<arch>.node exists in the package the script belongs to,
+ * and the build command for that package when it does not.
  */
-
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
+import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 
 const SCRIPT = join(import.meta.dirname, '../../scripts/omc-doctor.mjs');
-const REPO_ROOT = join(import.meta.dirname, '../..');
+const BINARY = `contained-fs-${process.platform}-${process.arch}.node`;
+const roots: string[] = [];
 
-describe('omc-doctor contained-fs check', () => {
-  it('reports correct path based on platform and architecture from repo root', () => {
-    const result = spawnSync(process.execPath, [SCRIPT, 'contained-fs'], {
-      cwd: REPO_ROOT,
-      encoding: 'utf-8'
-    });
+function installedPackage(name = 'oh-my-claude-sisyphus') {
+  const root = mkdtempSync(join(tmpdir(), 'omc-doctor-cfs-'));
+  roots.push(root);
+  mkdirSync(join(root, 'scripts'));
+  mkdirSync(join(root, 'native'));
+  writeFileSync(join(root, 'package.json'), JSON.stringify({ name }));
+  copyFileSync(SCRIPT, join(root, 'scripts', 'omc-doctor.mjs'));
+  return root;
+}
 
+function run(root: string) {
+  return spawnSync(process.execPath, [join(root, 'scripts', 'omc-doctor.mjs'), 'contained-fs'], { cwd: tmpdir(), encoding: 'utf-8' });
+}
+
+afterEach(() => {
+  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
+});
+
+describe('omc-doctor contained-fs', () => {
+  it('reports a missing module and the build command of that package', () => {
+    const root = installedPackage();
+    const result = run(root);
     expect(result.status).toBe(0);
-    const output = result.stdout;
-    expect(output).toContain('contained-fs:');
-    // Should report the platform and arch in the path
-    expect(output).toMatch(new RegExp(`contained-fs-${process.platform}-${process.arch}\\.node`));
+    expect(result.stdout).toBe(
+      `contained-fs: missing at ${join(root, 'native', BINARY)}\nTo build it, run: node "${join(root, 'scripts', 'build-contained-fs.mjs')}"\n`,
+    );
   });
 
-  it('reports missing when the native module does not exist', () => {
-    // The module typically isn't built in dev checkouts
-    const result = spawnSync(process.execPath, [SCRIPT, 'contained-fs'], {
-      cwd: REPO_ROOT,
-      encoding: 'utf-8'
-    });
-
+  it('reports a built module as present', () => {
+    const root = installedPackage();
+    writeFileSync(join(root, 'native', BINARY), '');
+    const result = run(root);
     expect(result.status).toBe(0);
-    // If the module doesn't exist (expected in dev), the output should indicate that
-    if (!result.stdout.includes('contained-fs: present')) {
-      expect(result.stdout).toContain('contained-fs: missing');
-      expect(result.stdout).toContain('build it');
-      expect(result.stdout).toContain('scripts/build-contained-fs.mjs');
-    }
+    expect(result.stdout).toBe(`contained-fs: present at ${join(root, 'native', BINARY)}\n`);
   });
 
-  it('outputs consistent format with status (present or missing)', () => {
-    const result = spawnSync(process.execPath, [SCRIPT, 'contained-fs'], {
-      cwd: REPO_ROOT,
-      encoding: 'utf-8'
-    });
-
-    expect(result.status).toBe(0);
-    // Should be one of two formats
-    expect(result.stdout).toMatch(/contained-fs: (present|missing)/);
+  it('checks only the OMC package, not another package.json above the script', () => {
+    const root = installedPackage('something-else');
+    const result = run(root);
+    expect(result.stdout).not.toContain(join(root, 'native'));
   });
 });
