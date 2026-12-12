@@ -188,7 +188,8 @@ function foldBlockScalarRows(rows: BlockScalarRow[]): string {
   );
 }
 
-const isSpace = (char: string): boolean => /\s/.test(char);
+// Only space and tab separate YAML tokens; a non-breaking space is scalar content.
+const isSpace = (char: string): boolean => char === " " || char === "\t";
 
 /** Index just past the last non-whitespace character before `end`. */
 function trimEndIndex(text: string, end: number): number {
@@ -270,7 +271,7 @@ function isCompactKeyColon(text: string, colon: number, inMapping: boolean): boo
 
   // Stop at the previous colon too, so successive probes never rescan a long prefix.
   let start = keyEnd;
-  while (start > 0 && !/[\s,:[\]{}]/.test(text[start - 1])) start--;
+  while (start > 0 && !isSpace(text[start - 1]) && !",:[]{}".includes(text[start - 1])) start--;
   if (text[start] !== "*" || start + 1 >= keyEnd) return false;
   const boundary = trimEndIndex(text, start);
   return boundary > 0 && "[{,".includes(text[boundary - 1]);
@@ -316,7 +317,8 @@ function stripTrailingComment(value: string): string {
       char === "!" &&
       value[i + 1] === "<" &&
       (i === 0 ||
-        /[\s[{,]/.test(value[i - 1]) ||
+        isSpace(value[i - 1]) ||
+        "[{,".includes(value[i - 1]) ||
         keyColon === i - 1 ||
         isCompactKeyColon(value, i - 1, inMapping))
     ) {
@@ -347,7 +349,7 @@ function stripTrailingComment(value: string): string {
       }
       continue;
     }
-    if (char === "#" && (i === 0 || value[i - 1] === " " || value[i - 1] === "\t")) {
+    if (char === "#" && (i === 0 || isSpace(value[i - 1]))) {
       return value.slice(0, i).trimEnd();
     }
   }

@@ -75,6 +75,18 @@ Body`;
     expect(result.metadata.aliases).toBe("single-quoted");
   });
 
+  it("keeps a non-breaking space after a colon as plain alias content", () => {
+    const first = 'a:\xA0"';
+    const aliases = `[${first}, "b # c", working]`;
+    const { metadata } = parseFrontmatter(`---\naliases: ${aliases} # note\n---`);
+    expect(metadata.aliases).toBe(aliases);
+    expect(parseFrontmatterAliases(metadata.aliases)).toEqual([
+      first,
+      "b # c",
+      "working",
+    ]);
+  });
+
   it("handles values with colons", () => {
     const content = `---
 url: https://example.com:8080/path
