@@ -6,14 +6,11 @@
  */
 
 import { describe, expect, it } from 'vitest';
-import { mkdtempSync, writeFileSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
-import { tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
 
 const SCRIPT = join(import.meta.dirname, '../../scripts/omc-doctor.mjs');
 const REPO_ROOT = join(import.meta.dirname, '../..');
-const NATIVE_DIR = join(REPO_ROOT, 'native');
 
 describe('omc-doctor contained-fs check', () => {
   it('reports correct path based on platform and architecture from repo root', () => {
@@ -26,7 +23,7 @@ describe('omc-doctor contained-fs check', () => {
     const output = result.stdout;
     expect(output).toContain('contained-fs:');
     // Should report the platform and arch in the path
-    expect(output).toMatch(new RegExp(`contained-fs-${process.platform}-${process.arch}\.node`));
+    expect(output).toMatch(new RegExp(`contained-fs-${process.platform}-${process.arch}\\.node`));
   });
 
   it('reports missing when the native module does not exist', () => {
@@ -52,10 +49,7 @@ describe('omc-doctor contained-fs check', () => {
     });
 
     expect(result.status).toBe(0);
-    const output = result.stdout.trim();
     // Should be one of two formats
-    expect(
-      output.includes('contained-fs: present') || output.includes('contained-fs: missing')
-    ).toBe(true);
+    expect(result.stdout).toMatch(/contained-fs: (present|missing)/);
   });
 });
