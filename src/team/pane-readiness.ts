@@ -175,10 +175,12 @@ function codexResumePickerIsActive(lines: readonly string[]): boolean {
   // "2. Use current directory". The picker is focused with ❯ marker.
   // This is a Codex 0.177.3+ screen that moves the worker to another folder
   // if the default is accepted. The picker is active only if its header is
-  // present and no idle prompt line follows it; picker text left in scrollback
-  // above a fresh idle prompt does not count as active.
+  // present and the last prompt is a numbered picker choice (1-4), or if there
+  // is no prompt at all after the header. Codex echoes user input as "› <text>",
+  // so any non-choice prompt (like "› ready") means the picker was dismissed.
   const codexPromptLine = PANE_PATTERNS.codex.idlePromptLine;
   const promptText = (line: string) => line.replace(codexPromptLine, '');
+  const isPickerChoice = (text: string) => /^\d\.\s/.test(text);
   
   const lastPickerHeaderIndex = lines.findLastIndex((line) =>
     /Working\s+directory\s+·\s+resume/i.test(line)
@@ -199,12 +201,12 @@ function codexResumePickerIsActive(lines: readonly string[]): boolean {
   // If no prompt at all, or prompt is before picker, then picker is active
   if (lastPromptIndex < lastPickerHeaderIndex) return true;
   
-  // If there's a prompt after the picker header, check if it's an idle prompt.
-  // A true idle prompt has no meaningful text after the prompt marker (just ›).
-  // If so, the picker was dismissed and is not active. If the prompt has text
-  // (like "› 1. Use..."), it's part of the picker, not a separate idle state.
+  // If there's a prompt after the picker header, check if it's a picker choice.
+  // A picker choice starts with a digit and a dot (e.g., "1. Use...", "2. Use...").
+  // An idle prompt with no text (just ›) means picker was dismissed.
+  // Any other text means user input was echoed and picker was dismissed.
   const activePrompt = promptText(lines[lastPromptIndex]!);
-  return activePrompt !== '';
+  return isPickerChoice(activePrompt);
 }
 
 // True when the question, wrapped over at most 3 lines, is in the lines from index on.
