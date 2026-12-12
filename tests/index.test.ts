@@ -8,9 +8,41 @@
  * regressions in the synchronous initialization contract.
  */
 
-import { spawnSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { copyFileSync, mkdtempSync, readFileSync, rmSync, symlinkSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { describe, it, expect, vi } from 'vitest';
 import { createOmcSessionAsync, createOmcSession } from '../src/index.js';
+
+it('loads the external ESM session from the bundled CommonJS CLI for info and test-prompt', () => {
+  const root = fileURLToPath(new URL('../', import.meta.url));
+  const cwd = mkdtempSync(join(tmpdir(), 'omc-cli-session-'));
+  try {
+    for (const dir of ['src', 'scripts', 'agents', 'node_modules']) {
+      symlinkSync(join(root, dir), join(cwd, dir), 'junction');
+    }
+    copyFileSync(join(root, 'package.json'), join(cwd, 'package.json'));
+    const run = (...args: string[]) => execFileSync(process.execPath, args, {
+      cwd, encoding: 'utf8', timeout: 30000,
+    });
+    run(join(root, 'scripts/build-cli.mjs'));
+    const cli = join(cwd, 'bridge/cli.cjs');
+    // Newer Node can require ESM, so successful execution alone isn't enough.
+    const bundle = readFileSync(cli, 'utf8');
+    expect(bundle).toMatch(/import\(["']\.\.\/dist\/index\.js["']\)/);
+    expect(bundle).not.toMatch(/require\(["']@anthropic-ai\/claude-agent-sdk["']\)/);
+
+    // Preserve the published module layout for import.meta.url asset lookups.
+    run(join(root, 'node_modules/typescript/bin/tsc'), 'src/index.ts', '--noCheck',
+      '--target', 'ES2022', '--module', 'NodeNext', '--rootDir', 'src', '--outDir', 'dist');
+    expect(run(cli, 'info')).toContain('MCP Servers:');
+    expect(run(cli, 'test-prompt', 'analyze this code')).toContain('Enhanced prompt:');
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
+}, 90000);
 
 describe('OMC session factories and eager MCP initialization', () => {
   it('provides a usable SDK server in the first synchronous session in a cold Node process', () => {
