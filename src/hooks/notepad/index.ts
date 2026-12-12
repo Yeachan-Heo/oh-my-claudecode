@@ -99,9 +99,8 @@ function createSectionRegex(header: string): RegExp {
 
 /**
  * Spaces that make part of a note look like notepad structure. A line that
- * starts with `## ` ends the section (leading whitespace counts, because prune
- * trims it). The headings of the later sections and the entry timestamps are
- * also found inside a line, so `### MANUAL` would be taken for `## MANUAL`.
+ * starts with `## ` ends the section. Later section headings and entry
+ * timestamps are also found inside a line, so `### MANUAL` would be taken for `## MANUAL`.
  */
 const NOTE_STRUCTURE_SPACES =
   /(?<=^\s*##) (?!#)|(?<=##) (?=Working Memory|MANUAL)|(?<=###) (?=\d{4}-\d{2}-\d{2} \d{2}:\d{2})/gm;
@@ -363,22 +362,18 @@ export function pruneOldEntries(
       if (!section?.body) {
         return { pruned: 0, remaining: 0 } as PruneResult;
       }
-      const { body, eol } = section;
+      const { body } = section;
 
-      // Split only outside comments. Match the same visible text as a read,
-      // but keep the original lines, including annotations on the timestamp.
+      // Match visible timestamps outside comments, but keep offsets into the original text.
       const entryHeading = /^### (\d{4}-\d{2}-\d{2} \d{2}:\d{2})$/;
-      const preamble: string[] = [];
-      const entries: Array<{ timestamp: string; heading: string; lines: string[] }> = [];
+      const entries: Array<{ timestamp: string; start: number }> = [];
       let start = 0;
       for (const token of body.matchAll(/<!--[\s\S]*?-->|\r?\n|$/g)) {
         if (token[0].startsWith("<!--")) continue;
         const line = body.slice(start, token.index);
         const heading = entryHeading.exec(line.replace(HTML_COMMENTS, ""));
         if (heading) {
-          entries.push({ timestamp: heading[1], heading: line, lines: [] });
-        } else {
-          (entries.at(-1)?.lines ?? preamble).push(line + token[0]);
+          entries.push({ timestamp: heading[1], start });
         }
         start = token.index + token[0].length;
       }
@@ -387,25 +382,23 @@ export function pruneOldEntries(
       const cutoff = new Date();
       cutoff.setUTCDate(cutoff.getUTCDate() - daysOld);
 
-      // Filter entries
-      const kept = entries.filter((entry) => {
-        // Without the "Z" the time would be read as local time.
-        const entryDate = new Date(`${entry.timestamp}Z`);
-        return entryDate >= cutoff;
-      });
+      // Copy retained ranges verbatim so pruning cannot change Markdown indentation.
+      const kept: string[] = [];
+      let from = 0;
+      let pruned = 0;
+      for (const [i, entry] of entries.entries()) {
+        if (new Date(`${entry.timestamp}Z`) >= cutoff) continue;
+        kept.push(body.slice(from, entry.start));
+        from = entries[i + 1]?.start ?? body.length;
+        pruned++;
+      }
 
-      const pruned = entries.length - kept.length;
-
-      // Rebuild Working Memory section
-      const newContent = [
-        preamble.join("").trim(),
-        ...kept.map((entry) => entry.heading + eol + entry.lines.join("").trim()),
-      ]
-        .filter(Boolean)
-        .join(eol + eol);
-
-      atomicWriteFileSync(notepadPath, section.replace(newContent));
-      return { pruned, remaining: kept.length } as PruneResult;
+      if (pruned > 0) {
+        kept.push(body.slice(from));
+        const newContent = kept.join("").replace(/[\r\n]+$/, "");
+        atomicWriteFileSync(notepadPath, section.replace(newContent));
+      }
+      return { pruned, remaining: entries.length - pruned };
     }, { timeoutMs: 5000 });
   } catch {
     return { pruned: 0, remaining: 0 };
