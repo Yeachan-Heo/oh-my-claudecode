@@ -378,14 +378,16 @@ describe('Team drain Git operations', () => {
     expect(ancestryStatus(sha)).toBe(0);
   });
 
-  it.each(['reset', 'ORIG_HEAD', 'leader ref', 'nested ref', 'nested ref options', 'nested bookkeeping ref', 'nested alias', 'nested packed deletion', 'nested pin prefix', 'fetch', 'merge', 'merge checkout'])(
+  it.each(['reset', 'ORIG_HEAD', 'leader ref', 'nested ref', 'nested ref options', 'nested bookkeeping ref', 'nested alias', 'nested replace', 'nested packed deletion', 'nested pin prefix', 'fetch', 'merge', 'merge checkout'])(
     'bounds Git %s by the remaining drain budget and preserves the worker for restart',
     async (step) => {
       const { repoRoot, leaderBranch } = config;
       const worker = fixture.workers[0];
       const base = fixture.getBranchSha(leaderBranch);
-      // Allow for Git for Windows startup while keeping the same delay-to-budget ratio.
-      const budget = process.platform === 'win32' ? 5000 : 1000;
+      const nested = step.startsWith('nested ');
+      // Nested transactions start a second Git and hook chain before writing
+      // the PID marker. Scale both the deadline and blocking delay on Windows.
+      const budget = process.platform === 'win32' ? (nested ? 8000 : 5000) : 1000;
       config.drainTimeoutMs = budget;
       const handle = await start();
       await handle.registerWorker(worker.name);
@@ -397,12 +399,14 @@ describe('Team drain Git operations', () => {
       const merger = handle.getState().mergerWorktreePath;
       const leaderRef = 'refs/heads/' + leaderBranch;
       const leaderLock = git(repoRoot, 'rev-parse', '--path-format=absolute', '--git-path', leaderRef + '.lock');
-      const nested = step.startsWith('nested ');
+      const replace = step === 'nested replace';
+      const oldBlob = replace ? git(repoRoot, 'rev-parse', `${sha}:pending.txt`) : '';
+      const newBlob = replace ? git(repoRoot, 'rev-parse', `${queued}:queued.txt`) : '';
       const bookkeeping = ['nested bookkeeping ref', 'nested alias', 'nested packed deletion'].includes(step);
       const packedDeletion = step === 'nested packed deletion';
       const pinPrefix = step === 'nested pin prefix';
       const bookkeepingRef = 'refs/heads/bookkeeping';
-      const nestedRef = bookkeeping ? bookkeepingRef : pinPrefix ? 'refs/heads/x' : leaderRef;
+      const nestedRef = replace ? `refs/replace/${oldBlob}` : bookkeeping ? bookkeepingRef : pinPrefix ? 'refs/heads/x' : leaderRef;
       const nestedLock = git(repoRoot, 'rev-parse', '--path-format=absolute', '--git-path', nestedRef + '.lock');
       const packedRefs = git(repoRoot, 'rev-parse', '--path-format=absolute', '--git-path', 'packed-refs');
       const pinPrefixLock = git(repoRoot, 'rev-parse', '--path-format=absolute', '--git-path', 'refs/heads/x-pin/y.lock');
@@ -435,7 +439,7 @@ describe('Team drain Git operations', () => {
           installGitHook('pre-merge-commit', [
             '[ "$(git rev-parse --git-path hooks/)" -ef "$(dirname "$0")" ] || exit 1',
             pinPrefix ? `NESTED_UPDATE=1 git update-ref refs/heads/x-pin/y ${sha} || exit 1` : '',
-            packedDeletion
+            replace ? `NESTED_UPDATE=1 git replace ${oldBlob} ${newBlob}` : packedDeletion
               ? `NESTED_UPDATE=1 git update-ref -d ${nestedRef} ${base}`
               : `NESTED_UPDATE=1 git ${step === 'nested ref options' ? '-C . -c review.option=true ' : ''}${step === 'nested alias' ? '-c alias.record=update-ref record' : 'update-ref'} ${nestedRef} ${sha}${bookkeeping || pinPrefix ? '' : ` ${base}`}`,
           ].join('\n'));
@@ -538,7 +542,7 @@ describe('Team drain Git operations', () => {
       }
       if (step === 'reset' || checkout) git(repoRoot, 'config', '--unset-all', 'filter.slow.smudge');
       if (step === 'fetch' || step === 'merge') git(repoRoot, 'remote', 'remove', 'origin');
-      if (bookkeeping || pinPrefix) {
+      if (bookkeeping || pinPrefix || replace) {
         // Retry the same nested write, replacing only its blocking transaction hook.
         installGitHook('reference-transaction', 'exit 0');
       }
@@ -561,6 +565,7 @@ describe('Team drain Git operations', () => {
       expect(await drain(restarted)).toEqual({ unmerged: [] });
       expect(ancestryStatus(sha)).toBe(0);
       if (nested) expect(existsSync(nestedLock)).toBe(false);
+      if (replace) expect(git(repoRoot, 'rev-parse', nestedRef)).toBe(newBlob);
       if (bookkeeping && !packedDeletion) expect(fixture.getBranchSha('bookkeeping')).toBe(sha);
       if (packedDeletion) {
         expect(git(repoRoot, 'for-each-ref', '--format=%(refname)', bookkeepingRef)).toBe('');
@@ -580,6 +585,7 @@ describe('Team drain Git operations', () => {
       }
       expect(git(merger, 'diff', '--cached', '--name-only', 'HEAD')).toBe('');
     },
+    process.platform === 'win32' ? 60_000 : 30_000,
   );
 
   it.each(['fetch', 'merge'])('reports a failed Git %s separately from conflicts and timeouts', async (step) => {
@@ -634,9 +640,11 @@ describe('Team drain Git operations', () => {
     const sha = await fixture.commitFile('worker-1', 'worker.txt', 'worker result\n');
     installGitHook('reference-transaction', 'cat >/dev/null');
     git(config.repoRoot, 'config', 'alias.hooks', 'config --get core.hooksPath');
+    git(config.repoRoot, 'config', 'alias.optionhooks', '-c review.option=true config --get core.hooksPath');
     const hook = installGitHook('pre-merge-commit', [
       'git hooks > "$0.observed" || exit 1',
       '[ "$(cat "$0.observed")" -ef "$(dirname "$0")" ] || exit 1',
+      '[ "$(git optionhooks)" -ef "$(dirname "$0")" ] || exit 1',
       '[ "$(git -c alias.directory=hooks directory)" -ef "$(dirname "$0")" ]',
     ].join('\n'));
 

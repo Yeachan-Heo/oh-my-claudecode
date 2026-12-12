@@ -57,19 +57,34 @@ same_hooks() {
 needs_tracking() {
   command_name=$1
   shift "$remaining"
-  # Follow simple command aliases without evaluating their arguments. Leave
-  # shell aliases, option-bearing expansions and cycles to Git with tracking.
+  # Split simple aliases without globbing or evaluating their arguments.
+  # Leave shell aliases, complex quoting and cycles to Git with tracking.
+  set -f
   depth=0
   while [ "$depth" -lt 16 ]; do
     case "$command_name" in
       config|rev-parse|show|log|diff|ls-files|for-each-ref|show-ref|status) return 1 ;;
-      update-ref|symbolic-ref|reset|checkout|switch|merge|commit|branch|rebase|cherry-pick|revert|pull|fetch|tag|notes|stash|am) return 0 ;;
+      update-ref|symbolic-ref|replace|reset|checkout|switch|merge|commit|branch|rebase|cherry-pick|revert|pull|fetch|tag|notes|stash|am) return 0 ;;
     esac
     expansion=$(git "$@" config --get "alias.$command_name") || break
-    command_name=\${expansion%%[[:space:]]*}
-    case "$command_name" in
-      ''|-*|*[!a-zA-Z0-9_-]*) return 0 ;;
-    esac
+    command_name=
+    option=
+    for word in $expansion; do
+      case "$word" in *[!a-zA-Z0-9_./:=+-]*) return 0 ;; esac
+      if [ -n "$option" ]; then
+        set -- "$@" "$option" "$word"
+        option=
+        continue
+      fi
+      case "$word" in
+        -c|--config-env) option=$word ;;
+        --config-env=*) set -- "$@" "$word" ;;
+        -p|-P|--paginate|--no-pager|--no-replace-objects|--no-optional-locks) ;;
+        -*|*[!a-zA-Z0-9_-]*) return 0 ;;
+        *) command_name=$word; break ;;
+      esac
+    done
+    [ -n "$command_name" ] || return 0
     depth=$((depth+1))
   done
   [ "$depth" -gt 0 ]
