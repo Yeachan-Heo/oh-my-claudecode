@@ -30,6 +30,22 @@ const MAX_WORKER_COUNT = 20;
 const VALID_TEAM_CLI_AGENT_TYPES = new Set(['claude', 'codex', 'gemini', 'grok', 'cursor', 'antigravity']);
 const DEFAULT_TEAM_CLI_AGENT_TYPE: CliAgentType = 'claude';
 
+const PROVIDER_ERROR_HINTS: Record<string, string> = {
+  grok_not_signed_in:
+    'The grok CLI is not signed in for the worker shell. Run `grok login` (or set XAI_API_KEY in your login shell), '
+    + 'then run omc team again.',
+  grok_model_unavailable:
+    'The grok CLI rejected the worker model. List valid ids with `grok models`, then fix the grok model '
+    + '(team.roleRouting, externalModels.defaults.grokModel, OMC_EXTERNAL_MODELS_DEFAULT_GROK_MODEL, or OMC_GROK_DEFAULT_MODEL).',
+};
+
+function printProviderErrorHints(codes: Array<string | undefined>): void {
+  for (const code of new Set(codes)) {
+    const hint = code ? PROVIDER_ERROR_HINTS[code] : undefined;
+    if (hint) console.error(hint);
+  }
+}
+
 const TEAM_HELP = `
 Usage: omc team [N:agent-type[:role]] [--new-window] [--auto-merge] [--no-decompose] "<task description>"
        omc team [N:agent-type[:role]] --task "<task description>"
@@ -791,17 +807,24 @@ async function handleTeamStart(parsed: ParsedTeamArgs, cwd: string): Promise<voi
 
   const rolePromptOptions = await collectStartRolePromptOptions(parsed);
 
-  const runtime = await startTeamV2({
-    teamName: launchTeamName,
-    workerCount: effectiveWorkerCount,
-    agentTypes: parsed.agentTypes.slice(0, effectiveWorkerCount),
-    tasks,
-    cwd,
-    newWindow: parsed.newWindow,
-    workerRoles: parsed.workerSpecs.map((spec) => spec.role ?? spec.agentType),
-    ...rolePromptOptions,
-    ...(parsed.autoMerge ? { autoMerge: true } : {}),
-  });
+  let runtime: Awaited<ReturnType<typeof startTeamV2>>;
+  try {
+    runtime = await startTeamV2({
+      teamName: launchTeamName,
+      workerCount: effectiveWorkerCount,
+      agentTypes: parsed.agentTypes.slice(0, effectiveWorkerCount),
+      tasks,
+      cwd,
+      newWindow: parsed.newWindow,
+      workerRoles: parsed.workerSpecs.map((spec) => spec.role ?? spec.agentType),
+      ...rolePromptOptions,
+      ...(parsed.autoMerge ? { autoMerge: true } : {}),
+    });
+  } catch (error) {
+    // A provider that exits before it reports started aborts the start; its error names a fixed code.
+    printProviderErrorHints([/\bprovider_error=([a-z0-9_]+)/.exec(String((error as Error)?.message ?? error))?.[1]]);
+    throw error;
+  }
 
   const uniqueTypes = [...new Set(parsed.agentTypes)].join(',');
   const startupFailures = runtime.startupFailures ?? [];
@@ -831,8 +854,10 @@ async function handleTeamStart(parsed: ParsedTeamArgs, cwd: string): Promise<voi
     console.error(`agent_type: ${uniqueTypes}`);
     for (const failure of startupFailures) {
       const claimError = failure.claimError ? ` claim_error=${failure.claimError}` : '';
-      console.error(`startup_failure worker=${failure.worker} reason=${failure.reason}${claimError}`);
+      const providerError = failure.providerError ? ` provider_error=${failure.providerError}` : '';
+      console.error(`startup_failure worker=${failure.worker} reason=${failure.reason}${claimError}${providerError}`);
     }
+    printProviderErrorHints(startupFailures.map(failure => failure.providerError));
     if (startupFailures.some(failure => /(?:claude_bypass_permissions_consent_required|claude_onboarding_required)$/.test(failure.reason))) {
       console.error(
         'Claude Code has first-run screens that omc team does not answer for you. '

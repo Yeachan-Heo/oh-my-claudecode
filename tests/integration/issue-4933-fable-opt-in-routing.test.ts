@@ -8,7 +8,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { spawn } from "node:child_process";
-import { mkdtempSync, mkdirSync, rmSync } from "node:fs";
+import { chmodSync, mkdtempSync, mkdirSync, rmSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -71,7 +71,9 @@ function runEnforcer(input: Record<string, unknown>, env: NodeJS.ProcessEnv) {
     createServer_()
       .then((port) => {
         const cwd = mkdtempSync(join(tmpdir(), "jev-fable-"));
-        mkdirSync(join(cwd, ".omc"), { recursive: true });
+        // HOME is cwd: the hook sweep refuses a $HOME/.omc the group can write, so it is made private to the user whatever the umask.
+        mkdirSync(join(cwd, ".omc"), { mode: 0o700 });
+        chmodSync(join(cwd, ".omc"), 0o700);
 
         const testEnv: NodeJS.ProcessEnv = {
           PATH: process.env.PATH,

@@ -10,6 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { blockTrace, register, splitBlocks, traceHeader } from '../../hooks/jev-compaction.mjs';
+import { JEV_POINTS } from '../../scripts/lib/jev-points.mjs';
 
 afterEach(() => { vi.useRealTimers(); }); // the cases that move the clock by hand leave the real one standing
 
@@ -17,6 +18,7 @@ const ACTIVE_ENV = { OMC_JEV: 'compaction:active', TYPESAFE_API_KEY: 'test-key',
 const BLOCKS = { ...ACTIVE_ENV, OMC_JEV_COMPACT_BLOCKS: 'active' };
 const PASTES = '/home/u/.omc/state/jev/compaction-pastes/';
 const SPOOL = '/home/u/.omc/state/jev/compaction-spool/';
+const BLOCK_WORDING = JEV_POINTS.compaction.variants.hook.blocks;
 
 // The text that carries the level a block is given: the word of its first line.
 const LEVEL_WORDS = { ZERO: 0, ONE: 1, TWO: 2, THREE: 3 };
@@ -189,8 +191,39 @@ describe('blocks of text: the verdicts carried out (OMC_JEV_COMPACT_BLOCKS=activ
     const verdicts = [...run.files()].filter(([p]) => p.includes('/verdict-block-')).map(([, t]) => JSON.parse(t));
     expect(verdicts.length).toBeGreaterThan(8);
     expect(new Set(verdicts.map((v) => v.level))).toEqual(new Set([0, 1, 2, 3]));
-    for (const v of verdicts) expect(v).toMatchObject({ kind: 'block', question_version: expect.any(String), settings: expect.any(String) });
+    // The version is the hash of the four texts of the block question (BLOCK_QUESTION_VERSION). A change of their wording voids these verdicts: update the value with it.
+    for (const v of verdicts) expect(v).toMatchObject({ kind: 'block', question_version: '21db0fa2', settings: expect.any(String) });
     expect(run.record.blocks.levels.reduce((a, b) => a + b, 0)).toBeGreaterThan(8);
+  });
+
+  it('the full block question carries the block name, the focus and the rules of the registry in every request', async () => {
+    const run = await compactRun(BLOCKS, session(40, { said }));
+    const bodies = run.bodies.filter((b) => b.state.blocks);
+    expect(bodies.length).toBeGreaterThan(0);
+    for (const b of bodies) {
+      expect(b.state.block_rules).toBe(BLOCK_WORDING.rules);
+      expect(Object.keys(b.questions).sort()).toEqual(Object.keys(b.state.blocks).sort());
+      for (const [q, question] of Object.entries(b.questions)) {
+        expect(question.instructions.question.startsWith(`Is the block \`blocks.${q}\` still needed word for word`)).toBe(true);
+        expect(question.instructions.focus).toBe(BLOCK_WORDING.focus);
+        expect(question.criteria).toHaveLength(BLOCK_WORDING.levels.length);
+      }
+    }
+  });
+
+  it('the shared block question states the wording once in the request and names the block in each question', async () => {
+    const run = await compactRun({ ...BLOCKS, OMC_JEV_COMPACT_BLOCK_QUESTIONS: 'shared' }, session(40, { said }));
+    const bodies = run.bodies.filter((b) => b.state.blocks);
+    expect(bodies.length).toBeGreaterThan(0);
+    for (const b of bodies) {
+      expect(b.state.block_rules).toBe(BLOCK_WORDING.rules);
+      expect(b.state.block_assessment.question.startsWith('Is the block named in the question still needed word for word')).toBe(true);
+      expect(b.state.block_assessment.levels).toEqual(BLOCK_WORDING.levels);
+      for (const [q, question] of Object.entries(b.questions)) {
+        expect(question.instructions).toContain(`blocks.${q}`);
+        expect(question.instructions).not.toContain('<NAME>');
+      }
+    }
   });
 
   it('a direct reply (the first reply after the owner message) keeps its start and its end in the trace, whatever the level', async () => {

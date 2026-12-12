@@ -36,14 +36,14 @@ function apiOf(messages) {
 
 /**
  * A whole compaction of forty steps; `series` stands in the text of step 3 and a control series of plain traces in the text of step 7. Jev rates every series 0, so
- * both come down. `there`: files of the module that exist before; `broken`: reads that fail; `hung`: reads that never come back. `steps`: the command and result of a step.
+ * both come down. `there`: files of the module that exist before; `broken`: reads that fail; `hung`: reads that never come back. `steps`: the path and result of a step.
  */
 async function compact(series, { env = {}, there = [], broken = [], hung = [], steps = () => undefined, onRead = async () => {} } = {}) {
   const rows = [{ role: 'user', text: 'Task: look at the notes and report.', toolUses: [] }];
   for (let i = 1; i <= 40; i++) {
     const extra = i === 3 ? `\n\n${series}` : i === 7 ? `\n\n${calls(71)}` : '';
-    const [command, result] = steps(i) ?? [`cat notes-${i}.txt`, `RESULT-${i} ${'x'.repeat(5000)}`];
-    rows.push({ role: 'assistant', text: `Step ${i} note ${`detail${i} `.repeat(100)}${extra}`, toolUses: [{ tool_use_id: `t${i}`, tool: 'Bash', input: { command } }] });
+    const [path, result] = steps(i) ?? [`/work/notes-${i}.txt`, `RESULT-${i} ${'x'.repeat(5000)}`];
+    rows.push({ role: 'assistant', text: `Step ${i} note ${`detail${i} `.repeat(100)}${extra}`, toolUses: [{ tool_use_id: `t${i}`, tool: 'Read', input: { file_path: path } }] });
     rows.push({ role: 'user', text: '', toolUses: [], toolResults: [{ tool_use_id: `t${i}`, text: result, isError: false }] });
   }
   rows.push({ role: 'user', text: 'Good, now sum up the results.', toolUses: [] }, { role: 'assistant', text: 'Summary: done.', toolUses: [] });

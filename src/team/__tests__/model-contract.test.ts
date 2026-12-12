@@ -532,7 +532,19 @@ describe('model-contract', () => {
       expect(args).toContain('medium');
     });
     
-    it.each(['gemini', 'grok', 'cursor'] as const)('%s ignores reasoningEffort (no verified CLI flag)', (agent) => {
+    it('grok passes --reasoning-effort <value> ahead of the prompt-mode -p', () => {
+      const { args } = buildValidatedWorkerLaunchDescriptor('grok', {
+        teamName: 'grok-team', workerName: 'w', cwd: '/tmp', model: 'grok-4.7',
+        resolvedBinaryPath: '/usr/local/bin/grok', reasoningEffort: 'high',
+      }, getPromptModeArgs('grok', 'Read inbox'));
+      const effortAt = args.indexOf('--reasoning-effort');
+      expect(effortAt).toBeGreaterThanOrEqual(0);
+      expect(args[effortAt + 1]).toBe('high');
+      expect(args.slice(-2)).toEqual(['-p', 'Read inbox']);
+      expect(effortAt).toBeLessThan(args.indexOf('-p'));
+    });
+
+    it.each(['gemini', 'cursor'] as const)('%s ignores reasoningEffort (no verified CLI flag)', (agent) => {
       const args = buildLaunchArgs(agent, { teamName: 't', workerName: 'w', cwd: '/tmp', reasoningEffort: 'high' });
       expect(args).not.toContain('--effort');
       expect(args.some((a) => a.includes('reasoning_effort'))).toBe(false);

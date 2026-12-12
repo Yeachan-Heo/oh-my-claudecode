@@ -67,6 +67,7 @@ import {
   paneLooksReady,
   claudeDialogFocus,
   detectClaudeStartupDialog,
+  startupActivitySignal,
   type ClaudeStartupDialogKind,
   type PaneTrustPromptKind,
 } from "./pane-readiness.js";
@@ -94,7 +95,9 @@ import {
   type WorkerLaunchContext,
 } from "./worker-launch-ack.js";
 import { resolveRuntimeCliPath } from "./runtime-owner-client.js";
+import { isHerdrPaneId as _isHerdrPaneId } from "./pane-id.js";
 import { readFencedPaneTree } from "./pane-tree-read.js";
+import { readProviderExitError } from "./provider-exit-errors.js";
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 const execFileAsync = promisify(execFile);
@@ -944,11 +947,7 @@ export function resolveTeamMultiplexer(
 }
 
 /** Herdr pane ids look like `wN:pM` (workspace-qualified, never `%N`). */
-export function isHerdrPaneId(value: string | undefined): boolean {
-  return (
-    typeof value === "string" && /^w[0-9a-z]+:p[0-9a-z]+$/i.test(value.trim())
-  );
-}
+export const isHerdrPaneId = _isHerdrPaneId;
 
 /** Herdr team sessions are persisted as `herdr:<workspace_id>`. */
 export function isHerdrSessionTarget(
@@ -981,8 +980,12 @@ export function providerForTeamTarget(
 
 async function cmuxExecAsync(
   args: string[],
+  timeoutMs?: number,
 ): Promise<{ stdout: string; stderr: string }> {
-  const result = await execFileAsync("cmux", args, { encoding: "utf-8" });
+  const result = await execFileAsync("cmux", args, {
+    encoding: "utf-8",
+    ...(timeoutMs !== undefined ? { timeout: timeoutMs, killSignal: "SIGKILL" as const } : {}),
+  });
   return {
     stdout:
       typeof result.stdout === "string"
@@ -1041,9 +1044,10 @@ function redactCmuxFailureMessage(
 async function cmuxExecPrimaryWithLegacyFallback(
   primaryArgs: string[],
   legacyArgs: string[],
+  timeoutMs?: number,
 ): Promise<{ stdout: string; stderr: string }> {
   try {
-    return await cmuxExecAsync(primaryArgs);
+    return await cmuxExecAsync(primaryArgs, timeoutMs);
   } catch (primaryError) {
     if (!isCmuxDialectFailure(primaryError)) {
       const primaryMessage = redactCmuxFailureMessage(primaryError, [
@@ -1057,7 +1061,7 @@ async function cmuxExecPrimaryWithLegacyFallback(
     }
 
     try {
-      return await cmuxExecAsync(legacyArgs);
+      return await cmuxExecAsync(legacyArgs, timeoutMs);
     } catch (legacyError) {
       const primaryMessage = redactCmuxFailureMessage(primaryError, [
         primaryArgs,
@@ -1156,9 +1160,11 @@ async function cmuxSendSurfaceKey(
 }
 
 async function cmuxCaptureSurface(surfaceId: string): Promise<string> {
+  // A capture is a read: a hung `cmux read-screen` is killed rather than left running behind a caller that stopped waiting.
   const result = await cmuxExecPrimaryWithLegacyFallback(
     ["read-screen", "--surface", surfaceId],
     ["capture-pane", "--surface", surfaceId, "--scrollback"],
+    5_000,
   );
   return result.stdout;
 }
@@ -3006,15 +3012,6 @@ export async function splitTeamWorkerPaneWithEvidence(
   }
 }
 
-export async function splitTeamWorkerPane(
-  splitTarget: string,
-  direction: "right" | "down",
-  cwd: string,
-): Promise<string | null> {
-  return (await splitTeamWorkerPaneWithEvidence(splitTarget, direction, cwd))
-    .paneId;
-}
-
 /**
  * Darwin strict identity comes only from the contained-fs native addon (no
  * sysctl/ps fallback), so a missing addon is the common cause of an unavailable
@@ -3913,8 +3910,20 @@ export async function spawnWorkerInPane(
       );
     }
     if (!(await awaitWorkerLaunchProviderStarted(config.launchAttempt))) {
+      // A provider that exits at once (grok when not signed in) never reports started; its pane still
+      // shows why, until the spawn cleanup removes it. Only a fixed code is added, never the pane text.
+      const providerError = await readProviderExitError(
+        config.launchAttempt.provider,
+        config.launchAttempt.attempt_id,
+        () =>
+          captureTeamPane(paneId, {
+            joinWrappedLines: true,
+            ...(ownedTmuxIdentity ? { tmuxServerIdentity: ownedTmuxIdentity } : {}),
+          }),
+      );
       throw new Error(
-        `worker_start_provider_failed:${config.workerName}:${paneId}:${config.launchAttempt.attempt_id.slice(0, 12)}`,
+        `worker_start_provider_failed:${config.workerName}:${paneId}:${config.launchAttempt.attempt_id.slice(0, 12)}` +
+          (providerError ? ` provider_error=${providerError}` : ""),
       );
     }
   };
@@ -4298,6 +4307,12 @@ export async function captureOwnedTeamPane(
 ): Promise<string> {
   if (ownership.provider === "cmux")
     return captureTeamPane(ownership.paneId, options);
+  // herdr ownership carries no tmux server identity and captures by pane id, as getOwnedWorkerLiveness
+  // reads it. A pane id that is not a herdr id would reach the unguarded tmux capture of another pane.
+  if (ownership.provider === "herdr")
+    return isHerdrPaneId(ownership.paneId)
+      ? captureTeamPane(ownership.paneId, options)
+      : "";
   if (
     !isValidTmuxServerIdentity(ownership.tmuxServerIdentity) ||
     !TMUX_MAILBOX_PANE_ID.test(ownership.paneId)
@@ -4385,14 +4400,6 @@ async function paneInputBlockReason(
     return "cursor_workspace_untrusted";
   if (trustPrompt) return "trust_prompt_pending";
   return undefined;
-}
-
-export async function killTeamPane(paneId: string): Promise<void> {
-  if (isCmuxSurfaceTarget(paneId)) {
-    await cmuxCloseSurface(paneId);
-    return;
-  }
-  throw new Error("tmux_server_identity_required");
 }
 
 /** Test seams for the pane process tree functions; production callers pass none. */
@@ -4813,6 +4820,7 @@ export type StartupPaneReadyResult =
         | "selector_persistent"
         | "cursor_workspace_untrusted"
         | "codex_workspace_untrusted"
+        | "codex_resume_picker_active"
         | "claude_bypass_permissions_consent_required"
         | "claude_onboarding_required"
         | "pane_busy"
@@ -4931,6 +4939,11 @@ export async function waitForStartupPaneReady(
       // settings. Never type a task or grant that trust on the user's behalf.
       if (selector === "codex_directory")
         return { ok: false, reason: "codex_workspace_untrusted" };
+      // Codex 0.177.3+ shows a resume picker when earlier sessions exist. The
+      // default choice moves the worker to another folder and prevents task
+      // execution. Never accept the picker's default on the user's behalf.
+      if (selector === "codex_resume_picker")
+        return { ok: false, reason: "codex_resume_picker_active" };
       // cursor-agent's workspace-trust banner has no selectable answer and the
       // process is already gone, so there is nothing to drive. Report it under
       // its own reason instead of blocking until readiness_timeout.
@@ -5055,6 +5068,7 @@ async function startupPaneSubmitBlockReason(
     context.provider,
   );
   if (selector === "codex_directory") return "codex_workspace_untrusted";
+  if (selector === "codex_resume_picker") return "codex_resume_picker_active";
   if (selector === "cursor_workspace_trust")
     return "cursor_workspace_untrusted";
   if (selector) return "selector_persistent";
@@ -5156,7 +5170,8 @@ export async function probeStartupPaneActivity(
 ): Promise<StartupPaneActivity> {
   if (!(await startupContextIsActive(context, options.attemptAlreadyFenced)))
     return "unknown";
-  if (await startupProviderExited(context)) return "dead";
+  const providerProcess = await observeWorkerLaunchProvider(context.attempt);
+  if (providerProcess === "dead") return "dead";
 
   const membership = await verifyTeamTargetOwnership({
     provider: context.ownership.provider,
@@ -5177,6 +5192,8 @@ export async function probeStartupPaneActivity(
     context.ownership.paneId,
     context.ownership.tmuxServerIdentity,
   );
+  if (copyMode === true && startupActivitySignal(context.provider) === "live_process")
+    return providerProcess === "alive" ? "busy" : "unknown";
   if (copyMode !== false) return "unknown";
 
   const observation = await capturePaneObservation(context.ownership.paneId, {
@@ -5188,6 +5205,8 @@ export async function probeStartupPaneActivity(
   if (!observation.ok) return "unknown";
   if (detectPaneTrustPromptKind(observation.captured, context.provider))
     return "idle";
+  if (startupActivitySignal(context.provider) === "live_process")
+    return providerProcess === "alive" ? "busy" : "unknown";
   return paneHasActiveTask(observation.captured, context.provider)
     ? "busy"
     : "idle";
@@ -5742,27 +5761,6 @@ export async function isWorkerAlive(paneId: string): Promise<boolean> {
   return (await getWorkerLiveness(paneId)) === "alive";
 }
 
-function isPaneId(value: string | undefined): value is string {
-  return (
-    typeof value === "string" &&
-    (/^%\d+$/.test(value.trim()) || isCmuxSurfaceTarget(value))
-  );
-}
-
-function dedupeWorkerPaneIds(
-  paneIds: Array<string | undefined>,
-  leaderPaneId?: string,
-): string[] {
-  const unique = new Set<string>();
-  for (const paneId of paneIds) {
-    if (!isPaneId(paneId)) continue;
-    const normalized = paneId.trim();
-    if (normalized === leaderPaneId) continue;
-    unique.add(normalized);
-  }
-  return [...unique];
-}
-
 interface TmuxSessionRecord {
   id: string;
   name: string;
@@ -5978,14 +5976,6 @@ export function normalizeDetachedSessionTarget(
   return sessionTarget && /^[^\s:]+$/.test(sessionTarget)
     ? sessionTarget
     : null;
-}
-
-export async function resolveSplitPaneWorkerPaneIds(
-  _sessionName: string,
-  recordedPaneIds?: string[],
-  leaderPaneId?: string,
-): Promise<string[]> {
-  return dedupeWorkerPaneIds(recordedPaneIds ?? [], leaderPaneId);
 }
 
 export type TeamSessionTargetPresence =

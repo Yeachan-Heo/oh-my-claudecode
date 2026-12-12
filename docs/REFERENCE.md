@@ -753,14 +753,7 @@ Use OMC's terminal and library surfaces in non-interactive environments:
 
 ## Legacy MCP Team Runtime Tools (Deprecated, Opt-In Only)
 
-The Team MCP runtime server is **not enabled by default**. If manually enabled, runtime tools are still **CLI-only deprecated** and return a deterministic error envelope:
-
-```json
-{
-  "code": "deprecated_cli_only",
-  "message": "Legacy team MCP runtime tools are deprecated. Use the omc team CLI instead."
-}
-```
+The Team MCP runtime server is **not enabled by default**. If manually enabled, its runtime tools still run, but they are deprecated.
 
 Use `omc team ...` replacements instead:
 
@@ -1049,7 +1042,7 @@ Marketplace/plugin installs compact the native plugin `skills/*/SKILL.md` files 
 | `psm`                     | Deprecated compatibility alias for `project-session-manager`                    | `/oh-my-claudecode:psm`                     |
 | `ralph`                   | Persistence loop until verified completion                                     | `/oh-my-claudecode:ralph`                   |
 | `ralplan`                 | Consensus planning entrypoint                                                   | `/oh-my-claudecode:ralplan`                 |
-| `reflect`                  | Three-reviewer transcript audit proposing concrete skill edits                 | `/oh-my-claudecode:reflect`                 |
+| `reflect`                  | Transcript mining for durable learnings, routed to concrete skill edits        | `/oh-my-claudecode:reflect`                 |
 | `recall`                  | Reconstruct working context from artifacts in trust order                      | `/oh-my-claudecode:recall`                  |
 | `reframe`                 | Teach the expert words for what the user is building, then rewrite the description with them | `/oh-my-claudecode:reframe`                 |
 | `release`                 | Automated release workflow                                                      | `/oh-my-claudecode:release`                 |
@@ -1150,7 +1143,7 @@ Most installed skills are exposed as `/oh-my-claudecode:<registered-name>`. The 
 | `/oh-my-claudecode:show-me-your-work`                    | Start (or read) the append-only decision trail                                                |
 | `/oh-my-claudecode:release`                              | Automated release workflow                                                                    |
 | `/oh-my-claudecode:refit [--scope <area>] [--last <N sessions>]` | Retrospect on OMC instrumentation and propose user-approved environment fixes            |
-| `/oh-my-claudecode:reflect`                              | Three-reviewer transcript audit proposing skill edits                                         |
+| `/oh-my-claudecode:reflect`                              | Transcript mining for durable learnings, routed to skill edits                                |
 | `/oh-my-claudecode:remember <note>`                      | Save durable session memory                                                                   |
 | `/oh-my-claudecode:research <question>`                  | Investigate an open question and return grounded findings                                      |
 | `/oh-my-claudecode:self-improve <topic>`                 | Run the autonomous code-improvement workflow                                                   |
@@ -1487,6 +1480,8 @@ Checks for:
 - Agent availability
 - Skill registration
 
+For Jev, `omc jev status` shows the state of its judgment points, and `omc doctor jev` checks the key, the endpoint and the model. The variables are in [settings-schema.md](./settings-schema.md#jev-variables-in-the-env-block).
+
 ### Configure HUD Statusline
 
 ```bash
@@ -1527,6 +1522,7 @@ Configure HUD elements in `~/.claude/settings.json`:
 | `todos`      | Show todo progress                                                                                                   | `true`  |
 | `ralph`      | Show ralph loop status                                                                                               | `true`  |
 | `autopilot`  | Show autopilot status                                                                                                | `true`  |
+| `jev`        | Show Jev judgment-point counts and an open breaker (`jev:2 active 3 shadow`); nothing while Jev is off; by default the last element of the main line | `true`  |
 | `showTokens` | Show transcript-derived token usage (`tok:i1.2k/o340`, plus `r...` reasoning and `s...` session total when reliable) | `false` |
 
 Additional `omcHud` layout and label options (top-level):

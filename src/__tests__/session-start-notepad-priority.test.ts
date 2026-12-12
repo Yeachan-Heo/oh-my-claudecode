@@ -1,9 +1,13 @@
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { execFileSync } from "child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { dirname, join } from "path";
 import { fileURLToPath } from "url";
+import {
+  addWorkingMemoryEntry,
+  setPriorityContext,
+} from "../hooks/notepad/index.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const NODE = process.execPath;
@@ -56,6 +60,7 @@ describe("session-start.mjs notepad Priority Context", () => {
   let home: string;
 
   beforeEach(() => {
+    vi.stubEnv("OMC_STATE_DIR", undefined);
     root = mkdtempSync(join(tmpdir(), "omc-notepad-priority-"));
     project = join(root, "project");
     home = join(root, "home");
@@ -68,12 +73,16 @@ describe("session-start.mjs notepad Priority Context", () => {
   });
 
   afterEach(() => {
+    vi.unstubAllEnvs();
     rmSync(root, { recursive: true, force: true });
   });
 
-  it.each(HOOK_SCRIPTS)(
-    "%s hook injects ### subheadings and ## inside a line with the rest of the section",
-    (_label, script) => {
+  it.each(HOOK_SCRIPTS.flatMap(([label, script]) => [
+    [label, "LF", script, "\n"],
+    [label, "CRLF", script, "\r\n"],
+  ]))(
+    "%s hook injects the whole %s priority section including ### and inline ##",
+    (_label, _format, script, eol) => {
       writeFileSync(
         join(project, ".omc", "notepad.md"),
         [
@@ -82,7 +91,7 @@ describe("session-start.mjs notepad Priority Context", () => {
           "",
           "## Priority Context",
           "<!-- ALWAYS loaded. Keep under 500 chars. Critical discoveries only. -->",
-          PRIORITY_TEXT,
+          PRIORITY_TEXT.replace(/\n/g, eol),
           "",
           "## Working Memory",
           "<!-- Session notes. Auto-pruned after 7 days. -->",
@@ -92,28 +101,43 @@ describe("session-start.mjs notepad Priority Context", () => {
           "## MANUAL",
           "<!-- User content. Never auto-pruned. -->",
           "",
-        ].join("\n"),
+        ].join(eol),
         "utf-8",
       );
 
       const context = runHook(script, project, home);
 
-      expect(context).toContain(PRIORITY_TEXT);
+      expect(context.replace(/\r\n/g, "\n")).toContain(PRIORITY_TEXT);
       expect(context).not.toMatch(/^#+$/m);
+      expect(context).not.toContain("## Working Memory");
       expect(context).not.toContain(WORKING_MEMORY_TEXT);
     },
   );
 
-  it("plugin hook injects nothing for an empty section that the next heading follows directly", () => {
+  it.each(HOOK_SCRIPTS)(
+    "%s hook injects a saved note with ## headings whole",
+    (_label, script) => {
+      addWorkingMemoryEntry(project, WORKING_MEMORY_TEXT);
+      setPriorityContext(project, "## Rules\n- never\n\n## MANUAL\n- always");
+
+      const context = runHook(script, project, home).replace(/\t/g, " ");
+
+      expect(context).toContain("## Rules\n- never\n\n## MANUAL\n- always");
+      expect(context).not.toContain(WORKING_MEMORY_TEXT);
+    },
+  );
+
+  it.each(HOOK_SCRIPTS)("%s hook skips empty priority immediately followed by another heading", (_label, script) => {
     writeFileSync(
       join(project, ".omc", "notepad.md"),
       `## Priority Context\n## Working Memory\n### 2026-11-12 09:30\n${WORKING_MEMORY_TEXT}\n`,
       "utf-8",
     );
 
-    const context = runHook(PLUGIN_SCRIPT, project, home);
+    const context = runHook(script, project, home);
 
     expect(context).not.toContain("[NOTEPAD - Priority Context]");
+    expect(context).not.toContain("<notepad-priority>");
     expect(context).not.toContain(WORKING_MEMORY_TEXT);
   });
 });

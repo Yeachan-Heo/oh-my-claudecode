@@ -104,6 +104,10 @@ const CACHE_COST = ['--deployed-at', '2026-11-01T00:00:00Z', '--to', '2026-11-15
 
 const DENIAL_ROW = (note: string) => `{"kind":"state","id":"0123456789abcdef","note":"${note}"}\n`;
 
+// The replay tool reads a log and a questions file: a log with one degraded row (no answer, so nothing is sent) and the questions.
+const REPLAY_DEGRADED_LOG = '{"point":"model-routing","mode":"degraded","state":"[state not sent]","answers":null}\n';
+const REPLAY_QUESTIONS = '{"route":{"type":"noul","criteria":{"yes":"yes"}}}\n';
+
 const ENTRIES: Entry[] = [
   { tool: 'denial_log_summary.mjs', runner: 'node', option: '--file', args: (file) => ['--file', file], valid: DENIAL_ROW('ok'), invalid: withBadByte('{"kind":"state","note":"a', 'b"}\n') },
   { tool: 'denial_log_summary.mjs', runner: 'node', option: 'a plain argument', args: (file) => [file], valid: DENIAL_ROW('ok'), invalid: withBadByte('{"kind":"state","note":"a', 'b"}\n') },
@@ -124,6 +128,16 @@ const ENTRIES: Entry[] = [
   { tool: 'wilson_threshold.mjs', runner: 'node', option: '--input', args: (file) => ['--input', file, '--target', '0.1'], valid: 'result\tnote\n1\tok\n0\tok\n', invalid: withBadByte('result\tnote\n1\tok\n0\tx', 'y\n') },
   { tool: 'decision_outcome_join.py', runner: 'python', option: '--prices', args: (file) => ['--journal', sharedJournalDir, '--transcripts', sharedProjects, '--prices', file], valid: '{"sonnet":[1,1,1,1,1]}', invalid: withBadByte('{"sonnet":[1,1,1,1,1],"note":"a', 'b"}') },
   { tool: '../maintenance/worktree_report.mjs', runner: 'node', option: '--repos-file', args: (file) => ['--repos-file', file], valid: '# no repositories\n', invalid: withBadByte('# a', 'b\n') },
+  {
+    tool: 'jev_replay.mjs', runner: 'node', option: '--log',
+    args: (file, base) => ['--log', file, '--questions', join(base, 'questions.json'), '--endpoint-a', 'https://reference.example/', '--endpoint-b', 'https://candidate.example/'],
+    valid: REPLAY_DEGRADED_LOG, invalid: withBadByte('{"point":"model-routing","state":"a', 'b"}\n'),
+  },
+  {
+    tool: 'jev_replay.mjs', runner: 'node', option: '--questions',
+    args: (file, base) => ['--log', join(base, 'replay-degraded.jsonl'), '--questions', file, '--endpoint-a', 'https://reference.example/', '--endpoint-b', 'https://candidate.example/'],
+    valid: REPLAY_QUESTIONS, invalid: withBadByte('{"route":{"type":"noul","criteria":{"yes":"y', 'es"}}}\n'),
+  },
   {
     tool: 'hook_latency_p95.mjs', runner: 'node', option: '--hooks-json', args: (file, base) => ['--dir', base, '--shell-checks-dir', base, '--hooks-json', file],
     valid: '{"hooks":{}}\n', invalid: withBadByte('{"hooks":{},"note":"a', 'b"}\n'),
@@ -150,6 +164,8 @@ beforeAll(() => {
   mkdirSync(sharedJournalDir);
   sharedJournal = join(base, 'compact.jsonl');
   writeFileSync(sharedJournal, JOURNAL);
+  writeFileSync(join(base, 'questions.json'), REPLAY_QUESTIONS);
+  writeFileSync(join(base, 'replay-degraded.jsonl'), REPLAY_DEGRADED_LOG);
 });
 afterAll(() => rmSync(base, { recursive: true, force: true }));
 

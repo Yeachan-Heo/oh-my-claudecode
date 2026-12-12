@@ -34,10 +34,11 @@
  * Exit codes: 0 no alarm, 3 alarm, 2 read error (a broken breaker.json, an unreadable directory); a read error leaves an
  * existing alarm file alone.
  */
-import { appendFileSync, closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, fstatSync, mkdirSync, readSync, readdirSync, renameSync, rmSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { appendRegularFile, openRegularFile, readRegularFile, writeRegularFile } from './lib/regular-file.mjs';
 import { jevLogFiles } from './jev-resolve.mjs';
 
 const BREAKER_MAX_MS = 1800_000;
@@ -62,14 +63,14 @@ function parseArgs(argv) {
 /** A JSON file: undefined when it is absent; throws when it cannot be read or parsed. */
 function readJsonFile(path) {
   let text;
-  try { text = readFileSync(path, 'utf8'); } catch (error) { if (error?.code === 'ENOENT') return undefined; throw error; }
+  try { text = readRegularFile(path); } catch (error) { if (error?.code === 'ENOENT') return undefined; throw error; }
   return JSON.parse(text);
 }
 
 /** JSONL rows from the end of a file (the last `bytes` bytes, the first partial line dropped); fromStart: read from the file start. Unparsable lines are skipped. */
 function tail(path, bytes) {
   let fd;
-  try { fd = openSync(path, 'r'); } catch (error) { if (error?.code === 'ENOENT') return null; throw error; }
+  try { fd = openRegularFile(path); } catch (error) { if (error?.code === 'ENOENT') return null; throw error; }
   try {
     const size = fstatSync(fd).size;
     const start = Math.max(0, size - bytes);
@@ -194,19 +195,19 @@ export function writeOutputs(result) {
   const probeLog = join(dirname(result.alarmFile), 'account-probe.jsonl');
   let previous = false;
   try {
-    const lines = readFileSync(probeLog, 'utf8').trim().split('\n').filter(Boolean);
+    const lines = readRegularFile(probeLog).trim().split('\n').filter(Boolean);
     if (lines.length) previous = JSON.parse(lines[lines.length - 1]).alarm === true;
   } catch { /* no file or a damaged last line: the previous state is no alarm */ }
   if (result.alarm) {
     mkdirSync(dirname(result.alarmFile), { recursive: true });
     // The write time in the content (epoch s), refreshed on every run: a reader ignores a file older than 30 minutes.
     const temp = `${result.alarmFile}.${process.pid}.tmp`;
-    writeFileSync(temp, `${Math.floor(Date.parse(result.now) / 1000)} ${result.line}\n`, 'utf8');
+    writeRegularFile(temp, `${Math.floor(Date.parse(result.now) / 1000)} ${result.line}\n`);
     renameSync(temp, result.alarmFile);
   } else if (existsSync(result.alarmFile)) rmSync(result.alarmFile, { force: true });
   if (result.alarm !== previous) {
     mkdirSync(dirname(probeLog), { recursive: true });
-    appendFileSync(probeLog, `${JSON.stringify({ ts: result.now, alarm: result.alarm, rule: result.rule, last402: result.last402, lastSuccess: result.lastSuccess })}\n`);
+    appendRegularFile(probeLog, `${JSON.stringify({ ts: result.now, alarm: result.alarm, rule: result.rule, last402: result.last402, lastSuccess: result.lastSuccess })}\n`);
   }
 }
 

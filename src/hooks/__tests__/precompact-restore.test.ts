@@ -54,6 +54,9 @@ import {
   CHECKPOINT_MAX_AGE_MS,
   CHECKPOINT_MAX_BYTES,
 } from '../pre-compact/restore.js';
+import { initAutopilot, transitionPhase } from '../autopilot/state.js';
+import { writeModeState } from '../../lib/mode-state-io.js';
+import { resolveSessionStatePaths } from '../../lib/worktree-paths.js';
 
 // Marker publication is portable across every supported Node platform.
 const SECURE_MARKER_SUPPORTED = true;
@@ -1348,8 +1351,13 @@ describe('writer → restore lifecycle (issue #3730)', () => {
     }
   });
 
-  it('end to end: PreCompact write, then SessionStart-style restore', async () => {
-    // Arrange plan state that must survive compaction
+  it('restores the current session Autopilot phase alongside its plan references', async () => {
+    expect(initAutopilot(tempDir, 'Current idea', 'test-session')).not.toBeNull();
+    expect(initAutopilot(tempDir, 'Other idea', 'other-session')).not.toBeNull();
+    expect(transitionPhase(tempDir, 'planning', 'other-session')).not.toBeNull();
+    const statePath = resolveSessionStatePaths('autopilot', 'test-session', tempDir).sessionScoped;
+    const stateBefore = readFileSync(statePath, 'utf-8');
+
     const omcRoot = getOmcRootForTest(tempDir);
     mkdirSync(join(omcRoot, 'plans'), { recursive: true });
     writeFileSync(
@@ -1378,9 +1386,99 @@ describe('writer → restore lifecycle (issue #3730)', () => {
     const candidate = await findLatestCheckpointForRestore(tempDir, 'test-session');
     expect(candidate.ok).toBe(true);
     if (candidate.ok) {
+      expect(candidate.checkpoint.active_modes).toEqual({
+        autopilot: { phase: 'expansion', originalIdea: 'Current idea' },
+      });
       expect(candidate.checkpoint.plan_refs?.boulder?.plan_name).toBe('epic');
       const text = formatCheckpointRestoreContext(candidate.checkpoint, candidate.path);
+      expect(text).toContain('- autopilot (phase expansion)');
       expect(text).toContain('epic');
+    }
+    expect(readFileSync(statePath, 'utf-8')).toBe(stateBefore);
+  });
+
+  it('reads legacy modes only when no session ID is supplied', async () => {
+    expect(initAutopilot(tempDir, 'Other idea', 'other-session')).not.toBeNull();
+    const stateDir = join(getOmcRootForTest(tempDir), 'state');
+    writeFileSync(join(stateDir, 'autopilot-state.json'), JSON.stringify({
+      active: true,
+      phase: 'planning',
+      originalIdea: 'Legacy idea',
+    }));
+    writeFileSync(join(stateDir, 'ralph-state.json'), JSON.stringify({
+      active: true,
+      iteration: 4,
+      originalPrompt: 'Legacy original prompt',
+      prompt: 'Secondary prompt',
+    }));
+
+    const scoped = await createCompactCheckpoint(tempDir, 'auto', 'test-session');
+    expect(scoped.active_modes).toEqual({});
+    expect(existsSync(join(stateDir, 'sessions', 'test-session'))).toBe(false);
+
+    const legacy = await createCompactCheckpoint(tempDir, 'auto');
+    expect(legacy.active_modes).toEqual({
+      autopilot: { phase: 'planning', originalIdea: 'Legacy idea' },
+      ralph: { iteration: 4, prompt: 'Legacy original prompt' },
+    });
+  });
+
+  it('diagnoses corrupt Autopilot state and still captures the current Ralph iteration', async () => {
+    const sessionId = 'test-session';
+    const statePath = resolveSessionStatePaths('autopilot', sessionId, tempDir).sessionScoped;
+    const corruptState = '{"active":';
+    mkdirSync(dirname(statePath), { recursive: true });
+    writeFileSync(statePath, corruptState);
+    expect(writeModeState('ralph', { active: true, iteration: 3, prompt: 'Ralph task' }, tempDir, sessionId)).toBe(true);
+
+    const logError = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const checkpoint = await createCompactCheckpoint(tempDir, 'auto', sessionId);
+      expect(checkpoint.active_modes).toEqual({
+        ralph: { iteration: 3, prompt: 'Ralph task' },
+      });
+      expect(logError).toHaveBeenCalledWith('[PreCompact] Error reading autopilot-state.json:', expect.any(SyntaxError));
+      expect(readFileSync(statePath, 'utf-8')).toBe(corruptState);
+    } finally {
+      logError.mockRestore();
+    }
+  });
+
+  it('omits inactive current-session Autopilot state', async () => {
+    const sessionId = 'test-session';
+    expect(initAutopilot(tempDir, 'Completed idea', sessionId)).not.toBeNull();
+    expect(transitionPhase(tempDir, 'complete', sessionId)?.active).toBe(false);
+
+    const checkpoint = await createCompactCheckpoint(tempDir, 'auto', sessionId);
+    expect(checkpoint.active_modes).toEqual({});
+  });
+
+  it('checkpoint writes for overlapping sessions keep both ideas and phases separate', async () => {
+    expect(initAutopilot(tempDir, 'First idea', 'test-session')).not.toBeNull();
+    expect(initAutopilot(tempDir, 'Second idea', 'other-session')).not.toBeNull();
+    expect(transitionPhase(tempDir, 'planning', 'other-session')).not.toBeNull();
+
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      const [first, second] = await Promise.all([
+        processPreCompact(makePreCompactInput(tempDir)),
+        processPreCompact(makePreCompactInput(tempDir, 'auto', 'other-session')),
+      ]);
+      expect(first.systemMessage).toContain('Original Idea: First idea');
+      expect(second.systemMessage).toContain('Original Idea: Second idea');
+
+      const firstCheckpoint = findLatestCheckpointForRestore(tempDir, 'test-session');
+      const secondCheckpoint = findLatestCheckpointForRestore(tempDir, 'other-session');
+      expect(firstCheckpoint).toMatchObject({
+        ok: true,
+        checkpoint: { active_modes: { autopilot: { phase: 'expansion', originalIdea: 'First idea' } } },
+      });
+      expect(secondCheckpoint).toMatchObject({
+        ok: true,
+        checkpoint: { active_modes: { autopilot: { phase: 'planning', originalIdea: 'Second idea' } } },
+      });
+    } finally {
+      vi.useRealTimers();
     }
   });
 

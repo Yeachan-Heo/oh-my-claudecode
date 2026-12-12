@@ -63,11 +63,12 @@ export function routeTrackerEvent(
   if (!repo || !whitelist.includes(repo)) {
     return { kind: 'rejected', status: 403, reason: `repository outside whitelist: ${repo ?? '(missing)'}` };
   }
-  const labels = new Set<string>();
-  if (event.label?.name) labels.add(event.label.name);
-  for (const l of event.issue?.labels ?? []) if (l.name) labels.add(l.name);
-  const labeled = (event.action === 'labeled' || event.action === 'opened') && labels.has(INTAKE_LABEL);
-  if (!labeled) return { kind: 'discarded', reason: `no ${INTAKE_LABEL} label (action: ${event.action ?? '?'})` };
+  const hasIntakeLabel =
+    event.action === 'labeled'
+      ? event.label?.name === INTAKE_LABEL
+      : event.action === 'opened' &&
+        event.issue?.labels?.some((label) => label.name === INTAKE_LABEL);
+  if (!hasIntakeLabel) return { kind: 'discarded', reason: `no ${INTAKE_LABEL} label (action: ${event.action ?? '?'})` };
   const directive = decideNextStage('success', 'intake', table);
   if (!directive) return { kind: 'discarded', reason: 'route table has no intake directive' };
   return { kind: 'routed', directive, issueNumber: event.issue?.number, issueUrl: event.issue?.html_url };

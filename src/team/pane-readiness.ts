@@ -4,6 +4,7 @@ export type PaneTrustPromptKind =
   | 'directory'
   | 'claude_directory'
   | 'codex_directory'
+  | 'codex_resume_picker'
   | 'codex_hooks'
   | 'cursor_workspace_trust';
 
@@ -34,7 +35,10 @@ export interface ProviderPanePatterns {
   readonly trustKinds: readonly PaneTrustPromptKind[];
   /** Provider version whose recorded frames are in the pane-frame corpus. */
   readonly verifiedVersion: string | null;
+  readonly startupActivity: StartupActivitySignal | null;
 }
+
+export type StartupActivitySignal = 'busy_line' | 'live_process';
 
 const LEGACY_IDLE_PROMPT_LINE = /^\s*(?:[│┃║▌▐▏▕╎┆┊]\s*)?[›>❯]\s*/u;
 const CURSOR_IDLE_PROMPT_LINE = /^\s*(?:[│┃║▌▐▏▕╎┆┊]\s*)?[›>❯→]\s*/u;
@@ -74,6 +78,7 @@ const SHARED_PATTERNS = {
   ],
   trustKinds: ['directory', 'codex_hooks'],
   verifiedVersion: null,
+  startupActivity: null,
 } as const satisfies ProviderPanePatterns;
 
 export const PANE_PATTERNS: Readonly<Record<CliAgentType, ProviderPanePatterns>> = {
@@ -84,8 +89,9 @@ export const PANE_PATTERNS: Readonly<Record<CliAgentType, ProviderPanePatterns>>
   },
   codex: {
     ...SHARED_PATTERNS,
-    trustKinds: ['codex_directory', ...SHARED_PATTERNS.trustKinds],
+    trustKinds: ['codex_resume_picker', 'codex_directory', ...SHARED_PATTERNS.trustKinds],
     verifiedVersion: '0.167.0',
+    startupActivity: 'busy_line',
   },
   gemini: SHARED_PATTERNS,
   cursor: {
@@ -93,8 +99,10 @@ export const PANE_PATTERNS: Readonly<Record<CliAgentType, ProviderPanePatterns>>
     idlePromptLine: CURSOR_IDLE_PROMPT_LINE,
     busyLines: [/ctrl\+c\s+to\s+stop/i, ...SHARED_BUSY_LINES],
     trustKinds: ['cursor_workspace_trust', ...SHARED_PATTERNS.trustKinds],
+    startupActivity: 'busy_line',
   },
-  grok: SHARED_PATTERNS,
+  // `grok -p` 2.0.13 at xhigh drew a blank pane for its whole ~20s run.
+  grok: { ...SHARED_PATTERNS, startupActivity: 'live_process' },
   antigravity: SHARED_PATTERNS,
 };
 
@@ -102,6 +110,7 @@ export const PANE_PATTERNS: Readonly<Record<CliAgentType, ProviderPanePatterns>>
 const UNKNOWN_PROVIDER_PATTERNS: ProviderPanePatterns = {
   ...SHARED_PATTERNS,
   trustKinds: [
+    'codex_resume_picker',
     'codex_directory',
     'cursor_workspace_trust',
     'claude_directory',
@@ -158,6 +167,46 @@ function codexTrustQuestionIsActive(lines: readonly string[]): boolean {
     .slice(lastQuestionIndex + 1, lastPromptIndex)
     .some((line) => isTrustChoice(promptText(line)));
   return activePrompt === '' && !previousChoiceWasRendered;
+}
+
+function codexResumePickerIsActive(lines: readonly string[]): boolean {
+  // The resume picker shows a "Working directory · resume" header and four
+  // numbered choices starting with "1. Use session directory" and
+  // "2. Use current directory". The picker is focused with ❯ marker.
+  // This is a Codex 0.177.3+ screen that moves the worker to another folder
+  // if the default is accepted. The picker is active only if its header is
+  // present and the last prompt is a numbered picker choice (1-4), or if there
+  // is no prompt at all after the header. Codex echoes user input as "› <text>",
+  // so any non-choice prompt (like "› ready") means the picker was dismissed.
+  const codexPromptLine = PANE_PATTERNS.codex.idlePromptLine;
+  const promptText = (line: string) => line.replace(codexPromptLine, '');
+  const isPickerChoice = (text: string) => /^\d\.\s/.test(text);
+  
+  const lastPickerHeaderIndex = lines.findLastIndex((line) =>
+    /Working\s+directory\s+·\s+resume/i.test(line)
+  );
+  if (lastPickerHeaderIndex < 0) return false;
+  
+  // Check that the required choice lines are present in the picker area
+  const pickerContent = lines.slice(lastPickerHeaderIndex).join('\n');
+  if (!/Use\s+session\s+directory/i.test(pickerContent) ||
+      !/Use\s+current\s+directory/i.test(pickerContent)) {
+    return false;
+  }
+  
+  const lastPromptIndex = lines.findLastIndex((line) =>
+    codexPromptLine.test(line)
+  );
+  
+  // If no prompt at all, or prompt is before picker, then picker is active
+  if (lastPromptIndex < lastPickerHeaderIndex) return true;
+  
+  // If there's a prompt after the picker header, check if it's a picker choice.
+  // A picker choice starts with a digit and a dot (e.g., "1. Use...", "2. Use...").
+  // An idle prompt with no text (just ›) means picker was dismissed.
+  // Any other text means user input was echoed and picker was dismissed.
+  const activePrompt = promptText(lines[lastPromptIndex]!);
+  return isPickerChoice(activePrompt);
 }
 
 // True when the question, wrapped over at most 3 lines, is in the lines from index on.
@@ -311,6 +360,10 @@ function detectTrustPrompt(
 ): PaneTrustPromptKind | null {
   const tail = lines.slice(-12);
   const tailHas = (pattern: RegExp) => tail.some((line) => pattern.test(line));
+
+  if (kinds.includes('codex_resume_picker') && codexResumePickerIsActive(lines)) {
+    return 'codex_resume_picker';
+  }
 
   if (kinds.includes('codex_directory') && codexTrustQuestionIsActive(lines)) {
     return 'codex_directory';
@@ -466,6 +519,12 @@ export function paneHasStartupBanner(
   return hasStartupBanner(paneLines(captured), patternsFor(provider));
 }
 
+export function startupActivitySignal(
+  provider?: CliAgentType,
+): StartupActivitySignal | null {
+  return patternsFor(provider).startupActivity;
+}
+
 export function paneHasActiveTask(
   captured: string,
   provider?: CliAgentType,
@@ -483,9 +542,12 @@ export function paneLooksReady(
   const signals = observePane(captured, provider);
   // Dismissible trust prompts are still interactive. Cursor has exited, while
   // Codex's folder-trust choice must be made by the user, so neither is ready.
+  // Codex's resume picker also requires user choice and moves the worker
+  // to another folder if the default is accepted.
   if (
     signals.trust === 'cursor_workspace_trust' ||
-    signals.trust === 'codex_directory'
+    signals.trust === 'codex_directory' ||
+    signals.trust === 'codex_resume_picker'
   )
     return false;
   if (signals.trust) return true;

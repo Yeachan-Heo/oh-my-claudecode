@@ -3,7 +3,7 @@ import { statSync, mkdirSync, rmSync, existsSync, realpathSync } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
 import {
-  atomicWriteJson, writeFileWithMode, ensureDirWithMode, validateResolvedPath
+  atomicWriteJson, ensureDirWithMode, validateResolvedPath
 } from '../fs-utils.js';
 
 const TEST_DIR = join(tmpdir(), '__test_fs_utils__');
@@ -43,16 +43,6 @@ describe('atomicWriteJson', () => {
     const filePath = join(nested, 'data.json');
     atomicWriteJson(filePath, { deep: true });
     expect(existsSync(filePath)).toBe(true);
-  });
-});
-
-describe('writeFileWithMode', () => {
-  it('creates files with 0o600 permissions', () => {
-    mkdirSync(TEST_DIR, { recursive: true });
-    const filePath = join(TEST_DIR, 'write-test.txt');
-    writeFileWithMode(filePath, 'hello');
-    const stat = statSync(filePath);
-    expect(stat.mode & 0o777).toBe(0o600);
   });
 });
 

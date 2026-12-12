@@ -290,13 +290,17 @@ function withFileLockSync(lockPath, fn) {
 // Legacy (no sessionId): {omcRoot}/state/skill-sessions-fallback.json
 const FALLBACK_SESSION_TTL_MS = 60 * 60 * 1000; // 1 hour (same as bridge)
 
+// Session ids come from the hook payload: the sessions map has no prototype and an entry is an own key only, so an id such as
+// __proto__ or constructor is an entry of its own, and a write never changes the prototype of the map.
 function readFallbackState(statePath) {
   try {
     if (existsSync(statePath)) {
-      return JSON.parse(readFileSync(statePath, 'utf-8'));
+      const state = JSON.parse(readFileSync(statePath, 'utf-8'));
+      const sessions = Object.assign(Object.create(null), state.sessions && typeof state.sessions === 'object' && !Array.isArray(state.sessions) ? state.sessions : {});
+      return { ...state, sessions };
     }
   } catch { /* ignore read/parse errors */ }
-  return { sessions: {} };
+  return { sessions: Object.create(null) };
 }
 
 function writeFallbackState(stateDir, statePath, state) {

@@ -33,10 +33,11 @@ export const NPM_LATEST = 'npm-latest';
 export const CLAUDE_MD_OPTOUT = 'claude-md-optout';
 export const CLAUDE_MD_VERSION = 'claude-md-version';
 export const CACHE_VERSIONS = 'cache-versions';
+export const CONTAINED_FS = 'contained-fs';
 // The two cache commands: the outdated-plugin one and the stale-cache one.
 export const commands = ['cache-outdated', 'cache-stale'];
-// The seven commands, in the order the skill runs them.
-export const allCommands = [STEP1, NPM_LATEST, CLAUDE_MD_OPTOUT, CLAUDE_MD_VERSION, CACHE_VERSIONS, ...commands];
+// The eight commands, in the order the skill runs them.
+export const allCommands = [STEP1, NPM_LATEST, CLAUDE_MD_OPTOUT, CLAUDE_MD_VERSION, CACHE_VERSIONS, CONTAINED_FS, ...commands];
 
 // The code between the heading `// == <name> ==` of the script and the next heading, heading line included.
 export function scriptSection(name: string, text: string = scriptText): string {

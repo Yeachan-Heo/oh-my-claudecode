@@ -82,11 +82,15 @@ function ownerAlive(pid, recordedStart) {
 
 // Empty state; a broken file (not JSON) is read as empty (fail-open: the limit is a cost fuse, the counter data of a
 // broken file is lost anyway; the work of the worker is not blocked).
-const emptyState = () => ({ v: 1, tasks: {}, groups: {}, slots: [], top: [], queue: [] });
+// The counter maps are keyed by team and task names (from the environment and from the state file): they have no prototype, so a
+// group named constructor or __proto__ is a counter of its own, and a lookup of a missing name gives undefined, never a method.
+const plainMap = (value) => Object.assign(Object.create(null), value && typeof value === 'object' && !Array.isArray(value) ? value : {});
+const emptyState = () => ({ v: 1, tasks: plainMap(), groups: plainMap(), slots: [], top: [], queue: [] });
 function readState(path) {
   try {
     const s = JSON.parse(readFileSync(path, 'utf8'));
-    return s && typeof s === 'object' ? { ...emptyState(), ...s } : emptyState();
+    if (!s || typeof s !== 'object') return emptyState();
+    return { ...emptyState(), ...s, tasks: plainMap(s.tasks), groups: plainMap(s.groups) };
   } catch { return emptyState(); }
 }
 function writeState(path, state) {

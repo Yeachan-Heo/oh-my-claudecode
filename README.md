@@ -487,7 +487,7 @@ Use the HUD for live observability and the current session/replay artifacts for 
 **Jev** brings calibrated decision-making to OMC's orchestration. Enable it with environment variables:
 
 ```bash
-export TYPESAFE_API_KEY="sk-..."              # Jev API key (required)
+export TYPESAFE_API_KEY="sk-..."              # Jev API key (required unless OMC_JEV_ENDPOINT is 127.0.0.1 or [::1])
 export OMC_JEV="all:active"                    # All judgment points active
 export OMC_JEV_TIMEOUT_MS="2000"               # Per-call timeout (default: 2000ms)
 ```
@@ -497,7 +497,7 @@ export OMC_JEV_TIMEOUT_MS="2000"               # Per-call timeout (default: 2000
 - `active`: Jev's answer overrides the heuristic; adds latency (bounded by `OMC_JEV_TIMEOUT_MS`)
 - `off`: No Jev queries sent (zero egress)
 
-Jev decides skill triggering, model routing, loop continuation, context pruning, task sizing, and completion verdicts. On timeout, HTTP error, or parse failure, active mode degrades to the heuristic without blocking. Defaults to zero egress: without configuration, nothing is sent to the API. See **[Jev Judgment Points](docs/HOOKS.md#jev-judgment-points)** in HOOKS.md for the full configuration reference and point registry.
+Jev decides skill triggering, model routing, loop continuation, context pruning, task sizing, and completion verdicts. On timeout, HTTP error, or parse failure, active mode degrades to the heuristic without blocking. Defaults to zero egress: without `OMC_JEV` or `OMC_JEV_PROFILE`, nothing is sent to the API, even with a key. See **[Jev Judgment Points](docs/HOOKS.md#jev-judgment-points)** in HOOKS.md for the full configuration reference and point registry.
 
 ### Notification Tags (Telegram/Discord/Slack)
 
