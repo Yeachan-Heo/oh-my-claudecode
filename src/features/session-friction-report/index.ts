@@ -489,6 +489,13 @@ async function scanJsonTarget(target: ScanTarget, sessions: Map<string, MutableS
 }
 
 export async function generateSessionFrictionReport(rawOptions: SessionFrictionReportOptions = {}): Promise<SessionFrictionReport> {
+  const { report } = await generateSessionFrictionReportWithMatchCount(rawOptions);
+  return report;
+}
+
+export async function generateSessionFrictionReportWithMatchCount(
+  rawOptions: SessionFrictionReportOptions,
+): Promise<{ report: SessionFrictionReport; matchingSessions: number }> {
   if (rawOptions.sessionId) validateSessionId(rawOptions.sessionId);
   const limit = Math.max(1, rawOptions.limit ?? DEFAULT_LIMIT);
   const sinceEpoch = parseSinceSpec(rawOptions.since);
@@ -517,6 +524,7 @@ export async function generateSessionFrictionReport(rawOptions: SessionFrictionR
     }
   }
 
+  const matchingSessions = sessions.size;
   const sessionReports: SessionFrictionSession[] = Array.from(sessions.values()).map((stats) => {
     // With no token data, estimatedContextPercent remains null (no fallback to bytes)
     const { score, signals } = computeSignals(stats);
@@ -536,7 +544,7 @@ export async function generateSessionFrictionReport(rawOptions: SessionFrictionR
   const criticalSignals = sessionReports.reduce((count, session) => count + session.signals.filter((signal) => signal.severity === 'critical').length, 0);
   const warningSignals = sessionReports.reduce((count, session) => count + session.signals.filter((signal) => signal.severity === 'warn').length, 0);
 
-  return {
+  const report: SessionFrictionReport = {
     generatedAt: new Date().toISOString(),
     scope: {
       mode: scopeMode,
@@ -560,6 +568,7 @@ export async function generateSessionFrictionReport(rawOptions: SessionFrictionR
     },
     sessions: sessionReports,
   };
+  return { report, matchingSessions };
 }
 
 export type {
