@@ -101,14 +101,26 @@ describe('Notepad headings inside a note', () => {
     }
   });
 
-  it('keeps an indented first heading when prune trims the note', () => {
+  it.each(['\n', '\r\n'])('keeps code blocks intact when pruning with %j line endings', (eol) => {
+    const note = ['    if ready:', '        run()'].join(eol);
+    addWorkingMemoryEntry(testDir, 'expired');
+    addWorkingMemoryEntry(testDir, note);
+    const path = getNotepadPath(testDir);
+    const before = readFile().replace(/^### .*$/m, '### 2000-01-01 00:00').replace(/\r?\n/g, eol);
+    writeFileSync(path, before);
+
+    expect(pruneOldEntries(testDir)).toEqual({ pruned: 1, remaining: 1 });
+    expect(readFile()).toBe(before.replace(['### 2000-01-01 00:00', 'expired', ''].join(eol), ''));
+  });
+
+  it('preserves the indentation of a heading when nothing expires', () => {
     addWorkingMemoryEntry(testDir, '  ## Findings\n- one');
     addWorkingMemoryEntry(testDir, 'second note');
 
     pruneOldEntries(testDir, 7);
 
     const memory = withSpaces(getWorkingMemory(testDir));
-    expect(memory).toContain('\n## Findings\n- one');
+    expect(memory).toContain('\n  ## Findings\n- one');
     expect(memory).toContain('\nsecond note');
   });
 
