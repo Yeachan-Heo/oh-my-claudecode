@@ -691,6 +691,7 @@ test("a step that leaves every child of a parent the same way is one arrow from 
   const closed = chart.match(/^ {2}(s\d+): Closed$/m)?.[1];
   const quits = [];
   for (const m of chart.matchAll(/^ {2}(s\d+) --> (s\d+): Quit$/gm)) quits.push([m[1], m[2]]);
+  assert.deepEqual(quits, [[open, closed]]);
 });
 
 test("a parent's only way in ends at the parent, and its start marker goes on to each state with that step's label", () => {
