@@ -1,10 +1,11 @@
 import { execFileSync } from 'child_process';
-import { createReadStream, existsSync, readdirSync, statSync } from 'fs';
+import { createReadStream, existsSync, readdirSync } from 'fs';
 import { basename, dirname, join, normalize, resolve } from 'path';
 import { createInterface } from 'readline';
 import { getOmcRoot, resolveToWorktreeRoot, validateSessionId, validateWorkingDirectory } from '../../lib/worktree-paths.js';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
 import { encodeProjectPath } from '../../utils/encode-project-path.js';
+import { getSessionFile, uniqueSortedTargets, type SessionFile, type SessionTarget } from '../session-targets.js';
 import { CLAUDE_DEFAULT_CONTEXT_LIMIT } from '../../hooks/preemptive-compaction/constants.js';
 import type { SessionFrictionReport, SessionFrictionReportOptions, SessionFrictionSession, SessionFrictionSignal } from './types.js';
 
@@ -13,11 +14,6 @@ const LARGE_MESSAGE_BYTES = 32 * 1024;
 const LARGE_LINE_BYTES = 16 * 1024;
 const ERROR_RATE_WARN = 0.2;
 const IDLE_GAP_WARN_MINUTES = 45;
-
-interface ScanTarget {
-  filePath: string;
-  sourceType: 'project-transcript' | 'legacy-transcript' | 'omc-session-summary' | 'omc-session-replay';
-}
 
 interface MutableSessionStats {
   sessionId: string;
@@ -132,35 +128,19 @@ function matchesProjectFilter(projectPath: string | undefined, projectFilter: st
   return projectPath.toLowerCase().includes(projectFilter.toLowerCase());
 }
 
-function isOmcSource(sourceType: ScanTarget['sourceType']): boolean {
+function isOmcSource(sourceType: SessionTarget['sourceType']): boolean {
   return sourceType === 'omc-session-summary' || sourceType === 'omc-session-replay';
 }
 
-function matchesProjectScope(sourceType: ScanTarget['sourceType'], projectPath: string | undefined, projectFilter: string | undefined): boolean {
+function matchesProjectScope(sourceType: SessionTarget['sourceType'], projectPath: string | undefined, projectFilter: string | undefined): boolean {
   if (!projectFilter || projectFilter === 'all') return true;
   if (!projectPath) return isOmcSource(sourceType);
   return matchesProjectFilter(projectPath, projectFilter);
 }
 
-function uniqueSortedTargets(targets: ScanTarget[]): ScanTarget[] {
-  const seen = new Set<string>();
-  return targets
-    .filter((target) => {
-      const key = `${target.sourceType}:${target.filePath}`;
-      if (seen.has(key)) return false;
-      seen.add(key);
-      return true;
-    })
-    .sort((a, b) => {
-      const aTime = existsSync(a.filePath) ? statSync(a.filePath).mtimeMs : 0;
-      const bTime = existsSync(b.filePath) ? statSync(b.filePath).mtimeMs : 0;
-      return bTime - aTime;
-    });
-}
-
-function buildTargets(projectRoot: string, projectRoots: string[], scopeMode: 'current' | 'project' | 'all'): ScanTarget[] {
+function buildTargets(projectRoot: string, projectRoots: string[], scopeMode: 'current' | 'project' | 'all'): SessionTarget[] {
   const claudeDir = getClaudeConfigDir();
-  const targets: ScanTarget[] = [];
+  const targets: SessionTarget[] = [];
 
   if (scopeMode === 'all') {
     for (const filePath of listJsonFiles(join(claudeDir, 'projects'))) {
@@ -170,8 +150,8 @@ function buildTargets(projectRoot: string, projectRoots: string[], scopeMode: 'c
       targets.push({ filePath, sourceType: 'legacy-transcript' });
     }
   } else {
-    for (const root of projectRoots) {
-      for (const filePath of listJsonFiles(join(claudeDir, 'projects', encodeProjectPath(root)))) {
+    for (const encodedRoot of new Set(projectRoots.map(encodeProjectPath))) {
+      for (const filePath of listJsonFiles(join(claudeDir, 'projects', encodedRoot))) {
         targets.push({ filePath, sourceType: 'project-transcript' });
       }
     }
@@ -190,7 +170,7 @@ function buildTargets(projectRoot: string, projectRoots: string[], scopeMode: 'c
     }
   }
 
-  return uniqueSortedTargets(targets);
+  return targets;
 }
 
 function byteLength(value: unknown): number {
@@ -386,13 +366,12 @@ function computeSignals(stats: MutableSessionStats): { score: number; signals: S
   return { score: Math.min(100, score), signals };
 }
 
-async function scanJsonlTarget(target: ScanTarget, sessions: Map<string, MutableSessionStats>, filters: {
+async function scanJsonlTarget(target: SessionFile, sessions: Map<string, MutableSessionStats>, filters: {
   sessionId?: string;
   sinceEpoch?: number;
   projectFilter?: string;
   projectRoots?: string[];
 }): Promise<void> {
-  const fileMtime = existsSync(target.filePath) ? statSync(target.filePath).mtimeMs : 0;
   const sidechainFile = basename(dirname(target.filePath)) === 'subagents';
   const reader = createInterface({ input: createReadStream(target.filePath, { encoding: 'utf-8' }), crlfDelay: Infinity });
   const lastTimestamps = new Map<string, string>();
@@ -413,7 +392,7 @@ async function scanJsonlTarget(target: ScanTarget, sessions: Map<string, Mutable
       if (filters.projectRoots && filters.projectRoots.length > 0 && projectPath && !isWithinProject(projectPath, filters.projectRoots)) continue;
       if (!matchesProjectScope(target.sourceType, projectPath, filters.projectFilter)) continue;
       const timestamp = timestampOf(record);
-      const entryEpoch = timestamp ? Date.parse(timestamp) : fileMtime;
+      const entryEpoch = timestamp ? Date.parse(timestamp) : target.mtimeMs;
       if (filters.sinceEpoch && Number.isFinite(entryEpoch) && entryEpoch < filters.sinceEpoch) continue;
 
       const stats = getStats(sessions, sessionId);
@@ -456,7 +435,7 @@ async function scanJsonlTarget(target: ScanTarget, sessions: Map<string, Mutable
   }
 }
 
-async function scanJsonTarget(target: ScanTarget, sessions: Map<string, MutableSessionStats>, filters: {
+async function scanJsonTarget(target: SessionTarget | SessionFile, sessions: Map<string, MutableSessionStats>, filters: {
   sessionId?: string;
   sinceEpoch?: number;
   projectFilter?: string;
@@ -475,16 +454,15 @@ async function scanJsonTarget(target: ScanTarget, sessions: Map<string, MutableS
   if (filters.projectRoots && filters.projectRoots.length > 0 && projectPath && !isWithinProject(projectPath, filters.projectRoots)) return;
   if (!matchesProjectScope(target.sourceType, projectPath, filters.projectFilter)) return;
   const timestamp = timestampOf(record);
-  const fileMtime = existsSync(target.filePath) ? statSync(target.filePath).mtimeMs : 0;
-  const entryEpoch = timestamp ? Date.parse(timestamp) : fileMtime;
+  const { mtimeMs, size } = getSessionFile(target);
+  const entryEpoch = timestamp ? Date.parse(timestamp) : mtimeMs;
   if (filters.sinceEpoch && Number.isFinite(entryEpoch) && entryEpoch < filters.sinceEpoch) return;
 
   const stats = getStats(sessions, sessionId);
   stats.sources.add(target.sourceType);
   if (projectPath) stats.projectPath = projectPath;
   updateTimeRange(stats, timestamp);
-  const bytes = existsSync(target.filePath) ? statSync(target.filePath).size : 0;
-  stats.transcriptBytes += bytes;
+  stats.transcriptBytes += size;
   stats.transcriptLines += 1;
 }
 
@@ -503,17 +481,23 @@ export async function generateSessionFrictionReport(rawOptions: SessionFrictionR
   const targets = buildTargets(currentProjectRoot, projectRoots, scopeMode);
   const sessions = new Map<string, MutableSessionStats>();
 
-  for (const target of targets) {
-    const filters = {
-      sessionId: rawOptions.sessionId,
-      sinceEpoch,
-      projectFilter: scopeMode === 'project' ? rawOptions.project : undefined,
-      projectRoots: scopeMode === 'current' ? projectRoots : undefined,
-    };
-    if (target.filePath.endsWith('.json')) {
-      await scanJsonTarget(target, sessions, filters);
-    } else {
-      await scanJsonlTarget(target, sessions, filters);
+  const filters = {
+    sessionId: rawOptions.sessionId,
+    sinceEpoch,
+    projectFilter: scopeMode === 'project' ? rawOptions.project : undefined,
+    projectRoots: scopeMode === 'current' ? projectRoots : undefined,
+  };
+
+  // A lone JSON file needs no sorting. Avoid stat errors for unreadable or filtered records.
+  if (targets.length === 1 && targets[0].filePath.endsWith('.json')) {
+    await scanJsonTarget(targets[0], sessions, filters);
+  } else {
+    for (const target of uniqueSortedTargets(targets)) {
+      if (target.filePath.endsWith('.json')) {
+        await scanJsonTarget(target, sessions, filters);
+      } else {
+        await scanJsonlTarget(target, sessions, filters);
+      }
     }
   }
 
