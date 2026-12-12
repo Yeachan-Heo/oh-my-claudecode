@@ -424,6 +424,34 @@ describe('M6: restart recovery', () => {
     }));
   });
 
+  it('drains both workers when shutdown interrupts fan-out base verification', async () => {
+    const [first, second] = fixture.workers;
+    const handle = await start();
+    await handle.registerWorker(first.name);
+    await handle.registerWorker(second.name);
+    const merged = await fixture.commitFile(first.name, 'first.txt', 'first\n');
+    const original = await fixture.commitFile(second.name, 'second.txt', 'second\n');
+
+    let shutdown: ReturnType<typeof drain> | undefined;
+    const { repoRoot } = config;
+    // Intercept the first repo read after Git rewrites the second worker's tip.
+    Object.defineProperty(config, 'repoRoot', {
+      get() {
+        if (fixture.getBranchSha(second.branch) !== original) {
+          Object.defineProperty(config, 'repoRoot', { value: repoRoot });
+          queueMicrotask(() => { shutdown = drain(handle); });
+        }
+        return repoRoot;
+      },
+    });
+    await handle.pollOnce();
+    expect(await shutdown).toEqual({ unmerged: [] });
+    const rebased = fixture.getBranchSha(second.branch);
+    expect(rebased).not.toBe(original);
+    expect(ancestryStatus(merged)).toBe(0);
+    expect(ancestryStatus(rebased)).toBe(0);
+  });
+
   it('merges new work when GC prunes the superseded fan-out base', async () => {
     const [first, second] = fixture.workers;
     const { repoRoot, leaderBranch } = config;

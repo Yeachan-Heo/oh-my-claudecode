@@ -591,11 +591,14 @@ export async function startMergeOrchestrator(
           continue;
         }
 
-        other.baseSha = undefined;
+        // Shutdown can interrupt either read. Keep the verified base available
+        // for workerStatus to recheck against both live tips during drain.
         const rebased = await readTips(other);
         if (rebased.leaderSha === tips.leaderSha && await isAncestor(tips.leaderSha, rebased.workerSha)) {
           other.baseSha = tips.leaderSha;
           other.rebaseBaseSha = tips.leaderSha;
+        } else {
+          other.baseSha = undefined;
         }
         observeTip(other, rebased.workerSha);
         other.lastCheckedLeaderSha = undefined;
