@@ -83,10 +83,13 @@ function resolveSkillBodyPath(skillsRoot, base) {
   return join(skillsRoot, base, "SKILL.md");
 }
 
-function parseFrontmatter(source) {
-  // YAML allows trailing blanks on a delimiter and a closing one at the end
-  // of the file.
-  const match = source.match(/^---[ \t]*\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/);
+// Only normalized playbooks allow trailing blanks on delimiters. Skill names
+// must come from fences recognized by src/utils/frontmatter.ts.
+const PLAYBOOK_FENCE = /^---[ \t]*\n([\s\S]*?)\n---[ \t]*(?:\n|$)/;
+const SKILL_FENCE = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/;
+
+function parseFrontmatter(source, fence) {
+  const match = source.match(fence);
   if (!match) return {};
   const fields = {};
   for (const line of match[1].split(/\r?\n/)) {
@@ -120,6 +123,7 @@ function buildSkillIndex(skillsRoot) {
     // indexes under the trimmed key.
     const raw = parseFrontmatter(
       stripLeadingUtf8Bom(readFileSync(bodyPath, "utf8")),
+      SKILL_FENCE,
     ).name;
     const registeredName = yamlScalar(raw);
     if (registeredName) index.set(registeredName, bodyPath);
@@ -233,7 +237,7 @@ async function main() {
       const playbookSource = readFileSync(join(source.dir, file), "utf8")
         .replace(/^\uFEFF/, "")
         .replaceAll("\r\n", "\n");
-      const fields = parseFrontmatter(playbookSource);
+      const fields = parseFrontmatter(playbookSource, PLAYBOOK_FENCE);
       const extendsValue = fields.extends;
       // One error per problem: record both missing required fields before
       // deciding whether anchor validation can run at all.
@@ -336,10 +340,7 @@ async function main() {
         // The source is already BOM-stripped and CRLF-normalized; remove the
         // frontmatter fence (with the delimiter-blank tolerance from #455)
         // before scanning the anchors.
-        const body = playbookSource.replace(
-          /^---[ \t]*\n([\s\S]*?)\n---[ \t]*(?:\n|$)/,
-          "",
-        );
+        const body = playbookSource.replace(PLAYBOOK_FENCE, "");
         let anchor;
         while ((anchor = ANCHOR_RE.exec(body)) !== null) {
           const quoted = unescapeAnchor(anchor[2]);

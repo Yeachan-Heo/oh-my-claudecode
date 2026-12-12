@@ -222,6 +222,20 @@ describe('check-omc-playbooks', () => {
     rmSync(root, { recursive: true, force: true });
   });
 
+  it.each([
+    ['--- ', '---'],
+    ['---', '---\t'],
+  ])('rejects a registered name behind runtime-invalid skill fences %j and %j', (open, close) => {
+    const { root, skillsRoot } = buildProject();
+    writeFileSync(join(skillsRoot, 'tdd', 'SKILL.md'), `${open}\nname: omc-tdd\n${close}\n\nBody.\n`);
+    writePlaybook(root, 'alias.md', '---\nextends: omc-tdd\nwhen: Alias.\n---\n\nBody.\n');
+    const r = runChecker(root, skillsRoot);
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain('no bundled skill');
+    expect(r.stderr).toContain('omc-tdd');
+    rmSync(root, { recursive: true, force: true });
+  });
+
   it('indexes a quoted registered name with trailing blanks', () => {
     const { root, skillsRoot } = buildProject();
     mkdirSync(join(skillsRoot, 'audit'), { recursive: true });
