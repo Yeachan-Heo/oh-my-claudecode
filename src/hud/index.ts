@@ -22,6 +22,7 @@ import { parseTranscript } from "./transcript.js";
 import {
   readHudState,
   readHudConfig,
+  readHudConfigWithSettings,
   getRunningTasks,
   writeHudState,
   initializeHUDState,
@@ -30,6 +31,7 @@ import {
   readRalphStateForHud,
   readPrdStateForHud,
   readAutopilotStateForHud,
+  readJevStateForHud,
 } from "./omc-state.js";
 import { getUsage, getSubscriptionInfo } from "./usage-api.js";
 import { executeCustomProvider } from "./custom-rate-provider.js";
@@ -47,7 +49,10 @@ import type {
 } from "./types.js";
 import { getRuntimePackageVersion } from "../lib/version.js";
 import { compareVersions } from "../features/auto-update.js";
+import { resolveOmcUpdateState } from "./elements/update-hint.js";
+import { OMC_HUD_UNBUILT_VERSION_ENV } from "../lib/env-vars.js";
 import {
+  resolveSessionStatePaths,
   resolveToWorktreeRoot,
   resolveTranscriptPath,
   withWorktreePathRenderScope,
@@ -69,6 +74,26 @@ function extractSessionIdFromPath(transcriptPath: string): string | null {
   if (!transcriptPath) return null;
   const match = transcriptPath.match(/([0-9a-f-]{36})(?:\.jsonl)?$/i);
   return match ? match[1] : null;
+}
+
+/**
+ * Checkpoint of the transcript call counts, session scoped when the session is
+ * known. Without a usable path the counts are rebuilt on every render.
+ */
+function getCallCountStatePath(
+  cwd: string,
+  sessionId: string | null,
+): string | undefined {
+  try {
+    return resolveSessionStatePaths(
+      "hud-call-counts",
+      sessionId ?? undefined,
+      cwd,
+      { fileName: "hud-call-counts.json" },
+    ).effectiveWrite;
+  } catch {
+    return undefined;
+  }
 }
 
 // The two sources round reset times differently (e.g. 17:59:59.924Z vs 18:00:00Z).
@@ -324,7 +349,8 @@ async function mainImpl(watchMode = false, skipInit = false): Promise<void> {
 
     // Read configuration (before transcript parsing so we can use staleTaskThresholdMinutes)
     // Clone to avoid mutating shared DEFAULT_HUD_CONFIG when applying runtime width detection
-    const config = { ...readHudConfig() };
+    const { config: loadedConfig, settings } = readHudConfigWithSettings();
+    const config = { ...loadedConfig };
 
     // Auto-detect terminal width if not explicitly configured (#1726)
     // Prefer live TTY columns (responds to resize) over static COLUMNS env var
@@ -346,14 +372,15 @@ async function mainImpl(watchMode = false, skipInit = false): Promise<void> {
       cwd,
     );
 
-    // Parse transcript for agents and todos
-    const transcriptData = await parseTranscript(resolvedTranscriptPath, {
-      staleTaskThresholdMinutes: config.staleTaskThresholdMinutes,
-    });
-
     const currentSessionId = extractSessionIdFromPath(
       resolvedTranscriptPath ?? stdin.transcript_path ?? "",
     );
+
+    // Parse transcript for agents and todos
+    const transcriptData = await parseTranscript(resolvedTranscriptPath, {
+      staleTaskThresholdMinutes: config.staleTaskThresholdMinutes,
+      callCountStatePath: getCallCountStatePath(cwd, currentSessionId),
+    });
 
     // Initialize HUD state (cleanup stale/orphaned tasks)
     // Must happen after cwd resolution so cleanup targets the correct project directory
@@ -421,6 +448,7 @@ async function mainImpl(watchMode = false, skipInit = false): Promise<void> {
     // Read OMC version and update check cache
     let omcVersion: string | null = null;
     let updateAvailable: string | null = null;
+    let omcUnbuiltVersion: string | null = null;
     let omcUpdateSource: "npm" | "marketplace" | null = null;
     const claudeCodeVersion = stdin.version ?? null;
     let claudeCodeUpdateAvailable: string | null = null;
@@ -436,19 +464,14 @@ async function mainImpl(watchMode = false, skipInit = false): Promise<void> {
         );
       }
     }
+    let cachedLatestVersion: unknown = null;
     // Async file read to avoid blocking event loop (Issue #1273)
     try {
       const updateCacheFile = getUpdateCheckCachePath();
       await access(updateCacheFile);
       const content = await readFile(updateCacheFile, "utf-8");
       const cached = JSON.parse(content);
-      if (
-        cached?.latestVersion &&
-        omcVersion &&
-        compareVersions(omcVersion, cached.latestVersion) < 0
-      ) {
-        updateAvailable = cached.latestVersion;
-      }
+      cachedLatestVersion = cached?.latestVersion;
       if (cached?.source === "npm" || cached?.source === "marketplace") {
         omcUpdateSource = cached.source;
       }
@@ -470,6 +493,13 @@ async function mainImpl(watchMode = false, skipInit = false): Promise<void> {
         );
       }
     }
+    // After the read, so an unbuilt version is still reported when the cache is unreadable.
+    ({ updateAvailable, unbuiltVersion: omcUnbuiltVersion } =
+      resolveOmcUpdateState(
+        omcVersion,
+        cachedLatestVersion,
+        process.env[OMC_HUD_UNBUILT_VERSION_ENV],
+      ));
 
     // Session summary: read cached state and trigger background regeneration if needed
     let sessionSummary: SessionSummaryState | null = null;
@@ -499,6 +529,7 @@ async function mainImpl(watchMode = false, skipInit = false): Promise<void> {
     const missionBoard = missionBoardEnabled
       ? await refreshMissionBoardState(cwd, config.missionBoard, currentSessionId ?? undefined)
       : null;
+    const jevState = config.elements.jev ? readJevStateForHud(process.env, Date.now(), settings) : null;
     const contextPercent = getContextPercent(stdin);
     const payloadEstimate = estimatePayloadFromTranscriptPath(resolvedTranscriptPath);
 
@@ -538,6 +569,7 @@ async function mainImpl(watchMode = false, skipInit = false): Promise<void> {
       sessionTotalTokens: transcriptData.sessionTotalTokens ?? null,
       omcVersion,
       updateAvailable,
+      omcUnbuiltVersion,
       omcUpdateSource,
       claudeCodeVersion,
       claudeCodeUpdateAvailable,
@@ -558,7 +590,9 @@ async function mainImpl(watchMode = false, skipInit = false): Promise<void> {
         : null,
       sessionSummary,
       lastToolName: transcriptData.lastToolName,
+      jevState,
       payloadEstimate,
+      sessionId: stdin.session_id,
     };
 
     // Debug: log data if OMC_DEBUG is set

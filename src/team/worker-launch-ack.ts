@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { constants, existsSync } from 'node:fs';
-import { link, lstat, mkdir, mkdtemp, open, readFile, rm, unlink, writeFile } from 'node:fs/promises';
+import { link, lstat, mkdir, mkdtemp, open, readFile, rename, rm, unlink, writeFile } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { tmpdir } from 'node:os';
 import type { Writable } from 'node:stream';
@@ -13,6 +13,7 @@ import { absPath, TeamPaths } from './state-paths.js';
 import { atomicWriteJson } from '../lib/atomic-write.js';
 import { lockPathFor, withFileLock } from '../lib/file-lock.js';
 import { checkHostLoadGate } from '../lib/host-load-gate.js';
+import { isHerdrPaneId } from './pane-id.js';
 import { gzipSync } from 'node:zlib';
 
 const WORKER_LAUNCH_SCHEMA_VERSION = 1 as const;
@@ -606,6 +607,62 @@ async function writeExclusiveTextAtomic(path: string, value: string): Promise<vo
   }
 }
 
+/**
+ * Persists the pane process tree capture of a launch attempt next to its retirement record (see retireAndCleanupCurrentWorkerLaunchAttempt),
+ * replacing an earlier one in one step. A caller that reads the tree before it asks the worker to exit calls this too, so the capture is on
+ * disk before the worker can exit and leave it as the only copy. false when it could not be written.
+ */
+export async function persistWorkerLaunchFencedCapture(attempt: WorkerLaunchAttempt, capture: unknown): Promise<boolean> {
+  const path = `${attempt.decisionPath}.retired.fenced-capture`;
+  const candidate = `${path}.candidate.${process.pid}.${randomUUID()}`;
+  try {
+    await mkdir(dirname(path), { recursive: true });
+    const handle = await open(candidate, 'wx', 0o600);
+    try {
+      await handle.writeFile(JSON.stringify({
+        ...identityOf(attempt), kind: 'worker_launch_fenced_capture', capture, written_at: new Date().toISOString(),
+      }), 'utf8');
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
+    await rename(candidate, path);
+    return true;
+  } catch {
+    await unlink(candidate).catch(() => undefined);
+    return false;
+  }
+}
+
+/**
+ * Adds to the persisted capture of a launch attempt (a list) what it does not hold yet, keeping what it holds: a caller that reads the tree
+ * before it asks the worker to exit adds it here, and a retry of a shutdown must not drop what an earlier run persisted. false when the
+ * persisted capture is not a list or the write failed.
+ */
+export async function addToWorkerLaunchFencedCapture(attempt: WorkerLaunchAttempt, items: unknown[]): Promise<boolean> {
+  const earlier = await readJson(`${attempt.decisionPath}.retired.fenced-capture`);
+  let held: unknown[] = [];
+  if (earlier.kind === 'malformed') return false;
+  if (earlier.kind === 'value') {
+    const record = earlier.value as { kind?: unknown; capture?: unknown };
+    if (!identityMatches(earlier.value, attempt) || record.kind !== 'worker_launch_fenced_capture' || !Array.isArray(record.capture)) return false;
+    held = record.capture;
+  }
+  const known = new Set(held.map((item) => JSON.stringify(item)));
+  const added = items.filter((item) => !known.has(JSON.stringify(item)));
+  return added.length === 0 || await persistWorkerLaunchFencedCapture(attempt, [...held, ...added]);
+}
+
+/**
+ * Removes the capture a caller persisted for an attempt that was not retired: the operation that wrote it ended without the provider being
+ * terminated (a rejected shutdown, a scale down that stopped before its effects), so a later run must not signal what it names. Once the
+ * attempt is retired the capture is what a retry needs and stays.
+ */
+export async function discardWorkerLaunchFencedCapture(attempt: WorkerLaunchAttempt): Promise<void> {
+  if (existsSync(`${attempt.decisionPath}.retired`)) return;
+  await unlink(`${attempt.decisionPath}.retired.fenced-capture`).catch(() => undefined);
+}
+
 const DECIMAL_INTEGER_TEXT = /^(?:(\d+)(?:\.(\d*))?|\.(\d+))(?:[eE]([+-]?\d+))?$/;
 
 function parseExactInteger(raw: string): number | null {
@@ -732,6 +789,15 @@ export async function loadWorkerLaunchAttempt(input: {
   };
 }
 
+export function isValidCurrentWorkerLaunchRecord(
+  value: unknown,
+): value is WorkerLaunchIdentity & { runtime_cli_path: string; context?: WorkerLaunchContext } {
+  if (!isValidIdentity(value)) return false;
+  const record = value as WorkerLaunchIdentity & { runtime_cli_path?: unknown; context?: unknown };
+  return isExactText(record.runtime_cli_path)
+    && (record.context === undefined || isValidLaunchContext(record.context));
+}
+
 export async function loadCurrentWorkerLaunchAttempt(input: {
   cwd: string;
   teamName: string;
@@ -744,11 +810,10 @@ export async function loadCurrentWorkerLaunchAttempt(input: {
   try {
     return await withFileLock(lockPathFor(currentPath), async () => {
       const current = await readJson(currentPath);
-      if (current.kind !== 'value' || !isValidIdentity(current.value)) return null;
-      const record = current.value as WorkerLaunchIdentity & { runtime_cli_path?: unknown; context?: unknown };
+      if (current.kind !== 'value' || !isValidCurrentWorkerLaunchRecord(current.value)) return null;
+      const record = current.value;
       if (record.team_name !== input.teamName || record.instance_id !== input.instanceId || record.worker_name !== input.workerName
-        || record.provider !== input.provider || !isExactText(record.runtime_cli_path)
-        || (record.context !== undefined && !isValidLaunchContext(record.context))) return null;
+        || record.provider !== input.provider) return null;
       const attempt = await loadWorkerLaunchAttempt({
         cwd: input.cwd,
         teamName: input.teamName,
@@ -1210,12 +1275,28 @@ export async function retireWorkerLaunchAttempt(
   }
 }
 
+/**
+ * `beforeProviderTermination` runs under the launch lock once the attempt is current and accepted and its retirement is recorded, right
+ * before the provider is terminated, and only on the path that reaches the termination: the boundary a caller reads the process tree of the
+ * worker's pane at, because a descendant that left the provider's process group is no longer below the pane's root once the provider is
+ * gone, and one the worker started while the caller waited for this lock is in no read taken before it. It is awaited, and an error it
+ * throws changes nothing: a failed read must not keep the provider alive or fail the retirement.
+ * What it returns (JSON data, undefined or null for nothing) is the capture to persist: it is written next to the retirement record before the
+ * provider is terminated, so a leader interrupted after the termination and before `cleanup` has used the capture does not lose it. A capture
+ * a caller persisted earlier (persistWorkerLaunchFencedCapture, before it asked the worker to exit) or a run before this one left is passed
+ * back to the hook as its argument: the provider may be gone by then, so a read taken now can miss the descendants that left its process
+ * group, and it may still be live (the termination failed), so the hook reads again and returns what is to replace the file, the old
+ * identities included. A capture that cannot be written stops the retirement before the provider is terminated. The file goes once
+ * `cleanup` has succeeded.
+ */
 export async function retireAndCleanupCurrentWorkerLaunchAttempt(
   attempt: WorkerLaunchAttempt,
   reason: string,
   cleanup: () => Promise<boolean>,
+  beforeProviderTermination?: (persisted?: unknown) => Promise<unknown>,
 ): Promise<boolean> {
   const retiredPath = `${attempt.decisionPath}.retired`;
+  const fencedCapturePath = `${retiredPath}.fenced-capture`;
   const cleanupCompletePath = `${retiredPath}.cleanup-complete`;
   const finalizeCleanupUnlocked = (): Promise<WorkerLaunchRetirementFinalizeState> =>
     finishWorkerLaunchRetirementCleanupUnlocked(attempt);
@@ -1251,8 +1332,22 @@ export async function retireAndCleanupCurrentWorkerLaunchAttempt(
           ...identityOf(attempt), kind: 'worker_launch_retired', reason, written_at: new Date().toISOString(),
         });
       }
+      if (beforeProviderTermination) {
+        const earlier = await readJson(fencedCapturePath);
+        const persisted = earlier.kind === 'value'
+          && identityMatches(earlier.value, attempt)
+          && (earlier.value as { kind?: unknown }).kind === 'worker_launch_fenced_capture'
+          ? (earlier.value as { capture?: unknown }).capture
+          : undefined;
+        let capture: unknown;
+        try { capture = await beforeProviderTermination(persisted); } catch { /* a failed read does not hold up the termination */ }
+        if (capture !== undefined && capture !== null && !await persistWorkerLaunchFencedCapture(attempt, capture)) {
+          return false; // a capture that could be lost is not taken into the termination of the provider
+        }
+      }
       if (!await terminateWorkerLaunchProvider(attempt)) return false;
       if (!await cleanup()) return false;
+      await unlink(fencedCapturePath).catch(() => undefined);
       if (!await cleanupWorkerLaunchTransportUnlocked(attempt, reason)) return false;
       const completed = await readJson(cleanupCompletePath);
       if (completed.kind === 'absent') {
@@ -1542,6 +1637,8 @@ async function readWorkerLaunchTerminationProofState(
  */
 export async function observeWorkerLaunchProvider(
   attempt: WorkerLaunchAttempt,
+  // Past it, the process probes answer 'unknown' instead of running on after the caller stopped waiting.
+  deadlineAt?: number,
 ): Promise<'alive' | 'dead' | 'unknown'> {
   try {
     if (!isValidIdentity(attempt)) return 'unknown';
@@ -1601,7 +1698,7 @@ export async function observeWorkerLaunchProvider(
     if (terminationProof === 'invalid') return 'unknown';
     if (terminalState === 'reaped' || terminationProof === 'valid') return 'dead';
 
-    const liveness = await isProcessIdentityLive(startedPid, started.process_start_identity);
+    const liveness = await isProcessIdentityLive(startedPid, started.process_start_identity, deadlineAt);
 
     const finalExpected = await readJson(attempt.expectedPath);
     if (finalExpected.kind !== 'value' || !identityMatches(finalExpected.value, attempt)) return 'unknown';
@@ -1654,7 +1751,7 @@ export async function observeWorkerLaunchProvider(
 
     let finalLiveness = liveness;
     if (liveness === 'live') {
-      const recheck = await isProcessIdentityLive(finalStartedPid, finalStarted.process_start_identity);
+      const recheck = await isProcessIdentityLive(finalStartedPid, finalStarted.process_start_identity, deadlineAt);
       finalLiveness = recheck === 'live' || recheck === 'dead' ? recheck : 'unknown';
     }
     return finalLiveness === 'live' ? 'alive' : finalLiveness === 'dead' ? 'dead' : 'unknown';
@@ -2054,18 +2151,6 @@ export function buildWindowsBatchProviderLine(providerArgv: readonly string[]): 
   return line;
 }
 
-export function quoteWindowsCreateProcessArgument(value: string): string {
-  if (/[\r\n]/.test(value)) throw new Error('worker_launch_provider_argv_invalid');
-  let result = '"';
-  let slashes = 0;
-  for (const char of value) {
-    if (char === '\\') { slashes++; continue; }
-    if (char === '"') { result += '\\'.repeat(slashes * 2 + 1) + '"'; slashes = 0; continue; }
-    result += '\\'.repeat(slashes) + char; slashes = 0;
-  }
-  return result + '\\'.repeat(slashes * 2) + '"';
-}
-
 /**
  * On a win32 host SystemRoot is read from the host process and `env` is
  * ignored; other hosts (tests of the pure builder) take it from `env`.
@@ -2269,6 +2354,22 @@ async function publishProviderStarted(
   }
 }
 
+export function workerSupervisorCommand(
+  command: string, args: string[], paneId: string | undefined, platform: NodeJS.Platform, tty: boolean,
+): { command: string; args: string[]; detached: boolean } {
+  if (platform !== 'win32' && tty && isHerdrPaneId(paneId)) {
+    // Bash monitor mode takes the foreground in a new group within the
+    // pane session. Disable job splitting before running the gated wrapper
+    // so it and the provider stay in that group. Keep Bash as its leader.
+    return {
+      command: '/bin/bash',
+      args: ['--noprofile', '--norc', '-mc', 'set +m; "$0" "$@"; exit $?', command, ...args],
+      detached: false,
+    };
+  }
+  return { command, args, detached: platform !== 'win32' };
+}
+
 export async function runWorkerLaunchBootstrap(value: unknown): Promise<WorkerLaunchBootstrapResult> {
   if (!isValidBootstrapSpec(value)) return { outcome: 'invalid_spec' };
   const spec = value;
@@ -2325,7 +2426,10 @@ export async function runWorkerLaunchBootstrap(value: unknown): Promise<WorkerLa
         // Log is for observability; the gate is advisory, not hard-blocking
         // Uncomment for debugging: console.warn(`Worker launch proceeding despite host load saturation: ${gateResult.reason}`);
       }
-      const child = spawn(invocation.command, invocation.args, {
+      const supervisor = workerSupervisorCommand(
+        invocation.command, invocation.args, spec.pane_id, process.platform, Boolean(process.stdin.isTTY),
+      );
+      const child = spawn(supervisor.command, supervisor.args, {
         cwd: spec.cwd,
         env: providerEnv,
         stdio: process.platform === 'win32'
@@ -2333,7 +2437,7 @@ export async function runWorkerLaunchBootstrap(value: unknown): Promise<WorkerLa
           : invocation.providerGateFd === undefined
             ? 'inherit'
             : ['inherit', 'inherit', 'inherit', 'pipe'],
-        detached: process.platform !== 'win32',
+        detached: supervisor.detached,
       });
       let settled = false;
       let providerPid: number | null = null;
@@ -2738,7 +2842,18 @@ export async function runWorkerLaunchBootstrap(value: unknown): Promise<WorkerLa
           return cleanupProvider('provider_spawn_failed');
         }
         try {
-          launchGroup = captureOwnedProcessGroup(child.pid);
+          // spawn can fire before Bash has left the bootstrap's group.
+          // Never retain or signal that shared PGID, even on gate failure.
+          const deadline = Date.now() + 1_000;
+          do {
+            const group = captureOwnedProcessGroup(child.pid);
+            if (group?.processGroupId === child.pid && group.processStartIdentity === providerStartIdentity) {
+              launchGroup = group;
+              break;
+            }
+            if (supervisor.detached || !group || group.processStartIdentity !== providerStartIdentity) break;
+            await sleep(10);
+          } while (!settled && Date.now() < deadline);
         } catch {
           launchGroup = null;
         }

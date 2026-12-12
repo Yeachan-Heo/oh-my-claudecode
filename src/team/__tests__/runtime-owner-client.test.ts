@@ -12,7 +12,9 @@ import { absPath, TeamPaths } from '../state-paths.js';
 
 import { currentProcessStartIdentity, isProcessIdentityDead, isValidProcessStartIdentity, publishOwnerEpoch } from '../team-owner-epoch.js';
 import { createTeamInstanceBinding } from '../team-instance.js';
-import { executeRecoverDeadWorkerV2Owner, prepareRecoveryOwnerBootstrap } from '../runtime-v2.js';
+import { executeRecoverDeadWorkerV2Owner, finalizeRecoveryOwnerResult, prepareRecoveryOwnerBootstrap } from '../runtime-v2.js';
+import { readRevisionedTeamConfig, saveTeamConfigAtRevision } from '../monitor.js';
+import { teamAdoptRecoveryReservations, teamPublishTaskRecoveryCheckpoint, teamRequeueRecoveredTask } from '../team-ops.js';
 
 let previousHome: string | undefined;
 let previousUserProfile: string | undefined;
@@ -788,6 +790,105 @@ describe('recovery owner bootstrap candidates', () => {
     }
   });
 
+  it('fails a bootstrap recovery past the owner deadline before its first attempt touches the worker', async () => {
+    const cwd = mkdtempSync(join(tmpdir(), 'runtime-owner-bootstrap-deadline-'));
+    try {
+      const teamName = 'recovery-team';
+      const requestId = 'bootstrap-deadline-request';
+      const recoveryId = 'bootstrap-deadline-recovery';
+      const payload = { operation: 'recover-worker' as const,
+        workspaceHash: createHash('sha256').update(cwd).digest('hex'), teamName, workerName: 'worker-1', instanceId: INSTANCE_ID };
+      const configPath = absPath(cwd, TeamPaths.config(teamName));
+      mkdirSync(join(configPath, '..'), { recursive: true });
+      writeFileSync(configPath, JSON.stringify(validV2Config(teamName)));
+      seedInstanceReservation(cwd, teamName);
+      reserveRecoveryRequest(cwd, requestId, payload, recoveryId);
+      const intentPath = absPath(cwd, TeamPaths.recoveryIntent(teamName, recoveryId));
+      mkdirSync(join(intentPath, '..'), { recursive: true });
+      writeFileSync(intentPath, JSON.stringify({ schema_version: 1, kind: 'recover-worker', request_id: requestId,
+        recovery_id: recoveryId, operation: payload.operation, workspace_hash: payload.workspaceHash,
+        payload_hash: canonicalRecoveryPayloadHash(payload), team_name: teamName, worker_name: 'worker-1',
+        instance_id: INSTANCE_ID, created_at: new Date(Date.now() - 301_000).toISOString() }));
+      const processStartedAt = currentProcessStartIdentity();
+      expect(processStartedAt).toBeTruthy();
+      const baseInput = { teamName, cwd, workerName: 'worker-1', requestId, instanceId: INSTANCE_ID };
+      const input: RecoverDeadWorkerOwnerInput = { ...baseInput, bootstrap: {
+        expectedEpoch: 1, predecessorEpoch: 0, predecessorNonce: null, predecessorPid: null,
+        predecessorProcessStartedAt: null, pid: process.pid, processStartedAt: processStartedAt!,
+        nonce: 'deadline-child', recoveryId,
+      } };
+      await recoveryOwnerBootstrapTestHooks.publishCandidate(baseInput, recoveryId, 1, 'deadline-child',
+        process.pid, processStartedAt!, null);
+      await expect(prepareRecoveryOwnerBootstrap(input)).resolves.toBeUndefined();
+
+      // Without the deadline this attempt reaches the worker lookup and fails
+      // with worker_not_found; past it, the owner stops before that.
+      await expect(executeRecoverDeadWorkerV2Owner(input)).resolves.toMatchObject({ outcome: 'failed', error: 'recovery_request_timeout' });
+      expect(readRecoveryOutcome(cwd, requestId)).toMatchObject({ kind: 'final', outcome: 'failed',
+        error: { code: 'recovery_request_timeout' } });
+      const finalized = JSON.parse(readFileSync(configPath, 'utf8')) as { active_recovery?: unknown; last_recovery?: { request_id: string; phase: string } };
+      expect(finalized.active_recovery).toBeUndefined();
+      expect(finalized.last_recovery).toMatchObject({ request_id: requestId, phase: 'failed' });
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
+  it('lets a bootstrap successor publish a timeout final its predecessor saved to config but did not publish', async () => {
+    const cwd = mkdtempSync(join(tmpdir(), 'runtime-owner-bootstrap-saved-timeout-'));
+    try {
+      const teamName = 'recovery-team';
+      const requestId = 'saved-timeout-request';
+      const recoveryId = 'saved-timeout-recovery';
+      const payload = { operation: 'recover-worker' as const,
+        workspaceHash: createHash('sha256').update(cwd).digest('hex'), teamName, workerName: 'worker-1', instanceId: INSTANCE_ID };
+      const configPath = absPath(cwd, TeamPaths.config(teamName));
+      mkdirSync(join(configPath, '..'), { recursive: true });
+      writeFileSync(configPath, JSON.stringify(validV2Config(teamName)));
+      seedInstanceReservation(cwd, teamName);
+      reserveRecoveryRequest(cwd, requestId, payload, recoveryId);
+      const intentPath = absPath(cwd, TeamPaths.recoveryIntent(teamName, recoveryId));
+      mkdirSync(join(intentPath, '..'), { recursive: true });
+      writeFileSync(intentPath, JSON.stringify({ schema_version: 1, kind: 'recover-worker', request_id: requestId,
+        recovery_id: recoveryId, operation: payload.operation, workspace_hash: payload.workspaceHash,
+        payload_hash: canonicalRecoveryPayloadHash(payload), team_name: teamName, worker_name: 'worker-1',
+        instance_id: INSTANCE_ID, created_at: new Date(Date.now() - 301_000).toISOString() }));
+      const processStartedAt = currentProcessStartIdentity();
+      expect(processStartedAt).toBeTruthy();
+      const baseInput = { teamName, cwd, workerName: 'worker-1', requestId, instanceId: INSTANCE_ID };
+      await recoveryOwnerBootstrapTestHooks.publishCandidate(baseInput, recoveryId, 1, 'first-child',
+        process.pid, processStartedAt!, null);
+      await prepareRecoveryOwnerBootstrap({ ...baseInput, bootstrap: {
+        expectedEpoch: 1, predecessorEpoch: 0, predecessorNonce: null, predecessorPid: null,
+        predecessorProcessStartedAt: null, pid: process.pid, processStartedAt: processStartedAt!,
+        nonce: 'first-child', recoveryId,
+      } });
+      // The first owner decides the timeout and dies right after the config save.
+      await finalizeRecoveryOwnerResult(baseInput, recoveryId, { outcome: 'failed', committed: false,
+        error: 'recovery_request_timeout', message: 'Recovery owner deadline exceeded: no attempt finished within 300000 ms of admission.',
+        requestId, recoveryId, teamName, workerName: 'worker-1', updatedAt: new Date().toISOString() }, {
+        readRevisionedConfig: readRevisionedTeamConfig,
+        saveConfigAtRevision: saveTeamConfigAtRevision,
+        publishFinal: () => { throw new Error('owner died'); },
+      });
+      const saved = JSON.parse(readFileSync(configPath, 'utf8')) as { active_recovery?: unknown; last_recovery?: { phase: string } };
+      expect(saved.active_recovery).toBeUndefined();
+      expect(saved.last_recovery?.phase).toBe('failed');
+      expect(readRecoveryOutcome(cwd, requestId)).toBeNull();
+
+      let now = 0;
+      await expect(prepareRecoveryOwnerBootstrap({ ...baseInput, bootstrap: {
+        expectedEpoch: 2, predecessorEpoch: 1, predecessorNonce: 'first-child', predecessorPid: process.pid,
+        predecessorProcessStartedAt: processStartedAt!, pid: process.pid, processStartedAt: processStartedAt!,
+        nonce: 'second-child', recoveryId,
+      } }, { timeoutMs: 1_000, now: () => now, sleep: async delayMs => { now += delayMs; } })).resolves.toBeUndefined();
+      expect(readRecoveryOutcome(cwd, requestId)).toMatchObject({ kind: 'final', outcome: 'failed',
+        error: { code: 'recovery_request_timeout' } });
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
   it('times out missing bootstrap evidence without publishing owner, config, effects, or a final result', async () => {
     const cwd = mkdtempSync(join(tmpdir(), 'runtime-owner-bootstrap-timeout-'));
     try {
@@ -852,6 +953,112 @@ describe('recovery owner bootstrap candidates', () => {
       expect(config.runtime_owner_epoch).toBeUndefined();
       expect(config.active_recovery).toBeUndefined();
       expect(readRecoveryOutcome(cwd, requestId)).toBeNull();
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
+  // A successor whose recovery requeued an adopted task from the adoption checkpoint, before or after the
+  // replacement adopted the requeue. The sidecar's adopted_from keeps the adoption that selected the checkpoint
+  // (adopting the requeue overwrites recovery_adoption); without it, or with a claim of its own, it fails closed.
+  it.each([
+    ['accepts a pending requeue of an adopted task from the adoption checkpoint', false, 'none', true],
+    ['rejects a pending requeue once the adoption record that selected the checkpoint is gone', false, 'drop-adoption', false],
+    ['rejects a pending requeue whose sidecar lacks adopted_from', false, 'drop-adopted-from', false],
+    ['accepts an adopted requeue of an adopted task from the adoption checkpoint', true, 'none', true],
+    ['rejects an adopted requeue whose sidecar lacks adopted_from', true, 'drop-adopted-from', false],
+    ['rejects an adopted requeue whose adopted_from names another claim than the checkpoint', true, 'claim-hash', false],
+    ['rejects an adopted requeue whose adopted_from names another task version than the checkpoint', true, 'task-version', false],
+    ['rejects an adopted requeue whose requeued claim holds a checkpoint of its own', true, 'own-checkpoint', false],
+  ] as const)('%s', async (_name, adopt, tamper, accepted) => {
+    const cwd = mkdtempSync(join(tmpdir(), 'runtime-owner-bootstrap-adopted-checkpoint-'));
+    try {
+      const teamName = 'recovery-team';
+      const requestId = 'adopted-checkpoint-request';
+      const recoveryId = 'adopted-checkpoint-recovery';
+      const configPath = absPath(cwd, TeamPaths.config(teamName));
+      mkdirSync(join(configPath, '..'), { recursive: true });
+      writeFileSync(configPath, JSON.stringify(validV2Config(teamName)));
+      seedInstanceReservation(cwd, teamName);
+      seedBootstrapRecoveryRequest(cwd, teamName, requestId, recoveryId);
+      const deadStartedAt = hostValidDeadProcessStartIdentity(process.pid);
+      const deadOwner = publishOwnerEpoch(cwd, teamName, 1, { pid: process.pid, processStartedAt: deadStartedAt, nonce: 'dead-owner' });
+
+      // The original claim checkpointed; an earlier recovery adopted the task under a new claim that has not.
+      const taskPath = absPath(cwd, TeamPaths.taskFile(teamName, '1'));
+      mkdirSync(join(taskPath, '..'), { recursive: true });
+      const original = { id: '1', subject: 'adopted task', description: 'resumes from a checkpoint', status: 'in_progress',
+        owner: 'worker-1', version: 1, blocked_by: [], created_at: new Date().toISOString(),
+        claim: { owner: 'worker-1', token: 'original-claim', leased_until: '2099-01-01T00:00:00.000Z' } };
+      writeFileSync(taskPath, JSON.stringify(original));
+      const published = await teamPublishTaskRecoveryCheckpoint({ teamName, taskId: '1', workerName: 'worker-1', taskVersion: 1,
+        claimToken: 'original-claim', sequence: 1, resumePayload: { cursor: 1 }, updatedAt: new Date().toISOString() }, cwd);
+      if (!published.ok) throw new Error('checkpoint publish failed');
+      const adopted = { ...original, version: 3,
+        claim: { owner: 'worker-1', token: 'adopted-claim', leased_until: '2099-01-01T00:00:00.000Z' },
+        recovery_adoption: { recovery_id: 'earlier-recovery', request_id: 'earlier-request', continuation_sequence: 1,
+          checkpoint_path: published.path, checkpoint_hash: published.checkpoint.resume_payload_hash,
+          replacement_worker: 'worker-1', replacement_generation: 1, adopted_at: new Date().toISOString() } };
+      writeFileSync(taskPath, JSON.stringify(adopted));
+
+      // The dead owner requeued it for this recovery (through the adoption fallback), then died before finalizing.
+      const attemptPath = absPath(cwd, TeamPaths.recoveryAttempt(teamName, recoveryId));
+      mkdirSync(join(attemptPath, '..'), { recursive: true });
+      writeFileSync(attemptPath, JSON.stringify({ schema_version: 1, request_id: requestId, recovery_id: recoveryId,
+        worker_name: 'worker-1', replacement_generation: 1, adoption_token: 'adoption-token', created_at: new Date().toISOString() }));
+      await expect(teamRequeueRecoveredTask(teamName, cwd, { recoveryId, requestId, taskId: '1', replacementWorker: 'worker-1',
+        replacementGeneration: 1, adoptionTokenHash: createHash('sha256').update('adoption-token').digest('hex') }))
+        .resolves.toMatchObject({ ok: true, reservation: { checkpoint_path: published.path } });
+      writeFileSync(configPath, JSON.stringify(validV2Config(teamName, { lifecycle_state: 'active', runtime_owner_epoch: deadOwner,
+        active_recovery: { request_id: requestId, recovery_id: recoveryId, worker_name: 'worker-1', owner_epoch: 1,
+          owner_nonce: 'dead-owner', phase: 'reserved', state_revision: 1,
+          created_at: new Date().toISOString(), updated_at: new Date().toISOString() } })));
+
+      const processStartedAt = currentProcessStartIdentity();
+      expect(processStartedAt).toBeTruthy();
+      const baseInput = { teamName, cwd, workerName: 'worker-1', requestId, instanceId: INSTANCE_ID };
+      await recoveryOwnerBootstrapTestHooks.publishCandidate(baseInput, recoveryId, 2, 'successor-child',
+        process.pid, processStartedAt!, deadOwner);
+      const input: RecoverDeadWorkerOwnerInput = { ...baseInput, bootstrap: {
+        expectedEpoch: 2, predecessorEpoch: 1, predecessorNonce: 'dead-owner', predecessorPid: process.pid,
+        predecessorProcessStartedAt: deadStartedAt, pid: process.pid, processStartedAt: processStartedAt!,
+        nonce: 'successor-child', recoveryId,
+      } };
+
+      const sidecarPath = absPath(cwd, TeamPaths.taskRecoverySidecar(teamName, recoveryId, '1'));
+      const sidecar = JSON.parse(readFileSync(sidecarPath, 'utf8')) as Record<string, unknown>;
+      expect(sidecar.adopted_from).toEqual({ recovery_id: 'earlier-recovery', continuation_sequence: 1,
+        checkpoint_path: published.path, checkpoint_hash: published.checkpoint.resume_payload_hash,
+        claim_token_hash: createHash('sha256').update('original-claim').digest('hex'), task_version: 1 });
+      if (adopt) {
+        const adoptedResults = await teamAdoptRecoveryReservations(teamName, cwd, ['1'], 'worker-1',
+          { recoveryId, requestId, replacementGeneration: 1, adoptionToken: 'adoption-token' });
+        expect(adoptedResults).toMatchObject([{ ok: true, replayed: false, task: { version: 5, recovery_adoption: { recovery_id: recoveryId } } }]);
+      }
+      if (tamper === 'drop-adoption') {
+        const reserved = JSON.parse(readFileSync(taskPath, 'utf8')) as Record<string, unknown>;
+        writeFileSync(taskPath, JSON.stringify({ ...reserved, recovery_adoption: undefined }));
+      } else if (tamper === 'drop-adopted-from') {
+        writeFileSync(sidecarPath, JSON.stringify({ ...sidecar, adopted_from: undefined }));
+      } else if (tamper === 'claim-hash' || tamper === 'task-version') {
+        const adoptedFrom = sidecar.adopted_from as Record<string, unknown>;
+        writeFileSync(sidecarPath, JSON.stringify({ ...sidecar, adopted_from: tamper === 'claim-hash'
+          ? { ...adoptedFrom, claim_token_hash: createHash('sha256').update('adopted-claim').digest('hex') }
+          : { ...adoptedFrom, task_version: 3 } }));
+      } else if (tamper === 'own-checkpoint') {
+        const ownPath = absPath(cwd, TeamPaths.checkpoint(teamName, '1', createHash('sha256').update('adopted-claim').digest('hex'), 2));
+        mkdirSync(join(ownPath, '..'), { recursive: true });
+        writeFileSync(ownPath, JSON.stringify({ ...published.checkpoint, sequence: 2, task_version: 3, claim_token: 'adopted-claim' }));
+      }
+      if (!accepted) {
+        await expect(prepareRecoveryOwnerBootstrap(input, { timeoutMs: 0 })).rejects.toThrow('runtime_owner_bootstrap_fence_lost');
+        return;
+      }
+
+      await expect(prepareRecoveryOwnerBootstrap(input, { timeoutMs: 0 })).resolves.toBeUndefined();
+      const bound = JSON.parse(readFileSync(configPath, 'utf8')) as { runtime_owner_epoch?: { nonce: string }; active_recovery?: { owner_epoch: number } };
+      expect(bound.runtime_owner_epoch?.nonce).toBe('successor-child');
+      expect(bound.active_recovery?.owner_epoch).toBe(2);
     } finally {
       rmSync(cwd, { recursive: true, force: true });
     }

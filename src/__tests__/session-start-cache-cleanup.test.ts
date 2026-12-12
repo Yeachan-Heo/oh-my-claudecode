@@ -151,6 +151,82 @@ describe('session-start.mjs — plugin cache cleanup uses symlinks', () => {
     expect(target).toBe('4.4.3');
   });
 
+  // Symlinks need elevated rights on Windows, so this case runs on POSIX only.
+  it.skipIf(process.platform === 'win32')('keeps old versions as real directories when the occupancy registry is a link to nothing', () => {
+    createFakeVersion('4.4.1');
+    createFakeVersion('4.4.2');
+    createFakeVersion('4.4.3');
+    // The registry may hold the record of a live session pinned to 4.4.1, but it
+    // sits behind a link whose target is offline, so occupancy is unknown.
+    const omcDir = join(fakeHome, '.claude', '.omc');
+    mkdirSync(omcDir, { recursive: true });
+    symlinkSync(join(tmpDir, 'offline-volume'), join(omcDir, 'cache-occupancy'));
+
+    runSessionStart();
+
+    const v1Stat = lstatSync(join(fakeCacheBase, '4.4.1'));
+    expect(v1Stat.isSymbolicLink()).toBe(false);
+    expect(v1Stat.isDirectory()).toBe(true);
+    expect(existsSync(join(fakeCacheBase, '4.4.1', 'scripts', 'run.cjs'))).toBe(true);
+  });
+
+  // A record of another host names its plugin root as that host sees it; a profile mounted under another path there gives a spelling that matches
+  // no version here, so the version that host still uses cannot be told and nothing is replaced by a link.
+  it('keeps old versions as real directories while a record of another host names a root that lies in no cache here', () => {
+    createFakeVersion('4.4.1');
+    createFakeVersion('4.4.2');
+    createFakeVersion('4.4.3');
+    const registry = join(fakeHome, '.claude', '.omc', 'cache-occupancy');
+    mkdirSync(registry, { recursive: true });
+    writeFileSync(join(registry, `${'a'.repeat(64)}.json`), JSON.stringify({
+      version: 1,
+      pid: 999999,
+      processStartIdentity: 'start',
+      pluginRoot: '/Users/b/.claude/plugins/cache/omc/oh-my-claudecode/4.4.1',
+      host: 'another-machine|id|pid:[4026539999]',
+      updatedAt: new Date().toISOString(),
+    }));
+
+    runSessionStart();
+
+    const v1Stat = lstatSync(join(fakeCacheBase, '4.4.1'));
+    expect(v1Stat.isSymbolicLink()).toBe(false);
+    expect(existsSync(join(fakeCacheBase, '4.4.1', 'scripts', 'run.cjs'))).toBe(true);
+  });
+
+  // The signal stops every change of a cached version, not one branch: an entry that is a link already (to 4.4.2) is repointed to the newest version by
+  // another branch than a real directory is replaced by a link, and it is as much a change of what the other host still reads.
+  it('does not repoint a version that is a link already while a record of another host names a root that lies in no cache here', () => {
+    createFakeVersion('4.4.2');
+    createFakeVersion('4.4.3');
+    symlinkSync('4.4.2', join(fakeCacheBase, '4.4.1'));
+    const registry = join(fakeHome, '.claude', '.omc', 'cache-occupancy');
+    mkdirSync(registry, { recursive: true });
+    writeFileSync(join(registry, `${'a'.repeat(64)}.json`), JSON.stringify({
+      version: 1,
+      pid: 999999,
+      processStartIdentity: 'start',
+      pluginRoot: '/Users/b/.claude/plugins/cache/omc/oh-my-claudecode/4.4.1',
+      host: 'another-machine|id|pid:[4026539999]',
+      updatedAt: new Date().toISOString(),
+    }));
+
+    runSessionStart();
+
+    expect(lstatSync(join(fakeCacheBase, '4.4.1')).isSymbolicLink()).toBe(true);
+    expect(readlinkSync(join(fakeCacheBase, '4.4.1'))).toBe('4.4.2');
+  });
+
+  it('repoints a version that is a link already when no record stops the cleanup', () => {
+    createFakeVersion('4.4.2');
+    createFakeVersion('4.4.3');
+    symlinkSync('4.4.2', join(fakeCacheBase, '4.4.1'));
+
+    runSessionStart();
+
+    expect(readlinkSync(join(fakeCacheBase, '4.4.1'))).toBe('4.4.3');
+  });
+
   it('with only 2 versions, no symlinks are created', () => {
     createFakeVersion('4.4.2');
     createFakeVersion('4.4.3');

@@ -24,6 +24,8 @@ import {
   runWorkerLaunchBootstrap,
   readAndConsumeWorkerLaunchDescriptor,
   retireWorkerLaunchAttempt,
+  addToWorkerLaunchFencedCapture,
+  discardWorkerLaunchFencedCapture,
   retireAndCleanupCurrentWorkerLaunchAttempt,
   terminateWorkerLaunchProvider,
   revokeWorkerLaunchAttempt,
@@ -32,7 +34,7 @@ import {
   buildProviderSpawnInvocation,
   buildProviderSpawnEnvironment,
   materializeProviderSpawnInvocation,
-  quoteWindowsCreateProcessArgument,
+  workerSupervisorCommand,
 } from '../worker-launch-ack.js';
 import type { WorkerLaunchBootstrapSpec } from '../worker-launch-ack.js';
 import {
@@ -112,14 +114,14 @@ afterEach(async () => {
   cwd = '';
 });
 
-async function attempt() {
+async function attempt(paneId = '%2') {
   cwd = await createFixture('worker-launch-ack-');
   return prepareWorkerLaunchAttempt({
     cwd,
     teamName: 'launch-team',
     workerName: 'worker-1',
     instanceId: randomUUID(),
-    paneId: '%2',
+    paneId,
     provider: 'codex',
     runtimeCliPath: '/runtime-cli.cjs',
   });
@@ -617,20 +619,27 @@ describe('worker launch acknowledgement', () => {
     }
   });
 
-  it('kills provider descendants when the provider exits after start publication', async () => {
-    const launchAttempt = await attempt();
+  it.each(['%2', 'w123:p456'])('kills provider descendants when the provider exits after start publication (%s)', async (paneId) => {
+    const launchAttempt = await attempt(paneId);
     const childPidPath = join(cwd, 'early-exit-child-pid');
     const providerReadyPath = join(cwd, 'early-exit-provider-ready');
     const providerStopPath = join(cwd, 'early-exit-provider-stop');
+    const childScript = [
+      "const fs=require('node:fs')",
+      ...(paneId === 'w123:p456' ? ["process.on('SIGTERM',()=>{})"] : []),
+      `fs.writeFileSync(${JSON.stringify(childPidPath)},JSON.stringify({parent:process.ppid,child:process.pid}))`,
+      `fs.writeFileSync(${JSON.stringify(providerReadyPath)},'ready')`,
+      'setInterval(()=>{},1000)',
+    ].join(';');
     const providerScript = [
       "const fs=require('node:fs')",
       "const cp=require('node:child_process')",
-      "const child=cp.spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{stdio:'ignore'});child.unref()",
-      `child.once('spawn',()=>fs.writeFileSync(${JSON.stringify(childPidPath)},JSON.stringify({parent:process.pid,child:child.pid})))`,
-      `child.once('spawn',()=>fs.writeFileSync(${JSON.stringify(providerReadyPath)},'ready'))`,
-      `const timer=setInterval(()=>{if(fs.existsSync(${JSON.stringify(providerStopPath)})){clearInterval(timer);process.exit(0)}},5)`,
+      `const child=cp.spawn(process.execPath,['-e',${JSON.stringify(childScript)}],{stdio:'ignore'});child.unref()`,
+      `const timer=setInterval(()=>{if(fs.existsSync(${JSON.stringify(providerReadyPath)})&&fs.existsSync(${JSON.stringify(providerStopPath)})){clearInterval(timer);process.exit(0)}},5)`,
     ].join(';');
     let bootstrap: ReturnType<typeof runWorkerLaunchBootstrap> | undefined;
+    let bootstrapSettled = false;
+    let ownedGroup: ReturnType<typeof captureOwnedProcessGroup> = null;
     try {
       bootstrap = runWorkerLaunchBootstrap(buildWorkerLaunchBootstrapSpec(
         launchAttempt,
@@ -638,6 +647,7 @@ describe('worker launch acknowledgement', () => {
         cwd,
         { releaseAfterSpawn: true },
       ));
+      void bootstrap.then(() => { bootstrapSettled = true; }, () => { bootstrapSettled = true; });
       await expect(awaitWorkerLaunchAcknowledgement(launchAttempt, {
         timeoutMs: LAUNCH_WAIT_TIMEOUT_MS,
         pollIntervalMs: 5,
@@ -652,8 +662,12 @@ describe('worker launch acknowledgement', () => {
       const pids = JSON.parse(await readFile(childPidPath, 'utf8')) as { parent: number; child: number };
       expect(pids.parent).toBeGreaterThan(0);
       expect(pids.child).toBeGreaterThan(0);
+      const started = JSON.parse(await readFile(launchAttempt.startedPath, 'utf8')) as { pid: number };
+      ownedGroup = captureOwnedProcessGroup(started.pid);
+      expect(ownedGroup?.processGroupId).toBe(started.pid);
       await writeFile(providerStopPath, 'stop', 'utf8');
 
+      await vi.waitFor(() => expect(bootstrapSettled).toBe(true), { timeout: LAUNCH_WAIT_TIMEOUT_MS, interval: 20 });
       await expect(bootstrap).resolves.toEqual({ outcome: 'ran', exitCode: 0, signal: null });
       await vi.waitFor(() => {
         expect(isProcessAlive(pids.parent)).toBe(false);
@@ -677,7 +691,28 @@ describe('worker launch acknowledgement', () => {
     } finally {
       await writeFile(providerStopPath, 'stop', 'utf8').catch(() => undefined);
       await terminateWorkerLaunchProvider(launchAttempt, 2_000).catch(() => false);
-      await bootstrap?.catch(() => undefined);
+      if (ownedGroup && ownedGroup.processGroupId === ownedGroup.pid) {
+        await terminateOwnedProcessGroup({
+          pid: ownedGroup.pid,
+          expectedStartIdentity: ownedGroup.processStartIdentity,
+          processGroupId: ownedGroup.processGroupId,
+          deadlineAt: new Date(Date.now() + 2_000).toISOString(),
+          force: true,
+        }).catch(() => undefined);
+      }
+      // Dispose of descendants even when the production cleanup under test fails.
+      const pids = await readFile(childPidPath, 'utf8')
+        .then(raw => JSON.parse(raw) as { parent: number; child: number })
+        .catch(() => undefined);
+      for (const pid of [pids?.child, pids?.parent]) {
+        if (pid && pid !== process.pid && isProcessAlive(pid)) {
+          try { process.kill(pid, 'SIGKILL'); } catch { /* Already exited. */ }
+        }
+      }
+      if (bootstrap) {
+        await vi.waitFor(() => expect(bootstrapSettled).toBe(true), { timeout: 2_000, interval: 20 });
+        await bootstrap.catch(() => undefined);
+      }
     }
   });
 
@@ -848,9 +883,145 @@ describe('worker launch acknowledgement', () => {
       provider: accepted.provider, runtimeCliPath: accepted.runtimeCliPath,
     });
     const cleanup = vi.fn(async () => true);
-    await expect(retireAndCleanupCurrentWorkerLaunchAttempt(accepted, 'stale_cleanup', cleanup)).resolves.toBe(false);
-    await expect(retireAndCleanupCurrentWorkerLaunchAttempt(successor, 'expected_only_cleanup', cleanup)).resolves.toBe(false);
+    const beforeProviderTermination = vi.fn(async () => undefined);
+    await expect(retireAndCleanupCurrentWorkerLaunchAttempt(accepted, 'stale_cleanup', cleanup, beforeProviderTermination)).resolves.toBe(false);
+    await expect(retireAndCleanupCurrentWorkerLaunchAttempt(successor, 'expected_only_cleanup', cleanup, beforeProviderTermination)).resolves.toBe(false);
     expect(cleanup).not.toHaveBeenCalled();
+    expect(beforeProviderTermination).not.toHaveBeenCalled(); // only the path that reaches the termination runs it
+  });
+
+  it('runs the hook before the provider termination once the retirement is recorded, ahead of the cleanup, and an error it throws changes nothing', async () => {
+    const launchAttempt = await attempt();
+    const expected = JSON.parse(await readFile(launchAttempt.expectedPath, 'utf8'));
+    await writeFile(launchAttempt.ackPath, JSON.stringify({ ...expected, kind: 'worker_launch_ack', written_at: new Date().toISOString() }), 'utf8');
+    await expect(awaitWorkerLaunchAcknowledgement(launchAttempt, { timeoutMs: 500, pollIntervalMs: 5 })).resolves.toEqual({ ok: true });
+    await writeFile(`${launchAttempt.startedPath}.terminal`, JSON.stringify({ ...expected,
+      kind: 'worker_launch_provider_terminal', outcome: 'exit', cleanup_verified: true,
+      pid: 999_999, process_start_identity: '1',
+      ...(process.platform !== 'win32' ? { process_group_id: 999_999 } : {}),
+      written_at: new Date().toISOString() }), 'utf8');
+    const order: string[] = [];
+    const beforeProviderTermination = vi.fn(async () => {
+      order.push(`hook (retirement recorded: ${existsSync(`${launchAttempt.decisionPath}.retired`)})`);
+      throw new Error('the read failed');
+    });
+    let cleanups = 0;
+    const cleanup = vi.fn(async () => {
+      order.push('cleanup');
+      cleanups += 1;
+      return cleanups > 1;
+    });
+    await expect(retireAndCleanupCurrentWorkerLaunchAttempt(launchAttempt, 'hook_order', cleanup, beforeProviderTermination)).resolves.toBe(false);
+    expect(order).toEqual(['hook (retirement recorded: true)', 'cleanup']);
+    expect(beforeProviderTermination).toHaveBeenCalledOnce();
+    // the retirement is recorded now and the cleanup is not complete (a shutdown that is retried): the hook runs again, before the provider is terminated
+    await expect(retireAndCleanupCurrentWorkerLaunchAttempt(launchAttempt, 'hook_order', cleanup, beforeProviderTermination)).resolves.toBe(true);
+    expect(order).toEqual(['hook (retirement recorded: true)', 'cleanup', 'hook (retirement recorded: true)', 'cleanup']);
+    expect(beforeProviderTermination).toHaveBeenCalledTimes(2);
+  });
+
+  // The capture the hook takes right before the provider is terminated is persisted before the termination: a leader interrupted between the
+  // termination and the cleanup would otherwise lose it, and a retry (the provider gone) could only read a tree without the descendants that left
+  // its process group.
+  it('persists what the hook returned before the provider is terminated, hands it back to the hook of a retry, and removes it once the cleanup succeeded', async () => {
+    const launchAttempt = await attempt();
+    const expected = JSON.parse(await readFile(launchAttempt.expectedPath, 'utf8'));
+    await writeFile(launchAttempt.ackPath, JSON.stringify({ ...expected, kind: 'worker_launch_ack', written_at: new Date().toISOString() }), 'utf8');
+    await expect(awaitWorkerLaunchAcknowledgement(launchAttempt, { timeoutMs: 500, pollIntervalMs: 5 })).resolves.toEqual({ ok: true });
+    await writeFile(`${launchAttempt.startedPath}.terminal`, JSON.stringify({ ...expected,
+      kind: 'worker_launch_provider_terminal', outcome: 'exit', cleanup_verified: true,
+      pid: 999_999, process_start_identity: '1',
+      ...(process.platform !== 'win32' ? { process_group_id: 999_999 } : {}),
+      written_at: new Date().toISOString() }), 'utf8');
+    const captured = { panePid: 4000, pids: [4001], startIdentities: [[4001, 'start-4001']] };
+    const capturePath = `${launchAttempt.decisionPath}.retired.fenced-capture`;
+    const seen: unknown[] = [];
+    const hook = vi.fn(async (persisted?: unknown) => {
+      seen.push(persisted);
+      return persisted === undefined ? captured : undefined;
+    });
+    let onDiskAtCleanup: unknown;
+    let cleanups = 0;
+    const cleanup = vi.fn(async () => {
+      onDiskAtCleanup = existsSync(capturePath) ? (JSON.parse(await readFile(capturePath, 'utf8')) as { capture: unknown }).capture : null;
+      cleanups += 1;
+      return cleanups > 1; // the leader is interrupted after the provider is gone: the first cleanup does not complete
+    });
+    await expect(retireAndCleanupCurrentWorkerLaunchAttempt(launchAttempt, 'persist_capture', cleanup, hook)).resolves.toBe(false);
+    expect(onDiskAtCleanup).toEqual(captured); // written before the provider was terminated, so it is there when the cleanup runs
+    expect(existsSync(capturePath)).toBe(true);
+    await expect(retireAndCleanupCurrentWorkerLaunchAttempt(launchAttempt, 'persist_capture', cleanup, hook)).resolves.toBe(true);
+    expect(seen).toEqual([undefined, captured]); // the retry gets the capture of the first run back
+    expect(existsSync(capturePath)).toBe(false);
+  });
+
+  it('adds to the persisted capture without dropping what it holds or repeating it, and refuses a capture that is not a list or is of another attempt', async () => {
+    const launchAttempt = await attempt();
+    const capturePath = `${launchAttempt.decisionPath}.retired.fenced-capture`;
+    const first = { panePid: 4000, pids: [4001], startIdentities: [[4001, 'start-4001']] };
+    const second = { panePid: 4000, pids: [4001, 4002], startIdentities: [[4001, 'start-4001'], [4002, null]] };
+    const held = async (): Promise<unknown> => (JSON.parse(await readFile(capturePath, 'utf8')) as { capture: unknown }).capture;
+    await expect(addToWorkerLaunchFencedCapture(launchAttempt, [first])).resolves.toBe(true);
+    await expect(held()).resolves.toEqual([first]);
+    await expect(addToWorkerLaunchFencedCapture(launchAttempt, [second, first])).resolves.toBe(true);
+    await expect(held()).resolves.toEqual([first, second]);
+    await expect(addToWorkerLaunchFencedCapture(launchAttempt, [first])).resolves.toBe(true);
+    await expect(held()).resolves.toEqual([first, second]);
+    // not a list, or the record of another attempt: nothing is overwritten, and the caller is told
+    await writeFile(capturePath, JSON.stringify({ kind: 'worker_launch_fenced_capture', capture: first }), 'utf8');
+    await expect(addToWorkerLaunchFencedCapture(launchAttempt, [second])).resolves.toBe(false);
+    await expect(readFile(capturePath, 'utf8')).resolves.toContain('"capture":{');
+    await writeFile(capturePath, '{not json', 'utf8');
+    await expect(addToWorkerLaunchFencedCapture(launchAttempt, [second])).resolves.toBe(false);
+  });
+
+  it('discards a persisted capture of an attempt that was not retired, and keeps it once the attempt is retired', async () => {
+    const launchAttempt = await attempt();
+    const capturePath = `${launchAttempt.decisionPath}.retired.fenced-capture`;
+    await expect(addToWorkerLaunchFencedCapture(launchAttempt, [{ panePid: 4000, pids: [4001], startIdentities: [[4001, 'start-4001']] }])).resolves.toBe(true);
+    await discardWorkerLaunchFencedCapture(launchAttempt);
+    expect(existsSync(capturePath)).toBe(false);
+    await discardWorkerLaunchFencedCapture(launchAttempt); // nothing there: no error
+    await expect(addToWorkerLaunchFencedCapture(launchAttempt, [{ panePid: 4000, pids: [4001], startIdentities: [[4001, 'start-4001']] }])).resolves.toBe(true);
+    await writeFile(`${launchAttempt.decisionPath}.retired`, '{}', 'utf8'); // the provider is being terminated: a retry needs the capture
+    await discardWorkerLaunchFencedCapture(launchAttempt);
+    expect(existsSync(capturePath)).toBe(true);
+  });
+
+  it('replaces the persisted capture with what the hook returns, and does not terminate the provider when that cannot be written', async () => {
+    const launchAttempt = await attempt();
+    const expected = JSON.parse(await readFile(launchAttempt.expectedPath, 'utf8'));
+    await writeFile(launchAttempt.ackPath, JSON.stringify({ ...expected, kind: 'worker_launch_ack', written_at: new Date().toISOString() }), 'utf8');
+    await expect(awaitWorkerLaunchAcknowledgement(launchAttempt, { timeoutMs: 500, pollIntervalMs: 5 })).resolves.toEqual({ ok: true });
+    await writeFile(`${launchAttempt.startedPath}.terminal`, JSON.stringify({ ...expected,
+      kind: 'worker_launch_provider_terminal', outcome: 'exit', cleanup_verified: true,
+      pid: 999_999, process_start_identity: '1',
+      ...(process.platform !== 'win32' ? { process_group_id: 999_999 } : {}),
+      written_at: new Date().toISOString() }), 'utf8');
+    const capturePath = `${launchAttempt.decisionPath}.retired.fenced-capture`;
+    const early = { panePid: 4000, pids: [4001], startIdentities: [[4001, 'start-4001']] };
+    const fenced = { panePid: 4000, pids: [4001, 4002], startIdentities: [[4001, 'start-4001'], [4002, 'start-4002']] };
+    await expect(addToWorkerLaunchFencedCapture(launchAttempt, [early])).resolves.toBe(true);
+    const seen: unknown[] = [];
+    let onDiskAtCleanup: unknown;
+    const cleanup = vi.fn(async () => {
+      onDiskAtCleanup = (JSON.parse(await readFile(capturePath, 'utf8')) as { capture: unknown }).capture;
+      return false;
+    });
+    await expect(retireAndCleanupCurrentWorkerLaunchAttempt(launchAttempt, 'replace_capture', cleanup, async (persisted) => {
+      seen.push(persisted);
+      return [early, fenced];
+    })).resolves.toBe(false);
+    expect(seen).toEqual([[early]]); // what was persisted before is handed to the hook
+    expect(onDiskAtCleanup).toEqual([early, fenced]); // and what the hook returns replaces it
+    expect(cleanup).toHaveBeenCalledOnce();
+
+    // a capture that cannot be written (a directory is in the way) stops the retirement before the provider is terminated and before the cleanup
+    await rm(capturePath, { force: true });
+    await mkdir(join(capturePath, 'occupied'), { recursive: true });
+    const skipped = vi.fn(async () => true);
+    await expect(retireAndCleanupCurrentWorkerLaunchAttempt(launchAttempt, 'replace_capture', skipped, async () => [fenced])).resolves.toBe(false);
+    expect(skipped).not.toHaveBeenCalled();
   });
 
   it('reuses exact durable cleanup-complete evidence without touching a successor or pane again', async () => {
@@ -3276,15 +3447,6 @@ describe('worker launch acknowledgement', () => {
     }
   });
 
-  it('quotes exact Windows CreateProcess arguments', () => {
-    expect(quoteWindowsCreateProcessArgument('')).toBe('""');
-    expect(quoteWindowsCreateProcessArgument('plain')).toBe('"plain"');
-    expect(quoteWindowsCreateProcessArgument('two words')).toBe('"two words"');
-    expect(quoteWindowsCreateProcessArgument('C:\\path with space\\')).toBe('"C:\\path with space\\\\"');
-    expect(quoteWindowsCreateProcessArgument('say "hello"')).toBe('"say \\"hello\\""');
-    expect(() => quoteWindowsCreateProcessArgument('bad\r\narg')).toThrow('worker_launch_provider_argv_invalid');
-  });
-
   it('rejects substituted authority fields and descriptor symlinks', async () => {
     const launchAttempt = await attempt();
     const materialized = await materializeWorkerLaunchTransport({ attempt: launchAttempt, providerArgv: ['codex'], cwd });
@@ -3413,5 +3575,52 @@ describe('worker launch acknowledgement', () => {
       'win32',
       ['SYSTEMROOT'],
     )).toThrow('worker_launch_env_passthrough_key_reserved');
+  });
+
+  it('recognizes herdr pane IDs without matching tmux or invalid IDs', async () => {
+    const paneIdModule = await import('../pane-id.js');
+    const { isHerdrPaneId } = paneIdModule;
+
+    // Test herdr pane ID (format: w<id>:p<id>)
+    expect(isHerdrPaneId('w123:p456')).toBe(true);
+    expect(isHerdrPaneId('w0:p0')).toBe(true);
+    expect(isHerdrPaneId('wABC:pDEF')).toBe(true);
+
+    // Test tmux pane ID (format: %<id>)
+    expect(isHerdrPaneId('%2')).toBe(false);
+    expect(isHerdrPaneId('%0')).toBe(false);
+
+    // Test invalid inputs
+    expect(isHerdrPaneId('invalid')).toBe(false);
+    expect(isHerdrPaneId('w123')).toBe(false);
+    expect(isHerdrPaneId('p456')).toBe(false);
+    expect(isHerdrPaneId('')).toBe(false);
+    expect(isHerdrPaneId(undefined)).toBe(false);
+
+  });
+
+  it('uses a foreground bash supervisor for Linux tty herdr workers', () => {
+    const args = ['/tmp/worker wrapper.sh', 'provider', 'argument with spaces', "quote'and;$literal"];
+    const supervisor = workerSupervisorCommand('/bin/sh', args, 'w123:p456', 'linux', true);
+    expect(supervisor.command).toBe('/bin/bash');
+    expect(supervisor.detached).toBe(false);
+    expect(supervisor.args.slice(-(args.length + 1))).toEqual(['/bin/sh', ...args]);
+  });
+
+  it.each([
+    { paneId: 'w123:p456', tty: false },
+    { paneId: '%2', tty: true },
+  ])('keeps a detached sh supervisor on Linux for $paneId with tty=$tty', ({ paneId, tty }) => {
+    const args = ['/tmp/worker wrapper.sh', 'provider', 'argument with spaces'];
+    expect(workerSupervisorCommand('/bin/sh', args, paneId, 'linux', tty)).toEqual({
+      command: '/bin/sh', args, detached: true,
+    });
+  });
+
+  it.each(['w123:p456', '%2', undefined])('leaves Windows supervisor commands unchanged for %s', (paneId) => {
+    const args = ['-NoProfile', '-Command', 'provider argument'];
+    expect(workerSupervisorCommand('powershell.exe', args, paneId, 'win32', true)).toEqual({
+      command: 'powershell.exe', args, detached: false,
+    });
   });
 });

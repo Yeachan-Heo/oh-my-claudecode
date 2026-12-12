@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -45,6 +45,25 @@ function fixture() {
   const statePath = join(dir, 'state', 'autopilot-state.json');
   mkdirSync(join(dir, 'state'), { recursive: true });
   return { dir, statePath, lockPath: `${statePath}.mutation.lock` };
+}
+
+/**
+ * Run the recovery of a state file in a child process, so that a journal at a pipe that made it wait would end the child at the
+ * timeout instead of hanging the run. Returns the status (null when the timeout ended the child), the output and the reason of a failure.
+ */
+function recoverInChild(modulePath: string, statePath: string): { status: number | null; stdout: string; detail: string } {
+  const journalPath = `${statePath}.emergency-journal.json`;
+  const script =
+    `const { existsSync } = await import('node:fs');\n` +
+    `const { recoverEmergencyStateFile } = await import(${JSON.stringify(pathToFileURL(modulePath).href)});\n` +
+    `const recovered = recoverEmergencyStateFile(${JSON.stringify(statePath)});\n` +
+    `process.stdout.write(JSON.stringify({ recovered, journalLeft: existsSync(${JSON.stringify(journalPath)}) }));`;
+  const run = spawnSync(process.execPath, ['--input-type=module', '--eval', script], {
+    encoding: 'utf8',
+    env: { PATH: process.env.PATH ?? '', HOME: process.env.HOME ?? '' },
+    timeout: 30000,
+  });
+  return { status: run.status, stdout: run.stdout, detail: run.error?.message ?? run.stderr };
 }
 
 afterEach(() => {
@@ -243,5 +262,27 @@ describe.each(modules)('guarded emergency recovery claim (%s)', (modulePath) => 
     expect(recovery.recoverEmergencyStateFile(statePath)).toBe(true);
     expect(existsSync(claimPath)).toBe(false);
     expect(JSON.parse(readFileSync(statePath, 'utf8'))).toEqual({ active: false, run: 'recovered' });
+  });
+
+  it.skipIf(process.platform === 'win32')('a journal at a named pipe is read as no journal, without waiting for a writer, as a corrupt regular journal is', () => {
+    const { statePath } = fixture();
+    const raw = JSON.stringify({ active: true, run: 'original' });
+    writeFileSync(statePath, raw);
+    execFileSync('mkfifo', [`${statePath}.emergency-journal.json`]);
+    const run = recoverInChild(modulePath, statePath);
+    expect(run.status, `the recovery returns (a read that waits for a writer never ends): ${run.detail}`).toBe(0);
+    expect(JSON.parse(run.stdout)).toEqual({ recovered: true, journalLeft: false });
+    expect(readFileSync(statePath, 'utf8')).toBe(raw);
+  });
+
+  it('a corrupt regular journal is read as no journal and removed, the state file is kept (control)', () => {
+    const { statePath } = fixture();
+    const raw = JSON.stringify({ active: true, run: 'original' });
+    writeFileSync(statePath, raw);
+    writeFileSync(`${statePath}.emergency-journal.json`, 'not json', 'utf8');
+    const run = recoverInChild(modulePath, statePath);
+    expect(run.status, `the recovery returns: ${run.detail}`).toBe(0);
+    expect(JSON.parse(run.stdout)).toEqual({ recovered: true, journalLeft: false });
+    expect(readFileSync(statePath, 'utf8')).toBe(raw);
   });
 });

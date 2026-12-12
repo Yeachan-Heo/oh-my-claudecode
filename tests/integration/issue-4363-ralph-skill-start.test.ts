@@ -9,7 +9,7 @@
  */
 
 import { randomUUID } from 'node:crypto';
-import { mkdtempSync, rmSync, existsSync, readFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, existsSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it, expect, beforeAll, afterAll, afterEach } from 'vitest';
@@ -33,6 +33,8 @@ const sessionId = 'test-ralph-skill-' + randomUUID().slice(0, 8);
 
 function fixture() {
   const directory = mkdtempSync(join(tmpdir(), 'omc-ralph-skill-fixture-'));
+  // A repository root: the hooks resolve state to <repo>/.omc, not to ~/.omc as for a plain directory.
+  mkdirSync(join(directory, '.git'));
   created.push(directory);
   return directory;
 }
@@ -91,7 +93,7 @@ function invokeHook(
  * Read ralph state from disk
  */
 function readRalphState(directory: string) {
-  const statePath = join(directory, '.omc', 'state', 'sessions', sessionId, 'ralph.json');
+  const statePath = join(directory, '.omc', 'state', 'sessions', sessionId, 'ralph-state.json');
   if (!existsSync(statePath)) {
     return null;
   }

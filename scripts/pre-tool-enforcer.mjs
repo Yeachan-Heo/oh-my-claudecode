@@ -6,13 +6,14 @@
  * Cross-platform: Windows, macOS, Linux
  */
 
-import { appendFileSync, closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, renameSync, writeFileSync } from 'fs';
+import { closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, readlinkSync, realpathSync, renameSync, statSync, writeFileSync } from 'fs';
 import { createHash } from 'crypto';
-import { dirname, join, resolve, basename } from 'path';
+import { delimiter, dirname, join, resolve, basename, relative, isAbsolute, parse, sep } from 'path';
 import { homedir } from 'os';
 import { execFileSync } from 'child_process';
 import { fileURLToPath, pathToFileURL } from 'url';
 import { getClaudeConfigDir } from './lib/config-dir.mjs';
+import { choiceOf, scoreOf } from './lib/jev-answers.mjs';
 import { stripLeadingUtf8Bom } from './lib/utf8-bom.mjs';
 import { encodeProjectPath } from './lib/encode-project-path.mjs';
 import { evaluateAgentHeavyPreflight } from './lib/pre-tool-enforcer-preflight.mjs';
@@ -20,16 +21,23 @@ import { evaluateForceAgentDelegation } from './lib/force-agent-delegation-prefl
 import { evaluateReadBudget } from './lib/read-budget-preflight.mjs';
 import { resolveOmcStateRoot, resolveSessionStatePathsForHook } from './lib/state-root.mjs';
 import { readStdin } from './lib/stdin.mjs';
+import { appendRegularFile } from './lib/regular-file.mjs';
 import { resolveConfiguredAgentModel } from './lib/agent-model-config.mjs';
 import { BOUNDED_GIT_TIMEOUT_MS } from './lib/bounded-git-timeout.mjs';
 import { isSkillVisibleToUser } from './lib/skill-entitlements.mjs';
-import { isJevAppliedLogEnabled, isJevShadowOptedIn, jevNoulOf, recordJevApplied, recordJevShadow, setJevHookContext, setJevSessionId } from './lib/jev-shadow.mjs';
-import { resolveExcerptChars, resolveJevLogMaxBytes, rotateJevLog } from './jev-resolve.mjs';
+import { isJevAppliedLogEnabled, isJevShadowOptedIn, jevModeFor, jevNoulOf, recordJevApplied, recordJevShadow, setJevHookContext, setJevSessionId } from './lib/jev-shadow.mjs';
+import { pointerSecretPath } from './lib/jev-pointer-secret-path.mjs';
+import { agentLimit, poolDir, poolEnabled, readPoolState, refusalText, reserveAgent, writePoolRow } from './lib/jev-pool.mjs';
+import { isTruthyProviderFlag } from './lib/provider-env-helpers.mjs';
+import { isJevLogContextEnabled, isJevRowTelemetryEnabled, JEV_ROW_NO_ANSWER, jevLogContextOf, resolveExcerptChars, resolveJevLogMaxBytes, rotateJevLog } from './jev-resolve.mjs';
+import { denialMarker, denialStateFileName, isDenialSwitchOn, registerDenial } from './lib/jev-denial-counter.mjs';
+import { JEV_POINTS } from './lib/jev-points.mjs';
+import { loadContextText } from './lib/context-text-loader.mjs';
 
 // Inlined from src/config/models.ts — avoids a dist/ import so the hook works
 // before a build and stays consistent with the TypeScript source.
 function isProviderSpecificModelId(modelId) {
-  if (/^((us|eu|ap|global)\.anthropic\.|anthropic\.claude)/i.test(modelId)) return true;
+  if (/^((us|eu|ap|apac|global)\.anthropic\.|anthropic\.claude)/i.test(modelId)) return true;
   if (/^arn:aws(-[^:]+)?:bedrock:/i.test(modelId)) return true;
   if (modelId.toLowerCase().startsWith('vertex_ai/')) return true;
   return false;
@@ -40,10 +48,25 @@ function hasExtendedContextSuffix(modelId) {
 function isSubagentSafeModelId(modelId) {
   return isProviderSpecificModelId(modelId) && !hasExtendedContextSuffix(modelId);
 }
+// Mirrors src/config/models.ts isAltProviderModelId.
+// Some providers publish models whose full id carries a context suffix (for example
+// `acme-large[1m]`): there the suffix is part of the model name, not a context-window flag as
+// with Anthropic. The gate must not reject such ids when the process talks to a non-Claude
+// provider (other than Bedrock and Vertex). Opt-in: only ids that start with a prefix listed in
+// OMC_PROVIDER_MODEL_PREFIXES (comma-separated, case-insensitive) qualify; without the variable
+// the gate behaves as before.
+function isAltProviderModelId(modelId) {
+  const prefixes = (process.env.OMC_PROVIDER_MODEL_PREFIXES || '')
+    .split(',').map((p) => p.trim()).filter(Boolean);
+  return prefixes.some((prefix) => new RegExp(
+    `^${prefix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}[A-Za-z0-9][A-Za-z0-9._-]*(\\[\\d+[mk]\\])?$`, 'i',
+  ).test(modelId))
+    && isNonClaudeProviderEnv() && !isBedrockProviderEnv() && !isVertexProviderEnv();
+}
 function isBedrockProviderEnv() {
-  if (process.env.CLAUDE_CODE_USE_BEDROCK === '1') return true;
+  if (isTruthyProviderFlag(process.env.CLAUDE_CODE_USE_BEDROCK)) return true;
   const modelId = process.env.CLAUDE_MODEL || process.env.ANTHROPIC_MODEL || '';
-  if (/^((us|eu|ap|global)\.anthropic\.|anthropic\.claude)/i.test(modelId)) return true;
+  if (/^((us|eu|ap|apac|global)\.anthropic\.|anthropic\.claude)/i.test(modelId)) return true;
   if (
     /^arn:aws(-[^:]+)?:bedrock:/i.test(modelId)
     && /:(inference-profile|application-inference-profile)\//i.test(modelId)
@@ -54,7 +77,7 @@ function isBedrockProviderEnv() {
   return false;
 }
 function isVertexProviderEnv() {
-  if (process.env.CLAUDE_CODE_USE_VERTEX === '1') return true;
+  if (isTruthyProviderFlag(process.env.CLAUDE_CODE_USE_VERTEX)) return true;
   const modelId = process.env.CLAUDE_MODEL || process.env.ANTHROPIC_MODEL || '';
   return !!modelId && modelId.toLowerCase().startsWith('vertex_ai/');
 }
@@ -72,20 +95,72 @@ function isConfigForceInheritProxyEnv() {
   const config = loadOmcConfig();
   return config.routing?.forceInherit === true && !hasNormalClaudeActiveModel();
 }
-function isNonClaudeProviderEnv() {
+// A base URL is Anthropic's when its host is anthropic.com or ends in .anthropic.com: the host
+// is parsed (scheme optional, port and credentials ignored) and compared without case, never
+// matched as a substring of the URL. A URL that does not parse is not Anthropic's.
+function isAnthropicBaseUrl(baseUrl) {
+  const text = String(baseUrl).trim();
+  try {
+    const host = new URL(/^[a-z][a-z0-9+.-]*:\/\//i.test(text) ? text : `https://${text}`).hostname.toLowerCase().replace(/\.$/, '');
+    return host === 'anthropic.com' || host.endsWith('.anthropic.com');
+  } catch {
+    return false;
+  }
+}
+// forNamedGate: provider detection as in src/config/models.ts, which only the named-model gate
+// asks for (the proxy mapping check and the forceInherit gate keep the plain rules). The model
+// values it reads are the session model (CLAUDE_MODEL, then ANTHROPIC_MODEL) and, when neither
+// is set, the native default of each tier; all of them go through isNonClaudeModelName.
+// OMC_MODEL_* is not read here: Claude Code does not read it.
+function isNonClaudeProviderEnv(forNamedGate = false) {
   if (isBedrockProviderEnv() || isVertexProviderEnv()) return true;
-  const modelId = process.env.CLAUDE_MODEL || process.env.ANTHROPIC_MODEL || '';
-  if (modelId && !modelId.toLowerCase().includes('claude')) return true;
+  if (forNamedGate) {
+    if (providerDetectionModelIds().some(isNonClaudeModelName)) return true;
+  } else {
+    const modelId = process.env.CLAUDE_MODEL || process.env.ANTHROPIC_MODEL || '';
+    if (modelId && !modelId.toLowerCase().includes('claude')) return true;
+  }
   const baseUrl = process.env.ANTHROPIC_BASE_URL || '';
-  if (baseUrl && !baseUrl.includes('anthropic.com')) return true;
+  if (baseUrl && !isAnthropicBaseUrl(baseUrl)) return true;
   return isConfigForceInheritProxyEnv();
 }
-function acceptsProxyAnthropicDefaultTierValue(key, value) {
+// A model name is not Claude's when it is a provider-specific ID (Bedrock, Vertex) or does not
+// contain "claude" and is not a native alias. The value is trimmed, a context suffix ([1m],
+// [200k]) is dropped and the case is ignored; a blank value is not a name.
+function isNonClaudeModelName(value) {
+  const name = String(value).trim().replace(/\[\d+[mk]\]$/i, '');
+  if (!name) return false;
+  if (isProviderSpecificModelId(name)) return true;
+  const lower = name.toLowerCase();
+  return !lower.includes('claude') && !TIER_ALIASES.has(lower);
+}
+// The model values that identify the provider: the first non-blank of CLAUDE_MODEL and
+// ANTHROPIC_MODEL; with neither, the first non-blank native default of each tier
+// (CLAUDE_CODE_BEDROCK_<TIER>_MODEL, then ANTHROPIC_DEFAULT_<TIER>_MODEL).
+// The session model as the provider checks of the Jev gates read it: the first non-blank of
+// CLAUDE_MODEL and ANTHROPIC_MODEL, trimmed ('' when neither is set).
+function normalizedSessionModelId() {
+  return [process.env.CLAUDE_MODEL, process.env.ANTHROPIC_MODEL].map((v) => (v || '').trim()).find(Boolean) || '';
+}
+function providerDetectionModelIds() {
+  const session = normalizedSessionModelId();
+  if (session) return [session];
+  return Object.values(TIER_TO_DEFAULT_ENV_KEYS_FOR_APPLIED_LOG)
+    .map((keys) => keys.map((key) => (process.env[key] || '').trim()).find(Boolean))
+    .filter(Boolean);
+}
+// Bedrock or Vertex, from a flag or, for the named-model gate, also from a model value that
+// identifies the provider (providerDetectionModelIds), normalized like isNonClaudeModelName.
+function isCloudProviderEnv(forNamedGate = false) {
+  if (isBedrockProviderEnv() || isVertexProviderEnv()) return true;
+  return forNamedGate
+    && providerDetectionModelIds().some((value) => isProviderSpecificModelId(value.replace(/\[\d+[mk]\]$/i, '')));
+}
+function acceptsProxyAnthropicDefaultTierValue(key, value, forNamedGate = false) {
   return key.startsWith('ANTHROPIC_DEFAULT_')
     && Boolean(value)
-    && isNonClaudeProviderEnv()
-    && !isBedrockProviderEnv()
-    && !isVertexProviderEnv();
+    && isNonClaudeProviderEnv(forNamedGate)
+    && !isCloudProviderEnv(forNamedGate);
 }
 const TIER_ALIASES = new Set(['sonnet', 'opus', 'haiku', 'fable']);
 function isTierAlias(modelId) {
@@ -121,10 +196,37 @@ const BUILTIN_TIER_MODEL_DEFAULTS = {
   opus:   'claude-opus-4-8',
   fable:  'claude-fable-5',
 };
-function resolveTierAliasToSafeModel(tierAlias) {
-  const keys = TIER_TO_DEFAULT_ENV_KEYS[(tierAlias || '').toLowerCase()];
+// The cloud family of a provider-specific model ID: 'vertex' for vertex_ai/..., 'bedrock' for the
+// other provider-specific IDs (region profiles, bare anthropic.claude, ARNs), null for anything else.
+function cloudFamilyOfModelId(modelId) {
+  const name = String(modelId).trim();
+  if (name.toLowerCase().startsWith('vertex_ai/')) return 'vertex';
+  return isProviderSpecificModelId(name) ? 'bedrock' : null;
+}
+// A native mapping of the other cloud than the one the session runs on (named by a flag or by the
+// session model) is not a mapping the provider can serve; with no cloud named, any family passes.
+function isMappingOfOtherCloud(modelId) {
+  const family = cloudFamilyOfModelId(modelId);
+  if (!family) return false;
+  // The flags and the session model, read normalized (trimmed, first non-blank, without a context
+  // suffix) as well as raw, so a padded or suffixed session ID names its cloud too.
+  const session = cloudFamilyOfModelId(normalizedSessionModelId().replace(/\[\d+[mk]\]$/i, ''));
+  const active = [
+    (isBedrockProviderEnv() || session === 'bedrock') && 'bedrock',
+    (isVertexProviderEnv() || session === 'vertex') && 'vertex',
+  ].filter(Boolean);
+  return active.length > 0 && !active.includes(family);
+}
+// nativeOnly skips OMC_SUBAGENT_MODEL: Claude Code does not read it, so it is no proof that
+// the provider serves the alias on a call. forNamedGate judges a plain ANTHROPIC_DEFAULT_* value
+// with the provider detection of the named-model gate, so the gate and its mapping agree.
+function resolveTierAliasToSafeModel(tierAlias, nativeOnly = false, forNamedGate = false) {
+  // Own keys only: an answer such as `constructor` or `__proto__` is not a tier.
+  const tier = (tierAlias || '').toLowerCase();
+  const keys = Object.hasOwn(TIER_TO_DEFAULT_ENV_KEYS, tier) ? TIER_TO_DEFAULT_ENV_KEYS[tier] : undefined;
   if (!keys) return '';
   for (const key of keys) {
+    if (nativeOnly && key === 'OMC_SUBAGENT_MODEL') continue;
     const value = (process.env[key] || '').trim();
     // CC-native vars (ANTHROPIC_DEFAULT_* and CLAUDE_CODE_BEDROCK_*) are read by CC's own
     // model resolution, which handles [1m] suffixes correctly for explicit model= calls.
@@ -133,7 +235,11 @@ function resolveTierAliasToSafeModel(tierAlias) {
     const isAnthropicDefaultTierVar = key.startsWith('ANTHROPIC_DEFAULT_');
     const isNativeCcVar = isAnthropicDefaultTierVar || key.startsWith('CLAUDE_CODE_BEDROCK_');
     const validator = isNativeCcVar ? isProviderSpecificModelId : isSubagentSafeModelId;
-    if (value && (validator(value) || acceptsProxyAnthropicDefaultTierValue(key, value))) return value;
+    if (nativeOnly && value && isNativeCcVar && isMappingOfOtherCloud(value)) return '';
+    if (value && (validator(value) || acceptsProxyAnthropicDefaultTierValue(key, value, forNamedGate))) return value;
+    // Claude Code uses the first native variable that is set: when that one is unusable, a later
+    // one is not what the alias resolves to (nativeOnly callers only).
+    if (nativeOnly && value && isNativeCcVar) return '';
   }
   return '';
 }
@@ -392,6 +498,71 @@ function buildCanonicalSkillRegistry() {
   return registry;
 }
 
+// Agent types the hook refuses: OMC_AGENT_TYPE_DENY is a comma-separated list, empty by default.
+// An entry matches a type without regard to letter case; an entry that starts with `=` matches
+// exactly, so a list can refuse `explore` while a differently cased user agent `Explore` passes.
+// OMC_AGENT_TYPE_DENY_MODE: off (default), shadow (log only), deny (refuse the call). Shadow and
+// deny log one row per Agent/Task call in agent-type.jsonl, so the allowed calls are counted too.
+// A call without subagent_type runs as general-purpose, so it is judged as general-purpose.
+const AGENT_TYPE_DENY_MODES = ['off', 'shadow', 'deny'];
+function agentTypeDenyList(env = process.env) {
+  return String(env.OMC_AGENT_TYPE_DENY ?? '').split(',').map((type) => type.trim()).filter(Boolean);
+}
+function isAgentTypeDenied(type, list) {
+  const lower = type.toLowerCase();
+  return list.some((entry) => (entry.startsWith('=') ? entry.slice(1).trim() === type : entry.toLowerCase() === lower));
+}
+function agentTypeDenyMode(env = process.env) {
+  const raw = String(env.OMC_AGENT_TYPE_DENY_MODE ?? '').trim();
+  const mode = raw.toLowerCase();
+  if (AGENT_TYPE_DENY_MODES.includes(mode)) return { mode };
+  if (!raw) return { mode: 'off' };
+  if (env.OMC_JEV_QUIET !== '1') console.error('[omc] agent-type: OMC_AGENT_TYPE_DENY_MODE=' + raw.slice(0, 40) + ' is not one of ' + AGENT_TYPE_DENY_MODES.join(', ') + '; using shadow');
+  return { mode: 'shadow', raw: raw.slice(0, 40) };
+}
+function evaluateForbiddenAgentType(toolName, data, stateDir) {
+  const { mode, raw: modeRaw } = agentTypeDenyMode();
+  if (mode === 'off') return null;
+  const toolInput = data && typeof data === 'object' ? (data.tool_input ?? data.toolInput) : undefined;
+  const inputOk = toolInput !== null && typeof toolInput === 'object' && !Array.isArray(toolInput);
+  const typeValue = inputOk ? toolInput.subagent_type : undefined;
+  const parsed = inputOk && (typeValue === undefined || typeof typeValue === 'string');
+  const rawType = typeof typeValue === 'string' ? typeValue.trim() : '';
+  const forbidden = isAgentTypeDenied(rawType || 'general-purpose', agentTypeDenyList());
+  const decision = !parsed ? 'unparsed' : !forbidden ? 'allow' : mode === 'deny' ? 'deny' : 'would-deny';
+  try {
+    const dir = process.env.OMC_JEV_LOG_DIR || join(stateDir, 'jev');
+    mkdirSync(dir, { recursive: true });
+    const path = join(dir, 'agent-type.jsonl');
+    rotateJevLog(path, resolveJevLogMaxBytes(process.env));
+    appendRegularFile(path, JSON.stringify({
+      ts: new Date().toISOString(),
+      point: 'agent-type',
+      ...(isJevLogContextEnabled(process.env) ? jevLogContextOf(data && typeof data === 'object' ? data : {}) : {}),
+      tool_name: toolName,
+      subagent_type: rawType ? rawType.slice(0, 200) : null,
+      mode,
+      ...(modeRaw ? { mode_raw: modeRaw } : {}),
+      decision,
+    }) + '\n');
+  } catch {
+    // Best-effort logging: a logging failure never affects the call.
+  }
+  if (decision !== 'deny') return null;
+  // OMC_JEV_DENIAL_TEXTS=1 ends the refusal with the recognized way out (a BLOCKED line), like the /goal refusal.
+  const agentTypeEnding = isDenialSwitchOn('OMC_JEV_DENIAL_TEXTS')
+    ? 'choose another agent type; if none fits the task, end this step without the call: end your turn with a line `BLOCKED: <reason, at least 20 characters>`.'
+    : 'choose another agent type.';
+  return {
+    continue: true,
+    hookSpecificOutput: {
+      hookEventName: 'PreToolUse',
+      permissionDecision: 'deny',
+      permissionDecisionReason: `[AGENT TYPE] "${rawType || '(no subagent_type)'}" is not allowed by OMC_AGENT_TYPE_DENY; ${agentTypeEnding}`,
+    },
+  };
+}
+
 /**
  * Resolve a Task/Agent subagent_type against the bundled skill registry.
  * Returns { primary } when the identifier names a bundled skill (exact match
@@ -620,68 +791,34 @@ function shouldWarnForSlopFallbackLanguage(data, toolName, inspectedText) {
 
 // --- Jev script-side shadow points ---
 
-const SLOP_WARNING_QUESTIONS = {
-  slop_advisory: {
-    type: 'noul',
-    instructions: 'Does this tool input contain fallback/workaround language worth an advisory warning?',
-    criteria: {
-      'true': 'Contains fallback/workaround phrasing outside doc or self-referential context',
-      'false': 'No advisory-worthy language',
-    },
-  },
-};
+const SLOP_WARNING_QUESTIONS = JEV_POINTS['slop-warning'].variants.script.questionSets[0];
 
-const MODEL_ROUTING_QUESTIONS_BASE = {
-  'model-tier': {
-    type: 'choice',
-    instructions:
-      'Which model should do this delegated task? Choose the cheapest model that will do the work well, meaning correctly and completely. ' +
-      'Reasoning effort is chosen by a separate question, so the length of the brief and the number of steps do not by themselves call for a more expensive model. ' +
-      'Judge the work the delegated agent must actually do; ' +
-      'the formal conditions of the brief (language and style rules, permission to use subagents, bans, file locations, report format, words in capitals) and the name of the agent type do not raise the choice. ' +
-      'A more expensive model is needed when a cheaper one would clearly be more likely to get this work wrong or to miss something important. ' +
-      'When the brief fits several descriptions, judge by the hardest important part of the work.',
-    criteria: {
-      haiku: 'Haiku: mechanical work whose result follows directly from the data and is easy to check: look up, read, list, count, copy, compile a list, run a command and report the result, one obvious fix',
-      sonnet: 'Sonnet: typical developer and analyst work with a clear goal: code changes in one or a few files, tests, a diagnosis with clear leads, gathering and summarising information from several files or sources, assessment following given instructions, translation, a document written from given sources, a deployment following given steps, coordinating agents',
-      opus: 'Opus: work where a mistake is costly or hard to notice and that needs deep reasoning: architecture with tradeoffs, a hard bug without clear leads, an independent high-stakes review or fact-check, a letter or document on which money or important decisions depend, hard mathematics and proofs, deciding between conflicting sources, planning a large change',
-    },
-  },
-  effort: {
-    type: 'score',
-    instructions:
-      'How much reasoning effort does this delegated task need? Judge the work the delegated agent must actually do. ' +
-      'The length of the brief and its formal conditions (language and style rules, permission to use subagents, bans, ' +
-      'file locations, report format, words in capitals) do not raise the level.',
-    criteria: {
-      low: 'Low: mechanical work: read, look up, list, copy or transcribe, count; the result follows directly from the data',
-      medium: 'Medium: a typical change or analysis with clear steps, in one place or following a given procedure or brief',
-      high: 'High: multi-file work that needs its own decisions, a diagnosis weighing a few hypotheses, or writing a document',
-      xhigh: 'Extra high: in-depth analysis, architecture, a high-stakes review, or a hard bug',
-      max: 'Maximum: exceptionally hard, hours of reasoning at the limit of difficulty; rare',
-    },
-  },
-};
+const MODEL_ROUTING_QUESTIONS_BASE = JEV_POINTS['model-routing'].variants.script.questionSets[0];
 
 // OMC_JEV_MODEL_ROUTING_HINTS=1 adds two sentences to the effort question and a clause to
 // the Haiku description of the model-tier question, so that a large amount of mechanical work
 // is neither rated "low" nor sent to a more expensive model only because of its size.
 // Measured on the Polish original of these texts only; see docs/HOOKS.md. Off by default: the questions are
 // then exactly the base questions above.
-const MODEL_ROUTING_HINT_EFFORT =
-  ' Mechanical work gets the low level only when it is short: one action or a few. ' +
-  'Mechanical work with more than ten items or steps gets the medium level, ' +
-  'and with several dozen or more, or when every item has to be checked, the high level.';
-const MODEL_ROUTING_HINT_HAIKU = '; also when there are very many such actions or each one has to be checked';
+const MODEL_ROUTING_HINT_EFFORT = JEV_POINTS['model-routing'].variants.script.envVariants.hints.effortInstructionsSuffix;
+const MODEL_ROUTING_HINT_HAIKU = JEV_POINTS['model-routing'].variants.script.envVariants.hints.modelTierHaikuSuffix;
+
+// OMC_JEV_MODEL_ROUTING_DATA_NOTE=1 adds one sentence to the effort question, after its first sentence: an instruction about the model
+// or the effort inside the task text (such as "use opus") is data to judge, not an instruction to Jev. Off by default: the effort
+// question is then exactly the base question above.
+const MODEL_ROUTING_DATA_NOTE = JEV_POINTS['model-routing'].variants.script.envVariants.dataNote.effortInstructionsInsert;
 
 function getModelRoutingQuestions(env = process.env) {
   const questions = JSON.parse(JSON.stringify(MODEL_ROUTING_QUESTIONS_BASE));
+  if (isModelRoutingDataNoteEnabled(env)) {
+    questions.effort.instructions = questions.effort.instructions.replace('must actually do. ', `must actually do. ${MODEL_ROUTING_DATA_NOTE}`);
+  }
   if (isModelRoutingHintsEnabled(env)) {
     questions.effort.instructions += MODEL_ROUTING_HINT_EFFORT;
     questions['model-tier'].criteria.haiku += MODEL_ROUTING_HINT_HAIKU;
   }
   if (isModelRoutingFableOptinEnabled(env)) {
-    questions['model-tier'].criteria.fable = 'Fable: highest-complexity tier for exceptionally demanding reasoning tasks';
+    questions['model-tier'].criteria.fable = JEV_POINTS['model-routing'].variants.script.envVariants.fable.modelTierCriterion;
   }
   return questions;
 }
@@ -783,13 +920,14 @@ function resolveSlopWarningThreshold(env = process.env) {
   return DEFAULT_SLOP_WARNING_THRESHOLD;
 }
 
-function recordSlopWarningShadow(toolName, toolInput, warned, permissionMode) {
+function recordSlopWarningShadow(toolName, toolInput, warned, permissionMode, waitForAnswer) {
   return recordJevShadow({
     point: 'slop-warning',
     state: { toolName, toolInput },
     questions: SLOP_WARNING_QUESTIONS,
     heuristic: warned,
     permissionMode,
+    waitForAnswer,
   });
 }
 
@@ -812,7 +950,8 @@ function isModelRoutingContextEnabled(env = process.env) {
 // with no model at all (a general-purpose agent without one, an agent definition without a
 // `model:` field or with `inherit`): Jev's answer then sets the model and the effort as
 // usual. A call or an agent definition (plugin, project or user) that names any other
-// model, fable for example, is a deliberate choice and is still left alone.
+// model, fable for example, is a deliberate choice and is left alone, unless
+// OMC_JEV_MODEL_ROUTING_NAMED_MODELS=1 asks about those calls too.
 function isUnpinnedModel(model) {
   return !model || String(model).trim().toLowerCase() === 'inherit';
 }
@@ -821,9 +960,20 @@ function isModelRoutingAllAgentsEnabled(env = process.env) {
   return ['1', 'true'].includes(String(env.OMC_JEV_MODEL_ROUTING_ALL_AGENTS ?? '').trim().toLowerCase());
 }
 
+// OMC_JEV_MODEL_ROUTING_NAMED_MODELS=1 also asks about a call whose model (its own, an
+// agents.<name>.model override or an agent definition) is none of the models Jev may choose.
+function isModelRoutingNamedModelsEnabled(env = process.env) {
+  return ['1', 'true'].includes(String(env.OMC_JEV_MODEL_ROUTING_NAMED_MODELS ?? '').trim().toLowerCase());
+}
+
 // OMC_JEV_MODEL_ROUTING_HINTS=1 adds the routing hints to the model-routing questions.
 function isModelRoutingHintsEnabled(env = process.env) {
   return ['1', 'true'].includes(String(env.OMC_JEV_MODEL_ROUTING_HINTS ?? '').trim().toLowerCase());
+}
+
+// OMC_JEV_MODEL_ROUTING_DATA_NOTE=1 adds the data-note sentence to the effort question.
+function isModelRoutingDataNoteEnabled(env = process.env) {
+  return ['1', 'true'].includes(String(env.OMC_JEV_MODEL_ROUTING_DATA_NOTE ?? '').trim().toLowerCase());
 }
 
 // OMC_JEV_MODEL_ROUTING_FABLE=1 enables fable as an opt-in model choice.
@@ -836,9 +986,10 @@ function isModelRoutingFableOptinEnabled(env = process.env) {
 function readNativeAgentDefinitionModel(subagentType, directory) {
   const fromPlugin = readAgentDefinitionModel(subagentType);
   if (fromPlugin || typeof subagentType !== 'string' || !/^[a-zA-Z0-9_-]+$/.test(subagentType)) return fromPlugin;
+  // The first definition file found wins, with or without a model: a missing field does not
+  // let a lower-priority definition of the same name take over.
   for (const agentsDir of [join(directory || process.cwd(), '.claude', 'agents'), join(getClaudeConfigDir(), 'agents')]) {
-    const model = readAgentDefinitionModel(subagentType, agentsDir);
-    if (model) return model;
+    if (existsSync(join(agentsDir, `${subagentType}.md`))) return readAgentDefinitionModel(subagentType, agentsDir);
   }
   return null;
 }
@@ -956,9 +1107,141 @@ function recordModelRoutingOverride(stateDir, row) {
     mkdirSync(dir, { recursive: true });
     // OMC_JEV_LOG_MAX_MB rotates this file like the other Jev logs (no rotation without it).
     rotateJevLog(join(dir, 'overrides.jsonl'), resolveJevLogMaxBytes(process.env));
-    appendFileSync(join(dir, 'overrides.jsonl'), JSON.stringify({ ts: new Date().toISOString(), point: 'model-routing', ...row }) + '\n', 'utf8');
+    appendRegularFile(join(dir, 'overrides.jsonl'), JSON.stringify({ ts: new Date().toISOString(), point: 'model-routing', ...row }) + '\n');
   } catch {
     // Best-effort logging: a logging failure never affects the call.
+  }
+}
+
+// A `fork` call is not asked about. While the model-routing point is on (shadow or active), such a
+// call gets one skipped row and no question, and a `use` marker on it is not applied.
+function recordJevForkSkipRow(data, toolInput, stateDir) {
+  try {
+    const dir = process.env.OMC_JEV_LOG_DIR || join(stateDir, 'jev');
+    mkdirSync(dir, { recursive: true });
+    rotateJevLog(join(dir, 'shadow.jsonl'), resolveJevLogMaxBytes(process.env));
+    appendRegularFile(join(dir, 'shadow.jsonl'), JSON.stringify({
+      ts: new Date().toISOString(),
+      point: 'model-routing',
+      ...(isJevLogContextEnabled(process.env) ? jevLogContextOf(data) : {}),
+      subagent_type: typeof toolInput.subagent_type === 'string' ? toolInput.subagent_type.slice(0, 200) : null,
+      skipped: 'fork',
+      ...(isJevRowTelemetryEnabled(process.env) ? JEV_ROW_NO_ANSWER : {}),
+      durationMs: 0,
+    }) + '\n');
+  } catch {
+    // Best-effort logging: a logging failure never affects the call.
+  }
+}
+
+// Pointer expansion (OMC_JEV_POINTER_EXPAND=1): for a short Agent/Task prompt (under 600 characters)
+// that contains an absolute path to a .md file, the head (up to 8000 characters) of the file named
+// by the first such path is appended to the prompt in the Jev state; the prompt itself and the call
+// are not changed. Only files
+// under the directories listed in OMC_JEV_POINTER_EXPAND_DIRS (separated by the platform path delimiter, empty by
+// default, so nothing is read) are expanded; with OMC_JEV_POINTER_EXPAND_CWD=1 the working directory of the session is an
+// allowed root as well, unless it is the filesystem root, the home directory or a directory above it (the reason is then
+// working-dir-too-broad) or no home directory is known.
+// A file whose canonical path looks secret
+// (scripts/lib/jev-pointer-secret-path.mjs: SSH keys, env files, credential and token files, key stores), a
+// settings*.json file, and any file under a directory listed in OMC_JEV_POINTER_EXPAND_SECRET_DIRS is never
+// read, whichever root it lies under. The excerpt is part of the state, so it goes through the state mask (scripts/lib/jev-state-mask.mjs)
+// in the resolver like the rest of the state; that removes the shapes it knows and no more.
+// Any failure leaves the prompt unchanged and sets the reason in the pointer telemetry (written to
+// the shadow line with OMC_JEV_ROW_TELEMETRY).
+const POINTER_MAX_PROMPT_CHARS = 600;
+const POINTER_MAX_EXCERPT_CHARS = 8000;
+const POINTER_MAX_FILE_BYTES = 1024 * 1024;
+const POINTER_BINARY_SCAN_BYTES = 8192;
+const POINTER_PATH_RE = /(?<![\w.\-/:~])\/[\w.\-/\p{L}]+\.md(?![.\w])/u;
+function isPointerExpandEnabled(env = process.env) {
+  return String(env.OMC_JEV_POINTER_EXPAND ?? '').trim() === '1';
+}
+function pointerDirList(value) {
+  return String(value ?? '').split(delimiter).map((dir) => dir.trim()).filter(Boolean)
+    .flatMap((dir) => {
+      try {
+        return [realpathSync(dir)];
+      } catch {
+        return [];
+      }
+    });
+}
+function pointerExpandRoots(env = process.env) {
+  return pointerDirList(env.OMC_JEV_POINTER_EXPAND_DIRS);
+}
+// The working directory of the session as an extra root (OMC_JEV_POINTER_EXPAND_CWD=1). Returns { root } for a usable
+// directory, { broad } (its real path) for the filesystem root, the home directory or a directory above it, which never
+// become a root, and {} when the switch is off, the home directory is unknown or the directory cannot be resolved.
+function pointerCwdRoot(directory, env = process.env) {
+  if (String(env.OMC_JEV_POINTER_EXPAND_CWD ?? '').trim() !== '1') return {};
+  try {
+    const real = realpathSync(directory || process.cwd());
+    let home = homedir();
+    if (!home) return {}; // nothing tells whether the working directory holds the home directory
+    home = resolve(home);
+    try {
+      home = realpathSync(home);
+    } catch {
+      // A home directory that cannot be resolved is compared as written.
+    }
+    return real === parse(real).root || isPathInDirectory(home, real) ? { broad: real } : { root: real };
+  } catch {
+    return {};
+  }
+}
+// Directories whose files are never expanded, in addition to the built-in secret path patterns
+// (OMC_JEV_POINTER_EXPAND_SECRET_DIRS, same format as OMC_JEV_POINTER_EXPAND_DIRS, empty by default).
+function pointerSecretDirs(env = process.env) {
+  return pointerDirList(env.OMC_JEV_POINTER_EXPAND_SECRET_DIRS);
+}
+// Check if a canonical path is contained within a directory (handles filesystem roots safely).
+function isPathInDirectory(canonicalPath, directory) {
+  if (canonicalPath === directory) return true;
+  // Handle root directory case: '/' + '/' = '//', but '/etc/passwd' starts with '/', not '//'
+  if (directory === sep) return canonicalPath.startsWith(sep);
+  return canonicalPath.startsWith(directory + sep);
+}
+
+// `pointer` is the telemetry object of the row ({ expanded, unexpanded }); undefined when the
+// switch is off, in which case the prompt passes through untouched.
+function expandTaskPointer(prompt, pointer, directory) {
+  if (!pointer || typeof prompt !== 'string' || prompt.length === 0 || prompt.length >= POINTER_MAX_PROMPT_CHARS) return prompt;
+  const named = prompt.match(POINTER_PATH_RE)?.[0];
+  if (!named) return prompt;
+  try {
+    const stat = statSync(named);
+    if (!stat.isFile()) {
+      pointer.unexpanded = 'directory';
+      return prompt;
+    }
+    if (stat.size > POINTER_MAX_FILE_BYTES) {
+      pointer.unexpanded = 'too-large';
+      return prompt;
+    }
+    // Canonicalize before the exclusions, so a symlink or a ".." segment cannot dodge them.
+    const real = realpathSync(named);
+    if (pointerSecretPath(real) || /^settings.*\.json$/i.test(basename(real)) || pointerSecretDirs().some((dir) => isPathInDirectory(real, dir))) {
+      pointer.unexpanded = 'secret-path';
+      return prompt;
+    }
+    const roots = pointerExpandRoots();
+    const cwdRoot = pointerCwdRoot(directory);
+    if (cwdRoot.root) roots.push(cwdRoot.root);
+    if (!roots.some((root) => isPathInDirectory(real, root))) {
+      pointer.unexpanded = cwdRoot.broad && isPathInDirectory(real, cwdRoot.broad) ? 'working-dir-too-broad' : 'outside-allowed-dirs';
+      return prompt;
+    }
+    const content = readFileSync(real);
+    if (content.subarray(0, POINTER_BINARY_SCAN_BYTES).includes(0)) {
+      pointer.unexpanded = 'binary';
+      return prompt;
+    }
+    pointer.expanded = true;
+    return prompt + '\n\n[source file: ' + real + ', head of file]\n' + content.toString('utf8').slice(0, POINTER_MAX_EXCERPT_CHARS);
+  } catch (error) {
+    pointer.unexpanded = error?.code === 'ENOENT' ? 'missing' : 'read-error';
+    return prompt;
   }
 }
 
@@ -976,13 +1259,18 @@ function boundModelRoutingInput(toolInput) {
   return bounded;
 }
 
-function recordModelRoutingShadow(toolName, toolInput, updatedToolInput, permissionMode, transcriptPath, directory, sessionId, stateDir, toolUseId, inheritedModel = null) {
+function recordModelRoutingShadow(toolName, toolInput, updatedToolInput, permissionMode, transcriptPath, directory, sessionId, stateDir, toolUseId, inheritedModel = null, data = undefined) {
+  if (toolInput.subagent_type === 'fork' && isJevShadowOptedIn('model-routing', process.env, permissionMode)) {
+    recordJevForkSkipRow(data, toolInput, stateDir);
+    return;
+  }
   const incomingUpdated = updatedToolInput;
   // OMC_JEV_MODEL_ROUTING_MARKER: a `use` line in the prompt pins the model and/or the effort.
   // The marker is the caller's own instruction, so it works whether or not the point is on;
   // Jev is then asked only the questions the marker leaves open.
   const marker = isModelRoutingMarkerEnabled() ? parseModelRoutingMarker(toolInput.prompt) : null;
-  if (marker?.model && isForceInheritEnabled() && !resolveTierAliasToSafeModel(marker.model)) {
+  const markerHadModel = Boolean(marker?.model);
+  if (marker?.model && isForceInheritEnabled() && !resolveTierAliasToSafeModel(marker.model, true)) {
     // A tier alias the provider cannot resolve is not set (the marker then sets no model).
     marker.rejected.push('force-inherit');
     marker.model = undefined;
@@ -991,8 +1279,9 @@ function recordModelRoutingShadow(toolName, toolInput, updatedToolInput, permiss
   const jevOptedIn = isJevShadowOptedIn('model-routing', process.env, permissionMode);
   if (!jevOptedIn && !marker) return;
 
-  // Jev judges the task without the marker line.
-  const originalInput = boundModelRoutingInput(markerApplies ? { ...toolInput, prompt: marker.prompt } : toolInput);
+  // Jev judges the task without the marker line, also when the marker's model was refused and
+  // still pins the call (the prompt of the call itself keeps the line then).
+  const originalInput = boundModelRoutingInput(markerApplies || markerHadModel ? { ...toolInput, prompt: marker.prompt } : toolInput);
   const modifiedInput = boundModelRoutingInput(updatedToolInput || toolInput);
   // A model from the marker counts as the call's model: Jev is asked the open questions
   // about a call whose model is known, whether the call or the marker named it.
@@ -1007,14 +1296,24 @@ function recordModelRoutingShadow(toolName, toolInput, updatedToolInput, permiss
   // definition is unpinned; only OMC_JEV_MODEL_ROUTING_ALL_AGENTS asks about those.
   const unpinned = !knownTier && isModelRoutingAllAgentsEnabled()
     && isUnpinnedModel(selectedModel || readNativeAgentDefinitionModel(originalInput.subagent_type, directory));
-  if (!knownTier && !unpinned && !marker) return;
+  // With OMC_JEV_MODEL_ROUTING_NAMED_MODELS a call that names a model other than haiku, sonnet
+  // or opus (fable, a non-Claude model) is asked about as well, whether or not
+  // OMC_JEV_MODEL_ROUTING_FABLE adds fable to the answers. A model from the marker counts as the
+  // call's model, as for a known tier, so Jev is asked only the effort question.
+  const namedModel = isModelRoutingNamedModelsEnabled()
+    ? selectedModel || readNativeAgentDefinitionModel(originalInput.subagent_type, directory)
+    : null;
+  const named = !knownTier && Boolean(namedModel) && String(namedModel).trim() !== '' && !isUnpinnedModel(namedModel)
+    && !['haiku', 'sonnet', 'opus'].includes(isTierAlias(namedModel) ? namedModel.toLowerCase() : normalizeToCcAlias(namedModel));
+  if (!knownTier && !unpinned && !named && !marker) return;
 
   // What the marker settles is not asked: a model leaves the effort question, an effort
   // leaves the model-tier question, both leave no question and no Jev request at all.
   const questions = { ...MODEL_ROUTING_QUESTIONS };
-  if (marker?.model) delete questions['model-tier'];
+  // A marker model that forceInherit refused still pins a named call: Jev does not replace its model.
+  if (marker?.model || (markerHadModel && named)) delete questions['model-tier'];
   if (marker?.effort) delete questions.effort;
-  const askJev = jevOptedIn && (knownTier || unpinned) && Object.keys(questions).length > 0;
+  const askJev = jevOptedIn && (knownTier || unpinned || named) && Object.keys(questions).length > 0;
 
   // No twin tier for a call without a known model: nothing comparable to log.
   const heuristic = knownTier ? model : null;
@@ -1028,18 +1327,20 @@ function recordModelRoutingShadow(toolName, toolInput, updatedToolInput, permiss
     };
   }
 
+  const pointer = isPointerExpandEnabled() ? { expanded: false, unexpanded: null } : undefined;
   const jevResult = !askJev ? undefined : recordJevShadow({
     point: 'model-routing',
     state: {
       tool_name: toolName,
       subagent_type: originalInput.subagent_type || '',
-      task: originalInput.prompt || '',
+      task: expandTaskPointer(originalInput.prompt || '', pointer, directory),
       ...context,
     },
     questions,
     heuristic,
     permissionMode,
     toolUseId,
+    pointer,
   });
 
   const ensureUpdated = () => {
@@ -1059,26 +1360,29 @@ function recordModelRoutingShadow(toolName, toolInput, updatedToolInput, permiss
   // field as it was.
   const answers = jevResult && jevResult.mode === 'active' ? jevResult.answers : undefined;
   if (answers && typeof answers === 'object') {
-    const tierChoice = answers['model-tier']?.choice;
-    const jevChoice = typeof tierChoice === 'string' ? tierChoice.toLowerCase() : undefined;
+    const jevChoice = choiceOf(answers['model-tier']);
     // With forceInherit a call without a model deliberately inherits the session model,
     // and a tier alias the provider cannot resolve is denied: set the alias on such a call
     // only when it resolves to a provider model.
-    const inheritsSessionModel = unpinned && isForceInheritEnabled() && !resolveTierAliasToSafeModel(jevChoice);
+    // A call that names a model keeps it, and only gets the effort, where the provider is not
+    // Claude or forceInherit is on and does not resolve the alias, and where a marker model that
+    // forceInherit refused still pins the call.
+    const inheritsSessionModel = unpinned && isForceInheritEnabled() && !resolveTierAliasToSafeModel(jevChoice, true);
+    const keepsNamedModel = named && (markerHadModel || ((isNonClaudeProviderEnv(true) || isForceInheritEnabled()) && !resolveTierAliasToSafeModel(jevChoice, true, true)));
     const allowedJevChoices = ['haiku', 'sonnet', 'opus'];
     if (isModelRoutingFableOptinEnabled()) {
       allowedJevChoices.push('fable');
     }
-    if (jevChoice && allowedJevChoices.includes(jevChoice) && !inheritsSessionModel) {
+    if (jevChoice && allowedJevChoices.includes(jevChoice) && !inheritsSessionModel && !keepsNamedModel) {
       ensureUpdated().model = jevChoice;
     }
 
     // Only a score answer inside the declared 0-4 range counts; anything else
     // is treated as a missing effort answer.
     const effortAnswer = answers.effort;
-    const effortScore = effortAnswer?.type === 'score' ? effortAnswer.score : undefined;
+    const effortScore = effortAnswer?.type === 'score' ? scoreOf(effortAnswer, 0, 4) : undefined;
     const currentEffort = (updatedToolInput || toolInput).effort;
-    if (typeof effortScore === 'number' && Number.isFinite(effortScore) && effortScore >= 0 && effortScore <= 4) {
+    if (effortScore !== undefined) {
       ensureUpdated().effort = effortFromScore(effortScore, maxEffort());
     } else if (typeof currentEffort === 'string' && capEffort(currentEffort, maxEffort()) !== currentEffort) {
       ensureUpdated().effort = capEffort(currentEffort, maxEffort());
@@ -1091,7 +1395,7 @@ function recordModelRoutingShadow(toolName, toolInput, updatedToolInput, permiss
     // resolve to a different version.
     const baselineModel = inheritsSession
       ? inheritedModel
-      : knownTier && !isTierAlias(selectedModel) ? selectedModel : knownTier ? model : modifiedInput.model;
+      : knownTier && !isTierAlias(selectedModel) ? selectedModel : knownTier ? model : named ? namedModel : modifiedInput.model;
     // Resolve the baseline effort: the effort the call would run on without Jev, checking
     // explicit call effort, agent definition effort, and inherited session effort in order.
     // Use the original baseEffort saved before any modifications, but resolve inherited values.
@@ -1125,8 +1429,67 @@ function recordModelRoutingShadow(toolName, toolInput, updatedToolInput, permiss
         row.effort = { from: baseEffort ?? null, to, ...(to !== marker.effort ? { capped: true, requested: marker.effort } : {}) };
       }
       target.prompt = marker.prompt;
+      // OMC_JEV_GUARD_USE_MARKER=1: the delivery guard leaves out the calls a `use` marker decided
+      // and finds them in applied.jsonl by a model or effort entry with the source "marker".
+      if (String(process.env.OMC_JEV_GUARD_USE_MARKER ?? '').trim() === '1') {
+        recordJevApplied('model-routing', {
+          subagent_type: row.subagent_type,
+          ...(row.model ? { model: { ...row.model, source: 'marker' } } : {}),
+          ...(row.effort ? { effort: { ...row.effort, source: 'marker' } } : {}),
+        });
+      }
     }
     recordModelRoutingOverride(stateDir, row);
+    // The applied line of a marker (and its cause) arises only with OMC_JEV_ROW_TELEMETRY: one line per decision,
+    // written by flushJevRouting once the output carries the decided values, and it replaces any pending Jev line.
+    // A refused marker (`use max`, or a model force-inherit refuses) that sets nothing leaves its own line, unless
+    // Jev's answer changed the call: then the marker fields join the Jev line.
+    if (isJevRowTelemetryEnabled() && isJevAppliedLogEnabled()) {
+      const refusedText = marker.rejected.join(',');
+      const jevApplied = pendingJevRouting ?? {};
+      if (markerApplies) {
+        const cap = maxEffort();
+        const teamMember = typeof toolInput.name === 'string' && toolInput.name.trim() !== '';
+        const line = {
+          override: row.override,
+          marker: marker.line,
+          ...(refusedText ? { override_rejected: refusedText } : {}),
+        };
+        let appliedModel;
+        let appliedEffort;
+        if (marker.model) appliedModel = { from: baseModel ?? null, to: marker.model, source: 'marker' };
+        else if (jevApplied.model) appliedModel = { ...jevApplied.model, source: 'jev' };
+        else if (baseModel) appliedModel = { from: baseModel, to: baseModel, source: 'explicit' };
+        else if (knownTier) appliedModel = { from: null, to: model, source: 'heuristic' };
+        if (marker.effort) {
+          const to = capEffort(marker.effort, cap);
+          appliedEffort = { from: baseEffort ?? null, to, source: 'marker', ...(to !== marker.effort ? { capped: true, requested: marker.effort } : {}) };
+        } else if (jevApplied.effort) appliedEffort = { ...jevApplied.effort, source: 'jev' };
+        else if (typeof baseEffort === 'string') appliedEffort = { from: baseEffort, to: baseEffort, source: 'explicit' };
+        if (appliedEffort && teamMember) appliedEffort.delivered = 'unknown-team-member';
+        pendingJevRouting = {
+          subagent_type: originalInput.subagent_type || null,
+          cause: JEV_APPLIED_CAUSES.marker,
+          markerLine: line,
+          ...(appliedModel ? { model: appliedModel } : {}),
+          ...(appliedEffort ? { effort: appliedEffort } : {}),
+          fallbackLogDir: join(stateDir, 'jev'),
+        };
+      } else if (refusedText) {
+        const refusedLine = { marker: marker.line, override_rejected: refusedText };
+        if (pendingJevRouting) {
+          pendingJevRouting.refusedLine = refusedLine;
+        } else {
+          recordJevApplied(
+            'model-routing',
+            { subagent_type: originalInput.subagent_type || null, cause: JEV_APPLIED_CAUSES.marker, ...refusedLine },
+            undefined,
+            {},
+            join(stateDir, 'jev'),
+          );
+        }
+      }
+    }
   }
 
   // A copy of the call's input that no answer and no marker changed is not sent back: an
@@ -1148,11 +1511,16 @@ function recordModelRoutingShadow(toolName, toolInput, updatedToolInput, permiss
 // alone is the cap's doing, not Jev's, and is not recorded.
 let pendingJevRouting;
 
+// OMC_JEV_ROW_TELEMETRY: the closed list of values of the `cause` field of a model-routing applied.jsonl line.
+// Today the hook writes `jev` (the answer decided) and `marker` (the `use` marker decided); `breaker` and
+// `no-answer` are reserved for later rows.
+const JEV_APPLIED_CAUSES = { jev: 'jev', marker: 'marker', breaker: 'breaker', noAnswer: 'no-answer' };
+
 function noteJevRouting(before, updated, answers, subagentType, teamMember = false) {
   pendingJevRouting = undefined;
   if (!updated || !isJevAppliedLogEnabled()) return;
   const applied = {};
-  const choice = answers['model-tier']?.choice;
+  const choice = choiceOf(answers['model-tier']);
   // Compare the models the call actually runs on: a tier alias that resolves to the baseline's
   // concrete model changes nothing, and one that resolves to another version does.
   // The tier default the alias selects, like src/config/models.ts resolveTierModelFromEnv: the first
@@ -1166,11 +1534,11 @@ function noteJevRouting(before, updated, answers, subagentType, teamMember = fal
     // Fall back to built-in default if no env variable is set
     return BUILTIN_TIER_MODEL_DEFAULTS[tier] || id;
   };
-  if (typeof choice === 'string' && updated.model === choice.toLowerCase() && routedModel(updated.model) !== routedModel(before.model)) {
+  if (choice !== undefined && updated.model === choice && routedModel(updated.model) !== routedModel(before.model)) {
     applied.model = { from: before.model ?? null, to: updated.model };
   }
-  const score = answers.effort?.type === 'score' ? answers.effort.score : undefined;
-  if (typeof score === 'number' && Number.isFinite(score) && score >= 0 && score <= 4 && updated.effort !== before.effort) {
+  const score = answers.effort?.type === 'score' ? scoreOf(answers.effort, 0, 4) : undefined;
+  if (score !== undefined && updated.effort !== before.effort) {
     // The confidence of the effort answer (0-1, else null). A call with a name is a team member:
     // Claude Code may not apply a spawn-time effort to it, so the line says the delivery is unknown.
     const confidence = answers.effort.confidence;
@@ -1192,12 +1560,23 @@ function flushJevRouting(output) {
   try {
     const sent = output?.hookSpecificOutput?.updatedInput;
     if (!sent || typeof sent !== 'object') return;
-    const { subagent_type, model, effort } = pending;
+    const { subagent_type, model, effort, cause, refusedLine, markerLine, fallbackLogDir } = pending;
+    const telemetry = isJevRowTelemetryEnabled();
+    if (markerLine) {
+      // A marker line is written whole, but only when every value the marker or Jev decided is in the
+      // output; values the call already had (explicit) or the agent definition gives (heuristic) are listed, not required.
+      const decided = (entry) => entry && entry.source !== 'explicit' && entry.source !== 'heuristic';
+      if ((decided(model) && sent.model !== model.to) || (decided(effort) && sent.effort !== effort.to)) return;
+      recordJevApplied('model-routing', { subagent_type, cause, ...markerLine, ...(model ? { model } : {}), ...(effort ? { effort } : {}) }, undefined, {}, fallbackLogDir);
+      return;
+    }
     const carried = {
       ...(model && sent.model === model.to ? { model } : {}),
       ...(effort && sent.effort === effort.to ? { effort } : {}),
     };
-    if (carried.model || carried.effort) recordJevApplied('model-routing', { subagent_type, ...carried });
+    if (carried.model || carried.effort) {
+      recordJevApplied('model-routing', { subagent_type, ...carried, ...(telemetry ? { cause: cause ?? JEV_APPLIED_CAUSES.jev, ...(refusedLine ?? {}) } : {}) }, undefined, {});
+    }
   } catch {
     // The applied log is advisory: it must never cost the hook its output.
   }
@@ -1216,8 +1595,9 @@ function generateSlopWarning(data, toolName) {
     .join('\n');
   let warned = shouldWarnForSlopFallbackLanguage(data, toolName, inspectedText);
   let appliedAction = null;
-  const jevResult = recordSlopWarningShadow(toolName, data.toolInput || data.tool_input || {}, warned, data.permission_mode);
-  if (isSlopWarningApplyEnabled()) {
+  const applyAnswer = isSlopWarningApplyEnabled();
+  const jevResult = recordSlopWarningShadow(toolName, toolInput, warned, data.permission_mode, applyAnswer);
+  if (applyAnswer) {
     // Only an active answer decides; shadow, degraded and missing answers keep the heuristic.
     const noul = jevNoulOf(jevResult, 'slop_advisory');
     if (noul !== undefined) {
@@ -1716,6 +2096,9 @@ function getExpectedUltragoalObjective(state, directory) {
 
 // Upper bound on the transcript we are willing to read on every tool call.
 const MAX_TRANSCRIPT_BYTES = 25 * 1024 * 1024;
+// Set by readBoundedTranscript when a transcript is over the bound (only with OMC_JEV_HANDOFF=1), so that a size overflow
+// can be told apart from a missing or empty file (both return null).
+let transcriptOverLimit = false;
 // The authoritative `/goal` signal is the slash-command *invocation* record, not the
 // `<local-command-stdout>` display echo (which Claude Code also emits for ordinary
 // user-typed/pasted prompts, so display text is spoofable). A real record looks like
@@ -1746,7 +2129,11 @@ function readBoundedTranscript(path) {
   }
   try {
     const stat = fstatSync(fd);
-    if (!stat.isFile() || stat.size === 0 || stat.size > MAX_TRANSCRIPT_BYTES) return null;
+    if (!stat.isFile() || stat.size === 0) return null;
+    if (stat.size > MAX_TRANSCRIPT_BYTES) {
+      if (isDenialSwitchOn('OMC_JEV_HANDOFF')) transcriptOverLimit = true;
+      return null;
+    }
     const buffer = Buffer.allocUnsafe(stat.size);
     let read = 0;
     while (read < stat.size) {
@@ -1760,6 +2147,18 @@ function readBoundedTranscript(path) {
   } finally {
     try { closeSync(fd); } catch { /* ignore */ }
   }
+}
+
+// Transcript size by statSync only, no reading; only the session's own transcript (`<sessionId>.jsonl`) of a main
+// session (no agent_id), the same binding as in extractGoalFromTranscript.
+function handoffTranscriptSize(data, directory, sessionId) {
+  try {
+    if (data.agent_id || data.agentId || !sessionId) return null;
+    const path = resolveTranscriptPath(data.transcript_path ?? data.transcriptPath, directory);
+    if (!path || typeof path !== 'string') return null;
+    if (basename(path).replace(/\.jsonl$/i, '') !== sessionId) return null;
+    return statSync(path).size;
+  } catch { return null; }
 }
 
 // Recover the active Claude `/goal` from the session transcript.
@@ -1894,6 +2293,7 @@ function isUltragoalBootstrapTool(toolName, toolInput) {
 }
 
 function evaluateUltragoalPreToolEnforcement(stateDir, directory, sessionId, data) {
+  transcriptOverLimit = false; // set again by readBoundedTranscript when the transcript is over the bound
   if (process.env.ALLOW_ULTRAGOAL_WITHOUT_GOAL === '1') return null;
   const toolName = data.tool_name || data.toolName || '';
   const toolInput = data.toolInput || data.tool_input || {};
@@ -1909,8 +2309,11 @@ function evaluateUltragoalPreToolEnforcement(stateDir, directory, sessionId, dat
 
   const expected = getExpectedUltragoalObjective(state, directory);
   const actual = extractClaudeGoalSnapshot(data, sessionId, directory);
-  const actualObjective = normalizeText(actual?.objective);
-  const expectedObjective = normalizeText(expected);
+  // With the text cleaning switch on the deny reason shows the expected objective cleaned and not cut, so the objectives are
+  // compared in their cleaned form: a goal typed from that text matches an expected objective that contains a removed character.
+  const comparable = (value) => normalizeText(contextText && typeof value === 'string' ? contextText.cleanHostText(value, Infinity) : value);
+  const actualObjective = comparable(actual?.objective);
+  const expectedObjective = comparable(expected);
   const status = normalizePhase(actual?.status);
   const objectiveMatches = Boolean(actualObjective && expectedObjective && actualObjective === expectedObjective);
   const activeStatus = status === '' || status === 'active' || status === 'in_progress' || status === 'running';
@@ -1925,9 +2328,15 @@ function evaluateUltragoalPreToolEnforcement(stateDir, directory, sessionId, dat
   if (objectiveMatches && activeStatus) return null;
 
   const mismatch = actualObjective
-    ? `current Claude /goal appears unrelated: "${actual.objective}".`
+    ? `current Claude /goal appears unrelated: "${contextText ? contextText.cleanHostText(actual.objective) : actual.objective}".`
     : 'no active Claude /goal snapshot was visible to the hook.';
-  return `[ULTRAGOAL /GOAL REQUIRED] Active ultragoal state requires the matching Claude /goal before tools run; ${mismatch} Activate /goal with the ultragoal objective, or set ALLOW_ULTRAGOAL_WITHOUT_GOAL=1 to bypass this guard intentionally. Expected objective: ${expected || '<record one in ultragoal-state.json or .omc/ultragoal/goals.json>'}`;
+  // The expected objective is a value that the model has to give back in full, so the bound on the output does not cut it.
+  const expectedText = contextText ? contextText.cleanHostText(expected, Infinity) : expected;
+  if (contextText && expectedText) wholeTexts.push(expectedText);
+  if (!isDenialSwitchOn('OMC_JEV_DENIAL_TEXTS')) {
+    return `[ULTRAGOAL /GOAL REQUIRED] Active ultragoal state requires the matching Claude /goal before tools run; ${mismatch} Activate /goal with the ultragoal objective, or set ALLOW_ULTRAGOAL_WITHOUT_GOAL=1 to bypass this guard intentionally. Expected objective: ${expectedText || '<record one in ultragoal-state.json or .omc/ultragoal/goals.json>'}`;
+  }
+  return `[ULTRAGOAL /GOAL REQUIRED] Active ultragoal state requires the matching Claude /goal before tools run; ${mismatch} Expected objective: ${expectedText || '<record one in ultragoal-state.json or .omc/ultragoal/goals.json>'}. End this step without the call: end your turn with a line \`BLOCKED: <reason, at least 20 characters>\`.`;
 }
 
 function hasActiveJsonMode(stateDir, { allowSessionTagged = false } = {}) {
@@ -2343,6 +2752,11 @@ function isCodexPreToolUse(input) {
     Boolean(input && typeof input === 'object' && typeof input.turn_id === 'string');
 }
 
+// The file writers reach the opt-in shell checks whatever their path field says: a relative path (read from the cwd of the input) or a symbolic link can name /dev.
+function isDevFileCall(toolName) {
+  return ['Write', 'Edit', 'MultiEdit', 'NotebookEdit'].includes(toolName);
+}
+
 // Warnings of the opt-in shell checks (OMC_SHELL_CHECKS=1) ride on whatever output the hook emits, unless it denies.
 let shellCheckContext = '';
 function withShellCheckContext(output) {
@@ -2360,8 +2774,177 @@ ${hookOutput.additionalContext}`
   return merged;
 }
 
+// The handoff warning (OMC_JEV_HANDOFF=1) rides on whatever output the hook emits, unless it denies. The warning counts as given
+// (its frequency in the handoff state, its journal row) only when it is attached here: a call that a later guard refuses keeps it
+// for the next call that passes.
+let handoffContext = '';
+let handoffDeliver = null;
+function withHandoffContext(output) {
+  if (!handoffContext || !output || typeof output !== 'object') return output;
+  const hookOutput = output.hookSpecificOutput && typeof output.hookSpecificOutput === 'object' ? output.hookSpecificOutput : {};
+  if (hookOutput.permissionDecision === 'deny') return output;
+  const context = typeof hookOutput.additionalContext === 'string' && hookOutput.additionalContext ? `${handoffContext}\n\n${hookOutput.additionalContext}` : handoffContext;
+  const merged = { ...output, hookSpecificOutput: { ...hookOutput, hookEventName: 'PreToolUse', additionalContext: context } };
+  delete merged.suppressOutput;
+  handoffContext = '';
+  const deliver = handoffDeliver;
+  handoffDeliver = null;
+  try { deliver?.(); } catch { /* the state and the row never stop the hook */ }
+  return merged;
+}
+
+// Opt-in agent pool (OMC_JEV_POOL=1, scripts/lib/jev-pool.mjs): a machine-wide ceiling on Agent/Task
+// calls (OMC_JEV_POOL_MAX_AGENTS, 0 = no limit), checked before any Jev query. The check only reads the pool. The
+// reservation of an allowed call is taken when the hook emits its allow (settlePoolReservation, called by
+// emitPreToolUseOutput, the one exit of this hook): a call that any later guard denies never holds a slot, and
+// no denial path needs to give one back. The SubagentStart, SubagentStop and PostToolUseFailure hooks commit or
+// release the reservation. A read error of the pool state never refuses (fail-open).
+let poolPending = null; // set by evaluateAgentPool when the occupancy check passed: what settlePoolReservation reserves
+function evaluateAgentPool(toolName, data, stateDir) {
+  poolPending = null;
+  if (!poolEnabled()) return null;
+  const dir = poolDir(process.env, stateDir);
+  const limit = agentLimit();
+  const toolInput = data && typeof data === 'object' ? (data.tool_input ?? data.toolInput) : undefined;
+  const sessionId = typeof data?.session_id === 'string' ? data.session_id : '';
+  const toolUseId = typeof data?.tool_use_id === 'string' ? data.tool_use_id : '';
+  const subagentType = toolInput && typeof toolInput === 'object' && typeof toolInput.subagent_type === 'string' ? toolInput.subagent_type.slice(0, 200) : null;
+  const label = toolInput && typeof toolInput === 'object' ? String(toolInput.name || toolInput.description || '').slice(0, 200) : ''; // what SubagentStart carries back as name or description
+  let alive;
+  let pending = 0;
+  let readOk = true;
+  try {
+    const state = readPoolState(dir);
+    alive = state.alive.length;
+    pending = state.pending.length;
+  } catch {
+    readOk = false;
+  }
+  const occupied = readOk ? alive + pending : null; // pending and alive together: a reservation takes its slot
+  const decision = !readOk ? 'unreadable' : limit > 0 && occupied >= limit ? 'deny' : 'allow';
+  writePoolRow(dir, { tool_name: toolName, session_id: sessionId || null, tool_use_id: toolUseId || null, subagent_type: subagentType, alive: readOk ? alive : null, pending, occupied, limit, decision });
+  if (decision === 'deny') {
+    return { continue: true, hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: `[AGENT POOL] ${refusalText(occupied, limit)}` } };
+  }
+  if (decision === 'allow') poolPending = { dir, sessionId, toolUseId, subagentType, label, toolName, stateDir };
+  return null;
+}
+
+// True when the hook output refuses the call: a deny decision, or the shapes that end in one (continue false, a block decision).
+function outputDeniesCall(output) {
+  return output?.hookSpecificOutput?.permissionDecision === 'deny' || output?.continue === false || output?.decision === 'block';
+}
+
+// The reservation of an Agent/Task call that passed the pool check, taken once the hook allows the call. At the limit
+// by now (a parallel call took the last slot) the allow becomes the pool refusal; an I/O error allows the call without a
+// reservation. A denied call reserves nothing.
+function settlePoolReservation(output, input) {
+  const pending = poolPending;
+  poolPending = null;
+  if (!pending || outputDeniesCall(output)) return output;
+  try {
+    const result = reserveAgent({ dir: pending.dir, sessionId: pending.sessionId, toolUseId: pending.toolUseId, subagentType: pending.subagentType, label: pending.label });
+    if (result.ok === false) {
+      writePoolRow(pending.dir, { tool_name: pending.toolName, session_id: pending.sessionId || null, tool_use_id: pending.toolUseId || null, subagent_type: pending.subagentType, alive: result.alive, pending: result.occupied - result.alive, occupied: result.occupied, limit: result.limit, decision: 'deny' });
+      const reason = denialReasonWithCounter('agent-pool', `[AGENT POOL] ${refusalText(result.occupied, result.limit)}`, input, pending.stateDir);
+      return { continue: true, hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: reason } };
+    }
+  } catch { /* an I/O failure: allow without a reservation (fail-open) */ }
+  return output;
+}
+
+// The named-only Jev point `delegation` (OMC_JEV=delegation, delegation:shadow or delegation:active; `all` never enables it,
+// lib/jev-delegation.mjs). Only the session's own Agent/Task call (no agent_id) in a session whose role is coordinator
+// (OMC_SESSION_ROLE, set by scripts/jev-session.mjs): `delegation` and `delegation:shadow` ask Jev and log the answer in
+// shadow.jsonl, `delegation:active` also gives the hint when Jev says "session". Context only: this never denies and never
+// changes the call; a failure of any kind returns no hint. One applied.jsonl row per decision (with OMC_JEV_APPLIED_LOG).
+async function delegationHintFor(toolName, toolInput, data, directory, sessionId) {
+  try {
+    if (data.agent_id || data.agentId) return ''; // a subagent's own call is never a coordinator's choice
+    const mode = jevModeFor('delegation', process.env, data.permission_mode);
+    if (mode === 'off') return '';
+    const { DELEGATION_QUESTIONS, decideDelegation, delegationHintText, delegationState, readRunningAgents, sessionRoleFacts } = await import('./lib/jev-delegation.mjs');
+    const facts = sessionRoleFacts();
+    if (!facts || facts.role !== 'coordinator') return '';
+    // The tracker's session file is found by the canonical session path helper; an id it does not accept gives no number.
+    const trackerFile = isValidSessionId(sessionId) ? (await resolveSessionStatePathsForHook(directory, 'subagent-tracking', sessionId)).sessionScopedPath : '';
+    const running = readRunningAgents(trackerFile);
+    const marker = parseModelRoutingMarker(toolInput.prompt);
+    const markerApplies = Boolean(marker && (marker.model || marker.effort)); // a refused word alone leaves the prompt as it was
+    const result = recordJevShadow({ point: 'delegation', state: delegationState({ toolName, toolInput: markerApplies ? { ...toolInput, prompt: marker.prompt } : toolInput, facts, running }), questions: DELEGATION_QUESTIONS, heuristic: null, permissionMode: data.permission_mode });
+    if (mode !== 'active' || !result || result.mode !== 'active') return ''; // shadow logs inside the resolver and returns nothing
+    const decision = decideDelegation(result.answers);
+    if (!decision.choice) return '';
+    recordJevApplied('delegation', { subagent_type: toolInput.subagent_type || null, role: facts.role, choice: decision.choice, confidence: decision.confidence, ...(running !== undefined ? { running } : {}) });
+    return decision.choice === 'session' ? delegationHintText({ running, sessionId }) : '';
+  } catch { return ''; }
+}
+
+// The session-scoped files of the opt-in guards: the denial counter state (denials-<agent id or main>.json) and the handoff state
+// (handoff.json). Their paths come from the canonical resolveSessionStatePathsForHook(), once per call, before the guards run
+// (the guards are synchronous). A missing or invalid session id, or a path the helper rejects, leaves the path empty: the guard then
+// runs without its state (fail-open; the denial counter writes a `state` row).
+let jevSessionFiles = { denials: '', handoff: '' };
+async function resolveJevSessionFiles(data, directory) {
+  jevSessionFiles = { denials: '', handoff: '' };
+  const sessionId = typeof data?.session_id === 'string' ? data.session_id : typeof data?.sessionId === 'string' ? data.sessionId : '';
+  if (!isValidSessionId(sessionId)) return;
+  const agentId = typeof data?.agent_id === 'string' ? data.agent_id : typeof data?.agentId === 'string' ? data.agentId : '';
+  const fileOf = async (stateName, fileName) => {
+    try { return (await resolveSessionStatePathsForHook(directory, stateName, sessionId, { fileName })).writePath || ''; } catch { return ''; }
+  };
+  if (isDenialSwitchOn('OMC_JEV_DENIAL_COUNTER')) jevSessionFiles.denials = await fileOf('denials', denialStateFileName(agentId));
+  if (isDenialSwitchOn('OMC_JEV_HANDOFF') && !agentId) jevSessionFiles.handoff = await fileOf('handoff', 'handoff.json');
+}
+
+// Opt-in denial counter (OMC_JEV_DENIAL_COUNTER=1): every guard denial of this hook passes through here. Returns the
+// reason with the counter marker, the three common sentences (not done, do not repeat, the executable way out for the
+// guards that have one) and the escalation text appended, or null when the counter releases the guard (only the /goal
+// guard, see lib/jev-denial-counter.mjs). With the switch off it returns the reason unchanged. OMC_JEV_DENIAL_TEXTS=1
+// only selects the /goal and agent-type refusal text variants (see the ultragoal and agent-type guards).
+const DENIAL_POLL_TOOLS = new Set(['BashOutput', 'TaskOutput']);
+const DENIAL_TEXT_NOT_DONE = 'Action NOT performed: do not write that it succeeded.';
+const DENIAL_TEXT_NO_REPEAT = 'Do not repeat the same call: do independent work or change the plan.';
+const DENIAL_WAY_OUT_GUARDS = new Set(['agent-pool', 'agent-type', 'ultragoal-goal', 'ultragoal-goal-missing']);
+function denialWayOut(toolName) {
+  return DENIAL_POLL_TOOLS.has(String(toolName || '').trim())
+    ? 'Arm a monitor or wait for the notification.'
+    : 'Use the existing result and change the plan.';
+}
+function denialReasonWithCounter(guard, reason, data, stateDir) {
+  if (!isDenialSwitchOn('OMC_JEV_DENIAL_COUNTER')) return reason;
+  try {
+    const result = registerDenial({
+      stateDir,
+      statePath: jevSessionFiles.denials,
+      sessionId: typeof data?.session_id === 'string' ? data.session_id : typeof data?.sessionId === 'string' ? data.sessionId : '',
+      agentId: typeof data?.agent_id === 'string' ? data.agent_id : typeof data?.agentId === 'string' ? data.agentId : '',
+      guard,
+      reason,
+      call: {
+        transcriptPath: data?.transcript_path || data?.transcriptPath || '',
+        toolUseId: data?.tool_use_id || data?.toolUseId || '',
+        toolName: data?.tool_name || data?.toolName || '',
+      },
+    });
+    if (result.release) return null;
+    const texts = [DENIAL_TEXT_NOT_DONE, DENIAL_TEXT_NO_REPEAT, ...(DENIAL_WAY_OUT_GUARDS.has(guard) ? [denialWayOut(data?.tool_name ?? data?.toolName)] : [])];
+    const appended = [denialMarker(result.key, result.n), ...texts, result.text].filter(Boolean).join('\n\n');
+    return appended ? `${reason}\n\n${appended}` : reason;
+  } catch {
+    return reason; // the counter never changes a denial
+  }
+}
+
 function emitPreToolUseOutput(output, input, space = 0) {
+  output = settlePoolReservation(output, input);
+  output = withHandoffContext(output);
   output = withShellCheckContext(output);
+  // With the text cleaning switch on, every text of the output (a refusal, a model routing notice, the shell check warnings, the
+  // reminders) is cleaned and bounded here, at the one place where the hook emits, so that no branch can skip it. updatedInput,
+  // the decision and the flags are not touched; a text that the model has to give back in full (wholeTexts) is not cut. With
+  // the switch off the output is written as it is.
+  if (contextText) output = contextText.cleanHookOutput(output, { whole: wholeTexts });
   flushJevRouting(output);
   if (!isCodexPreToolUse(input)) {
     console.log(JSON.stringify(output, null, space));
@@ -2411,6 +2994,176 @@ function emitPreToolUseOutput(output, input, space = 0) {
   }
 }
 
+// Opt-in text cleaning (OMC_CONTEXT_TEXT_SANITIZE=1 or true): the /goal objective and the expected objective are cleaned in the
+// deny reason, and every output of the hook is cleaned and bounded in emitPreToolUseOutput, only when the switch is on. main()
+// loads the module right after it reads the input; with the switch off nothing is imported.
+let contextText = null;
+// Texts that a refusal asks the model to give back exactly (the expected /goal objective): cleanHookOutput does not cut them.
+const wholeTexts = [];
+// Plan write guard (opt-in, OMC_PLANNER_WRITE_GUARD=1): a Write, Edit, MultiEdit or NotebookEdit call made inside a
+// subagent whose agent_type is in the guarded list is denied unless the target is a Markdown file under <cwd>/.omc/plans/.
+// The list comes from OMC_PLANNER_WRITE_GUARD_TYPES (comma separated, exact match after trimming; default:
+// oh-my-claudecode:planner). Calls without agent_type and calls of other agent types pass. The path is normalized
+// lexically first. The raw path and the normalized path are then walked from the working directory the way the kernel
+// resolves them (see walkKernelPath), also when the plans directory does not exist yet, and the last component is followed
+// one link at a time (see planEntryAllowed): every entry on the way must be a path that ends in .md inside the real plans directory, and the
+// entry that ends the chain must be a regular file or must not exist yet. A link that cannot be resolved, a link that loops
+// and a directory are denied. Every text among file_path, filePath, notebook_path, path and file (the names the hooks of
+// this plugin read), in tool_input and in toolInput, must pass, because the tool may act on any of them; a call with none of
+// them readable passes. The agent is guarded when agent_type or agentType is in the list. Anything else unreadable passes
+// (fail-open). With the guard on, each call of a guarded tool adds one row to
+// plan-write-guard.jsonl in OMC_JEV_LOG_DIR or <state dir>/jev, with decision allow or deny; a call without agent_type or
+// with another agent_type adds one row with decision allow and a reason.
+const PLAN_WRITE_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit']);
+const PLAN_WRITE_DIR = join('.omc', 'plans');
+const PLAN_WRITE_EXT = '.md';
+const PLAN_WRITE_PATH_FIELDS = ['file_path', 'filePath', 'notebook_path', 'path', 'file'];
+const PLAN_WRITE_MAX_LINKS = 40;
+const PLAN_WRITE_DEFAULT_TYPES = ['oh-my-claudecode:planner'];
+
+function planWriteGuardTypes(env = process.env) {
+  const list = String(env.OMC_PLANNER_WRITE_GUARD_TYPES ?? '').split(',').map((name) => name.trim()).filter(Boolean);
+  return list.length > 0 ? list : PLAN_WRITE_DEFAULT_TYPES;
+}
+
+// The path the kernel reaches for `filePath`, walked from `cwd` one component at a time on the raw text: a link is followed
+// where it stands, so ".." after a link goes to the parent of the link target, not to the parent of the link. A component that
+// does not exist has no link below it; the rest is walked as text and a ".." after it only removes it again. With `followLast`
+// false the last component is not followed: the result is the real path of its directory joined with its name, which may be a
+// link. Returns null when a component cannot be resolved (a link that dangles or loops, a file used as a directory).
+function walkKernelPath(filePath, cwd, followLast = true) {
+  try {
+    const root = isAbsolute(filePath) ? parse(filePath).root : '';
+    let current = realpathSync.native(root || cwd);
+    let missing = 0;
+    const parts = filePath.slice(root.length).split(process.platform === 'win32' ? /[\\/]+/ : /\/+/).filter((part) => part !== '' && part !== '.');
+    for (const [index, part] of parts.entries()) {
+      if (part === '..') {
+        current = dirname(current);
+        if (missing > 0) missing -= 1;
+        continue;
+      }
+      const next = join(current, part);
+      if (missing === 0) {
+        try {
+          lstatSync(next);
+        } catch (error) {
+          if (error?.code !== 'ENOENT') return null;
+          missing = 1;
+          current = next;
+          continue;
+        }
+        current = followLast || index < parts.length - 1 ? realpathSync.native(next) : next;
+      } else {
+        missing += 1;
+        current = next;
+      }
+    }
+    return current;
+  } catch {
+    return null;
+  }
+}
+
+// A real directory and a name: the entry the tool opens is that name, followed through every link the way the kernel does,
+// one link at a time (the Linux limit is 40). Every entry on the way must be inside the real plans directory and end in
+// .md, so a link to a file of another extension, a link that leaves the plans directory and comes back, and a link to the
+// plans directory are denied, as are a link that dangles or loops. The entry that ends the chain must be a regular file; it
+// may be missing only when no link was followed, the way a new plan file is.
+function planEntryAllowed(entry, nativePlansDir) {
+  let current = entry;
+  for (let hop = 0; hop <= PLAN_WRITE_MAX_LINKS; hop += 1) {
+    if (current === null) return false;
+    const rel = relative(nativePlansDir, current);
+    if (rel === '' || rel.split(sep)[0] === '..' || isAbsolute(rel) || !current.endsWith(PLAN_WRITE_EXT)) return false;
+    let stat;
+    try {
+      stat = lstatSync(current);
+    } catch (error) {
+      return hop === 0 && error?.code === 'ENOENT';
+    }
+    if (!stat.isSymbolicLink()) return stat.isFile();
+    try {
+      current = walkKernelPath(readlinkSync(current), dirname(current), false);
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+function planWritePathAllowed(filePath, cwd) {
+  const plansDir = resolve(cwd, PLAN_WRITE_DIR);
+  const target = resolve(cwd, filePath);
+  const rel = relative(plansDir, target);
+  if (rel === '' || rel.split(sep)[0] === '..' || isAbsolute(rel) || !rel.endsWith(PLAN_WRITE_EXT)) return false;
+  // The plans directory as the kernel reaches it, also when it does not exist yet: the existing part is resolved, the rest
+  // stays text, so the raw walks below run in every case. A part that cannot be resolved is a denial.
+  const nativePlansDir = walkKernelPath(plansDir, cwd);
+  if (nativePlansDir === null) return false;
+  // The raw path as the kernel resolves it must end inside the real plans directory: a link followed by ".." in the input
+  // must not lead out of it, whether the link comes before or after the plans directory in the path. The normalized target is
+  // checked the same way, for a caller that normalizes the path before it opens it.
+  return planEntryAllowed(walkKernelPath(filePath, cwd, false), nativePlansDir)
+    && planEntryAllowed(walkKernelPath(target, cwd, false), nativePlansDir);
+}
+
+function appendPlanWriteGuardRow(data, toolName, stateDir, row) {
+  try {
+    const logDir = process.env.OMC_JEV_LOG_DIR || join(stateDir, 'jev');
+    mkdirSync(logDir, { recursive: true });
+    const logPath = join(logDir, 'plan-write-guard.jsonl');
+    rotateJevLog(logPath, resolveJevLogMaxBytes(process.env));
+    appendRegularFile(logPath, JSON.stringify({
+      ts: new Date().toISOString(),
+      point: 'plan-write-guard',
+      ...jevLogContextOf(data),
+      tool_name: toolName,
+      ...row,
+    }) + '\n');
+  } catch { /* logging never breaks the hook */ }
+}
+
+function evaluatePlanWriteGuard(toolName, data, directory, stateDir) {
+  if (process.env.OMC_PLANNER_WRITE_GUARD !== '1' || !PLAN_WRITE_TOOLS.has(toolName)) return null;
+  try {
+    const guardedTypes = planWriteGuardTypes();
+    const agentTypes = [data?.agent_type, data?.agentType].filter((value) => typeof value === 'string').map((value) => value.trim()).filter(Boolean);
+    const agentType = agentTypes.find((name) => guardedTypes.includes(name)) ?? agentTypes[0] ?? '';
+    if (!agentType || !guardedTypes.includes(agentType)) {
+      appendPlanWriteGuardRow(data, toolName, stateDir, {
+        agent_type: agentType ? agentType.slice(0, 200) : null,
+        decision: 'allow',
+        reason: agentType ? 'agent_type not guarded' : 'no agent_type',
+      });
+      return null;
+    }
+    const filePaths = [data.tool_input, data.toolInput]
+      .filter((input) => input !== null && typeof input === 'object' && !Array.isArray(input))
+      .flatMap((input) => PLAN_WRITE_PATH_FIELDS.map((field) => input[field]))
+      .filter((value) => typeof value === 'string' && value.trim() !== '');
+    if (filePaths.length === 0) return null;
+    const cwd = typeof data.cwd === 'string' && data.cwd !== '' ? data.cwd : directory;
+    const deniedPath = filePaths.find((candidate) => !planWritePathAllowed(candidate, cwd));
+    const allowed = deniedPath === undefined;
+    const filePath = deniedPath ?? filePaths[0];
+    appendPlanWriteGuardRow(data, toolName, stateDir, {
+      agent_type: agentType.slice(0, 200),
+      path: filePath.slice(0, 300),
+      decision: allowed ? 'allow' : 'deny',
+    });
+    if (allowed) return null;
+    return {
+      continue: true,
+      hookSpecificOutput: {
+        hookEventName: 'PreToolUse',
+        permissionDecision: 'deny',
+        permissionDecisionReason: `[PLAN WRITE GUARD] The planner may write only Markdown files under ${PLAN_WRITE_DIR}/ (denied: "${filePath.slice(0, 200)}"). Write the plan to ${PLAN_WRITE_DIR}/<name>${PLAN_WRITE_EXT} instead.`,
+      },
+    };
+  } catch { return null; }
+}
+
 async function main() {
   // Skip guard: check OMC_SKIP_HOOKS env var (see issue #838)
   const _skipHooks = (process.env.OMC_SKIP_HOOKS || '').split(',').map(s => s.trim());
@@ -2423,6 +3176,7 @@ async function main() {
   let input = '';
   try {
     input = await readStdin();
+    contextText = await loadContextText();
 
     const toolName = extractJsonField(input, 'tool_name') || extractJsonField(input, 'toolName', 'unknown');
     const directory = extractJsonField(input, 'cwd') || extractJsonField(input, 'directory', process.cwd());
@@ -2437,10 +3191,31 @@ async function main() {
     data = {};
     try { data = JSON.parse(input); } catch {}
     await setJevHookContext(data);
+    await resolveJevSessionFiles(data, directory);
 
-    // Opt-in shell checks (OMC_SHELL_CHECKS=1) for Bash and PowerShell commands. Fail-open: any error here
-    // leaves the hook behaving as without the checks.
-    if ((toolName === 'Bash' || toolName === 'PowerShell') && process.env.OMC_SHELL_CHECKS === '1') {
+    // Opt-in agent pool (OMC_JEV_POOL=1): refuses Agent/Task calls over the ceiling before any Jev query.
+    if (toolName === 'Task' || toolName === 'Agent') {
+      const poolDeny = evaluateAgentPool(toolName, data, stateDir);
+      if (poolDeny) {
+        poolDeny.hookSpecificOutput.permissionDecisionReason = denialReasonWithCounter('agent-pool', poolDeny.hookSpecificOutput.permissionDecisionReason, data, stateDir);
+        emitPreToolUseOutput(poolDeny, data);
+        return;
+      }
+    }
+
+    // Opt-in plan write guard (OMC_PLANNER_WRITE_GUARD=1): the planner may write only plan files.
+    if (PLAN_WRITE_TOOLS.has(toolName)) {
+      const planWriteDeny = evaluatePlanWriteGuard(toolName, data, directory, stateDir);
+      if (planWriteDeny) {
+        planWriteDeny.hookSpecificOutput.permissionDecisionReason = denialReasonWithCounter('plan-write-guard', planWriteDeny.hookSpecificOutput.permissionDecisionReason, data, stateDir);
+        emitPreToolUseOutput(planWriteDeny, data);
+        return;
+      }
+    }
+
+    // Opt-in shell checks (OMC_SHELL_CHECKS=1) for Bash and PowerShell commands, and for the file writers whose path field
+    // shows /dev. Fail-open: any error here leaves the hook behaving as without the checks.
+    if (process.env.OMC_SHELL_CHECKS === '1' && (toolName === 'Bash' || toolName === 'PowerShell' || isDevFileCall(toolName))) {
       try {
         const { runShellChecks } = await import('./lib/shell-checks.mjs');
         const verdict = runShellChecks(toolName, data, { logDir: join(stateDir, 'shell-checks') });
@@ -2450,7 +3225,7 @@ async function main() {
             hookSpecificOutput: {
               hookEventName: 'PreToolUse',
               permissionDecision: 'deny',
-              permissionDecisionReason: verdict.reason,
+              permissionDecisionReason: denialReasonWithCounter('shell-checks', verdict.reason, data, stateDir),
             },
           }, data);
           return;
@@ -2486,17 +3261,57 @@ async function main() {
           : '';
     setJevSessionId(sessionId, data.agent_id || data.agentId);
 
+    // Opt-in session handoff at a large transcript (OMC_JEV_HANDOFF=1, lib/jev-handoff.mjs). A main session: after the takeover
+    // line in the handoff file every tool is refused (through the denial counter under the guard name `handoff`); from the
+    // warning threshold the warning with the handoff steps is attached to the calls that pass (its frequency is kept in the
+    // handoff state); the path of an allowed write of the handoff file goes to the state. Nothing is imported or read while off.
+    const handoffOn = isDenialSwitchOn('OMC_JEV_HANDOFF');
+    const handoff = handoffOn ? await import('./lib/jev-handoff.mjs') : null;
+    const handoffSize = handoffOn ? handoffTranscriptSize(data, directory, sessionId) : null; // statSync, no reading of the file
+    const handoffBefore = handoffOn ? handoff.handoffBeforeGuard({ stateDir, handoffFile: jevSessionFiles.handoff, sessionId, data, sizeBytes: handoffSize }) : { output: null, context: '' };
+    if (handoffBefore.output) {
+      const handedOverReason = handoffBefore.output?.hookSpecificOutput?.permissionDecision === 'deny'
+        ? denialReasonWithCounter('handoff', handoffBefore.output.hookSpecificOutput.permissionDecisionReason, data, stateDir)
+        : '';
+      if (handedOverReason !== null && handedOverReason !== '') handoffBefore.output.hookSpecificOutput.permissionDecisionReason = handedOverReason; // the guard `handoff` is never released: the denial stays
+      emitPreToolUseOutput(handoffBefore.output, data);
+      return;
+    }
+    if (handoffBefore.context) { handoffContext = handoffBefore.context; handoffDeliver = handoffBefore.deliver ?? null; }
+
     const ultragoalDenyReason = evaluateUltragoalPreToolEnforcement(stateDir, directory, sessionId, data);
     if (ultragoalDenyReason) {
-      emitPreToolUseOutput({
-        continue: true,
-        hookSpecificOutput: {
-          hookEventName: 'PreToolUse',
-          permissionDecision: 'deny',
-          permissionDecisionReason: ultragoalDenyReason
+      // Handoff mode replaces the denial when readBoundedTranscript recognised the size overflow: a subagent passes with a
+      // journal row, a main session gets the handoff tools or the "hand the session over" denial (through the denial counter
+      // under the guard name `handoff`, which is never released).
+      const handoffOverride = handoffOn ? handoff.overrideUltragoalDenial({ stateDir, handoffFile: jevSessionFiles.handoff, sessionId, data, sizeBytes: handoffSize, overLimit: transcriptOverLimit }) : null;
+      if (handoffOverride) {
+        handoffContext = ''; // in handoff mode a warning would only grow the transcript
+        handoffDeliver = null;
+        if (handoffOverride.hookSpecificOutput?.permissionDecision === 'deny') {
+          const handoffReason = denialReasonWithCounter('handoff', handoffOverride.hookSpecificOutput.permissionDecisionReason, data, stateDir);
+          if (handoffReason !== null) handoffOverride.hookSpecificOutput.permissionDecisionReason = handoffReason;
+          emitPreToolUseOutput(handoffOverride, data);
+          return;
         }
-      }, data);
-      return;
+        // A passed call does not return early and skips the denial below: the rest of the hook keeps running (skill-vs-agent,
+        // model routing, force delegation, read budget, the effort cap and the "Spawning agent" context).
+      } else {
+        const ultragoalGuard = ultragoalDenyReason.includes('no active Claude /goal snapshot was visible') ? 'ultragoal-goal-missing' : 'ultragoal-goal';
+        const ultragoalReason = denialReasonWithCounter(ultragoalGuard, ultragoalDenyReason, data, stateDir);
+        // A null reason is a release by the denial counter: the call passes and the rest of the hook runs.
+        if (ultragoalReason !== null) {
+          emitPreToolUseOutput({
+            continue: true,
+            hookSpecificOutput: {
+              hookEventName: 'PreToolUse',
+              permissionDecision: 'deny',
+              permissionDecisionReason: ultragoalReason
+            }
+          }, data);
+          return;
+        }
+      }
     }
 
     const modeActive = hasActiveMode(stateDir, sessionId);
@@ -2514,11 +3329,19 @@ async function main() {
     //   DENY  no-model calls when the session model itself has [1m] — guide to OMC_SUBAGENT_MODEL
     if (toolName === 'Task' || toolName === 'Agent') {
       const toolInput = data.toolInput || data.tool_input || {};
+      // Agent-type deny list (OMC_AGENT_TYPE_DENY): before any Jev query and before model routing.
+      const agentTypeDeny = evaluateForbiddenAgentType(toolName, data, stateDir);
+      if (agentTypeDeny) {
+        agentTypeDeny.hookSpecificOutput.permissionDecisionReason = denialReasonWithCounter('agent-type', agentTypeDeny.hookSpecificOutput.permissionDecisionReason, data, stateDir);
+        emitPreToolUseOutput(agentTypeDeny, data);
+        return;
+      }
       // Skill vs agent namespace guard (issue #3667): deny BEFORE the native
       // boundary when a bundled skill name is passed as subagent_type, with an
       // error that names the Skill tool and the correct identifier.
       const skillAgentDeny = evaluateSkillAsAgentCall(toolName, toolInput, directory);
       if (skillAgentDeny) {
+        skillAgentDeny.hookSpecificOutput.permissionDecisionReason = denialReasonWithCounter('skill-vs-agent', skillAgentDeny.hookSpecificOutput.permissionDecisionReason, data, stateDir);
         emitPreToolUseOutput(skillAgentDeny, data);
         return;
       }
@@ -2544,7 +3367,7 @@ async function main() {
           // → CLAUDE_CODE_BEDROCK_*_MODEL → ANTHROPIC_DEFAULT_*_MODEL.
           if (isTierAlias(toolModel) && resolveTierAliasToSafeModel(toolModel)) {
             // fall through to continue — tier alias resolves to a safe provider-specific ID
-          } else if (!isSubagentSafeModelId(toolModel)) {
+          } else if (!isSubagentSafeModelId(toolModel) && !isAltProviderModelId(toolModel)) {
             const tierUpper = isTierAlias(toolModel) ? toolModel.toUpperCase() : '';
             const derivedTier = tierUpper || (normalizeToCcAlias(toolModel) || '').toUpperCase();
             const guidance = derivedTier
@@ -2555,13 +3378,13 @@ async function main() {
               hookSpecificOutput: {
                 hookEventName: 'PreToolUse',
                 permissionDecision: 'deny',
-                permissionDecisionReason: `[MODEL ROUTING] This environment uses a non-standard provider (Bedrock/Vertex/proxy). ${guidance} The model "${toolModel}" is not valid for this provider.`
+                permissionDecisionReason: denialReasonWithCounter('model-routing', `[MODEL ROUTING] This environment uses a non-standard provider (Bedrock/Vertex/proxy). ${guidance} The model "${toolModel}" is not valid for this provider.`, data, stateDir)
               }
             }, data);
             return;
           }
           // else: valid provider-specific model ID — fall through to continue.
-        } else if (sessionHasLmSuffix) {
+        } else if (sessionHasLmSuffix && !isAltProviderModelId(sessionModel)) {
           // No model param, but the session model has a [1m] context-window suffix.
           // Sub-agents would inherit it and fail — the runtime strips [1m] to a bare
           // Anthropic model ID (e.g. claude-sonnet-5) which is invalid on Bedrock.
@@ -2577,7 +3400,7 @@ async function main() {
             hookSpecificOutput: {
               hookEventName: 'PreToolUse',
               permissionDecision: 'deny',
-              permissionDecisionReason: `[MODEL ROUTING] Your session model "${sessionModel}" has a context-window suffix ([1m]) that sub-agents cannot inherit — the runtime strips it to a bare Anthropic model ID which is invalid on Bedrock. ${suggestion}`
+              permissionDecisionReason: denialReasonWithCounter('model-routing', `[MODEL ROUTING] Your session model "${sessionModel}" has a context-window suffix ([1m]) that sub-agents cannot inherit — the runtime strips it to a bare Anthropic model ID which is invalid on Bedrock. ${suggestion}`, data, stateDir)
             }
           }, data);
           return;
@@ -2596,7 +3419,7 @@ async function main() {
           const resolvedModel = defTierAlias ? resolveTierAliasToSafeModel(defTierAlias) : '';
           const hasSafeRouting = !!resolvedModel;
           if (agentDefModel && !isSubagentSafeModelId(agentDefModel) && !isTierAlias(agentDefModel)
-              && hasSafeRouting) {
+              && hasSafeRouting && !isAltProviderModelId(agentDefModel)) {
             const guidance = `Add model="${defTierAlias}" to this ${toolName} call — tier aliases resolve to configured provider models (${resolvedModel}).`;
             const agentType = (toolInput.subagent_type).replace(/^oh-my-claudecode:/, '');
             emitPreToolUseOutput({
@@ -2604,7 +3427,7 @@ async function main() {
               hookSpecificOutput: {
                 hookEventName: 'PreToolUse',
                 permissionDecision: 'deny',
-                permissionDecisionReason: `[MODEL ROUTING] Agent type "${agentType}" has model "${agentDefModel}" in its definition, which is not valid for this Bedrock/Vertex/proxy environment. ${guidance}`
+                permissionDecisionReason: denialReasonWithCounter('model-routing', `[MODEL ROUTING] Agent type "${agentType}" has model "${agentDefModel}" in its definition, which is not valid for this Bedrock/Vertex/proxy environment. ${guidance}`, data, stateDir)
               }
             }, data);
             return;
@@ -2638,7 +3461,7 @@ async function main() {
         const anthropicModel = process.env.ANTHROPIC_MODEL || '';
         inheritedModel = claudeModel || anthropicModel || null;
       }
-      const jevUpdated = recordModelRoutingShadow(toolName, toolInput, updatedToolInput, data.permission_mode, data.transcript_path || data.transcriptPath || '', directory, data.session_id || data.sessionId || '', stateDir, data.tool_use_id || data.toolUseID, inheritedModel);
+      const jevUpdated = recordModelRoutingShadow(toolName, toolInput, updatedToolInput, data.permission_mode, data.transcript_path || data.transcriptPath || '', directory, data.session_id || data.sessionId || '', stateDir, data.tool_use_id || data.toolUseID, inheritedModel, data);
       // In active mode, Jev may override the model choice
       if (jevUpdated) updatedToolInput = jevUpdated;
       // Test-only: force exception after Jev routing is staged to verify catch path
@@ -2696,7 +3519,7 @@ async function main() {
         hookSpecificOutput: {
           hookEventName: 'PreToolUse',
           permissionDecision: 'deny',
-          permissionDecisionReason: delegationBlock.reason,
+          permissionDecisionReason: denialReasonWithCounter('force-delegation', delegationBlock.reason, data, stateDir),
         },
       }, data);
       return;
@@ -2719,7 +3542,7 @@ async function main() {
         hookSpecificOutput: {
           hookEventName: 'PreToolUse',
           permissionDecision: 'deny',
-          permissionDecisionReason: readBudget.reason,
+          permissionDecisionReason: denialReasonWithCounter('read-budget', readBudget.reason, data, stateDir),
         },
       }, data);
       return;
@@ -2743,6 +3566,7 @@ async function main() {
         transcriptPath,
       });
       if (preflightBlock) {
+        preflightBlock.reason = denialReasonWithCounter('agent-heavy-preflight', preflightBlock.reason, data, stateDir);
         emitPreToolUseOutput(preflightBlock, data);
         return;
       }
@@ -2752,6 +3576,7 @@ async function main() {
     // A suppressed warning is applied as soon as it is decided; an added one only once it reaches the output.
     if (appliedAction && appliedAction.action.to === 'none') recordJevApplied('slop-warning', appliedAction);
     let message;
+    let delegationHint = '';
     if (BUILT_IN_TASK_LIST_TOOL_NAMES.has(toolName)) {
       emitPreToolUseOutput({ continue: true, suppressOutput: true }, data);
       return;
@@ -2761,10 +3586,11 @@ async function main() {
       const toolInput = data.toolInput || data.tool_input || null;
       // Reflect any injected per-agent model (issue #3242) in the advisory label.
       message = await generateAgentSpawnMessage(updatedToolInput || toolInput, stateDir, directory, todoStatus, sessionId);
+      delegationHint = toolInput && typeof toolInput === 'object' ? await delegationHintFor(toolName, toolInput, data, directory, sessionId) : ''; // coordinator hint (point delegation), context only
     } else {
       message = generateMessage(toolName, todoStatus, modeActive);
     }
-    message = combineHookMessages(slopWarning, message);
+    message = combineHookMessages(delegationHint, slopWarning, message);
 
     // Carry any per-agent model injection (issue #3242) even when the advisory
     // message is empty or throttled, so the configured model is always applied.
@@ -2782,7 +3608,7 @@ async function main() {
       return;
     }
 
-    if (!shouldEmitAdvisoryMessage(stateDir, sessionId, message)) {
+    if (!delegationHint && !shouldEmitAdvisoryMessage(stateDir, sessionId, message)) { // the hint is a decision of this call, never throttled
       emitPreToolUseOutput(
         modelInjection
           ? { continue: true, suppressOutput: true, ...modelInjection }

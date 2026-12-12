@@ -70,6 +70,7 @@ export function runTscDiagnostics(directory: string): TscResult {
       cwd: directory,
       encoding: 'utf-8',
       stdio: 'pipe',
+      windowsHide: true,
       ...(viaCmd ? { windowsVerbatimArguments: true } : {}),
     });
     return {

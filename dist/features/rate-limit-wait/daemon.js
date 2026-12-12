@@ -18,8 +18,10 @@ import { fileURLToPath, pathToFileURL } from 'url';
 import { spawn } from 'child_process';
 import { resolveDaemonModulePath } from '../../utils/daemon-module-path.js';
 import { getGlobalOmcStatePath } from '../../utils/paths.js';
-import { checkRateLimitStatus, formatRateLimitStatus, isRateLimitStatusDegraded, shouldMonitorBlockedPanes, } from './rate-limit-monitor.js';
-import { isTmuxAvailable, scanForBlockedPanes, revalidateBlockedPanes, sendResumeSequence, formatBlockedPanesSummary, } from './tmux-detector.js';
+import { checkPanelQuotaStatus, checkRateLimitStatus, formatRateLimitStatus, isRateLimitStatusDegraded, shouldMonitorBlockedPanes, } from './rate-limit-monitor.js';
+import { isTmuxAvailable, scanForBlockedPanes, revalidateBlockedPanes, sendResumeSequence, formatBlockedPanesSummary, isHerdrDetectorEnabled, scanForBlockedHerdrPanes, revalidateBlockedHerdrPanes, sendHerdrResumeSequence, panelQuotaTmux, } from './tmux-detector.js';
+import { runDaemonPanelQuotaPass } from './panel-quota-wait.js';
+import { isHerdrPaneId } from '../../team/tmux-session.js';
 import { isProcessAlive } from '../../platform/index.js';
 import { createInitialState, getUsageProfileHash, scopeStateToCurrentUsageProfile, shouldResumeBlockedPanesOnStatusChange, } from './daemon-state.js';
 // ESM compatibility: __filename is not available in ES modules
@@ -46,12 +48,19 @@ const DAEMON_ENV_ALLOWLIST = [
     'PATH', 'HOME', 'USERPROFILE',
     // OMC state/profile context (non-secret paths)
     'OMC_STATE_DIR', 'CLAUDE_CONFIG_DIR',
+    // Provider worker-panel quota wait (switch, codes, limits, paths; the API key is read from a key file, never passed in env)
+    'OMC_PANEL_QUOTA_WAIT', 'OMC_PANEL_QUOTA_WAIT_CODES', 'OMC_PANEL_QUOTA_END_CODES', 'OMC_PANEL_QUOTA_WAIT_MAX',
+    'OMC_PANEL_QUOTA_WAIT_MARGIN_S', 'OMC_PANEL_SESSION_PREFIX', 'OMC_PANEL_WRAPPER_OWNS_RE', 'OMC_PANEL_QUOTA_STATE',
+    'OMC_PANEL_QUOTA_JOURNAL', 'OMC_PANEL_QUOTA_KEY_FILE', 'OMC_PANEL_QUOTA_READ_URL',
+    'OMC_PANEL_QUOTA_PASS_LIMIT_S', 'OMC_PANEL_QUOTA_WEEK_UNIT',
     // User identification
     'USER', 'USERNAME', 'LOGNAME',
     // Locale settings
     'LANG', 'LC_ALL', 'LC_CTYPE',
     // Terminal/tmux (required for tmux integration)
-    'TERM', 'TMUX', 'TMUX_PANE',
+    'TERM', 'TMUX', 'TMUX_PANE', 'TMUX_TMPDIR',
+    // Multiplexer election + herdr binary pin (non-secret paths/values)
+    'OMC_TEAM_MULTIPLEXER', 'HERDR_BIN_PATH',
     // Temp directories
     'TMPDIR', 'TMP', 'TEMP',
     // XDG directories (Linux)
@@ -69,7 +78,7 @@ const DAEMON_ENV_ALLOWLIST = [
  * Create a minimal environment for daemon child processes.
  * Only includes allowlisted variables to prevent credential leakage.
  */
-function createMinimalDaemonEnv() {
+export function createMinimalDaemonEnv() {
     const env = {};
     for (const key of DAEMON_ENV_ALLOWLIST) {
         if (process.env[key] !== undefined) {
@@ -272,6 +281,20 @@ function registerDaemonCleanup(config) {
     process.once('SIGTERM', () => { cleanup(); process.exit(0); });
     process.once('exit', cleanup);
 }
+// Provider worker-panel quota wait (opt-in, OMC_PANEL_QUOTA_WAIT=1); runs on every poll and does nothing while the switch is off.
+async function panelQuotaPass(config) {
+    try {
+        await runDaemonPanelQuotaPass({
+            stateDir: dirname(config.stateFilePath),
+            tmux: panelQuotaTmux,
+            readQuota: checkPanelQuotaStatus,
+            log: (text) => log(text, config),
+        });
+    }
+    catch (error) {
+        log(`Panel quota pass failed: ${error instanceof Error ? error.message : String(error)}`, config);
+    }
+}
 /**
  * Main daemon polling loop
  */
@@ -296,6 +319,8 @@ async function pollLoop(config) {
                 log('Claude usage profile changed; discarded saved quota and pane state', config);
             }
             state.lastPollAt = new Date();
+            // Provider worker-panel quota pass, independent of the Claude limit status below (no-op while the switch is off).
+            await panelQuotaPass(config);
             // Check rate limit status with a 30s timeout to prevent poll loop stalls
             const rateLimitStatus = usageProfileHash === null
                 ? null
@@ -357,10 +382,43 @@ async function pollLoop(config) {
                 // Keep prior candidates across limited polls: the stateDir scan only
                 // returns panes with new output. Fresh pane capture authorizes resumes.
             }
+            // Herdr panes are only scanned when the multiplexer elects herdr; the
+            // tmux scan above is untouched on the default backend.
+            if (isNowLimited && isHerdrDetectorEnabled()) {
+                log('Rate limited - scanning for blocked herdr panes', config);
+                const blockedHerdrPanes = await scanForBlockedHerdrPanes(config.paneLinesToCapture);
+                for (const pane of blockedHerdrPanes) {
+                    const existing = state.blockedPanes.find((p) => p.id === pane.id);
+                    if (!existing) {
+                        state.blockedPanes.push(pane);
+                        log(`Detected blocked herdr pane: ${pane.id} in ${pane.session}`, config);
+                    }
+                }
+            }
             // If rate limit just cleared (was limited, now not), attempt resume
             if (shouldResumeBlockedPanes && state.blockedPanes.length > 0) {
                 log('Rate limit cleared! Attempting to resume blocked panes', config);
-                const currentlyBlockedPanes = revalidateBlockedPanes(state.blockedPanes, config.paneLinesToCapture);
+                // Provider-aware revalidation: tmux panes keep the strict
+                // session/window/pane identity match; herdr pane ids are stable and
+                // never reused, so id membership in the live-agent inventory suffices.
+                const tmuxTracked = state.blockedPanes.filter((pane) => !isHerdrPaneId(pane.id));
+                const herdrTracked = state.blockedPanes.filter((pane) => isHerdrPaneId(pane.id));
+                const [tmuxRevalidated, herdrRevalidated] = await Promise.all([
+                    tmuxTracked.length > 0
+                        ? revalidateBlockedPanes(tmuxTracked, config.paneLinesToCapture)
+                        : Promise.resolve([]),
+                    herdrTracked.length > 0
+                        ? revalidateBlockedHerdrPanes(herdrTracked, config.paneLinesToCapture)
+                        : Promise.resolve([]),
+                ]);
+                // Process conclusive provider results independently; retain only inconclusive panes
+                const conclusiveTmuxPanes = tmuxRevalidated ?? [];
+                const conclusiveHerdrPanes = herdrRevalidated ?? [];
+                const hasInconclusiveTmux = tmuxTracked.length > 0 && tmuxRevalidated === null;
+                const hasInconclusiveHerdr = herdrTracked.length > 0 && herdrRevalidated === null;
+                const currentlyBlockedPanes = hasInconclusiveTmux || hasInconclusiveHerdr
+                    ? null
+                    : [...conclusiveTmuxPanes, ...conclusiveHerdrPanes];
                 if (currentlyBlockedPanes === null) {
                     state.resumePending = true;
                     log('Pane revalidation was inconclusive; retaining blocked panes for retry', config);
@@ -371,17 +429,21 @@ async function pollLoop(config) {
                             log(`Skipping already resumed pane: ${pane.id}`, config);
                             continue;
                         }
-                        const currentPane = currentlyBlockedPanes.find((current) => current.id === pane.id &&
-                            current.session === pane.session &&
-                            current.windowIndex === pane.windowIndex &&
-                            current.paneIndex === pane.paneIndex);
+                        const currentPane = isHerdrPaneId(pane.id)
+                            ? currentlyBlockedPanes.find((current) => current.id === pane.id)
+                            : currentlyBlockedPanes.find((current) => current.id === pane.id &&
+                                current.session === pane.session &&
+                                current.windowIndex === pane.windowIndex &&
+                                current.paneIndex === pane.paneIndex);
                         if (!currentPane) {
                             log(`Skipping pane no longer blocked at its saved location: ${pane.id}`, config);
                             continue;
                         }
                         state.totalResumeAttempts++;
                         log(`Attempting resume for pane: ${pane.id}`, config);
-                        const success = sendResumeSequence(pane.id);
+                        const success = isHerdrPaneId(pane.id)
+                            ? await sendHerdrResumeSequence(pane.id)
+                            : sendResumeSequence(pane.id);
                         pane.resumeAttempted = true;
                         pane.resumeSuccessful = success;
                         if (success) {
@@ -601,14 +663,20 @@ export function getDaemonStatus(config) {
  */
 export async function detectBlockedPanes(config) {
     const cfg = getConfig(config);
-    if (!isTmuxAvailable()) {
+    const herdrEnabled = isHerdrDetectorEnabled();
+    if (!isTmuxAvailable() && !herdrEnabled) {
         return {
             success: false,
             message: 'tmux is not available',
         };
     }
     const rateLimitStatus = await checkRateLimitStatus();
-    const blockedPanes = scanForBlockedPanes(cfg.paneLinesToCapture, dirname(cfg.stateFilePath));
+    const blockedPanes = [
+        ...(isTmuxAvailable()
+            ? scanForBlockedPanes(cfg.paneLinesToCapture, dirname(cfg.stateFilePath))
+            : []),
+        ...(herdrEnabled ? await scanForBlockedHerdrPanes(cfg.paneLinesToCapture) : []),
+    ];
     return {
         success: true,
         message: formatBlockedPanesSummary(blockedPanes),

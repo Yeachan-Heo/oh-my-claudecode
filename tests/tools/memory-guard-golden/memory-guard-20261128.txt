@@ -1,0 +1,7 @@
+Nov 28 09:45:29 host-a systemd[1]: Stopping memory-guard.service - Memory guard: ends the grown session work tree before earlyoom...
+Nov 28 09:45:29 host-a systemd[1]: memory-guard.service: Deactivated successfully.
+Nov 28 09:45:29 host-a systemd[1]: Started memory-guard.service - Memory guard: ends the grown session work tree before earlyoom.
+Nov 28 09:45:29 host-a memory-guard[1670576]: 2026-11-28 09:45:29 start pid=1670576 growth=20 hard=12 zone=35 min_candidate_mib=2048 interval_s=0.5 mode=loop
+Nov 28 10:31:42 host-a memory-guard[1670576]: 2026-11-28 10:31:42 memory below threshold (available 18.6 %), no candidate (earlyoom policy stays in force)
+Nov 28 10:32:12 host-a memory-guard[1670576]: 2026-11-28 10:32:12 memory below threshold (available 17.7 %), no candidate (earlyoom policy stays in force)
+Nov 28 10:35:17 host-a memory-guard[1670576]: 2026-11-28 10:35:17 memory below threshold (available 19.8 %), no candidate (earlyoom policy stays in force)

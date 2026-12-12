@@ -20,6 +20,7 @@ const TEST_KEY = 'test-key-123';
 const JEV_ENV_KEYS = [
   'TYPESAFE_API_KEY',
   'OMC_JEV',
+  'OMC_JEV_PROFILE',
   'OMC_JEV_LOG_DIR',
   'OMC_JEV_ENDPOINT',
   'OMC_JEV_EXCERPT_CHARS',
@@ -181,8 +182,10 @@ describe('jev-model-routing shadow wiring', () => {
     expect(body.state.task.length).toBeLessThanOrEqual(50);
   });
 
-  it('makes zero fetch calls and no log line when no key is set', async () => {
+  it('makes zero fetch calls and no log line when no key is set for a remote endpoint', async () => {
     delete process.env.TYPESAFE_API_KEY;
+    // A literal loopback endpoint needs no key; this case is the remote one.
+    process.env.OMC_JEV_ENDPOINT = 'https://jev.example.test/v1/systemone';
     process.env.OMC_JEV = 'model-routing';
     const fetchFn = makeJevFetchStub();
     const pinned = makePinned();

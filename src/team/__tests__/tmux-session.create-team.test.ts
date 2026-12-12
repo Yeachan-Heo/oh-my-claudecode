@@ -254,7 +254,6 @@ vi.mock('child_process', async (importOriginal) => {
 import {
   createTeamSession,
   detectTeamMultiplexerContext,
-  splitTeamWorkerPane,
   splitTeamWorkerPaneWithEvidence,
   strictIdentityUnavailableError,
   TeamSessionCreationError,
@@ -813,7 +812,7 @@ describe('createTeamSession context resolution', () => {
   });
 });
 
-describe('splitTeamWorkerPane multiplexer routing (#3267)', () => {
+describe('splitTeamWorkerPaneWithEvidence multiplexer routing (#3267)', () => {
   beforeEach(() => {
     mockedCalls.execFileArgs = [];
     mockedCalls.splitCount = 0;
@@ -841,7 +840,7 @@ describe('splitTeamWorkerPane multiplexer routing (#3267)', () => {
     vi.stubEnv('CMUX_SURFACE_ID', 'cmux-leader');
     vi.stubEnv('CMUX_WORKSPACE_ID', 'workspace-1');
 
-    const paneId = await splitTeamWorkerPane('cmux-leader', 'right', '/tmp');
+    const paneId = (await splitTeamWorkerPaneWithEvidence('cmux-leader', 'right', '/tmp')).paneId;
 
     // A cmux surface id (UUID/token) — NOT a tmux "%N" pane id — so that
     // spawnWorkerInPane()/waitForShellReady() short-circuit instead of polling
@@ -859,7 +858,7 @@ describe('splitTeamWorkerPane multiplexer routing (#3267)', () => {
     vi.stubEnv('TMUX_PANE', '%732');
     vi.stubEnv('CMUX_SURFACE_ID', '');
 
-    const paneId = await splitTeamWorkerPane('%732', 'down', '/tmp');
+    const paneId = (await splitTeamWorkerPaneWithEvidence('%732', 'down', '/tmp')).paneId;
 
     expect(paneId).toBeNull();
     expect(mockedCalls.execFileArgs.some((args) => args.join(' ').includes('split-window'))).toBe(false);

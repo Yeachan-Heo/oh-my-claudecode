@@ -10,11 +10,25 @@
  * another endpoint or a new key starts with a closed breaker; the key itself
  * is never written.
  *
- *   breaker.json            {until, reason, since} in epoch ms: the open breaker
+ *   breaker.json            {until, reason, since} in epoch ms: the open breaker;
+ *                           with OMC_JEV_BREAKER_TIMEOUT_LOW=1 a breaker opened
+ *                           only by no-response failures carries
+ *                           {scope: "low", since_all}: scope "low" holds back
+ *                           only low-priority points, and since_all is the start
+ *                           of the stretch in which every point waited
  *   rpm-<YYYYMMDDHHmm>      one line "<token> <threshold>" per reservation in
- *                           that UTC minute (see foldMinute)
+ *                           that UTC minute, "-<token> 0" per release (see
+ *                           foldMinute)
  *   noresp-<YYYYMMDDHHmm>   one line (epoch ms) per request that got no HTTP
  *                           response in that UTC minute
+ *   noresp-imp-<YYYYMMDDHHmm>  with OMC_JEV_BREAKER_TIMEOUT_LOW=1, the same for
+ *                           requests of points of medium or high priority only
+ *                           (see recordFailure)
+ *   openings/<id>.json      with OMC_JEV_BREAKER_TIMEOUT_LOW=1, one file per
+ *                           opening of the breaker {ts, reason, scope, seconds,
+ *                           until, since}, in the parent of the per-scope
+ *                           directories (the daily guard counts the openings
+ *                           caused by no-response failures)
  *   notices/<id>-<n>        claim files: one outage notice per session and outage
  *   breaker.json.lock       {token, ts}: held while breaker.json is read, compared
  *                           and replaced (see takeLock)
@@ -26,7 +40,10 @@
  * lock section). OMC_JEV_BREAKER=1 turns the breaker on, OMC_JEV_MAX_RPM=<n>
  * the limit. When neither is set, breakerSettings() returns undefined and
  * callers use nothing else here. Every function is fail-open: a file system
- * error never blocks a request and never throws.
+ * error never blocks a request and never throws. The files are read and appended
+ * through regular-file.mjs: a FIFO, a device or a directory at one of these paths
+ * is never waited for; it is read as unreadable or missing and gets no line.
+ * A breaker.json that is not a regular file is unreadable (as a directory was before), so an opener leaves it in place.
  *
  * Failures are classified by HTTP status and by whether a response arrived at
  * all, never by the response body, so any System One compatible endpoint
@@ -40,9 +57,11 @@
  */
 
 import { createHash } from "node:crypto";
-import { appendFileSync, closeSync, existsSync, fsyncSync, linkSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { POINT_PRIORITY as REGISTRY_POINT_PRIORITY } from "./jev-points.mjs";
+import { appendRegularFile, readRegularFile } from "./regular-file.mjs";
 
 /** Seconds a breaker stays open when the response gives no usable Retry-After. */
 export const BREAKER_SECONDS = {
@@ -100,24 +119,11 @@ const LOCK_KILL_MARGIN_MS = 40;
 /**
  * Priority of each judgment point under OMC_JEV_MAX_RPM. Gate and routing
  * decisions are high, prompt classification medium, advisory detectors low.
- * A point missing here is medium. Mirror of the point registry
- * (src/hooks/jev/points.ts); the test suite checks that every registered
- * point has an entry.
+ * A point missing here is medium; the test suite checks that every registered
+ * point has an entry. Read from the judgment-point registry
+ * (scripts/lib/jev-points.mjs).
  */
-export const POINT_PRIORITY = {
-  "model-routing": "high",
-  "loop-continuation": "high",
-  "ralph-verdict": "high",
-  intent: "medium",
-  "skill-trigger": "medium",
-  "task-size": "medium",
-  "slop-warning": "low",
-  "learner-extraction": "low",
-  "simplifier-trigger": "low",
-  "context-pruning": "low",
-  // Resolved by hooks/jev-compaction.mjs, which mirrors this file's rules (a hooks module cannot import Node).
-  compaction: "medium",
-};
+export const POINT_PRIORITY = REGISTRY_POINT_PRIORITY;
 /**
  * Share of the minute's limit a priority may use: low points stop at 60 % and
  * medium at 85 %, so the last 40 % of the minute stays for medium and high
@@ -166,8 +172,14 @@ export function breakerSettings(env, endpoint, apiKey) {
   }
   const scope = createHash("sha256").update(String(endpoint ?? "") + "\n" + String(apiKey ?? "")).digest("hex").slice(0, 16);
   const hookDeadline = Number(env?.OMC_JEV_HOOK_DEADLINE);
-  return { breaker, maxRpm, dir: join(base, scope), ...(Number.isFinite(hookDeadline) && hookDeadline > 0 ? { hookDeadline } : {}) };
+  // The low scope for no-response failures is its own opt-in: off, a no-response
+  // failure counts for one breaker of every point, exactly as before.
+  const timeoutLow = String(env?.OMC_JEV_BREAKER_TIMEOUT_LOW ?? "").trim() === "1";
+  return { breaker, maxRpm, base, dir: join(base, scope), timeoutLow, ...(Number.isFinite(hookDeadline) && hookDeadline > 0 ? { hookDeadline } : {}) };
 }
+
+/** Directory of the openings log, shared by every endpoint and key of this installation. */
+export const openingsDirOf = (settings) => join(settings.base, "openings");
 
 function sleepSync(ms) {
   try {
@@ -247,7 +259,7 @@ function appendToMinute(settings, prefix, line, now) {
       // Best effort.
     }
   }
-  appendFileSync(path, line + "\n", { encoding: "utf8", mode: 0o600 });
+  appendRegularFile(path, line + "\n", 0o600);
   return path;
 }
 
@@ -271,7 +283,7 @@ function readBreakerState(settings) {
     if (attempt > 0) sleepSync(3);
     let text;
     try {
-      text = readFileSync(path, "utf8");
+      text = readRegularFile(path);
     } catch (error) {
       if (error?.code === "ENOENT") return { state: undefined };
       failed = true;
@@ -311,7 +323,17 @@ function breakerOf(state, now) {
   if (state.until > now + BREAKER_MAX_SECONDS * 1000 + CLOCK_SLACK_MS) return undefined;
   const since = Number.isFinite(state.since) ? state.since : now;
   if (since < 0 || since > now + CLOCK_SLACK_MS) return undefined;
-  return { until: state.until, reason: String(state.reason ?? ""), since: Math.min(since, now) };
+  const sinceAll = Number.isFinite(state.since_all) && state.since_all >= 0 && state.since_all <= now + CLOCK_SLACK_MS ? Math.min(state.since_all, now) : undefined;
+  return { until: state.until, reason: String(state.reason ?? ""), since: Math.min(since, now), ...(state.scope === "low" ? { scope: state.scope } : {}), ...(sinceAll !== undefined ? { since_all: sinceAll } : {}) };
+}
+
+/**
+ * Does the open breaker hold back a request of this point? A breaker of scope
+ * "low" (opened by no-response failures of low-priority points only) holds back
+ * the low-priority points only; every other breaker holds back every point.
+ */
+export function breakerCovers(breaker, point) {
+  return Boolean(breaker) && (breaker.scope !== "low" || pointPriority(point) === "low");
 }
 
 /**
@@ -320,15 +342,20 @@ function breakerOf(state, now) {
  * minutes.
  */
 function removeStaleTemp(dir, now) {
+  let names;
   try {
-    for (const name of readdirSync(dir)) {
-      const leftover = name.startsWith(".breaker.json.tmp.") || /^breaker\.json\.lock\..+\.removed$/.test(name);
-      if (leftover && now - statSync(join(dir, name)).mtimeMs > 5 * 60_000) {
-        rmSync(join(dir, name), { force: true });
-      }
-    }
+    names = readdirSync(dir);
   } catch {
-    // Best effort.
+    return; // Best effort.
+  }
+  for (const name of names) {
+    const leftover = name.startsWith(".breaker.json.tmp.") || /^breaker\.json\.lock\..+\.removed$/.test(name);
+    if (!leftover) continue;
+    try {
+      if (now - statSync(join(dir, name)).mtimeMs > 5 * 60_000) rmSync(join(dir, name), { force: true });
+    } catch {
+      // Best effort: an entry that cannot be removed (a tombstone of a directory) does not stop the sweep of the others.
+    }
   }
 }
 
@@ -345,22 +372,39 @@ function removeStaleTemp(dir, now) {
 // before it writes (here: before the rename of its temp file) and starts over without it.
 
 /**
- * The lock as it is now: {missing}, {unknown} when it cannot even be stat'ed, else {free, text,
- * mtimeMs, size}. Free: released by the compaction module, or stale. A lock that cannot be read is
- * judged by its mtime (stat needs no right to read the file).
+ * The lock as it is now: {missing}, {unknown} when it cannot be looked at, else {free, text, dev, ino, mtimeMs, size}, where
+ * the identity (dev, ino, mtimeMs, size) is the entry's own, from lstat: takeLock compares it after the move, so a link is compared
+ * as a link. Free: released by the compaction module, or stale. A path that is not a regular file (a pipe, a device, a directory,
+ * a link to one of them, or a link that leads nowhere) is no lock of this breaker: it is free at once, not judged by its mtime,
+ * and removeLockIf moves it aside like a released lock, so the lock can be created. A link to a regular file is judged by the file
+ * it leads to. The judgement comes from stat before any open: a device can refuse the open (ENXIO, a terminal device with no
+ * controlling terminal), and that refusal must not fall back to the mtime of the entry. A regular lock that cannot be read (EACCES
+ * and the like) is judged by its mtime: stat needs no right to read the file, and with no content there is no token to compare.
  */
 function judgeLock(lockPath, now) {
+  let entry;
+  try {
+    entry = lstatSync(lockPath);
+  } catch (error) {
+    return error?.code === "ENOENT" ? { missing: true } : { unknown: true };
+  }
+  // The identity of the entry is its own (lstat), so a link is compared as a link.
+  const identity = { dev: entry.dev, ino: entry.ino, mtimeMs: entry.mtimeMs, size: entry.size };
   let stat;
   try {
     stat = statSync(lockPath);
   } catch (error) {
-    return error?.code === "ENOENT" ? { missing: true } : { unknown: true };
+    // A link that leads nowhere is an entry at the path all the same: no lock of this breaker, free at once.
+    if (error?.code !== "ENOENT") return { unknown: true };
+    return { free: true, text: undefined, ...identity };
   }
+  if (!stat.isFile()) return { free: true, text: undefined, ...identity };
   let text;
   try {
-    text = readFileSync(lockPath, "utf8");
+    text = readRegularFile(lockPath);
   } catch (error) {
     if (error?.code === "ENOENT") return { missing: true };
+    // Unreadable (EACCES and the like): judged by its mtime below, with no content to compare.
   }
   let lock;
   try {
@@ -369,7 +413,7 @@ function judgeLock(lockPath, now) {
     lock = undefined;
   }
   const at = lock && Number.isFinite(lock.ts) ? lock.ts : stat.mtimeMs;
-  return { free: Boolean(lock && lock.released === true) || Math.abs(now - at) > LOCK_STALE_MS, text, mtimeMs: stat.mtimeMs, size: stat.size };
+  return { free: Boolean(lock && lock.released === true) || Math.abs(now - at) > LOCK_STALE_MS, text, ...identity };
 }
 
 /**
@@ -401,7 +445,7 @@ function removeLockIf(lockPath, tag, isSame) {
       // exclusive copy, and the tombstone stays when that fails too (removeStaleTemp sweeps it) rather than losing the only lock.
       if (error?.code !== "EEXIST") {
         try {
-          writeFileSync(lockPath, readFileSync(tomb), { flag: "wx" });
+          writeFileSync(lockPath, readRegularFile(tomb), { flag: "wx" });
         } catch (copyError) {
           if (copyError?.code !== "EEXIST") return "restored";
         }
@@ -419,7 +463,7 @@ function removeLockIf(lockPath, tag, isSame) {
 /** Does the lock hold this token? Checked right before a write. */
 function holdsLock(lockPath, token) {
   try {
-    return JSON.parse(readFileSync(lockPath, "utf8")).token === token;
+    return JSON.parse(readRegularFile(lockPath)).token === token;
   } catch {
     return false;
   }
@@ -471,8 +515,8 @@ function takeLock(lockPath, deadline) {
     if (lock.missing) outcome = code === "EEXIST" ? "gone" : "refused";
     else if (lock.free) {
       outcome = removeLockIf(lockPath, token, (tomb) => {
-        const now = statSync(tomb);
-        return now.mtimeMs === lock.mtimeMs && now.size === lock.size && (lock.text === undefined || readFileSync(tomb, "utf8") === lock.text);
+        const now = lstatSync(tomb);
+        return now.dev === lock.dev && now.ino === lock.ino && now.mtimeMs === lock.mtimeMs && now.size === lock.size && (lock.text === undefined || readRegularFile(tomb) === lock.text);
       });
     }
     if (outcome === "refused") {
@@ -488,7 +532,7 @@ function takeLock(lockPath, deadline) {
 }
 
 function releaseLock(lockPath, token) {
-  removeLockIf(lockPath, token + "-own", (tomb) => JSON.parse(readFileSync(tomb, "utf8")).token === token);
+  removeLockIf(lockPath, token + "-own", (tomb) => JSON.parse(readRegularFile(tomb)).token === token);
 }
 
 /**
@@ -504,7 +548,7 @@ function releaseLock(lockPath, token) {
  * extended or opens again within 15 minutes of expiring. Returns the state in the file afterwards (so
  * concurrent openers agree on `since`), or undefined when it cannot be written.
  */
-function openBreaker(settings, seconds, reason, now) {
+function openBreaker(settings, seconds, reason, now, scope) {
   try {
     ensureDir(settings.dir);
     const until = now + Math.max(1, Math.min(seconds, BREAKER_MAX_SECONDS)) * 1000;
@@ -515,7 +559,15 @@ function openBreaker(settings, seconds, reason, now) {
     const settleMs = settings.settleMs ?? SETTLE_MS;
     let since = now;
     let read = false;
+    let previous; // the file at the first read under the lock
     let written;
+    let recorded = false; // one openings-log row per call that wrote the file, however many rewrites the settle loop made
+    const record = () => {
+      if (settings.timeoutLow && written && !recorded) {
+        recorded = true;
+        recordOpening(settings, now, written, seconds);
+      }
+    };
     for (let attempt = 0; attempt < 3; attempt += 1) {
       if (written) {
         // No pause and second round when the process is about to be killed (not when only the wait for the lock ran long).
@@ -530,7 +582,7 @@ function openBreaker(settings, seconds, reason, now) {
         if (onDisk.unreadable) break;
         if (!read) {
           read = true;
-          const previous = onDisk.state;
+          previous = onDisk.state;
           if (
             previous &&
             Number.isFinite(previous.until) &&
@@ -543,8 +595,36 @@ function openBreaker(settings, seconds, reason, now) {
           }
         }
         const current = breakerOf(onDisk.state, now);
-        if (current && current.until >= until - EXTEND_MIN_MS) return current;
-        const state = { until, reason, since: current ? Math.min(current.since, since) : since };
+        let state;
+        if (!settings.timeoutLow) {
+          if (current && current.until >= until - EXTEND_MIN_MS) return current;
+          state = { until, reason, since: current ? Math.min(current.since, since) : since };
+        } else {
+          // A breaker of scope "low" that must now hold back every point is rewritten even when it ends later; a "low"
+          // opening never narrows an open breaker of all points.
+          const widens = Boolean(current) && current.scope === "low" && scope !== "low";
+          if (current && scope === "low" && current.scope !== "low") {
+            record();
+            return current;
+          }
+          if (current && !widens && current.until >= until - EXTEND_MIN_MS) {
+            record();
+            return current;
+          }
+          const kept = scope === "low" && (!current || current.scope === "low") ? "low" : undefined;
+          // since_all is the start of the stretch (openings less than 15 minutes apart) in which EVERY point waited; a stretch of scope "low" does not count.
+          const chain = current && current.scope !== "low" ? current : previous && previous.scope !== "low" && Number.isFinite(previous.until) && now - previous.until < SAME_OUTAGE_GAP_MS ? previous : undefined;
+          const chainStart = chain ? chain.since_all ?? chain.since : undefined;
+          const sinceAll = Number.isFinite(chainStart) && chainStart >= 0 && chainStart <= now ? chainStart : now;
+          // A no-response breaker that only extends an open breaker of another reason leaves its reason, so its notice is not silenced.
+          const writtenReason = reason === "no-response" && current && current.reason !== "no-response" ? current.reason : reason;
+          state = {
+            until: widens ? Math.max(current.until, until) : until,
+            reason: writtenReason,
+            since: current ? Math.min(current.since, since) : since,
+            ...(kept ? { scope: kept } : { since_all: sinceAll }),
+          };
+        }
         const replaced = replaceFileIf(settings.dir, "breaker.json", JSON.stringify(state), () => holdsLock(lockPath, token));
         // The lock was taken over meanwhile (stale, or a compaction module's token): read again.
         if (replaced === "lost") continue;
@@ -555,9 +635,38 @@ function openBreaker(settings, seconds, reason, now) {
         releaseLock(lockPath, token);
       }
     }
+    record();
     return readBreaker(settings, now) ?? written;
   } catch {
     return undefined;
+  }
+}
+
+// --- openings log (OMC_JEV_BREAKER_TIMEOUT_LOW) ----------------------------
+// openings/<epoch ms>-<random>.json: one small file per opening of the breaker,
+// {ts, reason, scope, seconds, until, since}. A file per opening because the compaction
+// module cannot append and several processes write at once. The daily guard counts the
+// openings caused by no-response failures; the files are the only place where openings
+// (not skipped requests) can be counted. Files older than 7 days are removed on the way.
+
+const OPENINGS_KEEP_MS = 7 * 24 * 3_600_000;
+
+/**
+ * Write the openings-log row of one call that wrote the breaker file, and sweep
+ * rows older than a week. Advisory: never throws.
+ */
+function recordOpening(settings, now, state, seconds) {
+  try {
+    const dir = openingsDirOf(settings);
+    mkdirSync(dir, { recursive: true });
+    const name = now + "-" + Math.random().toString(36).slice(2, 10) + ".json";
+    writeFileSync(join(dir, name), JSON.stringify({ ts: now, reason: state.reason, scope: state.scope === "low" ? state.scope : "all", seconds: Math.round(Math.min(seconds, BREAKER_MAX_SECONDS)), until: state.until, since: state.since }), "utf8");
+    for (const old of readdirSync(dir)) {
+      const at = Number(String(old).split("-")[0]);
+      if (Number.isFinite(at) && now - at > OPENINGS_KEEP_MS) rmSync(join(dir, old), { force: true });
+    }
+  } catch {
+    // the log is advisory
   }
 }
 
@@ -653,34 +762,48 @@ export function failureLogFields(settings, failure, granted, classified) {
 
 /**
  * Requests without a response within the window, this one included, and the
- * newest time recorded: {count, newest}. The window ends at the newest time,
- * not at this call's own clock: concurrent processes sample their clock before
- * they append, so a process may append a time that is older than lines already
- * in the file (or in the next minute's file). Counting back from the newest
- * time gives every process the same count once all lines are written, whatever
- * the order of the appends. A time more than NO_RESPONSE_SKEW_MS ahead of this
- * clock is a corrupt line or a clock set back and is ignored.
+ * newest time recorded: {count, importantCount, newest}. With
+ * OMC_JEV_BREAKER_TIMEOUT_LOW a request of a medium- or high-priority point is
+ * also appended to noresp-imp-<minute>, and importantCount counts those; the
+ * window ends at the newest time, not at this call's own clock: concurrent
+ * processes sample their clock before they append, so a process may append a
+ * time that is older than lines already in the file (or in the next minute's
+ * file). Counting back from the newest time gives every process the same count
+ * once all lines are written, whatever the order of the appends. A time more
+ * than NO_RESPONSE_SKEW_MS ahead of this clock is a corrupt line or a clock set
+ * back and is ignored.
  */
-function noteNoResponse(settings, now) {
+function noteNoResponse(settings, now, important) {
   try {
     appendToMinute(settings, "noresp", String(now), now);
-    const times = [];
-    for (const key of [minuteKey(now - 60_000), minuteKey(now), minuteKey(now + 60_000)]) {
-      let text = "";
-      try {
-        text = readFileSync(join(settings.dir, "noresp-" + key), "utf8");
-      } catch {
-        continue;
+    const importantAppended = Boolean(settings.timeoutLow) && important === true;
+    if (importantAppended) appendToMinute(settings, "noresp-imp", String(now), now);
+    const readMinuteTimes = (prefix) => {
+      const times = [];
+      for (const key of [minuteKey(now - 60_000), minuteKey(now), minuteKey(now + 60_000)]) {
+        let text = "";
+        try {
+          text = readRegularFile(join(settings.dir, prefix + "-" + key));
+        } catch {
+          continue;
+        }
+        for (const line of text.split("\n")) {
+          const time = Number(line);
+          if (line && Number.isFinite(time) && time <= now + NO_RESPONSE_SKEW_MS) times.push(time);
+        }
       }
-      for (const line of text.split("\n")) {
-        const time = Number(line);
-        if (line && Number.isFinite(time) && time <= now + NO_RESPONSE_SKEW_MS) times.push(time);
-      }
-    }
+      return times;
+    };
+    const times = readMinuteTimes("noresp");
     const newest = times.reduce((latest, time) => Math.max(latest, time), now);
-    return { count: times.filter((time) => time > newest - NO_RESPONSE_WINDOW_MS).length, newest };
+    const importantTimes = importantAppended ? readMinuteTimes("noresp-imp") : [];
+    return {
+      count: times.filter((time) => time > newest - NO_RESPONSE_WINDOW_MS).length,
+      importantCount: importantTimes.filter((time) => time > newest - NO_RESPONSE_WINDOW_MS).length,
+      newest,
+    };
   } catch {
-    return { count: 0, newest: now };
+    return { count: 0, importantCount: 0, newest: now };
   }
 }
 
@@ -688,14 +811,24 @@ function noteNoResponse(settings, now) {
  * Record a failed request (a classifyFailure result). Returns the breaker as
  * it is after this failure when it is open (opened or extended now, or open
  * already), else undefined. Does nothing without OMC_JEV_BREAKER=1.
+ *
+ * With OMC_JEV_BREAKER_TIMEOUT_LOW=1 a request without a response is counted
+ * apart by its point's priority (medium or high is important; `point` absent
+ * counts as important): three within a minute of important points hold back
+ * every point, three within a minute of any point hold back the low-priority
+ * points only (scope "low"). Without the switch every missing response counts
+ * for one breaker of every point, as before.
  */
-export function recordFailure(settings, failure, now = Date.now()) {
+export function recordFailure(settings, failure, now = Date.now(), point) {
   if (!settings?.breaker || !failure) return undefined;
   if (failure.opens) return openBreaker(settings, failure.seconds, failure.reason, now);
   if (failure.reason === "no-response") {
+    const important = pointPriority(point) !== "low";
+    const { count, importantCount, newest } = noteNoResponse(settings, now, important);
     // The breaker closes a minute after the newest of the failures, not of this process's own clock.
-    const { count, newest } = noteNoResponse(settings, now);
-    if (count >= NO_RESPONSE_TO_OPEN) return openBreaker(settings, BREAKER_SECONDS.noResponse, "no-response", newest);
+    if (settings.timeoutLow && importantCount >= NO_RESPONSE_TO_OPEN) return openBreaker(settings, BREAKER_SECONDS.noResponse, "no-response", newest);
+    if (settings.timeoutLow && count >= NO_RESPONSE_TO_OPEN) return openBreaker(settings, BREAKER_SECONDS.noResponse, "no-response", newest, "low");
+    if (!settings.timeoutLow && count >= NO_RESPONSE_TO_OPEN) return openBreaker(settings, BREAKER_SECONDS.noResponse, "no-response", newest);
   }
   return undefined;
 }
@@ -704,28 +837,37 @@ export function recordFailure(settings, failure, now = Date.now()) {
 
 /**
  * Fold a minute file: a line "<token> <threshold>" is granted when fewer than
- * <threshold> lines were granted before it. The verdict on a line depends only
- * on the lines before it, so every process reaches the same verdict however
- * the appends interleave, and a refused line takes no slot. With `token` the
- * fold stops at that line. Returns {granted, ok} (ok undefined when the token
- * is absent or not given).
+ * <threshold> lines were granted before it, and a line "-<token> 0" takes the
+ * grant of that token back (the release of a request that gave up in the
+ * queue; a token the file never granted changes nothing). The verdict on a
+ * line depends only on the lines before it, so every process reaches the same
+ * verdict however the appends interleave, and a refused line takes no slot.
+ * With `token` the fold stops at that line. Returns {granted, ok} (ok
+ * undefined when the token is absent or not given).
  */
 function foldMinute(path, token) {
   let text = "";
   try {
-    text = readFileSync(path, "utf8");
+    text = readRegularFile(path);
   } catch {
     // Nothing reserved in this minute yet.
   }
   let granted = 0;
+  const grantedTokens = new Set();
   for (const line of text.split("\n")) {
     const [lineToken, thresholdText] = line.split(" ");
     if (!lineToken || thresholdText === undefined) continue;
+    if (lineToken[0] === "-" && grantedTokens.delete(lineToken.slice(1))) { granted -= 1; continue; }
     const ok = granted < Number(thresholdText);
-    if (ok) granted += 1;
+    if (ok) { granted += 1; grantedTokens.add(lineToken); }
     if (token !== undefined && lineToken === token) return { granted, ok };
   }
   return { granted, ok: undefined };
+}
+
+/** The requests granted in the UTC minute of `now` by the fold of its file: the same count the limit uses. */
+export function grantedThisMinute(settings, now = Date.now()) {
+  return foldMinute(join(settings.dir, "rpm-" + minuteKey(now))).granted;
 }
 
 /**
@@ -763,7 +905,7 @@ export function reserveRequest(settings, point, now = Date.now()) {
  */
 export function admitRequest(settings, point, now = Date.now()) {
   const open = readBreaker(settings, now);
-  if (open) return { skip: { mode: "circuit-open", breaker: open } };
+  if (open && breakerCovers(open, point)) return { skip: { mode: "circuit-open", breaker: open } };
   const slot = reserveRequest(settings, point, now);
   if (!slot.ok) {
     return { skip: { mode: "cap", priority: slot.priority, count: slot.count, threshold: slot.threshold, limit: slot.limit } };
@@ -774,7 +916,7 @@ export function admitRequest(settings, point, now = Date.now()) {
 /** Extra shadow-log fields of a request admitRequest held back. */
 export function skipLogFields(skip) {
   if (skip.mode === "circuit-open") {
-    return { reason: skip.breaker.reason, until: new Date(skip.breaker.until).toISOString() };
+    return { reason: skip.breaker.reason, until: new Date(skip.breaker.until).toISOString(), ...(skip.breaker.scope === "low" ? { scope: skip.breaker.scope } : {}) };
   }
   return { reason: "rpm", priority: skip.priority, rpm: { count: skip.count, threshold: skip.threshold, limit: skip.limit } };
 }
@@ -799,14 +941,36 @@ export function outageMessage(breaker) {
     "); hooks decide without Jev until then.";
 }
 
+// A breaker opened only by requests without a response is the endpoint being
+// slow for a while: the hooks fall back to their heuristics by themselves and
+// come back by themselves, the user can do nothing about it, so no session gets
+// a message about it. Two cases only (both behind OMC_JEV_BREAKER_TIMEOUT_LOW=1,
+// without it every open breaker keeps its notice as before): a breaker of scope
+// "low" never (the important points keep asking, a "paused" message would be
+// untrue), and one for every point only when every point has been waiting for
+// more than QUIET_NO_RESPONSE_MAX_MS (since_all: openings less than 15 minutes
+// apart are one stretch; the span from `since` is not used, it includes the gaps
+// and the time of scope "low").
+export const QUIET_NO_RESPONSE_REASON = "no-response";
+export const QUIET_NO_RESPONSE_MAX_MS = 10 * 60_000;
+export function noticeWanted(breaker) {
+  if (!breaker) return false;
+  if (breaker.reason !== QUIET_NO_RESPONSE_REASON) return true;
+  if (breaker.scope === "low") return false;
+  return breaker.until - (breaker.since_all ?? breaker.since) > QUIET_NO_RESPONSE_MAX_MS;
+}
+
 /**
  * Claim the notice for this session and outage: the first process to create
  * the claim file wins. Without a session id the claim is per outage for the
  * whole machine. Returns the notice text, or undefined when another process
- * already showed it or the claim cannot be made.
+ * already showed it, the claim cannot be made, or (behind
+ * OMC_JEV_BREAKER_TIMEOUT_LOW=1) noticeWanted rejects a short outage of
+ * no-response failures.
  */
 export function claimOutageNotice(settings, sessionId, breaker, now = Date.now()) {
   if (!settings?.breaker || !breaker) return undefined;
+  if (settings.timeoutLow && !noticeWanted(breaker)) return undefined;
   try {
     const dir = join(settings.dir, "notices");
     ensureDir(dir);

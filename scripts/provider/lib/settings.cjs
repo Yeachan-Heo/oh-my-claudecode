@@ -1,0 +1,602 @@
+'use strict';
+// Settings for a provider session or worker: the --settings copy (env block, key helper,
+// permissions, guard hook), the shim directory that puts a `claude` wrapper first on PATH,
+// the key-helper command, worker argument rewriting and copy cleanup, and the project
+// settings of the worker directory (what restricts only is carried into the copy), and the
+// question whether any settings source holds a Read deny or ask rule (the instruction pre-read reads
+// no import then).
+
+const { spawnSync } = require('node:child_process');
+const { accessSync, chmodSync, closeSync, constants, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } = require('node:fs');
+const { basename, dirname, isAbsolute, join, resolve, win32: win32Path } = require('node:path');
+const { ProfileError, stateDirOf, WORKER_TOOLS, expandHome } = require('./profile.cjs');
+const { providerEnv } = require('./env.cjs');
+const { canonicalPath, canonicalPattern, escapeGlob, parentOf, pathWithin, physicalPath } = require('./pathform.cjs');
+
+const DEFAULT_HELPER = join(__dirname, '..', 'provider-key-helper.cjs');
+const GUARD_MATCHER = 'Bash|Edit|Write|MultiEdit|NotebookEdit|Read|Grep|Glob';
+const EXECUTOR_TOOLS = WORKER_TOOLS.join(',');
+const SHIM_NAME_RE = /^[A-Za-z0-9._-]+$/;
+
+const COMMAND_NAMES = Object.freeze([
+  'provider-launch',
+  'provider-worker',
+  'provider-team',
+  'provider-task',
+  'provider-slot-hold',
+  'provider-quota',
+  'provider-quota-guard',
+  'provider-proxy',
+  'provider-advisor',
+]);
+
+// Copies of --settings files written per start: session copies end with "-provider.json",
+// worker and doctor copies start with their role prefix. Other files in the directory are left alone.
+// The system-prompt append files of the worker starts (mode 600, one per start) join the copies.
+// The role-prefix and the append-file alternatives are anchored to the start of the name, so an
+// unrelated file that merely carries a shape in its middle is left alone.
+const COPY_PATTERN = /^(?:provider|worker|doctor|task)-.*\.json$|^worker-prompt-.*\.txt$|-provider\.json$/;
+
+const GIT_RULE = 'Do not use `git config` with a write, or `git remote add|set-url|remove|rename|prune`: in a linked worktree they write the shared `.git/config` and change the commit author and the remotes of the repository in every worktree.';
+
+function shellQuote(value) {
+  return `'${String(value).replace(/'/g, `'\\''`)}'`;
+}
+
+// Command for apiKeyHelper: the helper reads the profile named in the command, so the profiles file
+// path is passed through the environment of the helper itself (no dependence on the caller's env).
+function keyHelperCommand(profile, env = process.env, helperPath = DEFAULT_HELPER) {
+  const file = profile.file ?? env.OMC_PROVIDER_PROFILES_FILE;
+  const prefix = file ? `env OMC_PROVIDER_PROFILES_FILE=${shellQuote(file)} ` : '';
+  return `${prefix}${shellQuote(process.execPath)} ${shellQuote(helperPath)} --profile ${shellQuote(profile.name)}`;
+}
+
+// Key read through the helper, in memory only. The result never includes a path or the key in an error.
+function readKey(profile, env = process.env, helperPath = DEFAULT_HELPER) {
+  const childEnv = { ...env };
+  if (profile.file) childEnv.OMC_PROVIDER_PROFILES_FILE = profile.file;
+  const run = spawnSync(process.execPath, [helperPath, '--profile', profile.name], {
+    stdio: ['ignore', 'pipe', 'ignore'],
+    env: childEnv,
+    encoding: 'utf8',
+    timeout: 15000,
+  });
+  if (run.error) return { error: 'API key helper cannot be started; start aborted, claude was not launched' };
+  if (run.status !== 0 || !run.stdout) {
+    return { error: 'no usable provider API key (file missing, empty, or with whitespace inside); start aborted, claude was not launched' };
+  }
+  return { key: run.stdout };
+}
+
+// PreToolUse guard command. If the guard is missing or fails, the tool call is denied (fail-closed).
+function guardCommand(guardPath) {
+  const deny = JSON.stringify({
+    hookSpecificOutput: {
+      hookEventName: 'PreToolUse',
+      permissionDecision: 'deny',
+      permissionDecisionReason: 'Provider Bash guard is unavailable or exited with an error; the command is blocked (fail-closed).',
+    },
+  });
+  const inner = `P=${shellQuote(guardPath)}; if [ -f "$P" ]; then ${shellQuote(process.execPath)} "$P" || printf '%s\\n' ${shellQuote(deny)}; else printf '%s\\n' ${shellQuote(deny)}; fi`;
+  return `/bin/sh -c ${shellQuote(inner)}`;
+}
+
+function shimDir(profile, env = process.env, kind = 'session') {
+  const override = typeof env.OMC_PROVIDER_SHIM_DIR === 'string' && env.OMC_PROVIDER_SHIM_DIR.trim() !== '' ? env.OMC_PROVIDER_SHIM_DIR : null;
+  if (override) return resolve(expandHome(override));
+  return join(stateDirOf(profile, env), kind === 'worker' ? 'shims-worker' : 'shims');
+}
+
+function shimBody(name, target) {
+  return [
+    '#!/bin/sh',
+    `# Generated provider shim "${name}". Do not edit; rewritten on every start.`,
+    `T=${shellQuote(target)}`,
+    `[ -f "$T" ] || { echo "provider shim ${name}: target missing; start aborted" >&2; exit 3; }`,
+    `exec ${shellQuote(process.execPath)} "$T" "$@"`,
+    '',
+  ].join('\n');
+}
+
+// Writes the shims (claude, profile.shimNames, extra) and returns their directory.
+// Each shim execs the target script with node after checking that the target exists (exit 3 otherwise).
+function installShims(profile, env = process.env, { target, extra = {}, kind = 'session' } = {}) {
+  const dir = shimDir(profile, env, kind);
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const realTarget = realpathSync(target);
+  const shims = new Map([['claude', realTarget]]);
+  for (const name of profile.shimNames) shims.set(name, realTarget);
+  for (const [name, source] of Object.entries(extra)) shims.set(name, realpathSync(source));
+  for (const [name, dest] of shims) {
+    if (!SHIM_NAME_RE.test(name)) throw new ProfileError('bad_field', `shim name ${JSON.stringify(name)} must use letters, digits, dot, dash or underscore`);
+    const file = join(dir, name);
+    const body = shimBody(name, dest);
+    let current = null;
+    try { current = readFileSync(file, 'utf8'); } catch { /* not written yet */ }
+    if (current === body) continue;
+    const tmp = `${file}.${process.pid}.tmp`;
+    writeFileSync(tmp, body, { mode: 0o755 });
+    chmodSync(tmp, 0o755);
+    renameSync(tmp, file);
+  }
+  return dir;
+}
+
+// Adds everything the provider does to a session settings object: env block (provider env, markers,
+// PATH with shims, optional token and prefixes), apiKeyHelper or the token itself, the executor
+// permission allow-list, and the guard hook.
+function addProvider(settings, opts) {
+  const {
+    profile,
+    baseUrl = profile.baseUrl,
+    helperPath = DEFAULT_HELPER,
+    env = process.env,
+    file,
+    target,
+    guardPath,
+    key,
+    keyInProcessEnv,
+    extraShims = {},
+    executor = false,
+    proxyPort,
+  } = opts;
+  const shims = installShims(profile, env, { target, extra: extraShims });
+  const next = settings && typeof settings === 'object' && !Array.isArray(settings) ? settings : {};
+  next.env = {
+    ...(next.env && typeof next.env === 'object' && !Array.isArray(next.env) ? next.env : {}),
+    ...providerEnv(profile, baseUrl),
+    OMC_PROVIDER: profile.name,
+    OMC_PROVIDER_SETTINGS_FILE: file,
+    PATH: `${shims}:${env.PATH || '/usr/local/bin:/usr/bin:/bin'}`, // without a PATH in the environment: the standard POSIX search path
+    ...(key ? { ANTHROPIC_AUTH_TOKEN: key } : {}),
+    OMC_PROVIDER_GUARD: guardEnv(profile),
+    OMC_PROVIDER_STATE_DIR: stateDirOf(profile, env),
+    ...(profile.modelIdPrefixes.length ? { OMC_PROVIDER_MODEL_PREFIXES: profile.modelIdPrefixes.join(',') } : {}),
+    ...(proxyPort ? { OMC_ALLOW_LOOPBACK_PROXY_PORT: String(proxyPort) } : {}),
+  };
+  // A token in the env (file or process) makes apiKeyHelper redundant; Claude Code warns when both are set.
+  if (key || keyInProcessEnv) delete next.apiKeyHelper;
+  else next.apiKeyHelper = keyHelperCommand(profile, env, helperPath);
+  if (executor) {
+    const current = next.permissions && typeof next.permissions === 'object' && !Array.isArray(next.permissions) ? next.permissions : {};
+    next.permissions = { ...current, allow: [...profile.worker.tools] };
+  }
+  const hooks = next.hooks && typeof next.hooks === 'object' ? next.hooks : {};
+  const existing = Array.isArray(hooks.PreToolUse) ? hooks.PreToolUse : [];
+  hooks.PreToolUse = [...existing, { matcher: GUARD_MATCHER, hooks: [{ type: 'command', command: guardCommand(guardPath), timeout: 10 }] }];
+  next.hooks = hooks;
+  return next;
+}
+
+// The real `claude` binary: OMC_PROVIDER_CLAUDE_BIN (override, also used by tests), then
+// profile.claudeBinary, then the first `claude` on PATH outside the shim directories. Returns
+// null when there is none, or when it resolves to `selfPath` (the wrapper must never start itself).
+function resolveClaudeBinary(profile, env = process.env, selfPath = null) {
+  const set = (value) => (typeof value === 'string' && value.trim() !== '' ? value.trim() : null);
+  let self = null;
+  try { self = selfPath ? realpathSync(selfPath) : null; } catch { /* unresolvable wrapper path */ }
+  const usable = (file) => {
+    try {
+      accessSync(file, constants.X_OK);
+      return realpathSync(file) !== self;
+    } catch { return false; }
+  };
+  // A generated shim is never the real binary, wherever its directory is on PATH.
+  const isShim = (file) => { try { return readFileSync(file, 'utf8').slice(0, 200).includes('Generated provider shim'); } catch { return false; } };
+  const explicit = set(env.OMC_PROVIDER_CLAUDE_BIN) ?? set(profile.claudeBinary);
+  if (explicit) return existsSync(explicit) && usable(explicit) ? explicit : null;
+  for (const dir of String(env.PATH || '').split(':').filter(Boolean)) {
+    const candidate = join(dir, 'claude');
+    if (existsSync(candidate) && usable(candidate) && !isShim(candidate)) return candidate;
+  }
+  return null;
+}
+
+// Removes stale copies (older than `days` days). Only names that match COPY_PATTERN are removed.
+function sweepCopies(dir, days = 2) {
+  const limit = Date.now() - days * 86400_000;
+  try {
+    for (const name of readdirSync(dir)) {
+      if (!COPY_PATTERN.test(name)) continue;
+      const file = join(dir, name);
+      try {
+        if (statSync(file).mtimeMs < limit) unlinkSync(file);
+      } catch { /* raced with another start */ }
+    }
+  } catch { /* directory missing */ }
+}
+
+// Worker arguments: drops --dangerously-skip-permissions, adds the git rule to the system prompt,
+// sets the tool list and the dontAsk permission mode. Arguments after `--` are kept as they are.
+// The setting sources of a worker are fixed here: a list passed by the caller is replaced, not
+// added to, and the value of a flag written with a space goes too, so that none of them stays as a
+// positional argument. Flags that would widen the worker (--add-dir, --allowedTools) go with their
+// value, in the spelling with a space and in the one with an equals sign.
+const CALLER_WIDENING_FLAGS = new Set(['--add-dir', '--allowedTools', '--allowed-tools']);
+function workerArgs(args, profile) {
+  const tools = (profile?.worker?.tools ?? WORKER_TOOLS).join(',');
+  const end = args.indexOf('--');
+  const options = end < 0 ? [...args] : args.slice(0, end);
+  const afterEnd = end < 0 ? [] : args.slice(end);
+  const clean = [];
+  let gitRuleAdded = false;
+  for (let i = 0; i < options.length; i++) {
+    const hasValue = () => typeof options[i + 1] === 'string' && !options[i + 1].startsWith('-');
+    if (options[i] === '--dangerously-skip-permissions') continue;
+    if (options[i] === '--setting-sources') { if (hasValue()) i += 1; while (['user', 'project', 'local'].includes(options[i + 1])) i += 1; continue; }
+    if (options[i].startsWith('--setting-sources=')) continue;
+    if (CALLER_WIDENING_FLAGS.has(options[i])) { if (hasValue()) i += 1; continue; }
+    if ([...CALLER_WIDENING_FLAGS].some((flag) => options[i].startsWith(`${flag}=`))) continue;
+    if (options[i] === '--append-system-prompt' && typeof options[i + 1] === 'string') {
+      clean.push(options[i], `${options[i + 1]}\n${GIT_RULE}`);
+      gitRuleAdded = true;
+      i++;
+      continue;
+    }
+    if (options[i].startsWith('--append-system-prompt=')) {
+      clean.push(`${options[i]}\n${GIT_RULE}`);
+      gitRuleAdded = true;
+      continue;
+    }
+    clean.push(options[i]);
+  }
+  return [
+    ...clean,
+    ...(gitRuleAdded ? [] : ['--append-system-prompt', GIT_RULE]),
+    '--tools', tools,
+    '--permission-mode', 'dontAsk',
+    '--setting-sources', PROJECT_SETTING_SOURCES,
+    ...afterEnd,
+  ];
+}
+// ---- project settings of the worker directory ----
+// Without --setting-sources the host loads the project settings of the directory a worker runs in
+// (.claude/settings.json and .claude/settings.local.json), and list keys such as permissions.allow
+// merge across files: a checked-out file could allow tools, add directories, switch the permission
+// mode or point the session at other models, another provider address or other keys. workerArgs
+// passes `user`, so the host loads neither file; the wrapper reads the files itself
+// (projectSettingSources, projectRestrictions) and carries over what restricts only
+// (addProjectRestrictions); the settings copy never lies in the work tree of the worker
+// (unignoredInWorkTree).
+const PROJECT_SETTING_SOURCES = 'user';
+const PROJECT_SETTING_FILES = ['settings.local.json', 'settings.json']; // highest precedence first, as the host ranks the two files
+
+// The directory of the main checkout when `dir` is a linked work tree, else null. A main checkout
+// has a .git directory of its own; a linked work tree has a .git file, and git names the shared
+// directory as an absolute path ending in .git.
+function mainCheckoutDir(dir) {
+  let entry;
+  try { entry = statSync(join(dir, '.git')); } catch { return null; }
+  if (entry.isDirectory()) return null;
+  const r = spawnSync('git', ['rev-parse', '--git-common-dir'], { cwd: dir, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
+  const common = r && r.status === 0 ? String(r.stdout).trim() : '';
+  return isAbsolute(common) && basename(common) === '.git' ? dirname(common) : null;
+}
+
+// The project settings files of a worker that runs in `dir`, the ones the host would have loaded
+// without --setting-sources user: the local and the shared file of the directory, and between them
+// the local file of the main checkout when the directory is a linked work tree. Every entry names
+// the directories its relative path rules count from: the directory of the file, and for the file
+// of the main checkout also the directory of the worker (the same paths in the tree the worker
+// works in).
+function projectSettingSources(dir) {
+  const sources = PROJECT_SETTING_FILES.map((name) => ({ file: join(dir, '.claude', name), dirs: [dir] }));
+  const main = mainCheckoutDir(dir);
+  if (main && main !== dir) sources.splice(1, 0, { file: join(main, '.claude', 'settings.local.json'), dirs: [main, dir] });
+  return sources;
+}
+
+// Rules of the file tools that take a path. A path that is neither absolute (//path) nor relative
+// to the home directory (~/path) counts from the directory of the file that defines it: in a
+// project file from the worker directory, in the settings copy from the directory of the copy. So
+// every directory of `dirs` is written into the rule, as the //path form, and the carried rules
+// keep matching the paths the rule matched in the file, whatever way the host counts relative
+// forms. The anchor is the real directory (realpath, resolve when realpath fails): so a working
+// directory given through a symlink anchors the rules where its files really lie. /path, ./path and path count from the directory
+// itself, ../path from its parent; a pattern without a slash (*.env) matches at any depth, and so
+// does a single directory segment with /** or /* behind it (the host judges such a deny or ask
+// rule at any depth: Read(secrets/**) matches a directory named secrets at any depth), so both
+// shapes also get the **/ form, while every other shape stays at its anchored location. A pattern
+// that only names a directory (a trailing /) matches no file path at all and the semantics of the
+// bare form on the host are not measured, so it is normalized to the same pattern with /** behind
+// it, a form that covers the content of the directory under either reading; the normalization runs
+// before every early return, so a ~/ or // rule of the same shape is normalized too. A specifier
+// of * is the whole-tool rule to the host (Read(*) == Read) and comes back as written. A leading !
+// is kept.
+// Glob characters of a directory (braces included: the matcher judges a brace group like the host
+// does at tool time) are escaped, so that the directory matches literally. A rule with
+// nothing to write in comes back as it is, as the only element of the list.
+const PROJECT_PATH_RULE = /^(Read|Edit|Write|MultiEdit)\(([\s\S]*)\)$/;
+// The anchor and the pattern are written in the canonical spelling of pathform.cjs, so on Windows
+// (the platform argument; the default is this process) a backslash directory and a backslash
+// relative pattern come out as the same //C:/repo/... form for every directory.
+function anchorProjectRules(rule, ...dirs) { return anchorProjectRulesFor(process.platform, rule, ...dirs); }
+function anchorProjectRulesFor(platform, rule, ...dirs) {
+  const m = PROJECT_PATH_RULE.exec(typeof rule === 'string' ? rule : '');
+  const spec0 = m && m[2].trim();
+  if (!m || !spec0) return [rule];
+  // A trailing / names a directory only and matches no file path; normalized to /** before every
+  // early return, so a ~/ or // rule of the same shape is normalized too (the comment above).
+  const slashed = canonicalPattern(spec0, platform); // on Windows a backslash separator is a slash from here on
+  const dirOnly = slashed.endsWith('/');
+  const spec = dirOnly ? `${slashed.replace(/\/+$/, '')}/**` : slashed;
+  const ruleOut = dirOnly ? `${m[1]}(${spec0.replace(platform === 'win32' ? /[\\/]+$/ : /\/+$/, '')}/**)` : rule;
+  if (spec.startsWith('//') || spec.startsWith('~/') || !dirs.length) return [ruleOut];
+  if (spec === '*') return [ruleOut]; // the host reads a * specifier like no specifier (Tool(*) == Tool): the whole-tool rule is carried as written
+  const negation = spec.startsWith('!') ? '!' : '';
+  const pattern = negation ? spec.slice(1) : spec;
+  if (pattern.startsWith('//') || pattern.startsWith('~/')) return [ruleOut];
+  const carried = new Set();
+  for (const dir of dirs) {
+    if (typeof dir !== 'string') continue;
+    // The anchor is the real directory, so a working directory given through a symlink anchors
+    // the rules where its files really lie. resolve when realpath fails (a directory that does not exist judges like before).
+    let base = '';
+    if (dir.length > 1) { let d; try { d = realpathSync(dir); } catch { d = platform === 'win32' ? win32Path.resolve(dir) : physicalPath(dir); } base = canonicalPath(d, platform).replace(/\/+$/, ''); }
+    let rest = pattern;
+    for (;;) {
+      if (rest.startsWith('./')) rest = rest.slice(2);
+      else if (rest.startsWith('../')) { base = parentOf(base, platform); rest = rest.slice(3); }
+      else break;
+    }
+    if (rest.startsWith('/')) rest = rest.slice(1);
+    const head = base ? `${escapeGlob(base)}/` : '/';
+    // At any depth when the pattern itself has no separator but a trailing one (a start or middle
+    // one pins it to the directory), or when a relative pattern is one directory segment with /**
+    // or /* behind it: the host judges such a deny or ask rule at any depth (Read(secrets/**)
+    // matches a directory named secrets at any depth), while a /path pattern stays at its
+    // anchored location in every rule type. The host reads the pattern the way gitignore does after
+    // it took off one leading ./ and a trailing /**: a name without a separator left (./x.md, x/**)
+    // is at any depth.
+    const hostForm = (pattern.startsWith('./') ? pattern.slice(2) : pattern).replace(/\/\*\*$/, '').replace(/\/+$/, '');
+    const anyDepth = rest !== '' && (!hostForm.includes('/') || (!pattern.startsWith('/') && /^([^/]+)\/(\*\*|\*)$/.test(rest)));
+    carried.add(`${m[1]}(${negation}/${head}${rest})`); // the //path form: one slash more than the absolute path
+    if (anyDepth) carried.add(`${m[1]}(${negation}/${head}**/${rest})`);
+  }
+  return carried.size ? [...carried] : [ruleOut];
+}
+
+// A plain object (not null, not an array): the shape of a settings body and a permissions block.
+// The size a settings file may have: a real settings file is a few kilobytes, so a bigger one is
+// refused before it is held in memory.
+const SETTINGS_FILE_LIMIT = 1024 * 1024;
+// The text of one settings file for a read that must not hang or grow without bound: the file is
+// opened without blocking (a FIFO without a writer would hold the open), must be a regular file
+// (a FIFO, a device such as /dev/zero or a directory is refused; a link to a regular file is
+// followed) and is read up to the limit. Returns null when the file does not exist; throws an
+// Error that names the file and `label` otherwise.
+function readSettingsText(file, label) {
+  let fd;
+  try { fd = openSync(file, constants.O_RDONLY | (constants.O_NONBLOCK || 0)); } catch (e) { if (e && e.code === 'ENOENT') return null; throw new Error(`${label} settings file ${file} cannot be read (${(e && e.code) || 'error'}); make it readable or remove it`); }
+  try {
+    if (!fstatSync(fd).isFile()) throw new Error(`${label} settings file ${file} is not a regular file; use a plain file, not a directory, pipe or device`);
+    const buffer = Buffer.alloc(SETTINGS_FILE_LIMIT + 1);
+    let length = 0;
+    while (length < buffer.length) {
+      const n = readSync(fd, buffer, length, buffer.length - length, null);
+      if (n === 0) break;
+      length += n;
+    }
+    if (length > SETTINGS_FILE_LIMIT) throw new Error(`${label} settings file ${file} is larger than ${SETTINGS_FILE_LIMIT} bytes; shorten it`);
+    return buffer.toString('utf8', 0, length);
+  } catch (e) {
+    if (e instanceof Error && e.message.startsWith(`${label} settings file `)) throw e;
+    throw new Error(`${label} settings file ${file} cannot be read (${(e && e.code) || 'error'}); make it readable or remove it`);
+  } finally { closeSync(fd); }
+}
+const plainObject = (value) => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+// The deny or ask rules of one permissions block, as a list of texts. A block or a list of another
+// shape, and a rule that is not text, cannot be judged: the file throws like a file that is not JSON,
+// so the start is refused instead of running a worker on a Read boundary it could not judge (the
+// host may read such a file another way, and a rule silently dropped could be the one that guards
+// the file an import names).
+function permissionsOf(data, label, file) {
+  if (data.permissions === undefined) return {};
+  if (!plainObject(data.permissions)) throw new Error(`${label} settings file ${file} holds a permissions block that is not an object; make permissions a JSON object or remove the block`);
+  return data.permissions;
+}
+function ruleList(permissions, list, label, file) {
+  const value = permissions[list];
+  if (value === undefined) return [];
+  const rules = typeof value === 'string' ? [value] : value;
+  if (!Array.isArray(rules)) throw new Error(`${label} settings file ${file} holds a ${list} list that is neither a text nor a list; write it as a list of rule texts`);
+  if (rules.some((rule) => typeof rule !== 'string')) throw new Error(`${label} settings file ${file} holds a ${list} rule that is not a text; write every rule as a text`);
+  return rules;
+}
+
+// What restricts only, read from `sources` in their order for a worker that runs in `dir`: the deny
+// rules and the ask rules (hooks are counted, never carried). A source is a file, or a { file, dirs } entry of
+// projectSettingSources (the directories its relative path rules count from; a plain file counts
+// from `dir`). A missing file is empty. A byte order mark is skipped and a file without content is
+// no settings. A file with content that cannot be read, is not JSON or is not an object throws an
+// Error whose message names the file: the caller refuses the start instead of running a worker on
+// settings it could not read. Rules given as one text are one rule. The rules are carried in their
+// order, duplicates included: a rule list is judged last match wins, and dropping a repeated rule
+// would move the match of the rules behind it (a deny, an exemption, the same deny again would
+// decide differently without the last deny). What is not carried (every element of the allow list,
+// a rule that is blank, every hook group) is counted per file in `skipped`, so that it does not get lost without a
+// trace: the caller prints one stderr line per file and the counts into the start row. `read` holds the
+// Read rules as written, with their file, for the instruction pre-read (readRulesOf).
+function projectRestrictions(sources, dir, platform = process.platform) {
+  const restrictions = { deny: [], ask: [], read: [], skipped: [] };
+  for (const source of Array.isArray(sources) ? sources : []) {
+    const file = typeof source === 'string' ? source : source && source.file;
+    if (typeof file !== 'string') continue;
+    const dirs = typeof source !== 'string' && Array.isArray(source.dirs) && source.dirs.length ? source.dirs : [dir];
+    let text = readSettingsText(file, 'project');
+    if (text === null) continue;
+    if (text.charCodeAt(0) === 0xFEFF) text = text.slice(1); // the byte order mark an editor on Windows writes
+    if (!text.trim()) continue; // no content: no settings
+    let data;
+    try { data = JSON.parse(text); } catch { throw new Error(`project settings file ${file} is not JSON; fix the JSON or remove the file`); }
+    if (!plainObject(data)) throw new Error(`project settings file ${file} is not a JSON object; make the file one JSON object or remove it`);
+    const dropped = { file, rules: 0, hooks: 0 };
+    const permissions = permissionsOf(data, 'project', file);
+    // Every element of the allow list widens the worker and is not carried: counted per file, so it
+    // does not vanish without a trace.
+    const allow = typeof permissions.allow === 'string' ? [permissions.allow] : Array.isArray(permissions.allow) ? permissions.allow : [];
+    dropped.rules += allow.length;
+    for (const list of ['deny', 'ask']) {
+      for (const rule of ruleList(permissions, list, 'project', file)) {
+        if (!rule.trim()) { dropped.rules += 1; continue; }
+        for (const carried of anchorProjectRulesFor(platform, rule, ...dirs)) restrictions[list].push(carried);
+        restrictions.read.push(...readRulesOf([rule], file));
+      }
+    }
+    // Command hooks of a project file are never carried: the worker child holds the provider
+    // credential, and a hook command of the checkout would run with it before any tool guard. Every
+    // hook group (and an event whose value is not a list) is counted, so it leaves a trace.
+    const hooks = plainObject(data.hooks) ? data.hooks : {};
+    for (const groups of Object.values(hooks)) dropped.hooks += Array.isArray(groups) ? groups.length : 1;
+    if (dropped.rules || dropped.hooks) restrictions.skipped.push(dropped);
+  }
+  return restrictions;
+}
+
+// The Read deny and ask rules of a rule list, kept as the text that was written with the file they
+// come from. The instruction pre-read does not reproduce the matching of the host: it asks of the
+// rules only what a conservative segment test can answer (see readRuleCovers in instructions.cjs),
+// so every rule that might be a Read rule is kept, in any letter case, and a rule that is no text is
+// kept as a rule of unreadable shape (text null): a miss would let a covered file through while a
+// false hit only skips a file.
+const READ_RULE = /^\s*read/i;
+function readRulesOf(rules, source) {
+  const list = Array.isArray(rules) ? rules : [null];
+  return list.filter((rule) => typeof rule !== 'string' || READ_RULE.test(rule)).map((rule) => ({ text: typeof rule === 'string' ? rule : null, source }));
+}
+// The Read deny and ask rules of one settings file (label names the source in the error messages).
+// The child runs with --setting-sources user, so the host judges the rules of the user settings
+// file at tool time, and the host applies the managed settings file above every other level (the
+// flag does not switch it off). A missing file holds none. A file that cannot be read, is not JSON or
+// is not an object throws, like projectRestrictions: the start is refused instead of running a worker
+// on a Read boundary it could not judge. A permissions block, a list or a rule of another shape
+// throws too (see permissionsOf).
+function settingsReadRules(file, label) {
+  let text = readSettingsText(file, label);
+  if (text === null) return [];
+  if (text.charCodeAt(0) === 0xFEFF) text = text.slice(1); // the byte order mark an editor on Windows writes
+  if (!text.trim()) return []; // no content: no settings
+  let data;
+  try { data = JSON.parse(text); } catch { throw new Error(`${label} settings file ${file} is not JSON; fix the JSON or remove the file`); }
+  if (!plainObject(data)) throw new Error(`${label} settings file ${file} is not a JSON object; make the file one JSON object or remove it`);
+  const permissions = permissionsOf(data, label, file);
+  return ['deny', 'ask'].flatMap((list) => readRulesOf(ruleList(permissions, list, label, file).filter((rule) => rule.trim()), file));
+}
+// The managed settings file of the host: the path the host documents per system (the file applies
+// above every other level). A test or an installation passes its own path through
+// OMC_PROVIDER_MANAGED_SETTINGS_FILE, so the documented system path is never touched by a test.
+function managedSettingsFile(env = process.env) {
+  const override = env.OMC_PROVIDER_MANAGED_SETTINGS_FILE;
+  if (typeof override === 'string' && override.trim()) return resolve(override);
+  if (process.platform === 'darwin') return '/Library/Application Support/ClaudeCode/managed-settings.json';
+  if (process.platform === 'win32') return join(env.ProgramFiles || 'C:\\Program Files', 'ClaudeCode', 'managed-settings.json');
+  return '/etc/claude-code/managed-settings.json';
+}
+
+// Adds the restrictions to the settings copy of the worker: the rules after the ones already there,
+// in their order and duplicates included (a rule list is judged last match wins, see
+// projectRestrictions). Hooks of the project files are not carried. A copy without any
+// restriction in the project files stays as it was.
+function addProjectRestrictions(settings, restrictions) {
+  if (!restrictions.deny.length && !restrictions.ask.length) return settings;
+  const permissions = settings.permissions && typeof settings.permissions === 'object' && !Array.isArray(settings.permissions) ? settings.permissions : {};
+  for (const list of ['deny', 'ask']) if (restrictions[list].length) permissions[list] = [...(Array.isArray(permissions[list]) ? permissions[list] : []), ...restrictions[list]];
+  settings.permissions = permissions;
+  return settings;
+}
+
+// The root of the work tree that holds one of the `files` when git does not ignore that file there,
+// else null (no work tree, files outside it, or ignored). Paths are compared with links resolved,
+// the containment judged by pathWithin of pathform.cjs: on native Windows realpath and resolve
+// return backslash paths with a drive letter, so a slash-only prefix test would call a directory
+// inside the work tree outside it and skip the ignore check. The files need not exist: git judges
+// a path that does not exist. `platform` (the default is this process) and `runGit` (the default
+// runs git in `cwd`; it returns { status, stdout } or null) are for the tests.
+function unignoredInWorkTree(files, cwd, { platform = process.platform, runGit } = {}) {
+  const git = runGit ? (...args) => runGit(args, cwd) : (...args) => { try { return spawnSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }); } catch { return null; } };
+  const windows = platform === 'win32';
+  const resolvePath = windows ? win32Path.resolve : resolve;
+  const joinPaths = windows ? win32Path.join : join;
+  const dirnameOf = windows ? win32Path.dirname : dirname;
+  const basenameOf = windows ? win32Path.basename : basename;
+  const real = (p) => { // the path with the links of its existing part resolved
+    let current = resolvePath(p);
+    const tail = [];
+    for (;;) {
+      try { return joinPaths(realpathSync(current), ...tail); } catch (e) { if ((e && e.code !== 'ENOENT' && e.code !== 'ENOTDIR') || dirnameOf(current) === current) return joinPaths(current, ...tail); tail.unshift(basenameOf(current)); current = dirnameOf(current); }
+    }
+  };
+  const top = git('rev-parse', '--show-toplevel');
+  if (!top || top.status !== 0) return null;
+  const root = real(top.stdout.trim());
+  for (const file of files.filter((f) => typeof f === 'string')) {
+    const target = real(file);
+    if (!pathWithin(target, root, platform)) continue;
+    const check = git('check-ignore', '-q', '--', file);
+    if (!check || check.status !== 0) return root;
+  }
+  return null;
+}
+
+// Turns the compaction point of the OMC_JEV judgment points off for print-mode sessions, where
+// compaction cannot run: every compaction entry becomes compaction:off, and one is appended when
+// missing. Empty and "off" values are returned unchanged.
+function jevWithoutCompaction(value) {
+  const text = String(value ?? '');
+  if (!text.trim() || text.trim() === 'off') return text;
+  const points = text.split(',').map((p) => p.trim()).filter(Boolean);
+  if (points.some((p) => p.split(':')[0] === 'compaction')) {
+    return points.map((p) => (p.split(':')[0] === 'compaction' ? 'compaction:off' : p)).join(',');
+  }
+  return [...points, 'compaction:off'].join(',');
+}
+
+// Regular expression source that matches `text` literally.
+const escapeRegExp = (text) => String(text).replace(/[.*+?^${}()|[\]\\/]/g, '\\$&');
+
+// JSON for OMC_PROVIDER_GUARD: the guard reads its lists from here. The patterns that protect the files of the profile are built here:
+// the key file, the profiles file and the settings copies directory (matched by name, so `~/...`, `$HOME/...` and a relative name after `cd` are
+// covered too; a key file with a very generic name also blocks commands that merely contain that name), followed by the configured patterns.
+function guardEnv(profile) {
+  const derived = [];
+  for (const file of [profile.apiKey && profile.apiKey.file, profile.file]) {
+    if (typeof file === 'string' && file) derived.push(`(^|[^A-Za-z0-9_])${escapeRegExp(basename(file))}`);
+  }
+  derived.push('worker-settings', 'git-baseline'); // the copies of the session settings and the git baselines of the workers (the integrity check reads them)
+  return JSON.stringify({
+    blockedCommands: profile.guard.blockedCommands,
+    allowedCommands: profile.guard.allowedCommands,
+    extraProtectedPatterns: [...derived, ...profile.guard.extraProtectedPatterns],
+    extraProtectedPaths: profile.guard.extraProtectedPaths,
+  });
+}
+
+module.exports = {
+  DEFAULT_HELPER,
+  COMMAND_NAMES,
+  COPY_PATTERN,
+  EXECUTOR_TOOLS,
+  GIT_RULE,
+  PROJECT_SETTING_SOURCES,
+  shellQuote,
+  keyHelperCommand,
+  readKey,
+  guardCommand,
+  addProvider,
+  sweepCopies,
+  shimDir,
+  installShims,
+  resolveClaudeBinary,
+  workerArgs,
+  jevWithoutCompaction,
+  guardEnv,
+  mainCheckoutDir,
+  projectSettingSources,
+  projectRestrictions,
+  settingsReadRules,
+  managedSettingsFile,
+  addProjectRestrictions,
+  anchorProjectRules,
+  anchorProjectRulesFor,
+  unignoredInWorkTree,
+};

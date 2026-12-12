@@ -208,12 +208,12 @@ export const DEFAULT_CONFIG: PluginConfig = buildDefaultConfig();
 /**
  * Configuration file locations
  */
-export function getConfigPaths(): { user: string; project: string } {
+export function getConfigPaths(workingDirectory = process.cwd()): { user: string; project: string } {
   const userConfigDir = getConfigDir();
 
   return {
     user: join(userConfigDir, "claude-omc", "config.jsonc"),
-    project: join(process.cwd(), ".claude", "omc.jsonc"),
+    project: join(workingDirectory, ".claude", "omc.jsonc"),
   };
 }
 
@@ -517,10 +517,12 @@ const KNOWN_AGENT_NAME_SET = new Set<string>(KNOWN_AGENT_NAMES);
 const TEAM_ROLE_PROVIDERS = new Set(["claude", "codex", "gemini", "grok", "cursor", "antigravity"]);
 const TEAM_ROLE_TIERS = new Set(["HIGH", "MEDIUM", "LOW"]);
 // Only providers whose CLI has a verified effort flag (see model-contract.ts buildLaunchArgs).
+// Grok lists its CLI-wide levels; each grok model accepts a subset and grok rejects the rest at launch.
 const REASONING_EFFORT_BY_PROVIDER: Record<string, Set<string>> = {
   claude: new Set(["low", "medium", "high", "xhigh", "max"]),
   codex: new Set(["low", "medium", "high", "xhigh", "max", "ultra"]),
   antigravity: new Set(["low", "medium", "high", "max"]),
+  grok: new Set(["none", "minimal", "low", "medium", "high", "xhigh", "max"]),
 };
 
 export function validateTeamConfig(config: PluginConfig): void {
@@ -837,8 +839,8 @@ function parseTeamRoleOverridesFromEnv(): Record<string, TeamRoleAssignmentSpec>
   }
 }
 
-export function loadConfig(): PluginConfig {
-  const paths = getConfigPaths();
+export function loadConfig(workingDirectory?: string): PluginConfig {
+  const paths = getConfigPaths(workingDirectory);
 
   // Start with fresh defaults so env-based model overrides are resolved at call time
   let config = buildDefaultConfig();

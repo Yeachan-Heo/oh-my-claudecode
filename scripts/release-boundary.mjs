@@ -650,6 +650,23 @@ export function assertTrigger({ tag, sha, cwd = process.cwd() }) {
   if (committedReleaseBody !== releaseBody) {
     fail(`${releaseBodyPath} must match the contents committed at HEAD`);
   }
+
+  // The committed body is published verbatim as the GitHub Release, so it must
+  // describe this version, not a previous one (#5173). Versions match as whole
+  // tokens so 5.8.1 is not satisfied by 5.8.10 or 5.8.1-rc.1.
+  const versionToken = (prefix) => new RegExp(`(?<![\\w.-])${escapeRegExp(`${prefix}${version}`)}(?![\\w.-])`);
+  const releaseBodyHeading = committedReleaseBody.match(/^# +(.+)$/m)?.[1];
+  if (!releaseBodyHeading || !versionToken('v').test(releaseBodyHeading)) {
+    fail(`${releaseBodyPath} first heading must name v${version} (found: ${releaseBodyHeading ?? 'no heading'})`);
+  }
+  if (!versionToken(`${PACKAGE_NAME}@`).test(committedReleaseBody)) {
+    fail(`${releaseBodyPath} must contain the install line for ${PACKAGE_NAME}@${version}`);
+  }
+  for (const [, compareRange] of committedReleaseBody.matchAll(/\/compare\/([^\s)]+)/g)) {
+    if (!compareRange.endsWith(`...v${version}`)) {
+      fail(`${releaseBodyPath} compare link must end with ...v${version} (found: ${compareRange})`);
+    }
+  }
   return { version, sha: expectedSha };
 }
 
@@ -1064,7 +1081,8 @@ export async function verifyRegistry({ packageName, version, tag, sha, evidenceP
 function parseCliArguments(argv) {
   const [command, ...tokens] = argv;
   if (!command) fail('missing command');
-  const flags = {};
+  // Option names come from the command line: the object has no prototype, so --__proto__ or --constructor is an option of its own.
+  const flags = Object.create(null);
   for (let index = 0; index < tokens.length; index += 1) {
     const token = tokens[index];
     if (!token.startsWith('--')) {

@@ -3,11 +3,13 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import fs from 'fs';
 import fsp from 'fs/promises';
 import path from 'path';
 import os from 'os';
 import { lintWiki } from '../lint.js';
-import { writePage, ensureWikiDir } from '../storage.js';
+import { deletePage, ensureWikiDir, getWikiDir, titleToSlug, writePage } from '../storage.js';
+import { ingestKnowledge } from '../ingest.js';
 import { WIKI_SCHEMA_VERSION } from '../types.js';
 import type { WikiPage } from '../types.js';
 
@@ -123,6 +125,98 @@ describe('Wiki Lint', () => {
 
       const report = lintWiki(tempDir);
       expect(report.stats.brokenRefCount).toBe(0);
+    });
+  });
+
+  describe('links stored under the legacy name of a mixed title', () => {
+    const EXPIRY = 'JWT 만료 정책';
+    const ROTATION = 'JWT 서명 키 교체';
+
+    /** A page that was saved with legacy link names. */
+    function writeSource(content: string, links: string[]) {
+      writePage(tempDir, makePage('source.md', { title: 'Source', content, links }));
+    }
+    const ingest = (title: string, content = 'Content.') =>
+      ingestKnowledge(tempDir, { title, content, tags: [], category: 'reference' });
+
+    function linkIssues() {
+      const { issues } = lintWiki(tempDir);
+      return {
+        broken: issues.filter(i => i.type === 'broken-ref').map(i => i.message),
+        orphans: issues.filter(i => i.type === 'orphan' && i.page !== 'source.md').map(i => i.page),
+      };
+    }
+    const brokenLinkTo = (link: string) => `Broken link to "${link}" from "Source"`;
+
+    it('follows a link to a page that was created later', () => {
+      writeSource(`See [[${EXPIRY}]].`, ['jwt.md']);
+      expect(linkIssues().broken).toEqual([brokenLinkTo('jwt.md')]);
+
+      ingest(EXPIRY);
+      expect(linkIssues()).toEqual({ broken: [], orphans: [] });
+
+      ingest('Source', `Again, see [[${EXPIRY}]].`);
+      expect(linkIssues()).toEqual({ broken: [], orphans: [] });
+    });
+
+    it('follows a link to a legacy page that was deleted and created again', () => {
+      writePage(tempDir, makePage('jwt.md', { title: EXPIRY }));
+      writeSource(`See [[${EXPIRY}]].`, ['jwt.md']);
+      expect(linkIssues()).toEqual({ broken: [], orphans: [] });
+
+      deletePage(tempDir, 'jwt.md');
+      expect(ingest(EXPIRY).created).toEqual([titleToSlug(EXPIRY)]);
+      expect(linkIssues()).toEqual({ broken: [], orphans: [] });
+    });
+
+    it('keeps the link while one of the titles behind it has no page', () => {
+      writeSource(`See [[${EXPIRY}]] and [[${ROTATION}]].`, ['jwt.md']);
+      ingest(EXPIRY);
+      expect(linkIssues()).toEqual({ broken: [brokenLinkTo('jwt.md')], orphans: [] });
+
+      ingest(ROTATION);
+      expect(linkIssues()).toEqual({ broken: [], orphans: [] });
+    });
+
+    it('keeps the link of an ASCII title with the same name', () => {
+      writeSource('See [[API]] and [[API 요금제]].', ['api.md']);
+      ingest('API 요금제');
+      expect(linkIssues()).toEqual({ broken: [brokenLinkTo('api.md')], orphans: [] });
+
+      ingest('API');
+      expect(linkIssues()).toEqual({ broken: [], orphans: [] });
+    });
+
+    it('keeps a link to an existing page, whatever its title', () => {
+      writePage(tempDir, makePage('jwt.md', { title: 'JWT' }));
+      writeSource(`See [[${EXPIRY}]].`, ['jwt.md']);
+      expect(linkIssues()).toEqual({ broken: [], orphans: [] });
+
+      ingest(EXPIRY);
+      expect(linkIssues()).toEqual({ broken: [], orphans: [] });
+    });
+
+    it('keeps links that are only in the frontmatter', () => {
+      ingest(EXPIRY);
+      writeSource('No links here.', ['jwt.md', 'by-hand.md']);
+      expect(linkIssues()).toEqual({
+        broken: [brokenLinkTo('jwt.md'), brokenLinkTo('by-hand.md')],
+        orphans: [titleToSlug(EXPIRY)],
+      });
+    });
+
+    it('does not add links that are only in the content', () => {
+      writeSource(`See [[${EXPIRY}]].`, []);
+      expect(linkIssues().broken).toEqual([]);
+    });
+
+    it('does not change the page files', () => {
+      writeSource(`See [[${EXPIRY}]].`, ['jwt.md']);
+      ingest(EXPIRY);
+      const read = () => fs.readFileSync(path.join(getWikiDir(tempDir), 'source.md'), 'utf-8');
+      const before = read();
+      lintWiki(tempDir);
+      expect(read()).toBe(before);
     });
   });
 

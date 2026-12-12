@@ -1,5 +1,17 @@
 import { validateAnthropicBaseUrl } from '../utils/ssrf-guard.js';
 
+/**
+ * Loopback proxy port that ANTHROPIC_BASE_URL may point to, from
+ * OMC_ALLOW_LOOPBACK_PROXY_PORT (integer 1-65535; anything else is ignored). Set only by
+ * the provider launchers when they hand a session the address of their local proxy.
+ */
+function loopbackProxyPort(): number | undefined {
+  const raw = process.env.OMC_ALLOW_LOOPBACK_PROXY_PORT;
+  if (!raw || !/^\d+$/.test(raw)) return undefined;
+  const port = Number(raw);
+  return port >= 1 && port <= 65535 ? port : undefined;
+}
+
 export type ModelTier = 'LOW' | 'MEDIUM' | 'HIGH';
 export type ClaudeModelFamily = 'HAIKU' | 'SONNET' | 'OPUS' | 'FABLE';
 
@@ -24,6 +36,19 @@ const TIER_ENV_KEYS: Record<ModelTier, readonly string[]> = {
     'ANTHROPIC_DEFAULT_OPUS_MODEL',
   ],
 };
+
+/**
+ * Parse a provider flag env var that accepts both "1" and "true" (case-insensitive).
+ * Returns true only when the value (after trim) equals "1" or "true" (case-insensitive).
+ * Empty strings, "0", "false", and null/undefined return false.
+ *
+ * This matches SessionStart's behavior: CLAUDE_CODE_USE_BEDROCK=true
+ * or CLAUDE_CODE_USE_BEDROCK=1 both enable Bedrock.
+ */
+function isTruthyProviderFlag(value: string | undefined): boolean {
+  const normalized = String(value ?? '').trim().toLowerCase();
+  return normalized === '1' || normalized === 'true';
+}
 
 /**
  * Canonical Claude family defaults.
@@ -217,7 +242,7 @@ export function getBuiltinExternalDefaultModel(provider: 'codex' | 'gemini' | 'a
 
 function hasBedrockModelId(modelIds: readonly string[]): boolean {
   for (const modelId of modelIds) {
-    if (/^((us|eu|ap|global)\.anthropic\.|anthropic\.claude)/i.test(modelId)) {
+    if (/^((us|eu|ap|apac|global)\.anthropic\.|anthropic\.claude)/i.test(modelId)) {
       return true;
     }
     if (
@@ -247,7 +272,7 @@ function hasBedrockModelId(modelIds: readonly string[]): boolean {
  */
 export function isBedrock(): boolean {
   // Primary signal: Claude Code's own env var
-  if (process.env.CLAUDE_CODE_USE_BEDROCK === '1') {
+  if (isTruthyProviderFlag(process.env.CLAUDE_CODE_USE_BEDROCK)) {
     return true;
   }
 
@@ -273,7 +298,7 @@ export function isBedrock(): boolean {
  */
 export function isProviderSpecificModelId(modelId: string): boolean {
   // Bedrock prefixed formats (region.anthropic.claude-*, anthropic.claude-*)
-  if (/^((us|eu|ap|global)\.anthropic\.|anthropic\.claude)/i.test(modelId)) {
+  if (/^((us|eu|ap|apac|global)\.anthropic\.|anthropic\.claude)/i.test(modelId)) {
     return true;
   }
   // Bedrock ARN formats
@@ -313,6 +338,30 @@ export function isSubagentSafeModelId(modelId: string): boolean {
 }
 
 /**
+ * Check whether a model ID belongs to a configured alternative provider whose
+ * full model name carries a context suffix (for example `acme-large[1m]`).
+ *
+ * For such providers the suffix is part of the model name, not a context-window
+ * flag as with Anthropic, so the sub-agent gate must not reject the ID. Opt-in:
+ * only IDs that start with a prefix listed in OMC_PROVIDER_MODEL_PREFIXES
+ * (comma-separated, case-insensitive) qualify, and only while the process talks
+ * to a non-Claude provider other than Bedrock and Vertex AI. Without the
+ * variable this always returns false. Mirrored inline in
+ * scripts/pre-tool-enforcer.mjs.
+ */
+export function isAltProviderModelId(modelId: string): boolean {
+  const prefixes = (process.env.OMC_PROVIDER_MODEL_PREFIXES || '')
+    .split(',')
+    .map((prefix) => prefix.trim())
+    .filter(Boolean);
+  return prefixes.some((prefix) => new RegExp(
+    `^${prefix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}[A-Za-z0-9][A-Za-z0-9._-]*(\\[\\d+[mk]\\])?$`,
+    'i',
+  ).test(modelId))
+    && isNonClaudeProvider() && !isBedrock() && !isVertexAI();
+}
+
+/**
  * Detect whether Claude Code is running on Google Vertex AI.
  *
  * Claude Code sets CLAUDE_CODE_USE_VERTEX=1 when configured for Vertex AI.
@@ -322,7 +371,7 @@ export function isSubagentSafeModelId(modelId: string): boolean {
  * expects full Vertex model paths.
  */
 export function isVertexAI(): boolean {
-  if (process.env.CLAUDE_CODE_USE_VERTEX === '1') {
+  if (isTruthyProviderFlag(process.env.CLAUDE_CODE_USE_VERTEX)) {
     return true;
   }
 
@@ -385,7 +434,7 @@ export function isNonClaudeProvider(): boolean {
   const baseUrl = process.env.ANTHROPIC_BASE_URL || '';
   if (baseUrl) {
     // Validate URL for SSRF protection
-    const validation = validateAnthropicBaseUrl(baseUrl);
+    const validation = validateAnthropicBaseUrl(baseUrl, { allowLoopbackPort: loopbackProxyPort() });
     if (!validation.allowed) {
       console.error(`[SSRF Guard] Rejecting ANTHROPIC_BASE_URL: ${validation.reason}`);
       // Treat invalid URLs as non-Claude to prevent potential SSRF
@@ -410,11 +459,11 @@ export function shouldAutoForceInherit(): boolean {
     return true;
   }
 
-  if (process.env.CLAUDE_CODE_USE_BEDROCK === '1') {
+  if (isTruthyProviderFlag(process.env.CLAUDE_CODE_USE_BEDROCK)) {
     return true;
   }
 
-  if (process.env.CLAUDE_CODE_USE_VERTEX === '1') {
+  if (isTruthyProviderFlag(process.env.CLAUDE_CODE_USE_VERTEX)) {
     return true;
   }
 
@@ -429,7 +478,7 @@ export function shouldAutoForceInherit(): boolean {
 
   const baseUrl = process.env.ANTHROPIC_BASE_URL || '';
   if (baseUrl) {
-    const validation = validateAnthropicBaseUrl(baseUrl);
+    const validation = validateAnthropicBaseUrl(baseUrl, { allowLoopbackPort: loopbackProxyPort() });
     if (!validation.allowed) {
       console.error(`[SSRF Guard] Rejecting ANTHROPIC_BASE_URL: ${validation.reason}`);
       return true;

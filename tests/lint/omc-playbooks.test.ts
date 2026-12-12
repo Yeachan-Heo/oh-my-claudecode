@@ -222,6 +222,20 @@ describe('check-omc-playbooks', () => {
     rmSync(root, { recursive: true, force: true });
   });
 
+  it.each([
+    ['--- ', '---'],
+    ['---', '---\t'],
+  ])('rejects a registered name behind runtime-invalid skill fences %j and %j', (open, close) => {
+    const { root, skillsRoot } = buildProject();
+    writeFileSync(join(skillsRoot, 'tdd', 'SKILL.md'), `${open}\nname: omc-tdd\n${close}\n\nBody.\n`);
+    writePlaybook(root, 'alias.md', '---\nextends: omc-tdd\nwhen: Alias.\n---\n\nBody.\n');
+    const r = runChecker(root, skillsRoot);
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain('no bundled skill');
+    expect(r.stderr).toContain('omc-tdd');
+    rmSync(root, { recursive: true, force: true });
+  });
+
   it('indexes a quoted registered name with trailing blanks', () => {
     const { root, skillsRoot } = buildProject();
     mkdirSync(join(skillsRoot, 'audit'), { recursive: true });
@@ -249,6 +263,40 @@ describe('check-omc-playbooks', () => {
     const r = runChecker(root, skillsRoot);
     expect(r.status).toBe(0);
     expect(r.stderr).not.toContain('missing an "extends:"');
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  it('parses CRLF frontmatter and excludes metadata from body anchors', () => {
+    const { root, skillsRoot } = buildProject();
+    writePlaybook(root, 'crlf.md', [
+      '---',
+      'extends: tdd',
+      'when: Requests using **After** "metadata".',
+      '---',
+      '',
+      '**After** "Write the failing test first." keep the output path.',
+      '',
+    ].join('\r\n'));
+    const r = runChecker(root, skillsRoot);
+    expect(r.status, r.stderr).toBe(0);
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  it.each([
+    ['tdd, verify', 0],
+    ['"tdd, verify"', 0],
+    ["'tdd, verify'", 0],
+    ['[tdd, verify]  \t', 0],
+    ["tdd, 'verify'", 1],
+    [`"tdd, 'verify'"`, 1],
+  ])('validates extends: %s without decoding CSV items twice', (value, status) => {
+    const { root, skillsRoot } = buildProject();
+    mkdirSync(join(skillsRoot, 'verify'));
+    writeFileSync(join(skillsRoot, 'verify', 'SKILL.md'), '---\nname: verify\n---\n\nCheck the result.\n');
+    writePlaybook(root, 'bases.md', `---\nextends: ${value}\nwhen: Both bases.\n---\n\nBody.\n`);
+    const r = runChecker(root, skillsRoot);
+    expect(r.status, r.stderr).toBe(status);
+    if (status === 1) expect(r.stderr).toContain(`invalid extended skill name "'verify'"`);
     rmSync(root, { recursive: true, force: true });
   });
 
@@ -296,6 +344,23 @@ describe('check-omc-playbooks', () => {
     expect(r.status).toBe(1);
     expect(r.stderr).toContain('invalid extended skill name "tdd missing"');
     expect(r.stderr).toContain('unknown-base');
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  it.each(['"', "'"])('preserves literal hash lines inside %s block items', (quote) => {
+    const { root, skillsRoot } = buildProject();
+    writePlaybook(root, 'quoted.md', `---\nextends:\n  - ${quote}tdd\n    # missing\n    ${quote}\nwhen: Continued base.\n---\n\nBody.\n`);
+    const r = runChecker(root, skillsRoot);
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain('invalid extended skill name "tdd # missing"');
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  it('ignores comments outside quoted block items', () => {
+    const { root, skillsRoot } = buildProject();
+    writePlaybook(root, 'comments.md', '---\nextends:\n  # before\n  - "tdd"\n    # after\nwhen: Comments.\n---\n\nBody.\n');
+    const r = runChecker(root, skillsRoot);
+    expect(r.status, r.stderr).toBe(0);
     rmSync(root, { recursive: true, force: true });
   });
 

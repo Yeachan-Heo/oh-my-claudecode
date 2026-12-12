@@ -1,11 +1,17 @@
 /**
  * Jev config: env contract per issue-3669 "Implementation Decisions".
  *
- * - TYPESAFE_API_KEY: authenticates Jev calls (necessary but not sufficient)
+ * - TYPESAFE_API_KEY: authenticates Jev calls (necessary but not sufficient).
+ *   Not needed, and never sent, when OMC_JEV_ENDPOINT is a literal loopback
+ *   address (127.0.0.1 or [::1]); `localhost` counts as a remote address
  * - OMC_JEV=off: master switch, disables every point even with a key
  * - OMC_JEV=<point[,point...]>: explicit per-point opt-in; only these points
- *   run. Unset = no points enabled — a key alone sends nothing anywhere
+ *   (and the points of OMC_JEV_PROFILE) run. Unset = no points enabled unless OMC_JEV_PROFILE is set — a key alone sends nothing anywhere
  *   (zero egress by default, per the owner's data-egress review of #4058)
+ * - OMC_JEV_PROFILE=evidenced|all-shadow: opts a set of points in, in shadow
+ *   (profilePoints in scripts/lib/jev-points.mjs). The OMC_JEV entries decide the
+ *   points they name, so they come after it. An unknown name adds no points.
+ *   A key or a literal loopback endpoint is still required. No profile enables active.
  * - OMC_JEV_TIMEOUT_MS: per-call timeout, default 2000 (measured single-question
  *   round-trips are 465-605 ms, so a sub-second default degrades every call)
  * - OMC_JEV_MAX_REQUESTS: per-process request cap (0/absent = unlimited)
@@ -24,7 +30,11 @@
  *   ignore OMC_JEV_EXCERPT_CHARS; set the point's own variable to change them.
  * - OMC_JEV_ENDPOINT: address of the Jev API (default JEV_DEFAULT_ENDPOINT);
  *   base URL overlay for stub servers and tests. TYPESAFE_API_KEY is sent as
- *   a bearer token.
+ *   a bearer token, except to a literal loopback address (no key is sent there).
+ * - OMC_JEV_MODEL: model named in the request body, default the `jev-latest`
+ *   alias. Surrounding whitespace is trimmed; absent or empty asks for the
+ *   default. Pin a version instead of the alias when a threshold is tuned to
+ *   one version.
  * - OMC_JEV_LOG_DIR: directory of the Jev logs, default state/jev under the
  *   state root; the hook scripts write their own logs there too
  * - OMC_JEV_LOG_MAX_MB: size limit in MiB of each Jev log file; a larger
@@ -46,13 +56,17 @@
  * channel (ADR 03672).
  *
  * OMC_JEV entry syntax: `point` (shadow) | `point:active` (active) | `all`
- * (every registered point, shadow) | `all:active` (every point, active).
- * Unknown point names are ignored.
+ * (every registered point, shadow) | `all:active` (every point, active) |
+ * `point:shadow` (shadow even under `all:active`, when it is the last entry
+ * naming the point). Unknown point names are ignored.
  */
 
 import { join } from 'node:path';
 
+import { NAMED_ONLY_POINTS as REGISTRY_NAMED_ONLY_POINTS, POINT_DEFAULT_EXCERPT_CHARS as REGISTRY_POINT_DEFAULT_EXCERPT_CHARS, profilePoints } from '../../../scripts/lib/jev-points.mjs';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
+import { isLoopbackJevEndpoint } from '../../../scripts/lib/jev-endpoint.mjs';
+import { JEV_MODEL } from './client.js';
 
 export const JEV_DEFAULT_ENDPOINT = 'https://api.typesafe.ai/v1/systemone';
 
@@ -68,10 +82,11 @@ export const ACTIVATED_POINTS: ReadonlySet<string> = new Set<string>();
 /**
  * Points that `all` and `all:active` never enable: they send more than the
  * bounded excerpts of the other points (`compaction` sends tool results and
- * user messages from the conversation), so each needs its own entry in
- * OMC_JEV. Mirror of NAMED_ONLY_POINTS in scripts/jev-resolve.mjs.
+ * user messages from the conversation), or are asked outside the hooks' own
+ * judgment path (`delegation` of a coordinator session, `session-routing` of
+ * scripts/jev-session.mjs), so each needs its own entry in OMC_JEV.
  */
-export const NAMED_ONLY_POINTS: ReadonlySet<string> = new Set<string>(['compaction']);
+export const NAMED_ONLY_POINTS: ReadonlySet<string> = new Set<string>(REGISTRY_NAMED_ONLY_POINTS);
 
 export interface JevConfig {
   apiKey: string | null;
@@ -84,8 +99,14 @@ export interface JevConfig {
   activatedPoints: ReadonlySet<string>;
   /** Points named `point:off` (a later non-off entry for the point turns it back on): off even under `all` or `all:active`. */
   offPoints: ReadonlySet<string>;
+  /** Points whose last entry is `point:shadow`: shadow even under `all:active` or an earlier `point:active`. */
+  shadowPoints: ReadonlySet<string>;
   /** `all:active`: every opted-in point is active. */
   activateAll: boolean;
+  /** OMC_JEV_PROFILE as set (trimmed); null when unset or empty. */
+  profile: string | null;
+  /** Whether `profile` names a known profile. An unknown one adds no points. */
+  profileKnown: boolean;
   timeoutMs: number;
   /** 0 = unlimited. */
   maxRequests: number;
@@ -93,6 +114,8 @@ export interface JevConfig {
   /** OMC_JEV_EXCERPT_CHARS_<POINT> overrides, keyed by the upper-cased variable suffix. */
   pointExcerptChars: Readonly<Record<string, number>>;
   endpoint: string;
+  /** Model named in the request body (OMC_JEV_MODEL, trimmed; default the `jev-latest` alias). */
+  model: string;
   logDir: string;
   /** Rotation limit of each log file in bytes (OMC_JEV_LOG_MAX_MB); 0 = no rotation. */
   logMaxBytes: number;
@@ -100,14 +123,28 @@ export interface JevConfig {
   logContext: boolean;
 }
 
-export function parseJevConfig(env: NodeJS.ProcessEnv = process.env): JevConfig {
+/**
+ * The part of the configuration that the state of the points and of the breaker needs. It names no directory, so
+ * reading it starts no process; parseJevConfig adds the log directory, which asks git for the project root.
+ */
+export type JevCoreConfig = Pick<
+  JevConfig,
+  'apiKey' | 'masterOff' | 'points' | 'allPoints' | 'activatedPoints' | 'offPoints' | 'shadowPoints' | 'activateAll' | 'profile' | 'profileKnown' | 'endpoint'
+>;
+
+export function parseJevCore(env: NodeJS.ProcessEnv = process.env): JevCoreConfig {
   const raw = env.OMC_JEV?.trim();
   const masterOff = raw === 'off';
   const points = new Set<string>();
   const activatedPoints = new Set<string>();
   const offPoints = new Set<string>();
+  const shadowPoints = new Set<string>();
   let allPoints = false;
   let activateAll = false;
+  // The profile opts its points in, in shadow, before the OMC_JEV entries: an entry naming one of them decides it.
+  const profile = env.OMC_JEV_PROFILE?.trim() || null;
+  const profileNames = profile === null ? undefined : profilePoints(profile);
+  if (!masterOff) for (const name of profileNames ?? []) points.add(name);
   if (raw && raw !== 'off') {
     for (const entry of raw.split(',')) {
       const token = entry.trim();
@@ -116,6 +153,7 @@ export function parseJevConfig(env: NodeJS.ProcessEnv = process.env): JevConfig 
       const name = colon === -1 ? token : token.slice(0, colon);
       const isActive = colon !== -1 && token.slice(colon + 1) === 'active';
       const isOff = colon !== -1 && token.slice(colon + 1).trim().toLowerCase() === 'off';
+      const isShadow = colon !== -1 && token.slice(colon + 1) === 'shadow';
       if (name === 'all') {
         if (isOff) {
           // `all:off` withdraws the wildcard instead of enabling it.
@@ -128,19 +166,17 @@ export function parseJevConfig(env: NodeJS.ProcessEnv = process.env): JevConfig 
       } else if (isOff) {
         points.delete(name);
         activatedPoints.delete(name);
+        shadowPoints.delete(name);
         offPoints.add(name);
       } else {
         offPoints.delete(name);
         points.add(name);
         if (isActive) activatedPoints.add(name);
+        // The last entry of the name wins: only a `point:shadow` entry as the last one pins it to shadow.
+        if (isShadow) shadowPoints.add(name);
+        else shadowPoints.delete(name);
       }
     }
-  }
-  const pointExcerptChars: Record<string, number> = {};
-  for (const [key, value] of Object.entries(env)) {
-    const match = /^OMC_JEV_EXCERPT_CHARS_([A-Z0-9_]+)$/.exec(key);
-    const parsed = match ? positiveInt(value, 0) : 0;
-    if (match && parsed > 0) pointExcerptChars[match[1]] = parsed;
   }
   return {
     apiKey: env.TYPESAFE_API_KEY || null,
@@ -149,13 +185,34 @@ export function parseJevConfig(env: NodeJS.ProcessEnv = process.env): JevConfig 
     allPoints,
     activatedPoints,
     offPoints,
+    shadowPoints,
     activateAll,
+    profile,
+    profileKnown: profileNames !== undefined,
+    endpoint: env.OMC_JEV_ENDPOINT || JEV_DEFAULT_ENDPOINT,
+  };
+}
+
+/**
+ * The whole configuration of the hooks and of `omc jev status`; the log directory defaults to the project's state.
+ * `warn` receives the notice that the legacy and the centralized state directory both exist (getOmcRoot). Hooks keep the
+ * default; the Jev commands pass a sink that checks the notice against the API key.
+ */
+export function parseJevConfig(env: NodeJS.ProcessEnv = process.env, warn?: (message: string) => void): JevConfig {
+  const pointExcerptChars: Record<string, number> = {};
+  for (const [key, value] of Object.entries(env)) {
+    const match = /^OMC_JEV_EXCERPT_CHARS_([A-Z0-9_]+)$/.exec(key);
+    const parsed = match ? positiveInt(value, 0) : 0;
+    if (match && parsed > 0) pointExcerptChars[match[1]] = parsed;
+  }
+  return {
+    ...parseJevCore(env),
     timeoutMs: positiveInt(env.OMC_JEV_TIMEOUT_MS, DEFAULT_TIMEOUT_MS, MAX_TIMER_DELAY_MS),
     maxRequests: positiveInt(env.OMC_JEV_MAX_REQUESTS, 0),
     excerptChars: positiveInt(env.OMC_JEV_EXCERPT_CHARS, DEFAULT_EXCERPT_CHARS),
     pointExcerptChars,
-    endpoint: env.OMC_JEV_ENDPOINT || JEV_DEFAULT_ENDPOINT,
-    logDir: env.OMC_JEV_LOG_DIR || join(getOmcRoot(), 'state', 'jev'),
+    model: (env.OMC_JEV_MODEL ?? '').trim() || JEV_MODEL,
+    logDir: env.OMC_JEV_LOG_DIR || join(getOmcRoot(undefined, env, warn), 'state', 'jev'),
     logMaxBytes: positiveInt(env.OMC_JEV_LOG_MAX_MB, 0, MAX_LOG_MB) * BYTES_PER_MB,
     logContext: isJevLogContextEnabled(env),
   };
@@ -173,18 +230,10 @@ export function parseJevConfig(env: NodeJS.ProcessEnv = process.env): JevConfig 
  * characters). task-size, skill-trigger and intent judge the user's prompt and
  * learner-extraction the assistant message; a 200-character cut keeps only
  * the opening of either. learner-extraction uses the same 2000 characters as
- * loop-continuation. Mirror of POINT_DEFAULT_EXCERPT_CHARS in scripts/jev-resolve.mjs
- * and DEFAULT_EXCERPT_CHARS in hooks/jev-compaction.mjs.
+ * loop-continuation. The values are the registry's (scripts/lib/jev-points.mjs), which
+ * hooks/jev-compaction.mjs and scripts/jev-resolve.mjs read as well.
  */
-export const POINT_DEFAULT_EXCERPT_CHARS: Readonly<Record<string, number>> = {
-  'model-routing': 12000,
-  'task-size': 4000,
-  'skill-trigger': 1000,
-  intent: 1000,
-  'learner-extraction': 2000,
-  'loop-continuation': 2000,
-  compaction: 4000,
-};
+export const POINT_DEFAULT_EXCERPT_CHARS: Readonly<Record<string, number>> = REGISTRY_POINT_DEFAULT_EXCERPT_CHARS;
 
 /**
  * Excerpt limit for one point: its own variable, else the point's default
@@ -220,9 +269,12 @@ export function isJevStateOmitIdsEnabled(env: NodeJS.ProcessEnv = process.env): 
   return ['1', 'true'].includes(String(env.OMC_JEV_STATE_OMIT_IDS ?? '').trim().toLowerCase());
 }
 
-/** Master gate: is Jev enabled at all, independent of per-point state? */
-export function isJevEnabled(config: JevConfig): boolean {
-  return config.apiKey !== null && !config.masterOff;
+/**
+ * Master gate: is Jev enabled at all, independent of per-point state? A key
+ * enables it, and so does a literal loopback endpoint, which needs no key.
+ */
+export function isJevEnabled(config: Pick<JevCoreConfig, 'apiKey' | 'masterOff' | 'endpoint'>): boolean {
+  return (config.apiKey !== null || isLoopbackJevEndpoint(config.endpoint)) && !config.masterOff;
 }
 
 /**
@@ -233,13 +285,14 @@ export function isJevEnabled(config: JevConfig): boolean {
  */
 export function pointState(
   point: string,
-  config: JevConfig,
+  config: JevCoreConfig,
   activated: ReadonlySet<string> = ACTIVATED_POINTS,
 ): 'off' | 'shadow' | 'active' {
   if (!isJevEnabled(config)) return 'off';
   if (config.offPoints.has(point)) return 'off';
   const namedOnly = NAMED_ONLY_POINTS.has(point);
   if ((namedOnly || !config.allPoints) && !config.points.has(point)) return 'off';
+  if (config.shadowPoints.has(point)) return 'shadow';
   return (activated.has(point) || (!namedOnly && config.activateAll) || config.activatedPoints.has(point))
     ? 'active'
     : 'shadow';
@@ -258,7 +311,8 @@ export function boundExcerpts(value: unknown, max: number): unknown {
     return value.map((item) => boundExcerpts(item, max));
   }
   if (value !== null && typeof value === 'object') {
-    const out: Record<string, unknown> = {};
+    // State keys are data: no prototype, so a key such as __proto__ stays an entry of its own.
+    const out: Record<string, unknown> = Object.create(null);
     for (const [key, val] of Object.entries(value)) {
       out[key] = boundExcerpts(val, max);
     }

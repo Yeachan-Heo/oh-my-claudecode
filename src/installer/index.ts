@@ -31,6 +31,7 @@ import { buildHudWrapper } from '../lib/hud-wrapper-template.js';
 import { getOmcRoot } from '../lib/worktree-paths.js';
 import { syncOmcLearnedUserSkillsForClaudeCode } from '../utils/user-skill-compat.js';
 import { OMC_PLUGIN_ROOT_ENV } from '../lib/env-vars.js';
+import { applyExtraDisallowedToolsToMarkdown, getExtraDisallowedTools, isPlainYamlToken } from '../agents/utils.js';
 import { analyzeLegacyClaudeMd, OMC_END_MARKER, OMC_START_MARKER, parseClaudeMdMarkers, removeClaudeMdRanges } from './claude-md-analysis.js';
 import { executeClaudeMdTransaction, isClaudeMdEnabledInConfig } from './claude-md-transaction.js';
 import { HISTORICAL_AGENT_OWNERSHIP, type HistoricalAgentOwnership } from './historical-agent-ownership.js';
@@ -285,6 +286,8 @@ export interface InstallOptions {
   verbose?: boolean;
   skipClaudeCheck?: boolean;
   forceHooks?: boolean;
+  /** Leave hooks alone: no hook scripts are written and settings.json hooks are not touched. */
+  skipHooks?: boolean;
   refreshHooksInPlugin?: boolean;
   skipHud?: boolean;
   noPlugin?: boolean;
@@ -729,7 +732,9 @@ function configureInstallerSettings(
 ): Record<string, unknown> {
   let settings = { ...baseSettings };
 
-  {
+  if (context.options.skipHooks) {
+    context.log('  Skipping hooks (--skip-hooks)');
+  } else {
     let existingHooks = { ...((settings.hooks || {}) as Record<string, unknown>) };
     const enabledOmcPlugin = context.runningAsPlugin || isOmcPluginEnabledInSettings(settings);
     const pluginHandlesHooks = context.pluginProvidesHookFiles && enabledOmcPlugin;
@@ -2600,14 +2605,21 @@ export function install(options: InstallOptions = {}): InstallResult {
       if (shouldInstallBundledSkills && !existsSync(SKILLS_DIR)) {
         mkdirSync(SKILLS_DIR, { recursive: true });
       }
-      if (!existsSync(HOOKS_DIR)) {
+      if (!options.skipHooks && !existsSync(HOOKS_DIR)) {
         mkdirSync(HOOKS_DIR, { recursive: true });
       }
 
       // Install agents
       if (shouldInstallLegacyAgents) {
         log('Installing agent definitions...');
-        for (const [filename, content] of Object.entries(loadAgentDefinitions())) {
+        const extraDisallowedTools = getExtraDisallowedTools();
+        for (const token of extraDisallowedTools) {
+          if (!isPlainYamlToken(token)) {
+            log(`  Skipping extra disallowed tool ${JSON.stringify(token)} (not a plain YAML value)`);
+          }
+        }
+        for (const [filename, rawContent] of Object.entries(loadAgentDefinitions())) {
+          const content = applyExtraDisallowedToolsToMarkdown(rawContent, extraDisallowedTools);
           const filepath = join(AGENTS_DIR, filename);
           if (existsSync(filepath) && !options.force) {
             log(`  Skipping ${filename} (already exists)`);
@@ -2674,12 +2686,16 @@ export function install(options: InstallOptions = {}): InstallResult {
       // Skip when the plugin already provides hooks AND is enabled to prevent
       // duplicate firing (#2252). If the plugin is disabled, standalone scripts
       // are still needed for settings.json hook entries to work at runtime.
-      if (!(pluginProvidesHookFiles && enabledOmcPlugin)) {
+      if (options.skipHooks) {
+        log('Skipping hook scripts (--skip-hooks)');
+      } else if (!(pluginProvidesHookFiles && enabledOmcPlugin)) {
         ensureStandaloneHookScripts(log);
       } else {
         log('Skipping standalone hook scripts (plugin-provided hooks are available)');
       }
-      result.hooksConfigured = true; // Will be set properly after consolidated settings.json write
+      if (!options.skipHooks) {
+        result.hooksConfigured = true; // Will be set properly after consolidated settings.json write
+      }
     } else {
       log('Skipping agent/command/hook files (managed by plugin system)');
     }

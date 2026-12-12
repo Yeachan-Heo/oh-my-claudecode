@@ -19,7 +19,7 @@
  */
 
 import { join, basename, dirname, resolve } from 'path';
-import { existsSync, readFileSync } from 'fs';
+import { closeSync, constants, existsSync, fstatSync, openSync, readFileSync } from 'fs';
 import { createHash } from 'crypto';
 import { execFileSync } from 'child_process';
 import { homedir } from 'os';
@@ -38,9 +38,27 @@ function findWorkspaceRoot(directory) {
   }
 }
 
+// The text of a regular file, opened without waiting for a writer: a FIFO, a device or a directory is refused (ENOTREG) and
+// never read. A mirror of the fstat check of readRegularFile in scripts/lib/regular-file.mjs; the mapping of a refused open to
+// ENOTREG is not mirrored, since every caller here treats any error alike. The template copies ship without that module, so
+// this function is kept byte for byte in both copies of the file (tests/lint/hook-lib-parity.test.ts checks that).
+function readRegularText(path) {
+  const fd = openSync(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0) | (constants.O_NOCTTY ?? 0));
+  try {
+    if (!fstatSync(fd).isFile()) {
+      const error = new Error(`${path} is not a regular file`);
+      error.code = 'ENOTREG';
+      throw error;
+    }
+    return readFileSync(fd, 'utf8');
+  } finally {
+    closeSync(fd);
+  }
+}
+
 function workspaceIdentifier(workspaceRoot) {
   try {
-    const config = JSON.parse(readFileSync(join(workspaceRoot, '.omc-workspace'), 'utf8'));
+    const config = JSON.parse(readRegularText(join(workspaceRoot, '.omc-workspace')));
     if (typeof config.id === 'string' && config.id.trim()) {
       const safeId = config.id.trim().replace(/[^a-zA-Z0-9_-]/g, '_');
       return `${safeId}-${createHash('sha256').update(safeId).digest('hex').slice(0, 16)}`;

@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   isBedrock,
   isVertexAI,
@@ -8,6 +8,7 @@ import {
   CLAUDE_FAMILY_DEFAULTS,
   hasExtendedContextSuffix,
   isSubagentSafeModelId,
+  isAltProviderModelId,
   resolveInheritedModelFromEnv,
   shouldAutoForceInherit,
 } from '../models.js';
@@ -35,6 +36,51 @@ const ALL_KEYS = [
   'OMC_ROUTING_FORCE_INHERIT',
   ...TIER_MODEL_ENV_KEYS,
 ] as const;
+
+// ---------------------------------------------------------------------------
+// isBedrock() with truthy flag behavior — issue #5131
+// ---------------------------------------------------------------------------
+describe('isBedrock() — CLAUDE_CODE_USE_BEDROCK with truthy flag behavior', () => {
+  let saved: Record<string, string | undefined>;
+
+  beforeEach(() => { saved = saveAndClear(BEDROCK_KEYS); });
+  afterEach(() => { restore(saved); });
+
+  it('returns true when CLAUDE_CODE_USE_BEDROCK=1', () => {
+    process.env.CLAUDE_CODE_USE_BEDROCK = '1';
+    expect(isBedrock()).toBe(true);
+  });
+
+  it('returns true when CLAUDE_CODE_USE_BEDROCK=true (string) — issue #5131', () => {
+    process.env.CLAUDE_CODE_USE_BEDROCK = 'true';
+    expect(isBedrock()).toBe(true);
+  });
+
+  it('returns true when CLAUDE_CODE_USE_BEDROCK=TRUE (uppercase) — issue #5131', () => {
+    process.env.CLAUDE_CODE_USE_BEDROCK = 'TRUE';
+    expect(isBedrock()).toBe(true);
+  });
+
+  it('returns true when CLAUDE_CODE_USE_BEDROCK=True (mixed case) — issue #5131', () => {
+    process.env.CLAUDE_CODE_USE_BEDROCK = 'True';
+    expect(isBedrock()).toBe(true);
+  });
+
+  it('returns false when CLAUDE_CODE_USE_BEDROCK=0', () => {
+    process.env.CLAUDE_CODE_USE_BEDROCK = '0';
+    expect(isBedrock()).toBe(false);
+  });
+
+  it('returns false when CLAUDE_CODE_USE_BEDROCK=false', () => {
+    process.env.CLAUDE_CODE_USE_BEDROCK = 'false';
+    expect(isBedrock()).toBe(false);
+  });
+
+  it('returns false when CLAUDE_CODE_USE_BEDROCK is empty string', () => {
+    process.env.CLAUDE_CODE_USE_BEDROCK = '';
+    expect(isBedrock()).toBe(false);
+  });
+});
 
 // ---------------------------------------------------------------------------
 // isBedrock()
@@ -82,6 +128,11 @@ describe('isBedrock()', () => {
     expect(isBedrock()).toBe(true);
   });
 
+  it('detects apac. region prefix', () => {
+    process.env.ANTHROPIC_MODEL = 'apac.anthropic.claude-sonnet-4-6-v1:0';
+    expect(isBedrock()).toBe(true);
+  });
+
   it('detects bare anthropic.claude prefix (legacy Bedrock IDs)', () => {
     process.env.ANTHROPIC_MODEL = 'anthropic.claude-3-haiku-20240307-v1:0';
     expect(isBedrock()).toBe(true);
@@ -114,6 +165,51 @@ describe('isBedrock()', () => {
 
   it('returns false when no relevant env var is set', () => {
     expect(isBedrock()).toBe(false);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// isVertexAI() with truthy flag behavior — issue #5131
+// ---------------------------------------------------------------------------
+describe('isVertexAI() — CLAUDE_CODE_USE_VERTEX with truthy flag behavior', () => {
+  let saved: Record<string, string | undefined>;
+
+  beforeEach(() => { saved = saveAndClear(VERTEX_KEYS); });
+  afterEach(() => { restore(saved); });
+
+  it('returns true when CLAUDE_CODE_USE_VERTEX=1', () => {
+    process.env.CLAUDE_CODE_USE_VERTEX = '1';
+    expect(isVertexAI()).toBe(true);
+  });
+
+  it('returns true when CLAUDE_CODE_USE_VERTEX=true (string) — issue #5131', () => {
+    process.env.CLAUDE_CODE_USE_VERTEX = 'true';
+    expect(isVertexAI()).toBe(true);
+  });
+
+  it('returns true when CLAUDE_CODE_USE_VERTEX=TRUE (uppercase) — issue #5131', () => {
+    process.env.CLAUDE_CODE_USE_VERTEX = 'TRUE';
+    expect(isVertexAI()).toBe(true);
+  });
+
+  it('returns true when CLAUDE_CODE_USE_VERTEX=True (mixed case) — issue #5131', () => {
+    process.env.CLAUDE_CODE_USE_VERTEX = 'True';
+    expect(isVertexAI()).toBe(true);
+  });
+
+  it('returns false when CLAUDE_CODE_USE_VERTEX=0', () => {
+    process.env.CLAUDE_CODE_USE_VERTEX = '0';
+    expect(isVertexAI()).toBe(false);
+  });
+
+  it('returns false when CLAUDE_CODE_USE_VERTEX=false', () => {
+    process.env.CLAUDE_CODE_USE_VERTEX = 'false';
+    expect(isVertexAI()).toBe(false);
+  });
+
+  it('returns false when CLAUDE_CODE_USE_VERTEX is empty string', () => {
+    process.env.CLAUDE_CODE_USE_VERTEX = '';
+    expect(isVertexAI()).toBe(false);
   });
 });
 
@@ -250,6 +346,65 @@ describe('isNonClaudeProvider()', () => {
   });
 });
 
+// ---------------------------------------------------------------------------
+// shouldAutoForceInherit() with truthy flag behavior — issue #5131
+// ---------------------------------------------------------------------------
+describe('shouldAutoForceInherit() — Bedrock/Vertex truthy flag behavior', () => {
+  let saved: Record<string, string | undefined>;
+
+  beforeEach(() => { saved = saveAndClear(ALL_KEYS); });
+  afterEach(() => { restore(saved); });
+
+  it('returns true when CLAUDE_CODE_USE_BEDROCK=1', () => {
+    process.env.CLAUDE_CODE_USE_BEDROCK = '1';
+    expect(shouldAutoForceInherit()).toBe(true);
+  });
+
+  it('returns true when CLAUDE_CODE_USE_BEDROCK=true (string) — issue #5131', () => {
+    process.env.CLAUDE_CODE_USE_BEDROCK = 'true';
+    expect(shouldAutoForceInherit()).toBe(true);
+  });
+
+  it('returns true when CLAUDE_CODE_USE_BEDROCK=TRUE (uppercase) — issue #5131', () => {
+    process.env.CLAUDE_CODE_USE_BEDROCK = 'TRUE';
+    expect(shouldAutoForceInherit()).toBe(true);
+  });
+
+  it('returns true when CLAUDE_CODE_USE_VERTEX=1', () => {
+    process.env.CLAUDE_CODE_USE_VERTEX = '1';
+    expect(shouldAutoForceInherit()).toBe(true);
+  });
+
+  it('returns true when CLAUDE_CODE_USE_VERTEX=true (string) — issue #5131', () => {
+    process.env.CLAUDE_CODE_USE_VERTEX = 'true';
+    expect(shouldAutoForceInherit()).toBe(true);
+  });
+
+  it('returns true when CLAUDE_CODE_USE_VERTEX=TRUE (uppercase) — issue #5131', () => {
+    process.env.CLAUDE_CODE_USE_VERTEX = 'TRUE';
+    expect(shouldAutoForceInherit()).toBe(true);
+  });
+
+  it('returns false when CLAUDE_CODE_USE_BEDROCK=0', () => {
+    process.env.CLAUDE_CODE_USE_BEDROCK = '0';
+    expect(shouldAutoForceInherit()).toBe(false);
+  });
+
+  it('returns false when CLAUDE_CODE_USE_BEDROCK=false', () => {
+    process.env.CLAUDE_CODE_USE_BEDROCK = 'false';
+    expect(shouldAutoForceInherit()).toBe(false);
+  });
+
+  it('returns false when CLAUDE_CODE_USE_VERTEX=0', () => {
+    process.env.CLAUDE_CODE_USE_VERTEX = '0';
+    expect(shouldAutoForceInherit()).toBe(false);
+  });
+
+  it('returns false when CLAUDE_CODE_USE_VERTEX=false', () => {
+    process.env.CLAUDE_CODE_USE_VERTEX = 'false';
+    expect(shouldAutoForceInherit()).toBe(false);
+  });
+});
 
 // ---------------------------------------------------------------------------
 // resolveInheritedModelFromEnv()
@@ -294,6 +449,8 @@ describe('isProviderSpecificModelId()', () => {
     expect(isProviderSpecificModelId('global.anthropic.claude-opus-4-6-v1:0')).toBe(true);
     expect(isProviderSpecificModelId('eu.anthropic.claude-haiku-4-5-v1:0')).toBe(true);
     expect(isProviderSpecificModelId('ap.anthropic.claude-sonnet-4-6-v1:0')).toBe(true);
+    expect(isProviderSpecificModelId('apac.anthropic.claude-sonnet-4-6-v1:0')).toBe(true);
+    expect(isProviderSpecificModelId('APAC.ANTHROPIC.CLAUDE-SONNET-4-6-V1:0')).toBe(true);
   });
 
   it('detects Bedrock bare anthropic.claude prefix (legacy)', () => {
@@ -446,5 +603,115 @@ describe('isSubagentSafeModelId()', () => {
 
   it('rejects tier alias "haiku"', () => {
     expect(isSubagentSafeModelId('haiku')).toBe(false);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// isAltProviderModelId()
+// ---------------------------------------------------------------------------
+describe('isAltProviderModelId()', () => {
+  const KEYS = [...ALL_KEYS, 'OMC_PROVIDER_MODEL_PREFIXES'] as const;
+  let saved: Record<string, string | undefined>;
+
+  beforeEach(() => {
+    saved = saveAndClear(KEYS);
+    process.env.ANTHROPIC_BASE_URL = 'https://llm.acme.example/anthropic';
+    process.env.ANTHROPIC_MODEL = 'acme-large[1m]';
+  });
+  afterEach(() => { restore(saved); });
+
+  it('returns false without OMC_PROVIDER_MODEL_PREFIXES (behaviour unchanged)', () => {
+    expect(isAltProviderModelId('acme-large[1m]')).toBe(false);
+    expect(isAltProviderModelId('acme-large')).toBe(false);
+  });
+
+  it('accepts a listed prefix with and without a context suffix for a non-Claude provider', () => {
+    process.env.OMC_PROVIDER_MODEL_PREFIXES = 'acme-';
+    expect(isAltProviderModelId('acme-large[1m]')).toBe(true);
+    expect(isAltProviderModelId('acme-small')).toBe(true);
+    expect(isAltProviderModelId('ACME-Small[200k]')).toBe(true);
+  });
+
+  it('accepts any prefix of a comma-separated list and ignores blank entries', () => {
+    process.env.OMC_PROVIDER_MODEL_PREFIXES = ' , other- ,acme-';
+    expect(isAltProviderModelId('other-x1[1m]')).toBe(true);
+    expect(isAltProviderModelId('acme-large[1m]')).toBe(true);
+  });
+
+  it('rejects ids that do not start with a listed prefix or do not match the id shape', () => {
+    process.env.OMC_PROVIDER_MODEL_PREFIXES = 'acme-';
+    expect(isAltProviderModelId('gpt-5')).toBe(false);
+    expect(isAltProviderModelId('claude-sonnet-5[1m]')).toBe(false);
+    expect(isAltProviderModelId('acme-')).toBe(false);
+    expect(isAltProviderModelId('acme-large[1m] extra')).toBe(false);
+  });
+
+  it('treats the prefix literally, not as a pattern', () => {
+    process.env.OMC_PROVIDER_MODEL_PREFIXES = 'a.me-';
+    expect(isAltProviderModelId('a.me-large')).toBe(true);
+    expect(isAltProviderModelId('acme-large')).toBe(false);
+  });
+
+  it('rejects when the process does not talk to a non-Claude provider', () => {
+    process.env.OMC_PROVIDER_MODEL_PREFIXES = 'acme-';
+    process.env.ANTHROPIC_BASE_URL = 'https://api.anthropic.com';
+    process.env.ANTHROPIC_MODEL = 'claude-sonnet-5';
+    expect(isAltProviderModelId('acme-large[1m]')).toBe(false);
+  });
+
+  it('rejects on Bedrock and on Vertex AI', () => {
+    process.env.OMC_PROVIDER_MODEL_PREFIXES = 'acme-';
+    process.env.CLAUDE_CODE_USE_BEDROCK = '1';
+    expect(isAltProviderModelId('acme-large[1m]')).toBe(false);
+    delete process.env.CLAUDE_CODE_USE_BEDROCK;
+    process.env.CLAUDE_CODE_USE_VERTEX = '1';
+    expect(isAltProviderModelId('acme-large[1m]')).toBe(false);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// OMC_ALLOW_LOOPBACK_PROXY_PORT
+// ---------------------------------------------------------------------------
+describe('OMC_ALLOW_LOOPBACK_PROXY_PORT', () => {
+  const KEYS = [...ALL_KEYS, 'OMC_ALLOW_LOOPBACK_PROXY_PORT'] as const;
+  const PORT = '33177';
+  let saved: Record<string, string | undefined>;
+  let errors: ReturnType<typeof vi.spyOn>;
+
+  beforeEach(() => {
+    saved = saveAndClear(KEYS);
+    process.env.ANTHROPIC_BASE_URL = `http://127.0.0.1:${PORT}`;
+    errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+  });
+  afterEach(() => {
+    errors.mockRestore();
+    restore(saved);
+  });
+
+  const guardLines = () => errors.mock.calls.filter((call: unknown[]) => String(call[0]).includes('[SSRF Guard]'));
+
+  it('is a non-Claude provider without a stderr line when the variable names the proxy port', () => {
+    process.env.OMC_ALLOW_LOOPBACK_PROXY_PORT = PORT;
+    expect(isNonClaudeProvider()).toBe(true);
+    expect(shouldAutoForceInherit()).toBe(true);
+    expect(guardLines()).toHaveLength(0);
+  });
+
+  it('keeps the stderr line without the variable', () => {
+    expect(isNonClaudeProvider()).toBe(true);
+    expect(guardLines()).toHaveLength(1);
+  });
+
+  it('keeps the stderr line when the variable names another port', () => {
+    process.env.OMC_ALLOW_LOOPBACK_PROXY_PORT = '33178';
+    expect(isNonClaudeProvider()).toBe(true);
+    expect(guardLines()).toHaveLength(1);
+  });
+
+  it.each(['0', 'abc', '99999', '', '1e3', '-5'])('keeps the stderr line for the invalid value %j', (value) => {
+    process.env.OMC_ALLOW_LOOPBACK_PROXY_PORT = value;
+    expect(isNonClaudeProvider()).toBe(true);
+    expect(shouldAutoForceInherit()).toBe(true);
+    expect(guardLines()).toHaveLength(2);
   });
 });

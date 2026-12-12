@@ -16,6 +16,7 @@ import {
 import {
   readAllPages,
   appendLog,
+  resolveStoredLinks,
 } from './storage.js';
 
 /**
@@ -36,12 +37,14 @@ import {
 export function lintWiki(root: string, config: WikiConfig = DEFAULT_WIKI_CONFIG): WikiLintReport {
   const pages = readAllPages(root);
   const issues: WikiLintIssue[] = [];
-  const pageFilenames = new Set(pages.map(p => p.filename));
+  const pagesByFilename = new Map(pages.map(p => [p.filename, p]));
+  const linksByFilename = new Map(pages.map(p =>
+    [p.filename, resolveStoredLinks(p, filename => pagesByFilename.get(filename))]));
 
   // Build incoming link map
   const incomingLinks = new Map<string, Set<string>>();
   for (const page of pages) {
-    for (const link of page.frontmatter.links) {
+    for (const link of linksByFilename.get(page.filename)!) {
       if (!incomingLinks.has(link)) incomingLinks.set(link, new Set());
       incomingLinks.get(link)!.add(page.filename);
     }
@@ -74,8 +77,8 @@ export function lintWiki(root: string, config: WikiConfig = DEFAULT_WIKI_CONFIG)
     }
 
     // 3. Broken cross-references — links to non-existent pages
-    for (const link of page.frontmatter.links) {
-      if (!pageFilenames.has(link)) {
+    for (const link of linksByFilename.get(page.filename)!) {
+      if (!pagesByFilename.has(link)) {
         issues.push({
           page: page.filename,
           severity: 'error',

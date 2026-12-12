@@ -2,18 +2,22 @@ import { childEnv } from '../../utils/windows-search.js';
 import { spawn } from 'child_process';
 import { randomUUID } from 'crypto';
 import { fileURLToPath } from 'url';
-import { claimSessionEndAction, claimSessionEndDiscoveryTickets, claimSessionEndJob, failClosedExhaustedForegroundCleanup, failClosedMissingCoreProducer, finishSessionEndAction, markSessionEndActionRunner, readSessionEndJob, reapStaleSessionEndOwner, recoverPreparedCoreProducer, releaseSessionEndDiscoveryTicket, releaseSessionEndJob, renewSessionEndLease, updateSessionEndActionPayload } from './cleanup-manifest.js';
+import { claimSessionEndAction, claimSessionEndDiscoveryTickets, claimSessionEndJob, failClosedExhaustedForegroundCleanup, failClosedMissingCoreProducer, finishSessionEndAction, markSessionEndActionRunner, readSessionEndJob, reapStaleSessionEndOwner, recordSessionEndWorkerExit, recoverPreparedCoreProducer, releaseSessionEndDiscoveryTicket, releaseSessionEndJob, renewSessionEndLease, updateSessionEndActionPayload } from './cleanup-manifest.js';
 import { runSessionEndAction } from './action-runner.js';
 import { armSessionEndActionWatchdog } from './action-watchdog.js';
 import { getProcessStartIdentity, isProcessIdentityLive } from '../../platform/process-utils.js';
 const WORKER_ARG = '--omc-session-end-worker';
 const MAX_WORKER_MS = 10_000;
+const RELEASE_RETRY_DELAYS_MS = [0, 250, 1_000];
+const RELEASE_RETRY_BUDGET_MS = 6_000;
+/** Worst-case wait in cleanup-manifest withLock before it gives up; a retry starts only if one more fits the budget. */
+const RELEASE_LOCK_WAIT_MS = 5_000;
 /** Durable OpenClaw routing is supplied from the manifest to the action runner, never from worker ambient state. */
 export function workerEnvironment() {
     // APPDATA/LOCALAPPDATA are required for gh keyring-free auth lookup on Windows
     // (hosts.yml lives in %AppData%\GitHub CLI); without them every
     // worker-spawned session sees gh as unauthenticated.
-    const keys = ['PATH', 'HOME', 'USERPROFILE', ...(process.platform === 'win32' ? ['APPDATA', 'LOCALAPPDATA'] : []), 'TMPDIR', 'TEMP', 'TMP', 'SystemRoot', 'COMSPEC', 'LANG', 'LC_ALL', 'NODE_ENV', 'CLAUDE_CONFIG_DIR', 'OMC_STATE_DIR', 'OMC_HOOK_CONFIG', 'OMC_CONFIG_PATH', 'OMC_NOTIFY', 'OMC_NOTIFY_PROFILE', 'OMC_TELEGRAM', 'OMC_DISCORD', 'OMC_SLACK', 'OMC_WEBHOOK', 'OMC_DISCORD_MENTION', 'OMC_DISCORD_NOTIFIER_BOT_TOKEN', 'OMC_TELEGRAM_BOT_TOKEN', 'OMC_TELEGRAM_NOTIFIER_BOT_TOKEN', 'OMC_TELEGRAM_CHAT_ID', 'OMC_TELEGRAM_NOTIFIER_UID', 'OMC_SLACK_WEBHOOK_URL', 'OMC_SLACK_MENTION', 'OMC_SLACK_BOT_TOKEN', 'OMC_SLACK_APP_TOKEN', 'OMC_SLACK_BOT_CHANNEL', 'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY', 'http_proxy', 'https_proxy', 'all_proxy', 'no_proxy', 'NODE_EXTRA_CA_CERTS', 'SSL_CERT_FILE', 'SSL_CERT_DIR', 'REQUESTS_CA_BUNDLE', 'CURL_CA_BUNDLE', 'OMC_HOOK_BRIDGE', ...(process.env.NODE_ENV === 'test' ? ['OMC_SESSION_END_TEST_PRODUCER_GRACE_MS'] : [])];
+    const keys = ['PATH', 'HOME', 'USERPROFILE', ...(process.platform === 'win32' ? ['APPDATA', 'LOCALAPPDATA'] : []), 'TMPDIR', 'TEMP', 'TMP', 'SystemRoot', 'COMSPEC', 'LANG', 'LC_ALL', 'NODE_ENV', 'CLAUDE_CONFIG_DIR', 'OMC_STATE_DIR', 'OMC_HOOK_CONFIG', 'OMC_CONFIG_PATH', 'OMC_HOME', 'XDG_STATE_HOME', 'XDG_CONFIG_HOME', 'OMC_NOTIFY', 'OMC_NOTIFY_PROFILE', 'OMC_TELEGRAM', 'OMC_DISCORD', 'OMC_SLACK', 'OMC_WEBHOOK', 'OMC_DISCORD_MENTION', 'OMC_DISCORD_NOTIFIER_BOT_TOKEN', 'OMC_TELEGRAM_BOT_TOKEN', 'OMC_TELEGRAM_NOTIFIER_BOT_TOKEN', 'OMC_TELEGRAM_CHAT_ID', 'OMC_TELEGRAM_NOTIFIER_UID', 'OMC_SLACK_WEBHOOK_URL', 'OMC_SLACK_MENTION', 'OMC_SLACK_BOT_TOKEN', 'OMC_SLACK_APP_TOKEN', 'OMC_SLACK_BOT_CHANNEL', 'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY', 'http_proxy', 'https_proxy', 'all_proxy', 'no_proxy', 'NODE_EXTRA_CA_CERTS', 'SSL_CERT_FILE', 'SSL_CERT_DIR', 'REQUESTS_CA_BUNDLE', 'CURL_CA_BUNDLE', 'OMC_HOOK_BRIDGE', ...(process.env.NODE_ENV === 'test' ? ['OMC_SESSION_END_TEST_PRODUCER_GRACE_MS'] : [])];
     // ANTHROPIC_* carries model provider auth/routing (API key, base URL, token);
     // without it worker-spawned sessions exit "Not logged in" immediately.
     const authPassthrough = Object.entries(process.env).filter(([key]) => key.startsWith('ANTHROPIC_'));
@@ -147,6 +151,32 @@ function retryAfterBoundedRunners(payload, job) {
         return;
     setTimeout(() => { void processSessionEndWorker(payload); }, Math.max(...deadlines) - now + 1);
 }
+/**
+ * A failed release returns null rather than throwing, and a worker that leaves
+ * its own live owner record behind cannot be reaped or reclaimed until the next
+ * SessionStart, so retry from the owner's current generation (#4844).
+ */
+async function releaseOwnedJob(payload, nonce, generation, exitReason) {
+    let leaseGeneration = generation;
+    const giveUpAt = Date.now() + RELEASE_RETRY_BUDGET_MS;
+    for (const delay of [...RELEASE_RETRY_DELAYS_MS, null]) {
+        const released = releaseSessionEndJob(payload.directory, payload.sessionId, nonce, leaseGeneration, exitReason);
+        if (released)
+            return released;
+        const job = readSessionEndJob(payload.directory, payload.sessionId);
+        if (job && job.owner?.nonce !== nonce)
+            return null;
+        if (job?.owner)
+            leaseGeneration = job.owner.leaseGeneration;
+        if (delay === null || Date.now() + delay + RELEASE_LOCK_WAIT_MS > giveUpAt) {
+            recordSessionEndWorkerExit(payload.directory, { sessionId: payload.sessionId, pid: process.pid, outcome: 'release-failed', exitReason, ownerNonce: nonce, leaseGeneration, revision: job?.revision, phase: job?.phase });
+            return null;
+        }
+        if (delay > 0)
+            await new Promise(resolve => setTimeout(resolve, delay));
+    }
+    return null;
+}
 export async function processSessionEndWorker(payload) {
     const deadlineAt = Date.now() + MAX_WORKER_MS;
     const nonce = randomUUID();
@@ -236,7 +266,7 @@ export async function processSessionEndWorker(payload) {
         }
     }
     finally {
-        const released = releaseSessionEndJob(payload.directory, payload.sessionId, nonce, generation, exitReason);
+        const released = await releaseOwnedJob(payload, nonce, generation, exitReason);
         const terminalized = failClosedExhaustedForegroundCleanup(payload.directory, payload.sessionId);
         reschedulePendingWorker(payload, terminalized ?? released ?? readSessionEndJob(payload.directory, payload.sessionId));
     }

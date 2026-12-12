@@ -1,4 +1,8 @@
 import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { OMC_HUD_UNBUILT_VERSION_ENV } from '../../lib/env-vars.js';
 
 function makeStdin(
   withRateLimits = false,
@@ -44,11 +48,12 @@ function makeStdin(
   };
 }
 
-function makeConfig(rateLimits = false, missionBoardEnabled = false) {
+function makeConfig(rateLimits = false, missionBoardEnabled = false, jev = false) {
   return {
     preset: 'focused',
     elements: {
       rateLimits,
+      jev,
       apiKeySource: false,
       safeMode: false,
       missionBoard: missionBoardEnabled,
@@ -74,6 +79,7 @@ describe('HUD watch mode initialization', () => {
   let initializeHUDState: ReturnType<typeof vi.fn>;
   let readRalphStateForHud: ReturnType<typeof vi.fn>;
   let readAutopilotStateForHud: ReturnType<typeof vi.fn>;
+  let readJevStateForHud: ReturnType<typeof vi.fn>;
   let getUsage: ReturnType<typeof vi.fn>;
   let refreshMissionBoardState: ReturnType<typeof vi.fn>;
   let render: ReturnType<typeof vi.fn>;
@@ -85,15 +91,18 @@ describe('HUD watch mode initialization', () => {
       config?: ReturnType<typeof makeConfig>;
       stdin?: ReturnType<typeof makeStdin>;
       getUsageResult?: unknown;
+      settings?: Record<string, unknown> | null;
     } = {},
   ) {
     vi.resetModules();
     const stdin = overrides.stdin ?? makeStdin();
     const config = overrides.config ?? makeConfig();
+    const settings = overrides.settings ?? null;
 
     initializeHUDState = vi.fn(async () => {});
     readRalphStateForHud = vi.fn(() => null);
     readAutopilotStateForHud = vi.fn(() => null);
+    readJevStateForHud = vi.fn(() => null);
     getUsage = vi.fn(async () => overrides.getUsageResult ?? null);
     refreshMissionBoardState = vi.fn(async () => null);
     render = vi.fn(async () => '[HUD] ok');
@@ -147,6 +156,7 @@ describe('HUD watch mode initialization', () => {
     vi.doMock('../../hud/state.js', () => ({
       initializeHUDState,
       readHudConfig: vi.fn(() => config),
+      readHudConfigWithSettings: vi.fn(() => ({ config, settings })),
       readHudState: vi.fn(() => null),
       getRunningTasks: vi.fn(() => []),
       writeHudState: vi.fn(() => true),
@@ -156,6 +166,7 @@ describe('HUD watch mode initialization', () => {
       readRalphStateForHud,
       readPrdStateForHud: vi.fn(() => null),
       readAutopilotStateForHud,
+      readJevStateForHud,
     }));
 
     vi.doMock('../../hud/usage-api.js', () => ({
@@ -188,6 +199,11 @@ describe('HUD watch mode initialization', () => {
       resolveToWorktreeRoot: vi.fn((cwd?: string) => cwd ?? '/tmp/worktree'),
       resolveTranscriptPath: vi.fn((transcriptPath?: string) => transcriptPath),
       getOmcRoot: vi.fn(() => '/tmp/worktree/.omc'),
+      resolveSessionStatePaths: vi.fn(
+        (_name: string, sessionId: string | undefined, root: string, options: { fileName: string }) => ({
+          effectiveWrite: `${root}/.omc/state/${sessionId ? `sessions/${sessionId}/` : ''}${options.fileName}`,
+        }),
+      ),
       withWorktreePathRenderScope: vi.fn((callback: () => unknown) => callback()),
     }));
 
@@ -224,6 +240,34 @@ describe('HUD watch mode initialization', () => {
     if (originalIsTTY) {
       Object.defineProperty(process.stdin, 'isTTY', originalIsTTY);
     }
+  });
+
+  it('passes the settings object that the HUD config read to the Jev state', async () => {
+    const settings = { env: { TYPESAFE_API_KEY: 'tsk-test-key', OMC_JEV: 'intent:active' } };
+    const hud = await importHudModule({ config: makeConfig(false, false, true), settings });
+
+    await hud.main(true, false);
+
+    expect(readJevStateForHud).toHaveBeenCalledWith(expect.anything(), expect.any(Number), settings);
+  });
+
+  it('does not read the Jev state while the element is switched off', async () => {
+    const hud = await importHudModule({ config: makeConfig(false, false, false), settings: {} });
+
+    await hud.main(true, false);
+
+    expect(readJevStateForHud).not.toHaveBeenCalled();
+  });
+
+  it('passes the status-line session_id to render (#5293)', async () => {
+    const hud = await importHudModule({ stdin: { ...makeStdin(), session_id: 'abcd1234-5678' } as ReturnType<typeof makeStdin> });
+
+    await hud.main(true, false);
+
+    expect(render).toHaveBeenCalledWith(
+      expect.objectContaining({ sessionId: 'abcd1234-5678' }),
+      expect.anything(),
+    );
   });
 
   it('skips HUD initialization during watch polls after the first render', async () => {
@@ -279,6 +323,20 @@ describe('HUD watch mode initialization', () => {
       { enabled: true },
       '123e4567-e89b-12d3-a456-426614174000',
     );
+  });
+
+  it('gives the transcript parser a per-session checkpoint for the call counts', async () => {
+    const stdin = makeStdin();
+    stdin.transcript_path = '/tmp/worktree/transcripts/123e4567-e89b-12d3-a456-426614174000.jsonl';
+    const hud = await importHudModule({ stdin });
+    const { parseTranscript } = await import('../../hud/transcript.js');
+
+    await hud.main(true, false);
+
+    expect(parseTranscript).toHaveBeenCalledWith(stdin.transcript_path, expect.objectContaining({
+      callCountStatePath:
+        '/tmp/worktree/.omc/state/sessions/123e4567-e89b-12d3-a456-426614174000/hud-call-counts.json',
+    }));
   });
 
   it('merges stdin generic rate limits over usage API data when available', async () => {
@@ -512,5 +570,78 @@ describe('HUD watch mode initialization', () => {
     await hud.main(true, false);
 
     expect(getUsage).toHaveBeenCalledTimes(1);
+  });
+
+  describe('newer installed version the HUD wrapper skipped as unbuilt', () => {
+    const originalConfigDir = process.env.CLAUDE_CONFIG_DIR;
+    const originalUnbuiltVersion = process.env[OMC_HUD_UNBUILT_VERSION_ENV];
+    let configDir: string;
+
+    function writeUpdateCheckCache(latestVersion: string): void {
+      mkdirSync(join(configDir, '.omc'), { recursive: true });
+      writeFileSync(
+        join(configDir, '.omc', 'update-check.json'),
+        JSON.stringify({ latestVersion, source: 'marketplace' }),
+      );
+    }
+
+    function restoreEnv(name: string, value: string | undefined): void {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+
+    beforeEach(() => {
+      configDir = mkdtempSync(join(tmpdir(), 'omc-hud-unbuilt-'));
+      process.env.CLAUDE_CONFIG_DIR = configDir;
+      delete process.env[OMC_HUD_UNBUILT_VERSION_ENV];
+    });
+
+    afterEach(() => {
+      restoreEnv('CLAUDE_CONFIG_DIR', originalConfigDir);
+      restoreEnv(OMC_HUD_UNBUILT_VERSION_ENV, originalUnbuiltVersion);
+      rmSync(configDir, { recursive: true, force: true });
+    });
+
+    it('reports it as unbuilt instead of advertising it as an update', async () => {
+      writeUpdateCheckCache('4.8.0');
+      process.env[OMC_HUD_UNBUILT_VERSION_ENV] = '4.8.0';
+      const hud = await importHudModule();
+
+      await hud.main(true, false);
+
+      expect(render).toHaveBeenCalledWith(
+        expect.objectContaining({
+          omcVersion: '4.7.9',
+          updateAvailable: null,
+          omcUnbuiltVersion: '4.8.0',
+          omcUpdateSource: 'marketplace',
+        }),
+        expect.anything(),
+      );
+    });
+
+    it('still reports it when the update-check cache is missing', async () => {
+      process.env[OMC_HUD_UNBUILT_VERSION_ENV] = '4.8.0';
+      const hud = await importHudModule();
+
+      await hud.main(true, false);
+
+      expect(render).toHaveBeenCalledWith(
+        expect.objectContaining({ updateAvailable: null, omcUnbuiltVersion: '4.8.0' }),
+        expect.anything(),
+      );
+    });
+
+    it('advertises the cached latest version when the wrapper skipped nothing', async () => {
+      writeUpdateCheckCache('4.8.0');
+      const hud = await importHudModule();
+
+      await hud.main(true, false);
+
+      expect(render).toHaveBeenCalledWith(
+        expect.objectContaining({ updateAvailable: '4.8.0', omcUnbuiltVersion: null }),
+        expect.anything(),
+      );
+    });
   });
 });
