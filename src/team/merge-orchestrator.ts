@@ -333,14 +333,16 @@ function ensureMergerWorktree(repoRoot: string, mergerPath: string, leaderBranch
 
 async function fetchLeaderBranch(worktreePath: string, leaderBranch: string, drain?: Drain): Promise<void> {
   // A local-only team can merge without origin. A configured remote failing during drain is actionable.
-  const args = ['fetch', '--no-tags', 'origin', leaderBranch];
   if (drain) {
     const remotes = await drain.git(worktreePath, 'remote');
-    if (remotes.split('\n').includes('origin')) await drain.git(worktreePath, ...args);
+    if (!remotes.split('\n').includes('origin')) return;
+    // Drain merges pinned local commits. Ignore fetch mappings so cancellation
+    // cannot strand locks on shared remote-tracking refs.
+    await drain.git(worktreePath, 'fetch', '--no-tags', '--refmap=', '--no-recurse-submodules', 'origin', leaderBranch);
     return;
   }
   try {
-    gitOutput(worktreePath, ...args);
+    gitOutput(worktreePath, 'fetch', '--no-tags', 'origin', leaderBranch);
   } catch {
     // Polling can still merge and rebase offline against local refs.
   }

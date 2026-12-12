@@ -151,7 +151,10 @@ export function createDrainGit(deadline: number, mergerPath: string, leaderRef: 
   async function run(cwd: string, args: string[], input?: string): Promise<string> {
     if (expired || Date.now() >= deadline) throw new DrainTimeout();
     const gitDir = cwd === mergerPath ? scratch : undefined;
-    const argv = gitDir && hooksPath ? ['-c', 'core.hooksPath=' + hooksPath, ...args] : args;
+    // The private Git directory must never become the home of initialized submodules.
+    const argv = gitDir
+      ? ['-c', 'submodule.recurse=false', ...(hooksPath ? ['-c', 'core.hooksPath=' + hooksPath] : []), ...args]
+      : args;
     try {
       const { status, stdout } = process.platform === 'win32'
         ? await (windows ??= startWindowsDrainGit()).run(cwd, argv, input, gitDir)

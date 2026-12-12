@@ -258,6 +258,55 @@ describe('M6: restart recovery', () => {
     expect(events().filter((event) => event.type === 'merge_attempted')).toHaveLength(1);
   });
 
+  it('preserves an initialized submodule when draining unrelated work with recursion enabled', async () => {
+    const { repoRoot } = config;
+    const source = join(repoRoot, '..', 'library');
+    git(repoRoot, 'clone', '--local', repoRoot, source);
+    git(repoRoot, '-c', 'protocol.file.allow=always', 'submodule', 'add', source, 'lib');
+    git(repoRoot, 'commit', '-m', 'Add library submodule');
+    const handle = await start();
+    const merger = handle.getState().mergerWorktreePath;
+    git(merger, '-c', 'protocol.file.allow=always', 'submodule', 'update', '--init', 'lib');
+    git(merger, 'config', 'submodule.recurse', 'true');
+    const submodule = join(merger, 'lib');
+    const pointer = join(submodule, '.git');
+    const original = readFileSync(pointer, 'utf-8');
+    const head = git(submodule, 'rev-parse', 'HEAD');
+
+    await handle.registerWorker('worker-1');
+    const sha = await fixture.commitFile('worker-1', 'worker.txt', 'worker result\n');
+    expect(await drain(handle)).toEqual({ unmerged: [] });
+    expect(ancestryStatus(sha)).toBe(0);
+    expect(git(merger, 'config', '--bool', 'submodule.recurse')).toBe('true');
+    expect(readFileSync(pointer, 'utf-8')).toBe(original);
+    expect(git(submodule, 'rev-parse', 'HEAD')).toBe(head);
+  });
+
+  it('fetches leader objects without updating remote-tracking refs during drain', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const origin = join(repoRoot, '..', 'origin');
+    const tracking = 'refs/remotes/origin/' + leaderBranch;
+    const base = fixture.getBranchSha(leaderBranch);
+    git(repoRoot, 'clone', '--local', repoRoot, origin);
+    git(origin, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.org',
+      'commit', '--no-gpg-sign', '--allow-empty', '-m', 'Remote-only commit');
+    const remoteSha = git(origin, 'rev-parse', 'HEAD');
+    expect(() => git(repoRoot, 'cat-file', '-e', remoteSha)).toThrow();
+    git(repoRoot, 'remote', 'add', 'origin', origin);
+    git(repoRoot, 'update-ref', tracking, base);
+    git(repoRoot, 'config', '--add', 'remote.origin.fetch', '+refs/heads/*:refs/mirror/*');
+
+    const handle = await start();
+    await handle.registerWorker('worker-1');
+    const sha = await fixture.commitFile('worker-1', 'worker.txt', 'worker result\n');
+    expect(await drain(handle)).toEqual({ unmerged: [] });
+    expect(ancestryStatus(sha)).toBe(0);
+    expect(git(repoRoot, 'cat-file', '-t', remoteSha)).toBe('commit');
+    expect(ancestryStatus(remoteSha)).toBe(1);
+    expect(git(repoRoot, 'rev-parse', tracking)).toBe(base);
+    expect(git(repoRoot, 'for-each-ref', 'refs/mirror')).toBe('');
+  });
+
   it.each(['split', 'full'])('reuses the merger with split index enabled and an initially %s index', async (state) => {
     git(config.repoRoot, 'config', 'core.splitIndex', String(state === 'split'));
     const initial = await start();
