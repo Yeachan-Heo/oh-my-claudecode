@@ -64,13 +64,14 @@ needs_tracking() {
   while [ "$depth" -lt 16 ]; do
     case "$command_name" in
       config|rev-parse|show|log|diff|ls-files|for-each-ref|show-ref|status) return 1 ;;
-      update-ref|symbolic-ref|replace|reset|checkout|switch|merge|commit|branch|rebase|cherry-pick|revert|pull|fetch|tag|notes|stash|am) return 0 ;;
+      update-ref|symbolic-ref|replace|reset|checkout|switch|merge|commit|branch|rebase|cherry-pick|revert|pull|fetch|push|tag|notes|stash|am) return 0 ;;
     esac
     expansion=$(git "$@" config --get "alias.$command_name") || break
     command_name=
     option=
     for word in $expansion; do
-      case "$word" in *[!a-zA-Z0-9_./:=+-]*) return 0 ;; esac
+      # Only quoting and escapes invalidate simple splitting of option values.
+      case "$word" in *"'"*|*'"'*|*'\\'*) return 0 ;; esac
       if [ -n "$option" ]; then
         set -- "$@" "$option" "$word"
         option=

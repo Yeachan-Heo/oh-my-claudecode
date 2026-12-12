@@ -378,7 +378,7 @@ describe('Team drain Git operations', () => {
     expect(ancestryStatus(sha)).toBe(0);
   });
 
-  it.each(['reset', 'ORIG_HEAD', 'leader ref', 'nested ref', 'nested ref options', 'nested bookkeeping ref', 'nested alias', 'nested replace', 'nested packed deletion', 'nested pin prefix', 'fetch', 'merge', 'merge checkout'])(
+  it.each(['reset', 'ORIG_HEAD', 'leader ref', 'nested ref', 'nested ref options', 'nested bookkeeping ref', 'nested alias', 'nested replace', 'nested push', 'nested packed deletion', 'nested pin prefix', 'fetch', 'merge', 'merge checkout'])(
     'bounds Git %s by the remaining drain budget and preserves the worker for restart',
     async (step) => {
       const { repoRoot, leaderBranch } = config;
@@ -406,7 +406,15 @@ describe('Team drain Git operations', () => {
       const packedDeletion = step === 'nested packed deletion';
       const pinPrefix = step === 'nested pin prefix';
       const bookkeepingRef = 'refs/heads/bookkeeping';
-      const nestedRef = replace ? `refs/replace/${oldBlob}` : bookkeeping ? bookkeepingRef : pinPrefix ? 'refs/heads/x' : leaderRef;
+      const push = step === 'nested push';
+      if (push) {
+        const remote = join(repoRoot, '.git', 'remote.git');
+        git(repoRoot, 'init', '--bare', remote);
+        git(repoRoot, 'remote', 'add', 'origin', remote);
+        git(repoRoot, 'push', 'origin', leaderBranch);
+      }
+      const nestedRef = push ? 'refs/remotes/origin/bookkeeping'
+        : replace ? `refs/replace/${oldBlob}` : bookkeeping ? bookkeepingRef : pinPrefix ? 'refs/heads/x' : leaderRef;
       const nestedLock = git(repoRoot, 'rev-parse', '--path-format=absolute', '--git-path', nestedRef + '.lock');
       const packedRefs = git(repoRoot, 'rev-parse', '--path-format=absolute', '--git-path', 'packed-refs');
       const pinPrefixLock = git(repoRoot, 'rev-parse', '--path-format=absolute', '--git-path', 'refs/heads/x-pin/y.lock');
@@ -439,7 +447,8 @@ describe('Team drain Git operations', () => {
           installGitHook('pre-merge-commit', [
             '[ "$(git rev-parse --git-path hooks/)" -ef "$(dirname "$0")" ] || exit 1',
             pinPrefix ? `NESTED_UPDATE=1 git update-ref refs/heads/x-pin/y ${sha} || exit 1` : '',
-            replace ? `NESTED_UPDATE=1 git replace ${oldBlob} ${newBlob}` : packedDeletion
+            push ? `NESTED_UPDATE=1 git push origin HEAD:${bookkeepingRef}`
+              : replace ? `NESTED_UPDATE=1 git replace ${oldBlob} ${newBlob}` : packedDeletion
               ? `NESTED_UPDATE=1 git update-ref -d ${nestedRef} ${base}`
               : `NESTED_UPDATE=1 git ${step === 'nested ref options' ? '-C . -c review.option=true ' : ''}${step === 'nested alias' ? '-c alias.record=update-ref record' : 'update-ref'} ${nestedRef} ${sha}${bookkeeping || pinPrefix ? '' : ` ${base}`}`,
           ].join('\n'));
@@ -542,6 +551,13 @@ describe('Team drain Git operations', () => {
       }
       if (step === 'reset' || checkout) git(repoRoot, 'config', '--unset-all', 'filter.slow.smudge');
       if (step === 'fetch' || step === 'merge') git(repoRoot, 'remote', 'remove', 'origin');
+      if (push) {
+        installGitHook('reference-transaction', 'exit 0');
+        git(repoRoot, 'fetch', 'origin');
+        expect(git(repoRoot, 'rev-parse', nestedRef)).toBe(base);
+        git(repoRoot, 'remote', 'remove', 'origin');
+        git(repoRoot, 'config', '--unset-all', 'core.hooksPath');
+      }
       if (bookkeeping || pinPrefix || replace) {
         // Retry the same nested write, replacing only its blocking transaction hook.
         installGitHook('reference-transaction', 'exit 0');
@@ -641,10 +657,12 @@ describe('Team drain Git operations', () => {
     installGitHook('reference-transaction', 'cat >/dev/null');
     git(config.repoRoot, 'config', 'alias.hooks', 'config --get core.hooksPath');
     git(config.repoRoot, 'config', 'alias.optionhooks', '-c review.option=true config --get core.hooksPath');
+    git(config.repoRoot, 'config', 'alias.emailhooks', '-c user.email=fixture@example.com config --get core.hooksPath');
     const hook = installGitHook('pre-merge-commit', [
       'git hooks > "$0.observed" || exit 1',
       '[ "$(cat "$0.observed")" -ef "$(dirname "$0")" ] || exit 1',
       '[ "$(git optionhooks)" -ef "$(dirname "$0")" ] || exit 1',
+      '[ "$(git emailhooks)" -ef "$(dirname "$0")" ] || exit 1',
       '[ "$(git -c alias.directory=hooks directory)" -ef "$(dirname "$0")" ]',
     ].join('\n'));
 
