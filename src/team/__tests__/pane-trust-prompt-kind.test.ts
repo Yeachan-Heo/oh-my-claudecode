@@ -46,6 +46,26 @@ const codexHooksReview = [
   'Press enter to confirm or esc to go back',
 ].join('\n');
 
+const codexResumePickerDefault = [
+  'Working directory · resume',
+  'Session = latest cwd recorded in the resumed session',
+  'Current = your current working directory',
+  '› 1. Use session directory (/private/tmp/other-folder)',
+  '  2. Use current directory (/private/tmp/team-folder)',
+  '  3. Always use session directory',
+  '  4. Always use current directory',
+  'enter continue · esc use session · ⌃c quit',
+].join('\n');
+
+const codexResumePickerSecondChoice = [
+  'Working directory · resume',
+  '  1. Use session directory (/private/tmp/other-folder)',
+  '› 2. Use current directory (/private/tmp/team-folder)',
+  '  3. Always use session directory',
+  '  4. Always use current directory',
+  'enter continue · esc use session · ⌃c quit',
+].join('\n');
+
 const idlePrompt = ['Some earlier output', '› ready'].join('\n');
 
 const cursorBannerWithDirectoryChoices = [
@@ -130,6 +150,10 @@ const rows: readonly Row[] = [
   ['directory trust, codex', directoryTrust, 'codex', 'directory'],
   ['codex hooks review, provider-agnostic', codexHooksReview, undefined, 'codex_hooks'],
   ['codex hooks review, codex', codexHooksReview, 'codex', 'codex_hooks'],
+  ['codex resume picker with default choice, provider-agnostic', codexResumePickerDefault, undefined, 'codex_resume_picker'],
+  ['codex resume picker with default choice, codex', codexResumePickerDefault, 'codex', 'codex_resume_picker'],
+  ['codex resume picker with default choice is not claimed for claude', codexResumePickerDefault, 'claude', null],
+  ['codex resume picker with second choice selected, codex', codexResumePickerSecondChoice, 'codex', 'codex_resume_picker'],
   ['idle prompt, provider-agnostic', idlePrompt, undefined, null],
   ['idle prompt, claude', idlePrompt, 'claude', null],
   ['empty capture', '', undefined, null],

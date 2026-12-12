@@ -4,6 +4,7 @@ export type PaneTrustPromptKind =
   | 'directory'
   | 'claude_directory'
   | 'codex_directory'
+  | 'codex_resume_picker'
   | 'codex_hooks'
   | 'cursor_workspace_trust';
 
@@ -88,7 +89,7 @@ export const PANE_PATTERNS: Readonly<Record<CliAgentType, ProviderPanePatterns>>
   },
   codex: {
     ...SHARED_PATTERNS,
-    trustKinds: ['codex_directory', ...SHARED_PATTERNS.trustKinds],
+    trustKinds: ['codex_resume_picker', 'codex_directory', ...SHARED_PATTERNS.trustKinds],
     verifiedVersion: '0.167.0',
     startupActivity: 'busy_line',
   },
@@ -109,6 +110,7 @@ export const PANE_PATTERNS: Readonly<Record<CliAgentType, ProviderPanePatterns>>
 const UNKNOWN_PROVIDER_PATTERNS: ProviderPanePatterns = {
   ...SHARED_PATTERNS,
   trustKinds: [
+    'codex_resume_picker',
     'codex_directory',
     'cursor_workspace_trust',
     'claude_directory',
@@ -165,6 +167,20 @@ function codexTrustQuestionIsActive(lines: readonly string[]): boolean {
     .slice(lastQuestionIndex + 1, lastPromptIndex)
     .some((line) => isTrustChoice(promptText(line)));
   return activePrompt === '' && !previousChoiceWasRendered;
+}
+
+function codexResumePickerIsActive(lines: readonly string[]): boolean {
+  // The resume picker shows a "Working directory · resume" header and four
+  // numbered choices starting with "1. Use session directory" and
+  // "2. Use current directory". The picker is focused with ❯ marker.
+  // This is a Codex 0.177.3+ screen that moves the worker to another folder
+  // if the default is accepted.
+  const tail = lines.join('\n');
+  return (
+    /Working\s+directory\s+·\s+resume/i.test(tail) &&
+    /Use\s+session\s+directory/i.test(tail) &&
+    /Use\s+current\s+directory/i.test(tail)
+  );
 }
 
 // True when the question, wrapped over at most 3 lines, is in the lines from index on.
@@ -318,6 +334,10 @@ function detectTrustPrompt(
 ): PaneTrustPromptKind | null {
   const tail = lines.slice(-12);
   const tailHas = (pattern: RegExp) => tail.some((line) => pattern.test(line));
+
+  if (kinds.includes('codex_resume_picker') && codexResumePickerIsActive(lines)) {
+    return 'codex_resume_picker';
+  }
 
   if (kinds.includes('codex_directory') && codexTrustQuestionIsActive(lines)) {
     return 'codex_directory';
@@ -496,9 +516,12 @@ export function paneLooksReady(
   const signals = observePane(captured, provider);
   // Dismissible trust prompts are still interactive. Cursor has exited, while
   // Codex's folder-trust choice must be made by the user, so neither is ready.
+  // Codex's resume picker also requires user choice and moves the worker
+  // to another folder if the default is accepted.
   if (
     signals.trust === 'cursor_workspace_trust' ||
-    signals.trust === 'codex_directory'
+    signals.trust === 'codex_directory' ||
+    signals.trust === 'codex_resume_picker'
   )
     return false;
   if (signals.trust) return true;

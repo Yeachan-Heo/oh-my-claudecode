@@ -830,6 +830,54 @@
     "note": "Launched without --dangerously-bypass-approvals-and-sandbox in a fresh git-initialised temp dir; one trivial prompt was sent."
   },
   {
+    "file": "codex/0.177.3/idle.txt",
+    "provider": "codex",
+    "version": "0.177.3",
+    "state": "idle",
+    "cols": 80,
+    "rows": 24,
+    "launch_args": null,
+    "source": "transcribed",
+    "origin": "gh issue 5324: omc team Codex CLI 0.177.3 workers never get their task",
+    "note": "Codex 0.177.3 normal idle prompt before resume picker appears."
+  },
+  {
+    "file": "codex/0.177.3/resume-picker.txt",
+    "provider": "codex",
+    "version": "0.177.3",
+    "state": "resume-picker",
+    "cols": 80,
+    "rows": 24,
+    "launch_args": null,
+    "source": "transcribed",
+    "origin": "gh issue 5324: omc team Codex CLI 0.177.3 workers never get their task",
+    "note": "Codex 0.177.3 resume picker with default (1) choice selected. Accepting this moves worker to another folder."
+  },
+  {
+    "file": "codex/0.177.3/agent-command-center.txt",
+    "provider": "codex",
+    "version": "0.177.3",
+    "state": "agent-command-center",
+    "cols": 80,
+    "rows": 24,
+    "launch_args": null,
+    "source": "transcribed",
+    "origin": "gh issue 5324: omc team Codex CLI 0.177.3 workers never get their task",
+    "note": "Codex 0.177.3 Agent Command Center layout shown after resume picker default is accepted and worker moves to other folder."
+  },
+  {
+    "file": "codex/0.177.3/trust.txt",
+    "provider": "codex",
+    "version": "0.177.3",
+    "state": "trust",
+    "cols": 80,
+    "rows": 24,
+    "launch_args": null,
+    "source": "transcribed",
+    "origin": "gh issue 5324: omc team Codex CLI 0.177.3 workers never get their task",
+    "note": "Codex 0.177.3 folder trust dialog (similar to 0.167.0)."
+  },
+  {
     "file": "codex/synthetic/shell-prompt-after-exit-single-angle.txt",
     "provider": "codex",
     "version": "synthetic",
