@@ -67,10 +67,10 @@ describe('M6: restart recovery', () => {
     return JSON.parse(readFileSync(persistedPath, 'utf-8')) as { lastShas: Record<string, string> };
   }
 
-  function installGitHook(name: string, command: string): string {
+  function installGitHook(name: string, command: string, configFile?: string): string {
     const hooks = join(config.repoRoot, 'fixture-hooks');
     mkdirSync(hooks);
-    git(config.repoRoot, 'config', 'core.hooksPath', hooks);
+    git(config.repoRoot, 'config', ...(configFile ? ['--file', configFile] : []), 'core.hooksPath', hooks);
     const path = join(hooks, name);
     writeFileSync(path, ['#!/bin/sh', command, 'exit 0', ''].join('\n'), { mode: 0o755 });
     return path;
@@ -402,16 +402,17 @@ describe('M6: restart recovery', () => {
     expect(ancestryStatus(sha)).toBe(1);
   });
 
-  it.skipIf(process.platform === 'win32')('retries a crashed drain only after its checkout has exited', async () => {
+  it.skipIf(process.platform === 'win32')('retries a crashed drain only after its vetoed merge has exited', async () => {
     const worker = fixture.workers[0];
     const base = fixture.getBranchSha(config.leaderBranch);
     const initial = await start();
     const merger = initial.getState().mergerWorktreePath;
     await drain(initial);
     const sha = await fixture.commitFile(worker.name, 'pending.txt', 'pending work\n');
-    const hook = installGitHook('post-checkout', [
+    const hook = installGitHook('pre-merge-commit', [
       'echo "$PPID" > "$0.pid"',
       'i=0; while [ ! -f "$0.release" ] && [ "$i" -lt 200 ]; do sleep 0.05; i=$((i+1)); done',
+      'exit 1',
     ].join('\n'));
     const program = `
       import { startMergeOrchestrator } from ${JSON.stringify(new URL('../merge-orchestrator.ts', import.meta.url).href)};
@@ -424,6 +425,7 @@ describe('M6: restart recovery', () => {
     try {
       await vi.waitFor(() => expect(existsSync(hook + '.pid')).toBe(true), { timeout: 8000 });
       const pid = Number(readFileSync(hook + '.pid', 'utf8'));
+      expect(readFileSync(join(merger, 'pending.txt'), 'utf8').trim()).toBe('pending work');
       child.kill('SIGKILL');
       await exited;
       git(config.repoRoot, 'config', '--unset-all', 'core.hooksPath');
@@ -434,7 +436,9 @@ describe('M6: restart recovery', () => {
 
       writeFileSync(hook + '.release', '');
       await vi.waitFor(() => expect(() => process.kill(pid, 0)).toThrow(/ESRCH/), { timeout: 3000 });
+      expect(ancestryStatus(sha)).toBe(1);
       const retry = await start();
+      expect(git(merger, 'ls-files', '--', 'pending.txt')).toBe('pending.txt');
       await retry.registerWorker(worker.name, base);
       expect(existsSync(join(git(merger, 'rev-parse', '--absolute-git-dir'), 'index.lock'))).toBe(false);
       expect(await drain(retry)).toEqual({ unmerged: [] });
@@ -599,11 +603,21 @@ describe('M6: restart recovery', () => {
     const handle = await start();
     await handle.registerWorker('worker-1');
     const sha = await fixture.commitFile('worker-1', 'pending.txt', 'pending work\n');
-    if (step === 'fetch') git(config.repoRoot, 'remote', 'add', 'origin', join(config.repoRoot, 'missing'));
-    else installGitHook('pre-merge-commit', 'exit 2');
+    const merger = handle.getState().mergerWorktreePath;
+    if (step === 'fetch') {
+      git(config.repoRoot, 'remote', 'add', 'origin', join(config.repoRoot, 'missing'));
+    } else {
+      const dir = git(merger, 'rev-parse', '--absolute-git-dir');
+      git(merger, 'config', 'extensions.worktreeConfig', 'true');
+      git(merger, 'config', '--worktree', 'include.path', 'policy.conf');
+      git(merger, 'config', '--file', join(dir, 'policy.conf'), 'team.mergePolicy', 'veto');
+      git(merger, 'config', '--worktree', `includeIf.gitdir:${dir}.path`, 'hooks.conf');
+      installGitHook('pre-merge-commit', 'git config team.mergePolicy > merge-policy; exit 2', join(dir, 'hooks.conf'));
+    }
     expect(await drain(handle)).toEqual({
       unmerged: [{ workerName: 'worker-1', reason: 'git-error' }],
     });
+    if (step === 'merge') expect(readFileSync(join(merger, 'merge-policy'), 'utf8').trim()).toBe('veto');
     expect(ancestryStatus(sha)).toBe(1);
     expect(events()).toContainEqual(expect.objectContaining({
       type: 'git_error', reason: expect.stringContaining('git ' + step + ' exited'),
