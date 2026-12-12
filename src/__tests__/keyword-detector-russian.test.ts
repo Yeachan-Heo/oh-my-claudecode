@@ -69,6 +69,21 @@ describe('keyword detector: Russian informational guard', () => {
   it('keeps the English trigger for a plain mode request', () => {
     expect(detectedModes('ralph fix the failing test')).toEqual(['RALPH']);
   });
+
+  it('handles repeated mentions inside a single long Unicode word', () => {
+    expect(detectedModes('ralph: что такое ' + 'яralphя'.repeat(2000) + '?')).toEqual([]);
+  }, 10000);
+
+  it.each([
+    ['ralph: почини тесты?', 'RALPH'],
+    ['можешь запустить ralph на этой задаче?', 'RALPH'],
+    ['$ralph review русские строки?', 'RALPH'],
+    ['$ultragoal review русские строки?', 'ULTRAGOAL'],
+    ['ralph: почини тесты и объясни, что изменилось', 'RALPH'],
+    ['autopilot: почини тесты и объясни, что изменилось', 'AUTOPILOT'],
+  ])('preserves a command despite question or reporting language: %s', (prompt, mode) => {
+    expect(detectedModes(prompt)).toEqual([mode]);
+  });
 });
 
 describe('keyword detector: Russian activation verbs', () => {
@@ -80,7 +95,11 @@ describe('keyword detector: Russian activation verbs', () => {
     expect(detectedModes(prompt)).toEqual([mode]);
   });
 
-  it('a negated activation verb does not start the mode', () => {
-    expect(detectedModes('не запускай ralph на этой задаче')).toEqual([]);
+  it.each([
+    'не запускай ralph на этой задаче',
+    'не надо запускать ralph на этой задаче',
+    'не хочу включать ralph на этой задаче',
+  ])('a negated activation verb does not start the mode: %s', (prompt) => {
+    expect(detectedModes(prompt)).toEqual([]);
   });
 });

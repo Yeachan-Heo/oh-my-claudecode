@@ -444,18 +444,13 @@ const OMC_RU_SENTENCE_BREAK = /[.!?\n…]/u;
 const OMC_RU_SPAN_LIMIT = 400;
 const OMC_RU_WORD_CHAR = /[\p{L}\p{N}_]/u;
 
-// The first word start at or after position.
-function omcRuWordStart(text, position) {
-  let start = position;
-  while (start > 0 && start < text.length && OMC_RU_WORD_CHAR.test(text[start - 1])) start += 1;
-  return start;
-}
-
 function omcRuSpan(text, start, end, breakPattern) {
   const floor = Math.max(0, start - OMC_RU_SPAN_LIMIT);
   let from = start;
   while (from > floor && !breakPattern.test(text[from - 1])) from -= 1;
-  if (from === floor) from = Math.min(start, omcRuWordStart(text, from));
+  if (from === floor) {
+    while (from > 0 && from < start && OMC_RU_WORD_CHAR.test(text[from - 1])) from += 1;
+  }
   const ceiling = Math.min(text.length, end + OMC_RU_SPAN_LIMIT);
   let to = end;
   while (to < ceiling && !breakPattern.test(text[to])) to += 1;
@@ -710,7 +705,7 @@ function hasActivationIntentNearKeyword(context, keyword) {
     new RegExp(`\\b(?:use|run|start|enable|activate|invoke|trigger|launch)\\b[^\\n]{0,28}\\b${escaped}\\b`, 'i'),
     // A Russian activation verb before an English mode name («запусти ralph»,
     // «включи autopilot»); a negated verb («не запускай ralph») does not count.
-    new RegExp(`(?<![\\p{L}\\p{N}_])(?<!(?<![\\p{L}\\p{N}_])не\\s+)(?:запуст|запуск|включ|вруб|активир|используй|юзай|стартуй|начни|начинай|подключ|давай|поехали|го(?![\\p{L}]))\\p{L}*[^\\n.!?]{0,28}(?<![\\p{L}\\p{N}_])${escaped}(?![\\p{L}\\p{N}_])`, 'iu'),
+    new RegExp(`(?<![\\p{L}\\p{N}_])(?<!(?<![\\p{L}\\p{N}_])не\\s+(?:(?:надо|нужно|стоит|следует|хочу|хотим|буду|будем|можно)\\s+)?)(?:запуст|запуск|включ|вруб|активир|используй|юзай|стартуй|начни|начинай|подключ|давай|поехали|го(?![\\p{L}]))\\p{L}*[^\\n.!?]{0,28}(?<![\\p{L}\\p{N}_])${escaped}(?![\\p{L}\\p{N}_])`, 'iu'),
     new RegExp(`\\b(?:fix|debug|investigate|resolve|handle|patch|address)\\b[^\\n]{0,28}\\b(?:issue|bug|problem|error)\\b[^\\n]{0,12}\\b(?:with|in)\\s+\\b${escaped}\\b`, 'i'),
 
   ];
@@ -905,8 +900,10 @@ function isInformationalKeywordContext(text, position, keywordLength, keywordTex
   const context = text.slice(start, end);
   // Russian informational intent counts for the mode names only; ultrathink and
   // other modifiers also appear in ordinary Russian questions.
+  const checkRussianIntent = omcRuIsModeKeyword(keywordText) &&
+    !(hasDirectInvocationPrefix(text, position) && text.slice(0, position).trim());
   const hasInformationalIntent = INFORMATIONAL_INTENT_PATTERNS.some((pattern) => pattern.test(context)) ||
-    (omcRuIsModeKeyword(keywordText) && OMC_RU_INFORMATIONAL_PATTERN.test(context));
+    (checkRussianIntent && OMC_RU_INFORMATIONAL_PATTERN.test(context));
   const hasStrongHelpQueryIntent = STRONG_HELP_QUERY_PATTERN.test(context);
   const lineBounds = getLineBounds(text, position);
   const line = text.slice(lineBounds.start, lineBounds.end);
@@ -977,9 +974,12 @@ function isInformationalKeywordContext(text, position, keywordLength, keywordTex
     // The same line rule in Russian, for the mode names only: a Russian help
     // request («ralph: что такое ralph?», «autopilot: расскажи, как устроен») or a
     // Russian question with no imperative stays informational.
-    if (omcRuIsModeKeyword(keywordText) &&
-      (OMC_RU_INFORMATIONAL_PATTERN.test(requestLine) || omcRuIsBareQuestion(requestLine, 0, 0))) {
-      return true;
+    if (checkRussianIntent) {
+      // «почини тесты и объясни, что изменилось» asks for work before a report.
+      const task = stripQuotedSpans(requestLine);
+      const report = task.search(/(?:\sи\s+|,\s*)(?:объясни|расскажи)(?:те)?(?=[\s,])/u);
+      if (report > 0 && OMC_RU_IMPERATIVE_PATTERN.test(task.slice(0, report))) return false;
+      if (OMC_RU_INFORMATIONAL_PATTERN.test(requestLine) || omcRuIsBareQuestion(requestLine, 0, 0)) return true;
     }
     return INFORMATIONAL_INTENT_PATTERNS.slice(1).some((pattern) => pattern.test(requestLine)) ||
       MULTILINGUAL_HELP_REQUEST_PATTERN.test(requestLine) ||
@@ -1002,7 +1002,7 @@ function isInformationalKeywordContext(text, position, keywordLength, keywordTex
       return true;
     }
     // A Russian question with no imperative only mentions the mode.
-    if (omcRuIsModeKeyword(keywordText) && omcRuIsBareQuestion(text, position, keywordLength)) {
+    if (checkRussianIntent && omcRuIsBareQuestion(text, position, keywordLength)) {
       return true;
     }
     if (hasActivationIntent) {
@@ -1114,6 +1114,11 @@ function hasActionableRalphKeyword(text, pattern) {
     if (match.index === undefined) {
       continue;
     }
+
+    // JS \b sees a boundary between Cyrillic and ASCII. Don't rescan the
+    // entire prompt for each embedded fragment of one Russian word.
+    if (match[0] === 'ralph' && /[а-яё]/iu.test(searchText[match.index - 1]) &&
+      /[а-яё]/iu.test(searchText[match.index + match[0].length])) continue;
 
     if (isInformationalKeywordContext(searchText, match.index, match[0].length, match[0])) {
       continue;
