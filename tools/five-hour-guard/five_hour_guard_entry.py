@@ -71,14 +71,24 @@ def run_by(command):
     return None, None
 
 
+def can_run(path):
+    """Whether the file at path is a program that can run. On Windows os.access(path, X_OK) only tells that the file exists, so the suffix
+    decides there (.exe and .com, the programs that CreateProcess starts); elsewhere the execute bit does."""
+    if not os.path.isfile(path):
+        return False
+    if os.name == 'nt':
+        return os.path.splitext(path)[1].lower() in ('.exe', '.com')
+    return os.access(path, os.X_OK)
+
+
 def file_problems(command):
     """The hook and the interpreter that a command of the shape `add` writes runs and that are not there: the shell test of such a command
     ends with status 0 for a missing file (fail-open), so the entry holds no call, without a word. A list of sentences; a relative path or
     one with a variable is not looked at, since only the session that runs it knows what it names."""
     python, hook = run_by(command)
     found = []
-    for what, path, mode, verb in (('hook', hook, os.R_OK, 'read'), ('interpreter', python, os.X_OK, 'run')):
-        if path and os.path.isabs(path) and '$' not in path and not (os.path.isfile(path) and os.access(path, mode)):
+    for what, path, ok, verb in (('hook', hook, lambda p: os.path.isfile(p) and os.access(p, os.R_OK), 'read'), ('interpreter', python, can_run, 'run')):
+        if path and os.path.isabs(path) and '$' not in path and not ok(path):
             found.append(f'its {what} {path} is missing or cannot be {verb}, so the entry lets every call through during a pause')
     return found
 

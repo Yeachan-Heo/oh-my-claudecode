@@ -29,6 +29,9 @@
 # --hook defaults to the hook script next to this script, --python to the interpreter that runs this script.
 import argparse, json, os, subprocess, sys, time
 
+sys.stdout.reconfigure(encoding='utf-8', errors='backslashreplace')
+sys.stderr.reconfigure(encoding='utf-8', errors='backslashreplace')
+
 MARK = 'five-hour-guard-hook.py'   # also in five_hour_guard_entry.py, which is loaded below
 
 ap = argparse.ArgumentParser()
@@ -51,7 +54,7 @@ def fail(msg):
 CFG = {}
 if A.config:
     try:
-        with open(A.config) as f:
+        with open(A.config, encoding='utf-8') as f:
             CFG = json.load(f)
         if not isinstance(CFG, dict):
             raise ValueError('not a JSON object')
@@ -148,7 +151,7 @@ def probe_hook(with_log=True):
     with tempfile.TemporaryDirectory(prefix='five-hour-guard-probe-') as d:
         pause, log = os.path.join(d, 'pause.json'), os.path.join(d, 'hook.log')
         now = time.time()
-        with open(pause, 'w') as f:
+        with open(pause, 'w', encoding='utf-8') as f:
             json.dump({'v': 2, 'paused': True, 'since': now, 'resume_at': now + 600, 'valid_until': now + 300, 'exclude': [], 'pid': os.getpid()}, f)
         probe_command = ENTRY.entry_command(pause, A.hook, A.python, log if with_log else None)   # the installed argument shape, nothing added: a hook may depend on the arguments it is given
         try:
@@ -162,7 +165,7 @@ def probe_hook(with_log=True):
             except OSError:
                 pass
             end = time.monotonic() + 60
-            while with_log and time.monotonic() < end and p.poll() is None and not (os.path.exists(log) and 'hold-start' in open(log).read()):
+            while with_log and time.monotonic() < end and p.poll() is None and not (os.path.exists(log) and 'hold-start' in open(log, encoding='utf-8').read()):
                 time.sleep(0.05)
             if not with_log:
                 time.sleep(0.5)
@@ -299,7 +302,7 @@ def run_once():
         for label, path in (('hook', A.hook), ('interpreter', A.python)):
             if not os.path.isfile(path):
                 fail(f'the {label} {path!r} does not exist: the entry would be written but the shell guard of the command would let every call through')
-        if not os.access(A.python, os.X_OK):
+        if not ENTRY.can_run(A.python):
             fail(f'the interpreter {A.python!r} is not executable: the shell guard of the command (`[ -x ... ]`) would let every call through')
         distinct = [('pause file', PAUSE_FILE), ('hook log', HOOK_LOG), ('settings file', SETTINGS), ('hook', A.hook), ('interpreter', A.python), ('configuration file', A.config),
                     ('settings tool script', os.path.abspath(__file__)), ('guard script', os.path.join(os.path.dirname(os.path.abspath(__file__)), 'five-hour-guard.py')),
@@ -326,7 +329,7 @@ def run_once():
             # the answer is computed from a random number that only a Python that runs the code can know: a wrapper that ignores its
             # arguments and exits 0 is not an interpreter
             nonce = int.from_bytes(os.urandom(4), 'big')
-            probe = subprocess.run([A.python, '-I', '-c', 'import json, math, os, sys, time, urllib.parse; compile(open(sys.argv[1]).read(), sys.argv[1], "exec"); print(int(sys.argv[2]) * 3 + 1)', A.hook, str(nonce)],
+            probe = subprocess.run([A.python, '-I', '-c', 'import json, math, os, sys, time, urllib.parse; compile(open(sys.argv[1], encoding="utf-8").read(), sys.argv[1], "exec"); print(int(sys.argv[2]) * 3 + 1)', A.hook, str(nonce)],
                                    capture_output=True, text=True, timeout=60)
         except (OSError, subprocess.TimeoutExpired) as e:
             fail(f'the interpreter {A.python!r} cannot run the hook: {e!r}')

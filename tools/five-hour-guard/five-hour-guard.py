@@ -30,6 +30,8 @@ of the same meaning wins over the file. No path is built into the code except th
   pause_command  optional  list: absolute path of a program and its arguments, run for as long as a pause lasts (see README.md)
 """
 import argparse, ctypes, datetime, fnmatch, glob, itertools, json, math, os, re, shlex, signal, stat, sys, time
+sys.stdout.reconfigure(encoding='utf-8', errors='backslashreplace')
+sys.stderr.reconfigure(encoding='utf-8', errors='backslashreplace')
 
 try:
     import fcntl
@@ -137,7 +139,7 @@ def load_config(path):
     if not path:
         return {}
     try:
-        with open(path) as f:
+        with open(path, encoding='utf-8') as f:
             cfg = load_json(f)
     except Exception as e:
         fail(f'cannot read configuration {path}: {e!r}')
@@ -527,7 +529,7 @@ def has_unsettled(text, settled):
 def is_directory(text, assigned):
     """Whether the text is an existing absolute directory in every way its parameters can be filled in (parameter_variants): a cd, pushd, -C,
     --directory or --chdir to anything else moves nothing that is known (it fails, or the command runs from another directory)."""
-    return all(os.path.isabs(variant) and os.path.isdir(variant) for variant in parameter_variants(text, assigned))
+    return all(os.path.isabs(path) and os.path.isdir(path) for path in map(msys_drive, parameter_variants(text, assigned)))
 
 
 def unsettled_entry(entry, here, settled):
@@ -543,6 +545,71 @@ def path_known(path_values, path_unknown, settled):
     in them has a value at this place (`settled`). Only then is every bare word after the program a name it may have, and the program a file the
     guard writes can shadow (session_dependent)."""
     return bool(path_values) and not path_unknown and not any((m.group(1) or m.group(2) or m.group(5)) not in settled for value in path_values for m in PARAMETER.finditer(value))
+
+
+def msys_drive(text):
+    """The text with a Git Bash drive read as the drive it names: the shell writes the drive C as /c/x (and /c alone), and Python reads /c/x on Windows
+    as a root-relative path, so it becomes C:/x (C:/ for /c). The same for every path that a word of a command or an entry of a PATH names
+    (word_files, session_dependent, the directories a command names, is_directory, path_entries, the PATH= words of a command). Any other text,
+    and every text on the other systems, is unchanged."""
+    if os.name != 'nt':
+        return text
+    m = re.fullmatch(r'/([A-Za-z])(/.*)?', text)
+    return f'{m.group(1).upper()}:{m.group(2) or "/"}' if m else text
+
+
+def path_entries(text):
+    """The entries of a PATH written in the text of a command or of settings.json (in the form settings_path gives it), split at ':' as the shell
+    splits them on every system. On
+    Windows the shell (Git Bash) writes a drive as /c/...: that entry is read as C:/... here, the form Python reads. Any other entry is kept
+    as it is, and unreadable_entry refuses the ones that start with a slash."""
+    return [msys_drive(d) for d in text.split(':')]
+
+
+def canon_name(name):
+    """The name that a key of the env of settings.json has in the environment of the hook process: on Windows every spelling of PATH (`Path`, `path`) is PATH, since MSYS maps such a key of the environment block to PATH when a process starts; elsewhere the name is unchanged (on POSIX `Path` and `PATH` are two variables). A NAME=value word of a command is not canonized: the shell that runs the command keeps the name as written."""
+    return 'PATH' if os.name == 'nt' and name.upper() == 'PATH' else name
+
+
+def hook_env(env):
+    """The `env` of settings.json as command_programs reads it: each name that is a shell name, with a list of its values. The PATH is settings_path of its
+    value. Each spelling that canon_name takes for PATH joins that PATH, so a PATH written as Path on Windows is the PATH of the hook too."""
+    found = {}
+    for k, v in (env.items() if isinstance(env, dict) else []):
+        if isinstance(k, str) and re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', k) and isinstance(v, str):
+            name = canon_name(k)
+            found.setdefault(name, []).append(settings_path(v) if name == 'PATH' else v)
+    return found
+
+
+def settings_path(text):
+    """The PATH that settings.json gives, in the form path_entries reads. On Windows its entries are split at os.pathsep (';', the form the system
+    writes), and each drive entry with a separator after the drive is written as /c/... as the shell writes it in the text of a command.
+    An entry with a colon that is not such a drive entry (`C:bin`, the working directory of that drive, which only the session knows; or a
+    colon in the middle of an entry) gets a backslash in front: path_entries would split it at the colon, and the backslash makes
+    unreadable_entry refuse the first piece. Elsewhere it is unchanged."""
+    if os.name != 'nt':
+        return text
+    entries = []
+    for d in text.split(os.pathsep):
+        m = re.fullmatch(r'([A-Za-z]):([\\/][^:]*)', d, re.DOTALL)
+        if m:
+            entries.append('/' + m.group(1).lower() + m.group(2).replace('\\', '/'))
+        elif ':' in d:
+            entries.append('\\' + d)
+        else:
+            entries.append(d)
+    return ':'.join(entries)
+
+
+def unreadable_entry(entry):
+    """On Windows an entry that starts with a slash or a backslash (after path_entries) is no drive: `/usr/bin` names a directory of the MSYS
+    tree, `\\x` one of the drive of the session, and `\\C` the working directory of drive C that settings_path marks for `C:bin` (the scan
+    places neither). A PATH with such an entry is not known. Always False elsewhere."""
+    return os.name == 'nt' and entry[:1] in ('/', '\\')
+
+
+WINDOWS_DRIVE = re.compile(r'(?:^|(?<=:))(?:[\\/]{2}[?.][\\/])?[A-Za-z]:(?=[/\\$]|$)')   # a drive at the start of a piece or of a PATH entry (after a colon), with the extended-length and device prefixes; the colon of a drive is followed by a separator, a parameter or the end
 
 
 def session_dependent(piece, runs, program, directories, named, moved, shell_known, settled, path_values, path_unknown, search, operand, unsettled=False):
@@ -561,7 +628,7 @@ def session_dependent(piece, runs, program, directories, named, moved, shell_kno
     `env A=x cmd` give A to `cmd` alone, and `unset A` takes it away): it is refused when what follows it in the word is empty or ends the path of a file the
     guard writes (`"$AUDIT"`, `$DIR/audit`); a word with something else after it is read as before. A piece that holds blanks is a quoted command
     (read as one), one that still holds a `$` has a parameter that is not decided here."""
-    path = os.path.expanduser(os.path.expandvars(piece))
+    path = msys_drive(os.path.expanduser(os.path.expandvars(piece)))   # (a Git Bash drive is the drive it names: msys_drive, as in word_files)
     if not path or len(path) > MAX_PATH_CHARS or '\0' in path or any(c.isspace() for c in path) or path[0] == '-' or re.match(r'[^/\\$]*=', path):
         return False   # (an option, or a NAME=value word: the value after the `=` is a piece of its own; `${NAME=word}` and `${NAME:=word}` are no such word)
     key = name_key
@@ -571,9 +638,21 @@ def session_dependent(piece, runs, program, directories, named, moved, shell_kno
     for m in PARAMETER.finditer(scan):
         name = m.group(1) or m.group(2) or m.group(5)
         if unknown(m):
-            if os.pathsep in scan[:m.start()] and not any(os.pathsep in out for out in written):   # a literal separator before the parameter (`/dir:$X`, the value of a PATH word): a file of the guard has none, so this piece is no file of the guard whatever the parameter gives, and the program word after it is read on its own (`PATH=/dir:$X audit`, `PATH=/dir:$X` with the parameter last)
-                continue
+            prefix = scan[:m.start()]
             rest = os.path.expandvars(scan[m.end():])
+            if os.name == 'nt':
+                if re.search(r'\$(?:\w+|\{[^{}]*\}):', prefix):
+                    return True   # a colon right after a parameter that is in front of this one (`$DRV:$X/audit`): the colon may be the drive colon that DRV gives, and what follows it is not decided here
+                if rest.startswith(':'):
+                    tail = rest[1:]
+                    if not tail or re.search(r'[$\\\'"*?\[\]{}]|\.\.|(?:^|:)[A-Za-z]:', tail):
+                        return True   # a colon right after a parameter is the drive colon that the parameter gives or a separator: what follows it is compared below only when it is a plain path (no quote, backslash, parameter, pattern, `..` or drive colon, which the scan cannot read the way the shell does)
+                    rest = tail   # a plain path after the colon names the file either way (`$X:/dir/audit`, a drive `C:/dir/audit`), so it is compared as on the other systems: `$X:/usr/bin` names no file of the guard and is no refusal here (a PATH with such an entry is unknown instead, see path_unknown)
+                if re.search(r'(?:^|:)[A-Za-z]:[^/\\$]', prefix):
+                    return True   # a colon after a letter that is no drive (`a:b$X`) cannot be told from a separator on Windows either: refused, as the rule for an undecidable colon
+                prefix = WINDOWS_DRIVE.sub('', prefix)   # a drive at the start of the piece or of a PATH entry is no separator, whatever follows it (`C:$X/audit`); a colon that is left after it still is one, the shell splits a PATH there
+            if ':' in prefix and not any(':' in os.path.splitdrive(out)[1] for out in written):   # a literal separator before the parameter (`/dir:$X`, the value of a PATH word; the shell splits a PATH at ':' on every system): a file of the guard has none, so this piece is no file of the guard whatever the parameter gives, and the program word after it is read on its own (`PATH=/dir:$X audit`, `PATH=/dir:$X` with the parameter last)
+                continue
             if not rest or any(out.endswith(key(rest)) for out in written):
                 return True
             if any(c in rest for c in '*?['):   # a pattern after the parameter (`$DIR/audit?`): the file of the guard ends with a name that the pattern matches
@@ -581,6 +660,16 @@ def session_dependent(piece, runs, program, directories, named, moved, shell_kno
                     return True
     if '$' in path:
         return False
+    if os.name == 'nt':
+        drive_relative = re.fullmatch(r'(?:[\\/]{2}[?.][\\/])?[A-Za-z]:(?![\\/])(.+)', path, re.DOTALL)   # `C:audit`, `C:sub/audit`, `C:` then `..` and a name: a path relative to the working directory of that drive, which only the session has
+        if drive_relative:
+            parts = [p for p in re.split(r'[\\/]+', drive_relative.group(1)) if p not in ('', '.')]
+            while parts and parts[0] == '..':
+                parts.pop(0)
+            if parts:
+                name = parts[-1] if '..' in parts else os.sep.join(parts)   # a `..` after a name: only the name is compared, as for a relative path (a link may lead elsewhere)
+                if any(out.endswith(os.sep + key(name)) for out in written):
+                    return True
     if os.sep in path or (os.altsep and os.altsep in path):
         if program and any(c in path for c in '*?['):   # a program path that is a pattern (`/tmp/hooks/audit?`): the shell runs the first file it matches, and a file of the guard that does not exist yet and matches it may sort first (the scan reads only the files that exist)
             # The pattern is split after its last separator before its first glob character: the directory part is resolved as the link-free
@@ -698,7 +787,7 @@ def word_files(word, directories, named=()):
     A word with `*`, `?` or `[` is also every file that the shell would expand it to (glob, at most MAX_COMMAND_PROGRAMS + 1 results: more is
     ScanIncomplete in the caller), as the word with a directory part or in each of `directories`. A word with a relative directory part (`./prog`,
     `sub/prog`) is also that path in each of `named`, the directories that the command names (the shell may run it from there)."""
-    word = os.path.expanduser(os.path.expandvars(word))
+    word = msys_drive(os.path.expanduser(os.path.expandvars(word)))   # (a Git Bash drive is the drive it names: msys_drive)
     if not word or len(word) > MAX_PATH_CHARS or '\0' in word:
         return []
     pattern = any(c in word for c in '*?[')
@@ -706,7 +795,7 @@ def word_files(word, directories, named=()):
     if os.sep in word or (os.altsep and os.altsep in word):
         found = [word]
         for path in [word] + ([] if os.path.isabs(word) else [os.path.join(d, word) for d in named]):
-            if path != word and os.path.lexists(path):
+            if path != word:   # (a relative word after a directory that the command names is that file in it whether or not it exists yet: a file of the guard that is not written yet is refused as the same path written absolutely)
                 found.append(path)
             if pattern:
                 found += list(itertools.islice(glob.iglob(path), cap))
@@ -888,7 +977,10 @@ def command_tokens(command, quoted=False):
         raise ScanIncomplete('command too long to scan')
     command = join_continuations(command)
     tokens = None
-    for text in dict.fromkeys([decode_ansi_c(command), command]):   # the command with its `$'...'` decoded first, then as written: a shell that has no such quote (dash) reads `$` and the text
+    decoded = decode_ansi_c(command)
+    for text in dict.fromkeys([decoded, command]):   # the command with its `$'...'` decoded first, then as written: a shell that has no such quote (dash) reads `$` and the text
+        if os.name == 'nt' and text == command and decoded != command and tokens is not None:
+            break   # on Windows the shell is Bash (Git Bash), which reads `$'...'` as a quote: the text as written would read the `$` in front of a drive letter (`$'C:/x'` gives `$C:/x`) as the parameter `$C`, and refuse a path that the decoded text names; only the decoded text is read there
         if not quoted:   # the text of a quoted word is not told apart from data (`echo "a #b file"`), so no comment is removed from it
             text = ENTRY.strip_comments(text)
         try:
@@ -1158,7 +1250,7 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
     clean = cd_text_words(command)   # the words and operators that stand in the text before the first character that CD_TEXT does not match: a cd whose operand is among them is read as it stands
     found = []
     assigned = {n: [own_value(n, x) for x in v] for n, v in (values or {}).items()}   # the NAME=value words of the whole command (and of the command it is quoted in)
-    given_path = [os.path.expanduser(os.path.expandvars(d)) for v in assigned.get('PATH', []) for variant in parameter_variants(v, assigned) for d in variant.split(os.pathsep)]   # the PATH that settings.json gives the hook processes: the guard does not have it, the shell of the hook looks a bare word up there
+    given_path = [os.path.expanduser(os.path.expandvars(d)) for v in assigned.get('PATH', []) for variant in parameter_variants(v, assigned) for d in path_entries(variant)]   # the PATH that settings.json gives the hook processes: the guard does not have it, the shell of the hook looks a bare word up there
     if any(mode in v for v in assigned.get('BASHOPTS', []) for mode in GLOB_MODES):   # the `env` of settings.json (and a BASHOPTS= word) gives the shell an option that changes what a pattern matches, whatever the text of the command says
         raise ScanIncomplete('BASHOPTS gives a shell option that changes what a glob pattern matches, which the scan does not model')
     settled = set(assigned)   # the names that have a value at the place that is looked at (settled_at below): the settings and the command it is quoted in, then what an assignment that stands alone (`A=x; cmd`) or after export, declare, typeset, readonly or local, and ${NAME:=word}, give from there on; an assignment in front of a command (`A=x cmd`, `env A=x cmd`) is that command's alone, but it stays a candidate for every word
@@ -1252,7 +1344,7 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
             known = len(operands) == 1 and starts[k] + operands[0] < clean and is_directory(words[operands[0]], assigned) and not (words[run] == 'pushd' and any(w.startswith('-') and not w.startswith('--') and 'n' in w for w in words[run + 1:]))   # (exactly one operand, which stands in the text that is read as it is (`starts[k] + operands[0] < clean`), a directory, and not `pushd -n`, which changes no directory)
             chain = counted and known and not defines   # (a target that is relative, `cd child`, is run from a directory that is not known, so it moves nothing that is known; a cd after `||`, a pipe or `|&` may not run or runs in a pipe, so it counts for nothing; a cd after `&&` counts only after a known cd, as `cd a && cd b` runs the second one only when the first succeeded; one whose target only the session knows, `cd "$DIR"`, moves to a place that is not known: nothing after it, a cd before it included, tells where a relative path is run from)
             prev_known = chain   # the next `&&` counts only after this known cd
-            src_dir = words[operands[0]] if counted and known and os.path.isabs(words[operands[0]]) and not re.search(r'[$`~{}*?\[\\]', words[operands[0]]) else None   # the literal absolute directory that this cd names: the shell is in it for the next simple command (a directory that a parameter, a `~` or a glob gives is not known)
+            src_dir = msys_drive(words[operands[0]]) if counted and known and os.path.isabs(msys_drive(words[operands[0]])) and not re.search(r'[$`~{}*?\[\\]', words[operands[0]]) else None   # the literal absolute directory that this cd names: the shell is in it for the next simple command (a directory that a parameter, a `~` or a glob gives is not known)
         else:
             prev_known = False   # any other simple command: a `&&` after it does not make a cd known
             src_dir = None
@@ -1284,7 +1376,7 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
             except ScanIncomplete:
                 continue   # more brace expansions than the scan reads: the word names no directory here; the program loop below reads it as its program (UnknownProgram, its name cannot be computed) or as an argument (ScanIncomplete)
             for piece in pieces:
-                directory = os.path.expanduser(os.path.expandvars(piece))
+                directory = msys_drive(os.path.expanduser(os.path.expandvars(piece)))
                 if directory and len(directory) <= MAX_PATH_CHARS and '\0' not in directory and os.path.isdir(directory):
                     for spelled in dict.fromkeys([directory, os.path.normpath(directory)]):   # (as written, and with its `..` cut lexically: bash does that for a cd, the system does not)
                         if spelled not in named and os.path.isdir(spelled):
@@ -1298,7 +1390,7 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
         clear_at = clear_index(head)   # env -i, env -, env --ignore-environment, env -u PATH: the environment and the PATH of the settings are cleared, and a PATH= word in front of that option is cleared with them
         head_path = [w[5:] for w in head[clear_at + 1:] if w.startswith('PATH=')]
         path_values = head_path if clear_at >= 0 else (assigned.get('PATH', []) if 'PATH' in settled_at[k][0] else []) + head_path   # the PATH of this simple command: the one that holds for the whole command, and its own PATH= words as written (a PATH= in front of another command is not its PATH; a `$PATH` in one is the PATH before the assignment, which the session has, so session_dependent reads it as a parameter that may have no value here)
-        raw_dirs = [d for v in path_values for variant in parameter_variants(v, assigned) for d in variant.split(os.pathsep)]   # the entries of that PATH, filled in with the values of its parameters
+        raw_dirs = [d for v in path_values for variant in parameter_variants(v, assigned) for d in path_entries(variant)]   # the entries of that PATH, filled in with the values of its parameters
         default_at = [i + 1 for i in range(len(words) - 1) if words[i] == 'command' and re.fullmatch(r'-[A-Za-z]*p[A-Za-z]*', words[i + 1]) and (prog is None or i + 1 < prog)]   # the -p that `command` takes: directly after it and in front of the program (`time -p command audit`: that -p is time's)
         default_path = bool(default_at)   # command -p searches the default PATH, not the one given
         default_prog = prog is not None and prog - 1 in default_at   # the program word itself follows `command -p` (`command -p audit`): it is looked up in the default path only; a program behind another wrapper (`command -p env audit`) is looked up on the PATH of the command, which env uses
@@ -1306,8 +1398,8 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
         redirected = redirect_words(words)
         clears_any = any((clears_environment(w) or unsets_path(words, i)) for i, w in enumerate(words) if i not in operands and i not in redirected)   # an option of env that clears the environment or the PATH anywhere in the command, also behind a wrapper that the scan does not take for the program (`timeout 5 env -i audit`): the default path is searched too; an operand of an option (`exec -a -i`) clears nothing
         unsettled = any(unsettled_entry(d, here, settled_at[k][prog if prog is not None else 0]) for d in raw_dirs)   # an entry of the PATH that the scan cannot fill in: this is what a file of the guard may name through (named_by_path), not the default path of `command -p`
-        path_unknown = default_path or code_later or unsettled   # a relative entry is relative to the directory of the session unless a cd or -C named one (here); `~` is the HOME of the session; a brace in an entry is a list that the shell expands into entries the scan does not read here, so it is not known
-        path_dirs = os.environ.get('PATH', os.defpath).split(os.pathsep) + [os.path.expanduser(os.path.expandvars(d)) for w in head if w.startswith('PATH=') for piece in word_pieces(w, assigned) if piece.startswith('PATH=') for d in piece[5:].split(os.pathsep)] + [os.path.expanduser(os.path.expandvars(d)) for d in raw_dirs] + given_path   # a PATH= word is filled in with the values of its parameters first, then split; raw_dirs: every entry of the PATH that holds for this simple command (a prefix, a standalone assignment, export, several assignments in turn, $PATH after a PATH given before it), so that a file of the guard in one of those directories is found or shadowed
+        path_unknown = default_path or code_later or unsettled or any(unreadable_entry(d) for d in raw_dirs + given_path)   # a relative entry is relative to the directory of the session unless a cd or -C named one (here); `~` is the HOME of the session; a brace in an entry is a list that the shell expands into entries the scan does not read here, so it is not known
+        path_dirs = os.environ.get('PATH', os.defpath).split(os.pathsep) + [msys_drive(os.path.expanduser(os.path.expandvars(d))) for w in head if w.startswith('PATH=') for piece in word_pieces(w, assigned) if piece.startswith('PATH=') for d in piece[5:].split(os.pathsep)] + [os.path.expanduser(os.path.expandvars(d)) for d in raw_dirs] + given_path   # a PATH= word is filled in with the values of its parameters first, then split; raw_dirs: every entry of the PATH that holds for this simple command (a prefix, a standalone assignment, export, several assignments in turn, $PATH after a PATH given before it), so that a file of the guard in one of those directories is found or shadowed
         directories = [''] + path_dirs + [c for d in path_dirs if d and not os.path.isabs(d) for n in named for c in entry_in(n, d)] + named   # a PATH=dir word adds its directories for every word of the simple command; a relative PATH entry is also looked up from each directory that the command names (`cd /dir; PATH=bin prog`)
         base = ([c for d in [os.path.expanduser(os.path.expandvars(d)) for d in raw_dirs] for c in ([d] if os.path.isabs(d) else [x for n in named for x in entry_in(n, d)])] if path_values else ([] if clear_at >= 0 else process_search_dirs()))   # the entries of the PATH of this simple command in the order the shell searches them (a relative one from each directory that the command names); without a PATH of its own the PATH of this process (variant B, see session_dependent), and none after env has cleared the environment
         if default_prog:   # `command -p audit`: the program is looked up in the default path of the system only
@@ -1338,9 +1430,9 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
                     raise UnknownProgram(str(e), search_dirs)
                 if index == prog:
                     wrapped = any(name in OPERAND_RUNNERS for name in names)
-                    operand_path = [os.path.expanduser(os.path.expandvars(d)) for w in words[prog + 1:] if w.startswith('PATH=') for d in w[5:].split(os.pathsep)]
+                    operand_path = [os.path.expanduser(os.path.expandvars(d)) for w in words[prog + 1:] if w.startswith('PATH=') for d in path_entries(w[5:])]
                     if wrapped and operand_path:   # `sudo env PATH=dir audit`, `timeout 5 env PATH=dir audit`: the operand is searched on a PATH that a word after the program gives, which this command does not show as its own (the operand is not read here); its directories are searched as for a name that cannot be read, and the command is not read to its end
-                        operand_unsettled = any(unsettled_entry(d, here, settled_at[k][index]) for w in words[prog + 1:] if w.startswith('PATH=') for d in w[5:].split(os.pathsep))   # only an entry the session may fill in can be the directory of a file of the program's name (an absolute entry with no parameter is known: `sudo env PATH=/usr/bin audit` names nothing)
+                        operand_unsettled = any(unsettled_entry(d, here, settled_at[k][index]) for w in words[prog + 1:] if w.startswith('PATH=') for d in path_entries(w[5:]))   # only an entry the session may fill in can be the directory of a file of the program's name (an absolute entry with no parameter is known: `sudo env PATH=/usr/bin audit` names nothing)
                         raise UnknownProgram('command runs an operand of a wrapper on a PATH given after the wrapper (`sudo env PATH=dir prog`), which the scan does not read as the PATH of the command: a file of the guard may be that program in one of its directories', [c for d in operand_path for c in ([d] if os.path.isabs(d) else [x for n in named for x in entry_in(n, d)])], [path for w in words[prog + 1:] if not w.startswith('PATH=') and not is_operator(w) for path in named_by_path(w)] if operand_unsettled else [])
             for piece in word_pieces(word, assigned):
                 program = piece in names
@@ -1412,11 +1504,10 @@ def registered_runtime_files():
     file cannot be read."""
     found = []   # the files of the entries first: a collision is reported with the label of the entry
     try:
-        with open(SETTINGS or default_settings()) as f:
+        with open(SETTINGS or default_settings(), encoding='utf-8') as f:
             data = load_json(f)
         entries = command_hooks(data.get('hooks', {}).get('PreToolUse', []))
-        env = data.get('env')   # the top-level env of settings.json reaches the hook processes, not this one: its values are values of the parameters of the commands
-        env = {k: [v] for k, v in env.items() if isinstance(k, str) and re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', k) and isinstance(v, str)} if isinstance(env, dict) else {}
+        env = hook_env(data.get('env'))   # the top-level env of settings.json reaches the hook processes, not this one: its values are values of the parameters of the commands
         SCANNED[0] = True   # the document was read and has the shape of a settings file: what the scan below finds is what it holds
         generated = [t for t in command_tokens(ENTRY.entry_command(PAUSE_FILE, BUNDLED_HOOK, sys.executable, hook_log_setting())) if not is_operator(t)]
         own_text = lambda command: ' '.join(w for w in re.findall(r'\S+', command) if w.strip('\'"') not in generated)   # the entry without the words the guard generates: its own paths name no file that the session may run
@@ -1663,7 +1754,7 @@ def parse_pause_command():
         return []
     if not isinstance(raw, list) or not all(isinstance(x, str) and x and '\0' not in x for x in raw):
         fail('"pause_command" must be a list of strings: the absolute path of a program, then its arguments')
-    if not (os.path.isabs(raw[0]) and os.path.isfile(raw[0]) and os.access(raw[0], os.X_OK)):
+    if not (os.path.isabs(raw[0]) and ENTRY.can_run(raw[0])):
         fail(f'the program of "pause_command" ({raw[0]}) is not the absolute path of an executable file')
     for word in raw:
         for label, path in written_files():
@@ -1757,7 +1848,7 @@ def append_line(path, text):
             st = None
         if st is not None and (stat.S_ISLNK(st.st_mode) or getattr(st, 'st_file_attributes', 0) & getattr(stat, 'FILE_ATTRIBUTE_REPARSE_POINT', 0)):
             raise OSError(f'{path} is a link: nothing is appended to it')
-    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0), 0o644)
+    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0) | getattr(os, 'O_BINARY', 0), 0o644)
     try:
         if stat.S_ISREG(os.fstat(fd).st_mode):
             os.write(fd, text.encode('utf-8', 'replace'))
@@ -1966,7 +2057,7 @@ def write_json(path, obj, no_clobber=False, replaces=None):
     # exclusive and without following links: another account that can write to the directory cannot redirect the write
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0), 0o644)
     try:
-        with os.fdopen(fd, 'w') as f:
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
             json.dump(obj, f)
         mine = file_identity(os.lstat(tmp))   # the new file, before anything is exchanged with it
         if no_clobber:
@@ -2028,7 +2119,7 @@ def load_state():
     pause kind is validated on its own (a weekly reset time can sit seven days ahead; the five-hour one not) and is kept
     only when it has the shape this guard writes. The entry lines of pauses not announced yet are kept the same way while the pause they name is in force in the loaded state too; a line of a pause the state does not hold (a leftover of an older build that kept the line past its pause) is dropped at the load, so a later pause of the same kind announces no line of a pause that never blocked calls."""
     try:
-        with open(STATE) as f:
+        with open(STATE, encoding='utf-8') as f:
             st = load_json(f)
         now = time.time()
         out = {'paused': False}
@@ -2124,7 +2215,7 @@ def load_cache():
     failure is raised. A file that is missing or cannot be opened is not repeated."""
     for attempt in range(CACHE_READ_TRIES):
         try:
-            with open(CACHE) as f:
+            with open(CACHE, encoding='utf-8') as f:
                 return load_json(f)
         except ValueError:
             if attempt == CACHE_READ_TRIES - 1:
@@ -2240,7 +2331,7 @@ def check_wiring(where):
         return
     LAST_WIRING_CHECK[0] = time.monotonic()
     try:
-        with open(SETTINGS) as f:
+        with open(SETTINGS, encoding='utf-8') as f:
             data = load_json(f)
         groups = data.get('hooks', {}).get('PreToolUse', [])
         entries = command_hooks(groups)
@@ -2284,7 +2375,7 @@ def live_owner():
     if LOCKING:
         return None
     try:
-        with open(PAUSE_FILE) as f:
+        with open(PAUSE_FILE, encoding='utf-8') as f:
             doc = load_json(f)
         owner, valid_until = doc.get('pid'), doc.get('valid_until') or 0
         return owner if owner != os.getpid() and valid_until > time.time() and pid_alive(owner) else None
@@ -2590,7 +2681,7 @@ def snapshot_usage(doc):
         text = json.dumps(strip_identity(doc), indent=2)
         name = f'usage-snapshot-{time.strftime("%Y%m%d-%H%M%S")}-{os.getpid()}-{os.urandom(4).hex()}'
         tmp = f'{directory}/{name}.tmp'
-        with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644), 'w') as f:
+        with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644), 'w', encoding='utf-8') as f:
             f.write(text)
         os.replace(tmp, f'{directory}/{name}.json')
         snapshots = sorted(glob.glob(f'{directory}/usage-snapshot-*.json'))
@@ -2654,9 +2745,11 @@ def pause_document_in_force():
         if not stat.S_ISREG(os.lstat(PAUSE_FILE).st_mode):
             return None
         fd = os.open(PAUSE_FILE, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0))
-        with os.fdopen(fd) as f:
+        with os.fdopen(fd, encoding='utf-8') as f:
             if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
                 return None
+            if not hasattr(os, 'O_NOFOLLOW') and not stat.S_ISREG(os.lstat(PAUSE_FILE).st_mode):
+                return None   # Windows: a link that replaced the file since the look is seen here
             doc = guard_pause_document(load_json(f))
     except (OSError, ValueError):
         return None
@@ -3128,9 +3221,11 @@ def is_guard_pause(path):
         if not stat.S_ISREG(os.lstat(path).st_mode):
             return False
         fd = os.open(path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0))
-        with os.fdopen(fd) as f:
+        with os.fdopen(fd, encoding='utf-8') as f:
             if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
                 return False
+            if not hasattr(os, 'O_NOFOLLOW') and not stat.S_ISREG(os.lstat(path).st_mode):
+                return False   # Windows: a link that replaced the file since the look is seen here
             return guard_pause_document(load_json(f)) is not None
     except Exception:
         return False
@@ -3232,7 +3327,7 @@ def test_pause():
             time.sleep(0.5)
     finally:
         try:
-            with open(PAUSE_FILE) as f:
+            with open(PAUSE_FILE, encoding='utf-8') as f:
                 ours = load_json(f).get('pid') == os.getpid()
         except Exception:
             ours = False

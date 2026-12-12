@@ -59,6 +59,8 @@ def pause_state():
         with os.fdopen(fd, 'rb') as f:
             if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
                 return None
+            if not hasattr(os, 'O_NOFOLLOW') and not stat.S_ISREG(os.lstat(PAUSE_FILE).st_mode):
+                return None   # Windows: no flag refuses a link at the open, so a link that replaced the file since the look is seen here
             raw = f.read(MAX_PAUSE_BYTES + 1)   # a regular file of any size (a mistaken path, a sparse file) is never read to its end
             if len(raw) > MAX_PAUSE_BYTES:
                 return None
@@ -124,7 +126,7 @@ def log(msg):
                 st = None
             if st is not None and (stat.S_ISLNK(st.st_mode) or getattr(st, 'st_file_attributes', 0) & getattr(stat, 'FILE_ATTRIBUTE_REPARSE_POINT', 0)):
                 return
-        fd = os.open(LOG, os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0), 0o644)
+        fd = os.open(LOG, os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0) | getattr(os, 'O_BINARY', 0), 0o644)
         try:
             if stat.S_ISREG(os.fstat(fd).st_mode):
                 os.write(fd, (time.strftime('%Y-%m-%d %H:%M:%S ') + msg + '\n').encode('utf-8', 'replace'))
@@ -249,6 +251,8 @@ def session_model(transcript_path):
         with os.fdopen(fd, 'rb') as f:
             if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
                 return None
+            if not hasattr(os, 'O_NOFOLLOW') and not stat.S_ISREG(os.lstat(transcript_path).st_mode):
+                return None   # Windows: a link that replaced the transcript since the look is seen here
             size = os.fstat(fd).st_size
             piece = TAIL_BYTES
             while True:
