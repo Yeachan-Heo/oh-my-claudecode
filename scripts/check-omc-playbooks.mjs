@@ -94,29 +94,40 @@ function parseFrontmatter(source, fence) {
   const fields = {};
   let collectingBases = false;
   let itemIndent;
+  let quote;
   for (const line of match[1].split(/\r?\n/)) {
     if (!line.trim()) continue;
-    if (line.trimStart().startsWith("#")) {
-      // A hash is scalar content until the block item's opening quote closes.
-      const last = collectingBases && fields.extends.at(-1);
-      if (!last || !/^["']/.test(last) || (last.length > 1 && last.endsWith(last[0]))) {
-        continue;
-      }
-    }
+    if (!quote && line.trimStart().startsWith("#")) continue;
     const kv = line.match(/^([A-Za-z][\w-]*):\s*(.*)$/);
     if (kv) {
       // Only an empty `extends:` can introduce a block sequence.
       collectingBases = fence === PLAYBOOK_FENCE && kv[1] === "extends" && kv[2] === "";
       itemIndent = undefined;
+      quote = undefined;
       fields[kv[1]] = collectingBases ? [] : kv[2];
     } else if (collectingBases) {
-      const item = line.match(/^( +)- +(.*)$/);
-      if (item && (itemIndent === undefined || item[1] === itemIndent)) {
+      const item = !quote && line.match(/^( *)- +(.*)$/);
+      const startsItem = item && (itemIndent === undefined || item[1] === itemIndent);
+      let text = (startsItem ? item[2] : line).trim();
+      // A separated hash starts a comment only outside a quoted scalar.
+      // Carry the quote across folded lines, including literal hash lines.
+      if (startsItem && /^["']/.test(text)) quote = text[0];
+      for (let i = startsItem && quote ? 1 : 0; i < text.length; i++) {
+        if (quote) {
+          if (quote === '"' && text[i] === "\\") i++;
+          else if (quote === "'" && text.startsWith("''", i)) i++;
+          else if (text[i] === quote) quote = undefined;
+        } else if (text[i] === "#" && (!i || /\s/.test(text[i - 1]))) {
+          text = text.slice(0, i).trimEnd();
+          break;
+        }
+      }
+      if (startsItem) {
         itemIndent = item[1];
-        fields.extends.push(item[2].trim());
+        fields.extends.push(text);
       } else if (fields.extends.length) {
         // Fold continuations before validating the name, without losing later items.
-        fields.extends[fields.extends.length - 1] += ` ${line.trim()}`;
+        fields.extends[fields.extends.length - 1] += ` ${text}`;
       } else {
         collectingBases = false;
       }

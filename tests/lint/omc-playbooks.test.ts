@@ -337,6 +337,30 @@ describe('check-omc-playbooks', () => {
     rmSync(root, { recursive: true, force: true });
   });
 
+  it.each([
+    '- tdd',
+    '  - tdd # base skill',
+    '  - "tdd" # base skill',
+    "  - 'tdd' # base skill",
+    '  - "tdd\n    " # base skill',
+  ])('accepts a block base written as %s', (item) => {
+    const { root, skillsRoot } = buildProject();
+    writePlaybook(root, 'base.md', `---\nextends:\n${item}\nwhen: Base skill.\n---\n\nBody.\n`);
+    const r = runChecker(root, skillsRoot);
+    expect(r.status, r.stderr).toBe(0);
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  it('keeps literal hashes while stripping trailing block comments', () => {
+    const { root, skillsRoot } = buildProject();
+    writePlaybook(root, 'hash.md', '---\nextends:\n- "tdd # literal" # note\n- tdd#suffix # note\nwhen: Bases.\n---\n\nBody.\n');
+    const r = runChecker(root, skillsRoot);
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain('invalid extended skill name "tdd # literal"');
+    expect(r.stderr).toContain('invalid extended skill name "tdd#suffix"');
+    rmSync(root, { recursive: true, force: true });
+  });
+
   it('validates continued block-list scalars and subsequent bases', () => {
     const { root, skillsRoot } = buildProject();
     writePlaybook(root, 'continued.md', '---\nextends:\n  - tdd\n    missing\n  - unknown-base\nwhen: Continued base.\n---\n\nBody.\n');
