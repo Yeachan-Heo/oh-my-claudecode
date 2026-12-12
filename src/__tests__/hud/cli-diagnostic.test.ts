@@ -65,6 +65,7 @@ describe('HUD CLI diagnostic (no stdin, no watch mode)', () => {
     vi.doMock('../../hud/state.js', () => ({
       initializeHUDState: vi.fn(async () => {}),
       readHudConfig: vi.fn(() => fakeConfig),
+      readHudConfigWithSettings: vi.fn(() => ({ config: fakeConfig, settings: null })),
       readHudState: vi.fn(() => null),
       getRunningTasks: vi.fn(() => []),
       writeHudState: vi.fn(() => true),
@@ -75,6 +76,7 @@ describe('HUD CLI diagnostic (no stdin, no watch mode)', () => {
       readUltraworkStateForHud: vi.fn(() => null),
       readPrdStateForHud: vi.fn(() => null),
       readAutopilotStateForHud: vi.fn(() => null),
+      readJevStateForHud: vi.fn(() => null),
     }));
 
     vi.doMock('../../hud/usage-api.js', () => ({ getUsage: vi.fn(async () => null) }));

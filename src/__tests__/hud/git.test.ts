@@ -106,6 +106,7 @@ describe('git elements', () => {
       const result = renderGitRepo();
       expect(result).toContain('repo:');
       expect(result).toContain('my-repo');
+      expect(result!.replace(/\x1b\[[0-9;]*m/g, '')).toBe('repo:[my-repo]');
     });
 
     it('returns null when repo not available', () => {
@@ -190,6 +191,12 @@ describe('git elements', () => {
       expect(result).toContain('main');
     });
 
+    it('wraps the branch name in brackets so double-click selects only the name', () => {
+      mockExecFileSync.mockReturnValue('feature/x-1\n');
+      const plain = renderGitBranch()!.replace(/\x1b\[[0-9;]*m/g, '');
+      expect(plain).toBe('branch:[feature/x-1]');
+    });
+
     it('returns null when branch not available', () => {
       mockExecFileSync.mockImplementation(() => {
         throw new Error('Not a git repository');
@@ -216,6 +223,7 @@ describe('git elements', () => {
       expect(result).toContain('feature-x');
       expect(result).toContain('wt:');
       expect(result).toContain('my-wt');
+      expect(result!.replace(/\x1b\[[0-9;]*m/g, '')).toBe('branch:[feature-x] wt:[my-wt]');
     });
 
     it('does not show worktree suffix in normal repo', () => {

@@ -10,6 +10,9 @@
 5. [Agent Templates](#agent-templates)
 6. [Autopilot](#autopilot)
 7. [lookout](#lookout)
+8. [Task List](#task-list)
+9. [Team Task Escalation Marker](#team-task-escalation-marker)
+10. [Provider Session Slots and the Pool Hold](#provider-session-slots-and-the-pool-hold)
 
 ---
 
@@ -666,3 +669,90 @@ Optional environment variables to customize heavy-mode suppression in active tas
 - Script: `scripts/keyword-detector.mjs`
 - Config keys read: `taskSizeDetection.enabled`, `taskSizeDetection.suppressHeavyModesForSmallTasks`, `taskSizeDetection.smallWordLimit`, `taskSizeDetection.largeWordLimit`
 - See `HOOKS.md` [Task size: heavy-mode suppression](HOOKS.md#task-size-heavy-mode-suppression) for full behavior documentation
+
+## Jev Model Routing: Named Models
+
+Optional switch for the active `model-routing` point (`OMC_JEV=model-routing:active`). By default Jev is asked only about Task/Agent calls whose model is `haiku`, `sonnet` or `opus`.
+
+### Variables
+
+| Variable | Default | Behavior |
+|----------|---------|----------|
+| `OMC_JEV_MODEL_ROUTING_NAMED_MODELS` | unset | Set to `1` or `true` to ask about calls whose model (the call's own, an `agents.<name>.model` override, or the `model:` of a plugin, project or user agent definition) is none of `haiku`, `sonnet` or `opus`, such as `fable` or a model of another provider. Where the provider is not Claude, or `forceInherit` is on, the named model stays unless the provider maps the tier Jev picks natively; only the effort is set then. |
+
+### Implementation
+
+- Script: `scripts/pre-tool-enforcer.mjs` (`recordModelRoutingShadow`)
+- See `HOOKS.md` [Model routing: what Jev sees and which calls are asked](HOOKS.md#model-routing-what-jev-sees-and-which-calls-are-asked) for the full behavior and the provider check
+
+---
+
+## Task List
+
+Opt-in task lists of agents: an MCP tool the agent sends its list to, and a `PostToolUse` hook that saves the list of every agent. Off unless `OMC_TASK_LIST=1`; without it the tool does not exist and the hook writes nothing.
+
+### API
+
+- Tool: `taskListTool` (`task_list`, `src/tools/task-list-tools.ts`). Arguments: `items` (the whole list: `content`, `status` of `pending`, `in_progress` or `completed`, optional `note`), or `advance`, `done` (1-based numbers) or `start` (a 1-based number), as in `update_plan`. The tool checks the shape of the call and confirms it; it stores nothing itself.
+- Registered, when `OMC_TASK_LIST=1` is set as the module or the server loads, in the standalone MCP server, in the in-process server (`omcToolsServer`, `createOmcSession()`) and in the `allCustomTools` aggregate that `omc capabilities` reports. `OMC_DISABLE_TOOLS=task-list` hides it again in the two MCP servers.
+- Storage and hook: `scripts/lib/jev-task-list.mjs` (`recordListCall`, `readList`, `syncList`, `sweep`, `nextList`, `updateShape`, `listPath`), entry point `scripts/jev-task-list-state.mjs` (and `scripts/jev-task-list-batch.mjs`, which logs one row per batch). The hooks are not registered in `hooks/hooks.json`; register them yourself (see HOOKS.md).
+
+### Storage model
+
+- One file per agent and session: `<log dir>/lists/<session id>/<agent id or main>.json`. `<log dir>` is `OMC_TASK_LIST_LOG_DIR` or `<state root>/state/task-list`, the state root of the project of the call (`OMC_STATE_DIR`, worktrees and a workspace marker apply).
+- Every list call is first written as one event file in `<key>.events/` (no lock), then folded into the list file under a lock; the list is what the events give when they are replayed in the order of their calls, so a hook that was held up cannot put an older list over a newer one. Task ownership of the built-in `Task*` tools is kept in `_task/<id>.json`.
+- A list keeps its newest 50 tasks; every text is masked and cut (the tool refuses a content or note over 2000 characters). Session directories idle for 7 days are removed by an hourly sweep that moves a directory aside before it judges it and merges it back when it is in use.
+- Every function fails open: it returns `null` or `false` and never breaks the hook.
+
+### Rules
+
+- The list is what the agent itself sent to a list tool; nothing here judges the work.
+- Details, the event journal, retention and the log files: [HOOKS.md](./HOOKS.md#task-list-scriptslibjev-task-listmjs). Tool and enablement: [REFERENCE.md](./REFERENCE.md).
+
+---
+
+## Team Task Escalation Marker
+
+A worker that cannot go on with a team task can say so in the first line of its terminal text: `ESCALATE: <lane>`. The task then records the lane, so the leader and other internal consumers can route the task without parsing free text.
+
+### Types
+
+- `TeamTaskEscalation` (`src/team/types.ts`, exported from the `oh-my-claudecode/team` entry point like `TeamTaskV2`): `lane` (the text after the marker, trimmed), `source` (always `terminal_result`) and `recorded_at` (ISO time of the transition).
+- `TeamTaskV2.escalation?: TeamTaskEscalation`: set on the task file by the terminal transition (`src/team/state/tasks.ts`, `extractEscalationLane`).
+
+### Marker contract
+
+- The marker counts only on the first non-empty line of the text, after optional leading white space: `ESCALATE:`, optional white space, then a lane. Blank lines before the marker are skipped; the lane is the rest of that line, trimmed, and may itself hold colons.
+- A marker on a later line, a marker without a lane or with a blank lane, and text that is not a string record nothing.
+
+### Terminal transitions
+
+- A transition to `completed` reads the marker from `result`; a transition to `failed` reads it from `error`. Each terminal transition replaces the field: a transition whose text has no valid marker clears an `escalation` an earlier transition recorded. Transitions to other statuses leave it unchanged.
+- The marker changes nothing else: the task still ends `completed` or `failed` and the claim is released as before.
+---
+
+## Provider Session Slots and the Pool Hold
+
+Machine-wide limit on concurrently running provider sessions, and the hold that keeps the pool blocked while a limit
+pause lasts (`scripts/provider/lib/slots.cjs`; state files under `<stateDir>/slots/`). Consumed by
+`scripts/provider/provider-slot-hold.cjs` (the pool holder), `provider-launch.cjs` and `provider-worker.cjs` (session
+starts), `provider-task.cjs` (read-only start check); operator documentation in
+[PROVIDER-WORKERS.md](./PROVIDER-WORKERS.md).
+
+### API
+
+- `sessionLimit(profile)`: the validated `profile.limits.maxSessions` (an integer from 1 to 1024), a `ProfileError` for anything else.
+- `acquireSlot(profile, env)`: takes a session slot for this process, waiting up to `profile.limits.slotWaitMs` for one to free.
+- `tryAcquireSlot(dir, limit, ownSlots?)`: one atomic take under the slot lock; null when the lock is busy, a live pause marker of another holder stands, or no slot is free.
+- `releaseSlot(file)`: removes the slot file when it belongs to this pid.
+- `holdSlots(dir, limit)`: takes and holds every free session slot for this process while it runs, the pool holder of a limit pause. The pause is claimed at the start and unmarked at the release; `take()` retries a claim the directory refused and throws while the marker does not stand, so the holder never holds slots without the pause being visible to regular takers; `release()` removes the marker and frees exactly the slots this holder took.
+- `claimPause(dir)`: publishes the pause marker of this holder (`.pause-<pid>` with `{ pid, ts, start }`, where `start` is the start identity of the holder's process, see the rules) under the slot lock, so a claim is serialized with every slot write and never lands inside an open critical section of a taker. Returns whether the write landed; when the lock does not come within a few passes, or a directory or an unwritable file sits at the predictable path, the claim is left to the retry of the holder's next pass (holdSlots re-claims on every take).
+- `pauseInForce(dir)`: read-only scan of the live pause markers (this pid, or a live holder whose start identity no read names another life of; the slot age limit judges only markers that name no identity); removes nothing.
+- `startIdentities(pids)`, `namesAnotherLife(record, current)`: the start identities of a set of pids read with one probe of the platform (null where an identity cannot be read), and the rule that judges a record by them (another life only when a read identity differs from the one the record names); the read-only start check of `provider-task` judges the slot files with the same two.
+
+### Rules
+
+- A live marker of another holder keeps every regular taker from a slot, also when a slot is free; the holder itself is exempt while its own marker stands, so the pool stays held between the holder's refill passes.
+- Markers of dead holders, of holders past the age limit that name no identity, and of holders whose start names another life of their pid are cleaned up by the next taker: every marker is validated on its own freshly read content at cleanup time, so the pool unlocks itself after a holder that died without its release, and the live set a taker reads back is scanned after that cleanup, so a marker published while the taker read the directory refuses it instead of being missed.
+- A marker or a slot file may name the start identity of its process (field 22 of `/proc/<pid>/stat` on Linux, the start time `ps` reports on macOS, the .NET start time ticks on Windows; null where no identity is readable): it stands until an identity read at the named pid names another start, so a recycled pid neither keeps a dead pause in force nor inherits the exemption of its previous life, and a slot of a recycled pid frees the capacity again. An identity the reader cannot read back (a probe that fails or times out, a procfs that hides the pid) proves nothing: the record is then judged by the pid alone, so a failed probe never deletes the marker of a live holder or frees the slot of a live session. A scan reads the identities of all records it judges with one probe of the platform (`startIdentities`), so the critical section under the slot lock stays within a few probe timeouts however many slots stand. Records without the field, from an older writer or a host where no identity is readable, are judged by the pid alone, and only they by the slot age limit: a record that names the start of its owner stands as long as the owner lives in that life, however old it is, so a pause held for weeks (the weekly pause the guard extends at successive resets) does not age out under a holder that keeps running.
+- The holder command (`provider-slot-hold`) is in the default blocked commands of the worker Bash guard (`guard.blockedCommands`), so a worker cannot run the holder and keep the pool blocked with a live stdin.

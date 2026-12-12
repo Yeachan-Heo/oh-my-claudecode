@@ -13,6 +13,7 @@
  * - Magic keywords: Special triggers for enhanced behaviors
  */
 
+import { resolve } from 'node:path';
 import { loadConfig, findContextFiles, loadContextFromFiles } from './config/loader.js';
 import { getAgentDefinitions, omcSystemPrompt } from './agents/definitions.js';
 import { getDefaultMcpServers, toSdkMcpFormat } from './mcp/servers.js';
@@ -233,7 +234,7 @@ export {
 export interface OmcOptions {
   /** Custom configuration (merged with loaded config) */
   config?: Partial<PluginConfig>;
-  /** Working directory (default: process.cwd()) */
+  /** Directory for project config, context, and SDK execution (default: process.cwd()) */
   workingDirectory?: string;
   /** Skip loading config files */
   skipConfigLoad?: boolean;
@@ -252,6 +253,7 @@ export interface OmcSession {
   /** The query options to pass to Claude Agent SDK */
   queryOptions: {
     options: {
+      cwd: string;
       systemPrompt: string;
       agents: Record<string, { description: string; prompt: string; tools?: string[]; model?: string }>;
       mcpServers: Record<string, { command: string; args: string[] }>;
@@ -297,17 +299,19 @@ export interface OmcSession {
  * ```
  */
 export function createOmcSession(options?: OmcOptions): OmcSession {
+  const workingDirectory = resolve(options?.workingDirectory ?? process.cwd());
+
   // Load configuration
-  const loadedConfig = options?.skipConfigLoad ? {} : loadConfig();
+  const loadedConfig = options?.skipConfigLoad ? {} : loadConfig(workingDirectory);
   const config: PluginConfig = {
     ...loadedConfig,
     ...options?.config
   };
 
   // Find and load context files
+  const contextFiles = findContextFiles(workingDirectory);
   let contextAddition = '';
   if (!options?.skipContextInjection && config.features?.autoContextInjection !== false) {
-    const contextFiles = findContextFiles(options?.workingDirectory);
     if (contextFiles.length > 0) {
       contextAddition = `\n\n## Project Context\n\n${loadContextFromFiles(contextFiles)}`;
     }
@@ -378,7 +382,7 @@ export function createOmcSession(options?: OmcOptions): OmcSession {
   const state: SessionState = {
     activeAgents: new Map(),
     backgroundTasks: [],
-    contextFiles: findContextFiles(options?.workingDirectory)
+    contextFiles
   };
 
   // Create background task manager
@@ -387,6 +391,7 @@ export function createOmcSession(options?: OmcOptions): OmcSession {
   return {
     queryOptions: {
       options: {
+        cwd: workingDirectory,
         systemPrompt,
         agents,
         mcpServers: {

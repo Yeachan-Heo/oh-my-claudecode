@@ -1,14 +1,9 @@
-/**
- * `omc doctor team-routing` — probe configured /team role-routing providers.
- *
- * Iterates every unique provider referenced by `team.roleRouting` (falling back
- * to `claude` when config is empty) and checks CLI presence on PATH.
- * Emits warnings (not errors) for missing binaries — AC-11.
- */
+/** Check configured team providers and report launch failures as diagnostic warnings. */
 
 import { colors } from '../utils/formatting.js';
 import { loadConfig } from '../../config/loader.js';
-import { probeCli } from '../../team/cli-detection.js';
+import { probeTeamCli } from '../../team/cli-detection.js';
+import { getCliBinaryName } from '../../team/model-contract.js';
 import type { TeamRoleProvider } from '../../shared/types.js';
 
 interface ProviderProbe {
@@ -20,22 +15,8 @@ interface ProviderProbe {
   error?: string;
 }
 
-const PROVIDER_BINARY: Record<TeamRoleProvider, string> = {
-  claude: 'claude',
-  codex: 'codex',
-  gemini: 'gemini',
-  grok: 'grok',
-  cursor: 'cursor-agent',
-  antigravity: 'agy',
-};
-
 function probeProvider(provider: TeamRoleProvider): ProviderProbe {
-  const binary = PROVIDER_BINARY[provider];
-  return {
-    provider,
-    binary,
-    ...probeCli(binary),
-  };
+  return { provider, binary: getCliBinaryName(provider), ...probeTeamCli(provider) };
 }
 
 function collectConfiguredProviders(): Set<TeamRoleProvider> {
@@ -78,7 +59,6 @@ export async function doctorTeamRoutingCommand(options: { json?: boolean }): Pro
       ),
     );
   } else {
-    const claudeFound = probes.some((probe) => probe.provider === 'claude' && probe.found);
     console.log(colors.bold('Team role routing — provider CLI probe'));
     for (const p of probes) {
       if (p.found) {
@@ -86,26 +66,17 @@ export async function doctorTeamRoutingCommand(options: { json?: boolean }): Pro
         const version = p.version ? ` (${p.version})` : p.error ? ' (version unavailable)' : '';
         console.log(`  ${colors.green('✓')} ${p.provider}${resolvedPath}${version}`);
       } else {
-        const fallback = p.provider === 'claude'
-          ? 'orchestrator/fallback unavailable'
-          : claudeFound
-            ? `/team tasks routed to ${p.provider} can fall back to Claude`
-            : 'no available Claude fallback';
-        console.log(`  ${colors.yellow('⚠')} ${p.provider}: not found on PATH — ${fallback}`);
+        console.log(
+          `  ${colors.yellow('⚠')} ${p.provider}: unavailable for /team workers — ${p.error ?? 'provider preflight failed'}`,
+        );
       }
     }
     if (missing.length === 0) {
       console.log(colors.green('\nAll configured providers are available.'));
-    } else if (!claudeFound) {
-      console.log(
-        colors.yellow(
-          `\n${missing.length} provider${missing.length === 1 ? '' : 's'} missing (warn only — no available Claude fallback; orchestrator/fallback unavailable).`,
-        ),
-      );
     } else {
       console.log(
         colors.yellow(
-          `\n${missing.length} provider${missing.length === 1 ? '' : 's'} missing (warn only — /team can fall back to Claude).`,
+          `\n${missing.length} unavailable provider${missing.length === 1 ? '' : 's'}. Team startup fails if a worker selects an unavailable provider. Check its CLI setup or update team.roleRouting.`,
         ),
       );
     }

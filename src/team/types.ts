@@ -86,6 +86,13 @@ export interface TeamTaskDelegationComplianceEvidence {
   recorded_at: string;
 }
 
+/** Recorded when a terminal result or error starts with an `ESCALATE: <lane>` line. */
+export interface TeamTaskEscalation {
+  lane: string;
+  source: 'terminal_result';
+  recorded_at: string;
+}
+
 export interface TeamTaskDelegationPlan {
   mode: TeamTaskDelegationMode;
   max_parallel_subtasks?: number;
@@ -126,6 +133,7 @@ export interface TeamTask {
   completed_at?: string;
   delegation?: TeamTaskDelegationPlan;
   delegation_compliance?: TeamTaskDelegationComplianceEvidence;
+  escalation?: TeamTaskEscalation;
   recovery_reservation?: TeamTaskRecoveryReservation;
   recovery_adoption?: TaskRecoveryAdoption;
 }
@@ -221,7 +229,7 @@ export type RecoverDeadWorkerV2Error =
   | 'worker_liveness_unknown' | 'recovery_checkpoint_missing' | 'recovery_checkpoint_malformed'
   | 'recovery_checkpoint_ambiguous' | 'recovery_checkpoint_stale' | 'task_requeue_failed'
   | 'launch_metadata_incomplete' | 'launch_descriptor_unresolvable' | 'spawn_failed'
-  | 'startup_ack_timeout' | 'worker_activation_failed' | 'worker_cleanup_incomplete' | 'auto_merge_unavailable'
+  | 'startup_ack_timeout' | 'worker_activation_failed' | 'worker_startup_not_ready' | 'worker_cleanup_incomplete' | 'auto_merge_unavailable'
   | 'stale_state_revision' | 'config_commit_failed';
 
 export interface RecoverDeadWorkerV2OutcomeBase {
@@ -288,6 +296,8 @@ export interface TeamRecoveryAttempt {
   phase: 'reserved' | 'requeued' | 'ready' | 'active' | 'services_pending' | 'adopted' | 'failed';
   /** Pane identity of the worker before a recovery replaces its config row. */
   original_pane_id?: string;
+  /** Set on last_recovery when the owner ended the request at its deadline. */
+  failure_reason?: 'recovery_request_timeout';
   state_revision: number;
   created_at: string;
   updated_at: string;

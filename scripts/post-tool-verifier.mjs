@@ -13,6 +13,7 @@ import { basename, join, dirname, resolve } from 'path';
 import { homedir, tmpdir } from 'os';
 import { fileURLToPath, pathToFileURL } from 'url';
 import { getClaudeConfigDir } from './lib/config-dir.mjs';
+import { choiceOf, scoreOf } from './lib/jev-answers.mjs';
 import { encodeProjectPath } from './lib/encode-project-path.mjs';
 import { resolveOmcStateRoot } from './lib/state-root.mjs';
 import { readStdin } from './lib/stdin.mjs';
@@ -20,8 +21,14 @@ import { resolveContextPercent } from './lib/context-usage.mjs';
 import { BOUNDED_GIT_TIMEOUT_MS } from './lib/bounded-git-timeout.mjs';
 import { recordJevApplied, recordJevShadow, setJevHookContext, setJevSessionId } from './lib/jev-shadow.mjs';
 import { initializeRalphStateForSkill } from './lib/ralph-startup.mjs';
+import { JEV_POINTS } from './lib/jev-points.mjs';
+import { loadContextText } from './lib/context-text-loader.mjs';
 
 const SKIP_HOOKS = (process.env.OMC_SKIP_HOOKS || '').split(',').map(s => s.trim());
+
+// Opt-in text cleaning (OMC_CONTEXT_TEXT_SANITIZE=1 or true). The module is loaded by main() only when the switch is on,
+// so with the switch off the messages below are the ones this hook always produced.
+let contextText = null;
 const HOOK_DISABLED =
   process.env.DISABLE_OMC === '1' ||
   process.env.DISABLE_OMC === 'true' ||
@@ -31,18 +38,7 @@ const DEFAULT_AGENT_OUTPUT_ANALYSIS_LIMIT = 12_000;
 const DEFAULT_AGENT_OUTPUT_SUMMARY_LIMIT = 360;
 const DEFAULT_PREEMPTIVE_COOLDOWN_MS = 60_000;
 
-const CONTEXT_PRUNING_QUESTIONS = {
-  staleness: {
-    type: 'score',
-    instructions: 'How stale is this context candidate?',
-    criteria: {
-      fresh: 'Fresh — keep',
-      recent: 'Recent',
-      aging: 'Aging',
-      stale: 'Stale — prune candidate',
-    },
-  },
-};
+const CONTEXT_PRUNING_QUESTIONS = JEV_POINTS['context-pruning'].variants.script.questionSets[0];
 
 const STALENESS_LABELS = Object.keys(CONTEXT_PRUNING_QUESTIONS.staleness.criteria);
 
@@ -55,12 +51,10 @@ const STALENESS_LABELS = Object.keys(CONTEXT_PRUNING_QUESTIONS.staleness.criteri
  */
 function stalenessLabelOf(answer) {
   if (answer?.type !== 'score') return undefined;
-  const choice = typeof answer.choice === 'string' ? answer.choice.toLowerCase() : undefined;
+  const choice = choiceOf(answer);
   if (choice !== undefined && STALENESS_LABELS.includes(choice)) return choice;
-  const { score } = answer;
-  if (typeof score !== 'number' || !Number.isFinite(score)) return undefined;
-  if (score < 0 || score > STALENESS_LABELS.length - 1) return undefined;
-  return STALENESS_LABELS[Math.round(score)];
+  const score = scoreOf(answer, 0, STALENESS_LABELS.length - 1);
+  return score === undefined ? undefined : STALENESS_LABELS[Math.round(score)];
 }
 
 function readPositiveIntegerEnv(name, fallback) {
@@ -227,16 +221,32 @@ if (!HOOK_DISABLED) {
   } catch {}
 }
 
+// Maps keyed by ids from the hook payload (session ids, tool names) have no prototype, and an entry is read as an own key only:
+// an id such as __proto__, constructor or toString is an entry of its own, and a write never changes Object.prototype.
+function isRecord(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function plainMap(value) {
+  return Object.assign(Object.create(null), isRecord(value) ? value : {});
+}
+
 // Load session statistics
 function loadStats() {
   try {
     if (existsSync(STATE_FILE)) {
-      return JSON.parse(readFileSync(STATE_FILE, 'utf-8'));
+      const stats = JSON.parse(readFileSync(STATE_FILE, 'utf-8'));
+      const sessions = plainMap(stats.sessions);
+      // An entry that is not an object stays as it is: updateStats starts that session afresh, as it did before.
+      for (const id of Object.keys(sessions)) {
+        if (isRecord(sessions[id])) sessions[id] = { ...sessions[id], tool_counts: plainMap(sessions[id].tool_counts) };
+      }
+      return { ...stats, sessions };
     }
   } catch (e) {
     debugLog('Failed to load stats:', e.message);
   }
-  return { sessions: {} };
+  return { sessions: Object.create(null) };
 }
 
 // Save session statistics
@@ -255,9 +265,9 @@ function saveStats(stats) {
 function updateStats(toolName, sessionId) {
   const stats = loadStats();
 
-  if (!stats.sessions[sessionId]) {
+  if (!Object.hasOwn(stats.sessions, sessionId) || !isRecord(stats.sessions[sessionId])) {
     stats.sessions[sessionId] = {
-      tool_counts: {},
+      tool_counts: Object.create(null),
       last_tool: '',
       total_calls: 0,
       started_at: Math.floor(Date.now() / 1000)
@@ -265,7 +275,7 @@ function updateStats(toolName, sessionId) {
   }
 
   const session = stats.sessions[sessionId];
-  session.tool_counts[toolName] = (session.tool_counts[toolName] || 0) + 1;
+  session.tool_counts[toolName] = (Object.hasOwn(session.tool_counts, toolName) ? session.tool_counts[toolName] : 0) + 1;
   session.last_tool = toolName;
   session.total_calls = (session.total_calls || 0) + 1;
   session.updated_at = Math.floor(Date.now() / 1000);
@@ -275,7 +285,7 @@ function updateStats(toolName, sessionId) {
     sessionEntries
       .filter(([id]) => id !== sessionId)
       .sort(([, left], [, right]) =>
-        (right.updated_at || right.started_at || 0) - (left.updated_at || left.started_at || 0)
+        (right?.updated_at || right?.started_at || 0) - (left?.updated_at || left?.started_at || 0)
       )
       .slice(MAX_SESSION_STATS - 1)
       .forEach(([id]) => delete stats.sessions[id]);
@@ -1037,10 +1047,19 @@ function getAgentCompletionSummary(directory, quietLevel = QUIET_LEVEL, sessionI
 
       const parts = [];
       if (quietLevel < 2 && running.length > 0) {
-        parts.push(`Running: ${running.length} [${running.map(a => a.agent_type.replace('oh-my-claudecode:', '')).join(', ')}]`);
+        if (contextText) {
+          // Names are identifiers: each is written exactly (escaped, not cleaned; a written form over 80 characters is replaced by
+          // a notice). At most 10 are listed, the rest as "+N more".
+          const names = running.map(a => contextText.escapeIdentifier(String(a.agent_type ?? '').replace('oh-my-claudecode:', ''), 80) || 'unknown');
+          const shown = names.slice(0, 10);
+          const more = names.length > shown.length ? `, +${names.length - shown.length} more` : '';
+          parts.push(`Running: ${running.length} [${shown.join(', ')}${more}]`);
+        } else {
+          parts.push(`Running: ${running.length} [${running.map(a => String(a.agent_type ?? '').replace('oh-my-claudecode:', '') || 'unknown').join(', ')}]`);
+        }
       }
-      if (quietLevel < 2 && completed > 0) parts.push(`Completed: ${completed}`);
-      if (failed > 0) parts.push(`Failed: ${failed}`);
+      if (quietLevel < 2 && completed > 0) parts.push(`Completed: ${contextText ? contextText.cleanHostText(completed, 20) : completed}`);
+      if (failed > 0) parts.push(`Failed: ${contextText ? contextText.cleanHostText(failed, 20) : failed}`);
 
       return parts.join(' | ');
     } catch {}
@@ -1100,7 +1119,9 @@ function generateMessage(toolName, toolOutput, sessionId, toolCount, directory, 
     case 'TaskOutput': {
       const summary = summarizeAgentResult(toolOutput);
       if (QUIET_LEVEL < 2 && summary) {
-        message = `TaskOutput summary: ${summary}`;
+        message = contextText
+          ? `TaskOutput summary:\n${contextText.untrustedEnvelope(summary, 'process-output')}`
+          : `TaskOutput summary: ${summary}`;
       }
       if (wasTruncated) {
         const truncationNote = `TaskOutput clipped (${rawLength} chars). Continue with concise synthesis and defer full logs to files.`;
@@ -1170,6 +1191,7 @@ async function main() {
   try {
     const input = await readStdin();
     const data = JSON.parse(input);
+    contextText = await loadContextText();
     await setJevHookContext(data);
 
     // Opt-in shell checks (OMC_SHELL_CHECKS=1): record known Bash/PowerShell error classes. Never affects the hook.
@@ -1235,7 +1257,7 @@ async function main() {
           typeof data.prompt === 'string' && data.prompt.trim().length > 0
             ? data.prompt
             : 'Ralph loop activated via Skill tool';
-        initializeRalphStateForSkill(directory, omcRoot, sessionId, rawPrompt);
+        await initializeRalphStateForSkill(directory, omcRoot, sessionId, rawPrompt);
       }
 
       const currentState = readSkillActiveState(directory, sessionId);
@@ -1269,7 +1291,8 @@ async function main() {
       };
     }
 
-    console.log(JSON.stringify(response, null, 2));
+    // With the text cleaning switch on the message is cleaned and bounded where it is emitted, whatever branch composed it.
+    console.log(JSON.stringify(contextText ? contextText.cleanHookOutput(response) : response, null, 2));
   } catch (error) {
     // On error, always continue
     console.log(JSON.stringify({ continue: true }));

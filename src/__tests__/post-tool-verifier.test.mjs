@@ -147,6 +147,62 @@ function writeRalplanStateFixture(tempDir, sessionId, overrides = {}) {
   );
 }
 
+describe('session statistics keyed by payload ids (plain keys)', () => {
+  const IDS = ['__proto__', 'constructor', 'toString', 'hasOwnProperty'];
+  // Runs one hook process per tool name, so the later calls read the statistics the earlier ones wrote.
+  const recordCalls = (tempDir, sessionId, tools) => {
+    const configDir = join(tempDir, '.claude');
+    mkdirSync(configDir, { recursive: true });
+    const env = { HOME: tempDir, USERPROFILE: tempDir, CLAUDE_CONFIG_DIR: configDir };
+    for (const toolName of tools) {
+      runPostToolVerifier(
+        { session_id: sessionId, cwd: tempDir, tool_name: toolName, tool_input: { file_path: join(tempDir, 'README.md') }, tool_response: 'ok' },
+        env,
+      );
+    }
+    return JSON.parse(readFileSync(join(configDir, '.session-stats.json'), 'utf8'));
+  };
+
+  it.each(IDS)('counts the calls of session %s and of its tools, read back from the file', (sessionId) => {
+    withTempDir((tempDir) => {
+      const tools = ['Read', '__proto__', 'Read', 'constructor', 'toString', 'hasOwnProperty'];
+      const saved = recordCalls(tempDir, sessionId, tools);
+      expect(Object.keys(saved.sessions)).toEqual([sessionId]);
+      const session = saved.sessions[sessionId];
+      expect(session.total_calls).toBe(6);
+      expect(session.last_tool).toBe('hasOwnProperty');
+      expect(Object.keys(session.tool_counts).sort()).toEqual(['Read', '__proto__', 'constructor', 'toString', 'hasOwnProperty'].sort());
+      expect(session.tool_counts.Read).toBe(2);
+      expect(session.tool_counts['__proto__']).toBe(1);
+      expect(session.tool_counts.constructor).toBe(1);
+      expect(session.tool_counts.toString).toBe(1);
+      expect(session.tool_counts.hasOwnProperty).toBe(1);
+    });
+  });
+
+  it.each(IDS)('counts a first call named __proto__ in a new session %s', (sessionId) => {
+    withTempDir((tempDir) => {
+      const saved = recordCalls(tempDir, sessionId, ['__proto__', 'Read']);
+      const session = saved.sessions[sessionId];
+      expect(session.total_calls).toBe(2);
+      expect(session.tool_counts['__proto__']).toBe(1);
+      expect(session.tool_counts.Read).toBe(1);
+    });
+  });
+
+  it('starts a session whose entry in the file is not an object afresh, and keeps the other entries as they are', () => {
+    withTempDir((tempDir) => {
+      const configDir = join(tempDir, '.claude');
+      mkdirSync(configDir, { recursive: true });
+      writeFileSync(join(configDir, '.session-stats.json'), JSON.stringify({ sessions: { broken: null, other: 7 } }));
+      const saved = recordCalls(tempDir, 'broken', ['Read', 'Read']);
+      expect(saved.sessions.broken).toMatchObject({ total_calls: 2, last_tool: 'Read', tool_counts: { Read: 2 } });
+      expect(typeof saved.sessions.broken.started_at).toBe('number');
+      expect(saved.sessions.other).toBe(7);
+    });
+  });
+});
+
 describe('session statistics retention', () => {
   it('keeps the current session while pruning accumulated historical sessions', () => {
     withTempDir((tempDir) => {
@@ -663,6 +719,38 @@ describe('agent output summarization / truncation (issue #1373)', () => {
       expect(out.hookSpecificOutput?.additionalContext).not.toContain('[truncated]');
     },
   );
+});
+
+describe('agent completion summary with a running agent without agent_type', () => {
+  it('keeps the Completed and Failed parts when a running agent has no agent_type', () => {
+    withTempDir((tempDir) => {
+      mkdirSync(join(tempDir, '.omc', 'state'), { recursive: true });
+      writeFileSync(
+        join(tempDir, '.omc', 'state', 'subagent-tracking.json'),
+        JSON.stringify({
+          agents: [
+            { agent_id: 'agent-without-type', status: 'running' },
+            { agent_id: 'agent-with-type', agent_type: 'oh-my-claudecode:executor', status: 'running' },
+          ],
+          total_completed: 2,
+          total_failed: 1,
+        }),
+      );
+
+      const out = runPostToolVerifier({
+        tool_name: 'Task',
+        tool_input: {},
+        tool_response: 'ok',
+        session_id: 'agent-type-missing',
+        cwd: tempDir,
+      });
+
+      const context = out.hookSpecificOutput?.additionalContext ?? '';
+      expect(context).toContain('Running: 2 [unknown, executor]');
+      expect(context).toContain('Completed: 2');
+      expect(context).toContain('Failed: 1');
+    });
+  });
 });
 
 describe('post-tool hook regression coverage (issue #2615)', () => {
@@ -1393,5 +1481,42 @@ describe('background operation detection (issue #3578)', () => {
         expect(out).toEqual({ continue: true });
       });
     }
+  });
+});
+
+describe('headings inside <remember> notes in the template hook', () => {
+  it('keeps them in their section', () => {
+    withTempDir((tempDir) => {
+      const remember = (text) => runHookScript(TEMPLATE_HOOK_PATH, {
+        tool_name: 'Task',
+        tool_input: {},
+        tool_response: text,
+        cwd: tempDir,
+      });
+      const working = 'Intro\n## Findings\n- one\n### MANUAL\n- two\n### 2020-01-01 10:00\n- three';
+
+      remember('<remember priority>## Rules\n- never\n## Working Memory\n- always</remember>');
+      remember(`<remember>${working}</remember>`);
+      remember('<remember>second note</remember>');
+
+      const notepad = () => readFileSync(join(tempDir, '.omc', 'notepad.md'), 'utf-8');
+      const section = (from, to) => notepad().split(`\n${from}\n`)[1].split(`\n${to}\n`)[0].replace(/\t/g, ' ');
+      expect(notepad().match(/^## .*$/gm)).toEqual(['## Priority Context', '## Working Memory', '## MANUAL']);
+      expect(notepad().match(/^### \d.*$/gm)).toHaveLength(2);
+      expect(section('## Priority Context', '## Working Memory')).toContain('\n## Rules\n- never\n## Working Memory\n- always\n');
+      expect(section('## Working Memory', '## MANUAL')).toContain(`\n${working}\n\n### `);
+      expect(section('## Working Memory', '## MANUAL')).toContain('\nsecond note\n');
+
+      remember('<remember priority>plain</remember>');
+      expect(notepad()).not.toContain('Rules');
+      expect(notepad()).not.toContain('- always');
+    });
+  });
+
+  it('uses the same pattern as the notepad module', () => {
+    const pattern = (file) => readFileSync(join(process.cwd(), file), 'utf-8').match(/NOTE_STRUCTURE_SPACES =\s+(\/.+\/gm);/)?.[1];
+
+    expect(pattern('templates/hooks/post-tool-use.mjs')).toBeTruthy();
+    expect(pattern('templates/hooks/post-tool-use.mjs')).toBe(pattern('src/hooks/notepad/index.ts'));
   });
 });
