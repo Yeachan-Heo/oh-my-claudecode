@@ -1,11 +1,23 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
-import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  copyFileSync, existsSync, linkSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync,
+} from 'node:fs';
 import { join, resolve } from 'node:path';
 import { startWindowsDrainGit } from './windows-drain-git.js';
 import { killProcessTree } from '../platform/process-utils.js';
 
 export class DrainTimeout extends Error {}
 export type DrainGit = (cwd: string, ...args: string[]) => Promise<string>;
+
+// Git stores split-index entries in immutable, content-addressed files beside
+// the index. Link them before the index can be read in either Git directory.
+function linkSharedIndexes(from: string, to: string): void {
+  for (const entry of readdirSync(from, { withFileTypes: true })) {
+    if (!entry.isFile() || !/^sharedindex\.(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(entry.name)) continue;
+    const target = join(to, entry.name);
+    if (!existsSync(target)) linkSync(join(from, entry.name), target);
+  }
+}
 
 /** Drain serializes Git commands. One timer covers both the mutex wait and every child. */
 export function createDrainGit(deadline: number, mergerPath: string) {
@@ -109,6 +121,7 @@ export function createDrainGit(deadline: number, mergerPath: string) {
         copyFileSync(join(dir, 'HEAD'), join(lock, 'HEAD'));
         const config = join(dir, 'config.worktree');
         if (existsSync(config)) copyFileSync(config, join(lock, 'config.worktree'));
+        linkSharedIndexes(dir, lock);
         copyFileSync(join(dir, 'index'), join(lock, 'index'));
         scratch = lock;
       } catch (err) {
@@ -124,7 +137,9 @@ export function createDrainGit(deadline: number, mergerPath: string) {
     if (windows) await windows.stop();
     if (!scratch) return;
     try {
-      renameSync(join(scratch, 'index'), join(scratch, '..', 'index'));
+      const dir = join(scratch, '..');
+      linkSharedIndexes(scratch, dir);
+      renameSync(join(scratch, 'index'), join(dir, 'index'));
     } finally {
       rmSync(scratch, { recursive: true, force: true });
     }

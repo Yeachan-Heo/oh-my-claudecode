@@ -257,6 +257,31 @@ describe('M6: restart recovery', () => {
     expect(events().filter((event) => event.type === 'merge_attempted')).toHaveLength(1);
   });
 
+  it.each(['split', 'full'])('reuses the merger with split index enabled and an initially %s index', async (state) => {
+    git(config.repoRoot, 'config', 'core.splitIndex', String(state === 'split'));
+    const initial = await start();
+    const merger = initial.getState().mergerWorktreePath;
+    if (state === 'split') git(merger, 'update-index', '--split-index');
+    const shared = git(merger, 'rev-parse', '--path-format=absolute', '--shared-index-path');
+    if (state === 'split') {
+      expect(existsSync(shared)).toBe(true);
+    } else {
+      expect(shared).toBe('');
+      git(merger, 'config', 'core.splitIndex', 'true');
+    }
+
+    for (const round of ['first', 'second']) {
+      const handle = round === 'first' ? initial : await start();
+      await handle.registerWorker('worker-1');
+      const sha = await fixture.commitFile('worker-1', 'worker.txt', round + '\n');
+      expect(await drain(handle)).toEqual({ unmerged: [] });
+      expect(ancestryStatus(sha)).toBe(0);
+      expect(git(merger, 'ls-files', '--stage')).toContain('worker.txt');
+      expect(git(merger, 'diff', '--cached', '--name-only', 'HEAD')).toBe('');
+      expect(git(merger, 'config', '--bool', 'core.splitIndex')).toBe('true');
+    }
+  });
+
   it.each(['index', 'ORIG_HEAD'])('preserves a merger %s lock held before drain', async (name) => {
     const handle = await start();
     await handle.registerWorker('worker-1');
