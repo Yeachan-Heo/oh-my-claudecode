@@ -630,6 +630,18 @@ describe("parseFrontmatter trailing comments", () => {
     expect(parse('map: {k: "v # x"} # c').map).toBe('{k: "v # x"}');
   });
 
+  it.each(['?"', '*k:"v'])("keeps a quote inside sequence item %s literal", (item) => {
+    const list = `[${item}, "b # c", working]`;
+    const { aliases } = parse(`base: &k:"v name\naliases: ${list} # outside`);
+    expect(aliases).toBe(list);
+    expect(parseFrontmatterAliases(aliases)).toEqual([item, "b # c", "working"]);
+  });
+
+  it("distinguishes compact map keys from sequence items after nested flows", () => {
+    const value = '[{?"label # x": value, *k:"v # z"}, ?", "b # c"]';
+    expect(parse(`base: &k name\nmetadata: ${value} # outside`).metadata).toBe(value);
+  });
+
   it("opens a quote after an explicit key or a collection key", () => {
     expect(parse('metadata: {? "label # x": value}').metadata).toBe('{? "label # x": value}');
     expect(parse('metadata: {[label]:"a # b"}').metadata).toBe('{[label]:"a # b"}');

@@ -248,22 +248,25 @@ function stripNodeProperties(text: string): string {
  * value, after `[`, `{` or `,` (also with the `? ` of an explicit key), after a
  * `:` that whitespace follows, or after a compact collection or alias key.
  */
-function opensScalar(before: string): boolean {
+function opensScalar(before: string, inMapping: boolean): boolean {
   const end = trimEndIndex(before, before.length);
   if (end === 0 || "[{,".includes(before[end - 1])) return true;
   if (before[end - 1] === "?") {
+    if (!inMapping && end === before.length) return false;
     const keyEnd = trimEndIndex(before, end - 1);
     return keyEnd === 0 ? end < before.length : "[{,".includes(before[keyEnd - 1]);
   }
   if (end < before.length && before[end - 1] === ":") return true;
-  return isCompactKeyColon(before, before.length - 1);
+  return isCompactKeyColon(before, before.length - 1, inMapping);
 }
 
 /** Recognize collection keys and permissive frontmatter forms like `{*k :"v"}`. */
-function isCompactKeyColon(text: string, colon: number): boolean {
+function isCompactKeyColon(text: string, colon: number, inMapping: boolean): boolean {
   if (text[colon] !== ":") return false;
   const keyEnd = trimEndIndex(text, colon);
   if (keyEnd > 0 && "]}".includes(text[keyEnd - 1])) return true;
+  // In a sequence, an adjacent colon and quote can belong to the alias name.
+  if (!inMapping && keyEnd === colon) return false;
 
   // Stop at the previous colon too, so successive probes never rescan a long prefix.
   let start = keyEnd;
@@ -281,6 +284,8 @@ function isCompactKeyColon(text: string, colon: number): boolean {
  */
 function stripTrailingComment(value: string): string {
   let quote: "'" | '"' | null = null;
+  // Only mappings allow ambiguous compact keys like `?"label"` and `*k:"v"`.
+  const flow: string[] = [];
   // The `:` right after the last closed quoted key (`{"k": "v"}`), or -1.
   let keyColon = -1;
   // The first whitespace or `>` at or after the last verbatim tag scan.
@@ -301,6 +306,9 @@ function stripTrailingComment(value: string): string {
       }
       continue;
     }
+    if (char === "[" || char === "{") flow.push(char);
+    else if (char === "]" || char === "}") flow.pop();
+    const inMapping = flow[flow.length - 1] === "{";
     // A verbatim tag (`!<tag:example.com,2026:a'b> `) may hold quotes, so skip it whole.
     // It may also sit right after the `:` of a quoted, alias or collection key, as in
     // `{"k":!<tag> 'v'}` or `{[k]:!<tag> 'v'}`.
@@ -310,7 +318,7 @@ function stripTrailingComment(value: string): string {
       (i === 0 ||
         /[\s[{,]/.test(value[i - 1]) ||
         keyColon === i - 1 ||
-        isCompactKeyColon(value, i - 1))
+        isCompactKeyColon(value, i - 1, inMapping))
     ) {
       if (tagScan < i + 2) {
         tagScan = i + 2;
@@ -334,7 +342,7 @@ function stripTrailingComment(value: string): string {
         const rest = stripNodeProperties(value.slice(keyColon + 1, i));
         afterQuotedKey = trimEndIndex(rest, rest.length) === 0;
       }
-      if (opensScalar(before) || afterQuotedKey) {
+      if (opensScalar(before, inMapping) || afterQuotedKey) {
         quote = char;
       }
       continue;
