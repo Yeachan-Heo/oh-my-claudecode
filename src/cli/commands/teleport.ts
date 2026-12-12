@@ -375,6 +375,11 @@ async function fetchProviderInfo(
   return issue ? { title: issue.title } : null;
 }
 
+interface GitHubReview {
+  remote: string;
+  number: number;
+}
+
 /**
  * Create a git worktree
  */
@@ -382,7 +387,8 @@ function createWorktree(
   repoRoot: string,
   worktreePath: string,
   branchName: string,
-  baseBranch: string
+  baseBranch: string,
+  review?: GitHubReview
 ): { success: boolean; error?: string } {
   try {
     // Ensure worktree parent directory exists
@@ -394,6 +400,33 @@ function createWorktree(
     // Check if worktree already exists
     if (existsSync(worktreePath)) {
       return { success: false, error: `Worktree already exists at ${worktreePath}` };
+    }
+
+    if (review) {
+      const gitOptions = { cwd: repoRoot, stdio: 'pipe', encoding: 'utf-8', windowsHide: true } as const;
+      const remoteOptions = { ...gitOptions, timeout: 30000 };
+      const ref = `refs/pull/${review.number}/head`;
+      // Git can also match a branch ending in the requested ref name.
+      const refs = execFileSync('git', ['ls-remote', '--refs', review.remote, ref], remoteOptions);
+      const head = refs.split(/\r?\n/).map(line => line.split('\t')).find(([, name]) => name === ref)?.[0];
+      if (!head || !/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/.test(head)) {
+        throw new Error(`Could not resolve ${ref} to a full commit ID`);
+      }
+
+      execFileSync('git', [
+        'fetch', '--no-tags', '--no-write-fetch-head', '--refmap=', review.remote, head,
+      ], remoteOptions);
+      if (execFileSync('git', ['rev-parse', '--verify', `${head}^{commit}`], gitOptions).trim() !== head) {
+        throw new Error(`${ref} does not point to a commit`);
+      }
+
+      // -b refuses an existing branch, even when it could be fast-forwarded.
+      execFileSync('git', ['worktree', 'add', '-b', branchName, '--', worktreePath, head], gitOptions);
+      const actual = execFileSync('git', ['-C', worktreePath, 'rev-parse', '--verify', 'HEAD'], gitOptions).trim();
+      if (actual !== head) {
+        throw new Error(`Expected worktree HEAD ${head}, got ${actual}`);
+      }
+      return { success: true };
     }
 
     // Fetch latest from origin
@@ -424,7 +457,8 @@ function createWorktree(
     return { success: true };
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
-    return { success: false, error: message };
+    const error = review ? `Could not check out GitHub PR #${review.number} from ${review.remote}: ${message}` : message;
+    return { success: false, error };
   }
 }
 
@@ -460,6 +494,7 @@ export async function teleportCommand(
   let branchName: string;
   let worktreeDirName: string;
   let title: string | undefined;
+  let review: GitHubReview | undefined;
 
   if (parsed.type === 'feature') {
     // Feature branch
@@ -522,8 +557,11 @@ export async function teleportCommand(
         console.log(chalk.blue(`Creating PR review worktree: #${parsed.number} - ${title}`));
       }
 
-      // Fetch the PR branch using provider-specific refspec or head branch
-      if (provider.prRefspec) {
+      if (effectiveProviderName === 'github') {
+        const target = `${resolvedOwner}/${resolvedRepo}`;
+        const isOrigin = currentRepo.provider === 'github' && target.toLowerCase() === `${owner}/${repo}`.toLowerCase();
+        review = { remote: isOrigin ? 'origin' : `https://github.com/${target}.git`, number: parsed.number };
+      } else if (provider.prRefspec) {
         try {
           const refspec = provider.prRefspec
             .replace('{number}', String(parsed.number))
@@ -567,7 +605,7 @@ export async function teleportCommand(
   }
 
   // Create the worktree
-  const result = createWorktree(repoRoot, worktreePath, branchName, baseBranch);
+  const result = createWorktree(repoRoot, worktreePath, branchName, baseBranch, review);
 
   if (!result.success) {
     if (!options.json) {
