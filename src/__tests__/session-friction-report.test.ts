@@ -1,10 +1,15 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { mkdtempSync, mkdirSync, rmSync, utimesSync, writeFileSync } from 'fs';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import fs, { createReadStream, mkdtempSync, mkdirSync, rmSync, utimesSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { generateSessionFrictionReport } from '../features/session-friction-report/index.js';
 import { getOmcRoot } from '../lib/worktree-paths.js';
 import { encodeProjectPath } from '../utils/encode-project-path.js';
+
+vi.mock(import('fs'), async (importOriginal) => {
+  const actual = await importOriginal();
+  return { ...actual, createReadStream: vi.fn(actual.createReadStream) };
+});
 
 function writeJsonl(filePath: string, entries: Array<Record<string, unknown>>): void {
   mkdirSync(join(filePath, '..'), { recursive: true });
@@ -130,6 +135,24 @@ describe('session friction report', () => {
     expect(report.sessions.map((session) => session.sessionId)).toEqual(['session-other']);
     expect(report.sessions[0].projectPath).toBe(otherProject);
     expect(report.sessions[0].estimatedContextPercent).toBe(80);
+  });
+
+  it('continues a named project report when an unrelated transcript disappears before opening', async () => {
+    const cwd = join(tempRoot, 'workspace', 'other-project');
+    const matching = join(claudeDir, 'projects', encodeProjectPath(cwd), 'session-other.jsonl');
+    writeJsonl(matching, [{ sessionId: 'session-other', cwd, type: 'user' }]);
+    const unrelated = join(claudeDir, 'projects', encodeProjectPath(repoRoot), 'session-current.jsonl');
+    const spy = vi.mocked(createReadStream).mockImplementation((path, options) => {
+      if (path === unrelated) rmSync(unrelated);
+      return fs.createReadStream(path, options);
+    });
+    try {
+      const report = await generateSessionFrictionReport({ workingDirectory: repoRoot, project: 'other-project' });
+      expect(spy).toHaveBeenCalledWith(unrelated, expect.anything());
+      expect(report.sessions.map(session => session.sessionId)).toEqual(['session-other']);
+    } finally {
+      spy.mockRestore();
+    }
   });
 
   it('keeps current and named project scopes isolated when other project transcripts exist', async () => {

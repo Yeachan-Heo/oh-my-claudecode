@@ -344,7 +344,8 @@ function recordSession(
 
 async function scanJsonlTarget(target: SessionFile, sessions: Map<string, MutableSessionStats>, filters: ScanFilters): Promise<void> {
   const sidechainFile = basename(dirname(target.filePath)) === 'subagents';
-  const reader = createInterface({ input: createReadStream(target.filePath, { encoding: 'utf-8' }), crlfDelay: Infinity });
+  const input = createReadStream(target.filePath, { encoding: 'utf-8' });
+  const reader = createInterface({ input, crlfDelay: Infinity });
   const lastTimestamps = new Map<string, string>();
 
   try {
@@ -391,6 +392,9 @@ async function scanJsonlTarget(target: SessionFile, sessions: Map<string, Mutabl
         if (record.event === 'hook_fire') stats.replayHooksFired += 1;
       }
     }
+  } catch (error) {
+    // Skip unreadable transcripts without masking errors in record processing.
+    if (error !== input.errored) throw error;
   } finally {
     reader.close();
   }
