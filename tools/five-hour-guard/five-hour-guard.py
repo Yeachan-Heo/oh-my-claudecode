@@ -612,7 +612,58 @@ def unreadable_entry(entry):
 WINDOWS_DRIVE = re.compile(r'(?:^|(?<=:))(?:[\\/]{2}[?.][\\/])?[A-Za-z]:(?=[/\\$]|$)')   # a drive at the start of a piece or of a PATH entry (after a colon), with the extended-length and device prefixes; the colon of a drive is followed by a separator, a parameter or the end
 
 
-def session_dependent(piece, runs, program, directories, named, moved, shell_known, settled, path_values, path_unknown, search, operand, unsettled=False):
+STREAM_PARAMETER = re.compile(r'\$(?:\w+|\{[^{}]*\})')
+
+
+def names_guard_file(text, written):
+    """Whether the text in front of a colon may name a file the guard writes, or a directory that holds one (`written`: the keys of those files). On Windows
+    such a colon is the start of an NTFS stream (`audit.py:stream`, `audit.py::$DATA`, `dir:stream`), and a write to the stream of a file is a write to
+    that file (the default stream is `::$DATA`), not a PATH separator. The text is read as a path: with a drive it names a file or a directory by its
+    start; without one (relative, rooted, or the part after a parameter that only the session gives) it names one by its end, as the parameter rule of
+    session_dependent compares the rest of a word. An empty name, a `..` or a part that is only a parameter may be any file: refused."""
+    parts = STREAM_PARAMETER.split(text)
+    literal = parts[-1]
+    anchored = len(parts) == 1
+    if anchored:
+        literal = re.sub(r'^[\\/]{2}[?.][\\/]', '', msys_drive(literal))
+    drive = re.match(r'[A-Za-z]:', literal) if anchored else None
+    if drive:
+        literal = literal[2:]
+    names = [n for n in re.split(r'[\\/]+', literal) if n not in ('', '.')]
+    if '..' in names:
+        return True
+    names = [n.rstrip('. ') for n in names]   # Windows drops trailing dots and blanks of a name: `audit.py.:s` is `audit.py:s`
+    if drive:
+        base = path_key(drive.group(0) + os.sep + os.sep.join(names))   # (as the files of the guard are keyed: links and short names resolved)
+        return any(out == base or out.startswith(base.rstrip(os.sep) + os.sep) for out in written)
+    wanted = name_key(os.sep.join(names))
+    if not wanted:
+        return True
+    needle = (os.sep if anchored or literal[:1] in ('/', '\\') else '') + wanted
+    return any(out.endswith(needle) or needle + os.sep in out for out in written)
+
+
+def stream_colon(text, written):
+    """Whether a colon of the word `text` that is no drive colon follows a part that may name a file the guard writes (names_guard_file): on Windows that
+    colon starts a stream of the file, and a command that writes to it may overwrite the file. A colon right after a parameter and in front of a separator,
+    a parameter or the end is read as the drive colon that the parameter gives, as session_dependent reads it."""
+    drives = {m.end() - 1 for m in WINDOWS_DRIVE.finditer(text)}
+    start = 0
+    for i, c in enumerate(text):
+        if c != ':' or i in drives:
+            continue
+        head = text[start:i]
+        start = i + 1
+        if re.fullmatch(r'[A-Za-z]', head) and not any(out.endswith(os.sep + name_key(head)) for out in written):
+            continue   # a drive with a name that follows it (`C:audit`): a name relative to the working directory of that drive, which session_dependent reads below
+        if STREAM_PARAMETER.search(head) and not STREAM_PARAMETER.split(head)[-1] and re.match(r'[\\/$]|$', text[i + 1:]):
+            continue
+        if names_guard_file(head, written):
+            return True
+    return False
+
+
+def session_dependent(piece, runs, program, directories, named, moved, shell_known, settled, path_values, path_unknown, search, operand, unsettled=False, path_word=False):
     """Whether the piece may be a file the guard writes that only the process of the session that runs the hook can find: the guard has
     neither its working directory nor its PATH. A path that is relative (`./prog`, `sub/prog`) where the command does not move its working
     directory (`moved`: no `-C`, `--directory` or `--chdir` option in front of the word that its own simple command runs (an option of a wrapper, `env -C DIR prog`;
@@ -627,17 +678,24 @@ def session_dependent(piece, runs, program, directories, named, moved, shell_kno
     scoped assignment gives (`settled`: the names that settings.json or an assignment of its own, `A=x; cmd`, `export A=x` or `${A:=x}`, give for the whole command; `A=x cmd` and
     `env A=x cmd` give A to `cmd` alone, and `unset A` takes it away): it is refused when what follows it in the word is empty or ends the path of a file the
     guard writes (`"$AUDIT"`, `$DIR/audit`); a word with something else after it is read as before. A piece that holds blanks is a quoted command
-    (read as one), one that still holds a `$` has a parameter that is not decided here."""
+    (read as one), one that still holds a `$` has a parameter that is not decided here. On Windows a colon that is no drive colon in a piece that is not the value of a `PATH=` word (`path_word`)
+    follows a part that may be a file of the guard or a directory that holds one: it starts an NTFS stream of that file and not a PATH separator (stream_colon), so the piece is refused."""
     path = msys_drive(os.path.expanduser(os.path.expandvars(piece)))   # (a Git Bash drive is the drive it names: msys_drive, as in word_files)
-    # Git Bash mounts the session's temporary directory here. The guard's TEMP
-    # need not be the hook's, so comparing against a drive-relative root is unsafe.
+    # Git Bash mounts the session's temporary directory at /tmp. The guard's TEMP need not be the hook's, so the directory is not known here, and the path
+    # is refused when what follows /tmp can be the end of the path of a file the guard writes (the rule of a parameter that nothing gives a value to: the
+    # rest after it ends the path of such a file), when it is empty, holds a `..`, a pattern or a parameter. Any other /tmp path names no file of the guard.
     if os.name == 'nt' and re.match(r'^/tmp(?:[/\\]|$)', path, re.IGNORECASE):
-        raise ScanIncomplete('command uses a Git Bash /tmp path whose Windows directory only the hook session knows')
+        tail = [n for n in re.split(r'[\\/]+', path[4:]) if n not in ('', '.')]
+        suffix = name_key(os.sep.join(n.rstrip('. ') for n in tail))
+        if not tail or '..' in tail or re.search(r'[*?\[$]', suffix) or any(name_key(path_key(out)).endswith(os.sep + suffix) for _label, out in written_files()):
+            raise ScanIncomplete('command uses a Git Bash /tmp path whose Windows directory only the hook session knows')
     if not path or len(path) > MAX_PATH_CHARS or '\0' in path or any(c.isspace() for c in path) or path[0] == '-' or re.match(r'[^/\\$]*=', path):
         return False   # (an option, or a NAME=value word: the value after the `=` is a piece of its own; `${NAME=word}` and `${NAME:=word}` are no such word)
     key = name_key
     written = [key(path_key(out)) for _label, out in written_files()]
     scan = re.sub(r'^~[^/\\]*', '${HOME}', piece)   # (a leading ~ is the HOME of the session)
+    if os.name == 'nt' and not path_word and stream_colon(scan, written):
+        return True   # a colon after a part that may be a file of the guard is the start of an NTFS stream of it, not a separator (`C:/dir/audit.py:$STREAM`, `audit.py:stream`, `dir/audit.py::$DATA`)
     unknown = lambda m: (m.group(1) or m.group(2) or m.group(5)) not in settled and not ((m.group(1) or m.group(2) or m.group(5)) == 'PATH' and path_values)   # a parameter that nothing gives a value to at this place, whatever operator follows it (`${A:-word}` is the value of A when the session has one; `$PATH` has a value when a PATH is given: the one before it is the guard's candidate)
     for m in PARAMETER.finditer(scan):
         name = m.group(1) or m.group(2) or m.group(5)
@@ -655,7 +713,7 @@ def session_dependent(piece, runs, program, directories, named, moved, shell_kno
                 if re.search(r'(?:^|:)[A-Za-z]:[^/\\$]', prefix):
                     return True   # a colon after a letter that is no drive (`a:b$X`) cannot be told from a separator on Windows either: refused, as the rule for an undecidable colon
                 prefix = WINDOWS_DRIVE.sub('', prefix)   # a drive at the start of the piece or of a PATH entry is no separator, whatever follows it (`C:$X/audit`); a colon that is left after it still is one, the shell splits a PATH there
-            if ':' in prefix and not any(':' in os.path.splitdrive(out)[1] for out in written):   # a literal separator before the parameter (`/dir:$X`, the value of a PATH word; the shell splits a PATH at ':' on every system): a file of the guard has none, so this piece is no file of the guard whatever the parameter gives, and the program word after it is read on its own (`PATH=/dir:$X audit`, `PATH=/dir:$X` with the parameter last)
+            if ':' in prefix and not any(':' in os.path.splitdrive(out)[1] for out in written):   # a literal separator before the parameter (`/dir:$X`, the value of a PATH word; the shell splits a PATH at ':' on every system): a file of the guard has none (and on Windows no colon here follows a part that names a file of the guard, or the piece is a PATH value: stream_colon refused the others above), so this piece is no file of the guard whatever the parameter gives, and the program word after it is read on its own (`PATH=/dir:$X audit`, `PATH=/dir:$X` with the parameter last)
                 continue
             if not rest or any(out.endswith(key(rest)) for out in written):
                 return True
@@ -1441,7 +1499,7 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
             for piece in word_pieces(word, assigned):
                 program = piece in names
                 cwd_hits = source_hits(piece, src_at[k]) if index == source_index else []   # a bare name or a glob that `source` or `.` runs: the shell looks it up on the PATH and then in its working directory (see source_hits)
-                if session_dependent(piece, run is not None and not is_operator(word) and (piece == word or '$' in word or index == prog or program), program, directories, named, here, shell, settled_at[k][index], path_values, path_unknown, search_dirs, operand, unsettled):
+                if session_dependent(piece, run is not None and not is_operator(word) and (piece == word or '$' in word or index == prog or program), program, directories, named, here, shell, settled_at[k][index], path_values, path_unknown, search_dirs, operand, unsettled, word.startswith('PATH=')):
                     if program and path_values and has_unsettled(piece, settled_at[k][index]):   # the program is a name that only the session gives (`PATH=dir $CMD`): a file of the guard that is absent in a directory of that PATH may be it (a known name with a PATH that is not known is refused in session_dependent, as a ScanIncomplete)
                         raise UnknownProgram('command runs a program whose name only the session of the hook can give, and it may be a file the guard writes in a directory of its PATH', search_dirs, named_by_path(piece))
                     raise UnknownProgram('command runs a file that only the session of the hook can find, and it may be a file the guard writes (a path relative to its working directory, or a program that is not on the PATH of the guard)', search_dirs, (named_by_path(piece) if (os.sep in piece or '$' in piece or unsettled) else []) + cwd_hits, name=bare_name(piece))
