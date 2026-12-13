@@ -75,6 +75,13 @@ needs_tracking() {
     esac
     expansion=$(git "$@" config --get "alias.$command_name") || break
     case "$expansion" in
+      # Git for Windows can select git.exe ahead of the extensionless
+      # shim. Track a single plain Git invocation at the alias boundary.
+      '!git '*)
+        case "\${expansion#!git }" in
+          *[!a-zA-Z0-9_=' '-]*) shell_alias=1; return 1 ;;
+          *) expansion=\${expansion#!git } ;;
+        esac ;;
       # An explicit Git path bypasses the child shim. Classify its
       # subcommand just like a simple alias, without evaluating the shell.
       '!/'*/git' '*|'!'?:/*/git' '*) expansion=\${expansion#*/git } ;;
@@ -502,17 +509,18 @@ export function createDrainGit(deadline: number, mergerPath: string, leaderRef: 
         throw err;
       }
     }
-    if (!scratch || !leaderLock || cwd !== mergerPath || !['reset', 'checkout', 'merge'].includes(args[0])) {
+    if (!scratch || !leaderLock || cwd !== mergerPath || !['reset', 'read-tree', 'checkout', 'merge'].includes(args[0])) {
       return run(cwd, args);
     }
 
-    // Only wrap ref writers. A prior command can change the hook directory
+    // Index hooks can also launch ref writers. A prior command can change the hook directory
     // or install new hooks in place, so the proxy belongs to one Git invocation.
     const hooks = resolve(cwd, await run(cwd, ['rev-parse', '--git-path', 'hooks/']));
     const proxy = installDrainHooks(hooks, scratch, leaderRef, leaderLock)?.split(sep).join('/');
     const invoke = () => run(cwd, args, undefined, proxy);
     if (args[0] === 'merge' && args[1] === '--no-ff') {
       const replaceable = additions.filter(name => {
+        if (Date.now() >= deadline) throw new DrainTimeout();
         const path = checkoutFile(cwd, name);
         if (!path) return false;
         const stat = lstatSync(path, { throwIfNoEntry: false });
