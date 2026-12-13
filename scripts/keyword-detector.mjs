@@ -718,7 +718,8 @@ function hasActivationIntentNearKeyword(context, keyword) {
   return new RegExp(`(?<![\\p{L}\\p{N}_])(?<!(?<![\\p{L}\\p{N}_])не\\s+(?:(?:надо|нужно|стоит|следует|хочу|хотим|буду|будем|можно)\\s+)?)` +
       `(?:(?:запусти|запускай|включи|включай|вруби|активируй|используй|юзай|стартуй|начни|начинай|подключи|давай)(?:те)?|(?:^|(?:можешь|можете|сможешь|сможете|мог(?:ла|ли)?\\s+бы|прошу|нужно|надо|хочу)\\s+)(?:запустить|запускать|включить|включать|врубить|активировать|подключить)|поехали|го)` +
       `[ \\t]+(?:пожалуйста[ \\t]+)?(?:режим[ \\t]+)?${escaped}(?![\\p{L}\\p{N}_/-]|\\.[\\p{L}\\p{N}_])`, 'iu')
-    .test(stripQuotedSpans(context).replace(/«[^»\n]+»/gu, ' '));
+    // A quoted executable still occupies the target slot: запусти "echo" ralph.
+    .test(context.replace(QUOTED_SPAN_PATTERN, '""').replace(/«[^»\n]+»/gu, '""'));
 }
 
 function hasDirectInvocationPrefix(text, position) {
@@ -911,13 +912,14 @@ function isInformationalKeywordContext(text, position, keywordLength, keywordTex
   const context = text.slice(start, end);
   // Russian informational intent counts for the mode names only; ultrathink and
   // other modifiers also appear in ordinary Russian questions.
+  const lineBounds = getLineBounds(text, position);
+  const line = text.slice(lineBounds.start, lineBounds.end);
+  const lineOffset = position - lineBounds.start;
   const checkRussianIntent = omcRuIsModeKeyword(keywordText) &&
-    !(hasDirectInvocationPrefix(text, position) && text.slice(0, position).trim());
+    !(hasDirectInvocationPrefix(line, lineOffset) && line.slice(0, lineOffset).trim());
   const hasInformationalIntent = INFORMATIONAL_INTENT_PATTERNS.some((pattern) => pattern.test(context)) ||
     (checkRussianIntent && omcRuHasHelpIntent(stripQuotedSpans(context)));
   const hasStrongHelpQueryIntent = STRONG_HELP_QUERY_PATTERN.test(context);
-  const lineBounds = getLineBounds(text, position);
-  const line = text.slice(lineBounds.start, lineBounds.end);
   const questionOutsideQuotes = stripQuotedSpans(text);
   const keywordInsideQuotes = isWithinQuotedSpan(text, position);
   const hasExecutionDirective = /\b(?:fix|debug|investigate|resolve|handle|patch|address|implement|build)\b/i.test(context);
@@ -990,12 +992,13 @@ function isInformationalKeywordContext(text, position, keywordLength, keywordTex
       const task = stripQuotedSpans(requestLine);
       // A leading work command can embed a question as its subject.
       const work = requestLine === line
-        ? line.slice(position - lineBounds.start + keywordLength).replace(/^\s*[:：]?\s*/u, '')
+        ? line.slice(lineOffset + keywordLength).replace(/^\s*[:：]?\s*/u, '')
         : requestLine.trimStart();
       if (work.search(OMC_RU_IMPERATIVE_PATTERN) === 0 && !work.startsWith('сравни')) return false;
       const report = task.search(/(?:\sи\s+|,\s*)(?:объясни|расскажи)(?:те)?(?=[\s,])/u);
       if (report > 0 && OMC_RU_IMPERATIVE_PATTERN.test(task.slice(0, report))) return false;
-      if (omcRuHasHelpIntent(task) || omcRuIsBareQuestion(task, 0, 0)) return true;
+      if (omcRuHasHelpIntent(task) ||
+          (omcRuIsBareQuestion(task, 0, 0) && work.search(TASK_ACTION_VERB_PATTERN) !== 0)) return true;
     }
     return INFORMATIONAL_INTENT_PATTERNS.slice(1).some((pattern) => pattern.test(requestLine)) ||
       MULTILINGUAL_HELP_REQUEST_PATTERN.test(requestLine) ||

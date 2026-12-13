@@ -120,6 +120,8 @@ describe.each([SCRIPT_PATH, join(root, 'templates', 'hooks', 'keyword-detector.m
     'запусти ralph-startup.mjs',
     'запусти ralph-loop',
     'запусти ralph.mjs',
+    'запусти "echo" ralph',
+    'запусти «echo» ralph',
     'Please fix the typo in "запусти ralph"',
     'Please fix the typo in «запусти ralph»',
   ])('ignores literal examples and compound targets: %s', (prompt) => {
@@ -132,6 +134,15 @@ describe.each([SCRIPT_PATH, join(root, 'templates', 'hooks', 'keyword-detector.m
 
   it('keeps a separate command after a help question', () => {
     expect(detectedModes('Что такое ralph?\nautopilot: почини тесты', script)).toEqual(['AUTOPILOT']);
+  });
+
+  it('honors an explicit invocation on a later line', () => {
+    expect(detectedModes('Что такое autopilot?\n$ralph: почини тесты', script)).toEqual(['RALPH']);
+  });
+
+  it('distinguishes a leading English task verb from a mention in a Russian question', () => {
+    expect(detectedModes('ralph: fix русский тест?', script)).toEqual(['RALPH']);
+    expect(detectedModes('ralph: что значит fix?', script)).toEqual([]);
   });
 });
 
