@@ -136,6 +136,7 @@ describe.each([SCRIPT_PATH, join(root, 'templates', 'hooks', 'keyword-detector.m
     'включить ralph не надо',
     'запустить ralph нельзя',
     'почему нужно запустить ralph?',
+    'Я хочу понять, почему нужно запустить ralph',
     'почему нужно запустить ralph...?',
     'Почему нужно запустить ralph, если я прошу: не включай его?',
     'Почему нужно запустить ralph перед командой "собери проект"?',
@@ -221,6 +222,15 @@ describe.each([SCRIPT_PATH, join(root, 'templates', 'hooks', 'keyword-detector.m
   it('honors an explicit invocation on a later line', () => {
     expect(detectedModes('Что такое autopilot?\n$ralph: почини тесты', script)).toEqual(['RALPH']);
   });
+
+  it('honors an explicit invocation after a request prefix', () => {
+    expect(detectedModes('Используй $ralph: проверь, как работает авторизация', script)).toEqual(['RALPH']);
+  });
+
+  it('reaches an explicit command after repeated quoted references', () => {
+    const prompt = '"ralph" fix тесты и расскажи про режим; '.repeat(5000) + '$ralph: почини тесты';
+    expect(detectedModes(prompt, script)).toEqual(['RALPH']);
+  }, 8000);
 
   it('reaches an explicit command after repeated comma-free declined explanations', () => {
     const prompt = 'ralph: ' + 'не нужно объяснять это '.repeat(8000) + '?; $ralph: почини тесты';

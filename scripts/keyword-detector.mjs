@@ -447,6 +447,8 @@ function omcRuHasHelpIntent(text, modeOffset = text.length) {
   // Consume an unterminated tail once instead of retrying at each «не».
   text = text.replace(OMC_RU_DECLINED_HELP,
     match => match.endsWith(',') ? ' '.repeat(match.length) : match);
+  // Indirect questions can embed a modal command without a final question mark.
+  if (/(?<![\p{L}\p{N}_])почему\s+(?:нужно|надо|стоит)(?!\p{L})/u.test(text.slice(0, modeOffset))) return true;
   // Polite questions use infinitives: «можешь объяснить, почему …».
   const explanation = text.search(/(?<![\p{L}\p{N}_])(?:объяснить|рассказать)(?![\p{L}\p{N}_])/u);
   if (explanation >= 0) {
@@ -719,6 +721,16 @@ function countDistinctModeReferences(text) {
   return normalized.size;
 }
 
+// Quoted mentions and reference detection share the same prompt-wide scan.
+let cachedQuestion;
+function hasUnquotedQuestion(text) {
+  if (cachedQuestion?.text !== text) {
+    const unquoted = stripQuotedSpans(text);
+    cachedQuestion = { text, result: QUESTION_FOLLOWUP_PATTERNS.some(pattern => pattern.test(unquoted)) };
+  }
+  return cachedQuestion.result;
+}
+
 // Every mention in the same prompt shares this whole-text classification.
 let cachedReference;
 function looksLikeReferenceContent(text) {
@@ -732,9 +744,7 @@ function classifyReferenceContent(text) {
   const hasExplanationShape = REFERENCE_EXPLANATION_PATTERNS.some((pattern) => pattern.test(text));
   const hasAnyModeMention = countDistinctModeReferences(text) >= 1;
   const hasMultipleModeMentions = countDistinctModeReferences(text) >= 2;
-  const hasQuestionOutsideQuotes = QUESTION_FOLLOWUP_PATTERNS.some((pattern) =>
-    pattern.test(stripQuotedSpans(text)),
-  );
+  const hasQuestionOutsideQuotes = hasUnquotedQuestion(text);
 
   return (
     (hasReferenceMeta && (hasExplanationShape || hasAnyModeMention || hasQuestionOutsideQuotes)) ||
@@ -978,7 +988,7 @@ function isInformationalKeywordContext(text, position, keywordLength, keywordTex
   const lineBounds = getKeywordLine(text, position);
   const { line, masked } = lineBounds;
   const lineOffset = position - lineBounds.start;
-  const checkRussianIntent = omcRuIsModeKeyword(keywordText) &&
+  const checkRussianIntent = omcRuIsModeKeyword(keywordText) && line[lineOffset - 1] !== '$' &&
     !(hasDirectInvocationPrefix(line, lineOffset) && line.slice(0, lineOffset).trim());
   // Quotes and Russian clauses stop at newlines. Keep offsets local so each
   // mention in a pasted transcript doesn't rescan the entire prompt.
@@ -1138,10 +1148,7 @@ function isInformationalKeywordContext(text, position, keywordLength, keywordTex
     return true;
   }
 
-  if (keywordInsideQuotes) {
-    const questionOutsideQuotes = stripQuotedSpans(text);
-    if (QUESTION_FOLLOWUP_PATTERNS.some((pattern) => pattern.test(questionOutsideQuotes))) return true;
-  }
+  if (keywordInsideQuotes && hasUnquotedQuestion(text)) return true;
 
   if (looksLikeReferenceContent(text)) {
     return true;
