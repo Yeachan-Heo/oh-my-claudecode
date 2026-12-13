@@ -368,7 +368,15 @@ function exited(pid: number, group = false): boolean {
     if (state !== 'Z') return false;
     found = true;
   }
-  return found;
+  if (found) return true;
+  // The last zombie may have been reaped between signal 0 and the scan.
+  // An empty scan alone is not proof: require ESRCH on the same target.
+  try {
+    process.kill(group ? -pid : pid, 0);
+    return false;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === 'ESRCH';
+  }
 }
 
 // A shallow fetch holds this lock open during pack transfer, before any

@@ -139,7 +139,12 @@ export function checkMergeConflicts(
     { cwd: repoRoot, encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true }
   ).trim();
 
-  return overlappingFiles(baseDiff, workerDiff);
+  const overlap = overlappingFiles(baseDiff, workerDiff);
+  if (!overlap.length) return [];
+  const attrs = execFileSync('git', ['check-attr', '-z', 'merge', '--stdin'], {
+    cwd: repoRoot, encoding: 'utf8', input: overlap.join('\0') + '\0', windowsHide: true,
+  });
+  return legacyConflicts(overlap, attrs);
 }
 
 function parseMergeConflicts(stdout: string): string[] {
@@ -154,6 +159,16 @@ function parseMergeConflicts(stdout: string): string[] {
 function overlappingFiles(baseDiff: string, workerDiff: string): string[] {
   const baseFiles = new Set(baseDiff.split('\n').filter(Boolean));
   return workerDiff.split('\n').filter(f => baseFiles.has(f));
+}
+
+// Overlap alone cannot predict a named driver's result. Let the real merge
+// decide those paths; its index is still checked for conflicts before abort.
+function legacyConflicts(overlap: string[], attrs: string): string[] {
+  const fields = attrs.split('\0');
+  return overlap.filter((path, i) => {
+    const driver = fields[i * 3 + 2];
+    return fields[i * 3] !== path || !driver || ['unspecified', 'unset', 'set', 'text', 'binary'].includes(driver);
+  });
 }
 
 export async function previewDrainMerge(
@@ -183,7 +198,14 @@ export async function previewDrainMerge(
   const mergeBase = await git(repoRoot, 'merge-base', leaderSha, workerSha);
   const baseDiff = await git(repoRoot, 'diff', '--name-only', mergeBase, leaderSha);
   const workerDiff = await git(repoRoot, 'diff', '--name-only', mergeBase, workerSha);
-  return { conflicts: overlappingFiles(baseDiff, workerDiff) };
+  const overlap = overlappingFiles(baseDiff, workerDiff);
+  const conflicts: string[] = [];
+  for (let i = 0; i < overlap.length; i += 64) {
+    const batch = overlap.slice(i, i + 64);
+    const attrs = await git(repoRoot, 'check-attr', '-z', 'merge', '--', ...batch);
+    conflicts.push(...legacyConflicts(batch, attrs));
+  }
+  return { conflicts };
 }
 
 interface PinnedMergeTarget<T = boolean> {

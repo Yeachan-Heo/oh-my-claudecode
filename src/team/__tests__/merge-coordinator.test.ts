@@ -8,12 +8,13 @@ import { createWorkerWorktree, cleanupTeamWorktrees } from '../git-worktree.js';
 
 describe('previewDrainMerge', () => {
   const fatal = Object.assign(new Error('merge-tree failed'), { status: 128 });
-  function gitWithFailedPreview(version: string) {
+  function gitWithFailedPreview(version: string, driver = 'unspecified') {
     return async (_cwd: string, command: string, ...args: string[]) => {
       if (command === 'merge-tree') throw fatal;
       if (command === '--version') return `git version ${version}`;
       if (command === 'merge-base') return 'base';
       if (command === 'diff') return `shared.txt\n${args.at(-1)}.txt`;
+      if (command === 'check-attr') return `shared.txt\0merge\0${driver}\0`;
       throw new Error(`unexpected ${command}`);
     };
   }
@@ -21,6 +22,11 @@ describe('previewDrainMerge', () => {
   it('checks overlapping files when Git 2.34 treats --write-tree as an unknown revision', async () => {
     await expect(previewDrainMerge('worker', 'leader', '.', gitWithFailedPreview('2.34.1')))
       .resolves.toEqual({ conflicts: ['shared.txt'] });
+  });
+
+  it('defers named merge drivers to the actual merge on Git 2.34', async () => {
+    await expect(previewDrainMerge('worker', 'leader', '.', gitWithFailedPreview('2.34.1', 'keep-leader')))
+      .resolves.toEqual({ conflicts: [] });
   });
 
   it('propagates fatal merge-tree failures on Git with --write-tree support', async () => {
