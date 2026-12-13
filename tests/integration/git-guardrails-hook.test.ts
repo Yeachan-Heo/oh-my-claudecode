@@ -1130,6 +1130,8 @@ describe('git-guardrails hook', () => {
     ["$text = @'\nDon't run:\ngit reset `\n--hard HEAD\n'@\ngit reset `\n--hard HEAD", 2],
     ['$text = @"\n"example"\ngit reset `\n--hard HEAD\n"@', 0],
     ['$text = @"\n$(git reset "--hard" HEAD)\n"@', 2],
+    ['$text = @"\n$`(# $(git reset --hard HEAD))\n"@', 2],
+    ['$text = @"\n$`(git reset --hard HEAD)\n"@', 0],
     ['Write-Host "$(Write-Output `); git reset --hard HEAD)"', 2],
     ['$text = @"\n`$(git reset "--hard" HEAD)\n"@', 0],
     ["$text = @'\n$(git reset \"--hard\" HEAD)\n'@", 0],

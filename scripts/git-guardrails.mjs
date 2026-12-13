@@ -142,7 +142,9 @@ function normalizePowerShell(command, depth = 0) {
       const content = text.slice(text.indexOf('\n') + 1, closed ? -2 : undefined);
       const body = closed ? content.replace(/\r?\n$/, '') : content;
       if (kind === 'here-single') return `'${body.replaceAll("'", "'\\''")}'`;
-      const literal = part => part.replace(/`(.)|[\\`"]/gs, (token, escaped) =>
+      // Quote the dollar before decoding an escaped opening parenthesis:
+      // only mapPowerShellString should introduce executable substitutions.
+      const literal = part => part.replace(/`(.)|\$(?=`\()|[\\`"]/gs, (token, escaped) =>
         quoteDoubleLiteral(PS_ESCAPES[escaped] ?? escaped ?? token));
       return `"${depth < 32 ? mapPowerShellString(body, literal, expression) : literal(body)}"`;
     }
