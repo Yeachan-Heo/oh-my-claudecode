@@ -6,6 +6,7 @@ import { afterAll, describe, expect, it } from 'vitest';
 import { spawn, spawnSync, type SpawnSyncReturns } from 'node:child_process';
 import { chmodSync, closeSync, constants as fsConstants, copyFileSync, existsSync, openSync, truncateSync, linkSync, lstatSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync, mkdirSync } from 'node:fs';
 import { delimiter, relative } from 'node:path';
+import { tmpdir } from 'node:os';
 import {
   ENV, CONFIG_DIR, HOME_DIR, ENTRY_MODULE, join, GUARD, HOOK, SETTINGS_TOOL, UNIT, PYBIN, generatedCommand, HAS_PYTHON3, IS_WINDOWS, cleanup, fixture, hookHeld, hookInput, hookPasses, now, pauseDoc,
   readJson, readText, runPyCode, runSync, native as nativePath, pathEntry, shellQuote, sleep, SLOT_HOLD, SLOTS_LIB, spawnPy, spawnPyCode, startHook, waitFor, WAIT_MS, writeCache, writeCacheFull, writeGoldenCache, writePause, writePauseV3, writeTranscript, GOLDEN, type Fixture, type Proc,
@@ -1972,6 +1973,19 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
       expect(existsSync(f.pause), 'no pause was published').toBe(false);
       expect(readText(logPath), 'nothing was appended to the program').toBe(before);
     } finally { await stopGuard(g); }
+  });
+
+  it.skipIf(!IS_WINDOWS)('refuses a Git Bash /tmp alias for the state file before writing it', () => {
+    const f = fixture('msys-temp-collision', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
+    const ours = { matcher: '*', hooks: [{ type: 'command', command: generatedCommand(f.pause, HOOK, PYBIN), timeout: 21600 }] };
+    const command = `node "/tmp/${slashes(relative(tmpdir(), f.state))}"`;
+    writeFileSync(f.state, 'console.log("hook")', 'utf8');
+    writeFileSync(f.settings, JSON.stringify({ hooks: { PreToolUse: [ours, { matcher: 'Bash', hooks: [{ type: 'command', command }] }] } }), 'utf8');
+    writeFileSync(f.cfg, JSON.stringify({ usage_cache: f.cache, pause_file: f.pause, state_file: f.state, log_file: f.log, settings_file: f.settings }), 'utf8');
+    const r = runSync(GUARD, ['--config', f.cfg, '--once']);
+    expect(r.status, `${command}: ${r.stdout}${r.stderr}`).toBe(2);
+    expect(r.stderr).toContain('Git Bash /tmp');
+    expect(readFileSync(f.state, 'utf8')).toBe('console.log("hook")');
   });
 
   it.skipIf(!IS_WINDOWS)('on Windows a Git Bash drive path (/c/...) in a command of another hook names the file it spells: a state file that such a command writes or runs is a collision, as the same path with a drive letter', () => {
