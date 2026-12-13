@@ -38,7 +38,10 @@ function installDrainHooks(hooks: string, scratch: string, ref: string, lock: st
   const gitdir = dirname(scratch).split(sep).join('/').replace(/[\\*?[]/g, '\\$&');
   const scope = join(scratch, 'scope.config');
   writeFileSync(scope, `[includeIf ${JSON.stringify(`gitdir:${gitdir}`)}]\npath = hooks.config\n`);
-  writeFileSync(join(scratch, 'hooks.config'), `[core]\nhooksPath = ${JSON.stringify(proxy.split(sep).join('/'))}\n`);
+  // Nested writers need the same maintenance exclusion as direct fetch/merge:
+  // implicit pack-refs transactions must not inherit the outer writer's identity.
+  writeFileSync(join(scratch, 'hooks.config'),
+    `[core]\nhooksPath = ${JSON.stringify(proxy.split(sep).join('/'))}\n[maintenance]\nauto = false\n`);
   const marker = basename(scratch);
   // Hook configuration queries must see the real hooks directory. Reapply
   // tracking only to nested writers in this worktree, not to other repos
