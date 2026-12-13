@@ -150,11 +150,12 @@ function normalizePowerShell(command, depth = 0) {
       const body = text.slice(array ? 2 : 1, -1).trim();
       const parts = tokenizePowerShell(body, false, array).filter(part => part.kind !== 'comment');
       // An array collects output from each statement as well as comma lists.
-      // Only split between quoted values, never inside a string or expression.
+      // Keep variable slots in order; leave executable expressions to the walker.
       const quoted = parts.filter(part => ['single', 'double'].includes(part.kind));
-      if (array && quoted.length && parts.every(part =>
-        ['single', 'double'].includes(part.kind) || (part.kind === 'code' && /^[\s,;]*$/.test(part.text)))) {
-        const values = quoted.map(part => expression(part.text));
+      const elements = array && quoted.length && parts.flatMap(part =>
+        part.kind === 'code' ? part.text.split(/[\s,;]+/).filter(Boolean) : [part]);
+      if (elements && elements.every(item => typeof item !== 'string' || /^\$(?:[\w:]+|\{[\w:]+\})$/.test(item))) {
+        const values = elements.map(item => typeof item === 'string' ? normalizeVariable(item) : expression(item.text));
         // At a pipeline start (including an assignment RHS), the array is
         // data. Keep substitutions visible without inventing a command.
         return argumentPosition ? values.join(' ') : values.join(',');
@@ -162,7 +163,6 @@ function normalizePowerShell(command, depth = 0) {
       const value = expression(body);
       return quoted.length === 1 && parts.every(part => part === quoted[0] || !part.text.trim()) ? value : `$(${value})`;
     }
-    if (kind === 'comment') return ' ';
     // Keep the escaped delimiter verbatim; only ASCII apostrophes need Bash escaping.
     if (kind === 'single') return closed ? `'${text.slice(1, -1).replace(/['‘’‚‛]{2}/g, pair => pair[1] === "'" ? "'\\''" : pair[1])}'` : text;
     if (kind === 'double') {
@@ -188,7 +188,9 @@ function normalizePowerShell(command, depth = 0) {
         quoteDoubleLiteral(escaped ? decodePowerShellEscape(escaped) : token));
       return `"${mapPowerShellString(body, literal, expression, normalizeVariable)}"`;
     }
-    const translate = part => part.replace(/`\r?\n|`(u\{[\da-fA-F]{1,6}\}|.)|\\|\$(?=`)|\$\{(?:`.|[^}`])*\}|@\{|[{};=\n]/gs, (token, escaped) => {
+    const translate = part => part.replace(/`\r?\n|`(u\{[\da-fA-F]{1,6}\}|.)|\\|\$(?=`)|\$\{(?:`.|[^}`])*\}|@\{|[{};=\n]|(?<!\S)\*>(?:>|&1)?/gs, (token, escaped) => {
+      // Bash recognizes the redirect but would pass the stream selector as argv.
+      if (token.startsWith('*>')) return token.slice(1);
       // Script blocks delimit commands even without spaces. Leave braced
       // variables, quoted text and backtick-escaped braces intact.
       if (token.startsWith('${')) return normalizeVariable(token);
@@ -223,10 +225,17 @@ function normalizePowerShell(command, depth = 0) {
       '$1 ',
     ).replace(/(^|[;|&(\n])[ \t]*\.[ \t]+/g, '$1 ').slice(prefix.length);
   }
-  return tokenizePowerShell(command, true).map(part => {
+  // Comments are whitespace, including between an assignment target and '='.
+  const parts = [];
+  for (let part of tokenizePowerShell(command, true)) {
+    if (part.kind === 'comment') part = { kind: 'code', text: ' ' };
+    if (part.kind === 'code' && parts.at(-1)?.kind === 'code') parts.at(-1).text += part.text;
+    else parts.push(part);
+  }
+  return parts.map(part => {
     const value = normalizePart(part);
     if (part.kind !== 'code') {
-      if (part.kind !== 'comment') argumentPosition = true;
+      argumentPosition = true;
     } else {
       let i = value.length - 1;
       while (i >= 0 && /[ \t\r]/.test(value[i])) i--;
