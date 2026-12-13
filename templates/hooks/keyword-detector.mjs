@@ -369,6 +369,9 @@ function omcRuIsModeKeyword(keywordText) {
 }
 const OMC_RU_INFORMATIONAL_PATTERN = /(?<![\p{L}\p{N}_])(?:что\s+(?:такое|за\s+(?:режим|штука)|значит|означает|делает|умеет|лучше)|как\s+(?:(?:он|она|оно|они|это|этот|эта|режим)\s+)?(?:работает|работают|устроен\p{L}*|пользоваться|использовать|запустить|включить|вызвать|отменить|выключить|остановить|понять)|расскажи(?:те)?\s+(?:(?:мне|нам|подробнее|подробно|немного|вкратце)\s+)*(?:про|о|об|обо)|объясни(?:те)?(?:\s+(?:мне|нам))?[\s,]+(?:что|как|зачем|почему|чем|в\s+ч[её]м|разниц\p{L}*|про|смысл)|в\s+ч[её]м\s+(?:разница|смысл|отличие)|разница\s+между|чем\s+отлича\p{L}*|(?:зачем|для\s+чего)\s+(?:нужен|нужна|нужно|нужны))(?![\p{L}\p{N}_])/u;
 function omcRuHasHelpIntent(text) {
+  // Polite questions use infinitives: «можешь объяснить, почему …».
+  if (/(?<![\p{L}\p{N}_])(?:объяснить|рассказать)(?![\p{L}\p{N}_])/u.test(text) &&
+      OMC_RU_POLITE_PATTERN.test(text)) return true;
   // Comparing modes asks for help; comparing branches or files is work.
   const comparison = text.match(/(?<![\p{L}\p{N}_])сравни(?:те)?\s+(?:режимы?\s+)?([\w-]+)/u);
   return OMC_RU_INFORMATIONAL_PATTERN.test(text) || Boolean(comparison && omcRuIsModeKeyword(comparison[1]));
@@ -377,6 +380,7 @@ function omcRuHasHelpIntent(text) {
 // Imperatives and polite requests that make a «…?» sentence a command.
 const OMC_RU_IMPERATIVE_PATTERN = /(?<![\p{L}\p{N}_])(?:сделай|делай|доделай|доведи|доводи|добей|дожми|запусти|запускай|включи|включай|начни|начинай|давай|проведи|разбери|составь|поставь|заведи|оформи|работай|продолжай|реализуй|собери|напиши|почини|исправь|построй|используй|юзай|стартуй|активируй|подключи|вруби|возьми|веди|отмени|останови|выключи|отключи|сбрось|прекрати|заверши|стоп|запили|чини|жми|гони|го|поехали|создай|разработай|настрой|перенеси|сверстай|переведи|перепиши|зафиксируй|сравни)(?:те)?(?![\p{L}\p{N}_])/u;
 const OMC_RU_POLITE_PATTERN = /(?<![\p{L}\p{N}_])(?:можешь|можете|сможешь|сможете|мог(?:ла|ли)?\s+бы)(?![\p{L}\p{N}_])/u;
+const OMC_RU_REPORT_PATTERN = /(?:\sи\s+|,\s*)(?:объясни|расскажи)(?:те)?(?=[\s,])/u;
 const OMC_RU_SENTENCE_BREAK = /[.!?\n…]/u;
 
 // A clause or sentence around [start, end): it stops at a break character, or
@@ -927,7 +931,7 @@ function isInformationalKeywordContext(text, position, keywordLength, keywordTex
         ? line.slice(lineOffset + keywordLength).replace(/^\s*[:：]?\s*/u, '')
         : requestLine.trimStart();
       if (work.search(OMC_RU_IMPERATIVE_PATTERN) === 0 && !work.startsWith('сравни')) return false;
-      const report = task.search(/(?:\sи\s+|,\s*)(?:объясни|расскажи)(?:те)?(?=[\s,])/u);
+      const report = task.search(OMC_RU_REPORT_PATTERN);
       if (report > 0 && OMC_RU_IMPERATIVE_PATTERN.test(task.slice(0, report))) return false;
       if (omcRuHasHelpIntent(task) ||
           (omcRuIsBareQuestion(task, 0, 0) && work.search(TASK_ACTION_VERB_PATTERN) !== 0)) return true;
@@ -950,6 +954,14 @@ function isInformationalKeywordContext(text, position, keywordLength, keywordTex
     // keyword in the same clause overrides the execution shortcut.
     if (russianHelp && omcRuHasHelpIntent(masked.slice(clause.from, position))) {
       return true;
+    }
+    // A trailing Russian report request doesn't turn English work into help.
+    if (russianHelp && hasActivationIntent && hasExecutionDirective) {
+      const report = masked.slice(position + keywordLength, clause.to).search(OMC_RU_REPORT_PATTERN);
+      if (report >= 0) {
+        const task = masked.slice(clause.from, position + keywordLength + report);
+        if (hasEnglishActivation(task, keywordText) && hasActionableRequestLine(task)) return false;
+      }
     }
     // Russian modal infinitives also occur in questions. Bare-question
     // detection already exempts Russian imperatives and polite requests.

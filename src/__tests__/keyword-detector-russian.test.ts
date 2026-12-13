@@ -122,6 +122,8 @@ describe.each([SCRIPT_PATH, join(root, 'templates', 'hooks', 'keyword-detector.m
 
   it.each([
     'почему нужно запустить ralph?',
+    'Можешь объяснить, почему нужно запустить ralph?',
+    'Можете рассказать, почему нужно запустить ralph перед npm run build?',
     'почему нужно запустить ralph перед npm run build?',
     'объясни, почему для Node.js нужно запустить ralph',
   ])('does not execute an embedded modal request: %s', (prompt) => {
@@ -130,6 +132,7 @@ describe.each([SCRIPT_PATH, join(root, 'templates', 'hooks', 'keyword-detector.m
 
   it.each([
     'Посмотри src/foo.ts; use autopilot to fix "the error"',
+    'Can you use autopilot to fix тест и объясни, что изменилось?',
     'что такое ralph?; затем запусти autopilot',
   ])('preserves a separate activation clause: %s', (prompt) => {
     expect(detectedModes(prompt, script)).toEqual(['AUTOPILOT']);
