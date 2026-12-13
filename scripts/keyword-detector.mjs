@@ -710,7 +710,7 @@ function hasActivationIntentNearKeyword(context, keyword) {
     new RegExp(`\\b(?:use|run|start|enable|activate|invoke|trigger|launch)\\b[^\\n]{0,28}\\b${escaped}\\b`, 'i'),
     // A Russian activation verb before an English mode name («запусти ralph»,
     // «включи autopilot»); a negated verb («не запускай ralph») does not count.
-    new RegExp(`(?<![\\p{L}\\p{N}_])(?<!(?<![\\p{L}\\p{N}_])не\\s+)(?:запуст|запуск|включ|вруб|активир|используй|юзай|стартуй|начни|начинай|подключ|давай|поехали|го(?![\\p{L}]))\\p{L}*[^\\n.!?]{0,28}(?<![\\p{L}\\p{N}_])${escaped}(?![\\p{L}\\p{N}_])`, 'iu'),
+    new RegExp(`${OMC_RU_ACTIVATION.source}[^\\n.!?]{0,28}(?<![\\p{L}\\p{N}_])${escaped}(?![\\p{L}\\p{N}_])`, 'iu'),
     new RegExp(`\\b(?:fix|debug|investigate|resolve|handle|patch|address)\\b[^\\n]{0,28}\\b(?:issue|bug|problem|error)\\b[^\\n]{0,12}\\b(?:with|in)\\s+\\b${escaped}\\b`, 'i'),
 
   ];
@@ -2349,8 +2349,8 @@ const OMC_RU_TRIGGERS = [
   { mode: 'autopilot', kind: 'name', re: omcRuRe('‹автопилот\\p{L}*›') },
 
   { mode: 'deep-interview', kind: 'command', ...OMC_RU_COMMAND.interview, re: omcRuRe('‹(?:(?:уточняющ|глубок)\\p{L}*\\s+интервью|дип[\\s-]?интервью)\\p{L}*›') },
-  { mode: 'deep-interview', kind: 'command', ...OMC_RU_COMMAND.interview, re: omcRuRe('‹интервью\\p{L}*(?:\\s+§){0,2}?\\s+(?:со\\s+мной|меня)›|‹интервью\\p{L}*\\s+по\\s+(?:задач|требовани|фич|тз|техзадани|проект|иде|спек)\\p{L}*›') },
-  { mode: 'deep-interview', kind: 'imperative', re: omcRuRe('‹(?:проведи|устрой|начни|сделай|давай)(?:те)?\\s+(?:со\\s+мной|мне)\\s+(?:§\\s+)?интервью›|‹(?:про)?интервьюир\\p{L}*\\s+меня›') },
+  { mode: 'deep-interview', kind: 'command', ...OMC_RU_COMMAND.interview, re: omcRuRe('‹интервью(?:\\s+§){0,2}?\\s+(?:со\\s+мной|меня)›|‹интервью\\s+по\\s+(?:задач|требовани|фич|тз|техзадани|проект|иде|спек)\\p{L}*›') },
+  { mode: 'deep-interview', kind: 'imperative', re: omcRuRe('‹(?:проведи|устрой|начни|сделай|давай)(?:те)?\\s+(?:со\\s+мной|мне)\\s+(?:§\\s+)?интервью›|‹(?:про)?интервьюируй(?:те)?\\s+меня›') },
   {
     mode: 'deep-interview',
     kind: 'imperative',
@@ -2418,7 +2418,8 @@ function omcRuIsRequestedContent(text, index, sentenceFrom, veto) {
   const from = start + text.slice(start, index).lastIndexOf(';') + 1;
   const before = text.slice(Math.max(sentenceFrom, from), index);
   if (veto.test(before) && (!OMC_RU_WRITE_BUILD.test(before) || OMC_RU_CONTENT_NOUN.test(before))) return true;
-  const window = text.slice(from, index);
+  // Colon-introduced content can span semicolons within the paragraph.
+  const window = text.slice(start, index);
   let paragraph = 0;
   for (const blank of window.matchAll(OMC_RU_PARAGRAPH_BREAK)) paragraph = blank.index + blank[0].length;
   const colon = window.lastIndexOf(':');
@@ -2459,9 +2460,12 @@ function omcRuIsActionable(text, index, length, trigger, quoted) {
     }
     case 'name': {
       const verb = OMC_RU_IMPERATIVE_PATTERN.exec(before);
-      return OMC_RU_ACTIVATION.test(clauseText) ||
-        (OMC_RU_NAME_PREFIX.test(before) && verb && !OMC_RU_NEGATED_BEFORE.test(before.slice(0, verb.index))) ||
-        (text.slice(sentence.from, index).trim() === '' && /^\s*[:,—–]\s*\S/u.test(text.slice(end, end + 40)));
+      if (OMC_RU_ACTIVATION.test(clauseText) ||
+          (OMC_RU_NAME_PREFIX.test(before) && verb && !OMC_RU_NEGATED_BEFORE.test(before.slice(0, verb.index)))) return true;
+      const suffix = text.slice(end, end + OMC_RU_SPAN_LIMIT);
+      if (text.slice(sentence.from, index).trim() || !/^\s*[:,—–]\s*\S/u.test(suffix)) return false;
+      const request = suffix.replace(/^\s*[:,—–]\s*/u, '').split('\n', 1)[0];
+      return !OMC_RU_INFORMATIONAL_PATTERN.test(request) || omcRuIsExplicitTask(request);
     }
     case 'command':
       return omcRuIsCommand(text, index, end, clause, sentence, trigger);
