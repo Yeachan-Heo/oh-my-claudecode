@@ -440,10 +440,11 @@ function omcRuIsModeKeyword(keywordText) {
   return OMC_RU_MODE_KEYWORD.test(String(keywordText || '').trim());
 }
 const OMC_RU_INFORMATIONAL_PATTERN = /(?<![\p{L}\p{N}_])(?:что\s+(?:такое|за\s+(?:режим|штука)|значит|означает|делает|умеет|лучше)|как\s+(?:(?:он|она|оно|они|это|этот|эта|режим)\s+)?(?:работает|работают|устроен\p{L}*|пользоваться|использовать|запустить|включить|вызвать|отменить|выключить|остановить|понять)|расскажи(?:те)?\s+(?:(?:мне|нам|подробнее|подробно|немного|вкратце)\s+)*(?:про|о|об|обо)|объясни(?:те)?(?:\s+(?:мне|нам))?[\s,]+(?:что|как|зачем|почему|чем|в\s+ч[её]м|разниц\p{L}*|про|смысл)|в\s+ч[её]м\s+(?:разница|смысл|отличие)|разница\s+между|чем\s+отлича\p{L}*|(?:зачем|для\s+чего)\s+(?:нужен|нужна|нужно|нужны))(?![\p{L}\p{N}_])/u;
+const OMC_RU_DECLINED_HELP = /(?<![\p{L}\p{N}_])не\s+(?:(?:нужно|надо|стоит)\s+)?(?:объяснять|объясняй(?:те)?|рассказывать|рассказывай(?:те)?)(?!\p{L})(?:\s*,)?[^,\n]+,?/gu;
 function omcRuHasHelpIntent(text, modeOffset = text.length) {
   // Drop only a declined explanation completed before the next clause.
   // Consume an unterminated tail once instead of retrying at each «не».
-  text = text.replace(/(?<![\p{L}\p{N}_])не\s+(?:(?:нужно|надо|стоит)\s+)?(?:объяснять|объясняй(?:те)?|рассказывать|рассказывай(?:те)?)(?!\p{L})(?:\s*,)?[^,\n]+,?/gu,
+  text = text.replace(OMC_RU_DECLINED_HELP,
     match => match.endsWith(',') ? ' '.repeat(match.length) : match);
   // Polite questions use infinitives: «можешь объяснить, почему …».
   const explanation = text.search(/(?<![\p{L}\p{N}_])(?:объяснить|рассказать)(?![\p{L}\p{N}_])/u);
@@ -967,7 +968,15 @@ function isInformationalKeywordContext(text, position, keywordLength, keywordTex
   // Quotes and Russian clauses stop at newlines. Keep offsets local so each
   // mention in a pasted transcript doesn't rescan the entire prompt.
   const clause = checkRussianIntent && omcRuSpan(masked, lineOffset, lineOffset + keywordLength, OMC_RU_SENTENCE_BREAK);
-  const russianHelp = clause && omcRuHasHelpIntent(masked.slice(clause.from, clause.to), lineOffset - clause.from);
+  const clauseText = clause && masked.slice(clause.from, clause.to);
+  if (clauseText) {
+    // A mode inside a declined explanation is not the subsequent command.
+    for (const match of clauseText.matchAll(OMC_RU_DECLINED_HELP)) {
+      if (match.index > lineOffset - clause.from) break;
+      if (lineOffset - clause.from < match.index + match[0].length) return true;
+    }
+  }
+  const russianHelp = clause && omcRuHasHelpIntent(clauseText, lineOffset - clause.from);
   const hasInformationalIntent = russianHelp || INFORMATIONAL_INTENT_PATTERNS.some((pattern) => pattern.test(context));
   const keywordInsideQuotes = lineBounds.quotes.has(position);
   const hasExecutionDirective = /\b(?:fix|debug|investigate|resolve|handle|patch|address|implement|build)\b/i.test(context);
@@ -1043,9 +1052,9 @@ function isInformationalKeywordContext(text, position, keywordLength, keywordTex
       // «почини тесты и объясни, что изменилось» asks for work before a report.
       const task = requestLine === line ? masked : getKeywordLine(requestLine, 0).masked;
       // A leading work command can embed a question as its subject.
-      const work = requestLine === line
+      const work = (requestLine === line
         ? line.slice(lineOffset + keywordLength).replace(/^\s*[:：]?\s*/u, '')
-        : requestLine.trimStart();
+        : requestLine.trimStart()).replace(/^пожалуйста(?:\s*,\s*|\s+)/iu, '');
       if (work.search(OMC_RU_IMPERATIVE_PATTERN) === 0 && !work.startsWith('сравни')) return false;
       const report = task.search(OMC_RU_REPORT_PATTERN);
       if (report > 0 && OMC_RU_IMPERATIVE_PATTERN.test(task.slice(0, report))) return false;
