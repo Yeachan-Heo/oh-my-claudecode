@@ -139,12 +139,21 @@ function normalizePowerShell(command, depth = 0) {
   // Never turn executable subexpressions into literal text at the recursion cap.
   if (depth >= 32) throw new RangeError(TOO_DEEP_LABEL);
   const expression = body => normalizePowerShell(body, depth + 1);
+  const blocks = [];
   return tokenizePowerShell(command, true).map(({ kind, text, closed }) => {
     if (kind === 'group') {
       // A quoted value is one literal argument. A pipeline also supplies one
       // argument, but its commands must remain visible to the shell walker.
-      const body = text.slice(1, -1).trim();
+      const array = text.startsWith('@(');
+      const body = text.slice(array ? 2 : 1, -1).trim();
       const parts = tokenizePowerShell(body);
+      // Expand quoted array elements as separate native arguments, never
+      // splitting commas inside strings or executable subexpressions.
+      if (array && parts.length % 2 && parts.every((part, index) => index % 2
+        ? part.kind === 'code' && part.text.trim() === ','
+        : ['single', 'double'].includes(part.kind))) {
+        return parts.filter((_, index) => index % 2 === 0).map(part => expression(part.text)).join(' ');
+      }
       const value = expression(body);
       return parts.length === 1 && ['single', 'double'].includes(parts[0].kind) ? value : `$(${value})`;
     }
@@ -163,12 +172,27 @@ function normalizePowerShell(command, depth = 0) {
         quoteDoubleLiteral(escaped ? decodePowerShellEscape(escaped) : token));
       return `"${mapPowerShellString(body, literal, expression)}"`;
     }
-    const translate = part => part.replace(/`\r?\n|`(u\{[\da-fA-F]{1,6}\}|.)|\\|\$(?=`)|\$\{[^{}\\`]*\}|[{}]/gs, (token, escaped) => {
+    const translate = part => part.replace(/`\r?\n|`(u\{[\da-fA-F]{1,6}\}|.)|\\|\$(?=`)|\$\{[^{}\\`]*\}|@\{|[{};=\n]/gs, (token, escaped) => {
       // Script blocks delimit commands even without spaces. Leave braced
       // variables, quoted text and backtick-escaped braces intact.
       if (token.startsWith('${')) return token;
       if (token === '$') return quoteDoubleLiteral(token);
-      if (token === '{' || token === '}') return kind === 'code' ? ' ; ' : token;
+      if (token === '@{' || token === '{' || token === '}') {
+        if (kind !== 'code') return token;
+        if (token === '}') blocks.pop();
+        else blocks.push(token === '@{' ? { key: true } : null);
+        return ' ; ';
+      }
+      if (token === ';' || token === '\n' || token === '=') {
+        // Only the first equals in a hashtable entry starts a value pipeline.
+        const table = kind === 'code' && blocks.at(-1);
+        if (table && token === '=' && table.key) {
+          table.key = false;
+          return ' ; ';
+        }
+        if (table && token !== '=') table.key = true;
+        return token;
+      }
       if (token === '\\') return '\\\\';
       if (!escaped) return '';
       const value = decodePowerShellEscape(escaped);

@@ -862,8 +862,9 @@ export function tokenizePowerShell(src, splitGroups = false) {
     const c = s[i];
     if (c === '`') { i += 2; continue; }
     // Opt in only for callers that recursively inspect grouped arguments.
-    if (splitGroups && c === '(' && /[ \t]/.test(s[i - 1])) {
-      const end = subexprEnd(i + 1, 1);
+    const array = c === '@' && s[i + 1] === '(';
+    if (splitGroups && (c === '(' || array) && /[ \t]/.test(s[i - 1])) {
+      const end = subexprEnd(i + (array ? 2 : 1), 1);
       if (s[end - 1] === ')') {
         flushCode(i);
         push('group', i, end, true);

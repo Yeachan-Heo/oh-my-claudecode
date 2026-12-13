@@ -1098,6 +1098,12 @@ describe('git-guardrails hook', () => {
 
   it.each([
     ['$result = git reset --hard HEAD', 2],
+    ['$result = @{ Reset = git reset --hard HEAD }', 2],
+    ["$result = @{ Safe = git status; 'Reset' = git reset --hard HEAD }", 2],
+    ["$result = @{ Message = 'git reset --hard HEAD' }", 0],
+    ["git reset @('--hard') HEAD", 2],
+    ["git @('reset', '--hard', 'HEAD')", 2],
+    ["git reset @('--soft') HEAD", 0],
     ['git status; $script:result=git reset --hard HEAD', 2],
     ['if ($true) { ${result} += git reset --hard HEAD }', 2],
     ['$result = git status', 0],
