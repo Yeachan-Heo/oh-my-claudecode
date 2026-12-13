@@ -109,7 +109,7 @@ function buildTargets(projectRoot: string, projectRoots: string[], scopeMode: 'c
   const claudeDir = getClaudeConfigDir();
   const targets: SessionTarget[] = [];
 
-  if (scopeMode === 'all') {
+  if (scopeMode === 'all' || scopeMode === 'project') {
     for (const filePath of listJsonFiles(join(claudeDir, 'projects'))) {
       targets.push({ filePath, sourceType: 'project-transcript' });
     }

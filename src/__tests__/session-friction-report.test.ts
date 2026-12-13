@@ -107,6 +107,64 @@ describe('session friction report', () => {
     expect(session?.replayToolCalls).toBe(1);
   });
 
+  it.each(['other-project', 'OTHER-PROJECT'])('scans transcripts for a named project filter outside the working directory (%s)', async (project) => {
+    const otherProject = join(tempRoot, 'workspace', 'other-project');
+    const otherProjectDir = join(claudeDir, 'projects', encodeProjectPath(otherProject));
+    writeJsonl(join(otherProjectDir, 'session-other.jsonl'), [
+      {
+        sessionId: 'session-other',
+        cwd: otherProject,
+        type: 'user',
+        timestamp: '2026-03-09T11:00:00.000Z',
+        message: { role: 'user', content: 'other project prompt' },
+        context_window: 200_000,
+        input_tokens: 160_000,
+      },
+    ]);
+
+    const report = await generateSessionFrictionReport({ workingDirectory: repoRoot, project });
+
+    expect(report.scope.mode).toBe('project');
+    expect(report.scope.project).toBe(project);
+    expect(report.totals.sessions).toBe(1);
+    expect(report.sessions.map((session) => session.sessionId)).toEqual(['session-other']);
+    expect(report.sessions[0].projectPath).toBe(otherProject);
+    expect(report.sessions[0].estimatedContextPercent).toBe(80);
+  });
+
+  it('keeps current and named project scopes isolated when other project transcripts exist', async () => {
+    const otherProject = join(tempRoot, 'workspace', 'other-project');
+    const otherProjectDir = join(claudeDir, 'projects', encodeProjectPath(otherProject));
+    writeJsonl(join(otherProjectDir, 'session-other.jsonl'), [
+      {
+        sessionId: 'session-other',
+        cwd: otherProject,
+        type: 'user',
+        timestamp: '2026-03-09T11:00:00.000Z',
+        message: { role: 'user', content: 'other project prompt' },
+      },
+    ]);
+
+    const currentReport = await generateSessionFrictionReport({ workingDirectory: repoRoot });
+    expect(currentReport.sessions.map((session) => session.sessionId)).toEqual(['session-current']);
+
+    const unmatchedReport = await generateSessionFrictionReport({
+      workingDirectory: repoRoot,
+      project: 'nonexistent-project',
+    });
+    expect(unmatchedReport.scope.mode).toBe('project');
+    expect(unmatchedReport.totals.sessions).toBe(0);
+    expect(unmatchedReport.sessions).toEqual([]);
+
+    const currentNamedReport = await generateSessionFrictionReport({
+      workingDirectory: repoRoot,
+      project: repoRoot,
+    });
+    expect(currentNamedReport.sessions.map((session) => session.sessionId)).toEqual(['session-current']);
+    expect(currentNamedReport.sessions[0].sources).toEqual(['omc-session-replay', 'project-transcript']);
+    expect(currentNamedReport.sessions[0].transcriptLines).toBe(5);
+  });
+
   it('reads message.usage tokens from Claude Code format (issue #5279 repro)', async () => {
     const currentProjectDir = join(claudeDir, 'projects', encodeProjectPath(repoRoot));
     // Create a 200 KB transcript with 20000 input tokens in message.usage
