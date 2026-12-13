@@ -60,6 +60,14 @@ const GENERATED_RUNTIME_ENTRYPOINTS = new Set([
   "bridge/team-mcp.cjs",
   "dist/hooks/skill-bridge.cjs",
 ]);
+// Committed outputs of the deleted src/cli/team.ts. Only the release PR
+// changes tracked dist/, so they stay committed until then, but a clean pack
+// rebuilds dist/ from src/ and lacks them. Remove an entry once the release PR
+// deletes its file.
+const RELEASE_PENDING_DIST_REMOVALS = new Set([
+  "dist/cli/team.d.ts",
+  "dist/cli/team.js",
+]);
 
 let packedPackageCache: PackedPackage | null = null;
 let packedPackageError: unknown = null;
@@ -202,17 +210,6 @@ afterAll(() => {
 // aborts this file and is cached to prevent a second pack attempt.
 const packedPackageFixture = getPackedPackage();
 
-// Only the release PR touches tracked dist/, so a source deleted in a feature
-// PR leaves its committed tsc output behind until then. A clean pack rebuilds
-// dist/ from src/ and cannot contain it.
-function isOrphanedDistOutput(relativePath: string): boolean {
-  const match = /^dist\/(.+?)(?:\.d\.ts|\.js)$/.exec(relativePath);
-  if (!match) return false;
-  return !["ts", "tsx"].some((extension) =>
-    existsSync(join(committedSnapshotCache!, "src", `${match[1]}.${extension}`)),
-  );
-}
-
 function expectedNpmShimNames(binName: string): string[] {
   return [binName, `${binName}.cmd`, `${binName}.ps1`];
 }
@@ -246,7 +243,7 @@ describe("npm package bin surface regression", () => {
     for (const relativePath of surface.requiredPaths) {
       if (
         !packedPackageFixture.files.has(relativePath)
-        && isOrphanedDistOutput(relativePath)
+        && RELEASE_PENDING_DIST_REMOVALS.has(relativePath)
       ) continue;
       expect(packedPackageFixture.files.has(relativePath), relativePath).toBe(
         true,
