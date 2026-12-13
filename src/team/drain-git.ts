@@ -56,6 +56,14 @@ function installDrainHooks(hooks: string, scratch: string, ref: string, lock: st
   // tracking only to nested writers in this worktree, not to other repos
   // or to a newly selected hook directory. Remove the shim before exec.
   const bin = mkdtempSync(join(scratch, 'bin-'));
+  // Installed helpers such as git-subtree need the real GIT_EXEC_PATH
+  // immediately, while their Git children still need the shim first on PATH.
+  writeFileSync(join(bin, 'external'), `#!/bin/sh
+export GIT_EXEC_PATH="$OMC_DRAIN_EXEC_PATH"
+name=\${0##*/}
+helper=$(PATH="$GIT_EXEC_PATH:$OMC_DRAIN_GIT_PATH" command -v "$name") || exit 1
+exec "$helper" "$@"
+`, { mode: 0o700 });
   writeFileSync(join(bin, 'git'), `#!/bin/sh
 PATH="$OMC_DRAIN_GIT_PATH"
 unset OMC_DRAIN_GIT_PATH
@@ -85,6 +93,11 @@ needs_tracking() {
     # External git-foo commands, like shell aliases, can run several Git
     # children. Let each child select its own repository and writer.
     if command -v "git-$command_name" >/dev/null || [ -x "$(git --exec-path)/git-$command_name" ]; then
+      case "$command_name" in
+        */*) return 1 ;;
+      esac
+      wrapper=${pathArg(bin)}/git-"$command_name"
+      [ -x "$wrapper" ] || ln ${pathArg(bin)}/external "$wrapper" || [ -x "$wrapper" ] || exit 1
       shell_alias=1
       return 1
     fi
@@ -227,7 +240,9 @@ exec git "$@"
       refs/*:*[!0]*) continue ;;
       refs/*:0*)
         packed=$(git rev-parse --git-path packed-refs) || exit 1
-        if [ -f "$packed.lock" ] && [ -f "$packed.new" ] &&
+        if [ "$OMC_DRAIN_WRITER" = update-ref ] && [ -f "\${path%.lock}" ] && [ -f "$packed" ] && [ ! -e "$packed.new" ]; then
+          pin "$packed.lock" packed-refs.lock
+        elif [ -f "$packed.lock" ] && [ -f "$packed.new" ] &&
            awk -v ref="$name" '$2 == ref { found = 1 } END { exit !found }' "$packed" &&
            awk -v ref="$name" '$2 == ref { found = 1 } END { exit found }' "$packed.new"; then
           pin "$packed.lock" packed-refs.lock
@@ -268,7 +283,7 @@ export PATH="$(cd ${pathArg(bin)} && pwd):$PATH"
 exec ${pathArg(original)} "$@"
 `, { mode: 0o700 });
   }
-  return proxy;
+  return scope;
 }
 
 function sameFile(a: string, b: string): boolean {
@@ -310,14 +325,19 @@ function captureBatches(scratch: string, leader: string, deadline: number): void
           pin(join(dir, 'HEAD.lock'), join(scratch, 'HEAD-pin'));
         }
       }
-      // A loose deletion alone does not prove ownership of packed-refs.lock.
+      // Prepared update-ref deletions lock an existing store even when
+      // none of the deleted refs are packed and no rewrite is needed.
       const packed = join(common, 'packed-refs');
-      if (deletions.size && existsSync(packed + '.lock') && existsSync(packed + '.new') && existsSync(packed)) {
-        const records = (path: string) => readFileSync(path, 'utf8').split('\n').map(line => line.split(' ')[1]);
-        const remaining = new Set(records(packed + '.new'));
-        if (records(packed).some(name => deletions.has(name) && !remaining.has(name))) {
+      if (deletions.size && existsSync(packed + '.lock') && existsSync(packed)) {
+        if (!existsSync(packed + '.new') && [...deletions].some(name => existsSync(join(common, name)))) {
           pin(packed + '.lock', join(scratch, 'packed-refs.lock'));
-          pin(packed + '.new', join(scratch, 'packed-refs.new'));
+        } else if (existsSync(packed + '.new')) {
+          const records = (path: string) => readFileSync(path, 'utf8').split('\n').map(line => line.split(' ')[1]);
+          const remaining = new Set(records(packed + '.new'));
+          if (records(packed).some(name => deletions.has(name) && !remaining.has(name))) {
+            pin(packed + '.lock', join(scratch, 'packed-refs.lock'));
+            pin(packed + '.new', join(scratch, 'packed-refs.new'));
+          }
         }
       }
       if (Date.now() < deadline) renameSync(pending, pending.replace(/pending$/, 'pinned'));
@@ -560,14 +580,14 @@ export function createDrainGit(deadline: number, mergerPath: string, leaderRef: 
     timer.unref();
   });
 
-  async function run(cwd: string, args: string[], input?: string, hooksPath?: string): Promise<string> {
+  async function run(cwd: string, args: string[], input?: string, hookScope?: string): Promise<string> {
     if (expired || Date.now() >= deadline) throw new DrainTimeout();
     const indexDir = cwd === mergerPath ? scratch : undefined;
     // Keep the real Git directory for conditional settings. Only the index is private.
     // Automatic maintenance can start untracked pack-refs writers during fetch or merge.
     const argv = ['-c', 'maintenance.auto=false'];
     if (indexDir) argv.push('-c', 'submodule.recurse=false');
-    if (hooksPath) argv.push('-c', 'core.hooksPath=' + hooksPath);
+    if (hookScope) argv.push('-c', 'include.path=' + hookScope);
     // Both the legacy conflict preview and checkout recovery can list more
     // paths than the runners' bounded stdout. Git commands run serially.
     const paths = indexDir && args[0] === 'diff' && args[1] === '--name-only'

@@ -34,7 +34,10 @@ describe('Team drain Git hook configuration', () => {
     const handle = await start();
     await handle.registerWorker('worker-1');
     await fixture.commitFile('worker-1', 'incoming.txt', 'incoming\n');
-    const command = installGitHook('git-bookkeeping', 'exec git update-ref refs/heads/bookkeeping HEAD');
+    const command = installGitHook('git-bookkeeping', [
+      '[ -f "$GIT_EXEC_PATH/git-sh-setup" ] || exit 1',
+      'exec git update-ref refs/heads/bookkeeping HEAD',
+    ].join('\n'));
     vi.stubEnv('PATH', `${dirname(command)}:${process.env.PATH}`);
     installGitHook('pre-merge-commit', 'git bookkeeping || exit 1');
     const transaction = installGitHook('reference-transaction', [
@@ -51,22 +54,24 @@ describe('Team drain Git hook configuration', () => {
     git(config.repoRoot, 'update-ref', 'refs/heads/bookkeeping', 'HEAD');
   }, 10000);
 
-  it.skipIf(process.platform !== 'linux').each(['create', 'mixed'])('pins a whole prepared update-ref batch before cancellation (%s)', async mode => {
+  it.skipIf(process.platform !== 'linux').each(['create', 'mixed', 'loose', 'single'])('pins a whole prepared update-ref batch before cancellation (%s)', async mode => {
     config.drainTimeoutMs = 3000;
     const handle = await start();
     await handle.registerWorker('worker-1');
     const sha = await fixture.commitFile('worker-1', 'incoming.txt', 'incoming\n');
     const hook = installGitHook('pre-merge-commit', 'git update-ref --stdin < "$0.batch" || exit 1');
-    if (mode === 'mixed') {
+    if (mode !== 'create') {
       git(config.repoRoot, 'branch', 'remove-packed');
       git(config.repoRoot, 'pack-refs', '--all');
       git(config.repoRoot, 'branch', 'remove-loose');
     }
-    writeFileSync(hook + '.batch', Array.from({ length: 2000 }, (_, i) =>
+    writeFileSync(hook + '.batch', Array.from({ length: mode === 'single' ? 0 : 2000 }, (_, i) =>
       `create refs/heads/batch/${i} ${sha}\n`).join('') +
-      (mode === 'mixed' ? 'delete refs/heads/remove-loose\ndelete refs/heads/remove-packed\n' : ''));
+      (mode !== 'create' ? 'delete refs/heads/remove-loose\n' : '') +
+      (mode === 'mixed' ? 'delete refs/heads/remove-packed\n' : ''));
     const transaction = installGitHook('reference-transaction', [
-      '[ "$1" = prepared ] && grep -q " refs/heads/batch/1999$" || exit 0',
+      mode === 'single' ? '[ "$1" = prepared ] && grep -q " refs/heads/remove-loose$" || exit 0'
+        : '[ "$1" = prepared ] && grep -q " refs/heads/batch/1999$" || exit 0',
       '[ "$(cat /proc/$PPID/comm)" = git ] && [ /proc/$PPID/cwd -ef . ] || exit 1',
       'trap \'[ /proc/$PPID/cwd -ef . ] && kill -CONT "$PPID"\' EXIT',
       'touch "$0.ready"',
@@ -77,11 +82,35 @@ describe('Team drain Git hook configuration', () => {
     const locks = join(config.repoRoot, '.git/refs/heads/batch');
     expect(existsSync(locks) ? readdirSync(locks).length : 0).toBe(0);
     expect(existsSync(transaction + '.ready')).toBe(true);
-    if (mode === 'mixed') {
+    if (mode !== 'create') {
       installGitHook('reference-transaction', 'cat >/dev/null');
       git(config.repoRoot, 'branch', '-D', 'remove-packed', 'remove-loose');
     }
   }, 10000);
+
+  it.skipIf(process.platform === 'win32')('keeps foreign validators active in smudge filters', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const other = join(repoRoot, '..', 'other');
+    git(repoRoot, 'clone', '--local', repoRoot, other);
+    const validator = join(other, '.git/hooks/pre-commit');
+    writeFileSync(validator, '#!/bin/sh\ntouch "$0.ran"; exit 1\n', { mode: 0o755 });
+    vi.stubEnv('OTHER', other);
+    const merger = join(repoRoot, '..', 'filter-merger');
+    git(repoRoot, 'worktree', 'add', '--force', merger, leaderBranch);
+    const sha = await fixture.commitFile(fixture.workers[0].name, 'z.bin', 'last\n');
+    installGitHook('reference-transaction', 'cat >/dev/null');
+    writeFileSync(join(merger, '.gitattributes'), 'z.bin filter=probe\n');
+    git(merger, 'config', 'filter.probe.smudge',
+      'unset GIT_DIR GIT_INDEX_FILE GIT_WORK_TREE GIT_COMMON_DIR; git -C "$OTHER" -c user.name=test -c user.email=test@example.org commit --allow-empty -qm probe; cat');
+    const runner = createDrainGit(Date.now() + 5000, merger, `refs/heads/${leaderBranch}`);
+    try {
+      await runner.git(merger, 'read-tree', 'HEAD');
+      await runner.git(merger, 'reset', '--hard', sha);
+    } finally {
+      await runner.dispose();
+    }
+    expect(existsSync(validator + '.ran')).toBe(true);
+  });
 
   it.skipIf(process.platform === 'win32')('recovers resolve strategy additions outside the preview tree', async () => {
     const { repoRoot, leaderBranch } = config;
