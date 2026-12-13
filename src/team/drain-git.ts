@@ -183,10 +183,10 @@ exec git "$@"
     OMC_DRAIN_WRITER=\${GIT_TRACE2_PARENT_NAME##*/}
   fi
   # Hand loose update batches to the drain owner in one atomic publication.
-  # Git retains all locks until we receive the acknowledgement. Keep packed
-  # transactions and deletions on the store-aware path below.
+  # Git retains all locks until we receive the acknowledgement. Include
+  # deletions here, but leave pack-refs transactions on their own path.
   if [ "$OMC_DRAIN_WRITER" = update-ref ] &&
-     awk 'NF != 3 || $2 !~ /[^0]/ || $3 !~ /^refs\\// { bad=1 } END { exit bad || NR < 2 }' "$input"; then
+     awk 'NF != 3 || $3 !~ /^refs\\// { bad=1 } END { exit bad || NR < 2 }' "$input"; then
     ln "$input" "$input.pending" || exit 1
     while [ -e "$input.pending" ]; do
       ${process.platform === 'win32' ? ':' : `kill -0 ${process.pid} || exit 1`}
@@ -298,14 +298,26 @@ function captureBatches(scratch: string, leader: string, deadline: number): void
         if (existsSync(target)) unlinkSync(target);
         linkSync(source, target);
       };
+      const deletions = new Set<string>();
       for (const line of readFileSync(pending, 'utf8').trimEnd().split('\n')) {
-        const name = line.split(' ')[2];
+        const [, next, name] = line.split(' ');
+        if (/^0+$/.test(next)) deletions.add(name);
         const root = /^refs\/(bisect|worktree|rewritten)\//.test(name) ? dir : common;
         const lock = checkoutFile(root, name + '.lock');
         if (!lock || !name.startsWith('refs/')) throw new Error('Invalid batch ref');
         pin(lock, join(scratch, name === leader ? 'leader-pin' : name + '.lock'));
         if (name === leader && existsSync(join(dir, 'HEAD.lock'))) {
           pin(join(dir, 'HEAD.lock'), join(scratch, 'HEAD-pin'));
+        }
+      }
+      // A loose deletion alone does not prove ownership of packed-refs.lock.
+      const packed = join(common, 'packed-refs');
+      if (deletions.size && existsSync(packed + '.lock') && existsSync(packed + '.new') && existsSync(packed)) {
+        const records = (path: string) => readFileSync(path, 'utf8').split('\n').map(line => line.split(' ')[1]);
+        const remaining = new Set(records(packed + '.new'));
+        if (records(packed).some(name => deletions.has(name) && !remaining.has(name))) {
+          pin(packed + '.lock', join(scratch, 'packed-refs.lock'));
+          pin(packed + '.new', join(scratch, 'packed-refs.new'));
         }
       }
       if (Date.now() < deadline) renameSync(pending, pending.replace(/pending$/, 'pinned'));

@@ -11,6 +11,7 @@ import type { GitFixture } from './helpers/git-fixture.js';
 import { createMergeFixture } from './helpers/merge-fixture.js';
 import type { OrchestratorConfig } from '../merge-orchestrator.js';
 import { recoverDrainReservation } from '../drain-git.js';
+import { startWindowsDrainGit } from '../windows-drain-git.js';
 
 describe('Team drain Git operations', () => {
   const { setup, cleanup, start, drain, ancestryStatus, events, git, commit, installGitHook } = createMergeFixture();
@@ -21,6 +22,30 @@ describe('Team drain Git operations', () => {
     ({ fixture, config } = await setup());
   });
   afterEach(cleanup);
+
+  it.skipIf(process.platform !== 'win32')('closes the Windows Job when the runtime exits during a blocked Git command', async () => {
+    const runtime = spawn(process.execPath, ['-e', 'process.stdin.resume()']);
+    const launch = childProcess.spawn;
+    const spy = vi.spyOn(childProcess, 'spawn').mockImplementationOnce((command, args, options) => {
+      const script = Buffer.from(args.at(-1)!, 'base64').toString('utf16le')
+        .replace(`::WatchRuntime(${process.pid})`, `::WatchRuntime(${runtime.pid})`);
+      return launch(command, [...args.slice(0, -1), Buffer.from(script, 'utf16le').toString('base64')], options);
+    });
+    syncBuiltinESMExports();
+    const host = startWindowsDrainGit(process.env);
+    try {
+      const result = host.run(config.repoRoot, ['-c', 'alias.block=!touch waiting && sleep 30', 'block'])
+        .catch(error => error);
+      await vi.waitFor(() => expect(existsSync(join(config.repoRoot, 'waiting'))).toBe(true), { timeout: 10000 });
+      runtime.kill();
+      await expect(result).resolves.toMatchObject({ message: 'Windows Git drain host exited' });
+    } finally {
+      runtime.kill();
+      await host.stop();
+      spy.mockRestore();
+      syncBuiltinESMExports();
+    }
+  }, 15000);
 
   function hasExited(pid: number): boolean {
     try {

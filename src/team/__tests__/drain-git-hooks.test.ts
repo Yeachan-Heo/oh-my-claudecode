@@ -51,14 +51,20 @@ describe('Team drain Git hook configuration', () => {
     git(config.repoRoot, 'update-ref', 'refs/heads/bookkeeping', 'HEAD');
   }, 10000);
 
-  it.skipIf(process.platform !== 'linux')('pins a whole prepared update-ref batch before cancellation', async () => {
+  it.skipIf(process.platform !== 'linux').each(['create', 'mixed'])('pins a whole prepared update-ref batch before cancellation (%s)', async mode => {
     config.drainTimeoutMs = 3000;
     const handle = await start();
     await handle.registerWorker('worker-1');
     const sha = await fixture.commitFile('worker-1', 'incoming.txt', 'incoming\n');
     const hook = installGitHook('pre-merge-commit', 'git update-ref --stdin < "$0.batch" || exit 1');
+    if (mode === 'mixed') {
+      git(config.repoRoot, 'branch', 'remove-packed');
+      git(config.repoRoot, 'pack-refs', '--all');
+      git(config.repoRoot, 'branch', 'remove-loose');
+    }
     writeFileSync(hook + '.batch', Array.from({ length: 2000 }, (_, i) =>
-      `create refs/heads/batch/${i} ${sha}\n`).join(''));
+      `create refs/heads/batch/${i} ${sha}\n`).join('') +
+      (mode === 'mixed' ? 'delete refs/heads/remove-loose\ndelete refs/heads/remove-packed\n' : ''));
     const transaction = installGitHook('reference-transaction', [
       '[ "$1" = prepared ] && grep -q " refs/heads/batch/1999$" || exit 0',
       '[ "$(cat /proc/$PPID/comm)" = git ] && [ /proc/$PPID/cwd -ef . ] || exit 1',
@@ -71,6 +77,10 @@ describe('Team drain Git hook configuration', () => {
     const locks = join(config.repoRoot, '.git/refs/heads/batch');
     expect(existsSync(locks) ? readdirSync(locks).length : 0).toBe(0);
     expect(existsSync(transaction + '.ready')).toBe(true);
+    if (mode === 'mixed') {
+      installGitHook('reference-transaction', 'cat >/dev/null');
+      git(config.repoRoot, 'branch', '-D', 'remove-packed', 'remove-loose');
+    }
   }, 10000);
 
   it.skipIf(process.platform === 'win32')('recovers resolve strategy additions outside the preview tree', async () => {

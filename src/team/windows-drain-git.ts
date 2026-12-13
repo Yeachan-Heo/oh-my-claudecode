@@ -11,6 +11,16 @@ Add-Type @'
 using System;
 using System.Runtime.InteropServices;
 public static class DrainJob {
+    // The request loop cannot observe EOF while blocked on a Git hook.
+    public static void WatchRuntime(int pid) {
+        var runtime = System.Diagnostics.Process.GetProcessById(pid);
+        var watcher = new System.Threading.Thread(() => {
+            runtime.WaitForExit();
+            System.Diagnostics.Process.GetCurrentProcess().Kill();
+        });
+        watcher.IsBackground = true;
+        watcher.Start();
+    }
     [StructLayout(LayoutKind.Sequential)]
     public struct Limits {
         public long processTime, jobTime;
@@ -33,6 +43,7 @@ $limits.flags = 0x2000 # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
 $size = [Runtime.InteropServices.Marshal]::SizeOf($limits)
 if (![DrainJob]::SetInformationJobObject($job, 9, [ref]$limits, $size)) { throw 'Cannot configure drain job' }
 if (![DrainJob]::AssignProcessToJobObject($job, [Diagnostics.Process]::GetCurrentProcess().Handle)) { throw 'Cannot join drain job' }
+[DrainJob]::WatchRuntime(${process.pid})
 
 $utf8 = [Text.UTF8Encoding]::new($false)
 $reader = [IO.StreamReader]::new([Console]::OpenStandardInput(), $utf8)
