@@ -136,8 +136,10 @@ function decodePowerShellEscape(escaped) {
   return point <= 0x10ffff ? String.fromCodePoint(point) : UNDECODED;
 }
 function normalizePowerShell(command, depth = 0) {
+  // Never turn executable subexpressions into literal text at the recursion cap.
+  if (depth >= 32) throw new RangeError(TOO_DEEP_LABEL);
   const expression = body => normalizePowerShell(body, depth + 1);
-  return tokenizePowerShell(command, depth < 32).map(({ kind, text, closed }) => {
+  return tokenizePowerShell(command, true).map(({ kind, text, closed }) => {
     if (kind === 'group') {
       // A quoted value is one literal argument. A pipeline also supplies one
       // argument, but its commands must remain visible to the shell walker.
@@ -159,7 +161,7 @@ function normalizePowerShell(command, depth = 0) {
       // only mapPowerShellString should introduce executable substitutions.
       const literal = part => part.replace(/`(u\{[\da-fA-F]{1,6}\}|.)|\$(?=`)|[\\`"]/gs, (token, escaped) =>
         quoteDoubleLiteral(escaped ? decodePowerShellEscape(escaped) : token));
-      return `"${depth < 32 ? mapPowerShellString(body, literal, expression) : literal(body)}"`;
+      return `"${mapPowerShellString(body, literal, expression)}"`;
     }
     const translate = part => part.replace(/`\r?\n|`(u\{[\da-fA-F]{1,6}\}|.)|\\|\$(?=`)|\$\{[^{}\\`]*\}|[{}]/gs, (token, escaped) => {
       // Script blocks delimit commands even without spaces. Leave braced
@@ -173,7 +175,7 @@ function normalizePowerShell(command, depth = 0) {
       if (kind === 'double') return quoteDoubleLiteral(value);
       return /[\w.-]/.test(value) ? value : `'${value.replaceAll("'", "'\\''")}'`;
     });
-    if (kind === 'double') return depth < 32 ? mapPowerShellString(text, translate, expression) : translate(text);
+    if (kind === 'double') return mapPowerShellString(text, translate, expression);
     // PowerShell runs return values and assignment RHSs as pipelines. Strip prefixes only
     // at statement starts, not in command arguments or string literals.
     return translate(text).replace(/(^|[;(\n])[ \t]*return[ \t]+/gi, '$1 ').replace(
@@ -189,7 +191,9 @@ function commandFromPayload(payload) {
   if (!toolInput || typeof toolInput !== 'object') return '';
   const command = toolInput.command;
   if (typeof command !== 'string') return '';
-  return payload.tool_name === 'PowerShell' ? normalizePowerShell(command) : command;
+  if (payload.tool_name !== 'PowerShell') return command;
+  // PowerShell accepts typographic delimiters, including mixed straight/curly pairs.
+  return normalizePowerShell(command.replace(/[‘’‚‛]/g, "'").replace(/[“”„]/g, '"'));
 }
 
 async function activeUnattendedMode(directory, sessionId) {
@@ -1151,9 +1155,15 @@ async function main() {
   // Blocking requires both a destructive command and an active guard. The
   // command parse is pure and cheap; the mode lookup reads state and runs git,
   // so only pay for it when the command could actually be blocked (#4221).
-  const command = commandFromPayload(payload);
-  if (!command) process.exit(0);
-  const label = destructiveCommandLabel(command);
+  let label;
+  try {
+    const command = commandFromPayload(payload);
+    if (!command) process.exit(0);
+    label = destructiveCommandLabel(command);
+  } catch (error) {
+    if (!(error instanceof RangeError && error.message === TOO_DEEP_LABEL)) throw error;
+    label = TOO_DEEP_LABEL;
+  }
   if (!label) process.exit(0);
 
   const explicit = process.env.OMC_GIT_GUARDRAILS === '1';
