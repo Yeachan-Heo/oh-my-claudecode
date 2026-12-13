@@ -48,12 +48,28 @@ describe('Team drain Git hook configuration', () => {
     expect(commands).not.toContain('maintenance');
   });
 
+  it('drains added paths exceeding the 1 MiB Git response limit', async () => {
+    const { name, worktreePath } = fixture.workers[0];
+    git(config.repoRoot, 'config', 'merge.stat', 'false');
+    const handle = await start();
+    await handle.registerWorker(name);
+    for (let i = 0; i < 5000; i++) {
+      writeFileSync(join(worktreePath, String(i).padStart(220, 'x')), '');
+    }
+    git(worktreePath, 'add', '.');
+    git(worktreePath, 'commit', '-qm', 'Add long paths');
+    const sha = git(worktreePath, 'rev-parse', 'HEAD');
+    expect(await drain(handle)).toEqual({ unmerged: [] });
+    expect(ancestryStatus(sha)).toBe(0);
+  }, 30000);
+
   it('preserves the configured hooks directory for read-only aliases during drain', async () => {
     const handle = await start();
     await handle.registerWorker('worker-1');
     const sha = await fixture.commitFile('worker-1', 'worker.txt', 'worker result\n');
     installGitHook('reference-transaction', 'cat >/dev/null');
     git(config.repoRoot, 'config', 'alias.hooks', 'config --get core.hooksPath');
+    git(config.repoRoot, 'config', 'alias.shellhooks', '!git config --get core.hooksPath');
     git(config.repoRoot, 'config', 'alias.optionhooks', '-c review.option=true config --get core.hooksPath');
     git(config.repoRoot, 'config', 'alias.emailhooks', '-c user.email=fixture@example.com config --get core.hooksPath');
     const hook = installGitHook('pre-merge-commit', [
@@ -61,6 +77,7 @@ describe('Team drain Git hook configuration', () => {
       '[ "$(cat "$0.observed")" -ef "$(dirname "$0")" ] || exit 1',
       '[ "$(git optionhooks)" -ef "$(dirname "$0")" ] || exit 1',
       '[ "$(git emailhooks)" -ef "$(dirname "$0")" ] || exit 1',
+      '[ "$(git shellhooks)" -ef "$(dirname "$0")" ] || exit 1',
       '[ "$(git -c alias.directory=hooks directory)" -ef "$(dirname "$0")" ]',
     ].join('\n'));
 

@@ -50,6 +50,10 @@ function installDrainHooks(hooks: string, scratch: string, ref: string, lock: st
   writeFileSync(join(bin, 'git'), `#!/bin/sh
 PATH="$OMC_DRAIN_GIT_PATH"
 unset OMC_DRAIN_GIT_PATH
+if [ -n "$OMC_DRAIN_EXEC_PATH" ]; then
+  export GIT_EXEC_PATH="$OMC_DRAIN_EXEC_PATH"
+  unset OMC_DRAIN_EXEC_PATH
+fi
 # Rotate global options behind the command, preserving argument boundaries.
 # Probe with exactly those options so -C and config overrides apply too.
 same_hooks() {
@@ -61,7 +65,7 @@ needs_tracking() {
   command_name=$1
   shift "$remaining"
   # Split simple aliases without globbing or evaluating their arguments.
-  # Leave shell aliases, complex quoting and cycles to Git with tracking.
+  # Leave complex quoting and cycles to Git with tracking.
   set -f
   depth=0
   while [ "$depth" -lt 16 ]; do
@@ -70,6 +74,9 @@ needs_tracking() {
       pack-refs|update-ref|symbolic-ref|replace|reset|checkout|switch|merge|commit|branch|rebase|cherry-pick|revert|pull|fetch|push|tag|notes|stash|am) return 0 ;;
     esac
     expansion=$(git "$@" config --get "alias.$command_name") || break
+    case "$expansion" in
+      '!'*) shell_alias=1; return 1 ;;
+    esac
     command_name=
     option=
     for word in $expansion; do
@@ -112,7 +119,7 @@ track_writer() {
         done
         export OMC_DRAIN_NESTED=1
         export OMC_DRAIN_WRITER="$command_name"
-        # Shell aliases launch Git outside this shim. Trace2 propagates
+        # Unparsed alias expansions may launch Git outside this shim. Trace2 propagates
         # the actual command hierarchy to hooks. Use Git's stderr target
         # rather than a platform-specific null device path.
         if [ -z "$command_name" ]; then
@@ -124,7 +131,15 @@ track_writer() {
     esac
   done
 }
+shell_alias=0
 track_writer "$@"
+if [ "$shell_alias" = 1 ]; then
+  # Git prepends its exec directory to PATH before invoking the shell.
+  # Put the shim there so each child selects tracking independently.
+  export OMC_DRAIN_GIT_PATH="$PATH"
+  export OMC_DRAIN_EXEC_PATH="$(git --exec-path)"
+  exec git --exec-path=${pathArg(bin)} "$@"
+fi
 exec git "$@"
 `, { mode: 0o700 });
   const capture = `if [ "$1" = prepared ] && [ "$GIT_DIR" -ef ${pathArg(dirname(scratch))} ]; then
@@ -391,7 +406,12 @@ export function createDrainGit(deadline: number, mergerPath: string, leaderRef: 
     const argv = ['-c', 'maintenance.auto=false'];
     if (indexDir) argv.push('-c', 'submodule.recurse=false');
     if (hooksPath) argv.push('-c', 'core.hooksPath=' + hooksPath);
-    argv.push(...args);
+    // Both the legacy conflict preview and checkout recovery can list more
+    // paths than the runners' bounded stdout. Git commands run serially.
+    const paths = indexDir && args[0] === 'diff' && args[1] === '--name-only'
+      ? join(indexDir, 'diff-paths') : undefined;
+    if (paths) argv.push('diff', `--output=${paths}`, ...args.slice(1));
+    else argv.push(...args);
     try {
       const { status, stdout } = process.platform === 'win32'
         ? await (windows ??= startWindowsDrainGit(env)).run(cwd, argv, input, indexDir)
@@ -400,7 +420,7 @@ export function createDrainGit(deadline: number, mergerPath: string, leaderRef: 
       if (status !== 0) {
         throw Object.assign(new Error(`git ${args[0]} exited ${status}`), { status, stdout });
       }
-      return stdout.trimEnd();
+      return (paths ? readFileSync(paths, 'utf8') : stdout).trimEnd();
     } catch (err) {
       if (expired) throw new DrainTimeout();
       throw err;
