@@ -440,7 +440,8 @@ function omcRuIsModeKeyword(keywordText) {
   return OMC_RU_MODE_KEYWORD.test(String(keywordText || '').trim());
 }
 const OMC_RU_INFORMATIONAL_PATTERN = /(?<![\p{L}\p{N}_])(?:что\s+(?:такое|за\s+(?:режим|штука)|значит|означает|делает|умеет|лучше)|как\s+(?:(?:он|она|оно|они|это|этот|эта|режим)\s+)?(?:работает|работают|устроен\p{L}*|пользоваться|использовать|запустить|включить|вызвать|отменить|выключить|остановить|понять)|расскажи(?:те)?\s+(?:(?:мне|нам|подробнее|подробно|немного|вкратце)\s+)*(?:про|о|об|обо)|объясни(?:те)?(?:\s+(?:мне|нам))?[\s,]+(?:что|как|зачем|почему|чем|в\s+ч[её]м|разниц\p{L}*|про|смысл)|в\s+ч[её]м\s+(?:разница|смысл|отличие)|разница\s+между|чем\s+отлича\p{L}*|(?:зачем|для\s+чего)\s+(?:нужен|нужна|нужно|нужны))(?![\p{L}\p{N}_])/u;
-const OMC_RU_DECLINED_HELP = /(?<![\p{L}\p{N}_])не\s+(?:(?:нужно|надо|стоит)\s+)?(?:объяснять|объясняй(?:те)?|рассказывать|рассказывай(?:те)?)(?!\p{L})(?:\s*,)?[^,\n]+,?/gu;
+// Only extend a declined explanation past a comma for a subordinate clause.
+const OMC_RU_DECLINED_HELP = /(?<![\p{L}\p{N}_])не\s+(?:(?:нужно|надо|стоит)\s+)?(?:объяснять|объясняй(?:те)?|рассказывать|рассказывай(?:те)?)(?!\p{L})(?:\s*,(?=\s*(?:что|как|почему|зачем|чем|когда|где|кто|в\s+ч[её]м|для\s+чего)(?!\p{L})))?[^,\n]*,?/gu;
 function omcRuHasHelpIntent(text, modeOffset = text.length) {
   // Drop only a declined explanation completed before the next clause.
   // Consume an unterminated tail once instead of retrying at each «не».
@@ -745,24 +746,30 @@ function hasEnglishActivation(context, keyword) {
   return patterns.some((pattern) => pattern.test(context));
 }
 
-function hasActivationIntentNearKeyword(context, keyword) {
-  return hasEnglishActivation(context, keyword) || hasRussianActivation(context, keyword);
+function hasActivationIntentNearKeyword(context, keyword, offset) {
+  return hasEnglishActivation(context, keyword) || hasRussianActivation(context, keyword, offset);
 }
 
-function hasRussianActivation(context, keyword) {
+function hasRussianActivation(context, keyword, offset) {
   const escaped = escapeRegExp((keyword || '').trim());
   if (!escaped) return false;
 
   // A Russian activation verb before an English mode name («запусти ralph»,
   // «включи autopilot»); a negated verb («не запускай ralph») does not count.
-  return new RegExp(`(?<![\\p{L}\\p{N}_])(?<!(?<![\\p{L}\\p{N}_])не\\s+(?:(?:надо|нужно|стоит|следует|хочу|хотим|буду|будем|можно)\\s+)?)` +
+  const activation = new RegExp(`(?<![\\p{L}\\p{N}_])(?<!(?<![\\p{L}\\p{N}_])не\\s+(?:(?:надо|нужно|стоит|следует|хочу|хотим|буду|будем|можно)\\s+)?)` +
       // Modal infinitives stay on one line and outside an «если …» condition.
       `(?:(?:запусти|запускай|включи|включай|вруби|активируй|используй|юзай|стартуй|начни|начинай|подключи|давай)(?:те)?|(?:^|(?<!(?<![\\p{L}\\p{N}_])если[ \\t][^,;.!?\\n]*)(?:можешь|можете|сможешь|сможете|мог(?:ла|ли)?[ \\t]+бы|прошу|нужно|надо|хочу)[ \\t]+)(?:запустить|запускать|включить|включать|врубить|активировать|подключить)|поехали|го)` +
       `[ \\t]+(?:пожалуйста[ \\t]+)?(?:режим[ \\t]+)?${escaped}(?![\\p{L}\\p{N}_/\\\\-]|\\.[\\p{L}\\p{N}_])` +
-      `(?![ \\t]+(?:нельзя|запрещено|не[ \\t]+(?:нужно|надо|стоит|следует|хочу|буду|будем))(?![\\p{L}\\p{N}_]))`, 'iu')
-    // A quoted executable still occupies the target slot: запусти "echo" ralph.
-    .test(context.replace(QUOTED_SPAN_PATTERN, quote =>
-      quote.slice(1, -1).toLowerCase() === keyword.toLowerCase() ? keyword : '""'));
+      `(?![ \\t]+(?:нельзя|запрещено|не[ \\t]+(?:нужно|надо|стоит|следует|хочу|буду|будем))(?![\\p{L}\\p{N}_]))`, 'giu');
+  // Preserve offsets before the target. Unwrap only the target itself so
+  // its suffix remains adjacent (e.g. "autopilot".mjs is still a file).
+  const masked = context.replace(QUOTED_SPAN_PATTERN, (quote, index) =>
+    index + 1 === offset && quote.slice(1, -1).toLowerCase() === keyword.toLowerCase()
+      ? ` ${keyword}` : '"'.repeat(quote.length));
+  for (const match of masked.matchAll(activation)) {
+    if (match.index + match[0].length === offset + keyword.length) return true;
+  }
+  return false;
 }
 
 function hasDirectInvocationPrefix(text, position) {
@@ -816,7 +823,7 @@ function hasExplicitInvocationContext(text, position, keywordLength, keywordText
   const start = Math.max(0, position - INFORMATIONAL_CONTEXT_WINDOW);
   const end = Math.min(text.length, position + keywordLength + INFORMATIONAL_CONTEXT_WINDOW);
   const context = text.slice(start, end);
-  if (hasActivationIntentNearKeyword(context, keywordText)) {
+  if (hasActivationIntentNearKeyword(context, keywordText, position - start)) {
     return true;
   }
 
@@ -835,7 +842,7 @@ function hasExplicitRalphInvocationContext(text, position, keywordLength, keywor
   const start = Math.max(0, position - INFORMATIONAL_CONTEXT_WINDOW);
   const end = Math.min(text.length, position + keywordLength + INFORMATIONAL_CONTEXT_WINDOW);
   const context = text.slice(start, end);
-  if (hasActivationIntentNearKeyword(context, keywordText)) {
+  if (hasActivationIntentNearKeyword(context, keywordText, position - start)) {
     return true;
   }
 
@@ -1023,7 +1030,7 @@ function isInformationalKeywordContext(text, position, keywordLength, keywordTex
         )
       : hasExecutionDirective;
     const quotedModeCommand = span && span.start === position - 1 && span.end === position + keywordLength + 1 &&
-      hasRussianActivation(text.slice(Math.max(lineBounds.start, start), Math.min(lineBounds.end, end)), keywordText);
+      hasRussianActivation(text.slice(Math.max(lineBounds.start, start), Math.min(lineBounds.end, end)), keywordText, position - Math.max(lineBounds.start, start));
     if (!hasGenuineCommandNearQuote && !quotedModeCommand) {
       return true;
     }
@@ -1067,7 +1074,7 @@ function isInformationalKeywordContext(text, position, keywordLength, keywordTex
   }
 
   if (keywordText) {
-    const hasActivationIntent = hasActivationIntentNearKeyword(context, keywordText);
+    const hasActivationIntent = hasActivationIntentNearKeyword(context, keywordText, position - start);
     if (hasActionableCommandSeparatorInvocation) {
       return false;
     }
@@ -1169,7 +1176,7 @@ function hasExplicitWorkflowInvocationContext(text, position, keywordLength, key
   const start = Math.max(0, position - INFORMATIONAL_CONTEXT_WINDOW);
   const end = Math.min(text.length, position + keywordLength + INFORMATIONAL_CONTEXT_WINDOW);
   const context = text.slice(start, end);
-  return hasActivationIntentNearKeyword(context, keywordText);
+  return hasActivationIntentNearKeyword(context, keywordText, position - start);
 }
 
 function hasExplicitActionableKeyword(text, pattern) {
@@ -1389,7 +1396,8 @@ function hasExplicitAutopilotInvocationContext(text, position, keywordLength, ke
   if (AUTOPILOT_NOUN_USE_BEFORE.test(tail) || AUTOPILOT_COMMIT_LINE_BEFORE.test(tail) || AUTOPILOT_LEADING_STATUS.test(afterKeyword)) return false;
   if (AUTOPILOT_COMMAND_AFTER.test(afterKeyword)) return true;
   if (hasConversationalInvocationNearKeyword(text, position, keywordLength, keywordText)) return true;
-  return hasActivationIntentNearKeyword(text.slice(Math.max(lineStart, position - INFORMATIONAL_CONTEXT_WINDOW), Math.min(lineEnd, position + keywordLength + INFORMATIONAL_CONTEXT_WINDOW)), keywordText);
+  const activationStart = Math.max(lineStart, position - INFORMATIONAL_CONTEXT_WINDOW);
+  return hasActivationIntentNearKeyword(text.slice(activationStart, Math.min(lineEnd, position + keywordLength + INFORMATIONAL_CONTEXT_WINDOW)), keywordText, position - activationStart);
 }
 
 function hasActionableAutopilotKeyword(text, pattern) {

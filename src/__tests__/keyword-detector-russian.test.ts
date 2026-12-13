@@ -119,6 +119,7 @@ describe.each([SCRIPT_PATH, join(root, 'templates', 'hooks', 'keyword-detector.m
   it.each([
     'stopomc, пожалуйста?', 'cancelomc, пожалуйста?',
     'Пожалуйста, stopomc?', 'Пожалуйста, cancelomc?',
+    'Не нужно объяснять, stopomc',
   ])('honors polite cancellation: %s', (prompt) => {
     expect(detectedModes(prompt, script)).toEqual(['CANCEL']);
   });
@@ -140,6 +141,8 @@ describe.each([SCRIPT_PATH, join(root, 'templates', 'hooks', 'keyword-detector.m
     'Можешь объяснить, почему нужно запустить ralph?',
     'Можешь починить тесты и объяснить, почему нужно запустить ralph?',
     'Не нужно объяснять, зачем нужно запустить ralph, просто работай без него',
+    'не запускай ralph; объясни, почему нужно запустить ralph',
+    'объясни, почему нужно запустить ralph; не запускай ralph',
     'autopilot: пожалуйста, расскажи, как работает кэш',
     'Можешь, пожалуйста, объяснить, почему нужно запустить ralph?',
     'Можете рассказать, почему нужно запустить ralph перед npm run build?',
@@ -152,6 +155,7 @@ describe.each([SCRIPT_PATH, join(root, 'templates', 'hooks', 'keyword-detector.m
   it.each([
     'запусти «autopilot» и исправь тесты',
     'Не нужно объяснять, что такое ralph, просто запусти autopilot',
+    'Не нужно объяснять, просто запусти autopilot',
     'Если тесты падают, нужно запустить autopilot',
     'Посмотри src/foo.ts; use autopilot to fix "the error"',
     'Can you use autopilot to fix тест и объясни, что изменилось?',
