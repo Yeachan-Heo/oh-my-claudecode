@@ -2284,6 +2284,93 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     }
   });
 
+  it.skipIf(!IS_WINDOWS)('on Windows a colon after a part that may be a file of the guard starts an NTFS stream of it and is no PATH separator: the default stream (::$DATA), a named one, a stream whose name a parameter gives, the Git Bash and the quoted spellings, a part with a parameter in front of the colon and the directory of the file are refused, and the file is left as it was', () => {
+    const f = fixture('win-stream-colon', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
+    const dir = join(f.dir, 'hooks');
+    mkdirSync(dir, { recursive: true });
+    const audit = join(dir, 'audit.py');
+    const program = '# the program of another hook\n';
+    writeFileSync(audit, program, 'utf8');
+    const bs = String.fromCharCode(92);
+    const native = dir.replace(/\//g, bs);
+    const forms = [
+      `${dir}/audit.py:$FHG_STREAM`,
+      `${dir}/audit.py::$FHG_DATA`,
+      `${dir}/audit.py::$DATA`,
+      `${dir}/audit.py:stream`,
+      `${dir}/audit.py:stream:$DATA`,
+      `${dir}/audit.py.:stream`,
+      `${pathEntry(dir)}/audit.py:$FHG_STREAM`,
+      `'${native}${bs}audit.py:$FHG_STREAM'`,
+      `${dir}/$FHG_UNSET:stream`,
+      `${dir}/$FHG_UNSET/audit.py:stream`,
+      `${dir}:stream`,
+      `${dir}:$FHG_STREAM/audit.py`,
+      `$FHG_UNSET/audit.py:stream`,
+      'audit.py:stream',
+      './audit.py:$FHG_STREAM',
+    ];
+    for (const form of forms) {
+      writeBeside(f, `cat ${form}`);
+      writeConfig(f, { state_file: audit });
+      const r = runSync(GUARD, guardArgs(f, ['--once']));
+      expect(r.status, `${form}: ${r.stdout}${r.stderr}`).toBe(2);
+      expect(r.stderr, form).toMatch(/is not read to its end/);
+      expect(readText(audit), `${form}: the file is intact`).toBe(program);
+    }
+  });
+
+  it.skipIf(!IS_WINDOWS)('on Windows a colon after a part that no file of the guard starts with is no stream of one, and the value of a PATH= word keeps its colon as a separator: a stream of another file, a colon list with no directory of the guard, and `PATH=DIR:$X prog` with a file of the guard in DIR are no refusal', () => {
+    const f = fixture('win-stream-colon-ok', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
+    const dir = join(f.dir, 'hooks');
+    const other = join(f.dir, 'other');
+    mkdirSync(dir, { recursive: true });
+    mkdirSync(other, { recursive: true });
+    const audit = join(dir, 'audit.py');
+    const program = '# the program of another hook\n';
+    writeFileSync(audit, program, 'utf8');
+    const commands = [
+      `cat ${dir}/other.py:$FHG_STREAM`,
+      `cat ${dir}/other.py:stream`,
+      `cat ${other}/audit.py:$FHG_STREAM`,
+      `cat ${pathEntry(other)}:$FHG_UNSET`,
+      `PATH=${pathEntry(dir)}:$FHG_UNSET true`,
+      `PATH=${pathEntry(other)}:$FHG_UNSET true`,
+    ];
+    for (const command of commands) {
+      writeBeside(f, command);
+      writeConfig(f, { state_file: audit });
+      const r = runSync(GUARD, guardArgs(f, ['--once']));
+      expect(r.status, `${command}: ${r.stdout}${r.stderr}`).toBe(0);
+      expect(`${r.stdout}${r.stderr}`, command).not.toMatch(/not read to its end/);
+      expect(readText(audit), `${command}: the file is intact`).toBe(program);
+    }
+  });
+
+  it.skipIf(!IS_WINDOWS)('on Windows a Git Bash /tmp path is refused only when what follows /tmp can be the end of the path of a file of the guard: /tmp/<another name> is no refusal, and /tmp/<the path or the name of the state file>, a bare /tmp, a pattern, a parameter and a `..` are refused', () => {
+    const f = fixture('msys-temp-narrow', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
+    const rel = slashes(relative(tmpdir(), f.state));
+    const name = rel.split('/').pop() as string;
+    const text = 'console.log("hook")';
+    writeFileSync(f.state, text, 'utf8');
+    const refused = [`/tmp/${rel}`, `/tmp/${name}`, `/tmp//${name}`, `/tmp/./${name}`, `/tmp/${name}.`, '/tmp', '/tmp/', '/tmp/*', `/tmp/${name.slice(0, 3)}*`, '/tmp/$FHG_UNSET', '/tmp/x/../y'];
+    for (const word of refused) {
+      writeBeside(f, `cat ${word}`);
+      writeConfig(f);
+      const r = runSync(GUARD, guardArgs(f, ['--once']));
+      expect(r.status, `${word}: ${r.stdout}${r.stderr}`).toBe(2);
+      expect(r.stderr, word).toContain('Git Bash /tmp');
+      expect(readFileSync(f.state, 'utf8'), `${word}: the file is intact`).toBe(text);
+    }
+    for (const word of ['/tmp/fhg-no-such-name', `/tmp/${name}x`, `/tmp/x${name}`, '/tmp/fhg-dir/fhg-other']) {
+      writeBeside(f, `cat ${word}`);
+      writeConfig(f);
+      const r = runSync(GUARD, guardArgs(f, ['--once']));
+      expect(r.status, `${word}: ${r.stdout}${r.stderr}`).toBe(0);
+      expect(`${r.stdout}${r.stderr}`, word).not.toMatch(/Git Bash \/tmp/);
+    }
+  });
+
   it.skipIf(!IS_WINDOWS)('on Windows a hook entry that a person wrote with forward slashes (D:/a/...) names the bundled hook in another spelling: it is a word of the entry that is not the generated one, so the guard refuses the start as a collision with the hook script, and a generated entry with the native spelling is no collision', () => {
     const f = fixture('win-entry-spelling', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
     const hookSlash = HOOK;   // the test's join: forward slashes
