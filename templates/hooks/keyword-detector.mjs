@@ -363,7 +363,7 @@ function stripPastedCommandPayloads(text) {
 // (omcRuIsModeKeyword), not to modifiers such as ultrathink, which people also
 // type inside ordinary Russian questions.
 // Cyrillic word boundaries use \p{L} lookarounds: \b is ASCII-only in JS.
-const OMC_RU_MODE_KEYWORD = /^(?:ralph|autopilot|auto[\s-]?pilot|fullsend|ultragoal|ralplan|deep[\s-]interview|ouroboros|cancelomc|stopomc)$/i;
+const OMC_RU_MODE_KEYWORD = /^(?:ralph|랄프|ラルフ|auto[\s-]?pilot|오토파일럿|オートパイロット|full auto|fullsend|ultragoal|ralplan|deep[\s-]interview|ouroboros|cancelomc|stopomc)$/i;
 function omcRuIsModeKeyword(keywordText) {
   return OMC_RU_MODE_KEYWORD.test(String(keywordText || '').trim());
 }
@@ -889,7 +889,7 @@ function isInformationalKeywordContext(text, position, keywordLength, keywordTex
     const suffix = text.slice(position + keywordLength);
     if (/^пожалуйста\s*,?$/iu.test(prefix) && /^\s*[.!?？]*\s*$/u.test(suffix)) return false;
     if (!prefix && (/^(?:\s*,\s*|\s+)пожалуйста\s*[.!?？]*\s*$/iu.test(suffix) ||
-        /^\s+и\s+(?:объясни|расскажи)(?:те)?(?=[\s,])/u.test(suffix))) return false;
+        /^(?:\s*,\s*|\s+)(?:и|(?:(?:а|и)\s+)?(?:затем|потом))\s+(?:объясни|расскажи)(?:те)?(?=[\s,])/iu.test(suffix))) return false;
   }
   const start = Math.max(0, position - INFORMATIONAL_CONTEXT_WINDOW);
   const end = Math.min(text.length, position + keywordLength + INFORMATIONAL_CONTEXT_WINDOW);
@@ -991,7 +991,8 @@ function isInformationalKeywordContext(text, position, keywordLength, keywordTex
       const work = (requestLine === line
         ? line.slice(lineOffset + keywordLength).replace(/^\s*[:：]?\s*/u, '')
         : requestLine.trimStart()).replace(/^пожалуйста(?:\s*,\s*|\s+)/iu, '');
-      if (work.search(OMC_RU_IMPERATIVE_PATTERN) === 0 && !work.startsWith('сравни')) return false;
+      if (/^проверь(?:те)?(?![\p{L}\p{N}_])/iu.test(work) ||
+          (work.search(OMC_RU_IMPERATIVE_PATTERN) === 0 && !work.startsWith('сравни'))) return false;
       const report = task.search(OMC_RU_REPORT_PATTERN);
       if (report > 0 && OMC_RU_IMPERATIVE_PATTERN.test(task.slice(0, report))) return false;
       if (omcRuHasHelpIntent(task, requestLine === line ? lineOffset : -1) ||

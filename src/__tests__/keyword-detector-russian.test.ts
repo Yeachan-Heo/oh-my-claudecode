@@ -120,6 +120,8 @@ describe.each([SCRIPT_PATH, join(root, 'templates', 'hooks', 'keyword-detector.m
     'stopomc, пожалуйста?', 'cancelomc, пожалуйста?',
     'Пожалуйста, stopomc?', 'Пожалуйста, cancelomc?',
     'Не нужно объяснять, stopomc',
+    'stopomc, затем объясни, что такое ralph',
+    'cancelomc, а потом расскажи про autopilot',
   ])('honors polite cancellation: %s', (prompt) => {
     expect(detectedModes(prompt, script)).toEqual(['CANCEL']);
   });
@@ -151,6 +153,10 @@ describe.each([SCRIPT_PATH, join(root, 'templates', 'hooks', 'keyword-detector.m
     'Можете рассказать, почему нужно запустить ralph перед npm run build?',
     'почему нужно запустить ralph перед npm run build?',
     'объясни, почему для Node.js нужно запустить ralph',
+    'объясни, почему нужно запустить ラルフ',
+    'объясни, почему нужно запустить 랄프',
+    'объясни, почему нужно запустить オートパイロット',
+    'объясни, почему нужно запустить 오토파일럿',
   ])('does not execute an embedded modal request: %s', (prompt) => {
     expect(detectedModes(prompt, script)).toEqual([]);
   });
@@ -167,6 +173,7 @@ describe.each([SCRIPT_PATH, join(root, 'templates', 'hooks', 'keyword-detector.m
     'autopilot: сравни ralph/src и ralph/lib и исправь различия',
     'autopilot: пожалуйста, замени «как работает» на «принцип работы»',
     'autopilot: пожалуйста, напиши статью о том, как работает кэш',
+    'autopilot: проверь, как работает авторизация',
     'что такое ralph?; затем запусти autopilot',
     'Все готово?; запусти autopilot и расскажи о результате',
     'запусти autopilot и расскажи о результате; все готово?',
