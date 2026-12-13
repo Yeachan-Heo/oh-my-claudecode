@@ -361,6 +361,19 @@ describe('check-omc-playbooks', () => {
     expect(runChecker(root, skillsRoot).status).toBe(0);
   });
 
+  it.each([
+    '  -\n  tdd',
+    '  - tdd\n  - # base\n "tdd"',
+    '-\ntdd',
+  ])('rejects a scalar not nested under a bare marker: %s', (items) => {
+    const { root, skillsRoot } = buildProject();
+    writePlaybook(root, 'base.md', `---\nextends:\n${items}\nwhen: Base skill.\n---\n\nBody.\n`);
+    const r = runChecker(root, skillsRoot);
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain('indent the skill name');
+    rmSync(root, { recursive: true, force: true });
+  });
+
   it('does not treat a non-breaking space as YAML comment separation', () => {
     const { root, skillsRoot } = buildProject();
     const base = 'tdd\u00a0# missing';

@@ -87,6 +87,7 @@ function resolveSkillBodyPath(skillsRoot, base) {
 // must come from fences recognized by src/utils/frontmatter.ts.
 const PLAYBOOK_FENCE = /^---[ \t]*\n([\s\S]*?)\n---[ \t]*(?:\n|$)/;
 const SKILL_FENCE = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/;
+const INVALID_BASE_INDENT = Symbol("invalid base indentation");
 
 function parseFrontmatter(source, fence) {
   const match = source.match(fence);
@@ -108,6 +109,12 @@ function parseFrontmatter(source, fence) {
     } else if (collectingBases) {
       const item = !quote && line.match(/^( *)-(?:[ \t]+(.*))?$/);
       const startsItem = item && (itemIndent === undefined || item[1] === itemIndent);
+      // A bare marker's value must start deeper than the marker itself.
+      if (!startsItem && fields.extends.at(-1) === "" && !line.startsWith(itemIndent + " ")) {
+        fields[INVALID_BASE_INDENT] = true;
+        collectingBases = false;
+        continue;
+      }
       let text = (startsItem ? item[2] ?? "" : line).replace(/^[ \t]+|[ \t]+$/g, "");
       // A separated hash starts a comment only outside a quoted scalar.
       // Carry the quote across folded lines, including literal hash lines.
@@ -290,6 +297,10 @@ async function main() {
         problems.push(`${fileLabel}: frontmatter is missing a "when:" field`);
       }
       if (missingExtends) continue;
+      if (fields[INVALID_BASE_INDENT]) {
+        problems.push(`${fileLabel}: "extends:" must indent the skill name beyond the bare "-" marker`);
+        continue;
+      }
       // A YAML one-line flow list `extends: [tdd, verify]` reads as one
       // scalar: strip the brackets before splitting, then read each item as
       // a scalar. A quoted value like `extends: "tdd, verify"` must be
