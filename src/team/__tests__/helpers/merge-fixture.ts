@@ -1,7 +1,7 @@
 import { vi } from 'vitest';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { mkdirSync, realpathSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { startMergeOrchestrator, type OrchestratorConfig, type OrchestratorHandle } from '../../merge-orchestrator.js';
 import { createGitFixture, orchestratorEventLogPath, readEventLog, type GitFixture } from './git-fixture.js';
@@ -80,4 +80,15 @@ export function createMergeFixture() {
   }
 
   return { setup, cleanup, start, drain, ancestryStatus, events, git, commit, installGitHook };
+}
+
+export function hasExited(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === 'ESRCH';
+  }
+  if (process.platform !== 'linux') return false;
+  const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+  return stat[stat.lastIndexOf(')') + 2] === 'Z';
 }

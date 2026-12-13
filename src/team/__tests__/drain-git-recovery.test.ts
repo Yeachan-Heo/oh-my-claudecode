@@ -1,0 +1,107 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { spawn, spawnSync } from 'node:child_process';
+import { once } from 'node:events';
+import { existsSync, linkSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { hostname } from 'node:os';
+import { join } from 'node:path';
+
+import type { GitFixture } from './helpers/git-fixture.js';
+import { createMergeFixture, hasExited } from './helpers/merge-fixture.js';
+import type { OrchestratorConfig } from '../merge-orchestrator.js';
+import { recoverDrainReservation } from '../drain-git.js';
+
+describe('Team drain Git POSIX crash recovery', () => {
+  const { setup, cleanup, start, drain, ancestryStatus, git, installGitHook } = createMergeFixture();
+  let fixture: GitFixture;
+  let config: OrchestratorConfig;
+
+  beforeEach(async () => {
+    ({ fixture, config } = await setup());
+  });
+  afterEach(cleanup);
+
+  it.runIf(process.platform === 'linux')('reclaims a zombie-only Git group but preserves a live one', async () => {
+    const handle = await start();
+    const merger = handle.getState().mergerWorktreePath;
+    await drain(handle);
+    const dir = git(merger, 'rev-parse', '--absolute-git-dir');
+    const ref = 'refs/heads/' + config.leaderBranch;
+    const name = 'omc-drain-ABC123';
+    const scratch = join(dir, name);
+    const lock = join(dir, 'index.lock');
+    const owner = spawnSync('git', ['--version']).pid;
+    mkdirSync(scratch);
+    writeFileSync(join(scratch, 'owner'), JSON.stringify({ host: hostname(), pid: owner, name }));
+    linkSync(join(scratch, 'owner'), lock);
+
+    const child = spawn('git', ['hash-object', '--stdin'], { cwd: merger, detached: true });
+    const exited = once(child, 'exit');
+    try {
+      const pid = child.pid!;
+      writeFileSync(join(scratch, 'git-pid'), String(pid));
+      recoverDrainReservation(dir, ref);
+      expect(existsSync(lock)).toBe(true);
+
+      // Keep the event loop synchronous until recovery so Node cannot reap Git yet.
+      child.kill('SIGKILL');
+      const deadline = Date.now() + 2000;
+      while (!hasExited(pid) && Date.now() < deadline) spawnSync('sleep', ['0.01']);
+      expect(hasExited(pid)).toBe(true);
+      expect(() => process.kill(-pid, 0)).not.toThrow();
+      recoverDrainReservation(dir, ref);
+      expect(existsSync(lock)).toBe(false);
+    } finally {
+      if (!child.killed) child.kill('SIGKILL');
+      await exited;
+    }
+  });
+
+  it.skipIf(process.platform === 'win32')('retries a crashed drain only after its vetoed merge has exited', async () => {
+    const worker = fixture.workers[0];
+    const base = fixture.getBranchSha(config.leaderBranch);
+    const initial = await start();
+    const merger = initial.getState().mergerWorktreePath;
+    await drain(initial);
+    const sha = await fixture.commitFile(worker.name, 'pending.txt', 'pending work\n');
+    const hook = installGitHook('pre-merge-commit', [
+      'echo "$PPID" > "$0.pid"',
+      'i=0; while [ ! -f "$0.release" ] && [ "$i" -lt 200 ]; do sleep 0.05; i=$((i+1)); done',
+      'exit 1',
+    ].join('\n'));
+    const program = `
+      import { startMergeOrchestrator } from ${JSON.stringify(new URL('../merge-orchestrator.ts', import.meta.url).href)};
+      const handle = await startMergeOrchestrator(${JSON.stringify(config)});
+      await handle.registerWorker(${JSON.stringify(worker.name)}, ${JSON.stringify(base)});
+      await handle.drainAndStop();
+    `;
+    const child = spawn(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', program], { stdio: 'ignore' });
+    const exited = once(child, 'exit');
+    try {
+      await vi.waitFor(() => expect(existsSync(hook + '.pid')).toBe(true), { timeout: 8000 });
+      const pid = Number(readFileSync(hook + '.pid', 'utf8'));
+      expect(readFileSync(join(merger, 'pending.txt'), 'utf8').trim()).toBe('pending work');
+      child.kill('SIGKILL');
+      await exited;
+      git(config.repoRoot, 'config', '--unset-all', 'core.hooksPath');
+      const busy = await start();
+      await busy.registerWorker(worker.name, base);
+      expect(await drain(busy)).toEqual({ unmerged: [{ workerName: worker.name, reason: 'git-error' }] });
+      expect(ancestryStatus(sha)).toBe(1);
+
+      writeFileSync(hook + '.release', '');
+      await vi.waitFor(() => expect(hasExited(pid)).toBe(true), { timeout: 3000 });
+      expect(ancestryStatus(sha)).toBe(1);
+      const retry = await start();
+      expect(git(merger, 'ls-files', '--', 'pending.txt')).toBe('pending.txt');
+      await retry.registerWorker(worker.name, base);
+      expect(existsSync(join(git(merger, 'rev-parse', '--absolute-git-dir'), 'index.lock'))).toBe(false);
+      expect(await drain(retry)).toEqual({ unmerged: [] });
+      expect(ancestryStatus(sha)).toBe(0);
+      expect(git(merger, 'diff', '--cached', '--name-only', 'HEAD')).toBe('');
+    } finally {
+      writeFileSync(hook + '.release', '');
+      if (!child.killed) child.kill('SIGKILL');
+      await exited;
+    }
+  });
+});
