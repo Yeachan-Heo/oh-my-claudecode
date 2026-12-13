@@ -167,6 +167,8 @@ describe.each([SCRIPT_PATH, join(root, 'templates', 'hooks', 'keyword-detector.m
     'autopilot: пожалуйста, замени «как работает» на «принцип работы»',
     'autopilot: пожалуйста, напиши статью о том, как работает кэш',
     'что такое ralph?; затем запусти autopilot',
+    'Все готово?; запусти autopilot и расскажи о результате',
+    'запусти autopilot и расскажи о результате; все готово?',
   ])('preserves a separate activation clause: %s', (prompt) => {
     expect(detectedModes(prompt, script)).toEqual(['AUTOPILOT']);
   });

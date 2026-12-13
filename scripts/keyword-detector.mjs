@@ -491,12 +491,16 @@ function omcRuSpan(text, start, end, breakPattern) {
   return { from, to };
 }
 
+function omcRuTerminal(text, end) {
+  while (/[.!…]/u.test(text[end] ?? '')) end++;
+  return end;
+}
+
 // A Russian sentence that ends in "?" and holds no imperative or polite request
 // («autopilot сейчас активен?», «ralph уже работает?») only mentions the mode.
 function omcRuIsBareQuestion(text, position, length) {
   const sentence = omcRuSpan(text, position, position + length, OMC_RU_SENTENCE_BREAK);
-  let terminal = sentence.to;
-  while (/[.!…]/u.test(text[terminal] ?? '')) terminal++;
+  const terminal = omcRuTerminal(text, sentence.to);
   if (text[terminal] !== '?') return false;
   // A negated imperative isn't a request; keep any independent affirmative verb.
   const body = text.slice(sentence.from, sentence.to).replace(/ё/g, 'е')
@@ -1109,7 +1113,11 @@ function isInformationalKeywordContext(text, position, keywordLength, keywordTex
     if (hasActivationIntent && hasExecutionDirective) {
       return false;
     }
-    if (hasInformationalIntent && STRONG_HELP_QUERY_PATTERN.test(context)) {
+    // Include this clause's terminal question mark, not a neighboring question.
+    const helpContext = russianHelp
+      ? masked.slice(clause.from, omcRuTerminal(masked, clause.to) + 1)
+      : context;
+    if (hasInformationalIntent && STRONG_HELP_QUERY_PATTERN.test(helpContext)) {
       return true;
     }
     if (hasActivationIntent) {
@@ -1335,7 +1343,14 @@ function hasExplicitAutopilotInvocationContext(text, position, keywordLength, ke
   const afterEnd = sentenceEnd === null ? '' : text.slice(sentenceEnd.index + sentenceEnd[0].length, lineEnd);
   const nestedQuestion = sentenceEnd !== null
     && ((sentenceEnd[0].length > 1 && !/^[ \t]*$/.test(afterEnd)) || /^[ \t]+\p{Ll}/u.test(afterEnd));
-  if (sentenceEnd && sentenceEnd.index < lineEnd && sentenceEnd[0][0] === '?' && !nestedQuestion && !AUTOPILOT_REQUEST_START.test(clauseHead) && !AUTOPILOT_ACTIVATION_BEFORE.test(tail)) return false;
+  if (sentenceEnd && sentenceEnd.index < lineEnd && sentenceEnd[0][0] === '?' && !nestedQuestion && !AUTOPILOT_REQUEST_START.test(clauseHead) && !AUTOPILOT_ACTIVATION_BEFORE.test(tail)) {
+    // A later question across a semicolon doesn't govern a Russian command.
+    const { masked, start } = getKeywordLine(text, position);
+    const offset = position - start;
+    const clause = omcRuSpan(masked, offset, offset + keywordLength, OMC_RU_SENTENCE_BREAK);
+    if (masked[clause.to] !== ';' || clause.to + start >= sentenceEnd.index ||
+        !hasRussianActivation(masked.slice(clause.from, clause.to), keywordText, offset - clause.from)) return false;
+  }
   // Check for negation first, before the polite-request exemption:
   // "Do not use autopilot (could you check the logs)" should not activate despite the polite request in parentheses.
   if (AUTOPILOT_NEGATION_BEFORE.test(tail) || AUTOPILOT_NEGATION_BEFORE.test(tail.replace(AUTOPILOT_OPENING_DELIMITERS_AT_END, ''))) return false;
