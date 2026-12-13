@@ -137,7 +137,15 @@ function decodePowerShellEscape(escaped) {
 }
 function normalizePowerShell(command, depth = 0) {
   const expression = body => normalizePowerShell(body, depth + 1);
-  return tokenizePowerShell(command).map(({ kind, text, closed }) => {
+  return tokenizePowerShell(command, depth < 32).map(({ kind, text, closed }) => {
+    if (kind === 'group') {
+      // A quoted value is one literal argument. A pipeline also supplies one
+      // argument, but its commands must remain visible to the shell walker.
+      const body = text.slice(1, -1).trim();
+      const parts = tokenizePowerShell(body);
+      const value = expression(body);
+      return parts.length === 1 && ['single', 'double'].includes(parts[0].kind) ? value : `$(${value})`;
+    }
     if (kind === 'comment') return ' ';
     if (kind === 'single') return text;
     if (kind === 'here-single' || kind === 'here-double') {
@@ -171,7 +179,7 @@ function normalizePowerShell(command, depth = 0) {
     return translate(text).replace(/(^|[;(\n])[ \t]*return[ \t]+/gi, '$1 ').replace(
       /(^|[;(\n])(?:[ \t]*\$(?:[\w:]+|\{[^{}\\`]+\})[ \t]*(?:[+*/%-]|\?\?)?=)+/g,
       '$1 ',
-    );
+    ).replace(/(^|[;|&(\n])[ \t]*\.[ \t]+/g, '$1 ');
   }).join('');
 }
 

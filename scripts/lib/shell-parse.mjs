@@ -849,7 +849,7 @@ export function walkParts(parts, fn, ancestors = []) {
 //   closed }]. In "..." and @"..."@ a $(...) subexpression may hold its own quotes; it stays inside the double segment.
 // ---------------------------------------------------------------------------------------------------------------------------
 
-export function tokenizePowerShell(src) {
+export function tokenizePowerShell(src, splitGroups = false) {
   const s = String(src ?? '');
   const n = s.length;
   const segs = [];
@@ -857,10 +857,20 @@ export function tokenizePowerShell(src) {
   let codeStart = 0;
   const flushCode = (end) => { if (end > codeStart) segs.push({ kind: 'code', text: s.slice(codeStart, end), start: codeStart, end, closed: true }); };
   const push = (kind, start, end, closed) => { segs.push({ kind, text: s.slice(start, end), start, end, closed }); i = end; codeStart = end; };
-  const { doubleEnd, commentAt, hereAt } = powerShellBoundaries(s);
+  const { doubleEnd, commentAt, hereAt, subexprEnd } = powerShellBoundaries(s);
   while (i < n) {
     const c = s[i];
     if (c === '`') { i += 2; continue; }
+    // Opt in only for callers that recursively inspect grouped arguments.
+    if (splitGroups && c === '(' && /[ \t]/.test(s[i - 1])) {
+      const end = subexprEnd(i + 1, 1);
+      if (s[end - 1] === ')') {
+        flushCode(i);
+        push('group', i, end, true);
+        continue;
+      }
+      splitGroups = false; // Don't rescan the remaining unclosed suffix.
+    }
     const here = hereAt(i);
     if (here) {
       flushCode(i);
