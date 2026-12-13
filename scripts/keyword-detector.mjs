@@ -265,6 +265,13 @@ function isReviewSeedContext(text) {
 const keepUnlessMatched = (run, matched) => (matched === undefined ? run : '');
 
 function sanitizeForKeywordDetection(text) {
+  // A removed executable after a Russian verb must not promote its argument
+  // to a mode invocation (e.g. запусти ./echo.sh ralph).
+  const targetBoundary = (_match, offset, source) => {
+    let i = offset;
+    while (i && /[ \t]/.test(source[i - 1])) i--;
+    return i && /[а-яё]/iu.test(source[i - 1]) ? '""' : '';
+  };
   return stripPastedCommandPayloads(text)
     // 0. Strip HTML/markdown comments before tag stripping
     .replace(/<!--[\s\S]*?-->/g, '')
@@ -273,7 +280,7 @@ function sanitizeForKeywordDetection(text) {
     // 2. Strip self-closing XML tags: <tag-name />, <tag-name attr="val" />
     .replace(/<\w[\w-]*(?:\s[^>]*)?\/>/g, '')
     // 3. Strip URLs: http://... or https://... up to whitespace
-    .replace(/https?:\/\/[^\s)>\]]+/g, '')
+    .replace(/https?:\/\/[^\s)>\]]+/g, targetBoundary)
     // 3.5 Strip block quotes and markdown table rows - these are usually reference content
     .replace(/^\s*(>\s.*$)?/gm, keepUnlessMatched)
     .replace(/^\s*(\|(?:[^|\n]*\|){2,}\s*$)?/gm, keepUnlessMatched)
@@ -290,11 +297,11 @@ function sanitizeForKeywordDetection(text) {
     // second lookbehind every character of a long run of them would start another scan of the rest of
     // the run. A position right after a U+3000 that is itself a possible start never wins over that
     // earlier one, so it is skipped.
-    .replace(/(?<=^|[\s"'`(])(?<!(?:^|[\s"'`(])\u3000)(?:\/)?(?:[\w.\-\u3000-\u9FFF\uAC00-\uD7AF\u0400-\u04FF\u0600-\u06FF\u0900-\u097F\u0E00-\u0E7F\u1000-\u109F]+\/)+(?:[\w.\-\u3000-\u9FFF\uAC00-\uD7AF\u0400-\u04FF\u0600-\u06FF\u0900-\u097F\u0E00-\u0E7F\u1000-\u109F]*\.\w+|[\w.\-]+)/gm, '')
+    .replace(/(?<=^|[\s"'`(])(?<!(?:^|[\s"'`(])\u3000)(?:\/)?(?:[\w.\-\u3000-\u9FFF\uAC00-\uD7AF\u0400-\u04FF\u0600-\u06FF\u0900-\u097F\u0E00-\u0E7F\u1000-\u109F]+\/)+(?:[\w.\-\u3000-\u9FFF\uAC00-\uD7AF\u0400-\u04FF\u0600-\u06FF\u0900-\u097F\u0E00-\u0E7F\u1000-\u109F]*\.\w+|[\w.\-]+)/gm, targetBoundary)
     // 5. Strip markdown code blocks (existing)
-    .replace(/```[\s\S]*?```/g, '')
+    .replace(/```[\s\S]*?```/g, targetBoundary)
     // 6. Strip inline code (existing)
-    .replace(/`[^`]+`/g, '');
+    .replace(/`[^`]+`/g, targetBoundary);
 }
 
 const PASTED_MAGIC_KEYWORD_HEADER_PATTERN =
@@ -919,7 +926,11 @@ function isInformationalKeywordContext(text, position, keywordLength, keywordTex
     !(hasDirectInvocationPrefix(line, lineOffset) && line.slice(0, lineOffset).trim());
   const hasInformationalIntent = INFORMATIONAL_INTENT_PATTERNS.some((pattern) => pattern.test(context)) ||
     (checkRussianIntent && omcRuHasHelpIntent(stripQuotedSpans(context)));
-  const hasStrongHelpQueryIntent = STRONG_HELP_QUERY_PATTERN.test(context);
+  // A follow-up explanation after a command does not cancel it.
+  const hasStrongHelpQueryIntent = STRONG_HELP_QUERY_PATTERN.test(context) ||
+    (checkRussianIntent && hasInformationalIntent && omcRuHasHelpIntent(stripQuotedSpans(
+      text.slice(omcRuSpan(text, position, position, OMC_RU_SENTENCE_BREAK).from, position),
+    )));
   const questionOutsideQuotes = stripQuotedSpans(text);
   const keywordInsideQuotes = isWithinQuotedSpan(text, position);
   const hasExecutionDirective = /\b(?:fix|debug|investigate|resolve|handle|patch|address|implement|build)\b/i.test(context);

@@ -122,6 +122,9 @@ describe.each([SCRIPT_PATH, join(root, 'templates', 'hooks', 'keyword-detector.m
     'запусти ralph.mjs',
     'запусти "echo" ralph',
     'запусти «echo» ralph',
+    'запусти ./echo.sh ralph',
+    'запусти `echo` ralph',
+    'запусти https://example.org/echo ralph',
     'Please fix the typo in "запусти ralph"',
     'Please fix the typo in «запусти ralph»',
   ])('ignores literal examples and compound targets: %s', (prompt) => {
@@ -130,6 +133,17 @@ describe.each([SCRIPT_PATH, join(root, 'templates', 'hooks', 'keyword-detector.m
 
   it('allows sentence punctuation after a complete target', () => {
     expect(detectedModes('запусти ralph.', script)).toEqual(['RALPH']);
+  });
+
+  it.each([
+    'объясни, почему нужно запустить ralph',
+    'расскажи, зачем нужно включить ralph',
+  ])('recognizes explanation requests without a question mark: %s', (prompt) => {
+    expect(detectedModes(prompt, script)).toEqual([]);
+  });
+
+  it('keeps a command with a follow-up explanation', () => {
+    expect(detectedModes('запусти ralph и объясни, что изменилось', script)).toEqual(['RALPH']);
   });
 
   it('keeps a separate command after a help question', () => {
