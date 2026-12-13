@@ -108,6 +108,7 @@ track_writer() {
           set -- "$@" "$1"; shift; remaining=$((remaining-1))
         done
         export OMC_DRAIN_NESTED=1
+        export OMC_DRAIN_WRITER="$command_name"
         exec git "$@" ;;
     esac
   done
@@ -125,27 +126,36 @@ exec git "$@"
   input="$scratch/transaction-$$"
   cat > "$input" || exit 1
   while read -r old new name; do
+    # Packing creates the store before any separate loose-ref prune
+    # transactions. Even an existing loose lock belongs to another writer.
     case "$name" in
-      ${shellQuote(ref)}) path=${pathArg(lock)}; pin "$path" leader-pin; pin "$GIT_DIR/HEAD.lock" HEAD-pin ;;
+      ${shellQuote(ref)}) path=${pathArg(lock)} ;;
+      refs/*) path=$(git rev-parse --git-path "$name.lock") || exit 1 ;;
+    esac
+    case "$name:$new" in
+      refs/*:*[!0]*)
+        if [ "$OMC_DRAIN_WRITER" = pack-refs ] || [ ! -e "$path" ]; then
+          packed=$(git rev-parse --git-path packed-refs) || exit 1
+          if [ -f "$packed.lock" ] && [ -f "$packed.new" ] &&
+             awk -v ref="$name" -v oid="$new" '$1 == oid && $2 == ref { found = 1 } END { exit !found }' "$packed.new"; then
+            pin "$packed.lock" packed-refs.lock
+            pin "$packed.new" packed-refs.new
+            break
+          fi
+          continue
+        fi
+        ;;
+    esac
+    case "$name" in
+      ${shellQuote(ref)}) pin "$path" leader-pin; pin "$GIT_DIR/HEAD.lock" HEAD-pin ;;
       HEAD|ORIG_HEAD|AUTO_MERGE) pin "$GIT_DIR/$name.lock" "$name-pin" ;;
       refs/*)
-        path=$(git rev-parse --git-path "$name.lock") || exit 1
         mkdir -p "$scratch/\${name%/*}" || exit 1
         # Git forbids .lock on every ref component, so pins cannot be directories.
         pin "$path" "$name.lock" ;;
     esac
-    # A pack operation prepares the new store without locking individual
-    # loose refs. Never claim a concurrent packer's files on loose writes.
     case "$name:$new" in
-      refs/*:*[!0]*)
-        [ ! -e "$path" ] || continue
-        packed=$(git rev-parse --git-path packed-refs) || exit 1
-        if [ -f "$packed.lock" ] && [ -f "$packed.new" ] &&
-           awk -v ref="$name" -v oid="$new" '$1 == oid && $2 == ref { found = 1 } END { exit !found }' "$packed.new"; then
-          pin "$packed.lock" packed-refs.lock
-          pin "$packed.new" packed-refs.new
-          break
-        fi ;;
+      refs/*:*[!0]*) continue ;;
       refs/*:0*)
         packed=$(git rev-parse --git-path packed-refs) || exit 1
         if [ -f "$packed.lock" ] && [ -f "$packed.new" ] &&
@@ -175,7 +185,7 @@ ${preamble}if [ "$OMC_DRAIN_NESTED" = 1 ]; then
 else
   export GIT_CONFIG_PARAMETERS="$OMC_DRAIN_PARENT_CONFIG"
 fi
-unset OMC_DRAIN_PARENT_CONFIG OMC_DRAIN_NESTED
+unset OMC_DRAIN_PARENT_CONFIG OMC_DRAIN_NESTED OMC_DRAIN_WRITER
 export OMC_DRAIN_GIT_PATH="$PATH"
 export PATH="$(cd ${pathArg(bin)} && pwd):$PATH"
 exec ${pathArg(original)} "$@"
@@ -320,6 +330,7 @@ export function createDrainGit(deadline: number, mergerPath: string, leaderRef: 
   let leaderLock: string | undefined;
   let scratch: string | undefined;
   let additions: string[] = [];
+  let checkoutBase = '';
   let checkout: string[] = [];
   let active: ChildProcessWithoutNullStreams | undefined;
   let windows: ReturnType<typeof startWindowsDrainGit> | undefined;
@@ -419,6 +430,7 @@ export function createDrainGit(deadline: number, mergerPath: string, leaderRef: 
     const names = await run(mergerPath, [
       'diff', '--name-only', '--no-renames', '--diff-filter=A', '-z', leaderSha, tree, '--',
     ]);
+    checkoutBase = leaderSha;
     additions = names.split('\0').filter(Boolean);
   }
 
@@ -478,8 +490,14 @@ export function createDrainGit(deadline: number, mergerPath: string, leaderRef: 
       if (!sameFile(join(scratch, 'owner'), join(dir, 'index.lock'))) return;
       if (checkout.length) {
         // Refreshing stat data rewrites the index even before checkout.
-        // Inspect membership instead; fail closed if cleanup cannot read it.
-        const files = spawnSync('git', ['-c', 'core.fsmonitor=false', 'ls-files', '-z'], {
+        // Query literal candidates only. For sets too large for Windows
+        // argv, only additions to the verified base can match candidates.
+        const query = Buffer.byteLength(checkout.join('\0')) + checkout.length * 3 < 24_000
+          ? ['--literal-pathspecs', 'ls-files', '-z', '--', ...checkout]
+          : ['diff-index', '--cached', '--no-renames', '--name-only', '--diff-filter=A', '-z', checkoutBase, '--'];
+        const files = spawnSync('git', [
+          '-c', 'core.fsmonitor=false', ...query,
+        ], {
           cwd: mergerPath, env: { ...env, GIT_INDEX_FILE: join(scratch, 'index') },
           encoding: 'utf8', windowsHide: true, timeout: 100, killSignal: 'SIGKILL',
           maxBuffer: 16 * 1024 * 1024,

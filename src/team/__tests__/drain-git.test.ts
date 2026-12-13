@@ -378,7 +378,7 @@ describe('Team drain Git operations', () => {
     expect(ancestryStatus(sha)).toBe(0);
   });
 
-  it.each(['reset', 'ORIG_HEAD', 'leader ref', 'nested ref', 'nested ref options', 'nested bookkeeping ref', 'nested alias', 'nested replace', 'nested push', 'nested packed deletion', 'nested packed creation', 'nested pin prefix', 'fetch', 'merge', 'merge checkout', 'merge checkout refresh'])(
+  it.each(['reset', 'ORIG_HEAD', 'leader ref', 'nested ref', 'nested ref options', 'nested bookkeeping ref', 'nested alias', 'nested replace', 'nested push', 'nested packed deletion', 'nested packed creation', 'nested packed foreign lock', 'nested pin prefix', 'fetch', 'merge', 'merge checkout', 'merge checkout refresh', 'merge checkout limited buffer'])(
     'bounds Git %s by the remaining drain budget and preserves the worker for restart',
     async (step) => {
       const { repoRoot, leaderBranch } = config;
@@ -392,7 +392,7 @@ describe('Team drain Git operations', () => {
       const handle = await start();
       await handle.registerWorker(worker.name);
       await handle.registerWorker('worker-2');
-      const checkout = step === 'merge checkout' || step === 'merge checkout refresh';
+      const checkout = step.startsWith('merge checkout');
       if (checkout) await fixture.commitFile(worker.name, 'a-first.txt', 'first\n');
       const sha = await fixture.commitFile(worker.name, checkout ? 'z-slow.bin' : 'pending.txt', 'pending work\n');
       const queued = await fixture.commitFile('worker-2', 'queued.txt', 'queued work\n');
@@ -402,11 +402,12 @@ describe('Team drain Git operations', () => {
       const replace = step === 'nested replace';
       const oldBlob = replace ? git(repoRoot, 'rev-parse', `${sha}:pending.txt`) : '';
       const newBlob = replace ? git(repoRoot, 'rev-parse', `${queued}:queued.txt`) : '';
-      const bookkeeping = ['nested bookkeeping ref', 'nested alias', 'nested packed deletion', 'nested packed creation'].includes(step);
+      const bookkeeping = ['nested bookkeeping ref', 'nested alias'].includes(step) || step.startsWith('nested packed ');
       const packedDeletion = step === 'nested packed deletion';
-      const packedCreation = step === 'nested packed creation';
+      const foreign = step === 'nested packed foreign lock';
+      const packedCreation = step === 'nested packed creation' || foreign;
       const pinPrefix = step === 'nested pin prefix';
-      const bookkeepingRef = 'refs/heads/bookkeeping';
+      const bookkeepingRef = foreign ? 'refs/tags/bookkeeping' : 'refs/heads/bookkeeping';
       const push = step === 'nested push';
       if (push) {
         const remote = join(repoRoot, '.git', 'remote.git');
@@ -421,6 +422,7 @@ describe('Team drain Git operations', () => {
       const pinPrefixLock = git(repoRoot, 'rev-parse', '--path-format=absolute', '--git-path', 'refs/heads/x-pin/y.lock');
       if (packedCreation) {
         git(repoRoot, 'update-ref', bookkeepingRef, base);
+        if (foreign) writeFileSync(nestedLock, 'other writer\n', { flag: 'wx' });
         expect(readFileSync(nestedLock.slice(0, -'.lock'.length), 'utf8').trim()).toBe(base);
         expect(existsSync(packedRefs)).toBe(false);
       }
@@ -454,6 +456,7 @@ describe('Team drain Git operations', () => {
             '[ "$(git rev-parse --git-path hooks/)" -ef "$(dirname "$0")" ] || exit 1',
             pinPrefix ? `NESTED_UPDATE=1 git update-ref refs/heads/x-pin/y ${sha} || exit 1` : '',
             push ? `NESTED_UPDATE=1 git push origin HEAD:${bookkeepingRef}`
+              : foreign ? 'NESTED_UPDATE=1 git pack-refs --no-prune'
               : packedCreation ? 'NESTED_UPDATE=1 git -c alias.pack="pack-refs --all" pack'
               : replace ? `NESTED_UPDATE=1 git replace ${oldBlob} ${newBlob}` : packedDeletion
               ? `NESTED_UPDATE=1 git update-ref -d ${nestedRef} ${base}`
@@ -496,6 +499,13 @@ describe('Team drain Git operations', () => {
         }
       }
 
+      // Scale down the real Git stdout limit instead of committing 16 MiB of paths.
+      const launch = childProcess.spawnSync;
+      const limit = step === 'merge checkout limited buffer'
+        ? vi.spyOn(childProcess, 'spawnSync').mockImplementation((cmd, args, options) =>
+          launch(cmd, args, options?.env?.GIT_INDEX_FILE ? { ...options, maxBuffer: 4 } : options))
+        : undefined;
+      if (limit) syncBuiltinESMExports();
       const startTime = Date.now();
       const pending = drain(handle);
       if (step === 'ORIG_HEAD') {
@@ -503,8 +513,17 @@ describe('Team drain Git operations', () => {
         await vi.waitFor(() => expect(existsSync(pidFile)).toBe(true), { timeout: budget });
         writeFileSync(leaderLock, base + '\n', { flag: 'wx' });
       }
-      const result = await pending;
+      const result = await pending.finally(() => {
+        if (limit) {
+          limit.mockRestore();
+          syncBuiltinESMExports();
+        }
+      });
       const elapsed = Date.now() - startTime;
+      if (foreign) {
+        expect(readFileSync(nestedLock, 'utf8')).toBe('other writer\n');
+        rmSync(nestedLock);
+      }
       if (step === 'ORIG_HEAD') {
         expect(readFileSync(leaderLock, 'utf-8')).toBe(base + '\n');
         rmSync(leaderLock);
@@ -515,7 +534,7 @@ describe('Team drain Git operations', () => {
       if (packedDeletion || packedCreation) {
         expect(existsSync(packedRefs + '.lock')).toBe(false);
         expect(existsSync(packedRefs + '.new')).toBe(false);
-        expect(fixture.getBranchSha('bookkeeping')).toBe(base);
+        expect(git(repoRoot, 'rev-parse', bookkeepingRef)).toBe(base);
       }
       if (packedCreation) expect(existsSync(packedRefs)).toBe(false);
       if (pinPrefix) {
@@ -593,7 +612,7 @@ describe('Team drain Git operations', () => {
       if (replace) expect(git(repoRoot, 'rev-parse', nestedRef)).toBe(newBlob);
       if (bookkeeping && !packedDeletion && !packedCreation) expect(fixture.getBranchSha('bookkeeping')).toBe(sha);
       if (packedCreation) {
-        expect(fixture.getBranchSha('bookkeeping')).toBe(base);
+        expect(git(repoRoot, 'rev-parse', bookkeepingRef)).toBe(base);
         expect(readFileSync(packedRefs, 'utf8')).toContain(`${base} ${bookkeepingRef}`);
         expect(existsSync(packedRefs + '.lock')).toBe(false);
         expect(existsSync(packedRefs + '.new')).toBe(false);
