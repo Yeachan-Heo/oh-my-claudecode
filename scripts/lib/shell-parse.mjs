@@ -857,15 +857,14 @@ export function tokenizePowerShell(src) {
   let codeStart = 0;
   const flushCode = (end) => { if (end > codeStart) segs.push({ kind: 'code', text: s.slice(codeStart, end), start: codeStart, end, closed: true }); };
   const push = (kind, start, end, closed) => { segs.push({ kind, text: s.slice(start, end), start, end, closed }); i = end; codeStart = end; };
-  const { doubleEnd, commentAt } = powerShellBoundaries(s);
+  const { doubleEnd, commentAt, hereAt } = powerShellBoundaries(s);
   while (i < n) {
     const c = s[i];
     if (c === '`') { i += 2; continue; }
-    if (c === '@' && (s[i + 1] === "'" || s[i + 1] === '"') && /^[ \t]*\r?\n/.test(s.slice(i + 2, i + 64))) {
+    const here = hereAt(i);
+    if (here) {
       flushCode(i);
-      const quote = s[i + 1];
-      const close = s.indexOf(`\n${quote}@`, i + 2);
-      push(quote === "'" ? 'here-single' : 'here-double', i, close >= 0 ? close + 3 : n, close >= 0);
+      push(s[i + 1] === "'" ? 'here-single' : 'here-double', i, here.end, here.closed);
       continue;
     }
     if (c === "'") {
@@ -895,12 +894,22 @@ export function tokenizePowerShell(src) {
 
 function powerShellBoundaries(s) {
   const n = s.length;
+  const hereAt = (i) => {
+    if (s[i] !== '@' || (s[i + 1] !== "'" && s[i + 1] !== '"')) return null;
+    if (!/^[ \t]*\r?\n/.test(s.slice(i + 2, i + 64))) return null;
+    const close = s.indexOf(`\n${s[i + 1]}@`, i + 2);
+    return { end: close < 0 ? n : close + 3, closed: close >= 0 };
+  };
   const commentAt = (i) => {
     if (s.startsWith('<#', i)) {
       const e = s.indexOf('#>', i + 2);
       return { end: e < 0 ? n : e + 2, closed: e >= 0 };
     }
     if (s[i] === '#' && (i === 0 || /[\s;|&({]/.test(s[i - 1]))) {
+      // An odd run of backticks quotes the separator, keeping # inside the argument.
+      let start = i - 1;
+      while (s[start - 1] === '`') start--;
+      if ((i - 1 - start) % 2) return null;
       const e = s.indexOf('\n', i);
       return { end: e < 0 ? n : e, closed: true };
     }
@@ -926,6 +935,8 @@ function powerShellBoundaries(s) {
     while (k < n) {
       const c = s[k];
       if (c === '`') { k += 2; continue; }
+      const here = hereAt(k);
+      if (here) { k = here.end; continue; }
       if (c === "'") { const e = s.indexOf("'", k + 1); k = e < 0 ? n : e + 1; continue; }
       if (c === '"') { const e = doubleEnd(k, level); k = e < 0 ? n : e; continue; }
       const comment = commentAt(k);
@@ -936,7 +947,7 @@ function powerShellBoundaries(s) {
     }
     return n;
   };
-  return { doubleEnd, subexprEnd, commentAt };
+  return { doubleEnd, subexprEnd, commentAt, hereAt };
 }
 
 // Expandable string content alternates between literal text and executable $() bodies.
