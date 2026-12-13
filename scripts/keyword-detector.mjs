@@ -1004,6 +1004,8 @@ function isInformationalKeywordContext(text, position, keywordLength, keywordTex
   //   though they activated before this exemption existed.
   if (keywordInsideQuotes) {
     const span = findQuotedSpanBounds(text, position);
+    // A clipped example loses its delimiters and exposes verbs inside it.
+    if (span && (span.start < start || span.end > end)) return true;
     const hasGenuineCommandNearQuote = span
       ? /\b(?:fix|debug|investigate|resolve|handle|patch|address|implement|build|use|run|start|enable|activate|invoke|trigger|launch)\b/i.test(
           text.slice(Math.max(0, span.start - 28), span.start) +
@@ -1012,7 +1014,7 @@ function isInformationalKeywordContext(text, position, keywordLength, keywordTex
         )
       : hasExecutionDirective;
     const quotedModeCommand = span && span.start === position - 1 && span.end === position + keywordLength + 1 &&
-      hasRussianActivation(text.slice(Math.max(lineBounds.start, span.start - INFORMATIONAL_CONTEXT_WINDOW), span.end), keywordText);
+      hasRussianActivation(text.slice(Math.max(lineBounds.start, start), Math.min(lineBounds.end, end)), keywordText);
     if (!hasGenuineCommandNearQuote && !quotedModeCommand) {
       return true;
     }

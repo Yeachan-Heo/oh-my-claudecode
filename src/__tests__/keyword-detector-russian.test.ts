@@ -174,6 +174,9 @@ describe.each([SCRIPT_PATH, join(root, 'templates', 'hooks', 'keyword-detector.m
     'запусти https://example.org/echo ralph',
     'Please fix the typo in "запусти ralph"',
     'Please fix the typo in «запусти ralph»',
+    'запустить "autopilot" нельзя',
+    'запусти "autopilot".mjs',
+    'Fix this quote: «Перед работой над проектом сначала установи зависимости, проверь настройки окружения и затем запусти autopilot»',
     'Review this quote: «Перед работой над проектом сначала установи зависимости, проверь настройки окружения и затем запусти autopilot»',
   ])('ignores literal examples and compound targets: %s', (prompt) => {
     expect(detectedModes(prompt, script)).toEqual([]);
