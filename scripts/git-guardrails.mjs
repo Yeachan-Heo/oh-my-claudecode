@@ -129,6 +129,7 @@ function guardMessage(label, activeMode) {
 // Translate PowerShell escapes before the Bash detectors can pair backticks
 // across commands. Keep escaped punctuation literal, not shell syntax.
 const PS_ESCAPES = { '0': '\0', a: '\x07', b: '\b', e: '\x1b', f: '\f', n: '\n', r: '\r', t: '\t', v: '\v' };
+const quoteDoubleLiteral = value => /["$`\\]/.test(value) ? '\\' + value : value;
 function normalizePowerShell(command, depth = 0) {
   const expression = body => normalizePowerShell(body, depth + 1);
   return tokenizePowerShell(command).map(({ kind, text, closed }) => {
@@ -141,7 +142,8 @@ function normalizePowerShell(command, depth = 0) {
       const content = text.slice(text.indexOf('\n') + 1, closed ? -2 : undefined);
       const body = closed ? content.replace(/\r?\n$/, '') : content;
       if (kind === 'here-single') return `'${body.replaceAll("'", "'\\''")}'`;
-      const literal = part => part.replace(/`[$`"]|[\\`"]/g, token => '\\' + token.at(-1));
+      const literal = part => part.replace(/`(.)|[\\`"]/gs, (token, escaped) =>
+        quoteDoubleLiteral(PS_ESCAPES[escaped] ?? escaped ?? token));
       return `"${depth < 32 ? mapPowerShellString(body, literal, expression) : literal(body)}"`;
     }
     const translate = part => part.replace(/`\r?\n|`(.)|\\|\$\{[^{}\\`]*\}|[{}]/gs, (token, escaped) => {
@@ -152,7 +154,7 @@ function normalizePowerShell(command, depth = 0) {
       if (token === '\\') return '\\\\';
       if (!escaped) return '';
       const value = PS_ESCAPES[escaped] ?? escaped;
-      if (kind === 'double') return /["$`\\]/.test(value) ? '\\' + value : value;
+      if (kind === 'double') return quoteDoubleLiteral(value);
       return /[\w.-]/.test(value) ? value : `'${value.replaceAll("'", "'\\''")}'`;
     });
     return kind === 'double' && depth < 32 ? mapPowerShellString(text, translate, expression) : translate(text);

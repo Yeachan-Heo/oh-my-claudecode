@@ -1122,6 +1122,10 @@ describe('git-guardrails hook', () => {
     ['Write-Host "Start`n"; git reset --hard HEAD; Write-Host "Done`n"', 2],
     ['git re`set --ha`rd HEAD', 0], // `r is a carriage return, not the letter r.
     ['git re`set --har`d HEAD', 2],
+    ['git reset @"\n--har`d\n"@', 2],
+    ['git reset @"\r\n--har`d\r\n"@', 2],
+    ['git reset @"\n--ha`rd\n"@', 0],
+    ["git reset @'\n--har`d\n'@", 0],
     ["$text = @'\nDon't run:\ngit reset `\n--hard HEAD\n'@", 0],
     ["$text = @'\nDon't run:\ngit reset `\n--hard HEAD\n'@\ngit reset `\n--hard HEAD", 2],
     ['$text = @"\n"example"\ngit reset `\n--hard HEAD\n"@', 0],
