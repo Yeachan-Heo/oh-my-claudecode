@@ -54,6 +54,28 @@ describe('Team drain Git hook configuration', () => {
     git(config.repoRoot, 'update-ref', 'refs/heads/bookkeeping', 'HEAD');
   }, 10000);
 
+  it.skipIf(process.platform !== 'linux').each([1, 2])('preserves a foreign packed lock when verifying %i loose refs', async count => {
+    config.drainTimeoutMs = 2000;
+    const handle = await start();
+    await handle.registerWorker('worker-1');
+    await fixture.commitFile('worker-1', 'incoming.txt', 'incoming\n');
+    git(config.repoRoot, 'pack-refs', '--all');
+    const refs = Array.from({ length: count }, (_, i) => `refs/heads/check-${i}`);
+    for (const ref of refs) git(config.repoRoot, 'update-ref', ref, 'HEAD');
+    const lock = join(config.repoRoot, '.git/packed-refs.lock');
+    writeFileSync(lock, 'foreign', { flag: 'wx' });
+    const hook = installGitHook('pre-merge-commit', 'git update-ref --stdin < "$0.batch" || exit 1');
+    writeFileSync(hook + '.batch', refs.map(ref => `verify ${ref} HEAD\n`).join(''));
+    const transaction = installGitHook('reference-transaction', [
+      '[ "$1" = prepared ] && grep -q " refs/heads/check-0$" || exit 0',
+      'touch "$0.ready"',
+      'sleep 6',
+    ].join('\n'));
+    expect((await drain(handle)).unmerged).toContainEqual({ workerName: 'worker-1', reason: 'drain-timeout' });
+    expect(existsSync(transaction + '.ready')).toBe(true);
+    expect(readFileSync(lock, 'utf8')).toBe('foreign');
+  }, 10000);
+
   it.skipIf(process.platform !== 'linux').each(['create', 'mixed', 'loose', 'single'])('pins a whole prepared update-ref batch before cancellation (%s)', async mode => {
     config.drainTimeoutMs = 3000;
     const handle = await start();

@@ -183,7 +183,8 @@ if [ "$shell_alias" = 1 ]; then
 fi
 exec git "$@"
 `, { mode: 0o700 });
-  const capture = `if [ "$1" = prepared ] && [ "$GIT_DIR" -ef ${pathArg(dirname(scratch))} ]; then
+  const capture = `if [ "$GIT_DIR" -ef ${pathArg(dirname(scratch))} ] &&
+   { [ "$1" = prepared ] || [ "$1" = aborted ]; }; then
   scratch=${pathArg(scratch)}
   pin() {
     if [ -f "$1" ] && ! [ "$1" -ef "$scratch/$2" ]; then
@@ -194,6 +195,28 @@ exec git "$@"
   cat > "$input" || exit 1
   if [ "$OMC_DRAIN_NESTED" = 1 ] && [ -z "$OMC_DRAIN_WRITER" ]; then
     OMC_DRAIN_WRITER=\${GIT_TRACE2_PARENT_NAME##*/}
+  fi
+  # A loose-only deletion aborts Git's inner packed transaction while
+  # retaining the store lock for the outer transaction. Verify also emits
+  # zero new OIDs, but never performs this inner transaction.
+  evidence="$scratch/packed-abort-$PPID"
+  if [ "$1" = aborted ]; then
+    if [ "$OMC_DRAIN_WRITER" = update-ref ] &&
+       awk 'NF != 3 || $1 !~ /^0+$/ || $2 !~ /^0+$/ || $3 !~ /^refs\\// { bad=1 } END { exit bad || !NR }' "$input"; then
+      read -r old new name < "$input"
+      loose=$(git rev-parse --git-path "$name.lock") || exit 1
+      packed=$(git rev-parse --git-path packed-refs) || exit 1
+      if [ -f "$loose" ] && [ -f "$packed.lock" ]; then
+        ln -f "$packed.lock" "$evidence" || exit 1
+      fi
+    fi
+  else
+  if [ -f "$evidence" ]; then
+    packed=$(git rev-parse --git-path packed-refs) || exit 1
+    if [ "$packed.lock" -ef "$evidence" ]; then
+      pin "$evidence" packed-refs.lock
+    fi
+    rm -f "$evidence"
   fi
   # Hand loose update batches to the drain owner in one atomic publication.
   # Git retains all locks until we receive the acknowledgement. Include
@@ -240,9 +263,7 @@ exec git "$@"
       refs/*:*[!0]*) continue ;;
       refs/*:0*)
         packed=$(git rev-parse --git-path packed-refs) || exit 1
-        if [ "$OMC_DRAIN_WRITER" = update-ref ] && [ -f "\${path%.lock}" ] && [ -f "$packed" ] && [ ! -e "$packed.new" ]; then
-          pin "$packed.lock" packed-refs.lock
-        elif [ -f "$packed.lock" ] && [ -f "$packed.new" ] &&
+        if [ -f "$packed.lock" ] && [ -f "$packed.new" ] &&
            awk -v ref="$name" '$2 == ref { found = 1 } END { exit !found }' "$packed" &&
            awk -v ref="$name" '$2 == ref { found = 1 } END { exit found }' "$packed.new"; then
           pin "$packed.lock" packed-refs.lock
@@ -250,6 +271,7 @@ exec git "$@"
         fi ;;
     esac
   done < "$input"
+  fi
   fi
   exec < "$input"
 fi
@@ -325,13 +347,10 @@ function captureBatches(scratch: string, leader: string, deadline: number): void
           pin(join(dir, 'HEAD.lock'), join(scratch, 'HEAD-pin'));
         }
       }
-      // Prepared update-ref deletions lock an existing store even when
-      // none of the deleted refs are packed and no rewrite is needed.
+      // Loose-only deletions are captured by the inner transaction hook.
       const packed = join(common, 'packed-refs');
       if (deletions.size && existsSync(packed + '.lock') && existsSync(packed)) {
-        if (!existsSync(packed + '.new') && [...deletions].some(name => existsSync(join(common, name)))) {
-          pin(packed + '.lock', join(scratch, 'packed-refs.lock'));
-        } else if (existsSync(packed + '.new')) {
+        if (existsSync(packed + '.new')) {
           const records = (path: string) => readFileSync(path, 'utf8').split('\n').map(line => line.split(' ')[1]);
           const remaining = new Set(records(packed + '.new'));
           if (records(packed).some(name => deletions.has(name) && !remaining.has(name))) {
