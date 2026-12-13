@@ -188,4 +188,4 @@ export interface PowerShellSegment extends Span {
 /** Splits PowerShell text into code, strings, here-strings and comments: enough to tell code from its quoted parts. */
 export function tokenizePowerShell(src: string): PowerShellSegment[];
 /** Also split whitespace-delimited groups for recursive argument inspection. */
-export function tokenizePowerShell(src: string, splitGroups: boolean): Array<PowerShellSegment | (Span & { kind: 'group'; text: string; closed: true })>;
+export function tokenizePowerShell(src: string, splitGroups: boolean, arrayBody?: boolean): Array<PowerShellSegment | (Span & { kind: 'group'; text: string; closed: true })>;

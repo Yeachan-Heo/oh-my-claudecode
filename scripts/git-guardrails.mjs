@@ -148,7 +148,7 @@ function normalizePowerShell(command, depth = 0) {
       // argument, but its commands must remain visible to the shell walker.
       const array = text.startsWith('@(');
       const body = text.slice(array ? 2 : 1, -1).trim();
-      const parts = tokenizePowerShell(body).filter(part => part.kind !== 'comment');
+      const parts = tokenizePowerShell(body, false, array).filter(part => part.kind !== 'comment');
       // An array collects output from each statement as well as comma lists.
       // Only split between quoted values, never inside a string or expression.
       const quoted = parts.filter(part => ['single', 'double'].includes(part.kind));
@@ -163,14 +163,14 @@ function normalizePowerShell(command, depth = 0) {
       return quoted.length === 1 && parts.every(part => part === quoted[0] || !part.text.trim()) ? value : `$(${value})`;
     }
     if (kind === 'comment') return ' ';
-    // PowerShell doubles literal apostrophes; Bash needs them outside quotes.
-    if (kind === 'single') return closed ? `'${text.slice(1, -1).replace(/['‘’‚‛]{2}/g, "'\\''")}'` : text;
+    // Keep the escaped delimiter verbatim; only ASCII apostrophes need Bash escaping.
+    if (kind === 'single') return closed ? `'${text.slice(1, -1).replace(/['‘’‚‛]{2}/g, pair => pair[1] === "'" ? "'\\''" : pair[1])}'` : text;
     if (kind === 'double') {
       // Decode doubled delimiters alongside escapes, never across a $() body.
       const literal = part => part.replace(/`\r?\n|`(u\{[\da-fA-F]{1,6}\}|.)|["“”„]{2}|\$(?=`)|\\/gs, (token, escaped) => {
         if (escaped) return quoteDoubleLiteral(decodePowerShellEscape(escaped));
         if (token.startsWith('`')) return '';
-        return quoteDoubleLiteral(token.length === 2 ? '"' : token);
+        return quoteDoubleLiteral(token.at(-1));
       });
       const body = text.slice(1, closed ? -1 : undefined);
       return `"${mapPowerShellString(body, literal, expression, normalizeVariable)}${closed ? '"' : ''}`;

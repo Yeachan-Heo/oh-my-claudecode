@@ -862,7 +862,7 @@ function variableEnd(s, start) {
   return s.length;
 }
 
-export function tokenizePowerShell(src, splitGroups = false) {
+export function tokenizePowerShell(src, splitGroups = false, arrayBody = false) {
   const source = String(src ?? '');
   const s = powerShellSyntax(source);
   const n = s.length;
@@ -906,7 +906,7 @@ export function tokenizePowerShell(src, splitGroups = false) {
       push('double', i, e < 0 ? n : e, e >= 0);
       continue;
     }
-    const comment = commentAt(i);
+    const comment = commentAt(i, arrayBody);
     if (comment) {
       flushCode(i);
       push('comment', i, comment.end, comment.closed);
@@ -935,7 +935,7 @@ function powerShellBoundaries(s) {
     }
     return { end: n, closed: false };
   };
-  const commentAt = (i) => {
+  const commentAt = (i, arrayBody) => {
     if (s.startsWith('<#', i)) {
       let depth = 1;
       let k = i + 2;
@@ -951,7 +951,8 @@ function powerShellBoundaries(s) {
       }
       return { end: n, closed: false };
     }
-    if (s[i] === '#' && (i === 0 || /[\s;|&({]/.test(s[i - 1]))) {
+    // Commas separate array values but can be literal in native command arguments.
+    if (s[i] === '#' && (i === 0 || /[\s;|&({]/.test(s[i - 1]) || (arrayBody && s[i - 1] === ','))) {
       // An odd run of backticks quotes the separator, keeping # inside the argument.
       const separator = s[i - 1] === '\n' && s[i - 2] === '\r' ? i - 2 : i - 1;
       let start = separator;
@@ -988,7 +989,7 @@ function powerShellBoundaries(s) {
       if (here) { k = here.end; continue; }
       if (c === "'") { const e = s.indexOf("'", k + 1); k = e < 0 ? n : e + 1; continue; }
       if (c === '"') { const e = doubleEnd(k, level); k = e < 0 ? n : e; continue; }
-      const comment = commentAt(k);
+      const comment = commentAt(k, s[j - 2] === '@');
       if (comment) { k = comment.end; continue; }
       if (c === '(') depth++;
       else if (c === ')') { if (depth === 0) return k + 1; depth--; }
