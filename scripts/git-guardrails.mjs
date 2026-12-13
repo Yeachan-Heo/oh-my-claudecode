@@ -130,6 +130,7 @@ function guardMessage(label, activeMode) {
 // across commands. Keep escaped punctuation literal, not shell syntax.
 const PS_ESCAPES = { '0': '\0', a: '\x07', b: '\b', e: '\x1b', f: '\f', n: '\n', r: '\r', t: '\t', v: '\v' };
 const quoteDoubleLiteral = value => /["$`\\]/.test(value) ? '\\' + value : value;
+const normalizeVariable = token => /^\$\{[\w:]+\}$/.test(token) ? token : '${PSVariable}';
 function decodePowerShellEscape(escaped) {
   if (escaped.length === 1) return PS_ESCAPES[escaped] ?? escaped;
   const point = Number.parseInt(escaped.slice(2, -1), 16);
@@ -147,21 +148,19 @@ function normalizePowerShell(command, depth = 0) {
       // argument, but its commands must remain visible to the shell walker.
       const array = text.startsWith('@(');
       const body = text.slice(array ? 2 : 1, -1).trim();
-      // Comments split separators into comma and whitespace-only tokens.
-      const parts = tokenizePowerShell(body).filter(part =>
-        part.kind !== 'comment' && (part.kind !== 'code' || part.text.trim()));
-      // Expand quoted array elements as separate native arguments, never
-      // splitting commas inside strings or executable subexpressions.
-      if (array && parts.length % 2 && parts.every((part, index) => index % 2
-        ? part.kind === 'code' && part.text.trim() === ','
-        : ['single', 'double'].includes(part.kind))) {
-        const values = parts.filter((_, index) => index % 2 === 0).map(part => expression(part.text));
+      const parts = tokenizePowerShell(body).filter(part => part.kind !== 'comment');
+      // An array collects output from each statement as well as comma lists.
+      // Only split between quoted values, never inside a string or expression.
+      const quoted = parts.filter(part => ['single', 'double'].includes(part.kind));
+      if (array && quoted.length && parts.every(part =>
+        ['single', 'double'].includes(part.kind) || (part.kind === 'code' && /^[\s,;]*$/.test(part.text)))) {
+        const values = quoted.map(part => expression(part.text));
         // At a pipeline start (including an assignment RHS), the array is
         // data. Keep substitutions visible without inventing a command.
         return argumentPosition ? values.join(' ') : values.join(',');
       }
       const value = expression(body);
-      return parts.length === 1 && ['single', 'double'].includes(parts[0].kind) ? value : `$(${value})`;
+      return quoted.length === 1 && parts.every(part => part === quoted[0] || !part.text.trim()) ? value : `$(${value})`;
     }
     if (kind === 'comment') return ' ';
     // PowerShell doubles literal apostrophes; Bash needs them outside quotes.
@@ -174,7 +173,7 @@ function normalizePowerShell(command, depth = 0) {
         return quoteDoubleLiteral(token.length === 2 ? '"' : token);
       });
       const body = text.slice(1, closed ? -1 : undefined);
-      return `"${mapPowerShellString(body, literal, expression)}${closed ? '"' : ''}`;
+      return `"${mapPowerShellString(body, literal, expression, normalizeVariable)}${closed ? '"' : ''}`;
     }
     if (kind === 'here-single' || kind === 'here-double') {
       // A here-string's interior quotes are data. Only double here-strings
@@ -187,12 +186,12 @@ function normalizePowerShell(command, depth = 0) {
       // only mapPowerShellString should introduce executable substitutions.
       const literal = part => part.replace(/`(u\{[\da-fA-F]{1,6}\}|.)|\$(?=`)|[\\`"]/gs, (token, escaped) =>
         quoteDoubleLiteral(escaped ? decodePowerShellEscape(escaped) : token));
-      return `"${mapPowerShellString(body, literal, expression)}"`;
+      return `"${mapPowerShellString(body, literal, expression, normalizeVariable)}"`;
     }
     const translate = part => part.replace(/`\r?\n|`(u\{[\da-fA-F]{1,6}\}|.)|\\|\$(?=`)|\$\{(?:`.|[^}`])*\}|@\{|[{};=\n]/gs, (token, escaped) => {
       // Script blocks delimit commands even without spaces. Leave braced
       // variables, quoted text and backtick-escaped braces intact.
-      if (token.startsWith('${')) return /^\$\{[\w:]+\}$/.test(token) ? token : '${PSVariable}';
+      if (token.startsWith('${')) return normalizeVariable(token);
       if (token === '$') return quoteDoubleLiteral(token);
       if (token === '@{' || token === '{' || token === '}') {
         if (token === '}') blocks.pop();
@@ -216,7 +215,7 @@ function normalizePowerShell(command, depth = 0) {
     });
     // PowerShell runs return values and assignment RHSs as pipelines. Strip prefixes only
     // at statement starts, not in command arguments or string literals.
-    return translate(text).replace(/(^|[;(\n])[ \t]*return[ \t]+/gi, '$1 ').replace(
+    return translate(text.replaceAll('\r\n', '\n')).replace(/(^|[;(\n])[ \t]*return[ \t]+/gi, '$1 ').replace(
       /(^|[;(\n])(?:[ \t]*\$(?:[\w:]+|\{[^{}\\`]+\})[ \t]*(?:[+*/%-]|\?\?)?=)+/g,
       '$1 ',
     ).replace(/(^|[;|&(\n])[ \t]*\.[ \t]+/g, '$1 ');

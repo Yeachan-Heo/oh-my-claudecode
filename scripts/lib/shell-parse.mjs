@@ -999,14 +999,20 @@ function powerShellBoundaries(s) {
   return { doubleEnd, subexprEnd, commentAt, hereAt };
 }
 
-// Expandable string content alternates between literal text and executable $() bodies.
-export function mapPowerShellString(text, literal, expression) {
+// Keep braced variable names separate from literal text and executable $() bodies.
+export function mapPowerShellString(text, literal, expression, variable) {
   const { subexprEnd } = powerShellBoundaries(powerShellSyntax(text));
   let result = '';
   let start = 0;
   for (let i = 0; i < text.length; i++) {
     if (text[i] === '`') { i++; continue; }
-    if (text.startsWith('${', i)) { i = variableEnd(text, i) - 1; continue; }
+    if (text.startsWith('${', i)) {
+      const end = variableEnd(text, i);
+      result += literal(text.slice(start, i)) + variable(text.slice(i, end));
+      start = end;
+      i = end - 1;
+      continue;
+    }
     if (!text.startsWith('$(', i)) continue;
     const end = subexprEnd(i + 2, 1);
     if (text[end - 1] !== ')') break;
