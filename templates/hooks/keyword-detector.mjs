@@ -386,7 +386,7 @@ function omcRuHasHelpIntent(text) {
 const OMC_RU_IMPERATIVE_PATTERN = /(?<![\p{L}\p{N}_])(?:сделай|делай|доделай|доведи|доводи|добей|дожми|запусти|запускай|включи|включай|начни|начинай|давай|проведи|разбери|составь|поставь|заведи|оформи|работай|продолжай|реализуй|собери|напиши|почини|исправь|построй|используй|юзай|стартуй|активируй|подключи|вруби|возьми|веди|отмени|останови|выключи|отключи|сбрось|прекрати|заверши|стоп|запили|чини|жми|гони|го|поехали|создай|разработай|настрой|перенеси|сверстай|переведи|перепиши|зафиксируй|сравни)(?:те)?(?![\p{L}\p{N}_])/u;
 const OMC_RU_POLITE_PATTERN = /(?<![\p{L}\p{N}_])(?:можешь|можете|сможешь|сможете|мог(?:ла|ли)?\s+бы)(?![\p{L}\p{N}_])/u;
 const OMC_RU_REPORT_PATTERN = /(?:\sи\s+|,\s*)(?:объясни|расскажи)(?:те)?(?=[\s,])/u;
-const OMC_RU_SENTENCE_BREAK = /[.!?\n…]/u;
+const OMC_RU_SENTENCE_BREAK = /[.!?;\n…]/u;
 
 // A clause or sentence around [start, end): it stops at a break character, or
 // OMC_RU_SPAN_LIMIT characters out at a word boundary, so every check on a match
@@ -575,16 +575,23 @@ function getLineBounds(text, position) {
   return { start, end };
 }
 
-function isWithinQuotedSpan(text, position) {
-  for (const match of text.matchAll(QUOTED_SPAN_PATTERN)) {
-    if (match.index === undefined) continue;
-    const start = match.index;
-    const end = start + match[0].length;
-    if (position >= start && position < end) {
-      return true;
-    }
+// Matches advance left to right. Mask once per line, retaining original
+// offsets for quote lookups and the Russian clause scanner.
+let cachedKeywordLine;
+function getKeywordLine(text, position) {
+  if (cachedKeywordLine?.text === text && position >= cachedKeywordLine.start && position < cachedKeywordLine.end) {
+    return cachedKeywordLine;
   }
-  return false;
+  const { start, end } = getLineBounds(text, position);
+  const line = text.slice(start, end);
+  const quotes = new Map();
+  const masked = line.replace(QUOTED_SPAN_PATTERN, (match, offset) => {
+    const span = { start: start + offset, end: start + offset + match.length };
+    for (let i = span.start; i < span.end; i++) quotes.set(i, span);
+    return ' '.repeat(match.length);
+  }).replace(/«[^»\n]{1,400}»/gu, match => ' '.repeat(match.length));
+  cachedKeywordLine = { text, start, end, line, masked, quotes };
+  return cachedKeywordLine;
 }
 
 // Bounds of the specific quoted span containing `position`, or null if none.
@@ -594,15 +601,7 @@ function isWithinQuotedSpan(text, position) {
 // message and wrongly neutralize the exemption for a keyword that is purely
 // quoted as an example.
 function findQuotedSpanBounds(text, position) {
-  for (const match of text.matchAll(QUOTED_SPAN_PATTERN)) {
-    if (match.index === undefined) continue;
-    const start = match.index;
-    const end = start + match[0].length;
-    if (position >= start && position < end) {
-      return { start, end };
-    }
-  }
-  return null;
+  return getKeywordLine(text, position).quotes.get(position) ?? null;
 }
 
 function stripQuotedSpans(text) {
@@ -653,7 +652,8 @@ function hasActivationIntentNearKeyword(context, keyword) {
   // «включи autopilot»); a negated verb («не запускай ralph») does not count.
   return new RegExp(`(?<![\\p{L}\\p{N}_])(?<!(?<![\\p{L}\\p{N}_])не\\s+(?:(?:надо|нужно|стоит|следует|хочу|хотим|буду|будем|можно)\\s+)?)` +
       `(?:(?:запусти|запускай|включи|включай|вруби|активируй|используй|юзай|стартуй|начни|начинай|подключи|давай)(?:те)?|(?:^|(?:можешь|можете|сможешь|сможете|мог(?:ла|ли)?\\s+бы|прошу|нужно|надо|хочу)\\s+)(?:запустить|запускать|включить|включать|врубить|активировать|подключить)|поехали|го)` +
-      `[ \\t]+(?:пожалуйста[ \\t]+)?(?:режим[ \\t]+)?${escaped}(?![\\p{L}\\p{N}_/\\\\-]|\\.[\\p{L}\\p{N}_])`, 'iu')
+      `[ \\t]+(?:пожалуйста[ \\t]+)?(?:режим[ \\t]+)?${escaped}(?![\\p{L}\\p{N}_/\\\\-]|\\.[\\p{L}\\p{N}_])` +
+      `(?![ \\t]+(?:нельзя|запрещено|не[ \\t]+(?:нужно|надо|стоит|следует|хочу|буду|будем))(?![\\p{L}\\p{N}_]))`, 'iu')
     // A quoted executable still occupies the target slot: запусти "echo" ralph.
     .test(context.replace(QUOTED_SPAN_PATTERN, '""').replace(/«[^»\n]+»/gu, '""'));
 }
@@ -685,7 +685,7 @@ function hasLeadingCommandVerb(text, position, keywordLength) {
 }
 
 function hasConversationalInvocationNearKeyword(text, position, _keywordLength, _keywordText) {
-  if (isWithinQuotedSpan(text, position)) {
+  if (findQuotedSpanBounds(text, position)) {
     return false;
   }
 
@@ -851,19 +851,17 @@ function isInformationalKeywordContext(text, position, keywordLength, keywordTex
   const context = text.slice(start, end);
   // Russian informational intent counts for the mode names only; ultrathink and
   // other modifiers also appear in ordinary Russian questions.
-  const lineBounds = getLineBounds(text, position);
-  const line = text.slice(lineBounds.start, lineBounds.end);
+  const lineBounds = getKeywordLine(text, position);
+  const { line, masked } = lineBounds;
   const lineOffset = position - lineBounds.start;
   const checkRussianIntent = omcRuIsModeKeyword(keywordText) &&
     !(hasDirectInvocationPrefix(line, lineOffset) && line.slice(0, lineOffset).trim());
   // Quotes and Russian clauses stop at newlines. Keep offsets local so each
   // mention in a pasted transcript doesn't rescan the entire prompt.
-  const masked = checkRussianIntent && line.replace(QUOTED_SPAN_PATTERN, match => ' '.repeat(match.length))
-    .replace(/«[^»\n]{1,400}»/gu, match => ' '.repeat(match.length));
-  const clause = checkRussianIntent && omcRuSpan(masked, lineOffset, lineOffset + keywordLength, /[.!?;\n…]/u);
+  const clause = checkRussianIntent && omcRuSpan(masked, lineOffset, lineOffset + keywordLength, OMC_RU_SENTENCE_BREAK);
   const russianHelp = clause && omcRuHasHelpIntent(masked.slice(clause.from, clause.to));
   const hasInformationalIntent = russianHelp || INFORMATIONAL_INTENT_PATTERNS.some((pattern) => pattern.test(context));
-  const keywordInsideQuotes = isWithinQuotedSpan(line, lineOffset);
+  const keywordInsideQuotes = lineBounds.quotes.has(position);
   const hasExecutionDirective = /\b(?:fix|debug|investigate|resolve|handle|patch|address|implement|build)\b/i.test(context);
   const hasCommandSeparatorInvocation =
     hasDirectInvocationPrefix(text, position) && /^\s*[:：]/.test(text.slice(position + keywordLength));

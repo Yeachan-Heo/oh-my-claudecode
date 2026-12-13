@@ -121,6 +121,10 @@ describe.each([SCRIPT_PATH, join(root, 'templates', 'hooks', 'keyword-detector.m
   });
 
   it.each([
+    'Почини тесты; почему нужно запустить ralph?',
+    'запускать ralph не нужно, исправь тесты обычным способом',
+    'включить ralph не надо',
+    'запустить ralph нельзя',
     'почему нужно запустить ralph?',
     'Почему нужно запустить ralph перед командой "собери проект"?',
     'Почему нужно запустить ralph перед командой «можешь собрать проект»?',
@@ -180,11 +184,17 @@ describe.each([SCRIPT_PATH, join(root, 'templates', 'hooks', 'keyword-detector.m
 
   it('keeps a separate command after a semicolon', () => {
     expect(detectedModes('расскажи про ralph; затем запусти autopilot', script)).toEqual(['AUTOPILOT']);
+    expect(detectedModes('stopomc; что такое ralph?', script)).toEqual(['CANCEL']);
   });
 
   it('honors an explicit invocation on a later line', () => {
     expect(detectedModes('Что такое autopilot?\n$ralph: почини тесты', script)).toEqual(['RALPH']);
   });
+
+  it('reaches an explicit command after thousands of same-line questions', () => {
+    const prompt = 'ralph: что такое ralph?; '.repeat(8000) + '$ralph: почини тесты';
+    expect(detectedModes(prompt, script)).toEqual(['RALPH']);
+  }, 8000);
 
   it('reaches an explicit command after thousands of informational mentions', () => {
     const prompt = 'ralph: что такое ralph?\n'.repeat(8000) + '$ralph: почини тесты';
