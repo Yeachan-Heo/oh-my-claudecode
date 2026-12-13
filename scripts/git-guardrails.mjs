@@ -161,7 +161,17 @@ function normalizePowerShell(command, depth = 0) {
     }
     if (kind === 'comment') return ' ';
     // PowerShell doubles literal apostrophes; Bash needs them outside quotes.
-    if (kind === 'single') return closed ? `'${text.slice(1, -1).replaceAll("''", "'\\''")}'` : text;
+    if (kind === 'single') return closed ? `'${text.slice(1, -1).replace(/['‘’‚‛]{2}/g, "'\\''")}'` : text;
+    if (kind === 'double') {
+      // Decode doubled delimiters alongside escapes, never across a $() body.
+      const literal = part => part.replace(/`\r?\n|`(u\{[\da-fA-F]{1,6}\}|.)|["“”„]{2}|\$(?=`)|\\/gs, (token, escaped) => {
+        if (escaped) return quoteDoubleLiteral(decodePowerShellEscape(escaped));
+        if (token.startsWith('`')) return '';
+        return quoteDoubleLiteral(token.length === 2 ? '"' : token);
+      });
+      const body = text.slice(1, closed ? -1 : undefined);
+      return `"${mapPowerShellString(body, literal, expression)}${closed ? '"' : ''}`;
+    }
     if (kind === 'here-single' || kind === 'here-double') {
       // A here-string's interior quotes are data. Only double here-strings
       // expand subexpressions, so retain their $() for the shell walker.
@@ -181,14 +191,13 @@ function normalizePowerShell(command, depth = 0) {
       if (token.startsWith('${')) return token;
       if (token === '$') return quoteDoubleLiteral(token);
       if (token === '@{' || token === '{' || token === '}') {
-        if (kind !== 'code') return token;
         if (token === '}') blocks.pop();
         else blocks.push(token === '@{' ? { key: true } : null);
         return ' ; ';
       }
       if (token === ';' || token === '\n' || token === '=') {
         // Only the first equals in a hashtable entry starts a value pipeline.
-        const table = kind === 'code' && blocks.at(-1);
+        const table = blocks.at(-1);
         if (table && token === '=' && table.key) {
           table.key = false;
           return ' ; ';
@@ -199,10 +208,8 @@ function normalizePowerShell(command, depth = 0) {
       if (token === '\\') return '\\\\';
       if (!escaped) return '';
       const value = decodePowerShellEscape(escaped);
-      if (kind === 'double') return quoteDoubleLiteral(value);
       return /[\w.-]/.test(value) ? value : `'${value.replaceAll("'", "'\\''")}'`;
     });
-    if (kind === 'double') return mapPowerShellString(text, translate, expression);
     // PowerShell runs return values and assignment RHSs as pipelines. Strip prefixes only
     // at statement starts, not in command arguments or string literals.
     return translate(text).replace(/(^|[;(\n])[ \t]*return[ \t]+/gi, '$1 ').replace(
@@ -219,8 +226,7 @@ function commandFromPayload(payload) {
   const command = toolInput.command;
   if (typeof command !== 'string') return '';
   if (payload.tool_name !== 'PowerShell') return command;
-  // PowerShell accepts typographic delimiters, including mixed straight/curly pairs.
-  return normalizePowerShell(command.replace(/[‘’‚‛]/g, "'").replace(/[“”„]/g, '"'));
+  return normalizePowerShell(command);
 }
 
 async function activeUnattendedMode(directory, sessionId) {

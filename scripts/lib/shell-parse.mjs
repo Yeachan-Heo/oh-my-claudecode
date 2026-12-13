@@ -849,14 +849,19 @@ export function walkParts(parts, fn, ancestors = []) {
 //   closed }]. In "..." and @"..."@ a $(...) subexpression may hold its own quotes; it stays inside the double segment.
 // ---------------------------------------------------------------------------------------------------------------------------
 
+// Fold typographic delimiters only for boundary scans. Offsets still index
+// the original text, including literal smart quotes in here-strings.
+const powerShellSyntax = text => text.replace(/[‘’‚‛]/g, "'").replace(/[“”„]/g, '"');
+
 export function tokenizePowerShell(src, splitGroups = false) {
-  const s = String(src ?? '');
+  const source = String(src ?? '');
+  const s = powerShellSyntax(source);
   const n = s.length;
   const segs = [];
   let i = 0;
   let codeStart = 0;
-  const flushCode = (end) => { if (end > codeStart) segs.push({ kind: 'code', text: s.slice(codeStart, end), start: codeStart, end, closed: true }); };
-  const push = (kind, start, end, closed) => { segs.push({ kind, text: s.slice(start, end), start, end, closed }); i = end; codeStart = end; };
+  const flushCode = (end) => { if (end > codeStart) segs.push({ kind: 'code', text: source.slice(codeStart, end), start: codeStart, end, closed: true }); };
+  const push = (kind, start, end, closed) => { segs.push({ kind, text: source.slice(start, end), start, end, closed }); i = end; codeStart = end; };
   const { doubleEnd, commentAt, hereAt, subexprEnd } = powerShellBoundaries(s);
   while (i < n) {
     const c = s[i];
@@ -983,7 +988,7 @@ function powerShellBoundaries(s) {
 
 // Expandable string content alternates between literal text and executable $() bodies.
 export function mapPowerShellString(text, literal, expression) {
-  const { subexprEnd } = powerShellBoundaries(text);
+  const { subexprEnd } = powerShellBoundaries(powerShellSyntax(text));
   let result = '';
   let start = 0;
   for (let i = 0; i < text.length; i++) {
