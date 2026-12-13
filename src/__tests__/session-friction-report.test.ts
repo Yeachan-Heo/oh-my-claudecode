@@ -156,6 +156,36 @@ describe('session friction report', () => {
     }
   });
 
+  it('keeps named project results when a legacy transcript disappears before opening', async () => {
+    const file = join(claudeDir, 'transcripts', 'legacy.jsonl');
+    writeJsonl(file, [{ sessionId: 'legacy', cwd: tempRoot, type: 'user' }]);
+    const spy = vi.mocked(createReadStream).mockImplementation((path, options) => {
+      if (path === file) rmSync(file);
+      return fs.createReadStream(path, options);
+    });
+    try {
+      const report = await generateSessionFrictionReport({ workingDirectory: repoRoot, project: repoRoot });
+      expect(spy).toHaveBeenCalledWith(file, expect.anything());
+      expect(report.sessions.map(session => session.sessionId)).toEqual(['session-current']);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('rejects a named project report when its replay disappears before opening', async () => {
+    const file = join(getOmcRoot(repoRoot), 'state', 'agent-replay-session-current.jsonl');
+    const spy = vi.mocked(createReadStream).mockImplementation((path, options) => {
+      if (path === file) rmSync(file);
+      return fs.createReadStream(path, options);
+    });
+    try {
+      await expect(generateSessionFrictionReport({ workingDirectory: repoRoot, project: repoRoot }))
+        .rejects.toMatchObject({ code: 'ENOENT', path: file, syscall: 'open' });
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
   it('rejects a read failure after a matching legacy record', async () => {
     const file = join(claudeDir, 'transcripts', 'legacy.jsonl');
     writeJsonl(file, [{ sessionId: 'legacy', cwd: join(tempRoot, 'other-project'), type: 'user' }]);
