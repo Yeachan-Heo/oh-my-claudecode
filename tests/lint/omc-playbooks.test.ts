@@ -439,6 +439,23 @@ describe('check-omc-playbooks', () => {
     rmSync(root, { recursive: true, force: true });
   });
 
+  it.each(['- ""', '-'])('reports no skills for a block list containing only %s', (item) => {
+    const { root, skillsRoot } = buildProject();
+    writePlaybook(root, 'empty.md', `---\nextends:\n  ${item}\nwhen: No bases.\n---\n\nBody.\n`);
+    const r = runChecker(root, skillsRoot);
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain('"extends:" lists no skills');
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  it('ignores empty block items around a valid base', () => {
+    const { root, skillsRoot } = buildProject();
+    writePlaybook(root, 'mixed.md', '---\nextends:\n  -\n  - tdd\n  - ""\nwhen: Mixed bases.\n---\n\nBody.\n');
+    const r = runChecker(root, skillsRoot);
+    expect(r.status, r.stderr).toBe(0);
+    rmSync(root, { recursive: true, force: true });
+  });
+
   it('rejects an empty block-list extends', () => {
     const { root, skillsRoot } = buildProject();
     writePlaybook(
