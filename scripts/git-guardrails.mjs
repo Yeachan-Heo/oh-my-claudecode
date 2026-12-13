@@ -146,7 +146,9 @@ function normalizePowerShell(command, depth = 0) {
       // argument, but its commands must remain visible to the shell walker.
       const array = text.startsWith('@(');
       const body = text.slice(array ? 2 : 1, -1).trim();
-      const parts = tokenizePowerShell(body);
+      // Comments split separators into comma and whitespace-only tokens.
+      const parts = tokenizePowerShell(body).filter(part =>
+        part.kind !== 'comment' && (part.kind !== 'code' || part.text.trim()));
       // Expand quoted array elements as separate native arguments, never
       // splitting commas inside strings or executable subexpressions.
       if (array && parts.length % 2 && parts.every((part, index) => index % 2
@@ -158,7 +160,8 @@ function normalizePowerShell(command, depth = 0) {
       return parts.length === 1 && ['single', 'double'].includes(parts[0].kind) ? value : `$(${value})`;
     }
     if (kind === 'comment') return ' ';
-    if (kind === 'single') return text;
+    // PowerShell doubles literal apostrophes; Bash needs them outside quotes.
+    if (kind === 'single') return closed ? `'${text.slice(1, -1).replaceAll("''", "'\\''")}'` : text;
     if (kind === 'here-single' || kind === 'here-double') {
       // A here-string's interior quotes are data. Only double here-strings
       // expand subexpressions, so retain their $() for the shell walker.
