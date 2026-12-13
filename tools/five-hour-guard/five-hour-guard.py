@@ -620,7 +620,7 @@ def names_guard_file(text, written):
     such a colon is the start of an NTFS stream (`audit.py:stream`, `audit.py::$DATA`, `dir:stream`), and a write to the stream of a file is a write to
     that file (the default stream is `::$DATA`), not a PATH separator. The text is read as a path: with a drive it names a file or a directory by its
     start; without one (relative, rooted, or the part after a parameter that only the session gives) it names one by its end, as the parameter rule of
-    session_dependent compares the rest of a word. An empty name, a `..` or a part that is only a parameter may be any file: refused."""
+    session_dependent compares the rest of a word. A `..` or a part that is only a parameter may be any file: refused; text with no name before the colon names none."""
     parts = STREAM_PARAMETER.split(text)
     literal = parts[-1]
     anchored = len(parts) == 1
@@ -638,7 +638,7 @@ def names_guard_file(text, written):
         return any(out == base or out.startswith(base.rstrip(os.sep) + os.sep) for out in written)
     wanted = name_key(os.sep.join(names))
     if not wanted:
-        return True
+        return not anchored   # nothing in front of the colon (`:`, the null command, `::`): no file; a parameter alone in front of it may be any
     needle = (os.sep if anchored or literal[:1] in ('/', '\\') else '') + wanted
     return any(out.endswith(needle) or needle + os.sep in out for out in written)
 
