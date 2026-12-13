@@ -166,6 +166,18 @@ exec git "$@"
   if [ "$OMC_DRAIN_NESTED" = 1 ] && [ -z "$OMC_DRAIN_WRITER" ]; then
     OMC_DRAIN_WRITER=\${GIT_TRACE2_PARENT_NAME##*/}
   fi
+  # Hand loose update batches to the drain owner in one atomic publication.
+  # Git retains all locks until we receive the acknowledgement. Keep packed
+  # transactions and deletions on the store-aware path below.
+  if [ "$OMC_DRAIN_WRITER" = update-ref ] &&
+     awk 'NF != 3 || $2 !~ /[^0]/ || $3 !~ /^refs\\// { bad=1 } END { exit bad || NR < 2 }' "$input"; then
+    ln "$input" "$input.pending" || exit 1
+    while [ -e "$input.pending" ]; do
+      ${process.platform === 'win32' ? ':' : `kill -0 ${process.pid} || exit 1`}
+      sleep 0.01
+    done
+    [ -e "$input.pinned" ] || exit 1
+  else
   while read -r old new name; do
     # Packing creates the store before any separate loose-ref prune
     # transactions. Even an existing loose lock belongs to another writer.
@@ -207,6 +219,7 @@ exec git "$@"
         fi ;;
     esac
   done < "$input"
+  fi
   exec < "$input"
 fi
 `;
@@ -239,6 +252,46 @@ function sameFile(a: string, b: string): boolean {
   const left = lstatSync(a, { bigint: true, throwIfNoEntry: false });
   const right = lstatSync(b, { bigint: true, throwIfNoEntry: false });
   return !!left?.isFile() && !!right?.isFile() && left.ino !== 0n && left.ino === right.ino && left.dev === right.dev;
+}
+
+// Run capture on the timer's own event loop: cancellation cannot interrupt
+// a partially pinned batch. Also drain pending requests before signalling Git.
+function captureBatches(scratch: string, leader: string, deadline: number): void {
+  const dir = dirname(scratch);
+  let files: string[];
+  try {
+    files = readdirSync(scratch);
+  } catch {
+    return; // A missing reservation must not prevent deadline enforcement.
+  }
+  for (const file of files) {
+    if (!/^transaction-\d+\.pending$/.test(file)) continue;
+    const pending = join(scratch, file);
+    try {
+      const common = commonDir(dir);
+      const pin = (source: string, target: string) => {
+        if (sameFile(source, target)) return;
+        mkdirSync(dirname(target), { recursive: true });
+        if (existsSync(target)) unlinkSync(target);
+        linkSync(source, target);
+      };
+      for (const line of readFileSync(pending, 'utf8').trimEnd().split('\n')) {
+        const name = line.split(' ')[2];
+        const root = /^refs\/(bisect|worktree|rewritten)\//.test(name) ? dir : common;
+        const lock = checkoutFile(root, name + '.lock');
+        if (!lock || !name.startsWith('refs/')) throw new Error('Invalid batch ref');
+        pin(lock, join(scratch, name === leader ? 'leader-pin' : name + '.lock'));
+        if (name === leader && existsSync(join(dir, 'HEAD.lock'))) {
+          pin(join(dir, 'HEAD.lock'), join(scratch, 'HEAD-pin'));
+        }
+      }
+      if (Date.now() < deadline) renameSync(pending, pending.replace(/pending$/, 'pinned'));
+    } catch {
+      // Reject the transaction so Git rolls back rather than running an
+      // unprotected hook. Never remove a lock by name alone.
+      try { unlinkSync(pending); } catch { /* The timer still terminates Git. */ }
+    }
+  }
 }
 
 function releaseRefPins(scratch: string, prefix = 'refs'): void {
@@ -380,6 +433,7 @@ export function createDrainGit(deadline: number, mergerPath: string, leaderRef: 
   const timeout = new Promise<'drain-timeout'>(resolve => {
     timer = setTimeout(() => {
       expired = true;
+      if (scratch) captureBatches(scratch, leaderRef, 0);
       if (windows) {
         void windows.stop().then(() => resolve('drain-timeout'));
         return;
@@ -472,14 +526,22 @@ export function createDrainGit(deadline: number, mergerPath: string, leaderRef: 
     });
   }
 
-  async function prepareCheckout(leaderSha: string, tree: string): Promise<void> {
+  async function prepareCheckout(leaderSha: string, tree: string | undefined, workerSha: string): Promise<void> {
     if (!scratch) return;
-    // Resolve candidates under the same deadline, before the final merge guards.
-    const names = await run(mergerPath, [
-      'diff', '--name-only', '--no-renames', '--diff-filter=A', '-z', leaderSha, tree, '--',
-    ]);
+    // A configured strategy (e.g. resolve) may keep worker paths which
+    // merge-tree relocated under a directory rename.
+    const candidates = new Set<string>();
+    for (const tip of tree ? [tree, workerSha] : [workerSha]) {
+      const names = await run(mergerPath, [
+        'diff', '--name-only', '--no-renames', '--diff-filter=A', '-z', leaderSha, tip, '--',
+      ]);
+      for (const name of names.split('\0')) {
+        if (Date.now() >= deadline) throw new DrainTimeout();
+        if (name) candidates.add(name);
+      }
+    }
     checkoutBase = leaderSha;
-    additions = names.split('\0').filter(Boolean);
+    additions = [...candidates];
   }
 
   function emptyDirectoryTree(path: string): boolean {
@@ -517,7 +579,18 @@ export function createDrainGit(deadline: number, mergerPath: string, leaderRef: 
     // or install new hooks in place, so the proxy belongs to one Git invocation.
     const hooks = resolve(cwd, await run(cwd, ['rev-parse', '--git-path', 'hooks/']));
     const proxy = installDrainHooks(hooks, scratch, leaderRef, leaderLock)?.split(sep).join('/');
-    const invoke = () => run(cwd, args, undefined, proxy);
+    const indexDir = scratch;
+    const invoke = async () => {
+      if (!proxy) return run(cwd, args);
+      const batches = setInterval(() => {
+        if (!expired) captureBatches(indexDir, leaderRef, deadline);
+      }, 10);
+      try {
+        return await run(cwd, args, undefined, proxy);
+      } finally {
+        clearInterval(batches);
+      }
+    };
     if (args[0] === 'merge' && args[1] === '--no-ff') {
       const replaceable = additions.filter(name => {
         if (Date.now() >= deadline) throw new DrainTimeout();

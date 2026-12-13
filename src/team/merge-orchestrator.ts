@@ -726,8 +726,7 @@ export async function startMergeOrchestrator(
         if (status === 'unknown') return 'worker-base-unknown';
 
         await fetchLeaderBranch(mergerPath, config.leaderBranch, drain);
-        // Older Git cannot preview a tree, so use the pinned worker tip.
-        if (drain) await drain.prepareCheckout(tips.leaderSha, tree ?? workerSha);
+        if (drain) await drain.prepareCheckout(tips.leaderSha, tree, workerSha);
         if (await rebaseDir()) return 'rebase-in-progress';
         if (isHookPaused(wtPath) || !await tipsMatch(entry, tips, drain) || !await onLeader()) {
           return 'worker-base-unknown';

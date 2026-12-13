@@ -1,10 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 import type { GitFixture } from './helpers/git-fixture.js';
 import { createMergeFixture } from './helpers/merge-fixture.js';
 import type { OrchestratorConfig } from '../merge-orchestrator.js';
+import { createDrainGit, DrainTimeout } from '../drain-git.js';
 
 describe('Team drain Git hook configuration', () => {
   const { setup, cleanup, start, drain, ancestryStatus, git, installGitHook } = createMergeFixture();
@@ -15,6 +16,66 @@ describe('Team drain Git hook configuration', () => {
     ({ fixture, config } = await setup());
   });
   afterEach(cleanup);
+
+  it.skipIf(process.platform !== 'linux')('pins a whole prepared update-ref batch before cancellation', async () => {
+    config.drainTimeoutMs = 3000;
+    const handle = await start();
+    await handle.registerWorker('worker-1');
+    const sha = await fixture.commitFile('worker-1', 'incoming.txt', 'incoming\n');
+    const hook = installGitHook('pre-merge-commit', 'git update-ref --stdin < "$0.batch" || exit 1');
+    writeFileSync(hook + '.batch', Array.from({ length: 2000 }, (_, i) =>
+      `create refs/heads/batch/${i} ${sha}\n`).join(''));
+    const transaction = installGitHook('reference-transaction', [
+      '[ "$1" = prepared ] && grep -q " refs/heads/batch/1999$" || exit 0',
+      '[ "$(cat /proc/$PPID/comm)" = git ] && [ /proc/$PPID/cwd -ef . ] || exit 1',
+      'trap \'[ /proc/$PPID/cwd -ef . ] && kill -CONT "$PPID"\' EXIT',
+      'touch "$0.ready"',
+      'kill -STOP "$PPID"',
+      'sleep 6',
+    ].join('\n'));
+    expect((await drain(handle)).unmerged).toContainEqual({ workerName: 'worker-1', reason: 'drain-timeout' });
+    const locks = join(config.repoRoot, '.git/refs/heads/batch');
+    expect(existsSync(locks) ? readdirSync(locks).length : 0).toBe(0);
+    expect(existsSync(transaction + '.ready')).toBe(true);
+  }, 10000);
+
+  it.skipIf(process.platform === 'win32')('recovers resolve strategy additions outside the preview tree', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const worker = fixture.workers[0];
+    mkdirSync(join(repoRoot, 'old'));
+    writeFileSync(join(repoRoot, 'old/base'), 'base\n');
+    git(repoRoot, 'add', 'old');
+    git(repoRoot, 'commit', '-qm', 'Add directory');
+    git(worker.worktreePath, 'merge', '--ff-only', leaderBranch);
+    git(repoRoot, 'mv', 'old', 'new');
+    git(repoRoot, 'commit', '-qm', 'Rename directory');
+    git(repoRoot, 'config', 'merge.directoryRenames', 'true');
+    git(repoRoot, 'config', `branch.${leaderBranch}.mergeOptions`, '-s resolve');
+    const merger = join(repoRoot, '..', 'resolve-merger');
+    git(repoRoot, 'worktree', 'add', '--force', merger, leaderBranch);
+    await fixture.commitFile(worker.name, 'old/a.txt', 'first\n');
+    const sha = await fixture.commitFile(worker.name, 'z.bin', 'last\n');
+    // Construct the directory-rename preview even on Git without merge-tree --write-tree.
+    git(merger, 'read-tree', sha);
+    git(merger, 'update-index', '--force-remove', 'old/a.txt', 'old/base');
+    for (const file of ['a.txt', 'base']) {
+      git(merger, 'update-index', '--add', '--cacheinfo', `100644,${git(merger, 'rev-parse', `${sha}:old/${file}`)},new/${file}`);
+    }
+    const preview = git(merger, 'write-tree');
+    git(merger, 'read-tree', 'HEAD');
+    writeFileSync(join(merger, '.gitattributes'), 'z.bin filter=slow\n');
+    git(merger, 'config', 'filter.slow.smudge', 'cat; cp old/a.txt observed && sleep 5');
+    const runner = createDrainGit(Date.now() + 1500, merger, `refs/heads/${leaderBranch}`);
+    try {
+      await runner.git(merger, 'read-tree', 'HEAD');
+      await runner.prepareCheckout(git(merger, 'rev-parse', 'HEAD'), preview, sha);
+      await expect(runner.git(merger, 'merge', '--no-ff', '--no-edit', sha)).rejects.toBeInstanceOf(DrainTimeout);
+    } finally {
+      await runner.dispose();
+    }
+    expect(readFileSync(join(merger, 'observed'), 'utf8')).toBe('first\n');
+    expect(existsSync(join(merger, 'old/a.txt'))).toBe(false);
+  });
 
   it('suppresses automatic maintenance in a fetch launched by a merge hook', async () => {
     const { repoRoot } = config;
