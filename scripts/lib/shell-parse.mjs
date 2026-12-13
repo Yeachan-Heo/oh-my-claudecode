@@ -902,8 +902,19 @@ function powerShellBoundaries(s) {
   };
   const commentAt = (i) => {
     if (s.startsWith('<#', i)) {
-      const e = s.indexOf('#>', i + 2);
-      return { end: e < 0 ? n : e + 2, closed: e >= 0 };
+      let depth = 1;
+      let k = i + 2;
+      while (k < n) {
+        if (s.startsWith('<#', k)) { depth++; k += 2; continue; }
+        if (s.startsWith('#>', k)) {
+          depth--;
+          k += 2;
+          if (depth === 0) return { end: k, closed: true };
+          continue;
+        }
+        k++;
+      }
+      return { end: n, closed: false };
     }
     if (s[i] === '#' && (i === 0 || /[\s;|&({]/.test(s[i - 1]))) {
       // An odd run of backticks quotes the separator, keeping # inside the argument.

@@ -1097,6 +1097,15 @@ describe('git-guardrails hook', () => {
   });
 
   it.each([
+    ['$result = git reset --hard HEAD', 2],
+    ['git status; $script:result=git reset --hard HEAD', 2],
+    ['if ($true) { ${result} += git reset --hard HEAD }', 2],
+    ['$result = git status', 0],
+    ["$result = 'git reset --hard HEAD'", 0],
+    ['Write-Host $result = git reset --hard HEAD', 0],
+    ['<# outer <# inner #> data #>; git reset --hard HEAD', 2],
+    ['<# outer <# inner #>; git reset --hard HEAD #>; git status', 0],
+    ['<# outer <# inner #>; git reset --hard HEAD', 0],
     ['if ($true) {git reset --hard HEAD}', 2],
     ['&{git reset --hard}', 2],
     ['Write-Host "{git reset --hard HEAD}"', 0],

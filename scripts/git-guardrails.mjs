@@ -159,7 +159,13 @@ function normalizePowerShell(command, depth = 0) {
       if (kind === 'double') return quoteDoubleLiteral(value);
       return /[\w.-]/.test(value) ? value : `'${value.replaceAll("'", "'\\''")}'`;
     });
-    return kind === 'double' && depth < 32 ? mapPowerShellString(text, translate, expression) : translate(text);
+    if (kind === 'double') return depth < 32 ? mapPowerShellString(text, translate, expression) : translate(text);
+    // PowerShell runs the RHS as a pipeline. Strip variable assignments only
+    // at statement starts, not in command arguments or string literals.
+    return translate(text).replace(
+      /(^|[;(\n])(?:[ \t]*\$(?:[\w:]+|\{[^{}\\`]+\})[ \t]*(?:[+*/%-]|\?\?)?=)+/g,
+      '$1 ',
+    );
   }).join('');
 }
 
