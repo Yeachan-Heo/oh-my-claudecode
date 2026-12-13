@@ -201,6 +201,8 @@ exec git "$@"
      [ "$(git rev-parse --git-common-dir)" -ef ${pathArg(common)} ]; } &&
    { [ "$1" = prepared ] || [ "$1" = aborted ]; }; then
   scratch=${pathArg(scratch)}
+  pseudo_prefix=
+  if [ "$GIT_DIR" -ef ${pathArg(common)} ]; then pseudo_prefix=common-; fi
   pin() {
     if [ -f "$1" ] && ! [ "$1" -ef "$scratch/$2" ]; then
       ln -f "$1" "$scratch/$2" || exit 1
@@ -268,8 +270,8 @@ exec git "$@"
         ;;
     esac
     case "$name" in
-      ${shellQuote(ref)}) pin "$path" leader-pin; pin "$GIT_DIR/HEAD.lock" HEAD-pin ;;
-      HEAD|ORIG_HEAD|AUTO_MERGE) pin "$GIT_DIR/$name.lock" "$name-pin" ;;
+      ${shellQuote(ref)}) pin "$path" leader-pin; pin "$GIT_DIR/HEAD.lock" "\${pseudo_prefix}HEAD-pin" ;;
+      HEAD|ORIG_HEAD|AUTO_MERGE) pin "$GIT_DIR/$name.lock" "$pseudo_prefix$name-pin" ;;
       refs/*)
         mkdir -p "$scratch/\${name%/*}" || exit 1
         # Git forbids .lock on every ref component, so pins cannot be directories.
@@ -479,9 +481,13 @@ function releaseReservation(scratch: string, leaderLock?: string): void {
         const path = join(commonDir(dirname(scratch)), name);
         if (sameFile(join(scratch, name), path)) unlinkSync(path);
       }
-      for (const name of ['leader', 'HEAD', 'ORIG_HEAD', 'AUTO_MERGE']) {
-        const path = name === 'leader' ? leaderLock : join(dirname(scratch), name + '.lock');
-        if (sameFile(join(scratch, name + '-pin'), path)) unlinkSync(path);
+      if (sameFile(join(scratch, 'leader-pin'), leaderLock)) unlinkSync(leaderLock);
+      for (const prefix of ['', 'common-']) {
+        const dir = prefix ? commonDir(dirname(scratch)) : dirname(scratch);
+        for (const name of ['HEAD', 'ORIG_HEAD', 'AUTO_MERGE']) {
+          const path = join(dir, name + '.lock');
+          if (sameFile(join(scratch, prefix + name + '-pin'), path)) unlinkSync(path);
+        }
       }
     }
     unlinkSync(lock);
@@ -721,11 +727,11 @@ export function createDrainGit(deadline: number, mergerPath: string, leaderRef: 
         throw err;
       }
     }
-    if (!scratch || !leaderLock || cwd !== mergerPath || !['reset', 'read-tree', 'checkout', 'merge'].includes(args[0])) {
+    if (!scratch || !leaderLock || cwd !== mergerPath || !['reset', 'read-tree', 'checkout', 'merge', 'merge-tree'].includes(args[0])) {
       return run(cwd, args);
     }
 
-    // Index hooks can also launch ref writers. A prior command can change the hook directory
+    // Index hooks and preview drivers can launch ref writers. A prior command can change the hook directory
     // or install new hooks in place, so the proxy belongs to one Git invocation.
     const hooks = resolve(cwd, await run(cwd, ['rev-parse', '--git-path', 'hooks/']));
     const proxy = installDrainHooks(hooks, scratch, leaderRef, leaderLock)?.split(sep).join('/');

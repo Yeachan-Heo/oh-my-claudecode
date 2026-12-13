@@ -58,6 +58,45 @@ describe('Team drain Git hook configuration', () => {
     git(config.repoRoot, 'update-ref', 'refs/heads/bookkeeping', 'HEAD');
   }, 10000);
 
+  it.skipIf(process.platform !== 'linux').each(['preview', 'common HEAD'])('releases nested writer locks during %s', async mode => {
+    const { repoRoot, leaderBranch } = config;
+    const merger = join(repoRoot, '..', 'writer-merger');
+    const sha = await fixture.commitFile('worker-1', 'both.txt', 'worker\n');
+    writeFileSync(join(repoRoot, 'both.txt'), 'leader\n');
+    git(repoRoot, 'add', 'both.txt');
+    git(repoRoot, 'commit', '-qm', 'Leader edit');
+    git(repoRoot, 'worktree', 'add', '--force', merger, leaderBranch);
+    const preview = mode === 'preview';
+    const ref = preview ? 'refs/heads/bookkeeping' : 'HEAD';
+    if (preview) {
+      writeFileSync(join(repoRoot, '.git/info/attributes'), 'both.txt merge=probe\n');
+      git(repoRoot, 'config', 'merge.probe.driver', `git update-ref ${ref} HEAD`);
+    } else {
+      installGitHook('post-index-change', 'git --git-dir="$(git rev-parse --git-common-dir)" update-ref HEAD HEAD');
+    }
+    const transaction = installGitHook('reference-transaction', [
+      `[ "$1" = prepared ] && grep -q " ${ref}$" || exit 0`,
+      '[ "$(cat /proc/$PPID/comm)" = git ] || exit 1',
+      'trap \'kill -CONT "$PPID"\' EXIT',
+      'touch "$0.ready"',
+      'kill -STOP "$PPID"',
+      'sleep 6',
+    ].join('\n'));
+    const runner = createDrainGit(Date.now() + 2000, merger, `refs/heads/${leaderBranch}`);
+    try {
+      if (preview) await runner.git(merger, 'read-tree', 'HEAD');
+      const [, major, minor] = /git version (\d+)\.(\d+)/.exec(git(repoRoot, '--version'))!;
+      const base = Number(major) === 2 && Number(minor) < 38 ? 'HEAD^' : '--write-tree';
+      const args = preview ? ['merge-tree', base, 'HEAD', sha] : ['read-tree', sha];
+      await expect(runner.git(merger, ...args)).rejects.toBeInstanceOf(DrainTimeout);
+    } finally {
+      await runner.dispose();
+    }
+    expect(existsSync(transaction + '.ready')).toBe(true);
+    installGitHook('reference-transaction', 'cat >/dev/null');
+    git(repoRoot, 'update-ref', ref, 'HEAD');
+  }, 10000);
+
   it.skipIf(process.platform !== 'linux').each([1, 2])('preserves a foreign packed lock when verifying %i loose refs', async count => {
     config.drainTimeoutMs = 2000;
     const handle = await start();
