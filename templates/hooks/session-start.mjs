@@ -966,7 +966,7 @@ async function readNotepad(directory) {
 function extractSection(content, header) {
   // Match from header to next section (## followed by space and non-# char)
   const escaped = header.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const regex = new RegExp(`${escaped}\\n([\\s\\S]*?)(?=\\n## [^#]|$)`);
+  const regex = new RegExp(`^${escaped}\\r?\\n([\\s\\S]*?)(?=^## [^#]|(?![\\s\\S]))`, 'm');
   const match = content.match(regex);
   if (!match) {
     return null;

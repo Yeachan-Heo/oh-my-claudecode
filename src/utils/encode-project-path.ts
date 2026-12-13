@@ -35,6 +35,11 @@
  */
 const MAX_ENCODED_LENGTH = 200;
 
+/** Longer directory names include a hash in place of the original path tail. */
+export function isTruncatedProjectDirectory(directory: string): boolean {
+  return directory.length > MAX_ENCODED_LENGTH;
+}
+
 /** Java-style 32-bit string hash over UTF-16 code units, as Claude Code uses. */
 function stringHash(value: string): number {
   let hash = 0;

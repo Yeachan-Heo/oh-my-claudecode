@@ -111,7 +111,7 @@ describe('formatRebaseConflictForWorker', () => {
       - \`src/bar.ts\`
 
       Resolve conflicts in your own pane, then \`git add <files>\` and \`git rebase --continue\`.
-      Cadence stays paused until \`.git/rebase-merge\` is gone.
+      Cadence stays paused until Git clears the rebase state.
 
       Or run \`git rebase --abort\` to bail and return to the pre-rebase state."
     `);
@@ -129,10 +129,9 @@ describe('formatRebaseConflictForWorker', () => {
     expect(result).toContain('git rebase --continue');
   });
 
-  it('includes cadence-paused notice referencing .git/rebase-merge', () => {
+  it('includes a cadence-paused notice tied to Git rebase state', () => {
     const result = formatRebaseConflictForWorker(BASE_REBASE_ARGS);
-    expect(result).toContain('.git/rebase-merge');
-    expect(result).toContain('Cadence stays paused');
+    expect(result).toContain('Cadence stays paused until Git clears the rebase state.');
   });
 
   it('includes git rebase --abort bail instruction', () => {

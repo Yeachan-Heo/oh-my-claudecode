@@ -22,7 +22,7 @@ import {
   loadConfig,
   getConfigPaths,
 } from '../config/loader.js';
-import { createOmcSession } from '../index.js';
+
 import {
   checkForUpdates,
   performUpdate,
@@ -35,8 +35,11 @@ import {
 import {
   install as installOmc,
   isInstalled,
+  hasEnabledOmcPlugin,
+  hasPluginProvidedSkillFiles,
   getInstallInfo
 } from '../installer/index.js';
+import { DEFAULT_POLL_INTERVAL_SECONDS } from '../features/rate-limit-wait/types.js';
 import {
   waitCommand,
   waitStatusCommand,
@@ -694,7 +697,8 @@ program
 Examples:
   $ omc info                     Show agents, features, and MCP servers`)
   .action(async () => {
-    const session = createOmcSession();
+    const { createOmcSessionAsync } = await import('../index.js');
+    const session = await createOmcSessionAsync();
 
     console.log(chalk.blue.bold('\nOh-My-ClaudeCode System Information\n'));
     console.log(chalk.gray('━'.repeat(50)));
@@ -741,7 +745,8 @@ Examples:
   $ omc test-prompt "analyze this code"     See how magic keywords are detected
   $ omc test-prompt "analyze this code"     Test prompt enhancement`)
   .action(async (prompt: string) => {
-    const session = createOmcSession();
+    const { createOmcSessionAsync } = await import('../index.js');
+    const session = await createOmcSessionAsync();
 
     console.log(chalk.blue('Original prompt:'));
     console.log(chalk.gray(prompt));
@@ -779,16 +784,11 @@ Examples:
     }
 
     try {
-      // Show current version
-      const installed = getInstalledVersion();
       if (!options.quiet) {
+        const installed = getInstalledVersion();
         console.log(chalk.gray(`Current version: ${installed?.version ?? 'unknown'}`));
         console.log(chalk.gray(`Install method: ${installed?.installMethod ?? 'unknown'}`));
         console.log('');
-      }
-
-      // Check for updates
-      if (!options.quiet) {
         console.log('Checking for updates...');
       }
 
@@ -807,7 +807,7 @@ Examples:
 
       // If check-only mode, stop here
       if (options.check) {
-        if (checkResult.updateAvailable) {
+        if (!options.quiet && checkResult.updateAvailable) {
           console.log(chalk.yellow('\nRun without --check to install the update.'));
         }
         return;
@@ -905,6 +905,15 @@ Examples:
     console.log(chalk.gray('\nTo check for updates, run: oh-my-claudecode update --check'));
   });
 
+function printPluginSetupHints(): void {
+  if (!hasEnabledOmcPlugin() || !hasPluginProvidedSkillFiles()) return;
+
+  console.log('');
+  console.log(chalk.yellow('Configure CLAUDE.md in Claude Code:'));
+  console.log('  /oh-my-claudecode:omc-setup --local   # Current project');
+  console.log('  /oh-my-claudecode:omc-setup --global  # All projects');
+}
+
 /**
  * Install command - Install agents and commands (default: ~/.claude/)
  */
@@ -964,8 +973,6 @@ Examples:
         console.log('');
         console.log(chalk.yellow('Slash Commands:'));
         console.log('  /omc <task>              # Activate OMC orchestration mode');
-        console.log('  /omc-default             # Configure for current project');
-        console.log('  /omc-default-global      # Configure globally');
         console.log('  /team <task>                  # Coordinated parallel execution');
         console.log('  /deepsearch <query>           # Thorough codebase search');
         console.log('  /analyze <target>             # Deep analysis mode');
@@ -986,16 +993,7 @@ Examples:
         console.log('    executor            - Focused execution (Sonnet)');
         console.log('    planner          - Strategic planning (Opus)');
         console.log('    qa-tester           - Interactive CLI testing (Sonnet)');
-        console.log('');
-        console.log(chalk.yellow('After Updates:'));
-        console.log('  Run \'/omc-default\' (project) or \'/omc-default-global\' (global)');
-        console.log('  to download the latest CLAUDE.md configuration.');
-        console.log('  This ensures you get the newest features and agent behaviors.');
-        console.log('');
-        console.log(chalk.blue('Quick Start:'));
-        console.log('  1. Run \'claude\' to start Claude Code');
-        console.log('  2. Type \'/omc-default\' for project or \'/omc-default-global\' for global');
-        console.log('  3. Or use \'/omc <task>\' for one-time activation');
+        printPluginSetupHints();
       }
     } else {
       console.error(chalk.red(`Installation failed: ${result.message}`));
@@ -1047,7 +1045,7 @@ waitCmd
   .description('Start or stop the auto-resume daemon')
   .option('-v, --verbose', 'Enable verbose logging')
   .option('-f, --foreground', 'Run in foreground (blocking)')
-  .option('-i, --interval <seconds>', 'Poll interval in seconds', integerOption(1), 60)
+  .option('-i, --interval <seconds>', 'Poll interval in seconds', integerOption(1), DEFAULT_POLL_INTERVAL_SECONDS)
   .addHelpText('after', `
 Examples:
   $ omc wait daemon start            Start background daemon
@@ -1499,7 +1497,7 @@ program
     if (result.success) {
       console.log(chalk.green('✓ Oh-My-ClaudeCode installed successfully!'));
       console.log(chalk.gray('  Run "oh-my-claudecode info" to see available agents.'));
-      console.log(chalk.yellow('  Run "/omc-default" (project) or "/omc-default-global" (global) in Claude Code.'));
+      printPluginSetupHints();
     } else {
       // Don't fail the npm install, just warn
       console.warn(chalk.yellow('⚠ Could not complete OMC setup:'), result.message);

@@ -20,7 +20,15 @@ const { readStdin } = await import(new URL('./lib/stdin.mjs', import.meta.url));
 
 const HOOK_NAME = 'workflow-drift-guard';
 const CODE_EXTENSIONS = new Set(['.js', '.jsx', '.ts', '.tsx', '.mjs', '.cjs', '.mts', '.cts', '.py', '.sh', '.bash', '.zsh', '.go', '.rs', '.java', '.kt', '.kts', '.swift', '.rb', '.php', '.cs', '.c', '.cc', '.cpp', '.h', '.hpp']);
-const COMPLETION_CLAIM_RE = /\b(?:done|complete[sd]?|finished|implemented|fixed|resolved|all set|ready\s+(?:for\s+(?:review|merge|release|qa|testing)|to\s+(?:merge|ship|release|submit)))\b/i;
+// Russian completion claims join the English ones: готово, сделано, исправил,
+// исправлено, починил, выполнено, "всё работает", "всё ок". A claim negated right
+// before it ("не готово", "ещё не исправил", "почти готово") or asked ("Готово?",
+// "Исправил ли …") does not count, and neither does bare past tense such as
+// "сделал первую часть", which reports progress. \b is ASCII-only in JS, so the
+// Russian branch uses \p{L} lookarounds. Future auxiliaries can precede or
+// follow the predicate ("будет готово", "готово будет").
+const ENGLISH_COMPLETION_RE = /\b(?:done|complete[sd]?|finished|implemented|fixed|resolved|all set|ready\s+(?:for\s+(?:review|merge|release|qa|testing)|to\s+(?:merge|ship|release|submit)))\b/iu;
+const RUSSIAN_COMPLETION_RE = /(?<![\p{L}\p{N}_])(?<!(?<![\p{L}\p{N}_])(?:не|почти|частично|наполовину|буду|будешь|будет|будем|будете|будут)\s+(?:[\p{L}\p{N}_-]+\s+){0,2})(?:готово|готов[аы]?\s+к\s+(?:ревью|мерж\p{L}*|слиянию|релизу|деплою|выкатке|проверке|review|merge)|сделано|выполнено|выполнен[аы]?|исправлено|исправлен[аы]?|исправил[аи]?|починено|починил[аи]?|пофиксил[аи]?|реализовано|доделано|завершено|устранено|(?:вс[её]|теперь|снова|опять|уже|наконец)\s+работает|работает\s+(?:корректно|правильно|как\s+надо|как\s+ожидалось|исправно|стабильно)|вс[её]\s+(?:ок|окей|в\s+порядке))(?![\p{L}\p{N}_])(?!\s+(?:ли|буду|будешь|будет|будем|будете|будут)(?![\p{L}\p{N}_]))/iu;
 const WORD_RE = /^[A-Za-z0-9][A-Za-z0-9._/-]*$/;
 const NAME_TOKEN_RE = /^[A-Za-z0-9][A-Za-z0-9._/+:-]*$/;
 const RESERVED_CANDIDATES = new Set(['this', 'that', 'it', 'something', 'yes', 'no', 'not']);
@@ -80,6 +88,23 @@ const BLOCKER_PATTERNS = [
 // Korean compounds without spaces (구현완료), so there is no leading word
 // boundary; \b is ASCII-only in JS anyway.
 const KOREAN_COMPLETION_CLAIM_RE = /(?<!미)(?<!(?<![\p{L}\p{N}])(?:안|못|덜)[*_~]*\s+[*_~]*)(?<!(?<![\p{L}\p{N}])(?:거의|일부분|일부|부분적으로|부분|절반|반쯤|반만|대부분)(?:만|을|를|은|는|의|이|가)?[*_~]*\s+(?:[*_~]*[\p{L}\p{N}-]+[*_~]*\s+){0,2}[*_~]*[\p{L}\p{N}]{0,6})(?:(?:완료|완성|구현|해결|마무리)(?:했|하였|됐|되었)(?:습니다|어요|다|음)|(?:완료|완성|구현|해결|마무리)됨|(?:끝났|끝냈|마쳤|고쳤)(?:습니다|어요|다|음)|(?<![\p{L}\p{N}])다\s+(?:됐|되었)(?:습니다|어요|다|음)|(?:(?:리뷰|검토|QA)\s*|(?:병합|머지|배포|릴리스|출시)\s*(?:할\s+)?)준비가?\s*(?:됐|되었|끝났)(?:습니다|어요|다|음)|완료(?:입니다)?(?=(?:[\s*_~]|\p{Extended_Pictographic}|️)*(?:[.!]|$)))(?!_*[\p{L}\p{N}])(?![*_~]*["'”’」』]\s*(?:이)?라[고는])(?![\s.…*_~]*[?？])/imu;
+
+function claimsCompletion(message) {
+  if (ENGLISH_COMPLETION_RE.test(message) || KOREAN_COMPLETION_CLAIM_RE.test(message)) return true;
+  // Fold soft wraps before stripping emphasis. Preserve paragraph breaks,
+  // explicit hard breaks and new Markdown blocks as clause boundaries.
+  const folded = message.replace(/\r\n?/g, '\n')
+    // A heading ends its own block even when ordinary prose follows.
+    .replace(/^[ \t]*#{1,6}[ \t][^\n]*\n/gm, '$&\n')
+    .replace(/(?<!  |\\|\n)\n(?![ \t]*(?:\n|>|(?:[-+*]|\d+[.)]|#{1,6})[ \t]))/g, ' ');
+  // Strip emphasis at word edges without splitting snake_case identifiers.
+  const plain = folded.replace(/(?<![\p{L}\p{N}_])(\*{1,3}|_{1,3})([^*_\r\n]+)\1(?![\p{L}\p{N}_])/gu, '$2');
+  // A question may extend beyond the matched phrase. Keep separate assertions.
+  for (const [clause] of plain.matchAll(/[^.!?;\r\n]+\??/gu)) {
+    if (!clause.endsWith('?') && RUSSIAN_COMPLETION_RE.test(clause)) return true;
+  }
+  return false;
+}
 
 function skippedByEnv() {
   if (process.env.DISABLE_OMC === '1' || process.env.DISABLE_OMC === 'true') return true;
@@ -207,10 +232,109 @@ function blockerScanText(text) {
   return stripped;
 }
 
+// One `git diff` for all changed code files instead of one spawn per path
+// (addedLinesForPath). A git spawn costs about 45 ms on Windows, so with 50
+// changed files the per-path route overran the 2500 ms inner budget run.cjs gives
+// this 3 s Stop hook, and the guard failed open without checking anything.
+// The diff selects code files by extension pathspecs instead of listing paths, so
+// its command line stays short however many files changed: 200 long paths pass
+// the 32,767-character Windows limit, and `git diff` has no --pathspec-from-file.
+// --src-prefix/--dst-prefix pin the "a/" and "b/" header prefixes, which
+// diff.mnemonicPrefix, diff.noprefix and diff.srcPrefix/dstPrefix otherwise change.
+// --no-renames keeps the per-file view: upstream diffs each path alone, where a
+// renamed file reads as added in full.
+// Returns null when git fails, so the caller keeps the upstream per-path route.
+const DIFF_CODE_PATHSPECS = [...CODE_EXTENSIONS].map((extension) => `:(top,glob,icase)**/*${extension}`);
+
+// The path of a `diff --git a/<path> b/<path>` line when both sides name it; null
+// for a quoted path.
+function diffGitPath(pair) {
+  const half = (pair.length - 5) / 2;
+  if (!Number.isInteger(half) || half < 1 || !pair.startsWith('a/') || pair.slice(2 + half, 5 + half) !== ' b/') return null;
+  const path = pair.slice(2, 2 + half);
+  return path === pair.slice(5 + half) ? path : null;
+}
+
+function addedLinesByPath(cwd) {
+  let diff;
+  try {
+    diff = execFileSync('git', ['diff', '--unified=0', '--no-color', '--no-ext-diff', '--no-renames', '--src-prefix=a/', '--dst-prefix=b/', 'HEAD', '--', ...DIFF_CODE_PATHSPECS], { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 2000, windowsHide: true, maxBuffer: 64 * 1024 * 1024 });
+  } catch { return null; }
+  // Every file the diff names is recorded, also with no added lines (deleted,
+  // mode-only, binary), so it is not taken for a path the parse missed.
+  const byPath = new Map();
+  const record = (path) => {
+    if (!byPath.has(path)) byPath.set(path, []);
+    return path;
+  };
+  let current = null;
+  let inHeader = false;
+  let newLine = 0;
+  for (const line of diff.split('\n')) {
+    if (line.startsWith('diff --git ')) {
+      const path = diffGitPath(line.slice('diff --git '.length));
+      current = path === null ? null : record(path);
+      inHeader = true;
+      newLine = 0;
+      continue;
+    }
+    if (inHeader) {
+      if (line.startsWith('+++ ')) {
+        const target = line.slice(4).replace(/\t$/, '');
+        current = target.startsWith('b/') ? record(target.slice(2)) : null;
+        continue;
+      }
+      if (!line.startsWith('@@')) continue;
+      inHeader = false;
+    }
+    const hunk = line.match(/^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@/);
+    if (hunk) {
+      newLine = Number.parseInt(hunk[1], 10);
+      continue;
+    }
+    if (current === null || newLine === 0) continue;
+    if (line.startsWith('+')) {
+      byPath.get(current).push({ lineNumber: newLine, text: line.slice(1) });
+      newLine += 1;
+    } else if (!line.startsWith('-') && !line.startsWith('\\')) {
+      newLine += 1;
+    }
+  }
+  return byPath;
+}
+
+// Untracked files have no diff against HEAD: scan them whole, as upstream does.
+function wholeFileLines(cwd, path) {
+  const fullPath = join(cwd, path);
+  if (!existsSync(fullPath)) return [];
+  try {
+    return readFileSync(fullPath, 'utf8')
+      .split('\n')
+      .map((text, index) => ({ lineNumber: index + 1, text }));
+  } catch { return []; }
+}
+
+// changedCodePaths split by source, so only untracked files get the whole-file scan.
+function changedCodePathGroups(cwd) {
+  const pick = (output) => output.split('\n').map((line) => line.trim()).filter((path) => path && isCodePath(path));
+  return {
+    tracked: pick(git(cwd, ['diff', '--name-only', 'HEAD', '--'])),
+    untracked: pick(git(cwd, ['ls-files', '--others', '--exclude-standard'])),
+  };
+}
+
 function findCompletionBlockers(cwd) {
   const blockers = [];
-  for (const path of changedCodePaths(cwd)) {
-    const lines = addedLinesForPath(cwd, path);
+  const { tracked, untracked } = changedCodePathGroups(cwd);
+  const trackedPaths = new Set(tracked);
+  const batched = tracked.length > 0 ? addedLinesByPath(cwd) : new Map();
+  for (const path of new Set([...tracked, ...untracked])) {
+    // A tracked path the batched diff did not name (one it quotes, say) takes the
+    // upstream per-path diff; it never falls back to a whole-file scan, which would
+    // report TODOs committed before this session as new work.
+    const lines = !trackedPaths.has(path)
+      ? wholeFileLines(cwd, path)
+      : (batched && batched.has(path) ? batched.get(path) : addedLinesForPath(cwd, path));
     lines.forEach(({ lineNumber, text }) => {
       const scanText = blockerScanText(text);
       for (const { kind, pattern } of BLOCKER_PATTERNS) {
@@ -944,7 +1068,7 @@ async function main() {
   }
 
   const cwd = typeof input.cwd === 'string' ? input.cwd : (typeof input.directory === 'string' ? input.directory : process.cwd());
-  if (message && (COMPLETION_CLAIM_RE.test(message) || KOREAN_COMPLETION_CLAIM_RE.test(message))) {
+  if (message && claimsCompletion(message)) {
     const blockers = findCompletionBlockers(cwd);
     if (blockers.length > 0) {
       const details = blockers.map(b => `${b.path}:${b.line} ${b.kind} — ${b.text}`).join('\n');
