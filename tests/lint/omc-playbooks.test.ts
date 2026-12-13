@@ -393,6 +393,19 @@ describe('check-omc-playbooks', () => {
     rmSync(root, { recursive: true, force: true });
   });
 
+  it('keeps collecting block bases across blank and whitespace-only lines', () => {
+    const { root, skillsRoot } = buildProject();
+    writePlaybook(
+      root,
+      'blank-lines.md',
+      '---\nextends:\n\n  - tdd\n   \n  - unknown-base\nwhen: Check all bases.\n---\n\nBody.\n',
+    );
+    const r = runChecker(root, skillsRoot);
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain('extends "unknown-base" but no bundled skill named "unknown-base" exists');
+    rmSync(root, { recursive: true, force: true });
+  });
+
   it('validates continued block-list scalars and subsequent bases', () => {
     const { root, skillsRoot } = buildProject();
     writePlaybook(root, 'continued.md', '---\nextends:\n  - tdd\n    missing\n  - unknown-base\nwhen: Continued base.\n---\n\nBody.\n');
