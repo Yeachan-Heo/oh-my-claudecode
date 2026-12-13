@@ -121,6 +121,9 @@ describe.each([SCRIPT_PATH, join(root, 'templates', 'hooks', 'keyword-detector.m
   });
 
   it.each([
+    'Если нужно запустить ralph, сначала спроси разрешение',
+    'Если для задачи надо включить ralph, сообщи мне',
+    'Объясни, почему нужно\nзапустить ralph',
     'Почини тесты; почему нужно запустить ralph?',
     'запускать ralph не нужно, исправь тесты обычным способом',
     'включить ralph не надо',
@@ -138,6 +141,8 @@ describe.each([SCRIPT_PATH, join(root, 'templates', 'hooks', 'keyword-detector.m
   });
 
   it.each([
+    'Не нужно объяснять, что такое ralph, просто запусти autopilot',
+    'Если тесты падают, нужно запустить autopilot',
     'Посмотри src/foo.ts; use autopilot to fix "the error"',
     'Can you use autopilot to fix тест и объясни, что изменилось?',
     'Можешь использовать autopilot, починить тесты и рассказать о результате',
