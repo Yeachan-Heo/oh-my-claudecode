@@ -215,10 +215,13 @@ function normalizePowerShell(command, depth = 0) {
     });
     // PowerShell runs return values and assignment RHSs as pipelines. Strip prefixes only
     // at statement starts, not in command arguments or string literals.
-    return translate(text.replaceAll('\r\n', '\n')).replace(/(^|[;(\n])[ \t]*return[ \t]+/gi, '$1 ').replace(
-      /(^|[;(\n])(?:[ \t]*\$(?:[\w:]+|\{[^{}\\`]+\})[ \t]*(?:[+*/%-]|\?\?)?=)+/g,
+    // A code token after a quoted argument can start with a literal dot pathspec.
+    // Carry the preceding word across the anchored replacements, then remove it.
+    const prefix = argumentPosition ? 'x' : '';
+    return (prefix + translate(text.replaceAll('\r\n', '\n'))).replace(/(^|[;(\n])[ \t]*return[ \t]+/gi, '$1 ').replace(
+      /(^|[;(\n])(?:[ \t]*(?:\[[\w.+]+(?:\[,*\])?\][ \t]*)*\$(?:[\w:]+|\{[^{}\\`]+\})[ \t]*(?:[+*/%-]|\?\?)?=)+/g,
       '$1 ',
-    ).replace(/(^|[;|&(\n])[ \t]*\.[ \t]+/g, '$1 ');
+    ).replace(/(^|[;|&(\n])[ \t]*\.[ \t]+/g, '$1 ').slice(prefix.length);
   }
   return tokenizePowerShell(command, true).map(part => {
     const value = normalizePart(part);
