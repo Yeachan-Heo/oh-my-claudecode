@@ -170,6 +170,7 @@ describe.each([SCRIPT_PATH, join(root, 'templates', 'hooks', 'keyword-detector.m
     'запусти https://example.org/echo ralph',
     'Please fix the typo in "запусти ralph"',
     'Please fix the typo in «запусти ralph»',
+    'Review this quote: «Перед работой над проектом сначала установи зависимости, проверь настройки окружения и затем запусти autopilot»',
   ])('ignores literal examples and compound targets: %s', (prompt) => {
     expect(detectedModes(prompt, script)).toEqual([]);
   });
@@ -202,6 +203,11 @@ describe.each([SCRIPT_PATH, join(root, 'templates', 'hooks', 'keyword-detector.m
   it('honors an explicit invocation on a later line', () => {
     expect(detectedModes('Что такое autopilot?\n$ralph: почини тесты', script)).toEqual(['RALPH']);
   });
+
+  it('reaches an explicit command after repeated trailing help without punctuation', () => {
+    const prompt = 'ralph: расскажи про ralph; '.repeat(1000) + '$ralph: почини тесты';
+    expect(detectedModes(prompt, script)).toEqual(['RALPH']);
+  }, 8000);
 
   it('reaches an explicit command after thousands of same-line questions', () => {
     const prompt = 'ralph: что такое ralph?; '.repeat(8000) + '$ralph: почини тесты';

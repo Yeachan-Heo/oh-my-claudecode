@@ -517,7 +517,7 @@ const RESULTS_REPORTING_REQUEST_PATTERN =
   /(?:(?:결과|변경\s*(?:사항|내용)|수정\s*(?:사항|내용)|変更(?:内容|点)|修正内容)[^\n]{0,24}(?:알려\s?줘|알려줄래|설명해\s?줘|教えて|説明して)|(?:(?:结果|結果|(?:改动|改動|更改|修改|变更|變更)(?:内容|內容|结果|結果))[^\n]{0,24}(?:解释|說明|说明)|(?:解释|說明|说明)[^\n]{0,24}(?:结果|結果|改动|改動|更改|修改|变更|變更))|(?:results?|changes?|summary)[^\n]{0,24}(?:tell\s+me|explain|describe)|(?:tell\s+me|explain|describe)[^\n]{0,24}(?:results?|changes?|summary))/iu;
 const INFORMATIONAL_CONTEXT_WINDOW = 80;
 const QUOTED_SPAN_PATTERN =
-  /"[^"\n]{1,400}"|'[^'\n]{1,400}'|“[^”\n]{1,400}”|‘[^’\n]{1,400}’/g;
+  /"[^"\n]{1,400}"|'[^'\n]{1,400}'|“[^”\n]{1,400}”|‘[^’\n]{1,400}’|«[^«»\n]+»/g;
 const REFERENCE_META_PATTERNS = [
   /\b(?:vs\.?|versus|compared\s+to|comparison|compare|article|blog\s+post|documentation|docs?|reference)\b/i,
   /(?:비교|차이|설명|정리|문서|자료|가이드|이\s*(?:글|비교|문서)는|블로그)/u,
@@ -680,7 +680,7 @@ function getKeywordLine(text, position) {
     const span = { start: start + offset, end: start + offset + match.length };
     for (let i = span.start; i < span.end; i++) quotes.set(i, span);
     return ' '.repeat(match.length);
-  }).replace(/«[^»\n]{1,400}»/gu, match => ' '.repeat(match.length));
+  });
   cachedKeywordLine = { text, start, end, line, masked, quotes };
   return cachedKeywordLine;
 }
@@ -707,7 +707,15 @@ function countDistinctModeReferences(text) {
   return normalized.size;
 }
 
+// Every mention in the same prompt shares this whole-text classification.
+let cachedReference;
 function looksLikeReferenceContent(text) {
+  if (cachedReference?.text === text) return cachedReference.result;
+  cachedReference = { text, result: classifyReferenceContent(text) };
+  return cachedReference.result;
+}
+
+function classifyReferenceContent(text) {
   const hasReferenceMeta = REFERENCE_META_PATTERNS.some((pattern) => pattern.test(text));
   const hasExplanationShape = REFERENCE_EXPLANATION_PATTERNS.some((pattern) => pattern.test(text));
   const hasAnyModeMention = countDistinctModeReferences(text) >= 1;
@@ -747,7 +755,7 @@ function hasActivationIntentNearKeyword(context, keyword) {
       `[ \\t]+(?:пожалуйста[ \\t]+)?(?:режим[ \\t]+)?${escaped}(?![\\p{L}\\p{N}_/\\\\-]|\\.[\\p{L}\\p{N}_])` +
       `(?![ \\t]+(?:нельзя|запрещено|не[ \\t]+(?:нужно|надо|стоит|следует|хочу|буду|будем))(?![\\p{L}\\p{N}_]))`, 'iu')
     // A quoted executable still occupies the target slot: запусти "echo" ralph.
-    .test(context.replace(QUOTED_SPAN_PATTERN, '""').replace(/«[^»\n]+»/gu, '""'));
+    .test(context.replace(QUOTED_SPAN_PATTERN, '""'));
 }
 
 function hasDirectInvocationPrefix(text, position) {
