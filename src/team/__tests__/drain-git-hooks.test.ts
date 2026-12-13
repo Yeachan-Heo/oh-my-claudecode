@@ -29,17 +29,21 @@ describe('Team drain Git hook configuration', () => {
     expect(ancestryStatus(sha)).toBe(1);
   });
 
-  it.skipIf(process.platform !== 'linux')('tracks Git children of external subcommands', async () => {
+  it.skipIf(process.platform !== 'linux').each(['inherited', 'hook-local', 'common-dir'])('tracks Git children of external subcommands (%s)', async mode => {
     config.drainTimeoutMs = 2000;
     const handle = await start();
     await handle.registerWorker('worker-1');
     await fixture.commitFile('worker-1', 'incoming.txt', 'incoming\n');
     const command = installGitHook('git-bookkeeping', [
       '[ -f "$GIT_EXEC_PATH/git-sh-setup" ] || exit 1',
-      'exec git update-ref refs/heads/bookkeeping HEAD',
+      mode === 'common-dir'
+        ? 'exec git --git-dir="$(git rev-parse --git-common-dir)" update-ref refs/heads/bookkeeping HEAD'
+        : 'exec git update-ref refs/heads/bookkeeping HEAD',
     ].join('\n'));
-    vi.stubEnv('PATH', `${dirname(command)}:${process.env.PATH}`);
-    installGitHook('pre-merge-commit', 'git bookkeeping || exit 1');
+    if (mode !== 'hook-local') vi.stubEnv('PATH', `${dirname(command)}:${process.env.PATH}`);
+    installGitHook('pre-merge-commit', mode === 'hook-local'
+      ? 'PATH="${0%/*}:$PATH" git bookkeeping || exit 1'
+      : 'git bookkeeping || exit 1');
     const transaction = installGitHook('reference-transaction', [
       '[ "$1" = prepared ] && grep -q " refs/heads/bookkeeping$" || exit 0',
       '[ "$(cat /proc/$PPID/comm)" = git ] && [ /proc/$PPID/cwd -ef . ] || exit 1',

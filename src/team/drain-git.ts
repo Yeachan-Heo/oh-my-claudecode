@@ -44,16 +44,20 @@ function installDrainHooks(hooks: string, scratch: string, ref: string, lock: st
   const pathArg = (path: string) => shellQuote(path.split(sep).join('/'));
   // A shell alias can redirect its Git child to another repository. Let
   // each Git process match its own gitdir before selecting the proxy.
-  const gitdir = dirname(scratch).split(sep).join('/').replace(/[\\*?[]/g, '\\$&');
+  const common = commonDir(dirname(scratch));
+  const gitdir = (dir: string) => dir.split(sep).join('/').replace(/[\\*?[]/g, '\\$&');
   const scope = join(scratch, 'scope.config');
-  writeFileSync(scope, `[includeIf ${JSON.stringify(`gitdir:${gitdir}`)}]\npath = hooks.config\n`);
+  const include = (dir: string) => `[includeIf ${JSON.stringify(`gitdir:${dir}`)}]\npath = hooks.config\n`;
+  writeFileSync(scope, include(gitdir(dirname(scratch))));
+  const nestedScope = join(scratch, 'nested.config');
+  writeFileSync(nestedScope, include(gitdir(common)) + include(`${gitdir(common)}/worktrees/*`));
   // Nested writers need the same maintenance exclusion as direct fetch/merge:
   // implicit pack-refs transactions must not inherit the outer writer's identity.
   writeFileSync(join(scratch, 'hooks.config'),
     `[core]\nhooksPath = ${JSON.stringify(proxy.split(sep).join('/'))}\n[maintenance]\nauto = false\n`);
   const marker = basename(scratch);
   // Hook configuration queries must see the real hooks directory. Reapply
-  // tracking only to nested writers in this worktree, not to other repos
+  // tracking only to nested writers sharing the ref store, not to other repos
   // or to a newly selected hook directory. Remove the shim before exec.
   const bin = mkdtempSync(join(scratch, 'bin-'));
   // Installed helpers such as git-subtree need the real GIT_EXEC_PATH
@@ -65,7 +69,17 @@ helper=$(PATH="$GIT_EXEC_PATH:$OMC_DRAIN_GIT_PATH" command -v "$name") || exit 1
 exec "$helper" "$@"
 `, { mode: 0o700 });
   writeFileSync(join(bin, 'git'), `#!/bin/sh
-PATH="$OMC_DRAIN_GIT_PATH"
+# Remove only our shim, preserving PATH edits made inside the hook.
+shim=$(cd ${pathArg(bin)} && pwd) || exit 1
+search=":$PATH:"
+while :; do
+  case "$search" in
+    *:"$shim":*) search=\${search%%:"$shim":*}:\${search#*:"$shim":} ;;
+    *) break ;;
+  esac
+done
+PATH=\${search#:}
+PATH=\${PATH%:}
 unset OMC_DRAIN_GIT_PATH
 if [ -n "$OMC_DRAIN_EXEC_PATH" ]; then
   export GIT_EXEC_PATH="$OMC_DRAIN_EXEC_PATH"
@@ -75,7 +89,7 @@ fi
 # Probe with exactly those options so -C and config overrides apply too.
 same_hooks() {
   shift "$remaining"
-  [ "$(git "$@" rev-parse --absolute-git-dir)" -ef ${pathArg(dirname(scratch))} ] &&
+  [ "$(git "$@" rev-parse --path-format=absolute --git-common-dir)" -ef ${pathArg(common)} ] &&
   [ "$(git "$@" rev-parse --path-format=absolute --git-path hooks/)" -ef ${pathArg(hooks)} ]
 }
 needs_tracking() {
@@ -153,7 +167,7 @@ track_writer() {
       *)
         needs_tracking "$@" || return
         same_hooks "$@" || return
-        set -- "$@" -c omc.${marker}-begin=true -c include.path=${pathArg(scope)} -c omc.${marker}-end=true
+        set -- "$@" -c omc.${marker}-begin=true -c include.path=${pathArg(nestedScope)} -c omc.${marker}-end=true
         while [ "$remaining" -gt 0 ]; do
           set -- "$@" "$1"; shift; remaining=$((remaining-1))
         done
@@ -183,7 +197,8 @@ if [ "$shell_alias" = 1 ]; then
 fi
 exec git "$@"
 `, { mode: 0o700 });
-  const capture = `if [ "$GIT_DIR" -ef ${pathArg(dirname(scratch))} ] &&
+  const capture = `if { [ "$GIT_DIR" -ef ${pathArg(dirname(scratch))} ] ||
+     [ "$(git rev-parse --git-common-dir)" -ef ${pathArg(common)} ]; } &&
    { [ "$1" = prepared ] || [ "$1" = aborted ]; }; then
   scratch=${pathArg(scratch)}
   pin() {
@@ -221,7 +236,8 @@ exec git "$@"
   # Hand loose update batches to the drain owner in one atomic publication.
   # Git retains all locks until we receive the acknowledgement. Include
   # deletions here, but leave pack-refs transactions on their own path.
-  if [ "$OMC_DRAIN_WRITER" = update-ref ] &&
+  # Batch pinning resolves private locks relative to the merger only.
+  if [ "$GIT_DIR" -ef ${pathArg(dirname(scratch))} ] && [ "$OMC_DRAIN_WRITER" = update-ref ] &&
      awk 'NF != 3 || $3 !~ /^refs\\// { bad=1 } END { exit bad || NR < 2 }' "$input"; then
     ln "$input" "$input.pending" || exit 1
     while [ -e "$input.pending" ]; do
@@ -300,7 +316,6 @@ else
   export GIT_CONFIG_PARAMETERS="$OMC_DRAIN_PARENT_CONFIG"
 fi
 unset OMC_DRAIN_PARENT_CONFIG OMC_DRAIN_NESTED OMC_DRAIN_WRITER
-export OMC_DRAIN_GIT_PATH="$PATH"
 export PATH="$(cd ${pathArg(bin)} && pwd):$PATH"
 exec ${pathArg(original)} "$@"
 `, { mode: 0o700 });
