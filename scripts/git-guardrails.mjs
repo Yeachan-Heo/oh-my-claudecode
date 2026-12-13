@@ -137,12 +137,18 @@ function normalizePowerShell(command, depth = 0) {
     if (kind === 'here-single' || kind === 'here-double') {
       // A here-string's interior quotes are data. Only double here-strings
       // expand subexpressions, so retain their $() for the shell walker.
-      const body = text.slice(2, closed ? -2 : undefined);
+      // Only the line breaks framing the value belong to the delimiters.
+      const content = text.slice(text.indexOf('\n') + 1, closed ? -2 : undefined);
+      const body = closed ? content.replace(/\r?\n$/, '') : content;
       if (kind === 'here-single') return `'${body.replaceAll("'", "'\\''")}'`;
       const literal = part => part.replace(/`[$`"]|[\\`"]/g, token => '\\' + token.at(-1));
       return `"${depth < 32 ? mapPowerShellString(body, literal, expression) : literal(body)}"`;
     }
-    const translate = part => part.replace(/`\r?\n|`(.)|\\/gs, (token, escaped) => {
+    const translate = part => part.replace(/`\r?\n|`(.)|\\|\$\{[^{}\\`]*\}|[{}]/gs, (token, escaped) => {
+      // Script blocks delimit commands even without spaces. Leave braced
+      // variables, quoted text and backtick-escaped braces intact.
+      if (token.startsWith('${')) return token;
+      if (token === '{' || token === '}') return kind === 'code' ? ' ; ' : token;
       if (token === '\\') return '\\\\';
       if (!escaped) return '';
       const value = PS_ESCAPES[escaped] ?? escaped;

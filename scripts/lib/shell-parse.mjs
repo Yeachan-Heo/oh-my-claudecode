@@ -857,7 +857,7 @@ export function tokenizePowerShell(src) {
   let codeStart = 0;
   const flushCode = (end) => { if (end > codeStart) segs.push({ kind: 'code', text: s.slice(codeStart, end), start: codeStart, end, closed: true }); };
   const push = (kind, start, end, closed) => { segs.push({ kind, text: s.slice(start, end), start, end, closed }); i = end; codeStart = end; };
-  const { doubleEnd } = powerShellBoundaries(s);
+  const { doubleEnd, commentAt } = powerShellBoundaries(s);
   while (i < n) {
     const c = s[i];
     if (c === '`') { i += 2; continue; }
@@ -881,16 +881,10 @@ export function tokenizePowerShell(src) {
       push('double', i, e < 0 ? n : e, e >= 0);
       continue;
     }
-    if (c === '<' && s[i + 1] === '#') {
+    const comment = commentAt(i);
+    if (comment) {
       flushCode(i);
-      const e = s.indexOf('#>', i + 2);
-      push('comment', i, e < 0 ? n : e + 2, e >= 0);
-      continue;
-    }
-    if (c === '#' && (i === 0 || /[\s;|&(]/.test(s[i - 1]))) {
-      flushCode(i);
-      const e = s.indexOf('\n', i);
-      push('comment', i, e < 0 ? n : e, true);
+      push('comment', i, comment.end, comment.closed);
       continue;
     }
     i++;
@@ -901,6 +895,17 @@ export function tokenizePowerShell(src) {
 
 function powerShellBoundaries(s) {
   const n = s.length;
+  const commentAt = (i) => {
+    if (s.startsWith('<#', i)) {
+      const e = s.indexOf('#>', i + 2);
+      return { end: e < 0 ? n : e + 2, closed: e >= 0 };
+    }
+    if (s[i] === '#' && (i === 0 || /[\s;|&({]/.test(s[i - 1]))) {
+      const e = s.indexOf('\n', i);
+      return { end: e < 0 ? n : e, closed: true };
+    }
+    return null;
+  };
   // End index of a "..." whose opening quote is at j (handles `x escapes, "" and nested $(...)), -1 when unclosed.
   const doubleEnd = (j, level = 0) => {
     let k = j + 1;
@@ -923,13 +928,15 @@ function powerShellBoundaries(s) {
       if (c === '`') { k += 2; continue; }
       if (c === "'") { const e = s.indexOf("'", k + 1); k = e < 0 ? n : e + 1; continue; }
       if (c === '"') { const e = doubleEnd(k, level); k = e < 0 ? n : e; continue; }
+      const comment = commentAt(k);
+      if (comment) { k = comment.end; continue; }
       if (c === '(') depth++;
       else if (c === ')') { if (depth === 0) return k + 1; depth--; }
       k++;
     }
     return n;
   };
-  return { doubleEnd, subexprEnd };
+  return { doubleEnd, subexprEnd, commentAt };
 }
 
 // Expandable string content alternates between literal text and executable $() bodies.

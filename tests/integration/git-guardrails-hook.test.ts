@@ -1097,6 +1097,18 @@ describe('git-guardrails hook', () => {
   });
 
   it.each([
+    ['if ($true) {git reset --hard HEAD}', 2],
+    ['&{git reset --hard}', 2],
+    ['Write-Host "{git reset --hard HEAD}"', 0],
+    ['Write-Host `{git reset --hard HEAD`}', 0],
+    ['$text = @"\n$(<# ( #> git reset "--hard" HEAD)\n"@', 2],
+    ['$text = @"\n$(# )\ngit reset "--hard" HEAD)\n"@', 2],
+    ['$text = @"\n$(<# git reset --hard #> git status)\n"@', 0],
+    ['$text = @"\n$(Write-Output "unfinished"\n"@', 0],
+    ["git reset @'\n--hard\n'@", 2],
+    ['git reset @"\r\n--hard\r\n"@', 2],
+    ["git reset @'\n\n--hard\n'@", 0],
+    ['git reset @"\n--hard\n\n"@', 0],
     ['git push `\n  --dry-run origin main', 0],
     ['git reset `\n  --hard HEAD', 2],
     ['git push `\r\n  --dry-run origin main', 0],
