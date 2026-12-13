@@ -364,7 +364,7 @@ const OMC_RU_INFORMATIONAL_PATTERN = /(?<![\p{L}\p{N}_])(?:что\s+(?:тако�
 // Imperatives and polite requests that make a «…?» sentence a command.
 const OMC_RU_IMPERATIVE_PATTERN = /(?<![\p{L}\p{N}_])(?:сделай|делай|доделай|доведи|доводи|добей|дожми|запусти|запускай|включи|включай|начни|начинай|давай|проведи|разбери|составь|поставь|заведи|оформи|работай|продолжай|реализуй|собери|напиши|почини|исправь|построй|используй|юзай|стартуй|активируй|подключи|вруби|возьми|веди|отмени|останови|выключи|отключи|сбрось|прекрати|заверши|стоп|запили|чини|жми|гони|го|поехали|создай|разработай|настрой|перенеси|сверстай|переведи|перепиши|зафиксируй)(?:те)?(?![\p{L}\p{N}_])/u;
 const OMC_RU_POLITE_PATTERN = /(?<![\p{L}\p{N}_])(?:можешь|можете|сможешь|сможете|мог(?:ла|ли)?\s+бы)(?![\p{L}\p{N}_])/u;
-const OMC_RU_SENTENCE_BREAK = /[.!?\n…]/u;
+const OMC_RU_SENTENCE_BREAK = /[;.!?\n…]/u;
 
 // A clause or sentence around [start, end): it stops at a break character, or
 // OMC_RU_SPAN_LIMIT characters out at a word boundary, so every check on a match
@@ -455,7 +455,7 @@ function omcRuRe(source, flags = 'gu') {
 }
 
 // «до конца недели/файла» is a deadline or a place, not «finish it».
-const OMC_RU_END_NOUN = 'до\\s+(?:самого\\s+|полного\\s+)?(?:конца›(?!\\s+(?:недели|дня|месяца|года|спринта|квартала|часа|сессии|рабочего|сегодняшнего|сегодня|завтра|вечера|утра|файла|строки|списка|страницы|лога|документа|главы|таблицы|видео|ролика)›)|финала|финиша|результата|ума|упора|победного|победы|готовности|завершения|рабочего\\s+состояния|зелен\\p{L}*|прода)›';
+const OMC_RU_END_NOUN = 'до\\s+(?:самого\\s+|полного\\s+)?(?:конца›(?!(?:\\s+§){0,2}\\s+(?:недели|дня|месяца|года|спринта|квартала|часа|сессии|рабочего|сегодняшнего|сегодня|завтра|вечера|утра|файла|строки|списка|страницы|лога|документа|главы|таблицы|видео|ролика)›)|финала|финиша|результата|ума|упора|победного|победы|готовности|завершения|рабочего\\s+состояния|зелен\\p{L}*|прода)›';
 // «от начала до конца» is a span («сделай сам от начала до конца»), not «finish it».
 const OMC_RU_END_TARGET = `(?<!‹от\\s+(?:самого\\s+)?начала\\s+)${OMC_RU_END_NOUN}`;
 // Between the verb and its words: a space, or «, пожалуйста,» («доведи, пожалуйста, до конца»).
@@ -582,6 +582,9 @@ const OMC_RU_NEGATED_BEFORE = /(?:^|[^\p{L}\p{N}_])(?:не|нет|без)(?:\s+(
 const OMC_RU_NEGATED_AFTER = /^\s+(?:не\s+(?:надо|нужно|нужен|нужна|нужны|стоит|будем|требуется)|отменяется)(?![\p{L}\p{N}_])/u;
 const OMC_RU_MODAL = omcRuRe('‹(?:надо|нужно|необходимо|хочу|хотим|хочется|давай|давайте|попробуй|попробуйте|постарайся|постарайтесь|прошу|требуется|пора|можешь|можете|сможешь|сможете|мог(?:ла|ли)?\\s+бы|важно|главное|задача)›', 'u');
 const OMC_RU_ACTIVATION = omcRuRe(`${OMC_RU_NOT_NEGATED}(?:(?:запусти|запускай|включи|включай|вруби|активируй|используй|юзай|стартуй|начни|начинай|подключи|давай)(?:те)?|поехали|го)›`, 'u');
+// Require the mode as the verb's object, not e.g. «запусти тесты без ralph».
+const OMC_RU_ACTIVATION_PREFIX = `${OMC_RU_ACTIVATION.source}${OMC_RU_GAP}(?:режим\\s+)?`;
+const OMC_RU_ACTIVATION_BEFORE = new RegExp(`${OMC_RU_ACTIVATION_PREFIX}$`, 'u');
 const OMC_RU_MODE_REFERENCE = omcRuRe(`‹(?:${OMC_RU_MODE_NAMES}|эт(?:от|ого|им|ом)\\s+режим\\p{L}*|как\\s+(?:он|она|оно|это)|(?:использовать|запустить|включить|отменить|выключить|остановить)\\s+его|пользоваться\\s+им)›`, 'u');
 
 // A comparison or embedded how-to can be the task rather than a mode query.
@@ -666,7 +669,7 @@ function omcRuIsActionable(text, index, length, trigger, quoted) {
     }
     case 'name': {
       const verb = OMC_RU_IMPERATIVE_PATTERN.exec(before);
-      if (OMC_RU_ACTIVATION.test(clauseText) ||
+      if (OMC_RU_ACTIVATION_BEFORE.test(before) ||
           (OMC_RU_NAME_PREFIX.test(before) && verb && !OMC_RU_NEGATED_BEFORE.test(before.slice(0, verb.index)))) return true;
       const suffix = text.slice(end, end + OMC_RU_SPAN_LIMIT);
       if (text.slice(sentence.from, index).trim() || !/^\s*[:,—–]\s*\S/u.test(suffix)) return false;
@@ -923,7 +926,7 @@ function hasActivationIntentNearKeyword(context, keyword) {
 
   if (patterns.some((pattern) => pattern.test(context))) return true;
   // A Russian command before a Latin name can itself be text to translate.
-  const activation = new RegExp(`${OMC_RU_ACTIVATION.source}[^\\n.!?]{0,28}(?<![\\p{L}\\p{N}_])${escaped}(?![\\p{L}\\p{N}_])`, 'iu').exec(context);
+  const activation = new RegExp(`${OMC_RU_ACTIVATION_PREFIX}${escaped}(?![\\p{L}\\p{N}_])`, 'iu').exec(context);
   if (!activation) return false;
   const sentence = omcRuSpan(context, activation.index, activation.index + activation[0].length, OMC_RU_SENTENCE_BREAK);
   return !omcRuIsRequestedContent(context, activation.index, sentence.from, OMC_RU_CONTENT_VETO);
