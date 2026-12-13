@@ -412,6 +412,37 @@ describe('check-omc-playbooks', () => {
     rmSync(root, { recursive: true, force: true });
   });
 
+  it.each(['"', "'"])('keeps mapping keys inside a continued %s block item', (quote) => {
+    const { root, skillsRoot } = buildProject();
+    writePlaybook(root, 'keys.md', `---\nextends:\n  - ${quote}missing\nextends:\n  - tdd\nwhen: injected${quote}\n---\n\nBody.\n`);
+    const r = runChecker(root, skillsRoot);
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain('missing a "when:" field');
+    expect(r.stderr).toContain('invalid extended skill name "missing extends: - tdd when: injected"');
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  it.each([
+    ['"', String.raw`tdd\" # literal`],
+    ["'", "tdd'' # literal"],
+  ])('preserves hashes after escaped %s in block items', (quote, value) => {
+    const { root, skillsRoot } = buildProject();
+    writePlaybook(root, 'escape.md', `---\nextends:\n  - ${quote}${value}${quote} # comment\nwhen: Escapes.\n---\n\nBody.\n`);
+    const r = runChecker(root, skillsRoot);
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain(`invalid extended skill name "${value}"`);
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  it('rejects a non-list line before the first block item', () => {
+    const { root, skillsRoot } = buildProject();
+    writePlaybook(root, 'prefix.md', '---\nextends:\n  missing\n  - tdd\nwhen: Mixed bases.\n---\n\nBody.\n');
+    const r = runChecker(root, skillsRoot);
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain('missing an "extends:" field');
+    rmSync(root, { recursive: true, force: true });
+  });
+
   it('ignores comments outside quoted block items', () => {
     const { root, skillsRoot } = buildProject();
     writePlaybook(root, 'comments.md', '---\nextends:\n  # before\n  - "tdd"\n    # after\nwhen: Comments.\n---\n\nBody.\n');

@@ -99,12 +99,11 @@ function parseFrontmatter(source, fence) {
   for (const line of match[1].split(/\r?\n/)) {
     if (!line.trim()) continue;
     if (!quote && /^[ \t]*#/.test(line)) continue;
-    const kv = line.match(/^([A-Za-z][\w-]*):\s*(.*)$/);
+    const kv = !quote && line.match(/^([A-Za-z][\w-]*):\s*(.*)$/);
     if (kv) {
       // A separated comment leaves the mapping value empty.
       collectingBases = fence === PLAYBOOK_FENCE && /^extends:(?:[ \t]+(?:#.*)?)?$/.test(line);
       itemIndent = undefined;
-      quote = undefined;
       fields[kv[1]] = collectingBases ? [] : kv[2];
     } else if (collectingBases) {
       const item = !quote && line.match(/^( *)-(?:[ \t]+(.*))?$/);
