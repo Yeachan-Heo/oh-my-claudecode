@@ -629,6 +629,10 @@ def session_dependent(piece, runs, program, directories, named, moved, shell_kno
     guard writes (`"$AUDIT"`, `$DIR/audit`); a word with something else after it is read as before. A piece that holds blanks is a quoted command
     (read as one), one that still holds a `$` has a parameter that is not decided here."""
     path = msys_drive(os.path.expanduser(os.path.expandvars(piece)))   # (a Git Bash drive is the drive it names: msys_drive, as in word_files)
+    # Git Bash mounts the session's temporary directory here. The guard's TEMP
+    # need not be the hook's, so comparing against a drive-relative root is unsafe.
+    if os.name == 'nt' and re.match(r'^/tmp(?:[/\\]|$)', path, re.IGNORECASE):
+        raise ScanIncomplete('command uses a Git Bash /tmp path whose Windows directory only the hook session knows')
     if not path or len(path) > MAX_PATH_CHARS or '\0' in path or any(c.isspace() for c in path) or path[0] == '-' or re.match(r'[^/\\$]*=', path):
         return False   # (an option, or a NAME=value word: the value after the `=` is a piece of its own; `${NAME=word}` and `${NAME:=word}` are no such word)
     key = name_key
