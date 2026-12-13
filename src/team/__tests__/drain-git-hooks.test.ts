@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 
 import type { GitFixture } from './helpers/git-fixture.js';
@@ -110,6 +110,46 @@ describe('Team drain Git hook configuration', () => {
     expect(readFileSync(join(merger, 'observed'), 'utf8')).toBe('first\n');
     expect(existsSync(join(merger, 'old/a.txt'))).toBe(false);
   });
+
+  it.skipIf(process.platform !== 'linux').each([false, true])('reclaims only owned nested shallow fetch locks (replacement: %s)', async replacement => {
+    const { repoRoot, leaderBranch } = config;
+    git(repoRoot, 'commit', '--allow-empty', '-qm', 'second generation');
+    const clone = join(repoRoot, '..', 'shallow');
+    const merger = join(repoRoot, '..', 'shallow-merger');
+    git(repoRoot, 'clone', '--depth=1', `file://${repoRoot}`, clone);
+    git(clone, 'worktree', 'add', '--force', merger, leaderBranch);
+    const hooks = join(clone, '.git/hooks');
+    const lock = join(clone, '.git/shallow.lock');
+    const blocker = join(hooks, 'block-pack');
+    writeFileSync(blocker, '#!/bin/sh\ntouch "$0.ready"\nsleep 6\n', { mode: 0o755 });
+    const hook = join(hooks, 'post-index-change');
+    writeFileSync(hook, [
+      '#!/bin/sh',
+      `git fetch --deepen=1 --upload-pack="git -c uploadpack.packObjectsHook=${blocker} upload-pack" origin ${leaderBranch} &`,
+      'fetch=$!',
+      `while ! test -f "${blocker}.ready"; do kill -0 "$fetch" || exit 1; sleep .01; done`,
+      'kill -STOP "$fetch"',
+      'wait "$fetch"',
+    ].join('\n'), { mode: 0o755 });
+    const runner = createDrainGit(Date.now() + 2000, merger, `refs/heads/${leaderBranch}`);
+    try {
+      await expect(runner.git(merger, 'read-tree', 'HEAD')).rejects.toBeInstanceOf(DrainTimeout);
+      expect(existsSync(blocker + '.ready')).toBe(true);
+      expect(existsSync(lock)).toBe(true);
+      if (replacement) {
+        unlinkSync(lock);
+        writeFileSync(lock, 'other fetch');
+      }
+    } finally {
+      await runner.dispose();
+    }
+    if (replacement) {
+      expect(readFileSync(lock, 'utf8')).toBe('other fetch');
+      return;
+    }
+    expect(existsSync(lock)).toBe(false);
+    git(clone, 'fetch', '--deepen=1', 'origin', leaderBranch);
+  }, 10000);
 
   it('suppresses automatic maintenance in a fetch launched by a merge hook', async () => {
     const { repoRoot } = config;

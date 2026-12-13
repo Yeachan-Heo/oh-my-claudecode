@@ -250,6 +250,44 @@ describe('Team drain Git operations', () => {
     expect(ancestryStatus(sha)).toBe(1);
   });
 
+  it('recovers interrupted checkout candidates on restart without moving tracked or unrelated files', async () => {
+    const initial = await start();
+    const merger = initial.getState().mergerWorktreePath;
+    await drain(initial);
+    const dir = git(merger, 'rev-parse', '--absolute-git-dir');
+    const base = fixture.getBranchSha(config.leaderBranch);
+    const name = 'omc-drain-ABC123';
+    const scratch = join(dir, name);
+    const lock = join(dir, 'index.lock');
+    const owner = spawnSync('git', ['--version']).pid;
+    mkdirSync(scratch);
+    writeFileSync(join(scratch, 'owner'), JSON.stringify({ host: hostname(), pid: owner, name }));
+    writeFileSync(join(scratch, 'git-pid'), String(owner));
+    writeFileSync(join(scratch, 'index'), readFileSync(join(dir, 'index')));
+    writeFileSync(join(scratch, 'checkout.json'), JSON.stringify({
+      base, candidates: ['pending.txt', 'README.md'],
+    }));
+    linkSync(join(scratch, 'owner'), lock);
+    writeFileSync(join(merger, 'pending.txt'), 'interrupted checkout with concurrent edits\n');
+    writeFileSync(join(merger, 'README.md'), '# tracked local edits\n');
+    writeFileSync(join(merger, 'notes.txt'), 'unrelated untracked notes\n');
+
+    const restarted = await start();
+    expect(restarted.getState().mergerWorktreePath).toBe(merger);
+    expect(existsSync(join(merger, 'pending.txt'))).toBe(false);
+    const saved = readdirSync(dirname(merger)).filter(entry => entry.startsWith('merger-interrupted-'));
+    expect(saved).toHaveLength(1);
+    const recovered = join(dirname(merger), saved[0]);
+    expect(readdirSync(recovered)).toEqual(['pending.txt']);
+    expect(readFileSync(join(recovered, 'pending.txt'), 'utf8')).toBe('interrupted checkout with concurrent edits\n');
+    expect(readFileSync(join(merger, 'README.md'), 'utf8')).toBe('# tracked local edits\n');
+    expect(readFileSync(join(merger, 'notes.txt'), 'utf8')).toBe('unrelated untracked notes\n');
+    expect(git(merger, 'diff', '--cached', '--name-only', base)).toBe('');
+    expect(existsSync(lock)).toBe(false);
+    expect(existsSync(scratch)).toBe(false);
+    expect(await drain(restarted)).toEqual({ unmerged: [] });
+  });
+
   it.runIf(process.platform === 'linux')('reclaims a zombie-only Git group but preserves a live one', async () => {
     const handle = await start();
     const merger = handle.getState().mergerWorktreePath;

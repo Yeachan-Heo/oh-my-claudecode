@@ -12,13 +12,22 @@ import { killProcessTree } from '../platform/process-utils.js';
 export class DrainTimeout extends Error {}
 export type DrainGit = (cwd: string, ...args: string[]) => Promise<string>;
 
-function recoverDrainIndex(scratch: string, dir: string): void {
+function recoverDrainIndex(scratch: string, dir: string, activeMerger?: string): void {
   // An interrupted drain from a private Git directory may still have its
   // split-index backing files there. New drains use the worktree's own files.
   for (const entry of readdirSync(scratch, { withFileTypes: true })) {
     if (!entry.isFile() || !/^sharedindex\.(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(entry.name)) continue;
     const target = join(dir, entry.name);
     if (!existsSync(target)) linkSync(join(scratch, entry.name), target);
+  }
+  const journal = join(scratch, 'checkout.json');
+  if (existsSync(journal)) {
+    const { base, candidates } = JSON.parse(readFileSync(journal, 'utf8'));
+    const merger = activeMerger ?? dirname(resolve(dir, readFileSync(join(dir, 'gitdir'), 'utf8').trimEnd()));
+    if (!recoverCheckout(scratch, merger, base, candidates) && !activeMerger) {
+      // Leave the journal and private index intact for the next restart.
+      throw new Error('Cannot verify interrupted checkout index');
+    }
   }
   renameSync(join(scratch, 'index'), join(dir, 'index'));
 }
@@ -350,6 +359,41 @@ function exited(pid: number, group = false): boolean {
   return found;
 }
 
+// A shallow fetch holds this lock open during pack transfer, before any
+// reference transaction. Require a writable descriptor in our Git group.
+function captureShallowLock(scratch: string, group: number): void {
+  if (process.platform !== 'linux') return;
+  try {
+    const lock = join(commonDir(dirname(scratch)), 'shallow.lock');
+    const target = lstatSync(lock, { bigint: true, throwIfNoEntry: false });
+    if (!target?.isFile() || !target.ino) return;
+    for (const id of readdirSync('/proc')) {
+      if (!/^\d+$/.test(id)) continue;
+      const proc = `/proc/${id}`;
+      try {
+        const stat = readFileSync(`${proc}/stat`, 'utf8');
+        if (Number(stat.slice(stat.lastIndexOf(')') + 2).split(' ')[2]) !== group ||
+            readFileSync(`${proc}/comm`, 'utf8').trim() !== 'git') continue;
+        for (const fd of readdirSync(`${proc}/fd`)) {
+          const open = statSync(`${proc}/fd/${fd}`, { bigint: true, throwIfNoEntry: false });
+          if (open?.ino !== target.ino || open.dev !== target.dev) continue;
+          const flags = /^flags:\s+([0-7]+)/m.exec(readFileSync(`${proc}/fdinfo/${fd}`, 'utf8'));
+          if (!flags || !(parseInt(flags[1], 8) & 3)) continue;
+          const pin = join(scratch, 'shallow.lock');
+          linkSync(lock, pin);
+          const pinned = lstatSync(pin, { bigint: true });
+          if (pinned.ino !== target.ino || pinned.dev !== target.dev) unlinkSync(pin);
+          return;
+        }
+      } catch {
+        // Processes may exit or deny inspection.
+      }
+    }
+  } catch {
+    // Never prevent cancellation or remove an unverifiable lock.
+  }
+}
+
 // The exclusive link to our owner record reserves Git's index.lock name.
 function releaseReservation(scratch: string, leaderLock?: string): void {
   const owner = join(scratch, 'owner');
@@ -357,7 +401,7 @@ function releaseReservation(scratch: string, leaderLock?: string): void {
   if (sameFile(owner, lock)) {
     if (leaderLock) {
       releaseRefPins(scratch);
-      for (const name of ['packed-refs.new', 'packed-refs.lock']) {
+      for (const name of ['packed-refs.new', 'packed-refs.lock', 'shallow.lock']) {
         const path = join(commonDir(dirname(scratch)), name);
         if (sameFile(join(scratch, name), path)) unlinkSync(path);
       }
@@ -402,7 +446,8 @@ export function recoverDrainReservation(dir: string, leaderRef: string): void {
 // incoming Git path. A blocked path cannot be a new checkout file.
 function checkoutFile(root: string, name: string): string | undefined {
   const parts = name.split('/');
-  if (parts.some(part => !part || part === '.' || part === '..')) return;
+  if (parts.some(part => !part || part === '.' || part === '..' ||
+      (process.platform === 'win32' && /[\\:]/.test(part)))) return;
   let parent = root;
   for (const part of parts.slice(0, -1)) {
     parent = join(parent, part);
@@ -429,6 +474,23 @@ function setAsideCheckout(merger: string, additions: string[]): void {
   if (saved) console.warn(`[team/merge-orchestrator] Interrupted checkout files preserved in ${saved}`);
 }
 
+function recoverCheckout(scratch: string, merger: string, base: string, candidates: string[]): boolean {
+  // Refreshing stat data may rewrite the index before checkout. For sets too
+  // large for Windows argv, query additions relative to the verified base.
+  const query = Buffer.byteLength(candidates.join('\0')) + candidates.length * 3 < 24_000
+    ? ['--literal-pathspecs', 'ls-files', '-z', '--', ...candidates]
+    : ['diff-index', '--cached', '--no-renames', '--name-only', '--diff-filter=A', '-z', base, '--'];
+  const files = spawnSync('git', ['-c', 'core.fsmonitor=false', ...query], {
+    cwd: merger, env: { ...process.env, GIT_OPTIONAL_LOCKS: '0', GIT_TERMINAL_PROMPT: '0', GIT_INDEX_FILE: join(scratch, 'index') },
+    encoding: 'utf8', windowsHide: true, timeout: 100, killSignal: 'SIGKILL',
+    maxBuffer: 16 * 1024 * 1024,
+  });
+  if (files.error || files.status !== 0) return false;
+  const tracked = new Set(files.stdout.split('\0'));
+  setAsideCheckout(merger, candidates.filter(name => !tracked.has(name)));
+  return true;
+}
+
 /** Drain serializes Git commands. One timer covers both the mutex wait and every child. */
 export function createDrainGit(deadline: number, mergerPath: string, leaderRef: string) {
   const env = {
@@ -439,7 +501,6 @@ export function createDrainGit(deadline: number, mergerPath: string, leaderRef: 
   let scratch: string | undefined;
   let additions: string[] = [];
   let checkoutBase = '';
-  let checkout: string[] = [];
   let active: ChildProcessWithoutNullStreams | undefined;
   let windows: ReturnType<typeof startWindowsDrainGit> | undefined;
   let expired = false;
@@ -455,6 +516,7 @@ export function createDrainGit(deadline: number, mergerPath: string, leaderRef: 
       if (!active?.pid) return resolve('drain-timeout');
       const child = active;
       const pid = active.pid;
+      if (scratch) captureShallowLock(scratch, pid);
       // Let Git remove its index lock. Hooks can close their pipes and ignore TERM,
       // so finish the group even when Git exits before the escalation timer.
       const force = () => {
@@ -615,11 +677,13 @@ export function createDrainGit(deadline: number, mergerPath: string, leaderRef: 
         return !stat || (stat.isDirectory() && emptyDirectoryTree(path));
       });
       if (replaceable.length) {
-        checkout = replaceable;
+        const journal = join(indexDir, 'checkout.json');
+        writeFileSync(journal + '.tmp', JSON.stringify({ base: checkoutBase, candidates: replaceable }));
+        renameSync(journal + '.tmp', journal);
         try {
           return await invoke();
         } finally {
-          if (!expired) checkout = [];
+          if (!expired) unlinkSync(journal);
         }
       }
     }
@@ -633,26 +697,7 @@ export function createDrainGit(deadline: number, mergerPath: string, leaderRef: 
     try {
       const dir = dirname(scratch);
       if (!sameFile(join(scratch, 'owner'), join(dir, 'index.lock'))) return;
-      if (checkout.length) {
-        // Refreshing stat data rewrites the index even before checkout.
-        // Query literal candidates only. For sets too large for Windows
-        // argv, only additions to the verified base can match candidates.
-        const query = Buffer.byteLength(checkout.join('\0')) + checkout.length * 3 < 24_000
-          ? ['--literal-pathspecs', 'ls-files', '-z', '--', ...checkout]
-          : ['diff-index', '--cached', '--no-renames', '--name-only', '--diff-filter=A', '-z', checkoutBase, '--'];
-        const files = spawnSync('git', [
-          '-c', 'core.fsmonitor=false', ...query,
-        ], {
-          cwd: mergerPath, env: { ...env, GIT_INDEX_FILE: join(scratch, 'index') },
-          encoding: 'utf8', windowsHide: true, timeout: 100, killSignal: 'SIGKILL',
-          maxBuffer: 16 * 1024 * 1024,
-        });
-        if (!files.error && files.status === 0) {
-          const tracked = new Set(files.stdout.split('\0'));
-          setAsideCheckout(mergerPath, checkout.filter(name => !tracked.has(name)));
-        }
-      }
-      renameSync(join(scratch, 'index'), join(dir, 'index'));
+      recoverDrainIndex(scratch, dir, mergerPath);
     } finally {
       releaseReservation(scratch, expired ? leaderLock : undefined);
     }
