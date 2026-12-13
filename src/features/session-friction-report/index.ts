@@ -1,6 +1,6 @@
 import { execFileSync } from 'child_process';
 import { createReadStream } from 'fs';
-import { basename, dirname, join, normalize, resolve } from 'path';
+import { basename, dirname, join, normalize, relative, resolve, sep } from 'path';
 import { createInterface } from 'readline';
 import { resolveToWorktreeRoot, validateSessionId, validateWorkingDirectory } from '../../lib/worktree-paths.js';
 import { listJsonFiles, listSessionArtifacts, sessionIdentity, type SessionTarget } from '../session-artifacts.js';
@@ -342,11 +342,23 @@ function recordSession(
   return { stats, timestamp };
 }
 
+function isIncidentalTranscript(target: SessionFile, projectFilter?: string): boolean {
+  if (!projectFilter) return false;
+  if (target.sourceType === 'legacy-transcript') return true;
+  if (target.sourceType !== 'project-transcript') return false;
+
+  // Before open, the encoded project directory is the only available identity.
+  const projects = join(getClaudeConfigDir(), 'projects');
+  const [directory] = relative(projects, target.filePath).split(sep);
+  return !matchesProjectFilter(directory, encodeProjectPath(projectFilter));
+}
+
 async function scanJsonlTarget(target: SessionFile, sessions: Map<string, MutableSessionStats>, filters: ScanFilters): Promise<void> {
   const sidechainFile = basename(dirname(target.filePath)) === 'subagents';
   const input = createReadStream(target.filePath, { encoding: 'utf-8' });
   const reader = createInterface({ input, crlfDelay: Infinity });
   const lastTimestamps = new Map<string, string>();
+  let matched = false;
 
   try {
     for await (const rawLine of reader) {
@@ -360,6 +372,7 @@ async function scanJsonlTarget(target: SessionFile, sessions: Map<string, Mutabl
 
       const session = recordSession(target, record, sessions, filters, target.mtimeMs);
       if (!session) continue;
+      matched = true;
       const { stats, timestamp } = session;
       updateIdleGap(stats, lastTimestamps.get(stats.sessionId), timestamp);
       if (timestamp) lastTimestamps.set(stats.sessionId, timestamp);
@@ -393,8 +406,8 @@ async function scanJsonlTarget(target: SessionFile, sessions: Map<string, Mutabl
       }
     }
   } catch (error) {
-    // Skip unreadable transcripts without masking errors in record processing.
-    if (error !== input.errored) throw error;
+    // Never return partial results for a known match or mask processing errors.
+    if (error !== input.errored || matched || !isIncidentalTranscript(target, filters.projectFilter)) throw error;
   } finally {
     reader.close();
   }

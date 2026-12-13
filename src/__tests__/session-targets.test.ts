@@ -148,6 +148,16 @@ describe('session targets', () => {
     await expect(run()).rejects.toMatchObject({ code: 'ENOENT', syscall: 'open', path });
   });
 
+  it.each(['current', 'all', 'Other.Project'])('report propagates vanished matching transcripts for %s', async (project) => {
+    const dir = project === 'Other.Project'
+      ? join(config, 'projects', encodeProjectPath(join(root, 'other.project')))
+      : projectDir;
+    const path = join(dir, 'gone.jsonl');
+    writeSession(path, 'gone');
+    await removeAfterDiscovery(path);
+    await expect(generateSessionFrictionReport({ project })).rejects.toMatchObject({ code: 'ENOENT', syscall: 'open', path });
+  });
+
   it('skips an invalid lone JSON file without stat even when project roots share an encoded directory', async () => {
     vi.mocked(encodeProjectPath).mockReturnValue(encodeProjectPath(cwd));
     mkdirSync(projectDir, { recursive: true });
