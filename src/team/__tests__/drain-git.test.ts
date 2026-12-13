@@ -378,7 +378,7 @@ describe('Team drain Git operations', () => {
     expect(ancestryStatus(sha)).toBe(0);
   });
 
-  it.each(['reset', 'ORIG_HEAD', 'leader ref', 'nested ref', 'nested ref options', 'nested bookkeeping ref', 'nested alias', 'nested replace', 'nested push', 'nested packed deletion', 'nested packed creation', 'nested packed foreign lock', 'nested pin prefix', 'fetch', 'merge', 'merge checkout', 'merge checkout refresh', 'merge checkout limited buffer'])(
+  it.each(['reset', 'ORIG_HEAD', 'leader ref', 'nested ref', 'nested ref options', 'nested bookkeeping ref', 'nested alias', 'nested replace', 'nested push', 'nested packed deletion', 'nested packed creation', 'nested packed foreign lock', 'nested packed shell alias foreign lock', 'nested pin prefix', 'fetch', 'merge', 'merge checkout', 'merge checkout empty directory', 'merge checkout oversized names', 'merge checkout refresh', 'merge checkout limited buffer'])(
     'bounds Git %s by the remaining drain budget and preserves the worker for restart',
     async (step) => {
       const { repoRoot, leaderBranch } = config;
@@ -393,6 +393,16 @@ describe('Team drain Git operations', () => {
       await handle.registerWorker(worker.name);
       await handle.registerWorker('worker-2');
       const checkout = step.startsWith('merge checkout');
+      const emptyDirectory = step === 'merge checkout empty directory';
+      const oversized = step === 'merge checkout oversized names';
+      const additionalNames = oversized
+        ? Array.from({ length: 200 }, (_, index) => `b-${String(index).padStart(3, '0')}-${'x'.repeat(120)}.txt`)
+        : [];
+      if (oversized) {
+        expect(Buffer.byteLength(additionalNames.join('\0'))).toBeGreaterThan(24_000);
+        for (const name of additionalNames) writeFileSync(join(worker.worktreePath, name), `addition ${name}\n`);
+        git(worker.worktreePath, 'add', '--all');
+      }
       if (checkout) await fixture.commitFile(worker.name, 'a-first.txt', 'first\n');
       const sha = await fixture.commitFile(worker.name, checkout ? 'z-slow.bin' : 'pending.txt', 'pending work\n');
       const queued = await fixture.commitFile('worker-2', 'queued.txt', 'queued work\n');
@@ -404,7 +414,8 @@ describe('Team drain Git operations', () => {
       const newBlob = replace ? git(repoRoot, 'rev-parse', `${queued}:queued.txt`) : '';
       const bookkeeping = ['nested bookkeeping ref', 'nested alias'].includes(step) || step.startsWith('nested packed ');
       const packedDeletion = step === 'nested packed deletion';
-      const foreign = step === 'nested packed foreign lock';
+      const shellAlias = step === 'nested packed shell alias foreign lock';
+      const foreign = step === 'nested packed foreign lock' || shellAlias;
       const packedCreation = step === 'nested packed creation' || foreign;
       const pinPrefix = step === 'nested pin prefix';
       const bookkeepingRef = foreign ? 'refs/tags/bookkeeping' : 'refs/heads/bookkeeping';
@@ -456,6 +467,7 @@ describe('Team drain Git operations', () => {
             '[ "$(git rev-parse --git-path hooks/)" -ef "$(dirname "$0")" ] || exit 1',
             pinPrefix ? `NESTED_UPDATE=1 git update-ref refs/heads/x-pin/y ${sha} || exit 1` : '',
             push ? `NESTED_UPDATE=1 git push origin HEAD:${bookkeepingRef}`
+              : shellAlias ? "NESTED_UPDATE=1 git -c alias.pack='!git pack-refs --no-prune' pack"
               : foreign ? 'NESTED_UPDATE=1 git pack-refs --no-prune'
               : packedCreation ? 'NESTED_UPDATE=1 git -c alias.pack="pack-refs --all" pack'
               : replace ? `NESTED_UPDATE=1 git replace ${oldBlob} ${newBlob}` : packedDeletion
@@ -474,12 +486,17 @@ describe('Team drain Git operations', () => {
         writeFileSync(pidFile + '.filter', [
           '#!/bin/sh', 'cat',
           checkout ? 'grep -q "^first" a-first.txt || exit 1' : '',
+          oversized ? `test -f '${additionalNames[additionalNames.length - 1]}' || exit 1` : '',
           forceKill,
         ].join('\n'), { mode: 0o755 });
         git(repoRoot, 'config', 'filter.slow.smudge', 'exec "$OMC_TEST_PID_FILE.filter"');
         writeFileSync(join(merger, '.gitattributes'), (checkout ? 'z-slow.bin' : 'README.md') + ' filter=slow\n');
         if (checkout) writeFileSync(join(merger, 'notes.txt'), 'untracked notes\n');
         else rmSync(join(merger, 'README.md'));
+        if (emptyDirectory) {
+          mkdirSync(join(merger, 'a-first.txt'));
+          expect(readdirSync(join(merger, 'a-first.txt'))).toEqual([]);
+        }
         if (step === 'merge checkout refresh') installGitHook('post-checkout', 'touch -t 200001010000 README.md');
       } else {
         writeFileSync(pidFile + '.upload', [
@@ -501,9 +518,13 @@ describe('Team drain Git operations', () => {
 
       // Scale down the real Git stdout limit instead of committing 16 MiB of paths.
       const launch = childProcess.spawnSync;
-      const limit = step === 'merge checkout limited buffer'
-        ? vi.spyOn(childProcess, 'spawnSync').mockImplementation((cmd, args, options) =>
-          launch(cmd, args, options?.env?.GIT_INDEX_FILE ? { ...options, maxBuffer: 4 } : options))
+      let queriedDiffIndex = false;
+      const limit = step === 'merge checkout limited buffer' || oversized
+        ? vi.spyOn(childProcess, 'spawnSync').mockImplementation((cmd, args, options) => {
+          if (cmd === 'git' && args?.includes('diff-index')) queriedDiffIndex = true;
+          return launch(cmd, args, step === 'merge checkout limited buffer' && options?.env?.GIT_INDEX_FILE
+            ? { ...options, maxBuffer: 4 } : options);
+        })
         : undefined;
       if (limit) syncBuiltinESMExports();
       const startTime = Date.now();
@@ -520,6 +541,7 @@ describe('Team drain Git operations', () => {
         }
       });
       const elapsed = Date.now() - startTime;
+      if (oversized) expect(queriedDiffIndex).toBe(true);
       if (foreign) {
         expect(readFileSync(nestedLock, 'utf8')).toBe('other writer\n');
         rmSync(nestedLock);
@@ -575,6 +597,11 @@ describe('Team drain Git operations', () => {
         const saved = readdirSync(dirname(merger)).filter(name => name.startsWith('merger-interrupted-'));
         expect(saved).toHaveLength(1);
         expect(readFileSync(join(dirname(merger), saved[0], 'a-first.txt'), 'utf-8').trim()).toBe('first');
+        for (const name of additionalNames) {
+          expect(existsSync(join(merger, name))).toBe(false);
+          expect(readFileSync(join(dirname(merger), saved[0], name), 'utf-8')).toBe(`addition ${name}\n`);
+        }
+        expect(readFileSync(join(merger, 'README.md'), 'utf-8')).toBe('# test repo\n');
         expect(readFileSync(join(merger, 'notes.txt'), 'utf-8')).toBe('untracked notes\n');
       }
       if (step === 'reset' || checkout) git(repoRoot, 'config', '--unset-all', 'filter.slow.smudge');
@@ -631,6 +658,8 @@ describe('Team drain Git operations', () => {
       if (checkout) {
         expect(git(repoRoot, 'show', leaderRef + ':a-first.txt')).toBe('first');
         expect(git(repoRoot, 'show', leaderRef + ':z-slow.bin')).toBe('pending work');
+        for (const name of additionalNames) expect(readFileSync(join(merger, name), 'utf-8')).toBe(`addition ${name}\n`);
+        expect(readFileSync(join(merger, 'README.md'), 'utf-8')).toBe('# test repo\n');
         expect(readFileSync(join(merger, 'notes.txt'), 'utf-8')).toBe('untracked notes\n');
       }
       expect(git(merger, 'diff', '--cached', '--name-only', 'HEAD')).toBe('');

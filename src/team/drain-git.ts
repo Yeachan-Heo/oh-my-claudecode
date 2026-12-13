@@ -109,6 +109,13 @@ track_writer() {
         done
         export OMC_DRAIN_NESTED=1
         export OMC_DRAIN_WRITER="$command_name"
+        # Shell aliases launch Git outside this shim. Trace2 propagates
+        # the actual command hierarchy to hooks even with output discarded.
+        if [ -z "$command_name" ]; then
+          case "$GIT_TRACE2" in
+            ''|0|false) export GIT_TRACE2=/dev/null ;;
+          esac
+        fi
         exec git "$@" ;;
     esac
   done
@@ -125,6 +132,9 @@ exec git "$@"
   }
   input="$scratch/transaction-$$"
   cat > "$input" || exit 1
+  if [ "$OMC_DRAIN_NESTED" = 1 ] && [ -z "$OMC_DRAIN_WRITER" ]; then
+    OMC_DRAIN_WRITER=\${GIT_TRACE2_PARENT_NAME##*/}
+  fi
   while read -r old new name; do
     # Packing creates the store before any separate loose-ref prune
     # transactions. Even an existing loose lock belongs to another writer.
@@ -465,12 +475,15 @@ export function createDrainGit(deadline: number, mergerPath: string, leaderRef: 
     const proxy = installDrainHooks(hooks, scratch, leaderRef, leaderLock)?.split(sep).join('/');
     const invoke = () => run(cwd, args, undefined, proxy);
     if (args[0] === 'merge' && args[1] === '--no-ff') {
-      const missing = additions.filter(name => {
+      const replaceable = additions.filter(name => {
         const path = checkoutFile(cwd, name);
-        return path && !lstatSync(path, { throwIfNoEntry: false });
+        if (!path) return false;
+        const stat = lstatSync(path, { throwIfNoEntry: false });
+        // Git can replace an empty directory with an incoming file.
+        return !stat || (stat.isDirectory() && readdirSync(path).length === 0);
       });
-      if (missing.length) {
-        checkout = missing;
+      if (replaceable.length) {
+        checkout = replaceable;
         try {
           return await invoke();
         } finally {
