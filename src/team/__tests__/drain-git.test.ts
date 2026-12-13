@@ -380,7 +380,7 @@ describe('Team drain Git operations', () => {
 
   it.each([
     'reset', 'ORIG_HEAD', 'leader ref', 'nested ref', 'nested ref options', 'nested bookkeeping ref',
-    'nested alias', 'nested replace', 'nested push', 'nested packed deletion', 'nested packed creation',
+    'nested alias', 'nested absolute alias', 'nested replace', 'nested push', 'nested packed deletion', 'nested packed creation',
     'nested packed foreign lock', 'nested packed shell alias foreign lock', 'nested packed shell alias trace off',
     'nested pin prefix', 'fetch', 'merge', 'merge checkout', 'merge checkout empty directory',
     'merge checkout nested directories', 'merge checkout oversized names', 'merge checkout refresh',
@@ -421,7 +421,11 @@ describe('Team drain Git operations', () => {
       const replace = step === 'nested replace';
       const oldBlob = replace ? git(repoRoot, 'rev-parse', `${sha}:pending.txt`) : '';
       const newBlob = replace ? git(repoRoot, 'rev-parse', `${queued}:queued.txt`) : '';
-      const bookkeeping = ['nested bookkeeping ref', 'nested alias'].includes(step) || step.startsWith('nested packed ');
+      const bookkeeping = ['nested bookkeeping ref', 'nested alias', 'nested absolute alias'].includes(step) || step.startsWith('nested packed ');
+      if (step === 'nested absolute alias') {
+        const executable = git(repoRoot, '-c', 'alias.locate=!command -v git', 'locate');
+        git(repoRoot, 'config', 'alias.record', `!"${executable}" update-ref`);
+      }
       const packedDeletion = step === 'nested packed deletion';
       const shellAlias = step.startsWith('nested packed shell alias');
       if (step === 'nested packed shell alias trace off') vi.stubEnv('GIT_TRACE2', 'off');
@@ -477,6 +481,7 @@ describe('Team drain Git operations', () => {
             '[ "$(git rev-parse --git-path hooks/)" -ef "$(dirname "$0")" ] || exit 1',
             pinPrefix ? `NESTED_UPDATE=1 git update-ref refs/heads/x-pin/y ${sha} || exit 1` : '',
             push ? `NESTED_UPDATE=1 git push origin HEAD:${bookkeepingRef}`
+              : step === 'nested absolute alias' ? `NESTED_UPDATE=1 git record ${nestedRef} ${sha}`
               : shellAlias ? "NESTED_UPDATE=1 git -c alias.pack='!git pack-refs --no-prune' pack"
               : foreign ? 'NESTED_UPDATE=1 git pack-refs --no-prune'
               : packedCreation ? 'NESTED_UPDATE=1 git -c alias.pack="pack-refs --all" pack'

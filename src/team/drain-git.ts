@@ -75,6 +75,11 @@ needs_tracking() {
     esac
     expansion=$(git "$@" config --get "alias.$command_name") || break
     case "$expansion" in
+      # An explicit Git path bypasses the child shim. Classify its
+      # subcommand just like a simple alias, without evaluating the shell.
+      '!/'*/git' '*|'!'?:/*/git' '*) expansion=\${expansion#*/git } ;;
+      '!"'*/git'" '*) expansion=\${expansion#*/git\\" } ;;
+      "!'"*/git"' "*) expansion=\${expansion#*/git\\' } ;;
       '!'*) shell_alias=1; return 1 ;;
     esac
     command_name=
@@ -410,7 +415,7 @@ export function createDrainGit(deadline: number, mergerPath: string, leaderRef: 
     // paths than the runners' bounded stdout. Git commands run serially.
     const paths = indexDir && args[0] === 'diff' && args[1] === '--name-only'
       ? join(indexDir, 'diff-paths') : undefined;
-    if (paths) argv.push('diff', `--output=${paths}`, ...args.slice(1));
+    if (paths) argv.push('diff', `--output=${paths.split(sep).join('/')}`, ...args.slice(1));
     else argv.push(...args);
     try {
       const { status, stdout } = process.platform === 'win32'
