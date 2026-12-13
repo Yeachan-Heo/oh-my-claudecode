@@ -682,12 +682,12 @@ def session_dependent(piece, runs, program, directories, named, moved, shell_kno
     follows a part that may be a file of the guard or a directory that holds one: it starts an NTFS stream of that file and not a PATH separator (stream_colon), so the piece is refused."""
     path = msys_drive(os.path.expanduser(os.path.expandvars(piece)))   # (a Git Bash drive is the drive it names: msys_drive, as in word_files)
     # Git Bash mounts the session's temporary directory at /tmp. The guard's TEMP need not be the hook's, so the directory is not known here, and the path
-    # is refused when what follows /tmp can be the end of the path of a file the guard writes (the rule of a parameter that nothing gives a value to: the
-    # rest after it ends the path of such a file), when it is empty, holds a `..`, a pattern or a parameter. Any other /tmp path names no file of the guard.
+    # match whole components against both the file and its ancestors: a PATH entry or cd can name a directory containing an absent output.
     if os.name == 'nt' and re.match(r'^/tmp(?:[/\\]|$)', path, re.IGNORECASE):
         tail = [n for n in re.split(r'[\\/]+', path[4:]) if n not in ('', '.')]
         suffix = name_key(os.sep.join(n.rstrip('. ') for n in tail))
-        if not tail or '..' in tail or re.search(r'[*?\[$]', suffix) or any(name_key(path_key(out)).endswith(os.sep + suffix) for _label, out in written_files()):
+        part = os.sep + suffix + os.sep
+        if not tail or '..' in tail or re.search(r'[*?\[$]', suffix) or any(part in name_key(path_key(out)) + os.sep for _label, out in written_files()):
             raise ScanIncomplete('command uses a Git Bash /tmp path whose Windows directory only the hook session knows')
     if not path or len(path) > MAX_PATH_CHARS or '\0' in path or any(c.isspace() for c in path) or path[0] == '-' or re.match(r'[^/\\$]*=', path):
         return False   # (an option, or a NAME=value word: the value after the `=` is a piece of its own; `${NAME=word}` and `${NAME:=word}` are no such word)

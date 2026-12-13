@@ -2436,6 +2436,11 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
       writeFileSync(f.cfg, JSON.stringify({ usage_cache: f.cache, pause_file: f.pause, state_file: state, log_file: f.log, settings_file: f.settings }), 'utf8');
       return runSync(GUARD, guardArgs(f, ['--once']));
     };
+    const absent = join(shadow, 'audit.exe');
+    const alias = start('PATH=/tmp/shadow-bin audit.exe', absent);
+    expect(alias.status, `${alias.stdout}${alias.stderr}`).toBe(2);
+    expect(alias.stderr).toContain('Git Bash /tmp');
+    expect(existsSync(absent)).toBe(false);
     // the program is audit in the directory the PATH names by its MSYS form; the guard file is audit there, not yet written: refused before the program
     const r = start(`PATH=${msys}/shadow-bin:/usr/bin audit`, join(shadow, 'audit'));
     expect(r.status, `${msys}: ${r.stdout}${r.stderr}`).toBe(2);
