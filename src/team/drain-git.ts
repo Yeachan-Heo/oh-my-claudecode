@@ -73,6 +73,12 @@ needs_tracking() {
       config|rev-parse|show|log|diff|ls-files|for-each-ref|show-ref|status) return 1 ;;
       pack-refs|update-ref|symbolic-ref|replace|reset|checkout|switch|merge|commit|branch|worktree|rebase|cherry-pick|revert|pull|fetch|push|tag|notes|stash|am) return 0 ;;
     esac
+    # External git-foo commands, like shell aliases, can run several Git
+    # children. Let each child select its own repository and writer.
+    if command -v "git-$command_name" >/dev/null || [ -x "$(git --exec-path)/git-$command_name" ]; then
+      shell_alias=1
+      return 1
+    fi
     expansion=$(git "$@" config --get "alias.$command_name") || break
     case "$expansion" in
       # Git for Windows can select git.exe ahead of the extensionless
@@ -150,6 +156,7 @@ if [ "$shell_alias" = 1 ]; then
   # Put the shim there so each child selects tracking independently.
   export OMC_DRAIN_GIT_PATH="$PATH"
   export OMC_DRAIN_EXEC_PATH="$(git --exec-path)"
+  PATH="$OMC_DRAIN_EXEC_PATH:$PATH"
   exec git --exec-path=${pathArg(bin)} "$@"
 fi
 exec git "$@"
@@ -223,15 +230,22 @@ exec git "$@"
   exec < "$input"
 fi
 `;
-  for (const name of readdirSync(hooks)) {
+  // Git looks up each hook when it fires. A preceding hook can enable,
+  // install or remove a later validator during the same merge.
+  const names = new Set([
+    ...readdirSync(hooks), 'pre-merge-commit', 'prepare-commit-msg', 'commit-msg',
+    'pre-commit', 'post-commit', 'post-merge', 'post-checkout', 'post-index-change',
+    'pre-rebase', 'post-rewrite', 'pre-push', 'applypatch-msg', 'pre-applypatch', 'post-applypatch',
+  ]);
+  for (const name of names) {
     if (!/^[a-z-]+$/.test(name)) continue;
     const original = join(hooks, name);
-    if (!executable(original)) continue;
     const preamble = name === 'reference-transaction' ? capture : '';
     // Git exports its -c overrides to hooks. Nested Git calls in the user's
     // hook must see the caller's configuration, including the real hooks path.
     writeFileSync(join(proxy, name), `#!/bin/sh
-${preamble}if [ "$OMC_DRAIN_NESTED" = 1 ]; then
+${preamble}[ -f ${pathArg(original)} ] && [ -x ${pathArg(original)} ] || exit 0
+if [ "$OMC_DRAIN_NESTED" = 1 ]; then
   # Keep Git's quoting on both sides, including -c added by alias expansion.
   before=\${GIT_CONFIG_PARAMETERS%\\'omc.${marker}-begin\\'*}
   after=\${GIT_CONFIG_PARAMETERS#*\\'omc.${marker}-end\\'=\\'true\\'}

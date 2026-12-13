@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 
 import type { GitFixture } from './helpers/git-fixture.js';
 import { createMergeFixture } from './helpers/merge-fixture.js';
@@ -16,6 +16,40 @@ describe('Team drain Git hook configuration', () => {
     ({ fixture, config } = await setup());
   });
   afterEach(cleanup);
+
+  it('honors a commit-msg veto installed during pre-merge-commit', async () => {
+    const handle = await start();
+    await handle.registerWorker('worker-1');
+    const sha = await fixture.commitFile('worker-1', 'incoming.txt', 'incoming\n');
+    installGitHook('reference-transaction', 'cat >/dev/null');
+    const staged = installGitHook('validator', 'touch "$0.ran"; exit 1');
+    installGitHook('pre-merge-commit', 'mv "${0%/*}/validator" "${0%/*}/commit-msg" || exit 1');
+    expect((await drain(handle)).unmerged).toHaveLength(1);
+    expect(existsSync(join(dirname(staged), 'commit-msg.ran'))).toBe(true);
+    expect(ancestryStatus(sha)).toBe(1);
+  });
+
+  it.skipIf(process.platform !== 'linux')('tracks Git children of external subcommands', async () => {
+    config.drainTimeoutMs = 2000;
+    const handle = await start();
+    await handle.registerWorker('worker-1');
+    await fixture.commitFile('worker-1', 'incoming.txt', 'incoming\n');
+    const command = installGitHook('git-bookkeeping', 'exec git update-ref refs/heads/bookkeeping HEAD');
+    vi.stubEnv('PATH', `${dirname(command)}:${process.env.PATH}`);
+    installGitHook('pre-merge-commit', 'git bookkeeping || exit 1');
+    const transaction = installGitHook('reference-transaction', [
+      '[ "$1" = prepared ] && grep -q " refs/heads/bookkeeping$" || exit 0',
+      '[ "$(cat /proc/$PPID/comm)" = git ] && [ /proc/$PPID/cwd -ef . ] || exit 1',
+      'trap \'[ /proc/$PPID/cwd -ef . ] && kill -CONT "$PPID"\' EXIT',
+      'touch "$0.ready"',
+      'kill -STOP "$PPID"',
+      'sleep 6',
+    ].join('\n'));
+    expect((await drain(handle)).unmerged).toContainEqual({ workerName: 'worker-1', reason: 'drain-timeout' });
+    expect(existsSync(transaction + '.ready')).toBe(true);
+    installGitHook('reference-transaction', 'cat >/dev/null');
+    git(config.repoRoot, 'update-ref', 'refs/heads/bookkeeping', 'HEAD');
+  }, 10000);
 
   it.skipIf(process.platform !== 'linux')('pins a whole prepared update-ref batch before cancellation', async () => {
     config.drainTimeoutMs = 3000;
