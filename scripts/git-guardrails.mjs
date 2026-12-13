@@ -166,9 +166,9 @@ function normalizePowerShell(command, depth = 0) {
       return /[\w.-]/.test(value) ? value : `'${value.replaceAll("'", "'\\''")}'`;
     });
     if (kind === 'double') return depth < 32 ? mapPowerShellString(text, translate, expression) : translate(text);
-    // PowerShell runs the RHS as a pipeline. Strip variable assignments only
+    // PowerShell runs return values and assignment RHSs as pipelines. Strip prefixes only
     // at statement starts, not in command arguments or string literals.
-    return translate(text).replace(
+    return translate(text).replace(/(^|[;(\n])[ \t]*return[ \t]+/gi, '$1 ').replace(
       /(^|[;(\n])(?:[ \t]*\$(?:[\w:]+|\{[^{}\\`]+\})[ \t]*(?:[+*/%-]|\?\?)?=)+/g,
       '$1 ',
     );

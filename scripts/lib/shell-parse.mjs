@@ -894,11 +894,19 @@ export function tokenizePowerShell(src) {
 
 function powerShellBoundaries(s) {
   const n = s.length;
-  const hereAt = (i) => {
+  const hereAt = (i, level = 0) => {
     if (s[i] !== '@' || (s[i + 1] !== "'" && s[i + 1] !== '"')) return null;
     if (!/^[ \t]*\r?\n/.test(s.slice(i + 2, i + 64))) return null;
-    const close = s.indexOf(`\n${s[i + 1]}@`, i + 2);
-    return { end: close < 0 ? n : close + 3, closed: close >= 0 };
+    const expandable = s[i + 1] === '"';
+    const delimiter = `\n${s[i + 1]}@`;
+    // A nested here-string in a subexpression owns its own terminator.
+    for (let k = i + 2; k < n;) {
+      if (s.startsWith(delimiter, k)) return { end: k + 3, closed: true };
+      if (expandable && s.startsWith('$(', k)) k = subexprEnd(k + 2, level + 1);
+      else if (expandable && s[k] === '`' && s[k + 1] !== '\n') k += 2;
+      else k++;
+    }
+    return { end: n, closed: false };
   };
   const commentAt = (i) => {
     if (s.startsWith('<#', i)) {
@@ -918,9 +926,10 @@ function powerShellBoundaries(s) {
     }
     if (s[i] === '#' && (i === 0 || /[\s;|&({]/.test(s[i - 1]))) {
       // An odd run of backticks quotes the separator, keeping # inside the argument.
-      let start = i - 1;
+      const separator = s[i - 1] === '\n' && s[i - 2] === '\r' ? i - 2 : i - 1;
+      let start = separator;
       while (s[start - 1] === '`') start--;
-      if ((i - 1 - start) % 2) return null;
+      if ((separator - start) % 2) return null;
       const e = s.indexOf('\n', i);
       return { end: e < 0 ? n : e, closed: true };
     }
@@ -946,7 +955,7 @@ function powerShellBoundaries(s) {
     while (k < n) {
       const c = s[k];
       if (c === '`') { k += 2; continue; }
-      const here = hereAt(k);
+      const here = hereAt(k, level);
       if (here) { k = here.end; continue; }
       if (c === "'") { const e = s.indexOf("'", k + 1); k = e < 0 ? n : e + 1; continue; }
       if (c === '"') { const e = doubleEnd(k, level); k = e < 0 ? n : e; continue; }
