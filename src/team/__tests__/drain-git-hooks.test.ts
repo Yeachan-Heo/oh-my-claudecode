@@ -63,8 +63,12 @@ describe('Team drain Git hook configuration', () => {
     const refs = Array.from({ length: count }, (_, i) => `refs/heads/check-${i}`);
     for (const ref of refs) git(config.repoRoot, 'update-ref', ref, 'HEAD');
     const lock = join(config.repoRoot, '.git/packed-refs.lock');
-    writeFileSync(lock, 'foreign', { flag: 'wx' });
-    const hook = installGitHook('pre-merge-commit', 'git update-ref --stdin < "$0.batch" || exit 1');
+    // Contend only with verify, not earlier ref transactions during merge setup.
+    const hook = installGitHook('pre-merge-commit', [
+      'lock=$(git rev-parse --git-path packed-refs.lock) || exit 1',
+      '(set -C; printf foreign > "$lock") || exit 1',
+      'git update-ref --stdin < "$0.batch" || exit 1',
+    ].join('\n'));
     writeFileSync(hook + '.batch', refs.map(ref => `verify ${ref} HEAD\n`).join(''));
     const transaction = installGitHook('reference-transaction', [
       '[ "$1" = prepared ] && grep -q " refs/heads/check-0$" || exit 0',
