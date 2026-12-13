@@ -198,7 +198,7 @@ function sanitizeForKeywordDetection(text) {
   const targetBoundary = (_match, offset, source) => {
     let i = offset;
     while (i && /[ \t]/.test(source[i - 1])) i--;
-    return i && /[а-яё]/iu.test(source[i - 1]) ? '""' : '';
+    return i && /[а-яё]/iu.test(source[i - 1]) ? '\uFFFC' : '';
   };
   return stripPastedCommandPayloads(text)
     // 0. Strip HTML/markdown comments before tag stripping
@@ -386,15 +386,18 @@ const OMC_RU_SPAN_LIMIT = 400;
 const OMC_RU_WORD_CHAR = /[\p{L}\p{N}_]/u;
 
 function omcRuSpan(text, start, end, breakPattern) {
+  // Keep dotted identifiers like Node.js inside the clause.
+  const isBreak = (i) => breakPattern.test(text[i]) &&
+    !(text[i] === '.' && OMC_RU_WORD_CHAR.test(text[i - 1] ?? '') && OMC_RU_WORD_CHAR.test(text[i + 1] ?? ''));
   const floor = Math.max(0, start - OMC_RU_SPAN_LIMIT);
   let from = start;
-  while (from > floor && !breakPattern.test(text[from - 1])) from -= 1;
+  while (from > floor && !isBreak(from - 1)) from -= 1;
   if (from === floor) {
     while (from > 0 && from < start && OMC_RU_WORD_CHAR.test(text[from - 1])) from += 1;
   }
   const ceiling = Math.min(text.length, end + OMC_RU_SPAN_LIMIT);
   let to = end;
-  while (to < ceiling && !breakPattern.test(text[to])) to += 1;
+  while (to < ceiling && !isBreak(to)) to += 1;
   if (to === ceiling) {
     while (to > end && to < text.length && OMC_RU_WORD_CHAR.test(text[to]) && OMC_RU_WORD_CHAR.test(text[to - 1])) to -= 1;
   }
@@ -621,7 +624,7 @@ function looksLikeReferenceContent(text) {
   );
 }
 
-function hasActivationIntentNearKeyword(context, keyword) {
+function hasEnglishActivation(context, keyword) {
   const escaped = escapeRegExp((keyword || '').trim());
   if (!escaped) return false;
 
@@ -629,7 +632,13 @@ function hasActivationIntentNearKeyword(context, keyword) {
     new RegExp(`\\b(?:use|run|start|enable|activate|invoke|trigger|launch)\\b[^\\n]{0,28}\\b${escaped}\\b`, 'i'),
     new RegExp(`\\b(?:fix|debug|investigate|resolve|handle|patch|address)\\b[^\\n]{0,28}\\b(?:issue|bug|problem|error)\\b[^\\n]{0,12}\\b(?:with|in)\\s+\\b${escaped}\\b`, 'i'),
   ];
-  if (patterns.some((pattern) => pattern.test(context))) return true;
+  return patterns.some((pattern) => pattern.test(context));
+}
+
+function hasActivationIntentNearKeyword(context, keyword) {
+  if (hasEnglishActivation(context, keyword)) return true;
+  const escaped = escapeRegExp((keyword || '').trim());
+  if (!escaped) return false;
 
   // A Russian activation verb before an English mode name («запусти ralph»,
   // «включи autopilot»); a negated verb («не запускай ralph») does not count.
@@ -835,8 +844,11 @@ function isInformationalKeywordContext(text, position, keywordLength, keywordTex
   const lineOffset = position - lineBounds.start;
   const checkRussianIntent = omcRuIsModeKeyword(keywordText) &&
     !(hasDirectInvocationPrefix(line, lineOffset) && line.slice(0, lineOffset).trim());
-  const hasInformationalIntent = INFORMATIONAL_INTENT_PATTERNS.some((pattern) => pattern.test(context)) ||
-    (checkRussianIntent && omcRuHasHelpIntent(stripQuotedSpans(context)));
+  // Mask before scanning so quoted punctuation cannot split a clause.
+  const masked = checkRussianIntent && text.replace(QUOTED_SPAN_PATTERN, match => ' '.repeat(match.length));
+  const clause = checkRussianIntent && omcRuSpan(masked, position, position + keywordLength, /[.!?;\n…]/u);
+  const russianHelp = clause && omcRuHasHelpIntent(masked.slice(clause.from, clause.to));
+  const hasInformationalIntent = russianHelp || INFORMATIONAL_INTENT_PATTERNS.some((pattern) => pattern.test(context));
   const questionOutsideQuotes = stripQuotedSpans(text);
   const keywordInsideQuotes = isWithinQuotedSpan(text, position);
   const hasExecutionDirective = /\b(?:fix|debug|investigate|resolve|handle|patch|address|implement|build)\b/i.test(context);
@@ -933,9 +945,7 @@ function isInformationalKeywordContext(text, position, keywordLength, keywordTex
     }
     // An explanation can mention "npm run build". Only help preceding this
     // keyword in the same clause overrides the execution shortcut.
-    if (checkRussianIntent && hasInformationalIntent && omcRuHasHelpIntent(stripQuotedSpans(
-      text.slice(omcRuSpan(text, position, position, /[.!?;\n…]/u).from, position),
-    ))) {
+    if (russianHelp && omcRuHasHelpIntent(masked.slice(clause.from, position))) {
       return true;
     }
     if (hasActivationIntent && hasExecutionDirective) {
@@ -944,8 +954,9 @@ function isInformationalKeywordContext(text, position, keywordLength, keywordTex
     if (hasInformationalIntent && STRONG_HELP_QUERY_PATTERN.test(context)) {
       return true;
     }
-    // Preserve mixed-language commands, but not help queries like «как запустить ralph?».
-    if (checkRussianIntent && (!hasActivationIntent || hasInformationalIntent) &&
+    // Russian modal infinitives also occur in questions. Bare-question
+    // detection already exempts Russian imperatives and polite requests.
+    if (checkRussianIntent && (!hasActivationIntent || hasInformationalIntent || !hasEnglishActivation(context, keywordText)) &&
         !hasConversationalInvocationNearKeyword(text, position, keywordLength, keywordText) &&
         omcRuIsBareQuestion(text, position, keywordLength)) {
       return true;

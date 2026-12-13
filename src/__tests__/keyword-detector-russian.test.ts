@@ -117,6 +117,20 @@ describe('keyword detector: Russian informational guard', () => {
 
 describe.each([SCRIPT_PATH, join(root, 'templates', 'hooks', 'keyword-detector.mjs')])('Russian command boundaries in %s', (script) => {
   it.each([
+    'почему нужно запустить ralph?',
+    'объясни, почему для Node.js нужно запустить ralph',
+  ])('does not execute an embedded modal request: %s', (prompt) => {
+    expect(detectedModes(prompt, script)).toEqual([]);
+  });
+
+  it.each([
+    'Посмотри src/foo.ts; use autopilot to fix "the error"',
+    'что такое ralph?; затем запусти autopilot',
+  ])('preserves a separate activation clause: %s', (prompt) => {
+    expect(detectedModes(prompt, script)).toEqual(['AUTOPILOT']);
+  });
+
+  it.each([
     'запусти ralph-startup.mjs',
     'запусти ralph-loop',
     'запусти ralph.mjs',
