@@ -130,6 +130,11 @@ function guardMessage(label, activeMode) {
 // across commands. Keep escaped punctuation literal, not shell syntax.
 const PS_ESCAPES = { '0': '\0', a: '\x07', b: '\b', e: '\x1b', f: '\f', n: '\n', r: '\r', t: '\t', v: '\v' };
 const quoteDoubleLiteral = value => /["$`\\]/.test(value) ? '\\' + value : value;
+function decodePowerShellEscape(escaped) {
+  if (escaped.length === 1) return PS_ESCAPES[escaped] ?? escaped;
+  const point = Number.parseInt(escaped.slice(2, -1), 16);
+  return point <= 0x10ffff ? String.fromCodePoint(point) : UNDECODED;
+}
 function normalizePowerShell(command, depth = 0) {
   const expression = body => normalizePowerShell(body, depth + 1);
   return tokenizePowerShell(command).map(({ kind, text, closed }) => {
@@ -144,18 +149,19 @@ function normalizePowerShell(command, depth = 0) {
       if (kind === 'here-single') return `'${body.replaceAll("'", "'\\''")}'`;
       // Quote the dollar before decoding an escaped opening parenthesis:
       // only mapPowerShellString should introduce executable substitutions.
-      const literal = part => part.replace(/`(.)|\$(?=`\()|[\\`"]/gs, (token, escaped) =>
-        quoteDoubleLiteral(PS_ESCAPES[escaped] ?? escaped ?? token));
+      const literal = part => part.replace(/`(u\{[\da-fA-F]{1,6}\}|.)|\$(?=`)|[\\`"]/gs, (token, escaped) =>
+        quoteDoubleLiteral(escaped ? decodePowerShellEscape(escaped) : token));
       return `"${depth < 32 ? mapPowerShellString(body, literal, expression) : literal(body)}"`;
     }
-    const translate = part => part.replace(/`\r?\n|`(.)|\\|\$\{[^{}\\`]*\}|[{}]/gs, (token, escaped) => {
+    const translate = part => part.replace(/`\r?\n|`(u\{[\da-fA-F]{1,6}\}|.)|\\|\$(?=`)|\$\{[^{}\\`]*\}|[{}]/gs, (token, escaped) => {
       // Script blocks delimit commands even without spaces. Leave braced
       // variables, quoted text and backtick-escaped braces intact.
       if (token.startsWith('${')) return token;
+      if (token === '$') return quoteDoubleLiteral(token);
       if (token === '{' || token === '}') return kind === 'code' ? ' ; ' : token;
       if (token === '\\') return '\\\\';
       if (!escaped) return '';
-      const value = PS_ESCAPES[escaped] ?? escaped;
+      const value = decodePowerShellEscape(escaped);
       if (kind === 'double') return quoteDoubleLiteral(value);
       return /[\w.-]/.test(value) ? value : `'${value.replaceAll("'", "'\\''")}'`;
     });
