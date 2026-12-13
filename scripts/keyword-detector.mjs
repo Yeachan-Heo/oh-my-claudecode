@@ -495,8 +495,12 @@ function omcRuSpan(text, start, end, breakPattern) {
 // («autopilot сейчас активен?», «ralph уже работает?») only mentions the mode.
 function omcRuIsBareQuestion(text, position, length) {
   const sentence = omcRuSpan(text, position, position + length, OMC_RU_SENTENCE_BREAK);
-  if (!text.slice(sentence.to, sentence.to + 2).includes('?')) return false;
-  const body = text.slice(sentence.from, sentence.to).replace(/ё/g, 'е');
+  let terminal = sentence.to;
+  while (/[.!…]/u.test(text[terminal] ?? '')) terminal++;
+  if (text[terminal] !== '?') return false;
+  // A negated imperative isn't a request; keep any independent affirmative verb.
+  const body = text.slice(sentence.from, sentence.to).replace(/ё/g, 'е')
+    .replace(/(?<![\p{L}\p{N}_])не\s+\p{L}+/gu, phrase => OMC_RU_IMPERATIVE_PATTERN.test(phrase) ? ' ' : phrase);
   return /[а-я]/u.test(body) && !OMC_RU_IMPERATIVE_PATTERN.test(body) && !OMC_RU_POLITE_PATTERN.test(body);
 }
 
