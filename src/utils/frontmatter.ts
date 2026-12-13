@@ -281,6 +281,19 @@ function isCompactKeyColon(text: string, colon: number, inMapping: boolean): boo
   return boundary > 0 && "[{,".includes(text[boundary - 1]);
 }
 
+/** Return the closing quote, or the line length for an unfinished scalar. */
+function quotedEnd(value: string, start: number): number {
+  const quote = value[start];
+  for (let i = start + 1; i < value.length; i++) {
+    if (quote === '"' && value[i] === "\\") i++;
+    else if (value[i] === quote) {
+      if (quote === "'" && value[i + 1] === "'") i++;
+      else return i;
+    }
+  }
+  return value.length;
+}
+
 /**
  * Drop a trailing YAML comment from a one-line value. A `#` starts a comment only
  * at the start of the value or after whitespace, and never inside a quoted scalar,
@@ -288,7 +301,6 @@ function isCompactKeyColon(text: string, colon: number, inMapping: boolean): boo
  * the text before it, so a long value is read in linear time.
  */
 function stripTrailingComment(value: string): string {
-  let quote: "'" | '"' | null = null;
   // Only mappings allow ambiguous compact keys like `?"label"` and `*k:"v"`.
   const flow: string[] = [];
   // The `:` right after the last closed quoted key (`{"k": "v"}`), or -1.
@@ -297,20 +309,6 @@ function stripTrailingComment(value: string): string {
   let tagScan = -1;
   for (let i = 0; i < value.length; i++) {
     const char = value[i];
-    if (quote) {
-      if (quote === '"' && char === "\\") {
-        i++;
-      } else if (char === quote) {
-        if (quote === "'" && value[i + 1] === "'") i++;
-        else {
-          quote = null;
-          let next = i + 1;
-          while (next < value.length && isSpace(value[next])) next++;
-          keyColon = value[next] === ":" ? next : -1;
-        }
-      }
-      continue;
-    }
     if (char === "[" || char === "{") flow.push(char);
     else if (char === "]" || char === "}") flow.pop();
     const inMapping = flow[flow.length - 1] === "{";
@@ -349,7 +347,14 @@ function stripTrailingComment(value: string): string {
         afterQuotedKey = trimEndIndex(rest, rest.length) === 0;
       }
       if (opensScalar(before, inMapping) || afterQuotedKey) {
-        quote = char;
+        const end = quotedEnd(value, i);
+        let next = end + 1;
+        while (next < value.length && isSpace(value[next])) next++;
+        // In `{?": value}`, the quote belongs to the plain key. Only
+        // consume a compact `?"key"` when its closing quote precedes `:`.
+        if (value[i - 1] === "?" && value[next] !== ":") continue;
+        keyColon = value[next] === ":" ? next : -1;
+        i = end;
       }
       continue;
     }

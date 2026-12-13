@@ -649,6 +649,16 @@ describe("parseFrontmatter trailing comments", () => {
     expect(parseFrontmatterAliases(aliases)).toEqual([item, "b # c", "working"]);
   });
 
+  it.each([
+    '{?": value, second: "b # c", third: working}',
+    "{first: true, ?'suffix: value, second: 'b # c'}",
+    '{?"label # x" : "b # c"}',
+    String.raw`{?"escaped \" # x": value}`,
+    "{?'it''s # x': value}",
+  ])("distinguishes literal quotes from compact quoted keys in %s", (value) => {
+    expect(parse(`metadata: ${value} # outside`).metadata).toBe(value);
+  });
+
   it("distinguishes compact map keys from sequence items after nested flows", () => {
     const value = '[{?"label # x": value, *k:"v # z"}, ?", "b # c"]';
     expect(parse(`base: &k name\nmetadata: ${value} # outside`).metadata).toBe(value);
