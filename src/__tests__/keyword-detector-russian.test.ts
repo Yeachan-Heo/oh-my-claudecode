@@ -116,7 +116,10 @@ describe('keyword detector: Russian informational guard', () => {
 });
 
 describe.each([SCRIPT_PATH, join(root, 'templates', 'hooks', 'keyword-detector.mjs')])('Russian command boundaries in %s', (script) => {
-  it.each(['stopomc, пожалуйста?', 'cancelomc, пожалуйста?'])('honors polite cancellation: %s', (prompt) => {
+  it.each([
+    'stopomc, пожалуйста?', 'cancelomc, пожалуйста?',
+    'Пожалуйста, stopomc?', 'Пожалуйста, cancelomc?',
+  ])('honors polite cancellation: %s', (prompt) => {
     expect(detectedModes(prompt, script)).toEqual(['CANCEL']);
   });
 
@@ -132,6 +135,7 @@ describe.each([SCRIPT_PATH, join(root, 'templates', 'hooks', 'keyword-detector.m
     'Почему нужно запустить ralph перед командой "собери проект"?',
     'Почему нужно запустить ralph перед командой «можешь собрать проект»?',
     'Можешь объяснить, почему нужно запустить ralph?',
+    'Можешь починить тесты и объяснить, почему нужно запустить ralph?',
     'Можешь, пожалуйста, объяснить, почему нужно запустить ralph?',
     'Можете рассказать, почему нужно запустить ralph перед npm run build?',
     'почему нужно запустить ralph перед npm run build?',
@@ -146,6 +150,9 @@ describe.each([SCRIPT_PATH, join(root, 'templates', 'hooks', 'keyword-detector.m
     'Посмотри src/foo.ts; use autopilot to fix "the error"',
     'Can you use autopilot to fix тест и объясни, что изменилось?',
     'Можешь использовать autopilot, починить тесты и рассказать о результате',
+    'autopilot: сравни ralph.ts и ralph.js и исправь различия',
+    'autopilot: сравни ralph/src и ralph/lib и исправь различия',
+    'autopilot: пожалуйста, замени «как работает» на «принцип работы»',
     'что такое ralph?; затем запусти autopilot',
   ])('preserves a separate activation clause: %s', (prompt) => {
     expect(detectedModes(prompt, script)).toEqual(['AUTOPILOT']);

@@ -368,19 +368,19 @@ function omcRuIsModeKeyword(keywordText) {
   return OMC_RU_MODE_KEYWORD.test(String(keywordText || '').trim());
 }
 const OMC_RU_INFORMATIONAL_PATTERN = /(?<![\p{L}\p{N}_])(?:что\s+(?:такое|за\s+(?:режим|штука)|значит|означает|делает|умеет|лучше)|как\s+(?:(?:он|она|оно|они|это|этот|эта|режим)\s+)?(?:работает|работают|устроен\p{L}*|пользоваться|использовать|запустить|включить|вызвать|отменить|выключить|остановить|понять)|расскажи(?:те)?\s+(?:(?:мне|нам|подробнее|подробно|немного|вкратце)\s+)*(?:про|о|об|обо)|объясни(?:те)?(?:\s+(?:мне|нам))?[\s,]+(?:что|как|зачем|почему|чем|в\s+ч[её]м|разниц\p{L}*|про|смысл)|в\s+ч[её]м\s+(?:разница|смысл|отличие)|разница\s+между|чем\s+отлича\p{L}*|(?:зачем|для\s+чего)\s+(?:нужен|нужна|нужно|нужны))(?![\p{L}\p{N}_])/u;
-function omcRuHasHelpIntent(text) {
+function omcRuHasHelpIntent(text, modeOffset = text.length) {
   // Drop only a declined explanation completed before the next clause.
-  text = text.replace(/(?<![\p{L}\p{N}_])не\s+(?:(?:нужно|надо|стоит)\s+)?(?:объяснять|объясняй(?:те)?|рассказывать|рассказывай(?:те)?)(?!\p{L})(?:\s*,)?[^,\n]+,/gu, ' ');
+  text = text.replace(/(?<![\p{L}\p{N}_])не\s+(?:(?:нужно|надо|стоит)\s+)?(?:объяснять|объясняй(?:те)?|рассказывать|рассказывай(?:те)?)(?!\p{L})(?:\s*,)?[^,\n]+,/gu, match => ' '.repeat(match.length));
   // Polite questions use infinitives: «можешь объяснить, почему …».
   const explanation = text.search(/(?<![\p{L}\p{N}_])(?:объяснить|рассказать)(?![\p{L}\p{N}_])/u);
   if (explanation >= 0) {
     // A coordinated report after a work request is not its governing action.
     const before = text.slice(0, explanation);
-    const followsWork = /(?:\sи\s+|,\s*)$/u.test(before) && /[а-яё]ть(?!\p{L})/u.test(before);
+    const followsWork = modeOffset < explanation && /(?:\sи\s+|,\s*)$/u.test(before) && /[а-яё]ть(?!\p{L})/u.test(before);
     if (OMC_RU_POLITE_PATTERN.test(before) && !followsWork) return true;
   }
   // Comparing modes asks for help; comparing branches or files is work.
-  const comparison = text.match(/(?<![\p{L}\p{N}_])сравни(?:те)?\s+(?:режимы?\s+)?([\w-]+)/u);
+  const comparison = text.match(/(?<![\p{L}\p{N}_])сравни(?:те)?\s+(?:режимы?\s+)?([\w-]+)(?![\p{L}\p{N}_/\\-]|\.[\p{L}\p{N}_])/u);
   return OMC_RU_INFORMATIONAL_PATTERN.test(text) || Boolean(comparison && omcRuIsModeKeyword(comparison[1]));
 }
 
@@ -843,11 +843,13 @@ function getLeadingRequestLine(text, position, keywordLength, line) {
 }
 
 function isInformationalKeywordContext(text, position, keywordLength, keywordText) {
-  // A polite suffix or follow-up report request still calls for cancellation.
-  if (/^(?:stopomc|cancelomc)$/i.test(keywordText) && !text.slice(0, position).trim()) {
+  // Politeness around a standalone cancellation is not a question about it.
+  if (/^(?:stopomc|cancelomc)$/i.test(keywordText)) {
+    const prefix = text.slice(0, position).trim();
     const suffix = text.slice(position + keywordLength);
-    if (/^(?:\s*,\s*|\s+)пожалуйста\s*[.!?？]*\s*$/iu.test(suffix) ||
-        /^\s+и\s+(?:объясни|расскажи)(?:те)?(?=[\s,])/u.test(suffix)) return false;
+    if (/^пожалуйста\s*,?$/iu.test(prefix) && /^\s*[.!?？]*\s*$/u.test(suffix)) return false;
+    if (!prefix && (/^(?:\s*,\s*|\s+)пожалуйста\s*[.!?？]*\s*$/iu.test(suffix) ||
+        /^\s+и\s+(?:объясни|расскажи)(?:те)?(?=[\s,])/u.test(suffix))) return false;
   }
   const start = Math.max(0, position - INFORMATIONAL_CONTEXT_WINDOW);
   const end = Math.min(text.length, position + keywordLength + INFORMATIONAL_CONTEXT_WINDOW);
@@ -862,7 +864,7 @@ function isInformationalKeywordContext(text, position, keywordLength, keywordTex
   // Quotes and Russian clauses stop at newlines. Keep offsets local so each
   // mention in a pasted transcript doesn't rescan the entire prompt.
   const clause = checkRussianIntent && omcRuSpan(masked, lineOffset, lineOffset + keywordLength, OMC_RU_SENTENCE_BREAK);
-  const russianHelp = clause && omcRuHasHelpIntent(masked.slice(clause.from, clause.to));
+  const russianHelp = clause && omcRuHasHelpIntent(masked.slice(clause.from, clause.to), lineOffset - clause.from);
   const hasInformationalIntent = russianHelp || INFORMATIONAL_INTENT_PATTERNS.some((pattern) => pattern.test(context));
   const keywordInsideQuotes = lineBounds.quotes.has(position);
   const hasExecutionDirective = /\b(?:fix|debug|investigate|resolve|handle|patch|address|implement|build)\b/i.test(context);
@@ -932,7 +934,7 @@ function isInformationalKeywordContext(text, position, keywordLength, keywordTex
     // Russian question with no imperative stays informational.
     if (checkRussianIntent) {
       // «почини тесты и объясни, что изменилось» asks for work before a report.
-      const task = stripQuotedSpans(requestLine);
+      const task = requestLine === line ? masked : getKeywordLine(requestLine, 0).masked;
       // A leading work command can embed a question as its subject.
       const work = requestLine === line
         ? line.slice(lineOffset + keywordLength).replace(/^\s*[:：]?\s*/u, '')
@@ -940,7 +942,7 @@ function isInformationalKeywordContext(text, position, keywordLength, keywordTex
       if (work.search(OMC_RU_IMPERATIVE_PATTERN) === 0 && !work.startsWith('сравни')) return false;
       const report = task.search(OMC_RU_REPORT_PATTERN);
       if (report > 0 && OMC_RU_IMPERATIVE_PATTERN.test(task.slice(0, report))) return false;
-      if (omcRuHasHelpIntent(task) ||
+      if (omcRuHasHelpIntent(task, requestLine === line ? lineOffset : -1) ||
           (omcRuIsBareQuestion(task, 0, 0) && work.search(TASK_ACTION_VERB_PATTERN) !== 0)) return true;
     }
     return INFORMATIONAL_INTENT_PATTERNS.slice(1).some((pattern) => pattern.test(requestLine)) ||
