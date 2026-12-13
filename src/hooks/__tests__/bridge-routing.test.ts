@@ -6,7 +6,7 @@
  * and respects the OMC_SKIP_HOOKS env kill-switch.
  */
 
-import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { describe, it, expect, beforeAll, beforeEach, afterEach, vi } from 'vitest';
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
@@ -56,6 +56,23 @@ function writeCanonicalTeamState(tempDir: string, sessionId: string, teamName: s
 
 describe('processHook - Routing Matrix', () => {
   const originalEnv = process.env;
+
+  // Non-project hook inputs fall back to cwd for session state (#5089).
+  beforeAll(() => {
+    const checkout = process.cwd();
+    const project = mkdtempSync(join(tmpdir(), 'bridge-routing-'));
+    try {
+      execFileSync('git', ['init', '-q'], { cwd: project });
+      process.chdir(project);
+    } catch (error) {
+      rmSync(project, { recursive: true, force: true });
+      throw error;
+    }
+    return () => {
+      process.chdir(checkout);
+      rmSync(project, { recursive: true, force: true, maxRetries: 5 });
+    };
+  });
 
   beforeEach(() => {
     process.env = { ...originalEnv };
