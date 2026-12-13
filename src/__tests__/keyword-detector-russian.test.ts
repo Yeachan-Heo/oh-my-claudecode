@@ -116,8 +116,13 @@ describe('keyword detector: Russian informational guard', () => {
 });
 
 describe.each([SCRIPT_PATH, join(root, 'templates', 'hooks', 'keyword-detector.mjs')])('Russian command boundaries in %s', (script) => {
+  it.each(['stopomc, пожалуйста?', 'cancelomc, пожалуйста?'])('honors polite cancellation: %s', (prompt) => {
+    expect(detectedModes(prompt, script)).toEqual(['CANCEL']);
+  });
+
   it.each([
     'почему нужно запустить ralph?',
+    'почему нужно запустить ralph перед npm run build?',
     'объясни, почему для Node.js нужно запустить ralph',
   ])('does not execute an embedded modal request: %s', (prompt) => {
     expect(detectedModes(prompt, script)).toEqual([]);

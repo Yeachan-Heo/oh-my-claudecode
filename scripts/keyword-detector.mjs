@@ -920,9 +920,12 @@ function getLeadingRequestLine(text, position, keywordLength, line) {
 }
 
 function isInformationalKeywordContext(text, position, keywordLength, keywordText) {
-  // Cancellation is itself the action in «stopomc и объясни, что ...».
-  if (/^(?:stopomc|cancelomc)$/i.test(keywordText) && !text.slice(0, position).trim() &&
-      /^\s+и\s+(?:объясни|расскажи)(?:те)?(?=[\s,])/u.test(text.slice(position + keywordLength))) return false;
+  // A polite suffix or follow-up report request still calls for cancellation.
+  if (/^(?:stopomc|cancelomc)$/i.test(keywordText) && !text.slice(0, position).trim()) {
+    const suffix = text.slice(position + keywordLength);
+    if (/^(?:\s*,\s*|\s+)пожалуйста\s*[.!?？]*\s*$/iu.test(suffix) ||
+        /^\s+и\s+(?:объясни|расскажи)(?:те)?(?=[\s,])/u.test(suffix)) return false;
+  }
   const start = Math.max(0, position - INFORMATIONAL_CONTEXT_WINDOW);
   const end = Math.min(text.length, position + keywordLength + INFORMATIONAL_CONTEXT_WINDOW);
   const context = text.slice(start, end);
@@ -1037,17 +1040,17 @@ function isInformationalKeywordContext(text, position, keywordLength, keywordTex
     if (russianHelp && omcRuHasHelpIntent(masked.slice(clause.from, position))) {
       return true;
     }
-    if (hasActivationIntent && hasExecutionDirective) {
-      return false;
-    }
-    if (hasInformationalIntent && STRONG_HELP_QUERY_PATTERN.test(context)) {
-      return true;
-    }
     // Russian modal infinitives also occur in questions. Bare-question
     // detection already exempts Russian imperatives and polite requests.
     if (checkRussianIntent && (!hasActivationIntent || hasInformationalIntent || !hasEnglishActivation(context, keywordText)) &&
         !hasConversationalInvocationNearKeyword(text, position, keywordLength, keywordText) &&
         omcRuIsBareQuestion(text, position, keywordLength)) {
+      return true;
+    }
+    if (hasActivationIntent && hasExecutionDirective) {
+      return false;
+    }
+    if (hasInformationalIntent && STRONG_HELP_QUERY_PATTERN.test(context)) {
       return true;
     }
     if (hasActivationIntent) {
