@@ -162,6 +162,18 @@ touch "$C/.omc-write-probe" 2>/dev/null && rm -f "$C/.omc-write-probe" && echo "
 - If `node` is missing or fails: CRITICAL - OMC hooks and Ralph cannot run without Node (see https://nodejs.org for installers; nvm/fnm users need Node on the PATH of non-interactive shells)
 - If the config dir is not writable: WARN - Ralph state persistence will fail until it is writable
 
+**Native module for team and graph commands**:
+
+```bash
+S=; for R in "${CLAUDE_PLUGIN_ROOT}" "${OMC_PLUGIN_ROOT:-}"; do [ "${R#*[![:space:]]}" != "$R" ] && [ -f "$R/scripts/omc-doctor.mjs" ] && { S="$R/scripts/omc-doctor.mjs"; break; }; done; [ -n "$S" ] || { R=$(node -p '(require("child_process").spawnSync("npm root -g",{encoding:"utf8",timeout:5000,shell:true}).stdout||"").trim()' 2>/dev/null)/oh-my-claude-sisyphus; [ -f "$R/scripts/omc-doctor.mjs" ] && S="$R/scripts/omc-doctor.mjs"; }; [ -n "$S" ] || { echo "omc-doctor: plugin files not found: scripts/omc-doctor.mjs is missing under CLAUDE_PLUGIN_ROOT, under OMC_PLUGIN_ROOT and in the global npm package, or the variables are unset. Reinstall or update the plugin (omc update, or claude plugin update oh-my-claudecode), restart Claude Code and run the doctor again"; exit 1; }
+node "$S" contained-fs
+```
+
+**Diagnosis**:
+- If it prints `contained-fs: present at <path>`: OK
+- If it prints `contained-fs: missing at <path>`: WARN - `omc team` and graph commands fail until it is built; the next line is the build command for this installation (run it once per installed version; it needs a C compiler and the Node headers)
+- If it prints `contained-fs: unable to locate the OMC package`: WARN - the check could not run
+
 ### Step 6: Check for Stale Plugin Cache
 
 ```bash
@@ -245,6 +257,7 @@ After running all checks, output a report:
 | Legacy Scripts (~/.claude/hooks/) | OK/WARN | ... |
 | CLAUDE.md | OK/INFO/WARN/CRITICAL | ... |
 | Ralph Runtime Prerequisites (Node, config dir) | OK/CRITICAL | ... |
+| Native module (contained-fs) | OK/WARN | ... |
 | Jev configuration (Step 8, only when run) | OK/INFO/WARN | ... |
 | Plugin Cache | OK/WARN | ... |
 | Legacy Agents (~/.claude/agents/) | OK/WARN | ... |

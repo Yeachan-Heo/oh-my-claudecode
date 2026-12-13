@@ -44,6 +44,13 @@ describe('daemon bootstrap', () => {
 
   beforeEach(async () => {
     vi.resetModules();
+    // The daemon resolves its default state paths at import time.
+    process.env.HOME = testDir;
+    process.env.USERPROFILE = testDir;
+    process.env.OMC_HOME = join(testDir, '.omc');
+    process.env.OMC_STATE_DIR = join(testDir, 'state');
+    process.env.CLAUDE_CONFIG_DIR = join(testDir, '.claude');
+    process.env.OMC_CLI_SKIP_PARSE = '1';
     mockSpawn.mockReset();
     mockResolveDaemonModulePath.mockReset();
     mockIsTmuxAvailable.mockReset();
@@ -54,8 +61,43 @@ describe('daemon bootstrap', () => {
   });
 
   afterEach(() => {
+    vi.restoreAllMocks();
     process.env = { ...originalEnv };
     rmSync(testDir, { recursive: true, force: true });
+  });
+
+  it.each([
+    { args: ['--start'], pollIntervalMs: 60000, cadence: /every 60 seconds\b/, verbose: false },
+    { args: ['daemon', 'start'], pollIntervalMs: 60000, cadence: /every 60 seconds\b/, verbose: false },
+    { args: ['daemon', 'start', '--interval', '15'], pollIntervalMs: 15000, cadence: /every 15 seconds\b/, verbose: false },
+    { args: ['daemon', 'start', '-i', '1', '-v'], pollIntervalMs: 1000, cadence: /every 1 second\b/, verbose: true },
+  ])('persists and reports the poll interval for wait $args', async ({ args, pollIntervalMs, cadence, verbose }) => {
+    const { buildProgram } = await import('../../cli/index.js');
+    mockSpawn.mockReturnValue({ pid: 4242, unref: vi.fn() });
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+
+    await buildProgram().parseAsync(['node', 'omc', 'wait', ...args]);
+
+    expect(mockSpawn).toHaveBeenCalledOnce();
+    const configPath = mockSpawn.mock.calls[0]![2].env.OMC_DAEMON_CONFIG_FILE;
+    const config = JSON.parse(readFileSync(configPath, 'utf-8')) as DaemonConfig;
+    expect(config.pollIntervalMs).toBe(pollIntervalMs);
+    expect(config.verbose).toBe(verbose);
+    expect(log).toHaveBeenCalledWith(expect.stringMatching(cadence));
+    expect(log).not.toHaveBeenCalledWith(expect.stringContaining('every minute'));
+  });
+
+  it('does not announce success when wait --start fails to spawn the daemon', async () => {
+    const { buildProgram } = await import('../../cli/index.js');
+    mockSpawn.mockImplementation(() => { throw new Error('spawn failed'); });
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.spyOn(process, 'exit').mockImplementation((code) => { throw new Error(`exit ${code}`); });
+
+    await expect(buildProgram().parseAsync(['node', 'omc', 'wait', '--start'])).rejects.toThrow(/^exit 1$/);
+
+    expect(error).toHaveBeenCalledWith(expect.stringContaining('Failed to start daemon'));
+    expect(log).not.toHaveBeenCalled();
   });
 
   it('uses resolved daemon module path and sanitized child env when starting', () => {

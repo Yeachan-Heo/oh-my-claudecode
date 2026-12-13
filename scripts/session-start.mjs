@@ -1830,7 +1830,7 @@ ${cleanBlock(summary)}
         const notepadContent = readFileSync(notepadPath, 'utf-8');
         // The section ends at the next line that starts with `## `: `###`
         // subheadings and `##` inside a line are part of the Priority Context.
-        const priorityMatch = notepadContent.match(/## Priority Context\n([\s\S]*?)(?=^## [^#]|(?![\s\S]))/m);
+        const priorityMatch = notepadContent.match(/^## Priority Context\r?\n([\s\S]*?)(?=^## [^#]|(?![\s\S]))/m);
         if (priorityMatch && priorityMatch[1].trim()) {
           const priorityContext = priorityMatch[1].trim();
           // Only inject if there's actual content (not just the placeholder comment)
@@ -1838,7 +1838,7 @@ ${cleanBlock(summary)}
           if (cleanContent) {
             messages.push(`<notepad-context>
 [NOTEPAD - Priority Context]
-${cleanBlock(cleanContent)}
+${contextText ? cleanBlock(cleanContent.replace(/\r\n/g, '\n')) : cleanContent}
 </notepad-context>`);
           }
         }

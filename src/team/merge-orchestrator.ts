@@ -9,12 +9,12 @@
 //   - On clean merge: fan-out auto-rebase to every other registered worker, with
 //     the M1 existing-rebase short-circuit, sentinel pause/resume, and M4 dirty
 //     audit on resolution.
-//   - Persist last-observed SHAs atomically so we can resume across restarts.
+//   - Persist last-observed SHAs for diagnostics and reconcile live tips on restart.
 //   - On stop: drain pending merges within drainTimeoutMs and emit a teardown
 //     audit row + leader-inbox audit message for any worker we couldn't merge.
 //
 // Hardening flags wired in:
-//   M1: existing rebase short-circuit (gitdir-aware `rebase-merge`).
+//   M1: existing rebase short-circuit (gitdir-aware).
 //   M3: refuse main/master leader branch.
 //   M4: dirty-tree audit on rebase resolution.
 //   M5: v2 gate via default-on runtime-v2 flag semantics.
@@ -55,7 +55,7 @@
 //      deletes the sentinel is already inside the trust boundary.
 
 import { execFileSync } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync, statSync } from 'node:fs';
 import { mkdir, appendFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 
@@ -72,6 +72,7 @@ import {
   formatRebaseConflictForWorker,
 } from './conflict-mailbox.js';
 import {
+  isHookPaused,
   pauseHookViaSentinel,
   resumeHookViaSentinel,
 } from './worker-commit-cadence.js';
@@ -95,13 +96,12 @@ export interface OrchestratorConfig {
 }
 
 export interface OrchestratorHandle {
-  /** Seed lastSha from the current branch HEAD (no fan-out on first observation). */
-  registerWorker(workerName: string): Promise<void>;
+  /** Reconcile live tips, with an optional base from a worktree created by this startup. */
+  registerWorker(workerName: string, freshWorktreeBaseSha?: string): Promise<void>;
   /** Stop tracking a worker. Idempotent. */
   unregisterWorker(workerName: string): Promise<void>;
   /**
-   * Run a final merge sweep for every worker whose lastSha is newer than what
-   * has been merged, then stop polling. Bounded by drainTimeoutMs.
+   * Stop polling and reconcile every worker's live branch. Bounded by drainTimeoutMs.
    */
   drainAndStop(): Promise<{ unmerged: Array<{ workerName: string; reason: string }> }>;
   /** Run one poll cycle immediately (testing / debugging). */
@@ -129,13 +129,24 @@ interface WorkerEntry {
   workerName: string;
   workerBranch: string;
   workerWorktreePath: string;
-  /** Most-recent SHA we've observed at refs/heads/{branch}. */
+  /** Most recent observation of the named branch. */
   lastObservedSha: string;
-  /** SHA that was actually merged (used by drain to find unmerged). */
-  lastMergedSha: string;
-  /** Backoff multiplier used to slow polling for chronically-failing workers. */
+  /** The leader tip checked against the last observation. */
+  lastCheckedLeaderSha?: string;
+  /** Verified against live refs during this registration. */
+  baseSha?: string;
+  /** Upstream seen during our own rebase, which the worker did not contribute. */
+  rebaseBaseSha?: string;
+  rebase?: { originalSha: string; onto?: string };
   consecutiveFailures: number;
 }
+
+interface WorkerTips {
+  workerSha: string;
+  leaderSha: string;
+}
+
+type PendingReason = 'worker-base-unknown' | 'rebase-in-progress' | 'merge-conflict' | 'drain-timeout';
 
 const DEFAULT_POLL_INTERVAL_MS = 1000;
 const DEFAULT_DRAIN_TIMEOUT_MS = 10000;
@@ -253,34 +264,29 @@ function createMutex(): <T>(fn: () => Promise<T>) => Promise<T> {
 // Git helpers (all sync; mockable via vi.mock('node:child_process'))
 // ---------------------------------------------------------------------------
 
-function gitRevParseHead(repoRoot: string, branch: string): string {
-  return execFileSync('git', ['rev-parse', `refs/heads/${branch}`], {
-    cwd: repoRoot,
+function gitOutput(cwd: string, ...args: string[]): string {
+  return execFileSync('git', args, {
+    cwd,
     encoding: 'utf-8',
     stdio: 'pipe',
     windowsHide: true,
   }).trim();
 }
 
-function gitPath(worktreePath: string, gitPathName: string): string {
-  try {
-    const resolved = execFileSync('git', ['rev-parse', '--git-path', gitPathName], {
-      cwd: worktreePath,
-      encoding: 'utf-8',
-      stdio: 'pipe',
-      windowsHide: true,
-    }).trim();
-    if (resolved) return resolved;
-  } catch {
-    // Fall through to the legacy in-worktree .git directory path. This keeps
-    // unit tests and non-git placeholder worktrees safe while real git
-    // worktrees use Git's own gitdir-aware resolution above.
-  }
-  return join(worktreePath, '.git', gitPathName);
+function gitRevParseHead(repoRoot: string, branch: string): string {
+  const sha = gitOutput(repoRoot, 'rev-parse', `refs/heads/${branch}`);
+  if (!sha) throw new Error(`Could not resolve branch ${branch}`);
+  return sha;
 }
 
-function isRebaseInProgress(worktreePath: string): boolean {
-  return existsSync(gitPath(worktreePath, 'rebase-merge'));
+function rebaseStateDir(worktreePath: string): string | undefined {
+  const gitDir = gitOutput(worktreePath, 'rev-parse', '--absolute-git-dir');
+  if (!gitDir) throw new Error('Could not resolve worktree Git directory');
+  const mergeDir = join(gitDir, 'rebase-merge');
+  if (statSync(mergeDir, { throwIfNoEntry: false })?.isDirectory()) return mergeDir;
+  const applyDir = join(gitDir, 'rebase-apply');
+  // git am uses the same directory with an applying marker.
+  return statSync(join(applyDir, 'rebasing'), { throwIfNoEntry: false }) ? applyDir : undefined;
 }
 
 function isWorktreeRegistered(repoRoot: string, wtPath: string): boolean {
@@ -316,22 +322,12 @@ function ensureMergerWorktree(repoRoot: string, mergerPath: string, leaderBranch
   });
 }
 
-function preflightMergerWorktree(mergerPath: string, leaderBranch: string): void {
-  // Best-effort fetch (ignore failures — offline OK).
+function fetchLeaderBranch(worktreePath: string, leaderBranch: string): void {
   try {
-    execFileSync('git', ['fetch', '--no-tags', 'origin', leaderBranch], {
-      cwd: mergerPath,
-      stdio: 'pipe',
-      windowsHide: true,
-    });
+    gitOutput(worktreePath, 'fetch', '--no-tags', 'origin', leaderBranch);
   } catch {
-    // ignore
+    // Offline repositories can still merge and rebase against local refs.
   }
-  execFileSync('git', ['reset', '--hard', leaderBranch], {
-    cwd: mergerPath,
-    stdio: 'pipe',
-    windowsHide: true,
-  });
 }
 
 // Every unmerged status `git status --porcelain` can report, including
@@ -364,6 +360,8 @@ export async function startMergeOrchestrator(
   const pollIntervalMs = config.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
   const drainTimeoutMs = config.drainTimeoutMs ?? DEFAULT_DRAIN_TIMEOUT_MS;
   const mergerPath = mergerWorktreePathFor(config.repoRoot, config.teamName);
+  const leaderBranchName = config.leaderBranch.replace(/^refs\/heads\//, '');
+  const leaderRef = `refs/heads/${leaderBranchName}`;
 
   // Validate paths stay under the shared OMC team root (defence-in-depth).
   // mergerPath lives under getOmcRoot(...)/team, which in a .omc-workspace
@@ -380,17 +378,7 @@ export async function startMergeOrchestrator(
   // share the common git dir (#3224).
   configureHarnessMergeAttributes(config.repoRoot);
 
-  // Hydrate from persisted state if present (M6).
   const persistedPath = persistedStatePath(config.repoRoot, config.teamName);
-  let persisted: PersistedState = { lastShas: {} };
-  if (existsSync(persistedPath)) {
-    try {
-      const { readFileSync } = await import('node:fs');
-      persisted = JSON.parse(readFileSync(persistedPath, 'utf-8')) as PersistedState;
-    } catch {
-      persisted = { lastShas: {} };
-    }
-  }
   const service = config.serviceGeneration === undefined || config.serviceAttemptId === undefined
     ? undefined : { generation: config.serviceGeneration, attemptId: config.serviceAttemptId };
   const live = liveServiceOwners.get(config.teamName);
@@ -402,9 +390,9 @@ export async function startMergeOrchestrator(
     && liveServiceOwners.get(config.teamName)?.attemptId === service.attemptId;
 
   const workers = new Map<string, WorkerEntry>();
-  const pausedWorkers = new Set<string>(); // workers mid-rebase (cadence paused)
   const mutex = createMutex();
   let stopped = false;
+  let polling = false;
 
   function persistState(): void {
     const payload: PersistedState = {
@@ -413,318 +401,393 @@ export async function startMergeOrchestrator(
       ),
       ...(service ? { service } : {}),
     };
-    atomicWriteJson(persistedPath, payload);
-  }
-
-  async function fanOutRebase(triggeringWorker: string): Promise<void> {
-    for (const other of workers.values()) {
-      if (other.workerName === triggeringWorker) continue;
-      const wtPath = other.workerWorktreePath;
-
-      // M1: existing rebase short-circuit.
-      if (isRebaseInProgress(wtPath)) {
-        await appendEvent(config.repoRoot, config.teamName, {
-          type: 'rebase_skipped_in_progress',
-          worker: other.workerName,
-          reason: 'rebase-already-in-progress',
-        });
-        continue;
-      }
-
-      await appendEvent(config.repoRoot, config.teamName, {
-        type: 'rebase_triggered',
-        worker: other.workerName,
-      });
-
-      // Pause cadence before touching the worktree.
-      await pauseHookViaSentinel(wtPath);
-      pausedWorkers.add(other.workerName);
-
-      // Best-effort fetch.
-      try {
-        execFileSync('git', ['fetch', '--no-tags', 'origin', config.leaderBranch], {
-          cwd: wtPath,
-          stdio: 'pipe',
-          windowsHide: true,
-        });
-      } catch {
-        // offline OK
-      }
-
-      try {
-        execFileSync('git', ['rebase', config.leaderBranch], {
-          cwd: wtPath,
-          stdio: 'pipe',
-          windowsHide: true,
-        });
-        // Clean rebase — resume immediately.
-        await resumeHookViaSentinel(wtPath);
-        pausedWorkers.delete(other.workerName);
-        await appendEvent(config.repoRoot, config.teamName, {
-          type: 'rebase_succeeded',
-          worker: other.workerName,
-        });
-      } catch {
-        // Conflict — leave worktree mid-rebase, parse UU files, deliver mailbox.
-        let conflictingFiles: string[] = [];
-        try {
-          const status = execFileSync('git', ['status', '--porcelain'], {
-            cwd: wtPath,
-            encoding: 'utf-8',
-            stdio: 'pipe',
-            windowsHide: true,
-          });
-          conflictingFiles = parseUUFiles(status);
-        } catch {
-          conflictingFiles = ['(rebase status unavailable)'];
-        }
-
-        const baseSha = (() => {
-          try {
-            return execFileSync('git', ['rev-parse', `refs/heads/${config.leaderBranch}`], {
-              cwd: config.repoRoot,
-              encoding: 'utf-8',
-              stdio: 'pipe',
-              windowsHide: true,
-            }).trim();
-          } catch {
-            return 'unknown';
-          }
-        })();
-
-        const message = formatRebaseConflictForWorker({
-          workerName: other.workerName,
-          workerBranch: other.workerBranch,
-          leaderBranch: config.leaderBranch,
-          conflictingFiles,
-          baseSha,
-          worktreePath: wtPath,
-          observedAt: Date.now(),
-        });
-        try {
-          await appendToInbox(config.teamName, other.workerName, message, config.cwd);
-        } catch {
-          // best-effort — don't crash poller on inbox write failure
-        }
-
-        await appendEvent(config.repoRoot, config.teamName, {
-          type: 'rebase_conflict',
-          worker: other.workerName,
-          data: { conflictingFiles },
-        });
-        // Cadence stays paused. The rebase resolution watcher resumes on
-        // git rebase state removal (M4 audit, then resume).
-      }
-    }
-  }
-
-  async function attemptMergeForWorker(entry: WorkerEntry): Promise<void> {
-    await mutex(async () => {
-      // Snapshot the SHA at the time the lock is taken — this is the merge target.
-      const targetSha = entry.lastObservedSha;
-      await appendEvent(config.repoRoot, config.teamName, {
-        type: 'merge_attempted',
-        worker: entry.workerName,
-        data: { targetSha },
-      });
-
-      try {
-        preflightMergerWorktree(mergerPath, config.leaderBranch);
-      } catch (err) {
-        const reason = err instanceof Error ? err.message : String(err);
-        entry.consecutiveFailures += 1;
-        await appendEvent(config.repoRoot, config.teamName, {
-          type: 'merge_conflict',
-          worker: entry.workerName,
-          reason: `preflight_failed:${reason}`,
-        });
-        return;
-      }
-
-      const conflicts = checkMergeConflicts(
-        entry.workerBranch,
-        config.leaderBranch,
-        mergerPath,
-      );
-
-      if (conflicts.length > 0) {
-        // Deliver merge-conflict mailbox to leader.
-        let mergeBaseSha = 'unknown';
-        try {
-          mergeBaseSha = execFileSync(
-            'git',
-            ['merge-base', config.leaderBranch, entry.workerBranch],
-            { cwd: mergerPath, encoding: 'utf-8', stdio: 'pipe', windowsHide: true },
-          ).trim();
-        } catch {
-          // best-effort
-        }
-
-        const message = formatMergeConflictForLeader({
-          workerName: entry.workerName,
-          workerBranch: entry.workerBranch,
-          leaderBranch: config.leaderBranch,
-          conflictingFiles: conflicts,
-          mergeBaseSha,
-          observedAt: Date.now(),
-        });
-        try {
-          await appendToLeaderInbox(config.teamName, message, config.cwd);
-        } catch {
-          // best-effort
-        }
-        await appendEvent(config.repoRoot, config.teamName, {
-          type: 'merge_conflict',
-          worker: entry.workerName,
-          data: { conflictingFiles: conflicts, mergeBaseSha },
-        });
-        entry.consecutiveFailures += 1;
-        return;
-      }
-
-      // Clean — execute the merge in the merger worktree.
-      const result = mergeWorkerBranch(
-        entry.workerBranch,
-        config.leaderBranch,
-        mergerPath,
-      );
-
-      if (!result.success) {
-        // Race: conflict-detection passed but the actual merge failed (e.g. a new
-        // commit landed). Fall back to the conflict-mailbox path.
-        const message = formatMergeConflictForLeader({
-          workerName: entry.workerName,
-          workerBranch: entry.workerBranch,
-          leaderBranch: config.leaderBranch,
-          conflictingFiles: result.conflicts.length > 0 ? result.conflicts : ['(merge failed after clean check)'],
-          mergeBaseSha: 'unknown',
-          observedAt: Date.now(),
-        });
-        try {
-          await appendToLeaderInbox(config.teamName, message, config.cwd);
-        } catch {
-          // best-effort
-        }
-        await appendEvent(config.repoRoot, config.teamName, {
-          type: 'merge_conflict',
-          worker: entry.workerName,
-          data: { conflictingFiles: result.conflicts },
-        });
-        entry.consecutiveFailures += 1;
-        return;
-      }
-
-      entry.lastMergedSha = targetSha;
-      entry.consecutiveFailures = 0;
-      await appendEvent(config.repoRoot, config.teamName, {
-        type: 'merge_succeeded',
-        worker: entry.workerName,
-        data: { mergeCommit: result.mergeCommit, targetSha },
-      });
-
-      // Clean merge → fan out rebase to other workers.
-      // Skip fan-out after `stopped` is set so a final drain merge cannot race
-      // with `cleanupTeamWorktrees` reaching into other workers' worktrees.
-      if (stopped) return;
-      await fanOutRebase(entry.workerName);
-    });
-  }
-
-  async function runPollOnce(): Promise<void> {
-    if (stopped || !ownsService()) return;
-    for (const entry of workers.values()) {
-      // Apply per-worker exponential backoff: skip ticks based on consecutiveFailures.
-      // Cap so we never fully starve a worker.
-      const skipModulo = Math.min(30, Math.pow(2, entry.consecutiveFailures));
-      if (skipModulo > 1 && pollTickCount % skipModulo !== 0) {
-        continue;
-      }
-
-      // Rebase resolution check (M4): if the worker is paused and the
-      // git rebase state has gone away, audit & resume.
-      if (pausedWorkers.has(entry.workerName)) {
-        if (!isRebaseInProgress(entry.workerWorktreePath)) {
-          // Resolved (--continue or --abort).
-          await handleRebaseResolution(entry);
-          // Fall through — also check for new commits.
-        } else {
-          // Still mid-rebase; don't try to merge this worker's branch yet.
-          continue;
-        }
-      }
-
-      let currentSha: string;
-      try {
-        currentSha = gitRevParseHead(config.repoRoot, entry.workerBranch);
-      } catch (err) {
-        entry.consecutiveFailures += 1;
-        const reason = err instanceof Error ? err.message : String(err);
-        await appendEvent(config.repoRoot, config.teamName, {
-          type: 'commit_observed',
-          worker: entry.workerName,
-          reason: `rev_parse_failed:${reason}`,
-        });
-        continue;
-      }
-
-      if (currentSha && currentSha !== entry.lastObservedSha) {
-        // SHA advanced → record + persist + try to merge.
-        entry.lastObservedSha = currentSha;
-        try {
-          persistState();
-        } catch {
-          // best-effort persistence
-        }
-        await appendEvent(config.repoRoot, config.teamName, {
-          type: 'commit_observed',
-          worker: entry.workerName,
-          data: { sha: currentSha },
-        });
-        try {
-          await attemptMergeForWorker(entry);
-        } catch (err) {
-          entry.consecutiveFailures += 1;
-          const reason = err instanceof Error ? err.message : String(err);
-          await appendEvent(config.repoRoot, config.teamName, {
-            type: 'merge_conflict',
-            worker: entry.workerName,
-            reason: `merge_threw:${reason}`,
-          });
-        }
-      }
-    }
-  }
-
-  async function handleRebaseResolution(entry: WorkerEntry): Promise<void> {
-    pausedWorkers.delete(entry.workerName);
-    // M4: dirty-tree audit before resuming cadence.
     try {
-      const status = execFileSync('git', ['status', '--porcelain'], {
-        cwd: entry.workerWorktreePath,
+      atomicWriteJson(persistedPath, payload);
+    } catch {
+      // Observations on disk are diagnostic. A write failure cannot change eligibility.
+    }
+  }
+
+  function logEvent(event: Omit<OrchestratorEvent, 'ts' | 'team'>): Promise<void> {
+    return appendEvent(config.repoRoot, config.teamName, event).catch(() => undefined);
+  }
+
+  function isCurrentWorker(entry: WorkerEntry): boolean {
+    return ownsService() && workers.get(entry.workerName) === entry;
+  }
+
+  function canProcess(entry: WorkerEntry, deadline?: number): boolean {
+    return isCurrentWorker(entry) && (deadline === undefined ? !stopped : Date.now() < deadline);
+  }
+
+  function isAncestor(ancestor: string, descendant: string): boolean {
+    try {
+      gitOutput(config.repoRoot, 'merge-base', '--is-ancestor', '--', ancestor, descendant);
+      return true;
+    } catch (err) {
+      if ((err as { status?: number }).status === 1) return false;
+      throw err;
+    }
+  }
+
+  function readTips(entry: WorkerEntry): WorkerTips {
+    return {
+      workerSha: gitRevParseHead(config.repoRoot, entry.workerBranch),
+      leaderSha: gitRevParseHead(config.repoRoot, leaderBranchName),
+    };
+  }
+
+  function tipsMatch(entry: WorkerEntry, tips: WorkerTips): boolean {
+    const current = readTips(entry);
+    return current.workerSha === tips.workerSha && current.leaderSha === tips.leaderSha;
+  }
+
+  function observeTip(entry: WorkerEntry, workerSha: string): boolean {
+    if (entry.lastObservedSha === workerSha) return false;
+    entry.lastObservedSha = workerSha;
+    entry.lastCheckedLeaderSha = undefined;
+    persistState();
+    return true;
+  }
+
+  function isInheritedTip(entry: WorkerEntry, workerSha: string): boolean {
+    const inheritedSha = entry.rebaseBaseSha;
+    if (!inheritedSha) return false;
+    try {
+      return isAncestor(workerSha, inheritedSha);
+    } catch (err) {
+      // A reset to a newly verified base can leave the previous rebase target unreachable.
+      const object = execFileSync('git', ['cat-file', '--batch-check'], {
+        cwd: config.repoRoot,
+        input: inheritedSha + '\n',
         encoding: 'utf-8',
         stdio: 'pipe',
         windowsHide: true,
       }).trim();
-      if (status.length > 0) {
-        const dirtyFiles = status
-          .split('\n')
-          .map((l) => l.trim().replace(/^\S+\s+/, ''))
-          .filter((s) => s.length > 0);
-        const audit = `## Auto-commit audit: the following files were modified during rebase pause and will be folded into the next auto-commit:\n${dirtyFiles.map((f) => `- \`${f}\``).join('\n')}`;
+      if (object !== inheritedSha + ' missing') throw err;
+      entry.rebaseBaseSha = undefined;
+      if (entry.baseSha === inheritedSha) entry.baseSha = undefined;
+      return false;
+    }
+  }
+
+  function workerStatus(
+    entry: WorkerEntry,
+    tips: WorkerTips,
+    freshWorktreeBaseSha?: string,
+  ): 'integrated' | 'inherited' | 'eligible' | 'unknown' {
+    const { workerSha, leaderSha } = tips;
+    if (isAncestor(workerSha, leaderSha)) {
+      entry.baseSha = workerSha;
+      entry.consecutiveFailures = 0;
+      return 'integrated';
+    }
+    if (isInheritedTip(entry, workerSha)) return 'inherited';
+    const baseSha = freshWorktreeBaseSha ?? entry.baseSha;
+    if (baseSha && isAncestor(baseSha, workerSha) && isAncestor(baseSha, leaderSha)) {
+      entry.baseSha = baseSha;
+      return 'eligible';
+    }
+    return 'unknown';
+  }
+
+  async function fanOutRebase(triggeringWorker: string): Promise<void> {
+    for (const other of workers.values()) {
+      if (stopped || !ownsService()) return;
+      if (other.workerName === triggeringWorker) continue;
+      const wtPath = other.workerWorktreePath;
+      let pausedHere = false;
+      let rebaseActive = false;
+      try {
+        if (rebaseStateDir(wtPath)) {
+          await logEvent({
+            type: 'rebase_skipped_in_progress',
+            worker: other.workerName,
+            reason: 'rebase-already-in-progress',
+          });
+          continue;
+        }
+        if (other.rebase || isHookPaused(wtPath)) continue;
+
+        const tips = readTips(other);
+        const status = workerStatus(other, tips);
+        if (status !== 'integrated' && status !== 'eligible') continue;
+        await logEvent({ type: 'rebase_triggered', worker: other.workerName });
+
+        if (!canProcess(other) || isHookPaused(wtPath) || rebaseStateDir(wtPath)) continue;
+        await pauseHookViaSentinel(wtPath);
+        pausedHere = true;
+        if (!canProcess(other)) continue;
+        fetchLeaderBranch(wtPath, config.leaderBranch);
+        if (!canProcess(other) || !isHookPaused(wtPath) || rebaseStateDir(wtPath) || !tipsMatch(other, tips)
+            || gitOutput(wtPath, 'symbolic-ref', '--quiet', 'HEAD') !== `refs/heads/${other.workerBranch}`) {
+          continue;
+        }
+
         try {
-          await appendToInbox(config.teamName, entry.workerName, audit, config.cwd);
+          // pre-rebase hooks receive the upstream name. Verify against its snapshot afterward.
+          gitOutput(wtPath, 'rebase', config.leaderBranch);
         } catch {
-          // best-effort
+          const stateDir = rebaseStateDir(wtPath);
+          rebaseActive = Boolean(stateDir);
+          let onto: string | undefined;
+          if (stateDir) {
+            other.rebase = { originalSha: tips.workerSha };
+            try {
+              onto = readFileSync(join(stateDir, 'onto'), 'utf-8').trim();
+              const originalSha = readFileSync(join(stateDir, 'orig-head'), 'utf-8').trim();
+              if (onto === tips.leaderSha && originalSha === tips.workerSha) {
+                other.rebase.onto = onto;
+              }
+            } catch {
+              // A failed or incomplete rebase may not have written both files.
+            }
+          }
+          let conflictingFiles: string[];
+          try {
+            conflictingFiles = parseUUFiles(gitOutput(wtPath, 'status', '--porcelain'));
+          } catch {
+            conflictingFiles = ['(rebase status unavailable)'];
+          }
+          const message = formatRebaseConflictForWorker({
+            workerName: other.workerName,
+            workerBranch: other.workerBranch,
+            leaderBranch: config.leaderBranch,
+            conflictingFiles,
+            baseSha: onto || tips.leaderSha,
+            worktreePath: wtPath,
+            observedAt: Date.now(),
+          });
+          await appendToInbox(config.teamName, other.workerName, message, config.cwd).catch(() => undefined);
+          await logEvent({ type: 'rebase_conflict', worker: other.workerName, data: { conflictingFiles } });
+          continue;
+        }
+
+        other.baseSha = undefined;
+        const rebased = readTips(other);
+        if (rebased.leaderSha === tips.leaderSha && isAncestor(tips.leaderSha, rebased.workerSha)) {
+          other.baseSha = tips.leaderSha;
+          other.rebaseBaseSha = tips.leaderSha;
+        }
+        observeTip(other, rebased.workerSha);
+        other.lastCheckedLeaderSha = undefined;
+        await logEvent({ type: 'rebase_succeeded', worker: other.workerName });
+      } catch {
+        // A ref, worktree, or sentinel check failed. Continue with the other workers.
+      } finally {
+        if (pausedHere && !rebaseActive && canProcess(other)) {
+          try {
+            if (!rebaseStateDir(wtPath)) await resumeHookViaSentinel(wtPath);
+          } catch {
+            // Leave cadence paused when Git's phase is unknown.
+          }
         }
       }
-    } catch {
-      // status failed — proceed without audit
     }
-    await resumeHookViaSentinel(entry.workerWorktreePath);
-    await appendEvent(config.repoRoot, config.teamName, {
-      type: 'rebase_resolved',
-      worker: entry.workerName,
+  }
+
+  async function reportMergeConflict(
+    entry: WorkerEntry,
+    conflictingFiles: string[],
+    mergeBaseSha: string,
+  ): Promise<void> {
+    entry.consecutiveFailures += 1;
+    const message = formatMergeConflictForLeader({
+      workerName: entry.workerName,
+      workerBranch: entry.workerBranch,
+      leaderBranch: config.leaderBranch,
+      conflictingFiles,
+      mergeBaseSha,
+      observedAt: Date.now(),
     });
+    await appendToLeaderInbox(config.teamName, message, config.cwd).catch(() => undefined);
+    await logEvent({
+      type: 'merge_conflict',
+      worker: entry.workerName,
+      data: { conflictingFiles, mergeBaseSha },
+    });
+  }
+
+  async function processWorker(entry: WorkerEntry, deadline?: number): Promise<PendingReason | undefined> {
+    return mutex(async () => {
+      if (!canProcess(entry, deadline)) return 'drain-timeout';
+      const draining = deadline !== undefined;
+      const wtPath = entry.workerWorktreePath;
+      let workerSha: string;
+      try {
+        workerSha = gitRevParseHead(config.repoRoot, entry.workerBranch);
+      } catch (err) {
+        entry.consecutiveFailures += 1;
+        await logEvent({
+          type: 'commit_observed',
+          worker: entry.workerName,
+          reason: `rev_parse_failed:${err instanceof Error ? err.message : String(err)}`,
+        });
+        return 'worker-base-unknown';
+      }
+
+      const wasPaused = entry.rebase !== undefined || isHookPaused(wtPath);
+      const idle = !draining && workerSha === entry.lastObservedSha && !wasPaused;
+      if (idle && workerSha === entry.baseSha) return;
+      try {
+        const tips = { workerSha, leaderSha: gitRevParseHead(config.repoRoot, leaderBranchName) };
+        if (idle && tips.leaderSha === entry.lastCheckedLeaderSha) return;
+
+        if (observeTip(entry, workerSha)) {
+          await logEvent({ type: 'commit_observed', worker: entry.workerName, data: { sha: workerSha } });
+          if (!canProcess(entry, deadline)) return 'drain-timeout';
+          if (!tipsMatch(entry, tips)) return 'worker-base-unknown';
+        }
+
+        if (rebaseStateDir(wtPath)) {
+          if (!entry.rebase) entry.baseSha = undefined;
+          if (isAncestor(workerSha, tips.leaderSha) || isInheritedTip(entry, workerSha)) return;
+          return 'rebase-in-progress';
+        }
+        if (wasPaused) {
+          await handleRebaseResolution(entry, workerSha, deadline);
+          if (!canProcess(entry, deadline)) return 'drain-timeout';
+          if (!tipsMatch(entry, tips)) return 'worker-base-unknown';
+          if (isHookPaused(wtPath) || rebaseStateDir(wtPath)) return 'rebase-in-progress';
+        }
+
+        const status = workerStatus(entry, tips);
+        if (status === 'integrated' || status === 'inherited' || (status === 'unknown' && !draining)) {
+          entry.lastCheckedLeaderSha = tips.leaderSha;
+          return status === 'unknown' ? 'worker-base-unknown' : undefined;
+        }
+
+        if (status === 'eligible') {
+          await logEvent({ type: 'merge_attempted', worker: entry.workerName, data: { targetSha: workerSha } });
+          if (!tipsMatch(entry, tips) || gitOutput(mergerPath, 'symbolic-ref', '--quiet', 'HEAD') !== leaderRef) {
+            return 'worker-base-unknown';
+          }
+        }
+        if (!canProcess(entry, deadline)) return 'drain-timeout';
+
+        // The conflict preview reads attributes from the merger worktree.
+        if (status === 'eligible') {
+          gitOutput(mergerPath, 'reset', '--hard', leaderRef);
+        } else {
+          // Refresh the scratch index and files without writing the shared leader ref.
+          gitOutput(mergerPath, 'read-tree', '--reset', '-u', tips.leaderSha);
+        }
+
+        // Check the same commits even for unknown work, so drain can hand off actual conflicts.
+        const conflicts = checkMergeConflicts(workerSha, tips.leaderSha, mergerPath);
+        if (conflicts.length > 0) {
+          if (!tipsMatch(entry, tips)) return 'worker-base-unknown';
+          if (status === 'eligible' && rebaseStateDir(wtPath)) return 'rebase-in-progress';
+          const mergeBaseSha = gitOutput(config.repoRoot, 'merge-base', '--', tips.leaderSha, workerSha);
+          entry.lastCheckedLeaderSha = tips.leaderSha;
+          await reportMergeConflict(entry, conflicts, mergeBaseSha || 'unknown');
+          return draining && !tipsMatch(entry, tips) ? 'worker-base-unknown' : 'merge-conflict';
+        }
+        if (status === 'unknown') return 'worker-base-unknown';
+
+        fetchLeaderBranch(mergerPath, config.leaderBranch);
+        if (rebaseStateDir(wtPath)) return 'rebase-in-progress';
+        if (isHookPaused(wtPath) || !tipsMatch(entry, tips)
+            || gitOutput(mergerPath, 'symbolic-ref', '--quiet', 'HEAD') !== leaderRef) {
+          return 'worker-base-unknown';
+        }
+        if (!canProcess(entry, deadline)) return 'drain-timeout';
+
+        // Checkout can run a hook. Check the worker phase again at the actual merge.
+        const result = mergeWorkerBranch(entry.workerBranch, config.leaderBranch, mergerPath, {
+          ...tips,
+          canMerge: () => !isHookPaused(wtPath) && !rebaseStateDir(wtPath)
+            && gitOutput(mergerPath, 'symbolic-ref', '--quiet', 'HEAD') === leaderRef
+            && canProcess(entry, deadline),
+        });
+        if (!result) {
+          if (!canProcess(entry, deadline)) return 'drain-timeout';
+          return rebaseStateDir(wtPath) ? 'rebase-in-progress' : 'worker-base-unknown';
+        }
+        if (!result.success) {
+          entry.lastCheckedLeaderSha = tips.leaderSha;
+          const files = result.conflicts.length ? result.conflicts : ['(merge failed after clean check)'];
+          await reportMergeConflict(entry, files, 'unknown');
+          return draining && !tipsMatch(entry, tips) ? 'worker-base-unknown' : 'merge-conflict';
+        }
+
+        // A post-merge hook can undo the merge before Git returns.
+        entry.baseSha = undefined;
+        const mergedLeaderSha = gitRevParseHead(config.repoRoot, leaderBranchName);
+        if (!isAncestor(workerSha, mergedLeaderSha)) return 'worker-base-unknown';
+        entry.baseSha = workerSha;
+        entry.consecutiveFailures = 0;
+        await logEvent({
+          type: 'merge_succeeded',
+          worker: entry.workerName,
+          data: { mergeCommit: result.mergeCommit, targetSha: workerSha },
+        });
+
+        if (!canProcess(entry, deadline)) return 'drain-timeout';
+        if (draining) {
+          const current = readTips(entry);
+          observeTip(entry, current.workerSha);
+          if (!isAncestor(current.workerSha, current.leaderSha)) return 'worker-base-unknown';
+          entry.baseSha = current.workerSha;
+        } else {
+          await fanOutRebase(entry.workerName);
+        }
+        return undefined;
+      } catch (err) {
+        entry.consecutiveFailures += 1;
+        await logEvent({
+          type: 'merge_conflict',
+          worker: entry.workerName,
+          reason: `git_check_failed:${err instanceof Error ? err.message : String(err)}`,
+        });
+        return 'worker-base-unknown';
+      }
+    });
+  }
+
+  async function handleRebaseResolution(entry: WorkerEntry, workerSha: string, deadline?: number): Promise<void> {
+    const rebase = entry.rebase;
+    if (rebase && workerSha !== rebase.originalSha) {
+      entry.baseSha = undefined;
+      try {
+        if (rebase.onto && isAncestor(rebase.onto, workerSha)) {
+          entry.baseSha = rebase.onto;
+          entry.rebaseBaseSha = rebase.onto;
+        }
+      } catch {
+        // An unverified tip can still resume cadence once Git leaves the rebase.
+      }
+    }
+    entry.rebase = undefined;
+    // Audit dirty files before cadence can include them in an auto-commit.
+    try {
+      const status = gitOutput(entry.workerWorktreePath, 'status', '--porcelain');
+      const dirtyFiles = status.split('\n').map((line) => line.trim().replace(/^\S+\s+/, '')).filter(Boolean);
+      if (dirtyFiles.length > 0) {
+        const audit = `## Auto-commit audit: the following files were modified during rebase pause and will be folded into the next auto-commit:\n${dirtyFiles.map((f) => `- \`${f}\``).join('\n')}`;
+        await appendToInbox(config.teamName, entry.workerName, audit, config.cwd).catch(() => undefined);
+      }
+    } catch {
+      // Status failed. Resume cadence if Git confirms there is no active rebase.
+    }
+    if (!canProcess(entry, deadline) || rebaseStateDir(entry.workerWorktreePath)) return;
+    await resumeHookViaSentinel(entry.workerWorktreePath);
+    await logEvent({ type: 'rebase_resolved', worker: entry.workerName });
+  }
+
+  async function runPollOnce(): Promise<void> {
+    if (stopped || polling || !ownsService()) return;
+    polling = true;
+    try {
+      for (const entry of workers.values()) {
+        if (stopped || !ownsService()) break;
+        // Cap per-worker exponential backoff so failures never starve a worker.
+        const skipModulo = Math.min(30, Math.pow(2, entry.consecutiveFailures));
+        if (pollTickCount % skipModulo === 0) await processWorker(entry);
+      }
+    } finally {
+      polling = false;
+    }
   }
 
   // ----- Polling driver -----
@@ -741,48 +804,40 @@ export async function startMergeOrchestrator(
 
   // ----- Public handle -----
   return {
-    async registerWorker(workerName: string): Promise<void> {
-      if (!ownsService()) return;
-      if (workers.has(workerName)) return;
+    async registerWorker(workerName: string, freshWorktreeBaseSha?: string): Promise<void> {
+      if (stopped || !ownsService() || workers.has(workerName)) return;
       const workerBranch = getBranchName(config.teamName, workerName);
-      // Defence-in-depth: reject worker branch names that could be misread as
-      // flags by git (e.g. `--upload-pack=foo`). `getBranchName` is supposed to
-      // produce safe names, but we re-validate here so any future change to
-      // the naming scheme can't accidentally bypass this guard.
       validateBranchName(workerBranch);
-      const wtPath = getWorktreePath(config.repoRoot, config.teamName, workerName);
-      let seedSha = persisted.lastShas[workerName] ?? '';
-      if (!seedSha) {
-        try {
-          seedSha = gitRevParseHead(config.repoRoot, workerBranch);
-        } catch {
-          seedSha = '';
-        }
-      }
-      workers.set(workerName, {
+      const workerWorktreePath = getWorktreePath(config.repoRoot, config.teamName, workerName);
+      const entry: WorkerEntry = {
         workerName,
         workerBranch,
-        workerWorktreePath: wtPath,
-        lastObservedSha: seedSha,
-        lastMergedSha: seedSha,
+        workerWorktreePath,
+        lastObservedSha: '',
         consecutiveFailures: 0,
-      });
+      };
       try {
-        persistState();
+        entry.lastObservedSha = gitRevParseHead(config.repoRoot, workerBranch);
+        if (!rebaseStateDir(workerWorktreePath)) {
+          const leaderSha = gitRevParseHead(config.repoRoot, leaderBranchName);
+          const status = workerStatus(
+            entry,
+            { workerSha: entry.lastObservedSha, leaderSha },
+            freshWorktreeBaseSha,
+          );
+          // Leave any eligible work observed during registration for the first poll.
+          if (status !== 'eligible') entry.lastCheckedLeaderSha = leaderSha;
+        }
       } catch {
-        // best-effort
+        // A live tip can be reconciled on a later poll or drain when Git is readable.
       }
+      workers.set(workerName, entry);
+      persistState();
     },
 
     async unregisterWorker(workerName: string): Promise<void> {
       if (!ownsService()) return;
-      workers.delete(workerName);
-      pausedWorkers.delete(workerName);
-      try {
-        persistState();
-      } catch {
-        // best-effort
-      }
+      if (workers.delete(workerName)) persistState();
     },
 
     async pollOnce(): Promise<void> {
@@ -794,81 +849,32 @@ export async function startMergeOrchestrator(
       stopped = true;
       clearInterval(interval);
 
-      const start = Date.now();
+      const deadline = Date.now() + drainTimeoutMs;
       const unmerged: Array<{ workerName: string; reason: string }> = [];
-      // The final worker commit can land between poll ticks. Refresh branch
-      // heads before choosing drain candidates so shutdown does not silently
-      // skip work that the periodic poller has not observed yet.
       for (const entry of workers.values()) {
-        if (pausedWorkers.has(entry.workerName)) continue;
-        try {
-          const currentSha = gitRevParseHead(config.repoRoot, entry.workerBranch);
-          if (currentSha && currentSha !== entry.lastObservedSha) {
-            entry.lastObservedSha = currentSha;
-            try {
-              persistState();
-            } catch {
-              // best-effort persistence
-            }
-            try {
-              await appendEvent(config.repoRoot, config.teamName, {
-                type: 'commit_observed',
-                worker: entry.workerName,
-                data: { sha: currentSha },
-              });
-            } catch {
-              // best-effort event logging
-            }
-          }
-        } catch (err) {
-          entry.consecutiveFailures += 1;
-          const reason = err instanceof Error ? err.message : String(err);
-          try {
-            await appendEvent(config.repoRoot, config.teamName, {
-              type: 'commit_observed',
-              worker: entry.workerName,
-              reason: `rev_parse_failed:${reason}`,
-            });
-          } catch {
-            // best-effort event logging
-          }
-        }
-      }
-
-      const candidates = Array.from(workers.values()).filter(
-        (w) => w.lastObservedSha && w.lastObservedSha !== w.lastMergedSha,
-      );
-
-      for (const entry of candidates) {
-        const remaining = drainTimeoutMs - (Date.now() - start);
+        if (!isCurrentWorker(entry)) continue;
+        const remaining = deadline - Date.now();
         if (remaining <= 0) {
           unmerged.push({ workerName: entry.workerName, reason: 'drain-timeout' });
           continue;
         }
-        const merged = await Promise.race([
-          (async () => {
-            try {
-              await attemptMergeForWorker(entry);
-              return true;
-            } catch {
-              return false;
-            }
-          })(),
-          new Promise<boolean>((resolve) => {
-            const t = setTimeout(() => resolve(false), remaining);
-            if (typeof t.unref === 'function') t.unref();
-          }),
-        ]);
-        if (!merged || entry.lastMergedSha !== entry.lastObservedSha) {
-          unmerged.push({
-            workerName: entry.workerName,
-            reason: merged ? 'merge-conflict' : 'drain-timeout',
-          });
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          const reason = await Promise.race([
+            processWorker(entry, deadline),
+            new Promise<'drain-timeout'>((resolve) => {
+              timer = setTimeout(() => resolve('drain-timeout'), remaining);
+              timer.unref?.();
+            }),
+          ]);
+          if (reason && isCurrentWorker(entry)) unmerged.push({ workerName: entry.workerName, reason });
+        } finally {
+          clearTimeout(timer);
         }
       }
 
       // Audit any unmerged drain residue.
-      if (unmerged.length > 0) {
+      if (unmerged.length > 0 && ownsService()) {
         try {
           process.stderr.write(
             `[team/merge-orchestrator] WARNING: auto-merge left worker commits unmerged at shutdown: ${unmerged.map((u) => `${u.workerName}:${u.reason}`).join(', ')}\n`,
@@ -877,8 +883,9 @@ export async function startMergeOrchestrator(
           // best-effort warning
         }
         const auditPath = teardownAuditPath(config.repoRoot, config.teamName);
-        await mkdir(dirname(auditPath), { recursive: true });
+        await mkdir(dirname(auditPath), { recursive: true }).catch(() => undefined);
         for (const u of unmerged) {
+          if (!ownsService()) break;
           const row = JSON.stringify({
             type: 'unmerged_at_shutdown',
             ts: new Date().toISOString(),
@@ -893,10 +900,8 @@ export async function startMergeOrchestrator(
           }
         }
         const message = `## Teardown audit: unmerged worker branches at shutdown\n\n${unmerged.map((u) => `- ${u.workerName}: ${u.reason}`).join('\n')}`;
-        try {
-          await appendToLeaderInbox(config.teamName, message, config.cwd);
-        } catch {
-          // best-effort
+        if (ownsService()) {
+          await appendToLeaderInbox(config.teamName, message, config.cwd).catch(() => undefined);
         }
       }
 
@@ -932,16 +937,17 @@ export async function recoverFromRestart(
   let persistedShasLoaded = 0;
   if (existsSync(persistedPath)) {
     try {
-      const { readFileSync } = await import('node:fs');
-      const persisted = JSON.parse(readFileSync(persistedPath, 'utf-8')) as PersistedState;
-      persistedShasLoaded = Object.keys(persisted.lastShas ?? {}).length;
+      const persisted = JSON.parse(readFileSync(persistedPath, 'utf-8')) as Partial<PersistedState> | null;
+      const lastShas = persisted?.lastShas;
+      if (lastShas && typeof lastShas === 'object' && !Array.isArray(lastShas)) {
+        persistedShasLoaded = Object.values(lastShas).filter((sha) => typeof sha === 'string').length;
+      }
     } catch {
       persistedShasLoaded = 0;
     }
   }
 
-  // Walk every known worker worktree (from worktrees.json metadata) and look
-  // for orphaned gitdir-aware `rebase-merge` dirs.
+  // Walk the known worktrees and look for orphaned rebase state.
   const orphanedRebases: string[] = [];
   let entries: Array<{ workerName: string; path: string }> = [];
   try {
@@ -954,7 +960,12 @@ export async function recoverFromRestart(
   }
 
   for (const entry of entries) {
-    if (!isRebaseInProgress(entry.path)) continue;
+    try {
+      if (!rebaseStateDir(entry.path)) continue;
+    } catch {
+      // A missing worktree cannot be inspected during recovery.
+      continue;
+    }
     orphanedRebases.push(entry.workerName);
     const message = `### Runtime restart recovery — your branch is mid-rebase
 
