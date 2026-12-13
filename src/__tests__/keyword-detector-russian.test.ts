@@ -120,6 +120,7 @@ describe.each([SCRIPT_PATH, join(root, 'templates', 'hooks', 'keyword-detector.m
     'запусти ralph-startup.mjs',
     'запусти ralph-loop',
     'запусти ralph.mjs',
+    'запусти ralph\\run.cmd',
     'запусти "echo" ralph',
     'запусти «echo» ralph',
     'запусти ./echo.sh ralph',
@@ -137,6 +138,7 @@ describe.each([SCRIPT_PATH, join(root, 'templates', 'hooks', 'keyword-detector.m
 
   it.each([
     'объясни, почему нужно запустить ralph',
+    'объясни, почему нужно запустить ralph перед npm run build',
     'расскажи, зачем нужно включить ralph',
   ])('recognizes explanation requests without a question mark: %s', (prompt) => {
     expect(detectedModes(prompt, script)).toEqual([]);
@@ -148,6 +150,10 @@ describe.each([SCRIPT_PATH, join(root, 'templates', 'hooks', 'keyword-detector.m
 
   it('keeps a separate command after a help question', () => {
     expect(detectedModes('Что такое ralph?\nautopilot: почини тесты', script)).toEqual(['AUTOPILOT']);
+  });
+
+  it('keeps a separate command after a semicolon', () => {
+    expect(detectedModes('расскажи про ralph; затем запусти autopilot', script)).toEqual(['AUTOPILOT']);
   });
 
   it('honors an explicit invocation on a later line', () => {

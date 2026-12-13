@@ -724,7 +724,7 @@ function hasActivationIntentNearKeyword(context, keyword) {
   // «включи autopilot»); a negated verb («не запускай ralph») does not count.
   return new RegExp(`(?<![\\p{L}\\p{N}_])(?<!(?<![\\p{L}\\p{N}_])не\\s+(?:(?:надо|нужно|стоит|следует|хочу|хотим|буду|будем|можно)\\s+)?)` +
       `(?:(?:запусти|запускай|включи|включай|вруби|активируй|используй|юзай|стартуй|начни|начинай|подключи|давай)(?:те)?|(?:^|(?:можешь|можете|сможешь|сможете|мог(?:ла|ли)?\\s+бы|прошу|нужно|надо|хочу)\\s+)(?:запустить|запускать|включить|включать|врубить|активировать|подключить)|поехали|го)` +
-      `[ \\t]+(?:пожалуйста[ \\t]+)?(?:режим[ \\t]+)?${escaped}(?![\\p{L}\\p{N}_/-]|\\.[\\p{L}\\p{N}_])`, 'iu')
+      `[ \\t]+(?:пожалуйста[ \\t]+)?(?:режим[ \\t]+)?${escaped}(?![\\p{L}\\p{N}_/\\\\-]|\\.[\\p{L}\\p{N}_])`, 'iu')
     // A quoted executable still occupies the target slot: запусти "echo" ralph.
     .test(context.replace(QUOTED_SPAN_PATTERN, '""').replace(/«[^»\n]+»/gu, '""'));
 }
@@ -926,11 +926,6 @@ function isInformationalKeywordContext(text, position, keywordLength, keywordTex
     !(hasDirectInvocationPrefix(line, lineOffset) && line.slice(0, lineOffset).trim());
   const hasInformationalIntent = INFORMATIONAL_INTENT_PATTERNS.some((pattern) => pattern.test(context)) ||
     (checkRussianIntent && omcRuHasHelpIntent(stripQuotedSpans(context)));
-  // A follow-up explanation after a command does not cancel it.
-  const hasStrongHelpQueryIntent = STRONG_HELP_QUERY_PATTERN.test(context) ||
-    (checkRussianIntent && hasInformationalIntent && omcRuHasHelpIntent(stripQuotedSpans(
-      text.slice(omcRuSpan(text, position, position, OMC_RU_SENTENCE_BREAK).from, position),
-    )));
   const questionOutsideQuotes = stripQuotedSpans(text);
   const keywordInsideQuotes = isWithinQuotedSpan(text, position);
   const hasExecutionDirective = /\b(?:fix|debug|investigate|resolve|handle|patch|address|implement|build)\b/i.test(context);
@@ -1025,10 +1020,17 @@ function isInformationalKeywordContext(text, position, keywordLength, keywordTex
     if (isAutopilotCreationAlias(keywordText)) {
       return false;
     }
+    // An explanation can mention "npm run build". Only help preceding this
+    // keyword in the same clause overrides the execution shortcut.
+    if (checkRussianIntent && hasInformationalIntent && omcRuHasHelpIntent(stripQuotedSpans(
+      text.slice(omcRuSpan(text, position, position, /[.!?;\n…]/u).from, position),
+    ))) {
+      return true;
+    }
     if (hasActivationIntent && hasExecutionDirective) {
       return false;
     }
-    if (hasInformationalIntent && hasStrongHelpQueryIntent) {
+    if (hasInformationalIntent && STRONG_HELP_QUERY_PATTERN.test(context)) {
       return true;
     }
     // Preserve mixed-language commands, but not help queries like «как запустить ralph?».
