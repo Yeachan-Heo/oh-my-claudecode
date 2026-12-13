@@ -16,6 +16,7 @@ import {
   captureHerdrWorkerPane,
   herdrCreateTeamWorkspace,
   herdrCreateWorkerTab,
+  herdrPaneWorkspaceMembership,
   herdrRunPaneCommand,
   herdrSendKey,
   herdrSendPrompt,
@@ -58,6 +59,58 @@ function fakeExec(
   };
   return { fn: fn as never, calls };
 }
+
+describe("herdr-core team transport", () => {
+  const workspace = `hc${"a".repeat(32)}`;
+  const pane = `${workspace}:t1b`;
+
+  it("elects hc independently and preserves the transport after reload", () => {
+    expect(resolveTeamMultiplexer(undefined, { OMC_TEAM_MULTIPLEXER: "herdr-core" })).toBe("herdr-core");
+    expect(resolveTeamMultiplexer("herdr-core", { OMC_TEAM_MULTIPLEXER: "herdr" })).toBe("herdr-core");
+    expect(herdrWorkspaceIdFromSessionTarget(`herdr:${workspace}`)).toBe(workspace);
+    expect(isHerdrPaneId(pane)).toBe(true);
+    expect(isHerdrPaneId(`${workspace}:worker`)).toBe(false);
+    expect(providerForTeamTarget(`herdr:${workspace}`, pane)).toBe("herdr");
+  });
+
+  it("allocates a labelled terminal and uses its local address for worker operations", async () => {
+    const { fn, calls } = fakeExec(([cmd]) => {
+      const terminal = { address: "t1b", state: "live" };
+      if (cmd === "run") return { stdout: JSON.stringify(terminal) };
+      if (cmd === "ls") return { stdout: JSON.stringify({ terminals: [terminal] }) };
+      return { stdout: "screen" };
+    });
+    const opts = { execFn: fn };
+    expect((await herdrCreateWorkerTab(workspace, "/repo", "worker-1", opts)).paneId).toBe(pane);
+    expect(calls[0]).toEqual(expect.arrayContaining(["--bg", "/repo", `omc.team=${workspace}`, "omc.worker=worker-1"]));
+    expect(await herdrPaneWorkspaceMembership(pane, workspace, opts)).toBe("member");
+    await herdrRunPaneCommand(pane, "exec cat", opts);
+    await herdrSendPrompt(pane, "--help", opts);
+    await herdrSendKey(pane, "ctrl+c", opts);
+    expect(await captureHerdrWorkerPane(pane, 10, opts)).toBe("screen");
+    expect(await isHerdrWorkerAlive(pane, opts)).toBe(true);
+    await teardownHerdrWorker(pane, opts);
+    expect(calls.slice(1).filter(([cmd]) => cmd !== "ls")).toEqual([
+      ["send", "t1b", "--", "exec bash -c 'exec cat'"],
+      ["send", "t1b", "--", "--help"],
+      ["keys", "t1b", "ctrl+c"],
+      ["read", "t1b", "--lines", "10"],
+      ["kill", "t1b"],
+    ]);
+  });
+
+  it("never sends or kills outside the labelled inventory; malformed data is not death", async () => {
+    const { fn, calls } = fakeExec(() => ({ stdout: '{"terminals":[]}' }));
+    const opts = { execFn: fn };
+    expect(await herdrPaneWorkspaceMembership(pane, workspace, opts)).toBe("foreign");
+    await expect(herdrSendPrompt(pane, "work", opts)).rejects.toThrow(/foreign/);
+    await teardownHerdrWorker(pane, opts);
+    for (const call of calls) expect(call).toEqual(["ls", "--label", `omc.team=${workspace}`, "--json"]);
+    const invalid = { execFn: fakeExec(() => ({ stdout: "{}" })).fn };
+    expect(await herdrPaneWorkspaceMembership(pane, workspace, invalid)).toBe("unavailable");
+    await expect(isHerdrWorkerAlive(pane, invalid)).rejects.toThrow(/Invalid/);
+  });
+});
 
 describe("herdr argv builders", () => {
   it("workspace create pins cwd, label, and focus", () => {

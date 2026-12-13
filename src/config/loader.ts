@@ -552,10 +552,10 @@ export function validateTeamConfig(config: PluginConfig): void {
       }
     }
     if (ops.multiplexer !== undefined) {
-      const allowed = new Set(["tmux", "herdr"]);
+      const allowed = new Set(["tmux", "herdr", "herdr-core"]);
       if (typeof ops.multiplexer !== "string" || !allowed.has(ops.multiplexer)) {
         throw new Error(
-          `[OMC] team.ops.multiplexer: invalid value "${String(ops.multiplexer)}". Allowed: tmux, herdr`,
+          `[OMC] team.ops.multiplexer: invalid value "${String(ops.multiplexer)}". Allowed: tmux, herdr, herdr-core`,
         );
       }
     }
@@ -1480,7 +1480,7 @@ export function generateConfigSchema(): object {
               },
               multiplexer: {
                 type: "string",
-                enum: ["tmux", "herdr"],
+                enum: ["tmux", "herdr", "herdr-core"],
                 default: "tmux",
                 description: "Multiplexer backend for team worker panes",
               },
