@@ -58,7 +58,7 @@ describe('Team drain Git hook configuration', () => {
     git(config.repoRoot, 'update-ref', 'refs/heads/bookkeeping', 'HEAD');
   }, 10000);
 
-  it.skipIf(process.platform !== 'linux').each(['preview', 'common HEAD'])('releases nested writer locks during %s', async mode => {
+  it.skipIf(process.platform !== 'linux').each(['preview', 'common HEAD', 'detached HEAD', 'foreign HEAD'])('releases nested writer locks during %s', async mode => {
     const { repoRoot, leaderBranch } = config;
     const merger = join(repoRoot, '..', 'writer-merger');
     const sha = await fixture.commitFile('worker-1', 'both.txt', 'worker\n');
@@ -67,15 +67,23 @@ describe('Team drain Git hook configuration', () => {
     git(repoRoot, 'commit', '-qm', 'Leader edit');
     git(repoRoot, 'worktree', 'add', '--force', merger, leaderBranch);
     const preview = mode === 'preview';
-    const ref = preview ? 'refs/heads/bookkeeping' : 'HEAD';
+    const foreign = mode === 'foreign HEAD';
+    const lock = join(repoRoot, '.git/HEAD.lock');
+    const ref = preview ? 'refs/heads/bookkeeping' : foreign ? `refs/heads/${leaderBranch}` : 'HEAD';
     if (preview) {
       writeFileSync(join(repoRoot, '.git/info/attributes'), 'both.txt merge=probe\n');
       git(repoRoot, 'config', 'merge.probe.driver', `git update-ref ${ref} HEAD`);
     } else {
-      installGitHook('post-index-change', 'git --git-dir="$(git rev-parse --git-common-dir)" update-ref HEAD HEAD');
+      // A detached HEAD forces a direct HEAD transaction on all Git versions.
+      if (mode !== 'common HEAD') git(repoRoot, 'checkout', '--detach');
+      if (foreign) writeFileSync(lock, 'other writer');
+      installGitHook('post-index-change', `git --git-dir="$(git rev-parse --git-common-dir)" update-ref ${ref} ${sha}`);
     }
     const transaction = installGitHook('reference-transaction', [
-      `[ "$1" = prepared ] && grep -q " ${ref}$" || exit 0`,
+      // Git may report the resolved branch rather than the symbolic HEAD.
+      mode === 'common HEAD'
+        ? `[ "$1" = prepared ] && grep -Eq " (HEAD|refs/heads/${leaderBranch})$" || exit 0`
+        : `[ "$1" = prepared ] && grep -q " ${ref}$" || exit 0`,
       '[ "$(cat /proc/$PPID/comm)" = git ] || exit 1',
       'trap \'kill -CONT "$PPID"\' EXIT',
       'touch "$0.ready"',
@@ -93,6 +101,8 @@ describe('Team drain Git hook configuration', () => {
       await runner.dispose();
     }
     expect(existsSync(transaction + '.ready')).toBe(true);
+    if (foreign) expect(readFileSync(lock, 'utf8')).toBe('other writer');
+    else if (!preview) expect(existsSync(lock)).toBe(false);
     installGitHook('reference-transaction', 'cat >/dev/null');
     git(repoRoot, 'update-ref', ref, 'HEAD');
   }, 10000);

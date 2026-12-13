@@ -270,7 +270,13 @@ exec git "$@"
         ;;
     esac
     case "$name" in
-      ${shellQuote(ref)}) pin "$path" leader-pin; pin "$GIT_DIR/HEAD.lock" "\${pseudo_prefix}HEAD-pin" ;;
+      ${shellQuote(ref)})
+        pin "$path" leader-pin
+        # The main checkout may not be on the leader. In that case only
+        # an explicit HEAD transaction below can establish lock ownership.
+        if [ -z "$pseudo_prefix" ] || [ "$(git symbolic-ref -q HEAD)" = "$name" ]; then
+          pin "$GIT_DIR/HEAD.lock" "\${pseudo_prefix}HEAD-pin"
+        fi ;;
       HEAD|ORIG_HEAD|AUTO_MERGE) pin "$GIT_DIR/$name.lock" "$pseudo_prefix$name-pin" ;;
       refs/*)
         mkdir -p "$scratch/\${name%/*}" || exit 1
