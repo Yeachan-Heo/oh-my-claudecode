@@ -140,7 +140,8 @@ function normalizePowerShell(command, depth = 0) {
   if (depth >= 32) throw new RangeError(TOO_DEEP_LABEL);
   const expression = body => normalizePowerShell(body, depth + 1);
   const blocks = [];
-  return tokenizePowerShell(command, true).map(({ kind, text, closed }) => {
+  let argumentPosition = false;
+  function normalizePart({ kind, text, closed }) {
     if (kind === 'group') {
       // A quoted value is one literal argument. A pipeline also supplies one
       // argument, but its commands must remain visible to the shell walker.
@@ -154,7 +155,10 @@ function normalizePowerShell(command, depth = 0) {
       if (array && parts.length % 2 && parts.every((part, index) => index % 2
         ? part.kind === 'code' && part.text.trim() === ','
         : ['single', 'double'].includes(part.kind))) {
-        return parts.filter((_, index) => index % 2 === 0).map(part => expression(part.text)).join(' ');
+        const values = parts.filter((_, index) => index % 2 === 0).map(part => expression(part.text));
+        // At a pipeline start (including an assignment RHS), the array is
+        // data. Keep substitutions visible without inventing a command.
+        return argumentPosition ? values.join(' ') : values.join(',');
       }
       const value = expression(body);
       return parts.length === 1 && ['single', 'double'].includes(parts[0].kind) ? value : `$(${value})`;
@@ -185,10 +189,10 @@ function normalizePowerShell(command, depth = 0) {
         quoteDoubleLiteral(escaped ? decodePowerShellEscape(escaped) : token));
       return `"${mapPowerShellString(body, literal, expression)}"`;
     }
-    const translate = part => part.replace(/`\r?\n|`(u\{[\da-fA-F]{1,6}\}|.)|\\|\$(?=`)|\$\{[^{}\\`]*\}|@\{|[{};=\n]/gs, (token, escaped) => {
+    const translate = part => part.replace(/`\r?\n|`(u\{[\da-fA-F]{1,6}\}|.)|\\|\$(?=`)|\$\{(?:`.|[^}`])*\}|@\{|[{};=\n]/gs, (token, escaped) => {
       // Script blocks delimit commands even without spaces. Leave braced
       // variables, quoted text and backtick-escaped braces intact.
-      if (token.startsWith('${')) return token;
+      if (token.startsWith('${')) return /^\$\{[\w:]+\}$/.test(token) ? token : '${PSVariable}';
       if (token === '$') return quoteDoubleLiteral(token);
       if (token === '@{' || token === '{' || token === '}') {
         if (token === '}') blocks.pop();
@@ -216,6 +220,17 @@ function normalizePowerShell(command, depth = 0) {
       /(^|[;(\n])(?:[ \t]*\$(?:[\w:]+|\{[^{}\\`]+\})[ \t]*(?:[+*/%-]|\?\?)?=)+/g,
       '$1 ',
     ).replace(/(^|[;|&(\n])[ \t]*\.[ \t]+/g, '$1 ');
+  }
+  return tokenizePowerShell(command, true).map(part => {
+    const value = normalizePart(part);
+    if (part.kind !== 'code') {
+      if (part.kind !== 'comment') argumentPosition = true;
+    } else {
+      let i = value.length - 1;
+      while (i >= 0 && /[ \t\r]/.test(value[i])) i--;
+      if (i >= 0) argumentPosition = !';|&(\n'.includes(value[i]);
+    }
+    return value;
   }).join('');
 }
 
