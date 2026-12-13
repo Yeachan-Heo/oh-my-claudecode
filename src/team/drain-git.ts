@@ -71,7 +71,7 @@ needs_tracking() {
   while [ "$depth" -lt 16 ]; do
     case "$command_name" in
       config|rev-parse|show|log|diff|ls-files|for-each-ref|show-ref|status) return 1 ;;
-      pack-refs|update-ref|symbolic-ref|replace|reset|checkout|switch|merge|commit|branch|rebase|cherry-pick|revert|pull|fetch|push|tag|notes|stash|am) return 0 ;;
+      pack-refs|update-ref|symbolic-ref|replace|reset|checkout|switch|merge|commit|branch|worktree|rebase|cherry-pick|revert|pull|fetch|push|tag|notes|stash|am) return 0 ;;
     esac
     expansion=$(git "$@" config --get "alias.$command_name") || break
     case "$expansion" in
