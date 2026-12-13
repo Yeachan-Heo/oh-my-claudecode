@@ -202,6 +202,17 @@ afterAll(() => {
 // aborts this file and is cached to prevent a second pack attempt.
 const packedPackageFixture = getPackedPackage();
 
+// Only the release PR touches tracked dist/, so a source deleted in a feature
+// PR leaves its committed tsc output behind until then. A clean pack rebuilds
+// dist/ from src/ and cannot contain it.
+function isOrphanedDistOutput(relativePath: string): boolean {
+  const match = /^dist\/(.+?)(?:\.d\.ts|\.js)$/.exec(relativePath);
+  if (!match) return false;
+  return !["ts", "tsx"].some((extension) =>
+    existsSync(join(committedSnapshotCache!, "src", `${match[1]}.${extension}`)),
+  );
+}
+
 function expectedNpmShimNames(binName: string): string[] {
   return [binName, `${binName}.cmd`, `${binName}.ps1`];
 }
@@ -233,6 +244,10 @@ describe("npm package bin surface regression", () => {
     const extractedPackageRoot = join(packDirCache!, "package");
 
     for (const relativePath of surface.requiredPaths) {
+      if (
+        !packedPackageFixture.files.has(relativePath)
+        && isOrphanedDistOutput(relativePath)
+      ) continue;
       expect(packedPackageFixture.files.has(relativePath), relativePath).toBe(
         true,
       );
