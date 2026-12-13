@@ -624,7 +624,7 @@ function omcRuIsRequestedContent(text, index, sentenceFrom, veto) {
   let paragraph = 0;
   for (const blank of window.matchAll(OMC_RU_PARAGRAPH_BREAK)) paragraph = blank.index + blank[0].length;
   const colon = window.lastIndexOf(':');
-  return colon >= paragraph && veto.test(window.slice(paragraph, colon));
+  return colon >= paragraph && OMC_RU_CONTENT_VETO.test(window.slice(paragraph, colon));
 }
 
 function omcRuIsCommand(text, index, end, clause, sentence, trigger) {
@@ -645,6 +645,8 @@ function omcRuIsActionable(text, index, length, trigger, quoted) {
   if (OMC_RU_INFORMATIONAL_PATTERN.test(clauseText)) return false;
   const sentence = omcRuSpan(text, index, end, OMC_RU_SENTENCE_BREAK);
   const sentenceText = text.slice(sentence.from, sentence.to);
+  if (INFORMATIONAL_INTENT_PATTERNS.some((pattern) => pattern.test(sentenceText)) &&
+      isInformationalKeywordContext(sentenceText, index - sentence.from, length, text.slice(index, end))) return false;
   if (omcRuIsRequestedContent(text, index, sentence.from, trigger.veto ?? OMC_RU_CONTENT_VETO)) return false;
   const polite = OMC_RU_POLITE_PATTERN.test(sentenceText);
   const isQuestion = text.slice(sentence.to, sentence.to + 2).includes('?');
@@ -653,8 +655,11 @@ function omcRuIsActionable(text, index, length, trigger, quoted) {
   }
   if (trigger.clause && !trigger.clause.every((pattern) => pattern.test(clauseText))) return false;
   switch (trigger.kind) {
-    case 'infinitive':
-      return before.trim() === '' || OMC_RU_MODAL.test(before);
+    case 'infinitive': {
+      if (!before.trim()) return true;
+      const modal = OMC_RU_MODAL.exec(before);
+      return !!modal && !OMC_RU_NEGATED_BEFORE.test(before.slice(0, modal.index));
+    }
     case 'phrase+imp': {
       const verb = OMC_RU_IMPERATIVE_PATTERN.exec(clauseText);
       return verb ? !OMC_RU_NEGATED_BEFORE.test(clauseText.slice(0, verb.index)) : polite;
@@ -912,14 +917,16 @@ function hasActivationIntentNearKeyword(context, keyword) {
 
   const patterns = [
     new RegExp(`\\b(?:use|run|start|enable|activate|invoke|trigger|launch)\\b[^\\n]{0,28}\\b${escaped}\\b`, 'i'),
-    // A Russian activation verb before an English mode name («запусти ralph»,
-    // «включи autopilot»); a negated verb («не запускай ralph») does not count.
-    new RegExp(`${OMC_RU_ACTIVATION.source}[^\\n.!?]{0,28}(?<![\\p{L}\\p{N}_])${escaped}(?![\\p{L}\\p{N}_])`, 'iu'),
     new RegExp(`\\b(?:fix|debug|investigate|resolve|handle|patch|address)\\b[^\\n]{0,28}\\b(?:issue|bug|problem|error)\\b[^\\n]{0,12}\\b(?:with|in)\\s+\\b${escaped}\\b`, 'i'),
 
   ];
 
-  return patterns.some((pattern) => pattern.test(context));
+  if (patterns.some((pattern) => pattern.test(context))) return true;
+  // A Russian command before a Latin name can itself be text to translate.
+  const activation = new RegExp(`${OMC_RU_ACTIVATION.source}[^\\n.!?]{0,28}(?<![\\p{L}\\p{N}_])${escaped}(?![\\p{L}\\p{N}_])`, 'iu').exec(context);
+  if (!activation) return false;
+  const sentence = omcRuSpan(context, activation.index, activation.index + activation[0].length, OMC_RU_SENTENCE_BREAK);
+  return !omcRuIsRequestedContent(context, activation.index, sentence.from, OMC_RU_CONTENT_VETO);
 }
 
 function hasDirectInvocationPrefix(text, position) {
