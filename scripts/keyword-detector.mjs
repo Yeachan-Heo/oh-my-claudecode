@@ -442,7 +442,9 @@ function omcRuIsModeKeyword(keywordText) {
 const OMC_RU_INFORMATIONAL_PATTERN = /(?<![\p{L}\p{N}_])(?:что\s+(?:такое|за\s+(?:режим|штука)|значит|означает|делает|умеет|лучше)|как\s+(?:(?:он|она|оно|они|это|этот|эта|режим)\s+)?(?:работает|работают|устроен\p{L}*|пользоваться|использовать|запустить|включить|вызвать|отменить|выключить|остановить|понять)|расскажи(?:те)?\s+(?:(?:мне|нам|подробнее|подробно|немного|вкратце)\s+)*(?:про|о|об|обо)|объясни(?:те)?(?:\s+(?:мне|нам))?[\s,]+(?:что|как|зачем|почему|чем|в\s+ч[её]м|разниц\p{L}*|про|смысл)|в\s+ч[её]м\s+(?:разница|смысл|отличие)|разница\s+между|чем\s+отлича\p{L}*|(?:зачем|для\s+чего)\s+(?:нужен|нужна|нужно|нужны))(?![\p{L}\p{N}_])/u;
 function omcRuHasHelpIntent(text, modeOffset = text.length) {
   // Drop only a declined explanation completed before the next clause.
-  text = text.replace(/(?<![\p{L}\p{N}_])не\s+(?:(?:нужно|надо|стоит)\s+)?(?:объяснять|объясняй(?:те)?|рассказывать|рассказывай(?:те)?)(?!\p{L})(?:\s*,)?[^,\n]+,/gu, match => ' '.repeat(match.length));
+  // Consume an unterminated tail once instead of retrying at each «не».
+  text = text.replace(/(?<![\p{L}\p{N}_])не\s+(?:(?:нужно|надо|стоит)\s+)?(?:объяснять|объясняй(?:те)?|рассказывать|рассказывай(?:те)?)(?!\p{L})(?:\s*,)?[^,\n]+,?/gu,
+    match => match.endsWith(',') ? ' '.repeat(match.length) : match);
   // Polite questions use infinitives: «можешь объяснить, почему …».
   const explanation = text.search(/(?<![\p{L}\p{N}_])(?:объяснить|рассказать)(?![\p{L}\p{N}_])/u);
   if (explanation >= 0) {
@@ -743,7 +745,10 @@ function hasEnglishActivation(context, keyword) {
 }
 
 function hasActivationIntentNearKeyword(context, keyword) {
-  if (hasEnglishActivation(context, keyword)) return true;
+  return hasEnglishActivation(context, keyword) || hasRussianActivation(context, keyword);
+}
+
+function hasRussianActivation(context, keyword) {
   const escaped = escapeRegExp((keyword || '').trim());
   if (!escaped) return false;
 
@@ -755,7 +760,8 @@ function hasActivationIntentNearKeyword(context, keyword) {
       `[ \\t]+(?:пожалуйста[ \\t]+)?(?:режим[ \\t]+)?${escaped}(?![\\p{L}\\p{N}_/\\\\-]|\\.[\\p{L}\\p{N}_])` +
       `(?![ \\t]+(?:нельзя|запрещено|не[ \\t]+(?:нужно|надо|стоит|следует|хочу|буду|будем))(?![\\p{L}\\p{N}_]))`, 'iu')
     // A quoted executable still occupies the target slot: запусти "echo" ralph.
-    .test(context.replace(QUOTED_SPAN_PATTERN, '""'));
+    .test(context.replace(QUOTED_SPAN_PATTERN, quote =>
+      quote.slice(1, -1).toLowerCase() === keyword.toLowerCase() ? keyword : '""'));
 }
 
 function hasDirectInvocationPrefix(text, position) {
@@ -1005,7 +1011,9 @@ function isInformationalKeywordContext(text, position, keywordLength, keywordTex
             text.slice(span.end, Math.min(text.length, span.end + 28)),
         )
       : hasExecutionDirective;
-    if (!hasGenuineCommandNearQuote) {
+    const quotedModeCommand = span && span.start === position - 1 && span.end === position + keywordLength + 1 &&
+      hasRussianActivation(text.slice(Math.max(lineBounds.start, span.start - INFORMATIONAL_CONTEXT_WINDOW), span.end), keywordText);
+    if (!hasGenuineCommandNearQuote && !quotedModeCommand) {
       return true;
     }
   }

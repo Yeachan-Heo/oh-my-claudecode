@@ -124,6 +124,9 @@ describe.each([SCRIPT_PATH, join(root, 'templates', 'hooks', 'keyword-detector.m
   });
 
   it.each([
+    'не запускай «autopilot»',
+    'пример: «запусти autopilot»',
+    'как включить «autopilot»?',
     'Если нужно запустить ralph, сначала спроси разрешение',
     'Если для задачи надо включить ralph, сообщи мне',
     'Объясни, почему нужно\nзапустить ralph',
@@ -145,6 +148,7 @@ describe.each([SCRIPT_PATH, join(root, 'templates', 'hooks', 'keyword-detector.m
   });
 
   it.each([
+    'запусти «autopilot» и исправь тесты',
     'Не нужно объяснять, что такое ralph, просто запусти autopilot',
     'Если тесты падают, нужно запустить autopilot',
     'Посмотри src/foo.ts; use autopilot to fix "the error"',
@@ -203,6 +207,11 @@ describe.each([SCRIPT_PATH, join(root, 'templates', 'hooks', 'keyword-detector.m
   it('honors an explicit invocation on a later line', () => {
     expect(detectedModes('Что такое autopilot?\n$ralph: почини тесты', script)).toEqual(['RALPH']);
   });
+
+  it('reaches an explicit command after repeated comma-free declined explanations', () => {
+    const prompt = 'ralph: ' + 'не нужно объяснять это '.repeat(8000) + '?; $ralph: почини тесты';
+    expect(detectedModes(prompt, script)).toEqual(['RALPH']);
+  }, 8000);
 
   it('reaches an explicit command after repeated trailing help without punctuation', () => {
     const prompt = 'ralph: расскажи про ralph; '.repeat(1000) + '$ralph: почини тесты';
