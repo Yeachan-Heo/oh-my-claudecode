@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import fs, { createReadStream, mkdtempSync, mkdirSync, rmSync, utimesSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
+import * as artifacts from '../features/session-artifacts.js';
 import { generateSessionFrictionReport } from '../features/session-friction-report/index.js';
 import { getOmcRoot } from '../lib/worktree-paths.js';
 import { encodeProjectPath } from '../utils/encode-project-path.js';
@@ -150,6 +151,63 @@ describe('session friction report', () => {
       const report = await generateSessionFrictionReport({ workingDirectory: repoRoot, project: 'other-project' });
       expect(spy).toHaveBeenCalledWith(unrelated, expect.anything());
       expect(report.sessions.map(session => session.sessionId)).toEqual(['session-other']);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('rejects a read failure after a matching legacy record', async () => {
+    const file = join(claudeDir, 'transcripts', 'legacy.jsonl');
+    writeJsonl(file, [{ sessionId: 'legacy', cwd: join(tempRoot, 'other-project'), type: 'user' }]);
+    const failure = new Error('interrupted legacy read');
+    const spy = vi.mocked(createReadStream).mockImplementation((path, options) => {
+      const stream = fs.createReadStream(path, options);
+      if (path === file) {
+        stream.once('data', () => {
+          stream.pause();
+          // Let readline deliver the complete record before failing the next read.
+          setImmediate(() => stream.destroy(failure));
+        });
+      }
+      return stream;
+    });
+    try {
+      await expect(generateSessionFrictionReport({ workingDirectory: repoRoot, project: 'other-project' }))
+        .rejects.toBe(failure);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('propagates processing errors before an incidental transcript matches', async () => {
+    const failure = new Error('record identity failure');
+    const original = artifacts.sessionIdentity;
+    const spy = vi.spyOn(artifacts, 'sessionIdentity').mockImplementation((target, record) => {
+      if (target.sourceType === 'project-transcript') throw failure;
+      return original(target, record);
+    });
+    try {
+      await expect(generateSessionFrictionReport({ workingDirectory: repoRoot, project: 'other-project' }))
+        .rejects.toBe(failure);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('rejects when a truncated project directory hides the matching name and the transcript disappears', async () => {
+    const cwd = join(tempRoot, 'workspace/'.repeat(24), 'other-project');
+    const directory = encodeProjectPath(cwd);
+    expect(directory).not.toContain('other-project');
+    const file = join(claudeDir, 'projects', directory, 'session-other.jsonl');
+    writeJsonl(file, [{ sessionId: 'session-other', cwd, type: 'user' }]);
+    const options = { workingDirectory: repoRoot, project: 'other-project' };
+    expect((await generateSessionFrictionReport(options)).totals.sessions).toBe(1);
+    const spy = vi.mocked(createReadStream).mockImplementation((path, streamOptions) => {
+      if (path === file) rmSync(file);
+      return fs.createReadStream(path, streamOptions);
+    });
+    try {
+      await expect(generateSessionFrictionReport(options)).rejects.toMatchObject({ code: 'ENOENT', path: file });
     } finally {
       spy.mockRestore();
     }

@@ -6,7 +6,7 @@ import { resolveToWorktreeRoot, validateSessionId, validateWorkingDirectory } fr
 import { listJsonFiles, listSessionArtifacts, sessionIdentity, type SessionTarget } from '../session-artifacts.js';
 import { getSessionFile, uniqueSortedTargets, type SessionFile } from '../session-targets.js';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
-import { encodeProjectPath } from '../../utils/encode-project-path.js';
+import { encodeProjectPath, isTruncatedProjectDirectory } from '../../utils/encode-project-path.js';
 import { CLAUDE_DEFAULT_CONTEXT_LIMIT } from '../../hooks/preemptive-compaction/constants.js';
 import type { SessionFrictionReport, SessionFrictionReportOptions, SessionFrictionSession, SessionFrictionSignal } from './types.js';
 
@@ -350,6 +350,8 @@ function isIncidentalTranscript(target: SessionFile, projectFilter?: string): bo
   // Before open, the encoded project directory is the only available identity.
   const projects = join(getClaudeConfigDir(), 'projects');
   const [directory] = relative(projects, target.filePath).split(sep);
+  // The requested name may be in the omitted suffix.
+  if (isTruncatedProjectDirectory(directory)) return false;
   return !matchesProjectFilter(directory, encodeProjectPath(projectFilter));
 }
 
