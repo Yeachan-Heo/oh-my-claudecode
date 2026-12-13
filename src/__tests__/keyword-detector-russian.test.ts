@@ -122,7 +122,10 @@ describe.each([SCRIPT_PATH, join(root, 'templates', 'hooks', 'keyword-detector.m
 
   it.each([
     'почему нужно запустить ralph?',
+    'Почему нужно запустить ralph перед командой "собери проект"?',
+    'Почему нужно запустить ralph перед командой «можешь собрать проект»?',
     'Можешь объяснить, почему нужно запустить ralph?',
+    'Можешь, пожалуйста, объяснить, почему нужно запустить ralph?',
     'Можете рассказать, почему нужно запустить ralph перед npm run build?',
     'почему нужно запустить ralph перед npm run build?',
     'объясни, почему для Node.js нужно запустить ralph',
@@ -133,6 +136,7 @@ describe.each([SCRIPT_PATH, join(root, 'templates', 'hooks', 'keyword-detector.m
   it.each([
     'Посмотри src/foo.ts; use autopilot to fix "the error"',
     'Can you use autopilot to fix тест и объясни, что изменилось?',
+    'Можешь использовать autopilot, починить тесты и рассказать о результате',
     'что такое ralph?; затем запусти autopilot',
   ])('preserves a separate activation clause: %s', (prompt) => {
     expect(detectedModes(prompt, script)).toEqual(['AUTOPILOT']);
@@ -181,6 +185,11 @@ describe.each([SCRIPT_PATH, join(root, 'templates', 'hooks', 'keyword-detector.m
   it('honors an explicit invocation on a later line', () => {
     expect(detectedModes('Что такое autopilot?\n$ralph: почини тесты', script)).toEqual(['RALPH']);
   });
+
+  it('reaches an explicit command after thousands of informational mentions', () => {
+    const prompt = 'ralph: что такое ralph?\n'.repeat(8000) + '$ralph: почини тесты';
+    expect(detectedModes(prompt, script)).toEqual(['RALPH']);
+  }, 8000);
 
   it('distinguishes a leading English task verb from a mention in a Russian question', () => {
     expect(detectedModes('ralph: fix русский тест?', script)).toEqual(['RALPH']);

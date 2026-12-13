@@ -370,8 +370,13 @@ function omcRuIsModeKeyword(keywordText) {
 const OMC_RU_INFORMATIONAL_PATTERN = /(?<![\p{L}\p{N}_])(?:что\s+(?:такое|за\s+(?:режим|штука)|значит|означает|делает|умеет|лучше)|как\s+(?:(?:он|она|оно|они|это|этот|эта|режим)\s+)?(?:работает|работают|устроен\p{L}*|пользоваться|использовать|запустить|включить|вызвать|отменить|выключить|остановить|понять)|расскажи(?:те)?\s+(?:(?:мне|нам|подробнее|подробно|немного|вкратце)\s+)*(?:про|о|об|обо)|объясни(?:те)?(?:\s+(?:мне|нам))?[\s,]+(?:что|как|зачем|почему|чем|в\s+ч[её]м|разниц\p{L}*|про|смысл)|в\s+ч[её]м\s+(?:разница|смысл|отличие)|разница\s+между|чем\s+отлича\p{L}*|(?:зачем|для\s+чего)\s+(?:нужен|нужна|нужно|нужны))(?![\p{L}\p{N}_])/u;
 function omcRuHasHelpIntent(text) {
   // Polite questions use infinitives: «можешь объяснить, почему …».
-  if (/(?<![\p{L}\p{N}_])(?:объяснить|рассказать)(?![\p{L}\p{N}_])/u.test(text) &&
-      OMC_RU_POLITE_PATTERN.test(text)) return true;
+  const explanation = text.search(/(?<![\p{L}\p{N}_])(?:объяснить|рассказать)(?![\p{L}\p{N}_])/u);
+  if (explanation >= 0) {
+    // A coordinated report after a work request is not its governing action.
+    const before = text.slice(0, explanation);
+    const followsWork = /(?:\sи\s+|,\s*)$/u.test(before) && /[а-яё]ть(?!\p{L})/u.test(before);
+    if (OMC_RU_POLITE_PATTERN.test(before) && !followsWork) return true;
+  }
   // Comparing modes asks for help; comparing branches or files is work.
   const comparison = text.match(/(?<![\p{L}\p{N}_])сравни(?:те)?\s+(?:режимы?\s+)?([\w-]+)/u);
   return OMC_RU_INFORMATIONAL_PATTERN.test(text) || Boolean(comparison && omcRuIsModeKeyword(comparison[1]));
@@ -851,13 +856,14 @@ function isInformationalKeywordContext(text, position, keywordLength, keywordTex
   const lineOffset = position - lineBounds.start;
   const checkRussianIntent = omcRuIsModeKeyword(keywordText) &&
     !(hasDirectInvocationPrefix(line, lineOffset) && line.slice(0, lineOffset).trim());
-  // Mask before scanning so quoted punctuation cannot split a clause.
-  const masked = checkRussianIntent && text.replace(QUOTED_SPAN_PATTERN, match => ' '.repeat(match.length));
-  const clause = checkRussianIntent && omcRuSpan(masked, position, position + keywordLength, /[.!?;\n…]/u);
+  // Quotes and Russian clauses stop at newlines. Keep offsets local so each
+  // mention in a pasted transcript doesn't rescan the entire prompt.
+  const masked = checkRussianIntent && line.replace(QUOTED_SPAN_PATTERN, match => ' '.repeat(match.length))
+    .replace(/«[^»\n]{1,400}»/gu, match => ' '.repeat(match.length));
+  const clause = checkRussianIntent && omcRuSpan(masked, lineOffset, lineOffset + keywordLength, /[.!?;\n…]/u);
   const russianHelp = clause && omcRuHasHelpIntent(masked.slice(clause.from, clause.to));
   const hasInformationalIntent = russianHelp || INFORMATIONAL_INTENT_PATTERNS.some((pattern) => pattern.test(context));
-  const questionOutsideQuotes = stripQuotedSpans(text);
-  const keywordInsideQuotes = isWithinQuotedSpan(text, position);
+  const keywordInsideQuotes = isWithinQuotedSpan(line, lineOffset);
   const hasExecutionDirective = /\b(?:fix|debug|investigate|resolve|handle|patch|address|implement|build)\b/i.test(context);
   const hasCommandSeparatorInvocation =
     hasDirectInvocationPrefix(text, position) && /^\s*[:：]/.test(text.slice(position + keywordLength));
@@ -952,22 +958,22 @@ function isInformationalKeywordContext(text, position, keywordLength, keywordTex
     }
     // An explanation can mention "npm run build". Only help preceding this
     // keyword in the same clause overrides the execution shortcut.
-    if (russianHelp && omcRuHasHelpIntent(masked.slice(clause.from, position))) {
+    if (russianHelp && omcRuHasHelpIntent(masked.slice(clause.from, lineOffset))) {
       return true;
     }
     // A trailing Russian report request doesn't turn English work into help.
     if (russianHelp && hasActivationIntent && hasExecutionDirective) {
-      const report = masked.slice(position + keywordLength, clause.to).search(OMC_RU_REPORT_PATTERN);
+      const report = masked.slice(lineOffset + keywordLength, clause.to).search(OMC_RU_REPORT_PATTERN);
       if (report >= 0) {
-        const task = masked.slice(clause.from, position + keywordLength + report);
+        const task = masked.slice(clause.from, lineOffset + keywordLength + report);
         if (hasEnglishActivation(task, keywordText) && hasActionableRequestLine(task)) return false;
       }
     }
     // Russian modal infinitives also occur in questions. Bare-question
     // detection already exempts Russian imperatives and polite requests.
     if (checkRussianIntent && (!hasActivationIntent || hasInformationalIntent || !hasEnglishActivation(context, keywordText)) &&
-        !hasConversationalInvocationNearKeyword(text, position, keywordLength, keywordText) &&
-        omcRuIsBareQuestion(text, position, keywordLength)) {
+        omcRuIsBareQuestion(masked, lineOffset, keywordLength) &&
+        !hasConversationalInvocationNearKeyword(text, position, keywordLength, keywordText)) {
       return true;
     }
     if (hasActivationIntent && hasExecutionDirective) {
@@ -994,8 +1000,9 @@ function isInformationalKeywordContext(text, position, keywordLength, keywordTex
     return true;
   }
 
-  if (keywordInsideQuotes && QUESTION_FOLLOWUP_PATTERNS.some((pattern) => pattern.test(questionOutsideQuotes))) {
-    return true;
+  if (keywordInsideQuotes) {
+    const questionOutsideQuotes = stripQuotedSpans(text);
+    if (QUESTION_FOLLOWUP_PATTERNS.some((pattern) => pattern.test(questionOutsideQuotes))) return true;
   }
 
   if (looksLikeReferenceContent(text)) {
