@@ -735,6 +735,13 @@ describe("parseFrontmatter trailing comments", () => {
     expect(performance.now() - started).toBeLessThan(1000);
   });
 
+  it("bounds verbatim tag searches to each token ending in >", () => {
+    const value = `prose ${"!a> ".repeat(40000)}"word"`;
+    const started = performance.now();
+    expect(parse(`description: ${value} # c`).description).toBe(value);
+    expect(performance.now() - started).toBeLessThan(1000);
+  });
+
   it("reads a commented alias list as a list", () => {
     expect(parseFrontmatterAliases(parse("aliases: [foo, bar] # legacy").aliases)).toEqual([
       "foo",

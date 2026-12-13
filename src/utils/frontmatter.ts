@@ -214,9 +214,13 @@ function propertyStart(text: string, start: number, end: number): number {
   }
   // A verbatim tag may hold flow indicators, but no `>` before its end.
   if (text[end - 1] === ">") {
-    const from = Math.max(start, text.lastIndexOf(">", end - 2) + 1);
-    const p = text.indexOf("!<", from);
-    if (p >= 0 && p + 2 < end - 1 && (found < 0 || p < found)) found = p;
+    // Bound both searches to this token, not the already processed suffix.
+    const token = text.slice(start, end - 1);
+    const offset = token.indexOf("!<", token.lastIndexOf(">") + 1);
+    if (offset >= 0 && offset + 2 < token.length) {
+      const p = start + offset;
+      if (found < 0 || p < found) found = p;
+    }
   }
   return found;
 }
