@@ -22,6 +22,23 @@ describe('Team drain Git operations', () => {
   });
   afterEach(cleanup);
 
+  it('does not start automatic maintenance during fetch or merge', async () => {
+    const { repoRoot } = config;
+    const worker = fixture.workers[0];
+    const handle = await start();
+    await handle.registerWorker(worker.name);
+    await fixture.commitFile(worker.name, 'incoming.txt', 'incoming\n');
+    git(repoRoot, 'remote', 'add', 'origin', repoRoot);
+    git(repoRoot, 'config', 'maintenance.auto', 'true');
+    const trace = join(repoRoot, 'drain-trace.json').replaceAll('\\', '/');
+    vi.stubEnv('GIT_TRACE2_EVENT', trace);
+    expect(await drain(handle)).toEqual({ unmerged: [] });
+    const commands = readFileSync(trace, 'utf8').trim().split('\n')
+      .map(line => JSON.parse(line).name);
+    expect(commands).toEqual(expect.arrayContaining(['fetch', 'merge']));
+    expect(commands).not.toContain('maintenance');
+  });
+
   function hasExited(pid: number): boolean {
     try {
       process.kill(pid, 0);
@@ -378,7 +395,14 @@ describe('Team drain Git operations', () => {
     expect(ancestryStatus(sha)).toBe(0);
   });
 
-  it.each(['reset', 'ORIG_HEAD', 'leader ref', 'nested ref', 'nested ref options', 'nested bookkeeping ref', 'nested alias', 'nested replace', 'nested push', 'nested packed deletion', 'nested packed creation', 'nested packed foreign lock', 'nested packed shell alias foreign lock', 'nested pin prefix', 'fetch', 'merge', 'merge checkout', 'merge checkout empty directory', 'merge checkout oversized names', 'merge checkout refresh', 'merge checkout limited buffer'])(
+  it.each([
+    'reset', 'ORIG_HEAD', 'leader ref', 'nested ref', 'nested ref options', 'nested bookkeeping ref',
+    'nested alias', 'nested replace', 'nested push', 'nested packed deletion', 'nested packed creation',
+    'nested packed foreign lock', 'nested packed shell alias foreign lock', 'nested packed shell alias trace off',
+    'nested pin prefix', 'fetch', 'merge', 'merge checkout', 'merge checkout empty directory',
+    'merge checkout nested directories', 'merge checkout oversized names', 'merge checkout refresh',
+    'merge checkout limited buffer',
+  ])(
     'bounds Git %s by the remaining drain budget and preserves the worker for restart',
     async (step) => {
       const { repoRoot, leaderBranch } = config;
@@ -389,6 +413,8 @@ describe('Team drain Git operations', () => {
       // the PID marker. Scale both the deadline and blocking delay on Windows.
       const budget = process.platform === 'win32' ? (nested ? 8000 : 5000) : 1000;
       config.drainTimeoutMs = budget;
+      // Keep checkout bytes independent of Git for Windows' default conversion.
+      git(repoRoot, 'config', 'core.autocrlf', 'false');
       const handle = await start();
       await handle.registerWorker(worker.name);
       await handle.registerWorker('worker-2');
@@ -396,7 +422,7 @@ describe('Team drain Git operations', () => {
       const emptyDirectory = step === 'merge checkout empty directory';
       const oversized = step === 'merge checkout oversized names';
       const additionalNames = oversized
-        ? Array.from({ length: 200 }, (_, index) => `b-${String(index).padStart(3, '0')}-${'x'.repeat(120)}.txt`)
+        ? Array.from({ length: 400 }, (_, index) => `b-${String(index).padStart(3, '0')}-${'x'.repeat(52)}.txt`)
         : [];
       if (oversized) {
         expect(Buffer.byteLength(additionalNames.join('\0'))).toBeGreaterThan(24_000);
@@ -414,7 +440,8 @@ describe('Team drain Git operations', () => {
       const newBlob = replace ? git(repoRoot, 'rev-parse', `${queued}:queued.txt`) : '';
       const bookkeeping = ['nested bookkeeping ref', 'nested alias'].includes(step) || step.startsWith('nested packed ');
       const packedDeletion = step === 'nested packed deletion';
-      const shellAlias = step === 'nested packed shell alias foreign lock';
+      const shellAlias = step.startsWith('nested packed shell alias');
+      if (step === 'nested packed shell alias trace off') vi.stubEnv('GIT_TRACE2', 'off');
       const foreign = step === 'nested packed foreign lock' || shellAlias;
       const packedCreation = step === 'nested packed creation' || foreign;
       const pinPrefix = step === 'nested pin prefix';
@@ -496,6 +523,9 @@ describe('Team drain Git operations', () => {
         if (emptyDirectory) {
           mkdirSync(join(merger, 'a-first.txt'));
           expect(readdirSync(join(merger, 'a-first.txt'))).toEqual([]);
+        }
+        if (step === 'merge checkout nested directories') {
+          mkdirSync(join(merger, 'a-first.txt', 'empty', 'child'), { recursive: true });
         }
         if (step === 'merge checkout refresh') installGitHook('post-checkout', 'touch -t 200001010000 README.md');
       } else {
@@ -752,6 +782,7 @@ describe('Team drain Git operations', () => {
     if (mode === 'foreign') {
       git(repoRoot, 'clone', '--local', repoRoot, target);
       vi.stubEnv('OTHER_DIR', join(target, '.git').replaceAll('\\', '/'));
+      mkdirSync(join(target, '.git/hooks'), { recursive: true });
       writeFileSync(join(target, '.git/hooks/reference-transaction'), `#!/bin/sh\n${veto}\n`, { mode: 0o755 });
     }
     installGitHook('reference-transaction', mode === 'strict' ? veto : 'exit 0');

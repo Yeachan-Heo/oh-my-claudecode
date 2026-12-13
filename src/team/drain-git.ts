@@ -110,10 +110,11 @@ track_writer() {
         export OMC_DRAIN_NESTED=1
         export OMC_DRAIN_WRITER="$command_name"
         # Shell aliases launch Git outside this shim. Trace2 propagates
-        # the actual command hierarchy to hooks even with output discarded.
+        # the actual command hierarchy to hooks. Use Git's stderr target
+        # rather than a platform-specific null device path.
         if [ -z "$command_name" ]; then
           case "$GIT_TRACE2" in
-            ''|0|false) export GIT_TRACE2=/dev/null ;;
+            ''|0|[Ff][Aa][Ll][Ss][Ee]|[Oo][Ff][Ff]|[Nn][Oo]) export GIT_TRACE2=1 ;;
           esac
         fi
         exec git "$@" ;;
@@ -383,9 +384,11 @@ export function createDrainGit(deadline: number, mergerPath: string, leaderRef: 
     if (expired || Date.now() >= deadline) throw new DrainTimeout();
     const indexDir = cwd === mergerPath ? scratch : undefined;
     // Keep the real Git directory for conditional settings. Only the index is private.
-    const argv = indexDir
-      ? ['-c', 'submodule.recurse=false', ...(hooksPath ? ['-c', 'core.hooksPath=' + hooksPath] : []), ...args]
-      : args;
+    // Automatic maintenance can start untracked pack-refs writers during fetch or merge.
+    const argv = ['-c', 'maintenance.auto=false'];
+    if (indexDir) argv.push('-c', 'submodule.recurse=false');
+    if (hooksPath) argv.push('-c', 'core.hooksPath=' + hooksPath);
+    argv.push(...args);
     try {
       const { status, stdout } = process.platform === 'win32'
         ? await (windows ??= startWindowsDrainGit(env)).run(cwd, argv, input, indexDir)
@@ -444,6 +447,12 @@ export function createDrainGit(deadline: number, mergerPath: string, leaderRef: 
     additions = names.split('\0').filter(Boolean);
   }
 
+  function emptyDirectoryTree(path: string): boolean {
+    if (Date.now() >= deadline) throw new DrainTimeout();
+    return readdirSync(path, { withFileTypes: true }).every(entry =>
+      entry.isDirectory() && emptyDirectoryTree(join(path, entry.name)));
+  }
+
   const git: DrainGit = async (cwd, ...args) => {
     if (!scratch && cwd === mergerPath && (args[0] === 'reset' || args[0] === 'read-tree')) {
       const dir = await run(cwd, ['rev-parse', '--absolute-git-dir']);
@@ -479,8 +488,8 @@ export function createDrainGit(deadline: number, mergerPath: string, leaderRef: 
         const path = checkoutFile(cwd, name);
         if (!path) return false;
         const stat = lstatSync(path, { throwIfNoEntry: false });
-        // Git can replace an empty directory with an incoming file.
-        return !stat || (stat.isDirectory() && readdirSync(path).length === 0);
+        // Git can replace a tree containing directories only, but not user files.
+        return !stat || (stat.isDirectory() && emptyDirectoryTree(path));
       });
       if (replaceable.length) {
         checkout = replaceable;
