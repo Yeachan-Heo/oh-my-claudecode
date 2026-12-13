@@ -3044,11 +3044,11 @@ export async function createTeamSession(
   cwd: string,
   options: CreateTeamSessionOptions = {},
 ): Promise<TeamSession> {
-  const multiplexerContext = detectTeamMultiplexerContext();
-  const inTmux = multiplexerContext === "tmux";
-  const inCmux = multiplexerContext === "cmux";
   const backend = resolveTeamMultiplexer(options.multiplexer);
   const herdrBackend = backend === "herdr" || backend === "herdr-core";
+  const multiplexerContext = herdrBackend ? "none" : detectTeamMultiplexerContext();
+  const inTmux = multiplexerContext === "tmux";
+  const inCmux = multiplexerContext === "cmux";
   const useDedicatedWindow = Boolean(options.newWindow && inTmux);
   if (multiplexerContext === "none" && !herdrBackend) {
     validateTmux();

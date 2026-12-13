@@ -6,7 +6,8 @@
  * Live integration lives in herdr-session-realherdr.test.ts.
  */
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import * as core from "../herdr-core.js";
 import {
   HerdrError,
   HERDR_TEAM_WORKSPACE_LABEL_PREFIX,
@@ -29,6 +30,7 @@ import {
   teardownHerdrWorker,
 } from "../herdr-session.js";
 import {
+  createTeamSession,
   isHerdrPaneId,
   isHerdrSessionTarget,
   providerForTeamTarget,
@@ -63,6 +65,38 @@ function fakeExec(
 describe("herdr-core team transport", () => {
   const workspace = `hc${"a".repeat(32)}`;
   const pane = `${workspace}:t1b`;
+
+  it("keeps the core target inside tmux even with a window request", async () => {
+    const create = vi.spyOn(core, "createCoreWorkspace").mockResolvedValue(workspace);
+    vi.stubEnv("TMUX", "/tmp/unused,1,0");
+    vi.stubEnv("TMUX_PANE", "%3");
+    try {
+      const session = await createTeamSession("alpha", 0, process.cwd(), {
+        multiplexer: "herdr-core", newWindow: true,
+      });
+      expect(session.sessionName).toBe(`herdr:${workspace}`);
+      expect(session.leaderPaneId).toBe("");
+      expect(session.tmuxServerIdentity).toBeUndefined();
+    } finally {
+      vi.unstubAllEnvs();
+      create.mockRestore();
+    }
+  });
+
+  it("reads finished terminals only within the team without treating them as live", async () => {
+    const { fn, calls } = fakeExec(([cmd, ...args]) => {
+      if (cmd === "read") return { stdout: "startup failed" };
+      const terminals = args.includes("--all") && args.includes(`omc.team=${workspace}`)
+        ? [{ address: "t1b", state: "finished" }] : [];
+      return { stdout: JSON.stringify({ terminals }) };
+    });
+    const opts = { execFn: fn };
+    expect(await captureHerdrWorkerPane(pane, 10, opts)).toBe("startup failed");
+    expect(await isHerdrWorkerAlive(pane, opts)).toBe(false);
+    await expect(herdrSendPrompt(pane, "work", opts)).rejects.toThrow(/foreign/);
+    await teardownHerdrWorker(pane, opts);
+    expect(calls.filter(([cmd]) => cmd !== "ls")).toEqual([["read", "t1b", "--lines", "10"]]);
+  });
 
   it("elects hc independently and preserves the transport after reload", () => {
     expect(resolveTeamMultiplexer(undefined, { OMC_TEAM_MULTIPLEXER: "herdr-core" })).toBe("herdr-core");

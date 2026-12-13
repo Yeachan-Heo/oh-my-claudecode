@@ -23,12 +23,16 @@ export async function createCoreWorkspace(): Promise<string> {
   return id;
 }
 
-export async function corePanes(id: string, options: HerdrExecOptions): Promise<string[]> {
-  const { terminals } = JSON.parse(await hc(["ls", "--label", `omc.team=${id}`, "--json"], options));
+export async function corePanes(id: string, options: HerdrExecOptions, includeFinished = false): Promise<string[]> {
+  const args = ["ls", "--label", `omc.team=${id}`, "--json"];
+  if (includeFinished) args.push("--all");
+  const { terminals } = JSON.parse(await hc(args, options));
   if (!Array.isArray(terminals)) throw new Error("Invalid hc ls response");
   return terminals.map(({ address, state }) => {
     const pane = `${id}:${address}`;
-    if (state !== "live" || !isCorePane(pane)) throw new Error("Invalid live hc terminal");
+    if ((state !== "live" && !(includeFinished && state === "finished")) || !isCorePane(pane)) {
+      throw new Error("Invalid hc terminal");
+    }
     return pane;
   });
 }
@@ -46,7 +50,7 @@ export async function createCoreWorker(id: string, cwd: string, label: string, o
 
 export async function coreCommand(pane: string, command: "send" | "keys" | "read" | "kill", args: string[], options: HerdrExecOptions): Promise<string> {
   const [id, address] = pane.split(":");
-  if (!(await corePanes(id, options)).includes(pane)) {
+  if (!(await corePanes(id, options, command === "read")).includes(pane)) {
     if (command === "kill") return "";
     throw new Error("Missing or foreign hc terminal");
   }
