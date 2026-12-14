@@ -913,9 +913,9 @@ export function tokenizePowerShell(src, splitGroups = false, arrayBody = false) 
         continue;
       }
     }
-    const array = c === '@' && s[i + 1] === '(';
-    if (splitGroups && (array || (c === '(' && /[ \t&]/.test(i === continuedTo ? beforeContinuation : s[i - 1])))) {
-      const end = subexprEnd(i + (array ? 2 : 1), 1);
+    const prefixed = (c === '@' || c === '$') && s[i + 1] === '(';
+    if (splitGroups && (prefixed || (c === '(' && /[ \t&]/.test(i === continuedTo ? beforeContinuation : s[i - 1])))) {
+      const end = subexprEnd(i + (prefixed ? 2 : 1), 1);
       if (s[end - 1] === ')') {
         flushCode(i);
         push('group', i, end, true);
@@ -972,7 +972,22 @@ function powerShellBoundaries(s) {
     return { end: n, closed: false };
   };
   const commentAt = (i, arrayBody) => {
-    if (s.startsWith('<#', i)) {
+    const block = s.startsWith('<#', i);
+    if (!block && s[i] !== '#') return null;
+    // Both comment forms require a boundary. Skip continued newlines,
+    // but treat escaped separators as part of the preceding argument.
+    let boundary = i;
+    while (boundary > 0) {
+      const prev = s[boundary - 1];
+      if (!/[\s;|&({]/.test(prev) && !(arrayBody && prev === ',')) return null;
+      const separator = prev === '\n' && s[boundary - 2] === '\r' ? boundary - 2 : boundary - 1;
+      let start = separator;
+      while (s[start - 1] === '`') start--;
+      if ((separator - start) % 2 === 0) break;
+      if (prev !== '\n') return null;
+      boundary = separator - 1;
+    }
+    if (block) {
       let depth = 1;
       let k = i + 2;
       while (k < n) {
@@ -987,26 +1002,9 @@ function powerShellBoundaries(s) {
       }
       return { end: n, closed: false };
     }
-    // Commas separate array values but can be literal in native command arguments.
-    if (s[i] === '#') {
-      // A continued newline disappears; test the boundary before it instead.
-      // Other escaped separators (and paired backticks) are argument data.
-      let boundary = i;
-      while (boundary > 0) {
-        const prev = s[boundary - 1];
-        if (!/[\s;|&({]/.test(prev) && !(arrayBody && prev === ',')) return null;
-        const separator = prev === '\n' && s[boundary - 2] === '\r' ? boundary - 2 : boundary - 1;
-        let start = separator;
-        while (s[start - 1] === '`') start--;
-        if ((separator - start) % 2 === 0) break;
-        if (prev !== '\n') return null;
-        boundary = separator - 1;
-      }
-      let end = i + 1;
-      while (end < n && s[end] !== '\r' && s[end] !== '\n') end++;
-      return { end, closed: true };
-    }
-    return null;
+    let end = i + 1;
+    while (end < n && s[end] !== '\r' && s[end] !== '\n') end++;
+    return { end, closed: true };
   };
   // End index of a "..." whose opening quote is at j (handles `x escapes, "" and nested $(...)), -1 when unclosed.
   const doubleEnd = (j, level = 0) => {

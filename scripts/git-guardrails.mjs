@@ -182,7 +182,8 @@ function normalizePowerShell(command, depth = 0) {
       // A quoted value is one literal argument. A pipeline also supplies one
       // argument, but its commands must remain visible to the shell walker.
       const array = text.startsWith('@(');
-      let body = text.slice(array ? 2 : 1, -1).trim();
+      const subexpression = text.startsWith('$(');
+      let body = text.slice(array || subexpression ? 2 : 1, -1).trim();
       // Peel only whole enclosing groups. The leading space puts the
       // tokenizer in argument position without treating sibling groups as one.
       for (let level = depth + 1; body.startsWith('('); level++) {
@@ -193,7 +194,7 @@ function normalizePowerShell(command, depth = 0) {
       }
       const parts = tokenizePowerShell(body, false, array).filter(part => part.kind !== 'comment');
       // Empty arrays contribute no native arguments, not a placeholder word.
-      if (array && argumentPosition && parts.every(part => part.kind === 'code' && !part.text.trim())) return '';
+      if ((array || subexpression) && argumentPosition && parts.every(part => part.kind === 'code' && !part.text.trim())) return '';
       // An array collects output from each statement as well as comma lists.
       // Keep variable slots in order; leave executable expressions to the walker.
       const quoted = parts.filter(part => ['single', 'double', 'here-single', 'here-double'].includes(part.kind));
