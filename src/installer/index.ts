@@ -32,7 +32,6 @@ import { getOmcRoot } from '../lib/worktree-paths.js';
 import { syncOmcLearnedUserSkillsForClaudeCode } from '../utils/user-skill-compat.js';
 import { OMC_PLUGIN_ROOT_ENV } from '../lib/env-vars.js';
 import { applyExtraDisallowedToolsToMarkdown, getExtraDisallowedTools, isPlainYamlToken } from '../agents/utils.js';
-import { analyzeLegacyClaudeMd, OMC_END_MARKER, OMC_START_MARKER, parseClaudeMdMarkers, removeClaudeMdRanges } from './claude-md-analysis.js';
 import { executeClaudeMdTransaction, isClaudeMdEnabledInConfig } from './claude-md-transaction.js';
 import { HISTORICAL_AGENT_OWNERSHIP, type HistoricalAgentOwnership } from './historical-agent-ownership.js';
 import entitlementManifest from '../config/builtin-skill-entitlements.json' with { type: 'json' };
@@ -50,13 +49,6 @@ export const VERSION_FILE = join(CLAUDE_CONFIG_DIR, '.omc-version.json');
 const OMC_MANAGED_SKILL_MARKER = '.omc-managed';
 const PLUGIN_FULL_SKILL_BODIES_DIR = 'skill-bodies';
 const PLUGIN_COMPACT_SKILL_SHIM_MARKER = '<!-- OMC:COMPACT-PLUGIN-SKILL -->';
-
-/**
- * Core commands - DISABLED for v3.0+
- * All commands are now plugin-scoped skills managed by Claude Code.
- * The installer no longer copies commands to ~/.claude/commands/
- */
-export const CORE_COMMANDS: string[] = [];
 
 /** Current version */
 export const VERSION = getRuntimePackageVersion();
@@ -252,20 +244,6 @@ function buildStatusLineCommand(
   return `node ${quoteShellArg(normalizedHudScriptPath)}`;
 }
 
-
-function generatedUserCustomizationHeaderRanges(markers: ReturnType<typeof parseClaudeMdMarkers>): Array<{ start: number; end: number }> {
-  const ranges: Array<{ start: number; end: number }> = [];
-  const generatedHeaders = new Set(['<!-- User customizations -->', '<!-- User customizations (recovered from corrupted markers) -->']);
-  for (let index = 1; index < markers.lines.length; index += 1) {
-    const header = markers.lines[index];
-    const separator = markers.lines[index - 1];
-    if (!generatedHeaders.has(header.text) || separator.text !== '') continue;
-    if (markers.managedRanges.some(range => range.end === separator.start)) {
-      ranges.push({ start: separator.start, end: header.eolEnd });
-    }
-  }
-  return ranges;
-}
 
 /** Installation result */
 export interface InstallResult {
@@ -2236,30 +2214,6 @@ function loadAgentDefinitions(): Record<string, string> {
   return definitions;
 }
 
-/**
- * Load command definitions from /commands/*.md files
- *
- * NOTE: The commands/ directory was removed in v4.1.16 (#582).
- * All commands are now plugin-scoped skills. This function returns
- * an empty object for backward compatibility.
- */
-function loadCommandDefinitions(): Record<string, string> {
-  const commandsDir = join(getPackageDir(), 'commands');
-
-  if (!existsSync(commandsDir)) {
-    return {};
-  }
-
-  const definitions: Record<string, string> = {};
-  for (const file of readdirSync(commandsDir)) {
-    if (file.endsWith('.md')) {
-      definitions[file] = readFileSync(join(commandsDir, file), 'utf-8');
-    }
-  }
-
-  return definitions;
-}
-
 function toSafeStandaloneSkillName(name: string): string {
   const normalized = name.trim();
   return CC_NATIVE_COMMANDS.has(normalized.toLowerCase())
@@ -2422,51 +2376,6 @@ export function syncPersistedSetupVersion(options?: {
   mkdirSync(dirname(configPath), { recursive: true });
   writeFileSync(configPath, JSON.stringify({ ...config, setupVersion: normalizedVersion }, null, 2));
   return true;
-}
-
-/**
- * Merge OMC content into existing CLAUDE.md using markers
- * @param existingContent - Existing CLAUDE.md content (null if file doesn't exist)
- * @param omcContent - New OMC content to inject
- * @returns Merged content with markers
- */
-export function mergeClaudeMd(existingContent: string | null, omcContent: string, version?: string): string {
-  const START_MARKER = OMC_START_MARKER;
-  const END_MARKER = OMC_END_MARKER;
-  const USER_CUSTOMIZATIONS = '<!-- User customizations -->';
-
-  // Idempotency guard: accept the current managed representation as input.
-  let cleanOmcContent = omcContent;
-  const sourceMarkers = parseClaudeMdMarkers(omcContent);
-  if (sourceMarkers.state === 'corrupt' || sourceMarkers.managedRanges.length > 1) {
-    throw new Error('OMC content must contain at most one complete managed block');
-  }
-  if (sourceMarkers.managedRanges.length === 1) {
-    const managed = sourceMarkers.managedRanges[0];
-    cleanOmcContent = omcContent.slice(managed.contentStart, managed.contentEnd).trim();
-  }
-
-  cleanOmcContent = cleanOmcContent.replace(/<!-- OMC:VERSION:[^\s]*? -->\n?/, '');
-  const versionMarker = version ? `<!-- OMC:VERSION:${version} -->\n` : '';
-  if (!existingContent) {
-    return `${START_MARKER}\n${versionMarker}${cleanOmcContent}\n${END_MARKER}\n`;
-  }
-
-  const existingMarkers = parseClaudeMdMarkers(existingContent);
-  if (existingMarkers.state === 'corrupt') {
-    throw new Error(`Existing CLAUDE.md has corrupt OMC markers: ${existingMarkers.diagnostics.join(', ')}`);
-  }
-
-  const legacy = analyzeLegacyClaudeMd(existingContent);
-  const preservedUserContent = removeClaudeMdRanges(existingContent, [
-    ...existingMarkers.managedRanges,
-    ...legacy.exactMatches,
-    ...generatedUserCustomizationHeaderRanges(existingMarkers),
-  ]);
-  if (preservedUserContent.trim().length === 0) {
-    return `${START_MARKER}\n${versionMarker}${cleanOmcContent}\n${END_MARKER}\n`;
-  }
-  return `${START_MARKER}\n${versionMarker}${cleanOmcContent}\n${END_MARKER}\n\n${USER_CUSTOMIZATIONS}\n${preservedUserContent}`;
 }
 
 /**
@@ -2650,35 +2559,6 @@ export function install(options: InstallOptions = {}): InstallResult {
       // Commands are accessible via the plugin system (${CLAUDE_PLUGIN_ROOT}/commands/)
       // and are managed by Claude Code's skill discovery mechanism.
       log('Skipping slash command installation (all commands are now plugin-scoped skills)');
-
-      // The command installation loop is disabled - CORE_COMMANDS is empty
-      for (const [filename, content] of Object.entries(loadCommandDefinitions())) {
-        // All commands are skipped - they're managed by the plugin system
-        if (!CORE_COMMANDS.includes(filename)) {
-          log(`  Skipping ${filename} (plugin-scoped skill)`);
-          continue;
-        }
-
-        const filepath = join(COMMANDS_DIR, filename);
-
-        // Create command directory if needed (only for nested paths like 'ultrawork/skill.md')
-        // Handle both Unix (/) and Windows (\) path separators
-        if (filename.includes('/') || filename.includes('\\')) {
-          const segments = filename.split(/[/\\]/);
-          const commandDir = join(COMMANDS_DIR, segments[0]);
-          if (!existsSync(commandDir)) {
-            mkdirSync(commandDir, { recursive: true });
-          }
-        }
-
-        if (existsSync(filepath) && !options.force) {
-          log(`  Skipping ${filename} (already exists)`);
-        } else {
-          writeFileSync(filepath, content);
-          result.installedCommands.push(filename);
-          log(`  Installed ${filename}`);
-        }
-      }
 
       // Standalone installs still need ~/.claude/hooks/* scripts because their
       // settings.json hook entries execute those local paths directly. Plugin installs

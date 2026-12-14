@@ -41,6 +41,33 @@ describe('CLAUDE.md transactions', () => {
     expect(readFileSync(join(root, 'CLAUDE.md'), 'utf8')).toBe('<!-- OMC:START -->\n# canonical\n<!-- OMC:END -->\n');
   });
 
+  it('injects the provided version marker into a fresh managed block', () => {
+    const { root, source } = fixture();
+    const result = executeClaudeMdTransaction({ mode: 'local', root, source, sourceRoot: join(root, 'plugin'), version: '4.6.7' });
+    expect(result.ok).toBe(true);
+    expect(readFileSync(join(root, 'CLAUDE.md'), 'utf8')).toBe('<!-- OMC:START -->\n<!-- OMC:VERSION:4.6.7 -->\n# canonical\n<!-- OMC:END -->\n');
+  });
+
+  it('replaces a stale version marker in the existing managed block and keeps user notes', () => {
+    const { root, source } = fixture();
+    writeFileSync(join(root, 'CLAUDE.md'), '<!-- OMC:START -->\n<!-- OMC:VERSION:4.5.0 -->\nOld content\n<!-- OMC:END -->\n\n<!-- User customizations -->\nmy notes');
+    const result = executeClaudeMdTransaction({ mode: 'local', root, source, sourceRoot: join(root, 'plugin'), version: '4.6.7' });
+    expect(result.ok).toBe(true);
+    const content = readFileSync(join(root, 'CLAUDE.md'), 'utf8');
+    expect(content).toContain('<!-- OMC:VERSION:4.6.7 -->');
+    expect(content).not.toContain('4.5.0');
+    expect(content.match(/<!-- OMC:VERSION:/g)).toHaveLength(1);
+    expect(content).toContain('my notes');
+  });
+
+  it('strips an embedded version marker from the canonical source before writing the current version', () => {
+    const { root, source } = fixture();
+    writeFileSync(source, '<!-- OMC:START -->\n<!-- OMC:VERSION:4.0.0 -->\n# canonical\n<!-- OMC:END -->\n');
+    const result = executeClaudeMdTransaction({ mode: 'local', root, source, sourceRoot: join(root, 'plugin'), version: '4.6.7' });
+    expect(result.ok).toBe(true);
+    expect(readFileSync(join(root, 'CLAUDE.md'), 'utf8')).toBe('<!-- OMC:START -->\n<!-- OMC:VERSION:4.6.7 -->\n# canonical\n<!-- OMC:END -->\n');
+  });
+
   it('keeps the canonical missing-marker diagnostic compatible', () => {
     const { root, source } = fixture();
     writeFileSync(source, '# not managed\n');

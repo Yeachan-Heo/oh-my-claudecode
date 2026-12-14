@@ -5,7 +5,6 @@ import { readdirSync } from 'fs';
 import { basename, dirname, join } from 'path';
 import { tmpdir } from 'os';
 import { fileURLToPath, pathToFileURL } from 'url';
-import { KEYWORD_DETECTOR_SCRIPT_NODE } from '../hooks.js';
 import { provisionStandaloneStateLockBridge } from '../index.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -97,7 +96,7 @@ function runPreToolPayloadRaw(
 
 describe('keyword-detector packaged artifacts', () => {
   it('does not ship stale pipeline keyword handling in installer templates', () => {
-    const template = KEYWORD_DETECTOR_SCRIPT_NODE;
+    const template = readFileSync(join(packageRoot, 'templates', 'hooks', 'keyword-detector.mjs'), 'utf-8');
 
     for (const snippet of STALE_PIPELINE_SNIPPETS) {
       expect(template).not.toContain(snippet);
