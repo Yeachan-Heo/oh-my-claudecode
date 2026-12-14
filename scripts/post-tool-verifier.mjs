@@ -1102,7 +1102,7 @@ function generateMessage(toolName, toolOutput, sessionId, toolCount, directory, 
         QUIET_LEVEL < 2 &&
         (isBackgroundToolInvocation(toolInput) || detectAnnouncedBackgroundLaunch(toolOutput))
       ) {
-        message = 'Background task launched. Check its results when needed.';
+        message = 'Background task launched. Check the results when it finishes; if the completion notification lists an output file, read it for details.';
       } else if (QUIET_LEVEL < 2 && toolCount > 5) {
         message = `Multiple tasks delegated (${toolCount} total). Track their completion status.`;
       }
