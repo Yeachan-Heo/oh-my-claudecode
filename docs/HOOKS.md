@@ -148,6 +148,8 @@ With `OMC_SHELL_CHECKS=1` it also checks Bash and PowerShell commands, and `Writ
 
 ### Denial counter
 
+The variables for this section are in the [Jev environment variables](JEV.md#environment-variables) table of `docs/JEV.md`.
+
 Opt-in with `OMC_JEV_DENIAL_COUNTER=1`. Every refusal of `pre-tool-enforcer.mjs` (agent pool, agent type, plan write guard, shell checks, session handoff, `/goal` guard, skill-vs-agent, model routing, force delegation, read budget, agent-heavy preflight) passes through one counter. A model that repeats the same refused call gets an escalation instead of a bare refusal. The module is `scripts/lib/jev-denial-counter.mjs`. With the switch unset the refusal text is unchanged and no counter file is written.
 
 - **Key.** The guard name and the normalized reason. UUIDs, timestamps, times of day, epoch milliseconds, temp paths and long hex values are replaced by placeholders, so one loop shares one key.
@@ -165,6 +167,8 @@ Opt-in with `OMC_JEV_DENIAL_COUNTER=1`. Every refusal of `pre-tool-enforcer.mjs`
 - **Lock.** `OMC_JEV_DENIAL_LOCK_MS` (default 1800) and `OMC_JEV_DENIAL_LOCK_ATTEMPTS` (default 50). When the lock is unavailable the increment is not counted, a `state-lock-unavailable` row is written, and the refusal gets the marker (`#0`) and the common sentences but no escalation text.
 
 ### Session handoff
+
+The variables for this section are in the [Jev environment variables](JEV.md#environment-variables) table of `docs/JEV.md`.
 
 Opt-in with `OMC_JEV_HANDOFF=1` (off by default; without it the transcript size is not read, no state is written and the `/goal` refusal is unchanged). For a long main session whose transcript is growing toward the size `pre-tool-enforcer.mjs` can still read (25 MiB), `scripts/lib/jev-handoff.mjs` gives a controlled way to hand the work to a fresh session:
 
