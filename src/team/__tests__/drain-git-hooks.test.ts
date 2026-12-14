@@ -111,7 +111,9 @@ describe('Team drain Git hook configuration', () => {
     git(config.repoRoot, 'update-ref', 'refs/heads/bookkeeping', 'HEAD');
   }, 10000);
 
-  it.skipIf(process.platform !== 'linux').each(['preview', 'common HEAD', 'detached HEAD', 'foreign HEAD'])('releases nested writer locks during %s', async mode => {
+  it.skipIf(process.platform !== 'linux').each([
+    'preview', 'driver packing', 'external diff', 'common HEAD', 'detached HEAD', 'foreign HEAD', 'discovered HEAD',
+  ])('releases nested writer locks during %s', async mode => {
     const { repoRoot, leaderBranch } = config;
     const merger = join(repoRoot, '..', 'writer-merger');
     const sha = await fixture.commitFile('worker-1', 'both.txt', 'worker\n');
@@ -119,13 +121,27 @@ describe('Team drain Git hook configuration', () => {
     git(repoRoot, 'add', 'both.txt');
     git(repoRoot, 'commit', '-qm', 'Leader edit');
     git(repoRoot, 'worktree', 'add', '--force', merger, leaderBranch);
-    const preview = mode === 'preview';
+    const packing = mode === 'driver packing';
+    const preview = mode === 'preview' || packing;
     const foreign = mode === 'foreign HEAD';
-    const lock = join(repoRoot, '.git/HEAD.lock');
-    const ref = preview ? 'refs/heads/bookkeeping' : foreign ? `refs/heads/${leaderBranch}` : 'HEAD';
+    const lock = join(repoRoot, packing ? '.git/refs/tags/probe.lock' : '.git/HEAD.lock');
+    const ref = packing ? 'refs/tags/probe' : preview || mode === 'external diff'
+      ? 'refs/heads/bookkeeping' : foreign ? `refs/heads/${leaderBranch}` : 'HEAD';
     if (preview) {
       writeFileSync(join(repoRoot, '.git/info/attributes'), 'both.txt merge=probe\n');
-      git(repoRoot, 'config', 'merge.probe.driver', `git update-ref ${ref} HEAD`);
+      if (packing) {
+        git(repoRoot, 'tag', 'probe');
+        writeFileSync(lock, 'other writer');
+      }
+      git(repoRoot, 'config', 'merge.probe.driver', packing ? 'git pack-refs --no-prune' : `git update-ref ${ref} HEAD`);
+    } else if (mode === 'external diff') {
+      const helper = installGitHook('diff-helper', `exec git update-ref ${ref} HEAD`);
+      git(repoRoot, 'config', 'diff.external', helper);
+      installGitHook('post-index-change', 'git diff --cached --ext-diff HEAD');
+    } else if (mode === 'discovered HEAD') {
+      git(repoRoot, 'checkout', '--detach');
+      vi.stubEnv('MAIN_DIR', repoRoot);
+      installGitHook('post-index-change', `unset $(git rev-parse --local-env-vars); git -C "$MAIN_DIR" update-ref HEAD ${sha}`);
     } else {
       // A detached HEAD forces a direct HEAD transaction on all Git versions.
       if (mode !== 'common HEAD') git(repoRoot, 'checkout', '--detach');
@@ -154,10 +170,11 @@ describe('Team drain Git hook configuration', () => {
       await runner.dispose();
     }
     expect(existsSync(transaction + '.ready')).toBe(true);
-    if (foreign) expect(readFileSync(lock, 'utf8')).toBe('other writer');
+    if (foreign || packing) expect(readFileSync(lock, 'utf8')).toBe('other writer');
     else if (!preview) expect(existsSync(lock)).toBe(false);
     installGitHook('reference-transaction', 'cat >/dev/null');
-    git(repoRoot, 'update-ref', ref, 'HEAD');
+    if (packing) git(repoRoot, 'pack-refs', '--no-prune');
+    else git(repoRoot, 'update-ref', ref, 'HEAD');
   }, 10000);
 
   it.skipIf(process.platform !== 'linux').each([1, 2])('preserves a foreign packed lock when verifying %i loose refs', async count => {

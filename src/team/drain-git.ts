@@ -102,7 +102,9 @@ needs_tracking() {
   depth=0
   while [ "$depth" -lt 16 ]; do
     case "$command_name" in
-      config|rev-parse|show|log|diff|ls-files|for-each-ref|show-ref|status) return 1 ;;
+      # Diff helpers and textconv filters can launch their own writers.
+      diff|diff-files|diff-index|diff-tree|show|log) shell_alias=1; return 1 ;;
+      config|rev-parse|ls-files|for-each-ref|show-ref|status) return 1 ;;
       pack-refs|update-ref|symbolic-ref|replace|reset|checkout|switch|merge|commit|branch|worktree|rebase|cherry-pick|revert|pull|fetch|push|tag|notes|stash|am) return 0 ;;
     esac
     # External git-foo commands, like shell aliases, can run several Git
@@ -174,9 +176,7 @@ track_writer() {
         done
         export OMC_DRAIN_NESTED=1
         export OMC_DRAIN_WRITER="$command_name"
-        # Unparsed alias expansions may launch Git outside this shim. Trace2 propagates
-        # the actual command hierarchy to hooks. Use Git's stderr target
-        # rather than a platform-specific null device path.
+        # A user hook may have cleared tracing before invoking a complex alias.
         if [ -z "$command_name" ]; then
           case "$GIT_TRACE2" in
             ''|0|[Ff][Aa][Ll][Ss][Ee]|[Oo][Ff][Ff]|[Nn][Oo]) export GIT_TRACE2=1 ;;
@@ -202,8 +202,10 @@ exec git "$@"
      [ "$(git rev-parse --git-common-dir)" -ef ${pathArg(common)} ]; } &&
    { [ "$1" = prepared ] || [ "$1" = aborted ]; }; then
   scratch=${pathArg(scratch)}
+  # Git can discover the main checkout without exporting GIT_DIR.
+  writer_dir=$(git rev-parse --absolute-git-dir) || exit 1
   pseudo_prefix=
-  if [ "$GIT_DIR" -ef ${pathArg(common)} ]; then pseudo_prefix=common-; fi
+  if [ "$writer_dir" -ef ${pathArg(common)} ]; then pseudo_prefix=common-; fi
   pin() {
     if [ -f "$1" ] && ! [ "$1" -ef "$scratch/$2" ]; then
       ln -f "$1" "$scratch/$2" || exit 1
@@ -211,9 +213,10 @@ exec git "$@"
   }
   input="$scratch/transaction-$$"
   cat > "$input" || exit 1
-  if [ "$OMC_DRAIN_NESTED" = 1 ] && [ -z "$OMC_DRAIN_WRITER" ]; then
-    OMC_DRAIN_WRITER=\${GIT_TRACE2_PARENT_NAME##*/}
-  fi
+  # Drivers inherit the proxy but can bypass the hook's git shim.
+  case "\${GIT_TRACE2_PARENT_NAME##*/}" in
+    pack-refs|update-ref) OMC_DRAIN_WRITER=\${GIT_TRACE2_PARENT_NAME##*/} ;;
+  esac
   # A loose-only deletion aborts Git's inner packed transaction while
   # retaining the store lock for the outer transaction. Verify also emits
   # zero new OIDs, but never performs this inner transaction.
@@ -240,7 +243,7 @@ exec git "$@"
   # Git retains all locks until we receive the acknowledgement. Include
   # deletions here, but leave pack-refs transactions on their own path.
   # Batch pinning resolves private locks relative to the merger only.
-  if [ "$GIT_DIR" -ef ${pathArg(dirname(scratch))} ] && [ "$OMC_DRAIN_WRITER" = update-ref ] &&
+  if [ "$writer_dir" -ef ${pathArg(dirname(scratch))} ] && [ "$OMC_DRAIN_WRITER" = update-ref ] &&
      awk 'NF != 3 || $3 !~ /^refs\\// { bad=1 } END { exit bad || NR < 2 }' "$input"; then
     ln "$input" "$input.pending" || exit 1
     while [ -e "$input.pending" ]; do
@@ -276,9 +279,9 @@ exec git "$@"
         # The main checkout may not be on the leader. In that case only
         # an explicit HEAD transaction below can establish lock ownership.
         if [ -z "$pseudo_prefix" ] || [ "$(git symbolic-ref -q HEAD)" = "$name" ]; then
-          pin "$GIT_DIR/HEAD.lock" "\${pseudo_prefix}HEAD-pin"
+          pin "$writer_dir/HEAD.lock" "\${pseudo_prefix}HEAD-pin"
         fi ;;
-      HEAD|ORIG_HEAD|AUTO_MERGE) pin "$GIT_DIR/$name.lock" "$pseudo_prefix$name-pin" ;;
+      HEAD|ORIG_HEAD|AUTO_MERGE) pin "$writer_dir/$name.lock" "$pseudo_prefix$name-pin" ;;
       refs/*)
         mkdir -p "$scratch/\${name%/*}" || exit 1
         # Git forbids .lock on every ref component, so pins cannot be directories.
@@ -553,6 +556,9 @@ function recoverCheckout(scratch: string, merger: string, base: string, candidat
 export function createDrainGit(deadline: number, mergerPath: string, leaderRef: string) {
   const env = {
     ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0',
+    // Trace2 exports the actual command hierarchy to reference hooks.
+    GIT_TRACE2: /^(?:0|false|off|no|)$/i.test(process.env.GIT_TRACE2 ?? '')
+      ? (process.platform === 'win32' ? '1' : '/dev/null') : process.env.GIT_TRACE2,
     OMC_DRAIN_PARENT_CONFIG: process.env.GIT_CONFIG_PARAMETERS,
   };
   let leaderLock: string | undefined;
