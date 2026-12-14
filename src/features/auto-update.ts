@@ -1373,6 +1373,8 @@ export async function interactiveUpdate(): Promise<void> {
 
 /**
  * Silent auto-update configuration
+ *
+ * @deprecated No replacement; removal in the next major.
  */
 export interface SilentUpdateConfig {
   /** Minimum hours between update checks (default: 24) */
@@ -1456,6 +1458,8 @@ function silentLog(message: string, logFile?: string): void {
  *
  * @param config - Silent update configuration
  * @returns Promise resolving to update result or null if skipped
+ *
+ * @deprecated Use `omc update` for manual updates; removal in the next major.
  */
 export async function silentAutoUpdate(config: SilentUpdateConfig = {}): Promise<UpdateResult | null> {
   const {
@@ -1551,6 +1555,8 @@ export async function silentAutoUpdate(config: SilentUpdateConfig = {}): Promise
 
 /**
  * Check if there's a pending restart after a silent update
+ *
+ * @deprecated No replacement; removal in the next major.
  */
 export function hasPendingUpdateRestart(): boolean {
   const state = getSilentUpdateState();
@@ -1559,6 +1565,8 @@ export function hasPendingUpdateRestart(): boolean {
 
 /**
  * Clear the pending restart flag (call after notifying user or restart)
+ *
+ * @deprecated No replacement; removal in the next major.
  */
 export function clearPendingUpdateRestart(): void {
   const state = getSilentUpdateState();
@@ -1568,6 +1576,8 @@ export function clearPendingUpdateRestart(): void {
 
 /**
  * Get the version that was silently updated to (if pending restart)
+ *
+ * @deprecated No replacement; removal in the next major.
  */
 export function getPendingUpdateVersion(): string | null {
   const state = getSilentUpdateState();
@@ -1582,6 +1592,8 @@ export function getPendingUpdateVersion(): string | null {
  * It runs the update check completely in the background without blocking.
  *
  * @param config - Silent update configuration
+ *
+ * @deprecated Use `omc update` for manual updates; removal in the next major.
  */
 export function initSilentAutoUpdate(config: SilentUpdateConfig = {}): void {
   // Run update check in background without blocking
