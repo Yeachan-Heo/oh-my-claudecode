@@ -894,7 +894,7 @@ export function tokenizePowerShell(src, splitGroups = false, arrayBody = false) 
       }
     }
     const array = c === '@' && s[i + 1] === '(';
-    if (splitGroups && (array || (c === '(' && /[ \t]/.test(s[i - 1])))) {
+    if (splitGroups && (array || (c === '(' && /[ \t&]/.test(s[i - 1])))) {
       const end = subexprEnd(i + (array ? 2 : 1), 1);
       if (s[end - 1] === ')') {
         flushCode(i);

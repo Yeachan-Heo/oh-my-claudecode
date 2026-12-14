@@ -252,7 +252,7 @@ function normalizePowerShell(command, depth = 0) {
     // Carry the preceding word across the anchored replacements, then remove it.
     const prefix = argumentPosition ? 'x' : '';
     return (prefix + translate(text.replaceAll('\r\n', '\n'))).replace(/(^|[;(\n])[ \t]*return[ \t]+/gi, '$1 ').replace(
-      /(^|[;(\n])(?:[ \t]*(?:\[[\w.+]+(?:\[,*\])?\][ \t]*)*\$(?:[\w:]+|\{[^{}\\`]+\})[ \t]*(?:[+*/%-]|\?\?)?=)+/g,
+      /(^|[;(\n])(?:[ \t]*(?:\[[\w.+]+(?:\[,*\])?\][ \t]*)*\$(?:[\w:]+|\{[^{}\\`]+\})(?:\.\w+|\[[ \t]*(?:-?\d+|\$[\w:]+)[ \t]*\])*[ \t]*(?:[+*/%-]|\?\?)?=)+/g,
       '$1 ',
     ).replace(/(^|[;|&(\n])[ \t]*\.[ \t]+/g, '$1 ').slice(prefix.length);
   }
