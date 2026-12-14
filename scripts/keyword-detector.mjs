@@ -532,10 +532,14 @@ const MULTILINGUAL_HELP_REQUEST_PATTERN =
 const ENGLISH_HELP_REQUEST_PATTERN =
   /\b(?:what(?:'s|\s+is)|what\s+are|how\s+(?:to|do\s+i)\s+use|explain|describe|tell\s+me\s+about)\b/iu;
 function hasGoverningEnglishRequest(text) {
-  // A coordinated command is independent of the preceding request.
+  // Conjunctions inside an explanation's colon-delimited payload remain governed.
+  const colon = text.search(/[:：]/u);
+  if (colon >= 0 && hasEnglishHelpOrRewrite(text.slice(0, colon))) return true;
   const clauses = text.split(/\b(?:and(?:\s+then)?|then)\s+(?=[а-яё])/iu);
   const last = clauses.at(-1);
-  const request = clauses.length > 1 && last.toLowerCase().search(OMC_RU_IMPERATIVE_PATTERN) === 0 ? last : text;
+  return hasEnglishHelpOrRewrite(clauses.length > 1 && last.toLowerCase().search(OMC_RU_IMPERATIVE_PATTERN) === 0 ? last : text);
+}
+function hasEnglishHelpOrRewrite(request) {
   if (/^\s*(?:(?:can|could|would)\s+you\s+)?(?:please,?\s+)?(?:translate|summari[sz]e|paraphrase|rewrite|proofread)\b/i.test(request)) return true;
   for (const help of request.matchAll(new RegExp(ENGLISH_HELP_REQUEST_PATTERN, 'giu'))) {
     if (!/\b(?:no need to|not|don['’]t|never|avoid)\s*$/i.test(request.slice(0, help.index))) return true;
@@ -1200,7 +1204,8 @@ function isInformationalKeywordContext(text, position, keywordLength, keywordTex
     if (russianHelp && hasActivationIntent) {
       // The Russian question can be the object of an English task.
       const taskVerb = masked.slice(lineOffset + keywordLength, clause.to).match(/^\s*to\s+(\w+)/iu)?.[1];
-      if (taskVerb && TASK_ACTION_VERB_PATTERN.test(taskVerb) && AUTOPILOT_REQUEST_START.test(prefix) &&
+      if (taskVerb && TASK_ACTION_VERB_PATTERN.test(taskVerb) &&
+          (AUTOPILOT_REQUEST_START.test(prefix) || prefix.trimStart().search(AUTOPILOT_ACTIVATION_BEFORE) === 0) &&
           !ENGLISH_HELP_REQUEST_PATTERN.test(prefix) &&
           hasEnglishActivation(masked.slice(clause.from, lineOffset + keywordLength), keywordText)) return false;
       const report = masked.slice(lineOffset + keywordLength, clause.to).search(OMC_RU_REPORT_PATTERN);
