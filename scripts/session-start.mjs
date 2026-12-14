@@ -1722,17 +1722,22 @@ async function main() {
       } catch {}
     }
 
-    // Check HUD installation: the setup reminder is shown once per config directory, then /hud setup is up to the user
+    // Check HUD installation. The reminder is shown once per cause: the marker holds the cause it was shown for, and
+    // a working HUD clears it, so a later breakage is reported again. It is recorded only after the output carries it.
     const hudCheck = await checkHudInstallation();
     const hudReminderMarker = join(configDir, '.omc', 'hud-setup-reminded');
-    if (!hudCheck.installed && !existsSync(hudReminderMarker)) {
-      messages.push(`<system-reminder>
+    let hudReminder = null;
+    if (hudCheck.installed) {
+      try { rmSync(hudReminderMarker, { force: true }); } catch { /* the next session clears it */ }
+    } else {
+      let remindedFor = null;
+      try { remindedFor = readFileSync(hudReminderMarker, 'utf-8'); } catch { /* no reminder shown yet */ }
+      if (remindedFor !== hudCheck.reason) {
+        hudReminder = `<system-reminder>
 [OMC] HUD not configured (${hudCheck.reason}). Run /hud setup then restart Claude Code.
-</system-reminder>`);
-      try {
-        mkdirSync(dirname(hudReminderMarker), { recursive: true });
-        writeFileSync(hudReminderMarker, new Date().toISOString());
-      } catch { /* the reminder repeats next session */ }
+</system-reminder>`;
+        messages.push(hudReminder);
+      }
     }
 
     if (shouldEmitModelRoutingOverride(directory)) {
@@ -2076,6 +2081,12 @@ ${contextText ? cleanBlock(cleanContent.replace(/\r\n/g, '\n')) : cleanContent}
         };
       }
       console.log(JSON.stringify(output));
+      if (hudReminder && messages.includes(hudReminder)) {
+        try {
+          mkdirSync(dirname(hudReminderMarker), { recursive: true });
+          writeFileSync(hudReminderMarker, hudCheck.reason);
+        } catch { /* the reminder repeats next session */ }
+      }
     } else {
       console.log(JSON.stringify({ continue: true, suppressOutput: true }));
     }
