@@ -597,6 +597,14 @@ function hasActivationBeforeQuote(text, start) {
   return /\b(?:use|run|start|enable|activate|invoke|trigger|launch)\s+$/i.test(text.slice(Math.max(0, start - 28), start));
 }
 
+// Test only the governing verb and the opening mode, never verbs inside the quote.
+function hasRussianQuotedCommand(text, start, end, keyword) {
+  const body = text.slice(start + 1, end - 1);
+  if (!body.startsWith(keyword) || !/^(?:$|[ \t]*[:：])/u.test(body.slice(keyword.length))) return false;
+  const prefix = text.slice(Math.max(0, start - INFORMATIONAL_CONTEXT_WINDOW), start);
+  return hasRussianActivation(prefix + keyword + text.slice(end, end + INFORMATIONAL_CONTEXT_WINDOW), keyword, prefix.length);
+}
+
 // Line-local masking cannot see balanced quotes spanning several lines.
 let wrappedQuotes;
 function insideWrappedQuote(text, position) {
@@ -606,7 +614,9 @@ function insideWrappedQuote(text, position) {
       if (!match[0].includes('\n')) continue;
       mask.fill(1, match.index, match.index + match[0].length);
       // An external verb can direct the opening command, not later examples.
-      if (hasActivationBeforeQuote(text, match.index)) mask[match.index + 1] = 0;
+      const mode = match[0].slice(1).match(/^([\p{L}-]+(?: [\p{L}-]+)?)[ \t]*[:：]/u)?.[1];
+      if (hasActivationBeforeQuote(text, match.index) ||
+          (mode && hasRussianQuotedCommand(text, match.index, match.index + match[0].length, mode))) mask[match.index + 1] = 0;
     }
     wrappedQuotes = { text, mask };
   }
@@ -977,9 +987,11 @@ function isInformationalKeywordContext(text, position, keywordLength, keywordTex
   //   though they activated before this exemption existed.
   if (keywordInsideQuotes) {
     const span = findQuotedSpanBounds(text, position);
+    const quotedModeCommand = span && span.start === position - 1 &&
+      hasRussianQuotedCommand(text, span.start, span.end, keywordText);
     // A clipped example loses its delimiters. Require activation outside it.
     if (span && (span.start < start || span.end > end) &&
-        !hasActivationBeforeQuote(text, span.start)) return true;
+        !quotedModeCommand && !hasActivationBeforeQuote(text, span.start)) return true;
     const hasGenuineCommandNearQuote = span
       ? /\b(?:fix|debug|investigate|resolve|handle|patch|address|implement|build|use|run|start|enable|activate|invoke|trigger|launch)\b/i.test(
           text.slice(Math.max(0, span.start - 28), span.start) +
@@ -987,8 +999,6 @@ function isInformationalKeywordContext(text, position, keywordLength, keywordTex
             text.slice(span.end, Math.min(text.length, span.end + 28)),
         )
       : hasExecutionDirective;
-    const quotedModeCommand = span && span.start === position - 1 && span.end === position + keywordLength + 1 &&
-      hasRussianActivation(text.slice(Math.max(lineBounds.start, start), Math.min(lineBounds.end, end)), keywordText, position - Math.max(lineBounds.start, start));
     if (!hasGenuineCommandNearQuote && !quotedModeCommand) {
       return true;
     }
@@ -1020,6 +1030,7 @@ function isInformationalKeywordContext(text, position, keywordLength, keywordTex
       const work = (requestLine === line
         ? line.slice(lineOffset + keywordLength).replace(/^\s*[:：]?\s*/u, '')
         : requestLine.trimStart()).replace(/^пожалуйста(?:\s*,\s*|\s+)/iu, '');
+      if (/^(?:auto[ -]?pilot|full auto|fullsend)$/i.test(keywordText) && AUTOPILOT_COMMAND_AFTER.test(` ${work}`)) return false;
       if (/^проверь(?:те)?(?![\p{L}\p{N}_])/iu.test(work) ||
           (work.search(OMC_RU_IMPERATIVE_PATTERN) === 0 && !work.startsWith('сравни'))) return false;
       const report = task.search(OMC_RU_REPORT_PATTERN);
@@ -1362,6 +1373,7 @@ function hasActionableAutopilotKeyword(text, pattern) {
     // A namespaced or $ / ! / slash-prefixed command is unambiguous, whatever surrounds it.
     const linePrefix = searchText.slice(getLineBounds(searchText, match.index).start, match.index);
     if (AUTOPILOT_NAMESPACE_PREFIX.test(linePrefix) || /^[ \t]*[$/!]$/.test(linePrefix)) return true;
+    if (insideWrappedQuote(searchText, match.index)) continue;
     // A command that opens its line with a command verb is judged on its own line, so a help question on an
     // earlier line does not veto it; every other mention is judged on a bounded window around it.
     const { start: lineStart, end: lineEnd } = getLineBounds(searchText, match.index);

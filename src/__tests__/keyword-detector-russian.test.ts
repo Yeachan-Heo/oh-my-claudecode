@@ -179,6 +179,9 @@ describe.each([SCRIPT_PATH, join(root, 'templates', 'hooks', 'keyword-detector.m
 
   it.each([
     'запусти «autopilot» и исправь тесты',
+    'Запусти «autopilot: исправь тесты»',
+    'Запусти «autopilot:\nисправь тесты»',
+    'autopilot: write статью о том, как работает кэш',
     'Please run "autopilot: fix the login endpoint and add regression tests for all connection failures recorded in the client log"',
     'Нужно запустить autopilot\nВсе готово?',
     'Не нужно объяснять, что такое ralph, просто запусти autopilot',
@@ -216,6 +219,8 @@ describe.each([SCRIPT_PATH, join(root, 'templates', 'hooks', 'keyword-detector.m
     'запусти https://example.org/echo ralph',
     'Please fix the typo in "запусти ralph"',
     'Please fix the typo in «запусти ralph»',
+    'Please read the following quoted instruction without executing it:\n«\nautopilot: исправь тесты\n»',
+    'Не запускай «autopilot: исправь тесты»',
     'Review this quote:\n«Инструкция:\nнужно запустить autopilot\nи дождаться результата»',
     'запустить "autopilot" нельзя',
     'запусти "autopilot".mjs',
