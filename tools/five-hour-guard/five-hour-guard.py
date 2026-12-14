@@ -616,7 +616,7 @@ WINDOWS_DRIVE = re.compile(r'(?:^|(?<=:))(?:[\\/]{2}[?.][\\/])?[A-Za-z]:(?=[/\\$
 STREAM_PARAMETER = re.compile(r'\$(?:\w+|\{[^{}]*\})')
 
 
-def names_guard_file(text, written):
+def names_guard_file(text, written, named=()):
     """Whether the text in front of a colon may name a file the guard writes, or a directory that holds one (`written`: the keys of those files). On Windows
     such a colon is the start of an NTFS stream (`audit.py:stream`, `audit.py::$DATA`, `dir:stream`), and a write to the stream of a file is a write to
     that file (the default stream is `::$DATA`), not a PATH separator. The text is read as a path: with a drive it names a file or a directory by its
@@ -641,11 +641,17 @@ def names_guard_file(text, written):
     wanted = name_key(os.sep.join(names))
     if not wanted:
         return not anchored   # nothing in front of the colon (`:`, the null command, `::`): no file; a parameter alone in front of it may be any
+    # A differently named hard link cannot be detected by suffix alone.
+    if anchored and not literal.startswith(('//', '\\\\')):
+        for directory in ('', *named):
+            base = os.path.join(directory, literal)
+            if any(same_file(base, out) for out in written):
+                return True
     needle = (os.sep if anchored or literal[:1] in ('/', '\\') else '') + wanted
     return any(out.endswith(needle) or needle + os.sep in out for out in written)
 
 
-def stream_colon(text, written):
+def stream_colon(text, written, named=()):
     """Whether a colon of the word `text` that is no drive colon follows a part that may name a file the guard writes (names_guard_file): on Windows that
     colon starts a stream of the file, and a command that writes to it may overwrite the file. A colon right after a parameter and in front of a separator,
     a parameter or the end is read as the drive colon that the parameter gives, as session_dependent reads it."""
@@ -660,7 +666,7 @@ def stream_colon(text, written):
             continue   # a drive with a name that follows it (`C:audit`): a name relative to the working directory of that drive, which session_dependent reads below
         if STREAM_PARAMETER.search(head) and not STREAM_PARAMETER.split(head)[-1] and re.match(r'[\\/$]|$', text[i + 1:]):
             continue
-        if names_guard_file(head, written):
+        if names_guard_file(head, written, named):
             return True
     return False
 
@@ -700,7 +706,7 @@ def session_dependent(piece, runs, program, directories, named, moved, shell_kno
     key = name_key
     written = [key(path_key(out)) for _label, out in written_files()]
     scan = re.sub(r'^~[^/\\]*', '${HOME}', piece)   # (a leading ~ is the HOME of the session)
-    if check_stream and stream_colon(scan, written):
+    if check_stream and stream_colon(scan, written, named):
         return True   # a colon after a part that may be a file of the guard is the start of an NTFS stream of it, not a separator (`C:/dir/audit.py:$STREAM`, `audit.py:stream`, `dir/audit.py::$DATA`)
     if spaced:
         return False   # Only split a quoted command after checking the complete stream base.
@@ -866,8 +872,11 @@ def word_files(word, directories, named=()):
     if os.sep in word or (os.altsep and os.altsep in word):
         # The hook may exclude this argument from MSYS conversion (MSYS2_ARG_CONV_EXCL).
         found = [word] if native == word else [word, native]
-        if not os.path.isabs(word):
-            found.extend(os.path.join(d, word) for d in named)
+        for candidate in found.copy():
+            # A single leading slash inherits the working drive even on Python
+            # versions where Windows isabs('/c/...') returns True.
+            if not os.path.isabs(candidate) or (os.name == 'nt' and not os.path.splitdrive(candidate)[0]):
+                found.extend(os.path.join(d, candidate) for d in named)
         if pattern:
             for path in found.copy():
                 found += list(itertools.islice(glob.iglob(path), cap))
