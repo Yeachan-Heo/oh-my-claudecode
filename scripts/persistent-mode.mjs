@@ -1841,12 +1841,12 @@ function delegateToBridge(input) {
   // supervisor 19.5s, so a second candidate must not get a fresh budget; a
   // synchronous spawn also blocks this script's own watchdog.
   const deadline = Date.now() + BRIDGE_DELEGATION_TIMEOUT_MS;
-  let failure = "no candidate ran";
+  const failures = [];
 
   for (const { command, args } of candidates) {
     const remaining = deadline - Date.now();
     if (remaining <= 0) {
-      failure = "deadline";
+      failures.push("deadline");
       break;
     }
     try {
@@ -1862,18 +1862,19 @@ function delegateToBridge(input) {
         },
       });
       if (result.status !== 0) {
-        failure = String(result.status ?? result.signal ?? result.error?.code ?? "no exit status");
+        failures.push(String(result.status ?? result.signal ?? result.error?.code ?? "no exit status"));
         continue;
       }
       const adapted = adaptBridgeOutput(result.stdout);
       if (adapted) return adapted;
-      failure = "no usable output";
+      failures.push("no usable output");
     } catch {
-      failure = "spawn threw";
+      failures.push("spawn threw");
       continue;
     }
   }
-  console.error(`[omc persistent-mode] bridge delegation failed (${failure}); reviewer gate skipped`);
+  const reason = failures.join(", ") || "no candidate ran";
+  console.error(`[omc persistent-mode] bridge delegation failed (${reason}); reviewer gate skipped`);
   return null;
 }
 
