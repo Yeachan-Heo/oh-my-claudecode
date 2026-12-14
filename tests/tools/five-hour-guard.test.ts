@@ -2318,6 +2318,14 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
       expect(r.stderr, form).toMatch(/is not read to its end/);
       expect(readText(audit), `${form}: the file is intact`).toBe(program);
     }
+    const alias = join(f.dir, 'other-name.py');
+    linkSync(audit, alias);
+    writeBeside(f, `python.exe "${alias.replace(/\\/g, '/')}:$FHG_STREAM"`);
+    writeConfig(f, { state_file: audit });
+    const linked = runSync(GUARD, guardArgs(f, ['--once']));
+    expect(linked.status, `${linked.stdout}${linked.stderr}`).toBe(2);
+    expect(linked.stderr).toMatch(/is not read to its end/);
+    expect(readText(audit)).toBe(program);
   });
 
   it.skipIf(!IS_WINDOWS)('on Windows a colon after a part that no file of the guard starts with is no stream of one, and the value of a PATH= word keeps its colon as a separator: a stream of another file, a colon list with no directory of the guard, and `PATH=DIR:$X prog` with a file of the guard in DIR are no refusal', () => {
@@ -2437,10 +2445,18 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
       return runSync(GUARD, guardArgs(f, ['--once']));
     };
     const absent = join(shadow, 'audit.exe');
-    const alias = start('PATH=/tmp/shadow-bin audit.exe', absent);
+    const command = 'PATH=/tmp/shadow-bin audit.exe';
+    const missing = start(command, absent);
+    expect(missing.status, `${missing.stdout}${missing.stderr}`).toBe(2);
+    // An absent output named in the command triggers the unresolved-name diagnostic first.
+    expect(missing.stderr).toContain('cannot be read to its end and may name');
+    expect(existsSync(absent)).toBe(false);
+    const foreign = join(shadow, 'foreign.exe');
+    writeFileSync(foreign, 'foreign program');
+    const alias = start(command, foreign);
     expect(alias.status, `${alias.stdout}${alias.stderr}`).toBe(2);
     expect(alias.stderr).toContain('Git Bash /tmp');
-    expect(existsSync(absent)).toBe(false);
+    expect(readText(foreign)).toBe('foreign program');
     // the program is audit in the directory the PATH names by its MSYS form; the guard file is audit there, not yet written: refused before the program
     const r = start(`PATH=${msys}/shadow-bin:/usr/bin audit`, join(shadow, 'audit'));
     expect(r.status, `${msys}: ${r.stdout}${r.stderr}`).toBe(2);
@@ -10210,6 +10226,45 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard weekly limit and model buckets (g
     'spec.loader.exec_module(hook)',
     'print(hook.session_model(sys.argv[2]))',
   ].join('\n'), [HOOK, file]).stdout.trim();
+
+  it('without O_NOFOLLOW a transcript swapped to a link during open supplies no model and the model-only call passes', async () => {
+    const f = fixture('transcript-swap');
+    writePauseV3(f, [{ kind: 'model_weekly', id: 'fable', family: 'Fable', resume_at: now() + 600, percent: 99 }]);
+    const other = transcriptOf(f.dir, 'claude-fable-5');
+    expect(modelSeen(other)).toBe('claude-fable-5');
+    const file = join(f.dir, 'session.jsonl');
+    writeTranscript(file, 'claude-sonnet-4');
+    const driver = [
+      'import os, runpy, sys',
+      'if hasattr(os, "O_NOFOLLOW"): del os.O_NOFOLLOW',
+      'file, other = sys.argv[1:3]',
+      'sys.argv = sys.argv[3:]',
+      'hook = runpy.run_path(sys.argv[0])',
+      'real = os.open',
+      'def swap(path, *args, **kw):',
+      '    if path == file:',
+      '        os.unlink(file)',
+      '        os.symlink(other, file)',
+      '    return real(path, *args, **kw)',
+      'os.open = swap',
+      'model = hook["session_model"]',
+      'def observe(path):',
+      '    result = model(path)',
+      '    print(result, flush=True)',
+      '    return result',
+      'hook["main"].__globals__["session_model"] = observe',
+      'sys.exit(hook["main"]())',
+    ].join('\n');
+    const h = spawnPyCode(driver, [file, other, HOOK, '--pause-file', f.pause, '--log', f.hookLog],
+      { input: hookInput('swap-session', { transcript_path: file }) });
+    try {
+      await Promise.race([h.done, sleep(20000)]);
+      expect(h.exited && h.code === 0, h.err).toBe(true);
+      expect(lstatSync(file).isSymbolicLink()).toBe(true);
+      expect(h.out.trim()).toBe('None');
+      expect(readText(f.hookLog)).not.toMatch(/hold-start/);
+    } finally { await h.stop(); }
+  });
 
   it('the last assistant entry decides: one with <synthetic>, or without a model, is a model nobody is held by, also after an entry of the bucket model', async () => {
     const f = fixture('synthetic-last');
