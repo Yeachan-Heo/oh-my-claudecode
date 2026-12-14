@@ -606,8 +606,12 @@ function insideWrappedQuote(text, position) {
 
 // Matches advance left to right. Mask once per line, retaining original
 // offsets for quote lookups and the Russian clause scanner.
-let cachedKeywordLine;
+// Autopilot alternates between the full prompt and a bounded context window.
+let cachedKeywordLine, previousKeywordLine;
 function getKeywordLine(text, position) {
+  if (previousKeywordLine?.text === text && position >= previousKeywordLine.start && position < previousKeywordLine.end) {
+    [cachedKeywordLine, previousKeywordLine] = [previousKeywordLine, cachedKeywordLine];
+  }
   if (cachedKeywordLine?.text === text && position >= cachedKeywordLine.start && position < cachedKeywordLine.end) {
     return cachedKeywordLine;
   }
@@ -619,6 +623,7 @@ function getKeywordLine(text, position) {
     for (let i = span.start; i < span.end; i++) quotes.set(i, span);
     return ' '.repeat(match.length);
   });
+  previousKeywordLine = cachedKeywordLine;
   cachedKeywordLine = { text, start, end, line, masked, quotes };
   return cachedKeywordLine;
 }
@@ -1030,6 +1035,7 @@ function isInformationalKeywordContext(text, position, keywordLength, keywordTex
     // keyword in the same clause overrides the execution shortcut.
     const prefix = clause && masked.slice(clause.from, lineOffset);
     if (prefix && hasActivationIntent && (ENGLISH_HELP_REQUEST_PATTERN.test(prefix) ||
+        /^\s*(?:please\s+)?translate\b/i.test(prefix) ||
         /^\s*(?:пожалуйста[, ]+)?объясни(?:те)?(?!\p{L})/iu.test(prefix)) &&
         hasRussianActivation(context, keywordText, position - start)) {
       return true;
@@ -1037,6 +1043,10 @@ function isInformationalKeywordContext(text, position, keywordLength, keywordTex
     if (russianHelp && omcRuHasHelpIntent(masked.slice(clause.from, lineOffset))) {
       return true;
     }
+    // A mode used as an instrument of a work command precedes its result report.
+    if (russianHelp && /(?:^|\s)с\s+помощью\s+$/iu.test(prefix) &&
+        prefix.trimStart().toLowerCase().search(OMC_RU_IMPERATIVE_PATTERN) === 0 &&
+        masked.slice(lineOffset + keywordLength, clause.to).toLowerCase().search(OMC_RU_REPORT_PATTERN) === 0) return false;
     // A trailing Russian report request doesn't turn English work into help.
     if (russianHelp && hasActivationIntent) {
       // The Russian question can be the object of an English task.

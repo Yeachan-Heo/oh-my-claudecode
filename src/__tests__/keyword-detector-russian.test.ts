@@ -155,6 +155,8 @@ describe.each([SCRIPT_PATH, join(root, 'templates', 'hooks', 'keyword-detector.m
     'Можете рассказать, почему нужно запустить ralph перед npm run build?',
     'почему нужно запустить ralph перед npm run build?',
     'Explain this instruction: нужно запустить autopilot перед npm run build',
+    'Translate this documentation: нужно запустить autopilot',
+    'Please translate this instruction: нужно запустить ralph перед npm run build',
     'Объясни эту инструкцию: нужно запустить ralph перед npm run build',
     'Объясните мне этот пример: нужно включить autopilot',
     'объясни, почему для Node.js нужно запустить ralph',
@@ -244,6 +246,16 @@ describe.each([SCRIPT_PATH, join(root, 'templates', 'hooks', 'keyword-detector.m
   it('honors an explicit invocation after a request prefix', () => {
     expect(detectedModes('Используй $ralph: проверь, как работает авторизация', script)).toEqual(['RALPH']);
   });
+
+  it('keeps an instrumental work request before a result report', () => {
+    expect(detectedModes('Почини тесты с помощью autopilot и расскажи о результате', script)).toEqual(['AUTOPILOT']);
+  });
+
+  it('reuses the prompt quote map across bounded autopilot windows', () => {
+    const prompt = '«' + 'заметка '.repeat(10000) + '»; ' +
+      'Объясни, почему нужно запустить autopilot; Что дальше? ; '.repeat(1000) + '$ralph: почини тесты';
+    expect(detectedModes(prompt, script)).toEqual(['RALPH']);
+  }, 8000);
 
   it('reaches an explicit command after repeated quoted references', () => {
     const prompt = '"ralph" fix тесты и расскажи про режим; '.repeat(5000) + '$ralph: почини тесты';
