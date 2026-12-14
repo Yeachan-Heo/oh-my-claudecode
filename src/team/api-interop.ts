@@ -521,7 +521,7 @@ export function resolveTeamApiOperation(name: string): TeamApiOperation | null {
   return TEAM_API_OPERATIONS.includes(normalized as TeamApiOperation) ? (normalized as TeamApiOperation) : null;
 }
 
-/** @deprecated no replacement; removal in the next major */
+/** @deprecated No replacement; removal in the next major. */
 export function buildLegacyTeamDeprecationHint(
   legacyName: string,
   originalArgs?: Record<string, unknown>,

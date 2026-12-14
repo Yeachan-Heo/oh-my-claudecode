@@ -54,7 +54,7 @@ async function writeJsonAtomic(path: string, value: unknown): Promise<void> {
 
 // ── TmuxRunner interface ───────────────────────────────────────────────────
 
-/** @deprecated no replacement; removal in the next major */
+/** @deprecated No replacement; removal in the next major. */
 export interface TmuxRunner {
   sendKeys(target: string, text: string, literal?: boolean): Promise<void>;
 }
@@ -117,7 +117,7 @@ interface LeaderStalenessResult {
   totalWorkerCount: number;
 }
 
-/** @deprecated no replacement; removal in the next major */
+/** @deprecated No replacement; removal in the next major. */
 export async function checkLeaderStaleness(params: {
   stateDir: string;
   teamName: string;
@@ -289,7 +289,7 @@ interface NudgeState {
   last_nudge_at: string;
 }
 
-/** @deprecated no replacement; removal in the next major */
+/** @deprecated No replacement; removal in the next major. */
 export async function maybeNudgeLeader(params: {
   cwd: string;
   stateDir: string;
