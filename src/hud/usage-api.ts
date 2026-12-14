@@ -13,7 +13,7 @@
  * Response: { five_hour: { utilization }, seven_day: { utilization } }
  */
 
-import { existsSync, readFileSync, writeFileSync, mkdirSync } from 'fs';
+import { existsSync, readFileSync, writeFileSync, renameSync, unlinkSync, mkdirSync } from 'fs';
 import { getClaudeConfigDir } from '../utils/config-dir.js';
 import { join, dirname } from 'path';
 import { execFileSync } from 'child_process';
@@ -46,9 +46,17 @@ const CACHE_TTL_TRANSIENT_NETWORK_MS = 2 * 60 * 1000; // 2 minutes to avoid hamm
 const MAX_RATE_LIMITED_BACKOFF_MS = 5 * 60 * 1000; // 5 minutes max for sustained 429s
 const API_TIMEOUT_MS = 10000;
 const MAX_STALE_DATA_MS = 15 * 60 * 1000; // 15 minutes — discard stale data after this
+const TOKEN_REFRESH_URL_HOSTNAME = 'platform.claude.com';
 const USAGE_CACHE_LOCK_OPTS: FileLockOptions = { staleLockMs: API_TIMEOUT_MS + 5000 };
+const TOKEN_REFRESH_URL_PATH = '/v1/oauth/token';
 const OMC_USAGE_PROFILE_ID_FIELD = 'omcUsageProfileId';
 const OMC_USAGE_PROFILE_TOKEN_HASH_FIELD = 'omcUsageProfileTokenHash';
+
+/**
+ * OAuth client_id for Claude Code (public client).
+ * This is the production value; can be overridden via CLAUDE_CODE_OAUTH_CLIENT_ID env var.
+ */
+const DEFAULT_OAUTH_CLIENT_ID = '9d1c250a-e61b-44d9-88ed-5944d1962f5e';
 
 interface RateLimitBackoff {
   timestamp: number;
@@ -976,6 +984,14 @@ function getStoredCredentials(refresh = false): OAuthCredentials | null {
   return credentials;
 }
 
+function rememberStoredCredentials(credentials: OAuthCredentials): void {
+  storedCredentialCache = {
+    configKey: getStoredCredentialCacheKey(),
+    checkedAt: Date.now(),
+    credentials,
+  };
+}
+
 function getCredentials(
   includeDirectOAuthToken = true,
   refreshStoredCredentials = false,
@@ -1080,6 +1096,65 @@ function validateCredentials(creds: OAuthCredentials): boolean {
   if (!creds.accessToken) return false;
 
   return !isCredentialExpired(creds);
+}
+
+/**
+ * Attempt to refresh an expired OAuth access token using the refresh token.
+ * Returns updated credentials on success, null on failure.
+ */
+function refreshAccessToken(refreshToken: string): Promise<OAuthCredentials | null> {
+  return new Promise((resolve) => {
+    const clientId = process.env.CLAUDE_CODE_OAUTH_CLIENT_ID || DEFAULT_OAUTH_CLIENT_ID;
+    const body = new URLSearchParams({
+      grant_type: 'refresh_token',
+      refresh_token: refreshToken,
+      client_id: clientId,
+    }).toString();
+
+    const req = https.request(
+      {
+        hostname: TOKEN_REFRESH_URL_HOSTNAME,
+        path: TOKEN_REFRESH_URL_PATH,
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded',
+          'Content-Length': Buffer.byteLength(body),
+        },
+        timeout: API_TIMEOUT_MS,
+      },
+      (res) => {
+        let data = '';
+        res.on('data', (chunk) => { data += chunk; });
+        res.on('end', () => {
+          if (res.statusCode === 200) {
+            try {
+              const parsed = JSON.parse(data);
+              if (parsed.access_token) {
+                resolve({
+                  accessToken: parsed.access_token,
+                  refreshToken: parsed.refresh_token || refreshToken,
+                  expiresAt: parsed.expires_in
+                    ? Date.now() + parsed.expires_in * 1000
+                    : parsed.expires_at,
+                });
+                return;
+              }
+            } catch {
+              // JSON parse failed
+            }
+          }
+          if (process.env.OMC_DEBUG) {
+            console.error(`[usage-api] Token refresh failed: HTTP ${res.statusCode}`);
+          }
+          resolve(null);
+        });
+      }
+    );
+
+    req.on('error', () => resolve(null));
+    req.on('timeout', () => { req.destroy(); resolve(null); });
+    req.end(body);
+  });
 }
 
 interface FetchResult<T> {
@@ -1244,6 +1319,127 @@ function fetchUsageFromZai(): Promise<FetchResult<ZaiQuotaResponse>> {
       resolve({ data: null });
     }
   });
+}
+
+/**
+ * Persist refreshed credentials back to the Keychain.
+ * Reads the existing Keychain entry, merges the updated fields, and writes it back.
+ */
+function writeKeychainCredentials(creds: OAuthCredentials): void {
+  if (process.platform !== 'darwin') return;
+  try {
+    const serviceName = getKeychainServiceName();
+    const account = creds.keychainAccount ?? undefined;
+
+    // Read the existing Keychain entry to preserve any extra fields
+    const readArgs = account
+      ? ['find-generic-password', '-s', serviceName, '-a', account, '-w']
+      : ['find-generic-password', '-s', serviceName, '-w'];
+
+    let existing: Record<string, unknown> = {};
+    try {
+      const raw = execFileSync('/usr/bin/security', readArgs, {
+        encoding: 'utf-8',
+        timeout: 2000,
+        stdio: ['pipe', 'pipe', 'pipe'],
+      }).trim();
+      if (raw) existing = JSON.parse(raw) as Record<string, unknown>;
+    } catch {
+      // If we can't read it, we'll write a fresh entry
+    }
+
+    // Merge into the correct structure
+    if (existing.claudeAiOauth && typeof existing.claudeAiOauth === 'object') {
+      const inner = existing.claudeAiOauth as Record<string, unknown>;
+      updateStoredOAuthCredentialFields(inner, creds);
+    } else {
+      // Flat structure or empty
+      updateStoredOAuthCredentialFields(existing, creds);
+    }
+
+    const newJson = JSON.stringify(existing);
+    const writeArgs = account
+      ? ['add-generic-password', '-s', serviceName, '-a', account, '-w', newJson, '-U']
+      : ['add-generic-password', '-s', serviceName, '-w', newJson, '-U'];
+
+    execFileSync('/usr/bin/security', writeArgs, {
+      encoding: 'utf-8',
+      timeout: 2000,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+  } catch {
+    // Silent failure - Keychain write-back is best-effort
+    if (process.env.OMC_DEBUG) {
+      console.error('[usage-api] Failed to write back refreshed credentials to Keychain');
+    }
+  }
+}
+
+function updateStoredOAuthCredentialFields(record: Record<string, unknown>, creds: OAuthCredentials): void {
+  record.accessToken = creds.accessToken;
+  if (creds.expiresAt != null) record.expiresAt = creds.expiresAt;
+  if (creds.refreshToken) record.refreshToken = creds.refreshToken;
+  if (creds.profileIdentity) {
+    // A successful refresh proves same-account continuity; rebind legacy identity
+    // to the new token so it survives a credential-store reread.
+    record[OMC_USAGE_PROFILE_ID_FIELD] = creds.profileIdentity;
+    record[OMC_USAGE_PROFILE_TOKEN_HASH_FIELD] = hashCredentialIdentity(
+      creds.refreshToken ?? creds.accessToken,
+    );
+  }
+}
+
+/**
+ * Persist refreshed credentials back to the credential store.
+ * When the credentials originated from Keychain, writes back to Keychain.
+ * When they originated from file, updates ~/.claude/.credentials.json.
+ * Environment-provided credentials are process-owned and are never persisted.
+ * The profile marker is bound to the refreshed token to preserve legacy identity.
+ */
+function writeBackCredentials(creds: OAuthCredentials): void {
+  if (creds.source === 'keychain') {
+    writeKeychainCredentials(creds);
+    return;
+  }
+  if (creds.source === 'env') return;
+
+  try {
+    const credPath = join(getClaudeConfigDir(), '.credentials.json');
+    if (!existsSync(credPath)) return;
+
+    const content = readFileSync(credPath, 'utf-8');
+    const parsed = JSON.parse(content);
+
+    // Update the nested structure
+    if (parsed.claudeAiOauth) {
+      updateStoredOAuthCredentialFields(parsed.claudeAiOauth, creds);
+    } else {
+      // Flat structure
+      updateStoredOAuthCredentialFields(parsed, creds);
+    }
+
+    // Atomic write: write to tmp file, then rename (atomic on POSIX, best-effort on Windows)
+    const tmpPath = `${credPath}.tmp.${process.pid}`;
+    try {
+      writeFileSync(tmpPath, JSON.stringify(parsed, null, 2), { mode: 0o600 });
+      renameSync(tmpPath, credPath);
+    } catch (writeErr) {
+      // Clean up orphaned tmp file on failure
+      try {
+        if (existsSync(tmpPath)) {
+          unlinkSync(tmpPath);
+        }
+      } catch {
+        // Ignore cleanup errors
+      }
+      throw writeErr;
+    }
+  } catch {
+    // Silent failure - credential write-back is best-effort
+    if (process.env.OMC_DEBUG) {
+      console.error('[usage-api] Failed to write back refreshed credentials');
+    }
+  }
 }
 
 /**
@@ -2114,8 +2310,12 @@ function getWarmAnthropicUsageCache(
  *   and the header is left off rather than guessed.
  * @param opts.skipWarmCache Skip metadata-only cache hits when credential identity
  *   must be verified before using the returned usage data.
+ * @param opts.refreshExpiredToken Refresh an expired OAuth token and write the
+ *   new token back to the credential store. Only the rate-limit monitor (`omc wait`)
+ *   sets it. The HUD never does: it reports an expired token as `auth` and leaves
+ *   refresh and write-back to Claude Code.
  */
-export async function getUsage(opts?: { clientVersion?: string; skipWarmCache?: boolean }): Promise<UsageResult> {
+export async function getUsage(opts?: { clientVersion?: string; skipWarmCache?: boolean; refreshExpiredToken?: boolean }): Promise<UsageResult> {
   const pollIntervalMs = getUsagePollIntervalMs();
   const anthropicRateLimitIdentity = buildUserAgent(opts?.clientVersion) ?? 'anonymous';
   const warmCachedUsage = opts?.skipWarmCache
@@ -2223,19 +2423,41 @@ export async function getUsage(opts?: { clientVersion?: string; skipWarmCache?: 
       }
 
       // Anthropic OAuth path (official Claude Code support)
-      const creds = credentials;
+      let creds = credentials;
       if (creds) {
-        // Read-only: an expired token is reported, never refreshed or written back.
-        // Claude Code refreshes and stores its own credentials.
         if (!validateCredentials(creds)) {
-          writeCache({
-            data: null,
-            error: true,
-            source: 'anthropic',
-            errorReason: 'auth',
-            credentialIdentity,
-          });
-          return { rateLimits: null, error: 'auth' };
+          if (creds.refreshToken && opts?.refreshExpiredToken) {
+            const refreshed = await refreshAccessToken(creds.refreshToken);
+            if (refreshed) {
+              creds = {
+                ...creds,
+                ...refreshed,
+                profileIdentity: creds.profileIdentity ?? hashCredentialIdentity(
+                  creds.refreshToken ?? creds.accessToken,
+                ),
+              };
+              writeBackCredentials(creds);
+              if (creds.source !== 'env') rememberStoredCredentials(creds);
+            } else {
+              writeCache({
+                data: null,
+                error: true,
+                source: 'anthropic',
+                errorReason: 'auth',
+                credentialIdentity,
+              });
+              return { rateLimits: null, error: 'auth' };
+            }
+          } else {
+            writeCache({
+              data: null,
+              error: true,
+              source: 'anthropic',
+              errorReason: 'auth',
+              credentialIdentity,
+            });
+            return { rateLimits: null, error: 'auth' };
+          }
         }
 
         const accessToken = creds.accessToken;
