@@ -885,9 +885,20 @@ export function tokenizePowerShell(src, splitGroups = false, arrayBody = false) 
   const flushCode = (end) => { if (end > codeStart) segs.push({ kind: 'code', text: source.slice(codeStart, end), start: codeStart, end, closed: true }); };
   const push = (kind, start, end, closed) => { segs.push({ kind, text: source.slice(start, end), start, end, closed }); i = end; codeStart = end; };
   const { doubleEnd, commentAt, hereAt, subexprEnd } = powerShellBoundaries(s);
+  let continuedTo = -1;
+  let beforeContinuation;
   while (i < n) {
     const c = s[i];
-    if (c === '`') { i += 2; continue; }
+    if (c === '`') {
+      // A continued line inherits the preceding argument boundary.
+      const next = s[i + 1] === '\r' ? i + 2 : i + 1;
+      if (s[next] === '\n') {
+        if (i !== continuedTo) beforeContinuation = s[i - 1];
+        continuedTo = next + 1;
+        i = continuedTo;
+      } else i += 2;
+      continue;
+    }
     if (startsVariable(s, i)) { i = variableEnd(s, i); continue; }
     // Opt in only for callers that recursively inspect grouped arguments.
     if (splitGroups && c === '-') {
@@ -899,7 +910,7 @@ export function tokenizePowerShell(src, splitGroups = false, arrayBody = false) 
       }
     }
     const array = c === '@' && s[i + 1] === '(';
-    if (splitGroups && (array || (c === '(' && /[ \t&]/.test(s[i - 1])))) {
+    if (splitGroups && (array || (c === '(' && /[ \t&]/.test(i === continuedTo ? beforeContinuation : s[i - 1])))) {
       const end = subexprEnd(i + (array ? 2 : 1), 1);
       if (s[end - 1] === ')') {
         flushCode(i);

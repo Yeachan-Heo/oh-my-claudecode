@@ -250,14 +250,14 @@ function normalizePowerShell(command, depth = 0) {
       const value = decodePowerShellEscape(escaped);
       return /[\w.-]/.test(value) ? value : `'${value.replaceAll("'", "'\\''")}'`;
     });
-    // PowerShell runs return values and assignment RHSs as pipelines. Strip prefixes only
+    // PowerShell runs flow-control operands and assignment RHSs as pipelines. Strip prefixes only
     // at statement starts, not in command arguments or string literals.
     // A code token after a quoted argument can start with a literal dot pathspec.
     // Carry the preceding word across the anchored replacements, then remove it.
     const prefix = argumentPosition ? 'x' : '';
     const target = /[ \t]*(?:\[[\w.+]+(?:\[,*\])?\][ \t]*)*\$(?:[\w:]+|\{[^{}\\`]+\})(?:\.\w+|\[[ \t]*(?:-?\d+|\$[\w:]+)[ \t]*\])*[ \t]*/.source;
     const assignments = new RegExp(String.raw`(^|[;(\n])(?:${target}(?:,${target})*(?:[+*/%-]|\?\?)?=)+`, 'g');
-    return (prefix + translate(text.replace(/\r\n?/g, '\n'))).replace(/(^|[;(\n])[ \t]*return[ \t]+/gi, '$1 ').replace(
+    return (prefix + translate(text.replace(/\r\n?/g, '\n'))).replace(/(^|[;(\n])[ \t]*(?:return|throw|exit)[ \t]+/gi, '$1 ').replace(
       assignments,
       '$1 ',
     ).replace(/(^|[;|&(\n])[ \t]*\.[ \t]+/g, '$1 ').slice(prefix.length);
