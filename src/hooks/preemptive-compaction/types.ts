@@ -44,6 +44,7 @@ export interface ModelLimits {
 
 /**
  * Context usage analysis result
+ * @deprecated no replacement; removal in the next major
  */
 export interface ContextUsageResult {
   /** Estimated total tokens used */
@@ -60,6 +61,7 @@ export interface ContextUsageResult {
 
 /**
  * Configuration for preemptive compaction
+ * @deprecated no replacement; removal in the next major
  */
 export interface PreemptiveCompactionConfig {
   /** Enable preemptive compaction warnings */
