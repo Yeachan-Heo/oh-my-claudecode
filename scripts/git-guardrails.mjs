@@ -185,7 +185,7 @@ function normalizePowerShell(command, depth = 0) {
       const parts = tokenizePowerShell(body, false, array).filter(part => part.kind !== 'comment');
       // An array collects output from each statement as well as comma lists.
       // Keep variable slots in order; leave executable expressions to the walker.
-      const quoted = parts.filter(part => ['single', 'double'].includes(part.kind));
+      const quoted = parts.filter(part => ['single', 'double', 'here-single', 'here-double'].includes(part.kind));
       const commaList = parts.some(part => part.kind === 'code' && part.text.includes(','));
       const elements = (array || commaList) && quoted.length && parts.flatMap(part =>
         part.kind === 'code' ? part.text.split(/[\s,;]+/).filter(Boolean) : [part]);

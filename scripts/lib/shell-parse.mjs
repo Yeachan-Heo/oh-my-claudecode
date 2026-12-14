@@ -984,12 +984,20 @@ function powerShellBoundaries(s) {
       return { end: n, closed: false };
     }
     // Commas separate array values but can be literal in native command arguments.
-    if (s[i] === '#' && (i === 0 || /[\s;|&({]/.test(s[i - 1]) || (arrayBody && s[i - 1] === ','))) {
-      // An odd run of backticks quotes the separator, keeping # inside the argument.
-      const separator = s[i - 1] === '\n' && s[i - 2] === '\r' ? i - 2 : i - 1;
-      let start = separator;
-      while (s[start - 1] === '`') start--;
-      if ((separator - start) % 2) return null;
+    if (s[i] === '#') {
+      // A continued newline disappears; test the boundary before it instead.
+      // Other escaped separators (and paired backticks) are argument data.
+      let boundary = i;
+      while (boundary > 0) {
+        const prev = s[boundary - 1];
+        if (!/[\s;|&({]/.test(prev) && !(arrayBody && prev === ',')) return null;
+        const separator = prev === '\n' && s[boundary - 2] === '\r' ? boundary - 2 : boundary - 1;
+        let start = separator;
+        while (s[start - 1] === '`') start--;
+        if ((separator - start) % 2 === 0) break;
+        if (prev !== '\n') return null;
+        boundary = separator - 1;
+      }
       const e = s.indexOf('\n', i);
       return { end: e < 0 ? n : e, closed: true };
     }
