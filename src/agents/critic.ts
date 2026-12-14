@@ -7,7 +7,7 @@
  */
 
 import type { AgentConfig, AgentPromptMetadata } from './types.js';
-import { loadAgentFrontmatter, loadAgentPrompt } from './utils.js';
+import { loadAgentPrompt } from './utils.js';
 
 export const CRITIC_PROMPT_METADATA: AgentPromptMetadata = {
   category: 'reviewer',
@@ -34,7 +34,9 @@ export const CRITIC_PROMPT_METADATA: AgentPromptMetadata = {
 
 export const criticAgent: AgentConfig = {
   name: 'critic',
-  ...loadAgentFrontmatter('critic'),
+  description: `Expert reviewer for evaluating work plans against rigorous clarity, verifiability, and completeness standards. Use after planner creates a work plan to validate it before execution.`,
   prompt: loadAgentPrompt('critic'),
+  model: 'opus',
+  defaultModel: 'opus',
   metadata: CRITIC_PROMPT_METADATA,
 };

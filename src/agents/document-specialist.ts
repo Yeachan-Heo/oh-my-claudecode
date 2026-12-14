@@ -8,7 +8,7 @@
  */
 
 import type { AgentConfig, AgentPromptMetadata } from "./types.js";
-import { loadAgentFrontmatter, loadAgentPrompt } from './utils.js';
+import { loadAgentPrompt } from "./utils.js";
 
 export const DOCUMENT_SPECIALIST_PROMPT_METADATA: AgentPromptMetadata = {
   category: "exploration",
@@ -61,7 +61,10 @@ export const DOCUMENT_SPECIALIST_PROMPT_METADATA: AgentPromptMetadata = {
 
 export const documentSpecialistAgent: AgentConfig = {
   name: "document-specialist",
-  ...loadAgentFrontmatter("document-specialist"),
+  description:
+    "Document Specialist for documentation research and reference finding. Use for local repo docs, official docs, Context Hub / chub or other curated docs backends for API/framework correctness, GitHub examples, OSS implementations, external literature, academic papers, and reference/database lookups. Avoid internal implementation search; use explore for code discovery.",
   prompt: loadAgentPrompt("document-specialist"),
+  model: "sonnet",
+  defaultModel: "sonnet",
   metadata: DOCUMENT_SPECIALIST_PROMPT_METADATA,
 };

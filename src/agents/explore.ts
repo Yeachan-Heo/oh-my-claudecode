@@ -8,7 +8,7 @@
  */
 
 import type { AgentConfig, AgentPromptMetadata } from './types.js';
-import { loadAgentFrontmatter, loadAgentPrompt } from './utils.js';
+import { loadAgentPrompt } from './utils.js';
 
 export const EXPLORE_PROMPT_METADATA: AgentPromptMetadata = {
   category: 'exploration',
@@ -37,7 +37,9 @@ export const EXPLORE_PROMPT_METADATA: AgentPromptMetadata = {
 
 export const exploreAgent: AgentConfig = {
   name: 'explore',
-  ...loadAgentFrontmatter('explore'),
+  description: 'Fast codebase exploration and pattern search. Use for finding files, understanding structure, locating implementations. Searches INTERNAL codebase only; external docs, literature, papers, and reference databases belong to document-specialist.',
   prompt: loadAgentPrompt('explore'),
+  model: 'haiku',
+  defaultModel: 'haiku',
   metadata: EXPLORE_PROMPT_METADATA
 };

@@ -9,7 +9,7 @@
  */
 
 import type { AgentConfig, PluginConfig } from '../shared/types.js';
-import { loadAgentFrontmatter, loadAgentPrompt, parseDisallowedTools, getExtraDisallowedTools, mergeDisallowedTools } from './utils.js';
+import { loadAgentPrompt, parseDisallowedTools, getExtraDisallowedTools, mergeDisallowedTools } from './utils.js';
 import { loadConfig } from '../config/loader.js';
 import { resolveInheritedModelFromEnv } from '../config/models.js';
 import { appendSkininthegamebrosGuidance } from './skininthegamebros-guidance.js';
@@ -55,8 +55,10 @@ export { loadAgentPrompt };
  */
 export const debuggerAgent: AgentConfig = {
   name: 'debugger',
-  ...loadAgentFrontmatter('debugger'),
+  description: 'Root-cause analysis, regression isolation, failure diagnosis (Sonnet).',
   prompt: loadAgentPrompt('debugger'),
+  model: 'sonnet',
+  defaultModel: 'sonnet'
 };
 
 /**
@@ -64,8 +66,10 @@ export const debuggerAgent: AgentConfig = {
  */
 export const verifierAgent: AgentConfig = {
   name: 'verifier',
-  ...loadAgentFrontmatter('verifier'),
+  description: 'Completion evidence, claim validation, test adequacy (Sonnet).',
   prompt: loadAgentPrompt('verifier'),
+  model: 'sonnet',
+  defaultModel: 'sonnet'
 };
 
 // ============================================================
@@ -82,8 +86,10 @@ export const verifierAgent: AgentConfig = {
  */
 export const testEngineerAgent: AgentConfig = {
   name: 'test-engineer',
-  ...loadAgentFrontmatter('test-engineer'),
+  description: 'Test strategy, coverage, flaky test hardening (Sonnet).',
   prompt: loadAgentPrompt('test-engineer'),
+  model: 'sonnet',
+  defaultModel: 'sonnet'
 };
 
 // ============================================================
@@ -95,8 +101,10 @@ export const testEngineerAgent: AgentConfig = {
  */
 export const securityReviewerAgent: AgentConfig = {
   name: 'security-reviewer',
-  ...loadAgentFrontmatter('security-reviewer'),
+  description: 'Security vulnerability detection specialist (Sonnet). Use for security audits and OWASP detection.',
   prompt: loadAgentPrompt('security-reviewer'),
+  model: 'sonnet',
+  defaultModel: 'sonnet'
 };
 
 /**
@@ -104,8 +112,10 @@ export const securityReviewerAgent: AgentConfig = {
  */
 export const codeReviewerAgent: AgentConfig = {
   name: 'code-reviewer',
-  ...loadAgentFrontmatter('code-reviewer'),
+  description: 'Expert code review specialist (Opus). Use for comprehensive code quality review.',
   prompt: loadAgentPrompt('code-reviewer'),
+  model: 'opus',
+  defaultModel: 'opus'
 };
 
 
@@ -114,8 +124,10 @@ export const codeReviewerAgent: AgentConfig = {
  */
 export const gitMasterAgent: AgentConfig = {
   name: 'git-master',
-  ...loadAgentFrontmatter('git-master'),
+  description: 'Git expert for atomic commits, rebasing, and history management with style detection',
   prompt: loadAgentPrompt('git-master'),
+  model: 'sonnet',
+  defaultModel: 'sonnet'
 };
 
 /**
@@ -123,8 +135,10 @@ export const gitMasterAgent: AgentConfig = {
  */
 export const codeSimplifierAgent: AgentConfig = {
   name: 'code-simplifier',
-  ...loadAgentFrontmatter('code-simplifier'),
+  description: 'Simplifies and refines code for clarity, consistency, and maintainability (Opus).',
   prompt: loadAgentPrompt('code-simplifier'),
+  model: 'opus',
+  defaultModel: 'opus'
 };
 
 // ============================================================

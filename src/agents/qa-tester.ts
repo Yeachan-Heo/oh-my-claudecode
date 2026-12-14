@@ -12,7 +12,7 @@
  */
 
 import type { AgentConfig, AgentPromptMetadata } from './types.js';
-import { loadAgentFrontmatter, loadAgentPrompt } from './utils.js';
+import { loadAgentPrompt } from './utils.js';
 
 export const QA_TESTER_PROMPT_METADATA: AgentPromptMetadata = {
   category: 'specialist',
@@ -40,7 +40,9 @@ export const QA_TESTER_PROMPT_METADATA: AgentPromptMetadata = {
 
 export const qaTesterAgent: AgentConfig = {
   name: 'qa-tester',
-  ...loadAgentFrontmatter('qa-tester'),
+  description: 'Interactive CLI testing specialist using tmux. Tests CLI applications, background services, and interactive tools. Manages test sessions, sends commands, verifies output, and ensures cleanup.',
   prompt: loadAgentPrompt('qa-tester'),
+  model: 'sonnet',
+  defaultModel: 'sonnet',
   metadata: QA_TESTER_PROMPT_METADATA
 };

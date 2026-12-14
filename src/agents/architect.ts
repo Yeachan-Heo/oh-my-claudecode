@@ -8,7 +8,7 @@
  */
 
 import type { AgentConfig, AgentPromptMetadata } from './types.js';
-import { loadAgentFrontmatter, loadAgentPrompt } from './utils.js';
+import { loadAgentPrompt } from './utils.js';
 
 export const ARCHITECT_PROMPT_METADATA: AgentPromptMetadata = {
   category: 'advisor',
@@ -40,7 +40,9 @@ export const ARCHITECT_PROMPT_METADATA: AgentPromptMetadata = {
 
 export const architectAgent: AgentConfig = {
   name: 'architect',
-  ...loadAgentFrontmatter('architect'),
+  description: 'Read-only consultation agent. High-IQ reasoning specialist for debugging hard problems and high-difficulty architecture design.',
   prompt: loadAgentPrompt('architect'),
+  model: 'opus',
+  defaultModel: 'opus',
   metadata: ARCHITECT_PROMPT_METADATA
 };

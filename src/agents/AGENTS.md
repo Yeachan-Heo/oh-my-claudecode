@@ -38,7 +38,7 @@ This directory defines all 18 agents available in oh-my-claudecode:
 
 #### Understanding the Agent Registry
 
-The main registry is in `definitions.ts`. Each agent's `description`, `model` and `defaultModel` come from the `description` and `model` frontmatter of `agents/<name>.md`; they are not set in the `.ts` file.
+The main registry is in `definitions.ts`:
 
 ```typescript
 // Get all 18 agents
@@ -87,13 +87,14 @@ const agents = getAgentDefinitions();
 1. **Create agent file** (e.g., `new-agent.ts`):
 ```typescript
 import type { AgentConfig } from '../shared/types.js';
-import { loadAgentFrontmatter, loadAgentPrompt } from './utils.js';
 
 export const newAgent: AgentConfig = {
   name: 'new-agent',
-  ...loadAgentFrontmatter('new-agent'), // description, model, defaultModel from /agents/new-agent.md
-  prompt: loadAgentPrompt('new-agent'), // body of /agents/new-agent.md
+  description: 'What this agent does',
+  prompt: '', // Will be loaded from /agents/new-agent.md
   tools: ['Read', 'Glob', 'Grep'],
+  model: 'sonnet',
+  defaultModel: 'sonnet'
 };
 ```
 
@@ -133,20 +134,24 @@ export { newAgent } from './new-agent.js';
 For model routing, create LOW/MEDIUM/HIGH variants in `definitions.ts`:
 
 ```typescript
-// Haiku variant for simple tasks (agents/new-agent-low.md sets description and model: haiku)
+// Haiku variant for simple tasks
 export const newAgentLow: AgentConfig = {
   name: 'new-agent-low',
-  ...loadAgentFrontmatter('new-agent-low'),
+  description: 'Quick new-agent tasks (Haiku)',
   prompt: loadAgentPrompt('new-agent-low'),
   tools: ['Read', 'Glob', 'Grep'],
+  model: 'haiku',
+  defaultModel: 'haiku'
 };
 
-// Opus variant for complex tasks (agents/new-agent-high.md sets description and model: opus)
+// Opus variant for complex tasks
 export const newAgentHigh: AgentConfig = {
   name: 'new-agent-high',
-  ...loadAgentFrontmatter('new-agent-high'),
+  description: 'Complex new-agent tasks (Opus)',
   prompt: loadAgentPrompt('new-agent-high'),
   tools: ['Read', 'Glob', 'Grep', 'WebSearch'],
+  model: 'opus',
+  defaultModel: 'opus'
 };
 ```
 

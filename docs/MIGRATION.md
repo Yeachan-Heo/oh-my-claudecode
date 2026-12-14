@@ -7,7 +7,6 @@ This guide covers all migration paths for oh-my-claudecode. Find your current ve
 ## Table of Contents
 
 - [Unreleased: Team Bridge Exports Removed from `oh-my-claude-sisyphus/team`](#unreleased-team-bridge-exports-removed-from-oh-my-claude-sisyphusteam)
-- [Unreleased: Agent Description and Model Come from `agents/*.md`](#unreleased-agent-description-and-model-come-from-agentsmd)
 - [Unreleased: Host Load Gate Threshold Values](#unreleased-host-load-gate-threshold-values)
 - [Unreleased: Rule Glob Brace Alternation](#unreleased-rule-glob-brace-alternation)
 - [Unreleased: Glossary File Rename (CONTEXT.md → GLOSSARY.md)](#unreleased-glossary-file-rename-contextmd--glossarymd)
@@ -49,24 +48,6 @@ This is a breaking change for JavaScript code that imports those names from
   `omc team api <operation>`) instead of the removed helpers.
 - Read team state through the exports that remain on the entry point
   (`runtime-v2`, `team-ops`, `api-interop`, and the team types).
-
-## Unreleased: Agent Description and Model Come from `agents/*.md`
-
-The `description` and `model` of each bundled agent are now read from the frontmatter of
-`agents/<name>.md`. Before, the same values were also written in `src/agents/*.ts`,
-`src/agents/definitions.ts`, and `buildDefaultConfig()`, and they differed. Exported
-agent definitions (`architectAgent`, `exploreAgent`, and the rest) and
-`getAgentDefinitions()` now return the description from the markdown file. Agent names,
-model families, and the `getAgentDefinitions()` signature are unchanged.
-
-### Migration
-
-- Code that matched on the old agent description text must match the `description` line
-  in `agents/<name>.md` instead.
-- Agent model families are unchanged. Tier mapping is unchanged: `haiku` uses `LOW`,
-  `sonnet` uses `MEDIUM`, and `opus` uses `HIGH`.
-- A lockfile written by `omc capabilities lock` holds the agent descriptions. Regenerate
-  it with `omc capabilities lock` after upgrading.
 
 ## Unreleased: Host Load Gate Threshold Values
 
