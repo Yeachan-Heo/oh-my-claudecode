@@ -11,7 +11,6 @@ const REPO_ROOT = process.cwd();
 const RUN_CJS = join(REPO_ROOT, 'scripts', 'run.cjs');
 const SESSION_END_SCRIPTS = [
   ['session-end', join(REPO_ROOT, 'scripts', 'session-end.mjs')],
-  ['wiki-session-end', join(REPO_ROOT, 'scripts', 'wiki-session-end.mjs')],
 ] as const;
 const IS_CI = process.env.CI === 'true' || process.env.CI === '1';
 // A loaded host starts and runs every process more slowly, so a hook is not held
@@ -469,8 +468,8 @@ describe('SessionEnd run.cjs process exit regressions (#3477)', () => {
     expect(manifest.actions.notification.phase).toBe('deferred-best-effort');
   }, SAMPLED_TEST_TIMEOUT_MS);
 
-  it.skipIf(!HAS_GENERATED_DIST)('wiki-session-end exits without waiting for a live wiki lock', async () => {
-    await expectPromptOwnExit(join(REPO_ROOT, 'scripts', 'wiki-session-end.mjs'), 'wiki-live-lock', (cwd) => {
+  it.skipIf(!HAS_GENERATED_DIST)('session-end exits without waiting for a live wiki lock', async () => {
+    await expectPromptOwnExit(join(REPO_ROOT, 'scripts', 'session-end.mjs'), 'wiki-live-lock', (cwd) => {
       configureDeferredAdapters(cwd);
       const wikiDir = join(getOmcRoot(cwd), 'wiki');
       mkdirSync(wikiDir, { recursive: true });
@@ -479,20 +478,18 @@ describe('SessionEnd run.cjs process exit regressions (#3477)', () => {
     });
   }, SAMPLED_TEST_TIMEOUT_MS);
 
-  it('wiki-session-end loads the lean wiki bootstrap, not the full SessionEnd index graph', () => {
-    const script = readFileSync(join(REPO_ROOT, 'scripts', 'wiki-session-end.mjs'), 'utf-8');
+  it('session-end loads the lean bootstraps, not the full SessionEnd index graph', () => {
+    const script = readFileSync(join(REPO_ROOT, 'scripts', 'session-end.mjs'), 'utf-8');
     // The script may only load lean modules that already ship in the committed
     // dist closure (a new dist file would need an owner-signed artifact commit).
     const distImports = [...script.matchAll(/import\('(\.\.\/dist\/[^']+)'\)/g)].map((m) => m[1]).sort();
     expect(distImports).toEqual([
-      '../dist/hooks/session-end/cleanup-manifest.js',
-      '../dist/hooks/session-end/worker.js',
-      '../dist/hooks/wiki/session-hooks.js',
-      '../dist/lib/worktree-paths.js',
+      '../dist/hooks/session-end/foreground-bootstrap.js',
+      '../dist/hooks/session-end/wiki-foreground-bootstrap.js',
     ]);
     expect(script).not.toContain('session-end/index.js');
-    // Worker loads only after the intent is sealed.
-    expect(script.indexOf('sealWikiManifest(directory')).toBeLessThan(script.indexOf("import('../dist/hooks/session-end/worker.js')"));
+    // The wiki intent is sealed before the core bootstrap, which starts the worker.
+    expect(script.indexOf('publishWikiSessionEndBootstrap(frame')).toBeLessThan(script.indexOf('publishSessionEndBootstrap(frame'));
     const bootstrap = readFileSync(join(REPO_ROOT, 'src', 'hooks', 'session-end', 'wiki-foreground-bootstrap.ts'), 'utf-8');
     expect(bootstrap).not.toMatch(/from '\.\/index\.js'|import\('\.\/index\.js'\)/);
   });
@@ -503,7 +500,7 @@ describe('SessionEnd run.cjs process exit regressions (#3477)', () => {
   // the 300ms behaviour itself is pinned by the lean-import guard above and by
   // the seal-before-worker-load ordering tests in wiki-foreground-bootstrap.test.ts.
   // If the hook's own worker spawn is missed, the loop drives the recovery pass.
-  it.skipIf(!HAS_GENERATED_DIST)('wiki-session-end seals its capture intent and the session-log page is written', async () => {
+  it.skipIf(!HAS_GENERATED_DIST)('session-end seals its wiki capture intent and the session-log page is written', async () => {
     const distWorker = pathToFileURL(join(REPO_ROOT, 'dist', 'hooks', 'session-end', 'worker.js')).href;
     const { processSessionEndWorker } = await import(distWorker) as typeof import('../hooks/session-end/worker.js');
 
@@ -514,7 +511,7 @@ describe('SessionEnd run.cjs process exit regressions (#3477)', () => {
       const sessionId = `wiki-budget-${run}`;
 
       const result = await runUntilClose(
-        join(REPO_ROOT, 'scripts', 'wiki-session-end.mjs'),
+        join(REPO_ROOT, 'scripts', 'session-end.mjs'),
         cwd,
         validSessionEndInput(cwd, sessionId),
         DETACHED_WORKER_CEILING_MS,

@@ -12,6 +12,14 @@ export async function runSessionEndHook() {
     console.log(JSON.stringify(fallback));
     return;
   }
+  // The wiki capture intent is sealed first. The core bootstrap below starts the one worker, after both intents are durable.
+  // A failure in one part does not skip the other.
+  try {
+    const { publishWikiSessionEndBootstrap } = await import('../dist/hooks/session-end/wiki-foreground-bootstrap.js');
+    await publishWikiSessionEndBootstrap(frame.value);
+  } catch (error) {
+    console.error('[session-end] Wiki capture intent not sealed:', error.message);
+  }
   try {
     const { publishSessionEndBootstrap } = await import('../dist/hooks/session-end/foreground-bootstrap.js');
     console.log(JSON.stringify(await publishSessionEndBootstrap(frame.value)));
