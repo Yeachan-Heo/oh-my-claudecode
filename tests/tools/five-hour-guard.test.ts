@@ -2374,6 +2374,24 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     expect(result.status, result.stderr).toBe(0);
   });
 
+  it('checks both native and converted Git Bash stream bases', () => {
+    const f = fixture('msys-stream');
+    const result = runPyCode([
+      'import ntpath, os, runpy, sys',
+      'sys.argv = sys.argv[1:]',
+      'guard = runpy.run_path(sys.argv[0])',
+      'os.name, os.path, os.sep = "nt", ntpath, ntpath.sep',
+      'os.environ["MSYS2_ARG_CONV_EXCL"] = "*"',
+      'check = guard["stream_colon"]',
+      'check.__globals__["path_key"] = ntpath.normcase',
+      'check.__globals__["same_file"] = lambda a, b: ntpath.normcase(a) == b',
+      'for out in ("C:/c/hooks/audit.py", "C:/hooks/audit.py"):',
+      '    assert check("/c/hooks/audit.py:$STREAM", [ntpath.normcase(out)]), out',
+      'assert not check("/c/hooks/audit.py:$STREAM", [ntpath.normcase("C:/hooks/other.py")])',
+    ].join('\n'), [GUARD, ...guardArgs(f)]);
+    expect(result.status, result.stderr).toBe(0);
+  });
+
   it('matches extended UNC stream bases against ordinary UNC outputs without accessing a share', () => {
     const f = fixture('unc-stream');
     const result = runPyCode([
@@ -2381,6 +2399,8 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
       'sys.argv = sys.argv[1:]',
       'guard = runpy.run_path(sys.argv[0])',
       'written = [os.path.normcase("//server/share/audit.py")]',
+      'guard["stream_colon"].__globals__["same_file"] = lambda a, b: os.path.normcase(a) == os.path.normcase("//server/share/alias.py") and b == written[0]',
+      'assert guard["stream_colon"]("//server/share/alias.py:$STREAM", written)',
       'for word in (r"\\\\?\\UNC\\server\\share\\audit.py:$STREAM", "//?/unc/server/share/audit.py:$STREAM"):',
       '    assert guard["stream_colon"](word, written), word',
       '    assert not guard["stream_colon"](word.replace("audit", "other"), written)',

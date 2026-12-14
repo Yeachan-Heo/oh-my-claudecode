@@ -626,7 +626,7 @@ def names_guard_file(text, written, named=()):
     literal = parts[-1]
     anchored = len(parts) == 1
     if anchored:
-        literal = re.sub(r'^[\\/]{2}[?.][\\/]UNC[\\/]', '//', msys_drive(literal), flags=re.IGNORECASE)
+        literal = re.sub(r'^[\\/]{2}[?.][\\/]UNC[\\/]', '//', literal, flags=re.IGNORECASE)
         literal = re.sub(r'^[\\/]{2}[?.][\\/]', '', literal)
     drive = re.match(r'[A-Za-z]:', literal) if anchored else None
     if drive:
@@ -642,8 +642,8 @@ def names_guard_file(text, written, named=()):
     if not wanted:
         return not anchored   # nothing in front of the colon (`:`, the null command, `::`): no file; a parameter alone in front of it may be any
     # A differently named hard link cannot be detected by suffix alone.
-    if anchored and not literal.startswith(('//', '\\\\')):
-        for directory in ('', *named):
+    if anchored:
+        for directory in (('',) if literal.startswith(('//', '\\\\')) else ('', *named)):
             base = os.path.join(directory, literal)
             if any(same_file(base, out) for out in written):
                 return True
@@ -666,7 +666,9 @@ def stream_colon(text, written, named=()):
             continue   # a drive with a name that follows it (`C:audit`): a name relative to the working directory of that drive, which session_dependent reads below
         if STREAM_PARAMETER.search(head) and not STREAM_PARAMETER.split(head)[-1] and re.match(r'[\\/$]|$', text[i + 1:]):
             continue
-        if names_guard_file(head, written, named):
+        # Like word_files, keep the native spelling when MSYS conversion is excluded.
+        converted = msys_drive(head)
+        if names_guard_file(head, written, named) or (converted != head and names_guard_file(converted, written, named)):
             return True
     return False
 
