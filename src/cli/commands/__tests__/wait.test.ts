@@ -86,7 +86,7 @@ describe('wait tip when the daemon is not running', () => {
     expect(output).toContain('autoContinueAtUsageLimit');
     expect(output).toContain('claude.ai');
     expect(output).toContain('within 24 h');
-    expect(output).toContain('at most 3 resumes');
+    expect(output).toContain('See that setting for the limits.');
     expect(output).toContain('The daemon adds resume for the other cases.');
     expect(output).toContain('omc wait --start');
   });
