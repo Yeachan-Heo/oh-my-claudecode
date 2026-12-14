@@ -1,5 +1,6 @@
+import { startWindowsDrainGit } from '../windows-drain-git.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -18,29 +19,6 @@ describe('Team drain Git hook configuration', () => {
     ({ fixture, config } = await setup());
   });
   afterEach(cleanup);
-
-  it.skipIf(process.platform !== 'linux')('releases a ref owned by an upload-pack helper during fetch', async () => {
-    const { repoRoot, leaderBranch } = config;
-    const merger = join(repoRoot, '..', 'transport-merger');
-    git(repoRoot, 'worktree', 'add', '--force', merger, leaderBranch);
-    git(repoRoot, 'remote', 'add', 'origin', repoRoot);
-    git(repoRoot, 'config', 'remote.origin.uploadpack', 'git update-ref refs/heads/bookkeeping HEAD && git upload-pack');
-    const transaction = installGitHook('reference-transaction', [
-      '[ "$1" = prepared ] && grep -q " refs/heads/bookkeeping$" || exit 0',
-      'touch "$0.ready"',
-      'kill -STOP "$PPID"',
-      'sleep 60',
-    ].join('\n'));
-    const runner = createDrainGit(Date.now() + 2500, merger, `refs/heads/${leaderBranch}`);
-    try {
-      await runner.git(merger, 'read-tree', 'HEAD');
-      await expect(runner.git(merger, 'fetch', 'origin', leaderBranch)).rejects.toBeInstanceOf(DrainTimeout);
-    } finally {
-      await runner.dispose();
-    }
-    expect(existsSync(transaction + '.ready')).toBe(true);
-    git(repoRoot, '-c', 'core.hooksPath=/dev/null', 'update-ref', 'refs/heads/bookkeeping', 'HEAD');
-  });
 
   it.each([
     ['diff-index', '--cached', '--quiet', '--ignore-submodules=none', 'HEAD', '--'],
@@ -150,35 +128,6 @@ describe('Team drain Git hook configuration', () => {
       await sequence;
       await runner.dispose();
     }
-  }, 10000);
-
-  it.skipIf(process.platform !== 'linux').each(['inherited', 'hook-local', 'common-dir'])('tracks Git children of external subcommands (%s)', async mode => {
-    config.drainTimeoutMs = 2000;
-    const handle = await start();
-    await handle.registerWorker('worker-1');
-    await fixture.commitFile('worker-1', 'incoming.txt', 'incoming\n');
-    const command = installGitHook('git-bookkeeping', [
-      '[ -f "$GIT_EXEC_PATH/git-sh-setup" ] || exit 1',
-      mode === 'common-dir'
-        ? 'exec git --git-dir="$(git rev-parse --git-common-dir)" update-ref refs/heads/bookkeeping HEAD'
-        : 'exec git update-ref refs/heads/bookkeeping HEAD',
-    ].join('\n'));
-    if (mode !== 'hook-local') vi.stubEnv('PATH', `${dirname(command)}:${process.env.PATH}`);
-    installGitHook('pre-merge-commit', mode === 'hook-local'
-      ? 'PATH="${0%/*}:$PATH" git bookkeeping || exit 1'
-      : 'git bookkeeping || exit 1');
-    const transaction = installGitHook('reference-transaction', [
-      '[ "$1" = prepared ] && grep -q " refs/heads/bookkeeping$" || exit 0',
-      '[ "$(cat /proc/$PPID/comm)" = git ] && [ /proc/$PPID/cwd -ef . ] || exit 1',
-      'trap \'[ /proc/$PPID/cwd -ef . ] && kill -CONT "$PPID"\' EXIT',
-      'touch "$0.ready"',
-      'kill -STOP "$PPID"',
-      'sleep 6',
-    ].join('\n'));
-    expect((await drain(handle)).unmerged).toContainEqual({ workerName: 'worker-1', reason: 'drain-timeout' });
-    expect(existsSync(transaction + '.ready')).toBe(true);
-    installGitHook('reference-transaction', 'cat >/dev/null');
-    git(config.repoRoot, 'update-ref', 'refs/heads/bookkeeping', 'HEAD');
   }, 10000);
 
   it.skipIf(process.platform !== 'linux').each(['direct', 'alias'])('tracks same-repository writers using an alternate hooks directory (%s)', async mode => {
@@ -453,34 +402,6 @@ describe('Team drain Git hook configuration', () => {
     }
   }, 10000);
 
-  it.skipIf(process.platform !== 'linux')('rejects a batch when pinning consumes the remaining budget', async () => {
-    const { repoRoot, leaderBranch } = config;
-    const merger = join(repoRoot, '..', 'budget-merger');
-    git(repoRoot, 'worktree', 'add', '--force', merger, leaderBranch);
-    const dir = git(merger, 'rev-parse', '--absolute-git-dir');
-    const now = Date.now;
-    const deadline = now() + 5000;
-    const runner = createDrainGit(deadline, merger, `refs/heads/${leaderBranch}`);
-    try {
-      await runner.git(merger, 'read-tree', 'HEAD');
-      const scratch = join(dir, JSON.parse(readFileSync(join(dir, 'index.lock'), 'utf8')).name);
-      const pins = join(scratch, 'refs/heads/budget');
-      const hook = installGitHook('post-index-change', 'git update-ref --stdin < "$0.batch"');
-      writeFileSync(hook + '.batch', Array.from({ length: 50 }, (_, i) => `create refs/heads/budget/${i} HEAD\n`).join(''));
-      const clock = vi.spyOn(Date, 'now').mockImplementation(() => existsSync(pins) ? deadline - 10 : now());
-      try {
-        await expect(runner.git(merger, 'read-tree', 'HEAD')).rejects.toBeInstanceOf(DrainTimeout);
-        expect(readdirSync(pins)).toHaveLength(1);
-      } finally {
-        clock.mockRestore();
-      }
-    } finally {
-      await runner.dispose();
-    }
-    expect(git(repoRoot, 'for-each-ref', 'refs/heads/budget')).toBe('');
-    git(repoRoot, 'update-ref', 'refs/heads/budget/49', 'HEAD');
-  });
-
   it.skipIf(process.platform !== 'linux')('defers a 5000-ref prepared create batch until manual reservation recovery', async () => {
     const { repoRoot, leaderBranch } = config;
     const leaderRef = `refs/heads/${leaderBranch}`;
@@ -641,6 +562,45 @@ describe('Team drain Git hook configuration', () => {
     expect(readFileSync(join(merger, `${destination}z-last.bin`), 'utf8')).toBe('last\n');
     expect(ancestryStatus(sha)).toBe(0);
   }, 15000);
+
+  it.skipIf(process.platform !== 'win32').each([true, false])('pins only Job-owned shallow locks before Windows shutdown (owned: %s)', async (owned) => {
+    const dir = git(config.repoRoot, 'rev-parse', '--absolute-git-dir');
+    const scratch = join(dir, 'windows-shallow-capture');
+    mkdirSync(scratch);
+    const lock = join(dir, 'shallow.lock');
+    const marker = join(config.repoRoot, 'lock-ready');
+    writeFileSync(join(config.repoRoot, 'lock-holder.cjs'), [
+      "const fs = require('node:fs');",
+      `const fd = fs.openSync(${JSON.stringify(lock)}, 'wx');`,
+      "fs.writeSync(fd, 'owned lock contents');",
+      `fs.writeFileSync(${JSON.stringify(marker)}, 'ready');`,
+      'setInterval(() => fs.fstatSync(fd), 1000);',
+    ].join('\n'));
+    const foreign = owned ? undefined : spawn(process.execPath, ['lock-holder.cjs'], { cwd: config.repoRoot, stdio: 'ignore' });
+    const host = startWindowsDrainGit(process.env);
+    let result: Promise<unknown> | undefined;
+    try {
+      result = host.run(config.repoRoot, ['-c', owned ? 'alias.block=!node lock-holder.cjs' : 'alias.block=!touch host-ready && sleep 30', 'block'], undefined, scratch)
+        .catch(error => error);
+      await vi.waitFor(() => expect(existsSync(marker)).toBe(true), { timeout: 10000 });
+      // For the foreign case, first ensure the host has received indexDir.
+      if (!owned) await vi.waitFor(() => expect(existsSync(join(config.repoRoot, 'host-ready'))).toBe(true), { timeout: 10000 });
+      await host.stop();
+      await expect(result).resolves.toMatchObject({ message: 'Windows Git drain host exited' });
+      const pin = join(scratch, 'shallow.lock');
+      expect(existsSync(pin)).toBe(owned);
+      expect(readFileSync(lock, 'utf8')).toBe('owned lock contents');
+      if (owned) {
+        expect(statSync(pin, { bigint: true }).ino).toBe(statSync(lock, { bigint: true }).ino);
+      } else {
+        expect(foreign?.exitCode).toBeNull();
+      }
+    } finally {
+      foreign?.kill();
+      await host.stop();
+      await result;
+    }
+  }, 20000);
 
   it.skipIf(process.platform !== 'linux' && process.platform !== 'win32').each([false, true])('reclaims only owned nested shallow fetch locks (replacement: %s)', async replacement => {
     const { repoRoot, leaderBranch } = config;

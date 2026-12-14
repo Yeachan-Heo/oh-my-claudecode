@@ -1,7 +1,7 @@
 import { lstatSync, readdirSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
 
-// commit --only/--all closes its index descriptors before preparing refs. Prove the
+// commit --only/--all/--include closes its index descriptors before preparing refs. Prove the
 // direct Git parent's command and default index selection instead of treating
 // any index.lock found in the common directory as ours.
 export const nestedIndexCapture = `
@@ -20,17 +20,18 @@ export const nestedIndexCapture = `
        $0 == "--" { exit }
        $0 == "--only" || $0 == "-o" { only=1; next }
        $0 == "--all" || $0 == "-a" { all=1; next }
+       $0 == "--include" || $0 == "-i" { include=1; next }
        $0 ~ /^(--message|--file|--reuse-message|--reedit-message|--author|--date|-F|-C|-c|-[qvn]*m)$/ { argument=1; next }
        $0 ~ /^(--quiet|--verbose|--no-verify|--allow-empty|--allow-empty-message|-[qvn]+)$/ { next }
        $0 ~ /^--(message|file|author|date)=/ { next }
        $0 ~ /^-/ { invalid=1 }
        END {
-         if (command != "commit" || only == all || invalid) exit 1
-         print only ? "only" : "all"
+         if (command != "commit" || only + all + include != 1 || invalid) exit 1
+         print only ? "only" : "shared"
        }
      ' /proc/$PPID/cmdline) &&
      [ -f "$writer_dir/index.lock" ] && [ ! -L "$writer_dir/index.lock" ] &&
-     { [ "$index_mode" = all ] ||
+     { [ "$index_mode" = shared ] ||
        { [ -f "$writer_dir/next-index-$PPID.lock" ] && [ ! -L "$writer_dir/next-index-$PPID.lock" ]; }; }; then
     ln -f "$writer_dir/index.lock" "$scratch/nested-index.lock" || exit 1
     if [ "$index_mode" = only ]; then

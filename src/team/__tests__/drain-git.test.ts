@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createHook } from 'node:async_hooks';
 import childProcess, { spawn, spawnSync } from 'node:child_process';
-import { existsSync, linkSync, mkdirSync, readdirSync, readFileSync, readlinkSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, linkSync, mkdirSync, readdirSync, readFileSync, readlinkSync, rmSync, writeFileSync } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { hostname } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -21,45 +21,6 @@ describe('Team drain Git operations', () => {
     ({ fixture, config } = await setup());
   });
   afterEach(cleanup);
-
-  it.skipIf(process.platform !== 'win32').each([true, false])('pins only Job-owned shallow locks before Windows shutdown (owned: %s)', async (owned) => {
-    const dir = git(config.repoRoot, 'rev-parse', '--absolute-git-dir');
-    const scratch = join(dir, 'windows-shallow-capture');
-    mkdirSync(scratch);
-    const lock = join(dir, 'shallow.lock');
-    const marker = join(config.repoRoot, 'lock-ready');
-    writeFileSync(join(config.repoRoot, 'lock-holder.cjs'), [
-      "const fs = require('node:fs');",
-      `const fd = fs.openSync(${JSON.stringify(lock)}, 'wx');`,
-      "fs.writeSync(fd, 'owned lock contents');",
-      `fs.writeFileSync(${JSON.stringify(marker)}, 'ready');`,
-      'setInterval(() => fs.fstatSync(fd), 1000);',
-    ].join('\n'));
-    const foreign = owned ? undefined : spawn(process.execPath, ['lock-holder.cjs'], { cwd: config.repoRoot, stdio: 'ignore' });
-    const host = startWindowsDrainGit(process.env);
-    let result: Promise<unknown> | undefined;
-    try {
-      result = host.run(config.repoRoot, ['-c', owned ? 'alias.block=!node lock-holder.cjs' : 'alias.block=!touch host-ready && sleep 30', 'block'], undefined, scratch)
-        .catch(error => error);
-      await vi.waitFor(() => expect(existsSync(marker)).toBe(true), { timeout: 10000 });
-      // For the foreign case, first ensure the host has received indexDir.
-      if (!owned) await vi.waitFor(() => expect(existsSync(join(config.repoRoot, 'host-ready'))).toBe(true), { timeout: 10000 });
-      await host.stop();
-      await expect(result).resolves.toMatchObject({ message: 'Windows Git drain host exited' });
-      const pin = join(scratch, 'shallow.lock');
-      expect(existsSync(pin)).toBe(owned);
-      expect(readFileSync(lock, 'utf8')).toBe('owned lock contents');
-      if (owned) {
-        expect(statSync(pin, { bigint: true }).ino).toBe(statSync(lock, { bigint: true }).ino);
-      } else {
-        expect(foreign?.exitCode).toBeNull();
-      }
-    } finally {
-      foreign?.kill();
-      await host.stop();
-      await result;
-    }
-  }, 20000);
 
   it.skipIf(process.platform !== 'win32')('closes the Windows Job when the runtime exits during a blocked Git command', async () => {
     const runtime = spawn(process.execPath, ['-e', 'process.stdin.resume()']);
