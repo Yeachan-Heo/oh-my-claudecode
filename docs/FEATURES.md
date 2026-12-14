@@ -668,7 +668,7 @@ Optional environment variables to customize heavy-mode suppression in active tas
 
 - Script: `scripts/keyword-detector.mjs`
 - Config keys read: `taskSizeDetection.enabled`, `taskSizeDetection.suppressHeavyModesForSmallTasks`, `taskSizeDetection.smallWordLimit`, `taskSizeDetection.largeWordLimit`
-- See `HOOKS.md` [Task size: heavy-mode suppression](HOOKS.md#task-size-heavy-mode-suppression) for full behavior documentation
+- See `HOOKS.md` [Task size: heavy-mode suppression](JEV.md#task-size-heavy-mode-suppression) for full behavior documentation
 
 ## Jev Model Routing: Named Models
 
@@ -683,7 +683,7 @@ Optional switch for the active `model-routing` point (`OMC_JEV=model-routing:act
 ### Implementation
 
 - Script: `scripts/pre-tool-enforcer.mjs` (`recordModelRoutingShadow`)
-- See `HOOKS.md` [Model routing: what Jev sees and which calls are asked](HOOKS.md#model-routing-what-jev-sees-and-which-calls-are-asked) for the full behavior and the provider check
+- See `HOOKS.md` [Model routing: what Jev sees and which calls are asked](JEV.md#model-routing-what-jev-sees-and-which-calls-are-asked) for the full behavior and the provider check
 
 ---
 
