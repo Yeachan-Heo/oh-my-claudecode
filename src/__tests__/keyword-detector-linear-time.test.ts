@@ -12,6 +12,7 @@ import {
   sanitizeForKeywordDetection,
 } from '../hooks/keyword-detector/index.js';
 import { isShortRalphFollowupRequest, isShortTeamFollowupRequest } from '../team/followup-planner.js';
+import { copyHookLibDir } from './helpers/hook-lib.js';
 
 // The keyword detector runs on every prompt under a hook timeout, so no prompt may
 // cost it more than linear time. Long runs of blank lines or spaces used to take
@@ -20,7 +21,7 @@ import { isShortRalphFollowupRequest, isShortTeamFollowupRequest } from '../team
 const root = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const WORK_ROOT = mkdtempSync(join(tmpdir(), 'keyword-detector-linear-'));
 cpSync(join(root, 'scripts'), join(WORK_ROOT, 'scripts'), { recursive: true });
-cpSync(join(root, 'scripts', 'lib'), join(WORK_ROOT, 'hooks', 'lib'), { recursive: true });
+copyHookLibDir(join(WORK_ROOT, 'hooks', 'lib'));
 cpSync(join(root, 'templates', 'hooks'), join(WORK_ROOT, 'hooks'), { recursive: true });
 provisionStandaloneStateLockBridge(root, join(WORK_ROOT, 'hooks', 'lib', 'state-lock.mjs'));
 afterAll(() => rmSync(WORK_ROOT, { recursive: true, force: true }));

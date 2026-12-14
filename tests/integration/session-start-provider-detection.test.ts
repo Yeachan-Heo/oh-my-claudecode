@@ -5,16 +5,17 @@
  */
 import { afterAll, afterEach, beforeEach, describe, expect, it } from "vitest";
 import { spawnSync } from "node:child_process";
-import { copyFileSync, cpSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { copyHookLibDir } from "../../src/__tests__/helpers/hook-lib.js";
 
 const PROJECT_ROOT = fileURLToPath(new URL("../../", import.meta.url));
 // The standalone template imports ./lib/ at load time; the installer provides that
 // directory from scripts/lib, so the fixture mirrors the installed layout.
 const STANDALONE_HOOKS_ROOT = mkdtempSync(join(tmpdir(), "omc-session-start-standalone-"));
-cpSync(join(PROJECT_ROOT, "scripts", "lib"), join(STANDALONE_HOOKS_ROOT, "lib"), { recursive: true });
+copyHookLibDir(join(STANDALONE_HOOKS_ROOT, "lib"));
 copyFileSync(join(PROJECT_ROOT, "templates", "hooks", "session-start.mjs"), join(STANDALONE_HOOKS_ROOT, "session-start.mjs"));
 afterAll(() => rmSync(STANDALONE_HOOKS_ROOT, { recursive: true, force: true }));
 const ENTRYPOINTS = [

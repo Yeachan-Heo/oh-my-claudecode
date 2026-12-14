@@ -11,10 +11,11 @@ import { clearWorktreeCache, getOmcRoot, getProjectIdentifier } from '../worktre
 import { getProcessStartIdentitySync } from '../../platform/process-utils.js';
 import { pathToFileURL } from 'node:url';
 import { provisionStandaloneStateLockBridge } from '../../installer/index.js';
+import { copyHookLibDir } from '../../__tests__/helpers/hook-lib.js';
 
 async function installedAtomicHelper() {
   const hooks = join(tempDir, 'installed-hooks');
-  cpSync(join(process.cwd(), 'scripts', 'lib'), join(hooks, 'lib'), { recursive: true });
+  copyHookLibDir(join(hooks, 'lib'));
   cpSync(join(process.cwd(), 'templates', 'hooks'), hooks, { recursive: true });
   provisionStandaloneStateLockBridge(process.cwd(), join(hooks, 'lib', 'state-lock.mjs'));
   return import(pathToFileURL(join(hooks, 'lib', 'atomic-write.mjs')).href);

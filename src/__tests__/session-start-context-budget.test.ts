@@ -1,15 +1,16 @@
 import { afterAll, describe, it, expect, beforeEach, afterEach } from "vitest";
 import { execFileSync } from "child_process";
-import { copyFileSync, cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "fs";
+import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { dirname, join } from "path";
 import { fileURLToPath } from "url";
+import { copyHookLibDir } from "./helpers/hook-lib.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 // The standalone template imports ./lib/ at load time; the installer provides that
 // directory from scripts/lib, so the fixture mirrors the installed layout.
 const STANDALONE_HOOKS_ROOT = mkdtempSync(join(tmpdir(), "omc-session-start-standalone-"));
-cpSync(join(__dirname, "..", "..", "scripts", "lib"), join(STANDALONE_HOOKS_ROOT, "lib"), { recursive: true });
+copyHookLibDir(join(STANDALONE_HOOKS_ROOT, "lib"));
 copyFileSync(join(__dirname, "..", "..", "templates", "hooks", "session-start.mjs"), join(STANDALONE_HOOKS_ROOT, "session-start.mjs"));
 afterAll(() => rmSync(STANDALONE_HOOKS_ROOT, { recursive: true, force: true }));
 const NODE = process.execPath;

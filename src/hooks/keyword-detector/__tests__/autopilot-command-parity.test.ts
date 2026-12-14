@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { afterAll, describe, expect, it } from 'vitest';
 import { provisionStandaloneStateLockBridge } from '../../../installer/index.js';
 import { detectKeywordsWithType } from '../index.js';
+import { copyHookLibDir } from '../../../__tests__/helpers/hook-lib.js';
 
 // The autopilot command policy lives in three copies: the exported detector
 // (src/hooks/keyword-detector/index.ts), scripts/keyword-detector.mjs and
@@ -15,7 +16,7 @@ const root = join(dirname(fileURLToPath(import.meta.url)), '..', '..', '..', '..
 const SCRIPT_PATH = join(root, 'scripts', 'keyword-detector.mjs');
 const TEMPLATE_ROOT = mkdtempSync(join(tmpdir(), 'keyword-detector-parity-'));
 const TEMPLATE_PATH = join(TEMPLATE_ROOT, 'hooks', 'keyword-detector.mjs');
-cpSync(join(root, 'scripts', 'lib'), join(TEMPLATE_ROOT, 'hooks', 'lib'), { recursive: true });
+copyHookLibDir(join(TEMPLATE_ROOT, 'hooks', 'lib'));
 cpSync(join(root, 'templates', 'hooks'), join(TEMPLATE_ROOT, 'hooks'), { recursive: true });
 provisionStandaloneStateLockBridge(root, join(TEMPLATE_ROOT, 'hooks', 'lib', 'state-lock.mjs'));
 afterAll(() => rmSync(TEMPLATE_ROOT, { recursive: true, force: true }));

@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
+import { copyHookLibDir } from '../../src/__tests__/helpers/hook-lib.js';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 
@@ -32,7 +33,7 @@ function makeFixture(kind: 'mjs' | 'cjs' | 'template') {
     // (templates/hooks/** including lib/), so copy the whole tree like a real
     // install does and run the copied persistent-mode.mjs.
     const installed = join(dir, 'installed-hooks');
-    cpSync(join(root, 'scripts', 'lib'), join(installed, 'lib'), { recursive: true });
+    copyHookLibDir(join(installed, 'lib'));
     cpSync(join(root, 'templates', 'hooks'), installed, { recursive: true });
     execFileSync('npx', ['tsx', '-e', `import { provisionStandaloneStateLockBridge } from './src/installer/index.ts'; provisionStandaloneStateLockBridge(${JSON.stringify(root)}, ${JSON.stringify(join(installed, 'lib', 'state-lock.mjs'))});`], { cwd: root, stdio: 'inherit' });
     hook = join(installed, 'persistent-mode.mjs');

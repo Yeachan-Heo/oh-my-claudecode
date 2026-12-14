@@ -9,6 +9,7 @@ import { getProcessStartIdentitySync } from '../../src/platform/process-utils.js
 import { provisionStandaloneStateLockBridge } from '../../src/installer/index.js';
 import { isWorkflowRuntimeSupported, selectWorkflowProfile } from '../../scripts/lib/workflow-profile-runtime.mjs';
 import { resolveCanonicalWorkflowStagePrompt } from '../../scripts/lib/workflow-stage-prompts.mjs';
+import { copyHookLibDir } from '../../src/__tests__/helpers/hook-lib.js';
 
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
@@ -77,7 +78,7 @@ function fixture(kind) {
   let hook = pluginHook;
   if (kind === 'installed-template') {
     const hooks = join(dir, 'installed-hooks');
-    cpSync(join(root, 'scripts', 'lib'), join(hooks, 'lib'), { recursive: true });
+    copyHookLibDir(join(hooks, 'lib'));
     cpSync(join(root, 'templates', 'hooks'), hooks, { recursive: true });
     provisionStandaloneStateLockBridge(root, join(hooks, 'lib', 'state-lock.mjs'));
     hook = join(hooks, 'persistent-mode.mjs');

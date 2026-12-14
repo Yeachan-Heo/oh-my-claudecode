@@ -7,6 +7,7 @@ import { tmpdir } from 'os';
 import { fileURLToPath, pathToFileURL } from 'url';
 import { KEYWORD_DETECTOR_SCRIPT_NODE } from '../hooks.js';
 import { provisionStandaloneStateLockBridge } from '../index.js';
+import { copyHookLibDir } from '../../__tests__/helpers/hook-lib.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -19,7 +20,7 @@ function provisionedTemplatePath(scriptPath: string): string {
   const root = mkdtempSync(join(tmpdir(), 'omc-template-fixture-'));
   const hooksDir = join(root, 'hooks');
   // The installer copies the shared helpers from scripts/lib into hooks/lib.
-  cpSync(join(packageRoot, 'scripts', 'lib'), join(hooksDir, 'lib'), { recursive: true });
+  copyHookLibDir(join(hooksDir, 'lib'));
   cpSync(dirname(scriptPath), hooksDir, { recursive: true });
   provisionStandaloneStateLockBridge(packageRoot, join(hooksDir, 'lib', 'state-lock.mjs'));
   const provisioned = join(hooksDir, basename(scriptPath));

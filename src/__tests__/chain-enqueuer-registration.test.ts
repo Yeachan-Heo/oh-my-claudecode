@@ -10,11 +10,12 @@
 
 import { describe, it, expect } from 'vitest';
 import { execFileSync } from 'child_process';
-import { cpSync, copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync } from 'fs';
+import { copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync } from 'fs';
 import { join, dirname } from 'path';
 import { tmpdir } from 'os';
 import { fileURLToPath } from 'url';
 import { mergeHookGroups, isOmcHook, type HookGroup, type InstallResult } from '../installer/index.js';
+import { copyHookLibDir } from './helpers/hook-lib.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -124,7 +125,7 @@ describe('templates/hooks/session-end.mjs forwarder', () => {
     // The installed layout: the forwarder sits next to lib/ (installer copies scripts/lib).
     const hooksDir = mkdtempSync(join(tmpdir(), 'omc-forwarder-'));
     const templatePath = join(hooksDir, 'session-end.mjs');
-    cpSync(join(REPO_ROOT, 'scripts', 'lib'), join(hooksDir, 'lib'), { recursive: true });
+    copyHookLibDir(join(hooksDir, 'lib'));
     copyFileSync(join(REPO_ROOT, 'templates', 'hooks', 'session-end.mjs'), templatePath);
     const payload = JSON.stringify({
       session_id: 'test-session',

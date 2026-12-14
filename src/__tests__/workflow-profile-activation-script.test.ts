@@ -7,12 +7,13 @@ import { pathToFileURL } from 'node:url';
 import { afterAll, describe, expect, it } from 'vitest';
 import { provisionStandaloneStateLockBridge } from '../installer/index.js';
 import { clearWorktreeCache, getOmcRoot } from '../lib/worktree-paths.js';
+import { copyHookLibDir } from './helpers/hook-lib.js';
 
 const ROOT = process.cwd();
 const NODE = process.execPath;
 const TEMPLATE_FIXTURE_ROOT = mkdtempSync(join(tmpdir(), 'omc-workflow-template-'));
 const TEMPLATE_HOOK_ROOT = join(TEMPLATE_FIXTURE_ROOT, 'hooks');
-cpSync(join(ROOT, 'scripts', 'lib'), join(TEMPLATE_HOOK_ROOT, 'lib'), { recursive: true });
+copyHookLibDir(join(TEMPLATE_HOOK_ROOT, 'lib'));
 cpSync(join(ROOT, 'templates', 'hooks'), TEMPLATE_HOOK_ROOT, { recursive: true });
 provisionStandaloneStateLockBridge(ROOT, join(TEMPLATE_HOOK_ROOT, 'lib', 'state-lock.mjs'));
 const HOOKS = [

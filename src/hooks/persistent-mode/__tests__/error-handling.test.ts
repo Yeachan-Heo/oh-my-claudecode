@@ -5,14 +5,15 @@
 
 import { afterAll, describe, it, expect } from 'vitest';
 import { spawn } from 'child_process';
-import { copyFileSync, cpSync, mkdtempSync, readFileSync, rmSync } from 'fs';
+import { copyFileSync, mkdtempSync, readFileSync, rmSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
+import { copyHookLibDir } from '../../../__tests__/helpers/hook-lib.js';
 
 // The standalone template imports ./lib/ at load time; the installer provides that
 // directory from scripts/lib, so the fixture mirrors the installed layout.
 const TEMPLATE_HOOK_ROOT = mkdtempSync(join(tmpdir(), 'omc-persistent-mode-template-'));
-cpSync(join(__dirname, '../../../../scripts/lib'), join(TEMPLATE_HOOK_ROOT, 'lib'), { recursive: true });
+copyHookLibDir(join(TEMPLATE_HOOK_ROOT, 'lib'));
 copyFileSync(join(__dirname, '../../../../templates/hooks/persistent-mode.mjs'), join(TEMPLATE_HOOK_ROOT, 'persistent-mode.mjs'));
 afterAll(() => rmSync(TEMPLATE_HOOK_ROOT, { recursive: true, force: true }));
 const TEMPLATE_HOOK_PATH = join(TEMPLATE_HOOK_ROOT, 'persistent-mode.mjs');

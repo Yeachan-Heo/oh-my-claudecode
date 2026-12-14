@@ -1,8 +1,9 @@
 import { afterAll, describe, expect, it } from 'vitest';
 import { spawnSync } from 'node:child_process';
-import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { copyHookLibDir } from './helpers/hook-lib.js';
 
 /**
  * B5 regression: the session-end forwarder's bridge fallback must never
@@ -16,7 +17,7 @@ const REPO_ROOT = join(__dirname, '..', '..');
 // The standalone forwarder imports ./lib/ at load time; the installer provides that
 // directory from scripts/lib, so the fixture mirrors the installed layout.
 const FORWARDER_ROOT = mkdtempSync(join(tmpdir(), 'omc-session-end-forwarder-'));
-cpSync(join(REPO_ROOT, 'scripts', 'lib'), join(FORWARDER_ROOT, 'lib'), { recursive: true });
+copyHookLibDir(join(FORWARDER_ROOT, 'lib'));
 copyFileSync(join(REPO_ROOT, 'templates', 'hooks', 'session-end.mjs'), join(FORWARDER_ROOT, 'session-end.mjs'));
 afterAll(() => rmSync(FORWARDER_ROOT, { recursive: true, force: true }));
 const FORWARDER = join(FORWARDER_ROOT, 'session-end.mjs');

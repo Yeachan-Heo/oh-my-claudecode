@@ -6,15 +6,16 @@
  * legacy ~/.omc/config.json as a fallback.
  */
 import { execFileSync } from 'child_process';
-import { copyFileSync, cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
+import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { afterAll, afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { copyHookLibDir } from '../../../__tests__/helpers/hook-lib.js';
 
 // The standalone template imports ./lib/ at load time; the installer provides that
 // directory from scripts/lib, so the fixture mirrors the installed layout.
 const STANDALONE_FIXTURE = mkdtempSync(join(tmpdir(), 'omc-code-simplifier-standalone-'));
-cpSync(join(process.cwd(), 'scripts', 'lib'), join(STANDALONE_FIXTURE, 'lib'), { recursive: true });
+copyHookLibDir(join(STANDALONE_FIXTURE, 'lib'));
 copyFileSync(join(process.cwd(), 'templates', 'hooks', 'code-simplifier.mjs'), join(STANDALONE_FIXTURE, 'code-simplifier.mjs'));
 afterAll(() => rmSync(STANDALONE_FIXTURE, { recursive: true, force: true }));
 
