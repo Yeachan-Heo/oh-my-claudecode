@@ -567,14 +567,16 @@ describe('commit watcher + auto-merge', () => {
       const handle = await startMergeOrchestrator(cfg);
       await handle.registerWorker('alice');
 
-      await new Promise((r) => setTimeout(r, 200));
-
-      const resetCalls = mocks.calls.filter(
-        (c) => c.cmd === 'git' && c.args[0] === 'reset' && c.args[1] === '--hard',
-      );
-      expect(resetCalls.length).toBeGreaterThanOrEqual(1);
-
-      await handle.drainAndStop();
+      try {
+        await vi.waitFor(() => {
+          const resetCalls = mocks.calls.filter(
+            (c) => c.cmd === 'git' && c.args[0] === 'reset' && c.args[1] === '--hard',
+          );
+          expect(resetCalls.length).toBeGreaterThanOrEqual(1);
+        }, { timeout: 3000 });
+      } finally {
+        await handle.drainAndStop();
+      }
     } finally {
       rmSync(repoRoot, { recursive: true, force: true });
     }
@@ -861,9 +863,6 @@ describe('rebase conflict report', () => {
       await handle.registerWorker('alice');
       await handle.registerWorker('bob');
 
-      await new Promise((r) => setTimeout(r, 250));
-      await handle.drainAndStop();
-
       const eventLog = omcPath(
         repoRoot,
         'state',
@@ -871,11 +870,18 @@ describe('rebase conflict report', () => {
         sanitizeName(cfg.teamName),
         'orchestrator-events.jsonl',
       );
-      const conflict = readFileSync(eventLog, 'utf-8')
+      const readConflict = () => readFileSync(eventLog, 'utf-8')
         .trim()
         .split('\n')
         .map((l) => JSON.parse(l) as { type: string; worker?: string; data?: { conflictingFiles?: string[] } })
         .find((e) => e.type === 'rebase_conflict' && e.worker === 'bob');
+      try {
+        // Shutdown stops the watcher; wait for its rebase before draining.
+        await vi.waitFor(() => expect(readConflict()).toBeDefined(), { timeout: 3000 });
+      } finally {
+        await handle.drainAndStop();
+      }
+      const conflict = readConflict();
       expect(conflict?.data?.conflictingFiles).toEqual([
         'src/both-edited.ts',
         'src/deleted-upstream.ts',
