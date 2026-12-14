@@ -89,6 +89,22 @@ describe('Agent Registry Validation', () => {
     }
   });
 
+  test('agent model family is the same in agents/*.md and the registry defaults', () => {
+    const agentsDir = path.join(__dirname, '../../agents');
+    const promptFiles = fs.readdirSync(agentsDir).filter((file) => file.endsWith('.md') && file !== 'AGENTS.md');
+    const agents = getAgentDefinitions();
+    const modelFamily = (model: string | undefined) => ['opus', 'sonnet', 'haiku'].find((family) => model?.includes(family));
+
+    for (const file of promptFiles) {
+      const content = fs.readFileSync(path.join(agentsDir, file), 'utf-8');
+      const { metadata } = parseFrontmatter(content);
+      const name = String(metadata.name);
+
+      expect(modelFamily(String(metadata.model)), `${name} md model family`).toBeDefined();
+      expect(modelFamily(agents[name]?.model), `${name} registry model family`).toBe(modelFamily(String(metadata.model)));
+    }
+  });
+
   test('agent count is always 19 (no conditional agents)', () => {
     const agents = getAgentDefinitions();
     expect(Object.keys(agents).length).toBe(19);
