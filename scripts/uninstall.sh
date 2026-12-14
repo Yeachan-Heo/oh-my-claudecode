@@ -23,7 +23,7 @@ echo "This will remove ALL OMC components from:"
 echo "  $CLAUDE_CONFIG_DIR"
 echo ""
 echo "Components to be removed:"
-echo "  - Agents (architect, executor, planner, etc.)"
+echo "  - Agents identical to bundled definitions (modified and legacy files kept)"
 echo "  - Bundled skills (every skill directory OMC installed)"
 echo "  - Hooks (keyword-detector, session-start, persistent-mode, etc.) and hooks/lib"
 echo "  - HUD statusline (hud/)"
@@ -51,10 +51,14 @@ if [[ ! $REPLY =~ ^[Yy]$ ]]; then
     exit 0
 fi
 
-# Remove agents (one file per agent in the package agents/ directory; vision is a legacy agent)
+# Install skips existing agents. A matching basename alone does not prove ownership.
 echo -e "${BLUE}Removing agents...${NC}"
-for agent in analyst architect code-reviewer code-simplifier critic debugger designer document-specialist executor explore git-master planner qa-tester scientist security-reviewer test-engineer tracer verifier vision writer; do
-  rm -f "$CLAUDE_CONFIG_DIR/agents/$agent.md"
+for bundled in "$SCRIPT_DIR"/../agents/*.md; do
+  installed="$CLAUDE_CONFIG_DIR/agents/${bundled##*/}"
+  if [[ -f "$bundled" && -f "$installed" && ! -L "$installed" && ! "$bundled" -ef "$installed" ]] &&
+      cmp -s "$bundled" "$installed"; then
+    rm -f "$installed"
+  fi
 done
 
 # Remove commands (older releases only; current installs write none)
