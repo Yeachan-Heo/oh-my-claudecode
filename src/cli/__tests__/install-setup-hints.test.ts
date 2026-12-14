@@ -49,7 +49,7 @@ async function run(...args: string[]): Promise<string> {
 }
 
 describe.each([
-  ['install', 'Setup complete!'],
+  ['install', 'Installation Complete'],
   ['postinstall', 'installed successfully'],
 ])('omc %s', (command, successText) => {
   it('shows each setup skill invocation once for the enabled plugin', async () => {
@@ -68,17 +68,21 @@ describe.each([
       hasPluginProvidedSkillFiles.mockReturnValue(provided);
       const output = await run(command);
       expect(output).toContain(successText);
-      expect(output).not.toMatch(/\/omc-default|omc-setup --|--local|--global/);
+      expect(output).not.toMatch(/\/omc-default|omc-setup|--local|--global/);
     },
   );
 });
 
-it('resyncs an existing installation without --force', async () => {
-  isInstalled.mockReturnValue(true);
+it('refuses to reinstall an existing installation without --force', async () => {
+  isInstalled.mockReturnValueOnce(true);
   const output = await run('install');
-  expect(install).toHaveBeenCalledTimes(1);
-  expect(install).toHaveBeenCalledWith(expect.objectContaining({ force: false }));
-  expect(output).toContain('Setup complete!');
+  expect(install).not.toHaveBeenCalled();
+  expect(output).toContain('OMC is already installed.');
+});
+
+it('prints a deprecation note for omc install unless --quiet', async () => {
+  await run('install');
+  expect(console.error).toHaveBeenCalledWith(expect.stringContaining('Deprecated: "omc install"'));
 });
 
 it('keeps a successful omc install --quiet silent', async () => {
@@ -89,16 +93,10 @@ it('keeps a successful omc install --quiet silent', async () => {
   expect(console.error).not.toHaveBeenCalled();
 });
 
-it('warns that --skip-claude-check has no effect and still runs setup', async () => {
-  await run('install', '--skip-claude-check');
-  expect(console.warn).toHaveBeenCalledWith(expect.stringContaining('--skip-claude-check has no effect'));
-  expect(install).toHaveBeenCalledWith(expect.objectContaining({ skipClaudeCheck: true }));
-});
-
 it('reports an install failure even with --quiet and exits 1', async () => {
   install.mockReturnValueOnce(failure);
   await expect(run('install', '--quiet')).rejects.toThrow(/^exit 1$/);
-  expect(console.error).toHaveBeenCalledWith(expect.stringContaining('Setup failed: Permission denied'));
+  expect(console.error).toHaveBeenCalledWith(expect.stringContaining('Installation failed: Permission denied'));
   expect(console.log).not.toHaveBeenCalled();
 });
 
