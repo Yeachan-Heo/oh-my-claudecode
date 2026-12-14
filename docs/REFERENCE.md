@@ -1281,18 +1281,20 @@ The autopilot aliases (`autopilot`, `auto-pilot`, `full auto`, `fullsend`) start
 
 | Keyword                                                                        | Effect                                                                                        |
 | ------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------- |
-| `autopilot <command>`, `build me`, `I want a`, `handle it all`, `end to end`, `e2e this` | Full autonomous execution                                                                     |
+| `autopilot <command>`, `build me`, `I want a`, `handle it all`†, `end to end`†, `e2e this`† | Full autonomous execution                                                                     |
 | `deslop`, `anti-slop`, cleanup/refactor + slop smells                          | Anti-slop cleanup workflow (`ai-slop-cleaner`)                                                |
-| `ralph`, `don't stop`, `must complete`, `until done`                           | Persistence until verified complete                                                           |
+| `ralph`                           | Persistence until verified complete                                                           |
 | `ralplan`                                                                      | Iterative planning consensus with structured deliberation (`--deliberate` for high-risk mode) |
 | `deep interview`, `ouroboros`                                                  | Deep Socratic interview with mathematical clarity gating                                      |
 | `deepsearch`, `search the codebase`, `find in codebase`                        | Codebase-focused search mode                                                                  |
 | `deepanalyze`, `deep-analyze`                                                  | Deep analysis mode                                                                            |
-| `ultrathink`, `think hard`, `think deeply`                                     | Deep reasoning mode                                                                           |
+| `ultrathink`, `think hard`†, `think deeply`†                                     | Deep reasoning mode                                                                           |
 | `tdd`, `test first`, `red green`                                               | TDD workflow enforcement                                                                      |
 | `code review`, `review code`                                                   | Comprehensive code review mode                                                                |
 | `security review`, `review security`                                           | Security-focused review mode                                                                  |
-| `cancelomc`, `stopomc`                                                         | Unified cancellation                                                                          |
+| `cancelomc`, `stopomc` | Unified cancellation                                                                                |
+
+† Matched by the plugin detector (`scripts/keyword-detector.mjs`) only; the hook template installed without the plugin does not match these phrases.
 
 ### Localized triggers (Korean / Japanese)
 

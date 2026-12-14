@@ -1766,3 +1766,79 @@ describe.each([
     expect(Date.now() - started).toBeLessThan(3000);
   });
 });
+
+// One prompt per row of the Magic Keywords table in docs/REFERENCE.md, in table order:
+// [phrase, matched by the plugin detector only, prompt, marker the detector must emit].
+const MAGIC_KEYWORD_CASES: Array<[phrase: string, pluginOnly: boolean, prompt: string, marker: string]> = [
+  ['autopilot <command>', false, 'use autopilot to fix bug in payments', '[MAGIC KEYWORD: AUTOPILOT]'],
+  ['build me', false, 'build me an app for invoices', '[MAGIC KEYWORD: AUTOPILOT]'],
+  ['I want a', false, 'I want a dashboard for invoices', '[MAGIC KEYWORD: AUTOPILOT]'],
+  ['handle it all', true, 'handle it all for the release', '[MAGIC KEYWORD: AUTOPILOT]'],
+  ['end to end', true, 'fix the login end to end', '[MAGIC KEYWORD: AUTOPILOT]'],
+  ['e2e this', true, 'e2e this checkout flow', '[MAGIC KEYWORD: AUTOPILOT]'],
+  ['deslop', false, 'deslop this file', '[MAGIC KEYWORD: AI-SLOP-CLEANER]'],
+  ['anti-slop', false, 'anti-slop this file', '[MAGIC KEYWORD: AI-SLOP-CLEANER]'],
+  ['ralph', false, 'run ralph on issue in parser module', '[MAGIC KEYWORD: RALPH]'],
+  ['ralplan', false, 'ralplan fix issue #2053', '[MAGIC KEYWORD: RALPLAN]'],
+  ['deep interview', false, 'deep interview me about requirements', '[MAGIC KEYWORD: DEEP-INTERVIEW]'],
+  ['ouroboros', false, 'use ouroboros to clarify requirements', '[MAGIC KEYWORD: DEEP-INTERVIEW]'],
+  ['deepsearch', false, 'deepsearch the codebase for keyword dispatch', '<search-mode>'],
+  ['search the codebase', false, 'search the codebase for keyword dispatch', '<search-mode>'],
+  ['find in codebase', false, 'find in codebase the retry logic', '<search-mode>'],
+  ['deepanalyze', false, 'deepanalyze the subsystem', '<analyze-mode>'],
+  ['deep-analyze', false, 'deep-analyze this subsystem', '<analyze-mode>'],
+  ['ultrathink', false, 'ultrathink the race', '<think-mode>'],
+  ['think hard', true, 'think hard about the race', '<think-mode>'],
+  ['think deeply', true, 'think deeply about the race', '<think-mode>'],
+  ['tdd', false, 'tdd fix the failing test', '<tdd-mode>'],
+  ['test first', false, 'test first the parser', '<tdd-mode>'],
+  ['red green', false, 'red green the parser', '<tdd-mode>'],
+  ['code review', false, 'code review this diff', '<code-review-mode>'],
+  ['review code', false, 'review code in this diff', '<code-review-mode>'],
+  ['security review', false, 'security review this auth flow', '<security-review-mode>'],
+  ['review security', false, 'review security of this auth flow', '<security-review-mode>'],
+  ['cancelomc', false, 'cancelomc', '[MAGIC KEYWORD: CANCEL]'],
+  ['stopomc', false, 'stopomc', '[MAGIC KEYWORD: CANCEL]'],
+];
+
+/** Rows of the Magic Keywords table: each backticked phrase in the first column; a dagger marks a plugin-only phrase. */
+function magicKeywordRowsOf(reference: string): Array<{ phrase: string; pluginOnly: boolean }> {
+  const section = reference.split('\n## Magic Keywords\n')[1]?.split('\n### ')[0] ?? '';
+  return section
+    .split('\n')
+    .filter((line) => line.startsWith('|'))
+    .flatMap((line) => [...(line.split('|')[1] ?? '').matchAll(/`([^`]+)`(†)?/g)])
+    .map((match) => ({ phrase: match[1], pluginOnly: match[2] === '†' }));
+}
+
+describe('Magic Keywords table in docs/REFERENCE.md', () => {
+  const reference = readFileSync(join(root, 'docs', 'REFERENCE.md'), 'utf-8');
+  const claudeMd = readFileSync(join(root, 'docs', 'CLAUDE.md'), 'utf-8');
+
+  it('lists exactly the phrases the cases cover, marking the plugin-only ones', () => {
+    expect(magicKeywordRowsOf(reference)).toEqual(
+      MAGIC_KEYWORD_CASES.map(([phrase, pluginOnly]) => ({ phrase, pluginOnly })),
+    );
+  });
+
+  it('keeps the trigger words listed in docs/CLAUDE.md inside the table', () => {
+    const line = claudeMd.split('\n').find((text) => text.startsWith('Keyword triggers:')) ?? '';
+    const phrases = MAGIC_KEYWORD_CASES.map(([phrase]) => phrase);
+    const quoted = [...line.matchAll(/"([^"]+)"/g)].map((match) => match[1]);
+    expect(quoted.length).toBeGreaterThan(0);
+    for (const trigger of quoted) expect(phrases).toContain(trigger);
+  });
+
+  it.each(MAGIC_KEYWORD_CASES)('"%s" emits its marker on the plugin detector', (_phrase, _pluginOnly, prompt, marker) => {
+    const output = runKeywordDetector(prompt);
+    expect(output.hookSpecificOutput?.additionalContext ?? '').toContain(marker);
+  });
+
+  it.each(MAGIC_KEYWORD_CASES.filter(([, pluginOnly]) => !pluginOnly))(
+    '"%s" emits its marker on the template detector',
+    (_phrase, _pluginOnly, prompt, marker) => {
+      const output = runKeywordDetector(prompt, process.cwd(), 'session-keyword-table', {}, TEMPLATE_PATH);
+      expect(output.hookSpecificOutput?.additionalContext ?? '').toContain(marker);
+    },
+  );
+});

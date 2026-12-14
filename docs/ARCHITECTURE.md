@@ -313,20 +313,7 @@ cross-ranked; the ticket fails when either axis fails.
 
 ### Magic Keyword Reference
 
-| Keyword | Effect |
-|---------|--------|
-| `autopilot <command>`, `build me`, `I want a`, `handle it all`, `end to end`, `e2e this` | Autonomous execution pipeline |
-| `ralph`, `don't stop`, `must complete`, `until done` | Loop until verified complete |
-| `ralplan` | Consensus-based planning |
-| `deep interview`, `ouroboros` | Socratic deep interview |
-| `code review`, `review code` | Comprehensive code review mode |
-| `security review`, `review security` | Security-focused review mode |
-| `deepsearch`, `search the codebase`, `find in codebase` | Codebase search mode |
-| `deepanalyze`, `deep-analyze` | Deep analysis mode |
-| `ultrathink`, `think hard`, `think deeply` | Deep reasoning mode |
-| `tdd`, `test first`, `red green` | TDD workflow |
-| `deslop`, `anti-slop` | AI expression cleanup |
-| `cancelomc`, `stopomc` | Cancel active execution mode |
+The magic keywords and their effects are listed once, in [REFERENCE.md](REFERENCE.md#magic-keywords).
 
 Parallel work is not a magic keyword; invoke `/oh-my-claudecode:team` explicitly. Use `/oh-my-claudecode:execute` to carry an approved task through verified code.
 
