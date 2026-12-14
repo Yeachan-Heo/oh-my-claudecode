@@ -29,8 +29,9 @@
 # --hook defaults to the hook script next to this script, --python to the interpreter that runs this script.
 import argparse, json, os, subprocess, sys, time
 
-sys.stdout.reconfigure(encoding='utf-8', errors='backslashreplace')
-sys.stderr.reconfigure(encoding='utf-8', errors='backslashreplace')
+for stream in (sys.stdout, sys.stderr):
+    if callable(getattr(stream, 'reconfigure', None)):
+        stream.reconfigure(encoding='utf-8', errors='backslashreplace')
 
 MARK = 'five-hour-guard-hook.py'   # also in five_hour_guard_entry.py, which is loaded below
 

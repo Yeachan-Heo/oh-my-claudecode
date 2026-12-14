@@ -30,8 +30,9 @@ of the same meaning wins over the file. No path is built into the code except th
   pause_command  optional  list: absolute path of a program and its arguments, run for as long as a pause lasts (see README.md)
 """
 import argparse, ctypes, datetime, fnmatch, glob, itertools, json, math, os, re, shlex, signal, stat, sys, time
-sys.stdout.reconfigure(encoding='utf-8', errors='backslashreplace')
-sys.stderr.reconfigure(encoding='utf-8', errors='backslashreplace')
+for stream in (sys.stdout, sys.stderr):
+    if callable(getattr(stream, 'reconfigure', None)):
+        stream.reconfigure(encoding='utf-8', errors='backslashreplace')
 
 try:
     import fcntl
@@ -625,7 +626,8 @@ def names_guard_file(text, written):
     literal = parts[-1]
     anchored = len(parts) == 1
     if anchored:
-        literal = re.sub(r'^[\\/]{2}[?.][\\/]', '', msys_drive(literal))
+        literal = re.sub(r'^[\\/]{2}[?.][\\/]UNC[\\/]', '//', msys_drive(literal), flags=re.IGNORECASE)
+        literal = re.sub(r'^[\\/]{2}[?.][\\/]', '', literal)
     drive = re.match(r'[A-Za-z]:', literal) if anchored else None
     if drive:
         literal = literal[2:]

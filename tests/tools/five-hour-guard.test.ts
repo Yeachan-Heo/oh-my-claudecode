@@ -2301,6 +2301,32 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     }
   });
 
+  it('starts both tools without console streams as under pythonw', () => {
+    for (const tool of [GUARD, SETTINGS_TOOL]) {
+      const result = runPyCode([
+        'import runpy, sys',
+        'sys.stdout = sys.stderr = None',
+        'sys.argv = sys.argv[1:]',
+        'runpy.run_path(sys.argv[0], run_name="__main__")',
+      ].join('\n'), [tool, '--help']);
+      expect(result.status, tool).toBe(0);
+    }
+  });
+
+  it('matches extended UNC stream bases against ordinary UNC outputs without accessing a share', () => {
+    const f = fixture('unc-stream');
+    const result = runPyCode([
+      'import os, runpy, sys',
+      'sys.argv = sys.argv[1:]',
+      'guard = runpy.run_path(sys.argv[0])',
+      'written = [os.path.normcase("//server/share/audit.py")]',
+      'for word in (r"\\\\?\\UNC\\server\\share\\audit.py:$STREAM", "//?/unc/server/share/audit.py:$STREAM"):',
+      '    assert guard["stream_colon"](word, written), word',
+      '    assert not guard["stream_colon"](word.replace("audit", "other"), written)',
+    ].join('\n'), [GUARD, ...guardArgs(f)]);
+    expect(result.status, result.stderr).toBe(0);
+  });
+
   it.skipIf(!IS_WINDOWS)('on Windows a colon after a part that may be a file of the guard starts an NTFS stream of it and is no PATH separator: the default stream (::$DATA), a named one, a stream whose name a parameter gives, the Git Bash and the quoted spellings, a part with a parameter in front of the colon and the directory of the file are refused, and the file is left as it was', () => {
     const f = fixture('win-stream-colon', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
     const dir = join(f.dir, 'hooks');
