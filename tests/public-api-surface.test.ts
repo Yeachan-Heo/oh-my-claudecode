@@ -1,5 +1,5 @@
 import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import ts from 'typescript';
 import { describe, expect, it } from 'vitest';
@@ -26,6 +26,28 @@ function packageEntries(): Array<{ subpath: string; source: string }> {
   }));
 }
 
+// getExportsOfModule flattens even `export type *`. Collect direct exports
+// reachable through ordinary stars separately, preserving alternate value paths.
+function runtimeCandidates(checker: ts.TypeChecker, root: ts.Symbol): Set<ts.Symbol> {
+  const candidates = new Set<ts.Symbol>();
+  const visited = new Set<ts.Symbol>();
+  function visit(mod: ts.Symbol) {
+    if (visited.has(mod)) return;
+    visited.add(mod);
+    mod.exports?.forEach(symbol => candidates.add(symbol));
+    for (const file of mod.declarations ?? []) {
+      if (!ts.isSourceFile(file)) continue;
+      for (const node of file.statements) {
+        if (!ts.isExportDeclaration(node) || node.isTypeOnly || node.exportClause || !node.moduleSpecifier) continue;
+        const target = checker.getSymbolAtLocation(node.moduleSpecifier);
+        if (target) visit(target);
+      }
+    }
+  }
+  visit(root);
+  return candidates;
+}
+
 /**
  * Names come from the TypeScript checker, so `export *` chains and re-exports are
  * followed and type-only exports are included. A name can be in both lists
@@ -40,6 +62,7 @@ function entryExports(program: ts.Program, entryFile: string): ExportNames {
   }
   const values: string[] = [];
   const types: string[] = [];
+  const candidates = runtimeCandidates(checker, moduleSymbol);
   for (const exported of checker.getExportsOfModule(moduleSymbol)) {
     // Resolving straight to the target loses type-only markers on intermediate aliases.
     let symbol = exported;
@@ -53,13 +76,33 @@ function entryExports(program: ts.Program, entryFile: string): ExportNames {
       if (!target) throw new Error(`Unresolved export: ${exported.getName()}`);
       symbol = target;
     }
-    if (!typeOnly && symbol.flags & ts.SymbolFlags.Value) values.push(exported.getName());
+    if (candidates.has(exported) && !typeOnly && symbol.flags & ts.SymbolFlags.Value) {
+      values.push(exported.getName());
+    }
     if (symbol.flags & ts.SymbolFlags.Type) types.push(exported.getName());
   }
   return { values: values.sort(), types: types.sort() };
 }
 
 describe('package entry point export lists', () => {
+  it('keeps types but excludes values behind a type-only wildcard', () => {
+    const options = { noLib: true, types: [] };
+    const host = ts.createCompilerHost(options);
+    const files: Record<string, string> = {
+      'entry.ts': `export * from './barrel'; export * from './shared';`,
+      'barrel.ts': `export type * from './hidden'; export type * from './shared';`,
+      'hidden.ts': `export class Hidden {} export const value = 1;`,
+      'shared.ts': `export class Shared {}`,
+    };
+    host.fileExists = file => basename(file) in files;
+    host.readFile = file => files[basename(file)];
+    const program = ts.createProgram(['entry.ts'], options, host);
+    expect(entryExports(program, 'entry.ts')).toEqual({
+      values: ['Shared'],
+      types: ['Hidden', 'Shared'],
+    });
+  });
+
   it('excludes type-only class aliases from runtime exports', () => {
     const options = { noLib: true, types: [] };
     const host = ts.createCompilerHost(options);
