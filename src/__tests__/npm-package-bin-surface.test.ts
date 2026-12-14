@@ -228,9 +228,13 @@ describe("npm package bin surface regression", () => {
   });
 
   it("keeps the committed plugin runtime closure as a byte-identical npm package subset", () => {
-    const surface = collectPluginRuntimeClosure(
-      committedSnapshotCache!,
-    ) as PluginShippingSurface;
+    // Enumerate generated directories after prepack, before npm's file filtering.
+    // The committed dist can still contain modules deleted since the last release.
+    const surface = collectPluginRuntimeClosure(packWorkspaceCache!, {
+      trustedPackageJson: JSON.parse(
+        readFileSync(join(committedSnapshotCache!, "package.json"), "utf-8"),
+      ),
+    }) as PluginShippingSurface;
     const extractedPackageRoot = join(packDirCache!, "package");
 
     for (const relativePath of surface.requiredPaths) {
