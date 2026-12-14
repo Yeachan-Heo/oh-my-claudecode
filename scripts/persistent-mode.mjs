@@ -1841,10 +1841,14 @@ function delegateToBridge(input) {
   // supervisor 19.5s, so a second candidate must not get a fresh budget; a
   // synchronous spawn also blocks this script's own watchdog.
   const deadline = Date.now() + BRIDGE_DELEGATION_TIMEOUT_MS;
+  let failure = "no candidate ran";
 
   for (const { command, args } of candidates) {
     const remaining = deadline - Date.now();
-    if (remaining <= 0) break;
+    if (remaining <= 0) {
+      failure = "deadline";
+      break;
+    }
     try {
       const result = spawnSync(command, args, {
         input: JSON.stringify(input),
@@ -1857,13 +1861,19 @@ function delegateToBridge(input) {
           OMC_CLI_SKIP_PARSE: "1",
         },
       });
-      if (result.status !== 0) continue;
+      if (result.status !== 0) {
+        failure = String(result.status ?? result.signal ?? result.error?.code ?? "no exit status");
+        continue;
+      }
       const adapted = adaptBridgeOutput(result.stdout);
       if (adapted) return adapted;
+      failure = "no usable output";
     } catch {
+      failure = "spawn threw";
       continue;
     }
   }
+  console.error(`[omc persistent-mode] bridge delegation failed (${failure}); reviewer gate skipped`);
   return null;
 }
 
