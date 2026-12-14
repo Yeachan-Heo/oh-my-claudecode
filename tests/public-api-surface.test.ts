@@ -109,7 +109,11 @@ function entryExports(program: ts.Program, entryFile: string): ExportNames {
     const { symbol, typeOnly } = resolveExport(checker, exported);
     const name = exported.getName();
     const erasedEnum = !preserveEnums && (symbol.flags & ts.SymbolFlags.ConstEnum);
-    const runtime = !erasedEnum && (symbol.flags & ts.SymbolFlags.Value)
+    // `declare` bindings have Value flags but emit no implementation. Combined
+    // modifiers include the enclosing statement for variable declarations.
+    const ambient = symbol.valueDeclaration
+      && (ts.getCombinedModifierFlags(symbol.valueDeclaration) & ts.ModifierFlags.Ambient);
+    const runtime = !ambient && !erasedEnum && (symbol.flags & ts.SymbolFlags.Value)
       && hasRuntimePath(checker, moduleSymbol, exported, symbol);
     if (runtime) values.push(name);
     if (!runtime || typeOnly || symbol.flags & ts.SymbolFlags.Type) types.push(name);
@@ -118,6 +122,24 @@ function entryExports(program: ts.Program, entryFile: string): ExportNames {
 }
 
 describe('package entry point export lists', () => {
+  it('excludes ambient values but retains implemented overloads', () => {
+    const options = { noLib: true, types: [] };
+    const host = ts.createCompilerHost(options);
+    host.readFile = () => `
+      export declare function enhancePrompt(): string;
+      export declare const version: string;
+      declare class Hidden {}
+      export { Hidden as Alias };
+      export function live(): string;
+      export function live() { return 'ok'; }
+    `;
+    const program = ts.createProgram(['entry.ts'], options, host);
+    expect(entryExports(program, 'entry.ts')).toEqual({
+      values: ['live'],
+      types: ['Alias', 'enhancePrompt', 'version'],
+    });
+  });
+
   it('tracks the runtime star independently of a named type export', () => {
     const options = { noLib: true, types: [] };
     const host = ts.createCompilerHost(options);
