@@ -269,7 +269,6 @@ export function deepMerge<T extends object>(target: T, source: Partial<T>): T {
   return result as T;
 }
 
-const MIN_BACKGROUND_TASKS = 1;
 const MAX_BACKGROUND_TASKS = 50;
 
 function parseBackgroundTaskLimit(value: string | undefined): number | null {
