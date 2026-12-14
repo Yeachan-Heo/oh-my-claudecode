@@ -2,7 +2,7 @@
  * Template Interpolation Engine
  *
  * Lightweight {{variable}} interpolation with {{#if var}}...{{/if}} conditionals.
- * No external dependencies. Produces output matching current formatter.ts functions.
+ * No external dependencies.
  */
 
 import type { NotificationPayload } from "./types.js";
