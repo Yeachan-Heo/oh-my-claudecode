@@ -127,6 +127,41 @@ export function loadAgentPrompt(agentName: string): string {
   }
 }
 
+export interface AgentFrontmatterDefinition {
+  description: string;
+  model: string;
+  defaultModel: string;
+}
+
+const agentFrontmatterCache = new Map<string, AgentFrontmatterDefinition>();
+
+/**
+ * Read description and model of a bundled agent from agents/{agentName}.md.
+ * These frontmatter fields are the only source for them; a missing file or
+ * field throws instead of falling back to a copy elsewhere.
+ */
+export function loadAgentFrontmatter(agentName: string): AgentFrontmatterDefinition {
+  const cached = agentFrontmatterCache.get(agentName);
+  if (cached) return cached;
+
+  // Security: names are limited to safe characters, so the path stays inside agents/
+  if (!/^[a-z0-9-]+$/i.test(agentName)) {
+    throw new Error(`Invalid agent name: contains disallowed characters`);
+  }
+
+  const agentPath = join(getPackageDir(), 'agents', `${agentName}.md`);
+  const { metadata } = parseFrontmatter(readFileSync(agentPath, 'utf-8'));
+  const description = metadata.description;
+  const model = metadata.model;
+  if (!description || !model) {
+    throw new Error(`agents/${agentName}.md frontmatter must set description and model`);
+  }
+
+  const definition = { description, model, defaultModel: model };
+  agentFrontmatterCache.set(agentName, definition);
+  return definition;
+}
+
 /**
  * Create tool restrictions configuration
  * Returns an object that can be spread into agent config to restrict tools

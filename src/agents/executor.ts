@@ -9,7 +9,7 @@
  */
 
 import type { AgentConfig, AgentPromptMetadata } from './types.js';
-import { loadAgentPrompt } from './utils.js';
+import { loadAgentFrontmatter, loadAgentPrompt } from './utils.js';
 
 export const EXECUTOR_PROMPT_METADATA: AgentPromptMetadata = {
   category: 'specialist',
@@ -35,9 +35,7 @@ export const EXECUTOR_PROMPT_METADATA: AgentPromptMetadata = {
 
 export const executorAgent: AgentConfig = {
   name: 'executor',
-  description: 'Focused task executor. Execute tasks directly. NEVER delegate or spawn other agents. Same discipline as OMC, no delegation.',
+  ...loadAgentFrontmatter('executor'),
   prompt: loadAgentPrompt('executor'),
-  model: 'sonnet',
-  defaultModel: 'sonnet',
   metadata: EXECUTOR_PROMPT_METADATA
 };

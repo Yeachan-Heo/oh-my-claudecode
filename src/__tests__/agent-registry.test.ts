@@ -105,6 +105,23 @@ describe('Agent Registry Validation', () => {
     }
   });
 
+  test('agent description and default model come from agents/*.md frontmatter', () => {
+    const agentsDir = path.join(__dirname, '../../agents');
+    const promptFiles = fs.readdirSync(agentsDir).filter((file) => file.endsWith('.md') && file !== 'AGENTS.md');
+    const agents = getAgentDefinitions();
+
+    for (const file of promptFiles) {
+      const content = fs.readFileSync(path.join(agentsDir, file), 'utf-8');
+      const { metadata } = parseFrontmatter(content);
+      const name = String(metadata.name);
+
+      expect(metadata.description, `${file} frontmatter description`).toBeTruthy();
+      expect(metadata.model, `${file} frontmatter model`).toBeTruthy();
+      expect(agents[name]?.description, `${name} registry description`).toBe(metadata.description);
+      expect(agents[name]?.defaultModel, `${name} registry default model`).toBe(metadata.model);
+    }
+  });
+
   test('agent count is always 19 (no conditional agents)', () => {
     const agents = getAgentDefinitions();
     expect(Object.keys(agents).length).toBe(19);

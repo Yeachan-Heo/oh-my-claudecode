@@ -7,7 +7,7 @@
  */
 
 import type { AgentConfig, AgentPromptMetadata } from './types.js';
-import { loadAgentPrompt } from './utils.js';
+import { loadAgentFrontmatter, loadAgentPrompt } from './utils.js';
 
 export const TRACER_PROMPT_METADATA: AgentPromptMetadata = {
   category: 'advisor',
@@ -35,9 +35,7 @@ export const TRACER_PROMPT_METADATA: AgentPromptMetadata = {
 
 export const tracerAgent: AgentConfig = {
   name: 'tracer',
-  description: 'Evidence-driven causal tracing specialist. Explains observed outcomes using competing hypotheses, evidence for and against, uncertainty tracking, and next-probe recommendations.',
+  ...loadAgentFrontmatter('tracer'),
   prompt: loadAgentPrompt('tracer'),
-  model: 'sonnet',
-  defaultModel: 'sonnet',
   metadata: TRACER_PROMPT_METADATA,
 };

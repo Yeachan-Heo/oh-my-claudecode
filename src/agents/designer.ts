@@ -7,7 +7,7 @@
  */
 
 import type { AgentConfig, AgentPromptMetadata } from './types.js';
-import { loadAgentPrompt } from './utils.js';
+import { loadAgentFrontmatter, loadAgentPrompt } from './utils.js';
 
 export const FRONTEND_ENGINEER_PROMPT_METADATA: AgentPromptMetadata = {
   category: 'specialist',
@@ -39,9 +39,7 @@ export const FRONTEND_ENGINEER_PROMPT_METADATA: AgentPromptMetadata = {
 
 export const designerAgent: AgentConfig = {
   name: 'designer',
-  description: `Designer-turned-developer who crafts stunning UI/UX even without design mockups. Use for VISUAL changes only (styling, layout, animation). Pure logic changes in frontend files should be handled directly.`,
+  ...loadAgentFrontmatter('designer'),
   prompt: loadAgentPrompt('designer'),
-  model: 'sonnet',
-  defaultModel: 'sonnet',
   metadata: FRONTEND_ENGINEER_PROMPT_METADATA,
 };

@@ -11,7 +11,7 @@
  */
 
 import type { AgentConfig, AgentPromptMetadata } from './types.js';
-import { loadAgentPrompt } from './utils.js';
+import { loadAgentFrontmatter, loadAgentPrompt } from './utils.js';
 
 export const SCIENTIST_PROMPT_METADATA: AgentPromptMetadata = {
   category: 'specialist',
@@ -45,9 +45,7 @@ export const SCIENTIST_PROMPT_METADATA: AgentPromptMetadata = {
 
 export const scientistAgent: AgentConfig = {
   name: 'scientist',
-  description: 'Data analysis and research execution specialist. Executes sandboxed Python code for statistical analysis and generating data-driven findings using built-in functions on in-memory data.',
+  ...loadAgentFrontmatter('scientist'),
   prompt: loadAgentPrompt('scientist'),
-  model: 'sonnet',
-  defaultModel: 'sonnet',
   metadata: SCIENTIST_PROMPT_METADATA
 };

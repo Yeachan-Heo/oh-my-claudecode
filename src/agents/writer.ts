@@ -7,7 +7,7 @@
  */
 
 import type { AgentConfig, AgentPromptMetadata } from './types.js';
-import { loadAgentPrompt } from './utils.js';
+import { loadAgentFrontmatter, loadAgentPrompt } from './utils.js';
 
 export const DOCUMENT_WRITER_PROMPT_METADATA: AgentPromptMetadata = {
   category: 'specialist',
@@ -35,9 +35,7 @@ export const DOCUMENT_WRITER_PROMPT_METADATA: AgentPromptMetadata = {
 
 export const writerAgent: AgentConfig = {
   name: 'writer',
-  description: `Technical writer who crafts clear, comprehensive documentation. Specializes in README files, API docs, architecture docs, and user guides.`,
+  ...loadAgentFrontmatter('writer'),
   prompt: loadAgentPrompt('writer'),
-  model: 'haiku',
-  defaultModel: 'haiku',
   metadata: DOCUMENT_WRITER_PROMPT_METADATA,
 };

@@ -27,9 +27,28 @@ import {
   getDefaultTierModels,
   BUILTIN_EXTERNAL_MODEL_DEFAULTS,
   shouldAutoForceInherit,
+  type ModelTier,
 } from "./models.js";
+import { loadAgentFrontmatter } from "../agents/utils.js";
 import { normalizeDelegationRole } from "../features/delegation-routing/types.js";
 import { isDeprecatedMcpProvider } from "../features/delegation-routing/index.js";
+
+/** Claude family named in agents/*.md frontmatter -> tier whose configured model the agent uses. */
+const TIER_BY_AGENT_FAMILY = new Map<string, ModelTier>([
+  ["haiku", "LOW"],
+  ["sonnet", "MEDIUM"],
+  ["opus", "HIGH"],
+]);
+
+/** Configured model of a bundled agent, read through its agents/*.md model field. */
+function agentTierModel(agentName: string, tierModels: Record<ModelTier, string>): { model: string } {
+  const family = loadAgentFrontmatter(agentName).model;
+  const tier = TIER_BY_AGENT_FAMILY.get(family);
+  if (!tier) {
+    throw new Error(`agents/${agentName}.md model "${family}" has no tier (expected haiku, sonnet or opus)`);
+  }
+  return { model: tierModels[tier] };
+}
 
 /**
  * Default configuration.
@@ -48,25 +67,25 @@ export function buildDefaultConfig(): PluginConfig {
   return {
     agents: {
       omc: { model: defaultTierModels.HIGH },
-      explore: { model: defaultTierModels.LOW },
-      analyst: { model: defaultTierModels.HIGH },
-      planner: { model: defaultTierModels.HIGH },
-      architect: { model: defaultTierModels.HIGH },
-      debugger: { model: defaultTierModels.MEDIUM },
-      executor: { model: defaultTierModels.MEDIUM },
-      verifier: { model: defaultTierModels.MEDIUM },
-      securityReviewer: { model: defaultTierModels.MEDIUM },
-      codeReviewer: { model: defaultTierModels.HIGH },
-      testEngineer: { model: defaultTierModels.MEDIUM },
-      designer: { model: defaultTierModels.MEDIUM },
-      writer: { model: defaultTierModels.LOW },
-      qaTester: { model: defaultTierModels.MEDIUM },
-      scientist: { model: defaultTierModels.MEDIUM },
-      tracer: { model: defaultTierModels.MEDIUM },
-      gitMaster: { model: defaultTierModels.MEDIUM },
-      codeSimplifier: { model: defaultTierModels.HIGH },
-      critic: { model: defaultTierModels.HIGH },
-      documentSpecialist: { model: defaultTierModels.MEDIUM },
+      explore: agentTierModel("explore", defaultTierModels),
+      analyst: agentTierModel("analyst", defaultTierModels),
+      planner: agentTierModel("planner", defaultTierModels),
+      architect: agentTierModel("architect", defaultTierModels),
+      debugger: agentTierModel("debugger", defaultTierModels),
+      executor: agentTierModel("executor", defaultTierModels),
+      verifier: agentTierModel("verifier", defaultTierModels),
+      securityReviewer: agentTierModel("security-reviewer", defaultTierModels),
+      codeReviewer: agentTierModel("code-reviewer", defaultTierModels),
+      testEngineer: agentTierModel("test-engineer", defaultTierModels),
+      designer: agentTierModel("designer", defaultTierModels),
+      writer: agentTierModel("writer", defaultTierModels),
+      qaTester: agentTierModel("qa-tester", defaultTierModels),
+      scientist: agentTierModel("scientist", defaultTierModels),
+      tracer: agentTierModel("tracer", defaultTierModels),
+      gitMaster: agentTierModel("git-master", defaultTierModels),
+      codeSimplifier: agentTierModel("code-simplifier", defaultTierModels),
+      critic: agentTierModel("critic", defaultTierModels),
+      documentSpecialist: agentTierModel("document-specialist", defaultTierModels),
     },
     features: {
       parallelExecution: true,

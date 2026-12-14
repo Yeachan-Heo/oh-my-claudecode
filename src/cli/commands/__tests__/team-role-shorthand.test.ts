@@ -28,9 +28,13 @@ vi.mock('../../../team/runtime-v2.js', async (importOriginal) => {
   };
 });
 
-vi.mock('../../../agents/utils.js', () => ({
-  loadAgentPrompt: agentUtilsMocks.loadAgentPrompt,
-}));
+vi.mock('../../../agents/utils.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../agents/utils.js')>();
+  return {
+    ...actual,
+    loadAgentPrompt: agentUtilsMocks.loadAgentPrompt,
+  };
+});
 
 vi.mock('../../../team/monitor.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../../team/monitor.js')>();

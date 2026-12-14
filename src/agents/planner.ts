@@ -7,7 +7,7 @@
  */
 
 import type { AgentConfig, AgentPromptMetadata } from './types.js';
-import { loadAgentPrompt } from './utils.js';
+import { loadAgentFrontmatter, loadAgentPrompt } from './utils.js';
 
 export const PLANNER_PROMPT_METADATA: AgentPromptMetadata = {
   category: 'planner',
@@ -34,9 +34,7 @@ export const PLANNER_PROMPT_METADATA: AgentPromptMetadata = {
 
 export const plannerAgent: AgentConfig = {
   name: 'planner',
-  description: `Strategic planning consultant. Interviews users to understand requirements, then creates comprehensive work plans. NEVER implements - only plans.`,
+  ...loadAgentFrontmatter('planner'),
   prompt: loadAgentPrompt('planner'),
-  model: 'opus',
-  defaultModel: 'opus',
   metadata: PLANNER_PROMPT_METADATA,
 };
