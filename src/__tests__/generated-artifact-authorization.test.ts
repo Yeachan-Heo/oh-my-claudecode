@@ -1153,6 +1153,16 @@ describe('generated-artifact authorization schema v3', () => {
     expect(() => verifier.validateAuthorizationManifest(unknownVersion)).toThrow('unsupported schema version');
   });
 
+  it('refuses a v2 manifest whose entry omits the file list', () => {
+    const v2WithoutList = {
+      ...manifest,
+      authorizations: manifest.authorizations.map(entry =>
+        Object.fromEntries(Object.entries(entry).filter(([key]) => key !== 'generatedFiles')),
+      ),
+    };
+    expect(() => verifier.validateAuthorizationManifest(v2WithoutList)).toThrow('unexpected or missing fields');
+  });
+
   it('builds a v3 entry from a real git diff with a rename into bridge/ and a non-ASCII dist/ path', () => {
     const repo = mkdtempSync(join(tmpdir(), 'generated-artifact-builder-'));
     try {
