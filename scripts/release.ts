@@ -30,6 +30,7 @@ import {
   generateChangelog,
   generateReleaseBody,
   getLatestTag,
+  rewriteMigrationLinks,
   stampUnreleasedMigrationHeadings,
 } from '../src/lib/release-generation.ts';
 
@@ -279,10 +280,7 @@ function bumpVersionFiles(newVersion: string, dryRun: boolean): string[] {
   const migration = stampUnreleasedMigrationHeadings(readFileSync(migrationPath, 'utf-8'), newVersion);
   if (migration.anchors.length > 0) {
     const referencePath = join(ROOT, 'docs/REFERENCE.md');
-    let reference = readFileSync(referencePath, 'utf-8');
-    for (const { from, to } of migration.anchors) {
-      reference = reference.replaceAll(`MIGRATION.md#${from})`, `MIGRATION.md#${to})`);
-    }
+    const reference = rewriteMigrationLinks(readFileSync(referencePath, 'utf-8'), migration.anchors);
     if (!dryRun) {
       writeFileSync(migrationPath, migration.content, 'utf-8');
       writeFileSync(referencePath, reference, 'utf-8');

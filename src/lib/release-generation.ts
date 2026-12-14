@@ -285,15 +285,48 @@ export function stampUnreleasedMigrationHeadings(
   content: string,
   version: string,
 ): { content: string; anchors: Array<{ from: string; to: string }> } {
+  const lines = content.split('\n');
+  const titles = new Set<string>();
   const anchors: Array<{ from: string; to: string }> = [];
-  let updated = content;
-  for (const [, title] of content.matchAll(/^## Unreleased: (.+)$/gm)) {
-    const from = headingAnchor(`Unreleased: ${title}`);
-    const to = headingAnchor(`v${version}: ${title}`);
-    updated = updated
-      .replaceAll(`Unreleased: ${title}`, () => `v${version}: ${title}`)
-      .replaceAll(`#${from})`, `#${to})`);
-    anchors.push({ from, to });
+  for (const line of lines) {
+    const heading = /^## Unreleased: (.+)$/.exec(line);
+    if (!heading) continue;
+    titles.add(heading[1]);
+    anchors.push({
+      from: headingAnchor(`Unreleased: ${heading[1]}`),
+      to: headingAnchor(`v${version}: ${heading[1]}`),
+    });
   }
-  return { content: updated, anchors };
+  // Only heading lines and table-of-contents lines carry the title. Matching them per line keeps
+  // a title that is a prefix of another ("Team Instance" vs "Team Instance Ownership") intact.
+  const stamped = lines.map((line) => {
+    const heading = /^## Unreleased: (.+)$/.exec(line);
+    if (heading) return `## v${version}: ${heading[1]}`;
+    const toc = /^- \[Unreleased: (.+?)\]\(/.exec(line);
+    if (toc && titles.has(toc[1])) return line.replace(`- [Unreleased: ${toc[1]}]`, () => `- [v${version}: ${toc[1]}]`);
+    return line;
+  }).join('\n');
+  return { content: rewriteAnchorLinks(stamped, anchors, '#'), anchors };
+}
+
+// Rewrites `<prefix><from>)` to `<prefix><to>)`. The closing parenthesis keeps each match exact,
+// so one anchor cannot match another that starts with it.
+function rewriteAnchorLinks(
+  text: string,
+  anchors: ReadonlyArray<{ from: string; to: string }>,
+  prefix: string,
+): string {
+  let updated = text;
+  for (const { from, to } of anchors) {
+    updated = updated.replaceAll(`${prefix}${from})`, `${prefix}${to})`);
+  }
+  return updated;
+}
+
+/** Rewrites `MIGRATION.md#<from>)` links in another file (e.g. docs/REFERENCE.md) to the stamped anchors. */
+export function rewriteMigrationLinks(
+  reference: string,
+  anchors: ReadonlyArray<{ from: string; to: string }>,
+): string {
+  return rewriteAnchorLinks(reference, anchors, 'MIGRATION.md#');
 }
