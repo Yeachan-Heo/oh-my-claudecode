@@ -14,7 +14,7 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { mkdirSync, rmSync, writeFileSync } from 'fs';
+import { mkdirSync, realpathSync, rmSync, writeFileSync } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
 import {
@@ -249,6 +249,17 @@ describe('rules-injector finite budget', () => {
   afterEach(() => {
     rmSync(dir, { recursive: true, force: true });
     clearInjectedRules(sessionId);
+  });
+
+  it('names the absolute skipped rule from a nested cwd and uses the full budget on retry', () => {
+    addRule(dir, 'style.md', ruleContent('x'.repeat(8870)));
+    const file = addFile(dir, 'src/foo.ts');
+    const hook = createRulesInjectorHook(join(dir, 'src'));
+    expect(hook.processToolExecution('read', file, sessionId, 500))
+      .toContain(realpathSync(join(dir, '.claude', 'rules', 'style.md')));
+    const retry = hook.processToolExecution('read', file, sessionId, 9000);
+    expect(retry).toContain('x'.repeat(8870));
+    expect(retry.length).toBeLessThanOrEqual(9000);
   });
 
   it('skips a rule that does not fit and injects it on a later call after reloading state', () => {

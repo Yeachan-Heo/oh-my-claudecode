@@ -16,7 +16,7 @@ import {
   clearInjectedPaths,
 } from './storage.js';
 import { CONTEXT_FILENAMES, TRACKED_TOOLS } from './constants.js';
-import { skippedContextNotice } from '../context-limit-notice.js';
+import { packContext } from '../context-limit-notice.js';
 
 // Re-export submodules
 export * from './types.js';
@@ -147,16 +147,8 @@ export function createDirectoryReadmeInjectorHook(workingDirectory: string) {
 
     const dir = dirname(resolved);
     const cache = getSessionCache(sessionID);
-    // Only context files not yet injected can be injected or skipped, so only they are reserved for the notice.
-    const contextPaths = findContextFilesUp(dir).filter((contextPath) => !cache.has(contextPath));
-    // The notice for the skipped files is reserved up front, so the output never exceeds maxChars.
-    const budget = maxChars - measure(skippedContextNotice(contextPaths, maxChars, measure));
-    const skipped: string[] = [];
-
-    let output = '';
-    let accepted = 0;
-
-    for (const contextPath of contextPaths) {
+    const entries = [];
+    for (const contextPath of findContextFilesUp(dir)) {
       // Track by full file path to allow both README.md and AGENTS.md
       // from the same directory to be independently injected
       if (cache.has(contextPath)) continue;
@@ -171,24 +163,19 @@ export function createDirectoryReadmeInjectorHook(workingDirectory: string) {
 
         const label = getContextLabel(contextPath);
         const block = `\n\n[${label}: ${contextPath}]\n${result}${truncationNotice}`;
-        if (measure(output + block) > budget) {
-          skipped.push(contextPath);
-          continue;
-        }
-
-        output += block;
-        cache.add(contextPath);
-        accepted++;
+        entries.push({ path: contextPath, block });
       } catch {
         // Skip files that can't be read
       }
     }
 
-    if (accepted > 0) {
+    const { text, accepted } = packContext(entries, maxChars, measure);
+    if (accepted.length) {
+      for (const entry of accepted) cache.add(entry.path);
       saveInjectedPaths(sessionID, cache);
     }
 
-    return output + skippedContextNotice(skipped, maxChars, notice => measure(output + notice));
+    return text;
   }
 
   return {

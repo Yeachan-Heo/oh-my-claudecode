@@ -16,3 +16,27 @@ export function skippedContextNotice(
   const counted = `\n\n[${paths.length} context files not injected to fit the context limit; read them directly]`;
   return measure(counted) <= maxChars ? counted : '';
 }
+
+export function packContext<T extends { path: string; block: string }>(
+  entries: T[], maxChars: number, measure: (text: string) => number,
+): { text: string; accepted: T[] } {
+  // Only reserve space for a notice if some content really must be omitted.
+  const full = entries.map(entry => entry.block).join('');
+  if (measure(full) <= maxChars) return { text: full, accepted: entries };
+
+  const paths = entries.map(entry => entry.path);
+  const budget = maxChars - measure(skippedContextNotice(paths, maxChars, measure));
+  const skipped: string[] = [];
+  const accepted: T[] = [];
+  let text = '';
+  for (const entry of entries) {
+    if (measure(text + entry.block) > budget) {
+      skipped.push(entry.path);
+    } else {
+      text += entry.block;
+      accepted.push(entry);
+    }
+  }
+  text += skippedContextNotice(skipped, maxChars, notice => measure(text + notice));
+  return { text, accepted };
+}

@@ -30,6 +30,14 @@ describe('Directory Context Injector - context budget', () => {
     rmSync(root, { recursive: true, force: true });
   });
 
+  it('uses the entire budget when a README fits exactly', () => {
+    const path = join(root, 'README.md');
+    writeFileSync(path, 'exact');
+    const expected = `\n\n[Project README: ${path}]\nexact`;
+    const hook = createDirectoryReadmeInjectorHook(root);
+    expect(hook.processToolExecution('read', join(root, 'index.ts'), sessionId, expected.length)).toBe(expected);
+  });
+
   it('keeps the output, including the skipped-files notice, within maxChars', () => {
     let dir = root;
     for (let i = 0; i < 22; i++) {

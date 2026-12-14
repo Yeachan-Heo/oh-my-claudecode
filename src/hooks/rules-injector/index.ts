@@ -18,7 +18,7 @@ import {
   shouldApplyRule,
 } from './matcher.js';
 import { parseRuleFrontmatter } from './parser.js';
-import { skippedContextNotice } from '../context-limit-notice.js';
+import { packContext } from '../context-limit-notice.js';
 import {
   clearInjectedRules,
   loadInjectedRules,
@@ -74,6 +74,7 @@ export function createRulesInjectorHook(workingDirectory: string) {
     sessionId: string,
     maxChars: number,
     measure: (text: string) => number,
+    scheduleCommit: (commit: () => void) => void,
   ): string {
     const resolved = resolveFilePath(filePath);
     if (!resolved) return '';
@@ -117,28 +118,22 @@ export function createRulesInjectorHook(workingDirectory: string) {
       }
     }
 
-    // Only applicable, unseen rules can appear in the skipped-files notice.
-    const paths = Array.from(pending.values(), ({ rule }) => rule.relativePath);
-    const budget = maxChars - measure(skippedContextNotice(paths, maxChars, measure));
-    let output = '';
-    const skipped: string[] = [];
     const ordered = [...pending].sort((a, b) => a[1].rule.distance - b[1].rule.distance);
-    for (const [contentHash, { rule, realPath }] of ordered) {
-      const block = formatRule(rule);
-      if (measure(output + block) > budget) {
-        skipped.push(rule.relativePath);
-        continue;
-      }
-      output += block;
-      cache.realPaths.add(realPath);
-      cache.contentHashes.add(contentHash);
+    const entries = ordered.map(([contentHash, { rule, realPath }]) => ({
+      contentHash, path: realPath, block: formatRule(rule),
+    }));
+    const { text, accepted } = packContext(entries, maxChars, measure);
+    if (accepted.length) {
+      scheduleCommit(() => {
+        for (const entry of accepted) {
+          cache.realPaths.add(entry.path);
+          cache.contentHashes.add(entry.contentHash);
+        }
+        saveInjectedRules(sessionId, cache);
+      });
     }
 
-    if (output) {
-      saveInjectedRules(sessionId, cache);
-    }
-
-    return output + skippedContextNotice(skipped, maxChars, notice => measure(output + notice));
+    return text;
   }
 
   function formatRule(rule: RuleToInject): string {
@@ -155,12 +150,13 @@ export function createRulesInjectorHook(workingDirectory: string) {
       sessionId: string,
       maxChars: number = Infinity,
       measure: (text: string) => number = text => text.length,
+      scheduleCommit: (commit: () => void) => void = commit => commit(),
     ): string => {
       if (!TRACKED_TOOLS.includes(toolName.toLowerCase())) {
         return '';
       }
 
-      return processFilePathForRules(filePath, sessionId, maxChars, measure);
+      return processFilePathForRules(filePath, sessionId, maxChars, measure, scheduleCommit);
     },
 
     /**

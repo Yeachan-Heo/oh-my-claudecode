@@ -54,7 +54,7 @@ const PART_SEPARATOR = '\n\n';
 // injected. The header of each rule names its file and says which glob made it apply, so the paths of the rule files and
 // the matching globs are identifiers: they are written exactly, and the text around them is cleaned (see
 // cleanTextBlockKeeping). The module is loaded only when the switch is on; with the switch off the text is injected unchanged.
-// Returns the rules text for one accessed file, or null when there is none.
+// Stage the cache update until the combined handler has finished directory I/O.
 async function rulesContextFor({ toolName, filePath, sessionId, cwd }, maxChars) {
   if (!createRulesInjectorHook) return null;
 
@@ -76,8 +76,10 @@ async function rulesContextFor({ toolName, filePath, sessionId, cwd }, maxChars)
     }
   }
   const render = text => sanitize ? sanitize.cleanTextBlockKeeping(text, names) : text;
-  const rulesText = hook.processToolExecution(toolName, filePath, sessionId, maxChars, text => render(text).length);
-  return rulesText ? render(rulesText) : null;
+  let commit;
+  const rulesText = hook.processToolExecution(toolName, filePath, sessionId, maxChars,
+    text => render(text).length, save => { commit = save; });
+  return rulesText ? { text: render(rulesText), commit } : null;
 }
 
 async function main() {
@@ -121,8 +123,9 @@ async function main() {
 
     // Each part fails on its own: an error in one leaves the other part in place. Rules come first; the directory
     // context gets the budget that the rules left.
-    const rulesText = (await rulesContextFor(args, CONTEXT_LIMIT_CHARS).catch(() => null)) ?? '';
-    const directoryBudget = CONTEXT_LIMIT_CHARS - rulesText.length - PART_SEPARATOR.length;
+    const rules = await rulesContextFor(args, CONTEXT_LIMIT_CHARS).catch(() => null);
+    const rulesText = rules?.text ?? '';
+    const directoryBudget = CONTEXT_LIMIT_CHARS - (rulesText ? rulesText.length + PART_SEPARATOR.length : 0);
     const directoryText = (await directoryContextFor(args, directoryBudget).catch(() => null)) ?? '';
     const texts = [rulesText, directoryText].filter(Boolean);
 
@@ -134,6 +137,7 @@ async function main() {
           additionalContext: texts.join('\n\n'),
         },
       }));
+      try { rules?.commit?.(); } catch { /* Cache writes are best effort. */ }
     } else {
       console.log(JSON.stringify({ continue: true }));
     }
