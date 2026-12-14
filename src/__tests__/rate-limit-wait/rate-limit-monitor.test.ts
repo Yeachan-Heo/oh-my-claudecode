@@ -41,6 +41,7 @@ describe('rate-limit-monitor', () => {
       expect(getUsage).toHaveBeenCalledWith({
         clientVersion: '2.1.232',
         skipWarmCache: true,
+        refreshExpiredToken: true,
       });
     });
 
