@@ -15,7 +15,7 @@ const PULL_NUMBER = 3537;
 const FIXTURE_NOW = new Date('2026-08-01T00:00:00.000Z');
 const ROOT = process.cwd();
 const WORKFLOW_PATH = join(ROOT, '.github', 'workflows', 'generated-artifact-authorization.yml');
-const MANIFEST_PATH = join(ROOT, '.github', 'generated-artifact-authorizations.json');
+const FIXTURE_MANIFEST_PATH = join(ROOT, 'src', '__tests__', 'fixtures', 'generated-artifact-authorization-3537.json');
 const BUILDER_PATH = join(ROOT, 'scripts', 'build-generated-artifact-authorization.mjs');
 const VERIFIER_PATH = join(ROOT, 'scripts', 'verify-generated-artifact-authorization.mjs');
 
@@ -127,7 +127,7 @@ type VerifierModule = {
 
 
 const verifier = (await import(pathToFileURL(VERIFIER_PATH).href)) as unknown as VerifierModule;
-const manifest = JSON.parse(readFileSync(MANIFEST_PATH, 'utf8')) as Manifest;
+const manifest = JSON.parse(readFileSync(FIXTURE_MANIFEST_PATH, 'utf8')) as Manifest;
 const exactAuthorization = (() => {
   const authorization = manifest.authorizations.find(entry => entry.pullNumber === PULL_NUMBER);
   if (!authorization) throw new Error('Missing exact #3537 base-owned authorization fixture');

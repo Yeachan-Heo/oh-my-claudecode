@@ -277,6 +277,8 @@ The ordinary PR **No Committed Build Artifacts** job is a credential-free, candi
 
 A generated delta remains held until owners provide protected split-root authorization: workflow root **W** is the reviewed workflow commit on default `main`; verifier/manifest root **B** is the detached protected `dev` event-base commit. The protected evidence must bind the final PR head **H**, its unique merge base, and complete generated delta records, then be evaluated in a fresh eligible event after B exists. Before merge, target-branch governance must remove this ordinary candidate check from required checks or supersede it with the required protected split-root check.
 
+The manifest `.github/generated-artifact-authorizations.json` keeps only entries whose `expiresAt` has not passed. The verifier fails a pull request whose entry is missing or expired, so removing an expired entry changes only the failure message; a pull request that still needs authorization needs a new entry.
+
 ---
 
 ## 7. Running Tests & Lint
