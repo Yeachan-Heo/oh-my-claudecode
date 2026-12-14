@@ -227,9 +227,12 @@ describe("npm package bin surface regression", () => {
     expect(packedFiles.has("bridge/run-mcp-server.sh")).toBe(true);
   });
 
-  it("keeps the committed plugin runtime closure as a byte-identical npm package subset", () => {
+  it("packs the rebuilt plugin runtime closure with byte-identical committed sources", () => {
+    // The index can retain dist outputs for deleted sources until release.
+    // Enumerate the clean prepack build, independently of the tarball contents.
     const surface = collectPluginRuntimeClosure(
-      committedSnapshotCache!,
+      packWorkspaceCache!,
+      { trustedPackageJson: JSON.parse(readFileSync(join(committedSnapshotCache!, "package.json"), "utf8")) },
     ) as PluginShippingSurface;
     const extractedPackageRoot = join(packDirCache!, "package");
 
