@@ -22,6 +22,9 @@
   },
   "files": [
     "dist",
+    "!dist/**/__tests__/**",
+    "!dist/**/*.test.*",
+    "!dist/**/*.map",
     "agents",
     "bin",
     "bridge",
@@ -38,6 +41,7 @@
     "scripts/verify-graph-contained-fs.mjs",
     "scripts",
     "skills",
+    "!skills/statechart/scripts/test/**",
     "templates",
     "docs",
     ".claude-plugin",
