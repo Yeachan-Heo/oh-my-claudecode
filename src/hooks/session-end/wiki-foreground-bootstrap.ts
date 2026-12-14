@@ -11,9 +11,9 @@ export interface WikiSessionEndBootstrapResult { continue: true; }
  * calls it before its own bootstrap, which starts the one worker for both.
  *
  * Lives outside `index.ts` for the same reason as `foreground-bootstrap.ts`:
- * the SessionEnd hook runs inside run.cjs's fixed 300ms foreground budget, and
- * importing the full SessionEnd module graph there timed the hook out before
- * the intent was sealed.
+ * the SessionEnd hook runs inside run.cjs's SessionEnd budget (half of the
+ * hook's manifest timeout), and importing the full SessionEnd module graph there
+ * timed the hook out before the intent was sealed.
  */
 export async function publishWikiSessionEndBootstrap(input: WikiSessionEndBootstrapInput): Promise<WikiSessionEndBootstrapResult> {
   const directory = resolveToWorktreeRoot(input.cwd);

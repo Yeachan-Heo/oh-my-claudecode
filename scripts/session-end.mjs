@@ -13,7 +13,7 @@ export async function runSessionEndHook() {
     return;
   }
   // The wiki capture intent is sealed first. The core bootstrap below starts the one worker, after both intents are durable.
-  // A failure in one part does not skip the other.
+  // An exception in one part does not skip the other. The run.cjs budget ending the process does skip the rest.
   try {
     // Use the seal primitives directly: the shipped wiki bootstrap can spawn
     // its own worker on installs that have not rebuilt dist.
