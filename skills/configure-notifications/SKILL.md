@@ -1031,7 +1031,7 @@ Use AskUserQuestion with multiSelect:
 - session-idle
 - ask-user-question
 
-Default for OpenClaw: session-start, session-end, stop
+Default for OpenClaw: session-start, session-end
 Default for n8n: session-end, ask-user-question
 
 **Step 5: Test**
