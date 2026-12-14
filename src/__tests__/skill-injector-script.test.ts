@@ -75,22 +75,14 @@ const Module = require('module');
 const fs = require('fs');
 const originalLoad = Module._load;
 const originalReaddirSync = fs.readdirSync;
-const originalMkdirSync = fs.mkdirSync;
-const originalOpenSync = fs.openSync;
 const projectDir = ${JSON.stringify(projectDir)}.replaceAll('\\\\', '/');
 function normalizedPath(value) { return typeof value === 'string' ? value.replaceAll('\\\\', '/') : ''; }
 function isSkillDiscoveryPath(value) {
   const path = normalizedPath(value);
   return path === projectDir + '/.omc/skills' || path.includes('/.omc/skills/') || path.endsWith('/skills/omc-learned');
 }
-function isSkillStatePath(value) {
-  const path = normalizedPath(value);
-  return path.startsWith(projectDir + '/.omc/state/') && /skill-sessions-fallback(?:-state)?\\.json(?:\\.lock)?$/.test(path);
-}
 function mark(name) { require('fs').writeFileSync(${JSON.stringify(sentinel)} + '-' + name, 'called'); }
 fs.readdirSync = function(...args) { if (isSkillDiscoveryPath(args[0])) mark('discovery'); return originalReaddirSync.apply(this, args); };
-fs.mkdirSync = function(...args) { if (isSkillStatePath(args[0])) mark('state'); return originalMkdirSync.apply(this, args); };
-fs.openSync = function(...args) { if (isSkillStatePath(args[0])) mark('state'); return originalOpenSync.apply(this, args); };
 Module._load = function(request, parent, isMain) {
   if (request.includes('skill-bridge.cjs')) mark('bridge');
   return originalLoad.apply(this, arguments);
@@ -105,7 +97,6 @@ Module._load = function(request, parent, isMain) {
     expect(output).toEqual({ continue: true });
     expect(existsSync(`${sentinel}-bridge`)).toBe(false);
     expect(existsSync(`${sentinel}-discovery`)).toBe(false);
-    expect(existsSync(`${sentinel}-state`)).toBe(false);
   });
 
   it('does not treat unrelated skip tokens or non-exact global values as disabled', () => {

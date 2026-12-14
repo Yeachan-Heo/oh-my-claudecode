@@ -249,7 +249,8 @@ if (isDisabled) {
   try {
     bridge = require('../dist/hooks/skill-bridge.cjs');
   } catch (error) {
-    console.error(`[omc skill-injector] dist/ unavailable: ${error instanceof Error ? error.message : String(error)}`);
+    const code = error && typeof error === 'object' && 'code' in error ? `${error.code}: ` : '';
+    console.error(`[omc skill-injector] dist/ unavailable: ${code}${error instanceof Error ? error.message : String(error)}`);
   }
 
   MAX_SKILLS_PER_SESSION = 5;
