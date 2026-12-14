@@ -460,9 +460,15 @@ const MULTILINGUAL_HELP_REQUEST_PATTERN =
 const ENGLISH_HELP_REQUEST_PATTERN =
   /\b(?:what(?:'s|\s+is)|what\s+are|how\s+(?:to|do\s+i)\s+use|explain|describe|tell\s+me\s+about)\b/iu;
 function hasGoverningEnglishRequest(text) {
-  if (/^\s*(?:(?:can|could|would)\s+you\s+)?(?:please\s+)?(?:translate|summari[sz]e|paraphrase|rewrite|proofread)\b/i.test(text)) return true;
-  const help = text.search(ENGLISH_HELP_REQUEST_PATTERN);
-  return help >= 0 && !/\b(?:no need to|not|don['’]t|never|avoid)\s*$/i.test(text.slice(0, help));
+  // A coordinated command is independent of the preceding request.
+  const clauses = text.split(/\b(?:and(?:\s+then)?|then)\s+(?=[а-яё])/iu);
+  const last = clauses.at(-1);
+  const request = clauses.length > 1 && last.toLowerCase().search(OMC_RU_IMPERATIVE_PATTERN) === 0 ? last : text;
+  if (/^\s*(?:(?:can|could|would)\s+you\s+)?(?:please,?\s+)?(?:translate|summari[sz]e|paraphrase|rewrite|proofread)\b/i.test(request)) return true;
+  for (const help of request.matchAll(new RegExp(ENGLISH_HELP_REQUEST_PATTERN, 'giu'))) {
+    if (!/\b(?:no need to|not|don['’]t|never|avoid)\s*$/i.test(request.slice(0, help.index))) return true;
+  }
+  return false;
 }
 const TASK_ACTION_VERB_PATTERN =
   /\b(?:fix|debug|investigate|resolve|handle|patch|address|implement|build|create|make|run|start|enable|activate|invoke|trigger|launch)\b|(?:ทำ|ทํา|สร้าง|แก้|เปิด|รัน|เรียก|เริ่ม|만들어줘|만들어|생성해|추가해|수정해|편집해|작성해|구현해|고쳐(?:줘)?|실행해|作成して|作って|修正して|直して|追加して|実装して|更新して|実行して|创建|生成|修复|修改|构建|实现|执行)/iu;
