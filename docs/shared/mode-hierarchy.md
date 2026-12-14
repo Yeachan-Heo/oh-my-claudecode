@@ -42,7 +42,7 @@ Have many similar independent tasks (e.g., "fix 47 errors")?
 |------|----------|-------------|-------------|--------------|----------------|
 | autopilot | "Build me X" | Via ralph | Yes | Yes | N/A |
 | team | Multi-component/homogeneous | N workers | Per-task | Per-task | Per-task |
-| ralph | "Don't stop" | Direct agent delegation | Yes | Mandatory | N/A |
+| ralph | "ralph" | Direct agent delegation | Yes | Mandatory | N/A |
 
 ## Quick Reference
 

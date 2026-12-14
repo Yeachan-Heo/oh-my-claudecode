@@ -210,7 +210,7 @@ Some skills activate automatically based on context:
 | Skill | Auto-Trigger Condition |
 |-------|----------------------|
 | autopilot | "autopilot", "build me", "I want a" |
-| ralph | "ralph", "don't stop until" |
+| ralph | "ralph" |
 | deep-interview | "deep interview", "interview me", "ouroboros", "don't assume" |
 | cancel | "stop", "cancel", "abort" |
 

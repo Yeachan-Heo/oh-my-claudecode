@@ -241,7 +241,7 @@ autopilot build me a REST API with authentication
 
 #### ralph
 Repeating loop that does not stop until work is verified complete. The `verifier` agent confirms completion before the loop exits.
-- Trigger: `ralph`, `don't stop`, `must complete`
+- Trigger: `ralph`
 ```bash
 ralph: refactor the authentication module
 ```
