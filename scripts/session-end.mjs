@@ -15,10 +15,19 @@ export async function runSessionEndHook() {
   // The wiki capture intent is sealed first. The core bootstrap below starts the one worker, after both intents are durable.
   // A failure in one part does not skip the other.
   try {
-    const { publishWikiSessionEndBootstrap } = await import('../dist/hooks/session-end/wiki-foreground-bootstrap.js');
-    await publishWikiSessionEndBootstrap(frame.value);
+    // Use the seal primitives directly: the shipped wiki bootstrap can spawn
+    // its own worker on installs that have not rebuilt dist.
+    const [{ sealWikiManifest }, { buildWikiSessionEndCaptureIntent }, { resolveToWorktreeRoot }] = await Promise.all([
+      import('../dist/hooks/session-end/cleanup-manifest.js'),
+      import('../dist/hooks/wiki/session-hooks.js'),
+      import('../dist/lib/worktree-paths.js'),
+    ]);
+    const cwd = resolveToWorktreeRoot(frame.value.cwd);
+    const sessionId = frame.value.session_id;
+    const intent = buildWikiSessionEndCaptureIntent({ cwd, session_id: sessionId });
+    sealWikiManifest(cwd, sessionId, intent ?? undefined);
   } catch (error) {
-    console.error('[session-end] Wiki capture intent not sealed:', error.message);
+    console.error('[session-end] Wiki capture intent not sealed:', error?.message ?? error);
   }
   try {
     const { publishSessionEndBootstrap } = await import('../dist/hooks/session-end/foreground-bootstrap.js');

@@ -484,14 +484,85 @@ describe('SessionEnd run.cjs process exit regressions (#3477)', () => {
     // dist closure (a new dist file would need an owner-signed artifact commit).
     const distImports = [...script.matchAll(/import\('(\.\.\/dist\/[^']+)'\)/g)].map((m) => m[1]).sort();
     expect(distImports).toEqual([
+      '../dist/hooks/session-end/cleanup-manifest.js',
       '../dist/hooks/session-end/foreground-bootstrap.js',
-      '../dist/hooks/session-end/wiki-foreground-bootstrap.js',
+      '../dist/hooks/wiki/session-hooks.js',
+      '../dist/lib/worktree-paths.js',
     ]);
     expect(script).not.toContain('session-end/index.js');
     // The wiki intent is sealed before the core bootstrap, which starts the worker.
-    expect(script.indexOf('publishWikiSessionEndBootstrap(frame')).toBeLessThan(script.indexOf('publishSessionEndBootstrap(frame'));
+    const sealIndex = script.indexOf('sealWikiManifest(cwd, sessionId, intent');
+    expect(sealIndex).toBeGreaterThanOrEqual(0);
+    expect(script.indexOf('publishSessionEndBootstrap(frame')).toBeGreaterThan(sealIndex);
     const bootstrap = readFileSync(join(REPO_ROOT, 'src', 'hooks', 'session-end', 'wiki-foreground-bootstrap.ts'), 'utf-8');
     expect(bootstrap).not.toMatch(/from '\.\/index\.js'|import\('\.\/index\.js'\)/);
+  });
+
+  it.each([
+    ['success', false],
+    ['wiki failure', true],
+  ] as const)('runSessionEndHook prepares core and spawns one worker on %s', async (_name, wikiFails) => {
+    vi.resetModules();
+    const cwd = createProject();
+    const sessionId = wikiFails ? 'wiki-failure' : 'wiki-success';
+    const input = JSON.parse(validSessionEndInput(cwd, sessionId));
+    const readSessionEndFrame = vi.fn().mockResolvedValue({ status: 'ok', value: input });
+    // Keep manifest paths real without invoking git for this temporary workspace.
+    vi.doMock('../lib/worktree-paths.js', async (importOriginal) => ({
+      ...await importOriginal<typeof import('../lib/worktree-paths.js')>(),
+      resolveToWorktreeRoot: () => cwd,
+    }));
+    const buildWikiSessionEndCaptureIntent = vi.fn(() => {
+      if (wikiFails) throw new Error('wiki intent failed');
+      return undefined;
+    });
+    const { readSessionEndJob } = await import('../hooks/session-end/cleanup-manifest.js');
+    const spawnSessionEndWorker = vi.fn(() => {
+      const job = readSessionEndJob(cwd, sessionId);
+      expect(job?.producers.core.state).toBe('prepared');
+      expect(job?.producers.wiki.state).toBe(wikiFails ? 'absent' : 'no-op');
+      return true;
+    });
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.doMock('node:worker_threads', () => ({ isMainThread: true }));
+    vi.doMock('../../scripts/lib/stdin.mjs', () => ({ readSessionEndFrame }));
+    vi.doMock('../../dist/hooks/wiki/session-hooks.js', () => ({ buildWikiSessionEndCaptureIntent }));
+    vi.doMock('../../dist/hooks/session-end/cleanup-manifest.js', () => import('../hooks/session-end/cleanup-manifest.js'));
+    vi.doMock('../../dist/lib/worktree-paths.js', () => import('../lib/worktree-paths.js'));
+    vi.doMock('../../dist/hooks/session-end/foreground-bootstrap.js', () => import('../hooks/session-end/foreground-bootstrap.js'));
+    vi.doMock('../hooks/session-end/worker.js', () => ({ spawnSessionEndWorker }));
+    try {
+      const scriptPath = join(REPO_ROOT, 'scripts', 'session-end.mjs');
+      const { runSessionEndHook } = await import(scriptPath);
+      await runSessionEndHook();
+      expect(readSessionEndFrame).toHaveBeenCalledTimes(1);
+      expect(buildWikiSessionEndCaptureIntent).toHaveBeenCalledExactlyOnceWith({ cwd, session_id: sessionId });
+      expect(spawnSessionEndWorker).toHaveBeenCalledExactlyOnceWith({ directory: cwd, sessionId });
+      const job = readSessionEndJob(cwd, sessionId);
+      expect(job?.producers.core.state).toBe('prepared');
+      expect(job?.producers.wiki.state).toBe(wikiFails ? 'absent' : 'no-op');
+      expect(log).toHaveBeenCalledExactlyOnceWith(JSON.stringify({ continue: true }));
+      if (wikiFails) {
+        expect(error).toHaveBeenCalledExactlyOnceWith('[session-end] Wiki capture intent not sealed:', 'wiki intent failed');
+      } else {
+        expect(error).not.toHaveBeenCalled();
+        expect(job?.producers.wiki.sealedBy).toBe('wiki-producer');
+        expect(job?.actions['wiki-capture'].status).toBe('completed');
+      }
+    } finally {
+      log.mockRestore();
+      error.mockRestore();
+      vi.doUnmock('node:worker_threads');
+      vi.doUnmock('../../scripts/lib/stdin.mjs');
+      vi.doUnmock('../../dist/hooks/wiki/session-hooks.js');
+      vi.doUnmock('../../dist/hooks/session-end/cleanup-manifest.js');
+      vi.doUnmock('../../dist/lib/worktree-paths.js');
+      vi.doUnmock('../../dist/hooks/session-end/foreground-bootstrap.js');
+      vi.doUnmock('../hooks/session-end/worker.js');
+      vi.doUnmock('../lib/worktree-paths.js');
+      vi.resetModules();
+    }
   });
 
   // End-to-end through run.cjs and the shipped dist: the wiki hook seals its
