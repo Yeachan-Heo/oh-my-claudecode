@@ -1722,12 +1722,17 @@ async function main() {
       } catch {}
     }
 
-    // Check HUD installation (one-time setup guidance)
+    // Check HUD installation: the setup reminder is shown once per config directory, then /hud setup is up to the user
     const hudCheck = await checkHudInstallation();
-    if (!hudCheck.installed) {
+    const hudReminderMarker = join(configDir, '.omc', 'hud-setup-reminded');
+    if (!hudCheck.installed && !existsSync(hudReminderMarker)) {
       messages.push(`<system-reminder>
 [OMC] HUD not configured (${hudCheck.reason}). Run /hud setup then restart Claude Code.
 </system-reminder>`);
+      try {
+        mkdirSync(dirname(hudReminderMarker), { recursive: true });
+        writeFileSync(hudReminderMarker, new Date().toISOString());
+      } catch { /* the reminder repeats next session */ }
     }
 
     if (shouldEmitModelRoutingOverride(directory)) {
