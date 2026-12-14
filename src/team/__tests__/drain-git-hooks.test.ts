@@ -18,6 +18,29 @@ describe('Team drain Git hook configuration', () => {
   });
   afterEach(cleanup);
 
+  it.skipIf(process.platform !== 'linux')('releases a ref owned by an upload-pack helper during fetch', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const merger = join(repoRoot, '..', 'transport-merger');
+    git(repoRoot, 'worktree', 'add', '--force', merger, leaderBranch);
+    git(repoRoot, 'remote', 'add', 'origin', repoRoot);
+    git(repoRoot, 'config', 'remote.origin.uploadpack', 'git update-ref refs/heads/bookkeeping HEAD && git upload-pack');
+    const transaction = installGitHook('reference-transaction', [
+      '[ "$1" = prepared ] && grep -q " refs/heads/bookkeeping$" || exit 0',
+      'touch "$0.ready"',
+      'kill -STOP "$PPID"',
+      'sleep 60',
+    ].join('\n'));
+    const runner = createDrainGit(Date.now() + 2500, merger, `refs/heads/${leaderBranch}`);
+    try {
+      await runner.git(merger, 'read-tree', 'HEAD');
+      await expect(runner.git(merger, 'fetch', 'origin', leaderBranch)).rejects.toBeInstanceOf(DrainTimeout);
+    } finally {
+      await runner.dispose();
+    }
+    expect(existsSync(transaction + '.ready')).toBe(true);
+    git(repoRoot, '-c', 'core.hooksPath=/dev/null', 'update-ref', 'refs/heads/bookkeeping', 'HEAD');
+  });
+
   it.each([
     ['diff-index', '--cached', '--quiet', '--ignore-submodules=none', 'HEAD', '--'],
     ['diff-files', '--quiet', '--ignore-submodules=all', '--'],
@@ -186,8 +209,13 @@ describe('Team drain Git hook configuration', () => {
     expect(existsSync(join(repoRoot, '.git/refs/heads/bookkeeping.lock'))).toBe(false);
 
     writeFileSync(transaction, '#!/bin/sh\ncat >/dev/null\necho "$1" >> "$0.retry"\n', { mode: 0o755 });
+    // Newer Git also sends a preparing phase. Require the full native sequence.
+    git(repoRoot, '-c', `core.hooksPath=${hooks}`, 'update-ref', 'refs/heads/control', 'HEAD');
+    const phases = readFileSync(transaction + '.retry', 'utf8').trim().split('\n');
+    expect(phases.slice(-2)).toEqual(['prepared', 'committed']);
+    unlinkSync(transaction + '.retry');
     git(repoRoot, '-c', `core.hooksPath=${hooks}`, 'update-ref', 'refs/heads/bookkeeping', 'HEAD');
-    expect(readFileSync(transaction + '.retry', 'utf8').trim().split('\n')).toEqual(['prepared', 'committed']);
+    expect(readFileSync(transaction + '.retry', 'utf8').trim().split('\n')).toEqual(phases);
     expect(git(repoRoot, 'rev-parse', 'refs/heads/bookkeeping')).toBe(git(repoRoot, 'rev-parse', 'HEAD'));
   }, 10000);
 
@@ -367,6 +395,34 @@ describe('Team drain Git hook configuration', () => {
       git(config.repoRoot, 'branch', '-D', 'remove-packed', 'remove-loose');
     }
   }, 10000);
+
+  it.skipIf(process.platform !== 'linux')('rejects a batch when pinning consumes the remaining budget', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const merger = join(repoRoot, '..', 'budget-merger');
+    git(repoRoot, 'worktree', 'add', '--force', merger, leaderBranch);
+    const dir = git(merger, 'rev-parse', '--absolute-git-dir');
+    const now = Date.now;
+    const deadline = now() + 5000;
+    const runner = createDrainGit(deadline, merger, `refs/heads/${leaderBranch}`);
+    try {
+      await runner.git(merger, 'read-tree', 'HEAD');
+      const scratch = join(dir, JSON.parse(readFileSync(join(dir, 'index.lock'), 'utf8')).name);
+      const pins = join(scratch, 'refs/heads/budget');
+      const hook = installGitHook('post-index-change', 'git update-ref --stdin < "$0.batch"');
+      writeFileSync(hook + '.batch', Array.from({ length: 50 }, (_, i) => `create refs/heads/budget/${i} HEAD\n`).join(''));
+      const clock = vi.spyOn(Date, 'now').mockImplementation(() => existsSync(pins) ? deadline - 10 : now());
+      try {
+        await expect(runner.git(merger, 'read-tree', 'HEAD')).rejects.toBeInstanceOf(DrainTimeout);
+        expect(readdirSync(pins)).toHaveLength(1);
+      } finally {
+        clock.mockRestore();
+      }
+    } finally {
+      await runner.dispose();
+    }
+    expect(git(repoRoot, 'for-each-ref', 'refs/heads/budget')).toBe('');
+    git(repoRoot, 'update-ref', 'refs/heads/budget/49', 'HEAD');
+  });
 
   it.skipIf(process.platform !== 'linux')('defers a 5000-ref prepared create batch until manual reservation recovery', async () => {
     const { repoRoot, leaderBranch } = config;

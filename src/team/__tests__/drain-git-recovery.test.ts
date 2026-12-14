@@ -8,7 +8,7 @@ import { dirname, join } from 'node:path';
 import type { GitFixture } from './helpers/git-fixture.js';
 import { createMergeFixture, hasExited } from './helpers/merge-fixture.js';
 import type { OrchestratorConfig } from '../merge-orchestrator.js';
-import { createDrainGit, recoverDrainReservation } from '../drain-git.js';
+import { createDrainGit, DrainTimeout, recoverDrainReservation } from '../drain-git.js';
 import { currentStrictProcessStartIdentity } from '../team-owner-epoch.js';
 import { releaseNestedIndex } from '../drain-nested-index.js';
 
@@ -21,6 +21,59 @@ describe('Team drain Git POSIX crash recovery', () => {
     ({ fixture, config } = await setup());
   });
   afterEach(cleanup);
+
+  it.skipIf(process.platform === 'win32').each([
+    '-Xsubtree=subdir',
+    '-X subtree=subdir',
+    '--strategy-option=subtree=subdir',
+    '--strategy-option subtree=subdir',
+    '-Xsubtree',
+    '--strategy-option=subtree',
+  ])('recovers shifted checkout paths for %s and permits retry', async option => {
+    const { repoRoot, leaderBranch } = config;
+    const worker = fixture.workers[0];
+    mkdirSync(join(repoRoot, 'subdir'));
+    git(repoRoot, 'mv', 'README.md', 'subdir/README.md');
+    git(repoRoot, 'commit', '-qm', 'Move tree under subdir');
+    git(repoRoot, 'config', 'merge.directoryRenames', 'false');
+    git(repoRoot, 'config', `branch.${leaderBranch}.mergeOptions`, option);
+    await fixture.commitFile(worker.name, 'a-first.txt', 'first\n');
+    const sha = await fixture.commitFile(worker.name, 'z-last.bin', 'last\n');
+    const merger = join(repoRoot, '..', 'subtree-merger');
+    git(repoRoot, 'worktree', 'add', '--force', merger, leaderBranch);
+    const base = git(merger, 'rev-parse', 'HEAD');
+    writeFileSync(join(merger, '.gitattributes'), 'z-last.bin filter=slow\n');
+    writeFileSync(join(merger, 'subdir/unrelated.txt'), 'keep before\n');
+    git(merger, 'config', 'filter.slow.smudge',
+      'cat; cp subdir/a-first.txt observed && echo keep-during > unrelated-during.txt && sleep 5');
+    const runner = createDrainGit(Date.now() + 1500, merger, `refs/heads/${leaderBranch}`);
+    try {
+      await runner.git(merger, 'read-tree', 'HEAD');
+      // Directory renames are disabled, so the preview retains incoming names.
+      await runner.prepareCheckout(base, sha, sha);
+      await expect(runner.git(merger, 'merge', '--no-ff', '--no-edit', sha)).rejects.toBeInstanceOf(DrainTimeout);
+    } finally {
+      await runner.dispose();
+    }
+    expect(readFileSync(join(merger, 'observed'), 'utf8')).toBe('first\n');
+    expect(existsSync(join(merger, 'subdir/a-first.txt'))).toBe(false);
+    expect(readFileSync(join(merger, 'subdir/unrelated.txt'), 'utf8')).toBe('keep before\n');
+    expect(readFileSync(join(merger, 'unrelated-during.txt'), 'utf8')).toBe('keep-during\n');
+    expect(git(merger, 'rev-parse', 'HEAD')).toBe(base);
+
+    git(merger, 'config', 'filter.slow.smudge', 'cat');
+    const retry = createDrainGit(Date.now() + 5000, merger, `refs/heads/${leaderBranch}`);
+    try {
+      await retry.git(merger, 'read-tree', 'HEAD');
+      await retry.prepareCheckout(base, sha, sha);
+      await retry.git(merger, 'merge', '--no-ff', '--no-edit', sha);
+    } finally {
+      await retry.dispose();
+    }
+    expect(readFileSync(join(merger, 'subdir/a-first.txt'), 'utf8')).toBe('first\n');
+    expect(readFileSync(join(merger, 'subdir/z-last.bin'), 'utf8')).toBe('last\n');
+    expect(ancestryStatus(sha)).toBe(0);
+  }, 15000);
 
   it.runIf(process.platform === 'linux').each(['--only', '--all', '-a'])('recovers main checkout commit %s indexes after nested cancellation', async (mode) => {
     config.drainTimeoutMs = 2000;

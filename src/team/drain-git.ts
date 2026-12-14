@@ -40,7 +40,7 @@ const operationRefs = ['HEAD', 'ORIG_HEAD', 'AUTO_MERGE', 'CHERRY_PICK_HEAD', 'R
 
 // During 'prepared' Git holds the listed refs and also locks HEAD when
 // updating its checked-out branch. Pin those files before the hook can block.
-function installDrainHooks(hooks: string, scratch: string, ref: string, lock: string): string {
+function installDrainHooks(hooks: string, scratch: string, ref: string, lock: string) {
   const proxy = mkdtempSync(join(scratch, 'hooks-'));
   const pathArg = (path: string) => shellQuote(path.split(sep).join('/'));
   // A shell alias can redirect its Git child to another repository. Let
@@ -338,7 +338,7 @@ export PATH="$(cd ${pathArg(bin)} && pwd):$PATH"
 exec "$original" "$@"
 `, { mode: 0o700 });
   }
-  return scope;
+  return { scope: scope.split(sep).join('/'), bin };
 }
 
 function sameFile(a: string, b: string): boolean {
@@ -347,9 +347,15 @@ function sameFile(a: string, b: string): boolean {
   return !!left?.isFile() && !!right?.isFile() && left.ino !== 0n && left.ino === right.ino && left.dev === right.dev;
 }
 
-// Run capture on the timer's own event loop: cancellation cannot interrupt
-// a partially pinned batch. Also drain pending requests before signalling Git.
-function captureBatches(scratch: string, leader: string, deadline: number, budget: { pins: number }): void {
+// Reject unacknowledged transactions early enough for Git to roll back.
+// A partial capture must never acknowledge the batch or be replayed at timeout.
+function captureBatches(scratch: string, leader: string, deadline: number, budget: { pins: number; exhausted: boolean }): void {
+  const checkBudget = () => {
+    if (Date.now() >= deadline - 100) {
+      budget.exhausted = true;
+      throw new DrainTimeout();
+    }
+  };
   const dir = dirname(scratch);
   let files: string[];
   try {
@@ -361,6 +367,7 @@ function captureBatches(scratch: string, leader: string, deadline: number, budge
     if (!/^transaction-\d+\.pending$/.test(file)) continue;
     const pending = join(scratch, file);
     try {
+      checkBudget();
       const common = commonDir(dir);
       const pin = (source: string, target: string) => {
         if (sameFile(source, target)) return;
@@ -371,6 +378,7 @@ function captureBatches(scratch: string, leader: string, deadline: number, budge
       };
       const deletions = new Set<string>();
       for (const line of readFileSync(pending, 'utf8').trimEnd().split('\n')) {
+        checkBudget();
         const [, next, name] = line.split(' ');
         if (operationRefs.includes(name)) {
           // Git may report HEAD alongside the leader without a separate lock.
@@ -391,7 +399,10 @@ function captureBatches(scratch: string, leader: string, deadline: number, budge
       const packed = join(common, 'packed-refs');
       if (deletions.size && existsSync(packed + '.lock') && existsSync(packed)) {
         if (existsSync(packed + '.new')) {
-          const records = (path: string) => readFileSync(path, 'utf8').split('\n').map(line => line.split(' ')[1]);
+          const records = (path: string) => readFileSync(path, 'utf8').split('\n').map(line => {
+            checkBudget();
+            return line.split(' ')[1];
+          });
           const remaining = new Set(records(packed + '.new'));
           if (records(packed).some(name => deletions.has(name) && !remaining.has(name))) {
             pin(packed + '.lock', join(scratch, 'packed-refs.lock'));
@@ -399,7 +410,8 @@ function captureBatches(scratch: string, leader: string, deadline: number, budge
           }
         }
       }
-      if (Date.now() < deadline) renameSync(pending, pending.replace(/pending$/, 'pinned'));
+      checkBudget();
+      renameSync(pending, pending.replace(/pending$/, 'pinned'));
     } catch {
       // Reject the transaction so Git rolls back rather than running an
       // unprotected hook. Never remove a lock by name alone.
@@ -595,12 +607,11 @@ export function createDrainGit(deadline: number, mergerPath: string, leaderRef: 
   let windows: ReturnType<typeof startWindowsDrainGit> | undefined;
   let expired = false;
   let terminationDeadline = Infinity;
-  const cleanup = { pins: 0 };
+  const cleanup = { pins: 0, exhausted: false };
   let timer: ReturnType<typeof setTimeout>;
   const timeout = new Promise<'drain-timeout'>(resolve => {
     timer = setTimeout(() => {
       expired = true;
-      if (scratch) captureBatches(scratch, leaderRef, 0, cleanup);
       if (windows) {
         void windows.stop().then(() => resolve('drain-timeout'));
         return;
@@ -637,7 +648,7 @@ export function createDrainGit(deadline: number, mergerPath: string, leaderRef: 
     timer.unref();
   });
 
-  async function run(cwd: string, args: string[], input?: string, hookScope?: string): Promise<string> {
+  async function run(cwd: string, args: string[], input?: string, proxy?: ReturnType<typeof installDrainHooks>): Promise<string> {
     if (expired || Date.now() >= deadline) throw new DrainTimeout();
     const indexDir = cwd === mergerPath ? scratch : undefined;
     // Keep the real Git directory for conditional settings. Only the index is private.
@@ -648,7 +659,7 @@ export function createDrainGit(deadline: number, mergerPath: string, leaderRef: 
     // rollback should call it while handling the original failure.
     if (['diff', 'diff-index', 'diff-files', 'status'].includes(args[0]) ||
         (args[0] === 'merge' && args[1] === '--abort')) argv.push('-c', 'core.fsmonitor=false');
-    if (hookScope) argv.push('-c', 'include.path=' + hookScope);
+    if (proxy) argv.push('-c', 'include.path=' + proxy.scope);
     // Both the legacy conflict preview and checkout recovery can list more
     // paths than the runners' bounded stdout. Git commands run serially.
     const paths = indexDir && args[0] === 'diff' && args[1] === '--name-only'
@@ -658,8 +669,8 @@ export function createDrainGit(deadline: number, mergerPath: string, leaderRef: 
     try {
       const { status, stdout } = process.platform === 'win32'
         ? await (windows ??= startWindowsDrainGit(env)).run(cwd, argv, input, indexDir)
-        : await runPosix(cwd, argv, input, indexDir);
-      if (Date.now() >= deadline) throw new DrainTimeout();
+        : await runPosix(cwd, argv, input, indexDir, args[0] === 'fetch' ? proxy?.bin : undefined);
+      if (cleanup.exhausted || Date.now() >= deadline) throw new DrainTimeout();
       if (status !== 0) {
         throw Object.assign(new Error(`git ${args[0]} exited ${status}`), { status, stdout });
       }
@@ -670,12 +681,19 @@ export function createDrainGit(deadline: number, mergerPath: string, leaderRef: 
     }
   }
 
-  function runPosix(cwd: string, args: string[], input?: string, indexDir?: string) {
+  function runPosix(cwd: string, args: string[], input?: string, indexDir?: string, transportBin?: string) {
     return new Promise<{ status: number | null; stdout: string }>((resolve, reject) => {
       // Register the detached group before Git can write. If the runtime
       // died before registration, do not start work after a restart took over.
       // The shell execs Git in place and passes every Git argument verbatim.
-      const launch = 'read -r ready && [ "$ready" = registered ] && exec git "$@"';
+      // Local fetch strips Git config overrides before launching upload-pack.
+      // Put the scoped writer shim ahead of Git's own PATH prefix, keeping
+      // the real exec directory available for installed transport helpers.
+      const launch = `read -r ready && [ "$ready" = registered ] || exit 1
+${transportBin ? `export OMC_DRAIN_EXEC_PATH="$(git --exec-path)"
+export PATH="$OMC_DRAIN_EXEC_PATH:$PATH"
+export GIT_EXEC_PATH=${shellQuote(transportBin)}` : ''}
+exec git "$@"`;
       const child = spawn(indexDir ? '/bin/sh' : 'git', indexDir
         ? ['-c', launch, 'omc-drain', ...args]
         : args, {
@@ -770,14 +788,14 @@ export function createDrainGit(deadline: number, mergerPath: string, leaderRef: 
         throw err;
       }
     }
-    if (!scratch || !leaderLock || cwd !== mergerPath || !['reset', 'read-tree', 'checkout', 'merge', 'merge-tree'].includes(args[0])) {
+    if (!scratch || !leaderLock || cwd !== mergerPath || !['reset', 'read-tree', 'checkout', 'merge', 'merge-tree', 'fetch'].includes(args[0])) {
       return run(cwd, args);
     }
 
     // Index hooks and preview drivers can launch ref writers. A prior command can change the hook directory
     // or install new hooks in place, so the proxy belongs to one Git invocation.
     const hooks = resolve(cwd, await run(cwd, ['rev-parse', '--git-path', 'hooks/']));
-    const proxy = installDrainHooks(hooks, scratch, leaderRef, leaderLock).split(sep).join('/');
+    const proxy = installDrainHooks(hooks, scratch, leaderRef, leaderLock);
     const indexDir = scratch;
     const invoke = async () => {
       const batches = setInterval(() => {
@@ -822,7 +840,7 @@ export function createDrainGit(deadline: number, mergerPath: string, leaderRef: 
       // Large batches can take longer to unlink than the entire reap window.
       // Leave ownership intact for restart rather than walking the pin tree
       // after the shutdown deadline. Small batches still release immediately.
-      if (cleanup.pins > 4096 && Date.now() >= deadline) {
+      if (cleanup.pins > 4096 && (cleanup.exhausted || Date.now() >= deadline)) {
         linkSync(join(scratch, 'owner'), join(scratch, 'deferred'));
         return;
       }

@@ -1,6 +1,6 @@
 import { DrainTimeout } from './drain-git.js';
 
-/** Include checkout destinations that merge-tree cannot predict for -s subtree. */
+/** Include checkout destinations that merge-tree cannot predict for subtree merges. */
 export async function addSubtreeCandidates(
   run: (cwd: string, args: string[]) => Promise<string>,
   cwd: string,
@@ -17,8 +17,9 @@ export async function addSubtreeCandidates(
   const branch = leaderRef.replace(/^refs\/heads\//, '');
   const options = await run(cwd, ['config', '--default', '', '--get', `branch.${branch}.mergeOptions`]);
   checkDeadline();
-  // Git accepts quoted strategy names as well as -ssubtree and --strategy=subtree.
-  if (!/(?:^|\s)(?:-s\s*|--strategy(?:=|\s+))subtree(?:\s|$)/.test(options.replace(/['"]/g, ''))) return;
+  // Git accepts subtree as either a strategy or a strategy option, with an
+  // optional explicit prefix for the latter, including quoted arguments.
+  if (!/(?:^|\s)(?:(?:-s\s*|--strategy(?:=|\s+))subtree|(?:-X\s*|--strategy-option(?:=|\s+))subtree(?:=\S+)?)(?:\s|$)/.test(options.replace(/['"]/g, ''))) return;
 
   // Subtree's alignment heuristic can push the incoming tree under a leader
   // directory, or strip an incoming directory. Enumerate committed prefixes,
