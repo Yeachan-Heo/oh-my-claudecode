@@ -13,6 +13,7 @@ import {
 import { normalizeTaskFileStem, teamStateRoot } from './state-paths.js';
 import { isValidTeamInstanceId, isValidTmuxServerIdentity, type TeamInstanceId, type TmuxServerIdentity } from './types.js';
 
+/** @deprecated runtime v1 type; removal in the next major */
 export interface TeamConfig {
   teamName: string;
   instance_id?: TeamInstanceId;
@@ -30,12 +31,14 @@ export interface TeamConfig {
   workerPaneByName?: Record<string, string>;
 }
 
+/** @deprecated runtime v1 type; removal in the next major */
 export interface ActiveWorkerState {
   paneId: string;
   taskId: string;
   spawnedAt: number;
 }
 
+/** @deprecated runtime v1 type; removal in the next major */
 export interface TeamRuntime {
   teamName: string;
   sessionName: string;
@@ -52,6 +55,7 @@ export interface TeamRuntime {
   workerPaneByName?: Map<string, string>;
 }
 
+/** @deprecated runtime v1 type; removal in the next major */
 export interface WorkerStatus {
   workerName: string;
   alive: boolean;
@@ -61,6 +65,7 @@ export interface WorkerStatus {
   stalled: boolean;
 }
 
+/** @deprecated runtime v1 type; removal in the next major */
 export interface TeamSnapshot {
   teamName: string;
   phase: string;
@@ -112,6 +117,7 @@ async function readTask(root: string, taskId: string): Promise<TeamTaskRecord | 
 
 /**
  * Reject unsupported legacy startup before any effects.
+ * @deprecated use startTeamV2 from runtime-v2; removal in the next major
  */
 export async function startTeam(_config: TeamConfig): Promise<TeamRuntime> {
   // The legacy runtime cannot publish the immutable instance/launch receipts
@@ -125,6 +131,7 @@ export async function startTeam(_config: TeamConfig): Promise<TeamRuntime> {
 
 /**
  * Monitor team: poll worker health, detect stalls, return snapshot.
+ * @deprecated use monitorTeamV2 from runtime-v2; removal in the next major
  */
 export async function monitorTeam(teamName: string, cwd: string, workerPaneIds: string[]): Promise<TeamSnapshot> {
   validateTeamName(teamName);
@@ -214,6 +221,7 @@ export async function monitorTeam(teamName: string, cwd: string, workerPaneIds: 
  * supplies an instance identity backed by the durable reservation protocol.
  * Omitting the identity preserves state rather than falling back to names or
  * pane IDs.
+ * @deprecated use shutdownTeamV2 from runtime-v2; removal in the next major
  */
 export async function shutdownTeam(
   teamName: string,
@@ -247,6 +255,7 @@ export async function shutdownTeam(
  * Resume an existing team from persisted state.
  * Reconstructs activeWorkers by scanning task files for in_progress tasks
  * for read-only status consumers. No legacy mutation loop is resumed.
+ * @deprecated use resumeTeamV2 from runtime-v2; removal in the next major
  */
 export async function resumeTeam(teamName: string, cwd: string): Promise<TeamRuntime | null> {
   const root = stateRoot(cwd, teamName);
