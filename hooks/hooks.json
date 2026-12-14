@@ -165,7 +165,12 @@
               "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
               "${CLAUDE_PLUGIN_ROOT}/scripts/post-tool-verifier.mjs"
             ]
-          },
+          }
+        ]
+      },
+      {
+        "matcher": "Read|Write|Edit|Glob|Grep|Bash",
+        "hooks": [
           {
             "type": "command",
             "command": "node",
