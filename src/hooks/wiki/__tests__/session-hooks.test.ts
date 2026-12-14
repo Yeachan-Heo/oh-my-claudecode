@@ -2,14 +2,19 @@
  * Tests for Wiki Session Hooks
  */
 
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import fs from 'fs';
+import * as fsSync from 'fs';
 import fsp from 'fs/promises';
 import path from 'path';
 import os from 'os';
-import { ensureWikiDir } from '../storage.js';
+import { ensureWikiDir, updateIndexUnsafe, withWikiLock } from '../storage.js';
 import { onSessionEnd, onSessionStart } from '../session-hooks.js';
 import { getWikiDir, readPage } from '../storage.js';
+
+vi.mock('fs', async (importOriginal) => ({
+  ...await importOriginal<typeof import('fs')>(),
+}));
 
 describe('Wiki Session Hooks', () => {
   let tempDir: string;
@@ -79,6 +84,7 @@ describe('feedProjectMemory (environment.md)', () => {
   });
 
   afterEach(async () => {
+    vi.restoreAllMocks();
     if (originalClaudeConfigDir === undefined) {
       delete process.env.CLAUDE_CONFIG_DIR;
     } else {
@@ -111,6 +117,58 @@ describe('feedProjectMemory (environment.md)', () => {
     expect(Date.now() - start).toBeLessThan(1500);
     expect(fs.existsSync(lock)).toBe(true);
     expect(fs.existsSync(path.join(wiki, `${target}.md`))).toBe(false);
+  });
+
+  it.each(['first', 'last'])('abandons index rebuild when the deadline expires reading the %s page under lock', (position) => {
+    const wiki = ensureWikiDir(tempDir);
+    for (const filename of ['a.md', 'b.md']) {
+      fs.writeFileSync(path.join(wiki, filename), `---\ntitle: ${filename}\ncategory: reference\n---\nPage content\n`);
+    }
+    writeProjectMemory({ lastScanned: '2030-01-01T00:00:00.000Z', techStack: { languages: ['Go'] } });
+    const deadline = Date.now() + 1000;
+    let now = deadline - 1;
+    const reads: string[] = [];
+    const originalRead = fs.readFileSync;
+    vi.spyOn(Date, 'now').mockImplementation(() => now);
+    vi.spyOn(fsSync, 'readFileSync').mockImplementation((...args) => {
+      const result = originalRead(...args);
+      const filename = String(args[0]);
+      if ([path.join(wiki, 'a.md'), path.join(wiki, 'b.md')].includes(filename)) {
+        expect(fs.existsSync(path.join(wiki, '.wiki-lock.lock'))).toBe(true);
+        reads.push(path.basename(filename));
+        if (filename === path.join(wiki, position === 'first' ? 'a.md' : 'b.md')) now = deadline + 1;
+      }
+      return result;
+    });
+
+    expect(onSessionStart({ cwd: tempDir }, deadline)).toEqual({});
+    expect(reads).toEqual(position === 'first' ? ['a.md'] : ['a.md', 'b.md']);
+    expect(fs.existsSync(path.join(wiki, 'index.md'))).toBe(false);
+    expect(fs.existsSync(path.join(wiki, 'environment.md'))).toBe(false);
+    expect(fs.existsSync(path.join(wiki, '.wiki-lock.lock'))).toBe(false);
+  });
+
+  it('preserves an existing index when the deadline expires before publication', () => {
+    const wiki = ensureWikiDir(tempDir);
+    const indexPath = path.join(wiki, 'index.md');
+    fs.writeFileSync(indexPath, 'Existing complete index');
+    const deadline = Date.now() + 1000;
+    let now = deadline;
+    const originalRead = fs.readFileSync;
+    vi.spyOn(Date, 'now').mockImplementation(() => now);
+    withWikiLock(tempDir, () => {
+      // ensureWikiDir reads .gitignore immediately before index publication.
+      vi.spyOn(fsSync, 'readFileSync').mockImplementation((...args) => {
+        const result = originalRead(...args);
+        if (String(args[0]) === path.join(path.dirname(wiki), '.gitignore')) now = deadline + 1;
+        return result;
+      });
+      updateIndexUnsafe(tempDir, deadline);
+    }, { deadlineAt: deadline });
+
+    expect(now).toBeGreaterThan(deadline);
+    expect(fs.readFileSync(indexPath, 'utf-8')).toBe('Existing complete index');
+    expect(fs.existsSync(path.join(wiki, '.wiki-lock.lock'))).toBe(false);
   });
 
   it('creates environment.md from project-memory.json on session start', () => {

@@ -139,6 +139,9 @@ const POST_TOOL_FAILURE_PROCESS_PROBE_MAX_MS = 2000;
 const SESSION_START_HOOK_TIMEOUT_MS = 5000;
 const SESSION_START_OCCUPANCY_PROBE_MAX_MS = 2000;
 const SESSION_START_OUTPUT_RESERVE_MS = 750;
+// A compact restore still has three synchronous Node publisher launches
+// (root, session, marker) after context assembly, before stdout can flush.
+const CHECKPOINT_PUBLICATION_RESERVE_MS = 3 * 500;
 const ABSORBED_STEP_BUDGET_MS = 1000;
 const POST_TOOL_FAILURE_DEFERRED_WAIT_MS = 30_000;
 const POST_TOOL_FAILURE_LOCK_RETRY_MS = 50;
@@ -2021,7 +2024,8 @@ ${contextText ? cleanBlock(cleanContent.replace(/\r\n/g, '\n')) : cleanContent}
     // failing step drops only its own text and never <session-restore>. The project memory rescan saves what the wiki index
     // and the memory summary read, so it runs first. The memory summary stays unbudgeted in the main pass, as before the
     // fold, so a short deadline never drops it.
-    const rescan = await runAbsorbedStep(sessionStartDeadline, () => rescanProjectMemory(sessionId, directory));
+    const advisoryDeadline = sessionStartDeadline - (pendingRestore ? CHECKPOINT_PUBLICATION_RESERVE_MS : 0);
+    const rescan = await runAbsorbedStep(advisoryDeadline, () => rescanProjectMemory(sessionId, directory));
     let memorySummary = null;
     if (projectMemoryModules) {
       try {
@@ -2030,7 +2034,7 @@ ${contextText ? cleanBlock(cleanContent.replace(/\r\n/g, '\n')) : cleanContent}
         // Non-fatal: the summary is advisory.
       }
     }
-    const advisories = await collectAdvisories(sessionStartDeadline, omcRoot, sessionId, [
+    const advisories = await collectAdvisories(advisoryDeadline, omcRoot, sessionId, [
       deadlineAt => wikiIndexContext(data, deadlineAt),
     ]);
     const absorbedStepTimedOut = rescan.timedOut || advisories.timedOut;

@@ -188,6 +188,29 @@ describe('session-start.mjs PreCompact checkpoint restore (issue #3730)', () => 
     }
   });
 
+  it('reserves publisher time instead of admitting advisories late on compact starts', () => {
+    writeCheckpoint(project, new Date().toISOString());
+    const state = join(project, '.omc', 'state', 'ralph-state.json');
+    writeFileSync(state, JSON.stringify({ active: true, iteration: 3 }));
+    const past = new Date(Date.now() - 9 * 3600_000);
+    utimesSync(state, past, past);
+
+    // Model 1.9s already spent in the 4.5s runner. A one-second rescan
+    // would fit with just the output reserve, but not three slow publishers.
+    const { stdout } = runHook(
+      { hook_event_name: 'SessionStart', source: 'compact', session_id: 'session-3730', cwd: project },
+      project, home, {
+        OMC_SESSION_START_DEADLINE_MS: String(Date.now() + 2600),
+        OMC_HOOK_BACKGROUND_CHILD: '1',
+        OMC_NOTIFY: '0',
+      },
+    );
+    const context = parseContext(stdout);
+    expect(context).toContain('<session-restore>');
+    expect(context).not.toContain('[STALE RUN]');
+    expect(existsSync(join(project, '.omc', 'project-memory.json'))).toBe(false);
+  });
+
   it('restores the newest checkpoint when source=compact', () => {
     writeCheckpoint(project, new Date(Date.now() - 60_000).toISOString());
     writeCheckpoint(

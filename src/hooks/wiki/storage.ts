@@ -302,16 +302,25 @@ export function deletePageUnsafe(root: string, filename: string): boolean {
  * ## Category
  * - [Title](filename) — first line of content
  */
-export function updateIndexUnsafe(root: string): void {
-  const pages = readAllPages(root);
+export function updateIndexUnsafe(root: string, deadlineAt?: number): void {
+  const isBeforeDeadline = () => deadlineAt === undefined || Date.now() <= deadlineAt;
+  if (!isBeforeDeadline()) return;
+  const filenames = listPages(root);
+  const pages: WikiPage[] = [];
   const byCategory = new Map<string, WikiPage[]>();
 
-  for (const page of pages) {
+  for (const filename of filenames) {
+    if (!isBeforeDeadline()) return;
+    const page = readPage(root, filename);
+    if (!isBeforeDeadline()) return;
+    if (!page) continue;
+    pages.push(page);
     const cat = page.frontmatter.category;
     if (!byCategory.has(cat)) byCategory.set(cat, []);
     byCategory.get(cat)!.push(page);
   }
 
+  if (!isBeforeDeadline()) return;
   const lines: string[] = [
     '# Wiki Index',
     '',
@@ -321,9 +330,11 @@ export function updateIndexUnsafe(root: string): void {
 
   const sortedCategories = [...byCategory.keys()].sort();
   for (const cat of sortedCategories) {
+    if (!isBeforeDeadline()) return;
     lines.push(`## ${cat}`);
     lines.push('');
     for (const page of byCategory.get(cat)!) {
+      if (!isBeforeDeadline()) return;
       const summary = page.content.split('\n').find(l => l.trim().length > 0)?.trim() || '';
       const truncated = summary.length > 80 ? summary.slice(0, 77) + '...' : summary;
       lines.push(`- [${page.frontmatter.title}](${page.filename}) — ${truncated}`);
@@ -331,8 +342,12 @@ export function updateIndexUnsafe(root: string): void {
     lines.push('');
   }
 
+  if (!isBeforeDeadline()) return;
   const wikiDir = ensureWikiDir(root);
-  atomicWriteFileSync(join(wikiDir, INDEX_FILE), lines.join('\n'));
+  const content = lines.join('\n');
+  // Publish only a complete index while the caller still has time remaining.
+  if (!isBeforeDeadline()) return;
+  atomicWriteFileSync(join(wikiDir, INDEX_FILE), content);
 }
 
 /** Append a log entry to log.md. MUST be called inside withWikiLock. */

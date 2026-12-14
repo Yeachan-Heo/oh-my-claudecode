@@ -199,6 +199,7 @@ export function commitWikiSessionEndCaptureIntent(
  */
 export function onSessionStart(data: { cwd?: string }, deadlineAt?: number): { additionalContext?: string } {
   try {
+    if (!isBeforeDeadline(deadlineAt)) return {};
     const root = data.cwd || process.cwd();
     const wikiDir = getWikiDir(root);
 
@@ -207,21 +208,26 @@ export function onSessionStart(data: { cwd?: string }, deadlineAt?: number): { a
     }
 
     // Lazy index rebuild
+    if (!isBeforeDeadline(deadlineAt)) return {};
     const pages = listPages(root);
+    if (!isBeforeDeadline(deadlineAt)) return {};
     if (pages.length > 0) {
       const indexContent = readIndex(root);
       if (!indexContent) {
         // Index missing — rebuild
-        withWikiLock(root, () => { updateIndexUnsafe(root); }, { deadlineAt });
+        if (!isBeforeDeadline(deadlineAt)) return {};
+        withWikiLock(root, () => { updateIndexUnsafe(root, deadlineAt); }, { deadlineAt });
       }
     }
 
     // Feed project-memory into wiki
+    if (!isBeforeDeadline(deadlineAt)) return {};
     feedProjectMemory(root, deadlineAt);
 
     // Build context summary
+    if (!isBeforeDeadline(deadlineAt)) return {};
     const index = readIndex(root);
-    if (!index || pages.length === 0) return {};
+    if (!isBeforeDeadline(deadlineAt) || !index || pages.length === 0) return {};
 
     const summary = [
       `[LLM Wiki: ${pages.length} pages at .omc/wiki/]`,
@@ -231,6 +237,7 @@ export function onSessionStart(data: { cwd?: string }, deadlineAt?: number): { a
       index.split('\n').slice(0, 30).join('\n'), // First 30 lines of index
     ].join('\n');
 
+    if (!isBeforeDeadline(deadlineAt)) return {};
     return { additionalContext: summary };
   } catch {
     return {};
@@ -277,14 +284,17 @@ export function onPreCompact(data: { cwd?: string }): { additionalContext?: stri
  */
 function feedProjectMemory(root: string, deadlineAt?: number): void {
   try {
+    if (!isBeforeDeadline(deadlineAt)) return;
     const pmPath = join(getOmcRoot(root), 'project-memory.json');
     if (!existsSync(pmPath)) return;
 
+    if (!isBeforeDeadline(deadlineAt)) return;
     const pm = JSON.parse(readFileSync(pmPath, 'utf-8'));
-    if (!pm.lastScanned) return;
+    if (!isBeforeDeadline(deadlineAt) || !pm.lastScanned) return;
 
     const envSlug = 'environment.md';
     const existing = readPage(root, envSlug);
+    if (!isBeforeDeadline(deadlineAt)) return;
 
     // Skip if environment.md exists and is newer than project-memory
     if (existing) {
@@ -320,6 +330,7 @@ function feedProjectMemory(root: string, deadlineAt?: number): void {
     if (pm.build) {
       lines.push('## Build Commands');
       for (const [key, val] of Object.entries(pm.build)) {
+        if (!isBeforeDeadline(deadlineAt)) return;
         if (val) lines.push(`- **${key}:** \`${val}\``);
       }
       lines.push('');
@@ -327,7 +338,9 @@ function feedProjectMemory(root: string, deadlineAt?: number): void {
 
     const now = new Date().toISOString();
 
+    if (!isBeforeDeadline(deadlineAt)) return;
     withWikiLock(root, () => {
+      if (!isBeforeDeadline(deadlineAt)) return;
       writeEnvironmentUnsafe(root, {
         filename: envSlug,
         frontmatter: {
@@ -343,7 +356,7 @@ function feedProjectMemory(root: string, deadlineAt?: number): void {
         },
         content: lines.join('\n'),
       });
-      updateIndexUnsafe(root);
+      updateIndexUnsafe(root, deadlineAt);
     }, { deadlineAt });
   } catch {
     // Silently fail — project-memory feeding is best-effort
