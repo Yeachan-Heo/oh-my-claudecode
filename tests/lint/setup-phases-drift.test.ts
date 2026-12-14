@@ -167,6 +167,62 @@ describe("setup phases drift enforcement (issue #3871)", () => {
     }
   });
 
+  it("checks setup completion without modifying existing configs", () => {
+    const skill = readFileSync(join(PHASES_DIR, "..", "SKILL.md"), "utf8");
+    const check = skill.match(/## Pre-Setup Check:[\s\S]*?```bash\n([\s\S]*?)\n```/)![1];
+    const root = mkdtempSync(join(tmpdir(), "setup-check-"));
+    const config = join(root, ".omc-config.json");
+    const run = (input: string, missingNode = false) => {
+      writeFileSync(config, input);
+      const result = spawnSync("bash", ["-c", [
+        "unset ALREADY_CONFIGURED SETUP_COMPLETED SETUP_VERSION",
+        missingNode ? "PATH=/nonexistent" : "",
+        check,
+        'echo "configured=${ALREADY_CONFIGURED:-false}"',
+      ].join("\n")], { env: { ...process.env, CLAUDE_CONFIG_DIR: root }, encoding: "utf8" });
+      expect(readFileSync(config, "utf8")).toBe(input);
+      return result;
+    };
+    try {
+      const completed = '\uFEFF{"setupCompleted":"2026-10-01","setupVersion":"4.1.0"}';
+      expect(run(completed)).toMatchObject({
+        status: 0,
+        stdout: "OMC setup was already completed on: 2026-10-01\nSetup version: 4.1.0\nconfigured=true\n",
+      });
+      for (const value of ["{}", '{"setupCompleted":false}', '{"setupCompleted":null}']) {
+        expect(run(value)).toMatchObject({ status: 0, stdout: "configured=false\n" });
+      }
+      expect(run('{"setupCompleted":"today"}').stdout).toBe("OMC setup was already completed on: today\nconfigured=true\n");
+      expect(run("{")).toMatchObject({ status: 1, stdout: expect.stringContaining("invalid JSON") });
+      expect(run(completed, true)).toMatchObject({ status: 1, stdout: expect.stringContaining("node is required") });
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("creates and merges task preferences without replacing invalid JSON", () => {
+    const block = readPhase("02-configure.md").match(/Store the preference:[\s\S]*?```bash\n([\s\S]*?)\n```/)![1];
+    const root = mkdtempSync(join(tmpdir(), "setup-task-"));
+    const config = join(root, ".omc-config.json");
+    const run = () => spawnSync("bash", ["-c", block.replaceAll("USER_CHOICE", "beads")], {
+      env: { ...process.env, CLAUDE_CONFIG_DIR: root }, encoding: "utf8",
+    });
+    const preference = { taskTool: "beads", taskToolConfig: { injectInstructions: true, useMcp: false } };
+    try {
+      expect(run().status).toBe(0);
+      expect(JSON.parse(readFileSync(config, "utf8"))).toEqual(preference);
+      writeFileSync(config, '\uFEFF{"taskTool":"builtin","other":{"enabled":false}}');
+      expect(run().status).toBe(0);
+      expect(JSON.parse(readFileSync(config, "utf8"))).toEqual({ ...preference, other: { enabled: false } });
+      writeFileSync(config, '{"unfinished":');
+      expect(run().status).toBe(1);
+      expect(readFileSync(config, "utf8")).toBe('{"unfinished":');
+      expect(readdirSync(root)).toEqual([".omc-config.json"]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it("detects legacy setups on resume independently of the retired preference", () => {
     const welcome = readPhase("04-welcome.md");
     const probe = welcome.match(/## Detect Upgrade[\s\S]*?```bash\n([\s\S]*?)\n```/)![1];
@@ -184,6 +240,10 @@ describe("setup phases drift enforcement (issue #3871)", () => {
       expect(run(probe)).toBe("standard");
       writeFileSync(config, '{"setupVersion":"3.2.0"}');
       expect(run(probe)).toBe("legacy-setup");
+      writeFileSync(config, '\uFEFF{"setupVersion":"4.1.0"}');
+      run(cleanup);
+      // Volta shims can truncate the eval argument at the first newline.
+      expect(run(`node() { command node "$1" "\${2%%$'\\n'*}" "\${@:3}"; }\n${probe}`)).toBe("legacy-setup");
       writeFileSync(config, '{"setupCompleted":"2025-01-01"}');
       expect(run(probe)).toBe("legacy-setup");
       writeFileSync(config, '{"setupVersion":"4.1.0","defaultExecutionMode":"ultrawork"}');

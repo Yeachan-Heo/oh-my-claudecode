@@ -14,12 +14,7 @@ esac
 if [ -f "$CONFIG_DIR/commands/ralph-loop.md" ]; then
   echo "upgrade-2x"
 elif [ -f "$CONFIG_DIR/.omc-config.json" ]; then
-  node -e '
-    const { setupVersion, setupCompleted } = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
-    const legacy = /^v?[2-4](\.|$)/.test(setupVersion) ||
-      (setupCompleted && (!setupVersion || setupVersion === "unknown"));
-    console.log(legacy ? "legacy-setup" : "standard");
-  ' "$CONFIG_DIR/.omc-config.json"
+  node -e 'const { setupVersion, setupCompleted } = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8").replace(/^\uFEFF/, "")); const legacy = /^v?[2-4](\.|$)/.test(setupVersion) || (setupCompleted && (!setupVersion || setupVersion === "unknown")); console.log(legacy ? "legacy-setup" : "standard");' "$CONFIG_DIR/.omc-config.json"
 else
   echo "standard"
 fi
