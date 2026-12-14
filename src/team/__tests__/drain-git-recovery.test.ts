@@ -9,6 +9,7 @@ import type { GitFixture } from './helpers/git-fixture.js';
 import { createMergeFixture, hasExited } from './helpers/merge-fixture.js';
 import type { OrchestratorConfig } from '../merge-orchestrator.js';
 import { createDrainGit, recoverDrainReservation } from '../drain-git.js';
+import { currentStrictProcessStartIdentity } from '../team-owner-epoch.js';
 
 describe('Team drain Git POSIX crash recovery', () => {
   const { setup, cleanup, start, drain, ancestryStatus, git, installGitHook } = createMergeFixture();
@@ -62,6 +63,60 @@ describe('Team drain Git POSIX crash recovery', () => {
       expect(existsSync(operation)).toBe(claimant === process.pid);
       expect(existsSync(lock)).toBe(claimant === process.pid);
       expect(existsSync(pin)).toBe(claimant === process.pid);
+    }
+  });
+
+  it.runIf(process.platform === 'linux').each([
+    { ownerMatches: false, groupIdentity: 'matching', retainsLock: true },
+    { ownerMatches: false, groupIdentity: 'stale-boot', retainsLock: false },
+    { ownerMatches: false, groupIdentity: 'legacy', retainsLock: true },
+    { ownerMatches: true, groupIdentity: 'stale-boot', retainsLock: true },
+  ] as const)('checks runtime and detached Git identities: $ownerMatches / $groupIdentity', async ({ ownerMatches, groupIdentity, retainsLock }) => {
+    const handle = await start();
+    const merger = handle.getState().mergerWorktreePath;
+    await drain(handle);
+    const dir = git(merger, 'rev-parse', '--absolute-git-dir');
+    const ref = 'refs/heads/' + config.leaderBranch;
+    const name = 'omc-drain-ABC123';
+    const scratch = join(dir, name);
+    const lock = join(dir, 'index.lock');
+    const runtimeIdentity = currentStrictProcessStartIdentity();
+    expect(runtimeIdentity).toMatch(/^linux:[^:]+:[1-9]\d*$/);
+    // Preserve the live PID and start ticks, changing only the boot identity.
+    const staleRuntimeIdentity = runtimeIdentity!.replace(/^linux:[^:]+:/, 'linux:stale-boot:');
+    expect(staleRuntimeIdentity).not.toBe(runtimeIdentity);
+    mkdirSync(scratch);
+    writeFileSync(join(scratch, 'owner'), JSON.stringify({
+      host: hostname(), pid: process.pid, name,
+      process_started_at: ownerMatches ? runtimeIdentity : staleRuntimeIdentity,
+    }));
+    linkSync(join(scratch, 'owner'), lock);
+
+    const child = spawn('git', ['hash-object', '--stdin'], { cwd: merger, detached: true });
+    const exited = once(child, 'exit');
+    try {
+      const pid = child.pid!;
+      const gitIdentity = currentStrictProcessStartIdentity(pid);
+      expect(gitIdentity).toMatch(/^linux:[^:]+:[1-9]\d*$/);
+      const staleGitIdentity = gitIdentity!.replace(/^linux:[^:]+:/, 'linux:stale-boot:');
+      expect(staleGitIdentity).not.toBe(gitIdentity);
+      writeFileSync(join(scratch, 'git-pid'), groupIdentity === 'legacy' ? String(pid) : JSON.stringify({
+        pid,
+        process_started_at: groupIdentity === 'matching' ? gitIdentity : staleGitIdentity,
+      }));
+      expect(() => process.kill(-pid, 0)).not.toThrow();
+      expect(hasExited(pid)).toBe(false);
+
+      recoverDrainReservation(dir, ref);
+
+      expect(existsSync(lock)).toBe(retainsLock);
+      expect(existsSync(scratch)).toBe(retainsLock);
+      // Reclaiming a stale incarnation must not kill the unrelated live group.
+      expect(() => process.kill(-pid, 0)).not.toThrow();
+      expect(hasExited(pid)).toBe(false);
+    } finally {
+      if (!child.killed) child.kill('SIGKILL');
+      await exited;
     }
   });
 

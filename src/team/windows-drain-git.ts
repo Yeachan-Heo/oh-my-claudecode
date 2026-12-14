@@ -49,6 +49,8 @@ $utf8 = [Text.UTF8Encoding]::new($false)
 $reader = [IO.StreamReader]::new([Console]::OpenStandardInput(), $utf8)
 $writer = [IO.StreamWriter]::new([Console]::OpenStandardOutput(), $utf8)
 $writer.AutoFlush = $true
+$runtimeStart = (Get-Process -Id ${process.pid}).StartTime.ToUniversalTime().Ticks
+$hostStart = [Diagnostics.Process]::GetCurrentProcess().StartTime.ToUniversalTime().Ticks
 $git = (Get-Command git.exe -CommandType Application | Select-Object -First 1).Source
 $buffer = New-Object char[] (1MB + 1)
 while ($null -ne ($line = $reader.ReadLine())) {
@@ -68,7 +70,7 @@ while ($null -ne ($line = $reader.ReadLine())) {
     $count = $child.StandardOutput.ReadBlock($buffer, 0, $buffer.Length)
     if ($count -eq $buffer.Length) { throw 'Git output too large' }
     $child.WaitForExit()
-    $reply = @{status = $child.ExitCode; stdout = [string]::new($buffer, 0, $count)}
+    $reply = @{status = $child.ExitCode; stdout = [string]::new($buffer, 0, $count); runtimeStart = "win32:$runtimeStart"; hostStart = "win32:$hostStart"}
     $child.Dispose()
     $writer.WriteLine(($reply | ConvertTo-Json -Compress))
 }
@@ -85,9 +87,13 @@ export function startWindowsDrainGit(env: NodeJS.ProcessEnv) {
   host.on('error', err => { failure = err; });
   host.stdin.on('error', err => { failure = err; });
   host.stderr.resume();
+  let runtimeStart: string | undefined;
+  let hostStart: string | undefined;
 
   return {
     pid: host.pid,
+    get runtimeStart() { return runtimeStart; },
+    get hostStart() { return hostStart; },
     async run(cwd: string, args: string[], input?: string, indexDir?: string) {
       // Drain only passes fixed options, validated refs, SHAs and merge messages.
       // Paths and stdin travel separately from the Windows command line.
@@ -96,7 +102,9 @@ export function startWindowsDrainGit(env: NodeJS.ProcessEnv) {
       host.stdin.write(JSON.stringify({ cwd, arguments: command, input, indexDir }) + '\n');
       const line = await replies.next();
       if (line.done) throw failure ?? new Error('Windows Git drain host exited');
-      return JSON.parse(line.value) as { status: number; stdout: string };
+      const reply = JSON.parse(line.value) as { status: number; stdout: string; runtimeStart: string; hostStart: string };
+      ({ runtimeStart, hostStart } = reply);
+      return reply;
     },
     stop() {
       host.kill();

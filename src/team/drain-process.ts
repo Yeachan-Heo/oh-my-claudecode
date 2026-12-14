@@ -1,4 +1,23 @@
-import { readdirSync, readFileSync } from 'node:fs';
+import { readdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { currentStrictProcessStartIdentity, isValidStrictProcessStartIdentity } from './team-owner-epoch.js';
+
+export function registerWriter(dir: string, pid: number, process_started_at = currentStrictProcessStartIdentity(pid)): void {
+  const path = join(dir, 'git-pid');
+  writeFileSync(path + '.tmp', JSON.stringify({ pid, process_started_at }));
+  renameSync(path + '.tmp', path);
+}
+
+export function reservationExited(record: { pid: number; process_started_at?: string } | number, group = false): boolean {
+  if (typeof record === 'number') return exited(record, group);
+  const { pid, process_started_at } = record;
+  if (exited(pid, group)) return true;
+  // A missing group leader does not exclude live descendants. Only a new
+  // incarnation can prove the kernel has recycled the original group ID.
+  if (!isValidStrictProcessStartIdentity(process_started_at)) return false;
+  const observed = currentStrictProcessStartIdentity(pid);
+  return isValidStrictProcessStartIdentity(observed) && observed !== process_started_at;
+}
 
 export function exited(pid: number, group = false): boolean {
   if (!Number.isSafeInteger(pid) || pid <= 0) return false;

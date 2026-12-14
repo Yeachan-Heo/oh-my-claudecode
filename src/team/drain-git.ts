@@ -1,4 +1,5 @@
-import { exited } from './drain-process.js';
+import { exited, registerWriter, reservationExited } from './drain-process.js';
+import { currentStrictProcessStartIdentity } from './team-owner-epoch.js';
 import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import {
   copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync,
@@ -483,8 +484,9 @@ export function recoverDrainReservation(dir: string, leaderRef: string): void {
   const stat = lstatSync(lock, { throwIfNoEntry: false });
   if (!stat?.isFile() || stat.nlink < 2 || stat.size > 1024) return;
   try {
-    const { host, pid, name } = JSON.parse(readFileSync(lock, 'utf8'));
-    if (host !== hostname() || !/^omc-drain-[a-zA-Z0-9]{6}$/.test(name) || !exited(pid)) return;
+    const owner = JSON.parse(readFileSync(lock, 'utf8'));
+    const { host, name } = owner;
+    if (host !== hostname() || !/^omc-drain-[a-zA-Z0-9]{6}$/.test(name) || !reservationExited(owner)) return;
     const scratch = join(dir, name);
     if (!lstatSync(scratch).isDirectory() || !sameFile(join(scratch, 'owner'), lock)) return;
     // A detached POSIX group or the Windows Job host can outlive the runtime.
@@ -492,7 +494,7 @@ export function recoverDrainReservation(dir: string, leaderRef: string): void {
     const prior = readdirSync(scratch).find(name => /^recovering-\d+$/.test(name));
     if (prior && !exited(Number(prior.slice('recovering-'.length)))) return;
     const source = prior ? join(scratch, prior) : child;
-    if (!exited(Number(readFileSync(source, 'utf8')), process.platform !== 'win32')) return;
+    if (!reservationExited(JSON.parse(readFileSync(source, 'utf8')), process.platform !== 'win32')) return;
     // Rename atomically elects one restart without destroying the Git PID.
     // A later restart can take over if this process dies during pin cleanup.
     const claim = join(scratch, `recovering-${process.pid}`);
@@ -654,9 +656,9 @@ export function createDrainGit(deadline: number, mergerPath: string, leaderRef: 
       // Register the detached group before Git can write. If the runtime
       // died before registration, do not start work after a restart took over.
       // The shell execs Git in place and passes every Git argument verbatim.
-      const launch = 'echo "$$" > "$1/git-pid" && kill -0 "$2" && shift 2 && exec git "$@"';
+      const launch = 'read -r ready && [ "$ready" = registered ] && exec git "$@"';
       const child = spawn(indexDir ? '/bin/sh' : 'git', indexDir
-        ? ['-c', launch, 'omc-drain', indexDir, String(process.pid), ...args]
+        ? ['-c', launch, 'omc-drain', ...args]
         : args, {
         cwd, windowsHide: true, detached: true,
         env: indexDir ? { ...env, GIT_INDEX_FILE: join(indexDir, 'index') } : env,
@@ -672,7 +674,16 @@ export function createDrainGit(deadline: number, mergerPath: string, leaderRef: 
       let failure: Error | undefined;
       child.once('error', err => { failure = err; });
       child.stdin.on('error', err => { failure = err; });
-      child.stdin.end(input);
+      try {
+        if (indexDir && child.pid) {
+          registerWriter(indexDir, child.pid);
+          child.stdin.write('registered\n');
+        }
+        child.stdin.end(input);
+      } catch (err) {
+        failure = err as Error;
+        child.stdin.end();
+      }
       // Redirected hook children can survive close. Keep the group registered
       // (including git-pid for restart) until no writer can still be running.
       const finish = (status: number | null) => {
@@ -725,8 +736,9 @@ export function createDrainGit(deadline: number, mergerPath: string, leaderRef: 
       const temp = mkdtempSync(join(dir, 'omc-drain-'));
       try {
         const owner = join(temp, 'owner');
-        writeFileSync(owner, JSON.stringify({ host: hostname(), pid: process.pid, name: basename(temp) }));
-        writeFileSync(join(temp, 'git-pid'), String(windows?.pid ?? process.pid));
+        const process_started_at = windows?.runtimeStart ?? currentStrictProcessStartIdentity();
+        writeFileSync(owner, JSON.stringify({ host: hostname(), pid: process.pid, process_started_at, name: basename(temp) }));
+        registerWriter(temp, windows?.pid ?? process.pid, windows ? windows.hostStart : process_started_at);
         linkSync(owner, join(dir, 'index.lock'));
         // Recovery must never publish a copy interrupted by a runtime crash.
         copyFileSync(join(dir, 'index'), join(temp, 'index.lock'));
