@@ -136,7 +136,7 @@ describe('Team drain Git hook configuration', () => {
 
   it.skipIf(process.platform !== 'linux').each([
     'preview', 'driver packing', 'external diff', 'status monitor', 'ls-files monitor',
-    'common HEAD', 'detached HEAD', 'foreign HEAD', 'discovered HEAD',
+    'common HEAD', 'detached HEAD', 'foreign HEAD', 'discovered HEAD', 'delayed monitor',
   ])('releases nested writer locks during %s', async mode => {
     const { repoRoot, leaderBranch } = config;
     const merger = join(repoRoot, '..', 'writer-merger');
@@ -184,6 +184,7 @@ describe('Team drain Git hook configuration', () => {
         : `[ "$1" = prepared ] && grep -q " ${ref}$" || exit 0`,
       '[ "$(cat /proc/$PPID/comm)" = git ] || exit 1',
       'trap \'kill -CONT "$PPID"\' EXIT',
+      ...(mode === 'delayed monitor' ? ['trap "" TERM'] : []),
       'touch "$0.ready"',
       'kill -STOP "$PPID"',
       'sleep 6',
@@ -194,7 +195,15 @@ describe('Team drain Git hook configuration', () => {
       const [, major, minor] = /git version (\d+)\.(\d+)/.exec(git(repoRoot, '--version'))!;
       const base = Number(major) === 2 && Number(minor) < 38 ? 'HEAD^' : '--write-tree';
       const args = preview ? ['merge-tree', base, 'HEAD', sha] : ['read-tree', sha];
-      await expect(runner.git(merger, ...args)).rejects.toBeInstanceOf(DrainTimeout);
+      // Stall across the deadline so the timer runs after the original grace period.
+      const stall = mode === 'delayed monitor'
+        ? setTimeout(() => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 600), 1750)
+        : undefined;
+      try {
+        await expect(runner.git(merger, ...args)).rejects.toBeInstanceOf(DrainTimeout);
+      } finally {
+        clearTimeout(stall);
+      }
     } finally {
       await runner.dispose();
     }

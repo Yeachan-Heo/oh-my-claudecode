@@ -575,6 +575,7 @@ export function createDrainGit(deadline: number, mergerPath: string, leaderRef: 
   let unverifiedGroup = false;
   let windows: ReturnType<typeof startWindowsDrainGit> | undefined;
   let expired = false;
+  let terminationDeadline = Infinity;
   let timer: ReturnType<typeof setTimeout>;
   const timeout = new Promise<'drain-timeout'>(resolve => {
     timer = setTimeout(() => {
@@ -601,6 +602,8 @@ export function createDrainGit(deadline: number, mergerPath: string, leaderRef: 
       if (child.exitCode === null && child.signalCode === null) void killProcessTree(pid, 'SIGTERM');
       else force();
       const escalation = setTimeout(force, 50);
+      // A delayed deadline callback must still give escalation time to run.
+      terminationDeadline = Date.now() + 100;
       child.stdout.destroy();
       child.stderr.destroy();
       finishTimeout = () => {
@@ -671,7 +674,7 @@ export function createDrainGit(deadline: number, mergerPath: string, leaderRef: 
       // (including git-pid for restart) until no writer can still be running.
       const finish = (status: number | null) => {
         if (child.pid && !exited(child.pid, true)) {
-          if (!expired || Date.now() < deadline + 100) {
+          if (Date.now() < terminationDeadline) {
             setTimeout(() => finish(status), 10);
             return;
           }
