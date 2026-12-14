@@ -7,7 +7,7 @@
  */
 
 import { existsSync, readFileSync, readdirSync, rmSync, mkdirSync, writeFileSync, symlinkSync, lstatSync, readlinkSync, unlinkSync, renameSync, statSync } from 'fs';
-import { spawn } from 'child_process';
+import { fork, spawn } from 'child_process';
 import { performance } from 'node:perf_hooks';
 import { join, dirname, basename, resolve, relative, isAbsolute } from 'path';
 import { homedir } from 'os';
@@ -17,8 +17,6 @@ import { resolveOmcStateRoot } from './lib/state-root.mjs';
 import { pathIdentity, publishCacheOccupancy, readOccupiedPluginRoots } from './lib/cache-occupancy.mjs';
 import { loadContextText } from './lib/context-text-loader.mjs';
 import { isTruthyProviderFlag } from './lib/provider-env-helpers.mjs';
-import { staleRunContext } from './stale-run-reporter.mjs';
-import { runsReconciliationContext } from './runs-reconciler.mjs';
 import runner from './run.cjs';
 
 // Detached update-cache refresh: argv flag and the child's overall deadline.
@@ -1591,26 +1589,37 @@ const boundMessages = (text) => (contextText ? contextText.capText(text, context
 // Runs one advisory step absorbed from a standalone SessionStart hook. The step gets its own budget, and it is skipped when
 // the session-start deadline leaves less than the output reserve plus that budget. A step that fails or runs past its budget
 // adds no text; the messages already built still go out.
-const ABSORBED_STEP_TIMED_OUT = Symbol('absorbed-step-timed-out');
 const SESSION_START_INNER_MS = runner.resolveInnerTimeoutMs({
   event: 'SessionStart',
   timeoutMs: SESSION_START_HOOK_TIMEOUT_MS,
 });
 
-async function runAbsorbedStep(step) {
+async function runAbsorbedStep(step, options) {
   // Include Node startup and module loading in the runner's child budget.
   if (SESSION_START_INNER_MS - performance.now() < SESSION_START_OUTPUT_RESERVE_MS + ABSORBED_STEP_BUDGET_MS) {
-    return { value: null, timedOut: false };
+    return null;
   }
-  let timer;
-  const budget = new Promise((resolve) => {
-    timer = setTimeout(() => resolve(ABSORBED_STEP_TIMED_OUT), ABSORBED_STEP_BUDGET_MS);
+  // A synchronous state read can block even worker-thread shutdown. Keep it
+  // outside this process, with no inherited hook pipes and no wait for reap.
+  const child = fork(new URL('./lib/session-advisory.mjs', import.meta.url), {
+    stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
+    windowsHide: true,
+    execArgv: [],
   });
+  let timer;
   try {
-    const value = await Promise.race([step().catch(() => null), budget]);
-    return value === ABSORBED_STEP_TIMED_OUT ? { value: null, timedOut: true } : { value, timedOut: false };
+    return await new Promise((resolve) => {
+      timer = setTimeout(resolve, ABSORBED_STEP_BUDGET_MS, null);
+      child.once('message', resolve);
+      child.once('exit', () => resolve(null));
+      child.on('error', () => resolve(null));
+      child.send({ step, options });
+    });
   } finally {
     clearTimeout(timer);
+    child.kill('SIGKILL');
+    child.channel?.unref();
+    child.unref();
   }
 }
 
@@ -2039,14 +2048,11 @@ ${contextText ? cleanBlock(cleanContent.replace(/\r\n/g, '\n')) : cleanContent}
     // Stale-run and run-reconciliation advisories, absorbed from the standalone SessionStart hooks. They run after the main
     // messages are built, so a slow step drops only its own text and never <session-restore>.
     const absorbed = await Promise.allSettled([
-      runAbsorbedStep(() => staleRunContext({ stateRoot: omcRoot, sessionId })),
-      runAbsorbedStep(() => runsReconciliationContext({ stateRoot: omcRoot })),
+      runAbsorbedStep('stale', { stateRoot: omcRoot, sessionId }),
+      runAbsorbedStep('reconcile', { stateRoot: omcRoot }),
     ]);
-    let absorbedStepTimedOut = false;
     for (const result of absorbed) {
-      if (result.status !== 'fulfilled') continue;
-      absorbedStepTimedOut ||= result.value.timedOut;
-      if (result.value.value) messages.push(result.value.value);
+      if (result.status === 'fulfilled' && result.value) messages.push(result.value);
     }
 
     let additionalContext = '';
@@ -2118,9 +2124,6 @@ ${contextText ? cleanBlock(cleanContent.replace(/\r\n/g, '\n')) : cleanContent}
     } else {
       console.log(JSON.stringify({ continue: true, suppressOutput: true }));
     }
-    // A step still running past its budget would keep this process alive until run.cjs stops it, and run.cjs then drops
-    // the output. Exit once the output is flushed.
-    if (absorbedStepTimedOut) process.stdout.write('', () => process.exit(0));
   } catch (error) {
     console.log(JSON.stringify({ continue: true, suppressOutput: true }));
   }

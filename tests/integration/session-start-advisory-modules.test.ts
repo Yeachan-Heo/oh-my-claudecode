@@ -8,7 +8,7 @@ import { resolveOmcStateRoot } from '../../scripts/lib/state-root.mjs';
 import { runsReconciliationContext } from '../../scripts/runs-reconciler.mjs';
 import { staleRunContext } from '../../scripts/stale-run-reporter.mjs';
 
-// session-start.mjs calls these two advisories in-process; the standalone hook entries were removed from hooks/hooks.json.
+// SessionStart owns both advisories; neither has a separate hook entry.
 const fixtures: string[] = [];
 
 afterAll(() => {
@@ -23,7 +23,13 @@ function fixture(): string {
 }
 
 describe('stale-run and run-reconciliation advisories used by session-start', () => {
-  it('preserves a pending compact restore and successful sibling when an advisory times out', () => {
+  it.each([
+    { mode: 'pending', platform: 'linux', elapsed: 2750 },
+    { mode: 'blocked', platform: 'win32', elapsed: 1750 },
+    { mode: 'rejected', platform: 'linux', elapsed: 100 },
+    { mode: 'skipped', platform: 'linux', elapsed: 2751 },
+    { mode: 'skipped', platform: 'win32', elapsed: 1751 },
+  ])('preserves compact restore for $mode advisory on $platform at $elapsed ms', ({ mode, platform, elapsed }) => {
     const dir = fixture();
     const scripts = join(dir, 'scripts');
     const home = join(dir, 'home');
@@ -33,8 +39,15 @@ describe('stale-run and run-reconciliation advisories used by session-start', ()
     const startedPath = join(dir, 'advisory-started');
     const restoredPath = join(dir, '.omc', 'state', 'checkpoints-restored', sessionId, 'restored.json');
     // Copy the real entrypoint and its dependencies, including run.cjs and windows-search.cjs.
-    // Only advisory implementations are replaced; timeout and restore handling remain production code.
+    // Pin elapsed time and runner platform, not the computed deadline or admission logic.
     cpSync(fileURLToPath(new URL('../../scripts/', import.meta.url)), scripts, { recursive: true });
+    const preload = join(dir, 'clock.cjs');
+    writeFileSync(preload, `
+      const runner = require('./scripts/run.cjs');
+      const resolve = runner.resolveInnerTimeoutMs;
+      runner.resolveInnerTimeoutMs = hook => resolve(hook, '${platform}');
+      Object.defineProperty(require('node:perf_hooks').performance, 'now', { value: () => ${elapsed} });
+    `);
     mkdirSync(home, { recursive: true });
     mkdirSync(checkpointDir, { recursive: true });
     writeFileSync(checkpointPath, JSON.stringify({
@@ -49,7 +62,8 @@ describe('stale-run and run-reconciliation advisories used by session-start', ()
         writeFileSync(${JSON.stringify(startedPath)}, JSON.stringify({
           restoreAlreadyClaimed: existsSync(${JSON.stringify(restoredPath)}),
         }));
-        // A referenced handle makes a missing timeout/explicit exit fail the subprocess deadline.
+        if ('${mode}' === 'rejected') throw new Error('advisory failed');
+        if ('${mode}' === 'blocked') Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 30000);
         setInterval(() => {}, 60_000);
         return new Promise(() => {});
       }
@@ -60,7 +74,7 @@ describe('stale-run and run-reconciliation advisories used by session-start', ()
       }
     `);
 
-    const result = spawnSync(process.execPath, [join(scripts, 'session-start.mjs')], {
+    const result = spawnSync(process.execPath, ['--require', preload, join(scripts, 'session-start.mjs')], {
       cwd: dir,
       input: JSON.stringify({ hook_event_name: 'SessionStart', source: 'compact', session_id: sessionId, cwd: dir }),
       encoding: 'utf8',
@@ -80,8 +94,8 @@ describe('stale-run and run-reconciliation advisories used by session-start', ()
     expect(result.error).toBeUndefined();
     expect(result.status, result.stderr).toBe(0);
     expect(result.signal).toBeNull();
-    // Prove the slow step actually ran with an unclaimed restore, rather than being skipped.
-    expect(JSON.parse(readFileSync(startedPath, 'utf8'))).toEqual({ restoreAlreadyClaimed: false });
+    if (mode === 'skipped') expect(existsSync(startedPath)).toBe(false);
+    else expect(JSON.parse(readFileSync(startedPath, 'utf8'))).toEqual({ restoreAlreadyClaimed: false });
     const output = JSON.parse(result.stdout.trim());
     expect(output.continue).toBe(true);
     expect(output.suppressOutput).not.toBe(true);
@@ -92,7 +106,7 @@ describe('stale-run and run-reconciliation advisories used by session-start', ()
     expect(context).toContain('ralph (iteration 7)');
     expect(context).toContain(checkpointPath);
     expect(context).toContain('</session-restore>');
-    expect(context).toContain('[RUN RECONCILIATION] successful sibling advisory');
+    expect(context.includes('[RUN RECONCILIATION] successful sibling advisory')).toBe(mode !== 'skipped');
     expect(existsSync(restoredPath)).toBe(true);
   }, 15_000);
 

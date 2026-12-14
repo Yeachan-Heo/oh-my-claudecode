@@ -536,7 +536,7 @@ One opt-in variable of the team runtime (`src/team/`). It leaves behavior unchan
 
 #### Stale Run Reporter (`stale-run-reporter.mjs`)
 
-Runs inside `session-start.mjs` (no separate hook entry): the unattended-run **watchdog**. It scans the resolved `.omc` state root for persistent unattended-mode state files — ralph, autopilot, team, ultragoal — left `active: true` with a stale mtime and surfaces them as advisory context, split into two categories.
+`session-start.mjs` runs the unattended-run **watchdog** and run reconciliation in separate child processes (no separate hook entries). Each gets up to one second so slow state reads cannot block session restore. The watchdog scans the resolved `.omc` state root for persistent unattended-mode state files — ralph, autopilot, team, ultragoal — left `active: true` with a stale mtime and surfaces them as advisory context, split into two categories.
 
 - **`[STALE RUN]`**: the signature of a run whose process died mid-flight. The message names the mode, approximate age, and state path, and points at reclaiming the state via `/oh-my-claudecode:cancel` or re-entering the mode.
 - **`[AWAITING CONFIRMATION]`**: the run is parked on a confirmation prompt and has emitted no activity since `awaiting_confirmation_set_at`. It is reported separately so a live-but-paused run is not called dead; the message names the mode, session, `since` timestamp, and state path, and points at answering the prompt or cancelling if the run is gone.
