@@ -13,13 +13,14 @@ const success: InstallResult = {
 };
 const failure = { ...success, success: false, message: 'Permission denied' };
 const install = vi.fn(() => success);
+const isInstalled = vi.fn(() => false);
 const hasEnabledOmcPlugin = vi.fn(() => true);
 const hasPluginProvidedSkillFiles = vi.fn(() => true);
 
 vi.mock(import('../../installer/index.js'), async (importOriginal) => ({
   ...await importOriginal(),
   install,
-  isInstalled: () => false,
+  isInstalled,
   hasEnabledOmcPlugin,
   hasPluginProvidedSkillFiles,
 }));
@@ -70,6 +71,14 @@ describe.each([
       expect(output).not.toMatch(/\/omc-default|omc-setup --|--local|--global/);
     },
   );
+});
+
+it('resyncs an existing installation without --force', async () => {
+  isInstalled.mockReturnValue(true);
+  const output = await run('install');
+  expect(install).toHaveBeenCalledTimes(1);
+  expect(install).toHaveBeenCalledWith(expect.objectContaining({ force: false }));
+  expect(output).toContain('Setup complete!');
 });
 
 it('keeps a successful omc install --quiet silent', async () => {
