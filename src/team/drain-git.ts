@@ -26,7 +26,7 @@ function recoverDrainIndex(scratch: string, dir: string, activeMerger?: string):
   if (existsSync(journal)) {
     const { base, candidates } = JSON.parse(readFileSync(journal, 'utf8'));
     const merger = activeMerger ?? dirname(resolve(dir, readFileSync(join(dir, 'gitdir'), 'utf8').trimEnd()));
-    if (!recoverCheckout(scratch, merger, base, candidates) && !activeMerger) {
+    if (!recoverCheckout(scratch, merger, base, candidates, activeMerger ? 100 : 5000)) {
       // Leave the journal and private index intact for the next restart.
       throw new Error('Cannot verify interrupted checkout index');
     }
@@ -486,9 +486,10 @@ export function recoverDrainReservation(dir: string, leaderRef: string): void {
   try {
     const owner = JSON.parse(readFileSync(lock, 'utf8'));
     const { host, name } = owner;
-    if (host !== hostname() || !/^omc-drain-[a-zA-Z0-9]{6}$/.test(name) || !reservationExited(owner)) return;
+    if (host !== hostname() || !/^omc-drain-[a-zA-Z0-9]{6}$/.test(name)) return;
     const scratch = join(dir, name);
     if (!lstatSync(scratch).isDirectory() || !sameFile(join(scratch, 'owner'), lock)) return;
+    if (!sameFile(join(scratch, 'deferred'), lock) && !reservationExited(owner)) return;
     // A detached POSIX group or the Windows Job host can outlive the runtime.
     const child = join(scratch, 'git-pid');
     const prior = readdirSync(scratch).find(name => /^recovering-\d+$/.test(name));
@@ -542,7 +543,7 @@ function setAsideCheckout(merger: string, additions: string[]): void {
   if (saved) console.warn(`[team/merge-orchestrator] Interrupted checkout files preserved in ${saved}`);
 }
 
-function recoverCheckout(scratch: string, merger: string, base: string, candidates: string[]): boolean {
+function recoverCheckout(scratch: string, merger: string, base: string, candidates: string[], timeout: number): boolean {
   // Refreshing stat data may rewrite the index before checkout. For sets too
   // large for Windows argv, query additions relative to the verified base.
   const query = Buffer.byteLength(candidates.join('\0')) + candidates.length * 3 < 24_000
@@ -550,7 +551,7 @@ function recoverCheckout(scratch: string, merger: string, base: string, candidat
     : ['diff-index', '--cached', '--no-renames', '--name-only', '--diff-filter=A', '-z', base, '--'];
   const files = spawnSync('git', ['-c', 'core.fsmonitor=false', ...query], {
     cwd: merger, env: { ...process.env, GIT_OPTIONAL_LOCKS: '0', GIT_TERMINAL_PROMPT: '0', GIT_INDEX_FILE: join(scratch, 'index') },
-    encoding: 'utf8', windowsHide: true, timeout: 100, killSignal: 'SIGKILL',
+    encoding: 'utf8', windowsHide: true, timeout, killSignal: 'SIGKILL',
     maxBuffer: 16 * 1024 * 1024,
   });
   if (files.error || files.status !== 0) return false;
@@ -800,9 +801,14 @@ export function createDrainGit(deadline: number, mergerPath: string, leaderRef: 
       const dir = dirname(scratch);
       if (!sameFile(join(scratch, 'owner'), join(dir, 'index.lock'))) return;
       recoverDrainIndex(scratch, dir, mergerPath);
-    } finally {
-      releaseReservation(scratch, expired ? leaderLock : undefined);
+    } catch (error) {
+      // Git has stopped. Hand the intact reservation to startup recovery,
+      // even if another drain starts in the same long-lived runtime.
+      linkSync(join(scratch, 'owner'), join(scratch, 'deferred'));
+      console.warn('[team/merge-orchestrator] Deferred drain index recovery:', error);
+      return;
     }
+    releaseReservation(scratch, expired ? leaderLock : undefined);
   }
 
   return { deadline, git, run, timeout, prepareCheckout, dispose };

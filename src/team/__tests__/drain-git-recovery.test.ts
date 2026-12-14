@@ -3,7 +3,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import { existsSync, linkSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { hostname } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 
 import type { GitFixture } from './helpers/git-fixture.js';
 import { createMergeFixture, hasExited } from './helpers/merge-fixture.js';
@@ -36,6 +36,52 @@ describe('Team drain Git POSIX crash recovery', () => {
     } finally {
       await session.dispose();
     }
+  });
+
+  it('recovers a deferred checkout journal in the same process after repairing its index', async () => {
+    const handle = await start();
+    const merger = handle.getState().mergerWorktreePath;
+    await drain(handle);
+    const dir = git(merger, 'rev-parse', '--absolute-git-dir');
+    const ref = 'refs/heads/' + config.leaderBranch;
+    const base = git(merger, 'rev-parse', 'HEAD');
+    const lock = join(dir, 'index.lock');
+    const candidate = join(merger, 'new.txt');
+    const contents = 'interrupted checkout with concurrent edits\n';
+    const session = createDrainGit(Date.now() + 5000, merger, ref);
+    let scratch!: string;
+    let index!: Buffer;
+    try {
+      await session.git(merger, 'read-tree', 'HEAD');
+      scratch = join(dir, readdirSync(dir).find(name => name.startsWith('omc-drain-'))!);
+      index = readFileSync(join(scratch, 'index'));
+      writeFileSync(join(scratch, 'checkout.json'), JSON.stringify({ base, candidates: ['new.txt'] }));
+      writeFileSync(candidate, contents);
+      writeFileSync(join(scratch, 'index'), 'corrupt index');
+    } finally {
+      await session.dispose();
+    }
+
+    try {
+      expect(existsSync(lock)).toBe(true);
+      expect(JSON.parse(readFileSync(join(scratch, 'checkout.json'), 'utf8'))).toEqual({
+        base, candidates: ['new.txt'],
+      });
+      expect(readFileSync(candidate, 'utf8')).toBe(contents);
+    } finally {
+      writeFileSync(join(scratch, 'index'), index);
+    }
+
+    recoverDrainReservation(dir, ref);
+
+    expect(existsSync(lock)).toBe(false);
+    expect(existsSync(scratch)).toBe(false);
+    expect(existsSync(candidate)).toBe(false);
+    const saved = readdirSync(dirname(merger)).filter(entry => entry.startsWith('merger-interrupted-'));
+    expect(saved).toHaveLength(1);
+    const recovered = join(dirname(merger), saved[0]);
+    expect(readdirSync(recovered)).toEqual(['new.txt']);
+    expect(readFileSync(join(recovered, 'new.txt'), 'utf8')).toBe(contents);
   });
 
   it('resumes interrupted pin cleanup without stealing a live recovery claim', async () => {
