@@ -82,11 +82,7 @@ export function createRulesInjectorHook(workingDirectory: string) {
 
     const ruleFileCandidates = findRuleFiles(projectRoot, resolved);
     const relativePathOf = (path: string) => (projectRoot ? relative(projectRoot, path) : path);
-    // The notice for the skipped rules is reserved up front, so the output never exceeds maxChars.
-    const budget = maxChars - skippedContextNotice(ruleFileCandidates.map((c) => relativePathOf(c.path))).length;
-    const toInject: RuleToInject[] = [];
-    const skipped: string[] = [];
-    let used = 0;
+    const pending = new Map<string, { rule: RuleToInject; realPath: string }>();
 
     for (const candidate of ruleFileCandidates) {
       if (isDuplicateByRealPath(candidate.realPath, cache.realPaths)) continue;
@@ -105,7 +101,7 @@ export function createRulesInjectorHook(workingDirectory: string) {
         }
 
         const contentHash = createContentHash(body);
-        if (isDuplicateByContentHash(contentHash, cache.contentHashes)) continue;
+        if (isDuplicateByContentHash(contentHash, cache.contentHashes) || pending.has(contentHash)) continue;
 
         const relativePath = relativePathOf(candidate.path);
         const rule: RuleToInject = {
@@ -114,19 +110,27 @@ export function createRulesInjectorHook(workingDirectory: string) {
           content: body,
           distance: candidate.distance,
         };
-        const size = formatRule(rule).length;
-        if (used + size > budget) {
-          skipped.push(relativePath);
-          continue;
-        }
-        used += size;
-
-        toInject.push(rule);
-        cache.realPaths.add(candidate.realPath);
-        cache.contentHashes.add(contentHash);
+        pending.set(contentHash, { rule, realPath: candidate.realPath });
       } catch {
         // Skip files that can't be read
       }
+    }
+
+    // Only applicable, unseen rules can appear in the skipped-files notice.
+    const paths = Array.from(pending.values(), ({ rule }) => rule.relativePath);
+    let remaining = maxChars - skippedContextNotice(paths).length;
+    const toInject: RuleToInject[] = [];
+    const skipped: string[] = [];
+    for (const [contentHash, { rule, realPath }] of pending) {
+      const size = formatRule(rule).length;
+      if (size > remaining) {
+        skipped.push(rule.relativePath);
+        continue;
+      }
+      remaining -= size;
+      toInject.push(rule);
+      cache.realPaths.add(realPath);
+      cache.contentHashes.add(contentHash);
     }
 
     if (toInject.length > 0) {

@@ -80,6 +80,31 @@ describe('post-tool-rules-injector.mjs skip guards (DISABLE_OMC / OMC_SKIP_HOOKS
     }
   }
 
+  it('does not reserve notice space for unrelated or already injected rules', () => {
+    const root = mkdtempSync(join(tmpdir(), 'rules-budget-'));
+    try {
+      const rules = join(root, '.claude', 'rules');
+      mkdirSync(rules, { recursive: true });
+      mkdirSync(join(root, '.git'));
+      const file = join(root, 'example.ts');
+      writeFileSync(file, '');
+      const run = () => runHook({
+        cwd: root, tool_name: 'Read', tool_input: { file_path: file }, session_id: 'rules-budget',
+      }, {
+        HOME: root, USERPROFILE: root, CLAUDE_CONFIG_DIR: join(root, 'config'),
+        DISABLE_OMC: '', OMC_SKIP_HOOKS: '',
+      }).hookSpecificOutput?.additionalContext;
+      for (let i = 0; i < 100; i++) {
+        writeFileSync(join(rules, `${'x'.repeat(80)}-${i}.md`), `---\nglobs: "**/*.py"\n---\nPython ${i}`);
+      }
+      writeFileSync(join(rules, 'style.md'), '---\nalwaysApply: true\n---\nUse this rule.');
+      expect(run()).toContain('Use this rule.');
+      expect(run()).toBeUndefined();
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it('no-ops when DISABLE_OMC=1', () => {
     expectSkipped({ DISABLE_OMC: '1', OMC_SKIP_HOOKS: '' });
   });
