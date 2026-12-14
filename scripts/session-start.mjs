@@ -17,7 +17,7 @@ import { resolveOmcStateRoot } from './lib/state-root.mjs';
 import { pathIdentity, publishCacheOccupancy, readOccupiedPluginRoots } from './lib/cache-occupancy.mjs';
 import { loadContextText } from './lib/context-text-loader.mjs';
 import { isTruthyProviderFlag } from './lib/provider-env-helpers.mjs';
-import runner from './run.cjs';
+import { resolveInnerTimeoutMs } from './lib/hook-timeout.cjs';
 
 // Detached update-cache refresh: argv flag and the child's overall deadline.
 const REFRESH_UPDATE_CACHE_FLAG = '--refresh-update-cache';
@@ -1589,7 +1589,7 @@ const boundMessages = (text) => (contextText ? contextText.capText(text, context
 // Runs one advisory step absorbed from a standalone SessionStart hook. The step gets its own budget, and it is skipped when
 // the session-start deadline leaves less than the output reserve plus that budget. A step that fails or runs past its budget
 // adds no text; the messages already built still go out.
-const SESSION_START_INNER_MS = runner.resolveInnerTimeoutMs({
+const SESSION_START_INNER_MS = resolveInnerTimeoutMs({
   event: 'SessionStart',
   timeoutMs: SESSION_START_HOOK_TIMEOUT_MS,
 });
@@ -1623,6 +1623,15 @@ async function runAbsorbedStep(step, options) {
   }
 }
 
+// Stale-run and run-reconciliation advisories for one state root. Each has its own budget; a step that fails or times out adds nothing.
+async function absorbedAdvisoryMessages(stateRoot, sessionId) {
+  const results = await Promise.allSettled([
+    runAbsorbedStep('stale', { stateRoot, sessionId }),
+    runAbsorbedStep('reconcile', { stateRoot }),
+  ]);
+  return results.flatMap((result) => (result.status === 'fulfilled' && result.value ? [result.value] : []));
+}
+
 async function main() {
   const sessionStartDeadline = Date.now() + SESSION_START_HOOK_TIMEOUT_MS;
   try {
@@ -1639,10 +1648,10 @@ async function main() {
       // outside a repo. It runs detached: this path must answer immediately and
       // must not touch workspace state. Only the home-scoped or configured
       // non-git fallback can be touched here.
+      const unscopedOmcRoot = process.env.OMC_STATE_DIR
+        ? resolve(process.env.OMC_STATE_DIR, 'non-git')
+        : join(homedir(), '.omc');
       try {
-        const unscopedOmcRoot = process.env.OMC_STATE_DIR
-          ? resolve(process.env.OMC_STATE_DIR, 'non-git')
-          : join(homedir(), '.omc');
         resolveSessionPluginOccupancy(sessionStartDeadline);
         await purgeLegacyToolFailureState(unscopedOmcRoot);
         deferToolFailureCleanupStabilization(unscopedOmcRoot);
@@ -1658,11 +1667,16 @@ async function main() {
       ));
       const guardMessage = await jevDeliveryGuardAtSessionStart(data);
       const noWorkspaceMessage = boundMessages(cleanBlock([compaction.systemMessage, guardMessage].filter(Boolean).join('\n')));
-      if (compaction.context || noWorkspaceMessage) {
+      // The stale-run and reconciliation advisories read the unscoped state root, as their standalone hooks did outside a repository.
+      const advisoryContext = buildSessionStartAdditionalContext(
+        await absorbedAdvisoryMessages(unscopedOmcRoot, data.session_id || data.sessionId || ''),
+      );
+      const additionalContext = [compaction.context ? cleanBlock(compaction.context) : '', advisoryContext].filter(Boolean).join('\n\n');
+      if (additionalContext || noWorkspaceMessage) {
         console.log(JSON.stringify({
           continue: true,
           ...(noWorkspaceMessage ? { systemMessage: noWorkspaceMessage } : {}),
-          ...(compaction.context ? { hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: cleanBlock(compaction.context) } } : {}),
+          ...(additionalContext ? { hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext } } : {}),
         }));
         return;
       }
@@ -2045,16 +2059,6 @@ ${contextText ? cleanBlock(cleanContent.replace(/\r\n/g, '\n')) : cleanContent}
       // Notification module not available, skip silently
     }
 
-    // Stale-run and run-reconciliation advisories, absorbed from the standalone SessionStart hooks. They run after the main
-    // messages are built, so a slow step drops only its own text and never <session-restore>.
-    const absorbed = await Promise.allSettled([
-      runAbsorbedStep('stale', { stateRoot: omcRoot, sessionId }),
-      runAbsorbedStep('reconcile', { stateRoot: omcRoot }),
-    ]);
-    for (const result of absorbed) {
-      if (result.status === 'fulfilled' && result.value) messages.push(result.value);
-    }
-
     let additionalContext = '';
     if (pendingRestore && pendingRestoreMessage) {
       additionalContext = buildSessionStartAdditionalContext(messages);
@@ -2105,6 +2109,20 @@ ${contextText ? cleanBlock(cleanContent.replace(/\r\n/g, '\n')) : cleanContent}
       }
     } else if (messages.length > 0) {
       additionalContext = buildSessionStartAdditionalContext(messages);
+    }
+
+    // Stale-run and run-reconciliation advisories, absorbed from the standalone SessionStart hooks. They run after the
+    // restore is claimed, so a slow advisory cannot delay the publisher work. Their text is kept only when the whole
+    // context, restore included, still fits, so a slow or failing step drops only its own text.
+    const advisories = await absorbedAdvisoryMessages(omcRoot, sessionId);
+    if (advisories.length > 0) {
+      const withAdvisories = [...messages, ...advisories];
+      const withAdvisoriesContext = buildSessionStartAdditionalContext(withAdvisories);
+      const restoreAbsent = !pendingRestoreMessage || !messages.includes(pendingRestoreMessage);
+      if (restoreAbsent || withAdvisoriesContext.includes(pendingRestoreMessage)) {
+        messages = withAdvisories;
+        additionalContext = withAdvisoriesContext;
+      }
     }
 
     if (messages.length > 0 || userMessages.length > 0) {

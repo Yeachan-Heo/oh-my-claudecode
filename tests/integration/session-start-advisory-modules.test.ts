@@ -95,7 +95,7 @@ describe('stale-run and run-reconciliation advisories used by session-start', ()
     expect(result.status, result.stderr).toBe(0);
     expect(result.signal).toBeNull();
     if (mode === 'skipped') expect(existsSync(startedPath)).toBe(false);
-    else expect(JSON.parse(readFileSync(startedPath, 'utf8'))).toEqual({ restoreAlreadyClaimed: false });
+    else expect(JSON.parse(readFileSync(startedPath, 'utf8'))).toEqual({ restoreAlreadyClaimed: true });
     const output = JSON.parse(result.stdout.trim());
     expect(output.continue).toBe(true);
     expect(output.suppressOutput).not.toBe(true);
@@ -108,6 +108,48 @@ describe('stale-run and run-reconciliation advisories used by session-start', ()
     expect(context).toContain('</session-restore>');
     expect(context.includes('[RUN RECONCILIATION] successful sibling advisory')).toBe(mode !== 'skipped');
     expect(existsSync(restoredPath)).toBe(true);
+  }, 15_000);
+
+  it('reports stale runs from session-start outside a repository', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'omc-session-start-no-workspace-'));
+    fixtures.push(dir);
+    const scripts = join(dir, 'scripts');
+    const home = join(dir, 'home');
+    mkdirSync(home, { recursive: true });
+    cpSync(fileURLToPath(new URL('../../scripts/', import.meta.url)), scripts, { recursive: true });
+    writeFileSync(join(scripts, 'stale-run-reporter.mjs'), `
+      export async function staleRunContext() {
+        return '[STALE RUN] outside-repository advisory';
+      }
+    `);
+    writeFileSync(join(scripts, 'runs-reconciler.mjs'), `
+      export async function runsReconciliationContext() {
+        return null;
+      }
+    `);
+
+    const result = spawnSync(process.execPath, [join(scripts, 'session-start.mjs')], {
+      cwd: dir,
+      input: JSON.stringify({ hook_event_name: 'SessionStart', source: 'startup', session_id: 'outside', cwd: dir }),
+      encoding: 'utf8',
+      timeout: 10_000,
+      env: {
+        PATH: process.env.PATH,
+        HOME: home,
+        USERPROFILE: home,
+        CLAUDE_CONFIG_DIR: join(home, '.claude'),
+        XDG_CONFIG_HOME: join(home, '.config'),
+        OMC_STATE_DIR: join(dir, 'omc-state'),
+        OMC_DISABLE_MULTIREPO: '1',
+        OMC_NOTIFY: '0',
+        OMC_HOOK_BACKGROUND_CHILD: '1',
+      },
+    });
+
+    expect(result.error).toBeUndefined();
+    expect(result.status, result.stderr).toBe(0);
+    const output = JSON.parse(result.stdout.trim());
+    expect(output.hookSpecificOutput.additionalContext).toContain('[STALE RUN] outside-repository advisory');
   }, 15_000);
 
   it('return null when there is nothing to report', async () => {
