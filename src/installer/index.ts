@@ -217,7 +217,7 @@ function quoteShellArg(value: string): string {
   return `"${value.replace(/"/g, '\\"')}"`;
 }
 
-function buildStatusLineCommand(
+export function buildStatusLineCommand(
   nodeBin: string,
   hudScriptPath: string,
   findNodePath?: string,
