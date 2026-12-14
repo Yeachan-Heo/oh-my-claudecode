@@ -627,7 +627,8 @@ def names_guard_file(text, written, named=()):
     anchored = len(parts) == 1
     if anchored:
         literal = re.sub(r'^[\\/]{2}[?.][\\/]UNC[\\/]', '//', literal, flags=re.IGNORECASE)
-        literal = re.sub(r'^[\\/]{2}[?.][\\/]', '', literal)
+        # Only drive letters stand alone; Volume{GUID} needs its namespace for same_file.
+        literal = re.sub(r'^[\\/]{2}[?.][\\/](?=[A-Za-z]:)', '', literal)
     drive = re.match(r'[A-Za-z]:', literal) if anchored else None
     if drive:
         literal = literal[2:]

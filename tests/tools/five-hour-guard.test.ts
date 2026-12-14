@@ -2474,6 +2474,21 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     expect(result.status, result.stderr).toBe(0);
   });
 
+  it('preserves the volume GUID namespace when comparing stream bases with drive outputs', () => {
+    const f = fixture('volume-stream');
+    const result = runPyCode([
+      'import os, runpy, sys',
+      'sys.argv = sys.argv[1:]',
+      'guard = runpy.run_path(sys.argv[0])',
+      String.raw`base = r"\\?\Volume{12345678-1234-1234-1234-123456789abc}\hooks\audit.py"`,
+      'written = [os.path.normcase("C:/hooks/audit.py")]',
+      'guard["stream_colon"].__globals__["same_file"] = lambda a, b: a == base and b == written[0]',
+      'assert guard["stream_colon"](base + ":$STREAM", written)',
+      'assert not guard["stream_colon"](base.replace("audit", "other") + ":$STREAM", written)',
+    ].join('\n'), [GUARD, ...guardArgs(f)]);
+    expect(result.status, result.stderr).toBe(0);
+  });
+
   it('matches extended UNC stream bases against ordinary UNC outputs without accessing a share', () => {
     const f = fixture('unc-stream');
     const result = runPyCode([
