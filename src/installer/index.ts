@@ -1530,10 +1530,6 @@ const REQUIRED_PLUGIN_PAYLOAD_FILES = [
   'hooks/hooks.json',
 ] as const;
 
-const REQUIRED_PLUGIN_COMMAND_FILES = [
-  'commands/omc-setup.md',
-] as const;
-
 function readPluginManifest(root: string): { manifest: Record<string, unknown> | null; errors: string[] } {
   const manifestPath = join(root, '.claude-plugin', 'plugin.json');
   if (!existsSync(manifestPath)) {
@@ -1625,12 +1621,6 @@ function validatePluginSyncPayload(root: string): string[] {
   for (const relPath of REQUIRED_PLUGIN_PAYLOAD_FILES) {
     if (!isRegularFile(join(root, relPath))) {
       errors.push(`Missing required plugin payload file: ${relPath}`);
-    }
-  }
-
-  for (const relPath of REQUIRED_PLUGIN_COMMAND_FILES) {
-    if (!isRegularFile(join(root, relPath))) {
-      errors.push(`Missing required plugin command file: ${relPath}`);
     }
   }
 
