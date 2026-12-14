@@ -1668,10 +1668,11 @@ async function main() {
       const guardMessage = await jevDeliveryGuardAtSessionStart(data);
       const noWorkspaceMessage = boundMessages(cleanBlock([compaction.systemMessage, guardMessage].filter(Boolean).join('\n')));
       // The stale-run and reconciliation advisories read the unscoped state root, as their standalone hooks did outside a repository.
-      const advisoryContext = buildSessionStartAdditionalContext(
-        await absorbedAdvisoryMessages(unscopedOmcRoot, data.session_id || data.sessionId || ''),
-      );
-      const additionalContext = [compaction.context ? cleanBlock(compaction.context) : '', advisoryContext].filter(Boolean).join('\n\n');
+      const advisories = await absorbedAdvisoryMessages(unscopedOmcRoot, data.session_id || data.sessionId || '');
+      const additionalContext = buildSessionStartAdditionalContext([
+        compaction.context ? cleanBlock(compaction.context) : '',
+        ...advisories,
+      ].filter(Boolean));
       if (additionalContext || noWorkspaceMessage) {
         console.log(JSON.stringify({
           continue: true,

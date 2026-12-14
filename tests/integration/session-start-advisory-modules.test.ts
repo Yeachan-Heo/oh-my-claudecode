@@ -111,7 +111,7 @@ describe('stale-run and run-reconciliation advisories used by session-start', ()
     expect(existsSync(restoredPath)).toBe(true);
   }, 15_000);
 
-  it('reports stale runs from session-start outside a repository', () => {
+  it.each(['startup', 'compact'])('budgets stale runs outside a repository on %s', (source) => {
     const dir = mkdtempSync(join(tmpdir(), 'omc-session-start-no-workspace-'));
     fixtures.push(dir);
     const scripts = join(dir, 'scripts');
@@ -120,7 +120,7 @@ describe('stale-run and run-reconciliation advisories used by session-start', ()
     cpSync(fileURLToPath(new URL('../../scripts/', import.meta.url)), scripts, { recursive: true });
     writeFileSync(join(scripts, 'stale-run-reporter.mjs'), `
       export async function staleRunContext() {
-        return '[STALE RUN] outside-repository advisory';
+        return '[STALE RUN] outside-repository advisory' + ' details'.repeat(800);
       }
     `);
     writeFileSync(join(scripts, 'runs-reconciler.mjs'), `
@@ -129,9 +129,14 @@ describe('stale-run and run-reconciliation advisories used by session-start', ()
       }
     `);
 
+    writeFileSync(join(scripts, 'lib', 'jev-compaction-state.mjs'), `
+      export function afterSessionStart() {
+        return { context: 'Jev compaction context' };
+      }
+    `);
     const result = spawnSync(process.execPath, [join(scripts, 'session-start.mjs')], {
       cwd: dir,
-      input: JSON.stringify({ hook_event_name: 'SessionStart', source: 'startup', session_id: 'outside', cwd: dir }),
+      input: JSON.stringify({ hook_event_name: 'SessionStart', source, session_id: 'outside', cwd: dir }),
       encoding: 'utf8',
       timeout: 10_000,
       env: {
@@ -141,6 +146,7 @@ describe('stale-run and run-reconciliation advisories used by session-start', ()
         CLAUDE_CONFIG_DIR: join(home, '.claude'),
         XDG_CONFIG_HOME: join(home, '.config'),
         OMC_STATE_DIR: join(dir, 'omc-state'),
+        OMC_JEV: source === 'compact' ? 'compaction' : '',
         OMC_DISABLE_MULTIREPO: '1',
         OMC_NOTIFY: '0',
         OMC_HOOK_BACKGROUND_CHILD: '1',
@@ -150,7 +156,10 @@ describe('stale-run and run-reconciliation advisories used by session-start', ()
     expect(result.error).toBeUndefined();
     expect(result.status, result.stderr).toBe(0);
     const output = JSON.parse(result.stdout.trim());
-    expect(output.hookSpecificOutput.additionalContext).toContain('[STALE RUN] outside-repository advisory');
+    const context = output.hookSpecificOutput.additionalContext;
+    expect(context).toContain('[STALE RUN] outside-repository advisory');
+    if (source === 'compact') expect(context).toMatch(/^Jev compaction context/);
+    expect(context.length).toBeLessThanOrEqual(6000);
   }, 15_000);
 
   it('return null when there is nothing to report', async () => {
