@@ -1,7 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 
 import type { GitFixture } from './helpers/git-fixture.js';
 import { createMergeFixture, hasExited } from './helpers/merge-fixture.js';
@@ -585,31 +586,38 @@ describe('Team drain Git hook configuration', () => {
     expect(ancestryStatus(sha)).toBe(0);
   }, 15000);
 
-  it.skipIf(process.platform !== 'linux').each([false, true])('reclaims only owned nested shallow fetch locks (replacement: %s)', async replacement => {
+  it.skipIf(process.platform !== 'linux' && process.platform !== 'win32').each([false, true])('reclaims only owned nested shallow fetch locks (replacement: %s)', async replacement => {
     const { repoRoot, leaderBranch } = config;
     git(repoRoot, 'commit', '--allow-empty', '-qm', 'second generation');
     const clone = join(repoRoot, '..', 'shallow');
     const merger = join(repoRoot, '..', 'shallow-merger');
-    git(repoRoot, 'clone', '--depth=1', `file://${repoRoot}`, clone);
+    git(repoRoot, 'clone', '--depth=1', pathToFileURL(repoRoot).href, clone);
     git(clone, 'worktree', 'add', '--force', merger, leaderBranch);
     const hooks = join(clone, '.git/hooks');
     const lock = join(clone, '.git/shallow.lock');
     const blocker = join(hooks, 'block-pack');
-    writeFileSync(blocker, '#!/bin/sh\ntouch "$0.ready"\nsleep 6\n', { mode: 0o755 });
+    writeFileSync(blocker, '#!/bin/sh\ntouch "$0.ready"\nsleep 60\n', { mode: 0o755 });
     const hook = join(hooks, 'post-index-change');
     writeFileSync(hook, [
       '#!/bin/sh',
-      `git fetch --deepen=1 --upload-pack="git -c uploadpack.packObjectsHook=${blocker} upload-pack" origin ${leaderBranch} &`,
+      `git fetch --deepen=1 --upload-pack="git -c uploadpack.packObjectsHook='${blocker.replaceAll('\\', '/')}' upload-pack" origin ${leaderBranch} &`,
       'fetch=$!',
-      `while ! test -f "${blocker}.ready"; do kill -0 "$fetch" || exit 1; sleep .01; done`,
-      'kill -STOP "$fetch"',
+      `while ! test -f "${blocker.replaceAll('\\', '/')}.ready"; do kill -0 "$fetch" || exit 1; sleep .01; done`,
+      // Windows Job termination is already forced; Git Bash has no SIGSTOP.
+      process.platform === 'win32' ? ':' : 'kill -STOP "$fetch"',
       'wait "$fetch"',
     ].join('\n'), { mode: 0o755 });
-    const runner = createDrainGit(Date.now() + 2000, merger, `refs/heads/${leaderBranch}`);
+    const runner = createDrainGit(Date.now() + (process.platform === 'win32' ? 15000 : 2000), merger, `refs/heads/${leaderBranch}`);
     try {
       await expect(runner.git(merger, 'read-tree', 'HEAD')).rejects.toBeInstanceOf(DrainTimeout);
       expect(existsSync(blocker + '.ready')).toBe(true);
       expect(existsSync(lock)).toBe(true);
+      const dir = git(merger, 'rev-parse', '--absolute-git-dir');
+      const reservation = JSON.parse(readFileSync(join(dir, 'index.lock'), 'utf8')).name;
+      const pinned = statSync(join(dir, reservation, 'shallow.lock'), { bigint: true });
+      const owned = statSync(lock, { bigint: true });
+      expect(pinned.ino).toBe(owned.ino);
+      expect(pinned.dev).toBe(owned.dev);
       if (replacement) {
         unlinkSync(lock);
         writeFileSync(lock, 'other fetch');
@@ -623,7 +631,33 @@ describe('Team drain Git hook configuration', () => {
     }
     expect(existsSync(lock)).toBe(false);
     git(clone, 'fetch', '--deepen=1', 'origin', leaderBranch);
-  }, 10000);
+  }, 30000);
+
+  it.skipIf(process.platform !== 'win32')('does not pin a foreign shallow lock read by a cancelled Windows hook', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const merger = join(repoRoot, '..', 'foreign-shallow-merger');
+    git(repoRoot, 'worktree', 'add', '--force', merger, leaderBranch);
+    const lock = join(repoRoot, '.git/shallow.lock');
+    writeFileSync(lock, 'other fetch');
+    const hook = installGitHook('post-index-change', [
+      `exec 3<"${lock.replaceAll('\\', '/')}"`,
+      'touch "$0.ready"',
+      'sleep 60',
+    ].join('\n'));
+    const runner = createDrainGit(Date.now() + 15000, merger, `refs/heads/${leaderBranch}`);
+    // The writable owner is outside the Job; its hook only holds a reader.
+    const foreign = openSync(lock, 'r+');
+    try {
+      await expect(runner.git(merger, 'read-tree', 'HEAD')).rejects.toBeInstanceOf(DrainTimeout);
+      expect(existsSync(hook + '.ready')).toBe(true);
+      const dir = git(merger, 'rev-parse', '--absolute-git-dir');
+      const reservation = JSON.parse(readFileSync(join(dir, 'index.lock'), 'utf8')).name;
+      expect(existsSync(join(dir, reservation, 'shallow.lock'))).toBe(false);
+    } finally {
+      try { await runner.dispose(); } finally { closeSync(foreign); }
+    }
+    expect(readFileSync(lock, 'utf8')).toBe('other fetch');
+  }, 30000);
 
   it('suppresses automatic maintenance in a fetch launched by a merge hook', async () => {
     const { repoRoot } = config;

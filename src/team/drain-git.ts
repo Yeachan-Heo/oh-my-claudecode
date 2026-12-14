@@ -1,11 +1,11 @@
 import { exited, registerWriter, reservationExited } from './drain-process.js';
-import { addSubtreeCandidates } from './drain-subtree.js';
+import { addDirectoryRenameCandidates, addSubtreeCandidates } from './drain-subtree.js';
 import { nestedIndexCapture, releaseNestedIndex } from './drain-nested-index.js';
 import { currentStrictProcessStartIdentity } from './team-owner-epoch.js';
 import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import {
   copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync,
-  renameSync, rmSync, statSync, unlinkSync, writeFileSync,
+  opendirSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync,
 } from 'node:fs';
 import { hostname } from 'node:os';
 import { basename, dirname, join, resolve, sep } from 'node:path';
@@ -16,10 +16,17 @@ import { killProcessTree } from '../platform/process-utils.js';
 export class DrainTimeout extends Error {}
 export type DrainGit = (cwd: string, ...args: string[]) => Promise<string>;
 
-function recoverDrainIndex(scratch: string, dir: string, activeMerger?: string): void {
+function remaining(deadline: number): number {
+  const ms = deadline - Date.now();
+  if (ms <= 0) throw new DrainTimeout();
+  return ms;
+}
+
+function recoverDrainIndex(scratch: string, dir: string, activeMerger?: string, deadline = Infinity): void {
   // An interrupted drain from a private Git directory may still have its
   // split-index backing files there. New drains use the worktree's own files.
   for (const entry of readdirSync(scratch, { withFileTypes: true })) {
+    remaining(deadline);
     if (!entry.isFile() || !/^sharedindex\.(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(entry.name)) continue;
     const target = join(dir, entry.name);
     if (!existsSync(target)) linkSync(join(scratch, entry.name), target);
@@ -28,7 +35,7 @@ function recoverDrainIndex(scratch: string, dir: string, activeMerger?: string):
   if (existsSync(journal)) {
     const { base, candidates } = JSON.parse(readFileSync(journal, 'utf8'));
     const merger = activeMerger ?? dirname(resolve(dir, readFileSync(join(dir, 'gitdir'), 'utf8').trimEnd()));
-    if (!recoverCheckout(scratch, merger, base, candidates, activeMerger ? 100 : 5000)) {
+    if (!recoverCheckout(scratch, merger, base, candidates, activeMerger ? 100 : 5000, deadline)) {
       // Leave the journal and private index intact for the next restart.
       throw new Error('Cannot verify interrupted checkout index');
     }
@@ -420,17 +427,26 @@ function captureBatches(scratch: string, leader: string, deadline: number, budge
   }
 }
 
-function releaseRefPins(scratch: string, prefix = 'refs'): void {
+function releaseRefPins(scratch: string, deadline: number, prefix = 'refs'): void {
   const directory = join(scratch, prefix);
   if (!lstatSync(directory, { throwIfNoEntry: false })?.isDirectory()) return;
-  for (const entry of readdirSync(directory, { withFileTypes: true })) {
-    const name = `${prefix}/${entry.name}`;
-    if (entry.isDirectory()) releaseRefPins(scratch, name);
-    if (!entry.isFile() || !name.endsWith('.lock')) continue;
-    const dir = dirname(scratch);
-    const root = /^refs\/(bisect|worktree|rewritten)\//.test(name) ? dir : commonDir(dir);
-    const lock = checkoutFile(root, name);
-    if (lock && sameFile(join(scratch, name), lock)) unlinkSync(lock);
+  const entries = opendirSync(directory);
+  try {
+    for (let entry; (entry = entries.readSync());) {
+      remaining(deadline);
+      const name = `${prefix}/${entry.name}`;
+      if (entry.isDirectory()) releaseRefPins(scratch, deadline, name);
+      if (!entry.isFile() || !name.endsWith('.lock')) continue;
+      const dir = dirname(scratch);
+      const root = /^refs\/(bisect|worktree|rewritten)\//.test(name) ? dir : commonDir(dir);
+      const lock = checkoutFile(root, name);
+      const pin = join(scratch, name);
+      if (lock && sameFile(pin, lock)) unlinkSync(lock);
+      // Consume completed pins so the next claimant resumes at remaining locks.
+      unlinkSync(pin);
+    }
+  } finally {
+    entries.closeSync();
   }
 }
 
@@ -470,13 +486,14 @@ function captureShallowLock(scratch: string, group: number): void {
 }
 
 // The exclusive link to our owner record reserves Git's index.lock name.
-function releaseReservation(scratch: string, leaderLock?: string): void {
+function releaseReservation(scratch: string, leaderLock?: string, deadline = Infinity): void {
   const owner = join(scratch, 'owner');
   const lock = join(dirname(scratch), 'index.lock');
   if (sameFile(owner, lock)) {
     if (leaderLock) {
       releaseNestedIndex(scratch, commonDir(dirname(scratch)));
-      releaseRefPins(scratch);
+      releaseRefPins(scratch, deadline);
+      remaining(deadline);
       for (const name of ['packed-refs.new', 'packed-refs.lock', 'shallow.lock']) {
         const path = join(commonDir(dirname(scratch)), name);
         if (sameFile(join(scratch, name), path)) unlinkSync(path);
@@ -499,7 +516,7 @@ function commonDir(dir: string): string {
   return resolve(dir, readFileSync(join(dir, 'commondir'), 'utf8').trim());
 }
 
-export function recoverDrainReservation(dir: string, leaderRef: string): void {
+export function recoverDrainReservation(dir: string, leaderRef: string, deadline = Infinity): void {
   const lock = join(dir, 'index.lock');
   const stat = lstatSync(lock, { throwIfNoEntry: false });
   if (!stat?.isFile() || stat.nlink < 2 || stat.size > 1024) return;
@@ -529,12 +546,15 @@ export function recoverDrainReservation(dir: string, leaderRef: string): void {
     const claim = join(scratch, `recovering-${process.pid}${suffix}`);
     renameSync(source, claim);
     try {
-      if (existsSync(join(scratch, 'index'))) recoverDrainIndex(scratch, dir);
-      releaseReservation(scratch, join(commonDir(dir), leaderRef + '.lock'));
-    } catch {
+      remaining(deadline);
+      if (existsSync(join(scratch, 'index'))) recoverDrainIndex(scratch, dir, undefined, deadline);
+      releaseReservation(scratch, join(commonDir(dir), leaderRef + '.lock'), deadline);
+    } catch (error) {
       renameSync(claim, child); // Allow a retry in this same runtime.
+      throw error;
     }
-  } catch {
+  } catch (error) {
+    if (error instanceof DrainTimeout) throw error;
     // An unrecognized lock or an unverifiable owner is never ours to remove.
   }
 }
@@ -556,9 +576,10 @@ function checkoutFile(root: string, name: string): string | undefined {
 
 // A cancelled smudge can leave new files on disk before Git installs the
 // index. Move those paths out of the way, retaining any concurrent edits.
-function setAsideCheckout(merger: string, additions: string[]): void {
+function setAsideCheckout(merger: string, additions: string[], deadline: number): void {
   let saved: string | undefined;
   for (const name of additions) {
+    remaining(deadline);
     const path = checkoutFile(merger, name);
     if (!path) continue;
     const stat = lstatSync(path, { throwIfNoEntry: false });
@@ -571,7 +592,7 @@ function setAsideCheckout(merger: string, additions: string[]): void {
   if (saved) console.warn(`[team/merge-orchestrator] Interrupted checkout files preserved in ${saved}`);
 }
 
-function recoverCheckout(scratch: string, merger: string, base: string, candidates: string[], timeout: number): boolean {
+function recoverCheckout(scratch: string, merger: string, base: string, candidates: string[], timeout: number, deadline: number): boolean {
   // Refreshing stat data may rewrite the index before checkout. For sets too
   // large for Windows argv, query additions relative to the verified base.
   const query = Buffer.byteLength(candidates.join('\0')) + candidates.length * 3 < 24_000
@@ -579,12 +600,12 @@ function recoverCheckout(scratch: string, merger: string, base: string, candidat
     : ['diff-index', '--cached', '--no-renames', '--name-only', '--diff-filter=A', '-z', base, '--'];
   const files = spawnSync('git', ['-c', 'core.fsmonitor=false', ...query], {
     cwd: merger, env: { ...process.env, GIT_OPTIONAL_LOCKS: '0', GIT_TERMINAL_PROMPT: '0', GIT_INDEX_FILE: join(scratch, 'index') },
-    encoding: 'utf8', windowsHide: true, timeout, killSignal: 'SIGKILL',
+    encoding: 'utf8', windowsHide: true, timeout: Math.min(timeout, remaining(deadline)), killSignal: 'SIGKILL',
     maxBuffer: 16 * 1024 * 1024,
   });
   if (files.error || files.status !== 0) return false;
   const tracked = new Set(files.stdout.split('\0'));
-  setAsideCheckout(merger, candidates.filter(name => !tracked.has(name)));
+  setAsideCheckout(merger, candidates.filter(name => !tracked.has(name)), deadline);
   return true;
 }
 
@@ -662,7 +683,7 @@ export function createDrainGit(deadline: number, mergerPath: string, leaderRef: 
     if (proxy) argv.push('-c', 'include.path=' + proxy.scope);
     // Both the legacy conflict preview and checkout recovery can list more
     // paths than the runners' bounded stdout. Git commands run serially.
-    const paths = indexDir && args[0] === 'diff' && args[1] === '--name-only'
+    const paths = indexDir && args[0] === 'diff' && ['--name-only', '--name-status'].includes(args[1])
       ? join(indexDir, 'diff-paths') : undefined;
     if (paths) argv.push('diff', `--output=${paths.split(sep).join('/')}`, ...args.slice(1));
     else argv.push(...args);
@@ -755,6 +776,7 @@ exec git "$@"`;
         if (name) candidates.add(name);
       }
     }
+    if (!tree) await addDirectoryRenameCandidates(run, mergerPath, leaderSha, workerSha, candidates, deadline);
     await addSubtreeCandidates(run, mergerPath, leaderRef, leaderSha, workerSha, candidates, deadline);
     checkoutBase = leaderSha;
     additions = [...candidates];
@@ -770,7 +792,8 @@ exec git "$@"`;
     if (!scratch && cwd === mergerPath && (args[0] === 'reset' || args[0] === 'read-tree')) {
       const dir = await run(cwd, ['rev-parse', '--absolute-git-dir']);
       const common = commonDir(dir);
-      recoverDrainReservation(dir, leaderRef);
+      recoverDrainReservation(dir, leaderRef, deadline);
+      remaining(deadline);
       const temp = mkdtempSync(join(dir, 'omc-drain-'));
       try {
         const owner = join(temp, 'owner');

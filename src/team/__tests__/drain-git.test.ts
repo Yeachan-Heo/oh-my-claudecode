@@ -10,6 +10,7 @@ import type { GitFixture } from './helpers/git-fixture.js';
 import { createMergeFixture, hasExited } from './helpers/merge-fixture.js';
 import type { OrchestratorConfig } from '../merge-orchestrator.js';
 import { startWindowsDrainGit } from '../windows-drain-git.js';
+import { DrainTimeout, recoverDrainReservation } from '../drain-git.js';
 
 describe('Team drain Git operations', () => {
   const { setup, cleanup, start, drain, ancestryStatus, events, git, commit, installGitHook } = createMergeFixture();
@@ -302,6 +303,39 @@ describe('Team drain Git operations', () => {
     expect(await drain(handle)).toEqual({ unmerged: [{ workerName: 'worker-1', reason: 'git-error' }] });
     expect(existsSync(veto + '.called')).toBe(true);
     expect(ancestryStatus(sha)).toBe(1);
+  });
+
+  it('resumes partial ref pin recovery after exhausting the new drain budget', async () => {
+    const initial = await start();
+    const merger = initial.getState().mergerWorktreePath;
+    await drain(initial);
+    const dir = git(merger, 'rev-parse', '--absolute-git-dir');
+    const name = 'omc-drain-ABC123';
+    const scratch = join(dir, name);
+    const pins = join(scratch, 'refs', 'worktree');
+    const locks = join(dir, 'refs', 'worktree');
+    mkdirSync(pins, { recursive: true });
+    mkdirSync(locks, { recursive: true });
+    const pid = spawnSync('git', ['--version']).pid;
+    writeFileSync(join(scratch, 'owner'), JSON.stringify({ host: hostname(), pid, name }));
+    writeFileSync(join(scratch, 'git-pid'), String(pid));
+    linkSync(join(scratch, 'owner'), join(dir, 'index.lock'));
+    for (let i = 0; i < 50; i++) {
+      writeFileSync(join(locks, `${i}.lock`), '');
+      linkSync(join(locks, `${i}.lock`), join(pins, `${i}.lock`));
+    }
+    const clock = vi.spyOn(Date, 'now').mockImplementation(() => 50 - readdirSync(pins).length);
+    try {
+      expect(() => recoverDrainReservation(dir, 'refs/heads/main', 10)).toThrow(DrainTimeout);
+    } finally {
+      clock.mockRestore();
+    }
+    expect(readdirSync(pins)).toHaveLength(40);
+    expect(existsSync(join(dir, 'index.lock'))).toBe(true);
+    expect(existsSync(join(scratch, 'git-pid'))).toBe(true);
+    recoverDrainReservation(dir, 'refs/heads/main');
+    expect(readdirSync(locks)).toHaveLength(0);
+    expect(existsSync(join(dir, 'index.lock'))).toBe(false);
   });
 
   it('recovers interrupted checkout candidates on restart without moving tracked or unrelated files', async () => {

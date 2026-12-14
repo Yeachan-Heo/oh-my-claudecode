@@ -15,6 +15,7 @@ using System.Runtime.InteropServices;
 public static class DrainJob {
     public static IntPtr Job;
     public static string Scratch;
+    static int stopping;
     [StructLayout(LayoutKind.Sequential)]
     public struct FileInfo {
         public uint attributes, createdLow, createdHigh, accessedLow, accessedHigh, writtenLow, writtenHigh;
@@ -53,6 +54,7 @@ public static class DrainJob {
             try {
                 if (!QueryInformationJobObject(Job, 3, members, bytes, IntPtr.Zero)) return;
                 int count = Marshal.ReadInt32(members, 4);
+                if (count < 0 || count > (bytes - 8) / IntPtr.Size) return;
                 for (int i = 0; i < count; i++) {
                     IntPtr process = OpenProcess(0x440, false, unchecked((uint)Marshal.ReadIntPtr(members, 8 + i * IntPtr.Size).ToInt64()));
                     if (process == IntPtr.Zero) continue;
@@ -65,12 +67,14 @@ public static class DrainJob {
                         try {
                             int status = NtQueryInformationProcess(process, 51, handles, capacity, out needed);
                             if (status < 0 && needed > capacity && needed <= 16777216) {
-                                handles = Marshal.ReAllocHGlobal(handles, new IntPtr(needed));
-                                status = NtQueryInformationProcess(process, 51, handles, needed, out needed);
+                                capacity = needed;
+                                handles = Marshal.ReAllocHGlobal(handles, new IntPtr(capacity));
+                                status = NtQueryInformationProcess(process, 51, handles, capacity, out needed);
                             }
                             if (status < 0) continue;
                             long total = Marshal.ReadIntPtr(handles).ToInt64();
                             int stride = 3 * IntPtr.Size + 16;
+                            if (total < 0 || total > (capacity - 2 * IntPtr.Size) / stride) continue;
                             for (long h = 0; h < total; h++) {
                                 int offset = checked(2 * IntPtr.Size + (int)h * stride);
                                 if ((Marshal.ReadInt32(handles, offset + 3 * IntPtr.Size) & 6) == 0) continue; // FILE_WRITE_DATA / FILE_APPEND_DATA
@@ -110,6 +114,9 @@ public static class DrainJob {
         }
     }
     static void Stop() {
+        // Runtime exit and explicit cancellation can arrive together. Only the
+        // capturing watcher may close the Job, while its writers still exist.
+        if (System.Threading.Interlocked.Exchange(ref stopping, 1) != 0) return;
         try { CaptureShallow(); } catch { /* Preserve unproven locks. */ }
         System.Diagnostics.Process.GetCurrentProcess().Kill();
     }

@@ -22,6 +22,55 @@ describe('Team drain Git POSIX crash recovery', () => {
   });
   afterEach(cleanup);
 
+  it.skipIf(process.platform === 'win32')('recovers directory-renamed checkout paths without a merge-tree preview and permits retry', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const worker = fixture.workers[0];
+    mkdirSync(join(repoRoot, 'old'));
+    git(repoRoot, 'mv', 'README.md', 'old/README.md');
+    git(repoRoot, 'commit', '-qm', 'Create shared directory');
+    git(worker.worktreePath, 'reset', '--hard', leaderBranch);
+    git(repoRoot, 'mv', 'old', 'new');
+    git(repoRoot, 'commit', '-qm', 'Rename directory on leader');
+    git(repoRoot, 'config', 'merge.directoryRenames', 'true');
+    await fixture.commitFile(worker.name, 'old/a-first.txt', 'first\n');
+    const sha = await fixture.commitFile(worker.name, 'old/z-last.bin', 'last\n');
+    const merger = join(repoRoot, '..', 'directory-rename-merger');
+    git(repoRoot, 'worktree', 'add', '--force', merger, leaderBranch);
+    const base = git(merger, 'rev-parse', 'HEAD');
+    writeFileSync(join(merger, '.gitattributes'), 'z-last.bin filter=slow\n');
+    writeFileSync(join(merger, 'new/unrelated.txt'), 'keep before\n');
+    git(merger, 'config', 'filter.slow.smudge',
+      'cat; cp new/a-first.txt observed && echo keep-during > unrelated-during.txt && sleep 5');
+    const runner = createDrainGit(Date.now() + 1500, merger, `refs/heads/${leaderBranch}`);
+    try {
+      await runner.git(merger, 'read-tree', 'HEAD');
+      // Git before 2.38 cannot supply a merge-tree --write-tree preview.
+      await runner.prepareCheckout(base, undefined, sha);
+      await expect(runner.git(merger, 'merge', '--no-ff', '--no-edit', sha)).rejects.toBeInstanceOf(DrainTimeout);
+    } finally {
+      await runner.dispose();
+    }
+    expect(readFileSync(join(merger, 'observed'), 'utf8')).toBe('first\n');
+    expect(existsSync(join(merger, 'new/a-first.txt'))).toBe(false);
+    expect(existsSync(join(merger, 'new/z-last.bin'))).toBe(false);
+    expect(readFileSync(join(merger, 'new/unrelated.txt'), 'utf8')).toBe('keep before\n');
+    expect(readFileSync(join(merger, 'unrelated-during.txt'), 'utf8')).toBe('keep-during\n');
+    expect(git(merger, 'rev-parse', 'HEAD')).toBe(base);
+
+    git(merger, 'config', 'filter.slow.smudge', 'cat');
+    const retry = createDrainGit(Date.now() + 5000, merger, `refs/heads/${leaderBranch}`);
+    try {
+      await retry.git(merger, 'read-tree', 'HEAD');
+      await retry.prepareCheckout(base, undefined, sha);
+      await retry.git(merger, 'merge', '--no-ff', '--no-edit', sha);
+    } finally {
+      await retry.dispose();
+    }
+    expect(readFileSync(join(merger, 'new/a-first.txt'), 'utf8')).toBe('first\n');
+    expect(readFileSync(join(merger, 'new/z-last.bin'), 'utf8')).toBe('last\n');
+    expect(ancestryStatus(sha)).toBe(0);
+  }, 15000);
+
   it.skipIf(process.platform === 'win32').each([
     '-Xsubtree=subdir',
     '-X subtree=subdir',
