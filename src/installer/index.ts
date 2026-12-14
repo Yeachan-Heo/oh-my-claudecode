@@ -1507,6 +1507,7 @@ export function getInstalledOmcPluginRoots(): string[] {
 const PLUGIN_SYNC_PAYLOAD = [
   'dist',
   'bridge',
+  'bin',
   'hooks',
   'scripts',
   'skills',
