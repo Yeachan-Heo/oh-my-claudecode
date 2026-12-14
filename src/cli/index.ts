@@ -1685,12 +1685,22 @@ export function buildProgram(): Command {
   return program;
 }
 
-// Parse arguments — skipped only when an importing test explicitly opts out
-// via OMC_CLI_SKIP_PARSE. We do NOT key off process.env.VITEST because the
-// CLI is also spawned as a child process from tests (e.g. cli-boot.test.ts),
-// and child processes inherit VITEST from the parent vitest worker, which
-// would cause the CLI to silently exit with no output.
-if (!process.env.OMC_CLI_SKIP_PARSE) {
+// `--hook=<type>` goes to the hook bridge before Commander runs, so it works
+// without OMC_CLI_SKIP_PARSE, also inside a Claude Code session (where launch
+// refuses to run). The symbol tells the bridge not to auto-start main() again.
+const hookArg = process.argv.slice(2).find((a) => a.startsWith('--hook='));
+if (hookArg) {
+  (globalThis as unknown as Record<symbol, unknown>)[Symbol.for('omc.hookViaCli')] = true;
+  import('../hooks/bridge.js').then((m) => m.main()).catch((e) => {
+    console.error('[hook-bridge] Fatal error:', e);
+    process.exit(1);
+  });
+} else if (!process.env.OMC_CLI_SKIP_PARSE) {
+  // Parse arguments — skipped only when an importing test explicitly opts out
+  // via OMC_CLI_SKIP_PARSE. We do NOT key off process.env.VITEST because the
+  // CLI is also spawned as a child process from tests (e.g. cli-boot.test.ts),
+  // and child processes inherit VITEST from the parent vitest worker, which
+  // would cause the CLI to silently exit with no output.
   try {
     program.parse();
   } catch (error) {
