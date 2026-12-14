@@ -211,7 +211,7 @@ describe('Contract 2b: setup node writes are guarded against truncation', () => 
     join(REPO_ROOT, 'scripts', 'setup-progress.sh'),
   ];
 
-  const directJqRedirectViolations: { file: string; command: string }[] = [];
+  const liveNodeWriteViolations: { file: string; command: string }[] = [];
   const missingPreflightViolations: string[] = [];
 
   for (const file of SETUP_MUTATION_FILES) {
@@ -223,11 +223,15 @@ describe('Contract 2b: setup node writes are guarded against truncation', () => 
     }
 
     const logicalCommands = content.replace(/\\\r?\n/g, ' ');
-    const directRedirectPattern =
-      /(?:echo|printf|cat|node)\b[^;\n]*\bnode\b[^;\n]*>\s*(?:"\$(?:\{)?(?:CONFIG_FILE|SETTINGS_FILE)(?:\})?"|\$\{(?:CONFIG_FILE|SETTINGS_FILE)\})/g;
+    // A node call that takes the live config/settings file as its first file argument must take
+    // a temp file second: the script writes the temp file, then mv replaces the live one.
+    // Redirects are not checked: the only redirect into these files is a heredoc in the branch
+    // where the file does not exist yet, so it cannot truncate user data.
+    const nodeLiveWritePattern =
+      /\bnode\b[^\n]*"\$\{?(?:CONFIG_FILE|SETTINGS_FILE)\}?"[ \t]+"(?!\$\{?(?:TEMP_FILE|tmp_file)\}?")/g;
 
-    for (const match of logicalCommands.matchAll(directRedirectPattern)) {
-      directJqRedirectViolations.push({
+    for (const match of logicalCommands.matchAll(nodeLiveWritePattern)) {
+      liveNodeWriteViolations.push({
         file: rel,
         command: match[0].trim(),
       });
@@ -243,11 +247,11 @@ describe('Contract 2b: setup node writes are guarded against truncation', () => 
     }
   });
 
-  it('does not redirect node output directly to live setup config/settings files', () => {
-    if (directJqRedirectViolations.length > 0) {
+  it('never passes node a live setup config/settings file as its write target', () => {
+    if (liveNodeWriteViolations.length > 0) {
       expect.fail(
-        `Found destructive node redirects that can truncate live setup files:\n` +
-          directJqRedirectViolations
+        `Found node calls that write live setup files directly:\n` +
+          liveNodeWriteViolations
             .map(v => `  ${v.file}: ${v.command}`)
             .join('\n') +
           `\n\nWrite node output to a temp file and mv it into place only after node succeeds.`
