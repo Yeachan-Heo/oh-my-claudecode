@@ -189,7 +189,7 @@ Environment:
  * Interop command - Split-pane tmux session with OMC and OMX
  */
 program
-  .command('interop')
+  .command('interop', { hidden: true })
   .description('Launch split-pane tmux session with Claude Code (OMC) and Codex (OMX)')
   .addHelpText('after', `
 Requirements:
@@ -691,7 +691,7 @@ Examples:
  * Info command - Show system information
  */
 program
-  .command('info')
+  .command('info', { hidden: true })
   .description('Show system and agent information')
   .addHelpText('after', `
 Examples:
@@ -738,7 +738,7 @@ Examples:
  * Test command - Test prompt enhancement
  */
 program
-  .command('test-prompt <prompt>')
+  .command('test-prompt <prompt>', { hidden: true })
   .description('Test how a prompt would be enhanced')
   .addHelpText('after', `
 Examples:
@@ -845,7 +845,7 @@ Examples:
  * Called automatically after npm install to ensure hooks/settings are updated with NEW code
  */
 program
-  .command('update-reconcile')
+  .command('update-reconcile', { hidden: true })
   .description('Internal: Reconcile runtime state after update (called by update command)')
   .option('-v, --verbose', 'Show detailed output')
   .option('--skip-grace-period', 'Bypass 24h grace period for cache purge')
@@ -1652,7 +1652,7 @@ program
  * Read-only eligibility check + generated closure inventory. Never deletes files.
  */
 program
-  .command('alias-retirement')
+  .command('alias-retirement', { hidden: true })
   .description('Alias retirement verifier and generated-closure inventory (issue #3711)')
   .helpOption(false)
   .allowUnknownOption(true)

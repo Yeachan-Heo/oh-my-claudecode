@@ -68,6 +68,28 @@ describe('CLI runtime boot', () => {
     expect(result.trim()).toMatch(/^\d+\.\d+\.\d+/);
   });
 
+  it('omc --help omits hidden internal and unreferenced commands', () => {
+    const result = execFileSync('node', [CLI_ENTRY, '--help'], {
+      timeout: 10_000,
+      encoding: 'utf-8',
+      env: { ...process.env, NODE_NO_WARNINGS: '1' },
+    });
+
+    for (const name of ['info', 'test-prompt', 'update-reconcile', 'interop', 'alias-retirement']) {
+      expect(result).not.toMatch(new RegExp(`^  ${name}(\\s|$)`, 'm'));
+    }
+  });
+
+  it('omc info still runs when hidden from help', () => {
+    const result = execFileSync('node', [CLI_ENTRY, 'info'], {
+      timeout: 30_000,
+      encoding: 'utf-8',
+      env: { ...process.env, NODE_NO_WARNINGS: '1' },
+    });
+
+    expect(result).toContain('System Information');
+  });
+
   it('omc --madmax does not throw duplicate command error', () => {
     // --madmax maps to --dangerously-skip-permissions for claude launch.
     // In test env, claude binary isn't available so it may fail for other reasons,
