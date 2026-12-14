@@ -2353,6 +2353,9 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
       '    except guard["ScanIncomplete"]: pass',
       '    else: raise AssertionError(escape)',
       `assert tokens(r"python.exe $'C:/hooks/\\u0063af\\xc3\\xa9.py'") == ["python.exe", "C:/hooks/café.py"]`,
+      `nested = tokens("dash.exe -c \\"C:/Python/python.exe \\\\$'hooks/audit.py'\\"")[-1]`,
+      `assert "$hooks/audit.py" in tokens(nested, quoted=True), nested`,
+      `assert "$hooks/audit.py" in tokens("C:/Python/python.exe $'hooks/audit.py'", quoted=True)`,
     ].join('\n'), [GUARD, ...guardArgs(f)]);
     expect(result.status, result.stderr).toBe(0);
   });
@@ -2368,6 +2371,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
       '    open(out, "w").close()',
       '    os.link(out, os.path.join(directory, "alias.py"))',
       '    written = [guard["path_key"](out)]',
+      '    assert guard["stream_colon"]("alias.py:$STREAM", written)',
       '    assert guard["stream_colon"]("alias.py:$STREAM", written, [directory])',
       '    assert guard["stream_colon"]("$HOOKDIR/alias.py:$STREAM", written)',
       '    assert not guard["stream_colon"]("other.py:$STREAM", written, [directory])',
@@ -2404,6 +2408,8 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
       'check = guard["stream_colon"]',
       'check.__globals__["path_key"] = ntpath.normcase',
       'check.__globals__["same_file"] = lambda a, b: ntpath.normcase(a) == b',
+      'assert guard["path_entries"]("/c") == ["C:/"]',
+      'assert check("/c:$STREAM", [ntpath.normcase("C:/audit.py")])',
       'for out in ("C:/c/hooks/audit.py", "C:/hooks/audit.py"):',
       '    assert check("/c/hooks/audit.py:$STREAM", [ntpath.normcase(out)]), out',
       'assert not check("/c/hooks/audit.py:$STREAM", [ntpath.normcase("C:/hooks/other.py")])',
