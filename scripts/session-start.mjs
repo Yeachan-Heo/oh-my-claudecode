@@ -16,6 +16,8 @@ import { resolveOmcStateRoot } from './lib/state-root.mjs';
 import { pathIdentity, publishCacheOccupancy, readOccupiedPluginRoots } from './lib/cache-occupancy.mjs';
 import { loadContextText } from './lib/context-text-loader.mjs';
 import { isTruthyProviderFlag } from './lib/provider-env-helpers.mjs';
+import { staleRunContext } from './stale-run-reporter.mjs';
+import { runsReconciliationContext } from './runs-reconciler.mjs';
 
 // Detached update-cache refresh: argv flag and the child's overall deadline.
 const REFRESH_UPDATE_CACHE_FLAG = '--refresh-update-cache';
@@ -135,6 +137,7 @@ const POST_TOOL_FAILURE_PROCESS_PROBE_MAX_MS = 2000;
 const SESSION_START_HOOK_TIMEOUT_MS = 5000;
 const SESSION_START_OCCUPANCY_PROBE_MAX_MS = 2000;
 const SESSION_START_OUTPUT_RESERVE_MS = 750;
+const ABSORBED_STEP_BUDGET_MS = 1000;
 const POST_TOOL_FAILURE_DEFERRED_WAIT_MS = 30_000;
 const POST_TOOL_FAILURE_LOCK_RETRY_MS = 50;
 const DEFERRED_TOOL_FAILURE_CLEANUP_FLAG = '--purge-legacy-tool-failure-state';
@@ -1583,6 +1586,26 @@ const cleanHost = (text, max) => (contextText ? contextText.cleanHostText(text, 
 // block-wide cleaning would neutralize, and the joined text is bounded.
 const boundMessages = (text) => (contextText ? contextText.capText(text, contextText.HOOK_OUTPUT_MAX_CHARS) : text);
 
+// Runs one advisory step absorbed from a standalone SessionStart hook. The step gets its own budget, and it is skipped when
+// the session-start deadline leaves less than the output reserve plus that budget. A step that fails or runs past its budget
+// adds no text; the messages already built still go out.
+const ABSORBED_STEP_TIMED_OUT = Symbol('absorbed-step-timed-out');
+async function runAbsorbedStep(sessionStartDeadline, step) {
+  if (sessionStartDeadline - Date.now() < SESSION_START_OUTPUT_RESERVE_MS + ABSORBED_STEP_BUDGET_MS) {
+    return { value: null, timedOut: false };
+  }
+  let timer;
+  const budget = new Promise((resolve) => {
+    timer = setTimeout(() => resolve(ABSORBED_STEP_TIMED_OUT), ABSORBED_STEP_BUDGET_MS);
+  });
+  try {
+    const value = await Promise.race([step().catch(() => null), budget]);
+    return value === ABSORBED_STEP_TIMED_OUT ? { value: null, timedOut: true } : { value, timedOut: false };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function main() {
   const sessionStartDeadline = Date.now() + SESSION_START_HOOK_TIMEOUT_MS;
   try {
@@ -2005,6 +2028,19 @@ ${contextText ? cleanBlock(cleanContent.replace(/\r\n/g, '\n')) : cleanContent}
       // Notification module not available, skip silently
     }
 
+    // Stale-run and run-reconciliation advisories, absorbed from the standalone SessionStart hooks. They run after the main
+    // messages are built, so a slow step drops only its own text and never <session-restore>.
+    const absorbed = await Promise.allSettled([
+      runAbsorbedStep(sessionStartDeadline, () => staleRunContext({ stateRoot: omcRoot, sessionId })),
+      runAbsorbedStep(sessionStartDeadline, () => runsReconciliationContext({ stateRoot: omcRoot })),
+    ]);
+    let absorbedStepTimedOut = false;
+    for (const result of absorbed) {
+      if (result.status !== 'fulfilled') continue;
+      absorbedStepTimedOut ||= result.value.timedOut;
+      if (result.value.value) messages.push(result.value.value);
+    }
+
     let additionalContext = '';
     if (pendingRestore && pendingRestoreMessage) {
       additionalContext = buildSessionStartAdditionalContext(messages);
@@ -2074,6 +2110,9 @@ ${contextText ? cleanBlock(cleanContent.replace(/\r\n/g, '\n')) : cleanContent}
     } else {
       console.log(JSON.stringify({ continue: true, suppressOutput: true }));
     }
+    // A step still running past its budget would keep this process alive until run.cjs stops it, and run.cjs then drops
+    // the output. Exit once the output is flushed.
+    if (absorbedStepTimedOut) process.stdout.write('', () => process.exit(0));
   } catch (error) {
     console.log(JSON.stringify({ continue: true, suppressOutput: true }));
   }
