@@ -1014,11 +1014,15 @@ function isInformationalKeywordContext(text, position, keywordLength, keywordTex
     }
     // An explanation can mention "npm run build". Only help preceding this
     // keyword in the same clause overrides the execution shortcut.
+    if (clause && hasActivationIntent && ENGLISH_HELP_REQUEST_PATTERN.test(masked.slice(clause.from, lineOffset)) &&
+        hasRussianActivation(context, keywordText, position - start)) {
+      return true;
+    }
     if (russianHelp && omcRuHasHelpIntent(masked.slice(clause.from, lineOffset))) {
       return true;
     }
     // A trailing Russian report request doesn't turn English work into help.
-    if (russianHelp && hasActivationIntent && hasExecutionDirective) {
+    if (russianHelp && hasActivationIntent) {
       const report = masked.slice(lineOffset + keywordLength, clause.to).search(OMC_RU_REPORT_PATTERN);
       if (report >= 0) {
         const task = masked.slice(clause.from, lineOffset + keywordLength + report);
