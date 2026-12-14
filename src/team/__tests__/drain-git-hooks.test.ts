@@ -135,7 +135,8 @@ describe('Team drain Git hook configuration', () => {
   }, 10000);
 
   it.skipIf(process.platform !== 'linux').each([
-    'preview', 'driver packing', 'external diff', 'status monitor', 'common HEAD', 'detached HEAD', 'foreign HEAD', 'discovered HEAD',
+    'preview', 'driver packing', 'external diff', 'status monitor', 'ls-files monitor',
+    'common HEAD', 'detached HEAD', 'foreign HEAD', 'discovered HEAD',
   ])('releases nested writer locks during %s', async mode => {
     const { repoRoot, leaderBranch } = config;
     const merger = join(repoRoot, '..', 'writer-merger');
@@ -148,7 +149,7 @@ describe('Team drain Git hook configuration', () => {
     const preview = mode === 'preview' || packing;
     const foreign = mode === 'foreign HEAD';
     const lock = join(repoRoot, packing ? '.git/refs/tags/probe.lock' : '.git/HEAD.lock');
-    const ref = packing ? 'refs/tags/probe' : preview || mode === 'external diff' || mode === 'status monitor'
+    const ref = packing ? 'refs/tags/probe' : preview || mode === 'external diff' || mode.endsWith(' monitor')
       ? 'refs/heads/bookkeeping' : foreign ? `refs/heads/${leaderBranch}` : 'HEAD';
     if (preview) {
       writeFileSync(join(repoRoot, '.git/info/attributes'), 'both.txt merge=probe\n');
@@ -157,10 +158,11 @@ describe('Team drain Git hook configuration', () => {
         writeFileSync(lock, 'other writer');
       }
       git(repoRoot, 'config', 'merge.probe.driver', packing ? 'git pack-refs --no-prune' : `git update-ref ${ref} HEAD`);
-    } else if (mode === 'status monitor') {
+    } else if (mode.endsWith(' monitor')) {
       const monitor = installGitHook('monitor', `exec git update-ref ${ref} HEAD`);
       vi.stubEnv('MONITOR', monitor);
-      installGitHook('post-index-change', 'git -c core.fsmonitor="$MONITOR" status --porcelain');
+      const probe = mode === 'status monitor' ? 'status --porcelain' : 'ls-files --modified';
+      installGitHook('post-index-change', `git -c core.fsmonitor="$MONITOR" ${probe}`);
     } else if (mode === 'external diff') {
       const helper = installGitHook('diff-helper', `exec git update-ref ${ref} HEAD`);
       git(repoRoot, 'config', 'diff.external', helper);

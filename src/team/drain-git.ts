@@ -100,8 +100,8 @@ needs_tracking() {
   while [ "$depth" -lt 16 ]; do
     case "$command_name" in
       # Diff helpers, textconv filters and fsmonitor can launch writers.
-      diff|diff-files|diff-index|diff-tree|show|log|status) shell_alias=1; return 1 ;;
-      config|rev-parse|ls-files|for-each-ref|show-ref) return 1 ;;
+      diff|diff-files|diff-index|diff-tree|show|log|status|ls-files) shell_alias=1; return 1 ;;
+      config|rev-parse|for-each-ref|show-ref) return 1 ;;
       pack-refs|update-ref|symbolic-ref|replace|reset|checkout|switch|merge|commit|branch|worktree|rebase|cherry-pick|revert|pull|fetch|push|tag|notes|stash|am) return 0 ;;
     esac
     # External git-foo commands, like shell aliases, can run several Git
