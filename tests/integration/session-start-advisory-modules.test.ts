@@ -2,6 +2,7 @@ import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { afterAll, describe, expect, it } from 'vitest';
 import { resolveOmcStateRoot } from '../../scripts/lib/state-root.mjs';
 import { runsReconciliationContext } from '../../scripts/runs-reconciler.mjs';
@@ -22,6 +23,56 @@ function fixture(): string {
 }
 
 describe('stale-run and run-reconciliation advisories used by session-start', () => {
+  it('includes both advisories when session-start runs outside a workspace', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'omc-session-start-markerless-'));
+    fixtures.push(dir);
+    const cwd = join(dir, 'project');
+    const home = join(dir, 'home');
+    const stateDir = join(dir, 'omc-state');
+    const stateRoot = join(stateDir, 'non-git');
+    mkdirSync(cwd);
+    mkdirSync(home);
+    mkdirSync(join(stateRoot, 'state', 'runs'), { recursive: true });
+    const statePath = join(stateRoot, 'state', 'ralph-state.json');
+    writeFileSync(statePath, JSON.stringify({ active: true, iteration: 3 }));
+    const past = new Date(Date.now() - 9 * 3600_000);
+    utimesSync(statePath, past, past);
+    writeFileSync(join(stateRoot, 'state', 'runs', 'ledger.jsonl'), `${JSON.stringify({
+      run: 'markerless-run',
+      event: 'end',
+      ts: new Date(Date.now() - 3600_000).toISOString(),
+      closeoutWritten: false,
+    })}\n`);
+
+    const output = JSON.parse(execFileSync(process.execPath, [
+      fileURLToPath(new URL('../../scripts/session-start.mjs', import.meta.url)),
+    ], {
+      cwd,
+      input: JSON.stringify({ hook_event_name: 'SessionStart', session_id: 'current', cwd }),
+      encoding: 'utf8',
+      timeout: 15000,
+      env: {
+        PATH: process.env.PATH,
+        HOME: home,
+        USERPROFILE: home,
+        XDG_CONFIG_HOME: join(home, 'config'),
+        CLAUDE_CONFIG_DIR: join(home, 'claude'),
+        OMC_STATE_DIR: stateDir,
+        OMC_NOTIFY: '0',
+        OMC_HOOK_BACKGROUND_CHILD: '1',
+        NODE_ENV: 'test',
+      },
+    }));
+
+    expect(output.continue).toBe(true);
+    expect(output.hookSpecificOutput?.hookEventName).toBe('SessionStart');
+    const context = output.hookSpecificOutput?.additionalContext ?? '';
+    expect(context).toContain('[STALE RUN]');
+    expect(context).toContain('ralph');
+    expect(context).toContain('[RUN RECONCILIATION]');
+    expect(context).toContain('markerless-run');
+  }, 20000);
+
   it('return null when there is nothing to report', async () => {
     const stateRoot = await resolveOmcStateRoot(fixture());
 

@@ -1601,6 +1601,18 @@ async function runAbsorbedStep(sessionStartDeadline, step) {
   }
 }
 
+async function collectAdvisories(deadline, stateRoot, sessionId, workspaceSteps = []) {
+  const results = await Promise.allSettled([
+    ...workspaceSteps,
+    () => staleRunContext({ stateRoot, sessionId }),
+    () => runsReconciliationContext({ stateRoot }),
+  ].map(step => runAbsorbedStep(deadline, step)));
+  return {
+    values: results.map(result => result.status === 'fulfilled' ? result.value.value : null),
+    timedOut: results.some(result => result.status === 'fulfilled' && result.value.timedOut),
+  };
+}
+
 async function main() {
   const sessionStartDeadline = Date.now() + SESSION_START_HOOK_TIMEOUT_MS;
   try {
@@ -1611,16 +1623,17 @@ async function main() {
 
     const rawDirectory = data.cwd || data.directory || process.cwd();
     const directory = validateCwd(rawDirectory);
+    const sessionId = data.session_id || data.sessionId || '';
     if (directory === null) {
       // No workspace here, but the registry update checks do not need one, so
       // the HUD update cache still refreshes for users who launch Claude Code
       // outside a repo. It runs detached: this path must answer immediately and
       // must not touch workspace state. Only the home-scoped or configured
       // non-git fallback can be touched here.
+      const unscopedOmcRoot = process.env.OMC_STATE_DIR
+        ? resolve(process.env.OMC_STATE_DIR, 'non-git')
+        : join(homedir(), '.omc');
       try {
-        const unscopedOmcRoot = process.env.OMC_STATE_DIR
-          ? resolve(process.env.OMC_STATE_DIR, 'non-git')
-          : join(homedir(), '.omc');
         resolveSessionPluginOccupancy(sessionStartDeadline);
         await purgeLegacyToolFailureState(unscopedOmcRoot);
         deferToolFailureCleanupStabilization(unscopedOmcRoot);
@@ -1629,25 +1642,21 @@ async function main() {
       }
       refreshUpdateCacheInBackground();
       // Jev compaction needs no workspace: a session outside a repository compacts too.
-      const compaction = await jevCompactionAfterSessionStart(data, () => join(
-        process.env.OMC_STATE_DIR ? resolve(process.env.OMC_STATE_DIR, 'non-git') : join(homedir(), '.omc'),
-        'state',
-        'jev',
-      ));
+      const compaction = await jevCompactionAfterSessionStart(data, () => join(unscopedOmcRoot, 'state', 'jev'));
       const guardMessage = await jevDeliveryGuardAtSessionStart(data);
+      const advisories = await collectAdvisories(sessionStartDeadline, unscopedOmcRoot, sessionId);
+      const additionalContext = buildSessionStartAdditionalContext([
+        compaction.context && cleanBlock(compaction.context), ...advisories.values,
+      ].filter(Boolean));
       const noWorkspaceMessage = boundMessages(cleanBlock([compaction.systemMessage, guardMessage].filter(Boolean).join('\n')));
-      if (compaction.context || noWorkspaceMessage) {
-        console.log(JSON.stringify({
-          continue: true,
-          ...(noWorkspaceMessage ? { systemMessage: noWorkspaceMessage } : {}),
-          ...(compaction.context ? { hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: cleanBlock(compaction.context) } } : {}),
-        }));
-        return;
-      }
-      console.log(JSON.stringify({ continue: true }));
+      console.log(JSON.stringify({
+        continue: true,
+        ...(noWorkspaceMessage ? { systemMessage: noWorkspaceMessage } : {}),
+        ...(additionalContext ? { hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext } } : {}),
+      }));
+      if (advisories.timedOut) process.stdout.write('', () => process.exit(0));
       return;
     }
-    const sessionId = data.session_id || data.sessionId || '';
     const omcRoot = await resolveOmcStateRoot(directory);
     await purgeLegacyToolFailureState(omcRoot);
     deferToolFailureCleanupStabilization(omcRoot);
@@ -2007,20 +2016,14 @@ ${contextText ? cleanBlock(cleanContent.replace(/\r\n/g, '\n')) : cleanContent}
     // failing step drops only its own text and never <session-restore>. The project memory rescan saves what the wiki index
     // and the memory summary read, so it runs first.
     const rescan = await runAbsorbedStep(sessionStartDeadline, () => rescanProjectMemory(sessionId, directory));
-    let absorbedStepTimedOut = rescan.timedOut;
-    const absorbed = await Promise.allSettled([
-      runAbsorbedStep(sessionStartDeadline, () => wikiIndexContext(data)),
-      runAbsorbedStep(sessionStartDeadline, () => (projectMemoryModules
+    const advisories = await collectAdvisories(sessionStartDeadline, omcRoot, sessionId, [
+      () => wikiIndexContext(data),
+      async () => (projectMemoryModules
         ? resolveProjectMemorySummary(directory, projectMemoryModules)
-        : null)),
-      runAbsorbedStep(sessionStartDeadline, () => staleRunContext({ stateRoot: omcRoot, sessionId })),
-      runAbsorbedStep(sessionStartDeadline, () => runsReconciliationContext({ stateRoot: omcRoot })),
+        : null),
     ]);
-    const [wikiText, memorySummary, staleRuns, reconciliation] = absorbed.map((result) => {
-      if (result.status !== 'fulfilled') return null;
-      absorbedStepTimedOut ||= result.value.timedOut;
-      return result.value.value;
-    });
+    const absorbedStepTimedOut = rescan.timedOut || advisories.timedOut;
+    const [wikiText, memorySummary, staleRuns, reconciliation] = advisories.values;
     if (wikiText) messages.push(wikiText);
     if (memorySummary?.trim()) {
       messages.push(`<project-memory-context>
