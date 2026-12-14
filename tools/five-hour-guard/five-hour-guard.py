@@ -583,6 +583,16 @@ def hook_env(env):
     return found
 
 
+def hook_scans(items, env):
+    """Scan each command separately for each possible Windows PATH. An executable
+    found in one spelling cannot terminate the search in another."""
+    paths = env.get('PATH', [])
+    alternatives = [dict(env, PATH=[v]) for v in dict.fromkeys(paths)] if len(paths) > 1 else [env]
+    for item in items:
+        for alternative in alternatives:
+            yield item, alternative
+
+
 def settings_path(text):
     """The PATH that settings.json gives, in the form path_entries reads. On Windows its entries are split at os.pathsep (';', the form the system
     writes), and each drive entry with a separator after the drive is written as /c/... as the shell writes it in the text of a command.
@@ -626,6 +636,10 @@ def names_guard_file(text, written, named=()):
     literal = parts[-1]
     anchored = len(parts) == 1
     if anchored:
+        # Extended paths can name literal trailing dots and spaces. Check the
+        # exact file before also considering the ordinary Win32 spelling.
+        if re.match(r'^[\\/]{2}[?.][\\/]', literal) and any(same_file(literal, out) for out in written):
+            return True
         literal = re.sub(r'^[\\/]{2}[?.][\\/]UNC[\\/]', '//', literal, flags=re.IGNORECASE)
         # Only drive letters stand alone; Volume{GUID} needs its namespace for same_file.
         literal = re.sub(r'^[\\/]{2}[?.][\\/](?=[A-Za-z]:)', '', literal)
@@ -1630,13 +1644,13 @@ def registered_runtime_files():
         with open(SETTINGS or default_settings(), encoding='utf-8') as f:
             data = load_json(f)
         entries = command_hooks(data.get('hooks', {}).get('PreToolUse', []))
-        env = hook_env(data.get('env'))   # the top-level env of settings.json reaches the hook processes, not this one: its values are values of the parameters of the commands
+        settings_env = hook_env(data.get('env'))   # the top-level env of settings.json reaches the hook processes, not this one: its values are values of the parameters of the commands
         SCANNED[0] = True   # the document was read and has the shape of a settings file: what the scan below finds is what it holds
         generated = [t for t in command_tokens(ENTRY.entry_command(PAUSE_FILE, BUNDLED_HOOK, sys.executable, hook_log_setting())) if not is_operator(t)]
         own_text = lambda command: ' '.join(w for w in re.findall(r'\S+', command) if w.strip('\'"') not in generated)   # the entry without the words the guard generates: its own paths name no file that the session may run
         if entries:
             found += [('registered hook', BUNDLED_HOOK), ('registered interpreter', sys.executable)]
-        for _group, handler in entries:
+        for (_group, handler), env in hook_scans(entries, settings_env):
             try:   # one handler that cannot be read must not hide the ones after it
                 marked = ENTRY.has_marker(handler['command'])   # the roles of three words are read in the entry that `add` writes, not in a command found by its exact path
                 hooks, interpreters, logs = entry_roles(handler['command']) if marked else ([], [], [])
@@ -1659,7 +1673,7 @@ def registered_runtime_files():
             except Exception:
                 pass
         ours = {id(h) for _g, h in entries}
-        for command in other_commands(data, ours):
+        for command, env in hook_scans(other_commands(data, ours), settings_env):
             try:
                 try:
                     found += [(OTHER_PROGRAM, t) for t in command_programs(command, values=env)]
