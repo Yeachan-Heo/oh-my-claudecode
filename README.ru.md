@@ -234,13 +234,6 @@ omc config-stop-callback discord --clear-tags
 
 Пересылайте события сессий Claude Code на шлюз [OpenClaw](https://openclaw.ai/), чтобы обеспечить автоматические ответы и рабочие процессы через вашего агента OpenClaw.
 
-**Быстрая настройка (рекомендуется):**
-
-```bash
-/oh-my-claudecode:configure-notifications
-# → При запросе введите "openclaw" → выберите "OpenClaw Gateway"
-```
-
 **Ручная настройка:** создайте `~/.claude/omc_config.openclaw.json`:
 
 ```json

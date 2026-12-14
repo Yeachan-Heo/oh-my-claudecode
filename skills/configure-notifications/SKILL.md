@@ -26,6 +26,7 @@ Detect which provider the user wants based on their request or argument:
 - If the trigger or argument contains "telegram" → follow the **Telegram** section
 - If the trigger or argument contains "discord" → follow the **Discord** section
 - If the trigger or argument contains "slack" → follow the **Slack** section
+- If the trigger or argument contains "webhook" → follow the **Webhook** section
 - If no provider is specified, use AskUserQuestion:
 
 **Question:** "Which notification service would you like to configure?"
@@ -933,12 +934,6 @@ Offer to send a test notification with the new template.
 
 ---
 
-## Related
-
-- `/oh-my-claudecode:configure-openclaw` — Configure OpenClaw gateway integration
-
----
-
 ## Webhook
 
 Generic webhook notifications use the built-in `webhook` platform. It POSTs (or PUTs) a JSON body to one URL.
@@ -962,4 +957,4 @@ Enable it for a session with `omc --webhook` (sets `OMC_WEBHOOK=1`), and configu
 - `method` is `POST` (default) or `PUT`.
 - `headers` is optional.
 
-For OpenClaw, the gateway is configured separately in `~/.claude/omc_config.openclaw.json` (see the OpenClaw setup in README.md).
+For OpenClaw, the gateway is configured separately in `${CLAUDE_CONFIG_DIR:-~/.claude}/omc_config.openclaw.json`; see [OpenClaw Integration](../../README.md#openclaw-integration) in README.md for the file format.

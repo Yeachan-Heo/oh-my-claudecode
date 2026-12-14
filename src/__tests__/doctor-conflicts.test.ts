@@ -1203,6 +1203,10 @@ describe('doctor-conflicts: config known fields (issue #1499)', () => {
         enabled: true,
         confidenceThreshold: 85,
       },
+      customIntegrations: {
+        enabled: true,
+        integrations: [],
+      },
       team: {
         ops: {
           maxAgents: 20,
@@ -1233,15 +1237,6 @@ describe('doctor-conflicts: config known fields (issue #1499)', () => {
     }, null, 2));
 
     expect(checkConfigIssues().unknownFields).toEqual(['defaultExecutionMode']);
-  });
-
-  it('flags the removed customIntegrations key as unknown (no runtime path dispatched it)', () => {
-    writeFileSync(join(TEST_CLAUDE_DIR, '.omc-config.json'), JSON.stringify({
-      silentAutoUpdate: false,
-      customIntegrations: { enabled: true, integrations: [] },
-    }, null, 2));
-
-    expect(checkConfigIssues().unknownFields).toEqual(['customIntegrations']);
   });
 });
 
