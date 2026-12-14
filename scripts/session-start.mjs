@@ -8,6 +8,7 @@
 
 import { existsSync, readFileSync, readdirSync, rmSync, mkdirSync, writeFileSync, symlinkSync, lstatSync, readlinkSync, unlinkSync, renameSync, statSync } from 'fs';
 import { spawn } from 'child_process';
+import { performance } from 'node:perf_hooks';
 import { join, dirname, basename, resolve, relative, isAbsolute } from 'path';
 import { homedir } from 'os';
 import { fileURLToPath, pathToFileURL } from 'url';
@@ -18,6 +19,7 @@ import { loadContextText } from './lib/context-text-loader.mjs';
 import { isTruthyProviderFlag } from './lib/provider-env-helpers.mjs';
 import { staleRunContext } from './stale-run-reporter.mjs';
 import { runsReconciliationContext } from './runs-reconciler.mjs';
+import runner from './run.cjs';
 
 // Detached update-cache refresh: argv flag and the child's overall deadline.
 const REFRESH_UPDATE_CACHE_FLAG = '--refresh-update-cache';
@@ -1590,8 +1592,14 @@ const boundMessages = (text) => (contextText ? contextText.capText(text, context
 // the session-start deadline leaves less than the output reserve plus that budget. A step that fails or runs past its budget
 // adds no text; the messages already built still go out.
 const ABSORBED_STEP_TIMED_OUT = Symbol('absorbed-step-timed-out');
-async function runAbsorbedStep(sessionStartDeadline, step) {
-  if (sessionStartDeadline - Date.now() < SESSION_START_OUTPUT_RESERVE_MS + ABSORBED_STEP_BUDGET_MS) {
+const SESSION_START_INNER_MS = runner.resolveInnerTimeoutMs({
+  event: 'SessionStart',
+  timeoutMs: SESSION_START_HOOK_TIMEOUT_MS,
+});
+
+async function runAbsorbedStep(step) {
+  // Include Node startup and module loading in the runner's child budget.
+  if (SESSION_START_INNER_MS - performance.now() < SESSION_START_OUTPUT_RESERVE_MS + ABSORBED_STEP_BUDGET_MS) {
     return { value: null, timedOut: false };
   }
   let timer;
@@ -2031,8 +2039,8 @@ ${contextText ? cleanBlock(cleanContent.replace(/\r\n/g, '\n')) : cleanContent}
     // Stale-run and run-reconciliation advisories, absorbed from the standalone SessionStart hooks. They run after the main
     // messages are built, so a slow step drops only its own text and never <session-restore>.
     const absorbed = await Promise.allSettled([
-      runAbsorbedStep(sessionStartDeadline, () => staleRunContext({ stateRoot: omcRoot, sessionId })),
-      runAbsorbedStep(sessionStartDeadline, () => runsReconciliationContext({ stateRoot: omcRoot })),
+      runAbsorbedStep(() => staleRunContext({ stateRoot: omcRoot, sessionId })),
+      runAbsorbedStep(() => runsReconciliationContext({ stateRoot: omcRoot })),
     ]);
     let absorbedStepTimedOut = false;
     for (const result of absorbed) {
