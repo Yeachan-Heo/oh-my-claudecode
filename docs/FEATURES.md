@@ -683,7 +683,7 @@ Optional switch for the active `model-routing` point (`OMC_JEV=model-routing:act
 ### Implementation
 
 - Script: `scripts/pre-tool-enforcer.mjs` (`recordModelRoutingShadow`)
-- See `HOOKS.md` [Model routing: what Jev sees and which calls are asked](JEV.md#model-routing-what-jev-sees-and-which-calls-are-asked) for the full behavior and the provider check
+- See [Model routing: what Jev sees and which calls are asked](JEV.md#model-routing-what-jev-sees-and-which-calls-are-asked) for the full behavior and the provider check
 
 ---
 
