@@ -666,6 +666,10 @@ def stream_colon(text, written, named=()):
             continue   # a drive with a name that follows it (`C:audit`): a name relative to the working directory of that drive, which session_dependent reads below
         if STREAM_PARAMETER.search(head) and not STREAM_PARAMETER.split(head)[-1] and re.match(r'[\\/$]|$', text[i + 1:]):
             continue
+        # A session-dependent base may be a hard link with a different name.
+        # No suffix comparison can rule it out without the parameter value.
+        if STREAM_PARAMETER.search(head):
+            return True
         # Like word_files, keep the native spelling when MSYS conversion is excluded.
         converted = msys_drive(head)
         if names_guard_file(head, written, named) or (converted != head and names_guard_file(converted, written, named)):
@@ -1474,8 +1478,10 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
             except ScanIncomplete:
                 continue   # more brace expansions than the scan reads: the word names no directory here; the program loop below reads it as its program (UnknownProgram, its name cannot be computed) or as an argument (ScanIncomplete)
             for piece in pieces:
-                directory = msys_drive(os.path.expanduser(os.path.expandvars(piece)))
-                if directory and len(directory) <= MAX_PATH_CHARS and '\0' not in directory and os.path.isdir(directory):
+                native = os.path.expanduser(os.path.expandvars(piece))
+                for directory in dict.fromkeys((msys_drive(native), native)):
+                    if not directory or len(directory) > MAX_PATH_CHARS or '\0' in directory or not os.path.isdir(directory):
+                        continue
                     for spelled in dict.fromkeys([directory, os.path.normpath(directory)]):   # (as written, and with its `..` cut lexically: bash does that for a cd, the system does not)
                         if spelled not in named and os.path.isdir(spelled):
                             named.append(spelled)

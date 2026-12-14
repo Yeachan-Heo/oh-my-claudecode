@@ -2369,7 +2369,26 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
       '    os.link(out, os.path.join(directory, "alias.py"))',
       '    written = [guard["path_key"](out)]',
       '    assert guard["stream_colon"]("alias.py:$STREAM", written, [directory])',
+      '    assert guard["stream_colon"]("$HOOKDIR/alias.py:$STREAM", written)',
       '    assert not guard["stream_colon"]("other.py:$STREAM", written, [directory])',
+    ].join('\n'), [GUARD, ...guardArgs(f)]);
+    expect(result.status, result.stderr).toBe(0);
+  });
+
+  it('searches both native and converted command directories for option files', () => {
+    const f = fixture('native-command-directory');
+    const result = runPyCode([
+      'import os, runpy, sys, tempfile',
+      'sys.argv = sys.argv[1:]',
+      'guard = runpy.run_path(sys.argv[0])',
+      'scan = guard["command_programs"]',
+      'with tempfile.TemporaryDirectory() as native, tempfile.TemporaryDirectory() as converted:',
+      '    native = native.replace(os.sep, "/")',
+      '    scan.__globals__["msys_drive"] = lambda s: converted if s == native else s',
+      '    files = [os.path.join(d, "audit.mk") for d in (native, converted)]',
+      '    for path in files: open(path, "w").close()',
+      `    found = list(scan(f'make -C "{native}" --file=audit.mk'))`,
+      '    for path in files: assert any(guard["same_file"](path, p) for p in found), found',
     ].join('\n'), [GUARD, ...guardArgs(f)]);
     expect(result.status, result.stderr).toBe(0);
   });
