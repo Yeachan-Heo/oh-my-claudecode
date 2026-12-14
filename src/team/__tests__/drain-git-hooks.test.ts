@@ -20,6 +20,7 @@ describe('Team drain Git hook configuration', () => {
   it.each([
     ['diff-index', '--cached', '--quiet', '--ignore-submodules=none', 'HEAD', '--'],
     ['diff-files', '--quiet', '--ignore-submodules=all', '--'],
+    ['status', '--porcelain'],
   ])('does not launch an untracked fsmonitor during %s', async (command, ...args) => {
     const { repoRoot, leaderBranch } = config;
     const merger = join(repoRoot, '..', 'monitor-merger');
@@ -29,9 +30,10 @@ describe('Team drain Git hook configuration', () => {
       await runner.git(merger, 'reset', '--hard', 'HEAD');
       const monitor = installGitHook('monitor', 'touch "$0.ran"; exit 1');
       git(repoRoot, 'config', 'core.fsmonitor', monitor.replaceAll('\\', '/'));
-      git(merger, command, ...args);
+      const cwd = command === 'status' ? fixture.workers[0].worktreePath : merger;
+      git(cwd, command, ...args);
       unlinkSync(monitor + '.ran');
-      await runner.git(merger, command, ...args);
+      await runner.git(cwd, command, ...args);
       expect(existsSync(monitor + '.ran')).toBe(false);
     } finally {
       await runner.dispose();
