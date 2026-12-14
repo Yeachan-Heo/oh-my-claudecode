@@ -62,6 +62,36 @@ describe('wait command degraded usage heading', () => {
   });
 });
 
+describe('wait tip when the daemon is not running', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    boundary.checkRateLimitStatus.mockResolvedValue({ isLimited: true });
+    boundary.formatRateLimitStatus.mockReturnValue('Limit reached');
+    boundary.isRateLimitStatusDegraded.mockReturnValue(false);
+    boundary.isTmuxAvailable.mockReturnValue(true);
+    boundary.isDaemonRunning.mockReturnValue(false);
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('says when Claude Code resumes by itself and what the daemon adds', async () => {
+    const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+
+    await waitCommand({});
+
+    const output = log.mock.calls.map(([message]) => String(message)).join('\n');
+    expect(output).toContain('Claude Code 2.1.234+');
+    expect(output).toContain('autoContinueAtUsageLimit');
+    expect(output).toContain('claude.ai');
+    expect(output).toContain('within 24 h');
+    expect(output).toContain('at most 3 resumes');
+    expect(output).toContain('The daemon adds resume for the other cases.');
+    expect(output).toContain('omc wait --start');
+  });
+});
+
 describe('wait detect --json', () => {
   beforeEach(() => {
     vi.clearAllMocks();
