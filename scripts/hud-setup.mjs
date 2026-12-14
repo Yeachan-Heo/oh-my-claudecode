@@ -8,9 +8,11 @@
  * command comes from scripts/lib/hud-statusline.mjs, which the installer also uses.
  */
 
+import console from 'node:console';
 import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
+import process from 'node:process';
 import { fileURLToPath } from 'node:url';
 import { getClaudeConfigDir } from './lib/config-dir.mjs';
 import { buildStatusLineCommand, isOmcStatusLine } from './lib/hud-statusline.mjs';
@@ -25,7 +27,8 @@ const cacheWrapperPath = join(hudDir, 'omc-hud-cache.sh');
 const settingsPath = join(claudeDir, 'settings.json');
 
 function normalizePath(value) {
-  return value.replace(/\\/g, '/').replace(/\/+$/, '');
+  const path = isWindows ? value.replace(/\\/g, '/') : value;
+  return path.replace(/\/+$/, '');
 }
 
 mkdirSync(hudLibDir, { recursive: true });
