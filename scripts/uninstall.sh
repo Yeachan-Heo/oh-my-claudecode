@@ -105,24 +105,36 @@ done
 # (the installer copies them byte for byte). state-lock.mjs and legacy files with OMC-specific names are removed by name.
 echo -e "${BLUE}Removing hooks...${NC}"
 hook_names_re='(keyword-detector|silent-auto-update|stop-continuation)[.]sh'
-for hook in keyword-detector session-start session-end pre-tool-use post-tool-use post-tool-use-failure persistent-mode code-simplifier stop-continuation workflow-drift-guard; do
-  installed_hook="$CLAUDE_CONFIG_DIR/hooks/$hook.mjs"
-  remove_if_bundled "$installed_hook" "$SCRIPT_DIR/../templates/hooks/$hook.mjs"
-  # Prune removed or stale entries, but keep registrations for files and links we preserved.
-  if [[ ! -e "$installed_hook" && ! -L "$installed_hook" ]]; then
-    hook_names_re+="|$hook[.]mjs"
+keep_helpers=false
+if [[ -L "$CLAUDE_CONFIG_DIR/hooks" ]]; then
+  # Nothing under a shared hooks directory belongs to this uninstall.
+  hook_names_re='(?!)'
+else
+  for hook in keyword-detector session-start session-end pre-tool-use post-tool-use post-tool-use-failure persistent-mode code-simplifier stop-continuation workflow-drift-guard; do
+    installed_hook="$CLAUDE_CONFIG_DIR/hooks/$hook.mjs"
+    remove_if_bundled "$installed_hook" "$SCRIPT_DIR/../templates/hooks/$hook.mjs"
+    # Prune removed or stale entries, but keep registrations for files and links we preserved.
+    if [[ ! -e "$installed_hook" && ! -L "$installed_hook" ]]; then
+      hook_names_re+="|$hook[.]mjs"
+    elif [[ -L "$installed_hook" || ! -f "$installed_hook" || ! -r "$installed_hook" ]] ||
+        grep -Eq 'lib/|find-node[.]sh' "$installed_hook"; then
+      # Keep the whole dependency tree, including transitive imports.
+      keep_helpers=true
+    fi
+  done
+  if [[ "$keep_helpers" == false && ! -L "$CLAUDE_CONFIG_DIR/hooks/lib" ]]; then
+    remove_if_bundled "$CLAUDE_CONFIG_DIR/hooks/find-node.sh" "$SCRIPT_DIR/find-node.sh"
+    for bundled in "$SCRIPT_DIR"/../templates/hooks/lib/*.mjs; do
+      remove_if_bundled "$CLAUDE_CONFIG_DIR/hooks/lib/${bundled##*/}" "$bundled"
+    done
+    remove_if_bundled "$CLAUDE_CONFIG_DIR/hooks/lib/config-dir.sh" "$SCRIPT_DIR/lib/config-dir.sh"
+    rm -f "$CLAUDE_CONFIG_DIR/hooks/lib/state-lock.mjs"
+    rmdir "$CLAUDE_CONFIG_DIR/hooks/lib" 2>/dev/null || true
   fi
-done
-remove_if_bundled "$CLAUDE_CONFIG_DIR/hooks/find-node.sh" "$SCRIPT_DIR/find-node.sh"
-for bundled in "$SCRIPT_DIR"/../templates/hooks/lib/*.mjs; do
-  remove_if_bundled "$CLAUDE_CONFIG_DIR/hooks/lib/${bundled##*/}" "$bundled"
-done
-remove_if_bundled "$CLAUDE_CONFIG_DIR/hooks/lib/config-dir.sh" "$SCRIPT_DIR/lib/config-dir.sh"
-rm -f "$CLAUDE_CONFIG_DIR/hooks/lib/state-lock.mjs"
-rmdir "$CLAUDE_CONFIG_DIR/hooks/lib" 2>/dev/null || true
-rm -f "$CLAUDE_CONFIG_DIR/hooks/keyword-detector.sh"
-rm -f "$CLAUDE_CONFIG_DIR/hooks/stop-continuation.sh"
-rm -f "$CLAUDE_CONFIG_DIR/hooks/silent-auto-update.sh"
+  rm -f "$CLAUDE_CONFIG_DIR/hooks/keyword-detector.sh"
+  rm -f "$CLAUDE_CONFIG_DIR/hooks/stop-continuation.sh"
+  rm -f "$CLAUDE_CONFIG_DIR/hooks/silent-auto-update.sh"
+fi
 
 # Remove HUD statusline files the installer writes (hud/ itself is removed only when empty)
 echo -e "${BLUE}Removing HUD statusline...${NC}"
@@ -153,10 +165,10 @@ if [ -f "$SETTINGS_FILE" ] && command -v jq &> /dev/null; then
     # Config dir spellings the installer writes into settings.json: the literal default
     # ("~/.claude" for older installs) or the absolute CLAUDE_CONFIG_DIR path. Regex-escaped.
     escape_regex() { printf '%s' "$1" | sed -e 's#[][\.*^$+?(){}|/]#\\&#g'; }
-    config_roots_re='\$\{CLAUDE_CONFIG_DIR:-\$HOME/\.claude\}|~/\.claude'
+    config_roots_re='\$\{CLAUDE_CONFIG_DIR:-\$HOME/\.claude\}'
     config_roots_re="$config_roots_re|$(escape_regex "$CLAUDE_CONFIG_DIR")"
     if [[ "$CLAUDE_CONFIG_DIR" == "$HOME/.claude" ]]; then
-      config_roots_re+='|\$HOME/\.claude|\$\{HOME\}/\.claude'
+      config_roots_re+='|~/\.claude|\$HOME/\.claude|\$\{HOME\}/\.claude'
     fi
 
     # Use jq to filter out OMC hooks

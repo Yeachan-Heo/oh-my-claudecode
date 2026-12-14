@@ -1,5 +1,5 @@
 import { execFileSync, spawnSync } from 'node:child_process';
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -94,11 +94,48 @@ describe.skipIf(process.platform !== 'linux')('scripts/uninstall.sh', () => {
     expect(readFileSync(userHud, 'utf8')).toBe('notes');
   });
 
+  it.each(['hooks', 'hooks/lib'])('does not remove helpers through linked %s', (dir) => {
+    const shared = join(home, 'shared');
+    mkdirSync(join(shared, 'lib'), { recursive: true });
+    const helper = join(shared, 'lib/windows-search.mjs');
+    copyFileSync('templates/hooks/lib/windows-search.mjs', helper);
+    if (dir === 'hooks/lib') mkdirSync(join(config, 'hooks'));
+    symlinkSync(dir === 'hooks' ? shared : join(shared, 'lib'), join(config, dir));
+    uninstall();
+    expect(existsSync(helper)).toBe(true);
+  });
+
   describe.skipIf(spawnSync('jq', ['--version']).status !== 0)('settings cleanup', () => {
     const omc = { type: 'command', command: 'node "~/.claude/hooks/session-end.mjs"' };
     const custom = { type: 'command', command: 'node hooks/session-end.mjs.custom' };
     const prompt = { type: 'prompt', prompt: 'Check output' };
     const statusLine = { type: 'command', command: 'node custom.js' };
+
+    it.each(['modified', 'dangling'])('keeps a %s hook and its registration', (kind) => {
+      mkdirSync(join(config, 'hooks/lib'), { recursive: true });
+      const hook = join(config, 'hooks/session-end.mjs');
+      const helper = join(config, 'hooks/lib/windows-search.mjs');
+      cpSync('templates/hooks/lib', join(config, 'hooks/lib'), { recursive: true });
+      if (kind === 'modified') {
+        writeFileSync(hook, readFileSync('templates/hooks/session-end.mjs', 'utf8') + '\n// local\n');
+      } else symlinkSync('missing.mjs', hook);
+      const file = join(config, 'settings.json');
+      const settings = { hooks: { SessionEnd: [{ hooks: [{ type: 'command', command: `node "${hook}"` }] }] } };
+      writeFileSync(file, JSON.stringify(settings));
+      uninstall();
+      expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual(settings);
+      expect(existsSync(helper)).toBe(true);
+      if (kind === 'dangling') expect(readlinkSync(hook)).toBe('missing.mjs');
+      else execFileSync(process.execPath, [hook], { cwd: home, env: { HOME: home, CLAUDE_CONFIG_DIR: config }, input: '{}' });
+    });
+
+    it('preserves default tilde hooks and HUD when uninstalling a custom config', () => {
+      const settings = { statusLine: 'node ~/.claude/hud/omc-hud.mjs', hooks: { SessionEnd: [{ hooks: [omc] }] } };
+      const file = join(config, 'settings.json');
+      writeFileSync(file, JSON.stringify(settings));
+      uninstall();
+      expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual(settings);
+    });
 
     it('retains registrations for preserved scripts alongside bundled hooks', () => {
       mkdirSync(join(config, 'hooks'));
@@ -131,6 +168,8 @@ describe.skipIf(process.platform !== 'linux')('scripts/uninstall.sh', () => {
     });
 
     it('keeps custom hooks, prompts, matchers and status while pruning empty groups and events', () => {
+      config = join(home, '.claude');
+      mkdirSync(config);
       const file = join(config, 'settings.json');
       const settings = { statusLine, hooks: {
         SessionEnd: [{ hooks: [omc] }],
@@ -145,6 +184,8 @@ describe.skipIf(process.platform !== 'linux')('scripts/uninstall.sh', () => {
     });
 
     it('removes the HUD status and last hook event without disturbing other settings', () => {
+      config = join(home, '.claude');
+      mkdirSync(config);
       const file = join(config, 'settings.json');
       writeFileSync(file, JSON.stringify({
         statusLine: { type: 'command', command: 'node ~/.claude/hud/omc-hud.mjs' },
