@@ -105,28 +105,6 @@ function buildHookCommand(filename: string): string {
 }
 
 /**
- * Ultrathink/Think mode message
- * Ported from oh-my-opencode's think-mode hook
- */
-export const ULTRATHINK_MESSAGE = `<think-mode>
-
-**ULTRATHINK MODE ENABLED** - Extended reasoning activated.
-
-You are now in deep thinking mode. Take your time to:
-1. Thoroughly analyze the problem from multiple angles
-2. Consider edge cases and potential issues
-3. Think through the implications of each approach
-4. Reason step-by-step before acting
-
-Use your extended thinking capabilities to provide the most thorough and well-reasoned response.
-
-</think-mode>
-
----
-
-`;
-
-/**
  * Search mode message
  * Ported from oh-my-opencode's keyword-detector
  */
