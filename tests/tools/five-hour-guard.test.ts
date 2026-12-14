@@ -2314,6 +2314,23 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     }
   });
 
+  it('on Windows the scan refuses locale-dependent Bash Unicode escapes but accepts ASCII and UTF-8 byte escapes', () => {
+    const f = fixture('ansi-locale');
+    const result = runPyCode([
+      'import os, runpy, sys',
+      'sys.argv = sys.argv[1:]',
+      'guard = runpy.run_path(sys.argv[0])',
+      'os.name = "nt"',
+      'tokens = guard["command_tokens"]',
+      `for escape in (r"\\u00e9", r"\\U000000E9"):`,
+      `    try: tokens("python.exe $'C:/hooks/caf" + escape + ".py'")`,
+      '    except guard["ScanIncomplete"]: pass',
+      '    else: raise AssertionError(escape)',
+      `assert tokens(r"python.exe $'C:/hooks/\\u0063af\\xc3\\xa9.py'") == ["python.exe", "C:/hooks/café.py"]`,
+    ].join('\n'), [GUARD, ...guardArgs(f)]);
+    expect(result.status, result.stderr).toBe(0);
+  });
+
   it('matches extended UNC stream bases against ordinary UNC outputs without accessing a share', () => {
     const f = fixture('unc-stream');
     const result = runPyCode([
@@ -8541,6 +8558,8 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard beside a hook command that is not
       await waitFor(() => readJson(f.pause).valid_until > first, 20000, 'the renewal');
       setUsage(f, 10);
       await waitFor(() => !existsSync(f.pause), 20000, 'the end of the pause');
+      // Windows terminates the guard immediately on stop; removal precedes the resume line.
+      await waitFor(() => /RESUMED \(window reset seen early/.test(g.out), 20000, 'the early resume line');
     } finally { await stopGuard(g); }
     expect(g.out).not.toMatch(/ERROR/);
     expect(g.out).toMatch(/WARNING \(hook-unread\)/);
