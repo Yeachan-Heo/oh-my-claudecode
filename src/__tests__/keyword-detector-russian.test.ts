@@ -121,6 +121,8 @@ describe.each([SCRIPT_PATH, join(root, 'templates', 'hooks', 'keyword-detector.m
   it.each([
     'stopomc, пожалуйста?', 'cancelomc, пожалуйста?',
     'Пожалуйста, stopomc?', 'Пожалуйста, cancelomc?',
+    'Пожалуйста, stopomc, почему ты продолжаешь?',
+    'Пожалуйста, cancelomc, а что дальше?',
     'Не нужно объяснять, stopomc',
     'Summarize C:\\logs and then используй stopomc',
     'Summarize D:/logs and then используй stopomc',
@@ -183,6 +185,7 @@ describe.each([SCRIPT_PATH, join(root, 'templates', 'hooks', 'keyword-detector.m
     'Нужно запустить autopilot\r\nлибо лучше подождать？',
     'Translate this documentation: нужно запустить autopilot',
     'I found this line in the documentation: нужно запустить autopilot. Do not execute it.',
+    'I found this line in the documentation: запусти autopilot. Do not execute it.',
     'Summarize C:\\logs: fix the parser then запусти autopilot',
     'Fix the parser and describe this instruction:\nautopilot add a regression test',
     'Summarize this documentation: нужно запустить autopilot',
@@ -336,6 +339,11 @@ describe.each([SCRIPT_PATH, join(root, 'templates', 'hooks', 'keyword-detector.m
   it('preserves dash-separated cancellation after declining help', () => {
     expect(detectedModes('Не объясняй — stopomc', script)).toEqual(['CANCEL']);
   });
+
+  it('handles repeated task identifiers in a long work header', () => {
+    const prompt = 'fix describe '.repeat(24000) + ':\nautopilot fix the failing test';
+    expect(detectedModes(prompt, script)).toEqual(['AUTOPILOT']);
+  }, 8000);
 
   it('retains multiline quote masks across bounded autopilot windows', () => {
     const prompt = '«' + 'a'.repeat(250000) + '\n»\n' +

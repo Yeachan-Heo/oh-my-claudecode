@@ -470,12 +470,16 @@ function hasGoverningEnglishRequest(text) {
 }
 function hasEnglishHelpOrRewrite(request) {
   if (/^\s*(?:(?:can|could|would)\s+you\s+)?(?:please,?\s+)?(?:translate|summari[sz]e|paraphrase|proofread|rewrite(?=\s*(?:$|:)|\s+(?:(?:the|this|these|following|an?)\s+)*(?:examples?|instructions?|prompts?|commands?|references?|text|sentences?|messages?)\b))\b/i.test(request)) return true;
-  for (const help of request.matchAll(new RegExp(ENGLISH_HELP_REQUEST_PATTERN, 'giu'))) {
-    const before = request.slice(0, help.index);
-    if (/\b(?:no need to|not|don['’]t|never|avoid)\s*$/i.test(before)) continue;
-    // A task object like "the describe block" is not a new request.
-    const clause = before.split(/[,;:]|\b(?:and|then|but)\b/i).at(-1);
-    if (!TASK_ACTION_VERB_PATTERN.test(clause)) return true;
+  const helpPattern = new RegExp(ENGLISH_HELP_REQUEST_PATTERN, 'giu');
+  for (const clause of request.split(/[,;:]|\b(?:and|then|but)\b/i)) {
+    let cursor = 0;
+    for (const help of clause.matchAll(helpPattern)) {
+      // After a task verb, help words in this clause are task objects.
+      const before = clause.slice(cursor, help.index);
+      if (TASK_ACTION_VERB_PATTERN.test(before)) break;
+      if (!/\b(?:no need to|not|don['’]t|never|avoid)\s*$/i.test(before)) return true;
+      cursor = help.index + help[0].length;
+    }
   }
   return false;
 }
@@ -766,12 +770,9 @@ function hasRussianActivation(context, keyword, offset) {
       ? ` ${keyword}` : '"'.repeat(quote.length));
   for (const match of masked.matchAll(activation)) {
     if (match.index + match[0].length !== offset + keyword.length) continue;
-    // A reference introducing a modal instruction reports it rather than invoking it.
-    if (/^(?:нужно|надо|хочу)\s/iu.test(match[0])) {
-      const source = masked.slice(0, match.index).split(/[;.!?]/u).at(-1);
-      if (REFERENCE_META_PATTERNS.some(pattern => pattern.test(source))) return false;
-    }
-    return true;
+    // A reference can report an imperative as well as a modal instruction.
+    const source = masked.slice(0, match.index).split(/[;.!?]/u).at(-1);
+    return !REFERENCE_META_PATTERNS.some(pattern => pattern.test(source));
   }
   return false;
 }
@@ -962,8 +963,9 @@ function isInformationalKeywordContext(text, position, keywordLength, keywordTex
   if (/^(?:stopomc|cancelomc)$/i.test(keywordText)) {
     const prefix = text.slice(0, position).trim();
     const suffix = text.slice(position + keywordLength);
-    if (/^пожалуйста\s*,?$/iu.test(prefix) && /^\s*[.!?？]*\s*$/u.test(suffix)) return false;
-    if (!prefix && (/^(?:\s*,\s*|\s+)пожалуйста\s*[.!?？]*\s*$/iu.test(suffix) ||
+    const polite = /^пожалуйста\s*,?$/iu.test(prefix);
+    if (polite && /^\s*[.!?？]*\s*$/u.test(suffix)) return false;
+    if ((!prefix || polite) && (/^(?:\s*,\s*|\s+)пожалуйста\s*[.!?？]*\s*$/iu.test(suffix) ||
         /^\s*,\s*(?:а\s+)?(?:что|как|где|когда|почему|зачем|(?:объясни|расскажи)(?:те)?)(?!\p{L})/iu.test(suffix) ||
         /^(?:\s*,\s*|\s+)(?:и|(?:(?:а|и)\s+)?(?:затем|потом))\s+(?:объясни|расскажи)(?:те)?(?=[\s,])/iu.test(suffix))) return false;
   }
