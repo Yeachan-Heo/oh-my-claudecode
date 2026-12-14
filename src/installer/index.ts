@@ -2790,8 +2790,7 @@ export function install(options: InstallOptions = {}): InstallResult {
 
       // Build the HUD script content (compiled from src/hud/index.ts).
       // The wrapper body is read by buildHudWrapper() in src/lib/hud-wrapper-template.ts —
-      // the single TS source of truth, mirrored by scripts/lib/hud-wrapper-template.mjs
-      // for scripts/plugin-setup.mjs. Drift enforced by hud-wrapper-template-sync.test.ts.
+      // the single TS source of truth; the plugin path copies the same .txt in scripts/hud-setup.mjs.
       hudScriptPath = join(HUD_DIR, 'omc-hud.mjs').replace(/\\/g, '/');
       const hudScript = buildHudWrapper(getPackageDir());
 

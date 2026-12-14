@@ -588,12 +588,10 @@ jobs:
       - name: Run subagent-lock performance test
         run: npm exec vitest -- run tests/perf/subagent-lock.bench.ts --fileParallelism=false --maxWorkers=1
 
-      # Some tests execute scripts/plugin-setup.mjs against the real
-      # hooks/hooks.json and rewrite bare `node` to the absolute node binary
-      # path of the runner (e.g. /opt/hostedtoolcache/node/.../bin/node). If we
-      # let that mutated file ship, every end user inherits a node path that
-      # does not exist on their machine. Restore the file to its committed
-      # state before publishing. See issue #2348.
+      # A test that rewrites hooks/hooks.json would bake the runner's absolute
+      # node path into the shipped manifest (e.g. /opt/hostedtoolcache/node/.../bin/node),
+      # which does not exist on end users' machines. Restore the file to its
+      # committed state before publishing. See issue #2348.
       - name: Restore hooks.json before publish
         run: git checkout -- hooks/hooks.json
 

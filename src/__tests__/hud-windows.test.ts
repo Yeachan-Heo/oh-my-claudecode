@@ -187,8 +187,8 @@ describe('HUD Windows Compatibility', () => {
     });
 
     it('shared HUD wrapper template should use pathToFileURL for dynamic imports', () => {
-      // After binary-weaving-mountain, plugin-setup.mjs writes the wrapper
-      // body sourced from scripts/lib/hud-wrapper-template.txt.
+      // After binary-weaving-mountain, the wrapper body is sourced from
+      // scripts/lib/hud-wrapper-template.txt.
       const templatePath = join(packageRoot, 'scripts', 'lib', 'hud-wrapper-template.txt');
       const content = readFileSync(templatePath, 'utf-8');
       expect(content).toContain('pathToFileURL } from "node:url"');
