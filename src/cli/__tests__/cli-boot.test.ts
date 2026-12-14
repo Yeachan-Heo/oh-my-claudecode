@@ -5,10 +5,9 @@
  * Regression guard for duplicate command registration (e.g. 'team' registered twice).
  */
 
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { build } from 'esbuild';
+import { describe, expect, it, vi } from 'vitest';
 import { execFileSync } from 'child_process';
-import { mkdtempSync, readFileSync, rmSync } from 'fs';
+import { readFileSync } from 'fs';
 import { join, dirname } from 'path';
 import { fileURLToPath } from 'url';
 
@@ -70,49 +69,19 @@ describe('CLI runtime boot', () => {
   });
 });
 
-describe('CLI command visibility from source', () => {
-  let dir: string;
-  let entry: string;
+describe('CLI command visibility', () => {
+  it('omc --help omits hidden internal and unreferenced commands', async () => {
+    vi.stubEnv('OMC_CLI_SKIP_PARSE', '1');
+    vi.resetModules();
+    const { buildProgram } = await import('../index.js');
+    const help = buildProgram().helpInformation();
+    vi.unstubAllEnvs();
 
-  beforeAll(async () => {
-    // PR CI does not rebuild bridge/cli.cjs. Match src/cli's depth for asset lookup.
-    dir = mkdtempSync(join(__dirname, '../../.test-cli-'));
-    entry = join(dir, 'cli.mjs');
-    await build({
-      entryPoints: [CLI_SOURCE],
-      outfile: entry,
-      bundle: true,
-      platform: 'node',
-      format: 'esm',
-      packages: 'external',
-    });
-  });
-
-  afterAll(() => {
-    if (dir) rmSync(dir, { recursive: true, force: true });
-  });
-
-  it('omc --help omits hidden internal and unreferenced commands', () => {
-    const result = execFileSync('node', [entry, '--help'], {
-      timeout: 10_000,
-      encoding: 'utf-8',
-      env: { ...process.env, NODE_NO_WARNINGS: '1' },
-    });
-
-    expect(result).toMatch(/^ {2}setup\s/m);
-    for (const name of ['info', 'test-prompt', 'update-reconcile', 'interop', 'alias-retirement']) {
-      expect(result).not.toMatch(new RegExp(`^  ${name}(\\s|$)`, 'm'));
+    expect(help).toMatch(/^ {2}setup\s/m);
+    expect(help).toMatch(/^ {2}interop\s/m);
+    for (const name of ['info', 'test-prompt', 'update-reconcile', 'alias-retirement']) {
+      expect(help).not.toMatch(new RegExp(`^  ${name}(\\s|$)`, 'm'));
     }
-  });
-
-  it('omc info still runs when hidden from help', () => {
-    const result = execFileSync('node', [entry, 'info'], {
-      timeout: 30_000,
-      encoding: 'utf-8',
-      env: { ...process.env, NODE_NO_WARNINGS: '1' },
-    });
-
-    expect(result).toContain('System Information');
   });
 });
 

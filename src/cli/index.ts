@@ -189,7 +189,7 @@ Environment:
  * Interop command - Split-pane tmux session with OMC and OMX
  */
 program
-  .command('interop', { hidden: true })
+  .command('interop')
   .description('Launch split-pane tmux session with Claude Code (OMC) and Codex (OMX)')
   .addHelpText('after', `
 Requirements:
