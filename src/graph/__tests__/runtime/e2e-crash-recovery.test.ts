@@ -94,7 +94,7 @@ function ensureDist(baseDir: string): Promise<void> {
       const tscEntry = require.resolve("typescript/bin/tsc");
       // Preserve ESM and dependency resolution without overwriting tracked dist.
       copyFileSync(join(REPO_ROOT, "package.json"), join(baseDir, "package.json"));
-      for (const dir of ["node_modules", "scripts"]) {
+      for (const dir of ["node_modules", "scripts", "native"]) {
         symlinkSync(join(REPO_ROOT, dir), join(baseDir, dir), "junction");
       }
       const outDir = join(baseDir, "dist");
