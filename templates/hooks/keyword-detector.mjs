@@ -1030,7 +1030,8 @@ function isInformationalKeywordContext(text, position, keywordLength, keywordTex
       const work = (requestLine === line
         ? line.slice(lineOffset + keywordLength).replace(/^\s*[:：]?\s*/u, '')
         : requestLine.trimStart()).replace(/^пожалуйста(?:\s*,\s*|\s+)/iu, '');
-      if (/^(?:auto[ -]?pilot|full auto|fullsend)$/i.test(keywordText) && AUTOPILOT_COMMAND_AFTER.test(` ${work}`)) return false;
+      if (/^(?:auto[ -]?pilot|full auto|fullsend)$/i.test(keywordText) &&
+          AUTOPILOT_COMMAND_AFTER.test(` ${work}`) && !MULTILINGUAL_HELP_REQUEST_PATTERN.test(task)) return false;
       if (/^проверь(?:те)?(?![\p{L}\p{N}_])/iu.test(work) ||
           (work.search(OMC_RU_IMPERATIVE_PATTERN) === 0 && !work.startsWith('сравни'))) return false;
       const report = task.search(OMC_RU_REPORT_PATTERN);
