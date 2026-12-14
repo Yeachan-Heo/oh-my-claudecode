@@ -1570,6 +1570,63 @@ describe('identifiers in blocks that another module composed stay exact with the
     });
   });
 
+  it('budgets escaped ancestor paths in the combined handler and retries deferred context in the same session', () => {
+    withFixture((fixture) => {
+      writeFileSync(join(fixture.project, '.git'), 'gitdir: placeholder');
+      const rulesDir = join(fixture.project, '.claude', 'rules');
+      mkdirSync(rulesDir, { recursive: true });
+      writeFileSync(join(rulesDir, 'style.md'), '---\nalwaysApply: true\n---\nCOMBINED_RULE_BODY\n');
+
+      const zeroWidth = String.fromCodePoint(0x200B);
+      const entries = [];
+      let folder = fixture.project;
+      for (let depth = 0; depth < 8; depth++) {
+        // Each component stays below NAME_MAX in UTF-8; ancestor names recur in every header.
+        folder = join(folder, `level-${depth}-${zeroWidth.repeat(60)}`);
+        mkdirSync(folder);
+        const path = join(folder, 'README.md');
+        const marker = `ANCESTOR_BODY_${depth}_END`;
+        writeFileSync(path, marker);
+        entries.push({ path, marker });
+      }
+      const file = join(folder, 'code.js');
+      writeFileSync(file, 'const x = 1;\n');
+
+      const raw = entries.map(({ path, marker }) => `\n\n[Project README: ${path}]\n${marker}`).join('');
+      expect(raw.length).toBeLessThan(9000);
+      expect(cleanTextBlockKeeping(raw, entries.map(({ path }) => path)).length).toBeGreaterThan(10000);
+
+      const input = {
+        hook_event_name: 'PostToolUse', session_id: 'ctx-escaped-ancestor-budget', tool_name: 'Read',
+        tool_input: { file_path: file }, tool_output: 'const x = 1;', cwd: fixture.project,
+      };
+      const seen = new Set();
+      // Every call is a fresh process, so retry and dedup must use persisted session state.
+      for (let attempt = 0; attempt <= entries.length; attempt++) {
+        const out = runHook('post-tool-rules-injector.mjs', input, fixture, SWITCH_ON);
+        const text = out.hookSpecificOutput?.additionalContext ?? '';
+        expect(text.length).toBeLessThanOrEqual(9000);
+        expect(hasControl(text, LF_TAB)).toBe(false);
+        if (attempt === 0) expect(text).toContain('COMBINED_RULE_BODY');
+        else expect(text).not.toContain('COMBINED_RULE_BODY');
+
+        const delivered = entries.filter(({ marker }) => text.includes(marker));
+        for (const { path, marker } of delivered) {
+          expect(seen.has(marker)).toBe(false);
+          expect(text).toContain(`[Project README: ${jsonName(path)}]`);
+          seen.add(marker);
+        }
+        if (attempt === 0) expect(seen.size).toBeLessThan(entries.length);
+        if (seen.size === entries.length) {
+          const final = runHook('post-tool-rules-injector.mjs', input, fixture, SWITCH_ON);
+          expect(final.hookSpecificOutput?.additionalContext ?? '').toBe('');
+          break;
+        }
+      }
+      expect(seen.size).toBe(entries.length);
+    });
+  });
+
   for (const [characterLabel, character] of Object.entries(BLOCK_CHARACTERS)) {
     for (const repeat of [1, 60]) {
       it(`directory injector: a README over the limit below a path with a ${characterLabel} (${repeat} times) is named exactly in the header and the truncation notice`, () => {

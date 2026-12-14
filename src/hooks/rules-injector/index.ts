@@ -72,10 +72,11 @@ export function createRulesInjectorHook(workingDirectory: string) {
   function processFilePathForRules(
     filePath: string,
     sessionId: string,
-    maxChars: number
-  ): { rules: RuleToInject[]; skipped: string[] } {
+    maxChars: number,
+    measure: (text: string) => number,
+  ): string {
     const resolved = resolveFilePath(filePath);
-    if (!resolved) return { rules: [], skipped: [] };
+    if (!resolved) return '';
 
     const projectRoot = findProjectRoot(resolved);
     const cache = getSessionCache(sessionId);
@@ -118,39 +119,30 @@ export function createRulesInjectorHook(workingDirectory: string) {
 
     // Only applicable, unseen rules can appear in the skipped-files notice.
     const paths = Array.from(pending.values(), ({ rule }) => rule.relativePath);
-    let remaining = maxChars - skippedContextNotice(paths, maxChars).length;
-    const toInject: RuleToInject[] = [];
+    const budget = maxChars - measure(skippedContextNotice(paths, maxChars, measure));
+    let output = '';
     const skipped: string[] = [];
-    for (const [contentHash, { rule, realPath }] of pending) {
-      const size = formatRule(rule).length;
-      if (size > remaining) {
+    const ordered = [...pending].sort((a, b) => a[1].rule.distance - b[1].rule.distance);
+    for (const [contentHash, { rule, realPath }] of ordered) {
+      const block = formatRule(rule);
+      if (measure(output + block) > budget) {
         skipped.push(rule.relativePath);
         continue;
       }
-      remaining -= size;
-      toInject.push(rule);
+      output += block;
       cache.realPaths.add(realPath);
       cache.contentHashes.add(contentHash);
     }
 
-    if (toInject.length > 0) {
-      // Sort by distance (closest first)
-      toInject.sort((a, b) => a.distance - b.distance);
+    if (output) {
       saveInjectedRules(sessionId, cache);
     }
 
-    return { rules: toInject, skipped };
+    return output + skippedContextNotice(skipped, maxChars, notice => measure(output + notice));
   }
 
   function formatRule(rule: RuleToInject): string {
     return `\n\n[Rule: ${rule.relativePath}]\n[Match: ${rule.matchReason}]\n${rule.content}`;
-  }
-
-  /**
-   * Format rules for injection into output.
-   */
-  function formatRulesForInjection(rules: RuleToInject[]): string {
-    return rules.map(formatRule).join('');
   }
 
   return {
@@ -161,15 +153,14 @@ export function createRulesInjectorHook(workingDirectory: string) {
       toolName: string,
       filePath: string,
       sessionId: string,
-      maxChars: number = Infinity
+      maxChars: number = Infinity,
+      measure: (text: string) => number = text => text.length,
     ): string => {
       if (!TRACKED_TOOLS.includes(toolName.toLowerCase())) {
         return '';
       }
 
-      const { rules, skipped } = processFilePathForRules(filePath, sessionId, maxChars);
-      const text = formatRulesForInjection(rules);
-      return text + skippedContextNotice(skipped, maxChars - text.length);
+      return processFilePathForRules(filePath, sessionId, maxChars, measure);
     },
 
     /**

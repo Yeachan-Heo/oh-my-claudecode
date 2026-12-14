@@ -53,9 +53,6 @@ export async function directoryContextFor({ toolName, filePath, sessionId, cwd }
   if (!createDirectoryReadmeInjectorHook) return null;
 
   const hook = createDirectoryReadmeInjectorHook(cwd);
-  const contextText = hook.processToolExecution(toolName, filePath, sessionId, maxChars);
-  if (!contextText) return null;
-
   const sanitize = await loadContextText();
   let paths = [];
   if (sanitize && typeof hook.getContextFilesForFile === 'function') {
@@ -65,5 +62,7 @@ export async function directoryContextFor({ toolName, filePath, sessionId, cwd }
       // The paths are not known: the text is cleaned as a whole.
     }
   }
-  return sanitize ? sanitize.cleanTextBlockKeeping(contextText, paths) : contextText;
+  const render = text => sanitize ? sanitize.cleanTextBlockKeeping(text, paths) : text;
+  const contextText = hook.processToolExecution(toolName, filePath, sessionId, maxChars, text => render(text).length);
+  return contextText ? render(contextText) : null;
 }

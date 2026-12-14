@@ -46,7 +46,7 @@ try {
 }
 
 // Claude Code caps one hook's additionalContext at 10000 characters (over the cap it replaces the text with a file path).
-// The budget sits below the cap, leaving room for the note the sanitizer may append to each part.
+// Measure each candidate with identifier escaping and the decode note before marking it injected.
 const CONTEXT_LIMIT_CHARS = 9000;
 const PART_SEPARATOR = '\n\n';
 
@@ -63,9 +63,6 @@ async function rulesContextFor({ toolName, filePath, sessionId, cwd }, maxChars)
   // determine the project boundary — so worktree isolation is maintained
   // even when cwd points to a parent repository.
   const hook = createRulesInjectorHook(cwd);
-  const rulesText = hook.processToolExecution(toolName, filePath, sessionId, maxChars);
-  if (!rulesText) return null;
-
   const sanitize = await loadContextText();
   let names = [];
   if (sanitize && typeof hook.getRulesForFile === 'function') {
@@ -78,7 +75,9 @@ async function rulesContextFor({ toolName, filePath, sessionId, cwd }, maxChars)
       // The names are not known: the text is cleaned as a whole.
     }
   }
-  return sanitize ? sanitize.cleanTextBlockKeeping(rulesText, names) : rulesText;
+  const render = text => sanitize ? sanitize.cleanTextBlockKeeping(text, names) : text;
+  const rulesText = hook.processToolExecution(toolName, filePath, sessionId, maxChars, text => render(text).length);
+  return rulesText ? render(rulesText) : null;
 }
 
 async function main() {

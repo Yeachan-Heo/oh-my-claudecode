@@ -139,7 +139,8 @@ export function createDirectoryReadmeInjectorHook(workingDirectory: string) {
   function processFilePathForContextFiles(
     filePath: string,
     sessionID: string,
-    maxChars: number
+    maxChars: number,
+    measure: (text: string) => number,
   ): string {
     const resolved = resolveFilePath(filePath);
     if (!resolved) return '';
@@ -149,7 +150,7 @@ export function createDirectoryReadmeInjectorHook(workingDirectory: string) {
     // Only context files not yet injected can be injected or skipped, so only they are reserved for the notice.
     const contextPaths = findContextFilesUp(dir).filter((contextPath) => !cache.has(contextPath));
     // The notice for the skipped files is reserved up front, so the output never exceeds maxChars.
-    const budget = maxChars - skippedContextNotice(contextPaths, maxChars).length;
+    const budget = maxChars - measure(skippedContextNotice(contextPaths, maxChars, measure));
     const skipped: string[] = [];
 
     let output = '';
@@ -170,7 +171,7 @@ export function createDirectoryReadmeInjectorHook(workingDirectory: string) {
 
         const label = getContextLabel(contextPath);
         const block = `\n\n[${label}: ${contextPath}]\n${result}${truncationNotice}`;
-        if (output.length + block.length > budget) {
+        if (measure(output + block) > budget) {
           skipped.push(contextPath);
           continue;
         }
@@ -187,7 +188,7 @@ export function createDirectoryReadmeInjectorHook(workingDirectory: string) {
       saveInjectedPaths(sessionID, cache);
     }
 
-    return output + skippedContextNotice(skipped, maxChars - output.length);
+    return output + skippedContextNotice(skipped, maxChars, notice => measure(output + notice));
   }
 
   return {
@@ -198,13 +199,14 @@ export function createDirectoryReadmeInjectorHook(workingDirectory: string) {
       toolName: string,
       filePath: string,
       sessionID: string,
-      maxChars: number = Infinity
+      maxChars: number = Infinity,
+      measure: (text: string) => number = text => text.length,
     ): string => {
       if (!TRACKED_TOOLS.includes(toolName.toLowerCase())) {
         return '';
       }
 
-      return processFilePathForContextFiles(filePath, sessionID, maxChars);
+      return processFilePathForContextFiles(filePath, sessionID, maxChars, measure);
     },
 
     /**
