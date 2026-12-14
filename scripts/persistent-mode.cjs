@@ -1270,7 +1270,6 @@ async function main() {
         }
         writeJsonFile(ralph.path, ralph.state);
 
-
         const ralphReason = `[RALPH LOOP - ITERATION ${iteration + 1}/${maxIter}] Work is NOT done. Continue working.\nWhen FULLY complete (after Architect verification), run /oh-my-claudecode:cancel to cleanly exit ralph mode and clean up all state files. If cancel fails, retry with /oh-my-claudecode:cancel --force.\n${ralph.state.prompt ? `Task: ${ralph.state.prompt}` : ""}`;
         console.log(
           JSON.stringify({
@@ -1310,7 +1309,6 @@ async function main() {
           autopilot.state.reinforcement_count = newCount;
           autopilot.state.last_checked_at = new Date().toISOString();
           writeJsonFile(autopilot.path, autopilot.state);
-
 
           const cancelGuidance = typeof autopilot.state.session_id === "string" && autopilot.state.session_id === sessionId
             ? " When all phases are complete, run /oh-my-claudecode:cancel to cleanly exit and clean up this session's autopilot state files. If cancel fails, retry with /oh-my-claudecode:cancel --force."
@@ -1415,7 +1413,6 @@ async function main() {
         } else {
           writeStopBreaker(stateDir, "ralplan", breakerCount, sessionId);
 
-
           const ralplanReason = `[RALPLAN - CONSENSUS PLANNING | REINFORCEMENT ${breakerCount}/${RALPLAN_STOP_BLOCKER_MAX}] The ralplan consensus workflow is active. Continue the Planner/Architect/Critic planning loop only. Ralplan is read-only/planning mode: do not implement, invoke execution skills, edit source, commit, push, or open PRs from this continuation. When consensus is reached, stop at a pending-approval handoff and require explicit user approval before execution. When done, run /oh-my-claudecode:cancel to cleanly exit.`;
           console.log(JSON.stringify({
             decision: "block",
@@ -1439,7 +1436,6 @@ async function main() {
           ultrapilot.state.last_checked_at = new Date().toISOString();
           writeJsonFile(ultrapilot.path, ultrapilot.state);
 
-
           console.log(
             JSON.stringify({
               decision: "block",
@@ -1461,7 +1457,6 @@ async function main() {
           swarmSummary.reinforcement_count = newCount;
           swarmSummary.last_checked_at = new Date().toISOString();
           writeJsonFile(join(stateDir, "swarm-summary.json"), swarmSummary);
-
 
           console.log(
             JSON.stringify({
@@ -1485,7 +1480,6 @@ async function main() {
           pipeline.state.last_checked_at = new Date().toISOString();
           writeJsonFile(pipeline.path, pipeline.state);
 
-
           console.log(
             JSON.stringify({
               decision: "block",
@@ -1507,7 +1501,6 @@ async function main() {
           team.state.last_checked_at = new Date().toISOString();
           writeJsonFile(team.path, team.state);
 
-
           console.log(
             JSON.stringify({
               decision: "block",
@@ -1528,7 +1521,6 @@ async function main() {
           omcTeams.state.reinforcement_count = newCount;
           omcTeams.state.last_checked_at = new Date().toISOString();
           writeJsonFile(omcTeams.path, omcTeams.state);
-
 
           console.log(
             JSON.stringify({
