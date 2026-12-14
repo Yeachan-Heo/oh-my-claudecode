@@ -2030,10 +2030,13 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
       'guard = runpy.run_path(sys.argv[0])',
       'os.name = "nt"',
       'os.environ["MSYS2_ARG_CONV_EXCL"] = "*"',
-      'print(json.dumps(guard["word_files"]("/c/hooks/audit.py", [])))',
+      'import ntpath',
+      'os.path = ntpath',
+      'print(json.dumps(guard["word_files"]("/c/hooks/audit.py", [], ["D:/hooks"])))',
     ].join('\n'), [GUARD, ...guardArgs(f, ['--once'])]);
     expect(r.status, r.stderr).toBe(0);
     expect(JSON.parse(r.stdout)).toEqual(expect.arrayContaining(['C:/hooks/audit.py', '/c/hooks/audit.py']));
+    expect(JSON.parse(r.stdout)).toContain('D:/c/hooks/audit.py');
   });
 
   it.skipIf(!IS_WINDOWS)('on Windows a pattern program written with a Git Bash drive (/c/...) is read as the drive it names: an absent state file that the pattern may match is refused as the same pattern with a drive letter is (status 2, "may name")', () => {
@@ -2341,6 +2344,23 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
       '    except guard["ScanIncomplete"]: pass',
       '    else: raise AssertionError(escape)',
       `assert tokens(r"python.exe $'C:/hooks/\\u0063af\\xc3\\xa9.py'") == ["python.exe", "C:/hooks/café.py"]`,
+    ].join('\n'), [GUARD, ...guardArgs(f)]);
+    expect(result.status, result.stderr).toBe(0);
+  });
+
+  it('checks relative stream bases for hard links in named working directories', () => {
+    const f = fixture('relative-stream-link');
+    const result = runPyCode([
+      'import os, runpy, sys, tempfile',
+      'sys.argv = sys.argv[1:]',
+      'guard = runpy.run_path(sys.argv[0])',
+      'with tempfile.TemporaryDirectory() as directory:',
+      '    out = os.path.join(directory, "audit.py")',
+      '    open(out, "w").close()',
+      '    os.link(out, os.path.join(directory, "alias.py"))',
+      '    written = [guard["path_key"](out)]',
+      '    assert guard["stream_colon"]("alias.py:$STREAM", written, [directory])',
+      '    assert not guard["stream_colon"]("other.py:$STREAM", written, [directory])',
     ].join('\n'), [GUARD, ...guardArgs(f)]);
     expect(result.status, result.stderr).toBe(0);
   });
