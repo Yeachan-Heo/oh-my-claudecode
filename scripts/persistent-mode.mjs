@@ -114,6 +114,8 @@ async function recordLearnerExtractionShadow(data) {
       questions: LEARNER_EXTRACTION_QUESTIONS,
       heuristic,
       permissionMode: data.permission_mode,
+      // The answer is read only for the learner hint; without it the Stop does not wait for it.
+      waitForAnswer: isJevFlagOn("OMC_JEV_LEARNER_HINT"),
     });
     if (isJevFlagOn("OMC_JEV_LEARNER_HINT")) {
       const noul = jevNoulOf(jevResult, "extractable_moment");
