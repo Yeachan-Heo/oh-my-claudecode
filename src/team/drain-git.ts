@@ -128,6 +128,16 @@ needs_tracking() {
       return 1
     fi
     expansion=$(git "$@" config --get "alias.$command_name") || break
+    if [ "$depth" = 0 ] && [ "$expanded" -lt 16 ]; then
+      case "$expansion" in
+        *"'"*|*'"'*|*'\\'*) ;;
+        '-c '*|--config-env*)
+          # Re-enter option parsing so the proxy follows alias-local config.
+          # Globbing is disabled; never evaluate alias text as shell code.
+          alias_options=$expansion
+          return 0 ;;
+      esac
+    fi
     case "$expansion" in
       # Git for Windows can select git.exe ahead of the extensionless
       # shim. Track a single plain Git invocation at the alias boundary.
@@ -178,6 +188,18 @@ track_writer() {
       -*) set -- "$@" "$1"; shift; remaining=$((remaining-1)) ;;
       *)
         needs_tracking "$@" || return
+        if [ -n "$alias_options" ]; then
+          shift
+          remaining=$((remaining-1))
+          set -- "$@" $alias_options
+          alias_options=
+          expanded=$((expanded+1))
+          while [ "$remaining" -gt 0 ]; do
+            set -- "$@" "$1"; shift; remaining=$((remaining-1))
+          done
+          track_writer "$@"
+          return
+        fi
         select_hooks "$@" || return
         set -- "$@" -c omc.${marker}-begin=true -c include.path=${pathArg(nestedScope)} -c omc.${marker}-end=true
         while [ "$remaining" -gt 0 ]; do
@@ -196,6 +218,8 @@ track_writer() {
   done
 }
 shell_alias=0
+alias_options=
+expanded=0
 track_writer "$@"
 if [ "$shell_alias" = 1 ]; then
   # Git prepends its exec directory to PATH before invoking the shell.
@@ -214,7 +238,16 @@ exec git "$@"
   # Git can discover the main checkout without exporting GIT_DIR.
   writer_dir=$(git rev-parse --absolute-git-dir) || exit 1
   pseudo_prefix=
-  if [ "$writer_dir" -ef ${pathArg(common)} ]; then pseudo_prefix=common-; fi
+  private_prefix=
+  if [ "$writer_dir" -ef ${pathArg(common)} ]; then
+    pseudo_prefix=common-
+    private_prefix=main/
+  elif ! [ "$writer_dir" -ef ${pathArg(dirname(scratch))} ]; then
+    private_prefix="worktrees/\${writer_dir##*/}/"
+    [ "$writer_dir" -ef ${pathArg(common)}/"$private_prefix" ] || exit 1
+    mkdir -p "$scratch/$private_prefix" || exit 1
+    pseudo_prefix=$private_prefix
+  fi
   pin() {
     if [ -f "$1" ] && ! [ "$1" -ef "$scratch/$2" ]; then
       ln -f "$1" "$scratch/$2" || exit 1
@@ -294,9 +327,13 @@ exec git "$@"
         fi ;;
       ${operationRefs.join('|')}) pin "$writer_dir/$name.lock" "$pseudo_prefix$name-pin" ;;
       refs/*)
-        mkdir -p "$scratch/\${name%/*}" || exit 1
+        target=$name
+        case "$name" in
+          refs/bisect/*|refs/worktree/*|refs/rewritten/*) target="$private_prefix$name" ;;
+        esac
+        mkdir -p "$scratch/\${target%/*}" || exit 1
         # Git forbids .lock on every ref component, so pins cannot be directories.
-        pin "$path" "$name.lock" ;;
+        pin "$path" "$target.lock" ;;
     esac
     case "$name:$new" in
       refs/*:*[!0]*) continue ;;
@@ -427,7 +464,7 @@ function captureBatches(scratch: string, leader: string, deadline: number, budge
   }
 }
 
-function releaseRefPins(scratch: string, deadline: number, prefix = 'refs'): void {
+function releaseRefPins(scratch: string, deadline: number, dir = dirname(scratch), prefix = 'refs'): void {
   const directory = join(scratch, prefix);
   if (!lstatSync(directory, { throwIfNoEntry: false })?.isDirectory()) return;
   const entries = opendirSync(directory);
@@ -435,9 +472,8 @@ function releaseRefPins(scratch: string, deadline: number, prefix = 'refs'): voi
     for (let entry; (entry = entries.readSync());) {
       remaining(deadline);
       const name = `${prefix}/${entry.name}`;
-      if (entry.isDirectory()) releaseRefPins(scratch, deadline, name);
+      if (entry.isDirectory()) releaseRefPins(scratch, deadline, dir, name);
       if (!entry.isFile() || !name.endsWith('.lock')) continue;
-      const dir = dirname(scratch);
       const root = /^refs\/(bisect|worktree|rewritten)\//.test(name) ? dir : commonDir(dir);
       const lock = checkoutFile(root, name);
       const pin = join(scratch, name);
@@ -499,11 +535,25 @@ function releaseReservation(scratch: string, leaderLock?: string, deadline = Inf
         if (sameFile(join(scratch, name), path)) unlinkSync(path);
       }
       if (sameFile(join(scratch, 'leader-pin'), leaderLock)) unlinkSync(leaderLock);
-      for (const prefix of ['', 'common-']) {
-        const dir = prefix ? commonDir(dirname(scratch)) : dirname(scratch);
+      const common = commonDir(dirname(scratch));
+      releaseRefPins(join(scratch, 'main'), deadline, common);
+      const releasePseudo = (pins: string, dir: string, prefix = '') => {
         for (const name of operationRefs) {
           const path = join(dir, name + '.lock');
-          if (sameFile(join(scratch, prefix + name + '-pin'), path)) unlinkSync(path);
+          if (sameFile(join(pins, prefix + name + '-pin'), path)) unlinkSync(path);
+        }
+      };
+      releasePseudo(scratch, dirname(scratch));
+      releasePseudo(scratch, common, 'common-');
+      const worktrees = join(scratch, 'worktrees');
+      if (lstatSync(worktrees, { throwIfNoEntry: false })?.isDirectory()) {
+        for (const entry of readdirSync(worktrees, { withFileTypes: true })) {
+          remaining(deadline);
+          if (!entry.isDirectory()) continue;
+          const pins = join(worktrees, entry.name);
+          const dir = join(common, 'worktrees', entry.name);
+          releaseRefPins(pins, deadline, dir);
+          releasePseudo(pins, dir);
         }
       }
     }

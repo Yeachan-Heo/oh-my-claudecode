@@ -181,7 +181,7 @@ describe('Team drain Git hook configuration', () => {
     git(config.repoRoot, 'update-ref', 'refs/heads/bookkeeping', 'HEAD');
   }, 10000);
 
-  it.skipIf(process.platform !== 'linux')('tracks same-repository writers using an alternate hooks directory', async () => {
+  it.skipIf(process.platform !== 'linux').each(['direct', 'alias'])('tracks same-repository writers using an alternate hooks directory (%s)', async mode => {
     config.drainTimeoutMs = 2000;
     const { repoRoot } = config;
     const handle = await start();
@@ -190,13 +190,16 @@ describe('Team drain Git hook configuration', () => {
     const hooks = join(repoRoot, 'alternate-hooks');
     mkdirSync(hooks);
     vi.stubEnv('ALTERNATE_HOOKS', hooks);
-    installGitHook('pre-merge-commit', 'git -c core.hooksPath="$ALTERNATE_HOOKS" update-ref refs/heads/bookkeeping HEAD || exit 1');
+    if (mode === 'alias') git(repoRoot, 'config', 'alias.record', `-c core.hooksPath=${hooks} update-ref`);
+    installGitHook('pre-merge-commit', mode === 'alias'
+      ? 'git record refs/heads/bookkeeping HEAD || exit 1'
+      : 'git -c core.hooksPath="$ALTERNATE_HOOKS" update-ref refs/heads/bookkeeping HEAD || exit 1');
     const transaction = join(hooks, 'reference-transaction');
     writeFileSync(transaction, [
       '#!/bin/sh',
       '[ "$1" = prepared ] && grep -q " refs/heads/bookkeeping$" || exit 0',
       '[ "$(cat /proc/$PPID/comm)" = git ] && [ /proc/$PPID/cwd -ef . ] || exit 1',
-      'trap \'[ /proc/$PPID/cwd -ef . ] && kill -CONT "$PPID"\' EXIT',
+      mode === 'alias' ? 'trap "" TERM' : 'trap \'[ /proc/$PPID/cwd -ef . ] && kill -CONT "$PPID"\' EXIT',
       'touch "$0.ready"',
       'kill -STOP "$PPID"',
       'sleep 6',
@@ -215,9 +218,62 @@ describe('Team drain Git hook configuration', () => {
     const phases = readFileSync(transaction + '.retry', 'utf8').trim().split('\n');
     expect(phases.slice(-2)).toEqual(['prepared', 'committed']);
     unlinkSync(transaction + '.retry');
-    git(repoRoot, '-c', `core.hooksPath=${hooks}`, 'update-ref', 'refs/heads/bookkeeping', 'HEAD');
+    const retryCommand = mode === 'alias' ? ['record'] : ['-c', `core.hooksPath=${hooks}`, 'update-ref'];
+    git(repoRoot, ...retryCommand, 'refs/heads/bookkeeping', 'HEAD');
     expect(readFileSync(transaction + '.retry', 'utf8').trim().split('\n')).toEqual(phases);
     expect(git(repoRoot, 'rev-parse', 'refs/heads/bookkeeping')).toBe(git(repoRoot, 'rev-parse', 'HEAD'));
+  }, 10000);
+
+  it.skipIf(process.platform !== 'linux').each(['refs/worktree/probe', 'HEAD'])('recovers a nested writer in a different detached linked worktree (%s)', async ref => {
+    const { repoRoot, leaderBranch } = config;
+    const leaderRef = `refs/heads/${leaderBranch}`;
+    const merger = join(repoRoot, '..', 'nested-merger');
+    const other = join(repoRoot, '..', 'nested-detached');
+    git(repoRoot, 'worktree', 'add', '--force', merger, leaderBranch);
+    git(repoRoot, 'worktree', 'add', '--detach', other, 'HEAD');
+    const dir = git(merger, 'rev-parse', '--absolute-git-dir');
+    const otherDir = git(other, 'rev-parse', '--absolute-git-dir');
+    const base = git(other, 'rev-parse', 'HEAD');
+    const sha = await fixture.commitFile('worker-1', 'incoming.txt', 'incoming\n');
+    const lock = join(otherDir, `${ref}.lock`);
+    vi.stubEnv('OTHER_WORKTREE', other);
+    installGitHook('post-index-change', [
+      'unset $(git rev-parse --local-env-vars)',
+      `git -C "$OTHER_WORKTREE" update-ref ${ref} ${sha} || exit 1`,
+    ].join('\n'));
+    const transaction = installGitHook('reference-transaction', [
+      `[ "$1" = prepared ] && grep -q " ${ref}$" || exit 0`,
+      '[ "$(cat /proc/$PPID/comm)" = git ] && [ /proc/$PPID/cwd -ef "$OTHER_WORKTREE" ] || exit 1',
+      'trap "" TERM',
+      'touch "$0.ready"',
+      'kill -STOP "$PPID"',
+      'sleep 60',
+    ].join('\n'));
+    const runner = createDrainGit(Date.now() + 2000, merger, leaderRef);
+    try {
+      await expect(runner.git(merger, 'read-tree', 'HEAD')).rejects.toBeInstanceOf(DrainTimeout);
+    } finally {
+      await runner.dispose();
+    }
+    expect(existsSync(transaction + '.ready')).toBe(true);
+    expect(existsSync(lock)).toBe(false);
+    expect(existsSync(join(dir, 'index.lock'))).toBe(false);
+    expect(readdirSync(dir).filter(name => name.startsWith('omc-drain-'))).toEqual([]);
+    expect(git(other, 'rev-parse', 'HEAD')).toBe(base);
+    if (ref !== 'HEAD') expect(git(other, 'for-each-ref', '--format=%(refname)', ref)).toBe('');
+    expect(git(repoRoot, 'rev-parse', leaderRef)).toBe(base);
+
+    installGitHook('reference-transaction', 'cat >/dev/null');
+    const retry = createDrainGit(Date.now() + 5000, merger, leaderRef);
+    try {
+      await retry.git(merger, 'read-tree', 'HEAD');
+    } finally {
+      await retry.dispose();
+    }
+    expect(git(other, 'rev-parse', ref)).toBe(sha);
+    expect(git(repoRoot, 'rev-parse', leaderRef)).toBe(base);
+    expect(existsSync(lock)).toBe(false);
+    expect(existsSync(join(dir, 'index.lock'))).toBe(false);
   }, 10000);
 
   it.skipIf(process.platform !== 'linux')('runs the installed git-subtree split inside a merge hook', async context => {
