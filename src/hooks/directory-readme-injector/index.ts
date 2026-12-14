@@ -16,6 +16,7 @@ import {
   clearInjectedPaths,
 } from './storage.js';
 import { CONTEXT_FILENAMES, TRACKED_TOOLS } from './constants.js';
+import { skippedContextNotice } from '../context-limit-notice.js';
 
 // Re-export submodules
 export * from './types.js';
@@ -131,12 +132,14 @@ export function createDirectoryReadmeInjectorHook(workingDirectory: string) {
   }
 
   /**
-   * Process a file path and return context file content to inject.
+   * Process a file path and return context file content to inject within maxChars.
    * Finds both README.md and AGENTS.md files walking up the directory tree.
+   * A file that does not fit is not marked as injected, so a later tool call can still inject it.
    */
   function processFilePathForContextFiles(
     filePath: string,
-    sessionID: string
+    sessionID: string,
+    maxChars: number
   ): string {
     const resolved = resolveFilePath(filePath);
     if (!resolved) return '';
@@ -144,8 +147,12 @@ export function createDirectoryReadmeInjectorHook(workingDirectory: string) {
     const dir = dirname(resolved);
     const cache = getSessionCache(sessionID);
     const contextPaths = findContextFilesUp(dir);
+    // The notice for the skipped files is reserved up front, so the output never exceeds maxChars.
+    const budget = maxChars - skippedContextNotice(contextPaths).length;
+    const skipped: string[] = [];
 
     let output = '';
+    let accepted = 0;
 
     for (const contextPath of contextPaths) {
       // Track by full file path to allow both README.md and AGENTS.md
@@ -161,18 +168,25 @@ export function createDirectoryReadmeInjectorHook(workingDirectory: string) {
           : '';
 
         const label = getContextLabel(contextPath);
-        output += `\n\n[${label}: ${contextPath}]\n${result}${truncationNotice}`;
+        const block = `\n\n[${label}: ${contextPath}]\n${result}${truncationNotice}`;
+        if (output.length + block.length > budget) {
+          skipped.push(contextPath);
+          continue;
+        }
+
+        output += block;
         cache.add(contextPath);
+        accepted++;
       } catch {
         // Skip files that can't be read
       }
     }
 
-    if (output) {
+    if (accepted > 0) {
       saveInjectedPaths(sessionID, cache);
     }
 
-    return output;
+    return output + skippedContextNotice(skipped);
   }
 
   return {
@@ -182,13 +196,14 @@ export function createDirectoryReadmeInjectorHook(workingDirectory: string) {
     processToolExecution: (
       toolName: string,
       filePath: string,
-      sessionID: string
+      sessionID: string,
+      maxChars: number = Infinity
     ): string => {
       if (!TRACKED_TOOLS.includes(toolName.toLowerCase())) {
         return '';
       }
 
-      return processFilePathForContextFiles(filePath, sessionID);
+      return processFilePathForContextFiles(filePath, sessionID, maxChars);
     },
 
     /**

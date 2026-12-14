@@ -16,7 +16,7 @@ import { TRACKED_TOOLS as RULES_TRACKED_TOOLS } from '../hooks/rules-injector/co
 
 const REPO_ROOT = resolve(__dirname, '..', '..');
 const SCRIPT_NAME = 'post-tool-directory-context-injector.mjs';
-const SCRIPT_PATH = join(REPO_ROOT, 'scripts', SCRIPT_NAME);
+const DIRECTORY_MODULE_PATH = join(REPO_ROOT, 'scripts', SCRIPT_NAME);
 const RULES_HANDLER_PATH = join(REPO_ROOT, 'scripts', 'post-tool-rules-injector.mjs');
 const DIST_HOOK = join(REPO_ROOT, 'dist', 'hooks', 'directory-readme-injector', 'index.js');
 
@@ -35,7 +35,7 @@ function postToolUseCommands(): string[] {
 }
 
 function runInjector(payload: unknown, env: Record<string, string> = {}): Record<string, unknown> {
-  const stdout = execFileSync(process.execPath, [SCRIPT_PATH], {
+  const stdout = execFileSync(process.execPath, [RULES_HANDLER_PATH], {
     input: JSON.stringify(payload),
     encoding: 'utf-8',
     env: { ...process.env, CLAUDE_PLUGIN_ROOT: REPO_ROOT, ...env },
@@ -44,10 +44,6 @@ function runInjector(payload: unknown, env: Record<string, string> = {}): Record
 }
 
 describe('PostToolUse directory-context injector registration (issue #4006)', () => {
-  it('ships the wrapper script', () => {
-    expect(existsSync(SCRIPT_PATH)).toBe(true);
-  });
-
   it('delivers nested AGENTS.md through the registered PostToolUse rules handler', () => {
     const commands = postToolUseCommands();
     expect(commands.some((command) => command.includes('post-tool-rules-injector.mjs'))).toBe(true);
@@ -74,7 +70,7 @@ describe('PostToolUse directory-context injector registration (issue #4006)', ()
   });
 
   it('loads the hook from the built dist path the build emits', () => {
-    const source = readFileSync(SCRIPT_PATH, 'utf-8');
+    const source = readFileSync(DIRECTORY_MODULE_PATH, 'utf-8');
     expect(source).toContain("'dist', 'hooks', 'directory-readme-injector', 'index.js'");
     expect(source).toContain('createDirectoryReadmeInjectorHook');
   });
@@ -118,28 +114,36 @@ describe('PostToolUse directory-context injector registration (issue #4006)', ()
     }
   });
 
-  it.skipIf(!existsSync(DIST_HOOK))('keeps the combined rules and directory context within the platform output limit', () => {
+  it.skipIf(!existsSync(DIST_HOOK))('leaves a context file that does not fit the output limit out, names its path, and does not mark it', () => {
     const projectRoot = mkdtempSync(join(tmpdir(), 'omc-injector-cap-'));
     try {
       mkdirSync(join(projectRoot, 'src', 'nested'), { recursive: true });
-      writeFileSync(join(projectRoot, 'src', 'nested', 'AGENTS.md'), `# nested\n\n${'LONG-AGENTS-LINE\n'.repeat(1500)}`);
+      const agentsPath = join(projectRoot, 'src', 'nested', 'AGENTS.md');
+      writeFileSync(agentsPath, `# nested\n\n${'LONG-AGENTS-LINE\n'.repeat(1500)}`);
       writeFileSync(join(projectRoot, 'src', 'nested', 'code.ts'), 'export {};\n');
 
-      const result = execFileSync(process.execPath, [RULES_HANDLER_PATH], {
-        input: JSON.stringify({
-          tool_name: 'Read',
-          tool_input: { file_path: join(projectRoot, 'src', 'nested', 'code.ts') },
-          session_id: `cap-${Date.now()}`,
-          cwd: projectRoot,
-        }),
-        encoding: 'utf-8',
-        env: { ...process.env, CLAUDE_PLUGIN_ROOT: REPO_ROOT },
-      });
-      const output = JSON.parse(result.trim()) as { hookSpecificOutput?: { additionalContext: string } };
-      const context = output.hookSpecificOutput?.additionalContext ?? '';
+      const payload = {
+        tool_name: 'Read',
+        tool_input: { file_path: join(projectRoot, 'src', 'nested', 'code.ts') },
+        session_id: `cap-${Date.now()}`,
+        cwd: projectRoot,
+      };
+      const additionalContextOf = (): string => {
+        const result = execFileSync(process.execPath, [RULES_HANDLER_PATH], {
+          input: JSON.stringify(payload),
+          encoding: 'utf-8',
+          env: { ...process.env, CLAUDE_PLUGIN_ROOT: REPO_ROOT },
+        });
+        const output = JSON.parse(result.trim()) as { hookSpecificOutput?: { additionalContext: string } };
+        return output.hookSpecificOutput?.additionalContext ?? '';
+      };
 
-      expect(context).toContain('LONG-AGENTS-LINE');
-      expect(context.length).toBeLessThanOrEqual(10_000);
+      // The second call still names the file: a file that did not fit was not marked as injected.
+      for (const context of [additionalContextOf(), additionalContextOf()]) {
+        expect(context).not.toContain('LONG-AGENTS-LINE');
+        expect(context).toContain(agentsPath);
+        expect(context.length).toBeLessThanOrEqual(10_000);
+      }
     } finally {
       rmSync(projectRoot, { recursive: true, force: true });
     }

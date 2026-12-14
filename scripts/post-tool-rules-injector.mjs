@@ -16,7 +16,8 @@
  * path via findProjectRoot, not from data.cwd. A .git FILE at the worktree
  * root stops the upward walk, preventing parent-repo rules from leaking in.
  *
- * Each part is capped at PART_MAX_CHARS so that both fit into the context the platform keeps from one hook.
+ * Both parts together fit CONTEXT_LIMIT_CHARS. Whole entries are packed into the budget; an entry that does not fit is left
+ * out and not marked as injected, and a notice names its path.
  */
 
 import { isAbsolute, join, dirname } from 'path';
@@ -44,22 +45,17 @@ try {
   // dist not available — skip rules injection silently
 }
 
-// Claude Code caps one hook's additionalContext at 10000 characters (over the cap it replaces the text with a file path), so
-// the two parts together, with the separator, stay under it.
-const PART_MAX_CHARS = 4900;
-const PART_NOTICE = '\n...[truncated to fit the PostToolUse context limit]';
-
-function capPart(text) {
-  if (text.length <= PART_MAX_CHARS) return text;
-  return `${text.slice(0, PART_MAX_CHARS - PART_NOTICE.length).trimEnd()}${PART_NOTICE}`;
-}
+// Claude Code caps one hook's additionalContext at 10000 characters (over the cap it replaces the text with a file path).
+// The budget sits below the cap, leaving room for the note the sanitizer may append to each part.
+const CONTEXT_LIMIT_CHARS = 9000;
+const PART_SEPARATOR = '\n\n';
 
 // Opt-in text cleaning (OMC_CONTEXT_TEXT_SANITIZE=1 or true): the rules file text read from disk is cleaned before it is
 // injected. The header of each rule names its file and says which glob made it apply, so the paths of the rule files and
 // the matching globs are identifiers: they are written exactly, and the text around them is cleaned (see
 // cleanTextBlockKeeping). The module is loaded only when the switch is on; with the switch off the text is injected unchanged.
 // Returns the rules text for one accessed file, or null when there is none.
-async function rulesContextFor({ toolName, filePath, sessionId, cwd }) {
+async function rulesContextFor({ toolName, filePath, sessionId, cwd }, maxChars) {
   if (!createRulesInjectorHook) return null;
 
   // createRulesInjectorHook uses cwd only for relative-path resolution.
@@ -67,7 +63,7 @@ async function rulesContextFor({ toolName, filePath, sessionId, cwd }) {
   // determine the project boundary — so worktree isolation is maintained
   // even when cwd points to a parent repository.
   const hook = createRulesInjectorHook(cwd);
-  const rulesText = hook.processToolExecution(toolName, filePath, sessionId);
+  const rulesText = hook.processToolExecution(toolName, filePath, sessionId, maxChars);
   if (!rulesText) return null;
 
   const sanitize = await loadContextText();
@@ -124,12 +120,12 @@ async function main() {
     const filePath = isAbsolute(rawPath) ? rawPath : join(cwd, rawPath);
     const args = { toolName, filePath, sessionId, cwd };
 
-    // Each part fails on its own: an error in one leaves the other part in place.
-    const parts = await Promise.all([
-      rulesContextFor(args).catch(() => null),
-      directoryContextFor(args).catch(() => null),
-    ]);
-    const texts = parts.filter(Boolean).map(capPart);
+    // Each part fails on its own: an error in one leaves the other part in place. Rules come first; the directory
+    // context gets the budget that the rules left.
+    const rulesText = (await rulesContextFor(args, CONTEXT_LIMIT_CHARS).catch(() => null)) ?? '';
+    const directoryBudget = CONTEXT_LIMIT_CHARS - rulesText.length - PART_SEPARATOR.length;
+    const directoryText = (await directoryContextFor(args, directoryBudget).catch(() => null)) ?? '';
+    const texts = [rulesText, directoryText].filter(Boolean);
 
     if (texts.length > 0) {
       console.log(JSON.stringify({

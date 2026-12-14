@@ -192,7 +192,7 @@ Fires after a tool use completes.
 |--------|------|---------|
 | `post-tool-verifier.mjs` | Verifies tool results and injects additional context | 10s |
 | `project-memory-posttool.mjs` | Updates project memory | 3s |
-| `post-tool-rules-injector.mjs` | Injects matching project rules and the README.md and AGENTS.md files from the file's directory up to the working directory, for Read, Write, Edit, and MultiEdit (each part capped at 4900 characters) | 3s |
+| `post-tool-rules-injector.mjs` | Injects matching project rules and the README.md and AGENTS.md files from the file's directory up to the working directory, for Read, Write, Edit, and MultiEdit (both parts together within 9000 characters; a rule or context file that does not fit is named in a notice, not injected, and is injected by a later call that has room) | 3s |
 
 Injects additional guidance based on Read, Write, Edit, and Bash results. For example, after reading a file it may hint "consider using parallel reads."
 These exact canonical shipped scripts use the trusted Worker path without changing their manifest timeout budgets. The verifier retains statistics for the current session and the 99 most recently updated historical sessions so per-tool writes stay bounded. With `OMC_SHELL_CHECKS=1`, `post-tool-verifier.mjs` also records known shell error classes of Bash and PowerShell results (see [Shell Checks](#shell-checks-scriptslibshell-checksmjs)). Disable all four with `DISABLE_OMC=1` (or `DISABLE_OMC=true`) or `OMC_SKIP_HOOKS=post-tool-use`; `project-memory-posttool` also accepts its script-specific token.

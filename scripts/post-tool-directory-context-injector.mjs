@@ -15,14 +15,12 @@
  * storage module), so the same AGENTS.md is injected at most once per session
  * no matter how many files under it are touched.
  *
- * post-tool-rules-injector.mjs, the one registered PostToolUse handler for these tools, calls
- * directoryContextFor in-process. The CLI entry below runs the same check as a standalone hook.
+ * This module is not a hook of its own: post-tool-rules-injector.mjs, the one registered PostToolUse handler for these
+ * tools, calls directoryContextFor in-process.
  */
 
-import { realpathSync } from 'fs';
-import { isAbsolute, join, dirname } from 'path';
+import { dirname, join } from 'path';
 import { fileURLToPath, pathToFileURL } from 'url';
-import { readStdin } from './lib/stdin.mjs';
 import { loadContextText } from './lib/context-text-loader.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -49,12 +47,13 @@ try {
 // to read it), so the paths of the context files are identifiers: they are written exactly, and the text around them is
 // cleaned (see cleanTextBlockKeeping). The module is loaded only when the switch is on; with the switch off the text is
 // injected unchanged.
-// Returns the context text for one accessed file, or null when there is none.
-export async function directoryContextFor({ toolName, filePath, sessionId, cwd }) {
+// Returns the context text for one accessed file within maxChars, or null when there is none. Context files that do not
+// fit are left out and named in a notice (see the injector module).
+export async function directoryContextFor({ toolName, filePath, sessionId, cwd }, maxChars) {
   if (!createDirectoryReadmeInjectorHook) return null;
 
   const hook = createDirectoryReadmeInjectorHook(cwd);
-  const contextText = hook.processToolExecution(toolName, filePath, sessionId);
+  const contextText = hook.processToolExecution(toolName, filePath, sessionId, maxChars);
   if (!contextText) return null;
 
   const sanitize = await loadContextText();
@@ -68,63 +67,3 @@ export async function directoryContextFor({ toolName, filePath, sessionId, cwd }
   }
   return sanitize ? sanitize.cleanTextBlockKeeping(contextText, paths) : contextText;
 }
-
-function isCliEntry() {
-  try {
-    return process.argv[1] !== undefined && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url);
-  } catch {
-    return false;
-  }
-}
-
-async function main() {
-  // Honor the documented kill switches (issues #838, #3253) with the same
-  // `post-tool-use` event token as the other PostToolUse hooks.
-  const skipHooks = (process.env.OMC_SKIP_HOOKS || '').split(',').map((s) => s.trim());
-  if (
-    process.env.DISABLE_OMC === '1' ||
-    process.env.DISABLE_OMC === 'true' ||
-    skipHooks.includes('post-tool-use')
-  ) {
-    console.log(JSON.stringify({ continue: true }));
-    return;
-  }
-
-  try {
-    const input = await readStdin();
-    if (!input.trim()) {
-      console.log(JSON.stringify({ continue: true }));
-      return;
-    }
-
-    let data = {};
-    try { data = JSON.parse(input); } catch { /* ignore parse errors */ }
-
-    const toolName = data.tool_name || data.toolName || '';
-    const toolInput = data.tool_input || data.toolInput || {};
-    const sessionId = data.session_id || data.sessionId || 'unknown';
-    const cwd = data.cwd || process.cwd();
-
-    const rawPath = toolInput.file_path || toolInput.path || null;
-    if (!rawPath) {
-      console.log(JSON.stringify({ continue: true }));
-      return;
-    }
-
-    const filePath = isAbsolute(rawPath) ? rawPath : join(cwd, rawPath);
-    const context = await directoryContextFor({ toolName, filePath, sessionId, cwd });
-    if (context) {
-      console.log(JSON.stringify({
-        continue: true,
-        hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: context },
-      }));
-    } else {
-      console.log(JSON.stringify({ continue: true }));
-    }
-  } catch {
-    // Always continue on error — context injection is additive only
-    console.log(JSON.stringify({ continue: true }));
-  }
-}
-
-if (isCliEntry()) main();
