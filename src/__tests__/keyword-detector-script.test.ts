@@ -1778,7 +1778,7 @@ const MAGIC_KEYWORD_CASES: Array<[phrase: string, pluginOnly: boolean, prompt: s
   ['e2e this', true, 'e2e this checkout flow', '[MAGIC KEYWORD: AUTOPILOT]'],
   ['deslop', false, 'deslop this file', '[MAGIC KEYWORD: AI-SLOP-CLEANER]'],
   ['anti-slop', false, 'anti-slop this file', '[MAGIC KEYWORD: AI-SLOP-CLEANER]'],
-  ['ralph', false, 'run ralph on issue in parser module', '[MAGIC KEYWORD: RALPH]'],
+  ['ralph: <task>', false, 'run ralph on issue in parser module', '[MAGIC KEYWORD: RALPH]'],
   ['ralplan', false, 'ralplan fix issue #2053', '[MAGIC KEYWORD: RALPLAN]'],
   ['deep interview', false, 'deep interview me about requirements', '[MAGIC KEYWORD: DEEP-INTERVIEW]'],
   ['ouroboros', false, 'use ouroboros to clarify requirements', '[MAGIC KEYWORD: DEEP-INTERVIEW]'],
