@@ -122,6 +122,7 @@ describe.each([SCRIPT_PATH, join(root, 'templates', 'hooks', 'keyword-detector.m
     'stopomc, пожалуйста?', 'cancelomc, пожалуйста?',
     'Пожалуйста, stopomc?', 'Пожалуйста, cancelomc?',
     'Не нужно объяснять, stopomc',
+    'Можешь запустить stopomc, а затем ответить на мой вопрос?',
     'stopomc, затем объясни, что такое ralph',
     'cancelomc, а потом расскажи про autopilot',
   ])('honors polite cancellation: %s', (prompt) => {
@@ -157,6 +158,9 @@ describe.each([SCRIPT_PATH, join(root, 'templates', 'hooks', 'keyword-detector.m
     'Можете рассказать, почему нужно запустить ralph перед npm run build?',
     'почему нужно запустить ralph перед npm run build?',
     'Explain this instruction: нужно запустить autopilot перед npm run build',
+    'Explain this instruction:\nнужно запустить autopilot перед npm run build',
+    'Вопрос: нужно запустить ralph; или это лишнее?',
+    'Вопрос: нужно запустить ralplan; либо это лишнее?',
     'Explain this instruction: нужно запустить anti-slop перед npm run build',
     'Explain this instruction: нужно запустить tdd перед npm run build',
     'Вопрос: нужно запустить autopilot; или это лишнее?',

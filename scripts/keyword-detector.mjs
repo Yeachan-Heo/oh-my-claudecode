@@ -454,7 +454,7 @@ function omcRuHasHelpIntent(text, modeOffset = text.length) {
   if (explanation >= 0) {
     // A coordinated report after a work request is not its governing action.
     const before = text.slice(0, explanation);
-    const followsWork = modeOffset < explanation && /(?:\sи\s+|,\s*)$/u.test(before) && /[а-яё]ть(?!\p{L})/u.test(before);
+    const followsWork = modeOffset < explanation && /(?:\sи\s+|,\s*(?:(?:а\s+)?(?:затем|потом)\s+)?)$/u.test(before) && /[а-яё]ть(?!\p{L})/u.test(before);
     if (OMC_RU_POLITE_PATTERN.test(before) && !followsWork) return true;
   }
   // Comparing modes asks for help; comparing branches or files is work.
@@ -503,9 +503,10 @@ function omcRuTerminal(text, end) {
 function omcRuIsBareQuestion(text, position, length, continuation = '') {
   const sentence = omcRuSpan(text, position, position + length, OMC_RU_SENTENCE_BREAK);
   const terminal = omcRuTerminal(text, sentence.to);
-  // A wrapped alternative continues this question, unlike a separate follow-up.
+  // A wrapped or semicolon-separated alternative continues the same question.
+  const tail = sentence.to === text.length ? continuation : text.slice(sentence.to, sentence.to + OMC_RU_SPAN_LIMIT);
   if (!/[?？]/u.test(text[terminal] ?? '') &&
-      !(sentence.to === text.length && /^\r?\n[ \t]*(?:или|либо)(?!\p{L})[^.!?？;\n]*[?？]/iu.test(continuation))) return false;
+      !/^(?:;|\r?\n)[ \t]*(?:или|либо)(?!\p{L})[^.!?？;\n]*[?？]/iu.test(tail)) return false;
   // A negated imperative isn't a request; keep any independent affirmative verb.
   const body = text.slice(sentence.from, sentence.to).replace(/ё/g, 'е')
     .replace(/(?<![\p{L}\p{N}_])не\s+\p{L}+/gu, phrase => OMC_RU_IMPERATIVE_PATTERN.test(phrase) ? ' ' : phrase);
@@ -1149,9 +1150,13 @@ function isInformationalKeywordContext(text, position, keywordLength, keywordTex
       return false;
     }
     // An explanation can mention "npm run build". Only help preceding this
-    // keyword in the same clause overrides the execution shortcut.
+    // keyword in the same clause or its immediate header overrides the shortcut.
     const prefix = clause && masked.slice(clause.from, lineOffset);
+    const header = clause?.from === 0 && lineBounds.start > 0
+      ? text.slice(Math.max(0, lineBounds.start - OMC_RU_SPAN_LIMIT), lineBounds.start - 1).split('\n').pop().trimEnd()
+      : '';
     if (prefix && hasActivationIntent && (ENGLISH_HELP_REQUEST_PATTERN.test(prefix) ||
+        (header.endsWith(':') && ENGLISH_HELP_REQUEST_PATTERN.test(header)) ||
         /^\s*(?:please\s+)?translate\b/i.test(prefix) ||
         /^\s*(?:пожалуйста[, ]+)?объясни(?:те)?(?!\p{L})/iu.test(prefix)) &&
         hasRussianActivation(context, keywordText, position - start)) {
