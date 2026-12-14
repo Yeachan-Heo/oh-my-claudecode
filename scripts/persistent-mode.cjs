@@ -255,37 +255,6 @@ function recordIdleNotificationSent(stateDir, repoState) {
 }
 
 /**
- * Send stop notification (fire-and-forget, non-blocking).
- * Only notifies on first stop to avoid spam.
- */
-async function sendStopNotification(modeName, stateData, sessionId, directory) {
-  // Only notify once per mode activation
-  if (stateData._stopNotified) return;
-
-  try {
-    const pluginRoot = process.env.CLAUDE_PLUGIN_ROOT;
-    if (!pluginRoot) return;
-
-    const { pathToFileURL } = require('url');
-    const { notify } = await import(pathToFileURL(join(pluginRoot, 'dist', 'notifications', 'index.js')).href);
-
-    await notify('session-stop', {
-      sessionId: sessionId,
-      projectPath: directory,
-      activeMode: modeName,
-      iteration: stateData.iteration || stateData.reinforcement_count || 1,
-      maxIterations: stateData.max_iterations || stateData.max_reinforcements || 100,
-      incompleteTasks: undefined, // Caller can override
-    }).catch(() => {});
-
-    // Mark as notified to prevent duplicate notifications
-    stateData._stopNotified = true;
-  } catch {
-    // Notification module not available, skip silently
-  }
-}
-
-/**
  * Staleness threshold for mode states (2 hours in milliseconds).
  * States older than this are treated as inactive to prevent stale state
  * from causing the stop hook to malfunction in new sessions.
@@ -1301,8 +1270,6 @@ async function main() {
         }
         writeJsonFile(ralph.path, ralph.state);
 
-        // Fire-and-forget notification
-        sendStopNotification('ralph', ralph.state, sessionId, directory).catch(() => {});
 
         const ralphReason = `[RALPH LOOP - ITERATION ${iteration + 1}/${maxIter}] Work is NOT done. Continue working.\nWhen FULLY complete (after Architect verification), run /oh-my-claudecode:cancel to cleanly exit ralph mode and clean up all state files. If cancel fails, retry with /oh-my-claudecode:cancel --force.\n${ralph.state.prompt ? `Task: ${ralph.state.prompt}` : ""}`;
         console.log(
@@ -1344,8 +1311,6 @@ async function main() {
           autopilot.state.last_checked_at = new Date().toISOString();
           writeJsonFile(autopilot.path, autopilot.state);
 
-          // Fire-and-forget notification
-          sendStopNotification('autopilot', autopilot.state, sessionId, directory).catch(() => {});
 
           const cancelGuidance = typeof autopilot.state.session_id === "string" && autopilot.state.session_id === sessionId
             ? " When all phases are complete, run /oh-my-claudecode:cancel to cleanly exit and clean up this session's autopilot state files. If cancel fails, retry with /oh-my-claudecode:cancel --force."
@@ -1409,7 +1374,6 @@ async function main() {
                   // Circuit breaker tripped — allow stop
                 } else {
                   writeStopBreaker(stateDir, "team-pipeline", breakerCount, sessionId);
-                  sendStopNotification("team", team.state, sessionId, directory).catch(() => {});
 
                   const teamPipelineReason = `[TEAM PIPELINE - PHASE: ${phase.toUpperCase()} | REINFORCEMENT ${breakerCount}/${TEAM_PIPELINE_STOP_BLOCKER_MAX}] The team pipeline is active in phase "${phase}". Continue working on the team workflow. Do not stop until the pipeline reaches a terminal state (complete/failed/cancelled). When done, run /oh-my-claudecode:cancel to cleanly exit.`;
                   console.log(JSON.stringify({
@@ -1451,7 +1415,6 @@ async function main() {
         } else {
           writeStopBreaker(stateDir, "ralplan", breakerCount, sessionId);
 
-          sendStopNotification("ralplan", ralplan.state, sessionId, directory).catch(() => {});
 
           const ralplanReason = `[RALPLAN - CONSENSUS PLANNING | REINFORCEMENT ${breakerCount}/${RALPLAN_STOP_BLOCKER_MAX}] The ralplan consensus workflow is active. Continue the Planner/Architect/Critic planning loop only. Ralplan is read-only/planning mode: do not implement, invoke execution skills, edit source, commit, push, or open PRs from this continuation. When consensus is reached, stop at a pending-approval handoff and require explicit user approval before execution. When done, run /oh-my-claudecode:cancel to cleanly exit.`;
           console.log(JSON.stringify({
@@ -1476,8 +1439,6 @@ async function main() {
           ultrapilot.state.last_checked_at = new Date().toISOString();
           writeJsonFile(ultrapilot.path, ultrapilot.state);
 
-          // Fire-and-forget notification
-          sendStopNotification('ultrapilot', ultrapilot.state, sessionId, directory).catch(() => {});
 
           console.log(
             JSON.stringify({
@@ -1501,8 +1462,6 @@ async function main() {
           swarmSummary.last_checked_at = new Date().toISOString();
           writeJsonFile(join(stateDir, "swarm-summary.json"), swarmSummary);
 
-          // Fire-and-forget notification
-          sendStopNotification('swarm', swarmSummary, sessionId, directory).catch(() => {});
 
           console.log(
             JSON.stringify({
@@ -1526,8 +1485,6 @@ async function main() {
           pipeline.state.last_checked_at = new Date().toISOString();
           writeJsonFile(pipeline.path, pipeline.state);
 
-          // Fire-and-forget notification
-          sendStopNotification('pipeline', pipeline.state, sessionId, directory).catch(() => {});
 
           console.log(
             JSON.stringify({
@@ -1550,8 +1507,6 @@ async function main() {
           team.state.last_checked_at = new Date().toISOString();
           writeJsonFile(team.path, team.state);
 
-          // Fire-and-forget notification
-          sendStopNotification('team', team.state, sessionId, directory).catch(() => {});
 
           console.log(
             JSON.stringify({
@@ -1574,8 +1529,6 @@ async function main() {
           omcTeams.state.last_checked_at = new Date().toISOString();
           writeJsonFile(omcTeams.path, omcTeams.state);
 
-          // Fire-and-forget notification
-          sendStopNotification('omc-teams', omcTeams.state, sessionId, directory).catch(() => {});
 
           console.log(
             JSON.stringify({

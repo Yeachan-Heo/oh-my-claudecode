@@ -45,7 +45,6 @@ export {
 export {
   formatNotification,
   formatSessionStart,
-  formatSessionStop,
   formatSessionEnd,
   formatSessionIdle,
   formatAskUserQuestion,
@@ -194,7 +193,7 @@ export async function notify(
     if (
       shouldIncludeTmuxTail(verbosity) &&
       payload.tmuxPaneId &&
-      (event === "session-idle" || event === "session-end" || event === "session-stop")
+      (event === "session-idle" || event === "session-end")
     ) {
       try {
         const { isHerdrPaneId } = await import(

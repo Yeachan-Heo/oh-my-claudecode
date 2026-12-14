@@ -1028,7 +1028,6 @@ Use AskUserQuestion with multiSelect:
 **Options (with defaults from preset):**
 - session-start
 - session-end
-- session-stop
 - session-idle
 - ask-user-question
 
