@@ -9,6 +9,7 @@ import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import process from 'node:process';
+import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath, URL } from 'node:url';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
@@ -110,7 +111,7 @@ async function waitForPointLines(context, point) {
   const deadline = Date.now() + 15_000;
   let lines = pointLines(context, point);
   while (lines.length === 0 && Date.now() < deadline) {
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    await delay(50);
     lines = pointLines(context, point);
   }
   return lines;
@@ -135,8 +136,6 @@ const CASES = [
     point: 'skill-trigger',
     input: (cwd) => ({ cwd, session_id: 'session-kd', prompt: '/oh-my-claudecode:ralph fix the regression.' }),
     ids: { session_id: 'session-kd' },
-    // The answer is unused without the intent apply opt-in, so the judgment runs detached: its line records the shadow spawn mode.
-    mode: 'shadow',
   },
   {
     hook: 'pre-tool-enforcer.mjs',
