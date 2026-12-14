@@ -1283,7 +1283,7 @@ The autopilot aliases (`autopilot`, `auto-pilot`, `full auto`, `fullsend`) start
 | ------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------- |
 | `autopilot <command>`, `build me`, `I want a`, `handle it all`†, `end to end`†, `e2e this`† | Full autonomous execution                                                                     |
 | `deslop`, `anti-slop`, cleanup/refactor + slop smells                          | Anti-slop cleanup workflow (`ai-slop-cleaner`)                                                |
-| `ralph`                           | Persistence until verified complete                                                           |
+| `ralph: <task>`                   | Persistence until verified complete                                                           |
 | `ralplan`                                                                      | Iterative planning consensus with structured deliberation (`--deliberate` for high-risk mode) |
 | `deep interview`, `ouroboros`                                                  | Deep Socratic interview with mathematical clarity gating                                      |
 | `deepsearch`, `search the codebase`, `find in codebase`                        | Codebase-focused search mode                                                                  |
