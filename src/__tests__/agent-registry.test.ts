@@ -3,6 +3,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { fileURLToPath } from 'url';
 import { getAgentDefinitions } from '../agents/definitions.js';
+import { buildDefaultConfig } from '../config/loader.js';
 import { parseFrontmatter } from '../utils/frontmatter.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -92,7 +93,7 @@ describe('Agent Registry Validation', () => {
   test('agent model family is the same in agents/*.md and the registry defaults', () => {
     const agentsDir = path.join(__dirname, '../../agents');
     const promptFiles = fs.readdirSync(agentsDir).filter((file) => file.endsWith('.md') && file !== 'AGENTS.md');
-    const agents = getAgentDefinitions();
+    const agents = getAgentDefinitions({ config: buildDefaultConfig() });
     const modelFamily = (model: string | undefined) => ['opus', 'sonnet', 'haiku'].find((family) => model?.includes(family));
 
     for (const file of promptFiles) {
