@@ -230,7 +230,7 @@ describe('metrics', () => {
 
   it('measures lower repeated-clause ratio in SSOT sources than legacy corpus', () => {
     const root = join(__dirname, '..', '..', '..', '..');
-    const legacyFiles = ['CLAUDE.md', 'docs/CLAUDE.md', '.github/CLAUDE.md'].filter((f) =>
+    const legacyFiles = ['CLAUDE.md', 'docs/CLAUDE.md'].filter((f) =>
       existsSync(join(root, f)),
     );
     const agentsDir = join(root, 'agents');
