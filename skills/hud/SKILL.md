@@ -26,7 +26,7 @@ Note: All `~/.claude/...` paths in this guide respect `CLAUDE_CONFIG_DIR` when t
 
 ## Auto-Setup
 
-When you run `/oh-my-claudecode:hud setup`, or `/oh-my-claudecode:hud` while `~/.claude/hud/omc-hud.mjs` does not exist, run the setup script below, then report its output and tell the user to restart Claude Code.
+Always run the setup script below for `/oh-my-claudecode:hud setup`. For plain `/oh-my-claudecode:hud`, check the config directory (`${CLAUDE_CONFIG_DIR:-$HOME/.claude}`). Run setup if `hud/omc-hud.mjs` is missing **or** `settings.json` is missing or has no `statusLine`. Check only whether the setting exists; do not print the settings file. After setup, report the script output and tell the user to restart Claude Code.
 
 **IMPORTANT**: Run the script. Do NOT write the wrapper or edit `settings.json` by hand.
 

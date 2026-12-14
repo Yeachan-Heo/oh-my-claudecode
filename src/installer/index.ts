@@ -214,7 +214,8 @@ function isDefaultClaudeConfigDirPath(configDir: string): boolean {
 }
 
 function quoteShellArg(value: string): string {
-  return `"${value.replace(/"/g, '\\"')}"`;
+  const special = isWindows() ? /"/g : /["\\$`]/g;
+  return `"${value.replace(special, '\\$&')}"`;
 }
 
 export function buildStatusLineCommand(
@@ -227,14 +228,12 @@ export function buildStatusLineCommand(
     return `${quoteShellArg(nodeBin)} ${quoteShellArg(hudScriptPath)}`;
   }
 
-  const normalizedHudScriptPath = hudScriptPath.replace(/\\/g, '/');
-
   if (cacheWrapperPath) {
     if (isDefaultClaudeConfigDirPath(CLAUDE_CONFIG_DIR)) {
       return 'sh ${CLAUDE_CONFIG_DIR:-$HOME/.claude}/hud/omc-hud-cache.sh ${CLAUDE_CONFIG_DIR:-$HOME/.claude}/hud/omc-hud.mjs';
     }
 
-    return `sh ${quoteShellArg(cacheWrapperPath.replace(/\\/g, '/'))} ${quoteShellArg(normalizedHudScriptPath)}`;
+    return `sh ${quoteShellArg(cacheWrapperPath)} ${quoteShellArg(hudScriptPath)}`;
   }
 
   if (isDefaultClaudeConfigDirPath(CLAUDE_CONFIG_DIR)) {
@@ -246,10 +245,10 @@ export function buildStatusLineCommand(
   }
 
   if (findNodePath) {
-    return `sh ${quoteShellArg(findNodePath.replace(/\\/g, '/'))} ${quoteShellArg(normalizedHudScriptPath)}`;
+    return `sh ${quoteShellArg(findNodePath)} ${quoteShellArg(hudScriptPath)}`;
   }
 
-  return `node ${quoteShellArg(normalizedHudScriptPath)}`;
+  return `node ${quoteShellArg(hudScriptPath)}`;
 }
 
 
@@ -839,9 +838,9 @@ function configureInstallerSettings(
         chmodSync(findNodeDest, 0o755);
         chmodSync(cacheWrapperDest, 0o755);
         chmodSync(configDirHelperDest, 0o755);
-        statusLineCommand = buildStatusLineCommand(nodeBin, context.hudScriptPath.replace(/\\/g, '/'), findNodeDest, cacheWrapperDest);
+        statusLineCommand = buildStatusLineCommand(nodeBin, context.hudScriptPath, findNodeDest, cacheWrapperDest);
       } catch {
-        statusLineCommand = buildStatusLineCommand(nodeBin, context.hudScriptPath.replace(/\\/g, '/'));
+        statusLineCommand = buildStatusLineCommand(nodeBin, context.hudScriptPath);
       }
     } else {
       statusLineCommand = buildStatusLineCommand(nodeBin, context.hudScriptPath);

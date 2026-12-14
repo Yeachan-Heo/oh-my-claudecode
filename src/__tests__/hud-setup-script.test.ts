@@ -98,6 +98,29 @@ describe.skipIf(process.platform === 'win32')('scripts/hud-setup.mjs', () => {
     });
   }
 
+  it('passes literal custom paths to the cache wrapper through sh', async () => {
+    const { home, customConfigDir } = makeHome();
+    const configDir = join(customConfigDir, 'a "$slot" `true` \\path');
+    runSetup(configDir, home);
+    const { command } = readSettings(configDir).statusLine as { command: string };
+    expect(command).toBe(await installerStatusLineCommand(configDir, home));
+    const hud = join(configDir, 'hud');
+    writeFileSync(join(hud, 'omc-hud-cache.sh'), 'printf "%s" "$1"');
+    expect(execFileSync('sh', ['-c', command], { encoding: 'utf8' }))
+      .toBe(join(hud, 'omc-hud.mjs'));
+  });
+
+  it('restores a missing statusLine when the wrapper already exists', async () => {
+    const { home, customConfigDir } = makeHome();
+    runSetup(customConfigDir, home);
+    writeFileSync(join(customConfigDir, 'settings.json'), '{"theme":"dark"}');
+    runSetup(customConfigDir, home);
+    expect(readSettings(customConfigDir)).toEqual({
+      theme: 'dark',
+      statusLine: { type: 'command', command: await installerStatusLineCommand(customConfigDir, home) },
+    });
+  });
+
   it('replaces a legacy string statusLine', async () => {
     const { home, customConfigDir } = makeHome();
     mkdirSync(customConfigDir, { recursive: true });
