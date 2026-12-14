@@ -2081,7 +2081,7 @@ ${contextText ? cleanBlock(cleanContent.replace(/\r\n/g, '\n')) : cleanContent}
         };
       }
       console.log(JSON.stringify(output));
-      if (hudReminder && messages.includes(hudReminder)) {
+      if (hudReminder && additionalContext.includes(hudReminder)) {
         try {
           mkdirSync(dirname(hudReminderMarker), { recursive: true });
           writeFileSync(hudReminderMarker, hudCheck.reason);
