@@ -520,7 +520,7 @@ exec git "$@"`;
         throw err;
       }
     }
-    if (!scratch || !leaderLock || cwd !== mergerPath || !['reset', 'read-tree', 'checkout', 'merge', 'merge-tree', 'fetch'].includes(args[0])) {
+    if (!scratch || !leaderLock || cwd !== mergerPath || !['reset', 'read-tree', 'checkout', 'merge', 'merge-tree', 'fetch', 'diff-files'].includes(args[0])) {
       return run(cwd, args);
     }
 

@@ -25,6 +25,8 @@ describe('Team drain Git operations', () => {
   it.runIf(process.platform === 'win32')('releases redirected writer pins on normal Windows Job disposal', async () => {
     const { repoRoot, leaderBranch } = config;
     const ref = 'refs/heads/background';
+    const merger = join(repoRoot, '..', 'background-merger');
+    git(repoRoot, 'worktree', 'add', '--detach', merger, 'HEAD');
     const hook = installGitHook('reference-transaction', [
       '[ "$1" = prepared ] && grep -q " refs/heads/background$" || exit 0',
       'touch "$0.ready"',
@@ -36,10 +38,10 @@ describe('Team drain Git operations', () => {
       'while ! test -f "$(dirname "$0")/reference-transaction.ready"; do kill -0 "$writer" || exit 1; sleep .05; done',
     ].join('\n'));
     const lock = join(git(repoRoot, 'rev-parse', '--absolute-git-dir'), ref + '.lock');
-    const runner = createDrainGit(Date.now() + 20000, repoRoot, `refs/heads/${leaderBranch}`);
+    const runner = createDrainGit(Date.now() + 20000, merger, `refs/heads/${leaderBranch}`);
     try {
-      await runner.git(repoRoot, 'reset', '--hard', 'HEAD');
-      await runner.git(repoRoot, 'checkout', '--detach', 'HEAD');
+      await runner.git(merger, 'reset', '--hard', 'HEAD');
+      await runner.git(merger, 'checkout', '--detach', 'HEAD');
       expect(existsSync(hook + '.ready')).toBe(true);
       expect(existsSync(lock)).toBe(true);
     } finally {

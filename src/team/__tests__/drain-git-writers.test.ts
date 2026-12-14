@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, utimesSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 
 import type { GitFixture } from './helpers/git-fixture.js';
@@ -97,7 +97,7 @@ describe('Team drain Git helper writers', () => {
     git(repoRoot, 'update-ref', 'refs/heads/budget/49', 'HEAD');
   });
 
-  it.skipIf(process.platform !== 'linux')('releases a main-repository ref owned by a smudge filter during reset', async () => {
+  it.skipIf(process.platform !== 'linux').each(['smudge', 'clean'])('releases a main-repository ref owned by a %s filter', async (filter) => {
     const { repoRoot, leaderBranch } = config;
     const merger = join(repoRoot, '..', 'filter-merger');
     const common = git(repoRoot, 'rev-parse', '--absolute-git-dir');
@@ -107,7 +107,8 @@ describe('Team drain Git helper writers', () => {
     const sha = await fixture.commitFile('worker-1', 'z.bin', 'last\n');
     writeFileSync(join(merger, '.gitattributes'), 'z.bin filter=probe\n');
     vi.stubEnv('MAIN_GIT_DIR', common);
-    git(merger, 'config', 'filter.probe.smudge',
+    if (filter === 'clean') git(merger, 'config', 'filter.probe.smudge', 'cat');
+    git(merger, 'config', `filter.probe.${filter}`,
       'git --git-dir="$MAIN_GIT_DIR" update-ref refs/heads/bookkeeping HEAD && cat');
     git(merger, 'config', 'filter.probe.required', 'true');
     const transaction = installGitHook('reference-transaction', [
@@ -118,8 +119,17 @@ describe('Team drain Git helper writers', () => {
     ].join('\n'));
     const runner = createDrainGit(Date.now() + 2500, merger, `refs/heads/${leaderBranch}`);
     try {
-      await runner.git(merger, 'read-tree', 'HEAD');
-      await expect(runner.git(merger, 'reset', '--hard', sha)).rejects.toBeInstanceOf(DrainTimeout);
+      if (filter === 'clean') {
+        await runner.git(merger, 'reset', '--hard', sha);
+        // Force a racy-stat rehash without changing the tracked content.
+        const dir = git(merger, 'rev-parse', '--absolute-git-dir');
+        const scratch = readdirSync(dir).find(name => name.startsWith('omc-drain-'))!;
+        utimesSync(join(dir, scratch, 'index'), 1, 1);
+        await expect(runner.git(merger, 'diff-files', '--quiet', '--ignore-submodules=all', '--')).rejects.toBeInstanceOf(DrainTimeout);
+      } else {
+        await runner.git(merger, 'read-tree', 'HEAD');
+        await expect(runner.git(merger, 'reset', '--hard', sha)).rejects.toBeInstanceOf(DrainTimeout);
+      }
     } finally {
       await runner.dispose();
     }

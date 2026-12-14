@@ -212,7 +212,10 @@ exec git "$@"
       ln -f "$1" "$scratch/$2" || exit 1
     fi
   }
-  ${nestedIndexCapture}
+  if [ "$1" = prepared ] && [ "$pseudo_prefix" = common- ] &&
+     [ "$(git rev-parse --path-format=absolute --git-path index)" = "$writer_dir/index" ]; then
+    ${nestedIndexCapture}
+  fi
   input="$scratch/transaction-$$"
   cat > "$input" || exit 1
   # Drivers inherit the proxy but can bypass the hook's git shim.
@@ -321,7 +324,19 @@ fi
   ]);
   for (const name of names) {
     if (!/^[a-z-]+$/.test(name)) continue;
-    const preamble = name === 'reference-transaction' ? capture : '';
+    let preamble = name === 'reference-transaction' ? capture : '';
+    if (['pre-commit', 'prepare-commit-msg', 'commit-msg'].includes(name)) {
+      // Before preparing refs Git exposes the temporary index to commit hooks.
+      preamble = `writer_dir=${pathArg(common)}
+if [ -n "$GIT_INDEX_FILE" ] &&
+   { [ "$GIT_INDEX_FILE" -ef "$writer_dir/index.lock" ] ||
+     [ "$GIT_INDEX_FILE" -ef "$writer_dir/next-index-$PPID.lock" ]; } &&
+   [ "$(git rev-parse --absolute-git-dir)" -ef "$writer_dir" ]; then
+  scratch=${pathArg(scratch)}
+  ${nestedIndexCapture}
+fi
+`;
+    }
     // Git exports its -c overrides to hooks. Nested Git calls in the user's
     // hook must see the caller's configuration, including the real hooks path.
     writeFileSync(join(proxy, name), `#!/bin/sh
