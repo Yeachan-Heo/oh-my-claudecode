@@ -48,7 +48,7 @@ async function run(...args: string[]): Promise<string> {
 }
 
 describe.each([
-  ['install', 'Installation Complete'],
+  ['install', 'Setup complete!'],
   ['postinstall', 'installed successfully'],
 ])('omc %s', (command, successText) => {
   it('shows each setup skill invocation once for the enabled plugin', async () => {
@@ -67,7 +67,7 @@ describe.each([
       hasPluginProvidedSkillFiles.mockReturnValue(provided);
       const output = await run(command);
       expect(output).toContain(successText);
-      expect(output).not.toMatch(/\/omc-default|omc-setup|--local|--global/);
+      expect(output).not.toMatch(/\/omc-default|omc-setup --|--local|--global/);
     },
   );
 });
@@ -80,10 +80,16 @@ it('keeps a successful omc install --quiet silent', async () => {
   expect(console.error).not.toHaveBeenCalled();
 });
 
+it('warns that --skip-claude-check has no effect and still runs setup', async () => {
+  await run('install', '--skip-claude-check');
+  expect(console.warn).toHaveBeenCalledWith(expect.stringContaining('--skip-claude-check has no effect'));
+  expect(install).toHaveBeenCalledWith(expect.objectContaining({ skipClaudeCheck: true }));
+});
+
 it('reports an install failure even with --quiet and exits 1', async () => {
   install.mockReturnValueOnce(failure);
   await expect(run('install', '--quiet')).rejects.toThrow(/^exit 1$/);
-  expect(console.error).toHaveBeenCalledWith(expect.stringContaining('Installation failed: Permission denied'));
+  expect(console.error).toHaveBeenCalledWith(expect.stringContaining('Setup failed: Permission denied'));
   expect(console.log).not.toHaveBeenCalled();
 });
 

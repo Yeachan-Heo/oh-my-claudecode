@@ -12,7 +12,7 @@
  */
 
 import { hardenWindowsExeSearch } from '../utils/windows-search.js';
-import { Command, CommanderError, Option } from 'commander';
+import { Command, CommanderError, Option, type OptionValues } from 'commander';
 import chalk from 'chalk';
 import { join } from 'path';
 import { readFileSync, writeFileSync, existsSync } from 'fs';
@@ -34,10 +34,8 @@ import {
 } from '../features/auto-update.js';
 import {
   install as installOmc,
-  isInstalled,
   hasEnabledOmcPlugin,
   hasPluginProvidedSkillFiles,
-  getInstallInfo
 } from '../installer/index.js';
 import { DEFAULT_POLL_INTERVAL_SECONDS } from '../features/rate-limit-wait/types.js';
 import {
@@ -835,7 +833,7 @@ Examples:
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       console.error(chalk.red(`Update failed: ${message}`));
-      console.error(chalk.gray('Try again with "omc update --force", or reinstall with "omc install --force".'));
+      console.error(chalk.gray('Try again with "omc update --force", or reinstall with "omc setup --force".'));
       process.exit(1);
     }
   });
@@ -915,95 +913,19 @@ function printPluginSetupHints(): void {
 }
 
 /**
- * Install command - Install agents and commands (default: ~/.claude/)
+ * Install command - hidden alias of `omc setup`, kept for existing scripts
  */
 program
-  .command('install')
-  .description('Install OMC agents and commands to Claude Code config directory (default: ~/.claude/)')
-  .option('-f, --force', 'Overwrite existing files')
+  .command('install', { hidden: true })
+  .description('Alias of "omc setup"')
+  .option('-f, --force', 'Force reinstall even if already up to date')
   .option('-q, --quiet', 'Suppress output except for errors')
-  .option('--skip-claude-check', 'Skip checking if Claude Code is installed')
-  .addHelpText('after', `
-Examples:
-  $ omc install                  Install to config directory (default: ~/.claude/)
-  $ omc install --force          Reinstall, overwriting existing files
-  $ omc install --quiet          Silent install for scripts
-  $ CLAUDE_CONFIG_DIR=$HOME/.claude-isolated-workspace omc install  Isolated config directory`)
+  .option('--skip-claude-check', 'No effect; accepted for compatibility')
   .action(async (options) => {
-    if (!options.quiet) {
-      console.log(chalk.blue('╔═══════════════════════════════════════════════════════════╗'));
-      console.log(chalk.blue('║         Oh-My-ClaudeCode Installer                        ║'));
-      console.log(chalk.blue('║   Multi-Agent Orchestration for Claude Code               ║'));
-      console.log(chalk.blue('╚═══════════════════════════════════════════════════════════╝'));
-      console.log('');
+    if (options.skipClaudeCheck && !options.quiet) {
+      console.warn(chalk.yellow('--skip-claude-check has no effect: "omc install" runs "omc setup", which does not check for Claude Code.'));
     }
-
-    // Check if already installed
-    if (isInstalled() && !options.force) {
-      const info = getInstallInfo();
-      if (!options.quiet) {
-        console.log(chalk.yellow('OMC is already installed.'));
-        if (info) {
-          console.log(chalk.gray(`  Version: ${info.version}`));
-          console.log(chalk.gray(`  Installed: ${info.installedAt}`));
-        }
-        console.log(chalk.gray('\nUse --force to reinstall.'));
-      }
-      return;
-    }
-
-    // Run installation
-    const result = installOmc({
-      force: options.force,
-      verbose: !options.quiet,
-      skipClaudeCheck: options.skipClaudeCheck
-    });
-
-    if (result.success) {
-      if (!options.quiet) {
-        console.log('');
-        console.log(chalk.green('╔═══════════════════════════════════════════════════════════╗'));
-        console.log(chalk.green('║         Installation Complete!                            ║'));
-        console.log(chalk.green('╚═══════════════════════════════════════════════════════════╝'));
-        console.log('');
-        console.log(chalk.gray(`Installed to: ${getClaudeConfigDir()}`));
-        console.log('');
-        console.log(chalk.yellow('Usage:'));
-        console.log('  claude                        # Start Claude Code normally');
-        console.log('');
-        console.log(chalk.yellow('Slash Commands:'));
-        console.log('  /omc <task>              # Activate OMC orchestration mode');
-        console.log('  /team <task>                  # Coordinated parallel execution');
-        console.log('  /deepsearch <query>           # Thorough codebase search');
-        console.log('  /analyze <target>             # Deep analysis mode');
-        console.log('  /plan <description>           # Start planning with Planner');
-        console.log('  /review [plan-path]           # Review plan with Critic');
-        console.log('');
-        console.log(chalk.yellow('Available Agents (via Task tool):'));
-        console.log(chalk.gray('  Base Agents:'));
-        console.log('    architect              - Architecture & debugging (Opus)');
-        console.log('    document-specialist   - External docs & reference lookup (Sonnet)');
-        console.log('    explore             - Fast pattern matching (Haiku)');
-        console.log('    designer            - UI/UX specialist (Sonnet)');
-        console.log('    writer              - Technical writing (Haiku)');
-        console.log('    vision              - Visual analysis (Sonnet)');
-        console.log('    critic               - Plan review (Opus)');
-        console.log('    analyst               - Pre-planning analysis (Opus)');
-        console.log('    debugger            - Root-cause diagnosis (Sonnet)');
-        console.log('    executor            - Focused execution (Sonnet)');
-        console.log('    planner          - Strategic planning (Opus)');
-        console.log('    qa-tester           - Interactive CLI testing (Sonnet)');
-        printPluginSetupHints();
-      }
-    } else {
-      console.error(chalk.red(`Installation failed: ${result.message}`));
-      if (result.errors.length > 0) {
-        result.errors.forEach(err => console.error(chalk.red(`  - ${err}`)));
-      }
-      console.error(chalk.gray('\nTry "omc install --force" to overwrite existing files.'));
-      console.error(chalk.gray('For more diagnostics, run "omc doctor conflicts".'));
-      process.exit(1);
-    }
+    await runSetup(options);
   });
 
 /**
@@ -1365,6 +1287,100 @@ Examples:
 ralphCommand(program);
 
 /**
+ * Setup action - shared by `omc setup` and the hidden `omc install` alias
+ */
+async function runSetup(options: OptionValues): Promise<void> {
+  if (!options.quiet) {
+    console.log(chalk.blue('Oh-My-ClaudeCode Setup\n'));
+  }
+
+  // Step 1: Run installation (which handles hooks, agents, skills)
+  if (!options.quiet) {
+    console.log(chalk.gray('Syncing OMC components...'));
+  }
+
+  // Commander exposes negated flags like `--no-plugin` as `options.plugin === false`
+  // rather than `options.noPlugin`. Keep the installer API explicit.
+  const useLocalBundledSkills = options.plugin === false;
+
+  // Dev plugin-dir mode: skip agent/skill copy because the plugin already
+  // provides them at runtime via `claude --plugin-dir <path>` (or `omc --plugin-dir`).
+  // Auto-detected from OMC_PLUGIN_ROOT (set by `omc --plugin-dir` in src/cli/launch.ts).
+  let pluginDirMode = !!options.pluginDirMode;
+  if (!pluginDirMode && process.env[OMC_PLUGIN_ROOT_ENV]) {
+    pluginDirMode = true;
+    if (!options.quiet) {
+      console.log(chalk.gray(`Detected ${OMC_PLUGIN_ROOT_ENV} — entering dev plugin-dir mode`));
+    }
+  }
+  if (pluginDirMode && useLocalBundledSkills) {
+    if (!options.quiet) {
+      console.log(chalk.yellow('Warning: --plugin-dir-mode and --no-plugin conflict; --no-plugin takes precedence'));
+    }
+    pluginDirMode = false;
+  }
+  if (pluginDirMode && !options.quiet) {
+    console.log(chalk.gray('Dev plugin-dir mode: skipping agent/skill sync (plugin provides them via --plugin-dir)'));
+  }
+
+  const result = installOmc({
+    force: !!options.force,
+    verbose: !options.quiet,
+    skipClaudeCheck: true,
+    forceHooks: !!options.forceHooks,
+    skipHooks: !!options.skipHooks,
+    noPlugin: useLocalBundledSkills,
+    pluginDirMode,
+  });
+
+  if (!result.success) {
+    console.error(chalk.red(`Setup failed: ${result.message}`));
+    if (result.errors.length > 0) {
+      result.errors.forEach(err => console.error(chalk.red(`  - ${err}`)));
+    }
+    process.exit(1);
+  }
+
+  // Step 2: Show summary
+  if (!options.quiet) {
+    console.log('');
+    console.log(chalk.green('Setup complete!'));
+    console.log('');
+
+    if (result.installedAgents.length > 0) {
+      console.log(chalk.gray(`  Agents:   ${result.installedAgents.length} synced`));
+    }
+    if (result.installedCommands.length > 0) {
+      console.log(chalk.gray(`  Commands: ${result.installedCommands.length} synced`));
+    }
+    if (result.installedSkills.length > 0) {
+      console.log(chalk.gray(`  Skills:   ${result.installedSkills.length} synced`));
+    }
+    if (result.hooksConfigured) {
+      console.log(chalk.gray('  Hooks:    configured'));
+    }
+    if (result.hookConflicts.length > 0) {
+      console.log('');
+      console.log(chalk.yellow('  Hook conflicts detected:'));
+      result.hookConflicts.forEach(c => {
+        console.log(chalk.yellow(`    - ${c.eventType}: ${c.existingCommand}`));
+      });
+    }
+
+    const installed = getInstalledVersion();
+    const reportedVersion = installed?.version ?? version;
+
+    console.log('');
+    console.log(chalk.gray(`Version: ${reportedVersion}`));
+    if (reportedVersion !== version) {
+      console.log(chalk.gray(`CLI package version: ${version}`));
+    }
+    console.log(chalk.gray('Start Claude Code and use /oh-my-claudecode:omc-setup for interactive setup.'));
+    printPluginSetupHints();
+  }
+}
+
+/**
  * Setup command - Official CLI entry point for omc-setup
  *
  * User-friendly command that syncs all OMC components:
@@ -1390,95 +1406,7 @@ Examples:
   $ omc setup --quiet             Silent setup for scripts
   $ omc setup --skip-hooks        Install without hooks
   $ omc setup --force-hooks       Force reinstall hooks`)
-  .action(async (options) => {
-    if (!options.quiet) {
-      console.log(chalk.blue('Oh-My-ClaudeCode Setup\n'));
-    }
-
-    // Step 1: Run installation (which handles hooks, agents, skills)
-    if (!options.quiet) {
-      console.log(chalk.gray('Syncing OMC components...'));
-    }
-
-    // Commander exposes negated flags like `--no-plugin` as `options.plugin === false`
-    // rather than `options.noPlugin`. Keep the installer API explicit.
-    const useLocalBundledSkills = options.plugin === false;
-
-    // Dev plugin-dir mode: skip agent/skill copy because the plugin already
-    // provides them at runtime via `claude --plugin-dir <path>` (or `omc --plugin-dir`).
-    // Auto-detected from OMC_PLUGIN_ROOT (set by `omc --plugin-dir` in src/cli/launch.ts).
-    let pluginDirMode = !!options.pluginDirMode;
-    if (!pluginDirMode && process.env[OMC_PLUGIN_ROOT_ENV]) {
-      pluginDirMode = true;
-      if (!options.quiet) {
-        console.log(chalk.gray(`Detected ${OMC_PLUGIN_ROOT_ENV} — entering dev plugin-dir mode`));
-      }
-    }
-    if (pluginDirMode && useLocalBundledSkills) {
-      if (!options.quiet) {
-        console.log(chalk.yellow('Warning: --plugin-dir-mode and --no-plugin conflict; --no-plugin takes precedence'));
-      }
-      pluginDirMode = false;
-    }
-    if (pluginDirMode && !options.quiet) {
-      console.log(chalk.gray('Dev plugin-dir mode: skipping agent/skill sync (plugin provides them via --plugin-dir)'));
-    }
-
-    const result = installOmc({
-      force: !!options.force,
-      verbose: !options.quiet,
-      skipClaudeCheck: true,
-      forceHooks: !!options.forceHooks,
-      skipHooks: !!options.skipHooks,
-      noPlugin: useLocalBundledSkills,
-      pluginDirMode,
-    });
-
-    if (!result.success) {
-      console.error(chalk.red(`Setup failed: ${result.message}`));
-      if (result.errors.length > 0) {
-        result.errors.forEach(err => console.error(chalk.red(`  - ${err}`)));
-      }
-      process.exit(1);
-    }
-
-    // Step 2: Show summary
-    if (!options.quiet) {
-      console.log('');
-      console.log(chalk.green('Setup complete!'));
-      console.log('');
-
-      if (result.installedAgents.length > 0) {
-        console.log(chalk.gray(`  Agents:   ${result.installedAgents.length} synced`));
-      }
-      if (result.installedCommands.length > 0) {
-        console.log(chalk.gray(`  Commands: ${result.installedCommands.length} synced`));
-      }
-      if (result.installedSkills.length > 0) {
-        console.log(chalk.gray(`  Skills:   ${result.installedSkills.length} synced`));
-      }
-      if (result.hooksConfigured) {
-        console.log(chalk.gray('  Hooks:    configured'));
-      }
-      if (result.hookConflicts.length > 0) {
-        console.log('');
-        console.log(chalk.yellow('  Hook conflicts detected:'));
-        result.hookConflicts.forEach(c => {
-          console.log(chalk.yellow(`    - ${c.eventType}: ${c.existingCommand}`));
-        });
-      }
-
-      const installed = getInstalledVersion();
-      const reportedVersion = installed?.version ?? version;
-
-      console.log('');
-      console.log(chalk.gray(`Version: ${reportedVersion}`));
-      if (reportedVersion !== version) {
-        console.log(chalk.gray(`CLI package version: ${version}`));
-      }
-      console.log(chalk.gray('Start Claude Code and use /oh-my-claudecode:omc-setup for interactive setup.'));
-    }
-  });
+  .action(runSetup);
 
 /**
  * Postinstall command - Silent install for npm postinstall hook
