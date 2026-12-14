@@ -599,7 +599,7 @@ Consulta `scripts/openclaw-gateway-demo.mjs` para un gateway de referencia que r
 - **[Flujos de Trabajo Recomendados](https://yeachan-heo.github.io/oh-my-claudecode-website/docs/#workflows)** - Cadenas de habilidades probadas para tareas comunes
 - **[Notas de Versión](https://yeachan-heo.github.io/oh-my-claudecode-website/docs/#release-notes)** - Novedades en cada versión
 - **[Sitio Web](https://yeachan-heo.github.io/oh-my-claudecode-website)** - Guías interactivas y ejemplos
-- **[Guía de Migración](docs/MIGRATION.md)** - Actualización desde v2.x
+- **[Guía de Migración](docs/MIGRATION.md)** - Actualización desde v4.x
 - **[Arquitectura](docs/ARCHITECTURE.md)** - Cómo funciona internamente
 - **[Monitoreo de Rendimiento](docs/PERFORMANCE-MONITORING.md)** - Seguimiento de agentes, depuración y optimización
 - **[Matriz de compatibilidad Modelo × Agente](docs/agents/model-compatibility.md)** - Qué modelo combinar con cada agente (presets premium / balanceado / económico)
