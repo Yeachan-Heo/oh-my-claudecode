@@ -13,7 +13,7 @@ import {
 import { normalizeTaskFileStem, teamStateRoot } from './state-paths.js';
 import { isValidTeamInstanceId, isValidTmuxServerIdentity, type TeamInstanceId, type TmuxServerIdentity } from './types.js';
 
-/** @deprecated runtime v1 type; removal in the next major */
+/** @deprecated Runtime v1 type. No replacement; removal in the next major. */
 export interface TeamConfig {
   teamName: string;
   instance_id?: TeamInstanceId;
@@ -31,14 +31,14 @@ export interface TeamConfig {
   workerPaneByName?: Record<string, string>;
 }
 
-/** @deprecated runtime v1 type; removal in the next major */
+/** @deprecated Runtime v1 type. No replacement; removal in the next major. */
 export interface ActiveWorkerState {
   paneId: string;
   taskId: string;
   spawnedAt: number;
 }
 
-/** @deprecated runtime v1 type; removal in the next major */
+/** @deprecated Runtime v1 type. No replacement; removal in the next major. */
 export interface TeamRuntime {
   teamName: string;
   sessionName: string;
@@ -55,7 +55,7 @@ export interface TeamRuntime {
   workerPaneByName?: Map<string, string>;
 }
 
-/** @deprecated runtime v1 type; removal in the next major */
+/** @deprecated Runtime v1 type. No replacement; removal in the next major. */
 export interface WorkerStatus {
   workerName: string;
   alive: boolean;
@@ -65,7 +65,7 @@ export interface WorkerStatus {
   stalled: boolean;
 }
 
-/** @deprecated runtime v1 type; removal in the next major */
+/** @deprecated Runtime v1 type. No replacement; removal in the next major. */
 export interface TeamSnapshot {
   teamName: string;
   phase: string;
