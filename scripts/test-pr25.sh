@@ -186,10 +186,10 @@ else
     log_fail "qa-tester.md NOT in AGENT_DEFINITIONS"
 fi
 
-# Run the installer and check the agent file was created
-log_info "Running installer..."
-if node dist/cli/index.js install --quiet --skip-claude-check &> /tmp/pr25-install.log; then
-    log_pass "Installer succeeded"
+# Run postinstall and check file was created
+log_info "Running installer postinstall..."
+if node dist/cli/index.js postinstall &> /tmp/pr25-postinstall.log; then
+    log_pass "Installer postinstall succeeded"
 
     # Verify file exists
     if [ -f "$CLAUDE_DIR/agents/qa-tester.md" ]; then
@@ -211,8 +211,8 @@ if node dist/cli/index.js install --quiet --skip-claude-check &> /tmp/pr25-insta
         log_fail "qa-tester.md NOT installed to $CLAUDE_DIR/agents/"
     fi
 else
-    log_fail "Installer failed"
-    $VERBOSE && cat /tmp/pr25-install.log
+    log_fail "Installer postinstall failed"
+    $VERBOSE && cat /tmp/pr25-postinstall.log
 fi
 
 echo ""
