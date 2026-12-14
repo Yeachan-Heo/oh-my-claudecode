@@ -31,15 +31,38 @@ function packageEntries(): Array<{ subpath: string; source: string }> {
   });
 }
 
+function resolveExport(checker: ts.TypeChecker, exported: ts.Symbol) {
+  // Resolving straight to the target loses type-only markers on intermediate aliases.
+  let symbol = exported;
+  let typeOnly = false;
+  const seen = new Set<ts.Symbol>();
+  while (symbol.flags & ts.SymbolFlags.Alias) {
+    if (seen.has(symbol)) throw new Error(`Circular export: ${exported.getName()}`);
+    seen.add(symbol);
+    typeOnly ||= !!symbol.declarations?.some(ts.isTypeOnlyImportOrExportDeclaration);
+    const target = checker.getImmediateAliasedSymbol(symbol);
+    if (!target) throw new Error(`Unresolved export: ${exported.getName()}`);
+    symbol = target;
+  }
+  return { symbol, typeOnly };
+}
+
 // getExportsOfModule flattens even `export type *`. Collect direct exports
 // reachable through ordinary stars separately, preserving alternate value paths.
-function runtimeCandidates(checker: ts.TypeChecker, root: ts.Symbol): Set<ts.Symbol> {
-  const candidates = new Set<ts.Symbol>();
+function runtimeCandidates(checker: ts.TypeChecker, root: ts.Symbol) {
+  const candidates = new Map<string, Set<ts.Symbol>>();
   const visited = new Set<ts.Symbol>();
   function visit(mod: ts.Symbol) {
     if (visited.has(mod)) return;
     visited.add(mod);
-    mod.exports?.forEach(symbol => candidates.add(symbol));
+    mod.exports?.forEach(exported => {
+      const { symbol, typeOnly } = resolveExport(checker, exported);
+      if (typeOnly || !(symbol.flags & ts.SymbolFlags.Value)) return;
+      const name = exported.getName();
+      const bindings = candidates.get(name) ?? new Set<ts.Symbol>();
+      bindings.add(symbol);
+      candidates.set(name, bindings);
+    });
     for (const file of mod.declarations ?? []) {
       if (!ts.isSourceFile(file)) continue;
       for (const node of file.statements) {
@@ -69,27 +92,34 @@ function entryExports(program: ts.Program, entryFile: string): ExportNames {
   const types: string[] = [];
   const candidates = runtimeCandidates(checker, moduleSymbol);
   for (const exported of checker.getExportsOfModule(moduleSymbol)) {
-    // Resolving straight to the target loses type-only markers on intermediate aliases.
-    let symbol = exported;
-    let typeOnly = false;
-    const seen = new Set<ts.Symbol>();
-    while (symbol.flags & ts.SymbolFlags.Alias) {
-      if (seen.has(symbol)) throw new Error(`Circular export: ${exported.getName()}`);
-      seen.add(symbol);
-      typeOnly ||= !!symbol.declarations?.some(ts.isTypeOnlyImportOrExportDeclaration);
-      const target = checker.getImmediateAliasedSymbol(symbol);
-      if (!target) throw new Error(`Unresolved export: ${exported.getName()}`);
-      symbol = target;
-    }
-    if (candidates.has(exported) && !typeOnly && symbol.flags & ts.SymbolFlags.Value) {
-      values.push(exported.getName());
-    }
-    if (symbol.flags & ts.SymbolFlags.Type) types.push(exported.getName());
+    const { symbol, typeOnly } = resolveExport(checker, exported);
+    const name = exported.getName();
+    if (candidates.get(name)?.has(symbol)) values.push(name);
+    if (typeOnly || symbol.flags & ts.SymbolFlags.Type) types.push(name);
   }
   return { values: values.sort(), types: types.sort() };
 }
 
 describe('package entry point export lists', () => {
+  it('matches independent wildcard aliases by name and binding and retains type-only aliases', () => {
+    const options = { noLib: true, types: [] };
+    const host = ts.createCompilerHost(options);
+    const files: Record<string, string> = {
+      'entry.ts': `export type * from './types'; export * from './values';
+        export type * as API from './shared'; export type { fn } from './shared';`,
+      'types.ts': `export { Foo, Foo as Hidden } from './shared';`,
+      'values.ts': `export { Foo } from './shared';`,
+      'shared.ts': `export class Foo {} export function fn() {}`,
+    };
+    host.fileExists = file => basename(file) in files;
+    host.readFile = file => files[basename(file)];
+    const program = ts.createProgram(['entry.ts'], options, host);
+    expect(entryExports(program, 'entry.ts')).toEqual({
+      values: ['Foo'],
+      types: ['API', 'Foo', 'Hidden', 'fn'],
+    });
+  });
+
   it('keeps types but excludes values behind a type-only wildcard', () => {
     const options = { noLib: true, types: [] };
     const host = ts.createCompilerHost(options);
