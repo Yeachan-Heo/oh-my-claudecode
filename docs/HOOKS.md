@@ -710,7 +710,7 @@ These keywords invoke a skill and create a state file.
 |---------|-------|-------------|
 | `cancelomc`, `stopomc` | cancel | Cancels all active modes |
 | `ralph` | ralph | Persistent execution until verification completes |
-| `autopilot`, `build me`, `I want a`, `handle it all`, `end to end`, `auto-pilot`, `full auto`, `fullsend`, `e2e this` | autopilot | Fully autonomous execution |
+| `autopilot`, `build me`, `I want a`, `auto-pilot`, `full auto`, `fullsend` | autopilot | Fully autonomous execution |
 | `ralplan` | ralplan | Consensus-based iterative planning |
 | `deep interview`, `ouroboros` | deep-interview | Socratic deep interview |
 
@@ -749,7 +749,7 @@ These keywords inject an inline mode message rather than invoking a skill.
 | Keyword | Effect |
 |---------|--------|
 | `ultrathink`, `think hard`, `think deeply` | Activates extended reasoning mode |
-| `deepsearch`, `search the codebase`, `find in codebase` | Activates codebase-focused search mode |
+| `deepsearch`, `find in codebase` | Activates codebase-focused search mode |
 | `deep-analyze`, `deepanalyze` | Activates deep analysis mode |
 
 ### Localized Triggers (Korean / Japanese)

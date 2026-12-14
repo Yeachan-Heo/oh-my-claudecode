@@ -1773,9 +1773,6 @@ const MAGIC_KEYWORD_CASES: Array<[phrase: string, pluginOnly: boolean, prompt: s
   ['autopilot <command>', false, 'use autopilot to fix bug in payments', '[MAGIC KEYWORD: AUTOPILOT]'],
   ['build me', false, 'build me an app for invoices', '[MAGIC KEYWORD: AUTOPILOT]'],
   ['I want a', false, 'I want a dashboard for invoices', '[MAGIC KEYWORD: AUTOPILOT]'],
-  ['handle it all', true, 'handle it all for the release', '[MAGIC KEYWORD: AUTOPILOT]'],
-  ['end to end', true, 'fix the login end to end', '[MAGIC KEYWORD: AUTOPILOT]'],
-  ['e2e this', true, 'e2e this checkout flow', '[MAGIC KEYWORD: AUTOPILOT]'],
   ['deslop', false, 'deslop this file', '[MAGIC KEYWORD: AI-SLOP-CLEANER]'],
   ['anti-slop', false, 'anti-slop this file', '[MAGIC KEYWORD: AI-SLOP-CLEANER]'],
   ['ralph', false, 'run ralph on issue in parser module', '[MAGIC KEYWORD: RALPH]'],
@@ -1783,12 +1780,10 @@ const MAGIC_KEYWORD_CASES: Array<[phrase: string, pluginOnly: boolean, prompt: s
   ['deep interview', false, 'deep interview me about requirements', '[MAGIC KEYWORD: DEEP-INTERVIEW]'],
   ['ouroboros', false, 'use ouroboros to clarify requirements', '[MAGIC KEYWORD: DEEP-INTERVIEW]'],
   ['deepsearch', false, 'deepsearch the codebase for keyword dispatch', '<search-mode>'],
-  ['search the codebase', false, 'search the codebase for keyword dispatch', '<search-mode>'],
   ['find in codebase', false, 'find in codebase the retry logic', '<search-mode>'],
   ['deepanalyze', false, 'deepanalyze the subsystem', '<analyze-mode>'],
   ['deep-analyze', false, 'deep-analyze this subsystem', '<analyze-mode>'],
   ['ultrathink', false, 'ultrathink the race', '<think-mode>'],
-  ['think hard', true, 'think hard about the race', '<think-mode>'],
   ['think deeply', true, 'think deeply about the race', '<think-mode>'],
   ['tdd', false, 'tdd fix the failing test', '<tdd-mode>'],
   ['test first', false, 'test first the parser', '<tdd-mode>'],
@@ -1799,6 +1794,15 @@ const MAGIC_KEYWORD_CASES: Array<[phrase: string, pluginOnly: boolean, prompt: s
   ['review security', false, 'review security of this auth flow', '<security-review-mode>'],
   ['cancelomc', false, 'cancelomc', '[MAGIC KEYWORD: CANCEL]'],
   ['stopomc', false, 'stopomc', '[MAGIC KEYWORD: CANCEL]'],
+];
+
+// Colloquial phrases with no reproduced report: they must not start anything on either detector.
+const DROPPED_PHRASE_PROMPTS: Array<[prompt: string, marker: string]> = [
+  ['handle it all for the release', '[MAGIC KEYWORD: AUTOPILOT]'],
+  ['fix the login end to end', '[MAGIC KEYWORD: AUTOPILOT]'],
+  ['e2e this checkout flow', '[MAGIC KEYWORD: AUTOPILOT]'],
+  ['think hard about the race', '<think-mode>'],
+  ['search the codebase for keyword dispatch', '<search-mode>'],
 ];
 
 /** Rows of the Magic Keywords table: each backticked phrase in the first column; a dagger marks a plugin-only phrase. */
@@ -1833,6 +1837,13 @@ describe('Magic Keywords table in docs/REFERENCE.md', () => {
   it.each(MAGIC_KEYWORD_CASES)('"%s" emits its marker on the plugin detector', (_phrase, _pluginOnly, prompt, marker) => {
     const output = runKeywordDetector(prompt);
     expect(output.hookSpecificOutput?.additionalContext ?? '').toContain(marker);
+  });
+
+  it.each(DROPPED_PHRASE_PROMPTS)('does not start a mode for dropped phrase %s on either detector', (prompt, marker) => {
+    for (const detectorPath of [SCRIPT_PATH, TEMPLATE_PATH]) {
+      const output = runKeywordDetector(prompt, process.cwd(), 'session-dropped-phrase', {}, detectorPath);
+      expect(output.hookSpecificOutput?.additionalContext ?? '').not.toContain(marker);
+    }
   });
 
   it.each(MAGIC_KEYWORD_CASES.filter(([, pluginOnly]) => !pluginOnly))(
