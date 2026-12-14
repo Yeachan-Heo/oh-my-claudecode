@@ -104,6 +104,7 @@ import type { RecoveryResult, RecoveryConfig, MessageData } from './types.js';
  *
  * @param input Recovery input
  * @returns Recovery result
+ * @deprecated no replacement; removal in the next major
  */
 export async function handleRecovery(input: {
   sessionId: string;
@@ -149,6 +150,7 @@ export async function handleRecovery(input: {
  * Detect if an error is recoverable
  *
  * Checks all recovery mechanisms to see if the error can be handled.
+ * @deprecated no replacement; removal in the next major
  */
 export function detectRecoverableError(error: unknown): {
   recoverable: boolean;
@@ -179,6 +181,7 @@ export function detectRecoverableError(error: unknown): {
 
 /**
  * Detect if output contains an edit error
+ * @deprecated no replacement; removal in the next major
  */
 export function detectEditErrorInOutput(output: string): boolean {
   return detectEditError(output);
@@ -188,6 +191,7 @@ export function detectEditErrorInOutput(output: string): boolean {
  * Create unified recovery hook for Claude Code
  *
  * This hook provides a single entry point for all recovery mechanisms.
+ * @deprecated no replacement; removal in the next major
  */
 export function createRecoveryHook(config?: RecoveryConfig) {
   return {
@@ -247,6 +251,7 @@ export function createRecoveryHook(config?: RecoveryConfig) {
 
 /**
  * Parse context limit error for detailed information
+ * @deprecated no replacement; removal in the next major
  */
 export function parseContextLimitError(error: unknown) {
   return parseTokenLimitError(error);
@@ -254,6 +259,7 @@ export function parseContextLimitError(error: unknown) {
 
 /**
  * Detect if text contains a context limit error
+ * @deprecated no replacement; removal in the next major
  */
 export function detectContextLimitErrorInText(text: string): boolean {
   return detectContextLimitError(text);
@@ -261,6 +267,7 @@ export function detectContextLimitErrorInText(text: string): boolean {
 
 /**
  * Detect if text contains an edit error
+ * @deprecated no replacement; removal in the next major
  */
 export function detectEditErrorInText(text: string): boolean {
   return detectEditError(text);
@@ -268,6 +275,7 @@ export function detectEditErrorInText(text: string): boolean {
 
 /**
  * Check if session error is recoverable
+ * @deprecated no replacement; removal in the next major
  */
 export function isSessionRecoverable(error: unknown): boolean {
   return isRecoverableError(error);
