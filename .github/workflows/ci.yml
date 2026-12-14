@@ -21,6 +21,7 @@ jobs:
     name: Lint & Type Check
     if: github.event_name != 'push' || github.ref_type != 'tag'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
         with:
@@ -48,6 +49,7 @@ jobs:
     name: Test
     if: github.event_name != 'push' || github.ref_type != 'tag'
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
         with:
@@ -76,6 +78,7 @@ jobs:
     name: Test (Windows path suite)
     if: github.event_name != 'push' || github.ref_type != 'tag'
     runs-on: windows-2022
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
         with:
@@ -176,6 +179,7 @@ jobs:
     name: better-sqlite3 Node 26 (${{ matrix.os }})
     if: github.event_name != 'push' || github.ref_type != 'tag'
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
@@ -206,6 +210,7 @@ jobs:
     name: Statechart suite (Node 24)
     if: github.event_name != 'push' || github.ref_type != 'tag'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
         with:
@@ -227,6 +232,7 @@ jobs:
     name: PreCompact restore (${{ matrix.os }})
     if: github.event_name != 'push' || github.ref_type != 'tag'
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
@@ -265,6 +271,7 @@ jobs:
     name: Build
     if: github.event_name != 'push' || github.ref_type != 'tag'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     needs: [lint-and-typecheck, test]
     steps:
       - uses: actions/checkout@v4
@@ -315,6 +322,7 @@ jobs:
   no-committed-build-artifacts:
     name: No Committed Build Artifacts
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     # This candidate-side classifier is credential-free containment only; it
     # never authorizes generated artifacts or supplies merge approval.
     if: github.event_name == 'pull_request'
@@ -340,6 +348,7 @@ jobs:
     name: Multi-repo Path Gate (AST-grep)
     if: github.event_name != 'push' || github.ref_type != 'tag'
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
     strategy:
       matrix:
         os: [ubuntu-latest, windows-2022]
@@ -364,6 +373,7 @@ jobs:
     name: Version Consistency Check
     if: github.event_name != 'push' || github.ref_type != 'tag'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
         with:
@@ -396,6 +406,7 @@ jobs:
     name: npm pack + install test
     if: github.event_name != 'push' || github.ref_type != 'tag'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     needs: build
     steps:
       - uses: actions/checkout@v4
