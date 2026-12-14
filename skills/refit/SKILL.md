@@ -1,6 +1,6 @@
 ---
 name: refit
-description: Cross-session environment retrospective driven by OMC's own instrumentation — trace timelines, friction reports, logs, and plan notepads. Every finding lands on the surface that owns the fix (deterministic check, steering volume, tooling, or information access); nothing is written without user approval.
+description: Cross-session environment retrospective from OMC's instrumentation (traces, friction reports, logs, notepads). Each finding lands on the surface that owns the fix; nothing is written without user approval.
 disable-model-invocation: true
 ---
 

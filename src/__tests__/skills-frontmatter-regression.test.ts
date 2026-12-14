@@ -15,11 +15,8 @@ const SHIM_DESCRIPTION_BUDGET = 240;
 // Always-on listing ratchets: the sums may shrink but must not grow.
 // Skills without disable-model-invocation plus commands, each entry counted as
 // `oh-my-claudecode:<name>` plus its description; agent descriptions alone.
-const ALWAYS_ON_SKILL_AND_COMMAND_CHARS = 15501;
+const ALWAYS_ON_SKILL_AND_COMMAND_CHARS = 14876;
 const ALWAYS_ON_AGENT_DESCRIPTION_CHARS = 1528;
-const KNOWN_LONG_MODEL_INVOCATION_DESCRIPTIONS = new Set(['agent-doc-discipline', 'loft']);
-// drydock is a user-invoked entrypoint that predates `disable-model-invocation`.
-const MANUAL_ONLY_WITHOUT_FLAG = new Set(['drydock']);
 
 function shippedSkillNames(): string[] {
   return readdirSync(SKILLS_DIR, { withFileTypes: true })
@@ -71,14 +68,9 @@ describe('shipped skill frontmatter', () => {
 
       // Manual-only entrypoints declare `disable-model-invocation`, so their
       // description is never used as an autonomous trigger and may keep full
-      // prose. These two existing long model-facing descriptions are explicit
-      // legacy exceptions; every other model-invoked skill must fit the native
-      // shim budget so its trigger is not cut mid-sentence.
-      if (
-        metadata['disable-model-invocation'] === true
-        || MANUAL_ONLY_WITHOUT_FLAG.has(skillName)
-        || KNOWN_LONG_MODEL_INVOCATION_DESCRIPTIONS.has(skillName)
-      ) {
+      // prose. Every model-invoked skill must fit the native shim budget so its
+      // trigger is not cut mid-sentence.
+      if (metadata['disable-model-invocation'] === true) {
         continue;
       }
       expect((description as string).length, `${skillName} description length`).toBeLessThanOrEqual(SHIM_DESCRIPTION_BUDGET);
