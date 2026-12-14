@@ -47,33 +47,44 @@ function resolveExport(checker: ts.TypeChecker, exported: ts.Symbol) {
   return { symbol, typeOnly };
 }
 
-// getExportsOfModule flattens even `export type *`. Collect direct exports
-// reachable through ordinary stars separately, preserving alternate value paths.
-function runtimeCandidates(checker: ts.TypeChecker, root: ts.Symbol) {
-  const candidates = new Map<string, Set<ts.Symbol>>();
-  const visited = new Set<ts.Symbol>();
-  function visit(mod: ts.Symbol) {
-    if (visited.has(mod)) return;
-    visited.add(mod);
-    mod.exports?.forEach(exported => {
-      const { symbol, typeOnly } = resolveExport(checker, exported);
-      if (typeOnly || !(symbol.flags & ts.SymbolFlags.Value)) return;
-      const name = exported.getName();
-      const bindings = candidates.get(name) ?? new Set<ts.Symbol>();
-      bindings.add(symbol);
-      candidates.set(name, bindings);
-    });
+// The checker flattens `export type *` even through named aliases. Require
+// an ordinary export path to the same binding, tracking renames across barrels.
+function hasRuntimePath(checker: ts.TypeChecker, root: ts.Symbol, exported: ts.Symbol, binding: ts.Symbol) {
+  const visited = new Map<ts.Symbol, Set<string>>();
+  function visit(mod: ts.Symbol, name: string): boolean {
+    const names = visited.get(mod) ?? new Set<string>();
+    if (names.has(name)) return false;
+    names.add(name);
+    visited.set(mod, names);
+    const direct = mod.exports?.get(ts.escapeLeadingUnderscores(name));
+    if (direct) {
+      const { symbol, typeOnly } = resolveExport(checker, direct);
+      if (typeOnly || symbol !== binding) return false;
+      const spec = direct.declarations?.find(ts.isExportSpecifier);
+      if (!spec) return true;
+      const from = spec.parent.parent.moduleSpecifier;
+      if (from) {
+        const target = checker.getSymbolAtLocation(from);
+        return !!target && visit(target, (spec.propertyName ?? spec.name).text);
+      }
+      const local = checker.getExportSpecifierLocalTargetSymbol(spec);
+      const imported = local?.declarations?.find(ts.isImportSpecifier);
+      if (!imported) return true;
+      const target = checker.getSymbolAtLocation(imported.parent.parent.parent.moduleSpecifier);
+      return !!target && visit(target, (imported.propertyName ?? imported.name).text);
+    }
+    if (name === 'default') return false;
     for (const file of mod.declarations ?? []) {
       if (!ts.isSourceFile(file)) continue;
       for (const node of file.statements) {
         if (!ts.isExportDeclaration(node) || node.isTypeOnly || node.exportClause || !node.moduleSpecifier) continue;
         const target = checker.getSymbolAtLocation(node.moduleSpecifier);
-        if (target) visit(target);
+        if (target && visit(target, name)) return true;
       }
     }
+    return false;
   }
-  visit(root);
-  return candidates;
+  return visit(root, exported.getName());
 }
 
 /**
@@ -90,12 +101,12 @@ function entryExports(program: ts.Program, entryFile: string): ExportNames {
   }
   const values: string[] = [];
   const types: string[] = [];
-  const candidates = runtimeCandidates(checker, moduleSymbol);
   for (const exported of checker.getExportsOfModule(moduleSymbol)) {
     const { symbol, typeOnly } = resolveExport(checker, exported);
     const name = exported.getName();
-    if (candidates.get(name)?.has(symbol)) values.push(name);
-    if (typeOnly || symbol.flags & ts.SymbolFlags.Type) types.push(name);
+    const runtime = (symbol.flags & ts.SymbolFlags.Value) && hasRuntimePath(checker, moduleSymbol, exported, symbol);
+    if (runtime) values.push(name);
+    if (!runtime || typeOnly || symbol.flags & ts.SymbolFlags.Type) types.push(name);
   }
   return { values: values.sort(), types: types.sort() };
 }
@@ -134,7 +145,31 @@ describe('package entry point export lists', () => {
     const program = ts.createProgram(['entry.ts'], options, host);
     expect(entryExports(program, 'entry.ts')).toEqual({
       values: ['Shared'],
-      types: ['Hidden', 'Shared'],
+      types: ['Hidden', 'Shared', 'value'],
+    });
+  });
+
+  it('checks named aliases through type-only stars and never forwards default via a star', () => {
+    const options = { noLib: true, types: [] };
+    const host = ts.createCompilerHost(options);
+    const files: Record<string, string> = {
+      'entry.ts': `export { fn as renamed } from './barrel';
+        import { fn as local } from './barrel'; export { local };
+        export type { default } from './shared'; export * from './shared';`,
+      'barrel.ts': `export type * from './shared';`,
+      'shared.ts': `export default class Foo {} export function fn() {}`,
+    };
+    host.fileExists = file => basename(file) in files;
+    host.readFile = file => files[basename(file)];
+    const program = ts.createProgram(Object.keys(files), options, host);
+    expect(entryExports(program, 'entry.ts')).toEqual({
+      values: ['fn'],
+      types: ['default', 'local', 'renamed'],
+    });
+    expect(entryExports(program, 'barrel.ts')).toEqual({ values: [], types: ['fn'] });
+    expect(entryExports(program, 'shared.ts')).toEqual({
+      values: ['default', 'fn'],
+      types: ['default'],
     });
   });
 
