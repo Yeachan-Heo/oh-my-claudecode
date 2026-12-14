@@ -10,9 +10,9 @@ import { loadContextText } from './lib/context-text-loader.mjs';
 // passes them to wiki_list) are identifiers, so they are written exactly, and the text around them is cleaned (see
 // cleanTextBlockKeeping). The module is loaded only when the switch is on; with the switch off the text is injected unchanged.
 // session-start.mjs calls this in-process; the CLI entry below runs it as a standalone hook.
-export async function wikiIndexContext(data) {
+export async function wikiIndexContext(data, deadlineAt) {
   const { onSessionStart } = await import('../dist/hooks/wiki/session-hooks.js');
-  const result = onSessionStart(data);
+  const result = onSessionStart(data, deadlineAt);
   if (!result.additionalContext) return null;
 
   const sanitize = await loadContextText();

@@ -1594,7 +1594,7 @@ async function runAbsorbedStep(sessionStartDeadline, step) {
     timer = setTimeout(() => resolve(ABSORBED_STEP_TIMED_OUT), ABSORBED_STEP_BUDGET_MS);
   });
   try {
-    const value = await Promise.race([step().catch(() => null), budget]);
+    const value = await Promise.race([step(Date.now() + ABSORBED_STEP_BUDGET_MS).catch(() => null), budget]);
     return value === ABSORBED_STEP_TIMED_OUT ? { value: null, timedOut: true } : { value, timedOut: false };
   } finally {
     clearTimeout(timer);
@@ -1614,7 +1614,12 @@ async function collectAdvisories(deadline, stateRoot, sessionId, workspaceSteps 
 }
 
 async function main() {
-  const sessionStartDeadline = Date.now() + SESSION_START_HOOK_TIMEOUT_MS;
+  // run.cjs starts its platform-specific budget before spawning this process.
+  const runnerDeadline = Number(process.env.OMC_SESSION_START_DEADLINE_MS);
+  const sessionStartDeadline = Math.min(
+    Date.now() + SESSION_START_HOOK_TIMEOUT_MS,
+    runnerDeadline > 0 ? runnerDeadline : Infinity,
+  );
   try {
     contextText = await loadContextText();
     const input = await readStdin();
@@ -2017,7 +2022,7 @@ ${contextText ? cleanBlock(cleanContent.replace(/\r\n/g, '\n')) : cleanContent}
     // and the memory summary read, so it runs first.
     const rescan = await runAbsorbedStep(sessionStartDeadline, () => rescanProjectMemory(sessionId, directory));
     const advisories = await collectAdvisories(sessionStartDeadline, omcRoot, sessionId, [
-      () => wikiIndexContext(data),
+      deadlineAt => wikiIndexContext(data, deadlineAt),
       async () => (projectMemoryModules
         ? resolveProjectMemorySummary(directory, projectMemoryModules)
         : null),

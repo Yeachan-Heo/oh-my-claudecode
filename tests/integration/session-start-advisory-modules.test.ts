@@ -44,7 +44,7 @@ describe('stale-run and run-reconciliation advisories used by session-start', ()
       closeoutWritten: false,
     })}\n`);
 
-    const output = JSON.parse(execFileSync(process.execPath, [
+    const run = (deadline?: number) => JSON.parse(execFileSync(process.execPath, [
       fileURLToPath(new URL('../../scripts/session-start.mjs', import.meta.url)),
     ], {
       cwd,
@@ -58,12 +58,14 @@ describe('stale-run and run-reconciliation advisories used by session-start', ()
         XDG_CONFIG_HOME: join(home, 'config'),
         CLAUDE_CONFIG_DIR: join(home, 'claude'),
         OMC_STATE_DIR: stateDir,
+        OMC_SESSION_START_DEADLINE_MS: deadline?.toString(),
         OMC_NOTIFY: '0',
         OMC_HOOK_BACKGROUND_CHILD: '1',
         NODE_ENV: 'test',
       },
     }));
 
+    const output = run();
     expect(output.continue).toBe(true);
     expect(output.hookSpecificOutput?.hookEventName).toBe('SessionStart');
     const context = output.hookSpecificOutput?.additionalContext ?? '';
@@ -71,6 +73,11 @@ describe('stale-run and run-reconciliation advisories used by session-start', ()
     expect(context).toContain('ralph');
     expect(context).toContain('[RUN RECONCILIATION]');
     expect(context).toContain('markerless-run');
+
+    // A 3500ms supervisor budget with 2600ms already spent cannot admit another second.
+    const short = run(Date.now() - 2600 + 3500);
+    expect(short.continue).toBe(true);
+    expect(short.hookSpecificOutput?.additionalContext ?? '').not.toContain('[STALE RUN]');
   }, 20000);
 
   it('return null when there is nothing to report', async () => {

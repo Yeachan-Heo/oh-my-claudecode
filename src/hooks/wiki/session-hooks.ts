@@ -197,7 +197,7 @@ export function commitWikiSessionEndCaptureIntent(
  * 2. Feed project-memory into environment.md if newer
  * 3. Return context summary for injection
  */
-export function onSessionStart(data: { cwd?: string }): { additionalContext?: string } {
+export function onSessionStart(data: { cwd?: string }, deadlineAt?: number): { additionalContext?: string } {
   try {
     const root = data.cwd || process.cwd();
     const wikiDir = getWikiDir(root);
@@ -212,12 +212,12 @@ export function onSessionStart(data: { cwd?: string }): { additionalContext?: st
       const indexContent = readIndex(root);
       if (!indexContent) {
         // Index missing — rebuild
-        withWikiLock(root, () => { updateIndexUnsafe(root); });
+        withWikiLock(root, () => { updateIndexUnsafe(root); }, { deadlineAt });
       }
     }
 
     // Feed project-memory into wiki
-    feedProjectMemory(root);
+    feedProjectMemory(root, deadlineAt);
 
     // Build context summary
     const index = readIndex(root);
@@ -275,7 +275,7 @@ export function onPreCompact(data: { cwd?: string }): { additionalContext?: stri
  * Feed project-memory auto-detected facts into wiki environment.md.
  * Only updates if project-memory is newer than existing environment.md.
  */
-function feedProjectMemory(root: string): void {
+function feedProjectMemory(root: string, deadlineAt?: number): void {
   try {
     const pmPath = join(getOmcRoot(root), 'project-memory.json');
     if (!existsSync(pmPath)) return;
@@ -344,7 +344,7 @@ function feedProjectMemory(root: string): void {
         content: lines.join('\n'),
       });
       updateIndexUnsafe(root);
-    });
+    }, { deadlineAt });
   } catch {
     // Silently fail — project-memory feeding is best-effort
   }

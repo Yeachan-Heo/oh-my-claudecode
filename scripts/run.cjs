@@ -799,6 +799,9 @@ function runGenericChild(targetPath, extraArgs, timeoutMs, manifestHook, options
       stdio: resolveGenericChildStdio(),
       env: {
         ...process.env,
+        ...(basename(targetPath) === 'session-start.mjs'
+          ? { OMC_SESSION_START_DEADLINE_MS: String(protocolDeadline) }
+          : {}),
         OMC_SESSION_OWNER_PID: process.env.OMC_SESSION_OWNER_PID || String(process.ppid),
       },
       windowsHide: true,

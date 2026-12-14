@@ -97,6 +97,22 @@ describe('feedProjectMemory (environment.md)', () => {
     fs.writeFileSync(path.join(omcRoot, 'project-memory.json'), JSON.stringify(memory));
   }
 
+  it.each(['index', 'environment'])('bounds a contended %s lock by the advisory deadline', (target) => {
+    const wiki = ensureWikiDir(tempDir);
+    if (target === 'index') {
+      fs.writeFileSync(path.join(wiki, 'example.md'), '# Example');
+    } else {
+      writeProjectMemory({ lastScanned: new Date().toISOString(), techStack: { languages: ['Go'] } });
+    }
+    const lock = path.join(wiki, '.wiki-lock.lock');
+    fs.writeFileSync(lock, String(process.pid));
+    const start = Date.now();
+    onSessionStart({ cwd: tempDir }, start + 100);
+    expect(Date.now() - start).toBeLessThan(1500);
+    expect(fs.existsSync(lock)).toBe(true);
+    expect(fs.existsSync(path.join(wiki, `${target}.md`))).toBe(false);
+  });
+
   it('creates environment.md from project-memory.json on session start', () => {
     ensureWikiDir(tempDir);
     writeProjectMemory({
