@@ -2,8 +2,6 @@
 
 > OMC provides MCP tools for state management, code intelligence, and data analysis.
 
-At v5.3.0, the configured MCP server exposes exactly 55 tools.
-
 Unlike skills that users invoke directly, tools are used internally by agents during task execution.
 
 ## Tool Categories
