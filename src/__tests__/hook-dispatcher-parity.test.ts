@@ -5,15 +5,12 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
-// Parity between the code-simplifier Stop script and the TS dispatcher. Each case runs the script in one fresh
-// HOME and project, and the dispatcher in another, with the same environment, then compares the normalized outputs.
-// The dispatcher runs from dist/hooks/bridge.js in a child process, so it reads its environment the way the script
-// does; the test job builds dist/ with `npx tsc` before it runs the tests.
-//
-// keyword-detector is not covered here. Every UserPromptSubmit case differs between the script and the dispatcher
-// today, so pinning those differences would only assert that they exist. See the PR description.
+// Parity between the Stop/UserPromptSubmit scripts and the TS dispatcher (part 1: keyword-detector and
+// code-simplifier). Each case runs the script in one fresh HOME and project and processHook in another,
+// with the same environment, then compares the normalized outputs. Divergences go into expectedDivergences
+// with a reason; a case in there must still differ, so an entry cannot hide a regression silently.
 
-type HookName = 'code-simplifier';
+type HookName = 'keyword-detector' | 'code-simplifier';
 
 interface ParityCase {
   name: string;
@@ -23,10 +20,46 @@ interface ParityCase {
   setup?: (project: string, home: string) => void;
 }
 
+const DISPATCHER_MODULE = pathToFileURL(join(process.cwd(), 'dist', 'hooks', 'bridge.js')).href;
+
 const SCRUBBED_PREFIXES = ['OMC_', 'CLAUDE', 'TYPESAFE_', 'ANTHROPIC_', 'DISABLE_OMC'];
 const isScrubbed = (key: string) => SCRUBBED_PREFIXES.some((prefix) => key.startsWith(prefix));
 
-const DISPATCHER_MODULE = pathToFileURL(join(process.cwd(), 'dist', 'hooks', 'bridge.js')).href;
+// Check both sides, not just inequality: a crash or unrelated change isn't a known divergence.
+function quietOutput(script: unknown, dispatcher: unknown) {
+  expect(script).toStrictEqual({ continue: true, suppressOutput: true });
+  expect(dispatcher).toStrictEqual({ continue: true });
+}
+
+function contextOutput(additionalContext: unknown) {
+  return { continue: true, hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext } };
+}
+
+function directVsGated(skill: string) {
+  return (script: unknown, dispatcher: unknown) => {
+    expect(script).toStrictEqual(contextOutput(expect.stringContaining(`[MAGIC KEYWORD: ${skill.toUpperCase()}]`)));
+    expect(dispatcher).toStrictEqual(contextOutput(expect.stringContaining(`[RALPLAN GATE] Redirecting ${skill} → ralplan`)));
+  };
+}
+
+const expectedDivergences: Record<string, (script: unknown, dispatcher: unknown) => void> = {
+  // Only the script explicitly suppresses output on quiet returns.
+  'keyword-detector: plain prompt': quietOutput,
+  'keyword-detector: cancel keyword': quietOutput,
+  'keyword-detector: team worker env': quietOutput,
+  'keyword-detector: OMC_JEV=off': quietOutput,
+  'keyword-detector: OMC_JEV=task-size:active': quietOutput,
+  'keyword-detector: OMC_JEV=skill-trigger:active': quietOutput,
+  // The script routes these prompts directly; the dispatcher requires scoping.
+  'keyword-detector: ralph keyword': directVsGated('ralph'),
+  'keyword-detector: autopilot keyword': directVsGated('autopilot'),
+  // The dispatcher appends one extra newline after the think-mode separator.
+  'keyword-detector: ultrathink keyword': (script, dispatcher) => {
+    expect(script).toStrictEqual(contextOutput(expect.stringMatching(/^<think-mode>[\s\S]*<\/think-mode>\n\n---\n$/)));
+    const { additionalContext } = (script as { hookSpecificOutput: { additionalContext: string } }).hookSpecificOutput;
+    expect(dispatcher).toStrictEqual(contextOutput(`${additionalContext}\n`));
+  },
+};
 
 function makeDirs() {
   const root = mkdtempSync(join(tmpdir(), 'hook-dispatcher-parity-'));
@@ -48,7 +81,7 @@ function caseEnv(home: string, extra: Record<string, string> = {}): Record<strin
 function runScript(hook: HookName, c: ParityCase, dirs: { home: string; project: string }): unknown {
   const result = spawnSync(process.execPath, [join(process.cwd(), 'scripts', `${hook}.mjs`)], {
     cwd: dirs.project,
-    input: JSON.stringify({ hook_event_name: 'Stop', session_id: 'parity', cwd: dirs.project, ...c.payload }),
+    input: JSON.stringify({ hook_event_name: hook === 'keyword-detector' ? 'UserPromptSubmit' : 'Stop', session_id: 'parity', cwd: dirs.project, ...c.payload }),
     encoding: 'utf8',
     env: caseEnv(dirs.home, c.env),
     timeout: 20000,
@@ -59,6 +92,8 @@ function runScript(hook: HookName, c: ParityCase, dirs: { home: string; project:
   return line ? JSON.parse(line) : null;
 }
 
+// The dispatcher runs in a child process, like the script, so it reads its environment fresh. It is loaded from
+// dist/hooks/bridge.js, which the test job builds with `npx tsc` before the tests.
 function runDispatcher(hook: HookName, c: ParityCase, dirs: { home: string; project: string }): unknown {
   const program = [
     `const { processHook } = await import(${JSON.stringify(DISPATCHER_MODULE)});`,
@@ -80,11 +115,15 @@ function runDispatcher(hook: HookName, c: ParityCase, dirs: { home: string; proj
   return toScriptProtocol(hook, JSON.parse(line) as Record<string, unknown>);
 }
 
-// R3: the dispatcher answers in HookOutput form. The script answers in protocol form.
+// R3: the dispatcher answers in HookOutput form. The scripts answer in protocol form.
 //   code-simplifier: { continue: false, message } -> { decision: 'block', reason: message }
+//   keyword-detector: a bare `message` -> hookSpecificOutput.additionalContext
 function toScriptProtocol(hook: HookName, output: Record<string, unknown>): unknown {
   if (hook === 'code-simplifier' && output.continue === false && typeof output.message === 'string') {
     return { decision: 'block', reason: output.message };
+  }
+  if (hook === 'keyword-detector' && typeof output.message === 'string' && !output.hookSpecificOutput) {
+    return { continue: true, hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext: output.message } };
   }
   return output;
 }
@@ -96,6 +135,18 @@ function normalize(value: unknown, dirs: { home: string; project: string }): str
     .split(dirs.home).join('<HOME>')
     .replace(/\d{4}-\d{2}-\d{2}T[\d:.]+Z/g, '<TS>');
 }
+
+const UPS_CASES: ParityCase[] = [
+  { name: 'plain prompt', hook: 'keyword-detector', payload: { prompt: 'fix the typo in README' } },
+  { name: 'ralph keyword', hook: 'keyword-detector', payload: { prompt: 'ralph: fix the typo in README' } },
+  { name: 'autopilot keyword', hook: 'keyword-detector', payload: { prompt: 'autopilot build the report generator' } },
+  { name: 'ultrathink keyword', hook: 'keyword-detector', payload: { prompt: 'ultrathink about the migration plan' } },
+  { name: 'cancel keyword', hook: 'keyword-detector', payload: { prompt: 'cancel the current run' } },
+  { name: 'team worker env', hook: 'keyword-detector', payload: { prompt: 'ralph: fix the typo in README' }, env: { OMC_TEAM_WORKER: '1' } },
+  { name: 'OMC_JEV=off', hook: 'keyword-detector', payload: { prompt: 'fix the typo in README' }, env: { OMC_JEV: 'off' } },
+  { name: 'OMC_JEV=task-size:active', hook: 'keyword-detector', payload: { prompt: 'fix the typo in README' }, env: { OMC_JEV: 'task-size:active' } },
+  { name: 'OMC_JEV=skill-trigger:active', hook: 'keyword-detector', payload: { prompt: 'fix the typo in README' }, env: { OMC_JEV: 'skill-trigger:active' } },
+];
 
 function setupCodeSimplifierConfig(enabled: boolean) {
   return (project: string, home: string) => {
@@ -120,8 +171,8 @@ const STOP_CASES: ParityCase[] = [
   { name: 'OMC_JEV=simplifier-trigger:active', hook: 'code-simplifier', payload: {}, env: { ...OMC_HOME_ENV, OMC_JEV: 'simplifier-trigger:active' }, setup: setupCodeSimplifierConfig(true) },
 ];
 
-describe('hook dispatcher parity: code-simplifier', () => {
-  for (const c of STOP_CASES) {
+describe('hook dispatcher parity: keyword-detector and code-simplifier', () => {
+  for (const c of [...UPS_CASES, ...STOP_CASES]) {
     it(`${c.hook}: ${c.name}`, () => {
       const scriptDirs = makeDirs();
       const dispatcherDirs = makeDirs();
@@ -137,7 +188,13 @@ describe('hook dispatcher parity: code-simplifier', () => {
         const scriptOutput = runScript(c.hook, scriptCase, scriptDirs);
         const dispatcherOutput = runDispatcher(c.hook, dispatcherCase, dispatcherDirs);
 
-        expect(normalize(dispatcherOutput, dispatcherDirs)).toBe(normalize(scriptOutput, scriptDirs));
+        const key = `${c.hook}: ${c.name}`;
+        if (key in expectedDivergences) {
+          expect(normalize(dispatcherOutput, dispatcherDirs)).not.toBe(normalize(scriptOutput, scriptDirs));
+          expectedDivergences[key](scriptOutput, dispatcherOutput);
+        } else {
+          expect(normalize(dispatcherOutput, dispatcherDirs)).toBe(normalize(scriptOutput, scriptDirs));
+        }
       } finally {
         rmSync(scriptDirs.root, { recursive: true, force: true });
         rmSync(dispatcherDirs.root, { recursive: true, force: true });
