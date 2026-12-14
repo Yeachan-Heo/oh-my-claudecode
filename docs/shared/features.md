@@ -97,22 +97,3 @@ Reusable verification protocol for workflows.
 
 **Evidence validation:** 5-minute freshness detection, pass/fail tracking
 
-## State Management (v3.4)
-
-Standardized state file locations.
-
-**Standard paths for all mode state files:**
-- Primary: `.omc/state/{name}.json` (local, per-project)
-- Global backup: `~/.omc/state/{name}.json` (global, session continuity)
-
-**Mode State Files:**
-| Mode | State File |
-|------|----------|
-| ralph | `ralph-state.json` |
-| ultragoal | `ultragoal-state.json` |
-| autopilot | `autopilot-state.json` |
-| pipeline | `pipeline-state.json` |
-
-**Important:** Never store OMC state in `~/.claude/` - that directory is reserved for Claude Code itself.
-
-Legacy locations auto-migrated on read.

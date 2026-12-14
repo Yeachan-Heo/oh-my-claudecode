@@ -14,7 +14,6 @@ This directory contains self-contained feature modules that enhance orchestratio
 - **notepad-wisdom/** - Plan-scoped learnings, decisions, issues
 - **delegation-categories/** - Semantic task categorization
 - **task-decomposer/** - Task breakdown for parallel execution
-- **state-manager/** - Standardized state file management
 - **context-injector/** - Context enhancement injection
 - **background-agent/** - Background task concurrency
 - **rate-limit-wait/** - API rate limit handling
@@ -39,7 +38,6 @@ This directory contains self-contained feature modules that enhance orchestratio
 | `notepad-wisdom/` | Plan-scoped knowledge capture |
 | `delegation-categories/` | Task categorization for model/temp selection |
 | `task-decomposer/` | Task breakdown for parallelization |
-| `state-manager/` | Standardized state file locations |
 | `context-injector/` | Context enhancement for prompts |
 | `background-agent/` | Background task management |
 | `rate-limit-wait/` | Rate limit detection and waiting |
@@ -134,12 +132,6 @@ const config = getCategoryConfig(category);
 2. Update `docs/FEATURES.md` with API documentation
 3. Update `docs/AGENTS.md` if architecture changes
 
-#### When Modifying State File Paths
-
-1. Update `state-manager/` for path standardization
-2. Consider migration logic for existing state files
-3. Document new paths in feature's README or AGENTS.md
-
 ### Common Patterns
 
 #### Feature Module Structure
@@ -178,7 +170,6 @@ npm test -- --grep "features"
 | notepad-wisdom | Knowledge capture | `.omc/notepads/` |
 | delegation-categories | Task categorization | N/A (stateless) |
 | task-decomposer | Parallelization | In-memory |
-| state-manager | File path standardization | `.omc/state/`, `~/.omc/state/` |
 | context-injector | Prompt enhancement | In-memory |
 | background-agent | Concurrency control | In-memory |
 | rate-limit-wait | Rate limit handling | `.omc/state/rate-limits.json` |

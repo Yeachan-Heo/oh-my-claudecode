@@ -171,16 +171,6 @@ export function createHook(config: HookConfig) {
 
 ### Common Patterns
 
-#### State Management
-
-```typescript
-import { readState, writeState } from '../features/state-manager';
-
-const state = readState('autopilot-state');
-state.phase = 'executing';
-writeState('autopilot-state', state);
-```
-
 #### Event Handling
 
 ```typescript
@@ -200,7 +190,6 @@ writeState('autopilot-state', state);
 ## Dependencies
 
 ### Internal
-- `features/state-manager/` for state persistence
 - `features/verification/` for verification protocol
 - `agents/` for spawning sub-agents
 
