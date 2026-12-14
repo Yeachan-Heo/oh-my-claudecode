@@ -167,6 +167,38 @@ describe("setup phases drift enforcement (issue #3871)", () => {
     }
   });
 
+  it("detects legacy setups on resume independently of the retired preference", () => {
+    const welcome = readPhase("04-welcome.md");
+    const probe = welcome.match(/## Detect Upgrade[\s\S]*?```bash\n([\s\S]*?)\n```/)![1];
+    const cleanup = readPhase("02-configure.md").match(/## Step 2\.4:[\s\S]*?```bash\n([\s\S]*?)\n```/)![1];
+    const root = mkdtempSync(join(tmpdir(), "setup-upgrade-"));
+    const config = join(root, ".omc-config.json");
+    const run = (script: string) => execFileSync("bash", ["-c", script], {
+      env: { ...process.env, CLAUDE_CONFIG_DIR: root }, encoding: "utf8",
+    }).trim();
+    try {
+      expect(run(probe)).toBe("standard");
+      writeFileSync(config, '{"silentAutoUpdate":false}');
+      expect(run(probe)).toBe("standard");
+      writeFileSync(config, '{"setupVersion":"5.8.0","setupCompleted":"2026-10-01"}');
+      expect(run(probe)).toBe("standard");
+      writeFileSync(config, '{"setupVersion":"3.2.0"}');
+      expect(run(probe)).toBe("legacy-setup");
+      writeFileSync(config, '{"setupCompleted":"2025-01-01"}');
+      expect(run(probe)).toBe("legacy-setup");
+      writeFileSync(config, '{"setupVersion":"4.1.0","defaultExecutionMode":"ultrawork"}');
+      run(cleanup);
+      expect(JSON.parse(readFileSync(config, "utf8"))).toEqual({ setupVersion: "4.1.0" });
+      expect(run(probe)).toBe("legacy-setup");
+      mkdirSync(join(root, "commands"));
+      writeFileSync(join(root, "commands", "ralph-loop.md"), "");
+      expect(run(probe)).toBe("upgrade-2x");
+      expect(welcome).toContain("Show this section for `upgrade-2x` or `legacy-setup`");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it("executes cleanup for tilde paths and preserves the original on jq or mv failure", () => {
     const phase = readPhase("02-configure.md");
     const snippet = phase.match(/## Step 2\.4:[\s\S]*?```bash\n([\s\S]*?)\n```/)?.[1];
