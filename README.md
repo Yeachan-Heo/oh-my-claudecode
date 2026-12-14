@@ -606,6 +606,7 @@ See `scripts/openclaw-gateway-demo.mjs` for a reference gateway that relays Open
 - **[Performance Monitoring](docs/PERFORMANCE-MONITORING.md)** - Agent tracking, debugging, and optimization
 - **[Model × Agent Compatibility Matrix](docs/agents/model-compatibility.md)** - Which model to pair with each agent (premium / balanced / budget presets)
 - **[Security Guide](SECURITY.md)** - Enterprise deployment and hardening
+- **Seminar materials** (slides, demos, notes) left the repository and the npm package; last copy at commit `87ceb570e91167d2d28cbbb250494846bbdd8aaf` under `seminar/`
 
 ---
 
