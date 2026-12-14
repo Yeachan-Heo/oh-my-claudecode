@@ -23,12 +23,13 @@ echo "This will remove ALL OMC components from:"
 echo "  $CLAUDE_CONFIG_DIR"
 echo ""
 echo "Components to be removed:"
-echo "  - Agents (architect, document-specialist, explore, etc. + legacy aliases)"
-echo "  - Commands (omc, plan, etc. + retired legacy commands)"
-echo "  - Skills (git-master, frontend-ui-ux, etc. + retired legacy skills)"
-echo "  - Hooks (keyword-detector, silent-auto-update, stop-continuation)"
+echo "  - Agents (architect, executor, planner, etc.)"
+echo "  - Bundled skills (every skill directory OMC installed)"
+echo "  - Hooks (keyword-detector, session-start, persistent-mode, etc.) and hooks/lib"
+echo "  - HUD statusline (hud/)"
 echo "  - Version and state files"
-echo "  - Hook configurations from settings.json"
+echo "  - OMC hook entries and statusLine in settings.json"
+echo "  - Commands and hooks left by older releases"
 echo ""
 if [ -t 0 ]; then
     read -p "Continue? (y/N) " -n 1 -r
@@ -50,20 +51,13 @@ if [[ ! $REPLY =~ ^[Yy]$ ]]; then
     exit 0
 fi
 
-# Remove agents
+# Remove agents (one file per agent in the package agents/ directory; vision is a legacy agent)
 echo -e "${BLUE}Removing agents...${NC}"
-rm -f "$CLAUDE_CONFIG_DIR/agents/architect.md"
-rm -f "$CLAUDE_CONFIG_DIR/agents/document-specialist.md"
-rm -f "$CLAUDE_CONFIG_DIR/agents/explore.md"
-rm -f "$CLAUDE_CONFIG_DIR/agents/designer.md"
-rm -f "$CLAUDE_CONFIG_DIR/agents/writer.md"
-rm -f "$CLAUDE_CONFIG_DIR/agents/vision.md"
-rm -f "$CLAUDE_CONFIG_DIR/agents/critic.md"
-rm -f "$CLAUDE_CONFIG_DIR/agents/analyst.md"
-rm -f "$CLAUDE_CONFIG_DIR/agents/executor.md"
-rm -f "$CLAUDE_CONFIG_DIR/agents/planner.md"
+for agent in analyst architect code-reviewer code-simplifier critic debugger designer document-specialist executor explore git-master planner qa-tester scientist security-reviewer test-engineer tracer verifier vision writer; do
+  rm -f "$CLAUDE_CONFIG_DIR/agents/$agent.md"
+done
 
-# Remove commands
+# Remove commands (older releases only; current installs write none)
 echo -e "${BLUE}Removing commands...${NC}"
 rm -f "$CLAUDE_CONFIG_DIR/commands/coordinator.md"
 rm -f "$CLAUDE_CONFIG_DIR/commands/omc.md"
@@ -76,17 +70,31 @@ rm -f "$CLAUDE_CONFIG_DIR/commands/planner.md"
 rm -f "$CLAUDE_CONFIG_DIR/commands/orchestrator.md"
 rm -f "$CLAUDE_CONFIG_DIR/commands/update.md"
 
-# Remove skills
+# Remove skills: the installer marks each skill directory it writes with .omc-managed
 echo -e "${BLUE}Removing skills...${NC}"
+for marker in "$CLAUDE_CONFIG_DIR"/skills/*/.omc-managed; do
+  if [ -f "$marker" ]; then
+    rm -rf "$(dirname "$marker")"
+  fi
+done
 rm -rf "$CLAUDE_CONFIG_DIR/skills/ultrawork"
 rm -rf "$CLAUDE_CONFIG_DIR/skills/git-master"
 rm -rf "$CLAUDE_CONFIG_DIR/skills/frontend-ui-ux"
 
-# Remove hooks
+# Remove hooks (the installer owns hooks/lib and copies entry points into hooks/ by name)
 echo -e "${BLUE}Removing hooks...${NC}"
+for hook in keyword-detector session-start session-end pre-tool-use post-tool-use post-tool-use-failure persistent-mode code-simplifier stop-continuation workflow-drift-guard; do
+  rm -f "$CLAUDE_CONFIG_DIR/hooks/$hook.mjs"
+done
+rm -f "$CLAUDE_CONFIG_DIR/hooks/find-node.sh"
+rm -rf "$CLAUDE_CONFIG_DIR/hooks/lib"
 rm -f "$CLAUDE_CONFIG_DIR/hooks/keyword-detector.sh"
 rm -f "$CLAUDE_CONFIG_DIR/hooks/stop-continuation.sh"
 rm -f "$CLAUDE_CONFIG_DIR/hooks/silent-auto-update.sh"
+
+# Remove HUD statusline files (the installer owns hud/)
+echo -e "${BLUE}Removing HUD statusline...${NC}"
+rm -rf "$CLAUDE_CONFIG_DIR/hud"
 
 # Remove version, state, and config files
 echo -e "${BLUE}Removing state and config files...${NC}"
@@ -109,30 +117,23 @@ if [ -f "$SETTINGS_FILE" ] && command -v jq &> /dev/null; then
 
     # Use jq to filter out OMC hooks
     jq '
-      # Remove OMC hooks from UserPromptSubmit
-      if .hooks.UserPromptSubmit then
-        .hooks.UserPromptSubmit |= map(
-          if .hooks then
-            .hooks |= map(select(.command | (contains("keyword-detector.sh") or contains("silent-auto-update.sh") or contains("stop-continuation.sh")) | not))
-          else .
-          end
-        ) | .hooks.UserPromptSubmit |= map(select(.hooks | length > 0))
+      # A hook command belongs to OMC when it runs a script from hooks/ under its installed name
+      def omc_hook: (.command // "") | test("hooks/(keyword-detector|session-start|session-end|pre-tool-use|post-tool-use|post-tool-use-failure|persistent-mode|code-simplifier|stop-continuation|workflow-drift-guard)[.]mjs([^A-Za-z0-9_.-]|$)|hooks/(keyword-detector|silent-auto-update|stop-continuation)[.]sh([^A-Za-z0-9_.-]|$)");
+
+      # Remove OMC hooks from every event, then drop groups left without hooks
+      if .hooks then
+        .hooks |= with_entries(
+          .value |= (
+            map(if .hooks then .hooks |= map(select(omc_hook | not)) else . end)
+            | map(select(.hooks == null or (.hooks | length) > 0))
+          )
+        )
+        | .hooks |= with_entries(select(.value | length > 0))
+        | if .hooks == {} then del(.hooks) else . end
       else . end |
 
-      # Remove OMC hooks from Stop
-      if .hooks.Stop then
-        .hooks.Stop |= map(
-          if .hooks then
-            .hooks |= map(select(.command | (contains("keyword-detector.sh") or contains("silent-auto-update.sh") or contains("stop-continuation.sh")) | not))
-          else .
-          end
-        ) | .hooks.Stop |= map(select(.hooks | length > 0))
-      else . end |
-
-      # Clean up empty hooks sections
-      if .hooks.UserPromptSubmit == [] then del(.hooks.UserPromptSubmit) else . end |
-      if .hooks.Stop == [] then del(.hooks.Stop) else . end |
-      if .hooks == {} then del(.hooks) else . end
+      # Remove the statusLine that runs the HUD script this script deletes
+      if (.statusLine | tostring) | contains("omc-hud") then del(.statusLine) else . end
     ' "$SETTINGS_FILE" > "$TEMP_SETTINGS" 2>/dev/null
 
     if [ $? -eq 0 ] && [ -s "$TEMP_SETTINGS" ]; then
@@ -147,10 +148,8 @@ if [ -f "$SETTINGS_FILE" ] && command -v jq &> /dev/null; then
 else
     if [ -f "$SETTINGS_FILE" ]; then
         echo -e "${YELLOW}⚠ jq not installed - cannot auto-remove hooks from settings.json${NC}"
-        echo "  Please manually edit $SETTINGS_FILE and remove the following hooks:"
-        echo "    - keyword-detector.sh"
-        echo "    - silent-auto-update.sh"
-        echo "    - stop-continuation.sh"
+        echo "  Please manually edit $SETTINGS_FILE and remove the hook entries that run"
+        echo "  $CLAUDE_CONFIG_DIR/hooks/<omc-hook>.mjs and the statusLine that runs omc-hud"
     fi
 fi
 
