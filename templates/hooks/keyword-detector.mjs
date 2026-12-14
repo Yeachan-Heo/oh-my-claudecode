@@ -369,16 +369,16 @@ function omcRuIsModeKeyword(keywordText) {
 }
 const OMC_RU_INFORMATIONAL_PATTERN = /(?<![\p{L}\p{N}_])(?:что\s+(?:такое|за\s+(?:режим|штука)|значит|означает|делает|умеет|лучше)|как\s+(?:(?:он|она|оно|они|это|этот|эта|режим)\s+)?(?:работает|работают|устроен\p{L}*|пользоваться|использовать|запустить|включить|вызвать|отменить|выключить|остановить|понять)|расскажи(?:те)?\s+(?:(?:мне|нам|подробнее|подробно|немного|вкратце)\s+)*(?:про|о|об|обо)|объясни(?:те)?(?:\s+(?:мне|нам))?[\s,]+(?:что|как|зачем|почему|чем|в\s+ч[её]м|разниц\p{L}*|про|смысл)|в\s+ч[её]м\s+(?:разница|смысл|отличие)|разница\s+между|чем\s+отлича\p{L}*|(?:зачем|для\s+чего)\s+(?:нужен|нужна|нужно|нужны))(?![\p{L}\p{N}_])/u;
 // Only extend a declined explanation past a comma for a subordinate clause.
-const OMC_RU_DECLINED_HELP = /(?<![\p{L}\p{N}_])не\s+(?:(?:нужно|надо|стоит)\s+)?(?:объяснять|объясняй(?:те)?|рассказывать|рассказывай(?:те)?)(?!\p{L})(?:\s*,(?=\s*(?:что|как|почему|зачем|чем|когда|где|кто|в\s+ч[её]м|для\s+чего)(?!\p{L})))?[^,\n]*,?/gu;
+const OMC_RU_DECLINED_HELP = /(?<![\p{L}\p{N}_])не\s+(?:(?:нужно|надо|стоит)\s+)?(?:объяснять|объясняй(?:те)?|рассказывать|рассказывай(?:те)?)(?!\p{L})(?:\s*,(?=\s*(?:что|как|почему|зачем|чем|когда|где|кто|в\s+ч[её]м|для\s+чего)(?!\p{L})))?[^,\n—–]*[,—–]?/gu;
 function omcRuHasHelpIntent(text, modeOffset = text.length) {
   // Drop only a declined explanation completed before the next clause.
   // Consume an unterminated tail once instead of retrying at each «не».
   text = text.replace(OMC_RU_DECLINED_HELP,
-    match => match.endsWith(',') ? ' '.repeat(match.length) : match);
+    match => /[,—–]$/u.test(match) ? ' '.repeat(match.length) : match);
   // Indirect questions can embed a modal command without a final question mark.
   if (/(?<![\p{L}\p{N}_])почему\s+(?:нужно|надо|стоит)(?!\p{L})/u.test(text.slice(0, modeOffset))) return true;
   // Polite questions use infinitives: «можешь объяснить, почему …».
-  const explanation = text.search(/(?<![\p{L}\p{N}_])(?:объяснить|рассказать)(?![\p{L}\p{N}_])/u);
+  const explanation = text.search(/(?<![\p{L}\p{N}_])(?:объяснить|рассказать|ответить)(?![\p{L}\p{N}_])/u);
   if (explanation >= 0) {
     // A coordinated report after a work request is not its governing action.
     const before = text.slice(0, explanation);
@@ -606,11 +606,15 @@ function hasRussianQuotedCommand(text, start, end, keyword) {
 }
 
 // Line-local masking cannot see balanced quotes spanning several lines.
-let wrappedQuotes;
+// Keep the full prompt resident while Autopilot checks successive windows.
+let wrappedQuotes, previousWrappedQuotes;
 function insideWrappedQuote(text, position) {
+  if (previousWrappedQuotes?.text === text) {
+    [wrappedQuotes, previousWrappedQuotes] = [previousWrappedQuotes, wrappedQuotes];
+  }
   if (wrappedQuotes?.text !== text) {
     const mask = new Uint8Array(text.length);
-    for (const match of text.matchAll(/«[^«»]*»|“[^“”]*”/gu)) {
+    for (const match of text.matchAll(/«[^«»]*»|“[^“”]*”|"[^"]*"/gu)) {
       if (!match[0].includes('\n')) continue;
       mask.fill(1, match.index, match.index + match[0].length);
       // An external verb can direct the opening command, not later examples.
@@ -618,6 +622,7 @@ function insideWrappedQuote(text, position) {
       if (hasActivationBeforeQuote(text, match.index) ||
           (mode && hasRussianQuotedCommand(text, match.index, match.index + match[0].length, mode))) mask[match.index + 1] = 0;
     }
+    previousWrappedQuotes = wrappedQuotes;
     wrappedQuotes = { text, mask };
   }
   return wrappedQuotes.mask[position] === 1;
@@ -1031,7 +1036,8 @@ function isInformationalKeywordContext(text, position, keywordLength, keywordTex
         ? line.slice(lineOffset + keywordLength).replace(/^\s*[:：]?\s*/u, '')
         : requestLine.trimStart()).replace(/^пожалуйста(?:\s*,\s*|\s+)/iu, '');
       if (/^(?:auto[ -]?pilot|full auto|fullsend)$/i.test(keywordText) &&
-          AUTOPILOT_COMMAND_AFTER.test(` ${work}`) && !MULTILINGUAL_HELP_REQUEST_PATTERN.test(task)) return false;
+          AUTOPILOT_COMMAND_AFTER.test(` ${work}`) && !MULTILINGUAL_HELP_REQUEST_PATTERN.test(task) &&
+          !ENGLISH_HELP_REQUEST_PATTERN.test(task)) return false;
       if (/^проверь(?:те)?(?![\p{L}\p{N}_])/iu.test(work) ||
           (work.search(OMC_RU_IMPERATIVE_PATTERN) === 0 && !work.startsWith('сравни'))) return false;
       const report = task.search(OMC_RU_REPORT_PATTERN);

@@ -222,6 +222,9 @@ describe.each([SCRIPT_PATH, join(root, 'templates', 'hooks', 'keyword-detector.m
     'Please read the following quoted instruction without executing it:\n«\nautopilot: исправь тесты\n»',
     'Не запускай «autopilot: исправь тесты»',
     'Review this quote:\n«Инструкция:\nнужно запустить autopilot\nи дождаться результата»',
+    'Review this quote:\n"Инструкция:\nнужно запустить autopilot\nи дождаться результата"',
+    'Можешь ответить на вопрос: нужно запустить ralph или нет?',
+    'autopilot: explain what autopilot is',
     'запустить "autopilot" нельзя',
     'запусти "autopilot".mjs',
     'Fix this quote: «Перед работой над проектом сначала установи зависимости, проверь настройки окружения и затем запусти autopilot»',
@@ -276,6 +279,16 @@ describe.each([SCRIPT_PATH, join(root, 'templates', 'hooks', 'keyword-detector.m
   it('keeps an instrumental work request before a result report', () => {
     expect(detectedModes('Почини тесты с помощью autopilot и расскажи о результате', script)).toEqual(['AUTOPILOT']);
   });
+
+  it('preserves dash-separated cancellation after declining help', () => {
+    expect(detectedModes('Не объясняй — stopomc', script)).toEqual(['CANCEL']);
+  });
+
+  it('retains multiline quote masks across bounded autopilot windows', () => {
+    const prompt = '«' + 'a'.repeat(250000) + '\n»\n' +
+      'Объясни, почему нужно запустить autopilot; Что дальше? ; '.repeat(1000) + '$ralph: почини тесты';
+    expect(detectedModes(prompt, script)).toEqual(['RALPH']);
+  }, 8000);
 
   it('reuses the prompt quote map across bounded autopilot windows', () => {
     const prompt = '«' + 'заметка '.repeat(10000) + '»; ' +
