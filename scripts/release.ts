@@ -223,8 +223,8 @@ async function fetchCompareCommitAuthors(prevTag: string): Promise<string[]> {
 
 type ReleaseCommand = (command: string, options: { cwd: string; stdio: 'inherit' }) => unknown;
 
-export function regeneratePackageLock(runCommand: ReleaseCommand = execSync): void {
-  runCommand('npm install --package-lock-only --ignore-scripts', { cwd: ROOT, stdio: 'inherit' });
+export function regeneratePackageLock(runCommand: ReleaseCommand = execSync, root = ROOT): void {
+  runCommand('npm install --package-lock-only --ignore-scripts', { cwd: root, stdio: 'inherit' });
 }
 
 export function syncMetadata(runCommand: ReleaseCommand = execSync): void {
@@ -234,10 +234,12 @@ export function syncMetadata(runCommand: ReleaseCommand = execSync): void {
 
 // ── Version file bumping ────────────────────────────────────────────────────
 
-function bumpVersionFiles(newVersion: string, dryRun: boolean): string[] {
+export function bumpVersionFiles(
+  newVersion: string, dryRun: boolean, root = ROOT, runCommand: ReleaseCommand = execSync,
+): string[] {
   const changes: string[] = [];
 
-  const pkgPath = join(ROOT, 'package.json');
+  const pkgPath = join(root, 'package.json');
   const pkg = JSON.parse(readFileSync(pkgPath, 'utf-8'));
   if (pkg.version !== newVersion) {
     pkg.version = newVersion;
@@ -245,7 +247,7 @@ function bumpVersionFiles(newVersion: string, dryRun: boolean): string[] {
     changes.push(`package.json: ${pkg.version} → ${newVersion}`);
   }
 
-  const pluginPath = join(ROOT, '.claude-plugin/plugin.json');
+  const pluginPath = join(root, '.claude-plugin/plugin.json');
   if (existsSync(pluginPath)) {
     const content = readFileSync(pluginPath, 'utf-8');
     const updated = content.replace(/"version":\s*"[^"]*"/, `"version": "${newVersion}"`);
@@ -255,7 +257,7 @@ function bumpVersionFiles(newVersion: string, dryRun: boolean): string[] {
     }
   }
 
-  const marketPath = join(ROOT, '.claude-plugin/marketplace.json');
+  const marketPath = join(root, '.claude-plugin/marketplace.json');
   if (existsSync(marketPath)) {
     const content = readFileSync(marketPath, 'utf-8');
     const updated = content.replace(/"version":\s*"[^"]*"/g, `"version": "${newVersion}"`);
@@ -265,7 +267,7 @@ function bumpVersionFiles(newVersion: string, dryRun: boolean): string[] {
     }
   }
 
-  const claudeMdPath = join(ROOT, 'docs/CLAUDE.md');
+  const claudeMdPath = join(root, 'docs/CLAUDE.md');
   if (existsSync(claudeMdPath)) {
     const content = readFileSync(claudeMdPath, 'utf-8');
     const updated = content.replace(/<!-- OMC:VERSION:[^\s]*? -->/, `<!-- OMC:VERSION:${newVersion} -->`);
@@ -275,10 +277,10 @@ function bumpVersionFiles(newVersion: string, dryRun: boolean): string[] {
     }
   }
 
-  const migrationPath = join(ROOT, 'docs/MIGRATION.md');
+  const migrationPath = join(root, 'docs/MIGRATION.md');
   const migration = stampUnreleasedMigrationHeadings(readFileSync(migrationPath, 'utf-8'), newVersion);
   if (migration.anchors.length > 0) {
-    const referencePath = join(ROOT, 'docs/REFERENCE.md');
+    const referencePath = join(root, 'docs/REFERENCE.md');
     let reference = readFileSync(referencePath, 'utf-8');
     for (const { from, to } of migration.anchors) {
       reference = reference.replaceAll(`MIGRATION.md#${from})`, `MIGRATION.md#${to})`);
@@ -290,7 +292,7 @@ function bumpVersionFiles(newVersion: string, dryRun: boolean): string[] {
     changes.push(`docs/MIGRATION.md: ${migration.anchors.length} Unreleased heading(s) → ${newVersion}`);
   }
   if (!dryRun) {
-    regeneratePackageLock();
+    regeneratePackageLock(runCommand, root);
     changes.push('package-lock.json: regenerated');
   } else {
     changes.push('package-lock.json: would regenerate');
@@ -330,7 +332,7 @@ function releaseNextSteps(version: string): string {
   node scripts/generate-inventory-graph.mjs --write
   npm run plugin:shipping:verify
   npm run plugin:shipping:stage
-  git add -- package.json package-lock.json .claude-plugin/plugin.json .claude-plugin/marketplace.json CLAUDE.md docs/CLAUDE.md CHANGELOG.md README.md docs/REFERENCE.md .github/CLAUDE.md docs/ARCHITECTURE.md .github/release-body.md tests/fixtures/prompt-projection/claude-managed-block.golden inventory/inventory-graph.json
+  git add -- package.json package-lock.json .claude-plugin/plugin.json .claude-plugin/marketplace.json CLAUDE.md docs/CLAUDE.md CHANGELOG.md README.md docs/REFERENCE.md docs/MIGRATION.md .github/CLAUDE.md docs/ARCHITECTURE.md .github/release-body.md tests/fixtures/prompt-projection/claude-managed-block.golden inventory/inventory-graph.json
   git commit -S -m "chore(release): bump version to v${version}"
   git push origin HEAD:release/v${version}
   # Open a release PR from release/v${version} to dev. The signed commit is required; do not push or merge a protected branch directly.
