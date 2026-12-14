@@ -24,7 +24,7 @@ echo "  $CLAUDE_CONFIG_DIR"
 echo ""
 echo "Components to be removed:"
 echo "  - Agents identical to bundled definitions (modified and legacy files kept)"
-echo "  - Bundled skills (every skill directory OMC installed)"
+echo "  - Unmodified bundled files in marked skill directories"
 echo "  - Hooks (keyword-detector, session-start, persistent-mode, etc.) and hooks/lib"
 echo "  - HUD statusline (hud/)"
 echo "  - Version and state files"
@@ -75,15 +75,31 @@ rm -f "$CLAUDE_CONFIG_DIR/commands/deepsearch.md"
 rm -f "$CLAUDE_CONFIG_DIR/commands/planner.md"
 rm -f "$CLAUDE_CONFIG_DIR/commands/orchestrator.md"
 
-# Remove skills: the installer marks each skill directory it writes with .omc-managed
+# Installation merges into existing directories. Walk only bundled entries, never user links.
+remove_skill_copies() {
+  local installed="$1" bundled="$2" entry target
+  [[ -d "$installed" && ! -L "$installed" ]] || return 0
+  for entry in "$bundled"/* "$bundled"/.[!.]* "$bundled"/..?*; do
+    [[ -e "$entry" && ! -L "$entry" ]] || continue
+    target="$installed/${entry##*/}"
+    if [[ -d "$entry" ]]; then
+      remove_skill_copies "$target" "$entry"
+    else
+      remove_if_bundled "$target" "$entry"
+    fi
+  done
+  rmdir "$installed" 2>/dev/null || true
+}
+
 echo -e "${BLUE}Removing skills...${NC}"
-for marker in "$CLAUDE_CONFIG_DIR"/skills/*/.omc-managed; do
-  if [ -f "$marker" ]; then
-    rm -rf "$(dirname "$marker")"
-  fi
+for bundled in "$SCRIPT_DIR"/../skills/*; do
+  skill="$CLAUDE_CONFIG_DIR/skills/${bundled##*/}"
+  marker="$skill/.omc-managed"
+  [[ -f "$bundled/SKILL.md" && -f "$marker" && ! -L "$marker" ]] || continue
+  [[ ! -L "$CLAUDE_CONFIG_DIR/skills" && ! -L "$skill" ]] || continue
+  rm -f "$marker"
+  remove_skill_copies "$skill" "$bundled"
 done
-rm -rf "$CLAUDE_CONFIG_DIR/skills/ultrawork"
-rm -rf "$CLAUDE_CONFIG_DIR/skills/frontend-ui-ux"
 
 # Remove hooks: entry points and helpers are removed only when identical to the copies bundled with this package
 # (the installer copies them byte for byte). state-lock.mjs and legacy files with OMC-specific names are removed by name.
@@ -137,7 +153,9 @@ if [ -f "$SETTINGS_FILE" ] && command -v jq &> /dev/null; then
     # Use jq to filter out OMC hooks
     jq --arg roots "$config_roots_re" '
       # A hook command belongs to OMC when it runs a script from <config dir>/hooks/ under its installed name
-      def omc_hook: (.command // "") | test("(" + $roots + ")/hooks/(keyword-detector|session-start|session-end|pre-tool-use|post-tool-use|post-tool-use-failure|persistent-mode|code-simplifier|stop-continuation|workflow-drift-guard)[.]mjs([^A-Za-z0-9_.-]|$)|(" + $roots + ")/hooks/(keyword-detector|silent-auto-update|stop-continuation)[.]sh([^A-Za-z0-9_.-]|$)");
+      def installed_script(path_re):
+        test("(^|[\\s\"\\x27])(" + $roots + ")/" + path_re + "($|[\\s\"\\x27])");
+      def omc_hook: (.command // "") | installed_script("hooks/((keyword-detector|session-start|session-end|pre-tool-use|post-tool-use|post-tool-use-failure|persistent-mode|code-simplifier|stop-continuation|workflow-drift-guard)[.]mjs|(keyword-detector|silent-auto-update|stop-continuation)[.]sh)");
 
       # Remove OMC hooks from every event, then drop groups left without hooks
       if .hooks then
@@ -153,7 +171,7 @@ if [ -f "$SETTINGS_FILE" ] && command -v jq &> /dev/null; then
 
       # Remove the statusLine that runs the HUD script this script deletes
       (.statusLine | if type == "string" then . elif type == "object" then (.command // "") else "" end) as $statusCommand
-      | if ($statusCommand | test("(" + $roots + ")/hud/omc-hud")) then del(.statusLine) else . end
+      | if ($statusCommand | installed_script("hud/omc-hud([.]mjs|-cache[.]sh)")) then del(.statusLine) else . end
     ' "$SETTINGS_FILE" > "$TEMP_SETTINGS" 2>/dev/null
 
     if [ $? -eq 0 ] && [ -s "$TEMP_SETTINGS" ]; then

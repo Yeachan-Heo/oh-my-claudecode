@@ -32,6 +32,25 @@ describe.skipIf(process.platform !== 'linux')('scripts/uninstall.sh', () => {
     expect(readFileSync(custom, 'utf8')).toBe('my reviewer');
   });
 
+  it('removes only bundled copies in marked skills and preserves unmarked skills', () => {
+    const skills = join(config, 'skills');
+    for (const name of ['verify', 'trace', 'tdd', 'ultrawork']) {
+      const dir = join(skills, name);
+      mkdirSync(dir, { recursive: true });
+      copyFileSync(`skills/${name === 'ultrawork' ? 'verify' : name}/SKILL.md`, join(dir, 'SKILL.md'));
+      if (name === 'verify' || name === 'trace') writeFileSync(join(dir, '.omc-managed'), 'omc-managed\n');
+    }
+    const notes = join(skills, 'trace', 'notes.txt');
+    writeFileSync(notes, 'mine');
+    uninstall();
+    expect(existsSync(join(skills, 'verify'))).toBe(false);
+    expect(existsSync(join(skills, 'trace', 'SKILL.md'))).toBe(false);
+    expect(existsSync(join(skills, 'trace', '.omc-managed'))).toBe(false);
+    expect(readFileSync(notes, 'utf8')).toBe('mine');
+    expect(existsSync(join(skills, 'tdd', 'SKILL.md'))).toBe(true);
+    expect(existsSync(join(skills, 'ultrawork', 'SKILL.md'))).toBe(true);
+  });
+
   it('removes bundled hook, helper and HUD copies but preserves user files with the same names', () => {
     const hooks = join(config, 'hooks');
     mkdirSync(join(hooks, 'lib'), { recursive: true });
@@ -96,6 +115,17 @@ describe.skipIf(process.platform !== 'linux')('scripts/uninstall.sh', () => {
       }));
       uninstall();
       expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual({});
+    });
+
+    it('keeps a custom HUD prefix and hooks under a different root with the same suffix', () => {
+      const file = join(config, 'settings.json');
+      const settings = {
+        statusLine: `node "${config}/hud/omc-hud-local.mjs"`,
+        hooks: { SessionStart: [{ hooks: [{ type: 'command', command: `node "/other${config}/hooks/session-start.mjs"` }] }] },
+      };
+      writeFileSync(file, JSON.stringify(settings));
+      uninstall();
+      expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual(settings);
     });
 
     it('keeps hooks and status lines that run another installation or another tool', () => {
