@@ -1218,6 +1218,8 @@ function hasExplicitAutopilotInvocationContext(text, position, keywordLength, ke
       || hasConversationalInvocationNearKeyword(text, position, keywordLength, keywordText);
   }
   if (AUTOPILOT_NOUN_USE_BEFORE.test(tail) || AUTOPILOT_COMMIT_LINE_BEFORE.test(tail) || AUTOPILOT_LEADING_STATUS.test(afterKeyword)) return false;
+  // A creation phrase is a command mid-sentence too ("Thanks. Now build me an app"); only a question or a quoted example is not.
+  if (isAutopilotCreationAlias(keywordText)) return !isWithinQuotedSpan(text, position);
   if (AUTOPILOT_COMMAND_AFTER.test(afterKeyword)) return true;
   if (hasConversationalInvocationNearKeyword(text, position, keywordLength, keywordText)) return true;
   return hasActivationIntentNearKeyword(text.slice(Math.max(lineStart, position - INFORMATIONAL_CONTEXT_WINDOW), Math.min(lineEnd, position + keywordLength + INFORMATIONAL_CONTEXT_WINDOW)), keywordText);

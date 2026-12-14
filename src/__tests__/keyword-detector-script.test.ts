@@ -1070,6 +1070,8 @@ diff --git a/a b/b
     ['what if I want an api for invoices?', false],
     ['the docs say "I want an api for invoices" is an example', false],
     ['I want an api for invoices', true],
+    ['Thanks. Now build me an app for invoices.', true],
+    ['Thanks. Now I want a dashboard for invoices', true],
   ])('starts autopilot for "%s" only when the phrase is the command (expected %s)', (prompt, expected) => {
     for (const detectorPath of [SCRIPT_PATH, TEMPLATE_PATH]) {
       const output = runKeywordDetector(prompt, process.cwd(), 'session-build-me-gate', {}, detectorPath);
