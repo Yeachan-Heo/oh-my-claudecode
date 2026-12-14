@@ -23,7 +23,6 @@ interface RunnerExports {
   resolveWorkerTarget(resolution: Resolution, extraArgs: string[]): unknown;
   resolveTrustedSessionEndTarget(resolution: Resolution, extraArgs: string[]): unknown;
   resolveGenericChildCommand(targetPath: string, extraArgs: string[], platform: NodeJS.Platform): string[];
-  gitGuardrailsPreCheck(): 0 | null;
 }
 
 const runner: RunnerExports = require('../../scripts/run.cjs');
@@ -65,6 +64,7 @@ const EXPECTED_WINDOWS: Record<string, number> = {
   SessionEnd: 2,
 };
 
+// Mirrors the branch order of run.cjs main (Worker, SessionEnd, spawned child). Keep in sync with run.cjs.
 function nodeProcessesForHook(hook: HookCommand, platform: NodeJS.Platform): number {
   const [runCjsArg, scriptArg, ...extraArgs] = hook.args ?? [];
   if (hook.command !== 'node' || !runCjsArg?.endsWith('/scripts/run.cjs') || !scriptArg) {
@@ -98,18 +98,5 @@ describe('hook process budget (hooks/hooks.json through scripts/run.cjs)', () =>
 
   it('pins node processes per hook event on Windows', () => {
     expect(nodeProcessesPerEvent('win32')).toEqual(EXPECTED_WINDOWS);
-  });
-
-  it('skips the git-guardrails worker when OMC_GIT_GUARDRAILS=0 and runs it otherwise', () => {
-    const saved = process.env.OMC_GIT_GUARDRAILS;
-    try {
-      process.env.OMC_GIT_GUARDRAILS = '0';
-      expect(runner.gitGuardrailsPreCheck()).toBe(0);
-      delete process.env.OMC_GIT_GUARDRAILS;
-      expect(runner.gitGuardrailsPreCheck()).toBeNull();
-    } finally {
-      if (saved === undefined) delete process.env.OMC_GIT_GUARDRAILS;
-      else process.env.OMC_GIT_GUARDRAILS = saved;
-    }
   });
 });

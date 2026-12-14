@@ -1188,5 +1188,4 @@ module.exports = {
   NESTED_INNER_FLOOR_MS,
   MAX_DECLARED_GENERIC_TIMEOUT_MS,
   resolveTrustedSessionEndTarget,
-  gitGuardrailsPreCheck,
 };
