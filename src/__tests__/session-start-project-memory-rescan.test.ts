@@ -34,7 +34,7 @@ async function withProject(run: (projectDir: string, runHook: () => string) => P
 }
 
 describe("session-start with stale project memory", () => {
-  it("shows stale memory without rewriting it, so hot paths and extra keys survive", () =>
+  it("rescans stale memory and keeps its hot paths and extra keys", () =>
     withProject(async (projectDir, runHook) => {
       const memoryPath = join(projectDir, ".omc", "project-memory.json");
       mkdirSync(join(projectDir, ".omc"), { recursive: true });
@@ -47,12 +47,14 @@ describe("session-start with stale project memory", () => {
       writeFileSync(memoryPath, seeded);
 
       expect(runHook()).toContain("<project-memory-context>");
-      expect(readFileSync(memoryPath, "utf-8")).toBe(seeded);
+      const rescanned = JSON.parse(readFileSync(memoryPath, "utf-8"));
+      expect(rescanned.hotPaths).toEqual(expect.arrayContaining([expect.objectContaining({ path: "src/keep.ts" })]));
+      expect(rescanned.probeExtraKey).toBe("written by project_memory_write");
     }));
 
-  it("shows detected context on a first run without writing project memory itself", () =>
+  it("shows detected context on a first run and saves the rescan to project memory", () =>
     withProject((projectDir, runHook) => {
       expect(runHook()).toContain("<project-memory-context>");
-      expect(existsSync(join(projectDir, ".omc", "project-memory.json"))).toBe(false);
+      expect(existsSync(join(projectDir, ".omc", "project-memory.json"))).toBe(true);
     }));
 });

@@ -18,6 +18,8 @@ import { loadContextText } from './lib/context-text-loader.mjs';
 import { isTruthyProviderFlag } from './lib/provider-env-helpers.mjs';
 import { staleRunContext } from './stale-run-reporter.mjs';
 import { runsReconciliationContext } from './runs-reconciler.mjs';
+import { rescanProjectMemory } from './project-memory-session.mjs';
+import { wikiIndexContext } from './wiki-session-start.mjs';
 
 // Detached update-cache refresh: argv flag and the child's overall deadline.
 const REFRESH_UPDATE_CACHE_FLAG = '--refresh-update-cache';
@@ -708,19 +710,16 @@ async function loadProjectMemoryModules() {
     const runtimeBase = getRuntimeBaseDir();
     const [
       projectMemoryStorage,
-      projectMemoryDetector,
       projectMemoryFormatter,
       rulesFinder,
     ] = await Promise.all([
       import(pathToFileURL(join(runtimeBase, 'dist', 'hooks', 'project-memory', 'storage.js')).href),
-      import(pathToFileURL(join(runtimeBase, 'dist', 'hooks', 'project-memory', 'detector.js')).href),
       import(pathToFileURL(join(runtimeBase, 'dist', 'hooks', 'project-memory', 'formatter.js')).href),
       import(pathToFileURL(join(runtimeBase, 'dist', 'hooks', 'rules-injector', 'finder.js')).href),
     ]);
 
     return {
       loadProjectMemory: projectMemoryStorage.loadProjectMemory,
-      detectProjectEnvironment: projectMemoryDetector.detectProjectEnvironment,
       // Opt-in (OMC_PROJECT_MEMORY_FRAME=1 or true): framed summary. Falls back to the bare summary when the
       // built formatter does not export the framed variant (dist is rebuilt by release, not by feature commits).
       formatContextSummary: (projectMemoryFrameEnabled()
@@ -801,7 +800,6 @@ function hasProjectMemoryContent(memory) {
 
 async function resolveProjectMemorySummary(directory, projectMemoryModules) {
   const {
-    detectProjectEnvironment,
     findProjectRoot,
     formatContextSummary,
     loadProjectMemory,
@@ -812,11 +810,8 @@ async function resolveProjectMemorySummary(directory, projectMemoryModules) {
     return '';
   }
 
-  // project-memory-session.mjs owns rescans and saves; a second writer here raced it and dropped hotPaths.
-  let memory = await loadProjectMemory?.(projectRoot);
-  if (!memory && detectProjectEnvironment) {
-    memory = await detectProjectEnvironment(projectRoot);
-  }
+  // The rescan before this step saves the memory; this only reads it.
+  const memory = await loadProjectMemory?.(projectRoot);
 
   if (!hasProjectMemoryContent(memory)) {
     return '';
@@ -1826,26 +1821,6 @@ Treat this as prior-session context only. Prioritize the user's newest request, 
 `);
     }
 
-    if (projectMemoryModules) {
-      try {
-        const summary = await resolveProjectMemorySummary(directory, projectMemoryModules);
-        if (summary) {
-          messages.push(`<project-memory-context>
-
-[PROJECT MEMORY]
-
-${cleanBlock(summary)}
-
-</project-memory-context>
-
----
-`);
-        }
-      } catch {
-        // Project memory is additive only; never break session start.
-      }
-    }
-
     // Check for notepad Priority Context
     const notepadPath = join(omcRoot, 'notepad.md');
     if (existsSync(notepadPath)) {
@@ -2028,18 +2003,39 @@ ${contextText ? cleanBlock(cleanContent.replace(/\r\n/g, '\n')) : cleanContent}
       // Notification module not available, skip silently
     }
 
-    // Stale-run and run-reconciliation advisories, absorbed from the standalone SessionStart hooks. They run after the main
-    // messages are built, so a slow step drops only its own text and never <session-restore>.
+    // Advisories absorbed from the standalone SessionStart hooks. They run after the main messages are built, so a slow or
+    // failing step drops only its own text and never <session-restore>. The project memory rescan saves what the wiki index
+    // and the memory summary read, so it runs first.
+    const rescan = await runAbsorbedStep(sessionStartDeadline, () => rescanProjectMemory(sessionId, directory));
+    let absorbedStepTimedOut = rescan.timedOut;
     const absorbed = await Promise.allSettled([
+      runAbsorbedStep(sessionStartDeadline, () => wikiIndexContext(data)),
+      runAbsorbedStep(sessionStartDeadline, () => (projectMemoryModules
+        ? resolveProjectMemorySummary(directory, projectMemoryModules)
+        : null)),
       runAbsorbedStep(sessionStartDeadline, () => staleRunContext({ stateRoot: omcRoot, sessionId })),
       runAbsorbedStep(sessionStartDeadline, () => runsReconciliationContext({ stateRoot: omcRoot })),
     ]);
-    let absorbedStepTimedOut = false;
-    for (const result of absorbed) {
-      if (result.status !== 'fulfilled') continue;
+    const [wikiText, memorySummary, staleRuns, reconciliation] = absorbed.map((result) => {
+      if (result.status !== 'fulfilled') return null;
       absorbedStepTimedOut ||= result.value.timedOut;
-      if (result.value.value) messages.push(result.value.value);
+      return result.value.value;
+    });
+    if (wikiText) messages.push(wikiText);
+    if (memorySummary?.trim()) {
+      messages.push(`<project-memory-context>
+
+[PROJECT MEMORY]
+
+${cleanBlock(memorySummary)}
+
+</project-memory-context>
+
+---
+`);
     }
+    if (staleRuns) messages.push(staleRuns);
+    if (reconciliation) messages.push(reconciliation);
 
     let additionalContext = '';
     if (pendingRestore && pendingRestoreMessage) {

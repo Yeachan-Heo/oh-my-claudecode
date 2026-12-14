@@ -127,7 +127,6 @@ Fires when a new session begins.
 | Script | Matcher | Role | Timeout |
 |--------|---------|------|---------|
 | `session-start.mjs` | `*` | Session initialization, state restoration | 5s |
-| `project-memory-session.mjs` | `*` | Loads project memory | 5s |
 | `setup-init.mjs` | `init` | Initial setup wizard | 30s |
 | `setup-maintenance.mjs` | `maintenance` | Maintenance tasks | 60s |
 
@@ -609,7 +608,7 @@ Manages permanent project-level memory.
 - **Storage path**: `.omc/project-memory.json`
 - **MCP tools**: `project_memory_read`, `project_memory_write`, `project_memory_add_note`, `project_memory_add_directive`
 - **Related hooks**:
-  - `project-memory-session.mjs` (SessionStart): Loads project memory when session starts
+  - `project-memory-session.mjs` (run by `session-start.mjs`): Rescans and saves project memory when session starts
   - `project-memory-posttool.mjs` (PostToolUse): Updates memory after tool use
   - `project-memory-precompact.mjs` (PreCompact): Preserves memory before compaction
 - **Reference frame (opt-in)**: With `OMC_PROJECT_MEMORY_FRAME=1` or `true`, the memory summary injected at SessionStart and PreCompact starts with a `[REFERENCE ONLY]` paragraph: the summary is heuristic and not current truth, and the current task and the user's latest instruction take precedence. The summary is built with its identifiers (hot paths, build commands) written exactly and its prose cleaned, as described under the opt-in text cleaning below, and the frame is added after that. The PreCompact message then says the recorded directives are reference material instead of "must be followed". This weakens the duty to keep user directives after compaction, which is why it is a separate switch and off by default. Without the variable both messages are unchanged. SessionStart and PreCompact run the built `dist` files. With a build that predates this change, both keep the bare summary and the old PreCompact wording even with the variable on. A release build contains both paths.
