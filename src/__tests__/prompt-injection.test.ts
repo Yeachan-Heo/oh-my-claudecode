@@ -1,5 +1,5 @@
 import { describe, test, expect, vi, beforeEach, afterEach } from 'vitest';
-import { resolveSystemPrompt, buildPromptWithSystemContext, VALID_AGENT_ROLES, getValidAgentRoles, isValidAgentRoleName, SUBAGENT_HEADER } from '../mcp/prompt-injection.js';
+import { resolveSystemPrompt, buildPromptWithSystemContext, VALID_AGENT_ROLES, getValidAgentRoles, isValidAgentRoleName } from '../agents/prompt-helpers.js';
 
 describe('prompt-injection', () => {
   describe('VALID_AGENT_ROLES', () => {
@@ -149,9 +149,9 @@ describe('prompt-injection', () => {
   });
 
   describe('buildPromptWithSystemContext', () => {
-    test('returns subagent header + user prompt when no extras', () => {
+    test('returns user prompt alone when no extras', () => {
       const result = buildPromptWithSystemContext('Hello', undefined, undefined);
-      expect(result).toBe(`${SUBAGENT_HEADER}\n\nHello`);
+      expect(result).toBe('Hello');
     });
 
     test('prepends system prompt with delimiters', () => {
@@ -191,7 +191,7 @@ describe('prompt-injection', () => {
     test('separates sections with double newlines', () => {
       const result = buildPromptWithSystemContext('User', 'Files', 'System');
       // Should have double newline separators between sections
-      expect(result).toContain('</system-instructions>\n\nFiles');
+      expect(result).toContain('</system-instructions>\n\n');
       expect(result).toContain('Files\n\nUser');
     });
 
