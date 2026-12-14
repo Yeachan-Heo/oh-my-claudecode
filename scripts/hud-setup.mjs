@@ -4,7 +4,8 @@
  *
  * Installs the same files and the same statusLine command as the installer
  * (src/installer/index.ts). The wrapper text is copied from
- * scripts/lib/hud-wrapper-template.txt, the single source of truth.
+ * scripts/lib/hud-wrapper-template.txt, the single source of truth; the statusLine
+ * command comes from scripts/lib/hud-statusline.mjs, which the installer also uses.
  */
 
 import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -12,6 +13,7 @@ import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { getClaudeConfigDir } from './lib/config-dir.mjs';
+import { buildStatusLineCommand, isOmcStatusLine } from './lib/hud-statusline.mjs';
 
 const scriptsDir = dirname(fileURLToPath(import.meta.url));
 const isWindows = process.platform === 'win32';
@@ -24,33 +26,6 @@ const settingsPath = join(claudeDir, 'settings.json');
 
 function normalizePath(value) {
   return value.replace(/\\/g, '/').replace(/\/+$/, '');
-}
-
-function quoteShellArg(value) {
-  const special = isWindows ? /"/g : /["\\$`]/g;
-  return `"${value.replace(special, '\\$&')}"`;
-}
-
-// Mirrors buildStatusLineCommand() in src/installer/index.ts. Keep both in sync:
-// src/__tests__/hud-setup-script.test.ts compares them.
-function buildStatusLineCommand() {
-  if (isWindows) {
-    return `${quoteShellArg(process.execPath)} ${quoteShellArg(normalizePath(hudScriptPath))}`;
-  }
-  if (normalizePath(claudeDir) === normalizePath(join(homedir(), '.claude'))) {
-    return 'sh ${CLAUDE_CONFIG_DIR:-$HOME/.claude}/hud/omc-hud-cache.sh ${CLAUDE_CONFIG_DIR:-$HOME/.claude}/hud/omc-hud.mjs';
-  }
-  return `sh ${quoteShellArg(cacheWrapperPath)} ${quoteShellArg(hudScriptPath)}`;
-}
-
-// Same rule as isOmcStatusLine() in src/installer/index.ts.
-function isOmcStatusLine(statusLine) {
-  if (!statusLine) return false;
-  if (typeof statusLine === 'string') return statusLine.includes('omc-hud');
-  if (typeof statusLine === 'object' && typeof statusLine.command === 'string') {
-    return statusLine.command.includes('omc-hud');
-  }
-  return false;
 }
 
 mkdirSync(hudLibDir, { recursive: true });
@@ -79,7 +54,16 @@ if (existsSync(settingsPath)) {
 
 if (!settings.statusLine || isOmcStatusLine(settings.statusLine)) {
   const replacing = Boolean(settings.statusLine);
-  settings.statusLine = { type: 'command', command: buildStatusLineCommand() };
+  settings.statusLine = {
+    type: 'command',
+    command: buildStatusLineCommand({
+      windows: isWindows,
+      defaultConfigDir: normalizePath(claudeDir) === normalizePath(join(homedir(), '.claude')),
+      nodeBin: process.execPath,
+      hudScriptPath: normalizePath(hudScriptPath),
+      cacheWrapperPath,
+    }),
+  };
   writeFileSync(settingsPath, JSON.stringify(settings, null, 2) + '\n');
   console.log(replacing
     ? '[OMC] Updated HUD statusLine in settings.json'

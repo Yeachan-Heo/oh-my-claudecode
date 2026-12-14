@@ -37,6 +37,7 @@ import { executeClaudeMdTransaction, isClaudeMdEnabledInConfig } from './claude-
 import { HISTORICAL_AGENT_OWNERSHIP, type HistoricalAgentOwnership } from './historical-agent-ownership.js';
 import entitlementManifest from '../config/builtin-skill-entitlements.json' with { type: 'json' };
 import { parseHookInvocation } from '../../scripts/lib/hook-command-normalizer.mjs';
+import { buildStatusLineCommand as buildSharedStatusLineCommand, isOmcStatusLine } from '../../scripts/lib/hud-statusline.mjs';
 
 /** Claude Code configuration directory */
 export const CLAUDE_CONFIG_DIR = getClaudeConfigDir();
@@ -213,42 +214,20 @@ function isDefaultClaudeConfigDirPath(configDir: string): boolean {
   return normalizePath(configDir) === normalizePath(join(homedir(), '.claude'));
 }
 
-function quoteShellArg(value: string): string {
-  const special = isWindows() ? /"/g : /["\\$`]/g;
-  return `"${value.replace(special, '\\$&')}"`;
-}
-
 export function buildStatusLineCommand(
   nodeBin: string,
   hudScriptPath: string,
   findNodePath?: string,
   cacheWrapperPath?: string,
 ): string {
-  if (isWindows()) {
-    return `${quoteShellArg(nodeBin)} ${quoteShellArg(hudScriptPath)}`;
-  }
-
-  if (cacheWrapperPath) {
-    if (isDefaultClaudeConfigDirPath(CLAUDE_CONFIG_DIR)) {
-      return 'sh ${CLAUDE_CONFIG_DIR:-$HOME/.claude}/hud/omc-hud-cache.sh ${CLAUDE_CONFIG_DIR:-$HOME/.claude}/hud/omc-hud.mjs';
-    }
-
-    return `sh ${quoteShellArg(cacheWrapperPath)} ${quoteShellArg(hudScriptPath)}`;
-  }
-
-  if (isDefaultClaudeConfigDirPath(CLAUDE_CONFIG_DIR)) {
-    if (findNodePath) {
-      return 'sh ${CLAUDE_CONFIG_DIR:-$HOME/.claude}/hud/find-node.sh ${CLAUDE_CONFIG_DIR:-$HOME/.claude}/hud/omc-hud.mjs';
-    }
-
-    return 'node ${CLAUDE_CONFIG_DIR:-$HOME/.claude}/hud/omc-hud.mjs';
-  }
-
-  if (findNodePath) {
-    return `sh ${quoteShellArg(findNodePath)} ${quoteShellArg(hudScriptPath)}`;
-  }
-
-  return `node ${quoteShellArg(hudScriptPath)}`;
+  return buildSharedStatusLineCommand({
+    windows: isWindows(),
+    defaultConfigDir: isDefaultClaudeConfigDirPath(CLAUDE_CONFIG_DIR),
+    nodeBin,
+    hudScriptPath,
+    findNodePath,
+    cacheWrapperPath,
+  });
 }
 
 
@@ -322,31 +301,9 @@ export function isHudEnabledInConfig(): boolean {
   }
 }
 
-/**
- * Detect whether a statusLine config belongs to oh-my-claudecode.
- *
- * Checks the command string for known OMC HUD paths so that custom
- * (non-OMC) statusLine configurations are preserved during forced
- * updates/reconciliation.
- *
- * @param statusLine - The statusLine setting object from settings.json
- * @returns true if the statusLine was set by OMC
- */
-export function isOmcStatusLine(statusLine: unknown): boolean {
-  if (!statusLine) return false;
-  // Legacy string format (pre-v4.5): "~/.claude/hud/omc-hud.mjs"
-  if (typeof statusLine === 'string') {
-    return statusLine.includes('omc-hud');
-  }
-  // Current object format: { type: "command", command: "node ...omc-hud.mjs" }
-  if (typeof statusLine === 'object') {
-    const sl = statusLine as Record<string, unknown>;
-    if (typeof sl.command === 'string') {
-      return sl.command.includes('omc-hud');
-    }
-  }
-  return false;
-}
+// Shared with scripts/hud-setup.mjs. Custom (non-OMC) statusLine configurations
+// stay unchanged during forced updates because isOmcStatusLine() is false for them.
+export { isOmcStatusLine };
 
 /**
  * Known OMC hook script filenames installed into .claude/hooks/.

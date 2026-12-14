@@ -233,7 +233,7 @@ describe('HUD Windows Compatibility', () => {
       const content = readFileSync(join(packageRoot, 'scripts', 'hud-setup.mjs'), 'utf-8');
 
       expect(content).toContain(".replace(/\\\\/g, '/')");
-      expect(content).toContain('quoteShellArg(process.execPath)');
+      expect(content).toContain('nodeBin: process.execPath');
     });
 
     it('usage-api should use path.join with separate segments', () => {
