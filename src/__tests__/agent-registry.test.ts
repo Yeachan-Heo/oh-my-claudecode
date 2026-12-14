@@ -102,7 +102,7 @@ describe('Agent Registry Validation', () => {
 
       expect(modelFamily(String(metadata.model)), `${name} md model family`).toBeDefined();
       expect(modelFamily(agents[name]?.model), `${name} registry model family`).toBe(modelFamily(String(metadata.model)));
-      expect(String(metadata.description).trim(), `${name} md description`).not.toBe('');
+      expect(metadata.description?.trim(), `${name} md description`).toBeTruthy();
       expect(agents[name]?.description?.trim(), `${name} registry description`).toBeTruthy();
     }
   });
