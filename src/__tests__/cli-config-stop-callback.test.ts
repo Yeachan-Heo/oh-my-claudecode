@@ -73,6 +73,14 @@ describe('omc config-stop-callback tag options', () => {
     expect(result.stderr).toContain('Deprecated: omc config-stop-callback');
   });
 
+  it('does not print the deprecation note for named profiles', () => {
+    const homeDir = mkdtempSync(join(tmpdir(), 'omc-cli-stop-callback-home-'));
+    mkdirSync(join(homeDir, '.claude'), { recursive: true });
+
+    const result = runCli(['config-stop-callback', 'file', '--profile', 'work', '--show'], homeDir);
+    expect(result.stderr).not.toContain('Deprecated: omc config-stop-callback');
+  });
+
   it('updates telegram tagList options and preserves existing config fields', () => {
     const homeDir = mkdtempSync(join(tmpdir(), 'omc-cli-stop-callback-home-'));
     const configPath = join(homeDir, '.claude', '.omc-config.json');
