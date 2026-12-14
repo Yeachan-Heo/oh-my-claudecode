@@ -117,7 +117,7 @@ async function readTask(root: string, taskId: string): Promise<TeamTaskRecord | 
 
 /**
  * Reject unsupported legacy startup before any effects.
- * @deprecated use startTeamV2 from runtime-v2; removal in the next major
+ * @deprecated Use `omc team --task "task description"` to start a team. Removal in the next major.
  */
 export async function startTeam(_config: TeamConfig): Promise<TeamRuntime> {
   // The legacy runtime cannot publish the immutable instance/launch receipts
@@ -131,7 +131,7 @@ export async function startTeam(_config: TeamConfig): Promise<TeamRuntime> {
 
 /**
  * Monitor team: poll worker health, detect stalls, return snapshot.
- * @deprecated use monitorTeamV2 from runtime-v2; removal in the next major
+ * @deprecated Use `omc team status <team-name>` to monitor a team. Removal in the next major.
  */
 export async function monitorTeam(teamName: string, cwd: string, workerPaneIds: string[]): Promise<TeamSnapshot> {
   validateTeamName(teamName);
@@ -221,7 +221,7 @@ export async function monitorTeam(teamName: string, cwd: string, workerPaneIds: 
  * supplies an instance identity backed by the durable reservation protocol.
  * Omitting the identity preserves state rather than falling back to names or
  * pane IDs.
- * @deprecated use shutdownTeamV2 from runtime-v2; removal in the next major
+ * @deprecated Use `omc team shutdown <team-name>` to stop a team. Removal in the next major.
  */
 export async function shutdownTeam(
   teamName: string,
@@ -255,7 +255,7 @@ export async function shutdownTeam(
  * Resume an existing team from persisted state.
  * Reconstructs activeWorkers by scanning task files for in_progress tasks
  * for read-only status consumers. No legacy mutation loop is resumed.
- * @deprecated use resumeTeamV2 from runtime-v2; removal in the next major
+ * @deprecated For read-only status, use `omc team status <team-name>`. Removal in the next major.
  */
 export async function resumeTeam(teamName: string, cwd: string): Promise<TeamRuntime | null> {
   const root = stateRoot(cwd, teamName);
