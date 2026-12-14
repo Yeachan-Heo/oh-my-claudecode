@@ -190,7 +190,6 @@ describe('run.cjs Windows/protocol stdio contract (#3920)', () => {
       'project-memory-posttool.mjs',
       'subagent-tracker.mjs',
       'wiki-pre-compact.mjs',
-      'workflow-drift-guard.mjs',
     ]);
   });
   it('fail-opens inside a 1s declared budget without requiring cold-start completion', () => {
