@@ -152,6 +152,10 @@ When agents are running, the HUD shows detailed information on separate lines:
 | `todos:2/5` | Todo completion |
 | `jev:1 active 0 shadow` | Jev judgment points that run, and an open breaker; nothing while Jev is off |
 
+## Usage Limits
+
+The five-hour and weekly limit values come from the `rate_limits` field that Claude Code sends on stdin. When stdin has none, the HUD reads them from the usage API with the OAuth token. A token without the `user:profile` scope (for example a `claude setup-token` token in headless setups, `CLAUDE_CODE_OAUTH_TOKEN`) gets no data from that API, so those values stay blank unless stdin carries `rate_limits`.
+
 ## Color Coding
 
 - **Green**: Normal/healthy
