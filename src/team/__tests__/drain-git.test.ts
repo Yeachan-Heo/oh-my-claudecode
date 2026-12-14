@@ -160,6 +160,9 @@ describe('Team drain Git operations', () => {
       after() {
         if (!existsSync(hook + '.ready')) return;
         handoff.disable();
+        // The marker only synchronizes reset. Don't spawn Git Bash for every
+        // subsequent ref transaction inside the Windows drain budget.
+        rmSync(hook);
         stopping = drain(handle);
       },
     });
