@@ -691,13 +691,19 @@ def session_dependent(piece, runs, program, directories, named, moved, shell_kno
         part = os.sep + suffix + os.sep
         if not tail or '..' in tail or re.search(r'[*?\[$]', suffix) or any(part in name_key(path_key(out)) + os.sep for _label, out in written_files()):
             raise ScanIncomplete('command uses a Git Bash /tmp path whose Windows directory only the hook session knows')
-    if not path or len(path) > MAX_PATH_CHARS or '\0' in path or any(c.isspace() for c in path) or path[0] == '-' or re.match(r'[^/\\$]*=', path):
+    if not path or len(path) > MAX_PATH_CHARS or '\0' in path or path[0] == '-' or re.match(r'[^/\\$]*=', path):
         return False   # (an option, or a NAME=value word: the value after the `=` is a piece of its own; `${NAME=word}` and `${NAME:=word}` are no such word)
+    spaced = any(c.isspace() for c in path)
+    check_stream = os.name == 'nt' and not path_word and ':' in piece
+    if spaced and not check_stream:
+        return False
     key = name_key
     written = [key(path_key(out)) for _label, out in written_files()]
     scan = re.sub(r'^~[^/\\]*', '${HOME}', piece)   # (a leading ~ is the HOME of the session)
-    if os.name == 'nt' and not path_word and stream_colon(scan, written):
+    if check_stream and stream_colon(scan, written):
         return True   # a colon after a part that may be a file of the guard is the start of an NTFS stream of it, not a separator (`C:/dir/audit.py:$STREAM`, `audit.py:stream`, `dir/audit.py::$DATA`)
+    if spaced:
+        return False   # Only split a quoted command after checking the complete stream base.
     unknown = lambda m: (m.group(1) or m.group(2) or m.group(5)) not in settled and not ((m.group(1) or m.group(2) or m.group(5)) == 'PATH' and path_values)   # a parameter that nothing gives a value to at this place, whatever operator follows it (`${A:-word}` is the value of A when the session has one; `$PATH` has a value when a PATH is given: the one before it is the guard's candidate)
     for m in PARAMETER.finditer(scan):
         name = m.group(1) or m.group(2) or m.group(5)
