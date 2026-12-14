@@ -158,8 +158,11 @@ function nativeArguments(text) {
       word += '\\'.repeat(Math.floor(count / 2));
       if (count % 2) word += '"';
       else quoted = !quoted;
+    } else if (count) {
+      word += text.slice(start, i);
+      i--; // Reprocess the next character, which may separate arguments.
     } else {
-      word += text.slice(start, i + 1);
+      word += text[i];
     }
   }
   if (started) words.push(word);

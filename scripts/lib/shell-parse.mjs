@@ -853,8 +853,13 @@ export function walkParts(parts, fn, ancestors = []) {
 // the original text, including literal smart quotes in here-strings.
 const powerShellSyntax = text => text.replace(/[‘’‚‛]/g, "'").replace(/[“”„]/g, '"');
 
-// A braced variable owns its punctuation up to the first unescaped }.
+// Consume $$ together so its second dollar cannot start a substitution.
+function startsVariable(s, i) {
+  return s.startsWith('$$', i) || s.startsWith('${', i);
+}
+
 function variableEnd(s, start) {
+  if (s[start + 1] === '$') return start + 2;
   for (let k = start + 2; k < s.length; k++) {
     if (s[k] === '`') k++;
     else if (s[k] === '}') return k + 1;
@@ -883,7 +888,7 @@ export function tokenizePowerShell(src, splitGroups = false, arrayBody = false) 
   while (i < n) {
     const c = s[i];
     if (c === '`') { i += 2; continue; }
-    if (s.startsWith('${', i)) { i = variableEnd(s, i); continue; }
+    if (startsVariable(s, i)) { i = variableEnd(s, i); continue; }
     // Opt in only for callers that recursively inspect grouped arguments.
     if (splitGroups && c === '-') {
       const end = nativeEnd(s, i);
@@ -944,7 +949,7 @@ function powerShellBoundaries(s) {
     // A nested here-string in a subexpression owns its own terminator.
     for (let k = i + 2; k < n;) {
       if (s.startsWith(delimiter, k)) return { end: k + 3, closed: true };
-      if (expandable && s.startsWith('${', k)) { k = variableEnd(s, k); continue; }
+      if (expandable && startsVariable(s, k)) { k = variableEnd(s, k); continue; }
       if (expandable && s.startsWith('$(', k)) k = subexprEnd(k + 2, level + 1);
       else if (expandable && s[k] === '`' && s[k + 1] !== '\n') k += 2;
       else k++;
@@ -985,7 +990,7 @@ function powerShellBoundaries(s) {
     while (k < n) {
       const c = s[k];
       if (c === '`') { k += 2; continue; }
-      if (s.startsWith('${', k)) { k = variableEnd(s, k); continue; }
+      if (startsVariable(s, k)) { k = variableEnd(s, k); continue; }
       if (c === '"') { if (s[k + 1] === '"') { k += 2; continue; } return k + 1; }
       if (c === '$' && s[k + 1] === '(') { k = subexprEnd(k + 2, level + 1); continue; }
       k++;
@@ -1000,7 +1005,7 @@ function powerShellBoundaries(s) {
     while (k < n) {
       const c = s[k];
       if (c === '`') { k += 2; continue; }
-      if (s.startsWith('${', k)) { k = variableEnd(s, k); continue; }
+      if (startsVariable(s, k)) { k = variableEnd(s, k); continue; }
       const here = hereAt(k, level);
       if (here) { k = here.end; continue; }
       if (c === "'") { const e = s.indexOf("'", k + 1); k = e < 0 ? n : e + 1; continue; }
@@ -1021,14 +1026,14 @@ function powerShellBoundaries(s) {
   return { doubleEnd, subexprEnd, commentAt, hereAt };
 }
 
-// Keep braced variable names separate from literal text and executable $() bodies.
+// Keep variables separate from literal text and executable $() bodies.
 export function mapPowerShellString(text, literal, expression, variable) {
   const { subexprEnd } = powerShellBoundaries(powerShellSyntax(text));
   let result = '';
   let start = 0;
   for (let i = 0; i < text.length; i++) {
     if (text[i] === '`') { i++; continue; }
-    if (text.startsWith('${', i)) {
+    if (startsVariable(text, i)) {
       const end = variableEnd(text, i);
       result += literal(text.slice(start, i)) + variable(text.slice(i, end));
       start = end;
