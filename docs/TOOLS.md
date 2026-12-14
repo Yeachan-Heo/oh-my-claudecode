@@ -2,7 +2,7 @@
 
 > OMC provides MCP tools for state management, code intelligence, and data analysis.
 
-The standalone MCP server exposes its tools by default; `OMC_TASK_LIST=1` adds the `task_list` tool. Groups named in `OMC_DISABLE_TOOLS` are hidden; see [Disabling Tool Groups](#disabling-tool-groups).
+The standalone MCP server exposes 50 tools by default and 51 when `OMC_TASK_LIST=1` is set. Groups named in `OMC_DISABLE_TOOLS` are hidden; see [Disabling Tool Groups](#disabling-tool-groups).
 
 Unlike skills that users invoke directly, tools are used internally by agents during task execution.
 
