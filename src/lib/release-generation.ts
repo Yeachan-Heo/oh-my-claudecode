@@ -270,3 +270,30 @@ export function generateReleaseBody(
 
   return body;
 }
+
+// GitHub's heading-to-anchor rule: lowercase, drop punctuation, spaces become hyphens.
+function headingAnchor(heading: string): string {
+  return heading.toLowerCase().replace(/[^\p{L}\p{N} _-]/gu, '').replace(/ /g, '-');
+}
+
+/**
+ * Stamps `## Unreleased: <title>` headings in the MIGRATION guide with the release version.
+ * Table-of-contents labels and `#unreleased-…` anchors in the same text follow; `anchors`
+ * lists every old and new anchor so other files can follow too.
+ */
+export function stampUnreleasedMigrationHeadings(
+  content: string,
+  version: string,
+): { content: string; anchors: Array<{ from: string; to: string }> } {
+  const anchors: Array<{ from: string; to: string }> = [];
+  let updated = content;
+  for (const [, title] of content.matchAll(/^## Unreleased: (.+)$/gm)) {
+    const from = headingAnchor(`Unreleased: ${title}`);
+    const to = headingAnchor(`v${version}: ${title}`);
+    updated = updated
+      .replaceAll(`Unreleased: ${title}`, `v${version}: ${title}`)
+      .replaceAll(`#${from})`, `#${to})`);
+    anchors.push({ from, to });
+  }
+  return { content: updated, anchors };
+}

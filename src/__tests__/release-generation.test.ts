@@ -12,9 +12,34 @@ import {
   generateChangelog,
   generateReleaseBody,
   getLatestTag,
+  stampUnreleasedMigrationHeadings,
 } from '../lib/release-generation.js';
 
 describe('release generation', () => {
+  it('stamps Unreleased MIGRATION headings and their anchors with the release version', () => {
+    const migration = [
+      '- [Unreleased: Team Instance Ownership](#unreleased-team-instance-ownership)',
+      '- [Unreleased: Glossary File Rename (CONTEXT.md → GLOSSARY.md)](#unreleased-glossary-file-rename-contextmd--glossarymd)',
+      '## Unreleased: Team Instance Ownership',
+      '## Unreleased: Glossary File Rename (CONTEXT.md → GLOSSARY.md)',
+      '## v4.x → v5.0: Workflow Retirement',
+    ].join('\n');
+
+    const stamped = stampUnreleasedMigrationHeadings(migration, '5.1.0');
+
+    expect(stamped.content).toBe([
+      '- [v5.1.0: Team Instance Ownership](#v510-team-instance-ownership)',
+      '- [v5.1.0: Glossary File Rename (CONTEXT.md → GLOSSARY.md)](#v510-glossary-file-rename-contextmd--glossarymd)',
+      '## v5.1.0: Team Instance Ownership',
+      '## v5.1.0: Glossary File Rename (CONTEXT.md → GLOSSARY.md)',
+      '## v4.x → v5.0: Workflow Retirement',
+    ].join('\n'));
+    expect(stamped.anchors).toEqual([
+      { from: 'unreleased-team-instance-ownership', to: 'v510-team-instance-ownership' },
+      { from: 'unreleased-glossary-file-rename-contextmd--glossarymd', to: 'v510-glossary-file-rename-contextmd--glossarymd' },
+    ]);
+  });
+
   it('extracts a deduped PR set from squash and merge subjects', () => {
     const prNumbers = extractPullRequestNumbers([
       'feat(hud): add configurable call count icon format (#2151)',

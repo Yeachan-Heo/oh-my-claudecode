@@ -30,6 +30,7 @@ import {
   generateChangelog,
   generateReleaseBody,
   getLatestTag,
+  stampUnreleasedMigrationHeadings,
 } from '../src/lib/release-generation.ts';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -273,6 +274,21 @@ function bumpVersionFiles(newVersion: string, dryRun: boolean): string[] {
       changes.push(`docs/CLAUDE.md: version marker → ${newVersion}`);
     }
   }
+
+  const migrationPath = join(ROOT, 'docs/MIGRATION.md');
+  const migration = stampUnreleasedMigrationHeadings(readFileSync(migrationPath, 'utf-8'), newVersion);
+  if (migration.anchors.length > 0) {
+    const referencePath = join(ROOT, 'docs/REFERENCE.md');
+    let reference = readFileSync(referencePath, 'utf-8');
+    for (const { from, to } of migration.anchors) {
+      reference = reference.replaceAll(`MIGRATION.md#${from})`, `MIGRATION.md#${to})`);
+    }
+    if (!dryRun) {
+      writeFileSync(migrationPath, migration.content, 'utf-8');
+      writeFileSync(referencePath, reference, 'utf-8');
+    }
+    changes.push(`docs/MIGRATION.md: ${migration.anchors.length} Unreleased heading(s) → ${newVersion}`);
+  }
   if (!dryRun) {
     regeneratePackageLock();
     changes.push('package-lock.json: regenerated');
@@ -347,9 +363,10 @@ ${clr('Examples:', c.cyan)}
 
 ${clr('What it does:', c.cyan)}
   1. Bumps version in all 5 files (package.json, plugin.json, marketplace.json, docs/CLAUDE.md, lockfile)
-  2. Generates CHANGELOG.md from the merged PR set when metadata is available
-  3. Generates .github/release-body.md with contributor @mentions
-  4. Runs sync-metadata to update doc badges
+  2. Stamps "Unreleased:" headings in docs/MIGRATION.md with the new version, with their anchors
+  3. Generates CHANGELOG.md from the merged PR set when metadata is available
+  4. Generates .github/release-body.md with contributor @mentions
+  5. Runs sync-metadata to update doc badges
 
 ${clr('After running:', c.cyan)}
 ${releaseNextSteps('X.Y.Z')}
