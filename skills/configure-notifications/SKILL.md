@@ -35,6 +35,7 @@ Detect which provider the user wants based on their request or argument:
 1. **Telegram** - Bot token + chat ID. Works on mobile and desktop.
 2. **Discord** - Webhook or bot token + channel ID.
 3. **Slack** - Incoming webhook URL.
+4. **Webhook** - Generic JSON POST or PUT to one URL.
 
 ---
 
