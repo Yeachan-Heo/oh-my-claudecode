@@ -461,7 +461,8 @@ const ENGLISH_HELP_REQUEST_PATTERN =
   /\b(?:what(?:'s|\s+is)|what\s+are|how\s+(?:to|do\s+i)\s+use|explain|describe|tell\s+me\s+about)\b/iu;
 function hasGoverningEnglishRequest(text) {
   // Conjunctions inside an explanation's colon-delimited payload remain governed.
-  const colon = text.search(/[:：]/u);
+  // A drive prefix (C:\logs or C:/logs) is not a payload delimiter.
+  const colon = text.search(/：|(?<!\b[a-z]):|:(?![\\/])/iu);
   if (colon >= 0 && hasEnglishHelpOrRewrite(text.slice(0, colon))) return true;
   const clauses = text.split(/\b(?:and(?:\s+then)?|then)\s+(?=[а-яё])/iu);
   const last = clauses.at(-1);
@@ -470,7 +471,11 @@ function hasGoverningEnglishRequest(text) {
 function hasEnglishHelpOrRewrite(request) {
   if (/^\s*(?:(?:can|could|would)\s+you\s+)?(?:please,?\s+)?(?:translate|summari[sz]e|paraphrase|proofread|rewrite(?=\s*(?:$|:)|\s+(?:(?:the|this|these|following|an?)\s+)*(?:examples?|instructions?|prompts?|commands?|references?|text|sentences?|messages?)\b))\b/i.test(request)) return true;
   for (const help of request.matchAll(new RegExp(ENGLISH_HELP_REQUEST_PATTERN, 'giu'))) {
-    if (!/\b(?:no need to|not|don['’]t|never|avoid)\s*$/i.test(request.slice(0, help.index))) return true;
+    const before = request.slice(0, help.index);
+    if (/\b(?:no need to|not|don['’]t|never|avoid)\s*$/i.test(before)) continue;
+    // A task object like "the describe block" is not a new request.
+    const clause = before.split(/[,;:]|\b(?:and|then|but)\b/i).at(-1);
+    if (!TASK_ACTION_VERB_PATTERN.test(clause)) return true;
   }
   return false;
 }
@@ -760,7 +765,13 @@ function hasRussianActivation(context, keyword, offset) {
     index + 1 === offset && quote.slice(1, -1).toLowerCase() === keyword.toLowerCase()
       ? ` ${keyword}` : '"'.repeat(quote.length));
   for (const match of masked.matchAll(activation)) {
-    if (match.index + match[0].length === offset + keyword.length) return true;
+    if (match.index + match[0].length !== offset + keyword.length) continue;
+    // A reference introducing a modal instruction reports it rather than invoking it.
+    if (/^(?:нужно|надо|хочу)\s/iu.test(match[0])) {
+      const source = masked.slice(0, match.index).split(/[;.!?]/u).at(-1);
+      if (REFERENCE_META_PATTERNS.some(pattern => pattern.test(source))) return false;
+    }
+    return true;
   }
   return false;
 }
