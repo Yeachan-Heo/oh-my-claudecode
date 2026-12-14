@@ -237,6 +237,11 @@ describe.each([SCRIPT_PATH, join(root, 'templates', 'hooks', 'keyword-detector.m
     expect(detectedModes(prompt, script)).toEqual([]);
   });
 
+  it('distinguishes external activation from a multiline quoted example', () => {
+    expect(detectedModes('Please run “autopilot:\nfix the failing test”', script)).toEqual(['AUTOPILOT']);
+    expect(detectedModes('Example: “run autopilot:\nfix the failing test”', script)).toEqual([]);
+  });
+
   it('keeps a command with a follow-up explanation', () => {
     expect(detectedModes('запусти ralph и объясни, что изменилось', script)).toEqual(['RALPH']);
   });

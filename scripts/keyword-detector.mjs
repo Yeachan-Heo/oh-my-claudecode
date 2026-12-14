@@ -682,13 +682,20 @@ function getLineBounds(text, position) {
   return { start, end };
 }
 
+function hasActivationBeforeQuote(text, start) {
+  return /\b(?:use|run|start|enable|activate|invoke|trigger|launch)\s+$/i.test(text.slice(Math.max(0, start - 28), start));
+}
+
 // Line-local masking cannot see balanced quotes spanning several lines.
 let wrappedQuotes;
 function insideWrappedQuote(text, position) {
   if (wrappedQuotes?.text !== text) {
     const mask = new Uint8Array(text.length);
     for (const match of text.matchAll(/«[^«»]*»|“[^“”]*”/gu)) {
-      if (match[0].includes('\n')) mask.fill(1, match.index, match.index + match[0].length);
+      if (!match[0].includes('\n')) continue;
+      mask.fill(1, match.index, match.index + match[0].length);
+      // An external verb can direct the opening command, not later examples.
+      if (hasActivationBeforeQuote(text, match.index)) mask[match.index + 1] = 0;
     }
     wrappedQuotes = { text, mask };
   }
@@ -1061,7 +1068,7 @@ function isInformationalKeywordContext(text, position, keywordLength, keywordTex
     const span = findQuotedSpanBounds(text, position);
     // A clipped example loses its delimiters. Require activation outside it.
     if (span && (span.start < start || span.end > end) &&
-        !/\b(?:use|run|start|enable|activate|invoke|trigger|launch)\s+$/i.test(text.slice(Math.max(0, span.start - 28), span.start))) return true;
+        !hasActivationBeforeQuote(text, span.start)) return true;
     const hasGenuineCommandNearQuote = span
       ? /\b(?:fix|debug|investigate|resolve|handle|patch|address|implement|build|use|run|start|enable|activate|invoke|trigger|launch)\b/i.test(
           text.slice(Math.max(0, span.start - 28), span.start) +
