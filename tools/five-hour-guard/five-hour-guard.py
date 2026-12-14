@@ -985,8 +985,12 @@ def decode_ansi_c(command):
                     if m.group(1) or m.group(2):
                         raw.append(int(m.group(1) or m.group(2), 16 if m.group(1) else 8) & 0xFF)
                     else:
+                        point = int(m.group(3) or m.group(4), 16)
+                        # Git Bash may leave an unrepresentable escape literal in the hook's locale.
+                        if os.name == 'nt' and point > 127:
+                            raise ScanIncomplete('command has a locale-dependent Unicode escape in a Bash quote')
                         try:
-                            raw += chr(int(m.group(3) or m.group(4), 16)).encode('utf-8')
+                            raw += chr(point).encode('utf-8')
                         except (ValueError, OverflowError):
                             raw += m.group(0).encode('utf-8')
                     k = m.end()
