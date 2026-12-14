@@ -2417,6 +2417,23 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     expect(result.status, result.stderr).toBe(0);
   });
 
+  it('checks the entire Windows stream filename containing an equals sign after cd', () => {
+    const f = fixture('equals-stream');
+    const result = runPyCode([
+      'import ntpath, os, runpy, sys',
+      'sys.argv = sys.argv[1:]',
+      'guard = runpy.run_path(sys.argv[0])',
+      'os.name, os.path, os.sep = "nt", ntpath, ntpath.sep',
+      'os.environ.pop("STREAM", None)',
+      'check = guard["session_dependent"]',
+      'check.__globals__["written_files"] = lambda: [("log_file", "C:/hooks/data=audit.py")]',
+      'args = (True, False, [], ["C:/hooks"], True, True, set(), [], False, [], True)',
+      'assert not check("other=audit.py:$STREAM", *args)',
+      'assert check("data=audit.py:$STREAM", *args)',
+    ].join('\n'), [GUARD, ...guardArgs(f)]);
+    expect(result.status, result.stderr).toBe(0);
+  });
+
   it('distinguishes shell defaults from Windows streams on leading-dash operands', () => {
     const f = fixture('dash-stream');
     const result = runPyCode([
