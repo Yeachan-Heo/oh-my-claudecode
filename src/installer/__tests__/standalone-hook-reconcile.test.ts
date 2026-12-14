@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { existsSync, lstatSync, mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 
@@ -159,6 +159,30 @@ describe('install() standalone hook reconciliation', () => {
       expect(readFileSync(join(testClaudeDir, 'hooks', 'lib', filename))).toEqual(
         readFileSync(join(process.cwd(), 'scripts', 'lib', filename)),
       );
+    }
+  });
+
+  it('installs every ./lib helper that a shipped hook template imports', async () => {
+    const { install } = await loadInstaller();
+    const result = install({
+      force: true,
+      skipClaudeCheck: true,
+    });
+
+    expect(result.success).toBe(true);
+    const templatesHooksDir = join(process.cwd(), 'templates', 'hooks');
+    const importedHelpers = new Set<string>();
+    for (const entry of readdirSync(templatesHooksDir)) {
+      if (!entry.endsWith('.mjs')) continue;
+      const source = readFileSync(join(templatesHooksDir, entry), 'utf-8');
+      for (const match of source.matchAll(/['"]\.\/lib\/([^'"]+)['"]/g)) {
+        importedHelpers.add(match[1]);
+      }
+    }
+
+    expect(importedHelpers.size).toBeGreaterThan(0);
+    for (const filename of importedHelpers) {
+      expect(existsSync(join(testClaudeDir, 'hooks', 'lib', filename)), filename).toBe(true);
     }
   });
 

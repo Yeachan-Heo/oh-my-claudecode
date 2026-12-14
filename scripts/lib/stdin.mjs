@@ -3,7 +3,9 @@
  * Provides timeout-protected stdin reading to prevent hangs on Linux and Windows
  * See: https://github.com/Yeachan-Heo/oh-my-claudecode/issues/240
  *
- * The installer copies this file to standalone installs; plugin hooks import it directly.
+ * Mirrors templates/hooks/lib/stdin.mjs. Keep the two copies identical: the
+ * installer ships this file to standalone installs and the plugin hooks import
+ * it directly, so a fix applied to one copy only reaches half the installs.
  */
 
 /**
