@@ -975,6 +975,20 @@ function gitGuardrailsPreCheck() {
   return null;
 }
 
+// DISABLE_OMC=1|true turns off every hook started through run.cjs. Two hooks
+// keep running: git-guardrails has its own switch (OMC_GIT_GUARDRAILS), and the
+// two hooks that release agent pool reservations still run under DISABLE_OMC
+// while OMC_JEV_POOL=1 (their own skip guards then skip everything but the release).
+// Returns 0 to exit without starting the hook, or null to run it.
+const JEV_POOL_RELEASE_HOOKS = new Set(['subagent-tracker.mjs', 'post-tool-use-failure.mjs']);
+function disableOmcPreCheck(targetPath, env = process.env) {
+  if (env.DISABLE_OMC !== '1' && env.DISABLE_OMC !== 'true') return null;
+  const name = basename(targetPath);
+  if (name === 'git-guardrails.mjs') return null;
+  if (JEV_POOL_RELEASE_HOOKS.has(name) && String(env.OMC_JEV_POOL ?? '').trim() === '1') return null;
+  return 0;
+}
+
 async function runWorker(targetPath, manifestHook, timeoutMs) {
   let worker;
   let terminal = false;
@@ -1110,6 +1124,8 @@ if (require.main === module) {
     else process.exitCode = 0;
   } else if (!target) {
     process.exit(0);
+  } else if (disableOmcPreCheck(target) === 0) {
+    process.exitCode = 0;
   } else {
     const resolution = resolveTarget(target);
     if (!resolution) {
@@ -1174,6 +1190,7 @@ module.exports = {
   runGenericChild,
   resolveGenericChildCommand,
   resolveGenericChildStdio,
+  disableOmcPreCheck,
   releaseGenericChild,
   isClosedDestinationError,
   DEFAULT_GENERIC_TIMEOUT_MS,
