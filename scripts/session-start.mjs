@@ -1607,7 +1607,7 @@ async function runAbsorbedStep(sessionStartDeadline, step) {
 async function collectAdvisories(deadline, stateRoot, sessionId, workspaceSteps = []) {
   const results = await Promise.allSettled([
     ...workspaceSteps,
-    () => staleRunContext({ stateRoot, sessionId }),
+    stepDeadline => staleRunContext({ stateRoot, sessionId, deadline: stepDeadline }),
     () => runsReconciliationContext({ stateRoot }),
   ].map(step => runAbsorbedStep(deadline, step)));
   return {

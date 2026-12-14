@@ -38,11 +38,12 @@ function isLastWriteMarker(setAt, mtimeMs, now) {
   return Math.abs(mtimeMs - setAtMs) <= CONFIRMATION_MTIME_TOLERANCE_MS;
 }
 
-function inspectStateFile(path, now, thresholdMs) {
+function inspectStateFile(path, now, thresholdMs, deadline) {
   let mtimeMs;
   let state;
   try {
     mtimeMs = statSync(path).mtimeMs;
+    if (Date.now() >= deadline) return null;
     state = JSON.parse(readFileSync(path, 'utf8'));
   } catch {
     return null; // unreadable or malformed state is never a finding
@@ -84,6 +85,7 @@ function inspectStateFile(path, now, thresholdMs) {
  * @param {number} [options.now] - Epoch ms (defaults to Date.now())
  * @param {number} [options.thresholdHours] - Overrides the env-derived threshold
  * @param {string} [options.excludeSessionId] - Skip state under this session id
+ * @param {number} [options.deadline] - Epoch ms; discard incomplete scans on expiry
  * @returns {Promise<Array<{mode: string, path: string, sessionId: string|null, ageHours: number, awaitingConfirmation: boolean, awaitingConfirmationSetAt: string|null}>>}
  *   Stale entries, most stale first.
  */
@@ -92,7 +94,10 @@ export async function findStaleRuns({
   now = Date.now(),
   thresholdHours,
   excludeSessionId,
+  deadline = Infinity,
 }) {
+  // A timer cannot interrupt synchronous filesystem calls. Check between them.
+  if (Date.now() >= deadline) return [];
   const thresholdMs = (thresholdHours ?? staleThresholdHours()) * 3600_000;
   const stateDir = join(stateRoot, 'state');
   const sessionsDir = join(stateDir, 'sessions');
@@ -107,10 +112,12 @@ export async function findStaleRuns({
   }
 
   for (const mode of WATCHED_MODES) {
+    if (Date.now() >= deadline) return [];
     const legacy = inspectStateFile(
       join(stateDir, `${mode}-state.json`),
       now,
       thresholdMs,
+      deadline,
     );
     if (legacy && legacy.ownerSessionId !== excludeSessionId) {
       entries.push({
@@ -124,11 +131,13 @@ export async function findStaleRuns({
     }
 
     for (const sessionId of sessionIds) {
+      if (Date.now() >= deadline) return [];
       if (excludeSessionId && sessionId === excludeSessionId) continue;
       const scoped = inspectStateFile(
         join(sessionsDir, sessionId, `${mode}-state.json`),
         now,
         thresholdMs,
+        deadline,
       );
       if (
         scoped &&
@@ -146,5 +155,6 @@ export async function findStaleRuns({
     }
   }
 
+  if (Date.now() >= deadline) return [];
   return entries.sort((a, b) => b.ageHours - a.ageHours);
 }

@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -44,7 +44,8 @@ describe('stale-run and run-reconciliation advisories used by session-start', ()
       closeoutWritten: false,
     })}\n`);
 
-    const run = (deadline?: number) => JSON.parse(execFileSync(process.execPath, [
+    const run = (deadline?: number, preload?: string) => JSON.parse(execFileSync(process.execPath, [
+      ...(preload ? ['--require', preload] : []),
       fileURLToPath(new URL('../../scripts/session-start.mjs', import.meta.url)),
     ], {
       cwd,
@@ -84,6 +85,35 @@ describe('stale-run and run-reconciliation advisories used by session-start', ()
     const expired = run(Date.now() - 1000);
     expect(expired.continue).toBe(true);
     expect(expired.hookSpecificOutput?.additionalContext ?? '').not.toContain('[RUN RECONCILIATION]');
+
+    // Simulate slow synchronous storage without sleeping or depending on CI speed.
+    for (let i = 0; i < 100; i++) {
+      const session = join(stateRoot, 'state', 'sessions', `slow-${i}`);
+      mkdirSync(session, { recursive: true });
+      writeFileSync(join(session, 'ralph-state.json'), '{"active":true}');
+    }
+    const preload = join(dir, 'slow.cjs');
+    const log = join(dir, 'reads');
+    writeFileSync(preload, `
+      const fs = require('node:fs');
+      const read = fs.readFileSync;
+      const now = Date.now;
+      let elapsed = 0;
+      Date.now = () => now() + elapsed;
+      fs.readFileSync = function (path, ...args) {
+        const result = read.call(this, path, ...args);
+        if (String(path).includes('slow-') && String(path).endsWith('ralph-state.json')) {
+          elapsed += 50;
+          fs.appendFileSync(${JSON.stringify(log)}, '.');
+        }
+        return result;
+      };
+      require('node:module').syncBuiltinESMExports();
+    `);
+    const slow = run(undefined, preload);
+    expect(slow.hookSpecificOutput.additionalContext).toContain('markerless-run');
+    expect(slow.hookSpecificOutput.additionalContext).not.toContain('[STALE RUN]');
+    expect(readFileSync(log, 'utf8').length).toBeLessThanOrEqual(20);
   }, 20000);
 
   it('return null when there is nothing to report', async () => {
