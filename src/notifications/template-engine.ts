@@ -5,7 +5,7 @@
  * No external dependencies. Produces output matching current formatter.ts functions.
  */
 
-import type { NotificationPayload, NotificationEvent } from "./types.js";
+import type { NotificationPayload } from "./types.js";
 import { parseTmuxTail } from "./formatter.js";
 import { basename } from "path";
 
@@ -285,70 +285,4 @@ export function validateTemplate(
   }
 
   return { valid: unknownVars.length === 0, unknownVars };
-}
-
-/**
- * Default templates that produce output identical to formatter.ts functions.
- *
- * These use self-contained conditionals: each {{#if}} block includes its own
- * leading \n so that false conditionals leave zero residual whitespace.
- * No post-processing collapsing is needed.
- */
-const DEFAULT_TEMPLATES: Record<NotificationEvent, string> = {
-  "session-start":
-    "# Session Started\n\n" +
-    "**Session:** `{{sessionId}}`\n" +
-    "**Project:** `{{projectDisplay}}`\n" +
-    "**Time:** {{time}}" +
-    "{{#if tmuxSession}}\n**tmux:** `{{tmuxSession}}`{{/if}}",
-
-  "session-stop":
-    "# Session Continuing\n" +
-    "{{#if activeMode}}\n**Mode:** {{activeMode}}{{/if}}" +
-    "{{#if iterationDisplay}}\n**Iteration:** {{iterationDisplay}}{{/if}}" +
-    "{{#if incompleteTasks}}\n**Incomplete tasks:** {{incompleteTasks}}{{/if}}" +
-    "\n\n{{footer}}",
-
-  "session-end":
-    "# Session Ended\n\n" +
-    "**Session:** `{{sessionId}}`\n" +
-    "**Duration:** {{duration}}\n" +
-    "**Reason:** {{reasonDisplay}}" +
-    "{{#if agentDisplay}}\n**Agents:** {{agentDisplay}}{{/if}}" +
-    "{{#if modesDisplay}}\n**Modes:** {{modesDisplay}}{{/if}}" +
-    "{{#if contextSummary}}\n\n**Summary:** {{contextSummary}}{{/if}}" +
-    "{{tmuxTailBlock}}" +
-    "\n\n{{footer}}",
-
-  "session-idle":
-    "# Session Idle\n\n" +
-    "Claude has finished and is waiting for input.\n" +
-    "{{#if reason}}\n**Reason:** {{reason}}{{/if}}" +
-    "{{#if modesDisplay}}\n**Modes:** {{modesDisplay}}{{/if}}" +
-    "{{tmuxTailBlock}}" +
-    "\n\n{{footer}}",
-
-  "ask-user-question":
-    "# Input Needed\n" +
-    "{{#if question}}\n**Question:** {{question}}\n{{/if}}" +
-    "\nClaude is waiting for your response.\n\n{{footer}}",
-
-  "agent-call":
-    "# Agent Spawned\n" +
-    "{{#if agentName}}\n**Agent:** `{{agentName}}`{{/if}}" +
-    "{{#if agentType}}\n**Type:** `{{agentType}}`{{/if}}" +
-    "\n\n{{footer}}",
-
-  "approval-request":
-    "# 🔔 Approval Required\n" +
-    "{{#if question}}\n{{question}}\n{{/if}}" +
-    "\nReply or run `omc graph approvals decide` to approve/deny.\n\n{{footer}}",
-};
-
-/**
- * Get the default template for an event type.
- * When interpolated, produces output identical to formatter.ts functions.
- */
-export function getDefaultTemplate(event: NotificationEvent): string {
-  return DEFAULT_TEMPLATES[event] || `Event: {{event}}`;
 }
