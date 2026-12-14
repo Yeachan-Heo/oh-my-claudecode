@@ -66,6 +66,23 @@ function expectUnread(r: SpawnSyncReturns<string>, key: string, label: string, w
   }
   expect(r.stderr, label).not.toMatch(/Traceback/);
 }
+// "guard start" precedes the startup hook check. Publish a complete snapshot so that a
+// concurrent reader cannot splice the old JSON and the new one across two reads.
+async function replaceLiveSettings(path: string, json: string): Promise<void> {
+  const next = `${path}.next`;
+  writeFileSync(next, json, 'utf8');
+  await waitFor(() => {
+    try {
+      renameSync(next, path);
+      return true;
+    } catch (e) {
+      // Python may still hold the destination open without delete sharing.
+      if (IS_WINDOWS && ['EPERM', 'EACCES', 'EBUSY'].includes((e as NodeJS.ErrnoException).code ?? '')) return false;
+      throw e;
+    }
+  }, 20000, 'publishing the new hook settings');
+}
+
 // a pid that belonged to a process that has ended
 function deadPid(): number {
   for (let i = 0; i < 20; i++) {
@@ -2645,8 +2662,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     expect(kept.stderr).toMatch(/too many files to scan/);
     expect(readText(join(many, 'f1'))).toBe('#!/bin/sh\n');
 
-    // a settings rewrite after the start: the pattern now matches the log file (in a file of its own: on Windows a shorter JSON written over
-    // the longer settings above was read with trailing data after it, "Extra data"; the cause is not established)
+    // a settings rewrite after the start: the pattern now matches the log file
     const logPath = join(hooks, 'late-log.py');
     const lateSettings = join(f.dir, 'late-settings.json');
     writeFileSync(lateSettings, JSON.stringify({ hooks: { PreToolUse: [ours] } }), 'utf8');
@@ -2655,7 +2671,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     const g = startGuard(f);
     try {
       await waitFor(() => /guard start/.test(readText(logPath)), 20000, 'the start in the log');
-      writeFileSync(lateSettings, settings(`${PYBIN} ${hooks}/late-*.py`), 'utf8');
+      await replaceLiveSettings(lateSettings, settings(`${PYBIN} ${hooks}/late-*.py`));
       writeFileSync(logPath, program, 'utf8');
       writeCache(f, { pct: 98, resetMs: Date.now() + HOUR_MS });
       await waitFor(() => /ERROR: tick failed.*program of another hook .*late-log\.py is the log_file of this guard/.test(g.out), 20000, 'the refusal of the pause');
@@ -2712,7 +2728,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     const g = startGuard(f);
     try {
       await waitFor(() => /guard start/.test(readText(logPath)), 20000, 'the start in the log');
-      writeFileSync(f.settings, settings(`cd ${hooks}; PATH=${pathEntry(hooks)} late`), 'utf8');   // (a bare program is looked up on the PATH of the session: with a PATH of the command the directory is known)
+      await replaceLiveSettings(f.settings, settings(`cd ${hooks}; PATH=${pathEntry(hooks)} late`));   // (a bare program is looked up on the PATH of the session: with a PATH of the command the directory is known)
       writeFileSync(logPath, program, 'utf8');
       writeCache(f, { pct: 98, resetMs: Date.now() + HOUR_MS });
       await waitFor(() => /ERROR: tick failed.*program of another hook .*late is the log_file of this guard/.test(g.out), 20000, 'the refusal of the pause');
