@@ -557,6 +557,44 @@ describe('run.cjs trusted hook Worker selection', () => {
     expect(run(target, { CLAUDE_PLUGIN_ROOT: root })).toMatchObject({ status: 0, stdout: 'worker' });
   });
 
+  it.each([
+    ['context-guard-stop.mjs', 'Stop'],
+    ['workflow-drift-guard.mjs', 'Stop'],
+    ['budget-guard.mjs', 'Stop'],
+    ['code-simplifier.mjs', 'Stop'],
+    ['pre-compact.mjs', 'PreCompact'],
+    ['permission-handler.mjs', 'PermissionRequest'],
+  ])('uses a Worker for exact trusted lightweight hook %s', (script, event) => {
+    const root = join(tmpDir, `${script}-lightweight-root`);
+    const target = join(root, 'scripts', script);
+    createTrustedPlugin(root, { [script]: workerProbe }, event);
+
+    expect(run(target, { CLAUDE_PLUGIN_ROOT: root })).toMatchObject({ status: 0, stdout: 'worker' });
+  });
+
+  it('keeps the real budget-guard exit code 2 and stderr when it blocks inside its trusted Worker', () => {
+    const root = join(__dirname, '..', '..');
+    const target = join(root, 'scripts', 'budget-guard.mjs');
+    const fixture = join(tmpDir, 'budget-guard-fixture');
+    const transcript = join(fixture, 'transcript.jsonl');
+    mkdirSync(join(fixture, '.omc', 'state'), { recursive: true });
+    execFileSync('git', ['init', '-q'], { cwd: fixture, stdio: 'ignore' });
+    writeFileSync(join(fixture, '.omc', 'state', 'ralph-state.json'), JSON.stringify({ active: true, session_id: 'budget-test' }));
+    writeFileSync(transcript, `${JSON.stringify({ type: 'assistant', message: { role: 'assistant', usage: { input_tokens: 700, output_tokens: 350 } } })}\n`);
+
+    const result = run(target, {
+      CLAUDE_PLUGIN_ROOT: root,
+      OMC_BUDGET_ENFORCE: 'active',
+      OMC_RUN_BUDGET_TOKENS: '1000',
+      DISABLE_OMC: '',
+      OMC_SKIP_HOOKS: '',
+    }, [], JSON.stringify({ cwd: fixture, transcript_path: transcript }));
+
+    expect(result.status, result.stderr).toBe(2);
+    expect(result.stderr).toContain('Run budget exhausted');
+    expect(result.stderr).toContain('105%');
+  });
+
   it('executes the real post-tool verifier entrypoint inside its trusted Worker', () => {
     const root = join(__dirname, '..', '..');
     const target = join(root, 'scripts', 'post-tool-verifier.mjs');

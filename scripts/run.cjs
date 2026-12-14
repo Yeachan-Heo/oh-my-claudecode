@@ -175,6 +175,12 @@ const TRUSTED_WORKER_HOOKS = new Map([
   ['project-memory-posttool.mjs', { event: 'PostToolUse' }],
   ['post-tool-rules-injector.mjs', { event: 'PostToolUse' }],
   ['post-tool-directory-context-injector.mjs', { event: 'PostToolUse' }],
+  ['context-guard-stop.mjs', { event: 'Stop' }],
+  ['workflow-drift-guard.mjs', { event: 'Stop' }],
+  ['budget-guard.mjs', { event: 'Stop' }],
+  ['code-simplifier.mjs', { event: 'Stop' }],
+  ['pre-compact.mjs', { event: 'PreCompact' }],
+  ['permission-handler.mjs', { event: 'PermissionRequest' }],
 ]);
 
 function resolveTrustedWorkerTimeoutMs(targetPath, manifestHook) {
