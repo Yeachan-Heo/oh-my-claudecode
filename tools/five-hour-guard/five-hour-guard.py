@@ -661,6 +661,7 @@ def stream_colon(text, written, named=()):
         if c != ':' or i in drives:
             continue
         head = text[start:i]
+        first = start == 0
         start = i + 1
         if re.fullmatch(r'[A-Za-z]', head) and not any(out.endswith(os.sep + name_key(head)) for out in written):
             continue   # a drive with a name that follows it (`C:audit`): a name relative to the working directory of that drive, which session_dependent reads below
@@ -669,6 +670,10 @@ def stream_colon(text, written, named=()):
         # A session-dependent base may be a hard link with a different name.
         # No suffix comparison can rule it out without the parameter value.
         if STREAM_PARAMETER.search(head):
+            return True
+        # The hook can inherit a different cwd. A relative base there may
+        # alias an output even when no matching link exists in our cwd.
+        if first and not named and head and not head.startswith(('/', '\\')) and not re.match(r'[A-Za-z]:', head) and not text.startswith(('/', '\\'), i + 1):
             return True
         # Like word_files, keep the native spelling when MSYS conversion is excluded.
         converted = msys_drive(head)
@@ -712,7 +717,7 @@ def session_dependent(piece, runs, program, directories, named, moved, shell_kno
     key = name_key
     written = [key(path_key(out)) for _label, out in written_files()]
     scan = re.sub(r'^~[^/\\]*', '${HOME}', piece)   # (a leading ~ is the HOME of the session)
-    if check_stream and stream_colon(scan, written, named):
+    if check_stream and stream_colon(scan, written, named if moved else ()):
         return True   # a colon after a part that may be a file of the guard is the start of an NTFS stream of it, not a separator (`C:/dir/audit.py:$STREAM`, `audit.py:stream`, `dir/audit.py::$DATA`)
     if spaced:
         return False   # Only split a quoted command after checking the complete stream base.
@@ -1081,7 +1086,8 @@ def command_tokens(command, quoted=False):
     tokens = None
     decoded = decode_ansi_c(command)
     for text in dict.fromkeys([decoded, command]):   # the command with its `$'...'` decoded first, then as written: a shell that has no such quote (dash) reads `$` and the text
-        if os.name == 'nt' and text == command and decoded != command and tokens is not None:
+        # A nested command can run under another shell, e.g. dash -c.
+        if os.name == 'nt' and not quoted and text == command and decoded != command and tokens is not None:
             break   # on Windows the shell is Bash (Git Bash), which reads `$'...'` as a quote: the text as written would read the `$` in front of a drive letter (`$'C:/x'` gives `$C:/x`) as the parameter `$C`, and refuse a path that the decoded text names; only the decoded text is read there
         if not quoted:   # the text of a quoted word is not told apart from data (`echo "a #b file"`), so no comment is removed from it
             text = ENTRY.strip_comments(text)
