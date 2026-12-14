@@ -663,6 +663,8 @@ trace_summary()
 
 Cross-agent shared memory for team coordination. Enables agents to share data across team boundaries during coordinated workflows.
 
+The tools are registered only when `agents.sharedMemory.enabled` is not `false` in the OMC config file (`$CLAUDE_CONFIG_DIR/.omc-config.json`, or `~/.claude/.omc-config.json` when unset). The default is `true`. The setting is read when the MCP server starts.
+
 ### Tools
 
 #### `shared_memory_write`
