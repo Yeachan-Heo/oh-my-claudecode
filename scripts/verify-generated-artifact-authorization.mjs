@@ -289,7 +289,11 @@ function recordsEqual(left, right) {
 
 export function validateAuthorizationManifest(manifest) {
   assertExactKeys(manifest, ['schemaVersion', 'repository', 'owner', 'authorizations'], 'authorization manifest');
-  if (manifest.schemaVersion !== 2) fail('authorization manifest has an unsupported schema version');
+  // v2 entries list their generated closure; v3 entries carry only its count and digest.
+  if (manifest.schemaVersion !== 2 && manifest.schemaVersion !== 3) {
+    fail('authorization manifest has an unsupported schema version');
+  }
+  const schemaVersion = manifest.schemaVersion;
 
   const repository = requiredString(manifest.repository, 'authorization manifest.repository');
   const { owner } = parseRepository(repository);
@@ -301,11 +305,8 @@ export function validateAuthorizationManifest(manifest) {
   const seenPullNumbers = new Set();
   const authorizations = manifest.authorizations.map((entry, index) => {
     const label = `authorization manifest.authorizations[${index}]`;
-    assertExactKeys(
-      entry,
-      ['pullNumber', 'targetRef', 'mergeBaseSha', 'headSha', 'owner', 'expiresAt', 'generatedDelta', 'generatedFiles'],
-      label,
-    );
+    const entryFields = ['pullNumber', 'targetRef', 'mergeBaseSha', 'headSha', 'owner', 'expiresAt', 'generatedDelta'];
+    assertExactKeys(entry, schemaVersion === 2 ? [...entryFields, 'generatedFiles'] : entryFields, label);
     const pullNumber = requiredPositiveInteger(entry.pullNumber, `${label}.pullNumber`);
     if (seenPullNumbers.has(pullNumber)) fail('authorization manifest contains duplicate pull numbers');
     seenPullNumbers.add(pullNumber);
@@ -331,18 +332,22 @@ export function validateAuthorizationManifest(manifest) {
       fail(`${label}.generatedDelta.sha256 must be a lowercase SHA-256 digest`);
     }
 
-    const generatedFiles = canonicalizeAuthorizedRecords(entry.generatedFiles, `${label}.generatedFiles`);
-    const calculatedDelta = calculateGeneratedDelta(generatedFiles);
-    if (
-      calculatedDelta.count !== generatedDelta.count ||
-      calculatedDelta.sha256 !== generatedDelta.sha256
-    ) {
-      fail(`${label} generated file closure does not match its count and digest`);
+    // v3 has no file list to check here; the live decision compares the digest.
+    let generatedFiles = null;
+    if (schemaVersion === 2) {
+      generatedFiles = canonicalizeAuthorizedRecords(entry.generatedFiles, `${label}.generatedFiles`);
+      const calculatedDelta = calculateGeneratedDelta(generatedFiles);
+      if (
+        calculatedDelta.count !== generatedDelta.count ||
+        calculatedDelta.sha256 !== generatedDelta.sha256
+      ) {
+        fail(`${label} generated file closure does not match its count and digest`);
+      }
     }
 
     return { pullNumber, targetRef, mergeBaseSha, headSha, owner: entry.owner, expiresAt, generatedDelta, generatedFiles };
   });
-  return { schemaVersion: 2, repository, owner: manifest.owner, authorizations };
+  return { schemaVersion, repository, owner: manifest.owner, authorizations };
 }
 
 function eventIdentity(event, repository, owner) {
@@ -543,7 +548,7 @@ export function authorizeGeneratedArtifactPullRequest({
   if (
     generatedDelta.count !== authorization.generatedDelta.count ||
     generatedDelta.sha256 !== authorization.generatedDelta.sha256 ||
-    !recordsEqual(generatedFiles, authorization.generatedFiles)
+    (authorization.generatedFiles !== null && !recordsEqual(generatedFiles, authorization.generatedFiles))
   ) {
     fail('generated changes fall outside the base-owned authorized closure');
   }
