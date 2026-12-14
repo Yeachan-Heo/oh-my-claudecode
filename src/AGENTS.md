@@ -112,8 +112,7 @@ This directory contains all TypeScript source code organized into modules:
 #### Adding a New Feature
 
 1. Create feature directory in `features/`
-2. Export from `features/index.ts`
-3. Update `docs/FEATURES.md` with API documentation
+2. Update `docs/FEATURES.md` with API documentation
 
 #### TypeScript Conventions
 
@@ -149,11 +148,9 @@ index.ts
 │   ├── ast-tools.ts
 │   └── python-repl/
 ├── hooks/index.ts → hooks/*/*.ts
-├── features/index.ts
-│   ├── model-routing/
-│   ├── boulder-state/
-│   ├── verification/
-│   └── ...
+├── features/boulder-state/
+├── features/context-injector/
+├── features/session-history-search/
 ├── config/loader.ts
 └── mcp/servers.ts
 ```

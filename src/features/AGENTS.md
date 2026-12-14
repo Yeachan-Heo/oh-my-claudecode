@@ -23,7 +23,6 @@ This directory contains self-contained feature modules that enhance orchestratio
 
 | File | Description |
 |------|-------------|
-| `index.ts` | Re-exports all feature modules |
 | `magic-keywords.ts` | Magic keyword detection (search, analyze, ultrathink) |
 | `continuation-enforcement.ts` | Ensures task completion before stopping |
 | `auto-update.ts` | Silent version checking and updates |
@@ -132,9 +131,8 @@ const config = getCategoryConfig(category);
 #### When Adding a New Feature
 
 1. Create feature directory with `index.ts`, `types.ts`, `constants.ts`
-2. Export from `features/index.ts`
-3. Update `docs/FEATURES.md` with API documentation
-4. Update `docs/AGENTS.md` if architecture changes
+2. Update `docs/FEATURES.md` with API documentation
+3. Update `docs/AGENTS.md` if architecture changes
 
 #### When Modifying State File Paths
 
