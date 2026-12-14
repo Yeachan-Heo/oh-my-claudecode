@@ -947,9 +947,9 @@ export function tokenizePowerShell(src, splitGroups = false, arrayBody = false) 
   return segs;
 }
 
-const target = /[ \t]*(?:\[[\w.+]+(?:\[,*\])?\][ \t]*)*\$(?:[\w:]+|\{[^{}\\`]+\})(?:\.\w+|\[[ \t]*(?:-?\d+|\$[\w:]+)[ \t]*\])*[ \t]*/.source;
+const target = /[ \t]*(?:\[[\p{L}\p{Nd}_.+]+(?:\[,*\])?\][ \t]*)*\$(?:[\p{L}\p{Nd}_:]+|\{[^{}\\`]+\})(?:\.[\p{L}\p{Nd}_]+|\[[ \t]*(?:-?\d+|\$[\p{L}\p{Nd}_:]+)[ \t]*\])*[ \t]*/u.source;
 export const powerShellAssignment = String.raw`(^|[;(\n])(?:${target}(?:,${target})*(?:[+*/%-]|\?\?)?=)+`;
-const endsAssignment = new RegExp(`${powerShellAssignment}[ \\t]*$`);
+const endsAssignment = new RegExp(`${powerShellAssignment}[ \\t]*$`, 'u');
 
 function powerShellBoundaries(s) {
   const n = s.length;

@@ -23,6 +23,7 @@
  */
 
 import { existsSync, readFileSync } from 'fs';
+import process from 'node:process';
 import { readStdin } from './lib/stdin.mjs';
 import { resolveSessionStatePathsForHook } from './lib/state-root.mjs';
 import { ansiValue, mapPowerShellString, powerShellAssignment, tokenizeBash, tokenizePowerShell, walkBashParts, walkParts, wordValue } from './lib/shell-parse.mjs';
@@ -170,7 +171,7 @@ function nativeArguments(text) {
   return words.map(value => `'${value.replaceAll("'", "'\\''")}'`).join(' ');
 }
 
-function normalizePowerShell(command, depth = 0) {
+function normalizePowerShell(command, depth = 0, argumentPosition = false) {
   // Never turn executable subexpressions into literal text at the recursion cap.
   if (depth >= 32) throw new RangeError(TOO_DEEP_LABEL);
   const expression = body => normalizePowerShell(body, depth + 1);
@@ -184,7 +185,6 @@ function normalizePowerShell(command, depth = 0) {
     return `$(${expression(body)})`;
   };
   const blocks = [];
-  let argumentPosition = false;
   function normalizePart({ kind, text, closed }) {
     if (kind === 'native') return nativeArguments(text);
     if (kind === 'group') {
@@ -201,7 +201,7 @@ function normalizePowerShell(command, depth = 0) {
         if (level >= 32) throw new RangeError(TOO_DEEP_LABEL);
         body = body.slice(1, -1).trim();
       }
-      const parts = tokenizePowerShell(body, false, array).filter(part => part.kind !== 'comment');
+      const parts = tokenizePowerShell(body, true, array).filter(part => part.kind !== 'comment');
       // Empty arrays contribute no native arguments, not a placeholder word.
       if ((array || subexpression) && argumentPosition && parts.every(part => part.kind === 'code' && !part.text.trim())) return '';
       // An array collects output from each statement as well as comma lists.
@@ -217,7 +217,11 @@ function normalizePowerShell(command, depth = 0) {
       if (elements && elements.every(item => typeof item !== 'string' || /^\$(?:[\w:]+|\{[\w:]+\})$/.test(item))) {
         // Native binding omits nulls, but not quoted strings or unknown variables.
         const values = elements.filter(item => !argumentPosition || typeof item !== 'string' || !isNullVariable(item))
-          .map(item => typeof item === 'string' ? normalizeVariable(item) : expression(item.text));
+          .map(item => {
+            if (typeof item === 'string') return normalizeVariable(item);
+            // Nested arrays enumerate into the same native argument list.
+            return normalizePowerShell(item.text, depth + 1, argumentPosition);
+          });
         // At a pipeline start (including an assignment RHS), the array is
         // data. Keep substitutions visible without inventing a command.
         return argumentPosition ? values.join(' ') : values.join(',');
@@ -282,7 +286,7 @@ function normalizePowerShell(command, depth = 0) {
     // A code token after a quoted argument can start with a literal dot pathspec.
     // Carry the preceding word across the anchored replacements, then remove it.
     const prefix = argumentPosition ? 'x' : '';
-    const assignments = new RegExp(powerShellAssignment, 'g');
+    const assignments = new RegExp(powerShellAssignment, 'gu');
     return (prefix + translate(text.replace(/\r\n?/g, '\n'))).replace(/(^|[;(\n])[ \t]*(?:return|throw|exit)[ \t]+/gi, '$1 ').replace(
       assignments,
       '$1 ',
@@ -306,7 +310,8 @@ function normalizePowerShell(command, depth = 0) {
     } else {
       let i = value.length - 1;
       while (i >= 0 && /[ \t\r]/.test(value[i])) i--;
-      if (i >= 0) argumentPosition = !';|&(\n'.includes(value[i]);
+      // A grouped redirect destination must retain its slot even for $null.
+      if (i >= 0) argumentPosition = !';|&(\n>'.includes(value[i]);
     }
     return value;
   }).join('');
