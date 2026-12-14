@@ -2474,6 +2474,45 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     expect(result.status, result.stderr).toBe(0);
   });
 
+  it('checks each Windows PATH spelling independently without losing search order', () => {
+    const f = fixture('path-alternatives');
+    const result = runPyCode([
+      'import ntpath, os, runpy, sys, io, json',
+      'sys.argv = sys.argv[1:]',
+      'guard = runpy.run_path(sys.argv[0])',
+      'scan = guard["registered_runtime_files"]',
+      'os.name, os.path, os.sep, os.pathsep = "nt", ntpath, ntpath.sep, ";"',
+      'out = ntpath.normcase("C:/guard/audit.exe")',
+      'data = {"statusLine": {"type": "command", "command": "audit.exe"}}',
+      'scan.__globals__.update(SETTINGS="settings.json", open=lambda *a, **kw: io.StringIO(json.dumps(data)), path_key=ntpath.normcase, written_files=lambda: [("state", out)])',
+      'ntpath.lexists = lambda p: ntpath.normcase(p) in [ntpath.normcase("C:/" + d + "/audit.exe") for d in ("decoy", "real")]',
+      'for first, second in (("Path", "PATH"), ("PATH", "Path")):',
+      '    data["env"] = {first: "C:/decoy", second: "C:/guard;C:/real"}',
+      '    guard["LAST_SCAN"][0] = []  # independent guard sessions',
+      '    hits = scan()',
+      '    assert any(k == guard["SHADOWED"] and ntpath.normcase(p) == out for k, p in hits), hits',
+      '    data["env"][second] = "C:/real;C:/guard"',
+      '    guard["LAST_SCAN"][0] = []',
+      '    assert not any(k == guard["SHADOWED"] for k, p in scan())',
+    ].join('\n'), [GUARD, ...guardArgs(f)]);
+    expect(result.status, result.stderr).toBe(0);
+  });
+
+  it('checks literal extended stream bases before trimming dots or spaces', () => {
+    const f = fixture('literal-stream');
+    const result = runPyCode([
+      'import ntpath, runpy, sys',
+      'sys.argv = sys.argv[1:]',
+      'check = runpy.run_path(sys.argv[0])["stream_colon"]',
+      'check.__globals__["path_key"] = ntpath.normcase',
+      String.raw`for base in (r"\\?\C:\hooks\audit.py.", r"\\?\C:\hooks\audit.py ", r"\\?\UNC\server\share\audit.py."):`,
+      '    check.__globals__["same_file"] = lambda a, b: a == base and b == "alias"',
+      '    assert check(base + ":$STREAM", ["alias"]), base',
+      '    assert not check(base + ":$STREAM", ["other"])',
+    ].join('\n'), [GUARD, ...guardArgs(f)]);
+    expect(result.status, result.stderr).toBe(0);
+  });
+
   it('preserves the volume GUID namespace when comparing stream bases with drive outputs', () => {
     const f = fixture('volume-stream');
     const result = runPyCode([
