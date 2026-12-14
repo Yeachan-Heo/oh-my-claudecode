@@ -5,9 +5,10 @@
  * Regression guard for duplicate command registration (e.g. 'team' registered twice).
  */
 
-import { describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { build } from 'esbuild';
 import { execFileSync } from 'child_process';
-import { readFileSync } from 'fs';
+import { mkdtempSync, readFileSync, rmSync } from 'fs';
 import { join, dirname } from 'path';
 import { fileURLToPath } from 'url';
 
@@ -67,21 +68,45 @@ describe('CLI runtime boot', () => {
     // Should output a semver-like version string
     expect(result.trim()).toMatch(/^\d+\.\d+\.\d+/);
   });
+});
+
+describe('CLI command visibility from source', () => {
+  let dir: string;
+  let entry: string;
+
+  beforeAll(async () => {
+    // PR CI does not rebuild bridge/cli.cjs. Match src/cli's depth for asset lookup.
+    dir = mkdtempSync(join(__dirname, '../../.test-cli-'));
+    entry = join(dir, 'cli.mjs');
+    await build({
+      entryPoints: [CLI_SOURCE],
+      outfile: entry,
+      bundle: true,
+      platform: 'node',
+      format: 'esm',
+      packages: 'external',
+    });
+  });
+
+  afterAll(() => {
+    if (dir) rmSync(dir, { recursive: true, force: true });
+  });
 
   it('omc --help omits hidden internal and unreferenced commands', () => {
-    const result = execFileSync('node', [CLI_ENTRY, '--help'], {
+    const result = execFileSync('node', [entry, '--help'], {
       timeout: 10_000,
       encoding: 'utf-8',
       env: { ...process.env, NODE_NO_WARNINGS: '1' },
     });
 
+    expect(result).toMatch(/^ {2}setup\s/m);
     for (const name of ['info', 'test-prompt', 'update-reconcile', 'interop', 'alias-retirement']) {
       expect(result).not.toMatch(new RegExp(`^  ${name}(\\s|$)`, 'm'));
     }
   });
 
   it('omc info still runs when hidden from help', () => {
-    const result = execFileSync('node', [CLI_ENTRY, 'info'], {
+    const result = execFileSync('node', [entry, 'info'], {
       timeout: 30_000,
       encoding: 'utf-8',
       env: { ...process.env, NODE_NO_WARNINGS: '1' },
@@ -89,7 +114,9 @@ describe('CLI runtime boot', () => {
 
     expect(result).toContain('System Information');
   });
+});
 
+describe('CLI launch flags', () => {
   it('omc --madmax does not throw duplicate command error', () => {
     // --madmax maps to --dangerously-skip-permissions for claude launch.
     // In test env, claude binary isn't available so it may fail for other reasons,
