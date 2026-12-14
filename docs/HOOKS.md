@@ -267,7 +267,6 @@ Fires when a subagent completes.
 | Script | Role | Timeout |
 |--------|------|---------|
 | `subagent-tracker.mjs stop` | Tracks subagent completion | 5s |
-| `verify-deliverables.mjs` | Verifies subagent deliverables | 5s |
 
 With `OMC_JEV_POOL=1`, `subagent-tracker.mjs stop` also releases the agent-pool reservation of the stopped agent: the alive one that carries its `agent_id`, else the oldest alive one of the session that has no `agent_id` recorded, else the oldest alive one, else the oldest pending one; also when the tracker is skipped.
 
