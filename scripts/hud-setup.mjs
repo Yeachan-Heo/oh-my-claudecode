@@ -12,6 +12,9 @@ import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { getClaudeConfigDir } from './lib/config-dir.mjs';
+import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
+
+hardenWindowsExeSearch();
 
 const scriptsDir = dirname(fileURLToPath(import.meta.url));
 const isWindows = process.platform === 'win32';
