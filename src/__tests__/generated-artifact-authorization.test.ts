@@ -1120,13 +1120,12 @@ describe('generated-artifact authorization schema v3', () => {
 
   it('accepts v3 entries without a file list and authorizes the exact closure', () => {
     const v3 = v3ManifestOf(manifest);
-    expect(verifier.validateAuthorizationManifest(v3)).toMatchObject({
-      schemaVersion: 3,
-      authorizations: expect.arrayContaining([expect.objectContaining({ pullNumber: PULL_NUMBER, generatedFiles: null })]),
-    });
+    const normalized = verifier.validateAuthorizationManifest(v3);
+    expect(normalized).toStrictEqual(v3);
 
     const input = authorizedInput();
-    input.manifest = v3 as unknown as Manifest;
+    // The live verifier passes its validated snapshot into the evaluator for revalidation.
+    input.manifest = normalized as unknown as Manifest;
     expect(verifier.evaluateGeneratedArtifactAuthorization(input)).toMatchObject({ allowed: true });
   });
 

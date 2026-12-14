@@ -333,10 +333,10 @@ export function validateAuthorizationManifest(manifest) {
     }
 
     // v3 has no file list to check here; the live decision compares the digest.
-    let generatedFiles = null;
+    const normalized = { pullNumber, targetRef, mergeBaseSha, headSha, owner: entry.owner, expiresAt, generatedDelta };
     if (schemaVersion === 2) {
-      generatedFiles = canonicalizeAuthorizedRecords(entry.generatedFiles, `${label}.generatedFiles`);
-      const calculatedDelta = calculateGeneratedDelta(generatedFiles);
+      normalized.generatedFiles = canonicalizeAuthorizedRecords(entry.generatedFiles, `${label}.generatedFiles`);
+      const calculatedDelta = calculateGeneratedDelta(normalized.generatedFiles);
       if (
         calculatedDelta.count !== generatedDelta.count ||
         calculatedDelta.sha256 !== generatedDelta.sha256
@@ -345,7 +345,7 @@ export function validateAuthorizationManifest(manifest) {
       }
     }
 
-    return { pullNumber, targetRef, mergeBaseSha, headSha, owner: entry.owner, expiresAt, generatedDelta, generatedFiles };
+    return normalized;
   });
   return { schemaVersion, repository, owner: manifest.owner, authorizations };
 }
@@ -548,7 +548,7 @@ export function authorizeGeneratedArtifactPullRequest({
   if (
     generatedDelta.count !== authorization.generatedDelta.count ||
     generatedDelta.sha256 !== authorization.generatedDelta.sha256 ||
-    (authorization.generatedFiles !== null && !recordsEqual(generatedFiles, authorization.generatedFiles))
+    (trustedManifest.schemaVersion === 2 && !recordsEqual(generatedFiles, authorization.generatedFiles))
   ) {
     fail('generated changes fall outside the base-owned authorized closure');
   }
