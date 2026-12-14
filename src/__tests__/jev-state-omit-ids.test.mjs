@@ -93,6 +93,17 @@ function shadowLine(context, point) {
   return readFileSync(path, 'utf8').trim().split('\n').filter(Boolean).map((line) => JSON.parse(line)).find((entry) => entry.point === point);
 }
 
+/** A point whose answer is unused runs its resolver detached, so its line and request land after the hook exits. */
+async function eventually(check) {
+  const deadline = Date.now() + 15_000;
+  let value = check();
+  while (value === undefined && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    value = check();
+  }
+  return value;
+}
+
 /** The state of the last request the stub received for a point's question. */
 function sentState(question) {
   return [...bodies].reverse().find((body) => Object.hasOwn(body.questions ?? {}, question))?.state;
@@ -164,13 +175,13 @@ describe('simplifier-trigger state (code-simplifier.mjs)', () => {
   it('sends cwd without the variable, as before', async () => {
     const context = makeContext();
     await runHook(context, 'code-simplifier.mjs', simplifierStop(context), 'simplifier-trigger');
-    expect(sentState('simplification_worthy')).toHaveProperty('cwd', context.cwd);
+    expect(await eventually(() => sentState('simplification_worthy'))).toHaveProperty('cwd', context.cwd);
   }, 60_000);
 
   it('leaves cwd out of the state with the variable, and keeps it in the log line with OMC_JEV_LOG_CONTEXT=1', async () => {
     const context = makeContext();
     await runHook(context, 'code-simplifier.mjs', simplifierStop(context), 'simplifier-trigger', { OMC_JEV_STATE_OMIT_IDS: 'true', OMC_JEV_LOG_CONTEXT: '1' });
-    const line = shadowLine(context, 'simplifier-trigger');
+    const line = await eventually(() => shadowLine(context, 'simplifier-trigger'));
     expect(line.state).toMatchObject({ source: 'code-simplifier-stop', files: ['src/sample.ts'] });
     expect(line.state).not.toHaveProperty('cwd');
     expect(line.cwd).toBe(context.cwd);
