@@ -37,20 +37,6 @@ Plan-scoped wisdom capture for learnings, decisions, issues, and problems.
 
 **API:** `initPlanNotepad()`, `addLearning()`, `addDecision()`, `addIssue()`, `addProblem()`, `getWisdomSummary()`, `readPlanWisdom()`
 
-## Delegation Categories
-
-Semantic task categorization that auto-maps to model tier, temperature, and thinking budget.
-
-| Category | Tier | Temperature | Thinking | Use For |
-|----------|------|-------------|----------|---------|
-| `visual-engineering` | HIGH | 0.7 | high | UI/UX, frontend, design systems |
-| `ultrabrain` | HIGH | 0.3 | max | Complex reasoning, architecture, deep debugging |
-| `artistry` | MEDIUM | 0.9 | medium | Creative solutions, brainstorming |
-| `quick` | LOW | 0.1 | low | Simple lookups, basic operations |
-| `writing` | MEDIUM | 0.5 | medium | Documentation, technical writing |
-
-**Auto-detection:** Categories detect from prompt keywords automatically.
-
 ## Directory Diagnostics Tool
 
 Project-level type checking via `lsp_diagnostics_directory` tool.

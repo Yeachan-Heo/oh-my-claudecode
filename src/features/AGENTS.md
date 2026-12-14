@@ -8,11 +8,9 @@ Core feature modules for oh-my-claudecode - model routing, state management, ver
 ## Purpose
 
 This directory contains self-contained feature modules that enhance orchestration:
-- **model-routing/** - Smart routing to Haiku/Sonnet/Opus based on task complexity
 - **boulder-state/** - Plan state persistence and tracking
 - **verification/** - Reusable verification protocol
 - **notepad-wisdom/** - Plan-scoped learnings, decisions, issues
-- **delegation-categories/** - Semantic task categorization
 - **task-decomposer/** - Task breakdown for parallel execution
 - **state-manager/** - Standardized state file management
 - **context-injector/** - Context enhancement injection
@@ -33,11 +31,9 @@ This directory contains self-contained feature modules that enhance orchestratio
 
 | Directory | Purpose |
 |-----------|---------|
-| `model-routing/` | Intelligent model selection based on complexity |
 | `boulder-state/` | Plan state and progress persistence |
 | `verification/` | Verification protocol with evidence tracking |
 | `notepad-wisdom/` | Plan-scoped knowledge capture |
-| `delegation-categories/` | Task categorization for model/temp selection |
 | `task-decomposer/` | Task breakdown for parallelization |
 | `state-manager/` | Standardized state file locations |
 | `context-injector/` | Context enhancement for prompts |
@@ -48,23 +44,6 @@ This directory contains self-contained feature modules that enhance orchestratio
 ## For AI Agents
 
 ### Working In This Directory
-
-#### Model Routing
-
-Routes tasks to optimal model based on complexity signals:
-
-```typescript
-import { routeToModel, extractComplexitySignals } from './model-routing';
-
-const signals = extractComplexitySignals(prompt);
-const model = routeToModel(signals); // 'haiku' | 'sonnet' | 'opus'
-```
-
-**Signal types:**
-- Code complexity (LOC, cyclomatic complexity)
-- Task keywords (debug, refactor, implement)
-- File count and scope
-- Error/risk indicators
 
 #### Boulder State
 
@@ -114,18 +93,6 @@ addDecision('my-plan', 'Using JWT for authentication');
 
 **Location:** `.omc/notepads/{plan-name}/`
 
-#### Delegation Categories
-
-Semantic categorization for model selection:
-
-```typescript
-import { categorizeTask, getCategoryConfig } from './delegation-categories';
-
-const category = categorizeTask(prompt); // 'ultrabrain' | 'visual-engineering' | etc.
-const config = getCategoryConfig(category);
-// { tier: 'HIGH', temperature: 0.3, thinking: 'max' }
-```
-
 ### Modification Checklist
 
 #### When Adding a New Feature
@@ -172,11 +139,9 @@ npm test -- --grep "features"
 
 | Feature | Purpose | State Location |
 |---------|---------|----------------|
-| model-routing | Smart model selection | N/A (stateless) |
 | boulder-state | Plan progress tracking | `.omc/state/boulder.json` |
 | verification | Evidence-based verification | In-memory |
 | notepad-wisdom | Knowledge capture | `.omc/notepads/` |
-| delegation-categories | Task categorization | N/A (stateless) |
 | task-decomposer | Parallelization | In-memory |
 | state-manager | File path standardization | `.omc/state/`, `~/.omc/state/` |
 | context-injector | Prompt enhancement | In-memory |
