@@ -870,6 +870,10 @@ function variableEnd(s, start) {
 // PowerShell stops interpreting native arguments until a pipe or line break.
 function nativeEnd(s, i) {
   if (!s.startsWith('--%', i) || !i || !/[ \t]/.test(s[i - 1]) || !/[ \t]/.test(s[i + 3])) return i;
+  // An odd backtick run quotes the whitespace into the preceding argument.
+  let start = i - 1;
+  while (s[start - 1] === '`') start--;
+  if ((i - 1 - start) % 2) return i;
   let end = i + 3;
   while (end < s.length && !/[|\r\n]/.test(s[end])) end++;
   return end;
