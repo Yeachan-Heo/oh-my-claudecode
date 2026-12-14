@@ -27,7 +27,6 @@ const NODE = process.execPath;
 const SECURE_MARKER_SUPPORTED = true;
 const CONCURRENT_RESTORE_HELPERS: Array<[string, string, boolean]> = [
   ['installed', join(__dirname, '..', '..', 'scripts', 'lib', 'precompact-restore.mjs'), true],
-  ['template', join(__dirname, '..', '..', 'templates', 'hooks', 'lib', 'precompact-restore.mjs'), true],
   ['dist', join(__dirname, '..', '..', 'dist', 'hooks', 'pre-compact', 'restore.js'), false],
 ].filter(([label]) => label !== 'dist' || process.env.OMC_PRECOMPACT_DIST_INTERLEAVINGS === '1') as Array<[string, string, boolean]>;
 
@@ -476,7 +475,6 @@ describe('session-start.mjs PreCompact checkpoint restore (issue #3730)', () => 
 
   it.each([
     ['installed', join(__dirname, '..', '..', 'scripts', 'lib', 'precompact-restore.mjs')],
-    ['template', join(__dirname, '..', '..', 'templates', 'hooks', 'lib', 'precompact-restore.mjs')],
   ])('rejects a same-path %s checkpoint replacement between prepare and claim', async (_label, helperPath) => {
     const sessionId = `prepare-replace-${_label}`;
     const checkpoint = writeCheckpoint(project, new Date(Date.now() - 2_000).toISOString(), { session_id: sessionId });
@@ -643,7 +641,6 @@ process.stdout.write(JSON.stringify(restorePreCompactCheckpoint(process.env.OMC_
 
   it.each([
     ['installed', join(__dirname, '..', '..', 'scripts', 'lib', 'precompact-restore.mjs'), true],
-    ['template', join(__dirname, '..', '..', 'templates', 'hooks', 'lib', 'precompact-restore.mjs'), true],
     ['dist', join(__dirname, '..', '..', 'dist', 'hooks', 'pre-compact', 'restore.js'), false],
   ])('uses mtime to advance equal-created-at checkpoints in the %s helper', (_label, helperPath, usesOmcRoot) => {
     if (!SECURE_MARKER_SUPPORTED) return;
@@ -982,7 +979,9 @@ process.stdout.write(JSON.stringify(restorePreCompactCheckpoint(process.env.OMC_
 // Template/installed parity: both self-contained helper copies must reject
 // the same traversal and TOCTOU payloads.
 describe('precompact-restore helper parity (issue #3730 security)', () => {
-  const TEMPLATE_HELPER = join(__dirname, '..', '..', 'templates', 'hooks', 'lib', 'precompact-restore.mjs');
+  // The standalone copy is the same scripts/lib file the installer copies into hooks/lib,
+  // so the template-labelled cases exercise that one file.
+  const TEMPLATE_HELPER = join(__dirname, '..', '..', 'scripts', 'lib', 'precompact-restore.mjs');
   const INSTALLED_HELPER = join(__dirname, '..', '..', 'scripts', 'lib', 'precompact-restore.mjs');
 
   let tempDir: string;

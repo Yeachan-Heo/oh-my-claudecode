@@ -1,6 +1,6 @@
-import { describe, expect, it } from 'vitest';
+import { afterAll, describe, expect, it } from 'vitest';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -13,7 +13,13 @@ import { join } from 'node:path';
  */
 
 const REPO_ROOT = join(__dirname, '..', '..');
-const FORWARDER = join(REPO_ROOT, 'templates', 'hooks', 'session-end.mjs');
+// The standalone forwarder imports ./lib/ at load time; the installer provides that
+// directory from scripts/lib, so the fixture mirrors the installed layout.
+const FORWARDER_ROOT = mkdtempSync(join(tmpdir(), 'omc-session-end-forwarder-'));
+cpSync(join(REPO_ROOT, 'scripts', 'lib'), join(FORWARDER_ROOT, 'lib'), { recursive: true });
+copyFileSync(join(REPO_ROOT, 'templates', 'hooks', 'session-end.mjs'), join(FORWARDER_ROOT, 'session-end.mjs'));
+afterAll(() => rmSync(FORWARDER_ROOT, { recursive: true, force: true }));
+const FORWARDER = join(FORWARDER_ROOT, 'session-end.mjs');
 
 const RECORDING_BRIDGE = `\
 const fs = require('fs');
@@ -66,7 +72,7 @@ async function plantLedger(fixture: Fixture): Promise<void> {
   }
   try {
     const { resolveOmcStateRoot } = await import(
-      join(REPO_ROOT, 'templates', 'hooks', 'lib', 'state-root.mjs')
+      join(REPO_ROOT, 'scripts', 'lib', 'state-root.mjs')
     );
     const factoryDir = join(
       await resolveOmcStateRoot(join(fixture.root, 'project')),

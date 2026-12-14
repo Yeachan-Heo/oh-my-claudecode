@@ -1,17 +1,23 @@
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { afterAll, describe, it, expect, beforeEach, afterEach } from "vitest";
 import { execFileSync } from "child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "fs";
+import { copyFileSync, cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { dirname, join } from "path";
 import { fileURLToPath } from "url";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
+// The standalone template imports ./lib/ at load time; the installer provides that
+// directory from scripts/lib, so the fixture mirrors the installed layout.
+const STANDALONE_HOOKS_ROOT = mkdtempSync(join(tmpdir(), "omc-session-start-standalone-"));
+cpSync(join(__dirname, "..", "..", "scripts", "lib"), join(STANDALONE_HOOKS_ROOT, "lib"), { recursive: true });
+copyFileSync(join(__dirname, "..", "..", "templates", "hooks", "session-start.mjs"), join(STANDALONE_HOOKS_ROOT, "session-start.mjs"));
+afterAll(() => rmSync(STANDALONE_HOOKS_ROOT, { recursive: true, force: true }));
 const NODE = process.execPath;
 const HOOK_SCRIPTS: Array<[string, string]> = [
   ["plugin", join(__dirname, "..", "..", "scripts", "session-start.mjs")],
   [
     "template",
-    join(__dirname, "..", "..", "templates", "hooks", "session-start.mjs"),
+    join(STANDALONE_HOOKS_ROOT, "session-start.mjs"),
   ],
 ];
 const TRUNCATION_NOTICE = "[truncated to preserve SessionStart context budget]";

@@ -8,6 +8,7 @@ import { provisionStandaloneStateLockBridge } from '../../src/installer/index.js
 
 const root = process.cwd();
 const installedHooks = mkdtempSync(join(tmpdir(), 'omc-keyword-installed-hooks-'));
+cpSync(join(root, 'scripts', 'lib'), join(installedHooks, 'lib'), { recursive: true });
 cpSync(join(root, 'templates', 'hooks'), installedHooks, { recursive: true });
 provisionStandaloneStateLockBridge(root, join(installedHooks, 'lib', 'state-lock.mjs'));
 afterAll(() => rmSync(installedHooks, { recursive: true, force: true }));

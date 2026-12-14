@@ -20,6 +20,7 @@ import { isShortRalphFollowupRequest, isShortTeamFollowupRequest } from '../team
 const root = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const WORK_ROOT = mkdtempSync(join(tmpdir(), 'keyword-detector-linear-'));
 cpSync(join(root, 'scripts'), join(WORK_ROOT, 'scripts'), { recursive: true });
+cpSync(join(root, 'scripts', 'lib'), join(WORK_ROOT, 'hooks', 'lib'), { recursive: true });
 cpSync(join(root, 'templates', 'hooks'), join(WORK_ROOT, 'hooks'), { recursive: true });
 provisionStandaloneStateLockBridge(root, join(WORK_ROOT, 'hooks', 'lib', 'state-lock.mjs'));
 afterAll(() => rmSync(WORK_ROOT, { recursive: true, force: true }));
@@ -325,7 +326,6 @@ describe('keyword detector rewritten patterns match the earlier ones', () => {
 
 describe.each([
   ['plugin', join(root, 'scripts', 'lib', 'workflow-profile-runtime.mjs')],
-  ['standalone template', join(root, 'templates', 'hooks', 'lib', 'workflow-profile-runtime.mjs')],
 ])('%s workflow invocation parser', (_name, libraryPath) => {
   it('reads the workflow name and task as before', async () => {
     const { parseWorkflowInvocation } = await import(pathToFileURL(libraryPath).href) as {

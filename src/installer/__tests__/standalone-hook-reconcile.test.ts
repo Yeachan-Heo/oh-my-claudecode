@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { existsSync, lstatSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 
@@ -50,18 +50,29 @@ function shippedStandaloneHookPayload(filename: string, location: 'hooks' | 'hoo
     return readFileSync(join(process.cwd(), 'templates', 'hooks', filename), 'utf-8');
   }
 
-  if (filename === 'config-dir.mjs' || filename === 'config-dir.sh') {
-    return readFileSync(join(process.cwd(), 'scripts', 'lib', filename), 'utf-8');
+  if (filename === 'state-lock.mjs') {
+    return readFileSync(join(process.cwd(), 'templates', 'hooks', 'lib', filename), 'utf-8');
   }
-  return readFileSync(join(process.cwd(), 'templates', 'hooks', 'lib', filename), 'utf-8');
+  return readFileSync(join(process.cwd(), 'scripts', 'lib', filename), 'utf-8');
 }
 
-function listTemplateHookLibPayload(): string[] {
-  const templatesLibDir = join(process.cwd(), 'templates', 'hooks', 'lib');
-  return readdirSync(templatesLibDir)
-    .filter(filename => statSync(join(templatesLibDir, filename)).isFile())
-    .sort();
-}
+// Shared helpers the installer copies from scripts/lib into hooks/lib.
+const STANDALONE_HOOK_LIB_FILES = [
+  'atomic-write.mjs',
+  'bounded-git-timeout.mjs',
+  'cache-occupancy.mjs',
+  'config-dir.mjs',
+  'model-routing-override-message.mjs',
+  'precompact-publisher.mjs',
+  'precompact-restore.mjs',
+  'skill-entitlements.mjs',
+  'state-root.mjs',
+  'stdin.mjs',
+  'utf8-bom.mjs',
+  'windows-search.mjs',
+  'workflow-profile-runtime.mjs',
+  'workflow-stage-prompts.mjs',
+];
 
 describe('install() standalone hook reconciliation', () => {
   beforeEach(() => {
@@ -136,26 +147,18 @@ describe('install() standalone hook reconciliation', () => {
     expect(readFileSync(join(testClaudeDir, 'hooks', 'code-simplifier.mjs'), 'utf-8')).toContain('Code Simplifier');
   });
 
-  it('mirrors the complete standalone templates/hooks/lib payload', async () => {
-    const templatesLibDir = join(process.cwd(), 'templates', 'hooks', 'lib');
-    const futureHelper = `future-helper-${process.pid}.mjs`;
-    const futureHelperPath = join(templatesLibDir, futureHelper);
+  it('copies the complete standalone hooks/lib helper set from scripts/lib', async () => {
+    const { install } = await loadInstaller();
+    const result = install({
+      force: true,
+      skipClaudeCheck: true,
+    });
 
-    writeFileSync(futureHelperPath, 'export const futureHelper = true;\n');
-    try {
-      const { install } = await loadInstaller();
-      const result = install({
-        force: true,
-        skipClaudeCheck: true,
-      });
-
-      expect(result.success).toBe(true);
-      for (const filename of listTemplateHookLibPayload()) {
-        expect(existsSync(join(testClaudeDir, 'hooks', 'lib', filename)), filename).toBe(true);
-      }
-      expect(readFileSync(join(testClaudeDir, 'hooks', 'lib', futureHelper), 'utf-8')).toBe('export const futureHelper = true;\n');
-    } finally {
-      rmSync(futureHelperPath, { force: true });
+    expect(result.success).toBe(true);
+    for (const filename of STANDALONE_HOOK_LIB_FILES) {
+      expect(readFileSync(join(testClaudeDir, 'hooks', 'lib', filename))).toEqual(
+        readFileSync(join(process.cwd(), 'scripts', 'lib', filename)),
+      );
     }
   });
 

@@ -40,7 +40,7 @@ describe('canonical workflow stage prompt serialization', () => {
     );
     expect(prompt).not.toContain('prompt=REQUIREMENTS ANALYSIS for:');
     expect(readFileSync(join(root, 'scripts/lib/workflow-stage-prompts.mjs'), 'utf8')).toBe(
-      readFileSync(join(root, 'templates/hooks/lib/workflow-stage-prompts.mjs'), 'utf8'),
+      readFileSync(join(root, 'scripts/lib/workflow-stage-prompts.mjs'), 'utf8'),
     );
     const builder = readFileSync(join(root, 'scripts/build-workflow-stage-prompts.mjs'), 'utf8');
     expect(builder).toContain('serialized.includes(taskToken)');
@@ -77,6 +77,7 @@ function fixture(kind) {
   let hook = pluginHook;
   if (kind === 'installed-template') {
     const hooks = join(dir, 'installed-hooks');
+    cpSync(join(root, 'scripts', 'lib'), join(hooks, 'lib'), { recursive: true });
     cpSync(join(root, 'templates', 'hooks'), hooks, { recursive: true });
     provisionStandaloneStateLockBridge(root, join(hooks, 'lib', 'state-lock.mjs'));
     hook = join(hooks, 'persistent-mode.mjs');
@@ -1431,7 +1432,7 @@ describe.each(['plugin', 'installed-template'])('workflow profile stop transitio
 describe('workflow profile shipped hook parity', () => {
   it('uses identical runtime helper payloads for plugin and installed-template execution', () => {
     const pluginHelper = readFileSync(join(root, 'scripts', 'lib', 'workflow-profile-runtime.mjs'), 'utf8');
-    const templateHelper = readFileSync(join(root, 'templates', 'hooks', 'lib', 'workflow-profile-runtime.mjs'), 'utf8');
+    const templateHelper = readFileSync(join(root, 'scripts', 'lib', 'workflow-profile-runtime.mjs'), 'utf8');
     for (const contractTerm of ['selectWorkflowProfile', 'createWorkflowState', 'advanceWorkflowOnStop', 'profileHash', 'pipelineTracking', 'completionObservations', 'O_NOFOLLOW', '/proc/self/fd']) {
       expect(pluginHelper).toContain(contractTerm);
       expect(templateHelper).toContain(contractTerm);

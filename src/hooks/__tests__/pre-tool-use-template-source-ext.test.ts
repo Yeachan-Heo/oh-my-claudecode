@@ -1,6 +1,6 @@
-import { describe, expect, it } from 'vitest';
+import { afterAll, describe, expect, it } from 'vitest';
 import { execFileSync, spawnSync } from 'child_process';
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync } from 'fs';
+import { copyFileSync, cpSync, mkdirSync, mkdtempSync, rmSync, symlinkSync } from 'fs';
 import { tmpdir } from 'os';
 import { dirname, join, resolve } from 'path';
 import { fileURLToPath } from 'url';
@@ -8,7 +8,13 @@ import { isAllowedPath, isTempOrScratchpadPath } from '../omc-orchestrator/index
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
-const hookScript = resolve(__dirname, '../../../templates/hooks/pre-tool-use.mjs');
+// The standalone template imports ./lib/ at load time; the installer provides that
+// directory from scripts/lib, so the fixture mirrors the installed layout.
+const STANDALONE_ROOT = mkdtempSync(join(tmpdir(), 'omc-pre-tool-standalone-'));
+cpSync(resolve(__dirname, '../../../scripts/lib'), join(STANDALONE_ROOT, 'lib'), { recursive: true });
+copyFileSync(resolve(__dirname, '../../../templates/hooks/pre-tool-use.mjs'), join(STANDALONE_ROOT, 'pre-tool-use.mjs'));
+afterAll(() => rmSync(STANDALONE_ROOT, { recursive: true, force: true }));
+const hookScript = join(STANDALONE_ROOT, 'pre-tool-use.mjs');
 
 function runPreToolUseHookRaw(
   tool_name: string,

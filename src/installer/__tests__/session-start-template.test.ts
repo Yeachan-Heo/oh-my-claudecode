@@ -11,6 +11,7 @@ import { publishCacheOccupancy } from '../../../scripts/lib/cache-occupancy.mjs'
 const REPO_ROOT = resolve(join(__dirname, '..', '..', '..'));
 const TEMPLATE_ROOT = mkdtempSync(join(tmpdir(), 'omc-session-start-template-'));
 const TEMPLATE_HOOKS_ROOT = join(TEMPLATE_ROOT, 'hooks');
+cpSync(join(REPO_ROOT, 'scripts', 'lib'), join(TEMPLATE_HOOKS_ROOT, 'lib'), { recursive: true });
 cpSync(join(REPO_ROOT, 'templates', 'hooks'), TEMPLATE_HOOKS_ROOT, { recursive: true });
 copyFileSync(join(REPO_ROOT, 'package.json'), join(TEMPLATE_ROOT, 'package.json'));
 const STATE_LOCK_PATH = join(TEMPLATE_HOOKS_ROOT, 'lib', 'state-lock.mjs');

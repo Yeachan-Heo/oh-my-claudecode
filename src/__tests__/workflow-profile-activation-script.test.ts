@@ -12,6 +12,7 @@ const ROOT = process.cwd();
 const NODE = process.execPath;
 const TEMPLATE_FIXTURE_ROOT = mkdtempSync(join(tmpdir(), 'omc-workflow-template-'));
 const TEMPLATE_HOOK_ROOT = join(TEMPLATE_FIXTURE_ROOT, 'hooks');
+cpSync(join(ROOT, 'scripts', 'lib'), join(TEMPLATE_HOOK_ROOT, 'lib'), { recursive: true });
 cpSync(join(ROOT, 'templates', 'hooks'), TEMPLATE_HOOK_ROOT, { recursive: true });
 provisionStandaloneStateLockBridge(ROOT, join(TEMPLATE_HOOK_ROOT, 'lib', 'state-lock.mjs'));
 const HOOKS = [
@@ -258,7 +259,7 @@ describe('workflow profile activation hook fixtures (#3487)', () => {
       const [esm, cjs, template] = await Promise.all([
         import(pathToFileURL(join(ROOT, 'scripts', 'lib', 'state-root.mjs')).href),
         import(pathToFileURL(join(ROOT, 'scripts', 'lib', 'state-root.cjs')).href),
-        import(pathToFileURL(join(ROOT, 'templates', 'hooks', 'lib', 'state-root.mjs')).href),
+        import(pathToFileURL(join(ROOT, 'scripts', 'lib', 'state-root.mjs')).href),
       ]);
       for (const directory of [project, nested, linked]) {
         const expected = getOmcRoot(directory);

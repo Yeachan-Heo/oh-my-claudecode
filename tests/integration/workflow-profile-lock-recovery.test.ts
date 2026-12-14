@@ -14,6 +14,7 @@ import { provisionStandaloneStateLockBridge } from '../../src/installer/index.js
 const root = process.cwd();
 const created: string[] = [];
 const installedHooks = mkdtempSync(join(tmpdir(), 'omc-lock-installed-hooks-'));
+cpSync(join(root, 'scripts', 'lib'), join(installedHooks, 'lib'), { recursive: true });
 cpSync(join(root, 'templates', 'hooks'), installedHooks, { recursive: true });
 provisionStandaloneStateLockBridge(root, join(installedHooks, 'lib', 'state-lock.mjs'));
 const modules = [
