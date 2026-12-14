@@ -22,35 +22,15 @@ _Don't learn Claude Code. Just use OMC._
 
 ---
 
-## Core Maintainers
-
-| Role           | Name        | GitHub                                         |
-| -------------- | ----------- | ---------------------------------------------- |
-| Creator & Lead | Yeachan Heo | [@Yeachan-Heo](https://github.com/Yeachan-Heo) |
-
-## Ambassadors
-
-| Name       | GitHub                                           |
-| ---------- | ------------------------------------------------ |
-| Sigrid Jin | [@sigridjineth](https://github.com/sigridjineth) |
-
-## Document Specialists
-
-| Name    | GitHub                                 |
-| ------- | -------------------------------------- |
-| devswha | [@devswha](https://github.com/devswha) |
-
-## Top Collaborators
-
-| Name           | GitHub                                         | Commits |
-| -------------- | ---------------------------------------------- | ------- |
-| JunghwanNA     | [@shaun0927](https://github.com/shaun0927)     | 65      |
-| riftzen-bit    | [@riftzen-bit](https://github.com/riftzen-bit) | 52      |
-| Seunggwan Song | [@Nathan-Song](https://github.com/Nathan-Song) | 20      |
-| BLUE           | [@blue-int](https://github.com/blue-int)       | 20      |
-| Junho Yeo      | [@junhoyeo](https://github.com/junhoyeo)       | 15      |
-
 ## Quick Start
+
+**Requirements**
+
+- [Claude Code](https://docs.anthropic.com/claude-code) CLI
+- Claude Max/Pro subscription OR Anthropic API key
+- [Node.js](https://nodejs.org/) 20 through 26 (see `engines` in `package.json`)
+- `jq` (needed by `/omc-setup`)
+- `git`: run inside a git repository, or in a directory with an `.omc-workspace` marker; without one, SessionStart skips its state setup
 
 **Step 1: Install**
 
@@ -73,12 +53,7 @@ If you prefer the npm CLI/runtime path instead of the marketplace flow:
 npm i -g oh-my-claude-sisyphus@latest
 ```
 
-> **Known npm warning:** npm may print `deprecated prebuild-install@7.1.3` during the CLI install.
-> This currently comes from the upstream `better-sqlite3` native-addon dependency
-> (`better-sqlite3 -> prebuild-install`); `prebuild-install@7.1.3` is still the latest
-> published version, so there is no safe repo-side dependency bump or override to remove
-> the warning yet. The warning is tracked in [#2913](https://github.com/Yeachan-Heo/oh-my-claudecode/issues/2913)
-> and does not by itself mean the OMC CLI install failed.
+npm may print a `deprecated prebuild-install@7.1.3` warning during this install; it does not mean the install failed. See [REFERENCE.md](./docs/REFERENCE.md#terminal-cli).
 
 **Step 2: Setup**
 
@@ -137,6 +112,34 @@ If you're uncertain about requirements, have a vague idea, or want to micromanag
 ```
 
 The deep interview uses Socratic questioning to clarify your thinking before any code is written. It exposes hidden assumptions and measures clarity across weighted dimensions, ensuring you know exactly what to build before execution begins.
+
+## Core Maintainers
+
+| Role           | Name        | GitHub                                         |
+| -------------- | ----------- | ---------------------------------------------- |
+| Creator & Lead | Yeachan Heo | [@Yeachan-Heo](https://github.com/Yeachan-Heo) |
+
+## Ambassadors
+
+| Name       | GitHub                                           |
+| ---------- | ------------------------------------------------ |
+| Sigrid Jin | [@sigridjineth](https://github.com/sigridjineth) |
+
+## Document Specialists
+
+| Name    | GitHub                                 |
+| ------- | -------------------------------------- |
+| devswha | [@devswha](https://github.com/devswha) |
+
+## Top Collaborators
+
+| Name           | GitHub                                         | Commits |
+| -------------- | ---------------------------------------------- | ------- |
+| JunghwanNA     | [@shaun0927](https://github.com/shaun0927)     | 65      |
+| riftzen-bit    | [@riftzen-bit](https://github.com/riftzen-bit) | 52      |
+| Seunggwan Song | [@Nathan-Song](https://github.com/Nathan-Song) | 20      |
+| BLUE           | [@blue-int](https://github.com/blue-int)       | 20      |
+| Junho Yeo      | [@junhoyeo](https://github.com/junhoyeo)       | 15      |
 
 ## Team Mode (Recommended)
 
@@ -572,9 +575,6 @@ See `scripts/openclaw-gateway-demo.mjs` for a reference gateway that relays Open
 ---
 
 ## Requirements
-
-- [Claude Code](https://docs.anthropic.com/claude-code) CLI
-- Claude Max/Pro subscription OR Anthropic API key
 
 ### Platform & tmux
 
