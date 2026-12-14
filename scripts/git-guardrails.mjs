@@ -201,20 +201,21 @@ function normalizePowerShell(command, depth = 0, argumentPosition = false) {
         if (level >= 32) throw new RangeError(TOO_DEEP_LABEL);
         body = body.slice(1, -1).trim();
       }
-      const parts = tokenizePowerShell(body, true, array).filter(part => part.kind !== 'comment');
+      const collectsOutput = array || subexpression;
+      const parts = tokenizePowerShell(body, true, collectsOutput).filter(part => part.kind !== 'comment');
       // Empty arrays contribute no native arguments, not a placeholder word.
-      if ((array || subexpression) && argumentPosition && parts.every(part => part.kind === 'code' && !part.text.trim())) return '';
-      // An array collects output from each statement as well as comma lists.
+      if (collectsOutput && argumentPosition && parts.every(part => part.kind === 'code' && !part.text.trim())) return '';
+      // Both @() and $() collect statement output as well as comma lists.
       // Keep variable slots in order; leave executable expressions to the walker.
       const quoted = parts.filter(part => ['single', 'double', 'here-single', 'here-double'].includes(part.kind));
       const commaList = parts.some(part => part.kind === 'code' && part.text.includes(','));
-      const elements = (array || commaList || isNullVariable(body)) && parts.flatMap(part => {
+      const elements = (collectsOutput || commaList || isNullVariable(body)) && parts.flatMap(part => {
         if (part.kind !== 'code') return [part];
         // Paired backticks are literal; only an unpaired one continues a line.
         const code = part.text.replace(/``|`(?:\r\n?|\n)/g, token => token === '``' ? token : '');
         return code.split(/[\s,;]+/).filter(Boolean);
       });
-      if (elements && elements.every(item => typeof item !== 'string' || /^\$(?:[\w:]+|\{[\w:]+\})$/.test(item))) {
+      if (elements && elements.every(item => typeof item !== 'string' || /^\$(?:[\p{L}\p{Nd}_:]+|\{[\p{L}\p{Nd}_:]+\})$/u.test(item))) {
         // Native binding omits nulls, but not quoted strings or unknown variables.
         const values = elements.filter(item => !argumentPosition || typeof item !== 'string' || !isNullVariable(item))
           .map(item => {
