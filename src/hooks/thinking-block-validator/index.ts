@@ -43,6 +43,7 @@ function isThinkingPartType(type: string): boolean {
   return (THINKING_PART_TYPES as readonly string[]).includes(type);
 }
 
+/** @deprecated no replacement; removal in the next major */
 export function isExtendedThinkingModel(modelID: string): boolean {
   if (!modelID) return false;
   const lower = modelID.toLowerCase();
@@ -58,12 +59,14 @@ export function isExtendedThinkingModel(modelID: string): boolean {
   );
 }
 
+/** @deprecated no replacement; removal in the next major */
 export function hasContentParts(parts: MessagePart[]): boolean {
   if (!parts || parts.length === 0) return false;
 
   return parts.some((part: MessagePart) => isContentPartType(part.type));
 }
 
+/** @deprecated no replacement; removal in the next major */
 export function startsWithThinkingBlock(parts: MessagePart[]): boolean {
   if (!parts || parts.length === 0) return false;
 
@@ -71,6 +74,7 @@ export function startsWithThinkingBlock(parts: MessagePart[]): boolean {
   return isThinkingPartType(firstPart.type);
 }
 
+/** @deprecated no replacement; removal in the next major */
 export function findPreviousThinkingContent(
   messages: MessageWithParts[],
   currentIndex: number,
@@ -97,6 +101,7 @@ export function findPreviousThinkingContent(
   return "";
 }
 
+/** @deprecated no replacement; removal in the next major */
 export function prependThinkingBlock(
   message: MessageWithParts,
   thinkingContent: string,
@@ -117,6 +122,7 @@ export function prependThinkingBlock(
   message.parts.unshift(thinkingPart);
 }
 
+/** @deprecated no replacement; removal in the next major */
 export function validateMessage(
   message: MessageWithParts,
   messages: MessageWithParts[],
@@ -153,6 +159,7 @@ export function validateMessage(
   return { valid: true, fixed: false };
 }
 
+/** @deprecated no replacement; removal in the next major */
 export function createThinkingBlockValidatorHook(): MessagesTransformHook {
   return {
     "experimental.chat.messages.transform": async (_input, output) => {
@@ -196,6 +203,7 @@ export function createThinkingBlockValidatorHook(): MessagesTransformHook {
   };
 }
 
+/** @deprecated no replacement; removal in the next major */
 export function validateMessages(
   messages: MessageWithParts[],
   modelID: string,
@@ -210,6 +218,7 @@ export function validateMessages(
   return results;
 }
 
+/** @deprecated no replacement; removal in the next major */
 export function getValidationStats(results: ValidationResult[]): {
   total: number;
   valid: number;
