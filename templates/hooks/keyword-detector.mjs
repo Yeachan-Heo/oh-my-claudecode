@@ -394,7 +394,7 @@ function omcRuHasHelpIntent(text, modeOffset = text.length) {
 const OMC_RU_IMPERATIVE_PATTERN = /(?<![\p{L}\p{N}_])(?:сделай|делай|доделай|доведи|доводи|добей|дожми|запусти|запускай|включи|включай|начни|начинай|давай|проведи|разбери|составь|поставь|заведи|оформи|работай|продолжай|реализуй|собери|напиши|почини|исправь|построй|используй|юзай|стартуй|активируй|подключи|вруби|возьми|веди|отмени|останови|выключи|отключи|сбрось|прекрати|заверши|стоп|запили|чини|жми|гони|го|поехали|создай|разработай|настрой|перенеси|сверстай|переведи|перепиши|зафиксируй|сравни)(?:те)?(?![\p{L}\p{N}_])/u;
 const OMC_RU_POLITE_PATTERN = /(?<![\p{L}\p{N}_])(?:можешь|можете|сможешь|сможете|мог(?:ла|ли)?\s+бы)(?![\p{L}\p{N}_])/u;
 const OMC_RU_REPORT_PATTERN = /(?:\sи\s+|,\s*)(?:объясни|расскажи)(?:те)?(?=[\s,])/u;
-const OMC_RU_SENTENCE_BREAK = /[.!?;\n…]/u;
+const OMC_RU_SENTENCE_BREAK = /[.!?？;\n…]/u;
 
 // A clause or sentence around [start, end): it stops at a break character, or
 // OMC_RU_SPAN_LIMIT characters out at a word boundary, so every check on a match
@@ -428,10 +428,12 @@ function omcRuTerminal(text, end) {
 
 // A Russian sentence that ends in "?" and holds no imperative or polite request
 // («autopilot сейчас активен?», «ralph уже работает?») only mentions the mode.
-function omcRuIsBareQuestion(text, position, length) {
+function omcRuIsBareQuestion(text, position, length, continuation = '') {
   const sentence = omcRuSpan(text, position, position + length, OMC_RU_SENTENCE_BREAK);
   const terminal = omcRuTerminal(text, sentence.to);
-  if (text[terminal] !== '?') return false;
+  // A wrapped alternative continues this question, unlike a separate follow-up.
+  if (!/[?？]/u.test(text[terminal] ?? '') &&
+      !(sentence.to === text.length && /^\r?\n[ \t]*(?:или|либо)(?!\p{L})[^.!?？;\n]*[?？]/iu.test(continuation))) return false;
   // A negated imperative isn't a request; keep any independent affirmative verb.
   const body = text.slice(sentence.from, sentence.to).replace(/ё/g, 'е')
     .replace(/(?<![\p{L}\p{N}_])не\s+\p{L}+/gu, phrase => OMC_RU_IMPERATIVE_PATTERN.test(phrase) ? ' ' : phrase);
@@ -968,8 +970,9 @@ function isInformationalKeywordContext(text, position, keywordLength, keywordTex
   //   though they activated before this exemption existed.
   if (keywordInsideQuotes) {
     const span = findQuotedSpanBounds(text, position);
-    // A clipped example loses its delimiters and exposes verbs inside it.
-    if (span && (span.start < start || span.end > end)) return true;
+    // A clipped example loses its delimiters. Require activation outside it.
+    if (span && (span.start < start || span.end > end) &&
+        !/\b(?:use|run|start|enable|activate|invoke|trigger|launch)\s+$/i.test(text.slice(Math.max(0, span.start - 28), span.start))) return true;
     const hasGenuineCommandNearQuote = span
       ? /\b(?:fix|debug|investigate|resolve|handle|patch|address|implement|build|use|run|start|enable|activate|invoke|trigger|launch)\b/i.test(
           text.slice(Math.max(0, span.start - 28), span.start) +
@@ -1063,7 +1066,7 @@ function isInformationalKeywordContext(text, position, keywordLength, keywordTex
     // Russian modal infinitives also occur in questions. Bare-question
     // detection already exempts Russian imperatives and polite requests.
     if (checkRussianIntent && (hasInformationalIntent || !(englishAutopilot || hasEnglishActivation(context, keywordText))) &&
-        omcRuIsBareQuestion(masked, lineOffset, keywordLength) &&
+        omcRuIsBareQuestion(masked, lineOffset, keywordLength, text.slice(lineBounds.end, lineBounds.end + OMC_RU_SPAN_LIMIT)) &&
         !hasConversationalInvocationNearKeyword(text, position, keywordLength, keywordText)) {
       return true;
     }

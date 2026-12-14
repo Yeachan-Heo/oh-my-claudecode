@@ -161,6 +161,9 @@ describe.each([SCRIPT_PATH, join(root, 'templates', 'hooks', 'keyword-detector.m
     'Explain this instruction: нужно запустить tdd перед npm run build',
     'Вопрос: нужно запустить autopilot; или это лишнее?',
     'нужно запустить autopilot; или лучше подождать?',
+    'Нужно запустить ralph\nили достаточно починить тесты?',
+    'Нужно запустить ralph？',
+    'Нужно запустить autopilot\r\nлибо лучше подождать？',
     'Translate this documentation: нужно запустить autopilot',
     'Please translate this instruction: нужно запустить ralph перед npm run build',
     'Объясни эту инструкцию: нужно запустить ralph перед npm run build',
@@ -176,6 +179,8 @@ describe.each([SCRIPT_PATH, join(root, 'templates', 'hooks', 'keyword-detector.m
 
   it.each([
     'запусти «autopilot» и исправь тесты',
+    'Please run "autopilot: fix the login endpoint and add regression tests for all connection failures recorded in the client log"',
+    'Нужно запустить autopilot\nВсе готово?',
     'Не нужно объяснять, что такое ralph, просто запусти autopilot',
     'Не нужно объяснять, просто запусти autopilot',
     'Если тесты падают, нужно запустить autopilot',
