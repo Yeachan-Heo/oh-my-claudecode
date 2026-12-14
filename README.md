@@ -102,35 +102,7 @@ If you run OMC via `omc --plugin-dir <path>` or `claude --plugin-dir <path>`, ad
 autopilot: build a REST API for managing tasks
 ```
 
-#### Named autopilot stage profiles (v1)
-
-Select a configured stage profile only through `/autopilot --workflow <name> <task>`:
-
-```text
-/autopilot --workflow plan-build-qa "build a REST API for managing tasks"
-```
-
-Profiles are configured under `autopilot.workflows` in `.claude/omc.jsonc` (project) or `~/.config/claude-omc/config.jsonc` (user). A v1 profile contains only `version: 1` and `stages`:
-
-```jsonc
-{
-  "autopilot": {
-    "workflows": {
-      "plan-build-qa": {
-        "version": 1,
-        "stages": ["ralplan", "execution", "qa"]
-      }
-    }
-  }
-}
-```
-
-The admitted sequences are `[ralplan, execution]`, `[ralplan, execution, ralph]`, `[ralplan, execution, qa]`, and `[ralplan, execution, ralph, qa]`. A project profile of the same name wholly replaces the user profile; different names coexist. Environment variables cannot define profiles. Profiles remain within autopilot's existing state, cancel, resume, Stop, and HUD lifecycle; legacy invocations without `--workflow` remain compatible.
-
-Named profiles currently require Linux with the `flock` utility because their transcript evidence boundary uses Linux no-follow file-descriptor traversal and their recoverable mutation lock uses kernel advisory locking. Unsupported environments reject explicit `--workflow` invocation before creating or changing autopilot state; legacy autopilot remains available.
-
-V1 intentionally excludes model fields or routing (`stageModels`), inline execution, dynamic commands/modes/state, arbitrary stages or plugins, and the separate custom-skill frontmatter parser mismatch. See [Named Autopilot Stage Profiles ADR](docs/adr/03487-named-autopilot-stage-profiles.md) and [Reference](docs/REFERENCE.md#named-autopilot-stage-profiles-v1).
-
+Named stage profiles (`/autopilot --workflow <name> <task>`) are documented in [REFERENCE.md](./docs/REFERENCE.md#named-autopilot-stage-profiles-v1).
 
 That's it. Everything else is automatic.
 
@@ -301,16 +273,30 @@ If you experience issues after updating, clear the old plugin cache:
 
 Multiple strategies for different use cases — from Team-backed orchestration to token-efficient refactoring. [Learn more →](https://yeachan-heo.github.io/oh-my-claudecode-website/docs/#execution-modes)
 
-| Mode                        | What it is                                                                              | Use For                                                                 |
-| --------------------------- | --------------------------------------------------------------------------------------- | ----------------------------------------------------------------------- |
-| **Team (recommended)**      | Canonical staged pipeline (`team-plan → team-prd → team-exec → team-verify → team-fix`) | Coordinated Claude agents on a shared task list                         |
-| **omc team (CLI)**          | tmux CLI workers — real `claude`/`codex`/`gemini`/`antigravity`/`grok`/`cursor-agent` processes in split-panes       | Codex/Gemini/Antigravity/Grok/Cursor CLI tasks; on-demand spawn, die when done             |
-| **Tri-model advisor (`/ask codex` + `/ask antigravity`)** | Claude synthesizes both advisors' output                                 | Mixed backend+UI work needing both Codex and Antigravity                     |
-| **Autopilot**               | Autonomous execution (single lead agent)                                                | End-to-end feature work with minimal ceremony                           |
-| **Execute**                 | Persistent execution with verify/fix loops, from plan to working code                   | Tasks that must complete fully (no silent partials)                     |
-| **Verify**                  | Evidence-based completion checks until tests/build/lint/typecheck goals pass            | Quality gates that need repeat diagnose/fix cycles                      |
-| **Claude Code `/goal`**     | Native Claude Code cross-turn goal loop                                                 | One measurable session completion condition; not an OMC evidence ledger |
-| **Artifact-only Ultragoal** | Durable goal/checkpoint/evidence artifacts without starting a loop                      | Handoffs, audits, or unavailable/conflicting loop runtimes              |
+| Name                                                     | Kind                           | What it is                                                                                                  | Use for / example                                                                                             |
+| -------------------------------------------------------- | ------------------------------ | ----------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
+| **Team (recommended)**, `/team`                          | Mode, slash skill              | Canonical staged pipeline (`team-plan → team-prd → team-exec → team-verify → team-fix`)                     | Coordinated Claude agents on a shared task list. Example: `/team 3:executor "fix all TypeScript errors"`    |
+| **omc team (CLI)**                                       | Mode, terminal command         | tmux CLI workers — real `claude`/`codex`/`gemini`/`antigravity`/`grok`/`cursor-agent` processes in split-panes | Codex/Gemini/Antigravity/Grok/Cursor CLI tasks; on-demand spawn, die when done                                |
+| **Tri-model advisor (`/ask codex` + `/ask antigravity`)** | Mode                           | Claude synthesizes both advisors' output                                                                    | Mixed backend+UI work needing both Codex and Antigravity                                                      |
+| **Autopilot**, `/autopilot` / `autopilot`                | Mode, slash skill, prompt trigger | Autonomous execution (single lead agent)                                                                 | End-to-end feature work with minimal ceremony. Example: `/autopilot "build a todo app"`                       |
+| **Execute**, `/execute`                                  | Mode, slash skill              | Persistent execution with verify/fix loops, from plan to working code                                       | Tasks that must complete fully (no silent partials). Example: `/execute "refactor auth"`                      |
+| **Verify**                                               | Mode                           | Evidence-based completion checks until tests/build/lint/typecheck goals pass                                | Quality gates that need repeat diagnose/fix cycles                                                            |
+| **Claude Code `/goal`**                                  | Mode, native                   | Native Claude Code cross-turn goal loop                                                                     | One measurable session completion condition; not an OMC evidence ledger                                       |
+| **Artifact-only Ultragoal**                              | Mode                           | Durable goal/checkpoint/evidence artifacts without starting a loop                                          | Handoffs, audits, or unavailable/conflicting loop runtimes                                                    |
+| `/ralph` / `ralph`                                       | Slash skill, prompt trigger    | Persistence mode                                                                                            | Example: `/ralph "refactor auth"`                                                                             |
+| `/ralplan` / `ralplan`                                   | Slash skill, prompt trigger    | Iterative planning consensus                                                                                | Example: `/ralplan "plan this feature"`                                                                        |
+| `/deep-interview`                                        | Slash skill                    | Socratic requirements clarification                                                                         | Example: `/deep-interview "vague idea"`                                                                        |
+| `deepsearch`                                             | Prompt trigger                 | Codebase-focused search routing                                                                             | Example: `deepsearch for auth middleware`                                                                     |
+| `ultrathink`                                             | Prompt trigger                 | Deep reasoning mode                                                                                         | Example: `ultrathink about this architecture`                                                                 |
+| `cancelomc`, `stopomc`                                   | Prompt trigger                 | Stop active OMC modes                                                                                       | Example: `stopomc`                                                                                            |
+
+Slash skills and prompt triggers run **inside a Claude Code / OMC session**, not as terminal CLI commands. For shell commands, use the `omc ...` forms shown above. Team mode is explicit: use `/team ...` in-session or `omc team ...` from your shell rather than expecting a bare `team` keyword trigger.
+
+**Notes:**
+
+- **Parallel work uses Team or executor delegation**: choose `/team` for coordinated lanes or delegate implementation tasks to executors; use Ralph when persistence until verified completion is the priority.
+- `swarm` compatibility alias has been removed; migrate existing prompts to `/team` syntax.
+- `plan this` / `plan the` keyword triggers were removed; use `ralplan` or explicit `/oh-my-claudecode:plan`.
 
 ### Goal Workflow Guidance
 
@@ -388,30 +374,6 @@ cd ../repo-B && omc ultragoal create-goals --auto-plan-id --brief "..."
 ```
 
 See [Multi-repo workspaces in REFERENCE.md](docs/REFERENCE.md#multi-repo-workspaces-with-omc-workspace) for resolution order, `OMC_STATE_DIR`, and workspace identifier options.
-
----
-
-## In-session shortcuts
-
-These shortcuts run **inside a Claude Code / OMC session**, not as terminal CLI commands. For shell commands, use the `omc ...` forms shown above. Team mode is explicit: use `/team ...` in-session or `omc team ...` from your shell rather than expecting a bare `team` keyword trigger.
-
-| In-session form            | Kind                   | Effect                                 | Example                                        |
-| -------------------------- | ---------------------- | -------------------------------------- | ---------------------------------------------- |
-| `/team`                    | Slash skill            | Canonical Team orchestration           | `/team 3:executor "fix all TypeScript errors"` |
-| `/autopilot` / `autopilot` | Skill / prompt trigger | Full autonomous execution              | `/autopilot "build a todo app"`                |
-| `/execute`                 | Slash skill            | Carry an approved task through to verified code | `/execute "refactor auth"`           |
-| `/ralph` / `ralph`         | Skill / prompt trigger | Persistence mode                       | `/ralph "refactor auth"`                       |
-| `/ralplan` / `ralplan`     | Skill / prompt trigger | Iterative planning consensus           | `/ralplan "plan this feature"`                 |
-| `/deep-interview`          | Slash skill            | Socratic requirements clarification    | `/deep-interview "vague idea"`                 |
-| `deepsearch`               | Prompt trigger         | Codebase-focused search routing        | `deepsearch for auth middleware`               |
-| `ultrathink`               | Prompt trigger         | Deep reasoning mode                    | `ultrathink about this architecture`           |
-| `cancelomc`, `stopomc`     | Prompt trigger         | Stop active OMC modes                  | `stopomc`                                      |
-
-**Notes:**
-
-- **Parallel work uses Team or executor delegation**: choose `/team` for coordinated lanes or delegate implementation tasks to executors; use Ralph when persistence until verified completion is the priority.
-- `swarm` compatibility alias has been removed; migrate existing prompts to `/team` syntax.
-- `plan this` / `plan the` keyword triggers were removed; use `ralplan` or explicit `/oh-my-claudecode:plan`.
 
 ## Utilities
 
