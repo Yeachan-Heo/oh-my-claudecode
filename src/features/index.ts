@@ -249,7 +249,6 @@ export {
   clearState,
   migrateState,
   listStates,
-  cleanupOrphanedStates,
   // Enums/Constants
   StateLocation,
   isStateLocation,
@@ -262,8 +261,6 @@ export {
   type StateMigrationResult,
   type StateFileInfo,
   type ListStatesOptions,
-  type CleanupOptions,
-  type CleanupResult,
   type StateData
 } from './state-manager/index.js';
 
