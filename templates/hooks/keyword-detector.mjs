@@ -591,6 +591,19 @@ function getLineBounds(text, position) {
   return { start, end };
 }
 
+// Line-local masking cannot see balanced quotes spanning several lines.
+let wrappedQuotes;
+function insideWrappedQuote(text, position) {
+  if (wrappedQuotes?.text !== text) {
+    const mask = new Uint8Array(text.length);
+    for (const match of text.matchAll(/«[^«»]*»|“[^“”]*”/gu)) {
+      if (match[0].includes('\n')) mask.fill(1, match.index, match.index + match[0].length);
+    }
+    wrappedQuotes = { text, mask };
+  }
+  return wrappedQuotes.mask[position] === 1;
+}
+
 // Matches advance left to right. Mask once per line, retaining original
 // offsets for quote lookups and the Russian clause scanner.
 let cachedKeywordLine;
@@ -901,7 +914,8 @@ function isInformationalKeywordContext(text, position, keywordLength, keywordTex
   const lineOffset = position - lineBounds.start;
   const checkRussianIntent = omcRuIsModeKeyword(keywordText) && line[lineOffset - 1] !== '$' &&
     !(hasDirectInvocationPrefix(line, lineOffset) && line.slice(0, lineOffset).trim());
-  // Quotes and Russian clauses stop at newlines. Keep offsets local so each
+  if (checkRussianIntent && insideWrappedQuote(text, position)) return true;
+  // Russian clauses stop at newlines. Keep offsets local so each
   // mention in a pasted transcript doesn't rescan the entire prompt.
   const clause = checkRussianIntent && omcRuSpan(masked, lineOffset, lineOffset + keywordLength, OMC_RU_SENTENCE_BREAK);
   const clauseText = clause && masked.slice(clause.from, clause.to);
@@ -1014,7 +1028,9 @@ function isInformationalKeywordContext(text, position, keywordLength, keywordTex
     }
     // An explanation can mention "npm run build". Only help preceding this
     // keyword in the same clause overrides the execution shortcut.
-    if (clause && hasActivationIntent && ENGLISH_HELP_REQUEST_PATTERN.test(masked.slice(clause.from, lineOffset)) &&
+    const prefix = clause && masked.slice(clause.from, lineOffset);
+    if (prefix && hasActivationIntent && (ENGLISH_HELP_REQUEST_PATTERN.test(prefix) ||
+        /^\s*(?:пожалуйста[, ]+)?объясни(?:те)?(?!\p{L})/iu.test(prefix)) &&
         hasRussianActivation(context, keywordText, position - start)) {
       return true;
     }
@@ -1023,6 +1039,11 @@ function isInformationalKeywordContext(text, position, keywordLength, keywordTex
     }
     // A trailing Russian report request doesn't turn English work into help.
     if (russianHelp && hasActivationIntent) {
+      // The Russian question can be the object of an English task.
+      const taskVerb = masked.slice(lineOffset + keywordLength, clause.to).match(/^\s*to\s+(\w+)/iu)?.[1];
+      if (taskVerb && TASK_ACTION_VERB_PATTERN.test(taskVerb) && AUTOPILOT_REQUEST_START.test(prefix) &&
+          !ENGLISH_HELP_REQUEST_PATTERN.test(prefix) &&
+          hasEnglishActivation(masked.slice(clause.from, lineOffset + keywordLength), keywordText)) return false;
       const report = masked.slice(lineOffset + keywordLength, clause.to).search(OMC_RU_REPORT_PATTERN);
       if (report >= 0) {
         const task = masked.slice(clause.from, lineOffset + keywordLength + report);
