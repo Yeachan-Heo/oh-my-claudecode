@@ -2022,6 +2022,20 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     }
   });
 
+  it('keeps both native and converted Git Bash drive arguments when MSYS conversion may be excluded', () => {
+    const f = fixture('msys-excluded');
+    const r = runPyCode([
+      'import json, os, runpy, sys',
+      'sys.argv = sys.argv[1:]',
+      'guard = runpy.run_path(sys.argv[0])',
+      'os.name = "nt"',
+      'os.environ["MSYS2_ARG_CONV_EXCL"] = "*"',
+      'print(json.dumps(guard["word_files"]("/c/hooks/audit.py", [])))',
+    ].join('\n'), [GUARD, ...guardArgs(f, ['--once'])]);
+    expect(r.status, r.stderr).toBe(0);
+    expect(JSON.parse(r.stdout)).toEqual(expect.arrayContaining(['C:/hooks/audit.py', '/c/hooks/audit.py']));
+  });
+
   it.skipIf(!IS_WINDOWS)('on Windows a pattern program written with a Git Bash drive (/c/...) is read as the drive it names: an absent state file that the pattern may match is refused as the same pattern with a drive letter is (status 2, "may name")', () => {
     const f = fixture('msys-pattern-program', { cache: { pct: 99, resetMs: Date.now() + HOUR_MS } });
     const hooks = join(f.dir, 'hooks');

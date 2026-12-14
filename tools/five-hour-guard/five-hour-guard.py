@@ -857,17 +857,19 @@ def word_files(word, directories, named=()):
     A word with `*`, `?` or `[` is also every file that the shell would expand it to (glob, at most MAX_COMMAND_PROGRAMS + 1 results: more is
     ScanIncomplete in the caller), as the word with a directory part or in each of `directories`. A word with a relative directory part (`./prog`,
     `sub/prog`) is also that path in each of `named`, the directories that the command names (the shell may run it from there)."""
-    word = msys_drive(os.path.expanduser(os.path.expandvars(word)))   # (a Git Bash drive is the drive it names: msys_drive)
+    native = os.path.expanduser(os.path.expandvars(word))
+    word = msys_drive(native)
     if not word or len(word) > MAX_PATH_CHARS or '\0' in word:
         return []
     pattern = any(c in word for c in '*?[')
     cap = MAX_COMMAND_PROGRAMS + 1
     if os.sep in word or (os.altsep and os.altsep in word):
-        found = [word]
-        for path in [word] + ([] if os.path.isabs(word) else [os.path.join(d, word) for d in named]):
-            if path != word:   # (a relative word after a directory that the command names is that file in it whether or not it exists yet: a file of the guard that is not written yet is refused as the same path written absolutely)
-                found.append(path)
-            if pattern:
+        # The hook may exclude this argument from MSYS conversion (MSYS2_ARG_CONV_EXCL).
+        found = [word] if native == word else [word, native]
+        if not os.path.isabs(word):
+            found.extend(os.path.join(d, word) for d in named)
+        if pattern:
+            for path in found.copy():
                 found += list(itertools.islice(glob.iglob(path), cap))
         return found
     found = []
