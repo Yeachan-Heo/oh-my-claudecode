@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, unlinkSync, writeFile
 import { dirname, join } from 'node:path';
 
 import type { GitFixture } from './helpers/git-fixture.js';
-import { createMergeFixture } from './helpers/merge-fixture.js';
+import { createMergeFixture, hasExited } from './helpers/merge-fixture.js';
 import type { OrchestratorConfig } from '../merge-orchestrator.js';
 import { createDrainGit, DrainTimeout } from '../drain-git.js';
 
@@ -28,6 +28,59 @@ describe('Team drain Git hook configuration', () => {
     expect(existsSync(join(dirname(staged), 'commit-msg.ran'))).toBe(true);
     expect(ancestryStatus(sha)).toBe(1);
   });
+
+  it.skipIf(process.platform !== 'linux')('waits for redirected hook writers after Git exits and stops them at the deadline', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const ref = 'refs/heads/after-background-writer';
+    const hook = installGitHook('post-checkout', [
+      'echo "$PPID" > "$0.git-pid"',
+      // Redirect every pipe so Git can close while its process group is still live.
+      'sh -c \'trap "" TERM; while :; do echo writing >> "$1.writes"; sleep 0.05; done\' writer "$0" </dev/null >/dev/null 2>&1 &',
+      'echo "$!" > "$0.writer-pid"',
+    ].join('\n'));
+    const runner = createDrainGit(Date.now() + 2000, repoRoot, `refs/heads/${leaderBranch}`);
+    let settled = false;
+    const sequence = runner.git(repoRoot, 'checkout', '--detach', 'HEAD')
+      .then(() => runner.git(repoRoot, 'update-ref', ref, 'HEAD'))
+      .then(
+        () => { settled = true; return undefined; },
+        (error: unknown) => { settled = true; return error; },
+      );
+    try {
+      await vi.waitFor(() => {
+        expect(existsSync(hook + '.writes')).toBe(true);
+        expect(existsSync(hook + '.writer-pid')).toBe(true);
+        expect(hasExited(Number(readFileSync(hook + '.git-pid', 'utf8')))).toBe(true);
+      }, { timeout: 1000, interval: 10 });
+      const writer = Number(readFileSync(hook + '.writer-pid', 'utf8'));
+      expect(hasExited(writer)).toBe(false);
+      expect(settled).toBe(false);
+      expect(git(repoRoot, 'for-each-ref', '--format=%(refname)', ref)).toBe('');
+
+      expect(await sequence).toBeInstanceOf(DrainTimeout);
+      await vi.waitFor(() => expect(hasExited(writer)).toBe(true), { timeout: 1000, interval: 10 });
+      expect(git(repoRoot, 'for-each-ref', '--format=%(refname)', ref)).toBe('');
+      const writes = readFileSync(hook + '.writes', 'utf8');
+      await new Promise(resolve => setTimeout(resolve, 150));
+      expect(readFileSync(hook + '.writes', 'utf8')).toBe(writes);
+    } finally {
+      // Clean up even when a regression lets the first command return early.
+      if (existsSync(hook + '.writer-pid')) {
+        const writer = Number(readFileSync(hook + '.writer-pid', 'utf8'));
+        if (!hasExited(writer)) {
+          const group = Number(readFileSync(hook + '.git-pid', 'utf8'));
+          try {
+            process.kill(-group, 'SIGKILL');
+          } catch (error) {
+            expect((error as NodeJS.ErrnoException).code).toBe('ESRCH');
+          }
+          await vi.waitFor(() => expect(hasExited(writer)).toBe(true), { timeout: 1000, interval: 10 });
+        }
+      }
+      await sequence;
+      await runner.dispose();
+    }
+  }, 10000);
 
   it.skipIf(process.platform !== 'linux').each(['inherited', 'hook-local', 'common-dir'])('tracks Git children of external subcommands (%s)', async mode => {
     config.drainTimeoutMs = 2000;

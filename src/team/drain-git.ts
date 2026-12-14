@@ -1,3 +1,4 @@
+import { exited } from './drain-process.js';
 import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import {
   copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync,
@@ -405,42 +406,6 @@ function releaseRefPins(scratch: string, prefix = 'refs'): void {
   }
 }
 
-function exited(pid: number, group = false): boolean {
-  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(group ? -pid : pid, 0);
-  } catch (err) {
-    return (err as NodeJS.ErrnoException).code === 'ESRCH';
-  }
-  // Linux still answers signal 0 for unreaped children. A zombie Git leader
-  // alone does not prove that its hooks and filters have stopped.
-  if (process.platform !== 'linux') return false;
-  let found = false;
-  for (const id of group ? readdirSync('/proc') : [String(pid)]) {
-    if (!/^\d+$/.test(id)) continue;
-    let stat: string;
-    try {
-      stat = readFileSync(`/proc/${id}/stat`, 'utf8');
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code === 'ENOENT') continue;
-      return false;
-    }
-    const [state, , pgid] = stat.slice(stat.lastIndexOf(')') + 2).split(' ', 3);
-    if (group && Number(pgid) !== pid) continue;
-    if (state !== 'Z') return false;
-    found = true;
-  }
-  if (found) return true;
-  // The last zombie may have been reaped between signal 0 and the scan.
-  // An empty scan alone is not proof: require ESRCH on the same target.
-  try {
-    process.kill(group ? -pid : pid, 0);
-    return false;
-  } catch (err) {
-    return (err as NodeJS.ErrnoException).code === 'ESRCH';
-  }
-}
-
 // A shallow fetch holds this lock open during pack transfer, before any
 // reference transaction. Require a writable descriptor in our Git group.
 function captureShallowLock(scratch: string, group: number): void {
@@ -588,6 +553,8 @@ export function createDrainGit(deadline: number, mergerPath: string, leaderRef: 
   let additions: string[] = [];
   let checkoutBase = '';
   let active: ChildProcessWithoutNullStreams | undefined;
+  let finishTimeout: (() => void) | undefined;
+  let unverifiedGroup = false;
   let windows: ReturnType<typeof startWindowsDrainGit> | undefined;
   let expired = false;
   let timer: ReturnType<typeof setTimeout>;
@@ -613,15 +580,15 @@ export function createDrainGit(deadline: number, mergerPath: string, leaderRef: 
           if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
         }
       };
-      void killProcessTree(pid, 'SIGTERM');
+      if (child.exitCode === null && child.signalCode === null) void killProcessTree(pid, 'SIGTERM');
+      else force();
       const escalation = setTimeout(force, 50);
       child.stdout.destroy();
       child.stderr.destroy();
-      child.once('close', () => {
+      finishTimeout = () => {
         clearTimeout(escalation);
-        force();
         resolve('drain-timeout');
-      });
+      };
     }, Math.max(0, deadline - Date.now()));
     timer.unref();
   });
@@ -679,12 +646,23 @@ export function createDrainGit(deadline: number, mergerPath: string, leaderRef: 
       child.once('error', err => { failure = err; });
       child.stdin.on('error', err => { failure = err; });
       child.stdin.end(input);
-      child.once('close', status => {
+      // Redirected hook children can survive close. Keep the group registered
+      // (including git-pid for restart) until no writer can still be running.
+      const finish = (status: number | null) => {
+        if (child.pid && !exited(child.pid, true)) {
+          if (!expired || Date.now() < deadline + 100) {
+            setTimeout(() => finish(status), 10);
+            return;
+          }
+          unverifiedGroup = true;
+        }
         active = undefined;
+        finishTimeout?.();
         if (failure) return reject(failure);
         if (overflow) return reject(new Error(`git ${args[0]} output too large`));
         resolve({ status, stdout });
-      });
+      };
+      child.once('close', finish);
     });
   }
 
@@ -779,7 +757,7 @@ export function createDrainGit(deadline: number, mergerPath: string, leaderRef: 
   async function dispose(): Promise<void> {
     clearTimeout(timer);
     if (windows) await windows.stop();
-    if (!scratch) return;
+    if (!scratch || unverifiedGroup || active) return;
     try {
       const dir = dirname(scratch);
       if (!sameFile(join(scratch, 'owner'), join(dir, 'index.lock'))) return;
