@@ -2029,7 +2029,9 @@ ${contextText ? cleanBlock(cleanContent.replace(/\r\n/g, '\n')) : cleanContent}
     const rescanDeadline = advisoryDeadline - (projectMemoryModules ? ABSORBED_STEP_BUDGET_MS : 0);
     const rescan = await runAbsorbedStep(rescanDeadline, () => rescanProjectMemory(sessionId, directory));
     let memorySummary = null;
-    if (projectMemoryModules) {
+    // A timed-out rescan can still occupy every filesystem worker. Don't queue
+    // a summary behind it; a skipped rescan, by contrast, started no I/O.
+    if (projectMemoryModules && !rescan.timedOut) {
       try {
         memorySummary = await resolveProjectMemorySummary(directory, projectMemoryModules);
       } catch {

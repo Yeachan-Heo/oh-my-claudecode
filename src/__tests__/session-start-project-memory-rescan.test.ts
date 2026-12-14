@@ -34,6 +34,30 @@ async function withProject(run: (projectDir: string, runHook: (preload?: string)
 }
 
 describe("session-start with stale project memory", () => {
+  it("delivers pending tasks without another memory read after a rescan timeout", () =>
+    withProject((projectDir, runHook) => {
+      const root = join(projectDir, ".omc");
+      mkdirSync(root, { recursive: true });
+      writeFileSync(join(root, "todos.json"), '[{"status":"pending"}]');
+      writeFileSync(join(root, "project-memory.json"), '{"lastScanned":0}');
+
+      const preload = join(projectDir, "blocked-memory.cjs");
+      writeFileSync(preload, `
+        const fs = require("node:fs");
+        const read = fs.promises.readFile;
+        fs.promises.readFile = function (path, ...args) {
+          if (String(path).endsWith("project-memory.json")) {
+            fs.appendFileSync("memory-reads", ".");
+            return new Promise(() => {});
+          }
+          return read.call(this, path, ...args);
+        };
+        require("node:module").syncBuiltinESMExports();
+      `);
+      expect(runHook(preload)).toContain("[PENDING TASKS DETECTED]");
+      expect(readFileSync(join(projectDir, "memory-reads"), "utf8")).toBe(".");
+    }));
+
   it("preserves pending tasks and the summary when only one memory read fits", () =>
     withProject(async (projectDir, runHook) => {
       const root = join(projectDir, ".omc");
