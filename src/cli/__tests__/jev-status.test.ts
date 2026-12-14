@@ -137,23 +137,25 @@ describe('the profile in the status', () => {
 });
 
 describe('collectJevStatus', () => {
-  it('shows the registry status of each point and marks a retired one', () => {
+  it.each(['active', 'shadow'])('shows the registry status of each point and marks a retired one enabled in %s', (state) => {
     const registry = {
-      intent: { status: 'retired', calibrationModel: 'not recorded' },
+      'skill-trigger': { status: 'retired', calibrationModel: 'not recorded' },
       'model-routing': { status: 'experimental', calibrationModel: 'not recorded' },
     } as unknown as JevRegistry;
-    const status = collectJevStatus(envFor({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'skill-trigger:active,model-routing' }), NOW, registry);
-    expect(status.points.find((point) => point.name === 'intent')).toMatchObject({ state: 'active', registryStatus: 'retired', calibrationModel: 'not recorded' });
+    const status = collectJevStatus(envFor({ TYPESAFE_API_KEY: KEY, OMC_JEV: `skill-trigger:${state},model-routing` }), NOW, registry);
+    expect(status.points.find((point) => point.name === 'skill-trigger')).toMatchObject({ state, registryStatus: 'retired', calibrationModel: 'not recorded' });
     const text = renderJevStatus(status);
-    expect(text).toMatch(/^  intent\s+active\s+retired, enabled$/m);
+    expect(text).toMatch(new RegExp(`^  skill-trigger\\s+${state}\\s+retired, enabled$`, 'm'));
     expect(text).toMatch(/^  model-routing\s+shadow\s+experimental$/m);
     expect(text).toMatch(/^  slop-warning\s+off\s+not in the registry$/m);
   });
 
-  it('names a retired point that is off as retired, and a retired point that runs as retired, enabled (registry of the code)', () => {
+  it('keeps retired intent off while skill-trigger runs in shadow (registry of the code)', () => {
     const status = collectJevStatus(envFor({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'skill-trigger' }), NOW);
-    expect(status.points.find((point) => point.name === 'intent')).toMatchObject({ state: 'shadow', registryStatus: 'retired' });
-    expect(renderJevStatus(status)).toMatch(/^  intent\s+shadow\s+retired, enabled$/m);
+    expect(status.points.find((point) => point.name === 'intent')).toMatchObject({ state: 'off', registryStatus: 'retired' });
+    expect(status.points.find((point) => point.name === 'skill-trigger')).toMatchObject({ state: 'shadow', registryStatus: 'experimental' });
+    expect(renderJevStatus(status)).toMatch(/^  intent\s+off\s+retired$/m);
+    expect(renderJevStatus(status)).toMatch(/^  skill-trigger\s+shadow\s+experimental$/m);
     expect(renderJevStatus(collectJevStatus(envFor({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'model-routing' }), NOW))).toMatch(/^  intent\s+off\s+retired$/m);
   });
 
@@ -255,7 +257,7 @@ describe('collectJevStatus', () => {
   it('gives each point its state from pointState and lists the named-only points too', () => {
     const status = collectJevStatus(envFor({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'skill-trigger:active,model-routing' }), NOW);
     const states = Object.fromEntries(status.points.map((point) => [point.name, point.state]));
-    expect(states).toMatchObject({ intent: 'active', 'model-routing': 'shadow', 'slop-warning': 'off', compaction: 'off', delegation: 'off' });
+    expect(states).toMatchObject({ intent: 'off', 'skill-trigger': 'active', 'model-routing': 'shadow', 'slop-warning': 'off', compaction: 'off', delegation: 'off' });
     expect(Object.keys(states)).toEqual(expect.arrayContaining(['delegation', 'session-routing']));
     expect(status.state).toBe('active');
     expect(status.reason).toBeNull();
@@ -337,7 +339,7 @@ describe('the served model the log path writes, read back by the status', () => 
     const model = 'm'.repeat(95) + KEY.slice(0, 12);
     const fetchFn = (async () => ({ ok: true, status: 200, json: async () => ({ answers: { route: { type: 'choice', choice: 'opus' } }, model }) })) as unknown as typeof fetch;
     await resolveJudgment({
-      point: 'intent',
+      point: 'skill-trigger',
       state: { prompt: 'hi' },
       questions: { route: { type: 'choice', criteria: { haiku: 'simple', sonnet: 'standard', opus: 'complex' } } },
       twin: () => 'sonnet',
@@ -684,7 +686,7 @@ describe('jevEnvironment', () => {
   it('keeps a non-empty process value and takes the settings value for an unset or empty Jev variable', () => {
     writeFileSync(settingsPath(), JSON.stringify({ env: { TYPESAFE_API_KEY: KEY, OMC_JEV: 'model-routing', OMC_JEV_MAX_RPM: 60 } }));
     const source = jevEnvironment({ OMC_JEV: 'skill-trigger', OMC_JEV_MAX_RPM: '' }, settingsPath());
-    expect(source.env.OMC_JEV).toBe('intent');
+    expect(source.env.OMC_JEV).toBe('skill-trigger');
     expect(source.env.TYPESAFE_API_KEY).toBe(KEY);
     expect(source.env.OMC_JEV_MAX_RPM).toBe('60');
     expect(source.settingsFile).toEqual({ path: settingsPath(), state: 'read' });
@@ -694,14 +696,14 @@ describe('jevEnvironment', () => {
     writeFileSync(settingsPath(), JSON.stringify({ env: { TYPESAFE_API_KEY: KEY, OMC_JEV: 'model-routing' } }));
     const source = jevEnvironment({ OMC_JEV: 'skill-trigger', TYPESAFE_API_KEY: '' }, settingsPath());
     expect(source.env.TYPESAFE_API_KEY).toBe('');
-    expect(source.env.OMC_JEV).toBe('intent');
+    expect(source.env.OMC_JEV).toBe('skill-trigger');
   });
 
   it('copies only the Jev variables of the env block', () => {
     writeFileSync(settingsPath(), JSON.stringify({ env: { PATH_HINT: 'x', OMC_JEV: 'skill-trigger', OMC_JEV_MODEL: true } }));
     const source = jevEnvironment({}, settingsPath());
     expect(source.env.PATH_HINT).toBeUndefined();
-    expect(source.env.OMC_JEV).toBe('intent');
+    expect(source.env.OMC_JEV).toBe('skill-trigger');
     expect(source.env.OMC_JEV_MODEL).toBeUndefined();
   });
 

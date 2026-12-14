@@ -163,13 +163,13 @@ describe('loop-continuation state (persistent-mode.mjs)', () => {
 describe('simplifier-trigger state (code-simplifier.mjs)', () => {
   it('sends cwd without the variable, as before', async () => {
     const context = makeContext();
-    await runHook(context, 'code-simplifier.mjs', simplifierStop(context), 'simplifier-trigger');
+    await runHook(context, 'code-simplifier.mjs', simplifierStop(context), 'simplifier-trigger', { OMC_JEV_SIMPLIFIER_APPLY: '1' });
     expect(sentState('simplification_worthy')).toHaveProperty('cwd', context.cwd);
   }, 60_000);
 
   it('leaves cwd out of the state with the variable, and keeps it in the log line with OMC_JEV_LOG_CONTEXT=1', async () => {
     const context = makeContext();
-    await runHook(context, 'code-simplifier.mjs', simplifierStop(context), 'simplifier-trigger', { OMC_JEV_STATE_OMIT_IDS: 'true', OMC_JEV_LOG_CONTEXT: '1' });
+    await runHook(context, 'code-simplifier.mjs', simplifierStop(context), 'simplifier-trigger', { OMC_JEV_SIMPLIFIER_APPLY: '1', OMC_JEV_STATE_OMIT_IDS: 'true', OMC_JEV_LOG_CONTEXT: '1' });
     const line = shadowLine(context, 'simplifier-trigger');
     expect(line.state).toMatchObject({ source: 'code-simplifier-stop', files: ['src/sample.ts'] });
     expect(line.state).not.toHaveProperty('cwd');

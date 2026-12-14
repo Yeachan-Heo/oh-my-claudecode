@@ -155,12 +155,14 @@ const CASES = [
   {
     hook: 'persistent-mode.mjs',
     point: 'learner-extraction',
+    env: { OMC_JEV_LEARNER_HINT: '1' },
     input: (cwd) => ({ cwd, session_id: 'session-pm', last_assistant_message: 'The issue was a race condition. I fixed it with a lock.' }),
     ids: { session_id: 'session-pm' },
   },
   {
     hook: 'code-simplifier.mjs',
     point: 'simplifier-trigger',
+    env: { OMC_JEV_SIMPLIFIER_APPLY: '1' },
     setup: initGitWithChange,
     input: (cwd) => ({ cwd, session_id: 'session-cs' }),
     ids: { session_id: 'session-cs' },
@@ -168,22 +170,23 @@ const CASES = [
 ];
 
 describe('hook scripts with OMC_JEV_LOG_CONTEXT=1', () => {
-  it.each(CASES)('$hook logs the ids of its hook input with the $point line', async ({ hook, point, input, ids, setup }) => {
+  it.each(CASES)('$hook logs the ids of its hook input with the $point line', async ({ hook, point, input, ids, setup, env }) => {
     const context = makeContext();
     setup?.(context);
-    await runHook(context, hook, input(context.cwd), point, { OMC_JEV_LOG_CONTEXT: '1' });
+    // Advisory hooks wait for their resolver only when the answer is consumed.
+    await runHook(context, hook, input(context.cwd), point, { ...env, OMC_JEV_LOG_CONTEXT: '1' });
     const lines = pointLines(context, point);
     expect(lines).toHaveLength(1);
     expect(lines[0]).toMatchObject({ ...ids, cwd: context.cwd, request_id: expect.stringMatching(UUID), mode: 'active' });
   }, 60_000);
 
-  it.each(CASES)('$hook prints the same output with every log option set as with none', async ({ hook, point, input, setup }) => {
+  it.each(CASES)('$hook prints the same output with every log option set as with none', async ({ hook, point, input, setup, env }) => {
     const ALL_OPTIONS = { OMC_JEV_LOG_CONTEXT: '1', OMC_JEV_APPLIED_LOG: '1', OMC_JEV_STATE_OMIT_IDS: '1', OMC_JEV_LOG_MAX_MB: '50' };
     const outputs = [];
     for (const options of [{}, ALL_OPTIONS]) {
       const context = makeContext();
       setup?.(context);
-      const stdout = await runHook(context, hook, input(context.cwd), point, options);
+      const stdout = await runHook(context, hook, input(context.cwd), point, { ...env, ...options });
       outputs.push(stdout.split(context.root).join('<root>').split(JSON.stringify(context.root).slice(1, -1)).join('<root>'));
     }
     expect(outputs[1]).toBe(outputs[0]);
