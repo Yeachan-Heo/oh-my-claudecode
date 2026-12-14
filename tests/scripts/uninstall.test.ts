@@ -1,5 +1,5 @@
 import { execFileSync, spawnSync } from 'node:child_process';
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -51,6 +51,24 @@ describe.skipIf(process.platform !== 'linux')('scripts/uninstall.sh', () => {
     expect(existsSync(join(skills, 'ultrawork', 'SKILL.md'))).toBe(true);
   });
 
+  it('removes nested bundled files without following skill file or directory links', () => {
+    const skill = join(config, 'skills/statechart');
+    const scripts = join(skill, 'scripts');
+    mkdirSync(scripts, { recursive: true });
+    writeFileSync(join(skill, '.omc-managed'), 'omc-managed\n');
+    copyFileSync('skills/statechart/scripts/worker.ts', join(scripts, 'worker.ts'));
+    copyFileSync('skills/statechart/scripts/ir.ts', join(home, 'ir.ts'));
+    copyFileSync('skills/statechart/references/render.md', join(home, 'render.md'));
+    symlinkSync(join(home, 'ir.ts'), join(scripts, 'ir.ts'));
+    symlinkSync(home, join(skill, 'references'));
+    uninstall();
+    expect(existsSync(join(scripts, 'worker.ts'))).toBe(false);
+    expect(readlinkSync(join(scripts, 'ir.ts'))).toBe(join(home, 'ir.ts'));
+    expect(readlinkSync(join(skill, 'references'))).toBe(home);
+    expect(existsSync(join(home, 'ir.ts'))).toBe(true);
+    expect(existsSync(join(home, 'render.md'))).toBe(true);
+  });
+
   it('removes bundled hook, helper and HUD copies but preserves user files with the same names', () => {
     const hooks = join(config, 'hooks');
     mkdirSync(join(hooks, 'lib'), { recursive: true });
@@ -81,6 +99,36 @@ describe.skipIf(process.platform !== 'linux')('scripts/uninstall.sh', () => {
     const custom = { type: 'command', command: 'node hooks/session-end.mjs.custom' };
     const prompt = { type: 'prompt', prompt: 'Check output' };
     const statusLine = { type: 'command', command: 'node custom.js' };
+
+    it('retains registrations for preserved scripts alongside bundled hooks', () => {
+      mkdirSync(join(config, 'hooks'));
+      writeFileSync(join(config, 'hooks/session-start.mjs'), 'custom');
+      copyFileSync('templates/hooks/session-end.mjs', join(config, 'hooks/session-end.mjs'));
+      const own = { type: 'command', command: `node "${config}/hooks/session-start.mjs"` };
+      const bundled = { type: 'command', command: `node "${config}/hooks/session-end.mjs"` };
+      const file = join(config, 'settings.json');
+      writeFileSync(file, JSON.stringify({ hooks: {
+        SessionStart: [{ hooks: [own] }], SessionEnd: [{ hooks: [bundled] }],
+      } }));
+      uninstall();
+      expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual({ hooks: { SessionStart: [{ hooks: [own] }] } });
+    });
+
+    it.each([true, false])('matches legacy HOME paths only for the default config (default: %s)', (isDefault) => {
+      if (isDefault) config = join(home, '.claude');
+      mkdirSync(join(config, 'hooks'), { recursive: true });
+      const script = join(config, 'hooks/keyword-detector.sh');
+      writeFileSync(script, 'legacy');
+      const hooks = ['$HOME', '${HOME}'].map(root => ({
+        type: 'command', command: `bash "${root}/.claude/hooks/keyword-detector.sh"`,
+      }));
+      const settings = { hooks: { UserPromptSubmit: [{ hooks }] } };
+      const file = join(config, 'settings.json');
+      writeFileSync(file, JSON.stringify(settings));
+      uninstall();
+      expect(existsSync(script)).toBe(false);
+      expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual(isDefault ? {} : settings);
+    });
 
     it('keeps custom hooks, prompts, matchers and status while pruning empty groups and events', () => {
       const file = join(config, 'settings.json');

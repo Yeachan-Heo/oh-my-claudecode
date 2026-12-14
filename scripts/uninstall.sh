@@ -104,8 +104,14 @@ done
 # Remove hooks: entry points and helpers are removed only when identical to the copies bundled with this package
 # (the installer copies them byte for byte). state-lock.mjs and legacy files with OMC-specific names are removed by name.
 echo -e "${BLUE}Removing hooks...${NC}"
+hook_names_re='(keyword-detector|silent-auto-update|stop-continuation)[.]sh'
 for hook in keyword-detector session-start session-end pre-tool-use post-tool-use post-tool-use-failure persistent-mode code-simplifier stop-continuation workflow-drift-guard; do
-  remove_if_bundled "$CLAUDE_CONFIG_DIR/hooks/$hook.mjs" "$SCRIPT_DIR/../templates/hooks/$hook.mjs"
+  installed_hook="$CLAUDE_CONFIG_DIR/hooks/$hook.mjs"
+  remove_if_bundled "$installed_hook" "$SCRIPT_DIR/../templates/hooks/$hook.mjs"
+  # Prune removed or stale entries, but keep registrations for files and links we preserved.
+  if [[ ! -e "$installed_hook" && ! -L "$installed_hook" ]]; then
+    hook_names_re+="|$hook[.]mjs"
+  fi
 done
 remove_if_bundled "$CLAUDE_CONFIG_DIR/hooks/find-node.sh" "$SCRIPT_DIR/find-node.sh"
 for bundled in "$SCRIPT_DIR"/../templates/hooks/lib/*.mjs; do
@@ -149,13 +155,16 @@ if [ -f "$SETTINGS_FILE" ] && command -v jq &> /dev/null; then
     escape_regex() { printf '%s' "$1" | sed -e 's#[][\.*^$+?(){}|/]#\\&#g'; }
     config_roots_re='\$\{CLAUDE_CONFIG_DIR:-\$HOME/\.claude\}|~/\.claude'
     config_roots_re="$config_roots_re|$(escape_regex "$CLAUDE_CONFIG_DIR")"
+    if [[ "$CLAUDE_CONFIG_DIR" == "$HOME/.claude" ]]; then
+      config_roots_re+='|\$HOME/\.claude|\$\{HOME\}/\.claude'
+    fi
 
     # Use jq to filter out OMC hooks
-    jq --arg roots "$config_roots_re" '
+    jq --arg roots "$config_roots_re" --arg names "$hook_names_re" '
       # A hook command belongs to OMC when it runs a script from <config dir>/hooks/ under its installed name
       def installed_script(path_re):
         test("(^|[\\s\"\\x27])(" + $roots + ")/" + path_re + "($|[\\s\"\\x27])");
-      def omc_hook: (.command // "") | installed_script("hooks/((keyword-detector|session-start|session-end|pre-tool-use|post-tool-use|post-tool-use-failure|persistent-mode|code-simplifier|stop-continuation|workflow-drift-guard)[.]mjs|(keyword-detector|silent-auto-update|stop-continuation)[.]sh)");
+      def omc_hook: (.command // "") | installed_script("hooks/(" + $names + ")");
 
       # Remove OMC hooks from every event, then drop groups left without hooks
       if .hooks then
