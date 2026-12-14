@@ -16,6 +16,9 @@ import process from 'node:process';
 import { fileURLToPath } from 'node:url';
 import { getClaudeConfigDir } from './lib/config-dir.mjs';
 import { buildStatusLineCommand, isOmcStatusLine } from './lib/hud-statusline.mjs';
+import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
+
+hardenWindowsExeSearch();
 
 const scriptsDir = dirname(fileURLToPath(import.meta.url));
 const isWindows = process.platform === 'win32';
