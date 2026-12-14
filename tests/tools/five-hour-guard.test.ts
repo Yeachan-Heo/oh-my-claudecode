@@ -1592,7 +1592,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
         await waitFor(() => /hold-start/.test(readText(control)), 20000, 'the hold-start of the hook with an ordinary log');
         await sleep(500);
         expect(h.exited, 'the hook holds').toBe(false);
-        unlinkSync(f.pause);
+        await unlinkWhenFree(f.pause);
         await Promise.race([h.done, sleep(20000)]);
         await Promise.race([c.done, sleep(20000)]);
       } finally { await h.stop(); await c.stop(); }
@@ -2353,14 +2353,22 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
       `$FHG_UNSET/audit.py:stream`,
       'audit.py:stream',
       './audit.py:$FHG_STREAM',
+      '"$FHG_UNSET/../audit.py:$FHG_STREAM"',
     ];
-    for (const form of forms) {
+    const spaced = join(dir, 'Jane Doe');
+    mkdirSync(spaced);
+    const spacedAudit = join(spaced, 'audit.py');
+    writeFileSync(spacedAudit, program, 'utf8');
+    for (const [form, output] of [
+      ...forms.map(form => [form, audit]),
+      ['"$FHG_UNSET/Jane Doe/audit.py:$FHG_STREAM"', spacedAudit],
+    ]) {
       writeBeside(f, `cat ${form}`);
-      writeConfig(f, { state_file: audit });
+      writeConfig(f, { state_file: output });
       const r = runSync(GUARD, guardArgs(f, ['--once']));
       expect(r.status, `${form}: ${r.stdout}${r.stderr}`).toBe(2);
       expect(r.stderr, form).toMatch(/is not read to its end/);
-      expect(readText(audit), `${form}: the file is intact`).toBe(program);
+      expect(readText(output), `${form}: the file is intact`).toBe(program);
     }
     const alias = join(f.dir, 'other-name.py');
     linkSync(audit, alias);
