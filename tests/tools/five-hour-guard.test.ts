@@ -2417,6 +2417,23 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     expect(result.status, result.stderr).toBe(0);
   });
 
+  it('distinguishes shell defaults from Windows streams on leading-dash operands', () => {
+    const f = fixture('dash-stream');
+    const result = runPyCode([
+      'import ntpath, os, runpy, sys',
+      'sys.argv = sys.argv[1:]',
+      'guard = runpy.run_path(sys.argv[0])',
+      'os.name, os.path, os.sep = "nt", ntpath, ntpath.sep',
+      'os.environ.pop("STREAM", None)',
+      'scan = guard["command_programs"]',
+      'scan.__globals__["written_files"] = lambda: [("log_file", "C:/hooks/-audit.py")]',
+      'assert guard["session_dependent"]("-audit.py:$STREAM", True, False, [], ["C:/hooks"], True, True, set(), [], False, [], True)',
+      'for value in ("${FHG_A:-x}", "${FHG_A:-${FHG_B:-C:/other/x}}", "${FHG_A:=x}", "${FHG_A:+x}", "${FHG_A:?missing}"):',
+      '    list(scan("FHG_A=x; C:/Python/python.exe " + value))',
+    ].join('\n'), [GUARD, ...guardArgs(f)]);
+    expect(result.status, result.stderr).toBe(0);
+  });
+
   it('checks both native and converted Git Bash stream bases', () => {
     const f = fixture('msys-stream');
     const result = runPyCode([
