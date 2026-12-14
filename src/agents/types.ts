@@ -52,7 +52,7 @@ export interface AgentPromptMetadata {
   useWhen?: string[];
   /** When NOT to use this agent */
   avoidWhen?: string[];
-  /** Description for dynamic prompt building */
+  /** Short agent description; no code path reads it */
   promptDescription?: string;
   /** Tools this agent uses (for tool selection guidance) */
   tools?: string[];
