@@ -1,5 +1,5 @@
 {
-  "about": "OMC_* environment variables read by production code under src/ (literal process.env reads and names held in OMC_* constants). class: public when README.md or docs/ mention the name, internal otherwise. Review the class per name; the test tests/lint/omc-env-inventory.test.ts fails on any read missing from this list and on any listed name that is no longer read.",
+  "about": "OMC_* environment variables read by production code under src/ (literal process.env reads including through defaulted parameters and names held in OMC_* constants). class: public when README.md or docs/ mention the name, internal otherwise. Review the class per name; the test tests/lint/omc-env-inventory.test.ts fails on any read missing from this list and on any listed name that is no longer read.",
   "variables": [
     {
       "name": "OMC_AFK_INCLUDE_USER_SETTINGS",
@@ -88,6 +88,10 @@
     {
       "name": "OMC_DISABLE_ALIAS_RESOLVER",
       "class": "internal"
+    },
+    {
+      "name": "OMC_DISABLE_MULTIREPO",
+      "class": "public"
     },
     {
       "name": "OMC_DISABLE_TOOLS",
@@ -218,7 +222,51 @@
       "class": "internal"
     },
     {
+      "name": "OMC_JEV",
+      "class": "public"
+    },
+    {
+      "name": "OMC_JEV_ENDPOINT",
+      "class": "public"
+    },
+    {
+      "name": "OMC_JEV_EXCERPT_CHARS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_JEV_LOG_CONTEXT",
+      "class": "public"
+    },
+    {
+      "name": "OMC_JEV_LOG_DIR",
+      "class": "public"
+    },
+    {
+      "name": "OMC_JEV_LOG_MAX_MB",
+      "class": "public"
+    },
+    {
+      "name": "OMC_JEV_MAX_REQUESTS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_JEV_MODEL",
+      "class": "public"
+    },
+    {
+      "name": "OMC_JEV_PROFILE",
+      "class": "public"
+    },
+    {
       "name": "OMC_JEV_QUIET",
+      "class": "public"
+    },
+    {
+      "name": "OMC_JEV_STATE_OMIT_IDS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_JEV_TIMEOUT_MS",
       "class": "public"
     },
     {
@@ -254,6 +302,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_MODEL_MEDIUM",
+      "class": "internal"
+    },
+    {
       "name": "OMC_NETWORK_ACCESS",
       "class": "internal"
     },
@@ -286,6 +338,14 @@
       "class": "public"
     },
     {
+      "name": "OMC_PANEL_QUOTA_KEY_FILE",
+      "class": "public"
+    },
+    {
+      "name": "OMC_PANEL_QUOTA_READ_URL",
+      "class": "public"
+    },
+    {
       "name": "OMC_PANEL_QUOTA_WAIT",
       "class": "public"
     },
@@ -300,6 +360,10 @@
     {
       "name": "OMC_PRECOMPACT_PUBLISHER_IMPORT",
       "class": "internal"
+    },
+    {
+      "name": "OMC_PROJECT_MEMORY_FRAME",
+      "class": "public"
     },
     {
       "name": "OMC_PROVIDER_MODEL_PREFIXES",
@@ -406,6 +470,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_RUNTIME_V2",
+      "class": "public"
+    },
+    {
       "name": "OMC_SANDBOX_MODE",
       "class": "internal"
     },
@@ -506,6 +574,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_TEAM_MULTIPLEXER",
+      "class": "public"
+    },
+    {
       "name": "OMC_TEAM_NO_RC",
       "class": "internal"
     },
@@ -526,6 +598,14 @@
       "class": "internal"
     },
     {
+      "name": "OMC_TEAM_SHELL_READY_TIMEOUT_MS",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_TEAM_SKIP_READY_WAIT",
+      "class": "internal"
+    },
+    {
       "name": "OMC_TEAM_START_ACK_DECISION_TIMEOUT_MS",
       "class": "internal"
     },
@@ -534,7 +614,19 @@
       "class": "internal"
     },
     {
+      "name": "OMC_TEAM_START_SUBMIT_TIMEOUT_MS",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_TEAM_STATE_ROOT",
+      "class": "public"
+    },
+    {
       "name": "OMC_TEAM_WORKER",
+      "class": "public"
+    },
+    {
+      "name": "OMC_TEAM_WORKER_ENV_PASSTHROUGH",
       "class": "public"
     },
     {
