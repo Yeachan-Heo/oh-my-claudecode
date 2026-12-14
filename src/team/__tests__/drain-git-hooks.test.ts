@@ -408,6 +408,57 @@ describe('Team drain Git hook configuration', () => {
     expect(existsSync(join(merger, 'old/a.txt'))).toBe(false);
   });
 
+  it.skipIf(process.platform === 'win32').each(['push', 'strip'])('recovers subtree strategy additions outside the preview tree (%s)', async direction => {
+    const { repoRoot, leaderBranch } = config;
+    const worker = fixture.workers[0];
+    const moved = direction === 'push' ? repoRoot : worker.worktreePath;
+    mkdirSync(join(moved, 'subdir'));
+    git(moved, 'mv', 'README.md', 'subdir/README.md');
+    git(moved, 'commit', '-qm', 'Move tree under subdir');
+    if (direction === 'strip') git(repoRoot, 'commit', '--allow-empty', '-qm', 'Diverge leader');
+    git(repoRoot, 'config', 'merge.directoryRenames', 'false');
+    git(repoRoot, 'config', `branch.${leaderBranch}.mergeOptions`, '-s subtree');
+    const incoming = direction === 'push' ? '' : 'subdir/';
+    const destination = direction === 'push' ? 'subdir/' : '';
+    await fixture.commitFile(worker.name, `${incoming}a-first.txt`, 'first\n');
+    const sha = await fixture.commitFile(worker.name, `${incoming}z-last.bin`, 'last\n');
+    const merger = join(repoRoot, '..', 'subtree-merger');
+    git(repoRoot, 'worktree', 'add', '--force', merger, leaderBranch);
+    const base = git(merger, 'rev-parse', 'HEAD');
+    writeFileSync(join(merger, '.gitattributes'), 'z-last.bin filter=slow\n');
+    writeFileSync(join(merger, `${destination}unrelated.txt`), 'keep before\n');
+    git(merger, 'config', 'filter.slow.smudge',
+      `cat; cp ${destination}a-first.txt observed && echo keep-during > unrelated-during.txt && sleep 5`);
+    const runner = createDrainGit(Date.now() + 1500, merger, `refs/heads/${leaderBranch}`);
+    try {
+      await runner.git(merger, 'read-tree', 'HEAD');
+      // With directory renames disabled, the preview retains incoming names.
+      // Supply that tree explicitly, including on Git without --write-tree.
+      await runner.prepareCheckout(base, sha, sha);
+      await expect(runner.git(merger, 'merge', '--no-ff', '--no-edit', sha)).rejects.toBeInstanceOf(DrainTimeout);
+    } finally {
+      await runner.dispose();
+    }
+    expect(readFileSync(join(merger, 'observed'), 'utf8')).toBe('first\n');
+    expect(existsSync(join(merger, `${destination}a-first.txt`))).toBe(false);
+    expect(readFileSync(join(merger, `${destination}unrelated.txt`), 'utf8')).toBe('keep before\n');
+    expect(readFileSync(join(merger, 'unrelated-during.txt'), 'utf8')).toBe('keep-during\n');
+    expect(git(merger, 'rev-parse', 'HEAD')).toBe(base);
+
+    git(merger, 'config', 'filter.slow.smudge', 'cat');
+    const retry = createDrainGit(Date.now() + 5000, merger, `refs/heads/${leaderBranch}`);
+    try {
+      await retry.git(merger, 'read-tree', 'HEAD');
+      await retry.prepareCheckout(base, sha, sha);
+      await retry.git(merger, 'merge', '--no-ff', '--no-edit', sha);
+    } finally {
+      await retry.dispose();
+    }
+    expect(readFileSync(join(merger, `${destination}a-first.txt`), 'utf8')).toBe('first\n');
+    expect(readFileSync(join(merger, `${destination}z-last.bin`), 'utf8')).toBe('last\n');
+    expect(ancestryStatus(sha)).toBe(0);
+  }, 15000);
+
   it.skipIf(process.platform !== 'linux').each([false, true])('reclaims only owned nested shallow fetch locks (replacement: %s)', async replacement => {
     const { repoRoot, leaderBranch } = config;
     git(repoRoot, 'commit', '--allow-empty', '-qm', 'second generation');

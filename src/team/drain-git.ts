@@ -1,4 +1,6 @@
 import { exited, registerWriter, reservationExited } from './drain-process.js';
+import { addSubtreeCandidates } from './drain-subtree.js';
+import { nestedIndexCapture, releaseNestedIndex } from './drain-nested-index.js';
 import { currentStrictProcessStartIdentity } from './team-owner-epoch.js';
 import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import {
@@ -211,6 +213,7 @@ exec git "$@"
       ln -f "$1" "$scratch/$2" || exit 1
     fi
   }
+  ${nestedIndexCapture}
   input="$scratch/transaction-$$"
   cat > "$input" || exit 1
   # Drivers inherit the proxy but can bypass the hook's git shim.
@@ -459,6 +462,7 @@ function releaseReservation(scratch: string, leaderLock?: string): void {
   const lock = join(dirname(scratch), 'index.lock');
   if (sameFile(owner, lock)) {
     if (leaderLock) {
+      releaseNestedIndex(scratch, commonDir(dirname(scratch)));
       releaseRefPins(scratch);
       for (const name of ['packed-refs.new', 'packed-refs.lock', 'shallow.lock']) {
         const path = join(commonDir(dirname(scratch)), name);
@@ -722,6 +726,7 @@ export function createDrainGit(deadline: number, mergerPath: string, leaderRef: 
         if (name) candidates.add(name);
       }
     }
+    await addSubtreeCandidates(run, mergerPath, leaderRef, leaderSha, workerSha, candidates, deadline);
     checkoutBase = leaderSha;
     additions = [...candidates];
   }

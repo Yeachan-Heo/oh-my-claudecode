@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
-import { existsSync, linkSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, linkSync, mkdirSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { hostname } from 'node:os';
 import { dirname, join } from 'node:path';
 
@@ -10,6 +10,7 @@ import { createMergeFixture, hasExited } from './helpers/merge-fixture.js';
 import type { OrchestratorConfig } from '../merge-orchestrator.js';
 import { createDrainGit, recoverDrainReservation } from '../drain-git.js';
 import { currentStrictProcessStartIdentity } from '../team-owner-epoch.js';
+import { releaseNestedIndex } from '../drain-nested-index.js';
 
 describe('Team drain Git POSIX crash recovery', () => {
   const { setup, cleanup, start, drain, ancestryStatus, git, installGitHook } = createMergeFixture();
@@ -20,6 +21,86 @@ describe('Team drain Git POSIX crash recovery', () => {
     ({ fixture, config } = await setup());
   });
   afterEach(cleanup);
+
+  it.runIf(process.platform === 'linux')('recovers main checkout commit --only indexes after nested cancellation', async () => {
+    config.drainTimeoutMs = 2000;
+    const handle = await start();
+    await handle.registerWorker('worker-1');
+    await fixture.commitFile('worker-1', 'incoming.txt', 'incoming\n');
+    const selected = 'selected.txt';
+    writeFileSync(join(config.repoRoot, selected), 'before\n');
+    git(config.repoRoot, 'add', '--', selected);
+    git(config.repoRoot, 'commit', '-qm', 'Selected path baseline');
+    writeFileSync(join(config.repoRoot, selected), 'after\n');
+    vi.stubEnv('NESTED_MAIN', config.repoRoot);
+    installGitHook('pre-merge-commit', [
+      'unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE',
+      'NESTED_COMMIT=1 git -C "$NESTED_MAIN" commit --only -qm nested -- selected.txt || exit 1',
+    ].join('\n'));
+    const hook = installGitHook('reference-transaction', [
+      '[ "$NESTED_COMMIT" = 1 ] && [ "$1" = prepared ] || exit 0',
+      'cat >/dev/null',
+      'echo "$PPID" > "$0.ready"',
+      'kill -STOP "$PPID"',
+      'sleep 6',
+    ].join('\n'));
+
+    expect((await drain(handle)).unmerged).toContainEqual({ workerName: 'worker-1', reason: 'drain-timeout' });
+    expect(existsSync(hook + '.ready')).toBe(true);
+    const pid = readFileSync(hook + '.ready', 'utf8').trim();
+    const common = git(config.repoRoot, 'rev-parse', '--absolute-git-dir');
+    expect(existsSync(join(common, 'index.lock'))).toBe(false);
+    expect(existsSync(join(common, `next-index-${pid}.lock`))).toBe(false);
+    git(config.repoRoot, 'add', '--', selected);
+    expect(git(config.repoRoot, 'diff', '--cached', '--name-only')).toContain(selected);
+  }, 10000);
+
+  it('releases only matching nested index pins and preserves replaced or unrelated locks', () => {
+    const common = git(config.repoRoot, 'rev-parse', '--absolute-git-dir');
+    const scratch = join(common, 'nested-index-test');
+    mkdirSync(scratch);
+    const main = join(common, 'index.lock');
+    const next = join(common, 'next-index-123.lock');
+    const foreign = join(common, 'next-index-456.lock');
+    writeFileSync(main, 'owned');
+    writeFileSync(next, 'owned');
+    writeFileSync(foreign, 'foreign');
+    linkSync(main, join(scratch, 'nested-index.lock'));
+    linkSync(next, join(scratch, 'nested-next-index-123.lock'));
+    unlinkSync(main);
+    writeFileSync(main, 'replacement');
+
+    releaseNestedIndex(scratch, common);
+
+    expect(readFileSync(main, 'utf8')).toBe('replacement');
+    expect(readFileSync(foreign, 'utf8')).toBe('foreign');
+    expect(existsSync(next)).toBe(false);
+  });
+
+  it.runIf(process.platform === 'linux')('does not capture unrelated main index locks during nested ref writes', async () => {
+    const handle = await start();
+    const merger = handle.getState().mergerWorktreePath;
+    await drain(handle);
+    const common = git(config.repoRoot, 'rev-parse', '--absolute-git-dir');
+    const main = join(common, 'index.lock');
+    const next = join(common, 'next-index-123.lock');
+    writeFileSync(main, 'foreign main index lock');
+    writeFileSync(next, 'foreign temporary index lock');
+    vi.stubEnv('NESTED_MAIN', config.repoRoot);
+    installGitHook('post-index-change', [
+      'unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE',
+      'git -C "$NESTED_MAIN" update-ref refs/heads/bookkeeping HEAD || exit 1',
+    ].join('\n'));
+    const session = createDrainGit(Date.now() + 5000, merger, 'refs/heads/' + config.leaderBranch);
+    try {
+      await session.git(merger, 'reset', '--hard', 'HEAD');
+      expect(git(config.repoRoot, 'rev-parse', 'refs/heads/bookkeeping')).toBe(git(config.repoRoot, 'rev-parse', 'HEAD'));
+    } finally {
+      await session.dispose();
+    }
+    expect(readFileSync(main, 'utf8')).toBe('foreign main index lock');
+    expect(readFileSync(next, 'utf8')).toBe('foreign temporary index lock');
+  });
 
   it.skipIf(process.platform === 'win32')('pins nested writes without a user reference hook', async () => {
     const handle = await start();

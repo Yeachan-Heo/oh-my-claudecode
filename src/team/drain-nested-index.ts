@@ -1,0 +1,45 @@
+import { lstatSync, readdirSync, unlinkSync } from 'node:fs';
+import { join } from 'node:path';
+
+// commit --only closes its index descriptors before preparing refs. Prove the
+// direct Git parent's command and default index selection instead of treating
+// any index.lock found in the common directory as ours.
+export const nestedIndexCapture = `
+  if [ "$1" = prepared ] && [ "$pseudo_prefix" = common- ] &&
+     [ "$(cat /proc/$PPID/comm 2>/dev/null)" = git ] &&
+     [ "$(git rev-parse --path-format=absolute --git-path index)" = "$writer_dir/index" ] &&
+     awk 'BEGIN { RS="\\0" }
+       NR == 1 { next }
+       !command {
+         if (value) { value=0; next }
+         if ($0 ~ /^(-C|-c|--git-dir|--work-tree|--namespace|--config-env|--super-prefix)$/) { value=1; next }
+         if ($0 ~ /^-/) next
+         command=$0; next
+       }
+       argument { argument=0; next }
+       $0 == "--" { exit }
+       $0 == "--only" || $0 == "-o" { only=1; next }
+       $0 ~ /^(--message|--file|--reuse-message|--reedit-message|--author|--date|-F|-C|-c|-[qvn]*m)$/ { argument=1; next }
+       $0 ~ /^(--quiet|--verbose|--no-verify|--allow-empty|--allow-empty-message|-[qvn]+)$/ { next }
+       $0 ~ /^--(message|file|author|date)=/ { next }
+       $0 ~ /^-/ { invalid=1 }
+       END { exit command != "commit" || !only || invalid }
+     ' /proc/$PPID/cmdline &&
+     [ -f "$writer_dir/index.lock" ] && [ ! -L "$writer_dir/index.lock" ] &&
+     [ -f "$writer_dir/next-index-$PPID.lock" ] && [ ! -L "$writer_dir/next-index-$PPID.lock" ]; then
+    ln -f "$writer_dir/index.lock" "$scratch/nested-index.lock" || exit 1
+    ln -f "$writer_dir/next-index-$PPID.lock" "$scratch/nested-next-index-$PPID.lock" || exit 1
+  fi
+`;
+
+export function releaseNestedIndex(scratch: string, common: string): void {
+  for (const name of readdirSync(scratch)) {
+    if (name !== 'nested-index.lock' && !/^nested-next-index-[1-9]\d*\.lock$/.test(name)) continue;
+    const pin = lstatSync(join(scratch, name), { bigint: true, throwIfNoEntry: false });
+    const target = join(common, name.slice('nested-'.length));
+    const lock = lstatSync(target, { bigint: true, throwIfNoEntry: false });
+    if (pin?.isFile() && lock?.isFile() && pin.ino !== 0n && pin.ino === lock.ino && pin.dev === lock.dev) {
+      unlinkSync(target);
+    }
+  }
+}
