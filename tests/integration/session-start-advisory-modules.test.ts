@@ -38,14 +38,15 @@ describe('stale-run and run-reconciliation advisories used by session-start', ()
     const checkpointPath = join(checkpointDir, 'checkpoint-advisory-timeout.json');
     const startedPath = join(dir, 'advisory-started');
     const restoredPath = join(dir, '.omc', 'state', 'checkpoints-restored', sessionId, 'restored.json');
-    // Copy the real entrypoint and its dependencies, including run.cjs and windows-search.cjs.
+    // Copy the real entrypoint and its dependencies, including hook-timeout.cjs and windows-search.cjs.
     // Pin elapsed time and runner platform, not the computed deadline or admission logic.
+    // session-start.mjs takes its inner budget from lib/hook-timeout.cjs, so that is the export to pin.
     cpSync(fileURLToPath(new URL('../../scripts/', import.meta.url)), scripts, { recursive: true });
     const preload = join(dir, 'clock.cjs');
     writeFileSync(preload, `
-      const runner = require('./scripts/run.cjs');
-      const resolve = runner.resolveInnerTimeoutMs;
-      runner.resolveInnerTimeoutMs = hook => resolve(hook, '${platform}');
+      const hookTimeout = require('./scripts/lib/hook-timeout.cjs');
+      const resolve = hookTimeout.resolveInnerTimeoutMs;
+      hookTimeout.resolveInnerTimeoutMs = hook => resolve(hook, '${platform}');
       Object.defineProperty(require('node:perf_hooks').performance, 'now', { value: () => ${elapsed} });
     `);
     mkdirSync(home, { recursive: true });
