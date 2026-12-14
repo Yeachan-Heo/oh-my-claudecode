@@ -612,6 +612,9 @@ export function createDrainGit(deadline: number, mergerPath: string, leaderRef: 
     // Automatic maintenance can start untracked pack-refs writers during fetch or merge.
     const argv = ['-c', 'maintenance.auto=false'];
     if (indexDir) argv.push('-c', 'submodule.recurse=false');
+    // Cleanliness probes run outside the hook proxy. Scan directly rather
+    // than letting an fsmonitor hook start an untracked ref transaction.
+    if (args[0] === 'diff-index' || args[0] === 'diff-files') argv.push('-c', 'core.fsmonitor=false');
     if (hookScope) argv.push('-c', 'include.path=' + hookScope);
     // Both the legacy conflict preview and checkout recovery can list more
     // paths than the runners' bounded stdout. Git commands run serially.

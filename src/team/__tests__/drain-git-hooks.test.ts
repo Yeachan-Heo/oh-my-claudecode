@@ -17,6 +17,27 @@ describe('Team drain Git hook configuration', () => {
   });
   afterEach(cleanup);
 
+  it.each([
+    ['diff-index', '--cached', '--quiet', '--ignore-submodules=none', 'HEAD', '--'],
+    ['diff-files', '--quiet', '--ignore-submodules=all', '--'],
+  ])('does not launch an untracked fsmonitor during %s', async (command, ...args) => {
+    const { repoRoot, leaderBranch } = config;
+    const merger = join(repoRoot, '..', 'monitor-merger');
+    git(repoRoot, 'worktree', 'add', '--force', merger, leaderBranch);
+    const runner = createDrainGit(Date.now() + 5000, merger, `refs/heads/${leaderBranch}`);
+    try {
+      await runner.git(merger, 'reset', '--hard', 'HEAD');
+      const monitor = installGitHook('monitor', 'touch "$0.ran"; exit 1');
+      git(repoRoot, 'config', 'core.fsmonitor', monitor.replaceAll('\\', '/'));
+      git(merger, command, ...args);
+      unlinkSync(monitor + '.ran');
+      await runner.git(merger, command, ...args);
+      expect(existsSync(monitor + '.ran')).toBe(false);
+    } finally {
+      await runner.dispose();
+    }
+  });
+
   it('honors a commit-msg veto installed during pre-merge-commit', async () => {
     const handle = await start();
     await handle.registerWorker('worker-1');
