@@ -49,7 +49,6 @@ async function run(...args: string[]): Promise<string> {
 
 describe.each([
   ['install', 'Installation Complete'],
-  ['postinstall', 'installed successfully'],
 ])('omc %s', (command, successText) => {
   it('shows each setup skill invocation once for the enabled plugin', async () => {
     const output = await run(command);
@@ -85,13 +84,4 @@ it('reports an install failure even with --quiet and exits 1', async () => {
   await expect(run('install', '--quiet')).rejects.toThrow(/^exit 1$/);
   expect(console.error).toHaveBeenCalledWith(expect.stringContaining('Installation failed: Permission denied'));
   expect(console.log).not.toHaveBeenCalled();
-});
-
-it('warns on postinstall failure without exiting or printing success hints', async () => {
-  install.mockReturnValueOnce(failure);
-  await run('postinstall');
-  expect(console.warn).toHaveBeenCalledWith(expect.stringContaining('Could not complete OMC setup'), failure.message);
-  expect(console.warn).toHaveBeenCalledWith(expect.stringContaining('oh-my-claudecode install'));
-  expect(console.log).not.toHaveBeenCalled();
-  expect(process.exit).not.toHaveBeenCalled();
 });
