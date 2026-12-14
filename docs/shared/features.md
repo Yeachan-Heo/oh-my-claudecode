@@ -89,14 +89,6 @@ Use `--force` to skip graceful waits in the current session without widening sco
 Use `--all` to cancel across sessions; combine `--force --all` for forced cancellation across sessions.
 Neither flag bypasses state locks or ownership checks.
 
-## Verification Module (v3.4)
-
-Reusable verification protocol for workflows.
-
-**Standard Checks:** BUILD, TEST, LINT, FUNCTIONALITY, ARCHITECT, TODO, ERROR_FREE
-
-**Evidence validation:** 5-minute freshness detection, pass/fail tracking
-
 ## State Management (v3.4)
 
 Standardized state file locations.
