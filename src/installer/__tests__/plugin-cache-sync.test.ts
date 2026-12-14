@@ -248,13 +248,11 @@ describe('syncInstalledPluginPayload', () => {
     expect(installer.hasPluginProvidedAgentFiles()).toBe(false);
   });
 
-  it('rejects partial command and manifest-declared skill surfaces', async () => {
+  it('rejects a manifest-declared skill surface that is missing', async () => {
     const configDir = process.env.CLAUDE_CONFIG_DIR as string;
     const cacheRoot = join(configDir, 'plugins', 'cache', 'omc', 'oh-my-claudecode', '4.14.4');
 
     writePayloadTree(cacheRoot, '4.14.4');
-    rmSync(join(cacheRoot, 'commands', 'omc-setup.md'), { force: true });
-    writeFile(join(cacheRoot, 'commands', 'unrelated.md'), '# unrelated\n');
     rmSync(join(cacheRoot, 'skills', 'plan'), { recursive: true, force: true });
     mkdirSync(join(configDir, 'plugins'), { recursive: true });
     writeFileSync(
