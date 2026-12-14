@@ -89,7 +89,7 @@ describe('Agent Registry Validation', () => {
     }
   });
 
-  test('agent model family is the same in agents/*.md and the registry defaults', () => {
+  test('agents/*.md model family matches the registry and both carry a description', () => {
     const agentsDir = path.join(__dirname, '../../agents');
     const promptFiles = fs.readdirSync(agentsDir).filter((file) => file.endsWith('.md') && file !== 'AGENTS.md');
     const agents = getAgentDefinitions();
@@ -102,6 +102,8 @@ describe('Agent Registry Validation', () => {
 
       expect(modelFamily(String(metadata.model)), `${name} md model family`).toBeDefined();
       expect(modelFamily(agents[name]?.model), `${name} registry model family`).toBe(modelFamily(String(metadata.model)));
+      expect(String(metadata.description).trim(), `${name} md description`).not.toBe('');
+      expect(agents[name]?.description?.trim(), `${name} registry description`).toBeTruthy();
     }
   });
 
