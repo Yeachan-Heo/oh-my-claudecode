@@ -126,6 +126,8 @@ describe.each([SCRIPT_PATH, join(root, 'templates', 'hooks', 'keyword-detector.m
     'stopomc, затем объясни, что такое ralph',
     'stopomc, а что дальше?',
     'cancelomc, а потом расскажи про autopilot',
+    'stopomc, почему ты продолжаешь?',
+    'cancelomc, объясни что происходит',
     'Summarize the logs, then используй stopomc',
     'Please summarize the logs and then используй cancelomc',
   ])('honors polite cancellation: %s', (prompt) => {
@@ -166,6 +168,7 @@ describe.each([SCRIPT_PATH, join(root, 'templates', 'hooks', 'keyword-detector.m
     'Should I use autopilot to investigate как работает авторизация?',
     'Explain this instruction:\nнужно запустить autopilot перед npm run build',
     'Explain this instruction:\nautopilot: исправь тесты',
+    'Rewrite this example instruction:\nautopilot fix the state machine and add regression tests',
     'Вопрос: нужно запустить ralph ? ответь да или нет',
     'Вопрос: нужно запустить ralph; или это лишнее?',
     'Вопрос: нужно запустить ralplan; либо это лишнее?',
@@ -198,6 +201,8 @@ describe.each([SCRIPT_PATH, join(root, 'templates', 'hooks', 'keyword-detector.m
     'запусти «autopilot» и исправь тесты',
     'Запусти «autopilot: исправь тесты»',
     'Запусти «autopilot:\nисправь тесты»',
+    'Please use the “autopilot:\nfix the failing tests”',
+    'Rewrite the parser:\nautopilot fix the state machine and add regression tests',
     'autopilot: write статью о том, как работает кэш',
     'Please run "autopilot: fix the login endpoint and add regression tests for all connection failures recorded in the client log"',
     'Нужно запустить autopilot\nВсе готово?',
@@ -227,6 +232,14 @@ describe.each([SCRIPT_PATH, join(root, 'templates', 'hooks', 'keyword-detector.m
     'запусти autopilot и расскажи о результате; все готово?',
   ])('preserves a separate activation clause: %s', (prompt) => {
     expect(detectedModes(prompt, script)).toEqual(['AUTOPILOT']);
+  });
+
+  it.each([
+    'ralph: добавь тесты?',
+    'ralph: обнови зависимости?',
+    'ralph: удали неиспользуемый код?',
+  ])('preserves a work imperative ending in a question mark: %s', (prompt) => {
+    expect(detectedModes(prompt, script)).toEqual(['RALPH']);
   });
 
   it.each([
@@ -264,6 +277,8 @@ describe.each([SCRIPT_PATH, join(root, 'templates', 'hooks', 'keyword-detector.m
     'объясни, почему нужно запустить ralph перед npm run build',
     'расскажи, зачем нужно включить ralph',
     'Расскажи, как нужно запустить ralph',
+    'Расскажи, когда нужно запустить ralph',
+    'Расскажи, где нужно запустить ralph',
   ])('recognizes explanation requests without a question mark: %s', (prompt) => {
     expect(detectedModes(prompt, script)).toEqual([]);
   });

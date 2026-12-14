@@ -448,7 +448,7 @@ function omcRuHasHelpIntent(text, modeOffset = text.length) {
   text = text.replace(OMC_RU_DECLINED_HELP,
     match => /[,—–]$/u.test(match) ? ' '.repeat(match.length) : match);
   // Indirect questions can embed a modal command without a final question mark.
-  if (/(?<![\p{L}\p{N}_])(?:почему|как)\s+(?:нужно|надо|стоит)(?!\p{L})/u.test(text.slice(0, modeOffset))) return true;
+  if (/(?<![\p{L}\p{N}_])(?:почему|как|когда|где)\s+(?:нужно|надо|стоит)(?!\p{L})/u.test(text.slice(0, modeOffset))) return true;
   // Polite questions use infinitives: «можешь объяснить, почему …».
   const explanation = text.search(/(?<![\p{L}\p{N}_])(?:объяснить|рассказать|ответить)(?![\p{L}\p{N}_])/u);
   if (explanation >= 0) {
@@ -463,7 +463,7 @@ function omcRuHasHelpIntent(text, modeOffset = text.length) {
 }
 
 // Imperatives and polite requests that make a «…?» sentence a command.
-const OMC_RU_IMPERATIVE_PATTERN = /(?<![\p{L}\p{N}_])(?:сделай|делай|доделай|доведи|доводи|добей|дожми|запусти|запускай|включи|включай|начни|начинай|давай|проведи|разбери|составь|поставь|заведи|оформи|работай|продолжай|реализуй|собери|напиши|почини|исправь|построй|используй|юзай|стартуй|активируй|подключи|вруби|возьми|веди|отмени|останови|выключи|отключи|сбрось|прекрати|заверши|стоп|запили|чини|жми|гони|го|поехали|создай|разработай|настрой|перенеси|сверстай|переведи|перепиши|зафиксируй|сравни)(?:те)?(?![\p{L}\p{N}_])/u;
+const OMC_RU_IMPERATIVE_PATTERN = /(?<![\p{L}\p{N}_])(?:сделай|делай|доделай|доведи|доводи|добей|дожми|запусти|запускай|включи|включай|начни|начинай|давай|проведи|разбери|составь|поставь|заведи|оформи|работай|продолжай|реализуй|собери|напиши|добавь|обнови|удали|почини|исправь|построй|используй|юзай|стартуй|активируй|подключи|вруби|возьми|веди|отмени|останови|выключи|отключи|сбрось|прекрати|заверши|стоп|запили|чини|жми|гони|го|поехали|создай|разработай|настрой|перенеси|сверстай|переведи|перепиши|зафиксируй|сравни)(?:те)?(?![\p{L}\p{N}_])/u;
 const OMC_RU_POLITE_PATTERN = /(?<![\p{L}\p{N}_])(?:можешь|можете|сможешь|сможете|мог(?:ла|ли)?\s+бы)(?![\p{L}\p{N}_])/u;
 const OMC_RU_REPORT_PATTERN = /(?:\sи\s+|,\s*)(?:объясни|расскажи)(?:те)?(?=[\s,])/u;
 const OMC_RU_SENTENCE_BREAK = /[.!?？;\n…]/u;
@@ -540,7 +540,7 @@ function hasGoverningEnglishRequest(text) {
   return hasEnglishHelpOrRewrite(clauses.length > 1 && last.toLowerCase().search(OMC_RU_IMPERATIVE_PATTERN) === 0 ? last : text);
 }
 function hasEnglishHelpOrRewrite(request) {
-  if (/^\s*(?:(?:can|could|would)\s+you\s+)?(?:please,?\s+)?(?:translate|summari[sz]e|paraphrase|rewrite|proofread)\b/i.test(request)) return true;
+  if (/^\s*(?:(?:can|could|would)\s+you\s+)?(?:please,?\s+)?(?:translate|summari[sz]e|paraphrase|proofread|rewrite(?=\s*(?:$|:)|\s+(?:(?:the|this|these|following|an?)\s+)*(?:examples?|instructions?|prompts?|commands?|references?|text|sentences?|messages?)\b))\b/i.test(request)) return true;
   for (const help of request.matchAll(new RegExp(ENGLISH_HELP_REQUEST_PATTERN, 'giu'))) {
     if (!/\b(?:no need to|not|don['’]t|never|avoid)\s*$/i.test(request.slice(0, help.index))) return true;
   }
@@ -702,7 +702,7 @@ function getLineBounds(text, position) {
 }
 
 function hasActivationBeforeQuote(text, start) {
-  return /\b(?:use|run|start|enable|activate|invoke|trigger|launch)\s+$/i.test(text.slice(Math.max(0, start - 28), start));
+  return /\b(?:use|run|start|enable|activate|invoke|trigger|launch)\s+(?:(?:the|an?)\s+)?$/i.test(text.slice(Math.max(0, start - 28), start));
 }
 
 // Test only the governing verb and the opening mode, never verbs inside the quote.
@@ -1042,7 +1042,7 @@ function isInformationalKeywordContext(text, position, keywordLength, keywordTex
     const suffix = text.slice(position + keywordLength);
     if (/^пожалуйста\s*,?$/iu.test(prefix) && /^\s*[.!?？]*\s*$/u.test(suffix)) return false;
     if (!prefix && (/^(?:\s*,\s*|\s+)пожалуйста\s*[.!?？]*\s*$/iu.test(suffix) ||
-        /^\s*,\s*а\s+(?:что|как|где|когда|почему|зачем)(?!\p{L})/iu.test(suffix) ||
+        /^\s*,\s*(?:а\s+)?(?:что|как|где|когда|почему|зачем|(?:объясни|расскажи)(?:те)?)(?!\p{L})/iu.test(suffix) ||
         /^(?:\s*,\s*|\s+)(?:и|(?:(?:а|и)\s+)?(?:затем|потом))\s+(?:объясни|расскажи)(?:те)?(?=[\s,])/iu.test(suffix))) return false;
   }
   const start = Math.max(0, position - INFORMATIONAL_CONTEXT_WINDOW);
