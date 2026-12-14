@@ -18,11 +18,13 @@ CONFIG_FILE="$CONFIG_DIR/.omc-config.json"
 # Print one top-level field of a JSON file, or the default when it is missing or null.
 # Fails when the file is missing or is not valid JSON.
 json_field() {
-  node -e '
-    const data = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
-    const value = data[process.argv[2]];
-    process.stdout.write(value === undefined || value === null || value === false ? process.argv[3] : String(value));
-  ' "$1" "$2" "$3"
+  # Volta on Windows can truncate multiline evals at the first newline (#3743).
+  local prog
+  printf -v prog '%s ' \
+    'const data = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));' \
+    'const value = data[process.argv[2]];' \
+    'process.stdout.write(value === undefined || value === null || value === false ? process.argv[3] : String(value));'
+  node -e "$prog" "$1" "$2" "$3"
 }
 
 # Cross-platform ISO date to epoch conversion
@@ -139,12 +141,18 @@ cmd_complete() {
   tmp_file=$(mktemp "${CONFIG_FILE}.tmp.XXXXXX")
   trap 'rm -f "$tmp_file"' RETURN
 
-  node -e '
-    const fs = require("fs");
-    const [file, out, timestamp, ver] = process.argv.slice(1);
-    const existing = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, "utf8")) : {};
-    fs.writeFileSync(out, JSON.stringify({ ...existing, setupCompleted: timestamp, setupVersion: ver }, null, 2) + "\n");
-  ' "$CONFIG_FILE" "$tmp_file" "$(date -Iseconds)" "$version"
+  # Keep this eval on one line too, and never replace settings with empty output.
+  local prog
+  printf -v prog '%s ' \
+    'const fs = require("fs");' \
+    'const [file, out, timestamp, ver] = process.argv.slice(1);' \
+    'const existing = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, "utf8")) : {};' \
+    'fs.writeFileSync(out, JSON.stringify({ ...existing, setupCompleted: timestamp, setupVersion: ver }, null, 2) + "\n");'
+  node -e "$prog" "$CONFIG_FILE" "$tmp_file" "$(date -Iseconds)" "$version"
+  if [ ! -s "$tmp_file" ]; then
+    echo "ERROR: Empty setup output. Existing config was not modified." >&2
+    return 1
+  fi
   mv "$tmp_file" "$CONFIG_FILE"
   trap - RETURN
 
