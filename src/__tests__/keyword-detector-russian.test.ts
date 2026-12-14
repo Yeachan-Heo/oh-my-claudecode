@@ -172,6 +172,8 @@ describe.each([SCRIPT_PATH, join(root, 'templates', 'hooks', 'keyword-detector.m
     'Нужно запустить ralph？',
     'Нужно запустить autopilot\r\nлибо лучше подождать？',
     'Translate this documentation: нужно запустить autopilot',
+    'Summarize this documentation: нужно запустить autopilot',
+    'Please summarise this instruction:\nнужно запустить ralph',
     'Please translate this instruction: нужно запустить ralph перед npm run build',
     'Объясни эту инструкцию: нужно запустить ralph перед npm run build',
     'Объясните мне этот пример: нужно включить autopilot',
@@ -261,6 +263,12 @@ describe.each([SCRIPT_PATH, join(root, 'templates', 'hooks', 'keyword-detector.m
     expect(detectedModes('Please run “\nautopilot: fix the failing test\n”', script)).toEqual(['AUTOPILOT']);
     expect(detectedModes('Example: “\nautopilot: fix the failing test\n”', script)).toEqual([]);
     expect(detectedModes('Example: “run autopilot:\nfix the failing test”', script)).toEqual([]);
+  });
+
+  it('only lets affirmative help headers suppress a command', () => {
+    expect(detectedModes('No need to explain:\nautopilot: fix the failing test', script)).toEqual(['AUTOPILOT']);
+    expect(detectedModes("Don't describe:\nautopilot: fix the failing test", script)).toEqual(['AUTOPILOT']);
+    expect(detectedModes('Please explain:\nautopilot: fix the failing test', script)).toEqual([]);
   });
 
   it('keeps a command with a follow-up explanation', () => {
