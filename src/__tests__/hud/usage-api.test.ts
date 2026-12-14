@@ -2605,7 +2605,7 @@ describe('getUsage routing - minimax', () => {
     expect(written.data.fiveHourPercent).toBe(50);
   });
 });
-describe('getUsage never refreshes or writes OAuth credentials (read-only HUD)', () => {
+describe('refresh and write-back (rate-limit monitor, refreshExpiredToken)', () => {
   const originalPlatform = process.platform;
 
   beforeAll(() => {
@@ -2620,16 +2620,39 @@ describe('getUsage never refreshes or writes OAuth credentials (read-only HUD)',
     vi.clearAllMocks();
     vi.mocked(fs.existsSync).mockReturnValue(false);
     vi.mocked(fs.readFileSync).mockReturnValue('{}');
+    vi.mocked(childProcess.execFileSync).mockImplementation(() => {
+      throw new Error('The specified item could not be found in the keychain.');
+    });
     delete process.env.ANTHROPIC_BASE_URL;
     delete process.env.ANTHROPIC_AUTH_TOKEN;
   });
 
-  it('reports an expired Keychain token as auth without calling the token endpoint or writing the Keychain', async () => {
+  it('writes refreshed token back to Keychain when source is keychain', async () => {
     const oneHourAgo = Date.now() - 60 * 60 * 1000;
     const execFileMock = vi.mocked(childProcess.execFileSync);
+    const httpsModule = await import('https') as unknown as { default: { request: ReturnType<typeof vi.fn> } };
+
+    // First call: read expired creds from keychain (username-scoped)
+    // Second call: token refresh HTTP (handled via httpsModule mock)
+    // Third call: read existing keychain entry for merge
+    // Fourth call: write updated creds back to keychain
+    let execCallCount = 0;
     execFileMock.mockImplementation((_file, args) => {
       const argsArr = args as string[];
-      if (argsArr.includes('find-generic-password')) {
+      execCallCount++;
+
+      if (argsArr.includes('find-generic-password') && argsArr.includes('-a')) {
+        // First read: return expired keychain creds
+        if (execCallCount === 1) {
+          return JSON.stringify({
+            claudeAiOauth: {
+              accessToken: 'expired-access-token',
+              refreshToken: 'valid-refresh-token',
+              expiresAt: oneHourAgo,
+            },
+          });
+        }
+        // Third call: re-read existing entry for merge before write
         return JSON.stringify({
           claudeAiOauth: {
             accessToken: 'expired-access-token',
@@ -2638,17 +2661,205 @@ describe('getUsage never refreshes or writes OAuth credentials (read-only HUD)',
           },
         });
       }
-      throw new Error(`unexpected keychain call: ${argsArr.join(' ')}`);
+
+      if (argsArr.includes('add-generic-password')) {
+        // Write-back call: capture what was written
+        return '';
+      }
+
+      // service-only fallback: no entry
+      throw new Error('The specified item could not be found in the keychain.');
     });
+
+    // Token refresh returns new tokens
+    httpsModule.default.request.mockImplementationOnce((_options: unknown, callback: (res: EventEmitter & { statusCode?: number }) => void) => {
+      const req = new EventEmitter() as EventEmitter & { end: () => void; destroy: () => void };
+      req.destroy = vi.fn();
+      req.end = () => {
+        const res = new EventEmitter() as EventEmitter & { statusCode?: number };
+        res.statusCode = 200;
+        callback(res);
+        res.emit('data', JSON.stringify({
+          access_token: 'new-access-token',
+          refresh_token: 'new-refresh-token',
+          expires_in: 3600,
+        }));
+        res.emit('end');
+      };
+      return req;
+    });
+
+    // Usage API call
+    httpsModule.default.request.mockImplementationOnce((_options: unknown, callback: (res: EventEmitter & { statusCode?: number }) => void) => {
+      const req = new EventEmitter() as EventEmitter & { end: () => void; destroy: () => void };
+      req.destroy = vi.fn();
+      req.end = () => {
+        const res = new EventEmitter() as EventEmitter & { statusCode?: number };
+        res.statusCode = 200;
+        callback(res);
+        res.emit('data', JSON.stringify({
+          five_hour: { utilization: 30 },
+          seven_day: { utilization: 60 },
+        }));
+        res.emit('end');
+      };
+      return req;
+    });
+
+    const result = await getUsage({ refreshExpiredToken: true });
+
+    expect(result.error).toBeUndefined();
+    expect(result.rateLimits?.fiveHourPercent).toBe(30);
+
+    // Verify Keychain write-back was called with add-generic-password
+    const writeBackCall = execFileMock.mock.calls.find(
+      c => Array.isArray(c[1]) && (c[1] as string[]).includes('add-generic-password')
+    );
+    expect(writeBackCall).toBeTruthy();
+
+    const writeArgs = writeBackCall![1] as string[];
+    // Should use -U flag (update) to replace existing entry
+    expect(writeArgs).toContain('-U');
+
+    // The written JSON should contain the new tokens
+    const writtenJson = writeArgs[writeArgs.indexOf('-w') + 1];
+    const written = JSON.parse(writtenJson);
+    const inner = written.claudeAiOauth ?? written;
+    expect(inner.accessToken).toBe('new-access-token');
+    expect(inner.refreshToken).toBe('new-refresh-token');
+    expect(inner.omcUsageProfileId).toBeDefined();
+    expect(inner.omcUsageProfileTokenHash).toBe(
+      createHash('sha256').update('new-refresh-token').digest('hex'),
+    );
+
+    // File credential store should NOT have been written
+    const fileWriteCall = vi.mocked(fs.writeFileSync).mock.calls.find(
+      c => String(c[0]).endsWith('.credentials.json')
+    );
+    expect(fileWriteCall).toBeUndefined();
+  });
+
+  it('writes refreshed token back to file when source is file, not to Keychain', async () => {
+    const oneHourAgo = Date.now() - 60 * 60 * 1000;
+    const execFileMock = vi.mocked(childProcess.execFileSync);
+    const mockedExistsSync = vi.mocked(fs.existsSync);
+    const mockedReadFileSync = vi.mocked(fs.readFileSync);
     const httpsModule = await import('https') as unknown as { default: { request: ReturnType<typeof vi.fn> } };
+    let credentialsContent = JSON.stringify({
+      claudeAiOauth: {
+        accessToken: 'expired-file-token',
+        refreshToken: 'file-refresh-token',
+        expiresAt: oneHourAgo,
+      },
+    });
+
+    // Keychain has no entry — only file credentials
+    execFileMock.mockImplementation(() => {
+      throw Object.assign(new Error('security command failed'), {
+        stderr: Buffer.from('The specified item could not be found in the keychain.'),
+      });
+    });
+
+    mockedExistsSync.mockImplementation(path => String(path).endsWith('.credentials.json'));
+    mockedReadFileSync.mockImplementation((path) => {
+      if (String(path).endsWith('.credentials.json')) {
+        return credentialsContent;
+      }
+      return '{}';
+    });
+    process.env.CLAUDE_CONFIG_DIR = '/tmp/test-claude';
+    const originalProfileIdentity = getUsageCredentialIdentity(false, true);
+
+    // Token refresh returns new tokens
+    httpsModule.default.request.mockImplementationOnce((_options: unknown, callback: (res: EventEmitter & { statusCode?: number }) => void) => {
+      const req = new EventEmitter() as EventEmitter & { end: () => void; destroy: () => void };
+      req.destroy = vi.fn();
+      req.end = () => {
+        const res = new EventEmitter() as EventEmitter & { statusCode?: number };
+        res.statusCode = 200;
+        callback(res);
+        res.emit('data', JSON.stringify({
+          access_token: 'new-file-access-token',
+          refresh_token: 'new-file-refresh-token',
+          expires_in: 3600,
+        }));
+        res.emit('end');
+      };
+      return req;
+    });
+
+    // Usage API call
+    httpsModule.default.request.mockImplementationOnce((_options: unknown, callback: (res: EventEmitter & { statusCode?: number }) => void) => {
+      const req = new EventEmitter() as EventEmitter & { end: () => void; destroy: () => void };
+      req.destroy = vi.fn();
+      req.end = () => {
+        const res = new EventEmitter() as EventEmitter & { statusCode?: number };
+        res.statusCode = 200;
+        callback(res);
+        res.emit('data', JSON.stringify({
+          five_hour: { utilization: 20 },
+          seven_day: { utilization: 40 },
+        }));
+        res.emit('end');
+      };
+      return req;
+    });
+
+    const result = await getUsage({ refreshExpiredToken: true });
+
+    expect(result.error).toBeUndefined();
+    expect(result.rateLimits?.fiveHourPercent).toBe(20);
+
+    // File should have been written with new tokens
+    const fileWriteCall = vi.mocked(fs.writeFileSync).mock.calls.find(
+      c => String(c[0]).endsWith('.credentials.json.tmp.' + process.pid)
+    );
+    expect(fileWriteCall).toBeTruthy();
+    const written = JSON.parse(String(fileWriteCall![1]));
+    expect(written.claudeAiOauth.accessToken).toBe('new-file-access-token');
+    expect(written.claudeAiOauth.refreshToken).toBe('new-file-refresh-token');
+    expect(written.claudeAiOauth.omcUsageProfileId).toBeDefined();
+    expect(written.claudeAiOauth.omcUsageProfileTokenHash).toBe(
+      createHash('sha256').update('new-file-refresh-token').digest('hex'),
+    );
+    credentialsContent = JSON.stringify(written);
+    expect(getUsageCredentialIdentity(false, true)).toBe(originalProfileIdentity);
+
+    // Keychain write-back should NOT have been called with add-generic-password
+    const keychainWriteCall = execFileMock.mock.calls.find(
+      c => Array.isArray(c[1]) && (c[1] as string[]).includes('add-generic-password')
+    );
+    expect(keychainWriteCall).toBeUndefined();
+  });
+
+  it('HUD path (no refreshExpiredToken) reports an expired keychain token as auth and never refreshes or writes', async () => {
+    const oneHourAgo = Date.now() - 60 * 60 * 1000;
+    const execFileMock = vi.mocked(childProcess.execFileSync);
+    const httpsModule = await import('https') as unknown as { default: { request: ReturnType<typeof vi.fn> } };
+
+    execFileMock.mockImplementation((_file, args) => {
+      const argsArr = args as string[];
+      if (argsArr.includes('find-generic-password') && argsArr.includes('-a')) {
+        return JSON.stringify({
+          claudeAiOauth: {
+            accessToken: 'expired-access-token',
+            refreshToken: 'valid-refresh-token',
+            expiresAt: oneHourAgo,
+          },
+        });
+      }
+      throw new Error('The specified item could not be found in the keychain.');
+    });
 
     const result = await getUsage();
 
+    expect(result.rateLimits).toBeNull();
     expect(result.error).toBe('auth');
     expect(httpsModule.default.request).not.toHaveBeenCalled();
-    expect(
-      execFileMock.mock.calls.some(c => Array.isArray(c[1]) && (c[1] as string[]).includes('add-generic-password')),
-    ).toBe(false);
+    const writeCall = execFileMock.mock.calls.find(
+      c => Array.isArray(c[1]) && (c[1] as string[]).includes('add-generic-password')
+    );
+    expect(writeCall).toBeUndefined();
   });
 });
 
