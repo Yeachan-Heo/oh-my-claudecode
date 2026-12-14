@@ -55,6 +55,19 @@ afterEach(() => {
   }
 });
 
+it('configures the HUD without losing settings after a leading UTF-8 BOM', () => {
+  const { home, customConfigDir } = makeHome();
+  mkdirSync(customConfigDir);
+  writeFileSync(join(customConfigDir, 'settings.json'), '\uFEFF{"theme":"dark"}');
+
+  runSetup(customConfigDir, home);
+
+  expect(readSettings(customConfigDir)).toMatchObject({
+    theme: 'dark',
+    statusLine: { type: 'command', command: expect.stringContaining('omc-hud') },
+  });
+});
+
 it('installs only Windows HUD files and preserves literal paths in the direct Node command', () => {
   const { customConfigDir } = makeHome();
   const configDir = join(customConfigDir, 'HUD $slot `true`');

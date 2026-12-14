@@ -16,6 +16,7 @@ import process from 'node:process';
 import { fileURLToPath } from 'node:url';
 import { getClaudeConfigDir } from './lib/config-dir.mjs';
 import { buildStatusLineCommand, isOmcStatusLine } from './lib/hud-statusline.mjs';
+import { stripLeadingUtf8Bom } from './lib/utf8-bom.mjs';
 import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
 
 hardenWindowsExeSearch();
@@ -51,7 +52,7 @@ console.log(`[OMC] Installed HUD wrapper: ${hudScriptPath}`);
 let settings = {};
 if (existsSync(settingsPath)) {
   try {
-    settings = JSON.parse(readFileSync(settingsPath, 'utf-8'));
+    settings = JSON.parse(stripLeadingUtf8Bom(readFileSync(settingsPath, 'utf-8')));
   } catch (error) {
     console.error(`[OMC] ${settingsPath} is not valid JSON; fix it and run this script again (${error.message})`);
     process.exit(1);
