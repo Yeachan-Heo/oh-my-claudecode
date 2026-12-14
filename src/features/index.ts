@@ -8,12 +8,7 @@ export {
   builtInMagicKeywords
 } from './magic-keywords.js';
 
-export {
-  createContinuationHook,
-  continuationSystemPromptAddition,
-  detectCompletionSignals,
-  generateVerificationPrompt
-} from './continuation-enforcement.js';
+export { continuationSystemPromptAddition } from './continuation-enforcement.js';
 
 export {
   // Types
