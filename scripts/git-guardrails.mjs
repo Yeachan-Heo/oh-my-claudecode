@@ -131,6 +131,7 @@ function guardMessage(label, activeMode) {
 const PS_ESCAPES = { '0': '\0', a: '\x07', b: '\b', e: '\x1b', f: '\f', n: '\n', r: '\r', t: '\t', v: '\v' };
 const quoteDoubleLiteral = value => /["$`\\]/.test(value) ? '\\' + value : value;
 const normalizeVariable = token => /^\$\{[\w:]+\}$/.test(token) ? token : '${PSVariable}';
+const isNullVariable = token => /^\$(?:null|\{null\})$/i.test(token);
 function decodePowerShellEscape(escaped) {
   if (escaped.length === 1) return PS_ESCAPES[escaped] ?? escaped;
   const point = Number.parseInt(escaped.slice(2, -1), 16);
@@ -197,14 +198,16 @@ function normalizePowerShell(command, depth = 0) {
       // Keep variable slots in order; leave executable expressions to the walker.
       const quoted = parts.filter(part => ['single', 'double', 'here-single', 'here-double'].includes(part.kind));
       const commaList = parts.some(part => part.kind === 'code' && part.text.includes(','));
-      const elements = (array || commaList) && quoted.length && parts.flatMap(part => {
+      const elements = (array || commaList || isNullVariable(body)) && parts.flatMap(part => {
         if (part.kind !== 'code') return [part];
         // Paired backticks are literal; only an unpaired one continues a line.
         const code = part.text.replace(/``|`(?:\r\n?|\n)/g, token => token === '``' ? token : '');
         return code.split(/[\s,;]+/).filter(Boolean);
       });
       if (elements && elements.every(item => typeof item !== 'string' || /^\$(?:[\w:]+|\{[\w:]+\})$/.test(item))) {
-        const values = elements.map(item => typeof item === 'string' ? normalizeVariable(item) : expression(item.text));
+        // Native binding omits nulls, but not quoted strings or unknown variables.
+        const values = elements.filter(item => !argumentPosition || typeof item !== 'string' || !isNullVariable(item))
+          .map(item => typeof item === 'string' ? normalizeVariable(item) : expression(item.text));
         // At a pipeline start (including an assignment RHS), the array is
         // data. Keep substitutions visible without inventing a command.
         return argumentPosition ? values.join(' ') : values.join(',');
@@ -216,7 +219,7 @@ function normalizePowerShell(command, depth = 0) {
     if (kind === 'single') return closed ? `'${text.slice(1, -1).replace(/['‘’‚‛]{2}/g, pair => pair[1] === "'" ? "'\\''" : pair[1])}'` : text;
     if (kind === 'double') {
       // Decode doubled delimiters alongside escapes, never across a $() body.
-      const literal = part => part.replace(/`\r?\n|`(u\{[\da-fA-F]{1,6}\}|.)|["“”„]{2}|\$(?=`)|\\/gs, (token, escaped) => {
+      const literal = part => part.replace(/`\r?\n|`(u\{[\da-fA-F]{1,6}\}|.)|["“”„]{2}|\$(?=`|\[)|\\/gs, (token, escaped) => {
         if (escaped) return quoteDoubleLiteral(decodePowerShellEscape(escaped));
         if (token.startsWith('`')) return '';
         return quoteDoubleLiteral(token.at(-1));
@@ -233,7 +236,7 @@ function normalizePowerShell(command, depth = 0) {
       if (kind === 'here-single') return `'${body.replaceAll("'", "'\\''")}'`;
       // Quote the dollar before decoding an escaped opening parenthesis:
       // only mapPowerShellString should introduce executable substitutions.
-      const literal = part => part.replace(/`(u\{[\da-fA-F]{1,6}\}|.)|\$(?=`)|[\\`"]/gs, (token, escaped) =>
+      const literal = part => part.replace(/`(u\{[\da-fA-F]{1,6}\}|.)|\$(?=`|\[)|[\\`"]/gs, (token, escaped) =>
         quoteDoubleLiteral(escaped ? decodePowerShellEscape(escaped) : token));
       return `"${mapPowerShellString(body, literal, expression, normalizeVariable)}"`;
     }
@@ -274,7 +277,8 @@ function normalizePowerShell(command, depth = 0) {
     return (prefix + translate(text.replace(/\r\n?/g, '\n'))).replace(/(^|[;(\n])[ \t]*(?:return|throw|exit)[ \t]+/gi, '$1 ').replace(
       assignments,
       '$1 ',
-    ).replace(/(^|[;|&(\n])[ \t]*\.[ \t]+/g, '$1 ').slice(prefix.length);
+    ).replace(/(^|[;|&(\n])[ \t]*\.[ \t]+/g, '$1 ')
+      .replace(/[ \t]\$(?:null|\{null\})(?=\s|[;|&]|$)/gi, ' ').slice(prefix.length);
   }
   // Comments are whitespace, including between an assignment target and '='.
   const parts = [];
