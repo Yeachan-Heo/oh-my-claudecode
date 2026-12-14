@@ -241,7 +241,7 @@ exec git "$@"
   # deletions here, but leave pack-refs transactions on their own path.
   # Batch pinning resolves private locks relative to the merger only.
   if [ "$writer_dir" -ef ${pathArg(dirname(scratch))} ] && [ "$OMC_DRAIN_WRITER" = update-ref ] &&
-     awk 'NF != 3 || $3 !~ /^refs\\// { bad=1 } END { exit bad || NR < 2 }' "$input"; then
+     awk 'NF != 3 || ($3 !~ /^refs\\// && $3 !~ /^(${operationRefs.join('|')})$/) { bad=1 } END { exit bad || NR < 2 }' "$input"; then
     ln "$input" "$input.pending" || exit 1
     while [ -e "$input.pending" ]; do
       ${process.platform === 'win32' ? ':' : `kill -0 ${process.pid} || exit 1`}
@@ -364,6 +364,12 @@ function captureBatches(scratch: string, leader: string, deadline: number): void
       const deletions = new Set<string>();
       for (const line of readFileSync(pending, 'utf8').trimEnd().split('\n')) {
         const [, next, name] = line.split(' ');
+        if (operationRefs.includes(name)) {
+          // Git may report HEAD alongside the leader without a separate lock.
+          const pseudo = join(dir, name + '.lock');
+          if (existsSync(pseudo)) pin(pseudo, join(scratch, name + '-pin'));
+          continue;
+        }
         if (/^0+$/.test(next)) deletions.add(name);
         const root = /^refs\/(bisect|worktree|rewritten)\//.test(name) ? dir : common;
         const lock = checkoutFile(root, name + '.lock');

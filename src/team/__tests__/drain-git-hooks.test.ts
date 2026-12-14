@@ -224,7 +224,7 @@ describe('Team drain Git hook configuration', () => {
     expect(readFileSync(lock, 'utf8')).toBe('foreign');
   }, 10000);
 
-  it.skipIf(process.platform !== 'linux').each(['create', 'mixed', 'loose', 'single'])('pins a whole prepared update-ref batch before cancellation (%s)', async mode => {
+  it.skipIf(process.platform !== 'linux').each(['create', 'mixed', 'loose', 'single', 'leader'])('pins a whole prepared update-ref batch before cancellation (%s)', async mode => {
     config.drainTimeoutMs = 3000;
     const handle = await start();
     await handle.registerWorker('worker-1');
@@ -237,6 +237,7 @@ describe('Team drain Git hook configuration', () => {
     }
     writeFileSync(hook + '.batch', Array.from({ length: mode === 'single' ? 0 : 2000 }, (_, i) =>
       `create refs/heads/batch/${i} ${sha}\n`).join('') +
+      (mode === 'leader' ? `verify refs/heads/${config.leaderBranch} HEAD\n` : '') +
       (mode !== 'create' ? 'delete refs/heads/remove-loose\n' : '') +
       (mode === 'mixed' ? 'delete refs/heads/remove-packed\n' : ''));
     const transaction = installGitHook('reference-transaction', [
@@ -252,6 +253,9 @@ describe('Team drain Git hook configuration', () => {
     const locks = join(config.repoRoot, '.git/refs/heads/batch');
     expect(existsSync(locks) ? readdirSync(locks).length : 0).toBe(0);
     expect(existsSync(transaction + '.ready')).toBe(true);
+    if (mode === 'leader') {
+      expect(existsSync(join(config.repoRoot, '.git/refs/heads', config.leaderBranch + '.lock'))).toBe(false);
+    }
     if (mode !== 'create') {
       installGitHook('reference-transaction', 'cat >/dev/null');
       git(config.repoRoot, 'branch', '-D', 'remove-packed', 'remove-loose');
