@@ -57,9 +57,10 @@ function hasRuntimePath(checker: ts.TypeChecker, root: ts.Symbol, exported: ts.S
     names.add(name);
     visited.set(mod, names);
     const direct = mod.exports?.get(ts.escapeLeadingUnderscores(name));
-    if (direct) {
-      const { symbol, typeOnly } = resolveExport(checker, direct);
-      if (typeOnly || symbol !== binding) return false;
+    // An erased named export cannot shadow a runtime star export.
+    const resolved = direct && resolveExport(checker, direct);
+    if (direct && resolved && !resolved.typeOnly) {
+      if (resolved.symbol !== binding) return false;
       const spec = direct.declarations?.find(ts.isExportSpecifier);
       if (!spec) return true;
       const from = spec.parent.parent.moduleSpecifier;
@@ -101,10 +102,15 @@ function entryExports(program: ts.Program, entryFile: string): ExportNames {
   }
   const values: string[] = [];
   const types: string[] = [];
+  const options = program.getCompilerOptions();
+  // Isolated compilation (also implied by verbatimModuleSyntax) preserves const enums.
+  const preserveEnums = options.preserveConstEnums || options.isolatedModules || options.verbatimModuleSyntax;
   for (const exported of checker.getExportsOfModule(moduleSymbol)) {
     const { symbol, typeOnly } = resolveExport(checker, exported);
     const name = exported.getName();
-    const runtime = (symbol.flags & ts.SymbolFlags.Value) && hasRuntimePath(checker, moduleSymbol, exported, symbol);
+    const erasedEnum = !preserveEnums && (symbol.flags & ts.SymbolFlags.ConstEnum);
+    const runtime = !erasedEnum && (symbol.flags & ts.SymbolFlags.Value)
+      && hasRuntimePath(checker, moduleSymbol, exported, symbol);
     if (runtime) values.push(name);
     if (!runtime || typeOnly || symbol.flags & ts.SymbolFlags.Type) types.push(name);
   }
@@ -112,6 +118,33 @@ function entryExports(program: ts.Program, entryFile: string): ExportNames {
 }
 
 describe('package entry point export lists', () => {
+  it('tracks the runtime star independently of a named type export', () => {
+    const options = { noLib: true, types: [] };
+    const host = ts.createCompilerHost(options);
+    const files: Record<string, string> = {
+      'entry.ts': `export type { Foo } from './shared'; export * from './shared';`,
+      'only.ts': `export type { Foo } from './shared';`,
+      'shared.ts': `export class Foo {}`,
+    };
+    host.fileExists = file => basename(file) in files;
+    host.readFile = file => files[basename(file)];
+    const program = ts.createProgram(Object.keys(files), options, host);
+    expect(entryExports(program, 'entry.ts')).toEqual({ values: ['Foo'], types: ['Foo'] });
+    expect(entryExports(program, 'only.ts')).toEqual({ values: [], types: ['Foo'] });
+  });
+
+  it.each([
+    { flags: {}, values: ['Regular'] },
+    { flags: { preserveConstEnums: true }, values: ['Constant', 'Regular'] },
+    { flags: { isolatedModules: true }, values: ['Constant', 'Regular'] },
+  ])('tracks const enum emission with $flags', ({ flags, values }) => {
+    const options = { noLib: true, types: [], ...flags };
+    const host = ts.createCompilerHost(options);
+    host.readFile = () => `export enum Regular { A } export const enum Constant { A }`;
+    const program = ts.createProgram(['entry.ts'], options, host);
+    expect(entryExports(program, 'entry.ts')).toEqual({ values, types: ['Constant', 'Regular'] });
+  });
+
   it('matches independent wildcard aliases by name and binding and retains type-only aliases', () => {
     const options = { noLib: true, types: [] };
     const host = ts.createCompilerHost(options);
