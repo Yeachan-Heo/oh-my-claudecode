@@ -20,6 +20,30 @@ describe('Team drain Git POSIX crash recovery', () => {
   });
   afterEach(cleanup);
 
+  it('resumes interrupted pin cleanup without stealing a live recovery claim', async () => {
+    const handle = await start();
+    const merger = handle.getState().mergerWorktreePath;
+    await drain(handle);
+    const dir = git(merger, 'rev-parse', '--absolute-git-dir');
+    const ref = 'refs/heads/' + config.leaderBranch;
+    const owner = spawnSync('git', ['--version']).pid;
+    for (const claimant of [owner, process.pid]) {
+      const name = 'omc-drain-ABC123';
+      const scratch = join(dir, name);
+      const lock = join(dir, 'index.lock');
+      const pin = join(dir, 'HEAD.lock');
+      mkdirSync(scratch);
+      writeFileSync(join(scratch, 'owner'), JSON.stringify({ host: hostname(), pid: owner, name }));
+      linkSync(join(scratch, 'owner'), lock);
+      writeFileSync(join(scratch, `recovering-${claimant}`), String(owner));
+      writeFileSync(pin, '');
+      linkSync(pin, join(scratch, 'HEAD-pin'));
+      recoverDrainReservation(dir, ref);
+      expect(existsSync(lock)).toBe(claimant === process.pid);
+      expect(existsSync(pin)).toBe(claimant === process.pid);
+    }
+  });
+
   it.runIf(process.platform === 'linux')('reclaims a zombie-only Git group but preserves a live one', async () => {
     const handle = await start();
     const merger = handle.getState().mergerWorktreePath;

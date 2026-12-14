@@ -481,13 +481,20 @@ export function recoverDrainReservation(dir: string, leaderRef: string): void {
     if (!lstatSync(scratch).isDirectory() || !sameFile(join(scratch, 'owner'), lock)) return;
     // A detached POSIX group or the Windows Job host can outlive the runtime.
     const child = join(scratch, 'git-pid');
-    if (!exited(Number(readFileSync(child, 'utf8')), process.platform !== 'win32')) return;
-    // A vetoed merge can leave additions tracked only by the private index.
-    // Publish it before claiming cleanup so a failed rename can be retried.
-    if (existsSync(join(scratch, 'index'))) recoverDrainIndex(scratch, dir);
-    // Only one concurrent restart can release this attempt's reservation.
-    unlinkSync(child);
-    releaseReservation(scratch, join(commonDir(dir), leaderRef + '.lock'));
+    const prior = readdirSync(scratch).find(name => /^recovering-\d+$/.test(name));
+    if (prior && !exited(Number(prior.slice('recovering-'.length)))) return;
+    const source = prior ? join(scratch, prior) : child;
+    if (!exited(Number(readFileSync(source, 'utf8')), process.platform !== 'win32')) return;
+    // Rename atomically elects one restart without destroying the Git PID.
+    // A later restart can take over if this process dies during pin cleanup.
+    const claim = join(scratch, `recovering-${process.pid}`);
+    renameSync(source, claim);
+    try {
+      if (existsSync(join(scratch, 'index'))) recoverDrainIndex(scratch, dir);
+      releaseReservation(scratch, join(commonDir(dir), leaderRef + '.lock'));
+    } catch {
+      renameSync(claim, child); // Allow a retry in this same runtime.
+    }
   } catch {
     // An unrecognized lock or an unverifiable owner is never ours to remove.
   }
