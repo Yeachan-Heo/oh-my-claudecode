@@ -689,7 +689,7 @@ function hasActivationBeforeQuote(text, start) {
 
 // Test only the governing verb and the opening mode, never verbs inside the quote.
 function hasRussianQuotedCommand(text, start, end, keyword) {
-  const body = text.slice(start + 1, end - 1);
+  const body = text.slice(start + 1, end - 1).trimStart();
   if (!body.startsWith(keyword) || !/^(?:$|[ \t]*[:：])/u.test(body.slice(keyword.length))) return false;
   const prefix = text.slice(Math.max(0, start - INFORMATIONAL_CONTEXT_WINDOW), start);
   return hasRussianActivation(prefix + keyword + text.slice(end, end + INFORMATIONAL_CONTEXT_WINDOW), keyword, prefix.length);
@@ -708,9 +708,12 @@ function insideWrappedQuote(text, position) {
       if (!match[0].includes('\n')) continue;
       mask.fill(1, match.index, match.index + match[0].length);
       // An external verb can direct the opening command, not later examples.
-      const mode = match[0].slice(1).match(/^([\p{L}-]+(?: [\p{L}-]+)?)[ \t]*[:：]/u)?.[1];
+      const opening = match[0].slice(1).trimStart();
+      const mode = opening.match(/^([\p{L}-]+(?: [\p{L}-]+)?)[ \t]*[:：]/u)?.[1];
       if (hasActivationBeforeQuote(text, match.index) ||
-          (mode && hasRussianQuotedCommand(text, match.index, match.index + match[0].length, mode))) mask[match.index + 1] = 0;
+          (mode && hasRussianQuotedCommand(text, match.index, match.index + match[0].length, mode))) {
+        mask[match.index + match[0].length - opening.length] = 0;
+      }
     }
     previousWrappedQuotes = wrappedQuotes;
     wrappedQuotes = { text, mask };
@@ -1021,6 +1024,7 @@ function isInformationalKeywordContext(text, position, keywordLength, keywordTex
     const suffix = text.slice(position + keywordLength);
     if (/^пожалуйста\s*,?$/iu.test(prefix) && /^\s*[.!?？]*\s*$/u.test(suffix)) return false;
     if (!prefix && (/^(?:\s*,\s*|\s+)пожалуйста\s*[.!?？]*\s*$/iu.test(suffix) ||
+        /^\s*,\s*а\s+(?:что|как|где|когда|почему|зачем)(?!\p{L})/iu.test(suffix) ||
         /^(?:\s*,\s*|\s+)(?:и|(?:(?:а|и)\s+)?(?:затем|потом))\s+(?:объясни|расскажи)(?:те)?(?=[\s,])/iu.test(suffix))) return false;
   }
   const start = Math.max(0, position - INFORMATIONAL_CONTEXT_WINDOW);
@@ -1037,6 +1041,15 @@ function isInformationalKeywordContext(text, position, keywordLength, keywordTex
   // Russian clauses stop at newlines. Keep offsets local so each
   // mention in a pasted transcript doesn't rescan the entire prompt.
   const clause = checkRussianIntent && omcRuSpan(masked, lineOffset, lineOffset + keywordLength, OMC_RU_SENTENCE_BREAK);
+  // A sequenced imperative starts a new request, unlike an embedded infinitive.
+  if (clause) {
+    const before = masked.slice(clause.from, lineOffset).toLowerCase();
+    const start = clause.from;
+    for (const join of before.matchAll(/,\s*(?:(?:а|и)\s+)?(?:затем|потом)\s+/gu)) {
+      const next = join.index + join[0].length;
+      if (before.slice(next).search(OMC_RU_IMPERATIVE_PATTERN) === 0) clause.from = start + next;
+    }
+  }
   const clauseText = clause && masked.slice(clause.from, clause.to);
   if (clauseText) {
     // A mode inside a declined explanation is not the subsequent command.

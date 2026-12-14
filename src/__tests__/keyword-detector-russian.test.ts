@@ -124,6 +124,7 @@ describe.each([SCRIPT_PATH, join(root, 'templates', 'hooks', 'keyword-detector.m
     'Не нужно объяснять, stopomc',
     'Можешь запустить stopomc, а затем ответить на мой вопрос?',
     'stopomc, затем объясни, что такое ralph',
+    'stopomc, а что дальше?',
     'cancelomc, а потом расскажи про autopilot',
   ])('honors polite cancellation: %s', (prompt) => {
     expect(detectedModes(prompt, script)).toEqual(['CANCEL']);
@@ -205,6 +206,7 @@ describe.each([SCRIPT_PATH, join(root, 'templates', 'hooks', 'keyword-detector.m
     'autopilot: пожалуйста, напиши статью о том, как работает кэш',
     'autopilot: проверь, как работает авторизация',
     'что такое ralph?; затем запусти autopilot',
+    'Расскажи про форматирование, а затем запусти autopilot и почини тесты',
     'Все готово?; запусти autopilot и расскажи о результате',
     'запусти autopilot и расскажи о результате; все готово?',
   ])('preserves a separate activation clause: %s', (prompt) => {
@@ -251,6 +253,8 @@ describe.each([SCRIPT_PATH, join(root, 'templates', 'hooks', 'keyword-detector.m
 
   it('distinguishes external activation from a multiline quoted example', () => {
     expect(detectedModes('Please run “autopilot:\nfix the failing test”', script)).toEqual(['AUTOPILOT']);
+    expect(detectedModes('Please run “\nautopilot: fix the failing test\n”', script)).toEqual(['AUTOPILOT']);
+    expect(detectedModes('Example: “\nautopilot: fix the failing test\n”', script)).toEqual([]);
     expect(detectedModes('Example: “run autopilot:\nfix the failing test”', script)).toEqual([]);
   });
 
