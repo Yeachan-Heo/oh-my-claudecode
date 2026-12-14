@@ -10243,6 +10243,45 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard weekly limit and model buckets (g
     'print(hook.session_model(sys.argv[2]))',
   ].join('\n'), [HOOK, file]).stdout.trim();
 
+  it('without O_NOFOLLOW a pause swapped to a link during open cannot announce a pending threshold', () => {
+    const f = fixture('announcement-swap');
+    const driver = [
+      'import json, os, runpy, sys, time',
+      'if hasattr(os, "O_NOFOLLOW"): del os.O_NOFOLLOW',
+      'pause = sys.argv[1]',
+      'sys.argv = sys.argv[2:]',
+      'guard = runpy.run_path(sys.argv[0])',
+      'read = guard["pause_document_in_force"]',
+      'announce = guard["announce_gone_pending"]',
+      'lines = []',
+      'read.__globals__.update(PAUSE_FILE=pause, log=lines.append)',
+      'until = time.time() + 600',
+      'doc = dict(v=2, paused=True, pid=os.getpid(), since=1, resume_at=until, valid_until=until)',
+      'pending = [dict(kind="five_hour", since=1, line="THRESHOLD: 5h 99 %")]',
+      'with open(pause, "w") as out: json.dump(doc, out)',
+      'announce(pending)',
+      'assert lines == [pending[0]["line"]], lines',
+      'lines.clear()',
+      'target = pause + ".other"',
+      'os.rename(pause, target)',
+      'real = os.open',
+      'def swap(path, *args, **kw):',
+      '    if path == pause:',
+      '        os.unlink(path)',
+      '        os.symlink(target, path)',
+      '    return real(path, *args, **kw)',
+      'os.open = swap',
+      'for check in (read, lambda: announce(pending)):',
+      '    with open(pause, "w") as out: out.write("{}")',
+      '    assert check() is None',
+      '    assert os.path.islink(pause)',
+      '    os.unlink(pause)',
+      'assert not lines, lines',
+    ].join('\n');
+    const r = runPyCode(driver, [f.pause, GUARD, ...guardArgs(f, ['--once'])]);
+    expect(r.status, `${r.stdout}${r.stderr}`).toBe(0);
+  });
+
   it('without O_NOFOLLOW a transcript swapped to a link during open supplies no model and the model-only call passes', async () => {
     const f = fixture('transcript-swap');
     writePauseV3(f, [{ kind: 'model_weekly', id: 'fable', family: 'Fable', resume_at: now() + 600, percent: 99 }]);
