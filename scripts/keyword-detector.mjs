@@ -788,8 +788,8 @@ function hasRussianActivation(context, keyword, offset) {
   // A Russian activation verb before an English mode name («запусти ralph»,
   // «включи autopilot»); a negated verb («не запускай ralph») does not count.
   const activation = new RegExp(`(?<![\\p{L}\\p{N}_])(?<!(?<![\\p{L}\\p{N}_])не\\s+(?:(?:надо|нужно|стоит|следует|хочу|хотим|буду|будем|можно)\\s+)?)` +
-      // Modal infinitives stay on one line and outside an «если …» condition.
-      `(?:(?:запусти|запускай|включи|включай|вруби|активируй|используй|юзай|стартуй|начни|начинай|подключи|давай)(?:те)?|(?:^|(?<!(?<![\\p{L}\\p{N}_])если[ \\t][^,;.!?\\n]*)(?:можешь|можете|сможешь|сможете|мог(?:ла|ли)?[ \\t]+бы|прошу|нужно|надо|хочу)[ \\t]+)(?:запустить|запускать|включить|включать|врубить|активировать|подключить)|поехали|го)` +
+      // A wrapped condition or negated modal is not an affirmative request.
+      `(?:(?:запусти|запускай|включи|включай|вруби|активируй|используй|юзай|стартуй|начни|начинай|подключи|давай)(?:те)?|(?:^|(?<!(?<![\\p{L}\\p{N}_])(?:если\\s[^,;.!?]*|не\\s+(?:очень|особо|совсем|слишком)\\s+))(?:можешь|можете|сможешь|сможете|мог(?:ла|ли)?[ \\t]+бы|прошу|нужно|надо|хочу)[ \\t]+)(?:запустить|запускать|включить|включать|врубить|активировать|подключить)|поехали|го)` +
       `[ \\t]+(?:пожалуйста[ \\t]+)?(?:режим[ \\t]+)?${escaped}(?![\\p{L}\\p{N}_/\\\\-]|\\.[\\p{L}\\p{N}_])` +
       `(?![ \\t]+(?:нельзя|запрещено|не[ \\t]+(?:нужно|надо|стоит|следует|хочу|буду|будем))(?![\\p{L}\\p{N}_]))`, 'giu');
   // Preserve offsets before the target. Unwrap only the target itself so
@@ -984,7 +984,7 @@ function getLeadingRequestLine(text, position, keywordLength, line) {
   return rest.find((candidate) => candidate.trim()) ?? line;
 }
 
-function isInformationalKeywordContext(text, position, keywordLength, keywordText) {
+function isInformationalKeywordContext(text, position, keywordLength, keywordText, englishAutopilot = false) {
   // Politeness around a standalone cancellation is not a question about it.
   if (/^(?:stopomc|cancelomc)$/i.test(keywordText)) {
     const prefix = text.slice(0, position).trim();
@@ -1141,7 +1141,7 @@ function isInformationalKeywordContext(text, position, keywordLength, keywordTex
     }
     // Russian modal infinitives also occur in questions. Bare-question
     // detection already exempts Russian imperatives and polite requests.
-    if (checkRussianIntent && (!hasActivationIntent || hasInformationalIntent || !hasEnglishActivation(context, keywordText)) &&
+    if (checkRussianIntent && (hasInformationalIntent || !(englishAutopilot || hasEnglishActivation(context, keywordText))) &&
         omcRuIsBareQuestion(masked, lineOffset, keywordLength) &&
         !hasConversationalInvocationNearKeyword(text, position, keywordLength, keywordText)) {
       return true;
@@ -1352,6 +1352,11 @@ const AUTOPILOT_MAX_MATCHES = 1000;
 // with the prompt length.
 const AUTOPILOT_CONTEXT_WINDOW = 2000;
 
+function hasEnglishAutopilotActivation(before, after) {
+  return AUTOPILOT_ACTIVATION_BEFORE.test(before) || AUTOPILOT_KEEP_USING_BEFORE.test(before) ||
+    (AUTOPILOT_TURN_BEFORE.test(before) && AUTOPILOT_ON_AFTER.test(after));
+}
+
 function hasExplicitAutopilotInvocationContext(text, position, keywordLength, keywordText) {
   if (AUTOPILOT_NAMESPACE_PREFIX.test(text.slice(getLineBounds(text, position).start, position))) return true;
   // $, !, / and force: are explicit invocation syntax.
@@ -1435,11 +1440,10 @@ function hasExplicitAutopilotInvocationContext(text, position, keywordLength, ke
     }
     return !AUTOPILOT_LEADING_STATUS.test(afterKeyword);
   }
-  if (AUTOPILOT_TURN_BEFORE.test(tail) && AUTOPILOT_ON_AFTER.test(afterKeyword)) return true;
-  if (AUTOPILOT_KEEP_USING_BEFORE.test(tail)) return true;
+  if (hasEnglishAutopilotActivation(tail, afterKeyword)) return true;
   const atLineStart = /^[ \t]*(?:[$/!][ \t]*)?$/.test(lineHead);
   if (atLineStart && (/[$/!]/.test(lineHead) || AUTOPILOT_ALONE_ON_LINE.test(afterKeyword))) return true;
-  if (AUTOPILOT_ACTIVATION_BEFORE.test(tail) || AUTOPILOT_FOREIGN_VERB_BEFORE.test(tail)) return true;
+  if (AUTOPILOT_FOREIGN_VERB_BEFORE.test(tail)) return true;
   if (AUTOPILOT_COLON_VERB.test(afterKeyword)) return true;
   if (isHardwareAlias) {
     return (atLineStart && AUTOPILOT_COMMAND_AFTER.test(afterKeyword))
@@ -1482,7 +1486,8 @@ function hasActionableAutopilotKeyword(text, pattern) {
         || afterAlias.match(/^[ \t]*[:：][ \t]*(.*)/u)?.[1].search(OMC_RU_IMPERATIVE_PATTERN) === 0);
     const from = ownLine ? lineStart : Math.max(0, match.index - AUTOPILOT_CONTEXT_WINDOW);
     const to = ownLine ? lineEnd : match.index + match[0].length + AUTOPILOT_CONTEXT_WINDOW;
-    if (isInformationalKeywordContext(searchText.slice(from, to), match.index - from, match[0].length, match[0])) continue;
+    const englishActivation = hasEnglishAutopilotActivation(linePrefix.slice(-AUTOPILOT_CONTEXT_WINDOW), afterAlias);
+    if (isInformationalKeywordContext(searchText.slice(from, to), match.index - from, match[0].length, match[0], englishActivation)) continue;
     return true;
   }
   return false;
