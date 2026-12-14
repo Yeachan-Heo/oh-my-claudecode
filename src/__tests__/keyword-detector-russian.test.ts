@@ -203,6 +203,7 @@ describe.each([SCRIPT_PATH, join(root, 'templates', 'hooks', 'keyword-detector.m
     'autopilot: сравни ralph.ts и ralph.js и исправь различия',
     'autopilot: сравни ralph/src и ralph/lib и исправь различия',
     'autopilot: пожалуйста, замени «как работает» на «принцип работы»',
+    'autopilot: замени ? на ! в шаблоне',
     'autopilot: пожалуйста, напиши статью о том, как работает кэш',
     'autopilot: проверь, как работает авторизация',
     'что такое ralph?; затем запусти autopilot',
@@ -247,6 +248,7 @@ describe.each([SCRIPT_PATH, join(root, 'templates', 'hooks', 'keyword-detector.m
     'объясни, почему нужно запустить ralph',
     'объясни, почему нужно запустить ralph перед npm run build',
     'расскажи, зачем нужно включить ralph',
+    'Расскажи, как нужно запустить ralph',
   ])('recognizes explanation requests without a question mark: %s', (prompt) => {
     expect(detectedModes(prompt, script)).toEqual([]);
   });

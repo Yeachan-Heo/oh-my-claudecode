@@ -448,7 +448,7 @@ function omcRuHasHelpIntent(text, modeOffset = text.length) {
   text = text.replace(OMC_RU_DECLINED_HELP,
     match => /[,—–]$/u.test(match) ? ' '.repeat(match.length) : match);
   // Indirect questions can embed a modal command without a final question mark.
-  if (/(?<![\p{L}\p{N}_])почему\s+(?:нужно|надо|стоит)(?!\p{L})/u.test(text.slice(0, modeOffset))) return true;
+  if (/(?<![\p{L}\p{N}_])(?:почему|как)\s+(?:нужно|надо|стоит)(?!\p{L})/u.test(text.slice(0, modeOffset))) return true;
   // Polite questions use infinitives: «можешь объяснить, почему …».
   const explanation = text.search(/(?<![\p{L}\p{N}_])(?:объяснить|рассказать|ответить)(?![\p{L}\p{N}_])/u);
   if (explanation >= 0) {
@@ -503,6 +503,9 @@ function omcRuTerminal(text, end) {
 function omcRuIsBareQuestion(text, position, length, continuation = '') {
   const sentence = omcRuSpan(text, position, position + length, OMC_RU_SENTENCE_BREAK);
   const terminal = omcRuTerminal(text, sentence.to);
+  // A standalone punctuation operand («замени ? на !») continues the command.
+  if (/[ \t]/u.test(text[terminal - 1] ?? '') &&
+      /^[?？][ \t]+\p{Ll}/u.test(text.slice(terminal, terminal + OMC_RU_SPAN_LIMIT))) return false;
   // A wrapped or semicolon-separated alternative continues the same question.
   const tail = sentence.to === text.length ? continuation : text.slice(sentence.to, sentence.to + OMC_RU_SPAN_LIMIT);
   if (!/[?？]/u.test(text[terminal] ?? '') &&
