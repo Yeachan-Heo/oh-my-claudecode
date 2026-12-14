@@ -43,7 +43,9 @@ function detectedModes(prompt: string, script = SCRIPT_PATH): string[] {
     timeout: 15000,
   }).trim();
   const context = (JSON.parse(raw) as { hookSpecificOutput?: { additionalContext?: string } }).hookSpecificOutput?.additionalContext ?? '';
-  return [...context.matchAll(/\[MAGIC KEYWORD(?:: |S DETECTED: )([A-Z-]+(?:, [A-Z-]+)*)\]/g)].flatMap((match) => match[1].split(', '));
+  const modes = [...context.matchAll(/\[MAGIC KEYWORD(?:: |S DETECTED: )([A-Z-]+(?:, [A-Z-]+)*)\]/g)].flatMap((match) => match[1].split(', '));
+  if (context.includes('[TDD MODE ACTIVATED]')) modes.push('TDD');
+  return modes;
 }
 
 describe('keyword detector: Russian informational guard', () => {
@@ -155,6 +157,10 @@ describe.each([SCRIPT_PATH, join(root, 'templates', 'hooks', 'keyword-detector.m
     'Можете рассказать, почему нужно запустить ralph перед npm run build?',
     'почему нужно запустить ralph перед npm run build?',
     'Explain this instruction: нужно запустить autopilot перед npm run build',
+    'Explain this instruction: нужно запустить anti-slop перед npm run build',
+    'Explain this instruction: нужно запустить tdd перед npm run build',
+    'Вопрос: нужно запустить autopilot; или это лишнее?',
+    'нужно запустить autopilot; или лучше подождать?',
     'Translate this documentation: нужно запустить autopilot',
     'Please translate this instruction: нужно запустить ralph перед npm run build',
     'Объясни эту инструкцию: нужно запустить ralph перед npm run build',
@@ -232,6 +238,11 @@ describe.each([SCRIPT_PATH, join(root, 'templates', 'hooks', 'keyword-detector.m
 
   it('keeps a separate command after a help question', () => {
     expect(detectedModes('Что такое ralph?\nautopilot: почини тесты', script)).toEqual(['AUTOPILOT']);
+  });
+
+  it('preserves direct cleanup and TDD requests', () => {
+    expect(detectedModes('use anti-slop to simplify this module', script)).toEqual(['AI-SLOP-CLEANER']);
+    expect(detectedModes('use tdd to fix this module', script)).toContain('TDD');
   });
 
   it('keeps a separate command after a semicolon', () => {

@@ -787,8 +787,8 @@ function hasActivationIntentNearKeyword(context, keyword, offset) {
 }
 
 function hasRussianActivation(context, keyword, offset) {
+  if (!omcRuIsModeKeyword(keyword)) return false;
   const escaped = escapeRegExp((keyword || '').trim());
-  if (!escaped) return false;
 
   // A Russian activation verb before an English mode name («запусти ralph»,
   // «включи autopilot»); a negated verb («не запускай ralph») does not count.
@@ -1392,11 +1392,13 @@ function hasExplicitAutopilotInvocationContext(text, position, keywordLength, ke
   const nestedQuestion = sentenceEnd !== null
     && ((sentenceEnd[0].length > 1 && !/^[ \t]*$/.test(afterEnd)) || /^[ \t]+\p{Ll}/u.test(afterEnd));
   if (sentenceEnd && sentenceEnd.index < lineEnd && sentenceEnd[0][0] === '?' && !nestedQuestion && !AUTOPILOT_REQUEST_START.test(clauseHead) && !AUTOPILOT_ACTIVATION_BEFORE.test(tail)) {
-    // A later question across a semicolon doesn't govern a Russian command.
+    // A separate question can follow a command, but «Вопрос: …; или …?» is one question.
     const { masked, start } = getKeywordLine(text, position);
     const offset = position - start;
     const clause = omcRuSpan(masked, offset, offset + keywordLength, OMC_RU_SENTENCE_BREAK);
     if (masked[clause.to] !== ';' || clause.to + start >= sentenceEnd.index ||
+        /(?<!\p{L})вопрос\s*:/iu.test(masked.slice(clause.from, offset)) ||
+        /^\s*(?:или|либо)(?!\p{L})/iu.test(masked.slice(clause.to + 1, sentenceEnd.index - start)) ||
         !hasRussianActivation(masked.slice(clause.from, clause.to), keywordText, offset - clause.from)) return false;
   }
   // Check for negation first, before the polite-request exemption:
