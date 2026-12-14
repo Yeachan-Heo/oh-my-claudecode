@@ -54,6 +54,10 @@ Optional settings live in `.claude/omc.jsonc` (project) or `~/.config/claude-omc
 >
 > **Concurrency:** The current OMC team CLI caps worker fan-out at 20 (`MAX_WORKER_COUNT`); although `ops.maxAgents` exists in the config schema, the current launcher does not consult it. Claude Code's `CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS` also defaults to 20, but that limit applies to Agent-spawned subagents; Claude Code documents agent-team teammates as following their own limits. Do not treat the two values as a shared cap or assume a full-size OMC team leaves exactly zero headroom for ordinary subagents; size OMC teams conservatively when the lead also needs Agent-spawned work.
 
+### Dynamic scaling
+
+Dynamic scaling is off by default. Set `OMC_TEAM_SCALING_ENABLED=1` in the process using the package's `./team` API. During a run, call `scaleUp` to add workers or `scaleDown` to drain and remove workers.
+
 ## Per-Role Provider & Model Routing
 
 > **Scope:** Applies to `/team` only. Task-based delegation uses `delegationRouting` (see separate docs). The two systems coexist by design.
