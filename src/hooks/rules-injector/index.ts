@@ -118,7 +118,7 @@ export function createRulesInjectorHook(workingDirectory: string) {
 
     // Only applicable, unseen rules can appear in the skipped-files notice.
     const paths = Array.from(pending.values(), ({ rule }) => rule.relativePath);
-    let remaining = maxChars - skippedContextNotice(paths).length;
+    let remaining = maxChars - skippedContextNotice(paths, maxChars).length;
     const toInject: RuleToInject[] = [];
     const skipped: string[] = [];
     for (const [contentHash, { rule, realPath }] of pending) {
@@ -168,7 +168,8 @@ export function createRulesInjectorHook(workingDirectory: string) {
       }
 
       const { rules, skipped } = processFilePathForRules(filePath, sessionId, maxChars);
-      return formatRulesForInjection(rules) + skippedContextNotice(skipped);
+      const text = formatRulesForInjection(rules);
+      return text + skippedContextNotice(skipped, maxChars - text.length);
     },
 
     /**

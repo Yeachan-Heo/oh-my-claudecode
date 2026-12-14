@@ -146,9 +146,10 @@ export function createDirectoryReadmeInjectorHook(workingDirectory: string) {
 
     const dir = dirname(resolved);
     const cache = getSessionCache(sessionID);
-    const contextPaths = findContextFilesUp(dir);
+    // Only context files not yet injected can be injected or skipped, so only they are reserved for the notice.
+    const contextPaths = findContextFilesUp(dir).filter((contextPath) => !cache.has(contextPath));
     // The notice for the skipped files is reserved up front, so the output never exceeds maxChars.
-    const budget = maxChars - skippedContextNotice(contextPaths).length;
+    const budget = maxChars - skippedContextNotice(contextPaths, maxChars).length;
     const skipped: string[] = [];
 
     let output = '';
@@ -186,7 +187,7 @@ export function createDirectoryReadmeInjectorHook(workingDirectory: string) {
       saveInjectedPaths(sessionID, cache);
     }
 
-    return output + skippedContextNotice(skipped);
+    return output + skippedContextNotice(skipped, maxChars - output.length);
   }
 
   return {

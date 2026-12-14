@@ -16,6 +16,70 @@ import {
   TRACKED_TOOLS,
 } from '../hooks/directory-readme-injector/constants.js';
 
+describe('Directory Context Injector - context budget', () => {
+  let root: string;
+  let sessionId: string;
+
+  beforeEach(() => {
+    root = join(tmpdir(), `omc-test-context-budget-${Date.now()}-${Math.random().toString(36).slice(2)}`);
+    mkdirSync(root, { recursive: true });
+    sessionId = `budget-session-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  });
+
+  afterEach(() => {
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  it('keeps the output, including the skipped-files notice, within maxChars', () => {
+    let dir = root;
+    for (let i = 0; i < 22; i++) {
+      dir = join(dir, `level-${i}-${'d'.repeat(60)}`);
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, 'README.md'), `# level ${i}`);
+    }
+    const file = join(dir, 'leaf.ts');
+    writeFileSync(file, 'export {};');
+
+    const hook = createDirectoryReadmeInjectorHook(root);
+    for (const maxChars of [50, 300, 1000, 3000]) {
+      const text = hook.processToolExecution('read', file, `${sessionId}-${maxChars}`, maxChars);
+      expect(text.length).toBeLessThanOrEqual(maxChars);
+    }
+  });
+
+  it('injects a context file that was skipped for budget on a later call', () => {
+    mkdirSync(join(root, 'src'), { recursive: true });
+    writeFileSync(join(root, 'src', 'README.md'), 'x'.repeat(500));
+    const file = join(root, 'src', 'index.ts');
+    writeFileSync(file, 'export {};');
+
+    const hook = createDirectoryReadmeInjectorHook(root);
+    const first = hook.processToolExecution('read', file, sessionId, 200);
+    expect(first).not.toContain('xxxxx');
+    expect(first.length).toBeLessThanOrEqual(200);
+    expect(hook.processToolExecution('read', file, sessionId)).toContain('xxxxx');
+  });
+
+  it('does not reserve notice space for context files already injected in the session', () => {
+    let dir = root;
+    for (let i = 0; i < 19; i++) {
+      dir = join(dir, `level-${i}-${'d'.repeat(60)}`);
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, 'README.md'), `# level ${i}`);
+    }
+    const hook = createDirectoryReadmeInjectorHook(root);
+    hook.processToolExecution('read', join(dir, 'leaf.ts'), sessionId);
+
+    const fresh = join(dir, 'fresh');
+    mkdirSync(fresh, { recursive: true });
+    writeFileSync(join(fresh, 'README.md'), 'fresh readme');
+    const file = join(fresh, 'x.ts');
+    writeFileSync(file, 'export {};');
+
+    expect(hook.processToolExecution('read', file, sessionId, 9000)).toContain('fresh readme');
+  });
+});
+
 describe('Directory Context Injector - AGENTS.md support (issue #613)', () => {
   let testDir: string;
   let sessionId: string;

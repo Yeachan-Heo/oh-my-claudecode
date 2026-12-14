@@ -229,3 +229,39 @@ describe('Bug 3 – nested worktree isolation: only worktree rules are injected'
     expect(r2).toBe('');
   });
 });
+
+// ---------------------------------------------------------------------------
+// Finite budget – a rule that does not fit is skipped and injected later
+// ---------------------------------------------------------------------------
+
+describe('rules-injector finite budget', () => {
+  let dir: string;
+  let sessionId: string;
+
+  beforeEach(() => {
+    dir = tmpDir();
+    makeProjectRoot(dir);
+    sessionId = `budget-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  });
+
+  afterEach(() => {
+    rmSync(dir, { recursive: true, force: true });
+    clearInjectedRules(sessionId);
+  });
+
+  it('skips a rule that does not fit and injects it on a later call after reloading state', () => {
+    addRule(dir, 'style.md', ruleContent('# Style Guide\nUse single quotes.'));
+    const file1 = addFile(dir, 'src/foo.ts');
+    const file2 = addFile(dir, 'src/bar.ts');
+
+    // A budget of 100 chars leaves no room for the rule once the notice is reserved.
+    const skippedOutput = createRulesInjectorHook(dir).processToolExecution('read', file1, sessionId, 100);
+    expect(skippedOutput).not.toContain('Style Guide');
+    expect(skippedOutput).toContain('style.md');
+    expect(skippedOutput.length).toBeLessThanOrEqual(100);
+
+    // A new hook instance loads the persisted state; the skipped rule was never marked injected.
+    const later = createRulesInjectorHook(dir).processToolExecution('read', file2, sessionId);
+    expect(later).toContain('Style Guide');
+  });
+});
