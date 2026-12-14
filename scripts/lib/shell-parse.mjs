@@ -862,6 +862,14 @@ function variableEnd(s, start) {
   return s.length;
 }
 
+// PowerShell stops interpreting native arguments until a pipe or line break.
+function nativeEnd(s, i) {
+  if (!s.startsWith('--%', i) || !i || !/[ \t]/.test(s[i - 1]) || !/[ \t]/.test(s[i + 3])) return i;
+  let end = i + 3;
+  while (end < s.length && !/[|\r\n]/.test(s[end])) end++;
+  return end;
+}
+
 export function tokenizePowerShell(src, splitGroups = false, arrayBody = false) {
   const source = String(src ?? '');
   const s = powerShellSyntax(source);
@@ -877,6 +885,14 @@ export function tokenizePowerShell(src, splitGroups = false, arrayBody = false) 
     if (c === '`') { i += 2; continue; }
     if (s.startsWith('${', i)) { i = variableEnd(s, i); continue; }
     // Opt in only for callers that recursively inspect grouped arguments.
+    if (splitGroups && c === '-') {
+      const end = nativeEnd(s, i);
+      if (end > i) {
+        flushCode(i);
+        push('native', i, end, true);
+        continue;
+      }
+    }
     const array = c === '@' && s[i + 1] === '(';
     if (splitGroups && (array || (c === '(' && /[ \t]/.test(s[i - 1])))) {
       const end = subexprEnd(i + (array ? 2 : 1), 1);
@@ -979,7 +995,7 @@ function powerShellBoundaries(s) {
   // End index (after ')') of code starting at j inside $( ... ).
   const subexprEnd = (j, level) => {
     if (level > MAX_NESTING) return n;
-    let depth = 0;
+    const arrays = [s[j - 2] === '@'];
     let k = j;
     while (k < n) {
       const c = s[k];
@@ -989,10 +1005,15 @@ function powerShellBoundaries(s) {
       if (here) { k = here.end; continue; }
       if (c === "'") { const e = s.indexOf("'", k + 1); k = e < 0 ? n : e + 1; continue; }
       if (c === '"') { const e = doubleEnd(k, level); k = e < 0 ? n : e; continue; }
-      const comment = commentAt(k, s[j - 2] === '@');
+      const end = nativeEnd(s, k);
+      if (end > k) { k = end; continue; }
+      const comment = commentAt(k, arrays.at(-1));
       if (comment) { k = comment.end; continue; }
-      if (c === '(') depth++;
-      else if (c === ')') { if (depth === 0) return k + 1; depth--; }
+      if (c === '(') arrays.push(s[k - 1] === '@');
+      else if (c === ')') {
+        arrays.pop();
+        if (!arrays.length) return k + 1;
+      }
       k++;
     }
     return n;

@@ -1098,6 +1098,13 @@ describe('git-guardrails hook', () => {
 
   it.each([
     ['$result = git reset --hard HEAD', 2],
+    [`Write-Host "$(Write-Output @('a',# )\n'b'); git reset --hard HEAD)"`, 2],
+    ['git --% -C #repo reset --hard HEAD', 2],
+    ['git --% -C "#my repo" reset "--hard" HEAD', 2],
+    ['git --% status; git reset --hard HEAD', 0],
+    ['Write-Host --% $(git reset --hard HEAD)', 0],
+    ['git --% status #repo | git reset --hard HEAD', 2],
+    ['git --% status #repo\r\ngit reset --hard HEAD', 2],
     ['[string]$result = git reset --hard HEAD', 2],
     ['git status; [System.String[]] $result = git reset --hard HEAD', 2],
     ["[string]$result = 'git reset --hard HEAD'", 0],

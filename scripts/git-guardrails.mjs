@@ -136,6 +136,36 @@ function decodePowerShellEscape(escaped) {
   const point = Number.parseInt(escaped.slice(2, -1), 16);
   return point <= 0x10ffff ? String.fromCodePoint(point) : UNDECODED;
 }
+// After --%, only Windows double quotes and backslashes before them
+// affect argument boundaries. Quote each resulting word for the Bash walker.
+function nativeArguments(text) {
+  const words = [];
+  let word = '';
+  let quoted = false;
+  let started = false;
+  for (let i = 3; i < text.length; i++) {
+    if (!quoted && /[ \t]/.test(text[i])) {
+      if (started) words.push(word);
+      word = '';
+      started = false;
+      continue;
+    }
+    started = true;
+    const start = i;
+    while (text[i] === '\\') i++;
+    const count = i - start;
+    if (text[i] === '"') {
+      word += '\\'.repeat(Math.floor(count / 2));
+      if (count % 2) word += '"';
+      else quoted = !quoted;
+    } else {
+      word += text.slice(start, i + 1);
+    }
+  }
+  if (started) words.push(word);
+  return words.map(value => `'${value.replaceAll("'", "'\\''")}'`).join(' ');
+}
+
 function normalizePowerShell(command, depth = 0) {
   // Never turn executable subexpressions into literal text at the recursion cap.
   if (depth >= 32) throw new RangeError(TOO_DEEP_LABEL);
@@ -143,6 +173,7 @@ function normalizePowerShell(command, depth = 0) {
   const blocks = [];
   let argumentPosition = false;
   function normalizePart({ kind, text, closed }) {
+    if (kind === 'native') return nativeArguments(text);
     if (kind === 'group') {
       // A quoted value is one literal argument. A pipeline also supplies one
       // argument, but its commands must remain visible to the shell walker.
