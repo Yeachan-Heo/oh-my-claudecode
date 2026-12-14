@@ -958,15 +958,15 @@ function powerShellBoundaries(s) {
   const n = s.length;
   const hereAt = (i, level = 0) => {
     if (s[i] !== '@' || (s[i + 1] !== "'" && s[i + 1] !== '"')) return null;
-    if (!/^[ \t]*\r?\n/.test(s.slice(i + 2, i + 64))) return null;
+    if (!/^[ \t]*[\r\n]/.test(s.slice(i + 2, i + 64))) return null;
     const expandable = s[i + 1] === '"';
-    const delimiter = `\n${s[i + 1]}@`;
+    const delimiter = `${s[i + 1]}@`;
     // A nested here-string in a subexpression owns its own terminator.
     for (let k = i + 2; k < n;) {
-      if (s.startsWith(delimiter, k)) return { end: k + 3, closed: true };
+      if ((s[k] === '\r' || s[k] === '\n') && s.startsWith(delimiter, k + 1)) return { end: k + 3, closed: true };
       if (expandable && startsVariable(s, k)) { k = variableEnd(s, k); continue; }
       if (expandable && s.startsWith('$(', k)) k = subexprEnd(k + 2, level + 1);
-      else if (expandable && s[k] === '`' && s[k + 1] !== '\n') k += 2;
+      else if (expandable && s[k] === '`' && !/[\r\n]/.test(s[k + 1])) k += 2;
       else k++;
     }
     return { end: n, closed: false };

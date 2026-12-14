@@ -191,6 +191,8 @@ function normalizePowerShell(command, depth = 0) {
         body = body.slice(1, -1).trim();
       }
       const parts = tokenizePowerShell(body, false, array).filter(part => part.kind !== 'comment');
+      // Empty arrays contribute no native arguments, not a placeholder word.
+      if (array && argumentPosition && parts.every(part => part.kind === 'code' && !part.text.trim())) return '';
       // An array collects output from each statement as well as comma lists.
       // Keep variable slots in order; leave executable expressions to the walker.
       const quoted = parts.filter(part => ['single', 'double', 'here-single', 'here-double'].includes(part.kind));
@@ -226,8 +228,8 @@ function normalizePowerShell(command, depth = 0) {
       // A here-string's interior quotes are data. Only double here-strings
       // expand subexpressions, so retain their $() for the shell walker.
       // Only the line breaks framing the value belong to the delimiters.
-      const content = text.slice(text.indexOf('\n') + 1, closed ? -2 : undefined);
-      const body = closed ? content.replace(/\r?\n$/, '') : content;
+      const content = text.slice(2, closed ? -2 : undefined).replace(/^[ \t]*(?:\r\n?|\n)/, '');
+      const body = closed ? content.replace(/(?:\r\n?|\n)$/, '') : content;
       if (kind === 'here-single') return `'${body.replaceAll("'", "'\\''")}'`;
       // Quote the dollar before decoding an escaped opening parenthesis:
       // only mapPowerShellString should introduce executable substitutions.
