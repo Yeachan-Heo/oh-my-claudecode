@@ -191,7 +191,7 @@ describe('prompt-injection', () => {
     test('separates sections with double newlines', () => {
       const result = buildPromptWithSystemContext('User', 'Files', 'System');
       // Should have double newline separators between sections
-      expect(result).toContain('</system-instructions>\n\n');
+      expect(result).toContain('</system-instructions>\n\nIMPORTANT:');
       expect(result).toContain('Files\n\nUser');
     });
 
