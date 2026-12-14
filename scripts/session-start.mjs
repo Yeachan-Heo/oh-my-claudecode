@@ -2019,16 +2019,22 @@ ${contextText ? cleanBlock(cleanContent.replace(/\r\n/g, '\n')) : cleanContent}
 
     // Advisories absorbed from the standalone SessionStart hooks. They run after the main messages are built, so a slow or
     // failing step drops only its own text and never <session-restore>. The project memory rescan saves what the wiki index
-    // and the memory summary read, so it runs first.
+    // and the memory summary read, so it runs first. The memory summary stays unbudgeted in the main pass, as before the
+    // fold, so a short deadline never drops it.
     const rescan = await runAbsorbedStep(sessionStartDeadline, () => rescanProjectMemory(sessionId, directory));
+    let memorySummary = null;
+    if (projectMemoryModules) {
+      try {
+        memorySummary = await resolveProjectMemorySummary(directory, projectMemoryModules);
+      } catch {
+        // Non-fatal: the summary is advisory.
+      }
+    }
     const advisories = await collectAdvisories(sessionStartDeadline, omcRoot, sessionId, [
       deadlineAt => wikiIndexContext(data, deadlineAt),
-      async () => (projectMemoryModules
-        ? resolveProjectMemorySummary(directory, projectMemoryModules)
-        : null),
     ]);
     const absorbedStepTimedOut = rescan.timedOut || advisories.timedOut;
-    const [wikiText, memorySummary, staleRuns, reconciliation] = advisories.values;
+    const [wikiText, staleRuns, reconciliation] = advisories.values;
     if (wikiText) messages.push(wikiText);
     if (memorySummary?.trim()) {
       messages.push(`<project-memory-context>

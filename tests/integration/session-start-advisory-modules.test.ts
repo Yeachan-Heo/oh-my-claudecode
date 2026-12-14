@@ -78,6 +78,12 @@ describe('stale-run and run-reconciliation advisories used by session-start', ()
     const short = run(Date.now() - 2600 + 3500);
     expect(short.continue).toBe(true);
     expect(short.hookSpecificOutput?.additionalContext ?? '').not.toContain('[STALE RUN]');
+
+    // A deadline that has already passed skips every absorbed step; the hook still answers with valid output and exits 0
+    // (execFileSync throws on a non-zero exit).
+    const expired = run(Date.now() - 1000);
+    expect(expired.continue).toBe(true);
+    expect(expired.hookSpecificOutput?.additionalContext ?? '').not.toContain('[RUN RECONCILIATION]');
   }, 20000);
 
   it('return null when there is nothing to report', async () => {
