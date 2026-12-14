@@ -70,7 +70,9 @@ OMC CLI HELPERS (if installed):
 That's it! Just use Claude Code normally.
 ```
 
-### Retired in 5.0.0 (all users)
+### Retired in 5.0.0 (older configuration only)
+
+Show this section only when `IS_UPGRADE` is true or Step 2.4 found a `defaultExecutionMode` value in `.omc-config.json` (an upgrade from 4.x or earlier). Skip it for a fresh configuration.
 
 The following commands and keywords were removed in 5.0.0 and are not aliased:
 /ultrawork, /ultraqa, /ultrapilot, /swarm, /pipeline, /merge-readiness,
