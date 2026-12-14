@@ -457,6 +457,8 @@ This is a TypeScript monorepo using:
 
 Configure tags for Telegram/Discord stop callbacks with `omc config-stop-callback`.
 
+> Deprecated: `omc config-stop-callback` has no replacement command and will be removed in the next major release.
+
 ```bash
 # Set/replace tags
 omc config-stop-callback telegram --enable --token <bot_token> --chat <chat_id> --tag-list "@alice,bob"

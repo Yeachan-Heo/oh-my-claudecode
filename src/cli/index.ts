@@ -326,6 +326,7 @@ Examples:
   # Select profile at launch:
   $ OMC_NOTIFY_PROFILE=work claude`)
   .action(async (type: string, options) => {
+    console.error(chalk.yellow('Deprecated: omc config-stop-callback has no replacement command and will be removed in the next major release.'));
     // When --profile is used, route to profile-based config
     if (options.profile) {
       const profileValidTypes = ['file', 'telegram', 'discord', 'discord-bot', 'slack', 'webhook'];
