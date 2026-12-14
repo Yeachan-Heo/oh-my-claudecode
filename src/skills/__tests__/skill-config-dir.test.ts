@@ -150,7 +150,7 @@ describe('skill markdown prose must not use raw ~/.claude (Contract 6, issue #21
     'skills/omc-setup/phases/02-configure.md': 3,
     'skills/omc-setup/phases/03-integrations.md': 3,
     'skills/skill/SKILL.md': 8,
-    'skills/team/SKILL.md': 6,
+    'skills/team/SKILL.md': 1,
   };
 
   it.each(ALL_FILES.map((f) => [f.replace(/.*skills\//, 'skills/'), f]))(
