@@ -54,7 +54,7 @@ This directory contains documentation for end-users and developers:
 | Skill composition or architecture changes | `ARCHITECTURE.md` |
 | New internal API or feature | `FEATURES.md` |
 | Breaking changes or migrations | `MIGRATION.md` |
-| Tiered agent design updates | `TIERED_AGENTS_V2.md` |
+| Tiered agent design updates | `design/TIERED_AGENTS_V2.md` |
 | Platform or version support changes | `COMPATIBILITY.md` |
 | End-user instructions change | `CLAUDE.md` |
 | Major user-facing features | `../README.md` |

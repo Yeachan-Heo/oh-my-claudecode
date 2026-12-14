@@ -377,12 +377,13 @@ You can customize the supported search, analysis, and deep-reasoning categories 
 
 ### Model routing configuration
 
-Agents run on the tier pinned in their definition. Set `routing.forceInherit` to make every agent inherit the parent model:
+Agents run on the tier pinned in their definition, unless `agents.<name>.model` overrides it. Set `routing.forceInherit` to make every agent inherit the parent model. It is also turned on automatically for CC Switch / LiteLLM, a custom `ANTHROPIC_BASE_URL`, Bedrock, and Vertex AI (`shouldAutoForceInherit` in `src/config/models.ts`, applied in `src/config/loader.ts`):
 
 ```jsonc
 {
   "routing": {
     // Force all agents to inherit the parent model
+    // (auto-activated when using CC Switch, Bedrock, or Vertex AI)
     "forceInherit": false
   }
 }
