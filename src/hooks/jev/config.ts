@@ -132,15 +132,6 @@ export type JevCoreConfig = Pick<
   'apiKey' | 'masterOff' | 'points' | 'allPoints' | 'activatedPoints' | 'offPoints' | 'shadowPoints' | 'activateAll' | 'profile' | 'profileKnown' | 'endpoint'
 >;
 
-let retiredIntentWarned = false;
-
-/** The intent point is retired (#5039): an OMC_JEV entry naming it is ignored, with one warning per process. */
-function warnRetiredIntent(): void {
-  if (retiredIntentWarned) return;
-  retiredIntentWarned = true;
-  process.stderr.write('[jev] The intent point is retired: OMC_JEV=intent has no effect and will be removed two minor releases after this one.\n');
-}
-
 export function parseJevCore(env: NodeJS.ProcessEnv = process.env): JevCoreConfig {
   const raw = env.OMC_JEV?.trim();
   const masterOff = raw === 'off';
@@ -160,10 +151,7 @@ export function parseJevCore(env: NodeJS.ProcessEnv = process.env): JevCoreConfi
       if (!token) continue;
       const colon = token.lastIndexOf(':');
       const name = colon === -1 ? token : token.slice(0, colon);
-      if (name === 'intent') {
-        warnRetiredIntent();
-        continue;
-      }
+      if (name === 'intent') continue;
       const isActive = colon !== -1 && token.slice(colon + 1) === 'active';
       const isOff = colon !== -1 && token.slice(colon + 1).trim().toLowerCase() === 'off';
       const isShadow = colon !== -1 && token.slice(colon + 1) === 'shadow';

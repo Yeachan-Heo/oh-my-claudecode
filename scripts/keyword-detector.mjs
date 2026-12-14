@@ -32,7 +32,7 @@ import { readStdin } from './lib/stdin.mjs';
 import { resolveOmcStateRoot, resolveSessionStatePathsForHook } from './lib/state-root.mjs';
 import { parseWorkflowInvocation, selectWorkflowProfile, createWorkflowState, isValidWorkflowTrackingState, isWorkflowRuntimeSupported, resolveWorkflowStagePrompt, takeWorkflowTranscriptFailure } from './lib/workflow-profile-runtime.mjs';
 import { JEV_POINTS } from './lib/jev-points.mjs';
-import { isJevShadowOptedIn, recordJevApplied, recordJevShadow, setJevHookContext, setJevSessionId, warnRetiredIntentEnv } from './lib/jev-shadow.mjs';
+import { isJevShadowOptedIn, recordJevApplied, recordJevShadow, setJevHookContext, setJevSessionId } from './lib/jev-shadow.mjs';
 import { choiceOf } from './lib/jev-answers.mjs';
 import { createPrdScaffold } from './lib/ralph-startup.mjs';
 
@@ -2376,7 +2376,6 @@ async function main() {
       }
     }
     // The intent point is retired (#5039): no Jev call and no intent skill from Jev.
-    warnRetiredIntentEnv(process.env);
 
     // Apply task-size filtering: suppress heavy keywords for small tasks (issue #4805)
     // Heavy keywords are: ralph, autopilot, team, ralplan

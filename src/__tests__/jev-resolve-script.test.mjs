@@ -350,15 +350,14 @@ describe('OMC_JEV_PROFILE: the script channel and the TS channel agree on every 
     "  for (const point of ['intent', 'task-size', 'model-routing']) console.log(m.parseJevEnv(point, process.env));\n" +
     '});';
 
-  it('warns once per process when OMC_JEV names intent or OMC_JEV_INTENT_APPLY is set, and not otherwise', () => {
+  it('returns the retired-intent notice when OMC_JEV names intent or OMC_JEV_INTENT_APPLY is set, and nothing otherwise', () => {
     const SHADOW_LIB = join(root, 'scripts', 'lib', 'jev-shadow.mjs');
     const code = `import(${JSON.stringify(pathToFileURL(SHADOW_LIB).href)}).then((m) => {\n` +
-      '  m.warnRetiredIntentEnv(process.env);\n  m.warnRetiredIntentEnv(process.env);\n});';
-    const run = (env) => spawnSync(NODE, ['-e', code], { env: { ...process.env, OMC_JEV: '', OMC_JEV_INTENT_APPLY: '', ...env }, encoding: 'utf8' });
-    const named = run({ OMC_JEV: 'skill-trigger,intent:active' });
-    expect(named.stderr.split('\n').filter((line) => line.includes('intent point is retired'))).toHaveLength(1);
-    expect(run({ OMC_JEV_INTENT_APPLY: '1' }).stderr).toContain('intent point is retired');
-    expect(run({ OMC_JEV: 'skill-trigger:active' }).stderr).toBe('');
+      '  console.log(JSON.stringify(m.retiredIntentNotice(process.env)));\n});';
+    const run = (env) => JSON.parse(spawnSync(NODE, ['-e', code], { env: { ...process.env, OMC_JEV: '', OMC_JEV_INTENT_APPLY: '', ...env }, encoding: 'utf8' }).stdout);
+    expect(run({ OMC_JEV: 'skill-trigger,intent:active' })).toContain('intent point is retired');
+    expect(run({ OMC_JEV_INTENT_APPLY: '1' })).toContain('intent point is retired');
+    expect(run({ OMC_JEV: 'skill-trigger:active' })).toBeNull();
   });
 
   it('reports an unknown profile once per process, and not under OMC_JEV_QUIET=1', () => {

@@ -382,24 +382,21 @@ export function isJevShadowOptedIn(point, env = process.env, permissionMode) {
   return jevModeFor(point, env, permissionMode) !== "off";
 }
 
-let retiredIntentWarned = false;
-
 /**
  * The intent point is retired (#5039). OMC_JEV entries naming it and OMC_JEV_INTENT_APPLY are
- * ignored; this prints one warning per process. The variables are removed two minor releases
- * after the one that carries this warning.
+ * ignored. Returns the notice to show, or null. Called once per session from SessionStart only:
+ * per-prompt hooks and the HUD do not print it. The variables are removed two minor releases
+ * after the one that carries this notice.
  */
-export function warnRetiredIntentEnv(env = process.env) {
-  if (retiredIntentWarned) return;
+export function retiredIntentNotice(env = process.env) {
   const names = String(env.OMC_JEV || "").split(",").map((entry) => {
     const token = entry.trim();
     const colon = token.lastIndexOf(":");
     return colon === -1 ? token : token.slice(0, colon);
   });
   const applySet = String(env.OMC_JEV_INTENT_APPLY ?? "").trim() !== "";
-  if (!names.includes("intent") && !applySet) return;
-  retiredIntentWarned = true;
-  process.stderr.write("[jev] The intent point is retired: OMC_JEV=intent and OMC_JEV_INTENT_APPLY have no effect and will be removed two minor releases after this one.\n");
+  if (!names.includes("intent") && !applySet) return null;
+  return "[jev] The intent point is retired: OMC_JEV=intent and OMC_JEV_INTENT_APPLY have no effect and will be removed two minor releases after this one.";
 }
 
 /**
