@@ -22,12 +22,7 @@ describe('npm package hook surface regression', () => {
     };
 
     expect(packageJson.scripts?.build).toMatch(
-      /npm run compose-docs && npm run generate:prompt-projections && npm run build:claude-md-coordinator/,
-    );
-    expect(
-      packageJson.scripts?.build?.indexOf('npm run compose-docs'),
-    ).toBeLessThan(
-      packageJson.scripts?.build?.indexOf('npm run generate:prompt-projections') ?? -1,
+      /npm run generate:prompt-projections && npm run build:claude-md-coordinator/,
     );
     expect(
       packageJson.scripts?.build?.indexOf('npm run generate:prompt-projections'),
