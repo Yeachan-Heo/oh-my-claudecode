@@ -167,6 +167,44 @@ describe('stale-run and run-reconciliation advisories used by session-start', ()
     expect(context.length).toBeLessThanOrEqual(6000);
   }, 15_000);
 
+  it('reads both advisories from the home checkout rather than non-git', () => {
+    const home = fixture();
+    const cwd = join(home, 'nested');
+    mkdirSync(cwd);
+    const env = {
+      PATH: process.env.PATH,
+      HOME: home,
+      USERPROFILE: home,
+      OMC_STATE_DIR: join(home, 'omc-state'),
+      OMC_HOOK_BACKGROUND_CHILD: '1',
+      OMC_NOTIFY: '0',
+    };
+    const resolver = new URL('../../scripts/lib/state-root.mjs', import.meta.url).href;
+    const root = execFileSync(process.execPath, ['--input-type=module', '-e',
+      `import { resolveOmcStateRoot } from ${JSON.stringify(resolver)};
+       console.log(await resolveOmcStateRoot(process.cwd()));`,
+    ], { cwd, env, encoding: 'utf8' }).trim();
+    const past = new Date(Date.now() - 9 * 3600_000);
+    for (const [dir, mode] of [[root, 'ralph'], [join(env.OMC_STATE_DIR, 'non-git'), 'team']]) {
+      mkdirSync(join(dir, 'state', 'runs'), { recursive: true });
+      const path = join(dir, 'state', `${mode}-state.json`);
+      writeFileSync(path, JSON.stringify({ active: true }));
+      utimesSync(path, past, past);
+      writeFileSync(join(dir, 'state', 'runs', 'ledger.jsonl'), JSON.stringify({
+        run: `run-${mode}`, event: 'end', ts: new Date(Date.now() - 3600_000).toISOString(), closeoutWritten: false,
+      }) + '\n');
+    }
+    const script = fileURLToPath(new URL('../../scripts/session-start.mjs', import.meta.url));
+    const output = execFileSync(process.execPath, [script], {
+      cwd, env, encoding: 'utf8', timeout: 10_000,
+      input: JSON.stringify({ hook_event_name: 'SessionStart', source: 'startup', session_id: 'current', cwd }),
+    });
+    const context = JSON.parse(output).hookSpecificOutput.additionalContext;
+    expect(context).toContain('[STALE RUN]');
+    expect(context).toContain('run-ralph');
+    expect(context).not.toContain('team');
+  });
+
   it('return null when there is nothing to report', async () => {
     const stateRoot = await resolveOmcStateRoot(fixture());
 

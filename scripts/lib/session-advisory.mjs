@@ -1,9 +1,11 @@
 import process from 'node:process';
+import { resolveOmcStateRoot } from './state-root.mjs';
 
 // Keep module loading and synchronous state reads off the SessionStart event loop.
 process.once('message', async ({ step, options }) => {
   let result = null;
   try {
+    options.stateRoot ??= await resolveOmcStateRoot(options.directory);
     if (step === 'stale') {
       const { staleRunContext } = await import('../stale-run-reporter.mjs');
       result = await staleRunContext(options);

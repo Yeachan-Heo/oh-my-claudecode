@@ -1624,10 +1624,10 @@ async function runAbsorbedStep(step, options) {
 }
 
 // Stale-run and run-reconciliation advisories for one state root. Each has its own budget; a step that fails or times out adds nothing.
-async function absorbedAdvisoryMessages(stateRoot, sessionId) {
+async function absorbedAdvisoryMessages(location, sessionId) {
   const results = await Promise.allSettled([
-    runAbsorbedStep('stale', { stateRoot, sessionId }),
-    runAbsorbedStep('reconcile', { stateRoot }),
+    runAbsorbedStep('stale', { ...location, sessionId }),
+    runAbsorbedStep('reconcile', location),
   ]);
   return results.flatMap((result) => (result.status === 'fulfilled' && result.value ? [result.value] : []));
 }
@@ -1667,8 +1667,9 @@ async function main() {
       ));
       const guardMessage = await jevDeliveryGuardAtSessionStart(data);
       const noWorkspaceMessage = boundMessages(cleanBlock([compaction.systemMessage, guardMessage].filter(Boolean).join('\n')));
-      // The stale-run and reconciliation advisories read the unscoped state root, as their standalone hooks did outside a repository.
-      const advisories = await absorbedAdvisoryMessages(unscopedOmcRoot, data.session_id || data.sessionId || '');
+      // validateCwd stops before HOME, which can itself be a checkout. Resolve
+      // read-only advisory roots inside the workers, without redirecting cleanup.
+      const advisories = await absorbedAdvisoryMessages({ directory: rawDirectory }, data.session_id || data.sessionId || '');
       const additionalContext = buildSessionStartAdditionalContext([
         compaction.context ? cleanBlock(compaction.context) : '',
         ...advisories,
@@ -2115,7 +2116,7 @@ ${contextText ? cleanBlock(cleanContent.replace(/\r\n/g, '\n')) : cleanContent}
     // Stale-run and run-reconciliation advisories, absorbed from the standalone SessionStart hooks. They run after the
     // restore is claimed, so a slow advisory cannot delay the publisher work. Their text is kept only when the whole
     // context, restore included, still fits, so a slow or failing step drops only its own text.
-    const advisories = await absorbedAdvisoryMessages(omcRoot, sessionId);
+    const advisories = await absorbedAdvisoryMessages({ stateRoot: omcRoot }, sessionId);
     if (advisories.length > 0) {
       const withAdvisories = [...messages, ...advisories];
       const withAdvisoriesContext = buildSessionStartAdditionalContext(withAdvisories);
