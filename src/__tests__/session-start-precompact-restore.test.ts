@@ -6,13 +6,15 @@
  * Claude Code does (stdin JSON payload), against a built dist tree.
  */
 
-import { describe, expect, it, beforeEach, afterEach, vi } from 'vitest';
+import { afterAll, describe, expect, it, beforeEach, afterEach, vi } from 'vitest';
 import { execFileSync, spawn } from 'node:child_process';
-import { mkdtempSync, mkdirSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync, existsSync, readFileSync, linkSync, realpathSync, utimesSync } from 'node:fs';
+import { copyFileSync, cpSync, mkdtempSync, mkdirSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync, existsSync, readFileSync, linkSync, realpathSync, utimesSync } from 'node:fs';
 import * as nodeFs from 'fs';
 import { basename, join } from 'node:path';
-import { homedir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { provisionStandaloneStateLockBridge } from '../installer/index.js';
+import { copyHookLibDir } from './helpers/hook-lib.js';
 
 vi.mock('fs', async () => {
   const actual = await vi.importActual<typeof import('fs')>('fs');
@@ -21,7 +23,18 @@ vi.mock('fs', async () => {
 
 const __dirname = fileURLToPath(new URL('.', import.meta.url));
 const SCRIPT_PATH = join(__dirname, '..', '..', 'scripts', 'session-start.mjs');
-const TEMPLATE_SCRIPT_PATH = join(__dirname, '..', '..', 'templates', 'hooks', 'session-start.mjs');
+// The template imports ./lib helpers that the installer copies from scripts/lib into hooks/lib,
+// so run an installed-layout copy of templates/hooks rather than the bare source tree.
+const TEMPLATE_ROOT = mkdtempSync(join(tmpdir(), 'omc-precompact-template-'));
+const TEMPLATE_HOOKS_ROOT = join(TEMPLATE_ROOT, 'hooks');
+copyHookLibDir(join(TEMPLATE_HOOKS_ROOT, 'lib'));
+cpSync(join(__dirname, '..', '..', 'templates', 'hooks'), TEMPLATE_HOOKS_ROOT, { recursive: true });
+copyFileSync(join(__dirname, '..', '..', 'package.json'), join(TEMPLATE_ROOT, 'package.json'));
+provisionStandaloneStateLockBridge(join(__dirname, '..', '..'), join(TEMPLATE_HOOKS_ROOT, 'lib', 'state-lock.mjs'));
+const TEMPLATE_SCRIPT_PATH = join(TEMPLATE_HOOKS_ROOT, 'session-start.mjs');
+afterAll(() => {
+  rmSync(TEMPLATE_ROOT, { recursive: true, force: true });
+});
 const NODE = process.execPath;
 // Marker publication is portable across every supported Node platform.
 const SECURE_MARKER_SUPPORTED = true;
