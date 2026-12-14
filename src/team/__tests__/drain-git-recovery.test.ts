@@ -124,7 +124,7 @@ describe('Team drain Git POSIX crash recovery', () => {
     expect(ancestryStatus(sha)).toBe(0);
   }, 15000);
 
-  it.runIf(process.platform === 'linux').each(['--only', '--all', '-a', '--include', '-i'])('recovers main checkout commit %s indexes after nested cancellation', async (mode) => {
+  it.runIf(process.platform === 'linux').each(['--only', '--all', '-a', '--include', '-i', '-aqm', '-qim', '-oqm'])('recovers main checkout commit %s indexes after nested cancellation', async (mode) => {
     config.drainTimeoutMs = 2000;
     const handle = await start();
     await handle.registerWorker('worker-1');
@@ -137,7 +137,7 @@ describe('Team drain Git POSIX crash recovery', () => {
     vi.stubEnv('NESTED_MAIN', config.repoRoot);
     installGitHook('pre-merge-commit', [
       'unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE',
-      `NESTED_COMMIT=1 git -C "$NESTED_MAIN" commit ${mode} -qm nested${['--only', '--include', '-i'].includes(mode) ? ' -- selected.txt' : ''} || exit 1`,
+      `NESTED_COMMIT=1 git -C "$NESTED_MAIN" commit ${mode.endsWith('m') ? mode : mode + ' -qm'} nested${['--all', '-a', '-aqm'].includes(mode) ? '' : ' -- selected.txt'} || exit 1`,
     ].join('\n'));
     const hook = installGitHook('reference-transaction', [
       '[ "$NESTED_COMMIT" = 1 ] && [ "$1" = prepared ] || exit 0',
@@ -155,7 +155,7 @@ describe('Team drain Git POSIX crash recovery', () => {
     const pid = readFileSync(hook + '.ready', 'utf8').trim();
     const common = git(config.repoRoot, 'rev-parse', '--absolute-git-dir');
     expect(readFileSync(hook + '.index', 'utf8').trim()).toBe(join(common, 'index'));
-    expect(readFileSync(hook + '.locks', 'utf8')).toBe(mode === '--only' ? 'index\nnext\n' : 'index\n');
+    expect(readFileSync(hook + '.locks', 'utf8')).toBe(['--only', '-oqm'].includes(mode) ? 'index\nnext\n' : 'index\n');
     expect(existsSync(join(common, 'index.lock'))).toBe(false);
     expect(existsSync(join(common, `next-index-${pid}.lock`))).toBe(false);
     git(config.repoRoot, 'add', '--', selected);

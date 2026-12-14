@@ -10,7 +10,7 @@ import type { GitFixture } from './helpers/git-fixture.js';
 import { createMergeFixture, hasExited } from './helpers/merge-fixture.js';
 import type { OrchestratorConfig } from '../merge-orchestrator.js';
 import { startWindowsDrainGit } from '../windows-drain-git.js';
-import { DrainTimeout, recoverDrainReservation } from '../drain-git.js';
+import { createDrainGit, DrainTimeout, recoverDrainReservation } from '../drain-git.js';
 
 describe('Team drain Git operations', () => {
   const { setup, cleanup, start, drain, ancestryStatus, events, git, commit, installGitHook } = createMergeFixture();
@@ -21,6 +21,32 @@ describe('Team drain Git operations', () => {
     ({ fixture, config } = await setup());
   });
   afterEach(cleanup);
+
+  it.runIf(process.platform === 'win32')('releases redirected writer pins on normal Windows Job disposal', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const ref = 'refs/heads/background';
+    const hook = installGitHook('reference-transaction', [
+      '[ "$1" = prepared ] && grep -q " refs/heads/background$" || exit 0',
+      'touch "$0.ready"',
+      'sleep 60',
+    ].join('\n'));
+    installGitHook('post-checkout', [
+      `git update-ref ${ref} HEAD </dev/null >/dev/null 2>&1 &`,
+      'writer=$!',
+      'while ! test -f "$(dirname "$0")/reference-transaction.ready"; do kill -0 "$writer" || exit 1; sleep .05; done',
+    ].join('\n'));
+    const lock = join(git(repoRoot, 'rev-parse', '--absolute-git-dir'), ref + '.lock');
+    const runner = createDrainGit(Date.now() + 20000, repoRoot, `refs/heads/${leaderBranch}`);
+    try {
+      await runner.git(repoRoot, 'reset', '--hard', 'HEAD');
+      await runner.git(repoRoot, 'checkout', '--detach', 'HEAD');
+      expect(existsSync(hook + '.ready')).toBe(true);
+      expect(existsSync(lock)).toBe(true);
+    } finally {
+      await runner.dispose();
+    }
+    expect(existsSync(lock)).toBe(false);
+  }, 30000);
 
   it.skipIf(process.platform !== 'win32')('closes the Windows Job when the runtime exits during a blocked Git command', async () => {
     const runtime = spawn(process.execPath, ['-e', 'process.stdin.resume()']);

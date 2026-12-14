@@ -584,7 +584,8 @@ exec git "$@"`;
       console.warn('[team/merge-orchestrator] Deferred drain index recovery:', error);
       return;
     }
-    releaseReservation(scratch, expired ? leaderLock : undefined);
+    // Closing a Windows Job also kills redirected writers after Git exits normally.
+    releaseReservation(scratch, expired || windows ? leaderLock : undefined);
   }
 
   return { deadline, git, run, timeout, prepareCheckout, dispose };

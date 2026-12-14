@@ -18,11 +18,23 @@ export const nestedIndexCapture = `
        }
        argument { argument=0; next }
        $0 == "--" { exit }
-       $0 == "--only" || $0 == "-o" { only=1; next }
-       $0 == "--all" || $0 == "-a" { all=1; next }
-       $0 == "--include" || $0 == "-i" { include=1; next }
-       $0 ~ /^(--message|--file|--reuse-message|--reedit-message|--author|--date|-F|-C|-c|-[qvn]*m)$/ { argument=1; next }
-       $0 ~ /^(--quiet|--verbose|--no-verify|--allow-empty|--allow-empty-message|-[qvn]+)$/ { next }
+       $0 == "--only" { only=1; next }
+       $0 == "--all" { all=1; next }
+       $0 == "--include" { include=1; next }
+       /^-[^-]/ {
+         # A value option consumes the rest of the cluster or the next argv.
+         for (i=2; i<=length($0); i++) {
+           flag=substr($0,i,1)
+           if (flag ~ /[mFCc]/) { argument=(i==length($0)); break }
+           if (flag == "o") only=1
+           else if (flag == "a") all=1
+           else if (flag == "i") include=1
+           else if (flag !~ /[qvn]/) invalid=1
+         }
+         next
+       }
+       $0 ~ /^(--message|--file|--reuse-message|--reedit-message|--author|--date)$/ { argument=1; next }
+       $0 ~ /^(--quiet|--verbose|--no-verify|--allow-empty|--allow-empty-message)$/ { next }
        $0 ~ /^--(message|file|author|date)=/ { next }
        $0 ~ /^-/ { invalid=1 }
        END {
