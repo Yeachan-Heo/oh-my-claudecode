@@ -142,7 +142,7 @@ describe('run.cjs — graceful fallback for stale plugin paths', () => {
 
   it('exits 0 when target script does not exist (stale CLAUDE_PLUGIN_ROOT)', () => {
     const staleVersion = join(fakeCacheBase, '4.2.14');
-    const staleTarget = join(staleVersion, 'scripts', 'persistent-mode.cjs');
+    const staleTarget = join(staleVersion, 'scripts', 'persistent-mode.mjs');
 
     // Do NOT create the version directory — simulates deleted cache
     const result = runCjs(staleTarget, {

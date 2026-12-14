@@ -676,7 +676,6 @@ describe('Stop hook architect verification parity', () => {
   it('keeps the gate in every shipped variant', () => {
     const variants = [
       join(root, 'scripts', 'persistent-mode.mjs'),
-      join(root, 'scripts', 'persistent-mode.cjs'),
       join(root, 'templates', 'hooks', 'persistent-mode.mjs'),
     ];
     for (const variant of variants) {

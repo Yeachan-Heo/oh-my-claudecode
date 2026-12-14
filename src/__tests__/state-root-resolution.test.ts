@@ -4,7 +4,7 @@
  * Verifies that:
  *   1. Default behavior (no OMC_STATE_DIR) is unchanged — state lives in {dir}/.omc/
  *   2. session-start.mjs reads session state from the custom OMC_STATE_DIR location
- *   3. persistent-mode.cjs (stop hook) reads mode state from the custom OMC_STATE_DIR
+ *   3. persistent-mode.mjs (stop hook) reads mode state from the custom OMC_STATE_DIR
  *      location and correctly blocks the stop when an active mode is present there
  *   4. pre-tool-enforcer.mjs (PreToolUse hook) reads team-state and writes
  *      skill-active-state through the centralized OMC_STATE_DIR location
@@ -21,7 +21,7 @@ const NODE = process.execPath;
 const REPO_ROOT = resolve(join(__dirname, '..', '..'));
 const SESSION_START = join(REPO_ROOT, 'scripts', 'session-start.mjs');
 const HOOK_RUNNER = join(REPO_ROOT, 'scripts', 'run.cjs');
-const STOP_HOOK = join(REPO_ROOT, 'scripts', 'persistent-mode.cjs');
+const STOP_HOOK = join(REPO_ROOT, 'scripts', 'persistent-mode.mjs');
 const PRE_TOOL_ENFORCER = join(REPO_ROOT, 'scripts', 'pre-tool-enforcer.mjs');
 
 function buildHookEnv(extraEnv: Record<string, string> = {}): Record<string, string> {
@@ -369,7 +369,7 @@ describe('OMC_STATE_DIR state-root resolution (issue #2532)', () => {
   });
 
   // ────────────────────────────────────────────────────────────────────────────
-  // 3. Custom OMC_STATE_DIR — stop hook (persistent-mode.cjs)
+  // 3. Custom OMC_STATE_DIR — stop hook (persistent-mode.mjs)
   // ────────────────────────────────────────────────────────────────────────────
 
   it('stop hook blocks when active ralph state is in default .omc path (baseline)', () => {

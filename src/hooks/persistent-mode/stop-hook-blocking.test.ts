@@ -1576,7 +1576,7 @@ describe("Stop Hook Blocking Contract", () => {
     });
 
 
-    it("returns continue: true when ultrawork is awaiting confirmation in cjs script", () => {
+    it("returns continue: true when ultrawork is awaiting confirmation in mjs script", () => {
       const sessionId = "ultrawork-awaiting-confirmation-cjs";
       const sessionDir = join(tempDir, ".omc", "state", "sessions", sessionId);
       mkdirSync(sessionDir, { recursive: true });
@@ -1599,7 +1599,7 @@ describe("Stop Hook Blocking Contract", () => {
       expect(output.decision).toBeUndefined();
     });
 
-    it("returns decision: block when autopilot awaiting_confirmation is stale in cjs script", () => {
+    it("returns decision: block when autopilot awaiting_confirmation is stale in mjs script", () => {
       const sessionId = "autopilot-stale-awaiting-confirmation-cjs";
       const sessionDir = join(tempDir, ".omc", "state", "sessions", sessionId);
       mkdirSync(sessionDir, { recursive: true });
@@ -1756,9 +1756,9 @@ describe("Stop Hook Blocking Contract", () => {
     });
   });
 
-  describe("persistent-mode.cjs script blocking contract", () => {
+  describe("persistent-mode.mjs script blocking contract (legacy cases)", () => {
     let tempDir: string;
-    const scriptPath = join(process.cwd(), "scripts", "persistent-mode.cjs");
+    const scriptPath = join(process.cwd(), "scripts", "persistent-mode.mjs");
 
     function runScript(
       input: Record<string, unknown>,
@@ -1822,7 +1822,7 @@ describe("Stop Hook Blocking Contract", () => {
       expect(output.reason).toContain("RALPH");
     });
 
-    it("does not block or echo the retired ultrawork prompt in cjs script", () => {
+    it("does not block or echo the retired ultrawork prompt in mjs script", () => {
       const sessionId = "ultrawork-cjs-no-original-task-echo";
       const sessionDir = join(tempDir, ".omc", "state", "sessions", sessionId);
       const longOriginalPrompt = "Cached original prompt should stay out of stop output. ".repeat(20);
@@ -1848,7 +1848,7 @@ describe("Stop Hook Blocking Contract", () => {
       expect(reason).toBe("");
     });
 
-    it("does not surface retired ultrawork cancel guidance in cjs script", () => {
+    it("does not surface retired ultrawork cancel guidance in mjs script", () => {
       const sessionId = "ultrawork-cjs-first-cancel-guidance";
       const sessionDir = join(tempDir, ".omc", "state", "sessions", sessionId);
       mkdirSync(sessionDir, { recursive: true });
@@ -1873,7 +1873,7 @@ describe("Stop Hook Blocking Contract", () => {
       expect(reason).not.toContain("/oh-my-claudecode:cancel");
     });
 
-    it("uses current_phase when autopilot phase is missing in cjs script", () => {
+    it("uses current_phase when autopilot phase is missing in mjs script", () => {
       const sessionId = "autopilot-current-phase-cjs";
       const sessionDir = join(tempDir, ".omc", "state", "sessions", sessionId);
       mkdirSync(sessionDir, { recursive: true });
@@ -1896,7 +1896,7 @@ describe("Stop Hook Blocking Contract", () => {
       expect(String(output.reason || "")).not.toContain("unspecified");
     });
 
-    it("allows terminal current_phase-only autopilot state in cjs script", () => {
+    it("allows terminal current_phase-only autopilot state in mjs script", () => {
       const sessionId = "autopilot-current-phase-complete-cjs";
       const sessionDir = join(tempDir, ".omc", "state", "sessions", sessionId);
       mkdirSync(sessionDir, { recursive: true });
@@ -1918,7 +1918,7 @@ describe("Stop Hook Blocking Contract", () => {
       expect(output.decision).toBeUndefined();
     });
 
-    it("cleans orphaned unspecified autopilot routing echo state instead of reinforcing in cjs script", () => {
+    it("cleans orphaned unspecified autopilot routing echo state instead of reinforcing in mjs script", () => {
       const sessionId = "autopilot-routing-echo-orphan-cjs";
       const sessionDir = join(tempDir, ".omc", "state", "sessions", sessionId);
       const autopilotPath = join(sessionDir, "autopilot-state.json");
@@ -1941,7 +1941,7 @@ describe("Stop Hook Blocking Contract", () => {
       expect(existsSync(autopilotPath)).toBe(false);
     });
 
-    it("cleans slash autopilot execute routing echo state instead of reinforcing in cjs script", () => {
+    it("cleans slash autopilot execute routing echo state instead of reinforcing in mjs script", () => {
       const sessionId = "autopilot-slash-routing-echo-orphan-cjs";
       const sessionDir = join(tempDir, ".omc", "state", "sessions", sessionId);
       const autopilotPath = join(sessionDir, "autopilot-state.json");
@@ -1964,7 +1964,7 @@ describe("Stop Hook Blocking Contract", () => {
       expect(existsSync(autopilotPath)).toBe(false);
     });
 
-    it("cleans expired autopilot state armed from a sanitized pasted-echo prompt in cjs script (#4250)", () => {
+    it("cleans expired autopilot state armed from a sanitized pasted-echo prompt in mjs script (#4250)", () => {
       const sessionId = "autopilot-pasted-echo-sentinel-cjs";
       const sessionDir = join(tempDir, ".omc", "state", "sessions", sessionId);
       const autopilotPath = join(sessionDir, "autopilot-state.json");
@@ -1990,7 +1990,7 @@ describe("Stop Hook Blocking Contract", () => {
       expect(existsSync(autopilotPath)).toBe(false);
     });
 
-    it("does not clear slash autopilot state once a real phase is present in cjs script", () => {
+    it("does not clear slash autopilot state once a real phase is present in mjs script", () => {
       const sessionId = "autopilot-slash-active-phase-cjs";
       const sessionDir = join(tempDir, ".omc", "state", "sessions", sessionId);
       const autopilotPath = join(sessionDir, "autopilot-state.json");
@@ -2215,7 +2215,7 @@ describe("Stop Hook Blocking Contract", () => {
     });
 
 
-    it("omits cancel guidance for legacy autopilot state without a session id in cjs script", () => {
+    it("omits cancel guidance for legacy autopilot state without a session id in mjs script", () => {
       const stateDir = join(tempDir, ".omc", "state");
       mkdirSync(stateDir, { recursive: true });
       writeFileSync(
@@ -2238,7 +2238,7 @@ describe("Stop Hook Blocking Contract", () => {
       expect(output.reason).not.toContain('/oh-my-claudecode:cancel');
     });
 
-    it("leaves retired ultrawork state untouched in cjs script", () => {
+    it("leaves retired ultrawork state untouched in mjs script", () => {
       const sessionId = "ulw-complete-cjs";
       const sessionDir = join(tempDir, ".omc", "state", "sessions", sessionId);
       mkdirSync(sessionDir, { recursive: true });
@@ -2269,7 +2269,7 @@ describe("Stop Hook Blocking Contract", () => {
       expect(updatedState.deactivated_reason).toBeUndefined();
     });
 
-    it("fails open for unknown Team phase in cjs script", () => {
+    it("fails open for unknown Team phase in mjs script", () => {
       const sessionId = "team-phase-cjs";
       const sessionDir = join(tempDir, ".omc", "state", "sessions", sessionId);
       mkdirSync(sessionDir, { recursive: true });
@@ -2295,7 +2295,7 @@ describe("Stop Hook Blocking Contract", () => {
       [{ current_phase: "aborted" }, "ralplan-aborted-cjs"],
       [{ phase: "terminated" }, "ralplan-terminated-phase-cjs"],
       [{ status: "handoff:ralph" }, "ralplan-handoff-status-cjs"],
-    ])("allows stop for terminal ralplan state in cjs script: %s", (overrides, sessionId) => {
+    ])("allows stop for terminal ralplan state in mjs script: %s", (overrides, sessionId) => {
       const sessionDir = join(tempDir, ".omc", "state", "sessions", sessionId);
       mkdirSync(sessionDir, { recursive: true });
       writeFileSync(
@@ -2315,7 +2315,7 @@ describe("Stop Hook Blocking Contract", () => {
       expect(output.continue).toBe(true);
     });
 
-    it("ignores retired ultrawork reinforcement counts in cjs script", () => {
+    it("ignores retired ultrawork reinforcement counts in mjs script", () => {
       const sessionId = "ulw-max-reinforce-cjs";
       const sessionDir = join(tempDir, ".omc", "state", "sessions", sessionId);
       mkdirSync(sessionDir, { recursive: true });
@@ -2359,7 +2359,7 @@ describe("Stop Hook Blocking Contract", () => {
       expect(updatedState.deactivated_reason).toBeUndefined();
     });
 
-    it("applies Team circuit breaker in cjs script", () => {
+    it("applies Team circuit breaker in mjs script", () => {
       const sessionId = "team-breaker-cjs";
       const sessionDir = join(tempDir, ".omc", "state", "sessions", sessionId);
       mkdirSync(sessionDir, { recursive: true });

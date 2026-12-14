@@ -11,7 +11,6 @@ const root = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 // resolution (issue #3732): the plugin ESM script, its CJS mirror, and the
 // installer template.
 const pluginHookMjs = join(root, 'scripts', 'persistent-mode.mjs');
-const pluginHookCjs = join(root, 'scripts', 'persistent-mode.cjs');
 
 const created: string[] = [];
 
@@ -177,7 +176,6 @@ describe('Stop hook task-store identity mirror parity', () => {
     // shipped stop mirror while the live reader keeps the contract.
     const stoppedSources = [
       ['scripts/persistent-mode.mjs', readFileSync(pluginHookMjs, 'utf8')],
-      ['scripts/persistent-mode.cjs', readFileSync(pluginHookCjs, 'utf8')],
       ['templates/hooks/persistent-mode.mjs', readFileSync(join(root, 'templates', 'hooks', 'persistent-mode.mjs'), 'utf8')],
     ] as const;
     for (const [name, source] of stoppedSources) {

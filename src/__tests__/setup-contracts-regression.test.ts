@@ -154,7 +154,6 @@ describe('Contract 2: no unguarded $HOME/.claude in shell/script files', () => {
   const EXTENSIONS = ['.mjs', '.cjs', '.sh'];
   const CONFIG_DIR_HELPERS = new Set([
     'scripts/lib/config-dir.mjs',
-    'scripts/lib/config-dir.cjs',
     'scripts/lib/config-dir.sh',
   ]);
 
