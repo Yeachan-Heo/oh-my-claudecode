@@ -1599,13 +1599,25 @@ ${'- oversized startup guidance\n'.repeat(700)}
     }
 
     it('reports CLAUDE.md drift when claudeMdEnabled is absent', () => {
-      const combined = runDriftSession(undefined);
+      const combined = runDriftSession(undefined, { 'CLAUDE.md': '<!-- OMC:START -->\n' });
       expect(combined).toContain('[OMC VERSION DRIFT DETECTED]');
       expect(combined).toContain('CLAUDE.md instructions: unknown (needs migration)');
     });
 
+    // A CLAUDE.md the user wrote without any OMC content is not sent to setup: it has no OMC version to compare.
+    it('does not report CLAUDE.md drift for the user\'s own CLAUDE.md without OMC content', () => {
+      const combined = runDriftSession(undefined);
+      expect(combined).not.toContain('CLAUDE.md instructions');
+      expect(combined).not.toContain('[OMC VERSION DRIFT DETECTED]');
+    });
+
+    it('reports a legacy OMC guide without markers as drift', () => {
+      const combined = runDriftSession(undefined, { 'CLAUDE.md': '# OMC Multi-Agent System\n\nold guide\n' });
+      expect(combined).toContain('CLAUDE.md instructions: unknown (needs migration)');
+    });
+
     it('reports CLAUDE.md drift when claudeMdEnabled is true', () => {
-      const combined = runDriftSession(true);
+      const combined = runDriftSession(true, { 'CLAUDE.md': '<!-- OMC:START -->\n' });
       expect(combined).toContain('CLAUDE.md instructions: unknown (needs migration)');
     });
 
@@ -1619,12 +1631,12 @@ ${'- oversized startup guidance\n'.repeat(700)}
 
     // A FIFO has no writer here: opening it for reading would wait for one, and the hook would end without any output at all.
     it.skipIf(process.platform === 'win32')('does not open a companion file that is a FIFO named CLAUDE-omc.md', () => {
-      const combined = runDriftSession(undefined, { 'CLAUDE.md': '# no marker\n' }, ['CLAUDE-omc.md']);
+      const combined = runDriftSession(undefined, { 'CLAUDE.md': '<!-- OMC:START -->\n' }, ['CLAUDE-omc.md']);
       expect(combined).toContain('CLAUDE.md instructions: unknown (needs migration)');
     });
 
     it.skipIf(process.platform === 'win32')('does not open a companion file that is a FIFO referenced by CLAUDE.md', () => {
-      const combined = runDriftSession(undefined, { 'CLAUDE.md': '@CLAUDE-other.md\n' }, ['CLAUDE-other.md']);
+      const combined = runDriftSession(undefined, { 'CLAUDE.md': '<!-- OMC:START -->\n@CLAUDE-other.md\n' }, ['CLAUDE-other.md']);
       expect(combined).toContain('CLAUDE.md instructions: unknown (needs migration)');
     });
 
@@ -1636,7 +1648,7 @@ ${'- oversized startup guidance\n'.repeat(700)}
     });
 
     it('does not scan other CLAUDE-*.md files when CLAUDE.md references one', () => {
-      const combined = runDriftSession(undefined, { 'CLAUDE.md': '@CLAUDE-empty.md\n', 'CLAUDE-empty.md': '# no marker\n', 'CLAUDE-custom.md': '<!-- OMC:VERSION:4.15.4 -->\n' });
+      const combined = runDriftSession(undefined, { 'CLAUDE.md': '<!-- OMC:START -->\n@CLAUDE-empty.md\n', 'CLAUDE-empty.md': '# no marker\n', 'CLAUDE-custom.md': '<!-- OMC:VERSION:4.15.4 -->\n' });
       expect(combined).toContain('CLAUDE.md instructions: unknown (needs migration)');
     });
 
