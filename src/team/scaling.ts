@@ -2766,7 +2766,8 @@ export async function scaleDownOwned(
 
 /**
  * Public scale facade; the owned algorithm applies the recovery exclusion under its existing lock.
- * @deprecated no replacement; removal in the next major
+ *
+ * @deprecated No replacement; removal in the next major.
  */
 export async function scaleUp(
   teamName: string,
@@ -2787,7 +2788,8 @@ export async function scaleUp(
 
 /**
  * Public scale-down facade; force and drain behavior are delegated unchanged.
- * @deprecated no replacement; removal in the next major
+ *
+ * @deprecated No replacement; removal in the next major.
  */
 export async function scaleDown(
   teamName: string,
