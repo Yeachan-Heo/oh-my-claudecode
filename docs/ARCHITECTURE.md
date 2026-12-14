@@ -335,7 +335,7 @@ Keywords are processed in two places:
 
 | Source | Role | Customizable |
 |--------|------|--------------|
-| `config.jsonc` `magicKeywords` | Supported search, analyze, and ultrathink categories | Yes |
+| `config.jsonc` `magicKeywords` | Supported search and analyze categories | Yes |
 | `keyword-detector` hook | Hardcoded triggers such as autopilot and ralph | No |
 
 The `autopilot` and `ralph` triggers are hardcoded in the hook and cannot be changed through config.

@@ -280,8 +280,7 @@ Defaults → User config (~/.config/claude-omc/config.jsonc)
   // Magic keyword customization
   "magicKeywords": {
     "search": ["search", "find", "locate"],
-    "analyze": ["analyze", "investigate", "examine"],
-    "ultrathink": ["ultrathink", "think", "reason"]
+    "analyze": ["analyze", "investigate", "examine"]
   },
 
   // Optional prompt-level company context contract
@@ -365,10 +364,7 @@ You can customize the supported search, analysis, and deep-reasoning categories 
     "search": ["search", "find", "locate", "grep"],
 
     // Triggers analysis mode
-    "analyze": ["analyze", "debug", "investigate"],
-
-    // Triggers deep reasoning mode
-    "ultrathink": ["ultrathink", "think", "reason"]
+    "analyze": ["analyze", "debug", "investigate"]
   }
 }
 ```

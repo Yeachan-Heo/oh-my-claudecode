@@ -41,7 +41,6 @@ Just include these words naturally in your request:
 | deep-analyze | Analysis mode | "deep-analyze the flaky test" |
 | tdd | TDD mode | "tdd the parser" |
 | deepsearch | Codebase search | "deepsearch where config is loaded" |
-| ultrathink | Deep reasoning | "ultrathink this design" |
 | cancelomc | Stop active OMC modes | "cancelomc" |
 
 CANONICAL WORKFLOWS (Tier-0):
