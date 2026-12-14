@@ -892,6 +892,16 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard settings tool', { timeout: 90000 
     }
   });
 
+  it('add respects the source encoding declared by a custom hook', () => {
+    const f = fixture('settings-hook-encoding');
+    const custom = join(f.dir, 'five-hour-guard-hook.py');
+    writeFileSync(custom, Buffer.concat([Buffer.from('# coding: cp1252\n# café\n', 'latin1'), readFileSync(HOOK)]));
+    writeFileSync(f.settings, JSON.stringify(base()), 'utf8');
+    writeFileSync(f.cfg, JSON.stringify({ pause_file: f.pause, settings_file: f.settings }), 'utf8');
+    const r = runSync(SETTINGS_TOOL, ['add', '--config', f.cfg, '--hook', custom, '--python', PYBIN]);
+    expect(r.status, `${r.stdout}${r.stderr}`).toBe(0);
+  });
+
   it('a custom hook does not hide the bundled one from the collision checks: a pause file that is the bundled hook is refused, as the guard refuses it at start', () => {
     const f = fixture('settings-bundled-hook');
     const original = JSON.stringify(base(), null, 2) + '\n';
