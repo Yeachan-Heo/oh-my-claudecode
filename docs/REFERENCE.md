@@ -2,7 +2,7 @@
 
 Complete reference for oh-my-claudecode. For quick start, see the main [README.md](../README.md).
 
-The plugin ships agents, skills, command files, and one configured MCP server. The counts are in the section headings below.
+The plugin ships agents, skills, command files, and one configured MCP server. Agent and skill counts are in the section headings below.
 
 ---
 
