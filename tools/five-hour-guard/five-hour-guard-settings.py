@@ -166,7 +166,11 @@ def probe_hook(with_log=True):
             except OSError:
                 pass
             end = time.monotonic() + 60
-            while with_log and time.monotonic() < end and p.poll() is None and not (os.path.exists(log) and 'hold-start' in open(log, encoding='utf-8').read()):
+            while with_log and time.monotonic() < end and p.poll() is None:
+                if os.path.exists(log):
+                    with open(log, 'rb') as stream:
+                        if b'hold-start' in stream.read():
+                            break
                 time.sleep(0.05)
             if not with_log:
                 time.sleep(0.5)

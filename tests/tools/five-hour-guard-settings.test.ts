@@ -892,6 +892,21 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard settings tool', { timeout: 90000 
     }
   });
 
+  it('add finds the hold marker in a CP1252 custom hook log', () => {
+    const f = fixture('settings-hook-log-encoding');
+    const custom = join(f.dir, 'five-hour-guard-hook.py');
+    writeFileSync(custom, `import os, sys, time
+with open(sys.argv[sys.argv.index("--log") + 1], "a", encoding="cp1252") as log:
+    print("café hold-start", file=log)
+while os.path.exists(sys.argv[sys.argv.index("--pause-file") + 1]):
+    time.sleep(0.1)
+`, 'utf8');
+    writeFileSync(f.settings, JSON.stringify(base()), 'utf8');
+    const r = runSync(SETTINGS_TOOL, ['add', '--settings', f.settings, '--pause-file', f.pause, '--hook-log', f.hookLog, '--hook', custom, '--python', PYBIN]);
+    expect(r.status, `${r.stdout}${r.stderr}`).toBe(0);
+    expect(readText(f.settings)).toContain('five-hour-guard-hook.py');
+  });
+
   it('add respects the source encoding declared by a custom hook', () => {
     const f = fixture('settings-hook-encoding');
     const custom = join(f.dir, 'five-hour-guard-hook.py');
