@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { existsSync, readdirSync, readFileSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, renameSync, utimesSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 
 import type { GitFixture } from './helpers/git-fixture.js';
@@ -16,6 +16,35 @@ describe('Team drain Git helper writers', () => {
     ({ fixture, config } = await setup());
   });
   afterEach(cleanup);
+
+  it.skipIf(process.platform !== 'linux').each([false, true])('reclaims only the nested add index lock (replacement: %s)', async replacement => {
+    const { repoRoot, leaderBranch } = config;
+    const merger = join(repoRoot, '..', 'add-merger');
+    git(repoRoot, 'worktree', 'add', '--force', merger, leaderBranch);
+    const lock = join(repoRoot, '.git/index.lock');
+    vi.stubEnv('MAIN_CHECKOUT', repoRoot);
+    writeFileSync(join(repoRoot, '.gitattributes'), 'incoming.bin filter=block\n');
+    writeFileSync(join(repoRoot, 'incoming.bin'), 'incoming\n');
+    git(repoRoot, 'config', 'filter.block.clean', 'touch ready; kill -STOP "$PPID"; sleep 60');
+    installGitHook('post-index-change', [
+      'unset $(git rev-parse --local-env-vars)',
+      'exec git -C "$MAIN_CHECKOUT" add --all',
+    ].join('\n'));
+    const runner = createDrainGit(Date.now() + 2500, merger, `refs/heads/${leaderBranch}`);
+    try {
+      await expect(runner.git(merger, 'read-tree', 'HEAD')).rejects.toBeInstanceOf(DrainTimeout);
+      expect(existsSync(join(repoRoot, 'ready'))).toBe(true);
+      expect(existsSync(lock)).toBe(true);
+      if (replacement) {
+        renameSync(lock, lock + '.old');
+        writeFileSync(lock, 'another writer');
+      }
+    } finally {
+      await runner.dispose();
+    }
+    if (replacement) expect(readFileSync(lock, 'utf8')).toBe('another writer');
+    else git(repoRoot, '-c', 'core.hooksPath=/dev/null', '-c', 'filter.block.clean=cat', 'add', 'incoming.bin');
+  }, 10000);
 
   it.skipIf(process.platform !== 'linux')('releases a ref owned by an upload-pack helper during fetch', async () => {
     const { repoRoot, leaderBranch } = config;

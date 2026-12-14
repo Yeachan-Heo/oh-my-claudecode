@@ -145,12 +145,12 @@ function releaseRefPins(scratch: string, deadline: number, dir = dirname(scratch
   }
 }
 
-// A shallow fetch holds this lock open during pack transfer, before any
-// reference transaction. Require a writable descriptor in our Git group.
-function captureShallowLock(scratch: string, group: number): void {
+// Fetch during pack transfer and nested add during filtering hold locks
+// before any hook can pin them. Require a writable descriptor in our Git group.
+function captureOpenLock(scratch: string, group: number, name: 'shallow.lock' | 'index.lock'): void {
   if (process.platform !== 'linux') return;
   try {
-    const lock = join(commonDir(dirname(scratch)), 'shallow.lock');
+    const lock = join(commonDir(dirname(scratch)), name);
     const target = lstatSync(lock, { bigint: true, throwIfNoEntry: false });
     if (!target?.isFile() || !target.ino) return;
     for (const id of readdirSync('/proc')) {
@@ -165,7 +165,7 @@ function captureShallowLock(scratch: string, group: number): void {
           if (open?.ino !== target.ino || open.dev !== target.dev) continue;
           const flags = /^flags:\s+([0-7]+)/m.exec(readFileSync(`${proc}/fdinfo/${fd}`, 'utf8'));
           if (!flags || !(parseInt(flags[1], 8) & 3)) continue;
-          const pin = join(scratch, 'shallow.lock');
+          const pin = join(scratch, name === 'index.lock' ? 'open-index.lock' : name);
           linkSync(lock, pin);
           const pinned = lstatSync(pin, { bigint: true });
           if (pinned.ino !== target.ino || pinned.dev !== target.dev) unlinkSync(pin);
@@ -195,6 +195,8 @@ function releaseReservation(scratch: string, leaderLock?: string, deadline = Inf
       }
       if (sameFile(join(scratch, 'leader-pin'), leaderLock)) unlinkSync(leaderLock);
       const common = commonDir(dirname(scratch));
+      const mainIndexLock = join(common, 'index.lock');
+      if (sameFile(join(scratch, 'open-index.lock'), mainIndexLock)) unlinkSync(mainIndexLock);
       releaseRefPins(join(scratch, 'main'), deadline, common);
       const releasePseudo = (pins: string, dir: string, prefix = '') => {
         for (const name of operationRefs) {
@@ -349,7 +351,10 @@ export function createDrainGit(deadline: number, mergerPath: string, leaderRef: 
       if (!active?.pid) return resolve('drain-timeout');
       const child = active;
       const pid = active.pid;
-      if (scratch) captureShallowLock(scratch, pid);
+      if (scratch) {
+        captureOpenLock(scratch, pid, 'shallow.lock');
+        captureOpenLock(scratch, pid, 'index.lock');
+      }
       // Let Git remove its index lock. Hooks can close their pipes and ignore TERM,
       // so finish the group even when Git exits before the escalation timer.
       const force = () => {
