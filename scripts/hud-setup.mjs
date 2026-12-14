@@ -38,7 +38,7 @@ function quoteShellArg(value) {
 function buildStatusLineCommand() {
   const hud = normalizePath(hudScriptPath);
   if (isWindows) {
-    return `${quoteShellArg(process.execPath)} ${quoteShellArg(hud)}`;
+    return `${quoteShellArg(normalizePath(process.execPath))} ${quoteShellArg(hud)}`;
   }
   if (normalizePath(claudeDir) === normalizePath(join(homedir(), '.claude'))) {
     return 'sh ${CLAUDE_CONFIG_DIR:-$HOME/.claude}/hud/omc-hud-cache.sh ${CLAUDE_CONFIG_DIR:-$HOME/.claude}/hud/omc-hud.mjs';
