@@ -93,6 +93,7 @@ const RECOVERY_ERROR_CODES = new Set([
   'stale_state_revision', 'config_commit_failed',
 ]);
 
+/** @deprecated use `omc team api` operations instead; removal in the next major */
 export const LEGACY_TEAM_MCP_TOOLS = [
   'team_send_message',
   'team_broadcast',
@@ -520,6 +521,7 @@ export function resolveTeamApiOperation(name: string): TeamApiOperation | null {
   return TEAM_API_OPERATIONS.includes(normalized as TeamApiOperation) ? (normalized as TeamApiOperation) : null;
 }
 
+/** @deprecated no replacement; removal in the next major */
 export function buildLegacyTeamDeprecationHint(
   legacyName: string,
   originalArgs?: Record<string, unknown>,
