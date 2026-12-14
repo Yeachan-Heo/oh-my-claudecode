@@ -330,7 +330,7 @@ def run_once():
             # the answer is computed from a random number that only a Python that runs the code can know: a wrapper that ignores its
             # arguments and exits 0 is not an interpreter
             nonce = int.from_bytes(os.urandom(4), 'big')
-            probe = subprocess.run([A.python, '-I', '-c', 'import json, math, os, sys, time, urllib.parse; compile(open(sys.argv[1], encoding="utf-8").read(), sys.argv[1], "exec"); print(int(sys.argv[2]) * 3 + 1)', A.hook, str(nonce)],
+            probe = subprocess.run([A.python, '-I', '-c', 'import json, math, os, sys, time, urllib.parse; compile(open(sys.argv[1], "rb").read(), sys.argv[1], "exec"); print(int(sys.argv[2]) * 3 + 1)', A.hook, str(nonce)],
                                    capture_output=True, text=True, timeout=60)
         except (OSError, subprocess.TimeoutExpired) as e:
             fail(f'the interpreter {A.python!r} cannot run the hook: {e!r}')
