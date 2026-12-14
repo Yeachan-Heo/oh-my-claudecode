@@ -53,6 +53,28 @@ describe('Team drain Git hook configuration', () => {
     expect(ancestryStatus(sha)).toBe(1);
   });
 
+  it('does not launch an fsmonitor installed by a rejecting pre-merge-commit during failed-merge diagnosis', async () => {
+    const { repoRoot } = config;
+    const handle = await start();
+    await handle.registerWorker('worker-1');
+    const sha = await fixture.commitFile('worker-1', 'incoming.txt', 'incoming\n');
+    const monitor = installGitHook('monitor', 'touch "$0.ran"; exit 1');
+    const hook = installGitHook('pre-merge-commit', [
+      'git config core.fsmonitor "${0%/*}/monitor" || exit 1',
+      'touch "$0.ran"',
+      'exit 1',
+    ].join('\n'));
+
+    expect((await drain(handle)).unmerged).toHaveLength(1);
+    expect(existsSync(hook + '.ran')).toBe(true);
+    expect(existsSync(monitor + '.ran')).toBe(false);
+    expect(ancestryStatus(sha)).toBe(1);
+
+    // The same diagnostic outside the drain must invoke the installed executable.
+    git(repoRoot, 'diff', '--name-only', '--diff-filter=U', '-z');
+    expect(existsSync(monitor + '.ran')).toBe(true);
+  });
+
   it.skipIf(process.platform !== 'linux')('waits for redirected hook writers after Git exits and stops them at the deadline', async () => {
     const { repoRoot, leaderBranch } = config;
     const ref = 'refs/heads/after-background-writer';

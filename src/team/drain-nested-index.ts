@@ -1,14 +1,14 @@
 import { lstatSync, readdirSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
 
-// commit --only closes its index descriptors before preparing refs. Prove the
+// commit --only/--all closes its index descriptors before preparing refs. Prove the
 // direct Git parent's command and default index selection instead of treating
 // any index.lock found in the common directory as ours.
 export const nestedIndexCapture = `
   if [ "$1" = prepared ] && [ "$pseudo_prefix" = common- ] &&
      [ "$(cat /proc/$PPID/comm 2>/dev/null)" = git ] &&
      [ "$(git rev-parse --path-format=absolute --git-path index)" = "$writer_dir/index" ] &&
-     awk 'BEGIN { RS="\\0" }
+     index_mode=$(awk 'BEGIN { RS="\\0" }
        NR == 1 { next }
        !command {
          if (value) { value=0; next }
@@ -19,16 +19,23 @@ export const nestedIndexCapture = `
        argument { argument=0; next }
        $0 == "--" { exit }
        $0 == "--only" || $0 == "-o" { only=1; next }
+       $0 == "--all" || $0 == "-a" { all=1; next }
        $0 ~ /^(--message|--file|--reuse-message|--reedit-message|--author|--date|-F|-C|-c|-[qvn]*m)$/ { argument=1; next }
        $0 ~ /^(--quiet|--verbose|--no-verify|--allow-empty|--allow-empty-message|-[qvn]+)$/ { next }
        $0 ~ /^--(message|file|author|date)=/ { next }
        $0 ~ /^-/ { invalid=1 }
-       END { exit command != "commit" || !only || invalid }
-     ' /proc/$PPID/cmdline &&
+       END {
+         if (command != "commit" || only == all || invalid) exit 1
+         print only ? "only" : "all"
+       }
+     ' /proc/$PPID/cmdline) &&
      [ -f "$writer_dir/index.lock" ] && [ ! -L "$writer_dir/index.lock" ] &&
-     [ -f "$writer_dir/next-index-$PPID.lock" ] && [ ! -L "$writer_dir/next-index-$PPID.lock" ]; then
+     { [ "$index_mode" = all ] ||
+       { [ -f "$writer_dir/next-index-$PPID.lock" ] && [ ! -L "$writer_dir/next-index-$PPID.lock" ]; }; }; then
     ln -f "$writer_dir/index.lock" "$scratch/nested-index.lock" || exit 1
-    ln -f "$writer_dir/next-index-$PPID.lock" "$scratch/nested-next-index-$PPID.lock" || exit 1
+    if [ "$index_mode" = only ]; then
+      ln -f "$writer_dir/next-index-$PPID.lock" "$scratch/nested-next-index-$PPID.lock" || exit 1
+    fi
   fi
 `;
 

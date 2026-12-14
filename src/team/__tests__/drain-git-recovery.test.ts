@@ -22,7 +22,7 @@ describe('Team drain Git POSIX crash recovery', () => {
   });
   afterEach(cleanup);
 
-  it.runIf(process.platform === 'linux')('recovers main checkout commit --only indexes after nested cancellation', async () => {
+  it.runIf(process.platform === 'linux').each(['--only', '--all', '-a'])('recovers main checkout commit %s indexes after nested cancellation', async (mode) => {
     config.drainTimeoutMs = 2000;
     const handle = await start();
     await handle.registerWorker('worker-1');
@@ -35,11 +35,14 @@ describe('Team drain Git POSIX crash recovery', () => {
     vi.stubEnv('NESTED_MAIN', config.repoRoot);
     installGitHook('pre-merge-commit', [
       'unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE',
-      'NESTED_COMMIT=1 git -C "$NESTED_MAIN" commit --only -qm nested -- selected.txt || exit 1',
+      `NESTED_COMMIT=1 git -C "$NESTED_MAIN" commit ${mode} -qm nested${mode === '--only' ? ' -- selected.txt' : ''} || exit 1`,
     ].join('\n'));
     const hook = installGitHook('reference-transaction', [
       '[ "$NESTED_COMMIT" = 1 ] && [ "$1" = prepared ] || exit 0',
       'cat >/dev/null',
+      'git rev-parse --path-format=absolute --git-path index > "$0.index"',
+      'test -f "$(git rev-parse --absolute-git-dir)/index.lock" && echo index > "$0.locks"',
+      'test ! -f "$(git rev-parse --absolute-git-dir)/next-index-$PPID.lock" || echo next >> "$0.locks"',
       'echo "$PPID" > "$0.ready"',
       'kill -STOP "$PPID"',
       'sleep 6',
@@ -49,6 +52,8 @@ describe('Team drain Git POSIX crash recovery', () => {
     expect(existsSync(hook + '.ready')).toBe(true);
     const pid = readFileSync(hook + '.ready', 'utf8').trim();
     const common = git(config.repoRoot, 'rev-parse', '--absolute-git-dir');
+    expect(readFileSync(hook + '.index', 'utf8').trim()).toBe(join(common, 'index'));
+    expect(readFileSync(hook + '.locks', 'utf8')).toBe(mode === '--only' ? 'index\nnext\n' : 'index\n');
     expect(existsSync(join(common, 'index.lock'))).toBe(false);
     expect(existsSync(join(common, `next-index-${pid}.lock`))).toBe(false);
     git(config.repoRoot, 'add', '--', selected);
@@ -77,10 +82,12 @@ describe('Team drain Git POSIX crash recovery', () => {
     expect(existsSync(next)).toBe(false);
   });
 
-  it.runIf(process.platform === 'linux')('does not capture unrelated main index locks during nested ref writes', async () => {
+  it.runIf(process.platform === 'linux').each(['update-ref', '--all', '-a'])('does not capture unrelated main index locks during nested %s writes', async (mode) => {
     const handle = await start();
     const merger = handle.getState().mergerWorktreePath;
     await drain(handle);
+    // The merger reset must not move the nested commit's branch back.
+    if (mode !== 'update-ref') git(config.repoRoot, 'checkout', '--detach');
     const common = git(config.repoRoot, 'rev-parse', '--absolute-git-dir');
     const main = join(common, 'index.lock');
     const next = join(common, 'next-index-123.lock');
@@ -88,13 +95,25 @@ describe('Team drain Git POSIX crash recovery', () => {
     writeFileSync(next, 'foreign temporary index lock');
     vi.stubEnv('NESTED_MAIN', config.repoRoot);
     installGitHook('post-index-change', [
+      '[ "$NESTED_INDEX_WRITE" != 1 ] || exit 0',
+      'export NESTED_INDEX_WRITE=1',
       'unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE',
-      'git -C "$NESTED_MAIN" update-ref refs/heads/bookkeeping HEAD || exit 1',
+      ...(mode === 'update-ref' ? [
+        'git -C "$NESTED_MAIN" update-ref refs/heads/bookkeeping HEAD || exit 1',
+      ] : [
+        'export GIT_INDEX_FILE="$NESTED_MAIN/alternate-index"',
+        'git -C "$NESTED_MAIN" read-tree HEAD || exit 1',
+        `git -C "$NESTED_MAIN" commit ${mode} --allow-empty -qm bookkeeping || exit 1`,
+      ]),
     ].join('\n'));
     const session = createDrainGit(Date.now() + 5000, merger, 'refs/heads/' + config.leaderBranch);
     try {
       await session.git(merger, 'reset', '--hard', 'HEAD');
-      expect(git(config.repoRoot, 'rev-parse', 'refs/heads/bookkeeping')).toBe(git(config.repoRoot, 'rev-parse', 'HEAD'));
+      if (mode === 'update-ref') {
+        expect(git(config.repoRoot, 'rev-parse', 'refs/heads/bookkeeping')).toBe(git(config.repoRoot, 'rev-parse', 'HEAD'));
+      } else {
+        expect(git(config.repoRoot, 'log', '-1', '--format=%s')).toBe('bookkeeping');
+      }
     } finally {
       await session.dispose();
     }
@@ -163,6 +182,27 @@ describe('Team drain Git POSIX crash recovery', () => {
     const recovered = join(dirname(merger), saved[0]);
     expect(readdirSync(recovered)).toEqual(['new.txt']);
     expect(readFileSync(join(recovered, 'new.txt'), 'utf8')).toBe(contents);
+  });
+
+  it.runIf(process.platform === 'linux').each([true, false])('checks recovery claimant creation identity (matching: %s)', async matching => {
+    const handle = await start();
+    const merger = handle.getState().mergerWorktreePath;
+    await drain(handle);
+    const dir = git(merger, 'rev-parse', '--absolute-git-dir');
+    const name = 'omc-drain-ABC123';
+    const scratch = join(dir, name);
+    const lock = join(dir, 'index.lock');
+    const owner = spawnSync('git', ['--version']).pid;
+    mkdirSync(scratch);
+    writeFileSync(join(scratch, 'owner'), JSON.stringify({ host: hostname(), pid: owner, name }));
+    linkSync(join(scratch, 'owner'), lock);
+    const identity = currentStrictProcessStartIdentity()!;
+    const token = matching ? identity : identity.replace(/^linux:/, 'linux:other-');
+    const claim = `recovering-${process.pid}.${Buffer.from(token).toString('base64url')}`;
+    writeFileSync(join(scratch, claim), String(owner));
+    recoverDrainReservation(dir, 'refs/heads/' + config.leaderBranch);
+    expect(existsSync(lock)).toBe(matching);
+    expect(existsSync(scratch)).toBe(matching);
   });
 
   it('resumes interrupted pin cleanup without stealing a live recovery claim', async () => {

@@ -813,6 +813,82 @@ describe('M1 existing-rebase short-circuit', () => {
   });
 });
 
+describe('successful rebase shutdown handoff', () => {
+  it('revalidates the onto SHA when shutdown interrupts tip verification after a leader reset', async () => {
+    const repoRoot = makeRepoRoot();
+    let handle: Awaited<ReturnType<typeof startMergeOrchestrator>> | undefined;
+    let drain: ReturnType<Awaited<ReturnType<typeof startMergeOrchestrator>>['drainAndStop']> | undefined;
+    try {
+      const cfg = { ...defaultConfig(repoRoot), pollIntervalMs: 10000 };
+      const aliceRef = 'refs/heads/omc-team/demo-team/alice';
+      const bobRef = 'refs/heads/omc-team/demo-team/bob';
+      const leaderRef = `refs/heads/${cfg.leaderBranch}`;
+      const onto = 'leader-with-alice';
+      let leader = leaderHeadSha;
+      let alice = leaderHeadSha;
+      let bob = 'bob-original';
+      let interrupt = false;
+      on(
+        (args) => args[0] === 'rev-parse' && [aliceRef, bobRef, leaderRef, 'HEAD'].includes(args[1]),
+        (args) => {
+          if (interrupt && args[1] === bobRef) {
+            interrupt = false;
+            drain = handle!.drainAndStop();
+          }
+          return args[1] === aliceRef ? alice : args[1] === bobRef ? bob : leader;
+        },
+      );
+      on(
+        (args) => args[0] === 'merge-base' && args[1] === '--is-ancestor',
+        (args) => {
+          const [, , , ancestor, descendant] = args;
+          return ancestor === descendant || ancestor === leaderHeadSha
+            || (ancestor === 'alice-work' && descendant === onto)
+            || (ancestor === onto && descendant === 'bob-rebased')
+            ? '' : { throwStatus: 1 };
+        },
+      );
+      on(
+        (args) => args[0] === 'merge' && args[1] === '--no-ff',
+        () => { leader = onto; return ''; },
+      );
+      on(
+        (args) => args[0] === 'rebase',
+        () => {
+          bob = 'bob-rebased';
+          leader = leaderHeadSha;
+          interrupt = true;
+          return '';
+        },
+      );
+      defaultHappyPath(repoRoot, cfg.leaderBranch);
+      handle = await startMergeOrchestrator(cfg);
+      await handle.registerWorker('alice');
+      await handle.registerWorker('bob', leaderHeadSha);
+      alice = 'alice-work';
+      await handle.pollOnce();
+
+      expect(drain).toBeDefined();
+      const result = await drain;
+      expect(result?.unmerged).toContainEqual({ workerName: 'bob', reason: 'worker-base-unknown' });
+      expect(mocks.calls).toContainEqual(expect.objectContaining({
+        args: ['merge-base', '--is-ancestor', '--', onto, 'bob-rebased'],
+      }));
+      expect(mocks.calls).toContainEqual(expect.objectContaining({
+        args: ['merge-base', '--is-ancestor', '--', onto, leaderHeadSha],
+      }));
+      const events = readFileSync(omcPath(repoRoot, 'state', 'team', cfg.teamName, 'orchestrator-events.jsonl'), 'utf-8')
+        .trim().split('\n').map((line) => JSON.parse(line) as { type: string; worker?: string });
+      expect(events.some((event) => event.type === 'merge_attempted' && event.worker === 'bob')).toBe(false);
+      expect(mocks.calls.filter((call) => call.args[0] === 'merge' && call.args[1] === '--no-ff')).toHaveLength(1);
+    } finally {
+      if (drain) await drain;
+      else await handle?.drainAndStop();
+      rmSync(repoRoot, { recursive: true, force: true });
+    }
+  });
+});
+
 describe('rebase conflict report', () => {
   it('lists every unmerged path, including modify/delete conflicts', async () => {
     const repoRoot = makeRepoRoot();

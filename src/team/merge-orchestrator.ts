@@ -591,8 +591,11 @@ export async function startMergeOrchestrator(
           continue;
         }
 
-        // Shutdown can interrupt either read. Keep the verified base available
-        // for workerStatus to recheck against both live tips during drain.
+        // Replace the pre-rebase base before yielding: shutdown may interrupt
+        // verification after Git has already rewritten the worker. Drain must
+        // revalidate this tentative target against both live tips, not approve
+        // discarded leader commits through the older common ancestor.
+        other.baseSha = tips.leaderSha;
         const rebased = await readTips(other);
         if (rebased.leaderSha === tips.leaderSha && await isAncestor(tips.leaderSha, rebased.workerSha)) {
           other.baseSha = tips.leaderSha;

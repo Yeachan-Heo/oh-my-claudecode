@@ -500,13 +500,21 @@ export function recoverDrainReservation(dir: string, leaderRef: string): void {
     if (!sameFile(join(scratch, 'deferred'), lock) && !reservationExited(owner)) return;
     // A detached POSIX group or the Windows Job host can outlive the runtime.
     const child = join(scratch, 'git-pid');
-    const prior = readdirSync(scratch).find(name => /^recovering-\d+$/.test(name));
-    if (prior && !exited(Number(prior.slice('recovering-'.length)))) return;
+    const prior = readdirSync(scratch).find(name => name.startsWith('recovering-'));
+    if (prior) {
+      const match = /^recovering-(\d+)(?:\.([\w-]+))?$/.exec(prior);
+      if (!match || !reservationExited({
+        pid: Number(match[1]),
+        process_started_at: match[2] && Buffer.from(match[2], 'base64url').toString(),
+      })) return;
+    }
     const source = prior ? join(scratch, prior) : child;
     if (!reservationExited(JSON.parse(readFileSync(source, 'utf8')), process.platform !== 'win32')) return;
     // Rename atomically elects one restart without destroying the Git PID.
     // A later restart can take over if this process dies during pin cleanup.
-    const claim = join(scratch, `recovering-${process.pid}`);
+    const identity = currentStrictProcessStartIdentity();
+    const suffix = identity ? '.' + Buffer.from(identity).toString('base64url') : '';
+    const claim = join(scratch, `recovering-${process.pid}${suffix}`);
     renameSync(source, claim);
     try {
       if (existsSync(join(scratch, 'index'))) recoverDrainIndex(scratch, dir);
@@ -636,9 +644,10 @@ export function createDrainGit(deadline: number, mergerPath: string, leaderRef: 
     // Automatic maintenance can start untracked pack-refs writers during fetch or merge.
     const argv = ['-c', 'maintenance.auto=false'];
     if (indexDir) argv.push('-c', 'submodule.recurse=false');
-    // Cleanliness probes run outside the hook proxy. Scan directly rather
-    // than letting an fsmonitor hook start an untracked ref transaction.
-    if (['diff-index', 'diff-files', 'status'].includes(args[0])) argv.push('-c', 'core.fsmonitor=false');
+    // A rejecting hook can enable a new monitor. Neither diagnosis nor
+    // rollback should call it while handling the original failure.
+    if (['diff', 'diff-index', 'diff-files', 'status'].includes(args[0]) ||
+        (args[0] === 'merge' && args[1] === '--abort')) argv.push('-c', 'core.fsmonitor=false');
     if (hookScope) argv.push('-c', 'include.path=' + hookScope);
     // Both the legacy conflict preview and checkout recovery can list more
     // paths than the runners' bounded stdout. Git commands run serially.
