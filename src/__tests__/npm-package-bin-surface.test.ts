@@ -227,21 +227,27 @@ describe("npm package bin surface regression", () => {
     expect(packedFiles.has("bridge/run-mcp-server.sh")).toBe(true);
   });
 
-  it("keeps the committed plugin runtime closure as a byte-identical npm package subset", () => {
-    const surface = collectPluginRuntimeClosure(
-      committedSnapshotCache!,
-    ) as PluginShippingSurface;
+  it("keeps the clean plugin runtime closure as a byte-identical npm package subset", () => {
+    // Tracked dist/ can lag source deletions until release. Validate both
+    // closures, but take generated payloads from the independent prepack build.
+    const committed = collectPluginRuntimeClosure(committedSnapshotCache!) as PluginShippingSurface;
+    const built = collectPluginRuntimeClosure(packWorkspaceCache!) as PluginShippingSurface;
+    const generated = (path: string) => path.startsWith("dist/") || path.startsWith("bridge/");
+    const requiredPaths = new Set([
+      ...committed.requiredPaths.filter(path => !generated(path)),
+      ...built.requiredPaths,
+    ]);
     const extractedPackageRoot = join(packDirCache!, "package");
 
-    for (const relativePath of surface.requiredPaths) {
+    for (const relativePath of requiredPaths) {
       expect(packedPackageFixture.files.has(relativePath), relativePath).toBe(
         true,
       );
-      if (relativePath.startsWith("dist/") || relativePath.startsWith("bridge/")) continue;
+      const expectedRoot = generated(relativePath) ? packWorkspaceCache! : committedSnapshotCache!;
       expect(
         sha256(join(extractedPackageRoot, relativePath)),
         relativePath,
-      ).toBe(sha256(join(committedSnapshotCache!, relativePath)));
+      ).toBe(sha256(join(expectedRoot, relativePath)));
     }
   });
 
