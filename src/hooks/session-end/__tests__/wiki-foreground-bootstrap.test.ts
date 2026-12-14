@@ -13,18 +13,13 @@ import { join } from 'path';
 import { execFileSync } from 'child_process';
 
 const observed = vi.hoisted(() => ({
-  target: null as { directory: string; sessionId: string } | null,
-  wikiAtWorkerLoad: undefined as unknown,
+  loadWorker: vi.fn(),
   spawnSessionEndWorker: vi.fn((_payload: { directory: string; sessionId: string }) => true),
 }));
 
 vi.mock('../worker.js', async () => {
+  observed.loadWorker();
   const actual = await vi.importActual<typeof import('../worker.js')>('../worker.js');
-  const { readSessionEndJob } = await vi.importActual<typeof import('../cleanup-manifest.js')>('../cleanup-manifest.js');
-  // Runs when the bootstrap first loads the worker module.
-  observed.wikiAtWorkerLoad = observed.target
-    ? readSessionEndJob(observed.target.directory, observed.target.sessionId)?.producers.wiki ?? null
-    : null;
   return { ...actual, spawnSessionEndWorker: observed.spawnSessionEndWorker };
 });
 vi.mock('../../../platform/process-utils.js', () => ({
@@ -38,8 +33,7 @@ vi.mock('../action-runner.js', () => ({
   }),
 }));
 
-// No static import of '../worker.js' here: that would load the module before
-// the bootstrap runs and defeat the ordering check.
+// Only the bootstrap under test should trigger the worker mock.
 import { publishWikiSessionEndBootstrap } from '../wiki-foreground-bootstrap.js';
 import { mutateSessionEndJob, readSessionEndJob } from '../cleanup-manifest.js';
 
@@ -63,12 +57,11 @@ function wikiProject(): string {
 describe('publishWikiSessionEndBootstrap', () => {
   it('seals the wiki capture intent and does not start a worker itself', async () => {
     const dir = wikiProject();
-    observed.target = { directory: dir, sessionId: 'wiki-order' };
 
     const result = await publishWikiSessionEndBootstrap({ session_id: 'wiki-order', cwd: dir });
 
     expect(result).toEqual({ continue: true });
-    expect(observed.wikiAtWorkerLoad).toBeNull();
+    expect(observed.loadWorker).not.toHaveBeenCalled();
     expect(readSessionEndJob(dir, 'wiki-order')?.producers.wiki).toMatchObject({ state: 'sealed', sealedBy: 'wiki-producer' });
     expect(readSessionEndJob(dir, 'wiki-order')?.actions['wiki-capture'].payload)
       .toMatchObject({ kind: 'wiki-session-end-capture', sessionId: 'wiki-order' });
@@ -90,7 +83,7 @@ describe('publishWikiSessionEndBootstrap', () => {
     expect(mutateSessionEndJob(dir, sessionId, sealed.revision, (job) => {
       job.producerGraceExpiresAt = new Date(Date.now() - 1).toISOString();
     })).not.toBeNull();
-    const { processSessionEndWorker } = await import('../worker.js');
+    const { processSessionEndWorker } = await vi.importActual<typeof import('../worker.js')>('../worker.js');
     await processSessionEndWorker({ directory: dir, sessionId });
 
     expect(readSessionEndJob(dir, sessionId)?.actions['wiki-capture'].status).toBe('completed');
