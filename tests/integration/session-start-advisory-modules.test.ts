@@ -27,6 +27,7 @@ describe('stale-run and run-reconciliation advisories used by session-start', ()
     { mode: 'pending', platform: 'linux', elapsed: 2750 },
     { mode: 'blocked', platform: 'win32', elapsed: 1750 },
     { mode: 'rejected', platform: 'linux', elapsed: 100 },
+    { mode: 'oversized', platform: 'linux', elapsed: 100 },
     { mode: 'skipped', platform: 'linux', elapsed: 2751 },
     { mode: 'skipped', platform: 'win32', elapsed: 1751 },
   ])('preserves compact restore for $mode advisory on $platform at $elapsed ms', ({ mode, platform, elapsed }) => {
@@ -64,6 +65,8 @@ describe('stale-run and run-reconciliation advisories used by session-start', ()
           restoreAlreadyClaimed: existsSync(${JSON.stringify(restoredPath)}),
         }));
         if ('${mode}' === 'rejected') throw new Error('advisory failed');
+        // A priority section sorts ahead of the already claimed checkpoint.
+        if ('${mode}' === 'oversized') return '[MODEL ROUTING OVERRIDE] oversized advisory' + ' details'.repeat(800);
         if ('${mode}' === 'blocked') Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 30000);
         setInterval(() => {}, 60_000);
         return new Promise(() => {});
@@ -107,7 +110,9 @@ describe('stale-run and run-reconciliation advisories used by session-start', ()
     expect(context).toContain('ralph (iteration 7)');
     expect(context).toContain(checkpointPath);
     expect(context).toContain('</session-restore>');
-    expect(context.includes('[RUN RECONCILIATION] successful sibling advisory')).toBe(mode !== 'skipped');
+    expect(context.length).toBeLessThanOrEqual(6000);
+    expect(context).not.toContain('oversized advisory');
+    expect(context.includes('[RUN RECONCILIATION] successful sibling advisory')).toBe(mode !== 'skipped' && mode !== 'oversized');
     expect(existsSync(restoredPath)).toBe(true);
   }, 15_000);
 
