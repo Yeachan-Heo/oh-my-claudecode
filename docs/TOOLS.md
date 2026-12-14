@@ -2,7 +2,7 @@
 
 > OMC provides MCP tools for state management, code intelligence, and data analysis.
 
-At v5.3.0, the configured MCP server exposes exactly 55 tools.
+The standalone MCP server exposes 50 tools by default and 51 when `OMC_TASK_LIST=1` is set. Groups named in `OMC_DISABLE_TOOLS` are hidden; see [Disabling Tool Groups](#disabling-tool-groups).
 
 Unlike skills that users invoke directly, tools are used internally by agents during task execution.
 
@@ -17,8 +17,11 @@ Unlike skills that users invoke directly, tools are used internally by agents du
 - [Session Search](#session-search) — Search previous session history
 - [Trace](#trace) — Agent flow trace analysis
 - [Shared Memory](#shared-memory) — Cross-agent shared memory for team coordination
+- [Wiki](#wiki) — Persistent project knowledge pages
+- [Task List](#task-list) — Subagent task list (opt-in with `OMC_TASK_LIST=1`)
 - [Skills](#skills) — Internal skill management tools
 - [Deepinit Manifest](#deepinit-manifest) — Incremental AGENTS.md regeneration manifest
+- [Disabling Tool Groups](#disabling-tool-groups) — Hide tool groups with `OMC_DISABLE_TOOLS`
 
 ---
 
@@ -101,6 +104,14 @@ state_get_status(session_id="abc123")
 ```
 
 Includes the active mode name and whether dependent modes exist.
+
+#### `state_migrate_non_git`
+
+Copies session-owned JSON state from a legacy non-git `.omc` root into the canonical non-git state root. Source files are neither overwritten nor deleted.
+
+```
+state_migrate_non_git(session_id="abc123", workingDirectory="/path/to/project")
+```
 
 ### Environment Variables
 
@@ -707,6 +718,87 @@ shared_memory_cleanup()
 
 ---
 
+## Wiki
+
+Persistent project knowledge pages, stored in the project's `.omc/wiki/` directory.
+
+### Tools
+
+#### `wiki_ingest`
+
+Processes knowledge into wiki pages. Creates a new page or merges into an existing one (append strategy, never replaces). One ingest can update several pages through cross-references.
+
+```
+wiki_ingest(title="auth-architecture", content="JWT with refresh tokens", tags=["auth"], category="architecture")
+```
+
+#### `wiki_query`
+
+Searches all wiki pages by keywords and tags. Returns matching pages with snippets; it does not synthesize answers and uses no vector embeddings.
+
+```
+wiki_query(query="refresh tokens", limit=10)
+```
+
+#### `wiki_lint`
+
+Runs health checks: orphan pages, stale content, broken cross-references, oversized pages, and structural contradictions.
+
+```
+wiki_lint()
+```
+
+#### `wiki_add`
+
+Adds a single wiki page directly. Simpler than `wiki_ingest`; it does not merge.
+
+```
+wiki_add(title="deploy-checklist", content="1. Run migrations", category="reference")
+```
+
+#### `wiki_list`
+
+Lists all wiki pages with their summaries, from the auto-maintained index.
+
+```
+wiki_list()
+```
+
+#### `wiki_read`
+
+Reads one wiki page by filename, with or without the `.md` extension.
+
+```
+wiki_read(page="auth-architecture")
+```
+
+#### `wiki_delete`
+
+Deletes one wiki page by filename.
+
+```
+wiki_delete(page="deploy-checklist")
+```
+
+---
+
+## Task List
+
+Task list of a subagent. Registered only when `OMC_TASK_LIST=1` is set when the MCP server starts.
+
+### Tool
+
+#### `task_list`
+
+Sends the whole list as `items`, or changes it with `advance`, `done`, and `start`, as in `update_plan`. One task is one checkable result. The task in progress carries a `note` that says what is being done and why.
+
+```
+task_list(items=[{"content": "Write tests", "status": "in_progress", "note": "Covering the parser edge cases"}])
+task_list(done=[1], advance=true)
+```
+
+---
+
 ## Skills
 
 Internal skill management tools used by the runtime to load and list available skills.
@@ -768,3 +860,31 @@ deepinit_manifest(action="check")
 ```
 
 Used internally by the `deepinit` skill (`/oh-my-claudecode:deepinit`) to enable incremental AGENTS.md regeneration instead of full re-scans.
+
+---
+
+## Disabling Tool Groups
+
+Set `OMC_DISABLE_TOOLS` to a comma-separated list of group names to hide those tools from the standalone MCP server and from the in-process server (`omcToolsServer`, `createOmcSession()`) when the server starts. Names are case-insensitive; unknown names are ignored.
+
+```bash
+export OMC_DISABLE_TOOLS="lsp,python-repl,project-memory"
+```
+
+| Group | Tools hidden |
+|-------|--------------|
+| `lsp` | all `lsp_*` tools |
+| `ast` | `ast_grep_search`, `ast_grep_replace` |
+| `python` or `python-repl` | `python_repl` |
+| `state` | all `state_*` tools |
+| `notepad` | all `notepad_*` tools |
+| `memory` or `project-memory` | all `project_memory_*` tools |
+| `trace` | `trace_timeline`, `trace_summary`, `session_search` |
+| `skills` | `load_omc_skills_local`, `load_omc_skills_global`, `list_omc_skills` |
+| `shared-memory` | all `shared_memory_*` tools |
+| `deepinit` or `deepinit-manifest` | `deepinit_manifest` |
+| `wiki` | all `wiki_*` tools |
+| `task-list` | `task_list` |
+| `interop` | interop tools of the in-process server (registered with `OMC_INTEROP_TOOLS_ENABLED=1`) |
+
+The exported `allCustomTools` aggregate is not filtered by `OMC_DISABLE_TOOLS`.
