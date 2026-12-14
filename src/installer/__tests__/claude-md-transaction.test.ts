@@ -60,6 +60,26 @@ describe('CLAUDE.md transactions', () => {
     expect(content).toContain('my notes');
   });
 
+  it('keeps an unknown scaffold label and its text in existing local content', () => {
+    const { root, source } = fixture();
+    const label = '<!-- User customizations (migrated from previous CLAUDE.md) -->';
+    writeFileSync(join(root, 'CLAUDE.md'), `${label}\nmy notes\n`);
+    const result = executeClaudeMdTransaction({ mode: 'local', root, source, sourceRoot: join(root, 'plugin') });
+    expect(result.ok).toBe(true);
+    const content = readFileSync(join(root, 'CLAUDE.md'), 'utf8');
+    expect(content.startsWith('<!-- OMC:START -->\n# canonical\n<!-- OMC:END -->\n')).toBe(true);
+    expect(content.split(label)).toHaveLength(2);
+    expect(content).toContain('my notes');
+  });
+
+  it('keeps whitespace-only existing local content as user bytes below the managed block', () => {
+    const { root, source } = fixture();
+    writeFileSync(join(root, 'CLAUDE.md'), '  \n\n');
+    const result = executeClaudeMdTransaction({ mode: 'local', root, source, sourceRoot: join(root, 'plugin') });
+    expect(result.ok).toBe(true);
+    expect(readFileSync(join(root, 'CLAUDE.md'), 'utf8')).toBe('<!-- OMC:START -->\n# canonical\n<!-- OMC:END -->\n\n<!-- User customizations -->\n  \n\n');
+  });
+
   it('strips an embedded version marker from the canonical source before writing the current version', () => {
     const { root, source } = fixture();
     writeFileSync(source, '<!-- OMC:START -->\n<!-- OMC:VERSION:4.0.0 -->\n# canonical\n<!-- OMC:END -->\n');
