@@ -601,9 +601,12 @@ export function createDrainGit(deadline: number, mergerPath: string, leaderRef: 
       };
       if (child.exitCode === null && child.signalCode === null) void killProcessTree(pid, 'SIGTERM');
       else force();
-      const escalation = setTimeout(force, 50);
-      // A delayed deadline callback must still give escalation time to run.
-      terminationDeadline = Date.now() + 100;
+      // An overdue finish retry can run before an overdue escalation. Only
+      // start the reap window once SIGKILL has actually been dispatched.
+      const escalation = setTimeout(() => {
+        force();
+        terminationDeadline = Date.now() + 50;
+      }, 50);
       child.stdout.destroy();
       child.stderr.destroy();
       finishTimeout = () => {
