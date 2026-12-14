@@ -21,7 +21,7 @@ json_field() {
   # Volta on Windows can truncate multiline evals at the first newline (#3743).
   local prog
   printf -v prog '%s ' \
-    'const data = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));' \
+    'const data = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8").replace(/^\uFEFF/, ""));' \
     'const value = data[process.argv[2]];' \
     'process.stdout.write(value === undefined || value === null || value === false ? process.argv[3] : String(value));'
   node -e "$prog" "$1" "$2" "$3"
@@ -146,7 +146,7 @@ cmd_complete() {
   printf -v prog '%s ' \
     'const fs = require("fs");' \
     'const [file, out, timestamp, ver] = process.argv.slice(1);' \
-    'const existing = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, "utf8")) : {};' \
+    'const existing = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, "utf8").replace(/^\uFEFF/, "")) : {};' \
     'fs.writeFileSync(out, JSON.stringify({ ...existing, setupCompleted: timestamp, setupVersion: ver }, null, 2) + "\n");'
   node -e "$prog" "$CONFIG_FILE" "$tmp_file" "$(date -Iseconds)" "$version"
   if [ ! -s "$tmp_file" ]; then

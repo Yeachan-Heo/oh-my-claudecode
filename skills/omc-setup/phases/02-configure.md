@@ -11,7 +11,7 @@ if ! command -v node >/dev/null 2>&1; then
   echo "ERROR: node is required to resume setup safely. Existing setup state was not modified."
   exit 1
 fi
-if ! RESUME_LAST_COMPLETED_STEP=$(node -e 'const v = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).lastCompletedStep; process.stdout.write(v == null || v === false ? "0" : String(v))' ".omc/state/setup-state.json" 2>/dev/null); then
+if ! RESUME_LAST_COMPLETED_STEP=$(node -e 'const v = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8").replace(/^\uFEFF/, "")).lastCompletedStep; process.stdout.write(v == null || v === false ? "0" : String(v))' ".omc/state/setup-state.json" 2>/dev/null); then
   echo "ERROR: Setup state is invalid JSON. Existing setup state was not modified."
   exit 1
 fi
@@ -50,7 +50,7 @@ This will:
 
 After HUD setup completes, save progress:
 ```bash
-CONFIG_TYPE=$(node -e 'const v = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).configType; process.stdout.write(typeof v === "string" && v !== "" ? v : "unknown")' ".omc/state/setup-state.json" 2>/dev/null || echo "unknown")
+CONFIG_TYPE=$(node -e 'const v = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8").replace(/^\uFEFF/, "")).configType; process.stdout.write(typeof v === "string" && v !== "" ? v : "unknown")' ".omc/state/setup-state.json" 2>/dev/null || echo "unknown")
 bash "${OMC_SETUP_PLUGIN_ROOT:-${CLAUDE_PLUGIN_ROOT}}/scripts/setup-progress.sh" save 3 "$CONFIG_TYPE"
 ```
 
@@ -82,7 +82,7 @@ if [ -f "$CONFIG_FILE" ] && grep -q '"defaultExecutionMode"' "$CONFIG_FILE" 2>/d
   else
     TEMP_FILE=$(mktemp "${CONFIG_FILE}.tmp.XXXXXX")
     trap 'rm -f "$TEMP_FILE"' EXIT
-    if node -e 'const fs = require("fs"); const config = JSON.parse(fs.readFileSync(process.argv[1], "utf8")); delete config.defaultExecutionMode; fs.writeFileSync(process.argv[2], JSON.stringify(config, null, 2) + "\n");' "$CONFIG_FILE" "$TEMP_FILE" \
+    if node -e 'const fs = require("fs"); const config = JSON.parse(fs.readFileSync(process.argv[1], "utf8").replace(/^\uFEFF/, "")); delete config.defaultExecutionMode; fs.writeFileSync(process.argv[2], JSON.stringify(config, null, 2) + "\n");' "$CONFIG_FILE" "$TEMP_FILE" \
       && mv "$TEMP_FILE" "$CONFIG_FILE"; then
       echo "Cleared retired defaultExecutionMode key (ultrawork was removed in 5.0.0)"
     else
@@ -209,7 +209,7 @@ fi
 # USER_CHOICE is "builtin", "beads", or "beads-rust" based on user selection
 TEMP_FILE=$(mktemp "${CONFIG_FILE}.tmp.XXXXXX")
 trap 'rm -f "$TEMP_FILE"' EXIT
-if node -e 'const fs = require("fs"); const config = fs.existsSync(process.argv[1]) ? JSON.parse(fs.readFileSync(process.argv[1], "utf8")) : {}; config.taskTool = process.argv[3]; config.taskToolConfig = { injectInstructions: true, useMcp: false }; fs.writeFileSync(process.argv[2], JSON.stringify(config, null, 2) + "\n");' "$CONFIG_FILE" "$TEMP_FILE" "USER_CHOICE" \
+if node -e 'const fs = require("fs"); const config = fs.existsSync(process.argv[1]) ? JSON.parse(fs.readFileSync(process.argv[1], "utf8").replace(/^\uFEFF/, "")) : {}; config.taskTool = process.argv[3]; config.taskToolConfig = { injectInstructions: true, useMcp: false }; fs.writeFileSync(process.argv[2], JSON.stringify(config, null, 2) + "\n");' "$CONFIG_FILE" "$TEMP_FILE" "USER_CHOICE" \
   && mv "$TEMP_FILE" "$CONFIG_FILE"; then
   :
 else
@@ -226,7 +226,7 @@ echo "Task tool set to: USER_CHOICE"
 ## Save Progress
 
 ```bash
-CONFIG_TYPE=$(node -e 'const v = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).configType; process.stdout.write(typeof v === "string" && v !== "" ? v : "unknown")' ".omc/state/setup-state.json" 2>/dev/null || echo "unknown")
+CONFIG_TYPE=$(node -e 'const v = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8").replace(/^\uFEFF/, "")).configType; process.stdout.write(typeof v === "string" && v !== "" ? v : "unknown")' ".omc/state/setup-state.json" 2>/dev/null || echo "unknown")
 if [ "${RESUMED_PHASE_TWO_BOUNDARY:-false}" != "true" ]; then
   bash "${OMC_SETUP_PLUGIN_ROOT:-${CLAUDE_PLUGIN_ROOT}}/scripts/setup-progress.sh" save 4 "$CONFIG_TYPE"
 else

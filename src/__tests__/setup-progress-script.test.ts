@@ -61,6 +61,77 @@ describe('setup-progress.sh', () => {
     expect(config.setupCompleted).toBeTruthy();
   });
 
+  it('rejects empty node output and preserves existing setup config bytes', () => {
+    const root = mkdtempSync(join(tmpdir(), 'omc-setup-progress-empty-node-'));
+    tempRoots.push(root);
+
+    const projectRoot = join(root, 'project');
+    const homeRoot = join(root, 'home');
+    const configDir = join(root, 'custom-claude');
+    const binDir = join(root, 'bin');
+    mkdirSync(projectRoot, { recursive: true });
+    mkdirSync(homeRoot, { recursive: true });
+    mkdirSync(configDir, { recursive: true });
+    mkdirSync(binDir, { recursive: true });
+    writeFileSync(join(binDir, 'node'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+
+    const configPath = join(configDir, '.omc-config.json');
+    const originalConfig = Buffer.from('{\r\n  "existing": "preserve me"\r\n}\r\n');
+    writeFileSync(configPath, originalConfig);
+
+    const result = spawnSync('/bin/bash', [SCRIPT_PATH, 'complete', 'v9.9.9'], {
+      cwd: projectRoot,
+      env: {
+        ...process.env,
+        HOME: homeRoot,
+        CLAUDE_CONFIG_DIR: configDir,
+        PATH: `${binDir}:${process.env.PATH ?? '/usr/bin:/bin'}`,
+      },
+      encoding: 'utf-8',
+    });
+
+    expect(result.error).toBeUndefined();
+    expect(result.status).not.toBeNull();
+    expect(result.status).not.toBe(0);
+    expect(`${result.stderr ?? ''}${result.stdout ?? ''}`).toContain('Empty setup output');
+    expect(readFileSync(configPath)).toEqual(originalConfig);
+  });
+
+  it('completes setup while preserving fields in BOM-prefixed config', () => {
+    const root = mkdtempSync(join(tmpdir(), 'omc-setup-progress-bom-'));
+    tempRoots.push(root);
+
+    const projectRoot = join(root, 'project');
+    const homeRoot = join(root, 'home');
+    const configDir = join(root, 'custom-claude');
+    mkdirSync(projectRoot, { recursive: true });
+    mkdirSync(homeRoot, { recursive: true });
+    mkdirSync(configDir, { recursive: true });
+
+    const configPath = join(configDir, '.omc-config.json');
+    writeFileSync(configPath, '\uFEFF{\n  "existing": "preserve me"\n}\n');
+
+    const result = spawnSync('bash', [SCRIPT_PATH, 'complete', 'v9.9.9'], {
+      cwd: projectRoot,
+      env: {
+        ...process.env,
+        HOME: homeRoot,
+        CLAUDE_CONFIG_DIR: configDir,
+      },
+      encoding: 'utf-8',
+    });
+
+    expect(result.status).toBe(0);
+    const config = JSON.parse(readFileSync(configPath, 'utf-8')) as {
+      existing?: string;
+      setupCompleted?: string;
+      setupVersion?: string;
+    };
+    expect(config.existing).toBe('preserve me');
+    expect(config.setupVersion).toBe('v9.9.9');
+    expect(config.setupCompleted).toBeTruthy();
+  });
+
   it('fails without node and preserves existing setup config', () => {
     const root = mkdtempSync(join(tmpdir(), 'omc-setup-progress-no-node-'));
     tempRoots.push(root);

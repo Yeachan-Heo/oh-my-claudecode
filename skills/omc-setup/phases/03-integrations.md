@@ -63,7 +63,7 @@ fi
 if [ -f "$SETTINGS_FILE" ]; then
   TEMP_FILE=$(mktemp "${SETTINGS_FILE}.tmp.XXXXXX")
   trap 'rm -f "$TEMP_FILE"' EXIT
-  if node -e 'const fs = require("fs"); const settings = JSON.parse(fs.readFileSync(process.argv[1], "utf8")); settings.env = { ...(settings.env || {}), CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS: "1" }; fs.writeFileSync(process.argv[2], JSON.stringify(settings, null, 2) + "\n");' "$SETTINGS_FILE" "$TEMP_FILE" \
+  if node -e 'const fs = require("fs"); const settings = JSON.parse(fs.readFileSync(process.argv[1], "utf8").replace(/^\uFEFF/, "")); settings.env = { ...(settings.env || {}), CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS: "1" }; fs.writeFileSync(process.argv[2], JSON.stringify(settings, null, 2) + "\n");' "$SETTINGS_FILE" "$TEMP_FILE" \
     && mv "$TEMP_FILE" "$SETTINGS_FILE"; then
     :
   else
@@ -120,7 +120,7 @@ fi
 # Skip this if user chose "Auto" (that's the default)
 TEMP_FILE=$(mktemp "${SETTINGS_FILE}.tmp.XXXXXX")
 trap 'rm -f "$TEMP_FILE"' EXIT
-if node -e 'const fs = require("fs"); const settings = JSON.parse(fs.readFileSync(process.argv[1], "utf8")); settings.teammateMode = process.argv[3]; fs.writeFileSync(process.argv[2], JSON.stringify(settings, null, 2) + "\n");' "$SETTINGS_FILE" "$TEMP_FILE" "TEAMMATE_MODE" \
+if node -e 'const fs = require("fs"); const settings = JSON.parse(fs.readFileSync(process.argv[1], "utf8").replace(/^\uFEFF/, "")); settings.teammateMode = process.argv[3]; fs.writeFileSync(process.argv[2], JSON.stringify(settings, null, 2) + "\n");' "$SETTINGS_FILE" "$TEMP_FILE" "TEAMMATE_MODE" \
   && mv "$TEMP_FILE" "$SETTINGS_FILE"; then
   :
 else
@@ -147,14 +147,14 @@ case "$CONFIG_DIR" in
 esac
 SETTINGS_FILE="$CONFIG_DIR/settings.json"
 
-if node -e 'JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"))' "$SETTINGS_FILE" 2>/dev/null; then
+if node -e 'JSON.parse(require("fs").readFileSync(process.argv[1], "utf8").replace(/^\uFEFF/, ""))' "$SETTINGS_FILE" 2>/dev/null; then
   echo "settings.json: valid JSON"
 else
   echo "ERROR: settings.json is invalid JSON! Restoring from backup..."
   exit 1
 fi
 
-if node -e 'const v = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).env?.CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS; process.exit(v == null || v === false ? 1 : 0)' "$SETTINGS_FILE" > /dev/null 2>&1; then
+if node -e 'const v = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8").replace(/^\uFEFF/, "")).env?.CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS; process.exit(v == null || v === false ? 1 : 0)' "$SETTINGS_FILE" > /dev/null 2>&1; then
   echo "Agent teams: ENABLED"
 else
   echo "WARNING: Agent teams env var not found in settings.json"
@@ -162,7 +162,7 @@ fi
 
 echo ""
 echo "Final settings.json:"
-node -e 'process.stdout.write(JSON.stringify(JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")), null, 2) + "\n")' "$SETTINGS_FILE"
+node -e 'process.stdout.write(JSON.stringify(JSON.parse(require("fs").readFileSync(process.argv[1], "utf8").replace(/^\uFEFF/, "")), null, 2) + "\n")' "$SETTINGS_FILE"
 ```
 
 ### If User Chooses NO:
@@ -181,6 +181,6 @@ Or by running `/oh-my-claudecode:omc-setup --force` and choosing to enable teams
 ## Save Progress
 
 ```bash
-CONFIG_TYPE=$(node -e 'const v = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).configType; process.stdout.write(typeof v === "string" && v !== "" ? v : "unknown")' ".omc/state/setup-state.json" 2>/dev/null || echo "unknown")
+CONFIG_TYPE=$(node -e 'const v = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8").replace(/^\uFEFF/, "")).configType; process.stdout.write(typeof v === "string" && v !== "" ? v : "unknown")' ".omc/state/setup-state.json" 2>/dev/null || echo "unknown")
 bash "${OMC_SETUP_PLUGIN_ROOT:-${CLAUDE_PLUGIN_ROOT}}/scripts/setup-progress.sh" save 6 "$CONFIG_TYPE"
 ```

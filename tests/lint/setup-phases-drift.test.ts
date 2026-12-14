@@ -298,4 +298,21 @@ describe("setup phases drift enforcement (issue #3871)", () => {
       rmSync(root, { recursive: true, force: true });
     }
   });
+
+  it("executes the task preference config normalizer for a backslash-tilde path", () => {
+    const phase = readPhase("02-configure.md");
+    const block = phase.match(/Store the preference:[\s\S]*?```bash\n([\s\S]*?)\n```/)?.[1];
+    expect(block, "task preference block must remain executable").toBeTruthy();
+    const preamble = block!.split("\n").slice(0, 8).join("\n");
+    const root = mkdtempSync(join(tmpdir(), "setup-drift-team-path-"));
+    try {
+      const output = execFileSync("bash", ["-c", `${preamble}\nprintf '%s\\n' "$CONFIG_FILE"`], {
+        cwd: root,
+        env: { ...process.env, HOME: root, CLAUDE_CONFIG_DIR: "~\\claude" },
+      });
+      expect(output.toString().trim()).toBe(join(root, "claude", ".omc-config.json"));
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 });
