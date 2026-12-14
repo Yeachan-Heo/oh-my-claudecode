@@ -191,7 +191,7 @@ Fires after a tool use completes.
 | Script | Role | Timeout |
 |--------|------|---------|
 | `post-tool-verifier.mjs` | Verifies tool results and injects additional context | 10s |
-| `project-memory-posttool.mjs` | Updates project memory | 3s |
+| `project-memory-posttool.mjs` | Updates project memory, for Read, Write, Edit, Glob, Grep, and Bash results | 3s |
 | `post-tool-rules-injector.mjs` | Injects matching project rules | 3s |
 | `post-tool-directory-context-injector.mjs` | Injects the README.md and AGENTS.md files from the file's directory up to the working directory, for Read, Write, Edit, and MultiEdit | 3s |
 
