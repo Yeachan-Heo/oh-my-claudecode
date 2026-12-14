@@ -189,3 +189,4 @@ export interface PowerShellSegment extends Span {
 export function tokenizePowerShell(src: string): PowerShellSegment[];
 /** Also split groups and native stop-parsing spans for argument inspection. */
 export function tokenizePowerShell(src: string, splitGroups: boolean, arrayBody?: boolean): Array<PowerShellSegment | (Span & { kind: 'group' | 'native'; text: string; closed: true })>;
+export const powerShellAssignment: string;

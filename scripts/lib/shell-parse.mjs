@@ -954,6 +954,10 @@ export function tokenizePowerShell(src, splitGroups = false, arrayBody = false) 
   return segs;
 }
 
+const target = /[ \t]*(?:\[[\w.+]+(?:\[,*\])?\][ \t]*)*\$(?:[\w:]+|\{[^{}\\`]+\})(?:\.\w+|\[[ \t]*(?:-?\d+|\$[\w:]+)[ \t]*\])*[ \t]*/.source;
+export const powerShellAssignment = String.raw`(^|[;(\n])(?:${target}(?:,${target})*(?:[+*/%-]|\?\?)?=)+`;
+const endsAssignment = new RegExp(`${powerShellAssignment}$`);
+
 function powerShellBoundaries(s) {
   const n = s.length;
   const hereAt = (i, level = 0) => {
@@ -979,6 +983,8 @@ function powerShellBoundaries(s) {
     let boundary = i;
     while (boundary > 0) {
       const prev = s[boundary - 1];
+      // An assignment starts an expression; '=' inside a native argument does not.
+      if (prev === '=' && endsAssignment.test(s.slice(0, boundary))) break;
       if (!/[\s;|&({]/.test(prev) && !(arrayBody && prev === ',')) return null;
       const separator = prev === '\n' && s[boundary - 2] === '\r' ? boundary - 2 : boundary - 1;
       let start = separator;
@@ -1065,7 +1071,7 @@ export function mapPowerShellString(text, literal, expression, variable) {
     if (!text.startsWith('$(', i)) continue;
     const end = subexprEnd(i + 2, 1);
     if (text[end - 1] !== ')') break;
-    result += literal(text.slice(start, i)) + '$(' + expression(text.slice(i + 2, end - 1)) + ')';
+    result += literal(text.slice(start, i)) + expression(text.slice(i + 2, end - 1));
     start = end;
     i = end - 1;
   }

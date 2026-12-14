@@ -25,7 +25,7 @@
 import { existsSync, readFileSync } from 'fs';
 import { readStdin } from './lib/stdin.mjs';
 import { resolveSessionStatePathsForHook } from './lib/state-root.mjs';
-import { ansiValue, mapPowerShellString, tokenizeBash, tokenizePowerShell, walkBashParts, walkParts, wordValue } from './lib/shell-parse.mjs';
+import { ansiValue, mapPowerShellString, powerShellAssignment, tokenizeBash, tokenizePowerShell, walkBashParts, walkParts, wordValue } from './lib/shell-parse.mjs';
 import { GIT_WRAPPERS, wrapperTakesValue } from './lib/shell-wrappers.mjs';
 
 const LABELS = {
@@ -174,6 +174,15 @@ function normalizePowerShell(command, depth = 0) {
   // Never turn executable subexpressions into literal text at the recursion cap.
   if (depth >= 32) throw new RangeError(TOO_DEEP_LABEL);
   const expression = body => normalizePowerShell(body, depth + 1);
+  const interpolate = body => {
+    const parts = tokenizePowerShell(body).filter(part => part.kind !== 'comment' && part.text.trim());
+    // Splice one quoted value into the same Bash word. Keep actual pipelines
+    // in a substitution so the walker still checks their commands.
+    if (parts.length === 1 && parts[0].closed && parts[0].kind !== 'code') {
+      return `"${expression(parts[0].text)}"`;
+    }
+    return `$(${expression(body)})`;
+  };
   const blocks = [];
   let argumentPosition = false;
   function normalizePart({ kind, text, closed }) {
@@ -226,7 +235,7 @@ function normalizePowerShell(command, depth = 0) {
         return quoteDoubleLiteral(token.at(-1));
       });
       const body = text.slice(1, closed ? -1 : undefined);
-      return `"${mapPowerShellString(body, literal, expression, normalizeVariable)}${closed ? '"' : ''}`;
+      return `"${mapPowerShellString(body, literal, interpolate, normalizeVariable)}${closed ? '"' : ''}`;
     }
     if (kind === 'here-single' || kind === 'here-double') {
       // A here-string's interior quotes are data. Only double here-strings
@@ -239,7 +248,7 @@ function normalizePowerShell(command, depth = 0) {
       // only mapPowerShellString should introduce executable substitutions.
       const literal = part => part.replace(/`(u\{[\da-fA-F]{1,6}\}|.)|\$(?=`|\[)|[\\`"]/gs, (token, escaped) =>
         quoteDoubleLiteral(escaped ? decodePowerShellEscape(escaped) : token));
-      return `"${mapPowerShellString(body, literal, expression, normalizeVariable)}"`;
+      return `"${mapPowerShellString(body, literal, interpolate, normalizeVariable)}"`;
     }
     const translate = part => part.replace(/`\r?\n|`(u\{[\da-fA-F]{1,6}\}|.)|\\|\$(?=`)|\$\{(?:`.|[^}`])*\}|@\{|[{};=\n]|(?<!\S)\*>(?:>|&1)?/gs, (token, escaped) => {
       // Bash recognizes the redirect but would pass the stream selector as argv.
@@ -273,8 +282,7 @@ function normalizePowerShell(command, depth = 0) {
     // A code token after a quoted argument can start with a literal dot pathspec.
     // Carry the preceding word across the anchored replacements, then remove it.
     const prefix = argumentPosition ? 'x' : '';
-    const target = /[ \t]*(?:\[[\w.+]+(?:\[,*\])?\][ \t]*)*\$(?:[\w:]+|\{[^{}\\`]+\})(?:\.\w+|\[[ \t]*(?:-?\d+|\$[\w:]+)[ \t]*\])*[ \t]*/.source;
-    const assignments = new RegExp(String.raw`(^|[;(\n])(?:${target}(?:,${target})*(?:[+*/%-]|\?\?)?=)+`, 'g');
+    const assignments = new RegExp(powerShellAssignment, 'g');
     return (prefix + translate(text.replace(/\r\n?/g, '\n'))).replace(/(^|[;(\n])[ \t]*(?:return|throw|exit)[ \t]+/gi, '$1 ').replace(
       assignments,
       '$1 ',
