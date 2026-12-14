@@ -7,14 +7,13 @@ import { afterEach, describe, expect, it } from 'vitest';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 
-// The three shipped Stop-hook variants that must agree on task-store identity
-// resolution (issue #3732): the plugin ESM script, its CJS mirror, and the
-// installer template.
+// Exercise both shipped Stop hooks: the plugin script and installer template.
+const hookKinds = ['mjs', 'template'] as const;
 const pluginHookMjs = join(root, 'scripts', 'persistent-mode.mjs');
 
 const created: string[] = [];
 
-function makeFixture(kind: 'mjs' | 'cjs' | 'template') {
+function makeFixture(kind: typeof hookKinds[number]) {
   const dir = mkdtempSync(join(tmpdir(), `task-override-${kind}-`));
   created.push(dir);
   const home = join(dir, 'home');
@@ -24,9 +23,7 @@ function makeFixture(kind: 'mjs' | 'cjs' | 'template') {
   execFileSync('git', ['init'], { cwd: project, stdio: 'pipe' });
 
   let hook = pluginHookMjs;
-  if (kind === 'cjs') {
-    hook = pluginHookCjs;
-  } else if (kind === 'template') {
+  if (kind === 'template') {
     // The installer template ships as a directory of standalone scripts
     // (templates/hooks/** including lib/), so copy the whole tree like a real
     // install does and run the copied persistent-mode.mjs.
@@ -114,7 +111,7 @@ afterEach(() => {
 // SessionStart. These executable checks pin the retired stop contract: no
 // shipped variant may resurrect task-store counting or leak the override
 // into stop decisions.
-describe.each(['mjs', 'cjs', 'template'] as const)(
+describe.each(hookKinds)(
   'Stop hook task-store independence after ultrawork retirement (%s)',
   (kind) => {
     it('blocks on ralph state without consulting any task store', () => {
