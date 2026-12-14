@@ -432,8 +432,8 @@ function omcRuIsBareQuestion(text, position, length, continuation = '') {
   const sentence = omcRuSpan(text, position, position + length, OMC_RU_SENTENCE_BREAK);
   const terminal = omcRuTerminal(text, sentence.to);
   // A standalone punctuation operand («замени ? на !») continues the command.
-  if (/[ \t]/u.test(text[terminal - 1] ?? '') &&
-      /^[?？][ \t]+\p{Ll}/u.test(text.slice(terminal, terminal + OMC_RU_SPAN_LIMIT))) return false;
+  if (/(?<!\p{L})замени(?:те)?[ \t]+$/iu.test(text.slice(sentence.from, sentence.to)) &&
+      /^[?？][ \t]+на\s/iu.test(text.slice(terminal, terminal + OMC_RU_SPAN_LIMIT))) return false;
   // A wrapped or semicolon-separated alternative continues the same question.
   const tail = sentence.to === text.length ? continuation : text.slice(sentence.to, sentence.to + OMC_RU_SPAN_LIMIT);
   if (!/[?？]/u.test(text[terminal] ?? '') &&
@@ -1092,7 +1092,8 @@ function isInformationalKeywordContext(text, position, keywordLength, keywordTex
     if (russianHelp && omcRuHasHelpIntent(masked.slice(clause.from, lineOffset))) {
       return true;
     }
-    // A mode used as an instrument of a work command precedes its result report.
+    // A diagnostic topic or result report describes work done with the mode.
+    if (russianHelp && /^\s*(?:пожалуйста[, ]+)?проверь(?:те)?\s+с\s+помощью\s+$/iu.test(prefix)) return false;
     if (russianHelp && /(?:^|\s)с\s+помощью\s+$/iu.test(prefix) &&
         prefix.trimStart().toLowerCase().search(OMC_RU_IMPERATIVE_PATTERN) === 0 &&
         masked.slice(lineOffset + keywordLength, clause.to).toLowerCase().search(OMC_RU_REPORT_PATTERN) === 0) return false;
@@ -1412,6 +1413,9 @@ function hasActionableAutopilotKeyword(text, pattern) {
       end = start - 1;
     }
     const afterAlias = searchText.slice(match.index + match[0].length, match.index + match[0].length + 60);
+    // A help header governs the example even when it opens with a command.
+    if (/^[ \t]*$/.test(linePrefix) && /[:：]\s*$/u.test(previousLine) &&
+        ENGLISH_HELP_REQUEST_PATTERN.test(previousLine)) continue;
     const ownLine = /^[ \t]*$/.test(linePrefix)
       && !AUTOPILOT_REFERENCE_HEADING.test(previousLine.replace(AUTOPILOT_MARKDOWN_MARKS, '').replace(AUTOPILOT_LIST_PREFIX, '').trimEnd())
       && (AUTOPILOT_COMMAND_AFTER.test(afterAlias) || AUTOPILOT_COLON_VERB.test(afterAlias)
