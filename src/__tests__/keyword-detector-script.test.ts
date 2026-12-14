@@ -1823,7 +1823,8 @@ describe('Magic Keywords table in docs/REFERENCE.md', () => {
 
   it('keeps the trigger words listed in docs/CLAUDE.md inside the table', () => {
     const line = claudeMd.split('\n').find((text) => text.startsWith('Keyword triggers:')) ?? '';
-    const phrases = MAGIC_KEYWORD_CASES.map(([phrase]) => phrase);
+    // The reference includes argument notation; CLAUDE.md quotes only the trigger.
+    const phrases = magicKeywordRowsOf(reference).map(({ phrase }) => phrase.replace(/ <command>$/, ''));
     const quoted = [...line.matchAll(/"([^"]+)"/g)].map((match) => match[1]);
     expect(quoted.length).toBeGreaterThan(0);
     for (const trigger of quoted) expect(phrases).toContain(trigger);
