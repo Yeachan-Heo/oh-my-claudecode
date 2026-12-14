@@ -966,7 +966,7 @@ export OMC_JEV_ENDPOINT="https://jev-proxy.example.com/v1/systemone"
 | `OMC_JEV_SLOP_WARNING_THRESHOLD` | `0.8` | Probability of "yes" at or above which the active `slop-warning` answer warns, a number above 0 up to 1. Used only with `OMC_JEV_SLOP_WARNING_APPLY`. A value that is set but invalid is reported on stderr (unless `OMC_JEV_QUIET=1`) and the default is used. |
 | `OMC_JEV_LEARNER_HINT` | (unset) | Set to `1` or `true` to add a `/oh-my-claudecode:remember` hint to the Stop output when the active `learner-extraction` answer is 0.8 or more, at most once per session. Script hook `persistent-mode.mjs` only. See [Advisory points: opt-in actions](#advisory-points-opt-in-actions). |
 | `OMC_JEV_SIMPLIFIER_APPLY` | (unset) | Set to `1` or `true` to skip the code-simplifier reminder when the active `simplifier-trigger` answer is below 0.5. Script hook `code-simplifier.mjs` only. See [Advisory points: opt-in actions](#advisory-points-opt-in-actions). |
-| `OMC_JEV_INTENT_APPLY` | (unset) | Set to `1` or `true` to invoke the intent skill when the active `intent` answer is 0.5 or more (a boolean `true` counts as 1). `keywordDetector.disabled: ["intent"]` still wins. Script hook `keyword-detector.mjs` only. See [Advisory points: opt-in actions](#advisory-points-opt-in-actions). |
+| `OMC_JEV_INTENT_APPLY` | (unset) | Retired (#5039): no effect. Setting it prints one warning per process; the variable is removed two minor releases after that warning. |
 | `OMC_JEV_LOOP_RELEASE_ONLY` | (unset) | Set to `1` or `true` so that an active `loop-continuation` "task complete" answer releases only the Stop it was asked about and leaves the Ralph or autopilot state active. Script hook `persistent-mode.mjs` only. See [Advisory points: opt-in actions](#advisory-points-opt-in-actions). |
 | `OMC_JEV_PLAN_MODE` | (unset) | Behavior while Claude Code is in plan mode (`permission_mode: "plan"`): `shadow` runs every opted-in point in shadow, `off` disables every point. Unset or any other value changes nothing. See [Plan mode](#plan-mode). |
 | `OMC_JEV=off` | — | Master switch: disables every point regardless of key or other config. |
@@ -977,10 +977,10 @@ export OMC_JEV_ENDPOINT="https://jev-proxy.example.com/v1/systemone"
 
 ```bash
 # Shadow mode (Jev runs but decision is not used, heuristic twin is authoritative)
-export OMC_JEV="intent,model-routing,task-size"
+export OMC_JEV="skill-trigger,model-routing,task-size"
 
 # Active mode (Jev decision is used if blocking; non-blocking points fire-and-record)
-export OMC_JEV="intent:active,model-routing:active"
+export OMC_JEV="skill-trigger:active,model-routing:active"
 
 # Wildcard: all registered points in shadow
 export OMC_JEV="all"
@@ -990,7 +990,7 @@ export OMC_JEV="all:active"
 
 # Turn one point off while the rest stay on (a later non-off entry for the same point turns it back on;
 # the suffix is case-insensitive; `all:off` withdraws the wildcard)
-export OMC_JEV="all:active,intent:off"
+export OMC_JEV="all:active,task-size:off"
 
 # Keep one point in shadow while the rest are active (`point:shadow` wins over `all:active` when it is the
 # last entry naming the point; a later `point:active` or plain `point` entry takes the point back)
@@ -1000,7 +1000,7 @@ export OMC_JEV="all:active,task-size:shadow"
 export OMC_JEV="off"
 ```
 
-Unknown point names are ignored. Activation unions across sources: code-time `ACTIVATED_POINTS` (empty in every release) plus env `:active` suffix; either source activates a point.
+Unknown point names are ignored. `intent` is retired (#5039): an entry naming it has no effect and prints one warning per process; it is removed two minor releases after that warning. Activation unions across sources: code-time `ACTIVATED_POINTS` (empty in every release) plus env `:active` suffix; either source activates a point.
 
 #### Plan mode
 
@@ -1507,10 +1507,9 @@ When `slop-warning` is configured as active and `OMC_JEV_SLOP_WARNING_APPLY` is 
 | `OMC_JEV_SLOP_WARNING_APPLY=1` | `slop-warning` (`pre-tool-enforcer.mjs`) | Decides whether `[SLOP WARNING]` is added to the tool call: shown at or above `OMC_JEV_SLOP_WARNING_THRESHOLD` (default 0.8), not shown below it, in place of the pattern heuristic. |
 | `OMC_JEV_LEARNER_HINT=1` | `learner-extraction` (`persistent-mode.mjs`) | At 0.8 or more, adds a `systemMessage` that points to `/oh-my-claudecode:remember` to the Stop output when the hook has nothing else to say, at most once per session (marker `jev-learner-hint.json` in the session state directory). It is not added when a mode blocks or releases the Stop, on the early exits (context limit, user abort, authentication error, scheduled wakeup, pending async work, re-entry with `stop_hook_active`), when the payload has no valid session id, or when `dist/hooks/learner/detector.js` is missing. Each Stop hook runs on its own, so the hint can accompany a Stop that another hook, such as the code simplifier, blocks. The 0.8 cut was measured on up to 2000 characters of the message; with a shorter excerpt (`OMC_JEV_EXCERPT_CHARS_LEARNER_EXTRACTION`) it is unmeasured. |
 | `OMC_JEV_SIMPLIFIER_APPLY=1` | `simplifier-trigger` (`code-simplifier.mjs`) | Below 0.5 the Stop is not blocked with the simplifier reminder. No trigger marker is written, so the next Stop asks again while files stay modified. |
-| `OMC_JEV_INTENT_APPLY=1` | `intent` (`keyword-detector.mjs`) | At 0.5 or more the intent skill is invoked, unless `keywordDetector.disabled` lists `intent`. Below 0.5, without the variable, in shadow mode or when the call fails, only the slash-command heuristic decides. |
 | `OMC_JEV_LOOP_RELEASE_ONLY=1` | `loop-continuation` (`persistent-mode.mjs`) | At 0.5 or more ("task complete") the Stop is released with a `[JEV-COMPLETION]` `systemMessage`, but the Ralph or autopilot state is **not** completed: it stays active with its counter already advanced, the next Stop asks Jev again, and `/oh-my-claudecode:cancel` ends the loop. Without the variable the mode is completed (the state is written inactive with phase `complete`) and the Stop is released with a `[JEV-COMPLETION]` message saying the mode exited. A Ralph that runs under an active autopilot hands the Stop to the autopilot handler, as a completed one does. If `/oh-my-claudecode:cancel` removes the state file while Jev is answering, the Stop is released silently, as without the variable. An autopilot at its reinforcement cap of 20 keeps its count and, while the loop-continuation answer is active, keeps asking Jev on every Stop (each valid answer refreshes its heartbeat so the state does not go stale); with Jev off, in shadow mode or degraded, the capped fallback releases the Stop as without the variable, and the shadow log records that release as a non-comparable heuristic. Every Stop asks again, and under an active autopilot a Ralph and the autopilot each ask, one after the other, so keep `OMC_JEV_TIMEOUT_MS` low enough for the Stop hook's total time budget. |
 
-Without its variable, `learner-extraction`, `simplifier-trigger` and `intent` do not wait for their answer either. The hook decides on the heuristic, and the detached resolver records the answer in shadow mode (`mode: "shadow"`), so an answer nobody reads no longer holds the Stop or the prompt until the request timeout. For those runs the logged `mode` is `shadow` instead of `active`.
+Without its variable, `learner-extraction` and `simplifier-trigger` do not wait for their answer either. The hook decides on the heuristic, and the detached resolver records the answer in shadow mode (`mode: "shadow"`), so an answer nobody reads no longer holds the Stop or the prompt until the request timeout. For those runs the logged `mode` is `shadow` instead of `active`.
 
 The `slop-warning` answer replaces the heuristic in both directions: it can add a warning where the pattern heuristic found none, and remove one the heuristic would have shown, so the threshold is the setting to tune. The TypeScript mirrors (`src/hooks/*/jev-shadow.ts`, `src/features/jev-slop-warning.ts`) keep recording only.
 

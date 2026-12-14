@@ -182,25 +182,26 @@ describe('point:shadow: a named shadow entry wins over all:active; the last entr
     expect(state('all:active,compaction:active,context-pruning:off,intent:off,ralph-verdict:off,slop-warning:off,task-size:shadow', 'task-size')).toBe('shadow');
     expect(state('all:active,compaction:active,context-pruning:off,intent:off,ralph-verdict:off,slop-warning:off,task-size:shadow', 'intent')).toBe('off');
     expect(state('all:active,intent:off', 'intent')).toBe('off');
-    expect(state('all:active', 'intent')).toBe('active');
-    expect(state('all:active,intent:shadow,intent:active', 'intent')).toBe('active');
-    expect(state('all:active,intent:active,intent:shadow', 'intent')).toBe('shadow');
+    // intent is retired (#5039): no entry, not even `all:active`, makes it run.
+    expect(state('all:active', 'intent')).toBe('off');
+    expect(state('all:active,intent:shadow,intent:active', 'intent')).toBe('off');
+    expect(state('all:active,intent:active,intent:shadow', 'intent')).toBe('off');
     expect(state('all:active,compaction:active', 'compaction')).toBe('active');
     expect(state('all:active,compaction:shadow', 'compaction')).toBe('shadow');
   });
 
   it('TS track: a later entry of the same name takes the point back from :off; the last entry wins, as in parseJevEnv', () => {
     const cases = [
-      ['intent:off,intent:shadow', 'shadow'],
-      ['intent:off,intent:active', 'active'],
-      ['all:active,intent:off,intent:active', 'active'],
-      ['all:active,intent:off,intent:shadow', 'shadow'],
-      ['intent:shadow,intent:off', 'off'],
-      ['all:active,intent:shadow,intent:off,intent:active', 'active'],
+      ['task-size:off,task-size:shadow', 'shadow'],
+      ['task-size:off,task-size:active', 'active'],
+      ['all:active,task-size:off,task-size:active', 'active'],
+      ['all:active,task-size:off,task-size:shadow', 'shadow'],
+      ['task-size:shadow,task-size:off', 'off'],
+      ['all:active,task-size:shadow,task-size:off,task-size:active', 'active'],
     ];
     for (const [omcJev, want] of cases) {
-      expect(pointState('intent', parseJevConfig(env(omcJev))), omcJev).toBe(want);
-      expect(parseJevEnv('intent', env(omcJev)), omcJev).toBe(want);
+      expect(pointState('task-size', parseJevConfig(env(omcJev))), omcJev).toBe(want);
+      expect(parseJevEnv('task-size', env(omcJev)), omcJev).toBe(want);
     }
   });
 });
@@ -347,6 +348,17 @@ describe('OMC_JEV_PROFILE: the script channel and the TS channel agree on every 
   const UNKNOWN_PROFILE_CODE = `import(${JSON.stringify(pathToFileURL(SCRIPT).href)}).then((m) => {\n` +
     "  for (const point of ['intent', 'task-size', 'model-routing']) console.log(m.parseJevEnv(point, process.env));\n" +
     '});';
+
+  it('warns once per process when OMC_JEV names intent or OMC_JEV_INTENT_APPLY is set, and not otherwise', () => {
+    const SHADOW_LIB = join(root, 'scripts', 'lib', 'jev-shadow.mjs');
+    const code = `import(${JSON.stringify(pathToFileURL(SHADOW_LIB).href)}).then((m) => {\n` +
+      '  m.warnRetiredIntentEnv(process.env);\n  m.warnRetiredIntentEnv(process.env);\n});';
+    const run = (env) => spawnSync(NODE, ['-e', code], { env: { ...process.env, OMC_JEV: '', OMC_JEV_INTENT_APPLY: '', ...env }, encoding: 'utf8' });
+    const named = run({ OMC_JEV: 'skill-trigger,intent:active' });
+    expect(named.stderr.split('\n').filter((line) => line.includes('intent point is retired'))).toHaveLength(1);
+    expect(run({ OMC_JEV_INTENT_APPLY: '1' }).stderr).toContain('intent point is retired');
+    expect(run({ OMC_JEV: 'skill-trigger:active' }).stderr).toBe('');
+  });
 
   it('reports an unknown profile once per process, and not under OMC_JEV_QUIET=1', () => {
     const run = (quiet) => spawnSync(NODE, ['-e', UNKNOWN_PROFILE_CODE], {
@@ -603,7 +615,6 @@ describe('resolveRequest', () => {
   it.each([
     ['task-size', 4000, 'OMC_JEV_EXCERPT_CHARS_TASK_SIZE'],
     ['skill-trigger', 1000, 'OMC_JEV_EXCERPT_CHARS_SKILL_TRIGGER'],
-    ['intent', 1000, 'OMC_JEV_EXCERPT_CHARS_INTENT'],
     ['learner-extraction', 2000, 'OMC_JEV_EXCERPT_CHARS_LEARNER_EXTRACTION'],
   ])('%s sends up to %i characters of state by default, ignores OMC_JEV_EXCERPT_CHARS and obeys %s', async (point, limit, variable) => {
     const bodies = [];

@@ -121,8 +121,8 @@ function initGitWithChange(context) {
 const CASES = [
   {
     hook: 'keyword-detector.mjs',
-    point: 'intent',
-    input: (cwd) => ({ cwd, session_id: 'session-kd', prompt: '/oh-my-claudecode:intent Describe the problem.' }),
+    point: 'skill-trigger',
+    input: (cwd) => ({ cwd, session_id: 'session-kd', prompt: '/oh-my-claudecode:ralph fix the regression.' }),
     ids: { session_id: 'session-kd' },
   },
   {
