@@ -75,6 +75,7 @@ User: "/team 3:executor fix all TypeScript errors"
               +-- Completion
                       -> request shutdown from each teammate through the active team surface
                       <- shutdown acknowledgement from teammates
+                      -> for omc team tmux workers, verify native runtime shutdown
                       -> state_clear(mode="team", session_id="<current_session_id>")
                       -> preserve shared/legacy state for explicit --all cleanup
 ```
@@ -876,6 +877,11 @@ Resolved routing is immutable per team. It selects each worker's initial startup
 An empty `team.roleRouting` preserves pre-patch behavior: every worker is Claude, model tiers follow `routing.tierModels`, and `/team 3:executor ...` still spawns three Claude Sonnet executors.
 
 ## State Cleanup
+
+For `omc team` tmux/CLI workers, run `omc team shutdown <team-name>` or use
+the original job's cleanup API before clearing session state. If runtime v2
+cannot verify shutdown, preserve state and report the failure. Neither
+`state_clear` nor the orphan scan retires the native runtime tree.
 
 Use `/oh-my-claudecode:cancel` for Team and linked-Ralph cleanup; its
 authoritative flow handles session identity, locks/ownership, graceful versus
