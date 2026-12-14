@@ -635,7 +635,7 @@ def names_guard_file(text, written):
     names = [n.rstrip('. ') for n in names]   # Windows drops trailing dots and blanks of a name: `audit.py.:s` is `audit.py:s`
     if drive:
         base = path_key(drive.group(0) + os.sep + os.sep.join(names))   # (as the files of the guard are keyed: links and short names resolved)
-        return any(out == base or out.startswith(base.rstrip(os.sep) + os.sep) for out in written)
+        return any(out.startswith(base.rstrip(os.sep) + os.sep) or same_file(base, out) for out in written)
     wanted = name_key(os.sep.join(names))
     if not wanted:
         return not anchored   # nothing in front of the colon (`:`, the null command, `::`): no file; a parameter alone in front of it may be any
