@@ -642,7 +642,7 @@ function insideWrappedQuote(text, position) {
   }
   if (wrappedQuotes?.text !== text) {
     const mask = new Uint8Array(text.length);
-    for (const match of text.matchAll(/«[^«»]*»|“[^“”]*”|"[^"]*"/gu)) {
+    for (const match of text.matchAll(/«[^«»]*»|“[^“”]*”|"[^"]*"|‘[^‘’]*’|(?<![\p{L}\p{N}])'[^']*'(?![\p{L}\p{N}])/gu)) {
       if (!match[0].includes('\n')) continue;
       mask.fill(1, match.index, match.index + match[0].length);
       // An external verb can direct the opening command, not later examples.
@@ -992,12 +992,24 @@ function isInformationalKeywordContext(text, position, keywordLength, keywordTex
       if (before.slice(next).search(OMC_RU_IMPERATIVE_PATTERN) === 0) clause.from = start + next;
     }
   }
-  const clauseText = clause && masked.slice(clause.from, clause.to);
+  let clauseText = clause && masked.slice(clause.from, clause.to);
   if (clauseText) {
     // A mode inside a declined explanation is not the subsequent command.
     for (const match of clauseText.matchAll(OMC_RU_DECLINED_HELP)) {
       if (match.index > lineOffset - clause.from) break;
-      if (lineOffset - clause.from < match.index + match[0].length) return true;
+      const offset = lineOffset - clause.from - match.index;
+      if (offset >= match[0].length) continue;
+      // A coordinated imperative ends the refusal; a list of modes does not.
+      let commandStart = -1;
+      for (const join of match[0].slice(0, offset).matchAll(/(?<!\p{L})(?:и|а|но)\s+(?=(\p{L}+))/gu)) {
+        if (!OMC_RU_IMPERATIVE_PATTERN.test(join[1])) continue;
+        commandStart = join.index + join[0].length;
+        break;
+      }
+      if (commandStart < 0) return true;
+      clause.from += match.index + commandStart;
+      clauseText = masked.slice(clause.from, clause.to);
+      break;
     }
   }
   const russianHelp = clause && omcRuHasHelpIntent(clauseText, lineOffset - clause.from);

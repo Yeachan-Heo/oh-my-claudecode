@@ -340,6 +340,18 @@ describe.each([SCRIPT_PATH, join(root, 'templates', 'hooks', 'keyword-detector.m
     expect(detectedModes('Не объясняй — stopomc', script)).toEqual(['CANCEL']);
   });
 
+  it('preserves coordinated cancellation after declining help', () => {
+    expect(detectedModes('Не объясняй и используй stopomc', script)).toEqual(['CANCEL']);
+    expect(detectedModes('Не объясняй как использовать ralph и stopomc', script)).toEqual([]);
+  });
+
+  it('masks multiline single-quoted examples without pairing contractions', () => {
+    const example = 'Установи зависимости.\nнужно запустить autopilot\nи дождаться результата';
+    expect(detectedModes(`Review this quote:\n‘${example}’`, script)).toEqual([]);
+    expect(detectedModes(`Review this quote:\n'${example}'`, script)).toEqual([]);
+    expect(detectedModes("It's ready.\nнужно запустить autopilot\nWe're ready.", script)).toEqual(['AUTOPILOT']);
+  });
+
   it('handles repeated task identifiers in a long work header', () => {
     const prompt = 'fix describe '.repeat(24000) + ':\nautopilot fix the failing test';
     expect(detectedModes(prompt, script)).toEqual(['AUTOPILOT']);
