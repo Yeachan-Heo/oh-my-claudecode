@@ -33,14 +33,11 @@ function recoverDrainIndex(scratch: string, dir: string, activeMerger?: string):
   renameSync(join(scratch, 'index'), join(dir, 'index'));
 }
 
+const operationRefs = ['HEAD', 'ORIG_HEAD', 'AUTO_MERGE', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'REBASE_HEAD', 'MERGE_HEAD', 'BISECT_HEAD'];
+
 // During 'prepared' Git holds the listed refs and also locks HEAD when
 // updating its checked-out branch. Pin those files before the hook can block.
-function installDrainHooks(hooks: string, scratch: string, ref: string, lock: string): string | undefined {
-  const executable = (file: string) => {
-    const stat = statSync(file, { throwIfNoEntry: false });
-    return stat?.isFile() && (process.platform === 'win32' || (stat.mode & 0o111) !== 0);
-  };
-  if (!executable(join(hooks, 'reference-transaction'))) return;
+function installDrainHooks(hooks: string, scratch: string, ref: string, lock: string): string {
   const proxy = mkdtempSync(join(scratch, 'hooks-'));
   const pathArg = (path: string) => shellQuote(path.split(sep).join('/'));
   // A shell alias can redirect its Git child to another repository. Let
@@ -248,6 +245,7 @@ exec git "$@"
     ln "$input" "$input.pending" || exit 1
     while [ -e "$input.pending" ]; do
       ${process.platform === 'win32' ? ':' : `kill -0 ${process.pid} || exit 1`}
+      ${process.platform === 'linux' ? `if grep -q '^State:[[:space:]]*Z' /proc/${process.pid}/status; then exit 1; fi` : ''}
       sleep 0.01
     done
     [ -e "$input.pinned" ] || exit 1
@@ -281,7 +279,7 @@ exec git "$@"
         if [ -z "$pseudo_prefix" ] || [ "$(git symbolic-ref -q HEAD)" = "$name" ]; then
           pin "$writer_dir/HEAD.lock" "\${pseudo_prefix}HEAD-pin"
         fi ;;
-      HEAD|ORIG_HEAD|AUTO_MERGE) pin "$writer_dir/$name.lock" "$pseudo_prefix$name-pin" ;;
+      ${operationRefs.join('|')}) pin "$writer_dir/$name.lock" "$pseudo_prefix$name-pin" ;;
       refs/*)
         mkdir -p "$scratch/\${name%/*}" || exit 1
         # Git forbids .lock on every ref component, so pins cannot be directories.
@@ -307,7 +305,8 @@ fi
   // Git looks up each hook when it fires. A preceding hook can enable,
   // install or remove a later validator during the same merge.
   const names = new Set([
-    ...readdirSync(hooks), 'pre-merge-commit', 'prepare-commit-msg', 'commit-msg',
+    ...(statSync(hooks, { throwIfNoEntry: false })?.isDirectory() ? readdirSync(hooks) : []),
+    'reference-transaction', 'pre-merge-commit', 'prepare-commit-msg', 'commit-msg',
     'pre-commit', 'post-commit', 'post-merge', 'post-checkout', 'post-index-change',
     'pre-rebase', 'post-rewrite', 'pre-push', 'applypatch-msg', 'pre-applypatch', 'post-applypatch',
   ]);
@@ -458,7 +457,7 @@ function releaseReservation(scratch: string, leaderLock?: string): void {
       if (sameFile(join(scratch, 'leader-pin'), leaderLock)) unlinkSync(leaderLock);
       for (const prefix of ['', 'common-']) {
         const dir = prefix ? commonDir(dirname(scratch)) : dirname(scratch);
-        for (const name of ['HEAD', 'ORIG_HEAD', 'AUTO_MERGE']) {
+        for (const name of operationRefs) {
           const path = join(dir, name + '.lock');
           if (sameFile(join(scratch, prefix + name + '-pin'), path)) unlinkSync(path);
         }
@@ -731,10 +730,9 @@ export function createDrainGit(deadline: number, mergerPath: string, leaderRef: 
     // Index hooks and preview drivers can launch ref writers. A prior command can change the hook directory
     // or install new hooks in place, so the proxy belongs to one Git invocation.
     const hooks = resolve(cwd, await run(cwd, ['rev-parse', '--git-path', 'hooks/']));
-    const proxy = installDrainHooks(hooks, scratch, leaderRef, leaderLock)?.split(sep).join('/');
+    const proxy = installDrainHooks(hooks, scratch, leaderRef, leaderLock).split(sep).join('/');
     const indexDir = scratch;
     const invoke = async () => {
-      if (!proxy) return run(cwd, args);
       const batches = setInterval(() => {
         if (!expired) captureBatches(indexDir, leaderRef, deadline);
       }, 10);

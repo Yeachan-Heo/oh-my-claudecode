@@ -1,14 +1,14 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
-import { existsSync, linkSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, linkSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { hostname } from 'node:os';
 import { join } from 'node:path';
 
 import type { GitFixture } from './helpers/git-fixture.js';
 import { createMergeFixture, hasExited } from './helpers/merge-fixture.js';
 import type { OrchestratorConfig } from '../merge-orchestrator.js';
-import { recoverDrainReservation } from '../drain-git.js';
+import { createDrainGit, recoverDrainReservation } from '../drain-git.js';
 
 describe('Team drain Git POSIX crash recovery', () => {
   const { setup, cleanup, start, drain, ancestryStatus, git, installGitHook } = createMergeFixture();
@@ -19,6 +19,23 @@ describe('Team drain Git POSIX crash recovery', () => {
     ({ fixture, config } = await setup());
   });
   afterEach(cleanup);
+
+  it.skipIf(process.platform === 'win32')('pins nested writes without a user reference hook', async () => {
+    const handle = await start();
+    const merger = handle.getState().mergerWorktreePath;
+    await drain(handle);
+    const dir = git(merger, 'rev-parse', '--absolute-git-dir');
+    installGitHook('post-index-change', 'git update-ref refs/heads/bookkeeping HEAD');
+    const session = createDrainGit(Date.now() + 5000, merger, 'refs/heads/' + config.leaderBranch);
+    try {
+      await session.git(merger, 'reset', '--hard', 'HEAD');
+      const scratch = readdirSync(dir).find(name => name.startsWith('omc-drain-'))!;
+      expect(git(merger, 'rev-parse', 'refs/heads/bookkeeping')).toBe(git(merger, 'rev-parse', 'HEAD'));
+      expect(existsSync(join(dir, scratch, 'refs/heads/bookkeeping.lock'))).toBe(true);
+    } finally {
+      await session.dispose();
+    }
+  });
 
   it('resumes interrupted pin cleanup without stealing a live recovery claim', async () => {
     const handle = await start();
@@ -38,7 +55,11 @@ describe('Team drain Git POSIX crash recovery', () => {
       writeFileSync(join(scratch, `recovering-${claimant}`), String(owner));
       writeFileSync(pin, '');
       linkSync(pin, join(scratch, 'HEAD-pin'));
+      const operation = join(fixture.repoRoot, '.git', 'CHERRY_PICK_HEAD.lock');
+      writeFileSync(operation, '');
+      linkSync(operation, join(scratch, 'common-CHERRY_PICK_HEAD-pin'));
       recoverDrainReservation(dir, ref);
+      expect(existsSync(operation)).toBe(claimant === process.pid);
       expect(existsSync(lock)).toBe(claimant === process.pid);
       expect(existsSync(pin)).toBe(claimant === process.pid);
     }
