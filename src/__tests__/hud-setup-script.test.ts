@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -48,14 +48,45 @@ async function installerStatusLineCommand(configDir: string, home: string): Prom
   );
 }
 
-describe.skipIf(process.platform === 'win32')('scripts/hud-setup.mjs', () => {
-  afterEach(() => {
-    vi.unstubAllEnvs();
-    for (const dir of tempDirs.splice(0)) {
-      rmSync(dir, { recursive: true, force: true });
-    }
+afterEach(() => {
+  vi.unstubAllEnvs();
+  for (const dir of tempDirs.splice(0)) {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+it('installs only Windows HUD files and preserves literal paths in the direct Node command', () => {
+  const { customConfigDir } = makeHome();
+  const configDir = join(customConfigDir, 'HUD $slot `true`');
+  // Isolate the platform and executable overrides from the test runner.
+  execFileSync(process.execPath, ['--input-type=module', '-e', `
+    Object.defineProperty(process, 'platform', { value: 'win32' });
+    process.execPath = process.env.TEST_NODE_BIN;
+    await import('./scripts/hud-setup.mjs');
+  `], {
+    cwd: root,
+    env: { ...process.env, CLAUDE_CONFIG_DIR: configDir, TEST_NODE_BIN: 'C:\\Program Files\\$node `true`\\node.exe' },
   });
 
+  const hud = join(configDir, 'hud');
+  const script = join(hud, 'omc-hud.mjs');
+  expect(readFileSync(script, 'utf8')).toBe(readFileSync(TEMPLATE, 'utf8'));
+  expect(readFileSync(join(hud, 'lib', 'config-dir.mjs'), 'utf8')).toContain('getClaudeConfigDir');
+  for (const helper of ['find-node.sh', 'omc-hud-cache.sh', 'lib/config-dir.sh']) {
+    expect(existsSync(join(hud, helper))).toBe(false);
+  }
+
+  const status = readSettings(configDir).statusLine as { type: string; command: string };
+  expect(status.type).toBe('command');
+  const args = ['C:/Program Files/$node `true`/node.exe', script.replace(/\\/g, '/')];
+  expect(status.command).toBe(args.map(arg => `"${arg.replace(/[$`]/g, '\\$&')}"`).join(' '));
+  if (process.platform !== 'win32') {
+    expect(execFileSync('sh', ['-c', `printf '%s\\n' ${status.command}`], { encoding: 'utf8' }))
+      .toBe(args.join('\n') + '\n');
+  }
+});
+
+describe.skipIf(process.platform === 'win32')('scripts/hud-setup.mjs', () => {
   for (const [label, configDirFor] of [
     ['custom config dir', (_home: string, custom: string) => custom],
     ['default config dir', (home: string) => join(home, '.claude')],

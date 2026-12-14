@@ -4,8 +4,9 @@
  */
 
 function quoteShellArg(value, windows) {
-  const special = windows ? /"/g : /["\\$`]/g;
-  return `"${value.replace(special, '\\$&')}"`;
+  // Normalize Windows separators before escaping shell expansions in both paths.
+  const path = windows ? value.replace(/\\/g, '/') : value;
+  return `"${path.replace(/["\\$`]/g, '\\$&')}"`;
 }
 
 /**
