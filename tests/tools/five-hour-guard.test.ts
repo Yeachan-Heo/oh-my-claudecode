@@ -2397,6 +2397,26 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     expect(result.status, result.stderr).toBe(0);
   });
 
+  it('scans PATH-prefixed script operands but exempts PATH assignments', () => {
+    const f = fixture('path-stream-operand');
+    const result = runPyCode([
+      'import ntpath, os, runpy, sys',
+      'sys.argv = sys.argv[1:]',
+      'guard = runpy.run_path(sys.argv[0])',
+      'os.name, os.path, os.sep = "nt", ntpath, ntpath.sep',
+      'os.environ.pop("STREAM", None)',
+      'scan = guard["command_programs"]',
+      'list(scan("PATH=bin:tools C:/Python/python.exe"))',
+      'try:',
+      `    list(scan('C:/Python/python.exe "PATH=audit.py:$STREAM"'))`,
+      'except guard["UnknownProgram"]:',
+      '    pass',
+      'else:',
+      '    raise AssertionError("unresolved script stream accepted")',
+    ].join('\n'), [GUARD, ...guardArgs(f)]);
+    expect(result.status, result.stderr).toBe(0);
+  });
+
   it('checks both native and converted Git Bash stream bases', () => {
     const f = fixture('msys-stream');
     const result = runPyCode([
@@ -2413,6 +2433,9 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
       'for out in ("C:/c/hooks/audit.py", "C:/hooks/audit.py"):',
       '    assert check("/c/hooks/audit.py:$STREAM", [ntpath.normcase(out)]), out',
       'assert not check("/c/hooks/audit.py:$STREAM", [ntpath.normcase("C:/hooks/other.py")])',
+      'check.__globals__["same_file"] = lambda a, b: ntpath.normcase(a) == ntpath.normcase("D:/hooks/alias.py")',
+      'for sep in ("/", ntpath.sep):',
+      '    assert check(sep + "hooks" + sep + "alias.py:$STREAM", [ntpath.normcase("D:/guard/audit.py")])',
     ].join('\n'), [GUARD, ...guardArgs(f)]);
     expect(result.status, result.stderr).toBe(0);
   });
