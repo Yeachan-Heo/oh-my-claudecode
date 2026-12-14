@@ -2331,14 +2331,23 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     }
   });
 
-  it('on Windows the scan refuses locale-dependent Bash Unicode escapes but accepts ASCII and UTF-8 byte escapes', () => {
+  it('on Windows the scan refuses locale-dependent Bash gettext quotes and Unicode escapes but accepts ASCII and UTF-8 byte escapes', () => {
     const f = fixture('ansi-locale');
+    writeFileSync(f.cfg, JSON.stringify({ settings_file: f.settings, log_file: f.log, state_file: f.state, pause_file: f.pause, usage_cache: f.cache }));
+    const command = 'C:/Python/python.exe $"SCRIPT"';
+    writeFileSync(f.settings, JSON.stringify({ hooks: { PreToolUse: [{ hooks: [{ type: 'command', command }] }] } }));
+    writeFileSync(f.log, '# translated script\n');
     const result = runPyCode([
       'import os, runpy, sys',
       'sys.argv = sys.argv[1:]',
       'guard = runpy.run_path(sys.argv[0])',
       'os.name = "nt"',
       'tokens = guard["command_tokens"]',
+      'assert guard["log_is_program"]()',
+      `try: tokens('C:/Python/python.exe $"SCRIPT"')`,
+      `except guard["ScanIncomplete"] as error: assert "gettext" in str(error)`,
+      `else: raise AssertionError("the catalog may translate SCRIPT to a guard output")`,
+      `assert tokens("""python.exe '$"SCRIPT"'""") == ["python.exe", '$"SCRIPT"']`,
       `for escape in (r"\\u00e9", r"\\U000000E9"):`,
       `    try: tokens("python.exe $'C:/hooks/caf" + escape + ".py'")`,
       '    except guard["ScanIncomplete"]: pass',

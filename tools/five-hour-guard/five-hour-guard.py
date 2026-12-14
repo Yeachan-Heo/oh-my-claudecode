@@ -956,14 +956,21 @@ ANSI_C_SINGLE = {'a': '\a', 'b': '\b', 'e': '\x1b', 'E': '\x1b', 'f': '\f', 'n':
 ANSI_C_NUMBER = re.compile(r'\\(?:x([0-9a-fA-F]{1,2})|([0-7]{1,3})|u([0-9a-fA-F]{1,4})|U([0-9a-fA-F]{1,8}))')
 
 
+class GettextQuote(ScanIncomplete):
+    def __init__(self, untranslated):
+        super().__init__('command has a locale-dependent Bash gettext quote')
+        self.untranslated = untranslated
+
+
 def decode_ansi_c(command):
     """The command with each Bash quote `$'...'` replaced by its text, decoded as Bash does and quoted as plain text (`$'/dir/a\\x75dit'` is
     `/dir/audit`; a number is quoted too, `$'\\x32'` is `'2'`, a word and no descriptor), and the `$` of `$"..."` dropped (the same word in the C
-    locale), outside single and double quotes and not after a backslash. The escapes are `\\a \\b \\e \\E \\f \\n \\r \\t \\v`, a backslash, `'`, `"`, `?`, `\\nnn` (octal, up to three digits), `\\xHH`, `\\uHHHH` and `\\UHHHHHHHH`;
+    locale; refused on Windows), outside single and double quotes and not after a backslash. The escapes are `\\a \\b \\e \\E \\f \\n \\r \\t \\v`, a backslash, `'`, `"`, `?`, `\\nnn` (octal, up to three digits), `\\xHH`, `\\uHHHH` and `\\UHHHHHHHH`;
     any other sequence stays with its backslash, and a decoded NUL ends the text, as in Bash. `\\cX` (a control character) is not decoded: ScanIncomplete.
     A quote that is not closed stays as written."""
     if "$'" not in command and '$"' not in command:
         return command
+    gettext_quote = False
     out, quote, i = [], None, 0
     while i < len(command):
         c = command[i]
@@ -981,6 +988,7 @@ def decode_ansi_c(command):
             quote = c
             out.append(c)
         elif command.startswith('$"', i):
+            gettext_quote = True
             quote = '"'
             out.append('"')
             i += 1
@@ -1023,7 +1031,10 @@ def decode_ansi_c(command):
         else:
             out.append(c)
         i += 1
-    return ''.join(out)
+    decoded = ''.join(out)
+    if gettext_quote and os.name == 'nt':
+        raise GettextQuote(decoded)
+    return decoded
 
 
 def join_continuations(command):
@@ -1623,7 +1634,13 @@ def registered_runtime_files():
         ours = {id(h) for _g, h in entries}
         for command in other_commands(data, ours):
             try:
-                found += [(OTHER_PROGRAM, t) for t in command_programs(command, values=env)]
+                try:
+                    found += [(OTHER_PROGRAM, t) for t in command_programs(command, values=env)]
+                except GettextQuote as e:
+                    # Protect translated scripts even without the hook's catalog, and
+                    # retain exact collisions when Bash uses the untranslated word.
+                    found += unread_entries(f'{e}: {command[:60]}', command)
+                    found += [(OTHER_PROGRAM, t) for t in command_programs(e.untranslated, values=env)]
             except ShadowedGuardFile as e:
                 found += [(UNSCANNED, f'{e}: {command[:60]}')] + [(SHADOWED, path) for path in dict.fromkeys([e.path, *absent_in(e.search)])]
             except UnknownProgram as e:
