@@ -22,10 +22,6 @@
   },
   "files": [
     "dist",
-    "!dist/**/__tests__/**",
-    "!dist/**/*.test.*",
-    "!dist/**/*.spec.*",
-    "!dist/**/*.map",
     "agents",
     "bin",
     "bridge",
