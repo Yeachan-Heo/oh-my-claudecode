@@ -16,9 +16,8 @@
  * 8. tdd: Test-driven development
  * 9. code review: Comprehensive review mode
  * 10. security review: Security-focused review mode
- * 11. ultrathink: Extended reasoning
- * 12. deepsearch: Codebase search (restricted patterns)
- * 13. analyze: Analysis mode (restricted patterns)
+ * 11. deepsearch: Codebase search (restricted patterns)
+ * 12. analyze: Analysis mode (restricted patterns)
  */
 
 import { writeFileSync, readFileSync, mkdirSync, existsSync, unlinkSync } from 'fs';
@@ -115,23 +114,6 @@ function resolveSkillPath(skillName) {
   return getSkillPathCandidates(skillName)[0] || `skills/${skillName}/SKILL.md`;
 }
 
-const ULTRATHINK_MESSAGE = `<think-mode>
-
-**ULTRATHINK MODE ENABLED** - Extended reasoning activated.
-
-You are now in deep thinking mode. Take your time to:
-1. Thoroughly analyze the problem from multiple angles
-2. Consider edge cases and potential issues
-3. Think through the implications of each approach
-4. Reason step-by-step before acting
-
-Use your extended thinking capabilities to provide the most thorough and well-reasoned response.
-
-</think-mode>
-
----
-`;
-
 const SEARCH_MESSAGE = `<search-mode>
 MAXIMIZE SEARCH EFFORT. Launch multiple background agents IN PARALLEL:
 - explore agents (codebase patterns, file structures)
@@ -179,7 +161,6 @@ Perform a focused security review of the relevant changes or target area. Check 
 `;
 
 const MODE_MESSAGE_KEYWORDS = new Map([
-  ['ultrathink', ULTRATHINK_MESSAGE],
   ['deepsearch', SEARCH_MESSAGE],
   ['analyze', ANALYZE_MESSAGE],
   ['tdd', TDD_MESSAGE],
@@ -2062,7 +2043,7 @@ function resolveConflicts(matches) {
 
   // Sort by priority order
   const priorityOrder = ['cancel','ralph','ultragoal','autopilot','ralplan',
-    'deep-interview','ai-slop-cleaner','tdd','code-review','security-review','ultrathink','deepsearch','analyze'];
+    'deep-interview','ai-slop-cleaner','tdd','code-review','security-review','deepsearch','analyze'];
   resolved.sort((a, b) => priorityOrder.indexOf(a.name) - priorityOrder.indexOf(b.name));
 
   return resolved;
@@ -2310,11 +2291,6 @@ async function main() {
     if (!isReviewSeedContext(cleanPrompt) &&
         hasActionableKeyword(cleanPrompt, /\b(security\s+review|review\s+security)\b|(보안\s?리뷰)(?!어)|(セキュリティ[ー]?\s?レビュー)(?!ア)/i)) {
       matches.push({ name: 'security-review', args: '' });
-    }
-
-    // Ultrathink keywords
-    if (hasActionableKeyword(cleanPrompt, /\b(ultrathink|think hard|think deeply)\b|(울트라씽크)|(ウルトラシンク)/i)) {
-      matches.push({ name: 'ultrathink', args: '' });
     }
 
     // Deepsearch keywords
