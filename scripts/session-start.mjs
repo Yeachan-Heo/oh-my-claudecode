@@ -1979,7 +1979,7 @@ ${contextText ? cleanBlock(cleanContent.replace(/\r\n/g, '\n')) : cleanContent}
     } catch {}
 
     // Send session-start notification from an isolated detached process.
-    // Notification transports/custom integrations must never write into this
+    // Notification transports must never write into this
     // foreground hook's stdout JSON protocol or stderr CI checks.
     try {
       const pluginRoot = process.env.CLAUDE_PLUGIN_ROOT;

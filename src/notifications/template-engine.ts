@@ -220,47 +220,6 @@ export function interpolateTemplate(
   return result;
 }
 
-function interpolateJsonStringToken(
-  token: string,
-  vars: Record<string, string>,
-): string {
-  const contents = token.slice(1, -1);
-  let value = "";
-  let cursor = 0;
-  for (const match of contents.matchAll(/\{\{(\w+)\}\}/g)) {
-    const start = match.index!;
-    value += JSON.parse(`"${contents.slice(cursor, start)}"`);
-    value += vars[match[1]] ?? "";
-    cursor = start + match[0].length;
-  }
-  value += JSON.parse(`"${contents.slice(cursor)}"`);
-  return JSON.stringify(value);
-}
-
-/** Interpolate JSON string values without injecting payload text into JSON syntax. */
-export function interpolateJsonTemplate(
-  template: string,
-  payload: NotificationPayload,
-): string {
-  const vars = computeTemplateVariables(payload);
-  const conditioned = processConditionals(template, vars);
-  let result = "";
-  let cursor = 0;
-  // Decode only quoted tokens: numeric literals must retain their exact bytes,
-  // and raw placeholders outside strings keep their existing numeric behavior.
-  for (const match of conditioned.matchAll(/"(?:\\[\s\S]|[^"\\])*"/g)) {
-    const start = match.index!;
-    result += replaceVariables(conditioned.slice(cursor, start), vars);
-    try {
-      result += interpolateJsonStringToken(match[0], vars);
-    } catch {
-      result += replaceVariables(match[0], vars);
-    }
-    cursor = start + match[0].length;
-  }
-  return result + replaceVariables(conditioned.slice(cursor), vars);
-}
-
 /**
  * Validate a template string for unknown variables.
  * Returns { valid, unknownVars }.

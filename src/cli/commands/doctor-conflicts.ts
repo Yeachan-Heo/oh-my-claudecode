@@ -628,7 +628,8 @@ export function checkConfigIssues(): ConflictReport['configIssues'] {
       'autoUpgradePrompt',
       'nodeBinary',
       // Direct config readers / writers outside OMCConfig
-      'customIntegrations',
+      // 'customIntegrations' intentionally NOT known: no runtime path dispatched
+      // it and the section was removed. A persisted value is stale and should surface here.
       'delegationEnforcementLevel',
       'enforcementLevel',
       'autoInvoke',
