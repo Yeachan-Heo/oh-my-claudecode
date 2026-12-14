@@ -23,7 +23,41 @@ interface ParityCase {
 const SCRUBBED_PREFIXES = ['OMC_', 'CLAUDE', 'TYPESAFE_', 'ANTHROPIC_', 'DISABLE_OMC'];
 const isScrubbed = (key: string) => SCRUBBED_PREFIXES.some((prefix) => key.startsWith(prefix));
 
-const expectedDivergences: Record<string, string> = {};
+// Check both sides, not just inequality: a crash or unrelated change isn't a known divergence.
+function quietOutput(script: unknown, dispatcher: unknown) {
+  expect(script).toStrictEqual({ continue: true, suppressOutput: true });
+  expect(dispatcher).toStrictEqual({ continue: true });
+}
+
+function contextOutput(additionalContext: unknown) {
+  return { continue: true, hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext } };
+}
+
+function directVsGated(skill: string) {
+  return (script: unknown, dispatcher: unknown) => {
+    expect(script).toStrictEqual(contextOutput(expect.stringContaining(`[MAGIC KEYWORD: ${skill.toUpperCase()}]`)));
+    expect(dispatcher).toStrictEqual(contextOutput(expect.stringContaining(`[RALPLAN GATE] Redirecting ${skill} → ralplan`)));
+  };
+}
+
+const expectedDivergences: Record<string, (script: unknown, dispatcher: unknown) => void> = {
+  // Only the script explicitly suppresses output on quiet returns.
+  'keyword-detector: plain prompt': quietOutput,
+  'keyword-detector: cancel keyword': quietOutput,
+  'keyword-detector: team worker env': quietOutput,
+  'keyword-detector: OMC_JEV=off': quietOutput,
+  'keyword-detector: OMC_JEV=task-size:active': quietOutput,
+  'keyword-detector: OMC_JEV=skill-trigger:active': quietOutput,
+  // The script routes these prompts directly; the dispatcher requires scoping.
+  'keyword-detector: ralph keyword': directVsGated('ralph'),
+  'keyword-detector: autopilot keyword': directVsGated('autopilot'),
+  // The dispatcher appends one extra newline after the think-mode separator.
+  'keyword-detector: ultrathink keyword': (script, dispatcher) => {
+    expect(script).toStrictEqual(contextOutput(expect.stringMatching(/^<think-mode>[\s\S]*<\/think-mode>\n\n---\n$/)));
+    const { additionalContext } = (script as { hookSpecificOutput: { additionalContext: string } }).hookSpecificOutput;
+    expect(dispatcher).toStrictEqual(contextOutput(`${additionalContext}\n`));
+  },
+};
 
 function makeDirs() {
   const root = mkdtempSync(join(tmpdir(), 'hook-dispatcher-parity-'));
@@ -50,6 +84,8 @@ function runScript(hook: HookName, c: ParityCase, dirs: { home: string; project:
     env: caseEnv(dirs.home, c.env),
     timeout: 20000,
   });
+  if (result.error) throw result.error;
+  expect(result.status, result.stderr).toBe(0);
   const line = result.stdout.trim().split('\n').pop() ?? '';
   return line ? JSON.parse(line) : null;
 }
@@ -142,9 +178,9 @@ describe('hook dispatcher parity: keyword-detector and code-simplifier', () => {
         const dispatcherOutput = await runDispatcher(c.hook, dispatcherCase, dispatcherDirs);
 
         const key = `${c.hook}: ${c.name}`;
-        const same = normalize(dispatcherOutput, dispatcherDirs) === normalize(scriptOutput, scriptDirs);
         if (key in expectedDivergences) {
-          expect(same, `expected divergence still present: ${expectedDivergences[key]}`).toBe(false);
+          expect(normalize(dispatcherOutput, dispatcherDirs)).not.toBe(normalize(scriptOutput, scriptDirs));
+          expectedDivergences[key](scriptOutput, dispatcherOutput);
         } else {
           expect(normalize(dispatcherOutput, dispatcherDirs)).toBe(normalize(scriptOutput, scriptDirs));
         }
