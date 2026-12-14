@@ -32,6 +32,31 @@ describe.skipIf(process.platform !== 'linux')('scripts/uninstall.sh', () => {
     expect(readFileSync(custom, 'utf8')).toBe('my reviewer');
   });
 
+  it('removes bundled hook, helper and HUD copies but preserves user files with the same names', () => {
+    const hooks = join(config, 'hooks');
+    mkdirSync(join(hooks, 'lib'), { recursive: true });
+    mkdirSync(join(config, 'hud', 'lib'), { recursive: true });
+    const userHook = join(hooks, 'session-start.mjs');
+    const bundledHook = join(hooks, 'pre-tool-use.mjs');
+    const userLib = join(hooks, 'lib', 'mine.mjs');
+    const bundledLib = join(hooks, 'lib', 'atomic-write.mjs');
+    const userHud = join(config, 'hud', 'notes.txt');
+    const bundledHud = join(config, 'hud', 'omc-hud.mjs');
+    writeFileSync(userHook, 'my session start');
+    copyFileSync('templates/hooks/pre-tool-use.mjs', bundledHook);
+    writeFileSync(userLib, 'mine');
+    copyFileSync('templates/hooks/lib/atomic-write.mjs', bundledLib);
+    writeFileSync(userHud, 'notes');
+    writeFileSync(bundledHud, 'hud');
+    uninstall();
+    expect(existsSync(bundledHook)).toBe(false);
+    expect(readFileSync(userHook, 'utf8')).toBe('my session start');
+    expect(existsSync(bundledLib)).toBe(false);
+    expect(readFileSync(userLib, 'utf8')).toBe('mine');
+    expect(existsSync(bundledHud)).toBe(false);
+    expect(readFileSync(userHud, 'utf8')).toBe('notes');
+  });
+
   describe.skipIf(spawnSync('jq', ['--version']).status !== 0)('settings cleanup', () => {
     const omc = { type: 'command', command: 'node "~/.claude/hooks/session-end.mjs"' };
     const custom = { type: 'command', command: 'node hooks/session-end.mjs.custom' };
@@ -60,6 +85,27 @@ describe.skipIf(process.platform !== 'linux')('scripts/uninstall.sh', () => {
       }));
       uninstall();
       expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual({ theme: 'dark' });
+    });
+
+    it('removes hooks and HUD status that run from this config dir, including an absolute path', () => {
+      const file = join(config, 'settings.json');
+      const ownAbsolute = { type: 'command', command: `node "${join(config, 'hooks', 'session-end.mjs')}"` };
+      writeFileSync(file, JSON.stringify({
+        statusLine: { type: 'command', command: `node "${join(config, 'hud', 'omc-hud.mjs')}"` },
+        hooks: { SessionEnd: [{ hooks: [ownAbsolute] }] },
+      }));
+      uninstall();
+      expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual({});
+    });
+
+    it('keeps hooks and status lines that run another installation or another tool', () => {
+      const file = join(config, 'settings.json');
+      const elsewhere = { type: 'command', command: 'node "/srv/other/hooks/session-start.mjs"' };
+      const otherTool = { type: 'command', command: 'node /srv/omc-hud-notes/render.js' };
+      const settings = { statusLine: otherTool, hooks: { SessionStart: [{ hooks: [elsewhere] }] } };
+      writeFileSync(file, JSON.stringify(settings));
+      uninstall();
+      expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual(settings);
     });
   });
 });

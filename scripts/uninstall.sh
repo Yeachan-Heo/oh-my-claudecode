@@ -51,14 +51,19 @@ if [[ ! $REPLY =~ ^[Yy]$ ]]; then
     exit 0
 fi
 
-# Install skips existing agents. A matching basename alone does not prove ownership.
-echo -e "${BLUE}Removing agents...${NC}"
-for bundled in "$SCRIPT_DIR"/../agents/*.md; do
-  installed="$CLAUDE_CONFIG_DIR/agents/${bundled##*/}"
+# Remove a file only when it is byte-identical to its bundled copy. Install skips existing
+# files and some names (agents, hooks, HUD) are generic, so a matching name alone does not prove ownership.
+remove_if_bundled() {
+  local installed="$1" bundled="$2"
   if [[ -f "$bundled" && -f "$installed" && ! -L "$installed" && ! "$bundled" -ef "$installed" ]] &&
       cmp -s "$bundled" "$installed"; then
     rm -f "$installed"
   fi
+}
+
+echo -e "${BLUE}Removing agents...${NC}"
+for bundled in "$SCRIPT_DIR"/../agents/*.md; do
+  remove_if_bundled "$CLAUDE_CONFIG_DIR/agents/${bundled##*/}" "$bundled"
 done
 
 # Remove commands (older releases only; current installs write none)
@@ -67,12 +72,8 @@ rm -f "$CLAUDE_CONFIG_DIR/commands/coordinator.md"
 rm -f "$CLAUDE_CONFIG_DIR/commands/omc.md"
 rm -f "$CLAUDE_CONFIG_DIR/commands/ultrawork.md"
 rm -f "$CLAUDE_CONFIG_DIR/commands/deepsearch.md"
-rm -f "$CLAUDE_CONFIG_DIR/commands/analyze.md"
-rm -f "$CLAUDE_CONFIG_DIR/commands/plan.md"
-rm -f "$CLAUDE_CONFIG_DIR/commands/review.md"
 rm -f "$CLAUDE_CONFIG_DIR/commands/planner.md"
 rm -f "$CLAUDE_CONFIG_DIR/commands/orchestrator.md"
-rm -f "$CLAUDE_CONFIG_DIR/commands/update.md"
 
 # Remove skills: the installer marks each skill directory it writes with .omc-managed
 echo -e "${BLUE}Removing skills...${NC}"
@@ -82,23 +83,31 @@ for marker in "$CLAUDE_CONFIG_DIR"/skills/*/.omc-managed; do
   fi
 done
 rm -rf "$CLAUDE_CONFIG_DIR/skills/ultrawork"
-rm -rf "$CLAUDE_CONFIG_DIR/skills/git-master"
 rm -rf "$CLAUDE_CONFIG_DIR/skills/frontend-ui-ux"
 
-# Remove hooks (the installer owns hooks/lib and copies entry points into hooks/ by name)
+# Remove hooks: entry points and helpers are removed only when identical to the copies bundled with this package
+# (the installer copies them byte for byte). state-lock.mjs and legacy files with OMC-specific names are removed by name.
 echo -e "${BLUE}Removing hooks...${NC}"
 for hook in keyword-detector session-start session-end pre-tool-use post-tool-use post-tool-use-failure persistent-mode code-simplifier stop-continuation workflow-drift-guard; do
-  rm -f "$CLAUDE_CONFIG_DIR/hooks/$hook.mjs"
+  remove_if_bundled "$CLAUDE_CONFIG_DIR/hooks/$hook.mjs" "$SCRIPT_DIR/../templates/hooks/$hook.mjs"
 done
-rm -f "$CLAUDE_CONFIG_DIR/hooks/find-node.sh"
-rm -rf "$CLAUDE_CONFIG_DIR/hooks/lib"
+remove_if_bundled "$CLAUDE_CONFIG_DIR/hooks/find-node.sh" "$SCRIPT_DIR/find-node.sh"
+for bundled in "$SCRIPT_DIR"/../templates/hooks/lib/*.mjs; do
+  remove_if_bundled "$CLAUDE_CONFIG_DIR/hooks/lib/${bundled##*/}" "$bundled"
+done
+remove_if_bundled "$CLAUDE_CONFIG_DIR/hooks/lib/config-dir.sh" "$SCRIPT_DIR/lib/config-dir.sh"
+rm -f "$CLAUDE_CONFIG_DIR/hooks/lib/state-lock.mjs"
+rmdir "$CLAUDE_CONFIG_DIR/hooks/lib" 2>/dev/null || true
 rm -f "$CLAUDE_CONFIG_DIR/hooks/keyword-detector.sh"
 rm -f "$CLAUDE_CONFIG_DIR/hooks/stop-continuation.sh"
 rm -f "$CLAUDE_CONFIG_DIR/hooks/silent-auto-update.sh"
 
-# Remove HUD statusline files (the installer owns hud/)
+# Remove HUD statusline files the installer writes (hud/ itself is removed only when empty)
 echo -e "${BLUE}Removing HUD statusline...${NC}"
-rm -rf "$CLAUDE_CONFIG_DIR/hud"
+rm -f "$CLAUDE_CONFIG_DIR/hud/omc-hud.mjs" "$CLAUDE_CONFIG_DIR/hud/omc-hud-cache.sh" "$CLAUDE_CONFIG_DIR/hud/find-node.sh"
+rm -f "$CLAUDE_CONFIG_DIR/hud/lib/config-dir.mjs" "$CLAUDE_CONFIG_DIR/hud/lib/config-dir.sh"
+rmdir "$CLAUDE_CONFIG_DIR/hud/lib" 2>/dev/null || true
+rmdir "$CLAUDE_CONFIG_DIR/hud" 2>/dev/null || true
 
 # Remove version, state, and config files
 echo -e "${BLUE}Removing state and config files...${NC}"
@@ -119,10 +128,16 @@ if [ -f "$SETTINGS_FILE" ] && command -v jq &> /dev/null; then
     # This removes hooks that reference omc hook scripts
     TEMP_SETTINGS=$(mktemp)
 
+    # Config dir spellings the installer writes into settings.json: the literal default
+    # ("~/.claude" for older installs) or the absolute CLAUDE_CONFIG_DIR path. Regex-escaped.
+    escape_regex() { printf '%s' "$1" | sed -e 's#[][\.*^$+?(){}|/]#\\&#g'; }
+    config_roots_re='\$\{CLAUDE_CONFIG_DIR:-\$HOME/\.claude\}|~/\.claude'
+    config_roots_re="$config_roots_re|$(escape_regex "$CLAUDE_CONFIG_DIR")"
+
     # Use jq to filter out OMC hooks
-    jq '
-      # A hook command belongs to OMC when it runs a script from hooks/ under its installed name
-      def omc_hook: (.command // "") | test("hooks/(keyword-detector|session-start|session-end|pre-tool-use|post-tool-use|post-tool-use-failure|persistent-mode|code-simplifier|stop-continuation|workflow-drift-guard)[.]mjs([^A-Za-z0-9_.-]|$)|hooks/(keyword-detector|silent-auto-update|stop-continuation)[.]sh([^A-Za-z0-9_.-]|$)");
+    jq --arg roots "$config_roots_re" '
+      # A hook command belongs to OMC when it runs a script from <config dir>/hooks/ under its installed name
+      def omc_hook: (.command // "") | test("(" + $roots + ")/hooks/(keyword-detector|session-start|session-end|pre-tool-use|post-tool-use|post-tool-use-failure|persistent-mode|code-simplifier|stop-continuation|workflow-drift-guard)[.]mjs([^A-Za-z0-9_.-]|$)|(" + $roots + ")/hooks/(keyword-detector|silent-auto-update|stop-continuation)[.]sh([^A-Za-z0-9_.-]|$)");
 
       # Remove OMC hooks from every event, then drop groups left without hooks
       if .hooks then
@@ -137,7 +152,8 @@ if [ -f "$SETTINGS_FILE" ] && command -v jq &> /dev/null; then
       else . end |
 
       # Remove the statusLine that runs the HUD script this script deletes
-      if (.statusLine | tostring) | contains("omc-hud") then del(.statusLine) else . end
+      (.statusLine | if type == "string" then . elif type == "object" then (.command // "") else "" end) as $statusCommand
+      | if ($statusCommand | test("(" + $roots + ")/hud/omc-hud")) then del(.statusLine) else . end
     ' "$SETTINGS_FILE" > "$TEMP_SETTINGS" 2>/dev/null
 
     if [ $? -eq 0 ] && [ -s "$TEMP_SETTINGS" ]; then
