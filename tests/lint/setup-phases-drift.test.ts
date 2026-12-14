@@ -21,7 +21,7 @@
  * runtime change.
  */
 
-import { execFileSync } from "child_process";
+import { execFileSync, spawnSync } from "child_process";
 import { readFileSync, existsSync, mkdtempSync, rmSync, writeFileSync, chmodSync, readdirSync, mkdirSync } from "fs";
 import { join } from "path";
 import { tmpdir } from "os";
@@ -246,6 +246,40 @@ describe("setup phases drift enforcement (issue #3871)", () => {
       });
       expect(readFileSync(config, "utf8")).toBe(original);
       expect(readdirSync(root).filter((entry) => entry.includes(".tmp.")).length).toBe(0);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it.each(["teams", "display"])("merges %s settings without changing unrelated values", action => {
+    const blocks = [...readPhase("03-integrations.md").matchAll(/```bash\n([\s\S]*?)\n```/g)];
+    const block = blocks.find(([, code]) => code.includes(action === "teams" ? "SETTINGS_EOF" : "TEAMMATE_MODE"));
+    const snippet = block![1].replaceAll("TEAMMATE_MODE", "tmux");
+    const root = mkdtempSync(join(tmpdir(), "setup-team-"));
+    const file = join(root, "settings.json");
+    const run = () => spawnSync("bash", ["-c", snippet], {
+      cwd: root, encoding: "utf8",
+      env: { ...process.env, CLAUDE_CONFIG_DIR: root, OMC_SETUP_PLUGIN_ROOT: REPO_ROOT },
+    });
+    try {
+      const env = { KEEP: 'value "123"', CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS: "0" };
+      const numbers = "9007199254740993,0.1234567890123456789,-1e400";
+      writeFileSync(file, `\uFEFF{"env":${JSON.stringify(env)},"other":[${numbers}],"teammateMode":"auto"}`);
+      const result = run();
+      expect(result.status, result.stderr).toBe(0);
+      const output = readFileSync(file, "utf8");
+      expect(output.replace(/\s/g, "")).toContain(`[${numbers}]`);
+      expect(JSON.parse(output)).toEqual({
+        env: action === "teams" ? { ...env, CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS: "1" } : env,
+        teammateMode: action === "teams" ? "auto" : "tmux",
+        other: JSON.parse(`[${numbers}]`),
+      });
+      for (const invalid of ["{\r\n", "[]", ...(action === "teams" ? ['{"env":42}'] : [])]) {
+        writeFileSync(file, invalid);
+        expect(run().status).toBe(1);
+        expect(readFileSync(file, "utf8")).toBe(invalid);
+        expect(readdirSync(root)).toEqual(["settings.json"]);
+      }
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

@@ -63,7 +63,8 @@ fi
 if [ -f "$SETTINGS_FILE" ]; then
   TEMP_FILE=$(mktemp "${SETTINGS_FILE}.tmp.XXXXXX")
   trap 'rm -f "$TEMP_FILE"' EXIT
-  if node -e 'const fs = require("fs"); const settings = JSON.parse(fs.readFileSync(process.argv[1], "utf8").replace(/^\uFEFF/, "")); settings.env = { ...(settings.env || {}), CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS: "1" }; fs.writeFileSync(process.argv[2], JSON.stringify(settings, null, 2) + "\n");' "$SETTINGS_FILE" "$TEMP_FILE" \
+  if node "${OMC_SETUP_PLUGIN_ROOT:-${CLAUDE_PLUGIN_ROOT}}/scripts/setup-team-settings.mjs" "$SETTINGS_FILE" "$TEMP_FILE" \
+    && [ -s "$TEMP_FILE" ] \
     && mv "$TEMP_FILE" "$SETTINGS_FILE"; then
     :
   else
@@ -120,7 +121,8 @@ fi
 # Skip this if user chose "Auto" (that's the default)
 TEMP_FILE=$(mktemp "${SETTINGS_FILE}.tmp.XXXXXX")
 trap 'rm -f "$TEMP_FILE"' EXIT
-if node -e 'const fs = require("fs"); const settings = JSON.parse(fs.readFileSync(process.argv[1], "utf8").replace(/^\uFEFF/, "")); settings.teammateMode = process.argv[3]; fs.writeFileSync(process.argv[2], JSON.stringify(settings, null, 2) + "\n");' "$SETTINGS_FILE" "$TEMP_FILE" "TEAMMATE_MODE" \
+if node "${OMC_SETUP_PLUGIN_ROOT:-${CLAUDE_PLUGIN_ROOT}}/scripts/setup-team-settings.mjs" "$SETTINGS_FILE" "$TEMP_FILE" "TEAMMATE_MODE" \
+  && [ -s "$TEMP_FILE" ] \
   && mv "$TEMP_FILE" "$SETTINGS_FILE"; then
   :
 else
