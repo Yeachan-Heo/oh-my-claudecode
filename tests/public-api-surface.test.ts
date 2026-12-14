@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import ts from 'typescript';
@@ -18,12 +18,17 @@ interface ExportNames {
  */
 function packageEntries(): Array<{ subpath: string; source: string }> {
   const pkg = JSON.parse(readFileSync(join(REPO_ROOT, 'package.json'), 'utf8')) as {
-    exports: Record<string, { import: string }>;
+    exports: Record<string, { import?: string }>;
   };
-  return Object.entries(pkg.exports).map(([subpath, target]) => ({
-    subpath,
-    source: join(REPO_ROOT, target.import.replace(/^\.\/dist\//, 'src/').replace(/\.js$/, '.ts')),
-  }));
+  return Object.entries(pkg.exports).map(([subpath, target]) => {
+    if (typeof target.import !== 'string') {
+      throw new Error(`package.json exports["${subpath}"] has no "import" target; this test maps only "import" targets`);
+    }
+    return {
+      subpath,
+      source: join(REPO_ROOT, target.import.replace(/^\.\/dist\//, 'src/').replace(/\.js$/, '.ts')),
+    };
+  });
 }
 
 // getExportsOfModule flattens even `export type *`. Collect direct exports
@@ -130,8 +135,15 @@ describe('package entry point export lists', () => {
     const actual = Object.fromEntries(
       entries.map((entry) => [entry.subpath, entryExports(program, entry.source)]),
     );
+    if (process.env.UPDATE_API_SURFACE === '1') {
+      writeFileSync(FIXTURE_PATH, `${JSON.stringify(actual, null, 2)}\n`);
+      return;
+    }
     const expected = JSON.parse(readFileSync(FIXTURE_PATH, 'utf8')) as Record<string, ExportNames>;
 
-    expect(actual).toEqual(expected);
-  });
+    expect(
+      actual,
+      'public API surface changed. If the change is intended, regenerate with UPDATE_API_SURFACE=1 npx vitest run tests/public-api-surface.test.ts and review the fixture diff',
+    ).toEqual(expected);
+  }, 120_000);
 });
