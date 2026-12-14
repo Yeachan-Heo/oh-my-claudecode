@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 
@@ -132,6 +133,70 @@ describe('Team drain Git hook configuration', () => {
     expect(existsSync(transaction + '.ready')).toBe(true);
     installGitHook('reference-transaction', 'cat >/dev/null');
     git(config.repoRoot, 'update-ref', 'refs/heads/bookkeeping', 'HEAD');
+  }, 10000);
+
+  it.skipIf(process.platform !== 'linux')('tracks same-repository writers using an alternate hooks directory', async () => {
+    config.drainTimeoutMs = 2000;
+    const { repoRoot } = config;
+    const handle = await start();
+    await handle.registerWorker('worker-1');
+    const sha = await fixture.commitFile('worker-1', 'incoming.txt', 'incoming\n');
+    const hooks = join(repoRoot, 'alternate-hooks');
+    mkdirSync(hooks);
+    vi.stubEnv('ALTERNATE_HOOKS', hooks);
+    installGitHook('pre-merge-commit', 'git -c core.hooksPath="$ALTERNATE_HOOKS" update-ref refs/heads/bookkeeping HEAD || exit 1');
+    const transaction = join(hooks, 'reference-transaction');
+    writeFileSync(transaction, [
+      '#!/bin/sh',
+      '[ "$1" = prepared ] && grep -q " refs/heads/bookkeeping$" || exit 0',
+      '[ "$(cat /proc/$PPID/comm)" = git ] && [ /proc/$PPID/cwd -ef . ] || exit 1',
+      'trap \'[ /proc/$PPID/cwd -ef . ] && kill -CONT "$PPID"\' EXIT',
+      'touch "$0.ready"',
+      'kill -STOP "$PPID"',
+      'sleep 6',
+      '',
+    ].join('\n'), { mode: 0o755 });
+
+    expect((await drain(handle)).unmerged).toContainEqual({ workerName: 'worker-1', reason: 'drain-timeout' });
+    expect(existsSync(transaction + '.ready')).toBe(true);
+    expect(ancestryStatus(sha)).toBe(1);
+    expect(git(repoRoot, 'for-each-ref', '--format=%(refname)', 'refs/heads/bookkeeping')).toBe('');
+    expect(existsSync(join(repoRoot, '.git/refs/heads/bookkeeping.lock'))).toBe(false);
+
+    writeFileSync(transaction, '#!/bin/sh\ncat >/dev/null\necho "$1" >> "$0.retry"\n', { mode: 0o755 });
+    git(repoRoot, '-c', `core.hooksPath=${hooks}`, 'update-ref', 'refs/heads/bookkeeping', 'HEAD');
+    expect(readFileSync(transaction + '.retry', 'utf8').trim().split('\n')).toEqual(['prepared', 'committed']);
+    expect(git(repoRoot, 'rev-parse', 'refs/heads/bookkeeping')).toBe(git(repoRoot, 'rev-parse', 'HEAD'));
+  }, 10000);
+
+  it.skipIf(process.platform !== 'linux')('runs the installed git-subtree split inside a merge hook', async context => {
+    const { repoRoot } = config;
+    // Some Git installations omit contrib commands; use the system installation when available.
+    const binary = ['git', '/usr/bin/git'].find(candidate => {
+      const result = spawnSync(candidate, ['--exec-path'], { encoding: 'utf8' });
+      return result.status === 0 && existsSync(join(result.stdout.trim(), 'git-subtree'));
+    });
+    if (!binary) {
+      context.skip();
+      return;
+    }
+    if (binary !== 'git') vi.stubEnv('PATH', `${dirname(binary)}:${process.env.PATH}`);
+    mkdirSync(join(repoRoot, 'subdir'));
+    writeFileSync(join(repoRoot, 'subdir/file.txt'), 'subtree content\n');
+    git(repoRoot, 'add', 'subdir');
+    git(repoRoot, 'commit', '-qm', 'Add subtree content');
+    // Prove the real helper works natively before exercising drain's Git dispatch.
+    const native = git(repoRoot, 'subtree', 'split', '--prefix=subdir', 'HEAD');
+    expect(git(repoRoot, 'show', `${native}:file.txt`)).toBe('subtree content');
+
+    const handle = await start();
+    await handle.registerWorker('worker-1');
+    const sha = await fixture.commitFile('worker-1', 'incoming.txt', 'incoming\n');
+    installGitHook('reference-transaction', 'cat >/dev/null');
+    const hook = installGitHook('pre-merge-commit', 'git subtree split --prefix=subdir HEAD > "$0.split" || exit 1');
+    expect(await drain(handle)).toEqual({ unmerged: [] });
+    expect(readFileSync(hook + '.split', 'utf8').trim()).toBe(native);
+    expect(ancestryStatus(sha)).toBe(0);
   }, 10000);
 
   it.skipIf(process.platform !== 'linux').each([

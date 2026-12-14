@@ -56,8 +56,8 @@ function installDrainHooks(hooks: string, scratch: string, ref: string, lock: st
     `[core]\nhooksPath = ${JSON.stringify(proxy.split(sep).join('/'))}\n[maintenance]\nauto = false\n`);
   const marker = basename(scratch);
   // Hook configuration queries must see the real hooks directory. Reapply
-  // tracking only to nested writers sharing the ref store, not to other repos
-  // or to a newly selected hook directory. Remove the shim before exec.
+  // tracking only to nested writers sharing the ref store. Preserve the
+  // writer's selected validator even when it overrides core.hooksPath.
   const bin = mkdtempSync(join(scratch, 'bin-'));
   // Installed helpers such as git-subtree need the real GIT_EXEC_PATH
   // immediately, while their Git children still need the shim first on PATH.
@@ -86,10 +86,11 @@ if [ -n "$OMC_DRAIN_EXEC_PATH" ]; then
 fi
 # Rotate global options behind the command, preserving argument boundaries.
 # Probe with exactly those options so -C and config overrides apply too.
-same_hooks() {
+select_hooks() {
   shift "$remaining"
-  [ "$(git "$@" rev-parse --path-format=absolute --git-common-dir)" -ef ${pathArg(common)} ] &&
-  [ "$(git "$@" rev-parse --path-format=absolute --git-path hooks/)" -ef ${pathArg(hooks)} ]
+  [ "$(git "$@" rev-parse --path-format=absolute --git-common-dir)" -ef ${pathArg(common)} ] || return 1
+  OMC_DRAIN_HOOKS=$(git "$@" rev-parse --path-format=absolute --git-path hooks/) || return 1
+  export OMC_DRAIN_HOOKS
 }
 needs_tracking() {
   command_name=$1
@@ -105,12 +106,13 @@ needs_tracking() {
       config|rev-parse|for-each-ref|show-ref) return 1 ;;
       pack-refs|update-ref|symbolic-ref|replace|reset|checkout|switch|merge|commit|branch|worktree|rebase|cherry-pick|revert|pull|fetch|push|tag|notes|stash|am) return 0 ;;
     esac
+    # Installed helpers (notably git-subtree) require the real exec directory
+    # first on PATH. Pass the scoped include through Git instead of a shim.
+    case "$command_name" in */*) return 1 ;; esac
+    if [ -x "$(git --exec-path)/git-$command_name" ]; then return 0; fi
     # External git-foo commands, like shell aliases, can run several Git
     # children. Let each child select its own repository and writer.
-    if command -v "git-$command_name" >/dev/null || [ -x "$(git --exec-path)/git-$command_name" ]; then
-      case "$command_name" in
-        */*) return 1 ;;
-      esac
+    if command -v "git-$command_name" >/dev/null; then
       wrapper=${pathArg(bin)}/git-"$command_name"
       [ -x "$wrapper" ] || ln ${pathArg(bin)}/external "$wrapper" || [ -x "$wrapper" ] || exit 1
       shell_alias=1
@@ -167,7 +169,7 @@ track_writer() {
       -*) set -- "$@" "$1"; shift; remaining=$((remaining-1)) ;;
       *)
         needs_tracking "$@" || return
-        same_hooks "$@" || return
+        select_hooks "$@" || return
         set -- "$@" -c omc.${marker}-begin=true -c include.path=${pathArg(nestedScope)} -c omc.${marker}-end=true
         while [ "$remaining" -gt 0 ]; do
           set -- "$@" "$1"; shift; remaining=$((remaining-1))
@@ -313,13 +315,13 @@ fi
   ]);
   for (const name of names) {
     if (!/^[a-z-]+$/.test(name)) continue;
-    const original = join(hooks, name);
     const preamble = name === 'reference-transaction' ? capture : '';
     // Git exports its -c overrides to hooks. Nested Git calls in the user's
     // hook must see the caller's configuration, including the real hooks path.
     writeFileSync(join(proxy, name), `#!/bin/sh
-${preamble}[ -f ${pathArg(original)} ] && [ -x ${pathArg(original)} ] || exit 0
+${preamble}original=${pathArg(join(hooks, name))}
 if [ "$OMC_DRAIN_NESTED" = 1 ]; then
+  original="$OMC_DRAIN_HOOKS/${name}"
   # Keep Git's quoting on both sides, including -c added by alias expansion.
   before=\${GIT_CONFIG_PARAMETERS%\\'omc.${marker}-begin\\'*}
   after=\${GIT_CONFIG_PARAMETERS#*\\'omc.${marker}-end\\'=\\'true\\'}
@@ -327,9 +329,10 @@ if [ "$OMC_DRAIN_NESTED" = 1 ]; then
 else
   export GIT_CONFIG_PARAMETERS="$OMC_DRAIN_PARENT_CONFIG"
 fi
-unset OMC_DRAIN_PARENT_CONFIG OMC_DRAIN_NESTED OMC_DRAIN_WRITER
+[ -f "$original" ] && [ -x "$original" ] || exit 0
+unset OMC_DRAIN_PARENT_CONFIG OMC_DRAIN_NESTED OMC_DRAIN_WRITER OMC_DRAIN_HOOKS
 export PATH="$(cd ${pathArg(bin)} && pwd):$PATH"
-exec ${pathArg(original)} "$@"
+exec "$original" "$@"
 `, { mode: 0o700 });
   }
   return scope;
