@@ -401,7 +401,10 @@ describe.skipIf(!existsSync(ciFile))('omc-doctor: the test files run in the Wind
     expect(step).not.toBe('');
     const files = readdirSync(fileURLToPath(new URL('.', import.meta.url))).filter((name) => /^omc-doctor-.*\.test\.ts$/.test(name));
     expect(files.length).toBeGreaterThan(20);
-    expect(step).toContain('src/__tests__/omc-doctor-');
+    // Vitest matches a path argument as a substring, so the step's omc-doctor- argument must select every file.
+    const filter = step.split(/\s+/).find((word) => word.startsWith('src/__tests__/omc-doctor-')) ?? '';
+    expect(filter).not.toBe('');
+    expect(files.filter((name) => !`src/__tests__/${name}`.includes(filter))).toEqual([]);
   });
 });
 
