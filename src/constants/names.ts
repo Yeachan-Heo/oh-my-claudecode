@@ -1,19 +1,9 @@
 /**
  * Shared Constants Registry
  *
- * Canonical string constants for modes, tool categories, and hook events.
+ * Canonical string constants for tool categories and hook events.
  * Eliminates scattered string literals across the codebase.
  */
-
-// Mode names
-export const MODES = {
-  AUTOPILOT: 'autopilot',
-  RALPH: 'ralph',
-  ULTRAWORK: 'ultrawork',
-  TEAM: 'team',
-  RALPLAN: 'ralplan',
-} as const;
-export type ModeName = typeof MODES[keyof typeof MODES];
 
 // Tool categories
 export const TOOL_CATEGORIES = {
