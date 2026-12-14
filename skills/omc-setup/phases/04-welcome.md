@@ -83,7 +83,7 @@ That's it! Just use Claude Code normally.
 
 ### Retired in 5.0.0 (older configuration only)
 
-Show this section for `upgrade-2x` or `legacy-setup`, or if Step 2.4 cleared a retired `defaultExecutionMode` value. Skip it for a fresh configuration.
+Show this section for `upgrade-2x` or `legacy-setup` from the Detect Upgrade output (`legacy-setup` covers any persisted `setupVersion` 2.x-4.x, so 4.x users see it). Skip it for `standard`.
 
 The following commands and keywords were removed in 5.0.0 and are not aliased:
 /ultrawork, /ultraqa, /ultrapilot, /swarm, /pipeline, /merge-readiness,
