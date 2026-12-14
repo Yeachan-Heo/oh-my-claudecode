@@ -349,7 +349,7 @@ function sameFile(a: string, b: string): boolean {
 
 // Run capture on the timer's own event loop: cancellation cannot interrupt
 // a partially pinned batch. Also drain pending requests before signalling Git.
-function captureBatches(scratch: string, leader: string, deadline: number): void {
+function captureBatches(scratch: string, leader: string, deadline: number, budget: { pins: number }): void {
   const dir = dirname(scratch);
   let files: string[];
   try {
@@ -367,6 +367,7 @@ function captureBatches(scratch: string, leader: string, deadline: number): void
         mkdirSync(dirname(target), { recursive: true });
         if (existsSync(target)) unlinkSync(target);
         linkSync(source, target);
+        budget.pins++;
       };
       const deletions = new Set<string>();
       for (const line of readFileSync(pending, 'utf8').trimEnd().split('\n')) {
@@ -586,11 +587,12 @@ export function createDrainGit(deadline: number, mergerPath: string, leaderRef: 
   let windows: ReturnType<typeof startWindowsDrainGit> | undefined;
   let expired = false;
   let terminationDeadline = Infinity;
+  const cleanup = { pins: 0 };
   let timer: ReturnType<typeof setTimeout>;
   const timeout = new Promise<'drain-timeout'>(resolve => {
     timer = setTimeout(() => {
       expired = true;
-      if (scratch) captureBatches(scratch, leaderRef, 0);
+      if (scratch) captureBatches(scratch, leaderRef, 0, cleanup);
       if (windows) {
         void windows.stop().then(() => resolve('drain-timeout'));
         return;
@@ -770,7 +772,7 @@ export function createDrainGit(deadline: number, mergerPath: string, leaderRef: 
     const indexDir = scratch;
     const invoke = async () => {
       const batches = setInterval(() => {
-        if (!expired) captureBatches(indexDir, leaderRef, deadline);
+        if (!expired) captureBatches(indexDir, leaderRef, deadline, cleanup);
       }, 10);
       try {
         return await run(cwd, args, undefined, proxy);
@@ -808,6 +810,13 @@ export function createDrainGit(deadline: number, mergerPath: string, leaderRef: 
     try {
       const dir = dirname(scratch);
       if (!sameFile(join(scratch, 'owner'), join(dir, 'index.lock'))) return;
+      // Large batches can take longer to unlink than the entire reap window.
+      // Leave ownership intact for restart rather than walking the pin tree
+      // after the shutdown deadline. Small batches still release immediately.
+      if (cleanup.pins > 4096 && Date.now() >= deadline) {
+        linkSync(join(scratch, 'owner'), join(scratch, 'deferred'));
+        return;
+      }
       recoverDrainIndex(scratch, dir, mergerPath);
     } catch (error) {
       // Git has stopped. Hand the intact reservation to startup recovery,

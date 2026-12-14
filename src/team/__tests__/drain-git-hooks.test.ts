@@ -6,7 +6,7 @@ import { dirname, join } from 'node:path';
 import type { GitFixture } from './helpers/git-fixture.js';
 import { createMergeFixture, hasExited } from './helpers/merge-fixture.js';
 import type { OrchestratorConfig } from '../merge-orchestrator.js';
-import { createDrainGit, DrainTimeout } from '../drain-git.js';
+import { createDrainGit, DrainTimeout, recoverDrainReservation } from '../drain-git.js';
 
 describe('Team drain Git hook configuration', () => {
   const { setup, cleanup, start, drain, ancestryStatus, git, installGitHook } = createMergeFixture();
@@ -345,6 +345,54 @@ describe('Team drain Git hook configuration', () => {
       git(config.repoRoot, 'branch', '-D', 'remove-packed', 'remove-loose');
     }
   }, 10000);
+
+  it.skipIf(process.platform !== 'linux')('defers a 5000-ref prepared create batch until manual reservation recovery', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const leaderRef = `refs/heads/${leaderBranch}`;
+    const merger = join(repoRoot, '..', 'large-batch-merger');
+    git(repoRoot, 'worktree', 'add', '--force', merger, leaderBranch);
+    const dir = git(merger, 'rev-parse', '--absolute-git-dir');
+    const sha = git(merger, 'rev-parse', 'HEAD');
+    const batch = Array.from({ length: 5000 }, (_, i) =>
+      `create refs/heads/batch/${i} ${sha}\n`).join('');
+    const hook = installGitHook('post-index-change', 'git update-ref --stdin < "$0.batch" || exit 1');
+    writeFileSync(hook + '.batch', batch);
+    const transaction = installGitHook('reference-transaction', [
+      '[ "$1" = prepared ] && grep -q " refs/heads/batch/4999$" || exit 0',
+      '[ "$(cat /proc/$PPID/comm)" = git ] && [ /proc/$PPID/cwd -ef . ] || exit 1',
+      'trap \'[ /proc/$PPID/cwd -ef . ] && kill -CONT "$PPID"\' EXIT',
+      'touch "$0.ready"',
+      'kill -STOP "$PPID"',
+      'sleep 60',
+    ].join('\n'));
+    // Allow the real writer and pin capture ample time on slower CI filesystems.
+    const runner = createDrainGit(Date.now() + 15000, merger, leaderRef);
+    try {
+      await expect(runner.git(merger, 'read-tree', 'HEAD')).rejects.toBeInstanceOf(DrainTimeout);
+      expect(existsSync(transaction + '.ready')).toBe(true);
+    } finally {
+      await runner.dispose();
+    }
+    const indexLock = join(dir, 'index.lock');
+    expect(existsSync(indexLock)).toBe(true);
+    const reservation = join(dir, JSON.parse(readFileSync(indexLock, 'utf8')).name);
+    expect(existsSync(join(reservation, 'owner'))).toBe(true);
+    expect(existsSync(join(reservation, 'deferred'))).toBe(true);
+    const locks = join(repoRoot, '.git/refs/heads/batch');
+    expect(readdirSync(locks).filter(name => name.endsWith('.lock'))).toHaveLength(5000);
+
+    recoverDrainReservation(dir, leaderRef);
+
+    expect(existsSync(indexLock)).toBe(false);
+    expect(existsSync(reservation)).toBe(false);
+    expect(readdirSync(dir).filter(name => name.startsWith('omc-drain-'))).toEqual([]);
+    expect(existsSync(locks) ? readdirSync(locks).length : 0).toBe(0);
+    expect(existsSync(join(repoRoot, '.git', leaderRef + '.lock'))).toBe(false);
+    expect(existsSync(join(repoRoot, '.git/packed-refs.lock'))).toBe(false);
+    installGitHook('reference-transaction', 'cat >/dev/null');
+    git(merger, 'read-tree', 'HEAD');
+    expect(git(repoRoot, 'for-each-ref', '--format=%(refname)', 'refs/heads/batch').split('\n')).toHaveLength(5000);
+  }, 60000);
 
   it.skipIf(process.platform === 'win32')('keeps foreign validators active in smudge filters', async () => {
     const { repoRoot, leaderBranch } = config;
