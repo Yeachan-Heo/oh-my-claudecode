@@ -1780,6 +1780,7 @@ const MAGIC_KEYWORD_CASES: Array<[phrase: string, pluginOnly: boolean, prompt: s
   ['deep interview', false, 'deep interview me about requirements', '[MAGIC KEYWORD: DEEP-INTERVIEW]'],
   ['ouroboros', false, 'use ouroboros to clarify requirements', '[MAGIC KEYWORD: DEEP-INTERVIEW]'],
   ['deepsearch', false, 'deepsearch the codebase for keyword dispatch', '<search-mode>'],
+  ['search the codebase', false, 'search the codebase for keyword dispatch', '<search-mode>'],
   ['find in codebase', false, 'find in codebase the retry logic', '<search-mode>'],
   ['deepanalyze', false, 'deepanalyze the subsystem', '<analyze-mode>'],
   ['deep-analyze', false, 'deep-analyze this subsystem', '<analyze-mode>'],
@@ -1802,7 +1803,6 @@ const DROPPED_PHRASE_PROMPTS: Array<[prompt: string, marker: string]> = [
   ['fix the login end to end', '[MAGIC KEYWORD: AUTOPILOT]'],
   ['e2e this checkout flow', '[MAGIC KEYWORD: AUTOPILOT]'],
   ['think hard about the race', '<think-mode>'],
-  ['search the codebase for keyword dispatch', '<search-mode>'],
 ];
 
 /** Rows of the Magic Keywords table: each backticked phrase in the first column; a dagger marks a plugin-only phrase. */

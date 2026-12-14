@@ -749,7 +749,7 @@ These keywords inject an inline mode message rather than invoking a skill.
 | Keyword | Effect |
 |---------|--------|
 | `ultrathink`, `think hard`, `think deeply` | Activates extended reasoning mode |
-| `deepsearch`, `find in codebase` | Activates codebase-focused search mode |
+| `deepsearch`, `search the codebase`, `find in codebase` | Activates codebase-focused search mode |
 | `deep-analyze`, `deepanalyze` | Activates deep analysis mode |
 
 ### Localized Triggers (Korean / Japanese)

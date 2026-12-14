@@ -2314,9 +2314,9 @@ async function main() {
       matches.push({ name: 'ultrathink', args: '' });
     }
 
-    // Deepsearch keywords. "search the codebase" is not a trigger: no reproduced report for it.
+    // Deepsearch keywords
     if (hasActionableKeyword(cleanPrompt, /\b(deepsearch)\b|(딥\s?서치)|(ディープ\s?サーチ)/i) ||
-        hasActionableKeyword(cleanPrompt, /\bsearch\s+(?!the\s+codebase\b)(the\s+)?(codebase|code|files?|project)\b/i) ||
+        hasActionableKeyword(cleanPrompt, /\bsearch\s+(the\s+)?(codebase|code|files?|project)\b/i) ||
         hasActionableKeyword(cleanPrompt, /\bfind\s+(in\s+)?(codebase|code|all\s+files?)\b/i)) {
       matches.push({ name: 'deepsearch', args: '' });
     }
