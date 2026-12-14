@@ -187,8 +187,12 @@ function normalizePowerShell(command, depth = 0) {
       // Keep variable slots in order; leave executable expressions to the walker.
       const quoted = parts.filter(part => ['single', 'double', 'here-single', 'here-double'].includes(part.kind));
       const commaList = parts.some(part => part.kind === 'code' && part.text.includes(','));
-      const elements = (array || commaList) && quoted.length && parts.flatMap(part =>
-        part.kind === 'code' ? part.text.split(/[\s,;]+/).filter(Boolean) : [part]);
+      const elements = (array || commaList) && quoted.length && parts.flatMap(part => {
+        if (part.kind !== 'code') return [part];
+        // Paired backticks are literal; only an unpaired one continues a line.
+        const code = part.text.replace(/``|`(?:\r\n?|\n)/g, token => token === '``' ? token : '');
+        return code.split(/[\s,;]+/).filter(Boolean);
+      });
       if (elements && elements.every(item => typeof item !== 'string' || /^\$(?:[\w:]+|\{[\w:]+\})$/.test(item))) {
         const values = elements.map(item => typeof item === 'string' ? normalizeVariable(item) : expression(item.text));
         // At a pipeline start (including an assignment RHS), the array is

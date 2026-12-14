@@ -998,8 +998,9 @@ function powerShellBoundaries(s) {
         if (prev !== '\n') return null;
         boundary = separator - 1;
       }
-      const e = s.indexOf('\n', i);
-      return { end: e < 0 ? n : e, closed: true };
+      let end = i + 1;
+      while (end < n && s[end] !== '\r' && s[end] !== '\n') end++;
+      return { end, closed: true };
     }
     return null;
   };
