@@ -41,14 +41,40 @@ function entryExports(program: ts.Program, entryFile: string): ExportNames {
   const values: string[] = [];
   const types: string[] = [];
   for (const exported of checker.getExportsOfModule(moduleSymbol)) {
-    const symbol = exported.flags & ts.SymbolFlags.Alias ? checker.getAliasedSymbol(exported) : exported;
-    if (symbol.flags & ts.SymbolFlags.Value) values.push(exported.getName());
+    // Resolving straight to the target loses type-only markers on intermediate aliases.
+    let symbol = exported;
+    let typeOnly = false;
+    const seen = new Set<ts.Symbol>();
+    while (symbol.flags & ts.SymbolFlags.Alias) {
+      if (seen.has(symbol)) throw new Error(`Circular export: ${exported.getName()}`);
+      seen.add(symbol);
+      typeOnly ||= !!symbol.declarations?.some(ts.isTypeOnlyImportOrExportDeclaration);
+      const target = checker.getImmediateAliasedSymbol(symbol);
+      if (!target) throw new Error(`Unresolved export: ${exported.getName()}`);
+      symbol = target;
+    }
+    if (!typeOnly && symbol.flags & ts.SymbolFlags.Value) values.push(exported.getName());
     if (symbol.flags & ts.SymbolFlags.Type) types.push(exported.getName());
   }
   return { values: values.sort(), types: types.sort() };
 }
 
 describe('package entry point export lists', () => {
+  it('excludes type-only class aliases from runtime exports', () => {
+    const options = { noLib: true, types: [] };
+    const host = ts.createCompilerHost(options);
+    host.readFile = () => `
+      class Foo {}
+      export { Foo, type Foo as Inline };
+      export type { Foo as Alias };
+    `;
+    const program = ts.createProgram(['entry.ts'], options, host);
+    expect(entryExports(program, 'entry.ts')).toEqual({
+      values: ['Foo'],
+      types: ['Alias', 'Foo', 'Inline'],
+    });
+  });
+
   it('match tests/fixtures/public-api-surface.json', () => {
     const entries = packageEntries();
     const { config } = ts.readConfigFile(join(REPO_ROOT, 'tsconfig.json'), ts.sys.readFile);
