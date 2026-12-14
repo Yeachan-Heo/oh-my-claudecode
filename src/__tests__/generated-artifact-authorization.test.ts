@@ -328,6 +328,15 @@ describe('generated-artifact base trust root workflow', () => {
     const valid = spawnSync(process.execPath, [...args, '--expires', canonicalExpiry], { cwd: ROOT, encoding: 'utf8' });
     expect(valid.status).toBe(0);
     expect(JSON.parse(valid.stdout).expiresAt).toBe(canonicalExpiry);
+    expect(verifier.validateAuthorizationManifest({
+      ...manifest, authorizations: [JSON.parse(valid.stdout)],
+    })).toBeTruthy();
+
+    const unsupported = spawnSync(process.execPath, [...args, '--expires', canonicalExpiry, '--schema-version', '4'], {
+      cwd: ROOT, encoding: 'utf8',
+    });
+    expect(unsupported.status).toBe(2);
+    expect(unsupported.stderr).toContain('--schema-version');
 
     const missingMilliseconds = spawnSync(process.execPath, [...args, '--expires', '2027-01-01T00:00:00Z'], {
       cwd: ROOT,
@@ -1166,6 +1175,7 @@ describe('generated-artifact authorization schema v3', () => {
       const base = git(['rev-parse', 'HEAD']);
 
       git(['mv', 'src/old.cjs', 'bridge/new.cjs']);
+      writeFileSync(join(repo, 'src', 'unrelated.ts'), 'export const unrelated = true;\n');
       writeFileSync(join(repo, 'dist', 'ä.js'), 'built\n');
       git(['add', '-A']);
       git(['commit', '-q', '-m', 'head']);
@@ -1174,7 +1184,7 @@ describe('generated-artifact authorization schema v3', () => {
       const outFile = join(repo, 'entry.json');
       const result = spawnSync(
         process.execPath,
-        [BUILDER_PATH, '--pull', '1', '--base', base, '--head', head, '--target', 'dev', '--owner', OWNER, '--expires', '2027-01-01T00:00:00.000Z', '--out', outFile],
+        [BUILDER_PATH, '--schema-version', '3', '--pull', '1', '--base', base, '--head', head, '--target', 'dev', '--owner', OWNER, '--expires', '2027-01-01T00:00:00.000Z', '--out', outFile],
         { cwd: repo, encoding: 'utf8' },
       );
       expect(result.status).toBe(0);

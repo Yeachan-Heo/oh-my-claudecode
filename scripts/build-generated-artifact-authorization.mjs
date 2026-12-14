@@ -6,8 +6,8 @@
 // merge-base...head comparison, sorted by filename, serialized as
 // `{status, filename, sha, previousFilename}`. This builder derives that closure from
 // the local checkout and hashes it with the verifier's own canonicalization, so both
-// sides agree byte for byte. The entry (schema v3) carries only the count and digest;
-// the verifier checks the digest against the live file list.
+// sides agree byte for byte. Default to the checked-in v2 manifest's full file list.
+// Use --schema-version 3 only for a v3 manifest (count and digest only).
 //
 // Blob shas are content-addressed, so re-authoring or re-signing the head commit
 // without touching the tree leaves `generatedDelta` and `generatedFiles` valid and
@@ -42,7 +42,12 @@ const targetRef = arg('target', 'main');
 const owner = arg('owner', 'Yeachan-Heo');
 const expiresAt = arg('expires');
 const outPath = arg('out');
+const schemaVersion = process.argv.includes('--schema-version') ? arg('schema-version') : '2';
 
+if (schemaVersion !== '2' && schemaVersion !== '3') {
+  console.error('--schema-version must be 2 or 3');
+  process.exit(2);
+}
 if (!Number.isSafeInteger(pullNumber) || pullNumber <= 0) {
   console.error('--pull <number> is required');
   process.exit(2);
@@ -85,6 +90,7 @@ for (let index = 0; index < fields.length - 1; ) {
   index += renamed ? 3 : 2;
 }
 
+const generatedFiles = canonicalizeGeneratedFiles(changed);
 const entry = {
   pullNumber,
   targetRef,
@@ -92,7 +98,8 @@ const entry = {
   headSha,
   owner,
   expiresAt,
-  generatedDelta: calculateGeneratedDelta(canonicalizeGeneratedFiles(changed)),
+  generatedDelta: calculateGeneratedDelta(generatedFiles),
+  ...(schemaVersion === '2' ? { generatedFiles } : {}),
 };
 
 const serialized = `${JSON.stringify(entry, null, 2)}\n`;
