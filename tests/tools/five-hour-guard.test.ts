@@ -2265,6 +2265,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
       [`'${bs}${bs}.${bs}${native}${bs}$FHG_UNSET${bs}audit'`, audit],   // the device prefix
       [`${drive}audit`, audit],
       [`${drive}sub/audit`, sub],
+      [`${drive}sub/../audit`, audit],   // after a named component, traversal leaves only the basename safe to compare
       [`'${drive}sub${bs}audit'`, sub],
       [`'${drive}..${bs}hooks${bs}sub${bs}audit'`, sub],
     ];
