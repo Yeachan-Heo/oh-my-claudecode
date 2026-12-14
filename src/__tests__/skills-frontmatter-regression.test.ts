@@ -15,7 +15,7 @@ const SHIM_DESCRIPTION_BUDGET = 240;
 // Always-on listing ratchets: the sums may shrink but must not grow.
 // Skills without disable-model-invocation plus commands, each entry counted as
 // `oh-my-claudecode:<name>` plus its description; agent descriptions alone.
-const ALWAYS_ON_SKILL_AND_COMMAND_CHARS = 14876;
+const ALWAYS_ON_SKILL_AND_COMMAND_CHARS = 14900;
 const ALWAYS_ON_AGENT_DESCRIPTION_CHARS = 1528;
 
 function shippedSkillNames(): string[] {

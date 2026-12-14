@@ -1,6 +1,6 @@
 ---
 name: intent
-description: Shipyard's internal requirements intake for non-engineer contributors — turn a chat log or verbal report into a five-section intent.md via numbered batch questions, then hand it to /launch. Produces decisions, not code.
+description: Shipyard's internal requirements intake for non-engineer contributors (support/ops) — turn a pasted chat log or verbal problem report into a five-section intent.md through numbered batch questioning with a completion gate, walk it through tracker review with harbor's four records, and hand the accepted intent to /launch as its mission brief. Produces decisions, not code.
 argument-hint: "<pasted feedback / chat log | path to existing intent.md | nothing to continue open review>"
 level: 3
 disable-model-invocation: true
