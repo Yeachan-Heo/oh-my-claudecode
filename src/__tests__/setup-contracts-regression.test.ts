@@ -198,12 +198,13 @@ describe('Contract 2: no unguarded $HOME/.claude in shell/script files', () => {
   });
 });
 
-// ── Contract 2b: setup jq writes must not truncate user config ────────────────
+// ── Contract 2b: setup node writes must not truncate user config ─────────────
 // Issue #2957 — `jq ... > "$CONFIG_FILE"` opens/truncates the config before
 // command-not-found can fail when jq is missing. Setup docs/scripts must fail
-// before destination redirection and write through temp files.
+// before destination redirection and write through temp files (node is the
+// JSON tool now).
 
-describe('Contract 2b: setup jq writes are guarded against truncation', () => {
+describe('Contract 2b: setup node writes are guarded against truncation', () => {
   const SETUP_MUTATION_FILES = [
     join(REPO_ROOT, 'skills', 'omc-setup', 'phases', '02-configure.md'),
     join(REPO_ROOT, 'skills', 'omc-setup', 'phases', '03-integrations.md'),
@@ -217,13 +218,13 @@ describe('Contract 2b: setup jq writes are guarded against truncation', () => {
     const content = readFileSync(file, 'utf-8');
     const rel = relPath(file);
 
-    if (content.includes('jq') && !/command -v jq/.test(content)) {
+    if (content.includes('node') && !/command -v node/.test(content)) {
       missingPreflightViolations.push(rel);
     }
 
     const logicalCommands = content.replace(/\\\r?\n/g, ' ');
     const directRedirectPattern =
-      /(?:echo|printf|cat|jq)\b[^;\n]*\bjq\b[^;\n]*>\s*(?:"\$(?:\{)?(?:CONFIG_FILE|SETTINGS_FILE)(?:\})?"|\$\{(?:CONFIG_FILE|SETTINGS_FILE)\})/g;
+      /(?:echo|printf|cat|node)\b[^;\n]*\bnode\b[^;\n]*>\s*(?:"\$(?:\{)?(?:CONFIG_FILE|SETTINGS_FILE)(?:\})?"|\$\{(?:CONFIG_FILE|SETTINGS_FILE)\})/g;
 
     for (const match of logicalCommands.matchAll(directRedirectPattern)) {
       directJqRedirectViolations.push({
@@ -233,23 +234,23 @@ describe('Contract 2b: setup jq writes are guarded against truncation', () => {
     }
   }
 
-  it('preflights jq before setup files use it for JSON mutation', () => {
+  it('preflights node before setup files use it for JSON mutation', () => {
     if (missingPreflightViolations.length > 0) {
       expect.fail(
-        `Setup files use jq without a command -v jq preflight:\n` +
+        `Setup files use node without a command -v node preflight:\n` +
           missingPreflightViolations.map(file => `  ${file}`).join('\n')
       );
     }
   });
 
-  it('does not redirect jq output directly to live setup config/settings files', () => {
+  it('does not redirect node output directly to live setup config/settings files', () => {
     if (directJqRedirectViolations.length > 0) {
       expect.fail(
-        `Found destructive jq redirects that can truncate live setup files:\n` +
+        `Found destructive node redirects that can truncate live setup files:\n` +
           directJqRedirectViolations
             .map(v => `  ${v.file}: ${v.command}`)
             .join('\n') +
-          `\n\nWrite jq output to a temp file and mv it into place only after jq succeeds.`
+          `\n\nWrite node output to a temp file and mv it into place only after node succeeds.`
       );
     }
   });

@@ -199,7 +199,7 @@ describe("setup phases drift enforcement (issue #3871)", () => {
     }
   });
 
-  it("executes cleanup for tilde paths and preserves the original on jq or mv failure", () => {
+  it("executes cleanup for tilde paths and preserves the original on node or mv failure", () => {
     const phase = readPhase("02-configure.md");
     const snippet = phase.match(/## Step 2\.4:[\s\S]*?```bash\n([\s\S]*?)\n```/)?.[1];
     expect(snippet, "Step 2.4 must keep an executable cleanup snippet").toBeTruthy();

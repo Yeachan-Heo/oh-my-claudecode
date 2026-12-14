@@ -84,8 +84,8 @@ resolve_active_plugin_root() {
     is_valid_plugin_root "${cache_base}/${version}" && printf '%s\n' "$version"
   done | select_latest_semver)
 
-  if [ -f "$installed_plugins" ] && command -v jq >/dev/null 2>&1; then
-    active_path=$(jq -r '(.plugins // .) | to_entries[] | select(.key | startswith("oh-my-claudecode")) | .value[0].installPath // empty' "$installed_plugins" 2>/dev/null || true)
+  if [ -f "$installed_plugins" ] && command -v node >/dev/null 2>&1; then
+    active_path=$(node -e 'const fs = require("fs"); try { const data = JSON.parse(fs.readFileSync(process.argv[1], "utf8")); const plugins = data.plugins ?? data; for (const [key, value] of Object.entries(plugins)) { if (key.startsWith("oh-my-claudecode") && Array.isArray(value) && value[0]?.installPath) { process.stdout.write(String(value[0].installPath)); break; } } } catch {}' "$installed_plugins" 2>/dev/null || true)
     if [ -n "$active_path" ] && is_valid_plugin_root "$active_path"; then
       newest=$(printf '%s\n%s\n' "$(basename "$active_path")" "$latest" | select_latest_semver)
       if [ -n "$latest" ] && [ "$newest" = "$latest" ]; then
@@ -345,7 +345,7 @@ if [ "$MODE" = "global" ]; then
     fi
   done
   SETTINGS_FILE="$CONFIG_DIR/settings.json"
-  if [ -f "$SETTINGS_FILE" ] && jq -e 'any(.. | objects | .command? | strings; test("(^|[^[:alnum:]_-])(keyword-detector|stop-continuation|persistent-mode|session-start)(\\.(sh|mjs|cjs|js))?([^[:alnum:]_-]|$)"))' "$SETTINGS_FILE" >/dev/null 2>&1; then
+  if [ -f "$SETTINGS_FILE" ] && node -e 'const fs = require("fs"); const pattern = /(^|[^A-Za-z0-9_-])(keyword-detector|stop-continuation|persistent-mode|session-start)(\.(sh|mjs|cjs|js))?([^A-Za-z0-9_-]|$)/; const hasLegacy = (node) => Array.isArray(node) ? node.some(hasLegacy) : (node !== null && typeof node === "object") && Object.entries(node).some(([key, value]) => (key === "command" && typeof value === "string" && pattern.test(value)) || hasLegacy(value)); try { process.exit(hasLegacy(JSON.parse(fs.readFileSync(process.argv[1], "utf8"))) ? 0 : 1); } catch { process.exit(1); }' "$SETTINGS_FILE" >/dev/null 2>&1; then
     echo "NOTE: Found legacy OMC hook entries in settings.json. Remove only the legacy OMC hook entries from $SETTINGS_FILE; third-party hook entries can remain."
   fi
 fi

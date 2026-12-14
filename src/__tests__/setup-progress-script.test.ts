@@ -61,14 +61,14 @@ describe('setup-progress.sh', () => {
     expect(config.setupCompleted).toBeTruthy();
   });
 
-  it('fails without jq and preserves existing setup config', () => {
-    const root = mkdtempSync(join(tmpdir(), 'omc-setup-progress-no-jq-'));
+  it('fails without node and preserves existing setup config', () => {
+    const root = mkdtempSync(join(tmpdir(), 'omc-setup-progress-no-node-'));
     tempRoots.push(root);
 
     const projectRoot = join(root, 'project');
     const homeRoot = join(root, 'home');
     const configDir = join(root, 'custom-claude');
-    const binDir = join(root, 'bin-no-jq');
+    const binDir = join(root, 'bin-no-node');
     mkdirSync(projectRoot, { recursive: true });
     mkdirSync(homeRoot, { recursive: true });
     mkdirSync(configDir, { recursive: true });
@@ -94,7 +94,7 @@ describe('setup-progress.sh', () => {
     });
 
     expect(result.status).not.toBe(0);
-    expect(`${result.stderr ?? ''}${result.stdout ?? ''}`).toContain('jq is required');
+    expect(`${result.stderr ?? ''}${result.stdout ?? ''}`).toContain('node is required');
     expect(readFileSync(configPath, 'utf-8')).toBe(originalConfig);
   });
 });
