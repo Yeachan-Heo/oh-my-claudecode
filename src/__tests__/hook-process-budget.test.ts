@@ -1,0 +1,115 @@
+import { existsSync, readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { describe, expect, it } from 'vitest';
+
+interface HookCommand {
+  type: string;
+  command: string;
+  timeout: number;
+  args?: string[];
+}
+
+interface HooksJson {
+  hooks: Record<string, Array<{ matcher?: string; hooks: HookCommand[] }>>;
+}
+
+interface Resolution {
+  targetPath: string;
+  trustedPluginRoot: string;
+}
+
+interface RunnerExports {
+  resolveWorkerTarget(resolution: Resolution, extraArgs: string[]): unknown;
+  resolveTrustedSessionEndTarget(resolution: Resolution, extraArgs: string[]): unknown;
+  resolveGenericChildCommand(targetPath: string, extraArgs: string[], platform: NodeJS.Platform): string[];
+  gitGuardrailsPreCheck(): 0 | null;
+}
+
+const runner: RunnerExports = require('../../scripts/run.cjs');
+
+const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
+const PLUGIN_ROOT_VAR = '${CLAUDE_PLUGIN_ROOT}';
+const HOOKS = JSON.parse(readFileSync(join(REPO_ROOT, 'hooks', 'hooks.json'), 'utf-8')) as HooksJson;
+
+// Node processes started by one hook entry, counted over every entry of an event whatever its matcher.
+// - Trusted Worker hooks and trusted SessionEnd hooks run as Worker threads inside run.cjs: 1 process.
+// - Any other hook: run.cjs spawns the script (Linux: 2 processes in total).
+//   On Windows run.cjs first spawns a supervisor (--generic-child-supervisor) that spawns the script: 3.
+// Counts are exact so that a change in hooks.json or in the runner's trusted lists shows up here.
+const EXPECTED_LINUX: Record<string, number> = {
+  UserPromptSubmit: 2,
+  SessionStart: 14,
+  PreToolUse: 2,
+  PermissionRequest: 2,
+  PostToolUse: 4,
+  PostToolUseFailure: 2,
+  SubagentStart: 2,
+  SubagentStop: 4,
+  PreCompact: 6,
+  Stop: 10,
+  SessionEnd: 2,
+};
+
+const EXPECTED_WINDOWS: Record<string, number> = {
+  UserPromptSubmit: 2,
+  SessionStart: 21,
+  PreToolUse: 2,
+  PermissionRequest: 3,
+  PostToolUse: 4,
+  PostToolUseFailure: 3,
+  SubagentStart: 3,
+  SubagentStop: 6,
+  PreCompact: 9,
+  Stop: 15,
+  SessionEnd: 2,
+};
+
+function nodeProcessesForHook(hook: HookCommand, platform: NodeJS.Platform): number {
+  const [runCjsArg, scriptArg, ...extraArgs] = hook.args ?? [];
+  if (hook.command !== 'node' || !runCjsArg?.endsWith('/scripts/run.cjs') || !scriptArg) {
+    throw new Error(`hook is not a run.cjs invocation: ${JSON.stringify(hook)}`);
+  }
+  const targetPath = scriptArg.replace(PLUGIN_ROOT_VAR, REPO_ROOT);
+  if (!existsSync(targetPath)) throw new Error(`hook target is missing: ${targetPath}`);
+
+  const resolution: Resolution = { targetPath, trustedPluginRoot: REPO_ROOT };
+  if (runner.resolveWorkerTarget(resolution, extraArgs)) return 1;
+  if (runner.resolveTrustedSessionEndTarget(resolution, extraArgs)) return 1;
+
+  const command = runner.resolveGenericChildCommand(targetPath, extraArgs, platform);
+  return command[1] === '--generic-child-supervisor' ? 3 : 2;
+}
+
+function nodeProcessesPerEvent(platform: NodeJS.Platform): Record<string, number> {
+  const counts: Record<string, number> = {};
+  for (const [event, entries] of Object.entries(HOOKS.hooks)) {
+    counts[event] = entries
+      .flatMap(entry => entry.hooks)
+      .reduce((total, hook) => total + nodeProcessesForHook(hook, platform), 0);
+  }
+  return counts;
+}
+
+describe('hook process budget (hooks/hooks.json through scripts/run.cjs)', () => {
+  it('pins node processes per hook event on Linux', () => {
+    expect(nodeProcessesPerEvent('linux')).toEqual(EXPECTED_LINUX);
+  });
+
+  it('pins node processes per hook event on Windows', () => {
+    expect(nodeProcessesPerEvent('win32')).toEqual(EXPECTED_WINDOWS);
+  });
+
+  it('skips the git-guardrails worker when OMC_GIT_GUARDRAILS=0 and runs it otherwise', () => {
+    const saved = process.env.OMC_GIT_GUARDRAILS;
+    try {
+      process.env.OMC_GIT_GUARDRAILS = '0';
+      expect(runner.gitGuardrailsPreCheck()).toBe(0);
+      delete process.env.OMC_GIT_GUARDRAILS;
+      expect(runner.gitGuardrailsPreCheck()).toBeNull();
+    } finally {
+      if (saved === undefined) delete process.env.OMC_GIT_GUARDRAILS;
+      else process.env.OMC_GIT_GUARDRAILS = saved;
+    }
+  });
+});
