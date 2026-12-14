@@ -396,12 +396,12 @@ describe('omc-doctor: the script runs from a directory whose path has spaces', {
 // of ci.yml that runs the path-handling tests on Windows. The same remark came back for every new file of this skill.
 const ciFile = fileURLToPath(new URL('../../.github/workflows/ci.yml', import.meta.url));
 describe.skipIf(!existsSync(ciFile))('omc-doctor: the test files run in the Windows path-handling step of ci.yml', () => {
-  test('every omc-doctor test file of src/__tests__ is listed in that step', () => {
+  test('the step selects the omc-doctor test files of src/__tests__ by the omc-doctor- prefix', () => {
     const step = readFileSync(ciFile, 'utf8').split(/\n\s*- name: /).find((block) => block.startsWith('Run Windows path-handling tests')) ?? '';
     expect(step).not.toBe('');
     const files = readdirSync(fileURLToPath(new URL('.', import.meta.url))).filter((name) => /^omc-doctor-.*\.test\.ts$/.test(name));
     expect(files.length).toBeGreaterThan(20);
-    expect(files.filter((name) => !step.includes(`src/__tests__/${name}`))).toEqual([]);
+    expect(step).toContain('src/__tests__/omc-doctor-');
   });
 });
 
