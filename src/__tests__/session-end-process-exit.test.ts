@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { spawn } from 'node:child_process';
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { rm } from 'node:fs/promises';
 import { createServer, type AddressInfo, type Socket } from 'node:net';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -264,9 +265,11 @@ async function waitForTerminalCallback(cwd: string, sessionId: string): Promise<
 describe('SessionEnd run.cjs process exit regressions (#3477)', () => {
   const tempDirs: string[] = [];
 
-  afterEach(() => {
+  afterEach(async () => {
     for (const directory of tempDirs.splice(0)) {
-      rmSync(directory, { recursive: true, force: true, maxRetries: 40, retryDelay: 25 });
+      // A detached worker can publish a manifest between readdir and rmdir.
+      // Async recursive rm retries ENOTEMPTY by scanning the directory again.
+      await rm(directory, { recursive: true, force: true, maxRetries: 40, retryDelay: 25 });
     }
     vi.unstubAllEnvs();
   });
