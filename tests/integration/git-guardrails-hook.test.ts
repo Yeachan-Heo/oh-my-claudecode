@@ -1098,6 +1098,10 @@ describe('git-guardrails hook', () => {
 
   it.each([
     ['$result = git reset --hard HEAD', 2],
+    ['$a, $b = git reset --hard HEAD', 2],
+    ['$a,$b = git status', 0],
+    ['Write-Host ok\rgit reset --hard HEAD', 2],
+    ["Write-Host 'ok\rgit reset --hard HEAD'", 0],
     [`Write-Host "$(Write-Output @('a',# )\n'b'); git reset --hard HEAD)"`, 2],
     ['git --% -C #repo reset --hard HEAD', 2],
     ['git --% -C .\\ reset --hard HEAD', 2],
@@ -1123,6 +1127,9 @@ describe('git-guardrails hook', () => {
     ["$result = @{ Message = 'git reset --hard HEAD' }", 0],
     ["git reset @('--hard') HEAD", 2],
     ["git @('reset', '--hard', 'HEAD')", 2],
+    ["git ('reset', '--hard', 'HEAD')", 2],
+    ["git ('push', 'origin', 'main', '--dry-run')", 0],
+    ["$commands = ('git', 'push', 'origin', 'main')", 0],
     ["git @('reset'; '--hard'; 'HEAD')", 2],
     ["git @('reset' # note\r\n '--hard'\r\n 'HEAD')", 2],
     ["git @('push'; 'origin'; 'main'; '--dry-run')", 0],

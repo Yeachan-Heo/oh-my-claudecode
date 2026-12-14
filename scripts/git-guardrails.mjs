@@ -186,7 +186,8 @@ function normalizePowerShell(command, depth = 0) {
       // An array collects output from each statement as well as comma lists.
       // Keep variable slots in order; leave executable expressions to the walker.
       const quoted = parts.filter(part => ['single', 'double'].includes(part.kind));
-      const elements = array && quoted.length && parts.flatMap(part =>
+      const commaList = parts.some(part => part.kind === 'code' && part.text.includes(','));
+      const elements = (array || commaList) && quoted.length && parts.flatMap(part =>
         part.kind === 'code' ? part.text.split(/[\s,;]+/).filter(Boolean) : [part]);
       if (elements && elements.every(item => typeof item !== 'string' || /^\$(?:[\w:]+|\{[\w:]+\})$/.test(item))) {
         const values = elements.map(item => typeof item === 'string' ? normalizeVariable(item) : expression(item.text));
@@ -254,8 +255,10 @@ function normalizePowerShell(command, depth = 0) {
     // A code token after a quoted argument can start with a literal dot pathspec.
     // Carry the preceding word across the anchored replacements, then remove it.
     const prefix = argumentPosition ? 'x' : '';
-    return (prefix + translate(text.replaceAll('\r\n', '\n'))).replace(/(^|[;(\n])[ \t]*return[ \t]+/gi, '$1 ').replace(
-      /(^|[;(\n])(?:[ \t]*(?:\[[\w.+]+(?:\[,*\])?\][ \t]*)*\$(?:[\w:]+|\{[^{}\\`]+\})(?:\.\w+|\[[ \t]*(?:-?\d+|\$[\w:]+)[ \t]*\])*[ \t]*(?:[+*/%-]|\?\?)?=)+/g,
+    const target = /[ \t]*(?:\[[\w.+]+(?:\[,*\])?\][ \t]*)*\$(?:[\w:]+|\{[^{}\\`]+\})(?:\.\w+|\[[ \t]*(?:-?\d+|\$[\w:]+)[ \t]*\])*[ \t]*/.source;
+    const assignments = new RegExp(String.raw`(^|[;(\n])(?:${target}(?:,${target})*(?:[+*/%-]|\?\?)?=)+`, 'g');
+    return (prefix + translate(text.replace(/\r\n?/g, '\n'))).replace(/(^|[;(\n])[ \t]*return[ \t]+/gi, '$1 ').replace(
+      assignments,
       '$1 ',
     ).replace(/(^|[;|&(\n])[ \t]*\.[ \t]+/g, '$1 ').slice(prefix.length);
   }
