@@ -15,7 +15,8 @@ const SHIM_DESCRIPTION_BUDGET = 240;
 // Always-on listing ratchets: the sums may shrink but must not grow.
 // Skills without disable-model-invocation plus commands, each entry counted as
 // `oh-my-claudecode:<name>` plus its description; agent descriptions alone.
-const ALWAYS_ON_SKILL_AND_COMMAND_CHARS = 15501;
+// Includes the registered omc- prefixes on plan and review.
+const ALWAYS_ON_SKILL_AND_COMMAND_CHARS = 15509;
 const ALWAYS_ON_AGENT_DESCRIPTION_CHARS = 1528;
 const KNOWN_LONG_MODEL_INVOCATION_DESCRIPTIONS = new Set(['agent-doc-discipline', 'loft']);
 // drydock is a user-invoked entrypoint that predates `disable-model-invocation`.
@@ -100,7 +101,8 @@ describe('shipped skill frontmatter', () => {
     for (const skillName of shippedSkillNames()) {
       const metadata = parseShippedSkillFrontmatter(skillName);
       if (metadata['disable-model-invocation'] === true) continue;
-      skillAndCommandChars += listingEntryLength(skillName, metadata.description);
+      const registeredName = typeof metadata.name === 'string' && metadata.name ? metadata.name : skillName;
+      skillAndCommandChars += listingEntryLength(registeredName, metadata.description);
     }
     for (const file of markdownFiles(COMMANDS_DIR)) {
       const metadata = parseMarkdownFrontmatter(join(COMMANDS_DIR, file));
