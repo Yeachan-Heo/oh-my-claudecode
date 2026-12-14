@@ -287,7 +287,10 @@ function normalizePowerShell(command, depth = 0) {
       assignments,
       '$1 ',
     ).replace(/(^|[;|&(\n])[ \t]*\.[ \t]+/g, '$1 ')
-      .replace(/[ \t]\$(?:null|\{null\})(?=\s|[;|&]|$)/gi, ' ').slice(prefix.length);
+      // Null native arguments disappear, but redirects still consume a target.
+
+      .replace(/(?:(>[ \t]+)|[ \t])\$(?:null|\{null\})(?=\s|[;|&]|$)/gi,
+        (match, redirect) => redirect ? match : ' ').slice(prefix.length);
   }
   // Comments are whitespace, including between an assignment target and '='.
   const parts = [];

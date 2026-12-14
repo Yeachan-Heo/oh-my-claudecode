@@ -888,7 +888,7 @@ export function tokenizePowerShell(src, splitGroups = false, arrayBody = false) 
   let codeStart = 0;
   const flushCode = (end) => { if (end > codeStart) segs.push({ kind: 'code', text: source.slice(codeStart, end), start: codeStart, end, closed: true }); };
   const push = (kind, start, end, closed) => { segs.push({ kind, text: source.slice(start, end), start, end, closed }); i = end; codeStart = end; };
-  const { doubleEnd, commentAt, hereAt, subexprEnd } = powerShellBoundaries(s);
+  const { quotedEnd, commentAt, hereAt, subexprEnd } = powerShellBoundaries(s);
   let continuedTo = -1;
   let beforeContinuation;
   while (i < n) {
@@ -929,17 +929,10 @@ export function tokenizePowerShell(src, splitGroups = false, arrayBody = false) 
       push(s[i + 1] === "'" ? 'here-single' : 'here-double', i, here.end, here.closed);
       continue;
     }
-    if (c === "'") {
+    if (c === "'" || c === '"') {
       flushCode(i);
-      let k = i + 1;
-      while (k < n) { if (s[k] === "'") { if (s[k + 1] === "'") { k += 2; continue; } break; } k++; }
-      push('single', i, k < n ? k + 1 : n, k < n);
-      continue;
-    }
-    if (c === '"') {
-      flushCode(i);
-      const e = doubleEnd(i);
-      push('double', i, e < 0 ? n : e, e >= 0);
+      const e = quotedEnd(i);
+      push(c === "'" ? 'single' : 'double', i, e < 0 ? n : e, e >= 0);
       continue;
     }
     const comment = commentAt(i, arrayBody);
@@ -956,7 +949,7 @@ export function tokenizePowerShell(src, splitGroups = false, arrayBody = false) 
 
 const target = /[ \t]*(?:\[[\w.+]+(?:\[,*\])?\][ \t]*)*\$(?:[\w:]+|\{[^{}\\`]+\})(?:\.\w+|\[[ \t]*(?:-?\d+|\$[\w:]+)[ \t]*\])*[ \t]*/.source;
 export const powerShellAssignment = String.raw`(^|[;(\n])(?:${target}(?:,${target})*(?:[+*/%-]|\?\?)?=)+`;
-const endsAssignment = new RegExp(`${powerShellAssignment}$`);
+const endsAssignment = new RegExp(`${powerShellAssignment}[ \\t]*$`);
 
 function powerShellBoundaries(s) {
   const n = s.length;
@@ -975,6 +968,7 @@ function powerShellBoundaries(s) {
     }
     return { end: n, closed: false };
   };
+  let expressionEnd = -1;
   const commentAt = (i, arrayBody) => {
     const block = s.startsWith('<#', i);
     if (!block && s[i] !== '#') return null;
@@ -982,6 +976,7 @@ function powerShellBoundaries(s) {
     // but treat escaped separators as part of the preceding argument.
     let boundary = i;
     while (boundary > 0) {
+      if (boundary === expressionEnd) break;
       const prev = s[boundary - 1];
       // An assignment starts an expression; '=' inside a native argument does not.
       if (prev === '=' && endsAssignment.test(s.slice(0, boundary))) break;
@@ -1012,14 +1007,20 @@ function powerShellBoundaries(s) {
     while (end < n && s[end] !== '\r' && s[end] !== '\n') end++;
     return { end, closed: true };
   };
-  // End index of a "..." whose opening quote is at j (handles `x escapes, "" and nested $(...)), -1 when unclosed.
-  const doubleEnd = (j, level = 0) => {
+  // A quoted assignment value ends an expression token, unlike a quoted
+  // fragment inside a native argument. Both quote styles allow doubled quotes.
+  const quotedEnd = (j, level = 0) => {
     let k = j + 1;
     while (k < n) {
       const c = s[k];
+      if (c === s[j]) {
+        if (s[k + 1] === c) { k += 2; continue; }
+        if (/[<#]/.test(s[k + 1]) && endsAssignment.test(s.slice(0, j))) expressionEnd = k + 1;
+        return k + 1;
+      }
+      if (s[j] === "'") { k++; continue; }
       if (c === '`') { k += 2; continue; }
       if (startsVariable(s, k)) { k = variableEnd(s, k); continue; }
-      if (c === '"') { if (s[k + 1] === '"') { k += 2; continue; } return k + 1; }
       if (c === '$' && s[k + 1] === '(') { k = subexprEnd(k + 2, level + 1); continue; }
       k++;
     }
@@ -1036,8 +1037,7 @@ function powerShellBoundaries(s) {
       if (startsVariable(s, k)) { k = variableEnd(s, k); continue; }
       const here = hereAt(k, level);
       if (here) { k = here.end; continue; }
-      if (c === "'") { const e = s.indexOf("'", k + 1); k = e < 0 ? n : e + 1; continue; }
-      if (c === '"') { const e = doubleEnd(k, level); k = e < 0 ? n : e; continue; }
+      if (c === "'" || c === '"') { const e = quotedEnd(k, level); k = e < 0 ? n : e; continue; }
       const end = nativeEnd(s, k);
       if (end > k) { k = end; continue; }
       const comment = commentAt(k, arrays.at(-1));
@@ -1051,7 +1051,7 @@ function powerShellBoundaries(s) {
     }
     return n;
   };
-  return { doubleEnd, subexprEnd, commentAt, hereAt };
+  return { quotedEnd, subexprEnd, commentAt, hereAt };
 }
 
 // Keep variables separate from literal text and executable $() bodies.
