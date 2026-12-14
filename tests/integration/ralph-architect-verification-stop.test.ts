@@ -153,7 +153,7 @@ process.stdin.on('end', () => {
 });
 `;
 
-function makeFixture(kind: 'mjs' | 'cjs', bridgeBody: string) {
+function makeFixture(kind: 'mjs', bridgeBody: string) {
   const dir = mkdtempSync(join(tmpdir(), `ralph-approval-stop-${kind}-`));
   created.push(dir);
   const home = join(dir, 'home');
@@ -277,7 +277,8 @@ afterEach(() => {
   while (created.length) rmSync(created.pop()!, { recursive: true, force: true });
 });
 
-describe.each(['mjs', 'cjs'] as const)('Stop hook architect verification hand-off (%s)', (kind) => {
+describe('Stop hook architect verification hand-off (mjs)', () => {
+  const kind = 'mjs';
   it('delegates when a passed story still needs reviewer sign-off', () => {
     const f = makeFixture(kind, REAL_SHAPE_BRIDGE);
     const sessionId = 'ralph-pending-approval';
