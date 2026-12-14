@@ -7,7 +7,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { readFileSync } from 'fs';
 import { dirname, join } from 'path';
 import { fileURLToPath } from 'url';
-import { DISABLE_TOOLS_GROUP_MAP } from '../constants/names.js';
+import { DISABLE_TOOLS_GROUP_MAP } from '../mcp/disable-tools.js';
 
 const PROJECT_ROOT = join(dirname(fileURLToPath(import.meta.url)), '../..');
 const doc = readFileSync(join(PROJECT_ROOT, 'docs/TOOLS.md'), 'utf-8');
