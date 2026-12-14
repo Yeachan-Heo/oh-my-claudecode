@@ -18,6 +18,9 @@ const hookCommands: string[][] = Object.values(hooksJson.hooks).flatMap(groups =
 // Hooks that still run under DISABLE_OMC=1 while OMC_JEV_POOL=1, to release pool reservations.
 const POOL_RELEASE_HOOKS = new Set(['subagent-tracker.mjs', 'post-tool-use-failure.mjs']);
 
+// Same budget as run-cjs-worker-skip-guard.test.ts: a skipped hook must return quickly.
+const SKIP_BUDGET_MS = 2000;
+
 function runHookCommand(args: string[], env: Record<string, string>) {
   // No stdin payload: run.cjs stops a disabled hook before it reads stdin.
   return spawnSync(process.execPath, args, {
@@ -40,7 +43,9 @@ describe('run.cjs DISABLE_OMC (plugin hooks)', () => {
         expect(runCjs.disableOmcPreCheck(args[1], { DISABLE_OMC: '1' }), script).toBeNull();
         continue;
       }
+      const started = Date.now();
       const result = runHookCommand(args, { DISABLE_OMC: '1' });
+      expect(Date.now() - started, script).toBeLessThan(SKIP_BUDGET_MS);
       expect(result.status, script).toBe(0);
       expect(result.stdout, script).toBe('');
       expect(result.stderr, script).toBe('');

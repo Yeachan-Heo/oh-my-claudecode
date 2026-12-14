@@ -87,7 +87,7 @@ Handle code quality, permissions, and subagent tracking.
 export DISABLE_OMC=1
 ```
 
-With the plugin installed, `DISABLE_OMC=1` (or `true`) stops every plugin hook in `hooks/hooks.json` before it starts. Two hooks still run: `git-guardrails` (use `OMC_GIT_GUARDRAILS=0`), and the subagent and failure hooks that release agent pool reservations when `OMC_JEV_POOL=1`.
+With the plugin installed, `DISABLE_OMC=1` (or `true`) stops every plugin hook in `hooks/hooks.json` before it starts; a disabled hook prints nothing and exits 0. Two hooks still run: `git-guardrails` (use `OMC_GIT_GUARDRAILS=0`), and the subagent and failure hooks that release agent pool reservations when `OMC_JEV_POOL=1`.
 
 ### Disable Specific Hooks
 
