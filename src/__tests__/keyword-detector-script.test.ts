@@ -1056,6 +1056,28 @@ diff --git a/a b/b
     expect(existsSync(join(cwd, '.omc', 'state', 'sessions', sessionId, 'autopilot-state.json'))).toBe(true);
   });
 
+  // The creation phrases go through the explicit autopilot gate: a question or a quoted example does not start it.
+  it.each<[string, boolean]>([
+    ['what if you build me an app for invoices?', false],
+    ['the docs say "build me an app for invoices" is an example', false],
+    ['build me an app for invoices', true],
+    ['what if you make me a tool for invoices?', false],
+    ['the docs say "make me a tool for invoices" is an example', false],
+    ['make me a tool for invoices', true],
+    ['what if I want a dashboard for invoices?', false],
+    ['the docs say "I want a dashboard for invoices" is an example', false],
+    ['I want a dashboard for invoices', true],
+    ['what if I want an api for invoices?', false],
+    ['the docs say "I want an api for invoices" is an example', false],
+    ['I want an api for invoices', true],
+  ])('starts autopilot for "%s" only when the phrase is the command (expected %s)', (prompt, expected) => {
+    for (const detectorPath of [SCRIPT_PATH, TEMPLATE_PATH]) {
+      const output = runKeywordDetector(prompt, process.cwd(), 'session-build-me-gate', {}, detectorPath);
+      const context = output.hookSpecificOutput?.additionalContext ?? '';
+      expect(context.includes('[MAGIC KEYWORD: AUTOPILOT]')).toBe(expected);
+    }
+  });
+
   // Regression (issue #3380): a keyword quoted inside reported/example text
   // (e.g. an example sentence like `"use autopilot"` embedded in prose
   // discussing that exact phrasing) must not activate. This guards the
