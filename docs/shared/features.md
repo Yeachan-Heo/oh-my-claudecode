@@ -22,21 +22,6 @@ Compaction-resilient memory system at `.omc/notepad.md` with three tiers:
 
 **API:** `initNotepad()`, `addWorkingMemoryEntry()`, `setPriorityContext()`, `addManualEntry()`, `getPriorityContext()`, `getWorkingMemory()`, `formatNotepadContext()`, `pruneOldEntries()`
 
-## Notepad Wisdom System (Plan-Scoped)
-
-Plan-scoped wisdom capture for learnings, decisions, issues, and problems.
-
-**Location:** `.omc/notepads/{plan-name}/`
-
-| File | Purpose |
-|------|---------|
-| `learnings.md` | Technical discoveries and patterns |
-| `decisions.md` | Architectural and design decisions |
-| `issues.md` | Known issues and workarounds |
-| `problems.md` | Blockers and challenges |
-
-**API:** `initPlanNotepad()`, `addLearning()`, `addDecision()`, `addIssue()`, `addProblem()`, `getWisdomSummary()`, `readPlanWisdom()`
-
 ## Delegation Categories
 
 Semantic task categorization that auto-maps to model tier, temperature, and thinking budget.
