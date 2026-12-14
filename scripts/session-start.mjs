@@ -2025,7 +2025,9 @@ ${contextText ? cleanBlock(cleanContent.replace(/\r\n/g, '\n')) : cleanContent}
     // and the memory summary read, so it runs first. The memory summary stays unbudgeted in the main pass, as before the
     // fold, so a short deadline never drops it.
     const advisoryDeadline = sessionStartDeadline - (pendingRestore ? CHECKPOINT_PUBLICATION_RESERVE_MS : 0);
-    const rescan = await runAbsorbedStep(advisoryDeadline, () => rescanProjectMemory(sessionId, directory));
+    // Leave one more read budget for the summary, even when the rescan uses its full step.
+    const rescanDeadline = advisoryDeadline - (projectMemoryModules ? ABSORBED_STEP_BUDGET_MS : 0);
+    const rescan = await runAbsorbedStep(rescanDeadline, () => rescanProjectMemory(sessionId, directory));
     let memorySummary = null;
     if (projectMemoryModules) {
       try {
