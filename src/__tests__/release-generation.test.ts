@@ -40,6 +40,14 @@ describe('release generation', () => {
     ]);
   });
 
+  it('preserves literal replacement tokens in migration titles without duplicating the body', () => {
+    const title = "Using $& and $' in replacements";
+    const migration = `## Unreleased: ${title}\nMigration steps.`;
+
+    expect(stampUnreleasedMigrationHeadings(migration, '5.1.0').content)
+      .toBe(`## v5.1.0: ${title}\nMigration steps.`);
+  });
+
   it('extracts a deduped PR set from squash and merge subjects', () => {
     const prNumbers = extractPullRequestNumbers([
       'feat(hud): add configurable call count icon format (#2151)',

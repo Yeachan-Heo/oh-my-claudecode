@@ -291,7 +291,7 @@ export function stampUnreleasedMigrationHeadings(
     const from = headingAnchor(`Unreleased: ${title}`);
     const to = headingAnchor(`v${version}: ${title}`);
     updated = updated
-      .replaceAll(`Unreleased: ${title}`, `v${version}: ${title}`)
+      .replaceAll(`Unreleased: ${title}`, () => `v${version}: ${title}`)
       .replaceAll(`#${from})`, `#${to})`);
     anchors.push({ from, to });
   }
