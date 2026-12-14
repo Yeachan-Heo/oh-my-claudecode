@@ -291,7 +291,10 @@ jobs:
           set -e
           test "$(echo '{}' | env OMC_CLI_SKIP_PARSE=1 node bridge/cli.cjs --hook=stop-continuation)" = '{"continue":true}'
           test "$(echo '{}' | env -u OMC_CLI_SKIP_PARSE CLAUDECODE=1 node bridge/cli.cjs --hook=stop-continuation)" = '{"continue":true}'
-          echo "claude-agent-sdk references in bridge/cli.cjs: $(grep -c claude-agent-sdk bridge/cli.cjs || true)"
+          # Baseline on origin/dev bridge/cli.cjs is 2 lines. The hook path imports no SDK module, so the count must not grow.
+          sdk_refs=$(grep -c claude-agent-sdk bridge/cli.cjs || true)
+          echo "claude-agent-sdk references in bridge/cli.cjs: $sdk_refs"
+          test "$sdk_refs" -le 2
 
       - name: Verify bridge omits retired merge-readiness tools
         run: |
