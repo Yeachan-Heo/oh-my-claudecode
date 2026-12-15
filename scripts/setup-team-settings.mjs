@@ -1,4 +1,5 @@
 import { readFileSync, writeFileSync } from 'node:fs';
+import process from 'node:process';
 import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
 
 hardenWindowsExeSearch();
@@ -20,7 +21,8 @@ function requireObject(value) {
 }
 requireObject(settings);
 if (mode === undefined) {
-  if (settings.env !== undefined) requireObject(settings.env);
+  settings.env ??= {};
+  requireObject(settings.env);
   settings.env = { ...settings.env, CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS: '1' };
 } else {
   settings.teammateMode = mode;
