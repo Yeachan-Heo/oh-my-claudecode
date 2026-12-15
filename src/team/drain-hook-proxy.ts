@@ -81,7 +81,7 @@ needs_tracking() {
   while [ "$depth" -lt 16 ]; do
     case "$command_name" in
       # Diff helpers, textconv filters and fsmonitor can launch writers.
-      diff|diff-files|diff-index|diff-tree|show|log|status|ls-files) shell_alias=1; return 1 ;;
+      diff|diff-files|diff-index|diff-tree|show|log|status|ls-files) shell_alias=complex; return 1 ;;
       config|rev-parse|for-each-ref|show-ref) return 1 ;;
       pack-refs|update-ref|symbolic-ref|replace|reset|checkout|switch|merge|commit|branch|worktree|rebase|cherry-pick|revert|pull|fetch|push|tag|notes|stash|am) return 0 ;;
     esac
@@ -196,7 +196,7 @@ if [ "$shell_alias" != 0 ]; then
   # Put the shim there so each child selects tracking independently.
   export OMC_DRAIN_GIT_PATH="$PATH"
   export OMC_DRAIN_EXEC_PATH="$(git --exec-path)"
-  # Absolute children of a shell function bypass the shim. Restore the
+  # Absolute children of shell functions and read helpers bypass the shim. Restore the
   # repository-scoped include; shimmed children strip it on entry.
   if [ "$shell_alias" = complex ]; then
     export GIT_CONFIG_PARAMETERS="\${GIT_CONFIG_PARAMETERS:+$GIT_CONFIG_PARAMETERS }"${hookScope}
@@ -249,7 +249,7 @@ exec git "$@"
   cat > "$input" || exit 1
   # Drivers inherit the proxy but can bypass the hook's git shim.
   case "\${GIT_TRACE2_PARENT_NAME##*/}" in
-    pack-refs|update-ref|branch) OMC_DRAIN_WRITER=\${GIT_TRACE2_PARENT_NAME##*/} ;;
+    pack-refs|update-ref|branch|tag) OMC_DRAIN_WRITER=\${GIT_TRACE2_PARENT_NAME##*/} ;;
   esac
   # A loose-only deletion aborts Git's inner packed transaction while
   # retaining the store lock for the outer transaction. Verify also emits
@@ -361,10 +361,11 @@ exec git "$@"
       refs/*:0*)
         packed=$(git rev-parse --git-path packed-refs) || exit 1
         # branch -D and tag -d prepare the packed store even for loose-only refs.
-        # Require the branch/tag writer and its loose lock, not just a zero new
-        # OID: a verify transaction can coexist with another writer's lock.
+        # Git 2.43 can prepare the packed pair before taking the loose lock.
+        # Restrict that evidence to deletion commands: update-ref can also
+        # report a zero new OID for verify while another writer holds the pair.
         if { [ "$OMC_DRAIN_WRITER" = branch ] || [ "$OMC_DRAIN_WRITER" = tag ]; } &&
-           [ -f "$path" ] && [ -f "$packed.lock" ]; then
+           [ -f "$packed.lock" ] && { [ -f "$path" ] || [ -f "$packed.new" ]; }; then
           pin "$packed.lock" packed-refs.lock
           # Some Git versions already discarded the unchanged replacement.
           pin "$packed.new" packed-refs.new

@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { existsSync, readdirSync, readFileSync, renameSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { execFileSync } from 'node:child_process';
 
@@ -7,6 +7,7 @@ import type { GitFixture } from './helpers/git-fixture.js';
 import { createMergeFixture } from './helpers/merge-fixture.js';
 import type { OrchestratorConfig } from '../merge-orchestrator.js';
 import { createDrainGit, DrainTimeout } from '../drain-git.js';
+import { installDrainHooks } from '../drain-hook-proxy.js';
 
 describe('Team drain Git helper writers', () => {
   const { setup, cleanup, start, drain, git, installGitHook } = createMergeFixture();
@@ -231,6 +232,33 @@ describe('Team drain Git helper writers', () => {
     if (replacement) expect(readFileSync(lock, 'utf8')).toBe('another writer');
     else git(target, '-c', 'core.hooksPath=/dev/null', '-c', 'filter.block.clean=cat', 'add', 'incoming.bin');
   }, 10000);
+
+  it.skipIf(process.platform === 'win32').each(['tag', 'update-ref'])(
+    'checks writer identity before pinning an early packed-only transaction (%s)', writer => {
+      const { repoRoot } = config;
+      const common = git(repoRoot, 'rev-parse', '--absolute-git-dir');
+      const scratch = join(common, 'scratch');
+      mkdirSync(scratch);
+      const ref = 'refs/tags/loose-tag';
+      git(repoRoot, 'pack-refs', '--all');
+      git(repoRoot, 'tag', 'loose-tag');
+      const packed = join(common, 'packed-refs');
+      writeFileSync(packed + '.lock', '');
+      writeFileSync(packed + '.new', readFileSync(packed));
+      // Replay Git 2.43's first prepared callback before the loose lock exists.
+      installDrainHooks(common, join(common, 'hooks'), scratch, 'HEAD', join(common, 'HEAD.lock'));
+      const proxy = readdirSync(scratch).find(name => name.startsWith('hooks-'))!;
+      const zero = '0'.repeat(40);
+      execFileSync(join(scratch, proxy, 'reference-transaction'), ['prepared'], {
+        cwd: repoRoot, input: `${zero} ${zero} ${ref}\n`,
+        env: { ...process.env, GIT_DIR: common, GIT_TRACE2_PARENT_NAME: writer, OMC_DRAIN_WRITER: writer },
+      });
+      for (const suffix of ['.lock', '.new']) {
+        const pin = join(scratch, 'packed-refs' + suffix);
+        if (writer === 'tag') expect(statSync(pin).ino).toBe(statSync(packed + suffix).ino);
+        else expect(existsSync(pin)).toBe(false);
+      }
+    });
 
   it.skipIf(process.platform !== 'linux')('reclaims packed-store locks when cancelling a loose tag deletion', async () => {
     const { repoRoot, leaderBranch } = config;

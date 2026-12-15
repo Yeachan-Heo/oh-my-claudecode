@@ -259,7 +259,7 @@ describe('Team drain Git hook configuration', () => {
   }, 10000);
 
   it.skipIf(process.platform !== 'linux').each([
-    'preview', 'driver packing', 'external diff', 'status monitor', 'ls-files monitor',
+    'preview', 'driver packing', 'external diff', 'absolute external diff', 'status monitor', 'ls-files monitor',
     'common HEAD', 'detached HEAD', 'qualified HEAD', 'foreign HEAD', 'discovered HEAD', 'delayed monitor', 'post-TERM monitor',
   ])('releases nested writer locks during %s', async mode => {
     const { repoRoot, leaderBranch } = config;
@@ -273,7 +273,7 @@ describe('Team drain Git hook configuration', () => {
     const preview = mode === 'preview' || packing;
     const foreign = mode === 'foreign HEAD';
     const lock = join(repoRoot, packing ? '.git/refs/tags/probe.lock' : '.git/HEAD.lock');
-    const ref = packing ? 'refs/tags/probe' : preview || mode === 'external diff' || mode.endsWith(' monitor')
+    const ref = packing ? 'refs/tags/probe' : preview || mode.endsWith('external diff') || mode.endsWith(' monitor')
       ? 'refs/heads/bookkeeping' : foreign ? `refs/heads/${leaderBranch}` : mode === 'qualified HEAD' ? 'main-worktree/HEAD' : 'HEAD';
     if (preview) {
       writeFileSync(join(repoRoot, '.git/info/attributes'), 'both.txt merge=probe\n');
@@ -287,8 +287,9 @@ describe('Team drain Git hook configuration', () => {
       vi.stubEnv('MONITOR', monitor);
       const probe = mode === 'status monitor' ? 'status --porcelain' : 'ls-files --modified';
       installGitHook('post-index-change', `git -c core.fsmonitor="$MONITOR" ${probe}`);
-    } else if (mode === 'external diff') {
-      const helper = installGitHook('diff-helper', `exec git update-ref ${ref} HEAD`);
+    } else if (mode.endsWith('external diff')) {
+      const executable = mode === 'external diff' ? 'git' : git(repoRoot, '-c', 'alias.locate=!command -v git', 'locate');
+      const helper = installGitHook('diff-helper', `exec "${executable}" update-ref ${ref} HEAD`);
       git(repoRoot, 'config', 'diff.external', helper);
       installGitHook('post-index-change', 'git diff --cached --ext-diff HEAD');
     } else if (mode === 'discovered HEAD') {
