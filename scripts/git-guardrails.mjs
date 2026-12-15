@@ -195,12 +195,24 @@ function foldLiteralIndexes(tokens) {
   return result;
 }
 
-function normalizePowerShell(command, depth = 0, argumentPosition = false) {
+// Peel only whole enclosing groups. The leading space puts the
+// tokenizer in argument position without treating sibling groups as one.
+function unwrapPowerShellGroups(body, depth) {
+  for (let level = depth + 1; body.startsWith('('); level++) {
+    const nested = tokenizePowerShell(` ${body}`, true)[1];
+    if (nested?.kind !== 'group' || nested.text !== body) break;
+    if (level >= 32) throw new RangeError(TOO_DEEP_LABEL);
+    body = body.slice(1, -1).trim();
+  }
+  return body;
+}
+
+function normalizePowerShell(command, depth = 0, argumentPosition = false, legacy = false) {
   // Never turn executable subexpressions into literal text at the recursion cap.
   if (depth >= 32) throw new RangeError(TOO_DEEP_LABEL);
-  const expression = body => normalizePowerShell(body, depth + 1);
+  const expression = (body, asArgument = false) => normalizePowerShell(body, depth + 1, asArgument, legacy);
   const interpolate = body => {
-    const parts = tokenizePowerShell(body).filter(part =>
+    const parts = tokenizePowerShell(unwrapPowerShellGroups(body.trim(), depth)).filter(part =>
       part.kind !== 'comment' && !(part.kind === 'code' && /^[\s;]*$/.test(part.text)));
     // Splice one quoted value into the same Bash word. Keep actual pipelines
     // in a substitution so the walker still checks their commands.
@@ -219,17 +231,10 @@ function normalizePowerShell(command, depth = 0, argumentPosition = false) {
       const subexpression = text.startsWith('$(');
       let body = text.slice(array || subexpression ? 2 : 1, -1).trim();
       // The collection after "in" runs as a pipeline, not as loop-variable arguments.
-      if (text.startsWith('(') && previous?.kind === 'code' && /(?:^|[;{}\n])\s*foreach\s*$/i.test(previous.text)) {
+      if (text.startsWith('(') && previous?.kind === 'code' && /(?:^|[;{}\n])\s*(?::[\p{L}\p{Nd}_-]+\s+)?foreach\s*$/iu.test(previous.text)) {
         body = body.replace(/^\$(?:[\p{L}\p{Nd}_:]+|\{[^{}]+\})\s+in\s+/iu, '');
       }
-      // Peel only whole enclosing groups. The leading space puts the
-      // tokenizer in argument position without treating sibling groups as one.
-      for (let level = depth + 1; body.startsWith('('); level++) {
-        const nested = tokenizePowerShell(` ${body}`, true)[1];
-        if (nested?.kind !== 'group' || nested.text !== body) break;
-        if (level >= 32) throw new RangeError(TOO_DEEP_LABEL);
-        body = body.slice(1, -1).trim();
-      }
+      body = unwrapPowerShellGroups(body, depth);
       const collectsOutput = array || subexpression;
       const parts = foldLiteralIndexes(tokenizePowerShell(body, true, collectsOutput)).filter(part => part.kind !== 'comment');
       // Empty arrays contribute no native arguments, not a placeholder word.
@@ -257,9 +262,9 @@ function normalizePowerShell(command, depth = 0, argumentPosition = false) {
             if (typeof item === 'string') return arrayNumber.test(item) ? item : normalizeVariable(item);
             // Preserve argument context when reparsing a bare group at offset zero.
             if (item.kind === 'group' && item.text.startsWith('(')) {
-              return normalizePowerShell(` ${item.text}`, depth + 1, argumentPosition).slice(1);
+              return expression(` ${item.text}`, argumentPosition).slice(1);
             }
-            return normalizePowerShell(item.text, depth + 1, argumentPosition);
+            return expression(item.text, argumentPosition);
           });
         // At a pipeline start (including an assignment RHS), the array is
         // data. Keep substitutions visible without inventing a command.
@@ -345,6 +350,7 @@ function normalizePowerShell(command, depth = 0, argumentPosition = false) {
   return parts.map((part, index) => {
     const value = normalizePart(part, parts[index - 1]);
     if (part.kind !== 'code') {
+      if (legacy && argumentPosition && (value === "''" || value === '""')) return '';
       argumentPosition = true;
     } else {
       let i = value.length - 1;
@@ -1330,6 +1336,12 @@ async function main() {
     const command = commandFromPayload(payload);
     if (!command) process.exit(0);
     label = destructiveCommandLabel(command);
+    // The hook cannot know the native binding mode. Inspect both forms:
+    // legacy drops empty arguments, while modern PowerShell preserves them.
+    if (!label && payload.tool_name === 'PowerShell' && /''|""/.test(command)) {
+      const legacy = normalizePowerShell(payload.tool_input.command, 0, false, true);
+      if (legacy !== command) label = destructiveCommandLabel(legacy);
+    }
   } catch (error) {
     if (!(error instanceof RangeError && error.message === TOO_DEEP_LABEL)) throw error;
     label = TOO_DEEP_LABEL;
