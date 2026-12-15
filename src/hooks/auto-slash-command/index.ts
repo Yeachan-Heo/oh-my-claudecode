@@ -51,6 +51,8 @@ const sessionProcessedCommands = new Set<string>();
 
 /**
  * Create auto slash command hook handlers
+ *
+ * @deprecated No replacement; removal in the next major.
  */
 export function createAutoSlashCommandHook() {
   return {
@@ -146,6 +148,8 @@ export function createAutoSlashCommandHook() {
 
 /**
  * Process a prompt for slash command expansion (simple utility function)
+ *
+ * @deprecated No replacement; removal in the next major.
  */
 export function processSlashCommand(prompt: string): AutoSlashCommandResult {
   const hook = createAutoSlashCommandHook();
