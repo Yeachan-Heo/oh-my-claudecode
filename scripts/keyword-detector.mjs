@@ -2268,7 +2268,7 @@ const OMC_RU_SELF = '(?:сам|сама|сами|самостоятельно|а
 const OMC_RU_WHOLE = '(?:целиком|полностью|от\\s+начала\\s+до\\s+конца|от\\s+а\\s+до\\s+я|от\\s+и\\s+до|с\\s+нуля\\s+до\\s+(?:конца|результата|релиза|прода|деплоя))';
 const OMC_RU_BUILD_IMP = '(?:сделай|делай|реализуй|собери|построй|напиши|запили|разработай|создай)(?:те)?';
 const OMC_RU_MODE_NAMES = '(?:ральф\\p{L}*|ralph|автопилот\\p{L}*|autopilot|ралплан\\p{L}*|ralplan|ultragoal|ультраго[аоу]?л\\p{L}*|ультрацел\\p{L}*|ultrawork|deep[\\s-]interview|дип[\\s-]?интервью|omc|омс)';
-const OMC_RU_CANCEL_VERB = '(?:стоп|останови(?:те)?|отмени(?:те)?|выключи(?:те)?|выключай(?:те)?|отключи(?:те)?|отключай(?:те)?|прекрати(?:те)?|заверши(?:те)?|сбрось(?:те)?|сбрасывай(?:те)?|выруби(?:те)?|убери(?:те)?|сними(?:те)?|заглуши(?:те)?|отмена|хватит)';
+const OMC_RU_CANCEL_VERB = '(?:стоп|останови(?:те)?|отмени(?:те)?|выключи(?:те)?|выключай(?:те)?|отключи(?:те)?|отключай(?:те)?|прекрати(?:те)?|заверши(?:те)?|сбрось(?:те)?|сбрасывай(?:те)?|выруби(?:те)?|убери(?:те)?|сними(?:те)?|заглуши(?:те)?|хватит)';
 // «режим» as the object of a cancel verb, not «режим отладки» or «тёмный режим».
 const OMC_RU_MODE_WORD = `режим\\p{L}*›(?=\\s*(?:$|[.,!?;:)\\n—–-]|(?:и|а|но|пожалуйста|плиз|сейчас|срочно|немедленно|уже|тоже|целиком|полностью|все|${OMC_RU_MODE_NAMES})›))`;
 const OMC_RU_PLAN = '(?:план|спланир|распланир|планир)\\p{L}*';
@@ -2297,7 +2297,7 @@ const OMC_RU_LABEL_LEAD = omcRuRe('^\\s*(?:(?:вот|итак|ок|окей|ла
 const OMC_RU_CONTENT_VERBS = 'напиши|перепиши|допиши|дополни|опиши|проанализируй|посчитай|подсчитай|рассчитай|добавь|укажи|составь|подготовь|расшифруй|переведи|сформулируй|придумай|отредактируй|сократи|перескажи|резюмируй|вставь|впиши|пропиши|прочитай|прочти|оформи';
 function omcRuContentVeto(...ownVerbs) {
   const verbs = OMC_RU_CONTENT_VERBS.split('|').filter((verb) => !ownVerbs.includes(verb));
-  return omcRuRe(`‹(?:translate|(?:${verbs.join('|')})(?:те)?)›`, 'u');
+  return omcRuRe(`‹(?:(?:${verbs.join('|')})(?:те)?|translate(?:\\s+§){0,8}?\\s+(?:to|into)\\s+english)›`, 'u');
 }
 const OMC_RU_CONTENT_VETO = omcRuContentVeto();
 const OMC_RU_COMMAND = {
@@ -2334,6 +2334,7 @@ const OMC_RU_TRIGGERS = [
   { mode: 'cancel', kind: 'imperative', re: omcRuRe(`‹${OMC_RU_CANCEL_VERB}\\s+(?:(?:этот|текущий|активный|все|любой|омс|omc)\\s+)?${OMC_RU_MODE_WORD}`) },
   { mode: 'cancel', kind: 'imperative', re: omcRuRe(`‹(?:выйди|выйдите|выходи)\\s+из\\s+(?:(?:этого|текущего|всех)\\s+)?${OMC_RU_MODE_WORD}`) },
   { mode: 'cancel', kind: 'imperative', re: omcRuRe(`‹${OMC_RU_CANCEL_VERB}\\s+${OMC_RU_MODE_NAMES}›`) },
+  { mode: 'cancel', kind: 'imperative', standalone: true, re: omcRuRe('‹отмена›(?=\s*(?:$|[.,!?;:)\n—–-]|(?:пожалуйста|плиз)›))') },
 
   { mode: 'ralph', kind: 'imperative', re: omcRuRe(`‹${OMC_RU_FINISH_IMP}(?:${OMC_RU_GAP}§){0,4}?${OMC_RU_GAP}${OMC_RU_END_TARGET}`) },
   { mode: 'ralph', kind: 'imperative', re: omcRuRe(`‹${OMC_RU_END_NOUN}(?:\\s+§){0,2}?\\s+${OMC_RU_FINISH_IMP}›`) },
@@ -2342,7 +2343,7 @@ const OMC_RU_TRIGGERS = [
   { mode: 'ralph', kind: 'phrase+imp', re: omcRuRe('‹(?:не\\s+останавливаясь|без\\s+останов\\p{L}*)›') },
   { mode: 'ralph', kind: 'command', ...OMC_RU_COMMAND.victory, re: omcRuRe('‹до\\s+победного›') },
   { mode: 'ralph', kind: 'imperative', re: omcRuRe(`‹доде(?:лай|лывай)(?:те)?${OMC_RU_GAP}все›`) },
-  { mode: 'ralph', kind: 'imperative', re: omcRuRe('‹(?:работай|продолжай|продолжи|итерируй|крути|долби|копай|чини|фикси|повторяй|гоняй|дорабатывай)(?:те)?›[^.!?\\n]{0,60}‹пока(?:\\s+§){0,4}?\\s+не›') },
+  { mode: 'ralph', kind: 'imperative', re: omcRuRe('‹(?:работай|продолжай|продолжи|итерируй|крути|долби|копай|чини|фикси|повторяй|гоняй|дорабатывай)(?:те)?›[^.!?;:\\n…]{0,60}‹пока(?:\\s+§){0,4}?\\s+не›') },
   { mode: 'ralph', kind: 'name', re: omcRuRe('‹ральф\\p{L}*›(?!\\s+лорен)') },
 
   { mode: 'autopilot', kind: 'command', ...OMC_RU_COMMAND.turnkey, re: omcRuRe(`‹под\\s+ключ›(?!\\s*[\`'"«]|\\s+[\\p{L}\\p{N}-]*[_.$/\\d])`) },
@@ -2459,6 +2460,8 @@ function omcRuIsActionable(text, index, length, trigger, quoted) {
     return false;
   }
   if (trigger.clause && !trigger.clause.every((pattern) => pattern.test(clauseText))) return false;
+  if (trigger.standalone && text.slice(clause.from, index).trim() &&
+      !OMC_RU_LABEL_LEAD.test(text.slice(clause.from, index))) return false;
   switch (trigger.kind) {
     case 'infinitive': {
       if (!before.trim()) return true;
@@ -2471,8 +2474,13 @@ function omcRuIsActionable(text, index, length, trigger, quoted) {
     }
     case 'name': {
       const verb = OMC_RU_IMPERATIVE_PATTERN.exec(before);
+      const prefix = OMC_RU_NAME_PREFIX.exec(before);
+      const negatedPrefix = !!prefix && (
+        OMC_RU_NEGATED_BEFORE.test(before.slice(0, prefix.index)) ||
+        /(?:^|[^\p{L}\p{N}_])(?:не|нет|без)\s+через(?:\s+режим\p{L}*)?\s+$/u.test(before)
+      );
       if (OMC_RU_ACTIVATION_BEFORE.test(before) ||
-          (OMC_RU_NAME_PREFIX.test(before) && verb && !OMC_RU_NEGATED_BEFORE.test(before.slice(0, verb.index)))) return true;
+          (prefix && verb && !OMC_RU_NEGATED_BEFORE.test(before.slice(0, verb.index)) && !negatedPrefix)) return true;
       const suffix = text.slice(end, end + OMC_RU_SPAN_LIMIT);
       if (text.slice(sentence.from, index).trim() || !/^\s*[:,—–]\s*\S/u.test(suffix)) return false;
       const request = suffix.replace(/^\s*[:,—–]\s*/u, '').split('\n', 1)[0];

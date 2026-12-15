@@ -226,6 +226,18 @@ describe.each([SCRIPT_PATH, TEMPLATE_PATH])('Russian routing in %s', (path) => {
     'ralph: напиши, как он работает',
     'напиши сообщение: сделай целиком сам',
     'autopilot: сравни ralph и autopilot',
+    'сделай это не через автопилот',
+    'сделай это не в режиме автопилота',
+    'сделай это не через режим автопилота',
+    'работай над API; тесты пока не запускай',
+    'отмена ральфа прошла успешно',
+    'отмена режима прошла успешно',
+    'произошла отмена',
+    'не довести до конца',
+    'переведи: довести до конца',
+    'переведи: можешь целиком сам?',
+    'не го до победного',
+    'переведи: го до победного',
   ])('ignores non-commands: %s', (prompt) => {
     expect(detectedModes(prompt, path)).toEqual([]);
   });
@@ -265,6 +277,13 @@ describe.each([SCRIPT_PATH, TEMPLATE_PATH])('Russian routing in %s', (path) => {
     ['autopilot: напиши пример, как использовать API', 'AUTOPILOT'],
     ['доведи, пожалуйста, до конца', 'RALPH'],
     ['доведи, плиз до конца', 'RALPH'],
+    ['В функции translate() ошибка, стоп режим', 'CANCEL'],
+    ['сделай это через автопилот', 'AUTOPILOT'],
+    ['отмена', 'CANCEL'],
+    ['отмена, пожалуйста', 'CANCEL'],
+    ['довести до конца', 'RALPH'],
+    ['можешь целиком сам?', 'AUTOPILOT'],
+    ['го до победного', 'RALPH'],
   ])('preserves explicit tasks: %s', (prompt, mode) => {
     expect(detectedModes(prompt, path)).toEqual([mode]);
   });
