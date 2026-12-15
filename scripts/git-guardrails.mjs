@@ -136,6 +136,7 @@ const isNullVariable = token => /^\$(?:null|\{null\})$/i.test(token);
 const interpolateVariable = token => isNullVariable(token) ? '' : normalizeVariable(token);
 const assignedForeachHeader = new RegExp(`${powerShellAssignment}\\s*foreach\\s*$`, 'iu');
 const isBareBoundary = char => !char || /[\s;|&(){}<>=,]/.test(char);
+const isWordFragment = part => ['single', 'double', 'here-single', 'here-double', 'group'].includes(part?.kind);
 function decodePowerShellEscape(escaped) {
   if (escaped.length === 1) return PS_ESCAPES[escaped] ?? escaped;
   const point = Number.parseInt(escaped.slice(2, -1), 16);
@@ -224,7 +225,7 @@ function normalizePowerShell(command, depth = 0, argumentPosition = false, legac
     return `$(${expression(body)})`;
   };
   const blocks = [];
-  function normalizePart({ kind, text, closed }, previous) {
+  function normalizePart({ kind, text, closed }, previous, next) {
     if (kind === 'native') return nativeArguments(text);
     if (kind === 'group') {
       // A quoted value is one literal argument. A pipeline also supplies one
@@ -311,7 +312,11 @@ function normalizePowerShell(command, depth = 0, argumentPosition = false, legac
       if (token === '$$') return token;
       if (isNullVariable(token)) {
         const end = offset + token.length;
-        return isBareBoundary(part[offset - 1]) && isBareBoundary(part[end]) ? token : '';
+        const before = offset > 0 ? part[offset - 1] : previous;
+        const after = end < part.length ? part[end] : next;
+        const standalone = (typeof before === 'string' ? isBareBoundary(before) : !isWordFragment(before))
+          && (typeof after === 'string' ? isBareBoundary(after) : !isWordFragment(after));
+        return standalone ? token : '';
       }
       if (token.startsWith('${')) return normalizeVariable(token);
       if (token === '$') return quoteDoubleLiteral(token);
@@ -358,7 +363,7 @@ function normalizePowerShell(command, depth = 0, argumentPosition = false, legac
     else parts.push(part);
   }
   return parts.map((part, index) => {
-    const value = normalizePart(part, parts[index - 1]);
+    const value = normalizePart(part, parts[index - 1], parts[index + 1]);
     if (part.kind !== 'code') {
       if (legacy && argumentPosition && (value === "''" || value === '""')) return '';
       argumentPosition = true;
