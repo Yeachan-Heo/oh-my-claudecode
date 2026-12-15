@@ -657,7 +657,6 @@ describe('run.cjs trusted hook Worker selection', () => {
     const target = join(root, 'scripts', 'session-end.mjs');
     const outside = join(tmpDir, 'outside', 'scripts', 'session-end.mjs');
     createTrustedPlugin(root, { 'session-end.mjs': 'export async function runSessionEndHook() {}' }, 'SessionEnd');
-    writeFileSync(join(root, 'scripts', 'wiki-session-end.mjs'), 'export async function runWikiSessionEndHook() {}');
     mkdirSync(join(tmpDir, 'outside', 'scripts'), { recursive: true });
     writeFileSync(outside, 'export async function runSessionEndHook() {}');
     const probe = `
@@ -682,7 +681,6 @@ describe('run.cjs trusted hook Worker selection', () => {
     const outside = join(tmpDir, 'outside-session-end.mjs');
     createTrustedPlugin(root, {
       'session-end.mjs': 'export async function runSessionEndHook() {}',
-      'wiki-session-end.mjs': 'export async function runWikiSessionEndHook() {}',
     }, 'SessionEnd');
     writeFileSync(outside, 'export async function runSessionEndHook() {}');
     rmSync(target);

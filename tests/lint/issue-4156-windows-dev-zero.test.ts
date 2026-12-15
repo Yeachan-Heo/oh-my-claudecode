@@ -80,8 +80,8 @@ describe('issue #4156: Windows file identity comparison (dev=0 from lstat)', () 
     expect(functionBody).toContain('sameFileIdentity(current, expectedIdentity)');
   });
 
-  it('templates/hooks/lib/atomic-write.mjs has sameFileIdentity helper', () => {
-    const filePath = join(root, 'templates', 'hooks', 'lib', 'atomic-write.mjs');
+  it('scripts/lib/atomic-write.mjs has sameFileIdentity helper', () => {
+    const filePath = join(root, 'scripts', 'lib', 'atomic-write.mjs');
     const content = readFileSync(filePath, 'utf8');
 
     // Check for the sameFileIdentity function
@@ -100,8 +100,8 @@ describe('issue #4156: Windows file identity comparison (dev=0 from lstat)', () 
     expect(content).toContain('return a.dev === b.dev');
   });
 
-  it('templates/hooks/lib/atomic-write.mjs sameFile uses sameFileIdentity', () => {
-    const filePath = join(root, 'templates', 'hooks', 'lib', 'atomic-write.mjs');
+  it('scripts/lib/atomic-write.mjs sameFile uses sameFileIdentity', () => {
+    const filePath = join(root, 'scripts', 'lib', 'atomic-write.mjs');
     const content = readFileSync(filePath, 'utf8');
 
     // Find the sameFile function
@@ -220,8 +220,8 @@ describe('issue #4156: Windows file identity comparison (dev=0 from lstat)', () 
     expect(sameFileFunctionBody).toContain('sameFileIdentity(actual, expected)');
   });
 
-  it('templates/hooks/lib/atomic-write.mjs has sameFileIdentity with Windows handling', () => {
-    const filePath = join(root, 'templates', 'hooks', 'lib', 'atomic-write.mjs');
+  it('scripts/lib/atomic-write.mjs has sameFileIdentity with Windows handling', () => {
+    const filePath = join(root, 'scripts', 'lib', 'atomic-write.mjs');
     const content = readFileSync(filePath, 'utf8');
 
     const functionStart = content.indexOf('function sameFileIdentity(a, b)');

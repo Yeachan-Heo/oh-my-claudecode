@@ -48,6 +48,7 @@ function debugLog(...args: unknown[]): void {
 
 /**
  * Check if a part has non-empty text content
+ * @deprecated no replacement; removal in the next major
  */
 export function hasTextContent(part: MessagePart): boolean {
   if (part.type === 'text') {
@@ -59,6 +60,7 @@ export function hasTextContent(part: MessagePart): boolean {
 
 /**
  * Check if a part is a tool-related part
+ * @deprecated no replacement; removal in the next major
  */
 export function isToolPart(part: MessagePart): boolean {
   return TOOL_PART_TYPES.has(part.type);
@@ -67,6 +69,7 @@ export function isToolPart(part: MessagePart): boolean {
 /**
  * Check if message parts contain valid content
  * Valid content = non-empty text OR tool parts
+ * @deprecated no replacement; removal in the next major
  */
 export function hasValidContent(parts: MessagePart[]): boolean {
   return parts.some((part) => hasTextContent(part) || isToolPart(part));
@@ -74,6 +77,7 @@ export function hasValidContent(parts: MessagePart[]): boolean {
 
 /**
  * Sanitize a single message to ensure it has valid content
+ * @deprecated no replacement; removal in the next major
  */
 export function sanitizeMessage(
   message: MessageWithParts,
@@ -155,6 +159,7 @@ export function sanitizeMessage(
 
 /**
  * Sanitize all messages in the input
+ * @deprecated no replacement; removal in the next major
  */
 export function sanitizeMessages(
   input: EmptyMessageSanitizerInput,
@@ -191,6 +196,7 @@ export function sanitizeMessages(
  *
  * This hook ensures all messages have valid content before being sent to the API.
  * It should be called at the last stage of message processing.
+ * @deprecated no replacement; removal in the next major
  */
 export function createEmptyMessageSanitizerHook(config?: EmptyMessageSanitizerConfig) {
   debugLog('createEmptyMessageSanitizerHook called', { config });
