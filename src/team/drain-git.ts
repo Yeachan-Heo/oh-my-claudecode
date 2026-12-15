@@ -6,7 +6,7 @@ import { currentStrictProcessStartIdentity } from './team-owner-epoch.js';
 import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import {
   copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync,
-  opendirSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync,
+  opendirSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync,
 } from 'node:fs';
 import { hostname } from 'node:os';
 import { basename, dirname, join, resolve, sep } from 'node:path';
@@ -147,12 +147,10 @@ function releaseRefPins(scratch: string, deadline: number, dir = dirname(scratch
 
 // Fetch during pack transfer and nested add during filtering hold locks
 // before any hook can pin them. Require a writable descriptor in our Git group.
-function captureOpenLock(scratch: string, group: number, name: 'shallow.lock' | 'index.lock'): void {
+function captureOpenLocks(scratch: string, group: number): void {
   if (process.platform !== 'linux') return;
   try {
-    const lock = join(commonDir(dirname(scratch)), name);
-    const target = lstatSync(lock, { bigint: true, throwIfNoEntry: false });
-    if (!target?.isFile() || !target.ino) return;
+    const common = realpathSync(commonDir(dirname(scratch)));
     for (const id of readdirSync('/proc')) {
       if (!/^\d+$/.test(id)) continue;
       const proc = `/proc/${id}`;
@@ -161,15 +159,24 @@ function captureOpenLock(scratch: string, group: number, name: 'shallow.lock' | 
         if (Number(stat.slice(stat.lastIndexOf(')') + 2).split(' ')[2]) !== group ||
             readFileSync(`${proc}/comm`, 'utf8').trim() !== 'git') continue;
         for (const fd of readdirSync(`${proc}/fd`)) {
+          // Discover linked indexes from descriptors without scanning every worktree.
+          const lock = readlinkSync(`${proc}/fd/${fd}`);
+          if (!lock.startsWith(common + sep)) continue;
+          const path = lock.slice(common.length + 1);
+          if (path !== 'shallow.lock' && path !== 'index.lock' &&
+              !/^worktrees\/[^/]+\/index\.lock$/.test(path)) continue;
+          if (checkoutFile(common, path) !== lock) continue;
+          const target = lstatSync(lock, { bigint: true, throwIfNoEntry: false });
+          if (!target?.isFile() || !target.ino) continue;
           const open = statSync(`${proc}/fd/${fd}`, { bigint: true, throwIfNoEntry: false });
           if (open?.ino !== target.ino || open.dev !== target.dev) continue;
           const flags = /^flags:\s+([0-7]+)/m.exec(readFileSync(`${proc}/fdinfo/${fd}`, 'utf8'));
           if (!flags || !(parseInt(flags[1], 8) & 3)) continue;
-          const pin = join(scratch, name === 'index.lock' ? 'open-index.lock' : name);
+          const pin = join(scratch, dirname(path), path === 'shallow.lock' ? path : 'open-index.lock');
+          mkdirSync(dirname(pin), { recursive: true });
           linkSync(lock, pin);
           const pinned = lstatSync(pin, { bigint: true });
           if (pinned.ino !== target.ino || pinned.dev !== target.dev) unlinkSync(pin);
-          return;
         }
       } catch {
         // Processes may exit or deny inspection.
@@ -213,6 +220,8 @@ function releaseReservation(scratch: string, leaderLock?: string, deadline = Inf
           if (!entry.isDirectory()) continue;
           const pins = join(worktrees, entry.name);
           const dir = join(common, 'worktrees', entry.name);
+          const indexLock = checkoutFile(common, `worktrees/${entry.name}/index.lock`);
+          if (indexLock && sameFile(join(pins, 'open-index.lock'), indexLock)) unlinkSync(indexLock);
           releaseRefPins(pins, deadline, dir);
           releasePseudo(pins, dir);
         }
@@ -351,10 +360,7 @@ export function createDrainGit(deadline: number, mergerPath: string, leaderRef: 
       if (!active?.pid) return resolve('drain-timeout');
       const child = active;
       const pid = active.pid;
-      if (scratch) {
-        captureOpenLock(scratch, pid, 'shallow.lock');
-        captureOpenLock(scratch, pid, 'index.lock');
-      }
+      if (scratch) captureOpenLocks(scratch, pid);
       // Let Git remove its index lock. Hooks can close their pipes and ignore TERM,
       // so finish the group even when Git exits before the escalation timer.
       const force = () => {

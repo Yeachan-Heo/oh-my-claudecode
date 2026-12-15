@@ -17,23 +17,30 @@ describe('Team drain Git helper writers', () => {
   });
   afterEach(cleanup);
 
-  it.skipIf(process.platform !== 'linux').each([false, true])('reclaims only the nested add index lock (replacement: %s)', async replacement => {
+  it.skipIf(process.platform !== 'linux').each([
+    { checkout: 'primary', replacement: false },
+    { checkout: 'primary', replacement: true },
+    { checkout: 'linked', replacement: false },
+    { checkout: 'linked', replacement: true },
+  ])('reclaims only the nested add index lock ($checkout, replacement: $replacement)', async ({ checkout, replacement }) => {
     const { repoRoot, leaderBranch } = config;
     const merger = join(repoRoot, '..', 'add-merger');
     git(repoRoot, 'worktree', 'add', '--force', merger, leaderBranch);
-    const lock = join(repoRoot, '.git/index.lock');
-    vi.stubEnv('MAIN_CHECKOUT', repoRoot);
-    writeFileSync(join(repoRoot, '.gitattributes'), 'incoming.bin filter=block\n');
-    writeFileSync(join(repoRoot, 'incoming.bin'), 'incoming\n');
+    const target = checkout === 'primary' ? repoRoot : join(repoRoot, '..', 'add-linked');
+    if (checkout === 'linked') git(repoRoot, 'worktree', 'add', '--detach', target, leaderBranch);
+    const lock = join(git(target, 'rev-parse', '--absolute-git-dir'), 'index.lock');
+    vi.stubEnv('TARGET_CHECKOUT', target);
+    writeFileSync(join(target, '.gitattributes'), 'incoming.bin filter=block\n');
+    writeFileSync(join(target, 'incoming.bin'), 'incoming\n');
     git(repoRoot, 'config', 'filter.block.clean', 'touch ready; kill -STOP "$PPID"; sleep 60');
     installGitHook('post-index-change', [
       'unset $(git rev-parse --local-env-vars)',
-      'exec git -C "$MAIN_CHECKOUT" add --all',
+      'exec git -C "$TARGET_CHECKOUT" add --all',
     ].join('\n'));
     const runner = createDrainGit(Date.now() + 2500, merger, `refs/heads/${leaderBranch}`);
     try {
       await expect(runner.git(merger, 'read-tree', 'HEAD')).rejects.toBeInstanceOf(DrainTimeout);
-      expect(existsSync(join(repoRoot, 'ready'))).toBe(true);
+      expect(existsSync(join(target, 'ready'))).toBe(true);
       expect(existsSync(lock)).toBe(true);
       if (replacement) {
         renameSync(lock, lock + '.old');
@@ -43,7 +50,7 @@ describe('Team drain Git helper writers', () => {
       await runner.dispose();
     }
     if (replacement) expect(readFileSync(lock, 'utf8')).toBe('another writer');
-    else git(repoRoot, '-c', 'core.hooksPath=/dev/null', '-c', 'filter.block.clean=cat', 'add', 'incoming.bin');
+    else git(target, '-c', 'core.hooksPath=/dev/null', '-c', 'filter.block.clean=cat', 'add', 'incoming.bin');
   }, 10000);
 
   it.skipIf(process.platform !== 'linux')('releases a ref owned by an upload-pack helper during fetch', async () => {
