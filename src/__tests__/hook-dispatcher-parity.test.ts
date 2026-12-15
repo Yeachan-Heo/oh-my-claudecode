@@ -61,7 +61,7 @@ const expectedDivergences: Record<string, (script: unknown, dispatcher: unknown)
   'keyword-detector: OMC_JEV=off': quietOutput,
   'keyword-detector: OMC_JEV=task-size:active': quietOutput,
   'keyword-detector: OMC_JEV=skill-trigger:active': quietOutput,
-  // The script routes autopilot directly; the dispatcher requires scoping.
+  // The script routes an unscoped autopilot prompt directly; the dispatcher requires scoping.
   'keyword-detector: autopilot keyword': directVsGated('autopilot'),
   // Since #5506 both paths gate an underspecified ralph prompt to ralplan, but the script emits the full skill context.
   'keyword-detector: ralph keyword': gatedParity('ralph', 'ralplan'),

@@ -4,14 +4,12 @@
 
 ## Table of Contents
 1. [Notepad Wisdom System](#notepad-wisdom-system)
-2. [Delegation Categories](#delegation-categories)
-3. [Directory Diagnostics](#directory-diagnostics)
-4. [Agent Templates](#agent-templates)
-5. [Autopilot](#autopilot)
-6. [lookout](#lookout)
-7. [Task List](#task-list)
-8. [Team Task Escalation Marker](#team-task-escalation-marker)
-9. [Provider Session Slots and the Pool Hold](#provider-session-slots-and-the-pool-hold)
+2. [Directory Diagnostics](#directory-diagnostics)
+3. [Autopilot](#autopilot)
+4. [lookout](#lookout)
+5. [Task List](#task-list)
+6. [Team Task Escalation Marker](#team-task-escalation-marker)
+7. [Provider Session Slots and the Pool Hold](#provider-session-slots-and-the-pool-hold)
 
 ---
 
@@ -23,93 +21,6 @@ Plan-scoped knowledge capture for agents executing tasks. Each plan gets its own
 - **decisions.md**: Architectural choices and rationales
 - **issues.md**: Problems and blockers
 - **problems.md**: Technical debt and gotchas
-
----
-
-## Delegation Categories
-
-Semantic task classification that automatically determines model tier, temperature, and thinking budget.
-
-### Available Categories
-
-| Category | Tier | Temp | Thinking | Use For |
-|----------|------|------|----------|---------|
-| `visual-engineering` | HIGH | 0.7 | high | UI/UX, frontend, design systems |
-| `ultrabrain` | HIGH | 0.3 | max | Complex reasoning, architecture, debugging |
-| `artistry` | MEDIUM | 0.9 | medium | Creative solutions, brainstorming |
-| `quick` | LOW | 0.1 | low | Simple lookups, basic operations |
-| `writing` | MEDIUM | 0.5 | medium | Documentation, technical writing |
-| `unspecified-low` | LOW | 0.1 | low | Default for simple tasks |
-| `unspecified-high` | HIGH | 0.5 | high | Default for complex tasks |
-
-### Core Functions
-
-```typescript
-// Resolve category configuration
-resolveCategory(category: DelegationCategory): ResolvedCategory
-
-// Auto-detect from prompt
-detectCategoryFromPrompt(taskPrompt: string): DelegationCategory | null
-
-// Get category with context
-getCategoryForTask(context: CategoryContext): ResolvedCategory
-
-// Enhance prompt with category guidance
-enhancePromptWithCategory(taskPrompt: string, category: DelegationCategory): string
-
-// Individual accessors
-getCategoryTier(category: DelegationCategory): ComplexityTier
-getCategoryTemperature(category: DelegationCategory): number
-getCategoryThinkingBudget(category: DelegationCategory): ThinkingBudget
-getCategoryThinkingBudgetTokens(category: DelegationCategory): number
-getCategoryPromptAppend(category: DelegationCategory): string
-```
-
-### Types
-
-```typescript
-export type DelegationCategory =
-  | 'visual-engineering'
-  | 'ultrabrain'
-  | 'artistry'
-  | 'quick'
-  | 'writing'
-  | 'unspecified-low'
-  | 'unspecified-high';
-
-export type ThinkingBudget = 'low' | 'medium' | 'high' | 'max';
-
-export interface ResolvedCategory {
-  category: DelegationCategory;
-  tier: ComplexityTier;
-  temperature: number;
-  thinkingBudget: ThinkingBudget;
-  description: string;
-  promptAppend?: string;
-}
-
-export interface CategoryContext {
-  taskPrompt: string;
-  agentType?: string;
-  explicitCategory?: DelegationCategory;
-  explicitTier?: ComplexityTier;
-}
-```
-
-### Usage Example
-
-```typescript
-import { getCategoryForTask, enhancePromptWithCategory } from '@/features/delegation-categories';
-
-const userRequest = 'Debug the race condition in payment processor';
-
-const resolved = getCategoryForTask({ taskPrompt: userRequest });
-// resolved.category === 'ultrabrain'
-// resolved.temperature === 0.3
-
-const enhancedPrompt = enhancePromptWithCategory(userRequest, resolved.category);
-// Adds: "Think deeply and systematically. Consider all edge cases..."
-```
 
 ---
 
@@ -159,43 +70,6 @@ if (!result.success) {
 
 console.log('Build quality check passed!');
 ```
-
----
-
-## Agent Templates
-
-Standardized prompt structures for common task types.
-
-### Exploration Template
-
-For exploration, research, or search tasks.
-
-**Sections:**
-- **TASK**: What needs to be explored
-- **EXPECTED OUTCOME**: What the orchestrator expects back
-- **CONTEXT**: Background information
-- **MUST DO**: Required actions
-- **MUST NOT DO**: Constraints
-- **REQUIRED SKILLS**: Skills needed
-- **REQUIRED TOOLS**: Tools to use
-
-**Location:** `src/agents/templates/exploration-template.md`
-
-### Implementation Template
-
-For code implementation, refactoring, or modification tasks.
-
-**Sections:**
-- **TASK**: Implementation goal
-- **EXPECTED OUTCOME**: Deliverable
-- **CONTEXT**: Project background
-- **MUST DO**: Required actions
-- **MUST NOT DO**: Constraints
-- **REQUIRED SKILLS**: Skills needed
-- **REQUIRED TOOLS**: Tools to use
-- **VERIFICATION CHECKLIST**: Pre-completion checks
-
-**Location:** `src/agents/templates/implementation-template.md`
 
 ---
 

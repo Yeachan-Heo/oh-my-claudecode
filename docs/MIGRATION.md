@@ -8,9 +8,11 @@ This guide covers migrations from v4.x onward. Find your current version below.
 
 ## Table of Contents
 
+- [Unreleased: Deprecated APIs](#unreleased-deprecated-apis)
 - [Unreleased: Team Bridge Exports Removed from `oh-my-claude-sisyphus/team`](#unreleased-team-bridge-exports-removed-from-oh-my-claude-sisyphusteam)
 - [Unreleased: Host Load Gate Threshold Values](#unreleased-host-load-gate-threshold-values)
 - [Unreleased: Rule Glob Brace Alternation](#unreleased-rule-glob-brace-alternation)
+- [Unreleased: Colloquial Keyword Triggers Removed](#unreleased-colloquial-keyword-triggers-removed)
 - [Unreleased: Glossary File Rename (CONTEXT.md → GLOSSARY.md)](#unreleased-glossary-file-rename-contextmd--glossarymd)
 - [Unreleased: Shipyard Tracker Artifacts and Audit Contract v2](#unreleased-shipyard-tracker-artifacts-and-audit-contract-v2)
 - [Unreleased: SSRF Guard for IPv6 Literals](#unreleased-ssrf-guard-for-ipv6-literals)
@@ -20,6 +22,44 @@ This guide covers migrations from v4.x onward. Find your current version below.
 - [Unreleased: Team MCP Runtime Deprecation (CLI-Only)](#unreleased-team-mcp-runtime-deprecation-cli-only)
 - [Unreleased: Native Team Worktree Mode (Opt-In)](#unreleased-native-team-worktree-mode-opt-in)
 - [Unreleased: Git-less State Root Recovery](#unreleased-git-less-state-root-recovery)
+
+---
+
+## Unreleased: Deprecated APIs
+
+These symbols are deprecated in this release, and nothing below is removed yet. Each one is marked `@deprecated` in the source, except `omc config-stop-callback` and the Jev `intent` settings, which print a deprecation notice at runtime. Unless its row says otherwise, each is removed in the next major. Where an export is renamed, the declared name is in parentheses.
+
+| Deprecated | Replacement | PR |
+| --- | --- | --- |
+| Think mode (22): `createThinkModeHook`, `clearThinkModeState`, `getThinkModeState`, `isThinkModeActive`, `processThinkMode`, `shouldActivateThinkMode`, `shouldActivateUltrathink`, `detectThinkKeyword`, `detectUltrathinkKeyword`, `removeThinkCodeBlocks` (`removeCodeBlocks`), `extractThinkPromptText` (`extractPromptText`), `getHighVariant`, `isAlreadyHighVariant`, `getThinkingConfig`, `getClaudeThinkingConfig`, `THINKING_CONFIGS`, `ThinkModeState`, `ModelRef`, `MessageWithModel`, `ThinkModeInput`, `ClaudeThinkingConfig`, `ThinkingConfig` | no replacement; removed in the next major | #5435 |
+| Auto slash command (24): `createAutoSlashCommandHook`, `processSlashCommand`, `detectSlashCommand`, `extractSlashPromptText` (`extractPromptText`), `parseSlashCommand`, `removeSlashCodeBlocks` (`removeCodeBlocks`), `isExcludedCommand`, `executeSlashCommand`, `findCommand`, `discoverAllCommands`, `listAvailableCommands`, `AUTO_SLASH_COMMAND_HOOK_NAME` (`HOOK_NAME`), `AUTO_SLASH_COMMAND_TAG_OPEN`, `AUTO_SLASH_COMMAND_TAG_CLOSE`, `SLASH_COMMAND_PATTERN`, `EXCLUDED_COMMANDS`, `AutoSlashCommandHookInput`, `AutoSlashCommandHookOutput`, `ParsedSlashCommand`, `AutoSlashCommandResult`, `CommandInfo` (the hook-local type; the root CommandInfo export from ./commands is a different type and is not deprecated), `CommandMetadata`, `CommandScope`, `ExecuteResult` | no replacement; removed in the next major | #5440 |
+| Background agent (10, internal: not exported from the package root or its exports map): `BackgroundManager`, `ConcurrencyManager`, `getBackgroundManager`, `resetBackgroundManager`, `BackgroundTask`, `BackgroundTaskStatus`, `BackgroundTaskConfig`, `LaunchInput`, `ResumeInput`, `TaskProgress` | no replacement; removed in the next major | #5442 |
+| Background notification hook (10): `createBackgroundNotificationHook`, `processBackgroundNotification`, `processBackgroundNotificationHook`, `checkBackgroundNotifications`, `handleBackgroundEvent`, `BACKGROUND_NOTIFICATION_HOOK_NAME` (`HOOK_NAME`), `BackgroundNotificationHookConfig`, `BackgroundNotificationHookInput`, `BackgroundNotificationHookOutput`, `NotificationCheckResult` | no replacement; removed in the next major | #5442 |
+| `silentAutoUpdate`, `initSilentAutoUpdate` (internal: not exported from the package root or its exports map; the `@deprecated` tag is for maintainers) | use `omc update` for manual updates; removed in the next major | #5444 |
+| `SilentUpdateConfig`, `hasPendingUpdateRestart`, `clearPendingUpdateRestart`, `getPendingUpdateVersion` (internal, as above) | no replacement; removed in the next major | #5444 |
+| `LEGACY_TEAM_MCP_TOOLS` | use `omc team api` operations; removed in the next major | #5445 |
+| `LayoutStabilizer`, `LayoutStabilizerOptions`, `mergeAllWorkerBranches`, `buildLegacyTeamDeprecationHint`, `checkLeaderStaleness`, `maybeNudgeLeader`, `TmuxRunner` | no replacement; removed in the next major | #5445 |
+| `scaleUp`, `scaleDown` | no replacement; removed in the next major | #5446 |
+| `startTeam` | `omc team --task "<task>"`; removed in the next major | #5449 |
+| `monitorTeam` | `omc team status <team-name>`; removed in the next major | #5449 |
+| `shutdownTeam` | `omc team shutdown <team-name>`; removed in the next major | #5449 |
+| `resumeTeam` | `omc team status <team-name>` (read-only); removed in the next major | #5449 |
+| `TeamConfig`, `TeamRuntime`, `RuntimeWorkerStatus` (`WorkerStatus`), `TeamSnapshot`; `ActiveWorkerState` is marked internal and is not exported from `./team` | no replacement; removed in the next major | #5449 |
+| `StopHookCallbacksConfig`, `OMCConfig.stopHookCallbacks`, CLI `omc config-stop-callback` without `--profile` (named profiles are not deprecated) | use the `notifications` config (the CLI has no replacement command); removed in the next major | #5451 |
+| CLI `omc install` (prints a deprecation note unless `--quiet`) | use `omc setup`; removed in the next major | #5453 |
+| CLI `omc info`, CLI `omc test-prompt` (both hidden; each run prints a deprecation note on stderr) | no replacement command; removed in the next major | #5504 |
+| Recovery hook (52): `createRecoveryHook`, `handleRecovery`, `detectRecoverableError`, `handleContextWindowRecovery`, `detectContextLimitError`, `detectContextLimitErrorInText`, `parseContextLimitError`, `parseTokenLimitError`, `containsTokenLimitError`, `handleEditErrorRecovery`, `detectEditError`, `detectEditErrorInOutput`, `detectEditErrorInText`, `processEditOutput`, `handleSessionRecovery`, `detectSessionErrorType` (`detectErrorType`), `isRecoverableError`, `isSessionRecoverable`, `readRecoveryMessages` (`readMessages`), `readRecoveryParts` (`readParts`), `findRecoveryEmptyMessages` (`findEmptyMessages`), `findRecoveryThinkingBlocks` (`findMessagesWithThinkingBlocks`), `findRecoveryOrphanThinking` (`findMessagesWithOrphanThinking`), `injectRecoveryTextPart` (`injectTextPart`), `prependRecoveryThinkingPart` (`prependThinkingPart`), `stripRecoveryThinkingParts` (`stripThinkingParts`), `replaceRecoveryEmptyTextParts` (`replaceEmptyTextParts`), `TOKEN_LIMIT_PATTERNS`, `TOKEN_LIMIT_KEYWORDS`, `CONTEXT_LIMIT_RECOVERY_MESSAGE`, `CONTEXT_LIMIT_SHORT_MESSAGE`, `NON_EMPTY_CONTENT_RECOVERY_MESSAGE`, `TRUNCATION_APPLIED_MESSAGE`, `RECOVERY_FAILED_MESSAGE`, `EDIT_ERROR_PATTERNS`, `EDIT_ERROR_REMINDER`, `RETRY_CONFIG`, `TRUNCATE_CONFIG`, `RECOVERY_MESSAGES`, `RECOVERY_PLACEHOLDER_TEXT` (`PLACEHOLDER_TEXT`), `ParsedTokenLimitError`, `RetryState`, `TruncateState`, `RecoveryResult`, `RecoveryConfig`, `RecoveryErrorType`, `RecoveryMessageData` (`MessageData`), `RecoveryStoredMessageMeta` (`StoredMessageMeta`), `RecoveryStoredTextPart` (`StoredTextPart`), `RecoveryStoredToolPart` (`StoredToolPart`), `RecoveryStoredReasoningPart` (`StoredReasoningPart`), `RecoveryStoredPart` (`StoredPart`) | no replacement; removed in the next major | #5456 |
+| Agent usage reminder hook (8): `createAgentUsageReminderHook`, `loadAgentUsageState`, `saveAgentUsageState`, `clearAgentUsageState`, `TARGET_TOOLS`, `AGENT_TOOLS`, `REMINDER_MESSAGE`, `AgentUsageState` | no replacement; removed in the next major | #5461 |
+| Comment checker hook (12): `createCommentCheckerHook`, `checkForComments`, `applyCommentFilters` (`applyFilters`), `BDD_KEYWORDS`, `TYPE_CHECKER_PREFIXES`, `COMMENT_CHECKER_MESSAGE_HEADER` (`HOOK_MESSAGE_HEADER`), `LINE_COMMENT_PATTERNS`, `EXTENSION_TO_LANGUAGE`, `CommentInfo`, `CommentCheckResult`, `CommentPendingCall` (`PendingCall`), `CommentCheckerConfig` | no replacement; removed in the next major | #5461 |
+| Empty message sanitizer hook (17): `createEmptyMessageSanitizerHook`, `sanitizeMessages`, `sanitizeMessage`, `hasTextContent`, `isToolPart`, `hasValidContent`, `PLACEHOLDER_TEXT`, `TOOL_PART_TYPES`, `EMPTY_MESSAGE_SANITIZER_HOOK_NAME` (`HOOK_NAME`), `EMPTY_MESSAGE_SANITIZER_DEBUG_PREFIX` (`DEBUG_PREFIX`), `EMPTY_MESSAGE_SANITIZER_ERROR_PATTERNS` (`ERROR_PATTERNS`), `MessagePart`, `MessageInfo`, `MessageWithParts`, `EmptyMessageSanitizerInput`, `EmptyMessageSanitizerOutput`, `EmptyMessageSanitizerConfig` | no replacement; removed in the next major | #5461 |
+| Non-interactive env hook (7): `nonInteractiveEnvHook`, `isNonInteractive`, `NON_INTERACTIVE_ENV_HOOK_NAME` (`HOOK_NAME`), `NON_INTERACTIVE_ENV`, `SHELL_COMMAND_PATTERNS`, `NonInteractiveEnvConfig`, `ShellHook` | no replacement; removed in the next major | #5461 |
+| Plugin patterns (16): `getFormatter`, `isFormatterAvailable`, `formatFile`, `getLinter`, `lintFile`, `validateCommitMessage`, `runTypeCheck`, `runTests`, `runLint`, `runPreCommitChecks`, `getPreCommitReminderMessage`, `getAutoFormatMessage`, `FormatConfig`, `LintConfig`, `CommitConfig`, `PreCommitResult` | no replacement; removed in the next major | #5461 |
+| Thinking block validator hook (23): `createThinkingBlockValidatorHook`, `isExtendedThinkingModel`, `hasContentParts`, `startsWithThinkingBlock`, `findPreviousThinkingContent`, `prependThinkingBlock`, `validateMessage`, `validateMessages`, `getValidationStats`, `THINKING_BLOCK_VALIDATOR_HOOK_NAME` (`HOOK_NAME`), `CONTENT_PART_TYPES`, `THINKING_PART_TYPES`, `THINKING_MODEL_PATTERNS`, `DEFAULT_THINKING_CONTENT`, `SYNTHETIC_THINKING_ID_PREFIX`, `PREVENTED_ERROR`, `ThinkingValidatorMessagePart` (`MessagePart`), `ThinkingValidatorMessageInfo` (`MessageInfo`), `ThinkingValidatorMessageWithParts` (`MessageWithParts`), `MessagesTransformInput`, `MessagesTransformOutput`, `MessagesTransformHook`, `ValidationResult` | no replacement; removed in the next major | #5461 |
+| Preemptive compaction hook (16): `createPreemptiveCompactionHook`, `estimateTokens`, `analyzeContextUsage`, `getSessionTokenEstimate`, `resetSessionTokenEstimate`, `clearRapidFireDebounce`, `RAPID_FIRE_DEBOUNCE_MS`, `PREEMPTIVE_DEFAULT_THRESHOLD` (`DEFAULT_THRESHOLD`), `CRITICAL_THRESHOLD`, `COMPACTION_COOLDOWN_MS`, `MAX_WARNINGS`, `CHARS_PER_TOKEN`, `CONTEXT_WARNING_MESSAGE`, `CONTEXT_CRITICAL_MESSAGE`, `ContextUsageResult`, `PreemptiveCompactionConfig` | no replacement; removed in the next major | #5465 |
+| PreCompact restore (6): `findLatestCheckpointForRestore`, `formatCheckpointRestoreContext`, `markCheckpointRestored`, `CHECKPOINT_MAX_AGE_MS`, `CHECKPOINT_MAX_BYTES`, `RestoreCandidate` | no replacement; removed in the next major | #5466 |
+| Learner detection hook (5): `processResponseForDetection`, `getLastDetection`, `clearDetectionState`, `getDetectionStats`, `DetectionConfig` | no replacement; removed in the next major | #5503 |
+| `PersistentModeResult.mode` value `'todo-continuation'`, `PersistentModeResult.metadata.todoContinuationAttempts` | no replacement; `'todo-continuation'` is no longer produced and the metadata field is no longer set; both removed in the next major | #5507 |
+| `OMC_JEV=intent` (Jev point), `OMC_JEV_INTENT_APPLY` (env var) | no replacement; the intent point is retired (#5039), so both settings are ignored; SessionStart prints one notice per session (not from the HUD or per prompt); removed two minor releases after this release | #5474 |
 
 ---
 
@@ -60,6 +100,13 @@ can therefore re-enable a check after upgrading.
 - To disable an individual check from code, pass a negative value through a
   `HostLoadGateConfig` override; negative environment values no longer disable
   individual checks.
+
+## Unreleased: Colloquial Keyword Triggers Removed
+
+Behavior change: these phrases no longer start a mode, so prompts that relied on them need the keyword instead.
+
+- `handle it all`, `end to end`, `e2e this` no longer start autopilot. Use `autopilot` or `/autopilot`.
+- `think hard` no longer starts ultrathink. Use `ultrathink`.
 
 ## Unreleased: Rule Glob Brace Alternation
 
