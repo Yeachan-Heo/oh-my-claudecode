@@ -8,6 +8,7 @@ node_modules/
 .idea/
 .claude/
 .gjc/
+.clawhip/
 
 # Windows reserved names (prevent accidental creation)
 nul

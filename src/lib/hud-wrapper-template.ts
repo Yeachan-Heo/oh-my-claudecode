@@ -2,12 +2,8 @@
  * HUD wrapper template reader (TS side).
  *
  * Single source of truth for the `omc-hud.mjs` statusline wrapper body
- * used by `src/installer/index.ts` (Path A: `omc setup` / npm).
- *
- * The JS mirror lives at `scripts/lib/hud-wrapper-template.mjs` and is
- * used by `scripts/plugin-setup.mjs` (Path B: Claude Code plugin
- * marketplace). Both must read the same `.txt` file — drift is
- * enforced by `src/__tests__/hud-wrapper-template-sync.test.ts`.
+ * used by `src/installer/index.ts` (`omc setup` / npm). The plugin path
+ * (`scripts/hud-setup.mjs`) copies the same `.txt` file directly.
  */
 
 import { readFileSync } from 'node:fs';

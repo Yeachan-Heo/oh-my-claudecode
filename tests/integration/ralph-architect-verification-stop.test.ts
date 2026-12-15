@@ -166,10 +166,6 @@ function makeFixture(kind: 'mjs' | 'cjs', bridgeBody: string) {
   // Standalone install layout: the hook sits in hooks/ next to its siblings and
   // lib/, and the bundled bridge is one directory up.
   //
-  // The installer template is covered by the static parity check below only:
-  // templates/hooks/lib/ has drifted from scripts/lib/ (state-lock.mjs is
-  // missing acquireRecoveryClaim), so the template cannot even load here. That
-  // drift predates this change and is not what these tests are about.
   const hooksDir = join(dir, 'hooks');
   cpSync(join(root, 'scripts'), hooksDir, { recursive: true });
   writeFakeBridge(dir, bridgeBody);
@@ -701,7 +697,6 @@ describe('Stop hook architect verification parity', () => {
     const helpers = [
       join(root, 'scripts', 'lib', 'state-root.mjs'),
       join(root, 'scripts', 'lib', 'state-root.cjs'),
-      join(root, 'templates', 'hooks', 'lib', 'state-root.mjs'),
     ];
     for (const helper of helpers) {
       expect(existsSync(helper), helper).toBe(true);

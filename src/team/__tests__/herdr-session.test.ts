@@ -7,6 +7,7 @@
  */
 
 import { describe, expect, it, vi } from "vitest";
+import { validateTeamConfig } from "../../config/loader.js";
 import * as core from "../herdr-core.js";
 import {
   HerdrError,
@@ -96,6 +97,12 @@ describe("herdr-core team transport", () => {
     await expect(herdrSendPrompt(pane, "work", opts)).rejects.toThrow(/foreign/);
     await teardownHerdrWorker(pane, opts);
     expect(calls.filter(([cmd]) => cmd !== "ls")).toEqual([["read", "t1b", "--lines", "10"]]);
+  });
+
+  it("accepts herdr-core in team config without accepting the hc executable name", () => {
+    expect(() => validateTeamConfig({ team: { ops: { multiplexer: "herdr-core" } } })).not.toThrow();
+    const invalid = JSON.parse('{"team":{"ops":{"multiplexer":"hc"}}}');
+    expect(() => validateTeamConfig(invalid)).toThrow(/team\.ops\.multiplexer/);
   });
 
   it("elects hc independently and preserves the transport after reload", () => {

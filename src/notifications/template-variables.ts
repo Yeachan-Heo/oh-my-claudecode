@@ -20,7 +20,7 @@ export const TEMPLATE_VARIABLES: Record<string, TemplateVariable> = {
   sessionId: {
     description: 'Unique session identifier',
     example: 'sess_abc123def456',
-    availableIn: ['session-start', 'session-end', 'session-stop', 'session-idle', 'ask-user-question']
+    availableIn: ['session-start', 'session-end', 'session-idle', 'ask-user-question']
   },
   projectPath: {
     description: 'Full path to project directory',
@@ -67,7 +67,7 @@ export const TEMPLATE_VARIABLES: Record<string, TemplateVariable> = {
   reason: {
     description: 'Session end reason',
     example: 'completed',
-    availableIn: ['session-end', 'session-stop']
+    availableIn: ['session-end']
   },
 
   // Context info

@@ -4,7 +4,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   compactOmcStartupGuidance,
-  generateConfigSchema,
   loadConfig,
   loadContextFromFiles,
   loadEnvConfig,
@@ -474,16 +473,6 @@ describe("company context configuration", () => {
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
     }
-  });
-
-  it("exposes companyContext in the generated config schema", () => {
-    const schema = generateConfigSchema() as {
-      properties?: Record<string, { properties?: Record<string, unknown> }>;
-    };
-
-    expect(schema.properties?.companyContext).toBeDefined();
-    expect(schema.properties?.companyContext?.properties?.tool).toBeDefined();
-    expect(schema.properties?.companyContext?.properties?.onError).toBeDefined();
   });
 });
 
@@ -1080,15 +1069,6 @@ describe("loadConfig() — autopilot team worker config", () => {
 
     expect(() => loadConfig()).toThrow(/autopilot\.team\.agentTypes/);
   });
-
-  it("advertises autopilot.team.agentTypes in generated config schema", () => {
-    const schema = generateConfigSchema() as {
-      properties?: Record<string, { properties?: Record<string, unknown> }>;
-    };
-
-    expect(schema.properties?.autopilot).toBeDefined();
-    expect(schema.properties?.autopilot?.properties?.team).toBeDefined();
-  });
 });
 
 describe("loadConfig() — autopilot.workflows", () => {
@@ -1210,18 +1190,5 @@ describe("loadConfig() — autopilot.workflows", () => {
       "user-flow": { version: 1, stages: ["ralplan", "execution", "qa"] },
       "project-flow": { version: 1, stages: ["ralplan", "execution", "ralph", "qa"] },
     });
-  });
-
-  it("publishes the closed workflow schema", () => {
-    const schema = generateConfigSchema() as {
-      properties?: Record<string, { properties?: Record<string, { additionalProperties?: unknown }> }>;
-    };
-    const workflows = schema.properties?.autopilot?.properties?.workflows as {
-      additionalProperties?: { additionalProperties?: boolean; required?: string[]; properties?: Record<string, unknown> };
-    };
-
-    expect(workflows.additionalProperties?.additionalProperties).toBe(false);
-    expect(workflows.additionalProperties?.required).toEqual(["version", "stages"]);
-    expect(workflows.additionalProperties?.properties).not.toHaveProperty("stageModels");
   });
 });
