@@ -64,19 +64,26 @@ async function rulesContextFor({ toolName, filePath, sessionId, cwd }, maxChars)
   // even when cwd points to a parent repository.
   const hook = createRulesInjectorHook(cwd);
   const sanitize = await loadContextText();
-  let names = [];
-  if (sanitize && typeof hook.getRulesForFile === 'function') {
+  function ruleNames() {
+    if (typeof hook.getRulesForFile !== 'function') return [];
     try {
-      names = hook.getRulesForFile(filePath).flatMap((rule) => [
+      return hook.getRulesForFile(filePath).flatMap((rule) => [
         rule.relativePath,
         ...(rule.realPath ? [rule.realPath] : []),
         ...(String(rule.matchReason).startsWith('glob: ') ? [String(rule.matchReason).slice('glob: '.length)] : []),
       ]);
     } catch {
       // The names are not known: the text is cleaned as a whole.
+      return [];
     }
   }
-  const render = text => sanitize ? sanitize.cleanTextBlockKeeping(text, names) : text;
+  // Packing measures even an empty cache hit. Only discover identifiers for nonempty output.
+  let names;
+  const render = text => {
+    if (!sanitize || !text) return text;
+    names ??= ruleNames();
+    return sanitize.cleanTextBlockKeeping(text, names);
+  };
   let commit;
   const rulesText = hook.processToolExecution(toolName, filePath, sessionId, maxChars,
     text => render(text).length, save => { commit = save; });

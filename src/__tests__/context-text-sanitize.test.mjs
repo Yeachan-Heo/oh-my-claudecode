@@ -1750,6 +1750,32 @@ describe('identifiers in blocks that another module composed stay exact with the
     });
   }, 30000);
 
+  it('rules injector: measuring an empty cache hit skips sanitizer rule discovery', () => {
+    withFixture((fixture) => {
+      const pluginRoot = join(fixture.root, 'plugin');
+      const moduleDir = join(pluginRoot, 'dist', 'hooks', 'rules-injector');
+      mkdirSync(moduleDir, { recursive: true });
+      writeFileSync(join(pluginRoot, 'package.json'), '{"type":"module"}\n');
+      const log = join(fixture.root, 'calls');
+      writeFileSync(join(moduleDir, 'index.js'), `
+        import { appendFileSync } from 'node:fs';
+        const record = call => appendFileSync(${JSON.stringify(log)}, call);
+        export const createRulesInjectorHook = () => ({
+          getRulesForFile() { record('discovery'); return []; },
+          processToolExecution(tool, path, session, limit, measure) {
+            record('measured:' + measure(''));
+            return '';
+          }
+        });
+      `);
+      runHook('post-tool-rules-injector.mjs', {
+        hook_event_name: 'PostToolUse', session_id: 'ctx-text-cache-hit', tool_name: 'Read',
+        tool_input: { file_path: join(fixture.project, 'a.js') }, cwd: fixture.project,
+      }, fixture, { ...SWITCH_ON, CLAUDE_PLUGIN_ROOT: pluginRoot });
+      expect(readFileSync(log, 'utf8')).toBe('measured:0');
+    });
+  });
+
   for (const [shape, accessor] of [['without getRulesForFile', ''], ['whose getRulesForFile throws', "getRulesForFile: () => { throw new Error('broken'); }, "]]) {
     it(`rules injector: a module ${shape} still injects the cleaned block`, () => {
       withFixture((fixture) => {
