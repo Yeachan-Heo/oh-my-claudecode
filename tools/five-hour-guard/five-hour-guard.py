@@ -1677,6 +1677,7 @@ def registered_runtime_files():
                 pass
         ours = {id(h) for _g, h in entries}
         for command, env in hook_scans(other_commands(data, ours), settings_env):
+            scan_text = command
             try:
                 try:
                     found += [(OTHER_PROGRAM, t) for t in command_programs(command, values=env)]
@@ -1684,7 +1685,8 @@ def registered_runtime_files():
                     # Protect translated scripts even without the hook's catalog, and
                     # retain exact collisions when Bash uses the untranslated word.
                     found += unread_entries(f'{e}: {command[:60]}', command)
-                    found += [(OTHER_PROGRAM, t) for t in command_programs(e.untranslated, values=env)]
+                    scan_text = e.untranslated
+                    found += [(OTHER_PROGRAM, t) for t in command_programs(scan_text, values=env)]
             except ShadowedGuardFile as e:
                 found += [(UNSCANNED, f'{e}: {command[:60]}')] + [(SHADOWED, path) for path in dict.fromkeys([e.path, *absent_in(e.search)])]
             except UnknownProgram as e:
@@ -1692,7 +1694,11 @@ def registered_runtime_files():
                 if os.name == 'nt':
                     # An ambiguous stream (e.g. Python -W ignore::Category)
                     # does not make literal script paths elsewhere unknown.
-                    for word in command_tokens(command) or []:
+                    try:
+                        words = command_tokens(scan_text)
+                    except ScanIncomplete:
+                        continue   # literal recovery must not discard unread records
+                    for word in words or []:
                         for path in dict.fromkeys((msys_drive(word), word)):
                             if os.path.isabs(path):
                                 found.append((OTHER_PROGRAM, path))
