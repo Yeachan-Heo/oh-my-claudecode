@@ -174,6 +174,8 @@ async function main() {
       questions: SIMPLIFIER_TRIGGER_QUESTIONS,
       heuristic: true,
       permissionMode: data.permission_mode,
+      // The answer is read only with OMC_JEV_SIMPLIFIER_APPLY; without it the Stop does not wait for it.
+      waitForAnswer: isSimplifierApplyEnabled(),
     });
 
     // OMC_JEV_SIMPLIFIER_APPLY=1: an active answer below SIMPLIFIER_SKIP_BELOW skips the reminder.
