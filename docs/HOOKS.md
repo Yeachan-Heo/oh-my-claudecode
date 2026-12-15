@@ -713,7 +713,7 @@ These keywords invoke a skill and create a state file.
 |---------|-------|-------------|
 | `cancelomc`, `stopomc` | cancel | Cancels all active modes |
 | `ralph: <task>` | ralph | Persistent execution until verification completes |
-| `autopilot`, `build me`, `I want a`, `handle it all`, `end to end`, `auto-pilot`, `full auto`, `fullsend`, `e2e this` | autopilot | Fully autonomous execution |
+| `autopilot`, `build me`, `I want a`, `auto-pilot`, `full auto`, `fullsend` | autopilot | Fully autonomous execution |
 | `ralplan` | ralplan | Consensus-based iterative planning |
 | `deep interview`, `ouroboros` | deep-interview | Socratic deep interview |
 
