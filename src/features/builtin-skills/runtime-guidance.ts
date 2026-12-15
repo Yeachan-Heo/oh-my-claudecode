@@ -50,6 +50,11 @@ export function maskInvocationScope(args: string): string {
   while (index < args.length) {
     const start = index;
     const quote = args[index];
+    // Apostrophes inside words are task prose, not opening quote delimiters.
+    if (quote === "'" && /\w/.test(args[index - 1] ?? '') && /\w/.test(args[index + 1] ?? '')) {
+      result += args[index++];
+      continue;
+    }
     if (quote === '\\') {
       const backslashes = countRun(args, index, '\\');
       index += backslashes;

@@ -111,3 +111,46 @@ disallowedTools: Write, Edit, Artifact, ArtifactComments, ArtifactData, Artifact
     - Is the verdict clear and unambiguous?
   </Final_Checklist>
 </Agent_Prompt>
+
+<!-- omc-native-guidance:principles:start -->
+## Standing engineering principles
+
+Source: installed canonical principles resource. Apply the relevant guidance within the assigned scope.
+
+These instructions do not grant tools, nested delegation, or approval authority.
+
+Explicit user instructions and worker constraints still apply.
+
+### Prove it works
+
+Done means verified against the real artifact — the command's actual
+output, the passing test, the rendered page — never a proxy and never "it
+compiles". The `verify` skill owns the evidence format. Carried by
+`verifier`.
+
+### Fix root causes
+
+Trace each symptom to the first place the system went wrong and fix it
+there. A guard for a state that should not exist is a workaround, not a
+fix; it is legitimate only when that state itself is legitimate. Carried by
+`debugger`; `verifier` treats symptom-level patches as incomplete work.
+
+### Guard the context window
+
+Route bulk reading and large outputs to subagents; keep summaries in the
+lead thread. Context spent on a wall of log output is context not spent on
+judgment. Applies to every lane and to the orchestrator itself.
+
+### Never block on the human
+
+Tempted to ask "should I do X?" on reversible work. Proceed, present the
+result, let the human course-correct; reserve questions for genuine
+product calls no experiment can settle. Carried by every lane.
+
+### Encode lessons in structure
+
+The second time you write the same instruction, stop writing it a third
+time: encode it as a lint rule, a runtime check, a script, or — in OMC — a
+learned skill via `skillify`, or an enforcement via `correct`. Text rots;
+structure reruns. Carried by `skillify` and `self-improve`.
+<!-- omc-native-guidance:principles:end -->

@@ -21,7 +21,7 @@
   "policy": {
     "canonicalRegistry": "src/workflow/registry.ts",
     "evidenceBoundary": "Contract-only tests validate inventory structure and native file hashes, not semantic equivalence. File presence, matching headings and research dispositions are never proof of behavior.",
-    "qualityModes": "All quality modes are local deterministic contract validation implemented, semantic audit unproven.",
+    "qualityModes": "Quality owners are mapped only; deterministic quality modes and semantic audits remain deferred under B5.",
     "sync": "Manual pin refresh only: inspect changed source constraints and update the exact manifest and checker pin together. No downloader, aliases, skills or scheduler."
   },
   "followUps": [
@@ -50,11 +50,10 @@
       "nativeResolution": {
         "disposition": "adapted",
         "nativePaths": [
-          "skills/ai-slop-cleaner/SKILL.md",
-          "scripts/quality-audit.mjs"
+          "skills/ai-slop-cleaner/SKILL.md"
         ],
         "owner": "ai-slop-cleaner",
-        "reason": "The canonical ai-slop-cleaner entry owns this source adaptation. Deterministic lint/report validation only, not independent semantic review or paid evals. File integrity and routing ownership do not establish semantic or executable equivalence."
+        "reason": "The canonical ai-slop-cleaner entry owns this mapping only. Deterministic quality modes and semantic audits are not implemented and remain deferred under B5."
       }
     },
     {
@@ -374,11 +373,10 @@
       "nativeResolution": {
         "disposition": "adapted",
         "nativePaths": [
-          "skills/ai-slop-cleaner/SKILL.md",
-          "scripts/quality-audit.mjs"
+          "skills/ai-slop-cleaner/SKILL.md"
         ],
         "owner": "ai-slop-cleaner",
-        "reason": "The canonical ai-slop-cleaner entry owns this source adaptation. Deterministic lint/report validation only, not independent semantic review or paid evals. File integrity and routing ownership do not establish semantic or executable equivalence."
+        "reason": "The canonical ai-slop-cleaner entry owns this mapping only. Deterministic quality modes and semantic audits are not implemented and remain deferred under B5."
       }
     },
     {
@@ -389,11 +387,10 @@
       "nativeResolution": {
         "disposition": "adapted",
         "nativePaths": [
-          "skills/ai-slop-cleaner/SKILL.md",
-          "scripts/quality-audit.mjs"
+          "skills/ai-slop-cleaner/SKILL.md"
         ],
         "owner": "ai-slop-cleaner",
-        "reason": "The canonical ai-slop-cleaner entry owns this source adaptation. Deterministic lint/report validation only, not independent semantic review or paid evals. File integrity and routing ownership do not establish semantic or executable equivalence."
+        "reason": "The canonical ai-slop-cleaner entry owns this mapping only. Deterministic quality modes and semantic audits are not implemented and remain deferred under B5."
       }
     },
     {
@@ -964,11 +961,10 @@
       "nativeResolution": {
         "disposition": "adapted",
         "nativePaths": [
-          "skills/technical-writing/SKILL.md",
-          "scripts/quality-audit.mjs"
+          "skills/technical-writing/SKILL.md"
         ],
         "owner": "technical-writing",
-        "reason": "The canonical technical-writing entry owns this source adaptation. Deterministic lint/report validation only, not independent semantic review or paid evals. File integrity and routing ownership do not establish semantic or executable equivalence."
+        "reason": "The canonical technical-writing entry owns this mapping only. Deterministic quality modes and semantic audits are not implemented and remain deferred under B5."
       }
     },
     {
@@ -1660,26 +1656,23 @@
         "skill:why"
       ],
       "native": {
-        "status": "local-contract-implemented",
+        "status": "mapped",
         "entryNames": [
           "ai-slop-cleaner"
         ],
         "paths": [
-          "skills/ai-slop-cleaner/SKILL.md",
-          "scripts/quality-audit.mjs"
+          "skills/ai-slop-cleaner/SKILL.md"
         ],
-        "mode": "--comments",
         "followUp": "B5",
-        "limitation": "Deterministic lint/report validation only, not independent semantic review or paid evals."
+        "limitation": "Canonical owner mapped only; deterministic quality modes and semantic audits are not implemented and remain deferred under B5."
       },
       "evidence": {
         "status": "contract-only",
         "semanticStatus": "unproven",
         "testPaths": [
-          "tests/native-fusion/capabilities.test.mjs",
-          "tests/native-fusion/quality-audit.test.mjs"
+          "tests/native-fusion/capabilities.test.mjs"
         ],
-        "claim": "Local deterministic contract validation implemented; semantic audit unproven. Synthetic tests do not establish an actual audit or blinded ablation."
+        "claim": "Inventory, dependency closure and native target integrity only; no semantic equivalence claim."
       }
     },
     {
@@ -1700,26 +1693,23 @@
         "skill:principle-encode-lessons-in-structure"
       ],
       "native": {
-        "status": "local-contract-implemented",
+        "status": "mapped",
         "entryNames": [
           "ai-slop-cleaner"
         ],
         "paths": [
-          "skills/ai-slop-cleaner/SKILL.md",
-          "scripts/quality-audit.mjs"
+          "skills/ai-slop-cleaner/SKILL.md"
         ],
-        "mode": "--agent-docs",
         "followUp": "B5",
-        "limitation": "Deterministic lint/report validation only, not independent semantic review or paid evals."
+        "limitation": "Canonical owner mapped only; deterministic quality modes and semantic audits are not implemented and remain deferred under B5."
       },
       "evidence": {
         "status": "contract-only",
         "semanticStatus": "unproven",
         "testPaths": [
-          "tests/native-fusion/capabilities.test.mjs",
-          "tests/native-fusion/quality-audit.test.mjs"
+          "tests/native-fusion/capabilities.test.mjs"
         ],
-        "claim": "Local deterministic contract validation implemented; semantic audit unproven. Synthetic tests do not establish an actual audit or blinded ablation."
+        "claim": "Inventory, dependency closure and native target integrity only; no semantic equivalence claim."
       }
     },
     {
@@ -3092,26 +3082,23 @@
       ],
       "dependsOn": [],
       "native": {
-        "status": "local-contract-implemented",
+        "status": "mapped",
         "entryNames": [
           "technical-writing"
         ],
         "paths": [
-          "skills/technical-writing/SKILL.md",
-          "scripts/quality-audit.mjs"
+          "skills/technical-writing/SKILL.md"
         ],
-        "mode": "--unslop",
         "followUp": "B5",
-        "limitation": "Deterministic lint/report validation only, not independent semantic review or paid evals."
+        "limitation": "Canonical owner mapped only; deterministic quality modes and semantic audits are not implemented and remain deferred under B5."
       },
       "evidence": {
         "status": "contract-only",
         "semanticStatus": "unproven",
         "testPaths": [
-          "tests/native-fusion/capabilities.test.mjs",
-          "tests/native-fusion/quality-audit.test.mjs"
+          "tests/native-fusion/capabilities.test.mjs"
         ],
-        "claim": "Local deterministic contract validation implemented; semantic audit unproven. Synthetic tests do not establish an actual audit or blinded ablation."
+        "claim": "Inventory, dependency closure and native target integrity only; no semantic equivalence claim."
       }
     },
     {
@@ -3246,26 +3233,23 @@
         "skill:why"
       ],
       "native": {
-        "status": "local-contract-implemented",
+        "status": "mapped",
         "entryNames": [
           "ai-slop-cleaner"
         ],
         "paths": [
-          "skills/ai-slop-cleaner/SKILL.md",
-          "scripts/quality-audit.mjs"
+          "skills/ai-slop-cleaner/SKILL.md"
         ],
-        "mode": "--comments",
         "followUp": "B5",
-        "limitation": "Deterministic lint/report validation only, not independent semantic review or paid evals."
+        "limitation": "Canonical owner mapped only; deterministic quality modes and semantic audits are not implemented and remain deferred under B5."
       },
       "evidence": {
         "status": "contract-only",
         "semanticStatus": "unproven",
         "testPaths": [
-          "tests/native-fusion/capabilities.test.mjs",
-          "tests/native-fusion/quality-audit.test.mjs"
+          "tests/native-fusion/capabilities.test.mjs"
         ],
-        "claim": "Local deterministic contract validation implemented; semantic audit unproven. Synthetic tests do not establish an actual audit or blinded ablation."
+        "claim": "Inventory, dependency closure and native target integrity only; no semantic equivalence claim."
       }
     },
     {
@@ -8581,10 +8565,10 @@
   "validation": {
     "commands": {
       "check": "node scripts/check-native-capabilities.mjs",
-      "deterministicTests": "node --test tests/native-fusion/capabilities.test.mjs tests/native-fusion/quality-audit.test.mjs",
+      "deterministicTests": "node --test tests/native-fusion/capabilities.test.mjs",
       "hostTests": "bun test tests/native-fusion/host-routing.test.ts"
     },
-    "scope": "test:native-fusion runs only Node deterministic capability and quality tests. Host routing is a separate development test; Bun is not a production requirement. This command does not run Vitest, TypeScript, lint, paid evals or semantic audit."
+    "scope": "The deterministicTests command runs only Node capability contract tests. Quality modes remain deferred. Host routing is a separate development test; Bun is not a production requirement. This command does not run Vitest, TypeScript, lint, paid evals or semantic audit."
   },
   "dependencyClosure": {
     "status": "structural-only",
@@ -8592,33 +8576,24 @@
     "fileOverrides": [
       {
         "sourcePath": "skills/create-verification-skill/references/feature-map-example/create-note.md",
-        "disposition": "adapted",
-        "nativePaths": [
-          "skills/create-verification-skill/references/feature-map-example/create-note.md",
-          "skills/create-verification-skill/SKILL.md"
-        ],
+        "disposition": "deferred",
+        "nativePaths": [],
         "owner": "create-verification-skill",
-        "reason": "This bundled native feature-map example is an instruction resource with its own file. The example is illustrative, not a verified target application or evidence that generated journeys ran."
+        "reason": "The proposed native resource skills/create-verification-skill/references/feature-map-example/create-note.md is not shipped. Adaptation remains deferred under B5; the canonical owner skill does not implement this separate resource."
       },
       {
         "sourcePath": "skills/create-verification-skill/references/feature-map-example/README.md",
-        "disposition": "adapted",
-        "nativePaths": [
-          "skills/create-verification-skill/references/feature-map-example/README.md",
-          "skills/create-verification-skill/SKILL.md"
-        ],
+        "disposition": "deferred",
+        "nativePaths": [],
         "owner": "create-verification-skill",
-        "reason": "This bundled native feature-map example is an instruction resource with its own file. The example is illustrative, not a verified target application or evidence that generated journeys ran."
+        "reason": "The proposed native resource skills/create-verification-skill/references/feature-map-example/README.md is not shipped. Adaptation remains deferred under B5; the canonical owner skill does not implement this separate resource."
       },
       {
         "sourcePath": "skills/create-verification-skill/references/feature-map-example/search.md",
-        "disposition": "adapted",
-        "nativePaths": [
-          "skills/create-verification-skill/references/feature-map-example/search.md",
-          "skills/create-verification-skill/SKILL.md"
-        ],
+        "disposition": "deferred",
+        "nativePaths": [],
         "owner": "create-verification-skill",
-        "reason": "This bundled native feature-map example is an instruction resource with its own file. The example is illustrative, not a verified target application or evidence that generated journeys ran."
+        "reason": "The proposed native resource skills/create-verification-skill/references/feature-map-example/search.md is not shipped. Adaptation remains deferred under B5; the canonical owner skill does not implement this separate resource."
       },
       {
         "sourcePath": "skills/poteto-help/references/prompting.md",
@@ -8894,13 +8869,10 @@
       },
       {
         "sourcePath": "skills/poteto-mode/scripts/watch-pr/cli.ts",
-        "disposition": "adapted",
-        "nativePaths": [
-          "src/features/watch-pr/cli.ts",
-          "skills/babysit/SKILL.md"
-        ],
+        "disposition": "deferred",
+        "nativePaths": [],
         "owner": "babysit",
-        "reason": "Native babysit watch-pr owns this source role through an explicitly reworked module. This records a structural adaptation only, not executable equivalence or live forge acceptance; B5 evidence is still deferred."
+        "reason": "The proposed native resource src/features/watch-pr/cli.ts is not shipped. Adaptation remains deferred under B5; the canonical owner skill does not implement this separate resource."
       },
       {
         "sourcePath": "skills/poteto-mode/scripts/watch-pr/fakes.test-helper.ts",
@@ -8918,13 +8890,10 @@
       },
       {
         "sourcePath": "skills/poteto-mode/scripts/watch-pr/github.ts",
-        "disposition": "adapted",
-        "nativePaths": [
-          "src/features/watch-pr/snapshots.ts",
-          "skills/babysit/SKILL.md"
-        ],
+        "disposition": "deferred",
+        "nativePaths": [],
         "owner": "babysit",
-        "reason": "Native babysit watch-pr owns this source role through an explicitly reworked module. This records a structural adaptation only, not executable equivalence or live forge acceptance; B5 evidence is still deferred."
+        "reason": "The proposed native resource src/features/watch-pr/snapshots.ts is not shipped. Adaptation remains deferred under B5; the canonical owner skill does not implement this separate resource."
       },
       {
         "sourcePath": "skills/poteto-mode/scripts/watch-pr/policy.test.ts",
@@ -8945,13 +8914,10 @@
       },
       {
         "sourcePath": "skills/poteto-mode/scripts/watch-pr/render.ts",
-        "disposition": "adapted",
-        "nativePaths": [
-          "src/features/watch-pr/runner.ts",
-          "skills/babysit/SKILL.md"
-        ],
+        "disposition": "deferred",
+        "nativePaths": [],
         "owner": "babysit",
-        "reason": "Native babysit watch-pr owns this source role through an explicitly reworked module. This records a structural adaptation only, not executable equivalence or live forge acceptance; B5 evidence is still deferred."
+        "reason": "The proposed native resource src/features/watch-pr/runner.ts is not shipped. Adaptation remains deferred under B5; the canonical owner skill does not implement this separate resource."
       },
       {
         "sourcePath": "skills/poteto-mode/scripts/watch-pr/tsconfig.json",
@@ -9003,23 +8969,17 @@
       },
       {
         "sourcePath": "skills/show-me-your-work/references/decision-log-template.tsv",
-        "disposition": "adapted",
-        "nativePaths": [
-          "src/features/decision-trail/index.ts",
-          "skills/show-me-your-work/SKILL.md"
-        ],
+        "disposition": "deferred",
+        "nativePaths": [],
         "owner": "show-me-your-work",
-        "reason": "The distinct native decision-trail writer owns the helper role and five-column header instead of carrying the upstream shell helper or six-column template. This is a structural rewrite only; behavior, concurrency and live evidence remain unproven."
+        "reason": "The proposed native resource src/features/decision-trail/index.ts is not shipped. Adaptation remains deferred under B5; the canonical owner skill does not implement this separate resource."
       },
       {
         "sourcePath": "skills/show-me-your-work/scripts/log.sh",
-        "disposition": "adapted",
-        "nativePaths": [
-          "src/features/decision-trail/index.ts",
-          "skills/show-me-your-work/SKILL.md"
-        ],
+        "disposition": "deferred",
+        "nativePaths": [],
         "owner": "show-me-your-work",
-        "reason": "The distinct native decision-trail writer owns the helper role and five-column header instead of carrying the upstream shell helper or six-column template. This is a structural rewrite only; behavior, concurrency and live evidence remain unproven."
+        "reason": "The proposed native resource src/features/decision-trail/index.ts is not shipped. Adaptation remains deferred under B5; the canonical owner skill does not implement this separate resource."
       },
       {
         "sourcePath": "skills/statechart/SKILL.md",

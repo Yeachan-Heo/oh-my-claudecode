@@ -91,6 +91,68 @@ test('CLI accepts the shipped contract and states its evidence boundary', () => 
 const resource = (contract, path) => contract.dependencyClosure.fileOverrides.find((entry) => entry.sourcePath === path);
 const group = (contract, id) => contract.dependencyGroups.find((entry) => entry.id === id);
 
+test('unshipped resources retain explicit deferrals instead of skill-only adaptations', () => {
+  const result = check(fresh());
+  assert.equal(result.ok, true, result.issues.join('\n'));
+  for (const [sourcePath, owner] of [
+    ['skills/create-verification-skill/references/feature-map-example/create-note.md', 'create-verification-skill'],
+    ['skills/create-verification-skill/references/feature-map-example/README.md', 'create-verification-skill'],
+    ['skills/create-verification-skill/references/feature-map-example/search.md', 'create-verification-skill'],
+    ['skills/poteto-mode/scripts/watch-pr/cli.ts', 'babysit'],
+    ['skills/poteto-mode/scripts/watch-pr/github.ts', 'babysit'],
+    ['skills/poteto-mode/scripts/watch-pr/render.ts', 'babysit'],
+    ['skills/show-me-your-work/references/decision-log-template.tsv', 'show-me-your-work'],
+    ['skills/show-me-your-work/scripts/log.sh', 'show-me-your-work'],
+  ]) {
+    const override = resource(source, sourcePath);
+    assert.equal(override.disposition, 'deferred', sourcePath);
+    assert.equal(override.owner, owner);
+    assert.deepEqual(override.nativePaths, []);
+    assert.match(override.reason, /not shipped.*deferred under B5/);
+    const resolution = result.sourceResolutions.find((entry) => entry.sourcePath === sourcePath);
+    assert.equal(resolution.nativeTargetStatus, 'not-applicable');
+    const removed = fresh();
+    removed.dependencyClosure.fileOverrides = removed.dependencyClosure.fileOverrides.filter((entry) => entry.sourcePath !== sourcePath);
+    assert.match(check(removed).issues.join('\n'), /separate source resource requires an explicit file override/);
+    const runnable = fresh();
+    resource(runnable, sourcePath).nativePaths.push(`skills/${owner}/SKILL.md`);
+    assert.match(check(runnable).issues.join('\n'), /deferred resolution cannot claim runnable native targets/);
+  }
+});
+
+test('quality capabilities map owners without claiming implemented modes or audit evidence', () => {
+  for (const [id, owner, mode] of [
+    ['skill:no-comments', 'ai-slop-cleaner', '--comments'],
+    ['agent:comment-sicko', 'ai-slop-cleaner', '--comments'],
+    ['skill:no-prose', 'ai-slop-cleaner', '--agent-docs'],
+    ['skill:unslop', 'technical-writing', '--unslop'],
+  ]) {
+    const capability = source.capabilities.find((entry) => entry.id === id);
+    assert.equal(capability.native.status, 'mapped');
+    assert.equal(Object.hasOwn(capability.native, 'mode'), false);
+    assert.deepEqual(capability.native.entryNames, [owner]);
+    assert.deepEqual(capability.native.paths, [`skills/${owner}/SKILL.md`]);
+    assert.deepEqual(group(source, id).nativeResolution.nativePaths, capability.native.paths);
+    assert.deepEqual(capability.evidence.testPaths, ['tests/native-fusion/capabilities.test.mjs']);
+    for (const mutate of [
+      (entry) => { entry.native.status = 'local-contract-implemented'; },
+      (entry) => { entry.native.mode = mode; },
+      (entry) => { entry.native.mode = null; },
+      (entry) => { entry.native.entryNames = ['architect']; entry.native.paths = ['skills/architect/SKILL.md']; },
+      (entry) => { entry.native.paths.push('scripts/check-native-capabilities.mjs'); },
+      (entry) => { entry.evidence.testPaths.push('tests/native-fusion/quality-audit.test.mjs'); },
+      (entry) => { entry.evidence.claim = 'Local deterministic contract validation implemented; semantic audit unproven. Synthetic tests do not establish an actual audit or blinded ablation.'; },
+    ]) {
+      const contract = fresh();
+      mutate(contract.capabilities.find((entry) => entry.id === id));
+      for (const result of [check(contract), validateNativeSourceInventory(contract)]) {
+        assert.equal(result.ok, false, id);
+        assert.match(result.issues.join('\n'), /quality owner|unsupported evidence claim/);
+      }
+    }
+  }
+});
+
 const mutations = [
   ['missing ID', (c) => { c.capabilities.shift(); }, /missing ID skill:architect/],
   ['duplicate ID', (c) => { c.capabilities.push(structuredClone(c.capabilities[0])); }, /duplicate skill:architect/],
@@ -117,7 +179,7 @@ const mutations = [
   ['unsupported prose claim', (c) => { c.capabilities[0].evidence.claim = 'Semantic equivalence proven by matching headings.'; }, /unsupported evidence claim/],
   ['unsupported evidence field', (c) => { c.capabilities[0].evidence.semanticAuditComplete = true; }, /unsupported evidence claim field/],
   ['unsupported source completion', (c) => { c.dependencyGroups[0].status = 'implemented'; }, /cannot claim implementation/],
-  ['quality mode drift', (c) => { c.capabilities.find((x) => x.id === 'skill:no-comments').native.mode = '--agent-docs'; }, /quality mode must map/],
+  ['quality mode drift', (c) => { c.capabilities.find((x) => x.id === 'skill:no-comments').native.mode = '--agent-docs'; }, /quality owner must remain mapped only/],
   ['deferred work marked complete', (c) => { c.followUps[0].status = 'done'; }, /must remain explicitly deferred/],
   ['missing license', (c) => { delete c.source.license; }, /MIT author/],
   ['unexpected pin', (c) => { c.source.revision = '0'.repeat(40); }, /unexpected upstream pin/],
@@ -175,8 +237,6 @@ test('directories expand to exact manifest members and no-edge resources keep di
   assert.deepEqual(named.targets[0].nativePaths, ['skills/arena/SKILL.md']);
   for (const [sourcePath, nativePath] of [
     ['skills/typescript-best-practices/references/patterns.md', 'skills/typescript-best-practices/references/patterns.md'],
-    ['skills/show-me-your-work/scripts/log.sh', 'src/features/decision-trail/index.ts'],
-    ['skills/show-me-your-work/references/decision-log-template.tsv', 'src/features/decision-trail/index.ts'],
   ]) {
     assert.equal(source.referenceEdges.some((edge) => edge.includes(sourcePath)), false);
     const resolution = result.sourceResolutions.find((entry) => entry.sourcePath === sourcePath);

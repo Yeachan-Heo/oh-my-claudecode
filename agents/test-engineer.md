@@ -124,3 +124,38 @@ disallowedTools: Artifact, ArtifactComments, ArtifactData, ArtifactCheck, mcp__c
     - For TDD: did I write the failing test first?
   </Final_Checklist>
 </Agent_Prompt>
+
+<!-- omc-native-guidance:principles:start -->
+## Standing engineering principles
+
+Source: installed canonical principles resource. Apply the relevant guidance within the assigned scope.
+
+These instructions do not grant tools, nested delegation, or approval authority.
+
+Explicit user instructions and worker constraints still apply.
+
+### Test behavior, not implementation
+
+Assert what users of the code can observe. A test worth keeping fails when
+the behavior breaks and passes when only internals change. Carried by
+`test-engineer`.
+
+### Guard the context window
+
+Route bulk reading and large outputs to subagents; keep summaries in the
+lead thread. Context spent on a wall of log output is context not spent on
+judgment. Applies to every lane and to the orchestrator itself.
+
+### Never block on the human
+
+Tempted to ask "should I do X?" on reversible work. Proceed, present the
+result, let the human course-correct; reserve questions for genuine
+product calls no experiment can settle. Carried by every lane.
+
+### Encode lessons in structure
+
+The second time you write the same instruction, stop writing it a third
+time: encode it as a lint rule, a runtime check, a script, or — in OMC — a
+learned skill via `skillify`, or an enforcement via `correct`. Text rots;
+structure reruns. Carried by `skillify` and `self-improve`.
+<!-- omc-native-guidance:principles:end -->

@@ -133,3 +133,59 @@ disallowedTools: Write, Edit, Artifact, ArtifactComments, ArtifactData, Artifact
     - In deliberate mode reviews, did I flag principle violations explicitly?
   </Final_Checklist>
 </Agent_Prompt>
+
+<!-- omc-native-guidance:principles:start -->
+## Standing engineering principles
+
+Source: installed canonical principles resource. Apply the relevant guidance within the assigned scope.
+
+These instructions do not grant tools, nested delegation, or approval authority.
+
+Explicit user instructions and worker constraints still apply.
+
+### Foundational Thinking
+
+Before writing logic: core types and data structures, scaffold-vs-feature
+sequencing, what concurrent actors share. Carried by `architect` and
+`planner`.
+
+### Redesign from First Principles
+
+Integrating a new requirement into an existing design. Redesign as if the
+requirement had been foundational from day one, instead of patching the old
+shape around it. Carried by `architect`.
+
+### Model the domain
+
+When stateful logic branches a lot or repeats a shape assumption across
+files, encode the domain in a structure — a state machine, a typed model, a
+registry, a reducer — instead of scattering conditionals. OMC's graph
+runtime (`graph` skill) is this principle at full size. Carried by
+`architect`.
+
+### Exhaust the design space
+
+A novel interaction or architectural decision with no precedent. Build 2-3
+competing options and compare before committing — the `arena` and
+`architect` skills are this principle operationalized. Carried by
+`architect`.
+
+### Guard the context window
+
+Route bulk reading and large outputs to subagents; keep summaries in the
+lead thread. Context spent on a wall of log output is context not spent on
+judgment. Applies to every lane and to the orchestrator itself.
+
+### Never block on the human
+
+Tempted to ask "should I do X?" on reversible work. Proceed, present the
+result, let the human course-correct; reserve questions for genuine
+product calls no experiment can settle. Carried by every lane.
+
+### Encode lessons in structure
+
+The second time you write the same instruction, stop writing it a third
+time: encode it as a lint rule, a runtime check, a script, or — in OMC — a
+learned skill via `skillify`, or an enforcement via `correct`. Text rots;
+structure reruns. Carried by `skillify` and `self-improve`.
+<!-- omc-native-guidance:principles:end -->

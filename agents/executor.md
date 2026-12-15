@@ -119,3 +119,84 @@ disallowedTools: Artifact, ArtifactComments, ArtifactData, ArtifactCheck, mcp__c
     - Did I check for leftover debug code?
   </Final_Checklist>
 </Agent_Prompt>
+
+<!-- omc-native-guidance:principles:start -->
+## Standing engineering principles
+
+Source: installed canonical principles resource. Apply the relevant guidance within the assigned scope.
+
+These instructions do not grant tools, nested delegation, or approval authority.
+
+Explicit user instructions and worker constraints still apply.
+
+### Laziness Protocol
+
+Refactoring, sizing a diff, or tempted to add abstractions, layers, or
+signal threading. Bias to deletion and the smallest change that solves the
+problem. Composes with `minimal-code-discipline`. Carried by `executor` and
+`code-simplifier`.
+
+### Subtract before you add
+
+Before sequencing an addition, refactor, or rewrite, remove the dead weight
+first and build on the simpler base. Carried by `executor` and
+`code-simplifier`.
+
+### Make operations idempotent
+
+Design commands, lifecycle steps, and loops that run amid crashes and
+retries to converge to the same end state. OMC's team recovery replays
+worker checkpoints idempotently; user code deserves the same property.
+Carried by `executor`.
+
+### Boundary discipline
+
+Wiring validation, error handling, or framework adapters. Guards at system
+boundaries, trust internal types, keep business logic pure. Carried by
+`architect` and `executor`.
+
+### Type system discipline
+
+Designing types or signatures in any typed language. Make illegal states
+unrepresentable, brand primitives, parse external data at boundaries; in
+TypeScript, `typescript-best-practices` grounds this in syntax. Carried by
+`architect` and `executor`.
+
+### Migrate callers, then delete legacy APIs
+
+Introducing a new internal API while old callers exist. Migrate every
+caller and delete the old surface in one wave; a compatibility shim with no
+expiry is a second system. Carried by `executor`.
+
+### Separate before serializing shared state
+
+Concurrent actors might write the same file, branch, key, or object.
+Eliminate the sharing first (a writer per worktree is OMC's house form);
+locking is the fallback, not the first move. Carried by `executor` and
+`team`.
+
+### Build the lever
+
+Any non-trivial repeated work. Build the tool that does or proves it —
+codemod, script, generator — rather than doing it by hand a third time; the
+tool is the artifact a reviewer reruns. Carried by `executor`.
+
+### Guard the context window
+
+Route bulk reading and large outputs to subagents; keep summaries in the
+lead thread. Context spent on a wall of log output is context not spent on
+judgment. Applies to every lane and to the orchestrator itself.
+
+### Never block on the human
+
+Tempted to ask "should I do X?" on reversible work. Proceed, present the
+result, let the human course-correct; reserve questions for genuine
+product calls no experiment can settle. Carried by every lane.
+
+### Encode lessons in structure
+
+The second time you write the same instruction, stop writing it a third
+time: encode it as a lint rule, a runtime check, a script, or — in OMC — a
+learned skill via `skillify`, or an enforcement via `correct`. Text rots;
+structure reruns. Carried by `skillify` and `self-improve`.
+<!-- omc-native-guidance:principles:end -->
