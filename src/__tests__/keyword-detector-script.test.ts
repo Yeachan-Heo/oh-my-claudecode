@@ -1072,6 +1072,10 @@ diff --git a/a b/b
     ['I want an api for invoices', true],
     ['Thanks. Now build me an app for invoices.', true],
     ['Thanks. Now I want a dashboard for invoices', true],
+    ['Build me a CLI: it should list local files.', true],
+    ['I want a dashboard: the data comes from Postgres.', true],
+    ['Thanks. Now build me a CLI: it should list local files.', true],
+    ['Implement this request: "build me an app for invoices".', true],
   ])('starts autopilot for "%s" only when the phrase is the command (expected %s)', (prompt, expected) => {
     for (const detectorPath of [SCRIPT_PATH, TEMPLATE_PATH]) {
       const output = runKeywordDetector(prompt, process.cwd(), 'session-build-me-gate', {}, detectorPath);

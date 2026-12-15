@@ -1073,7 +1073,7 @@ function hasExplicitAutopilotInvocationContext(text, position, keywordLength, ke
         || AUTOPILOT_COMMAND_AFTER.test(afterKeyword)
         || /^[ \t]+(?:this|these|that|it|my|our|everything)(?![\p{L}\d])/iu.test(afterKeyword);
     }
-    return !AUTOPILOT_LEADING_STATUS.test(afterKeyword);
+    return isAutopilotCreationAlias(keywordText) || !AUTOPILOT_LEADING_STATUS.test(afterKeyword);
   }
   if (AUTOPILOT_TURN_BEFORE.test(tail) && AUTOPILOT_ON_AFTER.test(afterKeyword)) return true;
   if (AUTOPILOT_KEEP_USING_BEFORE.test(tail)) return true;
@@ -1085,9 +1085,10 @@ function hasExplicitAutopilotInvocationContext(text, position, keywordLength, ke
     return (atLineStart && AUTOPILOT_COMMAND_AFTER.test(afterKeyword))
       || hasConversationalInvocationNearKeyword(text, position, keywordLength, keywordText);
   }
-  if (AUTOPILOT_NOUN_USE_BEFORE.test(tail) || AUTOPILOT_COMMIT_LINE_BEFORE.test(tail) || AUTOPILOT_LEADING_STATUS.test(afterKeyword)) return false;
-  // A creation phrase is a command mid-sentence too ("Thanks. Now build me an app"); only a question or a quoted example is not.
-  if (isAutopilotCreationAlias(keywordText)) return !isWithinQuotedSpan(text, position);
+  if (AUTOPILOT_NOUN_USE_BEFORE.test(tail) || AUTOPILOT_COMMIT_LINE_BEFORE.test(tail)) return false;
+  // Creation requirements aren't mode status. Let isInformationalKeywordContext distinguish quoted tasks from examples.
+  if (isAutopilotCreationAlias(keywordText)) return true;
+  if (AUTOPILOT_LEADING_STATUS.test(afterKeyword)) return false;
   if (AUTOPILOT_COMMAND_AFTER.test(afterKeyword)) return true;
   if (hasConversationalInvocationNearKeyword(text, position, keywordLength, keywordText)) return true;
   return hasActivationIntentNearKeyword(text.slice(Math.max(lineStart, position - INFORMATIONAL_CONTEXT_WINDOW), Math.min(lineEnd, position + keywordLength + INFORMATIONAL_CONTEXT_WINDOW)), keywordText);
