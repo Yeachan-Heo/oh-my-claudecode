@@ -1,4 +1,5 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { execFileSync } from 'child_process';
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'fs';
 import { homedir, tmpdir } from 'os';
 import { basename, join } from 'path';
@@ -233,6 +234,60 @@ describe('session history search', () => {
     expect(report.results.map((result) => result.sessionId).sort()).toEqual([
       'session-current', 'session-current', 'session-replay', 'session-summary',
     ]);
+  });
+
+  it('searches resolved centralized artifacts in workspace-only scope', async () => {
+    const omcRoot = getOmcRoot(repoRoot);
+    writeTranscript(join(omcRoot, 'state', 'agent-replay-central.jsonl'), [{
+      t: 0, agent: 'executor', event: 'agent_start', task: 'centralized replay sentinel',
+    }]);
+    mkdirSync(join(omcRoot, 'sessions'), { recursive: true });
+    writeFileSync(join(omcRoot, 'sessions', 'central.json'), JSON.stringify({
+      session_id: 'central', summary: 'centralized replay sentinel',
+    }));
+
+    const report = await searchSessionHistory({
+      query: 'centralized replay sentinel', workingDirectory: repoRoot, workspaceOnly: true,
+    });
+
+    expect(report.scope.mode).toBe('workspace');
+    expect(report.totalMatches).toBe(2);
+    expect(report.results).toEqual(expect.arrayContaining([
+      expect.objectContaining({ sessionId: 'central', projectPath: repoRoot, sourceType: 'omc-session-replay' }),
+      expect.objectContaining({ sessionId: 'central', projectPath: repoRoot, sourceType: 'omc-session-summary' }),
+    ]));
+  });
+
+  it('does not assign shared HOME replay to the HOME Git worktree in workspace-only scope', async () => {
+    const home = join(tempRoot, 'home');
+    execFileSync('git', ['init', '--quiet', home]);
+    mkdirSync(otherProject, { recursive: true });
+    vi.stubEnv('HOME', home);
+    vi.stubEnv('USERPROFILE', home);
+    vi.stubEnv('OMC_STATE_DIR', undefined);
+    const cwd = vi.spyOn(process, 'cwd').mockReturnValue(home);
+    try {
+      expect(getOmcRoot(otherProject)).toBe(getOmcRoot(home));
+      const event = { t: 0, agent: 'executor', event: 'agent_start', task: 'shared replay sentinel' };
+      writeTranscript(join(getOmcRoot(home), 'state', 'agent-replay-shared.jsonl'), [
+        event,
+        { ...event, cwd: otherProject },
+        { ...event, cwd: home },
+      ]);
+
+      const report = await searchSessionHistory({
+        query: 'shared replay sentinel', workingDirectory: home, workspaceOnly: true,
+      });
+
+      expect(report.searchedFiles).toBe(1);
+      expect(report.totalMatches).toBe(1);
+      expect(report.results).toMatchObject([{
+        sessionId: 'shared', projectPath: home, sourceType: 'omc-session-replay', line: 3,
+      }]);
+    } finally {
+      cwd.mockRestore();
+      vi.unstubAllEnvs();
+    }
   });
 
   it('bounds retained matches while counting every match', () => {

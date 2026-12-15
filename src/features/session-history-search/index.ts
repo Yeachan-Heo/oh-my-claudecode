@@ -1,6 +1,6 @@
 import { execFileSync } from 'child_process';
 import { createReadStream, lstatSync, readdirSync, realpathSync } from 'fs';
-import { basename, dirname, isAbsolute, join, normalize, relative, resolve, sep } from 'path';
+import { dirname, isAbsolute, join, normalize, relative, resolve, sep } from 'path';
 import { createInterface } from 'readline';
 import {
   probeGitTopLevel,
@@ -149,7 +149,7 @@ function workspaceProjectMatcher(projectRoot: string): (projectPath: string | un
   };
 }
 
-function listConfinedJsonFiles(rootDir: string, recursive = true): string[] {
+function listConfinedJsonFiles(rootDir: string): string[] {
   const files: string[] = [];
   const stack = [rootDir];
   while (stack.length > 0) {
@@ -158,7 +158,7 @@ function listConfinedJsonFiles(rootDir: string, recursive = true): string[] {
       if (!isConfinedPath(current, rootDir) || !lstatSync(current).isDirectory()) continue;
       for (const entry of readdirSync(current, { withFileTypes: true })) {
         const filePath = join(current, entry.name);
-        if (entry.isDirectory() && recursive) {
+        if (entry.isDirectory()) {
           stack.push(filePath);
         } else if (entry.isFile() && /\.jsonl?$/.test(entry.name) && isConfinedPath(filePath, rootDir)) {
           files.push(filePath);
@@ -214,21 +214,14 @@ function buildWorkspaceTargets(projectRoot: string, transcriptProjectRoots: stri
     // Missing configuration has no transcripts, and never triggers legacy discovery.
   }
 
-  // Centralized and multi-repo state can share a root with other worktrees.
-  // Only the local writers' direct files establish ownership without reading it.
-  for (const sourceType of ['omc-session-summary', 'omc-session-replay'] as const) {
-    const replay = sourceType === 'omc-session-replay';
-    const dir = join(projectRoot, '.omc', replay ? 'state' : 'sessions');
-    for (const filePath of listConfinedJsonFiles(dir, false)) {
-      const id = (replay ? /^agent-replay-(.+)\.jsonl$/ : /^(.+)\.json$/).exec(basename(filePath))?.[1];
-      if (!id) continue;
-      try {
-        validateSessionId(id);
-      } catch {
-        continue;
-      }
-      targets.push({ filePath, sourceType, fileSessionId: id, artifactProject: projectRoot, workspaceBoundary: dir });
-    }
+  // Use the writers' resolved state root and shared ownership rules, including
+  // HOME-backed state that can contain unrelated non-Git sessions.
+  for (const target of listSessionArtifacts(projectRoot)) {
+    if (!target.fileSessionId) continue;
+    const dir = dirname(target.filePath);
+    if (!isConfinedPath(dir, dir) || !lstatSync(dir, { throwIfNoEntry: false })?.isDirectory()) continue;
+    if (!isConfinedPath(target.filePath, dir)) continue;
+    targets.push({ ...target, workspaceBoundary: dir });
   }
   return targets;
 }

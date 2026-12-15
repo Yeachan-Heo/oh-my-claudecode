@@ -24,6 +24,8 @@ import { getClaudeConfigDir } from '../utils/config-dir.js';
 import { MIN_NODE_VERSION } from '../utils/node-version.js';
 import { resolveNodeBinary } from '../utils/resolve-node.js';
 import { parseFrontmatter, stripLeadingUtf8Bom } from '../utils/frontmatter.js';
+import { loadPlaybookCatalog, type PlaybookCatalog } from '../features/builtin-skills/playbooks.js';
+import { renderPlaybookSelector } from '../agents/native-guidance.js';
 import { isSkininthegamebrosUser } from '../utils/skininthegamebros-user.js';
 import { syncUnifiedMcpRegistryTargets } from './mcp-registry.js';
 import { OMC_CONFIG_FILE_REL } from '../lib/paths.js';
@@ -1922,7 +1924,7 @@ function upsertYamlStringField(frontmatter: string, key: string, value: string):
   return `${frontmatter.trimEnd()}\n${line}`;
 }
 
-function renderCompactPluginSkillShim(skillDirName: string, content: string): string {
+function renderCompactPluginSkillShim(skillDirName: string, content: string, catalog?: PlaybookCatalog): string {
   const parsed = parseFrontmatter(content);
   let frontmatter = extractFrontmatterBlock(content) ?? `name: ${skillDirName}`;
   const rawDescription = getFrontmatterStringValue(parsed.metadata, 'short_description')
@@ -1934,7 +1936,8 @@ function renderCompactPluginSkillShim(skillDirName: string, content: string): st
   frontmatter = upsertYamlStringField(frontmatter, 'description', description);
   frontmatter = upsertYamlStringField(frontmatter, 'omc-full-body', fullBodyRelPath);
 
-  return `---\n${frontmatter.trim()}\n---\n\n${PLUGIN_COMPACT_SKILL_SHIM_MARKER}\nRead and follow the full skill body at \`${'${CLAUDE_PLUGIN_ROOT:-${OMC_PLUGIN_ROOT}}'}/${PLUGIN_FULL_SKILL_BODIES_DIR}/${skillDirName}/SKILL.md\`.\nThe plugin root is the directory containing both \`skills/\` and \`${PLUGIN_FULL_SKILL_BODIES_DIR}/\`. Do not resolve \`${PLUGIN_FULL_SKILL_BODIES_DIR}/${skillDirName}/SKILL.md\` under this shim's \`skills/${skillDirName}/\` directory.\n`;
+  const selector = catalog ? renderPlaybookSelector(skillDirName, catalog) : '';
+  return `---\n${frontmatter.trim()}\n---\n\n${PLUGIN_COMPACT_SKILL_SHIM_MARKER}\nRead and follow the full skill body at \`${'${CLAUDE_PLUGIN_ROOT:-${OMC_PLUGIN_ROOT}}'}/${PLUGIN_FULL_SKILL_BODIES_DIR}/${skillDirName}/SKILL.md\`.\nPlugin root: parent of \`skills/\` and \`${PLUGIN_FULL_SKILL_BODIES_DIR}/\`, not \`skills/${skillDirName}/\`.\n${selector ? `\n${selector}\n` : ''}`;
 }
 
 export function compactPluginSkillPayload(targetRoot: string): { compacted: number; totalBytes: number; errors: string[] } {
@@ -1946,6 +1949,16 @@ export function compactPluginSkillPayload(targetRoot: string): { compacted: numb
 
   if (!existsSync(skillsDir)) {
     return { compacted, totalBytes, errors };
+  }
+
+  let catalog: PlaybookCatalog | undefined;
+  if (existsSync(join(skillsDir, 'map', 'playbooks', 'index.json'))) {
+    try {
+      catalog = loadPlaybookCatalog(skillsDir);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      return { compacted, totalBytes, errors: [`Failed to load plugin playbook catalog: ${message}`] };
+    }
   }
 
   try {
@@ -1982,7 +1995,7 @@ export function compactPluginSkillPayload(targetRoot: string): { compacted: numb
       rmSync(archivedSkillDir, { recursive: true, force: true });
       cpSync(skillDir, archivedSkillDir, { recursive: true, force: true });
 
-      const shim = renderCompactPluginSkillShim(entry.name, content);
+      const shim = renderCompactPluginSkillShim(entry.name, content, catalog);
       writeFileSync(skillPath, shim);
       totalBytes += Buffer.byteLength(shim, 'utf-8');
       compacted += 1;
