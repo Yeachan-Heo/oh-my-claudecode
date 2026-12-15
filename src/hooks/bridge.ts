@@ -105,7 +105,6 @@ import {
 } from "./skill-state/index.js";
 import { resolveWorkflowInputWithWarning } from "../workflow/alias-resolver.js";
 import {
-  ULTRATHINK_MESSAGE,
   SEARCH_MESSAGE,
   ANALYZE_MESSAGE,
   TDD_MESSAGE,
@@ -1729,10 +1728,6 @@ async function processKeywordDetector(input: HookInput): Promise<HookOutput> {
         messages.push(RALPH_MESSAGE);
         break;
       }
-
-      case "ultrathink":
-        messages.push(ULTRATHINK_MESSAGE);
-        break;
 
       case "deepsearch":
         messages.push(SEARCH_MESSAGE);

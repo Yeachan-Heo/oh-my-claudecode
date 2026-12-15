@@ -157,6 +157,9 @@ describe('jev-delivery-guard per-logdir acknowledgments', () => {
 
     const deliveryDir = join(configDir, '.omc', 'jev-delivery');
     mkdirSync(deliveryDir, { recursive: true });
+    // Keep the detached daily worker from writing into the fixture during teardown.
+    const logDir = join(cwd, 'some-project');
+    writeFileSync(dailyFile(deliveryDir, logDir, 'daily.json'), JSON.stringify({ lastStart: now }), 'utf8');
 
     const sessionFile = join(configDir, '.omc', 'state', 'sessions', sessionId, 'jev-guard-state.json');
 
@@ -166,18 +169,12 @@ describe('jev-delivery-guard per-logdir acknowledgments', () => {
       now,
       pluginRoot: ROOT,
       configDir,
-      logDir: join(cwd, 'some-project'),
+      logDir,
       cwd,
     });
 
-    // Verify the record was created with shownByLogDir
-    try {
-      const record = JSON.parse(readFileSync(sessionFile, 'utf8'));
-      expect(record.shownByLogDir).toBeDefined();
-      expect(typeof record.shownByLogDir).toBe('object');
-    } catch {
-      // If file wasn't created, at least verify the function doesn't error
-      expect(result === null || typeof result === 'object').toBe(true);
-    }
+    expect(result).toBeNull();
+    const record = JSON.parse(readFileSync(sessionFile, 'utf8'));
+    expect(record.shownByLogDir).toEqual({});
   });
 });
