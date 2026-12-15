@@ -19,17 +19,35 @@ vi.mock('../installer/index.js', async () => {
 
 vi.mock('fs', async () => {
   const actual = await vi.importActual<typeof import('fs')>('fs');
+  // The product reads the bundled playbook catalog through the same fs module the
+  // tests mock. Serve the real catalog for that path so a test that mocks the
+  // plugin cache does not have to know about the catalog read.
+  const readCatalog = (path: unknown, options: unknown) =>
+    String(path).replace(/\\/g, '/').endsWith('/playbooks/index.json')
+      ? actual.readFileSync(
+          actual.realpathSync(process.cwd()) + '/skills/map/playbooks/index.json',
+          options as any,
+        )
+      : undefined;
+  const readFileSyncMock = vi.fn((path: unknown, options: unknown) =>
+    readCatalog(path, options) ?? '');
+  const setImplementation = readFileSyncMock.mockImplementation.bind(readFileSyncMock);
+  readFileSyncMock.mockImplementation = ((impl: any) => setImplementation((path: any, options: any) =>
+    readCatalog(path, options) ?? impl(path, options))) as any;
   return {
     ...actual,
     cpSync: vi.fn(),
     existsSync: vi.fn(),
     mkdirSync: vi.fn(),
-    readFileSync: vi.fn(),
+    readFileSync: readFileSyncMock,
     writeFileSync: vi.fn(),
     renameSync: vi.fn(),
     readdirSync: vi.fn(),
     rmSync: vi.fn(),
     statSync: vi.fn(),
+    // The product also resolves the bundled playbook catalog through
+    // realpathSync, so the mock has to cover it like statSync/existsSync.
+    realpathSync: vi.fn((path: Parameters<typeof actual.realpathSync>[0]) => String(path)),
   };
 });
 
