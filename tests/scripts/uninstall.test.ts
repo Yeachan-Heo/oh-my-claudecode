@@ -94,6 +94,20 @@ describe.skipIf(process.platform !== 'linux')('scripts/uninstall.sh', () => {
     expect(readFileSync(userHud, 'utf8')).toBe('notes');
   });
 
+  it.each(['hud', 'hud/lib'])('preserves files through linked %s', (dir) => {
+    const shared = join(home, 'shared');
+    mkdirSync(join(shared, 'lib'), { recursive: true });
+    const script = join(shared, 'omc-hud.mjs');
+    const helper = join(shared, 'lib/config-dir.sh');
+    writeFileSync(script, 'hud');
+    writeFileSync(helper, 'helper');
+    if (dir === 'hud/lib') mkdirSync(join(config, 'hud'));
+    symlinkSync(dir === 'hud' ? shared : join(shared, 'lib'), join(config, dir));
+    uninstall();
+    expect(readFileSync(script, 'utf8')).toBe('hud');
+    expect(readFileSync(helper, 'utf8')).toBe('helper');
+  });
+
   it.each(['hooks', 'hooks/lib'])('does not remove helpers through linked %s', (dir) => {
     const shared = join(home, 'shared');
     mkdirSync(join(shared, 'lib'), { recursive: true });
@@ -110,6 +124,22 @@ describe.skipIf(process.platform !== 'linux')('scripts/uninstall.sh', () => {
     const custom = { type: 'command', command: 'node hooks/session-end.mjs.custom' };
     const prompt = { type: 'prompt', prompt: 'Check output' };
     const statusLine = { type: 'command', command: 'node custom.js' };
+
+    it.each(['./profiles//work', 'custom"config'])('matches installer commands for %s', (dir) => {
+      config = `${home}/${dir}`;
+      mkdirSync(join(config, 'hooks'), { recursive: true });
+      const hook = join(config, 'hooks/session-end.mjs');
+      copyFileSync('templates/hooks/session-end.mjs', hook);
+      const root = join(home, dir).replace(/"/g, '\\"');
+      const file = join(config, 'settings.json');
+      writeFileSync(file, JSON.stringify({
+        statusLine: `node "${root}/hud/omc-hud.mjs"`,
+        hooks: { SessionEnd: [{ hooks: [{ type: 'command', command: `node "${root}/hooks/session-end.mjs"` }] }] },
+      }));
+      uninstall();
+      expect(existsSync(hook)).toBe(false);
+      expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual({});
+    });
 
     it.each(['modified', 'dangling'])('keeps a %s hook and its registration', (kind) => {
       mkdirSync(join(config, 'hooks/lib'), { recursive: true });

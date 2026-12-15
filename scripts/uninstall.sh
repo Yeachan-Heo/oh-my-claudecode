@@ -18,6 +18,11 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 # Claude Code config directory (defaults to ~/.claude)
 CLAUDE_CONFIG_DIR="$(resolve_claude_config_dir)"
+# Match the installer's lexical normalization without following directory links.
+CLAUDE_CONFIG_DIR="$(node -p 'require("node:path").normalize(process.argv[1])' -- "$CLAUDE_CONFIG_DIR")"
+if [[ "$CLAUDE_CONFIG_DIR" != / ]]; then
+  CLAUDE_CONFIG_DIR="${CLAUDE_CONFIG_DIR%/}"
+fi
 
 echo "This will remove ALL OMC components from:"
 echo "  $CLAUDE_CONFIG_DIR"
@@ -138,10 +143,15 @@ fi
 
 # Remove HUD statusline files the installer writes (hud/ itself is removed only when empty)
 echo -e "${BLUE}Removing HUD statusline...${NC}"
-rm -f "$CLAUDE_CONFIG_DIR/hud/omc-hud.mjs" "$CLAUDE_CONFIG_DIR/hud/omc-hud-cache.sh" "$CLAUDE_CONFIG_DIR/hud/find-node.sh"
-rm -f "$CLAUDE_CONFIG_DIR/hud/lib/config-dir.mjs" "$CLAUDE_CONFIG_DIR/hud/lib/config-dir.sh"
-rmdir "$CLAUDE_CONFIG_DIR/hud/lib" 2>/dev/null || true
-rmdir "$CLAUDE_CONFIG_DIR/hud" 2>/dev/null || true
+hud="$CLAUDE_CONFIG_DIR/hud"
+if [[ ! -L "$hud" ]]; then
+  rm -f "$hud/omc-hud.mjs" "$hud/omc-hud-cache.sh" "$hud/find-node.sh"
+  if [[ ! -L "$hud/lib" ]]; then
+    rm -f "$hud/lib/config-dir.mjs" "$hud/lib/config-dir.sh"
+    rmdir "$hud/lib" 2>/dev/null || true
+  fi
+  rmdir "$hud" 2>/dev/null || true
+fi
 
 # Remove version, state, and config files
 echo -e "${BLUE}Removing state and config files...${NC}"
@@ -164,9 +174,14 @@ if [ -f "$SETTINGS_FILE" ] && command -v jq &> /dev/null; then
 
     # Config dir spellings the installer writes into settings.json: the literal default
     # ("~/.claude" for older installs) or the absolute CLAUDE_CONFIG_DIR path. Regex-escaped.
-    escape_regex() { printf '%s' "$1" | sed -e 's#[][\.*^$+?(){}|/]#\\&#g'; }
+    escape_regex() { printf '%s' "$1" | sed -e 's#[][\\.*^$+?(){}|/]#\\&#g'; }
     config_roots_re='\$\{CLAUDE_CONFIG_DIR:-\$HOME/\.claude\}'
     config_roots_re="$config_roots_re|$(escape_regex "$CLAUDE_CONFIG_DIR")"
+    # quoteCommandPath escapes embedded double quotes before storing commands.
+    if [[ "$CLAUDE_CONFIG_DIR" == *'"'* ]]; then
+      quoted_root="${CLAUDE_CONFIG_DIR//\"/\\\"}"
+      config_roots_re+="|$(escape_regex "$quoted_root")"
+    fi
     if [[ "$CLAUDE_CONFIG_DIR" == "$HOME/.claude" ]]; then
       config_roots_re+='|~/\.claude|\$HOME/\.claude|\$\{HOME\}/\.claude'
     fi
