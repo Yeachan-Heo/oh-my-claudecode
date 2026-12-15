@@ -13,13 +13,14 @@ const success: InstallResult = {
 };
 const failure = { ...success, success: false, message: 'Permission denied' };
 const install = vi.fn(() => success);
+const isInstalled = vi.fn(() => false);
 const hasEnabledOmcPlugin = vi.fn(() => true);
 const hasPluginProvidedSkillFiles = vi.fn(() => true);
 
 vi.mock(import('../../installer/index.js'), async (importOriginal) => ({
   ...await importOriginal(),
   install,
-  isInstalled: () => false,
+  isInstalled,
   hasEnabledOmcPlugin,
   hasPluginProvidedSkillFiles,
 }));
@@ -69,6 +70,18 @@ describe.each([
       expect(output).not.toMatch(/\/omc-default|omc-setup|--local|--global/);
     },
   );
+});
+
+it('refuses to reinstall an existing installation without --force', async () => {
+  isInstalled.mockReturnValueOnce(true);
+  const output = await run('install');
+  expect(install).not.toHaveBeenCalled();
+  expect(output).toContain('OMC is already installed.');
+});
+
+it('prints a deprecation note for omc install unless --quiet', async () => {
+  await run('install');
+  expect(console.error).toHaveBeenCalledWith(expect.stringContaining('Deprecated: "omc install"'));
 });
 
 it('keeps a successful omc install --quiet silent', async () => {
