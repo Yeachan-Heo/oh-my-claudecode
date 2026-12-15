@@ -112,6 +112,19 @@ test('bare flags select one ID, with optional equals or a fully quoted value', (
   for (const args of cases) assert.equal(parsePlaybookInvocation(args), 'feature', args);
 });
 
+test('in-word apostrophes in task prose do not hide explicit selectors', () => {
+  assert.equal(parsePlaybookInvocation("don't alter behavior --playbook feature"), 'feature');
+  assert.equal(parsePlaybookInvocation("we're keeping users' behavior --playbook=bug-fix"), 'bug-fix');
+  assert.equal(parsePlaybookInvocation("'don't alter --playbook feature'"), undefined);
+  const selected = selectSkillPlaybook('execute', "don't alter behavior --playbook feature", skills);
+  assert.equal(selected?.id, 'feature');
+  assert.equal(selected?.owner, 'execute');
+  assert.throws(
+    () => selectSkillPlaybook('execute', "don't alter behavior --playbook not-shipped", skills),
+    failsWith('unknown-playbook'),
+  );
+});
+
 test('quoted, escaped, embedded, and post-terminator flags remain task text', () => {
   const cases = [
     "'--playbook feature'",

@@ -99,15 +99,24 @@ export function createGhProcessExecutor(limits: GhProcessLimits = {}): GhExecuto
     let retained = 0;
     let stop: GhCommandResult['stop'];
     let settled = false;
-    let forceKill: ReturnType<typeof setTimeout> | undefined;
-    // One stop path for timeout, cancellation, and output overflow. It requests
-    // termination, then force-kills after a grace period so a hung child cannot
-    // hold the promise forever.
+    let terminationTimer: ReturnType<typeof setTimeout> | undefined;
+    // One stop path for timeout, cancellation, and output overflow. Tear down
+    // the owned pipes so a wrapper's inherited-stdio helper cannot keep the
+    // promise pending after the direct child exits, then force-kill and settle
+    // within the bounded termination grace period.
     function finish(reason: NonNullable<GhCommandResult['stop']>): void {
       if (stop !== undefined || settled) return;
       stop = reason;
+      child.stdout.destroy();
+      child.stderr.destroy();
       child.kill();
-      forceKill = setTimeout(() => child.kill('SIGKILL'), killGraceMs);
+      terminationTimer = setTimeout(() => {
+        try {
+          child.kill('SIGKILL');
+        } finally {
+          complete(EXIT_STOP[reason]);
+        }
+      }, killGraceMs);
     }
     function append(chunk: string, stream: 'stdout' | 'stderr'): void {
       if (stop !== undefined) return;
@@ -123,9 +132,15 @@ export function createGhProcessExecutor(limits: GhProcessLimits = {}): GhExecuto
     signal?.addEventListener('abort', onAbort, { once: true });
     const cleanup = () => {
       clearTimeout(timer);
-      if (forceKill) clearTimeout(forceKill);
+      if (terminationTimer) clearTimeout(terminationTimer);
       signal?.removeEventListener('abort', onAbort);
     };
+    function complete(code: number): void {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve({ code, stdout, stderr, ...(stop ? { stop } : {}) });
+    }
     child.stdout.setEncoding('utf8');
     child.stderr.setEncoding('utf8');
     child.stdout.on('data', (chunk: string) => append(chunk, 'stdout'));
@@ -137,10 +152,7 @@ export function createGhProcessExecutor(limits: GhProcessLimits = {}): GhExecuto
       reject(error);
     });
     child.on('close', (code) => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      resolve({ code: stop ? EXIT_STOP[stop] : code ?? -1, stdout, stderr, ...(stop ? { stop } : {}) });
+      complete(stop ? EXIT_STOP[stop] : code ?? -1);
     });
   });
 }

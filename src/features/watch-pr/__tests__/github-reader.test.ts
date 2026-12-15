@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
@@ -463,6 +463,60 @@ describe('live GitHub watch reader', () => {
       expect(Buffer.byteLength(defaultCapped.stdout) + Buffer.byteLength(defaultCapped.stderr)).toBeLessThanOrEqual(1024 * 1024);
     } finally {
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('settles stopped reads within the kill grace when an inherited-stdio helper keeps pipes open', async () => {
+    const { createGhProcessExecutor } = await import('../github-reader.js');
+    const dir = mkdtempSync(join(tmpdir(), 'omc-gh-inherited-'));
+    const helper = join(dir, 'helper.mjs');
+    const wrapper = join(dir, 'wrapper.mjs');
+    writeFileSync(helper, [
+      "import { writeFileSync } from 'node:fs';",
+      'writeFileSync(process.argv[2], String(process.pid));',
+      'setTimeout(() => {}, 5000);',
+    ].join('\n'));
+    writeFileSync(wrapper, [
+      "import { spawn } from 'node:child_process';",
+      'const [helper, pidFile, mode] = process.argv.slice(2);',
+      'spawn(process.execPath, [helper, pidFile], { stdio: \'inherit\' });',
+      "if (mode === 'flood') process.stdout.write(Buffer.alloc(64 * 1024, 'x'));",
+      'setInterval(() => {}, 1000);',
+    ].join('\n'));
+    const scenarios = [
+      { name: 'timeout', mode: 'idle', signal: false, expected: { code: 124, stop: 'timeout' } },
+      { name: 'cancelled', mode: 'idle', signal: true, expected: { code: 130, stop: 'cancelled' } },
+      { name: 'output-limit', mode: 'flood', signal: false, expected: { code: 125, stop: 'output-limit' } },
+    ] as const;
+    try {
+      for (const [index, scenario] of scenarios.entries()) {
+        const pidFile = join(dir, `helper-${index}.pid`);
+        const controller = new AbortController();
+        const cancelTimer = scenario.signal ? setTimeout(() => controller.abort(), 100) : undefined;
+        const started = Date.now();
+        try {
+          const result = await createGhProcessExecutor({
+            ghBinary: process.execPath,
+            timeoutMs: 500,
+            killGraceMs: 100,
+            maxOutputBytes: 1024,
+            signal: controller.signal,
+          })([wrapper, helper, pidFile, scenario.mode]);
+          expect(Date.now() - started, scenario.name).toBeLessThan(2500);
+          expect(result, scenario.name).toMatchObject(scenario.expected);
+        } finally {
+          if (cancelTimer) clearTimeout(cancelTimer);
+        }
+      }
+    } finally {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      for (const [index] of scenarios.entries()) {
+        try {
+          const pid = Number(readFileSync(join(dir, `helper-${index}.pid`), 'utf8'));
+          if (Number.isInteger(pid) && pid > 0) process.kill(pid);
+        } catch { /* helper already exited */ }
+      }
+      rmSync(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
     }
   });
 

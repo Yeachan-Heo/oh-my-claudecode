@@ -16,8 +16,30 @@ vi.mock('../team/model-contract.js', () => ({
 
 import {
   detectSkillRuntimeAvailability,
+  maskInvocationScope,
   renderSkillRuntimeGuidance,
+  selectSkillInvocationMode,
 } from '../features/builtin-skills/runtime-guidance.js';
+
+describe('runtime-guidance: invocation scope masking', () => {
+  it('keeps explicit quality-mode flags after in-word apostrophes', () => {
+    expect(selectSkillInvocationMode('ai-slop-cleaner', "don't alter behavior --comments")).toBe('comments');
+    expect(selectSkillInvocationMode('ai-slop-cleaner', "won't touch docs --agent-docs")).toBe('agent-docs');
+    expect(selectSkillInvocationMode('technical-writing', "it's fine as-is --unslop")).toBe('unslop');
+    expect(maskInvocationScope("don't")).toBe("don't");
+  });
+
+  it('still treats quoted and escaped quality-mode flags as literal', () => {
+    expect(selectSkillInvocationMode('ai-slop-cleaner', "'--comments'")).toBeUndefined();
+    expect(selectSkillInvocationMode('ai-slop-cleaner', "don't alter '--comments'")).toBeUndefined();
+    expect(selectSkillInvocationMode('ai-slop-cleaner', String.raw`don\'t \--agent-docs`)).toBeUndefined();
+  });
+
+  it('still rejects conflicting quality modes after contractions', () => {
+    expect(() => selectSkillInvocationMode('ai-slop-cleaner', "don't --comments --agent-docs"))
+      .toThrow(/Conflicting modes/);
+  });
+});
 
 describe('runtime-guidance: ralplan/plan/ralph Codex availability', () => {
   beforeEach(() => {
