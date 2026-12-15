@@ -708,19 +708,16 @@ async function loadProjectMemoryModules() {
     const runtimeBase = getRuntimeBaseDir();
     const [
       projectMemoryStorage,
-      projectMemoryDetector,
       projectMemoryFormatter,
       rulesFinder,
     ] = await Promise.all([
       import(pathToFileURL(join(runtimeBase, 'dist', 'hooks', 'project-memory', 'storage.js')).href),
-      import(pathToFileURL(join(runtimeBase, 'dist', 'hooks', 'project-memory', 'detector.js')).href),
       import(pathToFileURL(join(runtimeBase, 'dist', 'hooks', 'project-memory', 'formatter.js')).href),
       import(pathToFileURL(join(runtimeBase, 'dist', 'hooks', 'rules-injector', 'finder.js')).href),
     ]);
 
     return {
       loadProjectMemory: projectMemoryStorage.loadProjectMemory,
-      detectProjectEnvironment: projectMemoryDetector.detectProjectEnvironment,
       // Opt-in (OMC_PROJECT_MEMORY_FRAME=1 or true): framed summary. Falls back to the bare summary when the
       // built formatter does not export the framed variant (dist is rebuilt by release, not by feature commits).
       formatContextSummary: (projectMemoryFrameEnabled()
@@ -801,7 +798,6 @@ function hasProjectMemoryContent(memory) {
 
 async function resolveProjectMemorySummary(directory, projectMemoryModules) {
   const {
-    detectProjectEnvironment,
     findProjectRoot,
     formatContextSummary,
     loadProjectMemory,
@@ -812,11 +808,8 @@ async function resolveProjectMemorySummary(directory, projectMemoryModules) {
     return '';
   }
 
-  // project-memory-session.mjs owns rescans and saves; a second writer here raced it and dropped hotPaths.
-  let memory = await loadProjectMemory?.(projectRoot);
-  if (!memory && detectProjectEnvironment) {
-    memory = await detectProjectEnvironment(projectRoot);
-  }
+  // The rescan before this step saves the memory; this only reads it.
+  const memory = await loadProjectMemory?.(projectRoot);
 
   if (!hasProjectMemoryContent(memory)) {
     return '';
@@ -1633,11 +1626,17 @@ async function runAbsorbedStep(step, options) {
       child.once('message', resolve);
       child.once('exit', () => resolve(null));
       child.on('error', () => resolve(null));
-      child.send({ step, options });
+      child.send({ step, options, deadline: Date.now() + ABSORBED_STEP_BUDGET_MS });
     });
   } finally {
     clearTimeout(timer);
-    child.kill('SIGKILL');
+    // Rescans and wiki updates may hold file locks. Stop waiting without
+    // interrupting an atomic save or the lock helper's finally block.
+    if (step === 'rescan' || step === 'wiki') {
+      if (child.connected) child.disconnect();
+    } else {
+      child.kill('SIGKILL');
+    }
     child.channel?.unref();
     child.unref();
   }
@@ -1650,6 +1649,44 @@ async function absorbedAdvisoryMessages(location, sessionId) {
     runAbsorbedStep('reconcile', location),
   ]);
   return results.flatMap((result) => (result.status === 'fulfilled' && result.value ? [result.value] : []));
+}
+
+// Workspace advisories absorbed from the standalone SessionStart hooks, in message order: the wiki index and the project memory
+// summary, then the run advisories. The project memory rescan saves what the wiki index and the summary read, so both run after
+// it. The rescan is a child step with its own budget; the save is atomic (atomicWriteJson), so when the rescan is skipped or cut
+// off the two read the memory that is saved. The run advisories do not read the memory and run alongside the rescan.
+async function workspaceAdvisoryMessages({ directory, omcRoot, data, sessionId, projectMemoryModules }) {
+  const runs = absorbedAdvisoryMessages({ stateRoot: omcRoot }, sessionId);
+  await settledStep(runAbsorbedStep('rescan', { directory, sessionId }));
+  const [wiki, summary] = await Promise.all([
+    settledStep(runAbsorbedStep('wiki', { data })),
+    projectMemoryModules ? projectMemorySummaryMessage(directory, projectMemoryModules) : null,
+  ]);
+  return [wiki, summary, ...(await runs)].filter(Boolean);
+}
+
+function settledStep(step) {
+  return step.catch(() => null);
+}
+
+async function projectMemorySummaryMessage(directory, projectMemoryModules) {
+  try {
+    const summary = await resolveProjectMemorySummary(directory, projectMemoryModules);
+    if (!summary) return null;
+    return `<project-memory-context>
+
+[PROJECT MEMORY]
+
+${cleanBlock(summary)}
+
+</project-memory-context>
+
+---
+`;
+  } catch {
+    // Project memory is additive only; never break session start.
+    return null;
+  }
 }
 
 async function main() {
@@ -1891,26 +1928,6 @@ Treat this as prior-session context only. Prioritize the user's newest request, 
 `);
     }
 
-    if (projectMemoryModules) {
-      try {
-        const summary = await resolveProjectMemorySummary(directory, projectMemoryModules);
-        if (summary) {
-          messages.push(`<project-memory-context>
-
-[PROJECT MEMORY]
-
-${cleanBlock(summary)}
-
-</project-memory-context>
-
----
-`);
-        }
-      } catch {
-        // Project memory is additive only; never break session start.
-      }
-    }
-
     // Check for notepad Priority Context
     const notepadPath = join(omcRoot, 'notepad.md');
     if (existsSync(notepadPath)) {
@@ -2145,10 +2162,10 @@ ${contextText ? cleanBlock(cleanContent.replace(/\r\n/g, '\n')) : cleanContent}
       additionalContext = buildSessionStartAdditionalContext(messages);
     }
 
-    // Stale-run and run-reconciliation advisories, absorbed from the standalone SessionStart hooks. They run after the
+    // Advisories absorbed from the standalone SessionStart hooks (see workspaceAdvisoryMessages). They run after the
     // restore is claimed, so a slow advisory cannot delay the publisher work. Their text is kept only when the whole
     // context, restore included, still fits, so a slow or failing step drops only its own text.
-    const advisories = await absorbedAdvisoryMessages({ stateRoot: omcRoot }, sessionId);
+    const advisories = await workspaceAdvisoryMessages({ directory, omcRoot, data, sessionId, projectMemoryModules });
     if (advisories.length > 0) {
       const withAdvisories = [...messages, ...advisories];
       const withAdvisoriesContext = buildSessionStartAdditionalContext(withAdvisories);

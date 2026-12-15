@@ -4,7 +4,7 @@
  *
  * Emits docs/design/issue-3704-prompt-ssot/measurements.json with:
  * - baseline repeated-clause stats over the legacy prompt corpus
- *   (CLAUDE.md + docs/CLAUDE.md + .github/CLAUDE.md + agents/*.md), where
+ *   (CLAUDE.md + docs/CLAUDE.md + agents/*.md), where
  *   normative clauses are hand-copied across projections
  * - SSOT repeated-clause stats over the canonical section corpus, where
  *   every normative clause is stored exactly once
@@ -31,7 +31,7 @@ function readIfExists(path: string): string | undefined {
 
 function legacyCorpus(): { files: string[]; texts: string[] } {
   const files: string[] = [];
-  for (const rel of ['CLAUDE.md', 'docs/CLAUDE.md', '.github/CLAUDE.md']) {
+  for (const rel of ['CLAUDE.md', 'docs/CLAUDE.md']) {
     if (existsSync(join(REPO_ROOT, rel))) files.push(rel);
   }
   const agentsDir = join(REPO_ROOT, 'agents');

@@ -197,58 +197,63 @@ describe('Contract 2: no unguarded $HOME/.claude in shell/script files', () => {
   });
 });
 
-// ── Contract 2b: setup jq writes must not truncate user config ────────────────
+// ── Contract 2b: setup node writes must not truncate user config ─────────────
 // Issue #2957 — `jq ... > "$CONFIG_FILE"` opens/truncates the config before
 // command-not-found can fail when jq is missing. Setup docs/scripts must fail
-// before destination redirection and write through temp files.
+// before destination redirection and write through temp files (node is the
+// JSON tool now).
 
-describe('Contract 2b: setup jq writes are guarded against truncation', () => {
+describe('Contract 2b: setup node writes are guarded against truncation', () => {
   const SETUP_MUTATION_FILES = [
     join(REPO_ROOT, 'skills', 'omc-setup', 'phases', '02-configure.md'),
     join(REPO_ROOT, 'skills', 'omc-setup', 'phases', '03-integrations.md'),
     join(REPO_ROOT, 'scripts', 'setup-progress.sh'),
   ];
 
-  const directJqRedirectViolations: { file: string; command: string }[] = [];
+  const liveNodeWriteViolations: { file: string; command: string }[] = [];
   const missingPreflightViolations: string[] = [];
 
   for (const file of SETUP_MUTATION_FILES) {
     const content = readFileSync(file, 'utf-8');
     const rel = relPath(file);
 
-    if (content.includes('jq') && !/command -v jq/.test(content)) {
+    if (content.includes('node') && !/command -v node/.test(content)) {
       missingPreflightViolations.push(rel);
     }
 
     const logicalCommands = content.replace(/\\\r?\n/g, ' ');
-    const directRedirectPattern =
-      /(?:echo|printf|cat|jq)\b[^;\n]*\bjq\b[^;\n]*>\s*(?:"\$(?:\{)?(?:CONFIG_FILE|SETTINGS_FILE)(?:\})?"|\$\{(?:CONFIG_FILE|SETTINGS_FILE)\})/g;
+    // A node call that takes the live config/settings file as its first file argument must take
+    // a temp file second: the script writes the temp file, then mv replaces the live one.
+    // Redirects are not checked: the only redirect into these files is a heredoc in the branch
+    // where the file does not exist yet, so it cannot truncate user data.
+    const nodeLiveWritePattern =
+      /\bnode\b[^\n]*"\$\{?(?:CONFIG_FILE|SETTINGS_FILE)\}?"[ \t]+"(?!\$\{?(?:TEMP_FILE|tmp_file)\}?")/g;
 
-    for (const match of logicalCommands.matchAll(directRedirectPattern)) {
-      directJqRedirectViolations.push({
+    for (const match of logicalCommands.matchAll(nodeLiveWritePattern)) {
+      liveNodeWriteViolations.push({
         file: rel,
         command: match[0].trim(),
       });
     }
   }
 
-  it('preflights jq before setup files use it for JSON mutation', () => {
+  it('preflights node before setup files use it for JSON mutation', () => {
     if (missingPreflightViolations.length > 0) {
       expect.fail(
-        `Setup files use jq without a command -v jq preflight:\n` +
+        `Setup files use node without a command -v node preflight:\n` +
           missingPreflightViolations.map(file => `  ${file}`).join('\n')
       );
     }
   });
 
-  it('does not redirect jq output directly to live setup config/settings files', () => {
-    if (directJqRedirectViolations.length > 0) {
+  it('never passes node a live setup config/settings file as its write target', () => {
+    if (liveNodeWriteViolations.length > 0) {
       expect.fail(
-        `Found destructive jq redirects that can truncate live setup files:\n` +
-          directJqRedirectViolations
+        `Found node calls that write live setup files directly:\n` +
+          liveNodeWriteViolations
             .map(v => `  ${v.file}: ${v.command}`)
             .join('\n') +
-          `\n\nWrite jq output to a temp file and mv it into place only after jq succeeds.`
+          `\n\nWrite node output to a temp file and mv it into place only after node succeeds.`
       );
     }
   });
