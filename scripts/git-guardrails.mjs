@@ -134,6 +134,8 @@ const quoteDoubleLiteral = value => /["$`\\]/.test(value) ? '\\' + value : value
 const normalizeVariable = token => /^\$\{[\w:]+\}$/.test(token) ? token : '${PSVariable}';
 const isNullVariable = token => /^\$(?:null|\{null\})$/i.test(token);
 const interpolateVariable = token => isNullVariable(token) ? '' : normalizeVariable(token);
+const assignedForeachHeader = new RegExp(`${powerShellAssignment}\\s*foreach\\s*$`, 'iu');
+const isBareBoundary = char => !char || /[\s;|&(){}<>=,]/.test(char);
 function decodePowerShellEscape(escaped) {
   if (escaped.length === 1) return PS_ESCAPES[escaped] ?? escaped;
   const point = Number.parseInt(escaped.slice(2, -1), 16);
@@ -231,7 +233,10 @@ function normalizePowerShell(command, depth = 0, argumentPosition = false, legac
       const subexpression = text.startsWith('$(');
       let body = text.slice(array || subexpression ? 2 : 1, -1).trim();
       // The collection after "in" runs as a pipeline, not as loop-variable arguments.
-      if (text.startsWith('(') && previous?.kind === 'code' && /(?:^|[;{}\n])\s*(?::[\p{L}\p{Nd}_-]+\s+)?foreach\s*$/iu.test(previous.text)) {
+      if (text.startsWith('(') && previous?.kind === 'code' && (
+        /(?:^|[;{}\n])\s*(?::[\p{L}\p{Nd}_-]+\s+)?foreach\s*$/iu.test(previous.text)
+        || assignedForeachHeader.test(previous.text)
+      )) {
         body = body.replace(/^\$(?:[\p{L}\p{Nd}_:]+|\{[^{}]+\})\s+in\s+/iu, '');
       }
       body = unwrapPowerShellGroups(body, depth);
@@ -298,11 +303,16 @@ function normalizePowerShell(command, depth = 0, argumentPosition = false, legac
         quoteDoubleLiteral(escaped ? decodePowerShellEscape(escaped) : token));
       return `"${mapPowerShellString(body, literal, interpolate, interpolateVariable)}"`;
     }
-    const translate = part => part.replace(/`\r?\n|`(u\{[\da-fA-F]{1,6}\}|.)|\\|\$(?=`)|\$\{(?:`.|[^}`])*\}|@\{|[{};=\n]|(?<!\S)\*>(?:>|&1)?/gs, (token, escaped) => {
+    const translate = part => part.replace(/`\r?\n|`(u\{[\da-fA-F]{1,6}\}|.)|\\|\$(?=`)|\$\{(?:`.|[^}`])*\}|\$(?:[nN][uU][lL][lL])(?![\p{L}\p{Nd}_:.\u005b(])|\$\$|@\{|[{};=\n]|(?<!\S)\*>(?:>|&1)?/gsu, (token, escaped, offset) => {
       // Bash recognizes the redirect but would pass the stream selector as argv.
       if (token.startsWith('*>')) return token.slice(1);
       // Script blocks delimit commands even without spaces. Leave braced
       // variables, quoted text and backtick-escaped braces intact.
+      if (token === '$$') return token;
+      if (isNullVariable(token)) {
+        const end = offset + token.length;
+        return isBareBoundary(part[offset - 1]) && isBareBoundary(part[end]) ? token : '';
+      }
       if (token.startsWith('${')) return normalizeVariable(token);
       if (token === '$') return quoteDoubleLiteral(token);
       if (token === '@{' || token === '{' || token === '}') {
