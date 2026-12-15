@@ -195,6 +195,61 @@ function isExplicitRalphSlashInvocation(prompt) {
   return /^\s*\/(?:oh-my-claudecode:)?ralph(?:\s|$|:)/i.test(prompt);
 }
 
+// RALPLAN gate for `ralph` (issue #997). Mirrors applyRalplanGate and
+// isUnderspecifiedForExecution in src/hooks/keyword-detector/index.ts, and the
+// message in src/hooks/bridge.ts; the TypeScript copies are the reference.
+const RALPH_GATE_BYPASS_PREFIXES = ['force:', '!'];
+const RALPH_GATE_WELL_SPECIFIED_SIGNALS = [
+  /\b[\w/.-]+\.(?:ts|js|py|go|rs|java|tsx|jsx|vue|svelte|rb|c|cpp|h|css|scss|html|json|yaml|yml|toml)\b/,
+  /(?:src|lib|test|spec|app|pages|components|hooks|utils|services|api|dist|build|scripts)\/\w+/,
+  /\b(?:function|class|method|interface|type|const|let|var|def|fn|struct|enum)\s+\w{2,}/i,
+  /\b[a-z]+(?:[A-Z][a-z]+)+\b/,
+  /\b[A-Z][a-z]+(?:[A-Z][a-z0-9]*)+\b/,
+  /\b[a-z]+(?:_[a-z]+)+\b/,
+  /(?:^|\s)#\d+\b/,
+  /^[^\S\r\n\u2028\u2029]*(?:\d+[.)]\s|-\s+\S|\*\s+\S)/m,
+  /\b(?:acceptance\s+criteria|test\s+(?:spec|plan|case)|should\s+(?:return|throw|render|display|create|delete|update))\b/i,
+  /\b(?:error:|bug\s*#?\d+|issue\s*#\d+|stack\s*trace|exception|TypeError|ReferenceError|SyntaxError)\b/i,
+  /```[\s\S]{20,}?```/,
+  /\b(?:PR\s*#\d+|commit\s+[0-9a-f]{7}|pull\s+request)\b/i,
+  /\bin\s+[\w/.-]+\.(?:ts|js|py|go|rs|java|tsx|jsx)\b/,
+  /\b(?:npm\s+test|npx\s+(?:vitest|jest)|pytest|cargo\s+test|go\s+test|make\s+test)\b/i,
+];
+const RALPH_GATE_NOTE =
+  `[RALPLAN GATE] Redirecting ralph \u2192 ralplan for scoping.\n` +
+  `Tip: add a concrete anchor to run directly next time:\n` +
+  `  \u2022 "ralph fix the bug in src/auth.ts"  (file path)\n` +
+  `  \u2022 "ralph implement #42"               (issue number)\n` +
+  `  \u2022 "ralph fix processKeyword"           (symbol name)\n` +
+  `Or prefix with \`force:\` / \`!\` to bypass.`;
+
+// Same text as TypeScript removeCodeBlocks: the gate reads file paths and
+// symbols, so the sanitizer that strips them must not run first.
+function removeCodeBlocksForRalphGate(text) {
+  return text
+    .replace(/```[\s\S]*?```/g, '')
+    .replace(/~~~[\s\S]*?~~~/g, '')
+    .replace(/`[^`]+`/g, '');
+}
+
+function isUnderspecifiedForRalphGate(text) {
+  const trimmed = text.trim();
+  if (!trimmed) return true;
+  if (RALPH_GATE_BYPASS_PREFIXES.some(prefix => trimmed.startsWith(prefix))) return false;
+  if (RALPH_GATE_WELL_SPECIFIED_SIGNALS.some(p => p.test(trimmed))) return false;
+  const stripped = trimmed.replace(/\b(?:ralph|autopilot|team)\b/gi, '').trim();
+  const effectiveWords = stripped.split(/\s+/).filter(w => w.length > 0).length;
+  return effectiveWords <= 15;
+}
+
+// Returns the matches with ralph replaced by ralplan, or null when the gate does not apply.
+function applyRalphRalplanGate(matches, text) {
+  if (!matches.some(m => m.name === 'ralph')) return null;
+  if (matches.some(m => m.name === 'cancel' || m.name === 'ralplan')) return null;
+  if (!isUnderspecifiedForRalphGate(text)) return null;
+  return [...matches.filter(m => m.name !== 'ralph'), { name: 'ralplan', args: '' }];
+}
+
 function isExplicitAskSlashInvocation(prompt) {
   return /^\s*\/(?:oh-my-claudecode:)?ask\s+(?:claude|codex|gemini|antigravity|agy|grok|cursor|muse)\b/i.test(prompt);
 }
@@ -2392,6 +2447,15 @@ async function main() {
     const taskSizeNotice = isTaskSizeNoticeEnabled();
     const taskSizeNotes = [];
 
+    // RALPLAN gate (issue #997), applied before task-size suppression as in the TypeScript
+    // bridge: an underspecified ralph prompt is redirected to ralplan, and the heavy-mode
+    // suppression below is skipped because the task is planned, not executed.
+    const ralphGated = applyRalphRalplanGate(resolved, removeCodeBlocksForRalphGate(prompt));
+    if (ralphGated) {
+      resolved = ralphGated;
+      taskSizeNotes.push(`${RALPH_GATE_NOTE}\n\n`);
+    }
+
     // Slash invocations the task-size filter never suppresses. Start-of-prompt slash
     // commands always count; a slash command anywhere is added below only when an
     // active task-size decision applies.
@@ -2482,6 +2546,7 @@ async function main() {
     // The classifier (the heuristic twin) decides when the active answer has no readable choice.
     const heuristicSaysSmall = Boolean(sizeTwin && (sizeTwin.size === 'small' || sizeTwin.size === 'quick'));
     if (
+      !ralphGated &&
       taskSizeDetectionConfig.enabled &&
       taskSizeDetectionConfig.suppressHeavyModesForSmallTasks &&
       ((jevTaskSizeResult &&
