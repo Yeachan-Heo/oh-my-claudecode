@@ -135,6 +135,8 @@ const PROTOCOL_SOURCE_IDLE_MS = 80;
 
 
 // Call only after resolveWorkerTarget has verified an exact canonical trusted target.
+// budget-guard.mjs is deliberately absent: its state-root resolution runs synchronous git
+// probes that a Worker cannot interrupt, so it stays on the killable child path.
 const TRUSTED_WORKER_HOOKS = new Map([
   ['keyword-detector.mjs', { event: 'UserPromptSubmit', timeoutCapMs: 8000 }],
   ['skill-injector.mjs', { event: 'UserPromptSubmit', timeoutCapMs: 12000 }],
@@ -144,6 +146,11 @@ const TRUSTED_WORKER_HOOKS = new Map([
   ['project-memory-posttool.mjs', { event: 'PostToolUse' }],
   ['post-tool-rules-injector.mjs', { event: 'PostToolUse' }],
   ['post-tool-directory-context-injector.mjs', { event: 'PostToolUse' }],
+  ['context-guard-stop.mjs', { event: 'Stop' }],
+  ['workflow-drift-guard.mjs', { event: 'Stop' }],
+  ['code-simplifier.mjs', { event: 'Stop' }],
+  ['pre-compact.mjs', { event: 'PreCompact' }],
+  ['permission-handler.mjs', { event: 'PermissionRequest' }],
 ]);
 
 function resolveTrustedWorkerTimeoutMs(targetPath, manifestHook) {
