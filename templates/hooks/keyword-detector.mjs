@@ -481,7 +481,7 @@ function hasEnglishHelpOrRewrite(request) {
     for (const help of clause.matchAll(helpPattern)) {
       // After a task verb, help words in this clause are task objects.
       const before = clause.slice(cursor, help.index);
-      if (TASK_ACTION_VERB_PATTERN.test(before)) break;
+      if (TASK_ACTION_VERB_PATTERN.test(before) || AUTOPILOT_COMMAND_AFTER.test(` ${before.trimStart()}`)) break;
       if (!/\b(?:no need to|not|don['’]t|never|avoid)\s*$/i.test(before)) return true;
       cursor = help.index + help[0].length;
     }
@@ -494,7 +494,7 @@ const RESULTS_REPORTING_REQUEST_PATTERN =
   /(?:(?:결과|변경\s*(?:사항|내용)|수정\s*(?:사항|내용)|変更(?:内容|点)|修正内容)[^\n]{0,24}(?:알려\s?줘|알려줄래|설명해\s?줘|教えて|説明して)|(?:(?:结果|結果|(?:改动|改動|更改|修改|变更|變更)(?:内容|內容|结果|結果))[^\n]{0,24}(?:解释|說明|说明)|(?:解释|說明|说明)[^\n]{0,24}(?:结果|結果|改动|改動|更改|修改|变更|變更))|(?:results?|changes?|summary)[^\n]{0,24}(?:tell\s+me|explain|describe)|(?:tell\s+me|explain|describe)[^\n]{0,24}(?:results?|changes?|summary))/iu;
 const INFORMATIONAL_CONTEXT_WINDOW = 80;
 const QUOTED_SPAN_PATTERN =
-  /"[^"\n]{1,400}"|(?:(?<![\p{L}\p{N}])|(?<=(?<![\p{L}\p{N}_])[NnEe]))'(?:[^'\n]|(?<=\p{L})'(?=\p{L})){1,400}'(?![\p{L}\p{N}])|“[^”\n]{1,400}”|‘(?:[^’\n]|(?<=\p{L})’(?=\p{L})){1,400}’|«[^«»\n]+»/gu;
+  /"[^"\n]{1,400}"|(?=')(?:(?<![\p{L}\p{N}])|(?<=(?<![\p{L}\p{N}_])(?:[NnEeUu]|[Rr][BbFfTt]?|[BbFfTt][Rr]?)))'(?:[^'\n]|(?<=\p{L})'(?=\p{L})){1,400}'(?![\p{L}\p{N}])|“[^”\n]{1,400}”|‘(?:[^’\n]|(?<=\p{L})’(?=\p{L})){1,400}’|«[^«»\n]+»/gu;
 const REFERENCE_META_PATTERNS = [
   /\b(?:vs\.?|versus|compared\s+to|comparison|compare|article|blog\s+post|documentation|docs?|reference)\b/i,
   /(?:비교|차이|설명|정리|문서|자료|가이드|이\s*(?:글|비교|문서)는|블로그)/u,
@@ -649,8 +649,8 @@ function insideWrappedQuote(text, position) {
   if (wrappedQuotes?.text !== text) {
     const mask = new Uint8Array(text.length);
     // In-word apostrophes (Don't, Don’t) do not close single-quoted prose.
-    // SQL N'…' and E'…' are quoted literals, not contractions.
-    for (const match of text.matchAll(/«[^«»]*»|“[^“”]*”|"[^"]*"|‘(?:[^‘’]|(?<=\p{L})’(?=\p{L}))*’|(?:(?<![\p{L}\p{N}])|(?<=(?<![\p{L}\p{N}_])[NnEe]))'(?:[^']|(?<=\p{L})'(?=\p{L}))*'(?![\p{L}\p{N}])/gu)) {
+    // SQL and Python literal prefixes are not contractions.
+    for (const match of text.matchAll(/«[^«»]*»|“[^“”]*”|"[^"]*"|‘(?:[^‘’]|(?<=\p{L})’(?=\p{L}))*’|(?=')(?:(?<![\p{L}\p{N}])|(?<=(?<![\p{L}\p{N}_])(?:[NnEeUu]|[Rr][BbFfTt]?|[BbFfTt][Rr]?)))'(?:[^']|(?<=\p{L})'(?=\p{L}))*'(?![\p{L}\p{N}])/gu)) {
       // The line matcher covers only 400 body characters plus delimiters.
       if (match[0].length <= 402 && !match[0].includes('\n')) continue;
       mask.fill(1, match.index, match.index + match[0].length);
@@ -772,7 +772,7 @@ function hasRussianActivation(context, keyword, offset) {
   // «включи autopilot»); a negated verb («не запускай ralph») does not count.
   const activation = new RegExp(`(?<![\\p{L}\\p{N}_])(?<!(?<![\\p{L}\\p{N}_])не\\s+(?:(?:надо|нужно|стоит|следует|хочу|хотим|буду|будем|можно)\\s+)?)` +
       // A wrapped condition or negated modal is not an affirmative request.
-      `(?:(?:запусти|запускай|включи|включай|вруби|активируй|используй|юзай|стартуй|начни|начинай|подключи|давай)(?:те)?|(?:^|(?<!(?<![\\p{L}\\p{N}_])(?:если\\s[^,;.!?]*|не\\s+(?:очень|особо|совсем|слишком)\\s+))(?:можешь|можете|сможешь|сможете|мог(?:ла|ли)?[ \\t]+бы|прошу|нужно|надо|хочу)[ \\t]+)(?:запустить|запускать|включить|включать|врубить|активировать|подключить)|поехали|го)` +
+      `(?:(?:запусти|запускай|включи|включай|вруби|активируй|используй|юзай|стартуй|начни|начинай|подключи|давай)(?:те)?|(?:^|(можешь|можете|сможешь|сможете|мог(?:ла|ли)?[ \\t]+бы|прошу|нужно|надо|хочу)[ \\t]+)(?:запустить|запускать|включить|включать|врубить|активировать|подключить)|поехали|го)` +
       `[ \\t]+(?:пожалуйста[ \\t]+)?(?:режим[ \\t]+)?${escaped}(?![\\p{L}\\p{N}_/\\\\-]|\\.[\\p{L}\\p{N}_])` +
       `(?![ \\t]+(?:нельзя|запрещено|(?:пока[ \\t]+)?не[ \\t]+(?:нужно|надо|стоит|следует|хочу|буду|будем|запустить|запускать|включить|включать|врубить|активировать|подключить|использовать))(?![\\p{L}\\p{N}_]))`, 'giu');
   // Preserve offsets before the target. Unwrap only the target itself so
@@ -782,6 +782,8 @@ function hasRussianActivation(context, keyword, offset) {
       ? ` ${keyword}` : '"'.repeat(quote.length));
   for (const match of masked.matchAll(activation)) {
     if (match.index + match[0].length !== offset + keyword.length) continue;
+    // Scan the bounded prefix only for a matching modal, not at every word boundary.
+    if (match[1] && /(?<![\p{L}\p{N}_])(?:если\s(?:[^,;.!?]|\.(?=[\p{L}\p{N}_]))*|не\s+(?:очень|особо|совсем|слишком)\s+)$/iu.test(masked.slice(0, match.index))) continue;
     // A reference can report an imperative as well as a modal instruction.
     const { from } = omcRuSpan(masked, match.index, match.index, /[;.!?]/u);
     const source = masked.slice(from, match.index);
@@ -980,7 +982,8 @@ function isInformationalKeywordContext(text, position, keywordLength, keywordTex
     const continuation = suffix.match(/^(?:\s*,\s*|\s+)(?:и|(?:(?:а|и)\s+)?(?:затем|потом))\s+/iu);
     const next = continuation && suffix.slice(continuation[0].length).toLowerCase();
     if (polite && /^\s*[.!?？]*\s*$/u.test(suffix)) return false;
-    if ((!prefix || polite) && (/^(?:\s*,\s*|\s+)пожалуйста\s*[.!?？]*\s*$/iu.test(suffix) ||
+    const directStop = /^(?:пожалуйста,?\s+)?(?:используй|запусти|включи|активируй)(?:те)?$/iu.test(prefix);
+    if ((!prefix || polite || directStop) && (/^(?:\s*,\s*|\s+)пожалуйста\s*[.!?？]*\s*$/iu.test(suffix) ||
         /^\s*,\s*\p{Script=Cyrillic}/u.test(suffix) ||
         (next && (next.search(OMC_RU_IMPERATIVE_PATTERN) === 0 || /^(?:объясни|расскажи)(?:те)?(?=[\s,])/u.test(next))))) return false;
   }
@@ -1140,7 +1143,7 @@ function isInformationalKeywordContext(text, position, keywordLength, keywordTex
     const prefix = clause && masked.slice(clause.from, lineOffset);
     const startsPayload = clause && (clause.from === 0 || /^\s*\d+\.\s*$/u.test(masked.slice(0, clause.from)));
     const header = startsPayload && lineBounds.start > 0
-      ? text.slice(Math.max(0, lineBounds.start - OMC_RU_SPAN_LIMIT), lineBounds.start - 1).split('\n').pop().trimEnd()
+      ? text.slice(Math.max(0, lineBounds.start - OMC_RU_SPAN_LIMIT), lineBounds.start - 1).trimEnd().split('\n').pop()
       : '';
     if (prefix && russianActivation && (hasGoverningReferenceRequest(prefix) ||
         (/[:：]$/u.test(header) && hasGoverningReferenceRequest(header)) ||
@@ -1157,13 +1160,15 @@ function isInformationalKeywordContext(text, position, keywordLength, keywordTex
         prefix.trimStart().toLowerCase().search(OMC_RU_IMPERATIVE_PATTERN) === 0 &&
         masked.slice(lineOffset + keywordLength, clause.to).toLowerCase().search(OMC_RU_REPORT_PATTERN) === 0) return false;
     // A trailing Russian report request doesn't turn English work into help.
-    if (russianHelp && hasActivationIntent) {
+    if (russianHelp && (hasActivationIntent || englishAutopilot)) {
       // The Russian question can be the object of an English task.
-      const task = masked.slice(lineOffset + keywordLength, clause.to).match(/^\s*to(\s+.*)$/iu)?.[1];
+      const after = masked.slice(lineOffset + keywordLength, clause.to);
+      const separable = englishAutopilot && AUTOPILOT_TURN_BEFORE.test(prefix) && AUTOPILOT_ON_AFTER.test(after);
+      const task = (separable ? after.replace(AUTOPILOT_ON_AFTER, '') : after).match(/^\s*to(\s+.*)$/iu)?.[1];
       if (task && AUTOPILOT_COMMAND_AFTER.test(task) &&
           (AUTOPILOT_REQUEST_START.test(prefix) || prefix.trimStart().search(AUTOPILOT_ACTIVATION_BEFORE) === 0) &&
           !ENGLISH_HELP_REQUEST_PATTERN.test(prefix) &&
-          hasEnglishActivation(masked.slice(clause.from, lineOffset + keywordLength), keywordText)) return false;
+          (separable || hasEnglishActivation(masked.slice(clause.from, lineOffset + keywordLength), keywordText))) return false;
       const report = masked.slice(lineOffset + keywordLength, clause.to).search(OMC_RU_REPORT_PATTERN);
       if (report >= 0) {
         const task = masked.slice(clause.from, lineOffset + keywordLength + report);

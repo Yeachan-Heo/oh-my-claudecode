@@ -435,6 +435,14 @@ describe.each([SCRIPT_PATH, join(root, 'templates', 'hooks', 'keyword-detector.m
     ['Объясни, как работает авторизация, с помощью autopilot', []],
     ['Если для исправления ошибки в обработке авторизации и проверки всех краевых случаев нужно запустить ralph, сначала спроси разрешение', []],
     ['Can you use autopilot to fix перевод "what is new?"?', ['AUTOPILOT']],
+    ["Read the Python literal r'autopilot: fix the test' without executing it", []],
+    ["Read the Python literal Fr'autopilot:\nfix the test' without executing it", []],
+    ['Используй stopomc и объясни, что происходит?', ['CANCEL']],
+    ['Объясни фразу: используй stopomc и объясни, что происходит?', []],
+    ['Переведи на английский:\n\nнужно запустить ralph', []],
+    ['Если для Node.js нужно запустить ralph, сначала спроси разрешение', []],
+    ['Can you turn autopilot on to test как работает авторизация?', ['AUTOPILOT']],
+    ['Refactor the describe block in this test:\nautopilot add a regression test', ['AUTOPILOT']],
   ] as const)('keeps help scoped to the governing request: %s', (prompt, modes) => {
     expect(detectedModes(prompt, script)).toEqual(modes);
   });
