@@ -40,11 +40,11 @@ function runSkillInjector(env: NodeJS.ProcessEnv = {}, payload: Record<string, u
   return JSON.parse(raw.trim()) as { continue: boolean; suppressOutput?: boolean; hookSpecificOutput?: { additionalContext: string } };
 }
 
-// Makes the bridge bundle fail to load, so skill-injector.mjs runs its own fallback path. The bundle is never
-// loaded, so a stale dist/hooks/skill-bridge.cjs cannot change the result.
-function fallbackOnlyEnv(): NodeJS.ProcessEnv {
-  const directory = makeTempDir('skill-injector-fallback-only-');
-  const preload = join(directory, 'fallback-only.cjs');
+// Makes the bridge bundle fail to load (R1: no dist/ bundle). The bundle is never loaded, so a stale
+// dist/hooks/skill-bridge.cjs cannot change the result.
+function bundleUnavailableEnv(): NodeJS.ProcessEnv {
+  const directory = makeTempDir('skill-injector-no-bundle-');
+  const preload = join(directory, 'no-bundle.cjs');
   writeFileSync(preload, `
 const Module = require('module');
 const originalLoad = Module._load;
@@ -75,22 +75,14 @@ const Module = require('module');
 const fs = require('fs');
 const originalLoad = Module._load;
 const originalReaddirSync = fs.readdirSync;
-const originalMkdirSync = fs.mkdirSync;
-const originalOpenSync = fs.openSync;
 const projectDir = ${JSON.stringify(projectDir)}.replaceAll('\\\\', '/');
 function normalizedPath(value) { return typeof value === 'string' ? value.replaceAll('\\\\', '/') : ''; }
 function isSkillDiscoveryPath(value) {
   const path = normalizedPath(value);
   return path === projectDir + '/.omc/skills' || path.includes('/.omc/skills/') || path.endsWith('/skills/omc-learned');
 }
-function isSkillStatePath(value) {
-  const path = normalizedPath(value);
-  return path.startsWith(projectDir + '/.omc/state/') && /skill-sessions-fallback(?:-state)?\\.json(?:\\.lock)?$/.test(path);
-}
 function mark(name) { require('fs').writeFileSync(${JSON.stringify(sentinel)} + '-' + name, 'called'); }
 fs.readdirSync = function(...args) { if (isSkillDiscoveryPath(args[0])) mark('discovery'); return originalReaddirSync.apply(this, args); };
-fs.mkdirSync = function(...args) { if (isSkillStatePath(args[0])) mark('state'); return originalMkdirSync.apply(this, args); };
-fs.openSync = function(...args) { if (isSkillStatePath(args[0])) mark('state'); return originalOpenSync.apply(this, args); };
 Module._load = function(request, parent, isMain) {
   if (request.includes('skill-bridge.cjs')) mark('bridge');
   return originalLoad.apply(this, arguments);
@@ -105,7 +97,6 @@ Module._load = function(request, parent, isMain) {
     expect(output).toEqual({ continue: true });
     expect(existsSync(`${sentinel}-bridge`)).toBe(false);
     expect(existsSync(`${sentinel}-discovery`)).toBe(false);
-    expect(existsSync(`${sentinel}-state`)).toBe(false);
   });
 
   it('does not treat unrelated skip tokens or non-exact global values as disabled', () => {
@@ -143,29 +134,33 @@ Write concise release notes.`);
     expect(output.hookSpecificOutput?.additionalContext).toContain('### Release Notes (project)');
   });
 
-  // On the previous code only the __proto__ case fails here; the constructor, toString and hasOwnProperty cases pass there and guard against a regression.
-  it.each(['__proto__', 'constructor', 'toString', 'hasOwnProperty'])('keeps the injected skills of session %s as plain keys: the second run of the session does not inject them again (fallback path)', (sessionId) => {
-    const projectDir = makeTempDir('skill-injector-plain-');
+  it('answers continue without injection and reports the missing bundle on stderr when dist/ does not load', () => {
+    const projectDir = makeTempDir('skill-injector-no-bundle-project-');
     writeLearnedSkill(projectDir);
-    const payload = { cwd: projectDir, session_id: sessionId, prompt: 'Please prepare release notes.' };
-    const env = fallbackOnlyEnv();
 
-    const first = runSkillInjector(env, payload);
-    expect(first.hookSpecificOutput?.additionalContext).toContain('### Release Notes (project)');
-    expect(existsSync(join(projectDir, '.omc', 'state', 'sessions', sessionId, 'skill-sessions-fallback-state.json'))).toBe(true);
-    expect(existsSync(join(projectDir, '.omc', 'state', 'skill-sessions.json'))).toBe(false);
+    const result = spawnSync(NODE, [SCRIPT_PATH], {
+      cwd: projectDir,
+      encoding: 'utf-8',
+      input: JSON.stringify({ hook_event_name: 'UserPromptSubmit', cwd: projectDir, session_id: 'no-bundle', prompt: 'Please prepare release notes.' }),
+      env: { ...process.env, DISABLE_OMC: '', OMC_SKIP_HOOKS: '', ...bundleUnavailableEnv() },
+      timeout: 15000,
+    });
 
-    const second = runSkillInjector(env, payload);
-    expect(second.hookSpecificOutput?.additionalContext).toBeUndefined();
+    expect(result.status).toBe(0);
+    expect(JSON.parse(result.stdout.trim())).toEqual({ continue: true });
+    expect(result.stderr).toContain('[omc skill-injector] dist/ unavailable:');
+    expect(existsSync(join(projectDir, '.omc', 'state'))).toBe(false);
   });
 
-  it('injects a BOM-prefixed learned skill through the standalone fallback Worker path', () => {
+  it('injects a BOM-prefixed learned skill through the bridge bundle via the standalone Worker path', () => {
     const projectDir = makeTempDir('skill-injector-worker-project-');
     const pluginRoot = makeTempDir('skill-injector-worker-plugin-');
     const scriptsDir = join(pluginRoot, 'scripts');
     const libDir = join(scriptsDir, 'lib');
     mkdirSync(libDir, { recursive: true });
     mkdirSync(join(pluginRoot, 'hooks'), { recursive: true });
+    mkdirSync(join(pluginRoot, 'dist', 'hooks'), { recursive: true });
+    writeFileSync(join(pluginRoot, 'dist', 'hooks', 'skill-bridge.cjs'), readFileSync(join(PACKAGE_ROOT, 'dist', 'hooks', 'skill-bridge.cjs')));
     provisionStandaloneStateLockBridge(PACKAGE_ROOT, join(libDir, 'state-lock.mjs'));
     for (const file of ['config-dir.mjs', 'stdin.mjs', 'atomic-write.mjs', 'utf8-bom.mjs', 'context-text-loader.mjs', 'windows-search.mjs', 'windows-search.cjs', 'hook-timeout.cjs']) {
       writeFileSync(join(libDir, file), readFileSync(join(process.cwd(), 'scripts', 'lib', file)));

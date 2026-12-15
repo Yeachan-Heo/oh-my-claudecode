@@ -291,7 +291,7 @@ describe('cancel-integration', () => {
     });
   });
 
-  describe('5. Team cancel', () => {
+  describe('4. Team cancel', () => {
     it('should clear team state while preserving native runtime and HUD mission records', async () => {
       const sessionId = 'team-cancel-test';
       const sessionDir = join(TEST_DIR, '.omc', 'state', 'sessions', sessionId);

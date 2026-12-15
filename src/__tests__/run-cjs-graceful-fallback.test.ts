@@ -142,7 +142,7 @@ describe('run.cjs — graceful fallback for stale plugin paths', () => {
 
   it('exits 0 when target script does not exist (stale CLAUDE_PLUGIN_ROOT)', () => {
     const staleVersion = join(fakeCacheBase, '4.2.14');
-    const staleTarget = join(staleVersion, 'scripts', 'persistent-mode.cjs');
+    const staleTarget = join(staleVersion, 'scripts', 'persistent-mode.mjs');
 
     // Do NOT create the version directory — simulates deleted cache
     const result = runCjs(staleTarget, {
@@ -548,7 +548,6 @@ describe('run.cjs trusted hook Worker selection', () => {
     ['post-tool-verifier.mjs', 'PostToolUse'],
     ['project-memory-posttool.mjs', 'PostToolUse'],
     ['post-tool-rules-injector.mjs', 'PostToolUse'],
-    ['post-tool-directory-context-injector.mjs', 'PostToolUse'],
   ])('uses a Worker for exact trusted per-tool hook %s', (script, event) => {
     const root = join(tmpDir, `${script}-root`);
     const target = join(root, 'scripts', script);

@@ -145,7 +145,6 @@ const TRUSTED_WORKER_HOOKS = new Map([
   ['post-tool-verifier.mjs', { event: 'PostToolUse' }],
   ['project-memory-posttool.mjs', { event: 'PostToolUse' }],
   ['post-tool-rules-injector.mjs', { event: 'PostToolUse' }],
-  ['post-tool-directory-context-injector.mjs', { event: 'PostToolUse' }],
   ['context-guard-stop.mjs', { event: 'Stop' }],
   ['workflow-drift-guard.mjs', { event: 'Stop' }],
   ['code-simplifier.mjs', { event: 'Stop' }],

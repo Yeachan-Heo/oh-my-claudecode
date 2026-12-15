@@ -91,12 +91,6 @@ describe('hooks async configuration (issue #4204)', () => {
     expect(hook?.async).not.toBe(true);
   });
 
-  it('post-tool-directory-context-injector MUST be sync (returns context/decisions)', () => {
-    const hook = findHook(manifest, 'PostToolUse', 'post-tool-directory-context-injector.mjs');
-    expect(hook).toBeDefined();
-    expect(hook?.async).not.toBe(true);
-  });
-
   it('post-tool-use-failure MUST be sync (returns context/decisions)', () => {
     const hook = findHook(manifest, 'PostToolUseFailure', 'post-tool-use-failure.mjs');
     expect(hook).toBeDefined();

@@ -110,14 +110,14 @@ describe('MINGW64 escape safety: no "!" in node -e inline scripts (issue #729)',
   });
 
   describe('specific regressions (issue #729)', () => {
-    it("omc-setup version-detect script uses v==='' not !v", () => {
+    it('omc-setup config type checks for empty strings without shell history expansion', () => {
       const setupDir = join(REPO_ROOT, 'skills', 'omc-setup');
       const files = [
         join(setupDir, 'SKILL.md'),
         ...readdirSync(join(setupDir, 'phases')).map(f => join(setupDir, 'phases', f)),
       ].filter(f => f.endsWith('.md'));
       const combined = files.map(f => readFileSync(f, 'utf-8')).join('\n');
-      expect(combined).toContain("if(v==='')");
+      expect(combined).toContain('typeof v === "string" && v !== "" ? v : "unknown"');
       expect(combined).not.toContain('if(!v)');
     });
 

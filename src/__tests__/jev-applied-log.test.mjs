@@ -643,7 +643,7 @@ describe('hook scripts with OMC_JEV_APPLIED_LOG=1', () => {
   it('skill-trigger: the keywords Jev changed', async () => {
     stubAnswers = { 'skill-trigger': { type: 'choice', choice: 'none' } };
     const context = makeContext();
-    await runHook(context, 'keyword-detector.mjs', { cwd: context.cwd, session_id: 'session-1', prompt: '/oh-my-claudecode:ralph fix the regression' }, 'skill-trigger');
+    await runHook(context, 'keyword-detector.mjs', { cwd: context.cwd, session_id: 'session-1', prompt: '/oh-my-claudecode:ralph fix the regression in src/app.ts' }, 'skill-trigger');
     const [line] = readLog(context, 'applied.jsonl');
     expect(line).toMatchObject({ point: 'skill-trigger', applied: { keywords: { from: ['ralph'], to: [] }, choice: 'none' } });
   }, 60_000);
@@ -651,7 +651,7 @@ describe('hook scripts with OMC_JEV_APPLIED_LOG=1', () => {
   it('skill-trigger: a choice that is not a string leaves the keywords the detector found', async () => {
     stubAnswers = { 'skill-trigger': { type: 'choice', choice: 42 } };
     const context = makeContext();
-    const output = await runHook(context, 'keyword-detector.mjs', { cwd: context.cwd, session_id: 'session-1', prompt: '/oh-my-claudecode:ralph fix the regression' }, 'skill-trigger');
+    const output = await runHook(context, 'keyword-detector.mjs', { cwd: context.cwd, session_id: 'session-1', prompt: '/oh-my-claudecode:ralph fix the regression in src/app.ts' }, 'skill-trigger');
     expect(JSON.stringify(output)).toContain('[MAGIC KEYWORD: RALPH]');
     expect(readLog(context, 'applied.jsonl')).toEqual([]);
   }, 60_000);
@@ -677,14 +677,14 @@ describe('hook scripts with OMC_JEV_APPLIED_LOG=1', () => {
   it('task-size: the heavy modes a small answer suppressed', async () => {
     stubAnswers = { 'task-size': { type: 'choice', choice: 'small', confidence: 0.95 } };
     const context = makeContext();
-    await runHook(context, 'keyword-detector.mjs', { cwd: context.cwd, session_id: 'session-1', prompt: 'quick: ralph fix the typo in the readme' }, 'task-size');
+    await runHook(context, 'keyword-detector.mjs', { cwd: context.cwd, session_id: 'session-1', prompt: 'quick: ralph fix the typo in the readme src/app.ts' }, 'task-size');
     const [line] = readLog(context, 'applied.jsonl');
     expect(line).toMatchObject({ point: 'task-size', applied: { size: 'small', confidence: 0.95, suppressed: ['ralph'] } });
   }, 60_000);
 
   it('task-size: an active answer without a readable choice keeps the classifier, and a winning size prefix still drops ralph', async () => {
     // The classifier decides the size; the prefix drops ralph as it does for any active answer, and it writes no applied line.
-    const prompt = 'quick: ralph fix the typo in the readme';
+    const prompt = 'quick: ralph fix the typo in the readme src/app.ts';
     const env = { OMC_JEV_TASK_SIZE_PREFIX_WINS: '1', OMC_JEV_TASK_SIZE_NOTICE: '1' };
     stubAnswers = { 'task-size': { type: 'choice', confidence: 0.95 } };
     const context = makeContext();
@@ -698,7 +698,7 @@ describe('hook scripts with OMC_JEV_APPLIED_LOG=1', () => {
 
   it('task-size: an active answer without a readable choice leaves the size to the classifier, which drops ralph for a small prompt with no prefix', async () => {
     // "typo" is a small signal, so the classifier rates the prompt small; the TypeScript bridge drops ralph for it too.
-    const prompt = 'ralph fix a typo';
+    const prompt = 'ralph fix a typo in src/app.ts';
     const env = { OMC_JEV_TASK_SIZE_NOTICE: '1' };
     const unreadable = [{ type: 'choice', confidence: 0.95 }, { type: 'choice', choice: false, confidence: 0.95 }, { type: 'choice', choice: null, confidence: 0.95 }, { type: 'choice', choice: 0, confidence: 0.95 }, { type: 'choice', choice: {}, confidence: 0.95 }, { type: 'choice', choice: 42, confidence: 0.95 }];
     for (const answer of unreadable) {
@@ -712,10 +712,20 @@ describe('hook scripts with OMC_JEV_APPLIED_LOG=1', () => {
     }
   }, 90_000);
 
+  it('task-size: a ralph prompt the RALPLAN gate redirects gets no kept-mode notice for a confident small answer', async () => {
+    // The gate skips task-size suppression and reports only the redirect, as the TypeScript bridge does.
+    stubAnswers = { 'task-size': { type: 'choice', choice: 'small', confidence: 0.99 } };
+    const context = makeContext();
+    const output = await runHook(context, 'keyword-detector.mjs', { cwd: context.cwd, session_id: 'session-1', prompt: 'ralph: fix this' }, 'task-size', { OMC_JEV_TASK_SIZE_NOTICE: '1' });
+    expect(JSON.stringify(output)).toContain('[RALPLAN GATE] Redirecting ralph');
+    expect(JSON.stringify(output)).not.toContain('kept although');
+    expect(JSON.stringify(output)).not.toContain('is below 0.9');
+  }, 90_000);
+
   it('task-size: a readable large answer keeps ralph for the same small prompt', async () => {
     stubAnswers = { 'task-size': { type: 'choice', choice: 'large', confidence: 0.95 } };
     const context = makeContext();
-    const output = await runHook(context, 'keyword-detector.mjs', { cwd: context.cwd, session_id: 'session-1', prompt: 'ralph fix a typo' }, 'task-size', { OMC_JEV_TASK_SIZE_NOTICE: '1' });
+    const output = await runHook(context, 'keyword-detector.mjs', { cwd: context.cwd, session_id: 'session-1', prompt: 'ralph fix a typo in src/app.ts' }, 'task-size', { OMC_JEV_TASK_SIZE_NOTICE: '1' });
     expect(JSON.stringify(output)).not.toContain('suppressed: ralph');
     expect(JSON.stringify(output)).toContain('[MAGIC KEYWORD: RALPH]');
   }, 90_000);
@@ -732,7 +742,7 @@ describe('hook scripts with OMC_JEV_APPLIED_LOG=1', () => {
   }, 90_000);
 
   it('task-size: no line for heavy modes that a winning size prefix dropped (OMC_JEV_TASK_SIZE_PREFIX_WINS)', async () => {
-    const prompt = 'quick: ralph fix the typo in the readme';
+    const prompt = 'quick: ralph fix the typo in the readme src/app.ts';
     const env = { OMC_JEV_TASK_SIZE_PREFIX_WINS: '1', OMC_JEV_TASK_SIZE_NOTICE: '1' };
     // The prefix drops ralph whatever Jev answers; Jev's answer changed nothing here.
     for (const answer of [{ choice: 'large', confidence: 0.95 }, { choice: 'medium', confidence: 0.95 }, { choice: 'small', confidence: 0.5 }]) {
