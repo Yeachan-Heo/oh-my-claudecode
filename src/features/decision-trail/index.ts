@@ -1,4 +1,4 @@
-import { appendFileSync, readFileSync } from 'node:fs';
+import { appendFileSync, existsSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { withFileLock, lockPathFor } from '../../lib/file-lock.js';
 import { getGitTopLevel, getOmcRoot, getProjectIdentifier } from '../../lib/worktree-paths.js';
@@ -43,6 +43,16 @@ function validateTaskSlug(taskSlug: string): void {
   }
 }
 
+/** Pre-scope trail location; still reopened when the scoped file does not exist yet. */
+export function legacyDecisionTrailPath(
+  taskSlug: string,
+  worktreeRoot?: string,
+  env: NodeJS.ProcessEnv = process.env,
+): string {
+  validateTaskSlug(taskSlug);
+  return join(getOmcRoot(worktreeRoot, env), 'state', `decision-trail-${taskSlug}.tsv`);
+}
+
 /** Follow the native ledger's state-root/project/state layout, including redirected roots. */
 export function defaultDecisionTrailPath(
   taskSlug: string,
@@ -53,7 +63,13 @@ export function defaultDecisionTrailPath(
   const root = worktreeRoot ? resolve(worktreeRoot) : getGitTopLevel() ?? process.cwd();
   // Workspace markers select the shared state root, not the individual repo's identity.
   const projectId = getProjectIdentifier(root, { ...env, OMC_DISABLE_MULTIREPO: '1' });
-  return join(getOmcRoot(worktreeRoot, env), projectId, 'state', `decision-trail-${taskSlug}.tsv`);
+  const stateRoot = getOmcRoot(worktreeRoot, env);
+  const scoped = join(stateRoot, projectId, 'state', `decision-trail-${taskSlug}.tsv`);
+  if (!existsSync(scoped)) {
+    const legacy = join(stateRoot, 'state', `decision-trail-${taskSlug}.tsv`);
+    if (existsSync(legacy)) return legacy;
+  }
+  return scoped;
 }
 
 function parseIdentity(value: unknown): DecisionTrailIdentity {

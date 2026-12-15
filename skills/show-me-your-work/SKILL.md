@@ -57,6 +57,9 @@ timestamp for recorded events.
 The canonical path is `<OMC root>/<project scope>/state/decision-trail-{task-slug}.tsv`.
 The root follows native `OMC_STATE_DIR` and parent `.omc-workspace` resolution.
 The project scope separates sibling repositories under a shared root.
+When a pre-scope trail already exists at
+`<OMC root>/state/decision-trail-{task-slug}.tsv` and the scoped file does not,
+`defaultDecisionTrailPath` reopens the legacy trail instead of starting a second file.
 Sessions for the same project and task share one file. The task slug accepts
 only lowercase letters, digits, and single separating hyphens, up to 128 characters.
 

@@ -318,6 +318,41 @@ describe('native decision trail', () => {
     expect((await readDecisionTrail(second))[0].decision).toBe('Sibling choice');
   });
 
+  it('reopens a pre-scope legacy trail by default and prefers the scoped trail once it exists', async () => {
+    const directory = tempDir();
+    const project = join(directory, 'project');
+    mkdirSync(project);
+    const central = join(directory, 'central');
+    const code = `
+      const { mkdirSync, writeFileSync } = await import('node:fs');
+      const { dirname } = await import('node:path');
+      const { appendDecisionTrail, defaultDecisionTrailPath, legacyDecisionTrailPath, readDecisionTrail } = await import(process.argv[1]);
+      const [root] = process.argv.slice(2);
+      const legacy = legacyDecisionTrailPath('locked-trail', root);
+      const scoped = defaultDecisionTrailPath('locked-trail', root);
+      mkdirSync(dirname(legacy), { recursive: true });
+      writeFileSync(legacy, '${DECISION_TRAIL_HEADER}\\n2026-12-12T00:00:00Z\\told\\tLegacy choice\\tNone considered\\told evidence\\n');
+      const reopened = defaultDecisionTrailPath('locked-trail', root);
+      await appendDecisionTrail(reopened, { taskSlug: 'locked-trail', runId: 'session-1',
+        event: 'decision', decision: 'New choice', rejected: 'None considered', evidence: 'new evidence' });
+      const rows = await readDecisionTrail(legacy);
+      mkdirSync(dirname(scoped), { recursive: true });
+      writeFileSync(scoped, '${DECISION_TRAIL_HEADER}\\n');
+      const preferred = defaultDecisionTrailPath('locked-trail', root);
+      console.log(JSON.stringify({ legacy, scoped, reopened, preferred, rows }));
+    `;
+    const result = JSON.parse(await runSource(code, [sourceUrl, project], {
+      OMC_STATE_DIR: central, OMC_DISABLE_MULTIREPO: '1', GIT_CEILING_DIRECTORIES: directory,
+    }));
+    expect(result.scoped).not.toBe(result.legacy);
+    expect(result.reopened).toBe(result.legacy);
+    expect(result.preferred).toBe(result.scoped);
+    expect(result.rows).toMatchObject([
+      { line: 2, task: 'old', decision: 'Legacy choice', evidence: 'old evidence' },
+      { line: 3, identity: { taskSlug: 'locked-trail', runId: 'session-1', event: 'decision' } },
+    ]);
+  });
+
   it('uses the checkout state root by default through the documented source invocation', async () => {
     const code = `
       const { defaultDecisionTrailPath } = await import(process.argv[1]);

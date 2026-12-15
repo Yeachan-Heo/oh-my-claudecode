@@ -7,8 +7,11 @@
  */
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { hardenWindowsExeSearch } from '../../utils/windows-search.js';
 import { captureGithubObservation, createGhProcessExecutor, type GhTarget } from './github-reader.js';
 import type { WatchObservation } from './snapshots.js';
+
+hardenWindowsExeSearch();
 
 const USAGE =
   'usage: watch-pr-capture --repo <owner/repo> --pr <number> [--pr <number> ...] ' +
