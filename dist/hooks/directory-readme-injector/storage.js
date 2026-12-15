@@ -7,12 +7,12 @@
  */
 import { existsSync, mkdirSync, readFileSync, writeFileSync, unlinkSync, } from 'node:fs';
 import { join } from 'node:path';
-import { getReadmeInjectorStoragePath } from './constants.js';
+import { README_INJECTOR_STORAGE } from './constants.js';
 /**
  * Get storage file path for a session.
  */
 function getStoragePath(sessionID) {
-    return join(getReadmeInjectorStoragePath(), `${sessionID}.json`);
+    return join(README_INJECTOR_STORAGE, `${sessionID}.json`);
 }
 /**
  * Load set of injected directory paths for a session.
@@ -34,9 +34,8 @@ export function loadInjectedPaths(sessionID) {
  * Save set of injected directory paths for a session.
  */
 export function saveInjectedPaths(sessionID, paths) {
-    const storagePath = getReadmeInjectorStoragePath();
-    if (!existsSync(storagePath)) {
-        mkdirSync(storagePath, { recursive: true });
+    if (!existsSync(README_INJECTOR_STORAGE)) {
+        mkdirSync(README_INJECTOR_STORAGE, { recursive: true });
     }
     const data = {
         sessionID,

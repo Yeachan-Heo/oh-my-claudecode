@@ -7,12 +7,12 @@
  */
 import { existsSync, mkdirSync, readFileSync, writeFileSync, unlinkSync, } from 'fs';
 import { join } from 'path';
-import { getRulesInjectorStoragePath } from './constants.js';
+import { RULES_INJECTOR_STORAGE } from './constants.js';
 /**
  * Get storage path for a session.
  */
 function getStoragePath(sessionId) {
-    return join(getRulesInjectorStoragePath(), `${sessionId}.json`);
+    return join(RULES_INJECTOR_STORAGE, `${sessionId}.json`);
 }
 /**
  * Load injected rules for a session.
@@ -38,9 +38,8 @@ export function loadInjectedRules(sessionId) {
  * Save injected rules for a session.
  */
 export function saveInjectedRules(sessionId, data) {
-    const storagePath = getRulesInjectorStoragePath();
-    if (!existsSync(storagePath)) {
-        mkdirSync(storagePath, { recursive: true });
+    if (!existsSync(RULES_INJECTOR_STORAGE)) {
+        mkdirSync(RULES_INJECTOR_STORAGE, { recursive: true });
     }
     const storageData = {
         sessionId,

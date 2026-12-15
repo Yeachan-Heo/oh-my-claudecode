@@ -14,11 +14,9 @@ import { OmcPaths, getOmcRoot } from "../../lib/worktree-paths.js";
 import { parseYamlMetadata } from "./parser.js";
 import { expandTriggers } from "./transliteration-map.js";
 import { stripLeadingUtf8Bom } from "../../utils/frontmatter.js";
-import { getGlobalOmcConfigPath, getGlobalOmcConfigCandidates } from "../../utils/paths.js";
 // Re-export constants
 export const USER_SKILLS_DIR = join(homedir(), ".claude", "skills", "omc-learned");
-// GLOBAL_SKILLS_DIR now respects OMC_HOME via getGlobalOmcConfigPath
-export const GLOBAL_SKILLS_DIR = getGlobalOmcConfigPath("skills");
+export const GLOBAL_SKILLS_DIR = join(homedir(), ".omc", "skills");
 export const PROJECT_SKILLS_SUBDIR = OmcPaths.SKILLS;
 export const PROJECT_AGENT_SKILLS_SUBDIR = join(".agents", "skills");
 export const SKILL_EXTENSION = ".md";
@@ -291,9 +289,7 @@ export function findSkillFiles(projectRoot, options) {
     }
     // 2. Search user-level skills from both directories (lower priority)
     if (scope === "user" || scope === "all") {
-        // Check all candidates for global skills (respects OMC_HOME and legacy paths)
-        const globalSkillsCandidates = getGlobalOmcConfigCandidates("skills");
-        const userDirs = [...globalSkillsCandidates, USER_SKILLS_DIR];
+        const userDirs = [GLOBAL_SKILLS_DIR, USER_SKILLS_DIR];
         for (const userDir of userDirs) {
             const userFiles = [];
             findSkillFilesRecursive(userDir, userFiles);

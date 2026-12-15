@@ -192,23 +192,6 @@ function requiresDelegationComplianceEvidence(task) {
     const plan = task.delegation;
     return !!plan && (plan.mode === 'auto' || plan.mode === 'required' || plan.required_parallel_probe === true);
 }
-/**
- * An `ESCALATE: <lane>` marker counts only on the first non-empty line of the
- * terminal text; a later marker line does not escalate the task.
- */
-function extractEscalationLane(text) {
-    if (typeof text !== 'string')
-        return null;
-    for (const line of text.split(/\r?\n/)) {
-        if (line.trim() === '')
-            continue;
-        const match = /^\s*ESCALATE:\s*(.+)$/.exec(line);
-        return match && match[1].trim()
-            ? { lane: match[1].trim(), source: 'terminal_result', recorded_at: new Date().toISOString() }
-            : null;
-    }
-    return null;
-}
 function hasValidLease(claim) {
     if (!claim || typeof claim.owner !== 'string' || claim.owner.trim() === ''
         || typeof claim.token !== 'string' || claim.token.trim() === ''
@@ -244,11 +227,6 @@ export async function transitionTaskStatus(taskId, from, to, claimToken, termina
         if (to === 'completed' && requiresDelegationComplianceEvidence(v) && !delegationCompliance) {
             return { ok: false, error: 'missing_delegation_compliance_evidence' };
         }
-        const escalation = to === 'completed'
-            ? extractEscalationLane(terminalData?.result)
-            : to === 'failed'
-                ? extractEscalationLane(terminalData?.error)
-                : undefined;
         const updated = {
             ...v,
             status: to,
@@ -256,7 +234,6 @@ export async function transitionTaskStatus(taskId, from, to, claimToken, termina
             result: to === 'completed' ? normalizedResult : undefined,
             error: to === 'failed' ? normalizedError : undefined,
             delegation_compliance: to === 'completed' ? delegationCompliance ?? v.delegation_compliance : v.delegation_compliance,
-            ...(escalation !== undefined ? { escalation: escalation ?? undefined } : {}),
             claim: undefined,
             version: v.version + 1,
             ...(terminalData && 'metadata' in terminalData && terminalData.metadata

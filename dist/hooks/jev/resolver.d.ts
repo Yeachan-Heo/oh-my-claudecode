@@ -67,10 +67,9 @@ export interface ResolveJudgmentArgs<T> {
  * The ids of one hook call for the Jev logs: tool_use_id, session_id, cwd,
  * agent_id, agent_type, prompt_id and request_id, read from a hook input
  * (snake or camel case). Only non-empty strings are kept, each cut to 1000
- * characters. A private path of OMC_JEV_COMPACT_PRIVATE_PATHS in cwd is
- * hidden before the cut. Mirror of jevLogContextOf in scripts/jev-resolve.mjs.
+ * characters. Mirror of jevLogContextOf in scripts/jev-resolve.mjs.
  */
-export declare function jevLogContextOf(source: unknown, env?: NodeJS.ProcessEnv): JevLogContext;
+export declare function jevLogContextOf(source: unknown): JevLogContext;
 /**
  * Rotate one Jev log file before an append. A file larger than maxBytes is
  * renamed to <name>-<YYYYMMDD-HHmmss>-<pid>.jsonl (UTC) in the same directory,

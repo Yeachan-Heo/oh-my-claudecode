@@ -13,8 +13,7 @@ import { getClaudeConfigDir } from '../../utils/config-dir.js';
  * Check if a directory is a GitHub instructions directory.
  */
 function isGitHubInstructionsDir(dir) {
-    // path.join() uses backslashes on Windows
-    return dir.replace(/\\/g, '/').includes('.github/instructions');
+    return dir.includes('.github/instructions') || dir.endsWith('.github/instructions');
 }
 /**
  * Check if a file is a valid rule file.

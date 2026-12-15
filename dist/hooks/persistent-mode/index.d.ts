@@ -45,14 +45,14 @@ export declare function shouldWriteStateBack(statePath: string | null | undefine
  */
 export declare function hasPendingOwnedAsyncWork(directory: string, sessionId?: string): boolean;
 /**
- * Read the last tool error recorded for this session.
+ * Read last tool error from state directory.
  * Returns null if file doesn't exist or error is stale (>60 seconds old).
  */
-export declare function readLastToolError(directory: string, sessionId?: string): ToolErrorState | null;
+export declare function readLastToolError(directory: string): ToolErrorState | null;
 /**
  * Clear tool error state file atomically.
  */
-export declare function clearToolErrorState(directory: string, sessionId?: string): void;
+export declare function clearToolErrorState(directory: string): void;
 /**
  * Generate retry guidance message for tool errors.
  * After 5+ retries, suggests alternative approaches.

@@ -122,17 +122,9 @@ export declare function collectPlanRefs(directory: string, sessionId?: string): 
  */
 export declare function createCompactCheckpoint(directory: string, trigger: "manual" | "auto", sessionId?: string): Promise<CompactCheckpoint>;
 /**
- * The writer of the text cleaning module (scripts/lib/context-text-sanitize.mjs) that the summary uses when the
- * caller passes it, for the prompts of the active modes that it quotes from their state files.
- */
-export interface SummaryCleaner {
-    cleanHostText(value: unknown, max?: number): string;
-}
-/**
  * Format checkpoint summary for context injection
- * Without `cleaner` the summary quotes the mode prompts as they are.
  */
-export declare function formatCompactSummary(checkpoint: CompactCheckpoint, cleaner?: SummaryCleaner | null): string;
+export declare function formatCompactSummary(checkpoint: CompactCheckpoint): string;
 /**
  * Main handler for PreCompact hook.
  *
