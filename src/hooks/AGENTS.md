@@ -28,7 +28,7 @@ Hooks intercept Claude Code events to enable:
 | Directory | Purpose | Trigger |
 |-----------|---------|---------|
 | `autopilot/` | Full autonomous execution | "autopilot", "build me" |
-| `ralph/` | Persistence until verified | "ralph" |
+| `ralph/` | Persistence until verified | "ralph: <task>" |
 | `ultrapilot/` | Parallel autopilot with file ownership | "ultrapilot" |
 | `swarm/` | N coordinated agents with task claiming | "swarm N agents" |
 | `mode-registry/` | Tracks active execution mode  | internal |
