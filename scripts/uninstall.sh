@@ -16,6 +16,10 @@ echo ""
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 . "$SCRIPT_DIR/lib/config-dir.sh"
 
+# A bare $CLAUDE_CONFIG_DIR in a hook command names the selected root only when this environment sets it.
+config_dir_env_set=false
+if [[ -n "${CLAUDE_CONFIG_DIR//[[:space:]]/}" ]]; then config_dir_env_set=true; fi
+
 # Claude Code config directory (defaults to ~/.claude)
 CLAUDE_CONFIG_DIR="$(resolve_claude_config_dir)"
 # Match the installer's lexical normalization without following directory links.
@@ -71,6 +75,16 @@ remove_if_bundled() {
   fi
 }
 
+# The installer writes hooks/lib/state-lock.mjs as a generated bridge (its paths vary per install), not a byte copy.
+# Recognize that generated structure; any other file with this name belongs to the user.
+is_state_lock_bridge() {
+  local file="$1"
+  [[ -f "$file" && ! -L "$file" ]] || return 1
+  grep -Fq 'OMC state-lock bridge' "$file" &&
+    grep -Fqx 'const canonical = await import(pathToFileURL(HELPER_PATH).href);' "$file" &&
+    grep -Fqx 'export const isEmergencyOwnerLive = canonical.isEmergencyOwnerLive;' "$file"
+}
+
 echo -e "${BLUE}Removing agents...${NC}"
 if [[ ! -L "$CLAUDE_CONFIG_DIR/agents" ]]; then
   for bundled in "$SCRIPT_DIR"/../agents/*.md; do
@@ -80,12 +94,15 @@ fi
 
 # Remove commands (older releases only; current installs write none)
 echo -e "${BLUE}Removing commands...${NC}"
-rm -f "$CLAUDE_CONFIG_DIR/commands/coordinator.md"
-rm -f "$CLAUDE_CONFIG_DIR/commands/omc.md"
-rm -f "$CLAUDE_CONFIG_DIR/commands/ultrawork.md"
-rm -f "$CLAUDE_CONFIG_DIR/commands/deepsearch.md"
-rm -f "$CLAUDE_CONFIG_DIR/commands/planner.md"
-rm -f "$CLAUDE_CONFIG_DIR/commands/orchestrator.md"
+# A linked commands directory may be shared with another config; never delete through it.
+if [[ ! -L "$CLAUDE_CONFIG_DIR/commands" ]]; then
+  rm -f "$CLAUDE_CONFIG_DIR/commands/coordinator.md"
+  rm -f "$CLAUDE_CONFIG_DIR/commands/omc.md"
+  rm -f "$CLAUDE_CONFIG_DIR/commands/ultrawork.md"
+  rm -f "$CLAUDE_CONFIG_DIR/commands/deepsearch.md"
+  rm -f "$CLAUDE_CONFIG_DIR/commands/planner.md"
+  rm -f "$CLAUDE_CONFIG_DIR/commands/orchestrator.md"
+fi
 
 # Installation merges into existing directories. Walk only bundled entries, never user links.
 remove_skill_copies() {
@@ -117,7 +134,7 @@ for bundled in "$SCRIPT_DIR"/../skills/*; do
 done
 
 # Remove hooks: entry points and helpers are removed only when identical to the copies bundled with this package
-# (the installer copies them byte for byte). state-lock.mjs and legacy files with OMC-specific names are removed by name.
+# (the installer copies them byte for byte). state-lock.mjs is removed only when it is the generated bridge; legacy files with OMC-specific names are removed by name.
 echo -e "${BLUE}Removing hooks...${NC}"
 hook_names_re='(keyword-detector|silent-auto-update|stop-continuation)[.]sh'
 keep_helpers=false
@@ -143,7 +160,11 @@ else
       remove_if_bundled "$CLAUDE_CONFIG_DIR/hooks/lib/${bundled##*/}" "$bundled"
     done
     remove_if_bundled "$CLAUDE_CONFIG_DIR/hooks/lib/config-dir.sh" "$SCRIPT_DIR/lib/config-dir.sh"
-    rm -f "$CLAUDE_CONFIG_DIR/hooks/lib/state-lock.mjs"
+    if is_state_lock_bridge "$CLAUDE_CONFIG_DIR/hooks/lib/state-lock.mjs"; then
+      rm -f "$CLAUDE_CONFIG_DIR/hooks/lib/state-lock.mjs"
+    else
+      remove_if_bundled "$CLAUDE_CONFIG_DIR/hooks/lib/state-lock.mjs" "$SCRIPT_DIR/lib/state-lock.mjs"
+    fi
     rmdir "$CLAUDE_CONFIG_DIR/hooks/lib" 2>/dev/null || true
   fi
   rm -f "$CLAUDE_CONFIG_DIR/hooks/keyword-detector.sh"
@@ -182,6 +203,9 @@ if [ -f "$SETTINGS_FILE" ] && command -v jq &> /dev/null; then
     fi
     if [[ "$CLAUDE_CONFIG_DIR" == "${HOME}/.claude" ]]; then
       config_roots_re+='|~/\.claude|\$HOME/\.claude|\$\{HOME\}/\.claude'
+    fi
+    if [[ "$config_dir_env_set" == true ]]; then
+      config_roots_re+='|\$CLAUDE_CONFIG_DIR|\$\{CLAUDE_CONFIG_DIR\}'
     fi
 
     # Use jq to filter out OMC hooks
@@ -230,15 +254,17 @@ echo -e "${BLUE}Removing HUD statusline...${NC}"
 hud="$CLAUDE_CONFIG_DIR/hud"
 if [[ ! -L "$hud" ]]; then
   rm -f "$hud/omc-hud.mjs" "$hud/omc-hud-cache.sh"
-  if [[ ! -f "$SETTINGS_FILE" ]] || {
+  # Shared helpers stay while the surviving status command or another HUD file still references them.
+  if { [[ ! -f "$SETTINGS_FILE" ]] || {
     command -v jq &> /dev/null && jq -e '
       .statusLine | if type == "object" then .command else . end
       | (. // "") | contains("find-node.sh") | not
     ' "$SETTINGS_FILE" >/dev/null
-  }; then
-    rm -f "$hud/find-node.sh"
+  }; } && ! grep -rIqE --exclude=find-node.sh --exclude=config-dir.mjs --exclude=config-dir.sh 'find-node[.]sh|config-dir[.](mjs|sh)' "$hud"; then
+    remove_if_bundled "$hud/find-node.sh" "$SCRIPT_DIR/find-node.sh"
     if [[ ! -L "$hud/lib" ]]; then
-      rm -f "$hud/lib/config-dir.mjs" "$hud/lib/config-dir.sh"
+      remove_if_bundled "$hud/lib/config-dir.mjs" "$SCRIPT_DIR/lib/config-dir.mjs"
+      remove_if_bundled "$hud/lib/config-dir.sh" "$SCRIPT_DIR/lib/config-dir.sh"
       rmdir "$hud/lib" 2>/dev/null || true
     fi
   fi
