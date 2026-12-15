@@ -32,7 +32,7 @@ vi.mock("../../../lib/worktree-paths.js", () => ({
   getOmcRoot: (dir?: string) => `${dir ?? TEST_WORKTREE_ROOT}/.omc`,
 }));
 
-import { listStates, cleanupOrphanedStates } from "../index.js";
+import { listStates } from "../index.js";
 import { StateLocation } from "../types.js";
 
 describe("state-manager glob patterns", () => {
@@ -50,13 +50,9 @@ describe("state-manager glob patterns", () => {
     fs.rmSync(TEST_ROOT, { recursive: true, force: true });
   });
 
-  function writeState(name: string, ageDays = 0): string {
+  function writeState(name: string): string {
     const filePath = path.join(TEST_STATE_DIR, `${name}.json`);
     fs.writeFileSync(filePath, "{}", "utf-8");
-    if (ageDays > 0) {
-      const when = new Date(Date.now() - ageDays * 86_400_000);
-      fs.utimesSync(filePath, when, when);
-    }
     return filePath;
   }
 
@@ -84,37 +80,5 @@ describe("state-manager glob patterns", () => {
 
     expect(names("ralph-*")).toEqual(["ralph-state", "ralph-state-2"]);
     expect(names("*-state")).toEqual(["ralph-state", "team-state"]);
-  });
-
-  it("honors exclude patterns containing regex metacharacters during cleanup", () => {
-    const keep = writeState("keep(1)", 60);
-    const lookalike = writeState("keep1", 60);
-    const dotted = writeState("a.b", 60);
-    const dottedLookalike = writeState("aXb", 60);
-
-    const result = cleanupOrphanedStates({
-      maxAgeDays: 30,
-      exclude: ["keep(1)", "a.b"],
-    });
-
-    expect(result.errors).toEqual([]);
-    expect(fs.existsSync(keep)).toBe(true);
-    expect(fs.existsSync(dotted)).toBe(true);
-    expect(fs.existsSync(lookalike)).toBe(false);
-    expect(fs.existsSync(dottedLookalike)).toBe(false);
-  });
-
-  it("still expands * in cleanup exclusions", () => {
-    const keep = writeState("keep-active", 60);
-    const remove = writeState("orphan", 60);
-
-    const result = cleanupOrphanedStates({
-      maxAgeDays: 30,
-      exclude: ["keep-*"],
-    });
-
-    expect(result.errors).toEqual([]);
-    expect(fs.existsSync(keep)).toBe(true);
-    expect(fs.existsSync(remove)).toBe(false);
   });
 });

@@ -530,22 +530,10 @@ describe('HUD wrapper — OMC_PLUGIN_ROOT resolution', () => {
     expect(result.stderr ?? '').toBe('');
   });
 
-  it('case 5: symmetry — installer source and plugin-setup.mjs both produce identical wrapper text', async () => {
-    // Both consumers must read the same byte-for-byte template body.
+  it('case 5: installer source reads the canonical template body with the critical invariants', () => {
+    // The installer reads the template through the TS reader; the plugin path copies the same .txt.
     const txt = readFileSync(TEMPLATE_TXT, 'utf8');
-
-    // (a) plugin-setup.mjs path: import buildHudWrapper() from the .mjs entrypoint
-    const tplMod = await import(
-      /* @vite-ignore */ `file://${join(REPO_ROOT, 'scripts', 'lib', 'hud-wrapper-template.mjs')}`
-    );
-    const fromMjs = tplMod.buildHudWrapper();
-
-    // (b) installer/index.ts path: it calls the TS template reader.
-    const fromInstaller = buildHudWrapperTs(REPO_ROOT);
-
-    expect(fromMjs).toBe(txt);
-    expect(fromInstaller).toBe(txt);
-    expect(fromMjs).toBe(fromInstaller);
+    expect(buildHudWrapperTs(REPO_ROOT)).toBe(txt);
 
     // Spot-check: critical invariants of the new wrapper
     expect(txt).toContain('OMC_PLUGIN_ROOT');

@@ -3,8 +3,6 @@ import * as path from "path";
 import { GLOBAL_STATE_DIR, getLocalStateDir } from "./state-paths.js";
 import {
   StateLocation,
-  type CleanupOptions,
-  type CleanupResult,
   type ListStatesOptions,
   type StateFileInfo,
 } from "./types.js";
@@ -85,56 +83,4 @@ export function listStates(options?: ListStatesOptions): StateFileInfo[] {
   }
 
   return results;
-}
-
-/**
- * Cleanup orphaned state files
- *
- * Removes state files that haven't been modified in a long time.
- * Useful for cleaning up abandoned states.
- */
-export function cleanupOrphanedStates(options?: CleanupOptions): CleanupResult {
-  const maxAgeDays = options?.maxAgeDays ?? 30;
-  const dryRun = options?.dryRun ?? false;
-  const exclude = options?.exclude ?? [];
-  const result: CleanupResult = {
-    deleted: [],
-    wouldDelete: dryRun ? [] : undefined,
-    spaceFreed: 0,
-    errors: [],
-  };
-
-  const cutoffDate = new Date();
-  cutoffDate.setDate(cutoffDate.getDate() - maxAgeDays);
-
-  const states = listStates({ includeLegacy: false });
-  for (const state of states) {
-    // Skip excluded patterns.
-    if (exclude.some((pattern) => globToRegExp(pattern).test(state.name))) {
-      continue;
-    }
-    // Check if old enough.
-    if (state.modified > cutoffDate) {
-      continue;
-    }
-
-    // Delete or record for dry run.
-    if (dryRun) {
-      result.wouldDelete?.push(state.path);
-      result.spaceFreed += state.size;
-    } else {
-      try {
-        fs.unlinkSync(state.path);
-        result.deleted.push(state.path);
-        result.spaceFreed += state.size;
-      } catch (error) {
-        result.errors.push({
-          path: state.path,
-          error: error instanceof Error ? error.message : String(error),
-        });
-      }
-    }
-  }
-
-  return result;
 }
