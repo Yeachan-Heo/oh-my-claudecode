@@ -54,6 +54,8 @@ function emitsValue(symbol: ts.Symbol, preserveEnums: boolean) {
   const { constEnumOnlyModule } = symbol as ts.Symbol & { constEnumOnlyModule?: boolean };
   if (!preserveEnums && (constEnumOnlyModule || symbol.flags & ts.SymbolFlags.ConstEnum)) return false;
   const declaration = symbol.valueDeclaration;
+  // Declaration files describe values supplied by a separate runtime module.
+  if (declaration?.getSourceFile().isDeclarationFile) return true;
   if (!declaration || !(ts.getCombinedModifierFlags(declaration) & ts.ModifierFlags.Ambient)) return true;
   // An ambient declaration may be first in a merge. Use the compiler's
   // internal emit predicate so type-only namespace bodies don't count.
@@ -89,7 +91,9 @@ function hasRuntimePath(checker: ts.TypeChecker, root: ts.Symbol, exported: ts.S
     if (names.has(name)) return false;
     names.add(name);
     visited.set(mod, names);
-    const direct = mod.exports?.get(ts.escapeLeadingUnderscores(name));
+    // NodeNext exposes a CommonJS export assignment as a synthetic default.
+    const direct = mod.exports?.get(ts.escapeLeadingUnderscores(name))
+      ?? (name === 'default' ? mod.exports?.get(ts.InternalSymbolName.ExportEquals) : undefined);
     // An erased named export cannot shadow a runtime star export.
     const resolved = direct && resolveExport(checker, direct);
     if (direct && resolved && !resolved.typeOnly && emitsValue(resolved.symbol, preserveEnums)) {
@@ -138,6 +142,24 @@ function entryExports(program: ts.Program, entryFile: string): ExportNames {
 }
 
 describe('package entry point export lists', () => {
+  it.each([
+    ['shared.d.ts', 'export declare class Foo {}', `import { Foo } from './shared.js';`],
+    ['shared.cts', 'class Foo {} export = Foo;', `import Foo from './shared.cjs';`],
+  ])('distinguishes runtime and type-only imports re-exported from %s', (file, source, statement) => {
+    const options = { noLib: true, types: [], module: ts.ModuleKind.NodeNext, esModuleInterop: true };
+    const host = ts.createCompilerHost(options);
+    const files: Record<string, string> = {
+      'entry.mts': `${statement} export { Foo };`,
+      'only.mts': `${statement} export type { Foo };`,
+      [file]: source,
+    };
+    host.fileExists = path => basename(path) in files;
+    host.readFile = path => files[basename(path)];
+    const program = ts.createProgram(Object.keys(files), options, host);
+    expect(entryExports(program, 'entry.mts')).toEqual({ values: ['Foo'], types: ['Foo'] });
+    expect(entryExports(program, 'only.mts')).toEqual({ values: [], types: ['Foo'] });
+  });
+
   it('distinguishes implemented namespace merges from ambient declarations', () => {
     const options = { noLib: true, types: [] };
     const host = ts.createCompilerHost(options);
