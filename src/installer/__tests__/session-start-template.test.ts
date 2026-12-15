@@ -7,10 +7,12 @@ import { join, resolve } from 'node:path';
 import { provisionStandaloneStateLockBridge } from '../index.js';
 // @ts-expect-error Standalone hook runtime source is intentionally JavaScript-only.
 import { publishCacheOccupancy } from '../../../scripts/lib/cache-occupancy.mjs';
+import { copyHookLibDir } from '../../__tests__/helpers/hook-lib.js';
 
 const REPO_ROOT = resolve(join(__dirname, '..', '..', '..'));
 const TEMPLATE_ROOT = mkdtempSync(join(tmpdir(), 'omc-session-start-template-'));
 const TEMPLATE_HOOKS_ROOT = join(TEMPLATE_ROOT, 'hooks');
+copyHookLibDir(join(TEMPLATE_HOOKS_ROOT, 'lib'));
 cpSync(join(REPO_ROOT, 'templates', 'hooks'), TEMPLATE_HOOKS_ROOT, { recursive: true });
 copyFileSync(join(REPO_ROOT, 'package.json'), join(TEMPLATE_ROOT, 'package.json'));
 const STATE_LOCK_PATH = join(TEMPLATE_HOOKS_ROOT, 'lib', 'state-lock.mjs');
