@@ -67,17 +67,21 @@ describe('keyword detector: Russian informational guard', () => {
   });
 
   it('keeps the English trigger for a plain mode request', () => {
-    expect(detectedModes('ralph fix the failing test')).toEqual(['RALPH']);
+    expect(detectedModes('ralph fix the failing test in src/auth.ts')).toEqual(['RALPH']);
   });
 });
 
 describe('keyword detector: Russian activation verbs', () => {
   it.each([
-    ['запусти ralph и почини логин', 'RALPH'],
-    ['включи ralph на этой задаче', 'RALPH'],
-    ['давай ralph, почини сборку', 'RALPH'],
+    ['запусти ralph и почини логин в src/auth.ts', 'RALPH'],
+    ['включи ralph на этой задаче: почини src/auth.ts', 'RALPH'],
+    ['давай ralph, почини сборку в scripts/build.mjs', 'RALPH'],
   ])('a Russian activation verb before the mode name starts it: %s', (prompt, mode) => {
     expect(detectedModes(prompt)).toEqual([mode]);
+  });
+
+  it('an underspecified Russian activation verb goes through the ralplan gate', () => {
+    expect(detectedModes('запусти ralph и почини логин')).toEqual(['RALPLAN']);
   });
 
   it('a negated activation verb does not start the mode', () => {

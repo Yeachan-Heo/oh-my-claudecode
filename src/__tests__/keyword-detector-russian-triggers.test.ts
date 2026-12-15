@@ -5,6 +5,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterAll, describe, expect, it } from 'vitest';
 import { provisionStandaloneStateLockBridge } from '../installer/index.js';
+import { copyHookLibDir } from './helpers/hook-lib.js';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const SCRIPT_PATH = join(root, 'scripts', 'keyword-detector.mjs');
@@ -12,6 +13,7 @@ const SCRIPT_PATH = join(root, 'scripts', 'keyword-detector.mjs');
 // stub with a bridge, so it runs from a provisioned copy of templates/hooks.
 const TEMPLATE_ROOT = mkdtempSync(join(tmpdir(), 'keyword-detector-ru-template-'));
 cpSync(join(root, 'templates', 'hooks'), join(TEMPLATE_ROOT, 'hooks'), { recursive: true });
+copyHookLibDir(join(TEMPLATE_ROOT, 'hooks', 'lib'));
 provisionStandaloneStateLockBridge(root, join(TEMPLATE_ROOT, 'hooks', 'lib', 'state-lock.mjs'));
 const TEMPLATE_PATH = join(TEMPLATE_ROOT, 'hooks', 'keyword-detector.mjs');
 const fixtures: string[] = [TEMPLATE_ROOT];
@@ -50,12 +52,14 @@ function detectedModes(prompt: string, detectorPath = SCRIPT_PATH): string[] {
 
 // Command forms addressed to the agent start the mode.
 const COMMANDS: Array<[prompt: string, mode: string]> = [
-  ['доведи до конца', 'RALPH'],
-  ['доведи это до конца', 'RALPH'],
-  ['доводи до финала', 'RALPH'],
-  ['не останавливайся, пока не заработает', 'RALPH'],
-  ['до победного', 'RALPH'],
-  ['работай до победного, пока все тесты не станут зелёными', 'RALPH'],
+  ['доведи до конца', 'RALPLAN'],
+  ['доведи это до конца', 'RALPLAN'],
+  ['доводи до финала', 'RALPLAN'],
+  ['не останавливайся, пока не заработает', 'RALPLAN'],
+  ['до победного', 'RALPLAN'],
+  ['работай до победного, пока все тесты не станут зелёными', 'RALPLAN'],
+  ['запусти ralph и почини src/auth.ts', 'RALPH'],
+  ['ральф: почини тесты в src/auth.test.ts', 'RALPH'],
   ['autopilot: сделай лендинг', 'AUTOPILOT'],
   ['autopilot: собери бота для заявок', 'AUTOPILOT'],
   ['сделай под ключ', 'AUTOPILOT'],
@@ -243,47 +247,47 @@ describe.each([SCRIPT_PATH, TEMPLATE_PATH])('Russian routing in %s', (path) => {
   });
 
   it.each([
-    ['хочу довести до конца', 'RALPH'],
-    ['доводи до конца миграцию', 'RALPH'],
-    ['доведи до конца обработку файла', 'RALPH'],
-    ['доведи до конца миграцию таблицы', 'RALPH'],
+    ['хочу довести до конца миграцию в src/db.ts', 'RALPH'],
+    ['доводи до конца миграцию в src/db.ts', 'RALPH'],
+    ['доведи до конца обработку файла src/parser.ts', 'RALPH'],
+    ['доведи до конца миграцию таблицы в src/db.ts', 'RALPH'],
     ['выходи из режима', 'CANCEL'],
     ['под ключ сделай сайт', 'AUTOPILOT'],
     ['можешь сделать сайт под ключ?', 'AUTOPILOT'],
     ['explain the failure; стоп режим', 'CANCEL'],
-    ['доделай всё', 'RALPH'],
-    ['работай пока тесты не пройдут', 'RALPH'],
-    ['запусти режим ralph', 'RALPH'],
+    ['доделай всё в src/app.ts', 'RALPH'],
+    ['работай пока тесты не пройдут в src/app.test.ts', 'RALPH'],
+    ['запусти режим ralph для src/auth.ts', 'RALPH'],
     ['составь консенсус-план', 'RALPLAN'],
     ['оформи большую цель', 'ULTRAGOAL'],
     ['выйди из режима', 'CANCEL'],
-    ['до конца доведи', 'RALPH'],
+    ['до конца доведи миграцию в src/db.ts', 'RALPH'],
     ['работай на автопилоте', 'AUTOPILOT'],
     ['запусти ралплан', 'RALPLAN'],
     ['запусти ультрацель', 'ULTRAGOAL'],
     ['запусти автопилот', 'AUTOPILOT'],
-    ['запусти ralph', 'RALPH'],
-    ['включите ralph', 'RALPH'],
+    ['запусти ralph для src/auth.ts', 'RALPH'],
+    ['включите ralph для src/auth.ts', 'RALPH'],
     ['автопилот: напиши пример, как использовать API', 'AUTOPILOT'],
-    ['ральф: почини тесты', 'RALPH'],
+    ['ральф: почини тесты в src/auth.test.ts', 'RALPH'],
     ['интервьюируй меня', 'DEEP-INTERVIEW'],
     ['проинтервьюируйте меня', 'DEEP-INTERVIEW'],
-    ['сделай это в режиме ральфа', 'RALPH'],
+    ['сделай это в режиме ральфа: почини src/auth.ts', 'RALPH'],
     ['запусти режим автопилота', 'AUTOPILOT'],
     ['напиши тесты; стоп режим', 'CANCEL'],
     ['напиши приложение целиком сам', 'AUTOPILOT'],
-    ['включите ральфа', 'RALPH'],
+    ['включите ральфа для src/auth.ts', 'RALPH'],
     ['autopilot: сравни два конфига и исправь различия', 'AUTOPILOT'],
     ['autopilot: напиши пример, как использовать API', 'AUTOPILOT'],
-    ['доведи, пожалуйста, до конца', 'RALPH'],
-    ['доведи, плиз до конца', 'RALPH'],
+    ['доведи, пожалуйста, до конца миграцию src/db.ts', 'RALPH'],
+    ['доведи, плиз до конца миграцию src/db.ts', 'RALPH'],
     ['В функции translate() ошибка, стоп режим', 'CANCEL'],
     ['сделай это через автопилот', 'AUTOPILOT'],
     ['отмена', 'CANCEL'],
     ['отмена, пожалуйста', 'CANCEL'],
-    ['довести до конца', 'RALPH'],
+    ['довести до конца миграцию src/db.ts', 'RALPH'],
     ['можешь целиком сам?', 'AUTOPILOT'],
-    ['го до победного', 'RALPH'],
+    ['го до победного: почини src/auth.ts', 'RALPH'],
   ])('preserves explicit tasks: %s', (prompt, mode) => {
     expect(detectedModes(prompt, path)).toEqual([mode]);
   });
@@ -304,10 +308,11 @@ describe('keyword detector: Russian mode triggers', () => {
 
   it('keeps the installer template aligned with the plugin script', () => {
     for (const [prompt, mode] of [
-      ['доведи до конца', 'RALPH'],
+      ['доведи до конца миграцию в src/db.ts', 'RALPH'],
       ['сделай под ключ', 'AUTOPILOT'],
     ]) {
       expect(detectedModes(prompt, TEMPLATE_PATH)).toEqual([mode]);
+      expect(detectedModes(prompt)).toEqual([mode]);
     }
   });
 });
