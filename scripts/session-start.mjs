@@ -1237,6 +1237,10 @@ function getClaudeMdVersion() {
     if (!existsSync(claudeMdPath)) return null;  // File doesn't exist
     const content = readFileSync(claudeMdPath, 'utf-8');
     let version = extractOmcVersion(content);
+    // OMC text carries an OMC marker or opens with a heading of an OMC guide that has none (src/installer/legacy-claude-md-corpus.ts).
+    // Any other CLAUDE.md is the user's own: no version to compare, so no drift.
+    const omcOwned = text => /omc:(start|end|version)/i.test(text) || /^# (oh-my-claudecode - Intelligent Multi-Agent Orchestration|OMC Multi-Agent System|Sisyphus Multi-Agent System)\r?$/m.test(text);
+    let ownedByOmc = omcOwned(content);
     if (!version) {
       // The file-split layout keeps the marker in a companion file, found as the doctor finds it: the CLAUDE-*.md files that CLAUDE.md
       // references (every name that ends at white space, a closing parenthesis or the end of the text, in order), otherwise CLAUDE-omc.md and then every other
@@ -1252,12 +1256,14 @@ function getClaudeMdVersion() {
           // Only a regular file is opened: reading a FIFO or a device would wait for a writer and hold the whole hook.
           const companionPath = join(configDir, name);
           if (!statSync(companionPath).isFile()) continue;
-          version = extractOmcVersion(readFileSync(companionPath, 'utf-8'));
+          const text = readFileSync(companionPath, 'utf-8');
+          version = extractOmcVersion(text);
+          ownedByOmc = ownedByOmc || omcOwned(text);
         } catch { /* not there, or not readable */ }
         if (version) break;
       }
     }
-    return version || 'unknown';  // File exists but no marker = 'unknown'
+    return version || (ownedByOmc ? 'unknown' : null);  // OMC text without a version marker = 'unknown'
   } catch { return null; }
 }
 
