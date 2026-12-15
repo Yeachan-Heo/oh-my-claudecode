@@ -16,6 +16,7 @@ import {
   buildTabCreateArgs,
   buildWorkspaceCreateArgs,
   captureHerdrWorkerPane,
+  destroyHerdrTeam,
   herdrCreateTeamWorkspace,
   herdrCreateWorkerTab,
   herdrPaneWorkspaceMembership,
@@ -97,6 +98,88 @@ describe("herdr-core team transport", () => {
     await expect(herdrSendPrompt(pane, "work", opts)).rejects.toThrow(/foreign/);
     await teardownHerdrWorker(pane, opts);
     expect(calls.filter(([cmd]) => cmd !== "ls")).toEqual([["read", "t1b", "--lines", "10"]]);
+  });
+
+  it("destroys every terminal scoped to the core team workspace", async () => {
+    const otherWorkspace = `hc${"b".repeat(32)}`;
+    let live = [
+      { workspace, address: "t1b", state: "live" },
+      { workspace, address: "t2c", state: "live" },
+      { workspace: otherWorkspace, address: "t3d", state: "live" },
+    ];
+    const { fn, calls } = fakeExec((args) => {
+      if (args[0] === "ls") {
+        const label = args[args.indexOf("--label") + 1];
+        return {
+          stdout: JSON.stringify({
+            terminals: live
+              .filter((terminal) => label === `omc.team=${terminal.workspace}`)
+              .map(({ address, state }) => ({ address, state })),
+          }),
+        };
+      }
+      if (args[0] === "kill") {
+        live = live.filter((terminal) => terminal.address !== args[1]);
+        return { stdout: "" };
+      }
+      return {
+        fail: Object.assign(new Error(`unexpected hc call: ${args.join(" ")}`)),
+      };
+    });
+
+    await destroyHerdrTeam(workspace, { execFn: fn });
+
+    expect(calls.filter(([cmd]) => cmd === "kill")).toEqual([
+      ["kill", "t1b"],
+      ["kill", "t2c"],
+    ]);
+    expect(live).toEqual([
+      { workspace: otherWorkspace, address: "t3d", state: "live" },
+    ]);
+    expect(calls.every(([cmd]) => cmd === "ls" || cmd === "kill")).toBe(true);
+    for (const call of calls.filter(([cmd]) => cmd === "ls")) {
+      expect(call).toEqual([
+        "ls",
+        "--label",
+        `omc.team=${workspace}`,
+        "--json",
+      ]);
+    }
+  });
+
+  it("propagates core teardown inventory and kill failures", async () => {
+    const inventoryFailure = Object.assign(new Error("inventory failed"));
+    const failingInventory = fakeExec(() => ({ fail: inventoryFailure }));
+    await expect(
+      destroyHerdrTeam(workspace, { execFn: failingInventory.fn }),
+    ).rejects.toThrow(/inventory failed/);
+    expect(failingInventory.calls.some(([cmd]) => cmd === "kill")).toBe(false);
+
+    const killFailure = Object.assign(new Error("kill failed"));
+    let listed = 0;
+    const failingKill = fakeExec((args) => {
+      if (args[0] === "ls") {
+        listed += 1;
+        return {
+          stdout: JSON.stringify({
+            terminals: [
+              { address: "t1b", state: "live" },
+              { address: "t2c", state: "live" },
+            ],
+          }),
+        };
+      }
+      if (args[0] === "kill") return { fail: killFailure };
+      return { stdout: "" };
+    });
+
+    await expect(
+      destroyHerdrTeam(workspace, { execFn: failingKill.fn }),
+    ).rejects.toThrow(/kill failed/);
+    expect(listed).toBe(2);
+    expect(failingKill.calls.filter(([cmd]) => cmd === "kill")).toEqual([
+      ["kill", "t1b"],
+    ]);
   });
 
   it("accepts herdr-core in team config without accepting the hc executable name", () => {
