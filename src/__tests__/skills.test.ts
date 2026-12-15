@@ -493,7 +493,27 @@ describe('Builtin Skills', () => {
           if (entry.isDirectory()) return collectNodeHookPaths(join(directory, entry.name), relativePath);
           return entry.isFile() && entry.name.endsWith('.mjs') ? [relativePath] : [];
         });
-      const expectedNodeHookPaths = collectNodeHookPaths(join(originalCwd, 'templates', 'hooks')).sort();
+      // The installer copies these helpers from scripts/lib; their tagged history stays under templates/hooks/lib in the index.
+      const retiredHookLibPaths = [
+        'atomic-write.mjs',
+        'bounded-git-timeout.mjs',
+        'cache-occupancy.mjs',
+        'config-dir.mjs',
+        'model-routing-override-message.mjs',
+        'precompact-publisher.mjs',
+        'precompact-restore.mjs',
+        'skill-entitlements.mjs',
+        'state-root.mjs',
+        'stdin.mjs',
+        'utf8-bom.mjs',
+        'windows-search.mjs',
+        'workflow-profile-runtime.mjs',
+        'workflow-stage-prompts.mjs',
+      ].map((name) => `templates/hooks/lib/${name}`);
+      const expectedNodeHookPaths = [
+        ...collectNodeHookPaths(join(originalCwd, 'templates', 'hooks')),
+        ...retiredHookLibPaths,
+      ].sort();
       const indexedHashes = fingerprintIndex.payloads.flatMap(({ fingerprints, workingTree }) => [
         ...fingerprints.map(({ sha256 }) => sha256),
         ...(workingTree ? [workingTree.sha256] : []),

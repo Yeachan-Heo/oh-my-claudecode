@@ -63,7 +63,6 @@ describe('cache occupancy registry', () => {
   it.each([
     ['typescript', null],
     ['script', '../../../scripts/lib/cache-occupancy.mjs'],
-    ['template', '../../../templates/hooks/lib/cache-occupancy.mjs'],
   ].flatMap(([name, path]) => ['EACCES', 'EIO'].map(code => [name, path, code]))) (
     'retains unreadable live records in %s for %s (%s)', async (_name, path, code) => {
     const read = path ? (await import(path)).readOccupiedPluginRoots : readOccupiedPluginRoots;
@@ -97,7 +96,6 @@ describe('cache occupancy registry', () => {
   it.each([
     ['typescript', null],
     ['script', '../../../scripts/lib/cache-occupancy.mjs'],
-    ['template', '../../../templates/hooks/lib/cache-occupancy.mjs'],
   ])('keeps the record of an owner that runs elsewhere or at an unknown place (no field), and judges only the record of this place locally, for %s', async (_name, path) => {
     const read = path ? (await import(path)).readOccupiedPluginRoots : readOccupiedPluginRoots;
     const host = await localHost(path ? (await import(path)).publishCacheOccupancy : publishCacheOccupancy);
@@ -126,7 +124,6 @@ describe('cache occupancy registry', () => {
   it.each([
     ['typescript', null],
     ['script', '../../../scripts/lib/cache-occupancy.mjs'],
-    ['template', '../../../templates/hooks/lib/cache-occupancy.mjs'],
   ])('reports the registry unavailable for a record of another host whose root lies in no cache here, for %s', async (_name, path) => {
     const read = path ? (await import(path)).readOccupiedPluginRoots : readOccupiedPluginRoots;
     const registry = join(dir, '.omc', 'cache-occupancy');
@@ -153,7 +150,6 @@ describe('cache occupancy registry', () => {
   it.skipIf(process.platform === 'win32').each([
     ['typescript', null],
     ['script', '../../../scripts/lib/cache-occupancy.mjs'],
-    ['template', '../../../templates/hooks/lib/cache-occupancy.mjs'],
   ])('reports the registry unavailable for a record of another host with a root in another path syntax, whatever the working directory, for %s', async (_name, path) => {
     const read = path ? (await import(path)).readOccupiedPluginRoots : readOccupiedPluginRoots;
     const registry = join(dir, '.omc', 'cache-occupancy');
@@ -178,7 +174,6 @@ describe('cache occupancy registry', () => {
   it.each([
     ['typescript', null],
     ['script', '../../../scripts/lib/cache-occupancy.mjs'],
-    ['template', '../../../templates/hooks/lib/cache-occupancy.mjs'],
   ])('keeps a record of another host dated ten minutes ahead, and drops the same record of this host, for %s', async (_name, path) => {
     const read = path ? (await import(path)).readOccupiedPluginRoots : readOccupiedPluginRoots;
     const registry = join(dir, '.omc', 'cache-occupancy');
@@ -201,7 +196,6 @@ describe('cache occupancy registry', () => {
   it.each([
     ['typescript', null],
     ['script', '../../../scripts/lib/cache-occupancy.mjs'],
-    ['template', '../../../templates/hooks/lib/cache-occupancy.mjs'],
   ])('keeps the record of an owner whose namespace matches but whose machine id differs, for %s', async (_name, path) => {
     const publish = path ? (await import(path)).publishCacheOccupancy : publishCacheOccupancy;
     const read = path ? (await import(path)).readOccupiedPluginRoots : readOccupiedPluginRoots;
@@ -222,7 +216,6 @@ describe('cache occupancy registry', () => {
   it.each([
     ['typescript', null],
     ['script', '../../../scripts/lib/cache-occupancy.mjs'],
-    ['template', '../../../templates/hooks/lib/cache-occupancy.mjs'],
   ])('keeps the place of a machine when its host name changes: the record of an owner that has exited goes, for %s', async (_name, path) => {
     const publish = path ? (await import(path)).publishCacheOccupancy : publishCacheOccupancy;
     const read = path ? (await import(path)).readOccupiedPluginRoots : readOccupiedPluginRoots;
@@ -252,7 +245,7 @@ describe('cache occupancy registry', () => {
     }
   });
 
-  it.each(['../../../scripts/lib/cache-occupancy.mjs', '../../../templates/hooks/lib/cache-occupancy.mjs'])(
+  it.each(['../../../scripts/lib/cache-occupancy.mjs'])(
     'shares the Windows SessionStart probe with MachineGuid even with existing records in %s', async path => {
       const platform = process.platform;
       const registry = join(dir, '.omc', 'cache-occupancy');
@@ -300,7 +293,6 @@ describe('cache occupancy registry', () => {
   it.each([
     ['typescript', null],
     ['script', '../../../scripts/lib/cache-occupancy.mjs'],
-    ['template', '../../../templates/hooks/lib/cache-occupancy.mjs'],
   ])('names a machine without a machine id file by the program of its system, and takes one that nothing names as unknown, for %s', async (_name, path) => {
     const root = join(dir, 'plugins', '1.0.0');
     mkdirSync(root, { recursive: true });
@@ -345,7 +337,6 @@ describe('cache occupancy registry', () => {
   it.each([
     ['typescript', null],
     ['script', '../../../scripts/lib/cache-occupancy.mjs'],
-    ['template', '../../../templates/hooks/lib/cache-occupancy.mjs'],
   ])('keeps one record for each of two owners that differ only in the machine, for %s', async (_name, path) => {
     const publish = path ? (await import(path)).publishCacheOccupancy : publishCacheOccupancy;
     const root = join(dir, 'plugins', '1.0.0');
@@ -365,7 +356,6 @@ describe('cache occupancy registry', () => {
   it.each([
     ['typescript', null],
     ['script', '../../../scripts/lib/cache-occupancy.mjs'],
-    ['template', '../../../templates/hooks/lib/cache-occupancy.mjs'],
   ])('writes the place of its owner into a record, so the record stays a local one for %s', async (_name, path) => {
     const publish = path ? (await import(path)).publishCacheOccupancy : publishCacheOccupancy;
     const read = path ? (await import(path)).readOccupiedPluginRoots : readOccupiedPluginRoots;
@@ -381,7 +371,6 @@ describe('cache occupancy registry', () => {
   it.each([
     ['typescript', null],
     ['script', '../../../scripts/lib/cache-occupancy.mjs'],
-    ['template', '../../../templates/hooks/lib/cache-occupancy.mjs'],
   ])('ignores non-file entries in the occupancy registry for %s', async (_name, path) => {
     const read = path ? (await import(path)).readOccupiedPluginRoots : readOccupiedPluginRoots;
     const registry = join(dir, '.omc', 'cache-occupancy');
@@ -401,7 +390,7 @@ describe('cache occupancy registry', () => {
     mkdirSync(registry, { recursive: true });
     const entryPath = join(registry, `${'b'.repeat(64)}.json`);
     symlinkSync(entryPath, entryPath);
-    for (const path of [null, '../../../scripts/lib/cache-occupancy.mjs', '../../../templates/hooks/lib/cache-occupancy.mjs']) {
+    for (const path of [null, '../../../scripts/lib/cache-occupancy.mjs']) {
       const read = path ? (await import(path)).readOccupiedPluginRoots : readOccupiedPluginRoots;
       const result = read(dir);
       expect(result.unavailable).toBe(false);
@@ -413,7 +402,6 @@ describe('cache occupancy registry', () => {
   const readers = [
     ['typescript', null],
     ['script', '../../../scripts/lib/cache-occupancy.mjs'],
-    ['template', '../../../templates/hooks/lib/cache-occupancy.mjs'],
   ] as const;
 
   // Symlinks need elevated rights on Windows, so these cases run on POSIX only.
@@ -472,7 +460,6 @@ describe('cache occupancy registry', () => {
   it.each([
     ['typescript', null],
     ['script', '../../../scripts/lib/cache-occupancy.mjs'],
-    ['template', '../../../templates/hooks/lib/cache-occupancy.mjs'],
   ].flatMap(([name, path]) => ['EACCES', 'EIO', 'ENOENT'].map(code => [code, name, path]))) (
     'handles lstat %s in the %s reader', async (code, _name, path) => {
     const read = path ? (await import(path)).readOccupiedPluginRoots : readOccupiedPluginRoots;
@@ -537,7 +524,7 @@ describe('cache occupancy registry', () => {
     expect(existsSync(recordPath)).toBe(true);
   });
 
-  it.each(['../../../scripts/lib/cache-occupancy.mjs', '../../../templates/hooks/lib/cache-occupancy.mjs'])(
+  it.each(['../../../scripts/lib/cache-occupancy.mjs'])(
     'preserves corruption cleanup and concurrent-disappearance behavior in %s', async path => {
       const { readOccupiedPluginRoots: read } = await import(path);
       const registry = join(dir, '.omc', 'cache-occupancy');
@@ -654,7 +641,6 @@ describe('cache occupancy registry', () => {
 
     const helperPaths = [
       fileURLToPath(new URL('../../../scripts/lib/cache-occupancy.mjs', import.meta.url)),
-      fileURLToPath(new URL('../../../templates/hooks/lib/cache-occupancy.mjs', import.meta.url)),
     ];
     const script = `
       import { createHash } from 'node:crypto';
@@ -696,7 +682,6 @@ describe('cache occupancy registry', () => {
     const LSTART = 'Tue Jan  6 09:00:00 2026';
     const helperPaths = [
       fileURLToPath(new URL('../../../scripts/lib/cache-occupancy.mjs', import.meta.url)),
-      fileURLToPath(new URL('../../../templates/hooks/lib/cache-occupancy.mjs', import.meta.url)),
     ];
 
     // Runs the real helper with process.platform spoofed to darwin and a fake
