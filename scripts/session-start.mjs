@@ -1612,11 +1612,17 @@ async function runAbsorbedStep(step, options) {
       child.once('message', resolve);
       child.once('exit', () => resolve(null));
       child.on('error', () => resolve(null));
-      child.send({ step, options });
+      child.send({ step, options, deadline: Date.now() + ABSORBED_STEP_BUDGET_MS });
     });
   } finally {
     clearTimeout(timer);
-    child.kill('SIGKILL');
+    // A rescan may own the project-memory lock. Stop waiting without
+    // interrupting an atomic save or the lock helper's finally block.
+    if (step === 'rescan') {
+      if (child.connected) child.disconnect();
+    } else {
+      child.kill('SIGKILL');
+    }
     child.channel?.unref();
     child.unref();
   }

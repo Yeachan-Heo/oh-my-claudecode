@@ -8,19 +8,19 @@ import { detectProjectEnvironment } from "../hooks/project-memory/detector.js";
 const SCRIPT_PATH = join(process.cwd(), "scripts", "session-start.mjs");
 const TWO_DAYS_MS = 2 * 24 * 60 * 60 * 1000;
 
-async function withProject(run: (projectDir: string, runHook: () => string) => Promise<void> | void) {
+async function withProject(run: (projectDir: string, runHook: (pluginRoot?: string) => string) => Promise<void> | void) {
   const sandbox = mkdtempSync(join(tmpdir(), "omc-session-start-pm-"));
   const projectDir = join(sandbox, "project");
   mkdirSync(projectDir, { recursive: true });
   execFileSync("git", ["init"], { cwd: projectDir, stdio: "ignore" });
   writeFileSync(join(projectDir, "package.json"), JSON.stringify({ name: "probe", scripts: { test: "vitest" } }));
 
-  const runHook = () => {
+  const runHook = (pluginRoot = process.cwd()) => {
     const result = spawnSync(process.execPath, [SCRIPT_PATH], {
       cwd: projectDir,
       input: JSON.stringify({ cwd: projectDir, session_id: "sess-pm", hook_event_name: "SessionStart" }),
       encoding: "utf-8",
-      env: { ...process.env, CLAUDE_PLUGIN_ROOT: process.cwd(), CLAUDE_CONFIG_DIR: join(sandbox, "claude"), OMC_STATE_DIR: "" },
+      env: { ...process.env, CLAUDE_PLUGIN_ROOT: pluginRoot, CLAUDE_CONFIG_DIR: join(sandbox, "claude"), OMC_STATE_DIR: "" },
     });
     expect(result.status).toBe(0);
     return result.stdout;
@@ -34,6 +34,27 @@ async function withProject(run: (projectDir: string, runHook: () => string) => P
 }
 
 describe("session-start with stale project memory", () => {
+  it("lets a timed-out rescan release its lock in finally", () =>
+    withProject(async (projectDir, runHook) => {
+      const moduleDir = join(projectDir, "dist", "hooks", "project-memory");
+      mkdirSync(moduleDir, { recursive: true });
+      writeFileSync(join(moduleDir, "index.js"), `
+        const fs = require("node:fs");
+        exports.registerProjectMemoryContext = async () => {
+          fs.writeFileSync("rescan.lock", "", { flag: "wx" });
+          try {
+            await new Promise(resolve => process.once("disconnect", resolve));
+          } finally {
+            fs.unlinkSync("rescan.lock");
+            fs.writeFileSync("released", "");
+          }
+        };
+      `);
+      runHook(projectDir);
+      await expect.poll(() => existsSync(join(projectDir, "released"))).toBe(true);
+      expect(existsSync(join(projectDir, "rescan.lock"))).toBe(false);
+    }));
+
   it("rescans stale memory and keeps its hot paths and extra keys", () =>
     withProject(async (projectDir, runHook) => {
       const memoryPath = join(projectDir, ".omc", "project-memory.json");

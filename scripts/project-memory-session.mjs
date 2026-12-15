@@ -40,7 +40,7 @@ try {
 
 // Rescans the project and saves its memory. The dist module is imported on demand: with dist missing the rescan is skipped
 // silently (see issue #362).
-export async function rescanProjectMemory(sessionId, directory) {
+export async function rescanProjectMemory(sessionId, directory, deadline = Infinity) {
   let registerProjectMemoryContext = null;
   try {
     const mod = await import(pathToFileURL(join(getRuntimeBaseDir(), 'dist', 'hooks', 'project-memory', 'index.js')).href);
@@ -48,8 +48,8 @@ export async function rescanProjectMemory(sessionId, directory) {
   } catch {
     // dist not built or missing - skip the rescan silently
   }
-  if (registerProjectMemoryContext) {
-    await registerProjectMemoryContext(sessionId, directory);
+  if (registerProjectMemoryContext && Date.now() < deadline) {
+    await registerProjectMemoryContext(sessionId, directory, deadline);
   }
 }
 
