@@ -36,19 +36,9 @@ export const WORKSPACE_MARKER = '.omc-workspace';
 export const OmcPaths = {
   ROOT: '.omc',
   STATE: '.omc/state',
-  SESSIONS: '.omc/state/sessions',
   PLANS: '.omc/plans',
-  RESEARCH: '.omc/research',
-  NOTEPAD: '.omc/notepad.md',
-  PROJECT_MEMORY: '.omc/project-memory.json',
-  DRAFTS: '.omc/drafts',
-  NOTEPADS: '.omc/notepads',
   LOGS: '.omc/logs',
-  SCIENTIST: '.omc/scientist',
-  AUTOPILOT: '.omc/autopilot',
   SKILLS: '.omc/skills',
-  SHARED_MEMORY: '.omc/state/shared-memory',
-  DEEPINIT_MANIFEST: '.omc/deepinit-manifest.json',
 } as const;
 
 /**
@@ -1440,71 +1430,6 @@ export function getWorktreeNotepadPath(worktreeRoot?: string): string {
  */
 export function getWorktreeProjectMemoryPath(worktreeRoot?: string): string {
   return join(getOmcRoot(worktreeRoot), 'project-memory.json');
-}
-
-/**
- * Resolve a plan file path.
- * @param planName - Plan name (without .md extension)
- */
-export function resolvePlanPath(planName: string, worktreeRoot?: string): string {
-  validatePath(planName);
-  return join(getOmcRoot(worktreeRoot), 'plans', `${planName}.md`);
-}
-
-/**
- * Resolve a research directory path.
- * @param name - Research folder name
- */
-export function resolveResearchPath(name: string, worktreeRoot?: string): string {
-  validatePath(name);
-  return join(getOmcRoot(worktreeRoot), 'research', name);
-}
-
-/**
- * Resolve the logs directory path.
- */
-export function resolveLogsPath(worktreeRoot?: string): string {
-  return join(getOmcRoot(worktreeRoot), 'logs');
-}
-
-/**
- * Resolve a wisdom/plan-scoped notepad directory path.
- * @param planName - Plan name for the scoped notepad
- */
-export function resolveWisdomPath(planName: string, worktreeRoot?: string): string {
-  validatePath(planName);
-  return join(getOmcRoot(worktreeRoot), 'notepads', planName);
-}
-
-/**
- * Check if an absolute path is under the .omc directory.
- * @param absolutePath - Absolute path to check
- */
-export function isPathUnderOmc(absolutePath: string, worktreeRoot?: string): boolean {
-  const omcRoot = getOmcRoot(worktreeRoot);
-  const normalizedPath = normalize(absolutePath);
-  const normalizedOmc = normalize(omcRoot);
-  return normalizedPath.startsWith(normalizedOmc + sep) || normalizedPath === normalizedOmc;
-}
-
-/**
- * Ensure all standard .omc subdirectories exist.
- */
-export function ensureAllOmcDirs(worktreeRoot?: string): void {
-  const omcRoot = getOmcRoot(worktreeRoot);
-  const subdirs = ['', 'state', 'plans', 'research', 'logs', 'notepads', 'drafts'];
-  for (const subdir of subdirs) {
-    const fullPath = subdir ? join(omcRoot, subdir) : omcRoot;
-    if (!existsSync(fullPath)) {
-      try {
-        mkdirSync(fullPath, { recursive: true });
-      } catch (err) {
-        // On Windows, concurrent hooks can race past the existsSync check and
-        // throw EEXIST. Safe to ignore — see atomic-write.ts:ensureDirSync.
-        if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
-      }
-    }
-  }
 }
 
 /**

@@ -23,10 +23,9 @@ This directory contains documentation for end-users and developers:
 | `ARCHITECTURE.md` | System architecture overview |
 | `MIGRATION.md` | Version migration guides |
 | `COMPATIBILITY.md` | Compatibility matrix and requirements |
-| `TIERED_AGENTS_V2.md` | Model routing and tiered agent design |
+| `design/TIERED_AGENTS_V2.md` | Model routing and tiered agent design |
 | `DELEGATION-ENFORCER.md` | Delegation protocol documentation |
 | `SYNC-SYSTEM.md` | State synchronization system |
-| `ANALYTICS-SYSTEM.md` | Historical note on the removed analytics subsystem and current monitoring replacements |
 | `LOCAL_PLUGIN_INSTALL.md` | Plugin installation guide |
 
 ## Subdirectories
@@ -55,7 +54,7 @@ This directory contains documentation for end-users and developers:
 | Skill composition or architecture changes | `ARCHITECTURE.md` |
 | New internal API or feature | `FEATURES.md` |
 | Breaking changes or migrations | `MIGRATION.md` |
-| Tiered agent design updates | `TIERED_AGENTS_V2.md` |
+| Tiered agent design updates | `design/TIERED_AGENTS_V2.md` |
 | Platform or version support changes | `COMPATIBILITY.md` |
 | End-user instructions change | `CLAUDE.md` |
 | Major user-facing features | `../README.md` |

@@ -1,9 +1,9 @@
 /**
  * The wiki SessionEnd producer runs inside run.cjs's fixed 300ms foreground
- * budget and is terminated (fail-open) when it overruns. The durable guarantee
- * is ordering: the capture intent is sealed before the worker module is
- * loaded, so a termination during the worker import/spawn cannot lose it — a
- * later worker pass still commits the session-log page.
+ * budget and is terminated (fail-open) when it overruns. It only seals the
+ * capture intent; the SessionEnd hook starts the single worker after it.
+ * A termination after the seal therefore cannot lose the intent: a later
+ * worker pass still commits the session-log page.
  */
 
 import { describe, it, expect, afterEach, vi } from 'vitest';
@@ -13,18 +13,13 @@ import { join } from 'path';
 import { execFileSync } from 'child_process';
 
 const observed = vi.hoisted(() => ({
-  target: null as { directory: string; sessionId: string } | null,
-  wikiAtWorkerLoad: undefined as unknown,
+  loadWorker: vi.fn(),
   spawnSessionEndWorker: vi.fn((_payload: { directory: string; sessionId: string }) => true),
 }));
 
 vi.mock('../worker.js', async () => {
+  observed.loadWorker();
   const actual = await vi.importActual<typeof import('../worker.js')>('../worker.js');
-  const { readSessionEndJob } = await vi.importActual<typeof import('../cleanup-manifest.js')>('../cleanup-manifest.js');
-  // Runs when the bootstrap first loads the worker module.
-  observed.wikiAtWorkerLoad = observed.target
-    ? readSessionEndJob(observed.target.directory, observed.target.sessionId)?.producers.wiki ?? null
-    : null;
   return { ...actual, spawnSessionEndWorker: observed.spawnSessionEndWorker };
 });
 vi.mock('../../../platform/process-utils.js', () => ({
@@ -38,8 +33,7 @@ vi.mock('../action-runner.js', () => ({
   }),
 }));
 
-// No static import of '../worker.js' here: that would load the module before
-// the bootstrap runs and defeat the ordering check.
+// Only the bootstrap under test should trigger the worker mock.
 import { publishWikiSessionEndBootstrap } from '../wiki-foreground-bootstrap.js';
 import { mutateSessionEndJob, readSessionEndJob } from '../cleanup-manifest.js';
 
@@ -61,37 +55,35 @@ function wikiProject(): string {
 }
 
 describe('publishWikiSessionEndBootstrap', () => {
-  it('seals the wiki capture intent before the worker module is loaded', async () => {
+  it('seals the wiki capture intent and does not start a worker itself', async () => {
     const dir = wikiProject();
-    observed.target = { directory: dir, sessionId: 'wiki-order' };
 
     const result = await publishWikiSessionEndBootstrap({ session_id: 'wiki-order', cwd: dir });
 
     expect(result).toEqual({ continue: true });
-    expect(observed.wikiAtWorkerLoad).toMatchObject({ state: 'sealed', sealedBy: 'wiki-producer' });
+    expect(observed.loadWorker).not.toHaveBeenCalled();
+    expect(readSessionEndJob(dir, 'wiki-order')?.producers.wiki).toMatchObject({ state: 'sealed', sealedBy: 'wiki-producer' });
     expect(readSessionEndJob(dir, 'wiki-order')?.actions['wiki-capture'].payload)
       .toMatchObject({ kind: 'wiki-session-end-capture', sessionId: 'wiki-order' });
-    expect(observed.spawnSessionEndWorker).toHaveBeenCalledWith({ directory: expect.any(String), sessionId: 'wiki-order' });
+    expect(observed.spawnSessionEndWorker).not.toHaveBeenCalled();
   });
 
-  it('keeps the sealed intent when the hook is cut off before spawning, and a later worker pass writes the page', async () => {
+  it('keeps the sealed intent until a later worker pass writes the page', async () => {
     const dir = wikiProject();
     const sessionId = 'wiki-cut-off';
-    // Stand-in for run.cjs terminating the hook between the seal and the spawn.
-    observed.spawnSessionEndWorker.mockImplementationOnce(() => { throw new Error('terminated by foreground budget'); });
 
-    await expect(publishWikiSessionEndBootstrap({ session_id: sessionId, cwd: dir })).rejects.toThrow('terminated by foreground budget');
+    await publishWikiSessionEndBootstrap({ session_id: sessionId, cwd: dir });
 
     const sealed = readSessionEndJob(dir, sessionId)!;
     expect(sealed.producers.wiki).toMatchObject({ state: 'sealed', sealedBy: 'wiki-producer' });
     const filename = sealed.actions['wiki-capture'].payload.filename as string;
     expect(existsSync(join(dir, '.omc', 'wiki', filename))).toBe(false);
 
-    // No worker was spawned; the next recovery pass (e.g. SessionStart reconcile) runs after producer grace.
+    // No worker was started here; the next recovery pass (e.g. SessionStart reconcile) runs after producer grace.
     expect(mutateSessionEndJob(dir, sessionId, sealed.revision, (job) => {
       job.producerGraceExpiresAt = new Date(Date.now() - 1).toISOString();
     })).not.toBeNull();
-    const { processSessionEndWorker } = await import('../worker.js');
+    const { processSessionEndWorker } = await vi.importActual<typeof import('../worker.js')>('../worker.js');
     await processSessionEndWorker({ directory: dir, sessionId });
 
     expect(readSessionEndJob(dir, sessionId)?.actions['wiki-capture'].status).toBe('completed');
