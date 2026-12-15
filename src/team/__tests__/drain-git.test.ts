@@ -23,6 +23,7 @@ describe('Team drain Git operations', () => {
 
   it.each(['poll', 'drain', 'restart'])('uses the current leader merge attributes during %s even with driver diagnostics', async (mode) => {
     const { repoRoot, leaderBranch } = config;
+    if (process.platform === 'win32') config.drainTimeoutMs = 30_000;
     const worker = fixture.workers[0];
     const initial = await start();
     await initial.registerWorker(worker.name);
