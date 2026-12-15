@@ -505,6 +505,5 @@ getReplaySummary(directory: string, sessionId: string): ReplaySummary
 
 ## See Also
 
-- [Analytics System](./ANALYTICS-SYSTEM.md) - Historical note on the removed analytics subsystem and current replacements
 - [Reference](./REFERENCE.md) - Complete feature reference
 - [Architecture](./ARCHITECTURE.md) - System architecture overview
