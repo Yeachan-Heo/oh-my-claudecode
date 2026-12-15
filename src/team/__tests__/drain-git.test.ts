@@ -602,15 +602,11 @@ describe('Team drain Git operations', () => {
       expect(ancestryStatus(sha)).toBe(1);
       expect(ancestryStatus(queued)).toBe(1);
       expect(events().some(event => event.type === 'merge_conflict')).toBe(false);
-      if (checkout) {
+      if (checkout && !oversized) {
         expect(existsSync(join(merger, 'a-first.txt'))).toBe(false);
         const saved = readdirSync(dirname(merger)).filter(name => name.startsWith('merger-interrupted-'));
         expect(saved).toHaveLength(1);
         expect(readFileSync(join(dirname(merger), saved[0], 'a-first.txt'), 'utf-8').trim()).toBe('first');
-        for (const name of additionalNames) {
-          expect(existsSync(join(merger, name))).toBe(false);
-          expect(readFileSync(join(dirname(merger), saved[0], name), 'utf-8')).toBe(`addition ${name}\n`);
-        }
         expect(readFileSync(join(merger, 'README.md'), 'utf-8')).toBe('# test repo\n');
         expect(readFileSync(join(merger, 'notes.txt'), 'utf-8')).toBe('untracked notes\n');
       }
@@ -639,6 +635,26 @@ describe('Team drain Git operations', () => {
       // A persisted observation alone cannot establish the worker's base after restart.
       config.drainTimeoutMs = 10_000;
       const recovered = await start();
+      if (checkout) {
+        // Bounded shutdown cleanup may defer a large checkout to startup recovery.
+        // Files already moved remain in their interrupted directory and the rest
+        // are preserved by the next recovery before the merger is reused.
+        const saved = readdirSync(dirname(merger)).filter(name => name.startsWith('merger-interrupted-'));
+        expect(saved.length).toBeGreaterThanOrEqual(1);
+        const preserved = new Map<string, string>();
+        for (const directory of saved) {
+          for (const name of readdirSync(join(dirname(merger), directory))) {
+            preserved.set(name, readFileSync(join(dirname(merger), directory, name), 'utf-8'));
+          }
+        }
+        expect(preserved.get('a-first.txt')?.trim()).toBe('first');
+        for (const name of additionalNames) {
+          expect(existsSync(join(merger, name))).toBe(false);
+          expect(preserved.get(name)).toBe(`addition ${name}\n`);
+        }
+        expect(readFileSync(join(merger, 'README.md'), 'utf-8')).toBe('# test repo\n');
+        expect(readFileSync(join(merger, 'notes.txt'), 'utf-8')).toBe('untracked notes\n');
+      }
       await recovered.registerWorker(worker.name);
       expect(await drain(recovered)).toEqual({
         unmerged: [{ workerName: worker.name, reason: 'worker-base-unknown' }],

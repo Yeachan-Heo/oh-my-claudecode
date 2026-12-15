@@ -292,6 +292,54 @@ describe('Team drain Git POSIX crash recovery', () => {
     expect(readFileSync(join(recovered, 'new.txt'), 'utf8')).toBe(contents);
   });
 
+  it.skipIf(process.platform === 'win32')('resumes a partially preserved checkout journal after dispose cleanup times out', async () => {
+    const handle = await start();
+    const merger = handle.getState().mergerWorktreePath;
+    await drain(handle);
+    const dir = git(merger, 'rev-parse', '--absolute-git-dir');
+    const ref = 'refs/heads/' + config.leaderBranch;
+    const base = git(merger, 'rev-parse', 'HEAD');
+    const lock = join(dir, 'index.lock');
+    const names = Array.from({ length: 250 }, (_, index) => `preserved-${String(index).padStart(3, '0')}.txt`);
+    const session = createDrainGit(Date.now() + 5000, merger, ref);
+    let scratch!: string;
+    const clock = vi.spyOn(Date, 'now');
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    let now = Date.now();
+    try {
+      await session.git(merger, 'read-tree', 'HEAD');
+      scratch = join(dir, readdirSync(dir).find(name => name.startsWith('omc-drain-'))!);
+      writeFileSync(join(scratch, 'checkout.json'), JSON.stringify({ base, candidates: names }));
+      for (const name of names) writeFileSync(join(merger, name), `preserve ${name}\n`);
+      clock.mockImplementation(() => now += 1);
+      await session.dispose();
+    } finally {
+      clock.mockRestore();
+      warn.mockRestore();
+    }
+
+    // Disposal moved some candidates before its deadline expired and left the
+    // reservation for restart recovery to finish the remaining walk.
+    expect(existsSync(lock)).toBe(true);
+    expect(existsSync(scratch)).toBe(true);
+    expect(names.some(name => !existsSync(join(merger, name)))).toBe(true);
+    expect(names.some(name => existsSync(join(merger, name)))).toBe(true);
+
+    recoverDrainReservation(dir, ref);
+
+    expect(existsSync(lock)).toBe(false);
+    expect(existsSync(scratch)).toBe(false);
+    for (const name of names) expect(existsSync(join(merger, name))).toBe(false);
+    const saved = readdirSync(dirname(merger)).filter(entry => entry.startsWith('merger-interrupted-'));
+    const preserved = new Map<string, string>();
+    for (const directory of saved) {
+      for (const name of readdirSync(join(dirname(merger), directory))) {
+        preserved.set(name, readFileSync(join(dirname(merger), directory, name), 'utf8'));
+      }
+    }
+    expect(preserved).toEqual(new Map(names.map(name => [name, `preserve ${name}\n`])));
+  });
+
   it.runIf(process.platform === 'linux').each([true, false])('checks recovery claimant creation identity (matching: %s)', async matching => {
     const handle = await start();
     const merger = handle.getState().mergerWorktreePath;
