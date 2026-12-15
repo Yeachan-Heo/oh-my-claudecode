@@ -601,7 +601,7 @@ OpenClaw 페이로드를 사용자 지정 HTTPS 자동화 엔드포인트로 전
 - **[릴리스 노트](https://yeachan-heo.github.io/oh-my-claudecode-website/docs/#release-notes)** - 버전별 새 기능
 - **[웹사이트](https://yeachan-heo.github.io/oh-my-claudecode-website)** - 인터랙티브 가이드와 예제
 - **[5시간 한도 가드](tools/five-hour-guard/README.md)** - Claude 구독 하나로 여러 세션을 돌릴 때 쓰는 옵트인 도구. 5시간 한도에 가까워지면 도구 호출을 멈추고 한도가 초기화되면 다시 이어 갑니다(기본으로 설치되지 않음)
-- **[마이그레이션 가이드](docs/MIGRATION.md)** - v2.x에서 업그레이드
+- **[마이그레이션 가이드](docs/MIGRATION.md)** - v4.x에서 업그레이드
 - **[아키텍처](docs/ARCHITECTURE.md)** - 내부 작동 원리
 - **[성능 모니터링](docs/PERFORMANCE-MONITORING.md)** - 에이전트 추적, 디버깅, 최적화
 - **[모델 × 에이전트 호환성 매트릭스](docs/agents/model-compatibility.md)** - 에이전트마다 어떤 모델을 짝지을지 안내 (premium / balanced / budget 프리셋)
