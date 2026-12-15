@@ -12,6 +12,7 @@ import process from 'process';
 import { detectAnnouncedBackgroundLaunch, detectBashFailure, detectWriteFailure, isBackgroundToolInvocation, isClaudeCodeWriteSuccess, isNonZeroExitWithOutput, summarizeAgentResult } from '../../scripts/post-tool-verifier.mjs';
 const TEMPLATE_ROOT = mkdtempSync(join(tmpdir(), 'post-tool-template-'));
 const TEMPLATE_HOOK_PATH = join(TEMPLATE_ROOT, 'hooks', 'post-tool-use.mjs');
+cpSync(join(process.cwd(), 'scripts', 'lib'), join(TEMPLATE_ROOT, 'hooks', 'lib'), { recursive: true });
 cpSync(join(process.cwd(), 'templates', 'hooks'), join(TEMPLATE_ROOT, 'hooks'), { recursive: true });
 execFileSync('npx', ['tsx', '-e', `import { provisionStandaloneStateLockBridge } from './src/installer/index.ts'; provisionStandaloneStateLockBridge(${JSON.stringify(process.cwd())}, ${JSON.stringify(join(TEMPLATE_ROOT, 'hooks', 'lib', 'state-lock.mjs'))});`], { cwd: process.cwd(), stdio: 'inherit' });
 process.on('exit', () => rmSync(TEMPLATE_ROOT, { recursive: true, force: true }));
@@ -1436,6 +1437,8 @@ describe('background operation detection (issue #3578)', () => {
       });
 
       expect(out.hookSpecificOutput.additionalContext).toContain('Background task launched');
+      // TaskOutput was removed in CC 2.1.277; the advice must not name it.
+      expect(out.hookSpecificOutput.additionalContext).not.toContain('TaskOutput');
     });
 
     it('fires for a Task output leading with the launch announcement', () => {

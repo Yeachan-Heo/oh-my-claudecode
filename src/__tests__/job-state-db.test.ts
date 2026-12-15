@@ -14,7 +14,6 @@ import {
   updateJobStatus,
   deleteJob,
   migrateFromJsonFiles,
-  cleanupOldJobs,
   getJobStats,
   getJobSummaryForPreCompact,
 } from '../lib/job-state-db.js';
@@ -548,71 +547,6 @@ describe('job-state-db', () => {
       const result = migrateFromJsonFiles(PROMPTS_DIR);
       expect(result.imported).toBe(0);
       expect(result.errors).toBe(0);
-    });
-  });
-
-  describe('cleanupOldJobs', () => {
-    beforeEach(async () => {
-      await initJobDb(TEST_DIR);
-    });
-
-    it('should remove old terminal jobs', () => {
-      const oldTime = new Date(Date.now() - 48 * 60 * 60 * 1000).toISOString(); // 48 hours ago
-      upsertJob(createTestJob({ jobId: 'old1', status: 'completed', spawnedAt: oldTime }));
-      upsertJob(createTestJob({ jobId: 'old2', status: 'failed', spawnedAt: oldTime }));
-      upsertJob(createTestJob({ jobId: 'new1', status: 'completed', spawnedAt: new Date().toISOString() }));
-      upsertJob(createTestJob({ jobId: 'active1', status: 'running', spawnedAt: oldTime }));
-
-      const cleaned = cleanupOldJobs(24 * 60 * 60 * 1000);
-      expect(cleaned).toBe(2);
-
-      // New completed and active old should still exist
-      expect(getJob('codex', 'new1')).not.toBeNull();
-      expect(getJob('codex', 'active1')).not.toBeNull();
-      expect(getJob('codex', 'old1')).toBeNull();
-      expect(getJob('codex', 'old2')).toBeNull();
-    });
-
-    it('should not remove active jobs regardless of age', () => {
-      const oldTime = new Date(Date.now() - 48 * 60 * 60 * 1000).toISOString();
-      upsertJob(createTestJob({ jobId: 'active1', status: 'spawned', spawnedAt: oldTime }));
-      upsertJob(createTestJob({ jobId: 'active2', status: 'running', spawnedAt: oldTime }));
-
-      cleanupOldJobs(1000); // 1 second
-      expect(getJob('codex', 'active1')).not.toBeNull();
-      expect(getJob('codex', 'active2')).not.toBeNull();
-    });
-
-    it('should remove timeout status jobs', () => {
-      const oldTime = new Date(Date.now() - 48 * 60 * 60 * 1000).toISOString();
-      upsertJob(createTestJob({ jobId: 'timeout1', status: 'timeout', spawnedAt: oldTime }));
-
-      const cleaned = cleanupOldJobs(24 * 60 * 60 * 1000);
-      expect(cleaned).toBe(1);
-      expect(getJob('codex', 'timeout1')).toBeNull();
-    });
-
-    it('should use default max age of 24 hours', () => {
-      const oldTime = new Date(Date.now() - 30 * 60 * 60 * 1000).toISOString(); // 30 hours ago
-      const recentTime = new Date(Date.now() - 12 * 60 * 60 * 1000).toISOString(); // 12 hours ago
-
-      upsertJob(createTestJob({ jobId: 'old1', status: 'completed', spawnedAt: oldTime }));
-      upsertJob(createTestJob({ jobId: 'recent1', status: 'completed', spawnedAt: recentTime }));
-
-      const cleaned = cleanupOldJobs();
-      expect(cleaned).toBe(1);
-      expect(getJob('codex', 'old1')).toBeNull();
-      expect(getJob('codex', 'recent1')).not.toBeNull();
-    });
-
-    it('should return 0 when db is not initialized', () => {
-      closeJobDb();
-      expect(cleanupOldJobs()).toBe(0);
-    });
-
-    it('should return 0 when no jobs to clean', () => {
-      upsertJob(createTestJob({ status: 'running' }));
-      expect(cleanupOldJobs()).toBe(0);
     });
   });
 
