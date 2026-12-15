@@ -68,8 +68,8 @@ export function contract(facts: Facts): LemmaGraph {
     const seenSorries = new Set<string>();
     const pushSorry = (entry: LemmaSorry, mod: string): void => {
       const key = entry.at
-        ? `${mod}\0${entry.in}\0${entry.synthetic}\0${entry.at.line}:${entry.at.column}`
-        : `${mod}\0${entry.in}\0${entry.synthetic}\0`;
+        ? `${mod}\0${entry.origin}\0${entry.synthetic}\0${entry.at.line}:${entry.at.column}`
+        : `${mod}\0${entry.origin}\0${entry.synthetic}\0`;
       if (seenSorries.has(key)) return;
       seenSorries.add(key);
       sorries.push(entry);
@@ -77,6 +77,7 @@ export function contract(facts: Facts): LemmaGraph {
     for (const s of decl.sorries) {
       pushSorry(
         {
+          origin: decl.name,
           in: s.in ?? decl.userName,
           synthetic: s.synthetic,
           at: s.at,
@@ -115,6 +116,7 @@ export function contract(facts: Facts): LemmaGraph {
             for (const s of sub.sorries) {
               pushSorry(
                 {
+                  origin: sub.name,
                   in: s.in ?? (sub.isUserDef ? sub.userName : decl.userName),
                   synthetic: s.synthetic,
                   at: s.at,
@@ -142,6 +144,7 @@ export function contract(facts: Facts): LemmaGraph {
           outsideSorriesSeen.add(ext.name);
           pushSorry(
             {
+              origin: ext.name,
               in: `${ext.name} (${ext.home})`,
               synthetic: false,
               at: undefined,

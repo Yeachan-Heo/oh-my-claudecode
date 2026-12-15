@@ -156,6 +156,8 @@ export type Facts = {
 export type Through = "proof" | "definition";
 
 export type LemmaSorry = {
+  /** Compiler-qualified declaration identity; `in` is only its display label. */
+  origin: string;
   in: string;
   synthetic: boolean;
   at: Place | undefined;
@@ -177,8 +179,9 @@ export type LemmaGraph = {
 
 export type DoubtKind = "sorry" | "error" | "axiom" | "native";
 
+/** Gap identity uses the compiler-qualified origin, never the display label `in`. */
 export type Doubt =
-  | { kind: "sorry" | "error"; in: string; at: Place | undefined }
+  | { kind: "sorry" | "error"; origin: string; in: string; at: Place | undefined }
   | { kind: "axiom" | "native"; name: string };
 
 export type Trust = {
@@ -529,7 +532,7 @@ export const doubtKey = (d: Doubt): string => {
   switch (d.kind) {
     case "sorry":
     case "error":
-      return `${d.kind}\0${d.in}\0${d.at ? `${d.at.line}:${d.at.column}` : ""}`;
+      return `${d.kind}\0${d.origin}\0${d.at ? `${d.at.line}:${d.at.column}` : ""}`;
     case "axiom":
     case "native":
       return `${d.kind}\0${d.name}`;

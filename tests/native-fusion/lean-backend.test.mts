@@ -6,6 +6,9 @@ import path from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { parseFacts } from "../../skills/statechart/scripts/lean/frontends/facts.ts";
+import { type Decl, type Facts, formatDoubt } from "../../skills/statechart/scripts/lean/ir.ts";
+import { contract } from "../../skills/statechart/scripts/lean/passes/contract.ts";
+import { analyzeTrust } from "../../skills/statechart/scripts/lean/passes/trust.ts";
 import { compileLean } from "../../skills/statechart/scripts/lean/pipeline.ts";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
@@ -20,6 +23,51 @@ const sourceModules = [
 ].sort();
 const list = (dir: string): string[] => fs.readdirSync(dir, { withFileTypes: true }).flatMap((entry) =>
   entry.isDirectory() ? list(path.join(dir, entry.name)).map((file) => `${entry.name}/${file}`) : [entry.name]);
+
+test("B4 trust keeps compiler identity distinct from private gap display names", () => {
+  const first = "_private.M.0.M.helper";
+  const second = "_private.M.1.M.helper";
+  const decl = (name: string, overrides: Partial<Decl> = {}): Decl => ({
+    name, userName: name, kind: "theorem", visible: true, isUserDef: false,
+    module: "M", line: 1, doc: undefined, statement: "True", group: [], uses: [], sorries: [],
+    ...overrides,
+  });
+  for (const visible of [true, false]) {
+    for (const synthetic of [true, false]) {
+      for (const at of [{ line: 5, column: 2 }, undefined]) {
+        const sorry = { synthetic, at };
+        const facts: Facts = {
+          format: 1, lean: "v4.34.1", file: "M.lean", module: "M", package: undefined,
+          target: "M.main", targetSpan: { line: 1, column: 0, endLine: 10, endColumn: 0 },
+          axioms: ["sorryAx"], outside: [], script: undefined, messages: [],
+          decls: [
+            decl("M.main", { uses: ["M.left", "M.right"] }),
+            decl("M.left", { uses: [first, second, first] }),
+            decl("M.right", { uses: [first, second] }),
+            ...[first, second].map((name) => decl(name, {
+              userName: "M.helper", visible, isUserDef: true, sorries: [sorry, sorry],
+            })),
+          ],
+        };
+        const trust = analyzeTrust(contract(facts));
+        const doubts = trust.below.get(facts.target)!;
+        assert.equal(doubts.length, 2);
+        assert.equal(trust.paths.length, 2);
+        assert.deepEqual(doubts.map((d) => {
+          assert.ok(d.kind === "sorry" || d.kind === "error");
+          assert.equal(d.kind, synthetic ? "error" : "sorry");
+          assert.equal(d.in, "M.helper");
+          assert.deepEqual(d.at, at);
+          assert.doesNotMatch(formatDoubt(d), /_private/);
+          return d.origin;
+        }), [first, second]);
+        for (const name of ["M.left", "M.right"]) {
+          assert.equal(trust.below.get(name)?.length, 2);
+        }
+      }
+    }
+  }
+});
 
 test("B4 has all 22 native production modules with frozen source credit and no extraction/install bypass", () => {
   const modules = list(lean).filter((file) => /\.(?:ts|lean)$/.test(file)).sort();
