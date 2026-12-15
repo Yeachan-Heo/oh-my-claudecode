@@ -7,12 +7,14 @@ import { randomUUID } from 'node:crypto';
 import { provisionStandaloneStateLockBridge } from '../installer/index.js';
 import { getProcessStartIdentitySync } from '../platform/process-utils.js';
 import { afterAll, describe, expect, it } from 'vitest';
+import { copyHookLibDir } from './helpers/hook-lib.js';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const NODE = process.execPath;
 const SCRIPT_PATH = join(root, 'scripts', 'keyword-detector.mjs');
 const TEMPLATE_ROOT = mkdtempSync(join(tmpdir(), 'keyword-detector-template-'));
 const TEMPLATE_PATH = join(TEMPLATE_ROOT, 'hooks', 'keyword-detector.mjs');
+copyHookLibDir(join(TEMPLATE_ROOT, 'hooks', 'lib'));
 cpSync(join(root, 'templates', 'hooks'), join(TEMPLATE_ROOT, 'hooks'), { recursive: true });
 provisionStandaloneStateLockBridge(root, join(TEMPLATE_ROOT, 'hooks', 'lib', 'state-lock.mjs'));
 afterAll(() => rmSync(TEMPLATE_ROOT, { recursive: true, force: true }));
@@ -127,7 +129,6 @@ describe('keyword-detector.mjs mode-message dispatch', () => {
   });
 
   it.each([
-    ['ultrathink', '<think-mode>'],
     ['deep-analyze this subsystem', '<analyze-mode>'],
     ['tdd fix the failing test', '<tdd-mode>'],
     ['code review this diff', '<code-review-mode>'],
@@ -138,6 +139,17 @@ describe('keyword-detector.mjs mode-message dispatch', () => {
 
     expect(context).toContain(marker);
     expect(context).not.toContain('[MAGIC KEYWORD:');
+  });
+
+  // The platform handles ultrathink natively, so the hook adds no text for it on either detector.
+  it.each([
+    'ultrathink the race',
+    'think deeply about the race',
+  ])('injects no text for the ultrathink keyword in "%s"', (prompt) => {
+    for (const detectorPath of [SCRIPT_PATH, TEMPLATE_PATH]) {
+      const output = runKeywordDetector(prompt, process.cwd(), 'session-ultrathink-none', {}, detectorPath);
+      expect(output.hookSpecificOutput?.additionalContext ?? '').toBe('');
+    }
   });
 
   it.each([
@@ -1784,8 +1796,6 @@ const MAGIC_KEYWORD_CASES: Array<[phrase: string, pluginOnly: boolean, prompt: s
   ['find in codebase', false, 'find in codebase the retry logic', '<search-mode>'],
   ['deepanalyze', false, 'deepanalyze the subsystem', '<analyze-mode>'],
   ['deep-analyze', false, 'deep-analyze this subsystem', '<analyze-mode>'],
-  ['ultrathink', false, 'ultrathink the race', '<think-mode>'],
-  ['think deeply', true, 'think deeply about the race', '<think-mode>'],
   ['tdd', false, 'tdd fix the failing test', '<tdd-mode>'],
   ['test first', false, 'test first the parser', '<tdd-mode>'],
   ['red green', false, 'red green the parser', '<tdd-mode>'],

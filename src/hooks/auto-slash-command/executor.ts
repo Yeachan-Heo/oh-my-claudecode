@@ -192,6 +192,8 @@ function discoverSkillsFromDir(skillsDir: string): CommandInfo[] {
 
 /**
  * Discover all available commands from multiple sources
+ *
+ * @deprecated No replacement; removal in the next major.
  */
 export function discoverAllCommands(): CommandInfo[] {
   const userCommandsDir = join(CLAUDE_CONFIG_DIR, 'commands');
@@ -231,6 +233,8 @@ export function discoverAllCommands(): CommandInfo[] {
 
 /**
  * Find a specific command by name
+ *
+ * @deprecated No replacement; removal in the next major.
  */
 export function findCommand(commandName: string): CommandInfo | null {
   const allCommands = discoverAllCommands();
@@ -385,6 +389,8 @@ function formatCommandTemplate(cmd: CommandInfo, args: string): string {
 
 /**
  * Execute a slash command and return replacement text
+ *
+ * @deprecated No replacement; removal in the next major.
  */
 export function executeSlashCommand(parsed: ParsedSlashCommand): ExecuteResult {
   const command = findCommand(parsed.command);
@@ -414,6 +420,8 @@ export function executeSlashCommand(parsed: ParsedSlashCommand): ExecuteResult {
 
 /**
  * List all available commands
+ *
+ * @deprecated No replacement; removal in the next major.
  */
 export function listAvailableCommands(): Array<{
   name: string;

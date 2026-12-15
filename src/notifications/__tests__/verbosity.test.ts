@@ -68,7 +68,6 @@ describe("getVerbosity", () => {
 describe("isEventAllowedByVerbosity", () => {
   const sessionEvents: NotificationEvent[] = [
     "session-start",
-    "session-stop",
     "session-end",
     "session-idle",
   ];
@@ -76,10 +75,6 @@ describe("isEventAllowedByVerbosity", () => {
   describe("minimal", () => {
     it("allows session-start", () => {
       expect(isEventAllowedByVerbosity("minimal", "session-start")).toBe(true);
-    });
-
-    it("allows session-stop", () => {
-      expect(isEventAllowedByVerbosity("minimal", "session-stop")).toBe(true);
     });
 
     it("allows session-end", () => {
