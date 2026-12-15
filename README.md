@@ -554,6 +554,7 @@ See `scripts/openclaw-gateway-demo.mjs` for a reference gateway that relays Open
 
 ## Documentation
 
+- **SWE-bench harness** (`benchmark/`) was removed from the package; the last version is at https://github.com/Yeachan-Heo/oh-my-claudecode/tree/8953fbddc26a09a730eb3c3d25f3906e85a40c41/benchmark
 - **[Full Reference](docs/REFERENCE.md)** - Complete feature documentation
 - **[CLI Reference](https://yeachan-heo.github.io/oh-my-claudecode-website/docs/#cli-reference)** - All `omc` commands, flags, and tools
 - **[Notifications Guide](https://yeachan-heo.github.io/oh-my-claudecode-website/docs/#notifications)** - Discord, Telegram, Slack, and webhook setup

@@ -115,25 +115,6 @@ describe('Tier-0 contract docs consistency', () => {
     expect(agentsDoc).not.toContain('gpt-5.3-codex-spark');
   });
 
-  it('keeps benchmark default model references aligned across docs and scripts', () => {
-    const benchmarkReadme = readProjectFile('benchmark', 'README.md');
-    const benchmarkRunner = readProjectFile('benchmark', 'run_benchmark.py');
-    const quickTest = readProjectFile('benchmark', 'quick_test.sh');
-    const vanilla = readProjectFile('benchmark', 'run_vanilla.sh');
-    const omc = readProjectFile('benchmark', 'run_omc.sh');
-    const fullComparison = readProjectFile('benchmark', 'run_full_comparison.sh');
-    const resultsReadme = readProjectFile('benchmark', 'results', 'README.md');
-    const expectedModel = 'claude-sonnet-5';
-
-    for (const content of [benchmarkReadme, benchmarkRunner, quickTest, vanilla, omc, fullComparison, resultsReadme]) {
-      expect(content).toContain(expectedModel);
-    }
-
-    expect(benchmarkReadme).not.toContain('claude-sonnet-4.5-20250929');
-    expect(benchmarkRunner).not.toContain('claude-sonnet-4-20250514');
-    expect(resultsReadme).toContain('Claude Sonnet 5');
-  });
-
   it('removes dead package build aliases', () => {
     const packageJson = JSON.parse(readProjectFile('package.json')) as { scripts?: Record<string, string> };
 
