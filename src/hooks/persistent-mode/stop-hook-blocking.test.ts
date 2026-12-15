@@ -2425,17 +2425,16 @@ describe("Stop Hook Blocking Contract", () => {
       execSync("git init", { cwd: tempDir });
       delete process.env.OMC_STATE_DIR;
       // Stage the template the way the standalone installer does: template
-      // hook and lib, config-dir from scripts/lib, and the state-lock bridge
-      // that the installer provisions in place of the template's state-lock.mjs.
+      // hook, the shared helpers copied from scripts/lib, and the state-lock
+      // bridge that the installer provisions in place of the real state-lock.mjs.
       installRoot = mkdtempSync(join(tmpdir(), "stop-hook-template-install-"));
       const libDir = join(installRoot, "lib");
       mkdirSync(libDir, { recursive: true });
       scriptPath = join(installRoot, "persistent-mode.mjs");
       copyFileSync(join(process.cwd(), "templates", "hooks", "persistent-mode.mjs"), scriptPath);
-      for (const file of readdirSync(join(process.cwd(), "templates", "hooks", "lib"))) {
-        copyFileSync(join(process.cwd(), "templates", "hooks", "lib", file), join(libDir, file));
+      for (const file of readdirSync(join(process.cwd(), "scripts", "lib"))) {
+        copyFileSync(join(process.cwd(), "scripts", "lib", file), join(libDir, file));
       }
-      copyFileSync(join(process.cwd(), "scripts", "lib", "config-dir.mjs"), join(libDir, "config-dir.mjs"));
       provisionStandaloneStateLockBridge(process.cwd(), join(libDir, "state-lock.mjs"));
     });
 
