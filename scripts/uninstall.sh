@@ -163,7 +163,7 @@ else
   done
   if [[ "$keep_helpers" == false && ! -L "$CLAUDE_CONFIG_DIR/hooks/lib" ]]; then
     remove_if_bundled "$CLAUDE_CONFIG_DIR/hooks/find-node.sh" "$SCRIPT_DIR/find-node.sh"
-    for bundled in "$SCRIPT_DIR"/../templates/hooks/lib/*.mjs; do
+    for bundled in "$SCRIPT_DIR"/lib/*.mjs; do
       remove_if_bundled "$CLAUDE_CONFIG_DIR/hooks/lib/${bundled##*/}" "$bundled"
     done
     remove_if_bundled "$CLAUDE_CONFIG_DIR/hooks/lib/config-dir.sh" "$SCRIPT_DIR/lib/config-dir.sh"

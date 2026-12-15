@@ -1,5 +1,5 @@
 import { execFileSync, spawnSync } from 'node:child_process';
-import { chmodSync, copyFileSync, cpSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -153,7 +153,7 @@ describe.skipIf(process.platform !== 'linux')('scripts/uninstall.sh', () => {
     writeFileSync(userHook, 'my session start');
     copyFileSync('templates/hooks/pre-tool-use.mjs', bundledHook);
     writeFileSync(userLib, 'mine');
-    copyFileSync('templates/hooks/lib/atomic-write.mjs', bundledLib);
+    copyFileSync('scripts/lib/atomic-write.mjs', bundledLib);
     writeFileSync(userHud, 'notes');
     copyFileSync('scripts/lib/hud-wrapper-template.txt', bundledHud);
     uninstall();
@@ -183,7 +183,7 @@ describe.skipIf(process.platform !== 'linux')('scripts/uninstall.sh', () => {
     const shared = join(home, 'shared');
     mkdirSync(join(shared, 'lib'), { recursive: true });
     const helper = join(shared, 'lib/windows-search.mjs');
-    copyFileSync('templates/hooks/lib/windows-search.mjs', helper);
+    copyFileSync('scripts/lib/windows-search.mjs', helper);
     if (dir === 'hooks/lib') mkdirSync(join(config, 'hooks'));
     symlinkSync(dir === 'hooks' ? shared : join(shared, 'lib'), join(config, dir));
     uninstall();
@@ -409,7 +409,9 @@ describe.skipIf(process.platform !== 'linux')('scripts/uninstall.sh', () => {
       mkdirSync(join(config, 'hooks/lib'), { recursive: true });
       const hook = join(config, 'hooks/session-end.mjs');
       const helper = join(config, 'hooks/lib/windows-search.mjs');
-      cpSync('templates/hooks/lib', join(config, 'hooks/lib'), { recursive: true });
+      for (const lib of ['stdin.mjs', 'state-root.mjs', 'windows-search.mjs']) {
+        copyFileSync(`scripts/lib/${lib}`, join(config, 'hooks/lib', lib));
+      }
       if (kind === 'modified') {
         writeFileSync(hook, readFileSync('templates/hooks/session-end.mjs', 'utf8') + '\n// local\n');
       } else symlinkSync('missing.mjs', hook);
