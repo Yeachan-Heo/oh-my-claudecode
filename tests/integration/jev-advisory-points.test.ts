@@ -137,6 +137,9 @@ describe("jev advisory points: opt-in actions", () => {
   let status: number;
   let holdSlopReply: boolean;
   let slopReply: { response: ServerResponse; release: () => void } | undefined;
+  // When set, the stub holds the reply to this question until the test releases it.
+  let holdQuestion: string | undefined;
+  let heldReply: { release: () => void } | undefined;
   // When set, the stub returns this answer for the first question instead of a Noul probability.
   let rawAnswer: Record<string, unknown> | undefined;
   let onTaskComplete: (() => void) | undefined;
@@ -151,6 +154,8 @@ describe("jev advisory points: opt-in actions", () => {
     status = 200;
     holdSlopReply = false;
     slopReply = undefined;
+    holdQuestion = undefined;
+    heldReply = undefined;
     rawAnswer = undefined;
     onTaskComplete = undefined;
     shadowRuns = 0;
@@ -181,7 +186,8 @@ describe("jev advisory points: opt-in actions", () => {
             }),
           );
         };
-        if (question === "slop_advisory" && holdSlopReply) slopReply = { response, release };
+        if (question === holdQuestion) heldReply = { release };
+        else if (question === "slop_advisory" && holdSlopReply) slopReply = { response, release };
         else release();
       });
     });
@@ -213,6 +219,7 @@ describe("jev advisory points: opt-in actions", () => {
   });
 
   afterEach(async () => {
+    heldReply?.release();
     slopReply?.release();
     const logPath = join(cwd, "jev-logs", "shadow.jsonl");
     for (let i = 0; i < 100 && shadowRuns > 0; i++) {
@@ -435,10 +442,22 @@ describe("jev advisory points: opt-in actions", () => {
 
     it("without the variable the Stop output is the plain release", async () => {
       noul.extractable_moment = 0.95;
+      shadowRuns += 1;
       const output = await stop("sess-learner-off", { OMC_JEV: "learner-extraction:active" });
       expect(output).toEqual({ continue: true, suppressOutput: true });
-      expect(requests).toHaveLength(1);
+      await waitFor(() => expect(requests).toHaveLength(1));
       expect(findFiles(cwd, "jev-learner-hint.json")).toEqual([]);
+    }, 20000);
+
+    it("without the variable the Stop returns before a held answer comes back", async () => {
+      noul.extractable_moment = 0.95;
+      holdQuestion = "extractable_moment";
+      shadowRuns += 1;
+      const started = Date.now();
+      const output = await stop("sess-learner-held", { OMC_JEV: "learner-extraction:active" });
+      expect(Date.now() - started).toBeLessThan(1500);
+      expect(output).toEqual({ continue: true, suppressOutput: true });
+      await waitFor(() => expect(requests).toHaveLength(1));
     }, 20000);
 
     it("with the variable an active answer of 0.8 or more adds the hint once per session", async () => {
@@ -557,10 +576,22 @@ describe("jev advisory points: opt-in actions", () => {
 
     it("without the variable the reminder is sent whatever the active answer says", async () => {
       noul.simplification_worthy = 0.01;
+      shadowRuns += 1;
       const output = await stop({ OMC_JEV: "simplifier-trigger:active" });
       expect(output.decision).toBe("block");
       expect(String(output.reason)).toContain("[CODE SIMPLIFIER]");
-      expect(requests).toHaveLength(1);
+      await waitFor(() => expect(requests).toHaveLength(1));
+    }, 20000);
+
+    it("without the variable the reminder comes back before a held answer does", async () => {
+      noul.simplification_worthy = 0.01;
+      holdQuestion = "simplification_worthy";
+      shadowRuns += 1;
+      const started = Date.now();
+      const output = await stop({ OMC_JEV: "simplifier-trigger:active" });
+      expect(Date.now() - started).toBeLessThan(1500);
+      expect(output.decision).toBe("block");
+      await waitFor(() => expect(requests).toHaveLength(1));
     }, 20000);
 
     it("with the variable an active answer below 0.5 skips the reminder and writes no marker", async () => {
@@ -1008,15 +1039,28 @@ describe("jev advisory points: opt-in actions", () => {
       const otherPrompt = "Fix the typo in the README.";
 
       noul.intent = 0.99;
+      shadowRuns += 1;
       let result = await detectIntent(intentPrompt, { OMC_JEV: "intent:active" });
       expect(result.stdout).not.toContain("intent");
-      expect(requests.map((r) => r.questions[0])).toContain("intent");
+      await waitFor(() => expect(requests.map((r) => r.questions[0])).toContain("intent"));
 
       requests.length = 0;
       noul.intent = 0.01;
+      shadowRuns += 1;
       result = await detectIntent(otherPrompt, { OMC_JEV: "intent:active" });
       expect(result.stdout).not.toContain("intent");
-      expect(requests.length).toBeGreaterThan(0);
+      await waitFor(() => expect(requests.length).toBeGreaterThan(0));
+    }, 30000);
+
+    it("without the apply variable the prompt returns before a held intent answer comes back", async () => {
+      noul.intent = 0.99;
+      holdQuestion = "intent";
+      shadowRuns += 1;
+      const started = Date.now();
+      const result = await detectIntent("Fix the typo in the README.", { OMC_JEV: "intent:active" });
+      expect(Date.now() - started).toBeLessThan(1500);
+      expect(result.stdout).not.toContain("intent");
+      await waitFor(() => expect(requests.map((r) => r.questions[0])).toContain("intent"));
     }, 30000);
 
     it("with the variable an active answer at 0.5 or above invokes the intent skill", async () => {

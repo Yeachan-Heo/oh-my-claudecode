@@ -115,7 +115,5 @@ describe('prompt projection parity #3705', () => {
     const scripts: Record<string,string> = pkg.scripts;
     const build = scripts.build as string;
     expect(build).toContain('build:claude-md-coordinator');
-    // compose-docs exists; our generate script is idempotent with build
-    expect(scripts['compose-docs'] ?? build).toBeTruthy();
   });
 });
