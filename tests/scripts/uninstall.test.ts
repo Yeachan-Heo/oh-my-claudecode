@@ -274,6 +274,21 @@ describe.skipIf(process.platform !== 'linux')('scripts/uninstall.sh', () => {
       expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual({ statusLine });
     });
 
+    it('keeps the status line of a user renderer behind a linked hud directory', () => {
+      config = join(home, '.claude');
+      mkdirSync(config);
+      const shared = join(home, 'shared');
+      mkdirSync(shared);
+      writeFileSync(join(shared, 'omc-hud.mjs'), 'console.log("mine")');
+      symlinkSync(shared, join(config, 'hud'));
+      const file = join(config, 'settings.json');
+      const statusLine = { type: 'command', command: `node "${join(config, 'hud', 'omc-hud.mjs')}"` };
+      writeFileSync(file, JSON.stringify({ statusLine }));
+      uninstall();
+      expect(readFileSync(join(shared, 'omc-hud.mjs'), 'utf8')).toBe('console.log("mine")');
+      expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual({ statusLine });
+    });
+
     it('prunes direct CLAUDE_CONFIG_DIR hook references when the variable selects this root', () => {
       const file = join(config, 'settings.json');
       const custom = { type: 'command', command: 'bash "$CLAUDE_CONFIG_DIR/hooks/keyword-detector.sh.local"' };

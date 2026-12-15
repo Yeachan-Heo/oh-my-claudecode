@@ -193,10 +193,9 @@ note_user_hud_entry() {
   [[ -e "$file" || -L "$file" ]] || return 0
   is_omc_hud_file "$file" "$header" || user_hud_names+="|${name//./[.]}"
 }
-if [[ ! -L "$CLAUDE_CONFIG_DIR/hud" ]]; then
-  note_user_hud_entry omc-hud.mjs 'OMC HUD - Statusline Script'
-  note_user_hud_entry omc-hud-cache.sh 'OMC HUD cached statusLine launcher'
-fi
+# Linked HUD directories are not cleaned, but their entries are still judged by content before the status line is pruned.
+note_user_hud_entry omc-hud.mjs 'OMC HUD - Statusline Script'
+note_user_hud_entry omc-hud-cache.sh 'OMC HUD cached statusLine launcher'
 
 # Remove hook configurations from settings.json
 SETTINGS_FILE="$CLAUDE_CONFIG_DIR/settings.json"
