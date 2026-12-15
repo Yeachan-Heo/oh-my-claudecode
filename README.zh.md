@@ -329,7 +329,7 @@ omc config-stop-callback discord --clear-tags
 - **[推荐工作流](https://yeachan-heo.github.io/oh-my-claudecode-website/docs/#workflows)** - 常见任务的经过实战检验的技能链
 - **[发布说明](https://yeachan-heo.github.io/oh-my-claudecode-website/docs/#release-notes)** - 每个版本的新内容
 - **[网站](https://yeachan-heo.github.io/oh-my-claudecode-website)** - 交互式指南和示例
-- **[迁移指南](docs/MIGRATION.md)** - 从 v2.x 升级
+- **[迁移指南](docs/MIGRATION.md)** - 从 v4.x 升级
 - **[架构](docs/ARCHITECTURE.md)** - 底层工作原理
 - **[性能监控](docs/PERFORMANCE-MONITORING.md)** - 智能体追踪、调试和优化
 

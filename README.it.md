@@ -281,7 +281,7 @@ Vedi `scripts/openclaw-gateway-demo.mjs` per un gateway di riferimento che inolt
 - **[Riferimento completo](docs/REFERENCE.md)** — Documentazione completa delle funzionalità
 - **[Monitoraggio delle prestazioni](docs/PERFORMANCE-MONITORING.md)** — Tracciamento degli agenti, debugging e ottimizzazione
 - **[Sito web](https://yeachan-heo.github.io/oh-my-claudecode-website)** — Guide interattive ed esempi
-- **[Guida alla migrazione](docs/MIGRATION.md)** — Aggiornamento dalla v2.x
+- **[Guida alla migrazione](docs/MIGRATION.md)** — Aggiornamento dalla v4.x
 - **[Architettura](docs/ARCHITECTURE.md)** — Come funziona dietro le quinte
 
 ---

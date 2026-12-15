@@ -403,7 +403,6 @@ Estos atajos se ejecutan **dentro de una sesión de Claude Code / OMC**, no como
 | `/ralplan` / `ralplan`     | Habilidad / disparador de prompt | Consenso de planificación iterativa         | `/ralplan "plan this feature"`                 |
 | `/deep-interview`          | Habilidad slash              | Clarificación socrática de requisitos           | `/deep-interview "vague idea"`                 |
 | `deepsearch`               | Disparador de prompt         | Enrutamiento de búsqueda centrado en el código  | `deepsearch for auth middleware`               |
-| `ultrathink`               | Disparador de prompt         | Modo de razonamiento profundo                   | `ultrathink about this architecture`           |
 | `cancelomc`, `stopomc`     | Disparador de prompt         | Detiene los modos activos de OMC                | `stopomc`                                      |
 
 **Notas:**
@@ -592,7 +591,7 @@ Consulta `scripts/openclaw-gateway-demo.mjs` para un gateway de referencia que r
 - **[Flujos de Trabajo Recomendados](https://yeachan-heo.github.io/oh-my-claudecode-website/docs/#workflows)** - Cadenas de habilidades probadas para tareas comunes
 - **[Notas de Versión](https://yeachan-heo.github.io/oh-my-claudecode-website/docs/#release-notes)** - Novedades en cada versión
 - **[Sitio Web](https://yeachan-heo.github.io/oh-my-claudecode-website)** - Guías interactivas y ejemplos
-- **[Guía de Migración](docs/MIGRATION.md)** - Actualización desde v2.x
+- **[Guía de Migración](docs/MIGRATION.md)** - Actualización desde v4.x
 - **[Arquitectura](docs/ARCHITECTURE.md)** - Cómo funciona internamente
 - **[Monitoreo de Rendimiento](docs/PERFORMANCE-MONITORING.md)** - Seguimiento de agentes, depuración y optimización
 - **[Matriz de compatibilidad Modelo × Agente](docs/agents/model-compatibility.md)** - Qué modelo combinar con cada agente (presets premium / balanceado / económico)
