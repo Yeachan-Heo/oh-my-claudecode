@@ -135,7 +135,7 @@ cmd_complete() {
   trap 'rm -f "$tmp_file"' RETURN
 
   printf '%s\n' "$existing" | jq --arg ts "$(date -Iseconds)" --arg ver "$version" \
-    '. + {setupCompleted: $ts, setupVersion: $ver}' > "$tmp_file"
+    'del(.pendingLegacyMigration) + {setupCompleted: $ts, setupVersion: $ver}' > "$tmp_file"
   mv "$tmp_file" "$CONFIG_FILE"
   trap - RETURN
 
