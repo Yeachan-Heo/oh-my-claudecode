@@ -67,9 +67,10 @@ export const bashBlocks = (text: string = skillText): string[] => [...text.match
 // The candidate roots a block tries for a helper, in order: the skill's own directory (the host substitutes it), the plugin root,
 // and OMC_PLUGIN_ROOT. The skill's directory is what the host gives; the other two cover a skill read as a file (the compacted shim).
 export const CANDIDATES = '"${CLAUDE_SKILL_DIR}" "${CLAUDE_PLUGIN_ROOT}/skills/omc-doctor" "${OMC_PLUGIN_ROOT:-}/skills/omc-doctor"';
-const sourcing = (file: string) => `for H in ${CANDIDATES}; do [ -f "$H/${file}" ] && break; done; . "$H/${file}" || exit 1`;
+const sourcing = (file: string) => bashBlocks().flatMap((block) => block.split('\n'))
+  .find((line) => line.startsWith(`for H in ${CANDIDATES};`) && line.includes(`. "$H/${file}"`)) ?? '';
 // The line every block that runs the script starts with: it sources locate.sh, which sets S.
-export const locatorLine = bashBlocks().flatMap((block) => block.split('\n')).find((line) => line.startsWith('for H in ') && line.includes('/locate.sh')) ?? '';
+export const locatorLine = sourcing('locate.sh');
 // The line every block that reads the configuration directory starts with: it sources config-dir.sh, which sets C.
 export const configDirLine = sourcing('config-dir.sh');
 

@@ -27,11 +27,15 @@ describe('omc-doctor: the skill calls the script through one locator, and holds 
     }
   });
 
-  // The one inline program left in the helpers asks npm for its global root, and only in locate.sh: node runs npm with a
-  // limit, because the plain command has none (and `timeout` of the shell is not on every system).
+  // Copied blocks need the same bounded lookup before they can source either helper.
   test('the only inline program of the skill is the global package lookup of the locator, and it has a time limit', () => {
-    const inline = [skillText, locateScript].flatMap((text) => text.split('\n')).filter((line) => /\bnode -[pe]\b/.test(line));
-    expect(inline).toHaveLength(1);
+    const lookup = locateScript.match(/node -p '[^']+'/g) ?? [];
+    expect(lookup).toHaveLength(1);
+    const program = lookup.join('');
+    expect(skillText.split(program)).toHaveLength(14); // Eight script blocks and five config blocks.
+    for (const text of [skillText, locateScript]) {
+      expect(text.replaceAll(program, '')).not.toMatch(/\bnode -[pe]\b|\$\(npm /);
+    }
     expect(locateScript).toContain('spawnSync("npm root -g",');
     expect(locateScript).toContain('timeout:5000');
     expect(locateScript).not.toMatch(/\$\(npm /);

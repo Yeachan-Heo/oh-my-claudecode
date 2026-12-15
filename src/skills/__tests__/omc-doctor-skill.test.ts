@@ -2,7 +2,7 @@ import { describe, it, expect } from 'vitest';
 import { spawnSync } from 'node:child_process';
 import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { delimiter, dirname, join } from 'node:path';
+import { delimiter, dirname, isAbsolute, join, relative } from 'node:path';
 import { compactPluginSkillPayload } from '../../installer/index.js';
 import { blockOf, CANDIDATES, bashBlocks, ROOT, runnable, scriptText, skillAndGuide } from '../../__tests__/helpers/omc-doctor-cache-fixture.js';
 
@@ -159,8 +159,20 @@ describe('omc-doctor helper files ship with the plugin, plain and compacted', ()
   it('each block gives the same output for every way of reaching its helper, plain and compacted', () => {
     const work = mkdtempSync(join(tmpdir(), 'omc-doctor-ways-'));
     try {
-      const config = join(work, 'config');
+      const config = join(work, 'config with spaces');
       mkdirSync(join(config, 'plugins'), { recursive: true });
+      // Resolve npm's platform-specific global layout under a private prefix, never the host's installed package.
+      const npmEnv = { ...process.env, npm_config_prefix: join(work, 'npm prefix'), HOME: work, USERPROFILE: work };
+      const npmRoot = spawnSync('npm root -g', { encoding: 'utf8', cwd: work, env: npmEnv, shell: true, timeout: 10_000 });
+      expect(npmRoot.error).toBeUndefined();
+      expect(npmRoot.status).toBe(0);
+      expect(npmRoot.stdout.trim()).not.toBe('');
+      const relativeRoot = relative(npmEnv.npm_config_prefix, npmRoot.stdout.trim());
+      expect(isAbsolute(relativeRoot)).toBe(false);
+      expect(relativeRoot.startsWith('..')).toBe(false);
+      const globalPackage = join(npmRoot.stdout.trim(), 'oh-my-claude-sisyphus');
+      cpSync(join(ROOT, 'scripts'), join(globalPackage, 'scripts'), { recursive: true });
+      cpSync(skillDir, join(globalPackage, 'skills', 'omc-doctor'), { recursive: true });
       const compact = join(work, 'compact');
       cpSync(join(ROOT, 'scripts'), join(compact, 'scripts'), { recursive: true });
       cpSync(join(ROOT, 'skills'), join(compact, 'skills'), { recursive: true });
@@ -176,19 +188,33 @@ describe('omc-doctor helper files ship with the plugin, plain and compacted', ()
         { label: 'read of the compacted layout', skill: null, plugin: compact, omc: null },
         { label: 'read, plugin root unset, OMC_PLUGIN_ROOT set', skill: null, plugin: null, omc: ROOT },
         { label: 'read, plugin root bogus, OMC_PLUGIN_ROOT set', skill: null, plugin: '/nonexistent-omc-root', omc: ROOT },
+        { label: 'read, no plugin roots', skill: null, plugin: null, omc: null },
       ];
-      for (const command of ['claude-md-optout', 'cache-versions']) {
-        const block = blockOf(command);
+      const runtimeBlocks = bashBlocks().filter((block) => block.includes('node --version') && block.includes('/config-dir.sh'));
+      expect(runtimeBlocks).toHaveLength(1);
+      const checks = [
+        { command: 'claude-md-optout', block: blockOf('claude-md-optout') },
+        { command: 'cache-versions', block: blockOf('cache-versions') },
+        { command: 'runtime prerequisites', block: runtimeBlocks[0] },
+      ];
+      for (const { command, block } of checks) {
         const outputs = ways.map((way) => {
           const text = way.skill === null ? block : block.split('${CLAUDE_SKILL_DIR}').join(way.skill);
-          const env: NodeJS.ProcessEnv = { ...process.env, CLAUDE_CONFIG_DIR: config, HOME: work, USERPROFILE: work, CLAUDE_PLUGIN_ROOT: way.plugin ?? '', OMC_PLUGIN_ROOT: way.omc ?? '' };
+          const env: NodeJS.ProcessEnv = { ...npmEnv, CLAUDE_CONFIG_DIR: config, CLAUDE_PLUGIN_ROOT: way.plugin ?? '', OMC_PLUGIN_ROOT: way.omc ?? '' };
           delete env.CLAUDE_SKILL_DIR;
           if (way.plugin === null) delete env.CLAUDE_PLUGIN_ROOT;
           if (way.omc === null) delete env.OMC_PLUGIN_ROOT;
           const run = spawnSync('bash', ['-c', text], { encoding: 'utf8', cwd: work, env, timeout: 60_000 });
+          expect(run.error).toBeUndefined();
           return { label: way.label, status: run.status, stdout: run.stdout, stderr: run.stderr };
         });
         const reference = outputs[0];
+        expect(reference.status).toBe(0);
+        expect(reference.stderr).toBe('');
+        if (command === 'claude-md-optout') expect(reference.stdout.trim()).toBe('CLAUDE.md management enabled');
+        if (command === 'runtime prerequisites') {
+          expect(reference.stdout).toMatch(/^v\d+\.\d+\.\d+[^\n]*\nConfig dir writable\n$/);
+        }
         for (const out of outputs) expect({ command, way: out.label, out }).toEqual({ command, way: out.label, out: { ...reference, label: out.label } });
       }
     } finally {
