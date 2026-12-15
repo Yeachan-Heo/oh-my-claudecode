@@ -22,7 +22,9 @@ interface ParityCase {
 
 const DISPATCHER_MODULE = pathToFileURL(join(process.cwd(), 'dist', 'hooks', 'bridge.js')).href;
 
-const SCRUBBED_PREFIXES = ['OMC_', 'CLAUDE', 'TYPESAFE_', 'ANTHROPIC_', 'DISABLE_OMC'];
+// GIT_ covers GIT_DIR, GIT_WORK_TREE and GIT_INDEX_FILE: inherited from a Git hook or wrapper, they would point the
+// fixture's git calls and both hook children at the caller's repository instead of the temp project.
+const SCRUBBED_PREFIXES = ['OMC_', 'CLAUDE', 'TYPESAFE_', 'ANTHROPIC_', 'DISABLE_OMC', 'GIT_'];
 const isScrubbed = (key: string) => SCRUBBED_PREFIXES.some((prefix) => key.startsWith(prefix));
 
 // Check both sides, not just inequality: a crash or unrelated change isn't a known divergence.
@@ -165,10 +167,11 @@ function setupCodeSimplifierConfig(enabled: boolean) {
     writeFileSync(join(omcHome, 'config.json'), JSON.stringify({ codeSimplifier: { enabled } }));
     if (enabled) {
       const git = ['-c', 'user.email=parity@example.invalid', '-c', 'user.name=parity'];
-      execFileSync('git', ['init', '-q'], { cwd: project });
+      const env = caseEnv(home);
+      execFileSync('git', ['init', '-q'], { cwd: project, env });
       writeFileSync(join(project, 'a.ts'), 'export const a = 1;\n');
-      execFileSync('git', [...git, 'add', 'a.ts'], { cwd: project });
-      execFileSync('git', [...git, 'commit', '-q', '-m', 'init'], { cwd: project });
+      execFileSync('git', [...git, 'add', 'a.ts'], { cwd: project, env });
+      execFileSync('git', [...git, 'commit', '-q', '-m', 'init'], { cwd: project, env });
       writeFileSync(join(project, 'a.ts'), 'export const a = 2;\n');
     }
   };
