@@ -1830,9 +1830,12 @@ describe('Magic Keywords table in docs/REFERENCE.md', () => {
   const claudeMd = readFileSync(join(root, 'docs', 'CLAUDE.md'), 'utf-8');
 
   it('lists exactly the phrases the cases cover, marking the plugin-only ones', () => {
-    expect(magicKeywordRowsOf(reference)).toEqual(
-      MAGIC_KEYWORD_CASES.map(([phrase, pluginOnly]) => ({ phrase, pluginOnly })),
-    );
+    expect(magicKeywordRowsOf(reference)).toEqual([
+      ...MAGIC_KEYWORD_CASES.map(([phrase, pluginOnly]) => ({ phrase, pluginOnly })),
+      // Covered by the no-injection cases above, not the marker cases.
+      { phrase: 'ultrathink', pluginOnly: false },
+    ]);
+    expect(reference).toContain('| `ultrathink` | Native Claude Code deep reasoning; neither OMC detector injects text.');
   });
 
   it('keeps the trigger words listed in docs/CLAUDE.md inside the table', () => {
