@@ -124,8 +124,8 @@ describe('Team drain Git POSIX crash recovery', () => {
     expect(ancestryStatus(sha)).toBe(0);
   }, 15000);
 
-  it.runIf(process.platform === 'linux').each(['--only', '--all', '--all -s', '--all --amend', '-a', '--include', '-i', '-aqm', '-qim', '-oqm', '-qm', 'pre-commit'])('recovers main checkout commit %s indexes after nested cancellation', async (scenario) => {
-    const early = scenario === 'pre-commit';
+  it.runIf(process.platform === 'linux').each(['--only', '--all', '--all -s', '--all --amend', '-a', '--include', '-i', '-aqm', '-qim', '-oqm', '-qm', 'pre-commit', 'post-index-change'])('recovers main checkout commit %s indexes after nested cancellation', async (scenario) => {
+    const early = scenario === 'pre-commit' || scenario === 'post-index-change';
     const mode = early ? '--all' : scenario;
     config.drainTimeoutMs = 2000;
     const handle = await start();
@@ -141,7 +141,7 @@ describe('Team drain Git POSIX crash recovery', () => {
       'unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE',
       `NESTED_COMMIT=1 git -C "$NESTED_MAIN" commit ${mode.endsWith('m') ? mode : mode + ' -qm'} nested${mode.startsWith('--all') || mode.startsWith('-a') ? '' : ' -- selected.txt'} || exit 1`,
     ].join('\n'));
-    const hook = installGitHook(early ? 'pre-commit' : 'reference-transaction', [
+    const hook = installGitHook(early ? scenario : 'reference-transaction', [
       '[ "$NESTED_COMMIT" = 1 ] || exit 0',
       early ? ':' : '[ "$1" = prepared ] || exit 0; cat >/dev/null',
       'git rev-parse --path-format=absolute --git-path index > "$0.index"',
@@ -156,7 +156,7 @@ describe('Team drain Git POSIX crash recovery', () => {
     expect(existsSync(hook + '.ready')).toBe(true);
     const pid = readFileSync(hook + '.ready', 'utf8').trim();
     const common = git(config.repoRoot, 'rev-parse', '--absolute-git-dir');
-    expect(readFileSync(hook + '.index', 'utf8').trim()).toBe(join(common, early ? 'index.lock' : 'index'));
+    expect(readFileSync(hook + '.index', 'utf8').trim()).toBe(join(common, scenario === 'pre-commit' ? 'index.lock' : 'index'));
     expect(readFileSync(hook + '.locks', 'utf8')).toBe(['--only', '-oqm', '-qm'].includes(mode) ? 'index\nnext\n' : 'index\n');
     expect(existsSync(join(common, 'index.lock'))).toBe(false);
     expect(existsSync(join(common, `next-index-${pid}.lock`))).toBe(false);

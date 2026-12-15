@@ -173,7 +173,10 @@ describe('Team drain Git hook configuration', () => {
     expect(git(repoRoot, 'rev-parse', 'refs/heads/bookkeeping')).toBe(git(repoRoot, 'rev-parse', 'HEAD'));
   }, 10000);
 
-  it.skipIf(process.platform !== 'linux').each(['refs/worktree/probe', 'HEAD'])('recovers a nested writer in a different detached linked worktree (%s)', async ref => {
+  it.skipIf(process.platform !== 'linux').each([
+    'refs/worktree/probe', 'HEAD', 'worktrees/nested-detached/HEAD', 'worktrees/nested-detached/refs/worktree/probe',
+  ])('recovers a nested writer in a different detached linked worktree (%s)', async name => {
+    const ref = name.replace(/^worktrees\/nested-detached\//, '');
     const { repoRoot, leaderBranch } = config;
     const leaderRef = `refs/heads/${leaderBranch}`;
     const merger = join(repoRoot, '..', 'nested-merger');
@@ -185,13 +188,13 @@ describe('Team drain Git hook configuration', () => {
     const base = git(other, 'rev-parse', 'HEAD');
     const sha = await fixture.commitFile('worker-1', 'incoming.txt', 'incoming\n');
     const lock = join(otherDir, `${ref}.lock`);
-    vi.stubEnv('OTHER_WORKTREE', other);
+    vi.stubEnv('OTHER_WORKTREE', ref === name ? other : repoRoot);
     installGitHook('post-index-change', [
       'unset $(git rev-parse --local-env-vars)',
-      `git -C "$OTHER_WORKTREE" update-ref ${ref} ${sha} || exit 1`,
+      `git -C "$OTHER_WORKTREE" update-ref ${name} ${sha} || exit 1`,
     ].join('\n'));
     const transaction = installGitHook('reference-transaction', [
-      `[ "$1" = prepared ] && grep -q " ${ref}$" || exit 0`,
+      `[ "$1" = prepared ] && grep -q " ${name}$" || exit 0`,
       '[ "$(cat /proc/$PPID/comm)" = git ] && [ /proc/$PPID/cwd -ef "$OTHER_WORKTREE" ] || exit 1',
       'trap "" TERM',
       'touch "$0.ready"',
@@ -257,7 +260,7 @@ describe('Team drain Git hook configuration', () => {
 
   it.skipIf(process.platform !== 'linux').each([
     'preview', 'driver packing', 'external diff', 'status monitor', 'ls-files monitor',
-    'common HEAD', 'detached HEAD', 'foreign HEAD', 'discovered HEAD', 'delayed monitor', 'post-TERM monitor',
+    'common HEAD', 'detached HEAD', 'qualified HEAD', 'foreign HEAD', 'discovered HEAD', 'delayed monitor', 'post-TERM monitor',
   ])('releases nested writer locks during %s', async mode => {
     const { repoRoot, leaderBranch } = config;
     const merger = join(repoRoot, '..', 'writer-merger');
@@ -271,7 +274,7 @@ describe('Team drain Git hook configuration', () => {
     const foreign = mode === 'foreign HEAD';
     const lock = join(repoRoot, packing ? '.git/refs/tags/probe.lock' : '.git/HEAD.lock');
     const ref = packing ? 'refs/tags/probe' : preview || mode === 'external diff' || mode.endsWith(' monitor')
-      ? 'refs/heads/bookkeeping' : foreign ? `refs/heads/${leaderBranch}` : 'HEAD';
+      ? 'refs/heads/bookkeeping' : foreign ? `refs/heads/${leaderBranch}` : mode === 'qualified HEAD' ? 'main-worktree/HEAD' : 'HEAD';
     if (preview) {
       writeFileSync(join(repoRoot, '.git/info/attributes'), 'both.txt merge=probe\n');
       if (packing) {
@@ -296,7 +299,8 @@ describe('Team drain Git hook configuration', () => {
       // A detached HEAD forces a direct HEAD transaction on all Git versions.
       if (mode !== 'common HEAD') git(repoRoot, 'checkout', '--detach');
       if (foreign) writeFileSync(lock, 'other writer');
-      installGitHook('post-index-change', `git --git-dir="$(git rev-parse --git-common-dir)" update-ref ${ref} ${sha}`);
+      const writer = mode === 'qualified HEAD' ? 'git' : 'git --git-dir="$(git rev-parse --git-common-dir)"';
+      installGitHook('post-index-change', `${writer} update-ref ${ref} ${sha}`);
     }
     const transaction = installGitHook('reference-transaction', [
       // Git may report the resolved branch rather than the symbolic HEAD.

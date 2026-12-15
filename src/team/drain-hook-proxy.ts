@@ -214,6 +214,7 @@ exec git "$@"
     fi
     ${nestedIndexCapture}
   ) || exit 1`;
+  const defaultIndex = `[ "$(git rev-parse --path-format=absolute --git-path index)" = "$writer_dir/index" ]`;
   const capture = `if { [ "$GIT_DIR" -ef ${pathArg(dirname(scratch))} ] ||
      [ "$(git rev-parse --git-common-dir)" -ef ${pathArg(common)} ]; } &&
    { [ "$1" = prepared ] || [ "$1" = aborted ]; }; then
@@ -236,8 +237,7 @@ exec git "$@"
       ln -f "$1" "$scratch/$2" || exit 1
     fi
   }
-  if [ "$1" = prepared ] &&
-     [ "$(git rev-parse --path-format=absolute --git-path index)" = "$writer_dir/index" ]; then
+  if [ "$1" = prepared ] && ${defaultIndex}; then
     ${captureCommit}
   fi
   input="$scratch/transaction-$$"
@@ -283,6 +283,30 @@ exec git "$@"
     [ -e "$input.pinned" ] || exit 1
   else
   while read -r old new name; do
+    # Qualified private refs belong to the named checkout, not the writer.
+    # Use the same pin layout as a direct write from that checkout.
+    case "$name" in
+      main-worktree/*|worktrees/*/*)
+        if [ "\${name%%/*}" = main-worktree ]; then
+          qualified=\${name#*/}
+          root=${pathArg(common)}
+          prefix=main/
+          pseudo=common-
+        else
+          qualified=\${name#worktrees/*/}
+          prefix=\${name%"$qualified"}
+          root=${pathArg(common)}/"$prefix"
+          pseudo=$prefix
+        fi
+        case "$qualified" in
+          ${operationRefs.join('|')}) target="$pseudo$qualified-pin" ;;
+          refs/bisect/*|refs/worktree/*|refs/rewritten/*) target="$prefix$qualified.lock" ;;
+          *) continue ;;
+        esac
+        mkdir -p "$scratch/$(dirname "$target")" || exit 1
+        pin "$root/$qualified.lock" "$target"
+        continue ;;
+    esac
     # Packing creates the store before any separate loose-ref prune
     # transactions. Even an existing loose lock belongs to another writer.
     case "$name" in
@@ -355,6 +379,13 @@ fi
   for (const name of names) {
     if (!/^[a-z-]+$/.test(name)) continue;
     let preamble = name === 'reference-transaction' ? capture : '';
+    if (name === 'post-index-change') {
+      // commit --all has closed index.lock but still advertises the default index.
+      preamble = `if writer_dir=$(git rev-parse --absolute-git-dir) && ${defaultIndex}; then
+  ${captureCommit}
+fi
+`;
+    }
     if (['pre-commit', 'prepare-commit-msg', 'commit-msg'].includes(name)) {
       // Before preparing refs Git exposes the temporary index to commit hooks.
       preamble = `if [ -n "$GIT_INDEX_FILE" ] &&
