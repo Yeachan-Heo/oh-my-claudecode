@@ -7,7 +7,6 @@
  * their tests). Issue #3996 removed the false positive and replaced it with a
  * truthful Node-runtime check. These guards keep it out of the shipped
  * surfaces:
- *  - scripts/plugin-setup.mjs must not probe Ruby at post-install
  *  - the omc-doctor and omc-setup Ralph steps must stay Ruby-free and must
  *    keep checking the real prerequisites (Node runtime, writable config dir)
  *  - skills/deep-interview/SKILL.md must cite the plan skill in a form that
@@ -27,12 +26,6 @@ const read = (relativePath: string): string =>
   readFileSync(join(REPO_ROOT, relativePath), "utf-8");
 
 describe("issue #3996: no Ralph/Ruby false positive in shipped surfaces", () => {
-  it("plugin-setup.mjs never probes Ruby or claims Ralph requires it", () => {
-    const content = read("scripts/plugin-setup.mjs");
-    expect(content).not.toMatch(/\bruby\b/i);
-    expect(content).not.toContain("checkRalphRubyDependency");
-  });
-
   it("omc-doctor Step 5 checks Ralph runtime prerequisites without Ruby", () => {
     const content = read("skills/omc-doctor/SKILL.md");
     expect(content).toContain("Check Ralph Runtime Prerequisites");

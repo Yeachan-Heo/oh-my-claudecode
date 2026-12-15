@@ -96,6 +96,7 @@ function extractMessageIndex(error: unknown): number | null {
 
 /**
  * Detect the type of recoverable error
+ * @deprecated no replacement; removal in the next major
  */
 export function detectErrorType(error: unknown): RecoveryErrorType {
   const message = getErrorMessage(error);
@@ -132,6 +133,7 @@ export function detectErrorType(error: unknown): RecoveryErrorType {
 
 /**
  * Check if an error is recoverable
+ * @deprecated no replacement; removal in the next major
  */
 export function isRecoverableError(error: unknown): boolean {
   return detectErrorType(error) !== null;
@@ -324,6 +326,7 @@ async function recoverEmptyContentMessage(
 
 /**
  * Main recovery handler
+ * @deprecated no replacement; removal in the next major
  */
 export async function handleSessionRecovery(
   sessionID: string,

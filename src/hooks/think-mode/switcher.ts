@@ -64,6 +64,8 @@ const ALREADY_HIGH: Set<string> = new Set(Object.values(HIGH_VARIANT_MAP));
 
 /**
  * Provider-specific thinking configurations.
+ *
+ * @deprecated No replacement; removal in the next major.
  */
 export const THINKING_CONFIGS: Record<string, ThinkingConfig> = {
   anthropic: {
@@ -107,6 +109,8 @@ const THINKING_CAPABLE_MODELS: Record<string, readonly string[]> = {
 /**
  * Get the high-reasoning variant for a model ID.
  * Returns null if already high or no variant exists.
+ *
+ * @deprecated No replacement; removal in the next major.
  */
 export function getHighVariant(modelId: string): string | null {
   const normalized = normalizeModelId(modelId);
@@ -131,6 +135,8 @@ export function getHighVariant(modelId: string): string | null {
 
 /**
  * Check if a model is already in high variant mode.
+ *
+ * @deprecated No replacement; removal in the next major.
  */
 export function isAlreadyHighVariant(modelId: string): boolean {
   const normalized = normalizeModelId(modelId);
@@ -164,6 +170,8 @@ function isThinkingProvider(provider: string): provider is keyof typeof THINKING
 /**
  * Get the thinking configuration for a provider and model.
  * Returns null if not supported or already in high mode.
+ *
+ * @deprecated No replacement; removal in the next major.
  */
 export function getThinkingConfig(
   providerId: string,
@@ -201,6 +209,8 @@ export function getThinkingConfig(
 /**
  * Get Claude-specific thinking configuration.
  * This is used by Claude Code for extended thinking.
+ *
+ * @deprecated No replacement; removal in the next major.
  */
 export function getClaudeThinkingConfig(budgetTokens: number = 64000) {
   return {
