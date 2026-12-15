@@ -1,5 +1,5 @@
 {
-  "about": "OMC_* environment variables read by production code under src/ (literal process.env reads including through local aliases, defaulted parameters and literal arguments to local environment readers and names held in OMC_* constants). class: public when README.md or docs/ mention the name, internal otherwise. Review the class per name; the test tests/lint/omc-env-inventory.test.ts fails on any read missing from this list and on any listed name that is no longer read.",
+  "about": "OMC_* environment variables read by production code under src/ (literal process.env reads including through local aliases, defaulted bindings, typed environment parameters, local readers, constants and iterated literal lists). class: public when README.md or docs/ mention the name, internal otherwise. Review the class per name; the test tests/lint/omc-env-inventory.test.ts fails on any read missing from this list and on any listed name that is no longer read.",
   "variables": [
     {
       "name": "OMC_AFK_INCLUDE_USER_SETTINGS",
@@ -46,10 +46,6 @@
       "class": "public"
     },
     {
-      "name": "OMC_ASK_ORIGINAL_TASK",
-      "class": "public"
-    },
-    {
       "name": "OMC_BRIDGE_SCRIPT",
       "class": "public"
     },
@@ -60,6 +56,10 @@
     {
       "name": "OMC_CODEX_DEFAULT_MODEL",
       "class": "public"
+    },
+    {
+      "name": "OMC_CONFIG_PATH",
+      "class": "internal"
     },
     {
       "name": "OMC_CURSOR_DEFAULT_MODEL",
@@ -187,6 +187,10 @@
     },
     {
       "name": "OMC_HOME",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_HOOK_BRIDGE",
       "class": "internal"
     },
     {
@@ -334,6 +338,30 @@
       "class": "public"
     },
     {
+      "name": "OMC_MODEL_ALIAS_FABLE",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_MODEL_ALIAS_HAIKU",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_MODEL_ALIAS_OPUS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MODEL_ALIAS_SONNET",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_MODEL_HIGH",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_MODEL_LOW",
+      "class": "internal"
+    },
+    {
       "name": "OMC_MODEL_MEDIUM",
       "class": "internal"
     },
@@ -370,7 +398,19 @@
       "class": "public"
     },
     {
+      "name": "OMC_PANEL_QUOTA_END_CODES",
+      "class": "public"
+    },
+    {
+      "name": "OMC_PANEL_QUOTA_JOURNAL",
+      "class": "public"
+    },
+    {
       "name": "OMC_PANEL_QUOTA_KEY_FILE",
+      "class": "public"
+    },
+    {
+      "name": "OMC_PANEL_QUOTA_PASS_LIMIT_S",
       "class": "public"
     },
     {
@@ -378,7 +418,35 @@
       "class": "public"
     },
     {
+      "name": "OMC_PANEL_QUOTA_STATE",
+      "class": "public"
+    },
+    {
       "name": "OMC_PANEL_QUOTA_WAIT",
+      "class": "public"
+    },
+    {
+      "name": "OMC_PANEL_QUOTA_WAIT_CODES",
+      "class": "public"
+    },
+    {
+      "name": "OMC_PANEL_QUOTA_WAIT_MARGIN_S",
+      "class": "public"
+    },
+    {
+      "name": "OMC_PANEL_QUOTA_WAIT_MAX",
+      "class": "public"
+    },
+    {
+      "name": "OMC_PANEL_QUOTA_WEEK_UNIT",
+      "class": "public"
+    },
+    {
+      "name": "OMC_PANEL_SESSION_PREFIX",
+      "class": "public"
+    },
+    {
+      "name": "OMC_PANEL_WRAPPER_OWNS_RE",
       "class": "public"
     },
     {
