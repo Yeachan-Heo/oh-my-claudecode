@@ -26,6 +26,7 @@ import { readFileSync, existsSync, mkdtempSync, rmSync, writeFileSync, chmodSync
 import { join } from "path";
 import { tmpdir } from "os";
 import { describe, it, expect } from "vitest";
+import { syncPersistedSetupVersion } from "../../src/installer/index.js";
 
 const REPO_ROOT = join(import.meta.dirname, "../..");
 const PHASES_DIR = join(REPO_ROOT, "skills", "omc-setup", "phases");
@@ -167,6 +168,59 @@ describe("setup phases drift enforcement (issue #3871)", () => {
     }
   });
 
+  it("keeps migration guidance through installer reconciliation until wizard completion", () => {
+    const probe = readPhase("04-welcome.md").match(/## Detect Upgrade[\s\S]*?```bash\n([\s\S]*?)\n```/)![1];
+    const root = mkdtempSync(join(tmpdir(), "setup-reconcile-"));
+    const configPath = join(root, ".omc-config.json");
+    const options = { cwd: root, env: { ...process.env, CLAUDE_CONFIG_DIR: root } };
+    const detect = () => execFileSync("bash", ["-c", probe], options).toString().trim();
+    try {
+      for (const setupVersion of ["v3.2.0", "4.9.0", "unknown", undefined, "5.0.0"]) {
+        writeFileSync(configPath, JSON.stringify({ setupVersion, setupCompleted: "2025-01-01" }));
+        syncPersistedSetupVersion({ configPath, version: "5.8.0" });
+        syncPersistedSetupVersion({ configPath, version: "5.8.1" });
+        expect(JSON.parse(readFileSync(configPath, "utf8")).setupVersion).toBe("v5.8.1");
+        expect(detect()).toBe(setupVersion === "5.0.0" ? "standard" : "legacy-setup");
+        execFileSync("bash", [join(process.cwd(), "scripts/setup-progress.sh"), "complete", "v5.8.1"], options);
+        expect(detect()).toBe("standard");
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("detects legacy setups on resume independently of the retired preference", () => {
+    const welcome = readPhase("04-welcome.md");
+    const probe = welcome.match(/## Detect Upgrade[\s\S]*?```bash\n([\s\S]*?)\n```/)![1];
+    const cleanup = readPhase("02-configure.md").match(/## Step 2\.4:[\s\S]*?```bash\n([\s\S]*?)\n```/)![1];
+    const root = mkdtempSync(join(tmpdir(), "setup-upgrade-"));
+    const config = join(root, ".omc-config.json");
+    const run = (script: string) => execFileSync("bash", ["-c", script], {
+      env: { ...process.env, CLAUDE_CONFIG_DIR: root }, encoding: "utf8",
+    }).trim();
+    try {
+      expect(run(probe)).toBe("standard");
+      writeFileSync(config, '{"silentAutoUpdate":false}');
+      expect(run(probe)).toBe("standard");
+      writeFileSync(config, '{"setupVersion":"5.8.0","setupCompleted":"2026-10-01"}');
+      expect(run(probe)).toBe("standard");
+      writeFileSync(config, '{"setupVersion":"3.2.0"}');
+      expect(run(probe)).toBe("legacy-setup");
+      writeFileSync(config, '{"setupCompleted":"2025-01-01"}');
+      expect(run(probe)).toBe("legacy-setup");
+      writeFileSync(config, '{"setupVersion":"4.1.0","defaultExecutionMode":"ultrawork"}');
+      run(cleanup);
+      expect(JSON.parse(readFileSync(config, "utf8"))).toEqual({ setupVersion: "4.1.0" });
+      expect(run(probe)).toBe("legacy-setup");
+      mkdirSync(join(root, "commands"));
+      writeFileSync(join(root, "commands", "ralph-loop.md"), "");
+      expect(run(probe)).toBe("upgrade-2x");
+      expect(welcome).toContain("Show this section for `upgrade-2x` or `legacy-setup`");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it("executes cleanup for tilde paths and preserves the original on jq or mv failure", () => {
     const phase = readPhase("02-configure.md");
     const snippet = phase.match(/## Step 2\.4:[\s\S]*?```bash\n([\s\S]*?)\n```/)?.[1];
@@ -246,18 +300,22 @@ describe("setup phases drift enforcement (issue #3871)", () => {
     expect(welcome).not.toContain("/oh-my-claudecode:review");
   });
 
-  it("executes the team config normalizer for a backslash-tilde path", () => {
-    const phase = readPhase("03-integrations.md");
-    const block = phase.match(/Store the team configuration[\s\S]*?```bash\n([\s\S]*?)\n```/)?.[1];
-    expect(block, "team config block must remain executable").toBeTruthy();
-    const preamble = block!.split("\n").slice(0, 8).join("\n");
+  it.each([
+    ["02-configure.md", "CONFIG_FILE", ".omc-config.json"],
+    ["03-integrations.md", "SETTINGS_FILE", "settings.json"],
+  ] as const)("executes %s normalizers for a backslash-tilde path", (file, variable, filename) => {
+    const blocks = [...readPhase(file).matchAll(/```bash\n(CONFIG_DIR=[\s\S]*?)\n```/g)];
+    expect(blocks.length).toBeGreaterThan(0);
     const root = mkdtempSync(join(tmpdir(), "setup-drift-team-path-"));
     try {
-      const output = execFileSync("bash", ["-c", `${preamble}\nprintf '%s\\n' "$CONFIG_FILE"`], {
-        cwd: root,
-        env: { ...process.env, HOME: root, CLAUDE_CONFIG_DIR: "~\\claude" },
-      });
-      expect(output.toString().trim()).toBe(join(root, "claude", ".omc-config.json"));
+      for (const [, block] of blocks) {
+        const preamble = block.split("\n").slice(0, 7).join("\n");
+        const output = execFileSync("bash", ["-c", `${preamble}\nprintf '%s\\n' "$${variable}"`], {
+          cwd: root,
+          env: { ...process.env, HOME: root, CLAUDE_CONFIG_DIR: "~\\claude" },
+        });
+        expect(output.toString().trim()).toBe(join(root, "claude", filename));
+      }
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
