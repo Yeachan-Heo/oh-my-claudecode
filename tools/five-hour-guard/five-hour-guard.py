@@ -1300,15 +1300,21 @@ def brace_variants(piece):
     return variants
 
 
-def word_pieces(word, assigned):
-    """The word, and the parts of it that can be a file name too, each also filled in with the values of its parameters (parameter_variants), a
-    filled-in value also split at its blanks, and each of them also with its brace expressions expanded (brace_variants).
-    `assigned`: {name: [values]} that the command assigns (NAME=value words, in any order, none expanded by another)."""
+def literal_pieces(word):
+    """File candidates available even when expansion cannot finish."""
     pieces = [word]
     if '=' in word:
         pieces.append(word.partition('=')[2])   # --log=FILE, NAME=FILE
     if word[:1] == '-' and word[1:2] not in ('-', '') and len(word) > 2:
         pieces.append(word[2:])   # -SFILE, -oFILE: the value of a short option glued to it
+    return pieces
+
+
+def word_pieces(word, assigned):
+    """The word, and the parts of it that can be a file name too, each also filled in with the values of its parameters (parameter_variants), a
+    filled-in value also split at its blanks, and each of them also with its brace expressions expanded (brace_variants).
+    `assigned`: {name: [values]} that the command assigns (NAME=value words, in any order, none expanded by another)."""
+    pieces = literal_pieces(word)
     if '$' in word:
         for piece in pieces[:]:
             for variant in parameter_variants(piece, assigned):
@@ -1645,7 +1651,7 @@ def windows_literal_entries(command, env, recovered, search=()):
     # Spend the recovery budget on explicit paths before speculative PATH joins.
     if len(recovered) >= MAX_COMMAND_PROGRAMS:
         return
-    words = dict.fromkeys(words or [])
+    words = dict.fromkeys(piece for word in words or [] for piece in literal_pieces(word))
     for word in words:
         for path in dict.fromkeys((msys_drive(word), word)):
             if os.path.isabs(path) and path not in recovered:

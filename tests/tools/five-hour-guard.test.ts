@@ -2420,6 +2420,8 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     `bash -c 'python.exe $"C:/hooks/other.py"'; python.exe C:/hooks/audit.py`,
     'C:/Python/python.exe -W ignore::DeprecationWarning audit.py',
     'C:/Python/python.exe C:/hooks/audit.py /tmp',
+    'C:/nodejs/node.exe --inspect=127.0.0.1:0 --require=C:/hooks/audit.py --eval=0',
+    'C:/nodejs/node.exe --inspect=127.0.0.1:0 -r/c/hooks/audit.py --eval=0',
     String.raw`C:/Python/python.exe C:/hooks/audit.py $'\u00e9.txt'`,
     String.raw`C:/Python/python.exe $'\U000000e9.txt' C:/hooks/audit.py`,
   ])('retains Windows hook collisions after an incomplete scan: %s', (command) => {
