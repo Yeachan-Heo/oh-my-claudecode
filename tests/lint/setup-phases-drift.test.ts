@@ -26,6 +26,7 @@ import { readFileSync, existsSync, mkdtempSync, rmSync, writeFileSync, chmodSync
 import { join } from "path";
 import { tmpdir } from "os";
 import { describe, it, expect } from "vitest";
+import { syncPersistedSetupVersion } from "../../src/installer/index.js";
 
 const REPO_ROOT = join(import.meta.dirname, "../..");
 const PHASES_DIR = join(REPO_ROOT, "skills", "omc-setup", "phases");
@@ -232,6 +233,27 @@ describe("setup phases drift enforcement (issue #3871)", () => {
       expect(run().status).toBe(1);
       expect(readFileSync(config, "utf8")).toBe('{"unfinished":');
       expect(readdirSync(root)).toEqual([".omc-config.json"]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps migration guidance through installer reconciliation until wizard completion", () => {
+    const probe = readPhase("04-welcome.md").match(/## Detect Upgrade[\s\S]*?```bash\n([\s\S]*?)\n```/)![1];
+    const root = mkdtempSync(join(tmpdir(), "setup-reconcile-"));
+    const configPath = join(root, ".omc-config.json");
+    const options = { cwd: root, env: { ...process.env, CLAUDE_CONFIG_DIR: root } };
+    const detect = () => execFileSync("bash", ["-c", probe], options).toString().trim();
+    try {
+      for (const setupVersion of ["v3.2.0", "4.9.0", "unknown", undefined, "5.0.0"]) {
+        writeFileSync(configPath, JSON.stringify({ setupVersion, setupCompleted: "2025-01-01" }));
+        syncPersistedSetupVersion({ configPath, version: "5.8.0" });
+        syncPersistedSetupVersion({ configPath, version: "5.8.1" });
+        expect(JSON.parse(readFileSync(configPath, "utf8")).setupVersion).toBe("v5.8.1");
+        expect(detect()).toBe(setupVersion === "5.0.0" ? "standard" : "legacy-setup");
+        execFileSync("bash", [join(process.cwd(), "scripts/setup-progress.sh"), "complete", "v5.8.1"], options);
+        expect(detect()).toBe("standard");
+      }
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

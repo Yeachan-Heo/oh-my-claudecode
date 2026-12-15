@@ -35,6 +35,8 @@ if (action === 'teams') {
   settings.taskTool = value;
   settings.taskToolConfig = { injectInstructions: true, useMcp: false };
 } else if (action === 'complete') {
+  // Matches the jq `del(.pendingLegacyMigration)`: completing setup clears pending migration guidance.
+  delete settings.pendingLegacyMigration;
   settings.setupCompleted = value;
   settings.setupVersion = version;
 } else {
