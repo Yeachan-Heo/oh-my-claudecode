@@ -24,8 +24,8 @@ Use the existing role's read-only restrictions and the session's delegation
 permissions. If delegation is unavailable or forbidden, report the delegation
 gap instead of substituting a lead-written answer.
 
-1. **Explain**: dispatch one `general-purpose` subagent with a read-only
-   brief and let it explore and explain in one
+1. **Explain**: dispatch one `oh-my-claudecode:architect` subagent in
+   **explanation mode**. Let this read-only agent explore and explain in one
    pass. Give it the user's question, the output shape below, and this
    brief:
 

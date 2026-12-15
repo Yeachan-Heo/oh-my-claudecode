@@ -36,8 +36,8 @@ cheapest moment to reject a design is before it has code on it.
    -- then name the problem in one sentence, the consumers of the design, and
    the invariants it must preserve.
 
-   For a large or contested design, run `arena` instead of steps 2 and 3
-   only when the user invoked it or authorized its spending. Ask for
+   For a large or contested design, run the `arena` skill instead of steps
+   2 and 3 only when the user already invoked it or authorized its spending. Ask for
    design only, judge by step 3's criteria, then resume at step 4.
    Without that explicit authority, keep the local comparison,
    record that the arena branch did not run, and leave the remaining
@@ -46,8 +46,8 @@ cheapest moment to reject a design is before it has code on it.
 2. **Sketch two structurally distinct shapes** locally. For each, identify
    core types, module boundaries, API surface, mutable state owners and
    how each invariant is preserved.
-3. **Pick** the shape where each piece of state has one owner, each task has
-   one way to do it, and callers need to know least. Compare API surface
+3. **Pick** the shape with one owner per state item and one caller-facing
+   way to do each task, where callers need to know least. Compare API surface
    size, boundary clarity, invariant preservation, migration
    cost, deletion ease. Tie-break toward the smaller API and cleaner
    boundary (`minimal-code-discipline`).

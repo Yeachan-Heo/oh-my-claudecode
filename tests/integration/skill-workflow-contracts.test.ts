@@ -15,7 +15,7 @@ describe('bundled skill workflow contracts', () => {
   it('replaces only sketch and pick with a design-only arena contest', () => {
     expect(getBuiltinSkill('arena')).toBeDefined();
     const prompt = workflow('architect');
-    expect(prompt).toMatch(/Trace.*large or contested design.*`arena` instead of steps 2 and 3.*design only.*resume at step 4/i);
+    expect(prompt).toMatch(/Trace.*large or contested design.*`arena` skill instead of steps 2 and 3 only when the user already invoked it or authorized its spending.*design only.*resume at step 4/i);
     expect(prompt).toMatch(/4\. .*Record the decision.*why the loser lost.*accepted-deviations.*5\. .*Hand off.*invariant list.*`execute` brief/);
     expect(prompt).toContain('never an implementation');
   });
@@ -28,6 +28,7 @@ describe('bundled skill workflow contracts', () => {
   it('assigns the layered walkthrough to a read-only explainer without a fixed report format', () => {
     const prompt = workflow('how');
     expect(prompt).not.toContain('oh-my-claudecode:explore');
-    expect(prompt).toMatch(/one `general-purpose`.*read-only.*`file:line`.*one paragraph.*main path.*edge cases/i);
+    expect(prompt).not.toContain('`general-purpose`');
+    expect(prompt).toMatch(/one `oh-my-claudecode:architect` subagent in \*\*explanation mode\*\*.*read-only.*`file:line`.*one paragraph.*main path.*edge cases/i);
   });
 });
