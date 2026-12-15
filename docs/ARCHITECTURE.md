@@ -606,23 +606,6 @@ For critical information, use `<remember>` tags:
 
 ---
 
-## Verification Protocol
-
-The verification module ensures work completion with evidence:
-
-**Standard Checks:**
-- BUILD: Compilation passes
-- TEST: All tests pass
-- LINT: No linting errors
-- FUNCTIONALITY: Feature works as expected
-- ARCHITECT: Opus-tier review approval
-- TODO: All tasks completed
-- ERROR_FREE: No unresolved errors
-
-Evidence must be fresh (within 5 minutes) and include actual command output.
-
----
-
 ## For More Details
 
 - **Complete Reference**: See [REFERENCE.md](./REFERENCE.md)
