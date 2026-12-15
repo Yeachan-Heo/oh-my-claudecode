@@ -91,7 +91,9 @@ export function createGhProcessExecutor(limits: GhProcessLimits = {}): GhExecuto
   return (argv, callSignal) => new Promise((resolve, reject) => {
     const signal = callSignal ?? external;
     if (signal?.aborted) return resolve({ code: EXIT_STOP.cancelled, stdout: '', stderr: '', stop: 'cancelled' });
-    const child = spawn(ghBinary, [...argv], { stdio: ['ignore', 'pipe', 'pipe'], shell: false, windowsHide: true });
+    const child = spawn(ghBinary, [...argv], {
+      stdio: ['ignore', 'pipe', 'pipe'], shell: false, windowsHide: true, detached: process.platform !== 'win32',
+    });
     let stdout = '';
     let stderr = '';
     // Shared across both streams so maxOutputBytes bounds their sum and the
@@ -100,14 +102,28 @@ export function createGhProcessExecutor(limits: GhProcessLimits = {}): GhExecuto
     let stop: GhCommandResult['stop'];
     let settled = false;
     let forceKill: ReturnType<typeof setTimeout> | undefined;
-    // One stop path for timeout, cancellation, and output overflow. It requests
-    // termination, then force-kills after a grace period so a hung child cannot
-    // hold the promise forever.
+    function terminate(name: NodeJS.Signals): void {
+      // POSIX detached children lead a private group. A wrapper can exit before
+      // other members close the pipes. On Windows keep the owned child handle.
+      if (process.platform !== 'win32' && child.pid !== undefined && child.pid > 0) {
+        try {
+          process.kill(-child.pid, name);
+          return;
+        } catch { /* The group may already be gone. */ }
+      }
+      child.kill(name);
+    }
     function finish(reason: NonNullable<GhCommandResult['stop']>): void {
       if (stop !== undefined || settled) return;
       stop = reason;
-      child.kill();
-      forceKill = setTimeout(() => child.kill('SIGKILL'), killGraceMs);
+      terminate('SIGTERM');
+      forceKill = setTimeout(() => {
+        terminate('SIGKILL');
+        // Even an out-of-group pipe holder must not delay the typed stop result.
+        child.stdout.destroy();
+        child.stderr.destroy();
+        settle(null);
+      }, killGraceMs);
     }
     function append(chunk: string, stream: 'stdout' | 'stderr'): void {
       if (stop !== undefined) return;
@@ -131,17 +147,18 @@ export function createGhProcessExecutor(limits: GhProcessLimits = {}): GhExecuto
     child.stdout.on('data', (chunk: string) => append(chunk, 'stdout'));
     child.stderr.on('data', (chunk: string) => append(chunk, 'stderr'));
     child.on('error', (error) => {
-      if (settled) return;
+      if (settled || stop !== undefined) return;
       settled = true;
       cleanup();
       reject(error);
     });
-    child.on('close', (code) => {
+    function settle(code: number | null): void {
       if (settled) return;
       settled = true;
       cleanup();
       resolve({ code: stop ? EXIT_STOP[stop] : code ?? -1, stdout, stderr, ...(stop ? { stop } : {}) });
-    });
+    }
+    child.on('close', settle);
   });
 }
 
