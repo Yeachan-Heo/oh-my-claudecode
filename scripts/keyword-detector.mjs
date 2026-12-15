@@ -551,7 +551,7 @@ const RESULTS_REPORTING_REQUEST_PATTERN =
   /(?:(?:결과|변경\s*(?:사항|내용)|수정\s*(?:사항|내용)|変更(?:内容|点)|修正内容)[^\n]{0,24}(?:알려\s?줘|알려줄래|설명해\s?줘|教えて|説明して)|(?:(?:结果|結果|(?:改动|改動|更改|修改|变更|變更)(?:内容|內容|结果|結果))[^\n]{0,24}(?:解释|說明|说明)|(?:解释|說明|说明)[^\n]{0,24}(?:结果|結果|改动|改動|更改|修改|变更|變更))|(?:results?|changes?|summary)[^\n]{0,24}(?:tell\s+me|explain|describe)|(?:tell\s+me|explain|describe)[^\n]{0,24}(?:results?|changes?|summary))/iu;
 const INFORMATIONAL_CONTEXT_WINDOW = 80;
 const QUOTED_SPAN_PATTERN =
-  /"[^"\n]{1,400}"|(?=')(?:(?<![\p{L}\p{N}])|(?<=(?<![\p{L}\p{N}_])(?:[NnEeUu]|[Rr][BbFfTt]?|[BbFfTt][Rr]?)))'(?:[^'\n]|(?<=\p{L})'(?=\p{L})){1,400}'(?![\p{L}\p{N}])|“[^”\n]{1,400}”|‘(?:[^’\n]|(?<=\p{L})’(?=\p{L})){1,400}’|«[^«»\n]+»/gu;
+  /"[^"\n]{1,400}"|(?=')(?:(?<![\p{L}\p{N}])|(?<=(?<![\p{L}\p{N}_])(?:[NnEeUu]|[Rr][BbFfTt]?|[BbFfTt][Rr]?)))'(?:[^'\n]|(?<=[\p{L}\p{N}])'(?=\p{L})){1,400}'(?![\p{L}\p{N}])|“[^”\n]{1,400}”|‘(?:[^’\n]|(?<=[\p{L}\p{N}])’(?=\p{L})){1,400}’|«[^«»\n]+»/gu;
 const REFERENCE_META_PATTERNS = [
   /(?<![\p{L}\p{N}_])в\s+(?:документации|инструкции|руководстве|статье|справке)\s+(?:написано|сказано|указано|говорится|рекомендуется)(?!\p{L})/iu,
   /\b(?:vs\.?|versus|compared\s+to|comparison|compare|article|blog\s+post|documentation|docs?|reference)\b/i,
@@ -726,10 +726,10 @@ function insideWrappedQuote(text, position) {
     // In-word apostrophes (Don't, Don’t) do not close single-quoted prose.
     // SQL and Python literal prefixes are not contractions.
     // A trailing inch mark (12" wide) cannot open a multiline quotation.
-    const quotes = /«[^«»]*»|“[^“”]*”|(?<!\d)"[^"]*"|‘(?:[^‘’]|(?<=\p{L})’(?=\p{L}))*’|(?=')(?:(?<![\p{L}\p{N}])|(?<=(?<![\p{L}\p{N}_])(?:[NnEeUu]|[Rr][BbFfTt]?|[BbFfTt][Rr]?)))'/gu;
+    const quotes = /«[^«»]*»|“[^“”]*”|(?<!\d)"[^"]*"|‘(?:[^‘’]|(?<=[\p{L}\p{N}])’(?=\p{L}))*’|(?=')(?:(?<![\p{L}\p{N}])|(?<=(?<![\p{L}\p{N}_])(?:[NnEeUu]|[Rr][BbFfTt]?|[BbFfTt][Rr]?)))'/gu;
     // Prefixed openers share the next non-word apostrophe. Cache even
     // failed searches so each suffix is scanned at most once.
-    const delimiter = /(?<!\p{L})'|'(?!\p{L})/gu;
+    const delimiter = /(?<![\p{L}\p{N}])'|'(?!\p{L})/gu;
     let next = -1;
     let match;
     while ((match = quotes.exec(text))) {
@@ -1077,7 +1077,8 @@ function isInformationalKeywordContext(text, position, keywordLength, keywordTex
     const next = continuation && suffix.slice(continuation[0].length).toLowerCase();
     if (polite && /^\s*[.!?？]*\s*$/u.test(suffix)) return false;
     const directStop = /^(?:пожалуйста,?\s+)?(?:используй|запусти|включи|активируй)(?:те)?$/iu.test(prefix) ||
-      `${prefix} `.search(AUTOPILOT_ACTIVATION_BEFORE) === 0;
+      // Require the whole prefix, not a matching tail of a long transcript.
+      (prefix.length <= INFORMATIONAL_CONTEXT_WINDOW && `${prefix} `.search(AUTOPILOT_ACTIVATION_BEFORE) === 0);
     if ((!prefix || polite || directStop) && (/^(?:\s*,\s*|\s+)пожалуйста\s*[.!?？]*\s*$/iu.test(suffix) ||
         /^\s*,\s*\p{Script=Cyrillic}/u.test(suffix) ||
         (next && (next.search(OMC_RU_IMPERATIVE_PATTERN) === 0 || /^(?:объясни|расскажи)(?:те)?(?=[\s,])/u.test(next))))) return false;

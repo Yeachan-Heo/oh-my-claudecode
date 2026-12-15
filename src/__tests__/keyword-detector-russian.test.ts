@@ -393,6 +393,15 @@ describe.each([SCRIPT_PATH, join(root, 'templates', 'hooks', 'keyword-detector.m
     expect(detectedModes("It's ready.\nнужно запустить autopilot\nWe're ready.", script)).toEqual(['AUTOPILOT']);
   });
 
+  it('keeps numeric possessives inside quoted examples', () => {
+    expect(detectedModes("Review this quote:\n'Node 20's startup instructions.\nнужно запустить autopilot\nWait for completion.'", script)).toEqual([]);
+    expect(detectedModes('Review this quote:\n‘Node 20’s startup instructions.\nнужно запустить autopilot\nWait for completion.’', script)).toEqual([]);
+  });
+
+  it('finds a final cancellation after repeated informational mentions', () => {
+    expect(detectedModes('Что такое stopomc?\n'.repeat(6000) + '$stopomc', script)).toEqual(['CANCEL']);
+  }, 8000);
+
   it('skips unmatched prefixed apostrophes without retrying the entire suffix', () => {
     expect(detectedModes("r'a ".repeat(32000) + 'use autopilot to fix this', script)).toEqual(['AUTOPILOT']);
   }, 8000);
