@@ -54,6 +54,7 @@ function buildEnvPrefix(env: Record<string, string>): string {
  * - Warning about banned interactive commands (vim, less, etc.)
  * - Injecting environment variables to prevent git/tools from prompting
  * - Prepending export statements to git commands to block editors/pagers
+ * @deprecated no replacement; removal in the next major
  */
 export const nonInteractiveEnvHook: ShellHook = {
   name: HOOK_NAME,

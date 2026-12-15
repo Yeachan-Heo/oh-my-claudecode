@@ -13,6 +13,7 @@ import type { RecoveryResult } from './types.js';
 
 /**
  * Check if an output contains an edit error pattern
+ * @deprecated no replacement; removal in the next major
  */
 export function detectEditError(output: string): boolean {
   const outputLower = output.toLowerCase();
@@ -33,6 +34,7 @@ export function injectEditErrorRecovery(output: string): string {
 
 /**
  * Handle edit error recovery
+ * @deprecated no replacement; removal in the next major
  */
 export function handleEditErrorRecovery(
   toolName: string,
@@ -62,6 +64,7 @@ export function handleEditErrorRecovery(
 
 /**
  * Process edit tool output and inject recovery if needed.
+ * @deprecated no replacement; removal in the next major
  */
 export function processEditOutput(toolName: string, output: string): string {
   if (toolName.toLowerCase() !== 'edit') {

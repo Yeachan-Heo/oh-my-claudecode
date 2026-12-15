@@ -5,8 +5,8 @@ import { readdirSync } from 'fs';
 import { basename, dirname, join } from 'path';
 import { tmpdir } from 'os';
 import { fileURLToPath, pathToFileURL } from 'url';
-import { KEYWORD_DETECTOR_SCRIPT_NODE } from '../hooks.js';
 import { provisionStandaloneStateLockBridge } from '../index.js';
+import { copyHookLibDir } from '../../__tests__/helpers/hook-lib.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -18,19 +18,13 @@ function provisionedTemplatePath(scriptPath: string): string {
   if (existing) return existing;
   const root = mkdtempSync(join(tmpdir(), 'omc-template-fixture-'));
   const hooksDir = join(root, 'hooks');
+  // The installer copies the shared helpers from scripts/lib into hooks/lib.
+  copyHookLibDir(join(hooksDir, 'lib'));
   cpSync(dirname(scriptPath), hooksDir, { recursive: true });
   provisionStandaloneStateLockBridge(packageRoot, join(hooksDir, 'lib', 'state-lock.mjs'));
   const provisioned = join(hooksDir, basename(scriptPath));
   provisionedTemplatePaths.set(scriptPath, provisioned);
   return provisioned;
-}
-function provisionedTemplateLibPath(helperPath: string): string {
-  if (!helperPath.includes('/templates/hooks/')) return helperPath;
-  const root = mkdtempSync(join(tmpdir(), 'omc-template-lib-fixture-'));
-  const hooksDir = join(root, 'hooks');
-  cpSync(dirname(dirname(helperPath)), hooksDir, { recursive: true });
-  provisionStandaloneStateLockBridge(packageRoot, join(hooksDir, 'lib', 'state-lock.mjs'));
-  return join(hooksDir, 'lib', basename(helperPath));
 }
 
 const STALE_PIPELINE_SNIPPETS = [
@@ -97,7 +91,7 @@ function runPreToolPayloadRaw(
 
 describe('keyword-detector packaged artifacts', () => {
   it('does not ship stale pipeline keyword handling in installer templates', () => {
-    const template = KEYWORD_DETECTOR_SCRIPT_NODE;
+    const template = readFileSync(join(packageRoot, 'templates', 'hooks', 'keyword-detector.mjs'), 'utf-8');
 
     for (const snippet of STALE_PIPELINE_SNIPPETS) {
       expect(template).not.toContain(snippet);
@@ -789,10 +783,7 @@ OMC Ultrawork = "특수부대 작전 반"
     }
   });
   it('keeps SessionStart occupancy single-host: publish takes a precomputed identity and read reuses an identity map', async () => {
-    const helperPaths = [
-      join(packageRoot, 'templates', 'hooks', 'lib', 'cache-occupancy.mjs'),
-      join(packageRoot, 'scripts', 'lib', 'cache-occupancy.mjs'),
-    ];
+    const helperPaths = [join(packageRoot, 'scripts', 'lib', 'cache-occupancy.mjs')];
     const helpers = await Promise.all(helperPaths.map(async (helperPath) => import(pathToFileURL(helperPath).href)));
     const originalPlatform = process.platform;
     const tempDir = mkdtempSync(join(tmpdir(), 'cache-occupancy-single-host-'));
@@ -846,22 +837,18 @@ OMC Ultrawork = "특수부대 작전 반"
 });
 
 describe('pre-tool-use packaged artifacts', () => {
-  it('keeps Windows cache-occupancy tick parsing string-based in runtime and template helpers', () => {
+  it('keeps Windows cache-occupancy tick parsing string-based in runtime helpers', () => {
     for (const helperPath of [
       join(packageRoot, 'scripts', 'lib', 'cache-occupancy.mjs'),
-      join(packageRoot, 'templates', 'hooks', 'lib', 'cache-occupancy.mjs'),
       join(packageRoot, 'src', 'utils', 'cache-occupancy.ts'),
     ]) {
       expect(readFileSync(helperPath, 'utf8')).toContain('[string]$_.StartTime.ToUniversalTime().Ticks');
     }
   });
 
-  it('keeps cache occupancy path identity aligned across template and runtime helpers', async () => {
-    const helperPaths = [
-      join(packageRoot, 'templates', 'hooks', 'lib', 'cache-occupancy.mjs'),
-      join(packageRoot, 'scripts', 'lib', 'cache-occupancy.mjs'),
-    ];
-    const helpers = await Promise.all(helperPaths.map(async (helperPath) => import(pathToFileURL(provisionedTemplateLibPath(helperPath)).href)));
+  it('keeps cache occupancy path identity on the runtime helper', async () => {
+    const helperPaths = [join(packageRoot, 'scripts', 'lib', 'cache-occupancy.mjs')];
+    const helpers = await Promise.all(helperPaths.map(async (helperPath) => import(pathToFileURL(helperPath).href)));
     const originalPlatform = process.platform;
     const originalLocale = process.env.LC_ALL;
     process.env.LC_ALL = 'C';
@@ -1097,13 +1084,6 @@ describe('pre-tool-use packaged artifacts', () => {
     }
   });
 
-  it('keeps the BOM helpers byte-identical across plugin and standalone runtimes', () => {
-    const scriptsHelperPath = join(packageRoot, 'scripts', 'lib', 'utf8-bom.mjs');
-    const templateHelperPath = join(packageRoot, 'templates', 'hooks', 'lib', 'utf8-bom.mjs');
-
-    expect(readFileSync(templateHelperPath)).toEqual(readFileSync(scriptsHelperPath));
-  });
-
   it('preserves real-agent precedence when a plugin agent collides with a skill', () => {
     const templatePath = join(packageRoot, 'templates', 'hooks', 'pre-tool-use.mjs');
     const runtimePath = join(packageRoot, 'scripts', 'pre-tool-enforcer.mjs');
@@ -1149,12 +1129,12 @@ describe('pre-tool-use packaged artifacts', () => {
 
   it('resolves bundled skills and installed agents from the standalone config layout', () => {
     const sourceHookPath = join(packageRoot, 'templates', 'hooks', 'pre-tool-use.mjs');
-    const sourceConfigHelperPath = join(packageRoot, 'templates', 'hooks', 'lib', 'config-dir.mjs');
-    const sourceStdinHelperPath = join(packageRoot, 'templates', 'hooks', 'lib', 'stdin.mjs');
-    const sourceStateRootHelperPath = join(packageRoot, 'templates', 'hooks', 'lib', 'state-root.mjs');
-    const sourceSkillEntitlementsPath = join(packageRoot, 'templates', 'hooks', 'lib', 'skill-entitlements.mjs');
-    const sourceUtf8BomHelperPath = join(packageRoot, 'templates', 'hooks', 'lib', 'utf8-bom.mjs');
-    const sourceWindowsSearchHelperPath = join(packageRoot, 'templates', 'hooks', 'lib', 'windows-search.mjs');
+    const sourceConfigHelperPath = join(packageRoot, 'scripts', 'lib', 'config-dir.mjs');
+    const sourceStdinHelperPath = join(packageRoot, 'scripts', 'lib', 'stdin.mjs');
+    const sourceStateRootHelperPath = join(packageRoot, 'scripts', 'lib', 'state-root.mjs');
+    const sourceSkillEntitlementsPath = join(packageRoot, 'scripts', 'lib', 'skill-entitlements.mjs');
+    const sourceUtf8BomHelperPath = join(packageRoot, 'scripts', 'lib', 'utf8-bom.mjs');
+    const sourceWindowsSearchHelperPath = join(packageRoot, 'scripts', 'lib', 'windows-search.mjs');
     const configDir = mkdtempSync(join(tmpdir(), 'pre-tool-installed-layout-'));
     const fakeHome = mkdtempSync(join(tmpdir(), 'pre-tool-installed-home-'));
     const installedHookDir = join(configDir, 'hooks');
@@ -1231,7 +1211,6 @@ describe('pre-tool-use packaged artifacts', () => {
 describe('atomic write packaged helpers', () => {
   it.each([
     ['plugin helper', join(packageRoot, 'scripts', 'lib', 'atomic-write.mjs')],
-    ['standalone hook helper', provisionedTemplateLibPath(join(packageRoot, 'templates', 'hooks', 'lib', 'atomic-write.mjs'))],
   ])('allows its own recovery claim to converge while preserving foreign claim artifacts through the %s', async (_label, helperPath) => {
     const tempDir = mkdtempSync(join(tmpdir(), 'atomic-write-recovery-claim-'));
     const statePath = join(tempDir, '.omc', 'state', 'autopilot-state.json');
@@ -1308,13 +1287,11 @@ describe('workflow profile runtime packaged artifacts (#3487)', () => {
     }
   });
 
-  it('ships the same descriptor and stop-transition helper with plugin and standalone hook payloads', () => {
-    const templateHelper = readFileSync(join(packageRoot, 'templates', 'hooks', 'lib', 'workflow-profile-runtime.mjs'), 'utf-8');
+  it('ships the descriptor and stop-transition helper', () => {
     const pluginHelper = readFileSync(join(packageRoot, 'scripts', 'lib', 'workflow-profile-runtime.mjs'), 'utf-8');
 
     for (const contractTerm of ['selectWorkflowProfile', 'createWorkflowState', 'advanceWorkflowOnStop', 'profileHash', 'pipelineTracking', 'completionObservations']) {
       expect(pluginHelper).toContain(contractTerm);
-      expect(templateHelper).toContain(contractTerm);
     }
   });
 

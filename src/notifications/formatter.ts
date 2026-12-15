@@ -81,31 +81,6 @@ export function formatSessionStart(payload: NotificationPayload): string {
 }
 
 /**
- * Format session-stop notification message.
- * Sent when persistent mode blocks a stop (mode is still active).
- */
-export function formatSessionStop(payload: NotificationPayload): string {
-  const lines = [`# Session Continuing`, ""];
-
-  if (payload.activeMode) {
-    lines.push(`**Mode:** ${payload.activeMode}`);
-  }
-
-  if (payload.iteration != null && payload.maxIterations != null) {
-    lines.push(`**Iteration:** ${payload.iteration}/${payload.maxIterations}`);
-  }
-
-  if (payload.incompleteTasks != null && payload.incompleteTasks > 0) {
-    lines.push(`**Incomplete tasks:** ${payload.incompleteTasks}`);
-  }
-
-  lines.push("");
-  lines.push(buildFooter(payload, true));
-
-  return lines.join("\n");
-}
-
-/**
  * Format session-end notification message.
  * Full summary with duration, agents, modes, and context.
  */
@@ -491,8 +466,6 @@ export function formatNotification(payload: NotificationPayload): string {
   switch (payload.event) {
     case "session-start":
       return formatSessionStart(payload);
-    case "session-stop":
-      return formatSessionStop(payload);
     case "session-end":
       return formatSessionEnd(payload);
     case "session-idle":

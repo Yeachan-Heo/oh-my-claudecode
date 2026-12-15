@@ -72,6 +72,7 @@ describe('detached daemon HUD cache context', () => {
     expect(getUsageMock).toHaveBeenCalledWith({
       clientVersion: '2.1.232',
       skipWarmCache: true,
+      refreshExpiredToken: true,
     });
   });
 });
