@@ -85,6 +85,13 @@ is_state_lock_bridge() {
     grep -Fqx 'export const isEmergencyOwnerLive = canonical.isEmergencyOwnerLive;' "$file"
 }
 
+# The installer writes hud/omc-hud.mjs and hud/omc-hud-cache.sh from package templates that carry these headers.
+# Any other file under those names is the user's own (the HUD may have been skipped), so it is kept with a statusLine that runs it.
+is_omc_hud_file() {
+  local file="$1" header="$2"
+  [[ -f "$file" && ! -L "$file" ]] && grep -Fq "$header" "$file"
+}
+
 echo -e "${BLUE}Removing agents...${NC}"
 if [[ ! -L "$CLAUDE_CONFIG_DIR/agents" ]]; then
   for bundled in "$SCRIPT_DIR"/../agents/*.md; do
@@ -179,6 +186,18 @@ rm -f "$CLAUDE_CONFIG_DIR/.omc-silent-update.json"
 rm -f "$CLAUDE_CONFIG_DIR/.omc-update.log"
 rm -f "$CLAUDE_CONFIG_DIR/.omc-config.json"
 
+# HUD entrypoints the user owns, as a regex alternation for the settings filter ("(?!)" matches none).
+user_hud_names='(?!)'
+note_user_hud_entry() {
+  local name="$1" header="$2" file="$CLAUDE_CONFIG_DIR/hud/$1"
+  [[ -e "$file" || -L "$file" ]] || return 0
+  is_omc_hud_file "$file" "$header" || user_hud_names+="|${name//./[.]}"
+}
+if [[ ! -L "$CLAUDE_CONFIG_DIR/hud" ]]; then
+  note_user_hud_entry omc-hud.mjs 'OMC HUD - Statusline Script'
+  note_user_hud_entry omc-hud-cache.sh 'OMC HUD cached statusLine launcher'
+fi
+
 # Remove hook configurations from settings.json
 SETTINGS_FILE="$CLAUDE_CONFIG_DIR/settings.json"
 if [ -f "$SETTINGS_FILE" ] && command -v jq &> /dev/null; then
@@ -210,7 +229,7 @@ if [ -f "$SETTINGS_FILE" ] && command -v jq &> /dev/null; then
     fi
 
     # Use jq to filter out OMC hooks
-    jq --arg roots "$config_roots_re" --arg names "$hook_names_re" '
+    jq --arg roots "$config_roots_re" --arg names "$hook_names_re" --arg user_huds "$user_hud_names" '
       # A hook command belongs to OMC when it runs a script from <config dir>/hooks/ under its installed name
       def installed_script(path_re):
         test("(^|[\\s\"\\x27])(" + $roots + ")/" + path_re + "($|[\\s\"\\x27<>|&;()])");
@@ -228,9 +247,11 @@ if [ -f "$SETTINGS_FILE" ] && command -v jq &> /dev/null; then
         | if .hooks == {} then del(.hooks) else . end
       else . end |
 
-      # Remove the statusLine that runs the HUD script this script deletes
+      # Remove the statusLine that runs the HUD script this script deletes, but keep one that runs a HUD file the user owns
       (.statusLine | if type == "string" then . elif type == "object" then (.command // "") else "" end) as $statusCommand
-      | if ($statusCommand | installed_script("hud/omc-hud([.]mjs|-cache[.]sh)")) then del(.statusLine) else . end
+      | if ($statusCommand | installed_script("hud/omc-hud([.]mjs|-cache[.]sh)"))
+          and ($statusCommand | installed_script("hud/(" + $user_huds + ")") | not)
+        then del(.statusLine) else . end
     ' "$SETTINGS_FILE" > "$TEMP_SETTINGS" 2>/dev/null
 
     if [ $? -eq 0 ] && [ -s "$TEMP_SETTINGS" ]; then
@@ -254,7 +275,8 @@ fi
 echo -e "${BLUE}Removing HUD statusline...${NC}"
 hud="$CLAUDE_CONFIG_DIR/hud"
 if [[ ! -L "$hud" ]]; then
-  rm -f "$hud/omc-hud.mjs" "$hud/omc-hud-cache.sh"
+  if is_omc_hud_file "$hud/omc-hud.mjs" 'OMC HUD - Statusline Script'; then rm -f "$hud/omc-hud.mjs"; fi
+  if is_omc_hud_file "$hud/omc-hud-cache.sh" 'OMC HUD cached statusLine launcher'; then rm -f "$hud/omc-hud-cache.sh"; fi
   # Shared helpers stay while the surviving status command or another HUD file still references them.
   if { [[ ! -f "$SETTINGS_FILE" ]] || {
     command -v jq &> /dev/null && jq -e '

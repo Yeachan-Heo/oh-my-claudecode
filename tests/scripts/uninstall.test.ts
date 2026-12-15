@@ -140,7 +140,7 @@ describe.skipIf(process.platform !== 'linux')('scripts/uninstall.sh', () => {
     writeFileSync(userLib, 'mine');
     copyFileSync('templates/hooks/lib/atomic-write.mjs', bundledLib);
     writeFileSync(userHud, 'notes');
-    writeFileSync(bundledHud, 'hud');
+    copyFileSync('scripts/lib/hud-wrapper-template.txt', bundledHud);
     uninstall();
     expect(existsSync(bundledHook)).toBe(false);
     expect(readFileSync(userHook, 'utf8')).toBe('my session start');
@@ -256,6 +256,22 @@ describe.skipIf(process.platform !== 'linux')('scripts/uninstall.sh', () => {
       }));
       uninstall();
       expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual({ hooks: { UserPromptSubmit: [{ hooks: [custom] }] } });
+    });
+
+    it('keeps a user HUD entrypoint and the status line that runs it, removes the installer cache launcher', () => {
+      config = join(home, '.claude');
+      mkdirSync(join(config, 'hud'), { recursive: true });
+      const userHud = join(config, 'hud/omc-hud.mjs');
+      const cache = join(config, 'hud/omc-hud-cache.sh');
+      writeFileSync(userHud, 'console.log("mine")');
+      copyFileSync('scripts/lib/hud-cache-wrapper.sh', cache);
+      const file = join(config, 'settings.json');
+      const statusLine = { type: 'command', command: `node "${userHud}"` };
+      writeFileSync(file, JSON.stringify({ statusLine }));
+      uninstall();
+      expect(readFileSync(userHud, 'utf8')).toBe('console.log("mine")');
+      expect(existsSync(cache)).toBe(false);
+      expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual({ statusLine });
     });
 
     it('prunes direct CLAUDE_CONFIG_DIR hook references when the variable selects this root', () => {
