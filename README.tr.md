@@ -234,13 +234,6 @@ Etiket davranışı:
 
 Claude Code oturum olaylarını bir [OpenClaw](https://openclaw.ai/) ağ geçidine ileterek OpenClaw ajanınız aracılığıyla otomatik yanıtlar ve iş akışları oluşturun.
 
-**Hızlı kurulum (önerilen):**
-
-```bash
-/oh-my-claudecode:configure-notifications
-# → İstendiğinde "openclaw" yazın → "OpenClaw Gateway" seçin
-```
-
 **Manuel kurulum:** `~/.claude/omc_config.openclaw.json` dosyasını oluşturun:
 
 ```json

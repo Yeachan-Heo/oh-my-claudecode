@@ -1,11 +1,10 @@
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { closeJobDb } from '../../lib/job-state-db.js';
 import { writeModeState } from '../../lib/mode-state-io.js';
-import { resolveSessionStatePaths } from '../../lib/worktree-paths.js';
+import { getOmcRoot, resolveSessionStatePaths } from '../../lib/worktree-paths.js';
 import {
   getCompactionQueueDepth,
   isCompactionInProgress,
@@ -36,7 +35,6 @@ describe('PreCompact session modes', () => {
 
   afterEach(() => {
     try {
-      closeJobDb(project);
       rmSync(project, { recursive: true, force: true, maxRetries: 5 });
     } finally {
       vi.unstubAllEnvs();
@@ -64,6 +62,19 @@ describe('PreCompact session modes', () => {
     });
     expect(isCompactionInProgress(project)).toBe(false);
     expect(getCompactionQueueDepth(project)).toBe(0);
+  });
+
+  it('checkpoints without a background-jobs section and creates no job database', async () => {
+    const sessionId = 'no-jobs-session';
+
+    await processPreCompact(makePreCompactInput(project, sessionId));
+
+    expect(findLatestCheckpointForRestore(project, sessionId)).toMatchObject({
+      ok: true,
+      checkpoint: { session_id: sessionId },
+    });
+    expect(findLatestCheckpointForRestore(project, sessionId)).not.toHaveProperty('checkpoint.background_jobs');
+    expect(existsSync(join(getOmcRoot(project), 'state', 'jobs.db'))).toBe(false);
   });
 
   it('checkpoints and restores the Autopilot current_phase field', async () => {

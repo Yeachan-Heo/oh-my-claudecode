@@ -272,13 +272,6 @@ Comportamento das tags:
 
 Encaminhe eventos de sessão do Claude Code para um gateway do [OpenClaw](https://openclaw.ai/) para habilitar respostas automatizadas e workflows através do seu agente OpenClaw.
 
-**Configuração rápida (recomendado):**
-
-```bash
-/oh-my-claudecode:configure-notifications
-# → Digite "openclaw" quando solicitado → escolha "OpenClaw Gateway"
-```
-
 **Configuração manual:** crie `~/.claude/omc_config.openclaw.json`:
 
 ```json

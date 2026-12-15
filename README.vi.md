@@ -272,13 +272,6 @@ Hành vi tag:
 
 Chuyển tiếp các sự kiện phiên Claude Code đến gateway [OpenClaw](https://openclaw.ai/) để kích hoạt phản hồi tự động và quy trình làm việc thông qua tác nhân OpenClaw của bạn.
 
-**Thiết lập nhanh (khuyến nghị):**
-
-```bash
-/oh-my-claudecode:configure-notifications
-# → Nhập "openclaw" khi được hỏi → chọn "OpenClaw Gateway"
-```
-
 **Thiết lập thủ công:** tạo `~/.claude/omc_config.openclaw.json`:
 
 ```json
