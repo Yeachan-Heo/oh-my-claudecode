@@ -176,7 +176,8 @@ function normalizePowerShell(command, depth = 0, argumentPosition = false) {
   if (depth >= 32) throw new RangeError(TOO_DEEP_LABEL);
   const expression = body => normalizePowerShell(body, depth + 1);
   const interpolate = body => {
-    const parts = tokenizePowerShell(body).filter(part => part.kind !== 'comment' && part.text.trim());
+    const parts = tokenizePowerShell(body).filter(part =>
+      part.kind !== 'comment' && !(part.kind === 'code' && /^[\s;]*$/.test(part.text)));
     // Splice one quoted value into the same Bash word. Keep actual pipelines
     // in a substitution so the walker still checks their commands.
     if (parts.length === 1 && parts[0].closed && parts[0].kind !== 'code') {
@@ -220,7 +221,10 @@ function normalizePowerShell(command, depth = 0, argumentPosition = false) {
         const values = elements.filter(item => !argumentPosition || typeof item !== 'string' || !isNullVariable(item))
           .map(item => {
             if (typeof item === 'string') return normalizeVariable(item);
-            // Nested arrays enumerate into the same native argument list.
+            // Preserve argument context when reparsing a bare group at offset zero.
+            if (item.kind === 'group' && item.text.startsWith('(')) {
+              return normalizePowerShell(` ${item.text}`, depth + 1, argumentPosition).slice(1);
+            }
             return normalizePowerShell(item.text, depth + 1, argumentPosition);
           });
         // At a pipeline start (including an assignment RHS), the array is

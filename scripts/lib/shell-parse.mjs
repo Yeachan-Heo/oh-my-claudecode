@@ -869,11 +869,21 @@ function variableEnd(s, start) {
 
 // PowerShell stops interpreting native arguments until a pipe or line break.
 function nativeEnd(s, i) {
-  if (!s.startsWith('--%', i) || !i || !/[ \t]/.test(s[i - 1]) || !/[ \t]/.test(s[i + 3])) return i;
-  // An odd backtick run quotes the whitespace into the preceding argument.
-  let start = i - 1;
-  while (s[start - 1] === '`') start--;
-  if ((i - 1 - start) % 2) return i;
+  if (!s.startsWith('--%', i) || !/[ \t]/.test(s[i + 3])) return i;
+  // Follow continued lines back to an unescaped argument separator.
+  let boundary = i;
+  while (true) {
+    const prev = s[boundary - 1];
+    const separator = prev === '\n' && s[boundary - 2] === '\r' ? boundary - 2 : boundary - 1;
+    let start = separator;
+    while (s[start - 1] === '`') start--;
+    if ((separator - start) % 2 === 0) {
+      if (prev !== ' ' && prev !== '\t') return i;
+      break;
+    }
+    if (prev !== '\n') return i;
+    boundary = separator - 1;
+  }
   let end = i + 3;
   while (end < s.length && !/[|\r\n]/.test(s[end])) end++;
   return end;
@@ -914,7 +924,9 @@ export function tokenizePowerShell(src, splitGroups = false, arrayBody = false) 
       }
     }
     const prefixed = (c === '@' || c === '$') && s[i + 1] === '(';
-    if (splitGroups && (prefixed || (c === '(' && /[ \t&]/.test(i === continuedTo ? beforeContinuation : s[i - 1])))) {
+    const previous = i === continuedTo ? beforeContinuation : s[i - 1];
+    const arrayElement = arrayBody && (!previous || /[,;\r\n]/.test(previous));
+    if (splitGroups && (prefixed || (c === '(' && (arrayElement || /[ \t&]/.test(previous))))) {
       const end = subexprEnd(i + (prefixed ? 2 : 1), 1);
       if (s[end - 1] === ')') {
         flushCode(i);
