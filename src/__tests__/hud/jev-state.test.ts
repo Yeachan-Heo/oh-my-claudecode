@@ -32,7 +32,7 @@ function envFor(values: Record<string, string> = {}): NodeJS.ProcessEnv {
   return { OMC_JEV_LOG_DIR: join(dir, 'log'), OMC_JEV_BREAKER_DIR: join(dir, 'breaker'), ...values };
 }
 
-const BREAKER_ENV = { TYPESAFE_API_KEY: KEY, OMC_JEV: 'intent:active', OMC_JEV_ENDPOINT: ENDPOINT, OMC_JEV_BREAKER: '1' };
+const BREAKER_ENV = { TYPESAFE_API_KEY: KEY, OMC_JEV: 'skill-trigger:active', OMC_JEV_ENDPOINT: ENDPOINT, OMC_JEV_BREAKER: '1' };
 
 /** Writes the breaker file of the test endpoint and key, where the breaker of the hooks and of the HUD look for it. */
 function writeBreakerFile(content: string): void {
@@ -54,71 +54,71 @@ afterEach(() => {
 
 describe('readJevStateForHud', () => {
   it('is null while no judgment point runs: no key, or OMC_JEV=off', () => {
-    expect(readJevStateForHud(envFor({ OMC_JEV: 'intent' }), NOW)).toBeNull();
+    expect(readJevStateForHud(envFor({ OMC_JEV: 'skill-trigger' }), NOW)).toBeNull();
     expect(readJevStateForHud(envFor({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'off' }), NOW)).toBeNull();
   });
 
   it('runs a judgment point for a literal loopback endpoint with no key', () => {
-    const state = readJevStateForHud(envFor({ OMC_JEV: 'intent:active', OMC_JEV_ENDPOINT: 'http://127.0.0.1:9/v1/systemone' }), NOW);
-    expect(state?.points.find((point) => point.name === 'intent')?.state).toBe('active');
+    const state = readJevStateForHud(envFor({ OMC_JEV: 'skill-trigger:active', OMC_JEV_ENDPOINT: 'http://127.0.0.1:9/v1/systemone' }), NOW);
+    expect(state?.points.find((point) => point.name === 'skill-trigger')?.state).toBe('active');
   });
 
   it('runs a judgment point for a loopback endpoint held only in the settings object the HUD passes', () => {
-    const passed = { env: { OMC_JEV: 'intent:active', OMC_JEV_ENDPOINT: 'http://127.0.0.1:9/v1/systemone' } };
+    const passed = { env: { OMC_JEV: 'skill-trigger:active', OMC_JEV_ENDPOINT: 'http://127.0.0.1:9/v1/systemone' } };
     const state = readJevStateForHud(envFor({}), NOW, passed);
-    expect(state?.points.find((point) => point.name === 'intent')?.state).toBe('active');
+    expect(state?.points.find((point) => point.name === 'skill-trigger')?.state).toBe('active');
   });
 
   it('runs no judgment point for localhost with no key: only a literal loopback address takes none', () => {
-    expect(readJevStateForHud(envFor({ OMC_JEV: 'intent:active', OMC_JEV_ENDPOINT: 'http://localhost:9/v1/systemone' }), NOW)).toBeNull();
+    expect(readJevStateForHud(envFor({ OMC_JEV: 'skill-trigger:active', OMC_JEV_ENDPOINT: 'http://localhost:9/v1/systemone' }), NOW)).toBeNull();
   });
 
   it('reports the state of each point and never the key', () => {
-    const state = readJevStateForHud(envFor({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'intent:active,model-routing' }), NOW);
-    expect(state?.points.find((point) => point.name === 'intent')?.state).toBe('active');
+    const state = readJevStateForHud(envFor({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'skill-trigger:active,model-routing' }), NOW);
+    expect(state?.points.find((point) => point.name === 'skill-trigger')?.state).toBe('active');
     expect(state?.points.find((point) => point.name === 'model-routing')?.state).toBe('shadow');
     expect(JSON.stringify(state)).not.toContain(KEY);
   });
 
   it('reads the Jev variables of the settings env block when the process environment has none', () => {
     mkdirSync(join(dir, 'claude'), { recursive: true });
-    writeFileSync(join(dir, 'claude', 'settings.json'), JSON.stringify({ env: { TYPESAFE_API_KEY: KEY, OMC_JEV: 'intent:active' } }));
+    writeFileSync(join(dir, 'claude', 'settings.json'), JSON.stringify({ env: { TYPESAFE_API_KEY: KEY, OMC_JEV: 'skill-trigger:active' } }));
     const state = readJevStateForHud(envFor({}), NOW);
-    expect(state?.points.find((point) => point.name === 'intent')?.state).toBe('active');
+    expect(state?.points.find((point) => point.name === 'skill-trigger')?.state).toBe('active');
   });
 
   it('reads the settings object the HUD passes, and not the settings file', () => {
     mkdirSync(join(dir, 'claude'), { recursive: true });
-    writeFileSync(join(dir, 'claude', 'settings.json'), JSON.stringify({ env: { TYPESAFE_API_KEY: KEY, OMC_JEV: 'intent:active' } }));
+    writeFileSync(join(dir, 'claude', 'settings.json'), JSON.stringify({ env: { TYPESAFE_API_KEY: KEY, OMC_JEV: 'skill-trigger:active' } }));
     const passed = { env: { TYPESAFE_API_KEY: KEY, OMC_JEV: 'model-routing' } };
     const state = readJevStateForHud(envFor({}), NOW, passed);
-    expect(state?.points.find((point) => point.name === 'intent')?.state).toBe('off');
+    expect(state?.points.find((point) => point.name === 'skill-trigger')?.state).toBe('off');
     expect(state?.points.find((point) => point.name === 'model-routing')?.state).toBe('shadow');
   });
 
   it('reads no Jev variable from the settings file when the HUD passes null', () => {
     mkdirSync(join(dir, 'claude'), { recursive: true });
-    writeFileSync(join(dir, 'claude', 'settings.json'), JSON.stringify({ env: { TYPESAFE_API_KEY: KEY, OMC_JEV: 'intent:active' } }));
+    writeFileSync(join(dir, 'claude', 'settings.json'), JSON.stringify({ env: { TYPESAFE_API_KEY: KEY, OMC_JEV: 'skill-trigger:active' } }));
     expect(readJevStateForHud(envFor({}), NOW, null)).toBeNull();
   });
 
   it('gives the same points with OMC_STATE_DIR and OMC_DISABLE_MULTIREPO in the settings object the HUD passes', () => {
     // getOmcRoot is mocked to throw, and readJevStateForHud returns null on any error: a directory lookup fails this test.
-    const plain = { env: { TYPESAFE_API_KEY: KEY, OMC_JEV: 'intent:active,model-routing' } };
+    const plain = { env: { TYPESAFE_API_KEY: KEY, OMC_JEV: 'skill-trigger:active,model-routing' } };
     const withRoot = { env: { ...plain.env, OMC_STATE_DIR: join(dir, 'central'), OMC_DISABLE_MULTIREPO: '1' } };
     const state = readJevStateForHud(envFor({}), NOW, withRoot);
     expect(state).not.toBeNull();
     expect(state?.points).toEqual(readJevStateForHud(envFor({}), NOW, plain)?.points);
-    expect(state?.points.find((point) => point.name === 'intent')?.state).toBe('active');
+    expect(state?.points.find((point) => point.name === 'skill-trigger')?.state).toBe('active');
   });
 
   it('gives the same points with OMC_STATE_DIR and OMC_DISABLE_MULTIREPO in the settings file, and reads no directory', () => {
     // getOmcRoot is mocked to throw, and readJevStateForHud returns null on any error: a directory lookup fails this test.
     mkdirSync(join(dir, 'claude'), { recursive: true });
     const settingsPath = join(dir, 'claude', 'settings.json');
-    writeFileSync(settingsPath, JSON.stringify({ env: { TYPESAFE_API_KEY: KEY, OMC_JEV: 'intent:active,model-routing' } }));
+    writeFileSync(settingsPath, JSON.stringify({ env: { TYPESAFE_API_KEY: KEY, OMC_JEV: 'skill-trigger:active,model-routing' } }));
     const plain = readJevStateForHud(envFor({}), NOW);
-    writeFileSync(settingsPath, JSON.stringify({ env: { TYPESAFE_API_KEY: KEY, OMC_JEV: 'intent:active,model-routing', OMC_STATE_DIR: join(dir, 'central'), OMC_DISABLE_MULTIREPO: '1' } }));
+    writeFileSync(settingsPath, JSON.stringify({ env: { TYPESAFE_API_KEY: KEY, OMC_JEV: 'skill-trigger:active,model-routing', OMC_STATE_DIR: join(dir, 'central'), OMC_DISABLE_MULTIREPO: '1' } }));
     const state = readJevStateForHud(envFor({}), NOW);
     expect(plain).not.toBeNull();
     expect(state).not.toBeNull();
@@ -148,7 +148,7 @@ describe('readJevStateForHud', () => {
   it('reads a missing breaker file as a closed breaker and keeps the point states', () => {
     const state = readJevStateForHud(envFor(BREAKER_ENV), NOW);
     expect(state?.open).toBeUndefined();
-    expect(state?.points.find((point) => point.name === 'intent')?.state).toBe('active');
+    expect(state?.points.find((point) => point.name === 'skill-trigger')?.state).toBe('active');
   });
 
   it('reads a corrupt breaker file as a closed breaker and keeps the point states', () => {
@@ -157,19 +157,19 @@ describe('readJevStateForHud', () => {
     expect(() => readJevStateForHud(env, NOW)).not.toThrow();
     const state = readJevStateForHud(env, NOW);
     expect(state?.open).toBeUndefined();
-    expect(state?.points.find((point) => point.name === 'intent')?.state).toBe('active');
+    expect(state?.points.find((point) => point.name === 'skill-trigger')?.state).toBe('active');
   });
 
   it('reads a corrupt settings file without throwing', () => {
     mkdirSync(join(dir, 'claude'), { recursive: true });
     writeFileSync(join(dir, 'claude', 'settings.json'), '{"env": ');
-    expect(() => readJevStateForHud(envFor({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'intent' }), NOW)).not.toThrow();
-    expect(readJevStateForHud(envFor({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'intent' }), NOW)).not.toBeNull();
+    expect(() => readJevStateForHud(envFor({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'skill-trigger' }), NOW)).not.toThrow();
+    expect(readJevStateForHud(envFor({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'skill-trigger' }), NOW)).not.toBeNull();
   });
 
   it('reads the state without the log directory, so no git process runs', () => {
     // Without OMC_JEV_LOG_DIR the configuration would ask git for the project root; the HUD must not.
-    const env: NodeJS.ProcessEnv = { TYPESAFE_API_KEY: KEY, OMC_JEV: 'intent', OMC_JEV_BREAKER_DIR: join(dir, 'breaker') };
+    const env: NodeJS.ProcessEnv = { TYPESAFE_API_KEY: KEY, OMC_JEV: 'skill-trigger', OMC_JEV_BREAKER_DIR: join(dir, 'breaker') };
     expect(parseJevCore(env).apiKey).toBe(KEY);
     expect(readJevStateForHud(env, NOW)).not.toBeNull();
   });
