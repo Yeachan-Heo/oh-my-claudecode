@@ -72,6 +72,13 @@ function captureBatches(scratch: string, leader: string, deadline: number, budge
     try {
       checkBudget();
       const common = commonDir(dir);
+      // The hook publishes its validated private pin prefix before .pending.
+      const prefix = readFileSync(pending.replace(/pending$/, 'writer'), 'utf8');
+      if (prefix && prefix !== 'main/' && !/^worktrees\/(?!\.{1,2}\/)[^/\\]+\/$/.test(prefix)) {
+        throw new Error('Invalid batch worktree');
+      }
+      const writer = prefix === 'main/' ? common : prefix ? join(common, prefix) : dir;
+      const pseudoPrefix = prefix === 'main/' ? 'common-' : prefix;
       const pin = (source: string, target: string) => {
         if (sameFile(source, target)) return;
         mkdirSync(dirname(target), { recursive: true });
@@ -85,17 +92,19 @@ function captureBatches(scratch: string, leader: string, deadline: number, budge
         const [, next, name] = line.split(' ');
         if (operationRefs.includes(name)) {
           // Git may report HEAD alongside the leader without a separate lock.
-          const pseudo = join(dir, name + '.lock');
-          if (existsSync(pseudo)) pin(pseudo, join(scratch, name + '-pin'));
+          const pseudo = join(writer, name + '.lock');
+          if (existsSync(pseudo)) pin(pseudo, join(scratch, pseudoPrefix + name + '-pin'));
           continue;
         }
         if (/^0+$/.test(next)) deletions.add(name);
-        const root = /^refs\/(bisect|worktree|rewritten)\//.test(name) ? dir : common;
+        const privateRef = /^refs\/(bisect|worktree|rewritten)\//.test(name);
+        const root = privateRef ? writer : common;
         const lock = checkoutFile(root, name + '.lock');
         if (!lock || !name.startsWith('refs/')) throw new Error('Invalid batch ref');
-        pin(lock, join(scratch, name === leader ? 'leader-pin' : name + '.lock'));
-        if (name === leader && existsSync(join(dir, 'HEAD.lock'))) {
-          pin(join(dir, 'HEAD.lock'), join(scratch, 'HEAD-pin'));
+        pin(lock, join(scratch, privateRef ? prefix : '', name === leader ? 'leader-pin' : name + '.lock'));
+        if (name === leader && existsSync(join(writer, 'HEAD.lock')) &&
+            (!prefix || readFileSync(join(writer, 'HEAD'), 'utf8').trim() === `ref: ${leader}`)) {
+          pin(join(writer, 'HEAD.lock'), join(scratch, pseudoPrefix + 'HEAD-pin'));
         }
       }
       // Loose-only deletions are captured by the inner transaction hook.

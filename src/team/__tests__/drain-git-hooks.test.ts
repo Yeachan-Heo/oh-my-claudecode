@@ -20,6 +20,39 @@ describe('Team drain Git hook configuration', () => {
   });
   afterEach(cleanup);
 
+  it.skipIf(process.platform === 'win32')('passes absolute writer config to its validator', async () => {
+    const handle = await start();
+    await handle.registerWorker('worker-1');
+    await fixture.commitFile('worker-1', 'incoming.txt', 'incoming\n');
+    const executable = git(config.repoRoot, '-c', 'alias.locate=!command -v git', 'locate');
+    installGitHook('pre-merge-commit', `exec "${executable}" -c validation.expected=yes update-ref refs/heads/probe HEAD`);
+    const validator = installGitHook('reference-transaction', [
+      '[ "$1" = prepared ] && grep -q " refs/heads/probe$" || exit 0',
+      'exec git config --get validation.expected > "$0.value"',
+    ].join('\n'));
+    expect((await drain(handle)).unmerged).toEqual([]);
+    expect(readFileSync(validator + '.value', 'utf8')).toBe('yes\n');
+  });
+
+  it.skipIf(process.platform === 'win32')('honors an absolute alias target worktree veto', async () => {
+    const { repoRoot } = config;
+    const handle = await start();
+    await handle.registerWorker('worker-1');
+    await fixture.commitFile('worker-1', 'incoming.txt', 'incoming\n');
+    const other = fixture.workers[0].worktreePath;
+    const dir = git(other, 'rev-parse', '--absolute-git-dir');
+    const executable = git(repoRoot, '-c', 'alias.locate=!command -v git', 'locate');
+    installGitHook('pre-merge-commit', 'exec git record refs/heads/probe HEAD');
+    git(repoRoot, 'config', 'extensions.worktreeConfig', 'true');
+    git(repoRoot, 'config', 'alias.record', `!"${executable}" --git-dir="${dir}" --work-tree="${other}" update-ref`);
+    git(other, 'config', '--worktree', 'core.hooksPath', dir);
+    const validator = join(dir, 'reference-transaction');
+    writeFileSync(validator, '#!/bin/sh\ntouch "$0.ran"\nexit 1\n', { mode: 0o755 });
+    expect((await drain(handle)).unmerged).toHaveLength(1);
+    expect(existsSync(validator + '.ran')).toBe(true);
+    expect(git(repoRoot, 'for-each-ref', 'refs/heads/probe')).toBe('');
+  });
+
   it.each([
     ['diff-index', '--cached', '--quiet', '--ignore-submodules=none', 'HEAD', '--'],
     ['diff-files', '--quiet', '--ignore-submodules=all', '--'],
@@ -364,12 +397,13 @@ describe('Team drain Git hook configuration', () => {
     expect(readFileSync(lock, 'utf8')).toBe('foreign');
   }, 10000);
 
-  it.skipIf(process.platform !== 'linux').each(['create', 'mixed', 'loose', 'single', 'leader'])('pins a whole prepared update-ref batch before cancellation (%s)', async mode => {
+  it.skipIf(process.platform !== 'linux').each(['create', 'mixed', 'loose', 'single', 'leader', 'primary', 'linked'])('pins a whole prepared update-ref batch before cancellation (%s)', async mode => {
     config.drainTimeoutMs = 3000;
     const handle = await start();
     await handle.registerWorker('worker-1');
     const sha = await fixture.commitFile('worker-1', 'incoming.txt', 'incoming\n');
-    const hook = installGitHook('pre-merge-commit', 'git update-ref --stdin < "$0.batch" || exit 1');
+    const target = mode === 'primary' ? config.repoRoot : mode === 'linked' ? fixture.workers[0].worktreePath : undefined;
+    const hook = installGitHook('pre-merge-commit', (target ? `unset $(git rev-parse --local-env-vars)\ngit -C "${target}"` : 'git') + ' update-ref --stdin < "$0.batch" || exit 1');
     if (mode !== 'create') {
       git(config.repoRoot, 'branch', 'remove-packed');
       git(config.repoRoot, 'pack-refs', '--all');
@@ -377,6 +411,7 @@ describe('Team drain Git hook configuration', () => {
     }
     writeFileSync(hook + '.batch', Array.from({ length: mode === 'single' ? 0 : 2000 }, (_, i) =>
       `create refs/heads/batch/${i} ${sha}\n`).join('') +
+      (target ? `create refs/worktree/probe ${sha}\n` : '') +
       (mode === 'leader' ? `verify refs/heads/${config.leaderBranch} HEAD\n` : '') +
       (mode !== 'create' ? 'delete refs/heads/remove-loose\n' : '') +
       (mode === 'mixed' ? 'delete refs/heads/remove-packed\n' : ''));
@@ -393,6 +428,7 @@ describe('Team drain Git hook configuration', () => {
     const locks = join(config.repoRoot, '.git/refs/heads/batch');
     expect(existsSync(locks) ? readdirSync(locks).length : 0).toBe(0);
     expect(existsSync(transaction + '.ready')).toBe(true);
+    if (target) expect(existsSync(join(git(target, 'rev-parse', '--absolute-git-dir'), 'refs/worktree/probe.lock'))).toBe(false);
     if (mode === 'leader') {
       expect(existsSync(join(config.repoRoot, '.git/refs/heads', config.leaderBranch + '.lock'))).toBe(false);
     }

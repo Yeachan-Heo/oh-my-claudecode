@@ -38,16 +38,17 @@ name=\${0##*/}
 helper=$(PATH="$GIT_EXEC_PATH:$OMC_DRAIN_GIT_PATH" command -v "$name") || exit 1
 exec "$helper" "$@"
 `, { mode: 0o700 });
-  writeFileSync(join(bin, 'git'), `#!/bin/sh
-# Strip only our inherited include before probing the user's configuration.
-scope_arg=${hookScope}
+  const stripScope = `scope_arg=${hookScope}
 case "$GIT_CONFIG_PARAMETERS" in
   *"$scope_arg"*)
     before=\${GIT_CONFIG_PARAMETERS%%"$scope_arg"*}
     after=\${GIT_CONFIG_PARAMETERS#*"$scope_arg"}
     if [ -z "$before" ]; then after=\${after# }; fi
     export GIT_CONFIG_PARAMETERS="$before$after" ;;
-esac
+esac`;
+  writeFileSync(join(bin, 'git'), `#!/bin/sh
+# Strip only our inherited include before probing the user's configuration.
+${stripScope}
 # Remove only our shim, preserving PATH edits made inside the hook.
 shim=$(cd ${pathArg(bin)} && pwd) || exit 1
 search=":$PATH:"
@@ -69,8 +70,6 @@ fi
 select_hooks() {
   shift "$remaining"
   [ "$(git "$@" rev-parse --path-format=absolute --git-common-dir)" -ef ${pathArg(common)} ] || return 1
-  OMC_DRAIN_HOOKS=$(git "$@" rev-parse --path-format=absolute --git-path hooks/) || return 1
-  export OMC_DRAIN_HOOKS
 }
 needs_tracking() {
   command_name=$1
@@ -272,9 +271,9 @@ exec git "$@"
   # Hand loose update batches to the drain owner in one atomic publication.
   # Git retains all locks until we receive the acknowledgement. Include
   # deletions here, but leave pack-refs transactions on their own path.
-  # Batch pinning resolves private locks relative to the merger only.
-  if [ "$writer_dir" -ef ${pathArg(dirname(scratch))} ] && [ "$OMC_DRAIN_WRITER" = update-ref ] &&
+  if [ "$OMC_DRAIN_WRITER" = update-ref ] &&
      awk 'NF != 3 || ($3 !~ /^refs\\// && $3 !~ /^(${operationRefs.join('|')})$/) { bad=1 } END { exit bad || NR < 2 }' "$input"; then
+    printf %s "$private_prefix" > "$input.writer" || exit 1
     ln "$input" "$input.pending" || exit 1
     while [ -e "$input.pending" ]; do
       ${process.platform === 'win32' ? ':' : `kill -0 ${process.pid} || exit 1`}
@@ -365,24 +364,25 @@ fi
     writeFileSync(join(proxy, name), `#!/bin/sh
 ${preamble}original=${pathArg(join(hooks, name))}
 if [ "$OMC_DRAIN_NESTED" = 1 ]; then
-  original="$OMC_DRAIN_HOOKS/${name}"
   # Keep Git's quoting on both sides, including -c added by alias expansion.
   before=\${GIT_CONFIG_PARAMETERS%\\'omc.${marker}-begin\\'*}
   after=\${GIT_CONFIG_PARAMETERS#*\\'omc.${marker}-end\\'=\\'true\\'}
   export GIT_CONFIG_PARAMETERS="$before$after"
+elif [ "$OMC_DRAIN_IN_HOOK" = 1 ]; then
+  # Absolute Git children inherit the include but can append their own -c.
+  ${stripScope}
 else
   export GIT_CONFIG_PARAMETERS="$OMC_DRAIN_PARENT_CONFIG"
-  # A filter may target another checkout with its own core.hooksPath.
-  if ! [ "$GIT_DIR" -ef ${pathArg(dirname(scratch))} ]; then
-    selected=$(git rev-parse --path-format=absolute --git-path hooks/) || exit 1
-    original="$selected/${name}"
-  fi
+fi
+# Only the executing writer knows where a shell alias ultimately landed.
+if [ "$OMC_DRAIN_NESTED" = 1 ] || [ "$OMC_DRAIN_IN_HOOK" = 1 ] ||
+   ! [ "$GIT_DIR" -ef ${pathArg(dirname(scratch))} ]; then
+  selected=$(git rev-parse --path-format=absolute --git-path hooks/) || exit 1
+  original="$selected/${name}"
 fi
 [ -f "$original" ] && [ -x "$original" ] || exit 0
-unset OMC_DRAIN_NESTED OMC_DRAIN_WRITER OMC_DRAIN_HOOKS
-# Absolute Git invocations bypass PATH. Keep the gitdir-scoped proxy for
-# them, and save the unscoped config for dispatching the next real hook.
-export OMC_DRAIN_PARENT_CONFIG="$GIT_CONFIG_PARAMETERS"
+unset OMC_DRAIN_NESTED OMC_DRAIN_WRITER
+export OMC_DRAIN_IN_HOOK=1
 export GIT_CONFIG_PARAMETERS="\${GIT_CONFIG_PARAMETERS:+$GIT_CONFIG_PARAMETERS }"${hookScope}
 export PATH="$(cd ${pathArg(bin)} && pwd):$PATH"
 exec "$original" "$@"
