@@ -352,6 +352,8 @@ describe('keyword-detector.mjs mode-message dispatch', () => {
     'When you are ready, build me a CLI for invoices.',
     'When ready build me a CLI for invoices.',
     'What I need is for you to build me a CLI for invoices.',
+    '- When you are ready, build me a CLI for invoices.',
+    '1. What I need is for you to build me a CLI for invoices.',
     'Based on commit abc1234 build me a CLI for invoices.',
   ])('activates autopilot for the creation request "%s" in both shipped hooks', (prompt) => {
     for (const detectorPath of [SCRIPT_PATH, TEMPLATE_PATH]) {

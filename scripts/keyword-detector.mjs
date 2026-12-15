@@ -1111,8 +1111,9 @@ const AUTOPILOT_REFERENCE_HEADING = /^[ \t]*(?:docs?|documentation|summary|statu
 const AUTOPILOT_NOUN_USE_BEFORE = /(?<![\p{L}\d])(?:the|a|an|this|that|these|those|last|previous|our|my|its|your|their)\s+$/iu;
 const AUTOPILOT_COMMIT_LINE_BEFORE = /(?<![\p{L}\d])[0-9a-f]{7,40}\s+$/iu;
 // A creation requirement may open with a conditional or pseudo-cleft introduction ("When you are ready, build ...",
-// "What I need is for you to build ..."). That introduction is declarative, so the question-word test skips it.
-const AUTOPILOT_CREATION_INTRO = /^[ \t]*(?:(?:when|whenever|once|as\s+soon\s+as)\b|what\s+(?:i|we|you)\s+(?:really\s+|most\s+)?(?:need|want|would\s+like|'?d\s+like)\s+is\b)\s*/iu;
+// "What I need is for you to build ..."). That introduction is declarative, so the question-word test skips it,
+// including behind a Markdown list marker ("- When you are ready, build ...").
+const AUTOPILOT_CREATION_INTRO = /^[ \t]*(?:[-*+>#]+[ \t]+|\d+[.)][ \t]+)?(?:(?:when|whenever|once|as\s+soon\s+as)\b|what\s+(?:i|we|you)\s+(?:really\s+|most\s+)?(?:need|want|would\s+like|'?d\s+like)\s+is\b)\s*/iu;
 // A line with any non-ASCII letter (Hangul, kana, Han, Thai, Cyrillic, Arabic, Polish diacritics, ...) is not
 // English prose, so the English command grammar cannot judge it and the generic check applies.
 const AUTOPILOT_NON_ENGLISH_LINE = /[\p{Script=Hangul}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Han}\p{Script=Thai}]|(?![A-Za-z])\p{L}/u;
