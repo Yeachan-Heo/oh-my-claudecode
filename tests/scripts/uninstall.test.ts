@@ -1,5 +1,5 @@
 import { execFileSync, spawnSync } from 'node:child_process';
-import { copyFileSync, cpSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, cpSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -64,6 +64,21 @@ describe.skipIf(process.platform !== 'linux')('scripts/uninstall.sh', () => {
     writeFileSync(settings, JSON.stringify({ nodeBinary: process.execPath }));
     uninstall(bin);
     expect(existsSync(settings)).toBe(false);
+  });
+
+  it('keeps shared HUD helpers when the HUD reference scan fails', () => {
+    // Root ignores file modes, so a grep shim stands in for an unreadable HUD directory.
+    const shim = join(home, 'shim');
+    mkdirSync(shim);
+    writeFileSync(join(shim, 'grep'), '#!/bin/sh\nfor a in "$@"; do case "$a" in */hud) exit 2;; esac; done\nexec /usr/bin/grep "$@"\n');
+    chmodSync(join(shim, 'grep'), 0o755);
+    const hud = join(config, 'hud');
+    mkdirSync(join(hud, 'lib'), { recursive: true });
+    copyFileSync('scripts/find-node.sh', join(hud, 'find-node.sh'));
+    copyFileSync('scripts/lib/config-dir.sh', join(hud, 'lib/config-dir.sh'));
+    uninstall(`${shim}:${process.env.PATH}`);
+    expect(existsSync(join(hud, 'find-node.sh'))).toBe(true);
+    expect(existsSync(join(hud, 'lib/config-dir.sh'))).toBe(true);
   });
 
   it('removes bundled agent copies but preserves custom agents with bundled names', () => {

@@ -278,12 +278,15 @@ if [[ ! -L "$hud" ]]; then
   if is_omc_hud_file "$hud/omc-hud.mjs" 'OMC HUD - Statusline Script'; then rm -f "$hud/omc-hud.mjs"; fi
   if is_omc_hud_file "$hud/omc-hud-cache.sh" 'OMC HUD cached statusLine launcher'; then rm -f "$hud/omc-hud-cache.sh"; fi
   # Shared helpers stay while the surviving status command or another HUD file still references them.
+  # Only exit 1 (no match) removes them; exit 2 (grep error) keeps them.
+  hud_refs=0
+  grep -rIqE --exclude=find-node.sh --exclude=config-dir.mjs --exclude=config-dir.sh 'find-node[.]sh|config-dir[.](mjs|sh)' "$hud" || hud_refs=$?
   if { [[ ! -f "$SETTINGS_FILE" ]] || {
     command -v jq &> /dev/null && jq -e '
       .statusLine | if type == "object" then .command else . end
       | (. // "") | contains("find-node.sh") | not
     ' "$SETTINGS_FILE" >/dev/null
-  }; } && ! grep -rIqE --exclude=find-node.sh --exclude=config-dir.mjs --exclude=config-dir.sh 'find-node[.]sh|config-dir[.](mjs|sh)' "$hud"; then
+  }; } && [[ $hud_refs -eq 1 ]]; then
     remove_if_bundled "$hud/find-node.sh" "$SCRIPT_DIR/find-node.sh"
     if [[ ! -L "$hud/lib" ]]; then
       remove_if_bundled "$hud/lib/config-dir.mjs" "$SCRIPT_DIR/lib/config-dir.mjs"
