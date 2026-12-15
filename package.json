@@ -25,6 +25,7 @@
     "!dist/**/__tests__/**",
     "!dist/**/*.test.*",
     "!dist/**/*.map",
+    "!dist/agents/prompt-sections/**",
     "agents",
     "bin",
     "bridge",
