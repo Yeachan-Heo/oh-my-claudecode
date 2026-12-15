@@ -13,13 +13,14 @@ const success: InstallResult = {
 };
 const failure = { ...success, success: false, message: 'Permission denied' };
 const install = vi.fn(() => success);
+const isInstalled = vi.fn(() => false);
 const hasEnabledOmcPlugin = vi.fn(() => true);
 const hasPluginProvidedSkillFiles = vi.fn(() => true);
 
 vi.mock(import('../../installer/index.js'), async (importOriginal) => ({
   ...await importOriginal(),
   install,
-  isInstalled: () => false,
+  isInstalled,
   hasEnabledOmcPlugin,
   hasPluginProvidedSkillFiles,
 }));
@@ -49,7 +50,6 @@ async function run(...args: string[]): Promise<string> {
 
 describe.each([
   ['install', 'Installation Complete'],
-  ['postinstall', 'installed successfully'],
 ])('omc %s', (command, successText) => {
   it('shows each setup skill invocation once for the enabled plugin', async () => {
     const output = await run(command);
@@ -72,6 +72,18 @@ describe.each([
   );
 });
 
+it('refuses to reinstall an existing installation without --force', async () => {
+  isInstalled.mockReturnValueOnce(true);
+  const output = await run('install');
+  expect(install).not.toHaveBeenCalled();
+  expect(output).toContain('OMC is already installed.');
+});
+
+it('prints a deprecation note for omc install unless --quiet', async () => {
+  await run('install');
+  expect(console.error).toHaveBeenCalledWith(expect.stringContaining('Deprecated: "omc install"'));
+});
+
 it('keeps a successful omc install --quiet silent', async () => {
   await run('install', '--quiet');
   expect(install).toHaveBeenCalledWith(expect.objectContaining({ verbose: false }));
@@ -85,13 +97,4 @@ it('reports an install failure even with --quiet and exits 1', async () => {
   await expect(run('install', '--quiet')).rejects.toThrow(/^exit 1$/);
   expect(console.error).toHaveBeenCalledWith(expect.stringContaining('Installation failed: Permission denied'));
   expect(console.log).not.toHaveBeenCalled();
-});
-
-it('warns on postinstall failure without exiting or printing success hints', async () => {
-  install.mockReturnValueOnce(failure);
-  await run('postinstall');
-  expect(console.warn).toHaveBeenCalledWith(expect.stringContaining('Could not complete OMC setup'), failure.message);
-  expect(console.warn).toHaveBeenCalledWith(expect.stringContaining('oh-my-claudecode install'));
-  expect(console.log).not.toHaveBeenCalled();
-  expect(process.exit).not.toHaveBeenCalled();
 });

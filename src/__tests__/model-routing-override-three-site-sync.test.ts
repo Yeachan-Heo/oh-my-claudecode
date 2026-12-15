@@ -13,7 +13,7 @@ function extractOverrideBlock(source: string): string {
   return source.slice(start, end);
 }
 
-describe('MODEL ROUTING OVERRIDE message — three-site sync', () => {
+describe('MODEL ROUTING OVERRIDE message — two-site sync', () => {
   const ORIGINAL_ENV = { ...process.env };
 
   beforeEach(() => {
@@ -40,23 +40,16 @@ describe('MODEL ROUTING OVERRIDE message — three-site sync', () => {
     expect(bridgeBlock).toContain('MODEL ROUTING OVERRIDE');
   });
 
-  it('all three emission sites produce byte-equal override text', async () => {
+  it('the shared lib and the bridge produce byte-equal override text', async () => {
     process.env.CLAUDE_CODE_USE_BEDROCK = '1';
 
-    // Import the shared constant from the side-effect-free lib modules instead
-    // of the hook entrypoints (which call main() at load time). Both lib copies
-    // (scripts/lib/ and templates/hooks/lib/) are checked for mutual equality.
+    // Import the shared constant from the side-effect-free lib module instead
+    // of the hook entrypoints (which call main() at load time).
     const scriptsLibUrl = pathToFileURL(
       resolve(__dirname, '../../scripts/lib/model-routing-override-message.mjs'),
     ).href;
     const scriptsLibMod = await import(scriptsLibUrl);
     const scriptsSlice = extractOverrideBlock(scriptsLibMod.MODEL_ROUTING_OVERRIDE_MESSAGE);
-
-    const templateLibUrl = pathToFileURL(
-      resolve(__dirname, '../../templates/hooks/lib/model-routing-override-message.mjs'),
-    ).href;
-    const templateLibMod = await import(templateLibUrl);
-    const templateSlice = extractOverrideBlock(templateLibMod.MODEL_ROUTING_OVERRIDE_MESSAGE);
 
     const bridge = await import('../hooks/bridge.js');
     const result = await bridge.processHook('session-start', {
@@ -67,15 +60,13 @@ describe('MODEL ROUTING OVERRIDE message — three-site sync', () => {
     const bridgeBlock = extractOverrideBlock(parsed.message ?? '');
 
     expect(scriptsSlice).not.toBe('');
-    expect(templateSlice).not.toBe('');
     expect(bridgeBlock).not.toBe('');
 
-    // 3-way byte-equal (unconditional — no guard).
-    expect(templateSlice).toBe(scriptsSlice);
+    // Byte-equal (unconditional — no guard).
     expect(bridgeBlock).toBe(scriptsSlice);
 
-    // Prescriptive shape applied to all three.
-    for (const block of [scriptsSlice, templateSlice, bridgeBlock]) {
+    // Prescriptive shape applied to both.
+    for (const block of [scriptsSlice, bridgeBlock]) {
       expect(block).toMatch(
         /ANTHROPIC_DEFAULT_SONNET_MODEL|CLAUDE_CODE_BEDROCK_SONNET_MODEL|OMC_SUBAGENT_MODEL/,
       );
