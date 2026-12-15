@@ -190,7 +190,6 @@ export function createHook(config: HookConfig) {
 ## Dependencies
 
 ### Internal
-- `features/verification/` for verification protocol
 - `agents/` for spawning sub-agents
 
 ### External

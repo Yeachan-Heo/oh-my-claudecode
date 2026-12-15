@@ -103,40 +103,10 @@ describe('issue #4154 - Windows claude invocation fixes', () => {
     expect(isClaudeAvailableCode).not.toMatch(/shell:/);
   });
 
-  it('runAutoresearchSetupSession uses spawnSync with COMSPEC and stdin on Windows', async () => {
-    const autoresearchPath = fileURLToPath(
-      new URL('../../src/cli/autoresearch-setup-session.ts', import.meta.url)
-    );
-    const source = readFileSync(autoresearchPath, 'utf-8');
-
-    // Check that runAutoresearchSetupSession exists
-    expect(source).toContain('export function runAutoresearchSetupSession(');
-
-    // Find the function
-    const functionStart = source.indexOf('export function runAutoresearchSetupSession(');
-    const functionCode = source.slice(functionStart, functionStart + 2200);
-
-    // On Windows, should use spawnSync with COMSPEC
-    expect(functionCode).toContain('spawnSync(comspec');
-
-    // Should pass prompt via input (stdin), not as argument
-    expect(functionCode).toContain('input: prompt');
-
-    // Should have windowsVerbatimArguments: true
-    expect(functionCode).toContain('windowsVerbatimArguments: true');
-
-    // The command line should only include ['claude', '-p']
-    expect(functionCode).toContain("const commandLine = ['claude', '-p']");
-
-    // Should NOT have shell: true pattern
-    expect(functionCode).not.toMatch(/shell:/);
-  });
-
   it('verifies no problematic shell:true pattern with args in claude launches', async () => {
     const filesToCheck = [
       { path: '../../src/cli/launch.ts', name: 'launch.ts' },
       { path: '../../src/cli/tmux-utils.ts', name: 'tmux-utils.ts' },
-      { path: '../../src/cli/autoresearch-setup-session.ts', name: 'autoresearch-setup-session.ts' },
     ];
 
     for (const file of filesToCheck) {
@@ -181,41 +151,6 @@ describe('issue #4154 - Windows claude invocation fixes', () => {
 
     // Should have windowsVerbatimArguments: true in the spawnSync call
     expect(code).toContain('windowsVerbatimArguments: true');
-  });
-
-  it('verifies windowsVerbatimArguments in autoresearch-setup-session.ts', async () => {
-    const autoresearchPath = fileURLToPath(
-      new URL('../../src/cli/autoresearch-setup-session.ts', import.meta.url)
-    );
-    const source = readFileSync(autoresearchPath, 'utf-8');
-
-    const functionStart = source.indexOf('export function runAutoresearchSetupSession(');
-    const code = source.slice(functionStart, functionStart + 2200);
-
-    // Should have windowsVerbatimArguments: true in the spawnSync call
-    expect(code).toContain('windowsVerbatimArguments: true');
-  });
-
-  it('verifies autoresearch Windows path uses stdin for multi-line prompt', async () => {
-    const autoresearchPath = fileURLToPath(
-      new URL('../../src/cli/autoresearch-setup-session.ts', import.meta.url)
-    );
-    const source = readFileSync(autoresearchPath, 'utf-8');
-
-    // Check that Windows path uses stdin
-    expect(source).toContain('On Windows: pass prompt via stdin');
-    expect(source).toContain('input: prompt');
-
-    // The command line should only include ['claude', '-p']
-    expect(source).toContain("const commandLine = ['claude', '-p'].map(quoteForCmd)");
-
-    // Should NOT pass prompt as part of commandLine on Windows
-    const winBranch = source.slice(
-      source.indexOf("if (process.platform === 'win32')"),
-      source.indexOf('return spawnSync', source.indexOf("if (process.platform === 'win32')")) + 200
-    );
-    expect(winBranch).toContain('input: prompt');
-    expect(winBranch).not.toContain("['claude', '-p', prompt]");
   });
 
   it('verifies runClaudeDirect handles status 9009 (cmd.exe not found)', async () => {
