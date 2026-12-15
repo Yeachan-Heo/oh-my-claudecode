@@ -66,7 +66,7 @@ jobs:
         run: npm ci
 
       - name: Build TypeScript for runtime entrypoint tests
-        run: npx tsc
+        run: npx tsc -p tsconfig.build.json
 
       - name: Run functional tests
         run: npm test -- --run
@@ -262,6 +262,16 @@ jobs:
 
       - name: Build
         run: npm run build
+
+      - name: Smoke hook bridge in the freshly built CLI bundle
+        run: |
+          set -e
+          test "$(echo '{}' | env OMC_CLI_SKIP_PARSE=1 node bridge/cli.cjs --hook=stop-continuation)" = '{"continue":true}'
+          test "$(echo '{}' | env -u OMC_CLI_SKIP_PARSE CLAUDECODE=1 node bridge/cli.cjs --hook=stop-continuation)" = '{"continue":true}'
+          # Baseline on origin/dev bridge/cli.cjs is 2 lines. The hook path imports no SDK module, so the count must not grow.
+          sdk_refs=$(grep -c claude-agent-sdk bridge/cli.cjs || true)
+          echo "claude-agent-sdk references in bridge/cli.cjs: $sdk_refs"
+          test "$sdk_refs" -le 2
 
       - name: Verify bridge omits retired merge-readiness tools
         run: |

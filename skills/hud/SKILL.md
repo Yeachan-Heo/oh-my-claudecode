@@ -26,7 +26,7 @@ Note: All `~/.claude/...` paths in this guide respect `CLAUDE_CONFIG_DIR` when t
 
 ## Auto-Setup
 
-When you run `/oh-my-claudecode:hud setup`, or `/oh-my-claudecode:hud` while `${CLAUDE_CONFIG_DIR:-$HOME/.claude}/hud/omc-hud.mjs` does not exist, run the setup script below, then report its output and tell the user to restart Claude Code.
+Always run the setup script below for `/oh-my-claudecode:hud setup`. For plain `/oh-my-claudecode:hud`, check the config directory (`${CLAUDE_CONFIG_DIR:-$HOME/.claude}`). Run setup if `hud/omc-hud.mjs` is missing **or** `settings.json` is missing or has no `statusLine`. Check only whether the setting exists; do not print the settings file. After setup, report the script output and tell the user to restart Claude Code.
 
 **IMPORTANT**: Run the script. Do NOT write the wrapper or edit `settings.json` by hand.
 
@@ -93,6 +93,10 @@ When agents are running, the HUD shows detailed information on separate lines:
 | `bg:3/5` | Background task slots |
 | `todos:2/5` | Todo completion |
 | `jev:1 active 0 shadow` | Jev judgment points that run, and an open breaker; nothing while Jev is off |
+
+## Usage Limits
+
+The five-hour and weekly limit values come from the `rate_limits` field that Claude Code sends on stdin. When stdin has none, the HUD reads them from the usage API with the OAuth token. A token without the `user:profile` scope (for example a `claude setup-token` token in headless setups, `CLAUDE_CODE_OAUTH_TOKEN`) gets no data from that API, so those values stay blank unless stdin carries `rate_limits`.
 
 ## Color Coding
 

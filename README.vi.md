@@ -36,7 +36,7 @@ Nếu bạn chạy OMC qua `omc --plugin-dir <path>` hoặc `claude --plugin-dir
 
 <!-- TODO(i18n): verify translation -->
 
-**Bước 3: Xây một thứ gì đó**
+**Bước 3: Xây một thứ gì đó** (quy trình mặc định: Autopilot)
 ```
 autopilot: build a REST API for managing tasks
 ```
@@ -153,7 +153,7 @@ Nhiều chiến lược cho nhiều tình huống — từ điều phối dựa 
 | **Team (khuyến nghị)** | Pipeline chuẩn theo giai đoạn (`team-plan → team-prd → team-exec → team-verify → team-fix`) | Các tác tử phối hợp trên một danh sách nhiệm vụ chung |
 | **omc-teams** | Công nhân CLI tmux — tiến trình `claude`/`codex`/`gemini` thực trong pane chia | Tác vụ Codex/Gemini CLI; tạo theo yêu cầu, tắt khi xong |
 | **ccg** | Tri-model: Codex (phân tích) + Gemini (thiết kế) song song, Claude tổng hợp | Công việc backend+UI cần cả Codex và Gemini |
-| **Autopilot** | Thực thi tự động (một tác tử dẫn dắt) | Làm tính năng end-to-end với ít thao tác phụ |
+| **Autopilot (mặc định)** | Thực thi tự động (một tác tử dẫn dắt) | Làm tính năng end-to-end với ít thao tác phụ |
 | **Ultrawork** | Song song tối đa (không dùng team) | Sửa lỗi/refactor kiểu burst song song khi không cần Team |
 | **Ralph** | Chế độ bền bỉ với vòng lặp verify/fix | Tác vụ bắt buộc hoàn tất đầy đủ (không có hoàn thành một phần âm thầm) |
 | **Pipeline** | Xử lý tuần tự theo giai đoạn | Biến đổi nhiều bước cần thứ tự nghiêm ngặt |
@@ -271,13 +271,6 @@ Hành vi tag:
 ### Tích hợp OpenClaw
 
 Chuyển tiếp các sự kiện phiên Claude Code đến gateway [OpenClaw](https://openclaw.ai/) để kích hoạt phản hồi tự động và quy trình làm việc thông qua tác nhân OpenClaw của bạn.
-
-**Thiết lập nhanh (khuyến nghị):**
-
-```bash
-/oh-my-claudecode:configure-notifications
-# → Nhập "openclaw" khi được hỏi → chọn "OpenClaw Gateway"
-```
 
 **Thiết lập thủ công:** tạo `~/.claude/omc_config.openclaw.json`:
 

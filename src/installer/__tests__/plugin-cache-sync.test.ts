@@ -14,6 +14,7 @@ function writePayloadTree(root: string, version = '9.9.9-test'): void {
   mkdirSync(root, { recursive: true });
   writeFile(join(root, 'dist', 'lib', 'worktree-paths.js'), 'export const test = true;\n');
   writeFile(join(root, 'dist', 'hooks', 'skill-bridge.cjs'), 'console.log("skill bridge");\n');
+  writeFile(join(root, 'bin', 'omc'), "import '../bridge/cli.cjs';\n");
   writeFile(join(root, 'bridge', 'cli.cjs'), 'console.log("bridge");\n');
   writeFile(join(root, 'bridge', 'claude-md-coordinator.cjs'), 'console.log("CLAUDE.md coordinator");\n');
   writeFile(join(root, 'hooks', 'hooks.json'), '{}\n');

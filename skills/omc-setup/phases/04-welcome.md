@@ -1,8 +1,8 @@
 # Phase 4: Completion
 
-## Detect Upgrade from 2.x
+## Detect Upgrade
 
-Check if user has existing 2.x configuration:
+Read the previous setup metadata even on resume or `--force`. Step 2.4 leaves it intact until Mark Completion below. A config file alone is not evidence of an upgrade: Phase 2 can create one on a fresh install.
 
 ```bash
 CONFIG_DIR="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
@@ -11,10 +11,16 @@ case "$CONFIG_DIR" in
   "~/"*) CONFIG_DIR="$HOME/${CONFIG_DIR#\~/}" ;;
   "~\\"*) CONFIG_DIR="$HOME/${CONFIG_DIR#\~\\}" ;;
 esac
-ls "$CONFIG_DIR/commands/ralph-loop.md" 2>/dev/null
+if [ -f "$CONFIG_DIR/commands/ralph-loop.md" ]; then
+  echo "upgrade-2x"
+elif [ -f "$CONFIG_DIR/.omc-config.json" ]; then
+  node -e 'const { setupVersion, setupCompleted, pendingLegacyMigration } = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8").replace(/^\uFEFF/, "")); const legacy = pendingLegacyMigration === true || /^v?[2-4](\.|$)/.test(setupVersion) || (setupCompleted && (!setupVersion || setupVersion === "unknown")); console.log(legacy ? "legacy-setup" : "standard");' "$CONFIG_DIR/.omc-config.json"
+else
+  echo "standard"
+fi
 ```
 
-If found, this is an upgrade from 2.x. Set `IS_UPGRADE=true`.
+Set `IS_UPGRADE=true` only for `upgrade-2x` (the special 2.x welcome).
 
 ## Show Welcome Message
 
@@ -69,7 +75,9 @@ OMC CLI HELPERS (if installed):
 That's it! Just use Claude Code normally.
 ```
 
-### Retired in 5.0.0 (all users)
+### Retired in 5.0.0 (older configuration only)
+
+Show this section for `upgrade-2x` or `legacy-setup` from the Detect Upgrade output (`legacy-setup` covers any persisted `setupVersion` 2.x-4.x, so 4.x users see it, and includes migration the installer left pending). Skip it for `standard`.
 
 The following commands and keywords were removed in 5.0.0 and are not aliased:
 /ultrawork, /ultraqa, /ultrapilot, /swarm, /pipeline, /merge-readiness,

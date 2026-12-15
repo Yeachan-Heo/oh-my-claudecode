@@ -907,9 +907,11 @@ describe("Stop Hook Blocking Contract", () => {
     beforeEach(() => {
       tempDir = mkdtempSync(join(tmpdir(), "stop-hook-mjs-test-"));
       execSync("git init", { cwd: tempDir });
+      delete process.env.OMC_STATE_DIR;
     });
 
     afterEach(() => {
+      delete process.env.OMC_STATE_DIR;
       rmSync(tempDir, { recursive: true, force: true });
     });
 
@@ -1589,7 +1591,7 @@ describe("Stop Hook Blocking Contract", () => {
     });
 
 
-    it("returns continue: true when ultrawork is awaiting confirmation in cjs script", () => {
+    it("returns continue: true when ultrawork is awaiting confirmation in mjs script", () => {
       const sessionId = "ultrawork-awaiting-confirmation-cjs";
       const sessionDir = join(tempDir, ".omc", "state", "sessions", sessionId);
       mkdirSync(sessionDir, { recursive: true });
@@ -1612,7 +1614,7 @@ describe("Stop Hook Blocking Contract", () => {
       expect(output.decision).toBeUndefined();
     });
 
-    it("returns decision: block when autopilot awaiting_confirmation is stale in cjs script", () => {
+    it("returns decision: block when autopilot awaiting_confirmation is stale in mjs script", () => {
       const sessionId = "autopilot-stale-awaiting-confirmation-cjs";
       const sessionDir = join(tempDir, ".omc", "state", "sessions", sessionId);
       mkdirSync(sessionDir, { recursive: true });
@@ -1769,9 +1771,9 @@ describe("Stop Hook Blocking Contract", () => {
     });
   });
 
-  describe("persistent-mode.cjs script blocking contract", () => {
+  describe("persistent-mode.mjs script blocking contract (legacy cases)", () => {
     let tempDir: string;
-    const scriptPath = join(process.cwd(), "scripts", "persistent-mode.cjs");
+    const scriptPath = join(process.cwd(), "scripts", "persistent-mode.mjs");
 
     function runScript(
       input: Record<string, unknown>,
@@ -1835,7 +1837,7 @@ describe("Stop Hook Blocking Contract", () => {
       expect(output.reason).toContain("RALPH");
     });
 
-    it("does not block or echo the retired ultrawork prompt in cjs script", () => {
+    it("does not block or echo the retired ultrawork prompt in mjs script", () => {
       const sessionId = "ultrawork-cjs-no-original-task-echo";
       const sessionDir = join(tempDir, ".omc", "state", "sessions", sessionId);
       const longOriginalPrompt = "Cached original prompt should stay out of stop output. ".repeat(20);
@@ -1861,7 +1863,7 @@ describe("Stop Hook Blocking Contract", () => {
       expect(reason).toBe("");
     });
 
-    it("does not surface retired ultrawork cancel guidance in cjs script", () => {
+    it("does not surface retired ultrawork cancel guidance in mjs script", () => {
       const sessionId = "ultrawork-cjs-first-cancel-guidance";
       const sessionDir = join(tempDir, ".omc", "state", "sessions", sessionId);
       mkdirSync(sessionDir, { recursive: true });
@@ -1884,147 +1886,6 @@ describe("Stop Hook Blocking Contract", () => {
       expect(output.decision).toBeUndefined();
       expect(reason).not.toContain("[ULTRAWORK");
       expect(reason).not.toContain("/oh-my-claudecode:cancel");
-    });
-
-    it("uses current_phase when autopilot phase is missing in cjs script", () => {
-      const sessionId = "autopilot-current-phase-cjs";
-      const sessionDir = join(tempDir, ".omc", "state", "sessions", sessionId);
-      mkdirSync(sessionDir, { recursive: true });
-      writeFileSync(
-        join(sessionDir, "autopilot-state.json"),
-        JSON.stringify({
-          active: true,
-          current_phase: "execution",
-          session_id: sessionId,
-          reinforcement_count: 0,
-          last_checked_at: new Date().toISOString(),
-          started_at: new Date().toISOString(),
-          project_path: tempDir,
-        }),
-      );
-
-      const output = runScript({ directory: tempDir, sessionId });
-      expect(output.decision).toBe("block");
-      expect(String(output.reason || "")).toContain("[AUTOPILOT - Phase: execution]");
-      expect(String(output.reason || "")).not.toContain("unspecified");
-    });
-
-    it("allows terminal current_phase-only autopilot state in cjs script", () => {
-      const sessionId = "autopilot-current-phase-complete-cjs";
-      const sessionDir = join(tempDir, ".omc", "state", "sessions", sessionId);
-      mkdirSync(sessionDir, { recursive: true });
-      writeFileSync(
-        join(sessionDir, "autopilot-state.json"),
-        JSON.stringify({
-          active: true,
-          current_phase: "complete",
-          session_id: sessionId,
-          reinforcement_count: 0,
-          last_checked_at: new Date().toISOString(),
-          started_at: new Date().toISOString(),
-          project_path: tempDir,
-        }),
-      );
-
-      const output = runScript({ directory: tempDir, sessionId });
-      expect(output.continue).toBe(true);
-      expect(output.decision).toBeUndefined();
-    });
-
-    it("cleans orphaned unspecified autopilot routing echo state instead of reinforcing in cjs script", () => {
-      const sessionId = "autopilot-routing-echo-orphan-cjs";
-      const sessionDir = join(tempDir, ".omc", "state", "sessions", sessionId);
-      const autopilotPath = join(sessionDir, "autopilot-state.json");
-      mkdirSync(sessionDir, { recursive: true });
-      writeFileSync(
-        autopilotPath,
-        JSON.stringify({
-          active: true,
-          originalIdea: "[MAGIC KEYWORD: AUTOPILOT]",
-          session_id: sessionId,
-          started_at: new Date().toISOString(),
-          last_checked_at: new Date().toISOString(),
-          reinforcement_count: 0,
-        }),
-      );
-
-      const output = runScript({ directory: tempDir, sessionId });
-      expect(output.continue).toBe(true);
-      expect(output.decision).toBeUndefined();
-      expect(existsSync(autopilotPath)).toBe(false);
-    });
-
-    it("cleans slash autopilot execute routing echo state instead of reinforcing in cjs script", () => {
-      const sessionId = "autopilot-slash-routing-echo-orphan-cjs";
-      const sessionDir = join(tempDir, ".omc", "state", "sessions", sessionId);
-      const autopilotPath = join(sessionDir, "autopilot-state.json");
-      mkdirSync(sessionDir, { recursive: true });
-      writeFileSync(
-        autopilotPath,
-        JSON.stringify({
-          active: true,
-          original_prompt: "/oh-my-claudecode:autopilot execute",
-          session_id: sessionId,
-          started_at: new Date().toISOString(),
-          last_checked_at: new Date().toISOString(),
-          reinforcement_count: 0,
-        }),
-      );
-
-      const output = runScript({ directory: tempDir, sessionId });
-      expect(output.continue).toBe(true);
-      expect(output.decision).toBeUndefined();
-      expect(existsSync(autopilotPath)).toBe(false);
-    });
-
-    it("cleans expired autopilot state armed from a sanitized pasted-echo prompt in cjs script (#4250)", () => {
-      const sessionId = "autopilot-pasted-echo-sentinel-cjs";
-      const sessionDir = join(tempDir, ".omc", "state", "sessions", sessionId);
-      const autopilotPath = join(sessionDir, "autopilot-state.json");
-      mkdirSync(sessionDir, { recursive: true });
-      const armedAt = new Date(Date.now() - 10 * 60 * 1000).toISOString();
-      writeFileSync(
-        autopilotPath,
-        JSON.stringify({
-          active: true,
-          original_prompt: "(prompt omitted: pasted system echo)",
-          session_id: sessionId,
-          started_at: armedAt,
-          last_checked_at: armedAt,
-          reinforcement_count: 14,
-          awaiting_confirmation: true,
-          awaiting_confirmation_set_at: armedAt,
-        }),
-      );
-
-      const output = runScript({ directory: tempDir, sessionId });
-      expect(output.continue).toBe(true);
-      expect(output.decision).toBeUndefined();
-      expect(existsSync(autopilotPath)).toBe(false);
-    });
-
-    it("does not clear slash autopilot state once a real phase is present in cjs script", () => {
-      const sessionId = "autopilot-slash-active-phase-cjs";
-      const sessionDir = join(tempDir, ".omc", "state", "sessions", sessionId);
-      const autopilotPath = join(sessionDir, "autopilot-state.json");
-      mkdirSync(sessionDir, { recursive: true });
-      writeFileSync(
-        autopilotPath,
-        JSON.stringify({
-          active: true,
-          phase: "expansion",
-          original_prompt: "/oh-my-claudecode:autopilot execute",
-          session_id: sessionId,
-          started_at: new Date().toISOString(),
-          last_checked_at: new Date().toISOString(),
-          reinforcement_count: 0,
-          project_path: tempDir,
-        }),
-      );
-
-      const output = runScript({ directory: tempDir, sessionId });
-      expect(output.decision).toBe("block");
-      expect(existsSync(autopilotPath)).toBe(true);
     });
 
     it("ignores legacy local state when OMC_STATE_DIR is set", () => {
@@ -2051,115 +1912,6 @@ describe("Stop Hook Blocking Contract", () => {
 
       expect(output.continue).toBe(true);
       expect(output.decision).toBeUndefined();
-    });
-
-    it("returns continue: true for authentication error stop", () => {
-      const sessionId = "auth-error-cjs";
-      const sessionDir = join(tempDir, ".omc", "state", "sessions", sessionId);
-      mkdirSync(sessionDir, { recursive: true });
-      writeFileSync(
-        join(sessionDir, "ralph-state.json"),
-        JSON.stringify({
-          active: true,
-          iteration: 1,
-          max_iterations: 50,
-          session_id: sessionId,
-          started_at: new Date().toISOString(),
-          last_checked_at: new Date().toISOString(),
-        })
-      );
-
-      const output = runScript({
-        directory: tempDir,
-        sessionId,
-        stop_reason: "oauth_expired",
-      });
-      expect(output.continue).toBe(true);
-    });
-
-    it("returns continue: true for active ralph with pending background Bash task", () => {
-      const sessionId = "ralph-cjs-bg-bash-pending";
-      writeActiveRalphState(tempDir, sessionId);
-      writeRunningBackgroundTask(tempDir, sessionId);
-
-      const output = runScript({ directory: tempDir, sessionId });
-      expect(output.continue).toBe(true);
-      expect(output.decision).toBeUndefined();
-      expect(String(output.reason || "")).not.toContain("[RALPH LOOP");
-    });
-
-    it("returns continue: true for active ralph with pending scheduled wakeup", () => {
-      const sessionId = "ralph-cjs-wakeup-pending";
-      writeActiveRalphState(tempDir, sessionId);
-      writePendingScheduledWakeup(tempDir, sessionId);
-
-      const output = runScript({ directory: tempDir, sessionId });
-      expect(output.continue).toBe(true);
-      expect(output.decision).toBeUndefined();
-      expect(String(output.reason || "")).not.toContain("[RALPH LOOP");
-    });
-
-    it("returns continue: true for ScheduleWakeup-triggered stop", () => {
-      const sessionId = "scheduled-wakeup-cjs";
-      const sessionDir = join(tempDir, ".omc", "state", "sessions", sessionId);
-      mkdirSync(sessionDir, { recursive: true });
-      writeFileSync(
-        join(sessionDir, "ralph-state.json"),
-        JSON.stringify({
-          active: true,
-          iteration: 1,
-          max_iterations: 50,
-          session_id: sessionId,
-          started_at: new Date().toISOString(),
-          last_checked_at: new Date().toISOString(),
-        })
-      );
-
-      const output = runScript({
-        directory: tempDir,
-        sessionId,
-        stop_reason: "ScheduleWakeup",
-      });
-      expect(output.continue).toBe(true);
-    });
-
-    it("returns continue: true for active ralph with a running delegated subagent", () => {
-      const sessionId = "ralph-cjs-subagent-running";
-      writeActiveRalphState(tempDir, sessionId);
-      writeSubagentTrackingState(tempDir, sessionId, [
-        {
-          agent_id: "agent-cjs-running",
-          agent_type: "executor",
-          started_at: new Date().toISOString(),
-          parent_mode: "ralph",
-          status: "running",
-        },
-      ]);
-
-      const output = runScript({ directory: tempDir, sessionId });
-      expect(output.continue).toBe(true);
-      expect(output.decision).toBeUndefined();
-      expect(String(output.reason || "")).not.toContain("[RALPH LOOP");
-    });
-
-    it("returns decision: block for active ralph when the only delegated subagent has completed", () => {
-      // Negative control: a completed (non-running) subagent must NOT suppress
-      // the boulder — only an in-flight one does. Proves the gate has teeth.
-      const sessionId = "ralph-cjs-subagent-done";
-      writeActiveRalphState(tempDir, sessionId);
-      writeSubagentTrackingState(tempDir, sessionId, [
-        {
-          agent_id: "agent-cjs-done",
-          agent_type: "executor",
-          started_at: new Date(Date.now() - 60_000).toISOString(),
-          completed_at: new Date().toISOString(),
-          parent_mode: "ralph",
-          status: "completed",
-        },
-      ]);
-
-      const output = runScript({ directory: tempDir, sessionId });
-      expect(output.decision).toBe("block");
     });
 
     it("returns continue: true when skill state is active but delegated subagents are still running", () => {
@@ -2199,36 +1951,7 @@ describe("Stop Hook Blocking Contract", () => {
       expect(persisted.reinforcement_count).toBe(0);
     });
 
-    it("returns continue: true for critical transcript context when autopilot is active", () => {
-      const sessionId = "autopilot-critical-context-cjs";
-      const sessionDir = join(tempDir, ".omc", "state", "sessions", sessionId);
-      const transcriptPath = join(tempDir, "transcript.jsonl");
-      mkdirSync(sessionDir, { recursive: true });
-      writeFileSync(
-        join(sessionDir, "autopilot-state.json"),
-        JSON.stringify({
-          active: true,
-          phase: "execution",
-          session_id: sessionId,
-          reinforcement_count: 0,
-          last_checked_at: new Date().toISOString(),
-          started_at: new Date().toISOString(),
-        })
-      );
-      writeTranscriptWithContext(transcriptPath, 1000, 960);
-
-      const output = runScript({
-        directory: tempDir,
-        sessionId,
-        transcript_path: transcriptPath,
-        stop_reason: "end_turn",
-      });
-      expect(output.continue).toBe(true);
-      expect(output.decision).toBeUndefined();
-    });
-
-
-    it("omits cancel guidance for legacy autopilot state without a session id in cjs script", () => {
+    it("omits cancel guidance for legacy autopilot state without a session id in mjs script", () => {
       const stateDir = join(tempDir, ".omc", "state");
       mkdirSync(stateDir, { recursive: true });
       writeFileSync(
@@ -2251,7 +1974,7 @@ describe("Stop Hook Blocking Contract", () => {
       expect(output.reason).not.toContain('/oh-my-claudecode:cancel');
     });
 
-    it("leaves retired ultrawork state untouched in cjs script", () => {
+    it("leaves retired ultrawork state untouched in mjs script", () => {
       const sessionId = "ulw-complete-cjs";
       const sessionDir = join(tempDir, ".omc", "state", "sessions", sessionId);
       mkdirSync(sessionDir, { recursive: true });
@@ -2282,7 +2005,7 @@ describe("Stop Hook Blocking Contract", () => {
       expect(updatedState.deactivated_reason).toBeUndefined();
     });
 
-    it("fails open for unknown Team phase in cjs script", () => {
+    it("fails open for unknown Team phase in mjs script", () => {
       const sessionId = "team-phase-cjs";
       const sessionDir = join(tempDir, ".omc", "state", "sessions", sessionId);
       mkdirSync(sessionDir, { recursive: true });
@@ -2308,7 +2031,7 @@ describe("Stop Hook Blocking Contract", () => {
       [{ current_phase: "aborted" }, "ralplan-aborted-cjs"],
       [{ phase: "terminated" }, "ralplan-terminated-phase-cjs"],
       [{ status: "handoff:ralph" }, "ralplan-handoff-status-cjs"],
-    ])("allows stop for terminal ralplan state in cjs script: %s", (overrides, sessionId) => {
+    ])("allows stop for terminal ralplan state in mjs script: %s", (overrides, sessionId) => {
       const sessionDir = join(tempDir, ".omc", "state", "sessions", sessionId);
       mkdirSync(sessionDir, { recursive: true });
       writeFileSync(
@@ -2328,7 +2051,7 @@ describe("Stop Hook Blocking Contract", () => {
       expect(output.continue).toBe(true);
     });
 
-    it("ignores retired ultrawork reinforcement counts in cjs script", () => {
+    it("ignores retired ultrawork reinforcement counts in mjs script", () => {
       const sessionId = "ulw-max-reinforce-cjs";
       const sessionDir = join(tempDir, ".omc", "state", "sessions", sessionId);
       mkdirSync(sessionDir, { recursive: true });
@@ -2372,7 +2095,7 @@ describe("Stop Hook Blocking Contract", () => {
       expect(updatedState.deactivated_reason).toBeUndefined();
     });
 
-    it("applies Team circuit breaker in cjs script", () => {
+    it("applies Team circuit breaker in mjs script", () => {
       const sessionId = "team-breaker-cjs";
       const sessionDir = join(tempDir, ".omc", "state", "sessions", sessionId);
       mkdirSync(sessionDir, { recursive: true });
@@ -2425,17 +2148,16 @@ describe("Stop Hook Blocking Contract", () => {
       execSync("git init", { cwd: tempDir });
       delete process.env.OMC_STATE_DIR;
       // Stage the template the way the standalone installer does: template
-      // hook and lib, config-dir from scripts/lib, and the state-lock bridge
-      // that the installer provisions in place of the template's state-lock.mjs.
+      // hook, the shared helpers copied from scripts/lib, and the state-lock
+      // bridge that the installer provisions in place of the real state-lock.mjs.
       installRoot = mkdtempSync(join(tmpdir(), "stop-hook-template-install-"));
       const libDir = join(installRoot, "lib");
       mkdirSync(libDir, { recursive: true });
       scriptPath = join(installRoot, "persistent-mode.mjs");
       copyFileSync(join(process.cwd(), "templates", "hooks", "persistent-mode.mjs"), scriptPath);
-      for (const file of readdirSync(join(process.cwd(), "templates", "hooks", "lib"))) {
-        copyFileSync(join(process.cwd(), "templates", "hooks", "lib", file), join(libDir, file));
+      for (const file of readdirSync(join(process.cwd(), "scripts", "lib"))) {
+        copyFileSync(join(process.cwd(), "scripts", "lib", file), join(libDir, file));
       }
-      copyFileSync(join(process.cwd(), "scripts", "lib", "config-dir.mjs"), join(libDir, "config-dir.mjs"));
       provisionStandaloneStateLockBridge(process.cwd(), join(libDir, "state-lock.mjs"));
     });
 
