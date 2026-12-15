@@ -364,7 +364,7 @@ function omcRuHasHelpIntent(text, modeOffset = text.length) {
   if (explanation >= 0) {
     // A coordinated report after a work request is not its governing action.
     const before = text.slice(0, explanation);
-    const followsWork = modeOffset < explanation && /(?:\sи\s+|,\s*(?:(?:а\s+)?(?:затем|потом)\s+)?)$/u.test(before) && /[а-яё]ть(?!\p{L})/u.test(before);
+    const followsWork = modeOffset < explanation && /(?:\sи\s+|,\s*(?:а\s+)?)(?:(?:затем|потом)\s+)?$/u.test(before) && /[а-яё]ть(?!\p{L})/u.test(before);
     if (OMC_RU_POLITE_PATTERN.test(before) && !followsWork) return true;
   }
   // Comparing modes asks for help; comparing branches or files is work.
@@ -478,6 +478,7 @@ const INFORMATIONAL_CONTEXT_WINDOW = 80;
 const QUOTED_SPAN_PATTERN =
   /"[^"\n]{1,400}"|(?=')(?:(?<![\p{L}\p{N}])|(?<=(?<![\p{L}\p{N}_])(?:[NnEeUu]|[Rr][BbFfTt]?|[BbFfTt][Rr]?)))'(?:[^'\n]|(?<=\p{L})'(?=\p{L})){1,400}'(?![\p{L}\p{N}])|“[^”\n]{1,400}”|‘(?:[^’\n]|(?<=\p{L})’(?=\p{L})){1,400}’|«[^«»\n]+»/gu;
 const REFERENCE_META_PATTERNS = [
+  /(?<![\p{L}\p{N}_])в\s+(?:документации|инструкции|руководстве|статье|справке)\s+(?:написано|сказано|указано|говорится|рекомендуется)(?!\p{L})/iu,
   /\b(?:vs\.?|versus|compared\s+to|comparison|compare|article|blog\s+post|documentation|docs?|reference)\b/i,
   /(?:비교|차이|설명|정리|문서|자료|가이드|이\s*(?:글|비교|문서)는|블로그)/u,
   /\b(?:this\s+(?:article|comparison|guide|documentation|doc)|quoted|quote(?:d)?)\b/i,
@@ -632,7 +633,22 @@ function insideWrappedQuote(text, position) {
     const mask = new Uint8Array(text.length);
     // In-word apostrophes (Don't, Don’t) do not close single-quoted prose.
     // SQL and Python literal prefixes are not contractions.
-    for (const match of text.matchAll(/«[^«»]*»|“[^“”]*”|"[^"]*"|‘(?:[^‘’]|(?<=\p{L})’(?=\p{L}))*’|(?=')(?:(?<![\p{L}\p{N}])|(?<=(?<![\p{L}\p{N}_])(?:[NnEeUu]|[Rr][BbFfTt]?|[BbFfTt][Rr]?)))'(?:[^']|(?<=\p{L})'(?=\p{L}))*'(?![\p{L}\p{N}])/gu)) {
+    const quotes = /«[^«»]*»|“[^“”]*”|"[^"]*"|‘(?:[^‘’]|(?<=\p{L})’(?=\p{L}))*’|(?=')(?:(?<![\p{L}\p{N}])|(?<=(?<![\p{L}\p{N}_])(?:[NnEeUu]|[Rr][BbFfTt]?|[BbFfTt][Rr]?)))'/gu;
+    // Prefixed openers share the next non-word apostrophe. Cache even
+    // failed searches so each suffix is scanned at most once.
+    const delimiter = /(?<!\p{L})'|'(?!\p{L})/gu;
+    let next = -1;
+    let match;
+    while ((match = quotes.exec(text))) {
+      if (match[0] === "'") {
+        if (next < quotes.lastIndex) {
+          delimiter.lastIndex = quotes.lastIndex;
+          next = delimiter.exec(text)?.index ?? text.length;
+        }
+        if (next === text.length || /^[\p{L}\p{N}]/u.test(text.slice(next + 1, next + 3))) continue;
+        quotes.lastIndex = next + 1;
+        match[0] = text.slice(match.index, quotes.lastIndex);
+      }
       // The line matcher covers only 400 body characters plus delimiters.
       if (match[0].length <= 402 && !match[0].includes('\n')) continue;
       mask.fill(1, match.index, match.index + match[0].length);
@@ -1099,7 +1115,7 @@ function isInformationalKeywordContext(text, position, keywordLength, keywordTex
       const work = (requestLine === line
         ? line.slice(lineOffset + keywordLength).replace(/^\s*[:：]?\s*/u, '')
         : requestLine.trimStart()).replace(/^пожалуйста(?:\s*,\s*|\s+)/iu, '');
-      if (/^(?:auto[ -]?pilot|full auto|fullsend)$/i.test(keywordText) &&
+      if (/^(?:ralph|auto[ -]?pilot|full auto|fullsend)$/i.test(keywordText) &&
           AUTOPILOT_COMMAND_AFTER.test(` ${work}`) && !MULTILINGUAL_HELP_REQUEST_PATTERN.test(task) &&
           !ENGLISH_HELP_REQUEST_PATTERN.test(task)) return false;
       if (/^проверь(?:те)?(?![\p{L}\p{N}_])/iu.test(work) ||

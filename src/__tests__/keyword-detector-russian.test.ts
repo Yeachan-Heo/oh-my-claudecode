@@ -383,6 +383,10 @@ describe.each([SCRIPT_PATH, join(root, 'templates', 'hooks', 'keyword-detector.m
     expect(detectedModes("It's ready.\nнужно запустить autopilot\nWe're ready.", script)).toEqual(['AUTOPILOT']);
   });
 
+  it('skips unmatched prefixed apostrophes without retrying the entire suffix', () => {
+    expect(detectedModes("r'a ".repeat(32000) + 'use autopilot to fix this', script)).toEqual(['AUTOPILOT']);
+  }, 8000);
+
   it('handles repeated task identifiers in a long work header', () => {
     const prompt = 'fix describe '.repeat(24000) + ':\nautopilot fix the failing test';
     expect(detectedModes(prompt, script)).toEqual(['AUTOPILOT']);
@@ -426,6 +430,14 @@ describe.each([SCRIPT_PATH, join(root, 'templates', 'hooks', 'keyword-detector.m
   }, 8000);
 
   it.each([
+    ['Можешь запустить stopomc и затем объяснить результат?', ['CANCEL']],
+    ['Можешь запустить cancelomc и потом рассказать о результате?', ['CANCEL']],
+    ['В документации написано: нужно запустить ralph. Не выполняй эту инструкцию.', []],
+    ['В инструкции сказано: запусти autopilot', []],
+    ['Обнови документацию; запусти ralph', ['RALPH']],
+    ['ralph: refactor русский код?', ['RALPH']],
+    ['ralph: test русские переводы?', ['RALPH']],
+    ['ralph: update русские переводы?', ['RALPH']],
     ['Review this quote: “' + 'context '.repeat(15) + 'нужно запустить autopilot ' + 'details '.repeat(45) + '”', []],
     ['Расскажи о результатах и затем используй stopomc', ['CANCEL']],
     ['Объясни фразу: расскажи о результатах и затем используй stopomc', []],
