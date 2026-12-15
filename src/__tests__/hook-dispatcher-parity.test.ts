@@ -44,6 +44,15 @@ function directVsGated(skill: string) {
   };
 }
 
+function gatedParity(skill: string, redirected: string) {
+  return (script: unknown, dispatcher: unknown) => {
+    expect(script).toStrictEqual(contextOutput(expect.stringContaining(`[RALPLAN GATE] Redirecting ${skill} → ${redirected}`)));
+    expect(script).toStrictEqual(contextOutput(expect.stringContaining(`[MAGIC KEYWORD: ${redirected.toUpperCase()}]`)));
+    expect(dispatcher).toStrictEqual(contextOutput(expect.stringContaining(`[RALPLAN GATE] Redirecting ${skill} → ${redirected}`)));
+    expect(dispatcher).toStrictEqual(contextOutput(expect.stringContaining(`[MODE: ${redirected.toUpperCase()}]`)));
+  };
+}
+
 const expectedDivergences: Record<string, (script: unknown, dispatcher: unknown) => void> = {
   // Only the script explicitly suppresses output on quiet returns.
   'keyword-detector: plain prompt': quietOutput,
@@ -52,9 +61,10 @@ const expectedDivergences: Record<string, (script: unknown, dispatcher: unknown)
   'keyword-detector: OMC_JEV=off': quietOutput,
   'keyword-detector: OMC_JEV=task-size:active': quietOutput,
   'keyword-detector: OMC_JEV=skill-trigger:active': quietOutput,
-  // The script routes these prompts directly; the dispatcher requires scoping.
-  'keyword-detector: ralph keyword': directVsGated('ralph'),
+  // The script routes autopilot directly; the dispatcher requires scoping.
   'keyword-detector: autopilot keyword': directVsGated('autopilot'),
+  // Since #5506 both paths gate an underspecified ralph prompt to ralplan, but the script emits the full skill context.
+  'keyword-detector: ralph keyword': gatedParity('ralph', 'ralplan'),
   // Since #5430 neither path injects text for ultrathink (Claude Code handles it natively).
   'keyword-detector: ultrathink keyword': quietOutput,
 };
