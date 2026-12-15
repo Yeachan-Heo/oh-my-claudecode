@@ -36,7 +36,7 @@ Se você executar OMC via `omc --plugin-dir <path>` ou `claude --plugin-dir <pat
 
 <!-- TODO(i18n): verify translation -->
 
-**Passo 3: Crie algo**
+**Passo 3: Crie algo** (fluxo padrão: Autopilot)
 ```
 autopilot: build a REST API for managing tasks
 ```
@@ -153,7 +153,7 @@ Múltiplas estratégias para diferentes casos de uso — da orquestração com T
 | **Team (recommended)** | Pipeline canônico em estágios (`team-plan → team-prd → team-exec → team-verify → team-fix`) | Agentes coordenados trabalhando em uma lista de tarefas compartilhada |
 | **omc-teams** | Trabalhadores CLI tmux — processos reais `claude`/`codex`/`gemini` em painéis divididos | Tarefas Codex/Gemini CLI; criados sob demanda, encerrados ao terminar |
 | **ccg** | Tri-modelo: Codex (analítico) + Gemini (design) em paralelo, Claude sintetiza | Trabalho misto de backend+UI que precisa de Codex e Gemini |
-| **Autopilot** | Execução autônoma (um único agente líder) | Trabalho de feature ponta a ponta com cerimônia mínima |
+| **Autopilot (padrão)** | Execução autônoma (um único agente líder) | Trabalho de feature ponta a ponta com cerimônia mínima |
 | **Ultrawork** | Paralelismo máximo (sem Team) | Rajadas de correções/refatorações paralelas quando Team não é necessário |
 | **Ralph** | Modo persistente com loops de verify/fix | Tarefas que precisam ser concluídas por completo (sem parciais silenciosos) |
 | **Pipeline** | Processamento sequencial por estágios | Transformações em múltiplas etapas com ordenação rigorosa |

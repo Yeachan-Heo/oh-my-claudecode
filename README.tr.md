@@ -36,7 +36,7 @@ OMC'yi `omc --plugin-dir <path>` veya `claude --plugin-dir <path>` aracılığı
 
 <!-- TODO(i18n): verify translation -->
 
-**Adım 3: Bir şey oluşturun**
+**Adım 3: Bir şey oluşturun** (varsayılan iş akışı: Autopilot)
 
 ```
 autopilot: build a REST API for managing tasks
@@ -116,7 +116,7 @@ Farklı kullanım senaryoları için birden fazla strateji — Team destekli ork
 | Mod                           | Nedir                                                                                  | Kullanım Alanı                                                    |
 | ----------------------------- | -------------------------------------------------------------------------------------- | ----------------------------------------------------------------- |
 | **Team (önerilen)**           | Kanonik aşamalı pipeline (`team-plan → team-prd → team-exec → team-verify → team-fix`) | Paylaşılan görev listesinde çalışan koordineli ajanlar            |
-| **Autopilot**                 | Otonom yürütme (tek lider ajan)                                                        | Minimum törenle uçtan uca özellik geliştirme                      |
+| **Autopilot (varsayılan)**                 | Otonom yürütme (tek lider ajan)                                                        | Minimum törenle uçtan uca özellik geliştirme                      |
 | **Ultrawork**                 | Maksimum paralellik (Team olmadan)                                                     | Team gerekli olmadığında paralel düzeltme/yeniden düzenleme       |
 | **Ralph**                     | Verify/fix döngüleriyle kalıcı mod                                                     | Tamamen tamamlanması gereken görevler (sessiz kısmi sonuçlar yok) |
 | **Ecomode**                   | Token-verimli yönlendirme                                                              | Bütçe odaklı iterasyon                                            |

@@ -36,7 +36,7 @@
 
 <!-- TODO(i18n): verify translation -->
 
-**ステップ 3: 何か作ってみる**
+**ステップ 3: 何か作ってみる** (デフォルトのワークフロー: Autopilot)
 ```
 autopilot: build a REST API for managing tasks
 ```
@@ -152,7 +152,7 @@ Codex と Gemini の助言を一緒に確認するには、`/ask codex` と `/as
 |------|---------|------|
 | **Team（推奨）** | ステージ型パイプライン | 共有タスクリストで協力する Claude エージェント |
 | **omc-teams** | tmux CLI ワーカー | Codex/Gemini CLI タスク; オンデマンド起動、完了後終了 |
-| **Autopilot** | 自律実行 | 最小限のセレモニーで end-to-end 機能開発 |
+| **Autopilot (デフォルト)** | 自律実行 | 最小限のセレモニーで end-to-end 機能開発 |
 | **Ralph** | 粘り強いモード | 完全に完了させるべきタスク |
 | **Pipeline** | 逐次処理 | 厳密な順序が必要な多段階変換 |
 | **Swarm / Ultrapilot（レガシー）** | Team へルーティング | 既存ワークフローと古いドキュメント |

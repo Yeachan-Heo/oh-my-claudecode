@@ -28,7 +28,7 @@ _Don't learn Claude Code. Just use OMC._
 
 - [Claude Code](https://docs.anthropic.com/claude-code) CLI
 - Claude Max/Pro subscription OR Anthropic API key
-- [Node.js](https://nodejs.org/) 20 through 26 (see `engines` in `package.json`)
+- [Node.js](https://nodejs.org/) 20, 22, 23, 24, 25, or 26 (see `engines` in `package.json`)
 - `jq` (needed by `/omc-setup`)
 - `git`: run inside a git repository, or in a directory with an `.omc-workspace` marker; without one, SessionStart skips its state setup
 
@@ -286,7 +286,7 @@ Multiple strategies for different use cases — from Team-backed orchestration t
 | **Verify**                                               | Mode                           | Evidence-based completion checks until tests/build/lint/typecheck goals pass                                | Quality gates that need repeat diagnose/fix cycles                                                            |
 | **Claude Code `/goal`**                                  | Mode, native                   | Native Claude Code cross-turn goal loop                                                                     | One measurable session completion condition; not an OMC evidence ledger                                       |
 | **Artifact-only Ultragoal**                              | Mode                           | Durable goal/checkpoint/evidence artifacts without starting a loop                                          | Handoffs, audits, or unavailable/conflicting loop runtimes                                                    |
-| `/ralph` / `ralph`                                       | Slash skill, prompt trigger    | Persistence mode                                                                                            | Example: `/ralph "refactor auth"`                                                                             |
+| `/ralph` / `ralph: <task>`                               | Slash skill, prompt trigger    | Persistence mode                                                                                            | Example: `/ralph "refactor auth"`                                                                             |
 | `/ralplan` / `ralplan`                                   | Slash skill, prompt trigger    | Iterative planning consensus                                                                                | Example: `/ralplan "plan this feature"`                                                                        |
 | `/deep-interview`                                        | Slash skill                    | Socratic requirements clarification                                                                         | Example: `/deep-interview "vague idea"`                                                                        |
 | `deepsearch`                                             | Prompt trigger                 | Codebase-focused search routing                                                                             | Example: `deepsearch for auth middleware`                                                                     |
@@ -573,6 +573,7 @@ See `scripts/openclaw-gateway-demo.mjs` for a reference gateway that relays Open
 - **[Performance Monitoring](docs/PERFORMANCE-MONITORING.md)** - Agent tracking, debugging, and optimization
 - **[Model × Agent Compatibility Matrix](docs/agents/model-compatibility.md)** - Which model to pair with each agent (premium / balanced / budget presets)
 - **[Security Guide](SECURITY.md)** - Enterprise deployment and hardening
+- **Seminar materials** were removed from the package; the last version is at https://github.com/Yeachan-Heo/oh-my-claudecode/tree/8953fbddc26a09a730eb3c3d25f3906e85a40c41/seminar
 
 ---
 
@@ -593,7 +594,7 @@ OMC features like `omc team` and rate-limit detection require **tmux**:
 
 > **Windows users:** [psmux](https://github.com/marlocarlo/psmux) provides a native `tmux` binary for Windows with 76 tmux-compatible commands. No WSL required.
 >
-> **Windows Node.js version (provider spawns):** On Windows, **Node 22+ (or 21.7+)** is recommended for provider spawns. Node 20's libuv 1.46 may resolve bare-name child process executables from the current working directory, which can cause unexpected behavior. See [#4746](https://github.com/Yeachan-Heo/oh-my-claudecode/issues/4746) for details.
+> **Windows Node.js version (provider spawns):** On Windows, use a supported Node.js release **from 22 through 26** for provider spawns. Node 20's libuv 1.46 may resolve bare-name child process executables from the current working directory, which can cause unexpected behavior. See [#4746](https://github.com/Yeachan-Heo/oh-my-claudecode/issues/4746) for details.
 
 ### Optional: Multi-AI Orchestration
 
