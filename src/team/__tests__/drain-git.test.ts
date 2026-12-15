@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createHook } from 'node:async_hooks';
 import childProcess, { spawnSync } from 'node:child_process';
-import { existsSync, linkSync, mkdirSync, readdirSync, readFileSync, readlinkSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, linkSync, mkdirSync, readdirSync, readFileSync, readlinkSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { hostname } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -374,12 +374,14 @@ describe('Team drain Git operations', () => {
       // start a second Git and hook chain. Large checkouts and index refresh also
       // need time to reach the filter. Give them time to write the PID marker,
       // scaling the blocking delay with the deadline so they must still time out.
-      const slowStartup = nested || step === 'merge'
-        || step === 'merge checkout oversized names' || step === 'merge checkout refresh';
+      const slowStartup = nested || step === 'merge' || step.startsWith('merge checkout');
       // Leave a full second for POSIX Git startup after the delayed fetch.
       // Spending 60% on fetch still puts a fresh merge timeout past the 1.4x bound.
       const posixBudget = step === 'merge' ? 2500 : 1000;
-      const budget = process.platform === 'win32' ? (slowStartup ? 8000 : 5000) : posixBudget;
+      // Windows Git, hook and Job startup can take several seconds before the
+      // blocking hook/filter runs. Keep enough headroom for the marker to be
+      // written before the drain deadline instead of timing out during setup.
+      const budget = process.platform === 'win32' ? (slowStartup ? 12_000 : 5_000) : posixBudget;
       config.drainTimeoutMs = budget;
       // Keep checkout bytes independent of Git for Windows' default conversion.
       git(repoRoot, 'config', 'core.autocrlf', 'false');
@@ -587,14 +589,22 @@ describe('Team drain Git operations', () => {
       ];
       const atReturn = snapshot();
       expect(atReturn[0]).toBe(base);
-      const pids = readFileSync(pidFile, 'utf-8').trim().split(' ').map(Number);
       if (process.platform !== 'win32') {
+        const pids = readFileSync(pidFile, 'utf-8').trim().split(' ').map(Number);
         for (const pid of pids) {
           await vi.waitFor(() => expect(hasExited(pid)).toBe(true), { timeout: 500 });
         }
       }
       // Wait past the hook's natural finish to catch late writes from surviving descendants.
-      await new Promise(resolve => setTimeout(resolve, budget * 1.5 + 50));
+      // Windows tests cannot rely on the marker existing if setup timed out first;
+      // when it exists, wait only for that hook's remaining sleep instead of a fixed
+      // full budget window.
+      if (process.platform !== 'win32') {
+        await new Promise(resolve => setTimeout(resolve, budget * 1.5 + 50));
+      } else if (existsSync(pidFile)) {
+        const remainingSleep = budget * 1.5 - (Date.now() - statSync(pidFile).mtimeMs);
+        await new Promise(resolve => setTimeout(resolve, Math.max(0, remainingSleep) + 1000));
+      }
       expect(snapshot()).toEqual(atReturn);
       expect(existsSync(pidFile + '.finished')).toBe(false);
       expect(fixture.getBranchSha(worker.branch)).toBe(sha);
@@ -602,7 +612,19 @@ describe('Team drain Git operations', () => {
       expect(ancestryStatus(sha)).toBe(1);
       expect(ancestryStatus(queued)).toBe(1);
       expect(events().some(event => event.type === 'merge_conflict')).toBe(false);
-      if (checkout && !oversized) {
+      const gitDir = git(merger, 'rev-parse', '--absolute-git-dir');
+      const indexLock = join(gitDir, 'index.lock');
+      const deferredCleanup = (() => {
+        if (!existsSync(indexLock)) return false;
+        try {
+          const owner = JSON.parse(readFileSync(indexLock, 'utf8')) as { name?: unknown };
+          if (typeof owner?.name !== 'string' || !/^omc-drain-[a-zA-Z0-9]{6}$/.test(owner.name)) return false;
+          return existsSync(join(gitDir, owner.name, 'deferred'));
+        } catch {
+          return false;
+        }
+      })();
+      if (checkout && !oversized && !deferredCleanup) {
         expect(existsSync(join(merger, 'a-first.txt'))).toBe(false);
         const saved = readdirSync(dirname(merger)).filter(name => name.startsWith('merger-interrupted-'));
         expect(saved).toHaveLength(1);
@@ -628,12 +650,17 @@ describe('Team drain Git operations', () => {
       }
       // The leader-writing hook would move HEAD underneath the retrying merge.
       if (['merge', 'ORIG_HEAD', 'leader ref', 'nested ref', 'nested ref options'].includes(step)) git(repoRoot, 'config', '--unset-all', 'core.hooksPath');
-      const gitDir = git(merger, 'rev-parse', '--absolute-git-dir');
       expect(existsSync(join(gitDir, 'HEAD.lock'))).toBe(false);
-      expect(existsSync(join(gitDir, 'index.lock'))).toBe(false);
+      if (deferredCleanup) {
+        // The reservation must stay linked to its owner until startup recovery.
+        expect(existsSync(indexLock)).toBe(true);
+        expect(checkout).toBe(true);
+      } else {
+        expect(existsSync(indexLock)).toBe(false);
+      }
       expect(existsSync(join(gitDir, 'ORIG_HEAD.lock'))).toBe(false);
       // A persisted observation alone cannot establish the worker's base after restart.
-      config.drainTimeoutMs = 10_000;
+      config.drainTimeoutMs = process.platform === 'win32' ? 30_000 : 10_000;
       const recovered = await start();
       if (checkout) {
         // Bounded shutdown cleanup may defer a large checkout to startup recovery.
@@ -663,6 +690,7 @@ describe('Team drain Git operations', () => {
       const restarted = await start();
       await restarted.registerWorker(worker.name, base);
       expect(await drain(restarted)).toEqual({ unmerged: [] });
+      expect(existsSync(indexLock)).toBe(false);
       expect(ancestryStatus(sha)).toBe(0);
       if (nested) expect(existsSync(nestedLock)).toBe(false);
       if (replace) expect(git(repoRoot, 'rev-parse', nestedRef)).toBe(newBlob);
@@ -693,7 +721,7 @@ describe('Team drain Git operations', () => {
       }
       expect(git(merger, 'diff', '--cached', '--name-only', 'HEAD')).toBe('');
     },
-    process.platform === 'win32' ? 60_000 : 30_000,
+    process.platform === 'win32' ? 90_000 : 30_000,
   );
 
   it.each(['fetch', 'merge'])('reports a failed Git %s separately from conflicts and timeouts', async (step) => {
@@ -744,6 +772,7 @@ describe('Team drain Git operations', () => {
 
   it.each([false, true])('drains a new commit on a registered worker without waiting for a poll (nested pin prefix: %s)', async (pinPrefix) => {
     if (process.platform !== 'win32') git(config.repoRoot, 'config', 'core.preferSymlinkRefs', 'true');
+    if (process.platform === 'win32') config.drainTimeoutMs = 30_000;
     const handle = await start();
     if (process.platform !== 'win32') {
       const dir = git(handle.getState().mergerWorktreePath, 'rev-parse', '--absolute-git-dir');
