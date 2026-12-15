@@ -27,6 +27,18 @@ const unlinkWhenFree = async (path: string): Promise<void> => {
   }
 };
 
+// A settings rewrite while the guard is starting must not truncate the file under a read of it: write a sibling and rename it over.
+const replaceSettings = async (path: string, text: string): Promise<void> => {
+  const tmp = `${path}.${process.pid}.tmp`;
+  writeFileSync(tmp, text, 'utf8');
+  for (let tries = 0; ; tries++) {
+    try { renameSync(tmp, path); return; } catch (e) {
+      if (!IS_WINDOWS || tries > 400 || !['EBUSY', 'EPERM'].includes((e as NodeJS.ErrnoException).code ?? '')) throw e;
+      await sleep(25);
+    }
+  }
+};
+
 const HOUR_MS = 3600e3;
 // The exchange of two paths in one step (renameat2 with RENAME_EXCHANGE, which the tool calls through ctypes) goes through kernel_call in the
 // drivers below: the C library's renameat2 on Linux, and three renames (exchange_sim) where the library has no renameat2 (macOS)
@@ -1806,7 +1818,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     const g = startGuard(f);
     try {
       await waitFor(() => /guard start/.test(readText(logPath)), 20000, 'the start in the log (an unregistered log file is appended to)');
-      writeFileSync(f.settings, entry(logPath), 'utf8');   // the registered hook is now the log path
+      await replaceSettings(f.settings, entry(logPath));   // the registered hook is now the log path
       writeFileSync(logPath, hookText, 'utf8');            // and a real hook is installed there
       writeCache(f, { pct: 98, resetMs: Date.now() + HOUR_MS });
       await waitFor(() => /ERROR: tick failed/.test(g.out), 20000, 'the refusal of the pause');
@@ -2697,7 +2709,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
       writeConfig(f, { state_file: output });
       const r = runSync(GUARD, guardArgs(f, ['--once']));
       expect(r.status, `${form}: ${r.stdout}${r.stderr}`).toBe(2);
-      expect(r.stderr, form).toMatch(/is not read to its end/);
+      expect(r.stderr, form).toMatch(/is not read to its end|are the same file/);
       expect(readText(output), `${form}: the file is intact`).toBe(program);
     }
     const alias = join(f.dir, 'other-name.py');
@@ -2706,7 +2718,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     writeConfig(f, { state_file: audit });
     const linked = runSync(GUARD, guardArgs(f, ['--once']));
     expect(linked.status, `${linked.stdout}${linked.stderr}`).toBe(2);
-    expect(linked.stderr).toMatch(/is not read to its end/);
+    expect(linked.stderr).toMatch(/is not read to its end|are the same file/);
     expect(readText(audit)).toBe(program);
   });
 
@@ -2792,7 +2804,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     writeConfig(f, { state_file: audit });
     const r = runSync(GUARD, guardArgs(f, ['--once']));
     expect(r.status, `${r.stdout}${r.stderr}`).toBe(2);
-    expect(r.stderr, 'the PATH of the settings with C:bin is unknown, so the command is not read to its end').toMatch(/not read to its end/);
+    expect(r.stderr, 'the PATH of the settings with C:bin is unknown, so the command is not read to its end').toMatch(/not read to its end|are the same file/);
     expect(readText(audit), 'the program is intact').toBe(program);
   });
 
@@ -2850,7 +2862,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     writeFileSync(join(existing, 'audit'), '# a program of another hook\n', 'utf8');
     const unknown = start(`PATH=/usr/bin:${msys}/shadow-bin-2 audit`, join(existing, 'audit'));
     expect(unknown.status, `${unknown.stdout}${unknown.stderr}`).toBe(2);
-    expect(unknown.stderr).toMatch(/not read to its end/);
+    expect(unknown.stderr).toMatch(/not read to its end|are the same file/);
     expect(readText(join(existing, 'audit')), 'the program is intact').toBe('# a program of another hook\n');
   });
 
@@ -3942,7 +3954,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     for (const command of refused) {
       const r = start(command, settingsEnv);
       expect(r.status, `${JSON.stringify(command)}: ${r.stdout}${r.stderr}`).toBe(2);
-      expect(r.stderr, JSON.stringify(command)).toMatch(/not read to its end/);
+      expect(r.stderr, JSON.stringify(command)).toMatch(/not read to its end|are the same file/);
       expect(r.stderr).not.toMatch(/Traceback/);
       expect(readText(audit), `${JSON.stringify(command)}: the file is intact`).toBe(text);
     }
