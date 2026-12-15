@@ -35,7 +35,6 @@ SETTINGS_FILE="$CONFIG_DIR/settings.json"
 
 if [ -f "$SETTINGS_FILE" ]; then
   echo "Current settings.json found"
-  cat "$SETTINGS_FILE"
 else
   echo "No settings.json found - will create one"
 fi
@@ -150,7 +149,7 @@ SETTINGS_FILE="$CONFIG_DIR/settings.json"
 if jq empty "$SETTINGS_FILE" 2>/dev/null; then
   echo "settings.json: valid JSON"
 else
-  echo "ERROR: settings.json is invalid JSON! Restoring from backup..."
+  echo "ERROR: settings.json is invalid JSON! Restore it from a backup before continuing."
   exit 1
 fi
 
@@ -159,10 +158,6 @@ if jq -e '.env.CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS' "$SETTINGS_FILE" > /dev/nul
 else
   echo "WARNING: Agent teams env var not found in settings.json"
 fi
-
-echo ""
-echo "Final settings.json:"
-jq '.' "$SETTINGS_FILE"
 ```
 
 ### If User Chooses NO:
