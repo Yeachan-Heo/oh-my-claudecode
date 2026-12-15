@@ -1,11 +1,13 @@
 import { tmuxExecAsync, tmuxCmdAsync } from '../cli/tmux-utils.js';
 
+/** @deprecated No replacement; removal in the next major. */
 export interface LayoutStabilizerOptions {
   sessionTarget: string;
   leaderPaneId: string;
   debounceMs?: number;
 }
 
+/** @deprecated No replacement; removal in the next major. */
 export class LayoutStabilizer {
   private pending: NodeJS.Timeout | null = null;
   private running = false;
