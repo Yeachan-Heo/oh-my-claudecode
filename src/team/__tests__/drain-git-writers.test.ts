@@ -18,6 +18,39 @@ describe('Team drain Git helper writers', () => {
   });
   afterEach(cleanup);
 
+  it.skipIf(process.platform === 'win32')('passes absolute writer config to its validator', async () => {
+    const handle = await start();
+    await handle.registerWorker('worker-1');
+    await fixture.commitFile('worker-1', 'incoming.txt', 'incoming\n');
+    const executable = git(config.repoRoot, '-c', 'alias.locate=!command -v git', 'locate');
+    installGitHook('pre-merge-commit', `exec "${executable}" -c validation.expected=yes update-ref refs/heads/probe HEAD`);
+    const validator = installGitHook('reference-transaction', [
+      '[ "$1" = prepared ] && grep -q " refs/heads/probe$" || exit 0',
+      'exec git config --get validation.expected > "$0.value"',
+    ].join('\n'));
+    expect((await drain(handle)).unmerged).toEqual([]);
+    expect(readFileSync(validator + '.value', 'utf8')).toBe('yes\n');
+  });
+
+  it.skipIf(process.platform === 'win32')('honors an absolute alias target worktree veto', async () => {
+    const { repoRoot } = config;
+    const handle = await start();
+    await handle.registerWorker('worker-1');
+    await fixture.commitFile('worker-1', 'incoming.txt', 'incoming\n');
+    const other = fixture.workers[0].worktreePath;
+    const dir = git(other, 'rev-parse', '--absolute-git-dir');
+    const executable = git(repoRoot, '-c', 'alias.locate=!command -v git', 'locate');
+    installGitHook('pre-merge-commit', 'exec git record refs/heads/probe HEAD');
+    git(repoRoot, 'config', 'extensions.worktreeConfig', 'true');
+    git(repoRoot, 'config', 'alias.record', `!"${executable}" --git-dir="${dir}" --work-tree="${other}" update-ref`);
+    git(other, 'config', '--worktree', 'core.hooksPath', dir);
+    const validator = join(dir, 'reference-transaction');
+    writeFileSync(validator, '#!/bin/sh\ntouch "$0.ran"\nexit 1\n', { mode: 0o755 });
+    expect((await drain(handle)).unmerged).toHaveLength(1);
+    expect(existsSync(validator + '.ran')).toBe(true);
+    expect(git(repoRoot, 'for-each-ref', 'refs/heads/probe')).toBe('');
+  });
+
   it.skipIf(process.platform !== 'linux').each(['absolute', 'expiry', 'late-add'])('recovers locks from a blocked %s writer', async mode => {
     const { repoRoot, leaderBranch } = config;
     const merger = join(repoRoot, '..', 'blocked-merger');
@@ -98,6 +131,7 @@ describe('Team drain Git helper writers', () => {
     expect(existsSync(transaction + '.ready')).toBe(true);
     expect(existsSync(lock)).toBe(false);
     expect(existsSync(refLock)).toBe(false);
+    expect(existsSync(join(dir, 'HEAD.lock'))).toBe(false);
     expect(readFileSync(join(dir, 'index'))).toEqual(index);
     expect(readFileSync(join(other.worktreePath, 'README.md'), 'utf8')).toBe('nested commit\n');
     expect(git(other.worktreePath, 'rev-parse', 'HEAD')).toBe(base);

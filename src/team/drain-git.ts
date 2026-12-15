@@ -23,7 +23,7 @@ function remaining(deadline: number): number {
   return ms;
 }
 
-function recoverDrainIndex(scratch: string, dir: string, activeMerger?: string, deadline = Infinity): void {
+function recoverDrainIndex(scratch: string, dir: string, activeMerger: string | undefined, deadline: number): void {
   // An interrupted drain from a private Git directory may still have its
   // split-index backing files there. New drains use the worktree's own files.
   for (const entry of readdirSync(scratch, { withFileTypes: true })) {
@@ -434,7 +434,7 @@ export function createDrainGit(deadline: number, mergerPath: string, leaderRef: 
     try {
       const { status, stdout } = process.platform === 'win32'
         ? await (windows ??= startWindowsDrainGit(env)).run(cwd, argv, input, indexDir)
-        : await runPosix(cwd, argv, input, indexDir, args[0] === 'fetch' ? proxy?.bin : undefined, proxy ? scratch : indexDir);
+        : await runPosix(cwd, argv, input, indexDir, proxy?.bin, proxy ? scratch : indexDir);
       if (cleanup.exhausted || Date.now() >= deadline) throw new DrainTimeout();
       if (status !== 0) {
         throw Object.assign(new Error(`git ${args[0]} exited ${status}`), { status, stdout });
@@ -613,7 +613,8 @@ exec git "$@"`;
         linkSync(join(scratch, 'owner'), join(scratch, 'deferred'));
         return;
       }
-      recoverDrainIndex(scratch, dir, mergerPath);
+      // Bound the whole journal walk, not just the Git index probe.
+      recoverDrainIndex(scratch, dir, mergerPath, Date.now() + 200);
     } catch (error) {
       // Git has stopped. Hand the intact reservation to startup recovery,
       // even if another drain starts in the same long-lived runtime.

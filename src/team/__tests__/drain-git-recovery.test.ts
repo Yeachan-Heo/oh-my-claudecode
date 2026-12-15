@@ -242,7 +242,7 @@ describe('Team drain Git POSIX crash recovery', () => {
     }
   });
 
-  it('recovers a deferred checkout journal in the same process after repairing its index', async () => {
+  it.each(['corrupt index', 'cleanup timeout'])('recovers a deferred checkout journal in the same process after %s', async reason => {
     const handle = await start();
     const merger = handle.getState().mergerWorktreePath;
     await drain(handle);
@@ -261,9 +261,12 @@ describe('Team drain Git POSIX crash recovery', () => {
       index = readFileSync(join(scratch, 'index'));
       writeFileSync(join(scratch, 'checkout.json'), JSON.stringify({ base, candidates: ['new.txt'] }));
       writeFileSync(candidate, contents);
-      writeFileSync(join(scratch, 'index'), 'corrupt index');
+      if (reason === 'corrupt index') writeFileSync(join(scratch, 'index'), 'corrupt index');
     } finally {
-      await session.dispose();
+      let now = Date.now();
+      const clock = vi.spyOn(Date, 'now');
+      if (reason === 'cleanup timeout') clock.mockImplementation(() => now += 1000);
+      try { await session.dispose(); } finally { clock.mockRestore(); }
     }
 
     try {
@@ -273,7 +276,8 @@ describe('Team drain Git POSIX crash recovery', () => {
       });
       expect(readFileSync(candidate, 'utf8')).toBe(contents);
     } finally {
-      writeFileSync(join(scratch, 'index'), index);
+      if (reason === 'corrupt index') writeFileSync(join(scratch, 'index'), index);
+      else expect(readFileSync(join(scratch, 'index'))).toEqual(index);
     }
 
     recoverDrainReservation(dir, ref);

@@ -15,7 +15,7 @@ export function installDrainHooks(common: string, hooks: string, scratch: string
   const gitdir = (dir: string) => dir.split(sep).join('/').replace(/[\\*?[]/g, '\\$&');
   const scope = join(scratch, 'scope.config');
   const include = (dir: string) => `[includeIf ${JSON.stringify(`gitdir:${dir}`)}]\npath = hooks.config\n`;
-  // Filters inherit command configuration but not the hook PATH shim.
+  // Absolute children inherit command configuration without the PATH shim.
   // Match the same store for both paths without redirecting foreign hooks.
   writeFileSync(scope, include(gitdir(common)) + include(`${gitdir(common)}/worktrees/*`));
   // Nested writers need the same maintenance exclusion as direct fetch/merge:
@@ -314,6 +314,12 @@ exec git "$@"
       ${operationRefs.join('|')}) pin "$writer_dir/$name.lock" "$pseudo_prefix$name-pin" ;;
       refs/*)
         target=$name
+        # A commit through symbolic HEAD can report just its branch in
+        # prepared while holding both locks in the linked checkout.
+        if [ "\${GIT_TRACE2_PARENT_NAME##*/}" = commit ] &&
+           [ "$(git symbolic-ref -q HEAD)" = "$name" ]; then
+          pin "$writer_dir/HEAD.lock" "\${pseudo_prefix}HEAD-pin"
+        fi
         case "$name" in
           refs/bisect/*|refs/worktree/*|refs/rewritten/*) target="$private_prefix$name" ;;
         esac
@@ -368,11 +374,10 @@ if [ "$OMC_DRAIN_NESTED" = 1 ]; then
   before=\${GIT_CONFIG_PARAMETERS%\\'omc.${marker}-begin\\'*}
   after=\${GIT_CONFIG_PARAMETERS#*\\'omc.${marker}-end\\'=\\'true\\'}
   export GIT_CONFIG_PARAMETERS="$before$after"
-elif [ "$OMC_DRAIN_IN_HOOK" = 1 ]; then
-  # Absolute Git children inherit the include but can append their own -c.
-  ${stripScope}
 else
-  export GIT_CONFIG_PARAMETERS="$OMC_DRAIN_PARENT_CONFIG"
+  # Filters and absolute Git children can append their own -c overrides.
+  # Remove only our include, preserving the executing writer's config.
+  ${stripScope}
 fi
 # Only the executing writer knows where a shell alias ultimately landed.
 if [ "$OMC_DRAIN_NESTED" = 1 ] || [ "$OMC_DRAIN_IN_HOOK" = 1 ] ||

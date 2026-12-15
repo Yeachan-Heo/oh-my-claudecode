@@ -89,7 +89,9 @@ public static class DrainJob {
                                     if (!GetFileInformationByHandle(copy, out owned) || !Same(expected, owned)) continue;
                                     // Link the proven file object, not the pathname: replacement
                                     // between validation and linking must never pin a foreign lock.
-                                    IntPtr linkHandle = ReOpenFile(copy, 0x10000, 7, 0);
+                                    // Git's exclusive CRT open need not share DELETE access.
+                                    // FileLinkInformation requires no extra access rights.
+                                    IntPtr linkHandle = ReOpenFile(copy, 0, 7, 0);
                                     if (linkHandle == new IntPtr(-1)) return;
                                     try {
                                         string nativePin = pin.StartsWith(@"\\") ? @"\??\UNC\" + pin.Substring(2) : @"\??\" + pin;
