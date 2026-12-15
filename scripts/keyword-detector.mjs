@@ -1147,7 +1147,7 @@ function hasExplicitAutopilotInvocationContext(text, position, keywordLength, ke
   const colonBreak = requirement.search(/:(?=\s|$)/);
   const creationClause = colonBreak === -1 ? requirement : requirement.slice(0, colonBreak);
   const sentenceSource = creation
-    ? text.slice(0, position + keywordLength) + creationClause.replace(QUOTED_SPAN_PATTERN, span => 'x'.repeat(span.length))
+    ? text.slice(0, lineStart) + (text.slice(lineStart, position + keywordLength) + creationClause).replace(QUOTED_SPAN_PATTERN, span => 'x'.repeat(span.length))
     : text;
   AUTOPILOT_SENTENCE_END.lastIndex = position + keywordLength;
   const sentenceEnd = AUTOPILOT_SENTENCE_END.exec(sentenceSource);

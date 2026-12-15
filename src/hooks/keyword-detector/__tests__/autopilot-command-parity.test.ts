@@ -136,6 +136,7 @@ const COMMANDS = [
   '1. What I need is for you to build me a CLI for invoices.',
   'What I need is for you to build me a CLI for invoices.',
   'Based on commit abc1234 build me a CLI for invoices.',
+  'Implement this request: "build me a dashboard with heading What changed?"',
   // Parenthesized clause tests: keyword outside parens
   'autopilot fix the parser (why it fails)',
   'Use autopilot to implement error handling (what to do on timeout)',
