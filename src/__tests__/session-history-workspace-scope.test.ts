@@ -343,6 +343,22 @@ describe('workspace-only session history', () => {
     expectNoForeignReads();
   });
 
+  it('keeps POSIX backslash paths distinct in the workspace ownership cache', async () => {
+    const nestedPath = join(active, 'src\\deep');
+    if (process.platform === 'win32') {
+      expect(normalized(nestedPath)).toBe(normalized(join(active, 'src', 'deep')));
+      return;
+    }
+    fs.mkdirSync(nestedPath);
+    fs.mkdirSync(join(nestedPath, '.git'));
+    transcript(join(active, 'src', 'deep'), 'owned-child');
+    const foreign = transcript(nestedPath, 'nested-repository', active);
+    canaries.push(foreign);
+    foreignDirs.push(dirname(foreign));
+    expect((await search()).results.map(result => result.sessionId)).toEqual(['owned-child']);
+    expectNoForeignReads();
+  });
+
   it.each(['home', 'workspace'])('does not infer artifact ownership at a shared %s root', async kind => {
     if (kind === 'home') {
       vi.stubEnv('HOME', active);
