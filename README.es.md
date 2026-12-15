@@ -495,7 +495,7 @@ export OMC_JEV_TIMEOUT_MS="2000"               # Timeout por llamada (por defect
 - `active`: la respuesta de Jev anula a la heurística; añade latencia (acotada por `OMC_JEV_TIMEOUT_MS`)
 - `off`: no se envían consultas a Jev (cero salida de datos)
 
-Jev decide el disparo de habilidades, el enrutamiento de modelos, la continuación de bucles, la poda de contexto, el dimensionamiento de tareas y los veredictos de finalización. Ante un timeout, un error HTTP o un fallo de análisis, el modo activo degrada a la heurística sin bloquear. Por defecto no sale ningún dato: sin `OMC_JEV` ni `OMC_JEV_PROFILE`, no se envía nada a la API, aunque haya clave. Consulta **[Jev Judgment Points](docs/HOOKS.md#jev-judgment-points)** en HOOKS.md para la referencia completa de configuración y el registro de puntos.
+Jev decide el disparo de habilidades, el enrutamiento de modelos, la continuación de bucles, la poda de contexto, el dimensionamiento de tareas y los veredictos de finalización. Ante un timeout, un error HTTP o un fallo de análisis, el modo activo degrada a la heurística sin bloquear. Por defecto no sale ningún dato: sin `OMC_JEV` ni `OMC_JEV_PROFILE`, no se envía nada a la API, aunque haya clave. Consulta **[Jev Judgment Points](docs/JEV.md#jev-judgment-points)** en JEV.md para la referencia completa de configuración y el registro de puntos.
 
 ### Etiquetas de notificación (Telegram/Discord/Slack)
 
@@ -523,13 +523,6 @@ Comportamiento de etiquetas:
 ### Integración con OpenClaw
 
 Reenvía eventos de sesión de Claude Code a un gateway de [OpenClaw](https://openclaw.ai/) para habilitar respuestas automatizadas y flujos de trabajo a través de tu agente OpenClaw.
-
-**Configuración rápida (recomendado):**
-
-```bash
-/oh-my-claudecode:configure-notifications
-# → Escribe "openclaw" cuando se te solicite → elige "OpenClaw Gateway"
-```
 
 **Configuración manual:** crea `~/.claude/omc_config.openclaw.json`:
 

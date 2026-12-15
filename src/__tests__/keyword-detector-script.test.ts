@@ -361,6 +361,35 @@ describe('keyword-detector.mjs mode-message dispatch', () => {
   });
 
   it.each([
+    'When you are ready, build me a CLI for invoices.',
+    'When ready build me a CLI for invoices.',
+    'What I need is for you to build me a CLI for invoices.',
+    '- When you are ready, build me a CLI for invoices.',
+    '1. What I need is for you to build me a CLI for invoices.',
+    'Where possible, build me a CLI for invoices.',
+    'Based on commit abc1234 build me a CLI for invoices.',
+    'Implement this request: "When ready build me a CLI for invoices."',
+    'Implement this request: (When ready build me a CLI for invoices.)',
+  ])('activates autopilot for the creation request "%s" in both shipped hooks', (prompt) => {
+    for (const detectorPath of [SCRIPT_PATH, TEMPLATE_PATH]) {
+      const output = runKeywordDetector(prompt, process.cwd(), 'session-5417-creation', {}, detectorPath);
+      expect(output.hookSpecificOutput?.additionalContext ?? '').toContain('[MAGIC KEYWORD: AUTOPILOT]');
+    }
+  });
+
+  it.each([
+    'When you are ready, should I build me a CLI for invoices',
+    'When do I build me a CLI for invoices?',
+    'Where possible, should I build me a CLI for invoices?',
+    'Implement this request: "When do I build me a CLI for invoices?"',
+  ])('keeps the conditional question "%s" out of autopilot in both shipped hooks', (prompt) => {
+    for (const detectorPath of [SCRIPT_PATH, TEMPLATE_PATH]) {
+      const output = runKeywordDetector(prompt, process.cwd(), 'session-5417-conditional-question', {}, detectorPath);
+      expect(output.hookSpecificOutput?.additionalContext ?? '').not.toContain('[MAGIC KEYWORD: AUTOPILOT]');
+    }
+  });
+
+  it.each([
     'Fix the cron first.\nautopilot: waiting for a task',
     'Fix the cron first.\nautopilot: complete',
     'Fix the cron first.\nautopilot test suite is red',
@@ -1066,6 +1095,43 @@ diff --git a/a b/b
     expect(output.continue).toBe(true);
     expect(context).toContain('[MAGIC KEYWORD: AUTOPILOT]');
     expect(existsSync(join(cwd, '.omc', 'state', 'sessions', sessionId, 'autopilot-state.json'))).toBe(true);
+  });
+
+  // The creation phrases go through the explicit autopilot gate: a question or a quoted example does not start it.
+  it.each<[string, boolean]>([
+    ['what if you build me an app for invoices?', false],
+    ['the docs say "build me an app for invoices" is an example', false],
+    ['build me an app for invoices', true],
+    ['Do build me a CLI to list local files.', true],
+    ['Do me a favor and build me a CLI for invoices.', true],
+    ['Do you build me a CLI for invoices', false],
+    ['I want a dashboard with the heading "What changed?"', true],
+    ['Build me a CLI with the prompt “Ready?”', true],
+    ['Build me a CLI with the prompt “Ready?” or not?', false],
+    ['what if you make me a tool for invoices?', false],
+    ['the docs say "make me a tool for invoices" is an example', false],
+    ['make me a tool for invoices', true],
+    ['what if I want a dashboard for invoices?', false],
+    ['the docs say "I want a dashboard for invoices" is an example', false],
+    ['I want a dashboard for invoices', true],
+    ['what if I want an api for invoices?', false],
+    ['the docs say "I want an api for invoices" is an example', false],
+    ['I want an api for invoices', true],
+    ['Thanks. Now build me an app for invoices.', true],
+    ['Thanks. Now I want a dashboard for invoices', true],
+    ['Build me a CLI: it should list local files.', true],
+    ['Build me a CLI: should it support local files?', true],
+    ['I want a dashboard: the data comes from Postgres.', true],
+    ['Thanks. Now build me a CLI: it should list local files.', true],
+    ['Thanks. Now build me a CLI: should it support local files?', true],
+    ['Build me a CLI, should it support local files?', false],
+    ['Implement this request: "build me an app for invoices".', true],
+  ])('starts autopilot for "%s" only when the phrase is the command (expected %s)', (prompt, expected) => {
+    for (const detectorPath of [SCRIPT_PATH, TEMPLATE_PATH]) {
+      const output = runKeywordDetector(prompt, process.cwd(), 'session-build-me-gate', {}, detectorPath);
+      const context = output.hookSpecificOutput?.additionalContext ?? '';
+      expect(context.includes('[MAGIC KEYWORD: AUTOPILOT]')).toBe(expected);
+    }
   });
 
   // Regression (issue #3380): a keyword quoted inside reported/example text
@@ -1777,4 +1843,82 @@ describe.each([
     expect(autopilotActivated(prompt)).toBe(false);
     expect(Date.now() - started).toBeLessThan(3000);
   });
+});
+
+// One prompt per row of the Magic Keywords table in docs/REFERENCE.md, in table order:
+// [phrase, matched by the plugin detector only, prompt, marker the detector must emit].
+const MAGIC_KEYWORD_CASES: Array<[phrase: string, pluginOnly: boolean, prompt: string, marker: string]> = [
+  ['autopilot <command>', false, 'use autopilot to fix bug in payments', '[MAGIC KEYWORD: AUTOPILOT]'],
+  ['build me', false, 'build me an app for invoices', '[MAGIC KEYWORD: AUTOPILOT]'],
+  ['I want a', false, 'I want a dashboard for invoices', '[MAGIC KEYWORD: AUTOPILOT]'],
+  ['handle it all', true, 'handle it all for the release', '[MAGIC KEYWORD: AUTOPILOT]'],
+  ['end to end', true, 'fix the login end to end', '[MAGIC KEYWORD: AUTOPILOT]'],
+  ['e2e this', true, 'e2e this checkout flow', '[MAGIC KEYWORD: AUTOPILOT]'],
+  ['deslop', false, 'deslop this file', '[MAGIC KEYWORD: AI-SLOP-CLEANER]'],
+  ['anti-slop', false, 'anti-slop this file', '[MAGIC KEYWORD: AI-SLOP-CLEANER]'],
+  ['ralph: <task>', false, 'run ralph on issue in parser module', '[MAGIC KEYWORD: RALPH]'],
+  ['ralplan', false, 'ralplan fix issue #2053', '[MAGIC KEYWORD: RALPLAN]'],
+  ['deep interview', false, 'deep interview me about requirements', '[MAGIC KEYWORD: DEEP-INTERVIEW]'],
+  ['ouroboros', false, 'use ouroboros to clarify requirements', '[MAGIC KEYWORD: DEEP-INTERVIEW]'],
+  ['deepsearch', false, 'deepsearch the codebase for keyword dispatch', '<search-mode>'],
+  ['search the codebase', false, 'search the codebase for keyword dispatch', '<search-mode>'],
+  ['find in codebase', false, 'find in codebase the retry logic', '<search-mode>'],
+  ['deepanalyze', false, 'deepanalyze the subsystem', '<analyze-mode>'],
+  ['deep-analyze', false, 'deep-analyze this subsystem', '<analyze-mode>'],
+  ['tdd', false, 'tdd fix the failing test', '<tdd-mode>'],
+  ['test first', false, 'test first the parser', '<tdd-mode>'],
+  ['red green', false, 'red green the parser', '<tdd-mode>'],
+  ['code review', false, 'code review this diff', '<code-review-mode>'],
+  ['review code', false, 'review code in this diff', '<code-review-mode>'],
+  ['security review', false, 'security review this auth flow', '<security-review-mode>'],
+  ['review security', false, 'review security of this auth flow', '<security-review-mode>'],
+  ['cancelomc', false, 'cancelomc', '[MAGIC KEYWORD: CANCEL]'],
+  ['stopomc', false, 'stopomc', '[MAGIC KEYWORD: CANCEL]'],
+];
+
+/** Rows of the Magic Keywords table: each backticked phrase in the first column; a dagger marks a plugin-only phrase. */
+function magicKeywordRowsOf(reference: string): Array<{ phrase: string; pluginOnly: boolean }> {
+  const section = reference.split('\n## Magic Keywords\n')[1]?.split('\n### ')[0] ?? '';
+  return section
+    .split('\n')
+    .filter((line) => line.startsWith('|'))
+    .flatMap((line) => [...(line.split('|')[1] ?? '').matchAll(/`([^`]+)`(†)?/g)])
+    .map((match) => ({ phrase: match[1], pluginOnly: match[2] === '†' }));
+}
+
+describe('Magic Keywords table in docs/REFERENCE.md', () => {
+  const reference = readFileSync(join(root, 'docs', 'REFERENCE.md'), 'utf-8');
+  const claudeMd = readFileSync(join(root, 'docs', 'CLAUDE.md'), 'utf-8');
+
+  it('lists exactly the phrases the cases cover, marking the plugin-only ones', () => {
+    expect(magicKeywordRowsOf(reference)).toEqual(
+      MAGIC_KEYWORD_CASES.map(([phrase, pluginOnly]) => ({ phrase, pluginOnly })),
+    );
+  });
+
+  it('keeps the trigger words listed in docs/CLAUDE.md inside the table', () => {
+    const line = claudeMd.split('\n').find((text) => text.startsWith('Keyword triggers:')) ?? '';
+    // The reference includes argument notation; CLAUDE.md quotes only the trigger.
+    // docs/CLAUDE.md keeps ultrathink until the coordinated bridge refresh; #5430 removed it from the reference and detector.
+    const removedFromDetector = new Set(['ultrathink']);
+    const phrases = magicKeywordRowsOf(reference).map(({ phrase }) => phrase.replace(/ <command>$/, ''));
+    const quoted = [...line.matchAll(/"([^"]+)"/g)].map((match) => match[1]);
+    expect(quoted.length).toBeGreaterThan(0);
+    for (const trigger of quoted) {
+      if (!removedFromDetector.has(trigger)) expect(phrases).toContain(trigger);
+    }
+  });
+
+  it.each(MAGIC_KEYWORD_CASES)('"%s" emits its marker on the plugin detector', (_phrase, _pluginOnly, prompt, marker) => {
+    const output = runKeywordDetector(prompt);
+    expect(output.hookSpecificOutput?.additionalContext ?? '').toContain(marker);
+  });
+
+  it.each(MAGIC_KEYWORD_CASES.filter(([, pluginOnly]) => !pluginOnly))(
+    '"%s" emits its marker on the template detector',
+    (_phrase, _pluginOnly, prompt, marker) => {
+      const output = runKeywordDetector(prompt, process.cwd(), 'session-keyword-table', {}, TEMPLATE_PATH);
+      expect(output.hookSpecificOutput?.additionalContext ?? '').toContain(marker);
+    },
+  );
 });
