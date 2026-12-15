@@ -37,6 +37,16 @@ export function packContext<T extends { path: string; block: string }>(
       accepted.push(entry);
     }
   }
+  // A list of every pending path can crowd out every block. Retry one
+  // block with only its actual rejections, allowing a counted notice.
+  if (!accepted.length && entries.length > 1) {
+    for (const [index, entry] of entries.entries()) {
+      if (measure(entry.block) > maxChars) continue;
+      const remaining = paths.filter((_, i) => i !== index);
+      const notice = skippedContextNotice(remaining, maxChars, suffix => measure(entry.block + suffix));
+      if (notice) return { text: entry.block + notice, accepted: [entry] };
+    }
+  }
   text += skippedContextNotice(skipped, maxChars, notice => measure(text + notice));
   return { text, accepted };
 }

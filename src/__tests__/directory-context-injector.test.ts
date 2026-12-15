@@ -9,6 +9,7 @@ import { mkdirSync, writeFileSync, rmSync, existsSync } from 'fs';
 import { join, sep } from 'path';
 import { tmpdir } from 'os';
 import { createDirectoryReadmeInjectorHook } from '../hooks/directory-readme-injector/index.js';
+import { packContext } from '../hooks/context-limit-notice.js';
 import {
   README_FILENAME,
   AGENTS_FILENAME,
@@ -36,6 +37,19 @@ describe('Directory Context Injector - context budget', () => {
     const expected = `\n\n[Project README: ${path}]\nexact`;
     const hook = createDirectoryReadmeInjectorHook(root);
     expect(hook.processToolExecution('read', join(root, 'index.ts'), sessionId, expected.length)).toBe(expected);
+  });
+
+  it('makes progress when listing every pending path would crowd out every block', () => {
+    const entries = Array.from({ length: 20 }, (_, i) => {
+      const path = `${'d'.repeat(425)}/${i}/README.md`;
+      return { path, block: `\n\n[Project README: ${path}]\nbody` };
+    });
+    const first = packContext(entries, 9000, text => text.length);
+    expect(first.accepted.length).toBeGreaterThan(0);
+    expect(first.text).toContain('Not injected to fit the context limit');
+    expect(first.text.length).toBeLessThanOrEqual(9000);
+    const pending = entries.filter(entry => !first.accepted.includes(entry));
+    expect(packContext(pending, 9000, text => text.length).accepted).toEqual(pending);
   });
 
   it('keeps the output, including the skipped-files notice, within maxChars', () => {
