@@ -5,15 +5,13 @@ import { join } from 'node:path';
 import {
   appendLedgerEntry,
   appendVerificationReceipt,
+  assessVerificationReceipt,
   readLedger,
   readVerificationReceipts,
+  type TrustedVerificationRequirements,
   type VerificationReceipt,
   type VerificationReceiptContext,
-} from '../index.js';
-import {
-  assessVerificationReceipt,
-  type TrustedVerificationRequirements,
-} from '../assessment.js';
+} from '../../index.js';
 
 const UNIT = 'node --test\n# declared command with a\ttab';
 const TYPECHECK = 'npm run typecheck';

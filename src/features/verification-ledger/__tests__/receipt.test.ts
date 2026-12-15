@@ -13,7 +13,7 @@ import {
   verificationReceiptFreshnessReason,
   type VerificationReceipt,
   type VerificationReceiptContext,
-} from '../index.js';
+} from '../../index.js';
 
 function receipt(): VerificationReceipt {
   return {

@@ -370,15 +370,28 @@ export {
 // verification-ledger - durable append-only verification verdict TSV
 export {
   appendLedgerEntry,
+  appendVerificationReceipt,
+  assessVerificationReceipt,
   defaultLedgerPath,
+  isVerificationReceiptFresh,
   isVerificationVerdict,
   LEDGER_HEADER,
   LEDGER_STATE_RELATIVE_PATH,
   readLedger,
+  readVerificationReceipts,
   renderLedgerCell,
   renderLedgerRow,
+  validateVerificationReceipt,
+  verificationReceiptFreshnessReason,
   VERIFICATION_VERDICTS,
   type LedgerEntry,
+  type TrustedVerificationRequirements,
+  type VerificationAssessment,
+  type VerificationAssessmentReason,
+  type VerificationReceipt,
+  type VerificationReceiptContext,
+  type VerificationReceiptReason,
+  type VerificationReceiptValidation,
   type VerificationVerdict,
 } from './verification-ledger/index.js';
 
