@@ -159,6 +159,7 @@ function formatCommentMessage(comments: CommentInfo[]): string {
 
 /**
  * Check content for comments
+ * @deprecated no replacement; removal in the next major
  */
 export function checkForComments(
   filePath: string,
@@ -212,6 +213,7 @@ export function checkForComments(
 
 /**
  * Configuration for comment checker hook
+ * @deprecated no replacement; removal in the next major
  */
 export interface CommentCheckerConfig {
   /** Custom prompt to append instead of default */
@@ -230,6 +232,7 @@ const pendingCalls = new Map<string, PendingCall>();
  *
  * This hook checks for comments in Write/Edit operations and injects
  * a message prompting Claude to justify or remove unnecessary comments.
+ * @deprecated no replacement; removal in the next major
  */
 export function createCommentCheckerHook(config?: CommentCheckerConfig) {
   debugLog('createCommentCheckerHook called', { config });

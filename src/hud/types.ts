@@ -196,11 +196,6 @@ export interface RalphStateForHud {
   currentStoryId?: string;
 }
 
-export interface UltraworkStateForHud {
-  active: boolean;
-  reinforcementCount: number;
-}
-
 export interface PrdStateForHud {
   currentStoryId: string | null;
   completed: number;
@@ -387,9 +382,6 @@ export interface HudRenderContext {
 
   /** Ralph loop state */
   ralph: RalphStateForHud | null;
-
-  /** Ultrawork state */
-  ultrawork: UltraworkStateForHud | null;
 
   /** PRD state */
   prd: PrdStateForHud | null;

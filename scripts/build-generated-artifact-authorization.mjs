@@ -4,8 +4,10 @@
 // The verifier (`scripts/verify-generated-artifact-authorization.mjs`) hashes the
 // canonical generated-file closure of the PR: every `dist/` or `bridge/` path in the
 // merge-base...head comparison, sorted by filename, serialized as
-// `{status, filename, sha, previousFilename}`. Hand-writing 300+ records is how a
-// release stalls, so this derives them from the local checkout instead.
+// `{status, filename, sha, previousFilename}`. This builder derives that closure from
+// the local checkout and hashes it with the verifier's own canonicalization, so both
+// sides agree byte for byte. Default to the checked-in v2 manifest's full file list.
+// Use --schema-version 3 only for a v3 manifest (count and digest only).
 //
 // Blob shas are content-addressed, so re-authoring or re-signing the head commit
 // without touching the tree leaves `generatedDelta` and `generatedFiles` valid and
@@ -18,9 +20,9 @@
 //
 // Prints the entry to stdout; `--out <path>` writes it instead.
 
-import { createHash } from 'crypto';
 import { execFileSync } from 'child_process';
 import { writeFileSync } from 'fs';
+import { calculateGeneratedDelta, canonicalizeGeneratedFiles } from './verify-generated-artifact-authorization.mjs';
 
 function arg(name, fallback = null) {
   const index = process.argv.indexOf(`--${name}`);
@@ -40,7 +42,12 @@ const targetRef = arg('target', 'main');
 const owner = arg('owner', 'Yeachan-Heo');
 const expiresAt = arg('expires');
 const outPath = arg('out');
+const schemaVersion = process.argv.includes('--schema-version') ? arg('schema-version') : '2';
 
+if (schemaVersion !== '2' && schemaVersion !== '3') {
+  console.error('--schema-version must be 2 or 3');
+  process.exit(2);
+}
 if (!Number.isSafeInteger(pullNumber) || pullNumber <= 0) {
   console.error('--pull <number> is required');
   process.exit(2);
@@ -61,22 +68,29 @@ const statusOf = code => {
   return 'modified';
 };
 
-const raw = git(['diff', '--name-status', '--find-renames', `${mergeBaseSha}...${headSha}`, '--', 'dist', 'bridge']);
-const records = [];
-for (const line of raw ? raw.split('\n') : []) {
-  if (!line.trim()) continue;
-  const parts = line.split('\t');
-  const status = statusOf(parts[0]);
+// `-z` keeps paths verbatim, independent of core.quotePath; `--raw` carries blob ids.
+// The full tree is compared so a rename into dist/ or bridge/ is seen as the verifier sees it.
+const raw = execFileSync(
+  'git',
+  ['diff', '--raw', '-z', '--no-abbrev', '--find-renames', `${mergeBaseSha}...${headSha}`],
+  { encoding: 'utf8', maxBuffer: 1 << 28 },
+);
+const changed = [];
+const fields = raw.split('\0');
+for (let index = 0; index < fields.length - 1; ) {
+  // `:<srcMode> <dstMode> <srcSha> <dstSha> <status>`, then one path, or two for renames and copies.
+  const [, , srcSha, dstSha, code] = fields[index].split(' ');
+  const status = statusOf(code);
   const renamed = status === 'renamed' || status === 'copied';
-  const filename = renamed ? parts[2] : parts[1];
-  const previousFilename = renamed ? parts[1] : null;
+  const filename = renamed ? fields[index + 2] : fields[index + 1];
+  const previousFilename = renamed ? fields[index + 1] : null;
   // A removed path no longer exists at head, so its blob comes from the base side.
-  const shaRef = status === 'removed' ? `${mergeBaseSha}:${filename}` : `${headSha}:${filename}`;
-  records.push({ status, filename, sha: git(['rev-parse', shaRef]), previousFilename });
+  const sha = status === 'removed' ? srcSha : dstSha;
+  changed.push({ status, filename, sha, previous_filename: previousFilename });
+  index += renamed ? 3 : 2;
 }
 
-records.sort((left, right) => (left.filename < right.filename ? -1 : left.filename > right.filename ? 1 : 0));
-
+const generatedFiles = canonicalizeGeneratedFiles(changed);
 const entry = {
   pullNumber,
   targetRef,
@@ -84,17 +98,14 @@ const entry = {
   headSha,
   owner,
   expiresAt,
-  generatedDelta: {
-    count: records.length,
-    sha256: createHash('sha256').update(JSON.stringify(records), 'utf8').digest('hex'),
-  },
-  generatedFiles: records,
+  generatedDelta: calculateGeneratedDelta(generatedFiles),
+  ...(schemaVersion === '2' ? { generatedFiles } : {}),
 };
 
 const serialized = `${JSON.stringify(entry, null, 2)}\n`;
 if (outPath) {
   writeFileSync(outPath, serialized);
-  console.error(`wrote ${outPath}: ${records.length} generated file(s), digest ${entry.generatedDelta.sha256}`);
+  console.error(`wrote ${outPath}: ${entry.generatedDelta.count} generated file(s), digest ${entry.generatedDelta.sha256}`);
 } else {
   process.stdout.write(serialized);
 }
