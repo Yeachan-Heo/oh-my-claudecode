@@ -1,4 +1,5 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
@@ -25,20 +26,26 @@ const view = (number: number, overrides: Record<string, unknown> = {}) => ({
 });
 const fast = (checks: readonly Record<string, unknown>[], code = 0): GhCommandResult =>
   ({ code, stdout: JSON.stringify(checks), stderr: '' });
-const threadPage = (threads: readonly (readonly [string, boolean])[], endCursor: string | null = null, head = SHA_A) => ({
+const threadPage = (
+  threads: readonly (readonly [string, boolean])[], endCursor: string | null = null, head = SHA_A,
+  hasNextPage = endCursor !== null,
+) => ({
   data: {
     repository: {
       pullRequest: {
         headRefOid: head,
         reviewThreads: {
-          pageInfo: { hasNextPage: endCursor !== null, endCursor },
+          pageInfo: { hasNextPage, endCursor },
           nodes: threads.map(([id, isResolved]) => ({ id, isResolved })),
         },
       },
     },
   },
 });
-const rollupPage = (checks: readonly Record<string, unknown>[], endCursor: string | null = null, head = SHA_A) => ({
+const rollupPage = (
+  checks: readonly Record<string, unknown>[], endCursor: string | null = null, head = SHA_A,
+  hasNextPage = endCursor !== null,
+) => ({
   data: {
     repository: {
       pullRequest: {
@@ -48,7 +55,7 @@ const rollupPage = (checks: readonly Record<string, unknown>[], endCursor: strin
             commit: {
               oid: head,
               statusCheckRollup: {
-                contexts: { pageInfo: { hasNextPage: endCursor !== null, endCursor }, nodes: checks },
+                contexts: { pageInfo: { hasNextPage, endCursor }, nodes: checks },
               },
             },
           }],
@@ -201,6 +208,21 @@ describe('live GitHub watch reader', () => {
         checks: [{ name: 'build', state: 'pass' }, { name: 'deploy', state: 'pending' }],
       },
     });
+  });
+
+  it.each(['checks', 'threads'] as const)('rejects incomplete %s pagination metadata and blocks the observation', async (surface) => {
+    const observation = await captureGithubObservation({
+      targets: [explicit()], mode: 'single', now: () => NOW,
+      executor: transport({
+        view: () => view(7), checks: passingChecks,
+        rollup: () => rollupPage([checkRun('ci', 'COMPLETED', 'SUCCESS')], null, SHA_A, surface === 'checks'),
+        threads: () => threadPage([], null, SHA_A, surface === 'threads'),
+      }).executor,
+    });
+    expect(observation.snapshots[0]).toMatchObject(surface === 'checks'
+      ? { checks: { kind: 'unavailable', failure: { kind: 'missing-key' } }, threads: { kind: 'available', threads: [] } }
+      : { checks: { kind: 'available', checks: [{ name: 'ci', state: 'pass' }] }, threads: { kind: 'unavailable', failure: { kind: 'missing-key' } } });
+    expect(observeWatchStatus(observation).verdict).toMatchObject({ kind: 'blocked' });
   });
 
   it('reports unavailable checks, never configured-none, when both check paths are empty or a rollup page fails', async () => {
@@ -481,6 +503,54 @@ describe('live GitHub watch reader', () => {
     expect(Date.now() - started).toBeLessThan(3000);
   });
 
+  it('keeps SIGKILL escalation armed after a wrapper closes without inherited pipes', async () => {
+    const { createGhProcessExecutor } = await import('../github-reader.js');
+    if (process.platform === 'win32') {
+      const result = await createGhProcessExecutor({
+        ghBinary: process.execPath, timeoutMs: 100, killGraceMs: 100,
+      })(['-e', 'setInterval(() => {}, 1000)']);
+      expect(result).toMatchObject({ code: 124, stop: 'timeout' });
+      return;
+    }
+
+    const dir = mkdtempSync(join(tmpdir(), 'omc-gh-group-escalation-'));
+    const pidFile = join(dir, 'helper.pid');
+    let helperPid: number | undefined;
+    const alive = (pid: number): boolean => {
+      try {
+        process.kill(pid, 0);
+        return true;
+      } catch (error) {
+        return (error as NodeJS.ErrnoException).code !== 'ESRCH';
+      }
+    };
+    try {
+      const helper = [
+        'process.on("SIGTERM", () => {});',
+        `require("node:fs").writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));`,
+        'setInterval(() => {}, 1000);',
+      ].join(' ');
+      const wrapper = [
+        'const { spawn } = require("node:child_process");',
+        'const { existsSync } = require("node:fs");',
+        `spawn(process.execPath, ["-e", ${JSON.stringify(helper)}], { stdio: "ignore" });`,
+        `const ready = setInterval(() => { if (existsSync(${JSON.stringify(pidFile)})) { clearInterval(ready); process.on("SIGTERM", () => process.exit(0)); setInterval(() => {}, 1000); } }, 5);`,
+      ].join(' ');
+      const result = await createGhProcessExecutor({
+        ghBinary: process.execPath, timeoutMs: 400, killGraceMs: 150,
+      })(['-e', wrapper]);
+      expect(result).toMatchObject({ code: 124, stop: 'timeout' });
+      helperPid = Number(readFileSync(pidFile, 'utf8'));
+      expect(Number.isSafeInteger(helperPid) && helperPid > 0).toBe(true);
+      const deadline = Date.now() + 1000;
+      while (alive(helperPid) && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 10));
+      expect(alive(helperPid)).toBe(false);
+    } finally {
+      if (helperPid !== undefined && alive(helperPid)) process.kill(helperPid, 'SIGKILL');
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('settles timeout and kills descendants that retain inherited output pipes', async () => {
     const { createGhProcessExecutor } = await import('../github-reader.js');
     const started = Date.now();
@@ -495,6 +565,28 @@ describe('live GitHub watch reader', () => {
     })(['-e', parent]);
     expect(result).toMatchObject({ code: 124, stop: 'timeout' });
     expect(Date.now() - started).toBeLessThan(3000);
+  });
+
+  it('rejects a non-regular input without blocking on a writerless FIFO', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'omc-watch-pr-fifo-'));
+    const input = join(dir, 'input');
+    try {
+      if (process.platform === 'win32') mkdirSync(input);
+      else execFileSync('mkfifo', [input]);
+      const cliUrl = new URL('../cli.ts', import.meta.url).href;
+      const argv = ['--status-only', '--input', input];
+      const program = `import { runWatchStatusCli } from ${JSON.stringify(cliUrl)}; process.exitCode = runWatchStatusCli(${JSON.stringify(argv)});`;
+      const started = Date.now();
+      const result = spawnSync(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', program], {
+        encoding: 'utf8', timeout: 4000,
+      });
+      expect(result.error).toBeUndefined();
+      expect(Date.now() - started).toBeLessThan(3500);
+      expect(result.status).toBe(1);
+      expect(JSON.parse(result.stdout)).toMatchObject({ kind: 'ERROR', reason: 'invalid-input', exitCode: 1 });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it('forwards the reader signal to an injected executor for pre-cancel and between-query cancel', async () => {

@@ -158,7 +158,12 @@ export function createGhProcessExecutor(limits: GhProcessLimits = {}): GhExecuto
       cleanup();
       resolve({ code: stop ? EXIT_STOP[stop] : code ?? -1, stdout, stderr, ...(stop ? { stop } : {}) });
     }
-    child.on('close', settle);
+    child.on('close', (code) => {
+      // A wrapper may exit while a same-group helper ignores SIGTERM. Preserve
+      // the escalation timer until it kills the group and settles the stop.
+      if (stop !== undefined && process.platform !== 'win32') return;
+      settle(code);
+    });
   });
 }
 

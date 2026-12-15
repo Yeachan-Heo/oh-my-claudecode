@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { openSync, closeSync, fstatSync, readSync } from 'node:fs';
+import { constants as fsConstants, openSync, closeSync, fstatSync, readSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { resolve } from 'node:path';
 import { parseWatchObservation } from './snapshots.js';
@@ -14,7 +14,8 @@ function inputPath(args: readonly string[]): string {
 }
 
 function readInput(path: string): string {
-  const fd = path === '-' ? 0 : openSync(path, 'r');
+  const flags = process.platform === 'win32' ? 'r' : fsConstants.O_RDONLY | fsConstants.O_NONBLOCK;
+  const fd = path === '-' ? 0 : openSync(path, flags);
   try {
     if (path !== '-' && !fstatSync(fd).isFile()) throw new Error('input must be a regular JSON file');
     const bytes = Buffer.alloc(MAX_INPUT_BYTES + 1);
