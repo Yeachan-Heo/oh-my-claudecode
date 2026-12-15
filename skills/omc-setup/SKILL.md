@@ -107,12 +107,12 @@ esac
 CONFIG_FILE="$CONFIG_DIR/.omc-config.json"
 
 if [ -f "$CONFIG_FILE" ]; then
-  if ! command -v jq >/dev/null 2>&1; then
-    echo "ERROR: jq is required to inspect existing OMC setup state. Existing config was not modified."
+  if ! command -v node >/dev/null 2>&1; then
+    echo "ERROR: node is required to inspect existing OMC setup state. Existing config was not modified."
     exit 1
   fi
-  if ! SETUP_COMPLETED=$(jq -r '.setupCompleted // empty' "$CONFIG_FILE" 2>/dev/null) \
-    || ! SETUP_VERSION=$(jq -r '.setupVersion // empty' "$CONFIG_FILE" 2>/dev/null); then
+  if ! SETUP_COMPLETED=$(node -e 'const v = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8").replace(/^\uFEFF/, ""))[process.argv[2]]; process.stdout.write(v == null || v === false ? "" : String(v))' "$CONFIG_FILE" setupCompleted 2>/dev/null) \
+    || ! SETUP_VERSION=$(node -e 'const v = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8").replace(/^\uFEFF/, ""))[process.argv[2]]; process.stdout.write(v == null || v === false ? "" : String(v))' "$CONFIG_FILE" setupVersion 2>/dev/null); then
     echo "ERROR: Existing OMC config is invalid JSON. Existing config was not modified."
     exit 1
   fi

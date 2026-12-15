@@ -42,7 +42,7 @@ fi
 
 Then use the Read tool to read `${CLAUDE_CONFIG_DIR:-~/.claude}/settings.json` (if it exists). Use the Edit tool to merge the teams configuration while preserving ALL existing settings.
 
-Use jq to safely merge without overwriting existing settings:
+Use node to safely merge without overwriting existing settings:
 
 ```bash
 CONFIG_DIR="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
@@ -53,16 +53,17 @@ case "$CONFIG_DIR" in
 esac
 SETTINGS_FILE="$CONFIG_DIR/settings.json"
 
-if ! command -v jq >/dev/null 2>&1; then
-  echo "ERROR: jq is required to update $SETTINGS_FILE safely."
-  echo "Install jq and rerun setup. Existing settings were not modified."
+if ! command -v node >/dev/null 2>&1; then
+  echo "ERROR: node is required to update $SETTINGS_FILE safely."
+  echo "Install node and rerun setup. Existing settings were not modified."
   exit 1
 fi
 
 if [ -f "$SETTINGS_FILE" ]; then
   TEMP_FILE=$(mktemp "${SETTINGS_FILE}.tmp.XXXXXX")
   trap 'rm -f "$TEMP_FILE"' EXIT
-  if jq '.env = (.env // {} | . + {"CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS": "1"})' "$SETTINGS_FILE" > "$TEMP_FILE" \
+  if node "${OMC_SETUP_PLUGIN_ROOT:-${CLAUDE_PLUGIN_ROOT}}/scripts/setup-json.mjs" teams "$SETTINGS_FILE" "$TEMP_FILE" \
+    && [ -s "$TEMP_FILE" ] \
     && mv "$TEMP_FILE" "$SETTINGS_FILE"; then
     :
   else
@@ -85,7 +86,7 @@ SETTINGS_EOF
 fi
 ```
 
-**IMPORTANT**: The Edit tool is preferred for modifying settings.json when possible, since it preserves formatting and comments. The jq approach above is the fallback for when the file needs structural merging.
+**IMPORTANT**: The Edit tool is preferred for modifying settings.json when possible, since it preserves formatting and comments. The node approach above is the fallback for when the file needs structural merging.
 
 #### 3.3.2: Configure Teammate Display Mode
 
@@ -109,9 +110,9 @@ case "$CONFIG_DIR" in
 esac
 SETTINGS_FILE="$CONFIG_DIR/settings.json"
 
-if ! command -v jq >/dev/null 2>&1; then
-  echo "ERROR: jq is required to update $SETTINGS_FILE safely."
-  echo "Install jq and rerun setup. Existing settings were not modified."
+if ! command -v node >/dev/null 2>&1; then
+  echo "ERROR: node is required to update $SETTINGS_FILE safely."
+  echo "Install node and rerun setup. Existing settings were not modified."
   exit 1
 fi
 
@@ -119,7 +120,8 @@ fi
 # Skip this if user chose "Auto" (that's the default)
 TEMP_FILE=$(mktemp "${SETTINGS_FILE}.tmp.XXXXXX")
 trap 'rm -f "$TEMP_FILE"' EXIT
-if jq --arg mode "TEAMMATE_MODE" '. + {teammateMode: $mode}' "$SETTINGS_FILE" > "$TEMP_FILE" \
+if node "${OMC_SETUP_PLUGIN_ROOT:-${CLAUDE_PLUGIN_ROOT}}/scripts/setup-json.mjs" display "$SETTINGS_FILE" "$TEMP_FILE" "TEAMMATE_MODE" \
+  && [ -s "$TEMP_FILE" ] \
   && mv "$TEMP_FILE" "$SETTINGS_FILE"; then
   :
 else
@@ -146,18 +148,19 @@ case "$CONFIG_DIR" in
 esac
 SETTINGS_FILE="$CONFIG_DIR/settings.json"
 
-if jq empty "$SETTINGS_FILE" 2>/dev/null; then
+if node -e 'JSON.parse(require("fs").readFileSync(process.argv[1], "utf8").replace(/^\uFEFF/, ""))' "$SETTINGS_FILE" 2>/dev/null; then
   echo "settings.json: valid JSON"
 else
   echo "ERROR: settings.json is invalid JSON! Restore it from a backup before continuing."
   exit 1
 fi
 
-if jq -e '.env.CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS' "$SETTINGS_FILE" > /dev/null 2>&1; then
+if node -e 'const v = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8").replace(/^\uFEFF/, "")).env?.CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS; process.exit(v == null || v === false ? 1 : 0)' "$SETTINGS_FILE" > /dev/null 2>&1; then
   echo "Agent teams: ENABLED"
 else
   echo "WARNING: Agent teams env var not found in settings.json"
 fi
+
 ```
 
 ### If User Chooses NO:
@@ -176,6 +179,6 @@ Or by running `/oh-my-claudecode:omc-setup --force` and choosing to enable teams
 ## Save Progress
 
 ```bash
-CONFIG_TYPE=$(jq -r '.configType // "unknown"' ".omc/state/setup-state.json" 2>/dev/null || echo "unknown")
+CONFIG_TYPE=$(node -e 'const v = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8").replace(/^\uFEFF/, "")).configType; process.stdout.write(typeof v === "string" && v !== "" ? v : "unknown")' ".omc/state/setup-state.json" 2>/dev/null || echo "unknown")
 bash "${OMC_SETUP_PLUGIN_ROOT:-${CLAUDE_PLUGIN_ROOT}}/scripts/setup-progress.sh" save 6 "$CONFIG_TYPE"
 ```
