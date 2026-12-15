@@ -98,6 +98,21 @@ function checkCorrection(identity: DecisionTrailIdentity, rows: readonly Decisio
   }
 }
 
+/** Native rows carry `{taskSlug, runId, event}`; any other task cell is a legacy label. */
+function identityOf(task: string): DecisionTrailIdentity | undefined {
+  if (!task.startsWith('{')) return undefined;
+  let value: unknown;
+  try {
+    value = JSON.parse(task);
+  } catch {
+    return undefined;
+  }
+  const tag = value !== null && typeof value === 'object' ? value as Record<string, unknown> : {};
+  if (typeof tag.taskSlug !== 'string' || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(tag.taskSlug)
+    || typeof tag.runId !== 'string' || typeof tag.event !== 'string') return undefined;
+  return parseIdentity(value);
+}
+
 function parseTrail(text: string): DecisionTrailRow[] {
   if (!text) return [];
   if (!text.endsWith('\n')) {
@@ -114,7 +129,7 @@ function parseTrail(text: string): DecisionTrailRow[] {
       throw new Error(`decision trail has a malformed row at line ${i + 1}`);
     }
     const [ts, task, decision, rejected, evidence] = cells;
-    const identity = task.startsWith('{') ? parseIdentity(JSON.parse(task)) : undefined;
+    const identity = identityOf(task);
     if (identity) checkCorrection(identity, rows);
     rows.push({ line: i + 1, ts, task, decision, rejected, evidence, ...(identity ? { identity } : {}) });
   }

@@ -651,6 +651,48 @@ await appendLedgerEntry(path, {
 const entries = await readLedger(path);
 ```
 
+### Receipts and assessment
+
+A receipt is declared execution evidence, not authenticated execution or authorship.
+`appendVerificationReceipt` validates a receipt against a current context and appends it
+only when fresh; `readVerificationReceipts` reads history under the writer's lock and
+includes stale receipts; `assessVerificationReceipt` checks a receipt against a
+caller-owned policy.
+
+```ts
+import {
+  appendVerificationReceipt, assessVerificationReceipt, readVerificationReceipts,
+} from './features/verification-ledger/index.js';
+
+// Context: the repository, base/head SHAs, authors, mode, verifier and clock to bind against.
+await appendVerificationReceipt(path, receipt, {
+  repositoryId: 'repo-id', baseSha, headSha, source: 'committed-head',
+  authorIds: ['login-a'], verificationMode: 'non-author', verifierId: 'login-b',
+  now: '2026-10-26T00:10:00Z', maxAgeMs: 3_600_000,
+});
+const receipts = await readVerificationReceipts(path);
+
+// The policy is trusted input, never taken from the receipt.
+const assessment = assessVerificationReceipt(receipts[0], context, {
+  requiredCommands: ['npm test'], liveCommands: ['npm run test:e2e'],
+});
+// assessment: { accepted: true, receipt } | { accepted: false, reason, missingCommands }
+```
+
+- `VerificationReceipt` binds `repositoryId`, `baseSha`, `headSha`, `source:
+  'committed-head'`, `authorIds`, `verificationMode`, `verifierId`, `verifiedAt`, `verdict`
+  and executed `checks` with artifact evidence. It is caller-supplied data, not proof.
+- `VerificationReceiptContext` supplies the current repository/SHAs/authors/mode/verifier,
+  plus `now` and `maxAgeMs` for freshness.
+- `TrustedVerificationRequirements.requiredCommands` must be exact, nonblank and unique;
+  `liveCommands` additionally require the `live-ui-verified` verdict.
+- Rejection reasons are `invalid-receipt`, `invalid-context`, `repository-mismatch`,
+  `stale-base`, `stale-head`, `authors-mismatch`, `verifier-mismatch`,
+  `verification-mode-mismatch`, `future-verification`, `expired`, `invalid-policy`,
+  `missing-required-checks`, `missing-live-checks` and `live-verdict-required`.
+- Acceptance means the declared checks satisfy the policy. It does not authenticate the
+  verifier, prove a command ran, or grant a merge.
+
 ### Verdicts
 
 `live-ui-verified` | `unit-test-verified` | `type-check-only` |

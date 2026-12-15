@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { withFileLock, lockPathFor } from '../../lib/file-lock.js';
 import { appendLedgerEntry, readLedgerRows, VERIFICATION_VERDICTS } from './ledger.js';
 
 const cell = z.string().min(1).refine(
@@ -121,7 +122,9 @@ export async function appendVerificationReceipt(
 /** Read history, including stale receipts. Call isVerificationReceiptFresh before using a receipt. */
 export async function readVerificationReceipts(ledgerPath: string): Promise<VerificationReceipt[]> {
   const receipts: VerificationReceipt[] = [];
-  for (const cells of await readLedgerRows(ledgerPath)) {
+  const rows = await withFileLock(lockPathFor(ledgerPath), () => readLedgerRows(ledgerPath),
+    { timeoutMs: 30_000, retryDelayMs: 25, staleLockMs: 30_000 });
+  for (const cells of rows) {
     const [ts, kind, ref, sha, verdict, evidence, verifier] = cells;
     const entry = {
       ts: ts?.trim(), kind: kind?.trim(), ref, sha,
