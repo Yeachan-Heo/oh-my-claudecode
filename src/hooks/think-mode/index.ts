@@ -21,6 +21,8 @@ const thinkModeState = new Map<string, ThinkModeState>();
 
 /**
  * Clear think mode state for a session.
+ *
+ * @deprecated No replacement; removal in the next major.
  */
 export function clearThinkModeState(sessionId: string): void {
   thinkModeState.delete(sessionId);
@@ -28,6 +30,8 @@ export function clearThinkModeState(sessionId: string): void {
 
 /**
  * Get the current think mode state for a session.
+ *
+ * @deprecated No replacement; removal in the next major.
  */
 export function getThinkModeState(sessionId: string): ThinkModeState | undefined {
   return thinkModeState.get(sessionId);
@@ -35,6 +39,8 @@ export function getThinkModeState(sessionId: string): ThinkModeState | undefined
 
 /**
  * Check if think mode is active for a session.
+ *
+ * @deprecated No replacement; removal in the next major.
  */
 export function isThinkModeActive(sessionId: string): boolean {
   const state = thinkModeState.get(sessionId);
@@ -44,6 +50,8 @@ export function isThinkModeActive(sessionId: string): boolean {
 /**
  * Process a prompt for think mode keywords.
  * Returns the detected state.
+ *
+ * @deprecated No replacement; removal in the next major.
  */
 export function processThinkMode(
   sessionId: string,
@@ -67,6 +75,8 @@ export function processThinkMode(
 
 /**
  * Create the think mode hook for Claude Code integration.
+ *
+ * @deprecated No replacement; removal in the next major.
  */
 export function createThinkModeHook() {
   return {
@@ -158,6 +168,8 @@ export function createThinkModeHook() {
 /**
  * Simplified function to check if a prompt requests think mode.
  * For direct use without hook context.
+ *
+ * @deprecated No replacement; removal in the next major.
  */
 export function shouldActivateThinkMode(prompt: string): boolean {
   return detectThinkKeyword(prompt);
@@ -165,6 +177,8 @@ export function shouldActivateThinkMode(prompt: string): boolean {
 
 /**
  * Check if ultrathink (highest reasoning) was requested.
+ *
+ * @deprecated No replacement; removal in the next major.
  */
 export function shouldActivateUltrathink(prompt: string): boolean {
   return detectUltrathinkKeyword(prompt);

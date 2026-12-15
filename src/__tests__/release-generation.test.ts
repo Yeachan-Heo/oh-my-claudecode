@@ -12,9 +12,85 @@ import {
   generateChangelog,
   generateReleaseBody,
   getLatestTag,
+  rewriteMigrationLinks,
+  stampUnreleasedMigrationHeadings,
 } from '../lib/release-generation.js';
 
 describe('release generation', () => {
+  it('stamps Unreleased MIGRATION headings and their anchors with the release version', () => {
+    const migration = [
+      '- [Unreleased: Team Instance Ownership](#unreleased-team-instance-ownership)',
+      '- [Unreleased: Glossary File Rename (CONTEXT.md → GLOSSARY.md)](#unreleased-glossary-file-rename-contextmd--glossarymd)',
+      '## Unreleased: Team Instance Ownership',
+      '## Unreleased: Glossary File Rename (CONTEXT.md → GLOSSARY.md)',
+      '## v4.x → v5.0: Workflow Retirement',
+    ].join('\n');
+
+    const stamped = stampUnreleasedMigrationHeadings(migration, '5.1.0');
+
+    expect(stamped.content).toBe([
+      '- [v5.1.0: Team Instance Ownership](#v510-team-instance-ownership)',
+      '- [v5.1.0: Glossary File Rename (CONTEXT.md → GLOSSARY.md)](#v510-glossary-file-rename-contextmd--glossarymd)',
+      '## v5.1.0: Team Instance Ownership',
+      '## v5.1.0: Glossary File Rename (CONTEXT.md → GLOSSARY.md)',
+      '## v4.x → v5.0: Workflow Retirement',
+    ].join('\n'));
+    expect(stamped.anchors).toEqual([
+      { from: 'unreleased-team-instance-ownership', to: 'v510-team-instance-ownership' },
+      { from: 'unreleased-glossary-file-rename-contextmd--glossarymd', to: 'v510-glossary-file-rename-contextmd--glossarymd' },
+    ]);
+  });
+
+  it('preserves literal replacement tokens in migration titles without duplicating the body', () => {
+    const title = "Using $& and $' in replacements";
+    const migration = `## Unreleased: ${title}\nMigration steps.`;
+
+    expect(stampUnreleasedMigrationHeadings(migration, '5.1.0').content)
+      .toBe(`## v5.1.0: ${title}\nMigration steps.`);
+  });
+
+  it('stamps a heading whose title is a prefix of another heading without touching the other', () => {
+    const migration = [
+      '- [Unreleased: Team Instance](#unreleased-team-instance)',
+      '- [Unreleased: Team Instance Ownership](#unreleased-team-instance-ownership)',
+      '',
+      '## Unreleased: Team Instance',
+      'Body mentions Unreleased: Team Instance in prose.',
+      '',
+      '## Unreleased: Team Instance Ownership',
+      'See [the first](#unreleased-team-instance) and [the second](#unreleased-team-instance-ownership).',
+    ].join('\n');
+
+    const stamped = stampUnreleasedMigrationHeadings(migration, '5.1.0');
+
+    expect(stamped.content).toBe([
+      '- [v5.1.0: Team Instance](#v510-team-instance)',
+      '- [v5.1.0: Team Instance Ownership](#v510-team-instance-ownership)',
+      '',
+      '## v5.1.0: Team Instance',
+      'Body mentions Unreleased: Team Instance in prose.',
+      '',
+      '## v5.1.0: Team Instance Ownership',
+      'See [the first](#v510-team-instance) and [the second](#v510-team-instance-ownership).',
+    ].join('\n'));
+    expect(stamped.anchors).toEqual([
+      { from: 'unreleased-team-instance', to: 'v510-team-instance' },
+      { from: 'unreleased-team-instance-ownership', to: 'v510-team-instance-ownership' },
+    ]);
+  });
+
+  it('rewrites MIGRATION.md links in another file to the stamped anchors, exact matches only', () => {
+    const anchors = [
+      { from: 'unreleased-team-instance', to: 'v510-team-instance' },
+      { from: 'unreleased-team-instance-ownership', to: 'v510-team-instance-ownership' },
+    ];
+    const reference = 'a [x](MIGRATION.md#unreleased-team-instance-ownership) b [y](MIGRATION.md#unreleased-team-instance) c [z](HOOKS.md#unreleased-team-instance)';
+
+    expect(rewriteMigrationLinks(reference, anchors)).toBe(
+      'a [x](MIGRATION.md#v510-team-instance-ownership) b [y](MIGRATION.md#v510-team-instance) c [z](HOOKS.md#unreleased-team-instance)',
+    );
+  });
+
   it('extracts a deduped PR set from squash and merge subjects', () => {
     const prNumbers = extractPullRequestNumbers([
       'feat(hud): add configurable call count icon format (#2151)',
