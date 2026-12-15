@@ -75,7 +75,17 @@ function caseEnv(home: string, extra: Record<string, string> = {}): Record<strin
   for (const [key, value] of Object.entries(process.env)) {
     if (value !== undefined && !isScrubbed(key)) base[key] = value;
   }
-  return { ...base, HOME: home, USERPROFILE: home, CLAUDE_CONFIG_DIR: join(home, 'config'), ...extra };
+  // APPDATA and LOCALAPPDATA are not in the global setup's LOCATION_VARS, so an inherited value would point
+  // the child at the developer's real Windows config (keyword-detector reads APPDATA on win32).
+  return {
+    ...base,
+    HOME: home,
+    USERPROFILE: home,
+    CLAUDE_CONFIG_DIR: join(home, 'config'),
+    APPDATA: join(home, 'AppData', 'Roaming'),
+    LOCALAPPDATA: join(home, 'AppData', 'Local'),
+    ...extra,
+  };
 }
 
 function runScript(hook: HookName, c: ParityCase, dirs: { home: string; project: string }): unknown {
