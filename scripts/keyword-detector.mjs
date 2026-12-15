@@ -215,8 +215,9 @@ const RALPH_GATE_WELL_SPECIFIED_SIGNALS = [
   /\bin\s+[\w/.-]+\.(?:ts|js|py|go|rs|java|tsx|jsx)\b/,
   /\b(?:npm\s+test|npx\s+(?:vitest|jest)|pytest|cargo\s+test|go\s+test|make\s+test)\b/i,
 ];
-const RALPH_GATE_NOTE =
-  `[RALPLAN GATE] Redirecting ralph \u2192 ralplan for scoping.\n` +
+const EXECUTION_GATE_KEYWORDS = new Set(['ralph', 'autopilot', 'team']);
+const ralphGateNote = gated =>
+  `[RALPLAN GATE] Redirecting ${gated.join(', ')} \u2192 ralplan for scoping.\n` +
   `Tip: add a concrete anchor to run directly next time:\n` +
   `  \u2022 "ralph fix the bug in src/auth.ts"  (file path)\n` +
   `  \u2022 "ralph implement #42"               (issue number)\n` +
@@ -242,12 +243,14 @@ function isUnderspecifiedForRalphGate(text) {
   return effectiveWords <= 15;
 }
 
-// Returns the matches with ralph replaced by ralplan, or null when the gate does not apply.
+// Only ralph triggers this gate, but no execution mode may survive the redirect.
 function applyRalphRalplanGate(matches, text) {
   if (!matches.some(m => m.name === 'ralph')) return null;
   if (matches.some(m => m.name === 'cancel' || m.name === 'ralplan')) return null;
   if (!isUnderspecifiedForRalphGate(text)) return null;
-  return [...matches.filter(m => m.name !== 'ralph'), { name: 'ralplan', args: '' }];
+  const gated = matches.filter(m => EXECUTION_GATE_KEYWORDS.has(m.name)).map(m => m.name);
+  const kept = matches.filter(m => !EXECUTION_GATE_KEYWORDS.has(m.name));
+  return { matches: [...kept, { name: 'ralplan', args: '' }], note: ralphGateNote(gated) };
 }
 
 function isExplicitAskSlashInvocation(prompt) {
@@ -2452,8 +2455,8 @@ async function main() {
     // suppression below is skipped because the task is planned, not executed.
     const ralphGated = applyRalphRalplanGate(resolved, removeCodeBlocksForRalphGate(prompt));
     if (ralphGated) {
-      resolved = ralphGated;
-      taskSizeNotes.push(`${RALPH_GATE_NOTE}\n\n`);
+      resolved = ralphGated.matches;
+      taskSizeNotes.push(`${ralphGated.note}\n\n`);
     }
 
     // Slash invocations the task-size filter never suppresses. Start-of-prompt slash

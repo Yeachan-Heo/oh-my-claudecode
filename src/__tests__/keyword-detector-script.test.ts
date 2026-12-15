@@ -1815,6 +1815,14 @@ describe('keyword-detector script: ralph RALPLAN gate (issue #997)', () => {
     expect(ralphState).toBe(false);
   });
 
+  it('redirects mixed execution commands to ralplan alone', () => {
+    const { context, ralphState } = detectInFreshRepo('/ralph /autopilot fix this', 'session-ralph-gate-mixed');
+
+    expect(context).toContain('[MAGIC KEYWORD: RALPLAN]');
+    expect(context).toContain('[RALPLAN GATE] Redirecting ralph, autopilot → ralplan for scoping.');
+    expect(ralphState).toBe(false);
+  });
+
   it('keeps ralph for a well-specified ralph: prompt', () => {
     const { context, ralphState } = detectInFreshRepo('ralph: fix the bug in src/auth.ts', 'session-ralph-gate-off');
 
