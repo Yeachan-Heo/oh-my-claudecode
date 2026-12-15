@@ -776,26 +776,6 @@ If the lead crashes mid-run, the team skill should detect existing OMC state and
 
 This prevents duplicate worker spawns and allows graceful recovery from lead failures.
 
-## Comparison: Team vs Legacy Swarm
-
-| Aspect                  | Team (Native Claude Code 2.1.178+)                              | Swarm (Legacy SQLite)                  |
-| ----------------------- | ---------------------------------------------------------------- | -------------------------------------- |
-| **Storage**             | OMC state/handoffs plus Claude Code's current task-list surface   | SQLite in `.omc/state/swarm.db`        |
-| **Dependencies**        | `better-sqlite3` not needed                                      | Requires `better-sqlite3` npm package  |
-| **Task claiming**       | Lead pre-assigns named workers through task-list/TodoWrite state  | SQLite IMMEDIATE transaction -- atomic |
-| **Race conditions**     | Possible if two agents claim same task (mitigate by pre-assigning) | None (SQLite transactions)             |
-| **Communication**       | Native implicit-team messages / conversation turns                | None (fire-and-forget agents)          |
-| **Task dependencies**   | Lead-managed dependencies in task-list/TodoWrite state            | Not supported                          |
-| **Heartbeat**           | Lead detects via missing messages/status                          | Manual heartbeat table + polling       |
-| **Shutdown**            | Graceful request/response protocol plus OMC state clear           | Signal-based termination               |
-| **Agent lifecycle**     | Tracked by named Agent/Task spawns and OMC state                  | Manual tracking via heartbeat table    |
-| **Progress visibility** | Task list/TodoWrite state with named worker ownership             | SQL queries on tasks table             |
-| **Conflict prevention** | Owner labels (lead-assigned)                                      | Lease-based claiming with timeout      |
-| **Crash recovery**      | Lead detects via missing messages, reassigns                      | Auto-release after 5-min lease timeout |
-| **State cleanup**       | Clear OMC team state after teammate shutdown                      | Manual `rm` of SQLite database         |
-
-**When to use Team over Swarm:** Always prefer `/team` for new native Claude Code work. It uses Claude Code's implicit agent team, requires no external dependencies, supports inter-agent coordination, and has task dependency management.
-
 ## Cancellation
 
 Team cancellation is defined only by the flow in
@@ -808,22 +788,6 @@ Handoffs survive cancellation; uncaptured Team roots remain protected.
 
 The linked-Ralph dependency is covered by that same canonical flow; do not
 restate a second session-operation recipe here.
-
-## Runtime V2 (Event-Driven)
-
-By default, the team runtime uses an event-driven architecture instead of the legacy done.json polling watchdog:
-
-- **No done.json**: Task completion is detected via CLI API lifecycle transitions (claim-task, transition-task-status)
-- **Snapshot-based monitoring**: Each poll cycle takes a point-in-time snapshot of tasks and workers, computes deltas, and emits events
-- **Event log**: All team events are appended to `.omc/state/team/{teamName}/events.jsonl`
-- **Worker status files**: Workers write status to `.omc/state/team/{teamName}/workers/{name}/status.json`
-- **Preserved**: Sentinel gate (blocks premature completion), circuit breaker (dead worker detection), failure sidecars
-
-Native CLI team jobs require the instance-bound v2 runtime. Unset a disabling
-`OMC_RUNTIME_V2` value (`0`, `false`, `no`, or `off`) before starting them; there is
-no pane-only legacy cleanup fallback. Shutdown requires matching instance and
-worker-launch evidence even with `--force`. Session `state_clear` does not remove
-native runtime trees or substitute for native team shutdown.
 
 ## Dynamic Scaling
 
@@ -945,42 +909,13 @@ uncaptured Team roots and handoffs are preserved.
 
 ## Git Worktree Integration
 
-MCP workers can operate in isolated git worktrees to prevent file conflicts between concurrent workers.
-
-### How It Works
-
-1. **Worktree creation**: Before spawning a worker, call `createWorkerWorktree(teamName, workerName, repoRoot)` to create an isolated worktree at `.omc/worktrees/{team}/{worker}` with branch `omc-team/{teamName}/{workerName}`.
-
-2. **Worker isolation**: Run the worker with the worktree path as its working directory. The worker operates exclusively in its own worktree.
-
-3. **Merge coordination**: After a worker completes its tasks, use `checkMergeConflicts()` to verify the branch can be cleanly merged, then `mergeWorkerBranch()` to merge with `--no-ff` for clear history.
-
-4. **Team cleanup**: On team shutdown, call `cleanupTeamWorktrees(teamName, repoRoot)` to remove all worktrees and their branches.
-
-### API Reference
-
-| Function                                                            | Description                    |
-| ------------------------------------------------------------------- | ------------------------------ |
-| `createWorkerWorktree(teamName, workerName, repoRoot, baseBranch?)` | Create isolated worktree       |
-| `removeWorkerWorktree(teamName, workerName, repoRoot)`              | Remove worktree and branch     |
-| `listTeamWorktrees(teamName, repoRoot)`                             | List all team worktrees        |
-| `cleanupTeamWorktrees(teamName, repoRoot)`                          | Remove all team worktrees      |
-| `checkMergeConflicts(workerBranch, baseBranch, repoRoot)`           | Non-destructive conflict check |
-| `mergeWorkerBranch(workerBranch, baseBranch, repoRoot)`             | Merge worker branch (--no-ff)  |
-| `mergeAllWorkerBranches(teamName, repoRoot, baseBranch?)`           | Merge all completed workers    |
-
-### Important Notes
-
-- `createSession()` in `tmux-session.ts` does NOT handle worktree creation — worktree lifecycle is managed separately via `git-worktree.ts`
-- Worktrees are NOT cleaned up on individual worker shutdown — only on team shutdown, to allow post-mortem inspection
-- Branch names are sanitized via `sanitizeName()` to prevent injection
-- All paths are validated against directory traversal
+Worktree-backed workers are described in `docs/TEAM-WORKTREE-MODE.md`.
 
 ## Gotchas
 
 1. **Internal/lifecycle task entries may pollute task-list output** -- If Claude Code reports internal lifecycle entries for spawned teammates, filter them when counting real task progress. The subject of an internal task is often the teammate's name.
 
-2. **No atomic claiming** -- Unlike SQLite swarm, native task-list/TodoWrite state does not provide transactional claiming. Two teammates could race to claim the same task. **Mitigation:** The lead should pre-assign owners before spawning teammates. Teammates should only work on tasks assigned to them.
+2. **No atomic claiming** -- Native task-list/TodoWrite state does not provide transactional claiming. Two teammates could race to claim the same task. **Mitigation:** The lead should pre-assign owners before spawning teammates. Teammates should only work on tasks assigned to them.
 
 3. **Task IDs are strings when exposed by task-list tools** -- IDs may be auto-incrementing strings ("1", "2", "3"), not integers. Always pass string values to `taskId` fields when using task-list tools.
 
