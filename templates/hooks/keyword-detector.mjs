@@ -648,7 +648,8 @@ function insideWrappedQuote(text, position) {
     const mask = new Uint8Array(text.length);
     // In-word apostrophes (Don't, Don’t) do not close single-quoted prose.
     for (const match of text.matchAll(/«[^«»]*»|“[^“”]*”|"[^"]*"|‘(?:[^‘’]|(?<=\p{L})’(?=\p{L}))*’|(?<![\p{L}\p{N}])'(?:[^']|(?<=\p{L})'(?=\p{L}))*'(?![\p{L}\p{N}])/gu)) {
-      if (!match[0].includes('\n')) continue;
+      // The line matcher covers only 400 body characters plus delimiters.
+      if (match[0].length <= 402 && !match[0].includes('\n')) continue;
       mask.fill(1, match.index, match.index + match[0].length);
       // An external verb can direct the opening command, not later examples.
       const opening = match[0].slice(1).trimStart();
@@ -993,7 +994,10 @@ function isInformationalKeywordContext(text, position, keywordLength, keywordTex
   if (clause) {
     const before = masked.slice(clause.from, lineOffset).toLowerCase();
     const start = clause.from;
-    for (const join of before.matchAll(/,\s*(?:(?:а|и)\s+)?(?:затем|потом)\s+/gu)) {
+    for (const join of before.matchAll(/(?:,\s*(?:(?:а|и)\s+)?|(?<!\p{L})(?:а|и)\s+)(?:затем|потом)\s+/gu)) {
+      const header = before.slice(0, join.index).split(/：|(?<!\b[a-z]):|:(?![\\/])/u, 1)[0];
+      if (header.length < join.index && (hasGoverningReferenceRequest(header) ||
+          /(?<!\p{L})(?:объясни|расскажи)(?:те)?(?!\p{L})/u.test(header))) break;
       const next = join.index + join[0].length;
       if (before.slice(next).search(OMC_RU_IMPERATIVE_PATTERN) === 0) clause.from = start + next;
     }
@@ -1158,7 +1162,9 @@ function isInformationalKeywordContext(text, position, keywordLength, keywordTex
     }
     // Russian modal infinitives also occur in questions. Bare-question
     // detection already exempts Russian imperatives and polite requests.
-    if (checkRussianIntent && (hasInformationalIntent || !(englishAutopilot || hasEnglishActivation(context, keywordText))) &&
+    const questionContext = masked.slice(Math.max(0, start - lineBounds.start), end - lineBounds.start);
+    if (checkRussianIntent && (russianHelp || !(englishAutopilot || hasEnglishActivation(context, keywordText)) ||
+        INFORMATIONAL_INTENT_PATTERNS.some(pattern => pattern.test(questionContext))) &&
         omcRuIsBareQuestion(masked, lineOffset, keywordLength, text.slice(lineBounds.end, lineBounds.end + OMC_RU_SPAN_LIMIT)) &&
         !hasConversationalInvocationNearKeyword(text, position, keywordLength, keywordText)) {
       return true;

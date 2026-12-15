@@ -408,6 +408,15 @@ describe.each([SCRIPT_PATH, join(root, 'templates', 'hooks', 'keyword-detector.m
     expect(detectedModes(prompt, script)).toEqual(['RALPH']);
   }, 8000);
 
+  it.each([
+    ['Review this quote: “' + 'context '.repeat(15) + 'нужно запустить autopilot ' + 'details '.repeat(45) + '”', []],
+    ['Расскажи о результатах и затем используй stopomc', ['CANCEL']],
+    ['Объясни фразу: расскажи о результатах и затем используй stopomc', []],
+    ['Can you use autopilot to fix перевод "what is new?"?', ['AUTOPILOT']],
+  ] as const)('keeps help scoped to the governing request: %s', (prompt, modes) => {
+    expect(detectedModes(prompt, script)).toEqual(modes);
+  });
+
   it('distinguishes a leading English task verb from a mention in a Russian question', () => {
     expect(detectedModes('ralph: fix русский тест?', script)).toEqual(['RALPH']);
     expect(detectedModes('ralph: что значит fix?', script)).toEqual([]);
