@@ -35,7 +35,6 @@ SETTINGS_FILE="$CONFIG_DIR/settings.json"
 
 if [ -f "$SETTINGS_FILE" ]; then
   echo "Current settings.json found"
-  cat "$SETTINGS_FILE"
 else
   echo "No settings.json found - will create one"
 fi
@@ -152,7 +151,7 @@ SETTINGS_FILE="$CONFIG_DIR/settings.json"
 if node -e 'JSON.parse(require("fs").readFileSync(process.argv[1], "utf8").replace(/^\uFEFF/, ""))' "$SETTINGS_FILE" 2>/dev/null; then
   echo "settings.json: valid JSON"
 else
-  echo "ERROR: settings.json is invalid JSON! Restoring from backup..."
+  echo "ERROR: settings.json is invalid JSON! Restore it from a backup before continuing."
   exit 1
 fi
 
@@ -162,9 +161,6 @@ else
   echo "WARNING: Agent teams env var not found in settings.json"
 fi
 
-echo ""
-echo "Final settings.json:"
-node -e 'process.stdout.write(JSON.stringify(JSON.parse(require("fs").readFileSync(process.argv[1], "utf8").replace(/^\uFEFF/, "")), null, 2) + "\n")' "$SETTINGS_FILE"
 ```
 
 ### If User Chooses NO:

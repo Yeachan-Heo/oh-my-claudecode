@@ -47,7 +47,6 @@ Just include these words naturally in your request:
 | deep-analyze | Analysis mode | "deep-analyze the flaky test" |
 | tdd | TDD mode | "tdd the parser" |
 | deepsearch | Codebase search | "deepsearch where config is loaded" |
-| ultrathink | Deep reasoning | "ultrathink this design" |
 | cancelomc | Stop active OMC modes | "cancelomc" |
 
 CANONICAL WORKFLOWS (Tier-0):
@@ -149,54 +148,6 @@ cp "${OMC_SETUP_PLUGIN_ROOT:-${CLAUDE_PLUGIN_ROOT}}/templates/rules/"*.md .claud
 ```
 
 See `templates/rules/README.md` for details.
-
-## Ask About Starring Repository
-
-First, check if `gh` CLI is available and authenticated:
-
-```bash
-gh auth status &>/dev/null
-```
-
-### If gh is available and authenticated:
-
-**Before prompting, check if the repository is already starred:**
-
-```bash
-gh api user/starred/Yeachan-Heo/oh-my-claudecode &>/dev/null
-```
-
-**If already starred (exit code 0):**
-- Skip the prompt entirely
-- Continue to completion silently
-
-**If NOT starred (exit code non-zero):**
-
-Use AskUserQuestion:
-
-**Question:** "If you're enjoying oh-my-claudecode, would you like to support the project by starring it on GitHub?"
-
-**Options:**
-1. **Yes, star it!** - Star the repository
-2. **No thanks** - Skip without further prompts
-3. **Maybe later** - Skip without further prompts
-
-If user chooses "Yes, star it!":
-
-```bash
-gh api -X PUT user/starred/Yeachan-Heo/oh-my-claudecode 2>/dev/null && echo "Thanks for starring!" || true
-```
-
-**Note:** Fail silently if the API call doesn't work - never block setup completion.
-
-### If gh is NOT available or not authenticated:
-
-```bash
-echo ""
-echo "If you enjoy oh-my-claudecode, consider starring the repo:"
-echo "  https://github.com/Yeachan-Heo/oh-my-claudecode"
-echo ""
-```
 
 ## Mark Completion
 

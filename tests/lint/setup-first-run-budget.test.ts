@@ -25,7 +25,7 @@ const SETUP_SCRIPTS = [
 ];
 
 /** Ceiling for `**Question` prompts in skills/omc-setup. */
-const MAX_QUESTION_PROMPTS = 9;
+const MAX_QUESTION_PROMPTS = 8;
 /** Ceiling for lines using `jq` in skills/omc-setup and the setup scripts (jq is no longer a setup dependency). */
 const MAX_JQ_LINES = 0;
 

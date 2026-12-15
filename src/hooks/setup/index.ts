@@ -170,7 +170,7 @@ export function patchHooksJsonForWindows(pluginRoot: string): void {
  */
 export function ensureStdinSymlink(pluginRoot: string): void {
   const libDstDir = join(getClaudeConfigDir(), 'hooks/lib');
-  const libSrc = join(pluginRoot, 'templates/hooks/lib');
+  const libSrc = join(pluginRoot, 'scripts/lib');
   const stdinSrc = join(libSrc, 'stdin.mjs');
   const stdinDst = join(libDstDir, 'stdin.mjs');
 

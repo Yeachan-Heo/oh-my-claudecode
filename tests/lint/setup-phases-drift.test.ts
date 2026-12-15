@@ -382,7 +382,6 @@ describe("setup phases drift enforcement (issue #3871)", () => {
       expect(ok.stdout).toContain("settings.json: valid JSON");
       expect(ok.stdout).toContain("Agent teams: ENABLED");
       expect(ok.stdout).not.toContain("WARNING");
-      expect(ok.stdout).toContain(JSON.stringify(enabled, null, 2));
 
       for (const content of ["{}", "[]", '{"env":null}', '{"env":{}}', '{"env":{"CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS":false}}']) {
         const result = run(content);
