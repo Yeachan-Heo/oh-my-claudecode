@@ -67,7 +67,7 @@ omc setup
 
 If you run OMC via `omc --plugin-dir <path>` or `claude --plugin-dir <path>`, add `--plugin-dir-mode` to `omc setup` (or export `OMC_PLUGIN_ROOT` before running it) so the installer doesn't duplicate skills/agents that the plugin already provides at runtime. See the [Plugin directory flags section in REFERENCE.md](./docs/REFERENCE.md#plugin-directory-flags) for a complete decision matrix and all available flags.
 
-**Step 3: Build something**
+**Step 3: Build something** (default workflow: Autopilot)
 
 ```bash
 # Inside a Claude Code / OMC session
@@ -141,7 +141,7 @@ The deep interview uses Socratic questioning to clarify your thinking before any
 | BLUE           | [@blue-int](https://github.com/blue-int)       | 20      |
 | Junho Yeo      | [@junhoyeo](https://github.com/junhoyeo)       | 15      |
 
-## Team Mode (Recommended)
+## Team Mode (for parallel work)
 
 Starting in **v4.1.7**, **Team** is the canonical orchestration surface in OMC. The legacy `swarm` keyword/skill has been removed; use `team` directly.
 
@@ -278,10 +278,10 @@ Multiple strategies for different use cases — from Team-backed orchestration t
 
 | Name                                                     | Kind                           | What it is                                                                                                  | Use for / example                                                                                             |
 | -------------------------------------------------------- | ------------------------------ | ----------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
-| **Team (recommended)**, `/team`                          | Mode, slash skill              | Canonical staged pipeline (`team-plan → team-prd → team-exec → team-verify → team-fix`)                     | Coordinated Claude agents on a shared task list. Example: `/team 3:executor "fix all TypeScript errors"`    |
+| **Team (parallel work)**, `/team`                        | Mode, slash skill              | Canonical staged pipeline (`team-plan → team-prd → team-exec → team-verify → team-fix`)                     | Coordinated Claude agents on a shared task list. Example: `/team 3:executor "fix all TypeScript errors"`    |
 | **omc team (CLI)**                                       | Mode, terminal command         | tmux CLI workers — real `claude`/`codex`/`gemini`/`antigravity`/`grok`/`cursor-agent` processes in split-panes | Codex/Gemini/Antigravity/Grok/Cursor CLI tasks; on-demand spawn, die when done                                |
 | **Tri-model advisor (`/ask codex` + `/ask antigravity`)** | Mode                           | Claude synthesizes both advisors' output                                                                    | Mixed backend+UI work needing both Codex and Antigravity                                                      |
-| **Autopilot**, `/autopilot` / `autopilot`                | Mode, slash skill, prompt trigger | Autonomous execution (single lead agent)                                                                 | End-to-end feature work with minimal ceremony. Example: `/autopilot "build a todo app"`                       |
+| **Autopilot (default)**, `/autopilot` / `autopilot`      | Mode, slash skill, prompt trigger | Autonomous execution (single lead agent)                                                                 | End-to-end feature work with minimal ceremony. Example: `/autopilot "build a todo app"`                       |
 | **Execute**, `/execute`                                  | Mode, slash skill              | Persistent execution with verify/fix loops, from plan to working code                                       | Tasks that must complete fully (no silent partials). Example: `/execute "refactor auth"`                      |
 | **Verify**                                               | Mode                           | Evidence-based completion checks until tests/build/lint/typecheck goals pass                                | Quality gates that need repeat diagnose/fix cycles                                                            |
 | **Claude Code `/goal`**                                  | Mode, native                   | Native Claude Code cross-turn goal loop                                                                     | One measurable session completion condition; not an OMC evidence ledger                                       |

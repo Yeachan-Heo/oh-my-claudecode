@@ -144,6 +144,7 @@ describe('keyword-detector.mjs mode-message dispatch', () => {
   // The platform handles ultrathink natively, so the hook adds no text for it on either detector.
   it.each([
     'ultrathink the race',
+    'think hard about the race',
     'think deeply about the race',
   ])('injects no text for the ultrathink keyword in "%s"', (prompt) => {
     for (const detectorPath of [SCRIPT_PATH, TEMPLATE_PATH]) {
