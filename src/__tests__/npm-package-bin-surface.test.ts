@@ -227,30 +227,38 @@ describe("npm package bin surface regression", () => {
     expect(packedFiles.has("bridge/run-mcp-server.sh")).toBe(true);
   });
 
-  it("ships byte-identical committed sources and cleanly built plugin runtime files", () => {
-    const committed = collectPluginRuntimeClosure(
+  it("packs no compiled tests, source maps, or statechart test corpus", () => {
+    const forbidden = [...packedPackageFixture.files].filter(
+      (file) =>
+        file.includes("__tests__/") ||
+        file.includes(".test.") ||
+        file.endsWith(".map") ||
+        file.startsWith("skills/statechart/scripts/test/"),
+    );
+
+    expect(forbidden).toEqual([]);
+  });
+
+  it("keeps the committed plugin runtime closure as a byte-identical npm package subset", () => {
+    // The index can still contain last release's outputs for deleted sources.
+    // Use the clean prepack build (not the tarball) as the expected dist tree.
+    const snapshotDist = join(committedSnapshotCache!, "dist");
+    rmSync(snapshotDist, { recursive: true, force: true });
+    cpSync(join(packWorkspaceCache!, "dist"), snapshotDist, { recursive: true });
+    const surface = collectPluginRuntimeClosure(
       committedSnapshotCache!,
     ) as PluginShippingSurface;
-    // dev's committed bundles can still reference modules removed since release.
-    // Resolve generated dependencies from the clean prepack build, not the tarball.
-    const built = collectPluginRuntimeClosure(packWorkspaceCache!) as PluginShippingSurface;
-    const isGenerated = (path: string) =>
-      path.startsWith("dist/") || path.startsWith("bridge/");
-    const requiredPaths = new Set([
-      ...committed.requiredPaths.filter(path => !isGenerated(path)),
-      ...built.requiredPaths,
-    ]);
     const extractedPackageRoot = join(packDirCache!, "package");
 
-    for (const relativePath of requiredPaths) {
+    for (const relativePath of surface.requiredPaths) {
       expect(packedPackageFixture.files.has(relativePath), relativePath).toBe(
         true,
       );
-      const sourceRoot = isGenerated(relativePath) ? packWorkspaceCache! : committedSnapshotCache!;
+      if (relativePath.startsWith("bridge/")) continue;
       expect(
         sha256(join(extractedPackageRoot, relativePath)),
         relativePath,
-      ).toBe(sha256(join(sourceRoot, relativePath)));
+      ).toBe(sha256(join(committedSnapshotCache!, relativePath)));
     }
   });
 

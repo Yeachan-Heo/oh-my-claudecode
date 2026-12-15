@@ -7,6 +7,7 @@ import { pathToFileURL } from 'node:url';
 import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
 import { getProcessStartIdentitySync } from '../../src/platform/process-utils.js';
 import { provisionStandaloneStateLockBridge } from '../../src/installer/index.js';
+import { copyHookLibDir } from '../../src/__tests__/helpers/hook-lib.js';
 
 
 
@@ -14,6 +15,7 @@ import { provisionStandaloneStateLockBridge } from '../../src/installer/index.js
 const root = process.cwd();
 const created: string[] = [];
 const installedHooks = mkdtempSync(join(tmpdir(), 'omc-lock-installed-hooks-'));
+copyHookLibDir(join(installedHooks, 'lib'));
 cpSync(join(root, 'templates', 'hooks'), installedHooks, { recursive: true });
 provisionStandaloneStateLockBridge(root, join(installedHooks, 'lib', 'state-lock.mjs'));
 const modules = [

@@ -140,7 +140,7 @@ describe('Canonical cancellation contract', () => {
 describe('Team cancellation delegation', () => {
   it('delegates cancellation instead of defining a second matrix or recipe', () => {
     const cancellationStart = skill.indexOf('## Cancellation\n');
-    const cancellationEnd = skill.indexOf('\n## Runtime', cancellationStart);
+    const cancellationEnd = skill.indexOf('\n## ', cancellationStart + 1);
     const teamCancellation = skill.slice(cancellationStart, cancellationEnd);
     expect(teamCancellation).toContain('skills/cancel/SKILL.md');
     expect(teamCancellation).toContain('flag matrix');

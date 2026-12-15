@@ -59,7 +59,7 @@ designer (model="sonnet")             # Standard UI component work
 | Analyze images | `vision` | sonnet |
 | Strategic planning | `planner` | opus |
 | Review plan/design | `critic` | opus |
-| Audit security | `security-reviewer` | opus |
+| Audit security | `security-reviewer` | sonnet (optional opus for complex audits) |
 | Data analysis | `scientist` | opus |
 | Code review | `code-reviewer` | opus |
 
