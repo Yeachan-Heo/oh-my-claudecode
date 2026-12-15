@@ -25,9 +25,9 @@ const SETUP_SCRIPTS = [
 ];
 
 /** Ceiling for `**Question` prompts in skills/omc-setup. */
-const MAX_QUESTION_PROMPTS = 11;
+const MAX_QUESTION_PROMPTS = 8;
 /** Ceiling for lines using `jq` in skills/omc-setup and the setup scripts. */
-const MAX_JQ_LINES = 48;
+const MAX_JQ_LINES = 43;
 
 function markdownFiles(dir: string): string[] {
   return readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {

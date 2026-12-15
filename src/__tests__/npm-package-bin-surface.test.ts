@@ -248,9 +248,12 @@ describe("npm package bin surface regression", () => {
     const snapshotDist = join(committedSnapshotCache!, "dist");
     rmSync(snapshotDist, { recursive: true, force: true });
     cpSync(join(packWorkspaceCache!, "dist"), snapshotDist, { recursive: true });
-    const surface = collectPluginRuntimeClosure(
-      packWorkspaceCache!,
-    ) as PluginShippingSurface;
+    // Enumerate generated directories after prepack, before npm's file filtering.
+    const surface = collectPluginRuntimeClosure(packWorkspaceCache!, {
+      trustedPackageJson: JSON.parse(
+        readFileSync(join(committedSnapshotCache!, "package.json"), "utf-8"),
+      ),
+    }) as PluginShippingSurface;
     const extractedPackageRoot = join(packDirCache!, "package");
 
     for (const relativePath of surface.requiredPaths) {

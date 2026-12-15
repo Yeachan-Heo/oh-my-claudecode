@@ -2339,6 +2339,12 @@ export function syncPersistedSetupVersion(options?: {
     return false;
   }
 
+  // Runtime reconciliation can run repeatedly before the next interactive welcome.
+  if (/^v?[2-4](\.|$)/.test(String(config.setupVersion)) ||
+      (config.setupCompleted && (!config.setupVersion || config.setupVersion === 'unknown'))) {
+    config.pendingLegacyMigration = true;
+  }
+
   mkdirSync(dirname(configPath), { recursive: true });
   writeFileSync(configPath, JSON.stringify({ ...config, setupVersion: normalizedVersion }, null, 2));
   return true;
