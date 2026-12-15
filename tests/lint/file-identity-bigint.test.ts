@@ -23,7 +23,6 @@ describe('file identity helpers stat with BigInt ids', () => {
     ['src/lib/mode-state-io.ts', 'function lockArtifactIdentity(path: string)'],
     ['src/lib/mode-state-io.ts', 'function fileIdentity(path: string)'],
     ['scripts/lib/atomic-write.mjs', 'function fileIdentity(path)'],
-    ['templates/hooks/lib/atomic-write.mjs', 'function fileIdentity(path)'],
     ['src/lib/atomic-write.ts', 'function descriptorStats('],
     ['src/lib/atomic-write.ts', 'function pathnameStats('],
     ['src/tools/deepinit-manifest.ts', 'function scanDirectories('],

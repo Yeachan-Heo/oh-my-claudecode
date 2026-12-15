@@ -46,7 +46,7 @@ full interface, trust boundary, trigger stages, and residual risk, see
 Opt out of auto-routing for specific keyword-detector skills without turning the
 whole hook off. The UserPromptSubmit keyword detector routes shipped skill names
 such as `ralph`, `autopilot`, `ralplan`, `deep-interview`, `ai-slop-cleaner`,
-`tdd`, `code-review`, `security-review`, `ultrathink`, `deepsearch`, and
+`tdd`, `code-review`, `security-review`, `deepsearch`, and
 `analyze`. List the routed skill names to suppress here.
 
 Read from the OMC config surface above, project `.claude/omc.jsonc` first, then
