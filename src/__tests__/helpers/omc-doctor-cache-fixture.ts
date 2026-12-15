@@ -73,6 +73,11 @@ const sourcing = (file: string) => bashBlocks().flatMap((block) => block.split('
 export const locatorLine = sourcing('locate.sh');
 // The line every block that reads the configuration directory starts with: it sources config-dir.sh, which sets C.
 export const configDirLine = sourcing('config-dir.sh');
+// The line of a block that sets C: configDirLine, or the runtime-prerequisites line, which falls back without Node.
+export const configDirLineOf = (block: string): string =>
+  block.split('\n').find((line) => line.startsWith(`for H in ${CANDIDATES};`) && line.includes('/config-dir.sh')) ?? '';
+// Every shell block that reads the configuration directory.
+export const configDirBlocks = (text: string = skillText): string[] => bashBlocks(text).filter((block) => configDirLineOf(block) !== '');
 
 // Runs a command of the doctor script in a synthetic environment. Preload scripts (--require) change the process the
 // command runs in, e.g. to report another platform. `script` runs a copy of the script instead of this checkout's.

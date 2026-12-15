@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import { spawnSync } from 'node:child_process';
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, isAbsolute, join, relative } from 'node:path';
 import { compactPluginSkillPayload } from '../../installer/index.js';
@@ -221,4 +221,31 @@ describe('omc-doctor helper files ship with the plugin, plain and compacted', ()
       rmSync(work, { recursive: true, force: true });
     }
   }, 120_000);
+
+  it.skipIf(process.platform === 'win32')('runtime prerequisites reports missing Node and checks the config dir when Node is not on PATH and no plugin roots are set', () => {
+    const runtime = bashBlocks().find((block) => block.includes('node --version') && block.includes('/config-dir.sh'));
+    expect(runtime).toBeDefined();
+    const work = mkdtempSync(join(tmpdir(), 'omc-doctor-nonode-'));
+    try {
+      // A PATH with the POSIX shell utilities the block calls, and no node.
+      const bin = join(work, 'bin');
+      mkdirSync(bin);
+      for (const name of ['mkdir', 'touch', 'rm', 'pwd']) {
+        const target = (process.env.PATH ?? '').split(delimiter).map((dir) => join(dir, name)).find((file) => existsSync(file));
+        expect(target).toBeDefined();
+        symlinkSync(target!, join(bin, name));
+      }
+      const config = join(work, 'config with spaces');
+      const env: NodeJS.ProcessEnv = { PATH: bin, HOME: work, USERPROFILE: work, CLAUDE_CONFIG_DIR: config };
+      const run = spawnSync('/bin/bash', ['-c', runtime!], { encoding: 'utf8', cwd: work, env, timeout: 60_000 });
+      expect(run.error).toBeUndefined();
+      expect(run.status).toBe(0);
+      expect(run.stdout).toBe('Node for Ralph: MISSING\nConfig dir writable\n');
+      expect(run.stderr).toContain('node');
+      expect(statSync(config).isDirectory()).toBe(true);
+      expect(existsSync(join(config, '.omc-write-probe'))).toBe(false);
+    } finally {
+      rmSync(work, { recursive: true, force: true });
+    }
+  });
 });

@@ -3,14 +3,14 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { addCache, backupDir, bashBlocks, CACHE_VERSIONS, CLAUDE_MD_OPTOUT, CLAUDE_MD_VERSION, codeOf, commands, configDirCode, configDirLine, configDirScript, flatCode, PLUGIN_ID, realEntries, runBlock, runnable, SCRIPT, scriptSection, scriptText, STEP1, writeRegistry } from './helpers/omc-doctor-cache-fixture.js';
+import { addCache, backupDir, CACHE_VERSIONS, CLAUDE_MD_OPTOUT, CLAUDE_MD_VERSION, codeOf, commands, configDirBlocks, configDirCode, configDirLine, configDirScript, flatCode, PLUGIN_ID, realEntries, runBlock, runnable, SCRIPT, scriptSection, scriptText, STEP1, writeRegistry } from './helpers/omc-doctor-cache-fixture.js';
 
 // CLAUDE_CONFIG_DIR may hold a literal home path (`~`, `~/x`, `~\x`), for example from a settings env block; the
 // runtime expands it (scripts/lib/config-dir.mjs). Every command of the omc-doctor script and every shell block of the
 // skill that computes the directory must expand it the same way, so none of them probes a `~` directory under the
 // working directory.
 // The shell blocks as written (they are run), selected by what they read outside their comment lines.
-const blocks = bashBlocks().filter((b) => b.split('\n').includes(configDirLine));
+const blocks = configDirBlocks();
 const EXPAND = String.raw`const configured = (process.env.CLAUDE_CONFIG_DIR || '').trim(); const configDir = !configured ? path.join(home, '.claude') : configured === '~' ? home : /^~[/\\]/.test(configured) ? path.join(home, configured.slice(2)) : path.normalize(configured);`;
 // The expansion is config-dir.sh, which the blocks source as their first line. A relative value is made absolute against the
 // physical working directory (pwd -P), then folded as text the way the runtime folds it (path.normalize), whether or not the
@@ -77,10 +77,15 @@ describe('omc-doctor: every command computes the config directory with one expre
 
   test('every shell block that reads the variable starts with the same expansion line and reads it nowhere else', () => {
     expect(blocks).toHaveLength(5);
-    for (const block of blocks) {
+    const standard = blocks.filter((block) => block.split('\n').includes(configDirLine));
+    expect(standard).toHaveLength(4);
+    for (const block of standard) {
       expect(block.split('\n')[0]).toBe(configDirLine);
       expect(block.split('\n').filter((l) => !l.startsWith('#')).join('\n')).not.toContain('CLAUDE_CONFIG_DIR');
     }
+    const runtime = blocks.find((block) => !standard.includes(block));
+    expect(runtime?.split('\n')[0]).toBe('node --version || echo "Node for Ralph: MISSING"');
+    expect(runtime).toContain(configDirCode.trimEnd());
     expect(configDirScript.split('\n').filter((l) => !l.startsWith('#')).join('\n').split('CLAUDE_CONFIG_DIR')).toHaveLength(2);
   });
 });
