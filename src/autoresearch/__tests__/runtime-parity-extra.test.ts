@@ -420,6 +420,7 @@ describe.each(['registered', 'template', 'TypeScript'])('autoresearch Stop lifec
     repo = await initRepo();
     if (entry === 'template') {
       const hooks = join(repo, 'installed-hooks');
+      await cp(join(root, 'scripts/lib'), join(hooks, 'lib'), { recursive: true });
       await cp(join(root, 'templates/hooks'), hooks, { recursive: true });
       provisionStandaloneStateLockBridge(root, join(hooks, 'lib/state-lock.mjs'));
       args = [join(hooks, 'persistent-mode.mjs')];

@@ -297,7 +297,7 @@ Siehe `scripts/openclaw-gateway-demo.mjs` für ein Referenz-Gateway, das OpenCla
 - **[Vollständige Referenz](docs/REFERENCE.md)** — Umfassende Feature-Dokumentation
 - **[Performance-Monitoring](docs/PERFORMANCE-MONITORING.md)** — Agentenverfolgung, Debugging und Optimierung
 - **[Website](https://yeachan-heo.github.io/oh-my-claudecode-website)** — Interaktive Anleitungen und Beispiele
-- **[Migrationsleitfaden](docs/MIGRATION.md)** — Upgrade von v2.x
+- **[Migrationsleitfaden](docs/MIGRATION.md)** — Upgrade von v4.x
 - **[Architektur](docs/ARCHITECTURE.md)** — Wie es unter der Haube funktioniert
 
 ---

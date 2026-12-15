@@ -336,7 +336,7 @@ OpenClaw ペイロードをカスタム HTTPS 自動化エンドポイントへ�
 - **[推奨ワークフロー](https://yeachan-heo.github.io/oh-my-claudecode-website/docs/#workflows)** - 一般的なタスクのための実績あるスキルチェーン
 - **[リリースノート](https://yeachan-heo.github.io/oh-my-claudecode-website/docs/#release-notes)** - 各バージョンの新機能
 - **[ウェブサイト](https://yeachan-heo.github.io/oh-my-claudecode-website)** - インタラクティブガイドと例
-- **[移行ガイド](docs/MIGRATION.md)** - v2.x からのアップグレード
+- **[移行ガイド](docs/MIGRATION.md)** - v4.x からのアップグレード
 - **[アーキテクチャ](docs/ARCHITECTURE.md)** - 内部の仕組み
 - **[パフォーマンス監視](docs/PERFORMANCE-MONITORING.md)** - エージェント追跡、デバッグ、最適化
 
