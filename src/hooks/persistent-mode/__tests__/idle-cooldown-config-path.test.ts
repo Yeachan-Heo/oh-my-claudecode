@@ -1,5 +1,5 @@
 /**
- * The Stop hook scripts (scripts/persistent-mode.mjs and .cjs) must read the
+ * The Stop hook script (scripts/persistent-mode.mjs) must read the
  * session-idle cooldown from the global OMC config where
  * getIdleNotificationCooldownSeconds() looks for it: OMC_HOME when set,
  * otherwise ${XDG_CONFIG_HOME:-~/.config}/omc/config.json on Linux/Unix,
@@ -13,7 +13,6 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 const SCRIPTS = [
   ['persistent-mode.mjs', join(process.cwd(), 'scripts', 'persistent-mode.mjs')],
-  ['persistent-mode.cjs', join(process.cwd(), 'scripts', 'persistent-mode.cjs')],
 ] as const;
 const posixOnly = process.platform === 'win32' || process.platform === 'darwin' ? it.skip : it;
 

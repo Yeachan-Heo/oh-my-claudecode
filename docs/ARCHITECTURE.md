@@ -53,7 +53,7 @@ User Input --> Hooks (event detection) --> Skills (behavior injection)
 
 ### Overview
 
-OMC provides 19 specialized agents organized into 4 lanes. Each agent is invoked as `oh-my-claudecode:<agent-name>` and runs on the appropriate model tier.
+OMC provides specialized agents organized into 4 lanes. Each agent is invoked as `oh-my-claudecode:<agent-name>` and runs on the appropriate model tier.
 
 ### Build/Analysis Lane
 
@@ -241,7 +241,7 @@ autopilot build me a REST API with authentication
 
 #### ralph
 Repeating loop that does not stop until work is verified complete. The `verifier` agent confirms completion before the loop exits.
-- Trigger: `ralph`, `don't stop`, `must complete`
+- Trigger: `ralph`
 ```bash
 ralph: refactor the authentication module
 ```
@@ -603,23 +603,6 @@ For critical information, use `<remember>` tags:
 |-----|-----------|
 | `<remember>` | 7 days |
 | `<remember priority>` | Permanent |
-
----
-
-## Verification Protocol
-
-The verification module ensures work completion with evidence:
-
-**Standard Checks:**
-- BUILD: Compilation passes
-- TEST: All tests pass
-- LINT: No linting errors
-- FUNCTIONALITY: Feature works as expected
-- ARCHITECT: Opus-tier review approval
-- TODO: All tasks completed
-- ERROR_FREE: No unresolved errors
-
-Evidence must be fresh (within 5 minutes) and include actual command output.
 
 ---
 

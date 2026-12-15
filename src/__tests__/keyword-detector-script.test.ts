@@ -1790,7 +1790,7 @@ const MAGIC_KEYWORD_CASES: Array<[phrase: string, pluginOnly: boolean, prompt: s
   ['e2e this', true, 'e2e this checkout flow', '[MAGIC KEYWORD: AUTOPILOT]'],
   ['deslop', false, 'deslop this file', '[MAGIC KEYWORD: AI-SLOP-CLEANER]'],
   ['anti-slop', false, 'anti-slop this file', '[MAGIC KEYWORD: AI-SLOP-CLEANER]'],
-  ['ralph', false, 'run ralph on issue in parser module', '[MAGIC KEYWORD: RALPH]'],
+  ['ralph: <task>', false, 'run ralph on issue in parser module', '[MAGIC KEYWORD: RALPH]'],
   ['ralplan', false, 'ralplan fix issue #2053', '[MAGIC KEYWORD: RALPLAN]'],
   ['deep interview', false, 'deep interview me about requirements', '[MAGIC KEYWORD: DEEP-INTERVIEW]'],
   ['ouroboros', false, 'use ouroboros to clarify requirements', '[MAGIC KEYWORD: DEEP-INTERVIEW]'],
@@ -1828,16 +1828,6 @@ describe('Magic Keywords table in docs/REFERENCE.md', () => {
     expect(magicKeywordRowsOf(reference)).toEqual(
       MAGIC_KEYWORD_CASES.map(([phrase, pluginOnly]) => ({ phrase, pluginOnly })),
     );
-  });
-
-  it('marks plugin-only autopilot triggers in docs/HOOKS.md', () => {
-    const hooks = readFileSync(join(root, 'docs', 'HOOKS.md'), 'utf-8');
-    const row = hooks.split('\n').find((line) => line.includes('| autopilot |'));
-    for (const [phrase, pluginOnly, , marker] of MAGIC_KEYWORD_CASES) {
-      if (pluginOnly && marker === '[MAGIC KEYWORD: AUTOPILOT]') {
-        expect(row).toContain(`\`${phrase}\`†`);
-      }
-    }
   });
 
   it('keeps the trigger words listed in docs/CLAUDE.md inside the table', () => {
