@@ -12,7 +12,7 @@ This directory contains all TypeScript source code organized into modules:
 - **agents/** - 32 specialized AI agent definitions with tiered variants
 - **tools/** - 15 LSP/AST/REPL tools for IDE-like capabilities
 - **hooks/** - 31 event-driven behaviors for execution modes
-- **features/** - Core features (model routing, state management, verification)
+- **features/** - Core features (boulder state, context injection, background agents)
 - **config/** - Configuration loading and validation
 - **commands/** - Command expansion utilities
 - **mcp/** - MCP server integration
@@ -31,7 +31,7 @@ This directory contains all TypeScript source code organized into modules:
 | `agents/` | 32 agent definitions with prompts and tools (see `agents/AGENTS.md`) |
 | `tools/` | 15 LSP, AST, and Python REPL tools (see `tools/AGENTS.md`) |
 | `hooks/` | 31 hooks for execution modes (see `hooks/AGENTS.md`) |
-| `features/` | Core features like model routing, state (see `features/AGENTS.md`) |
+| `features/` | Core features like boulder state, context injection (see `features/AGENTS.md`) |
 | `config/` | Configuration loading (`loader.ts`) |
 | `commands/` | Command expansion utilities |
 | `mcp/` | MCP server configuration and team runtime convergence helpers |
@@ -112,8 +112,7 @@ This directory contains all TypeScript source code organized into modules:
 #### Adding a New Feature
 
 1. Create feature directory in `features/`
-2. Export from `features/index.ts`
-3. Update `docs/FEATURES.md` with API documentation
+2. Update `docs/FEATURES.md` with API documentation
 
 #### TypeScript Conventions
 
@@ -149,11 +148,9 @@ index.ts
 │   ├── ast-tools.ts
 │   └── python-repl/
 ├── hooks/index.ts → hooks/*/*.ts
-├── features/index.ts
-│   ├── model-routing/
-│   ├── boulder-state/
-│   ├── verification/
-│   └── ...
+├── features/boulder-state/
+├── features/context-injector/
+├── features/session-history-search/
 ├── config/loader.ts
 └── mcp/servers.ts
 ```
