@@ -1879,9 +1879,10 @@ const MAGIC_KEYWORD_CASES: Array<[phrase: string, pluginOnly: boolean, prompt: s
 /** Rows of the Magic Keywords table: each backticked phrase in the first column; a dagger marks a plugin-only phrase. */
 function magicKeywordRowsOf(reference: string): Array<{ phrase: string; pluginOnly: boolean }> {
   const section = reference.split('\n## Magic Keywords\n')[1]?.split('\n### ')[0] ?? '';
-  return section
-    .split('\n')
-    .filter((line) => line.startsWith('|'))
+  const rows = section.split('\n').filter((line) => line.startsWith('|'));
+  // Markdown ends the table at the first non-row, even if more pipe rows follow.
+  expect(section).toContain(rows.join('\n'));
+  return rows
     .flatMap((line) => [...(line.split('|')[1] ?? '').matchAll(/`([^`]+)`(†)?/g)])
     .map((match) => ({ phrase: match[1], pluginOnly: match[2] === '†' }));
 }
