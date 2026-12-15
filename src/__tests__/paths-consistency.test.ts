@@ -1,6 +1,5 @@
 /**
- * Guardrail: keeps scripts/lib/hud-wrapper-template.txt and scripts/plugin-setup.mjs
- * in sync with the canonical TS constants in src/lib/env-vars.ts and src/lib/paths.ts.
+ * Guardrail: keeps scripts/lib/hud-wrapper-template.txt in sync with the canonical TS constants in src/lib/env-vars.ts and src/lib/paths.ts.
  *
  * When any of these constants drift, this test fails with the constant name in the
  * failure message so the cause is obvious.
@@ -19,15 +18,10 @@ import { OMC_HUD_UNBUILT_VERSION_ENV, OMC_PLUGIN_ROOT_ENV } from '../lib/env-var
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = join(__dirname, '..', '..');
 const TEMPLATE_TXT = join(REPO_ROOT, 'scripts', 'lib', 'hud-wrapper-template.txt');
-const PLUGIN_SETUP_MJS = join(REPO_ROOT, 'scripts', 'plugin-setup.mjs');
 
 describe('paths consistency — TS constants vs. non-TS template files', () => {
   it('hud-wrapper-template.txt exists', () => {
     expect(existsSync(TEMPLATE_TXT)).toBe(true);
-  });
-
-  it('plugin-setup.mjs exists', () => {
-    expect(existsSync(PLUGIN_SETUP_MJS)).toBe(true);
   });
 
   describe('scripts/lib/hud-wrapper-template.txt', () => {

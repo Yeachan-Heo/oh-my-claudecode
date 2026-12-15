@@ -1,16 +1,20 @@
 #!/usr/bin/env node
 
 /**
- * SessionStart Hook: runs reconciler (P2 Part A).
+ * SessionStart advisory: runs reconciler (P2 Part A).
  *
  * Reads the run ledger tail and surfaces ended unattended runs whose
  * closeout was never written — the advisory reconciliation that makes the
  * run ledger actionable. Doctrine: advisory only; it never mutates state
  * and never re-runs anything.
+ *
+ * session-start.mjs calls runsReconciliationContext in-process; the CLI entry
+ * below runs the same check as a standalone hook for direct invocation.
  */
 
-import { readFileSync } from 'fs';
+import { readFileSync, realpathSync } from 'fs';
 import { join } from 'path';
+import { fileURLToPath } from 'url';
 import { readStdin } from './lib/stdin.mjs';
 import { resolveOmcStateRoot } from './lib/state-root.mjs';
 import { loadContextText } from './lib/context-text-loader.mjs';
@@ -58,8 +62,43 @@ function reconcile(entries) {
   return findings;
 }
 
+// Advisory text for the unreconciled runs under stateRoot, or null when there are none.
 // Opt-in text cleaning (OMC_CONTEXT_TEXT_SANITIZE=1 or true): the ledger fields are cleaned before they are injected.
 // The module is loaded only when the switch is on; with the switch off the fields are injected unchanged.
+export async function runsReconciliationContext({ stateRoot }) {
+  const findings = reconcile(readLedgerTail(stateRoot));
+  if (findings.length === 0) return null;
+
+  // Ledger fields are data. With the switch on the run and the session id are identifiers: each is written exactly (escaped,
+  // not cleaned; a written form over 200 characters is replaced by a notice), and the time is cleaned to one line.
+  const sanitize = await loadContextText();
+  const field = (value) => (sanitize ? sanitize.cleanHostText(value, 200) : value);
+  const identifier = (value) => (sanitize ? sanitize.escapeIdentifier(value, 200) : value);
+  const lines = [
+    `[RUN RECONCILIATION] ${findings.length} unattended run(s) ended without a notepad closeout — the run's friction was not captured:`,
+    ...findings.map((entry) => `- ${identifier(entry.run)}${entry.sessionId ? ` (session ${identifier(entry.sessionId)})` : ''}: ended ${field(entry.ts)} without a notepad closeout`),
+    'Nothing was changed automatically. If a lesson was learned in those runs, record it now (the notepad is the refit surface); otherwise acknowledge and move on.',
+  ];
+
+  // The number of findings is not bounded, so with the switch on the whole message is also bounded where it is emitted.
+  const output = {
+    hookSpecificOutput: {
+      hookEventName: 'SessionStart',
+      additionalContext: lines.join('\n'),
+    },
+  };
+  const cleaned = sanitize ? sanitize.cleanHookOutput(output) : output;
+  return cleaned.hookSpecificOutput.additionalContext;
+}
+
+function isCliEntry() {
+  try {
+    return process.argv[1] !== undefined && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url);
+  } catch {
+    return false;
+  }
+}
+
 async function main() {
   const raw = await readStdin(3000);
   let payload = null;
@@ -77,37 +116,15 @@ async function main() {
   } catch {
     stateRoot = null;
   }
-  if (!stateRoot) {
+  const context = stateRoot ? await runsReconciliationContext({ stateRoot }) : null;
+  if (!context) {
     console.log(JSON.stringify({ continue: true, suppressOutput: true }));
     return;
   }
-
-  const findings = reconcile(readLedgerTail(stateRoot));
-  if (findings.length === 0) {
-    console.log(JSON.stringify({ continue: true, suppressOutput: true }));
-    return;
-  }
-
-  // Ledger fields are data. With the switch on the run and the session id are identifiers: each is written exactly (escaped,
-  // not cleaned; a written form over 200 characters is replaced by a notice), and the time is cleaned to one line.
-  const sanitize = await loadContextText();
-  const field = (value) => (sanitize ? sanitize.cleanHostText(value, 200) : value);
-  const identifier = (value) => (sanitize ? sanitize.escapeIdentifier(value, 200) : value);
-  const lines = [
-    `[RUN RECONCILIATION] ${findings.length} unattended run(s) ended without a notepad closeout — the run's friction was not captured:`,
-    ...findings.map((entry) => `- ${identifier(entry.run)}${entry.sessionId ? ` (session ${identifier(entry.sessionId)})` : ''}: ended ${field(entry.ts)} without a notepad closeout`),
-    'Nothing was changed automatically. If a lesson was learned in those runs, record it now (the notepad is the refit surface); otherwise acknowledge and move on.',
-  ];
-
-  // The number of findings is not bounded, so with the switch on the whole message is also bounded where it is emitted.
-  const output = {
+  console.log(JSON.stringify({
     continue: true,
-    hookSpecificOutput: {
-      hookEventName: 'SessionStart',
-      additionalContext: lines.join('\n'),
-    },
-  };
-  console.log(JSON.stringify(sanitize ? sanitize.cleanHookOutput(output) : output));
+    hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: context },
+  }));
 }
 
-await main();
+if (isCliEntry()) await main();

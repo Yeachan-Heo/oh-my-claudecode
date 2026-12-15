@@ -7,6 +7,29 @@ import {
   type HookType,
 } from '../bridge.js';
 
+describe('keyword-detector native thinking', () => {
+  const detect = (prompt: string) => processHook('keyword-detector', { prompt, directory: process.cwd() });
+
+  it.each(['ultrathink', 'UltraThink'])(
+    'leaves %s to Claude Code',
+    async (prompt) => {
+      expect(await detect(prompt)).toEqual({ continue: true });
+    },
+  );
+
+  it.each(['울트라씽크', 'ウルトラシンク'])('preserves only translation guidance for %s', async (prompt) => {
+    const baseline = await detect('안녕하세요');
+    expect(baseline.message).toContain('[PROMPT TRANSLATION]');
+    expect(await detect(prompt)).toEqual(baseline);
+  });
+
+  it('preserves search guidance without adding thinking instructions', async () => {
+    const search = await detect('search the codebase');
+    expect(search.message).toContain('<search-mode>');
+    expect(await detect('ultrathink and search the codebase')).toEqual(search);
+  });
+});
+
 describe('processHook - Environment Kill-Switches', () => {
   const originalEnv = process.env;
 

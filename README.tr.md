@@ -297,7 +297,7 @@ OpenClaw yüklerini özel bir HTTPS otomasyon uç noktasına ileten bir referans
 - **[Tam Referans](docs/REFERENCE.md)** — Kapsamlı özellik dokümantasyonu
 - **[Performans İzleme](docs/PERFORMANCE-MONITORING.md)** — Ajan takibi, hata ayıklama ve optimizasyon
 - **[Web Sitesi](https://yeachan-heo.github.io/oh-my-claudecode-website)** — İnteraktif rehberler ve örnekler
-- **[Geçiş Rehberi](docs/MIGRATION.md)** — v2.x'den yükseltme
+- **[Geçiş Rehberi](docs/MIGRATION.md)** — v4.x'den yükseltme
 - **[Mimari](docs/ARCHITECTURE.md)** — Arka planda nasıl çalıştığı
 
 ---
