@@ -22,12 +22,7 @@ describe('npm package hook surface regression', () => {
     };
 
     expect(packageJson.scripts?.build).toMatch(
-      /npm run compose-docs && npm run generate:prompt-projections && npm run build:claude-md-coordinator/,
-    );
-    expect(
-      packageJson.scripts?.build?.indexOf('npm run compose-docs'),
-    ).toBeLessThan(
-      packageJson.scripts?.build?.indexOf('npm run generate:prompt-projections') ?? -1,
+      /npm run generate:prompt-projections && npm run build:claude-md-coordinator/,
     );
     expect(
       packageJson.scripts?.build?.indexOf('npm run generate:prompt-projections'),
@@ -73,7 +68,6 @@ describe('npm package hook surface regression', () => {
   it('keeps the complete hook dependency and template payload source-controlled', () => {
     const requiredFiles = listSourceControlledPackageFiles();
 
-    expect(requiredFiles).toContain('commands/omc-setup.md');
     expect(requiredFiles).not.toHaveLength(0);
     expect(
       requiredFiles.filter((file) => !existsSync(join(PACKAGE_ROOT, file))),

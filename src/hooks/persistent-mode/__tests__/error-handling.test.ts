@@ -3,12 +3,20 @@
  * Ensures the persistent-mode hook doesn't hang on errors
  */
 
-import { describe, it, expect } from 'vitest';
+import { afterAll, describe, it, expect } from 'vitest';
 import { spawn } from 'child_process';
-import { readFileSync } from 'fs';
+import { copyFileSync, mkdtempSync, readFileSync, rmSync } from 'fs';
+import { tmpdir } from 'os';
 import { join } from 'path';
+import { copyHookLibDir } from '../../../__tests__/helpers/hook-lib.js';
 
-const TEMPLATE_HOOK_PATH = join(__dirname, '../../../../templates/hooks/persistent-mode.mjs');
+// The standalone template imports ./lib/ at load time; the installer provides that
+// directory from scripts/lib, so the fixture mirrors the installed layout.
+const TEMPLATE_HOOK_ROOT = mkdtempSync(join(tmpdir(), 'omc-persistent-mode-template-'));
+copyHookLibDir(join(TEMPLATE_HOOK_ROOT, 'lib'));
+copyFileSync(join(__dirname, '../../../../templates/hooks/persistent-mode.mjs'), join(TEMPLATE_HOOK_ROOT, 'persistent-mode.mjs'));
+afterAll(() => rmSync(TEMPLATE_HOOK_ROOT, { recursive: true, force: true }));
+const TEMPLATE_HOOK_PATH = join(TEMPLATE_HOOK_ROOT, 'persistent-mode.mjs');
 const SCRIPT_HOOK_PATH = join(__dirname, '../../../../scripts/persistent-mode.mjs');
 const TIMEOUT_MS = 3000;
 

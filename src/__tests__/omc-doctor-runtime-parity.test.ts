@@ -16,7 +16,7 @@ const source = (name: string) => {
 };
 const FUNCTIONS = ['readJsonFile', 'parseSemver', 'semverCompare', 'getPluginCacheBase', 'isPathInsideOrEqual', 'isManagedPluginCacheRoot', 'getLatestPluginCacheVersion', 'getPluginVersion'];
 
-// getClaudeMdVersion() of the runtime for a configuration directory: the marker its drift check compares ('unknown' where none is readable).
+// getClaudeMdVersion() of the runtime for a configuration directory: the marker its drift check compares ('unknown' for OMC text without a readable marker, null for a CLAUDE.md with no OMC content).
 const markerOf = (configDir: string): unknown => vm.runInNewContext(
   `${['readJsonFile', 'extractOmcVersion', 'getClaudeMdVersion'].map(source).join('\n')}\ngetClaudeMdVersion()`,
   { existsSync, readFileSync, readdirSync, statSync, join: path.join, configDir },
@@ -244,7 +244,7 @@ describe.skipIf(process.platform === 'win32')('omc-doctor: Step 4 names the vers
     const VARIANT = '<!-- omc:version:5.7.0 -->';
     const exact = (version: string) => `<!-- OMC:VERSION:${version} -->`;
     // runtime: what getClaudeMdVersion() returns; doctor: the version the doctor prints (a variant is its diagnostic reading where the runtime has none).
-    const cases: Array<{ label: string; files: Record<string, string>; runtime: string; doctor: string }> = [
+    const cases: Array<{ label: string; files: Record<string, string>; runtime: string | null; doctor: string }> = [
       { label: 'a variant in CLAUDE.md that references a companion with the exact marker', files: { 'CLAUDE.md': `${VARIANT}\nsee CLAUDE-omc.md\n`, 'CLAUDE-omc.md': exact('5.8.0') }, runtime: '5.8.0', doctor: '5.8.0' },
       { label: 'a variant in CLAUDE.md, the exact marker in a companion that is not referenced', files: { 'CLAUDE.md': VARIANT, 'CLAUDE-omc.md': exact('5.8.0') }, runtime: '5.8.0', doctor: '5.8.0' },
       { label: 'a variant in the first companion, the exact marker in the next one', files: { 'CLAUDE.md': 'nothing\n', 'CLAUDE-a.md': VARIANT, 'CLAUDE-b.md': exact('5.8.0') }, runtime: '5.8.0', doctor: '5.8.0' },
@@ -259,7 +259,7 @@ describe.skipIf(process.platform === 'win32')('omc-doctor: Step 4 names the vers
       { label: 'a name that goes on after .md is no reference: the companion that is not referenced is not read, the default one is', files: { 'CLAUDE.md': '@CLAUDE-old.md.bak\n', 'CLAUDE-old.md': exact('5.7.0'), 'CLAUDE-omc.md': exact('5.8.0') }, runtime: '5.8.0', doctor: '5.8.0' },
       { label: 'a name followed by a closing parenthesis is a reference', files: { 'CLAUDE.md': 'see (CLAUDE-old.md)\n', 'CLAUDE-old.md': exact('5.7.0'), 'CLAUDE-omc.md': exact('5.8.0') }, runtime: '5.7.0', doctor: '5.7.0' },
       { label: 'a name at the end of the text is a reference', files: { 'CLAUDE.md': '@CLAUDE-old.md', 'CLAUDE-old.md': exact('5.7.0'), 'CLAUDE-omc.md': exact('5.8.0') }, runtime: '5.7.0', doctor: '5.7.0' },
-      { label: 'a reference to a companion that is not there: the other companions are not scanned', files: { 'CLAUDE.md': 'see CLAUDE-gone.md\n', 'CLAUDE-omc.md': exact('5.8.0') }, runtime: 'unknown', doctor: '(missing marker)' },
+      { label: 'a reference to a companion that is not there: the other companions are not scanned', files: { 'CLAUDE.md': 'see CLAUDE-gone.md\n', 'CLAUDE-omc.md': exact('5.8.0') }, runtime: null, doctor: '(missing marker)' },
       { label: 'a variant in CLAUDE.md and no companion: the runtime has no marker, the doctor shows the variant it cannot read as drift', files: { 'CLAUDE.md': VARIANT }, runtime: 'unknown', doctor: '5.7.0' },
       { label: 'a variant in the only companion: the runtime has no marker, the doctor shows the variant', files: { 'CLAUDE.md': 'nothing\n', 'CLAUDE-omc.md': VARIANT }, runtime: 'unknown', doctor: '5.7.0' },
     ];
