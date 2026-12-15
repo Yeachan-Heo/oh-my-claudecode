@@ -11,6 +11,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 const REPO_ROOT = join(__dirname, '..', '..');
 const RUN_CJS_SOURCE = join(REPO_ROOT, 'scripts', 'run.cjs');
 const WINDOWS_SEARCH_SOURCE = join(REPO_ROOT, 'scripts', 'lib', 'windows-search.cjs');
+const HOOK_TIMEOUT_SOURCE = join(REPO_ROOT, 'scripts', 'lib', 'hook-timeout.cjs');
 const ROW_FILE = 'hook-timing.jsonl';
 const MIB = 1024 * 1024;
 
@@ -68,6 +69,7 @@ function makePlugin(root: string, name: string, timing: boolean): string {
   const source = readFileSync(RUN_CJS_SOURCE, 'utf8');
   writeFileSync(join(dir, 'scripts', 'run.cjs'), timing ? source : withoutTiming(source));
   copyFileSync(WINDOWS_SEARCH_SOURCE, join(dir, 'scripts', 'lib', 'windows-search.cjs'));
+  copyFileSync(HOOK_TIMEOUT_SOURCE, join(dir, 'scripts', 'lib', 'hook-timeout.cjs'));
   writeFileSync(join(dir, 'hooks', 'hooks.json'), JSON.stringify({ hooks: HOOKS }));
   for (const [file, text] of Object.entries(SCRIPTS)) writeFileSync(join(dir, 'scripts', file), text);
   return dir;
