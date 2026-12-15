@@ -69,6 +69,7 @@ async function rulesContextFor({ toolName, filePath, sessionId, cwd }, maxChars)
     try {
       names = hook.getRulesForFile(filePath).flatMap((rule) => [
         rule.relativePath,
+        ...(rule.realPath ? [rule.realPath] : []),
         ...(String(rule.matchReason).startsWith('glob: ') ? [String(rule.matchReason).slice('glob: '.length)] : []),
       ]);
     } catch {

@@ -103,7 +103,7 @@ export function createRulesInjectorHook(workingDirectory: string) {
         }
 
         const contentHash = createContentHash(body);
-        if (isDuplicateByContentHash(contentHash, cache.contentHashes) || pending.has(contentHash)) continue;
+        if (isDuplicateByContentHash(contentHash, cache.contentHashes)) continue;
 
         const relativePath = relativePathOf(candidate.path);
         const rule: RuleToInject = {
@@ -112,6 +112,9 @@ export function createRulesInjectorHook(workingDirectory: string) {
           content: body,
           distance: candidate.distance,
         };
+        // Mirrored rules share a body, but their rendered paths and match headers can differ in size.
+        const previous = pending.get(contentHash);
+        if (previous && measure(formatRule(previous.rule)) <= measure(formatRule(rule))) continue;
         pending.set(contentHash, { rule, realPath: candidate.realPath });
       } catch {
         // Skip files that can't be read
@@ -162,14 +165,14 @@ export function createRulesInjectorHook(workingDirectory: string) {
     /**
      * Get rules for a specific file without marking as injected.
      */
-    getRulesForFile: (filePath: string): RuleToInject[] => {
+    getRulesForFile: (filePath: string): (RuleToInject & { realPath: string })[] => {
       const resolved = resolveFilePath(filePath);
       if (!resolved) return [];
 
       const projectRoot = findProjectRoot(resolved);
 
       const ruleFileCandidates = findRuleFiles(projectRoot, resolved);
-      const rules: RuleToInject[] = [];
+      const rules: (RuleToInject & { realPath: string })[] = [];
 
       for (const candidate of ruleFileCandidates) {
         try {
@@ -190,6 +193,7 @@ export function createRulesInjectorHook(workingDirectory: string) {
             : candidate.path;
 
           rules.push({
+            realPath: candidate.realPath,
             relativePath,
             matchReason,
             content: body,

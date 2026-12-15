@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { resolve, join } from 'node:path';
 import { describe, expect, it } from 'vitest';
@@ -28,6 +28,71 @@ function runHook(input: Record<string, unknown>, extraEnv?: Record<string, strin
     hookSpecificOutput?: { hookEventName?: string; additionalContext?: string };
   };
 }
+
+it.each(['rules', 'directory'])('retains healthy context when %s processing throws', failing => {
+  const root = mkdtempSync(join(tmpdir(), 'injector-error-'));
+  try {
+    const marker = join(root, 'committed');
+    writeFileSync(join(root, 'package.json'), '{"type":"module"}');
+    for (const [name, factory, body] of [
+      ['rules-injector', 'createRulesInjectorHook', `
+        stage(() => writeFileSync(${JSON.stringify(marker)}, 'saved'));
+        ${failing === 'rules' ? 'throw Error("rules");' : 'return "healthy rules";'}`],
+      ['directory-readme-injector', 'createDirectoryReadmeInjectorHook',
+        failing === 'directory' ? 'throw Error("directory");' : 'return "healthy directory";'],
+    ]) {
+      const dir = join(root, 'dist', 'hooks', name);
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, 'index.js'), `
+        import { writeFileSync } from 'node:fs';
+        export const ${factory} = () => ({
+          processToolExecution(tool, file, session, limit, measure, stage) { ${body} }
+        });`);
+    }
+    const out = runHook({ cwd: root, tool_name: 'Read', tool_input: { file_path: 'a.js' } },
+      { CLAUDE_PLUGIN_ROOT: root });
+    expect(out.hookSpecificOutput?.additionalContext).toBe(failing === 'rules' ? 'healthy directory' : 'healthy rules');
+    expect(existsSync(marker)).toBe(failing === 'directory');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+it('quotes the complete skipped rule path including invisible characters in the root and filename', () => {
+  const root = mkdtempSync(join(tmpdir(), 'rules-\u200b-'));
+  try {
+    const dir = join(root, '.claude', 'rules');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(root, 'package.json'), '{}');
+    const rule = join(dir, 'style\u200b.md');
+    writeFileSync(rule, '---\nalwaysApply: true\n---\n' + 'x'.repeat(9100));
+    const out = runHook({ cwd: root, tool_name: 'Read', tool_input: { file_path: 'a.js' }, session_id: 'escaped' },
+      { HOME: root, USERPROFILE: root, CLAUDE_CONFIG_DIR: join(root, 'config'), OMC_CONTEXT_TEXT_SANITIZE: '1' });
+    expect(out.hookSpecificOutput?.additionalContext).toContain(JSON.stringify(realpathSync(rule)).replaceAll('\u200b', '\\u200b'));
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+it('delivers the fitting mirror once when the first rule header is too long', () => {
+  const root = mkdtempSync(join(tmpdir(), 'rules-mirror-'));
+  try {
+    writeFileSync(join(root, 'package.json'), '{}');
+    for (const [source, name] of [['.cursor', 'x'.repeat(120)], ['.claude', 'style']]) {
+      const dir = join(root, source, 'rules');
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, `${name}.md`), '---\nalwaysApply: true\n---\n' + 'a'.repeat(8900));
+    }
+    const input = { cwd: root, tool_name: 'Read', tool_input: { file_path: 'a.js' }, session_id: 'mirror' };
+    const env = { HOME: root, USERPROFILE: root, CLAUDE_CONFIG_DIR: join(root, 'config') };
+    const text = runHook(input, env).hookSpecificOutput?.additionalContext;
+    expect(text).toContain('style.md');
+    expect(text).toContain('a'.repeat(8900));
+    expect(runHook(input, env).hookSpecificOutput).toBeUndefined();
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
 
 it('retries undelivered rules after termination during directory I/O', () => {
   const root = mkdtempSync(join(tmpdir(), 'rules-retry-'));
