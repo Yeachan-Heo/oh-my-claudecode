@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
   captureGithubObservation,
+  createGhProcessExecutor,
   createGhWatchReader,
   type GhCommandResult,
   type GhExecutor,
@@ -103,6 +104,25 @@ const emptyThreads = () => threadPage([]);
 const passingChecks = (number: number) => fast([{ name: `ci-${number}`, state: 'SUCCESS', bucket: 'pass' }]);
 
 describe('live GitHub watch reader', () => {
+  it('hardens Windows executable lookup before creating a gh process executor', () => {
+    const variable = 'NoDefaultCurrentDirectoryInExePath';
+    const same = (key: string) => key.toUpperCase() === variable.toUpperCase();
+    const saved = Object.entries(process.env).filter(([key]) => same(key));
+    const platform = Object.getOwnPropertyDescriptor(process, 'platform');
+    try {
+      for (const key of Object.keys(process.env)) if (same(key)) delete process.env[key];
+      process.env.nodefaultcurrentdirectoryinexepath = '0';
+      Object.defineProperty(process, 'platform', { ...platform, value: 'win32' });
+      createGhProcessExecutor();
+      expect(Object.keys(process.env).filter(same)).toEqual([variable]);
+      expect(process.env[variable]).toBe('1');
+    } finally {
+      if (platform) Object.defineProperty(process, 'platform', platform);
+      for (const key of Object.keys(process.env)) if (same(key)) delete process.env[key];
+      for (const [key, value] of saved) if (value !== undefined) process.env[key] = value;
+    }
+  });
+
   it('captures one complete ordered observation of the explicit targets', async () => {
     const { executor, calls } = transport({
       view: (number) => view(number, { headRefName: number === 8 ? 'feature-$(touch pwned)' : `feature-${number}` }),
@@ -246,7 +266,17 @@ describe('live GitHub watch reader', () => {
     expect(observation.snapshots[0]).toMatchObject({
       checks: { kind: 'available', source: 'graphql-rollup', checks: [{ name: 'legacy/deploy', state: checkState }] },
     });
-    expect(observeWatchStatus(observation).verdict).toMatchObject({ kind: verdict });
+    expect(observeWatchStatus(observation)).toMatchObject({ verdict: { kind: verdict }, mergeAuthorized: false });
+
+    const reader = createGhWatchReader({ executor });
+    const step = await runWatchStep(
+      createWatchRun([target()], 'single', NOW, { intervalSeconds: 10, timeoutSeconds: 600, maxAttempts: 3, maxQueryFailures: 1 }),
+      { reader, now: () => NOW },
+    );
+    expect(step).toMatchObject({
+      kind: 'observation', done: true,
+      status: { verdict: { kind: verdict }, mergeAuthorized: false },
+    });
   });
 
   it('keeps oversized GraphQL errors typed and retryable through capture and runner', async () => {

@@ -16,6 +16,7 @@
  * derive from pstack's watch-pr `GhGitHubReader` (see docs/CREDITS.md).
  */
 import { spawn } from 'node:child_process';
+import { hardenWindowsExeSearch } from '../../utils/windows-search.js';
 import { WatchQueryError } from './runner.js';
 import {
   parseWatchObservation,
@@ -87,6 +88,9 @@ export function createGhProcessExecutor(limits: GhProcessLimits = {}): GhExecuto
   const timeoutMs = positive(limits.timeoutMs ?? DEFAULT_TIMEOUT_MS, 'timeoutMs', MAX_TIMEOUT_MS);
   const maxOutputBytes = Math.floor(positive(limits.maxOutputBytes ?? MAX_OUTPUT_BYTES, 'maxOutputBytes'));
   const killGraceMs = positive(limits.killGraceMs ?? DEFAULT_KILL_GRACE_MS, 'killGraceMs', MAX_KILL_GRACE_MS);
+  // Library callers can reach the executor without the standalone CLI entry.
+  // Harden before any spawn so a repository-local gh.exe cannot be selected.
+  hardenWindowsExeSearch();
   const external = limits.signal;
   return (argv, callSignal) => new Promise((resolve, reject) => {
     const signal = callSignal ?? external;
