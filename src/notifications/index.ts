@@ -77,7 +77,6 @@ export {
 } from "./hook-config.js";
 export {
   interpolateTemplate,
-  getDefaultTemplate,
   validateTemplate,
   computeTemplateVariables,
 } from "./template-engine.js";

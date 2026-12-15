@@ -1436,6 +1436,8 @@ describe('background operation detection (issue #3578)', () => {
       });
 
       expect(out.hookSpecificOutput.additionalContext).toContain('Background task launched');
+      // TaskOutput was removed in CC 2.1.277; the advice must not name it.
+      expect(out.hookSpecificOutput.additionalContext).not.toContain('TaskOutput');
     });
 
     it('fires for a Task output leading with the launch announcement', () => {
