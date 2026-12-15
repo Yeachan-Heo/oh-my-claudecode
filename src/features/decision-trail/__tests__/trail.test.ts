@@ -6,7 +6,7 @@ import { getOmcRoot } from '../../../lib/worktree-paths.js';
 import {
   appendDecisionTrail, DECISION_TRAIL_HEADER, defaultDecisionTrailPath, readDecisionTrail,
   type DecisionTrailEntry,
-} from '../../index.js';
+} from '../index.js';
 
 let root: string;
 let state: string;

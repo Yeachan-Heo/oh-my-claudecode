@@ -81,7 +81,7 @@ it('refuses to reinstall an existing installation without --force', async () => 
 
 it('prints a deprecation note for omc install unless --quiet', async () => {
   await run('install');
-  expect(console.error).toHaveBeenCalledWith(expect.stringContaining('Deprecated: "omc install"'));
+  expect(console.error).toHaveBeenCalledWith(expect.stringContaining('[omc] `omc install` is deprecated and will be removed in the next major. Use `omc setup` instead.'));
 });
 
 it('keeps a successful omc install --quiet silent', async () => {

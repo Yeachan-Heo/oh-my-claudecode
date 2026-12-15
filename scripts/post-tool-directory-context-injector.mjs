@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 
 /**
- * PostToolUse Hook: Directory Context Injector (issue #4006 finding 1)
+ * PostToolUse Directory Context Injector (issue #4006 finding 1)
  *
  * Injects the nearest README.md / AGENTS.md files, walking up from the
  * accessed file to the working directory root, into context when Claude
@@ -9,18 +9,18 @@
  *
  * Claude Code's own memory loader discovers nested CLAUDE.md only, so a
  * nested AGENTS.md — which is exactly what `deepinit` generates — is never
- * loaded natively. The directory-readme-injector hook implementation existed
- * but was registered nowhere, so no install ever ran it and every nested
- * deepinit file was inert.
+ * loaded natively.
  *
  * Dedup is per session and per resolved context-file path (see the hook's
  * storage module), so the same AGENTS.md is injected at most once per session
  * no matter how many files under it are touched.
+ *
+ * This module is not a hook of its own: post-tool-rules-injector.mjs, the one registered PostToolUse handler for these
+ * tools, calls directoryContextFor in-process.
  */
 
-import { isAbsolute, join, dirname } from 'path';
+import { dirname, join } from 'path';
 import { fileURLToPath, pathToFileURL } from 'url';
-import { readStdin } from './lib/stdin.mjs';
 import { loadContextText } from './lib/context-text-loader.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -42,89 +42,31 @@ try {
   // dist not available — skip directory context injection silently
 }
 
-/**
- * Extract the primary file path from tool input.
- * All tracked tools (read, write, edit, multiedit) expose file_path at the
- * top level of tool_input.
- */
-function extractFilePath(toolInput) {
-  if (!toolInput) return null;
-  return toolInput.file_path || toolInput.path || null;
-}
-
 // Opt-in text cleaning (OMC_CONTEXT_TEXT_SANITIZE=1 or true): the README text read from disk is cleaned before it is
 // injected. The header and the truncation notice that the injector module writes name the file (the notice tells the model
 // to read it), so the paths of the context files are identifiers: they are written exactly, and the text around them is
 // cleaned (see cleanTextBlockKeeping). The module is loaded only when the switch is on; with the switch off the text is
 // injected unchanged.
-async function main() {
-  // Honor the documented kill switches (issues #838, #3253) with the same
-  // `post-tool-use` event token as the other PostToolUse hooks.
-  const skipHooks = (process.env.OMC_SKIP_HOOKS || '').split(',').map((s) => s.trim());
-  if (
-    process.env.DISABLE_OMC === '1' ||
-    process.env.DISABLE_OMC === 'true' ||
-    skipHooks.includes('post-tool-use')
-  ) {
-    console.log(JSON.stringify({ continue: true }));
-    return;
-  }
+// Returns the context text for one accessed file within maxChars, or null when there is none. Context files that do not
+// fit are left out and named in a notice (see the injector module).
+export async function directoryContextFor({ toolName, filePath, sessionId, cwd }, maxChars) {
+  if (!createDirectoryReadmeInjectorHook) return null;
 
-  try {
-    const input = await readStdin();
-    if (!input.trim()) {
-      console.log(JSON.stringify({ continue: true }));
-      return;
-    }
-
-    let data = {};
-    try { data = JSON.parse(input); } catch { /* ignore parse errors */ }
-
-    if (!createDirectoryReadmeInjectorHook) {
-      console.log(JSON.stringify({ continue: true }));
-      return;
-    }
-
-    const toolName = data.tool_name || data.toolName || '';
-    const toolInput = data.tool_input || data.toolInput || {};
-    const sessionId = data.session_id || data.sessionId || 'unknown';
-    const cwd = data.cwd || process.cwd();
-
-    const rawPath = extractFilePath(toolInput);
-    if (!rawPath) {
-      console.log(JSON.stringify({ continue: true }));
-      return;
-    }
-
-    const filePath = isAbsolute(rawPath) ? rawPath : join(cwd, rawPath);
-
-    const hook = createDirectoryReadmeInjectorHook(cwd);
-    const contextText = hook.processToolExecution(toolName, filePath, sessionId);
-
-    if (contextText) {
-      const sanitize = await loadContextText();
-      let paths = [];
-      if (sanitize && typeof hook.getContextFilesForFile === 'function') {
-        try {
-          paths = hook.getContextFilesForFile(filePath);
-        } catch {
-          // The paths are not known: the text is cleaned as a whole.
-        }
+  const hook = createDirectoryReadmeInjectorHook(cwd);
+  const sanitize = await loadContextText();
+  let paths;
+  const render = text => {
+    if (!sanitize || !text) return text;
+    if (paths === undefined) {
+      try {
+        paths = hook.getContextFilesForFile(filePath);
+      } catch {
+        // The paths are not known: the text is cleaned as a whole.
+        paths = [];
       }
-      console.log(JSON.stringify({
-        continue: true,
-        hookSpecificOutput: {
-          hookEventName: 'PostToolUse',
-          additionalContext: sanitize ? sanitize.cleanTextBlockKeeping(contextText, paths) : contextText,
-        },
-      }));
-    } else {
-      console.log(JSON.stringify({ continue: true }));
     }
-  } catch {
-    // Always continue on error — context injection is additive only
-    console.log(JSON.stringify({ continue: true }));
-  }
+    return sanitize.cleanTextBlockKeeping(text, paths);
+  };
+  const contextText = hook.processToolExecution(toolName, filePath, sessionId, maxChars, text => render(text).length);
+  return contextText ? render(contextText) : null;
 }
-
-main();

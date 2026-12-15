@@ -11,7 +11,7 @@ import {
   type TrustedVerificationRequirements,
   type VerificationReceipt,
   type VerificationReceiptContext,
-} from '../../index.js';
+} from '../index.js';
 
 const UNIT = 'node --test\n# declared command with a\ttab';
 const TYPECHECK = 'npm run typecheck';
