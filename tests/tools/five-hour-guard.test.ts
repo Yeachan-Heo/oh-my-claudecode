@@ -2416,6 +2416,28 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     expect(result.status, result.stderr).toBe(0);
   });
 
+  it.each([
+    `bash -c 'python.exe $"C:/hooks/other.py"'; python.exe C:/hooks/audit.py`,
+    'C:/Python/python.exe -W ignore::DeprecationWarning audit.py',
+  ])('retains Windows hook collisions after an incomplete scan: %s', (command) => {
+    const f = fixture('incomplete-hook');
+    writeFileSync(f.settings, JSON.stringify({ env: { PATH: 'C:/hooks' }, statusLine: { type: 'command', command } }));
+    const result = runPyCode([
+      'import ntpath, os, runpy, sys',
+      'settings = sys.argv.pop(2)',
+      'sys.argv = sys.argv[1:]',
+      'guard = runpy.run_path(sys.argv[0])',
+      'scan = guard["registered_runtime_files"]',
+      'scan.__globals__["SETTINGS"] = settings',
+      'os.name, os.path, os.sep = "nt", ntpath, ntpath.sep',
+      'os.pathsep = ntpath.pathsep',
+      'files = scan()',
+      'assert any(role == guard["UNSCANNED"] for role, _ in files), files',
+      'assert any(role == guard["OTHER_PROGRAM"] and ntpath.normpath(p) == ntpath.normpath("C:/hooks/audit.py") for role, p in files), files',
+    ].join('\n'), [GUARD, f.settings, ...guardArgs(f)]);
+    expect(result.status, result.stderr).toBe(0);
+  });
+
   it('retains unread records and the Windows interpreter after an unresolved gettext retry', () => {
     const f = fixture('gettext-retry');
     const result = runPyCode([
