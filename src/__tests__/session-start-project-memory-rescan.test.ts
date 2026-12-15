@@ -8,7 +8,7 @@ import { detectProjectEnvironment } from "../hooks/project-memory/detector.js";
 const SCRIPT_PATH = join(process.cwd(), "scripts", "session-start.mjs");
 const TWO_DAYS_MS = 2 * 24 * 60 * 60 * 1000;
 
-async function withProject(run: (projectDir: string, runHook: (pluginRoot?: string) => string) => Promise<void> | void) {
+async function withProject(run: (projectDir: string, runHook: (pluginRoot?: string) => string) => Promise<void> | void, env: NodeJS.ProcessEnv = {}) {
   const sandbox = mkdtempSync(join(tmpdir(), "omc-session-start-pm-"));
   const projectDir = join(sandbox, "project");
   mkdirSync(projectDir, { recursive: true });
@@ -20,7 +20,7 @@ async function withProject(run: (projectDir: string, runHook: (pluginRoot?: stri
       cwd: projectDir,
       input: JSON.stringify({ cwd: projectDir, session_id: "sess-pm", hook_event_name: "SessionStart" }),
       encoding: "utf-8",
-      env: { ...process.env, CLAUDE_PLUGIN_ROOT: pluginRoot, CLAUDE_CONFIG_DIR: join(sandbox, "claude"), OMC_STATE_DIR: "" },
+      env: { ...process.env, ...env, CLAUDE_PLUGIN_ROOT: pluginRoot, CLAUDE_CONFIG_DIR: join(sandbox, "claude"), OMC_STATE_DIR: "" },
     });
     expect(result.status).toBe(0);
     return result.stdout;
@@ -72,6 +72,29 @@ describe("session-start with stale project memory", () => {
       expect(rescanned.hotPaths).toEqual(expect.arrayContaining([expect.objectContaining({ path: "src/keep.ts" })]));
       expect(rescanned.probeExtraKey).toBe("written by project_memory_write");
     }));
+
+  it("lets a slow wiki rebuild release its lock without injecting late context", () =>
+    withProject(async (projectDir, runHook) => {
+      const wiki = join(projectDir, ".omc", "wiki");
+      mkdirSync(wiki, { recursive: true });
+      writeFileSync(join(wiki, "slow.md"), "---\ntitle: Slow\ncategory: setup\n---\n\nSlow page.\n");
+      writeFileSync(join(projectDir, "slow-read.cjs"), `
+        const fs = require("node:fs");
+        const read = fs.readFileSync;
+        fs.readFileSync = function(path, ...args) {
+          if (String(path).endsWith("slow.md") && fs.existsSync(".omc/wiki/.wiki-lock.lock")) {
+            fs.writeFileSync("locked", "");
+            Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1500);
+          }
+          return read(path, ...args);
+        };
+        require("node:module").syncBuiltinESMExports();
+      `);
+      expect(runHook()).not.toContain("[LLM Wiki:");
+      expect(existsSync(join(projectDir, "locked"))).toBe(true);
+      await expect.poll(() => existsSync(join(wiki, ".wiki-lock.lock")), { timeout: 3000 }).toBe(false);
+      expect(readFileSync(join(wiki, "index.md"), "utf8")).toContain("slow.md");
+    }, { NODE_OPTIONS: "--require=./slow-read.cjs" }));
 
   it("shows the wiki index in the same session start", () =>
     withProject((projectDir, runHook) => {

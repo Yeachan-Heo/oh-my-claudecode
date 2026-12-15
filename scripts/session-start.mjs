@@ -1616,9 +1616,9 @@ async function runAbsorbedStep(step, options) {
     });
   } finally {
     clearTimeout(timer);
-    // A rescan may own the project-memory lock. Stop waiting without
+    // Rescans and wiki updates may hold file locks. Stop waiting without
     // interrupting an atomic save or the lock helper's finally block.
-    if (step === 'rescan') {
+    if (step === 'rescan' || step === 'wiki') {
       if (child.connected) child.disconnect();
     } else {
       child.kill('SIGKILL');
