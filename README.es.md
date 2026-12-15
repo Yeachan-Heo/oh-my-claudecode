@@ -92,7 +92,7 @@ omc setup
 
 Si ejecutas OMC mediante `omc --plugin-dir <path>` o `claude --plugin-dir <path>`, añade `--plugin-dir-mode` a `omc setup` (o exporta `OMC_PLUGIN_ROOT` antes de ejecutarlo) para que el instalador no duplique las habilidades/agentes que el plugin ya proporciona en tiempo de ejecución. Consulta la [sección Plugin directory flags en REFERENCE.md](./docs/REFERENCE.md#plugin-directory-flags) para una matriz de decisión completa y todos los indicadores disponibles.
 
-**Paso 3: Construye algo**
+**Paso 3: Construye algo** (flujo predeterminado: Autopilot)
 
 ```bash
 # Dentro de una sesión de Claude Code / OMC
@@ -305,7 +305,7 @@ Múltiples estrategias para diferentes casos de uso — desde la orquestación r
 | **Team (recomendado)**      | Pipeline canónico por etapas (`team-plan → team-prd → team-exec → team-verify → team-fix`) | Agentes Claude coordinados en una lista de tareas compartida         |
 | **omc team (CLI)**          | Trabajadores CLI en tmux — procesos reales `claude`/`codex`/`gemini`/`antigravity`/`grok`/`cursor-agent` en paneles divididos | Tareas con Codex/Gemini/Antigravity/Grok/Cursor CLI; se inician bajo demanda, terminan al completar |
 | **Asesor tri-modelo (`/ask codex` + `/ask antigravity`)** | Claude sintetiza la salida de ambos asesores                | Trabajo mixto de backend + UI que necesita Codex y Antigravity          |
-| **Autopilot**               | Ejecución autónoma (un único agente líder)                                              | Trabajo de feature end-to-end con mínima ceremonia                      |
+| **Autopilot (predeterminado)**               | Ejecución autónoma (un único agente líder)                                              | Trabajo de feature end-to-end con mínima ceremonia                      |
 | **Execute**                 | Ejecución persistente con bucles de verificación/corrección, del plan al código funcionando | Tareas que deben completarse totalmente (sin parciales silenciosos)  |
 | **Verify**                  | Comprobaciones de finalización basadas en evidencia hasta que pasen los objetivos de tests/build/lint/typecheck | Puertas de calidad que requieren ciclos repetidos de diagnóstico/corrección |
 | **Claude Code `/goal`**     | Bucle nativo de objetivos entre turnos de Claude Code                                   | Una condición de finalización medible por sesión; no es un registro de evidencia de OMC |
