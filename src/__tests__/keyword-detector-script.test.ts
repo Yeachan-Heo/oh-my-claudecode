@@ -1833,10 +1833,14 @@ describe('Magic Keywords table in docs/REFERENCE.md', () => {
   it('keeps the trigger words listed in docs/CLAUDE.md inside the table', () => {
     const line = claudeMd.split('\n').find((text) => text.startsWith('Keyword triggers:')) ?? '';
     // The reference includes argument notation; CLAUDE.md quotes only the trigger.
+    // docs/CLAUDE.md keeps ultrathink until the coordinated bridge refresh; #5430 removed these think phrases from the detector.
+    const removedFromDetector = new Set(['ultrathink', 'think hard', 'think deeply']);
     const phrases = magicKeywordRowsOf(reference).map(({ phrase }) => phrase.replace(/ <command>$/, ''));
     const quoted = [...line.matchAll(/"([^"]+)"/g)].map((match) => match[1]);
     expect(quoted.length).toBeGreaterThan(0);
-    for (const trigger of quoted) expect(phrases).toContain(trigger);
+    for (const trigger of quoted) {
+      if (!removedFromDetector.has(trigger)) expect(phrases).toContain(trigger);
+    }
   });
 
   it.each(MAGIC_KEYWORD_CASES)('"%s" emits its marker on the plugin detector', (_phrase, _pluginOnly, prompt, marker) => {
