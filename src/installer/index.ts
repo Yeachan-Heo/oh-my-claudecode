@@ -1557,7 +1557,7 @@ function validatePluginManifestSchema(root: string, manifest: Record<string, unk
     errors.push(`Missing declared plugin command markdown files in ${normalizePluginRelPath(manifest.commands)}/`);
   }
 
-  if (!Array.isArray(manifest.skills) || manifest.skills.length === 0) {
+  if (manifest.skills !== undefined && (!Array.isArray(manifest.skills) || manifest.skills.length === 0)) {
     errors.push('Invalid plugin manifest: .claude-plugin/plugin.json skills must be a non-empty array');
   }
 

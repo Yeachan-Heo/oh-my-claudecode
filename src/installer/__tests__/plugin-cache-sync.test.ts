@@ -297,6 +297,20 @@ describe('syncInstalledPluginPayload', () => {
     ]));
   });
 
+  it('accepts a plugin manifest without a skills list when the skill tree is present', async () => {
+    const configDir = process.env.CLAUDE_CONFIG_DIR as string;
+    const cacheRoot = join(configDir, 'plugins', 'cache', 'omc', 'oh-my-claudecode', '4.14.4');
+
+    writePayloadTree(cacheRoot, '4.14.4');
+    writeFileSync(join(cacheRoot, '.claude-plugin', 'plugin.json'), JSON.stringify({
+      name: 'oh-my-claudecode',
+      commands: './commands/',
+    }));
+
+    const installer = await freshInstaller();
+    expect(installer.validatePluginCachePayload(cacheRoot)).toEqual({ valid: true, errors: [] });
+  });
+
   it('rejects manifest-declared skill paths that escape the plugin root', async () => {
     const configDir = process.env.CLAUDE_CONFIG_DIR as string;
     const cacheRoot = join(configDir, 'plugins', 'cache', 'omc', 'oh-my-claudecode', '4.14.4');
