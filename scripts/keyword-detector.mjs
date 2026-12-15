@@ -744,7 +744,7 @@ function insideWrappedQuote(text, position) {
       if (match[0].length <= 402 && !match[0].includes('\n')) continue;
       mask.fill(1, match.index, match.index + match[0].length);
       // An external verb can direct the opening command, not later examples.
-      const opening = match[0].slice(1).trimStart();
+      const opening = match[0].slice(1).trimStart().replace(/^[$/!][ \t]*/, '');
       const mode = opening.match(/^([\p{L}-]+(?: [\p{L}-]+)?)[ \t]*[:：]/u)?.[1];
       if (hasActivationBeforeQuote(text, match.index) ||
           (mode && hasRussianQuotedCommand(text, match.index, match.index + match[0].length, mode))) {
@@ -871,6 +871,9 @@ function hasRussianActivation(context, keyword, offset) {
       ? ` ${keyword}` : '"'.repeat(quote.length));
   for (const match of masked.matchAll(activation)) {
     if (match.index + match[0].length !== offset + keyword.length) continue;
+    // «Давай» proposes the action after the target, which may be a shutdown.
+    if (/^давай(?:те)?\s/iu.test(match[0]) &&
+        /^[ \t]+(?:пока[ \t]+)?(?:выключим|отключим|остановим|отменим|выключать|отключать|останавливать|отменять)(?![\p{L}\p{N}_])/iu.test(masked.slice(offset + keyword.length))) continue;
     // Scan the bounded prefix only for a matching modal, not at every word boundary.
     if (match[1] && /(?<![\p{L}\p{N}_])(?:если\s(?:[^,;.!?]|\.(?=[\p{L}\p{N}_]))*|не\s+(?:очень|особо|совсем|слишком)\s+)$/iu.test(masked.slice(0, match.index))) continue;
     // A reference can report an imperative as well as a modal instruction.
@@ -1071,7 +1074,8 @@ function isInformationalKeywordContext(text, position, keywordLength, keywordTex
     const continuation = suffix.match(/^(?:\s*,\s*|\s+)(?:и|(?:(?:а|и)\s+)?(?:затем|потом))\s+/iu);
     const next = continuation && suffix.slice(continuation[0].length).toLowerCase();
     if (polite && /^\s*[.!?？]*\s*$/u.test(suffix)) return false;
-    const directStop = /^(?:пожалуйста,?\s+)?(?:используй|запусти|включи|активируй)(?:те)?$/iu.test(prefix);
+    const directStop = /^(?:пожалуйста,?\s+)?(?:используй|запусти|включи|активируй)(?:те)?$/iu.test(prefix) ||
+      `${prefix} `.search(AUTOPILOT_ACTIVATION_BEFORE) === 0;
     if ((!prefix || polite || directStop) && (/^(?:\s*,\s*|\s+)пожалуйста\s*[.!?？]*\s*$/iu.test(suffix) ||
         /^\s*,\s*\p{Script=Cyrillic}/u.test(suffix) ||
         (next && (next.search(OMC_RU_IMPERATIVE_PATTERN) === 0 || /^(?:объясни|расскажи)(?:те)?(?=[\s,])/u.test(next))))) return false;
@@ -1231,9 +1235,16 @@ function isInformationalKeywordContext(text, position, keywordLength, keywordTex
     // keyword in the same clause or its immediate header overrides the shortcut.
     const prefix = clause && masked.slice(clause.from, lineOffset);
     const startsPayload = clause && (clause.from === 0 || /^\s*\d+\.\s*$/u.test(masked.slice(0, clause.from)));
-    const header = startsPayload && lineBounds.start > 0
-      ? text.slice(Math.max(0, lineBounds.start - OMC_RU_SPAN_LIMIT), lineBounds.start - 1).trimEnd().split('\n').pop()
-      : '';
+    let header = '';
+    if (startsPayload && russianActivation && lineBounds.start > 0) {
+      const lines = text.slice(Math.max(0, lineBounds.start - OMC_RU_SPAN_LIMIT), lineBounds.start - 1).trimEnd().split('\n');
+      header = lines.pop();
+      // A numbered item inherits the header of its contiguous list.
+      const numbered = /^\s*\d+[.)]\s+/u;
+      if (numbered.test(masked)) {
+        while (lines.length && numbered.test(header)) header = lines.pop().trimEnd();
+      }
+    }
     if (prefix && russianActivation && (hasGoverningReferenceRequest(prefix) ||
         (/[:：]$/u.test(header) && hasGoverningReferenceRequest(header)) ||
         /^\s*(?:пожалуйста[, ]+)?объясни(?:те)?(?!\p{L})/iu.test(prefix))) {
