@@ -1336,6 +1336,14 @@ describe('git-guardrails hook', () => {
     ['Write-Host "$(Write-Output `); git reset --hard HEAD)"', 2],
     ['$text = @"\n`$(git reset "--hard" HEAD)\n"@', 0],
     ["$text = @'\n$(git reset \"--hard\" HEAD)\n'@", 0],
+    ['foreach ($line in git reset --hard HEAD) { Write-Output $line }', 2],
+    ['foreach ($line in git status) { Write-Output $line }', 0],
+    ["$results = @{}; $results['reset'] = git reset --hard HEAD", 2],
+    ['$results["current key"] = git reset --hard HEAD', 2],
+    ["$results['git reset --hard HEAD'] = git status", 0],
+    ["git @('-C', $PWD.Path, 'reset', '--hard', 'HEAD')", 2],
+    ["git @('-C', $dirs['current'], 'reset', '--hard', 'HEAD')", 2],
+    ["git @('-C', $PWD.Path, 'status')", 0],
   ])('handles PowerShell escapes and continuations in %j', async (command, code) => {
     const result = await runHookInput(
       JSON.stringify({ tool_name: 'PowerShell', tool_input: { command }, cwd: root }),

@@ -171,6 +171,28 @@ function nativeArguments(text) {
   return words.map(value => `'${value.replaceAll("'", "'\\''")}'`).join(' ');
 }
 
+const dataReference = /\$(?:[\p{L}\p{Nd}_:]+|\{[\p{L}\p{Nd}_:]+\})(?:\.[\p{L}\p{Nd}_]+|\[(?:-?\d+|\$[\p{L}\p{Nd}_:]+)\])*/u.source;
+const arrayReference = new RegExp(`^${dataReference}$`, 'u');
+const indexStart = new RegExp(`${dataReference}\\[[ \\t]*$`, 'u');
+
+// A literal index key is data. Represent it as a numeric index so assignment
+// and array parsing see a single reference. Never swallow a substitution.
+function foldLiteralIndexes(tokens) {
+  const result = [];
+  for (let i = 0; i < tokens.length; i++) {
+    const part = tokens[i];
+    const before = result.at(-1);
+    const after = tokens[i + 1];
+    if (part.closed && (part.kind === 'single' || (part.kind === 'double' && !part.text.includes('$(')))
+        && before?.kind === 'code' && after?.kind === 'code'
+        && indexStart.test(before.text) && /^[ \t]*\]/.test(after.text)) {
+      before.text = before.text.trimEnd() + '0' + after.text.trimStart();
+      i++;
+    } else result.push(part);
+  }
+  return result;
+}
+
 function normalizePowerShell(command, depth = 0, argumentPosition = false) {
   // Never turn executable subexpressions into literal text at the recursion cap.
   if (depth >= 32) throw new RangeError(TOO_DEEP_LABEL);
@@ -186,7 +208,7 @@ function normalizePowerShell(command, depth = 0, argumentPosition = false) {
     return `$(${expression(body)})`;
   };
   const blocks = [];
-  function normalizePart({ kind, text, closed }) {
+  function normalizePart({ kind, text, closed }, previous) {
     if (kind === 'native') return nativeArguments(text);
     if (kind === 'group') {
       // A quoted value is one literal argument. A pipeline also supplies one
@@ -194,6 +216,10 @@ function normalizePowerShell(command, depth = 0, argumentPosition = false) {
       const array = text.startsWith('@(');
       const subexpression = text.startsWith('$(');
       let body = text.slice(array || subexpression ? 2 : 1, -1).trim();
+      // The collection after "in" runs as a pipeline, not as loop-variable arguments.
+      if (text.startsWith('(') && previous?.kind === 'code' && /(?:^|[;{}\n])\s*foreach\s*$/i.test(previous.text)) {
+        body = body.replace(/^\$(?:[\p{L}\p{Nd}_:]+|\{[^{}]+\})\s+in\s+/iu, '');
+      }
       // Peel only whole enclosing groups. The leading space puts the
       // tokenizer in argument position without treating sibling groups as one.
       for (let level = depth + 1; body.startsWith('('); level++) {
@@ -203,7 +229,7 @@ function normalizePowerShell(command, depth = 0, argumentPosition = false) {
         body = body.slice(1, -1).trim();
       }
       const collectsOutput = array || subexpression;
-      const parts = tokenizePowerShell(body, true, collectsOutput).filter(part => part.kind !== 'comment');
+      const parts = foldLiteralIndexes(tokenizePowerShell(body, true, collectsOutput)).filter(part => part.kind !== 'comment');
       // Empty arrays contribute no native arguments, not a placeholder word.
       if (collectsOutput && argumentPosition && parts.every(part => part.kind === 'code' && !part.text.trim())) return '';
       // Both @() and $() collect statement output as well as comma lists.
@@ -216,7 +242,7 @@ function normalizePowerShell(command, depth = 0, argumentPosition = false) {
         const code = part.text.replace(/``|`(?:\r\n?|\n)/g, token => token === '``' ? token : '');
         return code.split(/[\s,;]+/).filter(Boolean);
       });
-      if (elements && elements.every(item => typeof item !== 'string' || /^\$(?:[\p{L}\p{Nd}_:]+|\{[\p{L}\p{Nd}_:]+\})$/u.test(item))) {
+      if (elements && elements.every(item => typeof item !== 'string' || arrayReference.test(item))) {
         // Native binding omits nulls, but not quoted strings or unknown variables.
         const values = elements.filter(item => !argumentPosition || typeof item !== 'string' || !isNullVariable(item))
           .map(item => {
@@ -303,13 +329,13 @@ function normalizePowerShell(command, depth = 0, argumentPosition = false) {
   }
   // Comments are whitespace, including between an assignment target and '='.
   const parts = [];
-  for (let part of tokenizePowerShell(command, true)) {
+  for (let part of foldLiteralIndexes(tokenizePowerShell(command, true))) {
     if (part.kind === 'comment') part = { kind: 'code', text: ' ' };
     if (part.kind === 'code' && parts.at(-1)?.kind === 'code') parts.at(-1).text += part.text;
     else parts.push(part);
   }
-  return parts.map(part => {
-    const value = normalizePart(part);
+  return parts.map((part, index) => {
+    const value = normalizePart(part, parts[index - 1]);
     if (part.kind !== 'code') {
       argumentPosition = true;
     } else {
