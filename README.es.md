@@ -403,7 +403,6 @@ Estos atajos se ejecutan **dentro de una sesión de Claude Code / OMC**, no como
 | `/ralplan` / `ralplan`     | Habilidad / disparador de prompt | Consenso de planificación iterativa         | `/ralplan "plan this feature"`                 |
 | `/deep-interview`          | Habilidad slash              | Clarificación socrática de requisitos           | `/deep-interview "vague idea"`                 |
 | `deepsearch`               | Disparador de prompt         | Enrutamiento de búsqueda centrado en el código  | `deepsearch for auth middleware`               |
-| `ultrathink`               | Disparador de prompt         | Modo de razonamiento profundo                   | `ultrathink about this architecture`           |
 | `cancelomc`, `stopomc`     | Disparador de prompt         | Detiene los modos activos de OMC                | `stopomc`                                      |
 
 **Notas:**
@@ -486,7 +485,7 @@ Usa el HUD para la observabilidad en vivo y los artefactos de sesión/replay act
 **Jev** aporta toma de decisiones calibrada a la orquestación de OMC. Actívalo con variables de entorno:
 
 ```bash
-export TYPESAFE_API_KEY="sk-..."              # Clave de API de Jev (obligatoria)
+export TYPESAFE_API_KEY="sk-..."              # Clave de API de Jev (obligatoria salvo que OMC_JEV_ENDPOINT sea 127.0.0.1 o [::1])
 export OMC_JEV="all:active"                    # Todos los puntos de juicio activos
 export OMC_JEV_TIMEOUT_MS="2000"               # Timeout por llamada (por defecto: 2000ms)
 ```
@@ -496,7 +495,7 @@ export OMC_JEV_TIMEOUT_MS="2000"               # Timeout por llamada (por defect
 - `active`: la respuesta de Jev anula a la heurística; añade latencia (acotada por `OMC_JEV_TIMEOUT_MS`)
 - `off`: no se envían consultas a Jev (cero salida de datos)
 
-Jev decide el disparo de habilidades, el enrutamiento de modelos, la continuación de bucles, la poda de contexto, el dimensionamiento de tareas y los veredictos de finalización. Ante un timeout, un error HTTP o un fallo de análisis, el modo activo degrada a la heurística sin bloquear. Por defecto no sale ningún dato: sin configuración, no se envía nada a la API. Consulta **[Jev Judgment Points](docs/HOOKS.md#jev-judgment-points)** en HOOKS.md para la referencia completa de configuración y el registro de puntos.
+Jev decide el disparo de habilidades, el enrutamiento de modelos, la continuación de bucles, la poda de contexto, el dimensionamiento de tareas y los veredictos de finalización. Ante un timeout, un error HTTP o un fallo de análisis, el modo activo degrada a la heurística sin bloquear. Por defecto no sale ningún dato: sin `OMC_JEV` ni `OMC_JEV_PROFILE`, no se envía nada a la API, aunque haya clave. Consulta **[Jev Judgment Points](docs/HOOKS.md#jev-judgment-points)** en HOOKS.md para la referencia completa de configuración y el registro de puntos.
 
 ### Etiquetas de notificación (Telegram/Discord/Slack)
 
@@ -599,7 +598,7 @@ Consulta `scripts/openclaw-gateway-demo.mjs` para un gateway de referencia que r
 - **[Flujos de Trabajo Recomendados](https://yeachan-heo.github.io/oh-my-claudecode-website/docs/#workflows)** - Cadenas de habilidades probadas para tareas comunes
 - **[Notas de Versión](https://yeachan-heo.github.io/oh-my-claudecode-website/docs/#release-notes)** - Novedades en cada versión
 - **[Sitio Web](https://yeachan-heo.github.io/oh-my-claudecode-website)** - Guías interactivas y ejemplos
-- **[Guía de Migración](docs/MIGRATION.md)** - Actualización desde v2.x
+- **[Guía de Migración](docs/MIGRATION.md)** - Actualización desde v4.x
 - **[Arquitectura](docs/ARCHITECTURE.md)** - Cómo funciona internamente
 - **[Monitoreo de Rendimiento](docs/PERFORMANCE-MONITORING.md)** - Seguimiento de agentes, depuración y optimización
 - **[Matriz de compatibilidad Modelo × Agente](docs/agents/model-compatibility.md)** - Qué modelo combinar con cada agente (presets premium / balanceado / económico)

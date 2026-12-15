@@ -1,7 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { existsSync } from 'fs';
 import { spawnSync } from 'child_process';
-import { detectCli, detectAllClis, probeCli } from '../cli-detection.js';
+import { clearSecurityConfigCache } from '../../lib/security-config.js';
+import { detectCli, detectAllClis, probeCli, probeTeamCli } from '../cli-detection.js';
 
 vi.mock('child_process', async (importOriginal) => {
   const actual = await importOriginal<typeof import('child_process')>();
@@ -62,7 +63,36 @@ describe('cli-detection', () => {
     restorePlatform?.();
     restorePlatform = undefined;
     vi.unstubAllEnvs();
+    clearSecurityConfigCache();
     mockExistsSync.mockReset();
+  });
+
+  it('probes only the path accepted for this launch and revalidates it on the next check', () => {
+    const windows = process.platform === 'win32';
+    const cliPath = windows ? 'C:\\Tools\\claude.exe' : '/usr/local/bin/claude';
+    mockSpawnSync
+      .mockReturnValueOnce(spawnResult({ status: 0, stdout: cliPath }))
+      .mockReturnValueOnce(spawnResult({ status: 1 }))
+      .mockReturnValueOnce(spawnResult({ status: 0, stdout: './claude' }));
+
+    expect(probeTeamCli('claude')).toEqual({ found: true, path: cliPath, error: 'version probe failed' });
+    expect(probeTeamCli('claude')).toEqual({ found: false, error: "Resolved CLI binary 'claude' to relative path" });
+
+    const lookup = windows ? ['where', ['$PATH:claude']] : ['which', ['claude']];
+    expect(mockSpawnSync.mock.calls.map(([command, args]) => [command, args])).toEqual([
+      lookup, [cliPath, ['--version']], lookup,
+    ]);
+  });
+
+  it('rejects Grok before looking up its executable in strict security mode', () => {
+    vi.stubEnv('OMC_SECURITY', 'strict');
+    clearSecurityConfigCache();
+
+    expect(probeTeamCli('grok')).toEqual({
+      found: false,
+      error: expect.stringContaining('blocked by security policy (disableExternalLLM)'),
+    });
+    expect(mockSpawnSync).not.toHaveBeenCalled();
   });
 
   it('resolves and enriches a POSIX CLI with the first absolute result', () => {

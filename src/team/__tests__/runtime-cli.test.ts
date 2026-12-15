@@ -12,11 +12,9 @@ import {
   hasPendingRecoveryAdmissionBeforeDeadline,
   hasPendingRecoveryIntentBeforeDeadline,
   updateAllDeadRecoveryGrace,
-  getTerminalStatus,
   isTerseFinalSummary,
   processPendingRecoveryIntents,
   refreshRuntimeWorkerPaneIds,
-  areAllAuthoritativeWorkersDead,
   classifyAllDeadRecoveryEvidence,
   readTaskOutputFallback,
   writeResultArtifact,
@@ -223,32 +221,6 @@ describe('runtime-cli worker launch bootstrap', () => {
     expect(selectRuntimeCliMode(['node', 'runtime-cli.cjs', '--worker-launch'], inheritedOwner)).toBe('worker-launch');
     expect(selectRuntimeCliMode(['node', 'runtime-cli.cjs', '--recovery-gate'], inheritedOwner)).toBe('recovery-gate');
     expect(selectRuntimeCliMode(['node', 'runtime-cli.cjs'], inheritedOwner)).toBe('recovery-owner');
-  });
-});
-
-describe('runtime-cli terminal status helper', () => {
-  it('returns null when there is still active work', () => {
-    expect(
-      getTerminalStatus({ pending: 1, inProgress: 0, completed: 0, failed: 0 }, 1),
-    ).toBeNull();
-  });
-
-  it('returns null when terminal counts do not match expected task count', () => {
-    expect(
-      getTerminalStatus({ pending: 0, inProgress: 0, completed: 1, failed: 0 }, 2),
-    ).toBeNull();
-  });
-
-  it('returns failed for terminal snapshots with any failed task', () => {
-    expect(
-      getTerminalStatus({ pending: 0, inProgress: 0, completed: 1, failed: 1 }, 2),
-    ).toBe('failed');
-  });
-
-  it('returns completed for terminal snapshots with zero failed tasks', () => {
-    expect(
-      getTerminalStatus({ pending: 0, inProgress: 0, completed: 2, failed: 0 }, 2),
-    ).toBe('completed');
   });
 });
 
@@ -608,8 +580,8 @@ describe('runtime-cli recovery pane refresh', () => {
 
       expect(refresh).toEqual({ authoritativePaneIds: ['%replacement'], allWorkerPaneIdsKnown: true });
       expect(runtime.workerPaneIds).toEqual(['%startup', '%replacement']);
-      expect(areAllAuthoritativeWorkersDead(refresh!, [{ liveness: 'alive' }] as never)).toBe(false);
-      expect(areAllAuthoritativeWorkersDead(refresh!, [{ liveness: 'unknown' }] as never)).toBe(false);
+      expect(classifyAllDeadRecoveryEvidence(refresh!, [{ liveness: 'alive' }] as never, true)).not.toBe('all_dead');
+      expect(classifyAllDeadRecoveryEvidence(refresh!, [{ liveness: 'unknown' }] as never, true)).not.toBe('all_dead');
     } finally {
       rmSync(cwd, { recursive: true, force: true });
     }

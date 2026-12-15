@@ -24,6 +24,7 @@ export { renderPromptTime } from './prompt-time.js';
 export { detectApiKeySource, renderApiKeySource, type ApiKeySource } from './api-key-source.js';
 export { renderAccount } from './account.js';
 export { renderMissionBoard } from './mission-board.js';
+export { renderJev } from './jev.js';
 export { renderSessionSummary, type SessionSummaryState } from './session-summary.js';
 export { renderLastTool } from './last-tool.js';
 export { renderHostname } from './hostname.js';

@@ -44,7 +44,8 @@ const ANNOUNCEMENT_PATTERN = /^(right away |analy[sz]e|i will check|starting|giv
 // Returns { common, profiles: {plan, rescue, final} }.
 const SECTION_NAMES = { COMMON: 'common', PLAN: 'plan', RESCUE: 'rescue', FINAL: 'final' };
 function parseProfiles(text) {
-  const sections = { common: [], profiles: {} };
+  // Section names come from the file: the maps have no prototype, so a heading such as CONSTRUCTOR is a section of its own.
+  const sections = { common: [], profiles: Object.create(null) };
   let current = 'common';
   for (const line of String(text ?? '').split('\n')) {
     const m = /^##\s+([A-Z]+)\s*$/.exec(line);
@@ -58,7 +59,7 @@ function parseProfiles(text) {
     else sections.profiles[current].push(line);
   }
   const clean = (lines) => lines.join('\n').replace(/^\n+|\s+$/g, '');
-  const profiles = {};
+  const profiles = Object.create(null);
   for (const [name, lines] of Object.entries(sections.profiles)) profiles[name] = clean(lines);
   return { common: clean(sections.common), profiles };
 }

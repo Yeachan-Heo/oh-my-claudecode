@@ -97,9 +97,8 @@ const KEYWORD_SKIP_PREDICATES: Partial<Record<KeywordType, (text: string) => boo
 };
 
 /**
- * Priority order for keyword detection. Exported so the shadow judgment
- * points (jev-shadow.ts) can derive their criteria from the same constants
- * the detector emits.
+ * Priority order for keyword detection. The skill-trigger criteria list in the
+ * judgment-point registry is checked against it (points-registry-parity test).
  */
 export const KEYWORD_PRIORITY: KeywordType[] = [
   'cancel', 'ralph', 'autopilot', 'team',
@@ -1290,7 +1289,9 @@ export function getAllKeywordsWithSizeCheck(
     jevTaskSizeResult,
   } = options;
 
-  const keywords = getAllKeywords(text);
+  // Claude Code handles ultrathink natively. Keep it out of bridge routing
+  // without changing the raw keyword detection API.
+  const keywords = getAllKeywords(text).filter(keyword => keyword !== 'ultrathink');
 
   if (!enabled || !suppressHeavyModesForSmallTasks || keywords.length === 0) {
     return { keywords, taskSizeResult: jevTaskSizeResult ?? null, suppressedKeywords: [] };

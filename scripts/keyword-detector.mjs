@@ -16,9 +16,8 @@
  * 8. tdd: Test-driven development
  * 9. code review: Comprehensive review mode
  * 10. security review: Security-focused review mode
- * 11. ultrathink: Extended reasoning
- * 12. deepsearch: Codebase search (restricted patterns)
- * 13. analyze: Analysis mode (restricted patterns)
+ * 11. deepsearch: Codebase search (restricted patterns)
+ * 12. analyze: Analysis mode (restricted patterns)
  */
 
 import { writeFileSync, readFileSync, mkdirSync, existsSync, unlinkSync } from 'fs';
@@ -31,7 +30,9 @@ import { atomicWriteFileSync, getStateFileLockFailureMessage, recoverEmergencySt
 import { readStdin } from './lib/stdin.mjs';
 import { resolveOmcStateRoot, resolveSessionStatePathsForHook } from './lib/state-root.mjs';
 import { parseWorkflowInvocation, selectWorkflowProfile, createWorkflowState, isValidWorkflowTrackingState, isWorkflowRuntimeSupported, resolveWorkflowStagePrompt, takeWorkflowTranscriptFailure } from './lib/workflow-profile-runtime.mjs';
+import { JEV_POINTS } from './lib/jev-points.mjs';
 import { isJevShadowOptedIn, jevNoulOf, recordJevApplied, recordJevShadow, setJevHookContext, setJevSessionId } from './lib/jev-shadow.mjs';
+import { choiceOf, isYesProbability } from './lib/jev-answers.mjs';
 import { createPrdScaffold } from './lib/ralph-startup.mjs';
 
 // Resolve OMC package root: CLAUDE_PLUGIN_ROOT (plugin system) or derive from this script's location
@@ -113,23 +114,6 @@ function resolveSkillPath(skillName) {
   return getSkillPathCandidates(skillName)[0] || `skills/${skillName}/SKILL.md`;
 }
 
-const ULTRATHINK_MESSAGE = `<think-mode>
-
-**ULTRATHINK MODE ENABLED** - Extended reasoning activated.
-
-You are now in deep thinking mode. Take your time to:
-1. Thoroughly analyze the problem from multiple angles
-2. Consider edge cases and potential issues
-3. Think through the implications of each approach
-4. Reason step-by-step before acting
-
-Use your extended thinking capabilities to provide the most thorough and well-reasoned response.
-
-</think-mode>
-
----
-`;
-
 const SEARCH_MESSAGE = `<search-mode>
 MAXIMIZE SEARCH EFFORT. Launch multiple background agents IN PARALLEL:
 - explore agents (codebase patterns, file structures)
@@ -177,7 +161,6 @@ Perform a focused security review of the relevant changes or target area. Check 
 `;
 
 const MODE_MESSAGE_KEYWORDS = new Map([
-  ['ultrathink', ULTRATHINK_MESSAGE],
   ['deepsearch', SEARCH_MESSAGE],
   ['analyze', ANALYZE_MESSAGE],
   ['tdd', TDD_MESSAGE],
@@ -2442,7 +2425,7 @@ function resolveConflicts(matches) {
 
   // Sort by priority order
   const priorityOrder = ['cancel','ralph','ultragoal','autopilot','ralplan',
-    'deep-interview','ai-slop-cleaner','tdd','code-review','security-review','ultrathink','deepsearch','analyze'];
+    'deep-interview','ai-slop-cleaner','tdd','code-review','security-review','deepsearch','analyze'];
   resolved.sort((a, b) => priorityOrder.indexOf(a.name) - priorityOrder.indexOf(b.name));
 
   return resolved;
@@ -2462,54 +2445,11 @@ function createHookOutput(additionalContext) {
   };
 }
 
-const SKILL_TRIGGER_QUESTIONS = {
-  'skill-trigger': {
-    type: 'choice',
-    instructions: 'Which skill or mode should this user prompt trigger?',
-    criteria: {
-      cancel: 'The prompt explicitly invokes the cancel trigger.',
-      ralph: 'The prompt explicitly invokes the ralph trigger.',
-      autopilot: 'The prompt explicitly invokes the autopilot trigger.',
-      ralplan: 'The prompt explicitly invokes the ralplan trigger.',
-      tdd: 'The prompt explicitly invokes the tdd trigger.',
-      'code-review': 'The prompt explicitly invokes the code-review trigger.',
-      'security-review': 'The prompt explicitly invokes the security-review trigger.',
-      ultrathink: 'The prompt explicitly invokes the ultrathink trigger.',
-      deepsearch: 'The prompt explicitly invokes the deepsearch trigger.',
-      analyze: 'The prompt explicitly invokes the analyze trigger.',
-      'deep-interview': 'The prompt explicitly invokes the deep-interview trigger.',
-      codex: 'The prompt explicitly invokes the codex trigger.',
-      ultragoal: 'The prompt explicitly invokes the ultragoal trigger.',
-      'ai-slop-cleaner': 'The prompt explicitly invokes the ai-slop-cleaner trigger.',
-      wiki: 'The prompt explicitly invokes the wiki trigger.',
-      none: 'No trigger fires; handle the prompt without a mode or skill.',
-    },
-  },
-};
+const SKILL_TRIGGER_QUESTIONS = JEV_POINTS['skill-trigger'].variants.script.questionSets[0];
 
-const INTENT_QUESTIONS = {
-  intent: {
-    type: 'noul',
-    instructions:
-      'Does this user prompt start an Intent-intake request (a non-engineer contributor stating a problem/goal/constraints to start the requirements intake flow)?',
-    criteria: {
-      true: 'The prompt states a problem, goal, or constraints from a contributor and starts the Intent intake — a goal-level intent.md with problem/goal/users-and-systems/constraints/open-questions, not a solution design.',
-      false: 'Everything else: solution or engineering work, informational questions, or an existing workflow. Not an Intent-intake request.',
-    },
-  },
-};
+const INTENT_QUESTIONS = JEV_POINTS.intent.variants.script.questionSets[0];
 
-const TASK_SIZE_QUESTIONS = {
-  'task-size': {
-    type: 'choice',
-    instructions: 'What size is this task — how much orchestration does it warrant?',
-    criteria: {
-      small: 'Single-file or few-line change; run directly without heavy modes',
-      medium: 'Multi-file but single-area change; standard delegation',
-      large: 'Multi-area or architectural change; heavy orchestration (ralph/autopilot/team) is warranted',
-    },
-  },
-};
+const TASK_SIZE_QUESTIONS = JEV_POINTS['task-size'].variants.script.questionSets[0];
 
 const INTENT_SLASH_PATTERN = /^\s*\/(?:oh-my-claudecode:|omc:)?intent(?=\s|$|[?!.,;:])/i;
 
@@ -2735,11 +2675,6 @@ async function main() {
       matches.push({ name: 'security-review', args: '' });
     }
 
-    // Ultrathink keywords
-    if (hasActionableKeyword(cleanPrompt, /\b(ultrathink|think hard|think deeply)\b|(울트라씽크)|(ウルトラシンク)/i)) {
-      matches.push({ name: 'ultrathink', args: '' });
-    }
-
     // Deepsearch keywords
     if (hasActionableKeyword(cleanPrompt, /\b(deepsearch)\b|(딥\s?서치)|(ディープ\s?サーチ)/i) ||
         hasActionableKeyword(cleanPrompt, /\bsearch\s+(the\s+)?(codebase|code|files?|project)\b/i) ||
@@ -2792,7 +2727,7 @@ async function main() {
       
       // In active mode, use Jev's skill choice
       if (jevResult && jevResult.mode === 'active' && jevResult.answer) {
-        const jevChoice = jevResult.answer.choice?.toLowerCase();
+        const jevChoice = choiceOf(jevResult.answer);
         const keywordsBefore = resolved.map((match) => match.name);
         if (jevChoice && jevChoice !== 'none') {
           // Override with Jev's chosen skill
@@ -2810,22 +2745,23 @@ async function main() {
       }
     }
     if (isJevShadowOptedIn('intent', process.env, permissionMode)) {
+      // The answer is read only when it can add the intent skill; otherwise the hook does not wait for it.
+      const intentAnswerUsed =
+        isIntentApplyEnabled() &&
+        !disabledKeywords.has('intent') &&
+        !resolved.some((match) => match.name === 'intent');
       const jevResult = recordJevShadow({
         point: 'intent',
         state: { prompt: cleanPrompt, mode_name: 'intent' },
         questions: INTENT_QUESTIONS,
         heuristic: INTENT_SLASH_PATTERN.test(cleanPrompt),
         permissionMode,
+        waitForAnswer: intentAnswerUsed,
       });
       // In active mode with opt-in, intent Jev answer decides whether to invoke the skill
       // The keywordDetector.disabled opt-out still wins, and intent is added at most once.
-      if (
-        isIntentApplyEnabled() &&
-        !disabledKeywords.has('intent') &&
-        !resolved.some((match) => match.name === 'intent')
-      ) {
-        const noul = jevNoulOf(jevResult, 'intent');
-        if (noul !== undefined && noul >= 0.5) {
+      if (intentAnswerUsed) {
+        if (isYesProbability(jevNoulOf(jevResult, 'intent'))) {
           resolved.push({ name: 'intent', args: '' });
         }
       }
@@ -2848,6 +2784,8 @@ async function main() {
     if (/^\s*\/(?:oh-my-claudecode:)?team(?:\s|$|:)/i.test(cleanPrompt)) slashInvokedByAnyRule.add('team');
 
     let jevTaskSizeResult = null;
+    // An active answer counts for the size prefix and the slash command rules even without a readable choice.
+    let jevAnswerActive = false;
     let heuristicTaskSize = null;
     let gateTaskSize = null;
     if (isJevShadowOptedIn('task-size', process.env, permissionMode)) {
@@ -2870,16 +2808,21 @@ async function main() {
           heuristic: heuristicTaskSize.size,
           permissionMode,
         });
-        // In active mode, consume the Jev answer to suppress heavy keywords for small tasks
+        // In active mode, consume the Jev answer to suppress heavy keywords for small tasks.
+        // An answer without a readable choice leaves the size to the classifier; the size prefix
+        // and the slash command rules still apply to the active answer.
         if (jevResult && jevResult.mode === 'active' && jevResult.answer) {
-          const choice = (jevResult.answer.choice || '').toLowerCase();
-          jevTaskSizeResult = {
-            size: choice === 'small' ? 'small' : choice === 'large' ? 'large' : 'medium',
-            reason: `Jev active-mode classification: ${choice}`,
-            wordCount: 0,
-            hasEscapeHatch: false,
-            confidence: jevResult.answer.confidence,
-          };
+          jevAnswerActive = true;
+          const jevChoice = choiceOf(jevResult.answer);
+          if (jevChoice !== undefined) {
+            jevTaskSizeResult = {
+              size: jevChoice === 'small' ? 'small' : jevChoice === 'large' ? 'large' : 'medium',
+              reason: `Jev active-mode classification: ${jevChoice}`,
+              wordCount: 0,
+              hasEscapeHatch: false,
+              confidence: jevResult.answer.confidence,
+            };
+          }
         }
       } catch {
         // The compiled twin is optional for script-only installs; never affect prompt handling.
@@ -2890,15 +2833,17 @@ async function main() {
     // anywhere counts as the user's confirmation only when an active task-size
     // decision applies. In shadow mode or with Jev off, a mid-prompt slash
     // command keeps the awaiting-confirmation window, as without the variable.
-    const slashAnywhereKeywords = jevTaskSizeResult && isTaskSizeSlashAnywhereEnabled()
+    const slashAnywhereKeywords = jevAnswerActive && isTaskSizeSlashAnywhereEnabled()
       ? heavyModeSlashInvocations(cleanPrompt)
       : new Set();
     for (const name of slashAnywhereKeywords) slashInvokedByAnyRule.add(name);
 
     // Filter heavy keywords if task-size is 'small' (issue #4805)
-    // Only suppress when enabled, confidence >= 0.9, and the heuristic says
-    // small or the prompt has an explicit size prefix (with
-    // OMC_JEV_TASK_SIZE_PREFIX_WINS=1 a classifier prefix alone is enough).
+    // Only suppress when enabled, and either a readable Jev choice of small with
+    // confidence >= 0.9 and the heuristic saying small or the prompt having an explicit
+    // size prefix (with OMC_JEV_TASK_SIZE_PREFIX_WINS=1 a classifier prefix alone is
+    // enough), or an active answer without a readable choice and the classifier saying
+    // small: the classifier decides then, as the TypeScript bridge does.
     // - NEVER suppress slash-invoked modes (with OMC_JEV_TASK_SIZE_SLASH_ANYWHERE=1
     //   a slash command anywhere in the prompt counts)
     // With OMC_JEV_TASK_SIZE_NOTICE=1 the outcome is reported in additionalContext:
@@ -2916,18 +2861,17 @@ async function main() {
     // whatever size Jev answers.
     const classifierSizePrefix = isTaskSizePrefixWinsEnabled() && heuristicTaskSize?.hasEscapeHatch === true;
     const taskSizeSlashAnywhere = isTaskSizeSlashAnywhereEnabled();
+    // The classifier (the heuristic twin) decides when the active answer has no readable choice.
+    const heuristicSaysSmall = Boolean(sizeTwin && (sizeTwin.size === 'small' || sizeTwin.size === 'quick'));
     if (
       taskSizeDetectionConfig.enabled &&
       taskSizeDetectionConfig.suppressHeavyModesForSmallTasks &&
-      jevTaskSizeResult &&
-      ((jevTaskSizeResult.size === 'small' &&
-        jevTaskSizeResult.confidence >= 0.9) ||
-        classifierSizePrefix)
+      ((jevTaskSizeResult &&
+        ((jevTaskSizeResult.size === 'small' && jevTaskSizeResult.confidence >= 0.9) || classifierSizePrefix)) ||
+        (!jevTaskSizeResult && jevAnswerActive && heuristicSaysSmall))
     ) {
       // Check if prompt has a size prefix like "quick:"
       const hasSizePrefix = /^\s*(?:quick|small|tiny|minimal|fast|speed|urgent):/i.test(cleanPrompt);
-      // Check if heuristic classifyTaskSize also says small
-      const heuristicSaysSmall = sizeTwin && (sizeTwin.size === 'small' || sizeTwin.size === 'quick');
       
       // Only suppress if BOTH conditions are true: confidence >= 0.9 AND (heuristic small OR size prefix)
       // (a classifier prefix under OMC_JEV_TASK_SIZE_PREFIX_WINS makes the heuristic say small)
@@ -2950,18 +2894,23 @@ async function main() {
           return false;
         });
         const prefixWon = classifierSizePrefix &&
-          !(jevTaskSizeResult.size === 'small' && jevTaskSizeResult.confidence >= 0.9);
+          !(jevTaskSizeResult?.size === 'small' && jevTaskSizeResult.confidence >= 0.9);
         // A size prefix that won over another answer (OMC_JEV_TASK_SIZE_PREFIX_WINS) dropped the
-        // modes, not Jev's small answer: no applied line.
+        // modes, not Jev's small answer: no applied line. Without a readable choice Jev decided nothing: no applied line either.
         const suppressedForSize = keywordsBeforeSize.filter((name) => !resolved.some((match) => match.name === name));
-        if (suppressedForSize.length > 0 && !prefixWon) {
+        if (suppressedForSize.length > 0 && !prefixWon && jevTaskSizeResult) {
           recordJevApplied('task-size', { size: jevTaskSizeResult.size, confidence: jevTaskSizeResult.confidence, suppressed: suppressedForSize });
         }
+        const prefixDetail = jevTaskSizeResult
+          ? `Jev active-mode classification: ${jevTaskSizeResult.size}, confidence ${jevSizeConfidence ?? 'not given'}`
+          : 'the Jev answer had no readable choice';
         suppressionReason = prefixWon
-          ? `size prefix "${heuristicTaskSize.escapePrefixUsed}" (Jev active-mode classification: ${jevTaskSizeResult.size}, confidence ${jevSizeConfidence ?? 'not given'})`
-          : heuristicSaysSmall
-            ? `Jev active-mode classification: small (confidence ${jevSizeConfidence}); heuristic: ${sizeTwin.reason}`
-            : `Jev active-mode classification: small (confidence ${jevSizeConfidence}); size prefix in the prompt`;
+          ? `size prefix "${heuristicTaskSize.escapePrefixUsed}" (${prefixDetail})`
+          : !jevTaskSizeResult
+            ? `the Jev answer had no readable choice; heuristic: ${sizeTwin.reason}`
+            : heuristicSaysSmall
+              ? `Jev active-mode classification: small (confidence ${jevSizeConfidence}); heuristic: ${sizeTwin.reason}`
+              : `Jev active-mode classification: small (confidence ${jevSizeConfidence}); size prefix in the prompt`;
       } else if (taskSizeNotice) {
         const heuristicSize = sizeTwin?.size ?? 'unknown';
         keptHeavy.push(...heavyInResolved().map((name) => `${name} (the heuristic rates the task ${heuristicSize} and the prompt has no size prefix)`));

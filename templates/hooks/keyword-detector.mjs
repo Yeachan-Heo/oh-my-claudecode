@@ -16,9 +16,8 @@
  * 8. tdd: Test-driven development
  * 9. code review: Comprehensive review mode
  * 10. security review: Security-focused review mode
- * 11. ultrathink: Extended reasoning
- * 12. deepsearch: Codebase search (restricted patterns)
- * 13. analyze: Analysis mode (restricted patterns)
+ * 11. deepsearch: Codebase search (restricted patterns)
+ * 12. analyze: Analysis mode (restricted patterns)
  */
 
 import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
@@ -66,23 +65,6 @@ function resolveSkillPath(skillName) {
   }
   return getSkillPathCandidates(skillName)[0] || `skills/${skillName}/SKILL.md`;
 }
-
-const ULTRATHINK_MESSAGE = `<think-mode>
-
-**ULTRATHINK MODE ENABLED** - Extended reasoning activated.
-
-You are now in deep thinking mode. Take your time to:
-1. Thoroughly analyze the problem from multiple angles
-2. Consider edge cases and potential issues
-3. Think through the implications of each approach
-4. Reason step-by-step before acting
-
-Use your extended thinking capabilities to provide the most thorough and well-reasoned response.
-
-</think-mode>
-
----
-`;
 
 const ANALYZE_MESSAGE = `<analyze-mode>
 ANALYSIS MODE. Gather context before diving deep:
@@ -1874,7 +1856,7 @@ function resolveConflicts(matches) {
 
   // Sort by priority order
   const priorityOrder = ['cancel','ralph','autopilot','ralplan',
-    'deep-interview','ai-slop-cleaner','tdd','code-review','security-review','ultrathink','deepsearch','analyze'];
+    'deep-interview','ai-slop-cleaner','tdd','code-review','security-review','deepsearch','analyze'];
   resolved.sort((a, b) => priorityOrder.indexOf(a.name) - priorityOrder.indexOf(b.name));
 
   return resolved;
@@ -2333,11 +2315,6 @@ async function main() {
       matches.push({ name: 'security-review', args: '' });
     }
 
-    // Ultrathink keywords
-    if (hasActionableKeyword(cleanPrompt, /\b(ultrathink)\b|(울트라씽크)|(ウルトラシンク)/i)) {
-      matches.push({ name: 'ultrathink', args: '' });
-    }
-
     // Deepsearch keywords
     if (hasActionableKeyword(cleanPrompt, /\b(deepsearch)\b|(딥\s?서치)|(ディープ\s?サーチ)/i) ||
         hasActionableKeyword(cleanPrompt, /\bsearch\s+the\s+codebase\b/i) ||
@@ -2402,7 +2379,6 @@ async function main() {
 
     const additionalContextParts = [];
     for (const [keywordName, message] of [
-      ['ultrathink', ULTRATHINK_MESSAGE],
       ['deepsearch', SEARCH_MESSAGE],
       ['analyze', ANALYZE_MESSAGE],
       ['tdd', TDD_MESSAGE],

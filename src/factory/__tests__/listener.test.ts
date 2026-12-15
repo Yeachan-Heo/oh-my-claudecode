@@ -1,4 +1,4 @@
-import { describe, expect, it, afterEach, beforeEach } from 'vitest';
+import { describe, expect, it, afterEach, beforeEach, vi } from 'vitest';
 import { createHmac } from 'crypto';
 import fs, { mkdtempSync, rmSync } from 'fs';
 import { tmpdir } from 'os';
@@ -46,6 +46,7 @@ function config(overrides: Partial<ListenerConfig> = {}): ListenerConfig {
 }
 
 afterEach(() => {
+  vi.unstubAllEnvs();
   if (previousOmcStateDir === undefined) delete process.env.OMC_STATE_DIR;
   else process.env.OMC_STATE_DIR = previousOmcStateDir;
   if (previousAfkIncludeUserSettings === undefined) delete process.env[AFK_INCLUDE_USER_SETTINGS_ENV];
@@ -107,6 +108,28 @@ describe('routeTrackerEvent', () => {
   it('discards events without the intake label', () => {
     const r = routeTrackerEvent(event({ label: { name: 'bug' } }), WHITELIST);
     expect(r).toEqual({ kind: 'discarded', reason: 'no intake label (action: labeled)' });
+  });
+
+  it.each([undefined, {}])('discards a labeled event without a named new label (%j)', (label) => {
+    const r = routeTrackerEvent(event({ label, issue: { labels: [{ name: 'intake' }] } }), WHITELIST);
+    expect(r).toEqual({ kind: 'discarded', reason: 'no intake label (action: labeled)' });
+  });
+
+  it('discards an opened issue lacking initial labels despite an event label', () => {
+    const r = routeTrackerEvent(event({ action: 'opened' }), WHITELIST);
+    expect(r).toEqual({ kind: 'discarded', reason: 'no intake label (action: opened)' });
+  });
+
+  it('discards removal of a priority label from an intake issue', () => {
+    const r = routeTrackerEvent(
+      event({
+        action: 'unlabeled',
+        label: { name: 'priority' },
+        issue: { ...event().issue, labels: [{ name: 'intake' }] },
+      }),
+      WHITELIST,
+    );
+    expect(r).toEqual({ kind: 'discarded', reason: 'no intake label (action: unlabeled)' });
   });
 
   it('discards when the route table has no intake directive', () => {
@@ -334,6 +357,64 @@ describe('listener server', () => {
       expect(spawned).toHaveLength(1);
       expect(spawned[0][0]).toBe('claude');
       expect(spawned[0][1][0]).toBe('-p');
+    } finally {
+      stopListener(server, cfg.cwd);
+    }
+  });
+
+  it('ignores a priority label added after intake without consuming another chain slot', async () => {
+    vi.stubEnv('OMC_DAILY_CHAIN_LIMIT', '2');
+    const spawned: string[][] = [];
+    const cfg = config();
+    const server = await startListener(cfg, {
+      spawner: (_cmd, args) => spawned.push(args),
+      scheduleStallCheck: () => {},
+    });
+    try {
+      const addr = server.address();
+      if (!addr || typeof addr === 'string') throw new Error('no port');
+      const postIssue = (payload: TrackerEvent, delivery: string) => {
+        const { body, signature } = signedBody(payload);
+        return fetch(`http://${addr.address}:${addr.port}`, {
+          method: 'POST',
+          headers: {
+            'x-github-event': 'issues',
+            'x-github-delivery': delivery,
+            'x-hub-signature-256': signature,
+          },
+          body,
+        });
+      };
+
+      const issue = { ...event().issue, labels: [{ name: 'intake' }] };
+      const intake = await postIssue(event({ issue }), 'intake-delivery');
+      expect(intake.status).toBe(202);
+      expect(await intake.json()).toMatchObject({ kind: 'accepted' });
+      expect(spawned).toHaveLength(1);
+
+      const [argv] = spawned;
+      const sessionId = argv[argv.indexOf('--session-id') + 1];
+      const factoryDir = join(getOmcRoot(cfg.cwd), 'state', 'factory');
+      const ledgerFile = `chain-${sessionId}.json`;
+      const ledgerPath = join(factoryDir, ledgerFile);
+      const usagePath = join(factoryDir, 'chain-usage.json');
+      const ledger = JSON.parse(fs.readFileSync(ledgerPath, 'utf8'));
+      const usage = JSON.parse(fs.readFileSync(usagePath, 'utf8'));
+      expect(usage).toEqual({
+        'pangpang778-factory-demo-7': { count: 1, date: expect.any(String) },
+      });
+
+      const priority = { name: 'priority' };
+      const followUp = await postIssue(
+        event({ label: priority, issue: { ...issue, labels: [...issue.labels, priority] } }),
+        'priority-delivery',
+      );
+      expect(followUp.status).toBe(204);
+      expect(await followUp.text()).toBe('');
+      expect(spawned).toHaveLength(1);
+      expect(fs.readdirSync(factoryDir).filter((file) => /^chain-[0-9a-f-]+\.json$/i.test(file))).toEqual([ledgerFile]);
+      expect(JSON.parse(fs.readFileSync(ledgerPath, 'utf8'))).toEqual(ledger);
+      expect(JSON.parse(fs.readFileSync(usagePath, 'utf8'))).toEqual(usage);
     } finally {
       stopListener(server, cfg.cwd);
     }

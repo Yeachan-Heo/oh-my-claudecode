@@ -404,7 +404,6 @@ These shortcuts run **inside a Claude Code / OMC session**, not as terminal CLI 
 | `/ralplan` / `ralplan`     | Skill / prompt trigger | Iterative planning consensus           | `/ralplan "plan this feature"`                 |
 | `/deep-interview`          | Slash skill            | Socratic requirements clarification    | `/deep-interview "vague idea"`                 |
 | `deepsearch`               | Prompt trigger         | Codebase-focused search routing        | `deepsearch for auth middleware`               |
-| `ultrathink`               | Prompt trigger         | Deep reasoning mode                    | `ultrathink about this architecture`           |
 | `cancelomc`, `stopomc`     | Prompt trigger         | Stop active OMC modes                  | `stopomc`                                      |
 
 **Notes:**
@@ -487,7 +486,7 @@ Use the HUD for live observability and the current session/replay artifacts for 
 **Jev** brings calibrated decision-making to OMC's orchestration. Enable it with environment variables:
 
 ```bash
-export TYPESAFE_API_KEY="sk-..."              # Jev API key (required)
+export TYPESAFE_API_KEY="sk-..."              # Jev API key (required unless OMC_JEV_ENDPOINT is 127.0.0.1 or [::1])
 export OMC_JEV="all:active"                    # All judgment points active
 export OMC_JEV_TIMEOUT_MS="2000"               # Per-call timeout (default: 2000ms)
 ```
@@ -497,11 +496,13 @@ export OMC_JEV_TIMEOUT_MS="2000"               # Per-call timeout (default: 2000
 - `active`: Jev's answer overrides the heuristic; adds latency (bounded by `OMC_JEV_TIMEOUT_MS`)
 - `off`: No Jev queries sent (zero egress)
 
-Jev decides skill triggering, model routing, loop continuation, context pruning, task sizing, and completion verdicts. On timeout, HTTP error, or parse failure, active mode degrades to the heuristic without blocking. Defaults to zero egress: without configuration, nothing is sent to the API. See **[Jev Judgment Points](docs/HOOKS.md#jev-judgment-points)** in HOOKS.md for the full configuration reference and point registry.
+Jev decides skill triggering, model routing, loop continuation, context pruning, task sizing, and completion verdicts. On timeout, HTTP error, or parse failure, active mode degrades to the heuristic without blocking. Defaults to zero egress: without `OMC_JEV` or `OMC_JEV_PROFILE`, nothing is sent to the API, even with a key. See **[Jev Judgment Points](docs/HOOKS.md#jev-judgment-points)** in HOOKS.md for the full configuration reference and point registry.
 
 ### Notification Tags (Telegram/Discord/Slack)
 
 You can configure who gets tagged when stop callbacks send session summaries.
+
+> Deprecated: `omc config-stop-callback` without `--profile` has no replacement command and will be removed in the next major release. Named profiles (`--profile`) are not deprecated.
 
 ```bash
 # Set/replace tag list
@@ -601,7 +602,7 @@ See `scripts/openclaw-gateway-demo.mjs` for a reference gateway that relays Open
 - **[Release Notes](https://yeachan-heo.github.io/oh-my-claudecode-website/docs/#release-notes)** - What's new in each version
 - **[Website](https://yeachan-heo.github.io/oh-my-claudecode-website)** - Interactive guides and examples
 - **[Five-hour limit guard](tools/five-hour-guard/README.md)** - Opt-in tool for many sessions on one Claude subscription: pauses tool calls near the five-hour limit and resumes at the reset (not installed by default)
-- **[Migration Guide](docs/MIGRATION.md)** - Upgrade from v2.x
+- **[Migration Guide](docs/MIGRATION.md)** - Upgrade from v4.x
 - **[Architecture](docs/ARCHITECTURE.md)** - How it works under the hood
 - **[Performance Monitoring](docs/PERFORMANCE-MONITORING.md)** - Agent tracking, debugging, and optimization
 - **[Model × Agent Compatibility Matrix](docs/agents/model-compatibility.md)** - Which model to pair with each agent (premium / balanced / budget presets)

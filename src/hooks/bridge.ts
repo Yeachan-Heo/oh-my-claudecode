@@ -105,7 +105,6 @@ import {
 } from "./skill-state/index.js";
 import { resolveWorkflowInputWithWarning } from "../workflow/alias-resolver.js";
 import {
-  ULTRATHINK_MESSAGE,
   SEARCH_MESSAGE,
   ANALYZE_MESSAGE,
   TDD_MESSAGE,
@@ -1730,10 +1729,6 @@ async function processKeywordDetector(input: HookInput): Promise<HookOutput> {
         break;
       }
 
-      case "ultrathink":
-        messages.push(ULTRATHINK_MESSAGE);
-        break;
-
       case "deepsearch":
         messages.push(SEARCH_MESSAGE);
         break;
@@ -1774,7 +1769,7 @@ async function processKeywordDetector(input: HookInput): Promise<HookOutput> {
       case "gemini":
       case "cursor":
       case "antigravity": {
-        const teamStartCommand = formatOmcCliInvocation(`team start --agent ${keywordType} --count N --task "<task from user message>"`);
+        const teamStartCommand = formatOmcCliInvocation(`team N:${keywordType} --task "<task from user message>"`);
         messages.push(
           `[MAGIC KEYWORD: team]\n` +
             `User intent: delegate to ${keywordType} CLI workers via ${formatOmcCliInvocation('team')}.\n` +

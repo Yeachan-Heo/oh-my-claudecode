@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { readHudConfig, writeHudConfig } from "../../hud/state.js";
+import { readHudConfig, readHudConfigWithSettings, writeHudConfig } from "../../hud/state.js";
 import { DEFAULT_HUD_CONFIG, PRESET_CONFIGS } from "../../hud/types.js";
 
 // Mock fs and os modules
@@ -7,6 +7,7 @@ vi.mock("node:fs", () => ({
   existsSync: vi.fn(),
   readFileSync: vi.fn(),
   mkdirSync: vi.fn(),
+  constants: { O_RDONLY: 0 },
 }));
 
 vi.mock("../../lib/atomic-write.js", () => ({
@@ -31,6 +32,38 @@ const mockAtomicWriteFileSync = vi.mocked(atomicWriteFileSync);
 describe("readHudConfig", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+  });
+
+  it("returns the parsed settings beside the config, from one read of the file", () => {
+    const settings = { env: { OMC_JEV: "intent:active" }, omcHud: { preset: "focused" } };
+    mockExistsSync.mockImplementation((path) => String(path).endsWith("settings.json"));
+    mockReadFileSync.mockReturnValue(JSON.stringify(settings));
+
+    const result = readHudConfigWithSettings();
+
+    expect(result.settings).toEqual(settings);
+    expect(result.config.preset).toBe("focused");
+    expect(
+      mockReadFileSync.mock.calls.filter(([path]) => String(path).endsWith("settings.json")),
+    ).toHaveLength(1);
+  });
+
+  it("keeps the settings object when settings.json has no omcHud key", () => {
+    const settings = { env: { OMC_JEV: "intent:active" } };
+    mockExistsSync.mockImplementation((path) => String(path).endsWith("settings.json"));
+    mockReadFileSync.mockReturnValue(JSON.stringify(settings));
+
+    expect(readHudConfigWithSettings().settings).toEqual(settings);
+  });
+
+  it("returns null settings when settings.json is missing", () => {
+    mockExistsSync.mockReturnValue(false);
+
+    const result = readHudConfigWithSettings();
+
+    expect(result.settings).toBeNull();
+    expect(result.config.preset).toBe("focused");
+    expect(mockReadFileSync).not.toHaveBeenCalled();
   });
 
   describe("priority order", () => {

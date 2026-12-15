@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest';
-import { omcToolsServer, omcToolNames, getOmcToolNames } from '../mcp/omc-tools-server.js';
+import { omcToolsServer, omcToolNames, getOmcToolNames, _getAllToolNamesForTests } from '../mcp/omc-tools-server.js';
+import { allTools as registryTools, buildListToolsResponse } from '../mcp/tool-registry.js';
 
 const interopEnabled = process.env.OMC_INTEROP_TOOLS_ENABLED === '1';
 const totalTools = interopEnabled ? 58 : 50;
@@ -88,6 +89,19 @@ describe('omc-tools-server', () => {
   describe('omcToolsServer', () => {
     it('should be defined', () => {
       expect(omcToolsServer).toBeDefined();
+    });
+  });
+
+  describe('standalone registry', () => {
+    it('serves the standalone tools first, in the same order; interop tools come after them', () => {
+      const standalone = buildListToolsResponse().tools.map(t => `mcp__t__${t.name}`);
+      expect(_getAllToolNamesForTests().slice(0, standalone.length)).toEqual(standalone);
+    });
+
+    it('python_repl answers with MCP content, not a bare string', async () => {
+      const python = registryTools.find(t => t.name === 'python_repl');
+      const result = await python!.handler({});
+      expect(result.content[0].text).toContain('Validation Error');
     });
   });
 });

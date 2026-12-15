@@ -42,7 +42,7 @@ import {
 import { findPrdPath, getPrdGoverningCriteriaRevision, getPrdStatus, readPrd, readPrdFromPath } from '../../hooks/ralph/prd.js';
 import { closeoutPath, isCloseoutSatisfied, isDeslopStatus, readCloseout, writeCloseout } from '../../hooks/ralph/closeout.js';
 import { executePlanActions, loadMapRecords, parseMapRef, planFromMap, renderActionOutcomes, renderMapPlan } from '../../factory/map-ingest.js';
-import { composeMapPrd, finalizeMapRun, launchGate, mapRunTaskPrompt, readMapRunSidecar } from '../../factory/map-run.js';
+import { composeMapPrd, criteriaItems, finalizeMapRun, launchGate, mapRunTaskPrompt, readMapRunSidecar } from '../../factory/map-run.js';
 import { defaultSpawnFn, factoryLinkArgv } from '../../hooks/session-end/spawn-next.js';
 import { MAX_VERIFY_COMMANDS, MAX_VERIFY_COMMAND_LENGTH, VERIFY_COMMAND_PATTERN } from '../../hooks/session-end/routing.js';
 
@@ -117,6 +117,14 @@ export function materializeRalphSkill(directory: string): SkillMaterialization |
   return { status: 'created', path: target };
 }
 
+function prepareRalphSkill(directory: string): SkillMaterialization | null {
+  const materialized = materializeRalphSkill(directory);
+  if (materialized?.status === 'diverged') {
+    console.warn(`warning: ${materialized.path} differs from the bundled ralph skill — delete it to refresh, or keep it if the divergence is intentional`);
+  }
+  return materialized;
+}
+
 export function ralphCommand(program: Command): Command {
   const cmd = program
     .command('ralph')
@@ -143,14 +151,11 @@ Examples:
       }
       let materialized: SkillMaterialization | null;
       try {
-        materialized = materializeRalphSkill(process.cwd());
+        materialized = prepareRalphSkill(process.cwd());
       } catch (error) {
         console.error(`ralph afk refused: could not materialize the ralph skill (${error instanceof Error ? error.message : String(error)})`);
         process.exitCode = 1;
         return;
-      }
-      if (materialized?.status === 'diverged') {
-        console.warn(`warning: ${materialized.path} differs from the bundled ralph skill — delete it to refresh, or keep it if the divergence is intentional`);
       }
       const sessionId = randomUUID();
       // The headless session cannot see its own uuid, so executors invented
@@ -292,12 +297,17 @@ Examples:
       const outcomes = executePlanActions(plan, {
         provenance: { sessionId, mode: 'hitl', at: new Date().toISOString() },
       });
+      const ticketsWithoutCriteria: number[] = [];
       const report = (extra?: string): void => {
-        if (options.json) console.log(JSON.stringify({ plan, outcomes, ...(extra ? { note: extra } : {}) }, null, 2));
+        const excluded = ticketsWithoutCriteria.length > 0
+          ? `Excluded ${ticketsWithoutCriteria.map((ticket) => `#${ticket}`).join(', ')} from launch because current acceptance criteria are unavailable.`
+          : '';
+        const note = [extra, excluded].filter(Boolean).join('\n');
+        if (options.json) console.log(JSON.stringify({ plan, outcomes, ...(note ? { note } : {}) }, null, 2));
         else {
           console.log(renderMapPlan(plan));
           console.log(renderActionOutcomes(outcomes));
-          if (extra) console.log(extra);
+          if (note) console.log(note);
         }
       };
       if (!options.launch) {
@@ -306,22 +316,54 @@ Examples:
       }
       // The launch gate reads the POST-action truth: a human may have accepted
       // a drafted ticket's criteria in the meantime.
-      const gate = launchGate(outcomes, loadMapRecords(ref));
+      const launchRecords = loadMapRecords(ref);
+      const gate = launchGate(outcomes, launchRecords);
       if (!gate.ok) {
         report(`launch refused — human acceptance required:\n${gate.blocked.map((b) => `  #${b.ticket}: ${b.reason}`).join('\n')}`);
         process.exitCode = 1;
         return;
       }
-      const { commands: feedbackCommands } = resolveFeedbackCommands(process.cwd());
-      const composed = composeMapPrd(process.cwd(), sessionId, plan, records, { feedbackCommands });
+      // Drafting follows a successful claim, so a ticket whose criteria were
+      // accepted before the gate can also run.
+      const claimed = new Set(outcomes
+        .filter(({ action }) => action === 'claimed' || action === 'drafted-then-stopped')
+        .map(({ ticket }) => ticket));
+      const executablePlan: typeof plan = { ...plan, planned: [] };
+      for (const ticket of plan.planned) {
+        if (!claimed.has(ticket.number)) continue;
+        const record = launchRecords.find((entry) => entry.number === ticket.number);
+        if (criteriaItems(record?.body ?? '').length === 0) {
+          ticketsWithoutCriteria.push(ticket.number);
+          continue;
+        }
+        executablePlan.planned.push({ ...ticket, disposition: 'ingest-with-criteria' });
+      }
+      if (executablePlan.planned.length === 0) {
+        report('launch refused — no successfully claimed tickets with acceptance criteria');
+        process.exitCode = 1;
+        return;
+      }
+
+      const directory = process.cwd();
+      try {
+        prepareRalphSkill(directory);
+      } catch (error) {
+        const reason = error instanceof Error ? error.message : String(error);
+        const assignedTickets = Array.from(claimed, (ticket) => `#${ticket}`).join(', ');
+        report(`launch refused — could not materialize the ralph skill (${reason})\nClear the assignments for ${assignedTickets} before retrying.`);
+        process.exitCode = 1;
+        return;
+      }
+      const { commands: feedbackCommands } = resolveFeedbackCommands(directory);
+      const composed = composeMapPrd(directory, sessionId, executablePlan, launchRecords, { feedbackCommands });
       if (!composed.written) {
         report(`launch refused — PRD not composed: ${composed.error ?? 'unknown'}`);
         process.exitCode = 1;
         return;
       }
       process.env.OMC_SESSION_ID = sessionId;
-      const argv = ralphAfkArgv(mapRunTaskPrompt(plan, composed.stories), [], sessionId);
-      const child = defaultSpawnFn('claude', argv, { cwd: process.cwd() }) as { pid?: number; on?: (event: string, listener: (error: Error) => void) => void };
+      const argv = ralphAfkArgv(mapRunTaskPrompt(executablePlan, composed.stories), [], sessionId);
+      const child = defaultSpawnFn('claude', argv, { cwd: directory }) as { pid?: number; on?: (event: string, listener: (error: Error) => void) => void };
       if (typeof child.on === 'function') {
         child.on('error', (error) => {
           console.error(`map run spawn failed: ${error.message}`);
@@ -330,6 +372,7 @@ Examples:
       }
       if (child.pid === undefined) {
         console.error('map run spawn failed: no child process was created — the PRD is composed; re-run with --launch after checking `claude` is on PATH');
+        if (ticketsWithoutCriteria.length > 0) report();
         process.exitCode = 1;
         return;
       }

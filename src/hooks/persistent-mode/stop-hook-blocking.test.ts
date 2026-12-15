@@ -11,6 +11,7 @@ import {
 import { clearModeStateFile, writeModeState } from "../../lib/mode-state-io.js";
 import { getOmcRoot } from "../../lib/worktree-paths.js";
 import { PASTED_ECHO_PROMPT_SENTINEL } from "../autopilot/enforcement.js";
+import { provisionStandaloneStateLockBridge } from "../../installer/index.js";
 
 function writeTranscriptWithContext(filePath: string, contextWindow: number, inputTokens: number): void {
   writeFileSync(
@@ -912,22 +913,9 @@ describe("Stop Hook Blocking Contract", () => {
       rmSync(tempDir, { recursive: true, force: true });
     });
 
-    type PersistentModeScriptMode =
-      | "ralph"
-      | "autopilot"
-      | "ultragoal"
-      | "pipeline"
-      | "team"
-      | "swarm";
+    type PersistentModeScriptMode = "ralph" | "autopilot" | "ultragoal" | "team";
 
-    const stopHookActiveModes: PersistentModeScriptMode[] = [
-      "ralph",
-      "autopilot",
-      "ultragoal",
-      "pipeline",
-      "team",
-      "swarm",
-    ];
+    const stopHookActiveModes: PersistentModeScriptMode[] = ["ralph", "autopilot", "ultragoal", "team"];
 
     function makeCaseDir(caseName: string): string {
       const caseDir = join(tempDir, caseName);
@@ -945,24 +933,6 @@ describe("Stop Hook Blocking Contract", () => {
       const sessionDir = join(stateDir, "sessions", sessionId);
       const now = new Date().toISOString();
 
-      if (mode === "swarm") {
-        mkdirSync(stateDir, { recursive: true });
-        writeFileSync(join(stateDir, "swarm-active.marker"), "");
-        writeFileSync(
-          join(stateDir, "swarm-summary.json"),
-          JSON.stringify({
-            active: true,
-            tasks_pending: 1,
-            tasks_claimed: 0,
-            reinforcement_count: 0,
-            started_at: now,
-            last_checked_at: now,
-            project_path: caseDir,
-          }),
-        );
-        return;
-      }
-
       mkdirSync(sessionDir, { recursive: true });
       const baseState = {
         active: true,
@@ -973,7 +943,7 @@ describe("Stop Hook Blocking Contract", () => {
         reinforcement_count: 0,
       };
 
-      const stateByMode: Record<Exclude<PersistentModeScriptMode, "swarm">, Record<string, unknown>> = {
+      const stateByMode: Record<PersistentModeScriptMode, Record<string, unknown>> = {
         ralph: {
           ...baseState,
           iteration: 1,
@@ -989,11 +959,6 @@ describe("Stop Hook Blocking Contract", () => {
           current_phase: "in_progress",
           max_reinforcements: 50,
           objective: "Test ultragoal objective",
-        },
-        pipeline: {
-          ...baseState,
-          current_stage: 0,
-          stages: [{ name: "stage-one" }],
         },
         team: {
           ...baseState,
@@ -1069,6 +1034,55 @@ describe("Stop Hook Blocking Contract", () => {
           all_passing: false,
           session_id: sessionId,
           started_at: new Date().toISOString(),
+        }),
+      );
+
+      const output = runScript({ directory: caseDir, sessionId });
+      expect(output.continue).toBe(true);
+      expect(output.decision).not.toBe("block");
+    });
+
+    it.each([
+      ["ultrapilot", "ultrapilot-state.json", { workers: [{ status: "running" }] }],
+      ["pipeline", "pipeline-state.json", { current_stage: 0, stages: [{ name: "stage-one" }] }],
+    ])("does not block on a leftover %s state file (its Stop branch was removed)", (name, file, fields) => {
+      const caseDir = makeCaseDir(`legacy-${name}-not-blocking`);
+      const sessionId = `legacy-${name}-not-blocking`;
+      const sessionDir = join(caseDir, ".omc", "state", "sessions", sessionId);
+      mkdirSync(sessionDir, { recursive: true });
+      writeFileSync(
+        join(sessionDir, file),
+        JSON.stringify({
+          active: true,
+          session_id: sessionId,
+          started_at: new Date().toISOString(),
+          last_checked_at: new Date().toISOString(),
+          reinforcement_count: 0,
+          ...fields,
+        }),
+      );
+
+      const output = runScript({ directory: caseDir, sessionId });
+      expect(output.continue).toBe(true);
+      expect(output.decision).not.toBe("block");
+    });
+
+    it("does not block on a leftover swarm marker and summary (its Stop branch was removed)", () => {
+      const caseDir = makeCaseDir("legacy-swarm-not-blocking");
+      const sessionId = "legacy-swarm-not-blocking";
+      const stateDir = join(caseDir, ".omc", "state");
+      mkdirSync(stateDir, { recursive: true });
+      writeFileSync(join(stateDir, "swarm-active.marker"), "");
+      writeFileSync(
+        join(stateDir, "swarm-summary.json"),
+        JSON.stringify({
+          active: true,
+          tasks_pending: 1,
+          tasks_claimed: 0,
+          reinforcement_count: 0,
+          started_at: new Date().toISOString(),
+          last_checked_at: new Date().toISOString(),
+          project_path: caseDir,
         }),
       );
 
@@ -2411,18 +2425,17 @@ describe("Stop Hook Blocking Contract", () => {
       execSync("git init", { cwd: tempDir });
       delete process.env.OMC_STATE_DIR;
       // Stage the template the way the standalone installer does: template
-      // hook and lib, with config-dir and state-lock taken from scripts/lib.
+      // hook, the shared helpers copied from scripts/lib, and the state-lock
+      // bridge that the installer provisions in place of the real state-lock.mjs.
       installRoot = mkdtempSync(join(tmpdir(), "stop-hook-template-install-"));
       const libDir = join(installRoot, "lib");
       mkdirSync(libDir, { recursive: true });
       scriptPath = join(installRoot, "persistent-mode.mjs");
       copyFileSync(join(process.cwd(), "templates", "hooks", "persistent-mode.mjs"), scriptPath);
-      for (const file of readdirSync(join(process.cwd(), "templates", "hooks", "lib"))) {
-        copyFileSync(join(process.cwd(), "templates", "hooks", "lib", file), join(libDir, file));
-      }
-      for (const file of ["config-dir.mjs", "state-lock.mjs"]) {
+      for (const file of readdirSync(join(process.cwd(), "scripts", "lib"))) {
         copyFileSync(join(process.cwd(), "scripts", "lib", file), join(libDir, file));
       }
+      provisionStandaloneStateLockBridge(process.cwd(), join(libDir, "state-lock.mjs"));
     });
 
     afterEach(() => {

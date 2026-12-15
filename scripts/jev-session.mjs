@@ -33,11 +33,11 @@
 //     which holds the text for Jev as maskJevState left it until the resolver reads and deletes it.
 // The session itself gets its name as it is.
 // The log: <Jev log directory>/sessions.jsonl, one row per start (the directory of the other Jev logs: OMC_JEV_LOG_DIR, else state/jev under the state
-// root of the working directory); the query itself is in shadow.jsonl (point session-routing).
+// root of the working directory); the query itself is in shadow.jsonl (point session-routing). A row of an answered query also carries the model that answered it (jevModel).
 // The session pool (OMC_JEV_POOL=1, OMC_JEV_POOL_MAX_SESSIONS, scripts/lib/jev-pool.mjs): at the ceiling the start is refused; off by default.
 // The ceiling covers the launches in flight: a launch takes a reservation under the pool lock before the Jev query and gives it back when it is
 // over, so two launchers that counted the sessions at the same time do not both start.
-import { appendFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, realpathSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readlinkSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
@@ -49,6 +49,7 @@ import { capEffort, decideRoutingFromAnswers, getModelRoutingQuestions, parseUse
 import { recordJevShadow, setJevHookContext } from './lib/jev-shadow.mjs';
 import { resolveJevLogDir, resolveJevLogMaxBytes, rotateJevLog } from './jev-resolve.mjs';
 import { countSessions, poolEnabled, releaseSession, reserveSession, sessionLimit } from './lib/jev-pool.mjs';
+import { appendRegularFile, readRegularFile } from './lib/regular-file.mjs';
 
 const POINT = 'session-routing';
 const ROLES = ['coordinator', 'worker'];
@@ -149,7 +150,7 @@ export function checkTrust(dir, env = process.env) {
     for (const legacy of [join(configDir, '.config.json'), join(homedir(), '.config.json')]) if (existsSync(legacy) && statSync(legacy).size > 0) return { verdict: 'unknown', reason: 'legacy-config' };
     const configFile = join(configDir, '.claude.json');
     if (!existsSync(configFile)) return { verdict: 'unknown', reason: 'no-config', configFile };
-    const config = JSON.parse(readFileSync(configFile, 'utf8'));
+    const config = JSON.parse(readRegularFile(configFile));
     if (!config || typeof config !== 'object' || !config.projects || typeof config.projects !== 'object') return { verdict: 'unknown', reason: 'no-projects', configFile };
     const norm = (p) => String(p).replace(/\\/g, '/');
     const candidates = new Set();
@@ -162,10 +163,10 @@ export function checkTrust(dir, env = process.env) {
         let gitStat = null;
         try { gitStat = lstatSync(gitEntry); } catch { /* no .git here */ }
         if (gitStat && gitStat.isFile()) { // a linked worktree (or a submodule): the trust key may be the main repository, which is not an ancestor
-          const gitdir = /^gitdir:\s*(.+)$/m.exec(readFileSync(gitEntry, 'utf8'))?.[1]?.trim();
+          const gitdir = /^gitdir:\s*(.+)$/m.exec(readRegularFile(gitEntry))?.[1]?.trim();
           if (!gitdir) return { verdict: 'unknown', reason: 'worktree-unresolved', configFile };
           const gitdirAbs = resolve(current, gitdir);
-          const common = resolve(gitdirAbs, readFileSync(join(gitdirAbs, 'commondir'), 'utf8').trim());
+          const common = resolve(gitdirAbs, readRegularFile(join(gitdirAbs, 'commondir')).trim());
           candidates.add(norm(dirname(common)));
         }
         if (dirname(current) === current) break;
@@ -182,12 +183,12 @@ function writeRow(logDir, row, env) { // a failing log never stops the start
   try {
     mkdirSync(logDir, { recursive: true });
     rotateJevLog(join(logDir, 'sessions.jsonl'), resolveJevLogMaxBytes(env));
-    appendFileSync(join(logDir, 'sessions.jsonl'), JSON.stringify({ ts: new Date().toISOString(), point: POINT, ...row }) + '\n', 'utf8');
+    appendRegularFile(join(logDir, 'sessions.jsonl'), JSON.stringify({ ts: new Date().toISOString(), point: POINT, ...row }) + '\n');
   } catch { /* no log, the session still starts */ }
 }
 
 // The decision of the launcher, without any side effect except the Jev query (injectable for tests): marker, Jev answers, cap.
-// Returns { model, effort, source: {model, effort}, score, confidence, marker, refused, degraded, reason, asked }.
+// Returns { model, effort, source: {model, effort}, score, confidence, marker, refused, degraded, reason, asked, jevModel (the model that answered, absent without an answer) }.
 export function decideSession({ brief, name, role, ask = recordJevShadow, env = process.env, noQuery = false }) {
   const cap = resolveMaxEffort(env);
   const marker = parseUseMarker(brief);
@@ -208,6 +209,7 @@ export function decideSession({ brief, name, role, ask = recordJevShadow, env = 
   } catch (error) {
     result.degraded = true; result.reason = `query-error: ${String(error?.message || error).slice(0, 120)}`; return result;
   }
+  if (typeof answered?.jevModel === 'string' && answered.jevModel !== '') result.jevModel = answered.jevModel; // the model that answered, when the answer names one; a query without an answer leaves the field out
   const answers = answered && answered.mode === 'active' && answered.answers && typeof answered.answers === 'object' ? answered.answers : undefined;
   if (!answers) {
     result.degraded = true; result.reason = answered ? `no-answers (mode ${answered.mode ?? 'unknown'}${answered.skipped ? `, skipped ${answered.skipped}` : ''})` : 'no-result'; return result;
@@ -350,7 +352,7 @@ async function launch(argv, env, held) {
   let brief;
   try {
     if (statSync(briefPath).size > BRIEF_MAX_BYTES) throw new Error(`the file is larger than ${BRIEF_MAX_BYTES} bytes`);
-    brief = readFileSync(briefPath, 'utf8');
+    brief = readRegularFile(briefPath);
   } catch (error) { console.error(`jev-session: brief ${briefPath}: ${error.message}`); return 2; }
   const { dir: cwd, source: cwdSource } = resolveStartDir({ cwdArg: args.cwd, env });
   if (!existsSync(cwd)) { console.error(`jev-session: directory ${cwd} does not exist`); return 2; }
@@ -412,7 +414,7 @@ async function launch(argv, env, held) {
   };
 
   // The log row keeps paths only through the shared private path mask and the secret mask, never the text of the brief.
-  const row = { mode, ...advisorField, role: args.role, name: loggedName, ...providerField(env), ...(args.coordinator ? { coordinator: args.coordinator } : {}), brief: maskedBrief, ...briefDigest, cwd: maskedCwd, cwd_source: cwdSource, result: decision.degraded ? 'degraded' : mode === 'off' ? 'off' : 'decided', ...(decision.reason ? { reason: decision.reason } : {}), ...(decision.marker ? { marker: decision.marker } : {}), ...(decision.refused ? { refused: decision.refused } : {}), ...(decision.capped ? { capped: decision.capped } : {}), ...(decision.model ? { model: { to: decision.model, source: decision.source.model } } : {}), ...(decision.effort ? { effort: { to: decision.effort, source: decision.source.effort, ...(decision.score !== undefined ? { score: decision.score, confidence: decision.confidence } : {}) } } : {}), ...(gate.pool ? { pool: gate.pool } : {}), started_with: { model: passModel ?? null, effort: passEffort ?? null }, queryMs };
+  const row = { mode, ...advisorField, role: args.role, name: loggedName, ...providerField(env), ...(args.coordinator ? { coordinator: args.coordinator } : {}), brief: maskedBrief, ...briefDigest, cwd: maskedCwd, cwd_source: cwdSource, result: decision.degraded ? 'degraded' : mode === 'off' ? 'off' : 'decided', ...(decision.reason ? { reason: decision.reason } : {}), ...(decision.marker ? { marker: decision.marker } : {}), ...(decision.refused ? { refused: decision.refused } : {}), ...(decision.capped ? { capped: decision.capped } : {}), ...(decision.model ? { model: { to: decision.model, source: decision.source.model } } : {}), ...(decision.jevModel ? { jevModel: decision.jevModel } : {}), ...(decision.effort ? { effort: { to: decision.effort, source: decision.source.effort, ...(decision.score !== undefined ? { score: decision.score, confidence: decision.confidence } : {}) } } : {}), ...(gate.pool ? { pool: gate.pool } : {}), started_with: { model: passModel ?? null, effort: passEffort ?? null }, queryMs };
 
   if (args.dryRun) { // a dry run writes no settings file; it prints the one it would write
     writeRow(logDir, { ...row, result: 'dry-run' }, env);
