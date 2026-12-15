@@ -326,6 +326,82 @@ describe("setup phases drift enforcement (issue #3871)", () => {
     }
   });
 
+  it("keeps the config untouched when node exits 0 without writing Phase 2 output", () => {
+    const phase = readPhase("02-configure.md");
+    const cleanup = phase.match(/## Step 2\.4:[\s\S]*?```bash\n([\s\S]*?)\n```/)?.[1];
+    const preference = phase.match(/Store the preference:[\s\S]*?```bash\n([\s\S]*?)\n```/)?.[1];
+    expect(cleanup, "Step 2.4 must keep an executable cleanup snippet").toBeTruthy();
+    expect(preference, "task preference block must remain executable").toBeTruthy();
+    const root = mkdtempSync(join(tmpdir(), "setup-drift-empty-output-"));
+    const config = join(root, ".omc-config.json");
+    const original = JSON.stringify({ silentAutoUpdate: false, defaultExecutionMode: "ultrawork" }, null, 2) + "\n";
+    const env = { ...process.env, CLAUDE_CONFIG_DIR: root, OMC_SETUP_PLUGIN_ROOT: REPO_ROOT };
+    // A node that exits 0 and writes nothing to its destination file.
+    const silentNode = "node() { return 0; }\n";
+    try {
+      writeFileSync(config, original);
+      const cleaned = spawnSync("bash", ["-c", silentNode + cleanup!], { cwd: root, env, encoding: "utf8" });
+      expect(cleaned.status, cleaned.stderr).toBe(0);
+      expect(cleaned.stdout).toContain("WARNING: Failed to clear retired defaultExecutionMode. Existing config was not modified.");
+      expect(readFileSync(config, "utf8")).toBe(original);
+      expect(readdirSync(root)).toEqual([".omc-config.json"]);
+
+      const written = spawnSync("bash", ["-c", silentNode + preference!.replaceAll("USER_CHOICE", "beads")], { cwd: root, env, encoding: "utf8" });
+      expect(written.status).toBe(1);
+      expect(written.stdout).toContain("ERROR: Failed to update");
+      expect(readFileSync(config, "utf8")).toBe(original);
+      expect(readdirSync(root)).toEqual([".omc-config.json"]);
+
+      rmSync(config);
+      const created = spawnSync("bash", ["-c", silentNode + preference!.replaceAll("USER_CHOICE", "beads")], { cwd: root, env, encoding: "utf8" });
+      expect(created.status).toBe(1);
+      expect(readdirSync(root)).toEqual([]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("reports the settings integrity probe for enabled, unset, and invalid agent-team settings", () => {
+    const snippet = [...readPhase("03-integrations.md").matchAll(/```bash\n([\s\S]*?)\n```/g)]
+      .map(([, code]) => code)
+      .find((code) => code.includes("Agent teams: ENABLED"));
+    expect(snippet, "settings integrity block must remain executable").toBeTruthy();
+    const root = mkdtempSync(join(tmpdir(), "setup-integrity-"));
+    const file = join(root, "settings.json");
+    const run = (content: string) => {
+      writeFileSync(file, content);
+      return spawnSync("bash", ["-c", snippet!], {
+        cwd: root, encoding: "utf8",
+        env: { ...process.env, CLAUDE_CONFIG_DIR: root },
+      });
+    };
+    try {
+      const enabled = { env: { CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS: "1" }, teammateMode: "auto" };
+      const ok = run(`\uFEFF${JSON.stringify(enabled)}`);
+      expect(ok.status, ok.stderr).toBe(0);
+      expect(ok.stdout).toContain("settings.json: valid JSON");
+      expect(ok.stdout).toContain("Agent teams: ENABLED");
+      expect(ok.stdout).not.toContain("WARNING");
+      expect(ok.stdout).toContain(JSON.stringify(enabled, null, 2));
+
+      for (const content of ["{}", "[]", '{"env":null}', '{"env":{}}', '{"env":{"CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS":false}}']) {
+        const result = run(content);
+        expect(result.status, content).toBe(0);
+        expect(result.stdout, content).toContain("WARNING: Agent teams env var not found in settings.json");
+        expect(result.stdout, content).not.toContain("Agent teams: ENABLED");
+      }
+
+      const malformed = '{"env":';
+      const broken = run(malformed);
+      expect(broken.status).toBe(1);
+      expect(broken.stdout).toContain("settings.json is invalid JSON");
+      expect(broken.stdout).not.toContain("Agent teams");
+      expect(readFileSync(file, "utf8")).toBe(malformed);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it.each(["teams", "display"])("merges %s settings without changing unrelated values", action => {
     const blocks = [...readPhase("03-integrations.md").matchAll(/```bash\n([\s\S]*?)\n```/g)];
     const block = blocks.find(([, code]) => code.includes(action === "teams" ? "SETTINGS_EOF" : "TEAMMATE_MODE"));
