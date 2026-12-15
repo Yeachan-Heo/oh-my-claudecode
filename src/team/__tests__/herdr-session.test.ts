@@ -182,6 +182,42 @@ describe("herdr-core team transport", () => {
     ]);
   });
 
+  it("aborts core teardown when the ownership inventory fails before a kill", async () => {
+    const inventoryFailure = Object.assign(new Error("inventory failed"));
+    let lsCalls = 0;
+    const { fn, calls } = fakeExec((args) => {
+      if (args[0] === "ls") {
+        lsCalls += 1;
+        if (lsCalls === 1) {
+          return {
+            stdout: JSON.stringify({
+              terminals: [
+                { address: "t1b", state: "live" },
+                { address: "t2c", state: "live" },
+              ],
+            }),
+          };
+        }
+        return { fail: inventoryFailure };
+      }
+      if (args[0] === "kill") {
+        return { fail: new Error("kill must not run without ownership proof") };
+      }
+      return { fail: new Error(`unexpected hc call: ${args.join(" ")}`) };
+    });
+
+    await expect(destroyHerdrTeam(workspace, { execFn: fn })).rejects.toThrow(
+      /inventory failed/,
+    );
+    expect(lsCalls).toBe(2);
+    expect(calls.filter(([cmd]) => cmd === "kill")).toEqual([]);
+    expect(
+      calls.filter(([cmd]) => cmd === "ls").every((call) =>
+        call.includes(`omc.team=${workspace}`),
+      ),
+    ).toBe(true);
+  });
+
   it("accepts herdr-core in team config without accepting the hc executable name", () => {
     expect(() => validateTeamConfig({ team: { ops: { multiplexer: "herdr-core" } } })).not.toThrow();
     const invalid = JSON.parse('{"team":{"ops":{"multiplexer":"hc"}}}');
