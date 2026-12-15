@@ -9,8 +9,6 @@ Core feature modules for oh-my-claudecode - boulder state, context injection, ba
 
 This directory contains self-contained feature modules that enhance orchestration:
 - **boulder-state/** - Plan state persistence and tracking
-- **notepad-wisdom/** - Plan-scoped learnings, decisions, issues
-
 - **context-injector/** - Context enhancement injection
 - **background-agent/** - Background task concurrency
 - **rate-limit-wait/** - API rate limit handling
@@ -30,8 +28,6 @@ This directory contains self-contained feature modules that enhance orchestratio
 | Directory | Purpose |
 |-----------|---------|
 | `boulder-state/` | Plan state and progress persistence |
-| `notepad-wisdom/` | Plan-scoped knowledge capture |
-
 | `context-injector/` | Context enhancement for prompts |
 | `background-agent/` | Background task management |
 | `rate-limit-wait/` | Rate limit detection and waiting |
@@ -56,20 +52,6 @@ if (hasBoulder()) {
 ```
 
 **State location:** `.omc/state/boulder.json`
-
-#### Notepad Wisdom
-
-Capture learnings during execution:
-
-```typescript
-import { initPlanNotepad, addLearning, addDecision } from './notepad-wisdom';
-
-initPlanNotepad('my-plan');
-addLearning('my-plan', 'The API requires auth headers');
-addDecision('my-plan', 'Using JWT for authentication');
-```
-
-**Location:** `.omc/notepads/{plan-name}/`
 
 ### Modification Checklist
 
@@ -112,7 +94,6 @@ npm test -- --grep "features"
 | Feature | Purpose | State Location |
 |---------|---------|----------------|
 | boulder-state | Plan progress tracking | `.omc/state/boulder.json` |
-| notepad-wisdom | Knowledge capture | `.omc/notepads/` |
 | context-injector | Prompt enhancement | In-memory |
 | background-agent | Concurrency control | In-memory |
 | rate-limit-wait | Rate limit handling | `.omc/state/rate-limits.json` |
