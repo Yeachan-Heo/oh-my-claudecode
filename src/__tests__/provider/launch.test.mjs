@@ -35,6 +35,7 @@ describe.skipIf(process.platform === 'win32')('provider session launcher', () =>
   let tmp;
   let starter;
   let signalStarter;
+  let selfSignalStarter;
   let counter = 0;
   beforeAll(() => {
     tmp = makeTmp('provider-launch-');
@@ -55,6 +56,9 @@ describe.skipIf(process.platform === 'win32')('provider session launcher', () =>
     signalStarter = join(tmp.dir, 'fake-signal-starter');
     writeFileSync(signalStarter, `#!/bin/bash\nprintf '%s' $$ > "$HOME/signal.pid"\nexec sleep 30\n`, { mode: 0o755 });
     chmodSync(signalStarter, 0o755);
+    selfSignalStarter = join(tmp.dir, 'fake-self-signal-starter');
+    writeFileSync(selfSignalStarter, `#!/bin/bash\nprintf '%s' $$ > "$HOME/selfsignal.pid"\nkill -TERM "$PPID"\nexec sleep 30\n`, { mode: 0o755 });
+    chmodSync(selfSignalStarter, 0o755);
   });
   afterAll(() => tmp.cleanup());
 
@@ -407,6 +411,23 @@ describe.skipIf(process.platform === 'win32')('provider session launcher', () =>
         try { process.kill(Number(readFileSync(join(f.env.HOME, 'signal.pid'), 'utf8')), 'SIGKILL'); } catch { /* gone */ }
       }
     });
+  });
+
+  it('(16d) a signal sent by the starter while the launcher is still starting is forwarded and the slot is released', async () => {
+    const f = fixture({ limits: { maxSessions: 2, slotWaitMs: 15000 } });
+    const slots = join(f.dir, 'state', 'slots');
+    const slotFiles = () => (existsSync(slots) ? readdirSync(slots).filter((n) => /^slot-/.test(n)) : []);
+    const child = spawn(process.execPath, [LAUNCH, ...bg(f, 'p')], { env: { ...f.env, OMC_PROVIDER_CLAUDE_BIN: selfSignalStarter }, stdio: 'ignore' });
+    const closed = new Promise((done) => child.on('close', (c) => done(c)));
+    try {
+      expect(await closed).toBe(143);
+      expect(slotFiles().length).toBe(0);
+      const starterPid = Number(readFileSync(join(f.env.HOME, 'selfsignal.pid'), 'utf8'));
+      expect(await waitProcessGone(starterPid), 'the starter is still alive').toBe(true);
+    } finally {
+      try { child.kill('SIGKILL'); } catch { /* gone */ }
+      try { process.kill(Number(readFileSync(join(f.env.HOME, 'selfsignal.pid'), 'utf8')), 'SIGKILL'); } catch { /* gone */ }
+    }
   });
 
   it('(23) the launcher holds a slot during the session and releases it when the starter ends; a busy slot (limit 1, a live foreign owner, no wait): exit 3, starter not called; a bad limit value: exit 2, starter not called', async () => {

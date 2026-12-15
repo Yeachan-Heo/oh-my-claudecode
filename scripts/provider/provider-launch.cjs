@@ -108,6 +108,13 @@ if (read.error) fail(3, read.error);
   // passes nothing on and leaves the child orphaned: the quota guard ends the tree at STOP.
   const release = () => { try { releaseSlot(slot.file); } catch { /* a failed release does not change the exit code */ } };
   let child;
+  const pendingSignals = [];
+  // Install the forwarding handlers before the spawn so a signal that arrives while the child is still starting cannot kill the launcher before it forwards the signal and releases the slot.
+  const forwardSignal = (name) => {
+    if (child) { try { child.kill(name); } catch { /* already ended */ } }
+    else pendingSignals.push(name);
+  };
+  for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.on(signal, forwardSignal);
   const startError = (e) => { release(); fail(127, `cannot start ${starter}: ${e.code || e.message}`); };
   try {
     child = spawn(starter, argv, {
@@ -115,10 +122,10 @@ if (read.error) fail(3, read.error);
       env: executorEnv(process.env, { explicit: printOff ? { OMC_JEV: 'off' } : undefined, session: true, profile }),
     });
   } catch (e) { startError(e); }
-  for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.on(signal, (name) => { try { child.kill(name); } catch { /* already ended */ } });
   child.on('error', startError);
   child.on('exit', (code, signal) => {
     release();
     process.exit(code ?? (signal ? 128 + (SIGNAL_NUMBERS[signal] ?? 0) : 0));
   });
+  for (const name of pendingSignals.splice(0)) forwardSignal(name);
 })();
