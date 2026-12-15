@@ -201,7 +201,6 @@ writeState('autopilot-state', state);
 
 ### Internal
 - `features/state-manager/` for state persistence
-- `features/verification/` for verification protocol
 - `agents/` for spawning sub-agents
 
 ### External
