@@ -71,6 +71,10 @@ function mockPlatform(platform: NodeJS.Platform): void {
   });
 }
 
+function isPlaybookCatalogPath(path: Parameters<typeof existsSync>[0]): boolean {
+  return String(path).replace(/\\/g, '/').endsWith('/map/playbooks/index.json');
+}
+
 describe('auto-update reconciliation', () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -78,7 +82,7 @@ describe('auto-update reconciliation', () => {
     delete process.env.GITHUB_TOKEN;
     delete process.env.OMC_UPDATE_PLUGIN_CACHE_SYNCED;
     mockedCpSync.mockImplementation(() => undefined);
-    mockedExistsSync.mockReturnValue(true);
+    mockedExistsSync.mockImplementation((path: Parameters<typeof existsSync>[0]) => !isPlaybookCatalogPath(path));
     mockedIsProjectScopedPlugin.mockReturnValue(false);
     mockedRenameSync.mockImplementation(() => undefined);
     mockedStatSync.mockImplementation((path: Parameters<typeof statSync>[0]) => {
@@ -375,6 +379,9 @@ describe('auto-update reconciliation', () => {
       if (normalized.includes('/node_modules/')) {
         return false;
       }
+      if (isPlaybookCatalogPath(path)) {
+        return false;
+      }
       return true;
     });
 
@@ -498,6 +505,9 @@ describe('auto-update reconciliation', () => {
     });
     mockedExistsSync.mockImplementation((path: Parameters<typeof existsSync>[0]) => {
       const normalized = String(path).replace(/\\/g, '/');
+      if (isPlaybookCatalogPath(path)) {
+        return false;
+      }
       return normalized.endsWith('/plugins/cache/omc/oh-my-claudecode')
         || normalized.endsWith('/plugins/installed_plugins.json')
         || normalized.startsWith(join(cacheRoot, '4.14.1').replace(/\\/g, '/'))
@@ -547,6 +557,9 @@ describe('auto-update reconciliation', () => {
     });
     mockedExistsSync.mockImplementation((path: Parameters<typeof existsSync>[0]) => {
       const normalized = String(path).replace(/\\/g, '/');
+      if (isPlaybookCatalogPath(path)) {
+        return false;
+      }
       return normalized === cacheRoot.replace(/\\/g, '/')
         || normalized.endsWith('/plugins/installed_plugins.json')
         || normalized.startsWith(join(cacheRoot, '4.14.1').replace(/\\/g, '/'))
@@ -592,6 +605,9 @@ describe('auto-update reconciliation', () => {
     });
     mockedExistsSync.mockImplementation((path: Parameters<typeof existsSync>[0]) => {
       const normalized = String(path).replace(/\\/g, '/');
+      if (isPlaybookCatalogPath(path)) {
+        return false;
+      }
       return normalized.endsWith('/plugins/cache/omc/oh-my-claudecode')
         || normalized.endsWith('/plugins/installed_plugins.json')
         || normalized.startsWith(join(cacheRoot, '4.14.1').replace(/\\/g, '/'))
@@ -637,6 +653,9 @@ describe('auto-update reconciliation', () => {
     });
     mockedExistsSync.mockImplementation((path: Parameters<typeof existsSync>[0]) => {
       const normalized = String(path).replace(/\\/g, '/');
+      if (isPlaybookCatalogPath(path)) {
+        return false;
+      }
       if (normalized.endsWith('/.claude-plugin/plugin.json')) {
         return true;
       }
@@ -709,7 +728,7 @@ describe('auto-update reconciliation', () => {
           || normalized.endsWith('/skills')
           || normalized.endsWith('/skills/plan/SKILL.md');
       }
-      return true;
+      return !isPlaybookCatalogPath(path);
     });
 
     const result = syncPluginCache();
@@ -811,7 +830,7 @@ describe('auto-update reconciliation', () => {
           || normalized.endsWith('/skills')
           || normalized.endsWith('/skills/plan/SKILL.md');
       }
-      return true;
+      return !isPlaybookCatalogPath(path);
     });
 
     mockedCpSync.mockImplementation(() => {
@@ -897,6 +916,9 @@ describe('auto-update reconciliation', () => {
       if (normalized === staleRoot) {
         return false;
       }
+      if (isPlaybookCatalogPath(path)) {
+        return false;
+      }
       return true;
     });
 
@@ -955,6 +977,9 @@ describe('auto-update reconciliation', () => {
       }
       if (normalized.endsWith('/plugins/installed_plugins.json')) {
         return true;
+      }
+      if (isPlaybookCatalogPath(path)) {
+        return false;
       }
       return true;
     });
