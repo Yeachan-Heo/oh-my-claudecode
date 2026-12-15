@@ -1787,7 +1787,7 @@ const MAGIC_KEYWORD_CASES: Array<[phrase: string, pluginOnly: boolean, prompt: s
   ['I want a', false, 'I want a dashboard for invoices', '[MAGIC KEYWORD: AUTOPILOT]'],
   ['deslop', false, 'deslop this file', '[MAGIC KEYWORD: AI-SLOP-CLEANER]'],
   ['anti-slop', false, 'anti-slop this file', '[MAGIC KEYWORD: AI-SLOP-CLEANER]'],
-  ['ralph', false, 'run ralph on issue in parser module', '[MAGIC KEYWORD: RALPH]'],
+  ['ralph: <task>', false, 'run ralph on issue in parser module', '[MAGIC KEYWORD: RALPH]'],
   ['ralplan', false, 'ralplan fix issue #2053', '[MAGIC KEYWORD: RALPLAN]'],
   ['deep interview', false, 'deep interview me about requirements', '[MAGIC KEYWORD: DEEP-INTERVIEW]'],
   ['ouroboros', false, 'use ouroboros to clarify requirements', '[MAGIC KEYWORD: DEEP-INTERVIEW]'],
@@ -1830,21 +1830,22 @@ describe('Magic Keywords table in docs/REFERENCE.md', () => {
   const claudeMd = readFileSync(join(root, 'docs', 'CLAUDE.md'), 'utf-8');
 
   it('lists exactly the phrases the cases cover, marking the plugin-only ones', () => {
-    expect(magicKeywordRowsOf(reference)).toEqual([
-      ...MAGIC_KEYWORD_CASES.map(([phrase, pluginOnly]) => ({ phrase, pluginOnly })),
-      // Covered by the no-injection cases above, not the marker cases.
-      { phrase: 'ultrathink', pluginOnly: false },
-    ]);
-    expect(reference).toContain('| `ultrathink` | Native Claude Code deep reasoning; neither OMC detector injects text.');
+    expect(magicKeywordRowsOf(reference)).toEqual(
+      MAGIC_KEYWORD_CASES.map(([phrase, pluginOnly]) => ({ phrase, pluginOnly })),
+    );
   });
 
   it('keeps the trigger words listed in docs/CLAUDE.md inside the table', () => {
     const line = claudeMd.split('\n').find((text) => text.startsWith('Keyword triggers:')) ?? '';
     // The reference includes argument notation; CLAUDE.md quotes only the trigger.
+    // docs/CLAUDE.md keeps ultrathink until the coordinated bridge refresh; #5430 removed it from the reference and detector.
+    const removedFromDetector = new Set(['ultrathink']);
     const phrases = magicKeywordRowsOf(reference).map(({ phrase }) => phrase.replace(/ <command>$/, ''));
     const quoted = [...line.matchAll(/"([^"]+)"/g)].map((match) => match[1]);
     expect(quoted.length).toBeGreaterThan(0);
-    for (const trigger of quoted) expect(phrases).toContain(trigger);
+    for (const trigger of quoted) {
+      if (!removedFromDetector.has(trigger)) expect(phrases).toContain(trigger);
+    }
   });
 
   it.each(MAGIC_KEYWORD_CASES)('"%s" emits its marker on the plugin detector', (_phrase, _pluginOnly, prompt, marker) => {

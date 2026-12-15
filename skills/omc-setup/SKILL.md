@@ -48,9 +48,8 @@ MODES:
     - Interactive wizard for first-time setup
     - Configures CLAUDE.md (local or global)
     - Sets up HUD statusline
-    - Checks for updates
-    - Clears retired setup values (5.0.0 removed defaultExecutionMode) and points MCP registration at Claude Code's native config
-    - Configures team mode defaults (agent count, type, model)
+    - Clears retired setup values (5.0.0 removed defaultExecutionMode)
+    - Optionally enables agent teams and sets the teammate display mode
     - If already configured, offers quick update option
 
   Local Configuration (--local)
