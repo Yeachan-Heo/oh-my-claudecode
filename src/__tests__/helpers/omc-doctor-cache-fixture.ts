@@ -9,6 +9,12 @@ export const ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), '../
 export const read = (rel: string): string => readFileSync(path.join(ROOT, rel), 'utf8').replace(/\r\n/g, '\n');
 
 export const skillText = read('skills/omc-doctor/SKILL.md');
+export const SKILL_DIR = path.join(ROOT, 'skills', 'omc-doctor');
+// The helpers the blocks source from the plugin root: the locator that sets S, and the configuration directory that sets C.
+export const locateScript = read('skills/omc-doctor/locate.sh');
+export const configDirScript = read('skills/omc-doctor/config-dir.sh');
+// The same helper without its comment lines, to put in front of a command that a test runs itself.
+export const configDirCode = configDirScript.split('\n').filter((line) => !line.startsWith('#')).join('\n');
 // The guide file beside the script: the details of the rules that the skill leaves out (Step 1 in the rarer cases, the
 // rest of the cache guard, the folding of a `..` and the locator). The skill names each section where a rule needs it.
 export const guideText = read('scripts/omc-doctor-guide.md');
@@ -57,8 +63,15 @@ export const flatCode = (code: string): string =>
 // The shell blocks of the skill (the fenced bash blocks), as written.
 export const bashBlocks = (text: string = skillText): string[] => [...text.matchAll(/```bash\n([\s\S]*?)\n```/g)].map((match) => match[1]);
 
-// The locator line every block that runs the script starts with (the line that sets S).
-export const locatorLine = bashBlocks().flatMap((block) => block.split('\n')).find((line) => line.startsWith('S=; ')) ?? '';
+// The line every block that runs the script starts with: it sources locate.sh, which sets S.
+// The candidate roots a block tries for a helper, in order: the skill's own directory (the host substitutes it), the plugin root,
+// and OMC_PLUGIN_ROOT. The skill's directory is what the host gives; the other two cover a skill read as a file (the compacted shim).
+export const CANDIDATES = '"${CLAUDE_SKILL_DIR}" "${CLAUDE_PLUGIN_ROOT}/skills/omc-doctor" "${OMC_PLUGIN_ROOT:-}/skills/omc-doctor"';
+const sourcing = (file: string) => `for H in ${CANDIDATES}; do [ -f "$H/${file}" ] && break; done; . "$H/${file}" || exit 1`;
+// The line every block that runs the script starts with: it sources locate.sh, which sets S.
+export const locatorLine = bashBlocks().flatMap((block) => block.split('\n')).find((line) => line.startsWith('for H in ') && line.includes('/locate.sh')) ?? '';
+// The line every block that reads the configuration directory starts with: it sources config-dir.sh, which sets C.
+export const configDirLine = sourcing('config-dir.sh');
 
 // Runs a command of the doctor script in a synthetic environment. Preload scripts (--require) change the process the
 // command runs in, e.g. to report another platform. `script` runs a copy of the script instead of this checkout's.
@@ -78,6 +91,9 @@ export function runCommand(command: string, configDir: string, options: { env?: 
     },
   });
 }
+
+// A block as the host runs it: the host substitutes ${CLAUDE_SKILL_DIR} in the skill text before the Bash call, and the fixture does the same.
+export const runnable = (block: string): string => block.split('${CLAUDE_SKILL_DIR}').join(SKILL_DIR);
 
 // The shell block of the skill that runs a command of the script, exactly as written.
 export const blockOf = (command: string): string => {
@@ -100,10 +116,11 @@ export function runBlock(command: string, configDir: string, options: { env?: Re
     if (!existsSync(root)) {
       mkdirSync(root, { recursive: true });
       symlinkSync(path.join(ROOT, 'scripts'), path.join(root, 'scripts'), 'junction');
+      symlinkSync(path.join(ROOT, 'skills'), path.join(root, 'skills'), 'junction');
       linked = true;
     }
   }
-  const result = spawnSync('bash', ['-c', blockOf(command)], {
+  const result = spawnSync('bash', ['-c', runnable(blockOf(command))], {
     encoding: 'utf8',
     timeout: options.timeout,
     cwd: options.cwd,

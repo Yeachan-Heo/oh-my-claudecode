@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, 
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { addCache, bashBlocks, CACHE_VERSIONS, CLAUDE_MD_VERSION, commands, locatorLine, PLUGIN_ID, runBlock, runCommand, SCRIPT, skillText, STEP1, writeRegistry } from './helpers/omc-doctor-cache-fixture.js';
+import { addCache, bashBlocks, CACHE_VERSIONS, CLAUDE_MD_VERSION, commands, configDirCode, configDirLine, configDirScript, locatorLine, PLUGIN_ID, runBlock, runCommand, runnable, SCRIPT, skillText, STEP1, writeRegistry } from './helpers/omc-doctor-cache-fixture.js';
 // @ts-expect-error Standalone runtime source is intentionally JavaScript-only.
 import { getClaudeConfigDir } from '../../scripts/lib/config-dir.mjs';
 
@@ -14,8 +14,8 @@ import { getClaudeConfigDir } from '../../scripts/lib/config-dir.mjs';
 const posix = process.platform !== 'win32';
 
 // The first line of a shell block, and the blocks that use the directory.
-const blocks = bashBlocks().filter((b) => b.includes('"$C"'));
-const prelude = blocks[0].split('\n')[0];
+const blocks = bashBlocks().filter((b) => b.split('\n').includes(configDirLine));
+const prelude = configDirCode;
 
 type Fixture = { base: string; textual: string; physical: string };
 // `<base>/cfg` is where the runtime reads, `<base>/real/cfg` where the file system leads through `link/..` (a decoy with
@@ -38,7 +38,7 @@ const fixture = (): Fixture => {
 };
 
 const shell = (script: string, configured: string, home: string) =>
-  spawnSync('/bin/bash', ['-c', script], { encoding: 'utf8', timeout: 20_000, env: { ...process.env, CLAUDE_CONFIG_DIR: configured, HOME: home, OMC_PLUGIN_ROOT: '', CLAUDE_PLUGIN_ROOT: '' } });
+  spawnSync('/bin/bash', ['-c', runnable(script)], { encoding: 'utf8', timeout: 20_000, env: { ...process.env, CLAUDE_CONFIG_DIR: configured, HOME: home, OMC_PLUGIN_ROOT: '', CLAUDE_PLUGIN_ROOT: '' } });
 
 describe.skipIf(!posix)('omc-doctor: a .. after a link in CLAUDE_CONFIG_DIR is read as the runtime reads it', { timeout: 120_000 }, () => {
   // The text is joined by hand: path.join would fold the .. before the script sees it, and the script would never be given
@@ -151,7 +151,7 @@ describe.skipIf(!posix)('omc-doctor: a .. after a link names the same directory 
       expect({ bash: bashDir(configured, base, base), runtime: runtimeDir(configured, base) }).toEqual({ bash: textual, runtime: textual });
       // Step 5 makes the directory: where the text names it, not under the parent of the link target.
       const step5 = blocks.find((b) => b.includes('mkdir -p "$C"')) ?? '';
-      const ran = spawnSync('/bin/bash', ['-c', step5], { encoding: 'utf8', timeout: 20_000, cwd: base, env: { ...process.env, CLAUDE_CONFIG_DIR: configured, HOME: base, OMC_PLUGIN_ROOT: '', CLAUDE_PLUGIN_ROOT: '' } });
+      const ran = spawnSync('/bin/bash', ['-c', runnable(step5)], { encoding: 'utf8', timeout: 20_000, cwd: base, env: { ...process.env, CLAUDE_CONFIG_DIR: configured, HOME: base, OMC_PLUGIN_ROOT: '', CLAUDE_PLUGIN_ROOT: '' } });
       expect(ran.stdout).toContain('Config dir writable');
       expect({ intended: existsSync(textual), underLinkTarget: existsSync(path.join(base, 'real', 'profile')) }).toEqual({ intended: true, underLinkTarget: false });
       // The script reads the directory the shell block made: its Step 4 source is a file of that very directory.
@@ -202,7 +202,7 @@ describe.skipIf(!posix)('omc-doctor: a .. after a link names the same directory 
       mkdirSync(path.join(decoy, 'hooks'), { recursive: true });
       writeFileSync(path.join(textual, 'hooks', 'keyword-detector.sh'), '#!/bin/bash\n');
       writeFileSync(path.join(decoy, 'hooks', 'decoy.sh'), '#!/bin/bash\n');
-      const ran = (block: string) => spawnSync('/bin/bash', ['-c', block], { encoding: 'utf8', timeout: 20_000, cwd: base, env: { ...process.env, CLAUDE_CONFIG_DIR: configured, HOME: base, OMC_PLUGIN_ROOT: '', CLAUDE_PLUGIN_ROOT: '' } }).stdout;
+      const ran = (block: string) => spawnSync('/bin/bash', ['-c', runnable(block)], { encoding: 'utf8', timeout: 20_000, cwd: base, env: { ...process.env, CLAUDE_CONFIG_DIR: configured, HOME: base, OMC_PLUGIN_ROOT: '', CLAUDE_PLUGIN_ROOT: '' } }).stdout;
       const listing = ran(blocks.find((b) => b.includes('hooks/*.sh')) ?? '');
       expect(listing).toContain('keyword-detector.sh');
       expect(listing).not.toContain('decoy.sh');
@@ -279,7 +279,7 @@ describe.skipIf(!posix)('omc-doctor: the first line of the shell blocks keeps a 
   mkdirSync(cwd, { recursive: true });
   afterAll(() => rmSync(base, { recursive: true, force: true }));
   const first = (block: string, configured: string) =>
-    spawnSync('/bin/bash', ['-c', `${block.split('\n')[0]}\nprintf %s "$C"`], { encoding: 'utf8', timeout: 20_000, cwd, env: { ...process.env, CLAUDE_CONFIG_DIR: configured, HOME: base, OMC_PLUGIN_ROOT: '', CLAUDE_PLUGIN_ROOT: '' } }).stdout;
+    spawnSync('/bin/bash', ['-c', `${runnable(block.split('\n')[0])}\nprintf %s "$C"`], { encoding: 'utf8', timeout: 20_000, cwd, env: { ...process.env, CLAUDE_CONFIG_DIR: configured, HOME: base, OMC_PLUGIN_ROOT: '', CLAUDE_PLUGIN_ROOT: '' } }).stdout;
 
   // Each value that path.win32 (the module the script uses on Windows) reads as absolute stays as written, in every block.
   test.each([
@@ -368,7 +368,7 @@ describe.skipIf(!posix)('omc-doctor: a deleted working directory is named, not s
       mkdirSync(path.join(configured, 'hooks'), { recursive: true });
       for (const block of blocks) {
         const script = path.join(base, 'block.sh');
-        writeFileSync(script, block);
+        writeFileSync(script, runnable(block));
         const relative = fromDeleted(base, `/bin/bash ${JSON.stringify(script)}`, 'rel');
         expect({ status: relative.status, says: relative.stderr.includes(MESSAGE), out: relative.stdout }).toEqual({ status: 1, says: true, out: '' });
         const absolute = fromDeleted(base, `/bin/bash ${JSON.stringify(script)}`, configured);
@@ -396,7 +396,7 @@ describe('omc-doctor: no shell line uses $C outside the block that sets it', () 
       // Only a line inside a fence can be run; the sentence that explains the rule mentions `$C` in prose.
       if (!fence.open || !/\$\{?C\b/.test(line)) return;
       uses++;
-      const sets = fence.open && fence.kind === 'bash' && fence.first.startsWith('C="${CLAUDE_CONFIG_DIR:-$HOME/.claude}";');
+      const sets = fence.open && fence.kind === 'bash' && fence.first === configDirLine;
       if (!sets) orphans.push(`${i + 1}: ${line.slice(0, 80)}`);
     });
     expect(uses).toBeGreaterThan(10);
@@ -405,9 +405,9 @@ describe('omc-doctor: no shell line uses $C outside the block that sets it', () 
 
   test('every shell block that uses the directory has the same first line, and the skill says to run a block whole', () => {
     expect(blocks).toHaveLength(5);
-    for (const block of blocks) expect(block.split('\n')[0]).toBe(prelude);
-    expect(prelude).toContain('pwd -P');
-    expect(prelude).not.toContain('pwd -L');
+    for (const block of blocks) expect(block.split('\n')[0]).toBe(configDirLine);
+    expect(configDirScript).toContain('pwd -P');
+    expect(configDirScript).not.toContain('pwd -L');
     expect(skillText).toContain('Run every shell block whole, in one Bash call: the tool keeps no variable from one call to the next');
   });
 
