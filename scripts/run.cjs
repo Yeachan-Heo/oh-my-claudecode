@@ -235,7 +235,7 @@ function resolveTrustedSessionEndTarget(resolution, extraArgs) {
     const canonicalTarget = normalizedComparisonPath(resolution.targetPath);
     const canonicalRoot = normalizedComparisonPath(trustedRoot);
     if (!isContainedBy(canonicalRoot, canonicalTarget)) return null;
-    const expectedTargets = ['session-end.mjs', 'wiki-session-end.mjs']
+    const expectedTargets = ['session-end.mjs']
       .map(script => normalizedComparisonPath(join(trustedRoot, 'scripts', script)));
     if (!expectedTargets.includes(canonicalTarget)) return null;
     const manifestHook = resolveHookTimeoutMsFromRoot(trustedRoot, resolution.targetPath, []);
