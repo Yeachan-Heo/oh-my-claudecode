@@ -343,6 +343,21 @@ describe('workspace-only session history', () => {
     expectNoForeignReads();
   });
 
+  it.each(['home', 'workspace'])('does not infer artifact ownership at a shared %s root', async kind => {
+    if (kind === 'home') {
+      vi.stubEnv('HOME', active);
+      vi.stubEnv('USERPROFILE', active);
+    } else {
+      fs.writeFileSync(join(active, '.omc-workspace'), '{}');
+    }
+    const sessions = join(active, '.omc', 'sessions');
+    canaries.push(writeJson(join(sessions, 'shared.json'), { session_id: 'shared', summary: query }));
+    foreignDirs.push(sessions);
+    transcript(active, 'local');
+    expect((await search()).results.map(result => result.sessionId)).toEqual(['local']);
+    expectNoForeignReads();
+  });
+
   it('ignores shared parent and centralized artifacts without opening their files', async () => {
     const parentSummary = writeJson(join(main, '.omc', 'sessions', 'parent.json'), { session_id: 'parent', cwd: active, summary: query });
     const central = join(home, 'central');

@@ -1,8 +1,10 @@
 import { execFileSync } from 'child_process';
-import { createReadStream, lstatSync, readdirSync, realpathSync } from 'fs';
+import { homedir } from 'os';
+import { createReadStream, existsSync, lstatSync, readdirSync, realpathSync } from 'fs';
 import { basename, dirname, isAbsolute, join, normalize, relative, resolve, sep } from 'path';
 import { createInterface } from 'readline';
 import {
+  OmcPaths,
   probeGitTopLevel,
   resolveToWorktreeRoot,
   validateSessionId,
@@ -116,7 +118,7 @@ function buildCurrentProjectTargets(projectRoot: string, transcriptProjectRoots:
 }
 
 function pathKey(value: string): string {
-  const normalized = normalize(value).replace(/\\/g, '/');
+  const normalized = normalize(value);
   return process.platform === 'win32' ? normalized.toLowerCase() : normalized;
 }
 
@@ -215,10 +217,15 @@ function buildWorkspaceTargets(projectRoot: string, transcriptProjectRoots: stri
   }
 
   // Centralized and multi-repo state can share a root with other worktrees.
+  try {
+    if (pathKey(projectRoot) === pathKey(realpathSync(homedir())) || existsSync(join(projectRoot, '.omc-workspace'))) return targets;
+  } catch {
+    return targets;
+  }
   // Only the local writers' direct files establish ownership without reading it.
   for (const sourceType of ['omc-session-summary', 'omc-session-replay'] as const) {
     const replay = sourceType === 'omc-session-replay';
-    const dir = join(projectRoot, '.omc', replay ? 'state' : 'sessions');
+    const dir = join(projectRoot, OmcPaths.ROOT, replay ? 'state' : 'sessions');
     for (const filePath of listConfinedJsonFiles(dir, false)) {
       const id = (replay ? /^agent-replay-(.+)\.jsonl$/ : /^(.+)\.json$/).exec(basename(filePath))?.[1];
       if (!id) continue;
