@@ -335,6 +335,14 @@ function assertForbiddenArchivePaths(entries) {
     ) {
       fail(`archive contains forbidden operational artifact: package/${path}`);
     }
+    if (
+      path.includes('__tests__/') ||
+      path.includes('.test.') ||
+      path.endsWith('.map') ||
+      path.startsWith('skills/statechart/scripts/test/')
+    ) {
+      fail(`archive contains compiled test, source map, or statechart test corpus: package/${path}`);
+    }
   }
 }
 

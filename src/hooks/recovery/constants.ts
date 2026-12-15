@@ -38,6 +38,7 @@ export const CONTENT_TYPES = new Set(['text', 'tool', 'tool_use', 'tool_result']
 
 /**
  * Placeholder text for empty content
+ * @deprecated no replacement; removal in the next major
  */
 export const PLACEHOLDER_TEXT = '[user interrupted]';
 
@@ -49,6 +50,7 @@ export const PLACEHOLDER_TEXT = '[user interrupted]';
 
 /**
  * Recovery message when context window limit is hit
+ * @deprecated no replacement; removal in the next major
  */
 export const CONTEXT_LIMIT_RECOVERY_MESSAGE = `CONTEXT WINDOW LIMIT REACHED - IMMEDIATE ACTION REQUIRED
 
@@ -79,11 +81,13 @@ Current Status:
 
 /**
  * Short notification for context limit
+ * @deprecated no replacement; removal in the next major
  */
 export const CONTEXT_LIMIT_SHORT_MESSAGE = `Context window limit reached. Please use /compact to summarize the conversation or start a new session.`;
 
 /**
  * Recovery message for non-empty content errors
+ * @deprecated no replacement; removal in the next major
  */
 export const NON_EMPTY_CONTENT_RECOVERY_MESSAGE = `API ERROR: Non-empty content validation failed.
 
@@ -100,6 +104,7 @@ The system will attempt automatic recovery.
 
 /**
  * Recovery message when truncation was applied
+ * @deprecated no replacement; removal in the next major
  */
 export const TRUNCATION_APPLIED_MESSAGE = `CONTEXT OPTIMIZATION APPLIED
 
@@ -115,6 +120,7 @@ Continuing with the current task...
 
 /**
  * Message when recovery fails
+ * @deprecated no replacement; removal in the next major
  */
 export const RECOVERY_FAILED_MESSAGE = `CONTEXT RECOVERY FAILED
 
@@ -131,6 +137,7 @@ You can copy this conversation summary to continue in a new session.
 
 /**
  * Patterns to extract token counts from error messages
+ * @deprecated no replacement; removal in the next major
  */
 export const TOKEN_LIMIT_PATTERNS = [
   /(\d+)\s*tokens?\s*>\s*(\d+)\s*maximum/i,
@@ -142,6 +149,7 @@ export const TOKEN_LIMIT_PATTERNS = [
 
 /**
  * Keywords indicating token limit errors
+ * @deprecated no replacement; removal in the next major
  */
 export const TOKEN_LIMIT_KEYWORDS = [
   'prompt is too long',
@@ -162,6 +170,7 @@ export const TOKEN_LIMIT_KEYWORDS = [
 
 /**
  * Known Edit tool error patterns that indicate the AI made a mistake
+ * @deprecated no replacement; removal in the next major
  */
 export const EDIT_ERROR_PATTERNS = [
   'oldString and newString must be different',
@@ -174,6 +183,7 @@ export const EDIT_ERROR_PATTERNS = [
 /**
  * System reminder injected when Edit tool fails due to AI mistake
  * Short, direct, and commanding - forces immediate corrective action
+ * @deprecated no replacement; removal in the next major
  */
 export const EDIT_ERROR_REMINDER = `
 [EDIT ERROR - IMMEDIATE ACTION REQUIRED]
@@ -196,6 +206,7 @@ DO NOT attempt another edit until you've read and verified the file state.
 
 /**
  * Recovery messages for different error types
+ * @deprecated no replacement; removal in the next major
  */
 export const RECOVERY_MESSAGES = {
   tool_result_missing: {

@@ -81,6 +81,20 @@ describe('project-memory-posttool skip guards', () => {
   });
 });
 
+describe('project-memory-posttool registration', () => {
+  it('is registered only for the tools the learner reads from', () => {
+    // learner.ts learns file paths from Read/Write/Edit, directories from Glob/Grep and hints from Bash output.
+    const config = JSON.parse(readFileSync(join(process.cwd(), 'hooks', 'hooks.json'), 'utf-8')) as {
+      hooks: Record<string, Array<{ matcher: string; hooks: Array<{ args?: string[] }> }>>;
+    };
+    const matchers = (config.hooks.PostToolUse ?? [])
+      .filter((group) => group.hooks.some((hook) => (hook.args ?? []).some((arg) => arg.endsWith('project-memory-posttool.mjs'))))
+      .map((group) => group.matcher);
+
+    expect(matchers).toEqual(['Read|Write|Edit|Glob|Grep|Bash']);
+  });
+});
+
 describe('project-memory-posttool response contract', () => {
   it('returns a bare continue response when runtime modules are unavailable', () => {
     const result = runHook({ OMC_DEBUG: '' });
