@@ -184,7 +184,6 @@ echo -e "${BLUE}Removing state and config files...${NC}"
 rm -f "$CLAUDE_CONFIG_DIR/.omc-version.json"
 rm -f "$CLAUDE_CONFIG_DIR/.omc-silent-update.json"
 rm -f "$CLAUDE_CONFIG_DIR/.omc-update.log"
-rm -f "$CLAUDE_CONFIG_DIR/.omc-config.json"
 
 # HUD entrypoints the user owns, as a regex alternation for the settings filter ("(?!)" matches none).
 user_hud_names='(?!)'
@@ -220,7 +219,9 @@ if [ -f "$SETTINGS_FILE" ] && command -v jq &> /dev/null; then
       quoted_root="${CLAUDE_CONFIG_DIR//\"/\\\"}"
       config_roots_re+="|$(escape_regex "$quoted_root")"
     fi
-    if [[ "$CLAUDE_CONFIG_DIR" == "${HOME}/.claude" ]]; then
+    # HOME may carry a trailing slash or dot segments, so compare against its normalized default root.
+    default_claude_dir="$(sh "$SCRIPT_DIR/find-node.sh" -p 'require("node:path").normalize(process.argv[1])' -- "${HOME}/.claude")"
+    if [[ "$CLAUDE_CONFIG_DIR" == "$default_claude_dir" ]]; then
       config_roots_re+='|~/\.claude|\$HOME/\.claude|\$\{HOME\}/\.claude'
     fi
     if [[ "$config_dir_env_set" == true ]]; then
@@ -291,6 +292,12 @@ if [[ ! -L "$hud" ]]; then
     fi
   fi
   rmdir "$hud" 2>/dev/null || true
+fi
+
+# .omc-config.json holds the nodeBinary that a retained find-node.sh launcher (HUD or hooks) needs, so keep it while one remains.
+if [[ ! -e "$CLAUDE_CONFIG_DIR/hud/find-node.sh" && ! -L "$CLAUDE_CONFIG_DIR/hud/find-node.sh" &&
+      ! -e "$CLAUDE_CONFIG_DIR/hooks/find-node.sh" && ! -L "$CLAUDE_CONFIG_DIR/hooks/find-node.sh" ]]; then
+  rm -f "$CLAUDE_CONFIG_DIR/.omc-config.json"
 fi
 
 # Remove .omc directory if it exists (plans, notepads, drafts)

@@ -338,6 +338,42 @@ describe.skipIf(process.platform !== 'linux')('scripts/uninstall.sh', () => {
     const prompt = { type: 'prompt', prompt: 'Check output' };
     const statusLine = { type: 'command', command: 'node custom.js' };
 
+    it('keeps the stored node path while a retained status launcher needs it', () => {
+      const hud = join(config, 'hud');
+      mkdirSync(join(hud, 'lib'), { recursive: true });
+      copyFileSync('scripts/find-node.sh', join(hud, 'find-node.sh'));
+      copyFileSync('scripts/lib/config-dir.sh', join(hud, 'lib/config-dir.sh'));
+      writeFileSync(join(hud, 'custom-status.mjs'), 'console.log("custom")');
+      writeFileSync(join(config, '.omc-config.json'), JSON.stringify({ nodeBinary: process.execPath }));
+      const command = `sh "${hud}/find-node.sh" "${hud}/custom-status.mjs"`;
+      const file = join(config, 'settings.json');
+      writeFileSync(file, JSON.stringify({ statusLine: { type: 'command', command } }));
+      uninstall();
+      expect(existsSync(join(config, '.omc-config.json'))).toBe(true);
+    });
+
+    it('removes the stored node path when no status or hook launcher remains', () => {
+      writeFileSync(join(config, '.omc-config.json'), JSON.stringify({ nodeBinary: process.execPath }));
+      uninstall();
+      expect(existsSync(join(config, '.omc-config.json'))).toBe(false);
+    });
+
+    it('matches legacy HOME hook paths when HOME has a trailing slash', () => {
+      const profile = join(home, 'profile');
+      mkdirSync(join(profile, '.claude/hooks'), { recursive: true });
+      const script = join(profile, '.claude/hooks/keyword-detector.sh');
+      writeFileSync(script, 'legacy');
+      const file = join(profile, '.claude/settings.json');
+      const hooks = [{ type: 'command', command: 'bash "$HOME/.claude/hooks/keyword-detector.sh"' }];
+      writeFileSync(file, JSON.stringify({ hooks: { UserPromptSubmit: [{ hooks }] } }));
+      execFileSync('script', ['-qec', 'bash scripts/uninstall.sh', '/dev/null'], {
+        cwd: process.cwd(), env: { PATH: process.env.PATH, HOME: `${profile}/` },
+        input: 'y\n', timeout: 10000,
+      });
+      expect(existsSync(script)).toBe(false);
+      expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual({});
+    });
+
     it.each(['./profiles//work', 'custom"config'])('matches installer commands for %s', (dir) => {
       config = `${home}/${dir}`;
       mkdirSync(join(config, 'hooks'), { recursive: true });
