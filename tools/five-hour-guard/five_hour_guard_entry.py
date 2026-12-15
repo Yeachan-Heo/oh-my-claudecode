@@ -156,7 +156,7 @@ def strip_comments(command):
                 continue
             if c == '}' and depth:
                 depth -= 1
-            boundary = c in ' \t\r\n;&|()'
+            boundary = c in ' \t\n;&|()'
             out.append(c)
         i += 1
     return ''.join(out)

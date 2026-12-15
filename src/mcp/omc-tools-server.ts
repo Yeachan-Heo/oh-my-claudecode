@@ -1,26 +1,15 @@
 /**
  * OMC Tools Server - In-process MCP server for custom tools
  *
- * Exposes 18 custom tools (12 LSP, 2 AST, 1 python_repl, 3 skills) via the Claude Agent SDK's
- * createSdkMcpServer helper for local Node.js Agent SDK integrations. This is not a VS Code
- * extension host or CI runner by itself.
+ * Exposes the tools of the standalone registry (tool-registry.ts), plus the interop tools when
+ * OMC_INTEROP_TOOLS_ENABLED=1, via the Claude Agent SDK's createSdkMcpServer helper for local
+ * Node.js Agent SDK integrations. This is not a VS Code extension host or CI runner by itself.
  */
 
 import { createSdkMcpServer, tool } from "@anthropic-ai/claude-agent-sdk";
-import { lspTools } from "../tools/lsp-tools.js";
-import { astTools } from "../tools/ast-tools.js";
-import { pythonReplTool } from "../tools/python-repl/index.js";
-import { skillsTools } from "../tools/skills-tools.js";
-import { stateTools } from "../tools/state-tools.js";
-import { notepadTools } from "../tools/notepad-tools.js";
-import { memoryTools } from "../tools/memory-tools.js";
-import { traceTools } from "../tools/trace-tools.js";
-import { sharedMemoryTools } from "../tools/shared-memory-tools.js";
 import { getInteropTools } from "../interop/mcp-bridge.js";
-import { deepinitManifestTool } from "../tools/deepinit-manifest.js";
-import { wikiTools } from "../tools/wiki-tools.js";
-import { taskListTool } from "../tools/task-list-tools.js";
 import { TOOL_CATEGORIES, type ToolCategory } from "../constants/index.js";
+import { allTools as registryTools } from "./tool-registry.js";
 import { filterDisabledTools, tagCategory } from "./disable-tools.js";
 export { DISABLE_TOOLS_GROUP_MAP, parseDisabledGroups } from "./disable-tools.js";
 
@@ -40,22 +29,9 @@ const interopTools: ToolDef[] = interopToolsEnabled
   ? tagCategory(getInteropTools() as unknown as ToolDef[], TOOL_CATEGORIES.INTEROP)
   : [];
 
+// The standalone registry's tools, with their categories and the OMC_TASK_LIST opt-in, come first.
 const allTools: ToolDef[] = [
-  ...tagCategory(lspTools as unknown as ToolDef[], TOOL_CATEGORIES.LSP),
-  ...tagCategory(astTools as unknown as ToolDef[], TOOL_CATEGORIES.AST),
-  { ...(pythonReplTool as unknown as ToolDef), category: TOOL_CATEGORIES.PYTHON },
-  ...tagCategory(skillsTools as unknown as ToolDef[], TOOL_CATEGORIES.SKILLS),
-  ...tagCategory(stateTools as unknown as ToolDef[], TOOL_CATEGORIES.STATE),
-  ...tagCategory(notepadTools as unknown as ToolDef[], TOOL_CATEGORIES.NOTEPAD),
-  ...tagCategory(memoryTools as unknown as ToolDef[], TOOL_CATEGORIES.MEMORY),
-  ...tagCategory(traceTools as unknown as ToolDef[], TOOL_CATEGORIES.TRACE),
-  ...tagCategory(sharedMemoryTools as unknown as ToolDef[], TOOL_CATEGORIES.SHARED_MEMORY),
-  { ...(deepinitManifestTool as unknown as ToolDef), category: TOOL_CATEGORIES.DEEPINIT },
-  ...tagCategory(wikiTools as unknown as ToolDef[], TOOL_CATEGORIES.WIKI),
-  // Opt-in, as in tool-registry.ts: the task-list tool exists only when OMC_TASK_LIST=1 is set when the server starts.
-  ...(process.env.OMC_TASK_LIST === '1'
-    ? [{ ...(taskListTool as unknown as ToolDef), category: TOOL_CATEGORIES.TASK_LIST }]
-    : []),
+  ...(registryTools as unknown as ToolDef[]),
   ...interopTools,
 ];
 
@@ -84,6 +60,11 @@ export const omcToolsServer = createSdkMcpServer({
   version: "1.0.0",
   tools: sdkTools
 });
+
+/** Async callers share the same eagerly constructed ESM singleton. */
+export async function getOmcToolsServer() {
+  return omcToolsServer;
+}
 
 /**
  * Tool names in MCP format for allowedTools configuration.

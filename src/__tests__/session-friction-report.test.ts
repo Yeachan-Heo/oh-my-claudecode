@@ -1,10 +1,16 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { mkdtempSync, mkdirSync, rmSync, utimesSync, writeFileSync } from 'fs';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import fs, { createReadStream, mkdtempSync, mkdirSync, rmSync, utimesSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
+import * as artifacts from '../features/session-artifacts.js';
 import { generateSessionFrictionReport } from '../features/session-friction-report/index.js';
 import { getOmcRoot } from '../lib/worktree-paths.js';
 import { encodeProjectPath } from '../utils/encode-project-path.js';
+
+vi.mock(import('fs'), async (importOriginal) => {
+  const actual = await importOriginal();
+  return { ...actual, createReadStream: vi.fn(actual.createReadStream) };
+});
 
 function writeJsonl(filePath: string, entries: Array<Record<string, unknown>>): void {
   mkdirSync(join(filePath, '..'), { recursive: true });
@@ -100,11 +106,174 @@ describe('session friction report', () => {
   });
 
   it('keeps project-local OMC replay artifacts when entries have no cwd', async () => {
-    const report = await generateSessionFrictionReport({ workingDirectory: repoRoot, project: 'oh-my-claudecode' });
+    const report = await generateSessionFrictionReport({ workingDirectory: repoRoot, project: repoRoot });
 
     const session = report.sessions.find((candidate) => candidate.sessionId === 'session-current');
     expect(session?.sources).toContain('omc-session-replay');
     expect(session?.replayToolCalls).toBe(1);
+  });
+
+  it.each(['other-project', 'OTHER-PROJECT'])('scans transcripts for a named project filter outside the working directory (%s)', async (project) => {
+    const otherProject = join(tempRoot, 'workspace', 'other-project');
+    const otherProjectDir = join(claudeDir, 'projects', encodeProjectPath(otherProject));
+    writeJsonl(join(otherProjectDir, 'session-other.jsonl'), [
+      {
+        sessionId: 'session-other',
+        cwd: otherProject,
+        type: 'user',
+        timestamp: '2026-03-09T11:00:00.000Z',
+        message: { role: 'user', content: 'other project prompt' },
+        context_window: 200_000,
+        input_tokens: 160_000,
+      },
+    ]);
+
+    const report = await generateSessionFrictionReport({ workingDirectory: repoRoot, project });
+
+    expect(report.scope.mode).toBe('project');
+    expect(report.scope.project).toBe(project);
+    expect(report.totals.sessions).toBe(1);
+    expect(report.sessions.map((session) => session.sessionId)).toEqual(['session-other']);
+    expect(report.sessions[0].projectPath).toBe(otherProject);
+    expect(report.sessions[0].estimatedContextPercent).toBe(80);
+  });
+
+  it('continues a named project report when an unrelated transcript disappears before opening', async () => {
+    const cwd = join(tempRoot, 'workspace', 'other-project');
+    const matching = join(claudeDir, 'projects', encodeProjectPath(cwd), 'session-other.jsonl');
+    writeJsonl(matching, [{ sessionId: 'session-other', cwd, type: 'user' }]);
+    const unrelated = join(claudeDir, 'projects', encodeProjectPath(repoRoot), 'session-current.jsonl');
+    const spy = vi.mocked(createReadStream).mockImplementation((path, options) => {
+      if (path === unrelated) rmSync(unrelated);
+      return fs.createReadStream(path, options);
+    });
+    try {
+      const report = await generateSessionFrictionReport({ workingDirectory: repoRoot, project: 'other-project' });
+      expect(spy).toHaveBeenCalledWith(unrelated, expect.anything());
+      expect(report.sessions.map(session => session.sessionId)).toEqual(['session-other']);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('keeps named project results when a legacy transcript disappears before opening', async () => {
+    const file = join(claudeDir, 'transcripts', 'legacy.jsonl');
+    writeJsonl(file, [{ sessionId: 'legacy', cwd: tempRoot, type: 'user' }]);
+    const spy = vi.mocked(createReadStream).mockImplementation((path, options) => {
+      if (path === file) rmSync(file);
+      return fs.createReadStream(path, options);
+    });
+    try {
+      const report = await generateSessionFrictionReport({ workingDirectory: repoRoot, project: repoRoot });
+      expect(spy).toHaveBeenCalledWith(file, expect.anything());
+      expect(report.sessions.map(session => session.sessionId)).toEqual(['session-current']);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('rejects a named project report when its replay disappears before opening', async () => {
+    const file = join(getOmcRoot(repoRoot), 'state', 'agent-replay-session-current.jsonl');
+    const spy = vi.mocked(createReadStream).mockImplementation((path, options) => {
+      if (path === file) rmSync(file);
+      return fs.createReadStream(path, options);
+    });
+    try {
+      await expect(generateSessionFrictionReport({ workingDirectory: repoRoot, project: repoRoot }))
+        .rejects.toMatchObject({ code: 'ENOENT', path: file, syscall: 'open' });
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('rejects a read failure after a matching legacy record', async () => {
+    const file = join(claudeDir, 'transcripts', 'legacy.jsonl');
+    writeJsonl(file, [{ sessionId: 'legacy', cwd: join(tempRoot, 'other-project'), type: 'user' }]);
+    const failure = new Error('interrupted legacy read');
+    const spy = vi.mocked(createReadStream).mockImplementation((path, options) => {
+      const stream = fs.createReadStream(path, options);
+      if (path === file) {
+        stream.once('data', () => {
+          stream.pause();
+          // Let readline deliver the complete record before failing the next read.
+          setImmediate(() => stream.destroy(failure));
+        });
+      }
+      return stream;
+    });
+    try {
+      await expect(generateSessionFrictionReport({ workingDirectory: repoRoot, project: 'other-project' }))
+        .rejects.toBe(failure);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('propagates processing errors before an incidental transcript matches', async () => {
+    const failure = new Error('record identity failure');
+    const original = artifacts.sessionIdentity;
+    const spy = vi.spyOn(artifacts, 'sessionIdentity').mockImplementation((target, record) => {
+      if (target.sourceType === 'project-transcript') throw failure;
+      return original(target, record);
+    });
+    try {
+      await expect(generateSessionFrictionReport({ workingDirectory: repoRoot, project: 'other-project' }))
+        .rejects.toBe(failure);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('rejects when a truncated project directory hides the matching name and the transcript disappears', async () => {
+    const cwd = join(tempRoot, 'workspace/'.repeat(24), 'other-project');
+    const directory = encodeProjectPath(cwd);
+    expect(directory).not.toContain('other-project');
+    const file = join(claudeDir, 'projects', directory, 'session-other.jsonl');
+    writeJsonl(file, [{ sessionId: 'session-other', cwd, type: 'user' }]);
+    const options = { workingDirectory: repoRoot, project: 'other-project' };
+    expect((await generateSessionFrictionReport(options)).totals.sessions).toBe(1);
+    const spy = vi.mocked(createReadStream).mockImplementation((path, streamOptions) => {
+      if (path === file) rmSync(file);
+      return fs.createReadStream(path, streamOptions);
+    });
+    try {
+      await expect(generateSessionFrictionReport(options)).rejects.toMatchObject({ code: 'ENOENT', path: file });
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('keeps current and named project scopes isolated when other project transcripts exist', async () => {
+    const otherProject = join(tempRoot, 'workspace', 'other-project');
+    const otherProjectDir = join(claudeDir, 'projects', encodeProjectPath(otherProject));
+    writeJsonl(join(otherProjectDir, 'session-other.jsonl'), [
+      {
+        sessionId: 'session-other',
+        cwd: otherProject,
+        type: 'user',
+        timestamp: '2026-03-09T11:00:00.000Z',
+        message: { role: 'user', content: 'other project prompt' },
+      },
+    ]);
+
+    const currentReport = await generateSessionFrictionReport({ workingDirectory: repoRoot });
+    expect(currentReport.sessions.map((session) => session.sessionId)).toEqual(['session-current']);
+
+    const unmatchedReport = await generateSessionFrictionReport({
+      workingDirectory: repoRoot,
+      project: 'nonexistent-project',
+    });
+    expect(unmatchedReport.scope.mode).toBe('project');
+    expect(unmatchedReport.totals.sessions).toBe(0);
+    expect(unmatchedReport.sessions).toEqual([]);
+
+    const currentNamedReport = await generateSessionFrictionReport({
+      workingDirectory: repoRoot,
+      project: repoRoot,
+    });
+    expect(currentNamedReport.sessions.map((session) => session.sessionId)).toEqual(['session-current']);
+    expect(currentNamedReport.sessions[0].sources).toEqual(['omc-session-replay', 'project-transcript']);
+    expect(currentNamedReport.sessions[0].transcriptLines).toBe(5);
   });
 
   it('reads message.usage tokens from Claude Code format (issue #5279 repro)', async () => {
@@ -294,31 +463,49 @@ describe('session friction report', () => {
     expect(zeroWindow?.signals.some((signal) => signal.code === 'context-critical')).toBe(true);
   });
 
-  it('a subagent record does not set the context of its parent session: subagents/*.jsonl and isSidechain records are skipped (#5279)', async () => {
-    const currentProjectDir = join(claudeDir, 'projects', encodeProjectPath(repoRoot));
-    const row = (sid: string, minute: number, inputTokens: number, extra: Record<string, unknown> = {}) => ({
-      sessionId: sid, cwd: repoRoot, type: 'assistant', timestamp: `2026-03-09T10:0${minute}:00.000Z`,
-      message: { role: 'assistant', content: 'response', usage: { input_tokens: inputTokens } }, ...extra,
-    });
-    // The targets are read newest file first, so the subagent files are made older than the parent's: read last, they would
-    // overwrite the parent's estimate.
-    const old = new Date('2026-01-01T00:00:00.000Z');
-    writeJsonl(join(currentProjectDir, 'session-with-subagent.jsonl'), [row('session-with-subagent', 0, 20000)]);
-    const subagentFile = join(currentProjectDir, 'session-with-subagent', 'subagents', 'agent-a1.jsonl');
-    writeJsonl(subagentFile, [row('session-with-subagent', 1, 190000)]);
-    utimesSync(subagentFile, old, old);
-    writeJsonl(join(currentProjectDir, 'session-sidechain.jsonl'), [row('session-sidechain', 0, 20000)]);
-    const sidechainFile = join(currentProjectDir, 'session-sidechain-agent.jsonl');
-    writeJsonl(sidechainFile, [row('session-sidechain', 1, 190000, { isSidechain: true })]);
-    utimesSync(sidechainFile, old, old);
+  describe.each([
+    { format: 'top-level tokens', fields: { input_tokens: 190_000 } },
+    { format: 'top-level tokens with a window', fields: { input_tokens: 190_000, context_window: 200_000 } },
+    { format: 'message.usage', usage: { input_tokens: 190_000 } },
+  ])('$format (#5279)', ({ fields, usage }) => {
+    const sessionId = 'session-sidechain';
+    const row = { sessionId, cwd: repoRoot, type: 'assistant' };
+    const parent = { ...row, input_tokens: 20_000, context_window: 200_000 };
+    const highUsage = {
+      ...row, ...fields,
+      message: { role: 'assistant', content: [{ type: 'tool_result', is_error: true }], usage },
+    };
 
-    const report = await generateSessionFrictionReport({ workingDirectory: repoRoot });
-    for (const sid of ['session-with-subagent', 'session-sidechain']) {
-      const session = report.sessions.find((s) => s.sessionId === sid);
-      expect(session?.inputTokens, sid).toBe(20000);
-      expect(session?.estimatedContextPercent, sid).toBe(10);
-      expect(session?.signals.some((signal) => signal.code === 'context-critical'), sid).toBe(false);
-    }
+    it.each(['isSidechain', 'subagents'])('counts %s records without changing the parent context', async (source) => {
+      const projectDir = join(claudeDir, 'projects', encodeProjectPath(repoRoot));
+      const parentFile = join(projectDir, `${sessionId}.jsonl`);
+      if (source === 'isSidechain') {
+        writeJsonl(parentFile, [parent, { ...highUsage, isSidechain: true }]);
+      } else {
+        writeJsonl(parentFile, [parent]);
+        const subagentFile = join(projectDir, sessionId, 'subagents', 'a.jsonl');
+        writeJsonl(subagentFile, [highUsage]);
+        // Targets are read newest first. Read the subagent last so an overwrite is observable.
+        utimesSync(subagentFile, 1, 1);
+      }
+
+      const [session] = (await generateSessionFrictionReport({ workingDirectory: repoRoot, sessionId })).sessions;
+      expect(session).toMatchObject({
+        inputTokens: 20_000, contextWindowTokens: 200_000, estimatedContextPercent: 10,
+        transcriptLines: 2, assistantTurns: 2, toolResults: 1, errorResults: 1,
+      });
+      const codes = session.signals.map((signal) => signal.code);
+      expect(codes).toContain('tool-error-rate');
+      expect(codes).not.toContain('context-critical');
+    });
+
+    it('flags the same usage in the parent session', async () => {
+      const projectDir = join(claudeDir, 'projects', encodeProjectPath(repoRoot));
+      writeJsonl(join(projectDir, `${sessionId}.jsonl`), [parent, highUsage]);
+      const [session] = (await generateSessionFrictionReport({ workingDirectory: repoRoot, sessionId })).sessions;
+      expect(session).toMatchObject({ inputTokens: 190_000, contextWindowTokens: 200_000, estimatedContextPercent: 95 });
+      expect(session.signals.map((signal) => signal.code)).toContain('context-critical');
+    });
   });
 
   it('an advisor-assisted usage is read from its last message iteration, not from the summed top-level fields (#5279)', async () => {

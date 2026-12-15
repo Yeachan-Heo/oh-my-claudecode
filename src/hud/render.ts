@@ -423,7 +423,8 @@ export async function render(
   if (enabledElements.sessionHealth && context.sessionHealth) {
     const showDuration = enabledElements.showSessionDuration ?? true;
     if (showDuration) {
-      const session = renderSession(context.sessionHealth);
+      const displayMode = enabledElements.sessionDisplay ?? 'duration';
+      const session = renderSession(context.sessionHealth, displayMode, context.sessionId);
       if (session) rendered.set("session", session);
     }
   }
@@ -471,7 +472,6 @@ export async function render(
 
   if (enabledElements.activeSkills) {
     const skills = renderSkills(
-      context.ultrawork,
       context.ralph,
       (enabledElements.lastSkill ?? true) ? context.lastSkill : null,
     );

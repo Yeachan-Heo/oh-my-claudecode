@@ -22,7 +22,7 @@ import {
   loadConfig,
   getConfigPaths,
 } from '../config/loader.js';
-import { createOmcSession } from '../index.js';
+
 import {
   checkForUpdates,
   performUpdate,
@@ -35,8 +35,11 @@ import {
 import {
   install as installOmc,
   isInstalled,
+  hasEnabledOmcPlugin,
+  hasPluginProvidedSkillFiles,
   getInstallInfo
 } from '../installer/index.js';
+import { DEFAULT_POLL_INTERVAL_SECONDS } from '../features/rate-limit-wait/types.js';
 import {
   waitCommand,
   waitStatusCommand,
@@ -455,6 +458,7 @@ Examples:
     }
 
     // Legacy (non-profile) path
+    console.error(chalk.yellow('Deprecated: omc config-stop-callback has no replacement command and will be removed in the next major release.'));
     const validTypes = ['file', 'telegram', 'discord', 'slack'];
     if (!validTypes.includes(type)) {
       console.error(chalk.red(`Invalid callback type: ${type}`));
@@ -688,13 +692,14 @@ Examples:
  * Info command - Show system information
  */
 program
-  .command('info')
+  .command('info', { hidden: true })
   .description('Show system and agent information')
   .addHelpText('after', `
 Examples:
   $ omc info                     Show agents, features, and MCP servers`)
   .action(async () => {
-    const session = createOmcSession();
+    const { createOmcSessionAsync } = await import('../index.js');
+    const session = await createOmcSessionAsync();
 
     console.log(chalk.blue.bold('\nOh-My-ClaudeCode System Information\n'));
     console.log(chalk.gray('━'.repeat(50)));
@@ -734,14 +739,15 @@ Examples:
  * Test command - Test prompt enhancement
  */
 program
-  .command('test-prompt <prompt>')
+  .command('test-prompt <prompt>', { hidden: true })
   .description('Test how a prompt would be enhanced')
   .addHelpText('after', `
 Examples:
   $ omc test-prompt "analyze this code"     See how magic keywords are detected
   $ omc test-prompt "analyze this code"     Test prompt enhancement`)
   .action(async (prompt: string) => {
-    const session = createOmcSession();
+    const { createOmcSessionAsync } = await import('../index.js');
+    const session = await createOmcSessionAsync();
 
     console.log(chalk.blue('Original prompt:'));
     console.log(chalk.gray(prompt));
@@ -779,16 +785,11 @@ Examples:
     }
 
     try {
-      // Show current version
-      const installed = getInstalledVersion();
       if (!options.quiet) {
+        const installed = getInstalledVersion();
         console.log(chalk.gray(`Current version: ${installed?.version ?? 'unknown'}`));
         console.log(chalk.gray(`Install method: ${installed?.installMethod ?? 'unknown'}`));
         console.log('');
-      }
-
-      // Check for updates
-      if (!options.quiet) {
         console.log('Checking for updates...');
       }
 
@@ -807,7 +808,7 @@ Examples:
 
       // If check-only mode, stop here
       if (options.check) {
-        if (checkResult.updateAvailable) {
+        if (!options.quiet && checkResult.updateAvailable) {
           console.log(chalk.yellow('\nRun without --check to install the update.'));
         }
         return;
@@ -845,7 +846,7 @@ Examples:
  * Called automatically after npm install to ensure hooks/settings are updated with NEW code
  */
 program
-  .command('update-reconcile')
+  .command('update-reconcile', { hidden: true })
   .description('Internal: Reconcile runtime state after update (called by update command)')
   .option('-v, --verbose', 'Show detailed output')
   .option('--skip-grace-period', 'Bypass 24h grace period for cache purge')
@@ -905,6 +906,15 @@ Examples:
     console.log(chalk.gray('\nTo check for updates, run: oh-my-claudecode update --check'));
   });
 
+function printPluginSetupHints(): void {
+  if (!hasEnabledOmcPlugin() || !hasPluginProvidedSkillFiles()) return;
+
+  console.log('');
+  console.log(chalk.yellow('Configure CLAUDE.md in Claude Code:'));
+  console.log('  /oh-my-claudecode:omc-setup --local   # Current project');
+  console.log('  /oh-my-claudecode:omc-setup --global  # All projects');
+}
+
 /**
  * Install command - Install agents and commands (default: ~/.claude/)
  */
@@ -922,6 +932,7 @@ Examples:
   $ CLAUDE_CONFIG_DIR=$HOME/.claude-isolated-workspace omc install  Isolated config directory`)
   .action(async (options) => {
     if (!options.quiet) {
+      console.error(chalk.yellow('Deprecated: "omc install" will be removed in the next major release. Use "omc setup" instead.'));
       console.log(chalk.blue('╔═══════════════════════════════════════════════════════════╗'));
       console.log(chalk.blue('║         Oh-My-ClaudeCode Installer                        ║'));
       console.log(chalk.blue('║   Multi-Agent Orchestration for Claude Code               ║'));
@@ -964,8 +975,6 @@ Examples:
         console.log('');
         console.log(chalk.yellow('Slash Commands:'));
         console.log('  /omc <task>              # Activate OMC orchestration mode');
-        console.log('  /omc-default             # Configure for current project');
-        console.log('  /omc-default-global      # Configure globally');
         console.log('  /team <task>                  # Coordinated parallel execution');
         console.log('  /deepsearch <query>           # Thorough codebase search');
         console.log('  /analyze <target>             # Deep analysis mode');
@@ -986,16 +995,7 @@ Examples:
         console.log('    executor            - Focused execution (Sonnet)');
         console.log('    planner          - Strategic planning (Opus)');
         console.log('    qa-tester           - Interactive CLI testing (Sonnet)');
-        console.log('');
-        console.log(chalk.yellow('After Updates:'));
-        console.log('  Run \'/omc-default\' (project) or \'/omc-default-global\' (global)');
-        console.log('  to download the latest CLAUDE.md configuration.');
-        console.log('  This ensures you get the newest features and agent behaviors.');
-        console.log('');
-        console.log(chalk.blue('Quick Start:'));
-        console.log('  1. Run \'claude\' to start Claude Code');
-        console.log('  2. Type \'/omc-default\' for project or \'/omc-default-global\' for global');
-        console.log('  3. Or use \'/omc <task>\' for one-time activation');
+        printPluginSetupHints();
       }
     } else {
       console.error(chalk.red(`Installation failed: ${result.message}`));
@@ -1047,7 +1047,7 @@ waitCmd
   .description('Start or stop the auto-resume daemon')
   .option('-v, --verbose', 'Enable verbose logging')
   .option('-f, --foreground', 'Run in foreground (blocking)')
-  .option('-i, --interval <seconds>', 'Poll interval in seconds', integerOption(1), 60)
+  .option('-i, --interval <seconds>', 'Poll interval in seconds', integerOption(1), DEFAULT_POLL_INTERVAL_SECONDS)
   .addHelpText('after', `
 Examples:
   $ omc wait daemon start            Start background daemon
@@ -1282,7 +1282,7 @@ const doctorCmd = program
   .command('doctor')
   .description('Diagnostic tools for troubleshooting OMC installation')
   .option('--plugin-dir <path>', 'Override OMC plugin root directory (sets OMC_PLUGIN_ROOT)')
-  .option('--team-routing', 'Probe CLI presence for every provider referenced by team.roleRouting')
+  .option('--team-routing', 'Check configured provider CLI paths against team startup requirements')
   .option('--json', 'Output as JSON (used with --team-routing)')
   .addHelpText('after', `
 Examples:
@@ -1305,7 +1305,7 @@ Examples:
 
 doctorCmd
   .command('team-routing')
-  .description('Probe CLI presence for every provider referenced by team.roleRouting')
+  .description('Check configured provider CLI paths against team startup requirements')
   .option('--json', 'Output as JSON')
   .addHelpText('after', `
 Examples:
@@ -1483,31 +1483,6 @@ Examples:
   });
 
 /**
- * Postinstall command - Silent install for npm postinstall hook
- */
-program
-  .command('postinstall', { hidden: true })
-  .description('Run post-install setup (called automatically by npm)')
-  .action(async () => {
-    // Silent install - only show errors
-    const result = installOmc({
-      force: false,
-      verbose: false,
-      skipClaudeCheck: true
-    });
-
-    if (result.success) {
-      console.log(chalk.green('✓ Oh-My-ClaudeCode installed successfully!'));
-      console.log(chalk.gray('  Run "oh-my-claudecode info" to see available agents.'));
-      console.log(chalk.yellow('  Run "/omc-default" (project) or "/omc-default-global" (global) in Claude Code.'));
-    } else {
-      // Don't fail the npm install, just warn
-      console.warn(chalk.yellow('⚠ Could not complete OMC setup:'), result.message);
-      console.warn(chalk.gray('  Run "oh-my-claudecode install" manually to complete setup.'));
-    }
-  });
-
-/**
  * HUD command - Run the OMC HUD statusline renderer
  * In --watch mode, loops continuously for use in a tmux pane.
  */
@@ -1654,7 +1629,7 @@ program
  * Read-only eligibility check + generated closure inventory. Never deletes files.
  */
 program
-  .command('alias-retirement')
+  .command('alias-retirement', { hidden: true })
   .description('Alias retirement verifier and generated-closure inventory (issue #3711)')
   .helpOption(false)
   .allowUnknownOption(true)
@@ -1687,12 +1662,22 @@ export function buildProgram(): Command {
   return program;
 }
 
-// Parse arguments — skipped only when an importing test explicitly opts out
-// via OMC_CLI_SKIP_PARSE. We do NOT key off process.env.VITEST because the
-// CLI is also spawned as a child process from tests (e.g. cli-boot.test.ts),
-// and child processes inherit VITEST from the parent vitest worker, which
-// would cause the CLI to silently exit with no output.
-if (!process.env.OMC_CLI_SKIP_PARSE) {
+// `--hook=<type>` goes to the hook bridge before Commander runs, so it works
+// without OMC_CLI_SKIP_PARSE, also inside a Claude Code session (where launch
+// refuses to run). The symbol tells the bridge not to auto-start main() again.
+const hookArg = process.argv[2]?.startsWith('--hook=') ? process.argv[2] : undefined;
+if (hookArg) {
+  (globalThis as unknown as Record<symbol, unknown>)[Symbol.for('omc.hookViaCli')] = true;
+  import('../hooks/bridge.js').then((m) => m.main()).catch((e) => {
+    console.error('[hook-bridge] Fatal error:', e);
+    process.exit(1);
+  });
+} else if (!process.env.OMC_CLI_SKIP_PARSE) {
+  // Parse arguments — skipped only when an importing test explicitly opts out
+  // via OMC_CLI_SKIP_PARSE. We do NOT key off process.env.VITEST because the
+  // CLI is also spawned as a child process from tests (e.g. cli-boot.test.ts),
+  // and child processes inherit VITEST from the parent vitest worker, which
+  // would cause the CLI to silently exit with no output.
   try {
     program.parse();
   } catch (error) {

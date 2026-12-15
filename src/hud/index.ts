@@ -551,7 +551,6 @@ async function mainImpl(watchMode = false, skipInit = false): Promise<void> {
       modelId: getModelId(stdin),
       effortLevel: getEffortLevel(stdin),
       ralph,
-      ultrawork: null,
       prd,
       autopilot,
       activeAgents: transcriptData.agents.filter((a) => a.status === "running"),
@@ -592,6 +591,7 @@ async function mainImpl(watchMode = false, skipInit = false): Promise<void> {
       lastToolName: transcriptData.lastToolName,
       jevState,
       payloadEstimate,
+      sessionId: stdin.session_id,
     };
 
     // Debug: log data if OMC_DEBUG is set

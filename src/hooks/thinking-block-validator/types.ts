@@ -8,6 +8,7 @@
 
 /**
  * Message part representing different content types
+ * @deprecated no replacement; removal in the next major
  */
 export interface MessagePart {
   type: string;
@@ -21,6 +22,7 @@ export interface MessagePart {
 
 /**
  * Message information
+ * @deprecated no replacement; removal in the next major
  */
 export interface MessageInfo {
   id: string;
@@ -31,6 +33,7 @@ export interface MessageInfo {
 
 /**
  * Message with parts array
+ * @deprecated no replacement; removal in the next major
  */
 export interface MessageWithParts {
   info: MessageInfo;
@@ -39,6 +42,7 @@ export interface MessageWithParts {
 
 /**
  * Input for messages transform hook
+ * @deprecated no replacement; removal in the next major
  */
 export interface MessagesTransformInput {
   messages: MessageWithParts[];
@@ -46,6 +50,7 @@ export interface MessagesTransformInput {
 
 /**
  * Output for messages transform hook
+ * @deprecated no replacement; removal in the next major
  */
 export interface MessagesTransformOutput {
   messages: MessageWithParts[];
@@ -53,6 +58,7 @@ export interface MessagesTransformOutput {
 
 /**
  * Hook for transforming messages before API call
+ * @deprecated no replacement; removal in the next major
  */
 export interface MessagesTransformHook {
   "experimental.chat.messages.transform"?: (
@@ -63,6 +69,7 @@ export interface MessagesTransformHook {
 
 /**
  * Validation result for a message
+ * @deprecated no replacement; removal in the next major
  */
 export interface ValidationResult {
   /** Whether the message is valid */

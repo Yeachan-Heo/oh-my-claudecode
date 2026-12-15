@@ -196,11 +196,6 @@ export interface RalphStateForHud {
   currentStoryId?: string;
 }
 
-export interface UltraworkStateForHud {
-  active: boolean;
-  reinforcementCount: number;
-}
-
 export interface PrdStateForHud {
   currentStoryId: string | null;
   completed: number;
@@ -388,9 +383,6 @@ export interface HudRenderContext {
   /** Ralph loop state */
   ralph: RalphStateForHud | null;
 
-  /** Ultrawork state */
-  ultrawork: UltraworkStateForHud | null;
-
   /** PRD state */
   prd: PrdStateForHud | null;
 
@@ -432,6 +424,9 @@ export interface HudRenderContext {
 
   /** Session health metrics */
   sessionHealth: SessionHealth | null;
+
+  /** Session ID from Claude Code statusline stdin */
+  sessionId?: string | null;
 
   /** Last-request token usage parsed from transcript message.usage */
   lastRequestTokenUsage?: LastRequestTokenUsage | null;
@@ -570,7 +565,7 @@ export const DEFAULT_HUD_LABELS: HudLabels = {
   ralph: 'ralph',
   background: 'bg',
   thinking: 'thinking',
-  model: 'Model',
+  model: 'model',
   staged: '+',
   modified: '!',
   untracked: '?',
@@ -667,6 +662,7 @@ export interface HudElementConfig {
   missionBoard?: boolean;      // Show opt-in mission board above existing HUD detail lines
   promptTime: boolean;        // Show last prompt submission time (HH:MM:SS)
   sessionHealth: boolean;     // Show session health/duration
+  sessionDisplay?: 'duration' | 'id';  // Session display mode: 'duration' (default) or 'id' to show first 8 chars of session ID
   showSessionDuration?: boolean;  // Show session:19m duration display (default: true if sessionHealth is true)
   showHealthIndicator?: boolean;  // Show 🟢/🟡/🔴 health indicator (default: true if sessionHealth is true)
   showTokens?: boolean;           // Show last-request token usage when enabled (tok:i1.2k/o340)

@@ -48,6 +48,25 @@ describe("Project Memory Integration", () => {
   });
 
   describe("End-to-end SessionStart flow", () => {
+    it.each(["bun.lock", "bun.lockb"])("detects Bun scripts from %s", async (lockfile) => {
+      const scripts = { build: "tsc", test: "vitest", lint: "eslint .", dev: "vite" };
+      await fs.writeFile(path.join(tempDir, "package.json"), JSON.stringify({ scripts }));
+      await fs.writeFile(path.join(tempDir, lockfile), "");
+
+      const sessionId = "test-session-1";
+      await registerProjectMemoryContext(sessionId, tempDir);
+
+      const memory = await loadProjectMemory(tempDir);
+      expect(memory?.techStack.packageManager).toBe("bun");
+      expect(memory?.build).toMatchObject({
+        buildCommand: "bun run build",
+        testCommand: "bun run test",
+        lintCommand: "bun run lint",
+        devCommand: "bun run dev",
+      });
+      expect(contextCollector.getPending(sessionId).merged).toContain("bun run test");
+    });
+
     it("should detect, persist, and inject context on first session", async () => {
       const packageJson = {
         name: "test-app",

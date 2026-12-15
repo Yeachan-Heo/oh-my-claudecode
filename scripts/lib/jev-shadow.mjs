@@ -459,17 +459,18 @@ export function jevNoulOf(result, questionName) {
  * Fire-and-record one script-side judgment.
  * - Shadow mode: fire-and-forget, returns undefined immediately
  * - Active mode: waits (sync) for Jev answer, returns { mode, answer, answers, ... }
- *   (not while the opt-in shared breaker is open and covers the point: then as in shadow mode)
  *   (`answers` maps every question name to its answer; read multi-question
  *   points by name, never by position)
  * - Off mode: returns undefined
+ * An opted-in point dispatches in shadow mode if waitForAnswer is false or
+ * the shared breaker is open and covers the point.
  * Falls back to undefined (caller uses heuristic) on timeout/error/parse-failure.
  * permissionMode is the hook input's permission_mode; it travels in the
  * request so the resolver logs the same mode the caller acted on.
  * pointer ({expanded, unexpanded}) is the pointer telemetry of the
  * request; it travels in the request file only when given.
  */
-export function recordJevShadow({ point, state, questions, heuristic, permissionMode, toolUseId, pointer }) {
+export function recordJevShadow({ point, state, questions, heuristic, permissionMode, toolUseId, pointer, waitForAnswer = true }) {
   const mode = jevModeFor(point, process.env, permissionMode);
   if (mode === "off") return undefined;
   // Opt-in shared breaker: the resolver holds the call back itself and logs
@@ -481,7 +482,7 @@ export function recordJevShadow({ point, state, questions, heuristic, permission
   const openBreaker = breakerSettings && jevBreaker.readBreaker(breakerSettings);
   const heldBack = Boolean(openBreaker) && jevBreaker.breakerCovers(openBreaker, point);
   if (heldBack) armOutageNotice(breakerSettings, openBreaker);
-  const spawnMode = heldBack ? "shadow" : mode;
+  const spawnMode = heldBack || !waitForAnswer ? "shadow" : mode;
 
   // Throttled best-effort sweep of stale temp directories (once per hour)
   // This cleans up leftovers from killed resolvers that couldn't clean themselves

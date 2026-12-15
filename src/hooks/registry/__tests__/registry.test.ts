@@ -192,8 +192,6 @@ describe('hook registry — selection and ordering', () => {
       'session-start.mjs',
       'project-memory-session.mjs',
       'wiki-session-start.mjs',
-      'stale-run-reporter.mjs',
-      'runs-reconciler.mjs',
     ]);
     const sessionStartInit = selectApplicableEntries(
       registry,
