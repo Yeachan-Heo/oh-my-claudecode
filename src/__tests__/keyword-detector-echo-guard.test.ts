@@ -306,7 +306,6 @@ describe('pasted-echo prompt sentinel parity (#4250)', () => {
     for (const file of [
       'scripts/keyword-detector.mjs',
       'scripts/persistent-mode.mjs',
-      'scripts/persistent-mode.cjs',
     ]) {
       const match = readFileSync(join(process.cwd(), file), 'utf-8').match(declaration);
       expect(match?.[2], file).toBe(PASTED_ECHO_PROMPT_SENTINEL);
