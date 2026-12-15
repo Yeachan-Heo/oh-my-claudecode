@@ -1025,9 +1025,12 @@ function hasExplicitAutopilotInvocationContext(text, position, keywordLength, ke
     && /^\s*do\s+(?:me\s+a\s+favou?r\s+and\s+)?$/i.test(clauseHead);
   if (!imperativeDo && (AUTOPILOT_QUESTION_START.test(questionHead) || AUTOPILOT_QUESTION_START.test(clauseHead))) return false;
   // Mask quoted requirements without shifting offsets or hiding a later, unquoted question.
+  // A colon ends the creation phrase's clause: a question after it ("Build me a CLI: should it list files?") asks about the requirement, not the request.
   const requirement = text.slice(position + keywordLength, lineEnd);
+  const colonBreak = requirement.search(/:(?=\s|$)/);
+  const creationClause = colonBreak === -1 ? requirement : requirement.slice(0, colonBreak);
   const sentenceSource = creation
-    ? text.slice(0, position + keywordLength) + requirement.replace(QUOTED_SPAN_PATTERN, span => 'x'.repeat(span.length))
+    ? text.slice(0, position + keywordLength) + creationClause.replace(QUOTED_SPAN_PATTERN, span => 'x'.repeat(span.length))
     : text;
   AUTOPILOT_SENTENCE_END.lastIndex = position + keywordLength;
   const sentenceEnd = AUTOPILOT_SENTENCE_END.exec(sentenceSource);
