@@ -454,7 +454,7 @@ describe('Team drain Git operations', () => {
       const slow = [
         'trap "" TERM',
         'echo "$PPID $$" > "$OMC_TEST_PID_FILE"',
-        `sleep ${budget * 1.5 / 1000}`,
+        `sleep ${budget * 1.1 / 1000}`,
         'touch "$OMC_TEST_PID_FILE.finished"',
       ].join('\n');
       // Stop only this fixture's Git so TERM cannot release locks before force-kill.
@@ -600,9 +600,9 @@ describe('Team drain Git operations', () => {
       // when it exists, wait only for that hook's remaining sleep instead of a fixed
       // full budget window.
       if (process.platform !== 'win32') {
-        await new Promise(resolve => setTimeout(resolve, budget * 1.5 + 50));
+        await new Promise(resolve => setTimeout(resolve, budget * 1.1 + 50));
       } else if (existsSync(pidFile)) {
-        const remainingSleep = budget * 1.5 - (Date.now() - statSync(pidFile).mtimeMs);
+        const remainingSleep = budget * 1.1 - (Date.now() - statSync(pidFile).mtimeMs);
         await new Promise(resolve => setTimeout(resolve, Math.max(0, remainingSleep) + 1000));
       }
       expect(snapshot()).toEqual(atReturn);
