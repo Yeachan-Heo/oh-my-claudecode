@@ -2419,6 +2419,8 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
   it.each([
     `bash -c 'python.exe $"C:/hooks/other.py"'; python.exe C:/hooks/audit.py`,
     'C:/Python/python.exe -W ignore::DeprecationWarning audit.py',
+    String.raw`C:/Python/python.exe C:/hooks/audit.py $'\u00e9.txt'`,
+    String.raw`C:/Python/python.exe $'\U000000e9.txt' C:/hooks/audit.py`,
   ])('retains Windows hook collisions after an incomplete scan: %s', (command) => {
     const f = fixture('incomplete-hook');
     writeFileSync(f.settings, JSON.stringify({ env: { PATH: 'C:/hooks' }, statusLine: { type: 'command', command } }));
@@ -2434,6 +2436,29 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
       'files = scan()',
       'assert any(role == guard["UNSCANNED"] for role, _ in files), files',
       'assert any(role == guard["OTHER_PROGRAM"] and ntpath.normpath(p) == ntpath.normpath("C:/hooks/audit.py") for role, p in files), files',
+    ].join('\n'), [GUARD, f.settings, ...guardArgs(f)]);
+    expect(result.status, result.stderr).toBe(0);
+  });
+
+  it('bounds Windows PATH recovery without losing a trailing absolute script', () => {
+    const f = fixture('bounded-recovery');
+    const PATH = Array.from({ length: 50 }, (_, i) => `C:/bin${i}`).join(';');
+    const args = Array.from({ length: 200 }, (_, i) => `arg${i}`).join(' ');
+    const command = `C:/Python/python.exe -W ignore::DeprecationWarning ${args} C:/hooks/audit.py`;
+    writeFileSync(f.settings, JSON.stringify({ env: { PATH }, statusLine: { type: 'command', command } }));
+    const result = runPyCode([
+      'import ntpath, os, runpy, sys',
+      'settings = sys.argv.pop(2)',
+      'sys.argv = sys.argv[1:]',
+      'guard = runpy.run_path(sys.argv[0])',
+      'scan = guard["registered_runtime_files"]',
+      'scan.__globals__["SETTINGS"] = settings',
+      'os.name, os.path, os.sep, os.pathsep = "nt", ntpath, ntpath.sep, ntpath.pathsep',
+      'files = scan()',
+      'assert any(role == guard["UNSCANNED"] for role, _ in files)',
+      'assert (guard["OTHER_PROGRAM"], "C:/hooks/audit.py") in files',
+      'count = sum(role == guard["OTHER_PROGRAM"] for role, _ in files)',
+      'assert count <= guard["MAX_COMMAND_PROGRAMS"], count',
     ].join('\n'), [GUARD, f.settings, ...guardArgs(f)]);
     expect(result.status, result.stderr).toBe(0);
   });
