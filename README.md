@@ -493,14 +493,7 @@ Tag behavior:
 
 Forward Claude Code session events to an [OpenClaw](https://openclaw.ai/) gateway to enable automated responses and workflows via your OpenClaw agent.
 
-**Quick setup (recommended):**
-
-```bash
-/oh-my-claudecode:configure-notifications
-# → When prompted, type "openclaw" → choose "OpenClaw Gateway"
-```
-
-**Manual setup:** create `~/.claude/omc_config.openclaw.json`:
+**Setup:** create `~/.claude/omc_config.openclaw.json` (or `$CLAUDE_CONFIG_DIR/omc_config.openclaw.json`):
 
 ```json
 {

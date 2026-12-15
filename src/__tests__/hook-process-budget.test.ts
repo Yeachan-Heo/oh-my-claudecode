@@ -38,7 +38,7 @@ const HOOKS = JSON.parse(readFileSync(join(REPO_ROOT, 'hooks', 'hooks.json'), 'u
 // Counts are exact so that a change in hooks.json or in the runner's trusted lists shows up here.
 const EXPECTED_LINUX: Record<string, number> = {
   UserPromptSubmit: 2,
-  SessionStart: 10,
+  SessionStart: 6,
   PreToolUse: 2,
   PermissionRequest: 1,
   PostToolUse: 4,
@@ -52,7 +52,7 @@ const EXPECTED_LINUX: Record<string, number> = {
 
 const EXPECTED_WINDOWS: Record<string, number> = {
   UserPromptSubmit: 2,
-  SessionStart: 15,
+  SessionStart: 9,
   PreToolUse: 2,
   PermissionRequest: 1,
   PostToolUse: 4,

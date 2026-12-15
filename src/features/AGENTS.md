@@ -10,7 +10,7 @@ Core feature modules for oh-my-claudecode - boulder state, context injection, ba
 This directory contains self-contained feature modules that enhance orchestration:
 - **boulder-state/** - Plan state persistence and tracking
 - **notepad-wisdom/** - Plan-scoped learnings, decisions, issues
-- **state-manager/** - Standardized state file management
+
 - **context-injector/** - Context enhancement injection
 - **background-agent/** - Background task concurrency
 - **rate-limit-wait/** - API rate limit handling
@@ -31,7 +31,7 @@ This directory contains self-contained feature modules that enhance orchestratio
 |-----------|---------|
 | `boulder-state/` | Plan state and progress persistence |
 | `notepad-wisdom/` | Plan-scoped knowledge capture |
-| `state-manager/` | Standardized state file locations |
+
 | `context-injector/` | Context enhancement for prompts |
 | `background-agent/` | Background task management |
 | `rate-limit-wait/` | Rate limit detection and waiting |
@@ -79,12 +79,6 @@ addDecision('my-plan', 'Using JWT for authentication');
 2. Update `docs/FEATURES.md` with API documentation
 3. Update `docs/AGENTS.md` if architecture changes
 
-#### When Modifying State File Paths
-
-1. Update `state-manager/` for path standardization
-2. Consider migration logic for existing state files
-3. Document new paths in feature's README or AGENTS.md
-
 ### Common Patterns
 
 #### Feature Module Structure
@@ -119,7 +113,6 @@ npm test -- --grep "features"
 |---------|---------|----------------|
 | boulder-state | Plan progress tracking | `.omc/state/boulder.json` |
 | notepad-wisdom | Knowledge capture | `.omc/notepads/` |
-| state-manager | File path standardization | `.omc/state/`, `~/.omc/state/` |
 | context-injector | Prompt enhancement | In-memory |
 | background-agent | Concurrency control | In-memory |
 | rate-limit-wait | Rate limit handling | `.omc/state/rate-limits.json` |

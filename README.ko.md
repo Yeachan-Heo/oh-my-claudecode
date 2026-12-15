@@ -525,13 +525,6 @@ omc config-stop-callback discord --clear-tags
 
 Claude Code 세션 이벤트를 [OpenClaw](https://openclaw.ai/) 게이트웨이로 전달해, OpenClaw 에이전트로 응답과 워크플로우를 자동화할 수 있습니다.
 
-**빠른 설정 (권장):**
-
-```bash
-/oh-my-claudecode:configure-notifications
-# → 프롬프트에서 "openclaw" 입력 → "OpenClaw Gateway" 선택
-```
-
 **수동 설정:** `~/.claude/omc_config.openclaw.json` 파일을 만듭니다:
 
 ```json
