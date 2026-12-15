@@ -110,6 +110,9 @@ for bundled in "$SCRIPT_DIR"/../skills/*; do
   [[ -f "$bundled/SKILL.md" && -f "$marker" && ! -L "$marker" ]] || continue
   [[ ! -L "$CLAUDE_CONFIG_DIR/skills" && ! -L "$skill" ]] || continue
   rm -f "$marker"
+  # A retained entrypoint can still depend on every bundled file.
+  remove_if_bundled "$skill/SKILL.md" "$bundled/SKILL.md"
+  [[ ! -e "$skill/SKILL.md" && ! -L "$skill/SKILL.md" ]] || continue
   remove_skill_copies "$skill" "$bundled"
 done
 
@@ -146,18 +149,6 @@ else
   rm -f "$CLAUDE_CONFIG_DIR/hooks/keyword-detector.sh"
   rm -f "$CLAUDE_CONFIG_DIR/hooks/stop-continuation.sh"
   rm -f "$CLAUDE_CONFIG_DIR/hooks/silent-auto-update.sh"
-fi
-
-# Remove HUD statusline files the installer writes (hud/ itself is removed only when empty)
-echo -e "${BLUE}Removing HUD statusline...${NC}"
-hud="$CLAUDE_CONFIG_DIR/hud"
-if [[ ! -L "$hud" ]]; then
-  rm -f "$hud/omc-hud.mjs" "$hud/omc-hud-cache.sh" "$hud/find-node.sh"
-  if [[ ! -L "$hud/lib" ]]; then
-    rm -f "$hud/lib/config-dir.mjs" "$hud/lib/config-dir.sh"
-    rmdir "$hud/lib" 2>/dev/null || true
-  fi
-  rmdir "$hud" 2>/dev/null || true
 fi
 
 # Remove version, state, and config files
@@ -197,7 +188,7 @@ if [ -f "$SETTINGS_FILE" ] && command -v jq &> /dev/null; then
     jq --arg roots "$config_roots_re" --arg names "$hook_names_re" '
       # A hook command belongs to OMC when it runs a script from <config dir>/hooks/ under its installed name
       def installed_script(path_re):
-        test("(^|[\\s\"\\x27])(" + $roots + ")/" + path_re + "($|[\\s\"\\x27])");
+        test("(^|[\\s\"\\x27])(" + $roots + ")/" + path_re + "($|[\\s\"\\x27<>|&;()])");
       def omc_hook: (.command // "") | installed_script("hooks/(" + $names + ")");
 
       # Remove OMC hooks from every event, then drop groups left without hooks
@@ -232,6 +223,26 @@ else
         echo "  Please manually edit $SETTINGS_FILE and remove the hook entries that run"
         echo "  $CLAUDE_CONFIG_DIR/hooks/<omc-hook>.mjs and the statusLine that runs omc-hud"
     fi
+fi
+
+# Check the surviving status command before removing shared HUD helpers.
+echo -e "${BLUE}Removing HUD statusline...${NC}"
+hud="$CLAUDE_CONFIG_DIR/hud"
+if [[ ! -L "$hud" ]]; then
+  rm -f "$hud/omc-hud.mjs" "$hud/omc-hud-cache.sh"
+  if [[ ! -f "$SETTINGS_FILE" ]] || {
+    command -v jq &> /dev/null && jq -e '
+      .statusLine | if type == "object" then .command else . end
+      | (. // "") | contains("find-node.sh") | not
+    ' "$SETTINGS_FILE" >/dev/null
+  }; then
+    rm -f "$hud/find-node.sh"
+    if [[ ! -L "$hud/lib" ]]; then
+      rm -f "$hud/lib/config-dir.mjs" "$hud/lib/config-dir.sh"
+      rmdir "$hud/lib" 2>/dev/null || true
+    fi
+  fi
+  rmdir "$hud" 2>/dev/null || true
 fi
 
 # Remove .omc directory if it exists (plans, notepads, drafts)

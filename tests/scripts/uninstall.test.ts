@@ -95,6 +95,18 @@ describe.skipIf(process.platform !== 'linux')('scripts/uninstall.sh', () => {
     expect(existsSync(join(skills, 'ultrawork', 'SKILL.md'))).toBe(true);
   });
 
+  it('keeps the runtime of a customized marked skill', () => {
+    const skill = join(config, 'skills/statechart');
+    mkdirSync(join(skill, 'scripts'), { recursive: true });
+    writeFileSync(join(skill, '.omc-managed'), 'omc-managed\n');
+    writeFileSync(join(skill, 'SKILL.md'), 'Run scripts/statechart.ts');
+    const runtime = join(skill, 'scripts/statechart.ts');
+    copyFileSync('skills/statechart/scripts/statechart.ts', runtime);
+    uninstall();
+    expect(readFileSync(join(skill, 'SKILL.md'), 'utf8')).toBe('Run scripts/statechart.ts');
+    expect(existsSync(runtime)).toBe(true);
+  });
+
   it('removes nested bundled files without following skill file or directory links', () => {
     const skill = join(config, 'skills/statechart');
     const scripts = join(skill, 'scripts');
@@ -164,6 +176,41 @@ describe.skipIf(process.platform !== 'linux')('scripts/uninstall.sh', () => {
   });
 
   describe.skipIf(spawnSync('jq', ['--version']).status !== 0)('settings cleanup', () => {
+    it('prunes default installer commands and redirected legacy hooks, not longer filenames', () => {
+      config = join(home, '.claude');
+      mkdirSync(config);
+      const file = join(config, 'settings.json');
+      const root = '${CLAUDE_CONFIG_DIR:-$HOME/.claude}';
+      const custom = { type: 'command', command: `bash ${root}/hooks/keyword-detector.sh.local>/dev/null` };
+      writeFileSync(file, JSON.stringify({
+        statusLine: { type: 'command', command: `sh ${root}/hud/omc-hud-cache.sh ${root}/hud/omc-hud.mjs` },
+        hooks: { UserPromptSubmit: [{ hooks: [
+          { type: 'command', command: `node "${root}/hooks/keyword-detector.mjs"` },
+          { type: 'command', command: `bash ${root}/hooks/keyword-detector.sh>/dev/null` },
+          custom,
+        ] }] },
+      }));
+      uninstall();
+      expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual({ hooks: { UserPromptSubmit: [{ hooks: [custom] }] } });
+    });
+
+    it('keeps a custom status line runnable through the installed bootstrap', () => {
+      const hud = join(config, 'hud');
+      mkdirSync(join(hud, 'lib'), { recursive: true });
+      copyFileSync('scripts/find-node.sh', join(hud, 'find-node.sh'));
+      copyFileSync('scripts/lib/config-dir.sh', join(hud, 'lib/config-dir.sh'));
+      writeFileSync(join(hud, 'custom-status.mjs'), 'console.log("custom")');
+      const file = join(config, 'settings.json');
+      const command = `sh "${hud}/find-node.sh" "${hud}/custom-status.mjs"`;
+      writeFileSync(file, JSON.stringify({ statusLine: { type: 'command', command } }));
+      uninstall();
+      expect(JSON.parse(readFileSync(file, 'utf8')).statusLine.command).toBe(command);
+      expect(existsSync(join(hud, 'lib/config-dir.sh'))).toBe(true);
+      expect(execFileSync('sh', ['-c', command], {
+        encoding: 'utf8', env: { PATH: process.env.PATH, HOME: home, CLAUDE_CONFIG_DIR: config },
+      })).toBe('custom\n');
+    });
+
     const omc = { type: 'command', command: 'node "~/.claude/hooks/session-end.mjs"' };
     const custom = { type: 'command', command: 'node hooks/session-end.mjs.custom' };
     const prompt = { type: 'prompt', prompt: 'Check output' };
