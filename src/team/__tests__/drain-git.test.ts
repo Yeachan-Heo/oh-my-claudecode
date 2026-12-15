@@ -424,9 +424,12 @@ describe('Team drain Git operations', () => {
       const nested = step.startsWith('nested ');
       // Windows Job startup consumes part of the drain budget. Merge also fetches
       // through a delayed upload-pack before reaching its hook; nested transactions
-      // start a second Git and hook chain. Give both time to write the PID marker,
+      // start a second Git and hook chain. Large checkouts and index refresh also
+      // need time to reach the filter. Give them time to write the PID marker,
       // scaling the blocking delay with the deadline so they must still time out.
-      const budget = process.platform === 'win32' ? (nested || step === 'merge' ? 8000 : 5000) : 1000;
+      const slowStartup = nested || step === 'merge'
+        || step === 'merge checkout oversized names' || step === 'merge checkout refresh';
+      const budget = process.platform === 'win32' ? (slowStartup ? 8000 : 5000) : 1000;
       config.drainTimeoutMs = budget;
       // Keep checkout bytes independent of Git for Windows' default conversion.
       git(repoRoot, 'config', 'core.autocrlf', 'false');
@@ -672,7 +675,10 @@ describe('Team drain Git operations', () => {
       }
       if (bookkeeping || pinPrefix || replace) {
         // Retry the same nested write, replacing only its blocking transaction hook.
-        installGitHook('reference-transaction', 'exit 0');
+        const hook = installGitHook('reference-transaction', 'exit 0');
+        // Worktree creation triggers several transactions. Keep the nested write,
+        // but don't spend the restart budget launching no-op Git Bash hooks.
+        if (step === 'nested worktree') rmSync(hook);
       }
       // The leader-writing hook would move HEAD underneath the retrying merge.
       if (['merge', 'ORIG_HEAD', 'leader ref', 'nested ref', 'nested ref options'].includes(step)) git(repoRoot, 'config', '--unset-all', 'core.hooksPath');

@@ -121,7 +121,7 @@ needs_tracking() {
       '!/'*/git' '*|'!'?:/*/git' '*) expansion=\${expansion#*/git } ;;
       '!"'*/git'" '*) expansion=\${expansion#*/git\\" } ;;
       "!'"*/git"' "*) expansion=\${expansion#*/git\\' } ;;
-      '!'*) shell_alias=1; return 1 ;;
+      '!'*) shell_alias=complex; return 1 ;;
     esac
     command_name=
     option=
@@ -191,11 +191,16 @@ shell_alias=0
 alias_options=
 expanded=0
 track_writer "$@"
-if [ "$shell_alias" = 1 ]; then
+if [ "$shell_alias" != 0 ]; then
   # Git prepends its exec directory to PATH before invoking the shell.
   # Put the shim there so each child selects tracking independently.
   export OMC_DRAIN_GIT_PATH="$PATH"
   export OMC_DRAIN_EXEC_PATH="$(git --exec-path)"
+  # Absolute children of a shell function bypass the shim. Restore the
+  # repository-scoped include; shimmed children strip it on entry.
+  if [ "$shell_alias" = complex ]; then
+    export GIT_CONFIG_PARAMETERS="\${GIT_CONFIG_PARAMETERS:+$GIT_CONFIG_PARAMETERS }"${hookScope}
+  fi
   PATH="$OMC_DRAIN_EXEC_PATH:$PATH"
   exec git --exec-path=${pathArg(bin)} "$@"
 fi
@@ -355,10 +360,11 @@ exec git "$@"
       refs/*:*[!0]*) continue ;;
       refs/*:0*)
         packed=$(git rev-parse --git-path packed-refs) || exit 1
-        # branch -D prepares the packed store even for a loose-only branch.
-        # Require the branch writer and its loose lock, not just a zero new
+        # branch -D and tag -d prepare the packed store even for loose-only refs.
+        # Require the branch/tag writer and its loose lock, not just a zero new
         # OID: a verify transaction can coexist with another writer's lock.
-        if [ "$OMC_DRAIN_WRITER" = branch ] && [ -f "$path" ] && [ -f "$packed.lock" ]; then
+        if { [ "$OMC_DRAIN_WRITER" = branch ] || [ "$OMC_DRAIN_WRITER" = tag ]; } &&
+           [ -f "$path" ] && [ -f "$packed.lock" ]; then
           pin "$packed.lock" packed-refs.lock
           # Some Git versions already discarded the unchanged replacement.
           pin "$packed.new" packed-refs.new

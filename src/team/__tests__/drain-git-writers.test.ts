@@ -51,7 +51,7 @@ describe('Team drain Git helper writers', () => {
     expect(git(repoRoot, 'for-each-ref', 'refs/heads/probe')).toBe('');
   });
 
-  it.skipIf(process.platform !== 'linux').each(['absolute', 'expiry', 'late-add'])('recovers locks from a blocked %s writer', async mode => {
+  it.skipIf(process.platform !== 'linux').each(['absolute', 'function-alias', 'expiry', 'late-add'])('recovers locks from a blocked %s writer', async mode => {
     const { repoRoot, leaderBranch } = config;
     const merger = join(repoRoot, '..', 'blocked-merger');
     git(repoRoot, 'worktree', 'add', '--force', merger, leaderBranch);
@@ -73,9 +73,13 @@ describe('Team drain Git helper writers', () => {
         `while ! [ -f "$TARGET_CHECKOUT/.git/logs/${ref}.lock" ]; do sleep 0.01; done`,
         'kill -STOP "$writer"; wait',
       ].join('\n'));
-    } else if (mode === 'absolute') {
+    } else if (mode === 'absolute' || mode === 'function-alias') {
       installGitHook('reference-transaction', 'if [ "$1" = prepared ]; then kill -STOP "$PPID"; sleep 60; fi');
-      installGitHook('post-index-change', `exec "$REAL_GIT" update-ref ${ref} HEAD`);
+      if (mode === 'function-alias') {
+        git(repoRoot, 'config', 'alias.record', '!f(){ "$REAL_GIT" update-ref "$@"; }; f');
+      }
+      const writer = mode === 'absolute' ? '"$REAL_GIT" update-ref' : 'git record';
+      installGitHook('post-index-change', `exec ${writer} ${ref} HEAD`);
     } else {
       writeFileSync(join(repoRoot, '.gitattributes'), 'incoming.bin filter=block\n');
       writeFileSync(join(repoRoot, 'incoming.bin'), 'incoming\n');
@@ -226,6 +230,45 @@ describe('Team drain Git helper writers', () => {
     }
     if (replacement) expect(readFileSync(lock, 'utf8')).toBe('another writer');
     else git(target, '-c', 'core.hooksPath=/dev/null', '-c', 'filter.block.clean=cat', 'add', 'incoming.bin');
+  }, 10000);
+
+  it.skipIf(process.platform !== 'linux')('reclaims packed-store locks when cancelling a loose tag deletion', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const merger = join(repoRoot, '..', 'tag-merger');
+    git(repoRoot, 'worktree', 'add', '--force', merger, leaderBranch);
+    git(repoRoot, 'tag', 'packed-tag', 'HEAD');
+    git(repoRoot, 'pack-refs', '--all');
+    git(repoRoot, 'tag', 'loose-tag', 'HEAD');
+    const common = git(repoRoot, 'rev-parse', '--absolute-git-dir');
+    const packed = join(common, 'packed-refs');
+    const originalPacked = readFileSync(packed, 'utf8');
+    const originalTag = git(repoRoot, 'rev-parse', 'refs/tags/loose-tag');
+    const locks = ['refs/tags/loose-tag.lock', 'packed-refs.lock', 'packed-refs.new'];
+    expect(originalPacked).toContain(' refs/tags/packed-tag\n');
+    expect(originalPacked).not.toContain(' refs/tags/loose-tag\n');
+    installGitHook('post-index-change', 'exec git tag -d loose-tag');
+    const transaction = installGitHook('reference-transaction', [
+      '[ "$1" = prepared ] && grep -q " refs/tags/loose-tag$" || exit 0',
+      'touch "$0.ready"',
+      'kill -STOP "$PPID"',
+      'sleep 60',
+    ].join('\n'));
+    const runner = createDrainGit(Date.now() + 2500, merger, `refs/heads/${leaderBranch}`);
+    try {
+      await expect(runner.git(merger, 'read-tree', 'HEAD')).rejects.toBeInstanceOf(DrainTimeout);
+      expect(existsSync(transaction + '.ready')).toBe(true);
+      // Git may discard an unchanged packed-refs.new before prepared.
+      for (const lock of locks.slice(0, 2)) expect(existsSync(join(common, lock)), lock).toBe(true);
+    } finally {
+      await runner.dispose();
+    }
+    for (const lock of locks) expect(existsSync(join(common, lock)), lock).toBe(false);
+    expect(readFileSync(packed, 'utf8')).toBe(originalPacked);
+    expect(git(repoRoot, 'rev-parse', 'refs/tags/loose-tag')).toBe(originalTag);
+    installGitHook('reference-transaction', 'cat >/dev/null');
+    git(repoRoot, 'tag', '-d', 'loose-tag');
+    expect(git(repoRoot, 'for-each-ref', 'refs/tags/loose-tag')).toBe('');
+    expect(readFileSync(packed, 'utf8')).toBe(originalPacked);
   }, 10000);
 
   it.skipIf(process.platform !== 'linux')('releases a ref owned by an upload-pack helper during fetch', async () => {
