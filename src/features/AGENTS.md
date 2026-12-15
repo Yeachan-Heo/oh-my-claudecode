@@ -25,7 +25,7 @@ This directory contains self-contained feature modules that enhance orchestratio
 |------|-------------|
 | `index.ts` | Re-exports all feature modules |
 | `magic-keywords.ts` | Magic keyword detection (search, analyze, ultrathink) |
-| `continuation-enforcement.ts` | Ensures task completion before stopping |
+| `continuation-enforcement.ts` | Continuation system prompt addition |
 | `auto-update.ts` | Silent version checking and updates |
 | `background-tasks.ts` | Background task execution patterns |
 | `delegation-enforcer.ts` | Enforces delegation-first protocol |

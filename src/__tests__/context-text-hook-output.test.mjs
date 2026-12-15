@@ -468,8 +468,6 @@ describe('persistent-mode: the tool error notice and the mode line of every Stop
     ['ralph', 'ralph-state.json', { iteration: 1, max_iterations: 100, prompt: 'finish the phase' }],
     ['ultragoal', 'ultragoal-state.json', { reinforcement_count: 0, max_reinforcements: 50 }],
     ['autopilot', 'autopilot-state.json', { phase: 'execution' }],
-    ['ultrapilot', 'ultrapilot-state.json', { workers: [{ status: 'running' }] }],
-    ['pipeline', 'pipeline-state.json', { stages: ['a', 'b'], current_stage: 0 }],
     ['team', 'team-state.json', { phase: 'team-exec' }],
     ['omc-teams', 'omc-teams-state.json', { phase: 'team-exec' }],
   ];

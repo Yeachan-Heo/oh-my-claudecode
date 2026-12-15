@@ -10,7 +10,6 @@ const generator = join(root, 'scripts', 'generate-skill-entitlements.mjs');
 const manifestPath = join(root, 'src', 'config', 'builtin-skill-entitlements.json');
 const projectionPaths = [
   join(root, 'scripts', 'lib', 'skill-entitlements.mjs'),
-  join(root, 'templates', 'hooks', 'lib', 'skill-entitlements.mjs'),
 ];
 
 function generateFixtureProjections(skills: unknown[]): { root: string; projectionPaths: string[] } {
@@ -18,7 +17,6 @@ function generateFixtureProjections(skills: unknown[]): { root: string; projecti
   mkdirSync(join(fixtureRoot, 'scripts'), { recursive: true });
   mkdirSync(join(fixtureRoot, 'scripts', 'lib'), { recursive: true });
   mkdirSync(join(fixtureRoot, 'src', 'config'), { recursive: true });
-  mkdirSync(join(fixtureRoot, 'templates', 'hooks', 'lib'), { recursive: true });
   cpSync(generator, join(fixtureRoot, 'scripts', 'generate-skill-entitlements.mjs'));
   writeFileSync(
     join(fixtureRoot, 'src', 'config', 'builtin-skill-entitlements.json'),
@@ -34,7 +32,6 @@ function generateFixtureProjections(skills: unknown[]): { root: string; projecti
     root: fixtureRoot,
     projectionPaths: [
       join(fixtureRoot, 'scripts', 'lib', 'skill-entitlements.mjs'),
-      join(fixtureRoot, 'templates', 'hooks', 'lib', 'skill-entitlements.mjs'),
     ],
   };
 }

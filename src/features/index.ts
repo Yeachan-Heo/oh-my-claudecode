@@ -8,12 +8,7 @@ export {
   builtInMagicKeywords
 } from './magic-keywords.js';
 
-export {
-  createContinuationHook,
-  continuationSystemPromptAddition,
-  detectCompletionSignals,
-  generateVerificationPrompt
-} from './continuation-enforcement.js';
+export { continuationSystemPromptAddition } from './continuation-enforcement.js';
 
 export {
   // Types
@@ -249,7 +244,6 @@ export {
   clearState,
   migrateState,
   listStates,
-  cleanupOrphanedStates,
   // Enums/Constants
   StateLocation,
   isStateLocation,
@@ -262,8 +256,6 @@ export {
   type StateMigrationResult,
   type StateFileInfo,
   type ListStatesOptions,
-  type CleanupOptions,
-  type CleanupResult,
   type StateData
 } from './state-manager/index.js';
 
