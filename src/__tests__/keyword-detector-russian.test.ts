@@ -119,6 +119,16 @@ describe('keyword detector: Russian informational guard', () => {
 
 describe.each([SCRIPT_PATH, join(root, 'templates', 'hooks', 'keyword-detector.mjs')])('Russian command boundaries in %s', (script) => {
   it.each([
+    ['Объясни эту инструкцию:\nнужно запустить ralph', []],
+    ['Можешь запустить stopomc и объяснить, как работает режим?', ['CANCEL']],
+    ['The current panel is 12" wide.\nUse autopilot to fix the layout.\nThe target is 10" wide.', ['AUTOPILOT']],
+    ['Could you test русские переводы with autopilot?', ['AUTOPILOT']],
+    ['Could you explain русские переводы with autopilot?', []],
+  ] as const)('recognizes governing intent: %s', (prompt, modes) => {
+    expect(detectedModes(prompt, script)).toEqual(modes);
+  });
+
+  it.each([
     'stopomc, пожалуйста?', 'cancelomc, пожалуйста?',
     'Пожалуйста, stopomc?', 'Пожалуйста, cancelomc?',
     'Пожалуйста, stopomc, почему ты продолжаешь?',

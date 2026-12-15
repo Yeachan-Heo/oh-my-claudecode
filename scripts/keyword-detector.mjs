@@ -439,6 +439,7 @@ function omcRuHasHelpIntent(text, modeOffset = text.length) {
     const before = text.slice(0, explanation);
     const followsWork = modeOffset < explanation && /(?:\sи\s+|,\s*(?:а\s+)?)(?:(?:затем|потом)\s+)?$/u.test(before) && /[а-яё]ть(?!\p{L})/u.test(before);
     if (OMC_RU_POLITE_PATTERN.test(before) && !followsWork) return true;
+    if (followsWork) text = before;
   }
   // Comparing modes asks for help; comparing branches or files is work.
   const comparison = text.match(/(?<![\p{L}\p{N}_])сравни(?:те)?\s+(?:режимы?\s+)?([\w-]+)(?![\p{L}\p{N}_/\\-]|\.[\p{L}\p{N}_])/u);
@@ -517,6 +518,7 @@ const ENGLISH_HELP_REQUEST_PATTERN =
 // Drive prefixes and timestamps contain colons that don't introduce payloads.
 const OMC_RU_PAYLOAD_COLON = /：|(?!(?<=\d):\d)(?!(?<=\b[a-z]):[\\/]):/iu;
 function hasGoverningReferenceRequest(text) {
+  if (/^\s*(?:пожалуйста[, ]+)?объясни(?:те)?(?!\p{L})/iu.test(text)) return true;
   // A translation header can introduce quoted instructions or a localization task.
   if (/^\s*(?:пожалуйста[, ]+)?переведи(?:те)?(?=\s*[:：]|\s+(?:на|с|это|эту|этот|следующую|текст|фразу|пример|инструкцию|команду|сообщение)(?!\p{L}))/iu.test(text)) return true;
   // Conjunctions inside an explanation's colon-delimited payload remain governed.
@@ -723,7 +725,8 @@ function insideWrappedQuote(text, position) {
     const mask = new Uint8Array(text.length);
     // In-word apostrophes (Don't, Don’t) do not close single-quoted prose.
     // SQL and Python literal prefixes are not contractions.
-    const quotes = /«[^«»]*»|“[^“”]*”|"[^"]*"|‘(?:[^‘’]|(?<=\p{L})’(?=\p{L}))*’|(?=')(?:(?<![\p{L}\p{N}])|(?<=(?<![\p{L}\p{N}_])(?:[NnEeUu]|[Rr][BbFfTt]?|[BbFfTt][Rr]?)))'/gu;
+    // A trailing inch mark (12" wide) cannot open a multiline quotation.
+    const quotes = /«[^«»]*»|“[^“”]*”|(?<!\d)"[^"]*"|‘(?:[^‘’]|(?<=\p{L})’(?=\p{L}))*’|(?=')(?:(?<![\p{L}\p{N}])|(?<=(?<![\p{L}\p{N}_])(?:[NnEeUu]|[Rr][BbFfTt]?|[BbFfTt][Rr]?)))'/gu;
     // Prefixed openers share the next non-word apostrophe. Cache even
     // failed searches so each suffix is scanned at most once.
     const delimiter = /(?<!\p{L})'|'(?!\p{L})/gu;
@@ -1245,8 +1248,7 @@ function isInformationalKeywordContext(text, position, keywordLength, keywordTex
       }
     }
     if (prefix && russianActivation && (hasGoverningReferenceRequest(prefix) ||
-        (/[:：]$/u.test(header) && hasGoverningReferenceRequest(header)) ||
-        /^\s*(?:пожалуйста[, ]+)?объясни(?:те)?(?!\p{L})/iu.test(prefix))) {
+        (/[:：]$/u.test(header) && hasGoverningReferenceRequest(header)))) {
       return true;
     }
     // The diagnostic topic may precede or follow the instrumental mode.
@@ -1277,7 +1279,10 @@ function isInformationalKeywordContext(text, position, keywordLength, keywordTex
     // Russian modal infinitives also occur in questions. Bare-question
     // detection already exempts Russian imperatives and polite requests.
     const questionContext = masked.slice(Math.max(0, start - lineBounds.start), end - lineBounds.start);
-    if (checkRussianIntent && (russianHelp || !(englishAutopilot || hasEnglishActivation(context, keywordText)) ||
+    const politeWork = checkRussianIntent && !russianHelp && /\b(?:with|using)\s+$/iu.test(prefix) &&
+      AUTOPILOT_REQUEST_START.test(prefix) &&
+      AUTOPILOT_COMMAND_AFTER.test(prefix.replace(AUTOPILOT_REQUEST_START, ''));
+    if (checkRussianIntent && !politeWork && (russianHelp || !(englishAutopilot || hasEnglishActivation(context, keywordText)) ||
         INFORMATIONAL_INTENT_PATTERNS.some(pattern => pattern.test(questionContext))) &&
         omcRuIsBareQuestion(masked, lineOffset, keywordLength, text.slice(lineBounds.end, lineBounds.end + OMC_RU_SPAN_LIMIT)) &&
         !hasConversationalInvocationNearKeyword(text, position, keywordLength, keywordText)) {
