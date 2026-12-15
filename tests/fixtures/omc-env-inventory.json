@@ -1,0 +1,893 @@
+{
+  "about": "OMC_* environment variables read by production code under src/ (literal process.env reads including through local aliases, defaulted bindings, typed environment parameters, local readers, constants and iterated literal lists). class: public when README.md or docs/ mention the name, internal otherwise. Review the class per name; the test tests/lint/omc-env-inventory.test.ts fails on any read missing from this list and on any listed name that is no longer read.",
+  "variables": [
+    {
+      "name": "OMC_AFK_INCLUDE_USER_SETTINGS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_AGENT_EXTRA_DISALLOWED_TOOLS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_ALIAS_NO_WARNING",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_ALIAS_RESOLVER_ENABLED",
+      "class": "public"
+    },
+    {
+      "name": "OMC_ALIAS_WARNINGS",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_ALIAS_WARNINGS_DISABLED",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_ALIAS_WARNING_OPT_OUT",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_ALLOW_LOOPBACK_PROXY_PORT",
+      "class": "public"
+    },
+    {
+      "name": "OMC_ANTIGRAVITY_DEFAULT_MODEL",
+      "class": "public"
+    },
+    {
+      "name": "OMC_APPROVAL_MODE",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_ASK_ADVISOR_SCRIPT",
+      "class": "public"
+    },
+    {
+      "name": "OMC_BRIDGE_SCRIPT",
+      "class": "public"
+    },
+    {
+      "name": "OMC_CLI_SKIP_PARSE",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_CODEX_DEFAULT_MODEL",
+      "class": "public"
+    },
+    {
+      "name": "OMC_CONFIG_PATH",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_CURSOR_DEFAULT_MODEL",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_DAEMON_CONFIG_FILE",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_DAILY_CHAIN_LIMIT",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_DEBUG",
+      "class": "public"
+    },
+    {
+      "name": "OMC_DELEGATION_ROUTING_DEFAULT_PROVIDER",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_DELEGATION_ROUTING_ENABLED",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_DISABLE_ALIAS_RESOLVER",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_DISABLE_MULTIREPO",
+      "class": "public"
+    },
+    {
+      "name": "OMC_DISABLE_TOOLS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_DISCORD",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_DISCORD_MENTION",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_DISCORD_NOTIFIER_BOT_TOKEN",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_DISCORD_NOTIFIER_CHANNEL",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_DISCORD_WEBHOOK_URL",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_ESCALATION_ENABLED",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_EXTERNAL_MODELS_DEFAULT_ANTIGRAVITY_MODEL",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_EXTERNAL_MODELS_DEFAULT_CODEX_MODEL",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_EXTERNAL_MODELS_DEFAULT_CURSOR_MODEL",
+      "class": "public"
+    },
+    {
+      "name": "OMC_EXTERNAL_MODELS_DEFAULT_GEMINI_MODEL",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_EXTERNAL_MODELS_DEFAULT_GROK_MODEL",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_EXTERNAL_MODELS_DEFAULT_PROVIDER",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_EXTERNAL_MODELS_FALLBACK_POLICY",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_FACTORY_HMAC_SECRET",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_FREE_MEMORY_THRESHOLD",
+      "class": "public"
+    },
+    {
+      "name": "OMC_GEMINI_DEFAULT_MODEL",
+      "class": "public"
+    },
+    {
+      "name": "OMC_GRAPH_GC",
+      "class": "public"
+    },
+    {
+      "name": "OMC_GRAPH_REPAIR_TORN_WAL",
+      "class": "public"
+    },
+    {
+      "name": "OMC_GRAPH_RETENTION_DAYS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_GRAPH_RUNS_ROOT",
+      "class": "public"
+    },
+    {
+      "name": "OMC_GRAPH_SIGNAL_CLEANUP",
+      "class": "public"
+    },
+    {
+      "name": "OMC_GROK_DEFAULT_MODEL",
+      "class": "public"
+    },
+    {
+      "name": "OMC_HOME",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_HOOK_BRIDGE",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_HOOK_CONFIG",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_HOOK_CUTOVER",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_HOOK_DISPATCHER",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_HOOK_DISPATCHER_ROLLBACK",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_HOOK_ROLLBACK",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_HOOK_SHADOW",
+      "class": "public"
+    },
+    {
+      "name": "OMC_HOST_LOAD_GATE_DISABLED",
+      "class": "public"
+    },
+    {
+      "name": "OMC_HOST_LOAD_THRESHOLD",
+      "class": "public"
+    },
+    {
+      "name": "OMC_HUD_UNBUILT_VERSION",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_INTEROP_TOOLS_ENABLED",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_JEV",
+      "class": "public"
+    },
+    {
+      "name": "OMC_JEV_BREAKER",
+      "class": "public"
+    },
+    {
+      "name": "OMC_JEV_ENDPOINT",
+      "class": "public"
+    },
+    {
+      "name": "OMC_JEV_EXCERPT_CHARS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_JEV_LOG_CONTEXT",
+      "class": "public"
+    },
+    {
+      "name": "OMC_JEV_LOG_DIR",
+      "class": "public"
+    },
+    {
+      "name": "OMC_JEV_LOG_MAX_MB",
+      "class": "public"
+    },
+    {
+      "name": "OMC_JEV_MAX_REQUESTS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_JEV_MAX_RPM",
+      "class": "public"
+    },
+    {
+      "name": "OMC_JEV_MODEL",
+      "class": "public"
+    },
+    {
+      "name": "OMC_JEV_PROFILE",
+      "class": "public"
+    },
+    {
+      "name": "OMC_JEV_QUIET",
+      "class": "public"
+    },
+    {
+      "name": "OMC_JEV_STATE_OMIT_IDS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_JEV_TIMEOUT_MS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_JOBS_DIR",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_JOB_ID",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_LOCK_DEBUG",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_LSP_CONTAINER_ID",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_LSP_IDLE_CHECK_INTERVAL_MS",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_LSP_IDLE_TIMEOUT_MS",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_LSP_TIMEOUT_MS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_LSP_TOOLS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MAX_BACKGROUND_TASKS",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_MAX_SIBLING_SESSIONS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MCP_REGISTRY_PATH",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_MIGRATE_LEGACY_STATE",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MODEL_ALIAS_FABLE",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_MODEL_ALIAS_HAIKU",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_MODEL_ALIAS_OPUS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MODEL_ALIAS_SONNET",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_MODEL_HIGH",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_MODEL_LOW",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_MODEL_MEDIUM",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_NETWORK_ACCESS",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_NOTIFY",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_NOTIFY_PROFILE",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_NOTIFY_TMUX_TAIL_LINES",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_NOTIFY_VERBOSITY",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_OPENCLAW",
+      "class": "public"
+    },
+    {
+      "name": "OMC_OPENCLAW_CONFIG",
+      "class": "public"
+    },
+    {
+      "name": "OMC_OPENCLAW_DEBUG",
+      "class": "public"
+    },
+    {
+      "name": "OMC_PANEL_QUOTA_END_CODES",
+      "class": "public"
+    },
+    {
+      "name": "OMC_PANEL_QUOTA_JOURNAL",
+      "class": "public"
+    },
+    {
+      "name": "OMC_PANEL_QUOTA_KEY_FILE",
+      "class": "public"
+    },
+    {
+      "name": "OMC_PANEL_QUOTA_PASS_LIMIT_S",
+      "class": "public"
+    },
+    {
+      "name": "OMC_PANEL_QUOTA_READ_URL",
+      "class": "public"
+    },
+    {
+      "name": "OMC_PANEL_QUOTA_STATE",
+      "class": "public"
+    },
+    {
+      "name": "OMC_PANEL_QUOTA_WAIT",
+      "class": "public"
+    },
+    {
+      "name": "OMC_PANEL_QUOTA_WAIT_CODES",
+      "class": "public"
+    },
+    {
+      "name": "OMC_PANEL_QUOTA_WAIT_MARGIN_S",
+      "class": "public"
+    },
+    {
+      "name": "OMC_PANEL_QUOTA_WAIT_MAX",
+      "class": "public"
+    },
+    {
+      "name": "OMC_PANEL_QUOTA_WEEK_UNIT",
+      "class": "public"
+    },
+    {
+      "name": "OMC_PANEL_SESSION_PREFIX",
+      "class": "public"
+    },
+    {
+      "name": "OMC_PANEL_WRAPPER_OWNS_RE",
+      "class": "public"
+    },
+    {
+      "name": "OMC_PARALLEL_EXECUTION",
+      "class": "public"
+    },
+    {
+      "name": "OMC_PLUGIN_ROOT",
+      "class": "public"
+    },
+    {
+      "name": "OMC_PRECOMPACT_PUBLISHER_IMPORT",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_PROJECT_MEMORY_FRAME",
+      "class": "public"
+    },
+    {
+      "name": "OMC_PROVIDER_MODEL_PREFIXES",
+      "class": "public"
+    },
+    {
+      "name": "OMC_PYTHON_LSP",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_QUIET",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_RALPH_AFK_FEEDBACK",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_RALPH_VERIFY_TIMEOUT_SECONDS",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_RECOVERY_GATE_SPEC",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_RECOVERY_GATE_SPEC_B64",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_RECOVERY_OWNER_EXPECTED_EPOCH",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_RECOVERY_OWNER_INPUT",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_RECOVERY_OWNER_NONCE",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_RECOVERY_OWNER_PREDECESSOR_EPOCH",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_RECOVERY_OWNER_PREDECESSOR_NONCE",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_RECOVERY_OWNER_PREDECESSOR_PID",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_RECOVERY_OWNER_PREDECESSOR_STARTED_AT",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_RECOVERY_OWNER_RECOVERY_ID",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_REDACT_KEY_SHAPES",
+      "class": "public"
+    },
+    {
+      "name": "OMC_REPLY_DISCORD_USER_IDS",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_REPLY_ENABLED",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_REPLY_INCLUDE_PREFIX",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_REPLY_POLL_INTERVAL_MS",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_REPLY_RATE_LIMIT",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_REPLY_SLACK_USER_IDS",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_ROUTING_DEFAULT_TIER",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_ROUTING_ENABLED",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_ROUTING_FORCE_INHERIT",
+      "class": "public"
+    },
+    {
+      "name": "OMC_RUNTIME_CLI_PATH",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_RUNTIME_V2",
+      "class": "public"
+    },
+    {
+      "name": "OMC_SANDBOX_MODE",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_SECURITY",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_SESSIONEND_CLEANUP_BUDGET_MS",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_SESSION_END_TEST_PRODUCER_GRACE_MS",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_SESSION_ID",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_SESSION_START_CONTEXT_BUDGET",
+      "class": "public"
+    },
+    {
+      "name": "OMC_SKIP_HOOKS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_SLACK",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_SLACK_APP_TOKEN",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_SLACK_BOT_CHANNEL",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_SLACK_BOT_TOKEN",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_SLACK_MENTION",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_SLACK_WEBHOOK_URL",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_STATE_DIR",
+      "class": "public"
+    },
+    {
+      "name": "OMC_TASK_LIST",
+      "class": "public"
+    },
+    {
+      "name": "OMC_TEAMS_AUTO_MERGE",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_TEAM_ALLOW_KILL_CURRENT_SESSION",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_TEAM_AUTO_INTERRUPT_RETRY",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_TEAM_DISPATCH_LOCK_TIMEOUT_MS",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_TEAM_ENGAGED_PANE_RECHECK_MS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_TEAM_KILL_PANE_TREE",
+      "class": "public"
+    },
+    {
+      "name": "OMC_TEAM_LEADER_CWD",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_TEAM_LEADER_MAX_NUDGE_COUNT",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_TEAM_LEADER_NUDGE_COOLDOWN_MS",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_TEAM_LEADER_STALE_MS",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_TEAM_MULTIPLEXER",
+      "class": "public"
+    },
+    {
+      "name": "OMC_TEAM_NO_RC",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_TEAM_READY_TIMEOUT_MS",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_TEAM_ROLE_OVERRIDES",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_TEAM_SCALING_ENABLED",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_TEAM_SERVER_DISABLE_AUTOSTART",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_TEAM_SHELL_READY_TIMEOUT_MS",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_TEAM_SKIP_READY_WAIT",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_TEAM_START_ACK_DECISION_TIMEOUT_MS",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_TEAM_START_ACK_TIMEOUT_MS",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_TEAM_START_SUBMIT_TIMEOUT_MS",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_TEAM_STATE_ROOT",
+      "class": "public"
+    },
+    {
+      "name": "OMC_TEAM_WORKER",
+      "class": "public"
+    },
+    {
+      "name": "OMC_TEAM_WORKER_ENV_PASSTHROUGH",
+      "class": "public"
+    },
+    {
+      "name": "OMC_TEAM_WORKTREE_MODE",
+      "class": "public"
+    },
+    {
+      "name": "OMC_TELEGRAM",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_TELEGRAM_BOT_TOKEN",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_TELEGRAM_CHAT_ID",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_TELEGRAM_NOTIFIER_BOT_TOKEN",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_TELEGRAM_NOTIFIER_CHAT_ID",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_TELEGRAM_NOTIFIER_UID",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_TEST_BETTER_SQLITE3_LOAD_FAILURE",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_TEST_BOOT_ID",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_TEST_CONDITIONAL_CLEAR_REPLACEMENT_BASE64",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_TEST_CONDITIONAL_CLEAR_REPLACEMENT_PATH",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_TEST_CONDITIONAL_CREATE_REPLACEMENT_BASE64",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_TEST_CONDITIONAL_CREATE_REPLACEMENT_PATH",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_TEST_CONDITIONAL_WRITE_REPLACEMENT_BASE64",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_TEST_CONDITIONAL_WRITE_REPLACEMENT_PATH",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_TEST_EMERGENCY_CAPTURE_REPLACEMENT_BASE64",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_TEST_EMERGENCY_CAPTURE_REPLACEMENT_PATH",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_TEST_EMERGENCY_CRASH_PHASE",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_TEST_EMERGENCY_PROCESS_START_UNKNOWN_PID",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_TEST_EMERGENCY_RECOVERY_REPLACEMENT_BASE64",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_TEST_EMERGENCY_RECOVERY_REPLACEMENT_PATH",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_TEST_EMERGENCY_REPLACEMENT_BASE64",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_TEST_EMERGENCY_REPLACEMENT_PATH",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_TEST_FLOCK_AVAILABLE",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_TEST_GENERATION_CLEAR_REPLACEMENT_BASE64",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_TEST_GENERATION_CLEAR_REPLACEMENT_PATH",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_TEST_REGISTRY_DIR",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_TEST_TERMINAL_CLEANUP_REPLACEMENTS_BASE64",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_TRUSTED_CLI_DIRS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_ULTRAGOAL_MAX_CANDIDATES",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_UPDATE_PLUGIN_CACHE_SYNCED",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_UPDATE_RECONCILE",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_WEBHOOK",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_WORKER_LAUNCH_ATTEMPT_ID",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_WORKER_LAUNCH_RECOVERY_GATE_CONTAINED",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_WORKER_LAUNCH_SPEC",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_WORKER_LAUNCH_SPEC_B64",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_WORKER_LAUNCH_SPEC_FILE",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_WORKFLOW_REGISTRY",
+      "class": "public"
+    },
+    {
+      "name": "OMC_WORKSPACE",
+      "class": "internal"
+    }
+  ]
+}

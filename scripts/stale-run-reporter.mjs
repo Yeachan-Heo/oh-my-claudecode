@@ -1,57 +1,34 @@
 #!/usr/bin/env node
 
 /**
- * SessionStart Hook: stale-run reporter (the unattended-run watchdog).
+ * SessionStart advisory: stale-run reporter (the unattended-run watchdog).
  *
  * Scans the resolved .omc state root for persistent unattended-mode state
  * files (ralph, autopilot, team, ultragoal) left `active: true` with a
  * stale mtime — the signature of a run whose process died mid-flight —
  * and surfaces them as advisory SessionStart context.
  *
+ * session-start.mjs calls staleRunContext in-process; the CLI entry below
+ * runs the same check as a standalone hook for direct invocation.
+ *
  * Doctrine: this hook OBSERVES and REPORTS only. It never mutates state,
  * never resumes a run, and never infers approval. Threshold and coverage
  * are documented in docs/HOOKS.md.
  */
 
+import { realpathSync } from 'fs';
+import { fileURLToPath } from 'url';
 import { readStdin } from './lib/stdin.mjs';
 import { resolveOmcStateRoot } from './lib/state-root.mjs';
 import { findStaleRuns } from './lib/run-reaper.mjs';
 import { loadContextText } from './lib/context-text-loader.mjs';
 
+// Advisory text for the stale runs under stateRoot, or null when there are none.
 // Opt-in text cleaning (OMC_CONTEXT_TEXT_SANITIZE=1 or true): the state-file fields are cleaned before they are injected.
 // The module is loaded only when the switch is on; with the switch off the fields are injected unchanged.
-async function main() {
-  const raw = await readStdin(3000);
-  let payload = null;
-  try {
-    payload = JSON.parse(raw);
-  } catch {
-    payload = null;
-  }
-
-  const directory =
-    typeof payload?.cwd === 'string' && payload.cwd
-      ? payload.cwd
-      : process.cwd();
-  const sessionId =
-    typeof payload?.session_id === 'string' ? payload.session_id : undefined;
-
-  let stateRoot;
-  try {
-    stateRoot = await resolveOmcStateRoot(directory);
-  } catch {
-    stateRoot = null;
-  }
-  if (!stateRoot) {
-    console.log(JSON.stringify({ continue: true, suppressOutput: true }));
-    return;
-  }
-
+export async function staleRunContext({ stateRoot, sessionId }) {
   const stale = await findStaleRuns({ stateRoot, excludeSessionId: sessionId });
-  if (stale.length === 0) {
-    console.log(JSON.stringify({ continue: true, suppressOutput: true }));
-    return;
-  }
+  if (stale.length === 0) return null;
 
   const crashed = stale.filter((entry) => !entry.awaitingConfirmation);
   const waiting = stale.filter((entry) => entry.awaitingConfirmation);
@@ -88,13 +65,54 @@ async function main() {
 
   // The number of runs is not bounded, so with the switch on the whole message is also bounded where it is emitted.
   const output = {
-    continue: true,
     hookSpecificOutput: {
       hookEventName: 'SessionStart',
       additionalContext: lines.join('\n'),
     },
   };
-  console.log(JSON.stringify(sanitize ? sanitize.cleanHookOutput(output) : output));
+  const cleaned = sanitize ? sanitize.cleanHookOutput(output) : output;
+  return cleaned.hookSpecificOutput.additionalContext;
 }
 
-await main();
+function isCliEntry() {
+  try {
+    return process.argv[1] !== undefined && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url);
+  } catch {
+    return false;
+  }
+}
+
+async function main() {
+  const raw = await readStdin(3000);
+  let payload = null;
+  try {
+    payload = JSON.parse(raw);
+  } catch {
+    payload = null;
+  }
+
+  const directory =
+    typeof payload?.cwd === 'string' && payload.cwd
+      ? payload.cwd
+      : process.cwd();
+  const sessionId =
+    typeof payload?.session_id === 'string' ? payload.session_id : undefined;
+
+  let stateRoot;
+  try {
+    stateRoot = await resolveOmcStateRoot(directory);
+  } catch {
+    stateRoot = null;
+  }
+  const context = stateRoot ? await staleRunContext({ stateRoot, sessionId }) : null;
+  if (!context) {
+    console.log(JSON.stringify({ continue: true, suppressOutput: true }));
+    return;
+  }
+  console.log(JSON.stringify({
+    continue: true,
+    hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: context },
+  }));
+}
+
+if (isCliEntry()) await main();
