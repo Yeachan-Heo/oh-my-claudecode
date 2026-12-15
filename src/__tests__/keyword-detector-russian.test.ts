@@ -412,6 +412,11 @@ describe.each([SCRIPT_PATH, join(root, 'templates', 'hooks', 'keyword-detector.m
     ['Review this quote: “' + 'context '.repeat(15) + 'нужно запустить autopilot ' + 'details '.repeat(45) + '”', []],
     ['Расскажи о результатах и затем используй stopomc', ['CANCEL']],
     ['Объясни фразу: расскажи о результатах и затем используй stopomc', []],
+    ['Объясни фразу: расскажи о результатах и используй stopomc', []],
+    ['Расскажи о результатах и используй stopomc', ['CANCEL']],
+    ['Проверь, как работает авторизация, с помощью autopilot', ['AUTOPILOT']],
+    ['Объясни, как работает авторизация, с помощью autopilot', []],
+    ['Если для исправления ошибки в обработке авторизации и проверки всех краевых случаев нужно запустить ralph, сначала спроси разрешение', []],
     ['Can you use autopilot to fix перевод "what is new?"?', ['AUTOPILOT']],
   ] as const)('keeps help scoped to the governing request: %s', (prompt, modes) => {
     expect(detectedModes(prompt, script)).toEqual(modes);

@@ -633,7 +633,7 @@ function hasActivationBeforeQuote(text, start) {
 function hasRussianQuotedCommand(text, start, end, keyword) {
   const body = text.slice(start + 1, end - 1).trimStart();
   if (!body.startsWith(keyword) || !/^(?:$|[ \t]*[:：])/u.test(body.slice(keyword.length))) return false;
-  const prefix = text.slice(Math.max(0, start - INFORMATIONAL_CONTEXT_WINDOW), start);
+  const prefix = text.slice(Math.max(0, start - OMC_RU_SPAN_LIMIT), start);
   return hasRussianActivation(prefix + keyword + text.slice(end, end + INFORMATIONAL_CONTEXT_WINDOW), keyword, prefix.length);
 }
 
@@ -754,8 +754,11 @@ function hasEnglishActivation(context, keyword) {
   return patterns.some((pattern) => pattern.test(context));
 }
 
-function hasActivationIntentNearKeyword(context, keyword, offset) {
-  return hasEnglishActivation(context, keyword) || hasRussianActivation(context, keyword, offset);
+function hasRussianActivationNearKeyword(text, position, keyword) {
+  // The governing «если» may precede the short English activation window.
+  const start = Math.max(0, position - OMC_RU_SPAN_LIMIT);
+  const end = position + keyword.length + INFORMATIONAL_CONTEXT_WINDOW;
+  return hasRussianActivation(text.slice(start, end), keyword, position - start);
 }
 
 function hasRussianActivation(context, keyword, offset) {
@@ -835,7 +838,7 @@ function hasExplicitInvocationContext(text, position, keywordLength, keywordText
   const start = Math.max(0, position - INFORMATIONAL_CONTEXT_WINDOW);
   const end = Math.min(text.length, position + keywordLength + INFORMATIONAL_CONTEXT_WINDOW);
   const context = text.slice(start, end);
-  if (hasActivationIntentNearKeyword(context, keywordText, position - start)) {
+  if (hasEnglishActivation(context, keywordText) || hasRussianActivationNearKeyword(text, position, keywordText)) {
     return true;
   }
 
@@ -854,7 +857,7 @@ function hasExplicitRalphInvocationContext(text, position, keywordLength, keywor
   const start = Math.max(0, position - INFORMATIONAL_CONTEXT_WINDOW);
   const end = Math.min(text.length, position + keywordLength + INFORMATIONAL_CONTEXT_WINDOW);
   const context = text.slice(start, end);
-  if (hasActivationIntentNearKeyword(context, keywordText, position - start)) {
+  if (hasEnglishActivation(context, keywordText) || hasRussianActivationNearKeyword(text, position, keywordText)) {
     return true;
   }
 
@@ -994,7 +997,7 @@ function isInformationalKeywordContext(text, position, keywordLength, keywordTex
   if (clause) {
     const before = masked.slice(clause.from, lineOffset).toLowerCase();
     const start = clause.from;
-    for (const join of before.matchAll(/(?:,\s*(?:(?:а|и)\s+)?|(?<!\p{L})(?:а|и)\s+)(?:затем|потом)\s+/gu)) {
+    for (const join of before.matchAll(/(?:,\s*(?:(?:а|и)\s+)?(?:затем|потом)\s+|(?<!\p{L})(?:а|и)\s+(?:(?:затем|потом)\s+)?)/gu)) {
       const header = before.slice(0, join.index).split(/：|(?<!\b[a-z]):|:(?![\\/])/u, 1)[0];
       if (header.length < join.index && (hasGoverningReferenceRequest(header) ||
           /(?<!\p{L})(?:объясни|расскажи)(?:те)?(?!\p{L})/u.test(header))) break;
@@ -1118,7 +1121,8 @@ function isInformationalKeywordContext(text, position, keywordLength, keywordTex
   }
 
   if (keywordText) {
-    const hasActivationIntent = hasActivationIntentNearKeyword(context, keywordText, position - start);
+    const russianActivation = hasRussianActivationNearKeyword(text, position, keywordText);
+    const hasActivationIntent = hasEnglishActivation(context, keywordText) || russianActivation;
     if (hasActionableCommandSeparatorInvocation) {
       return false;
     }
@@ -1132,17 +1136,17 @@ function isInformationalKeywordContext(text, position, keywordLength, keywordTex
     const header = clause?.from === 0 && lineBounds.start > 0
       ? text.slice(Math.max(0, lineBounds.start - OMC_RU_SPAN_LIMIT), lineBounds.start - 1).split('\n').pop().trimEnd()
       : '';
-    if (prefix && hasActivationIntent && (hasGoverningReferenceRequest(prefix) ||
+    if (prefix && russianActivation && (hasGoverningReferenceRequest(prefix) ||
         (/[:：]$/u.test(header) && hasGoverningReferenceRequest(header)) ||
-        /^\s*(?:пожалуйста[, ]+)?объясни(?:те)?(?!\p{L})/iu.test(prefix)) &&
-        hasRussianActivation(context, keywordText, position - start)) {
+        /^\s*(?:пожалуйста[, ]+)?объясни(?:те)?(?!\p{L})/iu.test(prefix))) {
       return true;
     }
-    if (russianHelp && omcRuHasHelpIntent(masked.slice(clause.from, lineOffset))) {
+    // The diagnostic topic may precede or follow the instrumental mode.
+    if (russianHelp && /^\s*(?:пожалуйста[, ]+)?проверь(?:те)?(?:,?\s+как\s+работает\s+[^,:]+,?)?\s+с\s+помощью\s+$/iu.test(prefix)) return false;
+    if (russianHelp && omcRuHasHelpIntent(prefix)) {
       return true;
     }
     // A diagnostic topic or result report describes work done with the mode.
-    if (russianHelp && /^\s*(?:пожалуйста[, ]+)?проверь(?:те)?\s+с\s+помощью\s+$/iu.test(prefix)) return false;
     if (russianHelp && /(?:^|\s)с\s+помощью\s+$/iu.test(prefix) &&
         prefix.trimStart().toLowerCase().search(OMC_RU_IMPERATIVE_PATTERN) === 0 &&
         masked.slice(lineOffset + keywordLength, clause.to).toLowerCase().search(OMC_RU_REPORT_PATTERN) === 0) return false;
@@ -1437,7 +1441,8 @@ function hasExplicitAutopilotInvocationContext(text, position, keywordLength, ke
   if (AUTOPILOT_COMMAND_AFTER.test(afterKeyword)) return true;
   if (hasConversationalInvocationNearKeyword(text, position, keywordLength, keywordText)) return true;
   const activationStart = Math.max(lineStart, position - INFORMATIONAL_CONTEXT_WINDOW);
-  return hasActivationIntentNearKeyword(text.slice(activationStart, Math.min(lineEnd, position + keywordLength + INFORMATIONAL_CONTEXT_WINDOW)), keywordText, position - activationStart);
+  return hasEnglishActivation(text.slice(activationStart, Math.min(lineEnd, position + keywordLength + INFORMATIONAL_CONTEXT_WINDOW)), keywordText) ||
+    hasRussianActivationNearKeyword(text, position, keywordText);
 }
 
 function hasActionableAutopilotKeyword(text, pattern) {
