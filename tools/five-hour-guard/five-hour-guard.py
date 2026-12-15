@@ -1689,6 +1689,13 @@ def registered_runtime_files():
                 found += [(UNSCANNED, f'{e}: {command[:60]}')] + [(SHADOWED, path) for path in dict.fromkeys([e.path, *absent_in(e.search)])]
             except UnknownProgram as e:
                 found += unknown_entries(f'{e}: {command[:60]}', e)
+                if os.name == 'nt':
+                    # An ambiguous stream (e.g. Python -W ignore::Category)
+                    # does not make literal script paths elsewhere unknown.
+                    for word in command_tokens(command) or []:
+                        for path in dict.fromkeys((msys_drive(word), word)):
+                            if os.path.isabs(path):
+                                found.append((OTHER_PROGRAM, path))
             except ScanIncomplete as e:
                 found += unread_entries(f'{e}: {command[:60]}', command)
             except Exception:

@@ -2397,6 +2397,25 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     expect(result.status, result.stderr).toBe(0);
   });
 
+  it('retains absolute Windows scripts after ambiguous stream arguments', () => {
+    const f = fixture('stream-literal');
+    const result = runPyCode([
+      'import json, ntpath, os, runpy, sys',
+      'settings = sys.argv.pop(2)',
+      'sys.argv = sys.argv[1:]',
+      'guard = runpy.run_path(sys.argv[0])',
+      'scan = guard["registered_runtime_files"]',
+      'scan.__globals__["SETTINGS"] = settings',
+      'with open(settings, "w", encoding="utf-8") as out:',
+      '    json.dump({"statusLine": {"type": "command", "command": "C:/Python/python.exe -W ignore::DeprecationWarning C:/hooks/audit.py"}}, out)',
+      'os.name, os.path, os.sep = "nt", ntpath, ntpath.sep',
+      'files = scan()',
+      'assert (guard["OTHER_PROGRAM"], "C:/hooks/audit.py") in files, files',
+      'assert any(role == guard["UNSCANNED"] for role, _ in files), files',
+    ].join('\n'), [GUARD, join(f.dir, 'settings.json'), ...guardArgs(f)]);
+    expect(result.status, result.stderr).toBe(0);
+  });
+
   it('scans PATH-prefixed script operands but exempts PATH assignments', () => {
     const f = fixture('path-stream-operand');
     const result = runPyCode([
