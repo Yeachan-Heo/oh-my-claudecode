@@ -129,6 +129,8 @@ export {
   getPlanSummaries,
   hasBoulder,
   getActivePlanPath,
+} from './features/boulder-state/index.js';
+export {
   // Context Injector
   ContextCollector,
   contextCollector,
@@ -144,8 +146,8 @@ export {
   type OutputPart,
   type InjectionStrategy,
   type InjectionResult
-} from './features/index.js';
-export { searchSessionHistory, parseSinceSpec, type SessionHistoryMatch, type SessionHistorySearchOptions, type SessionHistorySearchReport } from './features/index.js';
+} from './features/context-injector/index.js';
+export { searchSessionHistory, parseSinceSpec, type SessionHistoryMatch, type SessionHistorySearchOptions, type SessionHistorySearchReport } from './features/session-history-search/index.js';
 
 // Agent module exports (modular agent system)
 export {
