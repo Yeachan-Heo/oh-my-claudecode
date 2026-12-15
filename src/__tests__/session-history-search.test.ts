@@ -1,4 +1,5 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { execFileSync } from 'child_process';
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'fs';
 import { homedir, tmpdir } from 'os';
 import { basename, join } from 'path';
@@ -155,6 +156,25 @@ describe('session history search', () => {
     expect(result.projectPath).toBeDefined();
     const resultProjectPath = result.projectPath!;
     expect(normalizePathForAssert(resultProjectPath)).toBe(normalizePathForAssert(subdirCwd));
+  });
+
+  it('requires explicit ownership for shared home replays in workspace-only search', async () => {
+    execFileSync('git', ['init', '-q', tempRoot]);
+    const event = { event: 'start', agent: 'executor', t: 1, task: 'home replay marker' };
+    const state = join(tempRoot, '.omc', 'state');
+    writeTranscript(join(state, 'agent-replay-unknown.jsonl'), [event]);
+    writeTranscript(join(state, 'agent-replay-owned.jsonl'), [{ ...event, cwd: tempRoot }]);
+    const cwd = vi.spyOn(process, 'cwd').mockReturnValue(tempRoot);
+    try {
+      vi.stubEnv('HOME', tempRoot);
+      vi.stubEnv('USERPROFILE', tempRoot);
+      vi.stubEnv('OMC_STATE_DIR', undefined);
+      const report = await searchSessionHistory({ query: 'home replay marker', workspaceOnly: true });
+      expect(report.results.map(match => match.sessionId)).toEqual(['owned']);
+    } finally {
+      cwd.mockRestore();
+      vi.unstubAllEnvs();
+    }
   });
 
   it('supports since and session filters', async () => {

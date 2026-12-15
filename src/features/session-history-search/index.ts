@@ -8,7 +8,7 @@ import {
   validateSessionId,
   validateWorkingDirectory,
 } from '../../lib/worktree-paths.js';
-import { listJsonFiles, listSessionArtifacts, sessionIdentity, type SessionTarget } from '../session-artifacts.js';
+import { isProjectStateRoot, listJsonFiles, listSessionArtifacts, sessionIdentity, type SessionTarget } from '../session-artifacts.js';
 import { uniqueSortedTargets, type SessionFile } from '../session-targets.js';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
 import { encodeProjectPath } from '../../utils/encode-project-path.js';
@@ -214,11 +214,12 @@ function buildWorkspaceTargets(projectRoot: string, transcriptProjectRoots: stri
     // Missing configuration has no transcripts, and never triggers legacy discovery.
   }
 
-  // Centralized and multi-repo state can share a root with other worktrees.
-  // Only the local writers' direct files establish ownership without reading it.
+  // Shared state, including HOME .omc, requires explicit ownership in each entry.
+  const stateRoot = join(projectRoot, '.omc');
+  const artifactProject = isProjectStateRoot(projectRoot, stateRoot) ? projectRoot : undefined;
   for (const sourceType of ['omc-session-summary', 'omc-session-replay'] as const) {
     const replay = sourceType === 'omc-session-replay';
-    const dir = join(projectRoot, '.omc', replay ? 'state' : 'sessions');
+    const dir = join(stateRoot, replay ? 'state' : 'sessions');
     for (const filePath of listConfinedJsonFiles(dir, false)) {
       const id = (replay ? /^agent-replay-(.+)\.jsonl$/ : /^(.+)\.json$/).exec(basename(filePath))?.[1];
       if (!id) continue;
@@ -227,7 +228,7 @@ function buildWorkspaceTargets(projectRoot: string, transcriptProjectRoots: stri
       } catch {
         continue;
       }
-      targets.push({ filePath, sourceType, fileSessionId: id, artifactProject: projectRoot, workspaceBoundary: dir });
+      targets.push({ filePath, sourceType, fileSessionId: id, artifactProject, workspaceBoundary: dir });
     }
   }
   return targets;
