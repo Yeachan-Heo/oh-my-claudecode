@@ -1147,9 +1147,17 @@ function hasExplicitAutopilotInvocationContext(text, position, keywordLength, ke
   const sentenceHead = /(?:^|[.!?;]\s+)([^.!?;]*)$/.exec(text.slice(Math.max(lineStart, position - 200), position));
   // The clause after a label or an introductory phrase ("Question: Must I ...", "Out of curiosity, should I ...") is what gets classified.
   const clauseHead = (sentenceHead ? sentenceHead[1] : tail).replace(/^.*[,:\u2014\u2013]\s*/, '');
-  if (AUTOPILOT_QUESTION_START.test(sentenceHead ? sentenceHead[1] : tail) || AUTOPILOT_QUESTION_START.test(clauseHead)) return false;
+  const creation = isAutopilotCreationAlias(keywordText);
+  const imperativeDo = creation && /^(?:build|make|create)\b/i.test(keywordText)
+    && /^\s*do\s+(?:me\s+a\s+favou?r\s+and\s+)?$/i.test(clauseHead);
+  if (!imperativeDo && (AUTOPILOT_QUESTION_START.test(sentenceHead ? sentenceHead[1] : tail) || AUTOPILOT_QUESTION_START.test(clauseHead))) return false;
+  // Mask quoted requirements without shifting offsets or hiding a later, unquoted question.
+  const requirement = text.slice(position + keywordLength, lineEnd);
+  const sentenceSource = creation
+    ? text.slice(0, position + keywordLength) + requirement.replace(QUOTED_SPAN_PATTERN, span => 'x'.repeat(span.length))
+    : text;
   AUTOPILOT_SENTENCE_END.lastIndex = position + keywordLength;
-  const sentenceEnd = AUTOPILOT_SENTENCE_END.exec(text);
+  const sentenceEnd = AUTOPILOT_SENTENCE_END.exec(sentenceSource);
   // "?" inside a quotation or parenthesis that the sentence continues after ("... from "Ready?" to "Go.") is not terminal.
   // A bare "?" followed by a lowercase word ("rename Ready? to Go.") is a literal, not the end of a question.
   const afterEnd = sentenceEnd === null ? '' : text.slice(sentenceEnd.index + sentenceEnd[0].length, lineEnd);
@@ -1205,7 +1213,7 @@ function hasExplicitAutopilotInvocationContext(text, position, keywordLength, ke
         || AUTOPILOT_COMMAND_AFTER.test(afterKeyword)
         || /^[ \t]+(?:this|these|that|it|my|our|everything)(?![\p{L}\d])/iu.test(afterKeyword);
     }
-    return isAutopilotCreationAlias(keywordText) || !AUTOPILOT_LEADING_STATUS.test(afterKeyword);
+    return creation || !AUTOPILOT_LEADING_STATUS.test(afterKeyword);
   }
   if (AUTOPILOT_TURN_BEFORE.test(tail) && AUTOPILOT_ON_AFTER.test(afterKeyword)) return true;
   if (AUTOPILOT_KEEP_USING_BEFORE.test(tail)) return true;
@@ -1219,7 +1227,7 @@ function hasExplicitAutopilotInvocationContext(text, position, keywordLength, ke
   }
   if (AUTOPILOT_NOUN_USE_BEFORE.test(tail) || AUTOPILOT_COMMIT_LINE_BEFORE.test(tail)) return false;
   // Creation requirements aren't mode status. Let isInformationalKeywordContext distinguish quoted tasks from examples.
-  if (isAutopilotCreationAlias(keywordText)) return true;
+  if (creation) return true;
   if (AUTOPILOT_LEADING_STATUS.test(afterKeyword)) return false;
   if (AUTOPILOT_COMMAND_AFTER.test(afterKeyword)) return true;
   if (hasConversationalInvocationNearKeyword(text, position, keywordLength, keywordText)) return true;
