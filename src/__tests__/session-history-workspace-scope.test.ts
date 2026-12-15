@@ -116,6 +116,7 @@ describe('workspace-only session history', () => {
         }
         throw Object.assign(new Error('not a repository'), { status: 128, stderr: 'fatal: not a git repository' });
       }
+      if (args[0] === 'ls-files') return '100644\0';
       if (args.includes('--show-superproject-working-tree')) return '';
       if (args.includes('--git-common-dir')) return join(main, '.git');
       throw new Error('Fixture has no remote');
@@ -345,14 +346,44 @@ describe('workspace-only session history', () => {
     expectNoForeignReads();
   });
 
-  it('rejects a summary directory replaced during a pending read', async () => {
-    const sessions = join(active, '.omc', 'sessions');
+  it.each(['gitlink', 'unknown'])('requires recorded ownership for native artifacts when the index has %s status', async kind => {
+    const git = vi.mocked(execFileSync).getMockImplementation()!;
+    vi.mocked(execFileSync).mockImplementation(((command: unknown, args: string[], options: { cwd?: string }) => {
+      if (args[0] !== 'ls-files') return git(command as never, args as never, options as never);
+      if (kind === 'unknown') throw new Error('Cannot inspect index');
+      return '100644\0' + '160000\0';
+    }) as typeof execFileSync);
+    const state = join(active, '.omc', 'state');
+    const event = { t: 0, agent: 'a', event: 'agent_start', task: query };
+    writeJson(join(state, 'agent-replay-child.jsonl'), event);
+    writeJson(join(state, 'agent-replay-parent.jsonl'), { ...event, cwd: active });
+    writeJson(join(active, '.omc', 'sessions', 'unknown.json'), { session_id: 'unknown', summary: query });
+    expect((await search()).results.map(result => result.sessionId)).toEqual(['parent']);
+  });
+
+  it('streams workspace replays from the validated handle without reopening the path', async () => {
+    const file = writeJson(join(active, '.omc', 'state', 'agent-replay-local.jsonl'), {
+      t: 0, agent: 'a', event: 'agent_start', task: query,
+    });
+    expect((await search()).results.map(result => result.sessionId)).toEqual(['local']);
+    expect(vi.mocked(fsp.open).mock.calls.map(call => call[0])).toContain(file);
+    const handle = await vi.mocked(fsp.open).mock.results[0].value;
+    expect(fs.createReadStream).toHaveBeenCalledWith(file, expect.objectContaining({ fd: handle }));
+    expect(handle.fd).toBe(-1);
+  });
+
+  it.each(['summary', 'replay'])('rejects a %s directory replaced during a pending read', async kind => {
+    const summary = kind === 'summary';
+    const directory = join(active, '.omc', summary ? 'sessions' : 'state');
+    const name = summary ? 'same.json' : 'agent-replay-same.jsonl';
+    const record = (text: string) => summary ? { session_id: 'same', summary: text }
+      : { t: 0, agent: 'a', event: 'agent_start', task: text };
     const replacement = join(home, 'replacement');
-    writeJson(join(sessions, 'same.json'), { session_id: 'same', summary: 'unrelated' });
-    writeJson(join(replacement, 'same.json'), { session_id: 'same', summary: query });
+    writeJson(join(directory, name), record('unrelated'));
+    writeJson(join(replacement, name), record(query));
     const pending = search();
-    fs.renameSync(sessions, `${sessions}-old`);
-    fs.symlinkSync(replacement, sessions, 'junction');
+    fs.renameSync(directory, `${directory}-old`);
+    fs.symlinkSync(replacement, directory, 'junction');
     expect((await pending).results).toEqual([]);
   });
 

@@ -202,6 +202,20 @@ function resolveWorkspaceScope(workingDirectory?: string): WorkspaceScope {
   };
 }
 
+// Native writers in submodules can store events in the superproject's state root.
+// Without a reliable index, only an explicit row cwd establishes ownership.
+function canInferArtifactOwner(projectRoot: string): boolean {
+  try {
+    const modes = execFileSync('git', ['ls-files', '-z', '--format=%(objectmode)'], {
+      cwd: projectRoot, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'],
+      windowsHide: true, timeout: 5000, maxBuffer: 8 * 1024 * 1024,
+    });
+    return !modes.includes('160000\0');
+  } catch {
+    return false;
+  }
+}
+
 function buildWorkspaceTargets(projectRoot: string, transcriptProjectRoots: string[]): WorkspaceTarget[] {
   const targets: WorkspaceTarget[] = [];
   try {
@@ -222,7 +236,7 @@ function buildWorkspaceTargets(projectRoot: string, transcriptProjectRoots: stri
   } catch {
     return targets;
   }
-  // Only the local writers' direct files establish ownership without reading it.
+  let inferOwner: boolean | undefined;
   for (const sourceType of ['omc-session-summary', 'omc-session-replay'] as const) {
     const replay = sourceType === 'omc-session-replay';
     const dir = join(projectRoot, OmcPaths.ROOT, replay ? 'state' : 'sessions');
@@ -234,7 +248,11 @@ function buildWorkspaceTargets(projectRoot: string, transcriptProjectRoots: stri
       } catch {
         continue;
       }
-      targets.push({ filePath, sourceType, fileSessionId: id, artifactProject: projectRoot, workspaceBoundary: dir });
+      inferOwner ??= canInferArtifactOwner(projectRoot);
+      targets.push({
+        filePath, sourceType, fileSessionId: id, workspaceBoundary: dir,
+        artifactProject: inferOwner ? projectRoot : undefined,
+      });
     }
   }
   return targets;
@@ -499,6 +517,25 @@ function createMatchRetainer(limit: number): MatchRetainer {
   };
 }
 
+async function openWorkspaceFile(filePath: string, boundary: string | undefined) {
+  if (!boundary) return;
+  let handle: import('fs/promises').FileHandle | undefined;
+  try {
+    const { open } = await import('fs/promises');
+    if (!isConfinedPath(filePath, boundary)) return;
+    const expected = lstatSync(filePath, { bigint: true });
+    if (!expected.isFile()) return;
+    handle = await open(filePath, 'r');
+    const opened = await handle.stat({ bigint: true });
+    if (opened.dev === expected.dev && opened.ino === expected.ino && isConfinedPath(filePath, boundary)) {
+      return handle;
+    }
+  } catch {
+    // A file can disappear between discovery and open.
+  }
+  await handle?.close();
+}
+
 async function collectMatchesFromFile(
   target: SessionFile & Partial<WorkspaceTarget>,
   options: {
@@ -513,28 +550,11 @@ async function collectMatchesFromFile(
     onMatch: (match: SessionHistoryMatch) => void;
   },
 ): Promise<void> {
-  if (options.workspace && (!target.workspaceBoundary || !isConfinedPath(target.filePath, target.workspaceBoundary))) return;
+  const handle = options.workspace ? await openWorkspaceFile(target.filePath, target.workspaceBoundary) : undefined;
+  if (options.workspace && !handle) return;
   if (target.sourceType === 'omc-session-summary' && target.filePath.endsWith('.json')) {
     try {
-      const fs = await import('fs/promises');
-      let text: string;
-      if (options.workspace) {
-        const boundary = target.workspaceBoundary;
-        if (!boundary || !isConfinedPath(target.filePath, boundary)) return;
-        const expected = lstatSync(target.filePath, { bigint: true });
-        if (!expected.isFile()) return;
-        const handle = await fs.open(target.filePath, 'r');
-        try {
-          const opened = await handle.stat({ bigint: true });
-          if (opened.dev !== expected.dev || opened.ino !== expected.ino ||
-              !isConfinedPath(target.filePath, boundary)) return;
-          text = await handle.readFile('utf8');
-        } finally {
-          await handle.close();
-        }
-      } else {
-        text = await fs.readFile(target.filePath, 'utf8');
-      }
+      const text = handle ? await handle.readFile('utf8') : await (await import('fs/promises')).readFile(target.filePath, 'utf8');
       const payload = JSON.parse(text);
       const entry = buildSearchableEntry(payload as Record<string, unknown>, target);
       if (!entry) return;
@@ -563,11 +583,13 @@ async function collectMatchesFromFile(
       }
     } catch {
       return;
+    } finally {
+      await handle?.close();
     }
     return;
   }
 
-  const stream = createReadStream(target.filePath, { encoding: 'utf-8' });
+  const stream = createReadStream(target.filePath, { encoding: 'utf-8', fd: handle });
   const reader = createInterface({ input: stream, crlfDelay: Infinity });
   let line = 0;
 
