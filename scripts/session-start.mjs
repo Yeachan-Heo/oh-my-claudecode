@@ -1784,12 +1784,22 @@ async function main() {
       } catch {}
     }
 
-    // Check HUD installation (one-time setup guidance)
+    // Check HUD installation. The reminder is shown once per cause: the marker holds the cause it was shown for, and
+    // a working HUD clears it, so a later breakage is reported again. It is recorded only after the output carries it.
     const hudCheck = await checkHudInstallation();
-    if (!hudCheck.installed) {
-      messages.push(`<system-reminder>
+    const hudReminderMarker = join(configDir, '.omc', 'hud-setup-reminded');
+    let hudReminder = null;
+    if (hudCheck.installed) {
+      try { rmSync(hudReminderMarker, { force: true }); } catch { /* the next session clears it */ }
+    } else {
+      let remindedFor = null;
+      try { remindedFor = readFileSync(hudReminderMarker, 'utf-8'); } catch { /* no reminder shown yet */ }
+      if (remindedFor !== hudCheck.reason) {
+        hudReminder = `<system-reminder>
 [OMC] HUD not configured (${hudCheck.reason}). Run /hud setup then restart Claude Code.
-</system-reminder>`);
+</system-reminder>`;
+        messages.push(hudReminder);
+      }
     }
 
     if (shouldEmitModelRoutingOverride(directory)) {
@@ -2147,6 +2157,12 @@ ${contextText ? cleanBlock(cleanContent.replace(/\r\n/g, '\n')) : cleanContent}
         };
       }
       console.log(JSON.stringify(output));
+      if (hudReminder && additionalContext.includes(hudReminder)) {
+        try {
+          mkdirSync(dirname(hudReminderMarker), { recursive: true });
+          writeFileSync(hudReminderMarker, hudCheck.reason);
+        } catch { /* the reminder repeats next session */ }
+      }
     } else {
       console.log(JSON.stringify({ continue: true, suppressOutput: true }));
     }

@@ -1659,6 +1659,41 @@ ${'- oversized startup guidance\n'.repeat(700)}
     });
   });
 
+  describe('HUD setup reminder', () => {
+    function runHudSession(sessionId: string, budget = 6000): string {
+      const pluginRoot = join(tempDir, 'local-plugin-hud');
+      mkdirSync(join(fakeHome, '.claude'), { recursive: true });
+      mkdirSync(pluginRoot, { recursive: true });
+      writeFileSync(join(pluginRoot, 'package.json'), JSON.stringify({ version: '4.15.4', type: 'module' }));
+      const result = spawnSync(NODE, [SCRIPT_PATH], {
+        input: JSON.stringify({ hook_event_name: 'SessionStart', session_id: sessionId, cwd: fakeProject }),
+        encoding: 'utf-8',
+        env: {
+          ...process.env,
+          HOME: fakeHome,
+          USERPROFILE: fakeHome,
+          CLAUDE_CONFIG_DIR: join(fakeHome, '.claude'),
+          OMC_SESSION_START_CONTEXT_BUDGET: String(budget),
+          CLAUDE_PLUGIN_ROOT: pluginRoot,
+          OMC_NOTIFY: '0',
+        },
+        timeout: 15000,
+      });
+      expect(result.status).toBe(0);
+      return result.stdout;
+    }
+
+    it('shows the HUD setup reminder once, then stays silent in later sessions', () => {
+      expect(runHudSession('hud-reminder-first')).toContain('[OMC] HUD not configured');
+      expect(runHudSession('hud-reminder-second')).not.toContain('[OMC] HUD not configured');
+    });
+
+    it('retries when the context budget omitted the reminder', () => {
+      expect(runHudSession('hud-budget-small', 40)).not.toContain('[OMC] HUD not configured');
+      expect(runHudSession('hud-budget-normal')).toContain('[OMC] HUD not configured');
+    });
+  });
+
   it('shows an npm update from unmanaged 4.15.7 local plugin roots (#3867)', () => {
     const claudeDir = join(fakeHome, '.claude');
     const pluginRoot = join(tempDir, 'local-plugin-4.15.7');
