@@ -40,28 +40,28 @@ const EXPECTED_LINUX: Record<string, number> = {
   UserPromptSubmit: 2,
   SessionStart: 6,
   PreToolUse: 2,
-  PermissionRequest: 2,
+  PermissionRequest: 1,
   PostToolUse: 4,
   PostToolUseFailure: 2,
   SubagentStart: 2,
-  SubagentStop: 4,
-  PreCompact: 6,
-  Stop: 10,
-  SessionEnd: 2,
+  SubagentStop: 2,
+  PreCompact: 5,
+  Stop: 7,
+  SessionEnd: 1,
 };
 
 const EXPECTED_WINDOWS: Record<string, number> = {
   UserPromptSubmit: 2,
   SessionStart: 9,
   PreToolUse: 2,
-  PermissionRequest: 3,
+  PermissionRequest: 1,
   PostToolUse: 4,
   PostToolUseFailure: 3,
   SubagentStart: 3,
-  SubagentStop: 6,
-  PreCompact: 9,
-  Stop: 15,
-  SessionEnd: 2,
+  SubagentStop: 3,
+  PreCompact: 7,
+  Stop: 9,
+  SessionEnd: 1,
 };
 
 // Mirrors the branch order of run.cjs main (Worker, SessionEnd, spawned child). Keep in sync with run.cjs.
