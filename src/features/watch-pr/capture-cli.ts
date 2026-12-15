@@ -6,9 +6,13 @@
  * pipe the output to the existing `cli.ts --status-only` for a verdict.
  */
 import { resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { pathToFileURL } from 'node:url';
+import { isSameEntryRealpath } from '../../utils/entrypoint.js';
+import { hardenWindowsExeSearch } from '../../utils/windows-search.js';
 import { captureGithubObservation, createGhProcessExecutor, type GhTarget } from './github-reader.js';
 import type { WatchObservation } from './snapshots.js';
+
+hardenWindowsExeSearch();
 
 const USAGE =
   'usage: watch-pr-capture --repo <owner/repo> --pr <number> [--pr <number> ...] ' +
@@ -116,5 +120,5 @@ export async function runCaptureCli(
   }
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url))
+if (process.argv[1] && isSameEntryRealpath(pathToFileURL(resolve(process.argv[1])).href, import.meta.url))
   process.exitCode = await runCaptureCli(process.argv.slice(2));

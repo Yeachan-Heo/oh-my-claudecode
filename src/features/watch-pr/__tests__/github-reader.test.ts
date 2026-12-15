@@ -233,6 +233,42 @@ describe('live GitHub watch reader', () => {
     });
   });
 
+  it.each([
+    ['SUCCESS', 'pass', 'clear'],
+    ['ERROR', 'fail', 'blocked'],
+    ['FAILURE', 'fail', 'blocked'],
+  ] as const)('acquires terminal legacy StatusContext %s and applies its verdict', async (state, checkState, verdict) => {
+    const { executor } = transport({
+      view: () => view(7), threads: emptyThreads,
+      rollup: () => rollupPage([statusContext('legacy/deploy', state)]),
+    });
+    const observation = await captureGithubObservation({ targets: [explicit()], mode: 'single', now: () => NOW, executor });
+    expect(observation.snapshots[0]).toMatchObject({
+      checks: { kind: 'available', source: 'graphql-rollup', checks: [{ name: 'legacy/deploy', state: checkState }] },
+    });
+    expect(observeWatchStatus(observation).verdict).toMatchObject({ kind: verdict });
+  });
+
+  it('keeps oversized GraphQL errors typed and retryable through capture and runner', async () => {
+    const { executor } = transport({
+      view: () => view(7), threads: emptyThreads,
+      rollup: () => ({ errors: [{ message: 'x'.repeat(5000) }] }),
+    });
+    const observation = await captureGithubObservation({ targets: [explicit()], mode: 'single', now: () => NOW, executor });
+    const checks = observation.snapshots[0].state === 'open' ? observation.snapshots[0].checks : null;
+    expect(checks).toMatchObject({ kind: 'unavailable', failure: { kind: 'missing-key', retryable: true } });
+    if (checks?.kind !== 'unavailable') throw new Error('expected unavailable checks');
+    expect(checks.failure.detail).toHaveLength(4096);
+
+    const step = await runWatchStep(
+      createWatchRun([target()], 'single', NOW, { intervalSeconds: 10, timeoutSeconds: 600, maxAttempts: 10, maxQueryFailures: 3 }),
+      { reader: createGhWatchReader({ executor, reviewRequired: false }), now: () => NOW },
+    );
+    expect(step).toMatchObject({ kind: 'retry', failure: { kind: 'missing-key', retryable: true } });
+    if (step.kind !== 'retry') throw new Error('expected retryable query failure');
+    expect(step.failure.detail).toHaveLength(4096);
+  });
+
   it('reads a complete paginated rollup', async () => {
     const { executor } = transport({
       view: () => view(7),

@@ -183,7 +183,7 @@ export interface GhWatchReaderOptions extends GhProcessLimits {
 const ReaderQueryError = WatchQueryError;
 
 const firstLine = (value: string): string => value.trim().split(/\r?\n/, 1)[0]?.slice(0, 240) ?? '';
-const clip = (value: string): string => (value.length > MAX_DETAIL ? `${value.slice(0, MAX_DETAIL)}...` : value);
+const clip = (value: string): string => (value.length > MAX_DETAIL ? `${value.slice(0, MAX_DETAIL - 3)}...` : value);
 const raw = (value: unknown): string => {
   try {
     return clip(JSON.stringify(value) ?? String(value));

@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { constants as fsConstants, openSync, closeSync, fstatSync, readSync } from 'node:fs';
-import { fileURLToPath } from 'node:url';
+import { pathToFileURL } from 'node:url';
+import { isSameEntryRealpath } from '../../utils/entrypoint.js';
 import { resolve } from 'node:path';
 import { parseWatchObservation } from './snapshots.js';
 import { observeWatchStatus } from './stack-policy.js';
@@ -49,5 +50,5 @@ export function runWatchStatusCli(args: readonly string[]): number {
   }
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url))
+if (process.argv[1] && isSameEntryRealpath(pathToFileURL(resolve(process.argv[1])).href, import.meta.url))
   process.exitCode = runWatchStatusCli(process.argv.slice(2));
