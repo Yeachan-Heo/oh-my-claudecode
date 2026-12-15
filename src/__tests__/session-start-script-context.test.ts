@@ -1,6 +1,7 @@
 import { describe, expect, it, beforeEach, afterEach } from 'vitest';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { chmodSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync, existsSync, symlinkSync } from 'node:fs';
+import { rm } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -192,8 +193,10 @@ describe('session-start.mjs regression #1386', () => {
     execFileSync('git', ['init', '--quiet', fakeProject], { stdio: 'ignore' });
   });
 
-  afterEach(() => {
-    rmSync(tempDir, { recursive: true, force: true });
+  afterEach(async () => {
+    // Detached session-start children (for example the update-cache refresh)
+    // can still write under tempDir; retry ENOTEMPTY/EBUSY until they exit.
+    await rm(tempDir, { recursive: true, force: true, maxRetries: 40, retryDelay: 25 });
   });
 
   it('does not restore retired ultrawork state', () => {
