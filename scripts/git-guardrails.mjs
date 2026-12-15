@@ -237,11 +237,17 @@ function normalizePowerShell(command, depth = 0, argumentPosition = false) {
       // Keep variable slots in order; leave executable expressions to the walker.
       const quoted = parts.filter(part => ['single', 'double', 'here-single', 'here-double'].includes(part.kind));
       const commaList = parts.some(part => part.kind === 'code' && part.text.includes(','));
-      const elements = (collectsOutput || commaList || isNullVariable(body)) && parts.flatMap(part => {
+      const elements = (collectsOutput || commaList || isNullVariable(body)) && parts.flatMap((part, index) => {
         if (part.kind !== 'code') return [part];
         // Paired backticks are literal; only an unpaired one continues a line.
         const code = part.text.replace(/``|`(?:\r\n?|\n)/g, token => token === '``' ? token : '');
-        return code.split(/[\s,;]+/).filter(Boolean);
+        // Casting a quoted string to string preserves its native argument.
+        // Don't discard casts on executable expressions or unknown values.
+        const next = parts[index + 1];
+        const data = next?.closed && (next.kind === 'single' || next.kind === 'double')
+          ? code.replace(/(^|[,;\r\n])[ \t]*\[(?:System\.)?String\][ \t]*$/i, '$1')
+          : code;
+        return data.split(/[\s,;]+/).filter(Boolean);
       });
       if (elements && elements.every(item => typeof item !== 'string' || arrayReference.test(item))) {
         // Native binding omits nulls, but not quoted strings or unknown variables.

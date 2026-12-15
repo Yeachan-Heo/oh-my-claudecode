@@ -926,7 +926,9 @@ export function tokenizePowerShell(src, splitGroups = false, arrayBody = false) 
     const prefixed = (c === '@' || c === '$') && s[i + 1] === '(';
     const previous = i === continuedTo ? beforeContinuation : s[i - 1];
     const arrayElement = arrayBody && (!previous || /[,;\r\n]/.test(previous));
-    if (splitGroups && (prefixed || (c === '(' && (arrayElement || /[ \t&]/.test(previous))))) {
+    const compactForeach = splitGroups && c === '(' && s.slice(i - 7, i).toLowerCase() === 'foreach'
+      && /(?:^|[;{}\n])\s*$/.test(s.slice(0, i - 7));
+    if (splitGroups && (prefixed || (c === '(' && (compactForeach || arrayElement || /[ \t&]/.test(previous))))) {
       const end = subexprEnd(i + (prefixed ? 2 : 1), 1);
       if (s[end - 1] === ')') {
         flushCode(i);
@@ -959,7 +961,11 @@ export function tokenizePowerShell(src, splitGroups = false, arrayBody = false) 
   return segs;
 }
 
-const target = /[ \t]*(?:\[[\p{L}\p{Nd}_.+]+(?:\[,*\])?\][ \t]*)*\$(?:[\p{L}\p{Nd}_:]+|\{[^{}\\`]+\})(?:\.[\p{L}\p{Nd}_]+|\[[ \t]*(?:-?\d+|\$[\p{L}\p{Nd}_:]+)[ \t]*\])*[ \t]*/u.source;
+// Only consume data operands; executable substitutions must reach the walker.
+const indexOperand = /(?:-?\d+|\$[\p{L}\p{Nd}_:]+)/u.source;
+const indexExpression = String.raw`\[[ \t]*${indexOperand}(?:[ \t]*[+*/%-][ \t]*${indexOperand})*[ \t]*\]`;
+const targetRoot = /[ \t]*(?:\[[\p{L}\p{Nd}_.+]+(?:\[,*\])?\][ \t]*)*\$(?:[\p{L}\p{Nd}_:]+|\{[^{}\\`]+\})/u.source;
+const target = String.raw`${targetRoot}(?:\.[\p{L}\p{Nd}_]+|${indexExpression})*[ \t]*`;
 export const powerShellAssignment = String.raw`(^|[;(\n])(?:${target}(?:,${target})*(?:[+*/%-]|\?\?)?=)+`;
 const endsAssignment = new RegExp(`${powerShellAssignment}[ \\t]*$`, 'u');
 
