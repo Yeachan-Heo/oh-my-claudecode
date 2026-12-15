@@ -1656,6 +1656,17 @@ def windows_literal_entries(command, env, recovered, search=()):
     directories = dict.fromkeys(search)
     for value in env.get('PATH', []):
         directories.update(dict.fromkeys(d for d in path_entries(value) if os.path.isabs(d)))
+    # Check output joins directly: unrelated arguments can consume the entire
+    # budget before the script name is reached in the Cartesian product.
+    bare = {os.path.normcase(w) for w in words if w and not os.path.dirname(w) and not is_operator(w)}
+    roots = {os.path.normcase(os.path.normpath(d)) for d in directories}
+    for _, path in written_files():
+        directory, name = os.path.split(os.path.normcase(os.path.normpath(path)))
+        if name in bare and directory in roots and path not in recovered:
+            recovered.add(path)
+            yield OTHER_PROGRAM, path
+            if len(recovered) >= MAX_COMMAND_PROGRAMS:
+                return
     for word in words:
         if word and not os.path.dirname(word) and not is_operator(word):
             for directory in directories:
@@ -1735,6 +1746,8 @@ def registered_runtime_files():
                     found.extend(windows_literal_entries(scan_text, env, recovered, e.search))
             except ScanIncomplete as e:
                 found += unread_entries(f'{e}: {command[:60]}', command)
+                if os.name == 'nt':
+                    found.extend(windows_literal_entries(scan_text, env, recovered))
             except Exception:
                 continue   # one command that cannot be read must not hide the others
     except Exception as e:
