@@ -459,12 +459,13 @@ const MULTILINGUAL_HELP_REQUEST_PATTERN =
   /(?:알려\s?줘|알려줄래|설명해\s?줘|뭐야|뭔데|어떻게\s*(?:써|쓰|사용)|教えて|説明して|って何|如何使用|怎(?:么|樣)用|是什么|什么是|(?:(?:请|請)\s*(?:解释|解釋|說明|说明)|(?:解释|解釋|說明|说明)(?:一下|下|如何|怎么|怎麼|怎样|怎樣))|คืออะไร|ใช้(?:งาน)?ยังไง|ใช้(?:งาน)?อย่างไร)/u;
 const ENGLISH_HELP_REQUEST_PATTERN =
   /\b(?:what(?:'s|\s+is)|what\s+are|how\s+(?:to|do\s+i)\s+use|explain|describe|tell\s+me\s+about)\b/iu;
+// Drive prefixes and timestamps contain colons that don't introduce payloads.
+const OMC_RU_PAYLOAD_COLON = /：|(?!(?<=\d):\d)(?!(?<=\b[a-z]):[\\/]):/iu;
 function hasGoverningReferenceRequest(text) {
   // A translation header can introduce quoted instructions or a localization task.
   if (/^\s*(?:пожалуйста[, ]+)?переведи(?:те)?(?=\s*[:：]|\s+(?:на|с|это|эту|этот|следующую|текст|фразу|пример|инструкцию|команду|сообщение)(?!\p{L}))/iu.test(text)) return true;
   // Conjunctions inside an explanation's colon-delimited payload remain governed.
-  // A drive prefix (C:\logs or C:/logs) is not a payload delimiter.
-  const colon = text.search(/：|(?<!\b[a-z]):|:(?![\\/])/iu);
+  const colon = text.search(OMC_RU_PAYLOAD_COLON);
   if (colon >= 0 && hasEnglishHelpOrRewrite(text.slice(0, colon))) return true;
   const clauses = text.split(/\b(?:and(?:\s+then)?|then)\s+(?=[а-яё])/iu);
   const last = clauses.at(-1);
@@ -998,7 +999,7 @@ function isInformationalKeywordContext(text, position, keywordLength, keywordTex
     const before = masked.slice(clause.from, lineOffset).toLowerCase();
     const start = clause.from;
     for (const join of before.matchAll(/(?:,\s*(?:(?:а|и)\s+)?(?:затем|потом)\s+|(?<!\p{L})(?:а|и)\s+(?:(?:затем|потом)\s+)?)/gu)) {
-      const header = before.slice(0, join.index).split(/：|(?<!\b[a-z]):|:(?![\\/])/u, 1)[0];
+      const header = before.slice(0, join.index).split(OMC_RU_PAYLOAD_COLON, 1)[0];
       if (header.length < join.index && (hasGoverningReferenceRequest(header) ||
           /(?<!\p{L})(?:объясни|расскажи)(?:те)?(?!\p{L})/u.test(header))) break;
       const next = join.index + join[0].length;
@@ -1133,7 +1134,8 @@ function isInformationalKeywordContext(text, position, keywordLength, keywordTex
     // An explanation can mention "npm run build". Only help preceding this
     // keyword in the same clause or its immediate header overrides the shortcut.
     const prefix = clause && masked.slice(clause.from, lineOffset);
-    const header = clause?.from === 0 && lineBounds.start > 0
+    const startsPayload = clause && (clause.from === 0 || /^\s*\d+\.\s*$/u.test(masked.slice(0, clause.from)));
+    const header = startsPayload && lineBounds.start > 0
       ? text.slice(Math.max(0, lineBounds.start - OMC_RU_SPAN_LIMIT), lineBounds.start - 1).split('\n').pop().trimEnd()
       : '';
     if (prefix && russianActivation && (hasGoverningReferenceRequest(prefix) ||
@@ -1153,8 +1155,8 @@ function isInformationalKeywordContext(text, position, keywordLength, keywordTex
     // A trailing Russian report request doesn't turn English work into help.
     if (russianHelp && hasActivationIntent) {
       // The Russian question can be the object of an English task.
-      const taskVerb = masked.slice(lineOffset + keywordLength, clause.to).match(/^\s*to\s+(\w+)/iu)?.[1];
-      if (taskVerb && TASK_ACTION_VERB_PATTERN.test(taskVerb) &&
+      const task = masked.slice(lineOffset + keywordLength, clause.to).match(/^\s*to(\s+.*)$/iu)?.[1];
+      if (task && AUTOPILOT_COMMAND_AFTER.test(task) &&
           (AUTOPILOT_REQUEST_START.test(prefix) || prefix.trimStart().search(AUTOPILOT_ACTIVATION_BEFORE) === 0) &&
           !ENGLISH_HELP_REQUEST_PATTERN.test(prefix) &&
           hasEnglishActivation(masked.slice(clause.from, lineOffset + keywordLength), keywordText)) return false;
