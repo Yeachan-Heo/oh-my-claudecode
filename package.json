@@ -65,6 +65,7 @@
     "dev": "tsc --watch",
     "dev:full": "concurrently --names \"tsc,cli,mcp,skill-bridge,runtime,team\" \"tsc --watch\" \"node scripts/build-cli.mjs --watch\" \"node scripts/build-mcp-server.mjs --watch\" \"node scripts/build-skill-bridge.mjs --watch\" \"node scripts/build-runtime-cli.mjs --watch\" \"node scripts/build-team-server.mjs --watch\"",
     "start": "node dist/index.js",
+    "pretest": "node --test tests/native-fusion/capabilities.test.mjs tests/native-resync/upstream-resync.test.mjs tests/native-fusion/map.test.mjs",
     "test": "vitest --exclude \"tests/perf/**\"",
     "bench:prompts": "tsx benchmarks/run-all.ts",
     "bench:prompts:save": "tsx benchmarks/run-all.ts --save-baseline",
