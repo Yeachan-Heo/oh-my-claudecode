@@ -297,7 +297,7 @@ omc config-stop-callback discord --clear-tags
 - **[Полный справочник](docs/REFERENCE.md)** — Полная документация по функциям
 - **[Мониторинг производительности](docs/PERFORMANCE-MONITORING.md)** — Отслеживание агентов, отладка и оптимизация
 - **[Веб-сайт](https://yeachan-heo.github.io/oh-my-claudecode-website)** — Интерактивные руководства и примеры
-- **[Руководство по миграции](docs/MIGRATION.md)** — Обновление с v2.x
+- **[Руководство по миграции](docs/MIGRATION.md)** — Обновление с v4.x
 - **[Архитектура](docs/ARCHITECTURE.md)** — Как это работает под капотом
 
 ---

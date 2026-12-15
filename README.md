@@ -374,6 +374,7 @@ cd ../repo-B && omc ultragoal create-goals --auto-plan-id --brief "..."
 
 See [Multi-repo workspaces in REFERENCE.md](docs/REFERENCE.md#multi-repo-workspaces-with-omc-workspace) for resolution order, `OMC_STATE_DIR`, and workspace identifier options.
 
+
 ## Utilities
 
 ### Provider Advisor (`omc ask` / `/ask`)
@@ -463,6 +464,8 @@ Jev decides skill triggering, model routing, loop continuation, context pruning,
 ### Notification Tags (Telegram/Discord/Slack)
 
 You can configure who gets tagged when stop callbacks send session summaries.
+
+> Deprecated: `omc config-stop-callback` without `--profile` has no replacement command and will be removed in the next major release. Named profiles (`--profile`) are not deprecated.
 
 ```bash
 # Set/replace tag list
@@ -562,7 +565,7 @@ See `scripts/openclaw-gateway-demo.mjs` for a reference gateway that relays Open
 - **[Release Notes](https://yeachan-heo.github.io/oh-my-claudecode-website/docs/#release-notes)** - What's new in each version
 - **[Website](https://yeachan-heo.github.io/oh-my-claudecode-website)** - Interactive guides and examples
 - **[Five-hour limit guard](tools/five-hour-guard/README.md)** - Opt-in tool for many sessions on one Claude subscription: pauses tool calls near the five-hour limit and resumes at the reset (not installed by default)
-- **[Migration Guide](docs/MIGRATION.md)** - Upgrade from v2.x
+- **[Migration Guide](docs/MIGRATION.md)** - Upgrade from v4.x
 - **[Architecture](docs/ARCHITECTURE.md)** - How it works under the hood
 - **[Performance Monitoring](docs/PERFORMANCE-MONITORING.md)** - Agent tracking, debugging, and optimization
 - **[Model × Agent Compatibility Matrix](docs/agents/model-compatibility.md)** - Which model to pair with each agent (premium / balanced / budget presets)
