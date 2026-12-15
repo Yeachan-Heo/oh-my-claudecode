@@ -18,7 +18,7 @@ If you're new to Oh My ClaudeCode (OMC), follow the steps below in order.
 
 - [Claude Code](https://docs.anthropic.com/claude-code) must be installed
 - Claude Max/Pro subscription or an Anthropic API key is required
-- [Node.js](https://nodejs.org/) 20 through 26 (see `engines` in `package.json`)
+- [Node.js](https://nodejs.org/) 20, 22, 23, 24, 25, or 26 (see `engines` in `package.json`)
 - `jq` (needed by `/omc-setup`)
 - `git`: run inside a git repository, or in a directory with an `.omc-workspace` marker; without one, SessionStart skips its state setup
 
@@ -79,7 +79,7 @@ After installation, run this in Claude Code:
 |------|-------------|
 | Claude Code | Must be installed |
 | Authentication | Claude Max/Pro subscription or `ANTHROPIC_API_KEY` environment variable |
-| Node.js | 20 through 26 (see `engines` in `package.json`) |
+| Node.js | 20, 22, 23, 24, 25, or 26 (see `engines` in `package.json`) |
 | jq | Needed by `/omc-setup` |
 | git | Run inside a git repository, or in a directory with an `.omc-workspace` marker |
 

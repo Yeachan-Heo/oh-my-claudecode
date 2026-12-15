@@ -28,7 +28,7 @@ _Don't learn Claude Code. Just use OMC._
 
 - [Claude Code](https://docs.anthropic.com/claude-code) CLI
 - Claude Max/Pro subscription OR Anthropic API key
-- [Node.js](https://nodejs.org/) 20 through 26 (see `engines` in `package.json`)
+- [Node.js](https://nodejs.org/) 20, 22, 23, 24, 25, or 26 (see `engines` in `package.json`)
 - `jq` (needed by `/omc-setup`)
 - `git`: run inside a git repository, or in a directory with an `.omc-workspace` marker; without one, SessionStart skips its state setup
 

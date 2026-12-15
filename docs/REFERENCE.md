@@ -67,7 +67,7 @@ The npm package exposes both `oh-my-claudecode` and `omc`; examples prefer `omc`
 - One of:
   - **Claude Max/Pro subscription** (recommended for individuals)
   - **Anthropic API key** (`ANTHROPIC_API_KEY` environment variable)
-- [Node.js](https://nodejs.org/) 20 through 26 (see `engines` in `package.json`)
+- [Node.js](https://nodejs.org/) 20, 22, 23, 24, 25, or 26 (see `engines` in `package.json`)
 - `jq` (needed by `/omc-setup`)
 - `git`: run inside a git repository, or in a directory with an `.omc-workspace` marker; without one, SessionStart skips its state setup
 
