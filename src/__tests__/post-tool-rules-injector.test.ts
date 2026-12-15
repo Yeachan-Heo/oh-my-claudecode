@@ -124,6 +124,42 @@ it('retries undelivered rules after termination during directory I/O', () => {
   }
 });
 
+it('packs sanitized rules within the registered Worker deadline and advances the cache', () => {
+  const root = mkdtempSync(join(tmpdir(), 'rules-worker-'));
+  try {
+    const rules = join(root, '.claude', 'rules');
+    mkdirSync(rules, { recursive: true });
+    writeFileSync(join(root, '.git'), 'gitdir: placeholder');
+    const file = join(root, 'target.ts');
+    writeFileSync(file, '');
+    for (let i = 0; i < 1000; i++) {
+      writeFileSync(join(rules, `rule-${i}.md`), `---\nalwaysApply: true\n---\nInstruction ${i}.`);
+    }
+    const read = () => {
+      const output = execFileSync(NODE, [join(REPO_ROOT, 'scripts', 'run.cjs'), SCRIPT_PATH], {
+        cwd: root,
+        input: JSON.stringify({ cwd: root, session_id: 'many-rules', tool_name: 'Read', tool_input: { file_path: file } }),
+        encoding: 'utf8',
+        env: {
+          ...process.env, HOME: root, USERPROFILE: root, CLAUDE_CONFIG_DIR: join(root, 'config'),
+          CLAUDE_PLUGIN_ROOT: REPO_ROOT, OMC_CONTEXT_TEXT_SANITIZE: '1',
+        },
+      });
+      const text = JSON.parse(output).hookSpecificOutput.additionalContext;
+      expect(text.length).toBeLessThanOrEqual(9000);
+      expect(text).toContain('not injected');
+      return text.match(/Instruction \d+\./g) as string[];
+    };
+    const first = read();
+    expect(first.length).toBeGreaterThan(0);
+    const second = read();
+    expect(second.length).toBeGreaterThan(0);
+    expect(second.some(rule => first.includes(rule))).toBe(false);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}, 15000);
+
 describe('post-tool-rules-injector.mjs skip guards (DISABLE_OMC / OMC_SKIP_HOOKS)', () => {
   // A payload with a file_path drives the hook into its rules-processing path, so a
   // hook that ignores the kill switch would NOT emit the bare `{ continue: true }`

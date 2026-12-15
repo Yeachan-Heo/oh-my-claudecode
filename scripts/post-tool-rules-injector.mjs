@@ -78,15 +78,24 @@ async function rulesContextFor({ toolName, filePath, sessionId, cwd }, maxChars)
     }
   }
   // Packing measures even an empty cache hit. Only discover identifiers for nonempty output.
-  let names;
+  // Only identifiers that change when escaped affect rendering. Filter once,
+  // rather than searching every candidate prefix for every discovered path.
+  let escapedNames;
+  const identifiers = () => escapedNames ??= [...new Set(ruleNames())]
+    .filter(name => sanitize.escapeIdentifier(name) !== name);
   const render = text => {
     if (!sanitize || !text) return text;
-    names ??= ruleNames();
-    return sanitize.cleanTextBlockKeeping(text, names);
+    return sanitize.cleanTextBlockKeeping(text, identifiers());
+  };
+  const measure = text => {
+    if (!sanitize || !text) return text.length;
+    // Plain ASCII cleaning preserves length except for structure markers.
+    if (!identifiers().length && !/[<\u0080-\uFFFF]/.test(text)) return text.length;
+    return render(text).length;
   };
   let commit;
   const rulesText = hook.processToolExecution(toolName, filePath, sessionId, maxChars,
-    text => render(text).length, save => { commit = save; });
+    measure, save => { commit = save; });
   return rulesText ? { text: render(rulesText), commit } : null;
 }
 
