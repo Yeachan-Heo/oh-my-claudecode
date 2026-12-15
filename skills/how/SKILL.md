@@ -1,6 +1,6 @@
 ---
 name: how
-description: "Walk through how a subsystem works — one read-only explainer pass, presented as a layered walkthrough a senior engineer could onboard from. For \"how does X work\", onboarding on unfamiliar code, or before changing a subsystem you cannot yet explain."
+description: "Explain how a subsystem works in one read-only walkthrough. For onboarding, answering how X works, or preparing to change unfamiliar code."
 aliases: []
 metadata:
   credits:
@@ -25,8 +25,7 @@ permissions. If delegation is unavailable or forbidden, report the delegation
 gap instead of substituting a lead-written answer.
 
 1. **Explain**: dispatch one `oh-my-claudecode:architect` subagent in
-   **explanation mode** -- the existing read-only role from the agent
-   registry, not a second role -- and let it explore and explain in one
+   **explanation mode**. Let this read-only agent explore and explain in one
    pass. Give it the user's question, the output shape below, and this
    brief:
 
@@ -35,7 +34,7 @@ gap instead of substituting a lead-written answer.
 > pass so they can build a solid mental model and start working
 > confidently. Read-only access: Do not edit files, delegate further, or
 > run state-changing commands. Return the complete explanation in your
-> final response, with file:line citations, uncertainty, and any coverage
+> final response, with `file:line` citations, uncertainty, and any coverage
 > gaps, rather than a search map or design review.
 
 2. Present the subagent's explanation. Light edits for clarity or
