@@ -665,7 +665,7 @@ describe('Contract 11: SessionEnd hooks are async (issue #3240)', () => {
     }
   });
 
-  it('keeps both SessionEnd scripts on the direct asynchronous run.cjs path', () => {
+  it('keeps the SessionEnd script on the direct asynchronous run.cjs path', () => {
     if (!existsSync(HOOKS_JSON_PATH)) return;
 
     const hooksJson = JSON.parse(readFileSync(HOOKS_JSON_PATH, 'utf-8')) as {
@@ -676,7 +676,7 @@ describe('Contract 11: SessionEnd hooks are async (issue #3240)', () => {
       .filter(hook => hook.type === 'command')
       .map(hook => [hook.command, ...((hook as { args?: string[] }).args ?? [])].join(' '));
     expect(texts).toContain('node ${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs ${CLAUDE_PLUGIN_ROOT}/scripts/session-end.mjs');
-    expect(texts).toContain('node ${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs ${CLAUDE_PLUGIN_ROOT}/scripts/wiki-session-end.mjs');
+    expect(texts).toHaveLength(1);
   });
 
   it('non-SessionEnd hooks do not unconditionally carry async:true', () => {

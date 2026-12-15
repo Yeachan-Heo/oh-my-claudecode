@@ -40,6 +40,7 @@ export function isValidFilePath(filePath: string): boolean {
 // AUTO-FORMAT PATTERN
 // =============================================================================
 
+/** @deprecated no replacement; removal in the next major */
 export interface FormatConfig {
   /** File extensions to format */
   extensions: string[];
@@ -65,6 +66,7 @@ const DEFAULT_FORMATTERS: Record<string, string> = {
 
 /**
  * Get formatter command for a file extension
+ * @deprecated no replacement; removal in the next major
  */
 export function getFormatter(ext: string): string | null {
   return DEFAULT_FORMATTERS[ext] || null;
@@ -72,6 +74,7 @@ export function getFormatter(ext: string): string | null {
 
 /**
  * Check if a formatter is available
+ * @deprecated no replacement; removal in the next major
  */
 export function isFormatterAvailable(command: string): boolean {
   const binary = command.split(' ')[0];
@@ -82,6 +85,7 @@ export function isFormatterAvailable(command: string): boolean {
 
 /**
  * Format a file using the appropriate formatter
+ * @deprecated no replacement; removal in the next major
  */
 export function formatFile(filePath: string): { success: boolean; message: string } {
   // Validate file path for security
@@ -113,6 +117,7 @@ export function formatFile(filePath: string): { success: boolean; message: strin
 // LINT VALIDATION PATTERN
 // =============================================================================
 
+/** @deprecated no replacement; removal in the next major */
 export interface LintConfig {
   /** Lint command to run */
   command: string;
@@ -134,6 +139,7 @@ const DEFAULT_LINTERS: Record<string, string> = {
 
 /**
  * Get linter command for a file extension
+ * @deprecated no replacement; removal in the next major
  */
 export function getLinter(ext: string): string | null {
   return DEFAULT_LINTERS[ext] || null;
@@ -141,6 +147,7 @@ export function getLinter(ext: string): string | null {
 
 /**
  * Run linter on a file
+ * @deprecated no replacement; removal in the next major
  */
 export function lintFile(filePath: string): { success: boolean; message: string } {
   // Validate file path for security
@@ -175,6 +182,7 @@ export function lintFile(filePath: string): { success: boolean; message: string 
 // COMMIT MESSAGE VALIDATION PATTERN
 // =============================================================================
 
+/** @deprecated no replacement; removal in the next major */
 export interface CommitConfig {
   /** Conventional commit types allowed */
   types: string[];
@@ -204,6 +212,7 @@ const CONVENTIONAL_COMMIT_REGEX = /^(feat|fix|docs|style|refactor|perf|test|buil
 
 /**
  * Validate a commit message against conventional commit format
+ * @deprecated no replacement; removal in the next major
  */
 export function validateCommitMessage(
   message: string,
@@ -263,6 +272,7 @@ export function validateCommitMessage(
 
 /**
  * Run TypeScript type checking
+ * @deprecated no replacement; removal in the next major
  */
 export function runTypeCheck(directory: string): { success: boolean; message: string } {
   const tsconfigPath = join(directory, 'tsconfig.json');
@@ -295,6 +305,7 @@ export function runTypeCheck(directory: string): { success: boolean; message: st
 
 /**
  * Detect and run tests for a project
+ * @deprecated no replacement; removal in the next major
  */
 export function runTests(directory: string): { success: boolean; message: string } {
   const packageJsonPath = join(directory, 'package.json');
@@ -336,6 +347,7 @@ export function runTests(directory: string): { success: boolean; message: string
 
 /**
  * Run project-level lint checks
+ * @deprecated no replacement; removal in the next major
  */
 export function runLint(directory: string): { success: boolean; message: string } {
   const packageJsonPath = join(directory, 'package.json');
@@ -369,6 +381,7 @@ export function runLint(directory: string): { success: boolean; message: string 
 // PRE-COMMIT VALIDATION HOOK
 // =============================================================================
 
+/** @deprecated no replacement; removal in the next major */
 export interface PreCommitResult {
   canCommit: boolean;
   checks: Array<{
@@ -380,6 +393,7 @@ export interface PreCommitResult {
 
 /**
  * Run all pre-commit checks
+ * @deprecated no replacement; removal in the next major
  */
 export function runPreCommitChecks(
   directory: string,
@@ -433,6 +447,7 @@ export function runPreCommitChecks(
 
 /**
  * Generate pre-commit check reminder message
+ * @deprecated no replacement; removal in the next major
  */
 export function getPreCommitReminderMessage(result: PreCommitResult): string {
   if (result.canCommit) {
@@ -459,6 +474,7 @@ Please fix these issues before committing.
 
 /**
  * Generate auto-format reminder message
+ * @deprecated no replacement; removal in the next major
  */
 export function getAutoFormatMessage(filePath: string, result: { success: boolean; message: string }): string {
   if (result.success) {

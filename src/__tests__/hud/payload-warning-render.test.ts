@@ -22,7 +22,6 @@ function baseContext(payloadBytes?: number): HudRenderContext {
     contextPercent: 32,
     modelName: "Claude Opus",
     ralph: null,
-    ultrawork: null,
     prd: null,
     autopilot: null,
     activeAgents: [],

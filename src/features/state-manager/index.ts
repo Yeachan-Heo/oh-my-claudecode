@@ -9,13 +9,12 @@
  * - Type-safe read/write operations
  * - Auto-create directories
  * - Legacy location support (for migration)
- * - State cleanup utilities
  */
 
 import * as fs from "fs";
 import * as path from "path";
 import { atomicWriteJsonSync } from "../../lib/atomic-write.js";
-import { getWorktreeRoot, getOmcRoot } from "../../lib/worktree-paths.js";
+import { getWorktreeRoot } from "../../lib/worktree-paths.js";
 import { getLegacyOmcPath } from "../../utils/paths.js";
 import { GLOBAL_STATE_DIR, getLocalStateDir } from "./state-paths.js";
 import {
@@ -27,16 +26,11 @@ import {
   StateMigrationResult,
   StateFileInfo,
   ListStatesOptions,
-  CleanupOptions,
-  CleanupResult,
   StateData,
   DEFAULT_STATE_CONFIG,
 } from "./types.js";
 
-export { cleanupOrphanedStates, listStates } from "./list-cleanup.js";
-
-/** Maximum age for state files before they are considered stale (4 hours) */
-const MAX_STATE_AGE_MS = 4 * 60 * 60 * 1000;
+export { listStates } from "./list-cleanup.js";
 
 // Read cache: avoids re-reading unchanged state files within TTL
 const STATE_CACHE_TTL_MS = 5_000; // 5 seconds
@@ -396,139 +390,6 @@ export function migrateState(
   };
 }
 
-/**
- * Determine whether a state's metadata indicates staleness.
- *
- * A state is stale when **both** `updatedAt` and `heartbeatAt` (if present)
- * are older than `maxAgeMs`.  If either timestamp is recent the state is
- * considered alive — this allows long-running workflows that send heartbeats
- * to survive the stale-check.
- */
-export function isStateStale(
-  meta: { updatedAt?: string; heartbeatAt?: string },
-  now: number,
-  maxAgeMs: number,
-): boolean {
-  const updatedAt = meta.updatedAt
-    ? new Date(meta.updatedAt).getTime()
-    : undefined;
-  const heartbeatAt = meta.heartbeatAt
-    ? new Date(meta.heartbeatAt).getTime()
-    : undefined;
-
-  // If updatedAt is recent, not stale
-  if (updatedAt && !isNaN(updatedAt) && now - updatedAt <= maxAgeMs) {
-    return false;
-  }
-
-  // If heartbeatAt is recent, not stale
-  if (heartbeatAt && !isNaN(heartbeatAt) && now - heartbeatAt <= maxAgeMs) {
-    return false;
-  }
-
-  // At least one timestamp must exist and be parseable to declare staleness
-  const hasValidTimestamp =
-    (updatedAt !== undefined && !isNaN(updatedAt)) ||
-    (heartbeatAt !== undefined && !isNaN(heartbeatAt));
-
-  return hasValidTimestamp;
-}
-
-/**
- * Scan all state files in a directory and mark stale ones as inactive.
- *
- * A state is considered stale if both `_meta.updatedAt` and
- * `_meta.heartbeatAt` are older than `maxAgeMs` (defaults to
- * MAX_STATE_AGE_MS = 4 hours).  States with a recent heartbeat are
- * skipped so that long-running workflows are not killed prematurely.
- *
- * This is the **only** place that deactivates stale states — the read
- * path (`readState`) is a pure read with no side-effects.
- *
- * @returns Number of states that were marked inactive.
- */
-export function cleanupStaleStates(
-  directory?: string,
-  maxAgeMs: number = MAX_STATE_AGE_MS,
-): number {
-  const stateDir = directory
-    ? path.join(getOmcRoot(directory), "state")
-    : getLocalStateDir();
-
-  if (!fs.existsSync(stateDir)) return 0;
-
-  let cleaned = 0;
-  const now = Date.now();
-
-  // Helper: scan JSON files in a directory and mark stale active states inactive
-  const scanDir = (dir: string): void => {
-    try {
-      const files = fs.readdirSync(dir);
-      for (const file of files) {
-        if (!file.endsWith(".json")) continue;
-
-        const filePath = path.join(dir, file);
-        try {
-          const content = fs.readFileSync(filePath, "utf-8");
-          const data = JSON.parse(content) as Record<string, unknown>;
-
-          if (data.active !== true) continue;
-
-          const meta =
-            (data._meta as Record<string, unknown> | undefined) ?? {};
-
-          if (
-            isStateStale(
-              meta as { updatedAt?: string; heartbeatAt?: string },
-              now,
-              maxAgeMs,
-            )
-          ) {
-            console.warn(
-              `[state-manager] cleanupStaleStates: marking "${file}" inactive (last updated ${meta.updatedAt ?? "unknown"})`,
-            );
-            data.active = false;
-            // Invalidate cache for this path
-            stateCache.delete(filePath);
-            try {
-              atomicWriteJsonSync(filePath, data);
-              cleaned++;
-            } catch {
-              /* best-effort */
-            }
-          }
-        } catch {
-          // Skip files that can't be read/parsed
-        }
-      }
-    } catch {
-      // Directory read error
-    }
-  };
-
-  // Scan top-level state files (.omc/state/*.json)
-  scanDir(stateDir);
-
-  // Scan session directories (.omc/state/sessions/*/*.json)
-  const sessionsDir = path.join(stateDir, "sessions");
-  if (fs.existsSync(sessionsDir)) {
-    try {
-      const sessionEntries = fs.readdirSync(sessionsDir, {
-        withFileTypes: true,
-      });
-      for (const entry of sessionEntries) {
-        if (entry.isDirectory()) {
-          scanDir(path.join(sessionsDir, entry.name));
-        }
-      }
-    } catch {
-      // Sessions directory read error
-    }
-  }
-
-  return cleaned;
-}
-
 // File locking for atomic read-modify-write operations
 const LOCK_STALE_MS = 30_000; // locks older than 30s are considered stale
 const LOCK_TIMEOUT_MS = 5_000; // max time to wait for lock acquisition
@@ -673,8 +534,6 @@ export type {
   StateMigrationResult,
   StateFileInfo,
   ListStatesOptions,
-  CleanupOptions,
-  CleanupResult,
   StateData,
 };
 

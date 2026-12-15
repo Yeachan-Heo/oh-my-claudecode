@@ -101,14 +101,9 @@ describe('OMC_DISABLE_TOOLS', () => {
         expect(result.has(TOOL_CATEGORIES.INTEROP)).toBe(true);
       });
 
-      it('accepts codex group (reserved, no tools in t server)', () => {
-        const result = parseDisabledGroups('codex');
-        expect(result.has(TOOL_CATEGORIES.CODEX)).toBe(true);
-      });
-
-      it('accepts gemini group (reserved, no tools in t server)', () => {
-        const result = parseDisabledGroups('gemini');
-        expect(result.has(TOOL_CATEGORIES.GEMINI)).toBe(true);
+      it('ignores retired tool-less group names without error', () => {
+        const result = parseDisabledGroups('codex,gemini,antigravity');
+        expect(result.size).toBe(0);
       });
     });
 
@@ -121,12 +116,10 @@ describe('OMC_DISABLE_TOOLS', () => {
       });
 
       it('disables all issue-722 specified groups', () => {
-        const result = parseDisabledGroups('lsp,ast,python-repl,gemini,codex,trace,state,notepad,project-memory');
+        const result = parseDisabledGroups('lsp,ast,python-repl,trace,state,notepad,project-memory');
         expect(result.has(TOOL_CATEGORIES.LSP)).toBe(true);
         expect(result.has(TOOL_CATEGORIES.AST)).toBe(true);
         expect(result.has(TOOL_CATEGORIES.PYTHON)).toBe(true);
-        expect(result.has(TOOL_CATEGORIES.GEMINI)).toBe(true);
-        expect(result.has(TOOL_CATEGORIES.CODEX)).toBe(true);
         expect(result.has(TOOL_CATEGORIES.TRACE)).toBe(true);
         expect(result.has(TOOL_CATEGORIES.STATE)).toBe(true);
         expect(result.has(TOOL_CATEGORIES.NOTEPAD)).toBe(true);
@@ -195,7 +188,7 @@ describe('OMC_DISABLE_TOOLS', () => {
 
   describe('DISABLE_TOOLS_GROUP_MAP', () => {
     it('contains all issue-722 specified group names', () => {
-      const requiredGroups = ['lsp', 'ast', 'python-repl', 'gemini', 'codex', 'trace', 'state', 'notepad', 'project-memory', 'interop'];
+      const requiredGroups = ['lsp', 'ast', 'python-repl', 'trace', 'state', 'notepad', 'project-memory', 'interop'];
       for (const group of requiredGroups) {
         expect(DISABLE_TOOLS_GROUP_MAP).toHaveProperty(group);
       }

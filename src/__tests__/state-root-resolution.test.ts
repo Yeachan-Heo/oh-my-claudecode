@@ -700,7 +700,7 @@ describe('OMC_STATE_DIR state-root resolution (issue #2532)', () => {
 
 /**
  * Regression tests for issue #4033: the inline state-root fallbacks in
- * scripts/lib/state-root.{mjs,cjs} and templates/hooks/lib/state-root.mjs
+ * scripts/lib/state-root.{mjs,cjs}
  * classify "not a git repository" by matching git's English stderr. Without
  * LC_ALL=C on the spawn, a non-English shell makes probeGitRoot() throw
  * instead of returning null, and every caller that awaits it dies silently.
@@ -713,7 +713,6 @@ describe('state-root inline fallback — locale independence (#4033)', () => {
   const STATE_ROOT_COPIES = [
     join(REPO_ROOT, 'scripts', 'lib', 'state-root.mjs'),
     join(REPO_ROOT, 'scripts', 'lib', 'state-root.cjs'),
-    join(REPO_ROOT, 'templates', 'hooks', 'lib', 'state-root.mjs'),
   ];
 
   let shimDir: string;
