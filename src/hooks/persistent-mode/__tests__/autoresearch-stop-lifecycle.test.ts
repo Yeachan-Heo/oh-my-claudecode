@@ -7,6 +7,7 @@ import { checkPersistentModes } from '../index.js';
 import type { StopContext } from '../../todo-continuation/index.js';
 import { provisionStandaloneStateLockBridge } from '../../../installer/index.js';
 import { resolveSessionStatePaths } from '../../../lib/worktree-paths.js';
+import { copyHookLibDir } from '../../../__tests__/helpers/hook-lib.js';
 
 async function initRepo(): Promise<string> {
   const cwd = await mkdtemp(join(tmpdir(), 'omc-autoresearch-parity-extra-'));
@@ -32,6 +33,7 @@ describe.each(['registered', 'template', 'TypeScript'])('autoresearch Stop lifec
     if (entry === 'template') {
       const hooks = join(repo, 'installed-hooks');
       await cp(join(root, 'templates/hooks'), hooks, { recursive: true });
+      copyHookLibDir(join(hooks, 'lib'));
       provisionStandaloneStateLockBridge(root, join(hooks, 'lib/state-lock.mjs'));
       args = [join(hooks, 'persistent-mode.mjs')];
     } else if (entry === 'registered') {
