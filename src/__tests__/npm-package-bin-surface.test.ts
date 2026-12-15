@@ -228,8 +228,10 @@ describe("npm package bin surface regression", () => {
   });
 
   it("keeps the committed plugin runtime closure as a byte-identical npm package subset", () => {
+    // Derive generated paths from the clean prepack build, not release-era
+    // dist files in the index. Still compare source bytes against the index.
     const surface = collectPluginRuntimeClosure(
-      committedSnapshotCache!,
+      packWorkspaceCache!,
     ) as PluginShippingSurface;
     const extractedPackageRoot = join(packDirCache!, "package");
 
