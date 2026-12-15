@@ -44,7 +44,7 @@ describe('stale-run and run-reconciliation advisories used by session-start', ()
       closeoutWritten: false,
     })}\n`);
 
-    const run = (deadline?: number, preload?: string) => JSON.parse(execFileSync(process.execPath, [
+    const run = (deadline?: number, preload?: string, useHome = false) => JSON.parse(execFileSync(process.execPath, [
       ...(preload ? ['--require', preload] : []),
       fileURLToPath(new URL('../../scripts/session-start.mjs', import.meta.url)),
     ], {
@@ -58,7 +58,7 @@ describe('stale-run and run-reconciliation advisories used by session-start', ()
         USERPROFILE: home,
         XDG_CONFIG_HOME: join(home, 'config'),
         CLAUDE_CONFIG_DIR: join(home, 'claude'),
-        OMC_STATE_DIR: stateDir,
+        OMC_STATE_DIR: useHome ? undefined : stateDir,
         OMC_SESSION_START_DEADLINE_MS: deadline?.toString(),
         OMC_NOTIFY: '0',
         OMC_HOOK_BACKGROUND_CHILD: '1',
@@ -75,6 +75,28 @@ describe('stale-run and run-reconciliation advisories used by session-start', ()
     expect(context).toContain('[RUN RECONCILIATION]');
     expect(context).toContain('markerless-run');
 
+    for (const root of [stateRoot, join(home, '.omc')]) {
+      const wiki = join(root, 'wiki');
+      mkdirSync(wiki, { recursive: true });
+      writeFileSync(join(wiki, 'guide.md'), '# Guide');
+      writeFileSync(join(wiki, 'index.md'), root === stateRoot ? 'Configured guide' : 'Home guide');
+    }
+    expect(run().hookSpecificOutput.additionalContext).toContain('Configured guide');
+    expect(run(undefined, undefined, true).hookSpecificOutput.additionalContext).toContain('Home guide');
+
+    const stalled = join(dir, 'stalled.cjs');
+    writeFileSync(stalled, `
+      const fs = require('node:fs/promises');
+      const open = fs.open;
+      fs.open = (path, ...args) => String(path).endsWith('ledger.jsonl')
+        ? new Promise(() => setTimeout(() => process.exit(2), 5000))
+        : open(path, ...args);
+      require('node:module').syncBuiltinESMExports();
+    `);
+    const partial = run(undefined, stalled).hookSpecificOutput.additionalContext;
+    expect(partial).toContain('[STALE RUN]');
+    expect(partial).not.toContain('[RUN RECONCILIATION]');
+
     // A 3500ms supervisor budget with 2600ms already spent cannot admit another second.
     const short = run(Date.now() - 2600 + 3500);
     expect(short.continue).toBe(true);
@@ -84,6 +106,7 @@ describe('stale-run and run-reconciliation advisories used by session-start', ()
     // (execFileSync throws on a non-zero exit).
     const expired = run(Date.now() - 1000);
     expect(expired.continue).toBe(true);
+    expect(expired.hookSpecificOutput?.additionalContext ?? '').not.toContain('Configured guide');
     expect(expired.hookSpecificOutput?.additionalContext ?? '').not.toContain('[RUN RECONCILIATION]');
 
     // Simulate slow synchronous storage without sleeping or depending on CI speed.

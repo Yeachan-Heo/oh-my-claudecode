@@ -1604,9 +1604,9 @@ async function runAbsorbedStep(sessionStartDeadline, step) {
   }
 }
 
-async function collectAdvisories(deadline, stateRoot, sessionId, workspaceSteps = []) {
+async function collectAdvisories(deadline, stateRoot, sessionId, data) {
   const results = await Promise.allSettled([
-    ...workspaceSteps,
+    deadlineAt => wikiIndexContext(data, deadlineAt),
     stepDeadline => staleRunContext({ stateRoot, sessionId, deadline: stepDeadline }),
     () => runsReconciliationContext({ stateRoot }),
   ].map(step => runAbsorbedStep(deadline, step)));
@@ -1652,7 +1652,7 @@ async function main() {
       // Jev compaction needs no workspace: a session outside a repository compacts too.
       const compaction = await jevCompactionAfterSessionStart(data, () => join(unscopedOmcRoot, 'state', 'jev'));
       const guardMessage = await jevDeliveryGuardAtSessionStart(data);
-      const advisories = await collectAdvisories(sessionStartDeadline, unscopedOmcRoot, sessionId);
+      const advisories = await collectAdvisories(sessionStartDeadline, unscopedOmcRoot, sessionId, data);
       const additionalContext = buildSessionStartAdditionalContext([
         compaction.context && cleanBlock(compaction.context), ...advisories.values,
       ].filter(Boolean));
@@ -2038,9 +2038,7 @@ ${contextText ? cleanBlock(cleanContent.replace(/\r\n/g, '\n')) : cleanContent}
         // Non-fatal: the summary is advisory.
       }
     }
-    const advisories = await collectAdvisories(advisoryDeadline, omcRoot, sessionId, [
-      deadlineAt => wikiIndexContext(data, deadlineAt),
-    ]);
+    const advisories = await collectAdvisories(advisoryDeadline, omcRoot, sessionId, data);
     const absorbedStepTimedOut = rescan.timedOut || advisories.timedOut;
     const [wikiText, staleRuns, reconciliation] = advisories.values;
     if (wikiText) messages.push(wikiText);
