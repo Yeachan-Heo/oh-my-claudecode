@@ -879,7 +879,7 @@ An empty `team.roleRouting` preserves pre-patch behavior: every worker is Claude
 ## State Cleanup
 
 For `omc team` tmux/CLI workers, run `omc team shutdown <team-name>` or use
-the original job's cleanup API before clearing session state. Clear state only after
+the original job's cleanup API before clearing session state. For the CLI path, clear state only after
 the output reports `Team shutdown complete: <team-name>`. Any other result, including
 `has no valid instance ID; no shutdown needed`, is not verification: preserve state
 and report the failure. Neither `state_clear` nor the orphan scan retires the native
