@@ -609,6 +609,9 @@ describe('run.cjs trusted hook Worker selection', () => {
     const fakeBin = join(tmpDir, 'stalled-git-bin');
     const transcript = join(fixture, 'transcript.jsonl');
     mkdirSync(join(fixture, '.omc', 'state'), { recursive: true });
+    // The git probe only runs when a .git entry is present; without it the
+    // state-root resolution skips git and never exercises the stall.
+    mkdirSync(join(fixture, '.git'), { recursive: true });
     mkdirSync(fakeBin, { recursive: true });
     writeFileSync(join(fakeBin, 'git'), '#!/bin/sh\nexec sleep 30\n', { mode: 0o755 });
     writeFileSync(join(fixture, '.omc', 'state', 'ralph-state.json'), JSON.stringify({ active: true, session_id: 'budget-test' }));
