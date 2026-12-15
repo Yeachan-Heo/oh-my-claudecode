@@ -101,7 +101,7 @@ describe('deprecated commands: info, test-prompt, install', () => {
 
     expect(exitCode).toBeUndefined();
     expect(install).toHaveBeenCalledTimes(1);
-    expect(stderr).toContain('[omc] `omc install` is deprecated and will be removed in the next major.');
+    expect(stderr).toContain('[omc] `omc install` is deprecated and will be removed in the next major. Use `omc setup` instead.');
   });
 
   it('omc install --quiet stays silent on stderr, including the deprecation line', async () => {

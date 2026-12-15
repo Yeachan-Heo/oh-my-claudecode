@@ -130,8 +130,9 @@ function loadConfigForUpdate(): OMCConfig {
 
 // Deprecated commands stay runnable until the next major release; each run says so on stderr.
 const DEPRECATED_COMMAND_SUFFIX = ' (deprecated; removed in the next major)';
-function warnDeprecatedCommand(name: string): void {
-  console.error(chalk.yellow(`[omc] \`omc ${name}\` is deprecated and will be removed in the next major.`));
+function warnDeprecatedCommand(name: string, replacement?: string): void {
+  const instead = replacement ? ` Use \`${replacement}\` instead.` : '';
+  console.error(chalk.yellow(`[omc] \`omc ${name}\` is deprecated and will be removed in the next major.${instead}`));
 }
 
 const program = new Command();
@@ -940,7 +941,7 @@ Examples:
   $ CLAUDE_CONFIG_DIR=$HOME/.claude-isolated-workspace omc install  Isolated config directory`)
   .action(async (options) => {
     if (!options.quiet) {
-      warnDeprecatedCommand('install');
+      warnDeprecatedCommand('install', 'omc setup');
       console.log(chalk.blue('╔═══════════════════════════════════════════════════════════╗'));
       console.log(chalk.blue('║         Oh-My-ClaudeCode Installer                        ║'));
       console.log(chalk.blue('║   Multi-Agent Orchestration for Claude Code               ║'));
