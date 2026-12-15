@@ -174,6 +174,7 @@ function nativeArguments(text) {
 
 const dataReference = /\$(?:[\p{L}\p{Nd}_:]+|\{[\p{L}\p{Nd}_:]+\})(?:\.[\p{L}\p{Nd}_]+|\[(?:-?\d+|\$[\p{L}\p{Nd}_:]+)\])*/u.source;
 const arrayReference = new RegExp(`^${dataReference}$`, 'u');
+const arrayNumber = /^[+-]?(?:0x[\da-f]+|0b[01]+|(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?)$/i;
 const indexStart = new RegExp(`${dataReference}\\[[ \\t]*$`, 'u');
 
 // A literal index key is data. Represent it as a numeric index so assignment
@@ -249,11 +250,11 @@ function normalizePowerShell(command, depth = 0, argumentPosition = false) {
           : code;
         return data.split(/[\s,;]+/).filter(Boolean);
       });
-      if (elements && elements.every(item => typeof item !== 'string' || arrayReference.test(item))) {
+      if (elements && elements.every(item => typeof item !== 'string' || arrayReference.test(item) || arrayNumber.test(item))) {
         // Native binding omits nulls, but not quoted strings or unknown variables.
         const values = elements.filter(item => !argumentPosition || typeof item !== 'string' || !isNullVariable(item))
           .map(item => {
-            if (typeof item === 'string') return normalizeVariable(item);
+            if (typeof item === 'string') return arrayNumber.test(item) ? item : normalizeVariable(item);
             // Preserve argument context when reparsing a bare group at offset zero.
             if (item.kind === 'group' && item.text.startsWith('(')) {
               return normalizePowerShell(` ${item.text}`, depth + 1, argumentPosition).slice(1);

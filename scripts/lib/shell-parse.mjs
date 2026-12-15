@@ -993,7 +993,10 @@ function powerShellBoundaries(s) {
     let start = boundary - 1;
     while (start > 0 && !/[;|({\r\n]/.test(s[start - 1])) start--;
     while (start < boundary && /[ \t]/.test(s[start])) start++;
-    return /['"$\d(@[]/.test(s[start]);
+    // Common cmdlets bind comma lists as arrays. A hyphen alone isn't
+    // sufficient: native commands such as git-lfs keep literal commas.
+    return /['"$\d(@[]/.test(s[start]) ||
+      /^(?:Write|Out|Get|Set|New|Add|Remove|Select|Join|ForEach|Where|Invoke|Import|Export|ConvertTo|ConvertFrom|Test|Start|Read|Format|Sort|Measure)-[a-z]\w*\s/i.test(s.slice(start, boundary));
   };
   const commentAt = (i, arrayBody) => {
     const block = s.startsWith('<#', i);
