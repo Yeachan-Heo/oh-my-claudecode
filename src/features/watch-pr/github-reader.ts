@@ -440,7 +440,8 @@ function parseFacts(value: unknown, target: GhTarget): Facts {
   const parts = parsedUrl?.pathname.split('/').filter(Boolean) ?? [];
   if (parsedUrl === null || parsedUrl.protocol !== 'https:' || parsedUrl.hostname !== 'github.com' || parsedUrl.port ||
     parsedUrl.username || parsedUrl.password || parsedUrl.search || parsedUrl.hash ||
-    parts.length !== 4 || parts[0] !== target.owner || parts[1] !== target.repo || parts[2] !== 'pull' || Number(parts[3]) !== target.number)
+    parts.length !== 4 || parts[0].toLowerCase() !== target.owner.toLowerCase() ||
+    parts[1].toLowerCase() !== target.repo.toLowerCase() || parts[2] !== 'pull' || Number(parts[3]) !== target.number)
     drift('pull request.url', url);
   if (typeof object.isDraft !== 'boolean') missing('pull request.isDraft', object.isDraft);
   const headSha = text(object.headRefOid, 'pull request.headRefOid');

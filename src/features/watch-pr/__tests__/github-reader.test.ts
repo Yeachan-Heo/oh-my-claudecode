@@ -139,6 +139,15 @@ describe('live GitHub watch reader', () => {
     expect(calls.some((argv) => argv.includes('list') || argv.includes('merge') || argv.includes('auth'))).toBe(false);
   });
 
+  it('accepts canonical GitHub casing without changing the requested identity', async () => {
+    const { executor } = transport({
+      view: () => view(7, { url: 'https://github.com/Example/Project/pull/7' }),
+      checks: passingChecks, threads: emptyThreads, rollup: () => rollupPage([]),
+    });
+    const result = await captureGithubObservation({ targets: [explicit()], mode: 'single', now: () => NOW, executor });
+    expect(result.snapshots[0].identity).toMatchObject(target());
+  });
+
   it('accepts a changed head but rejects repository, PR, base, or head-branch drift', async () => {
     let current: Record<string, unknown> = view(7, { headRefOid: SHA_B });
     const { executor } = transport({
@@ -149,7 +158,10 @@ describe('live GitHub watch reader', () => {
     expect(snapshots[0].identity.headSha).toBe(SHA_B);
     for (const drift of [
       { baseRefName: 'release' },
+      { baseRefName: 'Main' },
+      { headRefName: 'Feature-7' },
       { headRefName: 'other' },
+      { url: 'https://github.com/example/other/pull/7' },
       { url: 'https://github.com/other/project/pull/7' },
       { number: 9 },
     ]) {
