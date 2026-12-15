@@ -502,6 +502,8 @@ Jev decides skill triggering, model routing, loop continuation, context pruning,
 
 You can configure who gets tagged when stop callbacks send session summaries.
 
+> Deprecated: `omc config-stop-callback` without `--profile` has no replacement command and will be removed in the next major release. Named profiles (`--profile`) are not deprecated.
+
 ```bash
 # Set/replace tag list
 omc config-stop-callback telegram --enable --token <bot_token> --chat <chat_id> --tag-list "@alice,bob"

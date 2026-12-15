@@ -592,6 +592,8 @@ export interface StopCallbackSlackConfig {
 
 /**
  * Stop hook callbacks configuration
+ *
+ * @deprecated Use `notifications` instead. Removal in the next major.
  */
 export interface StopHookCallbacksConfig {
   file?: StopCallbackFileConfig;
@@ -623,7 +625,11 @@ export interface OMCConfig {
   setupCompleted?: string;
   /** Version of setup wizard that was completed */
   setupVersion?: string;
-  /** Stop hook callback configuration (legacy, use notifications instead) */
+  /**
+   * Stop hook callback configuration (legacy, use notifications instead)
+   *
+   * @deprecated Use `notifications` instead. Removal in the next major.
+   */
   stopHookCallbacks?: StopHookCallbacksConfig;
   /** Multi-platform lifecycle notification configuration */
   notifications?: NotificationConfig;
