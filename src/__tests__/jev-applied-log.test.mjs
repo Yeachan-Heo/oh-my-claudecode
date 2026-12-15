@@ -712,6 +712,16 @@ describe('hook scripts with OMC_JEV_APPLIED_LOG=1', () => {
     }
   }, 90_000);
 
+  it('task-size: a ralph prompt the RALPLAN gate redirects gets no kept-mode notice for a confident small answer', async () => {
+    // The gate skips task-size suppression and reports only the redirect, as the TypeScript bridge does.
+    stubAnswers = { 'task-size': { type: 'choice', choice: 'small', confidence: 0.99 } };
+    const context = makeContext();
+    const output = await runHook(context, 'keyword-detector.mjs', { cwd: context.cwd, session_id: 'session-1', prompt: 'ralph: fix this' }, 'task-size', { OMC_JEV_TASK_SIZE_NOTICE: '1' });
+    expect(JSON.stringify(output)).toContain('[RALPLAN GATE] Redirecting ralph');
+    expect(JSON.stringify(output)).not.toContain('kept although');
+    expect(JSON.stringify(output)).not.toContain('is below 0.9');
+  }, 90_000);
+
   it('task-size: a readable large answer keeps ralph for the same small prompt', async () => {
     stubAnswers = { 'task-size': { type: 'choice', choice: 'large', confidence: 0.95 } };
     const context = makeContext();

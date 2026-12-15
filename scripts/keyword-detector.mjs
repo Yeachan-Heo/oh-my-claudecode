@@ -2606,6 +2606,7 @@ async function main() {
         keptHeavy.push(...heavyInResolved().map((name) => `${name} (the heuristic rates the task ${heuristicSize} and the prompt has no size prefix)`));
       }
     } else if (
+      !ralphGated &&
       taskSizeNotice &&
       taskSizeDetectionConfig.enabled &&
       taskSizeDetectionConfig.suppressHeavyModesForSmallTasks &&
