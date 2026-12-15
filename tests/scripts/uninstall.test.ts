@@ -229,6 +229,27 @@ describe.skipIf(process.platform !== 'linux')('scripts/uninstall.sh', () => {
     expect(existsSync(helper)).toBe(false);
   });
 
+  it('preserves a user copy of a scripts/lib file the installer never installs', () => {
+    mkdirSync(join(config, 'hooks/lib'), { recursive: true });
+    const kept = join(config, 'hooks/lib/jev-pool.mjs');
+    copyFileSync('scripts/lib/jev-pool.mjs', kept);
+    uninstall();
+    expect(readFileSync(kept)).toEqual(readFileSync('scripts/lib/jev-pool.mjs'));
+  });
+
+  it('keeps the hook helper list in uninstall.sh in sync with STANDALONE_HOOK_LIB_FILES', () => {
+    const installer = readFileSync('src/installer/index.ts', 'utf8');
+    const declared = installer.match(/const STANDALONE_HOOK_LIB_FILES = \[([\s\S]*?)\] as const;/)?.[1];
+    const script = readFileSync('scripts/uninstall.sh', 'utf8');
+    const loop = script.match(/for name in ([^;\n]+); do\n\s*remove_if_bundled "\$CLAUDE_CONFIG_DIR\/hooks\/lib\/\$name"/)?.[1];
+    expect(declared).toBeDefined();
+    expect(loop).toBeDefined();
+    const names = loop!.trim().split(/\s+/);
+    const expected = [...declared!.matchAll(/'([^']+)'/g)].map((m) => m[1]);
+    expect(new Set(names).size).toBe(names.length);
+    expect([...names].sort()).toEqual([...expected].sort());
+  });
+
   it('keeps HUD helpers that differ from the bundled copies, removes bundled ones', () => {
     const hud = join(config, 'hud');
     mkdirSync(join(hud, 'lib'), { recursive: true });

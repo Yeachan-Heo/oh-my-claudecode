@@ -163,8 +163,9 @@ else
   done
   if [[ "$keep_helpers" == false && ! -L "$CLAUDE_CONFIG_DIR/hooks/lib" ]]; then
     remove_if_bundled "$CLAUDE_CONFIG_DIR/hooks/find-node.sh" "$SCRIPT_DIR/find-node.sh"
-    for bundled in "$SCRIPT_DIR"/lib/*.mjs; do
-      remove_if_bundled "$CLAUDE_CONFIG_DIR/hooks/lib/${bundled##*/}" "$bundled"
+    # Must match STANDALONE_HOOK_LIB_FILES in src/installer/index.ts (enforced by tests/scripts/uninstall.test.ts).
+    for name in atomic-write.mjs bounded-git-timeout.mjs cache-occupancy.mjs config-dir.mjs model-routing-override-message.mjs precompact-publisher.mjs precompact-restore.mjs skill-entitlements.mjs state-root.mjs stdin.mjs utf8-bom.mjs windows-search.mjs workflow-profile-runtime.mjs workflow-stage-prompts.mjs; do
+      remove_if_bundled "$CLAUDE_CONFIG_DIR/hooks/lib/$name" "$SCRIPT_DIR/lib/$name"
     done
     remove_if_bundled "$CLAUDE_CONFIG_DIR/hooks/lib/config-dir.sh" "$SCRIPT_DIR/lib/config-dir.sh"
     if is_state_lock_bridge "$CLAUDE_CONFIG_DIR/hooks/lib/state-lock.mjs"; then
