@@ -234,7 +234,12 @@ if [ -f "$SETTINGS_FILE" ] && command -v jq &> /dev/null; then
       # A hook command belongs to OMC when it runs a script from <config dir>/hooks/ under its installed name
       def installed_script(path_re):
         test("(^|[\\s\"\\x27])(" + $roots + ")/" + path_re + "($|[\\s\"\\x27<>|&;()])");
-      def omc_hook: (.command // "") | installed_script("hooks/(" + $names + ")");
+      # Match the script operand, never a later argument of a custom hook.
+      def omc_hook:
+        ("[\"\\x27]?(" + $roots + ")/hooks/") as $base
+        | ("(sh|bash)\\s+" + $base + "find-node[.]sh[\"\\x27]?") as $bootstrap
+        | (.command // "") | test("^\\s*(?:(?:node|bash|sh|" + $bootstrap + ")\\s+)?"
+            + $base + "(" + $names + ")($|[\\s\"\\x27<>|&;()])");
 
       # Remove OMC hooks from every event, then drop groups left without hooks
       if .hooks then
@@ -277,17 +282,24 @@ echo -e "${BLUE}Removing HUD statusline...${NC}"
 hud="$CLAUDE_CONFIG_DIR/hud"
 if [[ ! -L "$hud" ]]; then
   if is_omc_hud_file "$hud/omc-hud.mjs" 'OMC HUD - Statusline Script'; then rm -f "$hud/omc-hud.mjs"; fi
-  if is_omc_hud_file "$hud/omc-hud-cache.sh" 'OMC HUD cached statusLine launcher'; then rm -f "$hud/omc-hud-cache.sh"; fi
+  # A user renderer can still run through the bundled cache launcher.
+  status_unused() {
+    [[ ! -f "$SETTINGS_FILE" ]] || {
+      command -v jq &> /dev/null && jq -e --arg name "$1" '
+        .statusLine | if type == "object" then .command else . end
+        | (. // "") | contains($name) | not
+      ' "$SETTINGS_FILE" >/dev/null
+    }
+  }
+  if is_omc_hud_file "$hud/omc-hud-cache.sh" 'OMC HUD cached statusLine launcher' &&
+      status_unused omc-hud-cache.sh; then
+    rm -f "$hud/omc-hud-cache.sh"
+  fi
   # Shared helpers stay while the surviving status command or another HUD file still references them.
   # Only exit 1 (no match) removes them; exit 2 (grep error) keeps them.
   hud_refs=0
   grep -rIqE --exclude=find-node.sh --exclude=config-dir.mjs --exclude=config-dir.sh 'find-node[.]sh|config-dir[.](mjs|sh)' "$hud" || hud_refs=$?
-  if { [[ ! -f "$SETTINGS_FILE" ]] || {
-    command -v jq &> /dev/null && jq -e '
-      .statusLine | if type == "object" then .command else . end
-      | (. // "") | contains("find-node.sh") | not
-    ' "$SETTINGS_FILE" >/dev/null
-  }; } && [[ $hud_refs -eq 1 ]]; then
+  if status_unused find-node.sh && [[ $hud_refs -eq 1 ]]; then
     remove_if_bundled "$hud/find-node.sh" "$SCRIPT_DIR/find-node.sh"
     if [[ ! -L "$hud/lib" ]]; then
       remove_if_bundled "$hud/lib/config-dir.mjs" "$SCRIPT_DIR/lib/config-dir.mjs"

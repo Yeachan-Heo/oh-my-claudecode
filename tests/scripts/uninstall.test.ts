@@ -276,6 +276,30 @@ describe.skipIf(process.platform !== 'linux')('scripts/uninstall.sh', () => {
   });
 
   describe.skipIf(spawnSync('jq', ['--version']).status !== 0)('settings cleanup', () => {
+    it('keeps custom hooks that only reference an installed script as data', () => {
+      const file = join(config, 'settings.json');
+      const hook = `"${config}/hooks/session-end.mjs"`;
+      const custom = { type: 'command', command: `node custom-hook.mjs --reference ${hook}` };
+      const installed = { type: 'command', command: `sh "${config}/hooks/find-node.sh" ${hook}` };
+      writeFileSync(file, JSON.stringify({ hooks: { SessionEnd: [{ hooks: [custom, installed] }] } }));
+      uninstall();
+      expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual({ hooks: { SessionEnd: [{ hooks: [custom] }] } });
+    });
+
+    it('keeps the cache launcher for a retained custom renderer', () => {
+      const hud = join(config, 'hud');
+      mkdirSync(hud);
+      const cache = join(hud, 'omc-hud-cache.sh');
+      copyFileSync('scripts/lib/hud-cache-wrapper.sh', cache);
+      writeFileSync(join(hud, 'omc-hud.mjs'), 'console.log("mine")');
+      const file = join(config, 'settings.json');
+      const statusLine = { type: 'command', command: `sh "${cache}" "${hud}/omc-hud.mjs"` };
+      writeFileSync(file, JSON.stringify({ statusLine }));
+      uninstall();
+      expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual({ statusLine });
+      expect(existsSync(cache)).toBe(true);
+    });
+
     it('prunes default installer commands and redirected legacy hooks, not longer filenames', () => {
       config = join(home, '.claude');
       mkdirSync(config);
