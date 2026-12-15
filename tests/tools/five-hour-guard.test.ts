@@ -2413,6 +2413,8 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
       '    pass',
       'else:',
       '    raise AssertionError("unresolved script stream accepted")',
+      'scan.__globals__["written_files"] = lambda: [("log_file", "C:/guard/audit.py")]',
+      'list(scan("export PATH=/c/guard:/c/real; C:/Python/python.exe C:/guard/audit.py"))',
     ].join('\n'), [GUARD, ...guardArgs(f)]);
     expect(result.status, result.stderr).toBe(0);
   });
