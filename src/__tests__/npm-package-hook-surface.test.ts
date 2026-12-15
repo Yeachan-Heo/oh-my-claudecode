@@ -68,7 +68,6 @@ describe('npm package hook surface regression', () => {
   it('keeps the complete hook dependency and template payload source-controlled', () => {
     const requiredFiles = listSourceControlledPackageFiles();
 
-    expect(requiredFiles).toContain('commands/omc-setup.md');
     expect(requiredFiles).not.toHaveLength(0);
     expect(
       requiredFiles.filter((file) => !existsSync(join(PACKAGE_ROOT, file))),

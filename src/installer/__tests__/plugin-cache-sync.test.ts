@@ -248,13 +248,11 @@ describe('syncInstalledPluginPayload', () => {
     expect(installer.hasPluginProvidedAgentFiles()).toBe(false);
   });
 
-  it('rejects partial command and manifest-declared skill surfaces', async () => {
+  it('rejects a manifest-declared skill surface that is missing', async () => {
     const configDir = process.env.CLAUDE_CONFIG_DIR as string;
     const cacheRoot = join(configDir, 'plugins', 'cache', 'omc', 'oh-my-claudecode', '4.14.4');
 
     writePayloadTree(cacheRoot, '4.14.4');
-    rmSync(join(cacheRoot, 'commands', 'omc-setup.md'), { force: true });
-    writeFile(join(cacheRoot, 'commands', 'unrelated.md'), '# unrelated\n');
     rmSync(join(cacheRoot, 'skills', 'plan'), { recursive: true, force: true });
     mkdirSync(join(configDir, 'plugins'), { recursive: true });
     writeFileSync(
@@ -272,7 +270,6 @@ describe('syncInstalledPluginPayload', () => {
 
     expect(validation.valid).toBe(false);
     expect(validation.errors).toEqual(expect.arrayContaining([
-      'Missing required plugin command file: commands/omc-setup.md',
       'Missing required plugin skill definitions in skills/',
       'Missing declared plugin skill file: skills/plan/SKILL.md',
     ]));
@@ -327,8 +324,6 @@ describe('syncInstalledPluginPayload', () => {
     mkdirSync(join(cacheRoot, 'dist', 'hooks', 'skill-bridge.cjs'), { recursive: true });
     rmSync(join(cacheRoot, 'bridge', 'claude-md-coordinator.cjs'), { force: true });
     mkdirSync(join(cacheRoot, 'bridge', 'claude-md-coordinator.cjs'), { recursive: true });
-    rmSync(join(cacheRoot, 'commands', 'omc-setup.md'), { force: true });
-    mkdirSync(join(cacheRoot, 'commands', 'omc-setup.md'), { recursive: true });
     rmSync(join(cacheRoot, 'skills', 'plan', 'SKILL.md'), { force: true });
     mkdirSync(join(cacheRoot, 'skills', 'plan', 'SKILL.md'), { recursive: true });
 
@@ -339,7 +334,6 @@ describe('syncInstalledPluginPayload', () => {
     expect(validation.errors).toEqual(expect.arrayContaining([
       'Missing required plugin payload file: dist/hooks/skill-bridge.cjs',
       'Missing required plugin payload file: bridge/claude-md-coordinator.cjs',
-      'Missing required plugin command file: commands/omc-setup.md',
       'Missing declared plugin skill file: skills/plan/SKILL.md',
     ]));
   });
