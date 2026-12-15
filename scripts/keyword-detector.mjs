@@ -566,7 +566,7 @@ const RESULTS_REPORTING_REQUEST_PATTERN =
   /(?:(?:결과|변경\s*(?:사항|내용)|수정\s*(?:사항|내용)|変更(?:内容|点)|修正内容)[^\n]{0,24}(?:알려\s?줘|알려줄래|설명해\s?줘|教えて|説明して)|(?:(?:结果|結果|(?:改动|改動|更改|修改|变更|變更)(?:内容|內容|结果|結果))[^\n]{0,24}(?:解释|說明|说明)|(?:解释|說明|说明)[^\n]{0,24}(?:结果|結果|改动|改動|更改|修改|变更|變更))|(?:results?|changes?|summary)[^\n]{0,24}(?:tell\s+me|explain|describe)|(?:tell\s+me|explain|describe)[^\n]{0,24}(?:results?|changes?|summary))/iu;
 const INFORMATIONAL_CONTEXT_WINDOW = 80;
 const QUOTED_SPAN_PATTERN =
-  /"[^"\n]{1,400}"|(?<![\p{L}\p{N}])'(?:[^'\n]|(?<=\p{L})'(?=\p{L})){1,400}'(?![\p{L}\p{N}])|“[^”\n]{1,400}”|‘(?:[^’\n]|(?<=\p{L})’(?=\p{L})){1,400}’|«[^«»\n]+»/gu;
+  /"[^"\n]{1,400}"|(?:(?<![\p{L}\p{N}])|(?<=(?<![\p{L}\p{N}_])[NnEe]))'(?:[^'\n]|(?<=\p{L})'(?=\p{L})){1,400}'(?![\p{L}\p{N}])|“[^”\n]{1,400}”|‘(?:[^’\n]|(?<=\p{L})’(?=\p{L})){1,400}’|«[^«»\n]+»/gu;
 const REFERENCE_META_PATTERNS = [
   /\b(?:vs\.?|versus|compared\s+to|comparison|compare|article|blog\s+post|documentation|docs?|reference)\b/i,
   /(?:비교|차이|설명|정리|문서|자료|가이드|이\s*(?:글|비교|문서)는|블로그)/u,
@@ -716,7 +716,8 @@ function getLineBounds(text, position) {
 }
 
 function hasActivationBeforeQuote(text, start) {
-  return /\b(?:use|run|start|enable|activate|invoke|trigger|launch)\s+(?:(?:the|an?)\s+)?$/i.test(text.slice(Math.max(0, start - 28), start));
+  const prefix = text.slice(Math.max(0, start - INFORMATIONAL_CONTEXT_WINDOW), start);
+  return AUTOPILOT_ACTIVATION_BEFORE.test(prefix.replace(/\ban\s+$/i, 'a '));
 }
 
 // Test only the governing verb and the opening mode, never verbs inside the quote.
@@ -737,7 +738,8 @@ function insideWrappedQuote(text, position) {
   if (wrappedQuotes?.text !== text) {
     const mask = new Uint8Array(text.length);
     // In-word apostrophes (Don't, Don’t) do not close single-quoted prose.
-    for (const match of text.matchAll(/«[^«»]*»|“[^“”]*”|"[^"]*"|‘(?:[^‘’]|(?<=\p{L})’(?=\p{L}))*’|(?<![\p{L}\p{N}])'(?:[^']|(?<=\p{L})'(?=\p{L}))*'(?![\p{L}\p{N}])/gu)) {
+    // SQL N'…' and E'…' are quoted literals, not contractions.
+    for (const match of text.matchAll(/«[^«»]*»|“[^“”]*”|"[^"]*"|‘(?:[^‘’]|(?<=\p{L})’(?=\p{L}))*’|(?:(?<![\p{L}\p{N}])|(?<=(?<![\p{L}\p{N}_])[NnEe]))'(?:[^']|(?<=\p{L})'(?=\p{L}))*'(?![\p{L}\p{N}])/gu)) {
       // The line matcher covers only 400 body characters plus delimiters.
       if (match[0].length <= 402 && !match[0].includes('\n')) continue;
       mask.fill(1, match.index, match.index + match[0].length);
@@ -861,7 +863,7 @@ function hasRussianActivation(context, keyword, offset) {
       // A wrapped condition or negated modal is not an affirmative request.
       `(?:(?:запусти|запускай|включи|включай|вруби|активируй|используй|юзай|стартуй|начни|начинай|подключи|давай)(?:те)?|(?:^|(?<!(?<![\\p{L}\\p{N}_])(?:если\\s[^,;.!?]*|не\\s+(?:очень|особо|совсем|слишком)\\s+))(?:можешь|можете|сможешь|сможете|мог(?:ла|ли)?[ \\t]+бы|прошу|нужно|надо|хочу)[ \\t]+)(?:запустить|запускать|включить|включать|врубить|активировать|подключить)|поехали|го)` +
       `[ \\t]+(?:пожалуйста[ \\t]+)?(?:режим[ \\t]+)?${escaped}(?![\\p{L}\\p{N}_/\\\\-]|\\.[\\p{L}\\p{N}_])` +
-      `(?![ \\t]+(?:нельзя|запрещено|не[ \\t]+(?:нужно|надо|стоит|следует|хочу|буду|будем))(?![\\p{L}\\p{N}_]))`, 'giu');
+      `(?![ \\t]+(?:нельзя|запрещено|(?:пока[ \\t]+)?не[ \\t]+(?:нужно|надо|стоит|следует|хочу|буду|будем|запустить|запускать|включить|включать|врубить|активировать|подключить|использовать))(?![\\p{L}\\p{N}_]))`, 'giu');
   // Preserve offsets before the target. Unwrap only the target itself so
   // its suffix remains adjacent (e.g. "autopilot".mjs is still a file).
   const masked = context.replace(QUOTED_SPAN_PATTERN, (quote, index) =>
@@ -1064,10 +1066,12 @@ function isInformationalKeywordContext(text, position, keywordLength, keywordTex
     const prefix = text.slice(0, position).trim();
     const suffix = text.slice(position + keywordLength);
     const polite = /^пожалуйста\s*,?$/iu.test(prefix);
+    const continuation = suffix.match(/^(?:\s*,\s*|\s+)(?:и|(?:(?:а|и)\s+)?(?:затем|потом))\s+/iu);
+    const next = continuation && suffix.slice(continuation[0].length).toLowerCase();
     if (polite && /^\s*[.!?？]*\s*$/u.test(suffix)) return false;
     if ((!prefix || polite) && (/^(?:\s*,\s*|\s+)пожалуйста\s*[.!?？]*\s*$/iu.test(suffix) ||
         /^\s*,\s*\p{Script=Cyrillic}/u.test(suffix) ||
-        /^(?:\s*,\s*|\s+)(?:и|(?:(?:а|и)\s+)?(?:затем|потом))\s+(?:объясни|расскажи)(?:те)?(?=[\s,])/iu.test(suffix))) return false;
+        (next && (next.search(OMC_RU_IMPERATIVE_PATTERN) === 0 || /^(?:объясни|расскажи)(?:те)?(?=[\s,])/u.test(next))))) return false;
   }
   const start = Math.max(0, position - INFORMATIONAL_CONTEXT_WINDOW);
   const end = Math.min(text.length, position + keywordLength + INFORMATIONAL_CONTEXT_WINDOW);
