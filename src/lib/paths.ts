@@ -1,7 +1,7 @@
 /**
  * Canonical OMC path conventions — single source of truth.
- * These strings also appear in scripts/lib/hud-wrapper-template.txt and
- * scripts/plugin-setup.mjs; keep them in sync (enforced by paths-consistency.test.ts).
+ * These strings also appear in scripts/lib/hud-wrapper-template.txt; keep them in sync
+ * (enforced by paths-consistency.test.ts).
  */
 export const OMC_PLUGIN_MARKETPLACE_SLUG = "omc";
 export const OMC_PLUGIN_PACKAGE_NAME = "oh-my-claudecode";

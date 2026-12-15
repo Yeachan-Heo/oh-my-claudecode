@@ -11,6 +11,8 @@ import type { BackgroundTaskConfig } from './types.js';
 /**
  * Manages concurrency limits for background tasks.
  * Provides acquire/release semantics with queueing.
+ *
+ * @deprecated No replacement; removal in the next major.
  */
 export class ConcurrencyManager {
   private config?: BackgroundTaskConfig;
