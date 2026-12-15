@@ -439,7 +439,7 @@ OMC hooks are declared in `hooks.json`. Each hook is a Node.js script with a tim
 
 ### Disabling Hooks
 
-Disable all hooks:
+Disable all plugin hooks (`run.cjs` skips them; `git-guardrails` and the agent pool release hooks under `OMC_JEV_POOL=1` are exempt):
 ```bash
 export DISABLE_OMC=1
 ```
