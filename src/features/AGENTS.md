@@ -10,7 +10,6 @@ Core feature modules for oh-my-claudecode - boulder state, context injection, ba
 This directory contains self-contained feature modules that enhance orchestration:
 - **model-routing/** - Smart routing to Haiku/Sonnet/Opus based on task complexity
 - **boulder-state/** - Plan state persistence and tracking
-- **notepad-wisdom/** - Plan-scoped learnings, decisions, issues
 - **delegation-categories/** - Semantic task categorization
 - **context-injector/** - Context enhancement injection
 - **background-agent/** - Background task concurrency
@@ -32,7 +31,6 @@ This directory contains self-contained feature modules that enhance orchestratio
 |-----------|---------|
 | `model-routing/` | Intelligent model selection based on complexity |
 | `boulder-state/` | Plan state and progress persistence |
-| `notepad-wisdom/` | Plan-scoped knowledge capture |
 | `delegation-categories/` | Task categorization for model/temp selection |
 | `context-injector/` | Context enhancement for prompts |
 | `background-agent/` | Background task management |
@@ -75,20 +73,6 @@ if (hasBoulder()) {
 ```
 
 **State location:** `.omc/state/boulder.json`
-
-#### Notepad Wisdom
-
-Capture learnings during execution:
-
-```typescript
-import { initPlanNotepad, addLearning, addDecision } from './notepad-wisdom';
-
-initPlanNotepad('my-plan');
-addLearning('my-plan', 'The API requires auth headers');
-addDecision('my-plan', 'Using JWT for authentication');
-```
-
-**Location:** `.omc/notepads/{plan-name}/`
 
 #### Delegation Categories
 
@@ -144,7 +128,6 @@ npm test -- --grep "features"
 |---------|---------|----------------|
 | model-routing | Smart model selection | N/A (stateless) |
 | boulder-state | Plan progress tracking | `.omc/state/boulder.json` |
-| notepad-wisdom | Knowledge capture | `.omc/notepads/` |
 | delegation-categories | Task categorization | N/A (stateless) |
 | context-injector | Prompt enhancement | In-memory |
 | background-agent | Concurrency control | In-memory |
