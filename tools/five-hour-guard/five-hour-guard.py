@@ -910,11 +910,27 @@ def word_files(word, directories, named=()):
     if os.sep in word or (os.altsep and os.altsep in word):
         # The hook may exclude this argument from MSYS conversion (MSYS2_ARG_CONV_EXCL).
         found = [word] if native == word else [word, native]
+        written = {path_key(path) for _label, path in written_files()}
         for candidate in found.copy():
             # A single leading slash inherits the working drive even on Python
             # versions where Windows isabs('/c/...') returns True.
-            if not os.path.isabs(candidate) or (os.name == 'nt' and not os.path.splitdrive(candidate)[0]):
+            if os.name == 'nt' and not os.path.splitdrive(candidate)[0] and candidate[:1] in ('/', '\\'):
                 found.extend(os.path.join(d, candidate) for d in named)
+            elif not os.path.isabs(candidate):
+                # Relative joins against named directories are speculative:
+                # keep those that exist, match a guard output, or are a
+                # pattern with an existing match. Missing unrelated joins
+                # otherwise push a command past MAX_COMMAND_PROGRAMS and
+                # discard definite absolute programs already found.
+                for directory in named:
+                    joined = os.path.join(directory, candidate)
+                    if joined in found or path_key(joined) in written:
+                        found.append(joined)
+                    elif pattern:
+                        if next(glob.iglob(joined), None) is not None:
+                            found.append(joined)
+                    elif os.path.lexists(joined):
+                        found.append(joined)
         if pattern:
             for path in found.copy():
                 found += list(itertools.islice(glob.iglob(path), cap))
@@ -1641,17 +1657,60 @@ def entry_roles(command):
 
 def windows_literal_entries(command, env, recovered, search=()):
     """Keep literal candidates outside the word that interrupted the scan."""
-    try:
+    tokens = []
+
+    def collect(text, depth):
+        if len(tokens) >= MAX_COMMAND_WORDS:
+            return
         try:
-            words = command_tokens(command)
-        except LocaleQuote as e:
-            words = command_tokens(e.decoded)
-    except ScanIncomplete:
-        return   # unread records must survive a failed recovery
+            try:
+                found = command_tokens(text)
+            except LocaleQuote as e:
+                found = command_tokens(e.decoded)
+        except ScanIncomplete:
+            return
+        for token in found or []:
+            if len(tokens) >= MAX_COMMAND_WORDS:
+                return
+            tokens.append(token)
+            if depth < 2 and re.search(r'[ \t\n]', token) and not is_operator(token):
+                collect(token, depth + 1)
+
+    collect(command, 0)
     # Spend the recovery budget on explicit paths before speculative PATH joins.
     if len(recovered) >= MAX_COMMAND_PROGRAMS:
         return
-    words = dict.fromkeys(piece for word in words or [] for piece in literal_pieces(word))
+    assigned = {}
+    for name, values in (env or {}).items():
+        if not isinstance(name, str):
+            continue
+        items = [v for v in values if isinstance(v, str)] if isinstance(values, (list, tuple)) else ([values] if isinstance(values, str) else [])
+        if items:
+            assigned[name] = [own_value(name, v) for v in items]
+    for token in tokens:
+        name, equals, value = token.partition('=')
+        if equals and re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', name):
+            try:
+                values = assigned.setdefault(name, [])
+                own = own_value(name, value)
+                if own not in values:
+                    values.append(own)
+            except Exception:
+                pass
+    pieces = []
+    for token in tokens:
+        for piece in literal_pieces(token):
+            pieces.append(piece)
+            if '$' in piece:
+                try:
+                    variants = parameter_variants(piece, assigned)
+                except ScanIncomplete:
+                    variants = [piece]
+                for variant in variants:
+                    if variant != piece:
+                        pieces.append(variant)
+                        pieces.extend(variant.split())
+    words = dict.fromkeys(pieces)
     for word in words:
         for path in dict.fromkeys((msys_drive(word), word)):
             if os.path.isabs(path) and path not in recovered:
@@ -1660,8 +1719,10 @@ def windows_literal_entries(command, env, recovered, search=()):
                 if len(recovered) >= MAX_COMMAND_PROGRAMS:
                     return
     directories = dict.fromkeys(search)
-    for value in env.get('PATH', []):
-        directories.update(dict.fromkeys(d for d in path_entries(value) if os.path.isabs(d)))
+    path_values = env.get('PATH', [])
+    for value in ([path_values] if isinstance(path_values, str) else path_values if isinstance(path_values, (list, tuple)) else []):
+        if isinstance(value, str):
+            directories.update(dict.fromkeys(d for d in path_entries(value) if os.path.isabs(d)))
     # Check output joins directly: unrelated arguments can consume the entire
     # budget before the script name is reached in the Cartesian product.
     bare = {os.path.normcase(w) for w in words if w and not os.path.dirname(w) and not is_operator(w)}
@@ -1705,6 +1766,7 @@ def registered_runtime_files():
         own_text = lambda command: ' '.join(w for w in re.findall(r'\S+', command) if w.strip('\'"') not in generated)   # the entry without the words the guard generates: its own paths name no file that the session may run
         if entries:
             found += [('registered hook', BUNDLED_HOOK), ('registered interpreter', sys.executable)]
+        recorded_handlers = set()
         for (_group, handler), env in hook_scans(entries, settings_env):
             try:   # one handler that cannot be read must not hide the ones after it
                 marked = ENTRY.has_marker(handler['command'])   # the roles of three words are read in the entry that `add` writes, not in a command found by its exact path
@@ -1721,7 +1783,8 @@ def registered_runtime_files():
                     words = []
                     found += unread_entries(f'{e}: {handler["command"][:60]}', own_text(handler["command"]))
                 found += [(ENTRY_FILE, t) for t in words]
-                if marked:   # also where the command is not read to its end: its hook, interpreter and log stay protected
+                if marked and id(handler) not in recorded_handlers:   # also where the command is not read to its end: its hook, interpreter and log stay protected
+                    recorded_handlers.add(id(handler))
                     found += [('registered hook', t) for t in hooks] + [('registered interpreter', t) for t in interpreters] + [(ENTRY_LOG, t) for t in logs if os.path.isabs(t)]
             except ScanIncomplete as e:
                 found += unread_entries(f'{e}: {handler["command"][:60]}', own_text(handler["command"]))
