@@ -31,8 +31,8 @@ import { readStdin } from './lib/stdin.mjs';
 import { resolveOmcStateRoot, resolveSessionStatePathsForHook } from './lib/state-root.mjs';
 import { parseWorkflowInvocation, selectWorkflowProfile, createWorkflowState, isValidWorkflowTrackingState, isWorkflowRuntimeSupported, resolveWorkflowStagePrompt, takeWorkflowTranscriptFailure } from './lib/workflow-profile-runtime.mjs';
 import { JEV_POINTS } from './lib/jev-points.mjs';
-import { isJevShadowOptedIn, jevNoulOf, recordJevApplied, recordJevShadow, setJevHookContext, setJevSessionId } from './lib/jev-shadow.mjs';
-import { choiceOf, isYesProbability } from './lib/jev-answers.mjs';
+import { isJevShadowOptedIn, recordJevApplied, recordJevShadow, setJevHookContext, setJevSessionId } from './lib/jev-shadow.mjs';
+import { choiceOf } from './lib/jev-answers.mjs';
 import { createPrdScaffold } from './lib/ralph-startup.mjs';
 
 // Resolve OMC package root: CLAUDE_PLUGIN_ROOT (plugin system) or derive from this script's location
@@ -2024,13 +2024,6 @@ function isTaskSizeSlashAnywhereEnabled(env = process.env) {
   return ['1', 'true'].includes(String(env.OMC_JEV_TASK_SIZE_SLASH_ANYWHERE ?? '').trim().toLowerCase());
 }
 
-// OMC_JEV_INTENT_APPLY=1 lets the active `intent` answer decide whether the
-// intent skill is invoked. Off by default: the heuristic (slash pattern) decides
-// and the answer is only logged.
-function isIntentApplyEnabled(env = process.env) {
-  return ['1', 'true'].includes(String(env.OMC_JEV_INTENT_APPLY ?? '').trim().toLowerCase());
-}
-
 // A slash command starts the prompt or follows whitespace, an opening parenthesis or
 // a quote, and ends at whitespace, the end, a closing parenthesis or square bracket, a quote, or
 // punctuation; a dot only when no word character or letter follows (/ralph.md and /ralph.é are files).
@@ -2151,11 +2144,7 @@ function createHookOutput(additionalContext) {
 
 const SKILL_TRIGGER_QUESTIONS = JEV_POINTS['skill-trigger'].variants.script.questionSets[0];
 
-const INTENT_QUESTIONS = JEV_POINTS.intent.variants.script.questionSets[0];
-
 const TASK_SIZE_QUESTIONS = JEV_POINTS['task-size'].variants.script.questionSets[0];
-
-const INTENT_SLASH_PATTERN = /^\s*\/(?:oh-my-claudecode:|omc:)?intent(?=\s|$|[?!.,;:])/i;
 
 /**
  * Jev delivery guard (scripts/lib/jev-delivery-guard.mjs). Loaded only when OMC_JEV_GUARD is 1 or
@@ -2445,28 +2434,7 @@ async function main() {
         }
       }
     }
-    if (isJevShadowOptedIn('intent', process.env, permissionMode)) {
-      // The answer is read only when it can add the intent skill; otherwise the hook does not wait for it.
-      const intentAnswerUsed =
-        isIntentApplyEnabled() &&
-        !disabledKeywords.has('intent') &&
-        !resolved.some((match) => match.name === 'intent');
-      const jevResult = recordJevShadow({
-        point: 'intent',
-        state: { prompt: cleanPrompt, mode_name: 'intent' },
-        questions: INTENT_QUESTIONS,
-        heuristic: INTENT_SLASH_PATTERN.test(cleanPrompt),
-        permissionMode,
-        waitForAnswer: intentAnswerUsed,
-      });
-      // In active mode with opt-in, intent Jev answer decides whether to invoke the skill
-      // The keywordDetector.disabled opt-out still wins, and intent is added at most once.
-      if (intentAnswerUsed) {
-        if (isYesProbability(jevNoulOf(jevResult, 'intent'))) {
-          resolved.push({ name: 'intent', args: '' });
-        }
-      }
-    }
+    // The intent point is retired (#5039): no Jev call and no intent skill from Jev.
 
     // Apply task-size filtering: suppress heavy keywords for small tasks (issue #4805)
     // Heavy keywords are: ralph, autopilot, team, ralplan
