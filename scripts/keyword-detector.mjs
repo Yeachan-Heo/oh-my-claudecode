@@ -2363,20 +2363,22 @@ async function main() {
       }
     }
     if (isJevShadowOptedIn('intent', process.env, permissionMode)) {
+      // The answer is read only when it can add the intent skill; otherwise the hook does not wait for it.
+      const intentAnswerUsed =
+        isIntentApplyEnabled() &&
+        !disabledKeywords.has('intent') &&
+        !resolved.some((match) => match.name === 'intent');
       const jevResult = recordJevShadow({
         point: 'intent',
         state: { prompt: cleanPrompt, mode_name: 'intent' },
         questions: INTENT_QUESTIONS,
         heuristic: INTENT_SLASH_PATTERN.test(cleanPrompt),
         permissionMode,
+        waitForAnswer: intentAnswerUsed,
       });
       // In active mode with opt-in, intent Jev answer decides whether to invoke the skill
       // The keywordDetector.disabled opt-out still wins, and intent is added at most once.
-      if (
-        isIntentApplyEnabled() &&
-        !disabledKeywords.has('intent') &&
-        !resolved.some((match) => match.name === 'intent')
-      ) {
+      if (intentAnswerUsed) {
         if (isYesProbability(jevNoulOf(jevResult, 'intent'))) {
           resolved.push({ name: 'intent', args: '' });
         }
