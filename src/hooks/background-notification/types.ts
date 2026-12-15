@@ -9,6 +9,8 @@ import type { BackgroundTask } from '../../features/background-agent/index.js';
 
 /**
  * Configuration for background notification hook
+ *
+ * @deprecated No replacement; removal in the next major.
  */
 export interface BackgroundNotificationHookConfig {
   /**
@@ -32,6 +34,8 @@ export interface BackgroundNotificationHookConfig {
 
 /**
  * Input for background notification hook
+ *
+ * @deprecated No replacement; removal in the next major.
  */
 export interface BackgroundNotificationHookInput {
   /** Current session ID */
@@ -47,6 +51,8 @@ export interface BackgroundNotificationHookInput {
 
 /**
  * Output from background notification hook
+ *
+ * @deprecated No replacement; removal in the next major.
  */
 export interface BackgroundNotificationHookOutput {
   /** Whether to continue with the operation */
@@ -59,6 +65,8 @@ export interface BackgroundNotificationHookOutput {
 
 /**
  * Result of checking for background notifications
+ *
+ * @deprecated No replacement; removal in the next major.
  */
 export interface NotificationCheckResult {
   /** Whether there are pending notifications */

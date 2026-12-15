@@ -391,16 +391,6 @@ if (summary.bottlenecks.length > 0) {
 }
 ```
 
-### 6. Clean Up Stale State
-
-Periodically clean up old replay files and stale agent state:
-
-```typescript
-import { cleanupReplayFiles } from 'oh-my-claudecode/hooks/subagent-tracker/session-replay';
-
-cleanupReplayFiles(process.cwd()); // Keeps last 10 sessions
-```
-
 ---
 
 ## Troubleshooting
@@ -509,15 +499,11 @@ recordFileTouch(directory, sessionId, agentId, filePath): void
 // Analysis
 readReplayEvents(directory: string, sessionId: string): ReplayEvent[]
 getReplaySummary(directory: string, sessionId: string): ReplaySummary
-
-// Cleanup
-cleanupReplayFiles(directory: string): number
 ```
 
 ---
 
 ## See Also
 
-- [Analytics System](./ANALYTICS-SYSTEM.md) - Historical note on the removed analytics subsystem and current replacements
 - [Reference](./REFERENCE.md) - Complete feature reference
 - [Architecture](./ARCHITECTURE.md) - System architecture overview
