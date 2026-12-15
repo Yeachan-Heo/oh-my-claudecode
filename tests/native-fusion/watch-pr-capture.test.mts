@@ -86,6 +86,40 @@ const rollupPage = (name: string, endCursor: string | null = null, state: "pass"
   } } } }] } } } },
 });
 
+for (const signal of ["SIGINT", "SIGTERM"]) {
+  test(`capture CLI drains a detached gh ignoring TERM on ${signal}`, { skip: process.platform === "win32" }, () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "omc-watch-interrupt-"));
+    try {
+      // Signal only after the child is ready, without a startup timing guess.
+      const entry = signal === "SIGINT" ? "pr" : "api";
+      if (entry === "api") writeFileSync(path.join(dir, "pr"), `console.log(${JSON.stringify(view(7))});`);
+      writeFileSync(path.join(dir, entry), `
+        require("node:fs").writeFileSync("pid", String(process.pid));
+        process.on("SIGTERM", () => {});
+        setTimeout(() => process.exit(2), 15000);
+        process.kill(process.ppid, "${signal}");
+      `);
+      const result = spawnSync(process.execPath, ["--import", tsx, cli, "--repo", "example/project", "--pr", "7"], {
+        cwd: dir, encoding: "utf8", timeout: 10000, killSignal: "SIGKILL",
+        env: { ...process.env, GH_BINARY: process.execPath },
+      });
+      assert.ifError(result.error);
+      const pid = Number(readFileSync(path.join(dir, "pid"), "utf8"));
+      try {
+        process.kill(pid, 0);
+        process.kill(pid, "SIGKILL");
+        assert.fail(`gh still running after ${signal}`);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
+      }
+      assert.equal(result.status, 1, result.stderr);
+      assert.equal(JSON.parse(result.stdout).failure.code, 130);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+}
+
 test("capture CLI emits one validated ordered observation for explicit repeated targets", () => {
   const dir = mkdtempSync(path.join(tmpdir(), "omc-watch-capture-"));
   try {

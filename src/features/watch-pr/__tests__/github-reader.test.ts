@@ -192,6 +192,47 @@ describe('live GitHub watch reader', () => {
     });
   });
 
+  it.each([
+    ['NEUTRAL', 'skipping', 'waiting'],
+    ['SKIPPED', 'skipping', 'waiting'],
+    ['CANCELLED', 'cancel', 'blocked'],
+    ['FAILURE', 'fail', 'blocked'],
+  ] as const)('captures GraphQL %s and applies its verdict and confirmation policy', async (conclusion, state, verdict) => {
+    const { executor } = transport({
+      view: () => view(7), checks: passingChecks, threads: emptyThreads,
+      rollup: () => rollupPage([checkRun('ci', 'COMPLETED', conclusion)]),
+    });
+    const observation = await captureGithubObservation({ targets: [explicit()], mode: 'single', now: () => NOW, executor });
+    expect(observation.snapshots[0]).toMatchObject({
+      checks: { kind: 'available', source: 'graphql-rollup', checks: [{ name: 'ci', state }] },
+    });
+    expect(observeWatchStatus(observation)).toMatchObject({ verdict: { kind: verdict }, mergeAuthorized: false });
+
+    const reader = createGhWatchReader({ executor });
+    const options = { intervalSeconds: 10, timeoutSeconds: 600, maxAttempts: 10, maxQueryFailures: 3 };
+    const first = await runWatchStep(createWatchRun([target()], 'single', NOW, options), { reader, now: () => NOW });
+    expect(first).toMatchObject({
+      kind: 'observation', done: state !== 'skipping', status: { verdict: { kind: verdict }, mergeAuthorized: false },
+    });
+    if (state !== 'skipping') {
+      expect(first.state.noChecksSince).toEqual([]);
+      return;
+    }
+    expect(first.state.noChecksSince).toEqual([{ identity: target(), observedAt: new Date(NOW).toISOString() }]);
+    const confirming = await runWatchStep(first.state, { reader, now: () => NOW + 30_000 });
+    expect(confirming).toMatchObject({
+      kind: 'observation', done: false, status: { verdict: { kind: 'waiting' }, mergeAuthorized: false },
+    });
+    expect(confirming.state.noChecksSince).toEqual(first.state.noChecksSince);
+    const confirmed = await runWatchStep(confirming.state, { reader, now: () => NOW + 60_000 });
+    expect(confirmed).toMatchObject({
+      kind: 'observation', done: true, status: {
+        verdict: { kind: 'clear' }, mergeAuthorized: false,
+        snapshots: [{ checks: { kind: 'available', source: 'graphql-rollup', checks: [{ name: 'ci', state }] } }],
+      },
+    });
+  });
+
   it('reads a complete paginated rollup', async () => {
     const { executor } = transport({
       view: () => view(7),

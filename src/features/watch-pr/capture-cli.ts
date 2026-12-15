@@ -87,13 +87,17 @@ export async function runCaptureCli(
     });
     return 1;
   }
+  const shutdown = new AbortController();
+  const interrupt = () => shutdown.abort();
+  process.on('SIGINT', interrupt);
+  process.on('SIGTERM', interrupt);
   try {
     const ghBinary = env.GH_BINARY?.trim() || 'gh';
     const executor = createGhProcessExecutor({
       ghBinary, timeoutMs: (options.timeoutSeconds ?? 60) * 1000,
     });
     const observation = await captureGithubObservation({
-      targets: options.targets, mode: options.mode, now, executor,
+      targets: options.targets, mode: options.mode, now, executor, signal: shutdown.signal,
     });
     emit(observation);
     return 0;
@@ -106,6 +110,9 @@ export async function runCaptureCli(
       ...(failure ? { failure } : {}),
     });
     return 1;
+  } finally {
+    process.off('SIGINT', interrupt);
+    process.off('SIGTERM', interrupt);
   }
 }
 

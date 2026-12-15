@@ -361,6 +361,9 @@ export async function captureGithubObservation(options: CaptureOptions): Promise
     reviewRequired: options.reviewRequired ?? true,
     signal: options.signal,
   });
+  // Individual surface reads may record cancellation as unavailable data.
+  // Never emit an interrupted one-shot capture as a successful observation.
+  if (options.signal?.aborted) throw cancelled();
   return parseWatchObservation({
     schemaVersion: 1,
     sequence: options.sequence ?? 1,
