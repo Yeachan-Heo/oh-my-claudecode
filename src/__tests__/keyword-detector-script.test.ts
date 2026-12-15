@@ -361,6 +361,35 @@ describe('keyword-detector.mjs mode-message dispatch', () => {
   });
 
   it.each([
+    'When you are ready, build me a CLI for invoices.',
+    'When ready build me a CLI for invoices.',
+    'What I need is for you to build me a CLI for invoices.',
+    '- When you are ready, build me a CLI for invoices.',
+    '1. What I need is for you to build me a CLI for invoices.',
+    'Where possible, build me a CLI for invoices.',
+    'Based on commit abc1234 build me a CLI for invoices.',
+    'Implement this request: "When ready build me a CLI for invoices."',
+    'Implement this request: (When ready build me a CLI for invoices.)',
+  ])('activates autopilot for the creation request "%s" in both shipped hooks', (prompt) => {
+    for (const detectorPath of [SCRIPT_PATH, TEMPLATE_PATH]) {
+      const output = runKeywordDetector(prompt, process.cwd(), 'session-5417-creation', {}, detectorPath);
+      expect(output.hookSpecificOutput?.additionalContext ?? '').toContain('[MAGIC KEYWORD: AUTOPILOT]');
+    }
+  });
+
+  it.each([
+    'When you are ready, should I build me a CLI for invoices',
+    'When do I build me a CLI for invoices?',
+    'Where possible, should I build me a CLI for invoices?',
+    'Implement this request: "When do I build me a CLI for invoices?"',
+  ])('keeps the conditional question "%s" out of autopilot in both shipped hooks', (prompt) => {
+    for (const detectorPath of [SCRIPT_PATH, TEMPLATE_PATH]) {
+      const output = runKeywordDetector(prompt, process.cwd(), 'session-5417-conditional-question', {}, detectorPath);
+      expect(output.hookSpecificOutput?.additionalContext ?? '').not.toContain('[MAGIC KEYWORD: AUTOPILOT]');
+    }
+  });
+
+  it.each([
     'Fix the cron first.\nautopilot: waiting for a task',
     'Fix the cron first.\nautopilot: complete',
     'Fix the cron first.\nautopilot test suite is red',
@@ -1066,6 +1095,43 @@ diff --git a/a b/b
     expect(output.continue).toBe(true);
     expect(context).toContain('[MAGIC KEYWORD: AUTOPILOT]');
     expect(existsSync(join(cwd, '.omc', 'state', 'sessions', sessionId, 'autopilot-state.json'))).toBe(true);
+  });
+
+  // The creation phrases go through the explicit autopilot gate: a question or a quoted example does not start it.
+  it.each<[string, boolean]>([
+    ['what if you build me an app for invoices?', false],
+    ['the docs say "build me an app for invoices" is an example', false],
+    ['build me an app for invoices', true],
+    ['Do build me a CLI to list local files.', true],
+    ['Do me a favor and build me a CLI for invoices.', true],
+    ['Do you build me a CLI for invoices', false],
+    ['I want a dashboard with the heading "What changed?"', true],
+    ['Build me a CLI with the prompt “Ready?”', true],
+    ['Build me a CLI with the prompt “Ready?” or not?', false],
+    ['what if you make me a tool for invoices?', false],
+    ['the docs say "make me a tool for invoices" is an example', false],
+    ['make me a tool for invoices', true],
+    ['what if I want a dashboard for invoices?', false],
+    ['the docs say "I want a dashboard for invoices" is an example', false],
+    ['I want a dashboard for invoices', true],
+    ['what if I want an api for invoices?', false],
+    ['the docs say "I want an api for invoices" is an example', false],
+    ['I want an api for invoices', true],
+    ['Thanks. Now build me an app for invoices.', true],
+    ['Thanks. Now I want a dashboard for invoices', true],
+    ['Build me a CLI: it should list local files.', true],
+    ['Build me a CLI: should it support local files?', true],
+    ['I want a dashboard: the data comes from Postgres.', true],
+    ['Thanks. Now build me a CLI: it should list local files.', true],
+    ['Thanks. Now build me a CLI: should it support local files?', true],
+    ['Build me a CLI, should it support local files?', false],
+    ['Implement this request: "build me an app for invoices".', true],
+  ])('starts autopilot for "%s" only when the phrase is the command (expected %s)', (prompt, expected) => {
+    for (const detectorPath of [SCRIPT_PATH, TEMPLATE_PATH]) {
+      const output = runKeywordDetector(prompt, process.cwd(), 'session-build-me-gate', {}, detectorPath);
+      const context = output.hookSpecificOutput?.additionalContext ?? '';
+      expect(context.includes('[MAGIC KEYWORD: AUTOPILOT]')).toBe(expected);
+    }
   });
 
   // Regression (issue #3380): a keyword quoted inside reported/example text
