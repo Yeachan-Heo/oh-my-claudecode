@@ -179,6 +179,8 @@ function findLastCompactBoundaryEndOffset(
         if (line && isCompactBoundaryLine(line.line)) {
           return line.endOffset;
         }
+        // A negative lastIndexOf offset would restart the search from the end.
+        if (index === 0) break;
         index = chunk.lastIndexOf(COMPACT_BOUNDARY_MARKER_BYTES, index - 1);
       }
 
@@ -202,38 +204,42 @@ function countLocalApiRequestRecordBytes(
   const fd = openSync(transcriptPath, "r");
   try {
     const chunk = Buffer.allocUnsafe(SCAN_CHUNK_BYTES);
-    const prefix = Buffer.allocUnsafe(LOCAL_API_REQUEST_PREFIX.length);
+    const prefix = LOCAL_API_REQUEST_PREFIX;
     let excludedBytes = 0;
-    let lineStart = start;
-
-    const countLine = (lineEndExclusive: number): void => {
-      const lineLength = lineEndExclusive - lineStart;
-      if (lineLength >= prefix.length) {
-        const bytesRead = readSync(fd, prefix, 0, prefix.length, lineStart);
-        if (
-          bytesRead === prefix.length &&
-          prefix.equals(LOCAL_API_REQUEST_PREFIX)
-        ) {
-          excludedBytes += lineLength;
-        }
-      }
-      lineStart = lineEndExclusive;
-    };
+    let lineLength = 0;
+    let matchesPrefix = true;
 
     let position = start;
     while (position < end) {
-      const length = Math.min(SCAN_CHUNK_BYTES, end - position);
-      readSync(fd, chunk, 0, length, position);
+      const requested = Math.min(SCAN_CHUNK_BYTES, end - position);
+      const length = readSync(fd, chunk, 0, requested, position);
+      if (length === 0) break;
       const view = chunk.subarray(0, length);
-      let newline = view.indexOf(0x0a);
-      while (newline !== -1) {
-        countLine(position + newline + 1);
-        newline = view.indexOf(0x0a, newline + 1);
+      let offset = 0;
+      while (offset < length) {
+        const newline = view.indexOf(0x0a, offset);
+        const next = newline === -1 ? length : newline + 1;
+
+        // Only the prefix match and line length need to survive a chunk split.
+        while (matchesPrefix && offset < next && lineLength < prefix.length) {
+          matchesPrefix = view[offset] === prefix[lineLength];
+          offset++;
+          lineLength++;
+        }
+        lineLength += next - offset;
+        offset = next;
+
+        if (newline !== -1 || position + offset === end) {
+          if (matchesPrefix && lineLength >= prefix.length) {
+            excludedBytes += lineLength;
+          }
+          lineLength = 0;
+          matchesPrefix = true;
+        }
       }
       position += length;
     }
 
-    if (lineStart < end) countLine(end);
     return excludedBytes;
   } finally {
     closeSync(fd);

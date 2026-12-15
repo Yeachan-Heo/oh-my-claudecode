@@ -31,10 +31,11 @@
  *   denialMarker(key, n)  -> "[denial <16-hex hash> #<n>]", #0 when n is unknown
  */
 import { createHash } from 'node:crypto';
-import { appendFileSync, closeSync, mkdirSync, openSync, readFileSync, readSync, statSync } from 'node:fs';
+import { closeSync, mkdirSync, readSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { rotateJevLog } from '../jev-resolve.mjs';
 import { atomicWriteFileSync, withStateFileLockAtPathSync } from './atomic-write.mjs';
+import { appendRegularFile, openRegularFile, readRegularFile } from './regular-file.mjs';
 
 const DEFAULT_K = 3;
 const DEFAULT_WINDOW_S = 120;
@@ -97,7 +98,7 @@ export function lastAssistantMessageId(transcriptPath) {
     const st = statSync(transcriptPath);
     if (!st.isFile() || st.size === 0) return null;
     const length = Math.min(st.size, TRANSCRIPT_TAIL_BYTES);
-    const fd = openSync(transcriptPath, 'r');
+    const fd = openRegularFile(transcriptPath);
     let text = '';
     try {
       const buffer = Buffer.alloc(length);
@@ -155,7 +156,7 @@ export function writeDenialRow(row, logDir) {
       }
       full = cut;
     }
-    appendFileSync(path, line + '\n', 'utf8');
+    appendRegularFile(path, line + '\n');
     return full.id;
   } catch {
     return null;
@@ -171,7 +172,7 @@ export function denialStateFileName(agentId) {
 /** Read the state: 'ok' (usable), 'missing' (a fresh session), 'broken' (unreadable JSON) or 'nan' (wrong shape). */
 function readState(path) {
   let raw;
-  try { raw = readFileSync(path, 'utf8'); } catch { return { kind: 'missing', state: null }; }
+  try { raw = readRegularFile(path); } catch { return { kind: 'missing', state: null }; }
   let state = null;
   try { state = JSON.parse(raw); } catch { return { kind: 'broken', state: null }; }
   if (!state || typeof state !== 'object' || Array.isArray(state) || state.version !== 1

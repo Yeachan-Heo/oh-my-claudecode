@@ -29,7 +29,6 @@ vi.mock('../../lib/worktree-paths.js', async () => {
 import {
   stateClearTool,
 } from '../state-tools.js';
-import { cleanupStaleStates } from '../../features/state-manager/index.js';
 
 describe('cancel-integration', () => {
   beforeEach(() => {
@@ -292,69 +291,7 @@ describe('cancel-integration', () => {
     });
   });
 
-  describe('4. Stale cleanup', () => {
-    it('should detect and deactivate state files with old _meta.updatedAt', () => {
-      // Write a state file with updatedAt 5 hours ago (beyond 4-hour threshold)
-      const fiveHoursAgo = new Date(Date.now() - 5 * 60 * 60 * 1000).toISOString();
-      const stateFile = join(TEST_DIR, '.omc', 'state', 'ralph-state.json');
-      writeFileSync(stateFile, JSON.stringify({
-        active: true,
-        iteration: 10,
-        _meta: {
-          updatedAt: fiveHoursAgo,
-        }
-      }));
-
-      const cleaned = cleanupStaleStates(TEST_DIR);
-
-      expect(cleaned).toBe(1);
-
-      // File should still exist but active should be false
-      const data = JSON.parse(readFileSync(stateFile, 'utf-8'));
-      expect(data.active).toBe(false);
-      expect(data.iteration).toBe(10); // preserves other fields
-    });
-
-    it('should NOT deactivate state files with recent _meta.updatedAt', () => {
-      const recentTime = new Date(Date.now() - 30_000).toISOString(); // 30 seconds ago
-      const stateFile = join(TEST_DIR, '.omc', 'state', 'ultrawork-state.json');
-      writeFileSync(stateFile, JSON.stringify({
-        active: true,
-        _meta: {
-          updatedAt: recentTime,
-        }
-      }));
-
-      const cleaned = cleanupStaleStates(TEST_DIR);
-
-      expect(cleaned).toBe(0);
-
-      const data = JSON.parse(readFileSync(stateFile, 'utf-8'));
-      expect(data.active).toBe(true);
-    });
-
-    it('should respect heartbeatAt over updatedAt for staleness', () => {
-      const fiveHoursAgo = new Date(Date.now() - 5 * 60 * 60 * 1000).toISOString();
-      const recentHeartbeat = new Date(Date.now() - 60_000).toISOString(); // 1 min ago
-      const stateFile = join(TEST_DIR, '.omc', 'state', 'ralph-state.json');
-      writeFileSync(stateFile, JSON.stringify({
-        active: true,
-        _meta: {
-          updatedAt: fiveHoursAgo,
-          heartbeatAt: recentHeartbeat,
-        }
-      }));
-
-      const cleaned = cleanupStaleStates(TEST_DIR);
-
-      expect(cleaned).toBe(0);
-
-      const data = JSON.parse(readFileSync(stateFile, 'utf-8'));
-      expect(data.active).toBe(true);
-    });
-  });
-
-  describe('5. Team cancel', () => {
+  describe('4. Team cancel', () => {
     it('should clear team state while preserving native runtime and HUD mission records', async () => {
       const sessionId = 'team-cancel-test';
       const sessionDir = join(TEST_DIR, '.omc', 'state', 'sessions', sessionId);

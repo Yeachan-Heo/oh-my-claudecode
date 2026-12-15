@@ -8,6 +8,7 @@ import type { JevAnswer, JevQuestions } from '../types.js';
 const ENV_KEYS = [
   'TYPESAFE_API_KEY',
   'OMC_JEV',
+  'OMC_JEV_PROFILE',
   'OMC_JEV_TIMEOUT_MS',
   'OMC_JEV_MAX_REQUESTS',
   'OMC_JEV_EXCERPT_CHARS',
@@ -23,6 +24,8 @@ const ENV_KEYS = [
   'OMC_JEV_BREAKER',
   'OMC_JEV_BREAKER_DIR',
   'OMC_JEV_MAX_RPM',
+  'OMC_JEV_MODEL',
+  'OMC_JEV_COMPACT_PRIVATE_PATHS',
   'OMC_JEV_QUIET',
 ] as const;
 
@@ -63,6 +66,62 @@ function jevOk(answer: Partial<JevAnswer>): Response {
 function httpErrorResponse(): Response {
   return { ok: false, status: 500, json: async () => ({}) } as unknown as Response;
 }
+
+describe('OMC_JEV_PROFILE with a value that names no known profile', () => {
+  beforeEach(() => {
+    delete process.env.OMC_JEV;
+    process.env.TYPESAFE_API_KEY = 'test-key';
+    process.env.OMC_JEV_PROFILE = 'minimal';
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  /** The calls of console.error that carry the profile warning. */
+  function warningsOf(spy: { mock: { calls: unknown[][] } }): unknown[][] {
+    return spy.mock.calls.filter((call) => String(call[0]).includes('OMC_JEV_PROFILE'));
+  }
+
+  const judge = () => resolveJudgment({ point: 'model-routing', state: {}, questions: QUESTIONS, twin: () => TWIN });
+
+  it('is ignored, with one line on stderr however many calls read it', async () => {
+    const spy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    expect((await judge()).mode).toBe('off');
+    expect((await judge()).mode).toBe('off');
+    expect(warningsOf(spy)).toEqual([['[jev] OMC_JEV_PROFILE is not a known profile (evidenced, all-shadow): ignored']]);
+  });
+
+  it.each([
+    ['equal to the key', 'test-key'],
+    ['holding the key', 'minimal-test-key'],
+  ])('prints no part of the value when the profile is %s', async (_case, profile) => {
+    process.env.OMC_JEV_PROFILE = profile;
+    const spy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    await judge();
+    expect(warningsOf(spy)).toEqual([['[jev] OMC_JEV_PROFILE is not a known profile (evidenced, all-shadow): ignored']]);
+    expect(spy.mock.calls.map((call) => String(call[0])).join('\n')).not.toContain('test-key');
+  });
+
+  it.each([
+    ['OMC_JEV_QUIET=1', () => { process.env.OMC_JEV_QUIET = '1'; }],
+    ['OMC_JEV_QUIET with surrounding blanks', () => { process.env.OMC_JEV_QUIET = ' 1 '; }],
+    ['no key', () => { delete process.env.TYPESAFE_API_KEY; }],
+    ['OMC_JEV=off', () => { process.env.OMC_JEV = 'off'; }],
+  ])('prints nothing with %s', async (_case, setup) => {
+    setup();
+    const spy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    await judge();
+    expect(warningsOf(spy)).toEqual([]);
+  });
+
+  it('prints nothing for a known profile', async () => {
+    process.env.OMC_JEV_PROFILE = 'evidenced';
+    const spy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    await judge();
+    expect(warningsOf(spy)).toEqual([]);
+  });
+});
 
 interface CapturedCall {
   url: string;
@@ -472,5 +531,55 @@ describe('resolveJudgment', () => {
     } finally {
       errorSpy.mockRestore();
     }
+  });
+});
+
+describe('the requested model (OMC_JEV_MODEL)', () => {
+  const bodyModel = async () => {
+    const { fetchFn, calls } = captureFetch(() => jevOk({ choice: 'opus' }));
+    await call({ point: 'model-routing', fetchFn });
+    return JSON.parse(calls[0].init?.body as string).model;
+  };
+
+  it('a set variable names the model in the request body, surrounding spaces trimmed', async () => {
+    process.env.TYPESAFE_API_KEY = 'test-key';
+    process.env.OMC_JEV_MODEL = 'jev-2026.2';
+    expect(await bodyModel()).toBe('jev-2026.2');
+    process.env.OMC_JEV_MODEL = '  jev-2026.3  ';
+    expect(await bodyModel()).toBe('jev-2026.3');
+  });
+
+  it('an unset or blank variable asks for the default alias', async () => {
+    process.env.TYPESAFE_API_KEY = 'test-key';
+    expect(await bodyModel()).toBe('jev-latest');
+    process.env.OMC_JEV_MODEL = '   ';
+    expect(await bodyModel()).toBe('jev-latest');
+    process.env.OMC_JEV_MODEL = '';
+    expect(await bodyModel()).toBe('jev-latest');
+  });
+});
+
+describe('a private path in the served model', () => {
+  it('is hidden in the shadow line', async () => {
+    process.env.TYPESAFE_API_KEY = 'test-key';
+    process.env.OMC_JEV_COMPACT_PRIVATE_PATHS = '/data/clients';
+    const { fetchFn } = captureFetch(() => ({ ok: true, status: 200, json: async () => ({ answers: { route: { type: 'choice', choice: 'opus' } }, model: 'jev-2026.1 (/data/clients/x)' }) }) as unknown as Response);
+    await call({ point: 'model-routing', fetchFn });
+    expect(JSON.parse(await readLog()).model).toBe('jev-2026.1 ([private path])');
+  });
+});
+
+describe('a key fragment in the served model', () => {
+  const KEY = 'tsk-test-SECRET-KEY-8f3a2c91';
+
+  it('is withheld in the shadow line, and the line holds no fragment of the key, where the 100-character cut would split the key run', async () => {
+    process.env.TYPESAFE_API_KEY = KEY;
+    // 95 characters that hold no part of the key, then 12 of it: the cut would keep 5 of them, so the raw name is checked first.
+    const model = 'm'.repeat(95) + KEY.slice(0, 12);
+    const { fetchFn } = captureFetch(() => ({ ok: true, status: 200, json: async () => ({ answers: { route: { type: 'choice', choice: 'opus' } }, model }) }) as unknown as Response);
+    await call({ point: 'model-routing', fetchFn });
+    const logged = await readLog();
+    expect(JSON.parse(logged).model).toBe('[withheld]');
+    expect(logged).not.toContain(KEY.slice(0, 5));
   });
 });

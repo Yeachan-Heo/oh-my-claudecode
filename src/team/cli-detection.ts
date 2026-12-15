@@ -2,6 +2,13 @@
 // and additional CLI detection utilities
 export { isCliAvailable, validateCliAvailable, getContract, type CliAgentType } from './model-contract.js';
 
+import {
+  assertHeadlessSupported,
+  clearResolvedPathCache,
+  resolveValidatedBinaryPath,
+  type CliAgentType,
+} from './model-contract.js';
+
 import { existsSync } from 'fs';
 import path from 'path';
 import { spawnSync, type SpawnSyncOptionsWithStringEncoding } from 'child_process';
@@ -232,17 +239,19 @@ function successfulVersionResult(
   };
 }
 
-function executeCliProbe(binary: string, platform: NodeJS.Platform): ProbeExecutionResult {
-  if (!isValidBinaryName(binary)) {
-    return { found: false, error: INVALID_BINARY_ERROR, versionExitedZero: false };
-  }
+function publicProbeResult(result: ProbeExecutionResult): CliProbeResult {
+  return {
+    found: result.found,
+    ...(result.path === undefined ? {} : { path: result.path }),
+    ...(result.version === undefined ? {} : { version: result.version }),
+    ...(result.error === undefined ? {} : { error: result.error }),
+  };
+}
 
-  const model = platformModel(platform);
-  const resolvedPath = resolveCliPath(binary, model);
-  if (!resolvedPath) {
-    return { found: false, error: RESOLVER_ERROR, versionExitedZero: false };
-  }
-
+function executeResolvedCliProbe(
+  resolvedPath: string,
+  model: PlatformModel,
+): ProbeExecutionResult {
   let directResult: SpawnResult;
   try {
     directResult = spawnSync(resolvedPath, ['--version'], directVersionOptions()) as SpawnResult;
@@ -269,15 +278,40 @@ function executeCliProbe(binary: string, platform: NodeJS.Platform): ProbeExecut
   return failedVersionResult(resolvedPath);
 }
 
+function executeCliProbe(binary: string, platform: NodeJS.Platform): ProbeExecutionResult {
+  if (!isValidBinaryName(binary)) {
+    return { found: false, error: INVALID_BINARY_ERROR, versionExitedZero: false };
+  }
+
+  const model = platformModel(platform);
+  const resolvedPath = resolveCliPath(binary, model);
+  if (!resolvedPath) {
+    return { found: false, error: RESOLVER_ERROR, versionExitedZero: false };
+  }
+
+  return executeResolvedCliProbe(resolvedPath, model);
+}
+
 /** Resolve a provider CLI and perform a bounded, shell-free optional version probe. */
 export function probeCli(binary: string, platform: NodeJS.Platform = process.platform): CliProbeResult {
-  const result = executeCliProbe(binary, platform);
-  return {
-    found: result.found,
-    ...(result.path === undefined ? {} : { path: result.path }),
-    ...(result.version === undefined ? {} : { version: result.version }),
-    ...(result.error === undefined ? {} : { error: result.error }),
-  };
+  return publicProbeResult(executeCliProbe(binary, platform));
+}
+
+/** Resolve the executable for a fresh team launch, before optional diagnostics. */
+export function resolvePreflightBinaryPath(agentType: CliAgentType): { path: string } {
+  assertHeadlessSupported(agentType);
+  clearResolvedPathCache();
+  return { path: resolveValidatedBinaryPath(agentType) };
+}
+
+export function probeTeamCli(agentType: CliAgentType): CliProbeResult {
+  let resolvedPath: string;
+  try {
+    resolvedPath = resolvePreflightBinaryPath(agentType).path;
+  } catch (error) {
+    return { found: false, error: error instanceof Error ? error.message : String(error) };
+  }
+  return publicProbeResult(executeResolvedCliProbe(resolvedPath, platformModel(process.platform)));
 }
 
 /**

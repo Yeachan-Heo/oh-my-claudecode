@@ -9,9 +9,6 @@
  * team / ralph execution directly.
  */
 
-import { readPlanningArtifacts, isPlanningComplete, readApprovedExecutionLaunchHint } from '../planning/artifacts.js';
-import type { ApprovedExecutionLaunchHint } from '../planning/artifacts.js';
-
 export type FollowupMode = 'team' | 'ralph';
 
 export interface ApprovedExecutionFollowupContext {
@@ -21,11 +18,6 @@ export interface ApprovedExecutionFollowupContext {
   approvedExecutionLaunchHint?: boolean;
   /** True only when the ralplan workflow has ended instead of still planning. */
   ralplanTerminal?: boolean;
-}
-
-export interface TeamFollowupContext {
-  hint: ApprovedExecutionLaunchHint;
-  launchCommand: string;
 }
 
 /**
@@ -91,25 +83,4 @@ export function isApprovedExecutionFollowupShortcut(
   if (mode === 'ralph') return isShortRalphFollowupRequest(text);
 
   return false;
-}
-
-/**
- * Resolve the full follow-up context for a short team follow-up.
- * Reads the approved plan and extracts the launch configuration.
- * Returns null when no approved plan is available.
- */
-export function resolveApprovedTeamFollowupContext(
-  cwd: string,
-  _task: string
-): TeamFollowupContext | null {
-  const artifacts = readPlanningArtifacts(cwd);
-  if (!isPlanningComplete(artifacts)) return null;
-
-  const hint = readApprovedExecutionLaunchHint(cwd, 'team');
-  if (!hint) return null;
-
-  return {
-    hint,
-    launchCommand: hint.command,
-  };
 }

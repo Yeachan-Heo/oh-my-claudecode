@@ -9,6 +9,7 @@ import {
   awaitWorkerLaunchAcknowledgement,
   awaitWorkerLaunchProviderStarted,
   buildWorkerLaunchBootstrapSpec,
+  observeWorkerLaunchProvider,
   prepareWorkerLaunchAttempt,
   retireAndCleanupCurrentWorkerLaunchAttempt,
   runWorkerLaunchBootstrap,
@@ -196,6 +197,78 @@ describe('worker recovery activation gate', () => {
       if (!rollbackComplete) {
         await retireAndCleanupCurrentWorkerLaunchAttempt(launchAttempt, 'nested_bootstrap_rollback_cleanup', async () => true).catch(() => false);
       }
+      await bootstrap.catch(() => ({ outcome: 'provider_spawn_failed' as const }));
+    }
+  });
+
+  // A recovery launch records the gate process, not the provider behind it.
+  // Startup settlement reads provider liveness from that record.
+  it.runIf(process.platform !== 'win32')('reads a recovery launch as dead once the provider behind its gate exits', async () => {
+    const readyPath = join(cwd, 'gated-exit-ready.json');
+    const activatePath = join(cwd, 'gated-exit-activate.json');
+    const runPath = join(cwd, 'gated-exit-run.json');
+    const gateSpecPath = join(cwd, 'gated-exit-gate.json');
+    const stopPath = join(cwd, 'gated-exit.stop');
+    const launchAttempt = await prepareWorkerLaunchAttempt({
+      cwd,
+      teamName: 'recovery-gate-team',
+      workerName: 'worker-1',
+      instanceId: INSTANCE_ID,
+      paneId: '%gated-exit',
+      provider: 'grok',
+      runtimeCliPath: '/runtime-cli.cjs',
+      context: { kind: 'recovery', recovery_id: 'recovery-gated-exit', replacement_generation: 4, pane_attempt_id: 'attempt-gated-exit' },
+    });
+    const record = {
+      recovery_id: 'recovery-gated-exit', worker_name: 'worker-1', replacement_generation: 4,
+      pane_attempt_id: 'attempt-gated-exit', launch_attempt_id: launchAttempt.attempt_id,
+      launch_nonce: launchAttempt.nonce, instance_id: INSTANCE_ID, written_at: new Date().toISOString(),
+    };
+    const providerScript = `setInterval(()=>{if(require('node:fs').existsSync(${JSON.stringify(stopPath)}))process.exit(0)},20)`;
+    const gate = {
+      recoveryId: 'recovery-gated-exit', workerName: 'worker-1', replacementGeneration: 4,
+      paneAttemptId: 'attempt-gated-exit', readyPath, activatePath, runPath,
+      launchAttempt, providerArgv: [process.execPath, '-e', providerScript], cwd,
+      timeoutMs: 5_000, pollIntervalMs: 5,
+    };
+    writeFileSync(gateSpecPath, JSON.stringify(gate));
+    const gateModuleUrl = pathToFileURL(join(process.cwd(), 'src/team/worker-activation-gate.ts')).href;
+    const tsxLoader = join(process.cwd(), 'node_modules/tsx/dist/loader.mjs');
+    // Ends the way runtime-cli's --recovery-gate entry does.
+    const gateRunner = [
+      "import { readFileSync } from 'node:fs'",
+      `const { runWorkerActivationGate } = await import(${JSON.stringify(gateModuleUrl)})`,
+      `const result = await runWorkerActivationGate(JSON.parse(readFileSync(${JSON.stringify(gateSpecPath)}, 'utf8')))`,
+      "if (result.outcome !== 'ran') process.exit(1)",
+      'process.exit(result.exitCode ?? 0)',
+    ].join(';');
+    const spec = buildWorkerLaunchBootstrapSpec(
+      launchAttempt,
+      [process.execPath, '--import', tsxLoader, '--input-type=module', '-e', gateRunner],
+      cwd,
+      { providerEnv: { OMC_RECOVERY_GATE_SPEC: JSON.stringify(gate) }, releaseAfterSpawn: true },
+    );
+    const bootstrap = runWorkerLaunchBootstrap(spec);
+    try {
+      await expect(awaitWorkerLaunchAcknowledgement(launchAttempt, { timeoutMs: 2_000, pollIntervalMs: 5 }))
+        .resolves.toEqual({ ok: true });
+      await expect(awaitWorkerLaunchProviderStarted(launchAttempt, { timeoutMs: 2_000, pollIntervalMs: 5 }))
+        .resolves.toBe(true);
+      await expect.poll(() => existsSync(readyPath), { timeout: 2_000, interval: 5 }).toBe(true);
+      writeFileSync(activatePath, JSON.stringify(record));
+      writeFileSync(runPath, JSON.stringify(record));
+      await expect.poll(() => existsSync(`${runPath}.launched`), { timeout: 2_000, interval: 5 }).toBe(true);
+      const started = JSON.parse(readFileSync(launchAttempt.startedPath, 'utf8')) as { pid: number };
+      const launched = JSON.parse(readFileSync(`${runPath}.launched`, 'utf8')) as { provider_pid: number };
+      expect(started.pid).not.toBe(launched.provider_pid);
+      await expect(observeWorkerLaunchProvider(launchAttempt)).resolves.toBe('alive');
+
+      writeFileSync(stopPath, '');
+
+      await expect.poll(() => observeWorkerLaunchProvider(launchAttempt), { timeout: 5_000, interval: 20 }).toBe('dead');
+      await expect(bootstrap).resolves.toMatchObject({ outcome: 'ran', exitCode: 0 });
+    } finally {
+      writeFileSync(stopPath, '');
       await bootstrap.catch(() => ({ outcome: 'provider_spawn_failed' as const }));
     }
   });

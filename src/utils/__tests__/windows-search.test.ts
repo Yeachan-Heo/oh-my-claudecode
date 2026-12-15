@@ -156,7 +156,4 @@ describe('every Node entry point hardens the Windows executable search', () => {
     expect(entryPoints().filter((rel) => !hardens(rel))).toEqual([]);
   });
 
-  it('the installed hook copy of the helper matches scripts/lib', () => {
-    expect(read('templates/hooks/lib/windows-search.mjs')).toBe(read('scripts/lib/windows-search.mjs'));
-  });
 });

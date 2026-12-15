@@ -41,6 +41,7 @@ import {
 import { runDaemonPanelQuotaPass } from './panel-quota-wait.js';
 import { isHerdrPaneId } from '../../team/tmux-session.js';
 import {
+  DEFAULT_POLL_INTERVAL_SECONDS,
   DaemonState,
   DaemonConfig,
   DaemonResponse,
@@ -59,7 +60,7 @@ const __filename = fileURLToPath(import.meta.url);
 
 /** Default configuration */
 const DEFAULT_CONFIG: Required<DaemonConfig> = {
-  pollIntervalMs: 60 * 1000, // 1 minute
+  pollIntervalMs: DEFAULT_POLL_INTERVAL_SECONDS * 1000,
   paneLinesToCapture: 15,
   verbose: false,
   stateFilePath: getGlobalOmcStatePath('rate-limit-daemon.json'),

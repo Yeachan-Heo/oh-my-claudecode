@@ -29,3 +29,47 @@ describe('encodeProjectPath', () => {
     expect(encodeProjectPath('/home/me/My Proj')).toBe('-home-me-My-Proj');
   });
 });
+
+describe('encodeProjectPath long paths', () => {
+  // Claude Code cuts an encoded name longer than 200 chars to 200 and appends
+  // `-<hash>`: the absolute 32-bit Java-style string hash of the ORIGINAL path
+  // in base 36. Expected values come from that rule as shipped in Claude Code
+  // 2.1.305.
+
+  it('leaves a name of exactly 200 chars unchanged', () => {
+    const path = '/home/me/projects/' + 'a'.repeat(182);
+    expect(path).toHaveLength(200);
+    expect(encodeProjectPath(path)).toBe('-home-me-projects-' + 'a'.repeat(182));
+  });
+
+  it('cuts a name of 201 chars to 200 and appends the hash', () => {
+    // The hash of this path is negative before Math.abs.
+    const path = '/home/me/projects/' + 'a'.repeat(183);
+    expect(encodeProjectPath(path)).toBe('-home-me-projects-' + 'a'.repeat(182) + '-2aj7r2');
+  });
+
+  it('matches an independent implementation of the rule (claudepot)', () => {
+    // xiaolai/claudepot-app crates/claudepot-core/src/project/sanitize.rs
+    // locks hash('/Users/joker/' + 'a' * 250) to 'lwkvhu'.
+    const path = '/Users/joker/' + 'a'.repeat(250);
+    expect(encodeProjectPath(path)).toBe('-Users-joker-' + 'a'.repeat(187) + '-lwkvhu');
+  });
+
+  it('cuts a long Windows path the same way', () => {
+    const path = 'C:\\Users\\me\\Documents\\Projects\\' + 'Long Folder Name With Spaces\\'.repeat(6) + 'app';
+    expect(encodeProjectPath(path)).toBe(
+      'C--Users-me-Documents-Projects-' +
+        'Long-Folder-Name-With-Spaces-'.repeat(5) +
+        'Long-Folder-Name-With-Sp-6wfezy',
+    );
+  });
+
+  it('hashes the original path, not the sanitized one', () => {
+    // Both paths sanitize to the same 202-char string.
+    const underscored = '/home/me/projects/' + 'a_'.repeat(92);
+    const slashed = '/home/me/projects/' + 'a/'.repeat(92);
+    const prefix = ('-home-me-projects-' + 'a-'.repeat(92)).slice(0, 200);
+    expect(encodeProjectPath(underscored)).toBe(`${prefix}-sqqfvr`);
+    expect(encodeProjectPath(slashed)).toBe(`${prefix}-97nb8n`);
+  });
+});

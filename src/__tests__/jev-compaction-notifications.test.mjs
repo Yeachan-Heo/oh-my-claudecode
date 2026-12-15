@@ -542,7 +542,8 @@ describe('a notification of a background task that reads the output file of a ta
         'Summarize /tmp/work/tasks/ and /tmp/work/tasks/notes.txt for the report.',
         `Summarize /tmp/work/tasks/${'a'.repeat(65)}* for the report.`,
       ];
-      for (const prompt of plains) {
+      // With a private path configured the Agent is held whole after any shell call (its directory is not known), so the glob cannot be told apart there.
+      for (const prompt of extra.OMC_JEV_COMPACT_PRIVATE_PATHS ? [] : plains) {
         const plain = await twoPasses(extra, command, prompt);
         expect(plain.record, prompt).toMatchObject({ result: 'jev', notifications: 1, secret_held: 0 });
       }

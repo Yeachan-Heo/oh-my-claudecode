@@ -189,10 +189,6 @@ describe('hook registry — selection and ordering', () => {
     );
     expect(sessionStartAll.map((e) => e.entrypoint)).toEqual([
       'session-start.mjs',
-      'project-memory-session.mjs',
-      'wiki-session-start.mjs',
-      'stale-run-reporter.mjs',
-      'runs-reconciler.mjs',
     ]);
     const sessionStartInit = selectApplicableEntries(
       registry,
@@ -224,20 +220,12 @@ describe('hook registry — selection and ordering', () => {
         (e) => e.entrypoint,
       );
     for (const tool of ['Read', 'Write', 'Edit', 'MultiEdit']) {
-      expect(postToolUseFor(tool)).toEqual(
-        expect.arrayContaining([
-          'post-tool-rules-injector.mjs',
-          'post-tool-directory-context-injector.mjs',
-        ]),
-      );
+      expect(postToolUseFor(tool)).toContain('post-tool-rules-injector.mjs');
     }
     for (const tool of ['Bash', 'Grep', 'Glob', 'Agent', 'Skill', 'TodoWrite']) {
       const entrypoints = postToolUseFor(tool);
       expect(entrypoints).toContain('post-tool-verifier.mjs');
       expect(entrypoints).not.toContain('post-tool-rules-injector.mjs');
-      expect(entrypoints).not.toContain(
-        'post-tool-directory-context-injector.mjs',
-      );
     }
     expect(
       selectApplicableEntries(registry, 'PostToolUse', undefined).map(

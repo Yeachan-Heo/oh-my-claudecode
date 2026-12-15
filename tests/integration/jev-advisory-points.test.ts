@@ -8,6 +8,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { execFileSync, spawn } from "node:child_process";
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -16,10 +17,11 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
-import { createServer, type Server } from "node:http";
+import { createServer, type Server, type ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { breakerSettings, reserveRequest } from "../../scripts/lib/jev-breaker.mjs";
 import { clearWorktreeCache, resolveSessionStatePaths } from "../../src/lib/worktree-paths.js";
 
 const PROJECT_ROOT = fileURLToPath(new URL("../../", import.meta.url));
@@ -113,6 +115,17 @@ function sessionStateFile(cwd: string, stateDir: string, sessionId: string, file
   }
 }
 
+/**
+ * The hook's Jev sweep refuses a $HOME/.omc the group can write, and HOME is `cwd` in these tests. A recursive mkdir under a
+ * 0002 umask would leave `.omc` at 0o775, so the test creates it with mode 0o700 and chmod before it writes state under it.
+ */
+function makeOmcPrivate(cwd: string): void {
+  const omc = join(cwd, ".omc");
+  if (existsSync(omc)) return;
+  mkdirSync(omc, { mode: 0o700 });
+  chmodSync(omc, 0o700);
+}
+
 describe("jev advisory points: opt-in actions", () => {
   let cwd: string;
   let env: NodeJS.ProcessEnv;
@@ -122,6 +135,11 @@ describe("jev advisory points: opt-in actions", () => {
   let noul: Record<string, number>;
   let noulByMode: Record<string, number>;
   let status: number;
+  let holdSlopReply: boolean;
+  let slopReply: { response: ServerResponse; release: () => void } | undefined;
+  // When set, the stub holds the reply to this question until the test releases it.
+  let holdQuestion: string | undefined;
+  let heldReply: { release: () => void } | undefined;
   // When set, the stub returns this answer for the first question instead of a Noul probability.
   let rawAnswer: Record<string, unknown> | undefined;
   let onTaskComplete: (() => void) | undefined;
@@ -134,6 +152,10 @@ describe("jev advisory points: opt-in actions", () => {
     noul = {};
     noulByMode = {};
     status = 200;
+    holdSlopReply = false;
+    slopReply = undefined;
+    holdQuestion = undefined;
+    heldReply = undefined;
     rawAnswer = undefined;
     onTaskComplete = undefined;
     shadowRuns = 0;
@@ -155,12 +177,18 @@ describe("jev advisory points: opt-in actions", () => {
         const mode = body.state.mode_name;
         const value =
           typeof mode === "string" && mode in noulByMode ? noulByMode[mode] : noul[question] ?? 0;
-        response.writeHead(status, { "Content-Type": "application/json", Connection: "close" });
-        response.end(
-          JSON.stringify({
-            answers: { [question]: rawAnswer ?? { type: "noul", noul: value, confidence: 0.9 } },
-          }),
-        );
+        const release = () => {
+          if (response.destroyed || response.writableEnded) return;
+          response.writeHead(status, { "Content-Type": "application/json", Connection: "close" });
+          response.end(
+            JSON.stringify({
+              answers: { [question]: rawAnswer ?? { type: "noul", noul: value, confidence: 0.9 } },
+            }),
+          );
+        };
+        if (question === holdQuestion) heldReply = { release };
+        else if (question === "slop_advisory" && holdSlopReply) slopReply = { response, release };
+        else release();
       });
     });
     await new Promise<void>((resolve, reject) => {
@@ -181,6 +209,7 @@ describe("jev advisory points: opt-in actions", () => {
       OMC_HOME: join(cwd, "omc-home"),
       OMC_STATE_DIR: join(cwd, ".omc"),
       OMC_JEV_LOG_DIR: join(cwd, "jev-logs"),
+      OMC_JEV_BREAKER_DIR: join(cwd, "jev-breaker"),
       OMC_JEV_QUIET: "1",
       OMC_JEV_TIMEOUT_MS: "3000",
       OMC_PRE_TOOL_ADVISORY_COOLDOWN_MS: "0",
@@ -190,6 +219,8 @@ describe("jev advisory points: opt-in actions", () => {
   });
 
   afterEach(async () => {
+    heldReply?.release();
+    slopReply?.release();
     const logPath = join(cwd, "jev-logs", "shadow.jsonl");
     for (let i = 0; i < 100 && shadowRuns > 0; i++) {
       const rows = existsSync(logPath)
@@ -227,12 +258,52 @@ describe("jev advisory points: opt-in actions", () => {
       return result.stdout.includes("SLOP WARNING");
     }
 
-    it("without the variable the heuristic decides, whatever the active answer says", async () => {
-      noul.slop_advisory = 0.99;
-      expect(await warns(BENIGN, { OMC_JEV: "slop-warning:active" })).toBe(false);
+    function slopRows(): unknown[] {
+      const path = join(cwd, "jev-logs", "shadow.jsonl");
+      if (!existsSync(path)) return [];
+      return readFileSync(path, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line));
+    }
+
+    it.each(["slop-warning", "slop-warning:active"])(
+      "with %s and apply unset, returns while the stub holds the reply and records it later",
+      async (mode) => {
+        const toolInput = { file_path: join(cwd, "parser.ts") };
+        const input = { cwd, tool_name: "Read", tool_input: toolInput };
+        const config = { ...env, OMC_JEV_APPLIED_LOG: "1", OMC_JEV_TIMEOUT_MS: "8000" };
+        const off = await runScript("pre-tool-enforcer.mjs", input, { ...config, OMC_JEV: "off" }, cwd);
+        expect(off.exitCode, off.stderr).toBe(0);
+        expect(requests).toHaveLength(0);
+        expect(slopRows()).toEqual([]);
+
+        noul.slop_advisory = 0.99;
+        holdSlopReply = true;
+        const output = await runScript("pre-tool-enforcer.mjs", input, { ...config, OMC_JEV: mode }, cwd);
+        expect(output.exitCode, output.stderr).toBe(0);
+        expect(output.stdout).toBe(off.stdout);
+        await waitFor(() => expect(slopReply?.response).toBeDefined());
+        expect(slopReply?.response).toMatchObject({ headersSent: false, destroyed: false });
+        expect(slopRows()).toEqual([]);
+
+        shadowRuns += 1;
+        slopReply?.release();
+        await waitFor(() => expect(slopRows()).toMatchObject([{
+          point: "slop-warning",
+          mode: "shadow",
+          heuristic: false,
+          state: { toolName: "Read", toolInput },
+          answers: { slop_advisory: { type: "noul", noul: 0.99 } },
+        }]));
+        expect(requests.map((r) => r.questions)).toEqual([["slop_advisory"]]);
+        expect(existsSync(join(cwd, "jev-logs", "applied.jsonl"))).toBe(false);
+      },
+    );
+
+    it("without the variable a low answer leaves the heuristic warning in place", async () => {
       noul.slop_advisory = 0.01;
+      shadowRuns += 1;
       expect(await warns(WORKAROUND, { OMC_JEV: "slop-warning:active" })).toBe(true);
-      expect(requests.map((r) => r.questions[0])).toEqual(["slop_advisory", "slop_advisory"]);
+      await waitFor(() => expect(slopRows()).toMatchObject([{ point: "slop-warning", mode: "shadow", heuristic: true }]));
+      expect(requests.map((r) => r.questions)).toEqual([["slop_advisory"]]);
     }, 30000);
 
     it("with the variable an active answer at the threshold warns and one below it silences", async () => {
@@ -280,6 +351,8 @@ describe("jev advisory points: opt-in actions", () => {
       const apply = { OMC_JEV: "slop-warning:active", OMC_JEV_SLOP_WARNING_APPLY: "1" };
       expect(await warns(BENIGN, apply)).toBe(false);
       expect(await warns(WORKAROUND, apply)).toBe(true);
+      expect(requests).toHaveLength(2);
+      expect(slopRows()).toMatchObject([{ mode: "degraded", heuristic: false }, { mode: "degraded", heuristic: true }]);
       // Plan mode with OMC_JEV_PLAN_MODE=off sends no request, so the heuristic decides.
       status = 200;
       requests.length = 0;
@@ -293,6 +366,49 @@ describe("jev advisory points: opt-in actions", () => {
       expect(result.stdout).not.toContain("SLOP WARNING");
       expect(requests).toHaveLength(0);
     }, 45000);
+
+    it("apply-on falls back to the heuristic when the stub never replies", async () => {
+      holdSlopReply = true;
+      expect(await warns(WORKAROUND, {
+        OMC_JEV: "slop-warning:active",
+        OMC_JEV_SLOP_WARNING_APPLY: "1",
+        OMC_JEV_TIMEOUT_MS: "2000",
+      })).toBe(true);
+      expect(requests).toHaveLength(1);
+      expect(slopReply?.response.headersSent).toBe(false);
+      expect(slopRows()).toMatchObject([{ mode: "degraded", heuristic: true, answers: null }]);
+    });
+
+    it("a capped background judgment records the skip and sends no HTTP request", async () => {
+      const cap = { OMC_JEV_MAX_RPM: "1" };
+      const settings = breakerSettings({ ...env, ...cap }, env.OMC_JEV_ENDPOINT ?? "", env.TYPESAFE_API_KEY);
+      // Fill both minutes so the hook can cross a minute boundary during startup.
+      const now = Date.now();
+      expect(reserveRequest(settings, "slop-warning", now).ok).toBe(true);
+      expect(reserveRequest(settings, "slop-warning", now + 60_000).ok).toBe(true);
+
+      expect(await warns(WORKAROUND, { ...cap, OMC_JEV: "slop-warning:active" })).toBe(true);
+      await waitFor(() => expect(slopRows()).toMatchObject([{
+        point: "slop-warning", mode: "cap", reason: "rpm", heuristic: true, rpm: { count: 1, limit: 1 },
+      }]));
+      expect(requests).toHaveLength(0);
+    });
+
+    it("a background HTTP failure opens the breaker and the next hook records the skip", async () => {
+      const guarded = { OMC_JEV: "slop-warning:active", OMC_JEV_BREAKER: "1" };
+      status = 503;
+      expect(await warns(WORKAROUND, guarded)).toBe(true);
+      await waitFor(() => expect(slopRows()).toMatchObject([{
+        point: "slop-warning", mode: "degraded", error: { status: 503 },
+      }]));
+      status = 200;
+      expect(await warns(WORKAROUND, guarded)).toBe(true);
+      await waitFor(() => expect(slopRows()).toMatchObject([
+        { mode: "degraded" },
+        { point: "slop-warning", mode: "circuit-open", reason: "http-503", heuristic: true },
+      ]));
+      expect(requests).toHaveLength(1);
+    });
 
     it("shadow mode and an unreachable endpoint keep the heuristic even with the variable", async () => {
       noul.slop_advisory = 0.99;
@@ -326,10 +442,22 @@ describe("jev advisory points: opt-in actions", () => {
 
     it("without the variable the Stop output is the plain release", async () => {
       noul.extractable_moment = 0.95;
+      shadowRuns += 1;
       const output = await stop("sess-learner-off", { OMC_JEV: "learner-extraction:active" });
       expect(output).toEqual({ continue: true, suppressOutput: true });
-      expect(requests).toHaveLength(1);
+      await waitFor(() => expect(requests).toHaveLength(1));
       expect(findFiles(cwd, "jev-learner-hint.json")).toEqual([]);
+    }, 20000);
+
+    it("without the variable the Stop returns before a held answer comes back", async () => {
+      noul.extractable_moment = 0.95;
+      holdQuestion = "extractable_moment";
+      shadowRuns += 1;
+      const started = Date.now();
+      const output = await stop("sess-learner-held", { OMC_JEV: "learner-extraction:active" });
+      expect(Date.now() - started).toBeLessThan(1500);
+      expect(output).toEqual({ continue: true, suppressOutput: true });
+      await waitFor(() => expect(requests).toHaveLength(1));
     }, 20000);
 
     it("with the variable an active answer of 0.8 or more adds the hint once per session", async () => {
@@ -378,6 +506,7 @@ describe("jev advisory points: opt-in actions", () => {
       const sessionId = "sess-learner-block";
       const now = new Date().toISOString();
       const ralphPath = sessionStateFile(cwd, String(env.OMC_STATE_DIR), sessionId, "ralph-state.json");
+      makeOmcPrivate(cwd);
       mkdirSync(dirname(ralphPath), { recursive: true });
       writeFileSync(
         ralphPath,
@@ -447,10 +576,22 @@ describe("jev advisory points: opt-in actions", () => {
 
     it("without the variable the reminder is sent whatever the active answer says", async () => {
       noul.simplification_worthy = 0.01;
+      shadowRuns += 1;
       const output = await stop({ OMC_JEV: "simplifier-trigger:active" });
       expect(output.decision).toBe("block");
       expect(String(output.reason)).toContain("[CODE SIMPLIFIER]");
-      expect(requests).toHaveLength(1);
+      await waitFor(() => expect(requests).toHaveLength(1));
+    }, 20000);
+
+    it("without the variable the reminder comes back before a held answer does", async () => {
+      noul.simplification_worthy = 0.01;
+      holdQuestion = "simplification_worthy";
+      shadowRuns += 1;
+      const started = Date.now();
+      const output = await stop({ OMC_JEV: "simplifier-trigger:active" });
+      expect(Date.now() - started).toBeLessThan(1500);
+      expect(output.decision).toBe("block");
+      await waitFor(() => expect(requests).toHaveLength(1));
     }, 20000);
 
     it("with the variable an active answer below 0.5 skips the reminder and writes no marker", async () => {
@@ -500,6 +641,7 @@ describe("jev advisory points: opt-in actions", () => {
 
     function write(sessionId: string, file: string, content: Record<string, unknown>): string {
       const path = sessionStateFile(cwd, String(env.OMC_STATE_DIR), sessionId, file);
+      makeOmcPrivate(cwd);
       mkdirSync(dirname(path), { recursive: true });
       writeFileSync(path, JSON.stringify(content, null, 2));
       return path;
@@ -897,15 +1039,28 @@ describe("jev advisory points: opt-in actions", () => {
       const otherPrompt = "Fix the typo in the README.";
 
       noul.intent = 0.99;
+      shadowRuns += 1;
       let result = await detectIntent(intentPrompt, { OMC_JEV: "intent:active" });
       expect(result.stdout).not.toContain("intent");
-      expect(requests.map((r) => r.questions[0])).toContain("intent");
+      await waitFor(() => expect(requests.map((r) => r.questions[0])).toContain("intent"));
 
       requests.length = 0;
       noul.intent = 0.01;
+      shadowRuns += 1;
       result = await detectIntent(otherPrompt, { OMC_JEV: "intent:active" });
       expect(result.stdout).not.toContain("intent");
-      expect(requests.length).toBeGreaterThan(0);
+      await waitFor(() => expect(requests.length).toBeGreaterThan(0));
+    }, 30000);
+
+    it("without the apply variable the prompt returns before a held intent answer comes back", async () => {
+      noul.intent = 0.99;
+      holdQuestion = "intent";
+      shadowRuns += 1;
+      const started = Date.now();
+      const result = await detectIntent("Fix the typo in the README.", { OMC_JEV: "intent:active" });
+      expect(Date.now() - started).toBeLessThan(1500);
+      expect(result.stdout).not.toContain("intent");
+      await waitFor(() => expect(requests.map((r) => r.questions[0])).toContain("intent"));
     }, 30000);
 
     it("with the variable an active answer at 0.5 or above invokes the intent skill", async () => {

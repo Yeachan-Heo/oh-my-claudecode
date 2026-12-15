@@ -194,6 +194,14 @@ describe('configuration and bad input', () => {
     expect(run(['--dir', dir, '--days']).code).toBe(2);
   });
 
+  it('an argument named like an Object property (constructor, toString, __proto__) is an unknown argument: exit 2', () => {
+    for (const name of ['constructor', 'toString', '__proto__']) {
+      const r = run([name, '1']);
+      expect(r.code, name).toBe(2);
+      expect(r.stderr, name).toContain(`unknown or incomplete argument: ${name}`);
+    }
+  });
+
   it('--dir that is a file or an unreadable log exits 2 without a stack trace', () => {
     const file = join(dir, 'not-a-dir');
     writeFileSync(file, 'x');

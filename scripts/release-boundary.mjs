@@ -335,6 +335,14 @@ function assertForbiddenArchivePaths(entries) {
     ) {
       fail(`archive contains forbidden operational artifact: package/${path}`);
     }
+    if (
+      path.includes('__tests__/') ||
+      path.includes('.test.') ||
+      path.endsWith('.map') ||
+      path.startsWith('skills/statechart/scripts/test/')
+    ) {
+      fail(`archive contains compiled test, source map, or statechart test corpus: package/${path}`);
+    }
   }
 }
 
@@ -1081,7 +1089,8 @@ export async function verifyRegistry({ packageName, version, tag, sha, evidenceP
 function parseCliArguments(argv) {
   const [command, ...tokens] = argv;
   if (!command) fail('missing command');
-  const flags = {};
+  // Option names come from the command line: the object has no prototype, so --__proto__ or --constructor is an option of its own.
+  const flags = Object.create(null);
   for (let index = 0; index < tokens.length; index += 1) {
     const token = tokens[index];
     if (!token.startsWith('--')) {

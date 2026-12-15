@@ -12,9 +12,11 @@
 //  2. OMC_TEAM_WORKER is set (a worker started by omc team): a role listed in the profile runs on the provider: --settings
 //     with the provider env and the key helper, the key as ANTHROPIC_AUTH_TOKEN in the process env (not in the file), so a
 //     child that inherits the env (absolute-path `claude`, sudo -E) sends the provider key to the provider address and never
-//     a subscription token. The model and effort come from the profile (worker.model, worker.effort). Without a key the start
+//     a subscription token. Without a key the start
 //     is aborted with exit 3. Claude roles: provider variables are removed from the env. Without OMC_TEAM_ROLE the role comes from
 //     the persistent team state (config.json, then manifest.json); exit 5 when no source names the role.
+//     The model of a task team comes from the task itself (see the task model section below), the model and effort of
+//     other teams from the profile (worker.model, worker.effort).
 //  3. otherwise: the real `claude` with the arguments unchanged; with a foreign ANTHROPIC_BASE_URL in the env and no provider
 //     settings the call is refused (exit 3), because without provider credentials a subscription token would go to that address.
 //
@@ -28,9 +30,10 @@ const { homedir } = require('node:os');
 const SIGNAL_NUMBERS = require('node:os').constants.signals;
 const { dirname, join } = require('node:path');
 const { ProfileError, loadProfile, stateDirOf, statePath } = require('./lib/profile.cjs');
-const { advisorControls, executorEnv, isForeignProvider, stripProviderEnv } = require('./lib/env.cjs');
+const { advisorControls, configDirOf, executorEnv, isForeignProvider, stripProviderEnv } = require('./lib/env.cjs');
 const { mask } = require('./lib/redact.cjs');
 const settingsLib = require('./lib/settings.cjs');
+const instructionsLib = require('./lib/instructions.cjs');
 const { acquireSlot, releaseSlot } = require('./lib/slots.cjs');
 const { gate } = require('./lib/quota.cjs');
 const { resolveEndpoint } = require('./lib/proxy-state.cjs');
@@ -132,7 +135,6 @@ if (!direct && !env.OMC_TEAM_WORKER) {
   const { profile } = loadedProfile;
   const binary = realBinary(profile);
   const home = env.HOME || homedir();
-  const configDir = env.CLAUDE_CONFIG_DIR || join(home, '.claude');
   let role = env.OMC_TEAM_ROLE || '';
   let roleSource = role ? 'env' : null; // env, config or manifest: the field role_source of the event row
   const [team, name] = String(env.OMC_TEAM_WORKER).split('/');
@@ -164,6 +166,20 @@ if (!direct && !env.OMC_TEAM_WORKER) {
   const onProvider = profile.roles.includes(role);
   const maxToolCalls = profile.worker.maxToolCalls;
   const provider = onProvider ? profile.name : 'claude';
+  // The variable of an `env` key source (apiKey.env) reaches every pane, because provider-team forwards it so that a provider role can read the key; the
+  // roles that stay on Claude must not keep it (the key stays away from them). A provider role gets the key only as ANTHROPIC_AUTH_TOKEN, from the allow-list env.
+  const keyVariable = profile.apiKey && profile.apiKey.env;
+  const withoutKeyVariable = (e) => {
+    if (!keyVariable || !(keyVariable in e)) return e;
+    const copy = { ...e };
+    delete copy[keyVariable];
+    return copy;
+  };
+  const childEnvFor = (authToken) => (onProvider ? executorEnv(env, { explicit: { ANTHROPIC_AUTH_TOKEN: authToken }, profile }) : withoutKeyVariable(isForeignProvider(env) ? stripProviderEnv(env) : env));
+  // The config directory of the CHILD (its user settings, its transcripts, its user instruction file), judged on the environment the
+  // child is given, not on the wrapper own: the allow-list of a provider worker drops CLAUDE_CONFIG_DIR unless the profile passes it
+  // through, and a pre-read from a directory the child does not load would judge other rules than the ones that bind it.
+  const configDir = configDirOf(childEnvFor(undefined), home);
   const helperPath = join(__dirname, 'provider-key-helper.cjs');
   const advisorFile = join(dirname(self), 'provider-advisor.cjs');
   const advisorPresent = existsSync(advisorFile);
@@ -178,6 +194,50 @@ if (!direct && !env.OMC_TEAM_WORKER) {
     record({ role: `worker-${role}`, name: env.OMC_TEAM_WORKER, provider, result: RESULT.ABORTED_BAD_CONFIG, session_id: null });
     fail(2, 'the worker model or effort of the profile has a value that is not allowed; worker start aborted');
   }
+  // Working directory of the worker: OMC_TEAM_WORKER_CWD (set for teams with a worktree), otherwise
+  // the process cwd (a team without worktrees). The pane runs there, so it is also the directory the
+  // project settings and the project instructions are read from.
+  const gitCwd = env.OMC_TEAM_WORKER_CWD || process.cwd();
+  // Resume of the caller: judged on the option prefix before `--` like every caller option; the
+  // suffix behind `--` is the positional task text and its words are never flags.
+  const callerEnd = argv.indexOf('--');
+  const resume = (callerEnd < 0 ? argv : argv.slice(0, callerEnd)).some((a) => ['--resume', '-r', '--continue', '-c', '--session-id'].includes(a));
+  const sessionId = resume ? null : randomUUID();
+  // One basis for every event row of this start (the refusals before the spawn and the start row):
+  // the identity fields are fixed here, before the first refusal can happen.
+  const baseRow = { role: `worker-${role}`, name: env.OMC_TEAM_WORKER, team, provider, session_id: sessionId, role_source: roleSource };
+  // Project settings of the worker directory, read before the key and the quota gate: what restricts
+  // only is carried into the settings copy (addProjectRestrictions below); the host itself loads no
+  // project settings (--setting-sources user in workerArgs). A file that cannot be read, is not JSON
+  // or is not an object aborts the start here, with an event row that names the failure. What a file
+  // holds beyond the carried rules (every hook group, never carried) leaves one stderr line per file (the count also
+  // goes into the start row), so nothing of the file disappears without a trace.
+  let projectRestrictions = null;
+  let instructionRead = null; // the instruction entries for a provider role, read below; null for a Claude role
+  if (onProvider) {
+    try { projectRestrictions = settingsLib.projectRestrictions(settingsLib.projectSettingSources(gitCwd), gitCwd); }
+    catch (e) { record({ ...baseRow, session_id: null, result: RESULT.ABORTED_PROJECT_SETTINGS, reason: String((e && e.message) || e).slice(0, 200) }); fail(2, `${e && e.message || e}; worker start aborted`); }
+    for (const s of projectRestrictions.skipped) console.error(`provider-worker: project settings file ${mask(s.file)}: ${s.rules} permission rule(s) and ${s.hooks} hook group(s) not carried (only deny and ask rules are carried; put allow rules and hooks in the user settings or the profile if the worker needs them)`);
+  }
+  // The Read deny and ask rules of every settings source: the carried project rules (as written, with
+  // their file), the user settings file (the child runs with
+  // --setting-sources user, so the host judges its rules at tool time) and the host managed settings
+  // file (the host applies it above every other level and --setting-sources user does not switch it
+  // off). With a rule in any source the instruction pre-read reads no import, and carries a chain
+  // file only when no Read rule can cover it by the segment test (readRuleCovers in instructions.cjs). A missing file
+  // holds none; a file that cannot be judged refuses the start like a project settings file that
+  // cannot be judged. The managed path is the documented one per system, or
+  // OMC_PROVIDER_MANAGED_SETTINGS_FILE for a test or an installation.
+  let readRules = [];
+  if (onProvider) {
+    try {
+      readRules = [
+        ...projectRestrictions.read,
+        ...settingsLib.settingsReadRules(join(configDir, 'settings.json'), 'user'),
+        ...settingsLib.settingsReadRules(settingsLib.managedSettingsFile(env), 'managed'),
+      ];
+    } catch (e) { record({ ...baseRow, session_id: null, result: RESULT.ABORTED_PROJECT_SETTINGS, reason: String((e && e.message) || e).slice(0, 200) }); fail(2, `${e && e.message || e}; worker start aborted`); }
+  }
   let endpoint; let token;
   if (onProvider) {
     try { endpoint = resolveEndpoint(profile, env); } catch (e) { if (e instanceof ProfileError) fail(e.exit, `${e.message}; worker start aborted`); throw e; }
@@ -189,10 +249,10 @@ if (!direct && !env.OMC_TEAM_WORKER) {
     if (verdict.refuse) { record({ role: `worker-${role}`, name: env.OMC_TEAM_WORKER, provider, result: RESULT.ABORTED_QUOTA, session_id: null }); fail(4, verdict.message); }
     token = endpoint.viaProxy ? endpoint.clientToken : read.key; // at a running proxy the client token (the real key stays with the proxy); otherwise the key
   }
-  const resume = argv.some((a) => ['--resume', '-r', '--continue', '-c', '--session-id'].includes(a));
-  const sessionId = resume ? null : randomUUID();
 
-  const strip = (args, flag) => { const k = args.indexOf(flag); if (k >= 0) args.splice(k, 2); return args; };
+  // Strips a caller flag with its value from the option prefix before `--`; the suffix behind `--`
+  // is the positional task text of the caller and is never touched.
+  const strip = (args, flag) => { const end = args.indexOf('--'); const k = (end < 0 ? args : args.slice(0, end)).indexOf(flag); if (k >= 0) args.splice(k, 2); return args; };
   // Provider role: argv without --dangerously-skip-permissions (OMC adds it), with an explicit tool list, dontAsk mode and the git rule in
   // --append-system-prompt; --disallowedTools AskUserQuestion goes before `--` (defence in depth next to the AskUserQuestion hook: a provider worker never asks a human).
   let base = onProvider ? withFlag(settingsLib.workerArgs([...argv], profile), '--disallowedTools', 'AskUserQuestion') : [...argv];
@@ -203,9 +263,30 @@ if (!direct && !env.OMC_TEAM_WORKER) {
   base.unshift(...noMcp);
   if (onProvider) {
     const dir = statePath(profile, env, 'worker-settings');
+    // The channel is decided before the gitignore probe: the caller's own --append-system-prompt-file
+    // selects the fallback road, where the wrapper writes no append file of its own, so a path this
+    // start never writes must not refuse it (the append files of other, file-road starts are judged
+    // by those starts, with their own real names).
+    const fileChannel = !beforeDashes.some((a) => a === '--append-system-prompt-file' || a.startsWith('--append-system-prompt-file='));
+    // The files this start writes must not land inside a work tree that git does not ignore: such a
+    // file sits in the tree ready for a commit. The start is refused before anything is written
+    // there, and the probe judges the exact names of this start: the worker name is part of both
+    // names, so ignore rules that match only a probe-shaped name must refuse the start instead of
+    // waving it through while the real files stay unignored.
+    const stem = String(env.OMC_TEAM_WORKER).toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 40);
+    const settingsFile = join(dir, `worker-${stem}-${Date.now()}-${randomUUID().slice(0, 8)}.json`);
+    const promptFile = join(dir, `worker-prompt-${stem}-${Date.now()}-${randomUUID().slice(0, 8)}.txt`);
+    const probed = fileChannel ? [settingsFile, promptFile] : [settingsFile];
+    const inTree = settingsLib.unignoredInWorkTree(probed, gitCwd);
+    if (inTree) {
+      const what = fileChannel ? 'the settings copy or the system-prompt append file' : 'the settings copy';
+      const message = `the state directory ${dir} lies inside the work tree ${inTree} and git does not ignore it there, so ${what} could be committed; keep the state directory outside the work tree or ignored by git`;
+      record({ ...baseRow, session_id: null, result: RESULT.ABORTED_BAD_CONFIG, reason: message });
+      fail(2, `${message}; worker start aborted`);
+    }
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     settingsLib.sweepCopies(dir);
-    const file = join(dir, `worker-${String(env.OMC_TEAM_WORKER).toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 40)}-${Date.now()}-${randomUUID().slice(0, 8)}.json`);
+    const file = settingsFile;
     // No key in the file: it goes only into the process env (ANTHROPIC_AUTH_TOKEN), so no apiKeyHelper either.
     const settings = settingsLib.addProvider({}, {
       profile,
@@ -237,31 +318,147 @@ if (!direct && !env.OMC_TEAM_WORKER) {
       if (!rescueEnv[variable]) rescueEnv[variable] = value;
     }
     addRescue(settings, { env: rescueEnv, team, script: join(__dirname, 'provider-hook-rescue.cjs'), profile });
+    // What restricts only, from the project settings read above: the rules after the rules of the
+    // worker. Hooks of the project files are not carried. A copy without any restriction in the
+    // project files stays as it was.
+    settingsLib.addProjectRestrictions(settings, projectRestrictions);
     writeFileSync(file, `${JSON.stringify(settings, null, 2)}\n`, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
     chmodSync(file, 0o600);
     base = withSettings(base, file);
-    // The worker rule is appended to the existing --append-system-prompt (one flag: claude may not accumulate repeated flags and would drop the git rule), or becomes its own.
-    if (rule && advisorPresent) { const k = base.indexOf('--append-system-prompt'); if (k >= 0) base[k + 1] += `\n${rule}`; else base = withFlag(base, '--append-system-prompt', rule); }
+    // The caller text is absorbed before the instructions are read: on the fallback road its bytes
+    // shrink the execve budget of the instructions (the caller text, the instruction sections and
+    // the worker rule must fit into ONE execve argument together), on the file road it fixes the
+    // head of the append file. Every occurrence of the caller text is absorbed, not only the first
+    // of each spelling: two plain flags would otherwise leave one value behind in argv (the two
+    // options cannot be given together), and on the fallback road the last value would win while
+    // the first text vanishes. The scan stays inside the option prefix before `--`: the suffix
+    // behind `--` is the positional task text that workerArgs keeps as it is, so an
+    // --append-system-prompt there belongs to the text of the task, not to the host, and absorbing
+    // it would delete the arguments and rewrite the task of the caller. One scan in argv order,
+    // both spellings at once: the fragments reach the append in the order the caller wrote them,
+    // whatever way each flag is spelled (two loops by spelling absorbed a spaced value before an
+    // equals value written before it and the append held the fragments reversed).
+    let append = '';
+    const absorb = (text) => { append = append ? `${append}\n${text}` : text; };
+    const dashes = base.indexOf('--');
+    const options = dashes < 0 ? base : base.slice(0, dashes);
+    const afterDashes = dashes < 0 ? [] : base.slice(dashes);
+    for (let k = 0; k < options.length;) {
+      const arg = options[k];
+      if (arg === '--append-system-prompt' && typeof options[k + 1] === 'string') { absorb(options[k + 1]); options.splice(k, 2); continue; }
+      if (typeof arg === 'string' && arg.startsWith('--append-system-prompt=')) { absorb(arg.slice('--append-system-prompt='.length)); options.splice(k, 1); continue; }
+      k += 1;
+    }
+    base = [...options, ...afterDashes];
+    // Project instructions of the working directory, read here because a Read deny or ask rule in
+    // any settings source (readRules above) keeps the pre-read from reading the imports of the
+    // instruction files and from carrying a chain file that a Read rule may cover or that is
+    // reached through a link: it cannot confirm a read the rules protect, so it refuses what it
+    // cannot prove (each such file leaves one line that says why and what to do). The channel decides
+    // the budget: the file road has its own wider total budget, the fallback road runs under the
+    // execve byte budget with the bytes of the caller text already subtracted from it. An
+    // instruction file never refuses the start: every refusal is one stderr line.
+    // The worker rule joins the append after the instructions (only with the advisor present), so
+    // its bytes come off the budget before the instructions are read: the budget is the smaller of
+    // the instruction cap (TOTAL_LIMIT_ARG, which keeps room for the rest of the starter appends)
+    // and what the one execve argument holds after the caller text, the rule and the two newline
+    // separators of the parts, all in bytes of UTF-8.
+    const callerBytes = Buffer.byteLength(append, 'utf8');
+    const ruleBytes = rule && advisorPresent ? Buffer.byteLength(rule, 'utf8') : 0;
+    const instructionBudget = Math.max(0, Math.min(instructionsLib.TOTAL_LIMIT_ARG, instructionsLib.ARG_BYTE_LIMIT - ruleBytes - 2) - Buffer.byteLength(append, 'utf8'));
+    try {
+      instructionRead = instructionsLib.projectInstructions(gitCwd, {
+        home,
+        configDir,
+        totalLimit: fileChannel ? instructionsLib.TOTAL_LIMIT_FILE : instructionBudget,
+        readRules,
+      });
+    } catch (e) {
+      // The reading itself failed (a failure the per-file guard could not contain): no instruction is carried, never a partial or unjudged one.
+      instructionRead = { entries: [], warnings: [`project instructions could not be read (${(e && e.code) || 'error'}); none carried; check that the working directory and its instruction files are readable and start the worker again`] };
+    }
+    for (const warning of instructionRead.warnings) console.error(`provider-worker: ${mask(warning)}`);
+    // The whole append of the worker goes into ONE channel. File channel (the default): the append
+    // (the caller text first, with the git rule already inside it, then the instructions and the
+    // worker rule) is written into one file in the worker-settings directory (mode 600, swept with
+    // the copies) and the argv gets --append-system-prompt-file <file>. Fallback (the caller passed
+    // their own --append-system-prompt-file; the two options cannot be given together): the append
+    // goes as one --append-system-prompt argument, and the instructions ran under the execve byte
+    // budget less the caller text, so caller text, instructions and worker rule stay inside one
+    // argument. No append at all: no flag.
+    if (instructionRead.entries.length) absorb(instructionsLib.instructionsText(instructionRead.entries));
+    if (rule && advisorPresent) absorb(rule);
+    // The final guard of the fallback road: whatever the parts sum to, an argument over the execve
+    // bound is refused here with the sizes, never left to fail as E2BIG at the spawn (a worker rule
+    // file or a caller text that alone exceeds the bound, a sum the budget could not keep under it).
+    if (!fileChannel && Buffer.byteLength(append, 'utf8') > instructionsLib.ARG_BYTE_LIMIT) {
+      const message = `the system-prompt append is ${Buffer.byteLength(append, 'utf8')} bytes (the caller text ${callerBytes}, the worker rule ${ruleBytes}) and one execve argument holds ${instructionsLib.ARG_BYTE_LIMIT}; shorten the caller append text or the worker rule file, or drop the own --append-system-prompt-file so the append goes through a file`;
+      record({ ...baseRow, session_id: null, result: RESULT.ABORTED_BAD_CONFIG, reason: message });
+      fail(2, `${message}; worker start aborted`);
+    }
+    if (append) {
+      if (fileChannel) {
+        // An unwritable append file refuses the start with a readable line: the worker never starts without its append.
+        try { writeFileSync(promptFile, append, { encoding: 'utf8', mode: 0o600, flag: 'wx' }); } catch (e) {
+          const message = `the append file ${promptFile} cannot be written (${(e && e.code) || 'error'})`;
+          record({ ...baseRow, session_id: null, result: RESULT.ABORTED_BAD_CONFIG, reason: message });
+          fail(2, `${message}; the worker must not start without the system-prompt append; worker start aborted`);
+        }
+        chmodSync(promptFile, 0o600);
+        base = withFlag(base, '--append-system-prompt-file', promptFile);
+      } else {
+        base = withFlag(base, '--append-system-prompt', append);
+      }
+    }
   }
+  // The model of one task. A task team is `ptask-<id>`: that check comes before every source, so an ambient
+  // OMC_PROVIDER_TASK_MODEL (a shell export forwarded into the panes by the env passthrough of provider-team) never
+  // reaches a team that is not a task team. Inside a task team the sources are: the pane environment
+  // (OMC_PROVIDER_TASK_MODEL, set by provider-task _start and delivered through the env passthrough of provider-team),
+  // then the `model` field of the task record <stateDir>/tasks/<id>.json, then the file provider-task-model.json in the
+  // team state (OMC_TEAM_STATE_ROOT, written by _start), then worker.model of the profile. The environment of a
+  // recovered pane is rebuilt from the getWorkerEnv allowlist, which carries neither OMC_PROVIDER_TASK_MODEL nor a
+  // state directory override, so for a task started with an override the record lookup reads the default state
+  // directory and misses; the team state file is the source that survives recovery. A value with a bad shape is
+  // ignored (start and _start validate the name, the files win). Only provider roles are switched; a Claude role never
+  // reads the value.
+  const taskModel = (() => {
+    if (!onProvider) return null;
+    const m = TASK_TEAM_RE.exec(String(team || ''));
+    const id = m ? m[1] : null;
+    if (!id) return null;
+    const shape = (v) => Boolean(v) && /^[A-Za-z0-9][A-Za-z0-9._\-[\]]*$/.test(v);
+    const fromEnv = typeof env.OMC_PROVIDER_TASK_MODEL === 'string' ? env.OMC_PROVIDER_TASK_MODEL.trim() : '';
+    if (shape(fromEnv)) return { value: fromEnv, source: 'env' };
+    let fromRecord = '';
+    try {
+      const record = JSON.parse(readFileSync(join(statePath(profile, env, 'tasks'), `${id}.json`), 'utf8'));
+      fromRecord = record && typeof record.model === 'string' ? record.model.trim() : '';
+    } catch { fromRecord = ''; } // no record here: a state directory override the env does not carry, or none at all
+    if (shape(fromRecord)) return { value: fromRecord, source: 'record' };
+    if (!env.OMC_TEAM_STATE_ROOT) return null;
+    try {
+      const saved = JSON.parse(readFileSync(join(env.OMC_TEAM_STATE_ROOT, 'provider-task-model.json'), 'utf8'));
+      const fromTeam = saved && typeof saved.model === 'string' ? saved.model.trim() : '';
+      return shape(fromTeam) ? { value: fromTeam, source: 'team_state' } : null;
+    } catch { return null; }
+  })();
   let finalArgs = [...base];
   if (onProvider) {
-    strip(finalArgs, '--model'); finalArgs = withFlag(finalArgs, '--model', profile.worker.model);
+    strip(finalArgs, '--model'); finalArgs = withFlag(finalArgs, '--model', (taskModel && taskModel.value) || profile.worker.model);
     strip(finalArgs, '--effort'); finalArgs = withFlag(finalArgs, '--effort', profile.worker.effort);
   }
-  // The variable of an `env` key source (apiKey.env) reaches every pane, because provider-team forwards it so that a provider role can read the key; the
-  // roles that stay on Claude must not keep it (the key stays away from them). A provider role gets the key only as ANTHROPIC_AUTH_TOKEN, from the allow-list env.
-  const keyVariable = profile.apiKey && profile.apiKey.env;
-  const withoutKeyVariable = (e) => {
-    if (!keyVariable || !(keyVariable in e)) return e;
-    const copy = { ...e };
-    delete copy[keyVariable];
-    return copy;
-  };
-  const childEnv = onProvider ? executorEnv(env, { explicit: { ANTHROPIC_AUTH_TOKEN: token }, profile }) : withoutKeyVariable(isForeignProvider(env) ? stripProviderEnv(env) : env);
-  const baseRow = { role: `worker-${role}`, name: env.OMC_TEAM_WORKER, team, provider, session_id: sessionId, role_source: roleSource };
-  record({ ...baseRow, started_with: { model: onProvider ? profile.worker.model : null, effort: onProvider ? profile.worker.effort : null }, ...(!onProvider && childEnv !== env ? { provider_env_stripped: true } : {}) });
-  // Working directory of the worker: OMC_TEAM_WORKER_CWD (set for teams with a worktree), otherwise the process cwd (a team without worktrees).
-  const gitCwd = env.OMC_TEAM_WORKER_CWD || process.cwd();
+  const childEnv = childEnvFor(token);
+  // What the wrapper did not carry from the project files, and how many instruction sections it
+  // read: in the start row of a provider role, next to the per-file stderr lines above.
+  const notCarried = projectRestrictions ? projectRestrictions.skipped.reduce((n, s) => n + s.rules + s.hooks, 0) : 0;
+  record({
+    ...baseRow,
+    started_with: { model: onProvider ? (taskModel && taskModel.value) || profile.worker.model : null, effort: onProvider ? profile.worker.effort : null, ...(onProvider && taskModel ? { model_source: taskModel.source } : {}) },
+    ...(onProvider ? { project_settings_not_carried: notCarried, project_instructions: instructionRead ? instructionRead.entries.length : 0 } : {}),
+    ...(!onProvider && childEnv !== env ? { provider_env_stripped: true } : {}),
+  });
+
   // Session slots of provider workers: taken before `claude` starts (a start over the limit waits up to slotWaitMs or refuses), released after `claude` ends,
   // also on a start error. A bad limit value is a configuration error (exit 2), no slot is exit 3.
   let slot = null;

@@ -3,7 +3,7 @@
 // compaction switch.
 import { describe, expect, it, beforeAll, afterAll } from 'vitest';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createRequire } from 'node:module';
 import { makeTmp, writeProfile, PLACEHOLDER_KEY } from './_helpers.mjs';
@@ -107,6 +107,25 @@ describe.skipIf(process.platform === 'win32')('provider settings', () => {
     settings.sweepCopies(copiesDir);
     expect(readdirSync(copiesDir).sort()).toEqual(['other.json', 'provider-new-1.json']);
   });
+  it('(9g) the sweep pattern anchors the worker-prompt alternative to the whole name: an old unrelated file that merely carries the shape stays, a stale append file goes', () => {
+    const dir = join(tmp.dir, 'copies-9g');
+    mkdirSync(dir, { recursive: true });
+    const longAgo = new Date(Date.now() - 3 * DAY_MS);
+    for (const name of ['backup-worker-prompt-notes.txt', 'my-worker-prompt.txt', 'worker-prompt-team-a-1-1730000000000-aaaaaaaa.txt']) {
+      writeFileSync(join(dir, name), 'x\n');
+      utimesSync(join(dir, name), longAgo, longAgo);
+    }
+    settings.sweepCopies(dir);
+    expect(existsSync(join(dir, 'backup-worker-prompt-notes.txt'))).toBe(true);
+    expect(existsSync(join(dir, 'my-worker-prompt.txt'))).toBe(true);
+    expect(existsSync(join(dir, 'worker-prompt-team-a-1-1730000000000-aaaaaaaa.txt'))).toBe(false);
+    expect(settings.COPY_PATTERN.test('backup-worker-prompt-notes.txt')).toBe(false);
+    expect(settings.COPY_PATTERN.test('worker-prompt-team-a-1-1730000000000-aaaaaaaa.txt')).toBe(true);
+  });
+
+  it('(9h) glob braces of a directory are escaped in the re-anchored rule, so the carried pattern matches the directory literally', () => {
+    expect(settings.anchorProjectRules('Read(sub/x.md)', '/w/a{b}')).toEqual(['Read(//w/a\\{b\\}/sub/x.md)']);
+  });
 
   it('(fail-closed) the guard command denies when the guard file is missing or exits with an error; exit 0 passes through', () => {
     const dir = join(tmp.dir, 'guard');
@@ -170,9 +189,9 @@ describe.skipIf(process.platform === 'win32')('provider settings', () => {
 
   it('(22b) workerArgs: appends the git rule to an existing --append-system-prompt (both forms), adds its own when absent, drops --dangerously-skip-permissions, leaves arguments after -- untouched', () => {
     const first = settings.workerArgs(['-p', '--dangerously-skip-permissions', '--append-system-prompt', 'OLD', '--', 'PROMPT']);
-    expect(first).toEqual(['-p', '--append-system-prompt', `OLD\n${settings.GIT_RULE}`, '--tools', settings.EXECUTOR_TOOLS, '--permission-mode', 'dontAsk', '--', 'PROMPT']);
+    expect(first).toEqual(['-p', '--append-system-prompt', `OLD\n${settings.GIT_RULE}`, '--tools', settings.EXECUTOR_TOOLS, '--permission-mode', 'dontAsk', '--setting-sources', settings.PROJECT_SETTING_SOURCES, '--', 'PROMPT']);
     const second = settings.workerArgs(['--append-system-prompt=OLD']);
-    expect(second).toEqual([`--append-system-prompt=OLD\n${settings.GIT_RULE}`, '--tools', settings.EXECUTOR_TOOLS, '--permission-mode', 'dontAsk']);
+    expect(second).toEqual([`--append-system-prompt=OLD\n${settings.GIT_RULE}`, '--tools', settings.EXECUTOR_TOOLS, '--permission-mode', 'dontAsk', '--setting-sources', settings.PROJECT_SETTING_SOURCES]);
     const third = settings.workerArgs(['-p']);
     expect(third.includes('--append-system-prompt')).toBe(true);
     expect(third[third.indexOf('--append-system-prompt') + 1]).toContain('git config');
@@ -190,6 +209,7 @@ describe.skipIf(process.platform === 'win32')('provider settings', () => {
     const { profile } = loadProfile(writeProfile(join(tmp.dir, 'guardenv')).env);
     const parsed = JSON.parse(settings.guardEnv(profile));
     expect(parsed.blockedCommands).toContain('provider-worker');
+    expect(parsed.blockedCommands).toContain('provider-slot-hold');
     expect(parsed.allowedCommands).toEqual(['provider-advisor']);
   });
 
@@ -205,5 +225,80 @@ describe.skipIf(process.platform === 'win32')('provider settings', () => {
     expect(protects('ls ~/.omc/state/provider/acme/git-baseline/team-a')).toBe(true);
     expect(protects('echo configured-pattern')).toBe(true);
     expect(protects('echo not-a-key-file.txt')).toBe(false);
+  });
+  it('settingsReadRules: a Read deny or ask rule of any spelling is kept as written with its file, other rules and an allow list are not, a missing or blank file holds none', () => {
+    const dir = join(tmp.dir, 'read-rule');
+    mkdirSync(dir, { recursive: true });
+    const file = join(dir, 'settings.json');
+    const holds = (body) => { writeFileSync(file, typeof body === 'string' ? body : JSON.stringify(body)); return settings.settingsReadRules(file, 'user').length > 0; };
+    for (const rule of ['Read', 'Read(*)', 'Read(/cfg/**)', 'Read(~/home/**)', 'Read(//abs/**)', 'Read(!//abs/**)', ' Read(x)', 'read(x)', 'Read (x)', 'Read(unclosed']) {
+      expect(holds({ permissions: { deny: ['Bash(rm:*)', rule] } }), rule).toBe(true);
+      expect(holds({ permissions: { ask: rule } }), rule).toBe(true); // a list given as one text
+    }
+    expect(holds({ permissions: { deny: ['Bash(rm:*)', 'Edit(/cfg/**)', 'Write(/cfg/**)', 'WebFetch', '  '], ask: ['MultiEdit'], allow: ['Read(/cfg/**)', 'Read'] } })).toBe(false);
+    expect(holds({})).toBe(false);
+    expect(holds({ permissions: {} })).toBe(false);
+    expect(holds('   \n')).toBe(false);
+    expect(holds(`\uFEFF${JSON.stringify({ permissions: { deny: ['Read'] } })}`)).toBe(true);
+    expect(settings.settingsReadRules(join(dir, 'missing.json'), 'managed')).toEqual([]);
+    writeFileSync(file, JSON.stringify({ permissions: { deny: ['Read(./a)', 'Bash(rm:*)'], ask: ['Read(/b)'] } }));
+    expect(settings.settingsReadRules(file, 'user')).toEqual([
+      { text: 'Read(./a)', source: file },
+      { text: 'Read(/b)', source: file },
+    ]);
+  });
+  it('settingsReadRules: a file that cannot be judged throws with the file, the reason and what to do', () => {
+    const dir = join(tmp.dir, 'read-rule-bad');
+    mkdirSync(dir, { recursive: true });
+    const file = join(dir, 'settings.json');
+    const throws = (text, pattern) => { writeFileSync(file, text); expect(() => settings.settingsReadRules(file, 'managed'), text).toThrow(pattern); };
+    expect(() => settings.settingsReadRules('bad\0name.json', 'user')).toThrow(/user settings file bad\0name.json cannot be read \(\w+\); make it readable or remove it$/);
+    throws('{ not json', new RegExp(`managed settings file ${file} is not JSON; fix the JSON or remove the file`));
+    throws('[]', /is not a JSON object; make the file one JSON object or remove it/);
+    throws(JSON.stringify({ permissions: 'x' }), /permissions block that is not an object; make permissions a JSON object or remove the block/);
+    for (const body of [{ permissions: [] }, { permissions: null }]) throws(JSON.stringify(body), /permissions block that is not an object/);
+    for (const permissions of [{ deny: {} }, { ask: 5 }, { deny: true }]) throws(JSON.stringify({ permissions }), /(deny|ask) list that is neither a text nor a list; write it as a list of rule texts/);
+    for (const permissions of [{ deny: [1] }, { ask: [null] }, { deny: ['Read(a)', {}] }, { ask: [['Read(a)']] }]) throws(JSON.stringify({ permissions }), /(deny|ask) rule that is not a text; write every rule as a text/);
+  });
+  it('projectRestrictions: the Read rules come back as written with the file, whatever their letter case, other rules do not', () => {
+    const dir = join(tmp.dir, 'read-rules-project');
+    mkdirSync(dir, { recursive: true });
+    const file = join(dir, 'settings.json');
+    writeFileSync(file, JSON.stringify({ permissions: { deny: ['Read(./.env)', 'Bash(rm:*)', 'read'], ask: ['Edit(x)', 'Read(/a/**)'], allow: ['Read'] } }));
+    const r = settings.projectRestrictions([{ file, dirs: [dir, '/main'] }], dir);
+    expect(r.read).toEqual([
+      { text: 'Read(./.env)', source: file },
+      { text: 'read', source: file },
+      { text: 'Read(/a/**)', source: file },
+    ]);
+    writeFileSync(file, JSON.stringify({ permissions: { deny: ['Bash(rm:*)'] } }));
+    expect(settings.projectRestrictions([file], dir).read).toEqual([]);
+  });
+  it('anchorProjectRules anchors a relative rule at the real directory when the directory is given through a symlink', () => {
+    const real = join(tmp.dir, 'anchor-real');
+    mkdirSync(real, { recursive: true });
+    const link = join(tmp.dir, 'anchor-link');
+    symlinkSync(real, link);
+    expect(settings.anchorProjectRules('Read(secrets/**)', link)).toEqual([
+      `Read(//${real.replace(/^\/+/, '')}/secrets/**)`,
+      `Read(//${real.replace(/^\/+/, '')}/**/secrets/**)`,
+    ]);
+  });
+  it('anchorProjectRules normalizes a pattern that only names a directory (a trailing /) to the same pattern with /** behind it: the form covers the content of the directory under either reading', () => {
+    expect(settings.anchorProjectRules('Read(secrets/)', '/r')).toEqual(['Read(//r/secrets/**)', 'Read(//r/**/secrets/**)']);
+    expect(settings.anchorProjectRules('Read(/cfg/data/)', '/r')).toEqual(['Read(//r/cfg/data/**)']);
+    expect(settings.anchorProjectRules('Read(~/notes/)', '/r')).toEqual(['Read(~/notes/**)']);
+    expect(settings.anchorProjectRules('Read(!safe/)', '/r')).toEqual(['Read(!//r/safe/**)', 'Read(!//r/**/safe/**)']);
+    expect(settings.anchorProjectRules('Read(secrets/**)', '/r')).toEqual(['Read(//r/secrets/**)', 'Read(//r/**/secrets/**)']); // an explicit /** pattern is unchanged
+  });
+  it('managedSettingsFile: the documented path per system, an OMC_PROVIDER_MANAGED_SETTINGS_FILE override wins', () => {
+    const documented = process.platform === 'darwin'
+      ? '/Library/Application Support/ClaudeCode/managed-settings.json'
+      : process.platform === 'win32'
+        ? join(process.env.ProgramFiles || 'C:\\Program Files', 'ClaudeCode', 'managed-settings.json')
+        : '/etc/claude-code/managed-settings.json';
+    expect(settings.managedSettingsFile({})).toBe(documented);
+    expect(settings.managedSettingsFile({ OMC_PROVIDER_MANAGED_SETTINGS_FILE: '/fixture/managed.json' })).toBe('/fixture/managed.json');
+    expect(settings.managedSettingsFile({ OMC_PROVIDER_MANAGED_SETTINGS_FILE: '  ' })).toBe(documented); // a blank override is no override
   });
 });

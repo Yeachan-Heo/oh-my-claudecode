@@ -218,6 +218,7 @@ describe("issue #4630 plugin payload reconciliation", () => {
     ).length;
     const expectedPayloadEntries = [
       "dist",
+      "bin",
       "bridge",
       "hooks",
       "scripts",

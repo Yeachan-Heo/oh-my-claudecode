@@ -37,14 +37,16 @@
 
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { closeSync, createReadStream, existsSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, rmSync, statSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { closeSync, createReadStream, existsSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, rmdirSync, rmSync, statSync, unlinkSync, utimesSync } from 'node:fs';
 import { homedir, setPriority } from 'node:os';
 import { delimiter, dirname, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
+import { openRegularFile, readRegularFile, writeRegularFile } from './regular-file.mjs';
 import { fileURLToPath } from 'node:url';
 import { parseJevEnv } from '../jev-resolve.mjs';
 import { resolveOmcStateRoot } from './state-root.mjs';
 import { getClaudeConfigDir } from './config-dir.mjs';
+import { choiceOf, scoreOf } from './jev-answers.mjs';
 
 export const DEFAULT_MIN_TIMEOUT_S = 60;
 export const DELIVERY_ALERT_PERCENT = 95;
@@ -112,7 +114,7 @@ export const dailyStatePath = (configDir, logDir, kind, cwd) => dailyFile(jevDel
 
 function readJson(path) {
   try {
-    const text = readFileSync(path, 'utf8');
+    const text = readRegularFile(path);
     return JSON.parse(text.charCodeAt(0) === 0xfeff ? text.slice(1) : text);
   } catch {
     return null;
@@ -123,7 +125,7 @@ function writeJson(path, value) {
   const tmp = `${path}.${process.pid}.tmp`;
   try {
     mkdirSync(dirname(path), { recursive: true });
-    writeFileSync(tmp, JSON.stringify(value) + '\n', 'utf8');
+    writeRegularFile(tmp, JSON.stringify(value) + '\n');
     renameSync(tmp, path);
     return true;
   } catch {
@@ -137,7 +139,12 @@ export function hooksJsonHash(pluginRoot = PLUGIN_ROOT) {
   try {
     const path = join(pluginRoot, 'hooks', 'hooks.json');
     if (existsSync(path)) {
-      return digest(readFileSync(path));
+      const fd = openRegularFile(path); // a FIFO or a device is a transient error here, not waited for
+      try {
+        return digest(readFileSync(fd));
+      } finally {
+        closeSync(fd);
+      }
     }
     return 'missing'; // Stable hash for absent manifest: the session baseline records "manifest deleted"
   } catch {
@@ -214,7 +221,7 @@ function pruneSessions(configDir, now) {
     const dir = join(configDir, '.omc', 'state', 'sessions');
     const marker = join(dir, '.swept');
     try { if (now - statSync(marker).mtimeMs < DAY_MS) return; } catch { /* never swept */ }
-    writeFileSync(marker, String(now));
+    writeRegularFile(marker, String(now));
     for (const sessionId of readdirSync(dir)) {
       if (sessionId === '.swept') continue;
       const sessionDir = join(dir, sessionId);
@@ -298,28 +305,55 @@ function deliveryPart(result) {
 }
 
 // Takes the slot of the daily check: a lock file created exclusively; a lock older than 30 minutes is a dead check.
-// Serializes stale-lock reclamation to prevent two sessions from both reclaiming and starting workers.
+// An entry at the lock path that is not a regular file (a pipe, a device, a directory, a link: Jev never creates one of
+// them as its lock) is no check in progress: it is set aside and removed, so the claim is not held back by it.
 function claimDailyCheck(dir, logDir, now) {
   const lock = dailyFile(dir, logDir, 'daily.lock');
   for (let attempt = 0; attempt < 2; attempt++) {
     try { closeSync(openSync(lock, 'wx')); return lock; } catch { /* exists or no directory */ }
     try {
-      const stat = statSync(lock);
-      if (now - stat.mtimeMs > LOCK_STALE_MS) {
-        // Stale lock: serialize reclamation by creating a replacement lock first, then deleting the old one.
-        // This ensures only one session claims the slot after a stale lock is reclaimed.
-        const tmpLock = `${lock}.${process.pid}.tmp`;
-        try {
-          closeSync(openSync(tmpLock, 'wx')); // Claim a temp lock
-          unlinkSync(lock); // Delete the stale lock
-          try { renameSync(tmpLock, lock); return lock; } catch { unlinkSync(tmpLock); } // Atomic swap or fail
-        } catch { /* temp lock failed, another session is reclaiming */ }
-      } else {
-        return null; // Fresh lock exists
-      }
+      // lstat, not stat: the exclusive create above never follows a link, so a link at the path is not a lock.
+      const stat = lstatSync(lock);
+      if (stat.isFile() && now - stat.mtimeMs <= LOCK_STALE_MS) return null; // a fresh lock: a check is in progress
+      if (reclaimDailyLock(lock, stat)) return lock;
     } catch { mkdirSync(dir, { recursive: true }); }
   }
   return null;
+}
+
+// Reclaims the lock path while its entry is stale or is not a regular file (`judged` is the lstat of that entry). The entry
+// is moved aside first, and it is removed only when the entry moved is the judged one (same device and inode). Another entry,
+// one that took the path after the judgement, is linked back. The lock is then created exclusively, so a claim that came in
+// between wins. A reclaim that finds another entry than the one it judged puts it back, so two sessions that reclaim the same
+// entry do not both win; a claim that lands in the moment between the move and the link back can still start a second worker.
+// True when this call holds the lock.
+function reclaimDailyLock(lock, judged) {
+  const aside = `${lock}.${process.pid}-${Math.random().toString(36).slice(2, 10)}.aside`;
+  try {
+    renameSync(lock, aside);
+  } catch {
+    return false; // the entry is gone (another session took it) or cannot be moved: the caller looks again
+  }
+  let moved = null;
+  try { moved = lstatSync(aside); } catch { /* gone */ }
+  if (moved && moved.dev === judged.dev && moved.ino === judged.ino) {
+    dropEntry(aside);
+    try { closeSync(openSync(lock, 'wx')); return true; } catch { return false; } // a claim that came in first
+  }
+  try { linkSync(aside, lock); } catch { /* a newer lock took the path, or a link is not possible here */ }
+  dropEntry(aside);
+  return false;
+}
+
+// Removes an entry that was set aside: a file, a link, a pipe or a device is unlinked; a directory is removed only when it is
+// empty. A directory with content stays where it was set aside: it is never removed recursively.
+function dropEntry(path) {
+  try {
+    unlinkSync(path);
+  } catch (error) {
+    if (error?.code !== 'EISDIR' && error?.code !== 'EPERM') return;
+    try { rmdirSync(path); } catch { /* not empty: it stays set aside */ }
+  }
 }
 
 export function startDailyCheck(dir, configDir, logDir, env, now, spawnWorker = spawn) {
@@ -454,7 +488,10 @@ function listFiles(dir, matches, since, depth = 0, found = []) {
 }
 
 async function* linesOf(path) {
-  const lines = createInterface({ input: createReadStream(path, { encoding: 'utf8' }), crlfDelay: Infinity });
+  // The file is opened without waiting for a writer (a FIFO named like a log is refused): the stream reads the descriptor it is given.
+  let fd;
+  try { fd = openRegularFile(path); } catch { return; }
+  const lines = createInterface({ input: createReadStream(path, { encoding: 'utf8', fd }), crlfDelay: Infinity });
   try {
     for await (const line of lines) yield line;
   } catch { /* unreadable file: the lines read so far stand */ }
@@ -463,8 +500,8 @@ async function* linesOf(path) {
 // Active model-routing decisions of the window that carry a tool_use_id field:
 // tool_use_id -> the model Jev chose. Rotated files (shadow-<stamp>-<pid>.jsonl) are read too.
 // With `withEffort` (OMC_JEV_GUARD_EFFORT) the value is {model, effort}, the effort being the level of the
-// answer's effort score (rounded half to even, capped by OMC_JEV_MAX_EFFORT); a decision without a numeric
-// score is left out then.
+// answer's effort score (rounded half to even, capped by OMC_JEV_MAX_EFFORT); a number outside 0-4 leaves the effort
+// undefined and the decision is compared on the model only, while a score that is not a number leaves the decision out.
 async function readDecisions(logDir, since, until, { withEffort = false, env = process.env } = {}) {
   const decisions = new Map();
   if (!logDir) return decisions;
@@ -474,13 +511,13 @@ async function readDecisions(logDir, since, until, { withEffort = false, env = p
       let row;
       try { row = JSON.parse(line); } catch { continue; }
       const at = Date.parse(row?.ts);
-      const choice = row?.answers?.['model-tier']?.choice;
-      if (row.point !== 'model-routing' || row.mode !== 'active' || typeof row.tool_use_id !== 'string' || typeof choice !== 'string') continue;
+      const choice = choiceOf(row?.answers?.['model-tier']);
+      if (row.point !== 'model-routing' || row.mode !== 'active' || typeof row.tool_use_id !== 'string' || choice === undefined) continue;
       if (!(at > since && at <= until)) continue;
-      if (!withEffort) { decisions.set(row.tool_use_id, choice.toLowerCase()); continue; }
-      const score = row?.answers?.effort?.score;
-      if (typeof score !== 'number') continue;
-      decisions.set(row.tool_use_id, { model: choice.toLowerCase(), effort: levelFromScore(score, env.OMC_JEV_MAX_EFFORT ?? 'max') });
+      if (!withEffort) { decisions.set(row.tool_use_id, choice); continue; }
+      if (typeof row?.answers?.effort?.score !== 'number') continue;
+      const score = scoreOf(row.answers.effort, 0, 4);
+      decisions.set(row.tool_use_id, { model: choice, effort: score === undefined ? undefined : levelFromScore(score, env.OMC_JEV_MAX_EFFORT ?? 'max') });
     }
   }
   return decisions;
@@ -688,7 +725,7 @@ export async function computeDelivery({ logDir, configDir = getClaudeConfigDir()
         continue;
       }
       result.withAgent++;
-      if (modelMatches(meta.model, wantedModel, env) && (!withEffort || meta.effort === wanted.effort)) result.delivered++;
+      if (modelMatches(meta.model, wantedModel, env) && (!withEffort || wanted.effort === undefined || meta.effort === wanted.effort)) result.delivered++;
     }
   } else {
     const models = readAgentModels(projectsDir, since - SETTLE_MS - 3600 * 1000);
