@@ -323,7 +323,6 @@ cross-ranked; the ticket fails when either axis fails.
 | `security review`, `review security` | Security-focused review mode |
 | `deepsearch`, `search the codebase`, `find in codebase` | Codebase search mode |
 | `deepanalyze`, `deep-analyze` | Deep analysis mode |
-| `ultrathink`, `think hard`, `think deeply` | Deep reasoning mode |
 | `tdd`, `test first`, `red green` | TDD workflow |
 | `deslop`, `anti-slop` | AI expression cleanup |
 | `cancelomc`, `stopomc` | Cancel active execution mode |
@@ -336,7 +335,7 @@ Keywords are processed in two places:
 
 | Source | Role | Customizable |
 |--------|------|--------------|
-| `config.jsonc` `magicKeywords` | Supported search, analyze, and ultrathink categories | Yes |
+| `config.jsonc` `magicKeywords` | Supported search and analyze categories | Yes |
 | `keyword-detector` hook | Hardcoded triggers such as autopilot and ralph | No |
 
 The `autopilot` and `ralph` triggers are hardcoded in the hook and cannot be changed through config.

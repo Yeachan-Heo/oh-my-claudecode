@@ -749,7 +749,6 @@ These keywords inject an inline mode message rather than invoking a skill.
 
 | Keyword | Effect |
 |---------|--------|
-| `ultrathink`, `think hard`, `think deeply` | Activates extended reasoning mode |
 | `deepsearch`, `search the codebase`, `find in codebase` | Activates codebase-focused search mode |
 | `deep-analyze`, `deepanalyze` | Activates deep analysis mode |
 
@@ -773,9 +772,8 @@ cancel  (highest priority, exclusive)
             → tdd
               → code-review
                 → security-review
-                  → ultrathink
-                    → deepsearch
-                      → analyze
+                  → deepsearch
+                    → analyze
 ```
 
 `cancel` is exclusive — it ignores all other matches and only runs the cancel action. All other keywords can be matched together and are processed in priority order.

@@ -127,7 +127,6 @@ describe('keyword-detector.mjs mode-message dispatch', () => {
   });
 
   it.each([
-    ['ultrathink', '<think-mode>'],
     ['deep-analyze this subsystem', '<analyze-mode>'],
     ['tdd fix the failing test', '<tdd-mode>'],
     ['code review this diff', '<code-review-mode>'],
@@ -138,6 +137,17 @@ describe('keyword-detector.mjs mode-message dispatch', () => {
 
     expect(context).toContain(marker);
     expect(context).not.toContain('[MAGIC KEYWORD:');
+  });
+
+  // The platform handles ultrathink natively, so the hook adds no text for it on either detector.
+  it.each([
+    'ultrathink the race',
+    'think deeply about the race',
+  ])('injects no text for the ultrathink keyword in "%s"', (prompt) => {
+    for (const detectorPath of [SCRIPT_PATH, TEMPLATE_PATH]) {
+      const output = runKeywordDetector(prompt, process.cwd(), 'session-ultrathink-none', {}, detectorPath);
+      expect(output.hookSpecificOutput?.additionalContext ?? '').toBe('');
+    }
   });
 
   it.each([

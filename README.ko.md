@@ -404,7 +404,6 @@ cd ../repo-B && omc ultragoal create-goals --auto-plan-id --brief "..."
 | `/ralplan` / `ralplan`     | 스킬 / 프롬프트 트리거  | 반복적 계획 합의                           | `/ralplan "plan this feature"`                 |
 | `/deep-interview`          | 슬래시 스킬             | 소크라테스식 요구사항 명확화               | `/deep-interview "vague idea"`                 |
 | `deepsearch`               | 프롬프트 트리거         | 코드베이스 중심 검색 라우팅                | `deepsearch for auth middleware`               |
-| `ultrathink`               | 프롬프트 트리거         | 깊은 추론 모드                             | `ultrathink about this architecture`           |
 | `cancelomc`, `stopomc`     | 프롬프트 트리거         | 실행 중인 OMC 모드 중지                    | `stopomc`                                      |
 
 **참고:**

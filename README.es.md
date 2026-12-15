@@ -403,7 +403,6 @@ Estos atajos se ejecutan **dentro de una sesión de Claude Code / OMC**, no como
 | `/ralplan` / `ralplan`     | Habilidad / disparador de prompt | Consenso de planificación iterativa         | `/ralplan "plan this feature"`                 |
 | `/deep-interview`          | Habilidad slash              | Clarificación socrática de requisitos           | `/deep-interview "vague idea"`                 |
 | `deepsearch`               | Disparador de prompt         | Enrutamiento de búsqueda centrado en el código  | `deepsearch for auth middleware`               |
-| `ultrathink`               | Disparador de prompt         | Modo de razonamiento profundo                   | `ultrathink about this architecture`           |
 | `cancelomc`, `stopomc`     | Disparador de prompt         | Detiene los modos activos de OMC                | `stopomc`                                      |
 
 **Notas:**
