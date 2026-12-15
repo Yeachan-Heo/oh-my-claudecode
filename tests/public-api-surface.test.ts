@@ -54,13 +54,36 @@ function emitsValue(symbol: ts.Symbol, preserveEnums: boolean) {
   const { constEnumOnlyModule } = symbol as ts.Symbol & { constEnumOnlyModule?: boolean };
   if (!preserveEnums && (constEnumOnlyModule || symbol.flags & ts.SymbolFlags.ConstEnum)) return false;
   const declaration = symbol.valueDeclaration;
-  return !declaration || !(ts.getCombinedModifierFlags(declaration) & ts.ModifierFlags.Ambient);
+  if (!declaration || !(ts.getCombinedModifierFlags(declaration) & ts.ModifierFlags.Ambient)) return true;
+  // An ambient declaration may be first in a merge. Use the compiler's
+  // internal emit predicate so type-only namespace bodies don't count.
+  const compiler = ts as typeof ts & {
+    isInstantiatedModule(node: ts.ModuleDeclaration, preserveConstEnums: boolean): boolean;
+  };
+  return !!symbol.declarations?.some(node =>
+    !(ts.getCombinedModifierFlags(node) & ts.ModifierFlags.Ambient) &&
+    (ts.isModuleDeclaration(node) ? compiler.isInstantiatedModule(node, preserveEnums)
+      : ts.isClassDeclaration(node) || ts.isEnumDeclaration(node) || (ts.isFunctionDeclaration(node) && !!node.body)),
+  );
 }
 
 // Follow ordinary edges by exported name: the checker may have selected a
 // different, erased type binding instead of the value forwarded by a star.
 function hasRuntimePath(checker: ts.TypeChecker, root: ts.Symbol, exported: ts.Symbol, preserveEnums: boolean) {
   const visited = new Map<ts.Symbol, Set<string>>();
+  function visitSpecifier(spec: ts.ExportSpecifier): boolean {
+    const from = spec.parent.parent.moduleSpecifier;
+    if (from) {
+      const target = checker.getSymbolAtLocation(from);
+      return !!target && visit(target, (spec.propertyName ?? spec.name).text);
+    }
+    const local = checker.getExportSpecifierLocalTargetSymbol(spec);
+    const imported = local?.declarations?.find(node => ts.isImportSpecifier(node) || ts.isImportClause(node));
+    if (!imported) return true;
+    const clause = ts.isImportClause(imported) ? imported : imported.parent.parent;
+    const target = checker.getSymbolAtLocation(clause.parent.moduleSpecifier);
+    return !!target && visit(target, ts.isImportClause(imported) ? 'default' : (imported.propertyName ?? imported.name).text);
+  }
   function visit(mod: ts.Symbol, name: string): boolean {
     const names = visited.get(mod) ?? new Set<string>();
     if (names.has(name)) return false;
@@ -71,17 +94,7 @@ function hasRuntimePath(checker: ts.TypeChecker, root: ts.Symbol, exported: ts.S
     const resolved = direct && resolveExport(checker, direct);
     if (direct && resolved && !resolved.typeOnly && emitsValue(resolved.symbol, preserveEnums)) {
       const spec = direct.declarations?.find(ts.isExportSpecifier);
-      if (!spec) return true;
-      const from = spec.parent.parent.moduleSpecifier;
-      if (from) {
-        const target = checker.getSymbolAtLocation(from);
-        return !!target && visit(target, (spec.propertyName ?? spec.name).text);
-      }
-      const local = checker.getExportSpecifierLocalTargetSymbol(spec);
-      const imported = local?.declarations?.find(ts.isImportSpecifier);
-      if (!imported) return true;
-      const target = checker.getSymbolAtLocation(imported.parent.parent.parent.moduleSpecifier);
-      return !!target && visit(target, (imported.propertyName ?? imported.name).text);
+      if (!spec || visitSpecifier(spec)) return true;
     }
     if (name === 'default') return false;
     for (const file of mod.declarations ?? []) {
@@ -125,6 +138,41 @@ function entryExports(program: ts.Program, entryFile: string): ExportNames {
 }
 
 describe('package entry point export lists', () => {
+  it('distinguishes implemented namespace merges from ambient declarations', () => {
+    const options = { noLib: true, types: [] };
+    const host = ts.createCompilerHost(options);
+    host.readFile = () => `
+      export declare namespace Foo { const nope: number; }
+      export namespace Foo { export const live = 1; }
+      export declare namespace Hidden { const nope: number; }
+      export namespace Hidden { export interface OnlyType {} }
+    `;
+    const program = ts.createProgram(['entry.ts'], options, host);
+    expect(entryExports(program, 'entry.ts')).toEqual({ values: ['Foo'], types: ['Hidden'] });
+  });
+
+  it.each([
+    ['default import', `import Foo from './default'; export { Foo };`, []],
+    ['live default import', `import Foo from './live'; export { Foo };`, ['Foo']],
+    ['erased named export', `export { Foo } from './barrel';`, []],
+    ['fallback star', `export { Foo } from './barrel'; export * from './shared';`, ['Foo']],
+    ['local fallback star', `import { Foo } from './barrel'; export { Foo }; export * from './shared';`, ['Foo']],
+  ] as const)('traces indirect erasure: %s', (_, entry, values) => {
+    const options = { noLib: true, types: [] };
+    const host = ts.createCompilerHost(options);
+    const files: Record<string, string> = {
+      'entry.ts': entry,
+      'default.ts': `export { Foo as default } from './barrel';`,
+      'live.ts': `export { Foo as default } from './shared';`,
+      'barrel.ts': `export type * from './shared';`,
+      'shared.ts': `export class Foo {}`,
+    };
+    host.fileExists = file => basename(file) in files;
+    host.readFile = file => files[basename(file)];
+    const program = ts.createProgram(Object.keys(files), options, host);
+    expect(entryExports(program, 'entry.ts')).toEqual({ values, types: ['Foo'] });
+  });
+
   it('excludes ambient values but retains implemented overloads', () => {
     const options = { noLib: true, types: [] };
     const host = ts.createCompilerHost(options);
