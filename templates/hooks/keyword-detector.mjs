@@ -459,7 +459,9 @@ const MULTILINGUAL_HELP_REQUEST_PATTERN =
   /(?:알려\s?줘|알려줄래|설명해\s?줘|뭐야|뭔데|어떻게\s*(?:써|쓰|사용)|教えて|説明して|って何|如何使用|怎(?:么|樣)用|是什么|什么是|(?:(?:请|請)\s*(?:解释|解釋|說明|说明)|(?:解释|解釋|說明|说明)(?:一下|下|如何|怎么|怎麼|怎样|怎樣))|คืออะไร|ใช้(?:งาน)?ยังไง|ใช้(?:งาน)?อย่างไร)/u;
 const ENGLISH_HELP_REQUEST_PATTERN =
   /\b(?:what(?:'s|\s+is)|what\s+are|how\s+(?:to|do\s+i)\s+use|explain|describe|tell\s+me\s+about)\b/iu;
-function hasGoverningEnglishRequest(text) {
+function hasGoverningReferenceRequest(text) {
+  // A translation header can introduce quoted instructions or a localization task.
+  if (/^\s*(?:пожалуйста[, ]+)?переведи(?:те)?(?=\s*[:：]|\s+(?:на|с|это|эту|этот|следующую|текст|фразу|пример|инструкцию|команду|сообщение)(?!\p{L}))/iu.test(text)) return true;
   // Conjunctions inside an explanation's colon-delimited payload remain governed.
   // A drive prefix (C:\logs or C:/logs) is not a payload delimiter.
   const colon = text.search(/：|(?<!\b[a-z]):|:(?![\\/])/iu);
@@ -469,7 +471,9 @@ function hasGoverningEnglishRequest(text) {
   return hasEnglishHelpOrRewrite(clauses.length > 1 && last.toLowerCase().search(OMC_RU_IMPERATIVE_PATTERN) === 0 ? last : text);
 }
 function hasEnglishHelpOrRewrite(request) {
-  if (/^\s*(?:(?:can|could|would)\s+you\s+)?(?:please,?\s+)?(?:translate|summari[sz]e|paraphrase|proofread|rewrite(?=\s*(?:$|:)|\s+(?:(?:the|this|these|following|an?)\s+)*(?:examples?|instructions?|prompts?|commands?|references?|text|sentences?|messages?)\b))\b/i.test(request)) return true;
+  const task = request.replace(/^\s*(?:(?:can|could|would)\s+you\s+)?(?:please,?\s+)?/i, '');
+  if (/^(?:summari[sz]e|paraphrase|proofread)\b|^translate\s+(?:to|into|from)\b/i.test(task)) return true;
+  if (/^(?:translate|rewrite)(?:\s*(?:$|[:：])|\s+(?:(?:the|this|these|following|an?)\s+)*(?:examples?|instructions?|prompts?|commands?|references?|text|sentences?|messages?|documentation|phrases?|quotes?)\b)/i.test(task)) return true;
   const helpPattern = new RegExp(ENGLISH_HELP_REQUEST_PATTERN, 'giu');
   for (const clause of request.split(/[,;:]|\b(?:and|then|but)\b/i)) {
     let cursor = 0;
@@ -489,7 +493,7 @@ const RESULTS_REPORTING_REQUEST_PATTERN =
   /(?:(?:결과|변경\s*(?:사항|내용)|수정\s*(?:사항|내용)|変更(?:内容|点)|修正内容)[^\n]{0,24}(?:알려\s?줘|알려줄래|설명해\s?줘|教えて|説明して)|(?:(?:结果|結果|(?:改动|改動|更改|修改|变更|變更)(?:内容|內容|结果|結果))[^\n]{0,24}(?:解释|說明|说明)|(?:解释|說明|说明)[^\n]{0,24}(?:结果|結果|改动|改動|更改|修改|变更|變更))|(?:results?|changes?|summary)[^\n]{0,24}(?:tell\s+me|explain|describe)|(?:tell\s+me|explain|describe)[^\n]{0,24}(?:results?|changes?|summary))/iu;
 const INFORMATIONAL_CONTEXT_WINDOW = 80;
 const QUOTED_SPAN_PATTERN =
-  /"[^"\n]{1,400}"|'[^'\n]{1,400}'|“[^”\n]{1,400}”|‘[^’\n]{1,400}’|«[^«»\n]+»/g;
+  /"[^"\n]{1,400}"|(?<![\p{L}\p{N}])'(?:[^'\n]|(?<=\p{L})'(?=\p{L})){1,400}'(?![\p{L}\p{N}])|“[^”\n]{1,400}”|‘(?:[^’\n]|(?<=\p{L})’(?=\p{L})){1,400}’|«[^«»\n]+»/gu;
 const REFERENCE_META_PATTERNS = [
   /\b(?:vs\.?|versus|compared\s+to|comparison|compare|article|blog\s+post|documentation|docs?|reference)\b/i,
   /(?:비교|차이|설명|정리|문서|자료|가이드|이\s*(?:글|비교|문서)는|블로그)/u,
@@ -1003,7 +1007,7 @@ function isInformationalKeywordContext(text, position, keywordLength, keywordTex
       if (offset >= match[0].length) continue;
       // A coordinated imperative ends the refusal; a list of modes does not.
       let commandStart = -1;
-      for (const join of match[0].slice(0, offset).matchAll(/(?<!\p{L})(?:и|а|но)\s+(?=(\p{L}+))/gu)) {
+      for (const join of match[0].slice(0, offset).matchAll(/(?<!\p{L})(?:и|а|но)\s+(?:(?:затем|потом|теперь)\s+)?(?=(\p{L}+))/giu)) {
         if (!OMC_RU_IMPERATIVE_PATTERN.test(join[1])) continue;
         commandStart = join.index + join[0].length;
         break;
@@ -1124,8 +1128,8 @@ function isInformationalKeywordContext(text, position, keywordLength, keywordTex
     const header = clause?.from === 0 && lineBounds.start > 0
       ? text.slice(Math.max(0, lineBounds.start - OMC_RU_SPAN_LIMIT), lineBounds.start - 1).split('\n').pop().trimEnd()
       : '';
-    if (prefix && hasActivationIntent && (hasGoverningEnglishRequest(prefix) ||
-        (/[:：]$/u.test(header) && hasGoverningEnglishRequest(header)) ||
+    if (prefix && hasActivationIntent && (hasGoverningReferenceRequest(prefix) ||
+        (/[:：]$/u.test(header) && hasGoverningReferenceRequest(header)) ||
         /^\s*(?:пожалуйста[, ]+)?объясни(?:те)?(?!\p{L})/iu.test(prefix)) &&
         hasRussianActivation(context, keywordText, position - start)) {
       return true;
@@ -1457,7 +1461,7 @@ function hasActionableAutopilotKeyword(text, pattern) {
     const afterAlias = searchText.slice(match.index + match[0].length, match.index + match[0].length + 60);
     // A help header governs the example even when it opens with a command.
     if (/^[ \t]*$/.test(linePrefix) && /[:：]\s*$/u.test(previousLine) &&
-        hasGoverningEnglishRequest(previousLine)) continue;
+        hasGoverningReferenceRequest(previousLine)) continue;
     const ownLine = /^[ \t]*$/.test(linePrefix)
       && !AUTOPILOT_REFERENCE_HEADING.test(previousLine.replace(AUTOPILOT_MARKDOWN_MARKS, '').replace(AUTOPILOT_LIST_PREFIX, '').trimEnd())
       && (AUTOPILOT_COMMAND_AFTER.test(afterAlias) || AUTOPILOT_COLON_VERB.test(afterAlias)
