@@ -130,6 +130,7 @@ const ALL_FILTERS: CommentFilter[] = [
 /**
  * Apply all filters to a list of comments
  * Returns only comments that should be flagged
+ * @deprecated no replacement; removal in the next major
  */
 export function applyFilters(comments: CommentInfo[]): CommentInfo[] {
   return comments.filter((comment) => {

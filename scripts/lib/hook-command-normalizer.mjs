@@ -11,7 +11,7 @@
 //
 // Unix published caches still rewrite to find-node.sh. nvm/fnm often leave
 // `node` off PATH in non-interactive shells, and that rewrite runs under sh.
-// A git checkout does not rewrite the manifest (plugin-setup.mjs).
+// A git checkout does not rewrite the manifest.
 
 export const UNIX_HOOK_PREFIX = 'sh "${CLAUDE_PLUGIN_ROOT}"/scripts/find-node.sh "${CLAUDE_PLUGIN_ROOT}"/scripts/run.cjs ';
 

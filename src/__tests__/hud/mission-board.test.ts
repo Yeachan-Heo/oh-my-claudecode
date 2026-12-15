@@ -91,7 +91,6 @@ describe('mission board renderer', () => {
       contextPercent: 20,
       modelName: 'claude-sonnet',
       ralph: null,
-      ultrawork: null,
       prd: null,
       autopilot: null,
       activeAgents: [],
