@@ -994,10 +994,10 @@ ANSI_C_SINGLE = {'a': '\a', 'b': '\b', 'e': '\x1b', 'E': '\x1b', 'f': '\f', 'n':
 ANSI_C_NUMBER = re.compile(r'\\(?:x([0-9a-fA-F]{1,2})|([0-7]{1,3})|u([0-9a-fA-F]{1,4})|U([0-9a-fA-F]{1,8}))')
 
 
-class GettextQuote(ScanIncomplete):
-    def __init__(self, untranslated):
-        super().__init__('command has a locale-dependent Bash gettext quote')
-        self.untranslated = untranslated
+class LocaleQuote(ScanIncomplete):
+    def __init__(self, reason, decoded):
+        super().__init__(reason)
+        self.decoded = decoded
 
 
 def decode_ansi_c(command):
@@ -1008,7 +1008,7 @@ def decode_ansi_c(command):
     A quote that is not closed stays as written."""
     if "$'" not in command and '$"' not in command:
         return command
-    gettext_quote = False
+    locale_reason = None
     out, quote, i = [], None, 0
     while i < len(command):
         c = command[i]
@@ -1026,7 +1026,7 @@ def decode_ansi_c(command):
             quote = c
             out.append(c)
         elif command.startswith('$"', i):
-            gettext_quote = True
+            locale_reason = 'command has a locale-dependent Bash gettext quote'
             quote = '"'
             out.append('"')
             i += 1
@@ -1045,7 +1045,7 @@ def decode_ansi_c(command):
                         point = int(m.group(3) or m.group(4), 16)
                         # Git Bash may leave an unrepresentable escape literal in the hook's locale.
                         if os.name == 'nt' and point > 127:
-                            raise ScanIncomplete('command has a locale-dependent Unicode escape in a Bash quote')
+                            locale_reason = 'command has a locale-dependent Unicode escape in a Bash quote'
                         try:
                             raw += chr(point).encode('utf-8')
                         except (ValueError, OverflowError):
@@ -1070,8 +1070,8 @@ def decode_ansi_c(command):
             out.append(c)
         i += 1
     decoded = ''.join(out)
-    if gettext_quote and os.name == 'nt':
-        raise GettextQuote(decoded)
+    if locale_reason and os.name == 'nt':
+        raise LocaleQuote(locale_reason, decoded)
     return decoded
 
 
@@ -1633,22 +1633,39 @@ def entry_roles(command):
     return after('-I', '--hook'), after('exec', '--python'), after('--log')
 
 
-def windows_literal_entries(command, env, search=()):
+def windows_literal_entries(command, env, recovered, search=()):
     """Keep literal candidates outside the word that interrupted the scan."""
     try:
-        words = command_tokens(command)
+        try:
+            words = command_tokens(command)
+        except LocaleQuote as e:
+            words = command_tokens(e.decoded)
     except ScanIncomplete:
         return   # unread records must survive a failed recovery
+    # Spend the recovery budget on explicit paths before speculative PATH joins.
+    if len(recovered) >= MAX_COMMAND_PROGRAMS:
+        return
+    words = dict.fromkeys(words or [])
+    for word in words:
+        for path in dict.fromkeys((msys_drive(word), word)):
+            if os.path.isabs(path) and path not in recovered:
+                recovered.add(path)
+                yield OTHER_PROGRAM, path
+                if len(recovered) >= MAX_COMMAND_PROGRAMS:
+                    return
     directories = dict.fromkeys(search)
     for value in env.get('PATH', []):
         directories.update(dict.fromkeys(d for d in path_entries(value) if os.path.isabs(d)))
-    for word in words or []:
-        for path in dict.fromkeys((msys_drive(word), word)):
-            if os.path.isabs(path):
-                yield OTHER_PROGRAM, path
+    for word in words:
         if word and not os.path.dirname(word) and not is_operator(word):
             for directory in directories:
-                yield OTHER_PROGRAM, os.path.join(directory, word)
+                path = os.path.join(directory, word)
+                if path in recovered:
+                    continue
+                recovered.add(path)
+                yield OTHER_PROGRAM, path
+                if len(recovered) >= MAX_COMMAND_PROGRAMS:
+                    return
 
 
 def registered_runtime_files():
@@ -1696,16 +1713,17 @@ def registered_runtime_files():
         ours = {id(h) for _g, h in entries}
         for command, env in hook_scans(other_commands(data, ours), settings_env):
             scan_text = command
+            recovered = set()
             try:
                 try:
                     found += [(OTHER_PROGRAM, t) for t in command_programs(command, values=env)]
-                except GettextQuote as e:
-                    # Protect translated scripts even without the hook's catalog, and
-                    # retain exact collisions when Bash uses the untranslated word.
+                except LocaleQuote as e:
+                    # Keep the unread record for other locales, but also scan
+                    # the untranslated gettext or UTF-8 Unicode interpretation.
                     found += unread_entries(f'{e}: {command[:60]}', command)
                     # A recursive -c scan retries only its inner command.
-                    found.extend(windows_literal_entries(command, env))
-                    scan_text = e.untranslated
+                    found.extend(windows_literal_entries(command, env, recovered))
+                    scan_text = e.decoded
                     found += [(OTHER_PROGRAM, t) for t in command_programs(scan_text, values=env)]
             except ShadowedGuardFile as e:
                 found += [(UNSCANNED, f'{e}: {command[:60]}')] + [(SHADOWED, path) for path in dict.fromkeys([e.path, *absent_in(e.search)])]
@@ -1714,7 +1732,7 @@ def registered_runtime_files():
                 if os.name == 'nt':
                     # An ambiguous stream (e.g. Python -W ignore::Category)
                     # does not make literal script paths elsewhere unknown.
-                    found.extend(windows_literal_entries(scan_text, env, e.search))
+                    found.extend(windows_literal_entries(scan_text, env, recovered, e.search))
             except ScanIncomplete as e:
                 found += unread_entries(f'{e}: {command[:60]}', command)
             except Exception:
