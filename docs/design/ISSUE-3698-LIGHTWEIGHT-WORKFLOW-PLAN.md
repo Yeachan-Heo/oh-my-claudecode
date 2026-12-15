@@ -6,6 +6,8 @@
 **Planning head verified:** updated on each pushed fix-forward commit (PR #3701); the seed census and durable graph ownership remain distinct.
 **Epic:** [#3698](https://github.com/Yeachan-Heo/oh-my-claudecode/issues/3698)
 
+> Historical: the paths and census below describe the base commit above. Since then, shared hook libs live in `scripts/lib` and the installer copies them (`STANDALONE_HOOK_LIB_FILES`), `wiki-session-end.mjs` is folded into `session-end.mjs`, and `src/agents/prompt-sections/` was removed (#5383).
+
 ## 1. Scope and non-goals
 
 This document is the implementation contract for the epic. It maps the shipped workflow surface, chooses a lightweight target architecture, and orders reversible child changes. It intentionally does **not** delete skills, change hook behavior, weaken security/release boundaries, publish packages, or mutate protected branches.
