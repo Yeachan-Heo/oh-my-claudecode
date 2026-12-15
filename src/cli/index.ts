@@ -128,6 +128,12 @@ function loadConfigForUpdate(): OMCConfig {
   }
 }
 
+// Deprecated commands stay runnable until the next major release; each run says so on stderr.
+const DEPRECATED_COMMAND_SUFFIX = ' (deprecated; removed in the next major)';
+function warnDeprecatedCommand(name: string): void {
+  console.error(chalk.yellow(`[omc] \`omc ${name}\` is deprecated and will be removed in the next major.`));
+}
+
 const program = new Command();
 
 // Win32 platform warning - OMC requires tmux which is not available on native Windows
@@ -693,11 +699,12 @@ Examples:
  */
 program
   .command('info', { hidden: true })
-  .description('Show system and agent information')
+  .description(`Show system and agent information${DEPRECATED_COMMAND_SUFFIX}`)
   .addHelpText('after', `
 Examples:
   $ omc info                     Show agents, features, and MCP servers`)
   .action(async () => {
+    warnDeprecatedCommand('info');
     const { createOmcSessionAsync } = await import('../index.js');
     const session = await createOmcSessionAsync();
 
@@ -740,12 +747,13 @@ Examples:
  */
 program
   .command('test-prompt <prompt>', { hidden: true })
-  .description('Test how a prompt would be enhanced')
+  .description(`Test how a prompt would be enhanced${DEPRECATED_COMMAND_SUFFIX}`)
   .addHelpText('after', `
 Examples:
   $ omc test-prompt "analyze this code"     See how magic keywords are detected
   $ omc test-prompt "analyze this code"     Test prompt enhancement`)
   .action(async (prompt: string) => {
+    warnDeprecatedCommand('test-prompt');
     const { createOmcSessionAsync } = await import('../index.js');
     const session = await createOmcSessionAsync();
 
@@ -920,7 +928,7 @@ function printPluginSetupHints(): void {
  */
 program
   .command('install')
-  .description('Install OMC agents and commands to Claude Code config directory (default: ~/.claude/)')
+  .description(`Install OMC agents and commands to Claude Code config directory (default: ~/.claude/)${DEPRECATED_COMMAND_SUFFIX}`)
   .option('-f, --force', 'Overwrite existing files')
   .option('-q, --quiet', 'Suppress output except for errors')
   .option('--skip-claude-check', 'Skip checking if Claude Code is installed')
@@ -932,7 +940,7 @@ Examples:
   $ CLAUDE_CONFIG_DIR=$HOME/.claude-isolated-workspace omc install  Isolated config directory`)
   .action(async (options) => {
     if (!options.quiet) {
-      console.error(chalk.yellow('Deprecated: "omc install" will be removed in the next major release. Use "omc setup" instead.'));
+      warnDeprecatedCommand('install');
       console.log(chalk.blue('╔═══════════════════════════════════════════════════════════╗'));
       console.log(chalk.blue('║         Oh-My-ClaudeCode Installer                        ║'));
       console.log(chalk.blue('║   Multi-Agent Orchestration for Claude Code               ║'));
