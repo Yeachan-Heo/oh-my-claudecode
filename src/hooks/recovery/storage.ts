@@ -60,6 +60,7 @@ export function getMessageDir(sessionID: string): string {
 
 /**
  * Read all messages for a session
+ * @deprecated no replacement; removal in the next major
  */
 export function readMessages(sessionID: string): StoredMessageMeta[] {
   const messageDir = getMessageDir(sessionID);
@@ -86,6 +87,7 @@ export function readMessages(sessionID: string): StoredMessageMeta[] {
 
 /**
  * Read all parts for a message
+ * @deprecated no replacement; removal in the next major
  */
 export function readParts(messageID: string): StoredPart[] {
   const partDir = join(PART_STORAGE, messageID);
@@ -138,6 +140,7 @@ export function messageHasContent(messageID: string): boolean {
 
 /**
  * Inject a text part into a message
+ * @deprecated no replacement; removal in the next major
  */
 export function injectTextPart(
   sessionID: string,
@@ -170,6 +173,7 @@ export function injectTextPart(
 
 /**
  * Find all messages with empty content
+ * @deprecated no replacement; removal in the next major
  */
 export function findEmptyMessages(sessionID: string): string[] {
   const messages = readMessages(sessionID);
@@ -220,6 +224,7 @@ export function findEmptyMessageByIndex(
 
 /**
  * Find messages that have thinking blocks
+ * @deprecated no replacement; removal in the next major
  */
 export function findMessagesWithThinkingBlocks(sessionID: string): string[] {
   const messages = readMessages(sessionID);
@@ -264,6 +269,7 @@ export function findMessagesWithThinkingOnly(sessionID: string): string[] {
 
 /**
  * Find messages with orphan thinking (thinking not first)
+ * @deprecated no replacement; removal in the next major
  */
 export function findMessagesWithOrphanThinking(sessionID: string): string[] {
   const messages = readMessages(sessionID);
@@ -294,6 +300,7 @@ export function findMessagesWithOrphanThinking(sessionID: string): string[] {
  * Never copy prior assistant thinking into a later message: doing so can leak
  * stale task context into a newer turn and make the model appear to answer an
  * old request instead of the latest user input (issue #1386).
+ * @deprecated no replacement; removal in the next major
  */
 export function prependThinkingPart(
   sessionID: string,
@@ -325,6 +332,7 @@ export function prependThinkingPart(
 
 /**
  * Strip all thinking parts from a message
+ * @deprecated no replacement; removal in the next major
  */
 export function stripThinkingParts(messageID: string): boolean {
   const partDir = join(PART_STORAGE, messageID);
@@ -351,6 +359,7 @@ export function stripThinkingParts(messageID: string): boolean {
 
 /**
  * Replace empty text parts with placeholder text
+ * @deprecated no replacement; removal in the next major
  */
 export function replaceEmptyTextParts(
   messageID: string,
