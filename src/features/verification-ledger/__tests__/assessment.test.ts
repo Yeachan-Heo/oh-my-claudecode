@@ -6,6 +6,7 @@ import {
   appendLedgerEntry,
   appendVerificationReceipt,
   assessVerificationReceipt,
+  defaultLedgerPath,
   readLedger,
   readVerificationReceipts,
   type TrustedVerificationRequirements,
@@ -83,6 +84,49 @@ beforeEach(() => {
 afterEach(() => rmSync(root, { recursive: true, force: true }));
 
 describe('verification receipt policy assessment', () => {
+  it('matches the documented standalone receipt, context, and policy contract', async () => {
+    const declared: VerificationReceipt = {
+      schemaVersion: 1,
+      repositoryId: 'repo-id',
+      baseSha: 'a'.repeat(40),
+      headSha: 'b'.repeat(40),
+      source: 'committed-head',
+      authorIds: ['login-a'],
+      verificationMode: 'non-author',
+      verifierId: 'login-b',
+      verifiedAt: '2026-10-26T00:05:00Z',
+      verdict: 'unit-test-verified',
+      checks: [{
+        command: 'npm test',
+        executed: true,
+        exitCode: 0,
+        startedAt: '2026-10-26T00:00:00Z',
+        finishedAt: '2026-10-26T00:04:00Z',
+        evidence: { artifact: 'artifacts/npm-test.log', sha256: 'c'.repeat(64) },
+      }],
+    };
+    const current: VerificationReceiptContext = {
+      repositoryId: 'repo-id',
+      baseSha: 'a'.repeat(40),
+      headSha: 'b'.repeat(40),
+      source: 'committed-head',
+      authorIds: ['login-a'],
+      verificationMode: 'non-author',
+      verifierId: 'login-b',
+      now: '2026-10-26T00:06:00Z',
+      maxAgeMs: 3_600_000,
+    };
+    const requirements: TrustedVerificationRequirements = { requiredCommands: ['npm test'] };
+
+    expect(defaultLedgerPath()).toContain('verification-ledger.tsv');
+    await appendVerificationReceipt(ledgerPath, declared, current);
+    const [persisted] = await readVerificationReceipts(ledgerPath);
+    expect(assessVerificationReceipt(persisted, current, requirements)).toEqual({
+      accepted: true,
+      receipt: declared,
+    });
+  });
+
   it('assesses a fresh receipt read back through the existing locked ledger writer', async () => {
     const declared = receipt({
       checks: [check(UNIT), check(TYPECHECK, '2026-12-13T10:00:30Z', '2026-12-13T10:01:30Z')],

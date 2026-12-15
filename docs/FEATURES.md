@@ -555,21 +555,52 @@ caller-owned policy.
 
 ```ts
 import {
-  appendVerificationReceipt, assessVerificationReceipt, readVerificationReceipts,
+  appendVerificationReceipt, assessVerificationReceipt, defaultLedgerPath,
+  readVerificationReceipts,
+  type TrustedVerificationRequirements, type VerificationReceipt,
+  type VerificationReceiptContext,
 } from './features/verification-ledger/index.js';
 
-// Context: the repository, base/head SHAs, authors, mode, verifier and clock to bind against.
-await appendVerificationReceipt(path, receipt, {
-  repositoryId: 'repo-id', baseSha, headSha, source: 'committed-head',
-  authorIds: ['login-a'], verificationMode: 'non-author', verifierId: 'login-b',
-  now: '2026-10-26T00:10:00Z', maxAgeMs: 3_600_000,
-});
-const receipts = await readVerificationReceipts(path);
+const ledgerPath = defaultLedgerPath();
+const verifiedAt = new Date().toISOString();
+const startedAt = new Date(Date.parse(verifiedAt) - 5 * 60_000).toISOString();
+const finishedAt = new Date(Date.parse(verifiedAt) - 60_000).toISOString();
+const receipt: VerificationReceipt = {
+  schemaVersion: 1,
+  repositoryId: 'repo-id',
+  baseSha: 'a'.repeat(40),
+  headSha: 'b'.repeat(40),
+  source: 'committed-head',
+  authorIds: ['login-a'],
+  verificationMode: 'non-author',
+  verifierId: 'login-b',
+  verifiedAt,
+  verdict: 'unit-test-verified',
+  checks: [{
+    command: 'npm test', executed: true, exitCode: 0,
+    startedAt, finishedAt,
+    evidence: { artifact: 'artifacts/npm-test.log', sha256: 'c'.repeat(64) },
+  }],
+};
+const context: VerificationReceiptContext = {
+  repositoryId: 'repo-id',
+  baseSha: 'a'.repeat(40),
+  headSha: 'b'.repeat(40),
+  source: 'committed-head',
+  authorIds: ['login-a'],
+  verificationMode: 'non-author',
+  verifierId: 'login-b',
+  now: verifiedAt,
+  maxAgeMs: 3_600_000,
+};
+const requirements: TrustedVerificationRequirements = { requiredCommands: ['npm test'] };
 
-// The policy is trusted input, never taken from the receipt.
-const assessment = assessVerificationReceipt(receipts[0], context, {
-  requiredCommands: ['npm test'], liveCommands: ['npm run test:e2e'],
-});
+await appendVerificationReceipt(ledgerPath, receipt, context);
+const persisted = (await readVerificationReceipts(ledgerPath)).find(
+  (candidate) => candidate.verifiedAt === receipt.verifiedAt && candidate.headSha === receipt.headSha,
+);
+if (!persisted) throw new Error('appended receipt was not found');
+const assessment = assessVerificationReceipt(persisted, context, requirements);
 // assessment: { accepted: true, receipt } | { accepted: false, reason, missingCommands }
 ```
 
