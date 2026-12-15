@@ -39,9 +39,8 @@ const WHITELIST_FILES = new Set([
   'scripts/code-simplifier.mjs',
   // Hook templates (shipped in distribution, own resolver pre-dist)
   'templates/hooks/code-simplifier.mjs',
-  // Multi-repo test fixtures and audits (construct fake .omc trees)
+  // Multi-repo smoke test (constructs fake .omc trees)
   'scripts/smoke-multirepo.mjs',
-  'scripts/audit-multirepo-e2e.mjs',
 ].map(p => resolve(REPO_ROOT, p)));
 
 // Entire directories whitelisted (raw paths are legitimate in these contexts).
