@@ -2502,6 +2502,64 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     expect(result.status, result.stderr).toBe(0);
   });
 
+  it.skipIf(IS_WINDOWS)('keeps an absolute Python hook protected as log_file when speculative relative joins would exceed MAX_COMMAND_PROGRAMS', () => {
+    const f = fixture('speculative-joins');
+    const script = join(f.dir, 'audit.py');
+    writeFileSync(script, '', 'utf8');
+    const directories = Array.from({ length: 65 }, (_, i) => {
+      const dir = join(f.dir, `dir${i}`);
+      mkdirSync(dir);
+      return dir;
+    });
+    const command = `${PYBIN} ${script} ${directories.join(' ')} ${Array.from({ length: 65 }, (_, i) => `sub/arg${i}`).join(' ')}`;
+    writeFileSync(f.settings, JSON.stringify({ hooks: { PreToolUse: [{ matcher: '*', hooks: [{ type: 'command', command }] }] } }), 'utf8');
+    writeFileSync(f.cfg, JSON.stringify({ usage_cache: f.cache, pause_file: f.pause, state_file: f.state, log_file: script, settings_file: f.settings }), 'utf8');
+    const r = runSync(GUARD, guardArgs(f, ['--once']));
+    expect(r.status, `${r.stdout}${r.stderr}`).toBe(2);
+    expect(r.stderr, 'the absolute script is still a program of the hook').toMatch(/"log_file" .* and "program of another hook" .* are the same file/);
+    expect(readText(script), 'the empty script was not written').toBe('');
+  });
+
+  it('recovers literals inside a nested Windows command operand when the inner scan is unknown', () => {
+    const f = fixture('nested-literal');
+    const command = "bash.exe -c 'C:/Python/python.exe -W ignore::DeprecationWarning C:/hooks/audit.py'";
+    writeFileSync(f.settings, JSON.stringify({ statusLine: { type: 'command', command } }), 'utf8');
+    const result = runPyCode([
+      'import ntpath, os, runpy, sys',
+      'settings = sys.argv.pop(2)',
+      'sys.argv = sys.argv[1:]',
+      'guard = runpy.run_path(sys.argv[0])',
+      'scan = guard["registered_runtime_files"]',
+      'scan.__globals__["SETTINGS"] = settings',
+      'guard["LAST_SCAN"][0] = []',
+      'os.name, os.path, os.sep, os.pathsep = "nt", ntpath, ntpath.sep, ntpath.pathsep',
+      'files = scan()',
+      'assert any(role == guard["UNSCANNED"] for role, _ in files), files',
+      'assert any(role == guard["OTHER_PROGRAM"] and ntpath.normpath(p) == ntpath.normpath("C:/hooks/audit.py") for role, p in files), files',
+    ].join('\n'), [GUARD, f.settings, ...guardArgs(f)]);
+    expect(result.status, result.stderr).toBe(0);
+  });
+
+  it('expands known settings parameters during Windows recovery', () => {
+    const f = fixture('literal-parameter');
+    const command = 'C:/Python/python.exe -W ignore::DeprecationWarning "$SCRIPT"';
+    writeFileSync(f.settings, JSON.stringify({ env: { SCRIPT: 'C:/hooks/audit.py', PATH: 'C:/hooks' }, statusLine: { type: 'command', command } }), 'utf8');
+    const result = runPyCode([
+      'import ntpath, os, runpy, sys',
+      'settings = sys.argv.pop(2)',
+      'sys.argv = sys.argv[1:]',
+      'guard = runpy.run_path(sys.argv[0])',
+      'scan = guard["registered_runtime_files"]',
+      'scan.__globals__["SETTINGS"] = settings',
+      'guard["LAST_SCAN"][0] = []',
+      'os.name, os.path, os.sep, os.pathsep = "nt", ntpath, ntpath.sep, ntpath.pathsep',
+      'files = scan()',
+      'assert any(role == guard["UNSCANNED"] for role, _ in files), files',
+      'assert any(role == guard["OTHER_PROGRAM"] and ntpath.normpath(p) == ntpath.normpath("C:/hooks/audit.py") for role, p in files), files',
+    ].join('\n'), [GUARD, f.settings, ...guardArgs(f)]);
+    expect(result.status, result.stderr).toBe(0);
+  });
+
   it('retains unread records and the Windows interpreter after an unresolved gettext retry', () => {
     const f = fixture('gettext-retry');
     const result = runPyCode([
@@ -2620,6 +2678,26 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
       '    data["env"][second] = "C:/real;C:/guard"',
       '    guard["LAST_SCAN"][0] = []',
       '    assert not any(k == guard["SHADOWED"] for k, p in scan())',
+    ].join('\n'), [GUARD, ...guardArgs(f)]);
+    expect(result.status, result.stderr).toBe(0);
+  });
+
+  it('records static hook roles once for a marked entry when Windows PATH has several alternatives', () => {
+    const f = fixture('multi-path-entry-log');
+    const result = runPyCode([
+      'import io, json, ntpath, os, runpy, sys',
+      'sys.argv = sys.argv[1:]',
+      'guard = runpy.run_path(sys.argv[0])',
+      'scan = guard["registered_runtime_files"]',
+      'os.name, os.path, os.sep, os.pathsep = "nt", ntpath, ntpath.sep, ntpath.pathsep',
+      'command = "exec C:/Python/python.exe -I C:/hooks/five-hour-guard-hook.py --pause-file C:/hooks/pause.json --log C:/hooks/hook.log # five-hour-guard-entry"',
+      'data = {"env": {"Path": "C:/decoy", "PATH": "C:/guard;C:/real"}, "hooks": {"PreToolUse": [{"matcher": "*", "hooks": [{"type": "command", "command": command, "timeout": 21600}]}]}}',
+      'scan.__globals__.update(SETTINGS="settings.json", open=lambda *a, **kw: io.StringIO(json.dumps(data)))',
+      'guard["LAST_SCAN"][0] = []',
+      'files = scan()',
+      'logs = [p for role, p in files if role == guard["ENTRY_LOG"]]',
+      'assert logs == ["C:/hooks/hook.log"], files',
+      'guard["check_distinct"](files)',
     ].join('\n'), [GUARD, ...guardArgs(f)]);
     expect(result.status, result.stderr).toBe(0);
   });
