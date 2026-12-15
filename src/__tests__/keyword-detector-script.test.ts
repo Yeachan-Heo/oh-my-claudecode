@@ -1830,6 +1830,16 @@ describe('Magic Keywords table in docs/REFERENCE.md', () => {
     );
   });
 
+  it('marks plugin-only autopilot triggers in docs/HOOKS.md', () => {
+    const hooks = readFileSync(join(root, 'docs', 'HOOKS.md'), 'utf-8');
+    const row = hooks.split('\n').find((line) => line.includes('| autopilot |'));
+    for (const [phrase, pluginOnly, , marker] of MAGIC_KEYWORD_CASES) {
+      if (pluginOnly && marker === '[MAGIC KEYWORD: AUTOPILOT]') {
+        expect(row).toContain(`\`${phrase}\`†`);
+      }
+    }
+  });
+
   it('keeps the trigger words listed in docs/CLAUDE.md inside the table', () => {
     const line = claudeMd.split('\n').find((text) => text.startsWith('Keyword triggers:')) ?? '';
     // The reference includes argument notation; CLAUDE.md quotes only the trigger.
