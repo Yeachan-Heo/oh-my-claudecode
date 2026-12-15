@@ -548,10 +548,13 @@ const entries = await readLedger(path);
 ### Receipts and assessment
 
 A receipt is declared execution evidence, not authenticated execution or authorship.
-`appendVerificationReceipt` validates a receipt against a current context and appends it
-only when fresh; `readVerificationReceipts` reads history under the writer's lock and
-includes stale receipts; `assessVerificationReceipt` checks a receipt against a
-caller-owned policy.
+Import these APIs directly from the feature entry point
+`src/features/verification-ledger/index.ts` (built as
+`dist/features/verification-ledger/index.js`); they are not re-exported from the package
+root. `appendVerificationReceipt` validates a receipt against a current context and
+appends it only when fresh; `readVerificationReceipts` reads history under the writer's
+lock, includes stale receipts, and rejects malformed or conflicting receipt rows;
+`assessVerificationReceipt` checks a receipt against a caller-owned policy.
 
 ```ts
 import {
@@ -604,19 +607,32 @@ const assessment = assessVerificationReceipt(persisted, context, requirements);
 // assessment: { accepted: true, receipt } | { accepted: false, reason, missingCommands }
 ```
 
-- `VerificationReceipt` binds `repositoryId`, `baseSha`, `headSha`, `source:
-  'committed-head'`, `authorIds`, `verificationMode`, `verifierId`, `verifiedAt`, `verdict`
-  and executed `checks` with artifact evidence. It is caller-supplied data, not proof.
-- `VerificationReceiptContext` supplies the current repository/SHAs/authors/mode/verifier,
-  plus `now` and `maxAgeMs` for freshness.
-- `TrustedVerificationRequirements.requiredCommands` must be exact, nonblank and unique;
-  `liveCommands` additionally require the `live-ui-verified` verdict.
+- `VerificationReceipt` is caller-supplied data, not proof. Construction is strict:
+  `schemaVersion` is `1`; `source` is `committed-head`; `baseSha` and `headSha` are
+  40- or 64-character lowercase hex strings of equal length; `repositoryId`, `verifierId`,
+  and artifact names are nonblank single ledger cells; `authorIds` is non-empty and
+  unique; `verifiedAt` is an ISO timestamp with offset; `verdict` excludes
+  `verifier-blocked` and `verifier-failed`; and `checks` contains at least one
+  successful (`executed: true`, `exitCode: 0`) check whose `startedAt`/`finishedAt`
+  bound precedes `verifiedAt` and whose evidence names an artifact plus a 64-character
+  lowercase hex `sha256`. `self` verification requires `verifierId` to be in
+  `authorIds`; `non-author` requires it to be absent.
+- `VerificationReceiptContext` supplies the current repository, SHAs, authors, mode, and
+  verifier, plus `now` and non-negative `maxAgeMs` for freshness. A receipt is fresh only
+  when all context binding fields match, `verifiedAt` is not after `now`, and every
+  check finished within `maxAgeMs` of `now`.
+- `TrustedVerificationRequirements` is supplied by the caller and never taken from the
+  receipt. `requiredCommands` is non-empty, exact, nonblank, and unique; command matching
+  is exact. When present, `liveCommands` is non-empty and unique, must all be declared,
+  and requires the receipt verdict to be `live-ui-verified`. On rejection,
+  `missingCommands` lists the unmatched required (or live) commands and is empty for
+  non-coverage failures.
 - Rejection reasons are `invalid-receipt`, `invalid-context`, `repository-mismatch`,
   `stale-base`, `stale-head`, `authors-mismatch`, `verifier-mismatch`,
   `verification-mode-mismatch`, `future-verification`, `expired`, `invalid-policy`,
   `missing-required-checks`, `missing-live-checks` and `live-verdict-required`.
 - Acceptance means the declared checks satisfy the policy. It does not authenticate the
-  verifier, prove a command ran, or grant a merge.
+  verifier, prove a command ran, inspect an artifact, or grant a merge.
 
 ### Verdicts
 
