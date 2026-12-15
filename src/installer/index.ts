@@ -17,7 +17,7 @@ import { compareVersions } from '../utils/semver-compare.js';
 import { execSync } from 'child_process';
 import {
   isWindows,
-  getHooksSettingsConfig,
+  HOOKS_SETTINGS_CONFIG_NODE,
 } from './hooks.js';
 import { getRuntimePackageVersion } from '../lib/version.js';
 import { getClaudeConfigDir } from '../utils/config-dir.js';
@@ -715,7 +715,7 @@ function configureInstallerSettings(
 
     const shouldConfigureSettingsHooks = (!context.runningAsPlugin || !!context.allowPluginHookRefresh) && !pluginHandlesHooks;
     if (shouldConfigureSettingsHooks) {
-      const desiredHooks = getHooksSettingsConfig().hooks as Record<string, HookGroup[]>;
+      const desiredHooks = HOOKS_SETTINGS_CONFIG_NODE.hooks as Record<string, HookGroup[]>;
 
       for (const [eventType, newOmcGroups] of Object.entries(desiredHooks)) {
         const currentGroups = (existingHooks[eventType] as HookGroup[] | undefined) ?? [];
