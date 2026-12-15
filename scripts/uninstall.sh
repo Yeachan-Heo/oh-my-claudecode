@@ -195,7 +195,8 @@ if [ -f "$SETTINGS_FILE" ] && command -v jq &> /dev/null; then
     # ("~/.claude" for older installs) or the absolute CLAUDE_CONFIG_DIR path. Regex-escaped.
     escape_regex() { printf '%s' "$1" | sed -e 's#[][\\.*^$+?(){}|/]#\\&#g'; }
     config_roots_re='\$\{CLAUDE_CONFIG_DIR:-\$HOME/\.claude\}'
-    config_roots_re="$config_roots_re|$(escape_regex "$CLAUDE_CONFIG_DIR")"
+    # The jq matcher adds the path separator itself, so a root of "/" must contribute an empty prefix, not "//".
+    config_roots_re="$config_roots_re|$(escape_regex "${CLAUDE_CONFIG_DIR%/}")"
     # quoteCommandPath escapes embedded double quotes before storing commands.
     if [[ "$CLAUDE_CONFIG_DIR" == *'"'* ]]; then
       quoted_root="${CLAUDE_CONFIG_DIR//\"/\\\"}"
