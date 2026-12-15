@@ -1633,6 +1633,24 @@ def entry_roles(command):
     return after('-I', '--hook'), after('exec', '--python'), after('--log')
 
 
+def windows_literal_entries(command, env, search=()):
+    """Keep literal candidates outside the word that interrupted the scan."""
+    try:
+        words = command_tokens(command)
+    except ScanIncomplete:
+        return   # unread records must survive a failed recovery
+    directories = dict.fromkeys(search)
+    for value in env.get('PATH', []):
+        directories.update(dict.fromkeys(d for d in path_entries(value) if os.path.isabs(d)))
+    for word in words or []:
+        for path in dict.fromkeys((msys_drive(word), word)):
+            if os.path.isabs(path):
+                yield OTHER_PROGRAM, path
+        if word and not os.path.dirname(word) and not is_operator(word):
+            for directory in directories:
+                yield OTHER_PROGRAM, os.path.join(directory, word)
+
+
 def registered_runtime_files():
     """The files that the hook entry in settings.json names besides the ones the guard generates itself (an entry written with `--hook`,
     `--python` or `--hook-log` of other paths: ENTRY_FILE, which may not be a file of the guard), the hook script and the interpreter
@@ -1685,6 +1703,8 @@ def registered_runtime_files():
                     # Protect translated scripts even without the hook's catalog, and
                     # retain exact collisions when Bash uses the untranslated word.
                     found += unread_entries(f'{e}: {command[:60]}', command)
+                    # A recursive -c scan retries only its inner command.
+                    found.extend(windows_literal_entries(command, env))
                     scan_text = e.untranslated
                     found += [(OTHER_PROGRAM, t) for t in command_programs(scan_text, values=env)]
             except ShadowedGuardFile as e:
@@ -1694,14 +1714,7 @@ def registered_runtime_files():
                 if os.name == 'nt':
                     # An ambiguous stream (e.g. Python -W ignore::Category)
                     # does not make literal script paths elsewhere unknown.
-                    try:
-                        words = command_tokens(scan_text)
-                    except ScanIncomplete:
-                        continue   # literal recovery must not discard unread records
-                    for word in words or []:
-                        for path in dict.fromkeys((msys_drive(word), word)):
-                            if os.path.isabs(path):
-                                found.append((OTHER_PROGRAM, path))
+                    found.extend(windows_literal_entries(scan_text, env, e.search))
             except ScanIncomplete as e:
                 found += unread_entries(f'{e}: {command[:60]}', command)
             except Exception:
