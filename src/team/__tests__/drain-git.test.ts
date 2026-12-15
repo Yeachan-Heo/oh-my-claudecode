@@ -411,7 +411,7 @@ describe('Team drain Git operations', () => {
   it.each([
     'reset', 'ORIG_HEAD', 'leader ref', 'nested ref', 'nested ref options', 'nested bookkeeping ref',
     'nested alias', 'nested absolute alias', 'nested worktree', 'nested replace', 'nested push', 'nested packed deletion', 'nested packed creation',
-    'nested packed foreign lock', 'nested packed shell alias foreign lock', 'nested packed shell alias trace off',
+    'nested packed loose branch deletion', 'nested packed foreign lock', 'nested packed shell alias foreign lock', 'nested packed shell alias trace off',
     'nested pin prefix', 'fetch', 'merge', 'merge checkout', 'merge checkout empty directory',
     'merge checkout nested directories', 'merge checkout oversized names', 'merge checkout refresh',
     'merge checkout limited buffer',
@@ -458,7 +458,8 @@ describe('Team drain Git operations', () => {
         const executable = git(repoRoot, '-c', 'alias.locate=!command -v git', 'locate');
         git(repoRoot, 'config', 'alias.record', `!"${executable}" update-ref`);
       }
-      const packedDeletion = step === 'nested packed deletion';
+      const looseBranch = step === 'nested packed loose branch deletion';
+      const packedDeletion = step === 'nested packed deletion' || looseBranch;
       const shellAlias = step.startsWith('nested packed shell alias');
       if (step === 'nested packed shell alias trace off') vi.stubEnv('GIT_TRACE2', 'off');
       const foreign = step === 'nested packed foreign lock' || shellAlias;
@@ -483,7 +484,11 @@ describe('Team drain Git operations', () => {
         expect(readFileSync(nestedLock.slice(0, -'.lock'.length), 'utf8').trim()).toBe(base);
         expect(existsSync(packedRefs)).toBe(false);
       }
-      if (packedDeletion) {
+      if (looseBranch) {
+        git(repoRoot, 'pack-refs', '--all', '--prune');
+        git(repoRoot, 'branch', 'bookkeeping', base);
+        expect(readFileSync(packedRefs, 'utf8')).not.toContain(bookkeepingRef);
+      } else if (packedDeletion) {
         git(repoRoot, 'update-ref', bookkeepingRef, base);
         git(repoRoot, 'pack-refs', '--all', '--prune');
         expect(readFileSync(packedRefs, 'utf8')).toContain(`${base} ${bookkeepingRef}`);
@@ -518,6 +523,7 @@ describe('Team drain Git operations', () => {
               : shellAlias ? "NESTED_UPDATE=1 git -c alias.pack='!git pack-refs --no-prune' pack"
               : foreign ? 'NESTED_UPDATE=1 git pack-refs --no-prune'
               : packedCreation ? 'NESTED_UPDATE=1 git -c alias.pack="pack-refs --all" pack'
+              : looseBranch ? 'NESTED_UPDATE=1 git branch -D bookkeeping'
               : replace ? `NESTED_UPDATE=1 git replace ${oldBlob} ${newBlob}` : packedDeletion
               ? `NESTED_UPDATE=1 git update-ref -d ${nestedRef} ${base}`
               : `NESTED_UPDATE=1 git ${step === 'nested ref options' ? '-C . -c review.option=true ' : ''}${step === 'nested alias' ? '-c alias.record=update-ref record' : 'update-ref'} ${nestedRef} ${sha}${bookkeeping || pinPrefix ? '' : ` ${base}`}`,

@@ -244,7 +244,7 @@ exec git "$@"
   cat > "$input" || exit 1
   # Drivers inherit the proxy but can bypass the hook's git shim.
   case "\${GIT_TRACE2_PARENT_NAME##*/}" in
-    pack-refs|update-ref) OMC_DRAIN_WRITER=\${GIT_TRACE2_PARENT_NAME##*/} ;;
+    pack-refs|update-ref|branch) OMC_DRAIN_WRITER=\${GIT_TRACE2_PARENT_NAME##*/} ;;
   esac
   # A loose-only deletion aborts Git's inner packed transaction while
   # retaining the store lock for the outer transaction. Verify also emits
@@ -355,7 +355,14 @@ exec git "$@"
       refs/*:*[!0]*) continue ;;
       refs/*:0*)
         packed=$(git rev-parse --git-path packed-refs) || exit 1
-        if [ -f "$packed.lock" ] && [ -f "$packed.new" ] &&
+        # branch -D prepares the packed store even for a loose-only branch.
+        # Require the branch writer and its loose lock, not just a zero new
+        # OID: a verify transaction can coexist with another writer's lock.
+        if [ "$OMC_DRAIN_WRITER" = branch ] && [ -f "$path" ] && [ -f "$packed.lock" ]; then
+          pin "$packed.lock" packed-refs.lock
+          # Some Git versions already discarded the unchanged replacement.
+          pin "$packed.new" packed-refs.new
+        elif [ -f "$packed.lock" ] && [ -f "$packed.new" ] &&
            awk -v ref="$name" '$2 == ref { found = 1 } END { exit !found }' "$packed" &&
            awk -v ref="$name" '$2 == ref { found = 1 } END { exit found }' "$packed.new"; then
           pin "$packed.lock" packed-refs.lock
