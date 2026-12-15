@@ -79,7 +79,10 @@ function hasRuntimePath(checker: ts.TypeChecker, root: ts.Symbol, exported: ts.S
       const target = checker.getSymbolAtLocation(from);
       return !!target && visit(target, (spec.propertyName ?? spec.name).text);
     }
-    const local = checker.getExportSpecifierLocalTargetSymbol(spec);
+    return visitLocal(checker.getExportSpecifierLocalTargetSymbol(spec));
+  }
+  // A local binding is runtime unless it is an import, which is traced to its source.
+  function visitLocal(local: ts.Symbol | undefined): boolean {
     const imported = local?.declarations?.find(node => ts.isImportSpecifier(node) || ts.isImportClause(node));
     if (!imported) return true;
     const clause = ts.isImportClause(imported) ? imported : imported.parent.parent;
@@ -98,7 +101,10 @@ function hasRuntimePath(checker: ts.TypeChecker, root: ts.Symbol, exported: ts.S
     const resolved = direct && resolveExport(checker, direct);
     if (direct && resolved && !resolved.typeOnly && emitsValue(resolved.symbol, preserveEnums)) {
       const spec = direct.declarations?.find(ts.isExportSpecifier);
-      if (!spec || visitSpecifier(spec)) return true;
+      const assignment = direct.declarations?.find(ts.isExportAssignment);
+      const expr = assignment && ts.isIdentifier(assignment.expression) ? assignment.expression : undefined;
+      const runtimeBinding = spec ? visitSpecifier(spec) : !expr || visitLocal(checker.getSymbolAtLocation(expr));
+      if (runtimeBinding) return true;
     }
     if (name === 'default') return false;
     for (const file of mod.declarations ?? []) {
@@ -193,6 +199,23 @@ describe('package entry point export lists', () => {
     host.readFile = file => files[basename(file)];
     const program = ts.createProgram(Object.keys(files), options, host);
     expect(entryExports(program, 'entry.ts')).toEqual({ values, types: ['Foo'] });
+  });
+
+  it.each([
+    ['erased import', `export type * from './shared';`, []],
+    ['live import', `export * from './shared';`, ['default']],
+  ])('traces identifier default assignments through their import (%s)', (_, barrel, values) => {
+    const options = { noLib: true, types: [] };
+    const host = ts.createCompilerHost(options);
+    const files: Record<string, string> = {
+      'entry.ts': `import { Foo } from './barrel'; export default Foo;`,
+      'barrel.ts': barrel,
+      'shared.ts': `export class Foo {}`,
+    };
+    host.fileExists = file => basename(file) in files;
+    host.readFile = file => files[basename(file)];
+    const program = ts.createProgram(Object.keys(files), options, host);
+    expect(entryExports(program, 'entry.ts')).toEqual({ values, types: ['default'] });
   });
 
   it('excludes ambient values but retains implemented overloads', () => {
