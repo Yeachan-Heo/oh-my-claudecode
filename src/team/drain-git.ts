@@ -133,8 +133,9 @@ function releaseRefPins(scratch: string, deadline: number, dir = dirname(scratch
       const name = `${prefix}/${entry.name}`;
       if (entry.isDirectory()) releaseRefPins(scratch, deadline, dir, name);
       if (!entry.isFile() || !name.endsWith('.lock')) continue;
-      const root = /^refs\/(bisect|worktree|rewritten)\//.test(name) ? dir : commonDir(dir);
-      const lock = checkoutFile(root, name);
+      // Descriptor pins mirror paths relative to the common Git directory.
+      const root = /^(open\/|refs\/(bisect|worktree|rewritten)\/)/.test(name) ? dir : commonDir(dir);
+      const lock = checkoutFile(root, name.replace(/^open\//, ''));
       const pin = join(scratch, name);
       if (lock && sameFile(pin, lock)) unlinkSync(lock);
       // Consume completed pins so the next claimant resumes at remaining locks.
@@ -159,24 +160,34 @@ function captureOpenLocks(scratch: string, group: number): void {
         if (Number(stat.slice(stat.lastIndexOf(')') + 2).split(' ')[2]) !== group ||
             readFileSync(`${proc}/comm`, 'utf8').trim() !== 'git') continue;
         for (const fd of readdirSync(`${proc}/fd`)) {
-          // Discover linked indexes from descriptors without scanning every worktree.
-          const lock = readlinkSync(`${proc}/fd/${fd}`);
-          if (!lock.startsWith(common + sep)) continue;
-          const path = lock.slice(common.length + 1);
-          if (path !== 'shallow.lock' && path !== 'index.lock' &&
-              !/^worktrees\/[^/]+\/index\.lock$/.test(path)) continue;
-          if (checkoutFile(common, path) !== lock) continue;
-          const target = lstatSync(lock, { bigint: true, throwIfNoEntry: false });
-          if (!target?.isFile() || !target.ino) continue;
-          const open = statSync(`${proc}/fd/${fd}`, { bigint: true, throwIfNoEntry: false });
-          if (open?.ino !== target.ino || open.dev !== target.dev) continue;
-          const flags = /^flags:\s+([0-7]+)/m.exec(readFileSync(`${proc}/fdinfo/${fd}`, 'utf8'));
-          if (!flags || !(parseInt(flags[1], 8) & 3)) continue;
-          const pin = join(scratch, dirname(path), path === 'shallow.lock' ? path : 'open-index.lock');
-          mkdirSync(dirname(pin), { recursive: true });
-          linkSync(lock, pin);
-          const pinned = lstatSync(pin, { bigint: true });
-          if (pinned.ino !== target.ino || pinned.dev !== target.dev) unlinkSync(pin);
+          try {
+            // Discover linked indexes from descriptors without scanning every worktree.
+            const lock = readlinkSync(`${proc}/fd/${fd}`);
+            if (!lock.startsWith(common + sep)) continue;
+            const path = lock.slice(common.length + 1);
+            // Reflog expiry holds both locks without a reference transaction.
+            if (path !== 'shallow.lock' &&
+              !/^(?:worktrees\/[^/]+\/)?(?:index|(?:logs\/)?(?:HEAD|refs\/.+))\.lock$/.test(path)) continue;
+            if (checkoutFile(common, path) !== lock) continue;
+            const target = lstatSync(lock, { bigint: true, throwIfNoEntry: false });
+            if (!target?.isFile() || !target.ino) continue;
+            const open = statSync(`${proc}/fd/${fd}`, { bigint: true, throwIfNoEntry: false });
+            if (open?.ino !== target.ino || open.dev !== target.dev) continue;
+            const flags = /^flags:\s+([0-7]+)/m.exec(readFileSync(`${proc}/fdinfo/${fd}`, 'utf8'));
+            if (!flags || !(parseInt(flags[1], 8) & 3)) continue;
+            const pin = path === 'shallow.lock' ? join(scratch, path)
+            : /^(?:worktrees\/[^/]+\/)?index\.lock$/.test(path)
+              ? join(scratch, dirname(path), 'open-index.lock')
+              : join(scratch, 'open', path);
+            mkdirSync(dirname(pin), { recursive: true });
+            if (sameFile(pin, lock)) continue;
+            if (existsSync(pin)) unlinkSync(pin);
+            linkSync(lock, pin);
+            const pinned = lstatSync(pin, { bigint: true });
+            if (pinned.ino !== target.ino || pinned.dev !== target.dev) unlinkSync(pin);
+          } catch {
+            // One descriptor can close while others still need pinning.
+          }
         }
       } catch {
         // Processes may exit or deny inspection.
@@ -202,6 +213,7 @@ function releaseReservation(scratch: string, leaderLock?: string, deadline = Inf
       }
       if (sameFile(join(scratch, 'leader-pin'), leaderLock)) unlinkSync(leaderLock);
       const common = commonDir(dirname(scratch));
+      releaseRefPins(scratch, deadline, realpathSync(common), 'open');
       const mainIndexLock = join(common, 'index.lock');
       if (sameFile(join(scratch, 'open-index.lock'), mainIndexLock)) unlinkSync(mainIndexLock);
       releaseRefPins(join(scratch, 'main'), deadline, common);
@@ -365,6 +377,8 @@ export function createDrainGit(deadline: number, mergerPath: string, leaderRef: 
       // Let Git remove its index lock. Hooks can close their pipes and ignore TERM,
       // so finish the group even when Git exits before the escalation timer.
       const force = () => {
+        // TERM handlers can start new writers during the grace period.
+        if (scratch) captureOpenLocks(scratch, pid);
         try {
           process.kill(-pid, 'SIGKILL');
         } catch {

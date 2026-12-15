@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { existsSync, readdirSync, readFileSync, renameSync, utimesSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { execFileSync } from 'node:child_process';
 
 import type { GitFixture } from './helpers/git-fixture.js';
 import { createMergeFixture } from './helpers/merge-fixture.js';
@@ -16,6 +17,52 @@ describe('Team drain Git helper writers', () => {
     ({ fixture, config } = await setup());
   });
   afterEach(cleanup);
+
+  it.skipIf(process.platform !== 'linux').each(['absolute', 'expiry', 'late-add'])('recovers locks from a blocked %s writer', async mode => {
+    const { repoRoot, leaderBranch } = config;
+    const merger = join(repoRoot, '..', 'blocked-merger');
+    git(repoRoot, 'worktree', 'add', '--force', merger, leaderBranch);
+    const ref = 'refs/heads/bookkeeping';
+    const common = git(repoRoot, 'rev-parse', '--absolute-git-dir');
+    const locks = mode === 'late-add' ? ['index.lock'] : [ref + '.lock'];
+    vi.stubEnv('REAL_GIT', execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim());
+    vi.stubEnv('TARGET_CHECKOUT', repoRoot);
+    if (mode === 'expiry') {
+      git(repoRoot, 'update-ref', ref, 'HEAD');
+      const log = join(common, 'logs', ref);
+      writeFileSync(log, readFileSync(log, 'utf8').repeat(20000));
+      locks.push(`logs/${ref}.lock`);
+      execFileSync('mkfifo', [join(repoRoot, 'output')]);
+      installGitHook('post-index-change', [
+        'sleep 60 <"$TARGET_CHECKOUT/output" &',
+        `git reflog expire --verbose --expire=all ${ref} >"$TARGET_CHECKOUT/output" &`,
+        'writer=$!',
+        `while ! [ -f "$TARGET_CHECKOUT/.git/logs/${ref}.lock" ]; do sleep 0.01; done`,
+        'kill -STOP "$writer"; wait',
+      ].join('\n'));
+    } else if (mode === 'absolute') {
+      installGitHook('reference-transaction', 'if [ "$1" = prepared ]; then kill -STOP "$PPID"; sleep 60; fi');
+      installGitHook('post-index-change', `exec "$REAL_GIT" update-ref ${ref} HEAD`);
+    } else {
+      writeFileSync(join(repoRoot, '.gitattributes'), 'incoming.bin filter=block\n');
+      writeFileSync(join(repoRoot, 'incoming.bin'), 'incoming\n');
+      git(repoRoot, 'config', 'filter.block.clean', 'kill -STOP "$PPID"; sleep 60');
+      installGitHook('post-index-change', [
+        'unset $(git rev-parse --local-env-vars)',
+        'exec >/dev/null 2>&1',
+        `trap 'exec "$REAL_GIT" -C "$TARGET_CHECKOUT" add --all' TERM`,
+        'sleep 60 & wait',
+      ].join('\n'));
+    }
+    const runner = createDrainGit(Date.now() + 2000, merger, `refs/heads/${leaderBranch}`);
+    try {
+      await expect(runner.git(merger, 'read-tree', 'HEAD')).rejects.toBeInstanceOf(DrainTimeout);
+      for (const lock of locks) expect(existsSync(join(common, lock)), lock).toBe(true);
+    } finally {
+      await runner.dispose();
+    }
+    for (const lock of locks) expect(existsSync(join(common, lock)), lock).toBe(false);
+  });
 
   it.skipIf(process.platform !== 'linux')('reclaims the index lock of a linked-checkout commit launched by a merge hook', async () => {
     config.drainTimeoutMs = 2500;

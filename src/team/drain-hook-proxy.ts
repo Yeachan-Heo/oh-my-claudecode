@@ -23,6 +23,9 @@ export function installDrainHooks(common: string, hooks: string, scratch: string
   writeFileSync(join(scratch, 'hooks.config'),
     `[core]\nhooksPath = ${JSON.stringify(proxy.split(sep).join('/'))}\n[maintenance]\nauto = false\n`);
   const marker = basename(scratch);
+  // Git's single-quoted command config escapes apostrophes with '\'', not
+  // the double-quoted fragment used by the shell quoting helper.
+  const hookScope = shellQuote(`'include.path'='${scope.split(sep).join('/').replace(/'/g, "'\\''")}'`);
   // Hook configuration queries must see the real hooks directory. Reapply
   // tracking only to nested writers sharing the ref store. Preserve the
   // writer's selected validator even when it overrides core.hooksPath.
@@ -36,6 +39,15 @@ helper=$(PATH="$GIT_EXEC_PATH:$OMC_DRAIN_GIT_PATH" command -v "$name") || exit 1
 exec "$helper" "$@"
 `, { mode: 0o700 });
   writeFileSync(join(bin, 'git'), `#!/bin/sh
+# Strip only our inherited include before probing the user's configuration.
+scope_arg=${hookScope}
+case "$GIT_CONFIG_PARAMETERS" in
+  *"$scope_arg"*)
+    before=\${GIT_CONFIG_PARAMETERS%%"$scope_arg"*}
+    after=\${GIT_CONFIG_PARAMETERS#*"$scope_arg"}
+    if [ -z "$before" ]; then after=\${after# }; fi
+    export GIT_CONFIG_PARAMETERS="$before$after" ;;
+esac
 # Remove only our shim, preserving PATH edits made inside the hook.
 shim=$(cd ${pathArg(bin)} && pwd) || exit 1
 search=":$PATH:"
@@ -367,7 +379,11 @@ else
   fi
 fi
 [ -f "$original" ] && [ -x "$original" ] || exit 0
-unset OMC_DRAIN_PARENT_CONFIG OMC_DRAIN_NESTED OMC_DRAIN_WRITER OMC_DRAIN_HOOKS
+unset OMC_DRAIN_NESTED OMC_DRAIN_WRITER OMC_DRAIN_HOOKS
+# Absolute Git invocations bypass PATH. Keep the gitdir-scoped proxy for
+# them, and save the unscoped config for dispatching the next real hook.
+export OMC_DRAIN_PARENT_CONFIG="$GIT_CONFIG_PARAMETERS"
+export GIT_CONFIG_PARAMETERS="\${GIT_CONFIG_PARAMETERS:+$GIT_CONFIG_PARAMETERS }"${hookScope}
 export PATH="$(cd ${pathArg(bin)} && pwd):$PATH"
 exec "$original" "$@"
 `, { mode: 0o700 });
