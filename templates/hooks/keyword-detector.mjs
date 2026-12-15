@@ -978,6 +978,9 @@ const AUTOPILOT_REFERENCE_LABEL_LINE = /^[ \t]*(?:docs?|documentation|summary|st
 const AUTOPILOT_REFERENCE_HEADING = /^[ \t]*(?:docs?|documentation|summary|status|logs?|release\s+notes|changelog|readme|examples?|output|result|results|description|title|commit|trigger|triggers|keywords?)[ \t]*(?::[ \t]*)?$/i;
 const AUTOPILOT_NOUN_USE_BEFORE = /(?<![\p{L}\d])(?:the|a|an|this|that|these|those|last|previous|our|my|its|your|their)\s+$/iu;
 const AUTOPILOT_COMMIT_LINE_BEFORE = /(?<![\p{L}\d])[0-9a-f]{7,40}\s+$/iu;
+// A creation requirement may open with a conditional or pseudo-cleft introduction ("When you are ready, build ...",
+// "What I need is for you to build ..."). That introduction is declarative, so the question-word test skips it.
+const AUTOPILOT_CREATION_INTRO = /^[ \t]*(?:(?:when|whenever|once|as\s+soon\s+as)\b|what\s+(?:i|we|you)\s+(?:really\s+|most\s+)?(?:need|want|would\s+like|'?d\s+like)\s+is\b)\s*/iu;
 // A line with any non-ASCII letter (Hangul, kana, Han, Thai, Cyrillic, Arabic, Polish diacritics, ...) is not
 // English prose, so the English command grammar cannot judge it and the generic check applies.
 const AUTOPILOT_NON_ENGLISH_LINE = /[\p{Script=Hangul}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Han}\p{Script=Thai}]|(?![A-Za-z])\p{L}/u;
@@ -1014,11 +1017,13 @@ function hasExplicitAutopilotInvocationContext(text, position, keywordLength, ke
   // A question never starts the mode: it starts with a question word, or the sentence ends in "?".
   const sentenceHead = /(?:^|[.!?;]\s+)([^.!?;]*)$/.exec(text.slice(Math.max(lineStart, position - 200), position));
   // The clause after a label or an introductory phrase ("Question: Must I ...", "Out of curiosity, should I ...") is what gets classified.
-  const clauseHead = (sentenceHead ? sentenceHead[1] : tail).replace(/^.*[,:\u2014\u2013]\s*/, '');
   const creation = isAutopilotCreationAlias(keywordText);
+  const rawHead = sentenceHead ? sentenceHead[1] : tail;
+  const questionHead = creation ? rawHead.replace(AUTOPILOT_CREATION_INTRO, '') : rawHead;
+  const clauseHead = questionHead.replace(/^.*[,:\u2014\u2013]\s*/, '');
   const imperativeDo = creation && /^(?:build|make|create)\b/i.test(keywordText)
     && /^\s*do\s+(?:me\s+a\s+favou?r\s+and\s+)?$/i.test(clauseHead);
-  if (!imperativeDo && (AUTOPILOT_QUESTION_START.test(sentenceHead ? sentenceHead[1] : tail) || AUTOPILOT_QUESTION_START.test(clauseHead))) return false;
+  if (!imperativeDo && (AUTOPILOT_QUESTION_START.test(questionHead) || AUTOPILOT_QUESTION_START.test(clauseHead))) return false;
   // Mask quoted requirements without shifting offsets or hiding a later, unquoted question.
   const requirement = text.slice(position + keywordLength, lineEnd);
   const sentenceSource = creation
@@ -1093,7 +1098,7 @@ function hasExplicitAutopilotInvocationContext(text, position, keywordLength, ke
     return (atLineStart && AUTOPILOT_COMMAND_AFTER.test(afterKeyword))
       || hasConversationalInvocationNearKeyword(text, position, keywordLength, keywordText);
   }
-  if (AUTOPILOT_NOUN_USE_BEFORE.test(tail) || AUTOPILOT_COMMIT_LINE_BEFORE.test(tail)) return false;
+  if (AUTOPILOT_NOUN_USE_BEFORE.test(tail) || (!creation && AUTOPILOT_COMMIT_LINE_BEFORE.test(tail))) return false;
   // Creation requirements aren't mode status. Let isInformationalKeywordContext distinguish quoted tasks from examples.
   if (creation) return true;
   if (AUTOPILOT_LEADING_STATUS.test(afterKeyword)) return false;

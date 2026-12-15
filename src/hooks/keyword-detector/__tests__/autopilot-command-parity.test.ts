@@ -125,6 +125,11 @@ const COMMANDS = [
   'How do I use autopilot?\n/oh-my-claudecode:autopilot fix the bug',
   `${'How do I use autopilot?\n'.repeat(25)}/oh-my-claudecode:autopilot fix the bug`,
   `${'please autopilot? what is it?\n'.repeat(25)}Then do the work.\n$autopilot fix the bug`,
+  // Creation requirements behind a conditional, pseudo-cleft, or commit revision are declarative requests
+  'When you are ready, build me a CLI for invoices.',
+  'When ready build me a CLI for invoices.',
+  'What I need is for you to build me a CLI for invoices.',
+  'Based on commit abc1234 build me a CLI for invoices.',
   // Parenthesized clause tests: keyword outside parens
   'autopilot fix the parser (why it fails)',
   'Use autopilot to implement error handling (what to do on timeout)',

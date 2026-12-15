@@ -349,6 +349,28 @@ describe('keyword-detector.mjs mode-message dispatch', () => {
   });
 
   it.each([
+    'When you are ready, build me a CLI for invoices.',
+    'When ready build me a CLI for invoices.',
+    'What I need is for you to build me a CLI for invoices.',
+    'Based on commit abc1234 build me a CLI for invoices.',
+  ])('activates autopilot for the creation request "%s" in both shipped hooks', (prompt) => {
+    for (const detectorPath of [SCRIPT_PATH, TEMPLATE_PATH]) {
+      const output = runKeywordDetector(prompt, process.cwd(), 'session-5417-creation', {}, detectorPath);
+      expect(output.hookSpecificOutput?.additionalContext ?? '').toContain('[MAGIC KEYWORD: AUTOPILOT]');
+    }
+  });
+
+  it.each([
+    'When you are ready, should I build me a CLI for invoices',
+    'When do I build me a CLI for invoices?',
+  ])('keeps the conditional question "%s" out of autopilot in both shipped hooks', (prompt) => {
+    for (const detectorPath of [SCRIPT_PATH, TEMPLATE_PATH]) {
+      const output = runKeywordDetector(prompt, process.cwd(), 'session-5417-conditional-question', {}, detectorPath);
+      expect(output.hookSpecificOutput?.additionalContext ?? '').not.toContain('[MAGIC KEYWORD: AUTOPILOT]');
+    }
+  });
+
+  it.each([
     'Fix the cron first.\nautopilot: waiting for a task',
     'Fix the cron first.\nautopilot: complete',
     'Fix the cron first.\nautopilot test suite is red',
