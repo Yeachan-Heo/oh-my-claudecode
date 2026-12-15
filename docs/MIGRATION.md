@@ -11,6 +11,7 @@ This guide covers migrations from v4.x onward. Find your current version below.
 - [Unreleased: Team Bridge Exports Removed from `oh-my-claude-sisyphus/team`](#unreleased-team-bridge-exports-removed-from-oh-my-claude-sisyphusteam)
 - [Unreleased: Host Load Gate Threshold Values](#unreleased-host-load-gate-threshold-values)
 - [Unreleased: Rule Glob Brace Alternation](#unreleased-rule-glob-brace-alternation)
+- [Unreleased: Colloquial Keyword Triggers Removed](#unreleased-colloquial-keyword-triggers-removed)
 - [Unreleased: Glossary File Rename (CONTEXT.md → GLOSSARY.md)](#unreleased-glossary-file-rename-contextmd--glossarymd)
 - [Unreleased: Shipyard Tracker Artifacts and Audit Contract v2](#unreleased-shipyard-tracker-artifacts-and-audit-contract-v2)
 - [Unreleased: SSRF Guard for IPv6 Literals](#unreleased-ssrf-guard-for-ipv6-literals)
@@ -60,6 +61,13 @@ can therefore re-enable a check after upgrading.
 - To disable an individual check from code, pass a negative value through a
   `HostLoadGateConfig` override; negative environment values no longer disable
   individual checks.
+
+## Unreleased: Colloquial Keyword Triggers Removed
+
+Behavior change: these phrases no longer start a mode, so prompts that relied on them need the keyword instead.
+
+- `handle it all`, `end to end`, `e2e this` no longer start autopilot. Use `autopilot` or `/autopilot`.
+- `think hard` no longer starts ultrathink. Use `ultrathink`.
 
 ## Unreleased: Rule Glob Brace Alternation
 
