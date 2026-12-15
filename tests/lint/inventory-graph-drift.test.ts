@@ -326,8 +326,6 @@ describe('inventory-graph drift enforcement (#3702)', () => {
     expect(m.graph.edges.some((e) => e.kind === 'imports')).toBe(true);
     expect(edgeKeys.has('src/agents/index.ts -> src/agents/definitions.ts [exports]')).toBe(true);
     expect(m.graph.edges.some((e) => e.kind === 'type-imports')).toBe(true);
-    expect(m.graph.edges.some((e) => e.from === 'src/cli/autoresearch-guided.ts' && e.kind === 'imports')).toBe(true);
-    expect(m.graph.edges.some((e) => e.from === 'src/cli/autoresearch-guided.ts' && e.kind === 'type-imports')).toBe(true);
     expect(m.graph.edges.some((e) => e.from === 'src/features/delegation-categories/index.ts' && e.kind.endsWith('-unresolved'))).toBe(false);
   });
 

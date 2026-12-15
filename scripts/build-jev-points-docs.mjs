@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Builds the judgment-point status table in docs/HOOKS.md from the registry
+ * Builds the judgment-point status table in docs/JEV.md from the registry
  * (scripts/lib/jev-points.mjs).
  *
  * Usage:
@@ -9,7 +9,7 @@
  *
  * The table lives between the `<!-- jev-points:begin -->` and
  * `<!-- jev-points:end -->` markers in the "Judgment Points Registry" section
- * of docs/HOOKS.md. Everything outside the markers is hand-written; the block
+ * of docs/JEV.md. Everything outside the markers is hand-written; the block
  * itself must never be edited by hand (jev-points:check fails on it).
  */
 
@@ -32,7 +32,7 @@ export const BEGIN_MARKER = '<!-- jev-points:begin -->';
 export const END_MARKER = '<!-- jev-points:end -->';
 
 const REPO_ROOT = join(fileURLToPath(new URL('.', import.meta.url)), '..');
-const DOC_PATH = join(REPO_ROOT, 'docs', 'HOOKS.md');
+const DOC_PATH = join(REPO_ROOT, 'docs', 'JEV.md');
 
 const typeLabel = (type) =>
   type === 'noul' ? 'Noul' : type === 'score' ? 'Score' : type === 'choice' ? 'Choice' : type;
@@ -133,16 +133,16 @@ function main() {
   const current = doc.slice(range.begin + BEGIN_MARKER.length, range.end - END_MARKER.length);
   if (checkMode) {
     if (current !== '\n' + block + '\n') {
-      console.error('jev-points: the status block in docs/HOOKS.md does not match the registry.');
+      console.error('jev-points: the status block in docs/JEV.md does not match the registry.');
       console.error('jev-points: run `npm run jev-points:build` to regenerate it.');
       return 1;
     }
-    console.log(`jev-points: docs/HOOKS.md status block is fresh (${Object.keys(JEV_POINTS).length} points).`);
+    console.log(`jev-points: docs/JEV.md status block is fresh (${Object.keys(JEV_POINTS).length} points).`);
     return 0;
   }
   const updated = doc.slice(0, range.begin + BEGIN_MARKER.length) + '\n' + block + '\n' + doc.slice(range.end - END_MARKER.length);
   if (updated !== doc) writeFileSync(DOC_PATH, updated);
-  console.log(`jev-points: wrote the docs/HOOKS.md status block (${Object.keys(JEV_POINTS).length} points).`);
+  console.log(`jev-points: wrote the docs/JEV.md status block (${Object.keys(JEV_POINTS).length} points).`);
   return 0;
 }
 
