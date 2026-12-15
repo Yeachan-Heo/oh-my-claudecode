@@ -190,6 +190,19 @@ if [ "$shell_alias" = 1 ]; then
 fi
 exec git "$@"
 `, { mode: 0o700 });
+  // Keep closed commit pins separate for each checkout, without redirecting
+  // shared ref pins or treating the merger's own reservation as a nested lock.
+  const captureCommit = `(
+    scratch=${pathArg(scratch)}
+    if ! [ "$writer_dir" -ef ${pathArg(common)} ]; then
+      [ "$writer_dir" -ef ${pathArg(dirname(scratch))} ] && exit 0
+      relative="worktrees/\${writer_dir##*/}"
+      [ "$writer_dir" -ef ${pathArg(common)}/"$relative" ] || exit 0
+      scratch="$scratch/$relative"
+      mkdir -p "$scratch" || exit 1
+    fi
+    ${nestedIndexCapture}
+  ) || exit 1`;
   const capture = `if { [ "$GIT_DIR" -ef ${pathArg(dirname(scratch))} ] ||
      [ "$(git rev-parse --git-common-dir)" -ef ${pathArg(common)} ]; } &&
    { [ "$1" = prepared ] || [ "$1" = aborted ]; }; then
@@ -212,9 +225,9 @@ exec git "$@"
       ln -f "$1" "$scratch/$2" || exit 1
     fi
   }
-  if [ "$1" = prepared ] && [ "$pseudo_prefix" = common- ] &&
+  if [ "$1" = prepared ] &&
      [ "$(git rev-parse --path-format=absolute --git-path index)" = "$writer_dir/index" ]; then
-    ${nestedIndexCapture}
+    ${captureCommit}
   fi
   input="$scratch/transaction-$$"
   cat > "$input" || exit 1
@@ -327,13 +340,11 @@ fi
     let preamble = name === 'reference-transaction' ? capture : '';
     if (['pre-commit', 'prepare-commit-msg', 'commit-msg'].includes(name)) {
       // Before preparing refs Git exposes the temporary index to commit hooks.
-      preamble = `writer_dir=${pathArg(common)}
-if [ -n "$GIT_INDEX_FILE" ] &&
+      preamble = `if [ -n "$GIT_INDEX_FILE" ] &&
+   writer_dir=$(git rev-parse --absolute-git-dir) &&
    { [ "$GIT_INDEX_FILE" -ef "$writer_dir/index.lock" ] ||
-     [ "$GIT_INDEX_FILE" -ef "$writer_dir/next-index-$PPID.lock" ]; } &&
-   [ "$(git rev-parse --absolute-git-dir)" -ef "$writer_dir" ]; then
-  scratch=${pathArg(scratch)}
-  ${nestedIndexCapture}
+     [ "$GIT_INDEX_FILE" -ef "$writer_dir/next-index-$PPID.lock" ]; }; then
+  ${captureCommit}
 fi
 `;
     }

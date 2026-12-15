@@ -221,6 +221,7 @@ function releaseReservation(scratch: string, leaderLock?: string, deadline = Inf
           const pins = join(worktrees, entry.name);
           const dir = join(common, 'worktrees', entry.name);
           const indexLock = checkoutFile(common, `worktrees/${entry.name}/index.lock`);
+          if (indexLock) releaseNestedIndex(pins, dir);
           if (indexLock && sameFile(join(pins, 'open-index.lock'), indexLock)) unlinkSync(indexLock);
           releaseRefPins(pins, deadline, dir);
           releasePseudo(pins, dir);
@@ -410,7 +411,7 @@ export function createDrainGit(deadline: number, mergerPath: string, leaderRef: 
     try {
       const { status, stdout } = process.platform === 'win32'
         ? await (windows ??= startWindowsDrainGit(env)).run(cwd, argv, input, indexDir)
-        : await runPosix(cwd, argv, input, indexDir, args[0] === 'fetch' ? proxy?.bin : undefined);
+        : await runPosix(cwd, argv, input, indexDir, args[0] === 'fetch' ? proxy?.bin : undefined, proxy ? scratch : indexDir);
       if (cleanup.exhausted || Date.now() >= deadline) throw new DrainTimeout();
       if (status !== 0) {
         throw Object.assign(new Error(`git ${args[0]} exited ${status}`), { status, stdout });
@@ -422,7 +423,7 @@ export function createDrainGit(deadline: number, mergerPath: string, leaderRef: 
     }
   }
 
-  function runPosix(cwd: string, args: string[], input?: string, indexDir?: string, transportBin?: string) {
+  function runPosix(cwd: string, args: string[], input?: string, indexDir?: string, transportBin?: string, registration?: string) {
     return new Promise<{ status: number | null; stdout: string }>((resolve, reject) => {
       // Register the detached group before Git can write. If the runtime
       // died before registration, do not start work after a restart took over.
@@ -435,7 +436,8 @@ ${transportBin ? `export OMC_DRAIN_EXEC_PATH="$(git --exec-path)"
 export PATH="$OMC_DRAIN_EXEC_PATH:$PATH"
 export GIT_EXEC_PATH=${shellQuote(transportBin)}` : ''}
 exec git "$@"`;
-      const child = spawn(indexDir ? '/bin/sh' : 'git', indexDir
+      // Worker audits use their real index, but their filters can still write refs.
+      const child = spawn(registration ? '/bin/sh' : 'git', registration
         ? ['-c', launch, 'omc-drain', ...args]
         : args, {
         cwd, windowsHide: true, detached: true,
@@ -453,8 +455,8 @@ exec git "$@"`;
       child.once('error', err => { failure = err; });
       child.stdin.on('error', err => { failure = err; });
       try {
-        if (indexDir && child.pid) {
-          registerWriter(indexDir, child.pid);
+        if (registration && child.pid) {
+          registerWriter(registration, child.pid);
           child.stdin.write('registered\n');
         }
         child.stdin.end(input);
@@ -509,8 +511,9 @@ exec git "$@"`;
   }
 
   const git: DrainGit = async (cwd, ...args) => {
-    if (!scratch && cwd === mergerPath && (args[0] === 'reset' || args[0] === 'read-tree')) {
-      const dir = await run(cwd, ['rev-parse', '--absolute-git-dir']);
+    const audit = args[0] === 'status';
+    if (!scratch && (audit || (cwd === mergerPath && (args[0] === 'reset' || args[0] === 'read-tree')))) {
+      const dir = await run(mergerPath, ['rev-parse', '--absolute-git-dir']);
       const common = commonDir(dir);
       recoverDrainReservation(dir, leaderRef, deadline);
       remaining(deadline);
@@ -531,7 +534,7 @@ exec git "$@"`;
         throw err;
       }
     }
-    if (!scratch || !leaderLock || cwd !== mergerPath || !['reset', 'read-tree', 'checkout', 'merge', 'merge-tree', 'fetch', 'diff-files'].includes(args[0])) {
+    if (!scratch || !leaderLock || (!audit && (cwd !== mergerPath || !['reset', 'read-tree', 'checkout', 'merge', 'merge-tree', 'fetch', 'diff-files'].includes(args[0])))) {
       return run(cwd, args);
     }
 

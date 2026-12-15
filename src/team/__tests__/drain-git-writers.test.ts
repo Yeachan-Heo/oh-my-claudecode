@@ -17,6 +17,100 @@ describe('Team drain Git helper writers', () => {
   });
   afterEach(cleanup);
 
+  it.skipIf(process.platform !== 'linux')('reclaims the index lock of a linked-checkout commit launched by a merge hook', async () => {
+    config.drainTimeoutMs = 2500;
+    const { repoRoot, leaderBranch } = config;
+    const handle = await start();
+    const worker = fixture.workers[0];
+    const other = fixture.workers[1];
+    await handle.registerWorker(worker.name);
+    await fixture.commitFile(worker.name, 'incoming.txt', 'incoming\n');
+    const base = git(other.worktreePath, 'rev-parse', 'HEAD');
+    const dir = git(other.worktreePath, 'rev-parse', '--absolute-git-dir');
+    const index = readFileSync(join(dir, 'index'));
+    const lock = join(dir, 'index.lock');
+    const refLock = join(git(repoRoot, 'rev-parse', '--absolute-git-dir'), `refs/heads/${other.branch}.lock`);
+    writeFileSync(join(other.worktreePath, 'README.md'), 'nested commit\n');
+    vi.stubEnv('OTHER_WORKTREE', other.worktreePath);
+    vi.stubEnv('OTHER_INDEX_LOCK', lock);
+    vi.stubEnv('OTHER_REF_LOCK', refLock);
+    installGitHook('pre-merge-commit', [
+      'unset $(git rev-parse --local-env-vars)',
+      'git -C "$OTHER_WORKTREE" commit --all -m "Nested commit" || exit 1',
+    ].join('\n'));
+    const transaction = installGitHook('reference-transaction', [
+      `[ "$1" = prepared ] && grep -q " refs/heads/${other.branch}$" || exit 0`,
+      '[ /proc/$PPID/cwd -ef "$OTHER_WORKTREE" ] || exit 1',
+      '[ -f "$OTHER_INDEX_LOCK" ] && [ -f "$OTHER_REF_LOCK" ] || exit 1',
+      'touch "$0.ready"',
+      'kill -STOP "$PPID"',
+      'sleep 60',
+    ].join('\n'));
+
+    expect(await drain(handle)).toEqual({ unmerged: [{ workerName: worker.name, reason: 'drain-timeout' }] });
+    expect(existsSync(transaction + '.ready')).toBe(true);
+    expect(existsSync(lock)).toBe(false);
+    expect(existsSync(refLock)).toBe(false);
+    expect(readFileSync(join(dir, 'index'))).toEqual(index);
+    expect(readFileSync(join(other.worktreePath, 'README.md'), 'utf8')).toBe('nested commit\n');
+    expect(git(other.worktreePath, 'rev-parse', 'HEAD')).toBe(base);
+    expect(git(repoRoot, 'rev-parse', leaderBranch)).toBe(base);
+
+    installGitHook('reference-transaction', 'cat >/dev/null');
+    git(other.worktreePath, 'commit', '--all', '-m', 'Retry nested commit');
+    expect(git(other.worktreePath, 'show', 'HEAD:README.md')).toBe('nested commit');
+    expect(git(other.worktreePath, 'rev-parse', 'HEAD^')).toBe(base);
+    expect(existsSync(lock)).toBe(false);
+    expect(existsSync(refLock)).toBe(false);
+  }, 10000);
+
+  it.skipIf(process.platform !== 'linux')('reclaims a shared ref lock from a paused worker status clean filter', async () => {
+    config.drainTimeoutMs = 2500;
+    const { repoRoot, leaderBranch } = config;
+    const handle = await start();
+    const worker = fixture.workers[0];
+    await handle.registerWorker(worker.name);
+    const sha = await fixture.commitFile(worker.name, 'probe.bin', 'original\n');
+    const base = git(repoRoot, 'rev-parse', leaderBranch);
+    const common = git(repoRoot, 'rev-parse', '--absolute-git-dir');
+    const dir = git(worker.worktreePath, 'rev-parse', '--absolute-git-dir');
+    const ref = 'refs/heads/status-bookkeeping';
+    const lock = join(common, ref + '.lock');
+    const paused = join(worker.worktreePath, '.hook-paused');
+    writeFileSync(paused, '');
+    writeFileSync(join(worker.worktreePath, '.gitattributes'), 'probe.bin filter=probe\n');
+    // Keep the size unchanged and force a racy-stat rehash through the clean filter.
+    writeFileSync(join(worker.worktreePath, 'probe.bin'), 'modified\n');
+    utimesSync(join(dir, 'index'), 1, 1);
+    vi.stubEnv('MAIN_GIT_DIR', common);
+    vi.stubEnv('STATUS_REF_LOCK', lock);
+    git(repoRoot, 'config', 'filter.probe.clean',
+      `git --git-dir="$MAIN_GIT_DIR" update-ref ${ref} HEAD && cat`);
+    git(repoRoot, 'config', 'filter.probe.required', 'true');
+    const transaction = installGitHook('reference-transaction', [
+      `[ "$1" = prepared ] && grep -q " ${ref}$" || exit 0`,
+      '[ -f .hook-paused ] && [ -f "$STATUS_REF_LOCK" ] || exit 1',
+      'touch "$0.ready"',
+      'kill -STOP "$PPID"',
+      'sleep 60',
+    ].join('\n'));
+
+    expect(await drain(handle)).toEqual({ unmerged: [{ workerName: worker.name, reason: 'drain-timeout' }] });
+    expect(existsSync(transaction + '.ready')).toBe(true);
+    expect(existsSync(lock)).toBe(false);
+    expect(existsSync(join(dir, 'index.lock'))).toBe(false);
+    expect(existsSync(paused)).toBe(true);
+    expect(readFileSync(join(worker.worktreePath, 'probe.bin'), 'utf8')).toBe('modified\n');
+    expect(git(worker.worktreePath, 'rev-parse', 'HEAD')).toBe(sha);
+    expect(git(repoRoot, 'rev-parse', leaderBranch)).toBe(base);
+    expect(git(repoRoot, 'for-each-ref', '--format=%(refname)', ref)).toBe('');
+
+    installGitHook('reference-transaction', 'cat >/dev/null');
+    expect(git(worker.worktreePath, 'status', '--porcelain')).toContain('M probe.bin');
+    expect(git(repoRoot, 'rev-parse', ref)).toBe(base);
+    expect(existsSync(lock)).toBe(false);
+  }, 10000);
+
   it.skipIf(process.platform !== 'linux').each([
     { checkout: 'primary', replacement: false },
     { checkout: 'primary', replacement: true },

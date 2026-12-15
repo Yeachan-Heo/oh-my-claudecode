@@ -422,9 +422,11 @@ describe('Team drain Git operations', () => {
       const worker = fixture.workers[0];
       const base = fixture.getBranchSha(leaderBranch);
       const nested = step.startsWith('nested ');
-      // Nested transactions start a second Git and hook chain before writing
-      // the PID marker. Scale both the deadline and blocking delay on Windows.
-      const budget = process.platform === 'win32' ? (nested ? 8000 : 5000) : 1000;
+      // Windows Job startup consumes part of the drain budget. Merge also fetches
+      // through a delayed upload-pack before reaching its hook; nested transactions
+      // start a second Git and hook chain. Give both time to write the PID marker,
+      // scaling the blocking delay with the deadline so they must still time out.
+      const budget = process.platform === 'win32' ? (nested || step === 'merge' ? 8000 : 5000) : 1000;
       config.drainTimeoutMs = budget;
       // Keep checkout bytes independent of Git for Windows' default conversion.
       git(repoRoot, 'config', 'core.autocrlf', 'false');
