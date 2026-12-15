@@ -133,6 +133,7 @@ const PS_ESCAPES = { '0': '\0', a: '\x07', b: '\b', e: '\x1b', f: '\f', n: '\n',
 const quoteDoubleLiteral = value => /["$`\\]/.test(value) ? '\\' + value : value;
 const normalizeVariable = token => /^\$\{[\w:]+\}$/.test(token) ? token : '${PSVariable}';
 const isNullVariable = token => /^\$(?:null|\{null\})$/i.test(token);
+const interpolateVariable = token => isNullVariable(token) ? '' : normalizeVariable(token);
 function decodePowerShellEscape(escaped) {
   if (escaped.length === 1) return PS_ESCAPES[escaped] ?? escaped;
   const point = Number.parseInt(escaped.slice(2, -1), 16);
@@ -270,7 +271,7 @@ function normalizePowerShell(command, depth = 0, argumentPosition = false) {
         return quoteDoubleLiteral(token.at(-1));
       });
       const body = text.slice(1, closed ? -1 : undefined);
-      return `"${mapPowerShellString(body, literal, interpolate, normalizeVariable)}${closed ? '"' : ''}`;
+      return `"${mapPowerShellString(body, literal, interpolate, interpolateVariable)}${closed ? '"' : ''}`;
     }
     if (kind === 'here-single' || kind === 'here-double') {
       // A here-string's interior quotes are data. Only double here-strings
@@ -283,7 +284,7 @@ function normalizePowerShell(command, depth = 0, argumentPosition = false) {
       // only mapPowerShellString should introduce executable substitutions.
       const literal = part => part.replace(/`(u\{[\da-fA-F]{1,6}\}|.)|\$(?=`|\[)|[\\`"]/gs, (token, escaped) =>
         quoteDoubleLiteral(escaped ? decodePowerShellEscape(escaped) : token));
-      return `"${mapPowerShellString(body, literal, interpolate, normalizeVariable)}"`;
+      return `"${mapPowerShellString(body, literal, interpolate, interpolateVariable)}"`;
     }
     const translate = part => part.replace(/`\r?\n|`(u\{[\da-fA-F]{1,6}\}|.)|\\|\$(?=`)|\$\{(?:`.|[^}`])*\}|@\{|[{};=\n]|(?<!\S)\*>(?:>|&1)?/gs, (token, escaped) => {
       // Bash recognizes the redirect but would pass the stream selector as argv.

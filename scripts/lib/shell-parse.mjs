@@ -981,6 +981,14 @@ function powerShellBoundaries(s) {
     return { end: n, closed: false };
   };
   let expressionEnd = -1;
+  // A comma separates expression values even outside @(). In a native
+  // command argument it can instead be literal (e.g. git status a,#tag).
+  const expressionComma = boundary => {
+    let start = boundary - 1;
+    while (start > 0 && !/[;|({\r\n]/.test(s[start - 1])) start--;
+    while (start < boundary && /[ \t]/.test(s[start])) start++;
+    return /['"$\d(@[]/.test(s[start]);
+  };
   const commentAt = (i, arrayBody) => {
     const block = s.startsWith('<#', i);
     if (!block && s[i] !== '#') return null;
@@ -992,7 +1000,7 @@ function powerShellBoundaries(s) {
       const prev = s[boundary - 1];
       // An assignment starts an expression; '=' inside a native argument does not.
       if (prev === '=' && endsAssignment.test(s.slice(0, boundary))) break;
-      if (!/[\s;|&({]/.test(prev) && !(arrayBody && prev === ',')) return null;
+      if (!/[\s;|&({]/.test(prev) && !(prev === ',' && (arrayBody || expressionComma(boundary)))) return null;
       const separator = prev === '\n' && s[boundary - 2] === '\r' ? boundary - 2 : boundary - 1;
       let start = separator;
       while (s[start - 1] === '`') start--;
@@ -1069,12 +1077,16 @@ function powerShellBoundaries(s) {
 // Keep variables separate from literal text and executable $() bodies.
 export function mapPowerShellString(text, literal, expression, variable) {
   const { subexprEnd } = powerShellBoundaries(powerShellSyntax(text));
+  const simpleVariable = /\$[\p{L}\p{Nd}_:]+/uy;
   let result = '';
   let start = 0;
   for (let i = 0; i < text.length; i++) {
     if (text[i] === '`') { i++; continue; }
-    if (startsVariable(text, i)) {
-      const end = variableEnd(text, i);
+    if (text[i] !== '$') continue;
+    simpleVariable.lastIndex = i;
+    const simple = simpleVariable.test(text);
+    if (simple || startsVariable(text, i)) {
+      const end = simple ? simpleVariable.lastIndex : variableEnd(text, i);
       result += literal(text.slice(start, i)) + variable(text.slice(i, end));
       start = end;
       i = end - 1;
