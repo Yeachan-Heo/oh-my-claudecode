@@ -227,9 +227,25 @@ describe("npm package bin surface regression", () => {
     expect(packedFiles.has("bridge/run-mcp-server.sh")).toBe(true);
   });
 
+  it("packs no compiled tests, source maps, or statechart test corpus", () => {
+    const forbidden = [...packedPackageFixture.files].filter(
+      (file) =>
+        file.includes("__tests__/") ||
+        file.includes(".test.") ||
+        file.endsWith(".map") ||
+        file.startsWith("skills/statechart/scripts/test/"),
+    );
+
+    expect(forbidden).toEqual([]);
+  });
+
   it("packs the rebuilt plugin runtime closure with byte-identical committed sources", () => {
     // The index can retain dist outputs for deleted sources until release.
     // Enumerate the clean prepack build, independently of the tarball contents.
+    // Use the clean prepack build (not the tarball) as the expected dist tree.
+    const snapshotDist = join(committedSnapshotCache!, "dist");
+    rmSync(snapshotDist, { recursive: true, force: true });
+    cpSync(join(packWorkspaceCache!, "dist"), snapshotDist, { recursive: true });
     const surface = collectPluginRuntimeClosure(
       packWorkspaceCache!,
       { trustedPackageJson: JSON.parse(readFileSync(join(committedSnapshotCache!, "package.json"), "utf8")) },
@@ -240,7 +256,7 @@ describe("npm package bin surface regression", () => {
       expect(packedPackageFixture.files.has(relativePath), relativePath).toBe(
         true,
       );
-      if (relativePath.startsWith("dist/") || relativePath.startsWith("bridge/")) continue;
+      if (relativePath.startsWith("bridge/")) continue;
       expect(
         sha256(join(extractedPackageRoot, relativePath)),
         relativePath,

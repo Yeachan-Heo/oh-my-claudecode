@@ -7,7 +7,7 @@
  * Events are appended to: .omc/state/agent-replay-{sessionId}.jsonl
  */
 
-import { existsSync, appendFileSync, readFileSync, mkdirSync, readdirSync, unlinkSync, statSync } from 'fs';
+import { existsSync, appendFileSync, readFileSync, mkdirSync, statSync } from 'fs';
 import { join } from 'path';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
 
@@ -111,7 +111,6 @@ export interface ReplaySummary {
 // ============================================================================
 
 const REPLAY_PREFIX = 'agent-replay-';
-const MAX_REPLAY_FILES = 10;
 const MAX_REPLAY_SIZE_BYTES = 5 * 1024 * 1024; // 5MB per session
 
 // Session start time cache (per session)
@@ -530,41 +529,6 @@ export function getReplaySummary(directory: string, sessionId: string): ReplaySu
   summary.bottlenecks.sort((a, b) => b.avg_ms - a.avg_ms);
 
   return summary;
-}
-
-// ============================================================================
-// Cleanup Functions
-// ============================================================================
-
-/**
- * Clean up old replay files, keeping only the most recent ones
- */
-export function cleanupReplayFiles(directory: string): number {
-  const stateDir = join(getOmcRoot(directory), 'state');
-  if (!existsSync(stateDir)) return 0;
-
-  try {
-    const files = readdirSync(stateDir)
-      .filter(f => f.startsWith(REPLAY_PREFIX) && f.endsWith('.jsonl'))
-      .map(f => ({
-        name: f,
-        path: join(stateDir, f),
-        mtime: statSync(join(stateDir, f)).mtimeMs,
-      }))
-      .sort((a, b) => b.mtime - a.mtime);
-
-    let removed = 0;
-    for (let i = MAX_REPLAY_FILES; i < files.length; i++) {
-      try {
-        unlinkSync(files[i].path);
-        removed++;
-      } catch { /* ignore */ }
-    }
-
-    return removed;
-  } catch {
-    return 0;
-  }
 }
 
 /**

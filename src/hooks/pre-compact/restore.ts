@@ -25,7 +25,9 @@ import { fileURLToPath } from 'url';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
 import type { CompactCheckpoint } from './index.js';
 
+/** @deprecated no replacement; removal in the next major */
 export const CHECKPOINT_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+/** @deprecated no replacement; removal in the next major */
 export const CHECKPOINT_MAX_BYTES = 256 * 1024;
 export const RESTORE_CONTEXT_MAX_CHARS = 1200;
 
@@ -46,6 +48,7 @@ export interface RestoredCheckpointContext {
   marker_status: RestoreMarkerStatus;
 }
 
+/** @deprecated no replacement; removal in the next major */
 export type RestoreCandidate =
   | { ok: true; checkpoint: CompactCheckpoint; path: string; mtimeMs: number; contentSha256: string }
   | {
@@ -510,6 +513,7 @@ function isCheckpointRestored(directory: string, sessionId: string, checkpointPa
   }
 }
 
+/** @deprecated no replacement; removal in the next major */
 export function markCheckpointRestored(
   directory: string,
   sessionId: string,
@@ -621,6 +625,7 @@ function sortNewestFirst(candidates: ScoredCandidate[]): ScoredCandidate[] {
   ));
 }
 
+/** @deprecated no replacement; removal in the next major */
 export function findLatestCheckpointForRestore(directory: string, sessionId: string): RestoreCandidate {
   if (!isValidSessionId(sessionId)) return { ok: false, reason: 'invalid_session_id' };
   const omcRoot = getOmcRoot(directory);
@@ -675,6 +680,7 @@ function truncate(text: string, max: number): string {
   return text.length <= max ? text : `${text.slice(0, max - 1)}…`;
 }
 
+/** @deprecated no replacement; removal in the next major */
 export function formatCheckpointRestoreContext(checkpoint: CompactCheckpoint, path: string): string {
   const lines: string[] = [
     '[PRECOMPACT CHECKPOINT RESTORED]',

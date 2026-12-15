@@ -83,7 +83,7 @@ describe('python_repl sandbox guidance parity (#3682)', () => {
 
   const toolSurfaces: [string, string][] = [
     ['tool.ts MCP-facing description', pythonReplTool.description],
-    ['index.ts in-process server description', pythonReplToolIndex.description],
+    ['index.ts export description', pythonReplToolIndex.description],
     ['standalone ListTools surface', listToolsDescription],
   ];
 
