@@ -5,6 +5,9 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
+
+hardenWindowsExeSearch();
 
 const DISCLAIMER = 'Human review required: candidates and declared evidence are not semantic audit completion. No commands executed or files changed.';
 const PHRASES = [
