@@ -1093,8 +1093,9 @@ const AUTOPILOT_NOUN_USE_BEFORE = /(?<![\p{L}\d])(?:the|a|an|this|that|these|tho
 const AUTOPILOT_COMMIT_LINE_BEFORE = /(?<![\p{L}\d])[0-9a-f]{7,40}\s+$/iu;
 // A creation requirement may open with a conditional or pseudo-cleft introduction ("When you are ready, build ...",
 // "What I need is for you to build ..."). That introduction is declarative, so the question-word test skips it,
-// including behind a Markdown list marker ("- When you are ready, build ...").
-const AUTOPILOT_CREATION_INTRO = /^[ \t]*(?:[-*+>#]+[ \t]+|\d+[.)][ \t]+)?(?:(?:when|whenever|once|as\s+soon\s+as|where\s+possible)\b|what\s+(?:i|we|you)\s+(?:really\s+|most\s+)?(?:need|want|would\s+like|'?d\s+like)\s+is\b)\s*/iu;
+// including behind a Markdown list marker ("- When you are ready, build ...") or an opening quote, bracket or emphasis mark
+// ("Implement this: \"When ready build me ...\"").
+const AUTOPILOT_CREATION_INTRO = /^[ \t]*(?:[-*+>#]+[ \t]+|\d+[.)][ \t]+)?["'“‘([*_`]*(?:(?:when|whenever|once|as\s+soon\s+as|where\s+possible)\b|what\s+(?:i|we|you)\s+(?:really\s+|most\s+)?(?:need|want|would\s+like|'?d\s+like)\s+is\b)\s*/iu;
 // A line with any non-ASCII letter (Hangul, kana, Han, Thai, Cyrillic, Arabic, Polish diacritics, ...) is not
 // English prose, so the English command grammar cannot judge it and the generic check applies.
 const AUTOPILOT_NON_ENGLISH_LINE = /[\p{Script=Hangul}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Han}\p{Script=Thai}]|(?![A-Za-z])\p{L}/u;
@@ -1135,9 +1136,11 @@ function hasExplicitAutopilotInvocationContext(text, position, keywordLength, ke
   const rawHead = sentenceHead ? sentenceHead[1] : tail;
   const questionHead = creation ? rawHead.replace(AUTOPILOT_CREATION_INTRO, '') : rawHead;
   const clauseHead = questionHead.replace(/^.*[,:\u2014\u2013]\s*/, '');
+  // The intro can also follow a colon or an opening quote, so the clause after the colon is checked without it.
+  const questionClause = creation ? clauseHead.replace(AUTOPILOT_CREATION_INTRO, '') : clauseHead;
   const imperativeDo = creation && /^(?:build|make|create)\b/i.test(keywordText)
     && /^\s*do\s+(?:me\s+a\s+favou?r\s+and\s+)?$/i.test(clauseHead);
-  if (!imperativeDo && (AUTOPILOT_QUESTION_START.test(questionHead) || AUTOPILOT_QUESTION_START.test(clauseHead))) return false;
+  if (!imperativeDo && (AUTOPILOT_QUESTION_START.test(questionHead) || AUTOPILOT_QUESTION_START.test(questionClause))) return false;
   // Mask quoted requirements without shifting offsets or hiding a later, unquoted question.
   // A colon ends the creation phrase's clause: a question after it ("Build me a CLI: should it list files?") asks about the requirement, not the request.
   const requirement = text.slice(position + keywordLength, lineEnd);
@@ -1186,7 +1189,8 @@ function hasExplicitAutopilotInvocationContext(text, position, keywordLength, ke
         // A true question is one that ends with '?' immediately before ')' OR starts with question/auxiliary word.
         // Note: AUTOPILOT_QUESTION_START already excludes "do use/check/fix..." which are imperatives.
         const endsWithQuestion = /\?[ \t]*$/.test(parenContent);
-        const startsWithQuestion = AUTOPILOT_QUESTION_START.test('(' + parenContent);
+        const parenHead = creation ? parenContent.replace(AUTOPILOT_CREATION_INTRO, '') : parenContent;
+        const startsWithQuestion = AUTOPILOT_QUESTION_START.test('(' + parenHead);
         if (endsWithQuestion || startsWithQuestion) {
           return false; // Reject: keyword is in a true question
         }

@@ -131,6 +131,7 @@ const COMMANDS = [
   'Build me a CLI: should it support local files?',
   'When you are ready, build me a CLI for invoices.',
   'When ready build me a CLI for invoices.',
+  'Implement this request: "When ready build me a CLI for invoices."',
   '- When you are ready, build me a CLI for invoices.',
   '1. What I need is for you to build me a CLI for invoices.',
   'What I need is for you to build me a CLI for invoices.',
