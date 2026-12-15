@@ -103,16 +103,16 @@ function stubUsage200(httpsRequest: ReturnType<typeof vi.fn>): void {
   });
 }
 
-/** Answer the next https.request with a rate-limit response. */
-function stubUsage429(httpsRequest: ReturnType<typeof vi.fn>): void {
+function stubUsageError(httpsRequest: ReturnType<typeof vi.fn>, status: 403 | 429): void {
   httpsRequest.mockImplementationOnce((_options: unknown, callback: (res: unknown) => void) => {
     const req = new EventEmitter() as EventEmitter & { end: () => void; destroy: () => void };
     req.destroy = vi.fn();
     req.end = () => {
       const res = new EventEmitter() as EventEmitter & { statusCode?: number };
-      res.statusCode = 429;
+      res.statusCode = status;
       callback(res);
-      res.emit('data', JSON.stringify({ error: { type: 'rate_limit_error' } }));
+      const type = status === 403 ? 'permission_error' : 'rate_limit_error';
+      res.emit('data', JSON.stringify({ error: { type } }));
       res.emit('end');
     };
     return req;
@@ -152,7 +152,7 @@ describe('buildUserAgent', () => {
   });
 });
 
-describe('GET /api/oauth/usage request headers', () => {
+describe('GET /api/oauth/usage requests', () => {
   let httpsModule: { default: { request: ReturnType<typeof vi.fn> } };
   const originalEnv = process.env;
 
@@ -212,6 +212,17 @@ describe('GET /api/oauth/usage request headers', () => {
     expect('User-Agent' in headers).toBe(false);
   });
 
+  it('returns no usage on 403 without probing /v1/messages', async () => {
+    const { request } = httpsModule.default;
+    stubUsageError(request, 403);
+
+    const result = await getUsage({ clientVersion: '2.1.232' });
+
+    expect(request).toHaveBeenCalledTimes(1);
+    expect(request.mock.calls[0][0]).toMatchObject({ method: 'GET', path: '/api/oauth/usage' });
+    expect(result).toEqual({ rateLimits: null, error: 'network' });
+  });
+
   it('does not let an anonymous 429 suppress a concurrent versioned request', async () => {
     const cacheFiles = new Map<string, string>();
     vi.mocked(fs.existsSync).mockImplementation(
@@ -225,7 +236,7 @@ describe('GET /api/oauth/usage request headers', () => {
       cacheFiles.set(String(p), String(content));
     });
 
-    stubUsage429(httpsModule.default.request);
+    stubUsageError(httpsModule.default.request, 429);
     stubUsage200(httpsModule.default.request);
 
     const [, versioned] = await Promise.all([
@@ -254,8 +265,8 @@ describe('GET /api/oauth/usage request headers', () => {
       cacheFiles.set(String(p), String(content));
     });
 
-    stubUsage429(httpsModule.default.request);
-    stubUsage429(httpsModule.default.request);
+    stubUsageError(httpsModule.default.request, 429);
+    stubUsageError(httpsModule.default.request, 429);
 
     await Promise.all([
       getUsage({ clientVersion: '2.1.232' }),
