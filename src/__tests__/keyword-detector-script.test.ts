@@ -354,6 +354,7 @@ describe('keyword-detector.mjs mode-message dispatch', () => {
     'What I need is for you to build me a CLI for invoices.',
     '- When you are ready, build me a CLI for invoices.',
     '1. What I need is for you to build me a CLI for invoices.',
+    'Where possible, build me a CLI for invoices.',
     'Based on commit abc1234 build me a CLI for invoices.',
   ])('activates autopilot for the creation request "%s" in both shipped hooks', (prompt) => {
     for (const detectorPath of [SCRIPT_PATH, TEMPLATE_PATH]) {
@@ -365,6 +366,7 @@ describe('keyword-detector.mjs mode-message dispatch', () => {
   it.each([
     'When you are ready, should I build me a CLI for invoices',
     'When do I build me a CLI for invoices?',
+    'Where possible, should I build me a CLI for invoices?',
   ])('keeps the conditional question "%s" out of autopilot in both shipped hooks', (prompt) => {
     for (const detectorPath of [SCRIPT_PATH, TEMPLATE_PATH]) {
       const output = runKeywordDetector(prompt, process.cwd(), 'session-5417-conditional-question', {}, detectorPath);
