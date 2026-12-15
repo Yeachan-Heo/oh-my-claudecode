@@ -23,7 +23,8 @@ function requireObject(value) {
 }
 requireObject(settings);
 if (action === 'teams') {
-  settings.env ??= {};
+  // Matches the former jq `.env // {}`, which treated false as missing just like null.
+  if (settings.env == null || settings.env === false) settings.env = {};
   requireObject(settings.env);
   settings.env = { ...settings.env, CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS: '1' };
 } else if (action === 'display') {

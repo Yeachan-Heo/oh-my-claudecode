@@ -428,12 +428,14 @@ describe("setup phases drift enforcement (issue #3871)", () => {
         teammateMode: action === "teams" ? "auto" : "tmux",
         other: JSON.parse(`[${numbers}]`),
       });
-      writeFileSync(file, '{"env":null,"keep":true}');
-      const nullable = run();
-      expect(nullable.status, nullable.stderr).toBe(0);
-      expect(JSON.parse(readFileSync(file, "utf8"))).toEqual(action === "teams"
-        ? { env: { CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS: "1" }, keep: true }
-        : { env: null, keep: true, teammateMode: "tmux" });
+      for (const absent of ["null", "false"]) {
+        writeFileSync(file, `{"env":${absent},"keep":true}`);
+        const nullable = run();
+        expect(nullable.status, nullable.stderr).toBe(0);
+        expect(JSON.parse(readFileSync(file, "utf8"))).toEqual(action === "teams"
+          ? { env: { CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS: "1" }, keep: true }
+          : { env: JSON.parse(absent), keep: true, teammateMode: "tmux" });
+      }
       for (const invalid of ["{\r\n", "[]", ...(action === "teams" ? ['{"env":42}'] : [])]) {
         writeFileSync(file, invalid);
         expect(run().status).toBe(1);
