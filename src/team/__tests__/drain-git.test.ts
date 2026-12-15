@@ -429,7 +429,10 @@ describe('Team drain Git operations', () => {
       // scaling the blocking delay with the deadline so they must still time out.
       const slowStartup = nested || step === 'merge'
         || step === 'merge checkout oversized names' || step === 'merge checkout refresh';
-      const budget = process.platform === 'win32' ? (slowStartup ? 8000 : 5000) : 1000;
+      // Leave a full second for POSIX Git startup after the delayed fetch.
+      // Spending 60% on fetch still puts a fresh merge timeout past the 1.4x bound.
+      const posixBudget = step === 'merge' ? 2500 : 1000;
+      const budget = process.platform === 'win32' ? (slowStartup ? 8000 : 5000) : posixBudget;
       config.drainTimeoutMs = budget;
       // Keep checkout bytes independent of Git for Windows' default conversion.
       git(repoRoot, 'config', 'core.autocrlf', 'false');
@@ -561,7 +564,7 @@ describe('Team drain Git operations', () => {
       } else {
         writeFileSync(pidFile + '.upload', [
           '#!/bin/sh',
-          step === 'fetch' ? slow : 'sleep 0.6',
+          step === 'fetch' ? slow : `sleep ${process.platform === 'win32' ? 0.6 : budget * 0.6 / 1000}`,
           'exec git-upload-pack "$@"',
           '',
         ].join('\n'), { mode: 0o755 });
