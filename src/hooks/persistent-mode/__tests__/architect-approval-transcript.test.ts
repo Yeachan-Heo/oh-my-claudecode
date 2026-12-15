@@ -261,6 +261,83 @@ describe('Ralph architect approval via the Stop payload transcript', () => {
     expect(result.shouldBlock).toBe(true);
   });
 
+  /** A reviewer whose report Claude Code delivers as a message of its own. */
+  function handbackTurn(
+    background: boolean,
+    report: string,
+    { handback = 'send', resultText = 'The report was handed back.', origin = {} }:
+      { handback?: string; resultText?: string; origin?: Record<string, unknown> } = {},
+  ): unknown[] {
+    const stamped = {
+      kind: 'peer',
+      from: 'reviewer',
+      senderTaskId: 'agent-review',
+      handback: true,
+      handbackReportText: report,
+      ...origin,
+    };
+    const [spawn] = reviewerTurn('unused', 'unused', 'Agent');
+    const result = (toolUseResult: Record<string, unknown>, text: string) => ({
+      type: 'user',
+      timestamp: '2026-04-13T12:00:05.000Z',
+      toolUseResult: { agentId: 'agent-review', ...toolUseResult },
+      message: {
+        role: 'user',
+        content: [{ type: 'tool_result', tool_use_id: 'toolu-review', content: [{ type: 'text', text }] }],
+      },
+    });
+    return background
+      ? [
+          spawn,
+          result({ status: 'async_launched', isAsync: true }, 'Async agent launched successfully.'),
+          { type: 'user', timestamp: '2026-04-13T12:05:00.000Z', origin: stamped, message: { role: 'user', content: report } },
+        ]
+      : [
+          spawn,
+          result({ status: 'completed', handback }, resultText),
+          { type: 'attachment', timestamp: '2026-04-13T12:00:06.000Z', attachment: { type: 'queued_command', origin: stamped } },
+        ];
+  }
+
+  const approvalFor = (requestId: string, storyId = 'US-001') =>
+    `<ralph-approved critic="architect" request-id="${requestId}" story-id="${storyId}">VERIFIED_COMPLETE</ralph-approved>`;
+
+  it.each([
+    ['foreground', false],
+    ['background', true],
+  ])('binds an approval a %s reviewer hands back', async (name, background) => {
+    const sessionId = `ralph-handback-${name}`;
+    prepare(sessionId, 'US-001', 'request-handback');
+    const transcriptPath = writeProjectTranscript(sessionId, handbackTurn(background, approvalFor('request-handback')));
+
+    await checkPersistentModes(sessionId, testDir, { transcript_path: transcriptPath });
+
+    expect(storyVerified(sessionId, 'US-001')).toBe(true);
+  });
+
+  it.each([
+    ['flagged', approvalFor('request-handback'), { handback: 'flagged', resultText: approvalFor('request-handback'), origin: { flagged: true } }],
+    ['withheld', 'The report was withheld.', { handback: 'withheld', resultText: approvalFor('request-handback') }],
+    ['noted', approvalFor('request-handback'), { origin: { handbackNote: 'SECURITY WARNING' } }],
+    ['other-agent', approvalFor('request-handback'), { origin: { senderTaskId: 'agent-executor' } }],
+    ['other-request', approvalFor('request-earlier'), {}],
+    ['other-story', approvalFor('request-handback', 'US-002'), {}],
+  ])('does not bind an approval from a %s hand-back', async (name, report, options) => {
+    for (const background of [false, true]) {
+      const sessionId = `ralph-handback-${name}-${background}`;
+      prepare(sessionId, 'US-001', 'request-handback');
+      const transcriptPath = writeProjectTranscript(
+        sessionId,
+        handbackTurn(background, report, options),
+      );
+
+      const result = await checkPersistentModes(sessionId, testDir, { transcript_path: transcriptPath });
+
+      expect(storyVerified(sessionId, 'US-001')).toBe(false);
+      expect(result.shouldBlock).toBe(true);
+    }
+  });
+
   it('still reads the legacy messages.json path when no transcript_path is supplied', async () => {
     const sessionId = 'ralph-legacy-path';
     const storyId = 'US-001';
@@ -322,6 +399,22 @@ describe('Ralph architect approval via the Stop payload transcript', () => {
     await checkPersistentModes(sessionId, testDir, { transcript_path: transcriptPath });
 
     expect(storyPasses(sessionId, storyId)).toBe(false);
+  });
+
+  it.each([
+    ['this request', 'request-handback', true],
+    ['an earlier request', 'request-earlier', false],
+  ])('applies a handed-back rejection only when it names this request: %s', async (_name, named, applied) => {
+    const sessionId = `ralph-handback-rejection-${named}`;
+    prepare(sessionId, 'US-001', 'request-handback', '2026-04-13T11:00:00.000Z');
+    const transcriptPath = writeProjectTranscript(
+      sessionId,
+      handbackTurn(true, `Architect: issues found, the tests are missing (${named}).`),
+    );
+
+    await checkPersistentModes(sessionId, testDir, { transcript_path: transcriptPath });
+
+    expect(storyPasses(sessionId, 'US-001')).toBe(!applied);
   });
 
   it('ignores a rejection left over from an earlier story', async () => {

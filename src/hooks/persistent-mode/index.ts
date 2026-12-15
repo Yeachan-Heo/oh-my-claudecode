@@ -893,16 +893,33 @@ type TranscriptContentBlock = {
   content?: unknown;
 };
 
+/** Who sent a message that arrived on its own, as Claude Code stamps it. */
+type TranscriptMessageOrigin = {
+  handback?: boolean;
+  senderTaskId?: string;
+  handbackReportText?: string;
+  handbackNote?: string;
+  flagged?: unknown;
+};
+
 type TranscriptApprovalEntry = {
   timestamp?: string;
   message?: {
     content?: TranscriptContentBlock[] | string;
   };
+  toolUseResult?: {
+    agentId?: string;
+    handback?: string;
+  };
+  origin?: TranscriptMessageOrigin;
+  attachment?: {
+    origin?: TranscriptMessageOrigin;
+  };
 };
 
 type ReviewerApprovalPath = 'architect' | 'critic' | 'codex';
 
-/** One reviewer-authored tool result, with the transcript time it landed. */
+/** One reviewer-authored tool result or hand-back, with the transcript time it landed. */
 type ReviewerOutput = {
   text: string;
   at: number | null;
@@ -912,10 +929,11 @@ const REVIEWER_TASK_TOOL_NAMES = new Set(['Task', 'proxy_Task', 'Agent']);
 const REVIEWER_COMMAND_TOOL_NAMES = new Set(['Bash', 'proxy_Bash']);
 /**
  * Cheap line filter before JSON.parse. Reviewer attribution needs a Task
- * tool_use, a codex command, or the tool_result that answers one; everything
- * else in a multi-megabyte transcript is skipped without parsing.
+ * tool_use, a codex command, the tool_result that answers one, or the message
+ * that hands a subagent's report back; everything else in a multi-megabyte
+ * transcript is skipped without parsing.
  */
-const REVIEWER_LINE_HINTS = ['"tool_result"', '"subagent_type"', '--agent-prompt'];
+const REVIEWER_LINE_HINTS = ['"tool_result"', '"subagent_type"', '--agent-prompt', '"handbackReportText"'];
 
 function normalizeReviewerPath(subagentType: unknown): ReviewerApprovalPath | null {
   if (typeof subagentType !== 'string') {
@@ -999,6 +1017,7 @@ function collectReviewerOutputs(
   }
 
   const reviewerToolUses = new Map<string, ReviewerApprovalPath>();
+  const reviewerAgentIds = new Set<string>();
   const outputs: ReviewerOutput[] = [];
 
   for (const line of splitTranscriptLines(transcriptPath, content, maxBytes)) {
@@ -1013,13 +1032,33 @@ function collectReviewerOutputs(
       continue;
     }
 
+    const parsedAt = typeof entry.timestamp === 'string' ? Date.parse(entry.timestamp) : NaN;
+    const at = Number.isFinite(parsedAt) ? parsedAt : null;
+
+    // A hand-back arrives as its own message, whose origin Claude Code stamps.
+    // A flag or a note there means its safety review did not pass the report.
+    // Only a report naming this request counts, never a late one on another.
+    const origin = entry.attachment?.origin ?? entry.origin;
+    if (origin?.handback === true) {
+      const text = origin.handbackReportText;
+      if (
+        !('flagged' in origin) &&
+        !origin.handbackNote &&
+        origin.senderTaskId &&
+        reviewerAgentIds.has(origin.senderTaskId) &&
+        verificationState?.request_id &&
+        typeof text === 'string' &&
+        text.includes(verificationState.request_id)
+      ) {
+        outputs.push({ text, at });
+      }
+      continue;
+    }
+
     const blocks = entry.message?.content;
     if (!Array.isArray(blocks)) {
       continue;
     }
-
-    const parsedAt = typeof entry.timestamp === 'string' ? Date.parse(entry.timestamp) : NaN;
-    const at = Number.isFinite(parsedAt) ? parsedAt : null;
 
     for (const block of blocks) {
       if (block?.type === 'tool_use' && block.id && block.name) {
@@ -1046,6 +1085,14 @@ function collectReviewerOutputs(
       }
 
       if (!reviewerToolUses.has(block.tool_use_id)) {
+        continue;
+      }
+
+      if (entry.toolUseResult?.agentId) {
+        reviewerAgentIds.add(entry.toolUseResult.agentId);
+      }
+      // Handed back: read from its own message above, never from this result.
+      if (entry.toolUseResult?.handback) {
         continue;
       }
 
