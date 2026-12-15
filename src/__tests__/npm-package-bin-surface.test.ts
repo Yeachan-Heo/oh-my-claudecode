@@ -227,10 +227,27 @@ describe("npm package bin surface regression", () => {
     expect(packedFiles.has("bridge/run-mcp-server.sh")).toBe(true);
   });
 
+  it("packs no compiled tests, source maps, or statechart test corpus", () => {
+    const forbidden = [...packedPackageFixture.files].filter(
+      (file) =>
+        file.includes("__tests__/") ||
+        file.includes(".test.") ||
+        file.endsWith(".map") ||
+        file.startsWith("skills/statechart/scripts/test/"),
+    );
+
+    expect(forbidden).toEqual([]);
+  });
+
   it("keeps the rebuilt plugin runtime closure as a byte-identical npm package subset", () => {
     // Validate the committed plugin independently. Its dist directory can still
     // contain modules retired since the last release on dev.
     collectPluginRuntimeClosure(committedSnapshotCache!);
+    // The index can still contain last release's outputs for deleted sources.
+    // Use the clean prepack build (not the tarball) as the expected dist tree.
+    const snapshotDist = join(committedSnapshotCache!, "dist");
+    rmSync(snapshotDist, { recursive: true, force: true });
+    cpSync(join(packWorkspaceCache!, "dist"), snapshotDist, { recursive: true });
     const surface = collectPluginRuntimeClosure(
       packWorkspaceCache!,
     ) as PluginShippingSurface;

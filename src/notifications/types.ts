@@ -12,7 +12,6 @@ export type VerbosityLevel = "verbose" | "agent" | "session" | "minimal";
 /** Events that can trigger notifications */
 export type NotificationEvent =
   | "session-start"
-  | "session-stop"
   | "session-end"
   | "session-idle"
   | "ask-user-question"
@@ -159,6 +158,7 @@ export interface NotificationConfig {
   /** Per-event configuration */
   events?: {
     "session-start"?: EventNotificationConfig;
+    /** Legacy key: no runtime path emits this event; still read to start the reply listener */
     "session-stop"?: EventNotificationConfig;
     "session-end"?: EventNotificationConfig;
     "session-idle"?: EventNotificationConfig;

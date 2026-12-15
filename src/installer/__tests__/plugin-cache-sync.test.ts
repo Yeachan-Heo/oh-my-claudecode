@@ -14,6 +14,7 @@ function writePayloadTree(root: string, version = '9.9.9-test'): void {
   mkdirSync(root, { recursive: true });
   writeFile(join(root, 'dist', 'lib', 'worktree-paths.js'), 'export const test = true;\n');
   writeFile(join(root, 'dist', 'hooks', 'skill-bridge.cjs'), 'console.log("skill bridge");\n');
+  writeFile(join(root, 'bin', 'omc'), "import '../bridge/cli.cjs';\n");
   writeFile(join(root, 'bridge', 'cli.cjs'), 'console.log("bridge");\n');
   writeFile(join(root, 'bridge', 'claude-md-coordinator.cjs'), 'console.log("CLAUDE.md coordinator");\n');
   writeFile(join(root, 'hooks', 'hooks.json'), '{}\n');
@@ -248,13 +249,11 @@ describe('syncInstalledPluginPayload', () => {
     expect(installer.hasPluginProvidedAgentFiles()).toBe(false);
   });
 
-  it('rejects partial command and manifest-declared skill surfaces', async () => {
+  it('rejects a manifest-declared skill surface that is missing', async () => {
     const configDir = process.env.CLAUDE_CONFIG_DIR as string;
     const cacheRoot = join(configDir, 'plugins', 'cache', 'omc', 'oh-my-claudecode', '4.14.4');
 
     writePayloadTree(cacheRoot, '4.14.4');
-    rmSync(join(cacheRoot, 'commands', 'omc-setup.md'), { force: true });
-    writeFile(join(cacheRoot, 'commands', 'unrelated.md'), '# unrelated\n');
     rmSync(join(cacheRoot, 'skills', 'plan'), { recursive: true, force: true });
     mkdirSync(join(configDir, 'plugins'), { recursive: true });
     writeFileSync(
@@ -272,7 +271,6 @@ describe('syncInstalledPluginPayload', () => {
 
     expect(validation.valid).toBe(false);
     expect(validation.errors).toEqual(expect.arrayContaining([
-      'Missing required plugin command file: commands/omc-setup.md',
       'Missing required plugin skill definitions in skills/',
       'Missing declared plugin skill file: skills/plan/SKILL.md',
     ]));
@@ -298,6 +296,20 @@ describe('syncInstalledPluginPayload', () => {
       'Invalid plugin manifest: .claude-plugin/plugin.json commands must be a non-empty relative path',
       'Invalid plugin manifest: .claude-plugin/plugin.json skills must be a non-empty array',
     ]));
+  });
+
+  it('accepts a plugin manifest without a skills list when the skill tree is present', async () => {
+    const configDir = process.env.CLAUDE_CONFIG_DIR as string;
+    const cacheRoot = join(configDir, 'plugins', 'cache', 'omc', 'oh-my-claudecode', '4.14.4');
+
+    writePayloadTree(cacheRoot, '4.14.4');
+    writeFileSync(join(cacheRoot, '.claude-plugin', 'plugin.json'), JSON.stringify({
+      name: 'oh-my-claudecode',
+      commands: './commands/',
+    }));
+
+    const installer = await freshInstaller();
+    expect(installer.validatePluginCachePayload(cacheRoot)).toEqual({ valid: true, errors: [] });
   });
 
   it('rejects manifest-declared skill paths that escape the plugin root', async () => {
@@ -327,8 +339,6 @@ describe('syncInstalledPluginPayload', () => {
     mkdirSync(join(cacheRoot, 'dist', 'hooks', 'skill-bridge.cjs'), { recursive: true });
     rmSync(join(cacheRoot, 'bridge', 'claude-md-coordinator.cjs'), { force: true });
     mkdirSync(join(cacheRoot, 'bridge', 'claude-md-coordinator.cjs'), { recursive: true });
-    rmSync(join(cacheRoot, 'commands', 'omc-setup.md'), { force: true });
-    mkdirSync(join(cacheRoot, 'commands', 'omc-setup.md'), { recursive: true });
     rmSync(join(cacheRoot, 'skills', 'plan', 'SKILL.md'), { force: true });
     mkdirSync(join(cacheRoot, 'skills', 'plan', 'SKILL.md'), { recursive: true });
 
@@ -339,7 +349,6 @@ describe('syncInstalledPluginPayload', () => {
     expect(validation.errors).toEqual(expect.arrayContaining([
       'Missing required plugin payload file: dist/hooks/skill-bridge.cjs',
       'Missing required plugin payload file: bridge/claude-md-coordinator.cjs',
-      'Missing required plugin command file: commands/omc-setup.md',
       'Missing declared plugin skill file: skills/plan/SKILL.md',
     ]));
   });
