@@ -1,4 +1,7 @@
 import { readFileSync, writeFileSync } from 'node:fs';
+import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
+
+hardenWindowsExeSearch();
 
 const [input, output, mode] = process.argv.slice(2);
 const source = readFileSync(input, 'utf8').replace(/^\uFEFF/, '');
