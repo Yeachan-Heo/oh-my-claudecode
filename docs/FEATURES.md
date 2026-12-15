@@ -6,13 +6,12 @@
 1. [Notepad Wisdom System](#notepad-wisdom-system)
 2. [Delegation Categories](#delegation-categories)
 3. [Directory Diagnostics](#directory-diagnostics)
-4. [Dynamic Prompt Generation](#dynamic-prompt-generation)
-5. [Agent Templates](#agent-templates)
-6. [Autopilot](#autopilot)
-7. [lookout](#lookout)
-8. [Task List](#task-list)
-9. [Team Task Escalation Marker](#team-task-escalation-marker)
-10. [Provider Session Slots and the Pool Hold](#provider-session-slots-and-the-pool-hold)
+4. [Agent Templates](#agent-templates)
+5. [Autopilot](#autopilot)
+6. [lookout](#lookout)
+7. [Task List](#task-list)
+8. [Team Task Escalation Marker](#team-task-escalation-marker)
+9. [Provider Session Slots and the Pool Hold](#provider-session-slots-and-the-pool-hold)
 
 ---
 
@@ -211,59 +210,6 @@ if (!result.success) {
 }
 
 console.log('Build quality check passed!');
-```
-
----
-
-## Dynamic Prompt Generation
-
-Generate orchestrator prompts dynamically from agent metadata. Adding a new agent to `definitions.ts` automatically includes it in generated prompts.
-
-### Core Functions
-
-```typescript
-// Generate full orchestrator prompt
-generateOrchestratorPrompt(agents: AgentConfig[], options?: GeneratorOptions): string
-
-// Convert definitions to configs
-convertDefinitionsToConfigs(definitions: Record<string, {...}>): AgentConfig[]
-
-// Individual section builders
-buildHeader(): string
-buildAgentRegistry(agents: AgentConfig[]): string
-buildTriggerTable(agents: AgentConfig[]): string
-buildToolSelectionSection(agents: AgentConfig[]): string
-buildDelegationMatrix(agents: AgentConfig[]): string
-buildOrchestrationPrinciples(): string
-buildWorkflow(): string
-buildCriticalRules(): string
-buildCompletionChecklist(): string
-```
-
-### Types
-
-```typescript
-export interface GeneratorOptions {
-  includeAgents?: boolean;
-  includeTriggers?: boolean;
-  includeTools?: boolean;
-  includeDelegationTable?: boolean;
-  includePrinciples?: boolean;
-  includeWorkflow?: boolean;
-  includeRules?: boolean;
-  includeChecklist?: boolean;
-}
-```
-
-### Usage Example
-
-```typescript
-import { getAgentDefinitions } from '@/agents/definitions';
-import { generateOrchestratorPrompt, convertDefinitionsToConfigs } from '@/agents/prompt-generator';
-
-const definitions = getAgentDefinitions();
-const agents = convertDefinitionsToConfigs(definitions);
-const prompt = generateOrchestratorPrompt(agents);
 ```
 
 ---
