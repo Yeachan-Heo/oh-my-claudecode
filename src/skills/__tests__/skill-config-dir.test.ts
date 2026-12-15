@@ -143,7 +143,7 @@ describe('skill markdown prose must not use raw ~/.claude (Contract 6, issue #21
   const KNOWN_VIOLATION_BASELINE: Record<string, number> = {
     'skills/cancel/SKILL.md': 4,
     'skills/configure-notifications/SKILL.md': 5,
-    'skills/hud/SKILL.md': 8,
+    'skills/hud/SKILL.md': 5,
     'skills/omc-doctor/SKILL.md': 7,
     'skills/omc-setup/SKILL.md': 5,
     'skills/omc-setup/phases/01-install-claude-md.md': 4,

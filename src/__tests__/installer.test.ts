@@ -138,7 +138,7 @@ describe('Installer Constants', () => {
         'debugger.md': 'sonnet',
         'verifier.md': 'sonnet',
         'test-engineer.md': 'sonnet',
-        'security-reviewer.md': 'opus',
+        'security-reviewer.md': 'sonnet',
         'git-master.md': 'sonnet',
       };
 
@@ -653,11 +653,11 @@ describe('Installer Constants', () => {
   });
 
   describe('Hook Scripts Installation (#2185 regression)', () => {
-    it('should have all required lib files in templates/hooks/lib', () => {
-      const templatesLibDir = join(getPackageDir(), 'templates', 'hooks', 'lib');
-      expect(existsSync(templatesLibDir)).toBe(true);
+    it('should have all required shared lib files in scripts/lib', () => {
+      const scriptsLibDir = join(getPackageDir(), 'scripts', 'lib');
+      expect(existsSync(scriptsLibDir)).toBe(true);
 
-      const libFiles = readdirSync(templatesLibDir);
+      const libFiles = readdirSync(scriptsLibDir);
 
       // Required lib files that must be present
       const requiredFiles = ['stdin.mjs', 'atomic-write.mjs', 'config-dir.mjs', 'state-root.mjs', 'model-routing-override-message.mjs', 'bounded-git-timeout.mjs', 'utf8-bom.mjs'];
