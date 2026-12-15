@@ -244,13 +244,17 @@ function isUnderspecifiedForRalphGate(text) {
 }
 
 // Only ralph triggers this gate, but no execution mode may survive the redirect.
-function applyRalphRalplanGate(matches, text) {
+function applyRalphRalplanGate(matches, text, disabledKeywords) {
   if (!matches.some(m => m.name === 'ralph')) return null;
   if (matches.some(m => m.name === 'cancel' || m.name === 'ralplan')) return null;
   if (!isUnderspecifiedForRalphGate(text)) return null;
+  // Without planning, defer editing workflows too rather than executing them directly.
+  if (disabledKeywords.has('ralplan')) {
+    return { matches: [], note: '[RALPLAN GATE] Planning is disabled. Add a concrete file, issue, or symbol to scope the task.' };
+  }
   const gated = matches.filter(m => EXECUTION_GATE_KEYWORDS.has(m.name)).map(m => m.name);
   const kept = matches.filter(m => !EXECUTION_GATE_KEYWORDS.has(m.name));
-  return { matches: [...kept, { name: 'ralplan', args: '' }], note: ralphGateNote(gated) };
+  return { matches: [{ name: 'ralplan', args: '' }, ...kept], note: ralphGateNote(gated) };
 }
 
 function isExplicitAskSlashInvocation(prompt) {
@@ -2453,7 +2457,7 @@ async function main() {
     // RALPLAN gate (issue #997), applied before task-size suppression as in the TypeScript
     // bridge: an underspecified ralph prompt is redirected to ralplan, and the heavy-mode
     // suppression below is skipped because the task is planned, not executed.
-    const ralphGated = applyRalphRalplanGate(resolved, removeCodeBlocksForRalphGate(prompt));
+    const ralphGated = applyRalphRalplanGate(resolved, removeCodeBlocksForRalphGate(prompt), disabledKeywords);
     if (ralphGated) {
       resolved = ralphGated.matches;
       taskSizeNotes.push(`${ralphGated.note}\n\n`);

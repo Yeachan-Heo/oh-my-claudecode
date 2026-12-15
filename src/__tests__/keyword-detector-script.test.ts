@@ -1795,12 +1795,16 @@ describe('keyword-detector script: ralph RALPLAN gate (issue #997)', () => {
     return existsSync(join(cwd, '.omc', 'state', 'sessions', sessionId, 'ralph-state.json'));
   }
 
-  function detectInFreshRepo(prompt: string, sessionId: string) {
+  function detectInFreshRepo(prompt: string, sessionId: string, disabled: string[] = []) {
     const cwd = mkdtempSync(join(tmpdir(), 'keyword-detector-ralph-gate-'));
     try {
       execFileSync('git', ['init', '--quiet'], { cwd, stdio: 'pipe' });
+      if (disabled.length) {
+        mkdirSync(join(cwd, '.claude'));
+        writeFileSync(join(cwd, '.claude', 'omc.jsonc'), JSON.stringify({ keywordDetector: { disabled } }));
+      }
       const context = runKeywordDetector(prompt, cwd, sessionId).hookSpecificOutput?.additionalContext ?? '';
-      return { context, ralphState: ralphStatePresent(cwd, sessionId) };
+      return { context, ralphState: ralphStatePresent(cwd, sessionId), ralplanState: existsSync(getRalplanStatePath(cwd, sessionId)) };
     } finally {
       rmSync(cwd, { recursive: true, force: true });
     }
@@ -1821,6 +1825,19 @@ describe('keyword-detector script: ralph RALPLAN gate (issue #997)', () => {
     expect(context).toContain('[MAGIC KEYWORD: RALPLAN]');
     expect(context).toContain('[RALPLAN GATE] Redirecting ralph, autopilot → ralplan for scoping.');
     expect(ralphState).toBe(false);
+  });
+
+  it('plans before invoking the retained cleanup workflow', () => {
+    const { context } = detectInFreshRepo('/ralph cleanup the unused code', 'session-gate-cleanup');
+    expect(context).toContain('[MAGIC KEYWORDS DETECTED: RALPLAN, AI-SLOP-CLEANER]');
+  });
+
+  it.each(['ralph fix this', '/ralph cleanup the unused code'])('respects disabled ralplan without executing %s', (prompt) => {
+    const result = detectInFreshRepo(prompt, 'session-gate-disabled', ['ralplan']);
+    expect(result.context).not.toContain('MAGIC KEYWORD');
+    expect(result.context).not.toContain('Redirecting');
+    expect(result.ralphState).toBe(false);
+    expect(result.ralplanState).toBe(false);
   });
 
   it('keeps ralph for a well-specified ralph: prompt', () => {
