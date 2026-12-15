@@ -55,12 +55,8 @@ const expectedDivergences: Record<string, (script: unknown, dispatcher: unknown)
   // The script routes these prompts directly; the dispatcher requires scoping.
   'keyword-detector: ralph keyword': directVsGated('ralph'),
   'keyword-detector: autopilot keyword': directVsGated('autopilot'),
-  // The dispatcher appends one extra newline after the think-mode separator.
-  'keyword-detector: ultrathink keyword': (script, dispatcher) => {
-    expect(script).toStrictEqual(contextOutput(expect.stringMatching(/^<think-mode>[\s\S]*<\/think-mode>\n\n---\n$/)));
-    const { additionalContext } = (script as { hookSpecificOutput: { additionalContext: string } }).hookSpecificOutput;
-    expect(dispatcher).toStrictEqual(contextOutput(`${additionalContext}\n`));
-  },
+  // Since #5430 neither path injects text for ultrathink (Claude Code handles it natively).
+  'keyword-detector: ultrathink keyword': quietOutput,
 };
 
 function makeDirs() {
