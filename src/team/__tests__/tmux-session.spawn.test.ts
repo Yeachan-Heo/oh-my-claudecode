@@ -32,6 +32,7 @@ const strictTmuxIt = supportsStrictTmuxFixture ? it : it.skip;
 const mockedCalls = vi.hoisted(() => ({
   tmuxArgs: [] as string[][],
   cmuxArgs: [] as string[][],
+  cmuxOptions: [] as Array<{ command: string; options: unknown }>,
   paneCapture: '',
   paneStatus: '0 zsh\n',
   echoOnLiteralSend: true,
@@ -70,9 +71,10 @@ vi.mock('child_process', async (importOriginal) => {
     return {} as never;
   });
   const promisifyCustom = Symbol.for('nodejs.util.promisify.custom');
-  (execFileMock as unknown as Record<symbol, unknown>)[promisifyCustom] = async (_cmd: string, args: string[]) => {
+  (execFileMock as unknown as Record<symbol, unknown>)[promisifyCustom] = async (_cmd: string, args: string[], options?: unknown) => {
     mockedCalls.cmuxArgs.push(args);
     const command = args[0] ?? '';
+    mockedCalls.cmuxOptions.push({ command, options });
     const failureIndex = mockedCalls.cmuxFailures.findIndex(failure => failure.command === command);
     if (failureIndex >= 0) {
       const [failure] = mockedCalls.cmuxFailures.splice(failureIndex, 1);
@@ -661,12 +663,26 @@ describe('sendToWorker cmux trust guards', () => {
   beforeEach(() => {
     mockedCalls.tmuxArgs = [];
     mockedCalls.cmuxArgs = [];
+    mockedCalls.cmuxOptions = [];
     mockedCalls.cmuxCaptures = [];
     mockedCalls.cmuxFailOnce = [];
     mockedCalls.cmuxFailures = [];
     vi.unstubAllEnvs();
     vi.stubEnv('TMUX', '');
     vi.stubEnv('CMUX_SURFACE_ID', 'cmux-leader');
+  });
+
+  it('bounds the cmux pane capture so a hung read-screen is killed', async () => {
+    mockedCalls.cmuxCaptures = [''];
+
+    await expect(sendToWorker('cmux:workspace-1', 'surface-worker-1', 'Read inbox.md, execute now.'))
+      .resolves.toBe(false);
+
+    const captures = mockedCalls.cmuxOptions.filter(call => call.command === 'read-screen');
+    expect(captures.length).toBeGreaterThan(0);
+    for (const capture of captures) {
+      expect(capture.options).toEqual(expect.objectContaining({ timeout: 5_000, killSignal: 'SIGKILL' }));
+    }
   });
 
   it('fails closed when the cmux pane capture throws', async () => {

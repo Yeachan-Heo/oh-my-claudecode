@@ -414,7 +414,6 @@ const VALID_VERBOSITY_LEVELS: ReadonlySet<string> = new Set([
 /** Session events allowed at minimal/session verbosity */
 const SESSION_EVENTS: ReadonlySet<NotificationEvent> = new Set([
   "session-start",
-  "session-stop",
   "session-end",
   "session-idle",
   // Approval requests gate a blocked pipeline; like ask-user-question they
@@ -463,7 +462,7 @@ export function getTmuxTailLines(config: NotificationConfig): number {
  * Check if an event is allowed by the given verbosity level.
  *
  * Level matrix:
- * - minimal: session-start, session-stop, session-end, session-idle
+ * - minimal: session-start, session-end, session-idle
  * - session: same as minimal (tmux tail handled separately)
  * - agent:   session events + agent-call
  * - verbose: all events
@@ -676,7 +675,8 @@ export function getEnabledPlatforms(
  * Events checked when resolving reply-capable platform config.
  * Order matters for deterministic fallback when only event-level config exists.
  */
-const REPLY_PLATFORM_EVENTS: NotificationEvent[] = [
+// "session-stop" is a legacy config key only: it is read here, never emitted.
+const REPLY_PLATFORM_EVENTS: (NotificationEvent | "session-stop")[] = [
   "session-start",
   "ask-user-question",
   "session-stop",

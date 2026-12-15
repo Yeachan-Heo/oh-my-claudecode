@@ -221,7 +221,7 @@ describe('Wiki Ingest', () => {
     });
   });
 
-  describe('titles that mix ASCII and other letters', () => {
+  describe('titles with hashed filenames', () => {
     const EXPIRY = 'JWT 만료 정책';
     const ROTATION = 'JWT 서명 키 교체';
 
@@ -257,6 +257,30 @@ describe('Wiki Ingest', () => {
       ingest(`${start} AN 정책`);
       expect(ingest(`${start} C0 정책`).updated).toEqual([]);
       expect(listPages(tempDir)).toHaveLength(2);
+    });
+
+    it('keeps ASCII titles that differ after character 64 in separate pages', () => {
+      const prefix = 'Authentication and authorization rollout strategy for enterprise clients';
+      const first = ingest(`${prefix} staging`);
+      const second = ingest(`${prefix} production`);
+
+      expect(second.created).toHaveLength(1);
+      expect(second.created).not.toEqual(first.created);
+      expect(ingest(`${prefix.toUpperCase()}: STAGING!`).updated).toEqual(first.created);
+      expect(readPage(tempDir, first.created[0])!.content).not.toContain('production');
+    });
+
+    it('keeps a truncated filename for its original title and resolves both links', () => {
+      const prefix = 'a'.repeat(63);
+      const legacy = `${prefix}-.md`;
+      const a = `${prefix} b`;
+      const b = `${prefix} c`;
+      writeLegacyPage(legacy, a);
+
+      expect(ingest(a).updated).toEqual([legacy]);
+      expect(ingest(b).created).toEqual([titleToSlug(b)]);
+      ingest('Hub', `See [[${a}]] and [[${b}]].`);
+      expect(readPage(tempDir, 'hub.md')!.frontmatter.links).toEqual([legacy, titleToSlug(b)]);
     });
 
     it('merges a repeated title into its page', () => {

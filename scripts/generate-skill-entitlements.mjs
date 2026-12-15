@@ -13,7 +13,6 @@ const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const sourcePath = join(root, 'src', 'config', 'builtin-skill-entitlements.json');
 const targets = [
   join(root, 'scripts', 'lib', 'skill-entitlements.mjs'),
-  join(root, 'templates', 'hooks', 'lib', 'skill-entitlements.mjs'),
 ];
 
 function normalizeSkillEntitlements(skills) {

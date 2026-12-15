@@ -349,6 +349,8 @@ export function mergeWorkerBranch(
 /**
  * Merge all completed worker branches for a team.
  * Processes worktrees in order.
+ *
+ * @deprecated No replacement; removal in the next major.
  */
 export function mergeAllWorkerBranches(
   teamName: string,

@@ -3,6 +3,7 @@ import { join } from 'path';
 import { lstat, readFile, readdir } from 'fs/promises';
 import { TASK_ID_SAFE_PATTERN } from '../contracts.js';
 import { createSwallowedErrorLogger } from '../../lib/swallowed-error.js';
+import { taskRecoveryClaimTokenHash } from '../task-recovery-checkpoint.js';
 import type { Dirent } from 'fs';
 import type { TeamTaskStatus } from '../contracts.js';
 import type {
@@ -643,7 +644,13 @@ export async function requeueRecoveredTask(input: RequeueRecoveredTaskInput, dep
     const selected = await deps.selectRecoveryCheckpoint(deps.teamName, task, deps.cwd);
     if (!selected.ok) return { ok: false as const, error: checkpointError(selected.error) };
     const createdAt = new Date().toISOString();
-    const next: TaskRecoveryRequeueSidecar = { schema_version: 1, recovery_id: input.recoveryId, request_id: input.requestId, task_id: task.id, old_task_version: task.version, old_owner: task.owner, old_claim_token: task.claim.token, old_claim_leased_until: task.claim.leased_until, continuation_sequence: selected.checkpoint.sequence, checkpoint_path: selected.path, checkpoint_hash: selected.checkpoint.resume_payload_hash, replacement_worker: input.replacementWorker, replacement_generation: input.replacementGeneration, adoption_token_hash: input.adoptionTokenHash, created_at: createdAt };
+    // A checkpoint of an earlier claim was selected through the task's adoption; adopting this requeue
+    // replaces that adoption record, so the sidecar keeps it, bound to the checkpoint's own claim identity.
+    const adoption = task.recovery_adoption;
+    const adoptedFrom = adoption && (selected.checkpoint.claim_token !== task.claim.token || selected.checkpoint.task_version !== task.version)
+      ? { recovery_id: adoption.recovery_id, continuation_sequence: adoption.continuation_sequence, checkpoint_path: adoption.checkpoint_path, checkpoint_hash: adoption.checkpoint_hash, claim_token_hash: taskRecoveryClaimTokenHash(selected.checkpoint.claim_token), task_version: selected.checkpoint.task_version }
+      : undefined;
+    const next: TaskRecoveryRequeueSidecar = { schema_version: 1, recovery_id: input.recoveryId, request_id: input.requestId, task_id: task.id, old_task_version: task.version, old_owner: task.owner, old_claim_token: task.claim.token, old_claim_leased_until: task.claim.leased_until, continuation_sequence: selected.checkpoint.sequence, checkpoint_path: selected.path, checkpoint_hash: selected.checkpoint.resume_payload_hash, replacement_worker: input.replacementWorker, replacement_generation: input.replacementGeneration, adoption_token_hash: input.adoptionTokenHash, created_at: createdAt, ...(adoptedFrom ? { adopted_from: adoptedFrom } : {}) };
     await deps.writeRecoverySidecar(deps.teamName, input.recoveryId, input.taskId, next, deps.cwd);
     const reservation = reservationFromSidecar(next);
     const updated: TeamTaskV2 = { ...task, status: 'pending', owner: undefined, claim: undefined, version: task.version + 1, recovery_reservation: reservation };
