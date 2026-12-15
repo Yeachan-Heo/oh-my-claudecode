@@ -39,7 +39,7 @@ describe('mode-names ralplan', () => {
 
   it('MODE_NAMES should include RALPLAN', () => {
     // BUG FIX: MODE_NAMES was documented as 'single source of truth' but was
-    // missing RALPLAN which exists in src/constants/names.ts.
+    // missing RALPLAN which exists in src/lib/mode-names.ts.
     expect(MODE_NAMES.RALPLAN).toBe('ralplan');
   });
 

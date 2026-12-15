@@ -29,6 +29,8 @@ const BACKGROUND_TASKS_DIR = join(getClaudeConfigDir(), '.omc', 'background-task
 
 /**
  * Manages background tasks for the OMC system.
+ *
+ * @deprecated No replacement; removal in the next major.
  */
 export class BackgroundManager {
   private tasks: Map<string, BackgroundTask> = new Map();
@@ -544,6 +546,8 @@ let instance: BackgroundManager | undefined;
 
 /**
  * Get the singleton background manager instance
+ *
+ * @deprecated No replacement; removal in the next major.
  */
 export function getBackgroundManager(config?: BackgroundTaskConfig): BackgroundManager {
   if (!instance) {
@@ -554,6 +558,8 @@ export function getBackgroundManager(config?: BackgroundTaskConfig): BackgroundM
 
 /**
  * Reset the singleton (for testing)
+ *
+ * @deprecated No replacement; removal in the next major.
  */
 export function resetBackgroundManager(): void {
   if (instance) {

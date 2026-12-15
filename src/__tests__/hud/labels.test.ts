@@ -37,7 +37,6 @@ function createContext(): HudRenderContext {
     contextPercent: 67,
     modelName: 'claude-sonnet-4-5',
     ralph: { active: true, iteration: 3, maxIterations: 10 },
-    ultrawork: null,
     prd: null,
     autopilot: null,
     activeAgents: [],

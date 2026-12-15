@@ -131,6 +131,7 @@ function extractMessageIndex(text: string): number | undefined {
 
 /**
  * Parse an error to detect if it's a token limit error
+ * @deprecated no replacement; removal in the next major
  */
 export function parseTokenLimitError(
   err: unknown
@@ -296,6 +297,7 @@ export function parseTokenLimitError(
 
 /**
  * Check if text contains a context limit error
+ * @deprecated no replacement; removal in the next major
  */
 export function containsTokenLimitError(text: string): boolean {
   return isTokenLimitError(text);
@@ -389,6 +391,7 @@ function generateRecoveryMessage(
 
 /**
  * Handle context window limit recovery
+ * @deprecated no replacement; removal in the next major
  */
 export function handleContextWindowRecovery(
   sessionId: string,
@@ -425,6 +428,7 @@ export function handleContextWindowRecovery(
 
 /**
  * Check if text contains a context limit error
+ * @deprecated no replacement; removal in the next major
  */
 export function detectContextLimitError(text: string): boolean {
   return containsTokenLimitError(text);
