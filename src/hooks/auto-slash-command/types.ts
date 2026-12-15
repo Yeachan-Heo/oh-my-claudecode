@@ -75,6 +75,8 @@ export interface CommandInfo {
   metadata: CommandMetadata;
   content?: string;
   scope: CommandScope;
+  /** Set only by discovery of the package's bundled skills, never by frontmatter. */
+  bundled?: true;
 }
 
 /**

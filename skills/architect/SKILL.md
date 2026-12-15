@@ -31,18 +31,27 @@ cheapest moment to reject a design is before it has code on it.
 
 ## Workflow
 
-1. **Trace** every system the change touches — entry points, the data each
-   owns, who calls it. Naming a file is not grounding.
-   For a large or contested design, run `arena` instead of steps 2 and 3.
-   Ask for design only, not code. Judge candidates by the criteria in
-   step 3, then resume at step 4 with the chosen shape and the reasons
-   for rejecting alternatives. Otherwise continue with step 2.
-2. **Sketch two structurally distinct shapes** — types, signatures, module
-   boundaries — whole-shape alternatives, not point fixes inside one idea.
-3. **Pick** the shape where each piece of state has one owner, each task has
-   one way to do it, and callers need to know least; tie-break toward the
-   smaller API and cleaner boundary (`minimal-code-discipline`).
-4. **Record the decision**: chosen design, why the loser lost, and an
+1. **Trace and frame**: trace every system the change touches -- entry
+   points, the data each owns, who calls it (naming a file is not grounding)
+   -- then name the problem in one sentence, the consumers of the design, and
+   the invariants it must preserve.
+
+   For a large or contested design, run the `arena` skill instead of
+   sketching alone when the user already invoked `arena` or authorized its
+   spending. Without that explicit authority, keep the local comparison,
+   record that the arena branch did not run, and leave the remaining
+   provider/model/spending choices to the user.
+
+2. **Explore 2-3 competing designs in parallel** -- dispatch
+   `oh-my-claudecode:architect` subagents, each producing: the core types, the module boundary, the API
+   surface, the owner of every piece of mutable state, and how each invariant is preserved. Distinct shapes, not
+   variations of one idea.
+3. **Compare** criterion by criterion: API surface size, boundary clarity,
+   invariant preservation, state ownership (one owner per state item),
+   caller knowledge (one caller-facing way to do each task), migration
+   cost, deletion ease. Tie-break toward the smaller API and cleaner
+   boundary (`minimal-code-discipline`).
+4. **Record the decision**: chosen design, why the losers lost, and an
    accepted-deviations register the implementation will reconcile against
    (each deviation: what changed vs the sketch, and the acceptance source).
 5. **Hand off**: the design and its invariant list travel with the
@@ -57,3 +66,12 @@ cheapest moment to reject a design is before it has code on it.
   reason it lost.
 - Types before wiring; data shapes before functions that move them.
 - The output is a design plus a decision record, never an implementation.
+
+<!-- omc-native-guidance:playbooks:start -->
+## Bundled playbooks
+Catalog: `../map/playbooks/index.json` relative to this skill directory.
+- `--playbook prototype`: read `../map/playbooks/prototype.md` (native owner `architect`).
+Direct Skill invocations must inspect the invocation arguments. A bare `--playbook ID` or `--playbook=ID` selects exactly one listed recipe. Quoted or escaped flags, backtick spans, and text after a bare `--` remain literal task text.
+Read the selected resource as additional instructions before proceeding. Missing, unknown, conflicting, or wrong-owner selections are errors; do not fall back to the ordinary workflow. Without an explicit selector, keep the ordinary skill behavior.
+Selection does not execute a workflow, change state, grant permissions, or provide approval. Preserve the requested scope and any --review restriction.
+<!-- omc-native-guidance:playbooks:end -->
