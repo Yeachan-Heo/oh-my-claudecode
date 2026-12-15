@@ -1655,6 +1655,23 @@ def entry_roles(command):
     return after('-I', '--hook'), after('exec', '--python'), after('--log')
 
 
+def literal_parameter_variants(piece, assigned):
+    """Parameter values that Windows literal recovery can fill in: only the plain forms `$NAME` and `${NAME}` whose
+    value is already known (the settings env, the process env, or an assignment before the word). A default or
+    trimming operator, or a name only the session can give, is left to the unread refusal of the scan."""
+    matches = list(PARAMETER.finditer(piece))
+    if not matches:
+        return [piece]
+    for m in matches:
+        name = m.group(1) or m.group(2)
+        if m.group(3) is not None or m.group(5) is not None or not (name in assigned or name in os.environ):
+            return [piece]
+    try:
+        return parameter_variants(piece, assigned)
+    except ScanIncomplete:
+        return [piece]
+
+
 def windows_literal_entries(command, env, recovered, search=()):
     """Keep literal candidates outside the word that interrupted the scan."""
     tokens = []
@@ -1687,7 +1704,15 @@ def windows_literal_entries(command, env, recovered, search=()):
         items = [v for v in values if isinstance(v, str)] if isinstance(values, (list, tuple)) else ([values] if isinstance(values, str) else [])
         if items:
             assigned[name] = [own_value(name, v) for v in items]
+    pieces = []
     for token in tokens:
+        for piece in literal_pieces(token):
+            pieces.append(piece)
+            if '$' in piece:
+                for variant in literal_parameter_variants(piece, assigned):
+                    if variant != piece:
+                        pieces.append(variant)
+                        pieces.extend(variant.split())
         name, equals, value = token.partition('=')
         if equals and re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', name):
             try:
@@ -1697,19 +1722,6 @@ def windows_literal_entries(command, env, recovered, search=()):
                     values.append(own)
             except Exception:
                 pass
-    pieces = []
-    for token in tokens:
-        for piece in literal_pieces(token):
-            pieces.append(piece)
-            if '$' in piece:
-                try:
-                    variants = parameter_variants(piece, assigned)
-                except ScanIncomplete:
-                    variants = [piece]
-                for variant in variants:
-                    if variant != piece:
-                        pieces.append(variant)
-                        pieces.extend(variant.split())
     words = dict.fromkeys(pieces)
     for word in words:
         for path in dict.fromkeys((msys_drive(word), word)):
