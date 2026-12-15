@@ -2,7 +2,7 @@
 /**
  * Generate deterministic prompt projections for #3705.
  * Canonical source: docs/CLAUDE.md (between OMC markers).
- * Outputs: CLAUDE.md, .github/CLAUDE.md with unified version + digest.
+ * Outputs: CLAUDE.md with version + digest.
  *
  * Determinism: fixed marker framing, version from package.json, LF normalization,
  * and stable ordering. Build fails on stale projections when --verify is set.
@@ -42,7 +42,7 @@ async function main() {
   const digestFor = (content) => createHash('sha256').update(normalizeForDigest(content),'utf8').digest('hex');
   const bodyDigest = createHash('sha256').update(normalizeForDigest(body),'utf8').digest('hex');
   const composedDigest = digestFor(composed);
-  const targets = ['CLAUDE.md','.github/CLAUDE.md'];
+  const targets = ['CLAUDE.md'];
   if (verifyOnly) {
     let ok=true;
     for(const rel of targets){

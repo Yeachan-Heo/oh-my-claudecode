@@ -14,12 +14,7 @@ esac
 if [ -f "$CONFIG_DIR/commands/ralph-loop.md" ]; then
   echo "upgrade-2x"
 elif [ -f "$CONFIG_DIR/.omc-config.json" ]; then
-  node -e '
-    const { setupVersion, setupCompleted, pendingLegacyMigration } = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
-    const legacy = pendingLegacyMigration === true || /^v?[2-4](\.|$)/.test(setupVersion) ||
-      (setupCompleted && (!setupVersion || setupVersion === "unknown"));
-    console.log(legacy ? "legacy-setup" : "standard");
-  ' "$CONFIG_DIR/.omc-config.json"
+  node -e 'const { setupVersion, setupCompleted, pendingLegacyMigration } = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8").replace(/^\uFEFF/, "")); const legacy = pendingLegacyMigration === true || /^v?[2-4](\.|$)/.test(setupVersion) || (setupCompleted && (!setupVersion || setupVersion === "unknown")); console.log(legacy ? "legacy-setup" : "standard");' "$CONFIG_DIR/.omc-config.json"
 else
   echo "standard"
 fi
@@ -82,7 +77,7 @@ That's it! Just use Claude Code normally.
 
 ### Retired in 5.0.0 (older configuration only)
 
-Show this section for `upgrade-2x` or `legacy-setup` from Detect Upgrade, including when the installer already refreshed `setupVersion` but left migration pending. Skip it for `standard`.
+Show this section for `upgrade-2x` or `legacy-setup` from the Detect Upgrade output (`legacy-setup` covers any persisted `setupVersion` 2.x-4.x, so 4.x users see it, and includes migration the installer left pending). Skip it for `standard`.
 
 The following commands and keywords were removed in 5.0.0 and are not aliased:
 /ultrawork, /ultraqa, /ultrapilot, /swarm, /pipeline, /merge-readiness,
