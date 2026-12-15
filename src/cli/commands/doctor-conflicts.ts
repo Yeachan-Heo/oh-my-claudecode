@@ -620,6 +620,7 @@ export function checkConfigIssues(): ConflictReport['configIssues'] {
       'agentTiers',
       'setupCompleted',
       'setupVersion',
+      'pendingLegacyMigration',
       'stopHookCallbacks',
       'notifications',
       'notificationProfiles',

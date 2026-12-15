@@ -84,6 +84,5 @@ If cron is used:
 <Execution_Policy>
 - Do not hand execution back to `omc autoresearch`
 - Do not create multi-mission orchestration
-- Prefer reusing `src/autoresearch/*` runtime/schema helpers where they already match the stricter contract
 - Keep logs useful to humans, not only machines
 </Execution_Policy>
