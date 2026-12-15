@@ -5,7 +5,7 @@
  * Regression guard for duplicate command registration (e.g. 'team' registered twice).
  */
 
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { execFileSync } from 'child_process';
 import { readFileSync } from 'fs';
 import { join, dirname } from 'path';
@@ -67,7 +67,25 @@ describe('CLI runtime boot', () => {
     // Should output a semver-like version string
     expect(result.trim()).toMatch(/^\d+\.\d+\.\d+/);
   });
+});
 
+describe('CLI command visibility', () => {
+  it('omc --help omits hidden internal and unreferenced commands', async () => {
+    vi.stubEnv('OMC_CLI_SKIP_PARSE', '1');
+    vi.resetModules();
+    const { buildProgram } = await import('../index.js');
+    const help = buildProgram().helpInformation();
+    vi.unstubAllEnvs();
+
+    expect(help).toMatch(/^ {2}setup\s/m);
+    expect(help).toMatch(/^ {2}interop\s/m);
+    for (const name of ['info', 'test-prompt', 'update-reconcile', 'alias-retirement']) {
+      expect(help).not.toMatch(new RegExp(`^  ${name}(\\s|$)`, 'm'));
+    }
+  });
+});
+
+describe('CLI launch flags', () => {
   it('omc --madmax does not throw duplicate command error', () => {
     // --madmax maps to --dangerously-skip-permissions for claude launch.
     // In test env, claude binary isn't available so it may fail for other reasons,

@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { afterAll, afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { OMC_PLUGIN_ROOT_ENV } from '../lib/env-vars.js';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -30,18 +30,6 @@ afterEach(() => {
   }
 });
 
-// plugin-setup.mjs rewrites hooks/hooks.json with an absolute node binary path
-// (it always resolves the path relative to its own __dirname, ignoring CLAUDE_CONFIG_DIR).
-// Restore the committed version after all tests in this file so sibling test
-// suites (e.g. setup-contracts-regression) don't see a mutated working tree.
-afterAll(() => {
-  try {
-    execFileSync('git', ['checkout', '--', 'hooks/hooks.json'], { cwd: root, stdio: 'pipe' });
-  } catch {
-    // Non-fatal: hooks.json may already be clean or git may be unavailable.
-  }
-});
-
 describe('HUD marketplace resolution', () => {
   it('omc-hud.mjs converts absolute HUD paths to file URLs before dynamic imports', () => {
     const configDir = mkdtempSync(join(tmpdir(), 'omc-hud-wrapper-'));
@@ -50,7 +38,7 @@ describe('HUD marketplace resolution', () => {
     const fakeHome = join(configDir, 'home');
     mkdirSync(fakeHome, { recursive: true });
 
-    execFileSync(process.execPath, [join(root, 'scripts', 'plugin-setup.mjs')], {
+    execFileSync(process.execPath, [join(root, 'scripts', 'hud-setup.mjs')], {
       cwd: root,
       env: {
         ...process.env,
@@ -73,7 +61,6 @@ describe('HUD marketplace resolution', () => {
       expect(existsSync(join(configDir, 'hud', 'omc-hud-cache.sh'))).toBe(true);
       expect(existsSync(join(configDir, 'hud', 'find-node.sh'))).toBe(true);
     }
-    expect(existsSync(join(configDir, '.omc-config.json'))).toBe(true);
 
     const content = readFileSync(hudScriptPath, 'utf-8');
     expect(content).toContain('import { fileURLToPath, pathToFileURL } from "node:url"');
@@ -103,7 +90,7 @@ describe('HUD marketplace resolution', () => {
       `import { writeFileSync } from 'node:fs';\nwriteFileSync(${JSON.stringify(sentinelPath)}, 'marketplace-loaded');\n`
     );
 
-    execFileSync(process.execPath, [join(root, 'scripts', 'plugin-setup.mjs')], {
+    execFileSync(process.execPath, [join(root, 'scripts', 'hud-setup.mjs')], {
       cwd: root,
       env: {
         ...process.env,
@@ -136,7 +123,7 @@ describe('HUD marketplace resolution', () => {
     const fakeHome = join(configDir, 'home');
     mkdirSync(fakeHome, { recursive: true });
 
-    execFileSync(process.execPath, [join(root, 'scripts', 'plugin-setup.mjs')], {
+    execFileSync(process.execPath, [join(root, 'scripts', 'hud-setup.mjs')], {
       cwd: root,
       env: {
         ...process.env,
@@ -198,7 +185,7 @@ describe('HUD marketplace resolution', () => {
       `import { writeFileSync } from 'node:fs';\nwriteFileSync(${JSON.stringify(sentinelPath)}, 'global-prefix-loaded');\n`
     );
 
-    execFileSync(process.execPath, [join(root, 'scripts', 'plugin-setup.mjs')], {
+    execFileSync(process.execPath, [join(root, 'scripts', 'hud-setup.mjs')], {
       cwd: root,
       env: {
         ...process.env,
@@ -259,7 +246,7 @@ describe('HUD marketplace resolution', () => {
       `import { writeFileSync } from 'node:fs';\nwriteFileSync(${JSON.stringify(join(configDir, 'branded-package-loaded.txt'))}, 'branded-package-loaded');\n`
     );
 
-    execFileSync(process.execPath, [join(root, 'scripts', 'plugin-setup.mjs')], {
+    execFileSync(process.execPath, [join(root, 'scripts', 'hud-setup.mjs')], {
       cwd: root,
       env: {
         ...process.env,

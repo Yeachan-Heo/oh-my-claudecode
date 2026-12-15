@@ -8,6 +8,7 @@
 
 /**
  * BDD (Behavior-Driven Development) keywords that are acceptable in comments
+ * @deprecated no replacement; removal in the next major
  */
 export const BDD_KEYWORDS = new Set([
   'given',
@@ -22,6 +23,7 @@ export const BDD_KEYWORDS = new Set([
 
 /**
  * Prefixes for type checker and linter directives (acceptable comments)
+ * @deprecated no replacement; removal in the next major
  */
 export const TYPE_CHECKER_PREFIXES = [
   // Python
@@ -71,6 +73,7 @@ export const TYPE_CHECKER_PREFIXES = [
 
 /**
  * Header message for comment detection
+ * @deprecated no replacement; removal in the next major
  */
 export const HOOK_MESSAGE_HEADER = `COMMENT/DOCSTRING DETECTED - IMMEDIATE ACTION REQUIRED
 
@@ -114,6 +117,7 @@ Detected comments/docstrings:
 
 /**
  * Pattern for detecting line comments by language
+ * @deprecated no replacement; removal in the next major
  */
 export const LINE_COMMENT_PATTERNS: Record<string, RegExp> = {
   // C-style: //, /* */
@@ -151,6 +155,7 @@ export const LINE_COMMENT_PATTERNS: Record<string, RegExp> = {
 
 /**
  * File extensions to language mapping
+ * @deprecated no replacement; removal in the next major
  */
 export const EXTENSION_TO_LANGUAGE: Record<string, string> = {
   '.js': 'js',

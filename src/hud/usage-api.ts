@@ -2428,8 +2428,12 @@ function getWarmAnthropicUsageCache(
  *   and the header is left off rather than guessed.
  * @param opts.skipWarmCache Skip metadata-only cache hits when credential identity
  *   must be verified before using the returned usage data.
+ * @param opts.refreshExpiredToken Refresh an expired OAuth token and write the
+ *   new token back to the credential store. Only the rate-limit monitor (`omc wait`)
+ *   sets it. The HUD never does: it reports an expired token as `auth` and leaves
+ *   refresh and write-back to Claude Code.
  */
-export async function getUsage(opts?: { clientVersion?: string; skipWarmCache?: boolean }): Promise<UsageResult> {
+export async function getUsage(opts?: { clientVersion?: string; skipWarmCache?: boolean; refreshExpiredToken?: boolean }): Promise<UsageResult> {
   const pollIntervalMs = getUsagePollIntervalMs();
   const anthropicRateLimitIdentity = buildUserAgent(opts?.clientVersion) ?? 'anonymous';
   const warmCachedUsage = opts?.skipWarmCache
@@ -2540,7 +2544,7 @@ export async function getUsage(opts?: { clientVersion?: string; skipWarmCache?: 
       let creds = credentials;
       if (creds) {
         if (!validateCredentials(creds)) {
-          if (creds.refreshToken) {
+          if (creds.refreshToken && opts?.refreshExpiredToken) {
             const refreshed = await refreshAccessToken(creds.refreshToken);
             if (refreshed) {
               creds = {
