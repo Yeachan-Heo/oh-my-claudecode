@@ -1,5 +1,6 @@
-import { describe, expect, it } from 'vitest';
-import { readFileSync } from 'node:fs';
+import { describe, expect, it, vi } from 'vitest';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
@@ -16,6 +17,7 @@ const PACKAGE_JSON = JSON.parse(
 ) as { scripts?: Record<string, string> };
 
 type ReleaseHelpers = {
+  bumpVersionFiles: (version: string, dryRun: boolean, root: string, runCommand: () => void) => string[];
   regeneratePackageLock: (runCommand: (command: string, options: { cwd: string; stdio: 'inherit' }) => unknown) => void;
   syncMetadata: (runCommand: (command: string, options: { cwd: string; stdio: 'inherit' }) => unknown) => void;
 };
@@ -69,6 +71,8 @@ describe('plugin shipping release guidance', () => {
     expect(RELEASE_SCRIPT).toMatch(
       /npm run plugin:shipping:verify\n\s+npm run plugin:shipping:stage\n\s+git add --/,
     );
+    const staged = RELEASE_SCRIPT.match(/git add -- (.+)/)?.[1].split(/\s+/);
+    expect(staged).toEqual(expect.arrayContaining(['docs/REFERENCE.md', 'docs/MIGRATION.md']));
     expect(RELEASE_SCRIPT).toContain('git commit -S');
     expect(RELEASE_SCRIPT).toContain('git push origin HEAD:release/v${version}');
     expect(RELEASE_SCRIPT).not.toMatch(/git add -A\b/);
@@ -85,5 +89,34 @@ describe('plugin shipping release guidance', () => {
     const failing = () => { throw new Error('command failed'); };
     expect(() => regeneratePackageLock(failing)).toThrow('command failed');
     expect(() => syncMetadata(failing)).toThrow('command failed');
+  });
+
+  it.each([
+    { scenario: 'stamps headings and links', dryRun: false, pending: true },
+    { scenario: 'reports but does not write during dry run', dryRun: true, pending: true },
+    { scenario: 'leaves released documents alone', dryRun: false, pending: false },
+  ])('$scenario', async ({ dryRun, pending }) => {
+    const { bumpVersionFiles } = await loadReleaseHelpers();
+    const root = mkdtempSync(join(tmpdir(), 'release-guidance-'));
+    try {
+      mkdirSync(join(root, 'docs'));
+      writeFileSync(join(root, 'package.json'), '{"version":"5.0.0"}');
+      const guide = join(root, 'docs/MIGRATION.md');
+      const reference = join(root, 'docs/REFERENCE.md');
+      const original = pending ? '## Unreleased: Team Setup' : '## v5.0.0: Team Setup';
+      const link = '[Setup](MIGRATION.md#unreleased-team-setup)';
+      writeFileSync(guide, original);
+      writeFileSync(reference, link);
+
+      const run = vi.fn();
+      const changes = bumpVersionFiles('5.1.0', dryRun, root, run);
+      expect(run).toHaveBeenCalledTimes(dryRun ? 0 : 1);
+      expect(changes.some(change => change.startsWith('docs/MIGRATION.md:'))).toBe(pending);
+      const stamped = pending && !dryRun;
+      expect(readFileSync(guide, 'utf8')).toBe(stamped ? '## v5.1.0: Team Setup' : original);
+      expect(readFileSync(reference, 'utf8')).toBe(stamped ? '[Setup](MIGRATION.md#v510-team-setup)' : link);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });

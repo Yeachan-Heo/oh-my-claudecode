@@ -1,4 +1,7 @@
 import { createHash } from 'crypto';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import { tmpdir } from 'os';
+import { join } from 'path';
 import { describe, expect, it } from 'vitest';
 import corpus from './fixtures/legacy-guides.json' with { type: 'json' };
 import {
@@ -7,7 +10,7 @@ import {
   parseClaudeMdMarkers,
   removeClaudeMdRanges,
 } from '../claude-md-analysis.js';
-import { mergeClaudeMd } from '../index.js';
+import { executeClaudeMdTransaction } from '../claude-md-transaction.js';
 
 type GoldenVariant = {
   id: string;
@@ -32,6 +35,20 @@ function physicalLines(text: string): string[] {
   const lines = text.split(/\r?\n/);
   if (text.endsWith('\n')) lines.pop();
   return lines;
+}
+
+/** Renders canonical content through the live local transaction; the written CLAUDE.md is the observable result. */
+function renderLocal(existing: string | null, canonical: string): { ok: true; content: string } | { ok: false; error: string | undefined } {
+  const root = mkdtempSync(join(tmpdir(), 'omc-claude-md-analysis-'));
+  try {
+    if (existing !== null) writeFileSync(join(root, 'CLAUDE.md'), existing);
+    const source = join(root, 'canonical.md');
+    writeFileSync(source, canonical);
+    const result = executeClaudeMdTransaction({ mode: 'local', root, source });
+    return result.ok ? { ok: true, content: readFileSync(join(root, 'CLAUDE.md'), 'utf8') } : { ok: false, error: result.error };
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 }
 
 describe('legacy CLAUDE.md corpus', () => {
@@ -78,19 +95,19 @@ describe('CLAUDE.md structural analysis', () => {
     { eol: '\r\n', terminalEol: '' },
   ])('extracts only managed source content without closing-marker bytes (%j)', ({ eol, terminalEol }) => {
     const wrapped = `<!-- OMC:START -->${eol}canonical${eol}<!-- OMC:END -->${terminalEol}`;
-    expect(mergeClaudeMd(null, wrapped)).toBe('<!-- OMC:START -->\ncanonical\n<!-- OMC:END -->\n');
+    expect(renderLocal(null, wrapped)).toEqual({ ok: true, content: '<!-- OMC:START -->\ncanonical\n<!-- OMC:END -->\n' });
   });
 
   it('rejects corrupt and multiple marker-wrapped canonical sources', () => {
-    expect(() => mergeClaudeMd(null, '<!-- OMC:START -->\ncanonical')).toThrow('at most one complete managed block');
-    expect(() => mergeClaudeMd(null, '<!-- OMC:START -->\na\n<!-- OMC:END -->\n<!-- OMC:START -->\nb\n<!-- OMC:END -->\n')).toThrow('at most one complete managed block');
+    expect(renderLocal(null, '<!-- OMC:START -->\ncanonical')).toMatchObject({ ok: false, error: expect.stringContaining('OMC markers') });
+    expect(renderLocal(null, '<!-- OMC:START -->\na\n<!-- OMC:END -->\n<!-- OMC:START -->\nb\n<!-- OMC:END -->\n')).toMatchObject({ ok: false, error: expect.stringContaining('exactly one complete managed block') });
   });
 
   it('does not join legacy-guide fragments across a managed block before analysis', () => {
     const guide = Buffer.from((corpus.variants as GoldenVariant[])[0].dataBase64, 'base64').toString('utf8');
     const split = guide.indexOf('\n', guide.length / 2) + 1;
     const existing = `${guide.slice(0, split)}<!-- OMC:START -->\nmanaged\n<!-- OMC:END -->\n${guide.slice(split)}`;
-    expect(mergeClaudeMd(existing, 'new managed content')).toContain(guide);
+    expect(renderLocal(existing, '<!-- OMC:START -->\nnew managed content\n<!-- OMC:END -->\n')).toMatchObject({ ok: true, content: expect.stringContaining(guide) });
   });
 
   it('pairs only standalone ordered marker lines and projects outside ranges', () => {

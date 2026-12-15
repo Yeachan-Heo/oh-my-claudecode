@@ -21,11 +21,10 @@ describe('HUD skill — no inline wrapper', () => {
     expect(content).not.toMatch(/import.*from\s*["']node:fs["']/);
   });
 
-  it('references the canonical template for installation', () => {
-    expect(content).toMatch(/hud-wrapper-template\.txt/);
-  });
-
-  it('copies config-dir.mjs dependency', () => {
-    expect(content).toMatch(/config-dir\.mjs/);
+  it('installs through the setup script, which copies the canonical template', () => {
+    expect(content).toMatch(/hud-setup\.mjs/);
+    const setupScript = readFileSync(join(root, 'scripts', 'hud-setup.mjs'), 'utf8');
+    expect(setupScript).toMatch(/hud-wrapper-template\.txt/);
+    expect(setupScript).toMatch(/config-dir\.mjs/);
   });
 });

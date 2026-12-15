@@ -120,7 +120,7 @@ function isTestOrFixturePath(repoPath) {
   const segments = repoPath.split('/');
   const fileName = segments.at(-1) ?? '';
   return segments.some(segment => segment === '__tests__' || segment === 'tests' || segment === 'fixtures')
-    || /\.(?:test|spec)\.[cm]?js$/.test(fileName);
+    || /\.(?:test|spec)\.(?:[cm]?js|d\.ts)$/.test(fileName);
 }
 
 function isRuntimeArtifactCandidate(repoPath) {
