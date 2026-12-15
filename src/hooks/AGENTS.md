@@ -240,10 +240,7 @@ return {
 **Mode priority** (checked after bypass, may inject continuation message):
 1. Ralph (explicit persistence loop)
 2. Autopilot (full orchestration)
-3. Ultrapilot (parallel workers)
-4. Swarm (coordinated agents)
-5. Pipeline (sequential stages)
-6. Ultrawork (parallel execution)
+3. Ultrawork (parallel execution)
 
 **Session isolation**: Hooks only enforce for matching `session_id`. Stale states (>2 hours) are ignored.
 

@@ -25,7 +25,11 @@ export type {
   NotificationCheckResult,
 } from './types.js';
 
-/** Hook name identifier */
+/**
+ * Hook name identifier
+ *
+ * @deprecated No replacement; removal in the next major.
+ */
 export const HOOK_NAME = 'background-notification';
 
 /**
@@ -97,6 +101,8 @@ function defaultFormatNotification(tasks: BackgroundTask[]): string {
 
 /**
  * Check for pending background notifications
+ *
+ * @deprecated No replacement; removal in the next major.
  */
 export function checkBackgroundNotifications(
   sessionId: string,
@@ -126,6 +132,8 @@ export function checkBackgroundNotifications(
 
 /**
  * Process background notification event
+ *
+ * @deprecated No replacement; removal in the next major.
  */
 export function processBackgroundNotification(
   input: BackgroundNotificationHookInput,
@@ -163,6 +171,8 @@ export function processBackgroundNotification(
 /**
  * Handle event from BackgroundManager
  * This is called by the BackgroundManager when tasks complete
+ *
+ * @deprecated No replacement; removal in the next major.
  */
 export function handleBackgroundEvent(
   event: { type: string; properties?: Record<string, unknown> },
@@ -182,6 +192,8 @@ export function handleBackgroundEvent(
 
 /**
  * Create background notification hook handlers
+ *
+ * @deprecated No replacement; removal in the next major.
  */
 export function createBackgroundNotificationHook(
   manager: BackgroundManager,
@@ -231,6 +243,8 @@ export function createBackgroundNotificationHook(
 
 /**
  * Simple utility function for shell hook integration
+ *
+ * @deprecated No replacement; removal in the next major.
  */
 export async function processBackgroundNotificationHook(
   input: BackgroundNotificationHookInput,

@@ -1289,7 +1289,9 @@ export function getAllKeywordsWithSizeCheck(
     jevTaskSizeResult,
   } = options;
 
-  const keywords = getAllKeywords(text);
+  // Claude Code handles ultrathink natively. Keep it out of bridge routing
+  // without changing the raw keyword detection API.
+  const keywords = getAllKeywords(text).filter(keyword => keyword !== 'ultrathink');
 
   if (!enabled || !suppressHeavyModesForSmallTasks || keywords.length === 0) {
     return { keywords, taskSizeResult: jevTaskSizeResult ?? null, suppressedKeywords: [] };
