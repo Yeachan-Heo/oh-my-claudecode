@@ -10,7 +10,6 @@ export {
   deepMerge,
   findContextFiles,
   loadContextFromFiles,
-  generateConfigSchema,
   DEFAULT_CONFIG,
 } from "./loader.js";
 

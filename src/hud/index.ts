@@ -551,7 +551,6 @@ async function mainImpl(watchMode = false, skipInit = false): Promise<void> {
       modelId: getModelId(stdin),
       effortLevel: getEffortLevel(stdin),
       ralph,
-      ultrawork: null,
       prd,
       autopilot,
       activeAgents: transcriptData.agents.filter((a) => a.status === "running"),
