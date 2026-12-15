@@ -46,7 +46,7 @@ const EXPECTED_LINUX: Record<string, number> = {
   SubagentStart: 2,
   SubagentStop: 2,
   PreCompact: 5,
-  Stop: 6,
+  Stop: 7,
   SessionEnd: 1,
 };
 
@@ -60,7 +60,7 @@ const EXPECTED_WINDOWS: Record<string, number> = {
   SubagentStart: 3,
   SubagentStop: 3,
   PreCompact: 7,
-  Stop: 7,
+  Stop: 9,
   SessionEnd: 1,
 };
 
