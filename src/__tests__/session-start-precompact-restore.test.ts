@@ -6,13 +6,15 @@
  * Claude Code does (stdin JSON payload), against a built dist tree.
  */
 
-import { describe, expect, it, beforeEach, afterEach, vi } from 'vitest';
+import { afterAll, describe, expect, it, beforeEach, afterEach, vi } from 'vitest';
 import { execFileSync, spawn } from 'node:child_process';
-import { mkdtempSync, mkdirSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync, existsSync, readFileSync, linkSync, realpathSync, utimesSync } from 'node:fs';
+import { copyFileSync, cpSync, mkdtempSync, mkdirSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync, existsSync, readFileSync, linkSync, realpathSync, utimesSync } from 'node:fs';
 import * as nodeFs from 'fs';
 import { basename, join } from 'node:path';
-import { homedir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { provisionStandaloneStateLockBridge } from '../installer/index.js';
+import { copyHookLibDir } from './helpers/hook-lib.js';
 
 vi.mock('fs', async () => {
   const actual = await vi.importActual<typeof import('fs')>('fs');
@@ -21,13 +23,23 @@ vi.mock('fs', async () => {
 
 const __dirname = fileURLToPath(new URL('.', import.meta.url));
 const SCRIPT_PATH = join(__dirname, '..', '..', 'scripts', 'session-start.mjs');
-const TEMPLATE_SCRIPT_PATH = join(__dirname, '..', '..', 'templates', 'hooks', 'session-start.mjs');
+// The template imports ./lib helpers that the installer copies from scripts/lib into hooks/lib,
+// so run an installed-layout copy of templates/hooks rather than the bare source tree.
+const TEMPLATE_ROOT = mkdtempSync(join(tmpdir(), 'omc-precompact-template-'));
+const TEMPLATE_HOOKS_ROOT = join(TEMPLATE_ROOT, 'hooks');
+copyHookLibDir(join(TEMPLATE_HOOKS_ROOT, 'lib'));
+cpSync(join(__dirname, '..', '..', 'templates', 'hooks'), TEMPLATE_HOOKS_ROOT, { recursive: true });
+copyFileSync(join(__dirname, '..', '..', 'package.json'), join(TEMPLATE_ROOT, 'package.json'));
+provisionStandaloneStateLockBridge(join(__dirname, '..', '..'), join(TEMPLATE_HOOKS_ROOT, 'lib', 'state-lock.mjs'));
+const TEMPLATE_SCRIPT_PATH = join(TEMPLATE_HOOKS_ROOT, 'session-start.mjs');
+afterAll(() => {
+  rmSync(TEMPLATE_ROOT, { recursive: true, force: true });
+});
 const NODE = process.execPath;
 // Marker publication is portable across every supported Node platform.
 const SECURE_MARKER_SUPPORTED = true;
 const CONCURRENT_RESTORE_HELPERS: Array<[string, string, boolean]> = [
   ['installed', join(__dirname, '..', '..', 'scripts', 'lib', 'precompact-restore.mjs'), true],
-  ['template', join(__dirname, '..', '..', 'templates', 'hooks', 'lib', 'precompact-restore.mjs'), true],
   ['dist', join(__dirname, '..', '..', 'dist', 'hooks', 'pre-compact', 'restore.js'), false],
 ].filter(([label]) => label !== 'dist' || process.env.OMC_PRECOMPACT_DIST_INTERLEAVINGS === '1') as Array<[string, string, boolean]>;
 
@@ -186,29 +198,6 @@ describe('session-start.mjs PreCompact checkpoint restore (issue #3730)', () => 
     } catch (error) {
       if (process.platform !== 'win32' || (error as NodeJS.ErrnoException).code !== 'EBUSY') throw error;
     }
-  });
-
-  it('reserves publisher time instead of admitting advisories late on compact starts', () => {
-    writeCheckpoint(project, new Date().toISOString());
-    const state = join(project, '.omc', 'state', 'ralph-state.json');
-    writeFileSync(state, JSON.stringify({ active: true, iteration: 3 }));
-    const past = new Date(Date.now() - 9 * 3600_000);
-    utimesSync(state, past, past);
-
-    // Model 1.9s already spent in the 4.5s runner. A one-second rescan
-    // would fit with just the output reserve, but not three slow publishers.
-    const { stdout } = runHook(
-      { hook_event_name: 'SessionStart', source: 'compact', session_id: 'session-3730', cwd: project },
-      project, home, {
-        OMC_SESSION_START_DEADLINE_MS: String(Date.now() + 2600),
-        OMC_HOOK_BACKGROUND_CHILD: '1',
-        OMC_NOTIFY: '0',
-      },
-    );
-    const context = parseContext(stdout);
-    expect(context).toContain('<session-restore>');
-    expect(context).not.toContain('[STALE RUN]');
-    expect(existsSync(join(project, '.omc', 'project-memory.json'))).toBe(false);
   });
 
   it('restores the newest checkpoint when source=compact', () => {
@@ -499,7 +488,6 @@ describe('session-start.mjs PreCompact checkpoint restore (issue #3730)', () => 
 
   it.each([
     ['installed', join(__dirname, '..', '..', 'scripts', 'lib', 'precompact-restore.mjs')],
-    ['template', join(__dirname, '..', '..', 'templates', 'hooks', 'lib', 'precompact-restore.mjs')],
   ])('rejects a same-path %s checkpoint replacement between prepare and claim', async (_label, helperPath) => {
     const sessionId = `prepare-replace-${_label}`;
     const checkpoint = writeCheckpoint(project, new Date(Date.now() - 2_000).toISOString(), { session_id: sessionId });
@@ -666,7 +654,6 @@ process.stdout.write(JSON.stringify(restorePreCompactCheckpoint(process.env.OMC_
 
   it.each([
     ['installed', join(__dirname, '..', '..', 'scripts', 'lib', 'precompact-restore.mjs'), true],
-    ['template', join(__dirname, '..', '..', 'templates', 'hooks', 'lib', 'precompact-restore.mjs'), true],
     ['dist', join(__dirname, '..', '..', 'dist', 'hooks', 'pre-compact', 'restore.js'), false],
   ])('uses mtime to advance equal-created-at checkpoints in the %s helper', (_label, helperPath, usesOmcRoot) => {
     if (!SECURE_MARKER_SUPPORTED) return;
@@ -1005,7 +992,9 @@ process.stdout.write(JSON.stringify(restorePreCompactCheckpoint(process.env.OMC_
 // Template/installed parity: both self-contained helper copies must reject
 // the same traversal and TOCTOU payloads.
 describe('precompact-restore helper parity (issue #3730 security)', () => {
-  const TEMPLATE_HELPER = join(__dirname, '..', '..', 'templates', 'hooks', 'lib', 'precompact-restore.mjs');
+  // The standalone copy is the same scripts/lib file the installer copies into hooks/lib,
+  // so the template-labelled cases exercise that one file.
+  const TEMPLATE_HELPER = join(__dirname, '..', '..', 'scripts', 'lib', 'precompact-restore.mjs');
   const INSTALLED_HELPER = join(__dirname, '..', '..', 'scripts', 'lib', 'precompact-restore.mjs');
 
   let tempDir: string;

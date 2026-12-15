@@ -26,8 +26,8 @@ import { loadContextText } from './lib/context-text-loader.mjs';
 // Advisory text for the stale runs under stateRoot, or null when there are none.
 // Opt-in text cleaning (OMC_CONTEXT_TEXT_SANITIZE=1 or true): the state-file fields are cleaned before they are injected.
 // The module is loaded only when the switch is on; with the switch off the fields are injected unchanged.
-export async function staleRunContext({ stateRoot, sessionId, deadline }) {
-  const stale = await findStaleRuns({ stateRoot, excludeSessionId: sessionId, deadline });
+export async function staleRunContext({ stateRoot, sessionId }) {
+  const stale = await findStaleRuns({ stateRoot, excludeSessionId: sessionId });
   if (stale.length === 0) return null;
 
   const crashed = stale.filter((entry) => !entry.awaitingConfirmation);

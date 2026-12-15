@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
@@ -59,39 +59,6 @@ describe('runs reconciler hook', () => {
   const recentStart = new Date(now - 2 * 60 * 60 * 1000).toISOString();
   const recentEnd = new Date(now - 1 * 60 * 60 * 1000).toISOString();
   const recentEnd2 = new Date(now - 30 * 60 * 1000).toISOString();
-
-  const tailBytes = 512 * 1024;
-  const end = (run: string) => ({ ts: recentEnd, run, event: 'end', closeoutWritten: false });
-
-  it.each([
-    { boundary: 'on the preceding newline', extra: -1, keepFirst: true },
-    { boundary: 'at the first record byte', extra: 0, keepFirst: true },
-    { boundary: 'one byte into the record', extra: 1, keepFirst: false },
-    { boundary: 'mid-record', extra: 100, keepFirst: false },
-  ])('reconciles complete records when the 512 KiB tail starts $boundary', async ({ extra, keepFirst }) => {
-    const dir = fixture();
-    const first = { ...end('boundary-run'), padding: '' };
-    const last = end('latest-run');
-    const bytes = Buffer.byteLength(`${JSON.stringify(first)}\n${JSON.stringify(last)}\n`);
-    first.padding = 'x'.repeat(tailBytes + extra - bytes);
-    writeLedger(dir, [end('outside-run'), first, last]);
-
-    const { parsed } = await runReporter({ cwd: dir });
-    const ctx = parsed.hookSpecificOutput?.additionalContext ?? '';
-    expect(ctx).not.toContain('outside-run');
-    expect(ctx.includes('boundary-run')).toBe(keepFirst);
-    expect(ctx).toContain('latest-run');
-  });
-
-  it('stays silent when the entire tail is inside one oversized record without a newline', async () => {
-    const dir = fixture();
-    writeLedger(dir, [end('outside-run')]);
-    const record = { ...end('oversized-run'), padding: 'x'.repeat(tailBytes) };
-    writeFileSync(join(dir, '.omc', 'state', 'runs', 'ledger.jsonl'), JSON.stringify(record), { flag: 'a' });
-    const { parsed } = await runReporter({ cwd: dir });
-    expect(parsed.suppressOutput).toBe(true);
-    expect(parsed.hookSpecificOutput).toBeUndefined();
-  });
 
   it('reports ended runs missing their closeout as advisory context', async () => {
     const dir = fixture();

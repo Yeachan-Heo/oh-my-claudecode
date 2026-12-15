@@ -1,7 +1,6 @@
-import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterAll, describe, expect, it } from 'vitest';
@@ -9,7 +8,7 @@ import { resolveOmcStateRoot } from '../../scripts/lib/state-root.mjs';
 import { runsReconciliationContext } from '../../scripts/runs-reconciler.mjs';
 import { staleRunContext } from '../../scripts/stale-run-reporter.mjs';
 
-// session-start.mjs calls these two advisories in-process; the standalone hook entries were removed from hooks/hooks.json.
+// SessionStart owns both advisories; neither has a separate hook entry.
 const fixtures: string[] = [];
 
 afterAll(() => {
@@ -24,162 +23,187 @@ function fixture(): string {
 }
 
 describe('stale-run and run-reconciliation advisories used by session-start', () => {
-  it('charges child startup against the absolute SessionStart deadline from run.cjs', () => {
+  it.each([
+    { mode: 'pending', platform: 'linux', elapsed: 2750 },
+    { mode: 'blocked', platform: 'win32', elapsed: 1750 },
+    { mode: 'rejected', platform: 'linux', elapsed: 100 },
+    { mode: 'oversized', platform: 'linux', elapsed: 100 },
+    { mode: 'skipped', platform: 'linux', elapsed: 2751 },
+    { mode: 'skipped', platform: 'win32', elapsed: 1751 },
+  ])('preserves compact restore for $mode advisory on $platform at $elapsed ms', ({ mode, platform, elapsed }) => {
     const dir = fixture();
-    const runner = fileURLToPath(new URL('../../scripts/run.cjs', import.meta.url));
-    const hook = fileURLToPath(new URL('../../scripts/session-start.mjs', import.meta.url));
+    const scripts = join(dir, 'scripts');
+    const home = join(dir, 'home');
+    const sessionId = 'advisory-timeout-restore';
+    const checkpointDir = join(dir, '.omc', 'state', 'checkpoints');
+    const checkpointPath = join(checkpointDir, 'checkpoint-advisory-timeout.json');
+    const startedPath = join(dir, 'advisory-started');
+    const restoredPath = join(dir, '.omc', 'state', 'checkpoints-restored', sessionId, 'restored.json');
+    // Copy the real entrypoint and its dependencies, including hook-timeout.cjs and windows-search.cjs.
+    // Pin elapsed time and runner platform, not the computed deadline or admission logic.
+    // session-start.mjs takes its inner budget from lib/hook-timeout.cjs, so that is the export to pin.
+    cpSync(fileURLToPath(new URL('../../scripts/', import.meta.url)), scripts, { recursive: true });
     const preload = join(dir, 'clock.cjs');
-    const receipt = join(dir, 'deadline.txt');
-    const wiki = join(dir, '.omc', 'wiki');
-    mkdirSync(wiki, { recursive: true });
-    writeFileSync(join(wiki, 'guide.md'), '# Guide');
-    writeFileSync(join(wiki, 'index.md'), 'Runner guide');
-    const start = Date.now();
-    const { resolveGenericTimeoutMs, resolveHookTimeoutMs } = createRequire(import.meta.url)(runner);
-    const budget = resolveGenericTimeoutMs(resolveHookTimeoutMs(hook, []));
-    // Simulate startup without sleeping: only the delayed child has <1s left.
     writeFileSync(preload, `
-      const target = require('node:path').basename(process.argv[1]);
-      if (target === 'run.cjs') Date.now = () => ${start};
-      if (target === 'session-start.mjs') {
-        require('node:fs').writeFileSync(${JSON.stringify(receipt)}, String(process.env.OMC_SESSION_START_DEADLINE_MS));
-        Date.now = () => ${start} + Number(process.env.STARTUP_MS);
+      const hookTimeout = require('./scripts/lib/hook-timeout.cjs');
+      const resolve = hookTimeout.resolveInnerTimeoutMs;
+      hookTimeout.resolveInnerTimeoutMs = hook => resolve(hook, '${platform}');
+      Object.defineProperty(require('node:perf_hooks').performance, 'now', { value: () => ${elapsed} });
+    `);
+    mkdirSync(home, { recursive: true });
+    mkdirSync(checkpointDir, { recursive: true });
+    writeFileSync(checkpointPath, JSON.stringify({
+      created_at: new Date().toISOString(),
+      session_id: sessionId,
+      trigger: 'auto',
+      active_modes: { ralph: { iteration: 7 } },
+    }));
+    writeFileSync(join(scripts, 'stale-run-reporter.mjs'), `
+      import { existsSync, writeFileSync } from 'node:fs';
+      export async function staleRunContext() {
+        writeFileSync(${JSON.stringify(startedPath)}, JSON.stringify({
+          restoreAlreadyClaimed: existsSync(${JSON.stringify(restoredPath)}),
+        }));
+        if ('${mode}' === 'rejected') throw new Error('advisory failed');
+        // A priority section sorts ahead of the already claimed checkpoint.
+        if ('${mode}' === 'oversized') return '[MODEL ROUTING OVERRIDE] oversized advisory' + ' details'.repeat(800);
+        if ('${mode}' === 'blocked') Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 30000);
+        setInterval(() => {}, 60_000);
+        return new Promise(() => {});
       }
     `);
-    const run = (startup: number) => {
-      rmSync(receipt, { force: true });
-      const output = JSON.parse(execFileSync(process.execPath, [runner, hook], {
-        cwd: dir, encoding: 'utf8', timeout: 15000,
-        input: JSON.stringify({ hook_event_name: 'SessionStart', session_id: 'current', cwd: dir }),
-        env: {
-          PATH: process.env.PATH, HOME: dir, USERPROFILE: dir,
-          NODE_OPTIONS: `--require ${JSON.stringify(preload)}`, STARTUP_MS: String(startup),
-          OMC_NOTIFY: '0', OMC_HOOK_BACKGROUND_CHILD: '1', NODE_ENV: 'test',
-        },
-      }));
-      expect(readFileSync(receipt, 'utf8')).toBe(String(start + budget));
-      expect(output.continue).toBe(true);
-      return output.hookSpecificOutput?.additionalContext ?? '';
-    };
-    expect(run(0)).toContain('Runner guide');
-    expect(run(budget - 900)).not.toContain('Runner guide');
-  });
+    writeFileSync(join(scripts, 'runs-reconciler.mjs'), `
+      export async function runsReconciliationContext() {
+        return '[RUN RECONCILIATION] successful sibling advisory';
+      }
+    `);
 
-  it('includes both advisories when session-start runs outside a workspace', () => {
-    const dir = mkdtempSync(join(tmpdir(), 'omc-session-start-markerless-'));
-    fixtures.push(dir);
-    const cwd = join(dir, 'project');
-    const home = join(dir, 'home');
-    const stateDir = join(dir, 'omc-state');
-    const stateRoot = join(stateDir, 'non-git');
-    mkdirSync(cwd);
-    mkdirSync(home);
-    mkdirSync(join(stateRoot, 'state', 'runs'), { recursive: true });
-    const statePath = join(stateRoot, 'state', 'ralph-state.json');
-    writeFileSync(statePath, JSON.stringify({ active: true, iteration: 3 }));
-    const past = new Date(Date.now() - 9 * 3600_000);
-    utimesSync(statePath, past, past);
-    writeFileSync(join(stateRoot, 'state', 'runs', 'ledger.jsonl'), `${JSON.stringify({
-      run: 'markerless-run',
-      event: 'end',
-      ts: new Date(Date.now() - 3600_000).toISOString(),
-      closeoutWritten: false,
-    })}\n`);
-
-    const run = (deadline?: number, preload?: string, useHome = false) => JSON.parse(execFileSync(process.execPath, [
-      ...(preload ? ['--require', preload] : []),
-      fileURLToPath(new URL('../../scripts/session-start.mjs', import.meta.url)),
-    ], {
-      cwd,
-      input: JSON.stringify({ hook_event_name: 'SessionStart', session_id: 'current', cwd }),
+    const result = spawnSync(process.execPath, ['--require', preload, join(scripts, 'session-start.mjs')], {
+      cwd: dir,
+      input: JSON.stringify({ hook_event_name: 'SessionStart', source: 'compact', session_id: sessionId, cwd: dir }),
       encoding: 'utf8',
-      timeout: 15000,
+      timeout: 10_000,
       env: {
         PATH: process.env.PATH,
         HOME: home,
         USERPROFILE: home,
-        XDG_CONFIG_HOME: join(home, 'config'),
-        CLAUDE_CONFIG_DIR: join(home, 'claude'),
-        OMC_STATE_DIR: useHome ? undefined : stateDir,
-        OMC_SESSION_START_DEADLINE_MS: deadline?.toString(),
+        CLAUDE_CONFIG_DIR: join(home, '.claude'),
+        XDG_CONFIG_HOME: join(home, '.config'),
+        OMC_DISABLE_MULTIREPO: '1',
         OMC_NOTIFY: '0',
         OMC_HOOK_BACKGROUND_CHILD: '1',
-        NODE_ENV: 'test',
       },
-    }));
+    });
 
-    const output = run();
+    expect(result.error).toBeUndefined();
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.signal).toBeNull();
+    if (mode === 'skipped') expect(existsSync(startedPath)).toBe(false);
+    else expect(JSON.parse(readFileSync(startedPath, 'utf8'))).toEqual({ restoreAlreadyClaimed: true });
+    const output = JSON.parse(result.stdout.trim());
     expect(output.continue).toBe(true);
-    expect(output.hookSpecificOutput?.hookEventName).toBe('SessionStart');
-    const context = output.hookSpecificOutput?.additionalContext ?? '';
+    expect(output.suppressOutput).not.toBe(true);
+    expect(output.hookSpecificOutput.hookEventName).toBe('SessionStart');
+    const context = output.hookSpecificOutput.additionalContext;
+    expect(context).toContain('<session-restore>');
+    expect(context).toContain('[PRECOMPACT CHECKPOINT RESTORED]');
+    expect(context).toContain('ralph (iteration 7)');
+    expect(context).toContain(checkpointPath);
+    expect(context).toContain('</session-restore>');
+    expect(context.length).toBeLessThanOrEqual(6000);
+    expect(context).not.toContain('oversized advisory');
+    expect(context.includes('[RUN RECONCILIATION] successful sibling advisory')).toBe(mode !== 'skipped' && mode !== 'oversized');
+    expect(existsSync(restoredPath)).toBe(true);
+  }, 15_000);
+
+  it.each(['startup', 'compact'])('budgets stale runs outside a repository on %s', (source) => {
+    const dir = mkdtempSync(join(tmpdir(), 'omc-session-start-no-workspace-'));
+    fixtures.push(dir);
+    const scripts = join(dir, 'scripts');
+    const home = join(dir, 'home');
+    mkdirSync(home, { recursive: true });
+    cpSync(fileURLToPath(new URL('../../scripts/', import.meta.url)), scripts, { recursive: true });
+    writeFileSync(join(scripts, 'stale-run-reporter.mjs'), `
+      export async function staleRunContext() {
+        return '[STALE RUN] outside-repository advisory' + ' details'.repeat(800);
+      }
+    `);
+    writeFileSync(join(scripts, 'runs-reconciler.mjs'), `
+      export async function runsReconciliationContext() {
+        return null;
+      }
+    `);
+
+    writeFileSync(join(scripts, 'lib', 'jev-compaction-state.mjs'), `
+      export function afterSessionStart() {
+        return { context: 'Jev compaction context' };
+      }
+    `);
+    const result = spawnSync(process.execPath, [join(scripts, 'session-start.mjs')], {
+      cwd: dir,
+      input: JSON.stringify({ hook_event_name: 'SessionStart', source, session_id: 'outside', cwd: dir }),
+      encoding: 'utf8',
+      timeout: 10_000,
+      env: {
+        PATH: process.env.PATH,
+        HOME: home,
+        USERPROFILE: home,
+        CLAUDE_CONFIG_DIR: join(home, '.claude'),
+        XDG_CONFIG_HOME: join(home, '.config'),
+        OMC_STATE_DIR: join(dir, 'omc-state'),
+        OMC_JEV: source === 'compact' ? 'compaction' : '',
+        OMC_DISABLE_MULTIREPO: '1',
+        OMC_NOTIFY: '0',
+        OMC_HOOK_BACKGROUND_CHILD: '1',
+      },
+    });
+
+    expect(result.error).toBeUndefined();
+    expect(result.status, result.stderr).toBe(0);
+    const output = JSON.parse(result.stdout.trim());
+    const context = output.hookSpecificOutput.additionalContext;
+    expect(context).toContain('[STALE RUN] outside-repository advisory');
+    if (source === 'compact') expect(context).toMatch(/^Jev compaction context/);
+    expect(context.length).toBeLessThanOrEqual(6000);
+  }, 15_000);
+
+  it('reads both advisories from the home checkout rather than non-git', () => {
+    const home = fixture();
+    const cwd = join(home, 'nested');
+    mkdirSync(cwd);
+    const env = {
+      PATH: process.env.PATH,
+      HOME: home,
+      USERPROFILE: home,
+      OMC_STATE_DIR: join(home, 'omc-state'),
+      OMC_HOOK_BACKGROUND_CHILD: '1',
+      OMC_NOTIFY: '0',
+    };
+    const resolver = new URL('../../scripts/lib/state-root.mjs', import.meta.url).href;
+    const root = execFileSync(process.execPath, ['--input-type=module', '-e',
+      `import { resolveOmcStateRoot } from ${JSON.stringify(resolver)};
+       console.log(await resolveOmcStateRoot(process.cwd()));`,
+    ], { cwd, env, encoding: 'utf8' }).trim();
+    const past = new Date(Date.now() - 9 * 3600_000);
+    for (const [dir, mode] of [[root, 'ralph'], [join(env.OMC_STATE_DIR, 'non-git'), 'team']]) {
+      mkdirSync(join(dir, 'state', 'runs'), { recursive: true });
+      const path = join(dir, 'state', `${mode}-state.json`);
+      writeFileSync(path, JSON.stringify({ active: true }));
+      utimesSync(path, past, past);
+      writeFileSync(join(dir, 'state', 'runs', 'ledger.jsonl'), JSON.stringify({
+        run: `run-${mode}`, event: 'end', ts: new Date(Date.now() - 3600_000).toISOString(), closeoutWritten: false,
+      }) + '\n');
+    }
+    const script = fileURLToPath(new URL('../../scripts/session-start.mjs', import.meta.url));
+    const output = execFileSync(process.execPath, [script], {
+      cwd, env, encoding: 'utf8', timeout: 10_000,
+      input: JSON.stringify({ hook_event_name: 'SessionStart', source: 'startup', session_id: 'current', cwd }),
+    });
+    const context = JSON.parse(output).hookSpecificOutput.additionalContext;
     expect(context).toContain('[STALE RUN]');
-    expect(context).toContain('ralph');
-    expect(context).toContain('[RUN RECONCILIATION]');
-    expect(context).toContain('markerless-run');
-
-    for (const root of [stateRoot, join(home, '.omc')]) {
-      const wiki = join(root, 'wiki');
-      mkdirSync(wiki, { recursive: true });
-      writeFileSync(join(wiki, 'guide.md'), '# Guide');
-      writeFileSync(join(wiki, 'index.md'), root === stateRoot ? 'Configured guide' : 'Home guide');
-    }
-    expect(run().hookSpecificOutput.additionalContext).toContain('Configured guide');
-    expect(run(undefined, undefined, true).hookSpecificOutput.additionalContext).toContain('Home guide');
-
-    const stalled = join(dir, 'stalled.cjs');
-    writeFileSync(stalled, `
-      const fs = require('node:fs/promises');
-      const open = fs.open;
-      fs.open = (path, ...args) => String(path).endsWith('ledger.jsonl')
-        ? new Promise(() => setTimeout(() => process.exit(2), 5000))
-        : open(path, ...args);
-      require('node:module').syncBuiltinESMExports();
-    `);
-    const partial = run(undefined, stalled).hookSpecificOutput.additionalContext;
-    expect(partial).toContain('[STALE RUN]');
-    expect(partial).not.toContain('[RUN RECONCILIATION]');
-
-    // A 3500ms supervisor budget with 2600ms already spent cannot admit another second.
-    const short = run(Date.now() - 2600 + 3500);
-    expect(short.continue).toBe(true);
-    expect(short.hookSpecificOutput?.additionalContext ?? '').not.toContain('[STALE RUN]');
-
-    // A deadline that has already passed skips every absorbed step; the hook still answers with valid output and exits 0
-    // (execFileSync throws on a non-zero exit).
-    const expired = run(Date.now() - 1000);
-    expect(expired.continue).toBe(true);
-    expect(expired.hookSpecificOutput?.additionalContext ?? '').not.toContain('Configured guide');
-    expect(expired.hookSpecificOutput?.additionalContext ?? '').not.toContain('[RUN RECONCILIATION]');
-
-    // Simulate slow synchronous storage without sleeping or depending on CI speed.
-    for (let i = 0; i < 100; i++) {
-      const session = join(stateRoot, 'state', 'sessions', `slow-${i}`);
-      mkdirSync(session, { recursive: true });
-      writeFileSync(join(session, 'ralph-state.json'), '{"active":true}');
-    }
-    const preload = join(dir, 'slow.cjs');
-    const log = join(dir, 'reads');
-    writeFileSync(preload, `
-      const fs = require('node:fs');
-      const read = fs.readFileSync;
-      const now = Date.now;
-      let elapsed = 0;
-      Date.now = () => now() + elapsed;
-      fs.readFileSync = function (path, ...args) {
-        const result = read.call(this, path, ...args);
-        if (String(path).includes('slow-') && String(path).endsWith('ralph-state.json')) {
-          elapsed += 50;
-          fs.appendFileSync(${JSON.stringify(log)}, '.');
-        }
-        return result;
-      };
-      require('node:module').syncBuiltinESMExports();
-    `);
-    const slow = run(undefined, preload);
-    expect(slow.hookSpecificOutput.additionalContext).toContain('markerless-run');
-    expect(slow.hookSpecificOutput.additionalContext).not.toContain('[STALE RUN]');
-    expect(readFileSync(log, 'utf8').length).toBeLessThanOrEqual(20);
-  }, 20000);
+    expect(context).toContain('run-ralph');
+    expect(context).not.toContain('team');
+  });
 
   it('return null when there is nothing to report', async () => {
     const stateRoot = await resolveOmcStateRoot(fixture());

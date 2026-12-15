@@ -12,8 +12,7 @@
  * below runs the same check as a standalone hook for direct invocation.
  */
 
-import { realpathSync } from 'fs';
-import { open } from 'node:fs/promises';
+import { readFileSync, realpathSync } from 'fs';
 import { join } from 'path';
 import { fileURLToPath } from 'url';
 import { readStdin } from './lib/stdin.mjs';
@@ -22,27 +21,13 @@ import { loadContextText } from './lib/context-text-loader.mjs';
 
 const LOOKBACK_MS = 7 * 24 * 3600_000;
 
-// Keep storage waits off the hook's event loop and bound decoding even for a huge ledger.
-const MAX_TAIL_BYTES = 512 * 1024;
-
-async function readLedgerTail(stateRoot, maxLines = 200) {
+function readLedgerTail(stateRoot, maxLines = 200) {
   const path = join(stateRoot, 'state', 'runs', 'ledger.jsonl');
-  let file, raw;
+  let raw;
   try {
-    file = await open(path, 'r');
-    const { size } = await file.stat();
-    const start = Math.max(0, size - MAX_TAIL_BYTES - 1);
-    const buffer = Buffer.alloc(size - start);
-    const { bytesRead } = await file.read(buffer, 0, buffer.length, start);
-    if (bytesRead !== buffer.length) return [];
-    // The extra byte lets us keep a complete first line but discard a partial one.
-    const offset = size > MAX_TAIL_BYTES ? buffer.indexOf(10) + 1 : 0;
-    if (size > MAX_TAIL_BYTES && !offset) return [];
-    raw = buffer.toString('utf8', offset);
+    raw = readFileSync(path, 'utf8');
   } catch {
     return [];
-  } finally {
-    await file?.close().catch(() => {});
   }
   const lines = raw.split('\n').filter((line) => line.trim().length > 0).slice(-maxLines);
   const entries = [];
@@ -81,7 +66,7 @@ function reconcile(entries) {
 // Opt-in text cleaning (OMC_CONTEXT_TEXT_SANITIZE=1 or true): the ledger fields are cleaned before they are injected.
 // The module is loaded only when the switch is on; with the switch off the fields are injected unchanged.
 export async function runsReconciliationContext({ stateRoot }) {
-  const findings = reconcile(await readLedgerTail(stateRoot));
+  const findings = reconcile(readLedgerTail(stateRoot));
   if (findings.length === 0) return null;
 
   // Ledger fields are data. With the switch on the run and the session id are identifiers: each is written exactly (escaped,
