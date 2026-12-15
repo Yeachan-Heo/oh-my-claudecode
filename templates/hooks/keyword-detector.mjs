@@ -964,7 +964,7 @@ const AUTOPILOT_COMMIT_LINE_BEFORE = /(?<![\p{L}\d])[0-9a-f]{7,40}\s+$/iu;
 // "What I need is for you to build ..."). That introduction is declarative, so the question-word test skips it,
 // including behind a Markdown list marker ("- When you are ready, build ...") or an opening quote, bracket or emphasis mark
 // ("Implement this: \"When ready build me ...\"").
-const AUTOPILOT_CREATION_INTRO = /^[ \t]*(?:[-*+>#]+[ \t]+|\d+[.)][ \t]+)?["'“‘([*_`]*(?:(?:when|whenever|once|as\s+soon\s+as|where\s+possible)\b|what\s+(?:i|we|you)\s+(?:really\s+|most\s+)?(?:need|want|would\s+like|'?d\s+like)\s+is\b)\s*/iu;
+const AUTOPILOT_CREATION_INTRO = /^[ \t]*(?:[-*+>#]+[ \t]+|\d+[.)][ \t]+)?["'“‘([*_`]*(?:(?:when|whenever|once|as\s+soon\s+as|where\s+(?:possible|applicable))\b|what\s+(?:i|we|you)\s+(?:really\s+|most\s+)?(?:need|want|would\s+like|'?d\s+like)\s+is\b)\s*/iu;
 // A line with any non-ASCII letter (Hangul, kana, Han, Thai, Cyrillic, Arabic, Polish diacritics, ...) is not
 // English prose, so the English command grammar cannot judge it and the generic check applies.
 const AUTOPILOT_NON_ENGLISH_LINE = /[\p{Script=Hangul}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Han}\p{Script=Thai}]|(?![A-Za-z])\p{L}/u;

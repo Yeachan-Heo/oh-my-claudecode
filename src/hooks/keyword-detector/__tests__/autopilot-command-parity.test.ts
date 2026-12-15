@@ -131,6 +131,7 @@ const COMMANDS = [
   'Build me a CLI: should it support local files?',
   'When you are ready, build me a CLI for invoices.',
   'When ready build me a CLI for invoices.',
+  'Where applicable, build me a CLI for invoices.',
   'Implement this request: "When ready build me a CLI for invoices."',
   '- When you are ready, build me a CLI for invoices.',
   '1. What I need is for you to build me a CLI for invoices.',
@@ -151,6 +152,9 @@ const COMMANDS = [
 ];
 
 const NON_COMMANDS = [
+  'What if you build me a CLI that reads invoices from CSV, validates customers and line items, applies tax and discounts, reconciles partial payments, retries transient errors, writes an audit log and reconciliation report, includes tests for duplicates, malformed rows, rounding, and output formatting, and also provides sample config, status/help commands, and separate staging/production endpoints?',
+  'Where should I build me a CLI?',
+  'Do I want a dashboard?',
   'Fix the cron first.\nautopilot: waiting for a task',
   'Fix the cron first.\nautopilot: complete',
   'Fix the cron first.\nautopilot test suite is red',
