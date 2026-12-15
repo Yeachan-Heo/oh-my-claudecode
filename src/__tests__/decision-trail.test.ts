@@ -345,7 +345,12 @@ describe('native decision trail', () => {
       }
       console.log(JSON.stringify({ paths, rows: await Promise.all(paths.map(readDecisionTrail)) }));
     `;
-    const env = { OMC_STATE_DIR: '', OMC_DISABLE_MULTIREPO: '', GIT_CEILING_DIRECTORIES: resolve(workspace) };
+    // Keep the marker outside the child's temp root even for checkouts under /tmp.
+    const scratch = tempDir();
+    const env = {
+      TMPDIR: scratch, TEMP: scratch, TMP: scratch,
+      OMC_STATE_DIR: '', OMC_DISABLE_MULTIREPO: '', GIT_CEILING_DIRECTORIES: resolve(workspace),
+    };
     const local = JSON.parse(await runSource(code, [sourceUrl, first, second], env));
     expect(local.paths[0].startsWith(join(workspace, '.omc') + sep)).toBe(true);
     expect(local.paths[1].startsWith(join(workspace, '.omc') + sep)).toBe(true);

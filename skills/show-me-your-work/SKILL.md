@@ -25,18 +25,24 @@ not a recap or a hand-written TSV append.
 
 ## Persist a row
 
-Use `src/features/decision-trail/index.ts`. The module exports
+Use the installed `dist/features/decision-trail/index.js` module. It exports
 `defaultDecisionTrailPath(taskSlug, worktreeRoot?, env?)`,
 `appendDecisionTrail(trailPath, entry)`, and `readDecisionTrail(trailPath)`.
 Both file operations are async. Await each operation and report failures.
 
-Run this source invocation from the OMC source checkout with its installed
-`tsx` dependency. Replace the project directory, task slug, run ID, and note.
-Use an absolute project directory. For this checkout, omit that argument.
+Set `OMC_PACKAGE_ROOT` to the absolute installed OMC package directory (the
+directory containing `package.json` and `dist`; for a global npm install,
+`$(npm root -g)/oh-my-claude-sisyphus`). Replace the project directory, task
+slug, run ID, and note. Always pass the target project's absolute root so
+running from the package directory does not select the package's state.
 
 ```bash
-node --import tsx --input-type=module <<'JS'
-	import { appendDecisionTrail, defaultDecisionTrailPath } from './src/features/decision-trail/index.ts';
+OMC_PACKAGE_ROOT='/absolute/installed/package/directory' node --input-type=module <<'JS'
+	import { join } from 'node:path';
+	import { pathToFileURL } from 'node:url';
+	const { appendDecisionTrail, defaultDecisionTrailPath } = await import(
+		pathToFileURL(join(process.env.OMC_PACKAGE_ROOT, 'dist/features/decision-trail/index.js')).href
+	);
 	const trail = defaultDecisionTrailPath('audit-task', '/absolute/project/directory');
 	const row = await appendDecisionTrail(trail, {
 		taskSlug: 'audit-task',
@@ -50,7 +56,9 @@ node --import tsx --input-type=module <<'JS'
 JS
 ```
 
-This is a source-module entry point, not an installed `omc` subcommand.
+This is a compiled-module entry point, not an `omc` subcommand; no source
+checkout or `tsx` loader is required. Before appending to inherited work,
+follow the migration instructions below and read the selected trail.
 The writer adds a UTC ISO `ts` when you omit it. You can supply a UTC ISO
 timestamp for recorded events.
 
@@ -59,6 +67,26 @@ The root follows native `OMC_STATE_DIR` and parent `.omc-workspace` resolution.
 The project scope separates sibling repositories under a shared root.
 Sessions for the same project and task share one file. The task slug accepts
 only lowercase letters, digits, and single separating hyphens, up to 128 characters.
+
+## Inherit a legacy location
+
+The resolver does not discover or migrate the old
+`<OMC root>/state/decision-trail-{task-slug}.tsv` location. Before starting a
+replacement trail, check that location as well as the resolved canonical path.
+
+- Confirm the legacy file belongs to this project and task from its evidence;
+  a shared root or matching slug alone does not establish ownership.
+- Pause all writers to both paths. Validate the legacy file with
+  `readDecisionTrail`; preserve and report malformed history instead of migrating it.
+- If the canonical file is absent, copy the complete legacy file byte-for-byte
+  using exclusive creation (never overwrite), retaining the original as a backup.
+  Re-read the canonical copy before resuming writers there. Do not reorder rows,
+  change tags, or duplicate the header: correction references use physical lines.
+- If both paths already exist, do not concatenate, overwrite, or silently pick
+  one. Report both histories for explicit reconciliation; line-number references
+  cannot be safely merged automatically. Leave unrelated or uncertain history alone.
+- After migration, append a new run-start row naming the legacy source and
+  inherited line range. All subsequent writers use the canonical path.
 
 ## Keep the five columns
 

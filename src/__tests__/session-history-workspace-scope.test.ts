@@ -21,7 +21,7 @@ vi.mock('fs', async (importOriginal) => {
 });
 vi.mock('fs/promises', async (importOriginal) => {
   const actual = await importOriginal<typeof import('fs/promises')>();
-  return { ...actual, readFile: vi.fn(actual.readFile) };
+  return { ...actual, open: vi.fn(actual.open), readFile: vi.fn(actual.readFile) };
 });
 
 const query = 'workspace fixture needle';
@@ -64,6 +64,7 @@ describe('workspace-only session history', () => {
     vi.mocked(fs.createReadStream).mockClear();
     vi.mocked(fs.readdirSync).mockClear();
     vi.mocked(fsp.readFile).mockClear();
+    vi.mocked(fsp.open).mockClear();
   }
 
   function expectNoForeignReads() {
@@ -77,6 +78,7 @@ describe('workspace-only session history', () => {
     const opened = [
       ...vi.mocked(fs.createReadStream).mock.calls.map(call => recordedPath(call[0])),
       ...vi.mocked(fsp.readFile).mock.calls.map(call => recordedPath(call[0])),
+      ...vi.mocked(fsp.open).mock.calls.map(call => recordedPath(call[0])),
     ];
     const enumerated = vi.mocked(fs.readdirSync).mock.calls.map(call => recordedPath(call[0]));
     for (const canary of canaries) expect(opened).not.toContain(normalized(canary));
@@ -250,8 +252,8 @@ describe('workspace-only session history', () => {
     const report = await search({ workingDirectory: cwd });
     expect(report.results.map(result => result.sessionId)).toEqual(['canonical']);
     expect(report.scope.workingDirectory).toBe(active);
-    if (process.platform !== 'win32') {
-      const differentCase = join(home, 'MAIN');
+    const differentCase = join(home, 'MAIN');
+    if (process.platform !== 'win32' && !fs.existsSync(differentCase)) {
       fs.mkdirSync(differentCase);
       transcript(active, 'different-case', differentCase);
       expect((await search()).results.map(result => result.sessionId)).toEqual(['canonical']);
@@ -339,8 +341,19 @@ describe('workspace-only session history', () => {
 
     expect(report.results.map(result => result.sessionId).sort()).toEqual(['replay', 'summary']);
     expect(report.results.every(result => result.projectPath === active)).toBe(true);
-    expect(vi.mocked(fsp.readFile).mock.calls.map(call => String(call[0]))).toContain(join(sessions, 'summary.json'));
+    expect(vi.mocked(fsp.open).mock.calls.map(call => String(call[0]))).toContain(join(sessions, 'summary.json'));
     expectNoForeignReads();
+  });
+
+  it('rejects a summary directory replaced during a pending read', async () => {
+    const sessions = join(active, '.omc', 'sessions');
+    const replacement = join(home, 'replacement');
+    writeJson(join(sessions, 'same.json'), { session_id: 'same', summary: 'unrelated' });
+    writeJson(join(replacement, 'same.json'), { session_id: 'same', summary: query });
+    const pending = search();
+    fs.renameSync(sessions, `${sessions}-old`);
+    fs.symlinkSync(replacement, sessions, 'junction');
+    expect((await pending).results).toEqual([]);
   });
 
   it('keeps POSIX backslash paths distinct in the workspace ownership cache', async () => {
@@ -351,12 +364,14 @@ describe('workspace-only session history', () => {
     }
     fs.mkdirSync(nestedPath);
     fs.mkdirSync(join(nestedPath, '.git'));
-    transcript(join(active, 'src', 'deep'), 'owned-child');
-    const foreign = transcript(nestedPath, 'nested-repository', active);
-    canaries.push(foreign);
-    foreignDirs.push(dirname(foreign));
+    const child = join(active, 'src', 'deep');
+    process.chdir(child);
+    const owned = transcript(child, 'owned-child');
+    const foreign = transcript(nestedPath, 'nested-repository');
+    expect(dirname(foreign)).toBe(dirname(owned));
     expect((await search()).results.map(result => result.sessionId)).toEqual(['owned-child']);
-    expectNoForeignReads();
+    // Both transcripts must be inspected to distinguish their recorded cwd.
+    expect(vi.mocked(fs.createReadStream).mock.calls.map(call => call[0])).toContain(foreign);
   });
 
   it.each(['home', 'workspace'])('does not infer artifact ownership at a shared %s root', async kind => {

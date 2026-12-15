@@ -516,7 +516,26 @@ async function collectMatchesFromFile(
   if (options.workspace && (!target.workspaceBoundary || !isConfinedPath(target.filePath, target.workspaceBoundary))) return;
   if (target.sourceType === 'omc-session-summary' && target.filePath.endsWith('.json')) {
     try {
-      const payload = JSON.parse(await import('fs/promises').then((fs) => fs.readFile(target.filePath, 'utf-8')));
+      const fs = await import('fs/promises');
+      let text: string;
+      if (options.workspace) {
+        const boundary = target.workspaceBoundary;
+        if (!boundary || !isConfinedPath(target.filePath, boundary)) return;
+        const expected = lstatSync(target.filePath, { bigint: true });
+        if (!expected.isFile()) return;
+        const handle = await fs.open(target.filePath, 'r');
+        try {
+          const opened = await handle.stat({ bigint: true });
+          if (opened.dev !== expected.dev || opened.ino !== expected.ino ||
+              !isConfinedPath(target.filePath, boundary)) return;
+          text = await handle.readFile('utf8');
+        } finally {
+          await handle.close();
+        }
+      } else {
+        text = await fs.readFile(target.filePath, 'utf8');
+      }
+      const payload = JSON.parse(text);
       const entry = buildSearchableEntry(payload as Record<string, unknown>, target);
       if (!entry) return;
       if (options.workspace && !options.workspace.ownsProject(entry.projectPath)) return;
