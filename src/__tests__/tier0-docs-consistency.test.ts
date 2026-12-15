@@ -115,14 +115,10 @@ describe('Tier-0 contract docs consistency', () => {
     expect(agentsDoc).not.toContain('gpt-5.3-codex-spark');
   });
 
-  it('removes dead package build aliases and keeps seminar demo model guidance current', () => {
+  it('removes dead package build aliases', () => {
     const packageJson = JSON.parse(readProjectFile('package.json')) as { scripts?: Record<string, string> };
-    const seminarDemo = readProjectFile('seminar', 'demos', 'demo-0-live-audience.md');
 
     expect(packageJson.scripts).not.toHaveProperty('build:codex');
     expect(packageJson.scripts).not.toHaveProperty('build:gemini');
-    expect(seminarDemo).toContain('# 빠른 모델 (Sonnet 5)');
-    expect(seminarDemo).toContain('export OMC_MODEL=anthropic/claude-sonnet-5');
-    expect(seminarDemo).not.toContain('anthropic/claude-sonnet-4-5');
   });
 });

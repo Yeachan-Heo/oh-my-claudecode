@@ -3502,6 +3502,10 @@ export function isSameEntryRealpath(
 }
 
 function isMainModule(): boolean {
+  // src/cli/index.ts already dispatches --hook and calls main(); no second run.
+  if ((globalThis as unknown as Record<symbol, unknown>)[Symbol.for("omc.hookViaCli")]) {
+    return false;
+  }
   try {
     // First check: must have --hook=<type> argument, otherwise this is not a hook invocation
     const hasHookArg = process.argv.slice(2).some((a) => a.startsWith("--hook="));
