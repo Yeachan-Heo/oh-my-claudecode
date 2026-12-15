@@ -2419,6 +2419,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
   it.each([
     `bash -c 'python.exe $"C:/hooks/other.py"'; python.exe C:/hooks/audit.py`,
     'C:/Python/python.exe -W ignore::DeprecationWarning audit.py',
+    'C:/Python/python.exe C:/hooks/audit.py /tmp',
     String.raw`C:/Python/python.exe C:/hooks/audit.py $'\u00e9.txt'`,
     String.raw`C:/Python/python.exe $'\U000000e9.txt' C:/hooks/audit.py`,
   ])('retains Windows hook collisions after an incomplete scan: %s', (command) => {
@@ -2436,6 +2437,30 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
       'files = scan()',
       'assert any(role == guard["UNSCANNED"] for role, _ in files), files',
       'assert any(role == guard["OTHER_PROGRAM"] and ntpath.normpath(p) == ntpath.normpath("C:/hooks/audit.py") for role, p in files), files',
+    ].join('\n'), [GUARD, f.settings, ...guardArgs(f)]);
+    expect(result.status, result.stderr).toBe(0);
+  });
+
+  it('protects a bare output script before speculative Windows PATH joins exhaust recovery', () => {
+    const f = fixture('bare-recovery');
+    const PATH = [...Array.from({ length: 99 }, (_, i) => `C:/bin${i}`), 'C:/hooks'].join(';');
+    const filters = Array.from({ length: 60 }, (_, i) => `-W ignore::DeprecationWarning:pkg${i}`).join(' ');
+    const command = `C:/Python/python.exe ${filters} audit.py`;
+    writeFileSync(f.settings, JSON.stringify({ env: { PATH }, statusLine: { type: 'command', command } }));
+    const result = runPyCode([
+      'import ntpath, os, runpy, sys',
+      'settings = sys.argv.pop(2)',
+      'sys.argv = sys.argv[1:]',
+      'guard = runpy.run_path(sys.argv[0])',
+      'scan = guard["registered_runtime_files"]',
+      'output = "C:/hooks/audit.py"',
+      'scan.__globals__.update(SETTINGS=settings, LOG=output)',
+      'os.name, os.path, os.sep, os.pathsep = "nt", ntpath, ntpath.sep, ntpath.pathsep',
+      'files = scan()',
+      'assert any(role == guard["UNSCANNED"] for role, _ in files)',
+      'paths = [ntpath.normpath(p) for role, p in files if role == guard["OTHER_PROGRAM"]]',
+      'assert ntpath.normpath(output) in paths',
+      'assert len(paths) <= guard["MAX_COMMAND_PROGRAMS"]',
     ].join('\n'), [GUARD, f.settings, ...guardArgs(f)]);
     expect(result.status, result.stderr).toBe(0);
   });
