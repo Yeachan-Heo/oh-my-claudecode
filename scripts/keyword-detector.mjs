@@ -1144,7 +1144,7 @@ function hasExplicitAutopilotInvocationContext(text, position, keywordLength, ke
   // Mask quoted requirements without shifting offsets or hiding a later, unquoted question.
   // A colon ends the creation phrase's clause: a question after it ("Build me a CLI: should it list files?") asks about the requirement, not the request.
   const requirement = text.slice(position + keywordLength, lineEnd);
-  const colonBreak = requirement.search(/:(?=\s|$)/);
+  const colonBreak = requirement.replace(QUOTED_SPAN_PATTERN, span => 'x'.repeat(span.length)).search(/:(?=\s|$)/);
   const creationClause = colonBreak === -1 ? requirement : requirement.slice(0, colonBreak);
   const sentenceSource = creation
     ? text.slice(0, lineStart) + (text.slice(lineStart, position + keywordLength) + creationClause).replace(QUOTED_SPAN_PATTERN, span => 'x'.repeat(span.length))

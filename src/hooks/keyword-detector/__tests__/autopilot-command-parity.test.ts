@@ -129,6 +129,7 @@ const COMMANDS = [
   `${'please autopilot? what is it?\n'.repeat(25)}Then do the work.\n$autopilot fix the bug`,
   // Creation requirements behind a conditional, pseudo-cleft, or commit revision are declarative requests
   'Build me a CLI: should it support local files?',
+  'Build me a CLI with the prompt "Continue? 1: Yes; 2: No".',
   'When you are ready, build me a CLI for invoices.',
   'When ready build me a CLI for invoices.',
   'Where applicable, build me a CLI for invoices.',
