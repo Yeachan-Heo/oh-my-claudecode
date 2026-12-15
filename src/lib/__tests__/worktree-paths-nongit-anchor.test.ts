@@ -47,7 +47,6 @@ import {
   resolveNonGitStateAnchor,
   isSensitiveStateLocation,
   clearWorktreeCache,
-  ensureAllOmcDirs,
 } from '../worktree-paths.js';
 
 const gitAvailable = (() => {
@@ -342,13 +341,13 @@ describe('#3873 non-git state-root anchoring', () => {
       const base = join(scratch, 'e2e');
       mkdirSync(join(base, 'one', 'two'), { recursive: true });
       process.chdir(base);
-      ensureAllOmcDirs();
+      mkdirSync(getOmcRoot(), { recursive: true });
       const root = getOmcRoot();
 
       for (const dir of [join(base, 'one'), join(base, 'one', 'two')]) {
         process.chdir(dir);
         clearWorktreeCache();
-        ensureAllOmcDirs();
+        mkdirSync(getOmcRoot(), { recursive: true });
         expect(getOmcRoot()).toBe(root);
       }
       expect(root).toBe(join(fakeHome, '.omc'));

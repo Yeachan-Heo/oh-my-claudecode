@@ -458,6 +458,7 @@ Examples:
     }
 
     // Legacy (non-profile) path
+    console.error(chalk.yellow('Deprecated: omc config-stop-callback has no replacement command and will be removed in the next major release.'));
     const validTypes = ['file', 'telegram', 'discord', 'slack'];
     if (!validTypes.includes(type)) {
       console.error(chalk.red(`Invalid callback type: ${type}`));
@@ -691,7 +692,7 @@ Examples:
  * Info command - Show system information
  */
 program
-  .command('info')
+  .command('info', { hidden: true })
   .description('Show system and agent information')
   .addHelpText('after', `
 Examples:
@@ -738,7 +739,7 @@ Examples:
  * Test command - Test prompt enhancement
  */
 program
-  .command('test-prompt <prompt>')
+  .command('test-prompt <prompt>', { hidden: true })
   .description('Test how a prompt would be enhanced')
   .addHelpText('after', `
 Examples:
@@ -845,7 +846,7 @@ Examples:
  * Called automatically after npm install to ensure hooks/settings are updated with NEW code
  */
 program
-  .command('update-reconcile')
+  .command('update-reconcile', { hidden: true })
   .description('Internal: Reconcile runtime state after update (called by update command)')
   .option('-v, --verbose', 'Show detailed output')
   .option('--skip-grace-period', 'Bypass 24h grace period for cache purge')
@@ -931,6 +932,7 @@ Examples:
   $ CLAUDE_CONFIG_DIR=$HOME/.claude-isolated-workspace omc install  Isolated config directory`)
   .action(async (options) => {
     if (!options.quiet) {
+      console.error(chalk.yellow('Deprecated: "omc install" will be removed in the next major release. Use "omc setup" instead.'));
       console.log(chalk.blue('╔═══════════════════════════════════════════════════════════╗'));
       console.log(chalk.blue('║         Oh-My-ClaudeCode Installer                        ║'));
       console.log(chalk.blue('║   Multi-Agent Orchestration for Claude Code               ║'));
@@ -1481,31 +1483,6 @@ Examples:
   });
 
 /**
- * Postinstall command - Silent install for npm postinstall hook
- */
-program
-  .command('postinstall', { hidden: true })
-  .description('Run post-install setup (called automatically by npm)')
-  .action(async () => {
-    // Silent install - only show errors
-    const result = installOmc({
-      force: false,
-      verbose: false,
-      skipClaudeCheck: true
-    });
-
-    if (result.success) {
-      console.log(chalk.green('✓ Oh-My-ClaudeCode installed successfully!'));
-      console.log(chalk.gray('  Run "oh-my-claudecode info" to see available agents.'));
-      printPluginSetupHints();
-    } else {
-      // Don't fail the npm install, just warn
-      console.warn(chalk.yellow('⚠ Could not complete OMC setup:'), result.message);
-      console.warn(chalk.gray('  Run "oh-my-claudecode install" manually to complete setup.'));
-    }
-  });
-
-/**
  * HUD command - Run the OMC HUD statusline renderer
  * In --watch mode, loops continuously for use in a tmux pane.
  */
@@ -1652,7 +1629,7 @@ program
  * Read-only eligibility check + generated closure inventory. Never deletes files.
  */
 program
-  .command('alias-retirement')
+  .command('alias-retirement', { hidden: true })
   .description('Alias retirement verifier and generated-closure inventory (issue #3711)')
   .helpOption(false)
   .allowUnknownOption(true)

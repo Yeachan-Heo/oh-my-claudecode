@@ -43,9 +43,6 @@ export interface JobStatus {
 // Schema version - bump when adding migrations
 const DB_SCHEMA_VERSION = 1;
 
-// Default max age for cleanup: 24 hours
-const DEFAULT_CLEANUP_MAX_AGE_MS = 24 * 60 * 60 * 1000;
-
 // Type alias for the Database constructor
 type DatabaseConstructor = typeof BetterSqlite3;
 
@@ -656,37 +653,6 @@ export function migrateFromJsonFiles(
   }
 
   return result;
-}
-
-// --- Cleanup ---
-
-/**
- * Delete completed/failed/timeout jobs older than the specified age.
- * Only removes terminal-state jobs; active jobs are never cleaned up.
- *
- * @param maxAgeMs - Maximum age in milliseconds (default: 24 hours)
- * @returns Number of jobs deleted, 0 on failure
- */
-export function cleanupOldJobs(
-  maxAgeMs: number = DEFAULT_CLEANUP_MAX_AGE_MS,
-  cwd?: string,
-): number {
-  const db = getDb(cwd);
-  if (!db) return 0;
-
-  try {
-    const cutoff = new Date(Date.now() - maxAgeMs).toISOString();
-    const stmt = db.prepare(`
-      DELETE FROM jobs
-      WHERE status IN ('completed', 'failed', 'timeout')
-        AND spawned_at < ?
-    `);
-    const info = stmt.run(cutoff);
-    return info.changes;
-  } catch (error) {
-    console.error("[job-state-db] Failed to cleanup old jobs:", error);
-    return 0;
-  }
 }
 
 // --- Stats ---

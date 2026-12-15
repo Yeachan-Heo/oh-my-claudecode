@@ -6,6 +6,7 @@
 
 /**
  * Recovery error types
+ * @deprecated no replacement; removal in the next major
  */
 export type RecoveryErrorType =
   | 'context_window_limit'
@@ -18,6 +19,7 @@ export type RecoveryErrorType =
 
 /**
  * Recovery result
+ * @deprecated no replacement; removal in the next major
  */
 export interface RecoveryResult {
   /** Whether recovery was attempted */
@@ -32,6 +34,7 @@ export interface RecoveryResult {
 
 /**
  * Parsed token limit error information
+ * @deprecated no replacement; removal in the next major
  */
 export interface ParsedTokenLimitError {
   /** Current number of tokens in the conversation */
@@ -52,6 +55,7 @@ export interface ParsedTokenLimitError {
 
 /**
  * Retry state for recovery attempts
+ * @deprecated no replacement; removal in the next major
  */
 export interface RetryState {
   /** Number of retry attempts made */
@@ -62,6 +66,7 @@ export interface RetryState {
 
 /**
  * Truncation state for progressive truncation
+ * @deprecated no replacement; removal in the next major
  */
 export interface TruncateState {
   /** Number of truncation attempts made */
@@ -72,6 +77,7 @@ export interface TruncateState {
 
 /**
  * Message data structure
+ * @deprecated no replacement; removal in the next major
  */
 export interface MessageData {
   info?: {
@@ -101,6 +107,7 @@ export interface MessageData {
 
 /**
  * Stored message metadata
+ * @deprecated no replacement; removal in the next major
  */
 export interface StoredMessageMeta {
   id: string;
@@ -116,6 +123,7 @@ export interface StoredMessageMeta {
 
 /**
  * Stored text part
+ * @deprecated no replacement; removal in the next major
  */
 export interface StoredTextPart {
   id: string;
@@ -129,6 +137,7 @@ export interface StoredTextPart {
 
 /**
  * Stored tool part
+ * @deprecated no replacement; removal in the next major
  */
 export interface StoredToolPart {
   id: string;
@@ -147,6 +156,7 @@ export interface StoredToolPart {
 
 /**
  * Stored reasoning/thinking part
+ * @deprecated no replacement; removal in the next major
  */
 export interface StoredReasoningPart {
   id: string;
@@ -158,6 +168,7 @@ export interface StoredReasoningPart {
 
 /**
  * Union of all stored part types
+ * @deprecated no replacement; removal in the next major
  */
 export type StoredPart =
   | StoredTextPart
@@ -173,6 +184,7 @@ export type StoredPart =
 
 /**
  * Unified recovery configuration
+ * @deprecated no replacement; removal in the next major
  */
 export interface RecoveryConfig {
   /** Whether to enable context window limit recovery */
@@ -193,6 +205,7 @@ export interface RecoveryConfig {
 
 /**
  * Configuration for retry behavior
+ * @deprecated no replacement; removal in the next major
  */
 export const RETRY_CONFIG = {
   /** Maximum retry attempts */
@@ -207,6 +220,7 @@ export const RETRY_CONFIG = {
 
 /**
  * Configuration for truncation behavior
+ * @deprecated no replacement; removal in the next major
  */
 export const TRUNCATE_CONFIG = {
   /** Maximum truncation attempts */
