@@ -1,6 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
+import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterAll, describe, expect, it } from 'vitest';
@@ -23,6 +24,47 @@ function fixture(): string {
 }
 
 describe('stale-run and run-reconciliation advisories used by session-start', () => {
+  it('charges child startup against the absolute SessionStart deadline from run.cjs', () => {
+    const dir = fixture();
+    const runner = fileURLToPath(new URL('../../scripts/run.cjs', import.meta.url));
+    const hook = fileURLToPath(new URL('../../scripts/session-start.mjs', import.meta.url));
+    const preload = join(dir, 'clock.cjs');
+    const receipt = join(dir, 'deadline.txt');
+    const wiki = join(dir, '.omc', 'wiki');
+    mkdirSync(wiki, { recursive: true });
+    writeFileSync(join(wiki, 'guide.md'), '# Guide');
+    writeFileSync(join(wiki, 'index.md'), 'Runner guide');
+    const start = Date.now();
+    const { resolveGenericTimeoutMs, resolveHookTimeoutMs } = createRequire(import.meta.url)(runner);
+    const budget = resolveGenericTimeoutMs(resolveHookTimeoutMs(hook, []));
+    // Simulate startup without sleeping: only the delayed child has <1s left.
+    writeFileSync(preload, `
+      const target = require('node:path').basename(process.argv[1]);
+      if (target === 'run.cjs') Date.now = () => ${start};
+      if (target === 'session-start.mjs') {
+        require('node:fs').writeFileSync(${JSON.stringify(receipt)}, String(process.env.OMC_SESSION_START_DEADLINE_MS));
+        Date.now = () => ${start} + Number(process.env.STARTUP_MS);
+      }
+    `);
+    const run = (startup: number) => {
+      rmSync(receipt, { force: true });
+      const output = JSON.parse(execFileSync(process.execPath, [runner, hook], {
+        cwd: dir, encoding: 'utf8', timeout: 15000,
+        input: JSON.stringify({ hook_event_name: 'SessionStart', session_id: 'current', cwd: dir }),
+        env: {
+          PATH: process.env.PATH, HOME: dir, USERPROFILE: dir,
+          NODE_OPTIONS: `--require ${JSON.stringify(preload)}`, STARTUP_MS: String(startup),
+          OMC_NOTIFY: '0', OMC_HOOK_BACKGROUND_CHILD: '1', NODE_ENV: 'test',
+        },
+      }));
+      expect(readFileSync(receipt, 'utf8')).toBe(String(start + budget));
+      expect(output.continue).toBe(true);
+      return output.hookSpecificOutput?.additionalContext ?? '';
+    };
+    expect(run(0)).toContain('Runner guide');
+    expect(run(budget - 900)).not.toContain('Runner guide');
+  });
+
   it('includes both advisories when session-start runs outside a workspace', () => {
     const dir = mkdtempSync(join(tmpdir(), 'omc-session-start-markerless-'));
     fixtures.push(dir);
