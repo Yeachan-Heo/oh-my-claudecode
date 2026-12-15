@@ -622,6 +622,17 @@ const verdict = decideWatchVerdict(facts, { nowMs });
 - Unknown mergeability waits at the poll interval; it is never an error
 - Mechanism credit: pstack watch-pr (see docs/CREDITS.md)
 
+## Decision trail
+
+Import `defaultDecisionTrailPath`, `appendDecisionTrail` and `readDecisionTrail`
+from `src/features/index.ts`. Resolve a lowercase kebab-case task slug with
+`defaultDecisionTrailPath(slug, worktreeRoot)` to share the same
+`state/decision-trail-{slug}.tsv` as `show-me-your-work` and `recall`.
+Sessions using the same state root and slug share a log. Both operations
+take the path and return promises. Append a `DecisionTrailEntry` as the
+second argument; for corrections, set `supersedes` to the earlier row's
+physical `line` number. Notes are not verification receipts.
+
 ## Verification Ledger
 
 Durable, append-only record of verification verdicts at

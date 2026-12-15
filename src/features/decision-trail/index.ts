@@ -1,7 +1,7 @@
 import { appendFileSync, readFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { join } from 'node:path';
 import { withFileLock, lockPathFor } from '../../lib/file-lock.js';
-import { getGitTopLevel, getOmcRoot, getProjectIdentifier } from '../../lib/worktree-paths.js';
+import { getOmcRoot } from '../../lib/worktree-paths.js';
 import { renderLedgerCell } from '../verification-ledger/ledger.js';
 
 export const DECISION_TRAIL_HEADER = 'ts\ttask\tdecision\trejected\tevidence';
@@ -43,17 +43,14 @@ function validateTaskSlug(taskSlug: string): void {
   }
 }
 
-/** Follow the native ledger's state-root/project/state layout, including redirected roots. */
+/** Share the task log and lock with show-me-your-work and recall. */
 export function defaultDecisionTrailPath(
   taskSlug: string,
   worktreeRoot?: string,
   env: NodeJS.ProcessEnv = process.env,
 ): string {
   validateTaskSlug(taskSlug);
-  const root = worktreeRoot ? resolve(worktreeRoot) : getGitTopLevel() ?? process.cwd();
-  // Workspace markers select the shared state root, not the individual repo's identity.
-  const projectId = getProjectIdentifier(root, { ...env, OMC_DISABLE_MULTIREPO: '1' });
-  return join(getOmcRoot(worktreeRoot, env), projectId, 'state', `decision-trail-${taskSlug}.tsv`);
+  return join(getOmcRoot(worktreeRoot, env), 'state', `decision-trail-${taskSlug}.tsv`);
 }
 
 function parseIdentity(value: unknown): DecisionTrailIdentity {

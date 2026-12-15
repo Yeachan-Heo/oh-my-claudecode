@@ -357,6 +357,16 @@ export {
   type WatchVerdict,
   type WatchVerdictKind,
 } from './watch-pr/index.js';
+export {
+  appendDecisionTrail,
+  DECISION_TRAIL_HEADER,
+  defaultDecisionTrailPath,
+  readDecisionTrail,
+  type DecisionTrailEntry,
+  type DecisionTrailIdentity,
+  type DecisionTrailRow,
+} from './decision-trail/index.js';
+
 // verification-ledger - durable append-only verification verdict TSV
 export {
   appendLedgerEntry,

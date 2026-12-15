@@ -131,19 +131,27 @@ export async function appendLedgerEntry(ledgerPath: string, entry: LedgerEntry):
     { timeoutMs: 30_000, retryDelayMs: 25, staleLockMs: 30_000 },
   );
 }
-/** Read every entry; malformed rows are skipped with their line number kept out. */
-export async function readLedger(ledgerPath: string): Promise<LedgerEntry[]> {
+/** Read raw data cells so strict consumers can inspect rows before tolerant parsing. */
+export async function readLedgerRows(ledgerPath: string): Promise<string[][]> {
   if (!existsSync(ledgerPath)) {
     return [];
   }
   const text = await readFile(ledgerPath, 'utf8');
-  const entries: LedgerEntry[] = [];
+  const rows: string[][] = [];
   for (const raw of text.split('\n')) {
     // A CRLF-written ledger leaves a carriage return on the last cell;
     // strip it so the row parses exactly as an LF row would.
     const line = raw.endsWith('\r') ? raw.slice(0, -1) : raw;
     if (!line || line === LEDGER_HEADER) continue;
-    const cells = line.split('\t');
+    rows.push(line.split('\t'));
+  }
+  return rows;
+}
+
+/** Read every entry; malformed rows are skipped with their line number kept out. */
+export async function readLedger(ledgerPath: string): Promise<LedgerEntry[]> {
+  const entries: LedgerEntry[] = [];
+  for (const cells of await readLedgerRows(ledgerPath)) {
     if (cells.length !== 7) continue;
     const [ts, kind, ref, sha, verdict, evidence, verifier] = cells;
     // Trim the required cells so a hand-edited row of spaces fails the same
