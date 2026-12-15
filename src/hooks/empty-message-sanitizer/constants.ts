@@ -9,11 +9,13 @@
 /**
  * Placeholder text injected for empty messages
  * This prevents API errors about empty content
+ * @deprecated no replacement; removal in the next major
  */
 export const PLACEHOLDER_TEXT = '[user interrupted]';
 
 /**
  * Tool-related part types that count as valid content
+ * @deprecated no replacement; removal in the next major
  */
 export const TOOL_PART_TYPES = new Set([
   'tool',
@@ -23,16 +25,19 @@ export const TOOL_PART_TYPES = new Set([
 
 /**
  * Hook name identifier
+ * @deprecated no replacement; removal in the next major
  */
 export const HOOK_NAME = 'empty-message-sanitizer';
 
 /**
  * Debug log prefix
+ * @deprecated no replacement; removal in the next major
  */
 export const DEBUG_PREFIX = '[empty-message-sanitizer]';
 
 /**
  * Error message patterns for debugging
+ * @deprecated no replacement; removal in the next major
  */
 export const ERROR_PATTERNS = {
   EMPTY_CONTENT: 'all messages must have non-empty content',

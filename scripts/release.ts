@@ -30,6 +30,8 @@ import {
   generateChangelog,
   generateReleaseBody,
   getLatestTag,
+  rewriteMigrationLinks,
+  stampUnreleasedMigrationHeadings,
 } from '../src/lib/release-generation.ts';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -222,8 +224,8 @@ async function fetchCompareCommitAuthors(prevTag: string): Promise<string[]> {
 
 type ReleaseCommand = (command: string, options: { cwd: string; stdio: 'inherit' }) => unknown;
 
-export function regeneratePackageLock(runCommand: ReleaseCommand = execSync): void {
-  runCommand('npm install --package-lock-only --ignore-scripts', { cwd: ROOT, stdio: 'inherit' });
+export function regeneratePackageLock(runCommand: ReleaseCommand = execSync, root = ROOT): void {
+  runCommand('npm install --package-lock-only --ignore-scripts', { cwd: root, stdio: 'inherit' });
 }
 
 export function syncMetadata(runCommand: ReleaseCommand = execSync): void {
@@ -233,10 +235,12 @@ export function syncMetadata(runCommand: ReleaseCommand = execSync): void {
 
 // ── Version file bumping ────────────────────────────────────────────────────
 
-function bumpVersionFiles(newVersion: string, dryRun: boolean): string[] {
+export function bumpVersionFiles(
+  newVersion: string, dryRun: boolean, root = ROOT, runCommand: ReleaseCommand = execSync,
+): string[] {
   const changes: string[] = [];
 
-  const pkgPath = join(ROOT, 'package.json');
+  const pkgPath = join(root, 'package.json');
   const pkg = JSON.parse(readFileSync(pkgPath, 'utf-8'));
   if (pkg.version !== newVersion) {
     pkg.version = newVersion;
@@ -244,7 +248,7 @@ function bumpVersionFiles(newVersion: string, dryRun: boolean): string[] {
     changes.push(`package.json: ${pkg.version} → ${newVersion}`);
   }
 
-  const pluginPath = join(ROOT, '.claude-plugin/plugin.json');
+  const pluginPath = join(root, '.claude-plugin/plugin.json');
   if (existsSync(pluginPath)) {
     const content = readFileSync(pluginPath, 'utf-8');
     const updated = content.replace(/"version":\s*"[^"]*"/, `"version": "${newVersion}"`);
@@ -254,7 +258,7 @@ function bumpVersionFiles(newVersion: string, dryRun: boolean): string[] {
     }
   }
 
-  const marketPath = join(ROOT, '.claude-plugin/marketplace.json');
+  const marketPath = join(root, '.claude-plugin/marketplace.json');
   if (existsSync(marketPath)) {
     const content = readFileSync(marketPath, 'utf-8');
     const updated = content.replace(/"version":\s*"[^"]*"/g, `"version": "${newVersion}"`);
@@ -264,7 +268,7 @@ function bumpVersionFiles(newVersion: string, dryRun: boolean): string[] {
     }
   }
 
-  const claudeMdPath = join(ROOT, 'docs/CLAUDE.md');
+  const claudeMdPath = join(root, 'docs/CLAUDE.md');
   if (existsSync(claudeMdPath)) {
     const content = readFileSync(claudeMdPath, 'utf-8');
     const updated = content.replace(/<!-- OMC:VERSION:[^\s]*? -->/, `<!-- OMC:VERSION:${newVersion} -->`);
@@ -273,8 +277,20 @@ function bumpVersionFiles(newVersion: string, dryRun: boolean): string[] {
       changes.push(`docs/CLAUDE.md: version marker → ${newVersion}`);
     }
   }
+
+  const migrationPath = join(root, 'docs/MIGRATION.md');
+  const migration = stampUnreleasedMigrationHeadings(readFileSync(migrationPath, 'utf-8'), newVersion);
+  if (migration.anchors.length > 0) {
+    const referencePath = join(root, 'docs/REFERENCE.md');
+    const reference = rewriteMigrationLinks(readFileSync(referencePath, 'utf-8'), migration.anchors);
+    if (!dryRun) {
+      writeFileSync(migrationPath, migration.content, 'utf-8');
+      writeFileSync(referencePath, reference, 'utf-8');
+    }
+    changes.push(`docs/MIGRATION.md: ${migration.anchors.length} Unreleased heading(s) → ${newVersion}`);
+  }
   if (!dryRun) {
-    regeneratePackageLock();
+    regeneratePackageLock(runCommand, root);
     changes.push('package-lock.json: regenerated');
   } else {
     changes.push('package-lock.json: would regenerate');
@@ -306,7 +322,7 @@ function releaseNextSteps(version: string): string {
   return `
   git switch -c release/v${version}
   npm run build
-  # The build rewrites CLAUDE.md from docs/CLAUDE.md with the
+  # The build rewrites CLAUDE.md and .github/CLAUDE.md from docs/CLAUDE.md with the
   # new version marker. The golden fixture carries the same marker, and the inventory
   # baseline must be regenerated while HEAD is still the base-branch commit so that
   # provenance.head stays an ancestor after the release squash merge.
@@ -314,7 +330,7 @@ function releaseNextSteps(version: string): string {
   node scripts/generate-inventory-graph.mjs --write
   npm run plugin:shipping:verify
   npm run plugin:shipping:stage
-  git add -- package.json package-lock.json .claude-plugin/plugin.json .claude-plugin/marketplace.json CLAUDE.md docs/CLAUDE.md CHANGELOG.md README.md docs/REFERENCE.md docs/ARCHITECTURE.md .github/release-body.md tests/fixtures/prompt-projection/claude-managed-block.golden inventory/inventory-graph.json
+  git add -- package.json package-lock.json .claude-plugin/plugin.json .claude-plugin/marketplace.json CLAUDE.md docs/CLAUDE.md CHANGELOG.md README.md docs/REFERENCE.md docs/MIGRATION.md .github/CLAUDE.md docs/ARCHITECTURE.md .github/release-body.md tests/fixtures/prompt-projection/claude-managed-block.golden inventory/inventory-graph.json
   git commit -S -m "chore(release): bump version to v${version}"
   git push origin HEAD:release/v${version}
   # Open a release PR from release/v${version} to dev. The signed commit is required; do not push or merge a protected branch directly.
@@ -347,9 +363,10 @@ ${clr('Examples:', c.cyan)}
 
 ${clr('What it does:', c.cyan)}
   1. Bumps version in all 5 files (package.json, plugin.json, marketplace.json, docs/CLAUDE.md, lockfile)
-  2. Generates CHANGELOG.md from the merged PR set when metadata is available
-  3. Generates .github/release-body.md with contributor @mentions
-  4. Runs sync-metadata to update doc badges
+  2. Stamps "Unreleased:" headings in docs/MIGRATION.md with the new version, with their anchors
+  3. Generates CHANGELOG.md from the merged PR set when metadata is available
+  4. Generates .github/release-body.md with contributor @mentions
+  5. Runs sync-metadata to update doc badges
 
 ${clr('After running:', c.cyan)}
 ${releaseNextSteps('X.Y.Z')}

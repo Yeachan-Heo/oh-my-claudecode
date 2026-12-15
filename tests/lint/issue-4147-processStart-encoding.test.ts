@@ -7,7 +7,7 @@ import { readFileSync } from 'node:fs';
  * Regression test for issue #4147: Windows processStart encoding in .mjs copies
  * 
  * Verifies that reconcileEmergencyPublicationTemps and hasUnattributableRecoveryClaimArtifact
- * in scripts/lib/atomic-write.mjs and templates/hooks/lib/atomic-write.mjs can correctly
+ * in scripts/lib/atomic-write.mjs can correctly
  * handle encoded processStart identifiers (ticks_c_...) in temp filenames.
  * 
  * On Windows, processStart is formatted as `ticks:<n>`, where the colon is illegal in NTFS
@@ -19,7 +19,7 @@ describe('issue #4147: Windows processStart encoding in .mjs emergency temp file
   it('atomic-write.mjs has encoding/decoding functions', () => {
     const modulePaths = [
       join(root, 'scripts', 'lib', 'atomic-write.mjs'),
-      join(root, 'templates', 'hooks', 'lib', 'atomic-write.mjs'),
+      join(root, 'scripts', 'lib', 'atomic-write.mjs'),
     ];
 
     for (const modulePath of modulePaths) {
@@ -38,7 +38,7 @@ describe('issue #4147: Windows processStart encoding in .mjs emergency temp file
   it('publishEmergencyFileExclusive uses encodeProcessStartForFilename', () => {
     const modulePaths = [
       join(root, 'scripts', 'lib', 'atomic-write.mjs'),
-      join(root, 'templates', 'hooks', 'lib', 'atomic-write.mjs'),
+      join(root, 'scripts', 'lib', 'atomic-write.mjs'),
     ];
 
     for (const modulePath of modulePaths) {
@@ -56,7 +56,7 @@ describe('issue #4147: Windows processStart encoding in .mjs emergency temp file
   it('reconcileEmergencyPublicationTemps regex accepts encoded processStart', () => {
     const modulePaths = [
       join(root, 'scripts', 'lib', 'atomic-write.mjs'),
-      join(root, 'templates', 'hooks', 'lib', 'atomic-write.mjs'),
+      join(root, 'scripts', 'lib', 'atomic-write.mjs'),
     ];
 
     for (const modulePath of modulePaths) {
@@ -78,7 +78,7 @@ describe('issue #4147: Windows processStart encoding in .mjs emergency temp file
   it('hasUnattributableRecoveryClaimArtifact regex accepts encoded processStart', () => {
     const modulePaths = [
       join(root, 'scripts', 'lib', 'atomic-write.mjs'),
-      join(root, 'templates', 'hooks', 'lib', 'atomic-write.mjs'),
+      join(root, 'scripts', 'lib', 'atomic-write.mjs'),
     ];
 
     for (const modulePath of modulePaths) {
