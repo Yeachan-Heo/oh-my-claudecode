@@ -731,7 +731,8 @@ function insideWrappedQuote(text, position) {
   }
   if (wrappedQuotes?.text !== text) {
     const mask = new Uint8Array(text.length);
-    for (const match of text.matchAll(/«[^«»]*»|“[^“”]*”|"[^"]*"|‘[^‘’]*’|(?<![\p{L}\p{N}])'[^']*'(?![\p{L}\p{N}])/gu)) {
+    // In-word apostrophes (Don't, Don’t) do not close single-quoted prose.
+    for (const match of text.matchAll(/«[^«»]*»|“[^“”]*”|"[^"]*"|‘(?:[^‘’]|(?<=\p{L})’(?=\p{L}))*’|(?<![\p{L}\p{N}])'(?:[^']|(?<=\p{L})'(?=\p{L}))*'(?![\p{L}\p{N}])/gu)) {
       if (!match[0].includes('\n')) continue;
       mask.fill(1, match.index, match.index + match[0].length);
       // An external verb can direct the opening command, not later examples.
@@ -860,7 +861,8 @@ function hasRussianActivation(context, keyword, offset) {
   for (const match of masked.matchAll(activation)) {
     if (match.index + match[0].length !== offset + keyword.length) continue;
     // A reference can report an imperative as well as a modal instruction.
-    const source = masked.slice(0, match.index).split(/[;.!?]/u).at(-1);
+    const { from } = omcRuSpan(masked, match.index, match.index, /[;.!?]/u);
+    const source = masked.slice(from, match.index);
     return !REFERENCE_META_PATTERNS.some(pattern => pattern.test(source));
   }
   return false;
@@ -1055,7 +1057,7 @@ function isInformationalKeywordContext(text, position, keywordLength, keywordTex
     const polite = /^пожалуйста\s*,?$/iu.test(prefix);
     if (polite && /^\s*[.!?？]*\s*$/u.test(suffix)) return false;
     if ((!prefix || polite) && (/^(?:\s*,\s*|\s+)пожалуйста\s*[.!?？]*\s*$/iu.test(suffix) ||
-        /^\s*,\s*(?:а\s+)?(?:что|как|где|когда|почему|зачем|(?:объясни|расскажи)(?:те)?)(?!\p{L})/iu.test(suffix) ||
+        /^\s*,\s*\p{Script=Cyrillic}/u.test(suffix) ||
         /^(?:\s*,\s*|\s+)(?:и|(?:(?:а|и)\s+)?(?:затем|потом))\s+(?:объясни|расскажи)(?:те)?(?=[\s,])/iu.test(suffix))) return false;
   }
   const start = Math.max(0, position - INFORMATIONAL_CONTEXT_WINDOW);
