@@ -3,7 +3,7 @@
 
 # features
 
-Core feature modules for oh-my-claudecode - model routing, state management, verification, and more.
+Core feature modules for oh-my-claudecode - boulder state, context injection, background agents, and more.
 
 ## Purpose
 
@@ -23,7 +23,6 @@ This directory contains self-contained feature modules that enhance orchestratio
 
 | File | Description |
 |------|-------------|
-| `index.ts` | Re-exports all feature modules |
 | `magic-keywords.ts` | Magic keyword detection (search, analyze, ultrathink) |
 | `continuation-enforcement.ts` | Continuation system prompt addition |
 | `auto-update.ts` | Silent version checking and updates |
@@ -132,9 +131,8 @@ const config = getCategoryConfig(category);
 #### When Adding a New Feature
 
 1. Create feature directory with `index.ts`, `types.ts`, `constants.ts`
-2. Export from `features/index.ts`
-3. Update `docs/FEATURES.md` with API documentation
-4. Update `docs/AGENTS.md` if architecture changes
+2. Update `docs/FEATURES.md` with API documentation
+3. Update `docs/AGENTS.md` if architecture changes
 
 #### When Modifying State File Paths
 
