@@ -30,20 +30,20 @@
 
 - **#3702 (inventory/graph, merged via #3721):** `measurements.json` is the machine-readable prompt-metrics artifact for inventory reporting.
 - **#3703 (workflow registry, merged):** Tier-0 role projection ids `role-planner|executor|reviewer|verifier` mirror `WORKFLOW_ROLES` in `src/workflow/registry.ts`. No shared file ownership; no registry edits here.
-- **#3705 (projection parity / install migration):** owns rewiring legacy consumers (`CLAUDE.md`, `docs/CLAUDE.md`, `.github/CLAUDE.md`, `agents/*.md`, `omcSystemPrompt`) onto `composeProjection`. This issue deliberately does **not** touch those files, avoiding ownership conflicts with the sibling lane.
+- **#3705 (projection parity / install migration):** owns rewiring legacy consumers (`CLAUDE.md`, `docs/CLAUDE.md`, `agents/*.md`, `omcSystemPrompt`) onto `composeProjection`. This issue deliberately does **not** touch those files, avoiding ownership conflicts with the sibling lane.
 
 ## Measured acceptance evidence
 
 From `docs/design/issue-3704-prompt-ssot/measurements.json` (reproduce: `npm run prompt-ssot:measure`):
 
-| Metric | Baseline (legacy corpus: 3 CLAUDE.md projections + 19 `agents/*.md`) | SSOT sections | Result |
+| Metric | Baseline (legacy corpus: 2 CLAUDE.md files + 19 `agents/*.md`) | SSOT sections | Result |
 |---|---:|---:|---|
-| Total tokens | 23,970 | 797 | — |
-| Repeated-clause ratio (8-gram) | 0.9662 | 0.3413 | −0.6249 |
-| Repeated tokens (duplicate occurrences) | 15,888 | 136 | **−99.14%** (target ≥35%) |
+| Total tokens | 24,771 | 899 | — |
+| Repeated-clause ratio (8-gram) | 0.1569 | 0.0534 | −0.1035 |
+| Repeated tokens (duplicate occurrences) | 2,599 | 24 | **−99.08%** (target ≥35%) |
 | Max projection drift (composed vs committed) | — | — | **0** (target <5%) |
 
-The reduction exceeds the plan's 35–50% band because the legacy corpus hand-copies boilerplate (frontmatter, delegation tables, session checklists) across all 22 files; the SSOT corpus stores each clause once. The headline number is reported as measured, with the corpus file list embedded in `measurements.json` for reproducibility.
+The baseline includes `CLAUDE.md`, `docs/CLAUDE.md`, and the agent files listed in `measurements.json`. The reduction compares duplicate token counts across the two corpora, not the size of a rendered prompt.
 
 ## Test evidence
 

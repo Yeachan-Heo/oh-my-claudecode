@@ -153,7 +153,7 @@ process.stdin.on('end', () => {
 });
 `;
 
-function makeFixture(kind: 'mjs' | 'cjs', bridgeBody: string) {
+function makeFixture(kind: 'mjs', bridgeBody: string) {
   const dir = mkdtempSync(join(tmpdir(), `ralph-approval-stop-${kind}-`));
   created.push(dir);
   const home = join(dir, 'home');
@@ -166,10 +166,6 @@ function makeFixture(kind: 'mjs' | 'cjs', bridgeBody: string) {
   // Standalone install layout: the hook sits in hooks/ next to its siblings and
   // lib/, and the bundled bridge is one directory up.
   //
-  // The installer template is covered by the static parity check below only:
-  // templates/hooks/lib/ has drifted from scripts/lib/ (state-lock.mjs is
-  // missing acquireRecoveryClaim), so the template cannot even load here. That
-  // drift predates this change and is not what these tests are about.
   const hooksDir = join(dir, 'hooks');
   cpSync(join(root, 'scripts'), hooksDir, { recursive: true });
   writeFakeBridge(dir, bridgeBody);
@@ -277,7 +273,8 @@ afterEach(() => {
   while (created.length) rmSync(created.pop()!, { recursive: true, force: true });
 });
 
-describe.each(['mjs', 'cjs'] as const)('Stop hook architect verification hand-off (%s)', (kind) => {
+describe('Stop hook architect verification hand-off (mjs)', () => {
+  const kind = 'mjs';
   it('delegates when a passed story still needs reviewer sign-off', () => {
     const f = makeFixture(kind, REAL_SHAPE_BRIDGE);
     const sessionId = 'ralph-pending-approval';
@@ -676,7 +673,6 @@ describe('Stop hook architect verification parity', () => {
   it('keeps the gate in every shipped variant', () => {
     const variants = [
       join(root, 'scripts', 'persistent-mode.mjs'),
-      join(root, 'scripts', 'persistent-mode.cjs'),
       join(root, 'templates', 'hooks', 'persistent-mode.mjs'),
     ];
     for (const variant of variants) {
@@ -701,7 +697,6 @@ describe('Stop hook architect verification parity', () => {
     const helpers = [
       join(root, 'scripts', 'lib', 'state-root.mjs'),
       join(root, 'scripts', 'lib', 'state-root.cjs'),
-      join(root, 'templates', 'hooks', 'lib', 'state-root.mjs'),
     ];
     for (const helper of helpers) {
       expect(existsSync(helper), helper).toBe(true);

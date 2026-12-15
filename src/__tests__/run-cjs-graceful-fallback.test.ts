@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, symlinkSync, existsSync } from 'fs';
-import { join } from 'path';
+import { delimiter, join } from 'path';
 import { tmpdir } from 'os';
 import { execFileSync, spawnSync } from 'child_process';
 
@@ -142,7 +142,7 @@ describe('run.cjs — graceful fallback for stale plugin paths', () => {
 
   it('exits 0 when target script does not exist (stale CLAUDE_PLUGIN_ROOT)', () => {
     const staleVersion = join(fakeCacheBase, '4.2.14');
-    const staleTarget = join(staleVersion, 'scripts', 'persistent-mode.cjs');
+    const staleTarget = join(staleVersion, 'scripts', 'persistent-mode.mjs');
 
     // Do NOT create the version directory — simulates deleted cache
     const result = runCjs(staleTarget, {
@@ -548,13 +548,83 @@ describe('run.cjs trusted hook Worker selection', () => {
     ['post-tool-verifier.mjs', 'PostToolUse'],
     ['project-memory-posttool.mjs', 'PostToolUse'],
     ['post-tool-rules-injector.mjs', 'PostToolUse'],
-    ['post-tool-directory-context-injector.mjs', 'PostToolUse'],
   ])('uses a Worker for exact trusted per-tool hook %s', (script, event) => {
     const root = join(tmpDir, `${script}-root`);
     const target = join(root, 'scripts', script);
     createTrustedPlugin(root, { [script]: workerProbe }, event);
 
     expect(run(target, { CLAUDE_PLUGIN_ROOT: root })).toMatchObject({ status: 0, stdout: 'worker' });
+  });
+
+  it.each([
+    ['context-guard-stop.mjs', 'Stop'],
+    ['workflow-drift-guard.mjs', 'Stop'],
+    ['code-simplifier.mjs', 'Stop'],
+    ['pre-compact.mjs', 'PreCompact'],
+    ['permission-handler.mjs', 'PermissionRequest'],
+  ])('uses a Worker for exact trusted lightweight hook %s', (script, event) => {
+    const root = join(tmpDir, `${script}-lightweight-root`);
+    const target = join(root, 'scripts', script);
+    createTrustedPlugin(root, { [script]: workerProbe }, event);
+
+    expect(run(target, { CLAUDE_PLUGIN_ROOT: root })).toMatchObject({ status: 0, stdout: 'worker' });
+  });
+
+  it('keeps budget-guard on the generic child path, not a Worker', () => {
+    const root = join(tmpDir, 'budget-guard-child-root');
+    const target = join(root, 'scripts', 'budget-guard.mjs');
+    createTrustedPlugin(root, { 'budget-guard.mjs': workerProbe }, 'Stop');
+
+    expect(run(target, { CLAUDE_PLUGIN_ROOT: root })).toMatchObject({ status: 0, stdout: 'child' });
+  });
+
+  it('keeps the real budget-guard exit code 2 and stderr when it blocks', () => {
+    const root = join(__dirname, '..', '..');
+    const target = join(root, 'scripts', 'budget-guard.mjs');
+    const fixture = join(tmpDir, 'budget-guard-fixture');
+    const transcript = join(fixture, 'transcript.jsonl');
+    mkdirSync(join(fixture, '.omc', 'state'), { recursive: true });
+    execFileSync('git', ['init', '-q'], { cwd: fixture, stdio: 'ignore' });
+    writeFileSync(join(fixture, '.omc', 'state', 'ralph-state.json'), JSON.stringify({ active: true, session_id: 'budget-test' }));
+    writeFileSync(transcript, `${JSON.stringify({ type: 'assistant', message: { role: 'assistant', usage: { input_tokens: 700, output_tokens: 350 } } })}\n`);
+
+    const result = run(target, {
+      CLAUDE_PLUGIN_ROOT: root,
+      OMC_BUDGET_ENFORCE: 'active',
+      OMC_RUN_BUDGET_TOKENS: '1000',
+      DISABLE_OMC: '',
+      OMC_SKIP_HOOKS: '',
+    }, [], JSON.stringify({ cwd: fixture, transcript_path: transcript }));
+
+    expect(result.status, result.stderr).toBe(2);
+    expect(result.stderr).toContain('Run budget exhausted');
+    expect(result.stderr).toContain('105%');
+  });
+
+  it.skipIf(process.platform === 'win32')('fails open within the hook timeout when a git state-root probe stalls', () => {
+    const root = join(__dirname, '..', '..');
+    const target = join(root, 'scripts', 'budget-guard.mjs');
+    const fixture = join(tmpDir, 'budget-guard-slow-probe');
+    const fakeBin = join(tmpDir, 'stalled-git-bin');
+    const transcript = join(fixture, 'transcript.jsonl');
+    mkdirSync(join(fixture, '.omc', 'state'), { recursive: true });
+    mkdirSync(fakeBin, { recursive: true });
+    writeFileSync(join(fakeBin, 'git'), '#!/bin/sh\nexec sleep 30\n', { mode: 0o755 });
+    writeFileSync(join(fixture, '.omc', 'state', 'ralph-state.json'), JSON.stringify({ active: true, session_id: 'budget-test' }));
+    writeFileSync(transcript, `${JSON.stringify({ type: 'assistant', message: { role: 'assistant', usage: { input_tokens: 700, output_tokens: 350 } } })}\n`);
+
+    const started = Date.now();
+    const result = run(target, {
+      CLAUDE_PLUGIN_ROOT: root,
+      PATH: `${fakeBin}${delimiter}${process.env.PATH ?? ''}`,
+      OMC_BUDGET_ENFORCE: 'active',
+      OMC_RUN_BUDGET_TOKENS: '1000',
+      DISABLE_OMC: '',
+      OMC_SKIP_HOOKS: '',
+    }, [], JSON.stringify({ cwd: fixture, transcript_path: transcript }));
+
+    expect(result.status, result.stderr).toBe(0);
+    expect(Date.now() - started).toBeLessThan(12000);
   });
 
   it('executes the real post-tool verifier entrypoint inside its trusted Worker', () => {

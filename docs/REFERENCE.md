@@ -2,7 +2,7 @@
 
 Complete reference for oh-my-claudecode. For quick start, see the main [README.md](../README.md).
 
-For v5.3.0, the plugin ships 19 agents, 40 skills, 21 command files, and one configured MCP server exposing exactly 55 tools.
+The plugin ships agents, skills, command files, and one configured MCP server. Agent and skill counts are in the section headings below.
 
 ---
 
@@ -52,6 +52,13 @@ npm i -g oh-my-claude-sisyphus@latest
 omc setup
 ```
 
+> **Known npm warning:** npm may print `deprecated prebuild-install@7.1.3` during the CLI install.
+> This currently comes from the upstream `better-sqlite3` native-addon dependency
+> (`better-sqlite3 -> prebuild-install`); `prebuild-install@7.1.3` is still the latest
+> published version, so there is no safe repo-side dependency bump or override to remove
+> the warning yet. The warning is tracked in [#2913](https://github.com/Yeachan-Heo/oh-my-claudecode/issues/2913)
+> and does not by itself mean the OMC CLI install failed.
+
 The npm package exposes both `oh-my-claudecode` and `omc`; examples prefer `omc` unless troubleshooting needs the long alias. The CLI does not make in-session slash skills available by itself; install the plugin for `/oh-my-claudecode:autopilot`, `/oh-my-claudecode:ralph`, `/oh-my-claudecode:execute`, `/oh-my-claudecode:team`, and other interactive skills.
 
 ### Requirements
@@ -60,6 +67,9 @@ The npm package exposes both `oh-my-claudecode` and `omc`; examples prefer `omc`
 - One of:
   - **Claude Max/Pro subscription** (recommended for individuals)
   - **Anthropic API key** (`ANTHROPIC_API_KEY` environment variable)
+- [Node.js](https://nodejs.org/) 20, 22, 23, 24, 25, or 26 (see `engines` in `package.json`)
+- `jq` (needed by `/omc-setup`)
+- `git`: run inside a git repository, or in a directory with an `.omc-workspace` marker; without one, SessionStart skips its state setup
 
 ---
 
@@ -456,6 +466,8 @@ This is a TypeScript monorepo using:
 ### Stop Callback Notification Tags
 
 Configure tags for Telegram/Discord stop callbacks with `omc config-stop-callback`.
+
+> Deprecated: `omc config-stop-callback` without `--profile` has no replacement command and will be removed in the next major release. Named profiles (`--profile`) are not deprecated.
 
 ```bash
 # Set/replace tags
@@ -1076,7 +1088,7 @@ Marketplace/plugin installs compact the native plugin `skills/*/SKILL.md` files 
 
 ## Slash Commands
 
-Most installed skills are exposed as `/oh-my-claudecode:<registered-name>`. The plugin ships 21 command files alongside the 45 skill entrypoints listed above; the commands below list both surfaces. Compatibility keyword modes like `deep-analyze` and `tdd` are prompt-triggered behaviors, not standalone slash commands. OMC's manual compaction helper is plugin-scoped as `/oh-my-claudecode:compact`; bare `/compact` remains Claude Code's native command and is not shadowed by OMC. The helper preserves the user's note and instructs them to run bare `/compact`; OMC does not invoke native compaction itself because Claude Code's built-in `/compact` is not a prompt skill.
+Most installed skills are exposed as `/oh-my-claudecode:<registered-name>`. The plugin ships command files alongside the skill entrypoints listed above; the commands below list both surfaces. Compatibility keyword modes like `deep-analyze` and `tdd` are prompt-triggered behaviors, not standalone slash commands. OMC's manual compaction helper is plugin-scoped as `/oh-my-claudecode:compact`; bare `/compact` remains Claude Code's native command and is not shadowed by OMC. The helper preserves the user's note and instructs them to run bare `/compact`; OMC does not invoke native compaction itself because Claude Code's built-in `/compact` is not a prompt skill.
 
 | Command                                                  | Description                                                                                   |
 | -------------------------------------------------------- | --------------------------------------------------------------------------------------------- |
@@ -1202,25 +1214,25 @@ Key contract points:
 
 ## Hooks System
 
-OMC registers 28 hook scripts across 11 Claude Code lifecycle events. For detailed documentation, see [HOOKS.md](./HOOKS.md).
+OMC registers hook scripts across Claude Code lifecycle events. For detailed documentation, see [HOOKS.md](./HOOKS.md).
 
 ### Hooks by Lifecycle Event
 
 | Event                  | Scripts                                                                                                           | Timeout                                      |
 | ---------------------- | ----------------------------------------------------------------------------------------------------------------- | -------------------------------------------- |
 | **UserPromptSubmit**   | `keyword-detector.mjs`, `skill-injector.mjs`                                                                      | 30s outer fuse per command; 8s, 12s trusted Worker limits |
-| **SessionStart**       | `session-start.mjs`, `project-memory-session.mjs`, `setup-init.mjs` (init), `setup-maintenance.mjs` (maintenance) | 5s, 5s, 30s, 60s |
+| **SessionStart**       | `session-start.mjs`, `setup-init.mjs` (init), `setup-maintenance.mjs` (maintenance) | 5s, 30s, 60s |
 | **PreToolUse**         | `pre-tool-enforcer.mjs`                                                                                           | 60s trusted Worker |
-| **PermissionRequest**  | `permission-handler.mjs` (Bash only)                                                                              | 5s               |
-| **PostToolUse**        | `post-tool-verifier.mjs`, `project-memory-posttool.mjs` (Read, Write, Edit, Glob, Grep, Bash), `post-tool-rules-injector.mjs`, `post-tool-directory-context-injector.mjs` | 10s, 3s, 3s, 3s trusted Workers |
+| **PermissionRequest**  | `permission-handler.mjs` (Bash only)                                                                              | 5s trusted Worker |
+| **PostToolUse**        | `post-tool-verifier.mjs`, `project-memory-posttool.mjs` (Read, Write, Edit, Glob, Grep, Bash), `post-tool-rules-injector.mjs` | 10s, 3s, 3s trusted Workers |
 | **PostToolUseFailure** | `post-tool-use-failure.mjs`                                                                                       | 3s               |
 | **SubagentStart**      | `subagent-tracker.mjs start`                                                                                      | 3s               |
 | **SubagentStop**       | `subagent-tracker.mjs stop`                                                                                       | 5s               |
-| **PreCompact**         | `pre-compact.mjs`, `project-memory-precompact.mjs`                                                                | 10s, 5s          |
-| **Stop**               | `context-guard-stop.mjs`, `workflow-drift-guard.mjs`, `persistent-mode.mjs`, `code-simplifier.mjs`                | 5s, 3s, 20s, 10s |
+| **PreCompact**         | `pre-compact.mjs`, `project-memory-precompact.mjs`                                                                | 10s trusted Worker, 5s |
+| **Stop**               | `context-guard-stop.mjs`, `workflow-drift-guard.mjs`, `persistent-mode.mjs`, `code-simplifier.mjs`                | 5s, 3s, 20s, 10s; trusted Workers for `context-guard-stop`, `workflow-drift-guard`, `code-simplifier` |
 | **SessionEnd**         | `session-end.mjs`                                                                                                 | 30s              |
 
-For each UserPromptSubmit command, 30s is the outer host fuse, including any launcher delay before `run.cjs`. Exact canonical targets use the trusted Worker branch only when their manifest event matches: the prompt hooks receive the 8s keyword-detector or 12s skill-injector execution caps, while the PreToolUse and PostToolUse hooks retain their manifest-derived inner budgets. Generic targets, untrusted paths, event mismatches, and invocations with extra arguments retain the isolated child-process path. A command that never starts the runner can take the entire 30s per-command fuse, and host scheduling does not imply an aggregate latency.
+For each UserPromptSubmit command, 30s is the outer host fuse, including any launcher delay before `run.cjs`. Exact canonical targets use the trusted Worker branch only when their manifest event matches: the prompt hooks receive the 8s keyword-detector or 12s skill-injector execution caps, while the PreToolUse, PostToolUse, Stop, PreCompact and PermissionRequest hooks retain their manifest-derived inner budgets. Generic targets, untrusted paths, event mismatches, and invocations with extra arguments retain the isolated child-process path. A command that never starts the runner can take the entire 30s per-command fuse, and host scheduling does not imply an aggregate latency.
 
 The `workflow-drift-guard` blocks only supported source-associated local selection forks with a known minimum of two live alternatives—including exact binary questions and cardinality templates; explicit open input and every unsupported or ambiguous form fail open.
 
@@ -1281,9 +1293,9 @@ The autopilot aliases (`autopilot`, `auto-pilot`, `full auto`, `fullsend`) start
 
 | Keyword                                                                        | Effect                                                                                        |
 | ------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------- |
-| `autopilot <command>`, `build me`, `I want a`, `handle it all`, `end to end`, `e2e this` | Full autonomous execution                                                                     |
+| `autopilot <command>`, `build me`, `I want a`, `handle it all`†, `end to end`†, `e2e this`† | Full autonomous execution                                                                     |
 | `deslop`, `anti-slop`, cleanup/refactor + slop smells                          | Anti-slop cleanup workflow (`ai-slop-cleaner`)                                                |
-| `ralph`, `don't stop`, `must complete`, `until done`                           | Persistence until verified complete                                                           |
+| `ralph: <task>`                   | Persistence until verified complete                                                           |
 | `ralplan`                                                                      | Iterative planning consensus with structured deliberation (`--deliberate` for high-risk mode) |
 | `deep interview`, `ouroboros`                                                  | Deep Socratic interview with mathematical clarity gating                                      |
 | `deepsearch`, `search the codebase`, `find in codebase`                        | Codebase-focused search mode                                                                  |
@@ -1291,7 +1303,9 @@ The autopilot aliases (`autopilot`, `auto-pilot`, `full auto`, `fullsend`) start
 | `tdd`, `test first`, `red green`                                               | TDD workflow enforcement                                                                      |
 | `code review`, `review code`                                                   | Comprehensive code review mode                                                                |
 | `security review`, `review security`                                           | Security-focused review mode                                                                  |
-| `cancelomc`, `stopomc`                                                         | Unified cancellation                                                                          |
+| `cancelomc`, `stopomc` | Unified cancellation                                                                                |
+
+† Matched by the plugin detector (`scripts/keyword-detector.mjs`) only; the hook template installed without the plugin does not match these phrases.
 
 ### Localized triggers (Korean / Japanese)
 

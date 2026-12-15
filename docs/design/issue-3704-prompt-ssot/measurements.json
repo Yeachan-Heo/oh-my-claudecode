@@ -3,11 +3,10 @@
   "issue": 3704,
   "epic": 3698,
   "sourceRevision": "2026-08-13.1",
-  "measuredAt": "2026-08-23T06:53:40.459Z",
+  "measuredAt": "2026-12-15T10:40:24.412Z",
   "baselineCorpus": [
     "CLAUDE.md",
     "docs/CLAUDE.md",
-    ".github/CLAUDE.md",
     "agents/analyst.md",
     "agents/architect.md",
     "agents/code-reviewer.md",
@@ -29,11 +28,11 @@
     "agents/writer.md"
   ],
   "baseline": {
-    "totalTokens": 23859,
-    "uniqueTokens": 3416,
-    "uniqueNGrams": 21391,
-    "repeatedClauseRatio": 0.18219539796303283,
-    "repeatedTokens": 3107
+    "totalTokens": 24771,
+    "uniqueTokens": 3591,
+    "uniqueNGrams": 22867,
+    "repeatedClauseRatio": 0.15691736304549675,
+    "repeatedTokens": 2599
   },
   "ssot": {
     "totalTokens": 899,
@@ -42,8 +41,8 @@
     "repeatedClauseRatio": 0.05339265850945495,
     "repeatedTokens": 24
   },
-  "repeatedTokenReduction": 0.9923,
-  "repeatedClauseRatioReduction": 0.1288,
+  "repeatedTokenReduction": 0.9908,
+  "repeatedClauseRatioReduction": 0.1035,
   "projectionDrift": {
     "coordinator": 0,
     "role-planner": 0,

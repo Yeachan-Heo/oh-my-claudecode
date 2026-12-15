@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
-import { createBuiltinSkills, getBuiltinSkill, listBuiltinSkillNames, clearSkillsCache, renderBundledSkillBody } from '../features/builtin-skills/skills.js';
+import { createBuiltinSkills, getBuiltinSkill, getBuiltinSkillPath, listBuiltinSkillNames, clearSkillsCache, renderBundledSkillBody } from '../features/builtin-skills/skills.js';
 
 describe('Builtin Skills', () => {
   const originalPluginRoot = process.env.CLAUDE_PLUGIN_ROOT;
@@ -493,7 +493,27 @@ describe('Builtin Skills', () => {
           if (entry.isDirectory()) return collectNodeHookPaths(join(directory, entry.name), relativePath);
           return entry.isFile() && entry.name.endsWith('.mjs') ? [relativePath] : [];
         });
-      const expectedNodeHookPaths = collectNodeHookPaths(join(originalCwd, 'templates', 'hooks')).sort();
+      // The installer copies these helpers from scripts/lib; their tagged history stays under templates/hooks/lib in the index.
+      const retiredHookLibPaths = [
+        'atomic-write.mjs',
+        'bounded-git-timeout.mjs',
+        'cache-occupancy.mjs',
+        'config-dir.mjs',
+        'model-routing-override-message.mjs',
+        'precompact-publisher.mjs',
+        'precompact-restore.mjs',
+        'skill-entitlements.mjs',
+        'state-root.mjs',
+        'stdin.mjs',
+        'utf8-bom.mjs',
+        'windows-search.mjs',
+        'workflow-profile-runtime.mjs',
+        'workflow-stage-prompts.mjs',
+      ].map((name) => `templates/hooks/lib/${name}`);
+      const expectedNodeHookPaths = [
+        ...collectNodeHookPaths(join(originalCwd, 'templates', 'hooks')),
+        ...retiredHookLibPaths,
+      ].sort();
       const indexedHashes = fingerprintIndex.payloads.flatMap(({ fingerprints, workingTree }) => [
         ...fingerprints.map(({ sha256 }) => sha256),
         ...(workingTree ? [workingTree.sha256] : []),
@@ -838,19 +858,23 @@ describe('Builtin Skills', () => {
     it('documents fail-closed provider preflight instead of implicit Claude fallback', () => {
       const skill = getBuiltinSkill('team');
       expect(skill).toBeDefined();
-      expect(skill?.template).toContain('Missing CLI preflight');
-      expect(skill?.template).toContain(
+      // The routing preflight reference lives in the team skill's reference.md, which SKILL.md links to.
+      const skillPath = getBuiltinSkillPath('team');
+      expect(skillPath).toBeDefined();
+      const doc = `${skill?.template}\n${readFileSync(join(skillPath!, '..', 'reference.md'), 'utf8')}`;
+      expect(doc).toContain('Missing CLI preflight');
+      expect(doc).toContain(
         'strictly preflights only providers that are effective for its initial workers',
       );
-      expect(skill?.template).toContain(
+      expect(doc).toContain(
         'fails before team state or multiplexer side effects are created',
       );
-      expect(skill?.template).toContain(
+      expect(doc).toContain(
         'never silently changes a selected role to Claude when its provider is unavailable',
       );
-      expect(skill?.template).toContain('fail closed if it is unavailable');
-      expect(skill?.template).toContain('omc doctor --team-routing');
-      expect(skill?.template).not.toContain('only when the Claude CLI is resolvable');
+      expect(doc).toContain('fail closed if it is unavailable');
+      expect(doc).toContain('omc doctor --team-routing');
+      expect(doc).not.toContain('only when the Claude CLI is resolvable');
     });
 
 

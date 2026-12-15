@@ -152,7 +152,7 @@ Team 按阶段化流水线运行：
 |------|---------|---------|
 | **Team（推荐）** | 阶段化流水线 | 在共享任务列表上协作的 Claude 智能体 |
 | **omc-teams** | tmux CLI 工作者 | Codex/Gemini CLI 任务；按需生成，完成后退出 |
-| **Autopilot** | 自主执行 | 最小化繁琐配置的端到端功能开发 |
+| **Autopilot（默认）** | 自主执行 | 最小化繁琐配置的端到端功能开发 |
 | **Ralph** | 持久模式 | 必须完整完成的任务 |
 | **Pipeline** | 顺序处理 | 需要严格顺序的多阶段转换 |
 | **Swarm / Ultrapilot（旧版）** | 路由到 Team | 现有工作流和旧文档 |
@@ -269,13 +269,6 @@ omc config-stop-callback discord --clear-tags
 ### OpenClaw 集成
 
 将 Claude Code 会话事件转发到 [OpenClaw](https://openclaw.ai/) 网关，通过您的 OpenClaw 代理实现自动化响应和工作流程。
-
-**快速设置（推荐）：**
-
-```bash
-/oh-my-claudecode:configure-notifications
-# → 提示时输入 "openclaw" → 选择 "OpenClaw Gateway"
-```
 
 **手动设置：** 创建 `~/.claude/omc_config.openclaw.json`：
 

@@ -163,7 +163,10 @@ identity path.
 
 The legacy mutation exports `watchdogCliWorkers`, `spawnWorkerForTask`,
 `killWorkerPane`, `assignTask`, and `killWorkerPanes` have been removed. Use the instance-bound v2
-startup, dispatch, recovery, scaling, and shutdown APIs instead. The former
+startup, dispatch, recovery, and shutdown APIs instead. The scaling entries are the
+`scaleUp` and `scaleDown` functions exported from the team module; they are deprecated with
+no supported replacement and are removed in the next major. They run only with
+`OMC_TEAM_SCALING_ENABLED=1`, and no command or skill starts them. The former
 `done.json` watchdog, five automatic pane-death retries, lowest-index scheduling,
 and watchdog timer `stop()` contract are retired, not recreated inside v2.
 

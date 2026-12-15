@@ -36,6 +36,7 @@ import { executeClaudeMdTransaction, isClaudeMdEnabledInConfig } from './claude-
 import { HISTORICAL_AGENT_OWNERSHIP, type HistoricalAgentOwnership } from './historical-agent-ownership.js';
 import entitlementManifest from '../config/builtin-skill-entitlements.json' with { type: 'json' };
 import { parseHookInvocation } from '../../scripts/lib/hook-command-normalizer.mjs';
+import { buildStatusLineCommand as buildSharedStatusLineCommand, isOmcStatusLine } from '../../scripts/lib/hud-statusline.mjs';
 
 /** Claude Code configuration directory */
 export const CLAUDE_CONFIG_DIR = getClaudeConfigDir();
@@ -205,9 +206,6 @@ function isDefaultClaudeConfigDirPath(configDir: string): boolean {
   return normalizePath(configDir) === normalizePath(join(homedir(), '.claude'));
 }
 
-function quoteShellArg(value: string): string {
-  return `"${value.replace(/"/g, '\\"')}"`;
-}
 
 export function buildStatusLineCommand(
   nodeBin: string,
@@ -215,33 +213,14 @@ export function buildStatusLineCommand(
   findNodePath?: string,
   cacheWrapperPath?: string,
 ): string {
-  if (isWindows()) {
-    return `${quoteShellArg(nodeBin)} ${quoteShellArg(hudScriptPath)}`;
-  }
-
-  const normalizedHudScriptPath = hudScriptPath.replace(/\\/g, '/');
-
-  if (cacheWrapperPath) {
-    if (isDefaultClaudeConfigDirPath(CLAUDE_CONFIG_DIR)) {
-      return 'sh ${CLAUDE_CONFIG_DIR:-$HOME/.claude}/hud/omc-hud-cache.sh ${CLAUDE_CONFIG_DIR:-$HOME/.claude}/hud/omc-hud.mjs';
-    }
-
-    return `sh ${quoteShellArg(cacheWrapperPath.replace(/\\/g, '/'))} ${quoteShellArg(normalizedHudScriptPath)}`;
-  }
-
-  if (isDefaultClaudeConfigDirPath(CLAUDE_CONFIG_DIR)) {
-    if (findNodePath) {
-      return 'sh ${CLAUDE_CONFIG_DIR:-$HOME/.claude}/hud/find-node.sh ${CLAUDE_CONFIG_DIR:-$HOME/.claude}/hud/omc-hud.mjs';
-    }
-
-    return 'node ${CLAUDE_CONFIG_DIR:-$HOME/.claude}/hud/omc-hud.mjs';
-  }
-
-  if (findNodePath) {
-    return `sh ${quoteShellArg(findNodePath.replace(/\\/g, '/'))} ${quoteShellArg(normalizedHudScriptPath)}`;
-  }
-
-  return `node ${quoteShellArg(normalizedHudScriptPath)}`;
+  return buildSharedStatusLineCommand({
+    windows: isWindows(),
+    defaultConfigDir: isDefaultClaudeConfigDirPath(CLAUDE_CONFIG_DIR),
+    nodeBin,
+    hudScriptPath,
+    findNodePath,
+    cacheWrapperPath,
+  });
 }
 
 
@@ -301,31 +280,9 @@ export function isHudEnabledInConfig(): boolean {
   }
 }
 
-/**
- * Detect whether a statusLine config belongs to oh-my-claudecode.
- *
- * Checks the command string for known OMC HUD paths so that custom
- * (non-OMC) statusLine configurations are preserved during forced
- * updates/reconciliation.
- *
- * @param statusLine - The statusLine setting object from settings.json
- * @returns true if the statusLine was set by OMC
- */
-export function isOmcStatusLine(statusLine: unknown): boolean {
-  if (!statusLine) return false;
-  // Legacy string format (pre-v4.5): "~/.claude/hud/omc-hud.mjs"
-  if (typeof statusLine === 'string') {
-    return statusLine.includes('omc-hud');
-  }
-  // Current object format: { type: "command", command: "node ...omc-hud.mjs" }
-  if (typeof statusLine === 'object') {
-    const sl = statusLine as Record<string, unknown>;
-    if (typeof sl.command === 'string') {
-      return sl.command.includes('omc-hud');
-    }
-  }
-  return false;
-}
+// Shared with scripts/hud-setup.mjs. Custom (non-OMC) statusLine configurations
+// stay unchanged during forced updates because isOmcStatusLine() is false for them.
+export { isOmcStatusLine };
 
 /**
  * Known OMC hook script filenames installed into .claude/hooks/.
@@ -344,29 +301,29 @@ const OMC_HOOK_FILENAMES = new Set([
   'workflow-drift-guard.mjs',
 ]);
 
-function listTemplateHookLibFilenames(): Set<string> {
-  const templatesLibDir = join(getPackageDir(), 'templates', 'hooks', 'lib');
-  const filenames = new Set<string>();
-
-  try {
-    for (const filename of readdirSync(templatesLibDir)) {
-      if (statSync(join(templatesLibDir, filename)).isFile()) {
-        filenames.add(filename);
-      }
-    }
-  } catch {
-    // Missing/unreadable templates are handled by the copy path when setup runs.
-  }
-
-  return filenames;
-}
+/**
+ * Shared helpers copied from scripts/lib/ into the standalone hooks/lib directory.
+ * state-lock.mjs is not listed: the installer provisions it as a bridge.
+ */
+const STANDALONE_HOOK_LIB_FILES = [
+  'atomic-write.mjs',
+  'bounded-git-timeout.mjs',
+  'cache-occupancy.mjs',
+  'config-dir.mjs',
+  'model-routing-override-message.mjs',
+  'precompact-publisher.mjs',
+  'precompact-restore.mjs',
+  'skill-entitlements.mjs',
+  'state-root.mjs',
+  'stdin.mjs',
+  'utf8-bom.mjs',
+  'windows-search.mjs',
+  'workflow-profile-runtime.mjs',
+  'workflow-stage-prompts.mjs',
+] as const;
 
 function listStandaloneHookLibPayloadFilenames(): Set<string> {
-  const filenames = listTemplateHookLibFilenames();
-  filenames.add('config-dir.mjs');
-  filenames.add('config-dir.sh');
-  filenames.add('state-lock.mjs');
-  return filenames;
+  return new Set<string>([...STANDALONE_HOOK_LIB_FILES, 'config-dir.sh', 'state-lock.mjs']);
 }
 
 const OMC_HOOK_EXTRA_FILENAMES = new Set([
@@ -395,13 +352,7 @@ function getShippedStandaloneHookPayloadPath(filename: string, location: 'hooks'
   if (!listStandaloneHookLibPayloadFilenames().has(filename)) {
     return null;
   }
-  if (filename === 'config-dir.mjs' || filename === 'config-dir.sh') {
-    return join(packageDir, 'scripts', 'lib', filename);
-  }
-  if (filename === 'state-lock.mjs') {
-    return join(packageDir, 'scripts', 'lib', 'state-lock.mjs');
-  }
-  return join(packageDir, 'templates', 'hooks', 'lib', filename);
+  return join(packageDir, 'scripts', 'lib', filename);
 }
 
 function isShippedStandaloneHookPayload(targetPath: string, filename: string, location: 'hooks' | 'hooks/lib'): boolean {
@@ -817,9 +768,9 @@ function configureInstallerSettings(
         chmodSync(findNodeDest, 0o755);
         chmodSync(cacheWrapperDest, 0o755);
         chmodSync(configDirHelperDest, 0o755);
-        statusLineCommand = buildStatusLineCommand(nodeBin, context.hudScriptPath.replace(/\\/g, '/'), findNodeDest, cacheWrapperDest);
+        statusLineCommand = buildStatusLineCommand(nodeBin, context.hudScriptPath, findNodeDest, cacheWrapperDest);
       } catch {
-        statusLineCommand = buildStatusLineCommand(nodeBin, context.hudScriptPath.replace(/\\/g, '/'));
+        statusLineCommand = buildStatusLineCommand(nodeBin, context.hudScriptPath);
       }
     } else {
       statusLineCommand = buildStatusLineCommand(nodeBin, context.hudScriptPath);
@@ -961,7 +912,6 @@ export function provisionStandaloneStateLockBridge(packageDir: string, targetPat
 function ensureStandaloneHookScripts(log: (msg: string) => void): void {
   const packageDir = getPackageDir();
   const templatesDir = join(packageDir, 'templates', 'hooks');
-  const templatesLibDir = join(templatesDir, 'lib');
   const hooksLibDir = join(HOOKS_DIR, 'lib');
 
   if (!existsSync(HOOKS_DIR)) {
@@ -977,38 +927,20 @@ function ensureStandaloneHookScripts(log: (msg: string) => void): void {
   // Hook entrypoints import ./lib/*.mjs at module load time. Reconcile the
   // helper payload before replacing entrypoints so an interrupted update cannot
   // leave fresh hooks pointing at a stale or partial hooks/lib directory.
-  if (existsSync(templatesLibDir)) {
-    for (const filename of readdirSync(templatesLibDir)) {
-      const sourcePath = join(templatesLibDir, filename);
-      try {
-        if (!statSync(sourcePath).isFile()) {
-          continue;
-        }
-        if (filename === 'state-lock.mjs') continue;
-      } catch {
-        continue;
-      }
-
-      const targetPath = join(hooksLibDir, filename);
-      // The plugin setup hook links stdin.mjs into a versioned plugin cache that
-      // later disappears; copying through that link fails or mutates the cache.
-      if (lstatSync(targetPath, { throwIfNoEntry: false })?.isSymbolicLink()) {
-        unlinkSync(targetPath);
-      }
-      copyFileSync(sourcePath, targetPath);
-      if (!isWindows()) {
-        chmodSync(targetPath, 0o755);
-      }
+  for (const filename of STANDALONE_HOOK_LIB_FILES) {
+    const sourcePath = join(packageDir, 'scripts', 'lib', filename);
+    const targetPath = join(hooksLibDir, filename);
+    // The plugin setup hook links stdin.mjs into a versioned plugin cache that
+    // later disappears; copying through that link fails or mutates the cache.
+    if (lstatSync(targetPath, { throwIfNoEntry: false })?.isSymbolicLink()) {
+      unlinkSync(targetPath);
+    }
+    copyFileSync(sourcePath, targetPath);
+    if (!isWindows()) {
+      chmodSync(targetPath, 0o755);
     }
   }
 
-  // config-dir.mjs: canonical source is scripts/lib/, not templates (avoids duplication)
-  const configDirHelperMjs = join(packageDir, 'scripts', 'lib', 'config-dir.mjs');
-  const configDirHelperMjsDest = join(hooksLibDir, 'config-dir.mjs');
-  copyFileSync(configDirHelperMjs, configDirHelperMjsDest);
-  if (!isWindows()) {
-    chmodSync(configDirHelperMjsDest, 0o755);
-  }
   if (!isWindows()) {
     const findNodeSrc = join(packageDir, 'scripts', 'find-node.sh');
     const findNodeDest = join(HOOKS_DIR, 'find-node.sh');
@@ -1485,6 +1417,7 @@ export function getInstalledOmcPluginRoots(): string[] {
 const PLUGIN_SYNC_PAYLOAD = [
   'dist',
   'bridge',
+  'bin',
   'hooks',
   'scripts',
   'skills',
@@ -2361,6 +2294,12 @@ export function syncPersistedSetupVersion(options?: {
 
   if (config.setupVersion === normalizedVersion) {
     return false;
+  }
+
+  // Runtime reconciliation can run repeatedly before the next interactive welcome.
+  if (/^v?[2-4](\.|$)/.test(String(config.setupVersion)) ||
+      (config.setupCompleted && (!config.setupVersion || config.setupVersion === 'unknown'))) {
+    config.pendingLegacyMigration = true;
   }
 
   mkdirSync(dirname(configPath), { recursive: true });

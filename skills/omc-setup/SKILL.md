@@ -48,9 +48,8 @@ MODES:
     - Interactive wizard for first-time setup
     - Configures CLAUDE.md (local or global)
     - Sets up HUD statusline
-    - Checks for updates
-    - Clears retired setup values (5.0.0 removed defaultExecutionMode) and points MCP registration at Claude Code's native config
-    - Configures team mode defaults (agent count, type, model)
+    - Clears retired setup values (5.0.0 removed defaultExecutionMode)
+    - Optionally enables agent teams and sets the teammate display mode
     - If already configured, offers quick update option
 
   Local Configuration (--local)
@@ -108,12 +107,12 @@ esac
 CONFIG_FILE="$CONFIG_DIR/.omc-config.json"
 
 if [ -f "$CONFIG_FILE" ]; then
-  if ! command -v jq >/dev/null 2>&1; then
-    echo "ERROR: jq is required to inspect existing OMC setup state. Existing config was not modified."
+  if ! command -v node >/dev/null 2>&1; then
+    echo "ERROR: node is required to inspect existing OMC setup state. Existing config was not modified."
     exit 1
   fi
-  if ! SETUP_COMPLETED=$(jq -r '.setupCompleted // empty' "$CONFIG_FILE" 2>/dev/null) \
-    || ! SETUP_VERSION=$(jq -r '.setupVersion // empty' "$CONFIG_FILE" 2>/dev/null); then
+  if ! SETUP_COMPLETED=$(node -e 'const v = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8").replace(/^\uFEFF/, ""))[process.argv[2]]; process.stdout.write(v == null || v === false ? "" : String(v))' "$CONFIG_FILE" setupCompleted 2>/dev/null) \
+    || ! SETUP_VERSION=$(node -e 'const v = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8").replace(/^\uFEFF/, ""))[process.argv[2]]; process.stdout.write(v == null || v === false ? "" : String(v))' "$CONFIG_FILE" setupVersion 2>/dev/null); then
     echo "ERROR: Existing OMC config is invalid JSON. Existing config was not modified."
     exit 1
   fi
