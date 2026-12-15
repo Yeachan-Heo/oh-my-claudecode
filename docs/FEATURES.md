@@ -577,7 +577,7 @@ class LookoutError extends Error { exitCode: number } // exit 2 = scan error (fa
 ### Usage Example
 
 ```typescript
-import { scanLookout } from './features/index.js';
+import { scanLookout } from './features/lookout/index.js';
 
 const report = scanLookout({ repo: process.cwd(), brief: taskBriefText });
 if (report.summary.verdict === 'review-recommended') {
