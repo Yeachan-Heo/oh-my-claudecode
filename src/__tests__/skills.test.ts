@@ -855,6 +855,18 @@ describe('Builtin Skills', () => {
       expect(skill?.template).toContain('Only when no tmux-compatible binary is available');
     });
 
+    it('warns about deprecated APIs alongside the team scaling instructions', () => {
+      const skillPath = getBuiltinSkillPath('team');
+      expect(skillPath).toBeDefined();
+      const reference = readFileSync(join(skillPath!, '..', 'reference.md'), 'utf8');
+      const scaling = reference.split('### Dynamic scaling')[1]?.split(/^##+ /m)[0];
+      expect(scaling).toContain('`scaleUp`');
+      expect(scaling).toContain('`scaleDown`');
+      expect(scaling).toMatch(/deprecated/i);
+      expect(scaling).toMatch(/no replacement/i);
+      expect(scaling).toMatch(/next major/i);
+    });
+
     it('documents fail-closed provider preflight instead of implicit Claude fallback', () => {
       const skill = getBuiltinSkill('team');
       expect(skill).toBeDefined();

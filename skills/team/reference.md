@@ -56,6 +56,8 @@ Optional settings live in `.claude/omc.jsonc` (project) or `~/.config/claude-omc
 
 ### Dynamic scaling
 
+**Deprecated:** `scaleUp` and `scaleDown` have no replacement and are scheduled for removal in the next major release.
+
 Dynamic scaling is off by default. Set `OMC_TEAM_SCALING_ENABLED=1` in the process using the package's `./team` API. During a run, call `scaleUp` to add workers or `scaleDown` to drain and remove workers.
 
 ## Per-Role Provider & Model Routing
