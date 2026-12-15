@@ -511,4 +511,13 @@ describe("setup phases drift enforcement (issue #3871)", () => {
       rmSync(root, { recursive: true, force: true });
     }
   });
+
+  it("Step 2.5 is a hint only: it names the npm command and asks and installs nothing", () => {
+    const phase = readPhase("02-configure.md");
+    const step = phase.match(/## Step 2\.5:[\s\S]*?(?=\n## Step )/)?.[0];
+    expect(step, "Step 2.5 must exist").toBeTruthy();
+    expect(step).toContain("npm i -g oh-my-claude-sisyphus@latest");
+    expect(step).not.toMatch(/\*\*Question/);
+    expect(step).not.toContain("npm install -g");
+  });
 });

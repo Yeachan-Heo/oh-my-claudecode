@@ -99,56 +99,20 @@ fi
 
 **Resume-only boundary:** If `RESUMED_PHASE_TWO_BOUNDARY` is `true`, stop Phase 2 after this cleanup. Do not execute Steps 2.5 or 2.6, do not prompt for task-tool or team settings again, and do not save a new progress value. Return to the setup orchestrator with the original `RESUME_LAST_COMPLETED_STEP` unchanged.
 
-## Step 2.5: Install OMC CLI Tool
+## Step 2.5: OMC CLI Hint
 
 The OMC CLI (`omc` command) provides standalone helper commands such as `omc hud`, `omc teleport`, and `omc team ...`.
-
-First, check if the CLI is already installed:
 
 ```bash
 if command -v omc &>/dev/null; then
   OMC_CLI_VERSION=$(omc --version 2>/dev/null | head -1 || echo "installed")
   echo "OMC CLI already installed: $OMC_CLI_VERSION"
-  OMC_CLI_INSTALLED="true"
 else
-  OMC_CLI_INSTALLED="false"
+  echo "Hint: the OMC CLI is not on PATH. Optional: npm i -g oh-my-claude-sisyphus@latest (see README)."
 fi
 ```
 
-If `OMC_CLI_INSTALLED` is `"true"`, skip the rest of this step.
-
-If `OMC_CLI_INSTALLED` is `"false"`, use AskUserQuestion:
-
-**Question:** "Would you like to install the OMC CLI globally for standalone helper commands? (`omc`, `omc hud`, `omc teleport`)"
-
-**Options:**
-1. **Yes (Recommended)** - Install `oh-my-claude-sisyphus` via `npm install -g`
-2. **No - Skip** - Skip installation (can install manually later with `npm install -g oh-my-claude-sisyphus`)
-
-If user chooses **Yes**:
-
-```bash
-if ! command -v npm &>/dev/null; then
-  echo "WARNING: npm not found. Cannot install OMC CLI automatically."
-  echo "Install Node.js/npm first, then run: npm install -g oh-my-claude-sisyphus"
-else
-  if npm install -g oh-my-claude-sisyphus 2>&1; then
-    echo "OMC CLI installed successfully."
-    if command -v omc &>/dev/null; then
-      OMC_CLI_VERSION=$(omc --version 2>/dev/null | head -1 || echo "installed")
-      echo "Verified: omc $OMC_CLI_VERSION"
-    else
-      echo "Installed but 'omc' not on PATH. You may need to restart your shell."
-    fi
-  else
-    echo "WARNING: Failed to install OMC CLI (permission issue or network error)."
-    echo "You can install manually later: npm install -g oh-my-claude-sisyphus"
-    echo "Or with sudo: sudo npm install -g oh-my-claude-sisyphus"
-  fi
-fi
-```
-
-**Note**: The CLI is optional. All core functionality is also available through the plugin system.
+**Note**: The CLI is optional. This step installs nothing and asks nothing; continue to Step 2.6.
 
 ## Step 2.6: Select Task Management Tool
 
