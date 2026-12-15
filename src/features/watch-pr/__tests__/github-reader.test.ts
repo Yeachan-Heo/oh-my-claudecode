@@ -140,7 +140,7 @@ describe('live GitHub watch reader', () => {
   });
 
   it('accepts a changed head but rejects repository, PR, base, or head-branch drift', async () => {
-    let current: Record<string, unknown> = view(7, { headRefOid: SHA_B });
+    let current: Record<string, unknown> = view(7, { headRefOid: SHA_B, url: "https://github.com/Example/Project/pull/7" });
     const { executor } = transport({
       view: () => current, checks: passingChecks, threads: emptyThreads, rollup: () => rollupPage([]),
     });
