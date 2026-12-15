@@ -180,7 +180,7 @@ if [ -f "$SETTINGS_FILE" ] && command -v jq &> /dev/null; then
       quoted_root="${CLAUDE_CONFIG_DIR//\"/\\\"}"
       config_roots_re+="|$(escape_regex "$quoted_root")"
     fi
-    if [[ "$CLAUDE_CONFIG_DIR" == "$HOME/.claude" ]]; then
+    if [[ "$CLAUDE_CONFIG_DIR" == "${HOME}/.claude" ]]; then
       config_roots_re+='|~/\.claude|\$HOME/\.claude|\$\{HOME\}/\.claude'
     fi
 
