@@ -2722,18 +2722,34 @@ describe('worker launch acknowledgement', () => {
     async () => {
       const launchAttempt = await attempt();
       const marker = join(cwd, 'provider-home.txt');
+      const stopPath = join(cwd, 'provider-home-stop');
       const spec = buildWorkerLaunchBootstrapSpec(
         launchAttempt,
-        ['/bin/bash', '--noprofile', '--norc', '-u', '-c', 'set -u; printf "%s" "$HOME" > "$1"; sleep 0.2', 'bash-provider', marker],
+        [
+          '/bin/bash', '--noprofile', '--norc', '-u', '-c',
+          'set -u; printf "%s" "$HOME" > "$1"; while [ ! -e "$2" ]; do sleep 0.01; done',
+          'bash-provider', marker, stopPath,
+        ],
         cwd,
         { releaseAfterSpawn: true },
       );
       expect(spec.provider_env).not.toHaveProperty('HOME');
       const bootstrap = runWorkerLaunchBootstrap(spec);
-      await expect(awaitWorkerLaunchAcknowledgement(launchAttempt, { timeoutMs: LAUNCH_WAIT_TIMEOUT_MS, pollIntervalMs: 5 }))
-        .resolves.toEqual({ ok: true });
-      await expect(bootstrap).resolves.toEqual({ outcome: 'ran', exitCode: 0, signal: null });
-      await expect(readFile(marker, 'utf8')).resolves.toBe(process.env.HOME);
+      try {
+        await expect(awaitWorkerLaunchAcknowledgement(launchAttempt, { timeoutMs: LAUNCH_WAIT_TIMEOUT_MS, pollIntervalMs: 5 }))
+          .resolves.toEqual({ ok: true });
+        await expect(awaitWorkerLaunchProviderStarted(launchAttempt, {
+          timeoutMs: LAUNCH_WAIT_TIMEOUT_MS,
+          pollIntervalMs: 5,
+        })).resolves.toBe(true);
+        await expect(readFile(marker, 'utf8')).resolves.toBe(process.env.HOME);
+        await writeFile(stopPath, 'exit', 'utf8');
+        await expect(bootstrap).resolves.toEqual({ outcome: 'ran', exitCode: 0, signal: null });
+      } finally {
+        await writeFile(stopPath, 'exit', 'utf8').catch(() => undefined);
+        await terminateWorkerLaunchProvider(launchAttempt, 2_000).catch(() => false);
+        await bootstrap.catch(() => undefined);
+      }
     },
   );
 
