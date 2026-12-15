@@ -228,6 +228,15 @@ describe('metrics', () => {
     });
   });
 
+  it('records only the supported CLAUDE.md projections in the measurement baseline', () => {
+    const report = join(__dirname, '../../../../docs/design/issue-3704-prompt-ssot/measurements.json');
+    const { baselineCorpus }: { baselineCorpus: string[] } = JSON.parse(readFileSync(report, 'utf8'));
+    expect(baselineCorpus.filter((file) => file.endsWith('CLAUDE.md'))).toEqual([
+      'CLAUDE.md',
+      'docs/CLAUDE.md',
+    ]);
+  });
+
   it('measures lower repeated-clause ratio in SSOT sources than legacy corpus', () => {
     const root = join(__dirname, '..', '..', '..', '..');
     const legacyFiles = ['CLAUDE.md', 'docs/CLAUDE.md'].filter((f) =>
