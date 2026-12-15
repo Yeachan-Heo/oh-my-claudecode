@@ -24,17 +24,21 @@ export const nestedIndexCapture = `
          # A value option consumes the rest of the cluster or the next argv.
          for (i=2; i<=length($0); i++) {
            flag=substr($0,i,1)
-           if (flag ~ /[mFCc]/) { argument=(i==length($0)); break }
+           if (flag ~ /[mFCct]/) { argument=(i==length($0)); break }
+           # Optional values consume only the remainder of this token.
+           if (flag ~ /[Su]/) break
            if (flag == "o") only=1
            else if (flag == "a") all=1
            else if (flag == "i") include=1
-           else if (flag !~ /[qvn]/) invalid=1
+           else if (flag !~ /[qvnse]/) invalid=1
          }
          next
        }
-       $0 ~ /^(--message|--file|--reuse-message|--reedit-message|--author|--date)$/ { argument=1; next }
-       $0 ~ /^(--quiet|--verbose|--no-verify|--allow-empty|--allow-empty-message)$/ { next }
-       $0 ~ /^--(message|file|author|date)=/ { next }
+       /^--(message|file|reuse-message|reedit-message|author|date|template|cleanup|trailer|fixup|squash)(=|$)/ {
+         argument=(index($0,"=")==0); next
+       }
+       /^--(no-)?(quiet|verbose|verify|allow-empty|allow-empty-message|signoff|amend|edit|reset-author|post-rewrite|status)$/ { next }
+       /^--(no-)?(gpg-sign|untracked-files)(=|$)/ { next }
        $0 ~ /^-/ { invalid=1; next }
        { path=1 }
        END {

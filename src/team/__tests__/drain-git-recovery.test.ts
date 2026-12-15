@@ -124,7 +124,7 @@ describe('Team drain Git POSIX crash recovery', () => {
     expect(ancestryStatus(sha)).toBe(0);
   }, 15000);
 
-  it.runIf(process.platform === 'linux').each(['--only', '--all', '-a', '--include', '-i', '-aqm', '-qim', '-oqm', '-qm', 'pre-commit'])('recovers main checkout commit %s indexes after nested cancellation', async (scenario) => {
+  it.runIf(process.platform === 'linux').each(['--only', '--all', '--all -s', '--all --amend', '-a', '--include', '-i', '-aqm', '-qim', '-oqm', '-qm', 'pre-commit'])('recovers main checkout commit %s indexes after nested cancellation', async (scenario) => {
     const early = scenario === 'pre-commit';
     const mode = early ? '--all' : scenario;
     config.drainTimeoutMs = 2000;
@@ -139,7 +139,7 @@ describe('Team drain Git POSIX crash recovery', () => {
     vi.stubEnv('NESTED_MAIN', config.repoRoot);
     installGitHook('pre-merge-commit', [
       'unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE',
-      `NESTED_COMMIT=1 git -C "$NESTED_MAIN" commit ${mode.endsWith('m') ? mode : mode + ' -qm'} nested${['--all', '-a', '-aqm'].includes(mode) ? '' : ' -- selected.txt'} || exit 1`,
+      `NESTED_COMMIT=1 git -C "$NESTED_MAIN" commit ${mode.endsWith('m') ? mode : mode + ' -qm'} nested${mode.startsWith('--all') || mode.startsWith('-a') ? '' : ' -- selected.txt'} || exit 1`,
     ].join('\n'));
     const hook = installGitHook(early ? 'pre-commit' : 'reference-transaction', [
       '[ "$NESTED_COMMIT" = 1 ] || exit 0',

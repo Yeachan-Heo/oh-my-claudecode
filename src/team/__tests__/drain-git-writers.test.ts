@@ -274,7 +274,8 @@ describe('Team drain Git helper writers', () => {
     git(repoRoot, 'update-ref', 'refs/heads/budget/49', 'HEAD');
   });
 
-  it.skipIf(process.platform !== 'linux').each(['smudge', 'clean'])('releases a main-repository ref owned by a %s filter', async (filter) => {
+  it.skipIf(process.platform !== 'linux').each(['smudge', 'clean', 'diagnostic clean'])('releases a main-repository ref owned by a %s filter', async (scenario) => {
+    const filter = scenario === 'smudge' ? 'smudge' : 'clean';
     const { repoRoot, leaderBranch } = config;
     const merger = join(repoRoot, '..', 'filter-merger');
     const common = git(repoRoot, 'rev-parse', '--absolute-git-dir');
@@ -302,7 +303,10 @@ describe('Team drain Git helper writers', () => {
         const dir = git(merger, 'rev-parse', '--absolute-git-dir');
         const scratch = readdirSync(dir).find(name => name.startsWith('omc-drain-'))!;
         utimesSync(join(dir, scratch, 'index'), 1, 1);
-        await expect(runner.git(merger, 'diff-files', '--quiet', '--ignore-submodules=all', '--')).rejects.toBeInstanceOf(DrainTimeout);
+        const args = scenario === 'diagnostic clean'
+          ? ['diff', '--name-only', '--diff-filter=U', '-z']
+          : ['diff-files', '--quiet', '--ignore-submodules=all', '--'];
+        await expect(runner.git(merger, ...args)).rejects.toBeInstanceOf(DrainTimeout);
       } else {
         await runner.git(merger, 'read-tree', 'HEAD');
         await expect(runner.git(merger, 'reset', '--hard', sha)).rejects.toBeInstanceOf(DrainTimeout);

@@ -548,11 +548,11 @@ exec git "$@"`;
         throw err;
       }
     }
-    if (!scratch || !leaderLock || (!audit && (cwd !== mergerPath || !['reset', 'read-tree', 'checkout', 'merge', 'merge-tree', 'fetch', 'diff-files'].includes(args[0])))) {
+    if (!scratch || !leaderLock || (!audit && (cwd !== mergerPath || !['reset', 'read-tree', 'checkout', 'merge', 'merge-tree', 'fetch', 'diff-files', 'diff'].includes(args[0])))) {
       return run(cwd, args);
     }
 
-    // Index hooks and preview drivers can launch ref writers. A prior command can change the hook directory
+    // Index hooks, preview drivers and diagnostic diff clean filters can launch ref writers. A prior command can change the hook directory
     // or install new hooks in place, so the proxy belongs to one Git invocation.
     const hooks = resolve(cwd, await run(cwd, ['rev-parse', '--git-path', 'hooks/']));
     const proxy = installDrainHooks(commonDir(dirname(scratch)), hooks, scratch, leaderRef, leaderLock);
