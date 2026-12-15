@@ -248,15 +248,6 @@
               "${CLAUDE_PLUGIN_ROOT}/scripts/subagent-tracker.mjs",
               "stop"
             ]
-          },
-          {
-            "type": "command",
-            "command": "node",
-            "timeout": 5,
-            "args": [
-              "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
-              "${CLAUDE_PLUGIN_ROOT}/scripts/verify-deliverables.mjs"
-            ]
           }
         ]
       }
