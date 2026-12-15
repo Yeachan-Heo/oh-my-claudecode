@@ -10,11 +10,11 @@ async function main() {
   try {
     const data = JSON.parse(input);
     const { processPreCompact } = await import('../dist/hooks/pre-compact/index.js');
-    const result = await processPreCompact(data);
-    console.log(JSON.stringify(result));
+    // The checkpoint is written by processPreCompact. Nothing goes to stdout:
+    // Claude Code takes PreCompact stdout as a compaction instruction.
+    await processPreCompact(data);
   } catch (error) {
     console.error('[pre-compact] Error:', error.message);
-    console.log(JSON.stringify({ continue: true, suppressOutput: true }));
   }
 }
 

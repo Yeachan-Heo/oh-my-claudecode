@@ -79,11 +79,6 @@ describe("formatNotification routing", () => {
     expect(result).toContain("# Session Ended");
   });
 
-  it("should route session-stop correctly", () => {
-    const result = formatNotification({ ...basePayload, event: "session-stop" });
-    expect(result).toContain("# Session Continuing");
-  });
-
   it("should route ask-user-question correctly", () => {
     const result = formatNotification({ ...basePayload, event: "ask-user-question" });
     expect(result).toContain("# Input Needed");

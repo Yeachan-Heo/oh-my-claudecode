@@ -26,7 +26,6 @@ function makeContext(overrides: Partial<HudRenderContext> = {}): HudRenderContex
     contextPercent: 50,
     modelName: 'opus',
     ralph: null,
-    ultrawork: null,
     prd: null,
     autopilot: null,
     activeAgents: [],
