@@ -19,7 +19,12 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # Claude Code config directory (defaults to ~/.claude)
 CLAUDE_CONFIG_DIR="$(resolve_claude_config_dir)"
 # Match the installer's lexical normalization without following directory links.
-CLAUDE_CONFIG_DIR="$(node -p 'require("node:path").normalize(process.argv[1])' -- "$CLAUDE_CONFIG_DIR")"
+CLAUDE_CONFIG_DIR="$(sh "$SCRIPT_DIR/find-node.sh" -p 'require("node:path").normalize(process.argv[1])' -- "$CLAUDE_CONFIG_DIR")"
+# The hook bootstrap exits successfully even when it cannot find Node.
+if [[ -z "$CLAUDE_CONFIG_DIR" ]]; then
+  echo "Unable to normalize the configuration directory. Uninstallation cancelled." >&2
+  exit 1
+fi
 if [[ "$CLAUDE_CONFIG_DIR" != / ]]; then
   CLAUDE_CONFIG_DIR="${CLAUDE_CONFIG_DIR%/}"
 fi
@@ -67,9 +72,11 @@ remove_if_bundled() {
 }
 
 echo -e "${BLUE}Removing agents...${NC}"
-for bundled in "$SCRIPT_DIR"/../agents/*.md; do
-  remove_if_bundled "$CLAUDE_CONFIG_DIR/agents/${bundled##*/}" "$bundled"
-done
+if [[ ! -L "$CLAUDE_CONFIG_DIR/agents" ]]; then
+  for bundled in "$SCRIPT_DIR"/../agents/*.md; do
+    remove_if_bundled "$CLAUDE_CONFIG_DIR/agents/${bundled##*/}" "$bundled"
+  done
+fi
 
 # Remove commands (older releases only; current installs write none)
 echo -e "${BLUE}Removing commands...${NC}"

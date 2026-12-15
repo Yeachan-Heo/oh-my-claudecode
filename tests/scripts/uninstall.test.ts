@@ -1,5 +1,5 @@
 import { execFileSync, spawnSync } from 'node:child_process';
-import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { copyFileSync, cpSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -15,12 +15,56 @@ describe.skipIf(process.platform !== 'linux')('scripts/uninstall.sh', () => {
   });
   afterEach(() => rmSync(home, { recursive: true, force: true }));
 
-  function uninstall() {
+  function uninstall(path = process.env.PATH, cwd = process.cwd()) {
     execFileSync('script', ['-qec', 'bash scripts/uninstall.sh', '/dev/null'], {
-      env: { PATH: process.env.PATH, HOME: home, CLAUDE_CONFIG_DIR: config },
+      cwd, env: { PATH: path, HOME: home, CLAUDE_CONFIG_DIR: config },
       input: 'y\n', timeout: 10000,
     });
   }
+
+  it('preserves bundled copies through a linked agents directory', () => {
+    const shared = join(home, 'shared');
+    mkdirSync(shared);
+    const agent = join(shared, 'debugger.md');
+    copyFileSync('agents/debugger.md', agent);
+    rmSync(join(config, 'agents'), { recursive: true });
+    symlinkSync(shared, join(config, 'agents'));
+    uninstall();
+    expect(existsSync(agent)).toBe(true);
+  });
+
+  it('preserves an installed hard link to the bundled agent', () => {
+    mkdirSync(join(home, 'agents'));
+    mkdirSync(join(home, 'scripts/lib'), { recursive: true });
+    for (const file of ['scripts/uninstall.sh', 'scripts/find-node.sh', 'scripts/lib/config-dir.sh']) {
+      copyFileSync(file, join(home, file));
+    }
+    const source = join(home, 'agents/debugger.md');
+    const installed = join(config, 'agents/debugger.md');
+    copyFileSync('agents/debugger.md', source);
+    linkSync(source, installed);
+    uninstall(process.env.PATH, home);
+    expect(existsSync(installed)).toBe(true);
+  });
+
+  it('cancels before removing files if the Node bootstrap returns no path', () => {
+    const settings = join(config, '.omc-config.json');
+    writeFileSync(settings, JSON.stringify({ nodeBinary: '/bin/true' }));
+    expect(() => uninstall()).toThrow();
+    expect(existsSync(settings)).toBe(true);
+  });
+
+  it('uses the stored Node binary without node on PATH', () => {
+    const bin = join(home, 'bin');
+    mkdirSync(bin);
+    for (const tool of ['script', 'bash', 'sh', 'dirname', 'grep', 'head', 'sed', 'rm', 'rmdir', 'cmp']) {
+      symlinkSync(`/usr/bin/${tool}`, join(bin, tool));
+    }
+    const settings = join(config, '.omc-config.json');
+    writeFileSync(settings, JSON.stringify({ nodeBinary: process.execPath }));
+    uninstall(bin);
+    expect(existsSync(settings)).toBe(false);
+  });
 
   it('removes bundled agent copies but preserves custom agents with bundled names', () => {
     const custom = join(config, 'agents/code-reviewer.md');
