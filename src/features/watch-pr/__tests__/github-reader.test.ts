@@ -454,6 +454,31 @@ describe('live GitHub watch reader', () => {
     }
   });
 
+  it('cancels a spawned child process and returns the typed cancellation result', async () => {
+    const { createGhProcessExecutor } = await import('../github-reader.js');
+    const started = Date.now();
+    const controller = new AbortController();
+    const execution = createGhProcessExecutor({ ghBinary: process.execPath, timeoutMs: 10_000, killGraceMs: 100 })([
+      '-e', 'setInterval(() => {}, 1000)',
+    ], controller.signal);
+    setTimeout(() => controller.abort(), 100);
+    await expect(execution).resolves.toMatchObject({ code: 130, stop: 'cancelled' });
+    expect(Date.now() - started).toBeLessThan(3000);
+  });
+
+  it('force-kills a child that ignores SIGTERM after the configured grace period', async () => {
+    const { createGhProcessExecutor } = await import('../github-reader.js');
+    const started = Date.now();
+    const script = process.platform === 'win32'
+      ? 'setInterval(() => {}, 1000)'
+      : "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000)";
+    const result = await createGhProcessExecutor({
+      ghBinary: process.execPath, timeoutMs: 100, killGraceMs: 150,
+    })(['-e', script]);
+    expect(result).toMatchObject({ code: 124, stop: 'timeout' });
+    expect(Date.now() - started).toBeLessThan(3000);
+  });
+
   it('forwards the reader signal to an injected executor for pre-cancel and between-query cancel', async () => {
     const { executor, calls } = transport({
       view: () => view(7), checks: passingChecks,
