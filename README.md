@@ -462,7 +462,7 @@ export OMC_JEV_TIMEOUT_MS="2000"               # Per-call timeout (default: 2000
 - `active`: Jev's answer overrides the heuristic; adds latency (bounded by `OMC_JEV_TIMEOUT_MS`)
 - `off`: No Jev queries sent (zero egress)
 
-Jev decides skill triggering, model routing, loop continuation, context pruning, task sizing, and completion verdicts. On timeout, HTTP error, or parse failure, active mode degrades to the heuristic without blocking. Defaults to zero egress: without `OMC_JEV` or `OMC_JEV_PROFILE`, nothing is sent to the API, even with a key. See **[Jev Judgment Points](docs/HOOKS.md#jev-judgment-points)** in HOOKS.md for the full configuration reference and point registry.
+Jev decides skill triggering, model routing, loop continuation, context pruning, task sizing, and completion verdicts. On timeout, HTTP error, or parse failure, active mode degrades to the heuristic without blocking. Defaults to zero egress: without `OMC_JEV` or `OMC_JEV_PROFILE`, nothing is sent to the API, even with a key. See **[Jev Judgment Points](docs/JEV.md#jev-judgment-points)** in JEV.md for the full configuration reference and point registry.
 
 ### Notification Tags (Telegram/Discord/Slack)
 
@@ -493,14 +493,7 @@ Tag behavior:
 
 Forward Claude Code session events to an [OpenClaw](https://openclaw.ai/) gateway to enable automated responses and workflows via your OpenClaw agent.
 
-**Quick setup (recommended):**
-
-```bash
-/oh-my-claudecode:configure-notifications
-# → When prompted, type "openclaw" → choose "OpenClaw Gateway"
-```
-
-**Manual setup:** create `~/.claude/omc_config.openclaw.json`:
+**Setup:** create `~/.claude/omc_config.openclaw.json` (or `$CLAUDE_CONFIG_DIR/omc_config.openclaw.json`):
 
 ```json
 {

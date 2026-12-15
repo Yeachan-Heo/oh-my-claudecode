@@ -270,13 +270,6 @@ omc config-stop-callback discord --clear-tags
 
 将 Claude Code 会话事件转发到 [OpenClaw](https://openclaw.ai/) 网关，通过您的 OpenClaw 代理实现自动化响应和工作流程。
 
-**快速设置（推荐）：**
-
-```bash
-/oh-my-claudecode:configure-notifications
-# → 提示时输入 "openclaw" → 选择 "OpenClaw Gateway"
-```
-
 **手动设置：** 创建 `~/.claude/omc_config.openclaw.json`：
 
 ```json

@@ -270,13 +270,6 @@ omc config-stop-callback discord --clear-tags
 
 Claude Code セッションイベントを [OpenClaw](https://openclaw.ai/) ゲートウェイに転送し、OpenClaw エージェントを通じた自動応答とワークフローを実現します。
 
-**クイックセットアップ（推奨）:**
-
-```bash
-/oh-my-claudecode:configure-notifications
-# → プロンプトで "openclaw" と入力 → "OpenClaw Gateway" を選択
-```
-
 **手動セットアップ:** `~/.claude/omc_config.openclaw.json` を作成します：
 
 ```json

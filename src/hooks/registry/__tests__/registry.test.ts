@@ -189,8 +189,6 @@ describe('hook registry — selection and ordering', () => {
     );
     expect(sessionStartAll.map((e) => e.entrypoint)).toEqual([
       'session-start.mjs',
-      'project-memory-session.mjs',
-      'wiki-session-start.mjs',
     ]);
     const sessionStartInit = selectApplicableEntries(
       registry,

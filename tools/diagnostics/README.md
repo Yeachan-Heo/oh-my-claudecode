@@ -636,7 +636,7 @@ standard output carries only numbers and group names. It is a standalone offline
   `type`, `message.id`, `message.content`, with `system` rows of `subtype` `compact_boundary` and `api-request`
   rows) and the compaction journal `compaction.jsonl` (rows with `event` `compact`, `session_id`, `agent_id`,
   `ts` and `result` `jev`, `fallback` or `shadow`; it is written by the Jev compaction module when the
-  compaction point is enabled, see `docs/HOOKS.md`). Defaults: `$CLAUDE_CONFIG_DIR/projects`, else
+  compaction point is enabled, see `docs/JEV.md`). Defaults: `$CLAUDE_CONFIG_DIR/projects`, else
   `~/.claude/projects`, and `$OMC_JEV_LOG_DIR/compaction.jsonl`, else `.omc/state/jev/compaction.jsonl` under
   the current directory (run the tool from the project root). With `OMC_STATE_DIR` set, the Jev log directory
   has a project identifier in its path: pass the file with `--compact` or set `OMC_JEV_LOG_DIR`.
