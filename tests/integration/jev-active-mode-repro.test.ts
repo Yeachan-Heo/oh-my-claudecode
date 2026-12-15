@@ -660,7 +660,7 @@ describe("jev active-mode subprocess repro", () => {
     // This test verifies the fix for issue #4805: when task-size returns 'small',
     // heavy keywords (ralph, autopilot, team, ralplan) are filtered out
     const input = {
-      prompt: "Please use ralph and autopilot to fix this.",  // Contains 2 heavy keywords
+      prompt: "Please use ralph and autopilot to fix this in src/app.ts.",  // Contains 2 heavy keywords
       cwd,
       session_id: "test-sess-keyword",
     };

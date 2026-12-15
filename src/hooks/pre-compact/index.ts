@@ -21,7 +21,6 @@ import { createHash } from "crypto";
 import { join } from "path";
 import { getOmcRoot } from '../../lib/worktree-paths.js';
 import { readModeState } from '../../lib/mode-state-io.js';
-import { initJobDb, getActiveJobs, getRecentJobs, getJobStats } from '../../lib/job-state-db.js';
 import type { AutopilotState } from '../autopilot/types.js';
 import type { RalphLoopState } from '../ralph/loop.js';
 import { findPrdPath, getPrdStatus, readPrdFromPath } from '../ralph/prd.js';
@@ -256,52 +255,6 @@ function readTodoSummary(directory: string): {
 }
 
 /**
- * Get summary of active and recent background jobs from SQLite DB
- * Queries .omc/state/jobs.db for Codex/Gemini job statuses
- */
-async function getActiveJobsSummary(directory: string): Promise<{
-  activeJobs: Array<{ jobId: string; provider: string; model: string; agentRole: string; spawnedAt: string }>;
-  recentJobs: Array<{ jobId: string; provider: string; status: string; agentRole: string; completedAt?: string }>;
-  stats: { total: number; active: number; completed: number; failed: number } | null;
-}> {
-  try {
-    const dbReady = await initJobDb(directory);
-    if (!dbReady) {
-      return { activeJobs: [], recentJobs: [], stats: null };
-    }
-
-    const active = getActiveJobs(undefined, directory);
-    const recent = getRecentJobs(undefined, 5 * 60 * 1000, directory); // Last 5 minutes
-
-    // Filter recent to only completed/failed (not active ones which are already listed)
-    const recentCompleted = recent.filter(j => j.status === 'completed' || j.status === 'failed');
-
-    const stats = getJobStats(directory);
-
-    return {
-      activeJobs: active.map(j => ({
-        jobId: j.jobId,
-        provider: j.provider,
-        model: j.model,
-        agentRole: j.agentRole,
-        spawnedAt: j.spawnedAt,
-      })),
-      recentJobs: recentCompleted.slice(0, 10).map(j => ({
-        jobId: j.jobId,
-        provider: j.provider,
-        status: j.status,
-        agentRole: j.agentRole,
-        completedAt: j.completedAt,
-      })),
-      stats,
-    };
-  } catch (error) {
-    console.error('[PreCompact] Error reading job state DB:', error);
-    return { activeJobs: [], recentJobs: [], stats: null };
-  }
-}
-
-/**
  * Collect durable plan anchors (issue #3730).
  *
  * Captures references to already-persisted plan artifacts so a restored
@@ -371,7 +324,6 @@ export async function createCompactCheckpoint(
 ): Promise<CompactCheckpoint> {
   const activeModes = await saveModeSummary(directory, sessionId);
   const todoSummary = readTodoSummary(directory);
-  const jobsSummary = await getActiveJobsSummary(directory);
   const planRefs = collectPlanRefs(directory, sessionId);
 
   return {
@@ -381,11 +333,6 @@ export async function createCompactCheckpoint(
     active_modes: activeModes as CompactCheckpoint["active_modes"],
     todo_summary: todoSummary,
     wisdom_exported: false,
-    background_jobs: {
-      active: jobsSummary.activeJobs,
-      recent: jobsSummary.recentJobs,
-      stats: jobsSummary.stats,
-    },
     plan_refs: planRefs,
   };
 }

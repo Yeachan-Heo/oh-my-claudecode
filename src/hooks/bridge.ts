@@ -106,7 +106,6 @@ import {
 } from "./skill-state/index.js";
 import { resolveWorkflowInputWithWarning } from "../workflow/alias-resolver.js";
 import {
-  ULTRATHINK_MESSAGE,
   SEARCH_MESSAGE,
   ANALYZE_MESSAGE,
   TDD_MESSAGE,
@@ -1730,10 +1729,6 @@ async function processKeywordDetector(input: HookInput): Promise<HookOutput> {
         messages.push(RALPH_MESSAGE);
         break;
       }
-
-      case "ultrathink":
-        messages.push(ULTRATHINK_MESSAGE);
-        break;
 
       case "deepsearch":
         messages.push(SEARCH_MESSAGE);
@@ -3484,6 +3479,10 @@ export async function main(): Promise<void> {
 // Run if called directly (works in both ESM and bundled CJS)
 // In CJS bundle, check if this is the main module by comparing with process.argv[1]
 function isMainModule(): boolean {
+  // src/cli/index.ts already dispatches --hook and calls main(); no second run.
+  if ((globalThis as unknown as Record<symbol, unknown>)[Symbol.for("omc.hookViaCli")]) {
+    return false;
+  }
   try {
     // First check: must have --hook=<type> argument, otherwise this is not a hook invocation
     const hasHookArg = process.argv.slice(2).some((a) => a.startsWith("--hook="));

@@ -798,7 +798,7 @@ const MODEL_ROUTING_QUESTIONS_BASE = JEV_POINTS['model-routing'].variants.script
 // OMC_JEV_MODEL_ROUTING_HINTS=1 adds two sentences to the effort question and a clause to
 // the Haiku description of the model-tier question, so that a large amount of mechanical work
 // is neither rated "low" nor sent to a more expensive model only because of its size.
-// Measured on the Polish original of these texts only; see docs/HOOKS.md. Off by default: the questions are
+// Measured on the Polish original of these texts only; see docs/JEV.md. Off by default: the questions are
 // then exactly the base questions above.
 const MODEL_ROUTING_HINT_EFFORT = JEV_POINTS['model-routing'].variants.script.envVariants.hints.effortInstructionsSuffix;
 const MODEL_ROUTING_HINT_HAIKU = JEV_POINTS['model-routing'].variants.script.envVariants.hints.modelTierHaikuSuffix;

@@ -162,20 +162,6 @@ describe('getClaudeConfigDir', () => {
     expect(output.trim()).toBe(join(homeDir, '.claude-alt'));
   });
 
-  it('keeps the CJS helper aligned with the TypeScript helper', () => {
-    process.env.CLAUDE_CONFIG_DIR = '~/.claude-alt';
-    const cjsPath = join(process.cwd(), 'scripts', 'lib', 'config-dir.cjs');
-    const output = execFileSync(
-      process.execPath,
-      ['-e', `const { getClaudeConfigDir } = require(${JSON.stringify(cjsPath)}); process.stdout.write(getClaudeConfigDir());`],
-      {
-        cwd: process.cwd(),
-        env: process.env,
-        encoding: 'utf-8',
-      },
-    );
-    expect(output).toBe(normalize(join(homedir(), '.claude-alt')));
-  });
 });
 
 describe('CLAUDE_CONFIG_DIR downstream integration', () => {

@@ -36,7 +36,7 @@ Wenn Sie OMC über `omc --plugin-dir <path>` oder `claude --plugin-dir <path>` a
 
 <!-- TODO(i18n): verify translation -->
 
-**Schritt 3: Etwas bauen**
+**Schritt 3: Etwas bauen** (Standard-Workflow: Autopilot)
 
 ```
 autopilot: build a REST API for managing tasks
@@ -116,7 +116,7 @@ Mehrere Strategien für verschiedene Anwendungsfälle — von Team-gestützter O
 | Modus                             | Beschreibung                                                                               | Verwendung                                                                           |
 | --------------------------------- | ------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------ |
 | **Team (empfohlen)**              | Kanonische gestufte Pipeline (`team-plan → team-prd → team-exec → team-verify → team-fix`) | Koordinierte Agenten mit gemeinsamer Aufgabenliste                                   |
-| **Autopilot**                     | Autonome Ausführung (einzelner Leitagent)                                                  | End-to-End-Feature-Arbeit mit minimalem Aufwand                                      |
+| **Autopilot (Standard)**                     | Autonome Ausführung (einzelner Leitagent)                                                  | End-to-End-Feature-Arbeit mit minimalem Aufwand                                      |
 | **Ultrawork**                     | Maximale Parallelität (ohne Team)                                                          | Parallele Fixes/Refactorings, wenn Team nicht nötig ist                              |
 | **Ralph**                         | Beharrlicher Modus mit Verify/Fix-Schleifen                                                | Aufgaben, die vollständig abgeschlossen werden müssen (keine stillen Teilergebnisse) |
 | **Ecomode**                       | Token-effizientes Routing                                                                  | Budget-bewusste Iteration                                                            |
@@ -234,13 +234,6 @@ Tag-Verhalten:
 
 Leiten Sie Claude Code Session-Ereignisse an ein [OpenClaw](https://openclaw.ai/)-Gateway weiter, um automatisierte Antworten und Workflows über Ihren OpenClaw-Agenten zu ermöglichen.
 
-**Schnelle Einrichtung (empfohlen):**
-
-```bash
-/oh-my-claudecode:configure-notifications
-# → Bei der Abfrage "openclaw" eingeben → "OpenClaw Gateway" wählen
-```
-
 **Manuelle Einrichtung:** Erstellen Sie `~/.claude/omc_config.openclaw.json`:
 
 ```json
@@ -297,7 +290,7 @@ Siehe `scripts/openclaw-gateway-demo.mjs` für ein Referenz-Gateway, das OpenCla
 - **[Vollständige Referenz](docs/REFERENCE.md)** — Umfassende Feature-Dokumentation
 - **[Performance-Monitoring](docs/PERFORMANCE-MONITORING.md)** — Agentenverfolgung, Debugging und Optimierung
 - **[Website](https://yeachan-heo.github.io/oh-my-claudecode-website)** — Interaktive Anleitungen und Beispiele
-- **[Migrationsleitfaden](docs/MIGRATION.md)** — Upgrade von v2.x
+- **[Migrationsleitfaden](docs/MIGRATION.md)** — Upgrade von v4.x
 - **[Architektur](docs/ARCHITECTURE.md)** — Wie es unter der Haube funktioniert
 
 ---
