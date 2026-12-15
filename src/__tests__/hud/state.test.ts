@@ -35,7 +35,7 @@ describe("readHudConfig", () => {
   });
 
   it("returns the parsed settings beside the config, from one read of the file", () => {
-    const settings = { env: { OMC_JEV: "intent:active" }, omcHud: { preset: "focused" } };
+    const settings = { env: { OMC_JEV: "skill-trigger:active" }, omcHud: { preset: "focused" } };
     mockExistsSync.mockImplementation((path) => String(path).endsWith("settings.json"));
     mockReadFileSync.mockReturnValue(JSON.stringify(settings));
 
@@ -49,7 +49,7 @@ describe("readHudConfig", () => {
   });
 
   it("keeps the settings object when settings.json has no omcHud key", () => {
-    const settings = { env: { OMC_JEV: "intent:active" } };
+    const settings = { env: { OMC_JEV: "skill-trigger:active" } };
     mockExistsSync.mockImplementation((path) => String(path).endsWith("settings.json"));
     mockReadFileSync.mockReturnValue(JSON.stringify(settings));
 

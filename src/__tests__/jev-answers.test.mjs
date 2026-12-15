@@ -44,9 +44,9 @@ describe('script call sites of the yes decisions', () => {
     expect(source).not.toMatch(/(?:>=|>)\s*0\.5\b/);
   });
 
-  it('keyword-detector reads the intent answer through isYesProbability and keeps no copy of the threshold', () => {
+  it('keyword-detector keeps no copy of the threshold and no retired intent point (#5039)', () => {
     const source = readFileSync(join(ROOT, 'scripts', 'keyword-detector.mjs'), 'utf8');
-    expect(source).toMatch(/isYesProbability\(jevNoulOf\(jevResult, 'intent'\)\)/);
+    expect(source).not.toMatch(/point: 'intent'/);
     expect(source).not.toMatch(/(?:>=|>)\s*0\.5\b/);
   });
 });
