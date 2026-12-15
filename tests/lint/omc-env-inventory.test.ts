@@ -3,8 +3,8 @@
  *
  * tests/fixtures/omc-env-inventory.json lists every OMC_* variable that
  * production code under src/ reads: literal `process.env.OMC_*` /
- * `process.env['OMC_*']` reads (including parameters defaulted to
- * `process.env`), and names held in OMC_* constants that are
+ * `process.env['OMC_*']` reads (including local aliases, defaulted
+ * parameters and literal arguments to local environment readers), and names held in OMC_* constants that are
  * read through `process.env[CONSTANT]`. Each entry is classed `public` or
  * `internal`.
  *
@@ -57,28 +57,53 @@ function namesIn(text: string, pattern: RegExp): string[] {
   return [...text.matchAll(pattern)].map((match) => match[1]);
 }
 
-function defaultedEnvironmentReads(program: ts.Program): Set<string> {
+function indirectEnvironmentReads(program: ts.Program): Set<string> {
   // Resolve the binding rather than treating every object named env as process.env.
   const checker = program.getTypeChecker();
   const names = new Set<string>();
+  const keyParameters = new Set<ts.ParameterDeclaration>();
+  const calls: ts.CallExpression[] = [];
+
+  function isEnvironment(expr: ts.Expression): boolean {
+    if (ts.isIdentifier(expr)) {
+      const binding = checker.getSymbolAtLocation(expr)?.valueDeclaration;
+      if (!binding || !(ts.isParameter(binding) || ts.isVariableDeclaration(binding))
+          || !binding.initializer) return false;
+      expr = binding.initializer;
+    }
+    return ts.isPropertyAccessExpression(expr) && expr.name.text === "env"
+      && ts.isIdentifier(expr.expression) && expr.expression.text === "process";
+  }
+
   function visit(node: ts.Node): void {
+    if (ts.isCallExpression(node) && node.arguments.some(arg =>
+      ts.isStringLiteralLike(arg) && /^OMC_[A-Z0-9_]+$/.test(arg.text))) {
+      calls.push(node);
+    }
+    if (ts.isElementAccessExpression(node) && ts.isIdentifier(node.argumentExpression)
+        && isEnvironment(node.expression)) {
+      const key = checker.getSymbolAtLocation(node.argumentExpression)?.valueDeclaration;
+      if (key && ts.isParameter(key)) keyParameters.add(key);
+    }
     if ((ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node))
         && ts.isIdentifier(node.expression)) {
       const name = ts.isPropertyAccessExpression(node)
         ? node.name.text
         : ts.isStringLiteralLike(node.argumentExpression) ? node.argumentExpression.text : undefined;
-      if (name && /^OMC_[A-Z0-9_]+$/.test(name)) {
-        const binding = checker.getSymbolAtLocation(node.expression)?.valueDeclaration;
-        const init = binding && ts.isParameter(binding) && binding.initializer;
-        if (init && ts.isPropertyAccessExpression(init) && init.name.text === "env"
-            && ts.isIdentifier(init.expression) && init.expression.text === "process") {
-          names.add(name);
-        }
-      }
+      if (name && /^OMC_[A-Z0-9_]+$/.test(name) && isEnvironment(node.expression)) names.add(name);
     }
     ts.forEachChild(node, visit);
   }
   program.getSourceFiles().forEach(visit);
+  // Match after traversal so calls before a helper declaration count too.
+  for (const call of calls) {
+    const parameters = checker.getResolvedSignature(call)?.declaration?.parameters;
+    call.arguments.forEach((arg, index) => {
+      const param = parameters?.[index];
+      if (param && ts.isParameter(param) && keyParameters.has(param)
+          && ts.isStringLiteralLike(arg) && /^OMC_[A-Z0-9_]+$/.test(arg.text)) names.add(arg.text);
+    });
+  }
   return names;
 }
 
@@ -94,7 +119,7 @@ function namesReadByProduction(): Set<string> {
   const program = ts.createProgram(candidates, {
     allowJs: true, noLib: true, noResolve: true, types: [],
   });
-  for (const name of defaultedEnvironmentReads(program)) names.add(name);
+  for (const name of indirectEnvironmentReads(program)) names.add(name);
   return names;
 }
 
@@ -113,7 +138,21 @@ describe("OMC_* environment variable inventory", () => {
       }
     `;
     const program = ts.createProgram(["example.ts"], options, host);
-    expect(defaultedEnvironmentReads(program)).toEqual(new Set(["OMC_DOT", "OMC_BRACKET"]));
+    expect(indirectEnvironmentReads(program)).toEqual(new Set(["OMC_DOT", "OMC_BRACKET"]));
+  });
+
+  it("tracks local aliases and only helper arguments used as environment keys", () => {
+    const options = { noLib: true, types: [] };
+    const host = ts.createCompilerHost(options);
+    host.readFile = () => `
+      const local = process.env;
+      const values = [local.OMC_LOCAL, local['OMC_INDEX']];
+      read("OMC_FALLBACK", "OMC_KEY");
+      function read(fallback, key) { return process.env[key] ?? fallback; }
+      function other(local, read) { return local.OMC_OTHER ?? read("OMC_UNUSED", "OMC_SHADOW"); }
+    `;
+    const program = ts.createProgram(["example.ts"], options, host);
+    expect(indirectEnvironmentReads(program)).toEqual(new Set(["OMC_LOCAL", "OMC_INDEX", "OMC_KEY"]));
   });
 
   it("scans a non-trivial set of production files", () => {

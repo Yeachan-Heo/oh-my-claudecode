@@ -1,5 +1,5 @@
 {
-  "about": "OMC_* environment variables read by production code under src/ (literal process.env reads including through defaulted parameters and names held in OMC_* constants). class: public when README.md or docs/ mention the name, internal otherwise. Review the class per name; the test tests/lint/omc-env-inventory.test.ts fails on any read missing from this list and on any listed name that is no longer read.",
+  "about": "OMC_* environment variables read by production code under src/ (literal process.env reads including through local aliases, defaulted parameters and literal arguments to local environment readers and names held in OMC_* constants). class: public when README.md or docs/ mention the name, internal otherwise. Review the class per name; the test tests/lint/omc-env-inventory.test.ts fails on any read missing from this list and on any listed name that is no longer read.",
   "variables": [
     {
       "name": "OMC_AFK_INCLUDE_USER_SETTINGS",
@@ -154,6 +154,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_FREE_MEMORY_THRESHOLD",
+      "class": "public"
+    },
+    {
       "name": "OMC_GEMINI_DEFAULT_MODEL",
       "class": "public"
     },
@@ -214,6 +218,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_HOST_LOAD_THRESHOLD",
+      "class": "public"
+    },
+    {
       "name": "OMC_HUD_UNBUILT_VERSION",
       "class": "internal"
     },
@@ -223,6 +231,10 @@
     },
     {
       "name": "OMC_JEV",
+      "class": "public"
+    },
+    {
+      "name": "OMC_JEV_BREAKER",
       "class": "public"
     },
     {
@@ -247,6 +259,10 @@
     },
     {
       "name": "OMC_JEV_MAX_REQUESTS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_JEV_MAX_RPM",
       "class": "public"
     },
     {
@@ -286,12 +302,28 @@
       "class": "internal"
     },
     {
+      "name": "OMC_LSP_IDLE_CHECK_INTERVAL_MS",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_LSP_IDLE_TIMEOUT_MS",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_LSP_TIMEOUT_MS",
+      "class": "public"
+    },
+    {
       "name": "OMC_LSP_TOOLS",
       "class": "public"
     },
     {
       "name": "OMC_MAX_BACKGROUND_TASKS",
       "class": "internal"
+    },
+    {
+      "name": "OMC_MAX_SIBLING_SESSIONS",
+      "class": "public"
     },
     {
       "name": "OMC_MCP_REGISTRY_PATH",
