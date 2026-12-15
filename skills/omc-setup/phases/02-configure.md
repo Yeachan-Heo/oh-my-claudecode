@@ -82,7 +82,8 @@ if [ -f "$CONFIG_FILE" ] && grep -q '"defaultExecutionMode"' "$CONFIG_FILE" 2>/d
   else
     TEMP_FILE=$(mktemp "${CONFIG_FILE}.tmp.XXXXXX")
     trap 'rm -f "$TEMP_FILE"' EXIT
-    if node -e 'const fs = require("fs"); const config = JSON.parse(fs.readFileSync(process.argv[1], "utf8").replace(/^\uFEFF/, "")); delete config.defaultExecutionMode; fs.writeFileSync(process.argv[2], JSON.stringify(config, null, 2) + "\n");' "$CONFIG_FILE" "$TEMP_FILE" \
+    if node "${OMC_SETUP_PLUGIN_ROOT:-${CLAUDE_PLUGIN_ROOT}}/scripts/setup-json.mjs" cleanup "$CONFIG_FILE" "$TEMP_FILE" \
+      && [ -s "$TEMP_FILE" ] \
       && mv "$TEMP_FILE" "$CONFIG_FILE"; then
       echo "Cleared retired defaultExecutionMode key (ultrawork was removed in 5.0.0)"
     else
@@ -209,7 +210,8 @@ fi
 # USER_CHOICE is "builtin", "beads", or "beads-rust" based on user selection
 TEMP_FILE=$(mktemp "${CONFIG_FILE}.tmp.XXXXXX")
 trap 'rm -f "$TEMP_FILE"' EXIT
-if node -e 'const fs = require("fs"); const config = fs.existsSync(process.argv[1]) ? JSON.parse(fs.readFileSync(process.argv[1], "utf8").replace(/^\uFEFF/, "")) : {}; config.taskTool = process.argv[3]; config.taskToolConfig = { injectInstructions: true, useMcp: false }; fs.writeFileSync(process.argv[2], JSON.stringify(config, null, 2) + "\n");' "$CONFIG_FILE" "$TEMP_FILE" "USER_CHOICE" \
+if node "${OMC_SETUP_PLUGIN_ROOT:-${CLAUDE_PLUGIN_ROOT}}/scripts/setup-json.mjs" task "$CONFIG_FILE" "$TEMP_FILE" "USER_CHOICE" \
+  && [ -s "$TEMP_FILE" ] \
   && mv "$TEMP_FILE" "$CONFIG_FILE"; then
   :
 else

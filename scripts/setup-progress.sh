@@ -141,14 +141,7 @@ cmd_complete() {
   tmp_file=$(mktemp "${CONFIG_FILE}.tmp.XXXXXX")
   trap 'rm -f "$tmp_file"' RETURN
 
-  # Keep this eval on one line too, and never replace settings with empty output.
-  local prog
-  printf -v prog '%s ' \
-    'const fs = require("fs");' \
-    'const [file, out, timestamp, ver] = process.argv.slice(1);' \
-    'const existing = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, "utf8").replace(/^\uFEFF/, "")) : {};' \
-    'fs.writeFileSync(out, JSON.stringify({ ...existing, setupCompleted: timestamp, setupVersion: ver }, null, 2) + "\n");'
-  node -e "$prog" "$CONFIG_FILE" "$tmp_file" "$(date -Iseconds)" "$version"
+  node "$(dirname "${BASH_SOURCE[0]}")/setup-json.mjs" complete "$CONFIG_FILE" "$tmp_file" "$(date -Iseconds)" "$version"
   if [ ! -s "$tmp_file" ]; then
     echo "ERROR: Empty setup output. Existing config was not modified." >&2
     return 1

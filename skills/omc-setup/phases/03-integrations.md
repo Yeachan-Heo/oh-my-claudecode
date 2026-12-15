@@ -63,7 +63,7 @@ fi
 if [ -f "$SETTINGS_FILE" ]; then
   TEMP_FILE=$(mktemp "${SETTINGS_FILE}.tmp.XXXXXX")
   trap 'rm -f "$TEMP_FILE"' EXIT
-  if node "${OMC_SETUP_PLUGIN_ROOT:-${CLAUDE_PLUGIN_ROOT}}/scripts/setup-team-settings.mjs" "$SETTINGS_FILE" "$TEMP_FILE" \
+  if node "${OMC_SETUP_PLUGIN_ROOT:-${CLAUDE_PLUGIN_ROOT}}/scripts/setup-json.mjs" teams "$SETTINGS_FILE" "$TEMP_FILE" \
     && [ -s "$TEMP_FILE" ] \
     && mv "$TEMP_FILE" "$SETTINGS_FILE"; then
     :
@@ -121,7 +121,7 @@ fi
 # Skip this if user chose "Auto" (that's the default)
 TEMP_FILE=$(mktemp "${SETTINGS_FILE}.tmp.XXXXXX")
 trap 'rm -f "$TEMP_FILE"' EXIT
-if node "${OMC_SETUP_PLUGIN_ROOT:-${CLAUDE_PLUGIN_ROOT}}/scripts/setup-team-settings.mjs" "$SETTINGS_FILE" "$TEMP_FILE" "TEAMMATE_MODE" \
+if node "${OMC_SETUP_PLUGIN_ROOT:-${CLAUDE_PLUGIN_ROOT}}/scripts/setup-json.mjs" display "$SETTINGS_FILE" "$TEMP_FILE" "TEAMMATE_MODE" \
   && [ -s "$TEMP_FILE" ] \
   && mv "$TEMP_FILE" "$SETTINGS_FILE"; then
   :

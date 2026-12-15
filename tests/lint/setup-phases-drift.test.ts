@@ -205,12 +205,26 @@ describe("setup phases drift enforcement (issue #3871)", () => {
     const root = mkdtempSync(join(tmpdir(), "setup-task-"));
     const config = join(root, ".omc-config.json");
     const run = () => spawnSync("bash", ["-c", block.replaceAll("USER_CHOICE", "beads")], {
-      env: { ...process.env, CLAUDE_CONFIG_DIR: root }, encoding: "utf8",
+      env: { ...process.env, CLAUDE_CONFIG_DIR: root, OMC_SETUP_PLUGIN_ROOT: REPO_ROOT }, encoding: "utf8",
     });
     const preference = { taskTool: "beads", taskToolConfig: { injectInstructions: true, useMcp: false } };
     try {
       expect(run().status).toBe(0);
       expect(JSON.parse(readFileSync(config, "utf8"))).toEqual(preference);
+      const numbers = "[9007199254740993,1e400,-0,0.1234567890123456789]";
+      writeFileSync(config, `{"keep":${numbers},"defaultExecutionMode":"old"}`);
+      expect(run().status).toBe(0);
+      expect(readFileSync(config, "utf8").replace(/\s/g, "")).toContain(numbers);
+      const cleanup = readPhase("02-configure.md").match(/## Step 2\.4:[\s\S]*?```bash\n([\s\S]*?)\n```/)![1];
+      for (const command of [cleanup, 'bash "$OMC_SETUP_PLUGIN_ROOT/scripts/setup-progress.sh" complete 5.0.0']) {
+        execFileSync("bash", ["-c", command], {
+          cwd: root, env: { ...process.env, CLAUDE_CONFIG_DIR: root, OMC_SETUP_PLUGIN_ROOT: REPO_ROOT },
+        });
+        expect(readFileSync(config, "utf8").replace(/\s/g, "")).toContain(numbers);
+      }
+      const updated = JSON.parse(readFileSync(config, "utf8"));
+      expect(updated).not.toHaveProperty("defaultExecutionMode");
+      expect(updated).toMatchObject({ ...preference, setupVersion: "5.0.0" });
       writeFileSync(config, '\uFEFF{"taskTool":"builtin","other":{"enabled":false}}');
       expect(run().status).toBe(0);
       expect(JSON.parse(readFileSync(config, "utf8"))).toEqual({ ...preference, other: { enabled: false } });
@@ -230,7 +244,7 @@ describe("setup phases drift enforcement (issue #3871)", () => {
     const root = mkdtempSync(join(tmpdir(), "setup-upgrade-"));
     const config = join(root, ".omc-config.json");
     const run = (script: string) => execFileSync("bash", ["-c", script], {
-      env: { ...process.env, CLAUDE_CONFIG_DIR: root }, encoding: "utf8",
+      env: { ...process.env, CLAUDE_CONFIG_DIR: root, OMC_SETUP_PLUGIN_ROOT: REPO_ROOT }, encoding: "utf8",
     }).trim();
     try {
       expect(run(probe)).toBe("standard");
@@ -264,11 +278,12 @@ describe("setup phases drift enforcement (issue #3871)", () => {
     const snippet = phase.match(/## Step 2\.4:[\s\S]*?```bash\n([\s\S]*?)\n```/)?.[1];
     expect(snippet, "Step 2.4 must keep an executable cleanup snippet").toBeTruthy();
     const root = mkdtempSync(join(tmpdir(), "setup-drift-cleanup-"));
+    const env = { ...process.env, OMC_SETUP_PLUGIN_ROOT: REPO_ROOT };
     const original = JSON.stringify({ silentAutoUpdate: false, defaultExecutionMode: "ultrawork" }, null, 2) + "\n";
     try {
       const config = join(root, ".omc-config.json");
       writeFileSync(config, original);
-      execFileSync("bash", ["-c", snippet!], { env: { ...process.env, CLAUDE_CONFIG_DIR: root } });
+      execFileSync("bash", ["-c", snippet!], { env: { ...env, CLAUDE_CONFIG_DIR: root } });
       const cleaned = JSON.parse(readFileSync(config, "utf8")) as Record<string, unknown>;
       expect(cleaned).toEqual({ silentAutoUpdate: false });
 
@@ -277,19 +292,19 @@ describe("setup phases drift enforcement (issue #3871)", () => {
       mkdirSync(tildeConfigDir, { recursive: true });
       writeFileSync(tildeConfig, original);
       execFileSync("bash", ["-c", snippet!], {
-        env: { ...process.env, HOME: root, CLAUDE_CONFIG_DIR: "~/nested" },
+        env: { ...env, HOME: root, CLAUDE_CONFIG_DIR: "~/nested" },
       });
       expect(JSON.parse(readFileSync(tildeConfig, "utf8"))).toEqual({ silentAutoUpdate: false });
       writeFileSync(tildeConfig, original);
       execFileSync("bash", ["-c", snippet!], {
-        env: { ...process.env, HOME: root, CLAUDE_CONFIG_DIR: "~\\nested" },
+        env: { ...env, HOME: root, CLAUDE_CONFIG_DIR: "~\\nested" },
       });
       expect(JSON.parse(readFileSync(tildeConfig, "utf8"))).toEqual({ silentAutoUpdate: false });
 
       const malformed = "{ \"defaultExecutionMode\":";
       writeFileSync(config, malformed);
       execFileSync("bash", ["-c", snippet!], {
-        env: { ...process.env, CLAUDE_CONFIG_DIR: root },
+        env: { ...env, CLAUDE_CONFIG_DIR: root },
         stdio: "ignore",
       });
       expect(readFileSync(config, "utf8")).toBe(malformed);
@@ -301,7 +316,7 @@ describe("setup phases drift enforcement (issue #3871)", () => {
       writeFileSync(fakeMv, "#!/bin/sh\nexit 1\n");
       chmodSync(fakeMv, 0o755);
       execFileSync("bash", ["-c", snippet!], {
-        env: { ...process.env, CLAUDE_CONFIG_DIR: root, PATH: `${fakeBin}:${process.env.PATH ?? ""}` },
+        env: { ...env, CLAUDE_CONFIG_DIR: root, PATH: `${fakeBin}:${process.env.PATH ?? ""}` },
         stdio: "ignore",
       });
       expect(readFileSync(config, "utf8")).toBe(original);
@@ -317,7 +332,7 @@ describe("setup phases drift enforcement (issue #3871)", () => {
     const snippet = block![1].replaceAll("TEAMMATE_MODE", "tmux");
     const root = mkdtempSync(join(tmpdir(), "setup-team-"));
     const file = join(root, "settings.json");
-    const run = () => spawnSync("bash", ["-c", snippet], {
+    const run = (prefix = "") => spawnSync("bash", ["-c", prefix + snippet], {
       cwd: root, encoding: "utf8",
       env: { ...process.env, CLAUDE_CONFIG_DIR: root, OMC_SETUP_PLUGIN_ROOT: REPO_ROOT },
     });
@@ -325,6 +340,10 @@ describe("setup phases drift enforcement (issue #3871)", () => {
       const env = { KEEP: 'value "123"', CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS: "0" };
       const numbers = "9007199254740993,0.1234567890123456789,-1e400";
       writeFileSync(file, `\uFEFF{"env":${JSON.stringify(env)},"other":[${numbers}],"teammateMode":"auto"}`);
+      const original = readFileSync(file);
+      expect(run("node() { return 0; }\n").status).toBe(1);
+      expect(readFileSync(file)).toEqual(original);
+      expect(readdirSync(root)).toEqual(["settings.json"]);
       const result = run();
       expect(result.status, result.stderr).toBe(0);
       const output = readFileSync(file, "utf8");
