@@ -9,9 +9,7 @@ Core feature modules for oh-my-claudecode - boulder state, context injection, ba
 
 This directory contains self-contained feature modules that enhance orchestration:
 - **boulder-state/** - Plan state persistence and tracking
-- **verification/** - Reusable verification protocol
 - **notepad-wisdom/** - Plan-scoped learnings, decisions, issues
-- **task-decomposer/** - Task breakdown for parallel execution
 - **state-manager/** - Standardized state file management
 - **context-injector/** - Context enhancement injection
 - **background-agent/** - Background task concurrency
@@ -32,9 +30,7 @@ This directory contains self-contained feature modules that enhance orchestratio
 | Directory | Purpose |
 |-----------|---------|
 | `boulder-state/` | Plan state and progress persistence |
-| `verification/` | Verification protocol with evidence tracking |
 | `notepad-wisdom/` | Plan-scoped knowledge capture |
-| `task-decomposer/` | Task breakdown for parallelization |
 | `state-manager/` | Standardized state file locations |
 | `context-injector/` | Context enhancement for prompts |
 | `background-agent/` | Background task management |
@@ -60,24 +56,6 @@ if (hasBoulder()) {
 ```
 
 **State location:** `.omc/state/boulder.json`
-
-#### Verification Protocol
-
-Standardized verification with evidence:
-
-```typescript
-import { createVerificationContext, addEvidence, isVerified } from './verification';
-
-const ctx = createVerificationContext(['BUILD', 'TEST', 'FUNCTIONALITY']);
-addEvidence(ctx, 'BUILD', { passed: true, output: '...' });
-addEvidence(ctx, 'TEST', { passed: true, output: '...' });
-
-if (isVerified(ctx)) {
-  // All checks passed
-}
-```
-
-**Check types:** BUILD, TEST, LINT, FUNCTIONALITY, ARCHITECT, TODO, ERROR_FREE
 
 #### Notepad Wisdom
 
@@ -140,9 +118,7 @@ npm test -- --grep "features"
 | Feature | Purpose | State Location |
 |---------|---------|----------------|
 | boulder-state | Plan progress tracking | `.omc/state/boulder.json` |
-| verification | Evidence-based verification | In-memory |
 | notepad-wisdom | Knowledge capture | `.omc/notepads/` |
-| task-decomposer | Parallelization | In-memory |
 | state-manager | File path standardization | `.omc/state/`, `~/.omc/state/` |
 | context-injector | Prompt enhancement | In-memory |
 | background-agent | Concurrency control | In-memory |
