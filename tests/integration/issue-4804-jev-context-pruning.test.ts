@@ -214,7 +214,8 @@ describe("jev active-mode context-pruning coverage (issue #4804)", () => {
   ) {
     expect(request.method).toBe("POST");
     expect(request.url).toBe("/v1/systemone");
-    expect(request.headers.authorization).toBe(`Bearer ${API_KEY}`);
+    // The endpoint is a literal loopback address: the key is never sent to it, even when one is set.
+    expect(request.headers.authorization).toBeUndefined();
     expect(request.headers["content-type"]).toBe("application/json");
     expect(Object.keys(request.body).sort()).toEqual([
       "model",

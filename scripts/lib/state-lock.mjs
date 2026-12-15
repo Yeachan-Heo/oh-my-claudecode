@@ -2,6 +2,7 @@ import { closeSync, fstatSync, fsyncSync, linkSync, mkdirSync, openSync, readFil
 import { basename, dirname, join, resolve } from 'path';
 import { randomUUID } from 'crypto';
 import { spawnSync } from 'child_process';
+import { readRegularFile } from './regular-file.mjs';
 import { createRequire } from 'module';
 
 const require = createRequire(import.meta.url);
@@ -137,7 +138,7 @@ function stateFileLockingTestOverride() {
 
 function readOwner(path) {
   try {
-    const value = JSON.parse(readFileSync(path, 'utf8'));
+    const value = JSON.parse(readRegularFile(path));
     const pid = value.pid;
     if (value.version === undefined && Number.isSafeInteger(pid) && pid > 0 && Number.isFinite(value.timestamp)) {
       return { version: 0, pid, timestamp: value.timestamp };

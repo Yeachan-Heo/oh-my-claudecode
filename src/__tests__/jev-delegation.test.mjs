@@ -42,7 +42,10 @@ describe('delegation point: module', () => {
   });
 
   it('decideDelegation: only agent or session is a decision', () => {
-    assert.deepEqual(decideDelegation({ delegation: { choice: ' Session ', confidence: 0.9 } }), { choice: 'session', confidence: 0.9 });
+    assert.deepEqual(decideDelegation({ delegation: { choice: 'Session', confidence: 0.9 } }), { choice: 'session', confidence: 0.9 });
+    // The shared reader does not trim: a choice with surrounding spaces is no decision.
+    assert.deepEqual(decideDelegation({ delegation: { choice: ' session ', confidence: 0.9 } }), { choice: undefined, confidence: 0.9 });
+    assert.deepEqual(decideDelegation({ delegation: { choice: 42, confidence: 0.9 } }), { choice: undefined, confidence: 0.9 });
     assert.deepEqual(decideDelegation({ delegation: { choice: 'agent', confidence: 2 } }), { choice: 'agent', confidence: null });
     assert.deepEqual(decideDelegation({ delegation: { choice: 'nonsense' } }), { choice: undefined, confidence: null });
     assert.deepEqual(decideDelegation({}), { choice: undefined, confidence: null });

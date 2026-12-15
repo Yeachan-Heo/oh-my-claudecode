@@ -10,18 +10,19 @@
  * on stdin against a stub endpoint, reading one JSON result on stdout.
  */
 
-import { execFile } from 'node:child_process';
+import { execFile, spawnSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { performance } from 'node:perf_hooks';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterAll, describe, expect, it } from 'vitest';
 
-import { parseJevEnv, pointExcerptChars, readRequestFile, resolveExcerptChars, resolveJevTimeoutMs, resolveRequest, serializeQuestions, validateJevResponse } from '../../scripts/jev-resolve.mjs';
+import { boundExcerpts, parseJevEnv, pointExcerptChars, readRequestFile, resolveExcerptChars, resolveJevTimeoutMs, resolveRequest, serializeQuestions, validateJevResponse } from '../../scripts/jev-resolve.mjs';
 import { isJevShadowOptedIn, jevModeFor } from '../../scripts/lib/jev-shadow.mjs';
 import { excerptCharsFor, parseJevConfig, pointState } from '../hooks/jev/config.ts';
+import { JEV_POINT_NAMES } from '../../scripts/lib/jev-points.mjs';
 
 const root = join(fileURLToPath(import.meta.url), '..', '..', '..');
 const NODE = process.execPath;
@@ -85,32 +86,32 @@ describe('parseJevEnv tri-state parity', () => {
 
   it('point:off turns one point off under all, all:active and its own earlier entries; a later non-off entry turns it back on', () => {
     const cases = [
-      ['intent:off', 'off'],
-      ['all,intent:off', 'off'],
-      ['all:active,intent:off', 'off'],
-      ['intent:off,all:active', 'off'],
-      ['intent:active,intent:off', 'off'],
-      ['intent:off,intent:active', 'active'],
-      ['intent:off,intent', 'shadow'],
-      ['intent:active,intent', 'active'],
-      ['all:active,intent: off', 'off'],
-      ['all:active,intent:OFF', 'off'],
-      ['all:active,intent:off,intent:active', 'active'],
+      ['model-routing:off', 'off'],
+      ['all,model-routing:off', 'off'],
+      ['all:active,model-routing:off', 'off'],
+      ['model-routing:off,all:active', 'off'],
+      ['model-routing:active,model-routing:off', 'off'],
+      ['model-routing:off,model-routing:active', 'active'],
+      ['model-routing:off,model-routing', 'shadow'],
+      ['model-routing:active,model-routing', 'active'],
+      ['all:active,model-routing: off', 'off'],
+      ['all:active,model-routing:OFF', 'off'],
+      ['all:active,model-routing:off,model-routing:active', 'active'],
       ['all:off', 'off'],
       ['all:active,all:off', 'off'],
-      ['all:active,all:off,intent', 'shadow'],
+      ['all:active,all:off,model-routing', 'shadow'],
     ];
     for (const [value, expected] of cases) {
       const env = baseEnv({ OMC_JEV: value });
-      expect(parseJevEnv('intent', env), value).toBe(expected);
-      expect(pointState('intent', parseJevConfig(env)), value).toBe(expected);
+      expect(parseJevEnv('model-routing', env), value).toBe(expected);
+      expect(pointState('model-routing', parseJevConfig(env)), value).toBe(expected);
       // Other points keep the `all` semantics.
       expect(parseJevEnv('task-size', env), value).toBe(pointState('task-size', parseJevConfig(env)));
     }
-    expect(parseJevEnv('task-size', baseEnv({ OMC_JEV: 'all:active,intent:off' }))).toBe('active');
+    expect(parseJevEnv('task-size', baseEnv({ OMC_JEV: 'all:active,model-routing:off' }))).toBe('active');
     // Plan mode never turns an off point back on.
-    const planEnv = baseEnv({ OMC_JEV: 'all:active,intent:off', OMC_JEV_PLAN_MODE: 'shadow' });
-    expect(parseJevEnv('intent', planEnv, 'plan')).toBe('off');
+    const planEnv = baseEnv({ OMC_JEV: 'all:active,model-routing:off', OMC_JEV_PLAN_MODE: 'shadow' });
+    expect(parseJevEnv('model-routing', planEnv, 'plan')).toBe('off');
     expect(parseJevEnv('task-size', planEnv, 'plan')).toBe('shadow');
   });
 
@@ -140,16 +141,17 @@ describe('point:shadow: a named shadow entry wins over all:active; the last entr
   const env = (omcJev, extra = {}) => ({ OMC_JEV: omcJev, TYPESAFE_API_KEY: 'test-key', ...extra });
 
   it.each([
-    ['all:active,task-size:shadow', { 'task-size': 'shadow', intent: 'active', 'model-routing': 'active', compaction: 'off' }],
+    ['all:active,task-size:shadow', { 'task-size': 'shadow', intent: 'off', 'model-routing': 'active', compaction: 'off' }],
     ['all:active,compaction:active,context-pruning:off,intent:off,ralph-verdict:off,slop-warning:off,task-size:shadow', { 'task-size': 'shadow', intent: 'off', 'slop-warning': 'off', 'context-pruning': 'off', 'model-routing': 'active', 'skill-trigger': 'active', compaction: 'active' }],
     ['all:active,intent:off', { intent: 'off', 'task-size': 'active', compaction: 'off' }],
-    ['all:active', { intent: 'active', 'task-size': 'active', compaction: 'off' }],
-    ['all:active,compaction:shadow', { compaction: 'shadow', intent: 'active' }],
-    ['all:active,compaction:active', { compaction: 'active', intent: 'active' }],
-    ['all:active,intent', { intent: 'active', 'task-size': 'active' }],
-    ['all:active,intent:abc', { intent: 'active' }],
-    ['all:active,intent:shadow,intent:active,task-size:active,task-size:shadow', { intent: 'active', 'task-size': 'shadow', 'model-routing': 'active' }],
-    ['intent:shadow,task-size:shadow,model-routing:active', { intent: 'shadow', 'task-size': 'shadow', 'model-routing': 'active', 'skill-trigger': 'off' }],
+    ['all:active', { intent: 'off', 'task-size': 'active', compaction: 'off' }],
+    ['all:active,compaction:shadow', { compaction: 'shadow', intent: 'off', 'model-routing': 'active' }],
+    ['all:active,compaction:active', { compaction: 'active', intent: 'off', 'model-routing': 'active' }],
+    ['all:active,skill-trigger', { 'skill-trigger': 'active', 'task-size': 'active' }],
+    ['all:active,skill-trigger:abc', { 'skill-trigger': 'active' }],
+    ['all:active,skill-trigger:shadow,skill-trigger:active,task-size:active,task-size:shadow', { 'skill-trigger': 'active', 'task-size': 'shadow', 'model-routing': 'active' }],
+    ['learner-extraction:shadow,task-size:shadow,model-routing:active', { 'learner-extraction': 'shadow', 'task-size': 'shadow', 'model-routing': 'active', 'skill-trigger': 'off' }],
+    ...['intent', 'intent:active', 'intent:shadow', 'all:active,intent', 'all:active,intent:abc', 'intent:off,intent:active', 'intent:off,intent', 'all:active,intent:shadow,intent:active', 'all:active,intent:active,intent:shadow'].map(value => [value, { intent: 'off' }]),
   ])('OMC_JEV=%s', (omcJev, expected) => {
     for (const [point, want] of Object.entries(expected)) {
       expect(parseJevEnv(point, env(omcJev)), `${omcJev} ${point}`).toBe(want);
@@ -161,13 +163,13 @@ describe('point:shadow: a named shadow entry wins over all:active; the last entr
 
   it('plan mode: the shadow entry keeps its rule; OMC_JEV_PLAN_MODE=shadow and =off apply as before', () => {
     const planShadow = env('all:active,task-size:shadow', { OMC_JEV_PLAN_MODE: 'shadow' });
-    for (const [point, want] of [['task-size', 'shadow'], ['intent', 'shadow']]) {
+    for (const [point, want] of [['task-size', 'shadow'], ['model-routing', 'shadow'], ['intent', 'off']]) {
       expect(parseJevEnv(point, planShadow, 'plan'), point).toBe(want);
       expect(jevModeFor(point, planShadow, 'plan'), point).toBe(want);
-      expect(isJevShadowOptedIn(point, planShadow, 'plan'), point).toBe(true);
+      expect(isJevShadowOptedIn(point, planShadow, 'plan'), point).toBe(want !== 'off');
     }
     const planOff = env('all:active,task-size:shadow', { OMC_JEV_PLAN_MODE: 'off' });
-    for (const [point, want] of [['task-size', 'off'], ['intent', 'off']]) {
+    for (const [point, want] of [['task-size', 'off'], ['model-routing', 'off'], ['intent', 'off']]) {
       expect(parseJevEnv(point, planOff, 'plan'), point).toBe(want);
       expect(jevModeFor(point, planOff, 'plan'), point).toBe(want);
       expect(isJevShadowOptedIn(point, planOff, 'plan'), point).toBe(false);
@@ -177,29 +179,30 @@ describe('point:shadow: a named shadow entry wins over all:active; the last entr
   it('TS track: shadow wins over all:active; all:active, point:off and an opted-in point are unchanged', () => {
     const state = (omcJev, point) => pointState(point, parseJevConfig(env(omcJev)));
     expect(state('all:active,task-size:shadow', 'task-size')).toBe('shadow');
-    expect(state('all:active,task-size:shadow', 'intent')).toBe('active');
+    expect(state('all:active,task-size:shadow', 'model-routing')).toBe('active');
     expect(state('all:active,compaction:active,context-pruning:off,intent:off,ralph-verdict:off,slop-warning:off,task-size:shadow', 'task-size')).toBe('shadow');
     expect(state('all:active,compaction:active,context-pruning:off,intent:off,ralph-verdict:off,slop-warning:off,task-size:shadow', 'intent')).toBe('off');
     expect(state('all:active,intent:off', 'intent')).toBe('off');
-    expect(state('all:active', 'intent')).toBe('active');
-    expect(state('all:active,intent:shadow,intent:active', 'intent')).toBe('active');
-    expect(state('all:active,intent:active,intent:shadow', 'intent')).toBe('shadow');
+    // intent is retired (#5039): no entry, not even `all:active`, makes it run.
+    expect(state('all:active', 'intent')).toBe('off');
+    expect(state('all:active,intent:shadow,intent:active', 'intent')).toBe('off');
+    expect(state('all:active,intent:active,intent:shadow', 'intent')).toBe('off');
     expect(state('all:active,compaction:active', 'compaction')).toBe('active');
     expect(state('all:active,compaction:shadow', 'compaction')).toBe('shadow');
   });
 
   it('TS track: a later entry of the same name takes the point back from :off; the last entry wins, as in parseJevEnv', () => {
     const cases = [
-      ['intent:off,intent:shadow', 'shadow'],
-      ['intent:off,intent:active', 'active'],
-      ['all:active,intent:off,intent:active', 'active'],
-      ['all:active,intent:off,intent:shadow', 'shadow'],
-      ['intent:shadow,intent:off', 'off'],
-      ['all:active,intent:shadow,intent:off,intent:active', 'active'],
+      ['task-size:off,task-size:shadow', 'shadow'],
+      ['task-size:off,task-size:active', 'active'],
+      ['all:active,task-size:off,task-size:active', 'active'],
+      ['all:active,task-size:off,task-size:shadow', 'shadow'],
+      ['task-size:shadow,task-size:off', 'off'],
+      ['all:active,task-size:shadow,task-size:off,task-size:active', 'active'],
     ];
     for (const [omcJev, want] of cases) {
-      expect(pointState('intent', parseJevConfig(env(omcJev))), omcJev).toBe(want);
-      expect(parseJevEnv('intent', env(omcJev)), omcJev).toBe(want);
+      expect(pointState('task-size', parseJevConfig(env(omcJev))), omcJev).toBe(want);
+      expect(parseJevEnv('task-size', env(omcJev)), omcJev).toBe(want);
     }
   });
 });
@@ -270,12 +273,146 @@ describe('parseJevEnv plan mode (OMC_JEV_PLAN_MODE)', () => {
   });
 });
 
+describe('OMC_JEV_PROFILE: the script channel and the TS channel agree on every point', () => {
+  // Every registered point: a point a later change adds joins the matrix without an edit here.
+  const POINTS = JEV_POINT_NAMES;
+  const ALL_SHADOW = ['loop-continuation', 'skill-trigger', 'model-routing', 'context-pruning', 'ralph-verdict', 'task-size', 'learner-extraction', 'slop-warning', 'simplifier-trigger'];
+  const PROFILES = [undefined, '', 'evidenced', 'all-shadow', 'minimal', 'off'];
+  const OMC_JEV_VALUES = [
+    undefined, '', 'off', 'all', 'all:active', 'all:off', 'intent:active', 'learner-extraction:off', 'learner-extraction:active',
+    'compaction:active', 'session-routing:shadow', 'all:active,learner-extraction:off', 'all:off,task-size:active', 'slop-warning:shadow,all:active',
+  ];
+
+  /** One environment: the key and the log directory are set; the profile and OMC_JEV only when given. Quiet, so the unknown-profile line stays out of the output. */
+  const profileEnv = (profile, omcJev) => ({
+    TYPESAFE_API_KEY: 'test-key',
+    OMC_JEV_LOG_DIR: tmp,
+    OMC_JEV_QUIET: '1',
+    ...(profile === undefined ? {} : { OMC_JEV_PROFILE: profile }),
+    ...(omcJev === undefined ? {} : { OMC_JEV: omcJev }),
+  });
+
+  it.each(PROFILES.flatMap((profile) => OMC_JEV_VALUES.map((omcJev) => [profile, omcJev])))(
+    'profile %j with OMC_JEV %j: the same state for every point on both channels',
+    (profile, omcJev) => {
+      const env = profileEnv(profile, omcJev);
+      const config = parseJevConfig(env);
+      for (const point of POINTS) {
+        expect(parseJevEnv(point, env), point).toBe(pointState(point, config));
+      }
+    },
+  );
+
+  it('each profile opts in exactly its points, in shadow, on the script channel', () => {
+    const statesOf = (profile) => Object.fromEntries(POINTS.map((point) => [point, parseJevEnv(point, profileEnv(profile, undefined))]));
+    expect(statesOf('evidenced')).toEqual(Object.fromEntries(POINTS.map((point) => [point, point === 'learner-extraction' ? 'shadow' : 'off'])));
+    expect(statesOf('all-shadow')).toEqual(Object.fromEntries(POINTS.map((point) => [point, ALL_SHADOW.includes(point) ? 'shadow' : 'off'])));
+  });
+
+  it('no profile alone gives active, named-only or retired points any state but off', () => {
+    for (const profile of ['evidenced', 'all-shadow']) {
+      expect(POINTS.map((point) => parseJevEnv(point, profileEnv(profile, undefined)))).not.toContain('active');
+      for (const point of ['compaction', 'delegation', 'session-routing', 'intent']) {
+        expect(parseJevEnv(point, profileEnv(profile, undefined)), `${profile} ${point}`).toBe('off');
+      }
+    }
+  });
+
+  it('OMC_JEV=off and a missing key turn a profile off', () => {
+    expect(POINTS.map((point) => parseJevEnv(point, profileEnv('all-shadow', 'off')))).toEqual(POINTS.map(() => 'off'));
+    expect(POINTS.map((point) => parseJevEnv(point, { ...profileEnv('all-shadow', undefined), TYPESAFE_API_KEY: undefined }))).toEqual(POINTS.map(() => 'off'));
+  });
+
+  it('a literal loopback endpoint needs no key: the profile opts its points in, in shadow, on the script channel', () => {
+    const loopbackEnv = (profile, omcJev) => ({ ...profileEnv(profile, omcJev), TYPESAFE_API_KEY: undefined, OMC_JEV_ENDPOINT: 'http://127.0.0.1:9/v1/systemone' });
+    expect(POINTS.map((point) => parseJevEnv(point, loopbackEnv('all-shadow', undefined)))).toEqual(POINTS.map((point) => (ALL_SHADOW.includes(point) ? 'shadow' : 'off')));
+    expect(POINTS.map((point) => parseJevEnv(point, loopbackEnv('all-shadow', 'off')))).toEqual(POINTS.map(() => 'off'));
+  });
+
+  it.each(PROFILES.flatMap((profile) => [undefined, 'all:active', 'off', 'learner-extraction:off'].map((omcJev) => [profile, omcJev])))(
+    'a literal loopback endpoint with no key: profile %j with OMC_JEV %j gives the same state for every point on both channels',
+    (profile, omcJev) => {
+      const env = { ...profileEnv(profile, omcJev), TYPESAFE_API_KEY: undefined, OMC_JEV_ENDPOINT: 'http://127.0.0.1:9/v1/systemone' };
+      const config = parseJevConfig(env);
+      for (const point of POINTS) {
+        expect(parseJevEnv(point, env), point).toBe(pointState(point, config));
+      }
+    },
+  );
+
+  it('an unknown profile changes nothing: the same states as with the variable unset', () => {
+    expect(POINTS.map((point) => parseJevEnv(point, profileEnv('minimal', 'all:active')))).toEqual(POINTS.map((point) => parseJevEnv(point, profileEnv(undefined, 'all:active'))));
+    expect(POINTS.map((point) => parseJevEnv(point, profileEnv('minimal', undefined)))).toEqual(POINTS.map(() => 'off'));
+  });
+
+  // Prints the state of three points: the profile is read on the first of them.
+  const UNKNOWN_PROFILE_CODE = `import(${JSON.stringify(pathToFileURL(SCRIPT).href)}).then((m) => {\n` +
+    "  for (const point of ['intent', 'task-size', 'model-routing']) console.log(m.parseJevEnv(point, process.env));\n" +
+    '});';
+
+  it('returns the retired-intent notice when OMC_JEV names intent or OMC_JEV_INTENT_APPLY is set, and nothing otherwise', () => {
+    const SHADOW_LIB = join(root, 'scripts', 'lib', 'jev-shadow.mjs');
+    const code = `import(${JSON.stringify(pathToFileURL(SHADOW_LIB).href)}).then((m) => {\n` +
+      '  console.log(JSON.stringify(m.retiredIntentNotice(process.env)));\n});';
+    const run = (env) => JSON.parse(spawnSync(NODE, ['-e', code], { env: { ...process.env, OMC_JEV: '', OMC_JEV_INTENT_APPLY: '', ...env }, encoding: 'utf8' }).stdout);
+    expect(run({ OMC_JEV: 'skill-trigger,intent:active' })).toContain('intent point is retired');
+    expect(run({ OMC_JEV_INTENT_APPLY: '1' })).toContain('intent point is retired');
+    expect(run({ OMC_JEV: 'skill-trigger:active' })).toBeNull();
+  });
+
+  it('reports an unknown profile once per process, and not under OMC_JEV_QUIET=1', () => {
+    const run = (quiet) => spawnSync(NODE, ['-e', UNKNOWN_PROFILE_CODE], {
+      env: { ...process.env, TYPESAFE_API_KEY: 'test-key', OMC_JEV: '', OMC_JEV_PROFILE: 'minimal', OMC_JEV_QUIET: quiet },
+      encoding: 'utf8',
+    });
+    const loud = run('');
+    expect(loud.stdout.trim().split('\n')).toEqual(['off', 'off', 'off']);
+    expect(loud.stderr.split('\n').filter((line) => line.includes('OMC_JEV_PROFILE'))).toHaveLength(1);
+    expect(run('1').stderr).not.toContain('OMC_JEV_PROFILE');
+  });
+
+  it.each([
+    ['equal to the key', 'test-key'],
+    ['holding the key', 'minimal-test-key'],
+  ])('prints no part of the value on stderr when the profile is %s', (_case, profile) => {
+    const run = spawnSync(NODE, ['-e', UNKNOWN_PROFILE_CODE], {
+      env: { ...process.env, TYPESAFE_API_KEY: 'test-key', OMC_JEV: '', OMC_JEV_PROFILE: profile, OMC_JEV_QUIET: '' },
+      encoding: 'utf8',
+    });
+    expect(run.stderr.split('\n').filter((line) => line.includes('OMC_JEV_PROFILE'))).toEqual(['[jev] OMC_JEV_PROFILE is not a known profile (evidenced, all-shadow): ignored']);
+    expect(run.stdout + run.stderr).not.toContain('test-key');
+  });
+});
+
 describe('wire shape parity with the TS client (#4091)', () => {
   it('serializes score criteria to the ordered list the API requires', () => {
     const wire = serializeQuestions({
       staleness: { type: 'score', criteria: { fresh: 'Fresh', aging: 'Aging', stale: 'Stale' } },
     });
     expect(wire.staleness.criteria).toEqual(['Fresh', 'Aging', 'Stale']);
+  });
+
+  it('keeps question names from data as plain keys: __proto__, constructor, toString and hasOwnProperty are entries of their own', () => {
+    const questions = JSON.parse('{"__proto__":{"type":"score","criteria":{"low":"Low","high":"High"}},"constructor":{"type":"noul","criteria":{"true":"yes"}},"toString":{"type":"noul","criteria":{"true":"on"}},"hasOwnProperty":{"type":"noul","criteria":{"false":"off"}}}');
+    const wire = serializeQuestions(questions);
+    for (const name of ['__proto__', 'constructor', 'toString', 'hasOwnProperty']) expect(Object.hasOwn(wire, name), name).toBe(true);
+    expect(wire['__proto__'].criteria).toEqual(['Low', 'High']);
+    expect(wire.constructor.criteria).toEqual({ true: 'yes' });
+    expect(wire.toString.criteria).toEqual({ true: 'on' });
+    expect(wire.hasOwnProperty.criteria).toEqual({ false: 'off' });
+    expect(Object.keys(JSON.parse(JSON.stringify(wire))).sort()).toEqual(['__proto__', 'constructor', 'hasOwnProperty', 'toString'].sort());
+    expect(Object.prototype).not.toHaveProperty('type');
+  });
+
+  it('bounds state keys from data without dropping them: __proto__ stays an own key of the output', () => {
+    const state = JSON.parse('{"__proto__":{"text":"abcdef"},"constructor":"ghijkl","toString":["mnopqr"],"hasOwnProperty":"stuvwx"}');
+    const bounded = boundExcerpts(state, 3);
+    expect(Object.keys(JSON.parse(JSON.stringify(bounded))).sort()).toEqual(['__proto__', 'constructor', 'hasOwnProperty', 'toString']);
+    expect(bounded['__proto__'].text).toBe('abc');
+    expect(bounded.constructor).toBe('ghi');
+    expect(bounded.toString).toEqual(['mno']);
+    expect(bounded.hasOwnProperty).toBe('stu');
+    expect(Object.prototype).not.toHaveProperty('text');
   });
 
   it('leaves choice and noul criteria as the named map', () => {
@@ -323,6 +460,19 @@ describe('validateJevResponse', () => {
 });
 
 describe('resolveRequest', () => {
+  it.each(['intent', 'intent:active', 'all:active,intent:active'])('retired intent stays off with zero fetch and no log under %s', async (value) => {
+    let fetched = false;
+    const logDir = mkdtempSync(join(tmp, 'retired-intent-'));
+    const result = await resolveRequest(
+      { point: 'intent', state: {}, questions: QUESTIONS },
+      baseEnv({ OMC_JEV: value, OMC_JEV_LOG_DIR: logDir }),
+      async () => { fetched = true; },
+    );
+    expect(result.mode).toBe('off');
+    expect(fetched).toBe(false);
+    expect(existsSync(join(logDir, 'shadow.jsonl'))).toBe(false);
+  });
+
   it('off: zero fetch, no log', async () => {
     let fetched = false;
     const fetchFn = async () => { fetched = true; };
@@ -338,6 +488,18 @@ describe('resolveRequest', () => {
     expect(result.answer).toEqual({ type: 'choice', choice: 'opus' });
     const line = JSON.parse(readFileSync(join(tmp, 'shadow.jsonl'), 'utf8').trim().split('\n').pop());
     expect(line).toMatchObject({ point: 'model-routing', mode: 'shadow', heuristic: 'sonnet', jev: { choice: 'opus' } });
+  });
+
+  it('a served model that holds part of the key is withheld in the result and in the log line, where the 100-character cut would split the key run', async () => {
+    const key = 'tsk-test-SECRET-KEY-8f3a2c91';
+    // 95 characters that hold no part of the key, then 12 of it: the cut would keep 5 of them.
+    const model = 'm'.repeat(95) + key.slice(0, 12);
+    const fetchFn = async () => ({ ok: true, status: 200, json: async () => ({ answers: { route: { type: 'choice', choice: 'opus' } }, model }) });
+    const result = await resolveRequest({ point: 'model-routing', state: { prompt: 'hi' }, questions: QUESTIONS, heuristic: 'sonnet' }, baseEnv({ TYPESAFE_API_KEY: key }), fetchFn);
+    expect(result.jevModel).toBe('[withheld]');
+    const line = JSON.parse(readFileSync(join(tmp, 'shadow.jsonl'), 'utf8').trim().split('\n').pop());
+    expect(line.model).toBe('[withheld]');
+    expect(JSON.stringify(line)).not.toContain(key.slice(0, 5));
   });
 
   it('active-by-env: Jev decides (mode active, answer returned)', async () => {
@@ -466,7 +628,6 @@ describe('resolveRequest', () => {
   it.each([
     ['task-size', 4000, 'OMC_JEV_EXCERPT_CHARS_TASK_SIZE'],
     ['skill-trigger', 1000, 'OMC_JEV_EXCERPT_CHARS_SKILL_TRIGGER'],
-    ['intent', 1000, 'OMC_JEV_EXCERPT_CHARS_INTENT'],
     ['learner-extraction', 2000, 'OMC_JEV_EXCERPT_CHARS_LEARNER_EXTRACTION'],
   ])('%s sends up to %i characters of state by default, ignores OMC_JEV_EXCERPT_CHARS and obeys %s', async (point, limit, variable) => {
     const bodies = [];
@@ -505,6 +666,63 @@ describe('resolveRequest', () => {
     await resolveRequest({ point: 'model-routing', state: {}, questions, heuristic }, baseEnv(), fetchFn);
     const line = JSON.parse(readFileSync(join(tmp, 'shadow.jsonl'), 'utf8').trim().split('\n').pop());
     expect(line.heuristic).toBeNull();
+  });
+});
+
+describe('literal loopback endpoint: the key rule (no key needed, none sent)', () => {
+  const LOOPBACK = 'http://127.0.0.1:9/v1/systemone';
+  const answered = () => ({ ok: true, status: 200, json: async () => ({ answers: { route: { type: 'choice', choice: 'opus' } } }) });
+
+  it('parseJevEnv: a loopback endpoint enables a point without a key; localhost and the default endpoint do not', () => {
+    const noKey = { OMC_JEV: 'model-routing', OMC_JEV_LOG_DIR: tmp };
+    expect(parseJevEnv('model-routing', { ...noKey, OMC_JEV_ENDPOINT: LOOPBACK })).toBe('shadow');
+    expect(parseJevEnv('model-routing', { ...noKey, OMC_JEV_ENDPOINT: 'http://[::1]:9/v1' })).toBe('shadow');
+    expect(parseJevEnv('model-routing', { ...noKey, OMC_JEV_ENDPOINT: 'http://localhost:9/v1' })).toBe('off');
+    expect(parseJevEnv('model-routing', noKey)).toBe('off');
+    expect(parseJevEnv('model-routing', { ...noKey, OMC_JEV_ENDPOINT: LOOPBACK, OMC_JEV: 'off' })).toBe('off');
+  });
+
+  it('jevModeFor and isJevShadowOptedIn, the entry points of the hooks, follow the same rule without a key', () => {
+    const noKey = { OMC_JEV: 'model-routing', OMC_JEV_LOG_DIR: tmp };
+    expect(jevModeFor('model-routing', { ...noKey, OMC_JEV_ENDPOINT: LOOPBACK })).toBe('shadow');
+    expect(isJevShadowOptedIn('model-routing', { ...noKey, OMC_JEV_ENDPOINT: LOOPBACK })).toBe(true);
+    expect(jevModeFor('model-routing', { ...noKey, OMC_JEV_ENDPOINT: 'http://[::1]:9/v1' })).toBe('shadow');
+    expect(jevModeFor('model-routing', { ...noKey, OMC_JEV_ENDPOINT: 'http://localhost:9/v1' })).toBe('off');
+    expect(isJevShadowOptedIn('model-routing', { ...noKey, OMC_JEV_ENDPOINT: 'http://localhost:9/v1' })).toBe(false);
+    expect(jevModeFor('model-routing', noKey)).toBe('off');
+    expect(isJevShadowOptedIn('model-routing', noKey)).toBe(false);
+  });
+
+  it('parseJevEnv agrees with pointState for every combination of key and endpoint', () => {
+    for (const endpoint of [LOOPBACK, 'http://[::1]:9/v1', 'http://localhost:9/v1', undefined]) {
+      for (const key of [undefined, 'test-key']) {
+        const env = { OMC_JEV: 'model-routing:active', OMC_JEV_LOG_DIR: tmp, TYPESAFE_API_KEY: key, OMC_JEV_ENDPOINT: endpoint };
+        expect(parseJevEnv('model-routing', env), `${endpoint} / ${key}`).toBe(pointState('model-routing', parseJevConfig(env)));
+      }
+    }
+  });
+
+  it('resolveRequest: a loopback endpoint gets no Authorization header, with or without a key', async () => {
+    for (const key of [undefined, 'test-key']) {
+      const seen = [];
+      const fetchFn = async (url, init) => { seen.push({ url, headers: init.headers }); return answered(); };
+      const result = await resolveRequest({ point: 'model-routing', state: {}, questions: QUESTIONS, heuristic: 'sonnet' }, baseEnv({ TYPESAFE_API_KEY: key, OMC_JEV_ENDPOINT: LOOPBACK }), fetchFn);
+      expect(result.mode).toBe('shadow');
+      expect(seen).toHaveLength(1);
+      expect(seen[0].url).toBe(LOOPBACK);
+      expect(seen[0].headers).not.toHaveProperty('Authorization');
+    }
+  });
+
+  it('resolveRequest: localhost sends the key with a key and nothing without one', async () => {
+    const seen = [];
+    const fetchFn = async (url, init) => { seen.push({ url, headers: init.headers }); return answered(); };
+    await resolveRequest({ point: 'model-routing', state: {}, questions: QUESTIONS, heuristic: 'sonnet' }, baseEnv({ OMC_JEV_ENDPOINT: 'http://localhost:9/v1' }), fetchFn);
+    expect(seen[0].headers.Authorization).toBe('Bearer test-key');
+    let fetched = false;
+    const result = await resolveRequest({ point: 'model-routing', state: {}, questions: QUESTIONS, heuristic: 'sonnet' }, baseEnv({ TYPESAFE_API_KEY: undefined, OMC_JEV_ENDPOINT: 'http://localhost:9/v1' }), async () => { fetched = true; return answered(); });
+    expect(result.mode).toBe('off');
+    expect(fetched).toBe(false);
   });
 });
 

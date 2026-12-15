@@ -3,22 +3,16 @@
 // itself (not by a subagent) in a session whose role is `coordinator` (OMC_SESSION_ROLE, set through the env block of
 // the settings file that scripts/jev-session.mjs passes to the session). The code gives facts, Jev judges; the hook
 // never denies and never changes the call: with the point active the answer `session` only adds a hint.
-// Only node built-ins are imported.
-import { existsSync, readFileSync } from 'node:fs';
+// The question texts come from the judgment-point registry (scripts/lib/jev-points.mjs).
+import { JEV_POINTS } from './jev-points.mjs';
+import { choiceOf } from './jev-answers.mjs';
+import { existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
+import { readRegularFile } from './regular-file.mjs';
 
 export const SESSION_ROLES = ['coordinator', 'worker'];
 
-export const DELEGATION_QUESTIONS = {
-  delegation: {
-    type: 'choice',
-    instructions: 'A coordinator session is handing this task to a background agent right now. The agent lives in the process of this session: its report returns to the coordinator\'s transcript, and a restart of the session interrupts it. A separate background session has its own transcript and its own plan and survives a restart of the coordinator. Where should this task be done? The length of the brief and its formal conditions (language rules, bans, report format) do not decide; what counts is the work that has to be done.',
-    criteria: {
-      agent: 'Agent: a small step that ends with a short report: search, reading, diagnosis, a single fix or script, a review, a measurement, a copy, a check; usually up to a few dozen minutes, without gates of its own and without further tracks',
-      session: 'Session: an independent track of multi-track work lasting hours: several steps or tracks with their own gates, measurements and state, which have to survive a restart of the coordinator and must not load its transcript',
-    },
-  },
-};
+export const DELEGATION_QUESTIONS = JEV_POINTS.delegation.variants.script.questionSets[0];
 
 // The role of this session from the env block of the launcher's settings file; anything else (unset, a typo) is an ordinary session.
 export function sessionRoleFacts(env = process.env) {
@@ -33,7 +27,7 @@ export function sessionRoleFacts(env = process.env) {
 export function readRunningAgents(trackerFile, now = Date.now()) {
   try {
     if (typeof trackerFile !== 'string' || !trackerFile || !existsSync(trackerFile)) return undefined;
-    const data = JSON.parse(readFileSync(trackerFile, 'utf8'));
+    const data = JSON.parse(readRegularFile(trackerFile));
     if (!data || !Array.isArray(data.agents)) return undefined;
     return data.agents.filter((a) => a && a.status === 'running' && Number.isFinite(Date.parse(a.started_at)) && now - Date.parse(a.started_at) < 6 * 3600 * 1000).length;
   } catch { return undefined; }
@@ -51,7 +45,7 @@ export function delegationState({ toolName, toolInput, facts, running }) {
 // The answer: session or agent (the "delegation" choice); anything else is no decision.
 export function decideDelegation(answers) {
   const answer = answers?.delegation;
-  const choice = typeof answer?.choice === 'string' ? answer.choice.trim().toLowerCase() : undefined;
+  const choice = choiceOf(answer);
   const raw = answer?.confidence;
   return { choice: choice === 'agent' || choice === 'session' ? choice : undefined, confidence: typeof raw === 'number' && raw >= 0 && raw <= 1 ? raw : null };
 }

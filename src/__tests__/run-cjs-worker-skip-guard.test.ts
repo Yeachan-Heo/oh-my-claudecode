@@ -12,7 +12,6 @@ const WORKER_HOOKS = [
   { script: 'pre-tool-enforcer.mjs', event: 'PreToolUse', skipToken: 'pre-tool-use' },
   { script: 'post-tool-verifier.mjs', event: 'PostToolUse', skipToken: 'post-tool-use' },
   { script: 'post-tool-rules-injector.mjs', event: 'PostToolUse', skipToken: 'post-tool-use' },
-  { script: 'post-tool-directory-context-injector.mjs', event: 'PostToolUse', skipToken: 'post-tool-use' },
   { script: 'project-memory-posttool.mjs', event: 'PostToolUse', skipToken: 'post-tool-use' },
   { script: 'keyword-detector.mjs', event: 'UserPromptSubmit', skipToken: 'keyword-detector' },
 ] as const;
@@ -98,16 +97,6 @@ describe('run.cjs trusted worker hooks (#4086)', () => {
       expect(result.elapsedMs).toBeLessThan(SKIP_BUDGET_MS);
     });
   }
-
-  it('returns immediately for every worker hook under DISABLE_OMC=1', () => {
-    for (const { script, event } of WORKER_HOOKS) {
-      const result = runHook(script, event, { DISABLE_OMC: '1' });
-
-      expect(result.stderr, script).not.toContain('timed out after');
-      expect(JSON.parse(result.stdout).continue, script).toBe(true);
-      expect(result.elapsedMs, script).toBeLessThan(SKIP_BUDGET_MS);
-    }
-  });
 
   it('still delivers the payload to a hook that is not skipped', () => {
     // pre-tool-enforcer echoes payload-derived state, so a hook that reads

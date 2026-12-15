@@ -5,7 +5,6 @@ const runCjs = join(process.cwd(), 'scripts', 'run.cjs');
 
 const sessionEndScripts = [
   ['session-end', join(process.cwd(), 'scripts', 'session-end.mjs')],
-  ['wiki-session-end', join(process.cwd(), 'scripts', 'wiki-session-end.mjs')],
 ] as const;
 const fallback = JSON.stringify({ continue: true, suppressOutput: true });
 

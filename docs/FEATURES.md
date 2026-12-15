@@ -4,15 +4,12 @@
 
 ## Table of Contents
 1. [Notepad Wisdom System](#notepad-wisdom-system)
-2. [Delegation Categories](#delegation-categories)
-3. [Directory Diagnostics](#directory-diagnostics)
-4. [Dynamic Prompt Generation](#dynamic-prompt-generation)
-5. [Agent Templates](#agent-templates)
-6. [Autopilot](#autopilot)
-7. [lookout](#lookout)
-8. [Task List](#task-list)
-9. [Team Task Escalation Marker](#team-task-escalation-marker)
-10. [Provider Session Slots and the Pool Hold](#provider-session-slots-and-the-pool-hold)
+2. [Directory Diagnostics](#directory-diagnostics)
+3. [Autopilot](#autopilot)
+4. [lookout](#lookout)
+5. [Task List](#task-list)
+6. [Team Task Escalation Marker](#team-task-escalation-marker)
+7. [Provider Session Slots and the Pool Hold](#provider-session-slots-and-the-pool-hold)
 
 ---
 
@@ -24,145 +21,6 @@ Plan-scoped knowledge capture for agents executing tasks. Each plan gets its own
 - **decisions.md**: Architectural choices and rationales
 - **issues.md**: Problems and blockers
 - **problems.md**: Technical debt and gotchas
-
-All entries are timestamped automatically.
-
-### Core Functions
-
-```typescript
-// Initialize notepad directory
-initPlanNotepad(planName: string, directory?: string): boolean
-
-// Add entries
-addLearning(planName: string, content: string, directory?: string): boolean
-addDecision(planName: string, content: string, directory?: string): boolean
-addIssue(planName: string, content: string, directory?: string): boolean
-addProblem(planName: string, content: string, directory?: string): boolean
-
-// Read wisdom
-readPlanWisdom(planName: string, directory?: string): PlanWisdom
-getWisdomSummary(planName: string, directory?: string): string
-```
-
-### Types
-
-```typescript
-export interface WisdomEntry {
-  timestamp: string;  // ISO 8601: "YYYY-MM-DD HH:MM:SS"
-  content: string;
-}
-
-export type WisdomCategory = 'learnings' | 'decisions' | 'issues' | 'problems';
-
-export interface PlanWisdom {
-  planName: string;
-  learnings: WisdomEntry[];
-  decisions: WisdomEntry[];
-  issues: WisdomEntry[];
-  problems: WisdomEntry[];
-}
-```
-
-### Usage Example
-
-```typescript
-import { initPlanNotepad, addLearning, readPlanWisdom } from '@/features/notepad-wisdom';
-
-// Initialize and record
-initPlanNotepad('api-v2-migration');
-addLearning('api-v2-migration', 'API routes use Express Router pattern in src/routes/');
-
-// Read back
-const wisdom = readPlanWisdom('api-v2-migration');
-console.log(wisdom.learnings[0].content);
-```
-
----
-
-## Delegation Categories
-
-Semantic task classification that automatically determines model tier, temperature, and thinking budget.
-
-### Available Categories
-
-| Category | Tier | Temp | Thinking | Use For |
-|----------|------|------|----------|---------|
-| `visual-engineering` | HIGH | 0.7 | high | UI/UX, frontend, design systems |
-| `ultrabrain` | HIGH | 0.3 | max | Complex reasoning, architecture, debugging |
-| `artistry` | MEDIUM | 0.9 | medium | Creative solutions, brainstorming |
-| `quick` | LOW | 0.1 | low | Simple lookups, basic operations |
-| `writing` | MEDIUM | 0.5 | medium | Documentation, technical writing |
-| `unspecified-low` | LOW | 0.1 | low | Default for simple tasks |
-| `unspecified-high` | HIGH | 0.5 | high | Default for complex tasks |
-
-### Core Functions
-
-```typescript
-// Resolve category configuration
-resolveCategory(category: DelegationCategory): ResolvedCategory
-
-// Auto-detect from prompt
-detectCategoryFromPrompt(taskPrompt: string): DelegationCategory | null
-
-// Get category with context
-getCategoryForTask(context: CategoryContext): ResolvedCategory
-
-// Enhance prompt with category guidance
-enhancePromptWithCategory(taskPrompt: string, category: DelegationCategory): string
-
-// Individual accessors
-getCategoryTier(category: DelegationCategory): ComplexityTier
-getCategoryTemperature(category: DelegationCategory): number
-getCategoryThinkingBudget(category: DelegationCategory): ThinkingBudget
-getCategoryThinkingBudgetTokens(category: DelegationCategory): number
-getCategoryPromptAppend(category: DelegationCategory): string
-```
-
-### Types
-
-```typescript
-export type DelegationCategory =
-  | 'visual-engineering'
-  | 'ultrabrain'
-  | 'artistry'
-  | 'quick'
-  | 'writing'
-  | 'unspecified-low'
-  | 'unspecified-high';
-
-export type ThinkingBudget = 'low' | 'medium' | 'high' | 'max';
-
-export interface ResolvedCategory {
-  category: DelegationCategory;
-  tier: ComplexityTier;
-  temperature: number;
-  thinkingBudget: ThinkingBudget;
-  description: string;
-  promptAppend?: string;
-}
-
-export interface CategoryContext {
-  taskPrompt: string;
-  agentType?: string;
-  explicitCategory?: DelegationCategory;
-  explicitTier?: ComplexityTier;
-}
-```
-
-### Usage Example
-
-```typescript
-import { getCategoryForTask, enhancePromptWithCategory } from '@/features/delegation-categories';
-
-const userRequest = 'Debug the race condition in payment processor';
-
-const resolved = getCategoryForTask({ taskPrompt: userRequest });
-// resolved.category === 'ultrabrain'
-// resolved.temperature === 0.3
-
-const enhancedPrompt = enhancePromptWithCategory(userRequest, resolved.category);
-// Adds: "Think deeply and systematically. Consider all edge cases..."
-```
 
 ---
 
@@ -212,96 +70,6 @@ if (!result.success) {
 
 console.log('Build quality check passed!');
 ```
-
----
-
-## Dynamic Prompt Generation
-
-Generate orchestrator prompts dynamically from agent metadata. Adding a new agent to `definitions.ts` automatically includes it in generated prompts.
-
-### Core Functions
-
-```typescript
-// Generate full orchestrator prompt
-generateOrchestratorPrompt(agents: AgentConfig[], options?: GeneratorOptions): string
-
-// Convert definitions to configs
-convertDefinitionsToConfigs(definitions: Record<string, {...}>): AgentConfig[]
-
-// Individual section builders
-buildHeader(): string
-buildAgentRegistry(agents: AgentConfig[]): string
-buildTriggerTable(agents: AgentConfig[]): string
-buildToolSelectionSection(agents: AgentConfig[]): string
-buildDelegationMatrix(agents: AgentConfig[]): string
-buildOrchestrationPrinciples(): string
-buildWorkflow(): string
-buildCriticalRules(): string
-buildCompletionChecklist(): string
-```
-
-### Types
-
-```typescript
-export interface GeneratorOptions {
-  includeAgents?: boolean;
-  includeTriggers?: boolean;
-  includeTools?: boolean;
-  includeDelegationTable?: boolean;
-  includePrinciples?: boolean;
-  includeWorkflow?: boolean;
-  includeRules?: boolean;
-  includeChecklist?: boolean;
-}
-```
-
-### Usage Example
-
-```typescript
-import { getAgentDefinitions } from '@/agents/definitions';
-import { generateOrchestratorPrompt, convertDefinitionsToConfigs } from '@/agents/prompt-generator';
-
-const definitions = getAgentDefinitions();
-const agents = convertDefinitionsToConfigs(definitions);
-const prompt = generateOrchestratorPrompt(agents);
-```
-
----
-
-## Agent Templates
-
-Standardized prompt structures for common task types.
-
-### Exploration Template
-
-For exploration, research, or search tasks.
-
-**Sections:**
-- **TASK**: What needs to be explored
-- **EXPECTED OUTCOME**: What the orchestrator expects back
-- **CONTEXT**: Background information
-- **MUST DO**: Required actions
-- **MUST NOT DO**: Constraints
-- **REQUIRED SKILLS**: Skills needed
-- **REQUIRED TOOLS**: Tools to use
-
-**Location:** `src/agents/templates/exploration-template.md`
-
-### Implementation Template
-
-For code implementation, refactoring, or modification tasks.
-
-**Sections:**
-- **TASK**: Implementation goal
-- **EXPECTED OUTCOME**: Deliverable
-- **CONTEXT**: Project background
-- **MUST DO**: Required actions
-- **MUST NOT DO**: Constraints
-- **REQUIRED SKILLS**: Skills needed
-- **REQUIRED TOOLS**: Tools to use
-- **VERIFICATION CHECKLIST**: Pre-completion checks
-
-**Location:** `src/agents/templates/implementation-template.md`
 
 ---
 
@@ -577,7 +345,7 @@ class LookoutError extends Error { exitCode: number } // exit 2 = scan error (fa
 ### Usage Example
 
 ```typescript
-import { scanLookout } from './features/index.js';
+import { scanLookout } from './features/lookout/index.js';
 
 const report = scanLookout({ repo: process.cwd(), brief: taskBriefText });
 if (report.summary.verdict === 'review-recommended') {
@@ -668,7 +436,7 @@ Optional environment variables to customize heavy-mode suppression in active tas
 
 - Script: `scripts/keyword-detector.mjs`
 - Config keys read: `taskSizeDetection.enabled`, `taskSizeDetection.suppressHeavyModesForSmallTasks`, `taskSizeDetection.smallWordLimit`, `taskSizeDetection.largeWordLimit`
-- See `HOOKS.md` [Task size: heavy-mode suppression](HOOKS.md#task-size-heavy-mode-suppression) for full behavior documentation
+- See `HOOKS.md` [Task size: heavy-mode suppression](JEV.md#task-size-heavy-mode-suppression) for full behavior documentation
 
 ## Jev Model Routing: Named Models
 
@@ -683,7 +451,7 @@ Optional switch for the active `model-routing` point (`OMC_JEV=model-routing:act
 ### Implementation
 
 - Script: `scripts/pre-tool-enforcer.mjs` (`recordModelRoutingShadow`)
-- See `HOOKS.md` [Model routing: what Jev sees and which calls are asked](HOOKS.md#model-routing-what-jev-sees-and-which-calls-are-asked) for the full behavior and the provider check
+- See [Model routing: what Jev sees and which calls are asked](JEV.md#model-routing-what-jev-sees-and-which-calls-are-asked) for the full behavior and the provider check
 
 ---
 

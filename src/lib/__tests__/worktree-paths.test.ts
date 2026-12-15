@@ -1,8 +1,9 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { mkdirSync, rmSync, existsSync, mkdtempSync, writeFileSync, symlinkSync, realpathSync } from 'fs';
-import { execSync } from 'child_process';
-import { join, basename, resolve } from 'path';
+import { execFileSync, execSync, spawnSync } from 'child_process';
+import { dirname, join, basename, resolve } from 'path';
 import { homedir, tmpdir } from 'os';
+import { fileURLToPath, pathToFileURL } from 'url';
 import {
   validatePath,
   resolveOmcPath,
@@ -11,12 +12,6 @@ import {
   getWorktreeNotepadPath,
   getWorktreeProjectMemoryPath,
   getOmcRoot,
-  resolvePlanPath,
-  resolveResearchPath,
-  resolveLogsPath,
-  resolveWisdomPath,
-  isPathUnderOmc,
-  ensureAllOmcDirs,
   clearWorktreeCache,
   getProcessSessionId,
   resetProcessSessionId,
@@ -48,6 +43,34 @@ try {
   canSymlink = true;
 } catch {
   canSymlink = false;
+}
+
+const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
+const TSX_LOADER = join(REPO_ROOT, 'node_modules', 'tsx', 'dist', 'loader.mjs');
+const WORKTREE_PATHS_URL = pathToFileURL(join(REPO_ROOT, 'src', 'lib', 'worktree-paths.ts')).href;
+// A child that waits on a named pipe (the old code) is ended by this timeout, so its test fails instead of hanging the run.
+const CHILD_TIMEOUT_MS = 30000;
+
+/** The environment of a child process: the process environment without the state directory switches, then `values`. */
+function childEnv(values: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  delete env.OMC_STATE_DIR;
+  delete env.OMC_DISABLE_MULTIREPO;
+  return { ...env, ...values };
+}
+
+/**
+ * Runs `script` as an ES module in a child Node process, with the TypeScript loader, in `cwd`. The timeout ends a child that
+ * waits on a named pipe, so its status is null and the test fails instead of hanging the run.
+ */
+function runChild(script: string, env: NodeJS.ProcessEnv, cwd?: string): { status: number | null; stdout: string; detail: string } {
+  const result = spawnSync(process.execPath, ['--import', TSX_LOADER, '--input-type=module', '--eval', script], {
+    encoding: 'utf8',
+    env,
+    cwd,
+    timeout: CHILD_TIMEOUT_MS,
+  });
+  return { status: result.status, stdout: result.stdout, detail: result.error?.message ?? result.stderr };
 }
 
 function canonicalTestPath(path: string): string {
@@ -162,52 +185,6 @@ describe('worktree-paths', () => {
     it('getOmcRoot returns correct path', () => {
       const result = getOmcRoot(TEST_DIR);
       expect(result).toBe(join(TEST_DIR, '.omc'));
-    });
-
-    it('resolvePlanPath returns correct path', () => {
-      const result = resolvePlanPath('my-feature', TEST_DIR);
-      expect(result).toBe(join(TEST_DIR, '.omc', 'plans', 'my-feature.md'));
-    });
-
-    it('resolveResearchPath returns correct path', () => {
-      const result = resolveResearchPath('api-research', TEST_DIR);
-      expect(result).toBe(join(TEST_DIR, '.omc', 'research', 'api-research'));
-    });
-
-    it('resolveLogsPath returns correct path', () => {
-      const result = resolveLogsPath(TEST_DIR);
-      expect(result).toBe(join(TEST_DIR, '.omc', 'logs'));
-    });
-
-    it('resolveWisdomPath returns correct path', () => {
-      const result = resolveWisdomPath('my-plan', TEST_DIR);
-      expect(result).toBe(join(TEST_DIR, '.omc', 'notepads', 'my-plan'));
-    });
-  });
-
-  describe('isPathUnderOmc', () => {
-    it('should return true for paths under .omc', () => {
-      expect(isPathUnderOmc(join(TEST_DIR, '.omc', 'state', 'ralph.json'), TEST_DIR)).toBe(true);
-      expect(isPathUnderOmc(join(TEST_DIR, '.omc'), TEST_DIR)).toBe(true);
-    });
-
-    it('should return false for paths outside .omc', () => {
-      expect(isPathUnderOmc(join(TEST_DIR, 'src', 'file.ts'), TEST_DIR)).toBe(false);
-      expect(isPathUnderOmc('/etc/passwd', TEST_DIR)).toBe(false);
-    });
-  });
-
-  describe('ensureAllOmcDirs', () => {
-    it('should create all standard .omc subdirectories', () => {
-      ensureAllOmcDirs(TEST_DIR);
-
-      expect(existsSync(join(TEST_DIR, '.omc'))).toBe(true);
-      expect(existsSync(join(TEST_DIR, '.omc', 'state'))).toBe(true);
-      expect(existsSync(join(TEST_DIR, '.omc', 'plans'))).toBe(true);
-      expect(existsSync(join(TEST_DIR, '.omc', 'research'))).toBe(true);
-      expect(existsSync(join(TEST_DIR, '.omc', 'logs'))).toBe(true);
-      expect(existsSync(join(TEST_DIR, '.omc', 'notepads'))).toBe(true);
-      expect(existsSync(join(TEST_DIR, '.omc', 'drafts'))).toBe(true);
     });
   });
 
@@ -721,56 +698,6 @@ describe('worktree-paths', () => {
       expect(result).toBe(join(stateDir, projectId, 'project-memory.json'));
     });
 
-    it('resolvePlanPath should resolve under centralized dir', () => {
-      const result = resolvePlanPath('my-feature', TEST_DIR);
-      const projectId = 'non-git';
-      expect(result).toBe(join(stateDir, projectId, 'plans', 'my-feature.md'));
-    });
-
-    it('resolveResearchPath should resolve under centralized dir', () => {
-      const result = resolveResearchPath('api-research', TEST_DIR);
-      const projectId = 'non-git';
-      expect(result).toBe(join(stateDir, projectId, 'research', 'api-research'));
-    });
-
-    it('resolveLogsPath should resolve under centralized dir', () => {
-      const result = resolveLogsPath(TEST_DIR);
-      const projectId = 'non-git';
-      expect(result).toBe(join(stateDir, projectId, 'logs'));
-    });
-
-    it('resolveWisdomPath should resolve under centralized dir', () => {
-      const result = resolveWisdomPath('my-plan', TEST_DIR);
-      const projectId = 'non-git';
-      expect(result).toBe(join(stateDir, projectId, 'notepads', 'my-plan'));
-    });
-
-    it('isPathUnderOmc should check against centralized dir', () => {
-      const projectId = 'non-git';
-      const centralPath = join(stateDir, projectId, 'state', 'ralph.json');
-      expect(isPathUnderOmc(centralPath, TEST_DIR)).toBe(true);
-
-      // Legacy path should NOT be under omc when centralized
-      expect(isPathUnderOmc(join(TEST_DIR, '.omc', 'state', 'ralph.json'), TEST_DIR)).toBe(false);
-    });
-
-    it('ensureAllOmcDirs should create dirs under centralized path', () => {
-      ensureAllOmcDirs(TEST_DIR);
-      const projectId = 'non-git';
-      const centralRoot = join(stateDir, projectId);
-
-      expect(existsSync(centralRoot)).toBe(true);
-      expect(existsSync(join(centralRoot, 'state'))).toBe(true);
-      expect(existsSync(join(centralRoot, 'plans'))).toBe(true);
-      expect(existsSync(join(centralRoot, 'research'))).toBe(true);
-      expect(existsSync(join(centralRoot, 'logs'))).toBe(true);
-      expect(existsSync(join(centralRoot, 'notepads'))).toBe(true);
-      expect(existsSync(join(centralRoot, 'drafts'))).toBe(true);
-
-      // Legacy .omc/ should NOT be created
-      expect(existsSync(join(TEST_DIR, '.omc'))).toBe(false);
-    });
-
     it('ensureOmcDir should create dir under centralized path', () => {
       const result = ensureOmcDir('state', TEST_DIR);
       const projectId = 'non-git';
@@ -942,6 +869,65 @@ describe('worktree-paths', () => {
   // ==========================================================================
   // warnSiblingRetrofit + clearSiblingRetrofitWarnings
   // ==========================================================================
+
+  describe('readWorkspaceMarkerConfig with a named pipe as the marker', () => {
+    it.skipIf(process.platform === 'win32')('does not wait for the pipe: the config is empty', () => {
+      const workspace = mkdtempSync(join(tmpdir(), 'omc-marker-fifo-'));
+      try {
+        execFileSync('mkfifo', [join(workspace, '.omc-workspace')]);
+        const run = runChild(
+          `const { readWorkspaceMarkerConfig } = await import(${JSON.stringify(WORKTREE_PATHS_URL)});\n` +
+            `process.stdout.write(JSON.stringify(readWorkspaceMarkerConfig(${JSON.stringify(workspace)})));`,
+          childEnv({}),
+        );
+        expect(run.status, `the config is read (a read that waits for the pipe never ends): ${run.detail}`).toBe(0);
+        expect(JSON.parse(run.stdout)).toEqual({});
+      } finally {
+        rmSync(workspace, { recursive: true, force: true });
+      }
+    });
+  });
+
+  describe('getOmcRoot with a named pipe as the project settings in the working directory', () => {
+    it.skipIf(process.platform === 'win32')('does not wait for the pipe: the state root lookup returns the legacy root', () => {
+      const repo = mkdtempSync(join(tmpdir(), 'omc-project-settings-fifo-'));
+      try {
+        execFileSync('git', ['init', '-q'], { cwd: repo });
+        mkdirSync(join(repo, '.claude'));
+        execFileSync('mkfifo', [join(repo, '.claude', 'settings.json')]);
+        // The discovery reads the project settings of the working directory only when the directory is a git repository.
+        const run = runChild(
+          `const { getOmcRoot } = await import(${JSON.stringify(WORKTREE_PATHS_URL)});\n` +
+            `process.stdout.write(JSON.stringify(getOmcRoot(${JSON.stringify(repo)}, process.env, () => {})));`,
+          childEnv({ CLAUDE_CONFIG_DIR: join(repo, 'no-config') }),
+          repo,
+        );
+        expect(run.status, `the root is returned (a read that waits for the pipe never ends): ${run.detail}`).toBe(0);
+        expect(JSON.parse(run.stdout)).toBe(join(repo, '.omc'));
+      } finally {
+        rmSync(repo, { recursive: true, force: true });
+      }
+    });
+
+    it.skipIf(process.platform === 'win32')('does not wait for a pipe as the local project settings either: the state root lookup returns the legacy root', () => {
+      const repo = mkdtempSync(join(tmpdir(), 'omc-local-settings-fifo-'));
+      try {
+        execFileSync('git', ['init', '-q'], { cwd: repo });
+        mkdirSync(join(repo, '.claude'));
+        execFileSync('mkfifo', [join(repo, '.claude', 'settings.local.json')]);
+        const run = runChild(
+          `const { getOmcRoot } = await import(${JSON.stringify(WORKTREE_PATHS_URL)});\n` +
+            `process.stdout.write(JSON.stringify(getOmcRoot(${JSON.stringify(repo)}, process.env, () => {})));`,
+          childEnv({ CLAUDE_CONFIG_DIR: join(repo, 'no-config') }),
+          repo,
+        );
+        expect(run.status, `the root is returned (a read that waits for a writer never ends): ${run.detail}`).toBe(0);
+        expect(JSON.parse(run.stdout)).toBe(join(repo, '.omc'));
+      } finally {
+        rmSync(repo, { recursive: true, force: true });
+      }
+    });
+  });
 
   describe('warnSiblingRetrofit + clearSiblingRetrofitWarnings', () => {
     let anchorDir: string;

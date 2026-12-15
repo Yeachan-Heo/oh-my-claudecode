@@ -83,16 +83,72 @@ function resolveSkillBodyPath(skillsRoot, base) {
   return join(skillsRoot, base, "SKILL.md");
 }
 
-function parseFrontmatter(source) {
-  const match = source.match(/^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/);
+// Only normalized playbooks allow trailing blanks on delimiters. Skill names
+// must come from fences recognized by src/utils/frontmatter.ts.
+const PLAYBOOK_FENCE = /^---[ \t]*\n([\s\S]*?)\n---[ \t]*(?:\n|$)/;
+const SKILL_FENCE = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/;
+const INVALID_BASE_INDENT = Symbol("invalid base indentation");
+
+function parseFrontmatter(source, fence) {
+  const match = source.match(fence);
   if (!match) return {};
   const fields = {};
+  let collectingBases = false;
+  let itemIndent;
+  let quote;
   for (const line of match[1].split(/\r?\n/)) {
-    const kv = line.match(/^([A-Za-z][\w-]*):\s*(.*)$/);
-    if (kv) fields[kv[1]] = kv[2].trim();
+    if (!line.trim()) continue;
+    if (!quote && /^[ \t]*#/.test(line)) continue;
+    const kv = !quote && line.match(/^([A-Za-z][\w-]*):\s*(.*)$/);
+    if (kv) {
+      // A separated comment leaves the mapping value empty.
+      collectingBases = fence === PLAYBOOK_FENCE && /^extends:(?:[ \t]+(?:#.*)?)?$/.test(line);
+      itemIndent = undefined;
+      fields[kv[1]] = collectingBases ? [] : kv[2];
+    } else if (collectingBases) {
+      const item = !quote && line.match(/^( *)-(?:[ \t]+(.*))?$/);
+      const startsItem = item && (itemIndent === undefined || item[1] === itemIndent);
+      // A bare marker's value must start deeper than the marker itself.
+      if (!startsItem && fields.extends.at(-1) === "" && !line.startsWith(itemIndent + " ")) {
+        fields[INVALID_BASE_INDENT] = true;
+        collectingBases = false;
+        continue;
+      }
+      let text = (startsItem ? item[2] ?? "" : line).replace(/^[ \t]+|[ \t]+$/g, "");
+      // A separated hash starts a comment only outside a quoted scalar.
+      // Carry the quote across folded lines, including literal hash lines.
+      const opensQuote = (startsItem || fields.extends.at(-1) === "") && /^["']/.test(text);
+      if (opensQuote) quote = text[0];
+      for (let i = opensQuote ? 1 : 0; i < text.length; i++) {
+        if (quote) {
+          if (quote === '"' && text[i] === "\\") i++;
+          else if (quote === "'" && text.startsWith("''", i)) i++;
+          else if (text[i] === quote) quote = undefined;
+        } else if (text[i] === "#" && (!i || /[ \t]/.test(text[i - 1]))) {
+          text = text.slice(0, i).trimEnd();
+          break;
+        }
+      }
+      if (startsItem) {
+        itemIndent = item[1];
+        fields.extends.push(text);
+      } else if (fields.extends.length) {
+        // Fold continuations before validating the name, without losing later items.
+        fields.extends[fields.extends.length - 1] += ` ${text}`;
+      } else {
+        collectingBases = false;
+      }
+    }
   }
   return fields;
 }
+
+// A frontmatter value as YAML reads a one-line scalar: trimmed, one pair of
+// matching quotes removed.
+const yamlScalar = (value) =>
+  typeof value === "string"
+    ? value.trim().replace(/^(["'])(.*)\1$/, "$2").trim()
+    : value;
 
 function buildSkillIndex(skillsRoot) {
   const index = new Map();
@@ -106,17 +162,14 @@ function buildSkillIndex(skillsRoot) {
     // parsing so the registered name still joins the index. Decode matching
     // YAML quotes the way the runtime frontmatter parser does, or a quoted
     // `name: "omc-plan"` indexes under the quoted scalar and rejects extends
-    // targets the runtime would accept.
+    // targets the runtime would accept. Preserve trimming for registered skill
+    // names so a name with trailing blanks like name: "omc-plan"   still
+    // indexes under the trimmed key.
     const raw = parseFrontmatter(
       stripLeadingUtf8Bom(readFileSync(bodyPath, "utf8")),
+      SKILL_FENCE,
     ).name;
-    const registeredName =
-      typeof raw === "string" &&
-      raw.length > 1 &&
-      ((raw.startsWith('"') && raw.endsWith('"')) ||
-        (raw.startsWith("'") && raw.endsWith("'")))
-        ? raw.slice(1, -1)
-        : raw;
+    const registeredName = yamlScalar(raw);
     if (registeredName) index.set(registeredName, bodyPath);
   }
   return index;
@@ -221,44 +274,77 @@ async function main() {
 
   for (const source of sources) {
     for (const file of source.files) {
-      // Project playbooks can carry a UTF-8 BOM just like bundled skills;
-      // strip it before parsing or the frontmatter block is invisible.
+      // Project playbooks can carry a UTF-8 BOM and CRLF line endings just
+      // like bundled skills; normalize both before parsing or the
+      // frontmatter delimiters are invisible.
       const fileLabel = `${source.label}${file}`;
-      const playbookSource = readFileSync(join(source.dir, file), "utf8");
-      const fields = parseFrontmatter(stripLeadingUtf8Bom(playbookSource));
+      const playbookSource = readFileSync(join(source.dir, file), "utf8")
+        .replace(/^\uFEFF/, "")
+        .replaceAll("\r\n", "\n");
+      const fields = parseFrontmatter(playbookSource, PLAYBOOK_FENCE);
       const extendsValue = fields.extends;
       // One error per problem: record both missing required fields before
       // deciding whether anchor validation can run at all.
-      const missingExtends = !extendsValue;
+      const missingExtends = !extendsValue || extendsValue.length === 0;
       if (missingExtends) {
         problems.push(
           `${fileLabel}: frontmatter is missing an "extends:" field`,
         );
       }
-      // A YAML placeholder such as when: "" parses to the quote characters;
-      // decode and trim so a semantically empty trigger sentence counts as
-      // missing.
-      const whenValue =
-        typeof fields.when === "string"
-          ? fields.when.replace(/^['"]+|['"]+$/g, "").trim()
-          : fields.when;
+      const whenValue = yamlScalar(fields.when);
       if (!whenValue) {
         problems.push(`${fileLabel}: frontmatter is missing a "when:" field`);
       }
       if (missingExtends) continue;
-      // Decode a quoted extends scalar the way the runtime frontmatter parser
-      // does, or `extends: "tdd"` splits to `"tdd"` and fails the name regex.
-      const extendsDecoded =
-        typeof extendsValue === "string" &&
-        extendsValue.length > 1 &&
-        ((extendsValue.startsWith('"') && extendsValue.endsWith('"')) ||
-          (extendsValue.startsWith("'") && extendsValue.endsWith("'")))
-          ? extendsValue.slice(1, -1)
-          : extendsValue;
-      const baseNames = extendsDecoded
-        .split(",")
-        .map((s) => s.trim())
-        .filter(Boolean);
+      if (fields[INVALID_BASE_INDENT]) {
+        problems.push(`${fileLabel}: "extends:" must indent the skill name beyond the bare "-" marker`);
+        continue;
+      }
+      // A YAML one-line flow list `extends: [tdd, verify]` reads as one
+      // scalar: strip the brackets before splitting, then read each item as
+      // a scalar. A quoted value like `extends: "tdd, verify"` must be
+      // unquoted first to preserve the comma-separated items; decode as the
+      // runtime frontmatter parser does. Trim before bracket matching so
+      // lists with trailing whitespace are recognized correctly.
+      // For ["tdd", "verify"], bracket stripping yields "tdd", "verify";
+      // split first, then unquote each item individually so "tdd" becomes tdd,
+      // not leaving tdd" and "verify by incorrectly unquoting the bracket-stripped
+      // list as a whole.
+      // Check for explicitly quoted values: if quoted, unquote and split by comma
+      // only (do not reinterpret brackets within the quoted content, and do not
+      // apply yamlScalar again since the value is already decoded).
+      let baseNames;
+      if (Array.isArray(extendsValue)) {
+        baseNames = extendsValue.map(yamlScalar).filter(Boolean);
+      } else {
+        const trimmedValue = extendsValue.trim();
+        const isQuoted =
+          trimmedValue.length > 1 &&
+          ((trimmedValue.startsWith('"') && trimmedValue.endsWith('"')) ||
+            (trimmedValue.startsWith("'") && trimmedValue.endsWith("'")));
+        if (isQuoted) {
+          // Explicitly quoted value: unquote, split by comma, and trim each item
+          // (do not apply yamlScalar again, since it would double-unquote)
+          const unquoted = trimmedValue.slice(1, -1);
+          baseNames = unquoted
+            .split(",")
+            .map((s) => s.trim())
+            .filter(Boolean);
+        } else if (trimmedValue.startsWith("[") && trimmedValue.endsWith("]")) {
+          // Bracket-enclosed list (not quoted): strip brackets, split by comma, then unquote each
+          baseNames = trimmedValue
+            .slice(1, -1)
+            .split(",")
+            .map(yamlScalar)
+            .filter(Boolean);
+        } else {
+          // Plain CSV is one YAML scalar. Quotes inside it are literal.
+          baseNames = extendsValue
+            .split(",")
+            .map((s) => s.trim())
+            .filter(Boolean);
+        }
+      }
       if (baseNames.length === 0) {
         problems.push(
           `${fileLabel}: "extends:" lists no skills (empty or separators only)`,
@@ -303,13 +389,10 @@ async function main() {
       }
       if (allBasesFound) {
         ANCHOR_RE.lastIndex = 0;
-        // The BOM is stripped before the frontmatter fence is removed, or a
-        // BOM-prefixed `---` leaves the frontmatter inside the anchor-scanned
-        // body.
-        const body = stripLeadingUtf8Bom(playbookSource).replace(
-          /^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/,
-          "",
-        );
+        // The source is already BOM-stripped and CRLF-normalized; remove the
+        // frontmatter fence (with the delimiter-blank tolerance from #455)
+        // before scanning the anchors.
+        const body = playbookSource.replace(PLAYBOOK_FENCE, "");
         let anchor;
         while ((anchor = ANCHOR_RE.exec(body)) !== null) {
           const quoted = unescapeAnchor(anchor[2]);

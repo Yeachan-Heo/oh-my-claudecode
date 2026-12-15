@@ -65,13 +65,12 @@ Note: The repo has two main branches:
 2. **Understand the build chain** (from `package.json`):
    ```bash
    npm run build
-   # Runs: tsc && build-skill-bridge && build-mcp-server && compose-docs && build:runtime-cli && build:team-server && build:cli
+   # Runs: tsc -p tsconfig.build.json && build-skill-bridge && build-mcp-server && build:runtime-cli && build:team-server && build:cli
    ```
 
    - `tsc` — TypeScript compilation to JavaScript
    - `build-skill-bridge.mjs` — Bundles skills for plugin system
    - `build-mcp-server.mjs` — Builds MCP server for Claude Code integration
-   - `compose-docs` — Assembles documentation from partials
    - `build:runtime-cli.mjs` — Bundles the CLI runtime
    - `build:team-server.mjs` — Builds the team server
    - `build:cli.mjs` — Bundles the CLI entry point
@@ -277,6 +276,8 @@ The ordinary PR **No Committed Build Artifacts** job is a credential-free, candi
 
 A generated delta remains held until owners provide protected split-root authorization: workflow root **W** is the reviewed workflow commit on default `main`; verifier/manifest root **B** is the detached protected `dev` event-base commit. The protected evidence must bind the final PR head **H**, its unique merge base, and complete generated delta records, then be evaluated in a fresh eligible event after B exists. Before merge, target-branch governance must remove this ordinary candidate check from required checks or supersede it with the required protected split-root check.
 
+The manifest `.github/generated-artifact-authorizations.json` keeps only entries whose `expiresAt` has not passed. The verifier fails a pull request whose entry is missing or expired, so removing an expired entry changes only the failure message; a pull request that still needs authorization needs a new entry.
+
 ---
 
 ## 7. Running Tests & Lint
@@ -293,6 +294,8 @@ npm run test:run
 # Generate coverage report
 npm run test:coverage
 ```
+
+Tests run with `HOME` pointed at a temporary `omc-vitest-home-*` folder inside your home directory, so fixture state goes there and not into your real `~/.omc` or `~/.claude`. `CLAUDE_CONFIG_DIR`, `OMC_STATE_DIR`, `OMC_HOME`, `CODEX_HOME`, `CLAUDE_ENV_FILE`, the Jev log and breaker folders, the MCP path overrides and the `XDG_*_HOME` variables are unset for the run. The folder is removed when the run ends; if a run is killed, the next run on the same machine removes the leftover. A leftover from another machine, or from before a reboot or hostname change, is removed once it has not been touched for a week; a running suite touches its folder every hour. On Windows, `APPDATA` and `LOCALAPPDATA` are not redirected.
 
 ### Run linter
 

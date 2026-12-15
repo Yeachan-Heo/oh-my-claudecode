@@ -6,14 +6,22 @@
  * legacy ~/.omc/config.json as a fallback.
  */
 import { execFileSync } from 'child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
+import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { copyHookLibDir } from '../../../__tests__/helpers/hook-lib.js';
+
+// The standalone template imports ./lib/ at load time; the installer provides that
+// directory from scripts/lib, so the fixture mirrors the installed layout.
+const STANDALONE_FIXTURE = mkdtempSync(join(tmpdir(), 'omc-code-simplifier-standalone-'));
+copyHookLibDir(join(STANDALONE_FIXTURE, 'lib'));
+copyFileSync(join(process.cwd(), 'templates', 'hooks', 'code-simplifier.mjs'), join(STANDALONE_FIXTURE, 'code-simplifier.mjs'));
+afterAll(() => rmSync(STANDALONE_FIXTURE, { recursive: true, force: true }));
 
 const SCRIPTS = [
   ['plugin hook', join(process.cwd(), 'scripts', 'code-simplifier.mjs')],
-  ['standalone template', join(process.cwd(), 'templates', 'hooks', 'code-simplifier.mjs')],
+  ['standalone template', join(STANDALONE_FIXTURE, 'code-simplifier.mjs')],
 ] as const;
 
 const posixOnly = process.platform === 'win32' || process.platform === 'darwin' ? it.skip : it;
@@ -29,7 +37,7 @@ function writeConfig(dir: string, enabled: boolean): void {
 
 function runStop(script: string, env: Record<string, string> = {}): Record<string, unknown> {
   const baseEnv = { ...process.env };
-  for (const key of ['OMC_HOME', 'OMC_STATE_DIR', 'XDG_CONFIG_HOME', 'CLAUDE_PLUGIN_ROOT', 'OMC_JEV', 'GIT_DIR', 'GIT_WORK_TREE']) {
+  for (const key of ['OMC_HOME', 'OMC_STATE_DIR', 'XDG_CONFIG_HOME', 'CLAUDE_PLUGIN_ROOT', 'OMC_JEV', 'OMC_JEV_PROFILE', 'GIT_DIR', 'GIT_WORK_TREE']) {
     delete baseEnv[key];
   }
   const stdout = execFileSync(process.execPath, [script], {

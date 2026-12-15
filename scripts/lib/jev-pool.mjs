@@ -45,10 +45,11 @@
 // lock that is not obtained in time: the call goes through without a reservation (an untracked call),
 // the decision is `unreadable` when the state could not be read, and the row is logged. A capacity
 // refusal is only ever a count over the limit that was read under the lock.
-import { appendFileSync, closeSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { closeSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { join } from 'node:path';
 import { resolveJevLogMaxBytes, resolveJevTimeoutMs, rotateJevLog } from '../jev-resolve.mjs';
+import { appendRegularFile, readRegularFile } from './regular-file.mjs';
 import { resolveOmcStateRoot } from './state-root.mjs';
 import { withStateFileLockAtPathSync } from './atomic-write.mjs';
 
@@ -118,9 +119,11 @@ function readPool(dir, now) {
     const path = join(folder, name);
     let record;
     try {
-      record = JSON.parse(readFileSync(path, 'utf8'));
-    } catch {
-      // A corrupt or unreadable file is not counted. It is removed once its mtime is past the alive TTL.
+      record = JSON.parse(readRegularFile(path));
+    } catch (error) {
+      // A pipe, a device or a directory is no reservation: it is neither counted nor removed.
+      if (error?.code === 'ENOTREG') continue;
+      // A corrupt or unreadable regular file is not counted. It is removed once its mtime is past the alive TTL.
       let mtimeMs = 0;
       try { mtimeMs = statSync(path).mtimeMs; } catch { continue; }
       if (mtimeMs < now - ALIVE_TTL_MS) { try { rmSync(path, { force: true }); } catch { /* best effort */ } }
@@ -220,7 +223,7 @@ export function commitAgent(dir, sessionId, now = Date.now(), start = {}) {
       const ofType = type ? pending.filter((candidate) => baseType(candidate.subagentType) === type) : [];
       const entry = (label && ofType.find((candidate) => candidate.label === label)) || ofType[0] || pending[0];
       if (!entry) return;
-      const record = JSON.parse(readFileSync(entry.path, 'utf8')); // reread, keep the unknown fields
+      const record = JSON.parse(readRegularFile(entry.path)); // reread, keep the unknown fields
       record.ts = now; // the alive TTL counts from the start
       record.state = 'alive';
       if (typeof start.agentId === 'string' && start.agentId) record.agent_id = start.agentId.slice(0, 200);
@@ -286,7 +289,7 @@ export function releaseAgentByToolUseId(dir, toolUseId, now = Date.now(), option
 /**
  * The session launcher's reservation (scripts/jev-session.mjs): a launch in flight takes a slot of its own, so that two
  * launchers that both counted the sessions before either has started do not both pass the ceiling. Under the pool
- * lock it counts the launches in flight (reservations younger than sessionPendingTtlMs) and refuses at
+ * lock it counts the launches in flight (regular reservation files younger than sessionPendingTtlMs; a non-regular entry is not one) and refuses at
  * `counted + inFlight >= limit`; otherwise it creates the reservation. `counted` is the number of running sessions the
  * caller read from the session counter (before the lock, the counter command is slow). A limit of 0 reserves
  * nothing. Returns {ok: false, inFlight} on a refusal and {ok: true, file, inFlight} on a reservation (file is null with
@@ -305,7 +308,12 @@ export function reserveSession({ dir, counted, limit, sessionId, now = Date.now(
       if (!name.endsWith('.json')) continue;
       const path = join(folder, name);
       let ts = 0;
-      try { ts = JSON.parse(readFileSync(path, 'utf8'))?.ts; } catch { try { ts = statSync(path).mtimeMs; } catch { continue; } }
+      try {
+        ts = JSON.parse(readRegularFile(path))?.ts;
+      } catch (error) {
+        if (error?.code === 'ENOTREG') continue; // a pipe or a device is no reservation: not counted, not judged by its mtime
+        try { ts = statSync(path).mtimeMs; } catch { continue; } // a corrupt regular file counts by its mtime while it is young
+      }
       if (!Number.isFinite(ts) || ts < now - ttlMs) { try { rmSync(path, { force: true }); } catch { /* swept later */ } continue; }
       inFlight += 1;
     }
@@ -344,7 +352,7 @@ export function writePoolRow(dir, row, env = process.env) {
     mkdirSync(dir, { recursive: true });
     const path = join(dir, 'pool.jsonl');
     rotateJevLog(path, resolveJevLogMaxBytes(env));
-    appendFileSync(path, JSON.stringify({ ts: new Date().toISOString(), point: 'pool-agents', ...row }) + '\n', 'utf8');
+    appendRegularFile(path, JSON.stringify({ ts: new Date().toISOString(), point: 'pool-agents', ...row }) + '\n');
   } catch { /* the log is advisory */ }
 }
 

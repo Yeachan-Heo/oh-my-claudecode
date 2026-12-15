@@ -1,8 +1,9 @@
 /**
- * scripts/lib/jev-routing.mjs is the one importable copy of the model-routing blocks that scripts/pre-tool-enforcer.mjs keeps
- * inline (the hook cannot be imported: it runs main() when loaded). These tests evaluate the inline blocks out of the hook
- * source and fail when the copy diverges: the questions (with and without the hints), the effort scale and cap, and the
- * `use` marker.
+ * scripts/lib/jev-routing.mjs is the importable model-routing library; scripts/pre-tool-enforcer.mjs keeps
+ * its own blocks inline (the hook cannot be imported: it runs main() when loaded). These tests evaluate the
+ * hook's blocks out of the hook source, with the judgment-point registry (scripts/lib/jev-points.mjs) in
+ * scope, and fail when the hook and the library diverge: the questions (with and without the hints), the
+ * effort scale and cap, and the `use` marker.
  */
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -11,6 +12,7 @@ import { fileURLToPath, URL } from 'node:url';
 import assert from 'node:assert/strict';
 import { describe, it } from 'vitest';
 import { DEFAULT_MAX_EFFORT, EFFORT_LEVELS, ROUTING_TIERS, USE_MARKER_EFFORTS, USE_MARKER_MODELS, capEffort, decideRoutingFromAnswers, effortFromScore, getModelRoutingQuestions, parseUseMarker, resolveMaxEffort } from '../../scripts/lib/jev-routing.mjs';
+import { JEV_POINTS } from '../../scripts/lib/jev-points.mjs';
 
 const ROOT = fileURLToPath(new URL('../..', import.meta.url));
 const SOURCE = readFileSync(join(ROOT, 'scripts', 'pre-tool-enforcer.mjs'), 'utf8');
@@ -53,7 +55,9 @@ function hookBlocks() {
     blockOf('function', 'parseModelRoutingMarker'),
     'result = { MODEL_ROUTING_QUESTIONS_BASE, MODEL_ROUTING_HINT_EFFORT, MODEL_ROUTING_HINT_HAIKU, MODEL_ROUTING_DATA_NOTE, getModelRoutingQuestions, EFFORT_LEVELS, MODEL_ROUTING_MARKER_MODELS, MODEL_ROUTING_MARKER_EFFORTS, capEffort, effortFromScore, parseModelRoutingMarker };',
   ].join('\n');
-  const context = { result: null };
+  // The hook's blocks read the judgment-point registry; the context supplies it
+  // so the evaluated source can resolve the same import the hook makes.
+  const context = { result: null, JEV_POINTS };
   vm.runInNewContext(code, context);
   return context.result;
 }

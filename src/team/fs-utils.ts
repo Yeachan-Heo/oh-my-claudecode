@@ -8,7 +8,7 @@
  * Atomic writes use PID+timestamp temp files to prevent collisions.
  */
 
-import { writeFileSync, existsSync, mkdirSync, renameSync, openSync, writeSync, closeSync, realpathSync, constants } from 'fs';
+import { writeFileSync, existsSync, mkdirSync, renameSync, realpathSync } from 'fs';
 import { dirname, resolve, relative, basename, join } from 'path';
 
 /** Atomic write: write JSON to temp file with permissions, then rename (prevents corruption on crash) */
@@ -18,23 +18,6 @@ export function atomicWriteJson(filePath: string, data: unknown, mode: number = 
   const tmpPath = `${filePath}.tmp.${process.pid}.${Date.now()}`;
   writeFileSync(tmpPath, JSON.stringify(data, null, 2) + '\n', { encoding: 'utf-8', mode });
   renameSync(tmpPath, filePath);
-}
-
-/** Write file with explicit permission mode */
-export function writeFileWithMode(filePath: string, data: string, mode: number = 0o600): void {
-  writeFileSync(filePath, data, { encoding: 'utf-8', mode });
-}
-
-/** Append to file with explicit permission mode. Creates with mode if file doesn't exist.
- *  Uses O_WRONLY|O_APPEND|O_CREAT to atomically create-or-append in a single syscall,
- *  avoiding TOCTOU race between existence check and write. */
-export function appendFileWithMode(filePath: string, data: string, mode: number = 0o600): void {
-  const fd = openSync(filePath, constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT, mode);
-  try {
-    writeSync(fd, data, null, 'utf-8');
-  } finally {
-    closeSync(fd);
-  }
 }
 
 /** Create directory with explicit permission mode */

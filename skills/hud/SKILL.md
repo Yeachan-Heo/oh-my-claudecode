@@ -26,83 +26,25 @@ Note: All `~/.claude/...` paths in this guide respect `CLAUDE_CONFIG_DIR` when t
 
 ## Auto-Setup
 
-When you run `/oh-my-claudecode:hud` or `/oh-my-claudecode:hud setup`, the system will automatically:
-1. Check if `~/.claude/hud/omc-hud.mjs` exists
-2. Check if `statusLine` is configured in `~/.claude/settings.json`
-3. If missing, create the HUD wrapper script and configure settings
-4. Report status and prompt to restart Claude Code if changes were made
+Always run the setup script below for `/oh-my-claudecode:hud setup`. For plain `/oh-my-claudecode:hud`, check the config directory (`${CLAUDE_CONFIG_DIR:-$HOME/.claude}`). Run setup if `hud/omc-hud.mjs` is missing **or** `settings.json` is missing or has no `statusLine`. Check only whether the setting exists; do not print the settings file. After setup, report the script output and tell the user to restart Claude Code.
 
-**IMPORTANT**: If the argument is `setup` OR if the HUD script doesn't exist at `~/.claude/hud/omc-hud.mjs`, you MUST create the HUD files directly using the instructions below.
+**IMPORTANT**: Run the script. Do NOT write the wrapper or edit `settings.json` by hand.
 
-### Setup Instructions (Run These Commands)
-
-**Step 1:** Check if setup is needed:
-```bash
-node -e "const p=require('path'),f=require('fs'),d=process.env.CLAUDE_CONFIG_DIR||p.join(require('os').homedir(),'.claude');console.log(f.existsSync(p.join(d,'hud','omc-hud.mjs'))?'EXISTS':'MISSING')"
-```
-
-**Step 2:** Verify the plugin is installed:
-```bash
-node -e "const p=require('path'),f=require('fs'),d=process.env.CLAUDE_CONFIG_DIR||p.join(require('os').homedir(),'.claude'),b=p.join(d,'plugins','cache','omc','oh-my-claudecode');try{const v=f.readdirSync(b).filter(x=>/^\d/.test(x)).sort((a,c)=>a.localeCompare(c,void 0,{numeric:true}));if(v.length===0){console.log('Plugin not installed - run: /plugin install oh-my-claudecode');process.exit()}const l=v[v.length-1],h=p.join(b,l,'dist','hud','index.js');console.log('Version:',l);console.log(f.existsSync(h)?'READY':'NOT_FOUND - try reinstalling: /plugin install oh-my-claudecode')}catch{console.log('Plugin not installed - run: /plugin install oh-my-claudecode')}"
-```
-
-**Step 3:** If omc-hud.mjs is MISSING or argument is `setup`, install the HUD wrapper and its dependency from the canonical template:
+### Setup (One Command)
 
 ```bash
-HUD_DIR="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/hud"
-mkdir -p "$HUD_DIR/lib"
-cp "${CLAUDE_PLUGIN_ROOT}/scripts/lib/hud-wrapper-template.txt" "$HUD_DIR/omc-hud.mjs"
-cp "${CLAUDE_PLUGIN_ROOT}/scripts/lib/config-dir.mjs" "$HUD_DIR/lib/config-dir.mjs"
+node "${CLAUDE_PLUGIN_ROOT}/scripts/hud-setup.mjs"
 ```
 
-**IMPORTANT:** Always copy from the canonical template at `scripts/lib/hud-wrapper-template.txt`. Do NOT write the wrapper content inline — the template is the single source of truth and is guarded by drift tests (`src/__tests__/hud-wrapper-template-sync.test.ts`, `src/__tests__/paths-consistency.test.ts`).
+The script:
+- copies the canonical wrapper `scripts/lib/hud-wrapper-template.txt` to `${CLAUDE_CONFIG_DIR:-$HOME/.claude}/hud/omc-hud.mjs`, with its helpers (`omc-hud-cache.sh`, `find-node.sh`, `lib/config-dir.*`); the template is the single source of truth and is guarded by drift tests (`src/__tests__/hud-wrapper-template-sync.test.ts`, `src/__tests__/paths-consistency.test.ts`);
+- sets `statusLine` to the same cached command the installer writes, so the HUD refreshes at most every 15 seconds per session. It replaces a missing `statusLine`, a legacy string, or an existing OMC `statusLine`;
+- leaves a `statusLine` owned by another tool unchanged and reports it;
+- removes the legacy `omc-hud.js`.
 
-**Step 4:** Make it executable (Unix only, skip on Windows):
-```bash
-node -e "if(process.platform==='win32'){console.log('Skipped (Windows)')}else{require('fs').chmodSync(require('path').join(process.env.CLAUDE_CONFIG_DIR||require('path').join(require('os').homedir(),'.claude'),'hud','omc-hud.mjs'),0o755);console.log('Done')}"
-```
+The command uses forward slashes and works on Windows as well.
 
-**Step 5:** Update settings.json to use the HUD:
-
-Read `${CLAUDE_CONFIG_DIR:-~/.claude}/settings.json`, then update/add the `statusLine` field.
-
-**IMPORTANT:** Do not use `~` in the command. On Unix, use `$HOME` to keep the path portable across machines. On Windows, use an absolute path because Windows does not expand `~` in shell commands.
-
-If you are on Windows, first determine the correct path:
-```bash
-node -e "const p=require('path').join(require('os').homedir(),'.claude','hud','omc-hud.mjs').split(require('path').sep).join('/');console.log(JSON.stringify(p))"
-```
-
-**IMPORTANT:** The command path MUST use forward slashes on all platforms. Claude Code executes statusLine commands via bash, which interprets backslashes as escape characters and breaks the path.
-
-Then set the `statusLine` field. On Unix it should stay portable and look like:
-```json
-{
-  "statusLine": {
-    "type": "command",
-    "command": "node ${CLAUDE_CONFIG_DIR:-$HOME/.claude}/hud/omc-hud.mjs"
-  }
-}
-```
-
-On Windows the path uses forward slashes (not backslashes):
-```json
-{
-  "statusLine": {
-    "type": "command",
-    "command": "node C:/Users/username/.claude/hud/omc-hud.mjs"
-  }
-}
-```
-
-Use the Edit tool to add/update this field while preserving other settings.
-
-**Step 6:** Clean up old HUD scripts (if any):
-```bash
-node -e "const p=require('path'),f=require('fs'),d=process.env.CLAUDE_CONFIG_DIR||p.join(require('os').homedir(),'.claude'),t=p.join(d,'hud','omc-hud.js');try{if(f.existsSync(t)){f.unlinkSync(t);console.log('Removed legacy omc-hud.js')}else{console.log('No legacy script found')}}catch{}"
-```
-
-**Step 7:** Tell the user to restart Claude Code for changes to take effect.
+To disable the 15-second refresh throttle, set `OMC_HUD_MIN_REFRESH_SECONDS=0` in the environment of Claude Code.
 
 ## Display Presets
 
@@ -115,13 +57,13 @@ Shows only the essentials:
 ### Focused (Default)
 Shows all relevant elements:
 ```
-[OMC] branch:main | ralph:3/10 | US-002 | skill:planner | ctx:67% | agents:2 | bg:3/5 | todos:2/5
+[OMC] branch:[main] | ralph:3/10 | US-002 | skill:planner | ctx:67% | agents:2 | bg:3/5 | todos:2/5
 ```
 
 ### Full
 Shows everything including multi-line agent details:
 ```
-[OMC] repo:oh-my-claudecode branch:main | ralph:3/10 | US-002 (2/5) | ctx:[████░░]67% | agents:3 | bg:3/5 | todos:2/5
+[OMC] repo:[oh-my-claudecode] branch:[main] | ralph:3/10 | US-002 (2/5) | ctx:[████░░]67% | agents:3 | bg:3/5 | todos:2/5
 ├─ O architect    2m   analyzing architecture patterns...
 ├─ e explore     45s   searching for test files
 └─ s executor     1m   implementing validation logic
@@ -140,8 +82,8 @@ When agents are running, the HUD shows detailed information on separate lines:
 | Element | Description |
 |---------|-------------|
 | `[OMC]` | Mode identifier |
-| `repo:name` | Git repository name (cyan) |
-| `branch:name` | Git branch name (cyan) |
+| `repo:[name]` | Git repository name (cyan) |
+| `branch:[name]` | Git branch name (cyan); in a linked worktree followed by `wt:[name]`. The brackets let a double-click select only the value |
 | `ralph:3/10` | Ralph loop iteration/max |
 | `US-002` | Current PRD story ID |
 | `skill:name` | Last activated skill (cyan) |
@@ -150,6 +92,11 @@ When agents are running, the HUD shows detailed information on separate lines:
 | `agents:2` | Running subagent count |
 | `bg:3/5` | Background task slots |
 | `todos:2/5` | Todo completion |
+| `jev:1 active 0 shadow` | Jev judgment points that run, and an open breaker; nothing while Jev is off |
+
+## Usage Limits
+
+The five-hour and weekly limit values come from the `rate_limits` field that Claude Code sends on stdin. When stdin has none, the HUD reads them from the usage API with the OAuth token. A token without the `user:profile` scope (for example a `claude setup-token` token in headless setups, `CLAUDE_CODE_OAUTH_TOKEN`) gets no data from that API, so those values stay blank unless stdin carries `rate_limits`.
 
 ## Color Coding
 
@@ -191,6 +138,7 @@ You can manually edit the config file. Each option can be set individually - any
     "profile": true,
     "promptTime": true,
     "sessionHealth": true,
+    "sessionDisplay": "duration",
     "useBars": true,
     "showCallCounts": true,
     "callCountsFormat": "auto",
@@ -221,6 +169,12 @@ Controls the call-count badge icon style:
 - `"auto"` (default): emoji on macOS/Linux, ASCII on Windows/WSL
 - `"emoji"`: force `🔧 🤖 ⚡`
 - `"ascii"`: force `T: A: S:`
+
+### sessionDisplay
+
+What the `session:` field shows (requires `sessionHealth`):
+- `"duration"` (default): elapsed time, e.g. `session:12m`
+- `"id"`: first 8 characters of the current status-line `session_id`, e.g. `session:abcd1234`; omitted when Claude Code sends no ID
 
 ### safeMode
 

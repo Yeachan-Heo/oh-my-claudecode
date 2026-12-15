@@ -297,6 +297,24 @@ describe('jev-eval --include-rotated', () => {
     expect(report.logFiles).toHaveLength(2);
   });
 
+  it('orders the archives of one second by the time of their rows, not by their process IDs', () => {
+    const dir = freshDir();
+    const timed = (ts, point) => JSON.stringify({ ts, point, mode: 'shadow', state: null, heuristic: 'a', jev: { type: 'choice', choice: 'a' }, durationMs: 1 }) + '\n';
+    // The name order is 10, 7, 9. The larger process ID holds the later rows, and the archive without a time comes first.
+    writeFileSync(join(dir, 'shadow-20261101-000000-10.jsonl'), timed('2026-11-01T00:00:40.000Z', 'intent'));
+    writeFileSync(join(dir, 'shadow-20261101-000000-7.jsonl'), '{"point":"skill-trigger","mode":"shadow"}\n');
+    writeFileSync(join(dir, 'shadow-20261101-000000-9.jsonl'), timed('2026-11-01T00:00:10.000Z', 'model-routing'));
+    writeFileSync(join(dir, 'shadow.jsonl'), line('task-size'));
+    const expected = [
+      join(dir, 'shadow-20261101-000000-7.jsonl'),
+      join(dir, 'shadow-20261101-000000-9.jsonl'),
+      join(dir, 'shadow-20261101-000000-10.jsonl'),
+    ];
+    expect(rotatedLogPaths(join(dir, 'shadow.jsonl'))).toEqual(expected);
+    const report = JSON.parse(runEval([join(dir, 'shadow.jsonl'), '--json', '--include-rotated']));
+    expect(report.logFiles).toEqual([...expected, join(dir, 'shadow.jsonl')]);
+  });
+
   it('a rotated file written by the resolver is picked up', async () => {
     const dir = freshDir();
     writeFileSync(join(dir, 'shadow.jsonl'), filler(MIB + 1));

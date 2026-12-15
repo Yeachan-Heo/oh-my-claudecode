@@ -8,7 +8,6 @@
  *
  * Multi-surface mirrors (keep in sync):
  *   scripts/lib/config-dir.mjs   — ESM hook/HUD runtime
- *   scripts/lib/config-dir.cjs   — CJS bridge runtime
  *   scripts/lib/config-dir.sh    — POSIX shell runtime
  */
 

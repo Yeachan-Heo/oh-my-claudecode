@@ -82,6 +82,15 @@ describe('comparePair commensurability', () => {
     expect(comparePair('build', null)).toBeNull();
     expect(comparePair('build', undefined)).toBeNull();
   });
+  it('reads the pair through the shared reader: a choice in capitals is lower case, a score that is not finite is incommensurable', () => {
+    expect(comparePair('build', { type: 'choice', choice: 'Build' })).toBe(true);
+    expect(comparePair('build', { type: 'choice', choice: 42 })).toBeNull();
+    expect(comparePair(3, { type: 'score', score: Number.NaN })).toBeNull();
+    expect(comparePair(3, { type: 'score', score: Number.POSITIVE_INFINITY })).toBeNull();
+    expect(comparePair(3, { type: 'score', score: '3' })).toBeNull();
+    // Any finite score is comparable: the eval does not know the scale of a point.
+    expect(comparePair(3, { type: 'score', score: 5 })).toBe(false);
+  });
 });
 
 describe('analyzeLog per-point stats', () => {

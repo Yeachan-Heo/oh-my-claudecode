@@ -318,6 +318,155 @@ describe('teamCommand role-only shorthand', () => {
     expect(process.exitCode).toBe(1);
   });
 
+  describe('grok provider error hints', () => {
+    const notSignedInHint = 'The grok CLI is not signed in for the worker shell.';
+    const modelUnavailableHint = 'The grok CLI rejected the worker model.';
+    const providerCases = [
+      {
+        code: 'grok_not_signed_in',
+        hint: notSignedInHint,
+        otherHint: modelUnavailableHint,
+        actions: ['`grok login`', 'XAI_API_KEY', 'then run omc team again'],
+      },
+      {
+        code: 'grok_model_unavailable',
+        hint: modelUnavailableHint,
+        otherHint: notSignedInHint,
+        actions: ['`grok models`', 'OMC_EXTERNAL_MODELS_DEFAULT_GROK_MODEL', 'OMC_GROK_DEFAULT_MODEL'],
+      },
+    ] as const;
+
+    const stderrLines = (): string[] => errorSpy.mock.calls.map((call: unknown[]) => call.map(String).join(' '));
+    const countLinesContaining = (needle: string): number =>
+      stderrLines().filter((line) => line.includes(needle)).length;
+
+    const incompleteStart = (startupFailures: Array<Record<string, string>>) => ({
+      teamName: 'fix-the-bug',
+      sessionName: 'team-session',
+      instanceId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+      config: { worker_count: startupFailures.length },
+      startupFailures,
+    });
+
+    describe.each(providerCases)('$code', ({ code, hint, otherHint, actions }) => {
+      it('prints the thrown provider error and its fix hint once, then fails the start', async () => {
+        const message = `worker_start_provider_failed:worker-1:%5:abcdef012345 provider_error=${code}`;
+        runtimeV2Mocks.startTeamV2.mockRejectedValueOnce(new Error(message));
+        const { teamCommand } = await import('../team.js');
+
+        await teamCommand(['1:grok', 'reply with exactly: PONG']);
+
+        expect(errorSpy).toHaveBeenCalledWith(message);
+        expect(countLinesContaining(hint)).toBe(1);
+        const stderr = stderrLines().join('\n');
+        for (const action of actions) expect(stderr).toContain(action);
+        expect(stderr).not.toContain(otherHint);
+        expect(logSpy.mock.calls.flat().join('\n')).not.toContain('Team started:');
+        expect(process.exitCode).toBe(1);
+      });
+
+      it('finds the code in a thrown error that wraps the provider failure', async () => {
+        runtimeV2Mocks.startTeamV2.mockRejectedValueOnce(
+          new Error(`team_start_failed: worker_start_provider_failed:worker-2:%7:0123456789ab provider_error=${code}`),
+        );
+        const { teamCommand } = await import('../team.js');
+
+        await teamCommand(['2:grok', 'reply with exactly: PONG']);
+
+        expect(countLinesContaining(hint)).toBe(1);
+        expect(process.exitCode).toBe(1);
+      });
+
+      it('prints a provider_error diagnostic per failed worker and its fix hint once', async () => {
+        runtimeV2Mocks.startTeamV2.mockResolvedValueOnce(incompleteStart([
+          { worker: 'worker-1', reason: `worker_startup_not_ready:provider_exited:${code}`, providerError: code },
+          { worker: 'worker-2', reason: `worker_startup_not_ready:provider_exited:${code}`, providerError: code },
+        ]));
+        const { teamCommand } = await import('../team.js');
+
+        await teamCommand(['2:grok', 'reply with exactly: PONG']);
+
+        const stderr = stderrLines().join('\n');
+        expect(stderr).toContain('Team start incomplete: fix-the-bug');
+        expect(stderr).toContain(
+          `startup_failure worker=worker-1 reason=worker_startup_not_ready:provider_exited:${code} provider_error=${code}`,
+        );
+        expect(stderr).toContain(
+          `startup_failure worker=worker-2 reason=worker_startup_not_ready:provider_exited:${code} provider_error=${code}`,
+        );
+        expect(countLinesContaining(hint)).toBe(1);
+        for (const action of actions) expect(stderr).toContain(action);
+        expect(stderr).not.toContain(otherHint);
+        expect(logSpy.mock.calls.flat().join('\n')).not.toContain('Team started:');
+        expect(process.exitCode).toBe(1);
+      });
+    });
+
+    it('prints one hint per distinct provider error code across startup failures', async () => {
+      runtimeV2Mocks.startTeamV2.mockResolvedValueOnce(incompleteStart([
+        { worker: 'worker-1', reason: 'worker_startup_not_ready:provider_exited:grok_not_signed_in', providerError: 'grok_not_signed_in' },
+        { worker: 'worker-2', reason: 'worker_startup_not_ready:provider_exited:grok_model_unavailable', providerError: 'grok_model_unavailable' },
+        { worker: 'worker-3', reason: 'worker_startup_not_ready:provider_exited:grok_not_signed_in', providerError: 'grok_not_signed_in' },
+        { worker: 'worker-4', reason: 'worker_startup_evidence_missing' },
+      ]));
+      const { teamCommand } = await import('../team.js');
+
+      await teamCommand(['4:grok', 'reply with exactly: PONG']);
+
+      expect(countLinesContaining(notSignedInHint)).toBe(1);
+      expect(countLinesContaining(modelUnavailableHint)).toBe(1);
+      expect(stderrLines()).toContain('startup_failure worker=worker-4 reason=worker_startup_evidence_missing');
+      expect(process.exitCode).toBe(1);
+    });
+
+    it('prints no provider hint when startup failures carry no provider error', async () => {
+      runtimeV2Mocks.startTeamV2.mockResolvedValueOnce(incompleteStart([
+        { worker: 'worker-1', reason: 'worker_startup_evidence_missing' },
+      ]));
+      const { teamCommand } = await import('../team.js');
+
+      await teamCommand(['1:grok', 'reply with exactly: PONG']);
+
+      const stderr = stderrLines().join('\n');
+      expect(stderr).toContain('startup_failure worker=worker-1 reason=worker_startup_evidence_missing');
+      expect(stderr).not.toContain('provider_error=');
+      expect(stderr).not.toContain(notSignedInHint);
+      expect(stderr).not.toContain(modelUnavailableHint);
+      expect(process.exitCode).toBe(1);
+    });
+
+    it('prints no provider hint when a thrown startup error carries no provider error', async () => {
+      const message = 'worker_start_provider_failed:worker-1:%5:abcdef012345';
+      runtimeV2Mocks.startTeamV2.mockRejectedValueOnce(new Error(message));
+      const { teamCommand } = await import('../team.js');
+
+      await teamCommand(['1:grok', 'reply with exactly: PONG']);
+
+      expect(errorSpy).toHaveBeenCalledWith(message);
+      const stderr = stderrLines().join('\n');
+      expect(stderr).not.toContain(notSignedInHint);
+      expect(stderr).not.toContain(modelUnavailableHint);
+      expect(process.exitCode).toBe(1);
+    });
+
+    it('prints no provider hint for an unknown provider error code', async () => {
+      runtimeV2Mocks.startTeamV2.mockResolvedValueOnce(incompleteStart([
+        { worker: 'worker-1', reason: 'worker_startup_not_ready:provider_exited:grok_unknown', providerError: 'grok_unknown' },
+      ]));
+      const { teamCommand } = await import('../team.js');
+
+      await teamCommand(['1:grok', 'reply with exactly: PONG']);
+
+      const stderr = stderrLines().join('\n');
+      expect(stderr).toContain(
+        'startup_failure worker=worker-1 reason=worker_startup_not_ready:provider_exited:grok_unknown provider_error=grok_unknown',
+      );
+      expect(stderr).not.toContain(notSignedInHint);
+      expect(stderr).not.toContain(modelUnavailableHint);
+      expect(process.exitCode).toBe(1);
+    });
+  });
+
   it('routes `N:executor` through claude agent types plus executor worker roles', async () => {
     const { teamCommand } = await import('../team.js');
 

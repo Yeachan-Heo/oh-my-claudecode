@@ -4,7 +4,8 @@
 // recreates a path under /dev: a deleted or replaced /dev/null breaks the whole machine. Redirects to /dev/null, /dev/zero, /dev/full,
 // /dev/random, /dev/urandom, /dev/stdout, /dev/stderr, /dev/tty, /dev/fd/N, /dev/tcp/... and /dev/udp/..., reads from /dev and /dev as
 // the source of cp, install and ln stay allowed (/dev/stdin, other terminals and serial ports are refused: a write can reach something real).
-// It reads the tokens of tokenizeBash. Every function is fail-open at the call site: the hook catches anything thrown.
+// It reads the tokens of tokenizeBash. A text the tokenizer cannot read to its end (a nest past MAX_NESTING, an ambiguous arithmetic end, or an
+// ambiguous here-document delimiter), and a nested shell text that it cannot read to its end, is refused whole, as the git guard refuses it. An unquoted ${...} with a '<(' or '>(' in it is one of these ambiguous ends, labelled as the arithmetic one. A redirection operator that a backslash-newline splits is refused with the delimiter label. Every function is fail-open at the call site: the hook catches anything thrown.
 //
 // Recognized: every simple command of a list (; && || | |& & newline), ( ) { } $( ) ` ` <( ), bash -c and sh -c (any shell, -lc too),
 // eval with literal arguments, a script given to a shell as here-document or here-string, ssh with a remote command, and the
@@ -31,6 +32,7 @@
 import { lstatSync, realpathSync, statSync } from 'node:fs';
 import { posix } from 'node:path';
 import { tokenizeBash } from './shell-checks.mjs'; // import cycle: tokenizeBash is only called at run time, never while the modules load
+import { DEV_WRAPPERS, wrapperTakesValue } from './shell-wrappers.mjs';
 
 export const DEV_GUARD_CLASS = 'dev-path';
 export const DEV_FILE_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit']);
@@ -207,15 +209,6 @@ function changesLinkItself(opts, name) {
   return itself;
 }
 
-// Wrappers: options with a value (a long option with its value in the next argument too), and how many operands to skip before the wrapped
-// command (timeout: the duration). env -S TEXT and env --split-string=TEXT are handled in devUnwrap.
-const DEV_WRAPPERS = {
-  sudo: { val: ['-u', '-g', '-h', '-p', '-C', '-D', '-R', '-T', '-U', '-r', '-t', '--user', '--group', '--host', '--prompt', '--close-from', '--chdir', '--chroot', '--role', '--type', '--other-user', '--command-timeout'], assign: true },
-  doas: { val: ['-u', '-C'] }, env: { val: ['-u', '-C', '-S', '-a', '--unset', '--chdir', '--argv0'], assign: true }, command: { val: [] }, builtin: { val: [] }, busybox: { val: [] },
-  exec: { val: ['-a'] }, nice: { val: ['-n', '--adjustment'] }, ionice: { val: ['-c', '-n', '-p', '-P', '-u', '--class', '--classdata', '--pid', '--pgid', '--uid'] }, nohup: { val: [] },
-  timeout: { val: ['-s', '--signal', '-k', '--kill-after'], skip: 1 }, stdbuf: { val: ['-i', '-o', '-e', '--input', '--output', '--error'] }, setsid: { val: [] }, time: { val: ['-f', '-o', '--format', '--output'] }, coproc: { val: [] },
-  xargs: { val: ['-n', '-I', '-L', '-P', '-d', '-E', '-s', '-a', '--max-args', '--max-procs', '--delimiter', '--max-chars', '--arg-file', '--process-slot-var'], opt: 'lei' }, // opt: -l, -e and -i (and their long forms) take an attached value only, so the rest of a cluster after them is that value
-};
 const DEV_GROUP_OPEN = new Set(['{', 'if', 'while', 'until', 'for', 'case']);
 const DEV_GROUP_CLOSE = new Set(['}', 'fi', 'done', 'esac']);
 const DEV_OPENERS = new Set(['{', 'if', 'while', 'until']); // the words that may follow a pipe and open a command list
@@ -226,10 +219,6 @@ const isAssignment = (value) => /^[A-Za-z_][A-Za-z0-9_]*=/.test(value);
 // The text of env -S as the shell parser should read it: env turns a backslash and underscore into a separator of arguments (inside quotes
 // the blank stays in its argument, which the parser keeps in one word as well, so the quotes need no tracking).
 const envSplitText = (text) => text.replace(/\\(.)/gs, (pair, c) => (c === '_' ? ' ' : pair));
-
-// A long option of a wrapper written as a prefix takes its value in the next word too (measured: env --unse, nice --a, timeout --s, stdbuf --o and xargs --process
-// do); a prefix that two options share makes the tool stop with an error, so it does not matter how it is read.
-const wrapperTakesValue = (val, a) => val.includes(a) || (a.startsWith('--') && a.length > 2 && !a.includes('=') && val.some((v) => v.startsWith(a)));
 
 // [name, ...args] without leading keywords, assignments and wrappers: { name, args, xargs, replace }, or null when nothing is left.
 // xargs: the command is fed by a pipe; replace: the replace string of xargs -I, -i or --replace. env -S TEXT is a command line of its own: it
@@ -284,7 +273,9 @@ function devUnwrap(values, keywords = new Set()) { // keywords: indexes of the w
     if (chdir !== undefined) dir = devWrapperDir(chdir, dir);
     if (split !== undefined) {
       const text = envSplitText(split);
-      const words = tokenizeBash(text).tokens.filter((t) => t.type === 'word').map(devWordText);
+      const parsed = tokenizeBash(text);
+      // a text the tokenizer cannot read to its end is not split here: it has no words, so it goes on as eval, whose text the guard refuses
+      const words = unreadLabel(parsed) ? [] : parsed.tokens.filter((t) => t.type === 'word').map(devWordText);
       if (words[0]?.startsWith('-') || words[0] === 'time') { values = ['env', ...words, ...values.slice(i)]; at = 0; continue; } // env reads the words again as its own options, then assignments, then the command; time is a program to it, not the keyword of the shell
       return { name: 'eval', args: [text, ...values.slice(i)], xargs, replace, dir };
     }
@@ -600,7 +591,13 @@ function devExtraCommand(name, args) {
   return undefined;
 }
 
-const shellOf = (text, depth) => { const t = tokenizeBash(text); return devScanTokens(t.tokens, t.heredocs, depth + 1) ?? devScanHeredocs(t.heredocs, depth + 1); };
+// The text of a shell (bash -c, eval, ssh, a here-document fed to a shell). A text the tokenizer cannot read to its end is refused whole.
+const shellOf = (text, depth) => {
+  const t = tokenizeBash(text);
+  const label = unreadLabel(t);
+  if (label) return { what: label, unread: true };
+  return devScanTokens(t.tokens, t.heredocs, depth + 1) ?? devScanHeredocs(t.heredocs, depth + 1);
+};
 
 // A finding { what, path } when the command `name args` changes a path under /dev; fed: scripts fed to it on stdin.
 function devCommand(name, args, fed, depth) {
@@ -664,7 +661,7 @@ function devCommand(name, args, fed, depth) {
         while (end < args.length && args[end] !== ';' && args[end] !== '+') end++;
         const inner = devUnwrap(args.slice(k + 1, end).map((x) => (start ? x.split('{}').join(start) : x)));
         const found = inner && devCommand(inner.name, inner.args, [], depth);
-        if (found) return { what: `find -exec ${inner.name}`, path: found.path };
+        if (found) return found.unread ? found : { what: `find -exec ${inner.name}`, path: found.path };
         k = end;
       }
     }
@@ -672,7 +669,12 @@ function devCommand(name, args, fed, depth) {
   }
   const nests = name === 'eval' || name === 'ssh' || name === 'su' || name === 'runuser' || name === 'flock' || DEV_SHELLS.has(name);
   if (!nests) return null;
-  if (depth >= DEV_MAX_DEPTH) return devMentions(tokenizeBash(args.join(' ')).tokens) ? { what: `${name} (nested too deep to inspect)`, path: '/dev' } : null; // beyond the depth limit a visible /dev path is refused, anything else passes
+  if (depth >= DEV_MAX_DEPTH) { // beyond the depth limit a visible /dev path is refused, and so is a text the tokenizer cannot read to its end; anything else passes
+    const t = tokenizeBash(args.join(' '));
+    const label = unreadLabel(t);
+    if (label) return { what: label, unread: true };
+    return devMentions(t.tokens) ? { what: `${name} (nested too deep to inspect)`, path: '/dev' } : null;
+  }
   if (name === 'eval') { const text = (args[0] === '--' ? args.slice(1) : args).join(' '); return text ? shellOf(text, depth) : null; } // -- ends the options of the builtin
   if (name === 'su' || name === 'runuser' || name === 'flock') {
     const { values } = splitArgs(args, ['-c', '--command']);
@@ -851,9 +853,25 @@ function devScanHeredocs(heredocs, depth) {
   return null;
 }
 
-// A finding { what, path } for the command text, or null.
+// A finding { what, path } for the command text, or null. A text the tokenizer cannot read to its end is a finding with unread: true.
 export function findDevPathChange(tokenized) {
+  const label = unreadLabel(tokenized);
+  if (label) return { what: label, unread: true };
   return devScanTokens(tokenized.tokens, tokenized.heredocs, 0) ?? devScanHeredocs(tokenized.heredocs, 0);
+}
+
+// The label of a text the tokenizer cannot read to its end, the labels of the git guard: a nest past MAX_NESTING, or an arithmetic end that bash
+// may read two ways or cannot end, or a here-document delimiter whose ANSI-C escapes do not decode (what: '<<'). Such a text is refused
+// whole: the part the tokenizer did not read may hold a write under /dev. A redirection operator that a backslash-newline splits is refused with the delimiter label.
+function unreadLabel(parsed) {
+  const e = parsed.errors.find((x) => x.kind === 'too-deep' || x.kind === 'ambiguous');
+  if (!e) return null;
+  if (e.kind === 'too-deep') return 'nest too deep to inspect';
+  return e.what === '<<' ? 'ambiguous here-document delimiter to inspect' : 'ambiguous arithmetic end to inspect';
+}
+
+function unreadReason(label) {
+  return `Blocked: ${label}. The guard cannot read this text to its end, so it cannot tell whether a command in the part it did not read changes a path under /dev. Split the command into shorter commands, or write the script to a file and run it with a short command.`;
 }
 
 // repair: the probe state when the command is the repair recipe (then the refusal says why the exception does not apply).
@@ -903,5 +921,5 @@ export function checkBashDevPath(text, tokenized, { platform = process.platform,
   }
   if (!devHit) return { checks, denial: '' };
   checks.push(DEV_GUARD_CLASS);
-  return { checks, denial: devReason(devHit.what, devHit.path, repair) };
+  return { checks, denial: devHit.unread ? unreadReason(devHit.what) : devReason(devHit.what, devHit.path, repair) };
 }

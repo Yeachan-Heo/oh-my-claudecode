@@ -1,10 +1,13 @@
 #!/usr/bin/env node
 
 /**
- * SessionStart Hook: Project Memory Detection
- * Auto-detects project environment and injects context
+ * SessionStart: project memory rescan.
+ * Auto-detects the project environment and saves it to project memory.
+ *
+ * session-start.mjs runs rescanProjectMemory as an advisory child step; the CLI entry below runs the same rescan as a standalone hook.
  */
 
+import { realpathSync } from 'fs';
 import { dirname, join } from 'path';
 import { fileURLToPath, pathToFileURL } from 'url';
 
@@ -35,14 +38,27 @@ try {
   });
 }
 
-// Dynamic import of project memory module (prevents crash if dist is missing, see issue #362)
-let registerProjectMemoryContext;
-try {
-  const mod = await import(pathToFileURL(join(getRuntimeBaseDir(), 'dist', 'hooks', 'project-memory', 'index.js')).href);
-  registerProjectMemoryContext = mod.registerProjectMemoryContext;
-} catch {
-  // dist not built or missing - skip project memory detection silently
-  registerProjectMemoryContext = null;
+// Rescans the project and saves its memory. The dist module is imported on demand: with dist missing the rescan is skipped
+// silently (see issue #362).
+export async function rescanProjectMemory(sessionId, directory, deadline = Infinity) {
+  let registerProjectMemoryContext = null;
+  try {
+    const mod = await import(pathToFileURL(join(getRuntimeBaseDir(), 'dist', 'hooks', 'project-memory', 'index.js')).href);
+    registerProjectMemoryContext = mod.registerProjectMemoryContext;
+  } catch {
+    // dist not built or missing - skip the rescan silently
+  }
+  if (registerProjectMemoryContext && Date.now() < deadline) {
+    await registerProjectMemoryContext(sessionId, directory, deadline);
+  }
+}
+
+function isCliEntry() {
+  try {
+    return process.argv[1] !== undefined && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url);
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -58,10 +74,7 @@ async function main() {
     const directory = data.cwd || data.directory || process.cwd();
     const sessionId = data.session_id || data.sessionId || '';
 
-    // Register project memory context (skip if module unavailable)
-    if (registerProjectMemoryContext) {
-      await registerProjectMemoryContext(sessionId, directory);
-    }
+    await rescanProjectMemory(sessionId, directory);
 
     // Return success (context registered via contextCollector, not returned here)
     console.log(JSON.stringify({
@@ -77,4 +90,4 @@ async function main() {
   }
 }
 
-main();
+if (isCliEntry()) main();

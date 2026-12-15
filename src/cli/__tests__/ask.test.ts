@@ -154,6 +154,7 @@ function writeSpawnSyncCapturePrelude(dir: string): string {
       "      shell: options.shell ?? false,",
       "      encoding: options.encoding ?? null,",
       "      stdio: options.stdio ?? null,",
+      "      windowsHide: options.windowsHide ?? false,",
       "      input: options.input ?? null,",
       '      env: {',
       "        CLAUDECODE: options.env?.CLAUDECODE ?? null,",
@@ -223,6 +224,7 @@ function writeSpawnSyncCapturePreludeNative(dir: string): string {
       "      shell: options.shell ?? false,",
       "      encoding: options.encoding ?? null,",
       "      stdio: options.stdio ?? null,",
+      "      windowsHide: options.windowsHide ?? false,",
       "      input: options.input ?? null,",
       "      timeout: options.timeout ?? null,",
       "      killSignal: options.killSignal ?? null,",
@@ -870,12 +872,12 @@ describe('run-provider-advisor script contract', () => {
       expect(calls[0]).toMatchObject({
         command: 'codex',
         args: ['--version'],
-        options: { shell: true, encoding: 'utf8', stdio: 'ignore', input: null },
+        options: { shell: true, encoding: 'utf8', stdio: 'ignore', input: null, windowsHide: true },
       });
       expect(calls[1]).toMatchObject({
         command: 'codex',
         args: ['exec', '--dangerously-bypass-approvals-and-sandbox', '-'],
-        options: { shell: true, encoding: 'utf8', stdio: null, input: 'windows cmd support 你好' },
+        options: { shell: true, encoding: 'utf8', stdio: null, input: 'windows cmd support 你好', windowsHide: true },
       });
     } finally {
       rmSync(wd, { recursive: true, force: true });

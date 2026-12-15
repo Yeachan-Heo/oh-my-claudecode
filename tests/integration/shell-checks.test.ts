@@ -283,6 +283,14 @@ describe('shell checks: tokenizer', () => {
       expect(ms, `${label}: ${Math.round(ms)} ms`).toBeLessThan(2000);
     }
     expect(lib.tokenizeBash('$('.repeat(15000)).errors.some((e: { kind: string }) => e.kind === 'too-deep')).toBe(true);
+    // Closed groups of quotes and substitutions, nested: each level lexes its text once, so the input stays fast and the result is too-deep.
+    // Each level takes two nesting levels (the quotes and the substitution in them; the array group itself takes none), so 40 levels pass the limit.
+    let nested = 'x=("a")';
+    for (let k = 0; k < 40; k++) nested = `x=("$(${nested})")`;
+    const started = process.hrtime.bigint();
+    const t = lib.tokenizeBash(nested);
+    expect(Number(process.hrtime.bigint() - started) / 1e6).toBeLessThan(2000);
+    expect(t.errors.some((e: { kind: string }) => e.kind === 'too-deep')).toBe(true);
   });
 });
 
@@ -292,6 +300,13 @@ describe('shell checks: helpers', () => {
     const no = ['\\t', '\\n', '\\\\r', '\\xd0', '\\x0', '\\0', 'r'];
     for (const text of yes) expect(lib.ansiProducesCarriageReturn(text), text).toBe(true);
     for (const text of no) expect(lib.ansiProducesCarriageReturn(text), text).toBe(false);
+  });
+
+  it('does not extend the carriage-return refusal to array assignments, extglob groups or arithmetic expansions (not measured on Git Bash)', () => {
+    // The measured forms are the substitutions and parameters of double quotes. A $'\r' inside a group or an arithmetic expansion is not refused.
+    expect(lib.findCrParserBug('echo "$(a) $(b a=($\'\\r\'))"')).toBeNull();
+    expect(lib.findCrParserBug('echo "$(a) $(b a=(x))"')).toBeNull();
+    expect(lib.findCrParserBug('echo "$(a) $(b $(( $(printf $\'\\r\') )))"')).toBeNull();
   });
 
   it('masks secrets and keeps ordinary paths', () => {
@@ -374,5 +389,60 @@ describe.skipIf(!bashPath)('shell checks: bash -n handling', () => {
     const short = 'echo "unclosed';
     expect(lib.checkBashCommand(short, { platform: 'win32', bashPath, timeoutMs: 15000 }).decision).toBe('allow');
     expect(lib.checkBashCommand(short, { platform: 'linux', bashPath, timeoutMs: 15000 }).decision).toBe('deny');
+  });
+});
+
+// A text the tokenizer cannot read to its end (a nest past the limit, or an ambiguous arithmetic end) is refused by the /dev guard that the shell
+// checks run, so a /dev/null removal after it is not missed. No case runs bash; the state of /dev/null is a stub.
+describe('shell checks: a text the tokenizer cannot read to its end is refused', () => {
+  const check = (command: string) => lib.checkBashCommand(command, { platform: 'linux', syntax: false, env: {}, devNullProbe: () => 'healthy' });
+  const arrayNest = (levels: number) => `a=(${'$('.repeat(levels)}x${')'.repeat(levels)})`;
+
+  it('reads 64 nested substitutions in an array assignment, so the /dev/null removal after them is denied', () => {
+    expect(lib.tokenizeBash(arrayNest(64)).errors).toEqual([]);
+    const result = check(`${arrayNest(64)} ; rm -f /dev/null`);
+    expect(result).toMatchObject({ decision: 'deny', checks: ['dev-path'] });
+    expect(result.reason).not.toContain('nest too deep to inspect');
+  });
+
+  it('refuses a nest past the limit whatever comes after it', () => {
+    expect(lib.tokenizeBash(arrayNest(65)).errors.some((e: { kind: string }) => e.kind === 'too-deep')).toBe(true);
+    expect(check(`${arrayNest(65)} ; rm -f /dev/null`).reason).toContain('nest too deep to inspect');
+    expect(check(`${arrayNest(65)} ; ls`).decision).toBe('deny');
+  });
+
+  it('refuses an ambiguous arithmetic end, so the /dev/null removal after it is not missed', () => {
+    const result = check('echo $((1+\\\n2)); rm -f /dev/null');
+    expect(result).toMatchObject({ decision: 'deny', checks: ['dev-path'] });
+    expect(result.reason).toContain('ambiguous arithmetic end to inspect');
+  });
+
+  it('refuses an ANSI-C word with structure in a quoted operand, so the /dev/null removal after it is not missed', () => {
+    const result = check('echo "${x:-$\'a$b\'}"; rm -f /dev/null');
+    expect(result).toMatchObject({ decision: 'deny', checks: ['dev-path'] });
+    expect(result.reason).toContain('ambiguous arithmetic end to inspect');
+  });
+
+  it('refuses a here-document whose backslash-newline joins the body into the closing line, so the /dev/null removal after it is not missed', () => {
+    // 'EO\' and 'F' join into EOF for bash, so bash and this reader end the body on different lines: the text is ambiguous.
+    const result = check('cat <<EOF\nEO\\\nF\nhi\nEOF\nrm -f /dev/null');
+    expect(result.decision).toBe('deny');
+    expect(result.checks).toContain('dev-path');
+    expect(result.reason).toContain('ambiguous here-document delimiter to inspect');
+  });
+
+  it('refuses a $( ) here-document whose closing line a backslash-newline joins, before bash -n can pass it', () => {
+    // bash joins 'EO\' and 'F)' into 'EOF)' and closes the $( ); this reader reads the raw 'F)' and the joined 'EOF)', so the readings differ.
+    const text = 'x=$(cat <<EOF\nEO\\\nF)\nrm -f /dev/null';
+    const result = lib.checkBashCommand(text, { platform: 'linux', syntax: true, env: {}, devNullProbe: () => 'healthy' });
+    // the /dev check runs before bash -n and denies, so bash -n is not run and the denial does not depend on what it would say
+    expect(result).toMatchObject({ decision: 'deny', checks: ['dev-path'] });
+    expect(result.syntax).toEqual({ ran: false, reason: 'not-needed' });
+    expect(result.reason).toContain('ambiguous here-document delimiter to inspect');
+  });
+
+  it('allows the ordinary commands of the same shapes', () => {
+    expect(check('echo $((1+2)); ls')).toMatchObject({ decision: 'allow', checks: [] });
+    expect(check(`${arrayNest(63)} ; ls`).decision).toBe('allow');
   });
 });

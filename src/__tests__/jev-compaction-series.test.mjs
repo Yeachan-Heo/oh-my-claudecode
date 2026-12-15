@@ -122,6 +122,31 @@ describe('series of traces: what is a series', () => {
     expect(run.stats.tools).toEqual({ Read: 1 });
   });
 
+  it('counts calls by tool name as plain keys: __proto__, constructor, toString and hasOwnProperty are tools of their own, in the statistics and in the item sent to the model', async () => {
+    const protoBefore = Object.getOwnPropertyNames(Object.prototype).sort();
+    const cfg = await configOf({ OMC_JEV_COMPACT_BLOCKS: 'active' });
+    // call(n) is a Read trace; the tool name is replaced in each line.
+    const text = ['__proto__', 'constructor', 'toString', 'hasOwnProperty', 'constructor'].map((tool, n) => call(n + 1).replace('Read', tool)).join('\n');
+    const [run] = seriesRuns(text);
+    expect(run.stats.traces).toBe(5);
+    expect(Object.hasOwn(run.stats.tools, '__proto__')).toBe(true);
+    expect(run.stats.tools['__proto__']).toBe(1);
+    expect(run.stats.tools.constructor).toBe(2);
+    expect(run.stats.tools.toString).toBe(1);
+    expect(run.stats.tools.hasOwnProperty).toBe(1);
+
+    const messages = conversation([text]);
+    const items = seriesItems(cfg, messages, seriesContext(cfg, messages, apiOf(messages), messages.length), SESSION);
+    expect(items).toHaveLength(1);
+    const tools = items[0].f2.tools;
+    expect(Object.hasOwn(tools, '__proto__')).toBe(true);
+    expect(tools['__proto__']).toBe(1);
+    expect(tools.constructor).toBe(2);
+    expect(tools.toString).toBe(1);
+    expect(tools.hasOwnProperty).toBe(1);
+    expect(Object.getOwnPropertyNames(Object.prototype).sort()).toEqual(protoBefore);
+  });
+
   it('in a direct reply the traces of a reply and of an agent message stay and part the series, calls still merge', () => {
     const text = `${call(1)}\n${call(2)}\n${reply(3)}\n${call(4)}\n${agent(5)}\n${call(6)}\n${call(7)}\n${call(8)}`;
     expect(seriesRuns(text, true).map((r) => r.stats.traces)).toEqual([2, 3]);

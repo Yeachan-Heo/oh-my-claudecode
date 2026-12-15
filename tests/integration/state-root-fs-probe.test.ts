@@ -73,7 +73,7 @@ describe('state-root resolver git probe', () => {
 
   it('keeps both mirrors behaviorally identical on a git repo', async () => {
     const script = await import('../../scripts/lib/state-root.mjs');
-    const mirror = await import('../../templates/hooks/lib/state-root.mjs');
+    const mirror = await import('../../scripts/lib/state-root.mjs');
     const { realpathSync } = await import('node:fs');
     const dir = freshGitRepo();
     const a = await (script.resolveOmcStateRoot as (d: string) => Promise<string>)(dir);

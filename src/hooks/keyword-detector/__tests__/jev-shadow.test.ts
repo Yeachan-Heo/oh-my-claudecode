@@ -10,6 +10,7 @@ import type { JevAnswer, JevResponse } from '../../jev/index.js';
 const ENV_KEYS = [
   'TYPESAFE_API_KEY',
   'OMC_JEV',
+  'OMC_JEV_PROFILE',
   'OMC_JEV_TIMEOUT_MS',
   'OMC_JEV_MAX_REQUESTS',
   'OMC_JEV_EXCERPT_CHARS',
@@ -69,7 +70,7 @@ async function waitForLogLines(count: number): Promise<string[]> {
 }
 
 describe('keyword-detector shadow judgment points', () => {
-  it('with a key set, a fixture prompt produces two shadow log lines with both twin and jev answers', async () => {
+  it('with a key set, retired intent writes no shadow line and makes no call; skill-trigger still logs', async () => {
     process.env.TYPESAFE_API_KEY = 'test-key-123';
     process.env.OMC_JEV = 'skill-trigger,intent';
     const trigger = stubFetch({ choice: 'autopilot', confidence: 0.8 });
@@ -79,9 +80,10 @@ describe('keyword-detector shadow judgment points', () => {
     const intentResult = await recordIntentShadow(INTENT_PROMPT, intent.fetchFn);
 
     expect(triggerResult).toEqual({ answer: ['ralph'], source: 'twin', mode: 'shadow' });
-    expect(intentResult).toEqual({ answer: true, source: 'twin', mode: 'shadow' });
+    expect(intentResult).toEqual({ answer: true, source: 'twin', mode: 'off' });
+    expect(intent.calls).toHaveLength(0);
 
-    const lines = await waitForLogLines(2);
+    const lines = await waitForLogLines(1);
     const entries = lines.map((line) => JSON.parse(line) as Record<string, unknown>);
     const byPoint = new Map(entries.map((entry) => [entry.point, entry]));
 
@@ -91,12 +93,7 @@ describe('keyword-detector shadow judgment points', () => {
       heuristic: 'ralph',
       jev: { type: 'choice', choice: 'autopilot', confidence: 0.8 },
     });
-    expect(byPoint.get('intent')).toMatchObject({
-      mode: 'shadow',
-      state: { prompt: INTENT_PROMPT, mode_name: 'intent' },
-      heuristic: true,
-      jev: { type: 'noul', noul: false, confidence: 0.7 },
-    });
+    expect(byPoint.has('intent')).toBe(false);
   });
 
   it('without a key, zero fetch calls and the twin answer is unchanged', async () => {
@@ -167,7 +164,7 @@ describe('keyword-detector shadow judgment points', () => {
     const trigger = stubFetch({ choice: 'none' });
 
     const result = await recordSkillTriggerShadow('/team fix the regression', trigger.fetchFn);
-    expect(result.answer[0]).toBe('team');
+    expect(result.answer?.[0]).toBe('team');
 
     const lines = await waitForLogLines(1);
     const entry = JSON.parse(lines[0]!) as Record<string, unknown>;
@@ -175,20 +172,48 @@ describe('keyword-detector shadow judgment points', () => {
   });
 });
 
-describe('keyword-detector intent point in active mode', () => {
-  // The API returns noul as the probability of "yes". Each prompt is picked so
-  // that the twin says the opposite of Jev, which shows that Jev decided.
-  it.each([
-    { noul: 0.92, prompt: PROMPT, expected: true },
-    { noul: 0.08, prompt: INTENT_PROMPT, expected: false },
-  ])('reads a noul probability of $noul as $expected', async ({ noul, prompt, expected }) => {
+describe('keyword-detector retired intent point', () => {
+  beforeEach(() => {
     process.env.TYPESAFE_API_KEY = 'test-key-123';
+  });
+
+  it('ignores OMC_JEV=intent:active: no Jev call, twin answer, mode off', async () => {
     process.env.OMC_JEV = 'intent:active';
-    const intent = stubFetch({ noul, confidence: 0.9 });
+    const intent = stubFetch({ noul: true, confidence: 0.9 });
 
-    const result = await recordIntentShadow(prompt, intent.fetchFn);
+    const result = await recordIntentShadow(INTENT_PROMPT, intent.fetchFn);
 
-    expect(result).toEqual({ answer: expected, source: 'jev', mode: 'active' });
-    expect(intent.calls).toHaveLength(1);
+    expect(result).toEqual({ answer: true, source: 'twin', mode: 'off' });
+    expect(intent.calls).toHaveLength(0);
+  });
+});
+
+describe('keyword-detector skill-trigger point in active mode', () => {
+  // PROMPT's twin is ['ralph']; Jev's choice must decide the list, not the twin.
+  it.each([
+    ['autopilot', ['autopilot']],
+    ['none', []],
+    ['', []],
+  ])('maps the Jev choice %j to %j', async (choice, keywords) => {
+    process.env.TYPESAFE_API_KEY = 'test-key-123';
+    process.env.OMC_JEV = 'skill-trigger:active';
+    const trigger = stubFetch({ choice, confidence: 0.9 });
+
+    const result = await recordSkillTriggerShadow(PROMPT, trigger.fetchFn);
+
+    expect(result).toEqual({ answer: keywords, source: 'jev', mode: 'active' });
+  });
+
+  it.each([
+    ['a number', 42 as unknown as string],
+    ['missing', undefined],
+  ])('rejects an answer whose choice is %s: the answer is undefined, so the caller keeps its keywords', async (_label, choice) => {
+    process.env.TYPESAFE_API_KEY = 'test-key-123';
+    process.env.OMC_JEV = 'skill-trigger:active';
+    const trigger = stubFetch(choice === undefined ? { confidence: 0.9 } : { choice, confidence: 0.9 });
+
+    const result = await recordSkillTriggerShadow(PROMPT, trigger.fetchFn);
+
+    expect(result).toEqual({ answer: undefined, source: 'jev', mode: 'active' });
   });
 });

@@ -7,13 +7,13 @@
 import { appendFileSync, closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, truncateSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { basename, join, resolve } from 'node:path';
 import process from 'node:process';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath, URL } from 'node:url';
 import assert from 'node:assert/strict';
 import { afterAll, describe, it } from 'vitest';
-import { jevLogFiles, rotateJevLog } from '../../scripts/jev-resolve.mjs';
+import { jevLogFiles, jevLogGroups, rotateJevLog } from '../../scripts/jev-resolve.mjs';
 import {
   DEFAULT_HANDOFF_FILE, DEFAULT_LAUNCHER_COMMAND, DEFAULT_TAKEOVER_MARKER, HANDOFF_BLOCK_BYTES, LAUNCHER_ATTEMPT_LIMIT, LAUNCHER_IN_FLIGHT_MS,
   assessMode, handedOverText, handoffFileName, handoffModeTools, handoffStepBytes, handoffSteps, handoffWarnBytes,
@@ -112,6 +112,39 @@ describe('handoff module', () => {
     writeFileSync(join(rotated, 'sessions.jsonl'), JSON.stringify({ session_id: 's14', started_with: { model: 'sonnet', effort: 'high' } }) + '\n');
     assert.equal(successorUseLine({ sessionId: 's13', stateDir, env: { OMC_JEV_LOG_DIR: rotated } }), 'use opus low');
     assert.equal(successorUseLine({ sessionId: 's14', stateDir, env: { OMC_JEV_LOG_DIR: rotated } }), 'use sonnet high');
+  });
+
+  it('successor use line: the archives of one second are one group, and the row with the latest time wins whatever the process ID', () => {
+    const journal = tempDir();
+    const stateDir = join(journal, 'state');
+    const env = { OMC_JEV_LOG_DIR: journal };
+    // Process 9 holds the earlier row of s20 and the later one of s21; process 10, the larger ID, holds the reverse. s22 has a row
+    // without a time in 9 and a timed one in 10: the timed row wins.
+    writeFileSync(join(journal, 'sessions-20261101-120000-9.jsonl'), [
+      JSON.stringify({ ts: '2026-11-01T12:00:01.000Z', session_id: 's20', started_with: { model: 'opus', effort: 'low' } }),
+      JSON.stringify({ ts: '2026-11-01T12:00:06.000Z', session_id: 's21', started_with: { model: 'sonnet', effort: 'high' } }),
+      JSON.stringify({ session_id: 's22', started_with: { model: 'opus', effort: 'max' } }),
+    ].join('\n') + '\n');
+    writeFileSync(join(journal, 'sessions-20261101-120000-10.jsonl'), [
+      JSON.stringify({ ts: '2026-11-01T12:00:05.000Z', session_id: 's20', started_with: { model: 'haiku', effort: 'high' } }),
+      JSON.stringify({ ts: '2026-11-01T12:00:02.000Z', session_id: 's21', started_with: { model: 'opus', effort: 'low' } }),
+      JSON.stringify({ ts: '2026-11-01T12:00:03.000Z', session_id: 's22', started_with: { model: 'haiku', effort: 'low' } }),
+    ].join('\n') + '\n');
+    assert.equal(successorUseLine({ sessionId: 's20', stateDir, env }), 'use haiku high');
+    assert.equal(successorUseLine({ sessionId: 's21', stateDir, env }), 'use sonnet high');
+    assert.equal(successorUseLine({ sessionId: 's22', stateDir, env }), 'use haiku low');
+  });
+
+  it('successor use line: a row whose ts is not a string has no time, so a timed row wins over it even when that one is earlier', () => {
+    const journal = tempDir();
+    const stateDir = join(journal, 'state');
+    const env = { OMC_JEV_LOG_DIR: journal };
+    // The array holds a time that String() would read: as a time it would be the later row of s30.
+    writeFileSync(join(journal, 'sessions.jsonl'), [
+      JSON.stringify({ ts: ['2026-11-01T12:00:09.000Z'], session_id: 's30', started_with: { model: 'haiku', effort: 'low' } }),
+      JSON.stringify({ ts: '2026-11-01T12:00:01.000Z', session_id: 's30', started_with: { model: 'opus', effort: 'high' } }),
+    ].join('\n') + '\n');
+    assert.equal(successorUseLine({ sessionId: 's30', stateDir, env }), 'use opus high');
   });
 
   it('texts of the warning, the refusal and the handed-over denial, and the handoff steps', () => {
@@ -254,6 +287,27 @@ describe('handoff module', () => {
     assert.deepEqual(jevLogFiles(logDir, 'sessions', second + 999), [archive]);
     assert.deepEqual(jevLogFiles(logDir, 'sessions', second + 1000), []);
     assert.deepEqual(jevLogFiles(logDir, 'sessions', second), [archive]);
+  });
+
+  it('jevLogGroups: the live file alone, then one group per stamp, newest first, and the archives of one stamp together', () => {
+    const logDir = tempDir();
+    for (const name of [
+      'sessions.jsonl',
+      'sessions-20261101-120000-9.jsonl',
+      'sessions-20261101-120000-10.jsonl',
+      'sessions-20261101-120500-3.jsonl',
+      'sessions-20261031-235959-4.jsonl',
+      'sessions-20261101-120000-x.jsonl',
+    ]) writeFileSync(join(logDir, name), '');
+    // the order inside a group is not asserted: the name gives no time between the archives of one stamp
+    assert.deepEqual(jevLogGroups(logDir, 'sessions').map((group) => group.map((file) => basename(file)).sort()), [
+      ['sessions.jsonl'],
+      ['sessions-20261101-120500-3.jsonl'],
+      ['sessions-20261101-120000-10.jsonl', 'sessions-20261101-120000-9.jsonl'],
+      ['sessions-20261031-235959-4.jsonl'],
+    ]);
+    assert.equal(jevLogFiles(logDir, 'sessions').length, 5);
+    assert.equal(basename(jevLogFiles(logDir, 'sessions')[0]), 'sessions.jsonl');
   });
 
   it('the refusal text names why the launcher is refused', () => {
@@ -837,14 +891,29 @@ const HANDOFF_MODULE_URL = new URL('../../scripts/lib/jev-handoff.mjs', import.m
 // Runs overrideUltragoalDenial for the same session in `count` child processes that start together. The read of the handoff
 // state waits 40 ms in every child, so a check that is not held under a lock together with the update that follows it lets
 // every child see the state as it was before any of them recorded its attempt.
+// The state is read through its descriptor (readRegularFile), so the child keeps the path of each descriptor from its open, as the
+// p2 and lock-race preloads do; a read of the descriptor is a read of handoff.json.
 async function overrideInParallel(count, { handoffFile, stateDir, logs, sessionId, command }) {
   const script = `
     import fs from 'node:fs';
     import { syncBuiltinESMExports } from 'node:module';
+    const openSync = fs.openSync;
+    const closeSync = fs.closeSync;
     const read = fs.readFileSync;
-    fs.readFileSync = (path, ...rest) => {
-      const content = read(path, ...rest);
-      if (String(path).endsWith('handoff.json')) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 40);
+    const pathOf = new Map();
+    fs.openSync = function (file, ...rest) {
+      const fd = openSync.call(this, file, ...rest);
+      pathOf.set(fd, String(file));
+      return fd;
+    };
+    fs.closeSync = function (fd) {
+      pathOf.delete(fd);
+      return closeSync.call(this, fd);
+    };
+    fs.readFileSync = function (path, ...rest) {
+      const content = read.call(this, path, ...rest);
+      const file = typeof path === 'number' ? pathOf.get(path) : String(path);
+      if (file !== undefined && file.endsWith('handoff.json')) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 40);
       return content;
     };
     syncBuiltinESMExports();

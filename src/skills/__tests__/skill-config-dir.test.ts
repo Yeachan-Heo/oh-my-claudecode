@@ -142,15 +142,15 @@ describe('skill markdown prose must not use raw ~/.claude (Contract 6, issue #21
   // then lower the count here.
   const KNOWN_VIOLATION_BASELINE: Record<string, number> = {
     'skills/cancel/SKILL.md': 4,
-    'skills/configure-notifications/SKILL.md': 5,
-    'skills/hud/SKILL.md': 8,
+    'skills/configure-notifications/SKILL.md': 4,
+    'skills/hud/SKILL.md': 5,
     'skills/omc-doctor/SKILL.md': 7,
     'skills/omc-setup/SKILL.md': 5,
     'skills/omc-setup/phases/01-install-claude-md.md': 4,
     'skills/omc-setup/phases/02-configure.md': 3,
     'skills/omc-setup/phases/03-integrations.md': 3,
     'skills/skill/SKILL.md': 8,
-    'skills/team/SKILL.md': 6,
+    'skills/team/SKILL.md': 1,
   };
 
   it.each(ALL_FILES.map((f) => [f.replace(/.*skills\//, 'skills/'), f]))(

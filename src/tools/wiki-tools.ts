@@ -18,7 +18,8 @@ import {
   readIndex,
   deletePage,
   appendLog,
-  titleToSlug,
+  resolvePageFilename,
+  resolveStoredLinks,
 } from '../hooks/wiki/index.js';
 import { ingestKnowledge } from '../hooks/wiki/ingest.js';
 import { queryWiki } from '../hooks/wiki/query.js';
@@ -296,7 +297,7 @@ export const wikiAddTool: ToolDefinition<{
         };
       }
       const root = resolved.root;
-      const slug = titleToSlug(args.title);
+      const slug = resolvePageFilename(root, args.title);
 
       // Guard: reject if page already exists — use wiki_ingest to merge
       if (readPage(root, slug)) {
@@ -439,11 +440,12 @@ export const wikiReadTool: ToolDefinition<{
       }
 
       const fm = page.frontmatter;
+      const links = resolveStoredLinks(page, linked => readPage(root, linked));
       const header = [
         `## ${fm.title}`,
         `**Category:** ${fm.category} | **Confidence:** ${fm.confidence} | **Updated:** ${fm.updated}`,
         `**Tags:** ${fm.tags.join(', ')}`,
-        fm.links.length > 0 ? `**Links:** ${fm.links.join(', ')}` : '',
+        links.length > 0 ? `**Links:** ${links.join(', ')}` : '',
         fm.sources.length > 0 ? `**Sources:** ${fm.sources.join(', ')}` : '',
         '',
       ].filter(Boolean).join('\n');
