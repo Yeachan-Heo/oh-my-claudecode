@@ -50,6 +50,7 @@ export async function checkRateLimitStatus(): Promise<RateLimitStatus | null> {
     const result = await getUsage({
       clientVersion: readCachedClientVersion(),
       skipWarmCache: true,
+      refreshExpiredToken: true,
     });
 
     if (!result.rateLimits) {

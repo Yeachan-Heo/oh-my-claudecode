@@ -472,7 +472,6 @@ export async function render(
 
   if (enabledElements.activeSkills) {
     const skills = renderSkills(
-      context.ultrawork,
       context.ralph,
       (enabledElements.lastSkill ?? true) ? context.lastSkill : null,
     );

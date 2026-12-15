@@ -112,32 +112,6 @@ export interface ListStatesOptions {
 }
 
 /**
- * Options for cleanup operation
- */
-export interface CleanupOptions {
-  /** Maximum age in days for orphaned states */
-  maxAgeDays?: number;
-  /** Dry run - don't actually delete */
-  dryRun?: boolean;
-  /** Patterns to exclude from cleanup */
-  exclude?: string[];
-}
-
-/**
- * Result of cleanup operation
- */
-export interface CleanupResult {
-  /** Files that were deleted */
-  deleted: string[];
-  /** Files that would be deleted (dry run) */
-  wouldDelete?: string[];
-  /** Total space freed in bytes */
-  spaceFreed: number;
-  /** Errors encountered */
-  errors: Array<{ path: string; error: string }>;
-}
-
-/**
  * Generic state data structure
  */
 export type StateData = Record<string, unknown>;
