@@ -144,6 +144,7 @@ describe('keyword-detector.mjs mode-message dispatch', () => {
   // The platform handles ultrathink natively, so the hook adds no text for it on either detector.
   it.each([
     'ultrathink the race',
+    'think hard about the race',
     'think deeply about the race',
   ])('injects no text for the ultrathink keyword in "%s"', (prompt) => {
     for (const detectorPath of [SCRIPT_PATH, TEMPLATE_PATH]) {
@@ -1799,9 +1800,6 @@ const MAGIC_KEYWORD_CASES: Array<[phrase: string, pluginOnly: boolean, prompt: s
   ['find in codebase', false, 'find in codebase the retry logic', '<search-mode>'],
   ['deepanalyze', false, 'deepanalyze the subsystem', '<analyze-mode>'],
   ['deep-analyze', false, 'deep-analyze this subsystem', '<analyze-mode>'],
-  ['ultrathink', false, 'ultrathink the race', '<think-mode>'],
-  ['think hard', true, 'think hard about the race', '<think-mode>'],
-  ['think deeply', true, 'think deeply about the race', '<think-mode>'],
   ['tdd', false, 'tdd fix the failing test', '<tdd-mode>'],
   ['test first', false, 'test first the parser', '<tdd-mode>'],
   ['red green', false, 'red green the parser', '<tdd-mode>'],
@@ -1816,7 +1814,8 @@ const MAGIC_KEYWORD_CASES: Array<[phrase: string, pluginOnly: boolean, prompt: s
 /** Rows of the Magic Keywords table: each backticked phrase in the first column; a dagger marks a plugin-only phrase. */
 function magicKeywordRowsOf(reference: string): Array<{ phrase: string; pluginOnly: boolean }> {
   const section = reference.split('\n## Magic Keywords\n')[1]?.split('\n### ')[0] ?? '';
-  return section
+  const table = section.split('\n\n').find((block) => block.startsWith('| Keyword')) ?? '';
+  return table
     .split('\n')
     .filter((line) => line.startsWith('|'))
     .flatMap((line) => [...(line.split('|')[1] ?? '').matchAll(/`([^`]+)`(†)?/g)])
