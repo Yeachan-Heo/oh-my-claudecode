@@ -239,9 +239,10 @@ describe("npm package bin surface regression", () => {
     expect(forbidden).toEqual([]);
   });
 
-  it("packs the rebuilt plugin runtime closure with byte-identical committed sources", () => {
-    // The index can retain dist outputs for deleted sources until release.
-    // Enumerate the clean prepack build, independently of the tarball contents.
+  it("keeps the rebuilt plugin runtime closure as a byte-identical npm package subset", () => {
+    // The committed dist tree can still contain modules removed since the last release.
+    // Discover required paths after prepack, independently of the tarball file list.
+    // The index can still contain last release's outputs for deleted sources.
     // Use the clean prepack build (not the tarball) as the expected dist tree.
     const snapshotDist = join(committedSnapshotCache!, "dist");
     rmSync(snapshotDist, { recursive: true, force: true });
@@ -258,11 +259,13 @@ describe("npm package bin surface regression", () => {
       expect(packedPackageFixture.files.has(relativePath), relativePath).toBe(
         true,
       );
-      if (relativePath.startsWith("bridge/")) continue;
+      const expectedRoot = relativePath.startsWith("dist/") || relativePath.startsWith("bridge/")
+        ? packWorkspaceCache!
+        : committedSnapshotCache!;
       expect(
         sha256(join(extractedPackageRoot, relativePath)),
         relativePath,
-      ).toBe(sha256(join(committedSnapshotCache!, relativePath)));
+      ).toBe(sha256(join(expectedRoot, relativePath)));
     }
   });
 
