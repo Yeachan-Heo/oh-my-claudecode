@@ -75,6 +75,7 @@ User: "/team 3:executor fix all TypeScript errors"
               +-- Completion
                       -> request shutdown from each teammate through the active team surface
                       <- shutdown acknowledgement from teammates
+                      -> for omc team tmux workers, verify native runtime shutdown
                       -> state_clear(mode="team", session_id="<current_session_id>")
                       -> preserve shared/legacy state for explicit --all cleanup
 ```
@@ -774,15 +775,6 @@ Handoffs survive cancellation; uncaptured Team roots remain protected.
 The linked-Ralph dependency is covered by that same canonical flow; do not
 restate a second session-operation recipe here.
 
-## Dynamic Scaling
-
-When `OMC_TEAM_SCALING_ENABLED=1` is set, the team supports mid-session scaling:
-
-- **scale_up**: Add workers to a running team (respects max_workers limit)
-- **scale_down**: Remove idle workers with graceful drain (workers finish current task before removal)
-- File-based scaling lock prevents concurrent scale operations
-- Monotonic worker index counter ensures unique worker names across scale events
-
 ## Configuration
 
 Optional settings live in `.claude/omc.jsonc` (project) or `~/.config/claude-omc/config.jsonc` (user). Project values override user values; `OMC_TEAM_ROLE_OVERRIDES` (env JSON) supersedes both.
@@ -815,7 +807,7 @@ Optional settings live in `.claude/omc.jsonc` (project) or `~/.config/claude-omc
 
 > **Scope:** Applies to `/team` only. Task-based delegation uses `delegationRouting` (see separate docs). The two systems coexist by design.
 
-Declare which provider (`claude`, `codex`, `gemini`, `antigravity`, `grok`, `cursor`) and which model tier should back each canonical role. Routing is resolved **once** at team creation and persisted in `TeamConfig.resolved_routing` — spawn, scale-up, and restart all read from the snapshot, so a role's worker CLI and model are stable for the lifetime of the team.
+Declare which provider (`claude`, `codex`, `gemini`, `antigravity`, `grok`, `cursor`) and which model tier should back each canonical role. Routing is resolved **once** at team creation and persisted in `TeamConfig.resolved_routing` — spawn and restart read from the snapshot, so a role's worker CLI and model are stable for the lifetime of the team.
 
 ### Example — user target mapping
 
@@ -874,17 +866,25 @@ Precedence: `OMC_TEAM_ROLE_OVERRIDES` > `.claude/omc.jsonc` (project) > `~/.conf
 
 ### Missing CLI preflight
 
-Team startup strictly preflights only providers that are effective for its initial workers, including idle-worker assignments and explicit role routes. Role routing selects each worker's initial startup provider; later tasks delivered to an existing pane keep that worker's provider and are not re-routed by task role. A missing, relative, or untrusted binary for a selected provider fails before team state or multiplexer side effects are created. Providers that are merely present in the routing snapshot or declared agent list, including providers for roles never selected for a launch, are not probed. Routing is authoritative: the runtime never silently changes a selected role to Claude when its provider is unavailable. Scale-up and worker recovery independently preflight the provider they are about to launch and fail closed if it is unavailable. Probe provider availability with `omc doctor --team-routing`.
+Team startup strictly preflights only providers that are effective for its initial workers, including idle-worker assignments and explicit role routes. Role routing selects each worker's initial startup provider; later tasks delivered to an existing pane keep that worker's provider and are not re-routed by task role. A missing, relative, or untrusted binary for a selected provider fails before team state or multiplexer side effects are created. Providers that are merely present in the routing snapshot or declared agent list, including providers for roles never selected for a launch, are not probed. Routing is authoritative: the runtime never silently changes a selected role to Claude when its provider is unavailable. During worker recovery, independently preflight the provider before relaunch and fail closed if it is unavailable. Probe provider availability with `omc doctor --team-routing`.
 
 ### Stickiness — resolved once, reused everywhere
 
-Resolved routing is immutable per team. It selects each worker's initial startup assignment; later tasks in an existing pane stay on that worker's provider instead of triggering task-role provider re-routing. Editing config mid-team-lifetime does not affect running teams; a new `/team` invocation picks up the new mapping. Spawn, scale-up, and worker-restart use the same snapshot for the workers they launch, including across worktree detaches (the snapshot travels with `TeamConfig`).
+Resolved routing is immutable per team. It selects each worker's initial startup assignment; later tasks in an existing pane stay on that worker's provider instead of triggering task-role provider re-routing. Editing config mid-team-lifetime does not affect running teams; a new `/team` invocation picks up the new mapping. Spawn and worker-restart use the same snapshot for the workers they launch, including across worktree detaches (the snapshot travels with `TeamConfig`).
 
 ### Zero-config behavior
 
 An empty `team.roleRouting` preserves pre-patch behavior: every worker is Claude, model tiers follow `routing.tierModels`, and `/team 3:executor ...` still spawns three Claude Sonnet executors.
 
 ## State Cleanup
+
+For `omc team` tmux/CLI workers, run `omc team shutdown <team-name>` or use
+the original job's cleanup API before clearing session state. For the CLI path, clear state only after
+the output reports `Team shutdown complete: <team-name>`; for the cleanup API, only
+after it reports `Cleaned up team instance <id>.` Any other result, including
+`has no valid instance ID; no shutdown needed`, is not verification: preserve state
+and report the failure. Neither `state_clear` nor the orphan scan retires the native
+runtime tree.
 
 Use `/oh-my-claudecode:cancel` for Team and linked-Ralph cleanup; its
 authoritative flow handles session identity, locks/ownership, graceful versus

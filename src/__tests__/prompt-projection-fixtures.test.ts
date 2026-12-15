@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { dirname } from 'node:path';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
-const computedRoot = join(__dirname, '../../..');
+const computedRoot = join(__dirname, '../..');
 const root = (() => {
   try {
     if (existsSync(join(computedRoot, 'package.json'))) return computedRoot;

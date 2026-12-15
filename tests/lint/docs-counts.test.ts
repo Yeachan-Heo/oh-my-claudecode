@@ -1,0 +1,36 @@
+/**
+ * Count headings in docs/REFERENCE.md must match the shipped tree.
+ *
+ * Counts in prose are not tested: they drifted and were removed. The
+ * headings are the single place a count stays, so they are checked here.
+ */
+
+import { describe, expect, it } from 'vitest';
+import { readFileSync, readdirSync } from 'node:fs';
+import { join, resolve } from 'node:path';
+import { enumerateInstalledSurfaces } from '../../src/workflow/projections.js';
+
+const REPO_ROOT = resolve(join(import.meta.dirname, '../..'));
+const REFERENCE = join(REPO_ROOT, 'docs', 'REFERENCE.md');
+
+function headingTotal(doc: string, title: string): number {
+  const match = new RegExp(`^## ${title} \\((\\d+) Total\\)$`, 'm').exec(doc);
+  if (!match) {
+    throw new Error(`no "## ${title} (N Total)" heading in docs/REFERENCE.md`);
+  }
+  return Number(match[1]);
+}
+
+describe('docs/REFERENCE.md count headings', () => {
+  const doc = readFileSync(REFERENCE, 'utf8');
+
+  it('Skills (N Total) equals the installed skills', () => {
+    const installed = enumerateInstalledSurfaces(REPO_ROOT);
+    expect(headingTotal(doc, 'Skills')).toBe(installed.skills.length);
+  });
+
+  it('Agents (N Total) equals the agent files', () => {
+    const agents = readdirSync(join(REPO_ROOT, 'agents')).filter((name) => name.endsWith('.md'));
+    expect(headingTotal(doc, 'Agents')).toBe(agents.length);
+  });
+});
