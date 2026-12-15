@@ -321,6 +321,7 @@ CHDIR_WORDS = frozenset({'-C', '--directory', '--chdir'})   # options of a wrapp
 
 ENV_TAKES = frozenset({'-u', '--unset', '-C', '--chdir', '--directory', '-a', '--argv0', '-P'})   # options that take the word after them as their operand (`env -u NAME`, `env -C DIR`, `exec -a NAME`, GNU `env --argv0 NAME`, BSD and macOS `env -P DIR`): that word is no program name (see takes_operand). `env -S` is not one of them: its word is the command, which the scan reads as the program
 SHELL_RESETS = frozenset({'popd', 'eval', 'source', '.', 'builtin'})   # words that change the directory of the shell in a way the scan does not read: popd returns to a directory that is not known, eval, source and `.` run what they are given, builtin may run a cd
+ASSIGNMENT_BUILTINS = frozenset({'export', 'declare', 'typeset', 'readonly', 'local'})
 PATH_SETTERS = frozenset({'eval', 'source', '.', 'builtin', 'for', 'select', 'wait'})   # words after which the PATH that stood before them is not known: they run code, or assign a name that is no NAME=value word (`for PATH in`, `wait -p PATH`)
 DEFINERS = frozenset({'function', 'trap', 'alias', 'eval', 'source', '.', 'enable'})   # words that give the shell code that it runs or defines later (a function, a trap, an alias, what eval and source are given) or switch a builtin off (`enable -n cd`, after which the cd runs another program): a command with one of them may cd at any later point, so no cd of it counts
 
@@ -1420,7 +1421,7 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
         for word in words:
             row.append(frozenset(settled))
             name, equals, _value = word.partition('=')
-            if own and equals and re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', name) and (run is None or words[run] in ('export', 'declare', 'typeset', 'readonly', 'local')):
+            if own and equals and re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', name) and (run is None or words[run] in ASSIGNMENT_BUILTINS):
                 if not (name == 'PATH' and 'PATH' not in settled and any((m.group(1) or m.group(2) or m.group(5)) == 'PATH' for m in PARAMETER.finditer(_value))):   # a $PATH in the value is the PATH that the session has before this assignment: where no PATH is given before it, no PATH is known after it
                     settled.add(name)
             if own:
@@ -1570,7 +1571,9 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
                     if wrapped and operand_path:   # `sudo env PATH=dir audit`, `timeout 5 env PATH=dir audit`: the operand is searched on a PATH that a word after the program gives, which this command does not show as its own (the operand is not read here); its directories are searched as for a name that cannot be read, and the command is not read to its end
                         operand_unsettled = any(unsettled_entry(d, here, settled_at[k][index]) for w in words[prog + 1:] if w.startswith('PATH=') for d in path_entries(w[5:]))   # only an entry the session may fill in can be the directory of a file of the program's name (an absolute entry with no parameter is known: `sudo env PATH=/usr/bin audit` names nothing)
                         raise UnknownProgram('command runs an operand of a wrapper on a PATH given after the wrapper (`sudo env PATH=dir prog`), which the scan does not read as the PATH of the command: a file of the guard may be that program in one of its directories', [c for d in operand_path for c in ([d] if os.path.isabs(d) else [x for n in named for x in entry_in(n, d)])], [path for w in words[prog + 1:] if not w.startswith('PATH=') and not is_operator(w) for path in named_by_path(w)] if operand_unsettled else [])
-            path_assignment = index < len(head) and index not in redirected and word.startswith('PATH=')
+            path_assignment = word.startswith('PATH=') and index not in redirected and (
+                index < len(head) or (prog is not None and index > prog and words[prog] in ASSIGNMENT_BUILTINS)
+            )
             for piece in word_pieces(word, assigned):
                 program = piece in names
                 cwd_hits = source_hits(piece, src_at[k]) if index == source_index else []   # a bare name or a glob that `source` or `.` runs: the shell looks it up on the PATH and then in its working directory (see source_hits)
