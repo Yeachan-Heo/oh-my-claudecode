@@ -42,6 +42,12 @@ function countRun(text: string, index: number, character: string): number {
   return end - index;
 }
 
+function isInWordApostrophe(text: string, index: number): boolean {
+  return text[index] === "'"
+    && /[\p{L}\p{N}_]/u.test(text[index - 1] ?? '')
+    && /[\p{L}\p{N}_]/u.test(text[index + 1] ?? '');
+}
+
 // Backslash pairs are literal; an odd remainder escapes the next item.
 // Escaped backtick runs stay whole, so a suffix cannot close the scope.
 export function maskInvocationScope(args: string): string {
@@ -56,7 +62,7 @@ export function maskInvocationScope(args: string): string {
       if (index < args.length && backslashes % 2 === 1) {
         index += args[index] === '`' ? countRun(args, index, '`') : 1;
       }
-    } else if (quote === '"' || quote === "'" || quote === '`') {
+    } else if (quote === '"' || (quote === "'" && !isInWordApostrophe(args, index)) || quote === '`') {
       const delimiterLength = quote === '`' ? countRun(args, index, '`') : 1;
       index += delimiterLength;
       let closed = false;
@@ -68,7 +74,7 @@ export function maskInvocationScope(args: string): string {
             if (quote === '`' && args[index] === '`') index += countRun(args, index, '`');
             else index += 1;
           }
-        } else if (args[index] === quote) {
+        } else if (args[index] === quote && !isInWordApostrophe(args, index)) {
           const runLength = quote === '`' ? countRun(args, index, '`') : 1;
           if (runLength === delimiterLength) {
             index += runLength;

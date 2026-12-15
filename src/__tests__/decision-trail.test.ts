@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -330,7 +330,7 @@ describe('native decision trail', () => {
 
   it('follows a parent workspace marker while keeping sibling project trails separate, including centralized state', async () => {
     // A real workspace outside the OS temp root is needed for the native marker guard.
-    const workspace = tempDir(repositoryRoot);
+    const workspace = tempDir(homedir());
     const first = join(workspace, 'first');
     const second = join(workspace, 'second');
     mkdirSync(first);
