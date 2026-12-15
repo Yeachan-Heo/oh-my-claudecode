@@ -1481,31 +1481,6 @@ Examples:
   });
 
 /**
- * Postinstall command - Silent install for npm postinstall hook
- */
-program
-  .command('postinstall', { hidden: true })
-  .description('Run post-install setup (called automatically by npm)')
-  .action(async () => {
-    // Silent install - only show errors
-    const result = installOmc({
-      force: false,
-      verbose: false,
-      skipClaudeCheck: true
-    });
-
-    if (result.success) {
-      console.log(chalk.green('✓ Oh-My-ClaudeCode installed successfully!'));
-      console.log(chalk.gray('  Run "oh-my-claudecode info" to see available agents.'));
-      printPluginSetupHints();
-    } else {
-      // Don't fail the npm install, just warn
-      console.warn(chalk.yellow('⚠ Could not complete OMC setup:'), result.message);
-      console.warn(chalk.gray('  Run "oh-my-claudecode install" manually to complete setup.'));
-    }
-  });
-
-/**
  * HUD command - Run the OMC HUD statusline renderer
  * In --watch mode, loops continuously for use in a tmux pane.
  */
