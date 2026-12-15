@@ -76,6 +76,32 @@ describe("reply config", () => {
     expect(runtime.telegramChatId).toBe("tg-chat-event");
   });
 
+  it("still starts the reply listener from the legacy events.session-stop key", async () => {
+    mockConfigFile({
+      notifications: {
+        enabled: true,
+        events: {
+          "session-stop": {
+            telegram: {
+              enabled: true,
+              botToken: "tg-token-legacy",
+              chatId: "tg-chat-legacy",
+            },
+          },
+        },
+        reply: {
+          enabled: true,
+        },
+      },
+    });
+
+    const { getNotificationConfig, getReplyListenerPlatformConfig } = await import("../config.js");
+
+    const runtime = getReplyListenerPlatformConfig(getNotificationConfig());
+    expect(runtime.telegramBotToken).toBe("tg-token-legacy");
+    expect(runtime.telegramChatId).toBe("tg-chat-legacy");
+  });
+
   it("returns null when reply is enabled but no reply-capable platform is configured", async () => {
     mockConfigFile({
       notifications: {

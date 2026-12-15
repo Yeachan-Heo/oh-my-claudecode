@@ -29,13 +29,13 @@ describe('ensureStdinSymlink', () => {
   let originalConfigDir: string | undefined;
 
   beforeEach(() => {
-    // Create a temporary plugin root with the templates structure
+    // Create a temporary plugin root with the scripts/lib structure
     pluginRoot = mkdtempSync(join(tmpdir(), 'omc-stdin-'));
-    const templatesDir = join(pluginRoot, 'templates/hooks/lib');
-    mkdirSync(templatesDir, { recursive: true });
+    const libDir = join(pluginRoot, 'scripts/lib');
+    mkdirSync(libDir, { recursive: true });
 
     // Create a fake stdin.mjs in the source location
-    stdinSrcPath = join(templatesDir, 'stdin.mjs');
+    stdinSrcPath = join(libDir, 'stdin.mjs');
     writeFileSync(stdinSrcPath, '// fake stdin.mjs content\n');
 
     // Create a fake config directory and set CLAUDE_CONFIG_DIR env var

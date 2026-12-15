@@ -16,7 +16,6 @@ function createMinimalContext(overrides: Partial<HudRenderContext> = {}): HudRen
     contextPercent: 30,
     modelName: 'claude-sonnet-4.6',
     ralph: null,
-    ultrawork: null,
     prd: null,
     autopilot: null,
     activeAgents: [],

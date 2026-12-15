@@ -63,8 +63,7 @@ const LEGACY_STAGE_KEYS: Record<string, QualityGateStage> = {
   codeReview: "omc-review",
 };
 
-// Retired skill names documented in docs/MIGRATION.md, src/alias-retirement,
-// and the removed swarm alias note in skills/team/SKILL.md.
+// Retired skill names documented in docs/MIGRATION.md and src/alias-retirement.
 const RETIRED_SKILL_REPLACEMENTS: Record<string, string | null> = {
   pipeline: "execute",
   ultraqa: "verify",
