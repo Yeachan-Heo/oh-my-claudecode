@@ -91,7 +91,10 @@ export function createGhProcessExecutor(limits: GhProcessLimits = {}): GhExecuto
   return (argv, callSignal) => new Promise((resolve, reject) => {
     const signal = callSignal ?? external;
     if (signal?.aborted) return resolve({ code: EXIT_STOP.cancelled, stdout: '', stderr: '', stop: 'cancelled' });
-    const child = spawn(ghBinary, [...argv], { stdio: ['ignore', 'pipe', 'pipe'], shell: false, windowsHide: true });
+    // On POSIX a detached child leads its own process group, so a wrapper that
+    // spawns helpers inheriting stdout/stderr can be terminated as one tree.
+    const detached = process.platform !== 'win32';
+    const child = spawn(ghBinary, [...argv], { stdio: ['ignore', 'pipe', 'pipe'], shell: false, windowsHide: true, detached });
     let stdout = '';
     let stderr = '';
     // Shared across both streams so maxOutputBytes bounds their sum and the
@@ -100,14 +103,42 @@ export function createGhProcessExecutor(limits: GhProcessLimits = {}): GhExecuto
     let stop: GhCommandResult['stop'];
     let settled = false;
     let forceKill: ReturnType<typeof setTimeout> | undefined;
+    function signalChild(sig: NodeJS.Signals): void {
+      if (detached && child.pid !== undefined) {
+        try {
+          process.kill(-child.pid, sig);
+          return;
+        } catch {
+          // Process group already gone; still try the direct child below.
+        }
+      }
+      if (process.platform === 'win32' && sig === 'SIGKILL' && child.pid !== undefined) {
+        // Windows has no process-group signal; terminate the whole tree.
+        const killer = spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
+        killer.on('error', () => undefined);
+      }
+      try {
+        child.kill(sig);
+      } catch {
+        // Child already exited.
+      }
+    }
     // One stop path for timeout, cancellation, and output overflow. It requests
-    // termination, then force-kills after a grace period so a hung child cannot
-    // hold the promise forever.
+    // termination, then force-kills after a grace period; if inherited pipes
+    // still hold the close handler open, destroy them and settle at the bound.
     function finish(reason: NonNullable<GhCommandResult['stop']>): void {
       if (stop !== undefined || settled) return;
       stop = reason;
-      child.kill();
-      forceKill = setTimeout(() => child.kill('SIGKILL'), killGraceMs);
+      signalChild('SIGTERM');
+      forceKill = setTimeout(() => {
+        signalChild('SIGKILL');
+        if (settled) return;
+        settled = true;
+        cleanup();
+        child.stdout.destroy();
+        child.stderr.destroy();
+        resolve({ code: EXIT_STOP[reason], stdout, stderr, stop: reason });
+      }, killGraceMs);
     }
     function append(chunk: string, stream: 'stdout' | 'stderr'): void {
       if (stop !== undefined) return;
@@ -438,9 +469,12 @@ function parseFacts(value: unknown, target: GhTarget): Facts {
     }
   })();
   const parts = parsedUrl?.pathname.split('/').filter(Boolean) ?? [];
+  // GitHub owner and repository names are case-insensitive identifiers, and
+  // `gh pr view` returns the canonical spelling. Branches and numbers are not.
   if (parsedUrl === null || parsedUrl.protocol !== 'https:' || parsedUrl.hostname !== 'github.com' || parsedUrl.port ||
     parsedUrl.username || parsedUrl.password || parsedUrl.search || parsedUrl.hash ||
-    parts.length !== 4 || parts[0] !== target.owner || parts[1] !== target.repo || parts[2] !== 'pull' || Number(parts[3]) !== target.number)
+    parts.length !== 4 || parts[0]?.toLowerCase() !== target.owner.toLowerCase() ||
+    parts[1]?.toLowerCase() !== target.repo.toLowerCase() || parts[2] !== 'pull' || Number(parts[3]) !== target.number)
     drift('pull request.url', url);
   if (typeof object.isDraft !== 'boolean') missing('pull request.isDraft', object.isDraft);
   const headSha = text(object.headRefOid, 'pull request.headRefOid');
