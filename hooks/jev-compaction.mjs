@@ -67,6 +67,11 @@
  * blocks are masked), and a line cut at a head or tail edge that does not end within LINE_EDGE_CHARS as
  * LONG_LINE.
  *
+ * Binding prohibitions (OMC_JEV_COMPACT_BINDING=active; any mode). When the built-in summary runs, the blocks of the user's rows that carry a prohibition marker
+ * (OMC_JEV_COMPACT_BINDING_MARKERS; default: do not, don't, never, must not) are written before it runs to <state dir>/compaction-binding/<session>--<agent or main>.json:
+ * the newest 40, each cut to 300 characters, none that secret masking would change. scripts/lib/jev-compaction-state.mjs puts them into the context of the next
+ * SessionStart and removes the file. The record gets `binding_saved` (the count of blocks written).
+ *
  * Pasted text (OMC_JEV_COMPACT_PASTES=off|shadow|active; off when unset or anything else; main loop only). A
  * `<pasted_content>` tag in an older user message can move to a file and leave a trace: its length, the path, and its first
  * PASTE_TRACE_HEAD and last PASTE_TRACE_TAIL characters word for word. The tag says that the user pasted the text, not who wrote
@@ -861,6 +866,8 @@ export async function readConfig($) {
     OMC_JEV_COMPACT_ARCHIVE: await $.env.get('OMC_JEV_COMPACT_ARCHIVE'),
     OMC_JEV_COMPACT_JEV_USAGE: await $.env.get('OMC_JEV_COMPACT_JEV_USAGE'),
     OMC_JEV_COMPACT_TAIL_BY_LOOP: await $.env.get('OMC_JEV_COMPACT_TAIL_BY_LOOP'),
+    OMC_JEV_COMPACT_BINDING: await $.env.get('OMC_JEV_COMPACT_BINDING'),
+    OMC_JEV_COMPACT_BINDING_MARKERS: await $.env.get('OMC_JEV_COMPACT_BINDING_MARKERS'),
     OMC_JEV_COMPACT_HOST_ATTACHMENTS: await $.env.get('OMC_JEV_COMPACT_HOST_ATTACHMENTS'),
     OMC_JEV_COMPACT_OWNER_TAIL: await $.env.get('OMC_JEV_COMPACT_OWNER_TAIL'),
     OMC_JEV_COMPACT_OWNER_TAIL_CROSS_SESSION: await $.env.get('OMC_JEV_COMPACT_OWNER_TAIL_CROSS_SESSION'),
@@ -942,6 +949,7 @@ export async function readConfig($) {
     model,
     shared: mode === 'off' ? undefined : await sharedSettings(env, endpoint, homeForState),
     spoolDir: stateDir ? `${stateDir}/compaction-spool` : undefined,
+    bindingDir: stateDir ? `${stateDir}/compaction-binding` : undefined,
     maxRequests: positiveInt(env.OMC_JEV_MAX_REQUESTS, 0),
     // OMC_JEV_COMPACT_MAX_PARALLEL: at most this many requests of the module waiting for an answer at once in this process (a positive number; 0, an empty or a wrong value, and no variable all mean no limit, as before it existed).
     maxParallel: positiveInt(env.OMC_JEV_COMPACT_MAX_PARALLEL, 0),
@@ -984,6 +992,9 @@ export async function readConfig($) {
     pasteMaxChars: positiveInt(env.OMC_JEV_COMPACT_PASTE_MAX_CHARS, PASTE_MAX_CHARS),
     pasteYes: fraction(env.OMC_JEV_COMPACT_PASTE_YES, PASTE_YES, 0.01, 1),
     ownerMarkers: ownerMarkerTexts(env.OMC_JEV_COMPACT_OWNER_MARKERS),
+    // The owner's prohibitions a host summary would replace (`active` only; see bindingBlocks). Their markers default to the prohibition words.
+    binding: String(env.OMC_JEV_COMPACT_BINDING ?? '').trim() === 'active',
+    bindingMarkers: bindingMarkerTexts(env.OMC_JEV_COMPACT_BINDING_MARKERS),
     // Row prefixes of the paste and reply stages: the built-in ones, then the comma separated list of OMC_JEV_COMPACT_HOOK_ROW_PREFIXES.
     hookRowPrefixes: [...HOOK_ROW_PREFIXES, ...String(env.OMC_JEV_COMPACT_HOOK_ROW_PREFIXES ?? '').split(',').map((x) => x.trim()).filter(Boolean)],
     replies,
@@ -4342,6 +4353,18 @@ export function ownerMarked(text, markers) {
   return markers.some((marker) => lower.includes(marker));
 }
 
+// The words of a prohibition when OMC_JEV_COMPACT_BINDING_MARKERS is empty: the classes of the prohibitions a user writes (`do not`, `don't`, a typographic apostrophe, `never`, `must not`).
+const BINDING_MARKERS = ['do not', "don't", 'don\u2019t', 'never', 'must not'];
+/** The markers of a prohibition: OMC_JEV_COMPACT_BINDING_MARKERS (comma separated, as OMC_JEV_COMPACT_OWNER_MARKERS), else the words above. */
+function bindingMarkerTexts(raw) {
+  const markers = ownerMarkerTexts(raw);
+  return markers.length ? markers : BINDING_MARKERS;
+}
+/** Whether a block is a prohibition the host's summary would replace: the switch is on (cfg.binding) and the block carries a binding marker. */
+function bindingMarked(text, cfg) {
+  return cfg.binding && ownerMarked(text, cfg.bindingMarkers);
+}
+
 // A `<` in an excerpt is written as the JSON unicode escape of `<`, so a tag inside the excerpt is no tag when the next compaction looks for tags.
 const quoted = (text) => JSON.stringify(text).replace(/</g, '\\u003c');
 /** What replaces a tag of `chars` characters: the file and the first and last characters of what is inside the tag, word for word. */
@@ -4401,6 +4424,40 @@ function ownerRows(messages, prefixes, blockTraces = false) {
     if (userWords(m, notUserOf(blockTraces)).length) rows.push(i);
   });
   return rows;
+}
+
+// The owner's prohibitions a host summary would replace (OMC_JEV_COMPACT_BINDING=active). The blocks of the owner's rows that bindingMarked, newest first up to
+// BINDING_MAX_BLOCKS, each cut to BINDING_CHARS. A block that secretCheck does not pass (a secret, a private path, a text beyond the scan) is left out whole.
+// Returns {row, text} in conversation order; `row` is the index in messages.
+const BINDING_MAX_BLOCKS = 40;
+const BINDING_CHARS = 300;
+function bindingBlocks(messages, cfg) {
+  const budget = { left: SCAN_BUDGET_CHARS };
+  const rows = ownerRows(messages, cfg.hookRowPrefixes, cfg.blockTraces);
+  const picked = [];
+  for (let k = rows.length - 1; k >= 0 && picked.length < BINDING_MAX_BLOCKS; k--) {
+    const text = cutHostBlocks(messages[rows[k]].text);
+    const blocks = splitBlocks(text);
+    for (let b = blocks.length - 1; b >= 0 && picked.length < BINDING_MAX_BLOCKS; b--) {
+      const body = text.slice(blocks[b].start, blocks[b].end);
+      if (!bindingMarked(body, cfg) || secretCheck(body, cfg.privatePaths, budget) !== '') continue;
+      picked.push({ row: rows[k], text: body.slice(0, BINDING_CHARS) });
+    }
+  }
+  return picked.reverse();
+}
+
+// Before the host's summary runs (a fallback, or the shadow mode), the blocks go to the binding file of the session and agent, which the next SessionStart reads
+// back (scripts/lib/jev-compaction-state.mjs). record.binding_saved counts the blocks in the file, 0 when nothing was written; the compaction goes on either way.
+async function keepBinding($, cfg, record, messages) {
+  record.binding_saved = 0;
+  try {
+    const blocks = bindingBlocks(messages, cfg);
+    if (!blocks.length || !cfg.bindingDir || !record.session_id) return;
+    const path = `${cfg.bindingDir}/${safeName(record.session_id)}--${record.agent_id ? safeName(record.agent_id) : 'main'}.json`;
+    const settled = await withDeadline($, $.fs.write(path, JSON.stringify({ ts: record.ts, blocks })), HOST_MS);
+    if ('value' in settled) record.binding_saved = blocks.length;
+  } catch { /* the summary runs without the file */ }
 }
 
 // The tags to ask about, the largest PASTE_MAX_ASKS that pass every check: [{row, tag, text, inner}]. What stays, and why, is counted in
@@ -8052,6 +8109,8 @@ async function compact($, e, next) {
     record.duration_ms = Date.now() - started;
     if (decision.fallback) Object.assign(record, { result: 'fallback', reason: decision.fallback });
     else record.result = cfg.mode === 'active' ? 'jev' : 'shadow';
+    // The host's summary runs unless the active point answers with a skip; then the owner's prohibitions it would replace go to the binding file first.
+    if (cfg.binding && (decision.fallback || cfg.mode !== 'active') && !(decision.skip && cfg.mode === 'active')) await keepBinding($, cfg, record, e.messages);
     // Written before next(e): the classic SessionStart:compact hook can run while the built-in summary
     // is still being installed.
     await writeRecord($, cfg, record);

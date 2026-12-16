@@ -157,6 +157,11 @@ export function registryPath(sessionId, agentId, env = process.env) {
   return join(stateDirOf(env), 'compaction-registry', `${safeName(sessionId)}--${agentId ? safeName(agentId) : 'main'}.jsonl`);
 }
 
+/** The file the module writes the owner's prohibitions to before the host's summary runs (OMC_JEV_COMPACT_BINDING=active). */
+export function bindingPath(sessionId, agentId, env = process.env) {
+  return join(stateDirOf(env), 'compaction-binding', `${safeName(sessionId)}--${agentId ? safeName(agentId) : 'main'}.json`);
+}
+
 // Small whole-file state; a failed write keeps the old content (the next event writes again).
 function writeAtomic(path, text) {
   try { atomicWriteFileSync(path, text); return true; } catch { return false; }
@@ -499,6 +504,35 @@ function claim(entries, data, now) {
   return fresh.find((x) => x.record.agent_id === null || x.record.agent_id === undefined) || fresh[0];
 }
 
+// The owner's prohibitions a SessionStart after a compaction puts back into the context (the module writes them, see hooks/jev-compaction.mjs keepBinding).
+const bindingOn = (env) => String(env.OMC_JEV_COMPACT_BINDING ?? '').trim() === 'active';
+const BINDING_HEADER = '[OMC: instructions of the user from before the compaction, word for word; a newer message of the user overrides an older one]';
+const BINDING_CHARS = 1500;
+
+/** The text of the saved blocks: the newest that fit BINDING_CHARS, in conversation order, one line each; '' for none. */
+function renderBinding(blocks) {
+  if (!Array.isArray(blocks)) return '';
+  const lines = [];
+  let size = BINDING_HEADER.length;
+  for (let k = blocks.length - 1; k >= 0; k--) {
+    const b = blocks[k];
+    if (!b || typeof b.text !== 'string' || !Number.isInteger(b.row)) continue;
+    const line = `- (message ${b.row + 1}) ${b.text}`;
+    if (size + line.length + 1 > BINDING_CHARS) break;
+    lines.unshift(line);
+    size += line.length + 1;
+  }
+  return lines.length ? [BINDING_HEADER, ...lines].join('\n') : '';
+}
+
+// The binding file of the claimed record: read and removed here, whatever it holds; its blocks count only when its ts is the record's.
+function takeBinding(sessionId, record, env) {
+  const path = bindingPath(sessionId, record.agent_id, env);
+  const saved = readJson(path, undefined);
+  try { rmSync(path, { force: true }); } catch { /* the startup sweep removes it */ }
+  return saved && saved.ts === record.ts ? renderBinding(saved.blocks) : '';
+}
+
 /**
  * SessionStart: move the session's module records to compaction.jsonl; after a compaction return
  * {context?, systemMessage?} for the hook output. `logDir` is the Jev log directory of the session's
@@ -533,7 +567,10 @@ export function afterSessionStart(data, { logDir, writers } = {}, env = process.
       if (!claimed || claimed.record.result !== 'jev') {
         const budgets = registryByWindowOn(env) && claimed ? registryBudgets(claimed.record.window) : undefined;
         const text = renderRegistry(sessionId, agent, env, writers, budgets);
-        if (text) out.context = text;
+        // The owner's prohibitions go after the registry text, in the same context, after an empty line.
+        const binding = claimed && bindingOn(env) ? takeBinding(sessionId, claimed.record, env) : '';
+        const context = [text, binding].filter(Boolean).join('\n\n');
+        if (context) out.context = context;
       }
     }
     if (appendRows(target, rows, env)) {
@@ -542,6 +579,7 @@ export function afterSessionStart(data, { logDir, writers } = {}, env = process.
     if (data.source === 'startup') {
       sweep(spoolDir, now);
       sweep(join(stateDir, 'compaction-registry'), now);
+      sweep(join(stateDir, 'compaction-binding'), now);
     }
     if (data.source !== 'compact') {
       sweepPastes(sessionId, now, env);
