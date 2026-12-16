@@ -34,6 +34,7 @@ import { denialMarker, denialStateFileName, isDenialSwitchOn, registerDenial } f
 import { JEV_POINTS } from './lib/jev-points.mjs';
 import { loadContextText } from './lib/context-text-loader.mjs';
 import { evaluateRoleToolCall, roleBashAllowedSummary, roleBashGuardMode, roleBashGuardRoles, roleGuardsTool } from './lib/role-bash-guard.mjs';
+import { bashInterceptRules, denyBashCommand, interceptCoveredCommands, rewriteBashCommand } from './lib/bash-intercept.mjs';
 
 // Inlined from src/config/models.ts — avoids a dist/ import so the hook works
 // before a build and stays consistent with the TypeScript source.
@@ -2775,6 +2776,24 @@ ${hookOutput.additionalContext}`
   return merged;
 }
 
+// The note of a Bash rewrite (OMC_BASH_INTERCEPT, bash-intercept.mjs) rides on the output that carries the new command (updatedInput), unless
+// it denies. The note is set only when the rewrite is decided, after every refusal, so an output without updatedInput never takes it.
+let rewriteNote = '';
+function withRewriteNote(output) {
+  if (!rewriteNote || !output || typeof output !== 'object') return output;
+  const hookOutput = output.hookSpecificOutput && typeof output.hookSpecificOutput === 'object' ? output.hookSpecificOutput : {};
+  if (hookOutput.permissionDecision === 'deny' || hookOutput.updatedInput === undefined) return output;
+  const context = typeof hookOutput.additionalContext === 'string' && hookOutput.additionalContext
+    ? `${rewriteNote}
+
+${hookOutput.additionalContext}`
+    : rewriteNote;
+  const merged = { ...output, hookSpecificOutput: { ...hookOutput, hookEventName: 'PreToolUse', additionalContext: context } };
+  delete merged.suppressOutput; // the note is meant to be seen
+  rewriteNote = '';
+  return merged;
+}
+
 // The handoff warning (OMC_JEV_HANDOFF=1) rides on whatever output the hook emits, unless it denies. The warning counts as given
 // (its frequency in the handoff state, its journal row) only when it is attached here: a call that a later guard refuses keeps it
 // for the next call that passes.
@@ -2941,6 +2960,7 @@ function emitPreToolUseOutput(output, input, space = 0) {
   output = settlePoolReservation(output, input);
   output = withHandoffContext(output);
   output = withShellCheckContext(output);
+  output = withRewriteNote(output);
   // With the text cleaning switch on, every text of the output (a refusal, a model routing notice, the shell check warnings, the
   // reminders) is cleaned and bounded here, at the one place where the hook emits, so that no branch can skip it. updatedInput,
   // the decision and the flags are not touched; a text that the model has to give back in full (wholeTexts) is not cut. With
@@ -3194,7 +3214,7 @@ function evaluateRoleBashGuard(toolName, data, stateDir) {
       hookSpecificOutput: {
         hookEventName: 'PreToolUse',
         permissionDecision: 'deny',
-        permissionDecisionReason: `[ROLE BASH] ${agentType} runs with ${shell}: ${verdict.reason}. Allowed: ${roleBashAllowedSummary(profile)}.`,
+        permissionDecisionReason: `[ROLE BASH] ${agentType} runs with ${shell}: ${verdict.reason}. Allowed: ${roleBashAllowedSummary(profile, interceptCoveredCommands(bashInterceptRules().rules))}.`,
       },
     };
   } catch (error) {
@@ -3359,6 +3379,31 @@ async function main() {
           }, data);
           return;
         }
+      }
+    }
+
+    // Opt-in Bash intercept (OMC_BASH_INTERCEPT, bash-intercept.mjs): refuses a command that a dedicated tool does better (cat, sed, search).
+    // It runs after the state guards above, so no advice is given for a call that one of them refuses. Bash only: Monitor passes, and so does
+    // Codex (no Read or Edit tool there). The tail and tail-strip conflict is logged once per Bash call.
+    const bashIntercept = toolName === 'Bash' && !isCodexPreToolUse(data) ? bashInterceptRules() : null;
+    const bashInput = data.toolInput || data.tool_input || {};
+    const bashCommand = typeof bashInput.command === 'string' ? bashInput.command : '';
+    if (bashIntercept?.conflict) {
+      appendGuardLogRow(data, toolName, stateDir, 'bash-intercept', { decision: 'warn', reason: 'tail-strip is off: tail is listed in OMC_BASH_INTERCEPT' });
+    }
+    if (bashIntercept && bashIntercept.rules.size > 0) {
+      const denial = denyBashCommand(bashCommand, bashIntercept.rules);
+      const interceptReason = denial ? denialReasonWithCounter('bash-intercept', denial.reason, data, stateDir) : null;
+      if (denial && interceptReason !== null) {
+        emitPreToolUseOutput({
+          continue: true,
+          hookSpecificOutput: {
+            hookEventName: 'PreToolUse',
+            permissionDecision: 'deny',
+            permissionDecisionReason: interceptReason,
+          },
+        }, data);
+        return;
       }
     }
 
@@ -3639,6 +3684,16 @@ async function main() {
       message = generateMessage(toolName, todoStatus, modeActive);
     }
     message = combineHookMessages(delegationHint, slopWarning, message);
+
+    // Opt-in Bash rewrites (OMC_BASH_INTERCEPT): the command text changes through updatedInput and rewriteNote says why. Decided here, last,
+    // so a refusal above leaves no note behind. Not in auto mode, where an input changed without a decision may be rejected.
+    if (bashIntercept && bashIntercept.rules.size > 0 && data.permission_mode !== 'auto') {
+      const rewrite = rewriteBashCommand(bashCommand, bashIntercept.rules);
+      if (rewrite) {
+        updatedToolInput = { ...bashInput, command: rewrite.command };
+        rewriteNote = rewrite.note;
+      }
+    }
 
     // Carry any per-agent model injection (issue #3242) even when the advisory
     // message is empty or throttled, so the configured model is always applied.

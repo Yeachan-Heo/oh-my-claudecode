@@ -548,6 +548,35 @@ The `verify` profile is weaker by design: it lets test runners, builds and scrip
 
 A refused call gets a `[ROLE BASH]` message that names the role, the profile and the reason. A call that the guard cannot read (a syntax error, a substitution, a control construct, a here-document outside python or node) is refused in `deny` mode. An unexpected error in the guard passes the call and writes an `error` row. A call without a listed `agent_type` (the main session) passes without a row. With `OMC_JEV_DENIAL_COUNTER=1` the refusal also goes through the [denial counter](#denial-counter) under the guard name `role-bash-guard`.
 
+#### Bash Intercept (`pre-tool-enforcer.mjs`)
+
+Opt-in rules for `Bash` calls, default off. `OMC_BASH_INTERCEPT` is a comma-separated list of rule names; an empty or unset value turns the intercept off, and an unknown name is ignored.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `OMC_BASH_INTERCEPT` | unset (off) | `cat`, `sed`, `tail`, `tail-strip`, `head`, `search`. The suggested starting set is `cat,sed,tail`. |
+| `OMC_JEV_LOG_DIR` | `<state root>/state/jev` | Log directory of `bash-intercept.jsonl`. |
+
+Refusing rules stop the call with a reason that names the tool to use instead:
+
+- `cat`: `cat FILE`, `head -N FILE`, `head -n N FILE`, `tail -N FILE` and `tail -n N FILE` as the whole command, with no redirection. The reason says `Use the Read tool`. Paths under `/dev/` and `/proc/` pass.
+- `sed`: `sed -i`, `sed --in-place`, `perl -i`, in any segment of the command, also through `xargs` and the wrappers that `devUnwrap` reads. The reason says `Use the Edit tool`.
+- `search`: `grep -r` (and `-R`, `--recursive`) and `rg` as the whole command, and `find` with `-name` or `-iname` and no action (`-exec`, `-delete`, `-ok` and the file-writing `-fprint` forms). The reason says `Use the Grep tool` or `Use the Glob tool`. Not in the suggested starting set: the Grep and Glob tools are not available by default on macOS, Linux and WSL, and the hook does not see the session's tool list. Enable it only where the session has both tools.
+
+Rewriting rules change the command text through `updatedInput` and add one note to `additionalContext`. Only the prefix or the last segment changes; the other fields of `tool_input` stay as they are, and the shell checks and the git guardrails read the original command.
+
+- `tail`: a pipeline of exactly two segments whose last segment is `tail`, `tail -N` or `tail -n N` gets `set -o pipefail; ` in front. The exit code of the producer then shows in the result, which is what a test run needs. The note says so.
+- `tail-strip`: a pipeline of two or more segments whose last segment is `tail`, `tail -N` or `tail -n N` with a count under 100 loses that segment. Counts of 100 and more are a request for a large end of the output and stay. The note says `Trailing "| tail" removed`.
+- `head`: the same for a last segment `head`, `head -N` or `head -n N` with a count of 50 or more. It stays when a producer ends on a signal when `head` closes the pipe (`yes`, `tail`, `journalctl`, `cat`, `find`, `kubectl` and similar) or when an earlier segment has `-f`, `-F`, `--follow`, `-w` or `--watch`.
+
+`tail` and `tail-strip` exclude each other: with both listed, `tail` is active and one warning row goes to `bash-intercept.jsonl` for each Bash call.
+
+The rewrites are not made for a multi-line command, a command with `pipefail` already in it, a command that the splitter cannot read (substitutions, control constructs), a `Monitor` call (`updatedInput` does not apply there), or `permission_mode` `auto` (an input changed without a decision may be rejected there). Codex is skipped entirely: it has no Read or Edit tool. A refusal of an earlier guard (the role guard, the ultragoal and goal guards, the shell checks) leaves no rewrite and no note behind.
+
+Risk of the `tail` rewrite: after `pipefail` a command whose producer fails returns as a failed result. Claude Code keeps only the start and the end of a failed result, up to 10 000 characters. A script that relies on the exit code 0 of a pipeline despite a failing producer will see the failure. This is the intended signal.
+
+The `readonly` role summary (`[ROLE BASH]` message) leaves out the commands that the active `cat` or `search` rule refuses: `cat`, `head` and `tail` with `cat`, and `grep`, `rg` and `find` with `search`.
+
 #### Team Runtime Variables
 
 One opt-in variable of the team runtime (`src/team/`). It leaves behavior unchanged when unset.

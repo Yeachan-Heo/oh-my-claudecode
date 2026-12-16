@@ -6,7 +6,7 @@
 // 'verify' is weaker than 'readonly' by design; the limits are listed in docs/HOOKS.md.
 //
 // Exports: evaluateRoleBash(command, profile) and evaluateRoleToolCall(profile, toolName, toolInput) -> { ok, reason };
-// roleGuardsTool(profile, toolName); roleBashGuardMode(env), roleBashGuardRoles(env) -> Map<agentType, profile>; roleBashAllowedSummary(profile);
+// roleGuardsTool(profile, toolName); roleBashGuardMode(env), roleBashGuardRoles(env) -> Map<agentType, profile>; roleBashAllowedSummary(profile, omitted);
 // parseRoleBashRoles(text); ROLE_BASH_GUARD_MODES, ROLE_BASH_GUARD_PROFILES, DEFAULT_ROLE_BASH_GUARD_ROLES.
 
 import { splitSimpleCommands } from './bash-segments.mjs';
@@ -63,7 +63,8 @@ const READONLY_REDIRECTS = [
   { operator: '&>', fd: null, target: '/dev/null' },
 ];
 
-export const READONLY_ALLOWED_SUMMARY = `read-only commands (${[...READONLY_COMMANDS.keys()].join(', ')}), xargs with those commands, omc state read/list-active/get-status, git ${[...GIT_READONLY_SUBCOMMANDS].join(', ')}`;
+// The read-only sentence without the commands in omitted (those that OMC_BASH_INTERCEPT refuses): the refusal must not name them as allowed.
+const readonlyAllowedSummary = (omitted) => `read-only commands (${[...READONLY_COMMANDS.keys()].filter((name) => !omitted.has(name)).join(', ')}), xargs with those commands, omc state read/list-active/get-status, git ${[...GIT_READONLY_SUBCOMMANDS].join(', ')}`;
 export const VERIFY_ALLOWED_SUMMARY = 'tests, builds and scripts; file writes only to /tmp/, .omc/ and /dev/null';
 
 const commandName = (word) => word.split(/[\\/]/).pop().toLowerCase();
@@ -304,5 +305,5 @@ export function evaluateRoleToolCall(profile, toolName, toolInput) {
   return ALLOW;
 }
 
-// The sentence that names what the profile allows, in a refusal.
-export const roleBashAllowedSummary = (profile) => (profile === 'readonly' ? READONLY_ALLOWED_SUMMARY : VERIFY_ALLOWED_SUMMARY);
+// The sentence that names what the profile allows, in a refusal. omitted: the command names left out of the read-only list.
+export const roleBashAllowedSummary = (profile, omitted = new Set()) => (profile === 'readonly' ? readonlyAllowedSummary(omitted) : VERIFY_ALLOWED_SUMMARY);
