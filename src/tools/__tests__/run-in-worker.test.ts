@@ -1,7 +1,18 @@
-import { describe, expect, it } from 'vitest';
+import { existsSync } from 'fs';
+import { join } from 'path';
+import { execFileSync } from 'child_process';
+import { beforeAll, describe, expect, it } from 'vitest';
 import { runInWorker } from '../run-in-worker.js';
 
-// The worker script is bridge/tool-worker.cjs, built by `npm run build:tool-worker`.
+const REPO_ROOT = join(import.meta.dirname, '../../..');
+// The worker script is bridge/tool-worker.cjs. It is not committed: the test builds it when it is missing.
+const WORKER_SCRIPT = join(REPO_ROOT, 'bridge', 'tool-worker.cjs');
+
+beforeAll(() => {
+  if (existsSync(WORKER_SCRIPT)) return;
+  execFileSync(process.execPath, ['scripts/build-tool-worker.mjs'], { cwd: REPO_ROOT, stdio: 'pipe', timeout: 60_000 });
+}, 60_000);
+
 describe('runInWorker', () => {
   it('returns the payload of the echo task', async () => {
     await expect(runInWorker('echo', { x: 1 }, 1000)).resolves.toEqual({ x: 1 });
