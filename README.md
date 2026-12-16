@@ -398,7 +398,7 @@ omc ask gemini --prompt "propose UI polish ideas"
 omc ask antigravity --prompt "propose UI polish ideas"
 omc ask grok --prompt "cross-check this code review"
 omc ask cursor --prompt "apply this implementation plan"
-omc ask muse --agent-prompt critic --prompt "review this plan"
+omc ask codex --agent-prompt critic --prompt "review this plan"
 omc ask claude --agent-prompt executor --prompt "draft implementation steps"
 
 # Inside a Claude Code / OMC session
@@ -406,7 +406,7 @@ omc ask claude --agent-prompt executor --prompt "draft implementation steps"
 /ask codex "identify architecture risks"
 /ask antigravity "propose UI polish ideas"
 /ask cursor "apply this implementation plan"
-/ask muse --agent-prompt critic "review this plan"
+/ask codex --agent-prompt critic "review this plan"
 ```
 
 Canonical env vars:
