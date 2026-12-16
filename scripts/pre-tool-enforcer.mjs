@@ -33,6 +33,7 @@ import { isJevLogContextEnabled, isJevRowTelemetryEnabled, JEV_ROW_NO_ANSWER, je
 import { denialMarker, denialStateFileName, isDenialSwitchOn, registerDenial } from './lib/jev-denial-counter.mjs';
 import { JEV_POINTS } from './lib/jev-points.mjs';
 import { loadContextText } from './lib/context-text-loader.mjs';
+import { isAskContractOn, readDeepInterviewState, validateAsk } from './lib/ask-contract.mjs';
 
 // Inlined from src/config/models.ts — avoids a dist/ import so the hook works
 // before a build and stays consistent with the TypeScript source.
@@ -3471,6 +3472,27 @@ async function main() {
       // OMC_JEV_MAX_EFFORT_ALWAYS=1: the cap holds whether or not Jev set the effort.
       const effortCapped = capExplicitEffort(updatedToolInput || toolInput);
       if (effortCapped) updatedToolInput = effortCapped;
+    }
+
+    // Opt-in question contract (OMC_ASK_CONTRACT=1, lib/ask-contract.mjs). It runs before the notification below, so a refused
+    // question leaves no notice behind. The deep-interview round rules apply only to a fresh active state of this session.
+    if (toolName === 'AskUserQuestion' && isAskContractOn()) {
+      const askViolation = validateAsk(data.toolInput || data.tool_input || {}, readDeepInterviewState(stateDir, sessionId, STATE_STALE_MS));
+      if (askViolation) {
+        const askReason = denialReasonWithCounter('ask-contract', `[ASK CONTRACT] ${askViolation.code}: ${askViolation.hint}`, data, stateDir);
+        // A null reason is a release by the denial counter: the question goes on to the user.
+        if (askReason !== null) {
+          emitPreToolUseOutput({
+            continue: true,
+            hookSpecificOutput: {
+              hookEventName: 'PreToolUse',
+              permissionDecision: 'deny',
+              permissionDecisionReason: askReason,
+            },
+          }, data);
+          return;
+        }
+      }
     }
 
     // Send notification when AskUserQuestion is about to execute (user input needed)

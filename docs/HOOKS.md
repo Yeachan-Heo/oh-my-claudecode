@@ -501,6 +501,16 @@ A text the tokenizer cannot read to its end (a nest past the limit, or an ambigu
 | `OMC_SHELL_SYNTAX_TIMEOUT_MS` | `1000` | Time limit of the `bash -n` check in milliseconds (100-3000, so that a hung `bash` cannot use up the hook timeout; other values use the default). |
 | `OMC_SHELL_CHECKS_LOG_DIR` | `<state root>/state/shell-checks` | Log directory override. |
 
+#### Question Contract (`scripts/lib/ask-contract.mjs`)
+
+Opt-in check of `AskUserQuestion` calls in `pre-tool-enforcer.mjs`. Set `OMC_ASK_CONTRACT=1` to enable. Without it the hook behaves as before.
+
+A question that breaks the contract is denied with `[ASK CONTRACT] <code>: <hint>` and is not notified to the user. The content checks are `ASK_NO_QUESTIONS`, `ASK_EMPTY_QUESTION`, `ASK_EMPTY_OPTION`, `ASK_DUPLICATE_OPTION` (labels compared case-insensitively) and `ASK_PSEUDO_OTHER` (an option labelled Other, None of the above or similar, since the host adds its own Other row). While a deep-interview state of the same session is active and fresh (2 hours by `_meta.updatedAt`), the round checks also run: `DI_NO_THRESHOLD`, `DI_TOPOLOGY_INCOMPLETE` and `DI_BATCHED` (more than one question unless `frontier_mode` is `true`). A state that is missing, unreadable, stale or owned by another session skips the round checks only.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `OMC_ASK_CONTRACT` | (unset) | `1` enables the `AskUserQuestion` contract. Any other value leaves it off. |
+
 #### Repeated Failure Series (`scripts/lib/jev-failure-signature.mjs`)
 
 Opt-in steering for repeated tool failures in `post-tool-use-failure.mjs`. Set `OMC_JEV_FAILURE_SERIES=1` to enable. Without the variable the hook keeps its bare tool-name retry counter, its texts and its state format unchanged.
