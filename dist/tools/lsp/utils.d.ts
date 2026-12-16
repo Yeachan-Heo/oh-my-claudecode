@@ -55,4 +55,3 @@ export declare function countEdits(edit: WorkspaceEdit | null): {
     files: number;
     edits: number;
 };
-//# sourceMappingURL=utils.d.ts.map

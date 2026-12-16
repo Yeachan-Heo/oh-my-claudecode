@@ -23,4 +23,3 @@ export declare function saveInjectedRules(sessionId: string, data: {
  * Clear injected rules for a session.
  */
 export declare function clearInjectedRules(sessionId: string): void;
-//# sourceMappingURL=storage.d.ts.map

@@ -22,4 +22,3 @@ export declare function renderContextLimitWarning(contextPercent: number, thresh
  * Code API request body, so auto-compacting from this estimate would be unsafe.
  */
 export declare function renderPayloadLimitWarning(payloadEstimate: PayloadEstimate | null | undefined): string | null;
-//# sourceMappingURL=context-warning.d.ts.map

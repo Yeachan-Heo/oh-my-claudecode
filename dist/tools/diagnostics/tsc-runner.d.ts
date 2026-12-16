@@ -25,4 +25,3 @@ export interface TscResult {
  * @returns Result with diagnostics, error count, and warning count
  */
 export declare function runTscDiagnostics(directory: string): TscResult;
-//# sourceMappingURL=tsc-runner.d.ts.map

@@ -157,6 +157,8 @@ function discoverSkillsFromDir(skillsDir) {
 }
 /**
  * Discover all available commands from multiple sources
+ *
+ * @deprecated No replacement; removal in the next major.
  */
 export function discoverAllCommands() {
     const userCommandsDir = join(CLAUDE_CONFIG_DIR, 'commands');
@@ -193,6 +195,8 @@ export function discoverAllCommands() {
 }
 /**
  * Find a specific command by name
+ *
+ * @deprecated No replacement; removal in the next major.
  */
 export function findCommand(commandName) {
     const allCommands = discoverAllCommands();
@@ -319,6 +323,8 @@ function formatCommandTemplate(cmd, args) {
 }
 /**
  * Execute a slash command and return replacement text
+ *
+ * @deprecated No replacement; removal in the next major.
  */
 export function executeSlashCommand(parsed) {
     const command = findCommand(parsed.command);
@@ -344,6 +350,8 @@ export function executeSlashCommand(parsed) {
 }
 /**
  * List all available commands
+ *
+ * @deprecated No replacement; removal in the next major.
  */
 export function listAvailableCommands() {
     return listAvailableCommandsWithOptions();
@@ -360,4 +368,3 @@ export function listAvailableCommandsWithOptions(options) {
         scope: cmd.scope,
     }));
 }
-//# sourceMappingURL=executor.js.map

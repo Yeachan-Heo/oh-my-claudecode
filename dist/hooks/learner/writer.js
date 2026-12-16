@@ -127,4 +127,3 @@ export function checkDuplicateTriggers(triggers, projectRoot) {
     }
     return { isDuplicate: false };
 }
-//# sourceMappingURL=writer.js.map

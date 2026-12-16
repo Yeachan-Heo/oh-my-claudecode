@@ -105,4 +105,3 @@ export interface AtomicBatchWrite {
  */
 export declare function atomicWriteBatchSync(writes: AtomicBatchWrite[], hooks?: AtomicWriteHooks): void;
 export declare function safeReadJson<T>(filePath: string): Promise<T | null>;
-//# sourceMappingURL=atomic-write.d.ts.map

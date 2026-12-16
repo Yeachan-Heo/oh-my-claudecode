@@ -15,4 +15,3 @@ export declare class AgentNodeExecutor implements NodeExecutor {
     constructor(queryImpl?: AgentQueryImpl | undefined);
     execute(context: NodeExecutionContext): Promise<NodeExecutionOutput>;
 }
-//# sourceMappingURL=agent.d.ts.map
