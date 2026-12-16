@@ -52,10 +52,11 @@ const runner: RunnerExports = require('../../scripts/run.cjs');
 const HOOKS = JSON.parse(readFileSync(join(REPO_ROOT, 'hooks', 'hooks.json'), 'utf-8')) as HooksJson;
 
 // Commands that never fire on a SessionStart payload: their matchers are `init` and
-// `maintenance`, which belong to the Setup event (#5290). Listed so a fix removes them here.
-const KNOWN_EXCEPTIONS: Record<string, string> = {
-  'setup-init.mjs': 'SessionStart matcher "init" belongs to Setup (#5290)',
-  'setup-maintenance.mjs': 'SessionStart matcher "maintenance" belongs to Setup (#5290)',
+// `maintenance`, which belong to the Setup event (#5290). The event and matcher are pinned
+// so moving them to Setup fails this list and forces a real scenario.
+const KNOWN_EXCEPTIONS: Record<string, { event: string; matcher: string; reason: string }> = {
+  'setup-init.mjs': { event: 'SessionStart', matcher: 'init', reason: 'SessionStart matcher "init" belongs to Setup (#5290)' },
+  'setup-maintenance.mjs': { event: 'SessionStart', matcher: 'maintenance', reason: 'SessionStart matcher "maintenance" belongs to Setup (#5290)' },
 };
 
 // Hooks whose first awaited call in main is not a payload-dependent effect in any scenario.
@@ -144,13 +145,17 @@ function write(path: string, text: string): void {
 }
 
 function hookCommands() {
-  return Object.values(HOOKS.hooks).flatMap(entries => entries.flatMap(entry => entry.hooks))
-    .map(hook => {
-      const [runCjs, scriptArg, ...extraArgs] = hook.args;
-      if (hook.command !== 'node' || !runCjs.endsWith('/scripts/run.cjs')) throw new Error(`not a run.cjs hook: ${JSON.stringify(hook)}`);
-      const script = scriptArg.replace(PLUGIN_ROOT_VAR + '/scripts/', '');
-      return { key: [script, ...extraArgs].join(' '), target: { script, path: join(REPO_ROOT, 'scripts', script), extraArgs } };
-    });
+  return Object.entries(HOOKS.hooks).flatMap(([event, entries]) => entries.flatMap(entry => entry.hooks.map(hook => {
+    const [runCjs, scriptArg, ...extraArgs] = hook.args;
+    if (hook.command !== 'node' || !runCjs.endsWith('/scripts/run.cjs')) throw new Error(`not a run.cjs hook: ${JSON.stringify(hook)}`);
+    const script = scriptArg.replace(PLUGIN_ROOT_VAR + '/scripts/', '');
+    return {
+      key: [script, ...extraArgs].join(' '),
+      target: { script, path: join(REPO_ROOT, 'scripts', script), extraArgs },
+      event,
+      matcher: entry.matcher ?? '*',
+    };
+  })));
 }
 
 function normalize(text: string, base: string): string {
@@ -298,9 +303,26 @@ describe.skipIf(process.platform === 'win32')('hooks/hooks.json through run.cjs 
     expect(stale.map(scenario => scenario.id)).toEqual([]);
   });
 
-  it('known exceptions still name live hooks.json commands', () => {
-    const scripts = new Set(hookCommands().map(({ target }) => target.script));
-    expect(Object.keys(KNOWN_EXCEPTIONS).filter(script => !scripts.has(script))).toEqual([]);
+  it('known exceptions still name live hooks.json commands on their dead matchers', () => {
+    const live = new Set(hookCommands().map(({ key, event, matcher }) => `${event}\0${matcher}\0${key}`));
+    const stale = Object.entries(KNOWN_EXCEPTIONS)
+      .filter(([script, { event, matcher }]) => !live.has(`${event}\0${matcher}\0${script}`))
+      .map(([script]) => script);
+    expect(stale).toEqual([]);
+  });
+
+  it('every scenario payload names an event its command is registered under', () => {
+    const eventsByKey = new Map<string, Set<string>>();
+    for (const { key, event } of hookCommands()) {
+      const events = eventsByKey.get(key) ?? new Set<string>();
+      events.add(event);
+      eventsByKey.set(key, events);
+    }
+    const mismatched = SCENARIOS.filter(scenario => {
+      const key = [scenario.script, ...(scenario.args ?? [])].join(' ');
+      return !eventsByKey.get(key)?.has(String(scenario.payload.hook_event_name));
+    });
+    expect(mismatched.map(scenario => scenario.id)).toEqual([]);
   });
 
   it.each(SCENARIOS.map(scenario => [scenario.id, scenario] as const))('%s: run.cjs matches direct execution', (_id, scenario) => {
