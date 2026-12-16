@@ -8,12 +8,13 @@
  */
 
 import { z } from "zod";
-import { readFileSync, readdirSync, statSync, writeFileSync } from "fs";
+import { closeSync, fstatSync, openSync, readFileSync, readdirSync, statSync } from "fs";
 import { join, extname, resolve, normalize, relative, isAbsolute } from "path";
 import { createRequire } from "module";
 import { probeGitTopLevel } from "../lib/worktree-paths.js";
 import { isToolPathRestricted } from "../lib/security-config.js";
 import { safeRealpath } from "../lib/safe-realpath.js";
+import { atomicReplaceUserFileSync, type UserFileSnapshot } from "../lib/atomic-write.js";
 
 // Dynamic import for @ast-grep/napi
 // Graceful degradation: if the module is not available (e.g., in bundled/plugin context),
@@ -560,10 +561,22 @@ IMPORTANT: dryRun=true (default) only previews changes. Set dryRun=false to appl
       }[] = [];
       let totalReplacements = 0;
       const failed: { file: string; message: string }[] = [];
+      const fallbackFiles: string[] = [];
 
       for (const filePath of files) {
         try {
-          const content = readFileSync(filePath, "utf-8");
+          // Read through a descriptor: the identity and mtime taken here are what the
+          // write checks the file against.
+          const fd = openSync(filePath, "r");
+          let content: string;
+          let snapshot: UserFileSnapshot;
+          try {
+            const stats = fstatSync(fd, { bigint: true });
+            snapshot = { dev: stats.dev, ino: stats.ino, mtimeMs: stats.mtimeMs };
+            content = readFileSync(fd, "utf-8");
+          } finally {
+            closeSync(fd);
+          }
           const root = sg.parse(lang, content).root();
           const matches = root.findAll(pattern);
 
@@ -661,7 +674,11 @@ IMPORTANT: dryRun=true (default) only previews changes. Set dryRun=false to appl
 
           if (!dryRun && edits.length > 0) {
             try {
-              writeFileSync(filePath, newContent, "utf-8");
+              // The path restriction applies to the resolved target, checked right before the write.
+              validateToolPath(safeRealpath(filePath, { strict: true }));
+              if (atomicReplaceUserFileSync(filePath, newContent, snapshot).fallback) {
+                fallbackFiles.push(filePath);
+              }
             } catch (error) {
               // A write failure is reported, not counted as a replacement.
               failed.push({
@@ -703,9 +720,10 @@ IMPORTANT: dryRun=true (default) only previews changes. Set dryRun=false to appl
           ? `\n\n... and ${changes.length - 50} more changes`
           : "";
 
-      const failureText = failed
-        .map((f) => `Failed to write ${f.file}: ${f.message}`)
-        .join("\n");
+      const notices = [
+        ...fallbackFiles.map((file) => `Written in place (rename refused): ${file}`),
+        ...failed.map((f) => `Failed to write ${f.file}: ${f.message}`),
+      ].join("\n");
 
       return {
         content: [
@@ -715,7 +733,7 @@ IMPORTANT: dryRun=true (default) only previews changes. Set dryRun=false to appl
               header +
               changeList +
               footer +
-              (failureText ? `\n\n${failureText}` : "") +
+              (notices ? `\n\n${notices}` : "") +
               (dryRun ? "\n\nTo apply changes, run with dryRun: false" : ""),
           },
         ],
