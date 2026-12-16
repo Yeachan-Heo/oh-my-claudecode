@@ -417,6 +417,82 @@ describe('task list: rendering of the list', () => {
   });
 });
 
+describe('task list: phases in the rendering', () => {
+  const phased = [
+    { content: 'Login form', status: 'completed', phase: 'Auth' },
+    { content: 'Token refresh', status: 'in_progress', phase: 'Auth' },
+    { content: 'Run e2e', status: 'pending', phase: 'Verify' },
+  ];
+
+  it('heads the list with the phase of the task in progress and its done count; phases are numbered in order of first appearance', () => {
+    expect(L.renderList({ items: phased })).toBe('Phase 1/2 "Auth": 1/2 done.\nTasks 1/3 done. In progress: 2. Token refresh\nPending: 3. Run e2e');
+  });
+
+  it('without a task in progress the phase of the first open task heads the list', () => {
+    const items = [{ content: 'A', status: 'completed', phase: 'Auth' }, { content: 'B', status: 'pending', phase: 'Verify' }, { content: 'C', status: 'pending', phase: 'Verify' }];
+    expect(L.renderList({ items })).toBe('Phase 2/2 "Verify": 0/2 done.\nTasks 1/3 done. In progress: none\nPending: 2. B; 3. C');
+  });
+
+  it('no phase line when no open task has a phase', () => {
+    expect(L.renderList({ items: [{ content: 'A', status: 'completed', phase: 'Auth' }, { content: 'B', status: 'pending' }] })).toBe('Tasks 1/2 done. In progress: none\nPending: 2. B');
+  });
+
+  it('the phase line counts within the 1200 characters of the list', () => {
+    const items = Array.from({ length: 50 }, (_, i) => ({ content: `task ${i}`, status: 'pending', phase: `${i}${'p'.repeat(79)}` }));
+    const text = L.renderList({ items });
+    expect(text.length).toBeLessThanOrEqual(1200);
+    expect(text.startsWith(`Phase 1/50 "0${'p'.repeat(79)}": 0/1 done.\n`)).toBe(true);
+  });
+
+  it('the list tool keeps a phase of at most 80 characters and cuts a longer one', () => {
+    const [kept] = L.applyUpdate([], { items: [{ content: 'A', status: 'pending', phase: 'p'.repeat(200) }] }, 'note');
+    expect(kept.phase.length).toBe(80);
+  });
+});
+
+describe('task list: phases through the hooks', () => {
+  const outputText = (w) => JSON.parse(w.stdout).hookSpecificOutput?.updatedToolOutput?.[0]?.text;
+  const phased = () => [
+    { content: 'Login form', status: 'completed', phase: 'Auth' },
+    { content: 'Token refresh', status: 'in_progress', phase: 'Auth' },
+    { content: 'Run e2e', status: 'pending', phase: 'Verify' },
+  ];
+
+  it('the verifier saves the phase of each task and the answer starts with the phase of the task in progress', async () => {
+    const sid = session();
+    const w = await hook('post-tool-verifier.mjs', postToolUse(sid, LIST_TOOL, { items: phased() }));
+    expect(listOf(sid, 'main').items.map((x) => x.phase)).toEqual(['Auth', 'Auth', 'Verify']);
+    const text = outputText(w);
+    expect(text.startsWith('Phase 1/2 "Auth": 1/2 done.\n')).toBe(true);
+    expect(text).toContain('Tasks 1/3 done');
+  });
+
+  it('after a task is done the answer starts with the phase of the task that runs now', async () => {
+    const sid = session();
+    await hook('post-tool-verifier.mjs', postToolUse(sid, LIST_TOOL, { items: phased() }));
+    const w = await hook('post-tool-verifier.mjs', postToolUse(sid, LIST_TOOL, { done: [2] }));
+    expect(outputText(w).startsWith('Phase 2/2 "Verify": 0/1 done.\n')).toBe(true);
+  });
+
+  it('a list without phases answers with its count of tasks', async () => {
+    const sid = session();
+    const w = await hook('post-tool-verifier.mjs', postToolUse(sid, LIST_TOOL, { items: [{ content: 'Alpha', status: 'in_progress' }, { content: 'Beta', status: 'pending' }] }));
+    expect(outputText(w).startsWith('Tasks 0/2 done.')).toBe(true);
+  });
+
+  it('a phase is masked in the file the way a task text is', async () => {
+    const sid = session();
+    await hook('post-tool-verifier.mjs', postToolUse(sid, LIST_TOOL, { items: [{ content: 'Alpha', status: 'pending', phase: 'api_token=abc123' }] }));
+    expect(listOf(sid, 'main').items[0].phase).toBe('api_token=***');
+  });
+
+  it('a TodoWrite task keeps no phase', async () => {
+    const sid = session();
+    await hook('jev-task-list-state.mjs', postToolUse(sid, 'TodoWrite', { todos: [{ content: 'Alpha', status: 'pending', phase: 'Auth' }] }));
+    expect(listOf(sid, 'main').items[0]).not.toHaveProperty('phase');
+  });
+});
+
 describe('task list: batch hook (not registered)', () => {
   it('writes one row per batch for the main thread and a subagent, through the runner', async () => {
     const sid = session();

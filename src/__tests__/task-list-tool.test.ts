@@ -260,6 +260,16 @@ describe('task_list replies', () => {
     }
   });
 
+  it('takes a phase of at most 80 characters and refuses an empty, longer or non-text one, naming the phase', async () => {
+    expect((await call({ items: [{ content: 'A', status: 'pending', phase: 'Auth' }] })).isError).toBeUndefined();
+    expect((await call({ items: [{ content: 'A', status: 'pending', phase: 'p'.repeat(80) }] })).isError).toBeUndefined();
+    for (const phase of ['p'.repeat(81), 'p'.repeat(200), '', ' ', 5, null, {}]) {
+      const r = await call({ items: [{ content: 'A', status: 'pending', phase }] });
+      expect(r.isError, JSON.stringify(phase).slice(0, 40)).toBe(true);
+      expect(r.content[0].text).toContain('phase');
+    }
+  });
+
   it('rejects a note that is present but not a string, as the schema declares it, before it acknowledges the call', async () => {
     // the standalone server hands the raw arguments to the handler, so the handler holds every item to the schema
     for (const note of [5, true, null, {}, { text: 'x' }, [], ['a']]) {
