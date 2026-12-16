@@ -70,14 +70,20 @@ async function main() {
 
   try {
     const data = JSON.parse(input);
-    await runAgentPool(data);
+    // A stop releases its pool reservation only after the tracker has decided: a blocked stop keeps the agent working.
+    if (action !== 'stop') await runAgentPool(data);
     const { processSubagentStart, processSubagentStop } = await import('../dist/hooks/subagent-tracker/index.js');
 
     let result;
     if (action === 'start') {
       result = await processSubagentStart(data);
     } else if (action === 'stop') {
-      result = await processSubagentStop(data);
+      try {
+        result = await processSubagentStop(data);
+      } finally {
+        // A blocked stop keeps the agent working, so its reservation stays; a failed stop still releases it.
+        if (result?.decision !== 'block') await runAgentPool(data);
+      }
     } else {
       console.error(`[subagent-tracker] Unknown action: ${action}`);
       console.log(JSON.stringify({ continue: true, suppressOutput: true }));

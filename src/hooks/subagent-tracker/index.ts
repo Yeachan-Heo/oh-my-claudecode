@@ -31,6 +31,8 @@ import {
   isAbnormalTermination,
   type WorktreeDirtyEvidence,
 } from './worktree-evidence.js';
+import { resolveSubagentReport } from './report-source.js';
+import { evaluateStopGate } from './stop-gate.js';
 
 // ============================================================================
 // Types
@@ -59,6 +61,8 @@ export interface SubagentInfo {
   telemetry_note?: string;
   /** Bounded dirty-worktree evidence recorded on abnormal termination (#3663). */
   worktree_evidence?: WorktreeDirtyEvidence;
+  /** Completion-gate reminders already sent for this agent (OMC_SUBAGENT_STOP_GATE=1). */
+  stop_gate_attempts?: number;
 }
 
 export interface ToolUsageEntry {
@@ -124,6 +128,9 @@ export interface SubagentStopInput {
   agent_id?: string;
   agent_type?: string;
   output?: string;
+  last_assistant_message?: string;
+  stop_hook_active?: boolean;
+  agent_transcript_path?: string;
   /** @deprecated The SDK does not provide a success field. Use inferred status instead. */
   success?: boolean;
 }
@@ -137,6 +144,8 @@ export interface HookOutput {
     stale_agents?: string[];
   };
   suppressOutput?: boolean;
+  decision?: "block";
+  reason?: string;
 }
 
 export interface AgentIntervention {
@@ -865,6 +874,25 @@ export function processSubagentStop(input: SubagentStopInput): HookOutput {
       // so the running entry cannot leak as "running" forever.
       if (agentIndex === -1 && input.agent_id) {
         agentIndex = findReconcilableRunningAgent(state, input.agent_type);
+      }
+
+      // Completion gate (OMC_SUBAGENT_STOP_GATE=1). The reminder count lives on the agent entry, so a
+      // stop without a tracked entry is not gated: it could never reach the reminder limit.
+      if (agentIndex !== -1 && process.env.OMC_SUBAGENT_STOP_GATE === "1") {
+        const gated = state.agents[agentIndex];
+        const report = resolveSubagentReport(getOmcRoot(input.cwd), sessionId, input.agent_id, input);
+        const verdict = evaluateStopGate({
+          report: report.text,
+          agentType: gated.agent_type || input.agent_type,
+          attempts: gated.stop_gate_attempts ?? 0,
+          abnormal: isAbnormalTermination({ success: input.success, output: input.output ?? input.last_assistant_message }),
+          openTasks: [],
+        });
+        if (verdict.decision === "remind") {
+          gated.stop_gate_attempts = (gated.stop_gate_attempts ?? 0) + 1;
+          writeTrackingStateLocked(input.cwd, state, sessionId);
+          return { continue: true, decision: "block", reason: verdict.reason };
+        }
       }
 
       if (agentIndex !== -1) {

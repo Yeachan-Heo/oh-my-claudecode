@@ -272,7 +272,9 @@ Fires when a subagent completes.
 |--------|------|---------|
 | `subagent-tracker.mjs stop` | Tracks subagent completion | 5s |
 
-With `OMC_JEV_POOL=1`, `subagent-tracker.mjs stop` also releases the agent-pool reservation of the stopped agent: the alive one that carries its `agent_id`, else the oldest alive one of the session that has no `agent_id` recorded, else the oldest alive one, else the oldest pending one; also when the tracker is skipped.
+With `OMC_JEV_POOL=1`, `subagent-tracker.mjs stop` also releases the agent-pool reservation of the stopped agent: the alive one that carries its `agent_id`, else the oldest alive one of the session that has no `agent_id` recorded, else the oldest alive one, else the oldest pending one; also when the tracker is skipped. A stop that the completion gate blocks keeps the reservation.
+
+With `OMC_SUBAGENT_STOP_GATE=1`, the tracker holds back the stop of an OMC agent (`oh-my-claudecode:<role>`) whose final report is empty, shorter than 40 characters, or, for the eight roles with a final-response contract, lacks the section that contract requires. The hook returns `{"continue":true,"decision":"block","reason":...}` and the agent is not marked completed. Each agent is held back at most 3 times; the fourth stop completes it. A report starting with `SUCCESS` or `FAILED:` passes the section check. Abnormal terminations, host agent types, and stops without a tracked agent entry pass.
 
 ### PreCompact
 

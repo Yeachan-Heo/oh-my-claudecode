@@ -1177,6 +1177,8 @@ export interface HookOutput {
   message?: string;
   /** Reason for blocking (when continue=false) */
   reason?: string;
+  /** Holds back a SubagentStop; `reason` is shown to the agent */
+  decision?: "block";
   /** Modified tool input (for pre-tool hooks) */
   modifiedInput?: unknown;
 }
@@ -3254,6 +3256,9 @@ async function processHookImpl(
           hook_event_name: "SubagentStop",
           output: normalizedStop.output as string | undefined,
           success: normalizedStop.success as boolean | undefined,
+          last_assistant_message: normalizedStop.last_assistant_message as string | undefined,
+          stop_hook_active: normalizedStop.stop_hook_active as boolean | undefined,
+          agent_transcript_path: normalizedStop.agent_transcript_path as string | undefined,
         };
         // recordAgentStop is already called inside processSubagentStop,
         // so we don't call it here to avoid duplicate session replay entries.
