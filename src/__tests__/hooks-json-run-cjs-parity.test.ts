@@ -127,6 +127,10 @@ const SCENARIOS: Scenario[] = [
   { id: 'budget-stop', script: 'budget-guard.mjs', payload: stop('Partially done, more to do.') },
   { id: 'cs-stop', script: 'code-simplifier.mjs', payload: stop('Done.') },
   { id: 'se-exit', script: 'session-end.mjs', payload: { hook_event_name: 'SessionEnd', reason: 'prompt_input_exit' } },
+  // Outside an account session (no OMC_ACCOUNTS_STATE_DIR) each account notice hook ends with no output.
+  { id: 'an-stop', script: 'accounts-notice.mjs', payload: stop('Done.') },
+  { id: 'an-prompt', script: 'accounts-notice.mjs', payload: { hook_event_name: 'UserPromptSubmit', prompt: 'continue' } },
+  { id: 'an-failure', script: 'accounts-notice.mjs', payload: { hook_event_name: 'StopFailure', session_id: 'sess-1', error: 'rate_limit' } },
 ];
 
 // Commands that run.cjs routes through a Worker thread, derived from run.cjs itself.
