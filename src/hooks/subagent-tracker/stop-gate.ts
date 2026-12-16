@@ -7,7 +7,7 @@
  */
 
 import { existsSync } from "fs";
-import { join } from "path";
+import { dirname, join } from "path";
 import { fileURLToPath } from "url";
 
 /**
@@ -81,7 +81,8 @@ export const FINAL_REPORT_CONTRACTS: Readonly<Record<string, FinalReportContract
 };
 
 const OMC_AGENT_PREFIX = "oh-my-claudecode:";
-const AGENTS_DIR = fileURLToPath(new URL("../../../agents", import.meta.url));
+// A directory the runtime reads, not a module it loads: joined from the file, as scripts/pre-tool-enforcer.mjs does.
+const AGENTS_DIR = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "..", "agents");
 const AGENT_FILE_NAME = /^[a-z][a-z0-9-]*$/;
 const EXIT_OPTIONS =
   "Either finish the work and end with the full report for your role, or end with a report that starts with SUCCESS or FAILED: <reason>.";

@@ -40,6 +40,10 @@ import { evaluateStopGate, reviewVerdictOf, verdictRoleOf } from './stop-gate.js
 import { currentTreeBinding, TREE_BINDING_BUDGET_MS, type TreeBinding } from '../../lib/tree-binding.js';
 import { appendReviewRecord } from '../../ultragoal/review-records.js';
 
+// scripts/subagent-tracker.mjs loads the report source through this module: the inventory graph reads only the tracked dist files,
+// and dist/hooks/subagent-tracker/index.js is one of them, while report-source.js is not.
+export { resolveSubagentReport };
+
 // ============================================================================
 // Types
 // ============================================================================
