@@ -273,6 +273,50 @@ describe('task list: state hook (PostToolUse)', () => {
   });
 });
 
+describe('task list: one switch (the PostToolUse verifier saves the list)', () => {
+  it('with OMC_TASK_LIST=1 the verifier saves the list of a list call and answers continue', async () => {
+    const sid = session();
+    const w = await hook('post-tool-verifier.mjs', postToolUse(sid, LIST_TOOL, { items: [{ content: 'Alpha', status: 'in_progress' }, { content: 'Beta', status: 'pending' }] }, { tool_use_id: 'tu1' }));
+    expect(w.code).toBe(0);
+    expect(w.json?.continue).toBe(true);
+    expect(listOf(sid, 'main').items).toHaveLength(2);
+  });
+
+  it('without OMC_TASK_LIST the verifier writes no list', async () => {
+    const sid = session();
+    await hook('post-tool-verifier.mjs', postToolUse(sid, LIST_TOOL, { items: [{ content: 'Alpha', status: 'pending' }] }, { tool_use_id: 'tu1' }), envFor({ OMC_TASK_LIST: undefined }));
+    expect(existsSync(listFile(sid, 'main'))).toBe(false);
+  });
+
+  it('OMC_SKIP_HOOKS=task-list turns the verifier write off', async () => {
+    const sid = session();
+    await hook('post-tool-verifier.mjs', postToolUse(sid, LIST_TOOL, { items: [{ content: 'Alpha', status: 'pending' }] }, { tool_use_id: 'tu1' }), envFor({ OMC_SKIP_HOOKS: 'task-list' }));
+    expect(existsSync(listFile(sid, 'main'))).toBe(false);
+  });
+
+  it('the verifier and the state hook run on the same call at once: the list advances once', async () => {
+    const sid = session();
+    await hook('jev-task-list-state.mjs', postToolUse(sid, LIST_TOOL, { items: [{ content: 'Alpha', status: 'in_progress' }, { content: 'Beta', status: 'pending' }, { content: 'Gamma', status: 'pending' }] }, { tool_use_id: 'tu0' }));
+    const before = listOf(sid, 'main').updates;
+    const advance = postToolUse(sid, LIST_TOOL, { advance: true }, { tool_use_id: 'tu2' });
+    const [a, b] = await Promise.all([hook('post-tool-verifier.mjs', advance), hook('jev-task-list-state.mjs', advance)]);
+    expect(a.json?.continue).toBe(true);
+    expect(b.json).toEqual({ continue: true, suppressOutput: true });
+    const l = listOf(sid, 'main');
+    expect(statuses(l.items)).toBe('completed,in_progress,pending');
+    expect(l.updates - before).toBe(1);
+  });
+
+  it('calls of two tool_use_ids in the order x, y, x, y advance the list twice: a repeated id is one call', () => {
+    const sid = session();
+    const env = envFor();
+    const call = (tool_input, tool_use_id) => L.recordListCall({ session_id: sid, tool_name: LIST_TOOL, tool_input, tool_use_id }, env);
+    call({ items: [{ content: 'Alpha', status: 'in_progress' }, { content: 'Beta', status: 'pending' }, { content: 'Gamma', status: 'pending' }, { content: 'Delta', status: 'pending' }] }, 'set');
+    for (const id of ['x', 'y', 'x', 'y']) call({ advance: true }, id);
+    expect(statuses(L.readList(sid, 'main', env).items)).toBe('completed,completed,in_progress,pending');
+  });
+});
+
 describe('task list: batch hook (not registered)', () => {
   it('writes one row per batch for the main thread and a subagent, through the runner', async () => {
     const sid = session();
@@ -307,15 +351,14 @@ describe('task list: batch hook (not registered)', () => {
 });
 
 describe('task list: storage library', () => {
-  it('the state hook is not registered in hooks/hooks.json; the matcher shown in docs/HOOKS.md names exactly the list tools', () => {
+  it('the state hook is not registered in hooks/hooks.json; the verifier is registered for every tool and the docs ask for no registration', () => {
     expect(JSON.stringify(HOOKS)).not.toContain('jev-task-list-state');
+    const verifier = HOOKS.hooks.PostToolUse.find((e) => e.matcher === '*' && e.hooks.some((h) => h.args?.some((a) => a.endsWith('post-tool-verifier.mjs'))));
+    expect(verifier).toBeDefined();
     const doc = readFileSync(join(ROOT, 'docs', 'HOOKS.md'), 'utf8');
-    const section = doc.slice(doc.indexOf('#### Task List'));
-    const snippet = JSON.parse(section.match(/```json\n([\s\S]*?)\n```/)[1]);
-    const entry = snippet.hooks.PostToolUse[0];
-    expect([...entry.matcher.split('|')].sort()).toEqual([...L.LIST_TOOL_NAMES].sort());
-    expect(entry.hooks[0].timeout).toBe(3);
-    expect(entry.hooks[0].command).toBe('node "<plugin-root>/scripts/run.cjs" "<plugin-root>/scripts/jev-task-list-state.mjs"');
+    const start = doc.indexOf('#### Task List');
+    const section = doc.slice(start).split(/\n#{2,4} /)[0];
+    expect(section).not.toContain('register it yourself');
     expect(L.LIST_TOOL_NAMES.every((name) => L.isListTool(name))).toBe(true);
   });
 
