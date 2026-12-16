@@ -1523,3 +1523,79 @@ describe('headings inside <remember> notes in the template hook', () => {
     expect(pattern('templates/hooks/post-tool-use.mjs')).toBe(pattern('src/hooks/notepad/index.ts'));
   });
 });
+
+describe('Agent is handled like Task', () => {
+  it.each(['Task', 'Agent'])('%s launched in the background reports the launch', (toolName) => {
+    const out = runPostToolVerifier({
+      tool_name: toolName,
+      tool_input: { description: 'explore', run_in_background: true },
+      tool_response: 'ok',
+      session_id: `agent-bg-${toolName}`,
+    });
+
+    expect(out.hookSpecificOutput.additionalContext).toContain('Background task launched');
+  });
+
+  it.each(['Task', 'Agent'])('%s output over the analysis limit is clipped', (toolName) => {
+    const out = runPostToolVerifier(
+      {
+        tool_name: toolName,
+        tool_input: {},
+        tool_response: `ok:${'x'.repeat(5000)}`,
+        session_id: `agent-clip-${toolName}`,
+        cwd: process.cwd(),
+      },
+      {
+        OMC_AGENT_OUTPUT_ANALYSIS_LIMIT: '300',
+        OMC_AGENT_OUTPUT_SUMMARY_LIMIT: '90',
+      },
+    );
+
+    expect(out.hookSpecificOutput?.additionalContext).toContain('Agent result stream clipped');
+  });
+
+  it.each(['Task', 'Agent'])('%s output with a <remember> tag is written to the notepad', (toolName) => {
+    withTempDir((tempDir) => {
+      runPostToolVerifier({
+        tool_name: toolName,
+        tool_input: {},
+        tool_response: '<remember priority>keep this rule</remember><remember>second note</remember>',
+        session_id: `agent-remember-${toolName}`,
+        cwd: tempDir,
+      });
+
+      const [priority, working] = readFileSync(join(tempDir, '.omc', 'notepad.md'), 'utf-8').split('## Working Memory');
+      expect(priority).toContain('## Priority Context');
+      expect(priority).toContain('keep this rule');
+      expect(working).toContain('second note');
+    });
+  });
+
+  it.each(['Task', 'Agent'])('%s near the context threshold gets the preemptive warning', (toolName) => {
+    withTempDir((tempDir) => {
+      const transcriptPath = join(tempDir, 'transcript.jsonl');
+      writeFileSync(
+        transcriptPath,
+        `${JSON.stringify({ message: { usage: { input_tokens: 72, context_window: 100 } } })}\n`,
+      );
+
+      const out = runPostToolVerifier(
+        {
+          cwd: tempDir,
+          transcript_path: transcriptPath,
+          tool_name: toolName,
+          tool_input: {},
+          tool_response: 'ok',
+          session_id: `agent-preemptive-${toolName}`,
+        },
+        {
+          OMC_QUIET: '2',
+          OMC_PREEMPTIVE_COMPACTION_WARNING_PERCENT: '70',
+          OMC_PREEMPTIVE_COMPACTION_CRITICAL_PERCENT: '90',
+        },
+      );
+
+      expect(out.hookSpecificOutput?.additionalContext).toContain('[OMC WARNING] Context at 72%');
+    });
+  });
+});
