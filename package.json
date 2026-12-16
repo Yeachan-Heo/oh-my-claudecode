@@ -45,6 +45,7 @@
     "!skills/statechart/scripts/test/**",
     "templates",
     "docs",
+    "!docs/jev/evidence/**",
     ".claude-plugin",
     ".mcp.json",
     "README.md",

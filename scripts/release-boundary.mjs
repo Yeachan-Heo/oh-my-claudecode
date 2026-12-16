@@ -319,19 +319,23 @@ function assertExactBins(packageJson) {
   }
 }
 
+export function isForbiddenOperationalArchivePath(path) {
+  const basenamePart = basename(path).toLowerCase();
+  return (
+    path === '.gjc' || path.startsWith('.gjc/') ||
+    path === '.omc' || path.startsWith('.omc/') ||
+    path === 'logs' || path.startsWith('logs/') ||
+    path === 'sessions' || path.startsWith('sessions/') ||
+    basenamePart.endsWith('.log') ||
+    /(?:^|\/)(?:release-)?evidence(?:[-_./]|$)/i.test(path) ||
+    /(?:^|\/)session(?:[-_.].*)?\.(?:json|log|txt)$/i.test(path)
+  );
+}
+
 function assertForbiddenArchivePaths(entries) {
   for (const entry of entries) {
     const path = entry.path.slice('package/'.length);
-    const basenamePart = basename(path).toLowerCase();
-    if (
-      path === '.gjc' || path.startsWith('.gjc/') ||
-      path === '.omc' || path.startsWith('.omc/') ||
-      path === 'logs' || path.startsWith('logs/') ||
-      path === 'sessions' || path.startsWith('sessions/') ||
-      basenamePart.endsWith('.log') ||
-      /(?:^|\/)(?:release-)?evidence(?:[-_./]|$)/i.test(path) ||
-      /(?:^|\/)session(?:[-_.].*)?\.(?:json|log|txt)$/i.test(path)
-    ) {
+    if (isForbiddenOperationalArchivePath(path)) {
       fail(`archive contains forbidden operational artifact: package/${path}`);
     }
     if (
