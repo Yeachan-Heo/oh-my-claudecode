@@ -22,4 +22,3 @@ export interface RegisterStandaloneShutdownHandlersOptions {
 export declare function registerStandaloneShutdownHandlers(options: RegisterStandaloneShutdownHandlersOptions): {
     shutdown: (reason: string) => Promise<void>;
 };
-//# sourceMappingURL=standalone-shutdown.d.ts.map

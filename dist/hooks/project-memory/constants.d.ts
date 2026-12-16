@@ -30,4 +30,3 @@ export declare const FRAMEWORK_PATTERNS: Record<string, {
 export declare const MAIN_DIRECTORIES: string[];
 export declare const BUILD_COMMAND_PATTERNS: RegExp[];
 export declare const TEST_COMMAND_PATTERNS: RegExp[];
-//# sourceMappingURL=constants.d.ts.map

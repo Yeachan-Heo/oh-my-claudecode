@@ -22,4 +22,3 @@ export declare function createContentHash(content: string): string;
  * Check if content hash already exists in cache.
  */
 export declare function isDuplicateByContentHash(hash: string, cache: Set<string>): boolean;
-//# sourceMappingURL=matcher.d.ts.map

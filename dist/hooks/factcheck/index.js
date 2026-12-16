@@ -117,4 +117,3 @@ export function runFactcheck(claims, options) {
     const mode = options?.mode ?? config.factcheck.mode;
     return runChecks(claims, mode, config.factcheck, options?.runtimeCwd);
 }
-//# sourceMappingURL=index.js.map

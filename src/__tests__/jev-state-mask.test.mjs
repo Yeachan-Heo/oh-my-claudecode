@@ -1381,7 +1381,7 @@ describe('maskJevState: the cost is the window, not the input', () => {
     });
 
     it('sends the line when its secret path starts beyond that: nothing of the path is sent, and the rest of the line is not read', () => {
-      // a deliberate cost bound (see HOOKS.md): the rest of a longer line is not read, so a secret path that starts further on does not omit the part that is sent
+      // a deliberate cost bound (see docs/JEV.md): the rest of a longer line is not read, so a secret path that starts further on does not omit the part that is sent
       const text = textWithPathAt(LINE_EXTENSION + 200);
       const sent = sentOf(text);
       expect(sent.startsWith('first line\necho hunter2 > x x')).toBe(true);

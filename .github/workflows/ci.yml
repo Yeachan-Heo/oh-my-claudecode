@@ -30,7 +30,9 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          # Nothing here loads better-sqlite3. On Node 20 `npm ci` spends about a minute on it (12.10+ ships no
+          # Node 20 prebuild); the Node 20 test and build jobs keep that install path tested.
+          node-version: '24'
           cache: 'npm'
 
       - name: Install dependencies
@@ -66,7 +68,7 @@ jobs:
         run: npm ci
 
       - name: Build TypeScript for runtime entrypoint tests
-        run: npx tsc
+        run: npx tsc -p tsconfig.build.json
 
       - name: Run functional tests
         run: npm test -- --run
@@ -340,7 +342,8 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          # Same as the lint job: the gate only loads @ast-grep/napi, never better-sqlite3.
+          node-version: '24'
           cache: 'npm'
 
       - name: Install dependencies

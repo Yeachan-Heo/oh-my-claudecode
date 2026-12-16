@@ -8,6 +8,7 @@ import { provisionStandaloneStateLockBridge } from '../installer/index.js';
 import { getProcessStartIdentitySync } from '../platform/process-utils.js';
 import { afterAll, describe, expect, it } from 'vitest';
 import { copyHookLibDir } from './helpers/hook-lib.js';
+import { isUnderspecifiedForExecution } from '../hooks/keyword-detector/index.js';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const NODE = process.execPath;
@@ -101,7 +102,7 @@ describe('keyword-detector.mjs mode-message dispatch', () => {
         nonce: randomUUID(),
       }));
 
-      const output = runKeywordDetector('ralph this task', cwd, sessionId, {
+      const output = runKeywordDetector('ralph this task in src/app.ts', cwd, sessionId, {
         OMC_TEST_BETTER_SQLITE3_LOAD_FAILURE: '1',
       });
       const context = output.hookSpecificOutput?.additionalContext ?? '';
@@ -144,6 +145,7 @@ describe('keyword-detector.mjs mode-message dispatch', () => {
   // The platform handles ultrathink natively, so the hook adds no text for it on either detector.
   it.each([
     'ultrathink the race',
+    'think hard about the race',
     'think deeply about the race',
   ])('injects no text for the ultrathink keyword in "%s"', (prompt) => {
     for (const detectorPath of [SCRIPT_PATH, TEMPLATE_PATH]) {
@@ -314,15 +316,15 @@ describe('keyword-detector.mjs mode-message dispatch', () => {
   it('drops code-editing modes when the prompt forbids implementation, unless it is a slash command', () => {
     const ctx = (p: string) => runKeywordDetector(p).hookSpecificOutput?.additionalContext ?? '';
     expect(ctx('ralph: review the auth module. Read-only review, no code changes.')).not.toContain('RALPH');
-    expect(ctx('/oh-my-claudecode:ralph review auth, no code changes')).toContain('RALPH');
+    expect(ctx('/oh-my-claudecode:ralph review src/auth.ts, no code changes')).toContain('RALPH');
   });
 
   it.each([
-    ['ralph: fix the cron.\nRead the workflow docs first.', 'RALPH'],
-    ['/oh-my-claudecode:ralph fix the cron.\nRead the workflow docs first.', 'RALPH'],
+    ['ralph: fix the cron in src/cron.ts.\nRead the workflow docs first.', 'RALPH'],
+    ['/oh-my-claudecode:ralph fix the cron in src/cron.ts.\nRead the workflow docs first.', 'RALPH'],
     ['autopilot: lot 2.\nRead the docs first.', 'AUTOPILOT'],
     ['ralplan: plan the lot.\nRead the docs first.', 'RALPLAN'],
-    ['ralph: fix M-4.\nSteps: red → green.', 'RALPH'],
+    ['ralph: fix M-4 in src/m4.ts.\nSteps: red → green.', 'RALPH'],
   ] as const)('routes leading explicit invocation %s in both shipped hooks', (prompt, keyword) => {
     for (const detectorPath of [SCRIPT_PATH, TEMPLATE_PATH]) {
       const output = runKeywordDetector(prompt, process.cwd(), `session-4550-${keyword}`, {}, detectorPath);
@@ -357,6 +359,35 @@ describe('keyword-detector.mjs mode-message dispatch', () => {
     for (const detectorPath of [SCRIPT_PATH, TEMPLATE_PATH]) {
       const output = runKeywordDetector(prompt, process.cwd(), 'session-5007-separator', {}, detectorPath);
       expect(output.hookSpecificOutput?.additionalContext ?? '').toContain('[MAGIC KEYWORD: AUTOPILOT]');
+    }
+  });
+
+  it.each([
+    'When you are ready, build me a CLI for invoices.',
+    'When ready build me a CLI for invoices.',
+    'What I need is for you to build me a CLI for invoices.',
+    '- When you are ready, build me a CLI for invoices.',
+    '1. What I need is for you to build me a CLI for invoices.',
+    'Where possible, build me a CLI for invoices.',
+    'Based on commit abc1234 build me a CLI for invoices.',
+    'Implement this request: "When ready build me a CLI for invoices."',
+    'Implement this request: (When ready build me a CLI for invoices.)',
+  ])('activates autopilot for the creation request "%s" in both shipped hooks', (prompt) => {
+    for (const detectorPath of [SCRIPT_PATH, TEMPLATE_PATH]) {
+      const output = runKeywordDetector(prompt, process.cwd(), 'session-5417-creation', {}, detectorPath);
+      expect(output.hookSpecificOutput?.additionalContext ?? '').toContain('[MAGIC KEYWORD: AUTOPILOT]');
+    }
+  });
+
+  it.each([
+    'When you are ready, should I build me a CLI for invoices',
+    'When do I build me a CLI for invoices?',
+    'Where possible, should I build me a CLI for invoices?',
+    'Implement this request: "When do I build me a CLI for invoices?"',
+  ])('keeps the conditional question "%s" out of autopilot in both shipped hooks', (prompt) => {
+    for (const detectorPath of [SCRIPT_PATH, TEMPLATE_PATH]) {
+      const output = runKeywordDetector(prompt, process.cwd(), 'session-5417-conditional-question', {}, detectorPath);
+      expect(output.hookSpecificOutput?.additionalContext ?? '').not.toContain('[MAGIC KEYWORD: AUTOPILOT]');
     }
   });
 
@@ -855,7 +886,7 @@ diff --git a/a b/b
 
   it.each([
     '/oh-my-claudecode:ralph issue #3411',
-    'ralph this',
+    'ralph this in src/app.ts',
   ])('still activates ralph for issue #3411 explicit invocation: %s', (prompt) => {
     const cwd = mkdtempSync(join(tmpdir(), 'keyword-detector-ralph-3411-positive-'));
     const sessionId = `session-3411-positive-${prompt.replace(/\W+/g, '-').slice(0, 80)}`;
@@ -896,9 +927,9 @@ diff --git a/a b/b
 
   it('still activates ralph for explicit imperative prompts from issue #3162', () => {
     const cases = [
-      { prompt: '/ralph fix parser', mode: 'ralph' },
-      { prompt: 'run ralph on this issue', mode: 'ralph' },
-      { prompt: '랄프 켜', mode: 'ralph' },
+      { prompt: '/ralph fix parser in src/parser.ts', mode: 'ralph' },
+      { prompt: 'run ralph on this issue #42', mode: 'ralph' },
+      { prompt: '랄프 켜 src/app.ts', mode: 'ralph' },
     ] as const;
 
     for (const { prompt, mode } of cases) {
@@ -916,7 +947,7 @@ diff --git a/a b/b
     for (const detectorPath of [SCRIPT_PATH, TEMPLATE_PATH]) {
       const cwd = mkdtempSync(join(tmpdir(), 'keyword-detector-ralph-independent-'));
       const sessionId = `session-ralph-independent-${detectorPath.includes('templates') ? 'template' : 'script'}`;
-      const output = runKeywordDetector('ralph fix parser', cwd, sessionId, {}, detectorPath);
+      const output = runKeywordDetector('ralph fix parser in src/parser.ts', cwd, sessionId, {}, detectorPath);
       const context = output.hookSpecificOutput?.additionalContext ?? '';
       const stateDir = join(cwd, '.omc', 'state', 'sessions', sessionId);
       const ralphStatePath = join(stateDir, 'ralph-state.json');
@@ -1068,6 +1099,43 @@ diff --git a/a b/b
     expect(existsSync(join(cwd, '.omc', 'state', 'sessions', sessionId, 'autopilot-state.json'))).toBe(true);
   });
 
+  // The creation phrases go through the explicit autopilot gate: a question or a quoted example does not start it.
+  it.each<[string, boolean]>([
+    ['what if you build me an app for invoices?', false],
+    ['the docs say "build me an app for invoices" is an example', false],
+    ['build me an app for invoices', true],
+    ['Do build me a CLI to list local files.', true],
+    ['Do me a favor and build me a CLI for invoices.', true],
+    ['Do you build me a CLI for invoices', false],
+    ['I want a dashboard with the heading "What changed?"', true],
+    ['Build me a CLI with the prompt “Ready?”', true],
+    ['Build me a CLI with the prompt “Ready?” or not?', false],
+    ['what if you make me a tool for invoices?', false],
+    ['the docs say "make me a tool for invoices" is an example', false],
+    ['make me a tool for invoices', true],
+    ['what if I want a dashboard for invoices?', false],
+    ['the docs say "I want a dashboard for invoices" is an example', false],
+    ['I want a dashboard for invoices', true],
+    ['what if I want an api for invoices?', false],
+    ['the docs say "I want an api for invoices" is an example', false],
+    ['I want an api for invoices', true],
+    ['Thanks. Now build me an app for invoices.', true],
+    ['Thanks. Now I want a dashboard for invoices', true],
+    ['Build me a CLI: it should list local files.', true],
+    ['Build me a CLI: should it support local files?', true],
+    ['I want a dashboard: the data comes from Postgres.', true],
+    ['Thanks. Now build me a CLI: it should list local files.', true],
+    ['Thanks. Now build me a CLI: should it support local files?', true],
+    ['Build me a CLI, should it support local files?', false],
+    ['Implement this request: "build me an app for invoices".', true],
+  ])('starts autopilot for "%s" only when the phrase is the command (expected %s)', (prompt, expected) => {
+    for (const detectorPath of [SCRIPT_PATH, TEMPLATE_PATH]) {
+      const output = runKeywordDetector(prompt, process.cwd(), 'session-build-me-gate', {}, detectorPath);
+      const context = output.hookSpecificOutput?.additionalContext ?? '';
+      expect(context.includes('[MAGIC KEYWORD: AUTOPILOT]')).toBe(expected);
+    }
+  });
+
   // Regression (issue #3380): a keyword quoted inside reported/example text
   // (e.g. an example sentence like `"use autopilot"` embedded in prose
   // discussing that exact phrasing) must not activate. This guards the
@@ -1093,7 +1161,7 @@ diff --git a/a b/b
   it('still activates ralph when quoted for emphasis alongside an execution directive (issue #3380 regression guard)', () => {
     const cwd = mkdtempSync(join(tmpdir(), 'keyword-detector-quoted-directive-'));
     const sessionId = 'session-quoted-directive-3380';
-    const output = runKeywordDetector('"ralph" fix the auth bug', cwd, sessionId);
+    const output = runKeywordDetector('"ralph" fix the auth bug in src/auth.ts', cwd, sessionId);
     const context = output.hookSpecificOutput?.additionalContext ?? '';
 
     expect(output.continue).toBe(true);
@@ -1130,7 +1198,7 @@ diff --git a/a b/b
     const cwd = mkdtempSync(join(tmpdir(), 'keyword-detector-info-then-directive-'));
     const sessionId = 'session-info-then-directive-3382';
     const output = runKeywordDetector(
-      'The old docs call ralph deprecated. Please ralph and fix the flaky tests.',
+      'The old docs call ralph deprecated. Please ralph and fix the flaky tests in src/app.ts.',
       cwd,
       sessionId,
     );
@@ -1268,7 +1336,7 @@ diff --git a/a b/b
   it('still activates ralph when the mode name alone is quoted for emphasis after an activation verb', () => {
     const cwd = mkdtempSync(join(tmpdir(), 'keyword-detector-quoted-activation-verb-ralph-'));
     const sessionId = 'session-quoted-activation-verb-ralph-3380';
-    const output = runKeywordDetector('run "ralph" on this issue', cwd, sessionId);
+    const output = runKeywordDetector('run "ralph" on this issue #42', cwd, sessionId);
     const context = output.hookSpecificOutput?.additionalContext ?? '';
 
     expect(output.continue).toBe(true);
@@ -1304,7 +1372,7 @@ diff --git a/a b/b
   it('activates ralph for "ラルフ 起動" katakana invocation', () => {
     const cwd = mkdtempSync(join(tmpdir(), 'keyword-detector-ralph-katakana-'));
     const sessionId = 'session-katakana-ralph';
-    const output = runKeywordDetector('ラルフ 起動', cwd, sessionId);
+    const output = runKeywordDetector('ラルフ 起動 src/app.ts', cwd, sessionId);
     const context = output.hookSpecificOutput?.additionalContext ?? '';
 
     expect(output.continue).toBe(true);
@@ -1375,7 +1443,7 @@ diff --git a/a b/b
   it('activates ralph for Japanese execution request that asks for the result', () => {
     const cwd = mkdtempSync(join(tmpdir(), 'keyword-detector-jp-ralph-exec-'));
     const sessionId = 'session-jp-ralph-exec';
-    const output = runKeywordDetector('ラルフを実行して結果を教えて', cwd, sessionId);
+    const output = runKeywordDetector('ラルフを実行して結果を教えて src/app.ts', cwd, sessionId);
     const context = output.hookSpecificOutput?.additionalContext ?? '';
 
     expect(output.continue).toBe(true);
@@ -1422,7 +1490,7 @@ diff --git a/a b/b
   it('still activates ralph for a leading imperative task ("ralph fix the tests")', () => {
     const cwd = mkdtempSync(join(tmpdir(), 'keyword-detector-ralph-leading-imperative-'));
     const sessionId = 'session-ralph-leading-imperative';
-    const output = runKeywordDetector('ralph fix the tests', cwd, sessionId);
+    const output = runKeywordDetector('ralph fix the tests in src/app.ts', cwd, sessionId);
     const context = output.hookSpecificOutput?.additionalContext ?? '';
 
     expect(output.continue).toBe(true);
@@ -1501,7 +1569,7 @@ describe('keyword-detector.mjs global disable values', () => {
 describe('keyword-detector.mjs #4551 regression tests', () => {
   it('should detect colon-invocation with execution verb even if followed by help-like text', () => {
     // Issue 1: 'ralph: fix the bug.\nExplain the change.' must activate (not suppress as informational)
-    const result1 = runKeywordDetector('ralph: fix the bug.\nExplain the change.', process.cwd(), 'test-4551-1');
+    const result1 = runKeywordDetector('ralph: fix the bug in src/app.ts.\nExplain the change.', process.cwd(), 'test-4551-1');
     expect(result1.hookSpecificOutput?.additionalContext).toContain('[MAGIC KEYWORD: RALPH]');
     expect(result1.hookSpecificOutput?.additionalContext).toContain('IMPORTANT: Start the ralph workflow immediately');
 
@@ -1545,28 +1613,28 @@ describe('keyword-detector.mjs #4551 regression tests', () => {
   });
 
   it('should activate a bare prefix line followed by a command', () => {
-    const output = runKeywordDetector('ralph:\nfix the login bug', process.cwd(), 'test-4553-followup-fix');
+    const output = runKeywordDetector('ralph:\nfix the login bug in src/login.ts', process.cwd(), 'test-4553-followup-fix');
     expect(output.hookSpecificOutput?.additionalContext).toContain('[MAGIC KEYWORD: RALPH]');
   });
 
   it('should keep a leading invocation actionable when its task text contains a help word', () => {
-    const output = runKeywordDetector('ralph: fix 説明文の誤字', process.cwd(), 'test-4553-fix');
+    const output = runKeywordDetector('ralph: fix 説明文の誤字 in src/docs.ts', process.cwd(), 'test-4553-fix');
     expect(output.hookSpecificOutput?.additionalContext).toContain('[MAGIC KEYWORD: RALPH]');
   });
 
   it.each([
     ['autopilot: build 사용법 페이지', 'AUTOPILOT'],
-    ['ralph: fix 使い方ページの誤字', 'RALPH'],
-    ['ralph: fix the login bug; あとはテストを実行して', 'RALPH'],
+    ['ralph: fix 使い方ページの誤字 in src/usage.ts', 'RALPH'],
+    ['ralph: fix the login bug in src/login.ts; あとはテストを実行して', 'RALPH'],
     ['autopilot:\n사용법 페이지를 만들어줘', 'AUTOPILOT'],
-    ['ralph:\n使い方ページの誤字を修正して', 'RALPH'],
-    ['ralph: fix the login bug; 결과 알려줘', 'RALPH'],
-    ['ralph: fix the login bug; 変更内容を説明して', 'RALPH'],
-    ['ralph: fix the login bug; 解释一下结果', 'RALPH'],
+    ['ralph:\n使い方ページの誤字を修正して in src/usage.ts', 'RALPH'],
+    ['ralph: fix the login bug in src/login.ts; 결과 알려줘', 'RALPH'],
+    ['ralph: fix the login bug in src/login.ts; 変更内容を説明して', 'RALPH'],
+    ['ralph: fix the login bug in src/login.ts; 解释一下结果', 'RALPH'],
     ['autopilot: build a 说明 component', 'AUTOPILOT'],
-    ['ralph: fix 说明文档中的拼写错误', 'RALPH'],
+    ['ralph: fix 说明文档中的拼写错误 in src/docs.ts', 'RALPH'],
     ['autopilot: build a button labelled "教えて"', 'AUTOPILOT'],
-    ['ralph: fix the "알려줘" button', 'RALPH'],
+    ['ralph: fix the "알려줘" button in src/button.tsx', 'RALPH'],
     ['autopilot: build a button labelled "how to use"', 'AUTOPILOT'],
   ])('should keep a leading command actionable despite help-looking task text: %s', (prompt, mode) => {
     for (const detectorPath of [SCRIPT_PATH, TEMPLATE_PATH]) {
@@ -1576,10 +1644,10 @@ describe('keyword-detector.mjs #4551 regression tests', () => {
   });
 
   it.each([
-    ['ralph fix 説明文の誤字', 'RALPH'],
+    ['ralph fix 説明文の誤字 in src/docs.ts', 'RALPH'],
     ['autopilot build a 说明 component', 'AUTOPILOT'],
-    ['ralph: update the explanation in README', 'RALPH'],
-    ['ralph: remove the explanation section', 'RALPH'],
+    ['ralph: update the explanation in README and src/app.ts', 'RALPH'],
+    ['ralph: remove the explanation section in src/app.ts', 'RALPH'],
   ])('should keep a leading command actionable: %s', (prompt, mode) => {
     const output = runKeywordDetector(prompt, process.cwd(), 'test-4553-colonless');
     expect(output.hookSpecificOutput?.additionalContext).toContain(`[MAGIC KEYWORD: ${mode}]`);
@@ -1616,7 +1684,7 @@ describe('keyword-detector.mjs #4551 regression tests', () => {
         execFileSync('git', ['init', '--quiet'], { cwd, stdio: 'pipe' });
 
         const output = runKeywordDetector(
-          '/oh-my-claudecode:ralph 按 REQUIREMENTS.md 完成第 4 阶段',
+          '/oh-my-claudecode:ralph 按 src/REQUIREMENTS.md 完成第 4 阶段',
           cwd,
           sessionId,
         );
@@ -1640,7 +1708,7 @@ describe('keyword-detector.mjs #4551 regression tests', () => {
       try {
         execFileSync('git', ['init', '--quiet'], { cwd, stdio: 'pipe' });
 
-        runKeywordDetector('ralph this task', cwd, sessionId);
+        runKeywordDetector('ralph this task in src/app.ts', cwd, sessionId);
 
         const state = readRalphState(cwd, sessionId);
         expect(state).not.toBeNull();
@@ -1777,4 +1845,186 @@ describe.each([
     expect(autopilotActivated(prompt)).toBe(false);
     expect(Date.now() - started).toBeLessThan(3000);
   });
+});
+
+// Same text as the RALPLAN GATE message in src/hooks/bridge.ts (issue #997).
+const RALPLAN_GATE_NOTE = [
+  '[RALPLAN GATE] Redirecting ralph \u2192 ralplan for scoping.',
+  'Tip: add a concrete anchor to run directly next time:',
+  '  \u2022 "ralph fix the bug in src/auth.ts"  (file path)',
+  '  \u2022 "ralph implement #42"               (issue number)',
+  '  \u2022 "ralph fix processKeyword"           (symbol name)',
+  'Or prefix with `force:` / `!` to bypass.',
+].join('\n');
+
+describe('keyword-detector script: ralph RALPLAN gate (issue #997)', () => {
+  function ralphStatePresent(cwd: string, sessionId: string): boolean {
+    return existsSync(join(cwd, '.omc', 'state', 'sessions', sessionId, 'ralph-state.json'));
+  }
+
+  function detectInFreshRepo(prompt: string, sessionId: string, disabled: string[] = []) {
+    const cwd = mkdtempSync(join(tmpdir(), 'keyword-detector-ralph-gate-'));
+    try {
+      execFileSync('git', ['init', '--quiet'], { cwd, stdio: 'pipe' });
+      if (disabled.length) {
+        mkdirSync(join(cwd, '.claude'));
+        writeFileSync(join(cwd, '.claude', 'omc.jsonc'), JSON.stringify({ keywordDetector: { disabled } }));
+      }
+      const context = runKeywordDetector(prompt, cwd, sessionId).hookSpecificOutput?.additionalContext ?? '';
+      return { context, ralphState: ralphStatePresent(cwd, sessionId), ralplanState: existsSync(getRalplanStatePath(cwd, sessionId)) };
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  }
+
+  it('redirects an underspecified ralph: prompt to ralplan with the TypeScript gate text', () => {
+    const { context, ralphState } = detectInFreshRepo('ralph: fix this', 'session-ralph-gate-on');
+
+    expect(context.startsWith(`${RALPLAN_GATE_NOTE}\n\n`)).toBe(true);
+    expect(context).toContain('[MAGIC KEYWORD: RALPLAN]');
+    expect(context).not.toContain('[MAGIC KEYWORD: RALPH]');
+    expect(ralphState).toBe(false);
+  });
+
+  it('redirects mixed execution commands to ralplan alone', () => {
+    const { context, ralphState } = detectInFreshRepo('/ralph /autopilot fix this', 'session-ralph-gate-mixed');
+
+    expect(context).toContain('[MAGIC KEYWORD: RALPLAN]');
+    expect(context).toContain('[RALPLAN GATE] Redirecting ralph, autopilot → ralplan for scoping.');
+    expect(ralphState).toBe(false);
+  });
+
+  it('plans before invoking the retained cleanup workflow', () => {
+    const { context } = detectInFreshRepo('/ralph cleanup the unused code', 'session-gate-cleanup');
+    expect(context).toContain('[MAGIC KEYWORDS DETECTED: RALPLAN, AI-SLOP-CLEANER]');
+  });
+
+  it.each(['ralph fix this', '/ralph cleanup the unused code'])('respects disabled ralplan without executing %s', (prompt) => {
+    const result = detectInFreshRepo(prompt, 'session-gate-disabled', ['ralplan']);
+    expect(result.context).not.toContain('MAGIC KEYWORD');
+    expect(result.context).not.toContain('Redirecting');
+    expect(result.ralphState).toBe(false);
+    expect(result.ralplanState).toBe(false);
+  });
+
+  it('keeps ralph for a well-specified ralph: prompt', () => {
+    const { context, ralphState } = detectInFreshRepo('ralph: fix the bug in src/auth.ts', 'session-ralph-gate-off');
+
+    expect(context).not.toContain('RALPLAN GATE');
+    expect(context).toContain('[MAGIC KEYWORD: RALPH]');
+    expect(ralphState).toBe(true);
+  });
+
+  it('keeps ralph for a force: prompt even when it is underspecified', () => {
+    const { context } = detectInFreshRepo('force: ralph fix this', 'session-ralph-gate-force');
+
+    expect(context).not.toContain('RALPLAN GATE');
+    expect(context).toContain('[MAGIC KEYWORD: RALPH]');
+  });
+
+  it.each([
+    'ralph: fix the regression',
+    'ralph this task',
+    'ralph fix src/auth.ts',
+    'ralph implement #42',
+    'ralph fix processKeyword',
+    'ralph: rename the config loader across the whole repository and update every caller and every test so that nothing references the old name anymore please',
+    'force: ralph fix this',
+    '!ralph fix this',
+  ])('gates exactly when the TypeScript gate does for %j', (prompt) => {
+    const gated = detectInFreshRepo(prompt, 'session-ralph-gate-parity').context.includes('[RALPLAN GATE]');
+
+    expect(gated).toBe(isUnderspecifiedForExecution(prompt));
+  });
+});
+
+// One prompt per row of the Magic Keywords table in docs/REFERENCE.md, in table order:
+// [phrase, matched by the plugin detector only, prompt, marker the detector must emit].
+const MAGIC_KEYWORD_CASES: Array<[phrase: string, pluginOnly: boolean, prompt: string, marker: string]> = [
+  ['autopilot <command>', false, 'use autopilot to fix bug in payments', '[MAGIC KEYWORD: AUTOPILOT]'],
+  ['build me', false, 'build me an app for invoices', '[MAGIC KEYWORD: AUTOPILOT]'],
+  ['I want a', false, 'I want a dashboard for invoices', '[MAGIC KEYWORD: AUTOPILOT]'],
+  ['deslop', false, 'deslop this file', '[MAGIC KEYWORD: AI-SLOP-CLEANER]'],
+  ['anti-slop', false, 'anti-slop this file', '[MAGIC KEYWORD: AI-SLOP-CLEANER]'],
+  ['ralph: <task>', false, 'run ralph on issue in src/parser.ts', '[MAGIC KEYWORD: RALPH]'],
+  ['ralplan', false, 'ralplan fix issue #2053', '[MAGIC KEYWORD: RALPLAN]'],
+  ['deep interview', false, 'deep interview me about requirements', '[MAGIC KEYWORD: DEEP-INTERVIEW]'],
+  ['ouroboros', false, 'use ouroboros to clarify requirements', '[MAGIC KEYWORD: DEEP-INTERVIEW]'],
+  ['deepsearch', false, 'deepsearch the codebase for keyword dispatch', '<search-mode>'],
+  ['search the codebase', false, 'search the codebase for keyword dispatch', '<search-mode>'],
+  ['find in codebase', false, 'find in codebase the retry logic', '<search-mode>'],
+  ['deepanalyze', false, 'deepanalyze the subsystem', '<analyze-mode>'],
+  ['deep-analyze', false, 'deep-analyze this subsystem', '<analyze-mode>'],
+  ['tdd', false, 'tdd fix the failing test', '<tdd-mode>'],
+  ['test first', false, 'test first the parser', '<tdd-mode>'],
+  ['red green', false, 'red green the parser', '<tdd-mode>'],
+  ['code review', false, 'code review this diff', '<code-review-mode>'],
+  ['review code', false, 'review code in this diff', '<code-review-mode>'],
+  ['security review', false, 'security review this auth flow', '<security-review-mode>'],
+  ['review security', false, 'review security of this auth flow', '<security-review-mode>'],
+  ['cancelomc', false, 'cancelomc', '[MAGIC KEYWORD: CANCEL]'],
+  ['stopomc', false, 'stopomc', '[MAGIC KEYWORD: CANCEL]'],
+];
+
+// Colloquial phrases with no reproduced report: they must not start anything on either detector.
+const DROPPED_PHRASE_PROMPTS: Array<[prompt: string, marker: string]> = [
+  ['handle it all for the release', '[MAGIC KEYWORD: AUTOPILOT]'],
+  ['fix the login end to end', '[MAGIC KEYWORD: AUTOPILOT]'],
+  ['e2e this checkout flow', '[MAGIC KEYWORD: AUTOPILOT]'],
+  ['think hard about the race', '<think-mode>'],
+];
+
+/** Rows of the Magic Keywords table: each backticked phrase in the first column; a dagger marks a plugin-only phrase. */
+function magicKeywordRowsOf(reference: string): Array<{ phrase: string; pluginOnly: boolean }> {
+  const section = reference.split('\n## Magic Keywords\n')[1]?.split('\n### ')[0] ?? '';
+  const rows = section.split('\n').filter((line) => line.startsWith('|'));
+  // Markdown ends the table at the first non-row, even if more pipe rows follow.
+  expect(section).toContain(rows.join('\n'));
+  return rows
+    .flatMap((line) => [...(line.split('|')[1] ?? '').matchAll(/`([^`]+)`(†)?/g)])
+    .map((match) => ({ phrase: match[1], pluginOnly: match[2] === '†' }));
+}
+
+describe('Magic Keywords table in docs/REFERENCE.md', () => {
+  const reference = readFileSync(join(root, 'docs', 'REFERENCE.md'), 'utf-8');
+  const claudeMd = readFileSync(join(root, 'docs', 'CLAUDE.md'), 'utf-8');
+
+  it('lists exactly the phrases the cases cover, marking the plugin-only ones', () => {
+    expect(magicKeywordRowsOf(reference)).toEqual(
+      MAGIC_KEYWORD_CASES.map(([phrase, pluginOnly]) => ({ phrase, pluginOnly })),
+    );
+  });
+
+  it('keeps the trigger words listed in docs/CLAUDE.md inside the table', () => {
+    const line = claudeMd.split('\n').find((text) => text.startsWith('Keyword triggers:')) ?? '';
+    // The reference includes argument notation; CLAUDE.md quotes only the trigger.
+    // docs/CLAUDE.md keeps ultrathink until the coordinated bridge refresh; #5430 removed it from the reference and detector.
+    const removedFromDetector = new Set(['ultrathink']);
+    const phrases = magicKeywordRowsOf(reference).map(({ phrase }) => phrase.replace(/ <command>$/, ''));
+    const quoted = [...line.matchAll(/"([^"]+)"/g)].map((match) => match[1]);
+    expect(quoted.length).toBeGreaterThan(0);
+    for (const trigger of quoted) {
+      if (!removedFromDetector.has(trigger)) expect(phrases).toContain(trigger);
+    }
+  });
+
+  it.each(MAGIC_KEYWORD_CASES)('"%s" emits its marker on the plugin detector', (_phrase, _pluginOnly, prompt, marker) => {
+    const output = runKeywordDetector(prompt);
+    expect(output.hookSpecificOutput?.additionalContext ?? '').toContain(marker);
+  });
+
+  it.each(DROPPED_PHRASE_PROMPTS)('does not start a mode for dropped phrase %s on either detector', (prompt, marker) => {
+    for (const detectorPath of [SCRIPT_PATH, TEMPLATE_PATH]) {
+      const output = runKeywordDetector(prompt, process.cwd(), 'session-dropped-phrase', {}, detectorPath);
+      expect(output.hookSpecificOutput?.additionalContext ?? '').not.toContain(marker);
+    }
+  });
+
+  it.each(MAGIC_KEYWORD_CASES.filter(([, pluginOnly]) => !pluginOnly))(
+    '"%s" emits its marker on the template detector',
+    (_phrase, _pluginOnly, prompt, marker) => {
+      const output = runKeywordDetector(prompt, process.cwd(), 'session-keyword-table', {}, TEMPLATE_PATH);
+      expect(output.hookSpecificOutput?.additionalContext ?? '').toContain(marker);
+    },
+  );
 });

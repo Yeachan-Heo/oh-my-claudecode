@@ -1,4 +1,7 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeAll, beforeEach, afterEach } from 'vitest';
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { pathToFileURL } from 'node:url';
 import { resolve } from 'node:path';
 
@@ -15,6 +18,23 @@ function extractOverrideBlock(source: string): string {
 
 describe('MODEL ROUTING OVERRIDE message — two-site sync', () => {
   const ORIGINAL_ENV = { ...process.env };
+
+  // SessionStart writes both session state and cwd-relative hook telemetry.
+  beforeAll(() => {
+    const checkout = process.cwd();
+    const project = mkdtempSync(resolve(tmpdir(), 'three-site-sync-'));
+    try {
+      execFileSync('git', ['init', '-q'], { cwd: project });
+      process.chdir(project);
+    } catch (error) {
+      rmSync(project, { recursive: true, force: true });
+      throw error;
+    }
+    return () => {
+      process.chdir(checkout);
+      rmSync(project, { recursive: true, force: true, maxRetries: 5 });
+    };
+  });
 
   beforeEach(() => {
     delete process.env.CLAUDE_CODE_USE_BEDROCK;

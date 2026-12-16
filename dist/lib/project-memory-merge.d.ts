@@ -33,4 +33,3 @@ export declare function deepMerge<T extends Record<string, unknown>>(base: T, in
  * @returns Merged ProjectMemory (new object, inputs not mutated)
  */
 export declare function mergeProjectMemory(existing: ProjectMemory, incoming: Partial<ProjectMemory>): ProjectMemory;
-//# sourceMappingURL=project-memory-merge.d.ts.map

@@ -1,8 +1,10 @@
 import { execFileSync } from 'child_process';
-import { createReadStream, existsSync, readdirSync, statSync } from 'fs';
+import { createReadStream } from 'fs';
 import { dirname, join, normalize, resolve } from 'path';
 import { createInterface } from 'readline';
-import { resolveToWorktreeRoot, validateSessionId, validateWorkingDirectory, getOmcRoot, } from '../../lib/worktree-paths.js';
+import { resolveToWorktreeRoot, validateSessionId, validateWorkingDirectory, } from '../../lib/worktree-paths.js';
+import { listJsonFiles, listSessionArtifacts, sessionIdentity } from '../session-artifacts.js';
+import { uniqueSortedTargets } from '../session-targets.js';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
 import { encodeProjectPath } from '../../utils/encode-project-path.js';
 const DEFAULT_LIMIT = 10;
@@ -60,50 +62,6 @@ function getClaudeWorktreeParent(projectRoot) {
         return null;
     return normalizedRoot.slice(0, idx) || null;
 }
-function listJsonlFiles(rootDir) {
-    if (!existsSync(rootDir)) {
-        return [];
-    }
-    const files = [];
-    const stack = [rootDir];
-    while (stack.length > 0) {
-        const current = stack.pop();
-        let entries;
-        try {
-            entries = readdirSync(current, { withFileTypes: true });
-        }
-        catch {
-            continue;
-        }
-        for (const entry of entries) {
-            const fullPath = join(current, entry.name);
-            if (entry.isDirectory()) {
-                stack.push(fullPath);
-                continue;
-            }
-            if (entry.isFile() && (entry.name.endsWith('.jsonl') || entry.name.endsWith('.json'))) {
-                files.push(fullPath);
-            }
-        }
-    }
-    return files;
-}
-function uniqueSortedTargets(targets) {
-    const seen = new Set();
-    return targets
-        .filter((target) => {
-        const key = `${target.sourceType}:${target.filePath}`;
-        if (seen.has(key))
-            return false;
-        seen.add(key);
-        return true;
-    })
-        .sort((a, b) => {
-        const aTime = existsSync(a.filePath) ? statSync(a.filePath).mtimeMs : 0;
-        const bTime = existsSync(b.filePath) ? statSync(b.filePath).mtimeMs : 0;
-        return bTime - aTime;
-    });
-}
 function buildCurrentProjectTargets(projectRoot, transcriptProjectRoots = [projectRoot]) {
     const claudeDir = getClaudeConfigDir();
     const projectRoots = new Set(transcriptProjectRoots);
@@ -118,39 +76,26 @@ function buildCurrentProjectTargets(projectRoot, transcriptProjectRoots = [proje
     const targets = [];
     for (const root of projectRoots) {
         const encodedDir = join(claudeDir, 'projects', encodeProjectPath(root));
-        for (const filePath of listJsonlFiles(encodedDir)) {
+        for (const filePath of listJsonFiles(encodedDir)) {
             targets.push({ filePath, sourceType: 'project-transcript' });
         }
     }
     const legacyTranscriptsDir = join(claudeDir, 'transcripts');
-    for (const filePath of listJsonlFiles(legacyTranscriptsDir)) {
+    for (const filePath of listJsonFiles(legacyTranscriptsDir)) {
         targets.push({ filePath, sourceType: 'legacy-transcript' });
     }
-    const omcRoot = getOmcRoot(projectRoot);
-    const sessionSummariesDir = join(omcRoot, 'sessions');
-    for (const filePath of listJsonlFiles(sessionSummariesDir)) {
-        targets.push({ filePath, sourceType: 'omc-session-summary' });
-    }
-    const replayDir = join(omcRoot, 'state');
-    if (existsSync(replayDir)) {
-        for (const filePath of listJsonlFiles(replayDir)) {
-            if (filePath.includes('agent-replay-') && filePath.endsWith('.jsonl')) {
-                targets.push({ filePath, sourceType: 'omc-session-replay' });
-            }
-        }
-    }
-    return uniqueSortedTargets(targets);
+    return targets.concat(listSessionArtifacts(projectRoot));
 }
 function buildAllProjectTargets() {
     const claudeDir = getClaudeConfigDir();
     const targets = [];
-    for (const filePath of listJsonlFiles(join(claudeDir, 'projects'))) {
+    for (const filePath of listJsonFiles(join(claudeDir, 'projects'))) {
         targets.push({ filePath, sourceType: 'project-transcript' });
     }
-    for (const filePath of listJsonlFiles(join(claudeDir, 'transcripts'))) {
+    for (const filePath of listJsonFiles(join(claudeDir, 'transcripts'))) {
         targets.push({ filePath, sourceType: 'legacy-transcript' });
     }
-    return uniqueSortedTargets(targets);
+    return targets;
 }
 function isWithinProject(projectPath, projectRoots) {
     if (!projectPath) {
@@ -225,40 +170,25 @@ function extractTranscriptTexts(entry) {
     }
     return texts;
 }
-function buildTranscriptEntry(entry) {
-    const texts = extractTranscriptTexts(entry);
-    if (texts.length === 0) {
+function buildSearchableEntry(entry, target) {
+    const identity = sessionIdentity(target, entry);
+    if (!identity)
         return null;
-    }
-    const message = entry.message;
-    const sessionId = typeof entry.sessionId === 'string'
-        ? entry.sessionId
-        : typeof entry.session_id === 'string'
-            ? entry.session_id
-            : typeof message?.sessionId === 'string'
-                ? message.sessionId
-                : undefined;
-    if (!sessionId) {
-        return null;
-    }
-    return {
-        sessionId,
-        agentId: typeof entry.agentId === 'string' ? entry.agentId : undefined,
-        timestamp: typeof entry.timestamp === 'string' ? entry.timestamp : undefined,
-        projectPath: typeof entry.cwd === 'string' ? entry.cwd : undefined,
-        role: typeof message?.role === 'string' ? message.role : undefined,
-        entryType: typeof entry.type === 'string' ? entry.type : undefined,
-        texts,
-    };
-}
-function buildJsonArtifactEntry(entry, sourceType) {
-    const sessionId = typeof entry.session_id === 'string'
-        ? entry.session_id
-        : typeof entry.sessionId === 'string'
-            ? entry.sessionId
-            : undefined;
-    if (!sessionId) {
-        return null;
+    if (target.sourceType !== 'omc-session-summary') {
+        const texts = extractTranscriptTexts(entry);
+        if (texts.length > 0) {
+            const message = entry.message;
+            return {
+                ...identity,
+                agentId: typeof entry.agentId === 'string' ? entry.agentId : undefined,
+                timestamp: typeof entry.timestamp === 'string' ? entry.timestamp : undefined,
+                role: typeof message?.role === 'string' ? message.role : undefined,
+                entryType: typeof entry.type === 'string' ? entry.type : undefined,
+                texts,
+            };
+        }
+        if (target.sourceType !== 'omc-session-replay')
+            return null;
     }
     const texts = stringLeaves(entry);
     if (texts.length === 0) {
@@ -271,23 +201,12 @@ function buildJsonArtifactEntry(entry, sourceType) {
             : typeof entry.timestamp === 'string'
                 ? entry.timestamp
                 : undefined;
-    const entryType = sourceType === 'omc-session-summary' ? 'session-summary' : 'session-replay';
     return {
-        sessionId,
+        ...identity,
         timestamp,
-        projectPath: typeof entry.cwd === 'string' ? entry.cwd : undefined,
-        entryType,
+        entryType: target.sourceType === 'omc-session-summary' ? 'session-summary' : 'session-replay',
         texts,
     };
-}
-function buildSearchableEntry(entry, sourceType) {
-    if (sourceType === 'project-transcript' || sourceType === 'legacy-transcript' || sourceType === 'omc-session-replay') {
-        return buildTranscriptEntry(entry) ?? (sourceType === 'omc-session-replay' ? buildJsonArtifactEntry(entry, sourceType) : null);
-    }
-    if (sourceType === 'omc-session-summary') {
-        return buildJsonArtifactEntry(entry, sourceType);
-    }
-    return null;
 }
 function findMatchIndex(text, query, caseSensitive) {
     const haystack = normalizeForSearch(text, caseSensitive);
@@ -394,11 +313,10 @@ function createMatchRetainer(limit) {
     };
 }
 async function collectMatchesFromFile(target, options) {
-    const fileMtime = existsSync(target.filePath) ? statSync(target.filePath).mtimeMs : 0;
     if (target.sourceType === 'omc-session-summary' && target.filePath.endsWith('.json')) {
         try {
             const payload = JSON.parse(await import('fs/promises').then((fs) => fs.readFile(target.filePath, 'utf-8')));
-            const entry = buildSearchableEntry(payload, target.sourceType);
+            const entry = buildSearchableEntry(payload, target);
             if (!entry)
                 return;
             if (options.sessionId && entry.sessionId !== options.sessionId)
@@ -407,7 +325,7 @@ async function collectMatchesFromFile(target, options) {
                 return;
             if (!matchesProjectFilter(entry.projectPath, options.projectFilter))
                 return;
-            const entryEpoch = entry.timestamp ? Date.parse(entry.timestamp) : fileMtime;
+            const entryEpoch = entry.timestamp ? Date.parse(entry.timestamp) : target.mtimeMs;
             if (options.sinceEpoch && Number.isFinite(entryEpoch) && entryEpoch < options.sinceEpoch)
                 return;
             for (const text of entry.texts) {
@@ -448,7 +366,7 @@ async function collectMatchesFromFile(target, options) {
             catch {
                 continue;
             }
-            const entry = buildSearchableEntry(parsed, target.sourceType);
+            const entry = buildSearchableEntry(parsed, target);
             if (!entry)
                 continue;
             if (options.sessionId && entry.sessionId !== options.sessionId)
@@ -457,7 +375,7 @@ async function collectMatchesFromFile(target, options) {
                 continue;
             if (!matchesProjectFilter(entry.projectPath, options.projectFilter))
                 continue;
-            const entryEpoch = entry.timestamp ? Date.parse(entry.timestamp) : fileMtime;
+            const entryEpoch = entry.timestamp ? Date.parse(entry.timestamp) : target.mtimeMs;
             if (options.sinceEpoch && Number.isFinite(entryEpoch) && entryEpoch < options.sinceEpoch)
                 continue;
             for (const text of entry.texts) {
@@ -507,12 +425,13 @@ export async function searchSessionHistory(rawOptions) {
         .concat(getClaudeWorktreeParent(currentProjectRoot) ?? [])
         .filter((value, index, arr) => Boolean(value) && arr.indexOf(value) === index);
     const transcriptProjectRoots = currentProjectRoots.filter((root) => isWithinProject(root, [currentProjectRoot]));
-    const targets = scopeMode === 'all'
+    const candidates = scopeMode === 'all'
         ? buildAllProjectTargets()
-        : uniqueSortedTargets([
+        : [
             ...buildCurrentProjectTargets(currentProjectRoot, transcriptProjectRoots),
             ...(scopeMode === 'project' ? buildAllProjectTargets() : []),
-        ]);
+        ];
+    const targets = uniqueSortedTargets(candidates);
     const matchRetainer = createMatchRetainer(limit);
     for (const target of targets) {
         await collectMatchesFromFile(target, {
@@ -541,4 +460,3 @@ export async function searchSessionHistory(rawOptions) {
     };
 }
 export { encodeProjectPath, isWithinProject as __testingIsWithinProject, parseSinceSpec, createMatchRetainer as __testingCreateMatchRetainer, };
-//# sourceMappingURL=index.js.map

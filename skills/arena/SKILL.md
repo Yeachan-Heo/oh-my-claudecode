@@ -1,6 +1,6 @@
 ---
 name: arena
-description: "Run N parallel candidates at one brief and synthesize: rubric-first framing, isolated fan-out, a cross-judge on a different model, criterion-by-criterion pick, hand grafting. When one attempt would lock in the wrong shape."
+description: "Run parallel candidates at one brief and synthesize one artifact: isolated fan-out, rubric-first selection, an available judge from another vendor than the parent, and attributed grafts. Explicit opt-in only."
 aliases: []
 metadata:
   credits:
@@ -71,22 +71,30 @@ Every candidate gets the same brief, so the brief is the contract.
 
 Spawn all candidates in one message, in the background, each with the brief,
 its output location, and instructions to return the artifact plus a short
-rationale naming the alternatives it considered and rejected. If a candidate
-produces nothing, proceed with N-1 and note the dropout. Keep at least two
-candidates: when dropouts leave fewer, spawn replacements — each on a
-remaining candidate's model, or on the parent's model when none remain —
-until two produce artifacts, and say so.
+rationale naming the alternatives it considered and rejected. Set the run's
+candidate count, time/spend limit, and replacement limit before dispatch.
+Default to at most one replacement per empty seat and no more than the
+original candidate count in replacements. Use only already-supported models.
+A rejected dispatch or empty artifact is a named dropout, not an invitation
+to retry indefinitely or acquire access. Proceed with the completed
+candidates when the limit is reached. With fewer than two artifacts, disclose
+reduced comparison strength; one artifact is a single attempt, not a bakeoff.
 
 ## Phase C — Cross-judge
 
-After all candidates finish, spawn one read-only judge on a model from a
-provider family none of the candidates ran on. If that dispatch is rejected,
-fall back down the remaining cross-family models; when no cross-family
-dispatch runs, skip the judge, pick the base alone in Phase D, and say so.
-If you cannot tell which family the candidates ran on, try the models you
-would have picked and name in the verdict that the family check did not run.
-The judge sees the rubric and the candidates by path label, scores each
-criterion, and recommends a base with rationale. It runs while you read.
+After candidates finish, use one read-only judge from a vendor other than
+the parent's vendor. Eligibility is relative to the parent, not to every
+candidate: a judge may share a candidate's vendor. Fable and Opus are both
+Anthropic, so they do not cross that vendor boundary. A CLI provider name is
+not itself evidence of the model's vendor. Check supported, already-authorized
+judge options and try each eligible option at most once within the run limit.
+If the parent vendor is unknown, disclose that the check could not run.
+
+When no eligible cross-vendor judge is available, skip the judge and state
+why. An all-Anthropic pool with an Anthropic parent has no cross-vendor judge.
+Do not silently relabel a same-vendor fallback, install a provider, request
+credentials, or acquire access. The judge sees the rubric and path-labeled
+candidates, scores each criterion, and recommends a base while you read.
 
 ## Phase D — Pick
 
@@ -113,9 +121,31 @@ command output, fresh evidence. A problem the arena missed means either the
 rubric was wrong (reframe and rerun) or a graft was missed (back to Phase E).
 Do not paper over it.
 
+## Output and cleanup
+
+Deliver one synthesized artifact and a short synthesis note. Name the
+selected base and why, the judge result or skip reason, each graft's source
+candidate, rejected alternatives and reasons, convergence, dropouts and
+replacement attempts, reduced comparison strength, and fresh verification
+results. No candidates means no artifact, not a successful arena.
+
+Keep candidate worktrees available through judging, grafting, and verification.
+Then shut down the team created by this run and clean only its owned resources,
+on success and error paths alike. Preserve the user's checkout and evidence
+needed to reproduce the result.
+
 ## Rules
 
 - Never a default gate: arena runs only when explicitly invoked.
 - The lead session owns the result; candidate and judge outputs are inputs,
   not verdicts.
 - A later `review` judges the synthesized artifact, not the candidates.
+
+<!-- omc-native-guidance:playbooks:start -->
+## Bundled playbooks
+Catalog: `../map/playbooks/index.json` relative to this skill directory.
+- `--playbook eval`: read `../map/playbooks/eval.md` (native owner `arena`).
+Direct Skill invocations must inspect the invocation arguments. A bare `--playbook ID` or `--playbook=ID` selects exactly one listed recipe. Quoted or escaped flags, backtick spans, and text after a bare `--` remain literal task text.
+Read the selected resource as additional instructions before proceeding. Missing, unknown, conflicting, or wrong-owner selections are errors; do not fall back to the ordinary workflow. Without an explicit selector, keep the ordinary skill behavior.
+Selection does not execute a workflow, change state, grant permissions, or provide approval. Preserve the requested scope and any --review restriction.
+<!-- omc-native-guidance:playbooks:end -->

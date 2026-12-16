@@ -47,4 +47,3 @@ export const scientistAgent = {
     defaultModel: 'sonnet',
     metadata: SCIENTIST_PROMPT_METADATA
 };
-//# sourceMappingURL=scientist.js.map

@@ -31,4 +31,3 @@ export type { TscDiagnostic, TscResult } from './tsc-runner.js';
 export type { LspDiagnosticWithFile, LspAggregationResult } from './lsp-aggregator.js';
 export { runTscDiagnostics } from './tsc-runner.js';
 export { runLspAggregatedDiagnostics } from './lsp-aggregator.js';
-//# sourceMappingURL=index.d.ts.map

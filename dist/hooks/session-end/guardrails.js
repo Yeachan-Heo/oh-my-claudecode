@@ -148,4 +148,3 @@ function writeStopMarker(marker, stateRoot) {
     mkdirSync(factoryStateDir(stateRoot), { recursive: true });
     writeFileSync(stopMarkerPath(marker.intentId, stateRoot), JSON.stringify(marker, null, 2));
 }
-//# sourceMappingURL=guardrails.js.map

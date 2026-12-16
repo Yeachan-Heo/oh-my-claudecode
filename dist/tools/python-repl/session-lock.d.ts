@@ -108,4 +108,3 @@ export declare function getLockStatus(sessionId: string): Promise<{
     canBreak: boolean;
     ownedByUs: boolean;
 }>;
-//# sourceMappingURL=session-lock.d.ts.map
