@@ -22,6 +22,9 @@ const { AccountsError, withAccountsLock } = accounts;
 const edit = require('./lib/accounts-edit.cjs');
 const settingsLib = require('./lib/settings.cjs');
 const { proxyDir, readClient } = require('./lib/proxy-state.cjs');
+const { hardenWindowsExeSearch } = require('../lib/windows-search.cjs');
+
+hardenWindowsExeSearch();
 
 // The result of the live probe of a running session that is started with a settings file and is given the file again. The
 // closing result is in effect: enable writes nothing and prints the command that resumes the session through the launcher.
