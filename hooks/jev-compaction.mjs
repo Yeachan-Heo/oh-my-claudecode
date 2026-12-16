@@ -859,6 +859,7 @@ export async function readConfig($) {
     OMC_JEV_COMPACT_FULL_INPUT: await $.env.get('OMC_JEV_COMPACT_FULL_INPUT'),
     OMC_JEV_COMPACT_OWNER_LAST: await $.env.get('OMC_JEV_COMPACT_OWNER_LAST'),
     OMC_JEV_COMPACT_ARCHIVE: await $.env.get('OMC_JEV_COMPACT_ARCHIVE'),
+    OMC_JEV_COMPACT_ERROR_DIGEST: await $.env.get('OMC_JEV_COMPACT_ERROR_DIGEST'),
     OMC_JEV_COMPACT_JEV_USAGE: await $.env.get('OMC_JEV_COMPACT_JEV_USAGE'),
     OMC_JEV_COMPACT_TAIL_BY_LOOP: await $.env.get('OMC_JEV_COMPACT_TAIL_BY_LOOP'),
     OMC_JEV_COMPACT_HOST_ATTACHMENTS: await $.env.get('OMC_JEV_COMPACT_HOST_ATTACHMENTS'),
@@ -1004,6 +1005,8 @@ export async function readConfig($) {
     // Archive of calls and results (off unless OMC_JEV_COMPACT_ARCHIVE says shadow or active): the files of the cut results go to <state dir>/compaction-archive.
     archive: archiveModeOf(env.OMC_JEV_COMPACT_ARCHIVE),
     archiveDir: stateDir ? `${stateDir}/compaction-archive` : undefined,
+    // The error digest of a cut error result (OMC_JEV_COMPACT_ERROR_DIGEST=1 only; see errorDigestOf).
+    errorDigest: String(env.OMC_JEV_COMPACT_ERROR_DIGEST ?? '').trim() === '1',
     // Usage and model of every request of Jev in the records (off unless 1 or active).
     jevUsage: ['1', 'active'].includes(String(env.OMC_JEV_COMPACT_JEV_USAGE ?? '').trim()),
     // The tail kept whole is the open tool loop alone, not also the last KEEP_LAST rows (off unless active).
@@ -2692,10 +2695,40 @@ const COPY_HOLD_WHY = ': withheld, the call copies a withheld result; do not cop
 const OUTPUT_HOLD_WHY = ': withheld, the call reads the output of a withheld call; read public files instead';
 const DIRECTORY_HOLD_WHY = ': withheld, a shell call before it may have changed the directory it runs in, so it may reach a private path; give full paths, which the private path check reads, or remove the private path setting';
 const PROSE_HOLD_WHY = ': withheld, the prompt names a private path or may reach one; ask again without that path';
+// The error digest of a trace (OMC_JEV_COMPACT_ERROR_DIGEST=1): what a cut error result says in its trace, read from its first ERROR_DIGEST_HEAD and last
+// ERROR_DIGEST_TAIL characters. Three fields: `exit=` (the first line that names `Exit code N`), `error=` (the first other line that names an error,
+// ERROR_LINE_CHARS at most) and `tail=` (the last line, TAIL_LINE_CHARS at most, left out when it is the error line). The fields hold no bracket, semicolon
+// or dash with spaces, which the readers of a trace split on. Empty when masking would change the text read: a digest holds only what may be sent.
+const ERROR_DIGEST_HEAD = 4000;
+const ERROR_DIGEST_TAIL = 2000;
+const ERROR_LINE_CHARS = 160;
+const TAIL_LINE_CHARS = 100;
+const EXIT_LINE = /Exit code (\d+)/;
+const ERROR_LINE = /error|fail|exception|panic/i;
+const digestField = (name, line, max) => {
+  const value = line.replace(/[;[\]()]/g, '').replace(/ - /g, ' ').trim().slice(0, max);
+  return value ? `${name}=${value}` : '';
+};
+export function errorDigestOf(text, privatePaths = []) {
+  const s = String(text ?? '');
+  const read = s.length <= ERROR_DIGEST_HEAD + ERROR_DIGEST_TAIL ? s : `${headPart(s, ERROR_DIGEST_HEAD)}\n${tailPart(s, s.length - ERROR_DIGEST_TAIL)}`;
+  if (maskSecrets(omitSecretLines(read, privatePaths)) !== read) return '';
+  const lines = read.split('\n').map((line) => line.trim()).filter((line) => line && line !== LONG_LINE);
+  const exitAt = lines.findIndex((line) => EXIT_LINE.test(line));
+  const errorAt = lines.findIndex((line, i) => i !== exitAt && ERROR_LINE.test(line));
+  const tail = lines[lines.length - 1];
+  const fields = [
+    exitAt < 0 ? '' : `exit=${EXIT_LINE.exec(lines[exitAt])[1]}`,
+    errorAt < 0 ? '' : digestField('error', lines[errorAt], ERROR_LINE_CHARS),
+    tail === undefined || tail === lines[errorAt] ? '' : digestField('tail', tail, TAIL_LINE_CHARS),
+  ].filter(Boolean);
+  return fields.length ? `: ${fields.join(', ')}` : '';
+}
+
 function traceLine(c) {
   if (c.note) return `[compacted] ${NOTE_LABEL} (${clip(c.summary, TRACE_INPUT_CHARS)}) - ${c.resultChars} chars removed${archiveSuffix(c.archivePath)}`;
   const what = !c.textOnly ? 'non-text result (image or file) removed' : `${c.res.isError ? 'error' : 'result'} of ${c.resultChars} chars removed`;
-  return `[compacted] ${c.use.tool}(${clip(c.summary, TRACE_INPUT_CHARS)}) - ${what}${c.why ?? ''}${archiveSuffix(c.archivePath)}`;
+  return `[compacted] ${c.use.tool}(${clip(c.summary, TRACE_INPUT_CHARS)}) - ${what}${c.why || c.digest || ''}${archiveSuffix(c.archivePath)}`;
 }
 
 // A notification's cut keeps its summary and the first SHORT_CHARS of its <result> body (the part before it is the same fixed text in every
@@ -2842,7 +2875,7 @@ export function noteSummary(text) {
 
 // Candidates: tool results outside the first message and before `tailFrom` (unset: before the last KEEP_LAST messages) whose call is
 // in an earlier assistant message. The options stand in one object, so that a parameter added after it cannot take their place.
-function findCandidates(messages, privatePaths, notifications = false, { blockTraces = false, tailFrom, marks } = {}) {
+function findCandidates(messages, privatePaths, notifications = false, { blockTraces = false, tailFrom, marks, errorDigest = false } = {}) {
   const outputs = backgroundOutputFiles(messages, privatePaths, marks);
   const uses = new Map();
   messages.forEach((m, i) => { if (m.role === 'assistant') for (const u of m.toolUses || []) uses.set(u.tool_use_id, { i, u }); });
@@ -2899,6 +2932,8 @@ function findCandidates(messages, privatePaths, notifications = false, { blockTr
       c.why = shell ? SHELL_HOLD_WHY : !c.privateCause ? ''
         : mark === DIRECTORY_HOLD ? DIRECTORY_HOLD_WHY : mark === START_HOLD ? START_HOLD_WHY : mark === COPY_HOLD ? COPY_HOLD_WHY
           : named ? (PROSE_TOOLS.has(found.u.tool) ? PROSE_HOLD_WHY : HOLD_WHY) : marks?.secret.has(r.tool_use_id) || mark !== undefined ? LISTS_WHY : OUTPUT_HOLD_WHY;
+      // The digest of an error that may be sent as it is and is withheld for no reason of its own: a task output is never sent to Jev, so it gets none.
+      c.digest = errorDigest && c.res.isError && c.textOnly && !c.secret && !c.proseSecret && !c.taskOutput && !c.why ? errorDigestOf(c.res.text, privatePaths) : '';
       c.trace = traceLine(c);
       c.fullCost = c.inputChars + c.resultChars;
       c.traceCost = c.trace.length + 1; // the newline that joins it to the assistant text
@@ -5692,7 +5727,7 @@ function inputStrings(input) {
 // scored). Returns {texts, copyHeld (the ids of the calls held), marks (`marks` with those calls among the held ones, for the candidates of the caller)}, or undefined when
 // `deadline` passed before the copies were all found.
 export function withheldWithCopies(messages, cfg, marks, deadline) {
-  const search = { blockTraces: cfg.blockTraces, tailFrom: messages.length };
+  const search = { blockTraces: cfg.blockTraces, tailFrom: messages.length, errorDigest: cfg.errorDigest };
   const base = marks ?? { secret: new Map(), held: new Map(), moves: new Map() };
   // A call an earlier compaction held for a copy stays held for it (an unfinished call whose result still comes, after a second summary as well).
   const copyHeld = new Set([...base.held].filter(([, why]) => why === COPY_HOLD).map(([id]) => id));
@@ -6802,12 +6837,14 @@ function traceEntryOf(c, msg) {
     isError: Boolean(c.res?.isError),
     note: Boolean(c.note),
     textOnly: c.textOnly !== false,
+    digest: Boolean(c.digest),
     path: c.archivePath,
   };
 }
 
 // The trace of a notification never merges (it parts its neighbours).
-const mergeable = (e) => e && e.kind === 'trace' && !e.note && e.textOnly !== false;
+// A trace with a digest never merges: mergedLine would build the line again and the digest would go.
+const mergeable = (e) => e && e.kind === 'trace' && !e.note && e.textOnly !== false && !e.digest;
 const mergeBreaks = (e) => !(e && e.kind === 'text' && !String(e.text ?? '').trim());
 
 function mergedLine(run) {
@@ -7512,7 +7549,7 @@ async function decide($, e, cfg, record, started, pending) {
   // The candidates with the copies among the held calls: a call held for a copy is held like a prose call that names a secret path, never archived (archiveSkip remembers
   // its first answer), and its trace names no input, since a trace is text that a series of traces may send and write; what it started is held with it.
   // With the tail by the open loop every row is looked at; the filter below leaves the loop out.
-  const candidates = findCandidates(messages, cfg.privatePaths, cfg.notifications, { blockTraces: cfg.blockTraces, tailFrom: cfg.tailByLoop ? messages.length : undefined, marks: heldMarks }).filter((c) => (c.note ? c.resIdx : c.useIdx) < keepFrom);
+  const candidates = findCandidates(messages, cfg.privatePaths, cfg.notifications, { blockTraces: cfg.blockTraces, tailFrom: cfg.tailByLoop ? messages.length : undefined, marks: heldMarks, errorDigest: cfg.errorDigest }).filter((c) => (c.note ? c.resIdx : c.useIdx) < keepFrom);
   record.candidates = candidates.length;
   // Archive: the planned path goes into every trace and cut before the floor and the cascade count their lengths (active only).
   const archMode = archiveModeIn(cfg, record);
@@ -8140,7 +8177,7 @@ async function ownThreshold($, e, next) {
     session.lastAttempt = session.turnCount;
     const messages = await $.session.messages();
     let before = messages.reduce((s, m) => s + messageChars(m), 0);
-    const candidates = findCandidates(messages, cfg.privatePaths, cfg.notifications, { blockTraces: cfg.blockTraces, tailFrom: cfg.tailByLoop ? openLoopStart(messages, groupsOf(messages, undefined)) : undefined });
+    const candidates = findCandidates(messages, cfg.privatePaths, cfg.notifications, { blockTraces: cfg.blockTraces, tailFrom: cfg.tailByLoop ? openLoopStart(messages, groupsOf(messages, undefined)) : undefined, errorDigest: cfg.errorDigest });
     // The blocks and messages that the cuts take off the list count with the costs of the candidates, as in decide (shapeOf), from the API form once it is read.
     const shapeIn = (apiForm, rows) => {
       const group = groupsOf(messages, apiForm);

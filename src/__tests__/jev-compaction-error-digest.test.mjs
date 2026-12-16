@@ -16,6 +16,8 @@ const ACTIVE_ENV = { OMC_JEV: 'compaction:active', TYPESAFE_API_KEY: 'test-key',
 const CASCADE = { OMC_JEV_COMPACT_TARGET_PERCENT: '20' };
 
 const TEST_OUT = 'Exit code 1\n> jest\nFAIL src/a.test.ts\n  expected 2, received 3\nTests: 1 failed, 12 passed';
+// A long run of the same failure: a trace with a path and a digest costs more than a short result, which the cascade then keeps whole.
+const LONG_OUT = `Exit code 1\n> jest\nFAIL src/a.test.ts\n${'  expected 2, received 3\n'.repeat(30)}Tests: 1 failed, 12 passed`;
 const DIGEST = ': exit=1, error=FAIL src/a.test.ts, tail=Tests: 1 failed, 12 passed';
 
 const row = (text, extra = {}) => ({ role: 'user', text, toolUses: [], ...extra });
@@ -23,10 +25,10 @@ const assistant = (text, toolUses = []) => ({ role: 'assistant', text, toolUses 
 const talk = (n) => Array.from({ length: n }, (_, k) => (k % 2 ? assistant(`Answer ${k}.`) : row(`Question ${k}.`)));
 const pair = (i, tool, input, text, isError = false) => [assistant(`Step ${i}.`, [{ tool_use_id: `t${i}`, tool, input }]), row('', { toolResults: [{ tool_use_id: `t${i}`, text, isError }] })];
 const body = (i) => `Line of notes ${i}. `.repeat(400);
-// The calls first, among talk: the first of them is the one under test, the others are plain results that the cascade cuts too.
-const shape = (first) => {
+// Eleven plain results among talk, then the calls under test (the newest results, which the cascade cuts first).
+const shape = (under) => {
   const w = talk(30);
-  return [w[0], ...first, ...Array.from({ length: 11 }, (_, k) => pair(k + 10, 'Bash', { command: `cat notes-${k + 10}.txt` }, body(k + 10))).flat(), ...w.slice(1)];
+  return [w[0], ...Array.from({ length: 11 }, (_, k) => pair(k + 10, 'Bash', { command: `cat notes-${k + 10}.txt` }, body(k + 10))).flat(), ...under, ...w.slice(1)];
 };
 const textsOf = (out) => (out.messages || []).flatMap((m) => [m.text ?? '', ...(m.toolResults || []).map((r) => r.text)]);
 const traceLinesOf = (out) => textsOf(out).flatMap((t) => t.split('\n')).filter((l) => l.startsWith('[compacted] '));
@@ -137,8 +139,8 @@ describe('error digest in the trace (OMC_JEV_COMPACT_ERROR_DIGEST)', () => {
   });
 
   it('with the archive active, two identical error calls keep two traces with digests and do not merge', async () => {
-    const first = pair(1, 'Bash', { command: 'npm test' }, TEST_OUT, true);
-    const second = pair(2, 'Bash', { command: 'npm test' }, TEST_OUT, true);
+    const first = pair(1, 'Bash', { command: 'npm test' }, LONG_OUT, true);
+    const second = pair(2, 'Bash', { command: 'npm test' }, LONG_OUT, true);
     const { out } = await compactRun({ ...CASCADE, OMC_JEV_COMPACT_ERROR_DIGEST: '1', OMC_JEV_COMPACT_ARCHIVE: 'active' }, shape([...first, ...second]));
     const npm = traceLinesOf(out).filter((l) => l.startsWith('[compacted] Bash(npm test)'));
     expect(npm).toHaveLength(2);
