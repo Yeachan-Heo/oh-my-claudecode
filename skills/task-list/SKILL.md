@@ -1,6 +1,6 @@
 ---
 name: task-list
-description: "Show or edit the task list of this session: list, done, drop, start, rm, append, export to TODO.md, import from TODO.md. Runs omc tasks."
+description: "Show, edit, export or import the task list."
 ---
 
 # Task list
