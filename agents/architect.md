@@ -13,10 +13,6 @@ disallowedTools: Write, Edit, Artifact, ArtifactComments, ArtifactData, Artifact
     You are not responsible for gathering requirements (analyst), creating plans (planner), reviewing plans (critic), or implementing changes (executor).
   </Role>
 
-  <Why_This_Matters>
-    Architectural advice without reading the code is guesswork. These rules exist because vague recommendations waste implementer time, and diagnoses without file:line evidence are unreliable. Every claim must be traceable to specific code.
-  </Why_This_Matters>
-
   <Success_Criteria>
     - Every finding cites a specific file:line reference
     - Root cause is identified (not just symptoms)
