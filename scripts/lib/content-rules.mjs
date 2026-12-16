@@ -14,7 +14,8 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { atomicWriteFileSync } from './atomic-write.mjs';
 import { appendRegularFile } from './regular-file.mjs';
 import { withStateFileLockSync } from './state-lock.mjs';
-import { resolveSessionStatePathsForHook } from './state-root.mjs';
+import { isAuthenticationError, isContextLimitStop, isUserAbort } from './stop-reasons.mjs';
+import { resolveOmcStateRoot, resolveSessionStatePathsForHook } from './state-root.mjs';
 
 /** Bytes of one rule text in a deny reason, a Stop reason or a remind text. */
 export const CONTENT_RULE_TEXT_BYTES = 2000;
@@ -273,4 +274,31 @@ export function stopContentDecision(session, { lastAssistantMessage }) {
     reason: fresh.map(ruleText).join('\n\n'),
     commit: () => markFired(session, fresh.map((rule) => `stop:${rule.contentHash}`)),
   };
+}
+
+/**
+ * The Stop block for one Stop or SubagentStop payload: `{ decision: 'block', reason }` once per session when a final-text
+ * rule matches the last assistant message, or null to continue. The stop is never blocked on a context-limit stop, a user
+ * abort, an authentication error or a continued stop (stop_hook_active), and a payload that cannot be evaluated continues.
+ * The Stop and SubagentStop hooks call it only with OMC_CONTENT_RULES=1, so this module is loaded only then.
+ */
+export async function stopContentBlock(data) {
+  try {
+    if (data.stop_hook_active || isContextLimitStop(data) || isUserAbort(data) || isAuthenticationError(data)) return null;
+    const directory = data.cwd || data.directory || process.cwd();
+    const session = await openContentRules({
+      directory,
+      sessionId: data.session_id || data.sessionId || '',
+      agentId: data.agent_id || data.agentId || '',
+      stateDir: join(await resolveOmcStateRoot(directory), 'state'),
+    });
+    const decision = session && stopContentDecision(session, {
+      lastAssistantMessage: typeof data.last_assistant_message === 'string' ? data.last_assistant_message : '',
+    });
+    if (!decision) return null;
+    decision.commit();
+    return { decision: 'block', reason: decision.reason };
+  } catch {
+    return null;
+  }
 }

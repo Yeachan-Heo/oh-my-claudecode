@@ -10,6 +10,9 @@
  * Configurable via OMC_CONTEXT_GUARD_THRESHOLD env var (default: 75%).
  * Set OMC_SKIP_HOOKS=context-guard-stop to disable this guard.
  *
+ * When the context check continues and OMC_CONTENT_RULES=1, this hook also runs the content rules' Stop block
+ * (final-text rules, scripts/lib/content-rules.mjs). The skip switch above disables that step too.
+ *
  * Safety rules:
  *   - Never block context_limit stops (would cause compaction deadlock)
  *   - Never block user-requested stops (respect Ctrl+C / cancel)
@@ -45,6 +48,7 @@ const THRESHOLD = readThresholdEnv(process.env.OMC_CONTEXT_GUARD_THRESHOLD);
 const MAX_BLOCKS = 2;
 const SESSION_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,255}$/;
 const GIT_PROBE_TIMEOUT_MS = 1000;
+const CONTINUE = { continue: true, suppressOutput: true };
 
 function hasLocalGitMarker(startDir) {
   if (!startDir) return false;
@@ -166,60 +170,63 @@ function buildStopRecoveryAdvice(contextPercent, blockCount) {
     `(.omc/state, .omc/notepad.md). (Block ${blockCount}/${MAX_BLOCKS})`;
 }
 
-async function main() {
+// The context check's stop decision: a block once the context is high, otherwise CONTINUE. Errors continue the stop.
+async function contextStopDecision(data) {
   try {
-    if ((process.env.OMC_SKIP_HOOKS || '').split(',').some(name => name.trim() === 'context-guard-stop')) {
-      console.log(JSON.stringify({ continue: true, suppressOutput: true }));
-      return;
-    }
-
-    const input = await readStdin();
-    const data = JSON.parse(input);
-
     // CRITICAL: Never block context-limit stops (compaction deadlock)
-    if (isContextLimitStop(data)) {
-      console.log(JSON.stringify({ continue: true, suppressOutput: true }));
-      return;
-    }
+    if (isContextLimitStop(data)) return CONTINUE;
 
     // Respect user abort
-    if (isUserAbort(data)) {
-      console.log(JSON.stringify({ continue: true, suppressOutput: true }));
-      return;
-    }
+    if (isUserAbort(data)) return CONTINUE;
 
     const sessionId = data.session_id || data.sessionId || '';
     const rawTranscriptPath = data.transcript_path || data.transcriptPath || '';
     const transcriptPath = resolveTranscriptPath(rawTranscriptPath, data.cwd);
     const pct = (await resolveContextPercent(data, transcriptPath, data.cwd)) ?? 0;
 
-    if (pct >= CRITICAL_THRESHOLD) {
-      console.log(JSON.stringify({ continue: true, suppressOutput: true }));
-      return;
-    }
+    if (pct >= CRITICAL_THRESHOLD) return CONTINUE;
 
     if (pct >= THRESHOLD) {
       // Check retry guard
       const blockCount = getBlockCount(sessionId);
       if (blockCount >= MAX_BLOCKS) {
         // Already blocked enough times — let it through
-        console.log(JSON.stringify({ continue: true, suppressOutput: true }));
-        return;
+        return CONTINUE;
       }
 
       incrementBlockCount(sessionId);
 
-      console.log(JSON.stringify({
-        decision: 'block',
-        reason: buildStopRecoveryAdvice(pct, blockCount + 1)
-      }));
+      return { decision: 'block', reason: buildStopRecoveryAdvice(pct, blockCount + 1) };
+    }
+
+    return CONTINUE;
+  } catch {
+    // On any error, allow stop (never block on hook failure)
+    return CONTINUE;
+  }
+}
+
+async function main() {
+  try {
+    if ((process.env.OMC_SKIP_HOOKS || '').split(',').some(name => name.trim() === 'context-guard-stop')) {
+      console.log(JSON.stringify(CONTINUE));
       return;
     }
 
-    console.log(JSON.stringify({ continue: true, suppressOutput: true }));
+    const input = await readStdin();
+    const data = JSON.parse(input);
+    let output = await contextStopDecision(data);
+
+    // Content rules (OMC_CONTENT_RULES=1) run only when the context check continues; the module is loaded only then.
+    if (!output.decision && process.env.OMC_CONTENT_RULES === '1') {
+      const { stopContentBlock } = await import('./lib/content-rules.mjs');
+      output = (await stopContentBlock(data)) ?? output;
+    }
+
+    console.log(JSON.stringify(output));
   } catch {
     // On any error, allow stop (never block on hook failure)
-    console.log(JSON.stringify({ continue: true, suppressOutput: true }));
+    console.log(JSON.stringify(CONTINUE));
   }
 }
 

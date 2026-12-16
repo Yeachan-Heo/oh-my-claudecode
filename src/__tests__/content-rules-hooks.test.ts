@@ -1,6 +1,7 @@
 /**
  * Content rules (OMC_CONTENT_RULES=1) in the hooks: PreToolUse deny and remind (pre-tool-enforcer.mjs), PostToolUse
- * tool-output text (post-tool-verifier.mjs) and the Stop block (content-rules-stop.mjs). The hooks load the rules injector
+ * tool-output text (post-tool-verifier.mjs) and the Stop and SubagentStop blocks (context-guard-stop.mjs and
+ * subagent-tracker.mjs stop). The hooks load the rules injector
  * from dist/ (CLAUDE_PLUGIN_ROOT, or the plugin root), so these tests need a built dist/hooks/rules-injector.
  * Every hook run gets its own temporary home, state and log directories.
  */
@@ -17,7 +18,8 @@ import { spawn, spawnSync } from 'child_process';
 
 const PRE_SCRIPT = join(process.cwd(), 'scripts', 'pre-tool-enforcer.mjs');
 const POST_SCRIPT = join(process.cwd(), 'scripts', 'post-tool-verifier.mjs');
-const STOP_SCRIPT = join(process.cwd(), 'scripts', 'content-rules-stop.mjs');
+const STOP_SCRIPT = join(process.cwd(), 'scripts', 'context-guard-stop.mjs');
+const SUBAGENT_TRACKER_SCRIPT = join(process.cwd(), 'scripts', 'subagent-tracker.mjs');
 const SESSION = 'ses-content-rules';
 
 let tmp = '';
@@ -79,9 +81,9 @@ function hookEnv(extra: Record<string, string | undefined> = {}): NodeJS.Process
   return env;
 }
 
-function run(script: string, payload: Record<string, unknown>, extra: Record<string, string | undefined> = {}) {
+function run(script: string, payload: Record<string, unknown>, extra: Record<string, string | undefined> = {}, args: string[] = []) {
   const started = Date.now();
-  const result = spawnSync(process.execPath, [script], {
+  const result = spawnSync(process.execPath, [script, ...args], {
     input: JSON.stringify({ session_id: SESSION, cwd: projectDir, ...payload }),
     env: hookEnv(extra),
     encoding: 'utf8',
@@ -252,11 +254,15 @@ describe('content rules, PostToolUse tool-output (post-tool-verifier.mjs)', () =
   });
 });
 
-describe('content rules, Stop (content-rules-stop.mjs)', () => {
+describe('content rules, Stop (context-guard-stop.mjs) and SubagentStop (subagent-tracker.mjs stop)', () => {
   beforeEach(() => resetRules());
 
-  function stop(message: string, extra: Record<string, unknown> = {}) {
-    return run(STOP_SCRIPT, { hook_event_name: 'Stop', last_assistant_message: message, ...extra });
+  function stop(message: string, extra: Record<string, unknown> = {}, env: Record<string, string | undefined> = {}) {
+    return run(STOP_SCRIPT, { hook_event_name: 'Stop', last_assistant_message: message, ...extra }, env);
+  }
+
+  function subagentStop(message: string, extra: Record<string, unknown> = {}, env: Record<string, string | undefined> = {}) {
+    return run(SUBAGENT_TRACKER_SCRIPT, { hook_event_name: 'SubagentStop', agent_id: 'agent-1', last_assistant_message: message, ...extra }, env, ['stop']);
   }
 
   it('blocks a stop whose last message matches, once per session', () => {
@@ -279,5 +285,21 @@ describe('content rules, Stop (content-rules-stop.mjs)', () => {
     expect(result.decision).toBe('block');
     expect(result.reason).toContain('[RULE .omc/rules/a.md] First text.');
     expect(result.reason).toContain('[RULE .omc/rules/b.md] Second text.');
+  });
+
+  it('with OMC_CONTENT_RULES unset the stop is not blocked', () => {
+    writeRule('.omc/rules/verify.md', "condition: 'should work'\non: final-text", 'Show the evidence.');
+    expect(output(stop('This should work now.', {}, { OMC_CONTENT_RULES: undefined }))).toEqual({ continue: true, suppressOutput: true });
+  });
+
+  it('SubagentStop blocks a matching last message once per session, and the tracker output follows', () => {
+    writeRule('.omc/rules/verify.md', "condition: 'should work'\non: final-text", 'Show the evidence that it works.');
+    expect(output(subagentStop('This should work now.'))).toEqual({ decision: 'block', reason: '[RULE .omc/rules/verify.md] Show the evidence that it works.' });
+    expect(output(subagentStop('This should work now.')).decision).toBeUndefined();
+  });
+
+  it('SubagentStop with OMC_CONTENT_RULES unset is not blocked', () => {
+    writeRule('.omc/rules/verify.md', "condition: 'should work'\non: final-text", 'Show the evidence.');
+    expect(output(subagentStop('This should work now.', {}, { OMC_CONTENT_RULES: undefined })).decision).toBeUndefined();
   });
 });
