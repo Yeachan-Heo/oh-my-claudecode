@@ -152,7 +152,7 @@ describe('openListItems', () => {
 });
 
 describe('listSessionKeys and newestListSession', () => {
-  it('lists the keys of the lists of a session, and names the session whose list changed last', () => {
+  it('lists the keys of the lists of a session, and names the session whose list changed last', async () => {
     const older = session();
     const newer = session();
     saveList(older, [{ content: 'Old', status: 'pending' }]);
@@ -161,10 +161,10 @@ describe('listSessionKeys and newestListSession', () => {
     saveList(newer, [{ content: 'Main', status: 'pending' }]);
     saveList(newer, [{ content: 'Worker', status: 'pending' }], 'worker-1');
 
-    expect(listSessionKeys(newer, writerEnv()).sort()).toEqual(['main', 'worker-1']);
-    expect(listSessionKeys('no-such-session', writerEnv())).toEqual([]);
-    expect(listSessionKeys('../escape', writerEnv())).toEqual([]);
-    expect(newestListSession(writerEnv())).toBe(newer);
-    expect(newestListSession({ OMC_TASK_LIST_LOG_DIR: join(LOGS, 'empty') })).toBeNull();
+    expect((await listSessionKeys(newer, writerEnv())).sort()).toEqual(['main', 'worker-1']);
+    expect(await listSessionKeys('no-such-session', writerEnv())).toEqual([]);
+    expect(await listSessionKeys('../escape', writerEnv())).toEqual([]);
+    expect(await newestListSession(writerEnv())).toBe(newer);
+    expect(await newestListSession({ OMC_TASK_LIST_LOG_DIR: join(LOGS, 'empty') })).toBeNull();
   });
 });
