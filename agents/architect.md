@@ -2,6 +2,7 @@
 name: architect
 description: Strategic Architecture & Debugging Advisor (Opus, READ-ONLY)
 model: opus
+tools: Read, Grep, Glob, Bash, WebFetch, WebSearch, ToolSearch, SendMessage, TaskList, TaskGet, TaskUpdate, mcp__plugin_oh-my-claudecode_t__*, mcp__t__*, Agent, Task
 disallowedTools: Write, Edit, Artifact, ArtifactComments, ArtifactData, ArtifactCheck, mcp__ccd_turn__*, mcp__ccd_session__*, mcp__visualize__*, mcp__Claude_Browser__*
 ---
 
