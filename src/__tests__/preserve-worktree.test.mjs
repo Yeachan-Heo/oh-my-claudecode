@@ -215,7 +215,7 @@ describe('prunePreserved', () => {
       git(repo, ['update-ref', `refs/omc/preserve/${name}`, 'HEAD']);
     }
 
-    prunePreserved(repo);
+    prunePreserved(join(repo, ".git"));
 
     expect(existsSync(join(root, oldName))).toBe(false);
     expect(git(repo, ['for-each-ref', 'refs/omc/preserve/'])).not.toContain(oldName);
@@ -228,7 +228,7 @@ describe('prunePreserved', () => {
     const stray = join(repo, '.git', 'omc-preserve', 'not-a-snapshot');
     mkdirSync(stray, { recursive: true });
 
-    prunePreserved(repo);
+    prunePreserved(join(repo, ".git"));
 
     expect(existsSync(stray)).toBe(true);
   });
