@@ -1,0 +1,26 @@
+---
+title: "main - lemmas"
+---
+flowchart TD
+  n0("main")
+  n1["helper"]
+  n2{{"oracle<br/>Custom axiom"}}
+  n0 ==> n1
+  n1 ==> n2
+  subgraph lg ["Legend"]
+    lg0["Theorem"]
+    lg1["Custom axiom"]
+    lg2["Depends on custom axiom"]
+    lg3["Arrows mean uses"]
+  end
+  classDef target fill:#e8f2ff,stroke:#1680f3,stroke-width:2.5px,color:#0d4ea6
+  classDef axiom fill:#fff3e6,stroke:#e8730c,stroke-width:2.5px,color:#b85a06
+  classDef doubtPath stroke:#e72e3b,stroke-width:2.5px
+  classDef note fill:#fafafa,stroke:#d4d4d8,stroke-width:1px,color:#52525b
+  class n0 target
+  class n1 doubtPath
+  class n2 axiom
+  class lg0 target
+  class lg1 axiom
+  class lg2 doubtPath
+  class lg3 note

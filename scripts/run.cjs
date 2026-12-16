@@ -16,6 +16,22 @@ const { join, basename, dirname } = path;
 const { pathToFileURL } = require('url');
 const { Worker } = require('worker_threads');
 const { hardenWindowsExeSearch } = require('./lib/windows-search.cjs');
+const {
+  resolveInnerTimeoutMs,
+  resolveTimeoutCushionMs,
+  desiredTimeoutCushionMs,
+  platformTimeoutCushionMs,
+  DEFAULT_GENERIC_TIMEOUT_MS,
+  TIMEOUT_CUSHION_MS,
+  WINDOWS_TIMEOUT_CUSHION_MS,
+  MIN_HOOK_INNER_MS,
+  MIN_HOOK_INNER_FRACTION,
+  WINDOWS_GENERIC_STARTUP_MS,
+  NESTED_OPERATION_TIMEOUT_MS,
+  NESTED_OPERATION_MARGIN_MS,
+  NESTED_INNER_FLOOR_MS,
+  MAX_DECLARED_GENERIC_TIMEOUT_MS,
+} = require('./lib/hook-timeout.cjs');
 
 hardenWindowsExeSearch();
 
@@ -111,61 +127,16 @@ function isDebugHooksEnabled() {
     process.env.OMC_DEBUG === 'true';
 }
 
-const POSIX_TIMEOUT_CUSHION_MS = 500;
-const WINDOWS_TIMEOUT_CUSHION_MS = 1500;
-const MAX_DECLARED_GENERIC_TIMEOUT_MS = 60000;
 const WINDOWS_REAP_TIMEOUT_MS = 400;
 const PROTOCOL_STDIO_SETTLE_MS = 150;
 // Empty source→tap→writer pipelines identify leaked descendant handles after
 // the leader exits. Legitimate buffered bytes are exempt from this idle bound.
 const PROTOCOL_SOURCE_IDLE_MS = 80;
-const MIN_HOOK_INNER_FRACTION = 0.5;
-const MIN_HOOK_INNER_MS = 400;
-// Observed Windows supervisor→hook→grandchild cold start in hosted CI (361–559ms).
-const WINDOWS_GENERIC_STARTUP_MS = 600;
-// Must match scripts/lib/bounded-git-timeout.mjs.
-const NESTED_OPERATION_TIMEOUT_MS = 2000;
-const NESTED_OPERATION_MARGIN_MS = 200;
-const NESTED_INNER_FLOOR_MS = NESTED_OPERATION_TIMEOUT_MS + NESTED_OPERATION_MARGIN_MS + WINDOWS_GENERIC_STARTUP_MS;
-const TIMEOUT_CUSHION_MS = POSIX_TIMEOUT_CUSHION_MS;
-const DEFAULT_GENERIC_TIMEOUT_MS = MAX_DECLARED_GENERIC_TIMEOUT_MS - POSIX_TIMEOUT_CUSHION_MS;
 
-function platformTimeoutCushionMs(platform = process.platform) {
-  return platform === 'win32' ? WINDOWS_TIMEOUT_CUSHION_MS : POSIX_TIMEOUT_CUSHION_MS;
-}
-
-function desiredTimeoutCushionMs(manifestTimeoutMs, hookEvent, platform = process.platform) {
-  const base = platformTimeoutCushionMs(platform);
-  if (hookEvent !== 'UserPromptSubmit') return base;
-  const promptCushion = Math.floor(manifestTimeoutMs * 0.2);
-  return Math.min(3000, Math.max(base, 1000, promptCushion));
-}
-
-function resolveTimeoutCushionMs(manifestTimeoutMs, hookEvent, platform = process.platform) {
-  const desired = desiredTimeoutCushionMs(manifestTimeoutMs, hookEvent, platform);
-  if (platform === 'win32' && hookEvent !== 'UserPromptSubmit' && manifestTimeoutMs <= 3000) {
-    // Preserve the historical 500ms outer allowance for short hooks. It
-    // covers the 400ms Windows reap plus the 80ms protocol-idle close while
-    // leaving a 3s hook its prior 2500ms inner budget for shipped 2000ms Git
-    // and lock operations.
-    return Math.min(500, Math.max(1, manifestTimeoutMs - 1));
-  }
-  const fractionalInner = Math.max(MIN_HOOK_INNER_MS, Math.floor(manifestTimeoutMs * MIN_HOOK_INNER_FRACTION));
-  const canFitNestedFloor = manifestTimeoutMs - POSIX_TIMEOUT_CUSHION_MS >= NESTED_INNER_FLOOR_MS;
-  const minInner = Math.min(
-    Math.max(1, manifestTimeoutMs - 1),
-    canFitNestedFloor ? Math.max(fractionalInner, NESTED_INNER_FLOOR_MS) : fractionalInner,
-  );
-  const maxCushion = Math.max(1, manifestTimeoutMs - minInner);
-  return Math.min(desired, maxCushion);
-}
-
-function resolveInnerTimeoutMs(manifestHook, platform = process.platform) {
-  if (!manifestHook) return null;
-  return Math.max(1, manifestHook.timeoutMs - resolveTimeoutCushionMs(manifestHook.timeoutMs, manifestHook.event, platform));
-}
 
 // Call only after resolveWorkerTarget has verified an exact canonical trusted target.
+// budget-guard.mjs is deliberately absent: its state-root resolution runs synchronous git
+// probes that a Worker cannot interrupt, so it stays on the killable child path.
 const TRUSTED_WORKER_HOOKS = new Map([
   ['keyword-detector.mjs', { event: 'UserPromptSubmit', timeoutCapMs: 8000 }],
   ['skill-injector.mjs', { event: 'UserPromptSubmit', timeoutCapMs: 12000 }],
@@ -174,7 +145,11 @@ const TRUSTED_WORKER_HOOKS = new Map([
   ['post-tool-verifier.mjs', { event: 'PostToolUse' }],
   ['project-memory-posttool.mjs', { event: 'PostToolUse' }],
   ['post-tool-rules-injector.mjs', { event: 'PostToolUse' }],
-  ['post-tool-directory-context-injector.mjs', { event: 'PostToolUse' }],
+  ['context-guard-stop.mjs', { event: 'Stop' }],
+  ['workflow-drift-guard.mjs', { event: 'Stop' }],
+  ['code-simplifier.mjs', { event: 'Stop' }],
+  ['pre-compact.mjs', { event: 'PreCompact' }],
+  ['permission-handler.mjs', { event: 'PermissionRequest' }],
 ]);
 
 function resolveTrustedWorkerTimeoutMs(targetPath, manifestHook) {
@@ -266,7 +241,7 @@ function resolveTrustedSessionEndTarget(resolution, extraArgs) {
     const canonicalTarget = normalizedComparisonPath(resolution.targetPath);
     const canonicalRoot = normalizedComparisonPath(trustedRoot);
     if (!isContainedBy(canonicalRoot, canonicalTarget)) return null;
-    const expectedTargets = ['session-end.mjs', 'wiki-session-end.mjs']
+    const expectedTargets = ['session-end.mjs']
       .map(script => normalizedComparisonPath(join(trustedRoot, 'scripts', script)));
     if (!expectedTargets.includes(canonicalTarget)) return null;
     const manifestHook = resolveHookTimeoutMsFromRoot(trustedRoot, resolution.targetPath, []);
@@ -975,6 +950,20 @@ function gitGuardrailsPreCheck() {
   return null;
 }
 
+// DISABLE_OMC=1|true turns off every hook started through run.cjs. Two hooks
+// keep running: git-guardrails has its own switch (OMC_GIT_GUARDRAILS), and the
+// two hooks that release agent pool reservations still run under DISABLE_OMC
+// while OMC_JEV_POOL=1 (their own skip guards then skip everything but the release).
+// Returns 0 to exit without starting the hook, or null to run it.
+const JEV_POOL_RELEASE_HOOKS = new Set(['subagent-tracker.mjs', 'post-tool-use-failure.mjs']);
+function disableOmcPreCheck(targetPath, env = process.env) {
+  if (env.DISABLE_OMC !== '1' && env.DISABLE_OMC !== 'true') return null;
+  const name = basename(targetPath);
+  if (name === 'git-guardrails.mjs') return null;
+  if (JEV_POOL_RELEASE_HOOKS.has(name) && String(env.OMC_JEV_POOL ?? '').trim() === '1') return null;
+  return 0;
+}
+
 async function runWorker(targetPath, manifestHook, timeoutMs) {
   let worker;
   let terminal = false;
@@ -1110,6 +1099,8 @@ if (require.main === module) {
     else process.exitCode = 0;
   } else if (!target) {
     process.exit(0);
+  } else if (disableOmcPreCheck(target) === 0) {
+    process.exitCode = 0;
   } else {
     const resolution = resolveTarget(target);
     if (!resolution) {
@@ -1174,6 +1165,7 @@ module.exports = {
   runGenericChild,
   resolveGenericChildCommand,
   resolveGenericChildStdio,
+  disableOmcPreCheck,
   releaseGenericChild,
   isClosedDestinationError,
   DEFAULT_GENERIC_TIMEOUT_MS,

@@ -55,7 +55,6 @@ export interface HookNotificationConfig {
   /** Default templates per event (used when no platform override exists) */
   events?: {
     "session-start"?: HookEventConfig;
-    "session-stop"?: HookEventConfig;
     "session-end"?: HookEventConfig;
     "session-idle"?: HookEventConfig;
     "approval-request"?: HookEventConfig;

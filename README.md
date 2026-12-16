@@ -22,35 +22,15 @@ _Don't learn Claude Code. Just use OMC._
 
 ---
 
-## Core Maintainers
-
-| Role           | Name        | GitHub                                         |
-| -------------- | ----------- | ---------------------------------------------- |
-| Creator & Lead | Yeachan Heo | [@Yeachan-Heo](https://github.com/Yeachan-Heo) |
-
-## Ambassadors
-
-| Name       | GitHub                                           |
-| ---------- | ------------------------------------------------ |
-| Sigrid Jin | [@sigridjineth](https://github.com/sigridjineth) |
-
-## Document Specialists
-
-| Name    | GitHub                                 |
-| ------- | -------------------------------------- |
-| devswha | [@devswha](https://github.com/devswha) |
-
-## Top Collaborators
-
-| Name           | GitHub                                         | Commits |
-| -------------- | ---------------------------------------------- | ------- |
-| JunghwanNA     | [@shaun0927](https://github.com/shaun0927)     | 65      |
-| riftzen-bit    | [@riftzen-bit](https://github.com/riftzen-bit) | 52      |
-| Seunggwan Song | [@Nathan-Song](https://github.com/Nathan-Song) | 20      |
-| BLUE           | [@blue-int](https://github.com/blue-int)       | 20      |
-| Junho Yeo      | [@junhoyeo](https://github.com/junhoyeo)       | 15      |
-
 ## Quick Start
+
+**Requirements**
+
+- [Claude Code](https://docs.anthropic.com/claude-code) CLI
+- Claude Max/Pro subscription OR Anthropic API key
+- [Node.js](https://nodejs.org/) 20, 22, 23, 24, 25, or 26 (see `engines` in `package.json`)
+- `jq` (needed by `/omc-setup`)
+- `git`: run inside a git repository, or in a directory with an `.omc-workspace` marker; without one, SessionStart skips its state setup
 
 **Step 1: Install**
 
@@ -73,12 +53,7 @@ If you prefer the npm CLI/runtime path instead of the marketplace flow:
 npm i -g oh-my-claude-sisyphus@latest
 ```
 
-> **Known npm warning:** npm may print `deprecated prebuild-install@7.1.3` during the CLI install.
-> This currently comes from the upstream `better-sqlite3` native-addon dependency
-> (`better-sqlite3 -> prebuild-install`); `prebuild-install@7.1.3` is still the latest
-> published version, so there is no safe repo-side dependency bump or override to remove
-> the warning yet. The warning is tracked in [#2913](https://github.com/Yeachan-Heo/oh-my-claudecode/issues/2913)
-> and does not by itself mean the OMC CLI install failed.
+npm may print a `deprecated prebuild-install@7.1.3` warning during this install; it does not mean the install failed. See [REFERENCE.md](./docs/REFERENCE.md#terminal-cli).
 
 **Step 2: Setup**
 
@@ -92,7 +67,7 @@ omc setup
 
 If you run OMC via `omc --plugin-dir <path>` or `claude --plugin-dir <path>`, add `--plugin-dir-mode` to `omc setup` (or export `OMC_PLUGIN_ROOT` before running it) so the installer doesn't duplicate skills/agents that the plugin already provides at runtime. See the [Plugin directory flags section in REFERENCE.md](./docs/REFERENCE.md#plugin-directory-flags) for a complete decision matrix and all available flags.
 
-**Step 3: Build something**
+**Step 3: Build something** (default workflow: Autopilot)
 
 ```bash
 # Inside a Claude Code / OMC session
@@ -102,35 +77,7 @@ If you run OMC via `omc --plugin-dir <path>` or `claude --plugin-dir <path>`, ad
 autopilot: build a REST API for managing tasks
 ```
 
-#### Named autopilot stage profiles (v1)
-
-Select a configured stage profile only through `/autopilot --workflow <name> <task>`:
-
-```text
-/autopilot --workflow plan-build-qa "build a REST API for managing tasks"
-```
-
-Profiles are configured under `autopilot.workflows` in `.claude/omc.jsonc` (project) or `~/.config/claude-omc/config.jsonc` (user). A v1 profile contains only `version: 1` and `stages`:
-
-```jsonc
-{
-  "autopilot": {
-    "workflows": {
-      "plan-build-qa": {
-        "version": 1,
-        "stages": ["ralplan", "execution", "qa"]
-      }
-    }
-  }
-}
-```
-
-The admitted sequences are `[ralplan, execution]`, `[ralplan, execution, ralph]`, `[ralplan, execution, qa]`, and `[ralplan, execution, ralph, qa]`. A project profile of the same name wholly replaces the user profile; different names coexist. Environment variables cannot define profiles. Profiles remain within autopilot's existing state, cancel, resume, Stop, and HUD lifecycle; legacy invocations without `--workflow` remain compatible.
-
-Named profiles currently require Linux with the `flock` utility because their transcript evidence boundary uses Linux no-follow file-descriptor traversal and their recoverable mutation lock uses kernel advisory locking. Unsupported environments reject explicit `--workflow` invocation before creating or changing autopilot state; legacy autopilot remains available.
-
-V1 intentionally excludes model fields or routing (`stageModels`), inline execution, dynamic commands/modes/state, arbitrary stages or plugins, and the separate custom-skill frontmatter parser mismatch. See [Named Autopilot Stage Profiles ADR](docs/adr/03487-named-autopilot-stage-profiles.md) and [Reference](docs/REFERENCE.md#named-autopilot-stage-profiles-v1).
-
+Named stage profiles (`/autopilot --workflow <name> <task>`) are documented in [REFERENCE.md](./docs/REFERENCE.md#named-autopilot-stage-profiles-v1).
 
 That's it. Everything else is automatic.
 
@@ -166,7 +113,35 @@ If you're uncertain about requirements, have a vague idea, or want to micromanag
 
 The deep interview uses Socratic questioning to clarify your thinking before any code is written. It exposes hidden assumptions and measures clarity across weighted dimensions, ensuring you know exactly what to build before execution begins.
 
-## Team Mode (Recommended)
+## Core Maintainers
+
+| Role           | Name        | GitHub                                         |
+| -------------- | ----------- | ---------------------------------------------- |
+| Creator & Lead | Yeachan Heo | [@Yeachan-Heo](https://github.com/Yeachan-Heo) |
+
+## Ambassadors
+
+| Name       | GitHub                                           |
+| ---------- | ------------------------------------------------ |
+| Sigrid Jin | [@sigridjineth](https://github.com/sigridjineth) |
+
+## Document Specialists
+
+| Name    | GitHub                                 |
+| ------- | -------------------------------------- |
+| devswha | [@devswha](https://github.com/devswha) |
+
+## Top Collaborators
+
+| Name           | GitHub                                         | Commits |
+| -------------- | ---------------------------------------------- | ------- |
+| JunghwanNA     | [@shaun0927](https://github.com/shaun0927)     | 65      |
+| riftzen-bit    | [@riftzen-bit](https://github.com/riftzen-bit) | 52      |
+| Seunggwan Song | [@Nathan-Song](https://github.com/Nathan-Song) | 20      |
+| BLUE           | [@blue-int](https://github.com/blue-int)       | 20      |
+| Junho Yeo      | [@junhoyeo](https://github.com/junhoyeo)       | 15      |
+
+## Team Mode (for parallel work)
 
 Starting in **v4.1.7**, **Team** is the canonical orchestration surface in OMC. The legacy `swarm` keyword/skill has been removed; use `team` directly.
 
@@ -301,16 +276,29 @@ If you experience issues after updating, clear the old plugin cache:
 
 Multiple strategies for different use cases — from Team-backed orchestration to token-efficient refactoring. [Learn more →](https://yeachan-heo.github.io/oh-my-claudecode-website/docs/#execution-modes)
 
-| Mode                        | What it is                                                                              | Use For                                                                 |
-| --------------------------- | --------------------------------------------------------------------------------------- | ----------------------------------------------------------------------- |
-| **Team (recommended)**      | Canonical staged pipeline (`team-plan → team-prd → team-exec → team-verify → team-fix`) | Coordinated Claude agents on a shared task list                         |
-| **omc team (CLI)**          | tmux CLI workers — real `claude`/`codex`/`gemini`/`antigravity`/`grok`/`cursor-agent` processes in split-panes       | Codex/Gemini/Antigravity/Grok/Cursor CLI tasks; on-demand spawn, die when done             |
-| **Tri-model advisor (`/ask codex` + `/ask antigravity`)** | Claude synthesizes both advisors' output                                 | Mixed backend+UI work needing both Codex and Antigravity                     |
-| **Autopilot**               | Autonomous execution (single lead agent)                                                | End-to-end feature work with minimal ceremony                           |
-| **Execute**                 | Persistent execution with verify/fix loops, from plan to working code                   | Tasks that must complete fully (no silent partials)                     |
-| **Verify**                  | Evidence-based completion checks until tests/build/lint/typecheck goals pass            | Quality gates that need repeat diagnose/fix cycles                      |
-| **Claude Code `/goal`**     | Native Claude Code cross-turn goal loop                                                 | One measurable session completion condition; not an OMC evidence ledger |
-| **Artifact-only Ultragoal** | Durable goal/checkpoint/evidence artifacts without starting a loop                      | Handoffs, audits, or unavailable/conflicting loop runtimes              |
+| Name                                                     | Kind                           | What it is                                                                                                  | Use for / example                                                                                             |
+| -------------------------------------------------------- | ------------------------------ | ----------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
+| **Team (parallel work)**, `/team`                        | Mode, slash skill              | Canonical staged pipeline (`team-plan → team-prd → team-exec → team-verify → team-fix`)                     | Coordinated Claude agents on a shared task list. Example: `/team 3:executor "fix all TypeScript errors"`    |
+| **omc team (CLI)**                                       | Mode, terminal command         | tmux CLI workers — real `claude`/`codex`/`gemini`/`antigravity`/`grok`/`cursor-agent` processes in split-panes | Codex/Gemini/Antigravity/Grok/Cursor CLI tasks; on-demand spawn, die when done                                |
+| **Tri-model advisor (`/ask codex` + `/ask antigravity`)** | Mode                           | Claude synthesizes both advisors' output                                                                    | Mixed backend+UI work needing both Codex and Antigravity                                                      |
+| **Autopilot (default)**, `/autopilot` / `autopilot`      | Mode, slash skill, prompt trigger | Autonomous execution (single lead agent)                                                                 | End-to-end feature work with minimal ceremony. Example: `/autopilot "build a todo app"`                       |
+| **Execute**, `/execute`                                  | Mode, slash skill              | Persistent execution with verify/fix loops, from plan to working code                                       | Tasks that must complete fully (no silent partials). Example: `/execute "refactor auth"`                      |
+| **Verify**                                               | Mode                           | Evidence-based completion checks until tests/build/lint/typecheck goals pass                                | Quality gates that need repeat diagnose/fix cycles                                                            |
+| **Claude Code `/goal`**                                  | Mode, native                   | Native Claude Code cross-turn goal loop                                                                     | One measurable session completion condition; not an OMC evidence ledger                                       |
+| **Artifact-only Ultragoal**                              | Mode                           | Durable goal/checkpoint/evidence artifacts without starting a loop                                          | Handoffs, audits, or unavailable/conflicting loop runtimes                                                    |
+| `/ralph` / `ralph: <task>`                               | Slash skill, prompt trigger    | Persistence mode                                                                                            | Example: `/ralph "refactor auth"`                                                                             |
+| `/ralplan` / `ralplan`                                   | Slash skill, prompt trigger    | Iterative planning consensus                                                                                | Example: `/ralplan "plan this feature"`                                                                        |
+| `/deep-interview`                                        | Slash skill                    | Socratic requirements clarification                                                                         | Example: `/deep-interview "vague idea"`                                                                        |
+| `deepsearch`                                             | Prompt trigger                 | Codebase-focused search routing                                                                             | Example: `deepsearch for auth middleware`                                                                     |
+| `cancelomc`, `stopomc`                                   | Prompt trigger                 | Stop active OMC modes                                                                                       | Example: `stopomc`                                                                                            |
+
+Slash skills and prompt triggers run **inside a Claude Code / OMC session**, not as terminal CLI commands. For shell commands, use the `omc ...` forms shown above. Team mode is explicit: use `/team ...` in-session or `omc team ...` from your shell rather than expecting a bare `team` keyword trigger.
+
+**Notes:**
+
+- **Parallel work uses Team or executor delegation**: choose `/team` for coordinated lanes or delegate implementation tasks to executors; use Ralph when persistence until verified completion is the priority.
+- `swarm` compatibility alias has been removed; migrate existing prompts to `/team` syntax.
+- `plan this` / `plan the` keyword triggers were removed; use `ralplan` or explicit `/oh-my-claudecode:plan`.
 
 ### Goal Workflow Guidance
 
@@ -320,7 +308,7 @@ For `/goal` behavior, rely on Claude Code/Anthropic sources: the [Claude Code `/
 
 ### Intelligent Orchestration
 
-- **19 specialized agents** (with tier variants) for architecture, research, design, testing, data analysis
+- **Specialized agents** (with tier variants) for architecture, research, design, testing, data analysis
 - **Smart model routing** - Haiku for simple tasks, Opus for complex reasoning
 - **Automatic delegation** - Right agent for the job, every time
 - **[Model × Agent Compatibility Matrix](docs/agents/model-compatibility.md)** - Which model to pair with each agent, with premium/balanced/budget presets
@@ -389,29 +377,6 @@ cd ../repo-B && omc ultragoal create-goals --auto-plan-id --brief "..."
 
 See [Multi-repo workspaces in REFERENCE.md](docs/REFERENCE.md#multi-repo-workspaces-with-omc-workspace) for resolution order, `OMC_STATE_DIR`, and workspace identifier options.
 
----
-
-## In-session shortcuts
-
-These shortcuts run **inside a Claude Code / OMC session**, not as terminal CLI commands. For shell commands, use the `omc ...` forms shown above. Team mode is explicit: use `/team ...` in-session or `omc team ...` from your shell rather than expecting a bare `team` keyword trigger.
-
-| In-session form            | Kind                   | Effect                                 | Example                                        |
-| -------------------------- | ---------------------- | -------------------------------------- | ---------------------------------------------- |
-| `/team`                    | Slash skill            | Canonical Team orchestration           | `/team 3:executor "fix all TypeScript errors"` |
-| `/autopilot` / `autopilot` | Skill / prompt trigger | Full autonomous execution              | `/autopilot "build a todo app"`                |
-| `/execute`                 | Slash skill            | Carry an approved task through to verified code | `/execute "refactor auth"`           |
-| `/ralph` / `ralph`         | Skill / prompt trigger | Persistence mode                       | `/ralph "refactor auth"`                       |
-| `/ralplan` / `ralplan`     | Skill / prompt trigger | Iterative planning consensus           | `/ralplan "plan this feature"`                 |
-| `/deep-interview`          | Slash skill            | Socratic requirements clarification    | `/deep-interview "vague idea"`                 |
-| `deepsearch`               | Prompt trigger         | Codebase-focused search routing        | `deepsearch for auth middleware`               |
-| `ultrathink`               | Prompt trigger         | Deep reasoning mode                    | `ultrathink about this architecture`           |
-| `cancelomc`, `stopomc`     | Prompt trigger         | Stop active OMC modes                  | `stopomc`                                      |
-
-**Notes:**
-
-- **Parallel work uses Team or executor delegation**: choose `/team` for coordinated lanes or delegate implementation tasks to executors; use Ralph when persistence until verified completion is the priority.
-- `swarm` compatibility alias has been removed; migrate existing prompts to `/team` syntax.
-- `plan this` / `plan the` keyword triggers were removed; use `ralplan` or explicit `/oh-my-claudecode:plan`.
 
 ## Utilities
 
@@ -497,11 +462,13 @@ export OMC_JEV_TIMEOUT_MS="2000"               # Per-call timeout (default: 2000
 - `active`: Jev's answer overrides the heuristic; adds latency (bounded by `OMC_JEV_TIMEOUT_MS`)
 - `off`: No Jev queries sent (zero egress)
 
-Jev decides skill triggering, model routing, loop continuation, context pruning, task sizing, and completion verdicts. On timeout, HTTP error, or parse failure, active mode degrades to the heuristic without blocking. Defaults to zero egress: without `OMC_JEV` or `OMC_JEV_PROFILE`, nothing is sent to the API, even with a key. See **[Jev Judgment Points](docs/HOOKS.md#jev-judgment-points)** in HOOKS.md for the full configuration reference and point registry.
+Jev decides skill triggering, model routing, loop continuation, context pruning, task sizing, and completion verdicts. On timeout, HTTP error, or parse failure, active mode degrades to the heuristic without blocking. Defaults to zero egress: without `OMC_JEV` or `OMC_JEV_PROFILE`, nothing is sent to the API, even with a key. See **[Jev Judgment Points](docs/JEV.md#jev-judgment-points)** in JEV.md for the full configuration reference and point registry.
 
 ### Notification Tags (Telegram/Discord/Slack)
 
 You can configure who gets tagged when stop callbacks send session summaries.
+
+> Deprecated: `omc config-stop-callback` without `--profile` has no replacement command and will be removed in the next major release. Named profiles (`--profile`) are not deprecated.
 
 ```bash
 # Set/replace tag list
@@ -526,14 +493,7 @@ Tag behavior:
 
 Forward Claude Code session events to an [OpenClaw](https://openclaw.ai/) gateway to enable automated responses and workflows via your OpenClaw agent.
 
-**Quick setup (recommended):**
-
-```bash
-/oh-my-claudecode:configure-notifications
-# → When prompted, type "openclaw" → choose "OpenClaw Gateway"
-```
-
-**Manual setup:** create `~/.claude/omc_config.openclaw.json`:
+**Setup:** create `~/.claude/omc_config.openclaw.json` (or `$CLAUDE_CONFIG_DIR/omc_config.openclaw.json`):
 
 ```json
 {
@@ -594,6 +554,7 @@ See `scripts/openclaw-gateway-demo.mjs` for a reference gateway that relays Open
 
 ## Documentation
 
+- **SWE-bench harness** (`benchmark/`) was removed from the package; the last version is at https://github.com/Yeachan-Heo/oh-my-claudecode/tree/8953fbddc26a09a730eb3c3d25f3906e85a40c41/benchmark
 - **[Full Reference](docs/REFERENCE.md)** - Complete feature documentation
 - **[CLI Reference](https://yeachan-heo.github.io/oh-my-claudecode-website/docs/#cli-reference)** - All `omc` commands, flags, and tools
 - **[Notifications Guide](https://yeachan-heo.github.io/oh-my-claudecode-website/docs/#notifications)** - Discord, Telegram, Slack, and webhook setup
@@ -601,18 +562,16 @@ See `scripts/openclaw-gateway-demo.mjs` for a reference gateway that relays Open
 - **[Release Notes](https://yeachan-heo.github.io/oh-my-claudecode-website/docs/#release-notes)** - What's new in each version
 - **[Website](https://yeachan-heo.github.io/oh-my-claudecode-website)** - Interactive guides and examples
 - **[Five-hour limit guard](tools/five-hour-guard/README.md)** - Opt-in tool for many sessions on one Claude subscription: pauses tool calls near the five-hour limit and resumes at the reset (not installed by default)
-- **[Migration Guide](docs/MIGRATION.md)** - Upgrade from v2.x
+- **[Migration Guide](docs/MIGRATION.md)** - Upgrade from v4.x
 - **[Architecture](docs/ARCHITECTURE.md)** - How it works under the hood
 - **[Performance Monitoring](docs/PERFORMANCE-MONITORING.md)** - Agent tracking, debugging, and optimization
 - **[Model × Agent Compatibility Matrix](docs/agents/model-compatibility.md)** - Which model to pair with each agent (premium / balanced / budget presets)
 - **[Security Guide](SECURITY.md)** - Enterprise deployment and hardening
+- **Seminar materials** were removed from the package; the last version is at https://github.com/Yeachan-Heo/oh-my-claudecode/tree/8953fbddc26a09a730eb3c3d25f3906e85a40c41/seminar
 
 ---
 
 ## Requirements
-
-- [Claude Code](https://docs.anthropic.com/claude-code) CLI
-- Claude Max/Pro subscription OR Anthropic API key
 
 ### Platform & tmux
 
@@ -629,7 +588,7 @@ OMC features like `omc team` and rate-limit detection require **tmux**:
 
 > **Windows users:** [psmux](https://github.com/marlocarlo/psmux) provides a native `tmux` binary for Windows with 76 tmux-compatible commands. No WSL required.
 >
-> **Windows Node.js version (provider spawns):** On Windows, **Node 22+ (or 21.7+)** is recommended for provider spawns. Node 20's libuv 1.46 may resolve bare-name child process executables from the current working directory, which can cause unexpected behavior. See [#4746](https://github.com/Yeachan-Heo/oh-my-claudecode/issues/4746) for details.
+> **Windows Node.js version (provider spawns):** On Windows, use a supported Node.js release **from 22 through 26** for provider spawns. Node 20's libuv 1.46 may resolve bare-name child process executables from the current working directory, which can cause unexpected behavior. See [#4746](https://github.com/Yeachan-Heo/oh-my-claudecode/issues/4746) for details.
 
 ### Optional: Multi-AI Orchestration
 
@@ -667,22 +626,22 @@ MIT
 
 Top personal non-fork, non-archived repos from all-time OMC contributors (100+ GitHub stars).
 
-- [@Yeachan-Heo](https://github.com/Yeachan-Heo) — [oh-my-claudecode](https://github.com/Yeachan-Heo/oh-my-claudecode) (⭐ 40k)
-- [@junhoyeo](https://github.com/junhoyeo) — [tokscale](https://github.com/junhoyeo/tokscale) (⭐ 5.8k)
-- [@psmux](https://github.com/psmux) — [psmux](https://github.com/psmux/psmux) (⭐ 3.8k)
-- [@devswha](https://github.com/devswha) — [ovis](https://github.com/devswha/ovis) (⭐ 1.6k)
-- [@MeroZemory](https://github.com/MeroZemory) — [ida-multi-mcp](https://github.com/MeroZemory/ida-multi-mcp) (⭐ 467)
-- [@GeiserX](https://github.com/GeiserX) — [awesome-spain](https://github.com/GeiserX/awesome-spain) (⭐ 362)
-- [@BowTiedSwan](https://github.com/BowTiedSwan) — [buildflow](https://github.com/BowTiedSwan/buildflow) (⭐ 296)
-- [@J-Pster](https://github.com/J-Pster) — [Psters_AI_Workflow](https://github.com/J-Pster/Psters_AI_Workflow) (⭐ 289)
-- [@alohays](https://github.com/alohays) — [awesome-visual-representation-learning-with-transformers](https://github.com/alohays/awesome-visual-representation-learning-with-transformers) (⭐ 271)
-- [@HaD0Yun](https://github.com/HaD0Yun) — [Doyunha-Gopeak](https://github.com/HaD0Yun/Doyunha-Gopeak) (⭐ 270)
-- [@changeroa](https://github.com/changeroa) — [StyleGallery](https://github.com/changeroa/StyleGallery) (⭐ 265)
+- [@Yeachan-Heo](https://github.com/Yeachan-Heo) — [oh-my-claudecode](https://github.com/Yeachan-Heo/oh-my-claudecode) (⭐ 41k)
+- [@junhoyeo](https://github.com/junhoyeo) — [tokscale](https://github.com/junhoyeo/tokscale) (⭐ 6k)
+- [@psmux](https://github.com/psmux) — [psmux](https://github.com/psmux/psmux) (⭐ 4k)
+- [@HaD0Yun](https://github.com/HaD0Yun) — [CozyClay](https://github.com/HaD0Yun/CozyClay) (⭐ 1.9k)
+- [@MeroZemory](https://github.com/MeroZemory) — [ida-multi-mcp](https://github.com/MeroZemory/ida-multi-mcp) (⭐ 481)
+- [@devswha](https://github.com/devswha) — [patina](https://github.com/devswha/patina) (⭐ 399)
+- [@GeiserX](https://github.com/GeiserX) — [awesome-spain](https://github.com/GeiserX/awesome-spain) (⭐ 377)
+- [@changeroa](https://github.com/changeroa) — [StyleGallery](https://github.com/changeroa/StyleGallery) (⭐ 312)
+- [@BowTiedSwan](https://github.com/BowTiedSwan) — [buildflow](https://github.com/BowTiedSwan/buildflow) (⭐ 297)
+- [@J-Pster](https://github.com/J-Pster) — [Psters_AI_Workflow](https://github.com/J-Pster/Psters_AI_Workflow) (⭐ 286)
+- [@alohays](https://github.com/alohays) — [awesome-visual-representation-learning-with-transformers](https://github.com/alohays/awesome-visual-representation-learning-with-transformers) (⭐ 272)
 - [@jcwleo](https://github.com/jcwleo) — [random-network-distillation-pytorch](https://github.com/jcwleo/random-network-distillation-pytorch) (⭐ 264)
-- [@HwangTaehyun](https://github.com/HwangTaehyun) — [github-repository-contribution-stats](https://github.com/HwangTaehyun/github-repository-contribution-stats) (⭐ 241)
-- [@shaun0927](https://github.com/shaun0927) — [openchrome](https://github.com/shaun0927/openchrome) (⭐ 235)
-- [@emgeee](https://github.com/emgeee) — [mean-tutorial](https://github.com/emgeee/mean-tutorial) (⭐ 199)
-- [@anduinnn](https://github.com/anduinnn) — [HiFiNi-Auto-CheckIn](https://github.com/anduinnn/HiFiNi-Auto-CheckIn) (⭐ 172)
+- [@HwangTaehyun](https://github.com/HwangTaehyun) — [github-repository-contribution-stats](https://github.com/HwangTaehyun/github-repository-contribution-stats) (⭐ 243)
+- [@shaun0927](https://github.com/shaun0927) — [openchrome](https://github.com/shaun0927/openchrome) (⭐ 238)
+- [@emgeee](https://github.com/emgeee) — [mean-tutorial](https://github.com/emgeee/mean-tutorial) (⭐ 198)
+- [@anduinnn](https://github.com/anduinnn) — [HiFiNi-Auto-CheckIn](https://github.com/anduinnn/HiFiNi-Auto-CheckIn) (⭐ 173)
 - [@Znuff](https://github.com/Znuff) — [consolas-powerline](https://github.com/Znuff/consolas-powerline) (⭐ 146)
 
 <!-- OMC:FEATURED-CONTRIBUTORS:END -->

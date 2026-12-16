@@ -3,7 +3,7 @@ import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, rea
 import { tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
 import path from 'node:path';
-import { addCache, ageVersions, backupDir, bashBlocks, commands, guideSection, makeCache, movedAside, PLUGIN_ID, realEntries, runBlock, runCommand, SCRIPT, skillText, writeRegistry } from './helpers/omc-doctor-cache-fixture.js';
+import { addCache, ageVersions, backupDir, bashBlocks, commands, guideSection, makeCache, movedAside, PLUGIN_ID, realEntries, runBlock, runCommand, runnable, SCRIPT, skillText, writeRegistry } from './helpers/omc-doctor-cache-fixture.js';
 
 // Where a version is moved aside is as much a part of "reversible and outside the cache" as the version that is moved: a
 // link in the way of the backup directory (plugins/backups, or its child oh-my-claudecode) may lead into a cached
@@ -655,7 +655,7 @@ fs.renameSync = function (...args) {
 // anywhere; what can lead somewhere is the source of the list form, a name that is a link to another directory.
 describe.skipIf(!posix)('omc-doctor: the shell blocks that move a file aside', { timeout: 120_000 }, () => {
   const legacy = bashBlocks().filter((block) => block.includes('# Never rm -rf here'))[0] ?? '';
-  const defs = legacy.split('\n').filter((line) => line && !line.startsWith('#')).join('\n');
+  const defs = runnable(legacy).split('\n').filter((line) => line && !line.startsWith('#')).join('\n');
   const bash = (dir: string, script: string) => spawnSync('bash', ['-c', script], { encoding: 'utf8', timeout: 20_000, env: { ...process.env, CLAUDE_CONFIG_DIR: dir, HOME: dir } });
   // A configuration directory whose commands is a link to a directory inside the pinned cache version.
   const fixture = () => {

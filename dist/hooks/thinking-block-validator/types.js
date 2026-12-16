@@ -6,4 +6,3 @@
  * Ported from oh-my-opencode's thinking-block-validator hook.
  */
 export {};
-//# sourceMappingURL=types.js.map

@@ -24,11 +24,13 @@ export declare function createRulesInjectorHook(workingDirectory: string): {
     /**
      * Process a tool execution and inject rules if relevant.
      */
-    processToolExecution: (toolName: string, filePath: string, sessionId: string) => string;
+    processToolExecution: (toolName: string, filePath: string, sessionId: string, maxChars?: number, measure?: (text: string) => number, scheduleCommit?: (commit: () => void) => void) => string;
     /**
      * Get rules for a specific file without marking as injected.
      */
-    getRulesForFile: (filePath: string) => RuleToInject[];
+    getRulesForFile: (filePath: string) => (RuleToInject & {
+        realPath: string;
+    })[];
     /**
      * Clear session cache when session ends.
      */
@@ -42,4 +44,3 @@ export declare function createRulesInjectorHook(workingDirectory: string): {
  * Get rules for a file path (simple utility function).
  */
 export declare function getRulesForPath(filePath: string, workingDirectory?: string): RuleToInject[];
-//# sourceMappingURL=index.d.ts.map

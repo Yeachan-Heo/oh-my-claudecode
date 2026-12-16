@@ -82,4 +82,3 @@ export function validatePayload(payload, limits = {}) {
     }
     return { valid: true };
 }
-//# sourceMappingURL=payload-limits.js.map

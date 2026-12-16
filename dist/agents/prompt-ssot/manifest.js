@@ -49,4 +49,3 @@ export const PROMPT_SSOT_MANIFEST = {
 export function getProjectionSpec(id) {
     return PROMPT_SSOT_MANIFEST.projections.find((p) => p.id === id);
 }
-//# sourceMappingURL=manifest.js.map

@@ -551,7 +551,7 @@ describe('jev-compaction-state: hook entry points', () => {
     return { ...env, ...extra };
   }
   function run(script, payload, env) {
-    return execFileSync(NODE, [join(root, 'scripts', script)], { input: JSON.stringify(payload), encoding: 'utf8', env, timeout: 60_000, windowsHide: true });
+    return execFileSync(NODE, [join(root, 'scripts', script)], { cwd: payload.cwd, input: JSON.stringify(payload), encoding: 'utf8', env, timeout: 60_000, windowsHide: true });
   }
   function project() {
     const dir = join(tmp, `hook-${++n}`);
@@ -570,6 +570,8 @@ describe('jev-compaction-state: hook entry points', () => {
     const spool = join(home, '.omc', 'state', 'jev', 'compaction-spool');
     spoolRecord(spool, sid, { result: 'fallback', reason: 'timeout' });
     const outputs = [undefined, 'all:active'].map((OMC_JEV) => {
+      // The HUD reminder is shown once per cause and its marker survives in the shared home; clear it so each run is a first session.
+      rmSync(join(home, '.claude', '.omc', 'hud-setup-reminded'), { force: true });
       const env = cleanEnv({ ...homeEnv(home), ...(OMC_JEV ? { OMC_JEV, TYPESAFE_API_KEY: 'k' } : {}) });
       run('post-tool-verifier.mjs', { session_id: sid, cwd, tool_name: 'Write', tool_input: { file_path: join(cwd, 'a.txt') }, tool_response: { success: true } }, env);
       run('post-tool-use-failure.mjs', { session_id: sid, cwd, tool_name: 'Bash', tool_input: { command: 'npm test' }, error: 'boom' }, env);

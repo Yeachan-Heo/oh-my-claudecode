@@ -27,9 +27,6 @@ import {
   type Todo,
   type IncompleteTodosResult
 } from '../hooks/todo-continuation/index.js';
-import {
-  resetTodoContinuationAttempts
-} from '../hooks/persistent-mode/index.js';
 import { processHook, type HookInput } from '../hooks/bridge.js';
 
 function writeTranscriptWithContext(filePath: string, contextWindow: number, inputTokens: number): void {
@@ -1457,36 +1454,6 @@ describe('Edge Cases', () => {
       const cleaned = removeCodeBlocks(manyBlocks);
       expect(hasKeyword(cleaned)).toBe(true);
     });
-  });
-});
-
-describe('Persistent Mode - Max Attempts Counter', () => {
-  const testSessionId = 'test-session-123';
-
-  beforeEach(() => {
-    // Reset the counter before each test
-    resetTodoContinuationAttempts(testSessionId);
-  });
-
-  afterEach(() => {
-    // Clean up after each test
-    resetTodoContinuationAttempts(testSessionId);
-  });
-
-  it('should export resetTodoContinuationAttempts function', () => {
-    expect(typeof resetTodoContinuationAttempts).toBe('function');
-  });
-
-  it('should not throw when resetting non-existent session', () => {
-    expect(() => resetTodoContinuationAttempts('non-existent')).not.toThrow();
-  });
-
-  it('should allow resetting attempts multiple times', () => {
-    resetTodoContinuationAttempts(testSessionId);
-    resetTodoContinuationAttempts(testSessionId);
-    resetTodoContinuationAttempts(testSessionId);
-    // Should not throw
-    expect(true).toBe(true);
   });
 });
 

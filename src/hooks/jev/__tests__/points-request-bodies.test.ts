@@ -153,7 +153,6 @@ function extractDeclarations(relativePath: string, names: string[]): Record<stri
 // --- script-side question sources (the literals the hook scripts pass on) ---
 
 const keywordDetector = extractDeclarations('scripts/keyword-detector.mjs', [
-  'INTENT_QUESTIONS',
   'SKILL_TRIGGER_QUESTIONS',
   'TASK_SIZE_QUESTIONS',
 ]);
@@ -208,7 +207,6 @@ const loopStateTs = {
   tool_error_tool: null,
 };
 const states: Record<string, unknown> = {
-  'ts/intent': { prompt: PROMPT, mode_name: 'intent' },
   'ts/loop-continuation#noul': loopStateTs,
   'ts/loop-continuation#score': loopStateTs,
   'ts/skill-trigger': { prompt: PROMPT, source: 'user-prompt-submit' },
@@ -232,7 +230,6 @@ const states: Record<string, unknown> = {
     source: 'pre-tool-enforcer',
   },
   'ts/simplifier-trigger': { cwd: '/home/u/proj', files: ['src/a.ts', 'src/b.ts'], source: 'code-simplifier-stop' },
-  'script/intent': { prompt: PROMPT, mode_name: 'intent' },
   'script/skill-trigger': { prompt: PROMPT, source: 'user-prompt-submit' },
   'script/task-size': { prompt: PROMPT, source: 'user-prompt-submit' },
   'script/loop-continuation': loopStateScript,
@@ -491,7 +488,6 @@ describe('golden request bodies: TypeScript paths', () => {
   });
 
   it('captures every TypeScript sending path', async () => {
-    await captureTs('ts/intent', 'intent');
     await captureTs('ts/skill-trigger', 'skill-trigger');
     await captureTs('ts/task-size', 'task-size');
     await captureTs('ts/model-routing', 'model-routing');
@@ -507,7 +503,6 @@ describe('golden request bodies: TypeScript paths', () => {
 
 describe('golden request bodies: script paths (static questions)', () => {
   it('captures every script path with static question literals', async () => {
-    await captureScript('script/intent', 'intent', states['script/intent'], keywordDetector.INTENT_QUESTIONS as QuestionSet);
     await captureScript('script/skill-trigger', 'skill-trigger', states['script/skill-trigger'], keywordDetector.SKILL_TRIGGER_QUESTIONS as QuestionSet);
     await captureScript('script/task-size', 'task-size', states['script/task-size'], keywordDetector.TASK_SIZE_QUESTIONS as QuestionSet);
     await captureScript(
@@ -662,7 +657,9 @@ afterAll(async () => {
     mkdirSync(join(REPO_ROOT, 'src', 'hooks', 'jev', '__tests__', 'fixtures'), { recursive: true });
     writeFileSync(FIXTURE_PATH, `${JSON.stringify(fixture, null, 2)}\n`, 'utf8');
   } else {
-    expect(Object.keys(fixture.pairs)).toHaveLength(47);
+    expect(Object.keys(fixture.pairs)).toHaveLength(45);
+    expect(fixture.pairs).not.toHaveProperty('ts/intent');
+    expect(fixture.pairs).not.toHaveProperty('script/intent');
   }
   rmSync(tmpDir, { recursive: true, force: true });
 });

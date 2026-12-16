@@ -342,4 +342,3 @@ export function clearSkillsCache() {
 export function getSkillsDir() {
     return SKILLS_DIR;
 }
-//# sourceMappingURL=skills.js.map

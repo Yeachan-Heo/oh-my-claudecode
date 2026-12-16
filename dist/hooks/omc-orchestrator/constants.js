@@ -176,4 +176,3 @@ If you were NOT given **exactly ONE atomic task**, you MUST:
 
 **REFUSE multi-task requests. DEMAND single-task clarity.**
 `;
-//# sourceMappingURL=constants.js.map

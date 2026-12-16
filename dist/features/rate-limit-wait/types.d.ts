@@ -109,6 +109,7 @@ export interface DaemonState {
     /** Last error message */
     lastError?: string;
 }
+export declare const DEFAULT_POLL_INTERVAL_SECONDS = 60;
 export interface DaemonConfig {
     /** Polling interval in milliseconds (default: 60000 = 1 minute) */
     pollIntervalMs?: number;
@@ -143,4 +144,3 @@ export interface DaemonResponse {
     state?: DaemonState;
     error?: string;
 }
-//# sourceMappingURL=types.d.ts.map

@@ -82,4 +82,3 @@ export declare class NudgeTracker {
     /** Total nudges sent across all panes. */
     get totalNudges(): number;
 }
-//# sourceMappingURL=idle-nudge.d.ts.map

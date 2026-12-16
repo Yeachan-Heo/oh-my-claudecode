@@ -52,8 +52,9 @@ skill edits or new skills before the lessons evaporate.
    reviewers finish, and synthesizing on a partial panel proposes
    misleading skill edits. A reviewer that times out is named as missing,
    not silently dropped.
-3. **Filter**: read the whole transcript, merge duplicates, drop
-   unevidenced claims, and rank by how often the lesson would recur. Keep a
+3. **Synthesize**: read the whole transcript, merge duplicates, drop
+   unevidenced claims, and rank by how often the lesson would recur.
+   **Filter**: keep a
    lesson only if it will still hold in six months and would change what a
    future agent does. Normal proposals target a skill the session used;
    two cases are exceptions: a missed activation (target the skill that

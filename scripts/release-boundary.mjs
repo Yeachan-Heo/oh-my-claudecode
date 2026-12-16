@@ -39,7 +39,6 @@ const REQUIRED_ENTRYPOINTS = Object.freeze([
   'bridge/claude-md-coordinator.cjs',
   'bridge/mcp-server.cjs',
   'bridge/runtime-cli.cjs',
-  'bridge/team.js',
 ]);
 
 function fail(message) {
@@ -334,6 +333,14 @@ function assertForbiddenArchivePaths(entries) {
       /(?:^|\/)session(?:[-_.].*)?\.(?:json|log|txt)$/i.test(path)
     ) {
       fail(`archive contains forbidden operational artifact: package/${path}`);
+    }
+    if (
+      path.includes('__tests__/') ||
+      path.includes('.test.') ||
+      path.endsWith('.map') ||
+      path.startsWith('skills/statechart/scripts/test/')
+    ) {
+      fail(`archive contains compiled test, source map, or statechart test corpus: package/${path}`);
     }
   }
 }

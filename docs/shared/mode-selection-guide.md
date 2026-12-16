@@ -6,13 +6,13 @@
 | --------------------------------------------------------------------- | ------------------------------ | ---------------------------------------------- |
 | Clarify vague requirements first                                      | `deep-interview`               | "deep interview", "ouroboros", "don't assume"  |
 | Full autonomous build from idea                                       | `autopilot`                    | "autopilot", "build me", "I want a"            |
-| Parallel autonomous (3-5x faster)                                     | `team` (replaces `ultrapilot`) | `/team N:executor "task"`                      |
-| Persistence until verified done                                       | `ralph`                        | "ralph", "don't stop"                         |
-| Many similar independent tasks                                        | `team` (replaces `swarm`)      | `/team N:executor "task"`                      |
+| Parallel autonomous (3-5x faster)                                     | `team`                         | `/team N:executor "task"`                      |
+| Persistence until verified done                                       | `ralph`                        | "ralph: <task>"                                |
+| Many similar independent tasks                                        | `team`                         | `/team N:executor "task"`                      |
 | Native Claude Code cross-turn loop with a single completion condition | Claude Code `/goal`            | `/goal "condition with proof"`                 |
 | Durable goal ledger without starting another loop                     | artifact-only Ultragoal        | Write goal artifacts/checkpoints/evidence only |
 
-> **Note:** `ultrapilot` and `swarm` are **deprecated** — they now route to `team` mode.
+> **Note:** `ultrapilot` and `swarm` were removed in 5.0.0 and are not aliased. Use `team` instead.
 
 ## If You're Confused or Uncertain
 
@@ -81,7 +81,7 @@ When a goal-like request enters an OMC session:
 | "Build frontend, backend, and database" | team 3:executor | Clear component boundaries      |
 | "Fix all 47 TypeScript errors"          | team 5:executor | Many independent similar tasks  |
 | "Refactor auth module thoroughly"       | ralph           | Need persistence + verification |
-| "Don't stop until done"                 | ralph           | Persistence keyword detected    |
+| "ralph: fix the failing tests"          | ralph           | Persistence keyword detected    |
 
 ## Mode Types
 
@@ -90,9 +90,9 @@ When a goal-like request enters an OMC session:
 These run independently:
 
 - **autopilot**: Autonomous end-to-end execution
-- **team**: Canonical orchestration with coordinated agents (replaces `ultrapilot` and `swarm`)
+- **team**: Canonical orchestration with coordinated agents
 
-> **Deprecated:** `ultrapilot` and `swarm` now route to `team` mode.
+> **Removed:** `ultrapilot` and `swarm` were removed in 5.0.0 and are not aliased. Use `team` instead.
 
 ### Wrapper Modes
 

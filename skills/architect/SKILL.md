@@ -36,24 +36,24 @@ cheapest moment to reject a design is before it has code on it.
    -- then name the problem in one sentence, the consumers of the design, and
    the invariants it must preserve.
 
-   For a large or contested design, use `arena` instead of steps 2 and 3,
-   for design only; resume at step 4 with its chosen design and rejected
-   alternatives. Run this branch only when the user already invoked `arena`
-   or authorized its spending: run the `arena` skill instead of the local
-   sketch-and-pick comparison. Without that explicit authority, keep the local comparison,
+   For a large or contested design, use `arena` instead of steps 2 and 3
+   for design only, never an implementation; resume at step 4 with the
+   winning design. Run the `arena` skill instead of comparing locally only
+   when the user already invoked `arena` or authorized its spending.
+   Without that explicit authority, keep the local comparison,
    record that the arena branch did not run, and leave the remaining
    provider/model/spending choices to the user.
 
-2. **Sketch two structurally distinct shapes** locally: the core types,
-   module boundary, API surface, owner of every piece of mutable state,
-   and how each invariant is preserved. Distinct shapes, not variations
-   of one idea; ordinary comparison does not require parallel subagents.
-3. **Pick** by comparing criterion by criterion: API surface size, boundary clarity,
+2. **Sketch two structurally distinct shapes** locally. For each, show
+   the core types, module boundary, API surface, owner of every piece of
+   mutable state, and how each invariant is preserved.
+3. **Pick** by comparing API surface size, boundary clarity,
    invariant preservation, state ownership (one owner per state item),
-   and which shape callers need to know least about (one caller-facing way to do each task), migration
-   cost, deletion ease. Tie-break toward the smaller API and cleaner
+   caller knowledge (one caller-facing way to do each task), migration
+   cost, deletion ease. Prefer the shape where callers need to know least.
+   Tie-break toward the smaller API and cleaner
    boundary (`minimal-code-discipline`).
-4. **Record the decision**: chosen design, why the loser lost (each rejected alternative), and an
+4. **Record the decision**: chosen design, why the loser lost, and an
    accepted-deviations register the implementation will reconcile against
    (each deviation: what changed vs the sketch, and the acceptance source).
 5. **Hand off**: the design and its invariant list travel with the

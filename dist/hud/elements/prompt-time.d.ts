@@ -11,4 +11,3 @@
  * Falls back to HH:MM:SS timestamp if now is not provided.
  */
 export declare function renderPromptTime(promptTime: Date | null, now?: Date): string | null;
-//# sourceMappingURL=prompt-time.d.ts.map

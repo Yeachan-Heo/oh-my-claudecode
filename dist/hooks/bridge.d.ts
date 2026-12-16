@@ -140,4 +140,3 @@ export declare function main(): Promise<void>;
  */
 export declare function isSameEntryRealpath(entryUrl: string | undefined, moduleUrl: string): boolean;
 export {};
-//# sourceMappingURL=bridge.d.ts.map

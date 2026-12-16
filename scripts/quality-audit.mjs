@@ -4,6 +4,7 @@
 // Report validation is not semantic approval or evidence authentication.
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
+import process from 'node:process';
 import { pathToFileURL } from 'node:url';
 import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
 
@@ -26,7 +27,9 @@ const PROTECTED = /\b(?:copyright|license|SPDX|external|vendor|protocol|platform
 
 const nonempty = (value) => typeof value === 'string' && value.trim().length > 0;
 const integer = (value) => Number.isSafeInteger(value) && value >= 0;
-const localPath = (value) => nonempty(value) && !/[\\:*?<>|\x00-\x1f]/.test(value) && value.split('/').every((part) => part && part !== '.' && part !== '..');
+const localPath = (value) => nonempty(value) && !/[\\:*?<>|]/.test(value)
+  && !Array.from(value).some((char) => char.charCodeAt(0) < 32)
+  && value.split('/').every((part) => part && part !== '.' && part !== '..');
 const blank = (value) => value.replace(/[^\r\n]/g, ' ');
 
 function object(value, label, keys) {
@@ -270,7 +273,7 @@ function main(args) {
   if (args.length !== 2 || !Object.hasOwn(modes, args[0]) || !nonempty(args[1]) || (args[1].startsWith('-') && args[1] !== '-')) {
     throw new TypeError(HELP.trim());
   }
-  const text = readFileSync(args[1] === '-' ? 0 : args[1], 'utf8').replace(/^﻿/, '');
+  const text = readFileSync(args[1] === '-' ? 0 : args[1], 'utf8').replace(/^\uFEFF/, '');
   const output = modes[args[0]](args[0] === '--unslop' ? text : JSON.parse(text));
   process.stdout.write(`${JSON.stringify(output, null, 2)}\n`);
   return output.findings ? Number(output.findings.length > 0) : Number(!output.ok);

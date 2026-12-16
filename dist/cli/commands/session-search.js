@@ -52,4 +52,3 @@ export async function sessionSearchCommand(query, options, logger = console) {
     logger.log(serialized);
     return report;
 }
-//# sourceMappingURL=session-search.js.map
