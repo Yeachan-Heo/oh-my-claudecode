@@ -131,6 +131,15 @@ describe('tasksCommand', () => {
     expect(lines.slice(1)).toEqual(['  1. [x] Alpha', '  2. [>] Beta', '  3. [ ] Gamma']);
   });
 
+  it('says in text mode that no list is read while OMC_TASK_LIST is not 1', async () => {
+    const sid = session();
+    saveList(sid, [{ content: 'Hidden', status: 'pending' }]);
+
+    const result = await tasksCommand({ session: sid }, { cwd: CWD, processEnv: { OMC_TASK_LIST_LOG_DIR: LOGS } });
+
+    expect(result).toEqual({ code: 0, stdout: '(no task lists) (OMC_TASK_LIST is not 1, so no list is read)' });
+  });
+
   it('exits 1 with a message for a session id that is not a safe name', async () => {
     const result = await run({ session: '../escape', json: true });
 
