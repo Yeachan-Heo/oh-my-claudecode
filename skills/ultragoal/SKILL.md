@@ -12,7 +12,7 @@ Ultragoal breaks a brief into an ordered set of goals, records start/checkpoint/
 <Use_When>
 - The user wants a durable, repo-native way to track an ultragoal across multiple Claude sessions or worktrees
 - The work is large enough to warrant multiple ordered "stories" with attempt counts and per-story evidence
-- The user wants the final completion gated behind ai-slop-cleaner + verification + $code-review
+- The user wants the final completion gated behind ai-slop-cleaner + verification + final review
 - The user wants the active Claude `/goal` directive coordinated with the ledger so that a session restart does not lose progress
 </Use_When>
 

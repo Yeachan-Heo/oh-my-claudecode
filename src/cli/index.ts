@@ -1618,7 +1618,7 @@ program
  * Writes plan/ledger artifacts under .omc/ultragoal/ and prints model-facing
  * handoff text that tells the active Claude agent when to invoke /goal,
  * checkpoint progress, and gate final completion behind ai-slop-cleaner +
- * verification + $code-review evidence. The shell cannot mutate the Claude
+ * verification + final review evidence. The shell cannot mutate the Claude
  * session /goal directive; this command only persists durable state.
  */
 program
