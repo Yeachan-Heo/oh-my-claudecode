@@ -1263,6 +1263,26 @@ describe('pre-tool-enforcer fallback gating (issue #970)', () => {
     expect(output).toBeNull();
   });
 
+  it('does not block a Task spawn when the transcript reports a high context window', () => {
+    const transcriptPath = join(tempDir, 'transcript.jsonl');
+    writeTranscriptWithContext(transcriptPath, 1000, 900); // 90%
+
+    const output = runPreToolEnforcer({
+      tool_name: 'Task',
+      toolInput: {
+        subagent_type: 'oh-my-claudecode:executor',
+        description: 'Implement feature',
+        prompt: 'Add a small helper.',
+      },
+      cwd: tempDir,
+      transcript_path: transcriptPath,
+      session_id: 'session-a2-task-context',
+    });
+
+    expect(output.decision).toBeUndefined();
+    expect(output.continue).toBe(true);
+  });
+
   it('allows non-agent-heavy tools even when transcript context is high', () => {
     const transcriptPath = join(tempDir, 'transcript.jsonl');
     writeTranscriptWithContext(transcriptPath, 1000, 900); // 90%
