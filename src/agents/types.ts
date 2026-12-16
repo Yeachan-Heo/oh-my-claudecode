@@ -1,7 +1,7 @@
 /**
  * Agent Types for Oh-My-ClaudeCode
  *
- * Defines types for agent configuration and metadata used in dynamic prompt generation.
+ * Defines types for agent configuration and metadata.
  * Ported from oh-my-opencode's agent type system.
  */
 
@@ -37,8 +37,7 @@ export interface DelegationTrigger {
 }
 
 /**
- * Metadata about an agent for dynamic prompt generation
- * This enables OMC to build delegation tables automatically
+ * Metadata describing when and how an agent is delegated to
  */
 export interface AgentPromptMetadata {
   /** Agent category */
@@ -53,7 +52,7 @@ export interface AgentPromptMetadata {
   useWhen?: string[];
   /** When NOT to use this agent */
   avoidWhen?: string[];
-  /** Description for dynamic prompt building */
+  /** Short agent description; no code path reads it */
   promptDescription?: string;
   /** Tools this agent uses (for tool selection guidance) */
   tools?: string[];
@@ -77,7 +76,7 @@ export interface AgentConfig {
   model?: string;
   /** Default model for this agent (explicit tier mapping) */
   defaultModel?: string;
-  /** Optional metadata for dynamic prompt generation */
+  /** Optional delegation metadata */
   metadata?: AgentPromptMetadata;
 }
 

@@ -9,4 +9,3 @@ export declare const colors: {
     bold: (text: string) => string;
 };
 export declare function formatTokenCount(tokens: number): string;
-//# sourceMappingURL=formatting.d.ts.map

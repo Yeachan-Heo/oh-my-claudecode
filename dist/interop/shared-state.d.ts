@@ -97,4 +97,3 @@ export declare function cleanupInterop(cwd: string, options?: {
     tasksDeleted: number;
     messagesDeleted: number;
 };
-//# sourceMappingURL=shared-state.d.ts.map

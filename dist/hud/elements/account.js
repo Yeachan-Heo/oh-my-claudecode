@@ -282,4 +282,3 @@ export function renderAccount() {
     const truncated = truncateEmailMiddle(email, 64);
     return cyan(`acct:${truncated}`);
 }
-//# sourceMappingURL=account.js.map

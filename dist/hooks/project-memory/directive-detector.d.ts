@@ -19,4 +19,3 @@ export declare function addDirective(directives: UserDirective[] | null | undefi
  * Format directives for context injection
  */
 export declare function formatDirectivesForContext(directives: UserDirective[]): string;
-//# sourceMappingURL=directive-detector.d.ts.map

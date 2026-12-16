@@ -78,6 +78,8 @@ export function queryWiki(root, queryText, options = {}) {
         // Tag matching (weight: 3 per matching tag)
         if (filterTags && filterTags.length > 0) {
             const tagOverlap = filterTags.filter(t => page.frontmatter.tags.some(pt => pt.toLowerCase() === t.toLowerCase()));
+            if (tagOverlap.length === 0)
+                continue;
             score += tagOverlap.length * 3;
         }
         // Also match query terms against page tags
@@ -134,4 +136,3 @@ export function queryWiki(root, queryText, options = {}) {
     });
     return limited;
 }
-//# sourceMappingURL=query.js.map

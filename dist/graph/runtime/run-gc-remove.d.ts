@@ -29,4 +29,3 @@ export declare function removeTree(path: string, interlock?: {
 }, expected?: FileIdentity): void;
 export declare function quarantineRun(realRoot: string, id: string, nowMs?: number, suffix?: string, scanned?: ScannedRun): string;
 export declare function removeRun(realRoot: string, id: string, scanned?: ScannedRun): void;
-//# sourceMappingURL=run-gc-remove.d.ts.map

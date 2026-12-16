@@ -84,4 +84,3 @@ export function listPromotableLearnings(directory) {
     });
     return lines.join('\n');
 }
-//# sourceMappingURL=promotion.js.map

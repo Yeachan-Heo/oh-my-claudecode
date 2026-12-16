@@ -1,6 +1,6 @@
 ---
 name: interrogate
-description: "Adversarial pass over a diff or design: three reviewers on different models each try to break it — correctness, security, edge cases — findings merged by severity into a blocking verdict. For contested or high-risk changes."
+description: "Adversarial review of a design or the merge-base-through-working-tree diff. Isolated reviewers prove failures with real runs, keep product files read-only, and report root-cause-deduplicated findings without fixes."
 aliases: []
 metadata:
   credits:
@@ -32,13 +32,27 @@ is an adversarial lane on top of `review`, not a replacement for it.
 
 ## Phase 1 — Frame the target
 
-Name exactly what is under interrogation: the diff (default), a design doc,
-or an API contract. State the invariants the change must preserve; reviewers
-attack those first.
+Use the scope the user names. Otherwise review the branch diff from its
+merge base with the base branch through the working tree. State the intent
+from the request and available design or commit evidence, then name the
+invariants the change must preserve. If intent cannot be established, report
+that limit instead of inventing a requirement.
+
+Record the base reference, merge-base SHA, HEAD, staged and unstaged changes,
+and in-scope untracked files. An isolated checkout at HEAD does not include
+the working tree. Capture and copy the in-scope uncommitted changes into each
+reviewer's isolated target without touching the source checkout. Verify that
+each sees the same captured product contents. If a file changes during capture,
+refresh the snapshot or disclose the excluded scope before claiming coverage.
+Carry only relevant files, never credentials or unrelated private data.
 
 ## Phase 2 — Seat the panel
 
-Spawn three reviewers in one message, in the background, each read-only:
+Spawn three reviewers in one message, in the background. Product files are
+read-only. Each reviewer gets an exclusive scratch directory or disposable
+copy for repro scripts, build outputs, and runnable experiments. Allow those
+scratch writes and real local builds/runs; never apply fixes to the target or
+share writable repro state.
 
 - seat the panel as a diverse-model panel — different provider families
   find different defect classes, and agreement across them is high-signal.
@@ -54,8 +68,9 @@ Spawn three reviewers in one message, in the background, each read-only:
   `oh-my-claudecode:security-reviewer` on different models — the team
   command needs the task text; pass target, invariants, and lens allocation
   as that task
-- each reviewer gets the same target by path, the invariants, and one lens:
-  correctness, security and trust boundaries, or edge cases and failure modes
+- each reviewer gets the same captured target by path, the intent, the
+  invariants, and one lens: correctness, security and trust boundaries, or
+  edge cases and failure modes
 - **wait for every reviewer to reach a terminal state and collect its output
   before Phase 3** — the team route starts workers asynchronously, and
   merging before they finish reports an empty panel; a worker that stalls
@@ -64,44 +79,47 @@ Spawn three reviewers in one message, in the background, each read-only:
   `omc team shutdown <team-name> --force` (the name the startup snapshot prints; --force skips the confirmation prompt)
   only in the final cleanup step after verification, as the
   arena skill sequences it
-- instruct each to prove every finding with a run against the real code — a
-  failing test, a repro script, or command output that shows the wrong
-  behavior; for a design or plan, a prototype or a probe of the current
-  tree — and to leave out anything it did not run. No findings is a valid
-  result. Findings come back as
-  `{severity: blocker|major|minor, claim, evidence, location}` where the
-  evidence is the command and the output it printed — a finding without a
-  run is dropped
+- require a real run for each finding: a failing test, repro script, or
+  command showing wrong behavior. For a design, run a prototype or probe the
+  current tree in exclusive scratch. Report
+  `{severity: blocker|major|minor, claim, location, command, actualOutput, expectedOutput, intendedBehavior}`.
+  Include how the actual result violates the stated intent. Leave out unrun
+  speculation, style preferences, and risks requiring a hypothetical future
+  change. No findings is valid. Report a blocked run as a coverage limit,
+  not a verified finding.
 
 ## Phase 3 — Merge
 
-You own the merge. Collect the panels' findings, re-run each finding's
-command yourself, and keep only what reproduces and breaks the invariants;
-merge findings that share a root cause, and rank the rest by severity. A
-claim two reviewers disagree on is a question for the code, not a vote —
-resolve it by reading or running. In the reply, say how many findings each
-reviewer produced and how many did not survive the rerun, so a clean panel
-reads as a result, not a silence.
+You own the merge. Re-run each finding's exact command against the same
+captured target in exclusive scratch. Compare actual output with expected
+output and intended behavior. Keep only reproducible violations of the intent.
+Merge findings that share a root cause while retaining their repro evidence
+and reviewer attribution. Rank the rest by severity. Disagreement is a
+question for a run, not a vote. Report each reviewer's kept and dropped
+counts, reasons, missing seats, and untested scope. Never select just one
+reviewer's list as the winner.
 
 ## Phase 4 — Verdict
 
 - **block**: any blocker finding stands after re-reading the evidence. The
   work goes back to the author lane with the finding list; nothing merges.
 - **revise**: only major or minor findings. Fix-forward is safe.
-- **pass**: no standing findings. Record the verdict with the reviewers'
-  models named, in the reply.
+- **pass**: no standing findings in the reviewed scope. Say "no verified
+  findings", name the reviewers' models, and state coverage limits. An
+  unavailable run is not evidence that the target passed.
 
-The verdict is advisory to `review` and to the human; it never merges or
-gates delivery on its own. When interrogation blocks, say what would change
-the verdict.
+Report findings and the advisory verdict only. Do not apply fixes; send
+verified findings to the author lane. The verdict never merges or gates
+delivery on its own. When interrogation blocks, say what would change it.
 
 ## Phase 5 — Cleanup
 
-After the verdict is delivered, run `omc team shutdown <team-name> --force` (the
-name the startup snapshot printed) unconditionally — on pass, revise,
-block, and error paths alike. The panel's workers, tmux panes, team state,
-and detached worktrees must not outlive the interrogation. Keep the target
-checkout intact; only team-managed resources are cleaned.
+After all owned repro runs finish and the verdict is delivered, shut down the
+team created by this interrogation with `omc team shutdown <team-name> --force`,
+using its actual startup name. Do this on pass, revise, block, and error paths.
+For in-session reviewers, remove only their owned scratch after retaining
+repro evidence. Preserve the source checkout and unrelated teams. Verify
+product files remain unchanged before handing back.
 
 ## Rules
 

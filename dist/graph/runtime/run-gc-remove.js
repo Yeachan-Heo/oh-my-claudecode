@@ -257,4 +257,3 @@ export function removeRun(realRoot, id, scanned) {
     }
     removeTree(quarantineRun(realRoot, id, undefined, undefined, scanned), { operationsFor: scanned?.operationsFor }, scanned?.identity);
 }
-//# sourceMappingURL=run-gc-remove.js.map

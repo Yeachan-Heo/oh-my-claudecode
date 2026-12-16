@@ -10,4 +10,3 @@ export type ProviderLivenessWorker = Pick<WorkerInfo, 'name' | 'pane_id' | 'work
  * never prove death and legacy teams have no launch attempt.
  */
 export declare function getWorkerProviderLiveness(teamName: string, cwd: string, instanceId: TeamInstanceId | string | undefined, worker: ProviderLivenessWorker): Promise<WorkerProviderLiveness>;
-//# sourceMappingURL=worker-provider-liveness.d.ts.map

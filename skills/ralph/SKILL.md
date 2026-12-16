@@ -36,7 +36,7 @@ NON-NEGOTIABLE, runs before any story work and at every verification gate:
 <Use_When>
 
 - Task requires guaranteed completion with verification (not just "do your best")
-- User says "ralph", "don't stop", "must complete", "finish this", or "keep going until done"
+- User says "ralph: <task>" (a bare "ralph" does not activate)
 - Work may span multiple iterations and needs persistence across retries
 - Task benefits from structured PRD-driven execution with reviewer sign-off
   </Use_When>
@@ -369,3 +369,12 @@ Why good: The falsified criterion stops governing, the measurement is preserved 
 Original task:
 {{PROMPT}}
 ```
+
+<!-- omc-native-guidance:playbooks:start -->
+## Bundled playbooks
+Catalog: `../map/playbooks/index.json` relative to this skill directory.
+- `--playbook autonomous-run`: read `../map/playbooks/autonomous-run.md` (native owner `ralph`).
+Direct Skill invocations must inspect the invocation arguments. A bare `--playbook ID` or `--playbook=ID` selects exactly one listed recipe. Quoted or escaped flags, backtick spans, and text after a bare `--` remain literal task text.
+Read the selected resource as additional instructions before proceeding. Missing, unknown, conflicting, or wrong-owner selections are errors; do not fall back to the ordinary workflow. Without an explicit selector, keep the ordinary skill behavior.
+Selection does not execute a workflow, change state, grant permissions, or provide approval. Preserve the requested scope and any --review restriction.
+<!-- omc-native-guidance:playbooks:end -->

@@ -80,4 +80,3 @@ export declare function buildTeamLaunchTasks(parsed: ParsedTeamArgs, decompositi
  *   omc team api <operation> [--input] ...  -> Worker CLI API
  */
 export declare function teamCommand(args: string[]): Promise<void>;
-//# sourceMappingURL=team.d.ts.map

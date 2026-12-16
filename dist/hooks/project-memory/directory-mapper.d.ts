@@ -11,4 +11,3 @@ export declare function mapDirectoryStructure(projectRoot: string): Promise<Reco
  * Update directory last accessed time
  */
 export declare function updateDirectoryAccess(directoryMap: Record<string, DirectoryInfo>, dirPath: string): void;
-//# sourceMappingURL=directory-mapper.d.ts.map

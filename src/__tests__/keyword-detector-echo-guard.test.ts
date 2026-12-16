@@ -194,7 +194,7 @@ describe('keyword-detector.mjs — pasted system-echo re-entry guard', () => {
     const cwd = makeCwd('kd-echo-real-invocation-');
     const sid = 'sess-real-ralph';
 
-    const output = runKeywordDetector('/ralph 이 문제 계속 고쳐주세요', cwd, sid);
+    const output = runKeywordDetector('/ralph 이 문제 계속 고쳐주세요 src/app.ts', cwd, sid);
     const context = output.hookSpecificOutput?.additionalContext ?? '';
 
     expect(output.continue).toBe(true);
@@ -212,7 +212,7 @@ describe('keyword-detector.mjs — pasted system-echo re-entry guard', () => {
     const cwd = makeCwd('kd-task-standalone-');
     const sid = 'sess-task-standalone';
 
-    const output = runKeywordDetector('Task: run ralph on 이 문제 계속 고쳐주세요', cwd, sid);
+    const output = runKeywordDetector('Task: run ralph on 이 문제 계속 고쳐주세요 src/app.ts', cwd, sid);
     const context = output.hookSpecificOutput?.additionalContext ?? '';
 
     expect(context).toContain('[MAGIC KEYWORD: RALPH]');
@@ -306,7 +306,6 @@ describe('pasted-echo prompt sentinel parity (#4250)', () => {
     for (const file of [
       'scripts/keyword-detector.mjs',
       'scripts/persistent-mode.mjs',
-      'scripts/persistent-mode.cjs',
     ]) {
       const match = readFileSync(join(process.cwd(), file), 'utf-8').match(declaration);
       expect(match?.[2], file).toBe(PASTED_ECHO_PROMPT_SENTINEL);
@@ -319,7 +318,7 @@ describe('keyword-detector.mjs — state.prompt sanitization', () => {
     const cwd = makeCwd('kd-prompt-len-');
     const sid = 'sess-prompt-len';
     const longTail = 'x'.repeat(2000);
-    const prompt = `/ralph 다음 긴 지시사항을 수행해주세요:\n${longTail}`;
+    const prompt = `/ralph 다음 긴 지시사항을 수행해주세요 src/app.ts:\n${longTail}`;
 
     runKeywordDetector(prompt, cwd, sid);
     const path = stateFile(cwd, sid, 'ralph');
@@ -336,7 +335,7 @@ describe('keyword-detector.mjs — state.prompt sanitization', () => {
 
     // Prose activation, not `/ralph`: a typed slash command is the user's own
     // confirmation and deliberately does not arm the TTL window.
-    runKeywordDetector('ralph this task', cwd, sid);
+    runKeywordDetector('ralph this task in src/app.ts', cwd, sid);
     const path = stateFile(cwd, sid, 'ralph');
     expect(existsSync(path)).toBe(true);
 
@@ -350,7 +349,7 @@ describe('keyword-detector.mjs — state.prompt sanitization', () => {
     const cwd = makeCwd('kd-setat-ralph-slash-');
     const sid = 'sess-setat-ralph-slash';
 
-    runKeywordDetector('/ralph 시작해주세요', cwd, sid);
+    runKeywordDetector('/ralph 시작해주세요 src/app.ts', cwd, sid);
     const path = stateFile(cwd, sid, 'ralph');
     expect(existsSync(path)).toBe(true);
 

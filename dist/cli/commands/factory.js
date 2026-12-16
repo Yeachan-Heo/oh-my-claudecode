@@ -188,4 +188,3 @@ export function runFactoryInit(options = {}) {
         message: `factory init wrote ${routesPath} (${mode}): ${routes}. The SessionEnd chain enqueuer reads this file as the single source of truth — a missing route halts the chain, and skill "stop" marks a terminal stage.`,
     };
 }
-//# sourceMappingURL=factory.js.map

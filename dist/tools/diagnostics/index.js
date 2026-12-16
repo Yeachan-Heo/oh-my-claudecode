@@ -131,4 +131,3 @@ export function formatLspResult(result) {
 }
 export { runTscDiagnostics } from './tsc-runner.js';
 export { runLspAggregatedDiagnostics } from './lsp-aggregator.js';
-//# sourceMappingURL=index.js.map

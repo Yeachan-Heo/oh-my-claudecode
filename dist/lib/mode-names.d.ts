@@ -51,4 +51,3 @@ export declare const SESSION_METRICS_MODE_FILES: readonly {
     file: string;
     mode: string;
 }[];
-//# sourceMappingURL=mode-names.d.ts.map
