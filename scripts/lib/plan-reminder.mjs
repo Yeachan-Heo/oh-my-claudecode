@@ -23,14 +23,15 @@ function configuredPlansDirectory(directory) {
 }
 
 /**
- * The directories that hold plan files for a project: `<directory>/.omc/plans`, the plansDirectory setting when it is set
+ * The directories that hold plan files for a project: `<omcRoot>/plans`, the plansDirectory setting when it is set
  * (relative values are resolved against the project directory), and the shared Claude plans directory.
  *
  * @param {string} directory - Project directory
+ * @param {string} omcRoot - Canonical OMC state root of the project (resolveOmcStateRoot)
  * @returns {Array<{path: string, shared: boolean}>}
  */
-export function planDirectories(directory) {
-  const dirs = [{ path: join(directory, '.omc', 'plans'), shared: false }];
+export function planDirectories(directory, omcRoot) {
+  const dirs = [{ path: join(omcRoot, 'plans'), shared: false }];
   const configured = configuredPlansDirectory(directory);
   if (configured !== null) {
     dirs.push({ path: isAbsolute(configured) ? configured : resolve(directory, configured), shared: false });
@@ -86,7 +87,7 @@ function isFile(path) {
   }
 }
 
-function planPointerTarget(directory, toolName, toolInput, toolResponse) {
+function planPointerTarget(directory, omcRoot, toolName, toolInput, toolResponse) {
   const input = toolInput && typeof toolInput === 'object' ? toolInput : {};
   if (toolName === 'ExitPlanMode') {
     const response = toolResponse && typeof toolResponse === 'object' ? toolResponse : {};
@@ -96,7 +97,7 @@ function planPointerTarget(directory, toolName, toolInput, toolResponse) {
   if (toolName === 'Write' || toolName === 'Edit') {
     if (typeof input.file_path !== 'string' || input.file_path === '') return null;
     const filePath = absolutePath(directory, input.file_path);
-    return planDirectories(directory).some((dir) => isInside(dir.path, filePath)) ? filePath : null;
+    return planDirectories(directory, omcRoot).some((dir) => isInside(dir.path, filePath)) ? filePath : null;
   }
   return null;
 }
@@ -113,7 +114,7 @@ function trimPointerFile(file) {
 
 // The PostToolUse side. One appended line per plan write keeps parallel hooks from losing entries. Returns the recorded path or null.
 export function recordPlanPointer(omcRoot, { directory, sessionId, toolName, toolInput, toolResponse }) {
-  const path = planPointerTarget(directory, toolName, toolInput, toolResponse);
+  const path = planPointerTarget(directory, omcRoot, toolName, toolInput, toolResponse);
   if (path === null) return null;
   const file = planPointerPath(omcRoot);
   mkdirSync(dirname(file), { recursive: true });
@@ -142,9 +143,9 @@ function readPointerEntries(omcRoot) {
   return entries;
 }
 
-function activeBoulderPlan(directory) {
+function activeBoulderPlan(directory, omcRoot) {
   try {
-    const state = JSON.parse(readFileSync(join(directory, '.omc', 'boulder.json'), 'utf-8'));
+    const state = JSON.parse(readFileSync(join(omcRoot, 'boulder.json'), 'utf-8'));
     const active = typeof state?.active_plan === 'string' && state.active_plan !== '' ? absolutePath(directory, state.active_plan) : null;
     return active !== null && isFile(active) ? active : null;
   } catch {
@@ -177,9 +178,9 @@ function newestPlanIn(dir) {
 }
 
 // The newest plan of a configured plans directory that lies inside the project. The shared directory is never read here.
-function newestConfiguredPlanInProject(directory) {
-  const projectPlans = resolve(directory, '.omc', 'plans');
-  for (const dir of planDirectories(directory)) {
+function newestConfiguredPlanInProject(directory, omcRoot) {
+  const projectPlans = resolve(omcRoot, 'plans');
+  for (const dir of planDirectories(directory, omcRoot)) {
     if (dir.shared || !isInside(directory, dir.path) || resolve(dir.path) === projectPlans) continue;
     const path = newestPlanIn(dir.path);
     if (path !== null) return path;
@@ -189,13 +190,13 @@ function newestConfiguredPlanInProject(directory) {
 
 // The sources in order: the active boulder plan, the plan of the last pointer, the newest plan of the project, the newest plan of a
 // configured plans directory inside the project. The deadline is checked between the sources; past it, nothing is offered.
-function findLatestPlan(directory, pointers, deadline) {
+function findLatestPlan(directory, omcRoot, pointers, deadline) {
   const lastPointed = pointers.findLast((entry) => isFile(entry.path))?.path ?? null;
   const sources = [
-    () => activeBoulderPlan(directory),
+    () => activeBoulderPlan(directory, omcRoot),
     () => lastPointed,
-    () => newestPlanIn(join(directory, '.omc', 'plans')),
-    () => newestConfiguredPlanInProject(directory),
+    () => newestPlanIn(join(omcRoot, 'plans')),
+    () => newestConfiguredPlanInProject(directory, omcRoot),
   ];
   for (const source of sources) {
     if (Date.now() > deadline) return null;
@@ -324,7 +325,7 @@ export function preparePlanReminder({ directory, omcRoot, data, env }) {
   if (!SAFE_SESSION_ID_PATTERN.test(sessionId) || existsSync(remindedMarkerPath(omcRoot, sessionId))) return null;
 
   const pointers = readPointerEntries(omcRoot);
-  const path = findLatestPlan(directory, pointers, Date.now() + SOURCE_DEADLINE_MS);
+  const path = findLatestPlan(directory, omcRoot, pointers, Date.now() + SOURCE_DEADLINE_MS);
   if (path === null) return null;
   // A plan that the same session wrote is not offered back to it.
   const writer = pointers.findLast((entry) => entry.path === path);
