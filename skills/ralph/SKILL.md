@@ -125,6 +125,16 @@ Rules:
 - If a Claude Code `/goal` is mentioned, treat it as a native session-loop handoff/evidence source only and use the deterministic conflict policies `refuse`, `adopt_existing`, and `artifact_only` rather than non-deterministic warning handling. Ralph remains the OMC loop authority for this run; do not claim `/goal` independently ran tests or read files, and do not treat evaluator success as a substitute for Ralph reviewer verification.
   </Execution_Policy>
 
+<Escalation_And_Stop_Conditions>
+- Stop and report when a fundamental blocker requires user input (missing credentials, unclear requirements, external service down)
+- Stop when the user says "stop", "cancel", or "abort" -- run the terminal closeout in Step 8 before `/oh-my-claudecode:cancel`
+- Continue working when the hook system sends "The boulder never stops" -- this means the iteration continues
+- If the selected reviewer rejects verification, fix the issues and re-verify (do not stop)
+- If the same issue recurs across 3+ iterations, report it as a potential fundamental problem
+- **Budget stop (opt-in, ATTENDED RUNS ONLY)**: when `OMC_RUN_BUDGET_TOKENS` is set, compare session token spend against it at each iteration boundary — the `trace_summary` MCP tool reports token usage. At 90% of budget, finish the current story and stop starting new ones. At 100%, stop with a budget report: state preserved (progress.txt and state files), resumable with a later ralph invocation. Budget exhaustion is a stop condition, not a failure. **Headless caveat (verified live, spec #45):** a session launched with `--setting-sources project,local` (i.e. `omc ralph afk`) does not register the OMC MCP server at all — `trace_summary` does not exist there, so this budget stop CANNOT fire in a headless run. In headless, cost control is task sizing and the afk launcher's own boundaries; do not claim budget enforcement you cannot perform.
+- **Do NOT stop after Step 7 approval.** The boulder continues through 7 → 7.5 → 7.6 → 8 in the same turn as a single chain. Step 7 is a checkpoint inside the loop, not a reporting moment. Treating an architect/critic APPROVED verdict as "time to summarise and wait for user acknowledgment" is a polite-stop anti-pattern — the only reporting moments in Ralph are Step 8 (terminal closeout and successful cancel) or Step 9 (rejection).
+</Escalation_And_Stop_Conditions>
+
 <Steps>
 1. **PRD Setup** (first iteration only):
    a. Check the active PRD file surfaced in the Ralph continuation context. In session-scoped runs this is `.omc/state/sessions/{sessionId}/prd.json`; legacy project-level `prd.json` / `.omc/prd.json` files may be copied there at startup for backward compatibility.
@@ -316,16 +326,6 @@ Active criteria become:
 Why good: The falsified criterion stops governing, the measurement is preserved verbatim with proof/reason/authority/timestamp, and the loop keeps verifying the corrected criterion.
 </Good>
 </Examples>
-
-<Escalation_And_Stop_Conditions>
-- Stop and report when a fundamental blocker requires user input (missing credentials, unclear requirements, external service down)
-- Stop when the user says "stop", "cancel", or "abort" -- run the terminal closeout in Step 8 before `/oh-my-claudecode:cancel`
-- Continue working when the hook system sends "The boulder never stops" -- this means the iteration continues
-- If the selected reviewer rejects verification, fix the issues and re-verify (do not stop)
-- If the same issue recurs across 3+ iterations, report it as a potential fundamental problem
-- **Budget stop (opt-in, ATTENDED RUNS ONLY)**: when `OMC_RUN_BUDGET_TOKENS` is set, compare session token spend against it at each iteration boundary — the `trace_summary` MCP tool reports token usage. At 90% of budget, finish the current story and stop starting new ones. At 100%, stop with a budget report: state preserved (progress.txt and state files), resumable with a later ralph invocation. Budget exhaustion is a stop condition, not a failure. **Headless caveat (verified live, spec #45):** a session launched with `--setting-sources project,local` (i.e. `omc ralph afk`) does not register the OMC MCP server at all — `trace_summary` does not exist there, so this budget stop CANNOT fire in a headless run. In headless, cost control is task sizing and the afk launcher's own boundaries; do not claim budget enforcement you cannot perform.
-- **Do NOT stop after Step 7 approval.** The boulder continues through 7 → 7.5 → 7.6 → 8 in the same turn as a single chain. Step 7 is a checkpoint inside the loop, not a reporting moment. Treating an architect/critic APPROVED verdict as "time to summarise and wait for user acknowledgment" is a polite-stop anti-pattern — the only reporting moments in Ralph are Step 8 (terminal closeout and successful cancel) or Step 9 (rejection).
-</Escalation_And_Stop_Conditions>
 
 <Final_Checklist>
 - [ ] All prd.json stories have `passes: true` (no incomplete stories)

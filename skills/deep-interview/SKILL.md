@@ -64,6 +64,16 @@ When arguments include `--autoresearch`, Deep Interview becomes the zero-learnin
 - This handoff enters the real stateful autoresearch skill. After a successful handoff, announce the mission slug, evaluator command/script, max-runtime ceiling, and artifact location.
 </Autoresearch_Mode>
 
+<Escalation_And_Stop_Conditions>
+- **Hard cap at 20 rounds**: Proceed with whatever clarity exists, noting the risk
+- **Soft warning at 10 rounds**: Offer to continue or proceed
+- **Early exit (round 3+)**: Allow with warning if ambiguity > threshold
+- **User says "stop", "cancel", "abort"**: Stop immediately, save state for resume
+- **Ambiguity stalls** (same score +-0.05 for 3 rounds): Activate Ontologist mode to reframe
+- **All dimensions at 0.9+**: Skip to spec generation even if not at round minimum
+- **Codebase exploration fails**: Proceed as greenfield, note the limitation
+</Escalation_And_Stop_Conditions>
+
 <Steps>
 
 ## Native Plugin Invocation Guard (Issue #3030)
@@ -679,16 +689,6 @@ Proceeding despite high ambiguity:
 Why bad: 45% ambiguity means nearly half the requirements are unclear. The mathematical gate exists to prevent exactly this.
 </Bad>
 </Examples>
-
-<Escalation_And_Stop_Conditions>
-- **Hard cap at 20 rounds**: Proceed with whatever clarity exists, noting the risk
-- **Soft warning at 10 rounds**: Offer to continue or proceed
-- **Early exit (round 3+)**: Allow with warning if ambiguity > threshold
-- **User says "stop", "cancel", "abort"**: Stop immediately, save state for resume
-- **Ambiguity stalls** (same score +-0.05 for 3 rounds): Activate Ontologist mode to reframe
-- **All dimensions at 0.9+**: Skip to spec generation even if not at round minimum
-- **Codebase exploration fails**: Proceed as greenfield, note the limitation
-</Escalation_And_Stop_Conditions>
 
 <Final_Checklist>
 - [ ] Phase 0 completed before Phase 1: settings files were read, threshold was resolved, and the first user-visible line was `Deep Interview threshold: <resolvedThresholdPercent> (source: <resolvedThresholdSource>)`
