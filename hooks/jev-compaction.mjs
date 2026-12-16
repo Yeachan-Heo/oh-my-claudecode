@@ -414,6 +414,8 @@ const PASTE_TRACE_PREFIX = '[pasted text moved at compaction: ';
 const REPLY_TRACE_PREFIX = '[reply moved at compaction: ';
 const AGENT_TRACE_PREFIX = '[agent message moved at compaction, not from the user: ';
 const BLOCK_TRACE_PREFIX = '[block moved at compaction: ';
+// The binding markers when OMC_JEV_COMPACT_BINDING_MARKERS is unset or blank: the wordings of a prohibition (lower case).
+const BINDING_DEFAULT_MARKERS = ['do not', "don't", 'don\u2019t', 'never', 'must not'];
 // The header of the files the traces of blocks name (once per compaction, the first row of the result): the traces carry the letter and the file name only.
 const TRACE_HEADER_PREFIX = '[compaction trace files: ';
 const BLOCK_LETTER = 'b';
@@ -854,6 +856,8 @@ export async function readConfig($) {
     OMC_JEV_COMPACT_BLOCK_RETRY_MAX_MS: await $.env.get('OMC_JEV_COMPACT_BLOCK_RETRY_MAX_MS'),
     OMC_JEV_COMPACT_VERDICTS: await $.env.get('OMC_JEV_COMPACT_VERDICTS'),
     OMC_JEV_COMPACT_BLOCK_QUESTIONS: await $.env.get('OMC_JEV_COMPACT_BLOCK_QUESTIONS'),
+    OMC_JEV_COMPACT_BINDING: await $.env.get('OMC_JEV_COMPACT_BINDING'),
+    OMC_JEV_COMPACT_BINDING_MARKERS: await $.env.get('OMC_JEV_COMPACT_BINDING_MARKERS'),
     OMC_JEV_COMPACT_WINDOW_CHARS: await $.env.get('OMC_JEV_COMPACT_WINDOW_CHARS'),
     OMC_JEV_COMPACT_MAX_PARALLEL: await $.env.get('OMC_JEV_COMPACT_MAX_PARALLEL'),
     OMC_JEV_COMPACT_FULL_INPUT: await $.env.get('OMC_JEV_COMPACT_FULL_INPUT'),
@@ -992,6 +996,10 @@ export async function readConfig($) {
     // header of a request by the window alone, `jevStages` lets the verdicts decide what the paste and reply stages and the agent messages to files decide by fixed lengths.
     blocks,
     blockTraces,
+    // Binding of the user's own blocks (off unless OMC_JEV_COMPACT_BINDING=active): a block of the user's words that carries one of the markers stays word for
+    // word, is never asked and never moves. OMC_JEV_COMPACT_BINDING_MARKERS lists them, comma separated; unset or blank, BINDING_DEFAULT_MARKERS stand.
+    binding: String(env.OMC_JEV_COMPACT_BINDING ?? '').trim() === 'active',
+    bindingMarkers: ownerMarkerTexts(env.OMC_JEV_COMPACT_BINDING_MARKERS).length ? ownerMarkerTexts(env.OMC_JEV_COMPACT_BINDING_MARKERS) : BINDING_DEFAULT_MARKERS,
     verdicts: String(env.OMC_JEV_COMPACT_VERDICTS ?? '').trim().toLowerCase() === 'off' ? 'off' : 'active',
     blockQuestions: String(env.OMC_JEV_COMPACT_BLOCK_QUESTIONS ?? '').trim().toLowerCase() === 'shared' ? 'shared' : 'full',
     blockRetryMs: positiveInt(env.OMC_JEV_COMPACT_BLOCK_RETRY_MS, 600000), // the first interval a block whose request went out without a verdict waits before it is asked about again; the next intervals grow four times per failed attempt
@@ -4342,6 +4350,11 @@ export function ownerMarked(text, markers) {
   return markers.some((marker) => lower.includes(marker));
 }
 
+/** Whether a block of the user's words is bound: the binding is on and the text carries one of its markers. */
+function bindingMarked(text, cfg) {
+  return cfg.binding && ownerMarked(text, cfg.bindingMarkers);
+}
+
 // A `<` in an excerpt is written as the JSON unicode escape of `<`, so a tag inside the excerpt is no tag when the next compaction looks for tags.
 const quoted = (text) => JSON.stringify(text).replace(/</g, '\\u003c');
 /** What replaces a tag of `chars` characters: the file and the first and last characters of what is inside the tag, word for word. */
@@ -5311,7 +5324,7 @@ function turnFacts(rows, userRows) {
 // words), delivered (rows a message typed during a tool turn is anchored to) and agent (the session is a subagent's: the user's rows are the messages of the task giver). Returns {rows: Map row -> {author, direct, blocks: [{start, end, key}]}, items (one per key, with
 // `count` places), stats}. A row that holds results, a delivered block's anchor, a host block or a block the host cannot rebuild stays whole, whatever its blocks.
 function blockRows(cfg, rows, ctx) {
-  const stats = { rows: 0, blocks: 0, host_blocks: 0, skipped_non_text: 0, queued_anchor: 0, image_unmatched: 0, owner_words: 0, pending_json: 0 };
+  const stats = { rows: 0, blocks: 0, host_blocks: 0, skipped_non_text: 0, queued_anchor: 0, image_unmatched: 0, owner_words: 0, pending_json: 0, ...(cfg.binding ? { binding: 0, binding_chars: 0 } : {}) };
   const found = new Map();
   const byKey = new Map();
   const owners = new Set(ctx.users);
@@ -5349,6 +5362,8 @@ function blockRows(cfg, rows, ctx) {
     for (const b of list) {
       const body = m.text.slice(b.start, b.end);
       if (!body.trim()) continue;
+      // A bound block of the user's words stays in the text: it is neither asked nor moved, so it is in no list of blocks.
+      if (author === 'w' && bindingMarked(body, cfg)) { stats.binding++; stats.binding_chars += body.length; continue; }
       const key = `${author}-${contentHash(body)}`;
       blocks.push({ start: b.start, end: b.end, key });
       stats.blocks++;
