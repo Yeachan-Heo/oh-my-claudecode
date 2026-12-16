@@ -27,6 +27,7 @@ import { getClaudeConfigDir } from './lib/config-dir.mjs';
 import { encodeProjectPath } from './lib/encode-project-path.mjs';
 import { readStdin } from './lib/stdin.mjs';
 import { resolveContextPercent } from './lib/context-usage.mjs';
+import { isContextLimitStop, isUserAbort } from './lib/stop-reasons.mjs';
 
 const DEFAULT_THRESHOLD = 75;
 const CRITICAL_THRESHOLD = 95;
@@ -44,45 +45,6 @@ const THRESHOLD = readThresholdEnv(process.env.OMC_CONTEXT_GUARD_THRESHOLD);
 const MAX_BLOCKS = 2;
 const SESSION_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,255}$/;
 const GIT_PROBE_TIMEOUT_MS = 1000;
-
-/**
- * Detect if stop was triggered by context-limit related reasons.
- * Mirrors the logic in persistent-mode.mjs to stay consistent.
- */
-function isContextLimitStop(data) {
-  const reasons = [
-    data.stop_reason,
-    data.stopReason,
-    data.end_turn_reason,
-    data.endTurnReason,
-    data.reason,
-  ]
-    .filter((value) => typeof value === 'string' && value.trim().length > 0)
-    .map((value) => value.toLowerCase().replace(/[\s-]+/g, '_'));
-  const contextPatterns = [
-    'context_limit', 'context_window', 'context_exceeded',
-    'context_full', 'max_context', 'token_limit',
-    'max_tokens', 'conversation_too_long', 'input_too_long',
-  ];
-
-  return reasons.some((reason) => contextPatterns.some(p => reason.includes(p)));
-}
-
-/**
- * Detect if stop was triggered by user abort.
- */
-function isUserAbort(data) {
-  if (data.user_requested || data.userRequested) return true;
-
-  const reason = (data.stop_reason || data.stopReason || '').toLowerCase();
-  const exactPatterns = ['aborted', 'abort', 'cancel', 'interrupt'];
-  const substringPatterns = ['user_cancel', 'user_interrupt', 'ctrl_c', 'manual_stop'];
-
-  return (
-    exactPatterns.some(p => reason === p) ||
-    substringPatterns.some(p => reason.includes(p))
-  );
-}
 
 function hasLocalGitMarker(startDir) {
   if (!startDir) return false;

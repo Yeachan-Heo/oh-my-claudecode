@@ -577,6 +577,37 @@ Risk of the `tail` rewrite: after `pipefail` a command whose producer fails retu
 
 The `readonly` role summary (`[ROLE BASH]` message) leaves out the commands that the active `cat` or `search` rule refuses: `cat`, `head` and `tail` with `cat`, and `grep`, `rg` and `find` with `search`.
 
+#### Content Rules (`OMC_CONTENT_RULES`)
+
+Opt-in rule files that match the text of a tool call, a tool response or the final assistant message. Default off: `OMC_CONTENT_RULES=1` turns them on. The hooks read the rules from `dist/hooks/rules-injector`, so a build is needed; without `dist/` there are no content rules and one `dist-missing` row per session.
+
+Where the rules are: `.omc/rules/` in the project, `~/.omc/rules/`, `.github/instructions` and `.cursor/rules`. A rule file has a `condition`. A file in `.claude/rules` or `~/.claude/rules` with a `condition` is skipped (the host loads those directories itself; the row says `host-loaded-dir`). Project `.omc/rules/` is ignored by git in repositories that ignore `.omc/`: put a rule that the team must share in `.github/instructions` or `.cursor/rules`.
+
+```markdown
+---
+condition: 'git\s+push\s+.*--force'
+action: deny
+on: tool-input
+tools: [Bash]
+---
+Never force push. Ask the user first.
+```
+
+Fields:
+
+- `condition`: a regular expression, matched case-insensitively (`conditionFlags` sets the flags: letters `i`, `m`, `s`; default `i`), or a list of `- pattern` lines (any one matches). A value without quotes or in single quotes is taken literally; in double quotes `\\` is a backslash and `\"` a quote. A pattern is never split on commas.
+- `on`: `tool-input` (default; the text is the `command`, `file_path`, `content`, `new_string`, `old_string`, `pattern`, `prompt`, `url` and `query` fields of the tool input, or the whole input when it has none), `tool-output` (the tool response, PostToolUse) or `final-text` (the last assistant message, Stop and SubagentStop).
+- `tools`: tool names the rule applies to (default: all).
+- `globs` or `paths`: optional; the rule applies only when the `file_path` of the call matches.
+- `action`: `deny` refuses the call with `[RULE <path>] <text>` as the reason (`on: tool-input` only); `remind` (default) adds the text to the context of the call and lets it pass.
+- `repeat`: `once` (default) adds a remind text once per session and agent; `always` adds it on every match.
+
+A rule with `on: final-text` blocks the stop with its text, once per session; a turn gets one block with the texts of all matching rules. A stop is never blocked when `stop_hook_active` is set, on a context-limit stop, on a user abort or on an authentication error.
+
+Limits: the text is cut to 65 536 characters before matching. Each condition may take 100 ms and all conditions of one call 500 ms; a rule that runs out of time is disabled for the rest of the session (row `timeout`). `safe-regex` refuses a pattern that can take exponential time when the rule loads (row `unsafe-condition`); a pattern that does not compile is skipped (row `invalid-condition`); an unknown value of a field skips the rule (row `invalid-field`). A rule text is cut to 2 000 bytes, and the remind texts of one call to 4 000 bytes. A rule with `condition` is never a path rule: the path injector does not inject it.
+
+The log `content-rules.jsonl` (in `OMC_JEV_LOG_DIR`, or the `jev` state directory) holds the rule path, the reason and the session: no rule text, no matched text.
+
 #### Team Runtime Variables
 
 One opt-in variable of the team runtime (`src/team/`). It leaves behavior unchanged when unset.
