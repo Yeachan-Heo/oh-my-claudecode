@@ -1,7 +1,5 @@
 #!/usr/bin/env node
-/* global process, setTimeout, clearTimeout */
-import { createRequire } from 'module';
-const require = createRequire(import.meta.url);
+/* global process, console, setTimeout, clearTimeout */
 import { readStdin } from './lib/stdin.mjs';
 
 function shouldSkipSubagentTracker(action) {
@@ -71,13 +69,13 @@ async function main() {
   try {
     const data = JSON.parse(input);
     await runAgentPool(data);
-    const { processSubagentStart, processSubagentStop } = await import('../dist/hooks/subagent-tracker/index.js');
+    const { processSubagentStart, handleSubagentStop } = await import('../dist/hooks/subagent-tracker/index.js');
 
     let result;
     if (action === 'start') {
       result = await processSubagentStart(data);
     } else if (action === 'stop') {
-      result = await processSubagentStop(data);
+      result = await handleSubagentStop(data);
     } else {
       console.error(`[subagent-tracker] Unknown action: ${action}`);
       console.log(JSON.stringify({ continue: true, suppressOutput: true }));

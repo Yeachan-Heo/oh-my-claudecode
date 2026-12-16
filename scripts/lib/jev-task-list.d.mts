@@ -56,3 +56,4 @@ export function hookEnv(data: { cwd?: unknown } | null | undefined, env?: NodeJS
 export function recordListCall(data: TaskListCallInput, env?: NodeJS.ProcessEnv, now?: number): TaskListRecord | null;
 /** The list of one agent with the events not yet folded; null without a list. */
 export function readList(sessionId: string, key: string, env?: NodeJS.ProcessEnv): TaskListRecord | null;
+export function skipped(eventToken: string, env?: NodeJS.ProcessEnv): boolean;

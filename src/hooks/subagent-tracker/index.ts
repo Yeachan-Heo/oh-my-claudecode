@@ -31,6 +31,7 @@ import {
   isAbnormalTermination,
   type WorktreeDirtyEvidence,
 } from './worktree-evidence.js';
+import { subagentListBlock } from './task-list-stop.js';
 
 // ============================================================================
 // Types
@@ -126,10 +127,16 @@ export interface SubagentStopInput {
   output?: string;
   /** @deprecated The SDK does not provide a success field. Use inferred status instead. */
   success?: boolean;
+  /** True when this Stop follows a block of a Stop hook of the same agent. */
+  stop_hook_active?: boolean;
+  last_assistant_message?: string;
 }
 
 export interface HookOutput {
   continue: boolean;
+  /** 'block' sends `reason` back to the agent, which then keeps working (SubagentStop). */
+  decision?: "block";
+  reason?: string;
   hookSpecificOutput?: {
     hookEventName: string;
     additionalContext?: string;
@@ -1656,7 +1663,9 @@ export async function handleSubagentStart(
 export async function handleSubagentStop(
   input: SubagentStopInput,
 ): Promise<HookOutput> {
-  return processSubagentStop(input);
+  // The list decision comes before processSubagentStop, so a blocked agent is not recorded as completed.
+  const blocked = await subagentListBlock(input);
+  return blocked ?? processSubagentStop(input);
 }
 
 /**
