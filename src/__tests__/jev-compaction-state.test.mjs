@@ -824,3 +824,53 @@ describe('jev-compaction-state: registry limits by window (OMC_JEV_COMPACT_REGIS
     expect(out.hookSpecificOutput.additionalContext).toContain('[pending] task 030');
   });
 });
+
+describe('jev-compaction-state: the task list of OMC_TASK_LIST goes to the registry', () => {
+  const LIST = 'mcp__plugin_oh-my-claudecode_t__task_list';
+  const registryLines = (path) => (existsSync(path) ? readFileSync(path, 'utf8').trim().split('\n').map((line) => JSON.parse(line)) : []);
+  const listRecord = { items: [{ content: 'Alpha', status: 'completed' }, { content: 'Gamma', status: 'in_progress', note: 'Writing it.' }] };
+
+  it('a list record adds one tasks event with the open tasks, and the registry shows them', () => {
+    const { env, sid } = setup();
+    recordCompactionState('post', { session_id: sid, tool_name: LIST, tool_input: { done: [2] } }, env, listRecord);
+    expect(registryLines(registryPath(sid, undefined, env))).toEqual([{ t: 'tasks', v: [{ text: 'Gamma', status: 'in_progress' }] }]);
+    expect(renderRegistry(sid, undefined, env)).toContain('Open tasks: [in progress] Gamma');
+  });
+
+  it('a task_list call without its list record writes nothing about the tasks', () => {
+    const { env, sid } = setup();
+    recordCompactionState('post', { session_id: sid, tool_name: LIST, tool_input: { done: [2] } }, env);
+    expect(existsSync(registryPath(sid, undefined, env))).toBe(false);
+  });
+
+  it('PostToolUse adds the open tasks of a list call with the point, and writes no registry without it', () => {
+    for (const enabled of [true, false]) {
+      const { dir, sid } = setup();
+      const home = join(dir, 'home');
+      mkdirSync(home, { recursive: true });
+      execFileSync('git', ['init', '-q'], { cwd: dir });
+      const base = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^(OMC_|TYPESAFE_|CLAUDE|ANTHROPIC_|CODEX|DISABLE_OMC)/i.test(k)));
+      const env = { ...base, HOME: home, USERPROFILE: home, OMC_TASK_LIST: '1', OMC_TASK_LIST_LOG_DIR: join(dir, 'tasks'), OMC_JEV_LOG_DIR: join(dir, 'jev'), ...(enabled ? { OMC_JEV: 'compaction:active', TYPESAFE_API_KEY: 'k' } : {}) };
+      const call = (tool_input, tool_use_id) => execFileSync(NODE, [join(root, 'scripts', 'post-tool-verifier.mjs')], {
+        cwd: dir,
+        input: JSON.stringify({ session_id: sid, cwd: dir, hook_event_name: 'PostToolUse', tool_name: LIST, tool_input, tool_use_id, tool_response: { content: [{ type: 'text', text: 'ok' }] } }),
+        encoding: 'utf8',
+        env,
+        timeout: 60_000,
+        windowsHide: true,
+      });
+      call({ items: [{ content: 'Alpha', status: 'completed' }, { content: 'Beta', status: 'pending' }, { content: 'Gamma', status: 'in_progress', note: 'Writing it.' }] }, 'tu1');
+      const path = registryPath(sid, undefined, env);
+      if (!enabled) {
+        expect(existsSync(path)).toBe(false);
+        continue;
+      }
+      const before = registryLines(path).length;
+      call({ done: [2] }, 'tu2');
+      const lines = registryLines(path);
+      expect(lines).toHaveLength(before + 1);
+      expect(lines.at(-1)).toEqual({ t: 'tasks', v: [{ text: 'Gamma', status: 'in_progress' }] });
+      expect(renderRegistry(sid, undefined, env)).toContain('Open tasks: [in progress] Gamma');
+    }
+  });
+});
