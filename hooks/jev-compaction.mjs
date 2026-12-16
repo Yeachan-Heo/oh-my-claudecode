@@ -2716,10 +2716,10 @@ function shortText(c) {
 }
 
 // The task list stays: every TaskCreate and TaskUpdate call, the newest TodoWrite call and the newest
-// call of a plan tool (`update_plan`, as in the Claude desktop app) that carries the whole list
+// call of a plan tool (`update_plan`, as in the Claude desktop app, or `task_list`) that carries the whole list
 // (`todos`, `items`), and every later call of that tool (a plan tool also takes incremental calls).
 const TASK_STEP = /^(?:TaskCreate|TaskUpdate)$/;
-const TASK_LIST = /^TodoWrite$|(?:^|__)update_plan$/;
+const TASK_LIST = /^TodoWrite$|(?:^|__)(?:update_plan|task_list)$/;
 
 // --- background task notifications as candidates (OMC_JEV_COMPACT_NOTIFICATIONS) ---------------------------------------------------------------
 // A notification row is a user row without results that carries a notification marker and either opens with it or is made only of <system-reminder> and
