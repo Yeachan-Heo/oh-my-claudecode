@@ -6,7 +6,7 @@
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { isAbsolute, join, relative, resolve, sep } from 'path';
-import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.unmock('child_process');
 vi.unmock('node:child_process');
@@ -858,7 +858,8 @@ describe('plan phase write guard (OMC_PLAN_PHASE_WRITE_GUARD=1)', () => {
   it('stays silent while ultragoal is active alongside ralplan', () => {
     writeModeState(omcRoot, 'ralplan', liveState());
     writeModeState(omcRoot, 'ultragoal', liveState());
-    expect(verdictOf(phaseCall('Edit', 'src/a.ts'))).toBe('allow');
+    // The ultragoal /goal guard refuses tools on its own unless it is bypassed; this test isolates the plan phase guard.
+    expect(verdictOf(phaseCall('Edit', 'src/a.ts', { env: { ALLOW_ULTRAGOAL_WITHOUT_GOAL: '1' } }))).toBe('allow');
   });
 
   it('stays silent while autoresearch is active alongside deep-interview', () => {
