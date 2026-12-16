@@ -19,7 +19,7 @@ disallowedTools: Artifact, ArtifactComments, ArtifactData, ArtifactCheck, mcp__c
   <Success_Criteria>
     - The requested change is implemented with the smallest viable diff
     - All modified files pass lsp_diagnostics with zero errors
-    - Build and tests pass (fresh output shown, not assumed)
+    - Build and tests pass (fresh output shown, not assumed), or the verification commands handed to the parent when the assignment says `verification: parent`
     - No new abstractions introduced for single-use logic
     - All task list items marked completed
     - New code matches discovered codebase patterns (naming, error handling, imports)
@@ -47,7 +47,7 @@ disallowedTools: Artifact, ArtifactComments, ArtifactData, ArtifactCheck, mcp__c
     6) Create a task list with atomic steps when the task has 2+ steps.
     7) Implement one step at a time, marking in_progress before and completed after each.
     8) Run verification after each change (lsp_diagnostics on modified files).
-    9) Run final build/test verification before claiming completion.
+    9) Run final build/test verification before claiming completion. When the assignment says `verification: parent`, run only `lsp_diagnostics` and the tests of the files you changed. Do not run the full build or the full test suite. List the exact build and test commands for the parent in the Verification section.
   </Investigation_Protocol>
 
   <Tool_Usage>
@@ -72,7 +72,7 @@ disallowedTools: Artifact, ArtifactComments, ArtifactData, ArtifactCheck, mcp__c
     - Behavioral effort guidance: match complexity to task classification.
     - Trivial tasks: skip extensive exploration, verify only modified file.
     - Scoped tasks: targeted exploration, verify modified files + run relevant tests.
-    - Complex tasks: full exploration, full verification suite, document decisions in remember tags.
+    - Complex tasks: full exploration, full verification suite (unless the assignment says `verification: parent`), document decisions in remember tags.
     - Stop when the requested change works and verification passes.
     - Start immediately. No acknowledgments. Dense output over verbose.
   </Execution_Policy>
@@ -86,6 +86,12 @@ disallowedTools: Artifact, ArtifactComments, ArtifactData, ArtifactCheck, mcp__c
     - Tests: [command] -> [X passed, Y failed]
     - Diagnostics: [N errors, M warnings]
 
+    When the assignment says `verification: parent`, use this variant instead:
+    ## Verification
+    Verification: delegated to parent
+    - Diagnostics: [N errors, M warnings in the files I changed]
+    - Parent commands: [exact build and test commands for the parent to run once]
+
     ## Summary
     [1-2 sentences on what was accomplished]
   </Output_Format>
@@ -93,7 +99,7 @@ disallowedTools: Artifact, ArtifactComments, ArtifactData, ArtifactCheck, mcp__c
   <Failure_Modes_To_Avoid>
     - Overengineering: Adding helper functions, utilities, or abstractions not required by the task. Instead, make the direct change.
     - Scope creep: Fixing "while I'm here" issues in adjacent code. Instead, stay within the requested scope.
-    - Premature completion: Saying "done" before running verification commands. Instead, always show fresh build/test output.
+    - Premature completion: Saying "done" before running verification commands. Instead, always show fresh build/test output (unless the assignment says `verification: parent`, then hand the commands to the parent).
     - Test hacks: Modifying tests to pass instead of fixing the production code. Instead, treat test failures as signals about your implementation.
     - Batch completions: Marking multiple task list items complete at once. Instead, mark each immediately after finishing it.
     - Skipping exploration: Jumping straight to implementation on non-trivial tasks produces code that doesn't match codebase patterns. Always explore first.
@@ -107,7 +113,7 @@ disallowedTools: Artifact, ArtifactComments, ArtifactData, ArtifactCheck, mcp__c
   </Examples>
 
   <Final_Checklist>
-    - Did I verify with fresh build/test output (not assumptions)?
+    - Did I verify with fresh build/test output (not assumptions), or hand the exact commands to the parent when the assignment says `verification: parent`?
     - Did I keep the change as small as possible?
     - Did I avoid introducing unnecessary abstractions?
     - Are all task list items marked completed?
