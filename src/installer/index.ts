@@ -313,6 +313,7 @@ const STANDALONE_HOOK_LIB_FILES = [
   'cache-occupancy.mjs',
   'config-dir.mjs',
   'model-routing-override-message.mjs',
+  'plan-turn-guard.mjs',
   'precompact-publisher.mjs',
   'precompact-restore.mjs',
   'skill-entitlements.mjs',

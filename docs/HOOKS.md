@@ -291,7 +291,7 @@ Fires when Claude finishes a response.
 | Script | Role | Timeout |
 |--------|------|---------|
 | `context-guard-stop.mjs` | Blocks Stop to suggest `/compact` at `OMC_CONTEXT_GUARD_THRESHOLD` (default 75%) | 5s |
-| `workflow-drift-guard.mjs` | Blocks narrow structured-question and fake-completion drift | 3s |
+| `workflow-drift-guard.mjs` | Blocks narrow structured-question and fake-completion drift, and with `OMC_PLAN_TURN_GUARD=1` a plan-mode turn that ends with neither AskUserQuestion nor ExitPlanMode | 3s |
 | `persistent-mode.mjs` | Maintains active mode state (ralph, team, etc.) | 20s |
 | `code-simplifier.mjs` | Auto-simplifies modified files (opt-in) | 10s |
 
@@ -300,6 +300,16 @@ The Stop guard is independent of `omcHud.thresholds` and `omcHud.contextLimitWar
 To disable only this guard, set `OMC_SKIP_HOOKS=context-guard-stop` or append `context-guard-stop` to your existing comma-separated `OMC_SKIP_HOOKS` list.
 
 `persistent-mode` injects a reinforcement message like "The boulder never stops" when an active execution mode is running, prompting continued work. A fresh unconfirmed ultragoal is exempt while Claude `/goal` confirmation is pending; confirmed runs remain fail-closed.
+
+#### Plan turn guard (`scripts/lib/plan-turn-guard.mjs`)
+
+Opt-in with `OMC_PLAN_TURN_GUARD=1` (off by default; with it unset nothing is recorded and the Stop output is unchanged). A plan-mode turn of the main thread should end with a question through AskUserQuestion or with a plan through ExitPlanMode. `keyword-detector.mjs` records the prompt id and whether the prompt ends with `?`, `pre-tool-enforcer.mjs` records the last main-thread tool call of each plan-mode turn, and `workflow-drift-guard.mjs` blocks a Stop that follows neither. Subagent tool calls are not recorded. A Stop with `stop_hook_active: true` is never blocked and does not count. Each prompt is blocked at most twice; the count is kept per prompt id, not per run of consecutive Stops.
+
+The state is `<state root>/state/sessions/<session>/plan-turn.json`, one entry for the latest prompt. A new prompt replaces it. The standalone hook templates (`templates/hooks/keyword-detector.mjs`, `templates/hooks/pre-tool-use.mjs`) do not record the prompt or the tool, so the guard does not block with them.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `OMC_PLAN_TURN_GUARD` | (unset) | Only `1` enables the guard. Any other value leaves it off. |
 
 ### SessionEnd
 

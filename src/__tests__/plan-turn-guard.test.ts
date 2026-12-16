@@ -67,8 +67,7 @@ function runHook(script: string, input: Record<string, unknown>, enabled = true)
     env: hookEnv(enabled),
   });
   expect(result.status, result.stderr).toBe(0);
-  const lines = result.stdout.trim().split('\n');
-  return JSON.parse(lines[lines.length - 1]) as Record<string, unknown>;
+  return JSON.parse(result.stdout) as Record<string, unknown>;
 }
 
 function promptHook(promptId: string, prompt: string, permissionMode = 'plan', enabled = true) {
