@@ -237,9 +237,18 @@ The following initialization phases apply only to a new run with no active, scop
 
 ### Phase 2: Analyze & Decompose
 
+Before decomposing, state the done predicate and the artifact or report the
+run must return. Classify the fan-out shape: **coverage** (partition into
+slices), **race** (identical briefs), or **mixed**. For a race or mixed
+shape, declare `first pass`, `rank all`, or `best-of` before launching.
+Route an explicitly authorized artifact bakeoff to `arena`; do not start
+additional paid model calls from Team itself.
+
 Use `explore` or `architect` (via MCP or agent) to analyze the codebase and break the task into N subtasks:
 
 - Each subtask should be **file-scoped** or **module-scoped** to avoid conflicts
+- Each subtask that writes gets an exclusive output
+- A verification or measurement subtask names the exact SHAs it covers; a measurement also names the method (sample count, what one sample is, order), and its result records both
 - Subtasks must be independent or have clear dependency ordering
 - Each subtask needs a concise `subject` and detailed `description`
 - Identify dependencies between subtasks (e.g., "shared types must be fixed before consumers")
@@ -426,7 +435,7 @@ This enables:
 
 When all real tasks (non-internal) are completed or failed:
 
-1. **Verify results** -- Check that all real tasks (non-internal) are marked `completed` in TodoWrite or the active task-list surface
+1. **Verify results** -- Check that all real tasks (non-internal) are marked `completed` in TodoWrite or the active task-list surface. For a verification or measurement result, drop any result that omits the exact SHAs or method its brief names and respawn that worker once through the active team surface. After a second miss, record an explicit non-pass gap; a completion summary is not a pass.
 2. **Shutdown teammates** -- Send `shutdown_request` to each active teammate through the active team surface:
    ```json
    {
@@ -472,6 +481,12 @@ You are not the leader and must not perform leader orchestration actions.
 
 6. SHUTDOWN: When you receive a shutdown_request, respond with:
    {"type": "shutdown_response", "request_id": "<from the request>", "approve": true}
+
+== EVIDENCE BINDING ==
+When the task verifies or measures commits, the brief names the exact SHAs.
+A measurement brief also names the method (sample count, what one sample is,
+order). Record both in your result. When you write files, write only your
+exclusive output.
 
 == BLOCKED TASKS ==
 If a task has blockedBy dependencies, skip it until those tasks are completed.

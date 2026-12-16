@@ -16,7 +16,7 @@ import { join } from 'path';
 import { getHardMaxIterations } from '../../lib/security-config.js';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
 import { getGlobalOmcConfigCandidates } from '../../utils/paths.js';
-import { resolveToWorktreeRoot, resolveSessionStatePath, resolveSessionStatePaths, resolveStatePath, getOmcRoot } from '../../lib/worktree-paths.js';
+import { resolveToWorktreeRoot, resolveSessionStatePaths, getOmcRoot } from '../../lib/worktree-paths.js';
 import {
   captureModeStateCleanup,
   captureStateFileGeneration,
@@ -150,7 +150,7 @@ function forceTerminalCleanupReplacementForTest(): void {
 
 function resolveVerificationStatePath(workingDir: string, sessionId?: string): string {
   return sessionId
-    ? resolveSessionStatePath('ralph-verification', sessionId, workingDir)
+    ? resolveSessionStatePaths('ralph-verification', sessionId, workingDir).sessionScoped
     : join(getOmcRoot(workingDir), 'ralph-verification.json');
 }
 
@@ -208,8 +208,8 @@ interface SessionCancelCheck {
 
 function resolveAutopilotTargetPath(directory: string, sessionId?: string): string {
   return sessionId
-    ? resolveSessionStatePath('autopilot', sessionId, directory)
-    : resolveStatePath('autopilot', directory);
+    ? resolveSessionStatePaths('autopilot', sessionId, directory).sessionScoped
+    : resolveSessionStatePaths('autopilot', undefined, directory).legacy;
 }
 
 function readAutopilotTarget(directory: string, sessionId?: string): LoadedAutopilotTarget | null {
@@ -282,7 +282,7 @@ function isSessionCancelInProgress(directory: string, sessionId?: string): Sessi
   let cancelSignalSessionId: string | undefined;
   if (sessionId) {
     try {
-      cancelSignalPath = resolveSessionStatePath('cancel-signal', sessionId, directory);
+      cancelSignalPath = resolveSessionStatePaths('cancel-signal', sessionId, directory).sessionScoped;
       cancelSignalSessionId = sessionId;
     } catch {
       // Fall through to the legacy path.
@@ -1254,8 +1254,8 @@ async function checkRalphLoop(
   const workingDir = resolveToWorktreeRoot(directory);
   const state = readRalphState(workingDir, sessionId);
   const ralphStatePath = sessionId
-    ? resolveSessionStatePath('ralph', sessionId, workingDir)
-    : resolveStatePath('ralph', workingDir);
+    ? resolveSessionStatePaths('ralph', sessionId, workingDir).sessionScoped
+    : resolveSessionStatePaths('ralph', undefined, workingDir).legacy;
 
   if (!state || !state.active || isStaleState(state)) {
     return null;

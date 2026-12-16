@@ -39,7 +39,6 @@ const REQUIRED_ENTRYPOINTS = Object.freeze([
   'bridge/claude-md-coordinator.cjs',
   'bridge/mcp-server.cjs',
   'bridge/runtime-cli.cjs',
-  'bridge/team.js',
 ]);
 
 function fail(message) {

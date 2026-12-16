@@ -17,6 +17,7 @@ const hostName = vi.hoisted(() => ({ value: '' }));
 const interfaces = vi.hoisted(() => ({ value: undefined as Record<string, unknown[]> | undefined }));
 // The operating system a test plays, and what the one program that names the machine answers; an empty kind is the real system.
 const system = vi.hoisted(() => ({ kind: '', stdout: '', status: 0, runs: 0 }));
+const batch = vi.hoisted(() => vi.fn());
 vi.mock('os', async () => {
   const actual = await vi.importActual<typeof import('os')>('os');
   return { ...actual, type: () => system.kind || actual.type(), hostname: () => hostName.value || actual.hostname(), networkInterfaces: () => (interfaces.value ?? actual.networkInterfaces()) as ReturnType<typeof actual.networkInterfaces> };
@@ -26,6 +27,7 @@ vi.mock('node:child_process', async () => {
   return {
     ...actual,
     spawnSync: ((command: string, ...rest: unknown[]) => {
+      if (system.kind && /powershell(?:\.exe)?$/i.test(command)) return batch(...rest);
       if (system.kind && /reg\.exe$|ioreg$/i.test(String(command).replace(/\\/g, '/'))) { system.runs++; return { status: system.status, stdout: system.stdout }; }
       return (actual.spawnSync as (...args: unknown[]) => unknown)(command, ...rest);
     }) as typeof actual.spawnSync,
@@ -35,6 +37,10 @@ vi.mock('fs', async () => {
   const actual = await vi.importActual<typeof import('fs')>('fs');
   return {
     ...actual,
+    readlinkSync: ((...args: Parameters<typeof actual.readlinkSync>) => {
+      if (system.kind === 'Windows_NT' && args[0] === '/proc/self/ns/pid') throw new Error('no namespace');
+      return actual.readlinkSync(...args);
+    }) as typeof actual.readlinkSync,
     lstatSync: vi.fn((...args: Parameters<typeof actual.lstatSync>) => {
       const code = lstatFailures.get(String(args[0]));
       if (code) throw Object.assign(new Error(code), { code });
@@ -238,6 +244,49 @@ describe('cache occupancy registry', () => {
       hostName.value = '';
     }
   });
+
+  it.each(['../../../scripts/lib/cache-occupancy.mjs'])(
+    'shares the Windows SessionStart probe with MachineGuid even with existing records in %s', async path => {
+      const platform = process.platform;
+      const registry = join(dir, '.omc', 'cache-occupancy');
+      mkdirSync(registry, { recursive: true });
+      const stale = join(registry, `${'a'.repeat(64)}.json`);
+      const guid = '01234567-1234-1234-1234-123456789abc';
+      const root = join(dir, 'plugins', 'cache', 'omc');
+      readFailures.set('/etc/machine-id', 'ENOENT');
+      readFailures.set('/var/lib/dbus/machine-id', 'ENOENT');
+      Object.assign(system, { kind: 'Windows_NT', status: 1, stdout: '', runs: 0 });
+      try {
+        vi.resetModules();
+        const mod = await import(path);
+        Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
+        const host = `Windows_NT:${guid}|`;
+        writeFileSync(stale, JSON.stringify({ version: 1, host, pluginRoot: root, pid: process.pid, processStartIdentity: 'ticks:1', updatedAt: new Date().toISOString() }));
+        batch.mockReset().mockReturnValue({ status: 0, stdout: JSON.stringify({ MachineGuid: guid, Items: [{ Id: process.pid, StartTicks: '2' }] }) });
+        const { identities } = mod.readOccupiedPluginRoots(dir, { includePids: [process.pid], probeTimeoutMs: 2000 });
+        expect(system.runs).toBe(0);
+        expect(batch).toHaveBeenCalledOnce();
+        expect(batch.mock.calls[0][0].at(-1)).toContain('MachineGuid');
+        expect(JSON.parse(batch.mock.calls[0][1].input)).toEqual([{ host, id: process.pid }]);
+        expect(existsSync(stale)).toBe(false);
+        expect(mod.publishCacheOccupancy(root, dir, process.pid, identities.get(process.pid))).toBe(true);
+        expect(JSON.parse(readFileSync(join(registry, readdirSync(registry)[0]), 'utf8')).host).toBe(host);
+        expect(system.runs).toBe(0);
+        expect(batch).toHaveBeenCalledOnce();
+        vi.resetModules();
+        const cold = await import(path);
+        batch.mockReset().mockReturnValue({ status: null, error: { code: 'ETIMEDOUT' } });
+        const unknown = cold.readOccupiedPluginRoots(dir, { includePids: [process.pid], probeTimeoutMs: 2000 });
+        expect(unknown.roots.has(cold.pathIdentity(root))).toBe(true);
+        expect(unknown.identities.size).toBe(0);
+        expect(batch).toHaveBeenCalledOnce();
+        expect(system.runs).toBe(0);
+      } finally {
+        Object.defineProperty(process, 'platform', { value: platform, configurable: true });
+        system.kind = '';
+        vi.resetModules();
+      }
+    });
 
   // Where no machine id file can be read, Windows and macOS name the machine through one program (MachineGuid, IOPlatformUUID), run once per process;
   // a machine that nothing names is unknown, so every record is foreign to it and none is judged by a local process probe. The network adapters play no part.

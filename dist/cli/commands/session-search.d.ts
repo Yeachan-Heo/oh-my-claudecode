@@ -4,6 +4,7 @@ export interface SessionSearchCommandOptions {
     session?: string;
     since?: string;
     project?: string;
+    workspaceOnly?: boolean;
     json?: boolean;
     caseSensitive?: boolean;
     context?: number;

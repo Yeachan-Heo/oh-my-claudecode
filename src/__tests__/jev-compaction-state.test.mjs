@@ -551,7 +551,7 @@ describe('jev-compaction-state: hook entry points', () => {
     return { ...env, ...extra };
   }
   function run(script, payload, env) {
-    return execFileSync(NODE, [join(root, 'scripts', script)], { input: JSON.stringify(payload), encoding: 'utf8', env, timeout: 60_000, windowsHide: true });
+    return execFileSync(NODE, [join(root, 'scripts', script)], { cwd: payload.cwd, input: JSON.stringify(payload), encoding: 'utf8', env, timeout: 60_000, windowsHide: true });
   }
   function project() {
     const dir = join(tmp, `hook-${++n}`);

@@ -6,17 +6,14 @@
  *
  * Ported from oh-my-opencode's agent utils.
  */
+import { stripFrontmatter } from './standing-principles.js';
 import type { AgentConfig, AgentPromptMetadata, AvailableAgent, AgentOverrideConfig } from './types.js';
+export { stripFrontmatter };
 /**
- * Strip YAML frontmatter from markdown content.
- */
-export declare function stripFrontmatter(content: string): string;
-/**
- * Load an agent prompt from /agents/{agentName}.md
- * Uses build-time embedded prompts when available (CJS bundles),
- * falls back to runtime file reads (dev/test environments).
- *
- * Security: Validates agent name to prevent path traversal attacks
+ * Load an agent prompt with its canonical lane and every-lane guidance.
+ * Embedded and filesystem prompts share the same composition boundary, and
+ * the marker-aware unwrap keeps the block exactly once whether the body is
+ * raw, projected, or injected by the bundler.
  */
 export declare function loadAgentPrompt(agentName: string): string;
 /**

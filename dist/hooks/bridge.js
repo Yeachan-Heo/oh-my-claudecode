@@ -15,7 +15,7 @@
 import { fileURLToPath, pathToFileURL } from "url";
 import { existsSync, readFileSync, readdirSync, realpathSync, rmdirSync, } from "fs";
 import { dirname, join } from "path";
-import { resolveToWorktreeRoot, getOmcRoot, getSessionStateDir as resolveSessionStateDir, listSessionIds, resolveStatePath, resolveSessionStatePath, } from "../lib/worktree-paths.js";
+import { resolveToWorktreeRoot, getOmcRoot, getSessionStateDir as resolveSessionStateDir, listSessionIds, resolveSessionStatePaths, validateSessionId, } from "../lib/worktree-paths.js";
 import { canClearStateForSession, clearStateFileLockedIf, readModeState, readModeStateWithMeta, writeModeState, writeStateFileLockedCreateIf, writeStateFileLockedIf, } from "../lib/mode-state-io.js";
 import { SESSION_END_MODE_STATE_FILES } from "../lib/mode-names.js";
 import { formatOmcCliInvocation } from "../utils/omc-cli-rendering.js";
@@ -227,7 +227,8 @@ function cleanupSessionModeStateFiles(directory, sessionId) {
     for (const { file, mode } of SESSION_END_MODE_STATE_FILES) {
         let filePath;
         try {
-            filePath = resolveSessionStatePath(mode, sessionId, directory);
+            validateSessionId(sessionId);
+            filePath = resolveSessionStatePaths(mode, sessionId, directory).sessionScoped;
         }
         catch {
             continue;
@@ -244,7 +245,7 @@ function cleanupSessionModeStateFiles(directory, sessionId) {
 }
 function cleanupMissionStateForSession(directory, sessionId) {
     try {
-        const missionStatePath = resolveStatePath("mission-state", directory);
+        const missionStatePath = resolveSessionStatePaths("mission-state", undefined, directory).legacy;
         writeStateFileLockedIf(missionStatePath, (current) => {
             if (!canClearStateForSession(current, sessionId) || !Array.isArray(current.missions)) {
                 return false;
@@ -387,10 +388,10 @@ function getSessionStateDir(directory, sessionId) {
     if (sessionId && SAFE_SESSION_ID_PATTERN.test(sessionId)) {
         return resolveSessionStateDir(sessionId, directory);
     }
-    return dirname(resolveStatePath("session-state", directory));
+    return dirname(resolveSessionStatePaths("session-state", undefined, directory).legacy);
 }
 function getStateDir(directory) {
-    return dirname(resolveStatePath("team", directory));
+    return dirname(resolveSessionStatePaths("team", undefined, directory).legacy);
 }
 function getScheduledWakeupStatePath(directory, sessionId) {
     return join(getSessionStateDir(directory, sessionId), "scheduled-wakeup-state.json");
@@ -443,8 +444,8 @@ function getModeStatePaths(directory, modeName, sessionId) {
         ? sessionId
         : undefined;
     return [
-        safeSessionId ? resolveSessionStatePath(modeName, safeSessionId, directory) : null,
-        resolveStatePath(modeName, directory),
+        safeSessionId ? resolveSessionStatePaths(modeName, safeSessionId, directory).sessionScoped : null,
+        resolveSessionStatePaths(modeName, undefined, directory).legacy,
     ].filter((statePath) => Boolean(statePath));
 }
 function updateModeAwaitingConfirmation(directory, modeName, sessionId, awaitingConfirmation) {
@@ -703,7 +704,7 @@ function getTeamStageForEnforcement(state) {
 function readTeamStopBreakerCount(directory, sessionId) {
     const breakerPath = sessionId
         ? join(getSessionStateDir(directory, sessionId), "team-stop-breaker.json")
-        : join(dirname(resolveStatePath("team", directory)), "team-stop-breaker.json");
+        : join(dirname(resolveSessionStatePaths("team", undefined, directory).legacy), "team-stop-breaker.json");
     try {
         if (!existsSync(breakerPath)) {
             return 0;
@@ -729,7 +730,7 @@ function readTeamStopBreakerCount(directory, sessionId) {
 function writeTeamStopBreakerCount(directory, sessionId, count) {
     const breakerPath = sessionId
         ? join(getSessionStateDir(directory, sessionId), "team-stop-breaker.json")
-        : join(dirname(resolveStatePath("team", directory)), "team-stop-breaker.json");
+        : join(dirname(resolveSessionStatePaths("team", undefined, directory).legacy), "team-stop-breaker.json");
     const safeCount = Number.isFinite(count) && count > 0 ? Math.floor(count) : 0;
     if (safeCount === 0) {
         try {
@@ -995,7 +996,7 @@ function tombstoneWorkflowSlot(directory, skillName, sessionId) {
 }
 function resolveStatePathSafe(stateName, directory) {
     try {
-        return resolveStatePath(stateName, directory);
+        return resolveSessionStatePaths(stateName, undefined, directory).legacy;
     }
     catch {
         return "";
@@ -1003,7 +1004,7 @@ function resolveStatePathSafe(stateName, directory) {
 }
 function resolveSessionStatePathSafe(stateName, sessionId, directory) {
     try {
-        return resolveSessionStatePath(stateName, sessionId, directory);
+        return resolveSessionStatePaths(stateName, sessionId, directory).sessionScoped;
     }
     catch {
         return "";

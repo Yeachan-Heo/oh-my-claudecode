@@ -28,7 +28,7 @@ import type {
 } from "./types.js";
 import {
   listSessionIds,
-  resolveSessionStatePath,
+  resolveSessionStatePaths,
   getSessionStateDir,
   getOmcRoot,
 } from '../../lib/worktree-paths.js';
@@ -118,7 +118,7 @@ export function getStateFilePath(
 ): string {
   const config = MODE_CONFIGS[mode];
   if (sessionId) {
-    return resolveSessionStatePath(mode, sessionId, cwd);
+    return resolveSessionStatePaths(mode, sessionId, cwd).sessionScoped;
   }
   return join(getStateDir(cwd), config.stateFile);
 }
@@ -172,7 +172,7 @@ function isWorkflowSlotTombstonedForMode(
 ): boolean {
   try {
     const ledgerPath = sessionId
-      ? resolveSessionStatePath("skill-active", sessionId, cwd)
+      ? resolveSessionStatePaths("skill-active", sessionId, cwd).sessionScoped
       : join(getStateDir(cwd), "skill-active-state.json");
     if (!existsSync(ledgerPath)) return false;
 
@@ -221,7 +221,7 @@ function isJsonModeActive(
   // This prevents cross-session state leakage where one session's legacy file
   // could cause another session to see mode as active.
   if (sessionId) {
-    const sessionStateFile = resolveSessionStatePath(mode, sessionId, cwd);
+    const sessionStateFile = resolveSessionStatePaths(mode, sessionId, cwd).sessionScoped;
     try {
       const content = readFileSync(sessionStateFile, "utf-8");
       const state = JSON.parse(content);
@@ -463,13 +463,13 @@ export function clearModeState(
   const isSessionScopedClear = Boolean(sessionId);
   const markerSnapshot = markerFile ? readJsonSnapshot(markerFile) : null;
   const sessionMarkerFile = isSessionScopedClear && sessionId && config.markerFile
-    ? resolveSessionStatePath(config.markerFile.replace(/\.json$/i, ""), sessionId, cwd)
+    ? resolveSessionStatePaths(config.markerFile.replace(/\.json$/i, ""), sessionId, cwd).sessionScoped
     : null;
   const sessionMarkerSnapshot = sessionMarkerFile ? readJsonSnapshot(sessionMarkerFile) : null;
 
   // Delete session-scoped state file if sessionId provided
   if (isSessionScopedClear && sessionId) {
-    const sessionStateFile = resolveSessionStatePath(mode, sessionId, cwd);
+    const sessionStateFile = resolveSessionStatePaths(mode, sessionId, cwd).sessionScoped;
     try {
       const result = clearStateFileLockedIf(sessionStateFile, (current) => canClearStateForSession(current, sessionId) && (!expectedState || JSON.stringify(current) === JSON.stringify(expectedState)));
       if (result === 'failed' || (result === 'skipped' && existsSync(sessionStateFile))) throw new Error(getStateMutationLockFailureMessage());
