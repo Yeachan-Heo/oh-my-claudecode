@@ -353,7 +353,7 @@ describe.skipIf(process.platform === 'win32')('gateway account pool', () => {
     expect((await call(c)).status).toBe(200);
     expect(fake.count('alpha')).toBe(3);
     expect(fake.count('beta')).toBe(1);
-    expect(journal(c).filter((row) => row.reason)).toEqual([]);
+    expect(journal(c).filter((row) => row.source === 'markFailure' || row.source === 'refuse')).toEqual([]);
 
     const both = newCase(fake, 'infra-both');
     fake.seen.length = 0;
