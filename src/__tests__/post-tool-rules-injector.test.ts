@@ -1,8 +1,9 @@
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { resolve, join } from 'node:path';
 import { describe, expect, it } from 'vitest';
+import { createRulesInjectorHook } from '../hooks/rules-injector/index.js';
 
 const NODE = process.execPath;
 const REPO_ROOT = resolve(join(__dirname, '..', '..'));
@@ -177,6 +178,40 @@ it('injects no rules for a file under node_modules and still injects for a proje
     );
     expect(read(join(root, 'node_modules', 'x', 'index.js')).hookSpecificOutput).toBeUndefined();
     expect(read(join(root, 'index.js')).hookSpecificOutput?.additionalContext).toContain('PROJECT RULE');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+it('skips nested, case-variant, and symlinked node_modules paths', () => {
+  const root = mkdtempSync(join(tmpdir(), 'rules-node-modules-edges-'));
+  try {
+    writeFileSync(join(root, 'package.json'), '{"name":"app"}');
+    const writeDependency = (dir: string, rule: string) => {
+      mkdirSync(join(dir, '.github'), { recursive: true });
+      writeFileSync(join(dir, 'package.json'), '{"name":"dep"}');
+      writeFileSync(join(dir, 'index.js'), 'module.exports = {};');
+      writeFileSync(join(dir, '.github', 'copilot-instructions.md'), rule);
+    };
+    const dependency = join(root, 'node_modules', 'x');
+    writeDependency(dependency, 'DEPENDENCY RULE');
+    const nested = join(dependency, 'node_modules', 'y');
+    writeDependency(nested, 'NESTED DEPENDENCY RULE');
+    const upper = join(root, 'Node_Modules', 'pkg');
+    writeDependency(upper, 'UPPER DEPENDENCY RULE');
+    const link = join(root, 'src', 'linked');
+    mkdirSync(join(root, 'src'), { recursive: true });
+    if (process.platform === 'win32') symlinkSync(dependency, link, 'junction');
+    else symlinkSync(dependency, link);
+    const env = { HOME: root, USERPROFILE: root, CLAUDE_CONFIG_DIR: join(root, 'config') };
+    const read = (file: string) => runHook(
+      { cwd: root, session_id: 'node-modules-edges', tool_name: 'Read', tool_input: { file_path: file } },
+      env,
+    );
+    for (const file of [join(dependency, 'index.js'), join(nested, 'index.js'), join(upper, 'index.js'), join(link, 'index.js')]) {
+      expect(read(file).hookSpecificOutput).toBeUndefined();
+    }
+    expect(createRulesInjectorHook(root).getRulesForFile(join(link, 'index.js'))).toEqual([]);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

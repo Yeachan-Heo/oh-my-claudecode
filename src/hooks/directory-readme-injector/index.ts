@@ -8,7 +8,7 @@
  * Adapted for Claude Code's shell hook system.
  */
 
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import {
   loadInjectedPaths,
@@ -93,10 +93,22 @@ export function createDirectoryReadmeInjectorHook(workingDirectory: string) {
 
   /**
    * True when the path has a `node_modules` directory below the working directory. The README and AGENTS files there
-   * belong to a dependency, so they are not project context.
+   * belong to a dependency, so they are not project context. Matching is case-insensitive for case-insensitive
+   * filesystems, and symlinks are resolved so a link into a dependency is skipped too.
    */
+  function hasNodeModulesSegment(candidate: string): boolean {
+    return relative(workingDirectory, candidate)
+      .split(/[\\/]/)
+      .some(segment => segment.toLowerCase() === 'node_modules');
+  }
+
   function isInNodeModules(path: string): boolean {
-    return relative(workingDirectory, path).split(sep).includes('node_modules');
+    if (hasNodeModulesSegment(path)) return true;
+    try {
+      return hasNodeModulesSegment(realpathSync(path));
+    } catch {
+      return false;
+    }
   }
 
   /**
@@ -209,7 +221,7 @@ export function createDirectoryReadmeInjectorHook(workingDirectory: string) {
      */
     getContextFilesForFile: (filePath: string): string[] => {
       const resolved = resolveFilePath(filePath);
-      if (!resolved) return [];
+      if (!resolved || isInNodeModules(resolved)) return [];
 
       const dir = dirname(resolved);
       return findContextFilesUp(dir);
@@ -220,7 +232,7 @@ export function createDirectoryReadmeInjectorHook(workingDirectory: string) {
      */
     getReadmesForFile: (filePath: string): string[] => {
       const resolved = resolveFilePath(filePath);
-      if (!resolved) return [];
+      if (!resolved || isInNodeModules(resolved)) return [];
 
       const dir = dirname(resolved);
       return findContextFilesUp(dir);

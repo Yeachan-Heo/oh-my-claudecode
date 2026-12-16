@@ -8,8 +8,8 @@
  * Ported from oh-my-opencode's rules-injector hook.
  */
 
-import { readFileSync } from 'fs';
-import { isAbsolute, relative, resolve, sep } from 'path';
+import { readFileSync, realpathSync } from 'fs';
+import { isAbsolute, relative, resolve } from 'path';
 import { findProjectRoot, findRuleFiles } from './finder.js';
 import {
   createContentHash,
@@ -67,10 +67,22 @@ export function createRulesInjectorHook(workingDirectory: string) {
 
   /**
    * True when the path has a `node_modules` directory below the working directory. Files there belong to a dependency,
-   * so the rules shipped with them are not project rules.
+   * so the rules shipped with them are not project rules. Matching is case-insensitive for case-insensitive
+   * filesystems, and symlinks are resolved so a link into a dependency is skipped too.
    */
+  function hasNodeModulesSegment(candidate: string): boolean {
+    return relative(workingDirectory, candidate)
+      .split(/[\\/]/)
+      .some(segment => segment.toLowerCase() === 'node_modules');
+  }
+
   function isInNodeModules(path: string): boolean {
-    return relative(workingDirectory, path).split(sep).includes('node_modules');
+    if (hasNodeModulesSegment(path)) return true;
+    try {
+      return hasNodeModulesSegment(realpathSync(path));
+    } catch {
+      return false;
+    }
   }
 
   /**
@@ -175,7 +187,7 @@ export function createRulesInjectorHook(workingDirectory: string) {
      */
     getRulesForFile: (filePath: string): (RuleToInject & { realPath: string })[] => {
       const resolved = resolveFilePath(filePath);
-      if (!resolved) return [];
+      if (!resolved || isInNodeModules(resolved)) return [];
 
       const projectRoot = findProjectRoot(resolved);
 

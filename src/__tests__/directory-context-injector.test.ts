@@ -5,7 +5,7 @@
  * and injects both README.md and AGENTS.md files (issue #613).
  */
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { mkdirSync, writeFileSync, rmSync, existsSync } from 'fs';
+import { mkdirSync, writeFileSync, rmSync, existsSync, symlinkSync } from 'fs';
 import { join, sep } from 'path';
 import { tmpdir } from 'os';
 import { createDirectoryReadmeInjectorHook } from '../hooks/directory-readme-injector/index.js';
@@ -403,5 +403,39 @@ describe('Directory Context Injector - node_modules', () => {
   it('injects for a working directory that itself lies under a node_modules directory', () => {
     const hook = createDirectoryReadmeInjectorHook(join(root, 'node_modules', 'x'));
     expect(hook.processToolExecution('read', join(root, 'node_modules', 'x', 'lib', 'index.js'), `nm-${Date.now()}`)).toContain('dependency readme');
+  });
+
+  it('skips nested node_modules directories', () => {
+    const nested = join(root, 'node_modules', 'x', 'node_modules', 'y');
+    mkdirSync(nested, { recursive: true });
+    writeFileSync(join(nested, 'README.md'), 'nested dependency readme');
+    writeFileSync(join(nested, 'index.js'), 'module.exports = {};');
+    const hook = createDirectoryReadmeInjectorHook(root);
+    expect(hook.processToolExecution('read', join(nested, 'index.js'), `nm-${Date.now()}`)).toBe('');
+  });
+
+  it('treats node_modules path segments case-insensitively', () => {
+    const upper = join(root, 'Node_Modules', 'pkg');
+    mkdirSync(upper, { recursive: true });
+    writeFileSync(join(upper, 'README.md'), 'upper dependency readme');
+    writeFileSync(join(upper, 'index.js'), 'module.exports = {};');
+    const hook = createDirectoryReadmeInjectorHook(root);
+    expect(hook.processToolExecution('read', join(upper, 'index.js'), `nm-${Date.now()}`)).toBe('');
+  });
+
+  it('skips a symlink whose target is inside node_modules', () => {
+    const target = join(root, 'node_modules', 'x');
+    const link = join(root, 'src', 'linked');
+    if (process.platform === 'win32') symlinkSync(target, link, 'junction');
+    else symlinkSync(target, link);
+    const hook = createDirectoryReadmeInjectorHook(root);
+    expect(hook.processToolExecution('read', join(link, 'lib', 'index.js'), `nm-${Date.now()}`)).toBe('');
+  });
+
+  it('returns no context files for a path under node_modules', () => {
+    const file = join(root, 'node_modules', 'x', 'lib', 'index.js');
+    const hook = createDirectoryReadmeInjectorHook(root);
+    expect(hook.getContextFilesForFile(file)).toEqual([]);
+    expect(hook.getReadmesForFile(file)).toEqual([]);
   });
 });
