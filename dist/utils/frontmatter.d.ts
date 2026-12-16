@@ -42,4 +42,3 @@ export declare function splitFlowSequenceItems(inner: string): string[];
  * Supports inline YAML list syntax: `[foo, bar]` or a single scalar value.
  */
 export declare function parseFrontmatterList(rawValue: string | undefined): string[];
-//# sourceMappingURL=frontmatter.d.ts.map

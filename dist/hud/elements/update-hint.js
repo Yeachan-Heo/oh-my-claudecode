@@ -54,4 +54,3 @@ export function renderUpdateHints(input) {
     }
     return lines;
 }
-//# sourceMappingURL=update-hint.js.map

@@ -47,4 +47,3 @@ export declare function isWorktreeDirty(cwd: string): boolean;
  * unless force is set, because rollback discards uncommitted work.
  */
 export declare function rollbackToCheckpoint(cwd: string, checkpointId: string, force?: boolean): void;
-//# sourceMappingURL=index.d.ts.map

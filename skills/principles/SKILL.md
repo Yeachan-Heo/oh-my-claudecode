@@ -22,6 +22,7 @@ skill: it shapes how work is done; it never gates delivery on its own.
 ## When to use
 
 - a fix has failed twice, or two fixes share one explanation
+- non-trivial work needs a rerunnable tool or check, even on its first attempt
 - debugging, verification, or benchmarking work is starting
 - a design choice repeats a shape assumption across files
 - delegation prompts are being written and a lane's standing principles
@@ -76,8 +77,10 @@ state, collapse one-caller wrappers, shrink mutable scope. Carried by
 ### Outcome-oriented execution
 
 Planned rewrites and migrations with explicit phase boundaries. Converge on
-the target architecture; do not preserve throwaway compatibility states.
-Carried by `planner`.
+the target architecture without throwaway compatibility states. Declare
+where intermediate breakage is acceptable, keep it scoped and reversible,
+and keep checks for actively touched areas. Require full static and runtime
+verification at completion. Carried by `planner`.
 
 ### Experience first
 
@@ -94,19 +97,22 @@ competing options and compare before committing — the `arena` and
 
 ### Build the lever
 
-Any non-trivial repeated work. Build the tool that does or proves it —
-codemod, script, generator — rather than doing it by hand a third time; the
-tool is the artifact a reviewer reruns. Carried by `executor`.
+Any non-trivial work, including a first analysis or check, needs a tool that
+does or proves it. Do the first unit by hand, then build the smallest
+codemod, script, generator, or rerunnable check and rerun it on that unit.
+Make it safe to rerun and leave the tool as the reviewable artifact, not a
+framework. A couple of obvious edits can skip it. Carried by `executor`.
 
 ## Architecture
 
 ### Model the domain
 
 When stateful logic branches a lot or repeats a shape assumption across
-files, encode the domain in a structure — a state machine, a typed model, a
-registry, a reducer — instead of scattering conditionals. OMC's graph
-runtime (`graph` skill) is this principle at full size. Carried by
-`architect`.
+files, encode the domain in a state machine, typed model, table, registry,
+reducer, or collection that removes branches or invalid states. Keep boring
+local code when its shape is clear and unlikely to grow. An abstraction
+that adds indirection without removing a problem does not earn its place.
+Carried by `architect`.
 
 ### Boundary discipline
 
@@ -123,16 +129,20 @@ TypeScript, `typescript-best-practices` grounds this in syntax. Carried by
 
 ### Make operations idempotent
 
-Design commands, lifecycle steps, and loops that run amid crashes and
-retries to converge to the same end state. OMC's team recovery replays
-worker checkpoints idempotently; user code deserves the same property.
-Carried by `executor`.
+Design commands, lifecycle steps, and loops to converge after crashes and
+retries. Read the current state, compare it with the goal, and apply only
+the difference. Reconcile stale locks, temporary files, half-written records,
+and claimed jobs using evidence valid at every possible crash point.
+Write to a temporary path and rename into place where appropriate. Test a
+second run and a restart after each partial step. Carried by `executor`.
 
 ### Migrate callers, then delete legacy APIs
 
-Introducing a new internal API while old callers exist. Migrate every
-caller and delete the old surface in one wave; a compatibility shim with no
-expiry is a second system. Carried by `executor`.
+For an internal API with no external compatibility obligations, migrate
+every caller and delete the old API in one wave. Update tests to the new
+contract and remove tests that only protect old implementation details.
+Public consumers, persisted formats, and promised compatibility require an
+explicit migration policy instead. Carried by `executor`.
 
 ### Separate before serializing shared state
 
@@ -152,10 +162,13 @@ compiles". The `verify` skill owns the evidence format. Carried by
 
 ### Fix root causes
 
-Trace each symptom to the first place the system went wrong and fix it
-there. A guard for a state that should not exist is a workaround, not a
-fix; it is legitimate only when that state itself is legitimate. Carried by
-`debugger`; `verifier` treats symptom-level patches as incomplete work.
+Reproduce first. Trace the symptom to the first wrong decision in the code.
+When stuck, instrument and read the actual state. Handle a legitimate state
+where the code breaks. If that state should never exist, fix its producer
+rather than hiding it with a guard, retry, or swallowed error. Search for
+and fix the same fault elsewhere. If diagnosis took a deep dig, propose a
+cheap always-on signal that would have exposed the deciding fact.
+Carried by `debugger` and checked by `verifier`.
 
 ### Sequence work into verifiable units
 
@@ -172,19 +185,24 @@ the behavior breaks and passes when only internals change. Carried by
 
 ### Explain the number
 
-Before trusting, reporting, or acting on a measured number, find what
-limits it and rule out that it measured something other than the work you
-think. Label every claim measured, inferred, or guess in the same sentence.
-The `benchmark-checklist` skill owns the full procedure. Carried by
-`scientist` and by any lane reporting performance.
+Before measuring, state the decision, the result that would change it, and
+the noise floor. If run-to-run spread exceeds the effect, report inconclusive
+rather than choose a winner. Rule out errors, skipped or cached work, code
+that never ran, and an untuned comparison. Measure the limiter with a profile
+or counters, not a code-reading guess. Keep run count, spread, and limiter
+with the number. Label claims measured, inferred, or guess. The
+`benchmark-checklist` skill owns the full procedure. Carried by `scientist`
+and any lane reporting measurements.
 
 ## Delegation
 
 ### Guard the context window
 
-Route bulk reading and large outputs to subagents; keep summaries in the
-lead thread. Context spent on a wall of log output is context not spent on
-judgment. Applies to every lane and to the orchestrator itself.
+Size phases, cap files per phase, set context or turn budgets, and count
+setup, handoff, tool-output, and review overhead before fan-out. Delegate
+independent facts or bulk reads when that saves context. Keep decisions and
+short evidence summaries in the lead thread rather than raw payloads.
+Applies to every lane and the orchestrator.
 
 ### Never block on the human
 
@@ -196,10 +214,12 @@ product calls no experiment can settle. Carried by every lane.
 
 ### Encode lessons in structure
 
-The second time you write the same instruction, stop writing it a third
-time: encode it as a lint rule, a runtime check, a script, or — in OMC — a
-learned skill via `skillify`, or an enforcement via `correct`. Text rots;
-structure reruns. Carried by `skillify` and `self-improve`.
+When a correction recurs, replace enforceable prose with a structural fix,
+lint rule, metadata flag, runtime check, or rerunnable script. If structure
+solves it, use that fix alone. For irreducible judgment, make the instruction
+prominent and add a concrete failure example. For example, a checker can
+reject a missing evidence path, but a reviewer must judge whether the
+evidence supports the claim. Carried by `correct` and `skillify`.
 
 ## Distribution map
 

@@ -8,4 +8,3 @@
 import type { AgentConfig, AgentPromptMetadata } from './types.js';
 export declare const CRITIC_PROMPT_METADATA: AgentPromptMetadata;
 export declare const criticAgent: AgentConfig;
-//# sourceMappingURL=critic.d.ts.map

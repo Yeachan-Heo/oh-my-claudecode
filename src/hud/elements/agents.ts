@@ -10,7 +10,6 @@
 import type { ActiveAgent, AgentsFormat } from '../types.js';
 import { dim, RESET, getModelTierColor, getDurationColor } from '../colors.js';
 import { truncateToWidth } from '../../utils/string-width.js';
-import { shortId } from '../../features/agent-addressability/index.js';
 
 const CYAN = '\x1b[36m';
 
@@ -332,6 +331,17 @@ function truncateDescription(desc: string | undefined, maxWidth: number = 20): s
   // Use CJK-aware truncation (maxWidth is visual columns, not character count)
   return truncateToWidth(desc, maxWidth);
 }
+/** Length of the short id shown after an unnamed agent's description. */
+const SHORT_ID_LENGTH = 7;
+
+/**
+ * First characters of an agent id, for display only. Never an address.
+ */
+export function shortId(id: string): string {
+  if (!id) return '';
+  return id.length <= SHORT_ID_LENGTH ? id : id.slice(0, SHORT_ID_LENGTH);
+}
+
 /**
  * Truncated description for an UNNAMED agent with the short id appended, so
  * the row stays discoverable and addressable (#3665). Display-only: the short

@@ -13,23 +13,33 @@ export * from './switcher.js';
 export * from './types.js';
 /**
  * Clear think mode state for a session.
+ *
+ * @deprecated No replacement; removal in the next major.
  */
 export declare function clearThinkModeState(sessionId: string): void;
 /**
  * Get the current think mode state for a session.
+ *
+ * @deprecated No replacement; removal in the next major.
  */
 export declare function getThinkModeState(sessionId: string): ThinkModeState | undefined;
 /**
  * Check if think mode is active for a session.
+ *
+ * @deprecated No replacement; removal in the next major.
  */
 export declare function isThinkModeActive(sessionId: string): boolean;
 /**
  * Process a prompt for think mode keywords.
  * Returns the detected state.
+ *
+ * @deprecated No replacement; removal in the next major.
  */
 export declare function processThinkMode(sessionId: string, promptText: string): ThinkModeState;
 /**
  * Create the think mode hook for Claude Code integration.
+ *
+ * @deprecated No replacement; removal in the next major.
  */
 export declare function createThinkModeHook(): {
     /**
@@ -56,10 +66,14 @@ export declare function createThinkModeHook(): {
 /**
  * Simplified function to check if a prompt requests think mode.
  * For direct use without hook context.
+ *
+ * @deprecated No replacement; removal in the next major.
  */
 export declare function shouldActivateThinkMode(prompt: string): boolean;
 /**
  * Check if ultrathink (highest reasoning) was requested.
+ *
+ * @deprecated No replacement; removal in the next major.
  */
 export declare function shouldActivateUltrathink(prompt: string): boolean;
 /**
@@ -67,4 +81,3 @@ export declare function shouldActivateUltrathink(prompt: string): boolean;
  * For direct use when manually configuring Claude API calls.
  */
 export { getClaudeThinkingConfig };
-//# sourceMappingURL=index.d.ts.map

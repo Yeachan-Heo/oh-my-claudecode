@@ -621,4 +621,3 @@ export function getNextPendingTodo(result) {
     // Otherwise return first pending
     return result.todos.find(t => t.status === 'pending') ?? null;
 }
-//# sourceMappingURL=index.js.map

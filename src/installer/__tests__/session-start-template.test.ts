@@ -7,10 +7,12 @@ import { join, resolve } from 'node:path';
 import { provisionStandaloneStateLockBridge } from '../index.js';
 // @ts-expect-error Standalone hook runtime source is intentionally JavaScript-only.
 import { publishCacheOccupancy } from '../../../scripts/lib/cache-occupancy.mjs';
+import { copyHookLibDir } from '../../__tests__/helpers/hook-lib.js';
 
 const REPO_ROOT = resolve(join(__dirname, '..', '..', '..'));
 const TEMPLATE_ROOT = mkdtempSync(join(tmpdir(), 'omc-session-start-template-'));
 const TEMPLATE_HOOKS_ROOT = join(TEMPLATE_ROOT, 'hooks');
+copyHookLibDir(join(TEMPLATE_HOOKS_ROOT, 'lib'));
 cpSync(join(REPO_ROOT, 'templates', 'hooks'), TEMPLATE_HOOKS_ROOT, { recursive: true });
 copyFileSync(join(REPO_ROOT, 'package.json'), join(TEMPLATE_ROOT, 'package.json'));
 const STATE_LOCK_PATH = join(TEMPLATE_HOOKS_ROOT, 'lib', 'state-lock.mjs');
@@ -585,31 +587,32 @@ describe('session-start template retired-state handling', () => {
     const stateDir = join(omcRoot, 'state');
     const legacyPath = join(stateDir, 'last-tool-error.json');
     const workerLockPath = join(stateDir, '.legacy-tool-failure-cleanup-worker.lock');
-    const fakeBin = join(tempDir, 'fake-bin');
     const psLog = join(tempDir, 'ps.log');
     const slowMarker = join(tempDir, 'ps-slow-started');
     const platformPreload = join(tempDir, 'darwin-platform.mjs');
     const lstart = 'Tue Jan  6 09:00:00 2026';
-    mkdirSync(fakeBin, { recursive: true });
-    writeFileSync(platformPreload, "Object.defineProperty(process, 'platform', { value: 'darwin', configurable: true });\n");
-    // The batched occupancy ps hangs once the worker lock exists; every other call answers at once.
-    const ps = join(fakeBin, 'ps');
-    writeFileSync(ps, [
-      '#!/bin/sh',
-      'echo "$@" >> "$PS_LOG"',
-      'case "$4" in',
-      '  pid=,lstart=)',
-      '    if [ -e "$WORKER_LOCK" ]; then : > "$PS_SLOW_MARKER"; exec sleep 10; fi',
-      '    IFS=,; for id in $2; do printf \'%5s %s\\n\' "$id" "$PS_LSTART"; done',
-      '    ;;',
-      '  *) echo "$PS_LSTART" ;;',
-      'esac',
-      '',
-    ].join('\n'));
-    chmodSync(ps, 0o755);
-    const psEnv = { PATH: `${fakeBin}:${process.env.PATH}`, PS_LOG: psLog, PS_SLOW_MARKER: slowMarker, PS_LSTART: lstart, WORKER_LOCK: workerLockPath };
-    // The first exec of a new script can take seconds on a loaded host, longer than the probe cap.
-    spawnSync(ps, ['warmup'], { env: { ...psEnv, PS_LOG: '/dev/null' }, timeout: 30000 });
+    // Record the probe before spawning: a shell shim can time out before writing its marker.
+    // Keep the real blocking child and the timeout supplied by the occupancy scanner.
+    writeFileSync(platformPreload, String.raw`
+      import childProcess from 'node:child_process';
+      import { syncBuiltinESMExports } from 'node:module';
+      import { appendFileSync, existsSync, writeFileSync } from 'node:fs';
+      Object.defineProperty(process, 'platform', { value: 'darwin', configurable: true });
+      const { PS_LOG, PS_SLOW_MARKER, PS_LSTART, WORKER_LOCK } = process.env;
+      const { spawnSync } = childProcess;
+      childProcess.spawnSync = (file, args, options) => {
+        if (file !== 'ps') return spawnSync(file, args, options);
+        appendFileSync(PS_LOG, args.join(' ') + '\n');
+        if (args[3] !== 'pid=,lstart=') return { status: 0, stdout: PS_LSTART };
+        if (existsSync(WORKER_LOCK)) {
+          writeFileSync(PS_SLOW_MARKER, String(options.timeout));
+          return spawnSync('sleep', ['10'], options);
+        }
+        const stdout = args[1].split(',').map(id => id + ' ' + PS_LSTART).join('\n');
+        return { status: 0, stdout };
+      };
+      syncBuiltinESMExports();
+    `);
     // An older plugin version whose live session the fake ps confirms.
     expect(publishCacheOccupancy(join(pluginParent, 'older'), configDir, process.pid, String(new Date(lstart).getTime()))).toBe(true);
     writeFileSync(legacyPath, JSON.stringify({ tool_input_preview: 'legacy payload that outlives the worker' }));
@@ -618,7 +621,10 @@ describe('session-start template retired-state handling', () => {
       stdio: 'ignore',
       env: {
         ...process.env,
-        ...psEnv,
+        PS_LOG: psLog,
+        PS_SLOW_MARKER: slowMarker,
+        PS_LSTART: lstart,
+        WORKER_LOCK: workerLockPath,
         HOME: fakeHome,
         USERPROFILE: fakeHome,
         CLAUDE_CONFIG_DIR: configDir,
@@ -642,6 +648,9 @@ describe('session-start template retired-state handling', () => {
       expect(exit?.code).toBe(0);
       // The probe is cut off by the 400 ms lifetime, not by the 2 s darwin ps timeout.
       expect(exit!.at - probeStartedAt).toBeLessThan(1200);
+      const timeout = Number(readFileSync(slowMarker, 'utf8'));
+      expect(timeout).toBeGreaterThan(0);
+      expect(timeout).toBeLessThanOrEqual(400);
       expect(existsSync(workerLockPath)).toBe(false);
       expect(existsSync(legacyPath)).toBe(true);
       // One batched ps per scan: before the worker lock and after it.

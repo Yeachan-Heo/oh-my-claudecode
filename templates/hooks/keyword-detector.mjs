@@ -16,9 +16,8 @@
  * 8. tdd: Test-driven development
  * 9. code review: Comprehensive review mode
  * 10. security review: Security-focused review mode
- * 11. ultrathink: Extended reasoning
- * 12. deepsearch: Codebase search (restricted patterns)
- * 13. analyze: Analysis mode (restricted patterns)
+ * 11. deepsearch: Codebase search (restricted patterns)
+ * 12. analyze: Analysis mode (restricted patterns)
  */
 
 import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
@@ -66,23 +65,6 @@ function resolveSkillPath(skillName) {
   }
   return getSkillPathCandidates(skillName)[0] || `skills/${skillName}/SKILL.md`;
 }
-
-const ULTRATHINK_MESSAGE = `<think-mode>
-
-**ULTRATHINK MODE ENABLED** - Extended reasoning activated.
-
-You are now in deep thinking mode. Take your time to:
-1. Thoroughly analyze the problem from multiple angles
-2. Consider edge cases and potential issues
-3. Think through the implications of each approach
-4. Reason step-by-step before acting
-
-Use your extended thinking capabilities to provide the most thorough and well-reasoned response.
-
-</think-mode>
-
----
-`;
 
 const ANALYZE_MESSAGE = `<analyze-mode>
 ANALYSIS MODE. Gather context before diving deep:
@@ -978,6 +960,11 @@ const AUTOPILOT_REFERENCE_LABEL_LINE = /^[ \t]*(?:docs?|documentation|summary|st
 const AUTOPILOT_REFERENCE_HEADING = /^[ \t]*(?:docs?|documentation|summary|status|logs?|release\s+notes|changelog|readme|examples?|output|result|results|description|title|commit|trigger|triggers|keywords?)[ \t]*(?::[ \t]*)?$/i;
 const AUTOPILOT_NOUN_USE_BEFORE = /(?<![\p{L}\d])(?:the|a|an|this|that|these|those|last|previous|our|my|its|your|their)\s+$/iu;
 const AUTOPILOT_COMMIT_LINE_BEFORE = /(?<![\p{L}\d])[0-9a-f]{7,40}\s+$/iu;
+// A creation requirement may open with a conditional or pseudo-cleft introduction ("When you are ready, build ...",
+// "What I need is for you to build ..."). That introduction is declarative, so the question-word test skips it,
+// including behind a Markdown list marker ("- When you are ready, build ...") or an opening quote, bracket or emphasis mark
+// ("Implement this: \"When ready build me ...\"").
+const AUTOPILOT_CREATION_INTRO = /^[ \t]*(?:[-*+>#]+[ \t]+|\d+[.)][ \t]+)?["'“‘([*_`]*(?:(?:when|whenever|once|as\s+soon\s+as|where\s+(?:possible|applicable))\b|what\s+(?:i|we|you)\s+(?:really\s+|most\s+)?(?:need|want|would\s+like|'?d\s+like)\s+is\b)\s*/iu;
 // A line with any non-ASCII letter (Hangul, kana, Han, Thai, Cyrillic, Arabic, Polish diacritics, ...) is not
 // English prose, so the English command grammar cannot judge it and the generic check applies.
 const AUTOPILOT_NON_ENGLISH_LINE = /[\p{Script=Hangul}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Han}\p{Script=Thai}]|(?![A-Za-z])\p{L}/u;
@@ -1014,10 +1001,25 @@ function hasExplicitAutopilotInvocationContext(text, position, keywordLength, ke
   // A question never starts the mode: it starts with a question word, or the sentence ends in "?".
   const sentenceHead = /(?:^|[.!?;]\s+)([^.!?;]*)$/.exec(text.slice(Math.max(lineStart, position - 200), position));
   // The clause after a label or an introductory phrase ("Question: Must I ...", "Out of curiosity, should I ...") is what gets classified.
-  const clauseHead = (sentenceHead ? sentenceHead[1] : tail).replace(/^.*[,:\u2014\u2013]\s*/, '');
-  if (AUTOPILOT_QUESTION_START.test(sentenceHead ? sentenceHead[1] : tail) || AUTOPILOT_QUESTION_START.test(clauseHead)) return false;
+  const creation = isAutopilotCreationAlias(keywordText);
+  const rawHead = sentenceHead ? sentenceHead[1] : tail;
+  const questionHead = creation ? rawHead.replace(AUTOPILOT_CREATION_INTRO, '') : rawHead;
+  const clauseHead = questionHead.replace(/^.*[,:\u2014\u2013]\s*/, '');
+  // The intro can also follow a colon or an opening quote, so the clause after the colon is checked without it.
+  const questionClause = creation ? clauseHead.replace(AUTOPILOT_CREATION_INTRO, '') : clauseHead;
+  const imperativeDo = creation && /^(?:build|make|create)\b/i.test(keywordText)
+    && /^\s*do\s+(?:me\s+a\s+favou?r\s+and\s+)?$/i.test(clauseHead);
+  if (!imperativeDo && (AUTOPILOT_QUESTION_START.test(questionHead) || AUTOPILOT_QUESTION_START.test(questionClause))) return false;
+  // Mask quoted requirements without shifting offsets or hiding a later, unquoted question.
+  // A colon ends the creation phrase's clause: a question after it ("Build me a CLI: should it list files?") asks about the requirement, not the request.
+  const requirement = text.slice(position + keywordLength, lineEnd);
+  const colonBreak = requirement.replace(QUOTED_SPAN_PATTERN, span => 'x'.repeat(span.length)).search(/:(?=\s|$)/);
+  const creationClause = colonBreak === -1 ? requirement : requirement.slice(0, colonBreak);
+  const sentenceSource = creation
+    ? text.slice(0, lineStart) + (text.slice(lineStart, position + keywordLength) + creationClause).replace(QUOTED_SPAN_PATTERN, span => 'x'.repeat(span.length))
+    : text;
   AUTOPILOT_SENTENCE_END.lastIndex = position + keywordLength;
-  const sentenceEnd = AUTOPILOT_SENTENCE_END.exec(text);
+  const sentenceEnd = AUTOPILOT_SENTENCE_END.exec(sentenceSource);
   // "?" inside a quotation or parenthesis that the sentence continues after ("... from "Ready?" to "Go.") is not terminal.
   // A bare "?" followed by a lowercase word ("rename Ready? to Go.") is a literal, not the end of a question.
   const afterEnd = sentenceEnd === null ? '' : text.slice(sentenceEnd.index + sentenceEnd[0].length, lineEnd);
@@ -1056,7 +1058,8 @@ function hasExplicitAutopilotInvocationContext(text, position, keywordLength, ke
         // A true question is one that ends with '?' immediately before ')' OR starts with question/auxiliary word.
         // Note: AUTOPILOT_QUESTION_START already excludes "do use/run/start..." (activation verbs) which are imperatives.
         const endsWithQuestion = /\?[ \t]*$/.test(parenContent);
-        const startsWithQuestion = AUTOPILOT_QUESTION_START.test('(' + parenContent);
+        const parenHead = creation ? parenContent.replace(AUTOPILOT_CREATION_INTRO, '') : parenContent;
+        const startsWithQuestion = AUTOPILOT_QUESTION_START.test('(' + parenHead);
         if (endsWithQuestion || startsWithQuestion) {
           return false; // Reject: keyword is in a true question
         }
@@ -1073,7 +1076,7 @@ function hasExplicitAutopilotInvocationContext(text, position, keywordLength, ke
         || AUTOPILOT_COMMAND_AFTER.test(afterKeyword)
         || /^[ \t]+(?:this|these|that|it|my|our|everything)(?![\p{L}\d])/iu.test(afterKeyword);
     }
-    return !AUTOPILOT_LEADING_STATUS.test(afterKeyword);
+    return creation || !AUTOPILOT_LEADING_STATUS.test(afterKeyword);
   }
   if (AUTOPILOT_TURN_BEFORE.test(tail) && AUTOPILOT_ON_AFTER.test(afterKeyword)) return true;
   if (AUTOPILOT_KEEP_USING_BEFORE.test(tail)) return true;
@@ -1085,7 +1088,10 @@ function hasExplicitAutopilotInvocationContext(text, position, keywordLength, ke
     return (atLineStart && AUTOPILOT_COMMAND_AFTER.test(afterKeyword))
       || hasConversationalInvocationNearKeyword(text, position, keywordLength, keywordText);
   }
-  if (AUTOPILOT_NOUN_USE_BEFORE.test(tail) || AUTOPILOT_COMMIT_LINE_BEFORE.test(tail) || AUTOPILOT_LEADING_STATUS.test(afterKeyword)) return false;
+  if (AUTOPILOT_NOUN_USE_BEFORE.test(tail) || (!creation && AUTOPILOT_COMMIT_LINE_BEFORE.test(tail))) return false;
+  // Creation requirements aren't mode status. Let isInformationalKeywordContext distinguish quoted tasks from examples.
+  if (creation) return true;
+  if (AUTOPILOT_LEADING_STATUS.test(afterKeyword)) return false;
   if (AUTOPILOT_COMMAND_AFTER.test(afterKeyword)) return true;
   if (hasConversationalInvocationNearKeyword(text, position, keywordLength, keywordText)) return true;
   return hasActivationIntentNearKeyword(text.slice(Math.max(lineStart, position - INFORMATIONAL_CONTEXT_WINDOW), Math.min(lineEnd, position + keywordLength + INFORMATIONAL_CONTEXT_WINDOW)), keywordText);
@@ -1492,7 +1498,7 @@ function resolveConflicts(matches) {
 
   // Sort by priority order
   const priorityOrder = ['cancel','ralph','autopilot','ralplan',
-    'deep-interview','ai-slop-cleaner','tdd','code-review','security-review','ultrathink','deepsearch','analyze'];
+    'deep-interview','ai-slop-cleaner','tdd','code-review','security-review','deepsearch','analyze'];
   resolved.sort((a, b) => priorityOrder.indexOf(a.name) - priorityOrder.indexOf(b.name));
 
   return resolved;
@@ -1901,9 +1907,9 @@ async function main() {
     // Autopilot keywords
     if (hasActionableAutopilotKeyword(cleanPrompt, /\b(autopilot|auto[\s-]?pilot|fullsend|full\s+auto)\b/i) ||
         hasActionableKeyword(cleanPrompt, /(오토파일럿)|(オートパイロット)/i) ||
-        hasActionableKeyword(cleanPrompt, /\b(build|create|make)\s+me\s+(an?\s+)?(app|feature|project|tool|plugin|website|api|server|cli|script|system|service|dashboard|bot|extension)\b/i) ||
-        hasActionableKeyword(cleanPrompt, /\bi\s+want\s+a\s+(app|feature|project|tool|plugin|website|api|server|cli|script|system|service|dashboard|bot|extension)\b/i) ||
-        hasActionableKeyword(cleanPrompt, /\bi\s+want\s+an\s+(app|feature|project|tool|plugin|website|api|server|cli|script|system|service|dashboard|bot|extension)\b/i)) {
+        hasActionableAutopilotKeyword(cleanPrompt, /\b(build|create|make)\s+me\s+(an?\s+)?(app|feature|project|tool|plugin|website|api|server|cli|script|system|service|dashboard|bot|extension)\b/i) ||
+        hasActionableAutopilotKeyword(cleanPrompt, /\bi\s+want\s+a\s+(app|feature|project|tool|plugin|website|api|server|cli|script|system|service|dashboard|bot|extension)\b/i) ||
+        hasActionableAutopilotKeyword(cleanPrompt, /\bi\s+want\s+an\s+(app|feature|project|tool|plugin|website|api|server|cli|script|system|service|dashboard|bot|extension)\b/i)) {
       matches.push({ name: 'autopilot', args: '' });
     }
 
@@ -1949,11 +1955,6 @@ async function main() {
     if (!isReviewSeedContext(cleanPrompt) &&
         hasActionableKeyword(cleanPrompt, /\b(security\s+review|review\s+security)\b|(보안\s?리뷰)(?!어)|(セキュリティ[ー]?\s?レビュー)(?!ア)/i)) {
       matches.push({ name: 'security-review', args: '' });
-    }
-
-    // Ultrathink keywords
-    if (hasActionableKeyword(cleanPrompt, /\b(ultrathink)\b|(울트라씽크)|(ウルトラシンク)/i)) {
-      matches.push({ name: 'ultrathink', args: '' });
     }
 
     // Deepsearch keywords
@@ -2020,7 +2021,6 @@ async function main() {
 
     const additionalContextParts = [];
     for (const [keywordName, message] of [
-      ['ultrathink', ULTRATHINK_MESSAGE],
       ['deepsearch', SEARCH_MESSAGE],
       ['analyze', ANALYZE_MESSAGE],
       ['tdd', TDD_MESSAGE],

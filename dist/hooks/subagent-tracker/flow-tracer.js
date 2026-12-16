@@ -72,4 +72,3 @@ export function recordModeChange(directory, sessionId, fromMode, toMode) {
         mode_to: toMode,
     });
 }
-//# sourceMappingURL=flow-tracer.js.map

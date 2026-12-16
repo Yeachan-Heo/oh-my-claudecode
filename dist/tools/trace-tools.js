@@ -426,4 +426,3 @@ export const traceSummaryTool = {
  * All trace tools for registration
  */
 export const traceTools = [traceTimelineTool, traceSummaryTool, sessionSearchTool];
-//# sourceMappingURL=trace-tools.js.map

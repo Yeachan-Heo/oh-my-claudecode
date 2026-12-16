@@ -23,4 +23,3 @@ export declare function parseFallbackChain(fallback: string[] | undefined): Arra
     provider: string;
     agentOrModel: string;
 }>;
-//# sourceMappingURL=resolver.d.ts.map

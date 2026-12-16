@@ -8,7 +8,11 @@
  * shell hooks system.
  */
 import { getBackgroundManager } from '../../features/background-agent/index.js';
-/** Hook name identifier */
+/**
+ * Hook name identifier
+ *
+ * @deprecated No replacement; removal in the next major.
+ */
 export const HOOK_NAME = 'background-notification';
 /**
  * Format a single task notification
@@ -68,6 +72,8 @@ function defaultFormatNotification(tasks) {
 }
 /**
  * Check for pending background notifications
+ *
+ * @deprecated No replacement; removal in the next major.
  */
 export function checkBackgroundNotifications(sessionId, manager, config) {
     // Get pending notifications for this session
@@ -89,6 +95,8 @@ export function checkBackgroundNotifications(sessionId, manager, config) {
 }
 /**
  * Process background notification event
+ *
+ * @deprecated No replacement; removal in the next major.
  */
 export function processBackgroundNotification(input, config) {
     const sessionId = input.sessionId;
@@ -116,6 +124,8 @@ export function processBackgroundNotification(input, config) {
 /**
  * Handle event from BackgroundManager
  * This is called by the BackgroundManager when tasks complete
+ *
+ * @deprecated No replacement; removal in the next major.
  */
 export function handleBackgroundEvent(event, manager) {
     // Handle task completion events
@@ -131,6 +141,8 @@ export function handleBackgroundEvent(event, manager) {
 }
 /**
  * Create background notification hook handlers
+ *
+ * @deprecated No replacement; removal in the next major.
  */
 export function createBackgroundNotificationHook(manager, config) {
     return {
@@ -171,10 +183,11 @@ export function createBackgroundNotificationHook(manager, config) {
 }
 /**
  * Simple utility function for shell hook integration
+ *
+ * @deprecated No replacement; removal in the next major.
  */
 export async function processBackgroundNotificationHook(input, config) {
     const manager = getBackgroundManager();
     const hook = createBackgroundNotificationHook(manager, config);
     return hook.event(input);
 }
-//# sourceMappingURL=index.js.map

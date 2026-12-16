@@ -35,10 +35,10 @@ const RESOLUTIONS = new Set(['adapted', 'deferred', 'unsupported', 'not-carried'
 const RESOLUTION_FIELDS = ['disposition', 'nativePaths', 'owner', 'reason'];
 const HOST_ONLY = new Set(['skill:make-bot-ui', 'automation:benny']);
 const QUALITY = {
-  'skill:no-comments': 'ai-slop-cleaner',
-  'agent:comment-sicko': 'ai-slop-cleaner',
-  'skill:no-prose': 'ai-slop-cleaner',
-  'skill:unslop': 'technical-writing',
+  'skill:no-comments': ['ai-slop-cleaner', '--comments'],
+  'agent:comment-sicko': ['ai-slop-cleaner', '--comments'],
+  'skill:no-prose': ['ai-slop-cleaner', '--agent-docs'],
+  'skill:unslop': ['technical-writing', '--unslop'],
 };
 const digest = (value) => createHash('sha256').update(value).digest('hex');
 const text = (value) => typeof value === 'string' && value.trim().length > 0;
@@ -235,21 +235,22 @@ function validateContract(contract, root, checkNativeFiles) {
     }
     if (native.status === 'unsupported' && (paths.length || names.length)) issue(where, 'unsupported capability cannot claim native implementation targets');
     const q = QUALITY[c.id];
-    if (q && (native.status !== 'mapped' || Object.hasOwn(native, 'mode')
-        || names.length !== 1 || names[0] !== q
-        || paths.length !== 1 || paths[0] !== `skills/${q}/SKILL.md`)) {
-      issue(where, 'quality owner must remain mapped only; implemented quality modes are not established');
+    if (q && (native.status !== 'local-contract-implemented' || native.mode !== q[1]
+        || names.length !== 1 || names[0] !== q[0] || !paths.includes('scripts/quality-audit.mjs'))) {
+      issue(where, 'quality mode must map to its existing native entry and deterministic quality-audit implementation');
     }
     if (!q && (native.status === 'local-contract-implemented' || native.mode !== undefined)) issue(where, 'unsupported local implementation claim outside the deterministic quality modes');
     const e = object(c.evidence) ? c.evidence : {};
     if (e.status !== 'contract-only' || e.semanticStatus !== 'unproven') issue(where, 'unsupported evidence claim: only contract-only / semantic unproven is established');
     if (Object.keys(e).some((key) => !['status', 'semanticStatus', 'testPaths', 'claim'].includes(key))) issue(where, 'unsupported evidence claim field');
-    const claim = 'Inventory, dependency closure and native target integrity only; no semantic equivalence claim.';
+    const claim = q
+      ? 'Local deterministic contract validation implemented; semantic audit unproven. Synthetic tests do not establish an actual audit or blinded ablation.'
+      : 'Inventory, dependency closure and native target integrity only; no semantic equivalence claim.';
     if (e.claim !== claim) issue(where, 'unsupported evidence claim: only the stated deterministic validation boundary is established');
     const tests = list(e.testPaths, `${where}.evidence.testPaths`, true);
     unique(tests, `${where}.evidence.testPaths`);
     if (!tests.includes('tests/native-fusion/capabilities.test.mjs')) issue(where, 'missing capability contract validation test');
-    if (q && (tests.length !== 1 || tests[0] !== 'tests/native-fusion/capabilities.test.mjs')) issue(where, 'quality owner mapping has only capability contract validation evidence');
+    if (q && !tests.includes('tests/native-fusion/quality-audit.test.mjs')) issue(where, 'missing deterministic quality validation tests');
     for (const p of tests) nativeFile(p, where, true);
   }
   const closure = object(contract.dependencyClosure) ? contract.dependencyClosure : {};

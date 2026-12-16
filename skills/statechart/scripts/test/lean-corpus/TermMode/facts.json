@@ -1,0 +1,71 @@
+{
+  "format": 1,
+  "lean": "v4.34.1",
+  "file": "TermMode.lean",
+  "module": "TermMode",
+  "target": "TermMode.main",
+  "targetSpan": {
+    "line": 7,
+    "column": 0,
+    "endLine": 8,
+    "endColumn": 18
+  },
+  "axioms": [
+    "propext",
+    "Classical.choice",
+    "Quot.sound"
+  ],
+  "decls": [
+    {
+      "name": "TermMode.main",
+      "userName": "TermMode.main",
+      "kind": "theorem",
+      "visible": true,
+      "isUserDef": false,
+      "module": "TermMode",
+      "line": 7,
+      "statement": "∀ (P : Prop), P ∨ ¬P",
+      "group": [
+        "TermMode.main"
+      ],
+      "uses": [
+        "Not",
+        "Or",
+        "TermMode.decidable_prop"
+      ],
+      "sorries": []
+    },
+    {
+      "name": "TermMode.decidable_prop",
+      "userName": "TermMode.decidable_prop",
+      "kind": "theorem",
+      "visible": true,
+      "isUserDef": false,
+      "module": "TermMode",
+      "line": 4,
+      "statement": "∀ (P : Prop), P ∨ ¬P",
+      "group": [
+        "TermMode.decidable_prop"
+      ],
+      "uses": [
+        "Not",
+        "Or",
+        "Classical.em"
+      ],
+      "sorries": []
+    }
+  ],
+  "outside": [
+    {
+      "name": "Classical.em",
+      "kind": "theorem",
+      "home": "Init.Classical",
+      "axioms": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ]
+    }
+  ],
+  "messages": []
+}
