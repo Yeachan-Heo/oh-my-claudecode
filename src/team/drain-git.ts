@@ -210,11 +210,14 @@ function trackedWriters(scratch: string): TrackedWriter[] {
   return writers;
 }
 
-function signalTrackedWriters(scratch: string, signal: NodeJS.Signals): void {
+function signalTrackedWriters(scratch: string, signal: NodeJS.Signals, group?: number): void {
   for (const writer of trackedWriters(scratch)) {
     try {
       const stat = readFileSync(`/proc/${writer.pid}/stat`, 'utf8');
       const fields = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
+      // Group members already received the group signal. A second TERM can
+      // interrupt a trap handler that is exec'ing a replacement writer.
+      if (group && Number(fields[2]) === group) continue;
       if (fields[0] !== 'Z' && fields[19] === writer.start) process.kill(writer.pid, signal);
     } catch { /* The writer exited or its pid was recycled. */ }
   }
@@ -503,11 +506,11 @@ export function createDrainGit(deadline: number, mergerPath: string, leaderRef: 
           // The detached group may already be gone. Never signal a recycled PID.
           if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
         }
-        if (scratch) signalTrackedWriters(scratch, 'SIGKILL');
+        if (scratch) signalTrackedWriters(scratch, 'SIGKILL', pid);
       };
       if (child.exitCode === null && child.signalCode === null) void killProcessTree(pid, 'SIGTERM');
       else force();
-      if (scratch) signalTrackedWriters(scratch, 'SIGTERM');
+      if (scratch) signalTrackedWriters(scratch, 'SIGTERM', pid);
       // An overdue finish retry can run before an overdue escalation. Only
       // start the reap window once SIGKILL has actually been dispatched.
       const escalation = setTimeout(() => {

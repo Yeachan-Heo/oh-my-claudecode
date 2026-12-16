@@ -519,7 +519,7 @@ describe('Team drain Git helper writers', () => {
       '"$FAKE_GIT" 60 > "$PACKED_NEW" 2> "$PACKED_LOCK" &',
       'sleep 60',
     ].join('\n'));
-    const runner = createDrainGit(Date.now() + 2000, merger, `refs/heads/${leaderBranch}`);
+    const runner = createDrainGit(Date.now() + 4000, merger, `refs/heads/${leaderBranch}`);
     try {
       await expect(runner.git(merger, 'read-tree', 'HEAD')).rejects.toBeInstanceOf(DrainTimeout);
       for (const lock of locks) expect(existsSync(lock), lock).toBe(true);

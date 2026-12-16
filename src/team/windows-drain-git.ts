@@ -228,7 +228,10 @@ export function startWindowsDrainGit(env: NodeJS.ProcessEnv) {
       const command = args.map(arg => '"' + arg + '"').join(' ');
       host.stdin.write(JSON.stringify({ cwd, arguments: command, input, indexDir, scratch }) + '\n');
       const line = await replies.next();
-      if (line.done) throw failure ?? new Error('Windows Git drain host exited');
+      if (line.done) {
+        await closed;
+        throw failure ?? new Error('Windows Git drain host exited');
+      }
       const reply = JSON.parse(line.value) as { status: number; stdout: string; runtimeStart: string; hostStart: string };
       ({ runtimeStart, hostStart } = reply);
       return reply;
