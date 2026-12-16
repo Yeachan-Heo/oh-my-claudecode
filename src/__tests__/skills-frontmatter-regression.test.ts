@@ -13,6 +13,7 @@ const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const SKILLS_DIR = join(REPO_ROOT, 'skills');
 const COMMANDS_DIR = join(REPO_ROOT, 'commands');
 const AGENTS_DIR = join(REPO_ROOT, 'agents');
+const KEYWORD_DETECTOR = join(REPO_ROOT, 'scripts', 'keyword-detector.mjs');
 const SHIM_DESCRIPTION_BUDGET = 240;
 // Always-on listing ratchets: the sums may shrink but must not grow.
 // Skills without disable-model-invocation plus commands, each entry counted as
@@ -80,6 +81,18 @@ describe('shipped skill frontmatter', () => {
         continue;
       }
       expect((description as string).length, `${skillName} description length`).toBeLessThanOrEqual(SHIM_DESCRIPTION_BUDGET);
+    }
+  });
+
+  it('never routes a manual-only skill through the keyword detector', () => {
+    // The detector names its skill targets as quoted literals. A skill with
+    // disable-model-invocation cannot be called through the Skill tool, so a
+    // detector target must stay model-invoked.
+    const detector = readFileSync(KEYWORD_DETECTOR, 'utf-8');
+    for (const skillName of shippedSkillNames()) {
+      if (parseShippedSkillFrontmatter(skillName)['disable-model-invocation'] !== true) continue;
+      const quotedTarget = new RegExp(`['"\`]${skillName}['"\`]`);
+      expect(quotedTarget.test(detector), `${skillName} is a keyword-detector target`).toBe(false);
     }
   });
 
