@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { createHash } from 'node:crypto';
 
 import { adoptRecoveryReservations, claimTask, releaseTaskClaim, requeueRecoveredTask } from '../state/tasks.js';
 import type { RecoveryTaskTransitionDeps } from '../state/tasks.js';
@@ -63,6 +64,21 @@ describe('recovery reservation claim protocol', () => {
     expect(sidecars['recovery:1']).toMatchObject({ recovery_id: 'recovery', old_task_version: 3 });
     expect(sidecars['recovery-2:1']).toMatchObject({ recovery_id: 'recovery-2', old_task_version: 7 });
     expect(writes).toContain('sidecar:recovery-2:1');
+  });
+
+  it('records the selecting adoption in the sidecar only when the checkpoint carries an earlier claim', async () => {
+    const strict: Record<string, any> = {};
+    await requeueRecoveredTask(recoveryInput, deps({ '1': liveTask() }, strict));
+    expect(strict['recovery:1']).not.toHaveProperty('adopted_from');
+
+    const adoption = { recovery_id: 'earlier', request_id: 'earlier-request', continuation_sequence: 4, checkpoint_path: '/checkpoint', checkpoint_hash: 'checkpoint-hash', replacement_worker: 'dead-worker', replacement_generation: 1, adopted_at: '2026-01-01T00:00:00.000Z' };
+    const adoptedTask = { ...liveTask(), version: 5, claim: { owner: 'dead-worker', token: 'adopted-token', leased_until: '2099-01-01T00:00:00.000Z' }, recovery_adoption: adoption } as TeamTaskV2;
+    const fallback: Record<string, any> = {};
+    await expect(requeueRecoveredTask(recoveryInput, deps({ '1': adoptedTask }, fallback))).resolves.toMatchObject({ ok: true, replayed: false });
+    expect(fallback['recovery:1']).toMatchObject({ old_claim_token: 'adopted-token', old_task_version: 5, adopted_from: {
+      recovery_id: 'earlier', continuation_sequence: 4, checkpoint_path: '/checkpoint', checkpoint_hash: 'checkpoint-hash',
+      claim_token_hash: createHash('sha256').update(token).digest('hex'), task_version: 3,
+    } });
   });
 
   it('rejects generic claims while the pending reservation remains and preserves retry generation/token tuple', async () => {

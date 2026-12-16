@@ -80,4 +80,3 @@ export declare function cleanupExpired(namespace?: string, worktreeRoot?: string
  * List all namespaces that have shared memory entries.
  */
 export declare function listNamespaces(worktreeRoot?: string): string[];
-//# sourceMappingURL=shared-memory.d.ts.map

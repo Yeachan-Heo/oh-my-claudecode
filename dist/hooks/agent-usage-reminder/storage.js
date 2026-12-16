@@ -11,6 +11,7 @@ import { getAgentUsageReminderStoragePath } from './constants.js';
 function getStoragePath(sessionID) {
     return join(getAgentUsageReminderStoragePath(), `${sessionID}.json`);
 }
+/** @deprecated no replacement; removal in the next major */
 export function loadAgentUsageState(sessionID) {
     const filePath = getStoragePath(sessionID);
     if (!existsSync(filePath))
@@ -23,6 +24,7 @@ export function loadAgentUsageState(sessionID) {
         return null;
     }
 }
+/** @deprecated no replacement; removal in the next major */
 export function saveAgentUsageState(state) {
     const storagePath = getAgentUsageReminderStoragePath();
     if (!existsSync(storagePath)) {
@@ -31,10 +33,10 @@ export function saveAgentUsageState(state) {
     const filePath = getStoragePath(state.sessionID);
     writeFileSync(filePath, JSON.stringify(state, null, 2));
 }
+/** @deprecated no replacement; removal in the next major */
 export function clearAgentUsageState(sessionID) {
     const filePath = getStoragePath(sessionID);
     if (existsSync(filePath)) {
         unlinkSync(filePath);
     }
 }
-//# sourceMappingURL=storage.js.map

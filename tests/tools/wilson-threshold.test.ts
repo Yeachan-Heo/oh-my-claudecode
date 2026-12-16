@@ -402,6 +402,55 @@ describe('wilson_threshold', () => {
     expect(report.invalid).toBe(1);
   });
 
+  it('a column named __proto__, constructor, toString or hasOwnProperty is plain data in the rows and in the analysis', () => {
+    const text = tsv(['result', '__proto__', 'constructor', 'toString', 'hasOwnProperty'], [
+      ['1', 'a', 'b', 'c', 'd'],
+      ['0', 'e', 'f', 'g', 'h'],
+    ]);
+    const data = parseTsv(text);
+    expect(Object.getPrototypeOf(data.rows[0])).toBeNull();
+    expect(Object.hasOwn(data.rows[0], '__proto__')).toBe(true);
+    expect(data.rows[0]['__proto__']).toBe('a');
+    expect(data.rows[0].constructor).toBe('b');
+    expect(data.rows[1].toString).toBe('g');
+    expect(data.rows[1].hasOwnProperty).toBe('h');
+    const report = analyze(data, { target: 0.9, minSupport: 1 });
+    expect(report.groups[0].n).toBe(2);
+    expect(report.groups[0].k).toBe(1);
+    expect(report.badFormat).toBe(0);
+  });
+
+  it('a column named __badFormat keeps its value; a row with a wrong field count is still bad_format', () => {
+    const data = parseTsv('result\t__badFormat\n1\tx\n0\ty\n1\n');
+    expect(data.rows[0].__badFormat).toBe('x');
+    const report = run('result\t__badFormat\n1\tx\n0\ty\n1\n', { target: 0.9, minSupport: 1 });
+    expect(report.rowsTotal).toBe(3);
+    expect(report.badFormat).toBe(1);
+    expect(report.groups[0].n).toBe(2);
+    expect(report.groups[0].k).toBe(1);
+    const grouped = run('result\t__badFormat\n1\tx\n', { target: 0.9, minSupport: 1, groupBy: ['__badFormat'] });
+    expect(grouped.groups[0].label).toEqual(['x']);
+  });
+
+  it('a group field is an own column: constructor without such a column is "no field", with it the value', () => {
+    const none = run('result\tpoint\n1\ta\n', { target: 0.9, minSupport: 1, groupBy: ['constructor', 'toString', '__proto__'] });
+    expect(none.groups).toHaveLength(1);
+    expect(none.groups[0].label).toEqual(['no field', 'no field', 'no field']);
+    const withColumn = run('result\tconstructor\n1\tx\n0\tx\n', { target: 0.9, minSupport: 1, groupBy: ['constructor'] });
+    expect(withColumn.groups).toHaveLength(1);
+    expect(withColumn.groups[0].label).toEqual(['x']);
+    expect(withColumn.groups[0].n).toBe(2);
+  });
+
+  it('CLI: --group-by constructor is not an allowed field (exit 2); a missing allowed field gives "no field" with exit 0', () => {
+    const notAllowed = cli(['--input', '-', '--target', '0.9', '--group-by', 'constructor'], 'result\n1\n');
+    expect(notAllowed.status).toBe(2);
+    expect(notAllowed.stderr).toMatch(/--group-by: fields from point, spec_version, jev_model, mode, session/);
+    const missing = cli(['--input', '-', '--target', '0.9', '--group-by', 'mode'], 'result\n1\n');
+    expect(missing.status).toBe(0);
+    expect(missing.stdout).toMatch(/group mode=no field: n 1/);
+  });
+
   it('closing equation per group and in total, and the text report shows the counts', () => {
     const text = tsv(['result', 'confidence', 'mode', 'point'], [
       ['1', '0.9', 'active', 'point-a'],

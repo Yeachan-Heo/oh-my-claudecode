@@ -53,7 +53,7 @@ User Input --> Hooks (event detection) --> Skills (behavior injection)
 
 ### Overview
 
-OMC provides 19 specialized agents organized into 4 lanes. Each agent is invoked as `oh-my-claudecode:<agent-name>` and runs on the appropriate model tier.
+OMC provides specialized agents organized into 4 lanes. Each agent is invoked as `oh-my-claudecode:<agent-name>` and runs on the appropriate model tier.
 
 ### Build/Analysis Lane
 
@@ -241,7 +241,7 @@ autopilot build me a REST API with authentication
 
 #### ralph
 Repeating loop that does not stop until work is verified complete. The `verifier` agent confirms completion before the loop exits.
-- Trigger: `ralph`, `don't stop`, `must complete`
+- Trigger: `ralph`
 ```bash
 ralph: refactor the authentication module
 ```
@@ -313,20 +313,7 @@ cross-ranked; the ticket fails when either axis fails.
 
 ### Magic Keyword Reference
 
-| Keyword | Effect |
-|---------|--------|
-| `autopilot <command>`, `build me`, `I want a`, `handle it all`, `end to end`, `e2e this` | Autonomous execution pipeline |
-| `ralph`, `don't stop`, `must complete`, `until done` | Loop until verified complete |
-| `ralplan` | Consensus-based planning |
-| `deep interview`, `ouroboros` | Socratic deep interview |
-| `code review`, `review code` | Comprehensive code review mode |
-| `security review`, `review security` | Security-focused review mode |
-| `deepsearch`, `search the codebase`, `find in codebase` | Codebase search mode |
-| `deepanalyze`, `deep-analyze` | Deep analysis mode |
-| `ultrathink`, `think hard`, `think deeply` | Deep reasoning mode |
-| `tdd`, `test first`, `red green` | TDD workflow |
-| `deslop`, `anti-slop` | AI expression cleanup |
-| `cancelomc`, `stopomc` | Cancel active execution mode |
+The magic keywords and their effects are listed once, in [REFERENCE.md](REFERENCE.md#magic-keywords).
 
 Parallel work is not a magic keyword; invoke `/oh-my-claudecode:team` explicitly. Use `/oh-my-claudecode:execute` to carry an approved task through verified code.
 
@@ -336,7 +323,7 @@ Keywords are processed in two places:
 
 | Source | Role | Customizable |
 |--------|------|--------------|
-| `config.jsonc` `magicKeywords` | Supported search, analyze, and ultrathink categories | Yes |
+| `config.jsonc` `magicKeywords` | Supported search and analyze categories | Yes |
 | `keyword-detector` hook | Hardcoded triggers such as autopilot and ralph | No |
 
 The `autopilot` and `ralph` triggers are hardcoded in the hook and cannot be changed through config.
@@ -362,7 +349,7 @@ Claude Code provides 11 lifecycle events. OMC registers hooks on these events:
 | `PostToolUse` | After a tool is used | Result validation, project memory update |
 | `PostToolUseFailure` | After a tool fails | Error recovery handling |
 | `SubagentStart` | Subagent starts | Agent tracking |
-| `SubagentStop` | Subagent stops | Agent tracking, output verification |
+| `SubagentStop` | Subagent stops | Agent tracking |
 | `PreCompact` | Before context compaction | Preserve critical information (modes, TODOs, plan anchors), save project memory; restored post-compact via SessionStart |
 | `Stop` | Claude is about to stop | Persistent mode enforcement, code simplification |
 | `SessionEnd` | Session ends | Session data cleanup |
@@ -395,7 +382,7 @@ Injected pattern meanings:
 
 **pre-compact** — fires on `PreCompact`. Saves critical information (active modes, TODOs, background jobs, and durable plan anchors: PRD/boulder references) to a checkpoint before the context window is compressed. The `SessionStart` hook restores the newest matching checkpoint when `source === "compact"`, so plan detail survives auto-compaction (issue #3730).
 
-**subagent-tracker** — fires on `SubagentStart` and `SubagentStop`. Tracks currently running agents; validates output on stop.
+**subagent-tracker** — fires on `SubagentStart` and `SubagentStop`. Tracks currently running agents.
 
 **context-guard-stop** — fires on `Stop`. Monitors context usage and warns when approaching the limit.
 
@@ -439,7 +426,7 @@ OMC hooks are declared in `hooks.json`. Each hook is a Node.js script with a tim
 
 ### Disabling Hooks
 
-Disable all hooks:
+Disable all plugin hooks (`run.cjs` skips them; `git-guardrails` and the agent pool release hooks under `OMC_JEV_POOL=1` are exempt):
 ```bash
 export DISABLE_OMC=1
 ```
@@ -616,23 +603,6 @@ For critical information, use `<remember>` tags:
 |-----|-----------|
 | `<remember>` | 7 days |
 | `<remember priority>` | Permanent |
-
----
-
-## Verification Protocol
-
-The verification module ensures work completion with evidence:
-
-**Standard Checks:**
-- BUILD: Compilation passes
-- TEST: All tests pass
-- LINT: No linting errors
-- FUNCTIONALITY: Feature works as expected
-- ARCHITECT: Opus-tier review approval
-- TODO: All tasks completed
-- ERROR_FREE: No unresolved errors
-
-Evidence must be fresh (within 5 minutes) and include actual command output.
 
 ---
 

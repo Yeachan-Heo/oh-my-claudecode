@@ -14,10 +14,11 @@
 //                             a wrapper on PATH that runs scripts/jev-session.mjs
 //   OMC_JEV_HANDOFF_WARN_MIB  warning threshold in MiB (default 20); OMC_JEV_HANDOFF_STEP_MIB: the growth between warnings (default 1)
 import { createHash } from 'crypto';
-import { existsSync, lstatSync, openSync, readFileSync, readSync, closeSync, statSync } from 'fs';
+import { existsSync, lstatSync, readSync, closeSync, statSync } from 'fs';
 import { basename, dirname, join, resolve } from 'path';
 import { acquireStateFileLockAtPathSync, atomicWriteFileSync, releaseStateFileLockSync } from './atomic-write.mjs';
-import { jevLogFiles, resolveJevTimeoutMs } from '../jev-resolve.mjs';
+import { jevLogFiles, jevLogGroups, resolveJevTimeoutMs } from '../jev-resolve.mjs';
+import { openRegularFile, readRegularFile } from './regular-file.mjs';
 import { denialLogDir, writeDenialRow } from './jev-denial-counter.mjs';
 import { maskSecrets } from './jev-mask.mjs';
 import { parseUseMarker, USE_MARKER_EFFORTS } from './jev-routing.mjs';
@@ -111,7 +112,7 @@ function predictedContentAfterWrite(toolName, toolInput, path) {
     if (toolName === 'Write') return String(toolInput?.content ?? '');
     if (toolName === 'Edit') {
       let content = '';
-      try { content = readFileSync(path, 'utf8'); } catch { content = ''; }
+      try { content = readRegularFile(path); } catch { content = ''; }
       const oldString = String(toolInput?.old_string ?? '');
       const newString = String(toolInput?.new_string ?? '');
       return toolInput?.replace_all === true ? content.split(oldString).join(newString) : content.replace(oldString, () => newString); // a function: new_string is written as it is, `$&` and `$$` are no patterns
@@ -132,7 +133,7 @@ function hashAfterWrite(toolName, toolInput, path) {
 function isHandedOver(state, path, env) {
   try {
     if (!state?.handoff_path || !state.handoff_hash) return false;
-    const hash = hashContent(readFileSync(path, 'utf8'));
+    const hash = hashContent(readRegularFile(path));
     if (hash === state.handoff_hash || hash === state.handoff_before_hash) return false; // this session's own write, landed or not: not counted
     return readTakeoverLine(path, env).found;
   } catch { return false; }
@@ -147,7 +148,7 @@ function registerHandoffWrite(handoffFile, sessionId, state, toolName, toolInput
     const hash = hashAfterWrite(toolName, toolInput, path);
     if (!hash) return state;
     let before = '';
-    try { before = hashContent(readFileSync(path, 'utf8')); } catch { before = ''; } // a file that does not exist yet has no hash
+    try { before = hashContent(readRegularFile(path)); } catch { before = ''; } // a file that does not exist yet has no hash
     writeHandoffState(handoffFile, sessionId, { ...state, handoff_path: path, handoff_hash: hash, handoff_before_hash: before });
     return readHandoffState(handoffFile);
   } catch { return state; }
@@ -174,7 +175,7 @@ function launcherOutcome({ state, logDir }) {
   let failed = false;
   try {
     for (const file of jevLogFiles(logDir, 'sessions', since)) {
-      const rows = readFileSync(file, 'utf8').split('\n');
+      const rows = readRegularFile(file).split('\n');
       for (let i = rows.length - 1; i >= 0; i--) {
         if (!rows[i].trim()) continue;
         let row;
@@ -255,6 +256,29 @@ function buildUseLine(model, effort) { // the syntax is checked by parseUseMarke
   return marker.active && marker.model === model && (marker.effort ?? '') === effort ? line : '';
 }
 
+// The row of one session among the files of one group of the launcher journal (jevLogGroups): the one with the latest time. The
+// rows are compared by their `ts`, which the launcher writes as ISO UTC; a row without a readable time loses to a timed row, and
+// among rows of equal time the one read later wins. The name of a file gives no order here.
+function latestSessionRow(group, sessionId) {
+  let best;
+  let bestAt = -Infinity;
+  for (const file of group) {
+    for (const line of readRegularFile(file).split('\n')) {
+      if (!line.trim()) continue;
+      let row;
+      try { row = JSON.parse(line); } catch { continue; }
+      if (row?.session_id !== sessionId) continue;
+      const at = typeof row.ts === 'string' ? Date.parse(row.ts) : Number.NaN;
+      const time = Number.isFinite(at) ? at : -Infinity;
+      if (best === undefined || time >= bestAt) {
+        best = row;
+        bestAt = time;
+      }
+    }
+  }
+  return best;
+}
+
 // The `use` line of the successor. (i) the row of sessions.jsonl with this session_id (the log in the Jev log directory, a
 // row written by jev-session.mjs): started_with.model, and when empty model.to; the effort of started_with.effort, then
 // effort.to; unknown or `max` gives a line without the effort (parseUseMarker refuses max). (ii) fallback: the model field of
@@ -265,21 +289,15 @@ export function successorUseLine({ sessionId, transcriptPath, stateDir, env = pr
   let effort = '';
   try {
     if (typeof sessionId === 'string' && sessionId) {
-      // The live journal of the launcher and its rotated archives, newest first: the last row of this session wins.
-      for (const file of jevLogFiles(denialLogDir(stateDir, env), 'sessions')) {
-        const rows = readFileSync(file, 'utf8').trim().split('\n').filter(Boolean);
-        let found = false;
-        for (let i = rows.length - 1; i >= 0; i--) {
-          let row; // the last row of this session (a start or a fallback, both have started_with/model.to)
-          try { row = JSON.parse(rows[i]); } catch { continue; }
-          if (row?.session_id !== sessionId) continue;
-          model = String(row?.started_with?.model || row?.model?.to || '');
-          const rawEffort = String(row?.started_with?.effort || row?.effort?.to || '');
-          effort = USE_MARKER_EFFORTS.includes(rawEffort) ? rawEffort : '';
-          found = true;
-          break;
-        }
-        if (found) break;
+      // The live journal of the launcher and its rotated archives, group by group, newest first: the last row of this session, by
+      // its time, decides (a start or a fallback, both have started_with/model.to), and the first group that holds a row of it gives it.
+      for (const group of jevLogGroups(denialLogDir(stateDir, env), 'sessions')) {
+        const row = latestSessionRow(group, sessionId);
+        if (!row) continue;
+        model = String(row.started_with?.model || row.model?.to || '');
+        const rawEffort = String(row.started_with?.effort || row.effort?.to || '');
+        effort = USE_MARKER_EFFORTS.includes(rawEffort) ? rawEffort : '';
+        break;
       }
     }
   } catch { /* reading the journal must not stop the hook */ }
@@ -289,7 +307,7 @@ export function successorUseLine({ sessionId, transcriptPath, stateDir, env = pr
       if (path && lstatSync(path).isFile()) {
         const size = statSync(path).size;
         const from = Math.max(0, size - 256 * 1024);
-        const fd = openSync(path, 'r');
+        const fd = openRegularFile(path);
         try {
           const buffer = Buffer.allocUnsafe(size - from);
           let read = 0;
@@ -366,7 +384,7 @@ export function handedOverText(successorName) {
 export function readHandoffState(handoffFile) {
   try {
     if (!handoffFile || typeof handoffFile !== 'string' || !existsSync(handoffFile)) return {};
-    return JSON.parse(readFileSync(handoffFile, 'utf8')) || {};
+    return JSON.parse(readRegularFile(handoffFile)) || {};
   } catch { return {}; }
 }
 
@@ -404,7 +422,7 @@ function updateHandoffState(handoffFile, fn) {
 export function readTakeoverLine(path, env = process.env) {
   try {
     const marker = takeoverMarker(env);
-    const content = readFileSync(path, 'utf8');
+    const content = readRegularFile(path);
     const line = content.split('\n').find((l) => l.trimStart().startsWith(marker));
     if (!line) return { found: false, name: '' };
     const parts = line.trimStart().slice(marker.length).trim().split(/\s+/).filter(Boolean);

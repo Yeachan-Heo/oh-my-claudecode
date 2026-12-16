@@ -8,8 +8,8 @@
 import { hardenWindowsExeSearch } from "../utils/windows-search.js";
 import { readStdin, writeStdinCache, readStdinCache, getContextPercent, getModelId, getEffortLevel, getModelName, getRateLimitsFromStdin, stabilizeContextPercent, } from "./stdin.js";
 import { parseTranscript } from "./transcript.js";
-import { readHudState, readHudConfig, getRunningTasks, writeHudState, initializeHUDState, } from "./state.js";
-import { readRalphStateForHud, readPrdStateForHud, readAutopilotStateForHud, } from "./omc-state.js";
+import { readHudState, readHudConfig, readHudConfigWithSettings, getRunningTasks, writeHudState, initializeHUDState, } from "./state.js";
+import { readRalphStateForHud, readPrdStateForHud, readAutopilotStateForHud, readJevStateForHud, } from "./omc-state.js";
 import { getUsage, getSubscriptionInfo } from "./usage-api.js";
 import { executeCustomProvider } from "./custom-rate-provider.js";
 import { render } from "./render.js";
@@ -250,7 +250,8 @@ async function mainImpl(watchMode = false, skipInit = false) {
         const cwd = resolveToWorktreeRoot(stdin.cwd || undefined);
         // Read configuration (before transcript parsing so we can use staleTaskThresholdMinutes)
         // Clone to avoid mutating shared DEFAULT_HUD_CONFIG when applying runtime width detection
-        const config = { ...readHudConfig() };
+        const { config: loadedConfig, settings } = readHudConfigWithSettings();
+        const config = { ...loadedConfig };
         // Auto-detect terminal width if not explicitly configured (#1726)
         // Prefer live TTY columns (responds to resize) over static COLUMNS env var
         if (config.maxWidth === undefined) {
@@ -389,6 +390,7 @@ async function mainImpl(watchMode = false, skipInit = false) {
         const missionBoard = missionBoardEnabled
             ? await refreshMissionBoardState(cwd, config.missionBoard, currentSessionId ?? undefined)
             : null;
+        const jevState = config.elements.jev ? readJevStateForHud(process.env, Date.now(), settings) : null;
         const contextPercent = getContextPercent(stdin);
         const payloadEstimate = estimatePayloadFromTranscriptPath(resolvedTranscriptPath);
         // Read subscription info for enterprise detection (best-effort).
@@ -409,7 +411,6 @@ async function mainImpl(watchMode = false, skipInit = false) {
             modelId: getModelId(stdin),
             effortLevel: getEffortLevel(stdin),
             ralph,
-            ultrawork: null,
             prd,
             autopilot,
             activeAgents: transcriptData.agents.filter((a) => a.status === "running"),
@@ -448,7 +449,9 @@ async function mainImpl(watchMode = false, skipInit = false) {
                 : null,
             sessionSummary,
             lastToolName: transcriptData.lastToolName,
+            jevState,
             payloadEstimate,
+            sessionId: stdin.session_id,
         };
         // Debug: log data if OMC_DEBUG is set
         if (process.env.OMC_DEBUG) {
@@ -526,4 +529,3 @@ function main(watchMode = false, skipInit = false) {
 export { main };
 // Auto-run (unconditional so dynamic import() via omc-hud.mjs wrapper works correctly)
 main();
-//# sourceMappingURL=index.js.map

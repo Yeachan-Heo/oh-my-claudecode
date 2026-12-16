@@ -12,7 +12,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'pat
 import { resolveStatePath, ensureOmcDir, resolveStateWorkingDirectory, isSensitiveStateLocation, probeGitTopLevel, resolveSessionStatePath, resolveSessionStatePaths, ensureSessionStateDir, listSessionIds, validateSessionId, getOmcRoot, findGitMetadataDir, withWorktreePathRenderScope, OmcPaths, } from '../lib/worktree-paths.js';
 import { resolveSessionId } from '../lib/session-id.js';
 import { validatePayload } from '../lib/payload-limits.js';
-import { canClearStateForSession, findCompletedSessionStateFiles, findCompletedSessionStateCandidates, findSessionOwnedStateCandidates, getStateSessionOwner, writeStateFileLocked, writeStateFileLockedIf, writeStateFileLockedCreateIf, withStateFileMutationLock, clearStateFileLockedIf, emergencyMutateStateFileIf, recoverEmergencyStateFile, getStateMutationLockDiagnostic, getStateMutationLockFailureMessage, observeStateFileActivation, } from '../lib/mode-state-io.js';
+import { canClearStateForSession, findCompletedSessionStateFiles, findCompletedSessionStateCandidates, findSessionOwnedStateCandidates, findSessionOwnedStateCandidatesForSessions, getStateSessionOwner, writeStateFileLocked, writeStateFileLockedIf, writeStateFileLockedCreateIf, withStateFileMutationLock, clearStateFileLockedIf, emergencyMutateStateFileIf, recoverEmergencyStateFile, getStateMutationLockDiagnostic, getStateMutationLockFailureMessage, observeStateFileActivation, } from '../lib/mode-state-io.js';
 import { isModeActive, getActiveModes, getAllModeStatuses, clearModeState, getStateFilePath, MODE_CONFIGS, getActiveSessionsForMode } from '../hooks/mode-registry/index.js';
 import { atomicWriteJsonSync } from '../lib/atomic-write.js';
 import { namedWorkflowRuntimeSupported, validateNamedWorkflowStateStructure } from '../hooks/autopilot/named-workflow-resume-validator.js';
@@ -760,7 +760,10 @@ export const stateReadTool = {
         workingDirectory: z.string().optional().describe('Working directory (defaults to cwd)'),
         session_id: z.string().optional().describe('Session ID for session-scoped state isolation. When provided, the tool operates only within that session. When omitted, the tool aggregates legacy state plus all session-scoped state (may include other sessions).'),
     },
-    handler: async (args) => {
+    // The aggregate branch resolves a state path per session twice (existence check, then the read).
+    // getGitTopLevel caches only hits, so a non-git cwd re-runs `git rev-parse` per resolution.
+    // The scope memoizes git probes and project ids for this call only.
+    handler: (args) => withWorktreePathRenderScope(async () => {
         const { mode, workingDirectory, session_id } = args;
         try {
             const root = resolveStateWorkingDirectory(workingDirectory);
@@ -900,7 +903,7 @@ export const stateReadTool = {
                 isError: true
             };
         }
-    }
+    }),
 };
 // ============================================================================
 // state_write - Write state for a mode
@@ -1213,7 +1216,10 @@ export const stateClearTool = {
         workingDirectory: z.string().optional().describe('Working directory (defaults to cwd)'),
         session_id: z.string().optional().describe('Session ID for session-scoped state isolation. When provided, the tool operates only within that session. When omitted, the tool aggregates legacy state plus all session-scoped state (may include other sessions).'),
     },
-    handler: async (args) => {
+    // Both clear branches resolve a state path per session (the broad branch per session x session).
+    // getGitTopLevel caches only hits, so a non-git cwd re-runs `git rev-parse` per resolution.
+    // The scope memoizes git probes and project ids for this call only.
+    handler: (args) => withWorktreePathRenderScope(async () => {
         const { mode, workingDirectory, session_id } = args;
         try {
             const root = resolveStateWorkingDirectory(workingDirectory);
@@ -1440,7 +1446,7 @@ export const stateClearTool = {
             const broadLegacyCandidates = discoverStatePaths(getLegacyStateFileCandidates(mode, root), mode)
                 .filter((candidate) => isStateCandidateForProject(mode, candidate.path, candidate.state, root));
             const broadSessionCandidates = [...new Map([
-                    ...listSessionIds(root).flatMap((sid) => findSessionOwnedStateCandidates(mode, sid, root)),
+                    ...findSessionOwnedStateCandidatesForSessions(mode, listSessionIds(root), root),
                     ...discoverAllRootSessionStateCandidates(mode, root),
                 ].map((candidate) => [candidate.path, candidate])).values()]
                 .filter((candidate) => isStateCandidateForMode(mode, candidate) &&
@@ -1628,7 +1634,7 @@ export const stateClearTool = {
                 isError: true
             };
         }
-    }
+    }),
 };
 // ============================================================================
 // state_list_active - List all active modes
@@ -2094,4 +2100,3 @@ export const stateTools = [
     stateGetStatusTool,
     stateMigrateNonGitTool,
 ];
-//# sourceMappingURL=state-tools.js.map

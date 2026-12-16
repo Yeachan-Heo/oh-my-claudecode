@@ -142,19 +142,24 @@ function getStateFilePath(projectRoot) {
 }
 /**
  * Read session state from file.
+ * Session ids come from the hook payload, so the sessions map has no prototype: an id such as
+ * __proto__ or constructor is an entry of its own, and a write never changes the prototype of the map.
  */
 function readSessionState(projectRoot) {
     const stateFile = getStateFilePath(projectRoot);
     try {
         if (existsSync(stateFile)) {
-            const content = readFileSync(stateFile, "utf-8");
-            return JSON.parse(content);
+            const state = JSON.parse(readFileSync(stateFile, "utf-8"));
+            const sessions = Object.assign(Object.create(null), state.sessions && typeof state.sessions === "object" && !Array.isArray(state.sessions)
+                ? state.sessions
+                : {});
+            return { ...state, sessions };
         }
     }
     catch {
         // Ignore read/parse errors
     }
-    return { sessions: {} };
+    return { sessions: Object.create(null) };
 }
 /**
  * Write session state to file.
@@ -174,7 +179,9 @@ function writeSessionState(projectRoot, state) {
  */
 export function getInjectedSkillPaths(sessionId, projectRoot) {
     const state = readSessionState(projectRoot);
-    const session = state.sessions[sessionId];
+    const session = Object.hasOwn(state.sessions, sessionId)
+        ? state.sessions[sessionId]
+        : undefined;
     if (!session)
         return [];
     // Check TTL
@@ -196,7 +203,9 @@ export function markSkillsInjected(sessionId, paths, projectRoot) {
         }
     }
     // Get existing paths for this session
-    const existing = state.sessions[sessionId]?.injectedPaths ?? [];
+    const existing = Object.hasOwn(state.sessions, sessionId)
+        ? (state.sessions[sessionId]?.injectedPaths ?? [])
+        : [];
     // Merge with new paths (dedupe)
     state.sessions[sessionId] = {
         injectedPaths: [...new Set([...existing, ...paths])],
@@ -459,4 +468,3 @@ export function matchSkillsForInjection(prompt, projectRoot, sessionId, options 
     matches.sort((a, b) => b.score - a.score);
     return matches.slice(0, maxResults);
 }
-//# sourceMappingURL=bridge.js.map

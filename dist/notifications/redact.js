@@ -329,4 +329,3 @@ function applyMasks(input, ranges) {
     }
     return out + input.slice(pos);
 }
-//# sourceMappingURL=redact.js.map

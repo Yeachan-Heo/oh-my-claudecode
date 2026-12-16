@@ -1,14 +1,5 @@
 // src/team/followup-planner.ts
 /**
- * Post-ralplan follow-up planner.
- *
- * Detects short follow-up requests after a ralplan cycle has completed
- * and an approved execution plan exists.  When all conditions are met,
- * the follow-up can bypass the ralplan gate and launch the approved
- * team / ralph execution directly.
- */
-import { readPlanningArtifacts, isPlanningComplete, readApprovedExecutionLaunchHint } from '../planning/artifacts.js';
-/**
  * Short team follow-up patterns.
  * Matches: "team", "team please", "team으로 해줘", "/team", "run team", etc.
  */
@@ -68,21 +59,3 @@ export function isApprovedExecutionFollowupShortcut(mode, text, context) {
         return isShortRalphFollowupRequest(text);
     return false;
 }
-/**
- * Resolve the full follow-up context for a short team follow-up.
- * Reads the approved plan and extracts the launch configuration.
- * Returns null when no approved plan is available.
- */
-export function resolveApprovedTeamFollowupContext(cwd, _task) {
-    const artifacts = readPlanningArtifacts(cwd);
-    if (!isPlanningComplete(artifacts))
-        return null;
-    const hint = readApprovedExecutionLaunchHint(cwd, 'team');
-    if (!hint)
-        return null;
-    return {
-        hint,
-        launchCommand: hint.command,
-    };
-}
-//# sourceMappingURL=followup-planner.js.map

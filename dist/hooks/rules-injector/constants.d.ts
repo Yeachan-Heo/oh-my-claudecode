@@ -23,4 +23,3 @@ export declare const GITHUB_INSTRUCTIONS_PATTERN: RegExp;
 export declare const RULE_EXTENSIONS: string[];
 /** Tools that trigger rule injection */
 export declare const TRACKED_TOOLS: string[];
-//# sourceMappingURL=constants.d.ts.map

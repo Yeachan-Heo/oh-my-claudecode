@@ -1,8 +1,10 @@
+/** @deprecated No replacement; removal in the next major. */
 export interface LayoutStabilizerOptions {
     sessionTarget: string;
     leaderPaneId: string;
     debounceMs?: number;
 }
+/** @deprecated No replacement; removal in the next major. */
 export declare class LayoutStabilizer {
     private pending;
     private running;
@@ -20,4 +22,3 @@ export declare class LayoutStabilizer {
     get isRunning(): boolean;
     private applyLayout;
 }
-//# sourceMappingURL=layout-stabilizer.d.ts.map

@@ -4,14 +4,12 @@
 
 ## Table of Contents
 1. [Notepad Wisdom System](#notepad-wisdom-system)
-2. [Delegation Categories](#delegation-categories)
-3. [Directory Diagnostics](#directory-diagnostics)
-4. [Dynamic Prompt Generation](#dynamic-prompt-generation)
-5. [Agent Templates](#agent-templates)
-6. [Autopilot](#autopilot)
-7. [lookout](#lookout)
-8. [Task List](#task-list)
-9. [Team Task Escalation Marker](#team-task-escalation-marker)
+2. [Directory Diagnostics](#directory-diagnostics)
+3. [Autopilot](#autopilot)
+4. [lookout](#lookout)
+5. [Task List](#task-list)
+6. [Team Task Escalation Marker](#team-task-escalation-marker)
+7. [Provider Session Slots and the Pool Hold](#provider-session-slots-and-the-pool-hold)
 
 ---
 
@@ -23,145 +21,6 @@ Plan-scoped knowledge capture for agents executing tasks. Each plan gets its own
 - **decisions.md**: Architectural choices and rationales
 - **issues.md**: Problems and blockers
 - **problems.md**: Technical debt and gotchas
-
-All entries are timestamped automatically.
-
-### Core Functions
-
-```typescript
-// Initialize notepad directory
-initPlanNotepad(planName: string, directory?: string): boolean
-
-// Add entries
-addLearning(planName: string, content: string, directory?: string): boolean
-addDecision(planName: string, content: string, directory?: string): boolean
-addIssue(planName: string, content: string, directory?: string): boolean
-addProblem(planName: string, content: string, directory?: string): boolean
-
-// Read wisdom
-readPlanWisdom(planName: string, directory?: string): PlanWisdom
-getWisdomSummary(planName: string, directory?: string): string
-```
-
-### Types
-
-```typescript
-export interface WisdomEntry {
-  timestamp: string;  // ISO 8601: "YYYY-MM-DD HH:MM:SS"
-  content: string;
-}
-
-export type WisdomCategory = 'learnings' | 'decisions' | 'issues' | 'problems';
-
-export interface PlanWisdom {
-  planName: string;
-  learnings: WisdomEntry[];
-  decisions: WisdomEntry[];
-  issues: WisdomEntry[];
-  problems: WisdomEntry[];
-}
-```
-
-### Usage Example
-
-```typescript
-import { initPlanNotepad, addLearning, readPlanWisdom } from '@/features/notepad-wisdom';
-
-// Initialize and record
-initPlanNotepad('api-v2-migration');
-addLearning('api-v2-migration', 'API routes use Express Router pattern in src/routes/');
-
-// Read back
-const wisdom = readPlanWisdom('api-v2-migration');
-console.log(wisdom.learnings[0].content);
-```
-
----
-
-## Delegation Categories
-
-Semantic task classification that automatically determines model tier, temperature, and thinking budget.
-
-### Available Categories
-
-| Category | Tier | Temp | Thinking | Use For |
-|----------|------|------|----------|---------|
-| `visual-engineering` | HIGH | 0.7 | high | UI/UX, frontend, design systems |
-| `ultrabrain` | HIGH | 0.3 | max | Complex reasoning, architecture, debugging |
-| `artistry` | MEDIUM | 0.9 | medium | Creative solutions, brainstorming |
-| `quick` | LOW | 0.1 | low | Simple lookups, basic operations |
-| `writing` | MEDIUM | 0.5 | medium | Documentation, technical writing |
-| `unspecified-low` | LOW | 0.1 | low | Default for simple tasks |
-| `unspecified-high` | HIGH | 0.5 | high | Default for complex tasks |
-
-### Core Functions
-
-```typescript
-// Resolve category configuration
-resolveCategory(category: DelegationCategory): ResolvedCategory
-
-// Auto-detect from prompt
-detectCategoryFromPrompt(taskPrompt: string): DelegationCategory | null
-
-// Get category with context
-getCategoryForTask(context: CategoryContext): ResolvedCategory
-
-// Enhance prompt with category guidance
-enhancePromptWithCategory(taskPrompt: string, category: DelegationCategory): string
-
-// Individual accessors
-getCategoryTier(category: DelegationCategory): ComplexityTier
-getCategoryTemperature(category: DelegationCategory): number
-getCategoryThinkingBudget(category: DelegationCategory): ThinkingBudget
-getCategoryThinkingBudgetTokens(category: DelegationCategory): number
-getCategoryPromptAppend(category: DelegationCategory): string
-```
-
-### Types
-
-```typescript
-export type DelegationCategory =
-  | 'visual-engineering'
-  | 'ultrabrain'
-  | 'artistry'
-  | 'quick'
-  | 'writing'
-  | 'unspecified-low'
-  | 'unspecified-high';
-
-export type ThinkingBudget = 'low' | 'medium' | 'high' | 'max';
-
-export interface ResolvedCategory {
-  category: DelegationCategory;
-  tier: ComplexityTier;
-  temperature: number;
-  thinkingBudget: ThinkingBudget;
-  description: string;
-  promptAppend?: string;
-}
-
-export interface CategoryContext {
-  taskPrompt: string;
-  agentType?: string;
-  explicitCategory?: DelegationCategory;
-  explicitTier?: ComplexityTier;
-}
-```
-
-### Usage Example
-
-```typescript
-import { getCategoryForTask, enhancePromptWithCategory } from '@/features/delegation-categories';
-
-const userRequest = 'Debug the race condition in payment processor';
-
-const resolved = getCategoryForTask({ taskPrompt: userRequest });
-// resolved.category === 'ultrabrain'
-// resolved.temperature === 0.3
-
-const enhancedPrompt = enhancePromptWithCategory(userRequest, resolved.category);
-// Adds: "Think deeply and systematically. Consider all edge cases..."
-```
 
 ---
 
@@ -211,96 +70,6 @@ if (!result.success) {
 
 console.log('Build quality check passed!');
 ```
-
----
-
-## Dynamic Prompt Generation
-
-Generate orchestrator prompts dynamically from agent metadata. Adding a new agent to `definitions.ts` automatically includes it in generated prompts.
-
-### Core Functions
-
-```typescript
-// Generate full orchestrator prompt
-generateOrchestratorPrompt(agents: AgentConfig[], options?: GeneratorOptions): string
-
-// Convert definitions to configs
-convertDefinitionsToConfigs(definitions: Record<string, {...}>): AgentConfig[]
-
-// Individual section builders
-buildHeader(): string
-buildAgentRegistry(agents: AgentConfig[]): string
-buildTriggerTable(agents: AgentConfig[]): string
-buildToolSelectionSection(agents: AgentConfig[]): string
-buildDelegationMatrix(agents: AgentConfig[]): string
-buildOrchestrationPrinciples(): string
-buildWorkflow(): string
-buildCriticalRules(): string
-buildCompletionChecklist(): string
-```
-
-### Types
-
-```typescript
-export interface GeneratorOptions {
-  includeAgents?: boolean;
-  includeTriggers?: boolean;
-  includeTools?: boolean;
-  includeDelegationTable?: boolean;
-  includePrinciples?: boolean;
-  includeWorkflow?: boolean;
-  includeRules?: boolean;
-  includeChecklist?: boolean;
-}
-```
-
-### Usage Example
-
-```typescript
-import { getAgentDefinitions } from '@/agents/definitions';
-import { generateOrchestratorPrompt, convertDefinitionsToConfigs } from '@/agents/prompt-generator';
-
-const definitions = getAgentDefinitions();
-const agents = convertDefinitionsToConfigs(definitions);
-const prompt = generateOrchestratorPrompt(agents);
-```
-
----
-
-## Agent Templates
-
-Standardized prompt structures for common task types.
-
-### Exploration Template
-
-For exploration, research, or search tasks.
-
-**Sections:**
-- **TASK**: What needs to be explored
-- **EXPECTED OUTCOME**: What the orchestrator expects back
-- **CONTEXT**: Background information
-- **MUST DO**: Required actions
-- **MUST NOT DO**: Constraints
-- **REQUIRED SKILLS**: Skills needed
-- **REQUIRED TOOLS**: Tools to use
-
-**Location:** `src/agents/templates/exploration-template.md`
-
-### Implementation Template
-
-For code implementation, refactoring, or modification tasks.
-
-**Sections:**
-- **TASK**: Implementation goal
-- **EXPECTED OUTCOME**: Deliverable
-- **CONTEXT**: Project background
-- **MUST DO**: Required actions
-- **MUST NOT DO**: Constraints
-- **REQUIRED SKILLS**: Skills needed
-- **REQUIRED TOOLS**: Tools to use
-- **VERIFICATION CHECKLIST**: Pre-completion checks
-
-**Location:** `src/agents/templates/implementation-template.md`
 
 ---
 
@@ -576,7 +345,7 @@ class LookoutError extends Error { exitCode: number } // exit 2 = scan error (fa
 ### Usage Example
 
 ```typescript
-import { scanLookout } from './features/index.js';
+import { scanLookout } from './features/lookout/index.js';
 
 const report = scanLookout({ repo: process.cwd(), brief: taskBriefText });
 if (report.summary.verdict === 'review-recommended') {
@@ -667,7 +436,7 @@ Optional environment variables to customize heavy-mode suppression in active tas
 
 - Script: `scripts/keyword-detector.mjs`
 - Config keys read: `taskSizeDetection.enabled`, `taskSizeDetection.suppressHeavyModesForSmallTasks`, `taskSizeDetection.smallWordLimit`, `taskSizeDetection.largeWordLimit`
-- See `HOOKS.md` [Task size: heavy-mode suppression](HOOKS.md#task-size-heavy-mode-suppression) for full behavior documentation
+- See `HOOKS.md` [Task size: heavy-mode suppression](JEV.md#task-size-heavy-mode-suppression) for full behavior documentation
 
 ## Jev Model Routing: Named Models
 
@@ -682,7 +451,7 @@ Optional switch for the active `model-routing` point (`OMC_JEV=model-routing:act
 ### Implementation
 
 - Script: `scripts/pre-tool-enforcer.mjs` (`recordModelRoutingShadow`)
-- See `HOOKS.md` [Model routing: what Jev sees and which calls are asked](HOOKS.md#model-routing-what-jev-sees-and-which-calls-are-asked) for the full behavior and the provider check
+- See [Model routing: what Jev sees and which calls are asked](JEV.md#model-routing-what-jev-sees-and-which-calls-are-asked) for the full behavior and the provider check
 
 ---
 
@@ -728,3 +497,30 @@ A worker that cannot go on with a team task can say so in the first line of its 
 
 - A transition to `completed` reads the marker from `result`; a transition to `failed` reads it from `error`. Each terminal transition replaces the field: a transition whose text has no valid marker clears an `escalation` an earlier transition recorded. Transitions to other statuses leave it unchanged.
 - The marker changes nothing else: the task still ends `completed` or `failed` and the claim is released as before.
+---
+
+## Provider Session Slots and the Pool Hold
+
+Machine-wide limit on concurrently running provider sessions, and the hold that keeps the pool blocked while a limit
+pause lasts (`scripts/provider/lib/slots.cjs`; state files under `<stateDir>/slots/`). Consumed by
+`scripts/provider/provider-slot-hold.cjs` (the pool holder), `provider-launch.cjs` and `provider-worker.cjs` (session
+starts), `provider-task.cjs` (read-only start check); operator documentation in
+[PROVIDER-WORKERS.md](./PROVIDER-WORKERS.md).
+
+### API
+
+- `sessionLimit(profile)`: the validated `profile.limits.maxSessions` (an integer from 1 to 1024), a `ProfileError` for anything else.
+- `acquireSlot(profile, env)`: takes a session slot for this process, waiting up to `profile.limits.slotWaitMs` for one to free.
+- `tryAcquireSlot(dir, limit, ownSlots?)`: one atomic take under the slot lock; null when the lock is busy, a live pause marker of another holder stands, or no slot is free.
+- `releaseSlot(file)`: removes the slot file when it belongs to this pid.
+- `holdSlots(dir, limit)`: takes and holds every free session slot for this process while it runs, the pool holder of a limit pause. The pause is claimed at the start and unmarked at the release; `take()` retries a claim the directory refused and throws while the marker does not stand, so the holder never holds slots without the pause being visible to regular takers; `release()` removes the marker and frees exactly the slots this holder took.
+- `claimPause(dir)`: publishes the pause marker of this holder (`.pause-<pid>` with `{ pid, ts, start }`, where `start` is the start identity of the holder's process, see the rules) under the slot lock, so a claim is serialized with every slot write and never lands inside an open critical section of a taker. Returns whether the write landed; when the lock does not come within a few passes, or a directory or an unwritable file sits at the predictable path, the claim is left to the retry of the holder's next pass (holdSlots re-claims on every take).
+- `pauseInForce(dir)`: read-only scan of the live pause markers (this pid, or a live holder whose start identity no read names another life of; the slot age limit judges only markers that name no identity); removes nothing.
+- `startIdentities(pids)`, `namesAnotherLife(record, current)`: the start identities of a set of pids read with one probe of the platform (null where an identity cannot be read), and the rule that judges a record by them (another life only when a read identity differs from the one the record names); the read-only start check of `provider-task` judges the slot files with the same two.
+
+### Rules
+
+- A live marker of another holder keeps every regular taker from a slot, also when a slot is free; the holder itself is exempt while its own marker stands, so the pool stays held between the holder's refill passes.
+- Markers of dead holders, of holders past the age limit that name no identity, and of holders whose start names another life of their pid are cleaned up by the next taker: every marker is validated on its own freshly read content at cleanup time, so the pool unlocks itself after a holder that died without its release, and the live set a taker reads back is scanned after that cleanup, so a marker published while the taker read the directory refuses it instead of being missed.
+- A marker or a slot file may name the start identity of its process (field 22 of `/proc/<pid>/stat` on Linux, the start time `ps` reports on macOS, the .NET start time ticks on Windows; null where no identity is readable): it stands until an identity read at the named pid names another start, so a recycled pid neither keeps a dead pause in force nor inherits the exemption of its previous life, and a slot of a recycled pid frees the capacity again. An identity the reader cannot read back (a probe that fails or times out, a procfs that hides the pid) proves nothing: the record is then judged by the pid alone, so a failed probe never deletes the marker of a live holder or frees the slot of a live session. A scan reads the identities of all records it judges with one probe of the platform (`startIdentities`), so the critical section under the slot lock stays within a few probe timeouts however many slots stand. Records without the field, from an older writer or a host where no identity is readable, are judged by the pid alone, and only they by the slot age limit: a record that names the start of its owner stands as long as the owner lives in that life, however old it is, so a pause held for weeks (the weekly pause the guard extends at successive resets) does not age out under a holder that keeps running.
+- The holder command (`provider-slot-hold`) is in the default blocked commands of the worker Bash guard (`guard.blockedCommands`), so a worker cannot run the holder and keep the pool blocked with a live stdin.

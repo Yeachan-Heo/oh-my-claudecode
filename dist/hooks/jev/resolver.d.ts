@@ -90,4 +90,3 @@ export declare function rotateJevLog(path: string, maxBytes: number, now?: Date)
  */
 export declare function comparableHeuristic(value: unknown, questions: JevQuestions): string | number | boolean | null;
 export declare function resolveJudgment<T>(resolveJudgmentArgs: ResolveJudgmentArgs<T>): Promise<ResolveResult<T>>;
-//# sourceMappingURL=resolver.d.ts.map

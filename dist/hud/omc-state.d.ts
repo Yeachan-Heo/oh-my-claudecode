@@ -6,6 +6,7 @@
  */
 import type { RalphStateForHud, PrdStateForHud } from './types.js';
 import type { AutopilotStateForHud } from './elements/autopilot.js';
+import { type JevLiveState } from '../hooks/jev/live-state.js';
 /**
  * Read Ralph Loop state for HUD display.
  * Returns null if no state file exists or on error.
@@ -37,5 +38,10 @@ export declare function isAnyModeActive(directory: string, sessionId?: string): 
  * Get active skill names for display
  */
 export declare function getActiveSkills(directory: string, sessionId?: string): string[];
+/**
+ * The Jev state for the HUD, read the way `omc jev status` reads it: the environment (settings env block included),
+ * the points and, only while a point runs, the breaker file. Null while no judgment point runs. Never throws: a failed
+ * read shows nothing. `settings` is the settings.json object the HUD has already read; without it the file is read here.
+ */
+export declare function readJevStateForHud(processEnv?: NodeJS.ProcessEnv, now?: number, settings?: unknown): JevLiveState | null;
 export type { AutopilotStateForHud } from './elements/autopilot.js';
-//# sourceMappingURL=omc-state.d.ts.map

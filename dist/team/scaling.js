@@ -1989,11 +1989,19 @@ export async function scaleDownOwned(teamName, cwd, options = {}, env = process.
         };
     });
 }
-/** Public scale facade; the owned algorithm applies the recovery exclusion under its existing lock. */
+/**
+ * Public scale facade; the owned algorithm applies the recovery exclusion under its existing lock.
+ *
+ * @deprecated No replacement; removal in the next major.
+ */
 export async function scaleUp(teamName, count, agentType, tasks, cwd, env = process.env) {
     return scaleUpOwned(teamName, count, agentType, tasks, cwd, env);
 }
-/** Public scale-down facade; force and drain behavior are delegated unchanged. */
+/**
+ * Public scale-down facade; force and drain behavior are delegated unchanged.
+ *
+ * @deprecated No replacement; removal in the next major.
+ */
 export async function scaleDown(teamName, cwd, options = {}, env = process.env) {
     return scaleDownOwned(teamName, cwd, options, env);
 }
@@ -2004,4 +2012,3 @@ export function resolveWorkerReadyTimeoutMs(env) {
         return parsed;
     return 45_000;
 }
-//# sourceMappingURL=scaling.js.map

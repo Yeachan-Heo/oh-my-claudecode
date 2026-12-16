@@ -22,4 +22,3 @@ export const AGENTS_FILENAME = 'AGENTS.md';
 export const CONTEXT_FILENAMES = [README_FILENAME, AGENTS_FILENAME];
 /** Tools that trigger context file injection */
 export const TRACKED_TOOLS = ['read', 'write', 'edit', 'multiedit'];
-//# sourceMappingURL=constants.js.map

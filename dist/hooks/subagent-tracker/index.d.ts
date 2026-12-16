@@ -306,4 +306,3 @@ export declare function handleSubagentStop(input: SubagentStopInput): Promise<Ho
  * Clear all tracking state (for testing or cleanup)
  */
 export declare function clearTrackingState(directory: string, sessionId?: string): void;
-//# sourceMappingURL=index.d.ts.map

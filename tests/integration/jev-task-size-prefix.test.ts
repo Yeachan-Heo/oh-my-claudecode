@@ -18,9 +18,9 @@ const RALPH_INVOCATION = "[MAGIC KEYWORD: RALPH]";
 // Prompts the tests below expect to lose ralph with the variable set; the
 // control test checks that keyword detection finds ralph in each of them.
 const PROMPTS_WITH_RALPH = [
-  "quick: use ralph to fix this",
-  "only: use ralph to fix this",
-  "simple: use ralph to fix this",
+  "quick: use ralph to fix this in src/app.ts",
+  "only: use ralph to fix this in src/app.ts",
+  "simple: use ralph to fix this in src/app.ts",
 ];
 
 /**
@@ -181,13 +181,13 @@ describe("keyword-detector.mjs: OMC_JEV_TASK_SIZE_PREFIX_WINS", () => {
 
     it("a classifier size prefix does not drop ralph when Jev's small has a confidence below 0.9", async () => {
       confidence = 0.5;
-      expectKept(await run("quick: use ralph to fix this"));
+      expectKept(await run("quick: use ralph to fix this in src/app.ts"));
       expectJevAnswered();
     });
 
     it("OMC_JEV_TASK_SIZE_PREFIX_WINS=0 is the same as unset", async () => {
       choice = "medium";
-      expectKept(await run("quick: use ralph to fix this", { OMC_JEV_TASK_SIZE_PREFIX_WINS: "0" }));
+      expectKept(await run("quick: use ralph to fix this in src/app.ts", { OMC_JEV_TASK_SIZE_PREFIX_WINS: "0" }));
       expectJevAnswered();
     });
   });
@@ -197,48 +197,48 @@ describe("keyword-detector.mjs: OMC_JEV_TASK_SIZE_PREFIX_WINS", () => {
 
     it.each(["medium", "large"])("a classifier size prefix drops ralph when Jev answers %s", async (size) => {
       choice = size;
-      expect(await run("quick: use ralph to fix this", PREFIX_WINS)).toEqual(SUPPRESSED);
+      expect(await run("quick: use ralph to fix this in src/app.ts", PREFIX_WINS)).toEqual(SUPPRESSED);
       expectJevAnswered();
     });
 
     it("a classifier size prefix drops ralph when Jev's small has a confidence below 0.9", async () => {
       confidence = 0.5;
-      expect(await run("only: use ralph to fix this", PREFIX_WINS)).toEqual(SUPPRESSED);
+      expect(await run("only: use ralph to fix this in src/app.ts", PREFIX_WINS)).toEqual(SUPPRESSED);
     });
 
     it("accepts true as well as 1", async () => {
       choice = "medium";
-      expect(await run("simple: use ralph to fix this", { OMC_JEV_TASK_SIZE_PREFIX_WINS: "true" })).toEqual(SUPPRESSED);
+      expect(await run("simple: use ralph to fix this in src/app.ts", { OMC_JEV_TASK_SIZE_PREFIX_WINS: "true" })).toEqual(SUPPRESSED);
     });
 
     it("a prefix the classifier does not know still needs Jev small with confidence >= 0.9", async () => {
       choice = "medium";
-      expectKept(await run("urgent: use ralph to fix this", PREFIX_WINS));
+      expectKept(await run("urgent: use ralph to fix this in src/app.ts", PREFIX_WINS));
       expectJevAnswered();
     });
 
     it("does not keep a slash command after the start of the prompt on its own", async () => {
       choice = "medium";
-      expect(await run("quick: fix the typo and run /ralph now", PREFIX_WINS)).toEqual(SUPPRESSED);
+      expect(await run("quick: fix the typo in src/app.ts and run /ralph now", PREFIX_WINS)).toEqual(SUPPRESSED);
       expectJevAnswered();
     });
 
     it("drops nothing when the Jev call degrades", async () => {
       status = 500;
-      expectKept(await run("quick: use ralph to fix this", PREFIX_WINS));
+      expectKept(await run("quick: use ralph to fix this in src/app.ts", PREFIX_WINS));
       expect(taskSizeRequests).toBe(1);
       expect(taskSizeModes()).toEqual(["degraded"]);
     });
 
     it("drops nothing in shadow mode", async () => {
       choice = "medium";
-      expectKept(await run("quick: use ralph to fix this", { ...PREFIX_WINS, OMC_JEV: "task-size" }));
+      expectKept(await run("quick: use ralph to fix this in src/app.ts", { ...PREFIX_WINS, OMC_JEV: "task-size" }));
       // The shadow resolver is detached: wait for its line before the workspace is removed.
       await waitFor(() => expect(taskSizeModes()).toEqual(["shadow"]), { timeout: 10000, interval: 50 });
     });
 
     it("drops nothing when the task-size point is not opted in", async () => {
-      expectKept(await run("quick: use ralph to fix this", { ...PREFIX_WINS, OMC_JEV: "" }));
+      expectKept(await run("quick: use ralph to fix this in src/app.ts", { ...PREFIX_WINS, OMC_JEV: "" }));
       expect(taskSizeRequests).toBe(0);
     });
 
@@ -246,7 +246,7 @@ describe("keyword-detector.mjs: OMC_JEV_TASK_SIZE_PREFIX_WINS", () => {
       choice = "medium";
       mkdirSync(join(cwd, ".claude"), { recursive: true });
       writeFileSync(join(cwd, ".claude", "omc.jsonc"), JSON.stringify({ taskSizeDetection: { suppressHeavyModesForSmallTasks: false } }));
-      expectKept(await run("quick: use ralph to fix this", PREFIX_WINS));
+      expectKept(await run("quick: use ralph to fix this in src/app.ts", PREFIX_WINS));
       expectJevAnswered();
     });
   });
@@ -254,7 +254,7 @@ describe("keyword-detector.mjs: OMC_JEV_TASK_SIZE_PREFIX_WINS", () => {
   describe("with OMC_JEV_TASK_SIZE_PREFIX_WINS=1 and OMC_JEV_TASK_SIZE_NOTICE=1", () => {
     it("names the size prefix as the reason when it won over a medium answer", async () => {
       choice = "medium";
-      const output = await run("quick: use ralph to fix this", { OMC_JEV_TASK_SIZE_PREFIX_WINS: "1", OMC_JEV_TASK_SIZE_NOTICE: "1" });
+      const output = await run("quick: use ralph to fix this in src/app.ts", { OMC_JEV_TASK_SIZE_PREFIX_WINS: "1", OMC_JEV_TASK_SIZE_NOTICE: "1" });
       const context = output.hookSpecificOutput?.additionalContext ?? "";
       expect(context).toContain("[TASK-SIZE: SMALL] Heavy orchestration mode(s) suppressed: ralph.");
       expect(context).toContain('Reason: size prefix "quick:" (Jev active-mode classification: medium, confidence 0.99)');

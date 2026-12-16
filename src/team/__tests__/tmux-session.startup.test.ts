@@ -419,26 +419,32 @@ async function acceptedContext(provider: StartupPaneContext['provider']): Promis
   return { ownership: ownership(), attempt, provider };
 }
 
-async function markProviderExited(attempt: WorkerLaunchAttempt): Promise<void> {
+const providerProcessIdentity = {
+  pid: 999_999,
+  process_start_identity: process.platform === 'darwin' ? 'darwin:1:0' : `${process.platform}:1`,
+  process_group_id: 999_999,
+};
+
+async function markProviderStarted(attempt: WorkerLaunchAttempt): Promise<Record<string, unknown>> {
   const expected = JSON.parse(await readFile(attempt.expectedPath, 'utf8')) as Record<string, unknown>;
-  const processIdentity = {
-    pid: 999_999,
-    process_start_identity: process.platform === 'darwin' ? 'darwin:1:0' : `${process.platform}:1`,
-    process_group_id: 999_999,
-  };
   await writeFile(attempt.startedPath, JSON.stringify({
     ...expected,
     kind: 'worker_launch_provider_started',
-    ...processIdentity,
+    ...providerProcessIdentity,
     written_at: new Date().toISOString(),
   }));
+  return expected;
+}
+
+async function markProviderExited(attempt: WorkerLaunchAttempt): Promise<void> {
+  const expected = await markProviderStarted(attempt);
   await writeFile(`${attempt.startedPath}.terminal`, JSON.stringify({
     ...expected,
     kind: 'worker_launch_provider_terminal',
     outcome: 'exit',
     cleanup_verified: true,
     child_reaped: true,
-    ...processIdentity,
+    ...providerProcessIdentity,
     written_at: new Date().toISOString(),
   }));
 }
@@ -722,6 +728,52 @@ describe('worker pane startup safety', () => {
       .toBeLessThan(tmuxState.args.findIndex(args => args.at(-1) === 'Read inbox.md, execute now.'));
     expect(tmuxState.args.filter(args => args[0] === 'send-keys' && args.at(-1) === 'Enter')).toHaveLength(3);
     expect(tmuxState.args.some(args => args[0] === 'send-keys' && args.at(-1) === 'C-m')).toBe(false);
+  });
+
+  strictTmuxIt('refuses the Codex 0.177.3 resume picker without choosing a folder or delivering task text (#5324)', async () => {
+    const context = await acceptedContext('codex');
+    const picker = readFileSync(
+      join(dirname(fileURLToPath(import.meta.url)), 'fixtures', 'pane-frames', 'codex', '0.177.3', 'resume-picker.txt'),
+      'utf8',
+    );
+
+    tmuxState.args = [];
+    tmuxState.captures = [picker];
+    await expect(waitForStartupPaneReady(context, { timeoutMs: 3_000, pollIntervalMs: 1, attemptAlreadyFenced: true }))
+      .resolves.toEqual({ ok: false, reason: 'codex_resume_picker_active' });
+    expect(tmuxState.args.some(args => args.includes('send-keys'))).toBe(false);
+
+    tmuxState.args = [];
+    tmuxState.captures = [picker];
+    await expect(deliverStartupInbox(context, 'List files and report the result.')).resolves.toEqual({
+      ok: false,
+      reason: 'codex_resume_picker_active',
+    });
+    expect(tmuxState.args.some(args => args.includes('send-keys'))).toBe(false);
+  });
+
+  strictTmuxIt('refuses the resume picker when it appears after readiness check but before submission', async () => {
+    const context = await acceptedContext('codex');
+    const idle = readFileSync(
+      join(dirname(fileURLToPath(import.meta.url)), 'fixtures', 'pane-frames', 'codex', '0.177.3', 'idle.txt'),
+      'utf8',
+    );
+    const picker = readFileSync(
+      join(dirname(fileURLToPath(import.meta.url)), 'fixtures', 'pane-frames', 'codex', '0.177.3', 'resume-picker.txt'),
+      'utf8',
+    );
+
+    // Pane is ready initially (returns idle prompt), but picker appears before
+    // the message is sent. This tests the preInputBlockReason path in
+    // deliverStartupInbox, which calls startupPaneSubmitBlockReason after
+    // confirming readiness but before sending text.
+    tmuxState.args = [];
+    tmuxState.captures = [idle, picker];
+    await expect(deliverStartupInbox(context, 'List files and report the result.')).resolves.toEqual({
+      ok: false,
+      reason: 'codex_resume_picker_active',
+    });
+    expect(tmuxState.args.some(args => args.includes('send-keys'))).toBe(false);
   });
 
   strictTmuxIt('refuses Codex folder trust without selecting trust or delivering task text', async () => {
@@ -1801,6 +1853,55 @@ describe('worker pane startup safety', () => {
     },
   );
 
+  strictTmuxIt('probes a blank grok pane as busy while its provider process runs', async () => {
+    const context = await acceptedContext('grok');
+    await markProviderStarted(context.attempt);
+    tmuxState.captures = [''];
+
+    await expect(probeStartupPaneActivity(context)).resolves.toBe('busy');
+    expect(tmuxState.args.some(args => args[0] === 'send-keys')).toBe(false);
+  });
+
+  strictTmuxIt('keeps busy grace for a running grok provider while its pane is in copy mode', async () => {
+    const context = await acceptedContext('grok');
+    await markProviderStarted(context.attempt);
+    tmuxState.paneMode = '1\n';
+
+    await expect(probeStartupPaneActivity(context)).resolves.toBe('busy');
+    expect(tmuxState.args.some(args => args[0] === 'capture-pane')).toBe(false);
+    expect(tmuxState.args.some(args => args[0] === 'send-keys')).toBe(false);
+  });
+
+  strictTmuxIt('does not grant busy grace to a grok pane in copy mode without a running provider', async () => {
+    const context = await acceptedContext('grok');
+    tmuxState.paneMode = '1\n';
+
+    await expect(probeStartupPaneActivity(context)).resolves.toBe('unknown');
+  });
+
+  strictTmuxIt('reports a blank grok pane as dead once its provider process exited', async () => {
+    const context = await acceptedContext('grok');
+    await markProviderExited(context.attempt);
+    tmuxState.captures = [''];
+
+    await expect(probeStartupPaneActivity(context)).resolves.toBe('dead');
+  });
+
+  strictTmuxIt('does not probe a blank grok pane as busy without a running provider process', async () => {
+    const context = await acceptedContext('grok');
+    tmuxState.captures = [''];
+
+    await expect(probeStartupPaneActivity(context)).resolves.toBe('unknown');
+  });
+
+  strictTmuxIt('does not grant busy grace to a running grok provider held at a trust prompt', async () => {
+    const context = await acceptedContext('grok');
+    await markProviderStarted(context.attempt);
+    tmuxState.captures = ['Do you trust the contents of this directory?\n› 1. Yes, continue\n  2. No, quit\n'];
+
+    await expect(probeStartupPaneActivity(context)).resolves.toBe('idle');
+  });
+
   strictTmuxIt('does not retry Enter for unrelated pane text', async () => {
     const context = await acceptedContext('claude');
     tmuxState.captures = ['❯ unrelated text\n'];
@@ -1977,6 +2078,40 @@ describe('worker pane startup safety', () => {
         expect(descendantAliveAtKill).toBe(killed ? true : undefined);
         expect(isAlive(descendantPid)).toBe(true);
       }
+    }, 30_000);
+
+    strictTmuxIt.each([
+      ['names a known error of a provider that exits before it reports started', 'current', /^worker_start_provider_failed:worker-1:%2:\S+ provider_error=grok_not_signed_in$/],
+      ['names no error printed after an older attempt\'s launch command', 'older', /^worker_start_provider_failed:worker-1:%2:\S+$/],
+    ] as const)('%s', async (_title, launchLine, expectedEnding) => {
+      cwd = await createFixture('omc-startup-provider-error-');
+      process.env.OMC_TEAM_START_ACK_TIMEOUT_MS = '50';
+      processMocks.isProcessIdentityLive.mockResolvedValue('dead');
+      await startPane();
+      tmuxState.paneRoots = [{ pid: paneRoot!.pid!, dead: false }, { pid: paneRoot!.pid!, dead: false }, { pid: paneRoot!.pid!, dead: true }];
+      tmuxState.afterEnter = async attempt => {
+        await markProviderExited(attempt);
+        // The pane echoes the command actually typed for this attempt, which names its attempt id.
+        const typed = String(tmuxState.args.filter(args => args[0] === 'send-keys' && args.includes('-l')).at(-1)?.at(-1) ?? '');
+        expect(typed).toContain(attempt.attempt_id);
+        const shown = launchLine === 'current' ? typed : typed.replaceAll(attempt.attempt_id, randomUUID());
+        tmuxState.captures = [`$ ${shown}\nError: Not signed in. To authenticate without a browser, run:\n  grok login --device-code\n$`];
+      };
+      tmuxState.onKillPane = () => undefined; // the fake reports the pane dead once it is killed
+
+      await expect(spawnOwnedWorkerInPane('startup:0', ownership('%2'), {
+        teamName: 'startup-team',
+        workerName: 'worker-1',
+        instanceId: randomUUID(),
+        envVars: {},
+        launchArgs: ['--version'],
+        launchBinary: '/usr/bin/grok',
+        cwd,
+        provider: 'grok',
+        launchBootstrapPath: '/runtime-cli.js',
+        launchStateCwd: cwd,
+        launchContext: { kind: 'initial' },
+      })).rejects.toThrow(expectedEnding);
     }, 30_000);
   });
 

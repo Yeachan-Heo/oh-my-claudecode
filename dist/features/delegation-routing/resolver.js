@@ -139,4 +139,3 @@ export function parseFallbackChain(fallback) {
     })
         .filter((item) => item !== null);
 }
-//# sourceMappingURL=resolver.js.map

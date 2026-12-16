@@ -126,4 +126,3 @@ export declare function isNonClaudeProvider(): boolean;
  * OMC routing, not proof that every delegated agent should drop its model.
  */
 export declare function shouldAutoForceInherit(): boolean;
-//# sourceMappingURL=models.d.ts.map

@@ -17,4 +17,3 @@ export declare function renderTodos(todos: TodoItem[]): string | null;
  * Format: todos:2/5 (working: Implementing feature)
  */
 export declare function renderTodosWithCurrent(todos: TodoItem[]): string | null;
-//# sourceMappingURL=todos.d.ts.map

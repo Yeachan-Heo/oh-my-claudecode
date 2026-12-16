@@ -70,6 +70,13 @@ async function writeState(sid: string, extra: Record<string, unknown> = {}): Pro
   return root;
 }
 
+async function writeToolError(sid: string, toolError: Record<string, unknown>): Promise<void> {
+  const root = await stateRoot();
+  const dir = path.join(root, "state", "sessions", sid);
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, "last-tool-error-state.json"), JSON.stringify(toolError));
+}
+
 function readState(root: string, sid: string): Record<string, unknown> {
   return JSON.parse(fs.readFileSync(path.join(root, "state", "sessions", sid, "ultragoal-state.json"), "utf8"));
 }
@@ -390,5 +397,30 @@ describe("persistent-mode Stop rows and the provider process", () => {
     expect(state.reinforcement_count).toBe(8);
     expect("stopProgress" in state).toBe(false);
     expect(journalRows(sid)).toEqual([]);
+  });
+});
+
+describe("persistent-mode Stop progress with tool errors", () => {
+  it("includes tool error retry guidance in the reason when a tool error is recorded", async () => {
+    const sid = "tool-error-guidance";
+    const root = await writeState(sid, { max_reinforcements: 50 });
+    const toolErrorTime = new Date().toISOString();
+    await writeToolError(sid, {
+      timestamp: toolErrorTime,
+      tool_name: "test-tool",
+      error: "Connection failed",
+      retry_count: 1,
+    });
+    // Run the hook with OMC_JEV_STOP_PROGRESS and check that it returns a block decision
+    // with tool error guidance in the reason
+    const r = runHook({ OMC_JEV_STOP_PROGRESS: "1" }, sid, { transcript_path: writeTranscript(sid) });
+    expect(r.status).toBe(0);
+    const o = json(r);
+    // The hook returns a decision with reason (not continue)
+    expect(o.decision).toBe("block");
+    // The reason should include the tool error retry guidance
+    expect(String(o.reason ?? "")).toMatch(/\[TOOL ERROR - RETRY REQUIRED\]/);
+    expect(String(o.reason ?? "")).toMatch(/test-tool/);
+    expect(String(o.reason ?? "")).toMatch(/Connection failed/);
   });
 });

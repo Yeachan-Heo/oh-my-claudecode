@@ -4,15 +4,15 @@ import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { allCommands, bashBlocks, blockOf, codeOf, commands, GUIDE_CALL, GUIDE_GUARD, locatorLine, ROOT, runBlock, runCommand, SCRIPT, scriptSection, scriptText, skillAndGuide, skillText } from './helpers/omc-doctor-cache-fixture.js';
+import { allCommands, bashBlocks, blockOf, codeOf, commands, GUIDE_CALL, GUIDE_GUARD, locateScript, locatorLine, ROOT, runBlock, runCommand, runnable, SCRIPT, scriptSection, scriptText, skillAndGuide, skillText } from './helpers/omc-doctor-cache-fixture.js';
 import { copyPluginSyncPayload } from '../installer/index.js';
 import { versionCommand } from './helpers/omc-doctor-step1.js';
 
 // The checks of the omc-doctor skill that read the plugin installation are the commands of one script that ships with
-// the plugin (scripts/omc-doctor.mjs), and the skill calls them through one locator line. This file keeps that
-// structure: the skill holds no code of the checks, every call uses the same locator, and the script defines each helper
-// once. It also runs the locator through real bash: a missing file, an empty or wrong root, the second of two roots, a
-// path with a space or with backslashes.
+// the plugin (scripts/omc-doctor.mjs), and the skill calls them through one locator line that sources locate.sh. This file
+// keeps that structure: the skill holds no code of the checks, every call uses the same locator, and the script defines
+// each helper once. It also runs the locator through real bash: a missing file, an empty or wrong root, the second of two
+// roots, a path with a space or with backslashes.
 const posix = process.platform !== 'win32';
 
 describe('omc-doctor: the skill calls the script through one locator, and holds no code of the checks', () => {
@@ -27,44 +27,46 @@ describe('omc-doctor: the skill calls the script through one locator, and holds 
     }
   });
 
-  // The one inline program left in the skill asks npm for its global root, and only inside the locator line: node runs
-  // npm with a limit, because the plain command has none (and `timeout` of the shell is not on every system).
+  // Copied blocks need the same bounded lookup before they can source either helper.
   test('the only inline program of the skill is the global package lookup of the locator, and it has a time limit', () => {
-    const inline = skillText.split('\n').filter((line) => /\bnode -[pe]\b/.test(line));
-    // The locator line of the six blocks that run the commands, and of the Guide block.
-    expect(inline).toHaveLength(7);
-    for (const line of inline) expect(line).toBe(locatorLine);
-    expect(locatorLine).toContain('spawnSync("npm root -g",');
-    expect(locatorLine).toContain('timeout:5000');
-    expect(locatorLine).not.toMatch(/\$\(npm /);
+    const lookup = locateScript.match(/node -p '[^']+'/g) ?? [];
+    expect(lookup).toHaveLength(1);
+    const program = lookup.join('');
+    expect(skillText.split(program)).toHaveLength(14); // Eight script blocks and five config blocks.
+    for (const text of [skillText, locateScript]) {
+      expect(text.replaceAll(program, '')).not.toMatch(/\bnode -[pe]\b|\$\(npm /);
+    }
+    expect(locateScript).toContain('spawnSync("npm root -g",');
+    expect(locateScript).toContain('timeout:5000');
+    expect(locateScript).not.toMatch(/\$\(npm /);
   });
 
   test('the locator line is one text, in every shell block that runs the script, before the first call', () => {
     expect(locatorLine).not.toBe('');
-    const withLocator = bashBlocks().filter((block) => block.split('\n').some((line) => line.startsWith('S=; ')));
+    const withLocator = bashBlocks().filter((block) => block.split('\n').includes(locatorLine));
     const callers = bashBlocks().filter((block) => block.includes('node "$S" '));
     expect(withLocator).toEqual(callers);
-    // Six blocks run the seven commands (Step 1 and its npm line share one block), and the Guide block prints a section.
-    expect(callers).toHaveLength(7);
+    // Seven blocks run the eight commands (Step 1 and its npm line share one block), and the Guide block prints a section.
+    expect(callers).toHaveLength(8);
     for (const block of callers) {
       const lines = block.split('\n');
-      expect(lines.filter((line) => line.startsWith('S=; '))).toEqual([locatorLine]);
+      expect(lines.filter((line) => line === locatorLine)).toEqual([locatorLine]);
       expect(lines.indexOf(locatorLine)).toBeLessThan(lines.findIndex((line) => line.startsWith('node "$S" ')));
     }
-    // CLAUDE_PLUGIN_ROOT first (the skill was loaded from that plugin, so its script matches the text), then OMC_PLUGIN_ROOT,
-    // then the global npm package, which npm is asked for only when neither variable has the file.
-    expect(locatorLine.indexOf('CLAUDE_PLUGIN_ROOT')).toBeLessThan(locatorLine.indexOf('OMC_PLUGIN_ROOT'));
-    expect(locatorLine.indexOf('OMC_PLUGIN_ROOT')).toBeLessThan(locatorLine.indexOf('npm root -g'));
-    expect(locatorLine.indexOf('done;')).toBeLessThan(locatorLine.indexOf('npm root -g'));
-    expect(locatorLine).toContain('/oh-my-claude-sisyphus');
-    // The first variable is the exact token the host substitutes in a skill and the compact shim of the installer names.
+    // The plugin root the host gives is the first argument, then OMC_PLUGIN_ROOT, then the global npm package, which npm
+    // is asked for only when neither variable has the file.
     expect(locatorLine).toContain('"${CLAUDE_PLUGIN_ROOT}"');
-    expect(locatorLine).toContain('scripts/omc-doctor.mjs');
-    expect(locatorLine).toContain('omc-doctor: plugin files not found');
-    expect(locatorLine).toContain('exit 1');
+    const locateCode = locateScript.split('\n').filter((line) => !line.startsWith('#')).join('\n');
+    expect(locateCode.indexOf('"$1"')).toBeLessThan(locateCode.indexOf('OMC_PLUGIN_ROOT'));
+    expect(locateCode.indexOf('OMC_PLUGIN_ROOT')).toBeLessThan(locateCode.indexOf('npm root -g'));
+    expect(locateCode.indexOf('done;')).toBeLessThan(locateCode.indexOf('npm root -g'));
+    expect(locateScript).toContain('/oh-my-claude-sisyphus');
+    expect(locateScript).toContain('scripts/omc-doctor.mjs');
+    expect(locateScript).toContain('omc-doctor: plugin files not found');
+    expect(locateScript).toContain('exit 1');
   });
 
-  test('each of the seven commands is called once, and the script knows every command the skill calls', () => {
+  test('each of the eight commands is called once, and the script knows every command the skill calls', () => {
     const called = [...skillText.matchAll(/^node "\$S" ([a-z0-9-]+)$/gm)].map((match) => match[1]);
     expect([...called].sort()).toEqual([...allCommands].sort());
     const dispatch = scriptSection('dispatch');
@@ -396,12 +398,15 @@ describe('omc-doctor: the script runs from a directory whose path has spaces', {
 // of ci.yml that runs the path-handling tests on Windows. The same remark came back for every new file of this skill.
 const ciFile = fileURLToPath(new URL('../../.github/workflows/ci.yml', import.meta.url));
 describe.skipIf(!existsSync(ciFile))('omc-doctor: the test files run in the Windows path-handling step of ci.yml', () => {
-  test('every omc-doctor test file of src/__tests__ is listed in that step', () => {
+  test('the step selects the omc-doctor test files of src/__tests__ by the omc-doctor- prefix', () => {
     const step = readFileSync(ciFile, 'utf8').split(/\n\s*- name: /).find((block) => block.startsWith('Run Windows path-handling tests')) ?? '';
     expect(step).not.toBe('');
     const files = readdirSync(fileURLToPath(new URL('.', import.meta.url))).filter((name) => /^omc-doctor-.*\.test\.ts$/.test(name));
     expect(files.length).toBeGreaterThan(20);
-    expect(files.filter((name) => !step.includes(`src/__tests__/${name}`))).toEqual([]);
+    // Vitest matches a path argument as a substring, so the step's omc-doctor- argument must select every file.
+    const filter = step.split(/\s+/).find((word) => word.startsWith('src/__tests__/omc-doctor-')) ?? '';
+    expect(filter).not.toBe('');
+    expect(files.filter((name) => !`src/__tests__/${name}`.includes(filter))).toEqual([]);
   });
 });
 
@@ -413,7 +418,7 @@ describe('omc-doctor: a backup never replaces or nests into an earlier one', { t
   // The legacy-content block: its definitions (what the model runs) and its template calls (the commented lines the
   // model uncomments after the guards and the user's consent).
   const legacy = bashBlocks().filter((block) => block.includes('# Never rm -rf here'));
-  const lines = legacy[0]?.split('\n') ?? [];
+  const lines = runnable(legacy[0] ?? '').split('\n');
   const defs = lines.filter((line) => line && !line.startsWith('#')).join('\n');
   const templates = lines.filter((line) => /^# (K|mv) /.test(line)).map((line) => line.slice(2));
   const wholeRoots = templates.filter((line) => !/[.]md\b/.test(line)).join('\n');

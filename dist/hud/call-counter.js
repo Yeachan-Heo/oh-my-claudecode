@@ -232,4 +232,3 @@ export function countTranscriptCalls(transcriptPath, statePath, maxBytesPerRun =
             closeSync(fd);
     }
 }
-//# sourceMappingURL=call-counter.js.map

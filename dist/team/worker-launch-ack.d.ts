@@ -211,7 +211,7 @@ export declare function retireAndCleanupCurrentWorkerLaunchAttempt(attempt: Work
  * authority to delete the provider tree or pane resources. Callers must retain
  * `terminateWorkerLaunchProvider` for creation-bound cleanup.
  */
-export declare function observeWorkerLaunchProvider(attempt: WorkerLaunchAttempt): Promise<'alive' | 'dead' | 'unknown'>;
+export declare function observeWorkerLaunchProvider(attempt: WorkerLaunchAttempt, deadlineAt?: number): Promise<'alive' | 'dead' | 'unknown'>;
 export declare function terminateWorkerLaunchProvider(attempt: WorkerLaunchAttempt, timeoutMs?: number): Promise<boolean>;
 export declare function awaitWorkerLaunchProviderStarted(attempt: WorkerLaunchAttempt, options?: {
     timeoutMs?: number;
@@ -223,7 +223,6 @@ export declare function buildWindowsSupervisorInvocation(spec: WorkerLaunchBoots
 export declare function isWindowsBatchProvider(command: string): boolean;
 /** The quoted line for a cmd-hosted provider; throws when cmd could not carry it intact. */
 export declare function buildWindowsBatchProviderLine(providerArgv: readonly string[]): string;
-export declare function quoteWindowsCreateProcessArgument(value: string): string;
 /**
  * On a win32 host SystemRoot is read from the host process and `env` is
  * ignored; other hosts (tests of the pure builder) take it from `env`.
@@ -244,6 +243,10 @@ export declare function materializeProviderSpawnInvocation(invocation: ProviderS
     /** Bind the supervisor's completion marker to this validated launch spec. */
     completionIdentity?: WorkerLaunchBootstrapSpec;
 }): Promise<MaterializedProviderSpawnInvocation>;
+export declare function workerSupervisorCommand(command: string, args: string[], paneId: string | undefined, platform: NodeJS.Platform, tty: boolean): {
+    command: string;
+    args: string[];
+    detached: boolean;
+};
 export declare function runWorkerLaunchBootstrap(value: unknown): Promise<WorkerLaunchBootstrapResult>;
 export {};
-//# sourceMappingURL=worker-launch-ack.d.ts.map

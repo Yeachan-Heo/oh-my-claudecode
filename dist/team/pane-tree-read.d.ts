@@ -41,4 +41,3 @@ export declare function readFencedPaneTree(ownership: WorkerPaneOwnership | null
     trees: PaneProcessTree[];
     record: ReturnType<typeof serializePaneTree>[] | undefined;
 }>;
-//# sourceMappingURL=pane-tree-read.d.ts.map

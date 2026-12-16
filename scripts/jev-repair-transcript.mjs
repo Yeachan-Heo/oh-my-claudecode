@@ -43,6 +43,7 @@ import {
   unlinkSync,
   writeSync,
 } from 'node:fs';
+import { openRegularFile } from './lib/regular-file.mjs';
 import { pathToFileURL } from 'node:url';
 
 // 'Z' + three hex digits: how many distinct new ids one message id can get.
@@ -188,6 +189,16 @@ export function applyRepair(buffer, fixes) {
   return out;
 }
 
+/** The bytes of a regular file. A FIFO, a device or a directory is refused without being read (openRegularFile). */
+function readRegularBytes(path) {
+  const fd = openRegularFile(path);
+  try {
+    return readFileSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+}
+
 function freeBackupPath(path) {
   for (let n = 0; ; n += 1) {
     const candidate = n === 0 ? `${path}.pre-repair` : `${path}.pre-repair.${n}`;
@@ -226,7 +237,7 @@ export function writeRepaired(path, original, repaired) {
     closeSync(fd);
     fd = null;
     chmodSync(temp, mode);
-    if (!readFileSync(path).equals(original)) throw new RepairError(`${path} changed while it was being repaired (is the session still running?); nothing was written`);
+    if (!readRegularBytes(path).equals(original)) throw new RepairError(`${path} changed while it was being repaired (is the session still running?); nothing was written`);
     renameSync(temp, path);
   } catch (error) {
     if (fd !== null) closeSync(fd);
@@ -253,7 +264,7 @@ export function writeRepaired(path, original, repaired) {
 export function repairTranscript(path, { write = false } = {}) {
   let original;
   try {
-    original = readFileSync(path);
+    original = readRegularBytes(path);
   } catch (error) {
     throw new RepairError(`cannot read ${path}: ${error.code || error.message}`);
   }

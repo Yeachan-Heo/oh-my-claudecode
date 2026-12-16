@@ -79,4 +79,3 @@ export declare function getAggregatedStats(): {
         successRate: number;
     }>;
 };
-//# sourceMappingURL=auto-invoke.d.ts.map

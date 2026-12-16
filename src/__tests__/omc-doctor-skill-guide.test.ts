@@ -3,28 +3,7 @@ import { copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:f
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { describe, expect, test } from 'vitest';
-import {
-  backupDir,
-  bashBlocks,
-  blockOf,
-  CACHE_VERSIONS,
-  CLAUDE_MD_OPTOUT,
-  CLAUDE_MD_VERSION,
-  commands,
-  digitVersions,
-  GUIDE_CALL,
-  GUIDE_GUARD,
-  guideSection,
-  guideText,
-  locatorLine,
-  makeCache,
-  movedAside,
-  PLUGIN_ID,
-  ROOT,
-  skillText,
-  STEP1,
-  writeRegistry,
-} from './helpers/omc-doctor-cache-fixture.js';
+import { backupDir, bashBlocks, blockOf, CACHE_VERSIONS, CLAUDE_MD_OPTOUT, CLAUDE_MD_VERSION, commands, digitVersions, GUIDE_CALL, GUIDE_GUARD, guideSection, guideText, locatorLine, makeCache, movedAside, PLUGIN_ID, ROOT, runnable, skillText, STEP1, writeRegistry } from './helpers/omc-doctor-cache-fixture.js';
 
 // The skill leaves the details of the rarer cases to a guide file beside the script (scripts/omc-doctor-guide.md), which
 // `node "$S" guide <section>` prints. These tests keep the two halves of that split together: every reference of the skill
@@ -149,10 +128,13 @@ const pluginRoot = (base: string, withGuide: boolean) => {
   mkdirSync(path.join(root, 'scripts'), { recursive: true });
   copyFileSync(path.join(ROOT, 'scripts', 'omc-doctor.mjs'), path.join(root, 'scripts', 'omc-doctor.mjs'));
   if (withGuide) copyFileSync(path.join(ROOT, 'scripts', 'omc-doctor-guide.md'), path.join(root, 'scripts', 'omc-doctor-guide.md'));
+  // The blocks source the helpers from the plugin root, as the shipped plugin has them.
+  mkdirSync(path.join(root, 'skills', 'omc-doctor'), { recursive: true });
+  for (const file of ['locate.sh', 'config-dir.sh']) copyFileSync(path.join(ROOT, 'skills', 'omc-doctor', file), path.join(root, 'skills', 'omc-doctor', file));
   return root;
 };
 const bash = (block: string, configDir: string, root: string) =>
-  spawnSync('bash', ['-c', block], {
+  spawnSync('bash', ['-c', runnable(block)], {
     encoding: 'utf8',
     timeout: 30_000,
     env: { ...process.env, CLAUDE_CONFIG_DIR: configDir, HOME: configDir, USERPROFILE: configDir, OMC_PLUGIN_ROOT: '', CLAUDE_PLUGIN_ROOT: root },

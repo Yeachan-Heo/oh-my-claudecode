@@ -54,4 +54,3 @@ export function clearInjectedPaths(sessionID) {
         unlinkSync(filePath);
     }
 }
-//# sourceMappingURL=storage.js.map

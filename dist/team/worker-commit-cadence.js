@@ -302,4 +302,3 @@ export async function pauseCommitCadence(ctx) {
 export async function resumeCommitCadence(ctx) {
     await resumeHookViaSentinel(ctx.worktreePath);
 }
-//# sourceMappingURL=worker-commit-cadence.js.map

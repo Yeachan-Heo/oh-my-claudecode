@@ -154,4 +154,3 @@ export function ensureSkillsDir(scope, projectRoot) {
         return false;
     }
 }
-//# sourceMappingURL=finder.js.map

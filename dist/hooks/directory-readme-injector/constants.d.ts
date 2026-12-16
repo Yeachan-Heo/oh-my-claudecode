@@ -19,4 +19,3 @@ export declare const AGENTS_FILENAME = "AGENTS.md";
 export declare const CONTEXT_FILENAMES: string[];
 /** Tools that trigger context file injection */
 export declare const TRACKED_TOOLS: string[];
-//# sourceMappingURL=constants.d.ts.map

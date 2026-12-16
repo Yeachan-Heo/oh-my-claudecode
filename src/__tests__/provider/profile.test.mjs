@@ -101,6 +101,7 @@ describe.skipIf(process.platform === 'win32')('provider profile', () => {
     expect(p.quota.adapter).toBe('none');
     expect(p.rescue).toEqual({ mode: 'off', threshold: 2, advisorLimit: 2 });
     expect(p.guard.blockedCommands).toContain('provider-worker');
+    expect(p.guard.blockedCommands).toContain('provider-slot-hold');
   });
 
   it('tuned non-default values are fixtures: a profile with them loads and keeps them', () => {

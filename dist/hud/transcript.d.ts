@@ -36,4 +36,3 @@ export declare function getTodoStats(todos: TodoItem[]): {
     total: number;
     inProgress: number;
 };
-//# sourceMappingURL=transcript.d.ts.map

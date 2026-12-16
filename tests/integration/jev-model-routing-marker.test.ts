@@ -84,6 +84,9 @@ describe("pre-tool-enforcer.mjs: model-routing use marker", () => {
   let env: NodeJS.ProcessEnv;
   let server: Server;
   let requests: Array<{ state: Record<string, unknown>; questions: Record<string, unknown> }>;
+  let port: number;
+  // The stub through localhost: a remote address for the key rule. The stub listens on 127.0.0.1, so the positive control shows that localhost reaches it.
+  const localhostEndpoint = () => `http://localhost:${port}/v1/systemone`;
 
   beforeEach(async () => {
     cwd = mkdtempSync(join(tmpdir(), "jev-marker-"));
@@ -106,6 +109,7 @@ describe("pre-tool-enforcer.mjs: model-routing use marker", () => {
     });
     const address = server.address();
     if (!address || typeof address === "string") throw new Error("Expected local TCP endpoint");
+    port = address.port;
     env = {
       PATH: process.env.PATH,
       SystemRoot: process.env.SystemRoot,
@@ -339,10 +343,16 @@ describe("pre-tool-enforcer.mjs: model-routing use marker", () => {
       expect(row.override).toBe("both");
     }, 15000);
 
-    it("works without TYPESAFE_API_KEY", async () => {
-      const routed = await routedInput(agentInput(`use opus\n${TASK}`), { TYPESAFE_API_KEY: "" });
+    it("works without TYPESAFE_API_KEY on localhost, and sends nothing", async () => {
+      const routed = await routedInput(agentInput(`use opus\n${TASK}`), { TYPESAFE_API_KEY: "", OMC_JEV_ENDPOINT: localhostEndpoint() });
       expect(routed.model).toBe("opus");
       expect(requests).toHaveLength(0);
+    }, 15000);
+
+    it("with the key, the same localhost endpoint is asked: the request count above is not vacuous", async () => {
+      await routedInput(agentInput(`use opus\n${TASK}`), { OMC_JEV_ENDPOINT: localhostEndpoint() });
+      expect(requests).toHaveLength(1);
+      expect(Object.keys(requests[0].questions)).toEqual(["effort"]);
     }, 15000);
 
     it("in shadow mode the marker applies, Jev is asked the open question and changes nothing", async () => {

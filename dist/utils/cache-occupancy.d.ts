@@ -25,4 +25,3 @@ export declare function readOccupiedPluginRoots(configDir?: string, options?: Re
     unavailable: boolean;
     identities: Map<number, string>;
 };
-//# sourceMappingURL=cache-occupancy.d.ts.map

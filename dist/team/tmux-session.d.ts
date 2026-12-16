@@ -6,6 +6,7 @@ import { type ProcessIdentityObservation } from "./team-owner-epoch.js";
 import { detectPaneTrustPromptKind, paneHasActiveTask, paneHasTrustPrompt, paneLooksReady, type PaneTrustPromptKind } from "./pane-readiness.js";
 export { detectPaneTrustPromptKind, paneHasActiveTask, paneHasTrustPrompt, paneLooksReady, type PaneTrustPromptKind, };
 import { type WorkerLaunchAttempt, type WorkerLaunchContext } from "./worker-launch-ack.js";
+import { isHerdrPaneId as _isHerdrPaneId } from "./pane-id.js";
 export type TmuxServerIdentityObservation = "matching" | "dead" | "unknown";
 export interface TmuxServerIdentityDependencies {
     tmuxQuery?: (args: string[], options?: {
@@ -116,7 +117,7 @@ export type TeamPaneProvider = "tmux" | "cmux" | "herdr";
  */
 export declare function resolveTeamMultiplexer(explicit?: "tmux" | "herdr", env?: NodeJS.ProcessEnv): "tmux" | "herdr";
 /** Herdr pane ids look like `wN:pM` (workspace-qualified, never `%N`). */
-export declare function isHerdrPaneId(value: string | undefined): boolean;
+export declare const isHerdrPaneId: typeof _isHerdrPaneId;
 /** Herdr team sessions are persisted as `herdr:<workspace_id>`. */
 export declare function isHerdrSessionTarget(value: string | undefined | null): boolean;
 /**
@@ -366,7 +367,6 @@ export declare function workerPaneBelongsToOwnedProviderTarget(input: {
     serverIdentityDependencies?: TmuxServerIdentityDependencies;
 }): Promise<boolean>;
 export declare function splitTeamWorkerPaneWithEvidence(splitTarget: string, direction: "right" | "down", cwd: string, provider?: WorkerPaneSplitEvidence["provider"], tmuxServerIdentity?: TmuxServerIdentity, serverIdentityDependencies?: TmuxServerIdentityDependencies, herdrWorkspaceId?: string): Promise<WorkerPaneSplitEvidence>;
-export declare function splitTeamWorkerPane(splitTarget: string, direction: "right" | "down", cwd: string): Promise<string | null>;
 /**
  * Darwin strict identity comes only from the contained-fs native addon (no
  * sysctl/ps fallback), so a missing addon is the common cause of an unavailable
@@ -397,7 +397,6 @@ export declare function captureOwnedTeamPane(ownership: WorkerPaneOwnership, opt
     joinWrappedLines?: boolean;
 }): Promise<string>;
 export declare function sendTeamPaneKey(paneId: string, key: string, tmuxServerIdentity?: TmuxServerIdentity): Promise<void>;
-export declare function killTeamPane(paneId: string): Promise<void>;
 /** Test seams for the pane process tree functions; production callers pass none. */
 export interface PaneProcessTreeDependencies {
     readProcessRecords?: () => Promise<Map<number, {
@@ -469,7 +468,7 @@ export type StartupPaneReadyResult = {
     ok: true;
 } | {
     ok: false;
-    reason: "attempt_inactive" | "ownership_mismatch" | "copy_mode" | "copy_mode_unknown" | "capture_failed" | "selector_unsupported" | "selector_persistent" | "cursor_workspace_untrusted" | "codex_workspace_untrusted" | "claude_bypass_permissions_consent_required" | "claude_onboarding_required" | "pane_busy" | "provider_exited" | "readiness_timeout";
+    reason: "attempt_inactive" | "ownership_mismatch" | "copy_mode" | "copy_mode_unknown" | "capture_failed" | "selector_unsupported" | "selector_persistent" | "cursor_workspace_untrusted" | "codex_workspace_untrusted" | "codex_resume_picker_active" | "claude_bypass_permissions_consent_required" | "claude_onboarding_required" | "pane_busy" | "provider_exited" | "readiness_timeout";
 };
 export declare function startupProviderExited(context: StartupPaneContext): Promise<boolean>;
 export declare function waitForStartupPaneReady(context: StartupPaneContext, opts?: WaitForPaneReadyOptions): Promise<StartupPaneReadyResult>;
@@ -548,7 +547,6 @@ export declare function isWorkerAlive(paneId: string): Promise<boolean>;
  * Split/dedicated-window callers must not use this normalization.
  */
 export declare function normalizeDetachedSessionTarget(sessionName: string): string | null;
-export declare function resolveSplitPaneWorkerPaneIds(_sessionName: string, recordedPaneIds?: string[], leaderPaneId?: string): Promise<string[]>;
 export type TeamSessionTargetPresence = {
     kind: "owned";
 } | {
@@ -581,4 +579,3 @@ export declare function killTeamSession(sessionName: string, workerPaneIds?: str
     sessionMode?: TeamSessionMode;
     tmuxServerIdentity?: TmuxServerIdentity;
 }): Promise<boolean>;
-//# sourceMappingURL=tmux-session.d.ts.map

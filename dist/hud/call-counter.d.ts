@@ -28,4 +28,3 @@ export declare function countCall(counts: CallCounts, seen: Set<string>, id: str
  *   the file, or when the file cannot be read
  */
 export declare function countTranscriptCalls(transcriptPath: string, statePath?: string, maxBytesPerRun?: number, maxLineBytes?: number): CallCounts | null;
-//# sourceMappingURL=call-counter.d.ts.map

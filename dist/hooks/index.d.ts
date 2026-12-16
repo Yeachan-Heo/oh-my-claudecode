@@ -44,4 +44,3 @@ export { recordHookFire, recordHookResult, recordKeywordDetected, recordSkillAct
 export { generateCodebaseMap, buildTree, renderTree, shouldSkipEntry, extractPackageMetadata, type CodebaseMapOptions, type CodebaseMapResult, } from './codebase-map.js';
 export { buildAgentsOverlay, type AgentsOverlayResult, } from './agents-overlay.js';
 export { processCodeSimplifier, isCodeSimplifierEnabled, getModifiedFiles, readOmcConfig, isAlreadyTriggered, writeTriggerMarker, clearTriggerMarker, buildSimplifierMessage, TRIGGER_MARKER_FILENAME, type CodeSimplifierConfig, type CodeSimplifierHookResult, } from './code-simplifier/index.js';
-//# sourceMappingURL=index.d.ts.map

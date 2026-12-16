@@ -620,4 +620,3 @@ export function checkSkillActiveState(directory, sessionId) {
         skillName: incremented.skill_name,
     };
 }
-//# sourceMappingURL=index.js.map

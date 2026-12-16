@@ -982,4 +982,3 @@ ${prdPath ? `**Active PRD file:** ${prdPath}\n\n` : ''}**Instructions:**
 
 `;
 }
-//# sourceMappingURL=prd.js.map

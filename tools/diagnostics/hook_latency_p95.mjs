@@ -273,7 +273,7 @@ function parseArgs(argv, env, defaults) {
   const a = { dir: env.OMC_JEV_LOG_DIR || defaults.jev, dirGiven: Boolean(env.OMC_JEV_LOG_DIR), days: env.HOOK_LATENCY_DAYS ?? 7, hookMax: env.HOOK_LATENCY_HOOK_MAX_MS ?? 40, processMax: env.OMC_HOOK_PROCESS_MAX_MS || null, totalMax: env.HOOK_LATENCY_TOTAL_MAX_MS ?? 60, now: env.HOOK_LATENCY_NOW ?? null, hooksJson: [], shellDir: env.OMC_SHELL_CHECKS_LOG_DIR || defaults.shell, shellDirGiven: Boolean(env.OMC_SHELL_CHECKS_LOG_DIR) };
   const flags = { '--dir': 'dir', '--days': 'days', '--hook-max-ms': 'hookMax', '--process-max-ms': 'processMax', '--total-max-ms': 'totalMax', '--now': 'now', '--hooks-json': 'hooksJson', '--shell-checks-dir': 'shellDir' };
   for (let i = 0; i < argv.length; i += 2) {
-    const key = flags[argv[i]];
+    const key = Object.hasOwn(flags, argv[i]) ? flags[argv[i]] : undefined; // an own option name only: toString or constructor is not an option
     if (!key || i + 1 >= argv.length) throw new Error(`unknown or incomplete argument: ${argv[i]}`);
     if (key === 'hooksJson') a.hooksJson.push(argv[i + 1]); else a[key] = argv[i + 1];
     if (key === 'dir') a.dirGiven = true;

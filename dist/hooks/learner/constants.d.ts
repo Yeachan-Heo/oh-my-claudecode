@@ -35,4 +35,3 @@ export declare const REQUIRED_METADATA_FIELDS: string[];
 export declare const MAX_SKILLS_PER_SESSION = 10;
 /** Debug mode enabled */
 export declare const DEBUG_ENABLED: boolean;
-//# sourceMappingURL=constants.d.ts.map

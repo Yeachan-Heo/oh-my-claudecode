@@ -1,6 +1,6 @@
 import chalk from 'chalk';
 import {
-  generateSessionFrictionReport,
+  generateSessionFrictionReportWithMatchCount,
   type SessionFrictionReport,
   type SessionFrictionSession,
 } from '../../features/session-friction-report/index.js';
@@ -35,13 +35,14 @@ function topSignal(session: SessionFrictionSession): string {
   return signal ? `${signal.code}: ${signal.message}` : 'no-obvious-friction';
 }
 
-export function formatSessionFrictionReport(report: SessionFrictionReport): string {
+export function formatSessionFrictionReport(report: SessionFrictionReport, matchingSessions = report.sessions.length): string {
   const lines: string[] = [
     chalk.blue('Local session friction report'),
     chalk.gray(`Scope: ${report.scope.mode}${report.scope.since ? ` since ${report.scope.since}` : ''}`),
     chalk.gray(report.privacy.summary),
     '',
-    `Sessions: ${report.totals.sessions}`,
+    `Showing ${report.sessions.length} of ${matchingSessions} matching sessions`,
+    'Totals cover only the displayed sessions.',
     `Transcript volume: ${formatBytes(report.totals.transcriptBytes)} across ${report.totals.transcriptLines} local JSON/JSONL entries`,
     `Tool/error signals: ${report.totals.toolCalls} tool events, ${report.totals.errorResults} error/failure markers`,
     `Warnings: ${report.totals.warningSignals}, Critical: ${report.totals.criticalSignals}`,
@@ -71,7 +72,7 @@ export async function sessionFrictionReportCommand(
   options: SessionFrictionReportCommandOptions,
   logger: LoggerLike = console,
 ): Promise<SessionFrictionReport> {
-  const report = await generateSessionFrictionReport({
+  const { report, matchingSessions } = await generateSessionFrictionReportWithMatchCount({
     limit: options.limit,
     sessionId: options.session,
     since: options.since,
@@ -79,6 +80,6 @@ export async function sessionFrictionReportCommand(
     workingDirectory: options.workingDirectory,
   });
 
-  logger.log(options.json ? JSON.stringify(report, null, 2) : formatSessionFrictionReport(report));
+  logger.log(options.json ? JSON.stringify(report, null, 2) : formatSessionFrictionReport(report, matchingSessions));
   return report;
 }

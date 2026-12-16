@@ -43,6 +43,7 @@ interface EventInput {
   };
 }
 
+/** @deprecated no replacement; removal in the next major */
 export function createAgentUsageReminderHook() {
   const sessionStates = new Map<string, AgentUsageState>();
 

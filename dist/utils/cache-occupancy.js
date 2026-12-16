@@ -315,4 +315,3 @@ export function readOccupiedPluginRoots(configDir = getClaudeConfigDir(), option
     }
     return { roots, unavailable, identities: currentIdentities };
 }
-//# sourceMappingURL=cache-occupancy.js.map

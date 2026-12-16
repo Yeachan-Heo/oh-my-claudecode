@@ -33,4 +33,3 @@ export interface AnthropicBaseUrlOptions {
  * accepted (and not warned about); every other input is validated as without the option.
  */
 export declare function validateAnthropicBaseUrl(urlString: string, options?: AnthropicBaseUrlOptions): SSRFValidationResult;
-//# sourceMappingURL=ssrf-guard.d.ts.map

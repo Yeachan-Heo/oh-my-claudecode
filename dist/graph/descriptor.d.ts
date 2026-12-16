@@ -59,4 +59,3 @@ export declare function parseSealedGraphDescriptor(input: unknown): SealedGraphD
 export declare function verifyDescriptorHash(input: unknown): boolean;
 /** Non-throwing structural check (shape parse + validation, no hash semantics). */
 export declare function isGraphDescriptor(input: unknown): input is GraphDescriptor;
-//# sourceMappingURL=descriptor.d.ts.map

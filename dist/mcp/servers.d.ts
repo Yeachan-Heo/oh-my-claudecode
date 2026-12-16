@@ -5,7 +5,6 @@
  * - Exa: AI-powered web search
  * - Context7: Official documentation lookup
  * - Playwright: Browser automation
- * - Filesystem: Sandboxed file system access
  * - Memory: Persistent knowledge graph
  */
 export interface McpServerConfig {
@@ -28,11 +27,6 @@ export declare function createContext7Server(): McpServerConfig;
  * Enables agents to interact with web pages
  */
 export declare function createPlaywrightServer(): McpServerConfig;
-/**
- * Filesystem MCP Server - Extended file operations
- * Provides additional file system capabilities
- */
-export declare function createFilesystemServer(allowedPaths: string[]): McpServerConfig;
 /**
  * Memory MCP Server - Persistent memory
  * Allows agents to store and retrieve information across sessions
@@ -58,4 +52,3 @@ export declare function getDefaultMcpServers(options?: {
  * Convert MCP servers config to SDK format
  */
 export declare function toSdkMcpFormat(servers: McpServersConfig): Record<string, McpServerConfig>;
-//# sourceMappingURL=servers.d.ts.map

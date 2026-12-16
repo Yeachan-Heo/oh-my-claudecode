@@ -39,4 +39,3 @@ export const GITHUB_INSTRUCTIONS_PATTERN = /\.instructions\.md$/;
 export const RULE_EXTENSIONS = ['.md', '.mdc'];
 /** Tools that trigger rule injection */
 export const TRACKED_TOOLS = ['read', 'write', 'edit', 'multiedit'];
-//# sourceMappingURL=constants.js.map

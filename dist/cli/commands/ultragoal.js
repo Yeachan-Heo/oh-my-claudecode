@@ -321,4 +321,3 @@ export async function ultragoalCommand(args) {
         throw error;
     }
 }
-//# sourceMappingURL=ultragoal.js.map

@@ -17,6 +17,7 @@ import type { JevAnswer, JevQuestions, JevResponse } from '../types.js';
 const ENV_KEYS = [
   'TYPESAFE_API_KEY',
   'OMC_JEV',
+  'OMC_JEV_PROFILE',
   'OMC_JEV_TIMEOUT_MS',
   'OMC_JEV_LOG_DIR',
   'OMC_JEV_ENDPOINT',
@@ -158,10 +159,10 @@ describe('active mode integration', () => {
     expect(line.jev.choice).toBe('large');
   });
 
-  it('intent: active mode uses Jev noul over the heuristic pattern match', async () => {
+  it('retired intent keeps the heuristic without sending even with explicit activation', async () => {
     process.env.TYPESAFE_API_KEY = 'test-key';
     process.env.OMC_JEV = 'intent:active';
-    const { fetchFn } = captureFetch(() => jevOk({ noul: true }));
+    const { fetchFn, calls } = captureFetch(() => jevOk({ noul: true }));
     
     const result = await recordJudgment<boolean>('intent', {
       state: { prompt: 'not an intent command', mode_name: 'intent' },
@@ -170,15 +171,10 @@ describe('active mode integration', () => {
       fetchFn,
     });
     
-    // Active mode: Jev's noul=true should override the false heuristic
-    expect(result.mode).toBe('active');
-    expect(result.source).toBe('jev');
-    expect(result.answer).toBe(true);
-    
-    const line = JSON.parse(await readLog());
-    expect(line.mode).toBe('active');
-    expect(line.heuristic).toBe(false);
-    expect(line.jev.noul).toBe(true);
+    expect(result.mode).toBe('off');
+    expect(result.source).toBe('twin');
+    expect(result.answer).toBe(false);
+    expect(calls).toHaveLength(0);
   });
 
   it('model-routing: active mode uses Jev choice over the tier heuristic', async () => {

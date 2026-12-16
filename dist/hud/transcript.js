@@ -680,4 +680,3 @@ export function getTodoStats(todos) {
         inProgress: todos.filter((t) => t.status === "in_progress").length,
     };
 }
-//# sourceMappingURL=transcript.js.map

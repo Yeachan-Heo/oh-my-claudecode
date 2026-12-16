@@ -37,7 +37,6 @@ function createContext(): HudRenderContext {
     contextPercent: 67,
     modelName: 'claude-sonnet-4-5',
     ralph: { active: true, iteration: 3, maxIterations: 10 },
-    ultrawork: null,
     prd: null,
     autopilot: null,
     activeAgents: [],
@@ -174,6 +173,6 @@ describe('HUD labels', () => {
     expect(output).toContain('上下文:67%');
     expect(output).toContain('后台:1/5');
     expect(output).toContain('工具:5 智能体:3 技能:2');
-    expect(output).toContain('模型: Sonnet 4.5');
+    expect(output).toContain('模型:[Sonnet 4.5]');
   });
 });

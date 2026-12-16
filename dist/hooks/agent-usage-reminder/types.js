@@ -6,4 +6,3 @@
  * Ported from oh-my-opencode's agent-usage-reminder hook.
  */
 export {};
-//# sourceMappingURL=types.js.map

@@ -163,11 +163,6 @@ export declare function detectCycles(sequence: string[]): {
  */
 export declare function getReplaySummary(directory: string, sessionId: string): ReplaySummary;
 /**
- * Clean up old replay files, keeping only the most recent ones
- */
-export declare function cleanupReplayFiles(directory: string): number;
-/**
  * Reset session start time cache (for testing)
  */
 export declare function resetSessionStartTimes(): void;
-//# sourceMappingURL=session-replay.d.ts.map

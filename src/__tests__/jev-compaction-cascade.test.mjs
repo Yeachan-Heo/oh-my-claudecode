@@ -8,8 +8,12 @@
 
 import { describe, expect, it } from 'vitest';
 
-import { QUESTION_CRITERIA, QUESTION_INSTRUCTIONS, cascade, cutInTokens, floorPrediction, listTokens, manualPlan, pasteTrace, ratesFrom, register, scoreQuestion, shapeOf } from '../../hooks/jev-compaction.mjs';
+import { cascade, cutInTokens, floorPrediction, listTokens, manualPlan, pasteTrace, ratesFrom, register, scoreQuestion, shapeOf } from '../../hooks/jev-compaction.mjs';
 
+import { JEV_POINTS } from '../../scripts/lib/jev-points.mjs';
+
+const QUESTION_INSTRUCTIONS = JEV_POINTS.compaction.variants.hook.main.instructions;
+const QUESTION_CRITERIA = JEV_POINTS.compaction.variants.hook.main.criteria;
 const ACTIVE_ENV = { OMC_JEV: 'compaction:active', TYPESAFE_API_KEY: 'test-key', HOME: '/home/u' };
 const SPOOL = '/home/u/.omc/state/jev/compaction-spool/';
 

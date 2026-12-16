@@ -16,11 +16,13 @@
  */
 import { randomUUID } from 'node:crypto';
 import { existsSync, renameSync, statSync } from 'node:fs';
-import { appendFile, mkdir } from 'node:fs/promises';
+import { mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
-import { privatePathMask } from '../../../scripts/lib/jev-private-paths.mjs';
+import { privatePathMask, servedModelForLog } from '../../../scripts/lib/jev-private-paths.mjs';
+import { appendRegularFile } from '../../../scripts/lib/regular-file.mjs';
+import { JEV_PROFILE_NAMES } from '../../../scripts/lib/jev-points.mjs';
 import { JevClientError, queryJev } from './client.js';
-import { ACTIVATED_POINTS, boundExcerpts, excerptCharsFor, parseJevConfig, pointState } from './config.js';
+import { ACTIVATED_POINTS, boundExcerpts, excerptCharsFor, isJevEnabled, parseJevConfig, pointState } from './config.js';
 const CIRCUIT_FAILURE_THRESHOLD = 3;
 let breakerModule;
 let stateMaskModule;
@@ -57,6 +59,7 @@ const runtime = {
     openCircuits: new Set(),
     envWarned: new Set(),
     maskWarned: false,
+    profileWarned: false,
 };
 /** Reset in-process resolver state (request cap, circuit breaker, warnings). Test hook. */
 export function resetJevResolverState() {
@@ -65,6 +68,7 @@ export function resetJevResolverState() {
     runtime.openCircuits.clear();
     runtime.envWarned.clear();
     runtime.maskWarned = false;
+    runtime.profileWarned = false;
 }
 /** Keep only finite, non-negative token counts; the client does not validate `usage`. */
 function sanitizeUsage(usage) {
@@ -142,13 +146,16 @@ export function rotateJevLog(path, maxBytes, now = new Date()) {
         // Missing file or failed rename: nothing to rotate, the append goes on.
     }
 }
-/** Best-effort JSONL append under the shadow-log dir, rotated per OMC_JEV_LOG_MAX_MB. Never throws. */
+/**
+ * Best-effort JSONL append under the shadow-log dir, rotated per OMC_JEV_LOG_MAX_MB. A FIFO, a device or a directory at the
+ * path is refused by appendRegularFile, never waited for. Never throws.
+ */
 async function writeShadowLog(entry, config) {
     try {
         await mkdir(config.logDir, { recursive: true });
         const path = join(config.logDir, 'shadow.jsonl');
         rotateJevLog(path, config.logMaxBytes);
-        await appendFile(path, JSON.stringify(entry) + '\n', 'utf8');
+        appendRegularFile(path, JSON.stringify(entry) + '\n');
     }
     catch {
         // Best-effort logging: a logging failure must never affect the judgment.
@@ -195,6 +202,15 @@ export async function resolveJudgment(resolveJudgmentArgs) {
     let mode = pointState(args.point, config);
     if (args.mode && mode !== 'off')
         mode = args.mode;
+    // One stderr line when OMC_JEV_PROFILE names no known profile (the value is then ignored). The value is never printed: it may hold the API key. Once per process, as the env-activation line.
+    if ((process.env.OMC_JEV_QUIET ?? '').trim() !== '1' &&
+        config.profile !== null &&
+        !config.profileKnown &&
+        isJevEnabled(config) &&
+        !runtime.profileWarned) {
+        runtime.profileWarned = true;
+        console.error('[jev] OMC_JEV_PROFILE is not a known profile (' + JEV_PROFILE_NAMES.join(', ') + '): ignored');
+    }
     // One stderr line when env activation makes Jev decide (warn once per
     // point per process; code-activated and caller-forced stay silent).
     // OMC_JEV_QUIET=1 silences the line: hook processes are one-shot, so
@@ -292,6 +308,7 @@ export async function resolveJudgment(resolveJudgmentArgs) {
                     endpoint: config.endpoint,
                     apiKey: config.apiKey,
                     timeoutMs: config.timeoutMs,
+                    model: config.model,
                     fetchFn: args.fetchFn,
                     ...(shared?.settings.breaker
                         ? {
@@ -403,8 +420,8 @@ function buildLogEntry(point, boundedState, startedAt, entryMode, heuristic, res
         answers: response ? response.answers : null,
         confidence: jev?.confidence,
         durationMs: Date.now() - startedAt,
+        ...(response ? { model: servedModelForLog(response.model, process.env) } : {}),
         ...extra,
         ...(safeUsage ? { usage: safeUsage } : {}),
     };
 }
-//# sourceMappingURL=resolver.js.map

@@ -44,4 +44,3 @@ export declare function recordChainDecision(directory: string, record: Record<st
  * no route, human gate, guardrail, or invalid ledger — each recorded).
  */
 export declare function planChainEnqueue(directory: string, sessionId: string, reason: string): SpawnNextChain | null;
-//# sourceMappingURL=chain-enqueuer.d.ts.map

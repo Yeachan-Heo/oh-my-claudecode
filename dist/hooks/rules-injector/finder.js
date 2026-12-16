@@ -219,4 +219,3 @@ export function findRuleFiles(projectRoot, currentFile) {
     });
     return candidates;
 }
-//# sourceMappingURL=finder.js.map

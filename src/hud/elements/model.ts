@@ -83,5 +83,5 @@ export function renderModel(
 ): string | null {
   const name = formatModelName(modelId, format);
   if (!name) return null;
-  return cyan(`${labels.model}: ${name}`);
+  return cyan(`${labels.model}:[${name}]`);
 }

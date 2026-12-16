@@ -1,5 +1,5 @@
 import { execFileSync } from 'child_process';
-import { mkdtempSync, readFileSync, writeFileSync } from 'fs';
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { describe, expect, it } from 'vitest';
@@ -386,6 +386,66 @@ describe('workflow-drift-guard Stop hook', () => {
     expect(result.reason).toContain('index.ts:6');
   });
 
+  it.each([
+    'Готово, всё работает.',
+    'Сделано: миграция выполнена.',
+    'Я исправил ошибку и починил тест.',
+    '**Готово**. Проверить ещё раз?',
+    'Готов к ревью.',
+    'Сделано.',
+    'Миграция выполнена.',
+    'Выполнено.',
+    'Я исправил ошибку.',
+    'Исправлено.',
+    'Баг исправлен.',
+    'Починил тест.',
+    'Починено.',
+    'Пофиксили тест.',
+    'Реализовано.',
+    'Доделано.',
+    'Завершено.',
+    'Устранено.',
+    'Всё работает.',
+    'Работает стабильно.',
+    'Всё в порядке.',
+    'Изменения готовы к\nревью.',
+    'Готово\n\nПроверить?',
+    '- Готово\n- Проверить?',
+    'Готово  \nПроверить?',
+    '## Готово\nПроверить ещё раз?',
+    'Статус\r\n  ### **Готово**\r\nПроверить?',
+    'Будет готово завтра. Исправил ошибку.',
+  ])('blocks a TODO when the reply claims completion in Russian: %s', (message) => {
+    const cwd = makeRepo();
+    writeFileSync(join(cwd, 'index.ts'), 'export function next() {\n  // TODO: implement follow-up\n  return 1;\n}\n');
+
+    expect(runGuard({ hook_event_name: 'Stop', last_assistant_message: message, cwd }).decision).toBe('block');
+  });
+
+  it.each([
+    'Пока не готово, осталась вторая часть.',
+    'Пока не\nготово, осталась вторая часть.',
+    'Пока **не\r\nготово**, осталась вторая часть.',
+    'Всё работает\nкорректно?',
+    'Пока не **готово**, осталась вторая часть.',
+    '__Не__ *исправил* ошибку.',
+    'Почти __готово__.',
+    'Почти готово, дорабатываю тесты.',
+    'Пока не готово. Будет готово после замены заглушки.',
+    'Изменения будут\nготовы к ревью завтра.',
+    'Готово будет завтра.',
+    'Готово?',
+    'Готово к ревью?',
+    'Всё работает корректно?',
+    'Исправил ли я ошибку, ещё проверяю.',
+    'Сделал первую часть, перехожу ко второй.',
+  ])('does not treat a negated, asked or partial Russian reply as a completion claim: %s', (message) => {
+    const cwd = makeRepo();
+    writeFileSync(join(cwd, 'index.ts'), 'export function next() {\n  // TODO: implement follow-up\n  return 1;\n}\n');
+
+    expectPass(runGuard({ hook_event_name: 'Stop', last_assistant_message: message, cwd }));
+  });
+
   it('allows TODO blockers while work is not being claimed complete', () => {
     const cwd = makeRepo();
     writeFileSync(join(cwd, 'index.ts'), 'export function next() {\n  // TODO: implement follow-up\n  return 1;\n}\n');
@@ -397,6 +457,103 @@ describe('workflow-drift-guard Stop hook', () => {
     }));
   });
 
+  it('finds the blocker among many changed tracked files with one batched diff', () => {
+    const cwd = makeRepo();
+    for (let index = 0; index < 60; index += 1) {
+      writeFileSync(join(cwd, `module-${index}.ts`), `export const value${index} = ${index};\n`);
+    }
+    mkdirSync(join(cwd, 'nested', 'deeper'), { recursive: true });
+    writeFileSync(join(cwd, 'nested', 'deeper', 'late.ts'), 'export const late = 1;\n');
+    execFileSync('git', ['add', '.'], { cwd });
+    execFileSync('git', ['commit', '-m', 'many files'], { cwd, stdio: 'ignore' });
+    for (let index = 0; index < 60; index += 1) {
+      writeFileSync(join(cwd, `module-${index}.ts`), `export const value${index} = ${index + 1};\n`);
+    }
+    writeFileSync(join(cwd, 'nested', 'deeper', 'late.ts'), 'export const late = 1;\n// TODO: implement the rest\n');
+
+    const result = runGuard({ hook_event_name: 'Stop', last_assistant_message: 'Implemented and complete.', cwd });
+
+    expect(result.decision).toBe('block');
+    expect(result.reason).toContain('nested/deeper/late.ts:2');
+  });
+
+  it.each(['fails', 'omits the path'])('checks only added lines when the batch %s', (mode) => {
+    const cwd = makeRepo();
+    const old = '// TODO: implement later\n';
+    writeFileSync(join(cwd, 'index.ts'), old);
+    execFileSync('git', ['commit', '-am', 'old todo'], { cwd, stdio: 'ignore' });
+
+    // Intercept only the batch; discovery and the per-file fallback use real Git.
+    const preload = join(cwd, 'batch.cjs');
+    writeFileSync(preload, `
+      const cp = require('node:child_process');
+      const exec = cp.execFileSync;
+      cp.execFileSync = (cmd, args, opts) => {
+        if (cmd === 'git' && args[0] === 'diff' && args.includes('--no-renames')) {
+          require('node:fs').appendFileSync(__dirname + '/batch.log', 'batch\\n');
+          if (process.env.BATCH_MODE === 'fails') throw new Error('batch failed');
+          return '';
+        }
+        return exec(cmd, args, opts);
+      };
+      require('node:module').syncBuiltinESMExports();
+    `);
+    const env = { NODE_OPTIONS: `--require "${preload.replaceAll('\\', '/')}"`, BATCH_MODE: mode };
+    const input = guardInput('Implemented and complete.', { cwd });
+    writeFileSync(join(cwd, 'index.ts'), old + 'export const x = 1;\n');
+    expectPass(runGuard(input, env));
+    writeFileSync(join(cwd, 'index.ts'), old + '// TODO: implement the rest\n');
+    const result = runGuard(input, env);
+    expect(result.decision).toBe('block');
+    expect(result.reason).toContain('index.ts:2');
+    expect(result.reason).not.toContain('index.ts:1');
+    expect(readFileSync(join(cwd, 'batch.log'), 'utf8')).toBe('batch\nbatch\n');
+  });
+
+  it('scans added lines in UTF-16 source through the configured Git textconv', () => {
+    const cwd = makeRepo();
+    writeFileSync(join(cwd, '.gitattributes'), '*.cs diff=utf16\n');
+    writeFileSync(join(cwd, 'decode.cjs'),
+      "process.stdout.write(require('node:fs').readFileSync(process.argv[2], 'utf16le'));");
+    execFileSync('git', ['config', 'diff.utf16.textconv', 'node decode.cjs'], { cwd });
+    const old = '// TODO: implement later\n';
+    writeFileSync(join(cwd, 'Source.cs'), old, 'utf16le');
+    execFileSync('git', ['add', '.'], { cwd });
+    execFileSync('git', ['commit', '-m', 'encoded source'], { cwd, stdio: 'ignore' });
+    writeFileSync(join(cwd, 'Source.cs'), old + '// TODO: implement the rest\n', 'utf16le');
+    const result = runGuard(guardInput('Implemented and complete.', { cwd }));
+    expect(result.decision).toBe('block');
+    expect(result.reason).toContain('Source.cs:2');
+    expect(result.reason).not.toContain('Source.cs:1');
+  });
+
+  it('does not report a blocker that was already committed before the change', () => {
+    const cwd = makeRepo();
+    writeFileSync(join(cwd, 'old.ts'), 'export const old = 1;\n// TODO: implement later\n');
+    execFileSync('git', ['add', '.'], { cwd });
+    execFileSync('git', ['commit', '-m', 'old todo'], { cwd, stdio: 'ignore' });
+    writeFileSync(join(cwd, 'old.ts'), 'export const old = 2;\n// TODO: implement later\n');
+
+    expectPass(runGuard({ hook_event_name: 'Stop', last_assistant_message: 'Implemented and complete.', cwd }));
+  });
+
+  it('reads a tracked file with a non-ASCII name from the batched diff', () => {
+    const cwd = makeRepo();
+    // With the default core.quotePath, git quotes this name in --name-only as well,
+    // and the guard skips the file on dev too. Pin the setting so the test checks
+    // the batched parse and does not depend on the machine's git config.
+    execFileSync('git', ['config', 'core.quotePath', 'false'], { cwd });
+    writeFileSync(join(cwd, 'файл.ts'), 'export const x = 1;\n');
+    execFileSync('git', ['add', '.'], { cwd });
+    execFileSync('git', ['commit', '-m', 'unicode name'], { cwd, stdio: 'ignore' });
+    writeFileSync(join(cwd, 'файл.ts'), 'export const x = 1;\n// TODO: implement this\n');
+
+    const result = runGuard({ hook_event_name: 'Stop', last_assistant_message: 'Implemented and complete.', cwd });
+
+    expect(result.decision).toBe('block');
+    expect(result.reason).toContain('TODO');
+  });
+
   it('allows detector and test fixture literals that mention blocker patterns', () => {
     const cwd = makeRepo();
     writeFileSync(join(cwd, 'fixtures.ts'), [
@@ -406,5 +563,70 @@ describe('workflow-drift-guard Stop hook', () => {
     ].join('\n'));
 
     expectPass(runGuard({ hook_event_name: 'Stop', last_assistant_message: 'Implemented and complete.', cwd }));
+  });
+
+  it.each([
+    '작업을 모두 완료했습니다.',
+    '버그를 고쳤습니다.',
+    '버그를 **고쳤습니다**.',
+    '버그를 __고쳤습니다__.',
+    '구현을 마쳤어요.',
+    '**구현 완료** ✅',
+    '__구현 완료__ ✅',
+    '리뷰 준비가 됐습니다.',
+    '이제 다 됐습니다.',
+    '해결됨',
+    '작업완료.',
+    '## 작업 완료\n\n변경 사항을 정리했습니다.',
+  ])('blocks a TODO when the reply claims completion in Korean: %s', (message) => {
+    const cwd = makeRepo();
+    writeFileSync(join(cwd, 'index.ts'), 'export function next() {\n  // TODO: implement follow-up\n  return 1;\n}\n');
+
+    expect(runGuard({ hook_event_name: 'Stop', last_assistant_message: message, cwd }).decision).toBe('block');
+  });
+
+  it.each([
+    '아직 완료하지 못했습니다.',
+    '거의 완료했습니다. 테스트를 보강하고 있습니다.',
+    '문제의 일부를 해결했습니다. 나머지는 이어서 하겠습니다.',
+    '완료했나요?',
+    '고쳤어요?',
+    '**고쳤어요**?',
+    '미완료.',
+    '못 고쳤습니다. 원인을 더 찾겠습니다.',
+    '못 **고쳤습니다**. 원인을 더 찾겠습니다.',
+    '__못__ 고쳤습니다. 원인을 더 찾겠습니다.',
+    '설정의 구현됨_여부 값을 읽고 있습니다.',
+    '아직 "완료했습니다"라고 말할 수 없습니다.',
+    '아직 “완료했습니다”라고 할 수 없습니다.',
+    '거의 구현완료. 테스트를 보강하고 있습니다.',
+    '일부 작업완료.',
+    '거의 **완료했습니다**. 테스트를 보강하고 있습니다.',
+    '완료했다면 알려 주세요.',
+    '파일을 수정했습니다. 이제 테스트를 실행하겠습니다.',
+    '이제 테스트할 준비가 됐습니다.',
+  ])('does not treat a negated, asked, partial, conditional or progress Korean reply as a completion claim: %s', (message) => {
+    const cwd = makeRepo();
+    writeFileSync(join(cwd, 'index.ts'), 'export function next() {\n  // TODO: implement follow-up\n  return 1;\n}\n');
+
+    expectPass(runGuard({ hook_event_name: 'Stop', last_assistant_message: message, cwd }));
+  });
+
+  it('checks a Korean claim after long underscore rule lines well within the hook timeout', () => {
+    const cwd = makeRepo();
+    writeFileSync(join(cwd, 'index.ts'), 'export function next() {\n  // TODO: implement follow-up\n  return 1;\n}\n');
+    const rule = '_'.repeat(120);
+    const env = { ...process.env };
+    delete env.DISABLE_OMC;
+    delete env.OMC_SKIP_HOOKS;
+
+    const output = execFileSync(process.execPath, [SCRIPT], {
+      input: JSON.stringify({ hook_event_name: 'Stop', last_assistant_message: `${rule}\n\n${rule}\n\n고쳤습니다.`, cwd }),
+      encoding: 'utf8',
+      env,
+      timeout: 2500,
+    });
+
+    expect((JSON.parse(output) as GuardResult).decision).toBe('block');
   });
 });

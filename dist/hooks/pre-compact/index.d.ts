@@ -104,7 +104,7 @@ export declare function exportWisdomToNotepad(directory: string): Promise<{
 /**
  * Save summary of active modes
  */
-export declare function saveModeSummary(directory: string): Promise<Record<string, unknown>>;
+export declare function saveModeSummary(directory: string, sessionId?: string): Promise<Record<string, unknown>>;
 /**
  * Collect durable plan anchors (issue #3730).
  *
@@ -137,9 +137,8 @@ export declare function formatCompactSummary(checkpoint: CompactCheckpoint, clea
  * Main handler for PreCompact hook.
  *
  * Uses a per-directory mutex to prevent concurrent compaction.
- * When multiple subagent results arrive simultaneously (ultrawork/team),
- * only the first call runs the compaction; subsequent calls await
- * the in-flight result. This fixes issue #453.
+ * Overlapping calls in a single session share the first result (issue #453).
+ * Each other session waits its turn to write and receive its own snapshot.
  */
 export declare function processPreCompact(input: PreCompactInput): Promise<HookOutput>;
 /**
@@ -153,4 +152,3 @@ export declare function isCompactionInProgress(directory: string): boolean;
  */
 export declare function getCompactionQueueDepth(directory: string): number;
 export default processPreCompact;
-//# sourceMappingURL=index.d.ts.map

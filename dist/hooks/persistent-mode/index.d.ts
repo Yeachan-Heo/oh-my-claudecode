@@ -1,7 +1,7 @@
 /**
  * Persistent Mode Hook
  *
- * Unified handler for persistent work modes: ralph and todo-continuation.
+ * Unified handler for persistent work modes (ralph, autopilot, autoresearch, ralplan, team, skill-active).
  * This hook intercepts Stop events and enforces work continuation based on:
  * 1. Active ralph loop (until cancelled via /oh-my-claudecode:cancel)
  * 2. Any pending todos (general enforcement)
@@ -22,7 +22,10 @@ export interface PersistentModeResult {
     shouldBlock: boolean;
     /** Message to inject into context */
     message: string;
-    /** Which mode triggered the block */
+    /**
+     * Which mode triggered the block.
+     * @deprecated 'todo-continuation' is no longer produced (the todo gate was unreachable from every entry point); the member is removed in the next major.
+     */
     mode: 'ralph' | 'todo-continuation' | 'autopilot' | 'autoresearch' | 'team' | 'ralplan' | 'skill-active' | 'none';
     /** Additional metadata */
     metadata?: {
@@ -30,6 +33,7 @@ export interface PersistentModeResult {
         iteration?: number;
         maxIterations?: number;
         reinforcementCount?: number;
+        /** @deprecated No longer set; removed in the next major. */
         todoContinuationAttempts?: number;
         phase?: string;
         tasksCompleted?: number;
@@ -50,18 +54,10 @@ export declare function hasPendingOwnedAsyncWork(directory: string, sessionId?: 
  */
 export declare function readLastToolError(directory: string, sessionId?: string): ToolErrorState | null;
 /**
- * Clear tool error state file atomically.
- */
-export declare function clearToolErrorState(directory: string, sessionId?: string): void;
-/**
  * Generate retry guidance message for tool errors.
  * After 5+ retries, suggests alternative approaches.
  */
 export declare function getToolErrorRetryGuidance(toolError: ToolErrorState | null): string;
-/**
- * Reset todo-continuation attempt counter (call when todos actually change)
- */
-export declare function resetTodoContinuationAttempts(sessionId: string): void;
 /**
  * Read the session-idle notification cooldown in seconds from global OMC config.
  * Default: 60 seconds. 0 = disabled (no cooldown).
@@ -98,4 +94,3 @@ export declare function createHookOutput(result: PersistentModeResult): {
     continue: boolean;
     message?: string;
 };
-//# sourceMappingURL=index.d.ts.map

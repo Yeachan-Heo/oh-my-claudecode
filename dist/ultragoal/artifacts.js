@@ -768,4 +768,3 @@ function buildAggregateClaudeGoalInstruction(goal, plan) {
         goal.objective,
     ].filter((line) => line !== null).join('\n');
 }
-//# sourceMappingURL=artifacts.js.map

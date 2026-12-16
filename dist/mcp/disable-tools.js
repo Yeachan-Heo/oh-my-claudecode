@@ -15,9 +15,6 @@ export const DISABLE_TOOLS_GROUP_MAP = {
     'project-memory': TOOL_CATEGORIES.MEMORY,
     'skills': TOOL_CATEGORIES.SKILLS,
     'interop': TOOL_CATEGORIES.INTEROP,
-    'codex': TOOL_CATEGORIES.CODEX,
-    'gemini': TOOL_CATEGORIES.GEMINI,
-    'antigravity': TOOL_CATEGORIES.ANTIGRAVITY,
     'shared-memory': TOOL_CATEGORIES.SHARED_MEMORY,
     'deepinit': TOOL_CATEGORIES.DEEPINIT,
     'deepinit-manifest': TOOL_CATEGORIES.DEEPINIT,
@@ -62,4 +59,3 @@ export function filterDisabledTools(tools, envValue) {
         return tools;
     return tools.filter(tool => !tool.category || !disabledGroups.has(tool.category));
 }
-//# sourceMappingURL=disable-tools.js.map

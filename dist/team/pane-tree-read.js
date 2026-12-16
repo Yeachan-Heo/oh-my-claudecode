@@ -93,4 +93,3 @@ export async function readFencedPaneTree(ownership, ops, persisted, earlier = []
     const toSignal = kept.filter((tree) => !signalledByCaller.has(JSON.stringify(serializePaneTree(tree))));
     return { trees: uniquePaneTrees([...toSignal, fresh]), record: all.length > uniquePaneTrees(kept).length ? all.map(serializePaneTree) : undefined };
 }
-//# sourceMappingURL=pane-tree-read.js.map

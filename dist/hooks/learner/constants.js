@@ -44,4 +44,3 @@ export const REQUIRED_METADATA_FIELDS = ['id', 'name', 'description', 'triggers'
 export const MAX_SKILLS_PER_SESSION = 10;
 /** Debug mode enabled */
 export const DEBUG_ENABLED = isDebugEnabled('learner');
-//# sourceMappingURL=constants.js.map

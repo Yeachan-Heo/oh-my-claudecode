@@ -254,4 +254,3 @@ export function getAggregatedStats() {
         };
     }
 }
-//# sourceMappingURL=auto-invoke.js.map

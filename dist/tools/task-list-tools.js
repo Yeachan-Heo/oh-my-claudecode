@@ -85,4 +85,3 @@ export const taskListTool = {
         return { content: [{ type: 'text', text: text.length > 400 ? `${text.slice(0, 399)}…` : text }] };
     },
 };
-//# sourceMappingURL=task-list-tools.js.map
