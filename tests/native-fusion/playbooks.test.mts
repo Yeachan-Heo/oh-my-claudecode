@@ -112,6 +112,19 @@ test('bare flags select one ID, with optional equals or a fully quoted value', (
   for (const args of cases) assert.equal(parsePlaybookInvocation(args), 'feature', args);
 });
 
+test('word-internal apostrophes preserve playbook selectors without exposing quoted flags', () => {
+  for (const prose of ["update the user's guide", "don't change behavior"]) {
+    for (const selector of ['--playbook feature', '--playbook=feature']) {
+      const args = `${prose} ${selector}`;
+      assert.equal(parsePlaybookInvocation(args), 'feature', args);
+      assert.equal(parsePlaybookInvocation(`${prose} '--playbook bug-fix' ${selector}`), 'feature');
+      assert.equal(parsePlaybookInvocation(`"${args}"`), undefined);
+      assert.equal(parsePlaybookInvocation(`${prose} '${selector}'`), undefined);
+      assert.equal(parsePlaybookInvocation(`${prose} -- ${selector}`), undefined);
+    }
+  }
+});
+
 test('quoted, escaped, embedded, and post-terminator flags remain task text', () => {
   const cases = [
     "'--playbook feature'",

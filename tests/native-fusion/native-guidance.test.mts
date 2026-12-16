@@ -26,6 +26,7 @@ import {
   writeGuidanceBlock,
 } from '../../src/agents/native-guidance.ts';
 import { loadPlaybookCatalog, parsePlaybookInvocation } from '../../src/features/builtin-skills/playbooks.ts';
+import { maskInvocationScope, selectSkillInvocationMode } from '../../src/features/builtin-skills/runtime-guidance.ts';
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
 const agentsDir = join(root, 'agents');
@@ -119,6 +120,25 @@ test('every catalog owner carries its relative catalog exactly once and resolves
     }
   }
   assert.equal(seen.size, 22);
+});
+
+test('word-internal apostrophes preserve mode selectors while quoted modes stay literal', () => {
+  for (const prose of ["update the user's guide", "don't change behavior"]) {
+    assert.equal(maskInvocationScope(prose), prose);
+    for (const [skill, mode] of [
+      ['ai-slop-cleaner', 'comments'],
+      ['ai-slop-cleaner', 'agent-docs'],
+      ['technical-writing', 'unslop'],
+    ]) {
+      const args = `${prose} --${mode}`;
+      assert.equal(selectSkillInvocationMode(skill, args), mode, args);
+      assert.equal(selectSkillInvocationMode(skill, `${prose} 'literal scope' --${mode}`), mode);
+      assert.equal(selectSkillInvocationMode(skill, `"${args}"`), undefined);
+      assert.equal(selectSkillInvocationMode(skill, `${prose} '--${mode}'`), undefined);
+      assert.equal(selectSkillInvocationMode(skill, `${prose} -- --${mode}`), undefined);
+    }
+    assert.throws(() => selectSkillInvocationMode('ai-slop-cleaner', `${prose} --comments --agent-docs`), /Conflicting modes/);
+  }
 });
 
 test('the compacted shim delivers the full selector contract with a relative catalog and resource pointer', () => {
