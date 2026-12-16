@@ -1226,6 +1226,14 @@ async function main() {
     const directory = data.cwd || data.directory || process.cwd();
     const toolInput = data.tool_input || data.toolInput || {};
 
+    // Opt-in task list (OMC_TASK_LIST=1): this hook saves the list call, so the list needs no hook of its own (see jev-task-list.mjs).
+    if (process.env.OMC_TASK_LIST === '1') {
+      try {
+        const lib = await import(pathToFileURL(join(__dirname, 'lib', 'jev-task-list.mjs')).href);
+        if (lib.isListTool(toolName, lib.agentKey(data)) && !lib.skipped('post-tool-use')) lib.recordListCall(data, await lib.hookEnv(data));
+      } catch { /* never breaks the hook */ }
+    }
+
     // Work-state registry of the opt-in Jev compaction point (changed files, git, open tasks, last error).
     if ((process.env.OMC_JEV || '').includes('compaction')) {
       try {

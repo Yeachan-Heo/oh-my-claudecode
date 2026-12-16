@@ -278,7 +278,7 @@ describe('task list: one switch (the PostToolUse verifier saves the list)', () =
     const sid = session();
     const w = await hook('post-tool-verifier.mjs', postToolUse(sid, LIST_TOOL, { items: [{ content: 'Alpha', status: 'in_progress' }, { content: 'Beta', status: 'pending' }] }, { tool_use_id: 'tu1' }));
     expect(w.code).toBe(0);
-    expect(w.json?.continue).toBe(true);
+    expect(JSON.parse(w.stdout).continue).toBe(true);
     expect(listOf(sid, 'main').items).toHaveLength(2);
   });
 
@@ -300,7 +300,7 @@ describe('task list: one switch (the PostToolUse verifier saves the list)', () =
     const before = listOf(sid, 'main').updates;
     const advance = postToolUse(sid, LIST_TOOL, { advance: true }, { tool_use_id: 'tu2' });
     const [a, b] = await Promise.all([hook('post-tool-verifier.mjs', advance), hook('jev-task-list-state.mjs', advance)]);
-    expect(a.json?.continue).toBe(true);
+    expect(JSON.parse(a.stdout).continue).toBe(true);
     expect(b.json).toEqual({ continue: true, suppressOutput: true });
     const l = listOf(sid, 'main');
     expect(statuses(l.items)).toBe('completed,in_progress,pending');
