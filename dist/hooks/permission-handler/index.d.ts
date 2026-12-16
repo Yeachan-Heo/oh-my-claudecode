@@ -18,8 +18,13 @@ export interface HookOutput {
     hookSpecificOutput?: {
         hookEventName: string;
         decision?: {
-            behavior: 'allow' | 'deny' | 'ask';
-            reason?: string;
+            behavior: 'allow';
+            updatedInput?: unknown;
+            updatedPermissions?: unknown;
+        } | {
+            behavior: 'deny';
+            message?: string;
+            interrupt?: boolean;
         };
     };
 }
@@ -51,4 +56,3 @@ export declare function processPermissionRequest(input: PermissionRequestInput):
  * Main hook entry point
  */
 export declare function handlePermissionRequest(input: PermissionRequestInput): Promise<HookOutput>;
-//# sourceMappingURL=index.d.ts.map

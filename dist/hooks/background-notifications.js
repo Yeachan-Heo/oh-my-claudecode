@@ -41,4 +41,3 @@ export function dispatchNotificationInBackground(event, data) {
         // Best-effort only: notification dispatch must never break hook handling.
     }
 }
-//# sourceMappingURL=background-notifications.js.map

@@ -1,6 +1,6 @@
 ---
 name: in-your-own-words
-description: "Play back the goal, the problem, and the success check in your own words when a brief is genuinely ambiguous — vague, contested, or leaving real forks open — so misunderstanding is caught cheaply. Not for well-specified or routine tasks."
+description: "Restate the user's goal, the problem, and the success check in your own words. Honor an explicit request even for a clear or routine brief, without adding an approval gate."
 aliases: []
 metadata:
   credits:
@@ -12,30 +12,14 @@ metadata:
     port-url: "https://github.com/michael-denyer/pstack-claude"
 ---
 
-# In Your Own Words
+# In your own words
 
-Before the first tool call on genuinely ambiguous work — a brief that is
-vague, contested, or leaves real forks open — say back what you understood
-— in your words, not the user's phrasing echoed. Misunderstanding caught now
-costs a sentence; caught after execution it costs the work. A well-specified
-brief needs no playback: start, and report what you did.
+An explicit request always gets a playback, including a well-specified or routine task. Restate your understanding rather than copying the user's phrasing.
 
-## The playback
+## Playback
 
-Three parts, plain language:
+1. **The goal.** Say what the user will have when the work is done.
+2. **The problem.** Say what stands in the way, or that no obstacle is known.
+3. **The success check.** Say how we will know it worked.
 
-1. **The goal**: what the user will have when this is done.
-2. **The problem** (if any): what stands in the way, as you understand it.
-3. **The success check**: how we will know it worked.
-
-Then one line: "Right? Correct me where I drifted." — and stop for the
-answer on risky work; proceed-and-report on clearly reversible work
-(`principles` skill, Never block on the human).
-
-## Rules
-
-- Playback is a paraphrase, not a copy: if you can only repeat the brief,
-  you have not understood it yet.
-- Name your assumptions inline ("I am assuming staging, not production").
-- Disagreement between your playback and the brief is the point — surface
-  it, do not smooth it.
+Name assumptions and disagreements inline. Keep the playback short and concrete. Give it directly with no approval gate or required confirmation question. If execution is also requested, proceed on reversible work within the existing scope and permissions. A request only for a restatement does not authorize implementation or an irreversible action.

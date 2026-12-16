@@ -58,4 +58,3 @@ export declare function renderLedgerRow(entry: LedgerEntry): string;
 export declare function appendLedgerEntry(ledgerPath: string, entry: LedgerEntry): Promise<void>;
 /** Read every entry; malformed rows are skipped with their line number kept out. */
 export declare function readLedger(ledgerPath: string): Promise<LedgerEntry[]>;
-//# sourceMappingURL=ledger.d.ts.map

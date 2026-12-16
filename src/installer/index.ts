@@ -32,10 +32,13 @@ import { getOmcRoot } from '../lib/worktree-paths.js';
 import { syncOmcLearnedUserSkillsForClaudeCode } from '../utils/user-skill-compat.js';
 import { OMC_PLUGIN_ROOT_ENV } from '../lib/env-vars.js';
 import { applyExtraDisallowedToolsToMarkdown, getExtraDisallowedTools, isPlainYamlToken } from '../agents/utils.js';
+import { renderPlaybookSelector } from '../agents/native-guidance.js';
+import { loadPlaybookCatalog, type PlaybookCatalog } from '../features/builtin-skills/playbooks.js';
 import { executeClaudeMdTransaction, isClaudeMdEnabledInConfig } from './claude-md-transaction.js';
 import { HISTORICAL_AGENT_OWNERSHIP, type HistoricalAgentOwnership } from './historical-agent-ownership.js';
 import entitlementManifest from '../config/builtin-skill-entitlements.json' with { type: 'json' };
 import { parseHookInvocation } from '../../scripts/lib/hook-command-normalizer.mjs';
+import { buildStatusLineCommand as buildSharedStatusLineCommand, isOmcStatusLine } from '../../scripts/lib/hud-statusline.mjs';
 
 /** Claude Code configuration directory */
 export const CLAUDE_CONFIG_DIR = getClaudeConfigDir();
@@ -205,9 +208,6 @@ function isDefaultClaudeConfigDirPath(configDir: string): boolean {
   return normalizePath(configDir) === normalizePath(join(homedir(), '.claude'));
 }
 
-function quoteShellArg(value: string): string {
-  return `"${value.replace(/"/g, '\\"')}"`;
-}
 
 export function buildStatusLineCommand(
   nodeBin: string,
@@ -215,33 +215,14 @@ export function buildStatusLineCommand(
   findNodePath?: string,
   cacheWrapperPath?: string,
 ): string {
-  if (isWindows()) {
-    return `${quoteShellArg(nodeBin)} ${quoteShellArg(hudScriptPath)}`;
-  }
-
-  const normalizedHudScriptPath = hudScriptPath.replace(/\\/g, '/');
-
-  if (cacheWrapperPath) {
-    if (isDefaultClaudeConfigDirPath(CLAUDE_CONFIG_DIR)) {
-      return 'sh ${CLAUDE_CONFIG_DIR:-$HOME/.claude}/hud/omc-hud-cache.sh ${CLAUDE_CONFIG_DIR:-$HOME/.claude}/hud/omc-hud.mjs';
-    }
-
-    return `sh ${quoteShellArg(cacheWrapperPath.replace(/\\/g, '/'))} ${quoteShellArg(normalizedHudScriptPath)}`;
-  }
-
-  if (isDefaultClaudeConfigDirPath(CLAUDE_CONFIG_DIR)) {
-    if (findNodePath) {
-      return 'sh ${CLAUDE_CONFIG_DIR:-$HOME/.claude}/hud/find-node.sh ${CLAUDE_CONFIG_DIR:-$HOME/.claude}/hud/omc-hud.mjs';
-    }
-
-    return 'node ${CLAUDE_CONFIG_DIR:-$HOME/.claude}/hud/omc-hud.mjs';
-  }
-
-  if (findNodePath) {
-    return `sh ${quoteShellArg(findNodePath.replace(/\\/g, '/'))} ${quoteShellArg(normalizedHudScriptPath)}`;
-  }
-
-  return `node ${quoteShellArg(normalizedHudScriptPath)}`;
+  return buildSharedStatusLineCommand({
+    windows: isWindows(),
+    defaultConfigDir: isDefaultClaudeConfigDirPath(CLAUDE_CONFIG_DIR),
+    nodeBin,
+    hudScriptPath,
+    findNodePath,
+    cacheWrapperPath,
+  });
 }
 
 
@@ -301,31 +282,9 @@ export function isHudEnabledInConfig(): boolean {
   }
 }
 
-/**
- * Detect whether a statusLine config belongs to oh-my-claudecode.
- *
- * Checks the command string for known OMC HUD paths so that custom
- * (non-OMC) statusLine configurations are preserved during forced
- * updates/reconciliation.
- *
- * @param statusLine - The statusLine setting object from settings.json
- * @returns true if the statusLine was set by OMC
- */
-export function isOmcStatusLine(statusLine: unknown): boolean {
-  if (!statusLine) return false;
-  // Legacy string format (pre-v4.5): "~/.claude/hud/omc-hud.mjs"
-  if (typeof statusLine === 'string') {
-    return statusLine.includes('omc-hud');
-  }
-  // Current object format: { type: "command", command: "node ...omc-hud.mjs" }
-  if (typeof statusLine === 'object') {
-    const sl = statusLine as Record<string, unknown>;
-    if (typeof sl.command === 'string') {
-      return sl.command.includes('omc-hud');
-    }
-  }
-  return false;
-}
+// Shared with scripts/hud-setup.mjs. Custom (non-OMC) statusLine configurations
+// stay unchanged during forced updates because isOmcStatusLine() is false for them.
+export { isOmcStatusLine };
 
 /**
  * Known OMC hook script filenames installed into .claude/hooks/.
@@ -811,9 +770,9 @@ function configureInstallerSettings(
         chmodSync(findNodeDest, 0o755);
         chmodSync(cacheWrapperDest, 0o755);
         chmodSync(configDirHelperDest, 0o755);
-        statusLineCommand = buildStatusLineCommand(nodeBin, context.hudScriptPath.replace(/\\/g, '/'), findNodeDest, cacheWrapperDest);
+        statusLineCommand = buildStatusLineCommand(nodeBin, context.hudScriptPath, findNodeDest, cacheWrapperDest);
       } catch {
-        statusLineCommand = buildStatusLineCommand(nodeBin, context.hudScriptPath.replace(/\\/g, '/'));
+        statusLineCommand = buildStatusLineCommand(nodeBin, context.hudScriptPath);
       }
     } else {
       statusLineCommand = buildStatusLineCommand(nodeBin, context.hudScriptPath);
@@ -1866,7 +1825,7 @@ function upsertYamlStringField(frontmatter: string, key: string, value: string):
   return `${frontmatter.trimEnd()}\n${line}`;
 }
 
-function renderCompactPluginSkillShim(skillDirName: string, content: string): string {
+function renderCompactPluginSkillShim(skillDirName: string, content: string, selector: string): string {
   const parsed = parseFrontmatter(content);
   let frontmatter = extractFrontmatterBlock(content) ?? `name: ${skillDirName}`;
   const rawDescription = getFrontmatterStringValue(parsed.metadata, 'short_description')
@@ -1878,7 +1837,15 @@ function renderCompactPluginSkillShim(skillDirName: string, content: string): st
   frontmatter = upsertYamlStringField(frontmatter, 'description', description);
   frontmatter = upsertYamlStringField(frontmatter, 'omc-full-body', fullBodyRelPath);
 
-  return `---\n${frontmatter.trim()}\n---\n\n${PLUGIN_COMPACT_SKILL_SHIM_MARKER}\nRead and follow the full skill body at \`${'${CLAUDE_PLUGIN_ROOT:-${OMC_PLUGIN_ROOT}}'}/${PLUGIN_FULL_SKILL_BODIES_DIR}/${skillDirName}/SKILL.md\`.\nThe plugin root is the directory containing both \`skills/\` and \`${PLUGIN_FULL_SKILL_BODIES_DIR}/\`. Do not resolve \`${PLUGIN_FULL_SKILL_BODIES_DIR}/${skillDirName}/SKILL.md\` under this shim's \`skills/${skillDirName}/\` directory.\n`;
+  const selectorBlock = selector ? `\n${selector}\n` : '';
+  return `---\n${frontmatter.trim()}\n---\n\n${PLUGIN_COMPACT_SKILL_SHIM_MARKER}\nRead and follow the full skill body at \`${'${CLAUDE_PLUGIN_ROOT:-${OMC_PLUGIN_ROOT}}'}/${PLUGIN_FULL_SKILL_BODIES_DIR}/${skillDirName}/SKILL.md\`.\nPlugin root: parent of \`skills/\` and \`${PLUGIN_FULL_SKILL_BODIES_DIR}/\`; not \`skills/${skillDirName}/\`.\n${selectorBlock}`;
+}
+
+/** Keep the shared bounded selector only for catalog-owning skills. */
+function renderCompactPlaybookSelector(catalog: PlaybookCatalog | undefined, skillDirName: string): string {
+  if (!catalog) return '';
+  const owner = skillDirName.trim().toLowerCase().replace(/^omc-(plan|review)$/, '$1');
+  return renderPlaybookSelector(owner, catalog);
 }
 
 export function compactPluginSkillPayload(targetRoot: string): { compacted: number; totalBytes: number; errors: string[] } {
@@ -1913,6 +1880,19 @@ export function compactPluginSkillPayload(targetRoot: string): { compacted: numb
     return { compacted, totalBytes, errors };
   }
 
+  // Validate an existing catalog once, before rewriting any skills. Payloads
+  // without a catalog still receive compact shims without selectors.
+  let catalog: PlaybookCatalog | undefined;
+  const catalogPath = join(skillsDir, 'map', 'playbooks', 'index.json');
+  if (existsSync(catalogPath)) {
+    try {
+      catalog = loadPlaybookCatalog(skillsDir);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      return { compacted, totalBytes, errors: [`Failed to read the bundled playbook catalog at ${catalogPath}: ${message}`] };
+    }
+  }
+
   for (const entry of skillEntries) {
     if (!entry.isDirectory()) continue;
 
@@ -1926,7 +1906,7 @@ export function compactPluginSkillPayload(targetRoot: string): { compacted: numb
       rmSync(archivedSkillDir, { recursive: true, force: true });
       cpSync(skillDir, archivedSkillDir, { recursive: true, force: true });
 
-      const shim = renderCompactPluginSkillShim(entry.name, content);
+      const shim = renderCompactPluginSkillShim(entry.name, content, renderCompactPlaybookSelector(catalog, entry.name));
       writeFileSync(skillPath, shim);
       totalBytes += Buffer.byteLength(shim, 'utf-8');
       compacted += 1;
@@ -2337,6 +2317,12 @@ export function syncPersistedSetupVersion(options?: {
 
   if (config.setupVersion === normalizedVersion) {
     return false;
+  }
+
+  // Runtime reconciliation can run repeatedly before the next interactive welcome.
+  if (/^v?[2-4](\.|$)/.test(String(config.setupVersion)) ||
+      (config.setupCompleted && (!config.setupVersion || config.setupVersion === 'unknown'))) {
+    config.pendingLegacyMigration = true;
   }
 
   mkdirSync(dirname(configPath), { recursive: true });

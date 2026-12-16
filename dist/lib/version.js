@@ -122,4 +122,3 @@ export function isRuntimePackageLocal() {
     }
     return false;
 }
-//# sourceMappingURL=version.js.map

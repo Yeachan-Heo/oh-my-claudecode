@@ -11,7 +11,7 @@ Autopilot takes a brief product idea and autonomously handles the full lifecycle
 
 <Use_When>
 - User wants end-to-end autonomous execution from an idea to working code
-- User says "autopilot", "auto pilot", "autonomous", "build me", "create me", "make me", "full auto", "handle it all", or "I want a/an..."
+- User says "autopilot", "auto pilot", "autonomous", "build me", "create me", "make me", "full auto", or "I want a/an..."
 - Task requires multiple phases: planning, coding, testing, and validation
 - User wants hands-off execution and is willing to let the system run to completion
 </Use_When>
@@ -266,3 +266,12 @@ When autopilot detects a ralplan consensus plan (`.omc/plans/ralplan-*.md` or `.
 
 Autopilot starts directly at Phase 2 using executor agents and Ralph persistence.
 </Advanced>
+
+<!-- omc-native-guidance:playbooks:start -->
+## Bundled playbooks
+Catalog: `../map/playbooks/index.json` relative to this skill directory.
+- `--playbook autopilot-full`: read `../map/playbooks/autopilot-full.md` (native owner `autopilot`).
+Direct Skill invocations must inspect the invocation arguments. A bare `--playbook ID` or `--playbook=ID` selects exactly one listed recipe. Quoted or escaped flags, backtick spans, and text after a bare `--` remain literal task text.
+Read the selected resource as additional instructions before proceeding. Missing, unknown, conflicting, or wrong-owner selections are errors; do not fall back to the ordinary workflow. Without an explicit selector, keep the ordinary skill behavior.
+Selection does not execute a workflow, change state, grant permissions, or provide approval. Preserve the requested scope and any --review restriction.
+<!-- omc-native-guidance:playbooks:end -->

@@ -188,4 +188,3 @@ export function createContentHash(content) {
 export function isDuplicateByContentHash(hash, cache) {
     return cache.has(hash);
 }
-//# sourceMappingURL=matcher.js.map

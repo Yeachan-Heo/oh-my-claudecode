@@ -589,4 +589,3 @@ function buildContext(state, tracking) {
 export function hasPipelineTracking(state) {
     return readPipelineTracking(state) !== null;
 }
-//# sourceMappingURL=pipeline.js.map

@@ -1,13 +1,19 @@
 ---
 name: map
-description: The yard's skill map — which skill owns which job, in delivery-loop order. Use when something needs doing but not which of the shipped skills owns it; the map routes, it never executes.
+description: The yard's skill map in delivery-loop order. Use when you know the job but not its owner. Help questions return a grounded suggestion; explicit work requests route to the owning skill.
 argument-hint: "[what are you trying to do]"
 disable-model-invocation: true
 ---
 
 # Map
 
-You know something needs doing; you do not know which skill owns it. Find the job below and follow its route. Most routes call the Skill tool; a route marked manual gives you the slash command to invoke yourself because model invocation is disabled. The map routes and explains nothing twice — each routed skill owns its own doctrine.
+You know something needs doing; you do not know which skill owns it. Find the job below. For a help question, read the relevant skill and return a grounded suggested prompt and source pointer. This help turn ends there. An explicit request to do the work may route to a model-invocable skill; manual-only routes give the user its slash command. Each routed skill owns its procedure.
+
+## Explicit bundled recipes
+
+For `--playbook <id>`, read [the bundled catalog](playbooks/index.json), then the selected recipe under `playbooks/`. The catalog owns the allowed IDs and native owners. Match exactly one ID and forward it with the task to that owner. Reject unknown, repeated, missing, or owner-incompatible selections; treat quoted examples, escaped flags, and text after an unquoted `--` as task data. A recipe is additional instructions, not proof that work ran or permission to start a mode, publish, merge, delete, install, or spend an evaluation budget.
+
+Read the selected recipe before following it. Report its named unavailable-host requirements rather than substituting a fake implementation. The map can explain a recipe without invoking its owner. Explicit execution still follows the owner's approval and permission boundaries.
 
 ## The delivery loop
 
@@ -80,7 +86,37 @@ You know something needs doing; you do not know which skill owns it. Find the jo
 
 ## Rules
 
-- The map routes; it never executes. Each ordinary row resolves to one Skill-tool call — make it, then follow that skill's doctrine. For a manual-only route, show the user its slash command; do not try to call the Skill tool.
+- Help questions return a suggested prompt and source pointer without starting the suggested workflow. Explicit execution requests route to one appropriate Skill-tool call when model invocation is supported. For a manual-only route, show its slash command.
 - When two rows both fit, the delivery loop above is the tiebreak: earlier legs come first.
 - Phase boundaries (continue / re-enter from disk / hand off / compact) are defined in `launch`'s Context hygiene — the map does not restate them.
 - A job matching no row is itself information: say so plainly rather than picking the nearest-sounding skill.
+
+<!-- omc-native-guidance:playbooks:start -->
+## Bundled playbooks
+Catalog: `playbooks/index.json` relative to this skill directory.
+- `--playbook authoring-a-skill`: read `playbooks/authoring-a-skill.md` (native owner `skill`).
+- `--playbook autonomous-run`: read `playbooks/autonomous-run.md` (native owner `ralph`).
+- `--playbook autopilot-full`: read `playbooks/autopilot-full.md` (native owner `autopilot`).
+- `--playbook autopilot-stack`: read `playbooks/autopilot-stack.md` (native owner `stacked-delivery`).
+- `--playbook babysit`: read `playbooks/babysit.md` (native owner `babysit`).
+- `--playbook bug-fix`: read `playbooks/bug-fix.md` (native owner `debug`).
+- `--playbook eval`: read `playbooks/eval.md` (native owner `arena`).
+- `--playbook feature`: read `playbooks/feature.md` (native owner `execute`).
+- `--playbook hillclimb`: read `playbooks/hillclimb.md` (native owner `hillclimb`).
+- `--playbook investigation`: read `playbooks/investigation.md` (native owner `research`).
+- `--playbook multi-phase-plan`: read `playbooks/multi-phase-plan.md` (native owner `plan`).
+- `--playbook opening-a-pr`: read `playbooks/opening-a-pr.md` (native owner `pr`).
+- `--playbook pause-safely`: read `playbooks/pause-safely.md` (native owner `cancel`).
+- `--playbook perf-issue`: read `playbooks/perf-issue.md` (native owner `debug`).
+- `--playbook prototype`: read `playbooks/prototype.md` (native owner `architect`).
+- `--playbook refactoring`: read `playbooks/refactoring.md` (native owner `execute`).
+- `--playbook runtime-forensics`: read `playbooks/runtime-forensics.md` (native owner `debug`).
+- `--playbook session-pickup`: read `playbooks/session-pickup.md` (native owner `recall`).
+- `--playbook shipping`: read `playbooks/shipping.md` (native owner `stacked-delivery`).
+- `--playbook trace-forensics`: read `playbooks/trace-forensics.md` (native owner `trace`).
+- `--playbook visual-parity`: read `playbooks/visual-parity.md` (native owner `visual-verdict`).
+- `--playbook worktree-cleanup`: read `playbooks/worktree-cleanup.md` (native owner `project-session-manager`).
+Direct Skill invocations must inspect the invocation arguments. A bare `--playbook ID` or `--playbook=ID` selects exactly one listed recipe. Quoted or escaped flags, backtick spans, and text after a bare `--` remain literal task text.
+Read the selected resource as additional instructions before proceeding. Missing, unknown, conflicting, or wrong-owner selections are errors; do not fall back to the ordinary workflow. Without an explicit selector, keep the ordinary skill behavior.
+Selection does not execute a workflow, change state, grant permissions, or provide approval. Preserve the requested scope and any --review restriction.
+<!-- omc-native-guidance:playbooks:end -->

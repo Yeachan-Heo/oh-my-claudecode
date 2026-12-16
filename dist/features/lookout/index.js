@@ -563,4 +563,3 @@ export function resolveBriefArg(briefArg) {
     }
     return { text, source: "file" };
 }
-//# sourceMappingURL=index.js.map

@@ -278,4 +278,3 @@ export declare function formatPrd(prd: PRD): string;
  * Format next story prompt for injection into ralph
  */
 export declare function formatNextStoryPrompt(story: UserStory, prdPath?: string): string;
-//# sourceMappingURL=prd.d.ts.map

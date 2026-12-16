@@ -51,4 +51,3 @@ export declare function summarizeArtifactBody(body: string, maxChars?: number): 
 export declare function createArtifactDescriptorFromPath(path: string, options: CreateArtifactDescriptorOptions): ArtifactDescriptor;
 export declare function writeTextArtifact(options: WriteTextArtifactOptions): ArtifactDescriptor;
 export declare function createArtifactHandoff(options: CreateArtifactHandoffOptions): ArtifactHandoff;
-//# sourceMappingURL=artifact-descriptor.d.ts.map

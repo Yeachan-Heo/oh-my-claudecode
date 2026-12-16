@@ -62,6 +62,8 @@ export declare const _testInternals: {
  */
 export declare function shouldUseClaudeBareMode(env?: NodeJS.ProcessEnv): boolean;
 export declare function getContract(agentType: CliAgentType): CliAgentContract;
+/** Return the provider's executable name without applying runtime policy gates. */
+export declare function getCliBinaryName(agentType: CliAgentType): string;
 export declare function isCliAvailable(agentType: CliAgentType): boolean;
 export declare function validateCliAvailable(agentType: CliAgentType): void;
 export declare function resolveValidatedBinaryPath(agentType: CliAgentType): string;
@@ -119,4 +121,3 @@ export declare function isHeadlessSupportedOnPlatform(agentType: CliAgentType, _
 export declare function assertHeadlessSupported(agentType: CliAgentType): void;
 export declare function getPromptModeArgs(agentType: CliAgentType, instruction: string): string[];
 export {};
-//# sourceMappingURL=model-contract.d.ts.map

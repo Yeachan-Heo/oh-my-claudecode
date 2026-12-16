@@ -23,4 +23,3 @@ export declare function repairTornTail(runDir: string, nowMs: number, expected?:
     repaired: boolean;
     copy: string | null;
 };
-//# sourceMappingURL=run-gc-repair.d.ts.map

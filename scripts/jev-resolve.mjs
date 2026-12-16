@@ -302,6 +302,8 @@ export function parseJevEnv(point, env = process.env, permissionMode) {
     }
   }
   if (off) return "off";
+  // Retired (#5039): `all` must not switch it on either.
+  if (point === "intent") return "off";
   if (NAMED_ONLY_POINTS.has(point)) {
     sawAll = false;
     activateAll = false;
