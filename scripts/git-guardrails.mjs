@@ -17,6 +17,7 @@
  *   git clean -f / --force        - destroys untracked files
  *   git branch -D                 - force-deletes a branch
  *   git checkout/restore .        - discards working-tree changes
+ *   git commit --no-verify, -n    - bypasses the pre-commit and commit-msg hooks
  *
  * A guardrail must bite to count: feed it a planted violation and watch it
  * block before trusting it in a session (see refit's landing rule).
@@ -35,6 +36,7 @@ const LABELS = {
   forceDelete: 'git branch -D',
   checkout: 'git checkout . (working-tree discard)',
   restore: 'git restore . (working-tree discard)',
+  commit: 'git commit --no-verify',
 };
 
 // The mark of a $'...' part whose escapes do not decode (ansiValue gives null): bash may read any text there, so the value of the word
@@ -839,6 +841,40 @@ function containsForceFlag(options, valueOptions = []) {
 // The subcommands whose flags and pathspecs decide the verdict: an undecoded argument of one of them may be such a flag or pathspec.
 const DESTRUCTIVE_SUBCOMMANDS = new Set(['reset', 'clean', 'branch', 'checkout', 'restore']);
 
+// The value options of git commit: the word after one is its value, whatever it looks like (-m "--no-verify" is a message). A letter in a short
+// cluster takes the rest of the word, or the next word when the cluster ends there (-am "msg"). -u and -S take an attached value only, so they end the cluster.
+const COMMIT_VALUE_OPTIONS = new Set([
+  '--message', '--file', '--author', '--date', '--template', '--cleanup', '--reuse-message', '--reedit-message', '--squash', '--fixup', '--trailer',
+  '--pathspec-from-file',
+]);
+const COMMIT_VALUE_LETTERS = 'mFCct';
+
+// The hook-bypass flag of git commit among its options (before --): --no-verify, any unambiguous prefix of it from --no-v, or -n, also in a short cluster
+// before a value letter (-an, -nm). -mn is -m with the value n, not the flag.
+function commitLabel(args) {
+  for (let index = 0; index < args.length && args[index] !== '--'; index += 1) {
+    const arg = args[index];
+    // A word that may be an option (it starts with a dash, or with a word whose escapes do not decode) is not known when it does not decode.
+    if (arg.includes(UNDECODED) && (arg.startsWith('-') || arg.startsWith(UNDECODED))) return UNDECODED_LABEL;
+    if (arg.length >= 6 && '--no-verify'.startsWith(arg)) return LABELS.commit;
+    if (COMMIT_VALUE_OPTIONS.has(arg)) {
+      index += 1;
+      continue;
+    }
+    if (!/^-[^-]+$/.test(arg)) continue;
+    for (let i = 0; i < arg.length - 1; i += 1) {
+      const letter = arg[i + 1];
+      if (letter === 'n') return LABELS.commit;
+      if (COMMIT_VALUE_LETTERS.includes(letter)) {
+        if (i + 1 === arg.length - 1) index += 1;
+        break;
+      }
+      if (letter === 'u' || letter === 'S') break;
+    }
+  }
+  return null;
+}
+
 function destructiveLabel(tokens) {
   const invocation = gitInvocation(tokens);
   if (!invocation) return null;
@@ -862,6 +898,8 @@ function destructiveLabel(tokens) {
       ? null
       : LABELS.push;
   }
+
+  if (subcommand === 'commit') return commitLabel(args);
 
   if (subcommand === 'reset') {
     const options = optionsBeforeSeparator(args);
@@ -1043,6 +1081,8 @@ const XARGS_LABELS = new Map([
   ['branch', LABELS.forceDelete],
   ['checkout', LABELS.checkout],
   ['restore', LABELS.restore],
+  // The input of xargs can add the flag to a commit, so a commit under xargs is refused whatever its words.
+  ['commit', LABELS.commit],
 ]);
 
 // True when a here-document at any depth of a text has no closing line: among the here-documents of the text (the ones in the body of
