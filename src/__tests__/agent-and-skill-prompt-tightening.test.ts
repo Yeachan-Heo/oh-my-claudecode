@@ -325,17 +325,17 @@ describe('omc-doctor skill', () => {
     expect(fix).toContain('`STALE_THRESHOLD_MS` in `src/utils/paths.ts`');
     expect(fix).toContain('it is left in place and reported');
     // The stale-cache section applies the same rule through its reference to the guard of the first section.
-    expect(section(text, 'Fix: Stale Cache')).toContain('the 10-minute freshness rule with its other limits');
+    expect(guideSection(guide, 'fix-stale-cache')).toContain('the 10-minute freshness rule with its other limits');
   });
 
   test('cache fix sections state the no-prune rule and keep pinned versions', () => {
     const outdated = section(text, 'Fix: Outdated Plugin');
-    const stale = section(text, 'Fix: Stale Cache');
+    const stale = guideSection(guide, 'fix-stale-cache');
     expect(outdated).toContain(NO_PRUNE_RULE);
     expect(stale).toContain(NO_PRUNE_RULE);
     expect(outdated).toContain('Diagnostics do not authorize removal or setup changes');
     expect(stale).toContain('Diagnostics do not authorize removal or setup changes');
-    expect(stale).toContain('Everything the **Cache guard** of "Fix: Outdated Plugin" above says applies to the command below unchanged');
+    expect(stale).toContain('Everything the **Cache guard** of "Fix: Outdated Plugin" in the skill says applies to the command of this section unchanged');
     expect(stale).toContain('Move aside only unprotected versions, and report the protected versions kept.');
     expect(outdated).toContain('If every cached version is protected, move nothing and report the protection instead of running the command below.');
     expect(outdated).toContain('installed_plugins.json');
@@ -344,7 +344,7 @@ describe('omc-doctor skill', () => {
 
   test('the cache guard names every protection source and the fail-closed rule once, and the stale-cache section applies it', () => {
     // One place holds the rule: the stale-cache section points at it and lists what it covers.
-    const stale = section(text, 'Fix: Stale Cache');
+    const stale = guideSection(guide, 'fix-stale-cache');
     for (const covered of ['the protection sources', 'the pins in `installed_plugins.json`', 'the `installPath` of other plugins', 'the plugin root variables', 'the occupancy records', 'every link on the way', 'the fail-closed refusals with exit code 1', 'the unreadable and missing cache directories']) expect(stale).toContain(covered);
     const fix = guardOfOutdated();
     expect(fix).toContain('by `version` or by `installPath`');
@@ -373,11 +373,10 @@ describe('omc-doctor skill', () => {
   });
 
   test('cache fix sections put backups outside plugins/cache and explain why', () => {
-    for (const heading of ['Fix: Outdated Plugin', 'Fix: Stale Cache']) {
-      const fix = section(text, heading);
+    for (const fix of [section(text, 'Fix: Outdated Plugin'), guideSection(guide, 'fix-stale-cache')]) {
       expect(fix).toContain('plugins/backups/oh-my-claudecode/');
       expect(fix).toContain('outside `plugins/cache/`');
-      expect(fix + guide).not.toContain('.bak-');
+      expect(fix).not.toContain('.bak-');
     }
     expect(section(text, 'Fix: Outdated Plugin')).toContain("OMC's stale cache purge can remove any cache");
   });
@@ -385,7 +384,7 @@ describe('omc-doctor skill', () => {
   // The commented calls name no fixed .bak destination: K makes a new one each time (omc-doctor-backup-destination.test.ts
   // runs them twice and pins that no earlier copy is replaced or nested into).
   test('legacy section has no executable rm -rf and keeps the commented K calls of the backup move', () => {
-    const legacy = section(text, 'Fix: Legacy Curl-Installed Content');
+    const legacy = guideSection(guide, 'fix-legacy-curl-content');
     const executableRm = bashBlocks(legacy).filter((l) => l.includes('rm -rf') && !l.trim().startsWith('#'));
     expect(executableRm).toEqual([]);
     const calls = bashBlocks(legacy).filter((l) => /^# K /.test(l.trim()));
@@ -395,7 +394,7 @@ describe('omc-doctor skill', () => {
   });
 
   test('legacy section states the diagnostics, root-move and ownership-record rules', () => {
-    const legacy = section(text, 'Fix: Legacy Curl-Installed Content');
+    const legacy = guideSection(guide, 'fix-legacy-curl-content');
     expect(legacy).toContain('Diagnostics do not authorize deletion or setup changes');
     expect(legacy).toContain('Do not move entire `agents/`, `commands/`, or `skills/` roots');
     expect(legacy).toMatch(/record the exact target, its ownership evidence, and its contents/);
@@ -406,7 +405,7 @@ describe('omc-doctor skill', () => {
   });
 
   test('legacy section does not contradict itself: custom files in agents/ or skills/ are reported, commands/ is moved file by file', () => {
-    const legacy = section(text, 'Fix: Legacy Curl-Installed Content');
+    const legacy = guideSection(guide, 'fix-legacy-curl-content');
     expect(legacy).toContain('with any such file present, report the mixed installation instead of fixing it');
     expect(legacy).toContain('A `commands/` root that also holds a custom (non-OMC) file is not moved as a whole');
     expect(legacy).toContain('into one new backup directory (`K commands <file>...`)');
