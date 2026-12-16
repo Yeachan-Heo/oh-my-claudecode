@@ -1,10 +1,10 @@
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { describe, expect, it } from 'vitest';
+import { beforeAll, describe, expect, it } from 'vitest';
 
 // Every command in hooks/hooks.json is run twice in fresh, hermetic sandboxes:
 // once through scripts/run.cjs (as Claude Code invokes it) and once with node
@@ -46,6 +46,8 @@ const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const RUN_CJS = join(REPO_ROOT, 'scripts', 'run.cjs');
 const PLUGIN_ROOT_VAR = '${CLAUDE_PLUGIN_ROOT}';
 const SESSION_ID = '11111111-2222-4333-8444-555555555555';
+// Written by writeTimeoutDiagnostic in scripts/run.cjs. Silent for UserPromptSubmit hooks unless OMC_DEBUG_HOOKS=1 or OMC_DEBUG is set.
+const RUN_TIMEOUT_MARKER = /\[run\.cjs\] Hook \S+ timed out after \d+ms/;
 const runner: RunnerExports = require('../../scripts/run.cjs');
 const HOOKS = JSON.parse(readFileSync(join(REPO_ROOT, 'hooks', 'hooks.json'), 'utf-8')) as HooksJson;
 
@@ -100,7 +102,7 @@ const SCENARIOS: Scenario[] = [
   { id: 'kd-ralph', script: 'keyword-detector.mjs', payload: { hook_event_name: 'UserPromptSubmit', prompt: 'ralph: fix the failing test in src/a.ts until it passes' } },
   { id: 'kd-plain', script: 'keyword-detector.mjs', payload: { hook_event_name: 'UserPromptSubmit', prompt: 'what does src/a.ts do?' } },
   { id: 'si-match', script: 'skill-injector.mjs', seed: ['learned'], payload: { hook_event_name: 'UserPromptSubmit', prompt: 'I have a flaky vitest test with fake timers, help' } },
-  { id: 'ss-startup', script: 'session-start.mjs', seed: ['update-cache'], env: { OMC_HOOK_BACKGROUND_CHILD: '1' }, payload: { hook_event_name: 'SessionStart', source: 'startup', model: 'claude-opus-4-7' } },
+  { id: 'ss-startup', script: 'session-start.mjs', seed: ['update-cache'], env: { OMC_HOOK_BACKGROUND_CHILD: '1', OMC_NOTIFY: '0' }, payload: { hook_event_name: 'SessionStart', source: 'startup', model: 'claude-opus-4-7' } },
   { id: 'pte-bash-ls', script: 'pre-tool-enforcer.mjs', payload: pre('Bash', { command: 'ls -la', description: 'list' }) },
   { id: 'pte-agent', script: 'pre-tool-enforcer.mjs', payload: pre('Agent', { subagent_type: 'oh-my-claudecode:executor', description: 'fix', prompt: 'Fix src/a.ts' }) },
   { id: 'pte-task', script: 'pre-tool-enforcer.mjs', payload: pre('Task', { subagent_type: 'oh-my-claudecode:executor', description: 'fix', prompt: 'Fix src/a.ts' }) },
@@ -156,18 +158,33 @@ function normalize(text: string, base: string): string {
     .split(base).join('<SB>')
     .replace(/\d{4}-\d\d-\d\dT\d\d[:-]\d\d[:-]\d\d(?:[.-]\d+)?Z?/g, '<TS>')
     .replace(/\b1[78]\d{8,11}\b/g, '<EPOCH>')
-    .replace(/"(pid|durationMs|duration_ms|elapsedMs|ms|lastAccessed|uptime)":\s*[\d.]+/g, '"$1":<N>')
+    .replace(/"(pid|t|durationMs|duration_ms|elapsedMs|ms|lastAccessed|uptime)":\s*[\d.]+/g, '"$1":<N>')
     .replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/g, id => (id === SESSION_ID ? id : '<UUID>'));
+}
+
+// Detached children of session-start can create or remove entries while the sandbox is walked.
+// An entry that vanishes between listing and reading counts as absent.
+const isGone = (error: unknown) => (error as NodeJS.ErrnoException).code === 'ENOENT';
+
+function listDir(dir: string) {
+  try { return readdirSync(dir, { withFileTypes: true }); } catch (error) { if (isGone(error)) return []; throw error; }
+}
+
+function readText(path: string): string | undefined {
+  try { return readFileSync(path, 'utf-8'); } catch (error) { if (isGone(error)) return undefined; throw error; }
 }
 
 function snapshot(root: string): Map<string, string> {
   const files = new Map<string, string>();
   const walk = (dir: string): void => {
-    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    for (const entry of listDir(dir)) {
       if (entry.name === '.git') continue;
       const path = join(dir, entry.name);
       if (entry.isDirectory()) walk(path);
-      else if (entry.isFile()) files.set(normalize(relative(root, path), root), normalize(readFileSync(path, 'utf-8'), root));
+      else if (entry.isFile()) {
+        const text = readText(path);
+        if (text !== undefined) files.set(normalize(relative(root, path), root), normalize(text, root));
+      }
     }
   };
   walk(root);
@@ -235,6 +252,7 @@ function runOnce(scenario: Scenario, mode: 'run' | 'direct' | 'empty'): Outcome 
     const before = snapshot(base);
     const result = spawnSync(process.execPath, argv, { cwd: proj, env, input: mode === 'empty' ? '' : payload, encoding: 'utf-8', timeout: 30_000 });
     const after = snapshot(base);
+    if (result.status === null) throw new Error(`${mode} ${scenario.id} did not exit: ${result.error?.message ?? result.signal}`);
     return {
       status: result.status,
       stdout: normalize(result.stdout, base),
@@ -264,6 +282,10 @@ function firstAwaitInMain(script: string): string | undefined {
 const scenarioFor = (key: string) => SCENARIOS.filter(scenario => [scenario.script, ...(scenario.args ?? [])].join(' ') === key);
 
 describe.skipIf(process.platform === 'win32')('hooks/hooks.json through run.cjs matches direct execution', () => {
+  beforeAll(() => {
+    if (!existsSync(join(REPO_ROOT, 'dist', 'hooks'))) throw new Error('dist/hooks is missing; build dist first: npx tsc -p tsconfig.build.json');
+  });
+
   it('every hooks.json command has a scenario, except the known exceptions', () => {
     const keys = [...new Set(hookCommands().map(({ key }) => key))];
     const missing = keys.filter(key => !scenarioFor(key).length && !KNOWN_EXCEPTIONS[key.split(' ')[0]]);
@@ -282,7 +304,9 @@ describe.skipIf(process.platform === 'win32')('hooks/hooks.json through run.cjs 
   });
 
   it.each(SCENARIOS.map(scenario => [scenario.id, scenario] as const))('%s: run.cjs matches direct execution', (_id, scenario) => {
-    expect(outcome(scenario, 'run')).toEqual(outcome(scenario, 'direct'));
+    const run = outcome(scenario, 'run');
+    expect(run.stderr).not.toMatch(RUN_TIMEOUT_MARKER);
+    expect(run).toEqual(outcome(scenario, 'direct'));
   }, 60_000);
 
   it.each([...WORKER_SCRIPTS].filter(script => !STATIC_STDIN_ONLY.has(script)))('%s: a scenario depends on the payload (empty stdin differs)', (script) => {
