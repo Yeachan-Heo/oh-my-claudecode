@@ -2990,6 +2990,7 @@ describe('jev-compaction module: settings fallback for the options of the stages
     ['OMC_JEV_COMPACT_FULL_INPUT', 'active', (c) => c.fullInput, true, false],
     ['OMC_JEV_COMPACT_JEV_STAGES', 'active', (c) => c.jevStages, true, false],
     ['OMC_JEV_COMPACT_OWNER_LAST', 'active', (c) => c.ownerLast, true, false],
+    ['OMC_JEV_COMPACT_REGRET', 'shadow', (c) => c.regret, 'shadow', 'off'],
     ['OMC_JEV_COMPACT_ARCHIVE', 'active', (c) => c.archive, 'active', 'off'],
     ['OMC_JEV_COMPACT_JEV_USAGE', '1', (c) => c.jevUsage, true, false],
     ['OMC_JEV_COMPACT_TAIL_BY_LOOP', 'active', (c) => c.tailByLoop, true, false],
@@ -3764,7 +3765,7 @@ describe('jev-compaction module: refused batches, unrated results, well-formed b
   it('a host that rejects the turn.step registration still gets the other handlers', () => {
     const seen = [];
     register((event) => { if (event === 'turn.step') throw new Error('unknown event'); seen.push(event); });
-    expect(seen).toEqual(['session.compact', 'turn.complete', 'session.start']);
+    expect(seen).toEqual(['session.compact', 'turn.complete', 'session.start', 'tool.call']);
   });
 
   it('without String.prototype.toWellFormed the regular expression gives the same result as the native method', () => {
