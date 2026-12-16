@@ -70,6 +70,7 @@ function writeFakeProvider(dir: string, provider: string): string {
     'const prompt = stdin.length > 0 ? stdin : String(argv[argv.length - 1] ?? "");',
     "if (env.FAKE_CALLS) fs.appendFileSync(env.FAKE_CALLS, 'call\\n');",
     "if (env.FAKE_PROMPT_BYTES) fs.writeFileSync(env.FAKE_PROMPT_BYTES, String(Buffer.byteLength(prompt)));",
+    "if (env.FAKE_PROMPT_COPY) fs.writeFileSync(env.FAKE_PROMPT_COPY, prompt);",
     "let mode = env.FAKE_MODE || 'go';",
     'if (env.FAKE_SEQUENCE) {',
     "  const seq = env.FAKE_SEQUENCE.split(',');",
@@ -112,7 +113,7 @@ function reviewEnv(binDir: string, extra: Record<string, string> = {}): Record<s
   return { PATH: `${binDir}${delimiter}${process.env.PATH || ''}`, ...extra };
 }
 
-function readState(root: string): { round: number; rounds: Array<{ round: number | null; status: string; code: number; concerns: Array<{ id: string; fixed?: string }>; head: string }>; secretsWaived?: unknown } {
+function readState(root: string): { round: number; rounds: Array<{ round: number | null; status: string; code: number; concerns: Array<{ id: string; fixed?: string }>; head: string }>; waivedSecrets: number } {
   return JSON.parse(readFileSync(join(root, BRANCH_STATE), 'utf8'));
 }
 
@@ -285,6 +286,36 @@ describe('omc extragoal review', () => {
       const result = runCli(root, ['extragoal', 'status']);
       expect(result.status).toBe(0);
       expect(JSON.parse(result.stdout)).toMatchObject({ branch: 'feature', base: 'main', round: 1 });
+    });
+  }, REVIEW_TIMEOUT_MS);
+});
+
+describe('omc extragoal review, later rounds and secret waiver', () => {
+  it('takes round 2 after a fix commit and passes the previous concern as a fixed disposition', () => {
+    withRepo((root, binDir, scratch) => {
+      const promptCopy = join(scratch, 'prompt-round-2.txt');
+      const sequence = { FAKE_SEQUENCE: 'stop,go', FAKE_COUNTER: join(scratch, 'counter.txt'), FAKE_PROMPT_COPY: promptCopy };
+      expect(review(root, binDir, [], sequence).status).toBe(10);
+      writeRepoFile(root, 'src/a.txt', 'line one\nline two fixed\nline three\n');
+      git(root, 'add', '-A');
+      git(root, 'commit', '-q', '-m', 'address concern');
+      const head = git(root, 'rev-parse', 'HEAD');
+      expect(review(root, binDir, ['--dispositions', writeDispositions(root)], sequence).status).toBe(0);
+      expect(readState(root).round).toBe(2);
+      expect(readFileSync(promptCopy, 'utf8')).toContain(`R1-1 fixed in ${head}`);
+    });
+  }, REVIEW_TIMEOUT_MS * 2);
+
+  it('waives a secret match only on request, records the waiver, and keeps the secret out of the prompt', () => {
+    withRepo((root, binDir, scratch) => {
+      writeRepoFile(root, 'src/key.txt', '-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASC\n-----END PRIVATE KEY-----\n');
+      git(root, 'add', '-A');
+      git(root, 'commit', '-q', '-m', 'key');
+      const promptCopy = join(scratch, 'prompt-waived.txt');
+      const result = review(root, binDir, ['--waive-secrets'], { FAKE_MODE: 'go', FAKE_PROMPT_COPY: promptCopy });
+      expect(result.status).toBe(0);
+      expect(readState(root).waivedSecrets).toBe(1);
+      expect(readFileSync(promptCopy, 'utf8')).not.toContain('BEGIN PRIVATE KEY');
     });
   }, REVIEW_TIMEOUT_MS);
 });
