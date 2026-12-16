@@ -21,6 +21,9 @@ function configuredPlansDirectory(directory) {
   return null;
 }
 
+// The project-local plans directory, relative to the project directory (the same relative form pre-tool-enforcer uses).
+const PROJECT_PLANS_DIR = join('.omc', 'plans');
+
 /**
  * The directories that hold plan files for a project: `<directory>/.omc/plans`, the plansDirectory setting when it is set
  * (relative values are resolved against the project directory), and the shared Claude plans directory.
@@ -29,7 +32,7 @@ function configuredPlansDirectory(directory) {
  * @returns {Array<{path: string, shared: boolean}>}
  */
 export function planDirectories(directory) {
-  const dirs = [{ path: join(directory, '.omc', 'plans'), shared: false }];
+  const dirs = [{ path: join(directory, PROJECT_PLANS_DIR), shared: false }];
   const configured = configuredPlansDirectory(directory);
   if (configured !== null) {
     dirs.push({ path: isAbsolute(configured) ? configured : resolve(directory, configured), shared: false });
