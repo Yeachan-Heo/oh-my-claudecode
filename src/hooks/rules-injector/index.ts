@@ -24,6 +24,7 @@ import {
   loadInjectedRules,
   saveInjectedRules,
 } from './storage.js';
+import { isNativeDedupeEnabled, loadInstructionsLoadedRealPaths } from './instructions-loaded.js';
 import { TRACKED_TOOLS } from './constants.js';
 import type { RuleToInject } from './types.js';
 
@@ -116,6 +117,9 @@ export function createRulesInjectorHook(workingDirectory: string) {
 
     const projectRoot = findProjectRoot(resolved);
     const cache = getSessionCache(sessionId);
+    // Files that Claude Code loaded natively are not injected again. Kept apart from cache.realPaths, which is
+    // persisted: a compaction clears the journal, and the files must then be injectable again.
+    const nativeRealPaths = isNativeDedupeEnabled() ? loadInstructionsLoadedRealPaths(sessionId) : new Set<string>();
 
     const ruleFileCandidates = findRuleFiles(projectRoot, resolved);
     const relativePathOf = (path: string) => (projectRoot ? relative(projectRoot, path) : path);
@@ -123,6 +127,7 @@ export function createRulesInjectorHook(workingDirectory: string) {
 
     for (const candidate of ruleFileCandidates) {
       if (isDuplicateByRealPath(candidate.realPath, cache.realPaths)) continue;
+      if (nativeRealPaths.has(candidate.realPath)) continue;
 
       try {
         const rawContent = readFileSync(candidate.path, 'utf-8');
