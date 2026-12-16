@@ -64,7 +64,8 @@ describe('Project Memory Storage', () => {
   describe('getMemoryPath', () => {
     it('should return correct memory file path', () => {
       const memoryPath = getMemoryPath(projectRoot);
-      expect(memoryPath).toBe(path.join(projectRoot, '.omc', 'project-memory.json'));
+      expect(path.dirname(memoryPath)).toBe(path.join(projectRoot, '.omc', 'project-memory'));
+      expect(path.basename(memoryPath)).toMatch(/^project-memory-test-\w+-[0-9a-f]{16}\.json$/);
     });
 
     it('should return centralized memory file path when OMC_STATE_DIR is set', async () => {
@@ -73,7 +74,7 @@ describe('Project Memory Storage', () => {
         process.env.OMC_STATE_DIR = stateDir;
 
         const memoryPath = getMemoryPath(projectRoot);
-        expect(memoryPath).toBe(path.join(stateDir, 'non-git', 'project-memory.json'));
+        expect(path.dirname(memoryPath)).toBe(path.join(stateDir, 'non-git', 'project-memory'));
       } finally {
         delete process.env.OMC_STATE_DIR;
         await fs.rm(stateDir, { recursive: true, force: true });
@@ -146,7 +147,8 @@ describe('Project Memory Storage', () => {
 
         await saveProjectMemory(projectRoot, memory);
 
-        const centralizedPath = path.join(stateDir, 'non-git', 'project-memory.json');
+        const centralizedPath = getMemoryPath(projectRoot);
+        expect(path.dirname(centralizedPath)).toBe(path.join(stateDir, 'non-git', 'project-memory'));
         const centralizedContent = await fs.readFile(centralizedPath, 'utf-8');
         expect(JSON.parse(centralizedContent).projectRoot).toBe(projectRoot);
         await expect(fs.access(path.join(projectRoot, '.omc', 'project-memory.json'))).rejects.toThrow();
