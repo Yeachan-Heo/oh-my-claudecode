@@ -14,7 +14,7 @@ import { loadProjectMemory, saveProjectMemory } from '../storage.js';
 import { SCHEMA_VERSION } from '../constants.js';
 import type { ProjectMemory } from '../types.js';
 import { onSessionStart } from '../../wiki/session-hooks.js';
-import { readPage } from '../../wiki/storage.js';
+import { getWikiDir, readPage } from '../../wiki/storage.js';
 import { projectMemoryReadTool } from '../../../tools/memory-tools.js';
 
 // The MCP tools normally refuse directories outside the process git repository.
@@ -122,8 +122,9 @@ describe('project memory for directories without git', () => {
 
   it('shares one memory file between clones with the same origin when OMC_STATE_DIR is set', async () => {
     process.env.OMC_STATE_DIR = join(tempDir, 'state');
-    const cloneA = join(tempDir, 'clone-a');
-    const cloneB = join(tempDir, 'clone-b');
+    // The project identifier includes the directory basename, so the clones share a name.
+    const cloneA = join(tempDir, 'x', 'repo');
+    const cloneB = join(tempDir, 'y', 'repo');
     for (const clone of [cloneA, cloneB]) {
       writeProject(clone, 'shared');
       execFileSync('git', ['init', '-q'], { cwd: clone, stdio: 'ignore' });
@@ -166,6 +167,7 @@ describe('project memory for directories without git', () => {
     writeFileSync(join(home, '.omc', 'project-memory.json'), JSON.stringify(createMemory(projectA, 'LegacyLang')));
     await saveProjectMemory(projectB, createMemory(projectB, 'NewLang'));
 
+    mkdirSync(getWikiDir(projectB), { recursive: true });
     onSessionStart({ cwd: projectB });
 
     const environment = readPage(projectB, 'environment.md');

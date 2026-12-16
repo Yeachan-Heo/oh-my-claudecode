@@ -263,12 +263,11 @@ describe('Project Memory Storage', () => {
     });
 
     it('should return null for invalid JSON', async () => {
-      // Create .omc directory
-      const omcDir = path.join(projectRoot, '.omc');
-      await fs.mkdir(omcDir, { recursive: true });
+      // Create the memory file's directory
+      const memoryPath = getMemoryPath(projectRoot);
+      await fs.mkdir(path.dirname(memoryPath), { recursive: true });
 
       // Write invalid JSON
-      const memoryPath = getMemoryPath(projectRoot);
       await fs.writeFile(memoryPath, 'invalid json', 'utf-8');
 
       const memory = await loadProjectMemory(projectRoot);
@@ -276,12 +275,11 @@ describe('Project Memory Storage', () => {
     });
 
     it('should return null for memory with missing required fields', async () => {
-      // Create .omc directory
-      const omcDir = path.join(projectRoot, '.omc');
-      await fs.mkdir(omcDir, { recursive: true });
+      // Create the memory file's directory
+      const memoryPath = getMemoryPath(projectRoot);
+      await fs.mkdir(path.dirname(memoryPath), { recursive: true });
 
       // Write incomplete memory
-      const memoryPath = getMemoryPath(projectRoot);
       await fs.writeFile(memoryPath, JSON.stringify({ version: SCHEMA_VERSION }), 'utf-8');
 
       const memory = await loadProjectMemory(projectRoot);
