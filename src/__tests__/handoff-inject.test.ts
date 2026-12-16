@@ -189,6 +189,21 @@ describe("on-request handoff (OMC_HANDOFF=1)", () => {
     expect(readFileSync(fx.marker, "utf-8")).toBe(markerBefore);
   });
 
+  it("ignores a marker that names a file other than the handoff file", () => {
+    writeHandoff(fx, "# Handoff\n\nGoal: real handoff.\n");
+    const other = join(fx.project, "NOTES.md");
+    const otherContent = "# Notes\n\nNot a handoff.\n";
+    writeFileSync(other, otherContent, "utf-8");
+    const marker = readMarker(fx);
+    marker.path = other;
+    marker.sha256 = sha256(otherContent);
+    writeFileSync(fx.marker, JSON.stringify(marker, null, 2));
+
+    const json = clearStart(fx);
+    expect(additionalContextOf(json)).not.toContain("<handoff-context");
+    expect(readFileSync(other, "utf-8")).toBe(otherContent);
+  });
+
   it("does not inject a marker older than 60 minutes", () => {
     writeHandoff(fx, "# Handoff\n\nGoal: too old.\n");
     setMarkerAge(fx, 2 * 60 * MINUTE_MS);
