@@ -5,6 +5,8 @@
 //                     counters, worker leases
 //   journal.jsonl     one row per change of a session's account, of a pin, of a bench or of a lease; rotated at journalMaxBytes
 //   agents/<session>/ per-agent files of a session, removed with the session
+//   last-quota/<id>.json  status, headers and body of the last quota answer of an account (mode 0600), for the local answer
+//                     that a pool with no free account gives to its clients
 // Every change runs under the slot lock (underSlotLock, slots.cjs): the state is reread under the lock, changed, and written
 // atomically (temporary file, then rename). An operation that leaves the state as it was writes nothing. Reads reuse the
 // parsed state while state.json keeps its inode, size and mtime, so a change made by another process is seen by the next call.
@@ -14,11 +16,19 @@ const { appendFileSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, w
 const { join } = require('node:path');
 const { accountsOf, statePath } = require('./profile.cjs');
 const { POLL_MS, underSlotLock } = require('./slots.cjs');
+const { ACCOUNT_REASONS } = require('./vocab.cjs');
 
 const STATE_FILE = 'state.json';
 const JOURNAL_FILE = 'journal.jsonl';
 const LOCK_WAIT_MS = 10_000;
 const DAY_MS = 86_400_000;
+const MINUTE_MS = 60_000;
+// Throttle benches of an account step through these lengths; a success of the account starts the ladder again.
+const THROTTLE_BENCH_MS = [30_000, 2 * MINUTE_MS, 5 * MINUTE_MS];
+const FORBIDDEN_AFTER = 3;
+const FORBIDDEN_BENCH_MS = 10 * MINUTE_MS;
+// Per-account counters in a row; a success of the account clears them all.
+const COUNTER_FIELDS = ['throttle', 'forbidden', 'bodyPattern', 'throttleBenches'];
 // lastSeen is refreshed at most once a day; the refresh is the only write an otherwise unchanged session causes.
 const SESSION_TOUCH_MS = DAY_MS;
 // A state file written this recently is reread on every call: two writes of one size inside one clock tick can share a key.
@@ -126,7 +136,11 @@ function pidAlive(pid) {
 const accountsDir = (profile, env) => statePath(profile, env, 'accounts');
 
 function poolOf(profile) {
-  return { sessionTtlMs: profile.accountPool.sessionTtlDays * DAY_MS, journalMaxBytes: profile.accountPool.journalMaxBytes };
+  return {
+    sessionTtlMs: profile.accountPool.sessionTtlDays * DAY_MS,
+    journalMaxBytes: profile.accountPool.journalMaxBytes,
+    throttleBenchAfter: profile.accountPool.throttleBenchAfter,
+  };
 }
 
 function checkName(value, what) {
@@ -134,6 +148,11 @@ function checkName(value, what) {
     throw new AccountsError('bad_argument', `${what} must be a plain name of 1 to 128 letters, digits, _, . or -`);
   }
   return value;
+}
+
+// A session name from a client header: the name itself when it is a valid session name, null otherwise (no stickiness).
+function sessionName(value) {
+  return typeof value === 'string' && SESSION_RE.test(value) ? value : null;
 }
 
 function checkAccount(profile, id) {
@@ -180,11 +199,12 @@ function blockOf(state, id, model, now) {
   return found.length === 0 ? null : found.reduce((a, b) => (b.until > a.until ? b : a));
 }
 
+// The benched account whose bench ends first: { account, until }, or null when no account is benched.
 function nearestReset(profile, state, model, now) {
   let nearest = null;
   for (const id of accountOrder(profile)) {
     const block = blockOf(state, id, model, now);
-    if (block && (nearest === null || block.until < nearest)) nearest = block.until;
+    if (block && (nearest === null || block.until < nearest.until)) nearest = { account: id, until: block.until };
   }
   return nearest;
 }
@@ -192,12 +212,13 @@ function nearestReset(profile, state, model, now) {
 // The account a session should use now. A soft pin keeps the pinned account while it is free; when it is benched the
 // session moves on (reason pinned_benched) and returns to the pin after the reset. Without a pin the session keeps its
 // account while it is free (sticky); a session with no account, or with a benched one, takes the first free account.
-function choose(profile, state, { session, model, now }) {
+// Accounts in `avoid` count as not free for this choice only (the caller saw them fail without a bench).
+function choose(profile, state, { session, model, now, avoid = [] }) {
   const order = accountOrder(profile);
-  const entry = own(state.sessions, session);
+  const entry = session === null ? undefined : own(state.sessions, session);
   const current = entry?.account ?? null;
   const pinned = entry?.pin?.account ?? null;
-  const free = (id) => blockOf(state, id, model, now) === null;
+  const free = (id) => !avoid.includes(id) && blockOf(state, id, model, now) === null;
   const firstFree = (skip) => order.find((id) => id !== skip && free(id)) ?? null;
   let account;
   let reason;
@@ -217,7 +238,8 @@ function choose(profile, state, { session, model, now }) {
     reason = current === null ? 'first' : 'benched';
   }
   if (account !== null) return { account, reason };
-  return { account: null, resetAt: nearestReset(profile, state, model, now) };
+  const nearest = nearestReset(profile, state, model, now);
+  return { account: null, resetAt: nearest ? nearest.until : null, nearest: nearest ? nearest.account : null };
 }
 
 function ensureSession(state, session, at) {
@@ -236,7 +258,7 @@ function touch(entry, at) {
 function counterOf(state, id) {
   let counter = own(state.counters, id);
   if (!counter) {
-    counter = { throttle: 0, forbidden: 0 };
+    counter = Object.fromEntries(COUNTER_FIELDS.map((field) => [field, 0]));
     state.counters[id] = counter;
   }
   return counter;
@@ -290,18 +312,27 @@ function transact(profile, env, at, apply) {
   });
 }
 
-// The account for a session. { ok: true, account, reason } or { ok: false, reason: 'exhausted', resetAt }.
-function select(profile, env, { session, model = null, now = Date.now() } = {}) {
-  checkName(session, 'session');
+const exhaustedOf = (pick) => ({ ok: false, reason: 'exhausted', resetAt: pick.resetAt, account: pick.nearest });
+
+// The account for a session. { ok: true, account, reason } or { ok: false, reason: 'exhausted', resetAt, account } where
+// account is the one whose bench ends first. A null session asks for the first free account and writes nothing. `avoid`
+// lists accounts that the caller has just seen fail without a bench; they are skipped for this choice only.
+function select(profile, env, { session, model = null, avoid = [], now = Date.now() } = {}) {
+  const name = session === null ? null : checkName(session, 'session');
   checkModel(model);
   checkNow(now);
+  const skip = avoid.map((id) => checkAccount(profile, id));
+  if (name === null) {
+    const pick = choose(profile, readState(accountsDir(profile, env)), { session: null, model, now, avoid: skip });
+    return pick.account === null ? exhaustedOf(pick) : { ok: true, account: pick.account, reason: pick.reason };
+  }
   return transact(profile, env, now, (state, at) => {
-    const pick = choose(profile, state, { session, model, now: at });
-    if (pick.account === null) return { result: { ok: false, reason: 'exhausted', resetAt: pick.resetAt }, rows: [] };
-    const entry = ensureSession(state, session, at);
+    const pick = choose(profile, state, { session: name, model, now: at, avoid: skip });
+    if (pick.account === null) return { result: exhaustedOf(pick), rows: [] };
+    const entry = ensureSession(state, name, at);
     const rows = [];
     if (entry.account !== pick.account) {
-      rows.push(journalRow(at, { session, from: entry.account, to: pick.account, model, reason: pick.reason, source: 'select' }));
+      rows.push(journalRow(at, { session: name, from: entry.account, to: pick.account, model, reason: pick.reason, source: 'select' }));
       entry.account = pick.account;
     }
     touch(entry, at);
@@ -309,40 +340,94 @@ function select(profile, env, { session, model = null, now = Date.now() } = {}) 
   });
 }
 
-// Benches an account (or one of its models) until resetAt. A repeat with the same reason and reset writes nothing.
-// throttle and forbidden also count up, until a success clears the counters.
-function markFailure(profile, env, { session, account, model = null, reason, resetAt, now = Date.now() } = {}) {
-  checkName(session, 'session');
+// Writes one bench of an account (or of one of its models) and returns its journal rows. While a bench with the same
+// reason still stands, nothing is written: the first reset holds until it ends.
+function benchAccount(state, at, { session, account, model, reason, until, source }) {
+  const holder = model === null ? own(state.bench.accounts, account) : own(own(state.bench.models, account), model);
+  if (holder && holder.until > at && holder.reason === reason) return [];
+  const bench = { until, reason, reset: until };
+  if (model === null) {
+    state.bench.accounts[account] = bench;
+  } else {
+    if (!own(state.bench.models, account)) state.bench.models[account] = {};
+    state.bench.models[account][model] = bench;
+  }
+  return [journalRow(at, { session, from: account, to: null, model, reason, reset: until, source })];
+}
+
+// Benches an account (or one of its models) until resetAt, for a reason (a lowercase word).
+function markFailure(profile, env, { session = null, account, model = null, reason, resetAt, now = Date.now() } = {}) {
+  const name = session === null ? null : checkName(session, 'session');
   checkAccount(profile, account);
   checkModel(model);
   checkNow(now);
   if (typeof reason !== 'string' || !REASON_RE.test(reason)) throw new AccountsError('bad_argument', 'reason must be a lowercase word');
   if (!Number.isFinite(resetAt) || resetAt <= now) throw new AccountsError('bad_argument', 'resetAt must be a time after now');
   transact(profile, env, now, (state, at) => {
-    const rows = [];
-    const bench = { until: resetAt, reason, reset: resetAt };
-    const same = (entry) => entry !== undefined && entry.reason === reason && entry.reset === resetAt && entry.until === resetAt;
-    if (model === null) {
-      if (!same(own(state.bench.accounts, account))) {
-        state.bench.accounts[account] = bench;
-        rows.push(journalRow(at, { session, from: account, to: null, reason, reset: resetAt, source: 'markFailure' }));
-      }
-    } else {
-      if (!own(state.bench.models, account)) state.bench.models[account] = {};
-      if (!same(own(state.bench.models[account], model))) {
-        state.bench.models[account][model] = bench;
-        rows.push(journalRow(at, { session, from: account, to: null, model, reason, reset: resetAt, source: 'markFailure' }));
-      }
-    }
-    if (reason === 'throttle' || reason === 'forbidden') counterOf(state, account)[reason] += 1;
+    const rows = benchAccount(state, at, { session: name, account, model, reason, until: resetAt, source: 'markFailure' });
+    if (reason === 'body_pattern' && rows.length > 0) counterOf(state, account).bodyPattern += 1;
     return { result: null, rows };
   });
 }
 
+// One refusal of an account that the gateway answered by itself: throttle (a 429 without a quota text) or forbidden
+// (a 403). Refusals count up in a row until the account is benched: throttleBenchAfter throttles (the ladder
+// THROTTLE_BENCH_MS, reason throttle_limit) or FORBIDDEN_AFTER forbidden answers (FORBIDDEN_BENCH_MS, reason forbidden).
+// A refusal while the account is already benched for that reason changes nothing. Returns { benched, until }.
+function refuse(profile, env, { session = null, account, reason, now = Date.now() } = {}) {
+  const name = session === null ? null : checkName(session, 'session');
+  checkAccount(profile, account);
+  checkNow(now);
+  if (reason !== 'throttle' && reason !== 'forbidden') throw new AccountsError('bad_argument', 'refusal reason must be throttle or forbidden');
+  const benchReason = reason === 'throttle' ? ACCOUNT_REASONS.THROTTLE_LIMIT : ACCOUNT_REASONS.FORBIDDEN;
+  return transact(profile, env, now, (state, at) => {
+    const active = blockOf(state, account, null, at);
+    if (active && active.reason === benchReason) return { result: { benched: true, until: active.until }, rows: [] };
+    const counter = counterOf(state, account);
+    counter[reason] += 1;
+    const limit = reason === 'throttle' ? poolOf(profile).throttleBenchAfter : FORBIDDEN_AFTER;
+    if (counter[reason] < limit) return { result: { benched: false, until: null }, rows: [] };
+    const step = Math.min(counter.throttleBenches, THROTTLE_BENCH_MS.length - 1);
+    const until = at + (reason === 'throttle' ? THROTTLE_BENCH_MS[step] : FORBIDDEN_BENCH_MS);
+    if (reason === 'throttle') counter.throttleBenches += 1;
+    counter[reason] = 0;
+    const rows = benchAccount(state, at, { session: name, account, model: null, reason: benchReason, until, source: 'refuse' });
+    return { result: { benched: true, until }, rows };
+  });
+}
+
+// Body-pattern quota answers of an account since its last success (they lengthen the next quota bench).
+function bodyPatternHits(profile, env, account) {
+  checkAccount(profile, account);
+  const counter = own(readState(accountsDir(profile, env)).counters, account);
+  return counter ? counter.bodyPattern : 0;
+}
+
+const lastQuotaFile = (profile, env, account) => join(accountsDir(profile, env), 'last-quota', `${checkAccount(profile, account)}.json`);
+
+// Keeps the last quota answer of an account: { status, headers: [name, value, ...], body, resetAt }. The file is 0600 and
+// is replaced whole, so a reader never sees half of it.
+function saveLastQuota(profile, env, account, record) {
+  const file = lastQuotaFile(profile, env, account);
+  mkdirSync(join(file, '..'), { recursive: true, mode: 0o700 });
+  const tmp = `${file}.${process.pid}.tmp`;
+  writeFileSync(tmp, JSON.stringify(record), { mode: 0o600 });
+  renameSync(tmp, file);
+}
+
+// The last quota answer of an account, or null when there is none or it cannot be read.
+function lastQuota(profile, env, account) {
+  try {
+    return JSON.parse(readFileSync(lastQuotaFile(profile, env, account), 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
 // A request of a session succeeded. The session gets its first account, the counters are cleared, and usage is kept
 // when it moved by at least one point.
-function markSuccess(profile, env, { session, account, usedPercent, now = Date.now() } = {}) {
-  checkName(session, 'session');
+function markSuccess(profile, env, { session = null, account, usedPercent, now = Date.now() } = {}) {
+  const name = session === null ? null : checkName(session, 'session');
   checkAccount(profile, account);
   checkNow(now);
   if (usedPercent !== undefined && !(Number.isFinite(usedPercent) && usedPercent >= 0 && usedPercent <= 100)) {
@@ -350,17 +435,16 @@ function markSuccess(profile, env, { session, account, usedPercent, now = Date.n
   }
   transact(profile, env, now, (state, at) => {
     const rows = [];
-    const entry = ensureSession(state, session, at);
-    if (entry.account === null) {
-      entry.account = account;
-      rows.push(journalRow(at, { session, from: null, to: account, reason: 'first', source: 'markSuccess' }));
+    if (name !== null) {
+      const entry = ensureSession(state, name, at);
+      if (entry.account === null) {
+        entry.account = account;
+        rows.push(journalRow(at, { session: name, from: null, to: account, reason: 'first', source: 'markSuccess' }));
+      }
+      touch(entry, at);
     }
-    touch(entry, at);
     const counter = own(state.counters, account);
-    if (counter && (counter.throttle > 0 || counter.forbidden > 0)) {
-      counter.throttle = 0;
-      counter.forbidden = 0;
-    }
+    if (counter) for (const field of COUNTER_FIELDS) counter[field] = 0;
     if (usedPercent !== undefined) {
       const previous = own(state.usage, account);
       if (!previous || Math.abs(previous.percent - usedPercent) >= 1) state.usage[account] = { percent: usedPercent, at };
@@ -494,8 +578,13 @@ function releaseLease(profile, env, { owner, now = Date.now() } = {}) {
 
 module.exports = {
   AccountsError,
+  sessionName,
   select,
   markFailure,
+  refuse,
+  bodyPatternHits,
+  saveLastQuota,
+  lastQuota,
   markSuccess,
   status,
   pin,
