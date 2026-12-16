@@ -329,9 +329,10 @@ describe('Team drain Git operations', () => {
     const launch = childProcess.spawn;
     let stderr = '';
     const spy = vi.spyOn(childProcess, 'spawn').mockImplementationOnce((command, args, options) => {
-      const script = Buffer.from(args.at(-1)!, 'base64').toString('utf16le');
-      const fault = script.replace(`::${operation}($job,`, `::${operation}([IntPtr]::Zero,`);
-      const host = launch(command, [...args.slice(0, -1), Buffer.from(fault, 'utf16le').toString('base64')], {
+      const file = args.at(-1)!;
+      const script = readFileSync(file, 'utf8');
+      writeFileSync(file, script.replace(`::${operation}($job,`, `::${operation}([IntPtr]::Zero,`));
+      const host = launch(command, args, {
         ...options, env: { ...options.env, GIT_TRACE2_EVENT: trace },
       });
       host.stderr?.on('data', chunk => { stderr += chunk; });

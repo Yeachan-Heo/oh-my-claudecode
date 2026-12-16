@@ -722,8 +722,13 @@ exec git "$@"`;
     if (windows) await windows.stop();
     if (!scratch || active) return;
     // A writer killed with the group can remain visible briefly after SIGKILL.
-    // Only keep ownership locked out if a tracked writer is still alive now.
-    if (unverifiedGroup && trackedWriters(scratch).length > 0) return;
+    // Wait for it to disappear so a loaded host does not keep the reservation.
+    if (unverifiedGroup) {
+      for (let i = 0; i < 50 && trackedWriters(scratch).length > 0; i++) {
+        await new Promise<void>(resolve => setTimeout(resolve, 10));
+      }
+      if (trackedWriters(scratch).length > 0) return;
+    }
     try {
       const dir = dirname(scratch);
       if (!sameFile(join(scratch, 'owner'), join(dir, 'index.lock'))) return;

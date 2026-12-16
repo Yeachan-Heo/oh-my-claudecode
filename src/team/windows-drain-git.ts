@@ -1,4 +1,6 @@
 import { spawn } from 'node:child_process';
+import { rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { connect } from 'node:net';
@@ -202,13 +204,28 @@ while ($null -ne ($line = $reader.ReadLine())) {
 `;
 
 export function startWindowsDrainGit(env: NodeJS.ProcessEnv) {
-  if (!process.env.SystemRoot) throw new Error('Cannot locate Windows PowerShell for Git drain');
+  const systemRoot = process.env.SystemRoot;
+  if (!systemRoot) throw new Error('Cannot locate Windows PowerShell for Git drain');
   const pipe = 'omc-drain-' + randomUUID();
-  const host = spawn(join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'), [
-    '-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(source.replace('OMC_DRAIN_STOP_PIPE', pipe), 'utf16le').toString('base64'),
+  // The script is passed as a file: its UTF-16 base64 form exceeds the Windows
+  // command-line limit (32767), which made PowerShell fail before starting.
+  const scriptPath = join(tmpdir(), `omc-drain-${randomUUID()}.ps1`);
+  writeFileSync(scriptPath, source.replace('OMC_DRAIN_STOP_PIPE', pipe));
+  const spawnHost = () => spawn(join(systemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'), [
+    '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', scriptPath,
   ], { windowsHide: true, env });
+  let host: ReturnType<typeof spawnHost>;
+  try {
+    host = spawnHost();
+  } catch (error) {
+    rmSync(scriptPath, { force: true });
+    throw error;
+  }
   const replies = createInterface({ input: host.stdout })[Symbol.asyncIterator]();
   const closed = new Promise<void>(resolve => host.once('close', () => resolve()));
+  void closed.then(() => {
+    try { rmSync(scriptPath, { force: true }); } catch { /* Temporary script cleanup is best effort. */ }
+  });
   let failure: Error | undefined;
   host.on('error', err => { failure = err; });
   host.stdin.on('error', err => { failure = err; });
