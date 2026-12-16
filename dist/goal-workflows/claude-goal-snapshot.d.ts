@@ -38,4 +38,3 @@ export declare function parseClaudeGoalSnapshot(value: unknown): ClaudeGoalSnaps
 export declare function readClaudeGoalSnapshotInput(raw: string | undefined, cwd?: string): Promise<ClaudeGoalSnapshot | null>;
 export declare function reconcileClaudeGoalSnapshot(snapshot: ClaudeGoalSnapshot | null | undefined, options: ReconcileClaudeGoalOptions): ClaudeGoalReconciliation;
 export declare function formatClaudeGoalReconciliation(reconciliation: ClaudeGoalReconciliation): string;
-//# sourceMappingURL=claude-goal-snapshot.d.ts.map

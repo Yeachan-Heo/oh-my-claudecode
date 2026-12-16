@@ -35,4 +35,3 @@ export declare function isRateLimitStatusDegraded(status: RateLimitStatus | null
  * all-clear can authorize resuming panes.
  */
 export declare function shouldMonitorBlockedPanes(status: RateLimitStatus | null): boolean;
-//# sourceMappingURL=rate-limit-monitor.d.ts.map

@@ -1,6 +1,6 @@
 ---
 name: how
-description: "Explain how a subsystem works in one read-only, layered walkthrough. For \"how does X work\", onboarding on unfamiliar code, or before changing a subsystem you cannot yet explain."
+description: "Explain how a subsystem works in one read-only pass, with a layered walkthrough for a senior engineer. Use for \"how does X work\", onboarding, or before changing unfamiliar code."
 aliases: []
 metadata:
   credits:
@@ -24,11 +24,10 @@ Use the existing role's read-only restrictions and the session's delegation
 permissions. If delegation is unavailable or forbidden, report the delegation
 gap instead of substituting a lead-written answer.
 
-1. **Explain**: use one `general-purpose` read-only explainer, realized by
-   dispatching one `oh-my-claudecode:architect` subagent in **explanation mode**
-   from the existing registry. Here `general-purpose` describes the
-   explanation brief, not a second registered role. Let it explore and explain in one pass.
-   Give it the user's question, the layered guidance below, and this
+1. **Explain**: dispatch one `oh-my-claudecode:architect` subagent in
+   **explanation mode** -- the existing read-only role from the agent
+   registry, not a second role -- and let it explore and explain in one
+   pass. Give it the user's question, the output shape below, and this
    brief:
 
 > You are writing an architectural explanation for a senior engineer
@@ -43,15 +42,13 @@ gap instead of substituting a lead-written answer.
    conversation context are fine. Do not substantially rewrite it.
    Preserve its citations, uncertainty, and stated coverage gaps.
 
-## Layered guidance
+## Output shape
 
-Adapt these layers to the question rather than enforcing a fixed report format:
-
-- Start with **one paragraph**: what the subsystem does and for whom, no jargon.
+- **One paragraph**: what the subsystem does and for whom, no jargon.
 - **Walkthrough**: the main path end to end, step by step, each step citing
   `file:line`. Diverge into how errors and retries are handled at the point
   they occur.
-- Explain **edge cases and invariants**: what must stay true for the walkthrough to
+- **Edge cases and invariants**: what must stay true for the walkthrough to
   hold, and what happens when it does not.
 - **Boundaries**: what this subsystem deliberately does not do.
 

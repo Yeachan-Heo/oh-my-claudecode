@@ -240,4 +240,3 @@ export type AutopilotSignal = 'EXPANSION_COMPLETE' | 'PLANNING_COMPLETE' | 'EXEC
  * Default configuration for autopilot
  */
 export declare const DEFAULT_CONFIG: AutopilotConfig;
-//# sourceMappingURL=types.d.ts.map

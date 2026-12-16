@@ -7,10 +7,8 @@ import { parseJsonc, stripJsoncComments } from '../jsonc.js';
 // points that cannot be imported without running main(). So their parser functions are
 // lifted out of the real source and evaluated with the shared helper's own source
 // alongside them: the BOM behaviour under test is the shipped helper's, not a copy.
-function sharedBomHelperSource(path: string): string {
-  const helper = path.startsWith('templates/')
-    ? 'templates/hooks/lib/utf8-bom.mjs'
-    : 'scripts/lib/utf8-bom.mjs';
+function sharedBomHelperSource(): string {
+  const helper = 'scripts/lib/utf8-bom.mjs';
   const source = readFileSync(helper, 'utf8');
   const match = source.match(/^export function stripLeadingUtf8Bom\([\s\S]*?\n\}/m);
   expect(match, `${helper} must define stripLeadingUtf8Bom()`).not.toBeNull();
@@ -122,13 +120,13 @@ describe('parseJsonc - block comment boundaries', () => {
 });
 
 describe('workflow runtime JSONC parser parity', () => {
-  it.each(['scripts/lib/workflow-profile-runtime.mjs', 'templates/hooks/lib/workflow-profile-runtime.mjs'])(
+  it.each(['scripts/lib/workflow-profile-runtime.mjs'])(
     'preserves trailing commas and comment boundaries in %s', (path) => {
       const source = readFileSync(path, 'utf8');
       const parserSource = source.split('\n').find(line => line.startsWith('function stripJsonc('));
       expect(parserSource).toBeDefined();
       const strip: (content: string) => string = runInNewContext(
-        `${sharedBomHelperSource(path)}\n${parserSource}; stripJsonc`,
+        `${sharedBomHelperSource()}\n${parserSource}; stripJsonc`,
       );
       expect(JSON.parse(strip('{"version":1,}'))).toEqual({ version: 1 });
       expect(JSON.parse(strip('["ralplan","execution",]'))).toEqual(['ralplan', 'execution']);
@@ -223,7 +221,7 @@ describe('shipped hook JSONC parsers accept a leading UTF-8 BOM', () => {
       expect(match, `${path} must define ${name}()`).not.toBeNull();
       return (match as RegExpMatchArray)[0];
     });
-    return runInNewContext(`${sharedBomHelperSource(path)}\n${blocks.join('\n')}; stripJsoncComments`);
+    return runInNewContext(`${sharedBomHelperSource()}\n${blocks.join('\n')}; stripJsoncComments`);
   }
 
   function inlineMirrorParser(path: string): (content: string) => string {
@@ -231,7 +229,7 @@ describe('shipped hook JSONC parsers accept a leading UTF-8 BOM', () => {
     const line = source.split('\n').find((candidate) => candidate.startsWith('function stripJsonc('));
     expect(line, `${path} must define stripJsonc() on one line`).toBeDefined();
     expect(source, `${path} must import the shared BOM helper`).toContain('stripLeadingUtf8Bom');
-    return runInNewContext(`${sharedBomHelperSource(path)}\n${line}; stripJsonc`);
+    return runInNewContext(`${sharedBomHelperSource()}\n${line}; stripJsonc`);
   }
 
   it.each([
@@ -250,7 +248,6 @@ describe('shipped hook JSONC parsers accept a leading UTF-8 BOM', () => {
 
   it.each([
     'scripts/lib/workflow-profile-runtime.mjs',
-    'templates/hooks/lib/workflow-profile-runtime.mjs',
   ])('parses a BOM-prefixed profile in %s', (path) => {
     const strip = inlineMirrorParser(path);
     expect(JSON.parse(strip(`${BOM}{"version":1,}`))).toEqual({ version: 1 });

@@ -66,4 +66,3 @@ export declare function ensureWorkerStateDir(teamName: string, workerName: strin
  * This is separate from the project AGENTS.md — it will be passed to the worker via inbox.
  */
 export declare function writeWorkerOverlay(params: WorkerBootstrapParams): Promise<string>;
-//# sourceMappingURL=worker-bootstrap.d.ts.map

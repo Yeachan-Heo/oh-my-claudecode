@@ -4,10 +4,11 @@
  * OMC Context Guard Hook (Stop)
  *
  * Suggests session refresh when context usage exceeds a warning threshold.
- * This complements persistent-mode.cjs — it fires BEFORE modes like Ralph
+ * This complements persistent-mode.mjs — it fires BEFORE modes like Ralph
  * or Ultrawork process the stop, providing an early warning.
  *
  * Configurable via OMC_CONTEXT_GUARD_THRESHOLD env var (default: 75%).
+ * Set OMC_SKIP_HOOKS=context-guard-stop to disable this guard.
  *
  * Safety rules:
  *   - Never block context_limit stops (would cause compaction deadlock)
@@ -46,7 +47,7 @@ const GIT_PROBE_TIMEOUT_MS = 1000;
 
 /**
  * Detect if stop was triggered by context-limit related reasons.
- * Mirrors the logic in persistent-mode.cjs to stay consistent.
+ * Mirrors the logic in persistent-mode.mjs to stay consistent.
  */
 function isContextLimitStop(data) {
   const reasons = [
@@ -205,6 +206,11 @@ function buildStopRecoveryAdvice(contextPercent, blockCount) {
 
 async function main() {
   try {
+    if ((process.env.OMC_SKIP_HOOKS || '').split(',').some(name => name.trim() === 'context-guard-stop')) {
+      console.log(JSON.stringify({ continue: true, suppressOutput: true }));
+      return;
+    }
+
     const input = await readStdin();
     const data = JSON.parse(input);
 

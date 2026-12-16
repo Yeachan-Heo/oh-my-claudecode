@@ -64,4 +64,3 @@ export declare function removeMessagesByPane(paneId: string): boolean;
  * This is a rewrite operation (infrequent - called periodically by daemon).
  */
 export declare function pruneStale(): boolean;
-//# sourceMappingURL=session-registry.d.ts.map

@@ -9,16 +9,31 @@ import { fileURLToPath } from "node:url";
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 import { killGroup } from "./kill.ts";
 import { messageOf } from "./run.ts";
+import { shortName } from "./lean/ir.ts";
+import { type LeanInput, parseLeanArgs } from "./lean/run.ts";
+
+type Input =
+  | { kind: "tla"; file: string; config: string; view?: string; out?: string }
+  | (LeanInput & { kind: "lean" });
 
 const USAGE = `Usage: statechart SPEC.tla [--config FILE] [--view FILE] [--out DIR]
+       statechart FILE.lean THEOREM [--tactics] [--view FILE] [--out DIR]
+
+Lean mode requires an existing, approved Lean v4.34.1 installation in LEAN_SYSROOT.
+It never installs Lean or downloads dependencies. It writes report.md, lemmas.mmd,
+proof.mmd when tactics are available, and facts.json. --tactics shows tactic text.
+Lean --view exports title, lemma(), group(), branch(), or caseLabel(). Default output:
+THEOREM-proof beside FILE.lean, using the theorem's final name component. Exit 0 means
+clean; exit 1 means a complete report with trust findings. Exit 2 and cancellation
+publish nothing.
 
 Checks SPEC.tla with TLC and draws its state graph as Mermaid. Above 500 states, the chart
 draws only the paths to the rules that break, and with no rule broken there is no chart.mmd.
   --config FILE  TLC config. Default: SPEC.cfg beside the spec.
-  --view FILE    A module that exports state(vars) and, if you want, step(action, from, to),
+  --view FILE    TLA only. A module that exports state(vars) and, if you want, step(action, from, to),
                  group(vars), colors, and title. state() returns a string for a flat chart, an
                  array for parent states, or an object for regions. Default: each state's values.
-                 colors gives each group blue, orange, purple, yellow, teal, tan, or pink.
+                 colors (TLA) gives each group blue, orange, purple, yellow, teal, tan, or pink.
   --out DIR      Where to write report.md, chart.mmd, tlc.out, and tlc-RULE.out for each
                  property that breaks and each rule that breaks off the chart. The folder must
                  be new or empty. Default: SPEC-chart.
@@ -35,16 +50,28 @@ const stopped = new Promise<void>((resolve) => {
     });
 });
 
-let flags;
-let specFile;
+let input: Input;
 try {
+  const argv = process.argv.slice(2);
   const args = parseArgs({
+    args: argv,
     allowPositionals: true,
-    options: { config: { type: "string" }, view: { type: "string" }, out: { type: "string" } },
+    options: {
+      config: { type: "string" }, view: { type: "string" }, out: { type: "string" },
+      tactics: { type: "boolean" },
+    },
   });
-  flags = args.values;
-  [specFile] = args.positionals;
-  if (args.positionals.length !== 1) throw new Error("Give one SPEC.tla.");
+  const [file] = args.positionals;
+  if (file?.endsWith(".lean")) input = { kind: "lean", ...parseLeanArgs(argv) };
+  else {
+    if (args.positionals.length !== 1 || !file?.endsWith(".tla"))
+      throw new Error("Give one SPEC.tla. For Lean, give FILE.lean and THEOREM.");
+    if (args.values.tactics !== undefined) throw new Error("--tactics is only for FILE.lean.");
+    if (Object.values(args.values).some((value) => value === ""))
+      throw new Error("--config, --view, and --out need non-empty paths.");
+    input = { kind: "tla", file, config: args.values.config ?? file.replace(/\.tla$/, ".cfg"),
+      view: args.values.view, out: args.values.out };
+  }
 } catch (error) {
   console.error(`${messageOf(error)}\n\n${USAGE}`);
   process.exit(2);
@@ -54,10 +81,11 @@ const codeOf = (error: unknown) =>
   error instanceof Error && "code" in error ? error.code : undefined;
 
 try {
-  const configFile = flags.config ?? specFile.replace(/\.tla$/, ".cfg");
-  if (!fs.existsSync(configFile))
-    throw new Error(`Cannot find the TLC config ${configFile}. Pass --config FILE.`);
-  const out = flags.out ?? specFile.replace(/\.tla$/, "-chart");
+  if (input.kind === "tla" && !fs.existsSync(input.config))
+    throw new Error(`Cannot find the TLC config ${input.config}. Pass --config FILE.`);
+  const out = input.out ?? (input.kind === "tla"
+    ? input.file.replace(/\.tla$/, "-chart")
+    : path.join(path.dirname(input.file), `${shortName(input.theorem)}-proof`));
   let entries: string[] = [];
   let dest: string;
   try {
@@ -107,9 +135,10 @@ try {
         ...runtime,
         path.join(scriptDir, "worker.ts"),
         stage,
-        specFile,
-        configFile,
-        ...(flags.view ? [flags.view] : []),
+        ...(input.kind === "lean"
+          ? [input.file, input.theorem, ...(input.tactics ? ["--tactics"] : []),
+              ...(input.view ? ["--view", input.view] : [])]
+          : [input.file, input.config, ...(input.view ? [input.view] : [])]),
       ],
       {
         detached: true,
@@ -160,6 +189,9 @@ try {
     } else if ((verdict === 0 || verdict === 1) && fs.existsSync(done)) {
       fs.mkdirSync(path.dirname(dest), { recursive: true });
       try {
+        // Windows cannot rename over an empty directory. rmdir refuses a
+        // concurrent file, so an output created while checking is preserved.
+        if (process.platform === "win32" && fs.existsSync(dest)) fs.rmdirSync(dest);
         fs.renameSync(done, dest);
       } catch (error) {
         if (codeOf(error) !== "ENOTEMPTY" && codeOf(error) !== "EEXIST") throw error;

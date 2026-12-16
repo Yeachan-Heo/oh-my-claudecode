@@ -5,7 +5,6 @@
  * - Exa: AI-powered web search
  * - Context7: Official documentation lookup
  * - Playwright: Browser automation
- * - Filesystem: Sandboxed file system access
  * - Memory: Persistent knowledge graph
  */
 
@@ -46,17 +45,6 @@ export function createPlaywrightServer(): McpServerConfig {
   return {
     command: 'npx',
     args: ['-y', '@playwright/mcp@latest']
-  };
-}
-
-/**
- * Filesystem MCP Server - Extended file operations
- * Provides additional file system capabilities
- */
-export function createFilesystemServer(allowedPaths: string[]): McpServerConfig {
-  return {
-    command: 'npx',
-    args: ['-y', '@modelcontextprotocol/server-filesystem', ...allowedPaths]
   };
 }
 

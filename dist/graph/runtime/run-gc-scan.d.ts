@@ -46,4 +46,3 @@ export declare function scanRuns({ runsRoot, retentionDays, currentRunId, nowMs,
     currentRunId?: string | null;
     nowMs?: number;
 }): GcScan;
-//# sourceMappingURL=run-gc-scan.d.ts.map

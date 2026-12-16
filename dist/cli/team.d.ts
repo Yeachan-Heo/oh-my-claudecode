@@ -83,4 +83,3 @@ export declare const TEAM_USAGE: string;
 export declare function teamCommand(argv: string[]): Promise<void>;
 export declare function main(argv: string[]): Promise<void>;
 export {};
-//# sourceMappingURL=team.d.ts.map
