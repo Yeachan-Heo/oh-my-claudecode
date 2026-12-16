@@ -188,6 +188,14 @@ Opt-in with `OMC_HANDOFF=1` (off by default). The `handoff` skill writes `HANDOF
 - **Claim.** Once the block is in the final context, the hook appends a takeover line (`TAKEN OVER: <session id> <ISO time>`, using `OMC_JEV_HANDOFF_MARKER`) to the file and sets `claimed_by` in the marker. A second clear injects nothing.
 - **Refusals.** A clear from another host process, a `startup` or `resume` source, or a file that changed after the marker was written does nothing to the marker and the file. A changed file adds one `systemMessage` line.
 
+### Plan reminder (`scripts/lib/plan-reminder.mjs`)
+
+Opt-in with `OMC_PLAN_REMINDER=1` (off by default). A plan that `ExitPlanMode` names, or a Write or Edit of a file in a plan directory (`.omc/plans`, the `plansDirectory` setting, `~/.claude/plans`), is recorded as one line in `<state root>/state/plan-pointer.jsonl`, so a plan in the shared Claude plans directory belongs to the project that wrote it. The file is cut to its last 200 lines once it passes 64 KiB.
+
+- **Startup.** The latest plan of the project is offered once per session (marker `state/sessions/<session>/plan-reminded`), after the handoff block and before the advisories. The sources, in order: the active `boulder.json` plan, the plan of the last pointer, the newest file in `.omc/plans`, the newest file in a configured plans directory inside the project. The shared directory is read only through a pointer. The block is up to 1800 characters with the plan content (a longer plan keeps its headings and its beginning), or the pointer alone when that does not fit. A plan older than 14 days gives the pointer only. A plan the same session wrote is not offered.
+- **Clear.** Only the pointer (path, title, modification time, up to 300 characters, no content), and only for a plan changed within `OMC_PLAN_REMINDER_CLEAR_HOURS` (default 12).
+- **Refusals.** `compact` and `resume` sources give nothing; the marker is written only once the final context carries the block. The 300 ms source deadline and the start budget apply.
+
 ### PermissionRequest
 
 Fires when a permission request arises during Bash tool execution.

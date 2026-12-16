@@ -1245,6 +1245,20 @@ async function main() {
       } catch { /* best-effort: never breaks the hook */ }
     }
 
+    // Plan pointer (opt-in OMC_PLAN_REMINDER=1): the plan that ExitPlanMode names, or a Write or Edit of a plan file, is tied to this project.
+    if (process.env.OMC_PLAN_REMINDER === '1') {
+      try {
+        const { recordPlanPointer } = await import(pathToFileURL(join(__dirname, 'lib', 'plan-reminder.mjs')).href);
+        recordPlanPointer(await resolveOmcStateRoot(directory), {
+          directory,
+          sessionId: data.session_id || data.sessionId || '',
+          toolName,
+          toolInput,
+          toolResponse: rawResponse,
+        });
+      } catch { /* best-effort: never breaks the hook */ }
+    }
+
     // Update session statistics
     const toolCount = updateStats(toolName, sessionId);
 
