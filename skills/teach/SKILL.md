@@ -1,6 +1,6 @@
 ---
 name: teach
-description: "Explain a subsystem to a learner by composing how and why — the walkthrough cited to code, the decisions that shaped it, paced with a prediction check. For onboarding and knowledge transfer."
+description: "Explain what something is, how it works, and why it has that shape. Use how and why investigations, infer the learner's baseline, and give the smallest complete explanation first. For onboarding and knowledge transfer."
 aliases: []
 metadata:
   credits:
@@ -14,26 +14,18 @@ metadata:
 
 # Teach
 
-Teaching is `how` and `why` composed for a learner: what the subsystem does
-and the reasons it is shaped that way, in an order a person can absorb.
+Explain what the thing is, how it works, and why it has that shape. Deliver the explanation itself, not a report about preparing it. Keep this turn read-only. Do not edit code or files.
 
 ## Workflow
 
-1. **Ask the learner's baseline**: one question — familiar with the domain,
-   the language, or neither. Size the explanation to the answer.
-2. **How first** (`how` skill): the walkthrough, entry to exit, cited to
-   file:line, at the depth the baseline supports.
-3. **Then why** (`why` skill): the 2-4 decisions that shaped it, each with
-   its evidence and the alternative it beat. Human rulings quoted verbatim.
-4. **Check the landing**: ask the learner to predict one behavior — "if X
-   happens, what does the subsystem do?" A correct prediction ends the
-   lesson; a wrong one names the layer to redo. The check is for pacing,
-   not grading.
+1. Infer the learner's baseline and purpose from the conversation. Skip what they already know and put depth where their question is.
+2. Orient on the relevant code, then invoke `how` and `why` for genuine investigations. Reuse their findings instead of repeating their digging. Run independent investigations in parallel when allowed. Match their scope to the question. A narrow question can need only one of them.
+3. Give the smallest complete explanation first, usually a sentence or two. Start with a plain definition, then connect it to this case. Explain the concrete mechanism and the problem it solves, not a list of functions.
+4. Add depth when the learner asks. Use no mandatory quizzes, questions, prediction checks, or pacing gate. Do not require a reply before giving the explanation. In one-shot use, deliver the requested account without an interactive checkpoint.
+5. Show the relevant code, diff, or existing screenshot when it explains faster than words. For three or more moving parts, build a short series of pictures with one new part at a time. Redraw the previous picture and add the next part or edge. Use a flow diagram for connections and a spatial picture for layout. Use an available visual tool only within the requested scope and permissions. A simple point needs no figure.
 
-## Rules
+## Evidence and voice
 
-- One new concept per paragraph; jargon defined at first use in one clause.
-- Cite code for behavior, cite records for reasons; label anything you
-  inferred.
-- Stop when the learner can predict behavior — completeness is not the goal,
-  transfer is.
+- Cite code for behavior and records for reasons. Preserve `why`'s uncertainty and confidence language, including evidence, inference, guess, and missing records. Keep human rulings verbatim with attribution.
+- Use plain spoken sentences, define jargon on first use, and give each concept one name. Keep each paragraph about one concept.
+- Avoid stock framing labels, lectures, and walls of text. Follow the learner's lead without inventing questions they must answer.

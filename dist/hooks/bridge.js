@@ -36,7 +36,7 @@ import { resolveAutopilotPlanPath, resolveOpenQuestionsPlanPath, } from "../conf
 import { formatAutopilotRuntimeInsight } from "./autopilot/runtime-insight.js";
 import { writeSkillActiveState, isCanonicalWorkflowSkill, upsertWorkflowSkillSlot, markWorkflowSkillCompleted, pruneExpiredWorkflowSkillTombstones, readSkillActiveStateNormalized, writeSkillActiveStateCopies, } from "./skill-state/index.js";
 import { resolveWorkflowInputWithWarning } from "../workflow/alias-resolver.js";
-import { ULTRATHINK_MESSAGE, SEARCH_MESSAGE, ANALYZE_MESSAGE, TDD_MESSAGE, CODE_REVIEW_MESSAGE, SECURITY_REVIEW_MESSAGE, RALPH_MESSAGE, PROMPT_TRANSLATION_MESSAGE, } from "../installer/hooks.js";
+import { SEARCH_MESSAGE, ANALYZE_MESSAGE, TDD_MESSAGE, CODE_REVIEW_MESSAGE, SECURITY_REVIEW_MESSAGE, RALPH_MESSAGE, PROMPT_TRANSLATION_MESSAGE, } from "../installer/hooks.js";
 // Agent dashboard is used in pre/post-tool-use hot path
 import { getAgentDashboard } from "./subagent-tracker/index.js";
 // Session replay recordFileTouch is used in pre-tool-use hot path
@@ -1245,9 +1245,6 @@ async function processKeywordDetector(input) {
                 messages.push(RALPH_MESSAGE);
                 break;
             }
-            case "ultrathink":
-                messages.push(ULTRATHINK_MESSAGE);
-                break;
             case "deepsearch":
                 messages.push(SEARCH_MESSAGE);
                 break;
@@ -1281,7 +1278,7 @@ async function processKeywordDetector(input) {
             case "gemini":
             case "cursor":
             case "antigravity": {
-                const teamStartCommand = formatOmcCliInvocation(`team start --agent ${keywordType} --count N --task "<task from user message>"`);
+                const teamStartCommand = formatOmcCliInvocation(`team N:${keywordType} --task "<task from user message>"`);
                 messages.push(`[MAGIC KEYWORD: team]\n` +
                     `User intent: delegate to ${keywordType} CLI workers via ${formatOmcCliInvocation('team')}.\n` +
                     `Agent type: ${keywordType}. Parse N from user message (default 1).\n` +
@@ -2619,6 +2616,10 @@ export function isSameEntryRealpath(entryUrl, moduleUrl) {
     }
 }
 function isMainModule() {
+    // src/cli/index.ts already dispatches --hook and calls main(); no second run.
+    if (globalThis[Symbol.for("omc.hookViaCli")]) {
+        return false;
+    }
     try {
         // First check: must have --hook=<type> argument, otherwise this is not a hook invocation
         const hasHookArg = process.argv.slice(2).some((a) => a.startsWith("--hook="));
@@ -2639,4 +2640,3 @@ if (isMainModule()) {
         process.exit(1);
     });
 }
-//# sourceMappingURL=bridge.js.map

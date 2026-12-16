@@ -55,7 +55,7 @@ export declare function renderGitRepo(cwd?: string): string | null;
 /**
  * Render git branch element.
  * When inside a linked worktree, appends the worktree name as suffix:
- *   branch:feature-x (wt:my-wt)
+ *   branch:[feature-x] wt:[my-wt]
  *
  * @param cwd - Working directory
  * @returns Formatted branch name or null
@@ -78,4 +78,3 @@ export declare function getGitStatusCounts(cwd?: string): GitStatusCounts | null
  * @returns Formatted status or null if clean or not in a git repo
  */
 export declare function renderGitStatus(cwd?: string, labels?: Pick<HudLabels, 'staged' | 'modified' | 'untracked' | 'ahead' | 'behind'>): string | null;
-//# sourceMappingURL=git.d.ts.map

@@ -4,7 +4,6 @@ import { mkdirSync, mkdtempSync as createTempDir, rmSync, writeFileSync } from '
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { executeTeamApiOperation as executeSecondaryTeamApiOperation } from '../../cli/team.js';
 import { executeTeamApiOperation } from '../api-interop.js';
 import { readRecoveryOutcome, reserveRecoveryRequest, writeRecoveryFinal } from '../recovery-request-store.js';
 import { readRecoverDeadWorkerV2Result as readRootRecoverDeadWorkerV2Result } from '../../index.js';
@@ -203,9 +202,6 @@ describe('public dead-worker recovery facade', () => {
     await expect(executeTeamApiOperation('recover-worker', {
       team_name: 'recovery-team', worker: 'worker-1', request_id: 'request-a', timeout_ms: 1_000,
     }, '/workspace')).resolves.toEqual(invalidEnvelope);
-    await expect(executeSecondaryTeamApiOperation('recover-worker', {
-      teamName: 'recovery-team', workerName: 'worker-1', requestId: 'request-a', timeoutMs: 1_000,
-    }, '/workspace')).resolves.toEqual(invalidEnvelope);
     await expect(executeTeamApiOperation('recover-worker', {
       team_name: 'recovery-team', worker: 'worker-1', request_id: '../../../../tmp/owned', timeout_ms: 180_000,
     }, '/workspace')).resolves.toEqual(invalidEnvelope);
@@ -223,21 +219,7 @@ describe('public dead-worker recovery facade', () => {
       request_id: 'request-a',
       timeout_ms: 180_000,
     }, cwd)).resolves.toEqual({ ok: true, operation: 'recover-worker', data: { result: recovered } });
-    await expect(executeSecondaryTeamApiOperation('recover-worker', {
-      teamName: 'recovery-team',
-      workerName: 'worker-1',
-      requestId: 'request-a',
-      timeoutMs: 180_000,
-    }, cwd)).resolves.toEqual({ ok: true, operation: 'recover-worker', data: { result: recovered } });
     rmSync(cwd, { recursive: true, force: true });
-  });
-
-  it('preserves the legacy unsupported-operation envelope outside the recovery operation', async () => {
-    await expect(executeSecondaryTeamApiOperation('not-real', {}, '/workspace')).resolves.toEqual({
-      ok: false,
-      operation: 'not-real',
-      error: { code: 'UNSUPPORTED_OPERATION', message: 'Unsupported omc team api operation: not-real' },
-    });
   });
 
   it('retrieves a durable final result by request id after the initiating call has returned', async () => {

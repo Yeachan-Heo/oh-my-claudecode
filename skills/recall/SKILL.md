@@ -50,7 +50,6 @@ trust:
   persisted", never reconstructed from vibes.
 - Human rulings encountered in the trails keep their original wording, attributed
   to their source (the `why` skill's evidence tiers).
-
 <!-- omc-native-guidance:playbooks:start -->
 ## Bundled playbooks
 Catalog: `../map/playbooks/index.json` relative to this skill directory.

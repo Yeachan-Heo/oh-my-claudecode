@@ -45,4 +45,3 @@ export declare function redactedPrefix(text: string, max: number, finish?: (reda
  * into a pane); the rest is ignored. `finish` is the one of redactedPrefix.
  */
 export declare function redactedPreview(text: string, max: number, cut?: number, finish?: (redacted: string) => string): string;
-//# sourceMappingURL=redact.d.ts.map

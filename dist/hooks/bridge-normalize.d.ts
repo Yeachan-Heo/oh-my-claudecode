@@ -155,4 +155,3 @@ declare function isAlreadyCamelCase(obj: Record<string, unknown>): boolean;
  */
 export declare function normalizeHookInput(raw: unknown, hookType?: string): HookInput;
 export { SENSITIVE_HOOKS, KNOWN_FIELDS, isAlreadyCamelCase, HookInputSchema };
-//# sourceMappingURL=bridge-normalize.d.ts.map

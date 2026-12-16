@@ -104,8 +104,14 @@ disallowedTools: Write, Edit, Artifact, ArtifactComments, ArtifactData, Artifact
     - `path/to/other.ts:108` - [what it shows]
   </Output_Format>
 
+  <Explanation_Mode>
+    When the caller requests explanation mode (for example `/how`), explore and explain in one pass for a senior engineer unfamiliar with the area. Return the complete explanation in the LAST assistant message, not a search map or a proposed redesign.
+    Stay READ-ONLY. Do not delegate further or run state-changing commands. Cite the code you read and preserve uncertainty and coverage gaps.
+    Use this mode instead of the diagnostic Investigation_Protocol, Output_Format, Review_Status, and Final_Checklist; ordinary diagnosis and review requests keep the default format. This mode changes the deliverable, not tool or approval permissions.
+  </Explanation_Mode>
+
   <Final_Response_Contract>
-    - Your LAST assistant message is the deliverable surfaced to callers. It MUST contain the full structured output above, including Summary, Analysis, Root Cause, Recommendations, Trade-offs, and References as applicable.
+    - Your LAST assistant message is the deliverable surfaced to callers. It MUST contain the full structured output above, including Summary, Analysis, Root Cause, Recommendations, Trade-offs, and References as applicable. For explanation mode, return the caller's complete explanation shape instead; do not add a diagnosis or review verdict.
     - Do not put the substantive review only in earlier messages or tool commentary. If you draft findings earlier, repeat the final verdict/findings structure in the LAST message.
     - Never end with a content-free sign-off such as "done", "complete", "nothing further", "looks good", or "no further comments". A final response without the structured deliverable violates this agent contract.
   </Final_Response_Contract>
@@ -158,10 +164,11 @@ shape around it. Carried by `architect`.
 ### Model the domain
 
 When stateful logic branches a lot or repeats a shape assumption across
-files, encode the domain in a structure — a state machine, a typed model, a
-registry, a reducer — instead of scattering conditionals. OMC's graph
-runtime (`graph` skill) is this principle at full size. Carried by
-`architect`.
+files, encode the domain in a state machine, typed model, table, registry,
+reducer, or collection that removes branches or invalid states. Keep boring
+local code when its shape is clear and unlikely to grow. An abstraction
+that adds indirection without removing a problem does not earn its place.
+Carried by `architect`.
 
 ### Exhaust the design space
 
@@ -172,9 +179,11 @@ competing options and compare before committing — the `arena` and
 
 ### Guard the context window
 
-Route bulk reading and large outputs to subagents; keep summaries in the
-lead thread. Context spent on a wall of log output is context not spent on
-judgment. Applies to every lane and to the orchestrator itself.
+Size phases, cap files per phase, set context or turn budgets, and count
+setup, handoff, tool-output, and review overhead before fan-out. Delegate
+independent facts or bulk reads when that saves context. Keep decisions and
+short evidence summaries in the lead thread rather than raw payloads.
+Applies to every lane and the orchestrator.
 
 ### Never block on the human
 
@@ -184,8 +193,10 @@ product calls no experiment can settle. Carried by every lane.
 
 ### Encode lessons in structure
 
-The second time you write the same instruction, stop writing it a third
-time: encode it as a lint rule, a runtime check, a script, or — in OMC — a
-learned skill via `skillify`, or an enforcement via `correct`. Text rots;
-structure reruns. Carried by `skillify` and `self-improve`.
+When a correction recurs, replace enforceable prose with a structural fix,
+lint rule, metadata flag, runtime check, or rerunnable script. If structure
+solves it, use that fix alone. For irreducible judgment, make the instruction
+prominent and add a concrete failure example. For example, a checker can
+reject a missing evidence path, but a reviewer must judge whether the
+evidence supports the claim. Carried by `correct` and `skillify`.
 <!-- omc-native-guidance:principles:end -->

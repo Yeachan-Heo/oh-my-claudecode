@@ -27,6 +27,7 @@ import type { RecoveryResult, RecoveryConfig, MessageData } from './types.js';
  *
  * @param input Recovery input
  * @returns Recovery result
+ * @deprecated no replacement; removal in the next major
  */
 export declare function handleRecovery(input: {
     sessionId: string;
@@ -40,6 +41,7 @@ export declare function handleRecovery(input: {
  * Detect if an error is recoverable
  *
  * Checks all recovery mechanisms to see if the error can be handled.
+ * @deprecated no replacement; removal in the next major
  */
 export declare function detectRecoverableError(error: unknown): {
     recoverable: boolean;
@@ -47,12 +49,14 @@ export declare function detectRecoverableError(error: unknown): {
 };
 /**
  * Detect if output contains an edit error
+ * @deprecated no replacement; removal in the next major
  */
 export declare function detectEditErrorInOutput(output: string): boolean;
 /**
  * Create unified recovery hook for Claude Code
  *
  * This hook provides a single entry point for all recovery mechanisms.
+ * @deprecated no replacement; removal in the next major
  */
 export declare function createRecoveryHook(config?: RecoveryConfig): {
     /**
@@ -85,18 +89,21 @@ export declare function createRecoveryHook(config?: RecoveryConfig): {
 };
 /**
  * Parse context limit error for detailed information
+ * @deprecated no replacement; removal in the next major
  */
 export declare function parseContextLimitError(error: unknown): import("./types.js").ParsedTokenLimitError | null;
 /**
  * Detect if text contains a context limit error
+ * @deprecated no replacement; removal in the next major
  */
 export declare function detectContextLimitErrorInText(text: string): boolean;
 /**
  * Detect if text contains an edit error
+ * @deprecated no replacement; removal in the next major
  */
 export declare function detectEditErrorInText(text: string): boolean;
 /**
  * Check if session error is recoverable
+ * @deprecated no replacement; removal in the next major
  */
 export declare function isSessionRecoverable(error: unknown): boolean;
-//# sourceMappingURL=index.d.ts.map

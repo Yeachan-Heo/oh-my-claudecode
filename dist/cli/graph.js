@@ -10,8 +10,6 @@ import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { canonicalJson, parseSealedGraphDescriptor, sealGraphDescriptor, } from '../graph/descriptor.js';
 import { EXIT_CODES, FenceError, JournalCorruptionError, } from '../graph/runtime/types.js';
-import { AgentNodeExecutor } from '../graph/runtime/executors/agent.js';
-import { CommandNodeExecutor, installGraphSignalCleanup, } from '../graph/runtime/executors/command.js';
 import { createStdinApprovalGate } from '../graph/runtime/approval.js';
 import { createRemoteApprovalGate, listPendingApprovals, writeApprovalDecision, } from '../graph/runtime/remote-approval.js';
 import { createAsciiProgressReporter } from '../graph/runtime/progress.js';
@@ -148,6 +146,9 @@ async function runAction(descriptorPath, runsRoot, approvalOptions = { approvalM
     else {
         prompter = createStdinApprovalGate();
     }
+    // Lazy-load executors to keep Agent SDK out of the CLI bundle.
+    const { CommandNodeExecutor, installGraphSignalCleanup } = await import('../graph/runtime/executors/command.js');
+    const { AgentNodeExecutor } = await import('../graph/runtime/executors/agent.js');
     const signal = installGraphSignalCleanup();
     const options = {
         runsRoot,
@@ -316,4 +317,3 @@ Exit codes:
     });
     return command;
 }
-//# sourceMappingURL=graph.js.map

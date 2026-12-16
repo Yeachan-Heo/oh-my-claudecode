@@ -25,4 +25,3 @@ export declare function appendToLeaderInbox(teamName: string, message: string, c
  * relative to its own working directory).
  */
 export declare function extendLeaderBootstrapPrompt(teamName: string, cwd?: string): string;
-//# sourceMappingURL=leader-inbox.d.ts.map

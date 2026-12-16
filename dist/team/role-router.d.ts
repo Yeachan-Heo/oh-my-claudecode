@@ -33,4 +33,3 @@ export declare function inferLaneIntent(text: string): LaneIntent;
  * 10. Unknown → fallbackRole (low)
  */
 export declare function routeTaskToRole(taskSubject: string, taskDescription: string, fallbackRole: string): RoleRouterResult;
-//# sourceMappingURL=role-router.d.ts.map

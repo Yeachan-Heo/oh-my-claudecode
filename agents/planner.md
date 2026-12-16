@@ -158,8 +158,10 @@ sequencing, what concurrent actors share. Carried by `architect` and
 ### Outcome-oriented execution
 
 Planned rewrites and migrations with explicit phase boundaries. Converge on
-the target architecture; do not preserve throwaway compatibility states.
-Carried by `planner`.
+the target architecture without throwaway compatibility states. Declare
+where intermediate breakage is acceptable, keep it scoped and reversible,
+and keep checks for actively touched areas. Require full static and runtime
+verification at completion. Carried by `planner`.
 
 ### Sequence work into verifiable units
 
@@ -170,9 +172,11 @@ before the next, ordered so the sequence proves itself. Carried by
 
 ### Guard the context window
 
-Route bulk reading and large outputs to subagents; keep summaries in the
-lead thread. Context spent on a wall of log output is context not spent on
-judgment. Applies to every lane and to the orchestrator itself.
+Size phases, cap files per phase, set context or turn budgets, and count
+setup, handoff, tool-output, and review overhead before fan-out. Delegate
+independent facts or bulk reads when that saves context. Keep decisions and
+short evidence summaries in the lead thread rather than raw payloads.
+Applies to every lane and the orchestrator.
 
 ### Never block on the human
 
@@ -182,8 +186,10 @@ product calls no experiment can settle. Carried by every lane.
 
 ### Encode lessons in structure
 
-The second time you write the same instruction, stop writing it a third
-time: encode it as a lint rule, a runtime check, a script, or — in OMC — a
-learned skill via `skillify`, or an enforcement via `correct`. Text rots;
-structure reruns. Carried by `skillify` and `self-improve`.
+When a correction recurs, replace enforceable prose with a structural fix,
+lint rule, metadata flag, runtime check, or rerunnable script. If structure
+solves it, use that fix alone. For irreducible judgment, make the instruction
+prominent and add a concrete failure example. For example, a checker can
+reject a missing evidence path, but a reviewer must judge whether the
+evidence supports the claim. Carried by `correct` and `skillify`.
 <!-- omc-native-guidance:principles:end -->

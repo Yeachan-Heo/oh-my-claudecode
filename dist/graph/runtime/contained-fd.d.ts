@@ -29,4 +29,3 @@ export declare function containedFsPlatformSupported(platform: NodeJS.Platform):
 export declare function directoryOperations(fd: number, platform?: NodeJS.Platform): DirectoryOperations;
 /** Operations for an open directory, or null where the platform has none: no pathname fallback is offered. */
 export declare function directoryOperationsIfSupported(fd: number, platform?: NodeJS.Platform): DirectoryOperations | null;
-//# sourceMappingURL=contained-fd.d.ts.map

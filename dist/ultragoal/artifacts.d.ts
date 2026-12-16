@@ -193,4 +193,3 @@ export declare function recordFinalReviewBlockers(cwd: string, options: RecordFi
     addedGoal: UltragoalItem;
 }>;
 export declare function buildClaudeGoalInstruction(goal: UltragoalItem, plan: UltragoalPlan): string;
-//# sourceMappingURL=artifacts.d.ts.map
