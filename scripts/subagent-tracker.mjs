@@ -71,7 +71,7 @@ async function agentResultTarget(data) {
 async function saveAgentResult(omcRoot, data, result) {
   try {
     const { storeAgentResult } = await import('./lib/agent-result-store.mjs');
-    const { resolveSubagentReport } = await import('../dist/hooks/subagent-tracker/report-source.js');
+    const { resolveSubagentReport } = await import('../dist/hooks/subagent-tracker/index.js');
     storeAgentResult(omcRoot, data, result, { resolveReport: resolveSubagentReport });
   } catch { /* fail-open: the stop was answered already */ }
 }
