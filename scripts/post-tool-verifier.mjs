@@ -20,6 +20,8 @@ import { readStdin } from './lib/stdin.mjs';
 import { resolveContextPercent } from './lib/context-usage.mjs';
 import { BOUNDED_GIT_TIMEOUT_MS } from './lib/bounded-git-timeout.mjs';
 import { recordJevApplied, recordJevShadow, setJevHookContext, setJevSessionId } from './lib/jev-shadow.mjs';
+import { atomicWriteFileSync } from './lib/atomic-write.mjs';
+import { matchesOmcCliSubcommand } from './lib/omc-cli-match.mjs';
 import { initializeRalphStateForSkill } from './lib/ralph-startup.mjs';
 import { JEV_POINTS } from './lib/jev-points.mjs';
 import { loadContextText } from './lib/context-text-loader.mjs';
@@ -102,6 +104,10 @@ const PREEMPTIVE_COOLDOWN_MS = readPositiveIntegerEnv(
 const PREEMPTIVE_LARGE_OUTPUT_TOOLS = new Set(['read', 'grep', 'glob', 'bash', 'webfetch', 'task', 'agent', 'taskcreate', 'taskupdate', 'taskoutput']);
 const QUIET_LEVEL = getQuietLevel();
 const SESSION_ID_ALLOWLIST = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,255}$/;
+// The successful `omc ultragoal record-user-blocker` call, and the session mark it leaves for the AskUserQuestion guard
+// (pre-tool-enforcer.mjs, OMC_ULTRAGOAL_ASK_GUARD=1). The mark is read and consumed there.
+const ULTRAGOAL_RECORD_BLOCKER_PATTERN = /^ultragoal\s+record-user-blocker(?:\s|$)/;
+const ULTRAGOAL_ASK_GUARD_MARK = 'ultragoal-ask-guard.json';
 
 function getQuietLevel() {
   const parsed = Number.parseInt(process.env.OMC_QUIET || '0', 10);
@@ -1225,6 +1231,18 @@ async function main() {
     setJevSessionId(data.session_id || data.sessionId, data.agent_id || data.agentId);
     const directory = data.cwd || data.directory || process.cwd();
     const toolInput = data.tool_input || data.toolInput || {};
+
+    // Opt-in ultragoal question guard (OMC_ULTRAGOAL_ASK_GUARD=1): only a successful call leaves the mark (PostToolUse does not
+    // fire for a failed call). The mark is written atomically; a write that fails leaves no mark, so the next question is refused.
+    const markSessionId = data.session_id || data.sessionId || '';
+    if (toolName === 'Bash' && String(process.env.OMC_ULTRAGOAL_ASK_GUARD ?? '').trim() === '1' && SESSION_ID_ALLOWLIST.test(markSessionId)
+      && matchesOmcCliSubcommand(toolInput.command, ULTRAGOAL_RECORD_BLOCKER_PATTERN)) {
+      try {
+        const markDir = join(await resolveOmcStateRoot(directory), 'state', 'sessions', markSessionId);
+        mkdirSync(markDir, { recursive: true });
+        atomicWriteFileSync(join(markDir, ULTRAGOAL_ASK_GUARD_MARK), JSON.stringify({ pending: new Date().toISOString() }));
+      } catch { /* best-effort: the mark is missing, so the next question is refused */ }
+    }
 
     // Work-state registry of the opt-in Jev compaction point (changed files, git, open tasks, last error).
     if ((process.env.OMC_JEV || '').includes('compaction')) {

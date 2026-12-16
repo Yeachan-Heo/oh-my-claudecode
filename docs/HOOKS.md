@@ -511,6 +511,20 @@ A question that breaks the contract is denied with `[ASK CONTRACT] <code>: <hint
 |----------|---------|-------------|
 | `OMC_ASK_CONTRACT` | (unset) | `1` enables the `AskUserQuestion` contract. Any other value leaves it off. |
 
+#### Ultragoal Question Guard (`pre-tool-enforcer.mjs`, `post-tool-verifier.mjs`)
+
+Opt-in guard for the main session during an active ultragoal run. Set `OMC_ULTRAGOAL_ASK_GUARD=1` to enable. Without it the hooks behave as before and write nothing.
+
+While the session's ultragoal state is active (the same state the `/goal` guard reads, and not awaiting confirmation), an `AskUserQuestion` call is refused with `[ULTRAGOAL ASK GUARD]`. The text tells the model to decide and continue, or, when only the user can unblock it, to run `omc ultragoal record-user-blocker --goal-id <id> --evidence "<what you need>"` and then ask exactly one question, or end the turn with a `BLOCKED:` line. A subagent (hook input with `agent_id`) and a session other than the state's pass.
+
+- **Recorded blocker.** `omc ultragoal record-user-blocker` appends a `goal_user_blocked` row to the plan's ledger (the goal status does not change; the evidence needs at least 20 characters). After it succeeds, `post-tool-verifier.mjs` writes `sessions/<id>/ultragoal-ask-guard.json` with a `pending` time. The next `AskUserQuestion` with exactly one question passes and removes the mark; a call with more questions is refused with `A recorded blocker admits exactly one question.` and the mark stays. A failed call leaves no mark, because PostToolUse does not fire for it.
+- **Switch.** The refusals happen only with `OMC_JEV_STOP_PROGRESS=1`, the Stop release it is paired with. Without it the question passes and the refusal is written as a `would-deny` row to `ultragoal-ask-guard.jsonl` in the Jev log directory, so the switch can be tried first.
+- **Counter.** With `OMC_JEV_DENIAL_COUNTER=1` the refusal goes through the denial counter under the guard name `ultragoal-ask`.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `OMC_ULTRAGOAL_ASK_GUARD` | (unset) | `1` enables the guard and the recorded-blocker mark. Any other value leaves it off. |
+
 #### Repeated Failure Series (`scripts/lib/jev-failure-signature.mjs`)
 
 Opt-in steering for repeated tool failures in `post-tool-use-failure.mjs`. Set `OMC_JEV_FAILURE_SERIES=1` to enable. Without the variable the hook keeps its bare tool-name retry counter, its texts and its state format unchanged.
