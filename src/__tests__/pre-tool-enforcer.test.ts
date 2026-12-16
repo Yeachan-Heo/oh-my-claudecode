@@ -1231,7 +1231,7 @@ describe('pre-tool-enforcer fallback gating (issue #970)', () => {
     expect(output.continue).toBe(true);
   });
 
-  it('allows non-agent-heavy tools even when transcript context is high', () => {
+  it('allows a Read when transcript context is high', () => {
     const transcriptPath = join(tempDir, 'transcript.jsonl');
     writeTranscriptWithContext(transcriptPath, 1000, 900); // 90%
 

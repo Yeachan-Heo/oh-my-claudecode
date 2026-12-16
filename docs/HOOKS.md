@@ -301,7 +301,7 @@ Fires when Claude finishes a response.
 Two more places read the context percentage. Both are silent when they find no value:
 
 - **Stop valve in `persistent-mode`.** Before any mode can block a stop, the hook reads the last 4 KB of the transcript. When the last `"context_window"` and `"input_tokens"` numbers there give 95 % or more, the stop is let through. It reads only the transcript, not the hook payload or the HUD cache.
-- **Context guard without HUD memory.** `context-guard-stop` (warning at 75 %, `OMC_CONTEXT_GUARD_THRESHOLD`) and the context warning of `post-tool-verifier` take the percentage from the transcript, then from the hook payload's `context_window`, then from the HUD stdin cache (`hud-stdin-cache.json` in the session state, read through the plugin's built `dist/`). When none of the three has a value, the Stop guard counts 0 % and lets the stop through, and the warning is not shown. A session without HUD memory therefore gets no context warning from these hooks.
+- **Context guard without HUD memory.** `context-guard-stop` (blocks the stop at 75 %, `OMC_CONTEXT_GUARD_THRESHOLD`, at most twice per session; lets it through at 95 %) and the context warning of `post-tool-verifier` take the percentage from the transcript, then from the hook payload's `context_window`, then from the HUD stdin cache (`hud-stdin-cache.json` in the session state, read through the plugin's built `dist/`). When none of the three has a value, the Stop guard counts 0 % and lets the stop through, and the warning is not shown. A session without HUD memory therefore gets no context warning from these hooks.
 
 ### SessionEnd
 
