@@ -92,7 +92,7 @@
           {
             "type": "command",
             "command": "node",
-            "timeout": 5,
+            "timeout": 20,
             "args": [
               "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
               "${CLAUDE_PLUGIN_ROOT}/scripts/git-guardrails.mjs"
