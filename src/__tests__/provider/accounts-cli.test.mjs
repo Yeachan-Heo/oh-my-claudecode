@@ -1,9 +1,9 @@
-/* global process */
+/* global process, URL */
 // Account command: the listing, the session commands (pin, auto, reset, next) and the terminal-only add and remove.
 // Each case runs the command as a process with a profile file, a state directory and, for a session, CLAUDE_CODE_SESSION_ID.
 // Key files are written by the test and never printed; labels carry a mail-like text to check that it stays out of the model's output.
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -162,6 +162,17 @@ describe.skipIf(process.platform === 'win32')('account command', () => {
     expect(journal(c).at(-1)).toMatchObject({ to: 'alpha', reason: 'bench_cleared', source: 'session' });
   });
 
+  it('next exits 4 with the nearest reset when every account is benched', () => {
+    const c = setup();
+    const profile = loadProfile(c.env).profile;
+    const resetAt = Date.now() + HOUR;
+    accounts.markFailure(profile, c.env, { session: 's1', account: 'alpha', reason: 'quota', resetAt });
+    accounts.markFailure(profile, c.env, { session: 's1', account: 'beta', reason: 'quota', resetAt: resetAt + HOUR });
+    const run = cli(['next'], c.env);
+    expect(run.status).toBe(4);
+    expect(run.stdout).toBe(`exhausted until ${new Date(resetAt).toISOString()}\n`);
+  });
+
   it('add and remove refuse a session with exit 2, print one command for a terminal and change nothing', () => {
     const c = setup();
     const before = profileText(c);
@@ -206,6 +217,18 @@ describe.skipIf(process.platform === 'win32')('account command', () => {
     expect(refused.status).toBe(2);
     expect(out(refused)).toMatch(/comment/i);
     expect(profileText(c)).toBe(commented);
+  });
+
+  it('add refuses a token file that others can read', () => {
+    const c = setup();
+    mkdirSync(join(c.dir, 'keys', 'acme', 'gamma'), { recursive: true, mode: 0o700 });
+    writeFileSync(c.tokenFile('gamma'), 'FAKE-KEY-GAMMA\n', { mode: 0o644 });
+    chmodSync(c.tokenFile('gamma'), 0o644);
+    const before = profileText(c);
+    const run = cli(['add', 'gamma', '--type', 'api-key'], c.env);
+    expect(run.status).toBe(2);
+    expect(out(run)).toMatch(/0600/);
+    expect(profileText(c)).toBe(before);
   });
 
   it('warns when the new account reads a key file that another account already reads', () => {
