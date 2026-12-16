@@ -9,6 +9,7 @@ import { mkdirSync, writeFileSync, rmSync, existsSync, symlinkSync } from 'fs';
 import { join, sep } from 'path';
 import { tmpdir } from 'os';
 import { createDirectoryReadmeInjectorHook } from '../hooks/directory-readme-injector/index.js';
+import { createRulesInjectorHook } from '../hooks/rules-injector/index.js';
 import { packContext } from '../hooks/context-limit-notice.js';
 import {
   README_FILENAME,
@@ -437,5 +438,24 @@ describe('Directory Context Injector - node_modules', () => {
     const hook = createDirectoryReadmeInjectorHook(root);
     expect(hook.getContextFilesForFile(file)).toEqual([]);
     expect(hook.getReadmesForFile(file)).toEqual([]);
+  });
+
+  it('keeps context for a file in a symlinked working directory whose real path has node_modules above the project', () => {
+    const project = join(root, 'node_modules', 'store', 'app');
+    mkdirSync(join(project, 'src'), { recursive: true });
+    mkdirSync(join(project, '.github'), { recursive: true });
+    writeFileSync(join(project, 'package.json'), '{"name":"app"}');
+    writeFileSync(join(project, 'README.md'), 'linked project readme');
+    writeFileSync(join(project, 'src', 'a.ts'), 'export {};');
+    writeFileSync(join(project, '.github', 'copilot-instructions.md'), 'LINKED PROJECT RULE');
+    const link = join(root, 'linked-app');
+    if (process.platform === 'win32') symlinkSync(project, link, 'junction');
+    else symlinkSync(project, link);
+    const file = join(link, 'src', 'a.ts');
+
+    const readme = createDirectoryReadmeInjectorHook(link).processToolExecution('read', file, `nm-${Date.now()}`);
+    expect(readme).toContain('linked project readme');
+    const rules = createRulesInjectorHook(link).getRulesForFile(file);
+    expect(rules.map(rule => rule.content)).toContainEqual(expect.stringContaining('LINKED PROJECT RULE'));
   });
 });

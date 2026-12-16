@@ -36,6 +36,17 @@ export * from './matcher.js';
 export * from './storage.js';
 
 /**
+ * Resolve symlinks safely with fallback to original path.
+ */
+function safeRealpath(path: string): string {
+  try {
+    return realpathSync(path);
+  } catch {
+    return path;
+  }
+}
+
+/**
  * Session cache for injected rules.
  */
 interface SessionCache {
@@ -66,20 +77,24 @@ export function createRulesInjectorHook(workingDirectory: string) {
   }
 
   /**
-   * True when the path has a `node_modules` directory below the working directory. Files there belong to a dependency,
-   * so the rules shipped with them are not project rules. Matching is case-insensitive for case-insensitive
-   * filesystems, and symlinks are resolved so a link into a dependency is skipped too.
+   * True when `candidate` lies under `base` and has a `node_modules` segment in between. Segment matching is
+   * case-insensitive on every platform.
    */
-  function hasNodeModulesSegment(candidate: string): boolean {
-    return relative(workingDirectory, candidate)
+  function hasNodeModulesSegment(base: string, candidate: string): boolean {
+    return relative(base, candidate)
       .split(/[\\/]/)
       .some(segment => segment.toLowerCase() === 'node_modules');
   }
 
+  /**
+   * True when the path has a `node_modules` directory below the working directory. Files there belong to a dependency,
+   * so the rules shipped with them are not project rules. The path is checked as given, then its realpath is checked
+   * against the real working directory, so a symlinked working directory does not make ancestors count as below it.
+   */
   function isInNodeModules(path: string): boolean {
-    if (hasNodeModulesSegment(path)) return true;
+    if (hasNodeModulesSegment(workingDirectory, path)) return true;
     try {
-      return hasNodeModulesSegment(realpathSync(path));
+      return hasNodeModulesSegment(safeRealpath(workingDirectory), realpathSync(path));
     } catch {
       return false;
     }
