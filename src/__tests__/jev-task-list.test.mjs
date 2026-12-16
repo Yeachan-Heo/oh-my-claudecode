@@ -1843,6 +1843,64 @@ describe('task list: calls whose events become visible out of order give the lis
   });
 });
 
+describe('task list: a task named by its text in done, start and drop', () => {
+  const outputText = (w) => JSON.parse(w.stdout).hookSpecificOutput?.updatedToolOutput?.[0]?.text;
+
+  it('done names the task by its text: the task is completed and the next pending one starts', async () => {
+    const sid = session();
+    await stan(sid, LIST_TOOL, { items: [{ content: 'Apply fix', status: 'in_progress' }, { content: 'Run tests', status: 'pending' }] });
+    await stan(sid, LIST_TOOL, { done: ['Apply fix'] });
+    expect(statuses(listOf(sid, 'main').items)).toBe('completed,in_progress');
+  });
+
+  it('a text that names no task refuses the call: the list stays and the answer quotes the text', async () => {
+    const sid = session();
+    await stan(sid, LIST_TOOL, { items: [{ content: 'Apply fix', status: 'in_progress' }, { content: 'Run tests', status: 'pending' }] });
+    const before = listOf(sid, 'main');
+    const w = await hook('post-tool-verifier.mjs', postToolUse(sid, LIST_TOOL, { done: ['Nope'] }));
+    const after = listOf(sid, 'main');
+    expect(after.updates).toBe(before.updates);
+    expect(statuses(after.items)).toBe('in_progress,pending');
+    expect(outputText(w).startsWith('Not applied: no task "Nope"')).toBe(true);
+  });
+
+  it('a text that names two tasks refuses the call and asks for the number', async () => {
+    const sid = session();
+    await stan(sid, LIST_TOOL, { items: [{ content: 'Fix', status: 'in_progress' }, { content: 'Fix', status: 'pending' }] });
+    const w = await hook('post-tool-verifier.mjs', postToolUse(sid, LIST_TOOL, { done: ['Fix'] }));
+    expect(statuses(listOf(sid, 'main').items)).toBe('in_progress,pending');
+    expect(outputText(w).startsWith('Not applied: 2 tasks match "Fix", use the number')).toBe(true);
+  });
+
+  it('a task of 700 characters is named by the same 700 characters', async () => {
+    const sid = session();
+    const long = `${'Long '.repeat(139)}Tasks`;
+    expect(long.length).toBe(700);
+    await stan(sid, LIST_TOOL, { items: [{ content: long, status: 'in_progress' }, { content: 'Other', status: 'pending' }] });
+    await stan(sid, LIST_TOOL, { done: [long] });
+    expect(statuses(listOf(sid, 'main').items)).toBe('completed,in_progress');
+  });
+
+  it('start and drop name the task by its text as they do by its number', async () => {
+    const sid = session();
+    await stan(sid, LIST_TOOL, { items: [{ content: 'Apply fix', status: 'in_progress' }, { content: 'Run tests', status: 'pending' }, { content: 'Third', status: 'pending' }] });
+    await stan(sid, LIST_TOOL, { start: 'Run tests' });
+    expect(statuses(listOf(sid, 'main').items)).toBe('pending,in_progress,pending');
+    await stan(sid, LIST_TOOL, { drop: ['Run tests'] });
+    expect(statuses(listOf(sid, 'main').items)).toBe('pending,abandoned,in_progress');
+  });
+
+  it('update_plan keeps its numbers: a text in done changes nothing', async () => {
+    const sid = session();
+    await stan(sid, LIST_TOOL, { items: [{ content: 'Apply fix', status: 'in_progress' }, { content: 'Run tests', status: 'pending' }] });
+    const before = listOf(sid, 'main');
+    await stan(sid, 'mcp__ccd_turn__update_plan', { done: ['Apply fix'] });
+    const after = listOf(sid, 'main');
+    expect(after.updates).toBe(before.updates);
+    expect(statuses(after.items)).toBe('in_progress,pending');
+  });
+});
+
 describe('task list: the hook accepts what the task_list tool accepts', () => {
   // The handler of the tool checks the call as the schema declares it; the hook must refuse the same items, or a call the tool accepted
   // is saved as something else (a note of another type dropped, a number turned into text).
@@ -1891,6 +1949,17 @@ describe('task list: the hook accepts what the task_list tool accepts', () => {
     for (const args of [{ start: ' 7 ' }, { start: `${'0'.repeat(15)}7` }, { done: ['1', ' 50'] }]) {
       expect((await taskListTool.handler(args)).isError, JSON.stringify(args)).toBeUndefined();
       expect(L.updateShape(args, 'note').ok, JSON.stringify(args)).toBe(true);
+    }
+  });
+
+  it('a task named by its text is refused by both where the text is empty, over 2000 characters, or digits that are not a task number', async () => {
+    for (const args of [{ done: [''] }, { done: [' '] }, { done: ['x'.repeat(2001)] }, { start: '' }, { drop: ['x'.repeat(2001)] }, { done: ['99'] }, { done: ['0'] }, { drop: ['1'.repeat(17)] }]) {
+      expect((await taskListTool.handler(args)).isError, JSON.stringify(args).slice(0, 40)).toBe(true);
+      expect(L.updateShape(args, 'note').ok, JSON.stringify(args).slice(0, 40)).toBe(false);
+    }
+    for (const args of [{ done: ['Apply fix'] }, { start: 'Run tests' }, { drop: ['Run tests'] }, { done: ['1.5'] }, { done: ['x'.repeat(2000)] }]) {
+      expect((await taskListTool.handler(args)).isError, JSON.stringify(args).slice(0, 40)).toBeUndefined();
+      expect(L.updateShape(args, 'note').ok, JSON.stringify(args).slice(0, 40)).toBe(true);
     }
   });
 
