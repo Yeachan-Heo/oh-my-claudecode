@@ -53,11 +53,11 @@ export {
   buildLaunchArgs,
   buildWorkerCommand,
   parseCliOutput,
+  resolveCliBinaryPath,
+  clearResolvedPathCache,
   // Deprecated backward-compat exports kept for downstream consumers.
   shouldLoadShellRc,
   validateCliBinaryPath,
-  resolveCliBinaryPath,
-  clearResolvedPathCache,
 } from './model-contract.js';
 export type { CliBinaryValidation } from './model-contract.js';
 
