@@ -58,7 +58,7 @@ The consensus workflow:
    b. Revise the plan with Planner
    c. Return to Architect review
    d. Return to Critic evaluation
-   e. Repeat this loop until Critic returns `APPROVE`, Architect does not return `BLOCK`, every available blocking gate returns `PASS`, or 5 iterations are reached
+   e. Repeat this loop until Critic returns `APPROVE`, Architect does not return `BLOCK`, and every available blocking gate returns `PASS`, or 5 iterations are reached
    f. If 5 iterations are reached without meeting step 6, present the best version to the user
 
    From round 2 (every iteration after the first), include these four rules verbatim in the Architect and Critic prompts:
