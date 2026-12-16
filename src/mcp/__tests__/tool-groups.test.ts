@@ -56,7 +56,7 @@ describe('group names', () => {
 
   it('lets OMC_DISABLE_TOOLS hide every opt-in group', () => {
     for (const group of OPT_IN_GROUPS) {
-      expect(parseDisabledGroups(group).has(group as never), group).toBe(true);
+      expect([...parseDisabledGroups(group)], group).toEqual([group]);
     }
   });
 
