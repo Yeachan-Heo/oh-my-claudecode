@@ -21,6 +21,7 @@ const REQUIRED_CASES = [
   'autopilot-trigger',
   'ignores-unrelated-question',
   'ignores-plain-edit',
+  'remember-negative-claim',
 ];
 
 type Grader = Record<string, unknown>;
