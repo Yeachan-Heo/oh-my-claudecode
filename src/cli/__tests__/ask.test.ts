@@ -1538,11 +1538,11 @@ describe('omc ask read-only mode (per call, --read-only)', () => {
     const wd = mkdtempSync(join(tmpdir(), 'omc-ask-readonly-forward-'));
     try {
       const stubPath = writeArgvEchoStub(wd);
-      const withFlag = runCli(['codex', '--read-only', 'review this'], wd, { OMC_ASK_ADVISOR_SCRIPT: stubPath });
+      const withFlag = runCli(['ask', 'codex', '--read-only', 'review this'], wd, { OMC_ASK_ADVISOR_SCRIPT: stubPath });
       expect(withFlag.status).toBe(0);
       expect(JSON.parse(withFlag.stdout)).toEqual(['--read-only', 'codex', 'review this']);
 
-      const withoutFlag = runCli(['codex', 'review this'], wd, { OMC_ASK_ADVISOR_SCRIPT: stubPath });
+      const withoutFlag = runCli(['ask', 'codex', 'review this'], wd, { OMC_ASK_ADVISOR_SCRIPT: stubPath });
       expect(withoutFlag.status).toBe(0);
       expect(JSON.parse(withoutFlag.stdout)).toEqual(['codex', 'review this']);
     } finally {
@@ -1713,8 +1713,8 @@ describe('omc ask read-only mode (per call, --read-only)', () => {
         { SPAWN_CAPTURE_PATH: capturePath },
       );
       expect(result.status).toBe(1);
-      expect(result.stderr).toContain('grok has no read-only mode');
-      expect(result.stderr).toContain('--read-only supports: claude, codex, gemini');
+      expect(result.stderr).toContain('--read-only is not supported for grok');
+      expect(result.stderr).toContain('supported providers: claude, codex, gemini');
 
       const calls = JSON.parse(readFileSync(capturePath, 'utf8')) as Array<{ args: string[] }>;
       expect(calls.some((call) => call.args.includes('--always-approve'))).toBe(false);
