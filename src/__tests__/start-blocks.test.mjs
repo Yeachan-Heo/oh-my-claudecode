@@ -4,7 +4,7 @@ import {
   fitStartBlocks,
 } from "../../scripts/lib/start-blocks.mjs";
 
-const joined = (texts: string[]) => texts.join("\n");
+const joined = (texts) => texts.join("\n");
 
 describe("fitStartBlocks (SessionStart shared block budget)", () => {
   it("delivers the full form when it fits the budget", () => {
@@ -69,9 +69,9 @@ describe("commitDeliveredStartBlocks", () => {
   it("commits only the blocks whose delivered text is in the final context", () => {
     const commitA = vi.fn();
     const commitB = vi.fn();
-    const blockA = { id: "a", full: "<a path=\"/x\">\nfull", short: "<a path=\"/x\">s", commit: commitA };
+    const blockA = { id: "a", full: '<a path="/x">\nfull', short: '<a path="/x">s', commit: commitA };
     const blockB = { id: "b", full: "<b>\nfull", short: "<b>s", commit: commitB };
-    const delivered = ["<a path=\"/x\">\nfull"];
+    const delivered = ['<a path="/x">\nfull'];
     commitDeliveredStartBlocks([blockA, blockB], delivered, `intro\n${delivered[0]}`);
     expect(commitA).toHaveBeenCalledTimes(1);
     expect(commitB).not.toHaveBeenCalled();
@@ -79,8 +79,8 @@ describe("commitDeliveredStartBlocks", () => {
 
   it("does not commit a block whose first line was cut from the final context", () => {
     const commit = vi.fn();
-    const block = { id: "a", full: "<a path=\"/x\">\nfull", short: "<a path=\"/x\">s", commit };
-    commitDeliveredStartBlocks([block], ["<a path=\"/x\">\nfull"], "unrelated context");
+    const block = { id: "a", full: '<a path="/x">\nfull', short: '<a path="/x">s', commit };
+    commitDeliveredStartBlocks([block], ['<a path="/x">\nfull'], "unrelated context");
     expect(commit).not.toHaveBeenCalled();
   });
 });
