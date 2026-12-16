@@ -593,6 +593,27 @@ describe('hook scripts with OMC_JEV_APPLIED_LOG=1', () => {
     expect(readLog(native, 'applied.jsonl')).toEqual([]);
   }, 120_000);
 
+  it('model-routing: no line for a call that a later check of the hook denies', async () => {
+    stubAnswers = { 'model-tier': { type: 'choice', choice: 'opus' } };
+    const context = makeContext();
+    mkdirSync(join(context.cwd, '.omc'), { recursive: true });
+    writeFileSync(
+      join(context.cwd, '.omc', 'config.json'),
+      JSON.stringify({
+        routing: {
+          forceDelegation: {
+            enforce: true,
+            rules: [{ pattern: 'Task', threshold: { count: 1, windowSeconds: 60 }, denyMessage: 'delegate this Task' }],
+          },
+        },
+      }),
+    );
+    const output = await runHook(context, 'pre-tool-enforcer.mjs', TASK_CALL(context.cwd), 'model-routing');
+    expect(output.hookSpecificOutput).toMatchObject({ permissionDecision: 'deny' });
+    expect(readLog(context, 'shadow.jsonl')).toHaveLength(1);
+    expect(readLog(context, 'applied.jsonl')).toEqual([]);
+  }, 60_000);
+
   it('context-pruning: the action Jev changed', async () => {
     stubAnswers = { staleness: { type: 'score', score: 0 } };
     const context = makeContext();

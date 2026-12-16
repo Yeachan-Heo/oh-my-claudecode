@@ -1229,6 +1229,7 @@ describe('pre-tool-enforcer fallback gating (issue #970)', () => {
 
     expect(output.decision).toBeUndefined();
     expect(output.continue).toBe(true);
+    expect((output.hookSpecificOutput as Record<string, unknown> | undefined)?.permissionDecision).toBeUndefined();
   });
 
   it('allows a Read when transcript context is high', () => {
