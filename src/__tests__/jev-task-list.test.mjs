@@ -1786,7 +1786,7 @@ describe('task list: the open tasks line of SessionStart', () => {
     const parts = L.openTasksLine({ items: many }).split('; ');
     expect(parts).toHaveLength(11);
     expect(parts[10]).toBe('+2 more');
-    for (const part of parts.slice(0, 10)) expect(part.length).toBeLessThanOrEqual('[pending] '.length + 120);
+    for (const part of parts.slice(0, 10)) expect(part.replace('Open tasks: ', '').length).toBeLessThanOrEqual('[pending] '.length + 120);
     expect(parts[0]).toMatch(/^Open tasks: \[pending\] task 1 z+…$/);
   });
 
@@ -1823,6 +1823,17 @@ describe('task list: the open tasks line of SessionStart', () => {
     expect(contextOf(startup)).not.toContain('Open tasks: ');
     const off = await sessionStart(sid, 'compact', envFor({ HOME: home, USERPROFILE: home, OMC_TASK_LIST: undefined }));
     expect(contextOf(off)).not.toContain('Open tasks: ');
+  });
+
+  it('compact adds no second open tasks line when the work-state registry already shows them', async () => {
+    const sid = session();
+    const home = join(TMP, 'home-open-tasks-registry');
+    mkdirSync(home, { recursive: true });
+    const env = envFor({ HOME: home, USERPROFILE: home, OMC_JEV: 'compaction:active', TYPESAFE_API_KEY: 'k' });
+    await hook('post-tool-verifier.mjs', postToolUse(sid, LIST_TOOL, { items }), env);
+    const out = await sessionStart(sid, 'compact', env);
+    expect(contextOf(out)).toContain(OPEN);
+    expect(openLines(out)).toBe(1);
   });
 
   it('a subagent transcript names the list of that agent', async () => {
