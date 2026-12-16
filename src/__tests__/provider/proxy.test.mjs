@@ -863,6 +863,58 @@ describe.skipIf(process.platform === 'win32')('provider proxy', () => {
     expect(fake.requests).toHaveLength(7);
   });
 
+  it('(35) --record-headers-file writes one row per provider answer on POST /v1/messages: status, agent id, session presence and the retry and rate-limit headers, no secret', async () => {
+    const c = newCase('t35');
+    const recordFile = join(c.dir, 'headers.jsonl');
+    const fake = await makeFake((rec, req, res, n) => {
+      if (n === 1) {
+        res.writeHead(429, {
+          'content-type': 'application/json', 'retry-after': '0', 'x-should-retry': 'true',
+          'anthropic-ratelimit-unified-status': 'allowed', 'anthropic-ratelimit-requests-note': PLACEHOLDER_KEY,
+          'set-cookie': `session=${PLACEHOLDER_KEY}`, 'x-provider-echo': PLACEHOLDER_KEY,
+        });
+        res.end('{"error":"throttled"}');
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'application/json', 'anthropic-ratelimit-requests-remaining': '7' });
+      res.end('{}');
+    });
+    expect((await start(c, fake, ['--retry-max-attempts', '1', '--record-headers-file', recordFile])).code).toBe(0);
+    await call(c, { headers: { 'x-claude-code-agent-id': 'agent-7', 'x-claude-code-session-id': 'session-7' } });
+    await call(c, { headers: { 'x-claude-code-agent-id': 'agent-8' } });
+    await call(c, { path: '/v1/messages/count_tokens', headers: { 'x-claude-code-session-id': 'session-9' } });
+    await call(c, { method: 'GET', path: '/v1/models' });
+    const rows = readFileSync(recordFile, 'utf8').trim().split('\n').map((line) => JSON.parse(line));
+    expect(rows.map((row) => [row.status, row.agentId, row.sessionIdPresent])).toEqual([
+      [429, 'agent-7', true], [200, 'agent-7', true], [200, 'agent-8', false],
+    ]);
+    expect(rows.every((row) => !Number.isNaN(Date.parse(row.ts)))).toBe(true);
+    expect(Object.keys(rows[0].responseHeaders).sort()).toEqual(['anthropic-ratelimit-requests-note', 'anthropic-ratelimit-unified-status', 'retry-after', 'x-should-retry']);
+    expect(rows[1].responseHeaders).toEqual({ 'anthropic-ratelimit-requests-remaining': '7' });
+    expect(statSync(recordFile).mode & 0o777).toBe(0o600);
+    const cmdline = readFileSync(`/proc/${proxyPid(c)}/cmdline`, 'utf8');
+    expect(cmdline).toContain(recordFile);
+    const texts = [cmdline, readFileSync(recordFile, 'utf8'), readFileSync(join(c.stateDir, 'proxy.log'), 'utf8')];
+    for (const secret of [PLACEHOLDER_KEY, CLIENT_CREDENTIAL]) {
+      for (const text of texts) expect(text).not.toContain(secret);
+    }
+  });
+
+  it('(36) OMC_PROVIDER_PROXY_RECORD_HEADERS_FILE enables the same record; without the flag or the variable no file is written', async () => {
+    const c = newCase('t36');
+    const recordFile = join(c.dir, 'env-headers.jsonl');
+    const fake = await makeFake();
+    expect((await start(c, fake)).code).toBe(0);
+    await call(c, { headers: { 'x-claude-code-agent-id': 'agent-plain' } });
+    expect(readdirSync(c.dir).filter((name) => name.endsWith('.jsonl'))).toEqual([]);
+    expect((await run(['stop', '--state-dir', c.stateDir])).code).toBe(0);
+    const env = { OMC_PROVIDER_PROXY_RECORD_HEADERS_FILE: recordFile };
+    expect((await run(startArgs(c, fake), { env })).code).toBe(0);
+    await call(c, { headers: { 'x-claude-code-agent-id': 'agent-env' } });
+    const rows = readFileSync(recordFile, 'utf8').trim().split('\n').map((line) => JSON.parse(line));
+    expect(rows.map((row) => [row.status, row.agentId])).toEqual([[200, 'agent-env']]);
+  });
+
   it('(32) without a start nothing runs and the control commands create no state', async () => {
     const c = newCase('t32');
     const status32 = await run(['status', '--state-dir', c.stateDir]);
