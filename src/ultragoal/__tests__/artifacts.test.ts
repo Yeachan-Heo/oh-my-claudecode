@@ -197,7 +197,7 @@ describe('ultragoal artifacts', () => {
           evidence: 'not final yet',
           claudeGoal: { goal: { objective: aggregateObjective, status: 'active' } },
         }),
-      ).rejects.toThrow(/not complete/);
+      ).rejects.toThrow(/--quality-gate-json/);
 
       await checkpointUltragoal(cwd, { goalId: second.goal!.id, status: 'failed', evidence: 'blocked' });
       const noPending = await startNextUltragoal(cwd);
