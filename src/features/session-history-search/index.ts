@@ -232,7 +232,27 @@ function buildWorkspaceTargets(projectRoot: string, transcriptProjectRoots: stri
 
   // Centralized and multi-repo state can share a root with other worktrees.
   try {
-    if (pathKey(projectRoot) === pathKey(realpathSync(homedir())) || existsSync(join(projectRoot, '.omc-workspace'))) return targets;
+    const sharedRoot = pathKey(projectRoot) === pathKey(realpathSync(homedir()))
+      || existsSync(join(projectRoot, '.omc-workspace'));
+    if (sharedRoot) {
+      // Shared sessions cannot establish ownership, so do not open them.
+      // Replays are still inspected; only an explicit row cwd can own one.
+      const dir = join(projectRoot, OmcPaths.ROOT, 'state');
+      for (const filePath of listConfinedJsonFiles(dir, false)) {
+        const id = /^agent-replay-(.+)\.jsonl$/.exec(basename(filePath))?.[1];
+        if (!id) continue;
+        try {
+          validateSessionId(id);
+        } catch {
+          continue;
+        }
+        targets.push({
+          filePath, sourceType: 'omc-session-replay', fileSessionId: id,
+          workspaceBoundary: dir, artifactProject: undefined,
+        });
+      }
+      return targets;
+    }
   } catch {
     return targets;
   }
