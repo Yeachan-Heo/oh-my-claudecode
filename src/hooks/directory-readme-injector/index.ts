@@ -92,6 +92,14 @@ export function createDirectoryReadmeInjectorHook(workingDirectory: string) {
   }
 
   /**
+   * True when the path has a `node_modules` directory below the working directory. The README and AGENTS files there
+   * belong to a dependency, so they are not project context.
+   */
+  function isInNodeModules(path: string): boolean {
+    return relative(workingDirectory, path).split(sep).includes('node_modules');
+  }
+
+  /**
    * Find context files (README.md, AGENTS.md) by walking up the directory tree.
    * Returns paths in order from root to leaf.
    */
@@ -143,7 +151,7 @@ export function createDirectoryReadmeInjectorHook(workingDirectory: string) {
     measure: (text: string) => number,
   ): string {
     const resolved = resolveFilePath(filePath);
-    if (!resolved) return '';
+    if (!resolved || isInNodeModules(resolved)) return '';
 
     const dir = dirname(resolved);
     const cache = getSessionCache(sessionID);

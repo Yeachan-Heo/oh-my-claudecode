@@ -9,7 +9,7 @@
  */
 
 import { readFileSync } from 'fs';
-import { isAbsolute, relative, resolve } from 'path';
+import { isAbsolute, relative, resolve, sep } from 'path';
 import { findProjectRoot, findRuleFiles } from './finder.js';
 import {
   createContentHash,
@@ -66,6 +66,14 @@ export function createRulesInjectorHook(workingDirectory: string) {
   }
 
   /**
+   * True when the path has a `node_modules` directory below the working directory. Files there belong to a dependency,
+   * so the rules shipped with them are not project rules.
+   */
+  function isInNodeModules(path: string): boolean {
+    return relative(workingDirectory, path).split(sep).includes('node_modules');
+  }
+
+  /**
    * Process a file path and return the rules to inject within maxChars, and the paths of the rules that did not fit.
    * A rule that does not fit is not marked as injected, so a later tool call can still inject it.
    */
@@ -77,7 +85,7 @@ export function createRulesInjectorHook(workingDirectory: string) {
     scheduleCommit: (commit: () => void) => void,
   ): string {
     const resolved = resolveFilePath(filePath);
-    if (!resolved) return '';
+    if (!resolved || isInNodeModules(resolved)) return '';
 
     const projectRoot = findProjectRoot(resolved);
     const cache = getSessionCache(sessionId);
