@@ -1190,6 +1190,11 @@ function combineMessages(...messages) {
   return messages.filter(Boolean).join(' | ');
 }
 
+// The answer of the task list tool: updatedToolOutput replaces the output the model reads. This is the one place that picks the field.
+function listReplyOutput(text) {
+  return { updatedToolOutput: [{ type: 'text', text }] };
+}
+
 async function main() {
   if (HOOK_DISABLED) {
     console.log(JSON.stringify({ continue: true }));
@@ -1227,10 +1232,16 @@ async function main() {
     const toolInput = data.tool_input || data.toolInput || {};
 
     // Opt-in task list (OMC_TASK_LIST=1): this hook saves the list call, so the list needs no hook of its own (see jev-task-list.mjs).
+    // Only the task list tool answers with the list; the host's own list tools keep their output.
+    let listOutput = null;
     if (process.env.OMC_TASK_LIST === '1') {
       try {
         const lib = await import(pathToFileURL(join(__dirname, 'lib', 'jev-task-list.mjs')).href);
-        if (lib.isListTool(toolName, lib.agentKey(data)) && !lib.skipped('post-tool-use')) lib.recordListCall(data, await lib.hookEnv(data));
+        if (lib.isListTool(toolName, lib.agentKey(data)) && !lib.skipped('post-tool-use')) {
+          const listRecord = lib.recordListCall(data, await lib.hookEnv(data));
+          const listText = listRecord && lib.LIST_TOOL_RE.test(toolName) ? lib.renderList(listRecord) : null;
+          if (listText) listOutput = listReplyOutput(listText);
+        }
       } catch { /* never breaks the hook */ }
     }
 
@@ -1299,10 +1310,11 @@ async function main() {
 
     // Build response - use hookSpecificOutput.additionalContext for PostToolUse
     const response = { continue: true };
-    if (message) {
+    if (message || listOutput) {
       response.hookSpecificOutput = {
         hookEventName: 'PostToolUse',
-        additionalContext: message
+        ...(message ? { additionalContext: message } : {}),
+        ...(listOutput ?? {})
       };
     }
 

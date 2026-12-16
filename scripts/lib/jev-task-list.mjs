@@ -1039,6 +1039,38 @@ export function readList(sessionId, key, env = process.env) {
   }
 }
 
+// The list as the answer of the task list tool shows it: the open tasks by their number (the number done and start take), the completed
+// ones only counted. In-progress tasks come first so the one being worked on is never the one left out; at most LIST_TEXT_ITEMS open tasks,
+// each cut to LIST_TEXT_ITEM_MAX characters, and the rest counted as "+N more". The text stays within LIST_TEXT_MAX. null without tasks.
+export const LIST_TEXT_MAX = 1200;
+const LIST_TEXT_ITEMS = 10;
+const LIST_TEXT_ITEM_MAX = 120;
+export function renderList(record) {
+  const items = Array.isArray(record?.items) ? record.items : [];
+  if (items.length === 0) return null;
+  const done = items.filter((x) => x.status === 'completed').length;
+  const open = items.map((x, i) => ({ x, n: i + 1 })).filter(({ x }) => x.status !== 'completed');
+  if (open.length === 0) return `Tasks ${done}/${items.length} done. All tasks completed.`;
+  const ordered = [...open.filter(({ x }) => x.status === 'in_progress'), ...open.filter(({ x }) => x.status !== 'in_progress')];
+  const line = ({ x, n }) => {
+    const s = `${n}. ${x.content}`;
+    return s.length > LIST_TEXT_ITEM_MAX ? `${s.slice(0, LIST_TEXT_ITEM_MAX - 1)}…` : s;
+  };
+  const textOf = (shown) => {
+    const part = ordered.slice(0, shown);
+    const inProgress = part.filter(({ x }) => x.status === 'in_progress');
+    const pending = part.filter(({ x }) => x.status !== 'in_progress');
+    const rest = open.length - shown;
+    const lines = [`Tasks ${done}/${items.length} done. In progress: ${inProgress.map(line).join('; ') || 'none'}`];
+    if (pending.length) lines.push(`Pending: ${pending.map(line).join('; ')}`);
+    if (rest > 0) lines[lines.length - 1] += `; +${rest} more`;
+    return lines.join('\n');
+  };
+  let shown = Math.min(open.length, LIST_TEXT_ITEMS);
+  while (shown > 0 && textOf(shown).length > LIST_TEXT_MAX) shown -= 1;
+  return textOf(shown);
+}
+
 // A log row is small by design: every string of it (also in a list of strings) is cut to 200 characters, so an identifier the host sends
 // cannot make a row of batches.jsonl large.
 const rowText = (value) => (typeof value === 'string' ? value.slice(0, 200) : Array.isArray(value) ? value.map(rowText) : value);
