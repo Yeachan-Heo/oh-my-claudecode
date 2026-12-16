@@ -423,8 +423,9 @@ export function preserveDirtyWorktree(dir, options = {}) {
   const shared = { dir, commonDir, cleanArgs, targetUncertain, options: { budgetMs, maxBytes } };
   try {
     const top = topLevelOf(dir);
-    if (top !== null && top === realpathSync(dir)) return preserveGit(shared);
-    return preservePlain(shared);
+    const real = realpathSync(dir);
+    if (top !== null && top === real) return preserveGit(shared);
+    return preservePlain({ ...shared, dir: real });
   } catch {
     return outcome({ dirty: true, reasons: ['failed'] });
   }
