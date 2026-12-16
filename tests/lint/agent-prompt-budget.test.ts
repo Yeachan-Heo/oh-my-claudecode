@@ -2,31 +2,31 @@ import { readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
-// Byte budget for every bundled agent prompt. Each limit is the file size when the budget was set, so an agent
+// Byte budget for every bundled agent prompt. Each limit is the file size at the last change that shrank it, so an agent
 // prompt can shrink but not grow. Lower a limit in the same change that shrinks its file.
 const ROOT = join(__dirname, '..', '..');
 const AGENTS_DIR = join(ROOT, 'agents');
 
 const BUDGET_BYTES: Readonly<Record<string, number>> = {
-  'analyst.md': 8052,
-  'architect.md': 12378,
-  'code-reviewer.md': 18532,
+  'analyst.md': 7730,
+  'architect.md': 12093,
+  'code-reviewer.md': 17665,
   'code-simplifier.md': 6665,
-  'critic.md': 24284,
-  'debugger.md': 13630,
-  'designer.md': 11389,
-  'document-specialist.md': 9506,
-  'executor.md': 12297,
-  'explore.md': 10027,
-  'git-master.md': 8637,
-  'planner.md': 11245,
-  'qa-tester.md': 8169,
-  'scientist.md': 9252,
-  'security-reviewer.md': 11913,
-  'test-engineer.md': 8400,
-  'tracer.md': 13611,
-  'verifier.md': 9136,
-  'writer.md': 6186,
+  'critic.md': 23361,
+  'debugger.md': 13060,
+  'designer.md': 11036,
+  'document-specialist.md': 9157,
+  'executor.md': 11772,
+  'explore.md': 9724,
+  'git-master.md': 8320,
+  'planner.md': 10856,
+  'qa-tester.md': 7741,
+  'scientist.md': 8902,
+  'security-reviewer.md': 11500,
+  'test-engineer.md': 8071,
+  'tracer.md': 13130,
+  'verifier.md': 8756,
+  'writer.md': 5844,
 };
 
 describe('agent prompt byte budget', () => {
