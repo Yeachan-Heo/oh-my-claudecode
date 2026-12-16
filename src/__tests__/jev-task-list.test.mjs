@@ -1916,3 +1916,90 @@ describe('task list: the hook accepts what the task_list tool accepts', () => {
     expect(saved.items.map((x) => x.content)).toEqual(['A']);
   });
 });
+
+describe('task list: edits of the user (omc tasks, edited_by user)', () => {
+  const seed = (sid) => L.recordListCall(postToolUse(sid, LIST_TOOL, {
+    items: [
+      { content: 'Alpha', status: 'in_progress', note: 'first' },
+      { content: 'Beta', status: 'pending' },
+      { content: 'Gamma', status: 'pending' },
+    ],
+  }), envFor());
+  const userEdit = (sid, input) => postToolUse(sid, LIST_TOOL, input, { edited_by: 'user' });
+  const eventFiles = (sid) => {
+    const dir = join(LOGS, 'lists', sid, 'main.events');
+    return existsSync(dir) ? readdirSync(dir).filter((n) => n.endsWith('.json')).map((n) => JSON.parse(readFileSync(join(dir, n), 'utf8'))) : [];
+  };
+
+  it('a user drop marks the task abandoned, sets user_edit on the list and edited_by on its event', () => {
+    const sid = session();
+    seed(sid);
+    const saved = L.recordListCall(userEdit(sid, { drop: [2] }), envFor());
+
+    expect(saved.items.map((x) => x.status)).toEqual(['in_progress', 'abandoned', 'pending']);
+    expect(saved.user_edit).toEqual({ ts: expect.any(String) });
+    expect(eventFiles(sid).filter((e) => e.tool_input.drop)).toEqual([expect.objectContaining({ edited_by: 'user' })]);
+    expect(readListFile(sid, 'main').user_edit).toEqual(saved.user_edit);
+  });
+
+  it('a user append adds pending tasks at the end, in the order sent', () => {
+    const sid = session();
+    seed(sid);
+    const saved = L.recordListCall(userEdit(sid, { append: ['Write docs', 'Review'] }), envFor());
+
+    expect(saved.items.map((x) => [x.content, x.status])).toEqual([
+      ['Alpha', 'in_progress'], ['Beta', 'pending'], ['Gamma', 'pending'], ['Write docs', 'pending'], ['Review', 'pending'],
+    ]);
+  });
+
+  it('an append without edited_by changes nothing, and neither does an agent call with append beside items', () => {
+    const sid = session();
+    const before = seed(sid);
+    const alone = L.recordListCall(postToolUse(sid, LIST_TOOL, { append: ['X'] }), envFor());
+    const beside = L.recordListCall(postToolUse(sid, LIST_TOOL, { items: [{ content: 'Only', status: 'pending' }], append: ['X'] }), envFor());
+
+    expect(alone.items).toEqual(before.items);
+    expect(beside.items.map((x) => x.content)).toEqual(['Only']);
+    expect(beside.user_edit).toBeUndefined();
+  });
+
+  it('an agent call after a user edit keeps user_edit of the list, and a later user edit replaces it', () => {
+    const sid = session();
+    seed(sid);
+    const edited = L.recordListCall(userEdit(sid, { done: [1] }), envFor());
+    const agent = L.recordListCall(postToolUse(sid, LIST_TOOL, { done: [2] }), envFor());
+
+    expect(agent.user_edit).toEqual(edited.user_edit);
+    expect(agent.items.map((x) => x.status)).toEqual(['completed', 'completed', 'in_progress']);
+  });
+
+  it('a list call the user sends with a task number out of the list changes nothing', () => {
+    const sid = session();
+    seed(sid);
+    const saved = L.recordListCall(userEdit(sid, { drop: [9] }), envFor());
+
+    expect(saved.items.map((x) => x.status)).toEqual(['in_progress', 'pending', 'pending']);
+    expect(saved.user_edit).toBeUndefined();
+  });
+
+  it('the task_list tool refuses an append of its own, so an agent cannot append through the tool', async () => {
+    expect((await taskListTool.handler({ append: ['X'] })).isError).toBe(true);
+  });
+
+  it('updateRejection names the reason of a refused user edit and takes a valid one', () => {
+    const items = [{ content: 'A', status: 'pending' }, { content: 'B', status: 'pending' }, { content: 'C', status: 'pending' }];
+    expect(L.updateRejection(items, { drop: [9] })).toBe('no task 9 (list has 3)');
+    expect(L.updateRejection(items, { append: ['D'] })).toBeNull();
+    expect(L.updateRejection(Array.from({ length: 50 }, (_, i) => ({ content: `T${i}`, status: 'pending' })), { append: ['D'] }))
+      .toBe('the list would have 51 tasks (at most 50)');
+    expect(L.updateRejection([], { append: ['D'] })).toBe('no list yet, send items first');
+  });
+
+  it('updateShape takes append as 1 to 50 non-empty texts of at most 2000 characters', () => {
+    expect(L.updateShape({ append: ['a', 'b'] }, 'note').ok).toBe(true);
+    expect(L.updateShape({ append: ['x'.repeat(2000)] }, 'note').ok).toBe(true);
+    for (const append of [[], [''], ['  '], [1], ['x'.repeat(2001)], Array.from({ length: 51 }, () => 'a'), 'a']) {
+      expect(L.updateShape({ append }, 'note').ok, JSON.stringify(append).slice(0, 40)).toBe(false);
+    }
+  });
+});
