@@ -188,7 +188,6 @@ describe('run.cjs Windows/protocol stdio contract (#3920)', () => {
       'post-tool-use-failure.mjs',
       'project-memory-posttool.mjs',
       'subagent-tracker.mjs',
-      'wiki-pre-compact.mjs',
       'workflow-drift-guard.mjs',
     ]);
   });

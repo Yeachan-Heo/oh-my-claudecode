@@ -551,7 +551,7 @@ Project memory is a persistent store for project-level knowledge. It survives ac
 **Lifecycle integration:**
 - `SessionStart`: Load project memory and inject into context
 - `PostToolUse`: Extract project knowledge from tool results and save
-- `PreCompact`: Save project memory before context compaction
+- `PreCompact`: Save the state checkpoint before context compaction
 
 ### Session Scope
 
