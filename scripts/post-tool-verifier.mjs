@@ -99,7 +99,7 @@ const PREEMPTIVE_COOLDOWN_MS = readPositiveIntegerEnv(
   'OMC_PREEMPTIVE_COMPACTION_COOLDOWN_MS',
   DEFAULT_PREEMPTIVE_COOLDOWN_MS,
 );
-const PREEMPTIVE_LARGE_OUTPUT_TOOLS = new Set(['read', 'grep', 'glob', 'bash', 'webfetch', 'task', 'taskcreate', 'taskupdate', 'taskoutput']);
+const PREEMPTIVE_LARGE_OUTPUT_TOOLS = new Set(['read', 'grep', 'glob', 'bash', 'webfetch', 'task', 'agent', 'taskcreate', 'taskupdate', 'taskoutput']);
 const QUIET_LEVEL = getQuietLevel();
 const SESSION_ID_ALLOWLIST = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,255}$/;
 
@@ -798,7 +798,7 @@ export function summarizeAgentResult(output, maxChars = AGENT_OUTPUT_SUMMARY_LIM
 function clipToolOutputForAnalysis(toolName, output) {
   if (typeof output !== 'string') return { clipped: '', wasTruncated: false };
 
-  const isAgentResultTool = toolName === 'Task' || toolName === 'TaskCreate' || toolName === 'TaskUpdate' || toolName === 'TaskOutput';
+  const isAgentResultTool = toolName === 'Task' || toolName === 'Agent' || toolName === 'TaskCreate' || toolName === 'TaskUpdate' || toolName === 'TaskOutput';
   if (!isAgentResultTool || output.length <= AGENT_OUTPUT_ANALYSIS_LIMIT) {
     return { clipped: output, wasTruncated: false };
   }
@@ -1093,6 +1093,7 @@ function generateMessage(toolName, toolOutput, sessionId, toolCount, directory, 
       break;
 
     case 'Task':
+    case 'Agent':
     case 'TaskCreate':
     case 'TaskUpdate': {
       const agentSummary = getAgentCompletionSummary(directory, QUIET_LEVEL, sessionId);
@@ -1238,6 +1239,7 @@ async function main() {
     if (
       toolName === 'Task' ||
       toolName === 'task' ||
+      toolName === 'Agent' ||
       toolName === 'TaskCreate' ||
       toolName === 'TaskUpdate'
     ) {
