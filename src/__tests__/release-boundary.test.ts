@@ -788,6 +788,7 @@ describe('npm package file list', () => {
       cwd: packageRoot,
       encoding: 'utf8',
       maxBuffer: 1 << 28,
+      timeout: 120_000,
       shell: process.platform === 'win32',
     })) as Array<{ files: Array<{ path: string }> }>;
 
