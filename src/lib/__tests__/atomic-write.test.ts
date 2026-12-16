@@ -30,6 +30,10 @@ import { tmpdir } from 'os';
 
 const fsSyncControl = vi.hoisted(() => ({
   accessDenied: false,
+  // Refuse renames of temporary files, as Windows does for a file another process holds open.
+  renameBusy: false,
+  // Fail the next positional or sequential write once.
+  failNextWrite: false,
 }));
 
 vi.mock('fs', async importOriginal => {
@@ -41,6 +45,19 @@ vi.mock('fs', async importOriginal => {
         throw Object.assign(new Error(`EACCES: permission denied, access '${String(args[0])}'`), { code: 'EACCES' });
       }
       return actual.accessSync(...args);
+    },
+    renameSync: (...args: Parameters<typeof actual.renameSync>) => {
+      if (fsSyncControl.renameBusy && String(args[0]).includes('.tmp.')) {
+        throw Object.assign(new Error(`EBUSY: resource busy or locked, rename '${String(args[0])}'`), { code: 'EBUSY' });
+      }
+      return actual.renameSync(...args);
+    },
+    writeSync: (...args: Parameters<typeof actual.writeSync>) => {
+      if (fsSyncControl.failNextWrite) {
+        fsSyncControl.failNextWrite = false;
+        throw Object.assign(new Error('EIO: i/o error, write'), { code: 'EIO' });
+      }
+      return actual.writeSync(...args);
     },
   };
 });
@@ -839,6 +856,8 @@ describe('atomicReplaceUserFileSync', () => {
 
   afterEach(() => {
     fsSyncControl.accessDenied = false;
+    fsSyncControl.renameBusy = false;
+    fsSyncControl.failNextWrite = false;
     for (const directory of directories.splice(0)) {
       rmSync(directory, { recursive: true, force: true });
     }
@@ -944,6 +963,65 @@ describe('atomicReplaceUserFileSync', () => {
     expect(() => atomicReplaceUserFileSync(filePath, 'new\n', expected)).toThrow('target is not writable');
 
     fsSyncControl.accessDenied = false;
+    expect(readFileSync(filePath, 'utf8')).toBe('old\n');
+    expect(leftovers(directory)).toEqual([]);
+  });
+
+  const withPlatform = <T>(platform: string, run: () => T): T => {
+    const originalPlatform = process.platform;
+    Object.defineProperty(process, 'platform', { configurable: true, value: platform });
+    try {
+      return run();
+    } finally {
+      Object.defineProperty(process, 'platform', { configurable: true, value: originalPlatform });
+    }
+  };
+
+  it('writes in place on Windows when the rename is refused, and reports the fallback', () => {
+    const directory = makeDirectory('fallback');
+    const filePath = join(directory, 'a.ts');
+    writeFileSync(filePath, 'old\n');
+    const expected = userFileSnapshot(filePath);
+    fsSyncControl.renameBusy = true;
+
+    const result = withPlatform('win32', () => atomicReplaceUserFileSync(filePath, 'new\n', expected));
+
+    expect(result).toEqual({ fallback: true });
+    expect(readFileSync(filePath, 'utf8')).toBe('new\n');
+    expect(leftovers(directory)).toEqual([]);
+  });
+
+  it('restores the previous content when the in-place write fails on Windows', () => {
+    const directory = makeDirectory('restore');
+    const filePath = join(directory, 'a.ts');
+    writeFileSync(filePath, 'old\n');
+    const expected = userFileSnapshot(filePath);
+    fsSyncControl.renameBusy = true;
+
+    expect(() =>
+      withPlatform('win32', () =>
+        atomicReplaceUserFileSync(filePath, 'new\n', expected, {
+          // Runs after the temporary file is written, so the next write is the in-place one.
+          beforeTargetRecheck: () => {
+            fsSyncControl.failNextWrite = true;
+          },
+        }),
+      ),
+    ).toThrow('EIO');
+
+    expect(readFileSync(filePath, 'utf8')).toBe('old\n');
+    expect(leftovers(directory)).toEqual([]);
+  });
+
+  it('does not fall back outside Windows: a refused rename throws and leaves the file unchanged', () => {
+    const directory = makeDirectory('no-fallback');
+    const filePath = join(directory, 'a.ts');
+    writeFileSync(filePath, 'old\n');
+    const expected = userFileSnapshot(filePath);
+    fsSyncControl.renameBusy = true;
+
+    expect(() => atomicReplaceUserFileSync(filePath, 'new\n', expected)).toThrow('EBUSY');
+
     expect(readFileSync(filePath, 'utf8')).toBe('old\n');
     expect(leftovers(directory)).toEqual([]);
   });
