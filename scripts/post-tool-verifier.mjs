@@ -795,10 +795,14 @@ export function summarizeAgentResult(output, maxChars = AGENT_OUTPUT_SUMMARY_LIM
   return `${normalized.slice(0, Math.max(0, maxChars - 20)).trimEnd()} … [truncated]`;
 }
 
+function isAgentDelegationTool(toolName) {
+  return typeof toolName === 'string' && /^(?:task|agent)$/i.test(toolName);
+}
+
 function clipToolOutputForAnalysis(toolName, output) {
   if (typeof output !== 'string') return { clipped: '', wasTruncated: false };
 
-  const isAgentResultTool = toolName === 'Task' || toolName === 'Agent' || toolName === 'TaskCreate' || toolName === 'TaskUpdate' || toolName === 'TaskOutput';
+  const isAgentResultTool = isAgentDelegationTool(toolName) || toolName === 'TaskCreate' || toolName === 'TaskUpdate' || toolName === 'TaskOutput';
   if (!isAgentResultTool || output.length <= AGENT_OUTPUT_ANALYSIS_LIMIT) {
     return { clipped: output, wasTruncated: false };
   }
@@ -1077,8 +1081,11 @@ function generateMessage(toolName, toolOutput, sessionId, toolCount, directory, 
     toolInput = {},
   } = options;
   let message = '';
+  const normalizedToolName = isAgentDelegationTool(toolName)
+    ? `${toolName[0].toUpperCase()}${toolName.slice(1).toLowerCase()}`
+    : toolName;
 
-  switch (toolName) {
+  switch (normalizedToolName) {
     case 'Bash':
       if (isNonZeroExitWithOutput(toolOutput)) {
         // Non-zero exit with valid output — warning, not error (issue #960)
@@ -1237,9 +1244,7 @@ async function main() {
 
     // Process <remember> tags from Task agent output
     if (
-      toolName === 'Task' ||
-      toolName === 'task' ||
-      toolName === 'Agent' ||
+      isAgentDelegationTool(toolName) ||
       toolName === 'TaskCreate' ||
       toolName === 'TaskUpdate'
     ) {
