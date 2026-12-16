@@ -7,8 +7,6 @@ vi.unmock('child_process');
 vi.unmock('node:child_process');
 
 import { execFileSync } from 'child_process';
-// @ts-expect-error Local hook helper is a JS module loaded directly by the tests.
-import { evaluateAgentHeavyPreflight } from '../../scripts/lib/pre-tool-enforcer-preflight.mjs';
 import { clearWorktreeCache, getOmcRoot } from '../lib/worktree-paths.js';
 
 const SCRIPT_PATH = join(process.cwd(), 'scripts', 'pre-tool-enforcer.mjs');
@@ -51,7 +49,6 @@ function runPreToolEnforcerWithEnv(
       OMC_QUIET: '',
       // Reset Bedrock/routing env vars so tests are isolated from the host environment.
       // Tests that exercise Bedrock model-routing behaviour set these explicitly via `env`.
-      OMC_AGENT_PREFLIGHT_CONTEXT_THRESHOLD: '',
       // Read budget (issue #4054): reset so a host-exported off switch or
       // threshold cannot mask the gate these tests assert on.
       OMC_READ_BUDGET: '',
@@ -1212,55 +1209,6 @@ describe('pre-tool-enforcer fallback gating (issue #970)', () => {
       expect(output.continue).toBe(true);
       expect(String(hookSpecificOutput.additionalContext)).toContain('[SLOP WARNING]');
     }
-  });
-
-  it('blocks agent-heavy Task preflight when transcript context budget is exhausted', () => {
-    const transcriptPath = join(tempDir, 'transcript.jsonl');
-    writeTranscriptWithContext(transcriptPath, 1000, 800); // 80%
-
-    const output = evaluateAgentHeavyPreflight({
-      toolName: 'Task',
-      transcriptPath,
-    });
-
-    expect(output?.decision).toBe('block');
-    expect(String(output?.reason)).toContain('Preflight context guard');
-    expect(String(output?.reason)).toContain('Safe recovery');
-  });
-
-  it('falls back to the default preflight threshold when the env value is invalid', () => {
-    const transcriptPath = join(tempDir, 'transcript.jsonl');
-    writeTranscriptWithContext(transcriptPath, 1000, 800); // 80%
-
-    for (const threshold of ['abc', '95abc', '0', '101']) {
-      const output = evaluateAgentHeavyPreflight({
-        toolName: 'Task',
-        transcriptPath,
-        env: {
-          ...process.env,
-          OMC_AGENT_PREFLIGHT_CONTEXT_THRESHOLD: threshold,
-        },
-      });
-
-      expect(output?.decision).toBe('block');
-      expect(String(output?.reason)).toContain('threshold: 72%');
-    }
-  });
-
-  it('preserves a valid preflight threshold env value', () => {
-    const transcriptPath = join(tempDir, 'transcript.jsonl');
-    writeTranscriptWithContext(transcriptPath, 1000, 800); // 80%
-
-    const output = evaluateAgentHeavyPreflight({
-      toolName: 'Task',
-      transcriptPath,
-      env: {
-        ...process.env,
-        OMC_AGENT_PREFLIGHT_CONTEXT_THRESHOLD: '85',
-      },
-    });
-
-    expect(output).toBeNull();
   });
 
   it('does not block a Task spawn when the transcript reports a high context window', () => {

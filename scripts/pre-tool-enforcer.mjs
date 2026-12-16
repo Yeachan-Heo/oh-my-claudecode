@@ -16,7 +16,6 @@ import { getClaudeConfigDir } from './lib/config-dir.mjs';
 import { choiceOf, scoreOf } from './lib/jev-answers.mjs';
 import { stripLeadingUtf8Bom } from './lib/utf8-bom.mjs';
 import { encodeProjectPath } from './lib/encode-project-path.mjs';
-import { evaluateAgentHeavyPreflight } from './lib/pre-tool-enforcer-preflight.mjs';
 import { evaluateForceAgentDelegation } from './lib/force-agent-delegation-preflight.mjs';
 import { evaluateReadBudget } from './lib/read-budget-preflight.mjs';
 import { resolveOmcStateRoot, resolveSessionStatePathsForHook } from './lib/state-root.mjs';
@@ -3500,10 +3499,8 @@ async function main() {
 
     const todoStatus = await getTodoStatus(directory);
 
-    // Force-agent-delegation: symmetric to evaluateAgentHeavyPreflight. Where
-    // preflight blocks Task/Agent spawning when context is exhausted, this
-    // evaluator blocks raw Read/Edit/Write/Grep/Glob when configured rules
-    // indicate the work should be delegated to a specialised agent. Default OFF
+    // Force-agent-delegation: blocks raw Read/Edit/Write/Grep/Glob when configured
+    // rules indicate the work should be delegated to a specialised agent. Default OFF
     // — only fires when `.omc/config.json` has `routing.forceDelegation.enforce`.
     const delegationBlock = evaluateForceAgentDelegation({
       toolName,
@@ -3511,8 +3508,7 @@ async function main() {
       loadOmcConfig,
     });
     if (delegationBlock) {
-      // Force-delegation preflight returns `{ decision: 'block', reason }` to
-      // match the agent-heavy preflight contract. Translate to the
+      // Force-delegation returns `{ decision: 'block', reason }`. Translate to the
       // Claude Code hookSpecificOutput shape (`permissionDecision: 'deny'`).
       emitPreToolUseOutput({
         continue: true,
@@ -3556,20 +3552,6 @@ async function main() {
         },
       }, data);
       return;
-    }
-
-    if (toolName === 'Task' || toolName === 'Agent') {
-      const rawTranscriptPath = data.transcript_path || data.transcriptPath || '';
-      const transcriptPath = resolveTranscriptPath(rawTranscriptPath, directory);
-      const preflightBlock = evaluateAgentHeavyPreflight({
-        toolName,
-        transcriptPath,
-      });
-      if (preflightBlock) {
-        preflightBlock.reason = denialReasonWithCounter('agent-heavy-preflight', preflightBlock.reason, data, stateDir);
-        emitPreToolUseOutput(preflightBlock, data);
-        return;
-      }
     }
 
     const { warning: slopWarning, appliedAction } = generateSlopWarning(data, toolName);

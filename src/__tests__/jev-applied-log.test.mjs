@@ -593,18 +593,6 @@ describe('hook scripts with OMC_JEV_APPLIED_LOG=1', () => {
     expect(readLog(native, 'applied.jsonl')).toEqual([]);
   }, 120_000);
 
-  it('model-routing: no line for a call that a later check of the hook denies', async () => {
-    stubAnswers = { 'model-tier': { type: 'choice', choice: 'opus' } };
-    const context = makeContext();
-    // A transcript at 90 % of its context window: the agent-heavy preflight blocks the call.
-    const transcript = join(context.root, 'transcript.jsonl');
-    writeFileSync(transcript, JSON.stringify({ context_window: 1000, usage: { input_tokens: 900 } }) + '\n');
-    const output = await runHook(context, 'pre-tool-enforcer.mjs', { ...TASK_CALL(context.cwd), transcript_path: transcript }, 'model-routing');
-    expect(output).toMatchObject({ decision: 'block' });
-    expect(readLog(context, 'shadow.jsonl')).toHaveLength(1);
-    expect(readLog(context, 'applied.jsonl')).toEqual([]);
-  }, 60_000);
-
   it('context-pruning: the action Jev changed', async () => {
     stubAnswers = { staleness: { type: 'score', score: 0 } };
     const context = makeContext();
