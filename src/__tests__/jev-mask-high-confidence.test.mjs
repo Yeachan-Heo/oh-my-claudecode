@@ -1,3 +1,4 @@
+/* global performance */
 /**
  * maskHighConfidenceSecrets (scripts/lib/jev-mask.mjs): the narrow profile. Each credential shape it covers is masked, and
  * the ordinary text that the wide profile (maskSecrets) would damage is returned byte for byte.
@@ -52,6 +53,13 @@ describe('maskHighConfidenceSecrets: shapes it masks', () => {
     const masked = maskHighConfidenceSecrets(`before\n${block}\nafter`);
     expect(masked).not.toContain('MIIEvQIBADANBgkqhkiG9w0BAQEFAASC');
     expect(masked).toContain('after');
+  });
+
+  it('reads a long run of name characters with many keywords in linear time', () => {
+    const run = 'KEY'.repeat(50_000);
+    const started = performance.now();
+    expect(maskHighConfidenceSecrets(run)).toBe(run);
+    expect(performance.now() - started).toBeLessThan(2000);
   });
 
   it('is idempotent on its own output', () => {

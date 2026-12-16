@@ -10,8 +10,8 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { composeToolOutput, NO_REPLACE } from '../../scripts/post-tool-verifier.mjs';
-import { WITHHELD_MARKER, appendRedactRows, redactToolResponse } from '../../scripts/lib/tool-output-redact.mjs';
+import { composeToolOutput } from '../../scripts/post-tool-verifier.mjs';
+import { NO_REPLACE, WITHHELD_MARKER, appendRedactRows, redactToolResponse } from '../../scripts/lib/tool-output-redact.mjs';
 
 const AWS_SECRET = 'wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY';
 const GITHUB_TOKEN = `ghp_${'0123456789abcdefghijklmnopqrstuvwxyz'}`;
@@ -34,7 +34,7 @@ const bashResult = (stdout) => ({ stdout, stderr: '', interrupted: false, isImag
 // A result of about 1.5 MB whose secret sits in its second half.
 const largeOutputWithSecret = () => {
   const lines = Array.from({ length: 49_000 }, () => 'benign line of ordinary output\n');
-  lines[30_000] = `DEPLOY=${AWS_SECRET}\n`;
+  lines[30_000] = `AWS_SECRET_ACCESS_KEY=${AWS_SECRET}\n`;
   return lines.join('');
 };
 
@@ -95,9 +95,9 @@ describe('composeToolOutput: the replacement of an MCP result', () => {
 
 describe('composeToolOutput: the message, the notices and the log rows', () => {
   it('masks a secret in the message when the switch is on', () => {
-    const message = `hint: AWS_SECRET_ACCESS_KEY=${AWS_SECRET}`;
+    const message = `note\nAWS_SECRET_ACCESS_KEY=${AWS_SECRET}`;
     const out = withSwitch('1', () => composeToolOutput({ tool_name: 'Bash', tool_response: bashResult('ok') }, message));
-    expect(out.message).not.toContain(AWS_SECRET);
+    expect(out.message).toBe('note\nAWS_SECRET_ACCESS_KEY=***');
   });
 
   it('leaves the message as it is when the switch is off', () => {
@@ -174,6 +174,7 @@ describe('the hook process', () => {
         cwd: home,
         input: JSON.stringify({ hook_event_name: 'PostToolUse', tool_name: 'Bash', tool_input: { command: 'cat big.txt' }, tool_response: bashResult(largeOutputWithSecret()), session_id: 'redact-large', cwd: home }),
         encoding: 'utf-8',
+        maxBuffer: 64 * 1024 * 1024,
         env: { ...process.env, HOME: home, USERPROFILE: home, OMC_REDACT_TOOL_OUTPUT: '1', OMC_STATE_DIR: '', CLAUDE_PLUGIN_ROOT: '', DISABLE_OMC: '', OMC_SKIP_HOOKS: '' },
         timeout: 10_000,
       }));
