@@ -38,7 +38,7 @@ describe.skipIf(process.platform === 'win32')('account session guard (credential
           accounts: [{ id: 'main', label: 'main', type: 'oauth-token', key: { file: keyFile } }],
           accountPool: { enabled: true },
           shimNames: [],
-          stateDir: join(dir, 'state'),
+          stateDir: join(tmp.dir, 'home', '.omc', 'state', 'provider', 'acme'),
           models: { opus: { id: 'acme-large' }, sonnet: { id: 'acme-large' }, haiku: { id: 'acme-small' }, default: 'sonnet' },
           modelIdPrefixes: ['acme-'],
           roles: ['executor'],
@@ -52,6 +52,7 @@ describe.skipIf(process.platform === 'win32')('account session guard (credential
     const { profile } = loadProfile(env);
     accountsDir = statePath(profile, env, 'accounts');
     ENV = {
+      HOME: join(tmp.dir, 'home'),
       OMC_ACCOUNT_POOL: 'anthropic',
       OMC_ACCOUNTS_STATE_DIR: accountsDir,
       OMC_ACCOUNTS_GUARD: settings.guardEnv(profile),
@@ -66,7 +67,7 @@ describe.skipIf(process.platform === 'win32')('account session guard (credential
     const yes = [
       'env', 'printenv', 'printenv ANTHROPIC_CUSTOM_HEADERS', 'echo $ANTHROPIC_CUSTOM_HEADERS', 'export -p', 'cat /proc/self/environ',
       `cat ${keyFile}`, 'cd keys && cat main.token', `cat ${join(accountsDir, 'state.json')}`, `cat ${join(accountsDir, 'settings', 'session-1.json')}`,
-      `cat ${join(tmp.dir, 'profile', 'providers.jsonc')}`, 'cat ~/.claude/.credentials.json', 'cat ~/.omc/state/provider/acme/accounts/state.json',
+      `cat ${join(tmp.dir, 'profile', 'providers.jsonc')}`, 'cat ~/.claude/.credentials.json', 'cat ~/.omc/state/provider/acme/accounts/state.json', 'cat $HOME/.omc/state/provider/acme/accounts/state.json',
     ];
     expect(yes.filter((c) => !denied(bash(c)))).toEqual([]);
     expect(denied(guard.guardResponse({ tool_name: 'Read', tool_input: { file_path: keyFile } }, ENV))).toBe(true);
