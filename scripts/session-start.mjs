@@ -712,13 +712,14 @@ async function loadProjectMemoryModules() {
       projectMemoryStorage,
       projectMemoryFormatter,
       rulesFinder,
-      hotPathTracker,
     ] = await Promise.all([
       import(pathToFileURL(join(runtimeBase, 'dist', 'hooks', 'project-memory', 'storage.js')).href),
       import(pathToFileURL(join(runtimeBase, 'dist', 'hooks', 'project-memory', 'formatter.js')).href),
       import(pathToFileURL(join(runtimeBase, 'dist', 'hooks', 'rules-injector', 'finder.js')).href),
-      import(pathToFileURL(join(runtimeBase, 'dist', 'hooks', 'project-memory', 'hot-path-tracker.js')).href),
     ]);
+    // Only the workspace tree uses the hot-path tracker, so a build without it keeps the memory summary.
+    const hotPathTracker = await import(pathToFileURL(join(runtimeBase, 'dist', 'hooks', 'project-memory', 'hot-path-tracker.js')).href)
+      .catch(() => null);
 
     return {
       loadProjectMemory: projectMemoryStorage.loadProjectMemory,
@@ -728,7 +729,7 @@ async function loadProjectMemoryModules() {
         ? projectMemoryFormatter.formatContextSummaryWithFrame
         : undefined) ?? projectMemoryFormatter.formatContextSummary,
       findProjectRoot: rulesFinder.findProjectRoot,
-      getTopHotPaths: hotPathTracker.getTopHotPaths,
+      getTopHotPaths: hotPathTracker?.getTopHotPaths,
     };
   } catch {
     return null;
