@@ -5,7 +5,7 @@
 
 import { describe, expect, it } from 'vitest';
 
-import { ACTIVE_ENV, CASCADE, compactOnce, compactRecord, filler, hostUsage, para, ownerRow, textsOf, withRows } from './jev-compaction-tail-harness.mjs';
+import { ACTIVE_ENV, CASCADE, compactOnce, compactRecord, hostUsage, para, ownerRow, textsOf, withRows } from './jev-compaction-tail-harness.mjs';
 
 const BLOCKS = { ...ACTIVE_ENV, ...CASCADE, OMC_JEV_COMPACT_BLOCKS: 'active' };
 const BINDING = { ...BLOCKS, OMC_JEV_COMPACT_BINDING: 'active' };
