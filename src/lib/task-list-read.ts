@@ -3,7 +3,7 @@
  * reads it through the same library and the same log directory, so the HUD and the hooks agree on where it is.
  * Opt-in: nothing is read unless OMC_TASK_LIST is 1 (process environment, or the env block of settings.json).
  */
-import { readdirSync, statSync } from 'node:fs';
+import { readdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { checkIncompleteTasks } from '../hooks/todo-continuation/index.js';
 import type { TodoItem } from '../hud/types.js';
@@ -85,35 +85,6 @@ export async function listSessionKeys(sessionId: string, env: NodeJS.ProcessEnv)
   const path = library.listPath(sessionId, library.MAIN, env);
   if (!path) return [];
   return jsonFileNames(dirname(path)).map((name) => name.slice(0, -'.json'.length));
-}
-
-/** The session whose list file was modified last, or null when no session has a list. */
-export async function newestListSession(env: NodeJS.ProcessEnv): Promise<string | null> {
-  const library = await listLibrary();
-  let newest: { sessionId: string; mtimeMs: number } | null = null;
-  let sessions: string[];
-  try {
-    sessions = readdirSync(library.listsDir(env), { withFileTypes: true })
-      .filter((entry) => entry.isDirectory())
-      .map((entry) => entry.name);
-  } catch {
-    return null;
-  }
-  for (const sessionId of sessions) {
-    const path = library.listPath(sessionId, library.MAIN, env);
-    if (!path) continue;
-    const dir = dirname(path);
-    for (const name of jsonFileNames(dir)) {
-      let mtimeMs: number;
-      try {
-        mtimeMs = statSync(join(dir, name)).mtimeMs;
-      } catch {
-        continue; // removed since it was listed
-      }
-      if (!newest || mtimeMs > newest.mtimeMs) newest = { sessionId, mtimeMs };
-    }
-  }
-  return newest?.sessionId ?? null;
 }
 
 /**

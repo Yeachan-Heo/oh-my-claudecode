@@ -5,6 +5,8 @@ export interface TaskListItem {
   content: string;
   status: 'pending' | 'in_progress' | 'completed' | 'abandoned';
   note?: string;
+  /** The group the task belongs to (the heading of TODO.md); set only by the task list tool. */
+  phase?: string;
   id?: string;
 }
 
@@ -45,6 +47,10 @@ export interface TaskListCallInput {
 export const LIST_TOOL_RE: RegExp;
 /** The key of the main thread's list. */
 export const MAIN: 'main';
+/** The most tasks a list holds. */
+export const ITEMS_MAX: number;
+/** The most characters of a phase. */
+export const PHASE_MAX: number;
 
 /** The file key of the agent that made a call: MAIN without an agent_id. */
 export function agentKey(data: { agent_id?: unknown } | null | undefined): string;

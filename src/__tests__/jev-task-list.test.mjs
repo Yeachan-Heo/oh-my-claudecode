@@ -460,6 +460,11 @@ describe('task list: phases in the rendering', () => {
     expect(L.renderList({ items: [{ content: 'A', status: 'completed', phase: 'Auth' }, { content: 'B', status: 'pending' }] })).toBe('Tasks 1/2 done. In progress: none\nPending: 2. B');
   });
 
+  it('the phase line leaves out the abandoned tasks, as the header does', () => {
+    const items = [{ content: 'A', status: 'abandoned', phase: 'Auth' }, { content: 'B', status: 'pending', phase: 'Verify' }, { content: 'C', status: 'completed', phase: 'Verify' }, { content: 'D', status: 'pending', phase: 'Verify' }];
+    expect(L.renderList({ items })).toBe('Phase 1/1 "Verify": 1/3 done.\nTasks 1/3 done, 1 abandoned. In progress: none\nPending: 2. B; 4. D');
+  });
+
   it('the phase line counts within the 1200 characters of the list', () => {
     const items = Array.from({ length: 50 }, (_, i) => ({ content: `task ${i}`, status: 'pending', phase: `${i}${'p'.repeat(79)}` }));
     const text = L.renderList({ items });

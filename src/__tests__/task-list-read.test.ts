@@ -3,7 +3,7 @@
  * (scripts/lib/jev-task-list.mjs). Every case uses a temporary log directory and Claude Code configuration directory.
  */
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -12,7 +12,6 @@ import { renderTodos, renderTodosWithCurrent } from '../hud/elements/todos.js';
 import {
   hudTodos,
   listSessionKeys,
-  newestListSession,
   openListItems,
   readAgentList,
   taskListEnv,
@@ -179,20 +178,14 @@ describe('openListItems', () => {
   });
 });
 
-describe('listSessionKeys and newestListSession', () => {
-  it('lists the keys of the lists of a session, and names the session whose list changed last', async () => {
-    const older = session();
-    const newer = session();
-    saveList(older, [{ content: 'Old', status: 'pending' }]);
-    const past = new Date('2020-01-01T00:00:00Z');
-    utimesSync(join(LOGS, 'lists', older, 'main.json'), past, past);
-    saveList(newer, [{ content: 'Main', status: 'pending' }]);
-    saveList(newer, [{ content: 'Worker', status: 'pending' }], 'worker-1');
+describe('listSessionKeys', () => {
+  it('lists the keys of the lists of a session, and no key for a session without a list or an unsafe id', async () => {
+    const sid = session();
+    saveList(sid, [{ content: 'Main', status: 'pending' }]);
+    saveList(sid, [{ content: 'Worker', status: 'pending' }], 'worker-1');
 
-    expect((await listSessionKeys(newer, writerEnv())).sort()).toEqual(['main', 'worker-1']);
+    expect((await listSessionKeys(sid, writerEnv())).sort()).toEqual(['main', 'worker-1']);
     expect(await listSessionKeys('no-such-session', writerEnv())).toEqual([]);
     expect(await listSessionKeys('../escape', writerEnv())).toEqual([]);
-    expect(await newestListSession(writerEnv())).toBe(newer);
-    expect(await newestListSession({ OMC_TASK_LIST_LOG_DIR: join(LOGS, 'empty') })).toBeNull();
   });
 });
