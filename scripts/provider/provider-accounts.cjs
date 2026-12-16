@@ -8,16 +8,28 @@
 // a separate terminal. There, add prints one command that reads the token without echo into a 0600 file and then adds the
 // account, so the token never passes through an argument or the output.
 // Selector: the session of CLAUDE_CODE_SESSION_ID inside a session, --session <id> in a terminal. A session takes no --session.
+// enable and disable change the settings copy of a session that the launcher started: they add the account keys to it or remove
+// them. The copy holds the client token, so only a copy under the accounts settings directory is accepted.
 'use strict';
-const { existsSync } = require('node:fs');
-const { dirname } = require('node:path');
+const { existsSync, readFileSync, renameSync, rmSync, writeFileSync } = require('node:fs');
+const { dirname, join, resolve } = require('node:path');
 const { parseArgs } = require('node:util');
 const { EXIT } = require('./lib/vocab.cjs');
 const { mask } = require('./lib/redact.cjs');
-const { ProfileError, accountsOf, loadProfile } = require('./lib/profile.cjs');
+const { ProfileError, accountsOf, loadProfile, statePath } = require('./lib/profile.cjs');
 const accounts = require('./lib/accounts.cjs');
-const { AccountsError } = accounts;
+const { AccountsError, withAccountsLock } = accounts;
 const edit = require('./lib/accounts-edit.cjs');
+const settingsLib = require('./lib/settings.cjs');
+const { proxyDir, readClient } = require('./lib/proxy-state.cjs');
+
+// The result of the live probe of a running session that is started with a settings file and is given the file again. The
+// closing result is in effect: enable writes nothing and prints the command that resumes the session through the launcher.
+// Set this to true only when a live session shows that a rewritten settings file is applied again; then enable writes the
+// account keys and disable removes them.
+const ENABLE_IN_RUNNING_SESSION = false;
+// The env keys that the launcher writes into a session settings copy (settingsLib.addAccountsSession).
+const ACCOUNT_ENV_KEYS = ['ANTHROPIC_BASE_URL', 'ANTHROPIC_CUSTOM_HEADERS', 'OMC_ACCOUNT_POOL', 'OMC_ALLOW_LOOPBACK_PROXY_PORT', 'OMC_ACCOUNTS_STATE_DIR', 'OMC_ACCOUNTS_PROFILE', 'OMC_ACCOUNTS_GUARD'];
 
 const NAME = 'provider-accounts';
 const USAGE = [
@@ -27,8 +39,9 @@ const USAGE = [
   '  auto [--session <id>]                 remove the pin of a session',
   '  reset <id>                            clear the benches of an account',
   '  next [--session <id>]                 print the account a session would get; change nothing',
-  '  add <id> --type api-key|oauth-token [--label <text>] [--priority <n>]   terminal only',
+  'add <id> --type api-key|oauth-token [--label <text>] [--priority <n>]   terminal only',
   '  remove <id>                           terminal only',
+  '  enable | disable --settings <file> [--session <id>]   the settings copy of a running session',
   'options: --profile <name> (or OMC_PROVIDER_PROFILE); --labels is for a terminal only',
 ].join('\n');
 
@@ -42,6 +55,8 @@ const OPTIONS = {
   next: ['profile', 'session'],
   add: ['profile', 'type', 'label', 'priority'],
   remove: ['profile'],
+  enable: ['profile', 'settings', 'session'],
+  disable: ['profile', 'settings'],
 };
 const TAKES_ID = ['pin', 'reset', 'add', 'remove'];
 
@@ -122,7 +137,84 @@ function storeCommand(profile, id, flags, tokenFile) {
   ].join('\n') + '\n';
 }
 
-function run(argv, env) {
+// The settings copy named by --settings: it must sit in the settings directory of the accounts state, never anywhere else.
+function settingsCopyOf(profile, env, file) {
+  const copy = resolve(file);
+  if (dirname(copy) !== join(statePath(profile, env, 'accounts'), 'settings')) throw new UsageError('--settings must name a settings copy under the accounts state directory');
+  return copy;
+}
+
+// The settings copy as a JSON object; a missing file is a usage error.
+function readCopy(file) {
+  let text;
+  try {
+    text = readFileSync(file, 'utf8');
+  } catch (error) {
+    if (error.code === 'ENOENT') throw new UsageError('the --settings file does not exist');
+    throw error;
+  }
+  let data;
+  try {
+    data = JSON.parse(text);
+  } catch {
+    throw new UsageError('the --settings file is not plain JSON');
+  }
+  if (!data || typeof data !== 'object' || Array.isArray(data)) throw new UsageError('the --settings file is not a JSON object');
+  return data;
+}
+
+// The copy is replaced through a temporary file with mode 0600, so a session never reads half of it.
+function writeCopy(file, data) {
+  const tmp = `${file}.${process.pid}.tmp`;
+  writeFileSync(tmp, `${JSON.stringify(data, null, 2)}\n`, { mode: 0o600 });
+  try {
+    renameSync(tmp, file);
+  } catch (error) {
+    rmSync(tmp, { force: true });
+    throw error;
+  }
+}
+
+// Adds the account keys to the env block of the copy, under the accounts state lock. The gateway must be running: its address,
+// port and client token come from its state directory. The token is written to the copy and never printed.
+function addAccountKeys(profile, env, file) {
+  const client = readClient(proxyDir(profile, env));
+  if (!client) throw new Error('the account gateway is not running; start it first');
+  const accountsDir = statePath(profile, env, 'accounts');
+  const keys = settingsLib.addAccountsSession({}, {
+    profile,
+    baseUrl: client.baseUrl,
+    port: client.port,
+    token: client.token,
+    accountsDir,
+    guardPath: join(__dirname, 'provider-bash-guard.cjs'),
+  }).env;
+  return withAccountsLock(accountsDir, () => {
+    const current = readCopy(file);
+    const block = current.env && typeof current.env === 'object' && !Array.isArray(current.env) ? current.env : {};
+    for (const key of ACCOUNT_ENV_KEYS) block[key] = keys[key];
+    current.env = block;
+    writeCopy(file, current);
+    return true;
+  });
+}
+
+// Removes the account keys from the env block of the copy, under the accounts state lock. Other keys stay.
+function removeAccountKeys(profile, env, file) {
+  return withAccountsLock(statePath(profile, env, 'accounts'), () => {
+    const current = readCopy(file);
+    const block = current.env && typeof current.env === 'object' && !Array.isArray(current.env) ? current.env : {};
+    const present = ACCOUNT_ENV_KEYS.filter((key) => key in block);
+    if (present.length > 0) {
+      for (const key of present) delete block[key];
+      current.env = block;
+      writeCopy(file, current);
+    }
+    return true;
+  });
+}
+
+function run(argv, env, options) {
   let parsed;
   try {
     parsed = parseArgs({
@@ -137,6 +229,7 @@ function run(argv, env) {
         type: { type: 'string' },
         label: { type: 'string' },
         priority: { type: 'string' },
+        settings: { type: 'string' },
       },
     });
   } catch (error) {
@@ -223,14 +316,35 @@ function run(argv, env) {
       edit.removeAccount(profile, env, { id });
       out(`removed ${id}\n`);
       return EXIT.OK;
+    case 'enable':
+    case 'disable': {
+      if (flags.settings === undefined) throw new UsageError(`${command} needs --settings <file>`);
+      const file = settingsCopyOf(profile, env, flags.settings);
+      if (command === 'disable') {
+        removeAccountKeys(profile, env, file);
+        out('disabled\n');
+        return EXIT.OK;
+      }
+      if (!(options.enableInRunningSession ?? ENABLE_IN_RUNNING_SESSION)) {
+        const session = selector();
+        if (session === null) throw new UsageError('enable needs --session <id> in a terminal');
+        const launcher = join(__dirname, 'provider-accounts-launch.cjs');
+        const resume = [`OMC_PROVIDER_PROFILE=${quote(profile.name)}`, quote(process.execPath), quote(launcher), '--resume', quote(session)].join(' ');
+        out(`the running session keeps its settings; resume it through the launcher:\n${resume}\n`);
+        return EXIT.OK;
+      }
+      addAccountKeys(profile, env, file);
+      out('enabled\n');
+      return EXIT.OK;
+    }
     default:
       throw new UsageError(USAGE);
   }
 }
 
-function main(argv, env) {
+function main(argv, env, options = {}) {
   try {
-    return run(argv, env);
+    return run(argv, env, options);
   } catch (error) {
     const usage = error instanceof UsageError || error instanceof ProfileError || (error instanceof AccountsError && error.code === 'bad_argument');
     process.stderr.write(`${NAME}: ${mask(String(error && error.message ? error.message : error))}\n`);
