@@ -62,7 +62,7 @@ function assertBinaryName(binary) {
 export function shouldLoadShellRc() {
     return false;
 }
-/** @deprecated Backward-compat shim retained for API compatibility. */
+/** Resolve a CLI binary on PATH, reject untrusted locations, and cache the result. */
 export function resolveCliBinaryPath(binary) {
     assertBinaryName(binary);
     const cached = resolvedPathCache.get(binary);
@@ -102,7 +102,7 @@ export function resolveCliBinaryPath(binary) {
     resolvedPathCache.set(binary, resolvedPath);
     return resolvedPath;
 }
-/** @deprecated Backward-compat shim retained for API compatibility. */
+/** Clear the resolved CLI path cache so the next resolution re-probes PATH. */
 export function clearResolvedPathCache() {
     resolvedPathCache.clear();
 }

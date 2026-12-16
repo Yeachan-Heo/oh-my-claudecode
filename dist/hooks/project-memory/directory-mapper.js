@@ -147,6 +147,8 @@ async function getKeyFiles(dirPath, limit) {
 }
 /**
  * Update directory last accessed time
+ *
+ * @deprecated No production caller in this repository. No replacement; removal in the next major.
  */
 export function updateDirectoryAccess(directoryMap, dirPath) {
     if (directoryMap[dirPath]) {

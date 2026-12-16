@@ -7,7 +7,7 @@
  *
  * Ported from oh-my-opencode's rules-injector hook.
  */
-import { readFileSync } from 'fs';
+import { readFileSync, realpathSync } from 'fs';
 import { isAbsolute, relative, resolve } from 'path';
 import { findProjectRoot, findRuleFiles } from './finder.js';
 import { createContentHash, isDuplicateByContentHash, isDuplicateByRealPath, shouldApplyRule, } from './matcher.js';
@@ -22,6 +22,17 @@ export * from './finder.js';
 export * from './parser.js';
 export * from './matcher.js';
 export * from './storage.js';
+/**
+ * Resolve symlinks safely with fallback to original path.
+ */
+function safeRealpath(path) {
+    try {
+        return realpathSync(path);
+    }
+    catch {
+        return path;
+    }
+}
 /**
  * Create a rules injector hook for Claude Code.
  *
@@ -44,12 +55,36 @@ export function createRulesInjectorHook(workingDirectory) {
         return resolve(workingDirectory, filePath);
     }
     /**
+     * True when `candidate` lies under `base` and has a `node_modules` segment in between. Segment matching is
+     * case-insensitive on every platform.
+     */
+    function hasNodeModulesSegment(base, candidate) {
+        return relative(base, candidate)
+            .split(/[\\/]/)
+            .some(segment => segment.toLowerCase() === 'node_modules');
+    }
+    /**
+     * True when the path has a `node_modules` directory below the working directory. Files there belong to a dependency,
+     * so the rules shipped with them are not project rules. The path is checked as given, then its realpath is checked
+     * against the real working directory, so a symlinked working directory does not make ancestors count as below it.
+     */
+    function isInNodeModules(path) {
+        if (hasNodeModulesSegment(workingDirectory, path))
+            return true;
+        try {
+            return hasNodeModulesSegment(safeRealpath(workingDirectory), realpathSync(path));
+        }
+        catch {
+            return false;
+        }
+    }
+    /**
      * Process a file path and return the rules to inject within maxChars, and the paths of the rules that did not fit.
      * A rule that does not fit is not marked as injected, so a later tool call can still inject it.
      */
     function processFilePathForRules(filePath, sessionId, maxChars, measure, scheduleCommit) {
         const resolved = resolveFilePath(filePath);
-        if (!resolved)
+        if (!resolved || isInNodeModules(resolved))
             return '';
         const projectRoot = findProjectRoot(resolved);
         const cache = getSessionCache(sessionId);
@@ -126,7 +161,7 @@ export function createRulesInjectorHook(workingDirectory) {
          */
         getRulesForFile: (filePath) => {
             const resolved = resolveFilePath(filePath);
-            if (!resolved)
+            if (!resolved || isInNodeModules(resolved))
                 return [];
             const projectRoot = findProjectRoot(resolved);
             const ruleFileCandidates = findRuleFiles(projectRoot, resolved);
