@@ -18,6 +18,9 @@ const { ProfileError, accountsOf, loadProfile } = require('./lib/profile.cjs');
 const accounts = require('./lib/accounts.cjs');
 const { AccountsError } = accounts;
 const edit = require('./lib/accounts-edit.cjs');
+const { hardenWindowsExeSearch } = require('../lib/windows-search.cjs');
+
+hardenWindowsExeSearch();
 
 const NAME = 'provider-accounts';
 const USAGE = [
