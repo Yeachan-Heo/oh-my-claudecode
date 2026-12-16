@@ -3,11 +3,11 @@
 // processes, the read rule, the write-only-on-change rule, journal rotation and session pruning. Fixtures use key
 // references by name only; nothing here reads a key or opens a network connection.
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { spawn, spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, URL } from 'node:url';
 import { makeTmp, writeProfile } from './_helpers.mjs';
 
 const require = createRequire(import.meta.url);
