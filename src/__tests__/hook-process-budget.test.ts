@@ -47,7 +47,7 @@ const EXPECTED_LINUX: Record<string, number> = {
   PostToolUseFailure: 2,
   SubagentStart: 2,
   SubagentStop: 2,
-  PreCompact: 5,
+  PreCompact: 1,
   Stop: 7,
   SessionEnd: 1,
 };
@@ -61,7 +61,7 @@ const EXPECTED_WINDOWS: Record<string, number> = {
   PostToolUseFailure: 3,
   SubagentStart: 3,
   SubagentStop: 3,
-  PreCompact: 7,
+  PreCompact: 1,
   Stop: 9,
   SessionEnd: 1,
 };
@@ -100,5 +100,15 @@ describe('hook process budget (hooks/hooks.json through scripts/run.cjs)', () =>
 
   it('pins node processes per hook event on Windows', () => {
     expect(nodeProcessesPerEvent('win32')).toEqual(EXPECTED_WINDOWS);
+  });
+
+  it('registers only the state-checkpoint script on PreCompact', () => {
+    // Claude Code discards PreCompact systemMessage/continue and feeds stdout to the summarizer,
+    // so the memory and wiki scripts (which print that JSON) must stay out of this event.
+    const targets = (HOOKS.hooks.PreCompact ?? [])
+      .flatMap(entry => entry.hooks)
+      .map(hook => hook.args?.at(-1)?.replace(`${PLUGIN_ROOT_VAR}/`, ''));
+
+    expect(targets).toEqual(['scripts/pre-compact.mjs']);
   });
 });

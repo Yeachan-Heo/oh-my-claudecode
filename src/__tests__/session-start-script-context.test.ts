@@ -193,7 +193,9 @@ describe('session-start.mjs regression #1386', () => {
   });
 
   afterEach(() => {
-    rmSync(tempDir, { recursive: true, force: true });
+    // Detached session-start helpers (update-cache refresh, cleanup) may still
+    // write under fakeHome briefly; retry removal until they exit.
+    rmSync(tempDir, { recursive: true, force: true, maxRetries: 20, retryDelay: 200 });
   });
 
   it('does not restore retired ultrawork state', () => {

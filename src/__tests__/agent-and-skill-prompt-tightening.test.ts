@@ -126,6 +126,28 @@ describe('git-master agent prompt', () => {
   });
 });
 
+// A content test, not a behaviour test: it reads the prompt text and asserts that a dead reference and a contradiction are gone.
+describe('executor and git-master agent prompts: dead reference and contradiction', () => {
+  const executor = read('agents/executor.md');
+
+  test('neither prompt cites the wrapWithPreamble helper, which src/agents/preamble.ts does not define', () => {
+    for (const text of [executor, read('agents/git-master.md')]) {
+      expect(text).not.toContain('wrapWithPreamble');
+      expect(text).not.toContain('src/agents/preamble.ts');
+    }
+  });
+
+  test('executor does not say it works without sub-agents while the same prompt tells it to spawn them', () => {
+    expect(executor).not.toContain('without spawning sub-agents');
+    expect(executor).toContain('spawn a Claude Task agent');
+  });
+
+  test('executor names the task list instead of the TodoWrite tool', () => {
+    expect(executor).not.toContain('TodoWrite');
+    expect(executor).toContain('task list');
+  });
+});
+
 describe('reviewer and architect agent prompts', () => {
   test('architect defines the architectStatus values CLEAR, WATCH and BLOCK', () => {
     const text = read('agents/architect.md');
