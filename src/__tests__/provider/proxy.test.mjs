@@ -4,7 +4,7 @@
 // acceptance list of the proxy specification; (28) to (32) cover the client token, the
 // listener address, profile layering and the opt-in behavior.
 import { describe, expect, it, beforeAll, afterAll, afterEach } from 'vitest';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
@@ -913,6 +913,18 @@ describe.skipIf(process.platform === 'win32')('provider proxy', () => {
     await call(c, { headers: { 'x-claude-code-agent-id': 'agent-env' } });
     const rows = readFileSync(recordFile, 'utf8').trim().split('\n').map((line) => JSON.parse(line));
     expect(rows.map((row) => [row.status, row.agentId])).toEqual([[200, 'agent-env']]);
+  });
+
+  it('(37) the owner probe script parses, and the proxy accepts the option set its start line passes', async () => {
+    const c = newCase('t37');
+    const script = fileURLToPath(new URL('../../../scripts/provider/probe-foreign-token.sh', import.meta.url));
+    expect(spawnSync('bash', ['-n', script]).status).toBe(0);
+    const fake = await makeFake();
+    const recordFile = join(c.dir, 'probe-headers.jsonl');
+    const started = await run(['start', '--upstream', fake.url, '--api-key-file', c.keyFile, '--state-dir', c.stateDir, '--port', '0', '--client-token', 'none', '--retry-max-attempts', '1', '--retry-after-cap-ms', '0', '--record-headers-file', recordFile]);
+    expect(started.code, started.err).toBe(0);
+    await call(c, { headers: { 'x-claude-code-agent-id': 'probe' } });
+    expect(readFileSync(recordFile, 'utf8')).toContain('"agentId":"probe"');
   });
 
   it('(32) without a start nothing runs and the control commands create no state', async () => {
