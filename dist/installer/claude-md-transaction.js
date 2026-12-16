@@ -332,4 +332,3 @@ export function executeClaudeMdTransaction(request) {
         return failure(request, 3, message(error), 'validation');
     }
 }
-//# sourceMappingURL=claude-md-transaction.js.map

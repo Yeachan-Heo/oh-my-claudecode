@@ -1300,4 +1300,3 @@ export function clearTrackingState(directory, sessionId) {
         }
     }
 }
-//# sourceMappingURL=index.js.map

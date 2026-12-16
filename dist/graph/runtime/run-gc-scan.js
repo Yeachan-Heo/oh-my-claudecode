@@ -167,4 +167,3 @@ export function scanRuns({ runsRoot, retentionDays, currentRunId = null, nowMs =
     }
     return scan;
 }
-//# sourceMappingURL=run-gc-scan.js.map

@@ -16,4 +16,3 @@ export declare function selectSections(manifest: PromptSsotManifest, sections: r
 export declare function composeProjection(manifest: PromptSsotManifest, sections: readonly PromptSection[], projectionId: string, overlay?: ComposeOverlay): ComposedProjection;
 /** All declared projections composed with the same overlay. */
 export declare function composeAll(manifest: PromptSsotManifest, sections: readonly PromptSection[], overlay?: ComposeOverlay): ComposedProjection[];
-//# sourceMappingURL=compose.d.ts.map

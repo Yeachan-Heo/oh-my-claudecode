@@ -4,4 +4,3 @@
  * silently treats as "no limit", "no matches" or the default.
  */
 export declare function integerOption(min: number, max?: number): (value: string) => number;
-//# sourceMappingURL=integer-option.d.ts.map

@@ -20,7 +20,7 @@ export declare function createDirectoryReadmeInjectorHook(workingDirectory: stri
     /**
      * Process a tool execution and inject READMEs if relevant.
      */
-    processToolExecution: (toolName: string, filePath: string, sessionID: string) => string;
+    processToolExecution: (toolName: string, filePath: string, sessionID: string, maxChars?: number, measure?: (text: string) => number) => string;
     /**
      * Get context files (README.md, AGENTS.md) for a specific file without marking as injected.
      */
@@ -42,4 +42,3 @@ export declare function createDirectoryReadmeInjectorHook(workingDirectory: stri
  * Get README paths for a file (simple utility function).
  */
 export declare function getReadmesForPath(filePath: string, workingDirectory?: string): string[];
-//# sourceMappingURL=index.d.ts.map

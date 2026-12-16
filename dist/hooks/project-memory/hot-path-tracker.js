@@ -145,4 +145,3 @@ function normalizeScopePath(workingDirectory) {
     }
     return normalized;
 }
-//# sourceMappingURL=hot-path-tracker.js.map

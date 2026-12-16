@@ -19,41 +19,25 @@ vi.mock('../installer/index.js', async () => {
 
 vi.mock('fs', async () => {
   const actual = await vi.importActual<typeof import('fs')>('fs');
-  // The product reads the bundled playbook catalog through the same fs module the
-  // tests mock. Serve the real catalog for that path so a test that mocks the
-  // plugin cache does not have to know about the catalog read.
-  const readCatalog = (path: unknown, options: unknown) =>
-    String(path).replace(/\\/g, '/').endsWith('/playbooks/index.json')
-      ? actual.readFileSync(
-          actual.realpathSync(process.cwd()) + '/skills/map/playbooks/index.json',
-          options as any,
-        )
-      : undefined;
-  const readFileSyncMock = vi.fn((path: unknown, options: unknown) =>
-    readCatalog(path, options) ?? '');
-  const setImplementation = readFileSyncMock.mockImplementation.bind(readFileSyncMock);
-  readFileSyncMock.mockImplementation = ((impl: any) => setImplementation((path: any, options: any) =>
-    readCatalog(path, options) ?? impl(path, options))) as any;
   return {
     ...actual,
     cpSync: vi.fn(),
     existsSync: vi.fn(),
     mkdirSync: vi.fn(),
-    readFileSync: readFileSyncMock,
+    readFileSync: vi.fn(),
+    realpathSync: Object.assign(vi.fn(), { native: actual.realpathSync.native }),
     writeFileSync: vi.fn(),
     renameSync: vi.fn(),
     readdirSync: vi.fn(),
     rmSync: vi.fn(),
     statSync: vi.fn(),
-    // The product also resolves the bundled playbook catalog through
-    // realpathSync, so the mock has to cover it like statSync/existsSync.
-    realpathSync: vi.fn((path: Parameters<typeof actual.realpathSync>[0]) => String(path)),
   };
 });
 
 import { execSync, execFileSync } from 'child_process';
-import { cpSync, existsSync, mkdirSync, readFileSync, writeFileSync, renameSync, readdirSync, statSync } from 'fs';
+import { cpSync, existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync, renameSync, readdirSync, statSync } from 'fs';
 import { join } from 'path';
+import { fileURLToPath } from 'url';
 import { install, isProjectScopedPlugin, checkNodeVersion, CLAUDE_CONFIG_DIR } from '../installer/index.js';
 import {
   reconcileUpdateRuntime,
@@ -81,6 +65,17 @@ const originalPlatformDescriptor = Object.getOwnPropertyDescriptor(process, 'pla
 const originalGhToken = process.env.GH_TOKEN;
 const originalGithubToken = process.env.GITHUB_TOKEN;
 const originalPluginCacheSynced = process.env.OMC_UPDATE_PLUGIN_CACHE_SYNCED;
+const actualFs = await vi.importActual<typeof import('fs')>('fs');
+const bundledSkillsDir = fileURLToPath(new URL('../../skills/', import.meta.url));
+
+function readBundledSkillResource(normalizedPath: string): string {
+  const resource = normalizedPath.match(/\/skills\/(.+)$/)?.[1];
+  if (!resource) return '';
+  const path = join(bundledSkillsDir, resource);
+  return actualFs.existsSync(path) && actualFs.statSync(path).isFile()
+    ? actualFs.readFileSync(path, 'utf8')
+    : '';
+}
 
 function mockPlatform(platform: NodeJS.Platform): void {
   Object.defineProperty(process, 'platform', {
@@ -97,6 +92,11 @@ describe('auto-update reconciliation', () => {
     delete process.env.OMC_UPDATE_PLUGIN_CACHE_SYNCED;
     mockedCpSync.mockImplementation(() => undefined);
     mockedExistsSync.mockReturnValue(true);
+    // Copied skills live in the fake filesystem; retain their virtual containment.
+    vi.mocked(realpathSync).mockImplementation((path) => {
+      const normalized = String(path).replace(/\\/g, '/');
+      return /\/skills(?:\/|$)/.test(normalized) ? normalized : actualFs.realpathSync(path);
+    });
     mockedIsProjectScopedPlugin.mockReturnValue(false);
     mockedRenameSync.mockImplementation(() => undefined);
     mockedStatSync.mockImplementation((path: Parameters<typeof statSync>[0]) => {
@@ -121,6 +121,7 @@ describe('auto-update reconciliation', () => {
     });
     mockedReadFileSync.mockImplementation((path: Parameters<typeof readFileSync>[0]) => {
       const normalized = String(path).replace(/\\/g, '/');
+      if (normalized.includes('/skills/')) return readBundledSkillResource(normalized);
       if (normalized.endsWith('/.claude-plugin/plugin.json')) {
         return JSON.stringify({ name: 'oh-my-claudecode', commands: './commands/', skills: ['./skills/plan/'] });
       }
@@ -359,6 +360,7 @@ describe('auto-update reconciliation', () => {
 
     mockedReadFileSync.mockImplementation((path: Parameters<typeof readFileSync>[0]) => {
       const normalized = String(path).replace(/\\/g, '/');
+      if (normalized.includes('/skills/')) return readBundledSkillResource(normalized);
       if (normalized.endsWith('/.claude-plugin/plugin.json')) {
         return JSON.stringify({ name: 'oh-my-claudecode', commands: './commands/', skills: ['./skills/plan/'] });
       }
@@ -424,6 +426,7 @@ describe('auto-update reconciliation', () => {
 
     mockedReadFileSync.mockImplementation((path: Parameters<typeof readFileSync>[0]) => {
       const normalized = String(path).replace(/\\/g, '/');
+      if (normalized.includes('/skills/')) return readBundledSkillResource(normalized);
       if (normalized.endsWith('/.claude-plugin/plugin.json')) {
         return JSON.stringify({ name: 'oh-my-claudecode', commands: './commands/', skills: ['./skills/plan/'] });
       }
@@ -498,6 +501,7 @@ describe('auto-update reconciliation', () => {
     });
     mockedReadFileSync.mockImplementation((path: Parameters<typeof readFileSync>[0]) => {
       const normalized = String(path).replace(/\\/g, '/');
+      if (normalized.includes('/skills/')) return readBundledSkillResource(normalized);
       if (normalized.endsWith('/.claude-plugin/plugin.json')) {
         return JSON.stringify({ name: 'oh-my-claudecode', commands: './commands/', skills: ['./skills/plan/'] });
       }
@@ -547,6 +551,7 @@ describe('auto-update reconciliation', () => {
     });
     mockedReadFileSync.mockImplementation((path: Parameters<typeof readFileSync>[0]) => {
       const normalized = String(path).replace(/\\/g, '/');
+      if (normalized.includes('/skills/')) return readBundledSkillResource(normalized);
       if (normalized.endsWith('/.claude-plugin/plugin.json')) {
         return JSON.stringify({ name: 'oh-my-claudecode', commands: './commands/', skills: ['./skills/plan/'] });
       }
@@ -592,6 +597,7 @@ describe('auto-update reconciliation', () => {
     });
     mockedReadFileSync.mockImplementation((path: Parameters<typeof readFileSync>[0]) => {
       const normalized = String(path).replace(/\\/g, '/');
+      if (normalized.includes('/skills/')) return readBundledSkillResource(normalized);
       if (normalized.endsWith('/.claude-plugin/plugin.json')) {
         return JSON.stringify({ name: 'oh-my-claudecode', commands: './commands/', skills: ['./skills/plan/'] });
       }
@@ -637,6 +643,7 @@ describe('auto-update reconciliation', () => {
     });
     mockedReadFileSync.mockImplementation((path: Parameters<typeof readFileSync>[0]) => {
       const normalized = String(path).replace(/\\/g, '/');
+      if (normalized.includes('/skills/')) return readBundledSkillResource(normalized);
       if (normalized.endsWith('/.claude-plugin/plugin.json')) {
         return JSON.stringify({ name: 'oh-my-claudecode', commands: './commands/', skills: ['./skills/plan/'] });
       }
@@ -689,6 +696,7 @@ describe('auto-update reconciliation', () => {
 
     mockedReadFileSync.mockImplementation((path: Parameters<typeof readFileSync>[0]) => {
       const normalized = String(path).replace(/\\/g, '/');
+      if (normalized.includes('/skills/')) return readBundledSkillResource(normalized);
       if (normalized.endsWith('/.claude-plugin/plugin.json')) {
         return JSON.stringify({ name: 'oh-my-claudecode', commands: './commands/', skills: ['./skills/plan/'] });
       }
@@ -791,6 +799,7 @@ describe('auto-update reconciliation', () => {
 
     mockedReadFileSync.mockImplementation((path: Parameters<typeof readFileSync>[0]) => {
       const normalized = String(path).replace(/\\/g, '/');
+      if (normalized.includes('/skills/')) return readBundledSkillResource(normalized);
       if (normalized.endsWith('/.claude-plugin/plugin.json')) {
         return JSON.stringify({ name: 'oh-my-claudecode', commands: './commands/', skills: ['./skills/plan/'] });
       }
@@ -878,6 +887,7 @@ describe('auto-update reconciliation', () => {
 
     mockedReadFileSync.mockImplementation((path: Parameters<typeof readFileSync>[0]) => {
       const normalized = String(path).replace(/\\/g, '/');
+      if (normalized.includes('/skills/')) return readBundledSkillResource(normalized);
       if (normalized.endsWith('/.claude-plugin/plugin.json')) {
         return JSON.stringify({ name: 'oh-my-claudecode', commands: './commands/', skills: ['./skills/plan/'] });
       }
@@ -1021,6 +1031,7 @@ describe('auto-update reconciliation', () => {
 
     mockedReadFileSync.mockImplementation((path: Parameters<typeof readFileSync>[0]) => {
       const normalized = String(path).replace(/\\/g, '/');
+      if (normalized.includes('/skills/')) return readBundledSkillResource(normalized);
       if (normalized.endsWith('/.claude-plugin/plugin.json')) {
         return JSON.stringify({ name: 'oh-my-claudecode', commands: './commands/', skills: ['./skills/plan/'] });
       }
@@ -1203,6 +1214,7 @@ describe('auto-update reconciliation', () => {
     let claudeCodeReadCount = 0;
     mockedReadFileSync.mockImplementation((path: Parameters<typeof readFileSync>[0]) => {
       const normalized = String(path).replace(/\\/g, '/');
+      if (normalized.includes('/skills/')) return readBundledSkillResource(normalized);
       if (normalized.endsWith('/.claude-plugin/plugin.json')) {
         return JSON.stringify({ name: 'oh-my-claudecode', commands: './commands/', skills: ['./skills/plan/'] });
       }
@@ -1414,6 +1426,7 @@ describe('auto-update reconciliation', () => {
 
     mockedReadFileSync.mockImplementation((path: Parameters<typeof readFileSync>[0]) => {
       const normalized = String(path).replace(/\\/g, '/');
+      if (normalized.includes('/skills/')) return readBundledSkillResource(normalized);
       if (normalized.endsWith('/.claude-plugin/plugin.json')) {
         return JSON.stringify({ name: 'oh-my-claudecode', commands: './commands/', skills: ['./skills/plan/'] });
       }

@@ -8,22 +8,62 @@ This guide covers migrations from v4.x onward. Find your current version below.
 
 ## Table of Contents
 
-- [Unreleased: Team Bridge Exports Removed from `oh-my-claude-sisyphus/team`](#unreleased-team-bridge-exports-removed-from-oh-my-claude-sisyphusteam)
-- [Unreleased: Host Load Gate Threshold Values](#unreleased-host-load-gate-threshold-values)
-- [Unreleased: Rule Glob Brace Alternation](#unreleased-rule-glob-brace-alternation)
-- [Unreleased: Glossary File Rename (CONTEXT.md → GLOSSARY.md)](#unreleased-glossary-file-rename-contextmd--glossarymd)
-- [Unreleased: Shipyard Tracker Artifacts and Audit Contract v2](#unreleased-shipyard-tracker-artifacts-and-audit-contract-v2)
-- [Unreleased: SSRF Guard for IPv6 Literals](#unreleased-ssrf-guard-for-ipv6-literals)
-- [Unreleased: Team Instance Ownership](#unreleased-team-instance-ownership)
-- [Unreleased: Cancellation Scope](#unreleased-cancellation-scope)
+- [v5.9.0: Deprecated APIs](#v590-deprecated-apis)
+- [v5.9.0: Team Bridge Exports Removed from `oh-my-claude-sisyphus/team`](#v590-team-bridge-exports-removed-from-oh-my-claude-sisyphusteam)
+- [v5.9.0: Host Load Gate Threshold Values](#v590-host-load-gate-threshold-values)
+- [v5.9.0: Rule Glob Brace Alternation](#v590-rule-glob-brace-alternation)
+- [v5.9.0: Colloquial Keyword Triggers Removed](#v590-colloquial-keyword-triggers-removed)
+- [v5.9.0: Glossary File Rename (CONTEXT.md → GLOSSARY.md)](#v590-glossary-file-rename-contextmd--glossarymd)
+- [v5.9.0: Shipyard Tracker Artifacts and Audit Contract v2](#v590-shipyard-tracker-artifacts-and-audit-contract-v2)
+- [v5.9.0: SSRF Guard for IPv6 Literals](#v590-ssrf-guard-for-ipv6-literals)
+- [v5.9.0: Team Instance Ownership](#v590-team-instance-ownership)
+- [v5.9.0: Cancellation Scope](#v590-cancellation-scope)
 - [v4.x → v5.0: Workflow Retirement](#v4x--v50-workflow-retirement)
-- [Unreleased: Team MCP Runtime Deprecation (CLI-Only)](#unreleased-team-mcp-runtime-deprecation-cli-only)
-- [Unreleased: Native Team Worktree Mode (Opt-In)](#unreleased-native-team-worktree-mode-opt-in)
-- [Unreleased: Git-less State Root Recovery](#unreleased-git-less-state-root-recovery)
+- [v5.9.0: Team MCP Runtime Deprecation (CLI-Only)](#v590-team-mcp-runtime-deprecation-cli-only)
+- [v5.9.0: Native Team Worktree Mode (Opt-In)](#v590-native-team-worktree-mode-opt-in)
+- [v5.9.0: Git-less State Root Recovery](#v590-git-less-state-root-recovery)
 
 ---
 
-## Unreleased: Team Bridge Exports Removed from `oh-my-claude-sisyphus/team`
+## v5.9.0: Deprecated APIs
+
+These symbols are deprecated in this release, and nothing below is removed yet. Each one is marked `@deprecated` in the source, except `omc config-stop-callback` and the Jev `intent` settings, which print a deprecation notice at runtime. Unless its row says otherwise, each is removed in the next major. Where an export is renamed, the declared name is in parentheses.
+
+| Deprecated | Replacement | PR |
+| --- | --- | --- |
+| Think mode (22): `createThinkModeHook`, `clearThinkModeState`, `getThinkModeState`, `isThinkModeActive`, `processThinkMode`, `shouldActivateThinkMode`, `shouldActivateUltrathink`, `detectThinkKeyword`, `detectUltrathinkKeyword`, `removeThinkCodeBlocks` (`removeCodeBlocks`), `extractThinkPromptText` (`extractPromptText`), `getHighVariant`, `isAlreadyHighVariant`, `getThinkingConfig`, `getClaudeThinkingConfig`, `THINKING_CONFIGS`, `ThinkModeState`, `ModelRef`, `MessageWithModel`, `ThinkModeInput`, `ClaudeThinkingConfig`, `ThinkingConfig` | no replacement; removed in the next major | #5435 |
+| Auto slash command (24): `createAutoSlashCommandHook`, `processSlashCommand`, `detectSlashCommand`, `extractSlashPromptText` (`extractPromptText`), `parseSlashCommand`, `removeSlashCodeBlocks` (`removeCodeBlocks`), `isExcludedCommand`, `executeSlashCommand`, `findCommand`, `discoverAllCommands`, `listAvailableCommands`, `AUTO_SLASH_COMMAND_HOOK_NAME` (`HOOK_NAME`), `AUTO_SLASH_COMMAND_TAG_OPEN`, `AUTO_SLASH_COMMAND_TAG_CLOSE`, `SLASH_COMMAND_PATTERN`, `EXCLUDED_COMMANDS`, `AutoSlashCommandHookInput`, `AutoSlashCommandHookOutput`, `ParsedSlashCommand`, `AutoSlashCommandResult`, `CommandInfo` (the hook-local type; the root CommandInfo export from ./commands is a different type and is not deprecated), `CommandMetadata`, `CommandScope`, `ExecuteResult` | no replacement; removed in the next major | #5440 |
+| Background agent (10, internal: not exported from the package root or its exports map): `BackgroundManager`, `ConcurrencyManager`, `getBackgroundManager`, `resetBackgroundManager`, `BackgroundTask`, `BackgroundTaskStatus`, `BackgroundTaskConfig`, `LaunchInput`, `ResumeInput`, `TaskProgress` | no replacement; removed in the next major | #5442 |
+| Background notification hook (10): `createBackgroundNotificationHook`, `processBackgroundNotification`, `processBackgroundNotificationHook`, `checkBackgroundNotifications`, `handleBackgroundEvent`, `BACKGROUND_NOTIFICATION_HOOK_NAME` (`HOOK_NAME`), `BackgroundNotificationHookConfig`, `BackgroundNotificationHookInput`, `BackgroundNotificationHookOutput`, `NotificationCheckResult` | no replacement; removed in the next major | #5442 |
+| `silentAutoUpdate`, `initSilentAutoUpdate` (internal: not exported from the package root or its exports map; the `@deprecated` tag is for maintainers) | use `omc update` for manual updates; removed in the next major | #5444 |
+| `SilentUpdateConfig`, `hasPendingUpdateRestart`, `clearPendingUpdateRestart`, `getPendingUpdateVersion` (internal, as above) | no replacement; removed in the next major | #5444 |
+| `LEGACY_TEAM_MCP_TOOLS` | use `omc team api` operations; removed in the next major | #5445 |
+| `LayoutStabilizer`, `LayoutStabilizerOptions`, `mergeAllWorkerBranches`, `buildLegacyTeamDeprecationHint`, `checkLeaderStaleness`, `maybeNudgeLeader`, `TmuxRunner` | no replacement; removed in the next major | #5445 |
+| `scaleUp`, `scaleDown` | no replacement; removed in the next major | #5446 |
+| `startTeam` | `omc team --task "<task>"`; removed in the next major | #5449 |
+| `monitorTeam` | `omc team status <team-name>`; removed in the next major | #5449 |
+| `shutdownTeam` | `omc team shutdown <team-name>`; removed in the next major | #5449 |
+| `resumeTeam` | `omc team status <team-name>` (read-only); removed in the next major | #5449 |
+| `TeamConfig`, `TeamRuntime`, `RuntimeWorkerStatus` (`WorkerStatus`), `TeamSnapshot`; `ActiveWorkerState` is marked internal and is not exported from `./team` | no replacement; removed in the next major | #5449 |
+| `StopHookCallbacksConfig`, `OMCConfig.stopHookCallbacks`, CLI `omc config-stop-callback` without `--profile` (named profiles are not deprecated) | use the `notifications` config (the CLI has no replacement command); removed in the next major | #5451 |
+| CLI `omc install` (prints a deprecation note unless `--quiet`) | use `omc setup`; removed in the next major | #5453 |
+| CLI `omc info`, CLI `omc test-prompt` (both hidden; each run prints a deprecation note on stderr) | no replacement command; removed in the next major | #5504 |
+| Recovery hook (52): `createRecoveryHook`, `handleRecovery`, `detectRecoverableError`, `handleContextWindowRecovery`, `detectContextLimitError`, `detectContextLimitErrorInText`, `parseContextLimitError`, `parseTokenLimitError`, `containsTokenLimitError`, `handleEditErrorRecovery`, `detectEditError`, `detectEditErrorInOutput`, `detectEditErrorInText`, `processEditOutput`, `handleSessionRecovery`, `detectSessionErrorType` (`detectErrorType`), `isRecoverableError`, `isSessionRecoverable`, `readRecoveryMessages` (`readMessages`), `readRecoveryParts` (`readParts`), `findRecoveryEmptyMessages` (`findEmptyMessages`), `findRecoveryThinkingBlocks` (`findMessagesWithThinkingBlocks`), `findRecoveryOrphanThinking` (`findMessagesWithOrphanThinking`), `injectRecoveryTextPart` (`injectTextPart`), `prependRecoveryThinkingPart` (`prependThinkingPart`), `stripRecoveryThinkingParts` (`stripThinkingParts`), `replaceRecoveryEmptyTextParts` (`replaceEmptyTextParts`), `TOKEN_LIMIT_PATTERNS`, `TOKEN_LIMIT_KEYWORDS`, `CONTEXT_LIMIT_RECOVERY_MESSAGE`, `CONTEXT_LIMIT_SHORT_MESSAGE`, `NON_EMPTY_CONTENT_RECOVERY_MESSAGE`, `TRUNCATION_APPLIED_MESSAGE`, `RECOVERY_FAILED_MESSAGE`, `EDIT_ERROR_PATTERNS`, `EDIT_ERROR_REMINDER`, `RETRY_CONFIG`, `TRUNCATE_CONFIG`, `RECOVERY_MESSAGES`, `RECOVERY_PLACEHOLDER_TEXT` (`PLACEHOLDER_TEXT`), `ParsedTokenLimitError`, `RetryState`, `TruncateState`, `RecoveryResult`, `RecoveryConfig`, `RecoveryErrorType`, `RecoveryMessageData` (`MessageData`), `RecoveryStoredMessageMeta` (`StoredMessageMeta`), `RecoveryStoredTextPart` (`StoredTextPart`), `RecoveryStoredToolPart` (`StoredToolPart`), `RecoveryStoredReasoningPart` (`StoredReasoningPart`), `RecoveryStoredPart` (`StoredPart`) | no replacement; removed in the next major | #5456 |
+| Agent usage reminder hook (8): `createAgentUsageReminderHook`, `loadAgentUsageState`, `saveAgentUsageState`, `clearAgentUsageState`, `TARGET_TOOLS`, `AGENT_TOOLS`, `REMINDER_MESSAGE`, `AgentUsageState` | no replacement; removed in the next major | #5461 |
+| Comment checker hook (12): `createCommentCheckerHook`, `checkForComments`, `applyCommentFilters` (`applyFilters`), `BDD_KEYWORDS`, `TYPE_CHECKER_PREFIXES`, `COMMENT_CHECKER_MESSAGE_HEADER` (`HOOK_MESSAGE_HEADER`), `LINE_COMMENT_PATTERNS`, `EXTENSION_TO_LANGUAGE`, `CommentInfo`, `CommentCheckResult`, `CommentPendingCall` (`PendingCall`), `CommentCheckerConfig` | no replacement; removed in the next major | #5461 |
+| Empty message sanitizer hook (17): `createEmptyMessageSanitizerHook`, `sanitizeMessages`, `sanitizeMessage`, `hasTextContent`, `isToolPart`, `hasValidContent`, `PLACEHOLDER_TEXT`, `TOOL_PART_TYPES`, `EMPTY_MESSAGE_SANITIZER_HOOK_NAME` (`HOOK_NAME`), `EMPTY_MESSAGE_SANITIZER_DEBUG_PREFIX` (`DEBUG_PREFIX`), `EMPTY_MESSAGE_SANITIZER_ERROR_PATTERNS` (`ERROR_PATTERNS`), `MessagePart`, `MessageInfo`, `MessageWithParts`, `EmptyMessageSanitizerInput`, `EmptyMessageSanitizerOutput`, `EmptyMessageSanitizerConfig` | no replacement; removed in the next major | #5461 |
+| Non-interactive env hook (7): `nonInteractiveEnvHook`, `isNonInteractive`, `NON_INTERACTIVE_ENV_HOOK_NAME` (`HOOK_NAME`), `NON_INTERACTIVE_ENV`, `SHELL_COMMAND_PATTERNS`, `NonInteractiveEnvConfig`, `ShellHook` | no replacement; removed in the next major | #5461 |
+| Plugin patterns (16): `getFormatter`, `isFormatterAvailable`, `formatFile`, `getLinter`, `lintFile`, `validateCommitMessage`, `runTypeCheck`, `runTests`, `runLint`, `runPreCommitChecks`, `getPreCommitReminderMessage`, `getAutoFormatMessage`, `FormatConfig`, `LintConfig`, `CommitConfig`, `PreCommitResult` | no replacement; removed in the next major | #5461 |
+| Thinking block validator hook (23): `createThinkingBlockValidatorHook`, `isExtendedThinkingModel`, `hasContentParts`, `startsWithThinkingBlock`, `findPreviousThinkingContent`, `prependThinkingBlock`, `validateMessage`, `validateMessages`, `getValidationStats`, `THINKING_BLOCK_VALIDATOR_HOOK_NAME` (`HOOK_NAME`), `CONTENT_PART_TYPES`, `THINKING_PART_TYPES`, `THINKING_MODEL_PATTERNS`, `DEFAULT_THINKING_CONTENT`, `SYNTHETIC_THINKING_ID_PREFIX`, `PREVENTED_ERROR`, `ThinkingValidatorMessagePart` (`MessagePart`), `ThinkingValidatorMessageInfo` (`MessageInfo`), `ThinkingValidatorMessageWithParts` (`MessageWithParts`), `MessagesTransformInput`, `MessagesTransformOutput`, `MessagesTransformHook`, `ValidationResult` | no replacement; removed in the next major | #5461 |
+| Preemptive compaction hook (16): `createPreemptiveCompactionHook`, `estimateTokens`, `analyzeContextUsage`, `getSessionTokenEstimate`, `resetSessionTokenEstimate`, `clearRapidFireDebounce`, `RAPID_FIRE_DEBOUNCE_MS`, `PREEMPTIVE_DEFAULT_THRESHOLD` (`DEFAULT_THRESHOLD`), `CRITICAL_THRESHOLD`, `COMPACTION_COOLDOWN_MS`, `MAX_WARNINGS`, `CHARS_PER_TOKEN`, `CONTEXT_WARNING_MESSAGE`, `CONTEXT_CRITICAL_MESSAGE`, `ContextUsageResult`, `PreemptiveCompactionConfig` | no replacement; removed in the next major | #5465 |
+| PreCompact restore (6): `findLatestCheckpointForRestore`, `formatCheckpointRestoreContext`, `markCheckpointRestored`, `CHECKPOINT_MAX_AGE_MS`, `CHECKPOINT_MAX_BYTES`, `RestoreCandidate` | no replacement; removed in the next major | #5466 |
+| Learner detection hook (5): `processResponseForDetection`, `getLastDetection`, `clearDetectionState`, `getDetectionStats`, `DetectionConfig` | no replacement; removed in the next major | #5503 |
+| `PersistentModeResult.mode` value `'todo-continuation'`, `PersistentModeResult.metadata.todoContinuationAttempts` | no replacement; `'todo-continuation'` is no longer produced and the metadata field is no longer set; both removed in the next major | #5507 |
+| `OMC_JEV=intent` (Jev point), `OMC_JEV_INTENT_APPLY` (env var) | no replacement; the intent point is retired (#5039), so both settings are ignored; SessionStart prints one notice per session (not from the HUD or per prompt); removed two minor releases after this release | #5474 |
+
+---
+
+## v5.9.0: Team Bridge Exports Removed from `oh-my-claude-sisyphus/team`
 
 The MCP team bridge (`bridge/team-bridge.cjs`) was never spawned by any OMC
 runtime path, so it and the modules only it used have been removed. The
@@ -46,7 +86,7 @@ This is a breaking change for JavaScript code that imports those names from
 - Read team state through the exports that remain on the entry point
   (`runtime-v2`, `team-ops`, `api-interop`, and the team types).
 
-## Unreleased: Host Load Gate Threshold Values
+## v5.9.0: Host Load Gate Threshold Values
 
 Negative values for `OMC_HOST_LOAD_THRESHOLD`, `OMC_FREE_MEMORY_THRESHOLD`, and
 `OMC_MAX_SIBLING_SESSIONS` now fall back to their documented defaults instead of
@@ -61,7 +101,14 @@ can therefore re-enable a check after upgrading.
   `HostLoadGateConfig` override; negative environment values no longer disable
   individual checks.
 
-## Unreleased: Rule Glob Brace Alternation
+## v5.9.0: Colloquial Keyword Triggers Removed
+
+Behavior change: these phrases no longer start a mode, so prompts that relied on them need the keyword instead.
+
+- `handle it all`, `end to end`, `e2e this` no longer start autopilot. Use `autopilot` or `/autopilot`.
+- `think hard` no longer starts ultrathink. Use `ultrathink`.
+
+## v5.9.0: Rule Glob Brace Alternation
 
 Rule frontmatter `globs` and Claude Code `paths` now treat unescaped `{a,b}`
 as alternation. Existing patterns that used comma-bearing braces to match a
@@ -75,7 +122,7 @@ globs:
 Use a quoted inline or block array item as shown; an unquoted comma-separated
 scalar still treats commas outside brace groups as pattern separators.
 
-## Unreleased: Glossary File Rename (CONTEXT.md → GLOSSARY.md)
+## v5.9.0: Glossary File Rename (CONTEXT.md → GLOSSARY.md)
 
 The shipyard glossary surface is now `GLOSSARY.md` at the repository root. It holds the yard's terms and the `documentLanguage` frontmatter tag.
 
@@ -87,7 +134,7 @@ The shipyard glossary surface is now `GLOSSARY.md` at the repository root. It ho
 
 A `CONTEXT.md` counts as a legacy glossary only when its frontmatter has a `documentLanguage` key, or its first visible non-blank line (after the frontmatter, ignoring a BOM and HTML comments) is a drydock glossary seed heading (`# Glossary`, `# 术语表`, `# 詞彙表`) for yards laid before the language tag existed. Any other `CONTEXT.md` (for example an agent-context file) is ignored by the audit and never renamed.
 
-## Unreleased: Shipyard Tracker Artifacts and Audit Contract v2
+## v5.9.0: Shipyard Tracker Artifacts and Audit Contract v2
 
 New navigator maps and Launch specs/tickets are tracker-only. For an existing `.omc/wayfinder/<slug>/map.md`, use ask-navigator's one-time migration: create the tracker map issue and child issues, carry over decisions, frontier, dependencies, and mission brief, then verify the import before treating the tracker as canonical. Keep local files unchanged until that verification is complete; do not create new local maps.
 
@@ -97,7 +144,7 @@ Launch recovery uses the parent spec issue, its native child issues, and the lat
 
 The `node scripts/shipyard-audit.mjs` JSON report now includes `contractVersion: 2`. This version retires the `shipyard.surface.missing.*` finding family: absence of an optional surface means it is not adopted, not that the yard is incomplete. Consumers that keyed on those IDs must stop treating absent optional paths as findings. The required base faces are handled separately by `shipyard.yard.unlaid`: `CLAUDE.md` and `GLOSSARY.md` must exist, or a recognizable legacy glossary `CONTEXT.md` may stand in until a full drydock run migrates it. Integrity checks still run on adopted surfaces.
 
-## Unreleased: SSRF Guard for IPv6 Literals
+## v5.9.0: SSRF Guard for IPv6 Literals
 
 OMC's URL guard now rejects literal IPv6 unique-local (`FC00::/7`), link-local
 (`FE80::/10`), unspecified (`::`), and multicast (`FF00::/8`) addresses. This
@@ -120,7 +167,7 @@ The guard does not override Claude Code's own model requests.
 
 ---
 
-## Unreleased: Team Instance Ownership
+## v5.9.0: Team Instance Ownership
 
 Team startup reserves an immutable instance ID before creating tasks or workers.
 An existing reservation or team state is not overwritten by another start using
@@ -163,7 +210,10 @@ identity path.
 
 The legacy mutation exports `watchdogCliWorkers`, `spawnWorkerForTask`,
 `killWorkerPane`, `assignTask`, and `killWorkerPanes` have been removed. Use the instance-bound v2
-startup, dispatch, recovery, scaling, and shutdown APIs instead. The former
+startup, dispatch, recovery, and shutdown APIs instead. The scaling entries are the
+`scaleUp` and `scaleDown` functions exported from the team module; they are deprecated with
+no supported replacement and are removed in the next major. They run only with
+`OMC_TEAM_SCALING_ENABLED=1`, and no command or skill starts them. The former
 `done.json` watchdog, five automatic pane-death retries, lowest-index scheduling,
 and watchdog timer `stop()` contract are retired, not recreated inside v2.
 
@@ -182,7 +232,7 @@ team runtime directories or name-only native mission records. Shut down native
 teams through `omc team shutdown` or the original job's cleanup API first.
 Session ownership alone does not prove ownership of a same-name runtime instance.
 
-## Unreleased: Cancellation Scope
+## v5.9.0: Cancellation Scope
 
 `/oh-my-claudecode:cancel --force` now targets only the current session; it no longer
 means clearing every session. It skips graceful waits, not state locks or ownership checks.
@@ -193,7 +243,7 @@ within each session; use `--force --all` when forced cancellation across session
 Update prompts or automation that previously used `--force` for a workspace-wide reset.
 The deprecated `cancel-ralph` alias follows the same contract.
 
-## Unreleased: Git-less State Root Recovery
+## v5.9.0: Git-less State Root Recovery
 
 ### TL;DR
 
@@ -301,7 +351,7 @@ blocks.
 
 ---
 
-## Unreleased: Team MCP Runtime Deprecation (CLI-Only)
+## v5.9.0: Team MCP Runtime Deprecation (CLI-Only)
 
 ### TL;DR
 
@@ -342,7 +392,7 @@ omc team api list-tasks --input '{"team_name":"review-auth-flow"}' --json
 
 ---
 
-## Unreleased: Native Team Worktree Mode (Opt-In)
+## v5.9.0: Native Team Worktree Mode (Opt-In)
 
 ### TL;DR
 

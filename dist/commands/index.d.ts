@@ -77,4 +77,3 @@ export declare function expandCommands(commands: Array<{
     name: string;
     args?: string;
 }>): ExpandedCommand[];
-//# sourceMappingURL=index.d.ts.map

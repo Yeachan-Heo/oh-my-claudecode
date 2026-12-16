@@ -26,7 +26,7 @@ Note: All `~/.claude/...` paths in this guide respect `CLAUDE_CONFIG_DIR` when t
 
 ## Auto-Setup
 
-When you run `/oh-my-claudecode:hud setup`, or `/oh-my-claudecode:hud` while `${CLAUDE_CONFIG_DIR:-$HOME/.claude}/hud/omc-hud.mjs` does not exist, run the setup script below, then report its output and tell the user to restart Claude Code.
+Always run the setup script below for `/oh-my-claudecode:hud setup`. For plain `/oh-my-claudecode:hud`, check the config directory (`${CLAUDE_CONFIG_DIR:-$HOME/.claude}`). Run setup if `hud/omc-hud.mjs` is missing **or** `settings.json` is missing or has no `statusLine`. Check only whether the setting exists; do not print the settings file. After setup, report the script output and tell the user to restart Claude Code.
 
 **IMPORTANT**: Run the script. Do NOT write the wrapper or edit `settings.json` by hand.
 
@@ -158,6 +158,10 @@ You can manually edit the config file. Each option can be set individually - any
   }
 }
 ```
+
+### Stop guard
+
+`omcHud.thresholds` and `omcHud.contextLimitWarning` control the HUD, not the Stop hook that asks you to run `/compact`. Set `OMC_CONTEXT_GUARD_THRESHOLD` to an integer from 1 to 94 (default 75%). Values of 95 or higher fall back to 75, not off. To disable just this hook, add `context-guard-stop` to the comma-separated `OMC_SKIP_HOOKS` environment variable.
 
 ### Call counts
 

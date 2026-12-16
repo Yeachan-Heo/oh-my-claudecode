@@ -295,4 +295,3 @@ function feedProjectMemory(root) {
         // Silently fail — project-memory feeding is best-effort
     }
 }
-//# sourceMappingURL=session-hooks.js.map
