@@ -23,6 +23,7 @@ export const LIST_RECORD_VERSION = 1;
 export const ITEMS_MAX = 50;
 export const CONTENT_MAX = 500;
 export const NOTE_MAX = 600;
+export const PHASE_MAX = 80;
 export const LISTS_MAX_AGE_MS = 7 * 24 * 3600 * 1000;
 export const RECORD_MAX_BYTES = 1024 * 1024; // the largest list or event file the reader accepts; the writers stay below it
 export const LOG_MAX_BYTES = 50 * 1024 * 1024; // size at which task-list.jsonl and batches.jsonl are rotated
@@ -332,7 +333,7 @@ const intOf = (value) => {
   return Number.isInteger(n) && n >= 1 ? n : null;
 };
 
-// One item: { content, status, note?, id? } or null when the content is missing.
+// One item: { content, status, note?, phase?, id? } or null when the content is missing.
 function itemOf(raw, noteField) {
   if (!raw || typeof raw !== 'object') return null;
   const content = cut(raw.content ?? raw.subject ?? '', CONTENT_MAX);
@@ -341,6 +342,8 @@ function itemOf(raw, noteField) {
   const item = { content, status };
   const note = noteField ? raw[noteField] : undefined;
   if (typeof note === 'string' && note.trim()) item.note = cut(note, NOTE_MAX);
+  // the phase of a task is kept with the note: only by the task list tool (noteField), never by TodoWrite or the Task* tools
+  if (noteField && typeof raw.phase === 'string' && raw.phase.trim()) item.phase = cut(raw.phase, PHASE_MAX);
   return item;
 }
 
@@ -349,7 +352,7 @@ function itemOf(raw, noteField) {
 // hook never saves a call as something other than it was sent (a note of another type dropped, a number turned into text).
 export function updateShape(input, noteField = null) {
   const items = input?.items === undefined ? undefined : arrayOf(input.items);
-  const typed = (x) => !noteField || (typeof x.content === 'string' && (x[noteField] === undefined || typeof x[noteField] === 'string'));
+  const typed = (x) => !noteField || (typeof x.content === 'string' && (x[noteField] === undefined || typeof x[noteField] === 'string') && (x.phase === undefined || typeof x.phase === 'string'));
   if (input?.items !== undefined && (!items || items.length === 0 || items.length > ITEMS_MAX || items.some((x) => !itemOf(x, null) || !STATUSES.has(x.status) || !typed(x)))) return { ok: false, why: 'items' };
   const done = input?.done === undefined ? undefined : arrayOf(input.done);
   // a list has at most ITEMS_MAX tasks: more numbers than that, or a number above it, change nothing and would only make the event large
@@ -768,7 +771,7 @@ const LIST_INPUT_KEYS = ['items', 'todos', 'done', 'start', 'advance', 'subject'
 // The arguments that are arrays (a model may send any of them as JSON text, and nextList reads them as arrays): parsed before they are kept,
 // since text cut to KEEP_CHARS is no array any more and the call would change nothing when the journal is replayed.
 const ARRAY_KEYS = new Set(['items', 'todos', 'done']);
-const TASK_KEYS = ['content', 'subject', 'status', 'note'];
+const TASK_KEYS = ['content', 'subject', 'status', 'note', 'phase'];
 const KEEP_CHARS = Math.max(CONTENT_MAX, NOTE_MAX);
 // The most of a text the masking walks: the text of a call is cut to this before the masking rules run, so a call with an enormous text cannot
 // hold the hook up. task_list refuses a text longer than this (src/tools/task-list-tools.ts), so a call it accepts is read whole.
@@ -1054,16 +1057,28 @@ export function readList(sessionId, key, env = process.env) {
 
 // The list as the answer of the task list tool shows it: the open tasks by their number (the number done and start take), the completed
 // ones only counted. In-progress tasks come first so the one being worked on is never the one left out; at most LIST_TEXT_ITEMS open tasks,
-// each cut to LIST_TEXT_ITEM_MAX characters, and the rest counted as "+N more". The text stays within LIST_TEXT_MAX. null without tasks.
+// each cut to LIST_TEXT_ITEM_MAX characters, and the rest counted as "+N more". With phases, the first line is the phase line (phaseLine).
+// The text stays within LIST_TEXT_MAX. null without tasks.
 export const LIST_TEXT_MAX = 1200;
 const LIST_TEXT_ITEMS = 10;
 const LIST_TEXT_ITEM_MAX = 120;
+// The phase line: the phases in the order of their first task, the phase of the task in progress (else the first phase with an open task) and
+// the done count of that phase. null when no open task has a phase.
+function phaseLine(items, open) {
+  if (!open.some(({ x }) => x.phase)) return null;
+  const phases = [...new Set(items.map((x) => x.phase).filter(Boolean))];
+  const current = open.find(({ x }) => x.status === 'in_progress' && x.phase)?.x.phase ?? phases.find((p) => open.some(({ x }) => x.phase === p));
+  const members = items.filter((x) => x.phase === current);
+  const doneCount = members.filter((x) => x.status === 'completed').length;
+  return `Phase ${phases.indexOf(current) + 1}/${phases.length} "${current}": ${doneCount}/${members.length} done.`;
+}
 export function renderList(record) {
   const items = Array.isArray(record?.items) ? record.items : [];
   if (items.length === 0) return null;
   const done = items.filter((x) => x.status === 'completed').length;
   const open = items.map((x, i) => ({ x, n: i + 1 })).filter(({ x }) => x.status !== 'completed');
   if (open.length === 0) return `Tasks ${done}/${items.length} done. All tasks completed.`;
+  const head = phaseLine(items, open);
   const ordered = [...open.filter(({ x }) => x.status === 'in_progress'), ...open.filter(({ x }) => x.status !== 'in_progress')];
   const line = ({ x, n }) => {
     const s = `${n}. ${x.content}`;
@@ -1077,7 +1092,7 @@ export function renderList(record) {
     const lines = [`Tasks ${done}/${items.length} done. In progress: ${inProgress.map(line).join('; ') || 'none'}`];
     if (pending.length) lines.push(`Pending: ${pending.map(line).join('; ')}`);
     if (rest > 0) lines[lines.length - 1] += `; +${rest} more`;
-    return lines.join('\n');
+    return [head, ...lines].filter(Boolean).join('\n');
   };
   let shown = Math.min(open.length, LIST_TEXT_ITEMS);
   while (shown > 0 && textOf(shown).length > LIST_TEXT_MAX) shown -= 1;
