@@ -780,3 +780,19 @@ describe('release-boundary.mjs', () => {
     expect(stderr).toContain('unknown command: no-such-command');
   });
 });
+
+describe('npm package file list', () => {
+  it('packs no path the release archive check rejects as an operational artifact', () => {
+    const packageRoot = resolve(import.meta.dirname, '../..');
+    const [pack] = JSON.parse(execFileSync('npm', ['pack', '--dry-run', '--json', '--ignore-scripts'], {
+      cwd: packageRoot,
+      encoding: 'utf8',
+      maxBuffer: 1 << 28,
+      timeout: 120_000,
+      shell: process.platform === 'win32',
+    })) as Array<{ files: Array<{ path: string }> }>;
+
+    expect(pack.files.length).toBeGreaterThan(0);
+    expect(pack.files.map((file) => file.path).filter((path) => releaseBoundary.isForbiddenOperationalArchivePath(path))).toEqual([]);
+  });
+});
