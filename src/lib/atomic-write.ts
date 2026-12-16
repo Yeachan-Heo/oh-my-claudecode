@@ -182,7 +182,7 @@ function verifyPublishedFile(fd: number, filePath: string, label: string, operat
 
 /** Optional hooks used by ownership-fenced publishers at the rename boundary. */
 export interface AtomicWriteHooks {
-  readonly beforeRename?: () => void;
+  readonly beforeRename?: (ctx: { fd: number; tempPath: string }) => void;
   readonly afterRename?: () => void;
 }
 
@@ -372,7 +372,7 @@ export async function atomicWriteJson(
       await fd.sync();
       verifyPrivateTempFile(fd.fd, tempPath, "atomic JSON write");
       backupPath = preservePriorTarget(filePath);
-      hooks?.beforeRename?.();
+      hooks?.beforeRename?.({ fd: fd.fd, tempPath });
       // Keep the opened descriptor live through rename so publication can be
       // checked against the inode that was actually written.
       await renameWithRetry(tempPath, filePath);
@@ -482,7 +482,7 @@ export function atomicWriteFileSync(
     verifyPrivateTempFile(fd, tempPath, "atomic write", operations);
 
     backupPath = preservePriorTarget(filePath, operations);
-    hooks?.beforeRename?.();
+    hooks?.beforeRename?.({ fd, tempPath });
     // Keep the opened descriptor live through rename so publication can be
     // checked against the inode that was actually written.
     renameSyncWithRetry(tempPath, filePath, (src, dst) => {
@@ -544,6 +544,86 @@ export function atomicWriteFileSync(
       removeBackup(backupPath, operations);
     }
   }
+}
+
+/** Identity of a user file as it was read, from `fstat` of the open descriptor with BigInt fields. */
+export interface UserFileSnapshot {
+  readonly dev: bigint;
+  readonly ino: bigint;
+  readonly mtimeMs: bigint;
+}
+
+/** Test seam for races between the pre-publication checks and the rename. */
+export interface UserFileReplaceTestHooks {
+  readonly beforeTargetRecheck?: () => void;
+}
+
+/**
+ * Replace the content of an existing user file, keeping its mode and owner.
+ * Refuses a target that is not a regular file, that is not writable, that has
+ * other hard links (the rename would split them), or that was replaced or
+ * modified after `expected` was read.
+ */
+export function atomicReplaceUserFileSync(
+  filePath: string,
+  content: string | Uint8Array,
+  expected: UserFileSnapshot,
+  testHooks?: UserFileReplaceTestHooks,
+): void {
+  const target = fsSync.lstatSync(filePath).isSymbolicLink()
+    ? fsSync.realpathSync(filePath)
+    : filePath;
+  const stats = fsSync.lstatSync(target, { bigint: true });
+  if (!stats.isFile()) {
+    throw new Error(`target is not a regular file: ${target}`);
+  }
+  const dir = path.dirname(target);
+  const dirStats = fsSync.lstatSync(dir, { bigint: true });
+
+  try {
+    fsSync.accessSync(target, fsSync.constants.W_OK);
+  } catch {
+    throw new Error(`target is not writable: ${target}`);
+  }
+
+  // Checked before atomicWriteFileSync, which adds a backup link of its own.
+  if (stats.nlink > 1n) {
+    throw new Error(
+      `target has ${stats.nlink} hard links; refusing to replace it because the rename would split them`,
+    );
+  }
+
+  if (!sameFileIdentity(fileIdentityOf(stats), fileIdentityOf(expected))) {
+    throw new Error(`target was replaced: ${target}`);
+  }
+  if (stats.mtimeMs !== expected.mtimeMs) {
+    throw new Error(`target was modified after it was read: ${target}`);
+  }
+
+  const mode = Number(stats.mode) & 0o7777;
+  const uid = Number(stats.uid);
+  const gid = Number(stats.gid);
+  atomicWriteFileSync(target, content, {
+    beforeRename: ({ fd }) => {
+      testHooks?.beforeTargetRecheck?.();
+      // The temporary file is private (0600); give it the target's mode and owner
+      // so the published file keeps them.
+      fsSync.fchmodSync(fd, mode);
+      try {
+        fsSync.fchownSync(fd, uid, gid);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "EPERM") throw error;
+      }
+      const current = fsSync.lstatSync(target, { bigint: true });
+      const currentDir = fsSync.lstatSync(dir, { bigint: true });
+      if (
+        !sameFileIdentity(fileIdentityOf(current), fileIdentityOf(stats)) ||
+        !sameFileIdentity(fileIdentityOf(currentDir), fileIdentityOf(dirStats))
+      ) {
+        throw new Error(`target was replaced: ${target}`);
+      }
+    },
+  });
 }
 
 /**
@@ -644,7 +724,7 @@ export function atomicWriteBatchSync(
         throw new Error("atomic batch write descriptor was closed before rename");
       }
       write.backupPath = preservePriorTarget(write.path);
-      hooks?.beforeRename?.();
+      hooks?.beforeRename?.({ fd: write.fd, tempPath: write.tempPath });
       renameSyncWithRetry(write.tempPath, write.path, fsSync.renameSync);
       let publishedIdentity: FileIdentity | null = null;
       try {
