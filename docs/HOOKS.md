@@ -249,6 +249,34 @@ Keep `run.cjs` and the 3 s timeout: the 1.5 s lock wait is sized for the runner'
 
 Setting `OMC_SKIP_HOOKS=task-list` (or `DISABLE_OMC=1`) turns the state hook off. In the two MCP servers the tool can be hidden with `OMC_DISABLE_TOOLS=task-list`; the exported `allCustomTools` aggregate is not filtered by that variable.
 
+#### Model Overlay (`scripts/model-overlay.mjs`)
+
+Set `OMC_MODEL_OVERLAY=1` to enable the model-specific behavior overlay (default: off). The overlay text comes from `templates/model-overlays/` (index in `index.json`): a `<model-overlay name="...">` block is added at SessionStart for the session model, on `startup`, `compact` and `clear`, and skipped on `resume` when the session already carries the same overlay. Subagents get the overlay for their role; the model is taken from the recent `Agent` call, or from the agent's frontmatter alias when no fresh call is recorded.
+
+A file with the same name in `~/.omc/model-overlays/` replaces the shipped text.
+
+The `PostModelSwitch` hook is not in `hooks/hooks.json`. It needs host version 2.1.251 or later. To use it, add this to the user-level `settings.json` (replace `<plugin-root>` with the absolute path of the installed plugin):
+
+```json
+{
+  "hooks": {
+    "PostModelSwitch": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"<plugin-root>/scripts/run.cjs\" \"<plugin-root>/scripts/model-overlay.mjs\"",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+Without this registration the overlay still applies from SessionStart, and a model change takes effect at the next SessionStart.
+
 ### PostToolUseFailure
 
 Fires when a tool use fails.

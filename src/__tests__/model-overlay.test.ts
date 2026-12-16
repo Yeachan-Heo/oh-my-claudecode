@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "os";
 import { dirname, join } from "path";
 import { fileURLToPath } from "url";
+import { processSubagentStart, type SubagentStartInput } from "../hooks/subagent-tracker/index.js";
 import {
   matchOverlay,
   overlayText,
@@ -107,18 +108,19 @@ describe("model overlay: SessionStart", () => {
     expect(sessionStart(project, home, { source: "clear", session_id: "s-none" })).not.toContain("<model-overlay");
   });
 
-  it("with a 200-character budget delivers only the short form, and the next start with room delivers the full block", () => {
+  it("with a 200-character budget adds no block and writes no marker; the next start with room delivers the block", () => {
+    // The sandbox HUD reminder already takes part of the 200 characters, so neither form of the block fits.
     const body = overlayText("claude-opus", "main")?.text ?? "__missing__";
     const small = sessionStart(project, home, { source: "startup", session_id: "s-budget", model: "claude-opus-5" }, {
       OMC_SESSION_START_CONTEXT_BUDGET: "200",
     });
-    expect(small).toContain(`<model-overlay name="claude-opus"`);
-    expect(small).not.toContain(body);
+    expect(small).not.toContain("<model-overlay");
+    expect(existsSync(join(project, ".omc", "state", "sessions", "s-budget", "model-overlay.json"))).toBe(false);
     const next = sessionStart(project, home, { source: "startup", session_id: "s-budget", model: "claude-opus-5" });
     expect(next).toContain(body);
   });
 
-  it("writes the session model record that C3-06 reads", () => {
+  it("writes the session model record with the model", () => {
     sessionStart(project, home, { source: "startup", session_id: "s-model-file", model: "claude-sonnet-4-5" });
     const record = JSON.parse(readFileSync(join(project, ".omc", "state", "sessions", "s-model-file", "session-model.json"), "utf-8")) as { model: string };
     expect(record.model).toBe("claude-sonnet-4-5");
@@ -216,6 +218,43 @@ describe("model overlay: templates and registration", () => {
     const docs = readFileSync(join(REPO_ROOT, "docs", "HOOKS.md"), "utf-8");
     expect(docs).toContain("PostModelSwitch");
     expect(docs).toContain("2.1.251");
+  });
+});
+
+describe("model overlay: SubagentStart hook", () => {
+  let root: string;
+  let project: string;
+  let previous: string | undefined;
+
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), "omc-subagent-hook-"));
+    project = join(root, "project");
+    mkdirSync(project, { recursive: true });
+    execFileSync("git", ["init", "--quiet"], { cwd: project, stdio: "ignore" });
+    previous = process.env.OMC_MODEL_OVERLAY;
+    process.env.OMC_MODEL_OVERLAY = "1";
+  });
+
+  afterEach(() => {
+    if (previous === undefined) delete process.env.OMC_MODEL_OVERLAY;
+    else process.env.OMC_MODEL_OVERLAY = previous;
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  it("appends the frontmatter-alias overlay of the agent type to the start context", () => {
+    const input = {
+      session_id: "s-hook",
+      transcript_path: "",
+      cwd: project,
+      permission_mode: "default",
+      hook_event_name: "SubagentStart",
+      agent_id: "a-1",
+      agent_type: "critic",
+      prompt: "review",
+    } as unknown as SubagentStartInput;
+    const context = processSubagentStart(input).hookSpecificOutput?.additionalContext ?? "";
+    expect(context).toContain("Agent critic started (a-1)");
+    expect(context).toContain(opening("claude-opus"));
   });
 });
 
