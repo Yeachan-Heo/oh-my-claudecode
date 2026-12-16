@@ -46,7 +46,7 @@ full interface, trust boundary, trigger stages, and residual risk, see
 Opt out of auto-routing for specific keyword-detector skills without turning the
 whole hook off. The UserPromptSubmit keyword detector routes shipped skill names
 such as `ralph`, `autopilot`, `ralplan`, `deep-interview`, `ai-slop-cleaner`,
-`tdd`, `code-review`, `security-review`, `ultrathink`, `deepsearch`, and
+`tdd`, `code-review`, `security-review`, `deepsearch`, and
 `analyze`. List the routed skill names to suppress here.
 
 Read from the OMC config surface above, project `.claude/omc.jsonc` first, then
@@ -118,7 +118,7 @@ When no profiles are configured, `/autopilot` keeps its existing behavior.
 
 ## Jev variables in the `env` block
 
-Jev reads the variables below from the process environment first. A variable that is unset or empty there is read from the `env` block of the settings file in the Claude Code configuration directory (`settings.json` in `CLAUDE_CONFIG_DIR`, default `~/.claude`), the same block the hooks receive. Put them in that block so that every session sees them. The one exception is `TYPESAFE_API_KEY`: an empty value in the process environment stays empty, so the key of the settings is read only when the process environment does not set the variable at all. The hooks read the block at session start; the HUD reads it at each refresh, so a change can show in the HUD before a running session restarts. Project settings (`.claude/settings.json`) are not read by `omc jev status`, `omc doctor jev` or the HUD. The judgment points and the complete variable list are in `docs/HOOKS.md`.
+Jev reads the variables below from the process environment first. A variable that is unset or empty there is read from the `env` block of the settings file in the Claude Code configuration directory (`settings.json` in `CLAUDE_CONFIG_DIR`, default `~/.claude`), the same block the hooks receive. Put them in that block so that every session sees them. The one exception is `TYPESAFE_API_KEY`: an empty value in the process environment stays empty, so the key of the settings is read only when the process environment does not set the variable at all. The hooks read the block at session start; the HUD reads it at each refresh, so a change can show in the HUD before a running session restarts. Project settings (`.claude/settings.json`) are not read by `omc jev status`, `omc doctor jev` or the HUD. See [Jev judgment points](JEV.md#jev-judgment-points) for the complete variable list.
 
 | Variable | Default | Meaning |
 |----------|---------|---------|

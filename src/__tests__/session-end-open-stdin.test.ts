@@ -8,7 +8,6 @@ const REPO_ROOT = process.cwd();
 const RUN_CJS = join(REPO_ROOT, 'scripts', 'run.cjs');
 const SESSION_END_SCRIPTS = [
   ['session-end', join(REPO_ROOT, 'scripts', 'session-end.mjs')],
-  ['wiki-session-end', join(REPO_ROOT, 'scripts', 'wiki-session-end.mjs')],
 ] as const;
 const FALLBACK = JSON.stringify({ continue: true, suppressOutput: true });
 const IS_CI = process.env.CI === 'true' || process.env.CI === '1';

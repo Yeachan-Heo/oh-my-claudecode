@@ -3,22 +3,19 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { addCache, backupDir, bashBlocks, CACHE_VERSIONS, CLAUDE_MD_OPTOUT, CLAUDE_MD_VERSION, codeOf, commands, flatCode, PLUGIN_ID, runBlock, scriptSection, SCRIPT, scriptText, STEP1, writeRegistry, realEntries } from './helpers/omc-doctor-cache-fixture.js';
+import { addCache, backupDir, CACHE_VERSIONS, CLAUDE_MD_OPTOUT, CLAUDE_MD_VERSION, codeOf, commands, configDirBlocks, configDirCode, configDirLine, configDirScript, flatCode, PLUGIN_ID, realEntries, runBlock, runnable, SCRIPT, scriptSection, scriptText, STEP1, writeRegistry } from './helpers/omc-doctor-cache-fixture.js';
 
 // CLAUDE_CONFIG_DIR may hold a literal home path (`~`, `~/x`, `~\x`), for example from a settings env block; the
 // runtime expands it (scripts/lib/config-dir.mjs). Every command of the omc-doctor script and every shell block of the
 // skill that computes the directory must expand it the same way, so none of them probes a `~` directory under the
 // working directory.
 // The shell blocks as written (they are run), selected by what they read outside their comment lines.
-const blocks = bashBlocks().filter((b) => b.split('\n').some((l) => !l.startsWith('#') && l.includes('CLAUDE_CONFIG_DIR')));
+const blocks = configDirBlocks();
 const EXPAND = String.raw`const configured = (process.env.CLAUDE_CONFIG_DIR || '').trim(); const configDir = !configured ? path.join(home, '.claude') : configured === '~' ? home : /^~[/\\]/.test(configured) ? path.join(home, configured.slice(2)) : path.normalize(configured);`;
-// A relative value is made absolute against the physical working directory (pwd -P, where process.cwd() and the file system
-// start), then the text is folded as the runtime folds it (path.normalize) before anything reads the directory, whether or not it exists.
-// A path of Windows (a drive, a UNC path, a root on the current drive) is kept as written and skips both steps.
-const WINDOWS = String.raw`case $C in [A-Za-z]:[/\\]*|\\*|//[!/]*);; *) `;
-const ABSOLUTE = String.raw`case $C in /*);; *) L=$(pwd -P 2>/dev/null) || { echo "omc-doctor: current directory no longer exists" >&2; exit 1; }; C=$L/$C;; esac; `;
-const FOLD = String.raw`O=; R=$C; while [ -n "$R" ]; do P=${'${R%%/*}'}; case $R in */*) R=${'${R#*/}'};; *) R=;; esac; case $P in ''|.);; ..) case $O in ''|*/..) case $C in /*);; *) O=$O/..;; esac;; *) O=${'${O%/*}'};; esac;; *) O=$O/$P;; esac; done; case $C in /*) C=${'${O:-/}'};; *) C=${'${O#/}'}; C=${'${C:-.}'};; esac; `;
-const PRELUDE = String.raw`C="${'${CLAUDE_CONFIG_DIR:-$HOME/.claude}'}"; C=${'${C#"${C%%[![:space:]]*}"}'}; C=${'${C%"${C##*[![:space:]]}"}'}; case "$C" in '') C=$HOME/.claude;; '~') C=$HOME;; '~/'*|'~\'*) C=$HOME/${'${C#??}'};; esac; `.concat(WINDOWS, ABSOLUTE, FOLD.replace(/; $/, ''), ';; esac');
+// The expansion is config-dir.sh, which the blocks source as their first line. A relative value is made absolute against the
+// physical working directory (pwd -P), then folded as text the way the runtime folds it (path.normalize), whether or not the
+// directory exists; a path of Windows is kept as written. The runs below evaluate the same file.
+const PRELUDE = configDirCode;
 const posix = process.platform !== 'win32';
 
 type World = { root: string; home: string; cwd: string; alt: string };
@@ -60,7 +57,7 @@ const runNode = (w: World, command: string, configured: string, platform?: strin
 };
 
 const runShell = (w: World, script: string, configured: string) => {
-  const run = spawnSync('/bin/bash', ['-c', script], {
+  const run = spawnSync('/bin/bash', ['-c', runnable(script)], {
     cwd: w.cwd, encoding: 'utf8', timeout: 20_000,
     env: { ...process.env, CLAUDE_CONFIG_DIR: configured, HOME: w.home, OMC_PLUGIN_ROOT: '', CLAUDE_PLUGIN_ROOT: '' },
   });
@@ -80,10 +77,16 @@ describe('omc-doctor: every command computes the config directory with one expre
 
   test('every shell block that reads the variable starts with the same expansion line and reads it nowhere else', () => {
     expect(blocks).toHaveLength(5);
-    for (const block of blocks) {
-      expect(block.split('\n')[0]).toBe(PRELUDE);
-      expect(block.split('\n').filter((l) => !l.startsWith('#')).join('\n').split('CLAUDE_CONFIG_DIR')).toHaveLength(2);
+    const standard = blocks.filter((block) => block.split('\n').includes(configDirLine));
+    expect(standard).toHaveLength(4);
+    for (const block of standard) {
+      expect(block.split('\n')[0]).toBe(configDirLine);
+      expect(block.split('\n').filter((l) => !l.startsWith('#')).join('\n')).not.toContain('CLAUDE_CONFIG_DIR');
     }
+    const runtime = blocks.find((block) => !standard.includes(block));
+    expect(runtime?.split('\n')[0]).toBe('node --version || echo "Node for Ralph: MISSING"');
+    expect(runtime).toContain(configDirCode.trimEnd());
+    expect(configDirScript.split('\n').filter((l) => !l.startsWith('#')).join('\n').split('CLAUDE_CONFIG_DIR')).toHaveLength(2);
   });
 });
 

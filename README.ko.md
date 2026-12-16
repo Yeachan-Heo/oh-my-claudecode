@@ -92,7 +92,7 @@ omc setup
 
 OMC를 `omc --plugin-dir <path>`나 `claude --plugin-dir <path>`로 실행한다면 `omc setup`에 `--plugin-dir-mode`를 붙이세요(또는 실행 전에 `OMC_PLUGIN_ROOT`를 export하세요). 그래야 플러그인이 런타임에 이미 제공하는 스킬/에이전트를 설치 프로그램이 중복으로 설치하지 않습니다. 상황별로 어떤 플래그를 쓸지 정리한 표와 전체 플래그 목록은 [REFERENCE.md의 Plugin directory flags 섹션](./docs/REFERENCE.md#plugin-directory-flags)을 참고하세요.
 
-**Step 3: 무언가 만들기**
+**Step 3: 무언가 만들기** (기본 워크플로: Autopilot)
 
 ```bash
 # Claude Code / OMC 세션 안에서
@@ -306,7 +306,7 @@ Claude Code 마켓플레이스/플러그인으로 설치했다면 다음과 같�
 | **Team (권장)**             | 표준 단계별 파이프라인 (`team-plan → team-prd → team-exec → team-verify → team-fix`)     | 공유 작업 목록에서 협업하는 Claude 에이전트                             |
 | **omc team (CLI)**          | tmux CLI 워커 — 분할 창에서 실제 `claude`/`codex`/`gemini`/`antigravity`/`grok`/`cursor-agent` 프로세스 실행 | Codex/Gemini/Antigravity/Grok/Cursor CLI 작업. 필요할 때 생성되고 끝나면 종료 |
 | **트라이 모델 어드바이저 (`/ask codex` + `/ask antigravity`)** | 두 어드바이저의 결과를 Claude가 종합                                 | Codex와 Antigravity가 모두 필요한 백엔드+UI 혼합 작업                   |
-| **Autopilot**               | 자율 실행 (단일 리드 에이전트)                                                           | 번거로운 절차 없이 end-to-end 기능 개발                                 |
+| **Autopilot (기본)**               | 자율 실행 (단일 리드 에이전트)                                                           | 번거로운 절차 없이 end-to-end 기능 개발                                 |
 | **Execute**                 | 계획부터 동작하는 코드까지, 검증/수정 루프를 돌며 끝까지 실행                            | 반드시 끝까지 완료해야 하는 작업 (일부만 하고 조용히 끝내지 않음)       |
 | **Verify**                  | 테스트/빌드/린트/타입 체크 목표를 통과할 때까지 증거 기반으로 완료 여부 확인             | 진단/수정을 반복해야 하는 품질 게이트                                   |
 | **Claude Code `/goal`**     | Claude Code 네이티브의 턴 간 목표 루프                                                   | 측정 가능한 세션 완료 조건 하나. OMC의 증거 기록(evidence ledger)은 아님 |
@@ -404,7 +404,6 @@ cd ../repo-B && omc ultragoal create-goals --auto-plan-id --brief "..."
 | `/ralplan` / `ralplan`     | 스킬 / 프롬프트 트리거  | 반복적 계획 합의                           | `/ralplan "plan this feature"`                 |
 | `/deep-interview`          | 슬래시 스킬             | 소크라테스식 요구사항 명확화               | `/deep-interview "vague idea"`                 |
 | `deepsearch`               | 프롬프트 트리거         | 코드베이스 중심 검색 라우팅                | `deepsearch for auth middleware`               |
-| `ultrathink`               | 프롬프트 트리거         | 깊은 추론 모드                             | `ultrathink about this architecture`           |
 | `cancelomc`, `stopomc`     | 프롬프트 트리거         | 실행 중인 OMC 모드 중지                    | `stopomc`                                      |
 
 **참고:**
@@ -497,7 +496,7 @@ export OMC_JEV_TIMEOUT_MS="2000"               # 호출당 타임아웃 (기본�
 - `active`: Jev의 답이 휴리스틱보다 우선합니다. 지연이 늘어납니다(`OMC_JEV_TIMEOUT_MS`로 상한 설정)
 - `off`: Jev에 질의를 보내지 않습니다(외부 전송 없음)
 
-Jev는 스킬 트리거, 모델 라우팅, 루프 계속 여부, 컨텍스트 정리, 작업 크기 산정, 완료 판정을 결정합니다. 타임아웃, HTTP 오류, 파싱 실패가 생기면 active 모드도 멈추지 않고 휴리스틱으로 돌아갑니다. 기본값은 외부 전송 없음이므로, `OMC_JEV`와 `OMC_JEV_PROFILE`을 설정하지 않으면 키가 있어도 API로 아무것도 보내지 않습니다. 전체 설정 레퍼런스와 판단 지점 목록은 HOOKS.md의 **[Jev Judgment Points](docs/HOOKS.md#jev-judgment-points)** 섹션을 참고하세요.
+Jev는 스킬 트리거, 모델 라우팅, 루프 계속 여부, 컨텍스트 정리, 작업 크기 산정, 완료 판정을 결정합니다. 타임아웃, HTTP 오류, 파싱 실패가 생기면 active 모드도 멈추지 않고 휴리스틱으로 돌아갑니다. 기본값은 외부 전송 없음이므로, `OMC_JEV`와 `OMC_JEV_PROFILE`을 설정하지 않으면 키가 있어도 API로 아무것도 보내지 않습니다. 전체 설정 레퍼런스와 판단 지점 목록은 JEV.md의 **[Jev Judgment Points](docs/JEV.md#jev-judgment-points)** 섹션을 참고하세요.
 
 ### 알림 태그 설정 (Telegram/Discord/Slack)
 
@@ -525,13 +524,6 @@ omc config-stop-callback discord --clear-tags
 ### OpenClaw 연동
 
 Claude Code 세션 이벤트를 [OpenClaw](https://openclaw.ai/) 게이트웨이로 전달해, OpenClaw 에이전트로 응답과 워크플로우를 자동화할 수 있습니다.
-
-**빠른 설정 (권장):**
-
-```bash
-/oh-my-claudecode:configure-notifications
-# → 프롬프트에서 "openclaw" 입력 → "OpenClaw Gateway" 선택
-```
 
 **수동 설정:** `~/.claude/omc_config.openclaw.json` 파일을 만듭니다:
 
@@ -601,7 +593,7 @@ OpenClaw 페이로드를 사용자 지정 HTTPS 자동화 엔드포인트로 전
 - **[릴리스 노트](https://yeachan-heo.github.io/oh-my-claudecode-website/docs/#release-notes)** - 버전별 새 기능
 - **[웹사이트](https://yeachan-heo.github.io/oh-my-claudecode-website)** - 인터랙티브 가이드와 예제
 - **[5시간 한도 가드](tools/five-hour-guard/README.md)** - Claude 구독 하나로 여러 세션을 돌릴 때 쓰는 옵트인 도구. 5시간 한도에 가까워지면 도구 호출을 멈추고 한도가 초기화되면 다시 이어 갑니다(기본으로 설치되지 않음)
-- **[마이그레이션 가이드](docs/MIGRATION.md)** - v2.x에서 업그레이드
+- **[마이그레이션 가이드](docs/MIGRATION.md)** - v4.x에서 업그레이드
 - **[아키텍처](docs/ARCHITECTURE.md)** - 내부 작동 원리
 - **[성능 모니터링](docs/PERFORMANCE-MONITORING.md)** - 에이전트 추적, 디버깅, 최적화
 - **[모델 × 에이전트 호환성 매트릭스](docs/agents/model-compatibility.md)** - 에이전트마다 어떤 모델을 짝지을지 안내 (premium / balanced / budget 프리셋)

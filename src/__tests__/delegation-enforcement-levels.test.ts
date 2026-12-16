@@ -518,7 +518,6 @@ describe('delegation-enforcement-levels', () => {
       }));
       vi.mock('../installer/hooks.js', () => ({
 
-        ULTRATHINK_MESSAGE: 'ultrathink',
         SEARCH_MESSAGE: 'search',
         ANALYZE_MESSAGE: 'analyze',
         TODO_CONTINUATION_PROMPT: 'continue',
