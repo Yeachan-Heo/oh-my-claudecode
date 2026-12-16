@@ -73,7 +73,9 @@ the commands below and in generated handoffs with `oh-my-claudecode.js`, or use
      --evidence "tests/files/PR evidence" \
      --claude-goal-json '{"goal":{"objective":"...","status":"active"}}'
    ```
-   For the final story, also pass `--quality-gate-json` containing
+   For the final story, run `ai-slop-cleaner`, rerun verification, then run
+   the code-reviewer agent (`recommendation`) and the architect agent
+   (`architectStatus`), and pass `--quality-gate-json` containing
    `aiSlopCleaner`, `verification`, and `codeReview` evidence (all clean).
 
 4. If the final review is not clean, do NOT mark complete. Record blockers:
