@@ -534,6 +534,33 @@ describe('task list: storage library', () => {
     expect(statuses(listOf(sid, 'r9').items)).toBe('pending,completed,in_progress');
   });
 
+  it('a list without a task in progress starts its first pending task; the status of a task with an id stays with the host', async () => {
+    const sid = session();
+    const a = { agent_id: 'n1' };
+    await stan(sid, LIST_TOOL, { items: [{ content: 'Alpha', status: 'in_progress' }, { content: 'Beta', status: 'pending' }, { content: 'Gamma', status: 'pending' }] }, a);
+    await stan(sid, LIST_TOOL, { done: [1] }, a);
+    expect(statuses(listOf(sid, 'n1').items)).toBe('completed,in_progress,pending');
+    await stan(sid, LIST_TOOL, { items: [{ content: 'Alpha', status: 'pending' }, { content: 'Beta', status: 'pending' }] }, a);
+    expect(statuses(listOf(sid, 'n1').items)).toBe('in_progress,pending');
+    await stan(sid, LIST_TOOL, { items: [{ content: 'Alpha', status: 'in_progress' }, { content: 'Beta', status: 'in_progress' }] }, a);
+    expect(statuses(listOf(sid, 'n1').items)).toBe('in_progress,pending');
+
+    const withIds = session();
+    await stan(withIds, 'TaskCreate', { subject: 'First' }, { agent_id: 'n2', tool_response: 'Task #1 created successfully: First' });
+    await stan(withIds, 'TaskCreate', { subject: 'Second' }, { agent_id: 'n2', tool_response: 'Task #2 created successfully: Second' });
+    await stan(withIds, LIST_TOOL, { done: [1] }, { agent_id: 'n2' });
+    expect(statuses(listOf(withIds, 'n2').items)).toBe('completed,pending');
+  });
+
+  it('TodoWrite and update_plan lists are saved as sent: no task starts by itself', async () => {
+    const sid = session();
+    const todos = [{ content: 'Alpha', status: 'pending' }, { content: 'Beta', status: 'pending' }];
+    await stan(sid, 'TodoWrite', { todos }, { agent_id: 'n3' });
+    expect(statuses(listOf(sid, 'n3').items)).toBe('pending,pending');
+    await stan(sid, 'mcp__ccd_turn__update_plan', { items: todos }, {});
+    expect(statuses(listOf(sid, 'main').items)).toBe('pending,pending');
+  });
+
   it('a note moves only to the same task still in progress; a note is dropped when the task is pending or completed', async () => {
     const sid = session();
     const a = { agent_id: 'r10' };
