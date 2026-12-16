@@ -82,8 +82,13 @@ describe('package dir resolution regression (#1322, #1324)', () => {
     // assignment inside a lazy-init block, depending on how the surrounding
     // modules get grouped. Match the assignment itself so the anchor survives
     // unrelated bundling shifts.
-    const skillsDirIndex = source.search(/(?:var\s+)?SKILLS_DIR2 = /);
-    const helperIndex = source.lastIndexOf('function getPackageDir', skillsDirIndex);
+    // esbuild numbers the renamed binding (
+    // SKILLS_DIR/SKILLS_DIR2/...) depending on module grouping, so anchor on
+    // the assignment that resolves skills from the package root, not a fixed
+    // numeric suffix.
+    const skillsDirMatch = /(?:var\s+)?\bSKILLS_DIR\d* = [^\n]*getPackageDir\d*\(\)[^\n]*"skills"/.exec(source);
+    const skillsDirIndex = skillsDirMatch?.index ?? -1;
+    const helperIndex = skillsDirIndex === -1 ? -1 : source.lastIndexOf('function getPackageDir', skillsDirIndex);
     const snippet = helperIndex === -1 ? '' : source.slice(helperIndex, helperIndex + 1400);
 
     expect(snippet).toContain('typeof __dirname !== "undefined"');

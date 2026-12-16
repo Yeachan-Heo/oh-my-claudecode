@@ -14,7 +14,7 @@ import { fileURLToPath } from 'url';
 import { homedir } from 'os';
 import { compareVersions } from '../utils/semver-compare.js';
 import { execSync } from 'child_process';
-import { isWindows, getHooksSettingsConfig, } from './hooks.js';
+import { isWindows, HOOKS_SETTINGS_CONFIG_NODE, } from './hooks.js';
 import { getRuntimePackageVersion } from '../lib/version.js';
 import { getClaudeConfigDir } from '../utils/config-dir.js';
 import { MIN_NODE_VERSION } from '../utils/node-version.js';
@@ -28,6 +28,8 @@ import { getOmcRoot } from '../lib/worktree-paths.js';
 import { syncOmcLearnedUserSkillsForClaudeCode } from '../utils/user-skill-compat.js';
 import { OMC_PLUGIN_ROOT_ENV } from '../lib/env-vars.js';
 import { applyExtraDisallowedToolsToMarkdown, getExtraDisallowedTools, isPlainYamlToken } from '../agents/utils.js';
+import { renderPlaybookSelector } from '../agents/native-guidance.js';
+import { loadPlaybookCatalog } from '../features/builtin-skills/playbooks.js';
 import { executeClaudeMdTransaction, isClaudeMdEnabledInConfig } from './claude-md-transaction.js';
 import { HISTORICAL_AGENT_OWNERSHIP } from './historical-agent-ownership.js';
 import entitlementManifest from '../config/builtin-skill-entitlements.json' with { type: 'json' };
@@ -578,7 +580,7 @@ function configureInstallerSettings(baseSettings, context) {
         }
         const shouldConfigureSettingsHooks = (!context.runningAsPlugin || !!context.allowPluginHookRefresh) && !pluginHandlesHooks;
         if (shouldConfigureSettingsHooks) {
-            const desiredHooks = getHooksSettingsConfig().hooks;
+            const desiredHooks = HOOKS_SETTINGS_CONFIG_NODE.hooks;
             for (const [eventType, newOmcGroups] of Object.entries(desiredHooks)) {
                 const currentGroups = existingHooks[eventType] ?? [];
                 existingHooks[eventType] = mergeHookGroups(eventType, currentGroups, newOmcGroups, context.options, context.log, context.result);
@@ -1587,7 +1589,7 @@ function upsertYamlStringField(frontmatter, key, value) {
     }
     return `${frontmatter.trimEnd()}\n${line}`;
 }
-function renderCompactPluginSkillShim(skillDirName, content) {
+function renderCompactPluginSkillShim(skillDirName, content, selector) {
     const parsed = parseFrontmatter(content);
     let frontmatter = extractFrontmatterBlock(content) ?? `name: ${skillDirName}`;
     const rawDescription = getFrontmatterStringValue(parsed.metadata, 'short_description')
@@ -1597,7 +1599,15 @@ function renderCompactPluginSkillShim(skillDirName, content) {
     const fullBodyRelPath = `../../${PLUGIN_FULL_SKILL_BODIES_DIR}/${skillDirName}/SKILL.md`;
     frontmatter = upsertYamlStringField(frontmatter, 'description', description);
     frontmatter = upsertYamlStringField(frontmatter, 'omc-full-body', fullBodyRelPath);
-    return `---\n${frontmatter.trim()}\n---\n\n${PLUGIN_COMPACT_SKILL_SHIM_MARKER}\nRead and follow the full skill body at \`${'${CLAUDE_PLUGIN_ROOT:-${OMC_PLUGIN_ROOT}}'}/${PLUGIN_FULL_SKILL_BODIES_DIR}/${skillDirName}/SKILL.md\`.\nThe plugin root is the directory containing both \`skills/\` and \`${PLUGIN_FULL_SKILL_BODIES_DIR}/\`. Do not resolve \`${PLUGIN_FULL_SKILL_BODIES_DIR}/${skillDirName}/SKILL.md\` under this shim's \`skills/${skillDirName}/\` directory.\n`;
+    const selectorBlock = selector ? `\n${selector}\n` : '';
+    return `---\n${frontmatter.trim()}\n---\n\n${PLUGIN_COMPACT_SKILL_SHIM_MARKER}\nRead and follow the full skill body at \`${'${CLAUDE_PLUGIN_ROOT:-${OMC_PLUGIN_ROOT}}'}/${PLUGIN_FULL_SKILL_BODIES_DIR}/${skillDirName}/SKILL.md\`.\nPlugin root: parent of \`skills/\` and \`${PLUGIN_FULL_SKILL_BODIES_DIR}/\`; not \`skills/${skillDirName}/\`.\n${selectorBlock}`;
+}
+/** Keep the shared bounded selector only for catalog-owning skills. */
+function renderCompactPlaybookSelector(catalog, skillDirName) {
+    if (!catalog)
+        return '';
+    const owner = skillDirName.trim().toLowerCase().replace(/^omc-(plan|review)$/, '$1');
+    return renderPlaybookSelector(owner, catalog);
 }
 export function compactPluginSkillPayload(targetRoot) {
     const skillsDir = join(targetRoot, 'skills');
@@ -1628,6 +1638,19 @@ export function compactPluginSkillPayload(targetRoot) {
     if (!skillEntries) {
         return { compacted, totalBytes, errors };
     }
+    // Validate an existing catalog once, before rewriting any skills. Payloads
+    // without a catalog still receive compact shims without selectors.
+    let catalog;
+    const catalogPath = join(skillsDir, 'map', 'playbooks', 'index.json');
+    if (existsSync(catalogPath)) {
+        try {
+            catalog = loadPlaybookCatalog(skillsDir);
+        }
+        catch (error) {
+            const message = error instanceof Error ? error.message : String(error);
+            return { compacted, totalBytes, errors: [`Failed to read the bundled playbook catalog at ${catalogPath}: ${message}`] };
+        }
+    }
     for (const entry of skillEntries) {
         if (!entry.isDirectory())
             continue;
@@ -1640,7 +1663,7 @@ export function compactPluginSkillPayload(targetRoot) {
             const archivedSkillDir = join(fullBodiesDir, entry.name);
             rmSync(archivedSkillDir, { recursive: true, force: true });
             cpSync(skillDir, archivedSkillDir, { recursive: true, force: true });
-            const shim = renderCompactPluginSkillShim(entry.name, content);
+            const shim = renderCompactPluginSkillShim(entry.name, content, renderCompactPlaybookSelector(catalog, entry.name));
             writeFileSync(skillPath, shim);
             totalBytes += Buffer.byteLength(shim, 'utf-8');
             compacted += 1;
