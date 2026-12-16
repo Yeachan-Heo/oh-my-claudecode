@@ -157,6 +157,20 @@ describe('role Bash guard (pre-tool-enforcer.mjs)', () => {
     expect(logRows()[0]).toMatchObject({ decision: 'allow' });
   });
 
+  it('deny: the Allowed list leaves out the commands that OMC_BASH_INTERCEPT refuses', () => {
+    const allowedNames = (result: ReturnType<typeof runHook>) => {
+      const reason = parseOutput(result)?.hookSpecificOutput?.permissionDecisionReason as string;
+      return (reason.match(/read-only commands \(([^)]*)\)/)?.[1] ?? '').split(', ');
+    };
+    const withoutRule = allowedNames(callBash('rm x', EXPLORE, { OMC_BASH_INTERCEPT: undefined }));
+    expect(withoutRule).toEqual(expect.arrayContaining(['cat', 'head', 'tail', 'grep']));
+    const withCat = allowedNames(callBash('rm x', EXPLORE, { OMC_BASH_INTERCEPT: 'cat' }));
+    expect(withCat).not.toEqual(expect.arrayContaining(['cat']));
+    expect(withCat).not.toEqual(expect.arrayContaining(['head']));
+    expect(withCat).not.toEqual(expect.arrayContaining(['tail']));
+    expect(withCat).toEqual(expect.arrayContaining(['grep', 'ls']));
+  });
+
   it('deny: a role outside the default map is not guarded', () => {
     expect(verdictOf(callBash('rm -rf x', 'oh-my-claudecode:executor'))).toBe('allow');
   });
