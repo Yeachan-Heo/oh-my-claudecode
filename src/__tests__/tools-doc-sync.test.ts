@@ -1,6 +1,6 @@
 /**
  * docs/TOOLS.md against the standalone MCP registry: the tool headings are the
- * registered tools, the tool count sentence matches the registry, and every
+ * registered tools, the task-list sentence matches the registry, and every
  * OMC_DISABLE_TOOLS group is listed in the disabling table.
  */
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -35,12 +35,11 @@ describe('docs/TOOLS.md', () => {
     expect(documented).toEqual(registered);
   });
 
-  it('states the registered tool count with and without OMC_TASK_LIST=1', async () => {
-    const byDefault = (await loadRegistry(undefined)).allTools.length;
-    const withTaskList = (await loadRegistry('1')).allTools.length;
-    expect(doc).toContain(
-      `exposes ${byDefault} tools by default and ${withTaskList} when \`OMC_TASK_LIST=1\` is set`,
-    );
+  it('states that OMC_TASK_LIST=1 adds exactly the task-list tool to the default set', async () => {
+    const byDefault = (await loadRegistry(undefined)).allTools.map((t) => t.name);
+    const withTaskList = (await loadRegistry('1')).allTools.map((t) => t.name);
+    expect(doc).toContain('exposes its tools by default, with one more when `OMC_TASK_LIST=1` is set');
+    expect(withTaskList.filter((name) => !byDefault.includes(name))).toEqual(['task_list']);
   });
 
   it('lists every OMC_DISABLE_TOOLS group in the disabling table', () => {

@@ -9,4 +9,3 @@
 import type { PipelineStageAdapter } from "../pipeline-types.js";
 export declare const EXECUTION_COMPLETION_SIGNAL = "PIPELINE_EXECUTION_COMPLETE";
 export declare const executionAdapter: PipelineStageAdapter;
-//# sourceMappingURL=execution-adapter.d.ts.map

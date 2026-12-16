@@ -63,4 +63,3 @@ export declare function classifyAgentSpawn(input: {
  * @returns the classified sender, or null when the text is not a wrapper.
  */
 export declare function parseIncomingAgentWrapper(content: string, sessionId?: string): IncomingAgentMessage | null;
-//# sourceMappingURL=agent-kind.d.ts.map

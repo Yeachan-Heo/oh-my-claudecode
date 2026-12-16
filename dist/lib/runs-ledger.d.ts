@@ -49,4 +49,3 @@ export declare function observeModeStateActivation(omcRoot: string, filePath: st
  * closeout flag computed against the run's notepad.
  */
 export declare function observeModeStateClear(omcRoot: string, filePath: string, previousState: Record<string, unknown> | null): void;
-//# sourceMappingURL=runs-ledger.d.ts.map

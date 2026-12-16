@@ -54,16 +54,17 @@ skill edits or new skills before the lessons evaporate.
    not silently dropped.
 3. **Synthesize**: read the whole transcript, merge duplicates, drop
    unevidenced claims, and rank by how often the lesson would recur.
-   **Filter**: keep a lesson only if it will still hold in six months and would change what a
-   future agent does. Normal proposals target a skill the session used,
-   except for a missed activation (target the skill that
+   **Filter**: keep a
+   lesson only if it will still hold in six months and would change what a
+   future agent does. Normal proposals target a skill the session used;
+   two cases are exceptions: a missed activation (target the skill that
    should have fired, and tune its description) and a new skill proposal
    (when no existing skill fits). Read that skill first and drop what it
    already says clearly. Drop one-offs and drifting details such as
    SHAs, versions, and counts. What a lint, script, or check could enforce
    goes to the structural backlog, not into prose. A lesson that applies
    once is a note; one that applies every session is a skill edit.
-4. **Route each finding**: for each surviving recurring lesson, propose a
+4. **Route each finding**: for each surviving recurring lesson, propose the
    concrete edit -- which skill file, which section, what wording -- or a
    proposal for a new skill via `skillify`. Human-ruling wording stays
    verbatim, attributed to its source (`why` skill's evidence tiers).

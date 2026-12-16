@@ -18,6 +18,7 @@ import {
   shouldApplyRule,
 } from './matcher.js';
 import { parseRuleFrontmatter } from './parser.js';
+import { packContext } from '../context-limit-notice.js';
 import {
   clearInjectedRules,
   loadInjectedRules,
@@ -65,20 +66,25 @@ export function createRulesInjectorHook(workingDirectory: string) {
   }
 
   /**
-   * Process a file path and return rules to inject.
+   * Process a file path and return the rules to inject within maxChars, and the paths of the rules that did not fit.
+   * A rule that does not fit is not marked as injected, so a later tool call can still inject it.
    */
   function processFilePathForRules(
     filePath: string,
-    sessionId: string
-  ): RuleToInject[] {
+    sessionId: string,
+    maxChars: number,
+    measure: (text: string) => number,
+    scheduleCommit: (commit: () => void) => void,
+  ): string {
     const resolved = resolveFilePath(filePath);
-    if (!resolved) return [];
+    if (!resolved) return '';
 
     const projectRoot = findProjectRoot(resolved);
     const cache = getSessionCache(sessionId);
 
     const ruleFileCandidates = findRuleFiles(projectRoot, resolved);
-    const toInject: RuleToInject[] = [];
+    const relativePathOf = (path: string) => (projectRoot ? relative(projectRoot, path) : path);
+    const pending = new Map<string, { rule: RuleToInject; realPath: string }>();
 
     for (const candidate of ruleFileCandidates) {
       if (isDuplicateByRealPath(candidate.realPath, cache.realPaths)) continue;
@@ -99,44 +105,42 @@ export function createRulesInjectorHook(workingDirectory: string) {
         const contentHash = createContentHash(body);
         if (isDuplicateByContentHash(contentHash, cache.contentHashes)) continue;
 
-        const relativePath = projectRoot
-          ? relative(projectRoot, candidate.path)
-          : candidate.path;
-
-        toInject.push({
+        const relativePath = relativePathOf(candidate.path);
+        const rule: RuleToInject = {
           relativePath,
           matchReason,
           content: body,
           distance: candidate.distance,
-        });
-
-        cache.realPaths.add(candidate.realPath);
-        cache.contentHashes.add(contentHash);
+        };
+        // Mirrored rules share a body, but their rendered paths and match headers can differ in size.
+        const previous = pending.get(contentHash);
+        if (previous && measure(formatRule(previous.rule)) <= measure(formatRule(rule))) continue;
+        pending.set(contentHash, { rule, realPath: candidate.realPath });
       } catch {
         // Skip files that can't be read
       }
     }
 
-    if (toInject.length > 0) {
-      // Sort by distance (closest first)
-      toInject.sort((a, b) => a.distance - b.distance);
-      saveInjectedRules(sessionId, cache);
+    const ordered = [...pending].sort((a, b) => a[1].rule.distance - b[1].rule.distance);
+    const entries = ordered.map(([contentHash, { rule, realPath }]) => ({
+      contentHash, path: realPath, block: formatRule(rule),
+    }));
+    const { text, accepted } = packContext(entries, maxChars, measure);
+    if (accepted.length) {
+      scheduleCommit(() => {
+        for (const entry of accepted) {
+          cache.realPaths.add(entry.path);
+          cache.contentHashes.add(entry.contentHash);
+        }
+        saveInjectedRules(sessionId, cache);
+      });
     }
 
-    return toInject;
+    return text;
   }
 
-  /**
-   * Format rules for injection into output.
-   */
-  function formatRulesForInjection(rules: RuleToInject[]): string {
-    if (rules.length === 0) return '';
-
-    let output = '';
-    for (const rule of rules) {
-      output += `\n\n[Rule: ${rule.relativePath}]\n[Match: ${rule.matchReason}]\n${rule.content}`;
-    }
-    return output;
+  function formatRule(rule: RuleToInject): string {
+    return `\n\n[Rule: ${rule.relativePath}]\n[Match: ${rule.matchReason}]\n${rule.content}`;
   }
 
   return {
@@ -146,27 +150,29 @@ export function createRulesInjectorHook(workingDirectory: string) {
     processToolExecution: (
       toolName: string,
       filePath: string,
-      sessionId: string
+      sessionId: string,
+      maxChars: number = Infinity,
+      measure: (text: string) => number = text => text.length,
+      scheduleCommit: (commit: () => void) => void = commit => commit(),
     ): string => {
       if (!TRACKED_TOOLS.includes(toolName.toLowerCase())) {
         return '';
       }
 
-      const rules = processFilePathForRules(filePath, sessionId);
-      return formatRulesForInjection(rules);
+      return processFilePathForRules(filePath, sessionId, maxChars, measure, scheduleCommit);
     },
 
     /**
      * Get rules for a specific file without marking as injected.
      */
-    getRulesForFile: (filePath: string): RuleToInject[] => {
+    getRulesForFile: (filePath: string): (RuleToInject & { realPath: string })[] => {
       const resolved = resolveFilePath(filePath);
       if (!resolved) return [];
 
       const projectRoot = findProjectRoot(resolved);
 
       const ruleFileCandidates = findRuleFiles(projectRoot, resolved);
-      const rules: RuleToInject[] = [];
+      const rules: (RuleToInject & { realPath: string })[] = [];
 
       for (const candidate of ruleFileCandidates) {
         try {
@@ -187,6 +193,7 @@ export function createRulesInjectorHook(workingDirectory: string) {
             : candidate.path;
 
           rules.push({
+            realPath: candidate.realPath,
             relativePath,
             matchReason,
             content: body,

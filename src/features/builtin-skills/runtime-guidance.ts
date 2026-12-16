@@ -42,10 +42,8 @@ function countRun(text: string, index: number, character: string): number {
   return end - index;
 }
 
-function isInWordApostrophe(text: string, index: number): boolean {
-  return text[index] === "'"
-    && /[\p{L}\p{N}_]/u.test(text[index - 1] ?? '')
-    && /[\p{L}\p{N}_]/u.test(text[index + 1] ?? '');
+function isWordCharacter(char: string | undefined): boolean {
+  return char !== undefined && /[\p{L}\p{N}_]/u.test(char);
 }
 
 // Backslash pairs are literal; an odd remainder escapes the next item.
@@ -62,7 +60,11 @@ export function maskInvocationScope(args: string): string {
       if (index < args.length && backslashes % 2 === 1) {
         index += args[index] === '`' ? countRun(args, index, '`') : 1;
       }
-    } else if (quote === '"' || (quote === "'" && !isInWordApostrophe(args, index)) || quote === '`') {
+    } else if (quote === "'" && isWordCharacter(args[index - 1])) {
+      // An apostrophe inside a word (don't, user's) is prose, not a quote.
+      result += args[index++];
+      continue;
+    } else if (quote === '"' || quote === "'" || quote === '`') {
       const delimiterLength = quote === '`' ? countRun(args, index, '`') : 1;
       index += delimiterLength;
       let closed = false;
@@ -74,9 +76,9 @@ export function maskInvocationScope(args: string): string {
             if (quote === '`' && args[index] === '`') index += countRun(args, index, '`');
             else index += 1;
           }
-        } else if (args[index] === quote && !isInWordApostrophe(args, index)) {
+        } else if (args[index] === quote) {
           const runLength = quote === '`' ? countRun(args, index, '`') : 1;
-          if (runLength === delimiterLength) {
+          if (runLength === delimiterLength && !(quote === "'" && isWordCharacter(args[index + 1]))) {
             index += runLength;
             closed = true;
             break;

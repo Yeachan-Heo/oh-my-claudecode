@@ -411,4 +411,3 @@ export const lspTools = [
     lspCodeActionsTool,
     lspCodeActionResolveTool
 ];
-//# sourceMappingURL=lsp-tools.js.map

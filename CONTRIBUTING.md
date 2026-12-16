@@ -65,7 +65,7 @@ Note: The repo has two main branches:
 2. **Understand the build chain** (from `package.json`):
    ```bash
    npm run build
-   # Runs: tsc && build-skill-bridge && build-mcp-server && build:runtime-cli && build:team-server && build:cli
+   # Runs: tsc -p tsconfig.build.json && build-skill-bridge && build-mcp-server && build:runtime-cli && build:team-server && build:cli
    ```
 
    - `tsc` — TypeScript compilation to JavaScript

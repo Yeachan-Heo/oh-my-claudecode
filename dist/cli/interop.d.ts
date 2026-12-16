@@ -27,4 +27,3 @@ export declare function launchInteropSession(cwd?: string): Promise<void>;
 export declare function interopCommand(options?: {
     cwd?: string;
 }): Promise<void>;
-//# sourceMappingURL=interop.d.ts.map

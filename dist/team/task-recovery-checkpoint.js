@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { link, mkdir, open, readFile, readdir, rename, unlink } from 'node:fs/promises';
-import { basename, dirname } from 'node:path';
+import { basename, dirname, resolve } from 'node:path';
 import { TeamPaths, absPath } from './state-paths.js';
 export const MAX_TASK_RECOVERY_CHECKPOINT_BYTES = 64 * 1024;
 function canonicalJson(value) {
@@ -210,12 +210,34 @@ export async function publishTaskRecoveryCheckpoint(input, cwd, access) {
     });
     return lock.ok ? lock.value : { ok: false, error: 'claim_conflict' };
 }
+/**
+ * A recovery adoption gives the replacement a new claim token, so until the replacement publishes its own
+ * checkpoint the task's latest checkpoint is the one the adoption resumed from. Used only while the claim is
+ * still the adoption's (an ordinary claim clears recovery_adoption) and only for that task's checkpoint
+ * whose sequence and hash match the adoption record; anything else stays missing or stale.
+ */
+async function selectAdoptedTaskRecoveryCheckpoint(teamName, task, cwd) {
+    const adoption = task.recovery_adoption;
+    if (!adoption || task.owner !== adoption.replacement_worker || task.claim?.owner !== task.owner) {
+        return { ok: false, error: 'missing' };
+    }
+    const taskCheckpoints = dirname(absPath(cwd, TeamPaths.checkpoints(teamName, task.id, 'adopted')));
+    if (dirname(dirname(resolve(adoption.checkpoint_path))) !== resolve(taskCheckpoints))
+        return { ok: false, error: 'stale' };
+    const checkpoint = await readCheckpoint(adoption.checkpoint_path);
+    if (!checkpoint)
+        return { ok: false, error: existsSync(adoption.checkpoint_path) ? 'malformed' : 'missing' };
+    if (checkpoint.team_name !== teamName || checkpoint.task_id !== task.id || checkpoint.sequence !== adoption.continuation_sequence
+        || checkpoint.resume_payload_hash !== adoption.checkpoint_hash)
+        return { ok: false, error: 'stale' };
+    return { ok: true, checkpoint, path: adoption.checkpoint_path };
+}
 export async function selectTaskRecoveryCheckpoint(teamName, task, cwd) {
     if (!task.owner || !task.claim)
         return { ok: false, error: 'stale' };
     const root = absPath(cwd, TeamPaths.checkpoints(teamName, task.id, taskRecoveryClaimTokenHash(task.claim.token)));
     if (!existsSync(root))
-        return { ok: false, error: 'missing' };
+        return selectAdoptedTaskRecoveryCheckpoint(teamName, task, cwd);
     let names;
     try {
         names = await readdir(root);
@@ -224,8 +246,13 @@ export async function selectTaskRecoveryCheckpoint(teamName, task, cwd) {
         return { ok: false, error: 'malformed' };
     }
     const paths = names.filter((name) => /^\d+\.json$/.test(name)).map((name) => `${root}/${name}`);
-    if (paths.length === 0)
-        return { ok: false, error: 'missing' };
+    if (paths.length === 0) {
+        // A surviving latest.json receipt proves this claim published a checkpoint that is now lost: falling back to
+        // the older adoption checkpoint would silently rewind progress, so only a claim with no receipt may fall back.
+        return names.some((name) => name.startsWith('latest.json'))
+            ? { ok: false, error: 'missing' }
+            : selectAdoptedTaskRecoveryCheckpoint(teamName, task, cwd);
+    }
     const parsed = await Promise.all(paths.map(async (path) => ({ path, checkpoint: await readCheckpoint(path) })));
     if (parsed.some(({ checkpoint }) => !checkpoint))
         return { ok: false, error: 'malformed' };
@@ -247,4 +274,3 @@ export async function readTaskRecoveryCheckpoint(path) {
     const checkpoint = await readCheckpoint(path);
     return checkpoint ? { ok: true, checkpoint, path } : { ok: false, error: existsSync(path) ? 'malformed' : 'missing' };
 }
-//# sourceMappingURL=task-recovery-checkpoint.js.map
