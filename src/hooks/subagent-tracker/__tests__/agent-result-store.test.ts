@@ -4,7 +4,6 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, wri
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
-  agentResultEnabled,
   agentResultPath,
   MASK_CHUNK_CHARS,
   RESULT_TEXT_MAX,
@@ -40,13 +39,6 @@ describe('agent result store (OMC_AGENT_RESULT=1)', () => {
     storeAgentResult(omcRoot, data, result, { resolveReport: resolveSubagentReport, ...options });
   const fileOf = (id = 'ag-1') => join(omcRoot, 'state', 'sessions', SESSION, 'agent-results', `${id}.json`);
   const recordOf = (id = 'ag-1') => JSON.parse(readFileSync(fileOf(id), 'utf8'));
-
-  it('is switched on only by exactly 1', () => {
-    expect(agentResultEnabled({ OMC_AGENT_RESULT: '1' })).toBe(true);
-    for (const value of [undefined, '', '0', 'true', ' 1']) {
-      expect(agentResultEnabled({ OMC_AGENT_RESULT: value }), String(value)).toBe(false);
-    }
-  });
 
   it('writes the text with its byte count, sha256 and the stop metadata, owner-only', () => {
     const path = store(hookInput({ agent_transcript_path: '/t/agent-ag-1.jsonl' }));

@@ -12,6 +12,7 @@ import { agentResultTool } from '../agent-result-tools.js';
 
 const SAVED_SWITCH = process.env.OMC_AGENT_RESULT;
 const SAVED_SESSION = process.env.CLAUDE_CODE_SESSION_ID;
+const SAVED_HOME = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE };
 
 type ToolReply = { content: Array<{ type: 'text'; text: string }>; isError?: boolean };
 const call = (args: Record<string, unknown>) => agentResultTool.handler(args) as Promise<ToolReply>;
@@ -22,6 +23,9 @@ describe('agent_result reads', () => {
 
   beforeEach(() => {
     base = mkdtempSync(join(tmpdir(), 'agent-result-tool-'));
+    // A directory outside git resolves its state under the home directory, so the home is the project here.
+    process.env.HOME = base;
+    process.env.USERPROFILE = base;
     omcRoot = join(base, '.omc');
     vi.spyOn(process, 'cwd').mockReturnValue(base);
     delete process.env.CLAUDE_CODE_SESSION_ID;
@@ -32,6 +36,10 @@ describe('agent_result reads', () => {
     rmSync(base, { recursive: true, force: true });
     if (SAVED_SESSION === undefined) delete process.env.CLAUDE_CODE_SESSION_ID;
     else process.env.CLAUDE_CODE_SESSION_ID = SAVED_SESSION;
+    if (SAVED_HOME.HOME === undefined) delete process.env.HOME;
+    else process.env.HOME = SAVED_HOME.HOME;
+    if (SAVED_HOME.USERPROFILE === undefined) delete process.env.USERPROFILE;
+    else process.env.USERPROFILE = SAVED_HOME.USERPROFILE;
   });
 
   // Saves a result the way the SubagentStop hook does, so the tool reads what the hook writes.

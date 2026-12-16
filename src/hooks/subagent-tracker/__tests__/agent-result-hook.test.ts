@@ -14,17 +14,17 @@ const SCRIPT = join(REPO, 'scripts', 'subagent-tracker.mjs');
 const SESSION = 'sess-agent-result-hook';
 
 describe('subagent-tracker hook: saved agent result', () => {
+  // A directory outside git keeps its state under the home directory, so the home and the project are one directory.
   let home: string;
   let cwd: string;
 
   beforeEach(() => {
-    home = mkdtempSync(join(tmpdir(), 'agent-result-hook-home-'));
-    cwd = mkdtempSync(join(tmpdir(), 'agent-result-hook-cwd-'));
+    home = mkdtempSync(join(tmpdir(), 'agent-result-hook-'));
+    cwd = home;
   });
 
   afterEach(() => {
     rmSync(home, { recursive: true, force: true });
-    rmSync(cwd, { recursive: true, force: true });
   });
 
   function run(action: 'start' | 'stop', payload: Record<string, unknown>, env: Record<string, string> = {}) {

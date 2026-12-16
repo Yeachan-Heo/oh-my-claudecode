@@ -13,6 +13,8 @@ const DAY_MS = 24 * 3600 * 1000;
 const SAVED = {
   switch: process.env.OMC_AGENT_RESULT,
   days: process.env.OMC_AGENT_RESULT_RETENTION_DAYS,
+  home: process.env.HOME,
+  userProfile: process.env.USERPROFILE,
 };
 
 describe('saved agent results: retention at SessionEnd', () => {
@@ -21,6 +23,9 @@ describe('saved agent results: retention at SessionEnd', () => {
 
   beforeEach(() => {
     base = mkdtempSync(join(tmpdir(), 'agent-result-retention-'));
+    // A directory outside git resolves its state under the home directory, so the home is the project here.
+    process.env.HOME = base;
+    process.env.USERPROFILE = base;
     omc = join(base, '.omc');
     mkdirSync(join(omc, 'state', 'sessions'), { recursive: true });
     process.env.OMC_AGENT_RESULT = '1';
@@ -33,6 +38,10 @@ describe('saved agent results: retention at SessionEnd', () => {
     else process.env.OMC_AGENT_RESULT = SAVED.switch;
     if (SAVED.days === undefined) delete process.env.OMC_AGENT_RESULT_RETENTION_DAYS;
     else process.env.OMC_AGENT_RESULT_RETENTION_DAYS = SAVED.days;
+    if (SAVED.home === undefined) delete process.env.HOME;
+    else process.env.HOME = SAVED.home;
+    if (SAVED.userProfile === undefined) delete process.env.USERPROFILE;
+    else process.env.USERPROFILE = SAVED.userProfile;
   });
 
   // Writes a saved result whose modification time is `ageDays` days old.

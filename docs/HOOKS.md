@@ -276,6 +276,8 @@ With `OMC_JEV_POOL=1`, `subagent-tracker.mjs stop` also releases the agent-pool 
 
 With `OMC_SUBAGENT_STOP_GATE=1`, the tracker holds back the stop of an OMC agent (`oh-my-claudecode:<role>`) whose final report is empty, shorter than 40 characters, or, for the eight roles with a final-response contract, lacks the section that contract requires. The hook returns `{"continue":true,"decision":"block","reason":...}` and the agent is not marked completed. Each agent is held back at most 3 times; the fourth stop completes it. A report starting with `SUCCESS` or `FAILED:` passes the section check. Abnormal terminations, host agent types, and stops without a tracked agent entry pass.
 
+With `OMC_AGENT_RESULT=1`, a stop that is not blocked saves the full final report of the agent to `state/sessions/<session>/agent-results/<agent_id>.json` (mode 0600). The text is the handback report when the agent recorded one, else `last_assistant_message`; it is masked for secrets in chunks under 1.5 seconds and cut at 200000 characters, and `truncated` is set when a part was not kept. The path is named in the hook's `systemMessage`, and the file is written after the answer is printed. The `agent_result` tool reads it. At `SessionEnd`, results older than `OMC_AGENT_RESULT_RETENTION_DAYS` (default 14; 0 keeps them all) are removed.
+
 ### PreCompact
 
 Fires immediately before context compaction.
