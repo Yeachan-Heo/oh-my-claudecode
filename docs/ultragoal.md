@@ -10,7 +10,7 @@ snapshot JSON to share back for ledger reconciliation.
 
 - **It is**: a small filesystem state machine for breaking a brief into
   ordered stories, recording attempts/checkpoints, and gating final
-  completion behind `ai-slop-cleaner` + verification + `$code-review`
+  completion behind `ai-slop-cleaner` + verification + final review
   evidence.
 - **It isn't**: a way for a shell command to mutate Claude Code `/goal`
   state. Claude `/goal` is a session-scoped, model-facing directive (it
@@ -76,7 +76,8 @@ the directive a "condition"). `cleared` is treated as `cancelled`.
 
 The final completion of an ultragoal run is mandatory-gated. The model
 must run `ai-slop-cleaner` on changed files (even when it is a no-op),
-rerun verification, then run `$code-review`, and finally pass
+rerun verification, then run the code-reviewer agent (`recommendation`) and the
+architect agent (`architectStatus`), and finally pass
 `--quality-gate-json` with this shape:
 
 ```json
