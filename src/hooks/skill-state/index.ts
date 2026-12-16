@@ -47,8 +47,7 @@ import {
   writeModeState,
 } from '../../lib/mode-state-io.js';
 import {
-  resolveStatePath,
-  resolveSessionStatePath,
+  resolveSessionStatePaths,
 } from '../../lib/worktree-paths.js';
 import { readTrackingState, getStaleAgents } from '../subagent-tracker/index.js';
 
@@ -569,7 +568,7 @@ export function writeSkillActiveStateCopies(
   sessionId?: string,
   options?: WriteSkillActiveStateCopiesOptions,
 ): boolean {
-  const rootPath = resolveStatePath('skill-active', directory);
+  const rootPath = resolveSessionStatePaths('skill-active', undefined, directory).legacy;
 
   // Root defaults to the same payload as session. Explicit `null` deletes root.
   const rootState: SkillActiveStateV2 | null =
@@ -587,7 +586,7 @@ export function writeSkillActiveStateCopies(
   const writeSessionState = (): boolean => {
     if (!sessionId) return true;
     if (isEmptyV2(nextState)) {
-      return clearOwnedFile(resolveSessionStatePath(SKILL_ACTIVE_STATE_MODE, sessionId, directory));
+      return clearOwnedFile(resolveSessionStatePaths(SKILL_ACTIVE_STATE_MODE, sessionId, directory).sessionScoped);
     }
     return writeModeState(
       SKILL_ACTIVE_STATE_MODE,
