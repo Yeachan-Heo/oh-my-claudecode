@@ -4,6 +4,7 @@
 // with it. Lines are cut as the task list answer cuts them (renderList).
 
 import { MAIN, hookEnv, listPath, readList } from './jev-task-list.mjs';
+import { readSessionModel, sessionDirFor } from './model-overlay.mjs';
 import { readMarks, updateMarks } from './task-list-marks.mjs';
 
 export const STOP_REMINDERS_MAX = 3;
@@ -33,13 +34,43 @@ const EAGER_NOTE = '[OMC TASK LIST] This looks like multi-step work. Before the 
   + 'items=[{"content":"Read the auth module","status":"in_progress","note":"find the entry points"},{"content":"Refactor","status":"pending"},'
   + '{"content":"Add tests","status":"pending"}]. One task = one checkable result. Mark done:[n] right after each task. '
   + 'Skip the list for a one-step request.';
+const hostNote = (tool) => `[OMC TASK LIST] This looks like multi-step work. Before the first edit, track each step with the ${tool} tool: `
+  + 'one task = one checkable result. Mark each task done right after it. Skip the list for a one-step request.';
 
-// The start notice for the first prompt of a session (OMC_TASK_LIST_EAGER=1): it names no mode (keywords 0), is not in plan mode, the task-list
-// group is not disabled, the prompt does not end with a question or an exclamation mark, the session has no list and no mark of the notice.
+// Newest version of each family that has the host's task tools by default (cc/tools-reference.md:646), times 100: that version and older ones.
+const DEFAULT_TASK_TOOLS_NEWEST = { opus: 407, sonnet: 406, haiku: 405 };
+
+// Whether a model id names one of the models that have the task tools by default. An alias or an unknown id is not counted.
+export function hasDefaultTaskTools(model) {
+  const id = String(model ?? '').toLowerCase();
+  const after = /(opus|sonnet|haiku)-(\d{1,2})(?!\d)(?:-(\d{1,2})(?!\d))?/.exec(id);
+  const before = /claude-(\d)(?:-(\d))?-(opus|sonnet|haiku)(?![a-z])/.exec(id);
+  let family;
+  let version;
+  if (after) {
+    family = after[1];
+    version = Number(after[2]) * 100 + Number(after[3] ?? 0);
+  } else if (before) {
+    family = before[3];
+    version = Number(before[1]) * 100 + Number(before[2] ?? 0);
+  } else {
+    return false;
+  }
+  return version <= DEFAULT_TASK_TOOLS_NEWEST[family];
+}
+
+// The start notice for the first prompt of a session. Two modes, both needing no keyword (keywords 0), no plan mode, the task-list group not
+// disabled, a prompt that does not end with a question or an exclamation mark, no list yet and no mark of the notice:
+// - OMC_TASK_LIST=1 and OMC_TASK_LIST_EAGER=1: the notice sends the plan to task_list.
+// - OMC_TASK_LIST_EAGER=native: the notice names the host's task tool (TaskCreate, or TodoWrite when CLAUDE_CODE_ENABLE_TASKS=0). It is given
+//   only when CLAUDE_CODE_ENABLE_TODO_TOOLS=1 or the session model (SessionStart record) has the task tools by default. With OMC_TASK_LIST=1
+//   the notice names task_list in this mode too.
 // text is the notice (empty when none); commit() writes the mark, so the notice is printed once per session. Fail-open: an error gives no notice.
-export async function promptNotes(data, prompt, { keywords }, env = process.env) {
+export async function promptNotes(data, prompt, { keywords, omcRoot }, env = process.env) {
   try {
-    if (env.OMC_TASK_LIST_EAGER !== '1' || keywords !== 0 || data?.permission_mode === 'plan') return NO_NOTE;
+    const mode = env.OMC_TASK_LIST_EAGER;
+    const taskList = env.OMC_TASK_LIST === '1';
+    if (keywords !== 0 || data?.permission_mode === 'plan' || (mode !== 'native' && !(mode === '1' && taskList))) return NO_NOTE;
     const disabled = String(env.OMC_DISABLE_TOOLS || '').split(',').map((s) => s.trim().toLowerCase());
     if (disabled.includes('task-list') || /[?!]$/.test(String(prompt ?? '').trim())) return NO_NOTE;
     const logEnv = await hookEnv(data, env);
@@ -47,8 +78,15 @@ export async function promptNotes(data, prompt, { keywords }, env = process.env)
     // listPath is null for a session id that is not safe: no notice then, since its mark could not be saved.
     if (!listPath(sessionId, MAIN, logEnv) || readList(sessionId, MAIN, logEnv) !== null) return NO_NOTE;
     if (readMarks(sessionId, logEnv).eager !== undefined) return NO_NOTE;
+    let text = EAGER_NOTE;
+    if (!taskList) {
+      const hostTool = env.CLAUDE_CODE_ENABLE_TASKS === '0' ? 'TodoWrite' : 'TaskCreate';
+      const modelHasTools = hasDefaultTaskTools(readSessionModel(sessionDirFor(omcRoot, sessionId)));
+      if (env.CLAUDE_CODE_ENABLE_TODO_TOOLS !== '1' && !modelHasTools) return NO_NOTE;
+      text = hostNote(hostTool);
+    }
     return {
-      text: `${EAGER_NOTE}\n\n`,
+      text: `${text}\n\n`,
       commit() { updateMarks(sessionId, logEnv, (marks) => ({ ...marks, eager: Date.now() })); },
     };
   } catch {

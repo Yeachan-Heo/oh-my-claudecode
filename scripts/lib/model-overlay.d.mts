@@ -40,6 +40,8 @@ export function resolveStartModel(data: unknown, stateDir: string, fallbackModel
 export function readHostModel(stateDir: string, pid: number): string;
 export function writeHostModel(stateDir: string, pid: number, model: string): void;
 export function writeSessionModel(sessionDir: string, model: string): void;
+export function readSessionModel(sessionDir: string | null): string;
+export function recordsSessionModel(): boolean;
 export function rememberAgentCallModel(sessionDir: string, agentType: string, model: string, now?: number): void;
 export function subagentOverlay(args: {
   sessionDir: string;

@@ -32,6 +32,8 @@ function makeFixture(): Fixture {
   created.push(dir);
   const project = join(dir, 'project');
   mkdirSync(project, { recursive: true });
+  // SessionStart keeps its state under a project it recognizes as a workspace: a git repository.
+  execFileSync('git', ['init'], { cwd: project, stdio: 'pipe' });
   return { project, home: join(dir, 'home'), logs: join(dir, 'logs') };
 }
 
