@@ -101,4 +101,14 @@ describe('hook process budget (hooks/hooks.json through scripts/run.cjs)', () =>
   it('pins node processes per hook event on Windows', () => {
     expect(nodeProcessesPerEvent('win32')).toEqual(EXPECTED_WINDOWS);
   });
+
+  it('registers only the state-checkpoint script on PreCompact', () => {
+    // Claude Code discards PreCompact systemMessage/continue and feeds stdout to the summarizer,
+    // so the memory and wiki scripts (which print that JSON) must stay out of this event.
+    const targets = (HOOKS.hooks.PreCompact ?? [])
+      .flatMap(entry => entry.hooks)
+      .map(hook => hook.args?.at(-1)?.replace(`${PLUGIN_ROOT_VAR}/`, ''));
+
+    expect(targets).toEqual(['scripts/pre-compact.mjs']);
+  });
 });
