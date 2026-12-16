@@ -22,7 +22,7 @@ const SHIM_DESCRIPTION_BUDGET = 240;
 // Includes the registered omc- prefixes on plan and review.
 // Raising a limit: change the constant in the same PR that adds the always-on
 // text, and state the new size and the reason in that PR's description.
-const ALWAYS_ON_SKILL_AND_COMMAND_CHARS = 14908;
+const ALWAYS_ON_SKILL_AND_COMMAND_CHARS = 14832;
 const ALWAYS_ON_AGENT_DESCRIPTION_CHARS = 1528;
 
 function shippedSkillNames(): string[] {
@@ -55,6 +55,15 @@ function parseShippedSkillFrontmatter(skillName: string): Record<string, unknown
 function listingEntryLength(name: string, description: unknown): number {
   const text = typeof description === 'string' ? description : '';
   return `oh-my-claudecode:${name}`.length + text.length;
+}
+
+// DEBUG_LISTING=1 prints the name and description length of every listed entry.
+function logListingEntry(kind: 'skill' | 'command', name: string, description: unknown): number {
+  const text = typeof description === 'string' ? description : '';
+  if (process.env.DEBUG_LISTING === '1') {
+    console.log(`DEBUG_LISTING ${kind} ${name} name=${`oh-my-claudecode:${name}`.length} description=${text.length}`);
+  }
+  return listingEntryLength(name, description);
 }
 
 describe('shipped skill frontmatter', () => {
@@ -112,11 +121,11 @@ describe('shipped skill frontmatter', () => {
       const metadata = parseShippedSkillFrontmatter(skillName);
       if (metadata['disable-model-invocation'] === true) continue;
       const registeredName = typeof metadata.name === 'string' && metadata.name ? metadata.name : skillName;
-      skillAndCommandChars += listingEntryLength(registeredName, metadata.description);
+      skillAndCommandChars += logListingEntry('skill', registeredName, metadata.description);
     }
     for (const file of markdownFiles(COMMANDS_DIR)) {
       const metadata = parseMarkdownFrontmatter(join(COMMANDS_DIR, file));
-      skillAndCommandChars += listingEntryLength(file.slice(0, -'.md'.length), metadata.description);
+      skillAndCommandChars += logListingEntry('command', file.slice(0, -'.md'.length), metadata.description);
     }
     expect(skillAndCommandChars, 'skill and command listing characters').toBeLessThanOrEqual(ALWAYS_ON_SKILL_AND_COMMAND_CHARS);
 
