@@ -6,7 +6,7 @@ import { spawnSync } from 'node:child_process';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createRequire } from 'node:module';
-import { makeTmp, writeProfile } from './_helpers.mjs';
+import { makeTmp } from './_helpers.mjs';
 
 const require = createRequire(import.meta.url);
 const GUARD = join(process.cwd(), 'scripts', 'provider', 'provider-bash-guard.cjs');
