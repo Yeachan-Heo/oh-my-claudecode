@@ -358,6 +358,53 @@ describe('task list: the verifier answers a list call with the list', () => {
   });
 });
 
+describe('task list: a call the list does not take is not applied, and the answer says why', () => {
+  const outputText = (w) => JSON.parse(w.stdout).hookSpecificOutput?.updatedToolOutput?.[0]?.text;
+  const three = () => [{ content: 'Alpha', status: 'in_progress' }, { content: 'Beta', status: 'pending' }, { content: 'Gamma', status: 'pending' }];
+
+  it('a done number beyond the list refuses the call: the list and its counter stay, and the answer names the reason and the list', async () => {
+    const sid = session();
+    await hook('post-tool-verifier.mjs', postToolUse(sid, LIST_TOOL, { items: three() }));
+    const before = listOf(sid, 'main');
+    const w = await hook('post-tool-verifier.mjs', postToolUse(sid, LIST_TOOL, { done: [7] }));
+    const after = listOf(sid, 'main');
+    expect(after.updates).toBe(before.updates);
+    expect(statuses(after.items)).toBe(statuses(before.items));
+    const text = outputText(w);
+    expect(text.startsWith('Not applied: no task 7 (list has 3)')).toBe(true);
+    expect(text).toContain('Tasks 0/3 done');
+  });
+
+  it('one wrong number refuses the whole call: the right number before it is not applied either', async () => {
+    const sid = session();
+    await hook('post-tool-verifier.mjs', postToolUse(sid, LIST_TOOL, { items: three() }));
+    const w = await hook('post-tool-verifier.mjs', postToolUse(sid, LIST_TOOL, { done: [1, 7] }));
+    expect(listOf(sid, 'main').items[0].status).toBe('in_progress');
+    expect(outputText(w).startsWith('Not applied: no task 7 (list has 3)')).toBe(true);
+  });
+
+  it('a change before any list is sent is refused, and no list file is written', async () => {
+    const sid = session();
+    const w = await hook('post-tool-verifier.mjs', postToolUse(sid, LIST_TOOL, { advance: true }));
+    expect(outputText(w)).toBe('Not applied: no list yet, send items first');
+    expect(existsSync(listFile(sid, 'main'))).toBe(false);
+  });
+
+  it('a start beyond the list is refused the same way', () => {
+    expect(L.updateRejection(three(), { start: 4 })).toBe('no task 4 (list has 3)');
+    expect(L.updateRejection([], { done: [1] })).toBe('no list yet, send items first');
+    expect(L.updateRejection(three(), { done: [1, 3], start: 2 })).toBeNull();
+  });
+
+  it('the host plan tool keeps the lenient rules: the right number is applied, the wrong one is skipped, and its output is not replaced', async () => {
+    const sid = session();
+    await hook('post-tool-verifier.mjs', postToolUse(sid, 'mcp__ccd_turn__update_plan', { items: three() }));
+    const w = await hook('post-tool-verifier.mjs', postToolUse(sid, 'mcp__ccd_turn__update_plan', { done: [1, 7] }));
+    expect(listOf(sid, 'main').items[0].status).toBe('completed');
+    expect(JSON.parse(w.stdout).hookSpecificOutput?.updatedToolOutput).toBeUndefined();
+  });
+});
+
 describe('task list: rendering of the list', () => {
   it('no task in progress is written as none, and a list without open tasks as completed', () => {
     expect(L.renderList({ items: [{ content: 'Alpha', status: 'pending' }, { content: 'Beta', status: 'completed' }] })).toBe('Tasks 1/2 done. In progress: none\nPending: 1. Alpha');
