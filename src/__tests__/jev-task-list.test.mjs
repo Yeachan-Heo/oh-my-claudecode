@@ -1886,8 +1886,15 @@ describe('task list: a task named by its text in done, start and drop', () => {
     await stan(sid, LIST_TOOL, { items: [{ content: 'Apply fix', status: 'in_progress' }, { content: 'Run tests', status: 'pending' }, { content: 'Third', status: 'pending' }] });
     await stan(sid, LIST_TOOL, { start: 'Run tests' });
     expect(statuses(listOf(sid, 'main').items)).toBe('pending,in_progress,pending');
+    // no task left in progress: the first pending task starts, as it does after a drop by number
     await stan(sid, LIST_TOOL, { drop: ['Run tests'] });
-    expect(statuses(listOf(sid, 'main').items)).toBe('pending,abandoned,in_progress');
+    const byText = statuses(listOf(sid, 'main').items);
+    expect(byText).toBe('in_progress,abandoned,pending');
+    const byNumber = session();
+    await stan(byNumber, LIST_TOOL, { items: [{ content: 'Apply fix', status: 'in_progress' }, { content: 'Run tests', status: 'pending' }, { content: 'Third', status: 'pending' }] });
+    await stan(byNumber, LIST_TOOL, { start: 2 });
+    await stan(byNumber, LIST_TOOL, { drop: [2] });
+    expect(statuses(listOf(byNumber, 'main').items)).toBe(byText);
   });
 
   it('update_plan keeps its numbers: a text in done changes nothing', async () => {

@@ -44,6 +44,18 @@ const taskListPositive = (value: unknown): boolean => {
   return Number.isInteger(n) && (n as number) >= 1 && (n as number) <= TASK_LIST_MAX;
 };
 
+// A task named by its text (done, drop, start) is a non-blank text of at most TASK_LIST_TEXT_MAX characters that is not digits: digits are a task
+// number or nothing. The length is checked before the text is trimmed or matched. The hook matches the text to one task of the list (applyUpdate).
+const taskListAddress = (value: unknown): boolean => {
+  if (typeof value !== 'string' || value.length > TASK_LIST_TEXT_MAX) return false;
+  const text = value.trim();
+  return text !== '' && !/^\d+$/.test(text);
+};
+
+const taskListRef = (value: unknown): boolean => taskListPositive(value) || taskListAddress(value);
+
+const taskListRefSchema = z.union([z.number().int().min(1).max(TASK_LIST_MAX), z.string().max(TASK_LIST_TEXT_MAX)]);
+
 const taskListSchema = {
   items: z.array(z.object({
     content: z.string().max(TASK_LIST_TEXT_MAX).describe('One checkable result'),
@@ -51,9 +63,9 @@ const taskListSchema = {
     note: z.string().max(TASK_LIST_TEXT_MAX).optional().describe('Task in progress: 1-2 sentences, what you are doing now and why'),
   })).optional().describe('The whole list in order; replaces the previous one'),
   advance: z.boolean().optional().describe('Complete the task in progress and start the next pending one'),
-  done: z.array(z.number().int().min(1).max(TASK_LIST_MAX)).max(TASK_LIST_MAX).optional().describe('1-based numbers of tasks to mark completed'),
-  drop: z.array(z.number().int().min(1).max(TASK_LIST_MAX)).max(TASK_LIST_MAX).optional().describe('1-based numbers of tasks to mark abandoned'),
-  start: z.number().int().min(1).max(TASK_LIST_MAX).optional().describe('1-based number of the task to mark in_progress'),
+  done: z.array(taskListRefSchema).max(TASK_LIST_MAX).optional().describe('Tasks to mark completed: 1-based numbers, or the text of the task'),
+  drop: z.array(taskListRefSchema).max(TASK_LIST_MAX).optional().describe('Tasks to mark abandoned: 1-based numbers, or the text of the task'),
+  start: taskListRefSchema.optional().describe('Task to mark in_progress: a 1-based number, or the text of the task'),
 };
 
 type TaskListItem = { content?: unknown; status?: unknown; note?: unknown };
@@ -81,10 +93,10 @@ export const taskListTool = {
       return fail('items: 1-50 tasks, each with a non-empty content, a status pending, in_progress, completed or abandoned, and a note that, when present, is a string of at most 2000 characters (content too).');
     }
     const done = input.done === undefined ? undefined : taskListArray(input.done);
-    if (input.done !== undefined && (!done || done.length > TASK_LIST_MAX || !done.every(taskListPositive))) return fail('done: a list of at most 50 task numbers, each from 1 to 50.');
+    if (input.done !== undefined && (!done || done.length > TASK_LIST_MAX || !done.every(taskListRef))) return fail('done: a list of at most 50 entries, each a task number from 1 to 50 or the text of a task (at most 2000 characters).');
     const drop = input.drop === undefined ? undefined : taskListArray(input.drop);
-    if (input.drop !== undefined && (!drop || drop.length > TASK_LIST_MAX || !drop.every(taskListPositive))) return fail('drop: a list of at most 50 task numbers, each from 1 to 50.');
-    if (input.start !== undefined && !taskListPositive(input.start)) return fail('start: a task number from 1 to 50.');
+    if (input.drop !== undefined && (!drop || drop.length > TASK_LIST_MAX || !drop.every(taskListRef))) return fail('drop: a list of at most 50 entries, each a task number from 1 to 50 or the text of a task (at most 2000 characters).');
+    if (input.start !== undefined && !taskListRef(input.start)) return fail('start: a task number from 1 to 50, or the text of a task (at most 2000 characters).');
     if (input.advance !== undefined && typeof input.advance !== 'boolean') return fail('advance: true or false.');
     if (!items && !done && !drop && input.start === undefined && input.advance !== true) return fail('Send items, or advance, done, drop or start.');
     // the saved list starts its first pending task when none is in progress, so that is the task named here
