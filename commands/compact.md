@@ -19,7 +19,7 @@ $ARGUMENTS
 ```
 
 3. Tell the user to run Claude Code's built-in bare `/compact` command directly. If the note above is non-empty, tell them to include it with `/compact`.
-4. Before handing off, remind the user that Claude Code's normal `PreCompact` lifecycle should run OMC's existing pre-compact hooks (`pre-compact`, project memory, and wiki preservation) when the native compaction occurs.
+4. Before handing off, remind the user that Claude Code's normal `PreCompact` lifecycle should run OMC's `pre-compact` state-checkpoint hook when the native compaction occurs, and that OMC's `SessionStart` hook re-injects the project memory summary and wiki index after compaction.
 5. Do not invoke a `compact` skill, do not attempt to call `/compact` on the user's behalf, and do not manually summarize the session.
 
 ## User-facing handoff
