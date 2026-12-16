@@ -100,7 +100,9 @@ describe('task-list start notice', () => {
   it('is not spent by a prompt with a mode keyword', () => {
     const f = makeFixture();
     const sid = 's3';
-    expect(contextOf(prompt(f, sid, 'ralph the auth module'))).not.toContain(NOTICE);
+    const r = contextOf(prompt(f, sid, 'use ralph to fix this in src/app.ts'));
+    expect(r).toContain('[MAGIC KEYWORD: RALPH]');
+    expect(r).not.toContain(NOTICE);
     expect(marksOf(f, sid).eager).toBeUndefined();
   }, SLOW);
 

@@ -2128,6 +2128,19 @@ function resolveConflicts(matches) {
   return resolved;
 }
 
+// Start notice of the task list for a prompt with no mode keyword (scripts/lib/task-list-notes.mjs). Off unless OMC_TASK_LIST=1; the library
+// checks OMC_TASK_LIST_EAGER. A failure gives no notice.
+async function taskListPromptNotes(data, prompt, options) {
+  const none = { text: '', commit() {} };
+  if (process.env.OMC_TASK_LIST !== '1') return none;
+  try {
+    const notes = await import('./lib/task-list-notes.mjs');
+    return await notes.promptNotes(data, prompt, options, process.env);
+  } catch {
+    return none;
+  }
+}
+
 /**
  * Create proper hook output with additionalContext (Claude Code hooks API)
  * The 'message' field is NOT a valid hook output - use hookSpecificOutput.additionalContext
@@ -2694,13 +2707,17 @@ async function main() {
     // The keywords reach the rest of the hook: now the skill-trigger application counts.
     if (pendingSkillTriggerApplied) recordJevApplied('skill-trigger', pendingSkillTriggerApplied);
 
+    const listNotes = await taskListPromptNotes(data, prompt, { keywords: resolved.length });
+
     // Nothing left to act on (no keywords, or all opted out) - pass through.
     // Keep this after approved follow-up handling so short post-ralplan
     // prompts like "team" can launch the approved execution path even
     // though generic team keyword auto-detection is disabled.
     if (resolved.length === 0) {
-      console.log(JSON.stringify(taskSizeNotes.length > 0
-        ? createHookOutput(taskSizeNotes.join(''))
+      const notes = [listNotes.text, ...taskSizeNotes].filter(Boolean);
+      if (listNotes.text) listNotes.commit();
+      console.log(JSON.stringify(notes.length > 0
+        ? createHookOutput(notes.join(''))
         : { continue: true, suppressOutput: true }));
       return;
     }
