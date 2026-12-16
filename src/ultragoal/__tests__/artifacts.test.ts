@@ -108,6 +108,23 @@ describe('ultragoal artifacts', () => {
     });
   });
 
+  // Content test, not a behaviour test: it pins the final-gate wording of the handoff text.
+  it.each(['per_story', 'aggregate'] as const)('names the code-reviewer and architect agents in the %s final gate, not $code-review', async (claudeGoalMode) => {
+    await withTempRepo(async (cwd) => {
+      await createUltragoalPlan(cwd, {
+        brief: 'brief',
+        claudeGoalMode,
+        goals: [{ title: 'Only', objective: 'Complete the only milestone.' }],
+      });
+
+      const started = await startNextUltragoal(cwd);
+      const instruction = buildClaudeGoalInstruction(started.goal!, started.plan);
+      expect(instruction).toContain('code-reviewer agent');
+      expect(instruction).toContain('architect agent');
+      expect(instruction).not.toContain('$code-review');
+    });
+  });
+
   it('targets named goals, preserves attempts on resume, and rejects conflicting or ineligible ids', async () => {
     await withTempRepo(async (cwd) => {
       await createUltragoalPlan(cwd, {
