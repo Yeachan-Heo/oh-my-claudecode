@@ -5,8 +5,9 @@
 // permissions (and the writes outside /tmp, .omc and /dev/null) but lets the test runners and scripts run. The profile
 // 'verify' is weaker than 'readonly' by design; the limits are listed in docs/HOOKS.md.
 //
-// Exports: evaluateRoleBash(command, profile) -> { ok, reason }; parseRoleBashRoles(text) -> Map<agentType, profile>;
-// ROLE_BASH_GUARD_MODES, ROLE_BASH_GUARD_PROFILES, DEFAULT_ROLE_BASH_GUARD_ROLES, READONLY_ALLOWED_SUMMARY, VERIFY_ALLOWED_SUMMARY.
+// Exports: evaluateRoleBash(command, profile) and evaluateRoleToolCall(profile, toolName, toolInput) -> { ok, reason };
+// roleGuardsTool(profile, toolName); roleBashGuardMode(env), roleBashGuardRoles(env) -> Map<agentType, profile>; roleBashAllowedSummary(profile);
+// parseRoleBashRoles(text); ROLE_BASH_GUARD_MODES, ROLE_BASH_GUARD_PROFILES, DEFAULT_ROLE_BASH_GUARD_ROLES.
 
 import { splitSimpleCommands } from './bash-segments.mjs';
 import { devUnwrap, parseGetopt, perlInPlaceFiles, sedInPlaceFiles } from './dev-guard.mjs';
@@ -270,3 +271,38 @@ export function parseRoleBashRoles(text) {
   }
   return roles;
 }
+
+// OMC_ROLE_BASH_GUARD: off (default; any other value too), shadow (rows only), deny (refuses).
+export function roleBashGuardMode(env = process.env) {
+  const value = String(env.OMC_ROLE_BASH_GUARD ?? '').trim();
+  return ROLE_BASH_GUARD_MODES.includes(value) ? value : 'off';
+}
+
+// The role map in force: OMC_ROLE_BASH_GUARD_ROLES when it is set, else the default map.
+export function roleBashGuardRoles(env = process.env) {
+  const text = String(env.OMC_ROLE_BASH_GUARD_ROLES ?? '').trim();
+  return parseRoleBashRoles(text === '' ? DEFAULT_ROLE_BASH_GUARD_ROLES : text);
+}
+
+// Whether a profile judges a tool at all: Bash, Monitor and PowerShell always; the read-only profile also the file writers it refuses.
+export function roleGuardsTool(profile, toolName) {
+  if (toolName === 'Bash' || toolName === 'Monitor' || toolName === 'PowerShell') return true;
+  return profile === 'readonly' && (toolName === 'NotebookEdit' || toolName === 'MultiEdit' || /(^|__)ast_grep_replace$/.test(toolName));
+}
+
+// The verdict on one tool call of a role: { ok, reason }. Bash and Monitor run the command text under the profile. PowerShell is refused
+// in both profiles, because its text is not read. The read-only profile refuses the file writers, and ast_grep_replace unless dryRun is true.
+export function evaluateRoleToolCall(profile, toolName, toolInput) {
+  if (toolName === 'Bash' || toolName === 'Monitor') {
+    return evaluateRoleBash(typeof toolInput?.command === 'string' ? toolInput.command : '', profile);
+  }
+  if (toolName === 'PowerShell') return refuse('PowerShell commands are not read by the role guard');
+  if (profile === 'readonly' && (toolName === 'NotebookEdit' || toolName === 'MultiEdit')) return refuse(`${toolName} writes files`);
+  if (profile === 'readonly' && /(^|__)ast_grep_replace$/.test(toolName) && toolInput?.dryRun === false) {
+    return refuse('ast_grep_replace with dryRun false writes files');
+  }
+  return ALLOW;
+}
+
+// The sentence that names what the profile allows, in a refusal.
+export const roleBashAllowedSummary = (profile) => (profile === 'readonly' ? READONLY_ALLOWED_SUMMARY : VERIFY_ALLOWED_SUMMARY);

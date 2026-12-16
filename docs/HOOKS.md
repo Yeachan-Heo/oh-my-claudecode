@@ -532,6 +532,22 @@ The denial text names the plans directory and asks for a Markdown file there. Th
 
 Limits, all by design. The plans directory is always `<cwd>/.omc/plans/`. The planner agent definition asks for drafts under `.omc/drafts/`, and a plan under a centralized state directory (`OMC_STATE_DIR`) is also written elsewhere; both are denied while the guard is on. When the working directory is a subdirectory of the project, a plan written to the project root's `.omc/plans/` is denied. The guard covers only the four write tools: the planner can still write any file through a `Bash` command, and `agents/planner.md` does not disallow `Bash`. The extension match is exact and case-sensitive (`x.MD` is denied, also as the target of a link). Hard links are not detected, and a change of the filesystem between the check and the write is not covered. `agent_type` must match the list exactly; a user-defined agent has no `oh-my-claudecode:` prefix, so it is guarded only when its exact name is in `OMC_PLANNER_WRITE_GUARD_TYPES`.
 
+#### Role Bash Guard (`pre-tool-enforcer.mjs`)
+
+Opt-in guard for the agents that must not change files. With `OMC_ROLE_BASH_GUARD=shadow` the guard only writes rows to `role-bash-guard.jsonl`; with `deny` it refuses the call. A role is guarded when its `agent_type` is in the role map. The default map gives the `readonly` profile to `analyst`, `architect`, `code-reviewer`, `critic`, `document-specialist`, `explore` and `security-reviewer`, and the `verify` profile to `verifier` and `scientist` (all with the `oh-my-claudecode:` prefix).
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `OMC_ROLE_BASH_GUARD` | `off` | `off` (default, and any value other than the two below), `shadow` (one row per judged call, decision `would-deny` for a refusal) or `deny` (refuses the call). |
+| `OMC_ROLE_BASH_GUARD_ROLES` | the default map | Comma-separated `agent_type=profile` entries (`readonly` or `verify`). When set, it replaces the default map; an entry with another profile name is skipped. |
+| `OMC_JEV_LOG_DIR` | `<state root>/state/jev` | Log directory of `role-bash-guard.jsonl`. |
+
+The `readonly` profile refuses a Bash, Monitor or PowerShell call unless every simple command of the text is on the read-only list (grep, rg, ls, cat, find without its writing options, git with the read-only subcommands, and similar), with no assignment before the command and only the redirections `2>&1`, `2>/dev/null`, `>/dev/null` and `&>/dev/null`. It refuses PowerShell as a whole, and also `NotebookEdit`, `MultiEdit` and `ast_grep_replace` with `dryRun: false`. `python_repl` stays allowed: the bridge refuses `open()` for writing without `OMC_SECURITY=strict` or `OMC_PYTHON_SANDBOX`, and the test `src/tools/python-repl/__tests__/python-sandbox.test.ts` keeps that assumption in the repository.
+
+The `verify` profile is weaker by design: it lets test runners, builds and scripts run. It refuses the commands that write, move, delete or change permissions (`rm`, `mv`, `cp`, `dd`, `truncate`, `chmod`, `chown`, `ln`), `tee` and redirections that write outside `/tmp/`, `.omc/` and `/dev/null`, `sed -i` and `perl -i`, `find` with its writing options, and git subcommands outside the read-only list. It reads the text of `sh -c`, `bash -c`, `zsh -c` and `eval` again, up to three levels deep. It is not a sandbox: a file written under `/tmp/` can be run later, a variable such as `BASH_ENV` or `NODE_OPTIONS` changes how a runner starts, and the commands it lets through (python, node and the test runners) can write any file. PowerShell is refused in this profile too, because its text is not read.
+
+A refused call gets a `[ROLE BASH]` message that names the role, the profile and the reason. A call that the guard cannot read (a syntax error, a substitution, a control construct, a here-document outside python or node) is refused in `deny` mode. An unexpected error in the guard passes the call and writes an `error` row. A call without a listed `agent_type` (the main session) passes without a row. With `OMC_JEV_DENIAL_COUNTER=1` the refusal also goes through the [denial counter](#denial-counter) under the guard name `role-bash-guard`.
+
 #### Team Runtime Variables
 
 One opt-in variable of the team runtime (`src/team/`). It leaves behavior unchanged when unset.

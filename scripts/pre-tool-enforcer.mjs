@@ -33,6 +33,7 @@ import { isJevLogContextEnabled, isJevRowTelemetryEnabled, JEV_ROW_NO_ANSWER, je
 import { denialMarker, denialStateFileName, isDenialSwitchOn, registerDenial } from './lib/jev-denial-counter.mjs';
 import { JEV_POINTS } from './lib/jev-points.mjs';
 import { loadContextText } from './lib/context-text-loader.mjs';
+import { evaluateRoleToolCall, roleBashAllowedSummary, roleBashGuardMode, roleBashGuardRoles, roleGuardsTool } from './lib/role-bash-guard.mjs';
 
 // Inlined from src/config/models.ts — avoids a dist/ import so the hook works
 // before a build and stays consistent with the TypeScript source.
@@ -3108,20 +3109,25 @@ function planWritePathAllowed(filePath, cwd) {
     && planEntryAllowed(walkKernelPath(target, cwd, false), nativePlansDir);
 }
 
-function appendPlanWriteGuardRow(data, toolName, stateDir, row) {
+// One row of a guard's log: <point>.jsonl in OMC_JEV_LOG_DIR or <state dir>/jev.
+function appendGuardLogRow(data, toolName, stateDir, point, row) {
   try {
     const logDir = process.env.OMC_JEV_LOG_DIR || join(stateDir, 'jev');
     mkdirSync(logDir, { recursive: true });
-    const logPath = join(logDir, 'plan-write-guard.jsonl');
+    const logPath = join(logDir, `${point}.jsonl`);
     rotateJevLog(logPath, resolveJevLogMaxBytes(process.env));
     appendRegularFile(logPath, JSON.stringify({
       ts: new Date().toISOString(),
-      point: 'plan-write-guard',
+      point,
       ...jevLogContextOf(data),
       tool_name: toolName,
       ...row,
     }) + '\n');
   } catch { /* logging never breaks the hook */ }
+}
+
+function appendPlanWriteGuardRow(data, toolName, stateDir, row) {
+  appendGuardLogRow(data, toolName, stateDir, 'plan-write-guard', row);
 }
 
 function evaluatePlanWriteGuard(toolName, data, directory, stateDir) {
@@ -3162,6 +3168,40 @@ function evaluatePlanWriteGuard(toolName, data, directory, stateDir) {
       },
     };
   } catch { return null; }
+}
+
+// Opt-in role Bash guard (OMC_ROLE_BASH_GUARD=shadow|deny; roles in OMC_ROLE_BASH_GUARD_ROLES, see role-bash-guard.mjs). A call of a
+// role in the map that the profile judges adds one row to role-bash-guard.jsonl: allow, would-deny (shadow) or deny (deny mode,
+// which refuses the call). Tools the profile does not judge, and calls without a listed agent_type, add no row.
+function evaluateRoleBashGuard(toolName, data, stateDir) {
+  const mode = roleBashGuardMode();
+  if (mode === 'off') return null;
+  const agentType = typeof data?.agent_type === 'string' ? data.agent_type.trim() : '';
+  const profile = agentType ? roleBashGuardRoles().get(agentType) : undefined;
+  if (profile === undefined || !roleGuardsTool(profile, toolName)) return null;
+  const base = { agent_type: agentType.slice(0, 200), profile };
+  try {
+    const verdict = evaluateRoleToolCall(profile, toolName, data.tool_input ?? data.toolInput);
+    if (verdict.ok) {
+      appendGuardLogRow(data, toolName, stateDir, 'role-bash-guard', { ...base, decision: 'allow' });
+      return null;
+    }
+    appendGuardLogRow(data, toolName, stateDir, 'role-bash-guard', { ...base, decision: mode === 'deny' ? 'deny' : 'would-deny', reason: verdict.reason.slice(0, 300) });
+    if (mode !== 'deny') return null;
+    const shell = profile === 'readonly' ? 'a read-only shell' : 'a restricted shell';
+    return {
+      continue: true,
+      hookSpecificOutput: {
+        hookEventName: 'PreToolUse',
+        permissionDecision: 'deny',
+        permissionDecisionReason: `[ROLE BASH] ${agentType} runs with ${shell}: ${verdict.reason}. Allowed: ${roleBashAllowedSummary(profile)}.`,
+      },
+    };
+  } catch (error) {
+    // a failure of the guard passes the call, and the row says so
+    appendGuardLogRow(data, toolName, stateDir, 'role-bash-guard', { ...base, decision: 'error', reason: String(error?.message ?? error).slice(0, 300) });
+    return null;
+  }
 }
 
 async function main() {
@@ -3211,6 +3251,14 @@ async function main() {
         emitPreToolUseOutput(planWriteDeny, data);
         return;
       }
+    }
+
+    // Opt-in role Bash guard (OMC_ROLE_BASH_GUARD): the read-only and verify profiles for the roles in OMC_ROLE_BASH_GUARD_ROLES.
+    const roleBashDeny = evaluateRoleBashGuard(toolName, data, stateDir);
+    if (roleBashDeny) {
+      roleBashDeny.hookSpecificOutput.permissionDecisionReason = denialReasonWithCounter('role-bash-guard', roleBashDeny.hookSpecificOutput.permissionDecisionReason, data, stateDir);
+      emitPreToolUseOutput(roleBashDeny, data);
+      return;
     }
 
     // Opt-in shell checks (OMC_SHELL_CHECKS=1) for Bash and PowerShell commands, and for the file writers whose path field
