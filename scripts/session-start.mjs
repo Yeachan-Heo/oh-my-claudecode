@@ -1040,6 +1040,10 @@ function buildSessionStartAdditionalContext(messages) {
     /\[PROJECT MEMORY\]/,
     /\[NOTEPAD - Priority Context\]/,
     /\[PENDING TASKS DETECTED\]/,
+    /<handoff-context/,
+    /<session-restore kind="plan"/,
+    /<model-overlay/,
+    /<workspace-tree/,
   ];
   const prioritized = [];
   const remaining = [];
