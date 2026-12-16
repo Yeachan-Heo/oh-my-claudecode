@@ -31,7 +31,7 @@
 
 import { lstatSync, realpathSync, statSync } from 'node:fs';
 import { posix } from 'node:path';
-import { tokenizeBash } from './shell-checks.mjs'; // import cycle: tokenizeBash is only called at run time, never while the modules load
+import { tokenizeBash } from './shell-parse.mjs';
 import { DEV_WRAPPERS, wrapperTakesValue } from './shell-wrappers.mjs';
 
 export const DEV_GUARD_CLASS = 'dev-path';
