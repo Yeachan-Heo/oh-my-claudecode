@@ -47,7 +47,7 @@ const EXPECTED_LINUX: Record<string, number> = {
   PostToolUseFailure: 2,
   SubagentStart: 2,
   SubagentStop: 2,
-  PreCompact: 5,
+  PreCompact: 1,
   Stop: 7,
   SessionEnd: 1,
 };
@@ -61,7 +61,7 @@ const EXPECTED_WINDOWS: Record<string, number> = {
   PostToolUseFailure: 3,
   SubagentStart: 3,
   SubagentStop: 3,
-  PreCompact: 7,
+  PreCompact: 1,
   Stop: 9,
   SessionEnd: 1,
 };
