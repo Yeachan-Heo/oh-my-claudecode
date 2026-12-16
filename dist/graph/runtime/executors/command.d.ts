@@ -33,4 +33,3 @@ export declare class CommandNodeExecutor implements NodeExecutor {
     readonly kinds: readonly ExecutableKind[];
     execute(context: NodeExecutionContext): Promise<NodeExecutionOutput>;
 }
-//# sourceMappingURL=command.d.ts.map

@@ -95,3 +95,12 @@ Report the verdict, pinned identity, observation time, changes since the last ob
 `createWatchRun` and `runWatchStep` in `src/features/watch-pr/runner.ts` support a read-only injected reader and clock. Each call reads at most one complete stack. State carries bounded attempts, consecutive-failure backoff advice, a deadline, and head-specific no-checks history. The host owns state storage and the next event. The runner schedules nothing, discards untrusted first-seen history, resets history on new heads or unreadable observations, and terminates a queued stack only after every observed PR is merged.
 
 This is not the full upstream watch runner. A live `gh` reader exists for one explicit capture (`createGhWatchReader`), but PR discovery, automated event delivery, background polling, scheduler, persistent state, and merge action are not provided. The host must cancel a hung reader. The deadline is checked before and after a read and does not interrupt an unresolved promise.
+
+<!-- omc-native-guidance:playbooks:start -->
+## Bundled playbooks
+Catalog: `../map/playbooks/index.json` relative to this skill directory.
+- `--playbook babysit`: read `../map/playbooks/babysit.md` (native owner `babysit`).
+Direct Skill invocations must inspect the invocation arguments. A bare `--playbook ID` or `--playbook=ID` selects exactly one listed recipe. Quoted or escaped flags, backtick spans, and text after a bare `--` remain literal task text.
+Read the selected resource as additional instructions before proceeding. Missing, unknown, conflicting, or wrong-owner selections are errors; do not fall back to the ordinary workflow. Without an explicit selector, keep the ordinary skill behavior.
+Selection does not execute a workflow, change state, grant permissions, or provide approval. Preserve the requested scope and any --review restriction.
+<!-- omc-native-guidance:playbooks:end -->

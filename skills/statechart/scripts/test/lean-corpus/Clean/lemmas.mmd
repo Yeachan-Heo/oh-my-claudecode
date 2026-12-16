@@ -1,0 +1,18 @@
+---
+title: "main - lemmas"
+---
+flowchart TD
+  n0("Every natural number has an even double.<br/>main")
+  n1["Helper for successor doubling.<br/>double_succ"]
+  n2["Doubling a natural number preserves zero.<br/>double_zero"]
+  n0 --> n1
+  n0 --> n2
+  subgraph lg ["Legend"]
+    lg0["Theorem"]
+    lg1["Arrows mean uses"]
+  end
+  classDef target fill:#e8f2ff,stroke:#1680f3,stroke-width:2.5px,color:#0d4ea6
+  classDef note fill:#fafafa,stroke:#d4d4d8,stroke-width:1px,color:#52525b
+  class n0 target
+  class lg0 target
+  class lg1 note

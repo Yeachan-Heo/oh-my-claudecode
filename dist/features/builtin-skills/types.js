@@ -6,4 +6,3 @@
  * Adapted from oh-my-opencode's builtin-skills feature.
  */
 export {};
-//# sourceMappingURL=types.js.map

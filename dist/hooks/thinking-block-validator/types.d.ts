@@ -7,6 +7,7 @@
  */
 /**
  * Message part representing different content types
+ * @deprecated no replacement; removal in the next major
  */
 export interface MessagePart {
     type: string;
@@ -19,6 +20,7 @@ export interface MessagePart {
 }
 /**
  * Message information
+ * @deprecated no replacement; removal in the next major
  */
 export interface MessageInfo {
     id: string;
@@ -28,6 +30,7 @@ export interface MessageInfo {
 }
 /**
  * Message with parts array
+ * @deprecated no replacement; removal in the next major
  */
 export interface MessageWithParts {
     info: MessageInfo;
@@ -35,24 +38,28 @@ export interface MessageWithParts {
 }
 /**
  * Input for messages transform hook
+ * @deprecated no replacement; removal in the next major
  */
 export interface MessagesTransformInput {
     messages: MessageWithParts[];
 }
 /**
  * Output for messages transform hook
+ * @deprecated no replacement; removal in the next major
  */
 export interface MessagesTransformOutput {
     messages: MessageWithParts[];
 }
 /**
  * Hook for transforming messages before API call
+ * @deprecated no replacement; removal in the next major
  */
 export interface MessagesTransformHook {
     "experimental.chat.messages.transform"?: (input: Record<string, never>, output: MessagesTransformOutput) => Promise<void>;
 }
 /**
  * Validation result for a message
+ * @deprecated no replacement; removal in the next major
  */
 export interface ValidationResult {
     /** Whether the message is valid */
@@ -64,4 +71,3 @@ export interface ValidationResult {
     /** Action taken to fix the issue */
     action?: string;
 }
-//# sourceMappingURL=types.d.ts.map

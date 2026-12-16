@@ -11,6 +11,7 @@ import { readFileSync } from 'fs';
 import { join, dirname, basename, resolve, relative, isAbsolute } from 'path';
 import { fileURLToPath } from 'url';
 import { parseFrontmatter } from '../utils/frontmatter.js';
+import { loadStandingPrinciples, stripFrontmatter, unwrapStandingPrinciples } from './standing-principles.js';
 
 import type {
   AgentConfig,
@@ -64,67 +65,52 @@ function getPackageDir(): string {
     // From src/agents/ or dist/agents/ go up to package root
     return join(__dirname, '..', '..');
   } catch {
-    // import.meta.url unavailable — last resort
+    // import.meta.url unavailable in a non-ESM embedding
   }
 
-  // Last resort
-  return process.cwd();
+  throw new Error('Installed package directory unavailable');
 }
 
-/**
- * Strip YAML frontmatter from markdown content.
- */
-export function stripFrontmatter(content: string): string {
-  return parseFrontmatter(content).body.trim();
-}
+export { stripFrontmatter };
 
 /**
- * Load an agent prompt from /agents/{agentName}.md
- * Uses build-time embedded prompts when available (CJS bundles),
- * falls back to runtime file reads (dev/test environments).
- *
- * Security: Validates agent name to prevent path traversal attacks
+ * Load an agent prompt with its canonical lane and every-lane guidance.
+ * Embedded and filesystem prompts share the same composition boundary, and
+ * the marker-aware unwrap keeps the block exactly once whether the body is
+ * raw, projected, or injected by the bundler.
  */
 export function loadAgentPrompt(agentName: string): string {
-  // Security: Validate agent name contains only safe characters (alphanumeric and hyphens)
-  // This prevents path traversal attacks like "../../etc/passwd"
   if (!/^[a-z0-9-]+$/i.test(agentName)) {
     throw new Error(`Invalid agent name: contains disallowed characters`);
   }
 
-  // Prefer build-time embedded prompts (always available in CJS bundles)
-  try {
-    if (typeof __AGENT_PROMPTS__ !== 'undefined' && __AGENT_PROMPTS__ !== null) {
-      const prompt = __AGENT_PROMPTS__[agentName];
-      if (prompt) return prompt;
-    }
-  } catch {
-    // __AGENT_PROMPTS__ not defined — fall through to runtime file read
+  let prompt: string | undefined;
+  if (typeof __AGENT_PROMPTS__ !== 'undefined' && __AGENT_PROMPTS__ !== null
+    && Object.hasOwn(__AGENT_PROMPTS__, agentName)) {
+    prompt = __AGENT_PROMPTS__[agentName];
   }
 
-  // Runtime fallback: read from filesystem (dev/test environments)
-  try {
-    const agentsDir = join(getPackageDir(), 'agents');
-    const agentPath = join(agentsDir, `${agentName}.md`);
-
-    // Security: Verify resolved path is within the agents directory
-    const resolvedPath = resolve(agentPath);
-    const resolvedAgentsDir = resolve(agentsDir);
-    const rel = relative(resolvedAgentsDir, resolvedPath);
-    if (rel.startsWith('..') || isAbsolute(rel)) {
-      throw new Error(`Invalid agent name: path traversal detected`);
+  if (!prompt) {
+    try {
+      const agentsDir = join(getPackageDir(), 'agents');
+      const agentPath = join(agentsDir, `${agentName}.md`);
+      const rel = relative(resolve(agentsDir), resolve(agentPath));
+      if (rel.startsWith('..') || isAbsolute(rel)) {
+        throw new Error(`Invalid agent name: path traversal detected`);
+      }
+      prompt = stripFrontmatter(readFileSync(agentPath, 'utf-8'));
+    } catch (error) {
+      const message = error instanceof Error && error.message.includes('Invalid agent name')
+        ? error.message
+        : 'Agent prompt file not found';
+      console.warn(`[loadAgentPrompt] ${message}`);
+      return `Agent: ${agentName}\n\nPrompt unavailable.`;
     }
-
-    const content = readFileSync(agentPath, 'utf-8');
-    return stripFrontmatter(content);
-  } catch (error) {
-    // Don't leak internal paths in error messages
-    const message = error instanceof Error && error.message.includes('Invalid agent name')
-      ? error.message
-      : 'Agent prompt file not found';
-    console.warn(`[loadAgentPrompt] ${message}`);
-    return `Agent: ${agentName}\n\nPrompt unavailable.`;
   }
+
+  const principles = loadStandingPrinciples(agentName, getPackageDir());
+  const { rest } = unwrapStandingPrinciples(prompt, principles);
+  return rest ? `${principles}\n\n${rest}` : principles;
 }
 
 /**

@@ -21,4 +21,3 @@ export declare function calculateDistance(rulePath: string, currentFile: string,
  * then [$CLAUDE_CONFIG_DIR|~/.claude]/rules.
  */
 export declare function findRuleFiles(projectRoot: string | null, currentFile: string): RuleFileCandidate[];
-//# sourceMappingURL=finder.d.ts.map

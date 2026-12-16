@@ -56,4 +56,3 @@ export declare function renderApiKeyUsageHint(result: UsageResult | null, apiKey
  * resetsAt is shown only when usage exceeds thresholdPercent (default 85).
  */
 export declare function renderCustomBuckets(result: CustomProviderResult, thresholdPercent?: number): string | null;
-//# sourceMappingURL=limits.d.ts.map

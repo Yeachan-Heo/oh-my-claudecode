@@ -39,4 +39,3 @@ export declare function clearSkillsCache(): void;
  * Get the skills directory path (useful for debugging)
  */
 export declare function getSkillsDir(): string;
-//# sourceMappingURL=skills.d.ts.map

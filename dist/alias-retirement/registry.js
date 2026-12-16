@@ -76,4 +76,3 @@ export function assertAliasRegistryIntegrity() {
     }
     return errors;
 }
-//# sourceMappingURL=registry.js.map

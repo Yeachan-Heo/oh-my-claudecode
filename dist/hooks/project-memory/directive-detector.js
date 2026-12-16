@@ -147,4 +147,3 @@ export function formatDirectivesForContext(directives) {
     }
     return lines.join('\n');
 }
-//# sourceMappingURL=directive-detector.js.map

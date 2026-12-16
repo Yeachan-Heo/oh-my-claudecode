@@ -94,9 +94,6 @@ export function classifyAllDeadRecoveryEvidence(refresh, workers, hasOutstanding
         return 'unknown';
     return 'all_dead';
 }
-export function areAllAuthoritativeWorkersDead(refresh, workers) {
-    return classifyAllDeadRecoveryEvidence(refresh, workers, true) === 'all_dead';
-}
 function validateCanonicalRecoveryIntent(teamName, cwd, pathRecoveryId, path) {
     const intent = parseRecoveryIntent(readFileSync(path, 'utf8'));
     if (intent.team_name !== teamName || intent.recovery_id !== pathRecoveryId)
@@ -622,13 +619,6 @@ export async function runPersistentRecoveryOwnerLoop(input, options = {}) {
             return;
         await sleep(options.pollIntervalMs ?? 250);
     }
-}
-export function getTerminalStatus(taskCounts, expectedTaskCount) {
-    const active = taskCounts.pending + taskCounts.inProgress;
-    const terminal = taskCounts.completed + taskCounts.failed;
-    if (active !== 0 || terminal !== expectedTaskCount)
-        return null;
-    return taskCounts.failed > 0 ? 'failed' : 'completed';
 }
 export async function writeResultArtifact(output, finishedAt, jobId = process.env.OMC_JOB_ID, omcJobsDir = process.env.OMC_JOBS_DIR) {
     if (!jobId || !omcJobsDir)
@@ -1355,4 +1345,3 @@ if (require.main === module) {
         process.exit(1);
     });
 }
-//# sourceMappingURL=runtime-cli.js.map

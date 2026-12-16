@@ -30,7 +30,11 @@ interface GateRecord {
     launch_nonce: string;
     written_at: string;
 }
-export declare function waitForRecoveryGateRecord(path: string, expected: Omit<GateRecord, 'written_at'>, timeoutMs: number, pollIntervalMs?: number): Promise<boolean>;
+/**
+ * Waits for the record at `path`. A matching record at `stopPath` (the gate's terminal record) ends the wait
+ * as `stopped`, distinct from a plain `timeout`: only the former proves the provider ended.
+ */
+export declare function waitForRecoveryGateRecord(path: string, expected: Omit<GateRecord, 'written_at'>, timeoutMs: number, pollIntervalMs?: number, stopPath?: string): Promise<'matched' | 'stopped' | 'timeout'>;
 /**
  * Provider-independent activation barrier. The provider process is not created
  * until the runtime owner has first published activate and then run for this
@@ -38,4 +42,3 @@ export declare function waitForRecoveryGateRecord(path: string, expected: Omit<G
  */
 export declare function runWorkerActivationGate(gate: RecoveryActivationGate): Promise<RecoveryActivationGateResult>;
 export {};
-//# sourceMappingURL=worker-activation-gate.d.ts.map

@@ -595,4 +595,3 @@ export async function safeReadJson(filePath) {
         return null;
     }
 }
-//# sourceMappingURL=atomic-write.js.map

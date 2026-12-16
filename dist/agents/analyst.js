@@ -37,4 +37,3 @@ export const analystAgent = {
     defaultModel: 'opus',
     metadata: ANALYST_PROMPT_METADATA,
 };
-//# sourceMappingURL=analyst.js.map

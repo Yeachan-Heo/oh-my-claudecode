@@ -6,4 +6,3 @@ export declare function getUsageProfileHash(includeEnvironmentCredentials?: bool
 export declare function scopeStateToCurrentUsageProfile(state: DaemonState, usageProfileHash: string | null, stateDir: string): DaemonState;
 /** Only a confirmed transition out of quota exhaustion can trigger pane resume. */
 export declare function shouldResumeBlockedPanesOnStatusChange(previousStatus: Pick<RateLimitStatus, 'isLimited'> | null, nextStatus: RateLimitStatus | null): boolean;
-//# sourceMappingURL=daemon-state.d.ts.map

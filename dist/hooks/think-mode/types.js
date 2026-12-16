@@ -6,4 +6,3 @@
  * Ported from oh-my-opencode's think-mode hook.
  */
 export {};
-//# sourceMappingURL=types.js.map

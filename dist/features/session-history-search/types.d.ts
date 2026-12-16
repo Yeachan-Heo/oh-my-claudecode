@@ -33,4 +33,3 @@ export interface SessionHistorySearchReport {
     totalMatches: number;
     results: SessionHistoryMatch[];
 }
-//# sourceMappingURL=types.d.ts.map
