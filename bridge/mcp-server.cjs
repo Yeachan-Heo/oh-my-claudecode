@@ -3923,50 +3923,50 @@ var require_fast_uri = __commonJS({
       schemelessOptions.skipEscape = true;
       return serialize(resolved, schemelessOptions);
     }
-    function resolveComponent(base, relative11, options, skipNormalization) {
+    function resolveComponent(base, relative12, options, skipNormalization) {
       const target = {};
       if (!skipNormalization) {
         base = parse10(serialize(base, options), options);
-        relative11 = parse10(serialize(relative11, options), options);
+        relative12 = parse10(serialize(relative12, options), options);
       }
       options = options || {};
-      if (!options.tolerant && relative11.scheme) {
-        target.scheme = relative11.scheme;
-        target.userinfo = relative11.userinfo;
-        target.host = relative11.host;
-        target.port = relative11.port;
-        target.path = removeDotSegments(relative11.path || "");
-        target.query = relative11.query;
+      if (!options.tolerant && relative12.scheme) {
+        target.scheme = relative12.scheme;
+        target.userinfo = relative12.userinfo;
+        target.host = relative12.host;
+        target.port = relative12.port;
+        target.path = removeDotSegments(relative12.path || "");
+        target.query = relative12.query;
       } else {
-        if (relative11.userinfo !== void 0 || relative11.host !== void 0 || relative11.port !== void 0) {
-          target.userinfo = relative11.userinfo;
-          target.host = relative11.host;
-          target.port = relative11.port;
-          target.path = removeDotSegments(relative11.path || "");
-          target.query = relative11.query;
+        if (relative12.userinfo !== void 0 || relative12.host !== void 0 || relative12.port !== void 0) {
+          target.userinfo = relative12.userinfo;
+          target.host = relative12.host;
+          target.port = relative12.port;
+          target.path = removeDotSegments(relative12.path || "");
+          target.query = relative12.query;
         } else {
-          if (!relative11.path) {
+          if (!relative12.path) {
             target.path = base.path;
-            if (relative11.query !== void 0) {
-              target.query = relative11.query;
+            if (relative12.query !== void 0) {
+              target.query = relative12.query;
             } else {
               target.query = base.query;
             }
           } else {
-            if (relative11.path[0] === "/") {
-              target.path = removeDotSegments(relative11.path);
+            if (relative12.path[0] === "/") {
+              target.path = removeDotSegments(relative12.path);
             } else {
               const baseHasAuthority = base.userinfo !== void 0 || base.host !== void 0 || base.port !== void 0;
               if (baseHasAuthority && !base.path) {
-                target.path = "/" + relative11.path;
+                target.path = "/" + relative12.path;
               } else if (!base.path) {
-                target.path = relative11.path;
+                target.path = relative12.path;
               } else {
-                target.path = base.path.slice(0, base.path.lastIndexOf("/") + 1) + relative11.path;
+                target.path = base.path.slice(0, base.path.lastIndexOf("/") + 1) + relative12.path;
               }
               target.path = base.scheme === void 0 && !baseHasAuthority && target.path[0] !== "/" ? removeDotSegmentsRelative(target.path) : removeDotSegments(target.path);
             }
-            target.query = relative11.query;
+            target.query = relative12.query;
           }
           target.userinfo = base.userinfo;
           target.host = base.host;
@@ -3974,7 +3974,7 @@ var require_fast_uri = __commonJS({
         }
         target.scheme = base.scheme;
       }
-      target.fragment = relative11.fragment;
+      target.fragment = relative12.fragment;
       return target;
     }
     function equal(uriA, uriB, options) {
@@ -23604,11 +23604,6 @@ function validateSessionId(sessionId) {
     throw new Error(`Invalid session ID: must be alphanumeric with hyphens/underscores, max 256 chars (${sessionId})`);
   }
 }
-function resolveSessionStatePath(stateName, sessionId, worktreeRoot) {
-  validateSessionId(sessionId);
-  const normalizedName = stateName.endsWith("-state") ? stateName : `${stateName}-state`;
-  return resolveOmcPath(`state/sessions/${sessionId}/${normalizedName}.json`, worktreeRoot);
-}
 function resolveSessionStatePaths(stateName, sessionId, worktreeRoot, opts) {
   const normalizedName = stateName.endsWith("-state") ? stateName : `${stateName}-state`;
   const fileName = opts?.fileName ?? `${normalizedName}.json`;
@@ -26977,13 +26972,14 @@ function hasAuthenticatedCompletionEvidence(path13, sessionId) {
 function findSessionOwnedStateCandidates(mode, sessionId, directory) {
   const matches = /* @__PURE__ */ new Map();
   const baseDir = resolveStateRoot(directory);
-  const expectedPath = resolveSessionStatePath(mode, sessionId, baseDir);
+  validateSessionId(sessionId);
+  const expectedPath = resolveSessionStatePaths(mode, sessionId, baseDir).sessionScoped;
   const expected = discoverStateFile(expectedPath);
   if (expected && canClearStateForSession(expected.state, sessionId)) {
     matches.set(expectedPath, expected);
   }
   for (const sid of listSessionIds(baseDir)) {
-    const candidatePath = resolveSessionStatePath(mode, sid, baseDir);
+    const candidatePath = resolveSessionStatePaths(mode, sid, baseDir).sessionScoped;
     const candidate = discoverStateFile(candidatePath);
     if (candidate?.ownerSessionId === sessionId) matches.set(candidatePath, candidate);
   }
@@ -27046,7 +27042,7 @@ function findCompletedSessionStateCandidates(mode, directory, requesterSessionId
     if (requesterSessionId && sid === requesterSessionId) continue;
     const completionEvidencePath = (0, import_path16.join)(getOmcRoot(baseDir), "sessions", `${sid}.json`);
     if (!hasAuthenticatedCompletionEvidence(completionEvidencePath, sid)) continue;
-    const candidatePath = resolveSessionStatePath(mode, sid, baseDir);
+    const candidatePath = resolveSessionStatePaths(mode, sid, baseDir).sessionScoped;
     const candidate = discoverStateFile(candidatePath, { completedSessionId: sid, completionEvidencePath });
     if (candidate?.state.active === true && candidate.ownerSessionId === sid) matches.push(candidate);
   }
@@ -27151,7 +27147,7 @@ function getStateDir2(cwd) {
 function getStateFilePath(cwd, mode, sessionId) {
   const config2 = MODE_CONFIGS[mode];
   if (sessionId) {
-    return resolveSessionStatePath(mode, sessionId, cwd);
+    return resolveSessionStatePaths(mode, sessionId, cwd).sessionScoped;
   }
   return (0, import_path17.join)(getStateDir2(cwd), config2.stateFile);
 }
@@ -27163,7 +27159,7 @@ function getMarkerFilePath(cwd, mode) {
 var WORKFLOW_SLOT_TOMBSTONE_TTL_MS = 24 * 60 * 60 * 1e3;
 function isWorkflowSlotTombstonedForMode(cwd, mode, sessionId, now = Date.now()) {
   try {
-    const ledgerPath2 = sessionId ? resolveSessionStatePath("skill-active", sessionId, cwd) : (0, import_path17.join)(getStateDir2(cwd), "skill-active-state.json");
+    const ledgerPath2 = sessionId ? resolveSessionStatePaths("skill-active", sessionId, cwd).sessionScoped : (0, import_path17.join)(getStateDir2(cwd), "skill-active-state.json");
     if (!(0, import_fs17.existsSync)(ledgerPath2)) return false;
     const raw = JSON.parse((0, import_fs17.readFileSync)(ledgerPath2, "utf-8"));
     const slots = raw.active_skills;
@@ -27186,7 +27182,7 @@ function isJsonModeActive(cwd, mode, sessionId) {
   }
   const config2 = MODE_CONFIGS[mode];
   if (sessionId) {
-    const sessionStateFile = resolveSessionStatePath(mode, sessionId, cwd);
+    const sessionStateFile = resolveSessionStatePaths(mode, sessionId, cwd).sessionScoped;
     try {
       const content = (0, import_fs17.readFileSync)(sessionStateFile, "utf-8");
       const state = JSON.parse(content);
@@ -27279,10 +27275,10 @@ function clearModeState(mode, cwd, sessionId, expectedState) {
   const markerFile = getMarkerFilePath(cwd, mode);
   const isSessionScopedClear = Boolean(sessionId);
   const markerSnapshot = markerFile ? readJsonSnapshot(markerFile) : null;
-  const sessionMarkerFile = isSessionScopedClear && sessionId && config2.markerFile ? resolveSessionStatePath(config2.markerFile.replace(/\.json$/i, ""), sessionId, cwd) : null;
+  const sessionMarkerFile = isSessionScopedClear && sessionId && config2.markerFile ? resolveSessionStatePaths(config2.markerFile.replace(/\.json$/i, ""), sessionId, cwd).sessionScoped : null;
   const sessionMarkerSnapshot = sessionMarkerFile ? readJsonSnapshot(sessionMarkerFile) : null;
   if (isSessionScopedClear && sessionId) {
-    const sessionStateFile = resolveSessionStatePath(mode, sessionId, cwd);
+    const sessionStateFile = resolveSessionStatePaths(mode, sessionId, cwd).sessionScoped;
     try {
       const result = clearStateFileLockedIf(sessionStateFile, (current) => canClearStateForSession(current, sessionId) && (!expectedState || JSON.stringify(current) === JSON.stringify(expectedState)));
       if (result === "failed" || result === "skipped" && (0, import_fs17.existsSync)(sessionStateFile)) throw new Error(getStateMutationLockFailureMessage());
@@ -28527,7 +28523,7 @@ function formatStateClearCleanupNote(legacyCleared, completedCleared, sessionCle
   return parts.length > 0 ? ` (${parts.join(", ")})` : "";
 }
 function getSessionStatePath(mode, root, sessionId) {
-  return mode === "team" ? resolveSessionStatePaths("team", sessionId, root).sessionScoped : MODE_CONFIGS[mode] ? getStateFilePath(root, mode, sessionId) : resolveSessionStatePath(mode, sessionId, root);
+  return mode === "team" ? resolveSessionStatePaths("team", sessionId, root).sessionScoped : MODE_CONFIGS[mode] ? getStateFilePath(root, mode, sessionId) : resolveSessionStatePaths(mode, sessionId, root).sessionScoped;
 }
 function clearModePrimaryWithTeamLock(mode, statePath, clear, captured = true) {
   if (mode !== "team") return clear();
@@ -28542,7 +28538,7 @@ function getStatePath(mode, root) {
   if (MODE_CONFIGS[mode]) {
     return getStateFilePath(root, mode);
   }
-  return resolveStatePath(mode, root);
+  return resolveSessionStatePaths(mode, void 0, root).legacy;
 }
 function getLegacyStateFileCandidates(mode, root) {
   const normalizedName = mode.endsWith("-state") ? mode : `${mode}-state`;
@@ -28743,7 +28739,7 @@ function clearTeamRuntimeArtifacts(root, sessionIds, captured, includeLegacy = f
 function writeSessionCancelSignal(root, sessionId, mode, candidate) {
   ensureSessionStateDir(sessionId, root);
   const now = Date.now();
-  const cancelSignalPath = resolveSessionStatePath("cancel-signal", sessionId, root);
+  const cancelSignalPath = resolveSessionStatePaths("cancel-signal", sessionId, root).sessionScoped;
   const payload = {
     active: true,
     requested_at: new Date(now).toISOString(),
@@ -28761,7 +28757,7 @@ function isSessionModeActive(mode, root, sessionId) {
   if (MODE_CONFIGS[mode]) {
     return isModeActive(mode, root, sessionId);
   }
-  const statePath = resolveSessionStatePath(mode, sessionId, root);
+  const statePath = resolveSessionStatePaths(mode, sessionId, root).sessionScoped;
   if (!(0, import_fs27.existsSync)(statePath)) {
     return false;
   }
@@ -29270,7 +29266,7 @@ function recoverAutopilotEmergencyTransactions(root, sessionId) {
   }
   const directSessionPaths = /* @__PURE__ */ new Set();
   if (sessionId) {
-    directSessionPaths.add(resolveSessionStatePath("autopilot", sessionId, root));
+    directSessionPaths.add(resolveSessionStatePaths("autopilot", sessionId, root).sessionScoped);
     if (shouldCheckWorkingDirectoryLocalState(root)) directSessionPaths.add(getWorkingDirectoryLocalSessionStatePath("autopilot", root, sessionId));
     for (const omcRoot of getConvergedOmcRoots(root)) {
       directSessionPaths.add((0, import_path30.join)(omcRoot, "state", "sessions", sessionId, getStateFileName("autopilot")));
@@ -29721,7 +29717,7 @@ var stateListActiveTool = {
         const activeModes = [...getActiveModes(root, sessionId)].filter((activeMode) => !isRetiredWorkflowMode(activeMode));
         for (const mode of EXTRA_STATE_ONLY_MODES) {
           try {
-            const statePath = resolveSessionStatePath(mode, sessionId, root);
+            const statePath = resolveSessionStatePaths(mode, sessionId, root).sessionScoped;
             if ((0, import_fs27.existsSync)(statePath)) {
               const content = (0, import_fs27.readFileSync)(statePath, "utf-8");
               const state = JSON.parse(content);
@@ -29790,7 +29786,7 @@ ${modeList}`
         const sessionActiveModes = [...getActiveModes(root, sid)].filter((activeMode) => !isRetiredWorkflowMode(activeMode));
         for (const mode of EXTRA_STATE_ONLY_MODES) {
           try {
-            const statePath = resolveSessionStatePath(mode, sid, root);
+            const statePath = resolveSessionStatePaths(mode, sid, root).sessionScoped;
             if ((0, import_fs27.existsSync)(statePath)) {
               const content = (0, import_fs27.readFileSync)(statePath, "utf-8");
               const state = JSON.parse(content);
@@ -29916,7 +29912,7 @@ ${statePreview}
 `);
         const activeSessions = isRetiredWorkflowMode(mode) ? [] : MODE_CONFIGS[mode] ? getActiveSessionsForMode(mode, root) : listSessionIds(root).filter((sid) => {
           try {
-            const sessionPath = resolveSessionStatePath(mode, sid, root);
+            const sessionPath = resolveSessionStatePaths(mode, sid, root).sessionScoped;
             if ((0, import_fs27.existsSync)(sessionPath)) {
               const content = (0, import_fs27.readFileSync)(sessionPath, "utf-8");
               const state = JSON.parse(content);
@@ -29960,7 +29956,7 @@ No active sessions for this mode.`);
         }
       }
       for (const mode2 of EXTRA_STATE_ONLY_MODES) {
-        const statePath = sessionId ? resolveSessionStatePath(mode2, sessionId, root) : getStatePath(mode2, root);
+        const statePath = sessionId ? resolveSessionStatePaths(mode2, sessionId, root).sessionScoped : getStatePath(mode2, root);
         let active = false;
         if ((0, import_fs27.existsSync)(statePath)) {
           try {
@@ -31760,6 +31756,103 @@ function buildCurrentProjectTargets(projectRoot, transcriptProjectRoots = [proje
   }
   return targets.concat(listSessionArtifacts(projectRoot));
 }
+function pathKey(value) {
+  const normalized = (0, import_path41.normalize)(value).replace(/\\/g, "/");
+  return process.platform === "win32" ? normalized.toLowerCase() : normalized;
+}
+function isConfinedPath(filePath, boundary) {
+  try {
+    const rel = (0, import_path41.relative)(boundary, (0, import_fs34.realpathSync)(filePath));
+    return rel === "" || !(0, import_path41.isAbsolute)(rel) && rel !== ".." && !rel.startsWith(`..${import_path41.sep}`);
+  } catch {
+    return false;
+  }
+}
+function workspaceProjectMatcher(projectRoot) {
+  const ownership = /* @__PURE__ */ new Map();
+  return (projectPath) => {
+    if (!projectPath || !(0, import_path41.isAbsolute)(projectPath)) return false;
+    try {
+      const canonical = (0, import_fs34.realpathSync)(projectPath);
+      const key = pathKey(canonical);
+      if (ownership.has(key)) return ownership.get(key);
+      const probe = isConfinedPath(canonical, projectRoot) && (0, import_fs34.lstatSync)(canonical).isDirectory() ? probeGitTopLevel(canonical) : void 0;
+      const owned = probe?.status === "ok" && pathKey((0, import_fs34.realpathSync)(probe.root)) === pathKey(projectRoot);
+      ownership.set(key, owned);
+      return owned;
+    } catch {
+      return false;
+    }
+  };
+}
+function listConfinedJsonFiles(rootDir, recursive = true) {
+  const files = [];
+  const stack = [rootDir];
+  while (stack.length > 0) {
+    const current = stack.pop();
+    try {
+      if (!isConfinedPath(current, rootDir) || !(0, import_fs34.lstatSync)(current).isDirectory()) continue;
+      for (const entry of (0, import_fs34.readdirSync)(current, { withFileTypes: true })) {
+        const filePath = (0, import_path41.join)(current, entry.name);
+        if (entry.isDirectory() && recursive) {
+          stack.push(filePath);
+        } else if (entry.isFile() && /\.jsonl?$/.test(entry.name) && isConfinedPath(filePath, rootDir)) {
+          files.push(filePath);
+        }
+      }
+    } catch {
+      continue;
+    }
+  }
+  return files;
+}
+function resolveWorkspaceScope(workingDirectory) {
+  const probe = probeGitTopLevel(process.cwd());
+  if (probe.status !== "ok") {
+    throw new Error("Workspace-only search requires a known Git worktree");
+  }
+  const root = (0, import_fs34.realpathSync)(probe.root);
+  const ownsProject = workspaceProjectMatcher(root);
+  const literalDirectory = (0, import_path41.resolve)(workingDirectory ?? process.cwd());
+  if (!ownsProject(literalDirectory)) {
+    throw new Error("Workspace-only workingDirectory must belong to the active Git worktree");
+  }
+  return {
+    root,
+    transcriptRoots: [root, literalDirectory].filter((value, index, roots) => roots.findIndex((candidate) => pathKey(candidate) === pathKey(value)) === index),
+    ownsProject
+  };
+}
+function buildWorkspaceTargets(projectRoot, transcriptProjectRoots) {
+  const targets = [];
+  try {
+    const claudeDir = (0, import_fs34.realpathSync)(getClaudeConfigDir());
+    for (const root of transcriptProjectRoots) {
+      const encodedDir = (0, import_path41.join)(claudeDir, "projects", encodeProjectPath(root));
+      for (const filePath of listConfinedJsonFiles(encodedDir)) {
+        targets.push({ filePath, sourceType: "project-transcript", workspaceBoundary: encodedDir });
+      }
+    }
+  } catch {
+  }
+  const stateRoot = (0, import_path41.join)(projectRoot, ".omc");
+  const artifactProject = isProjectStateRoot(projectRoot, stateRoot) ? projectRoot : void 0;
+  for (const sourceType of ["omc-session-summary", "omc-session-replay"]) {
+    const replay = sourceType === "omc-session-replay";
+    const dir = (0, import_path41.join)(stateRoot, replay ? "state" : "sessions");
+    for (const filePath of listConfinedJsonFiles(dir, false)) {
+      const id = (replay ? /^agent-replay-(.+)\.jsonl$/ : /^(.+)\.json$/).exec((0, import_path41.basename)(filePath))?.[1];
+      if (!id) continue;
+      try {
+        validateSessionId(id);
+      } catch {
+        continue;
+      }
+      targets.push({ filePath, sourceType, fileSessionId: id, artifactProject, workspaceBoundary: dir });
+    }
+  }
+  return targets;
+}
 function buildAllProjectTargets() {
   const claudeDir = getClaudeConfigDir();
   const targets = [];
@@ -31963,11 +32056,13 @@ function createMatchRetainer(limit) {
   };
 }
 async function collectMatchesFromFile(target, options) {
+  if (options.workspace && (!target.workspaceBoundary || !isConfinedPath(target.filePath, target.workspaceBoundary))) return;
   if (target.sourceType === "omc-session-summary" && target.filePath.endsWith(".json")) {
     try {
       const payload = JSON.parse(await import("fs/promises").then((fs8) => fs8.readFile(target.filePath, "utf-8")));
       const entry = buildSearchableEntry(payload, target);
       if (!entry) return;
+      if (options.workspace && !options.workspace.ownsProject(entry.projectPath)) return;
       if (options.sessionId && entry.sessionId !== options.sessionId) return;
       if (options.projectRoots && options.projectRoots.length > 0 && !isWithinProject(entry.projectPath, options.projectRoots)) return;
       if (!matchesProjectFilter(entry.projectPath, options.projectFilter)) return;
@@ -32009,6 +32104,7 @@ async function collectMatchesFromFile(target, options) {
       }
       const entry = buildSearchableEntry(parsed, target);
       if (!entry) continue;
+      if (options.workspace && !options.workspace.ownsProject(entry.projectPath)) continue;
       if (options.sessionId && entry.sessionId !== options.sessionId) continue;
       if (options.projectRoots && options.projectRoots.length > 0 && !isWithinProject(entry.projectPath, options.projectRoots)) continue;
       if (!matchesProjectFilter(entry.projectPath, options.projectFilter)) continue;
@@ -32042,6 +32138,12 @@ async function searchSessionHistory(rawOptions) {
   if (!query) {
     throw new Error("Query cannot be empty");
   }
+  if (rawOptions.workspaceOnly !== void 0 && typeof rawOptions.workspaceOnly !== "boolean") {
+    throw new Error("workspaceOnly must be a boolean");
+  }
+  if (rawOptions.workspaceOnly && rawOptions.project !== void 0 && rawOptions.project !== "current") {
+    throw new Error("Workspace-only search cannot be combined with a project selector other than current");
+  }
   if (rawOptions.sessionId) {
     validateSessionId(rawOptions.sessionId);
   }
@@ -32049,14 +32151,15 @@ async function searchSessionHistory(rawOptions) {
   const contextChars = Math.max(20, rawOptions.contextChars ?? DEFAULT_CONTEXT_CHARS);
   const caseSensitive = rawOptions.caseSensitive ?? false;
   const sinceEpoch = parseSinceSpec(rawOptions.since);
-  const workingDirectory = validateWorkingDirectory(rawOptions.workingDirectory);
-  const currentProjectRoot = resolveToWorktreeRoot(workingDirectory);
-  const scopeMode = buildScopeMode(rawOptions.project);
+  const workspace = rawOptions.workspaceOnly ? resolveWorkspaceScope(rawOptions.workingDirectory) : void 0;
+  const workingDirectory = workspace?.root ?? validateWorkingDirectory(rawOptions.workingDirectory);
+  const currentProjectRoot = workspace?.root ?? resolveToWorktreeRoot(workingDirectory);
+  const scopeMode = workspace ? "workspace" : buildScopeMode(rawOptions.project);
   const projectFilter = scopeMode === "project" ? rawOptions.project : void 0;
   const literalWorkingDirectory = rawOptions.workingDirectory ? (0, import_path41.resolve)(rawOptions.workingDirectory) : workingDirectory;
-  const currentProjectRoots = [currentProjectRoot, literalWorkingDirectory].concat(getMainRepoRoot(currentProjectRoot) ?? []).concat(getClaudeWorktreeParent(currentProjectRoot) ?? []).filter((value, index, arr) => Boolean(value) && arr.indexOf(value) === index);
+  const currentProjectRoots = workspace ? [workspace.root] : [currentProjectRoot, literalWorkingDirectory].concat(getMainRepoRoot(currentProjectRoot) ?? []).concat(getClaudeWorktreeParent(currentProjectRoot) ?? []).filter((value, index, arr) => Boolean(value) && arr.indexOf(value) === index);
   const transcriptProjectRoots = currentProjectRoots.filter((root) => isWithinProject(root, [currentProjectRoot]));
-  const candidates = scopeMode === "all" ? buildAllProjectTargets() : [
+  const candidates = workspace ? buildWorkspaceTargets(workspace.root, workspace.transcriptRoots) : scopeMode === "all" ? buildAllProjectTargets() : [
     ...buildCurrentProjectTargets(currentProjectRoot, transcriptProjectRoots),
     ...scopeMode === "project" ? buildAllProjectTargets() : []
   ];
@@ -32071,6 +32174,7 @@ async function searchSessionHistory(rawOptions) {
       sessionId: rawOptions.sessionId,
       projectFilter,
       projectRoots: scopeMode === "current" ? currentProjectRoots : void 0,
+      workspace,
       onMatch: matchRetainer.add
     });
   }
