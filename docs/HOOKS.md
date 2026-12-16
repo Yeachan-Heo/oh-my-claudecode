@@ -278,6 +278,8 @@ With `OMC_SUBAGENT_STOP_GATE=1`, the tracker holds back the stop of an OMC agent
 
 With `OMC_AGENT_RESULT=1`, a stop that is not blocked saves the full final report of the agent to `state/sessions/<session>/agent-results/<agent_id>.json` (mode 0600). The text is the handback report when the agent recorded one, else `last_assistant_message`; it is masked for secrets in chunks under 1.5 seconds and cut at 200000 characters, and `truncated` is set when a part was not kept. The path is named in the hook's `systemMessage`, and the file is written after the answer is printed. The `agent_result` tool reads it. At `SessionEnd`, results older than `OMC_AGENT_RESULT_RETENTION_DAYS` (default 14; 0 keeps them all) are removed.
 
+When the stop carries `agent_transcript_path`, the hook sums the token usage of the subagent's transcript into `token_usage` (input, output, cache read, cache creation), keeping the last row of a repeated `message.id`. The read is bounded: 800 ms and 20 MB at most, and the stages before the state lock end within 3.5 s of the start of the hook (2.5 s on Windows). A cut-off read or a transcript without usage records is marked `partial`; the transcript is written asynchronously, so the total can miss the last response. `OMC_SUBAGENT_TOKEN_LIMIT` (default unset, check off) sets a limit on that total: above it the agent is marked `token_limit_exceeded`, the hook returns a `systemMessage`, and `trace_summary` lists the agent. The token total is also written to the replay as `tokens`.
+
 ### PreCompact
 
 Fires immediately before context compaction.
