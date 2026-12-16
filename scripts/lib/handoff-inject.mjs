@@ -105,7 +105,9 @@ export function prepareHandoffClaim(omcRoot, directory, data) {
   if (!handoffEnabled(env) || data?.source !== 'clear' || !sessionId) return null;
   const markerPath = handoffMarkerPath(omcRoot);
   const marker = readMarker(markerPath);
+  // The marker is state, not input: only the handoff file itself can be appended to, never another path it names.
   if (!marker || typeof marker.path !== 'string' || !isAbsolute(marker.path) || marker.claimed_by) return null;
+  if (!isHandoffFileName(marker.path, env)) return null;
   const age = Date.now() - Date.parse(marker.created_at);
   if (!Number.isFinite(age) || age < 0 || age > CLAIM_MAX_AGE_MS) return null;
   const host = hostIdentity(env, process.ppid);
