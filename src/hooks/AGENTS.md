@@ -28,7 +28,7 @@ Hooks intercept Claude Code events to enable:
 | Directory | Purpose | Trigger |
 |-----------|---------|---------|
 | `autopilot/` | Full autonomous execution | "autopilot", "build me" |
-| `ralph/` | Persistence until verified | "ralph", "don't stop" |
+| `ralph/` | Persistence until verified | "ralph: <task>" |
 | `ultrapilot/` | Parallel autopilot with file ownership | "ultrapilot" |
 | `swarm/` | N coordinated agents with task claiming | "swarm N agents" |
 | `mode-registry/` | Tracks active execution mode  | internal |
@@ -171,16 +171,6 @@ export function createHook(config: HookConfig) {
 
 ### Common Patterns
 
-#### State Management
-
-```typescript
-import { readState, writeState } from '../features/state-manager';
-
-const state = readState('autopilot-state');
-state.phase = 'executing';
-writeState('autopilot-state', state);
-```
-
 #### Event Handling
 
 ```typescript
@@ -200,8 +190,6 @@ writeState('autopilot-state', state);
 ## Dependencies
 
 ### Internal
-- `features/state-manager/` for state persistence
-- `features/verification/` for verification protocol
 - `agents/` for spawning sub-agents
 
 ### External
@@ -241,10 +229,7 @@ return {
 **Mode priority** (checked after bypass, may inject continuation message):
 1. Ralph (explicit persistence loop)
 2. Autopilot (full orchestration)
-3. Ultrapilot (parallel workers)
-4. Swarm (coordinated agents)
-5. Pipeline (sequential stages)
-6. Ultrawork (parallel execution)
+3. Ultrawork (parallel execution)
 
 **Session isolation**: Hooks only enforce for matching `session_id`. Stale states (>2 hours) are ignored.
 

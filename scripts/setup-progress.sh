@@ -15,6 +15,18 @@ STATE_FILE=".omc/state/setup-state.json"
 CONFIG_DIR="$(resolve_claude_config_dir)"
 CONFIG_FILE="$CONFIG_DIR/.omc-config.json"
 
+# Print one top-level field of a JSON file, or the default when it is missing or null.
+# Fails when the file is missing or is not valid JSON.
+json_field() {
+  # Volta on Windows can truncate multiline evals at the first newline (#3743).
+  local prog
+  printf -v prog '%s ' \
+    'const data = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8").replace(/^\uFEFF/, ""));' \
+    'const value = data[process.argv[2]];' \
+    'process.stdout.write(value === undefined || value === null || value === false ? process.argv[3] : String(value));'
+  node -e "$prog" "$1" "$2" "$3"
+}
+
 # Cross-platform ISO date to epoch conversion
 iso_to_epoch() {
   local iso_date="$1"
@@ -61,13 +73,13 @@ cmd_resume() {
     return 0
   fi
 
-  if ! command -v jq >/dev/null 2>&1; then
-    echo "ERROR: jq is required to resume setup safely. Existing setup state was not modified." >&2
+  if ! command -v node >/dev/null 2>&1; then
+    echo "ERROR: node is required to resume setup safely. Existing setup state was not modified." >&2
     return 1
   fi
 
   # Check if state is stale (older than 24 hours)
-  if ! TIMESTAMP_RAW=$(jq -r '.timestamp // empty' "$STATE_FILE" 2>/dev/null); then
+  if ! TIMESTAMP_RAW=$(json_field "$STATE_FILE" timestamp "" 2>/dev/null); then
     echo "ERROR: Setup state is invalid JSON. Existing setup state was not modified." >&2
     return 1
   fi
@@ -86,9 +98,9 @@ cmd_resume() {
     return 0
   fi
 
-  if ! LAST_STEP=$(jq -r ".lastCompletedStep // 0" "$STATE_FILE" 2>/dev/null) \
-    || ! TIMESTAMP=$(jq -r .timestamp "$STATE_FILE" 2>/dev/null) \
-    || ! CONFIG_TYPE=$(jq -r '.configType // "unknown"' "$STATE_FILE" 2>/dev/null); then
+  if ! LAST_STEP=$(json_field "$STATE_FILE" lastCompletedStep 0 2>/dev/null) \
+    || ! TIMESTAMP=$(json_field "$STATE_FILE" timestamp "" 2>/dev/null) \
+    || ! CONFIG_TYPE=$(json_field "$STATE_FILE" configType unknown 2>/dev/null); then
     echo "ERROR: Setup state is invalid JSON. Existing setup state was not modified." >&2
     return 1
   fi
@@ -99,9 +111,9 @@ cmd_resume() {
 cmd_complete() {
   local version="${1:-unknown}"
 
-  if ! command -v jq >/dev/null 2>&1; then
-    echo "ERROR: jq is required to update $CONFIG_FILE safely." >&2
-    echo "Install jq and rerun setup. Existing config was not modified." >&2
+  if ! command -v node >/dev/null 2>&1; then
+    echo "ERROR: node is required to update $CONFIG_FILE safely." >&2
+    echo "Install node and rerun setup. Existing config was not modified." >&2
     return 1
   fi
 
@@ -125,17 +137,15 @@ cmd_complete() {
   # Mark setup as completed in persistent config
   mkdir -p "$(dirname "$CONFIG_FILE")"
 
-  local existing='{}'
-  if [ -f "$CONFIG_FILE" ]; then
-    existing=$(cat "$CONFIG_FILE")
-  fi
-
   local tmp_file
   tmp_file=$(mktemp "${CONFIG_FILE}.tmp.XXXXXX")
   trap 'rm -f "$tmp_file"' RETURN
 
-  printf '%s\n' "$existing" | jq --arg ts "$(date -Iseconds)" --arg ver "$version" \
-    '. + {setupCompleted: $ts, setupVersion: $ver}' > "$tmp_file"
+  node "$(dirname "${BASH_SOURCE[0]}")/setup-json.mjs" complete "$CONFIG_FILE" "$tmp_file" "$(date -Iseconds)" "$version"
+  if [ ! -s "$tmp_file" ]; then
+    echo "ERROR: Empty setup output. Existing config was not modified." >&2
+    return 1
+  fi
   mv "$tmp_file" "$CONFIG_FILE"
   trap - RETURN
 

@@ -9,6 +9,7 @@
 
 /**
  * A message part in Claude Code's message format
+ * @deprecated no replacement; removal in the next major
  */
 export interface MessagePart {
   /** Unique identifier for this part */
@@ -29,6 +30,7 @@ export interface MessagePart {
 
 /**
  * Message info metadata
+ * @deprecated no replacement; removal in the next major
  */
 export interface MessageInfo {
   /** Message identifier */
@@ -43,6 +45,7 @@ export interface MessageInfo {
 
 /**
  * A message with its parts
+ * @deprecated no replacement; removal in the next major
  */
 export interface MessageWithParts {
   /** Message metadata */
@@ -53,6 +56,7 @@ export interface MessageWithParts {
 
 /**
  * Input for the empty message sanitizer hook
+ * @deprecated no replacement; removal in the next major
  */
 export interface EmptyMessageSanitizerInput {
   /** List of messages to sanitize */
@@ -63,6 +67,7 @@ export interface EmptyMessageSanitizerInput {
 
 /**
  * Output from the empty message sanitizer hook
+ * @deprecated no replacement; removal in the next major
  */
 export interface EmptyMessageSanitizerOutput {
   /** Sanitized messages */
@@ -75,6 +80,7 @@ export interface EmptyMessageSanitizerOutput {
 
 /**
  * Hook configuration
+ * @deprecated no replacement; removal in the next major
  */
 export interface EmptyMessageSanitizerConfig {
   /** Custom placeholder text (default: "[user interrupted]") */

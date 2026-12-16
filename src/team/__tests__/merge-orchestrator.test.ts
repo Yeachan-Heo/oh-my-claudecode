@@ -534,7 +534,7 @@ describe('commit watcher + auto-merge', () => {
   it('runs preflight reset before each merge', async () => {
     const repoRoot = makeRepoRoot();
     try {
-      const cfg = defaultConfig(repoRoot);
+      const cfg = { ...defaultConfig(repoRoot), pollIntervalMs: 10000 };
       defaultHappyPath(repoRoot, cfg.leaderBranch);
 
       const branchName = `omc-team/demo-team/${sanitizeName('alice')}`;
@@ -554,7 +554,7 @@ describe('commit watcher + auto-merge', () => {
       const handle = await startMergeOrchestrator(cfg);
       await handle.registerWorker('alice');
 
-      await new Promise((r) => setTimeout(r, 200));
+      await handle.pollOnce();
 
       const resetCalls = mocks.calls.filter(
         (c) => c.cmd === 'git' && c.args[0] === 'reset' && c.args[1] === '--hard',
@@ -724,7 +724,7 @@ describe('M1 existing-rebase short-circuit', () => {
   it('skips rebase fan-out when .git/rebase-merge exists in the other worker worktree', async () => {
     const repoRoot = makeRepoRoot();
     try {
-      const cfg = defaultConfig(repoRoot);
+      const cfg = { ...defaultConfig(repoRoot), pollIntervalMs: 10000 };
       defaultHappyPath(repoRoot, cfg.leaderBranch);
 
       // Create a fake worktree dir with .git/rebase-merge for "bob".
@@ -760,7 +760,7 @@ describe('M1 existing-rebase short-circuit', () => {
       await handle.registerWorker('alice');
       await handle.registerWorker('bob');
 
-      await new Promise((r) => setTimeout(r, 250));
+      await handle.pollOnce();
 
       // No `git rebase` should have been invoked in bob's worktree.
       const rebaseCalls = mocks.calls.filter(
