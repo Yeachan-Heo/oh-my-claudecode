@@ -365,10 +365,12 @@ export function updateShape(input, noteField = null) {
 // completes the task in progress and starts the next pending one (the first pending after it, else the first pending).
 // A note of a task sent again without a note is kept only when the content is the same and the task was and still is in progress.
 // advance, done or start without an existing list change nothing (null), so an unreadable file never ends as an empty list.
-export function applyUpdate(items, input, noteField) {
+// strict (opts.strict, the task list tool): the call is refused as a whole, { rejected: reason }, when a number of done or start is beyond the
+// list (after its items) or when there is no list to change; the same call without the option applies what it can.
+export function applyUpdate(items, input, noteField, opts = {}) {
   const shape = updateShape(input, noteField);
   if (!shape.ok) return null;
-  if (!shape.items && items.length === 0) return null;
+  if (!shape.items && items.length === 0) return opts.strict ? { rejected: 'no list yet, send items first' } : null;
   let list = items.map((x) => ({ ...x }));
   if (shape.items) {
     const old = new Map(list.map((x) => [x.content, x]));
@@ -376,6 +378,10 @@ export function applyUpdate(items, input, noteField) {
       const before = old.get(x.content);
       return before?.note && !x.note && before.status === 'in_progress' && x.status === 'in_progress' ? { ...x, note: before.note } : x;
     });
+  }
+  if (opts.strict) {
+    const beyond = [...(shape.done ?? []), ...(shape.start !== undefined ? [shape.start] : [])].find((n) => n > list.length);
+    if (beyond !== undefined) return { rejected: `no task ${beyond} (list has ${list.length})` };
   }
   for (const n of shape.done ?? []) if (list[n - 1]) list[n - 1].status = 'completed';
   if (shape.start && list[shape.start - 1]) {
@@ -390,6 +396,13 @@ export function applyUpdate(items, input, noteField) {
     if (next >= 0) list[next].status = 'in_progress';
   }
   return list;
+}
+
+// Why the task list tool's call is refused by the list it meets (a dry run of the strict applyUpdate), or null when the list takes it.
+// Called with the list after the call: a refused call leaves that list as it was, so the reason is the same as before the call.
+export function updateRejection(items, input) {
+  const result = applyUpdate(items, input, 'note', { strict: true });
+  return result && !Array.isArray(result) ? result.rejected : null;
 }
 
 // The tasks without an id are the ones this list owns (a task with an id is held by the host, so its status is not changed here): at most
@@ -458,8 +471,8 @@ export function nextList(record, data, env = process.env, broken = false) {
   const items = Array.isArray(record?.items) ? record.items : [];
   if (broken && !replacesList(tool, input)) return null;
   if (LIST_TOOL_RE.test(tool)) {
-    const list = applyUpdate(items, input, 'note');
-    return list ? normalizeInProgress(list) : null; // applyUpdate returns fresh copies, so the normalized list is new as well
+    const list = applyUpdate(items, input, 'note', { strict: true });
+    return Array.isArray(list) ? normalizeInProgress(list) : null; // applyUpdate returns fresh copies, so the normalized list is new as well; a refused call changes nothing
   }
   if (tool === 'mcp__ccd_turn__update_plan') return applyUpdate(items, input, null);
   if (tool === 'mcp__ccd_turn__wrap_up') return items.length ? items.map((x) => ({ ...x, status: 'completed' })) : null; // wrap_up checks off the task list (its description)

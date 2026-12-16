@@ -1239,8 +1239,14 @@ async function main() {
         const lib = await import(pathToFileURL(join(__dirname, 'lib', 'jev-task-list.mjs')).href);
         if (lib.isListTool(toolName, lib.agentKey(data)) && !lib.skipped('post-tool-use')) {
           const listRecord = lib.recordListCall(data, await lib.hookEnv(data));
-          const listText = listRecord && lib.LIST_TOOL_RE.test(toolName) ? lib.renderList(listRecord) : null;
-          if (listText) listOutput = listReplyOutput(listText);
+          if (lib.LIST_TOOL_RE.test(toolName)) {
+            // A call the list does not take is named first. Without a saved list the call is judged on an empty one, and a call that carries items
+            // and was not saved keeps the host's output.
+            const refusal = listRecord || toolInput.items === undefined ? lib.updateRejection(listRecord?.items ?? [], toolInput) : null;
+            const listText = listRecord ? lib.renderList(listRecord) : null;
+            const text = refusal ? [`Not applied: ${refusal}`, listText].filter(Boolean).join('\n') : listText;
+            if (text) listOutput = listReplyOutput(text);
+          }
         }
       } catch { /* never breaks the hook */ }
     }

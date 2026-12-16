@@ -219,7 +219,7 @@ Every call is first written as one event file, then folded into the list under a
 
 Setting `OMC_SKIP_HOOKS=task-list` (or `DISABLE_OMC=1`) turns the list saving off. In the two MCP servers the tool can be hidden with `OMC_DISABLE_TOOLS=task-list`; the exported `allCustomTools` aggregate is not filtered by that variable.
 
-With `OMC_TASK_LIST=1` the answer of the task list tool is the list as it stands after the call (`hookSpecificOutput.updatedToolOutput`): the open tasks by their number, in progress ones first, and the count of done tasks, at most 1200 characters; tasks beyond ten are counted as `+N more`. The host's own list tools (`TaskCreate`, `TaskUpdate`, `TodoWrite`, `update_plan`) keep their output.
+With `OMC_TASK_LIST=1` the answer of the task list tool is the list as it stands after the call (`hookSpecificOutput.updatedToolOutput`): the open tasks by their number, in progress ones first, and the count of done tasks, at most 1200 characters; tasks beyond ten are counted as `+N more`. A call the list does not take (a number of `done` or `start` beyond the list, or a change before any list is sent) is not applied as a whole: the answer starts with `Not applied: <reason>`. The host's own list tools (`TaskCreate`, `TaskUpdate`, `TodoWrite`, `update_plan`) keep their output.
 
 ### PostToolUseFailure
 
