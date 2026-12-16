@@ -74,7 +74,7 @@ function prompt(f: Fixture, sid: string, text: string): string {
 const count = (text: string) => text.split(NOTICE).length - 1;
 
 describe('task list edit of the user reaches the agent', () => {
-  it('is printed once at the next prompt with or without a mode keyword, and the list it shows follows later agent calls', () => {
+  it('is printed once at the next prompt with or without a mode keyword, and the list it shows follows later agent calls', async () => {
     const f = makeFixture();
     const sid = 'user-edit-1';
     listCall(f, sid, { items: [
@@ -83,7 +83,7 @@ describe('task list edit of the user reaches the agent', () => {
       { content: 'Gamma', status: 'pending' },
     ] });
 
-    const dropped = userEdit(f, sid, ['drop', '2']);
+    const dropped = await userEdit(f, sid, ['drop', '2']);
     expect(dropped.code).toBe(0);
 
     const plain = prompt(f, sid, QUESTION);
@@ -91,19 +91,19 @@ describe('task list edit of the user reaches the agent', () => {
     expect(plain).toContain('1 abandoned');
     expect(count(prompt(f, sid, QUESTION))).toBe(0);
 
-    expect(userEdit(f, sid, ['done', '1']).code).toBe(0);
+    expect((await userEdit(f, sid, ['done', '1'])).code).toBe(0);
     const keyword = prompt(f, sid, RALPH);
     expect(keyword.startsWith(NOTICE)).toBe(true);
     expect(count(keyword)).toBe(1);
     expect(count(prompt(f, sid, QUESTION))).toBe(0);
   }, SLOW);
 
-  it('an agent call between the edit and the prompt does not spend the notice, and an append shows as a pending task', () => {
+  it('an agent call between the edit and the prompt does not spend the notice, and an append shows as a pending task', async () => {
     const f = makeFixture();
     const sid = 'user-edit-2';
     listCall(f, sid, { items: [{ content: 'Alpha', status: 'in_progress' }, { content: 'Beta', status: 'pending' }] });
 
-    expect(userEdit(f, sid, ['append', 'Write', 'docs']).code).toBe(0);
+    expect((await userEdit(f, sid, ['append', 'Write', 'docs'])).code).toBe(0);
     const main = L.readList(sid, L.MAIN, storageEnv(f));
     expect(main?.items).toHaveLength(3);
     expect(main?.items.at(-1)).toEqual({ content: 'Write docs', status: 'pending' });

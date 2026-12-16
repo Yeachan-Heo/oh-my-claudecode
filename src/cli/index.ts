@@ -1566,14 +1566,14 @@ program
   });
 
 program
-  .command('tasks')
-  .description('Show the task lists of the agents of a session (opt-in: OMC_TASK_LIST=1)')
-  .option('-s, --session <id>', 'Show the lists of one session (default: the newest session with a list)')
-  .option('--agent <key>', 'Show the list of one agent only (main or an agent id)')
+  .command('tasks [words...]')
+  .description('Show the task lists of the agents of a session, or edit the main list: done|drop <n|text>, append <text> (opt-in: OMC_TASK_LIST=1)')
+  .option('-s, --session <id>', 'Show or edit the lists of one session (default: the newest session with a list)')
+  .option('--agent <key>', 'Show the list of one agent only (main or an agent id); an edit refuses it')
   .option('--json', 'Print the lists as JSON')
-  .action(async (options) => {
+  .action(async (words: string[], options) => {
     const { tasksCommand } = await import('./commands/tasks.js');
-    const result = await tasksCommand({
+    const result = await tasksCommand(words, {
       session: options.session,
       agent: options.agent,
       json: options.json ?? false,

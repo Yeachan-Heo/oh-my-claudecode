@@ -23,6 +23,8 @@ export interface TaskListRecord {
   dropped?: number;
   replaced?: boolean;
   folded?: string[];
+  /** The last edit of the user (omc tasks): when it was made. */
+  user_edit?: { ts: string };
 }
 
 /** The fields of a PostToolUse input that the storage reads. */
@@ -35,6 +37,8 @@ export interface TaskListCallInput {
   agent_id?: string;
   agent_type?: string;
   prompt_id?: string;
+  /** 'user' for a list call the user made through omc tasks; no agent_id then, so the list is the main thread's. */
+  edited_by?: 'user';
 }
 
 /** Matches the list tool name, with or without the plugin prefix. */
@@ -56,3 +60,5 @@ export function hookEnv(data: { cwd?: unknown } | null | undefined, env?: NodeJS
 export function recordListCall(data: TaskListCallInput, env?: NodeJS.ProcessEnv, now?: number): TaskListRecord | null;
 /** The list of one agent with the events not yet folded; null without a list. */
 export function readList(sessionId: string, key: string, env?: NodeJS.ProcessEnv): TaskListRecord | null;
+/** Why the task list tool's call is refused by the list it meets, or null when the list takes it. */
+export function updateRejection(items: TaskListItem[], input: unknown): string | null;

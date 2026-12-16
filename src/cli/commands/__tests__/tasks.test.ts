@@ -96,7 +96,7 @@ describe('tasksCommand', () => {
     const lists = JSON.parse((await run({ json: true })).stdout);
 
     expect(lists.map((list: { session_id: string }) => list.session_id)).toEqual([newer]);
-    expect(lists[0].items).toEqual([{ content: 'New', status: 'pending' }]);
+    expect(lists[0].items).toEqual([{ content: 'New', status: 'in_progress' }]); // the first pending task starts when none is in progress
   });
 
   it('prints an empty JSON array and exits 0 when there is no list', async () => {
@@ -228,7 +228,7 @@ describe('tasksCommand edits of the main list (user edits)', () => {
 
     expect(await edit(['done', 'Nope'], { session: sid })).toEqual({ code: 1, stdout: 'Not applied: no task "Nope"' });
     expect(await edit(['done', 'Same'], { session: sid })).toEqual({ code: 1, stdout: 'Not applied: "Same" matches 2 tasks, use its number' });
-    expect(mainOf(sid)?.items.map((x) => x.status)).toEqual(['pending', 'pending']);
+    expect(mainOf(sid)?.items.map((x) => x.status)).toEqual(['in_progress', 'pending']);
   });
 
   it('refuses an append of more than 2000 characters', async () => {
