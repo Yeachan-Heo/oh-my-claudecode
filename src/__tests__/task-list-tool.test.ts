@@ -46,7 +46,7 @@ describe('task_list registration', () => {
     expect(listed).toBeDefined();
     const props = listed!.inputSchema.properties as Record<string, any>;
     expect(props.items.type).toBe('array');
-    expect(props.items.items.properties.status.enum).toEqual(['pending', 'in_progress', 'completed']);
+    expect(props.items.items.properties.status.enum).toEqual(['pending', 'in_progress', 'completed', 'abandoned']);
     expect(props.items.items.properties.note).toBeDefined();
     expect(props.items.items.required).toEqual(['content', 'status']);
     expect(props.advance.type).toBe('boolean');
@@ -173,7 +173,7 @@ describe('task_list in the public tool aggregate (allCustomTools) and the capabi
     expect(entry).toBeDefined();
     const props = entry!.inputSchema.properties as Record<string, any>;
     expect(props.items.type).toBe('array');
-    expect(props.items.items.properties.status.enum).toEqual(['pending', 'in_progress', 'completed']);
+    expect(props.items.items.properties.status.enum).toEqual(['pending', 'in_progress', 'completed', 'abandoned']);
     expect(props.items.items.required).toEqual(['content', 'status']);
     expect(props.done.items.type).toBe('integer');
     expect(props.start.type).toBe('integer');
@@ -218,6 +218,14 @@ describe('task_list replies', () => {
     }
   });
 
+  it('accepts drop of a task number from 1 to 50, and an item with the abandoned status', async () => {
+    for (const args of [{ drop: [1] }, { drop: [1, 50] }, { items: [{ content: 'A', status: 'abandoned' }] }]) {
+      const v = await call(args);
+      expect(v.isError, JSON.stringify(args)).toBeUndefined();
+    }
+    expect((await call({ drop: [1] })).content[0].text).toBe('Change accepted.');
+  });
+
   it('answers invalid calls with isError', async () => {
     const bad: Record<string, unknown>[] = [
       {},
@@ -226,6 +234,9 @@ describe('task_list replies', () => {
       { items: [{ content: ' ', status: 'pending' }] },
       { done: [0] },
       { done: [51] },
+      { drop: [0] },
+      { drop: [51] },
+      { drop: Array.from({ length: 51 }, () => 1) },
       { done: Array.from({ length: 51 }, () => 1) },
       { done: Array.from({ length: 200_000 }, () => 1) },
       { start: 51 },

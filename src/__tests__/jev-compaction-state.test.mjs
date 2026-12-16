@@ -16,7 +16,7 @@ import { afterAll, describe, expect, it } from 'vitest';
 import { archiveSegment } from '../../hooks/jev-compaction.mjs';
 import { maskSecrets } from '../../scripts/lib/jev-mask.mjs';
 import {
-  afterSessionStart, archiveDays, foldRegistry, MISSING_MESSAGE, pastesDays, recordCompactionState, REGISTRY_CHARS, registryBudgets, registryByWindowOn, registryPath, renderRegistry, sweepArchive,
+  afterSessionStart, archiveDays, foldRegistry, MISSING_MESSAGE, openTasksLine, pastesDays, recordCompactionState, REGISTRY_CHARS, registryBudgets, registryByWindowOn, registryPath, renderRegistry, sweepArchive,
   sweepPastes,
 } from '../../scripts/lib/jev-compaction-state.mjs';
 import * as writers from '../../scripts/lib/context-text-sanitize.mjs';
@@ -97,6 +97,16 @@ describe('jev-compaction-state: registry', () => {
     expect(reg.error).toMatchObject({ tool: 'Bash', text: '3 failed' });
     post(env, sid, 'Bash', { command: 'npm test -- --run --reporter=dot' });
     expect(foldRegistry(sid, undefined, env).error).toBeNull();
+  });
+
+  it('the open tasks line skips abandoned tasks, in the registry as well', () => {
+    expect(openTasksLine([{ text: 'Alpha', status: 'abandoned' }, { text: 'Beta', status: 'in_progress' }])).toBe('Open tasks: [in progress] Beta');
+    expect(openTasksLine([{ text: 'Alpha', status: 'abandoned' }])).toBeNull();
+    const { env, sid } = setup();
+    post(env, sid, 'TodoWrite', { todos: [{ content: 'Alpha', status: 'abandoned' }, { content: 'Beta', status: 'in_progress' }] });
+    const text = renderRegistry(sid, undefined, env);
+    expect(text).toContain('Open tasks: [in progress] Beta');
+    expect(text).not.toContain('Alpha');
   });
 
   it('keeps separate registries per agent and renders within REGISTRY_CHARS, dropping the oldest files first', () => {

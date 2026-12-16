@@ -396,6 +396,29 @@ describe('task list: a call the list does not take is not applied, and the answe
     expect(L.updateRejection(three(), { done: [1, 3], start: 2 })).toBeNull();
   });
 
+  it('drop marks the tasks abandoned: the file keeps them, the next pending task starts, and the answer counts them apart from the open ones', async () => {
+    const sid = session();
+    await hook('post-tool-verifier.mjs', postToolUse(sid, LIST_TOOL, { items: [{ content: 'Alpha', status: 'in_progress' }, { content: 'Beta', status: 'pending' }] }));
+    const w = await hook('post-tool-verifier.mjs', postToolUse(sid, LIST_TOOL, { drop: [1] }));
+    expect(statuses(listOf(sid, 'main').items)).toBe('abandoned,in_progress');
+    expect(outputText(w).startsWith('Tasks 0/1 done, 1 abandoned. In progress: 2. Beta')).toBe(true);
+  });
+
+  it('a drop beyond the list is refused like a done number, and says the list length', async () => {
+    const sid = session();
+    await hook('post-tool-verifier.mjs', postToolUse(sid, LIST_TOOL, { items: [{ content: 'Alpha', status: 'in_progress' }, { content: 'Beta', status: 'pending' }] }));
+    const w = await hook('post-tool-verifier.mjs', postToolUse(sid, LIST_TOOL, { drop: [7] }));
+    expect(statuses(listOf(sid, 'main').items)).toBe('in_progress,pending');
+    expect(outputText(w).startsWith('Not applied: no task 7 (list has 2)')).toBe(true);
+  });
+
+  it('an item with the abandoned status is accepted by the hook and saved as sent', async () => {
+    const sid = session();
+    const w = await hook('post-tool-verifier.mjs', postToolUse(sid, LIST_TOOL, { items: [{ content: 'Alpha', status: 'abandoned' }, { content: 'Beta', status: 'in_progress' }] }));
+    expect(statuses(listOf(sid, 'main').items)).toBe('abandoned,in_progress');
+    expect(outputText(w).startsWith('Tasks 0/1 done, 1 abandoned. In progress: 2. Beta')).toBe(true);
+  });
+
   it('the host plan tool keeps the lenient rules: the right number is applied, the wrong one is skipped, and its output is not replaced', async () => {
     const sid = session();
     await hook('post-tool-verifier.mjs', postToolUse(sid, 'mcp__ccd_turn__update_plan', { items: three() }));
