@@ -1535,4 +1535,3 @@ export async function teamCommand(argv) {
 export async function main(argv) {
     await teamCommand(argv);
 }
-//# sourceMappingURL=team.js.map

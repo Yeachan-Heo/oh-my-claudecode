@@ -104,7 +104,7 @@ function buildAllTaint(
       if (ax === "sorryAx") {
         kinds.add("sorry");
         if (o.name !== "sorryAx") {
-          keys.add(doubtKey({ kind: "sorry", in: `${o.name} (${o.home})`, at: undefined }));
+          keys.add(doubtKey({ kind: "sorry", origin: o.name, in: `${o.name} (${o.home})`, at: undefined }));
         }
       } else if (isStandardAxiom(ax)) continue;
       else if (isNativeAxiom(ax)) {
@@ -125,7 +125,7 @@ function buildAllTaint(
     for (const s of d.sorries) {
       const kind: "error" | "sorry" = s.synthetic ? "error" : "sorry";
       kinds.add(kind);
-      keys.add(doubtKey({ kind, in: s.in ?? ownerFallback, at: s.at }));
+      keys.add(doubtKey({ kind, origin: d.name, in: s.in ?? ownerFallback, at: s.at }));
     }
     if (d.kind === "axiom") {
       if (d.name === "sorryAx") {

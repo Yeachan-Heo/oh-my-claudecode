@@ -107,4 +107,3 @@ export function renderAutopilotCompact(state) {
     }
     return `${CYAN}AP:${phaseNum}/5${RESET}`;
 }
-//# sourceMappingURL=autopilot.js.map

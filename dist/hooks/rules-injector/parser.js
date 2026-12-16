@@ -292,4 +292,3 @@ function mergeGlobs(existing, newValue) {
     const newArray = Array.isArray(newValue) ? newValue : [newValue];
     return [...existingArray, ...newArray];
 }
-//# sourceMappingURL=parser.js.map

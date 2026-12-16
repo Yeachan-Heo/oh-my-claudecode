@@ -20,4 +20,3 @@ export declare const sessionHistoryTools: ToolDefinition<{
     contextChars: z.ZodOptional<z.ZodNumber>;
     workingDirectory: z.ZodOptional<z.ZodString>;
 }>[];
-//# sourceMappingURL=session-history-tools.d.ts.map

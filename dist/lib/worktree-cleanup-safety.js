@@ -92,4 +92,3 @@ export function validateWorktreeRemovalTarget(options) {
     }
     return { resolvedPath, matchedRoot };
 }
-//# sourceMappingURL=worktree-cleanup-safety.js.map

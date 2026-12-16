@@ -356,4 +356,3 @@ Before concluding, you MUST verify:
 - [ ] The user's original request is FULLY satisfied
 
 If ANY checkbox is unchecked, YOU ARE NOT DONE. Continue working.`;
-//# sourceMappingURL=definitions.js.map

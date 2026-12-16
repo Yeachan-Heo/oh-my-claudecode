@@ -3952,7 +3952,7 @@ describe('jev-compaction module: pasted text (OMC_JEV_COMPACT_PASTES)', () => {
   // A <pasted_content> tag says that the user pasted the text, not who wrote it. The rule under test: no sentence of the user leaves the
   // conversation, so a tag moves to a file only when Jev, who read all of it, says that none of it is the user's own writing; text outside
   // tags never moves; tags never join; the default is off.
-  // The tests below tune the stage to short tags and a lower bar (the example values of docs/HOOKS.md); the defaults (2000 characters, 0.8) are tested apart.
+  // The tests below tune the stage to short tags and a lower bar (the example values of docs/JEV.md); the defaults (2000 characters, 0.8) are tested apart.
   const PASTES = { ...ACTIVE_ENV, OMC_JEV_COMPACT_PASTES: 'active', OMC_JEV_COMPACT_PASTE_MIN_CHARS: '400', OMC_JEV_COMPACT_PASTE_YES: '0.7' };
   const DIR = `${STATE}/compaction-pastes/sess-1`;
   const tag = (inner, id = 1) => `<pasted_content id="${id}">${inner}</pasted_content>`;

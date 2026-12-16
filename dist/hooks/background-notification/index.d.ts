@@ -10,19 +10,29 @@
 import type { BackgroundManager, BackgroundTask } from '../../features/background-agent/index.js';
 import type { BackgroundNotificationHookConfig, BackgroundNotificationHookInput, BackgroundNotificationHookOutput, NotificationCheckResult } from './types.js';
 export type { BackgroundNotificationHookConfig, BackgroundNotificationHookInput, BackgroundNotificationHookOutput, NotificationCheckResult, } from './types.js';
-/** Hook name identifier */
+/**
+ * Hook name identifier
+ *
+ * @deprecated No replacement; removal in the next major.
+ */
 export declare const HOOK_NAME = "background-notification";
 /**
  * Check for pending background notifications
+ *
+ * @deprecated No replacement; removal in the next major.
  */
 export declare function checkBackgroundNotifications(sessionId: string, manager: BackgroundManager, config?: BackgroundNotificationHookConfig): NotificationCheckResult;
 /**
  * Process background notification event
+ *
+ * @deprecated No replacement; removal in the next major.
  */
 export declare function processBackgroundNotification(input: BackgroundNotificationHookInput, config?: BackgroundNotificationHookConfig): BackgroundNotificationHookOutput;
 /**
  * Handle event from BackgroundManager
  * This is called by the BackgroundManager when tasks complete
+ *
+ * @deprecated No replacement; removal in the next major.
  */
 export declare function handleBackgroundEvent(event: {
     type: string;
@@ -30,6 +40,8 @@ export declare function handleBackgroundEvent(event: {
 }, manager: BackgroundManager): void;
 /**
  * Create background notification hook handlers
+ *
+ * @deprecated No replacement; removal in the next major.
  */
 export declare function createBackgroundNotificationHook(manager: BackgroundManager, config?: BackgroundNotificationHookConfig): {
     /**
@@ -55,6 +67,7 @@ export declare function createBackgroundNotificationHook(manager: BackgroundMana
 };
 /**
  * Simple utility function for shell hook integration
+ *
+ * @deprecated No replacement; removal in the next major.
  */
 export declare function processBackgroundNotificationHook(input: BackgroundNotificationHookInput, config?: BackgroundNotificationHookConfig): Promise<BackgroundNotificationHookOutput>;
-//# sourceMappingURL=index.d.ts.map

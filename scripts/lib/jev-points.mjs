@@ -417,7 +417,7 @@ export const JEV_POINTS = {
     calibrationModel: 'not recorded',
     blocking: false,
     event: 'PreToolUse',
-    hook: 'delegation-enforcer',
+    hook: 'pre-tool-enforcer',
     summary: 'Which is the cheapest model that does the work well, and how much reasoning effort does it need?',
     variants: {
       ts: { questionSets: [MODEL_ROUTING_BASE_QUESTIONS] },
@@ -476,7 +476,7 @@ export const JEV_POINTS = {
     calibrationModel: 'not recorded',
     blocking: false,
     event: 'PreToolUse',
-    hook: 'delegation-enforcer',
+    hook: 'pre-tool-enforcer',
     summary: 'Does this tool input contain fallback/workaround language worth an advisory warning?',
     variants: {
       ts: { questionSets: [SLOP_WARNING_QUESTIONS] },
@@ -517,7 +517,7 @@ export const JEV_POINTS = {
     calibrationModel: 'not recorded',
     blocking: false,
     event: 'PreToolUse',
-    hook: 'delegation-enforcer (coordinator sessions)',
+    hook: 'pre-tool-enforcer (coordinator sessions)',
     summary: 'Should this task go to an agent in this session or to a separate background session?',
     variants: {
       script: { questionSets: [DELEGATION_QUESTIONS] },

@@ -4,11 +4,10 @@
  */
 
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { existsSync, readFileSync, unlinkSync } from 'fs';
+import { existsSync, readFileSync } from 'fs';
 import { join, resolve } from 'path';
 import {
   readLastToolError,
-  clearToolErrorState,
   getToolErrorRetryGuidance,
   type ToolErrorState
 } from '../index.js';
@@ -20,7 +19,6 @@ vi.mock('fs', async () => {
     ...actual,
     existsSync: vi.fn(),
     readFileSync: vi.fn(),
-    unlinkSync: vi.fn(),
   };
 });
 
@@ -160,65 +158,6 @@ describe('readLastToolError', () => {
 
     expect(readLastToolError(testDir, '../escape')).toBeNull();
     expect(readFileSync).not.toHaveBeenCalledWith(expect.stringContaining('escape'), 'utf-8');
-  });
-});
-
-describe('clearToolErrorState', () => {
-  const testDir = resolve('/test');
-  const errorPath = join(testDir, '.omc', 'state', 'last-tool-error.json');
-
-  beforeEach(() => {
-    vi.clearAllMocks();
-  });
-
-  it('removes state file when it exists', () => {
-    (existsSync as unknown as ReturnType<typeof vi.fn>).mockReturnValue(true);
-    (unlinkSync as unknown as ReturnType<typeof vi.fn>).mockReturnValue(undefined);
-
-    clearToolErrorState(testDir);
-
-    expect(existsSync).toHaveBeenCalledWith(errorPath);
-    expect(unlinkSync).toHaveBeenCalledWith(errorPath);
-  });
-
-  it('does not throw when file does not exist', () => {
-    (existsSync as unknown as ReturnType<typeof vi.fn>).mockReturnValue(false);
-
-    expect(() => clearToolErrorState(testDir)).not.toThrow();
-    expect(existsSync).toHaveBeenCalledWith(errorPath);
-    expect(unlinkSync).not.toHaveBeenCalled();
-  });
-
-  it('handles permission errors gracefully', () => {
-    (existsSync as unknown as ReturnType<typeof vi.fn>).mockReturnValue(true);
-    (unlinkSync as unknown as ReturnType<typeof vi.fn>).mockImplementation(() => {
-      throw new Error('EACCES: permission denied');
-    });
-
-    expect(() => clearToolErrorState(testDir)).not.toThrow();
-    expect(unlinkSync).toHaveBeenCalledWith(errorPath);
-  });
-
-  it('handles unlinkSync throwing ENOENT error', () => {
-    (existsSync as unknown as ReturnType<typeof vi.fn>).mockReturnValue(true);
-    (unlinkSync as unknown as ReturnType<typeof vi.fn>).mockImplementation(() => {
-      const error = new Error('ENOENT: no such file or directory') as NodeJS.ErrnoException;
-      error.code = 'ENOENT';
-      throw error;
-    });
-
-    expect(() => clearToolErrorState(testDir)).not.toThrow();
-  });
-
-  it('removes the session-scoped file when a session id is given (#5148)', () => {
-    const sessionPath = join(testDir, '.omc', 'state', 'sessions', 'sess-5148', 'last-tool-error-state.json');
-    (existsSync as unknown as ReturnType<typeof vi.fn>).mockReturnValue(true);
-    (unlinkSync as unknown as ReturnType<typeof vi.fn>).mockReturnValue(undefined);
-
-    clearToolErrorState(testDir, 'sess-5148');
-
-    expect(unlinkSync).toHaveBeenCalledWith(sessionPath);
-    expect(unlinkSync).not.toHaveBeenCalledWith(errorPath);
   });
 });
 
@@ -378,34 +317,6 @@ describe('Integration: Continuation message with tool error', () => {
 
     expect(fullMessage).toBe('[ULTRAWORK #5/50] Mode active. Continue working.');
     expect(fullMessage).not.toContain('[TOOL ERROR');
-  });
-
-  it('error state is cleared after reading', () => {
-    const testDir = resolve('/test');
-    const errorPath = join(testDir, '.omc', 'state', 'last-tool-error.json');
-    const recentError: ToolErrorState = {
-      tool_name: 'Bash',
-      error: 'Some error',
-      timestamp: new Date().toISOString(),
-      retry_count: 1,
-    };
-
-    (existsSync as unknown as ReturnType<typeof vi.fn>).mockReturnValue(true);
-    (readFileSync as unknown as ReturnType<typeof vi.fn>).mockReturnValue(
-      JSON.stringify(recentError)
-    );
-    (unlinkSync as unknown as ReturnType<typeof vi.fn>).mockReturnValue(undefined);
-
-    // Read error and generate message
-    const toolError = readLastToolError(testDir);
-    expect(toolError).not.toBeNull();
-
-    // Clear after reading
-    if (toolError) {
-      clearToolErrorState(testDir);
-    }
-
-    expect(unlinkSync).toHaveBeenCalledWith(errorPath);
   });
 });
 

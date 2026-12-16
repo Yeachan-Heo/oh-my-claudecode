@@ -10,6 +10,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseFacts } from "../../skills/statechart/scripts/lean/frontends/facts.ts";
 import { compileLean } from "../../skills/statechart/scripts/lean/pipeline.ts";
+import { approvedToolchain } from "../../skills/statechart/scripts/lean/toolchain.ts";
 import { stageOutput } from "../../skills/statechart/scripts/worker.ts";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
@@ -34,6 +35,52 @@ const temporary = async (fn: (dir: string) => unknown | Promise<unknown>) => {
 };
 
 if (process.env.STATECHART_LEAN_LIVE === "1") {
+  test("prepared local Lake package supplies setup artifacts and imported declarations", { timeout: 180_000 }, async () => {
+    await temporary((dir) => {
+      const toolchain = approvedToolchain();
+      fs.writeFileSync(path.join(dir, "lean-toolchain"), "leanprover/lean4:v4.34.1\n");
+      fs.writeFileSync(path.join(dir, "lakefile.toml"), 'name = "prepared"\n[[lean_lib]]\nname = "Imported"\n[[lean_lib]]\nname = "Proof"\n');
+      fs.writeFileSync(path.join(dir, "Imported.lean"), "namespace Imported\ntheorem identity (n : Nat) : n = n := rfl\nend Imported\n");
+      const file = path.join(dir, "Proof.lean");
+      fs.writeFileSync(file, "import Imported\nnamespace Proof\ntheorem main (n : Nat) : n = n := Imported.identity n\nend Proof\n");
+      // Preparation is explicit test setup; the proof-checking CLI must never build.
+      for (const args of [["--offline", "--no-cache", "update"], ["--offline", "--no-cache", "build", "Imported"]]) {
+        const result = spawnSync(toolchain.lake, args, {
+          cwd: dir, env: toolchain.env, encoding: "utf8", timeout: 60_000,
+        });
+        assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
+      }
+      const manifest = path.join(dir, "lake-manifest.json");
+      const artifact = path.join(dir, ".lake/build/lib/lean/Imported.olean");
+      assert.ok(fs.existsSync(manifest));
+      assert.ok(fs.existsSync(artifact));
+      const before = { manifest: read(manifest), artifact: fs.readFileSync(artifact), mtime: fs.statSync(artifact).mtimeMs };
+      const out = path.join(dir, "out");
+      const result = cli([file, "Proof.main", "--out", out], { LEAN_SYSROOT: toolchain.sysroot });
+      assert.equal(result.status, 0, result.stderr);
+      assert.equal(result.stderr, "");
+      assert.match(result.stdout, /Wrote /);
+      const facts = parseFacts(read(path.join(out, "facts.json")));
+      assert.equal(facts.file, "Proof.lean");
+      assert.equal(facts.target, "Proof.main");
+      assert.ok(facts.decls.find((decl) => decl.name === "Proof.main")?.uses.includes("Imported.identity"));
+      assert.equal(facts.decls.find((decl) => decl.name === "Imported.identity")?.module, "Imported");
+      assert.equal(read(manifest), before.manifest);
+      assert.deepEqual(fs.readFileSync(artifact), before.artifact);
+      assert.equal(fs.statSync(artifact).mtimeMs, before.mtime);
+
+      fs.unlinkSync(artifact);
+      const failedOut = path.join(dir, "failed-out");
+      const failed = cli([file, "Proof.main", "--out", failedOut], { LEAN_SYSROOT: toolchain.sysroot });
+      assert.equal(failed.status, 2, failed.stderr);
+      assert.match(failed.stderr, /lake setup-file failed without building or downloading|Lean extraction failed/);
+      assert.doesNotMatch(failed.stdout, /Wrote /);
+      assert.equal(fs.existsSync(failedOut), false);
+      assert.equal(fs.existsSync(artifact), false, "checking must not rebuild a missing import");
+      assert.equal(read(manifest), before.manifest);
+    });
+  });
+
   test("strict live native host publishes Lean clean and finding outputs through its own worker", { timeout: 180_000 }, async () => {
     await temporary((dir) => {
       for (const name of fs.readdirSync(leanCorpus).sort()) {
@@ -156,6 +203,87 @@ test("real Lean CLI fails closed for absent, wrong, relative and incomplete appr
     assert.equal(fs.existsSync(out), false);
   });
 });
+
+for (const mode of ["missing-manifest", "missing-artifacts", "setup-failure", "invalid-json", "prepared"] as const) {
+  test(`Lake host contract with local tool doubles: ${mode}`, { skip: process.platform === "win32" }, async () => {
+    await temporary((dir) => {
+      const sysroot = path.join(dir, "sysroot");
+      const pkg = path.join(dir, "package");
+      const log = path.join(dir, "calls.ndjson");
+      fs.mkdirSync(path.join(sysroot, "bin"), { recursive: true });
+      fs.mkdirSync(pkg);
+      fs.writeFileSync(path.join(pkg, "lakefile.toml"), 'name = "prepared"\n');
+      fs.writeFileSync(path.join(pkg, "lean-toolchain"), "leanprover/lean4:v4.34.1\n");
+      const file = path.join(pkg, "Clean.lean");
+      fs.copyFileSync(path.join(leanCorpus, "Clean/Clean.lean"), file);
+      const manifest = '{"version":"1.1.0","packages":[]}\n';
+      if (mode !== "missing-manifest") fs.writeFileSync(path.join(pkg, "lake-manifest.json"), manifest);
+      if (mode !== "missing-artifacts") fs.mkdirSync(path.join(pkg, ".lake"));
+      const setup = { name: "Clean", isModule: false, importArts: { Imported: { olean: "local import.olean" } }, dynlibs: [], plugins: [], options: {} };
+      const common = [
+        `#!${process.execPath}`,
+        'const fs = require("node:fs");',
+        'const assert = require("node:assert/strict");',
+        'const args = process.argv.slice(2);',
+        `fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify({ tool: require("node:path").basename(process.argv[1]), args, cwd: process.cwd() }) + "\\n");`,
+      ];
+      fs.writeFileSync(path.join(sysroot, "bin/lean"), [...common,
+        'if (args[0] === "--version") console.log("Lean (version 4.34.1, test double)");',
+        `else if (args[0] === "--print-prefix") console.log(${JSON.stringify(sysroot)});`,
+        'else {',
+        '  assert.equal(args[0], "--run");',
+        `  assert.deepEqual(JSON.parse(fs.readFileSync(args[2], "utf8")), ${JSON.stringify(setup)});`,
+        '  assert.deepEqual(args.slice(4), ["Clean.lean", "Clean.main"]);',
+        `  fs.writeFileSync(args[3], JSON.stringify(JSON.parse(fs.readFileSync(${JSON.stringify(path.join(leanCorpus, "Clean/facts.json"))}, "utf8"))) + "\\n");`,
+        '}',
+      ].join("\n"), { mode: 0o755 });
+      fs.writeFileSync(path.join(sysroot, "bin/lake"), [...common,
+        'if (args[0] === "--version") console.log("Lake (Lean version 4.34.1)");',
+        'else {',
+        '  assert.deepEqual(args, ["--offline", "--no-build", "--no-cache", "setup-file", "Clean.lean"]);',
+        mode === "setup-failure"
+          ? '  console.error("missing prepared import artifact"); process.exitCode = 1;'
+          : `  console.log(${JSON.stringify(mode === "invalid-json" ? "not setup JSON" : JSON.stringify(setup))});`,
+        '}',
+      ].join("\n"), { mode: 0o755 });
+      const out = path.join(dir, "out");
+      const result = cli([file, "Clean.main", "--out", out], { LEAN_SYSROOT: sysroot });
+      const calls = read(log).trim().split("\n").map((line) => JSON.parse(line) as { tool: string; args: string[]; cwd: string });
+      assert.ok(calls.every((call) => call.cwd === pkg));
+      assert.deepEqual(calls.slice(0, 3).map(({ tool, args }) => [tool, args]), [
+        ["lean", ["--version"]], ["lean", ["--print-prefix"]], ["lake", ["--version"]],
+      ]);
+      if (mode === "prepared") {
+        assert.equal(result.status, 0, result.stderr);
+        assert.equal(result.stderr, "");
+        assert.match(result.stdout, /Wrote /);
+        assert.equal(parseFacts(read(path.join(out, "facts.json"))).target, "Clean.main");
+        assert.equal(calls.length, 5);
+        assert.equal(calls[4].tool, "lean");
+        assert.equal(fs.existsSync(path.dirname(calls[4].args[2])), false, "temporary setup and facts must be removed");
+      } else {
+        assert.equal(result.status, 2, result.stderr);
+        assert.doesNotMatch(result.stdout, /Wrote /);
+        assert.equal(fs.existsSync(out), false);
+        if (mode === "missing-manifest" || mode === "missing-artifacts") {
+          assert.match(result.stderr, /Lake package is not prepared/);
+          assert.equal(calls.length, 3, "unprepared packages must not invoke setup-file or extraction");
+        } else {
+          assert.equal(calls.length, 4, "failed setup must not invoke extraction");
+          if (mode === "setup-failure") assert.match(result.stderr, /lake setup-file failed without building or downloading:\s+missing prepared import artifact/);
+          else assert.match(result.stderr, /JSON/);
+        }
+      }
+      if (calls.length > 3) assert.deepEqual(calls[3].args, ["--offline", "--no-build", "--no-cache", "setup-file", "Clean.lean"]);
+      assert.deepEqual(fs.readdirSync(pkg).sort(), [
+        ...(mode === "missing-artifacts" ? [] : [".lake"]), "Clean.lean",
+        ...(mode === "missing-manifest" ? [] : ["lake-manifest.json"]), "lakefile.toml", "lean-toolchain",
+      ]);
+      if (mode !== "missing-manifest") assert.equal(read(path.join(pkg, "lake-manifest.json")), manifest);
+      if (mode !== "missing-artifacts") assert.deepEqual(fs.readdirSync(path.join(pkg, ".lake")), []);
+    });
+  });
+}
 
 test("real CLI protects files, nonempty folders, broken links and empty output on Lean failure", async () => {
   await temporary((dir) => {

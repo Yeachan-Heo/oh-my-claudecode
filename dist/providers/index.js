@@ -222,4 +222,3 @@ export function getProviderFromCwd(cwd) {
         return null;
     return getProvider(name);
 }
-//# sourceMappingURL=index.js.map

@@ -47,4 +47,3 @@ export declare function triggerStopCallbacks(metrics: SessionMetrics, _input: {
 }, options?: TriggerStopCallbacksOptions): Promise<void>;
 /** Executes deferred actions only after the manifest worker has armed them. */
 export declare function runSessionEndDeferredAction(action: SessionEndDeferredAction, context: SessionEndActionContext): Promise<SessionEndActionOutcome>;
-//# sourceMappingURL=callbacks.d.ts.map

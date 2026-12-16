@@ -22,4 +22,3 @@
  * @returns true when debug output is requested
  */
 export declare function isDebugEnabled(scope?: string): boolean;
-//# sourceMappingURL=debug-flag.d.ts.map

@@ -80,4 +80,3 @@ export function parseIncomingAgentWrapper(content, sessionId) {
             };
     }
 }
-//# sourceMappingURL=agent-kind.js.map

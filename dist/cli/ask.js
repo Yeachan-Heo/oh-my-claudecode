@@ -187,6 +187,7 @@ export async function askCommand(args) {
             [ASK_ORIGINAL_TASK_ENV]: parsed.prompt,
         },
         stdio: ['ignore', 'pipe', 'pipe'],
+        windowsHide: true,
     });
     if (child.stdout && child.stdout.length > 0) {
         process.stdout.write(child.stdout);
@@ -204,4 +205,3 @@ export async function askCommand(args) {
         process.exitCode = status;
     }
 }
-//# sourceMappingURL=ask.js.map

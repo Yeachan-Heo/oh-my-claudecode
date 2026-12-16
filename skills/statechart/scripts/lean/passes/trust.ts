@@ -30,6 +30,7 @@ function ownDoubtsOf(lemma: Lemma): Doubt[] {
   for (const s of lemma.sorries) {
     out.push({
       kind: s.synthetic ? "error" : "sorry",
+      origin: s.origin,
       in: s.in,
       at: s.at,
     });
@@ -37,7 +38,7 @@ function ownDoubtsOf(lemma: Lemma): Doubt[] {
   for (const ax of lemma.axioms) {
     if (ax === "sorryAx") {
       if (lemma.sorries.length === 0)
-        out.push({ kind: "sorry", in: lemma.decl.userName, at: undefined });
+        out.push({ kind: "sorry", origin: lemma.decl.name, in: lemma.decl.userName, at: undefined });
       continue;
     }
     if (isStandardAxiom(ax)) continue;
