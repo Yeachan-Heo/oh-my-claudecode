@@ -218,7 +218,8 @@ function choose(profile, state, { session, model, now, avoid = [] }) {
   const entry = session === null ? undefined : own(state.sessions, session);
   const current = entry?.account ?? null;
   const pinned = entry?.pin?.account ?? null;
-  const free = (id) => !avoid.includes(id) && blockOf(state, id, model, now) === null;
+  // An account that left the profile is never chosen, even when the session still points at it.
+  const free = (id) => order.includes(id) && !avoid.includes(id) && blockOf(state, id, model, now) === null;
   const firstFree = (skip) => order.find((id) => id !== skip && free(id)) ?? null;
   let account;
   let reason;

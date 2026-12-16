@@ -187,6 +187,14 @@ describe.skipIf(process.platform === 'win32')('account pool core', () => {
     expect(accounts.select(f.profile, f.env, { session: null, avoid: ['a', 'b'], now: T0 })).toEqual({ ok: false, reason: 'exhausted', resetAt: null, account: null });
   });
 
+  it('a session that points at an account removed from the profile moves to an account still in it', () => {
+    const dir = join(tmp.dir, 'removed');
+    const before = fixture(dir, [account('a'), account('b')]);
+    expect(accounts.select(before.profile, before.env, { session: 's1', now: T0 }).account).toBe('a');
+    const after = fixture(dir, [account('b')]);
+    expect(accounts.select(after.profile, after.env, { session: 's1', now: T0 + 1 })).toEqual({ ok: true, account: 'b', reason: 'benched' });
+  });
+
   it('keeps the last quota answer of an account in a 0600 file and reads it back; a missing one reads as null', () => {
     const f = fixture(join(tmp.dir, 'last-quota'));
     expect(accounts.lastQuota(f.profile, f.env, 'a')).toBeNull();
