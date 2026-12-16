@@ -444,4 +444,3 @@ export function recordBaseline(path, commands, now = new Date()) {
 export function writeBaseline(path, commands, now = new Date()) {
     return recordBaseline(path, commands, now).written;
 }
-//# sourceMappingURL=feedback-baseline.js.map

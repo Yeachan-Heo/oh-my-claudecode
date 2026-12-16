@@ -17,4 +17,3 @@ import type { RuleFrontmatterResult } from './types.js';
  * - Claude Code 'paths' field (alias for globs)
  */
 export declare function parseRuleFrontmatter(content: string): RuleFrontmatterResult;
-//# sourceMappingURL=parser.d.ts.map

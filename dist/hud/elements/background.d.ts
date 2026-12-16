@@ -17,4 +17,3 @@ export declare function renderBackground(tasks: BackgroundTask[], labels?: Pick<
  * Format: bg:3/5 [explore,architect,...]
  */
 export declare function renderBackgroundDetailed(tasks: BackgroundTask[], labels?: Pick<HudLabels, 'background'>): string | null;
-//# sourceMappingURL=background.d.ts.map

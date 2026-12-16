@@ -133,4 +133,3 @@ export interface WikiConfig {
 }
 /** Default wiki configuration. */
 export declare const DEFAULT_WIKI_CONFIG: WikiConfig;
-//# sourceMappingURL=types.d.ts.map

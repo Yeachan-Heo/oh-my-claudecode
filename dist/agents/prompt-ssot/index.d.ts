@@ -17,4 +17,3 @@ export * from './compose.js';
 export * from './metrics.js';
 export { PROMPT_SECTIONS, getSection } from './sections.js';
 export { PROMPT_SSOT_MANIFEST, getProjectionSpec } from './manifest.js';
-//# sourceMappingURL=index.d.ts.map

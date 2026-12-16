@@ -50,4 +50,3 @@ export declare function getHardMaxIterations(): number;
 export declare function isRemoteMcpDisabled(): boolean;
 /** Convenience: are external LLM providers disabled? */
 export declare function isExternalLLMDisabled(): boolean;
-//# sourceMappingURL=security-config.d.ts.map

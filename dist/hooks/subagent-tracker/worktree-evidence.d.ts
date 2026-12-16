@@ -110,4 +110,3 @@ export declare function collectWorktreeDirtyEvidence(cwd: string, opts?: Worktre
  * missing cwd, git unavailable).
  */
 export declare function buildDirtyWorktreeNotice(evidence: WorktreeDirtyEvidence, agentId: string, agentType: string): string | null;
-//# sourceMappingURL=worktree-evidence.d.ts.map

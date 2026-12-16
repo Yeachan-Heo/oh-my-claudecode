@@ -14,4 +14,3 @@ export function warnIfWin32() {
         console.warn('');
     }
 }
-//# sourceMappingURL=win32-warning.js.map

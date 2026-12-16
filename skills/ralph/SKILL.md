@@ -36,7 +36,7 @@ NON-NEGOTIABLE, runs before any story work and at every verification gate:
 <Use_When>
 
 - Task requires guaranteed completion with verification (not just "do your best")
-- User says "ralph", "don't stop", "must complete", "finish this", or "keep going until done"
+- User says "ralph: <task>" (a bare "ralph" does not activate)
 - Work may span multiple iterations and needs persistence across retries
 - Task benefits from structured PRD-driven execution with reviewer sign-off
   </Use_When>

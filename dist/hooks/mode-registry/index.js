@@ -664,4 +664,3 @@ export function forceRemoveMarker(mode, cwd) {
         return false;
     }
 }
-//# sourceMappingURL=index.js.map

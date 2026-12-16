@@ -51,4 +51,3 @@ export declare function resolveBriefArg(briefArg: string): {
     text: string;
     source: LookoutReport["briefSource"];
 };
-//# sourceMappingURL=index.d.ts.map

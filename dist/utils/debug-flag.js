@@ -37,4 +37,3 @@ export function isDebugEnabled(scope) {
     const wanted = scope.trim().toLowerCase();
     return value.split(',').some((entry) => entry.trim() === wanted);
 }
-//# sourceMappingURL=debug-flag.js.map

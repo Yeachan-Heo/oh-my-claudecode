@@ -54,7 +54,7 @@ skill edits or new skills before the lessons evaporate.
    not silently dropped.
 3. **Synthesize**: read the whole transcript, merge duplicates, drop
    unevidenced claims, and rank by how often the lesson would recur.
-   **Filter**: Keep a
+   **Filter**: keep a
    lesson only if it will still hold in six months and would change what a
    future agent does. Normal proposals target a skill the session used;
    two cases are exceptions: a missed activation (target the skill that

@@ -3,7 +3,7 @@ import { spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { addCache, bashBlocks, CACHE_VERSIONS, CLAUDE_MD_OPTOUT, CLAUDE_MD_VERSION, PLUGIN_ID, runCommand, skillText, volumeFoldsCase, writeCaseFoldPreload, writeRegistry } from './helpers/omc-doctor-cache-fixture.js';
+import { addCache, bashBlocks, CACHE_VERSIONS, CLAUDE_MD_OPTOUT, CLAUDE_MD_VERSION, PLUGIN_ID, runCommand, runnable, skillText, volumeFoldsCase, writeCaseFoldPreload, writeRegistry } from './helpers/omc-doctor-cache-fixture.js';
 
 // Step 4 reads CLAUDE.md, the companion file it names and the other CLAUDE-*.md files of the config directory, and the
 // opt-out probe reads .omc-config.json. Only a regular file is read, like the registry in Step 1, because opening a FIFO
@@ -320,7 +320,7 @@ describe('omc-doctor opt-out probe names a file it cannot use', { timeout: 120_0
 // The marker line of the shell block of Step 4: grep fails with 2 for a file it cannot read and with 1 for one without
 // the marker, and only the second is "missing".
 describe.skipIf(!posix)('omc-doctor Step 4 shell block tells a CLAUDE.md it cannot read from one without the marker', { timeout: 120_000 }, () => {
-  const block = bashBlocks().find((b) => b.includes('Has OMC config"')) ?? '';
+  const block = runnable(bashBlocks().find((b) => b.includes('Has OMC config"')) ?? '');
   const markerLine = (setup: (dir: string) => void) => {
     const dir = world();
     try {
@@ -365,7 +365,7 @@ describe.skipIf(!posix)('omc-doctor Step 4 shell block tells a CLAUDE.md it cann
 // to either are not, and are skipped; a link that cannot be followed claims to be one and is unreadable. CLAUDE.md and the
 // file it names are different: they are there, so anything that is not a regular file is unreadable (tested above).
 describe.skipIf(!posix)('omc-doctor: what a CLAUDE-*.md entry is decides whether it is a companion, in the script and in the Step 4 block', { timeout: 120_000 }, () => {
-  const block = bashBlocks().find((b) => b.includes('Has OMC config"')) ?? '';
+  const block = runnable(bashBlocks().find((b) => b.includes('Has OMC config"')) ?? '');
   type Setup = (dir: string, name: string) => void;
   // Each entry is CLAUDE-a.md with the marker 5.8.0 behind it (where it can be read); CLAUDE-z.md is a file with 5.9.0.
   const kinds: Array<[string, Setup, 'decides' | 'skipped' | 'unreadable']> = [

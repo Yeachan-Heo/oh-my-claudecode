@@ -62,4 +62,3 @@ export const documentSpecialistAgent = {
     defaultModel: "sonnet",
     metadata: DOCUMENT_SPECIALIST_PROMPT_METADATA,
 };
-//# sourceMappingURL=document-specialist.js.map

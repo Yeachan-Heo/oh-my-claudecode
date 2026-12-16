@@ -358,4 +358,3 @@ export function detectArchitectRejection(text) {
     }
     return { rejected: false, feedback: '' };
 }
-//# sourceMappingURL=verifier.js.map

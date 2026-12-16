@@ -7,7 +7,7 @@
  * session group or pipeline run.
  *
  * Storage: .omc/state/shared-memory/{namespace}/{key}.json
- * Config gate: agents.sharedMemory.enabled in ~/.claude/.omc-config.json
+ * Config gate: agents.sharedMemory.enabled in ~/.claude/.omc-config.json, applied at tool registration (tool-registry.ts)
  *
  * @see https://github.com/anthropics/oh-my-claudecode/issues/1119
  */
@@ -52,4 +52,3 @@ export declare const sharedMemoryTools: (ToolDefinition<{
     namespace: z.ZodOptional<z.ZodString>;
     workingDirectory: z.ZodOptional<z.ZodString>;
 }>)[];
-//# sourceMappingURL=shared-memory-tools.d.ts.map

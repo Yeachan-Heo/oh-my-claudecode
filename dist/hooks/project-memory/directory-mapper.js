@@ -153,4 +153,3 @@ export function updateDirectoryAccess(directoryMap, dirPath) {
         directoryMap[dirPath].lastAccessed = Date.now();
     }
 }
-//# sourceMappingURL=directory-mapper.js.map

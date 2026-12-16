@@ -17,4 +17,3 @@ After the interview, generate a ralphthon-prd.json file in .omc/ with this struc
   "config": { "maxWaves": ${maxWaves}, "cleanWavesForTermination": 3, "pollIntervalMs": ${pollIntervalMs}, "idleThresholdMs": 30000, "maxRetries": 3, "skipInterview": false }
 }`;
 }
-//# sourceMappingURL=deep-interview-prompt.js.map
