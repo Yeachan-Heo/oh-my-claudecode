@@ -41,7 +41,7 @@ function cleanQualityGate(): object {
   return {
     aiSlopCleaner: { status: 'passed', evidence: 'ai-slop-cleaner ran on changed files' },
     verification: { status: 'passed', commands: ['npm test'], evidence: 'tests passed after cleaner' },
-    codeReview: { recommendation: 'APPROVE', architectStatus: 'CLEAR', evidence: '$code-review approved with CLEAR architecture' },
+    codeReview: { recommendation: 'APPROVE', architectStatus: 'CLEAR', evidence: 'code-reviewer approved with CLEAR architecture' },
   };
 }
 
@@ -105,6 +105,23 @@ describe('ultragoal artifacts', () => {
       expect(instruction).not.toMatch(/create_goal/);
       expect(instruction).not.toMatch(/update_goal/);
       expect(instruction).not.toMatch(/\bcodex\b/i);
+    });
+  });
+
+  // Content test, not a behaviour test: it pins the final-gate wording of the handoff text.
+  it.each(['per_story', 'aggregate'] as const)('names the code-reviewer and architect agents in the %s final gate, not $code-review', async (claudeGoalMode) => {
+    await withTempRepo(async (cwd) => {
+      await createUltragoalPlan(cwd, {
+        brief: 'brief',
+        claudeGoalMode,
+        goals: [{ title: 'Only', objective: 'Complete the only milestone.' }],
+      });
+
+      const started = await startNextUltragoal(cwd);
+      const instruction = buildClaudeGoalInstruction(started.goal!, started.plan);
+      expect(instruction).toContain('code-reviewer agent');
+      expect(instruction).toContain('architect agent');
+      expect(instruction).not.toContain('$code-review');
     });
   });
 

@@ -8,7 +8,7 @@
  * Ported from oh-my-opencode's rules-injector hook.
  */
 
-import { readFileSync } from 'fs';
+import { readFileSync, realpathSync } from 'fs';
 import { isAbsolute, relative, resolve } from 'path';
 import { findProjectRoot, findRuleFiles } from './finder.js';
 import {
@@ -34,6 +34,17 @@ export * from './finder.js';
 export * from './parser.js';
 export * from './matcher.js';
 export * from './storage.js';
+
+/**
+ * Resolve symlinks safely with fallback to original path.
+ */
+function safeRealpath(path: string): string {
+  try {
+    return realpathSync(path);
+  } catch {
+    return path;
+  }
+}
 
 /**
  * Session cache for injected rules.
@@ -66,6 +77,30 @@ export function createRulesInjectorHook(workingDirectory: string) {
   }
 
   /**
+   * True when `candidate` lies under `base` and has a `node_modules` segment in between. Segment matching is
+   * case-insensitive on every platform.
+   */
+  function hasNodeModulesSegment(base: string, candidate: string): boolean {
+    return relative(base, candidate)
+      .split(/[\\/]/)
+      .some(segment => segment.toLowerCase() === 'node_modules');
+  }
+
+  /**
+   * True when the path has a `node_modules` directory below the working directory. Files there belong to a dependency,
+   * so the rules shipped with them are not project rules. The path is checked as given, then its realpath is checked
+   * against the real working directory, so a symlinked working directory does not make ancestors count as below it.
+   */
+  function isInNodeModules(path: string): boolean {
+    if (hasNodeModulesSegment(workingDirectory, path)) return true;
+    try {
+      return hasNodeModulesSegment(safeRealpath(workingDirectory), realpathSync(path));
+    } catch {
+      return false;
+    }
+  }
+
+  /**
    * Process a file path and return the rules to inject within maxChars, and the paths of the rules that did not fit.
    * A rule that does not fit is not marked as injected, so a later tool call can still inject it.
    */
@@ -77,7 +112,7 @@ export function createRulesInjectorHook(workingDirectory: string) {
     scheduleCommit: (commit: () => void) => void,
   ): string {
     const resolved = resolveFilePath(filePath);
-    if (!resolved) return '';
+    if (!resolved || isInNodeModules(resolved)) return '';
 
     const projectRoot = findProjectRoot(resolved);
     const cache = getSessionCache(sessionId);
@@ -167,7 +202,7 @@ export function createRulesInjectorHook(workingDirectory: string) {
      */
     getRulesForFile: (filePath: string): (RuleToInject & { realPath: string })[] => {
       const resolved = resolveFilePath(filePath);
-      if (!resolved) return [];
+      if (!resolved || isInNodeModules(resolved)) return [];
 
       const projectRoot = findProjectRoot(resolved);
 

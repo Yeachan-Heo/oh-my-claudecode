@@ -1228,7 +1228,7 @@ OMC registers hook scripts across Claude Code lifecycle events. For detailed doc
 | **PostToolUseFailure** | `post-tool-use-failure.mjs`                                                                                       | 3s               |
 | **SubagentStart**      | `subagent-tracker.mjs start`                                                                                      | 3s               |
 | **SubagentStop**       | `subagent-tracker.mjs stop`                                                                                       | 5s               |
-| **PreCompact**         | `pre-compact.mjs`, `project-memory-precompact.mjs`                                                                | 10s trusted Worker, 5s |
+| **PreCompact**         | `pre-compact.mjs`                                                                                                 | 10s trusted Worker |
 | **Stop**               | `context-guard-stop.mjs`, `workflow-drift-guard.mjs`, `persistent-mode.mjs`, `code-simplifier.mjs`                | 5s, 3s, 20s, 10s; trusted Workers for `context-guard-stop`, `workflow-drift-guard`, `code-simplifier` |
 | **SessionEnd**         | `session-end.mjs`                                                                                                 | 30s              |
 
