@@ -131,6 +131,7 @@ describe('TASK_STATE: the task of a scoring request', () => {
     ];
     const withSwitch = await compactOnce(messages, { env: ON, usage: hostUsage(150000) }, { trigger: 'manual' });
     const without = await compactOnce(messages, { env: OFF, usage: hostUsage(150000) }, { trigger: 'manual' });
+    expect(compactRecord(withSwitch)).toHaveProperty('mentioned');
     expect(compactRecord(withSwitch).mentioned).toBe(compactRecord(without).mentioned);
   });
 
@@ -139,20 +140,24 @@ describe('TASK_STATE: the task of a scoring request', () => {
     const subjects = Array.from({ length: 12 }, (_, k) => `${k}`.repeat(200));
     const messages = [
       owner(longGoal), say('Ok.'),
+      owner('W2 text.'), say('Ok.'),
+      owner('W3 text.'), say('Ok.'),
+      owner('W4 text.'), say('Ok.'),
       ...subjects.flatMap((subject, k) => call(k + 1, 'TaskCreate', { subject }, `Task #${k + 1} created successfully: ${subject}`)),
       ...reads(10, 20),
       say('Summary: done.'),
     ];
     const { task } = await taskOf(messages);
     expect(task[0]).toBe(longGoal.slice(0, 800));
-    expect(task.at(-1).length).toBeLessThanOrEqual(400);
+    expect(task.at(-1).startsWith('Open tasks: ')).toBe(true);
+    expect(task.at(-1)).toHaveLength(400);
   });
 });
 
 describe('TASK_STATE: the source', () => {
   it('every userTask call reads the prefixes of the task state, none of them the plain list', () => {
     const source = readFileSync(new URL('../../hooks/jev-compaction.mjs', import.meta.url), 'utf8');
-    const calls = source.split('\n').filter((line) => line.includes('userTask(messages'));
+    const calls = source.split('\n').filter((line) => line.includes('userTask(messages') && !line.includes('function '));
     expect(calls).toHaveLength(3);
     for (const line of calls) {
       expect(line).toContain('taskPrefixesOf(cfg)');
