@@ -392,6 +392,17 @@ export function applyUpdate(items, input, noteField) {
   return list;
 }
 
+// The tasks without an id are the ones this list owns (a task with an id is held by the host, so its status is not changed here): at most
+// one of them stays in progress, the first, and when no task of the list is in progress the first pending one without an id starts.
+function normalizeInProgress(list) {
+  const own = list.filter((x) => x.id === undefined);
+  for (const x of own.filter((y) => y.status === 'in_progress').slice(1)) x.status = 'pending';
+  if (list.some((x) => x.status === 'in_progress')) return list;
+  const next = own.find((x) => x.status === 'pending');
+  if (next) next.status = 'in_progress';
+  return list;
+}
+
 // The id of a task from the TaskCreate result: an object with an id (task.id, taskId, id) or the text "Task #<id> created successfully".
 export function taskIdOf(response) {
   const fromObject = (o) => {
@@ -446,7 +457,10 @@ export function nextList(record, data, env = process.env, broken = false) {
   const input = data?.tool_input && typeof data.tool_input === 'object' ? data.tool_input : {};
   const items = Array.isArray(record?.items) ? record.items : [];
   if (broken && !replacesList(tool, input)) return null;
-  if (LIST_TOOL_RE.test(tool)) return applyUpdate(items, input, 'note');
+  if (LIST_TOOL_RE.test(tool)) {
+    const list = applyUpdate(items, input, 'note');
+    return list ? normalizeInProgress(list) : null; // applyUpdate returns fresh copies, so the normalized list is new as well
+  }
   if (tool === 'mcp__ccd_turn__update_plan') return applyUpdate(items, input, null);
   if (tool === 'mcp__ccd_turn__wrap_up') return items.length ? items.map((x) => ({ ...x, status: 'completed' })) : null; // wrap_up checks off the task list (its description)
   if (tool === 'TodoWrite') {

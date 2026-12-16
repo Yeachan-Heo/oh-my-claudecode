@@ -645,7 +645,8 @@ describe('task list: storage library', () => {
     expect(s.code).toBe(0);
     const statuses = L.readList(sid, 'j1', envFor()).items.map((x) => x.status);
     expect(statuses).toHaveLength(50);
-    expect(statuses.every((x) => (Object.keys(sent)[0] === 'done' ? x === 'completed' : x === 'pending'))).toBe(true);
+    // the first task of an items list starts, as none is in progress; a done list completes all, so no task starts
+    expect(statuses).toEqual(Object.keys(sent)[0] === 'done' ? Array(50).fill('completed') : ['in_progress', ...Array(49).fill('pending')]);
     // and the event on disk holds the array itself, not text
     const kept = eventFiles(sid, 'j1').map((f) => JSON.parse(readFileSync(join(LOGS, 'lists', sid, 'j1.events', f), 'utf8')).tool_input);
     expect(kept.some((x) => Array.isArray(x.done) && x.done.length === 50)).toBe(Object.keys(sent)[0] === 'done');
@@ -1252,7 +1253,7 @@ describe('task list: session retention sweep', () => {
         L.recordListCall(postToolUse(sid, LIST_TOOL, { done: [2] }), envFor(), now);
         sweepAgain();
         expect(existsSync(moved)).toBe(false);
-        expect(shown(sid)).toEqual(['Moved list:pending', 'Second:completed']);
+        expect(shown(sid)).toEqual(['Moved list:in_progress', 'Second:completed']); // the first open task without an id starts after the list call
         expect(rowsSince(rows)).toBe(0);
       });
 
