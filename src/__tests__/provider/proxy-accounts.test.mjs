@@ -1,4 +1,4 @@
-/* global process, Buffer, URL, setTimeout, clearTimeout */
+/* global process, Buffer, setTimeout, clearTimeout */
 // Gateway with an account pool (profile accountPool.enabled). Each case starts a real detached server on port 0 whose
 // upstream is a fake provider on 127.0.0.1. The fake recognizes the account by the key the gateway sends. Account
 // ids are "alpha" and "beta"; the keys live in key files and never on a command line.
