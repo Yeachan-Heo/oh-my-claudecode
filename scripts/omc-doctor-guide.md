@@ -135,9 +135,9 @@ node "$S" cache-stale
 
 The fix for a missing or outdated CLAUDE.md (the rule of "Fix: Missing/Outdated CLAUDE.md" in the skill, whose condition the skill keeps):
 
-Fetch latest from GitHub and write to `${CLAUDE_CONFIG_DIR:-~/.claude}/CLAUDE.md`. If CLAUDE.md is a link that leads into `plugins/cache` or `plugins/marketplaces` of the configuration directory, write nothing and say where it leads: the cache cleanup and the marketplace update remove or replace what lies there. When that file exists, first copy it (`cp -n -p`) to a new `CLAUDE.md.bak-<UTC time>-<pid>` beside it and write only after the copy succeeded; if it fails, leave CLAUDE.md as it is and say so. The copy is a new regular file in the configuration directory itself, also when CLAUDE.md is a link:
+Fetch from GitHub and write to `${CLAUDE_CONFIG_DIR:-~/.claude}/CLAUDE.md`. Pin the source first: verify that the URL and ref belong to `Yeachan-Heo/oh-my-claudecode` and pin an immutable ref (the active release tag or a commit SHA), never a moving branch or unverified URL. If CLAUDE.md is a link that leads into `plugins/cache` or `plugins/marketplaces` of the configuration directory, write nothing and say where it leads: the cache cleanup and the marketplace update remove or replace what lies there. When that file exists, first copy it (`cp -n -p`) to a new `CLAUDE.md.bak-<UTC time>-<pid>` beside it and write only after the copy succeeded; if it fails, leave CLAUDE.md as it is and say so. Before writing, show the user the fetched content and a diff against the existing CLAUDE.md (or state that it is a new file) and obtain explicit user confirmation; without that confirmation, write nothing. The copy is a new regular file in the configuration directory itself, also when CLAUDE.md is a link:
 ```
-WebFetch(url: "https://raw.githubusercontent.com/Yeachan-Heo/oh-my-claudecode/main/docs/CLAUDE.md", prompt: "Return the complete raw markdown content exactly as-is")
+WebFetch(url: "https://raw.githubusercontent.com/Yeachan-Heo/oh-my-claudecode/<pinned-ref>/docs/CLAUDE.md", prompt: "Return the complete raw markdown content exactly as-is")
 ```
 
 
