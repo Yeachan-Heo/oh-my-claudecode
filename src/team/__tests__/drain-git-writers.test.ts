@@ -1,10 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { execFileSync } from 'node:child_process';
 
 import type { GitFixture } from './helpers/git-fixture.js';
-import { createMergeFixture } from './helpers/merge-fixture.js';
+import { createMergeFixture, hasExited } from './helpers/merge-fixture.js';
 import type { OrchestratorConfig } from '../merge-orchestrator.js';
 import { createDrainGit, DrainTimeout } from '../drain-git.js';
 import { installDrainHooks } from '../drain-hook-proxy.js';
@@ -426,5 +426,106 @@ describe('Team drain Git helper writers', () => {
     git(repoRoot, `--git-dir=${common}`, 'update-ref', ref, 'HEAD');
     expect(git(repoRoot, 'rev-parse', ref)).toBe(git(repoRoot, 'rev-parse', 'HEAD'));
     expect(existsSync(lock)).toBe(false);
+  }, 10000);
+
+  it.skipIf(process.platform !== 'linux')('tracks a detached setsid hook writer until termination', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const merger = join(repoRoot, '..', 'detached-merger');
+    git(repoRoot, 'worktree', 'add', '--force', merger, leaderBranch);
+    const ref = 'refs/heads/bookkeeping';
+    const lock = join(git(repoRoot, 'rev-parse', '--absolute-git-dir'), ref + '.lock');
+    const hook = installGitHook('post-index-change', [
+      'setsid git update-ref ' + ref + ' HEAD </dev/null >/dev/null 2>&1 &',
+      'echo $! > "$0.pid"',
+      'sleep 60',
+    ].join('\n'));
+    const transaction = installGitHook('reference-transaction', [
+      `[ "$1" = prepared ] && grep -q " ${ref}$" || exit 0`,
+      'touch "$0.ready"',
+      'sleep 60',
+    ].join('\n'));
+    const runner = createDrainGit(Date.now() + 2000, merger, `refs/heads/${leaderBranch}`);
+    let detached = 0;
+    const running = runner.git(merger, 'read-tree', 'HEAD').then(
+      () => undefined,
+      (error: unknown) => error,
+    );
+    try {
+      await vi.waitFor(() => {
+        expect(existsSync(transaction + '.ready')).toBe(true);
+        expect(existsSync(hook + '.pid')).toBe(true);
+      }, { timeout: 1500, interval: 10 });
+      detached = Number(readFileSync(hook + '.pid', 'utf8'));
+      expect(hasExited(detached)).toBe(false);
+      expect(existsSync(lock)).toBe(true);
+      expect(await running).toBeInstanceOf(DrainTimeout);
+    } finally {
+      await runner.dispose();
+      if (detached && !hasExited(detached)) {
+        try { process.kill(detached, 'SIGKILL'); } catch { /* already gone */ }
+      }
+    }
+    expect(hasExited(detached)).toBe(true);
+    expect(existsSync(lock)).toBe(false);
+    installGitHook('reference-transaction', 'cat >/dev/null');
+    git(repoRoot, 'update-ref', ref, 'HEAD');
+    expect(git(repoRoot, 'rev-parse', ref)).toBe(git(repoRoot, 'rev-parse', 'HEAD'));
+  }, 10000);
+
+  it.skipIf(process.platform !== 'linux')('retains late pending multi-ref batch locks through timeout escalation', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const merger = join(repoRoot, '..', 'late-batch-merger');
+    git(repoRoot, 'worktree', 'add', '--force', merger, leaderBranch);
+    const common = git(repoRoot, 'rev-parse', '--absolute-git-dir');
+    const batch = join(repoRoot, 'batch-input');
+    writeFileSync(batch, [1, 2].map(index => `create refs/heads/late-${index} HEAD`).join('\n') + '\n');
+    const locks = [1, 2].map(index => join(common, `refs/heads/late-${index}.lock`));
+    vi.stubEnv('LATE_BATCH', batch);
+    installGitHook('reference-transaction', [
+      '[ "$1" = prepared ] && grep -q " refs/heads/late-1$" || exit 0',
+      'touch "$0.ready"',
+      'sleep 60',
+    ].join('\n'));
+    installGitHook('post-index-change', [
+      'unset $(git rev-parse --local-env-vars)',
+      'trap \'git update-ref --stdin < "$LATE_BATCH"\' TERM',
+      'sleep 60 & wait',
+    ].join('\n'));
+    const runner = createDrainGit(Date.now() + 2000, merger, `refs/heads/${leaderBranch}`);
+    try {
+      await expect(runner.git(merger, 'read-tree', 'HEAD')).rejects.toBeInstanceOf(DrainTimeout);
+    } finally {
+      await runner.dispose();
+    }
+    for (const lock of locks) expect(existsSync(lock), lock).toBe(false);
+    installGitHook('reference-transaction', 'cat >/dev/null');
+    git(repoRoot, 'update-ref', 'refs/heads/late-1', 'HEAD');
+    expect(git(repoRoot, 'rev-parse', 'refs/heads/late-1')).toBe(git(repoRoot, 'rev-parse', 'HEAD'));
+  }, 10000);
+
+  it.skipIf(process.platform !== 'linux')('pins writable packed-store descriptors created before reference hooks', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const merger = join(repoRoot, '..', 'packed-open-merger');
+    git(repoRoot, 'worktree', 'add', '--force', merger, leaderBranch);
+    const common = git(repoRoot, 'rev-parse', '--absolute-git-dir');
+    const helper = join(repoRoot, 'git');
+    copyFileSync(execFileSync('sh', ['-c', 'command -v sleep'], { encoding: 'utf8' }).trim(), helper);
+    chmodSync(helper, 0o755);
+    const locks = ['packed-refs.lock', 'packed-refs.new'].map(name => join(common, name));
+    vi.stubEnv('FAKE_GIT', helper);
+    vi.stubEnv('PACKED_LOCK', locks[0]);
+    vi.stubEnv('PACKED_NEW', locks[1]);
+    installGitHook('post-index-change', [
+      '"$FAKE_GIT" 60 > "$PACKED_NEW" 2> "$PACKED_LOCK" &',
+      'sleep 60',
+    ].join('\n'));
+    const runner = createDrainGit(Date.now() + 2000, merger, `refs/heads/${leaderBranch}`);
+    try {
+      await expect(runner.git(merger, 'read-tree', 'HEAD')).rejects.toBeInstanceOf(DrainTimeout);
+      for (const lock of locks) expect(existsSync(lock), lock).toBe(true);
+    } finally {
+      await runner.dispose();
+    }
+    for (const lock of locks) expect(existsSync(lock), lock).toBe(false);
   }, 10000);
 });

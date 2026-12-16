@@ -155,9 +155,124 @@ function releaseRefPins(scratch: string, deadline: number, dir = dirname(scratch
   }
 }
 
+const ROOT_OPEN_LOCKS = new Set(['shallow.lock', 'packed-refs.lock', 'packed-refs.new']);
+const RESERVATION_ENV = 'OMC_DRAIN_RESERVATION';
+
+function isOpenLockPath(path: string): boolean {
+  return ROOT_OPEN_LOCKS.has(path) ||
+    /^(?:worktrees\/[^/]+\/)?(?:index|(?:logs\/)?(?:HEAD|refs\/.+))\.lock$/.test(path);
+}
+
+function openLockPin(scratch: string, path: string): string {
+  if (ROOT_OPEN_LOCKS.has(path)) return join(scratch, path);
+  if (/^(?:worktrees\/[^/]+\/)?index\.lock$/.test(path)) return join(scratch, dirname(path), 'open-index.lock');
+  return join(scratch, 'open', path);
+}
+
+function pinOpenLock(scratch: string, lock: string, path: string): void {
+  const target = lstatSync(lock, { bigint: true, throwIfNoEntry: false });
+  if (!target?.isFile() || !target.ino) return;
+  const pin = openLockPin(scratch, path);
+  mkdirSync(dirname(pin), { recursive: true });
+  if (sameFile(pin, lock)) return;
+  if (existsSync(pin)) unlinkSync(pin);
+  linkSync(lock, pin);
+  const pinned = lstatSync(pin, { bigint: true });
+  if (pinned.ino !== target.ino || pinned.dev !== target.dev) unlinkSync(pin);
+}
+
+function hasReservationMarker(pid: string, scratch: string): boolean {
+  try {
+    return readFileSync(`/proc/${pid}/environ`).includes(Buffer.from(`${RESERVATION_ENV}=${scratch}\0`));
+  } catch {
+    return false;
+  }
+}
+
+interface TrackedWriter { pid: number; start: string }
+
+function trackedWriters(scratch: string): TrackedWriter[] {
+  if (process.platform !== 'linux') return [];
+  const writers: TrackedWriter[] = [];
+  try {
+    for (const id of readdirSync('/proc')) {
+      if (!/^\d+$/.test(id)) continue;
+      try {
+        const comm = readFileSync(`/proc/${id}/comm`, 'utf8').trim();
+        if (comm !== 'git' && comm !== 'sh') continue;
+        const stat = readFileSync(`/proc/${id}/stat`, 'utf8');
+        const fields = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
+        if (fields[0] === 'Z' || !hasReservationMarker(id, scratch)) continue;
+        writers.push({ pid: Number(id), start: fields[19] });
+      } catch { /* Processes may exit or deny inspection. */ }
+    }
+  } catch { /* Never prevent cancellation. */ }
+  return writers;
+}
+
+function signalTrackedWriters(scratch: string, signal: NodeJS.Signals): void {
+  for (const writer of trackedWriters(scratch)) {
+    try {
+      const stat = readFileSync(`/proc/${writer.pid}/stat`, 'utf8');
+      const fields = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
+      if (fields[0] !== 'Z' && fields[19] === writer.start) process.kill(writer.pid, signal);
+    } catch { /* The writer exited or its pid was recycled. */ }
+  }
+}
+
+function captureDarwinOpenLocks(scratch: string, group: number): void {
+  try {
+    const common = realpathSync(commonDir(dirname(scratch)));
+    const ps = spawnSync('ps', ['-axo', 'pid=,pgid=,comm='], {
+      encoding: 'utf8', env: { ...process.env, LC_ALL: 'C' }, timeout: 2000, windowsHide: true,
+    });
+    if (ps.status !== 0 || !ps.stdout) return;
+    for (const line of ps.stdout.split('\n')) {
+      const match = /^\s*(\d+)\s+(\d+)\s+(.+?)\s*$/.exec(line);
+      if (!match || Number(match[2]) !== group || basename(match[3]) !== 'git') continue;
+      const lsof = spawnSync('/usr/sbin/lsof', ['-nP', '-p', match[1], '-F', 'pafni'], {
+        encoding: 'utf8', timeout: 2000, windowsHide: true,
+      });
+      if (lsof.status !== 0 && !lsof.stdout) continue;
+      let mode = '';
+      let name = '';
+      let inode = '';
+      const flush = () => {
+        if ((mode.includes('w') || mode.includes('u')) && name.startsWith(common + sep)) {
+          const path = name.slice(common.length + 1);
+          if (isOpenLockPath(path) && checkoutFile(common, path) === name) {
+            try {
+              const target = lstatSync(name, { bigint: true, throwIfNoEntry: false });
+              if (target?.isFile() && target.ino && (!inode || BigInt(inode) === target.ino)) {
+                pinOpenLock(scratch, name, path);
+              }
+            } catch { /* One descriptor can close while others still need pinning. */ }
+          }
+        }
+        mode = '';
+        name = '';
+        inode = '';
+      };
+      for (const field of lsof.stdout.split('\n')) {
+        const kind = field[0];
+        const value = field.slice(1);
+        if (kind === 'f') flush();
+        else if (kind === 'a') mode = value;
+        else if (kind === 'n') name = value;
+        else if (kind === 'i') inode = value;
+      }
+      flush();
+    }
+  } catch { /* Never prevent cancellation or remove an unverifiable lock. */ }
+}
+
 // Fetch during pack transfer and nested add during filtering hold locks
 // before any hook can pin them. Require a writable descriptor in our Git group.
 function captureOpenLocks(scratch: string, group: number): void {
+  if (process.platform === 'darwin') {
+    captureDarwinOpenLocks(scratch, group);
+    return;
+  }
   if (process.platform !== 'linux') return;
   try {
     const common = realpathSync(commonDir(dirname(scratch)));
@@ -165,18 +280,18 @@ function captureOpenLocks(scratch: string, group: number): void {
       if (!/^\d+$/.test(id)) continue;
       const proc = `/proc/${id}`;
       try {
+        if (readFileSync(`${proc}/comm`, 'utf8').trim() !== 'git') continue;
         const stat = readFileSync(`${proc}/stat`, 'utf8');
-        if (Number(stat.slice(stat.lastIndexOf(')') + 2).split(' ')[2]) !== group ||
-            readFileSync(`${proc}/comm`, 'utf8').trim() !== 'git') continue;
+        if (Number(stat.slice(stat.lastIndexOf(')') + 2).split(' ')[2]) !== group &&
+            !hasReservationMarker(id, scratch)) continue;
         for (const fd of readdirSync(`${proc}/fd`)) {
           try {
             // Discover linked indexes from descriptors without scanning every worktree.
             const lock = readlinkSync(`${proc}/fd/${fd}`);
             if (!lock.startsWith(common + sep)) continue;
             const path = lock.slice(common.length + 1);
-            // Reflog expiry holds both locks without a reference transaction.
-            if (path !== 'shallow.lock' &&
-              !/^(?:worktrees\/[^/]+\/)?(?:index|(?:logs\/)?(?:HEAD|refs\/.+))\.lock$/.test(path)) continue;
+            // Reflog expiry, shallow fetch and pack-refs hold locks before hooks.
+            if (!isOpenLockPath(path)) continue;
             if (checkoutFile(common, path) !== lock) continue;
             const target = lstatSync(lock, { bigint: true, throwIfNoEntry: false });
             if (!target?.isFile() || !target.ino) continue;
@@ -184,16 +299,7 @@ function captureOpenLocks(scratch: string, group: number): void {
             if (open?.ino !== target.ino || open.dev !== target.dev) continue;
             const flags = /^flags:\s+([0-7]+)/m.exec(readFileSync(`${proc}/fdinfo/${fd}`, 'utf8'));
             if (!flags || !(parseInt(flags[1], 8) & 3)) continue;
-            const pin = path === 'shallow.lock' ? join(scratch, path)
-            : /^(?:worktrees\/[^/]+\/)?index\.lock$/.test(path)
-              ? join(scratch, dirname(path), 'open-index.lock')
-              : join(scratch, 'open', path);
-            mkdirSync(dirname(pin), { recursive: true });
-            if (sameFile(pin, lock)) continue;
-            if (existsSync(pin)) unlinkSync(pin);
-            linkSync(lock, pin);
-            const pinned = lstatSync(pin, { bigint: true });
-            if (pinned.ino !== target.ino || pinned.dev !== target.dev) unlinkSync(pin);
+            pinOpenLock(scratch, lock, path);
           } catch {
             // One descriptor can close while others still need pinning.
           }
@@ -387,16 +493,21 @@ export function createDrainGit(deadline: number, mergerPath: string, leaderRef: 
       // so finish the group even when Git exits before the escalation timer.
       const force = () => {
         // TERM handlers can start new writers during the grace period.
-        if (scratch) captureOpenLocks(scratch, pid);
+        if (scratch) {
+          captureBatches(scratch, leaderRef, Math.max(deadline, Date.now() + 250), cleanup);
+          captureOpenLocks(scratch, pid);
+        }
         try {
           process.kill(-pid, 'SIGKILL');
         } catch {
           // The detached group may already be gone. Never signal a recycled PID.
           if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
         }
+        if (scratch) signalTrackedWriters(scratch, 'SIGKILL');
       };
       if (child.exitCode === null && child.signalCode === null) void killProcessTree(pid, 'SIGTERM');
       else force();
+      if (scratch) signalTrackedWriters(scratch, 'SIGTERM');
       // An overdue finish retry can run before an overdue escalation. Only
       // start the reap window once SIGKILL has actually been dispatched.
       const escalation = setTimeout(() => {
@@ -433,7 +544,7 @@ export function createDrainGit(deadline: number, mergerPath: string, leaderRef: 
     else argv.push(...args);
     try {
       const { status, stdout } = process.platform === 'win32'
-        ? await (windows ??= startWindowsDrainGit(env)).run(cwd, argv, input, indexDir)
+        ? await (windows ??= startWindowsDrainGit(env)).run(cwd, argv, input, indexDir, scratch)
         : await runPosix(cwd, argv, input, indexDir, proxy?.bin, proxy ? scratch : indexDir);
       if (cleanup.exhausted || Date.now() >= deadline) throw new DrainTimeout();
       if (status !== 0) {
@@ -460,11 +571,12 @@ export PATH="$OMC_DRAIN_EXEC_PATH:$PATH"
 export GIT_EXEC_PATH=${shellQuote(transportBin)}` : ''}
 exec git "$@"`;
       // Worker audits use their real index, but their filters can still write refs.
+      const childEnv = scratch ? { ...env, [RESERVATION_ENV]: scratch } : env;
       const child = spawn(registration ? '/bin/sh' : 'git', registration
         ? ['-c', launch, 'omc-drain', ...args]
         : args, {
         cwd, windowsHide: true, detached: true,
-        env: indexDir ? { ...env, GIT_INDEX_FILE: join(indexDir, 'index') } : env,
+        env: indexDir ? { ...childEnv, GIT_INDEX_FILE: join(indexDir, 'index') } : childEnv,
       });
       active = child;
       let stdout = '';
@@ -490,7 +602,9 @@ exec git "$@"`;
       // Redirected hook children can survive close. Keep the group registered
       // (including git-pid for restart) until no writer can still be running.
       const finish = (status: number | null) => {
-        if (child.pid && !exited(child.pid, true)) {
+        const writersAlive = Boolean((child.pid && !exited(child.pid, true)) ||
+          (scratch && trackedWriters(scratch).length > 0));
+        if (writersAlive) {
           if (Date.now() < terminationDeadline) {
             setTimeout(() => finish(status), 10);
             return;
@@ -568,7 +682,8 @@ exec git "$@"`;
     const indexDir = scratch;
     const invoke = async () => {
       const batches = setInterval(() => {
-        if (!expired) captureBatches(indexDir, leaderRef, deadline, cleanup);
+        // TERM handlers and closing hooks can publish late batches during the grace period.
+        captureBatches(indexDir, leaderRef, expired ? Math.max(deadline, Date.now() + 250) : deadline, cleanup);
       }, 10);
       try {
         return await run(cwd, args, undefined, proxy);
