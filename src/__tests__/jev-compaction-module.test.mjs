@@ -2991,6 +2991,7 @@ describe('jev-compaction module: settings fallback for the options of the stages
     ['OMC_JEV_COMPACT_JEV_STAGES', 'active', (c) => c.jevStages, true, false],
     ['OMC_JEV_COMPACT_OWNER_LAST', 'active', (c) => c.ownerLast, true, false],
     ['OMC_JEV_COMPACT_ARCHIVE', 'active', (c) => c.archive, 'active', 'off'],
+    ['OMC_JEV_COMPACT_ERROR_DIGEST', '1', (c) => c.errorDigest, true, false],
     ['OMC_JEV_COMPACT_JEV_USAGE', '1', (c) => c.jevUsage, true, false],
     ['OMC_JEV_COMPACT_TAIL_BY_LOOP', 'active', (c) => c.tailByLoop, true, false],
     ['OMC_JEV_COMPACT_HOST_ATTACHMENTS', '1', (c) => c.hostAttachments, true, false],

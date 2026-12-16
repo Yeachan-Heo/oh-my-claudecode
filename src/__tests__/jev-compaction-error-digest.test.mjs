@@ -5,6 +5,7 @@
  * are a map in memory.
  */
 
+import { Buffer } from 'node:buffer';
 import { describe, expect, it } from 'vitest';
 
 import { errorDigestOf, register, seriesRuns } from '../../hooks/jev-compaction.mjs';
