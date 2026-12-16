@@ -184,8 +184,8 @@ while ($null -ne ($line = $reader.ReadLine())) {
     $info.CreateNoWindow = $true
     $info.RedirectStandardInput = $info.RedirectStandardOutput = $true
     $info.StandardOutputEncoding = $utf8
-    $scratch = if ($request.scratch) { [string]$request.scratch } elseif ($request.indexDir) { [string]$request.indexDir } else { $null }
-    [DrainJob]::Scratch = $scratch
+    if ($request.scratch) { [DrainJob]::Scratch = [string]$request.scratch }
+    elseif ($request.indexDir) { [DrainJob]::Scratch = [string]$request.indexDir }
     if ($request.indexDir) {
         $info.EnvironmentVariables['GIT_INDEX_FILE'] = [IO.Path]::Combine($request.indexDir, 'index')
     }
