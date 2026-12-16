@@ -159,10 +159,10 @@ describe.skipIf(process.platform === 'win32')('provider profile accounts', () =>
     const { env } = writeAccounts(join(dir, 'cfg'), [account('alpha', { file: keyA }), account('beta', { file: keyB })]);
     const loaded = profile.loadProfile(env).profile;
     const guard = JSON.parse(settings.guardEnv(loaded));
-    const patterns = guard.extraProtectedPatterns.join('\n');
-    expect(patterns).toContain(basename(keyA));
-    expect(patterns).toContain(basename(keyB));
-    expect(keyA).not.toBe(keyB);
+    const matches = (command) => guard.extraProtectedPatterns.some((pattern) => new RegExp(pattern).test(command));
+    expect(matches(`cat ${basename(keyA)}`)).toBe(true);
+    expect(matches(`cat ${basename(keyB)}`)).toBe(true);
+    expect(matches('cat unrelated.txt')).toBe(false);
   });
 
   it('the key helper with --account prints the key of that account, and without it the first account', () => {
