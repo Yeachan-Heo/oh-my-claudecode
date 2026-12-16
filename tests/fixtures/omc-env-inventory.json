@@ -870,6 +870,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_ULTRAGOAL_STRICT_GATE",
+      "class": "internal"
+    },
+    {
       "name": "OMC_UPDATE_PLUGIN_CACHE_SYNCED",
       "class": "internal"
     },

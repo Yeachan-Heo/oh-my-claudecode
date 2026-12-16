@@ -130,7 +130,7 @@ describe('ultragoal final gate bound to the commit and the tree', () => {
       const final = await startFinalGoal(cwd);
       await finalCheckpoint(cwd, final);
 
-      const completed = (await ledgerEvents(cwd)).find((event) => event.event === 'goal_completed');
+      const completed = (await ledgerEvents(cwd)).filter((event) => event.event === 'goal_completed').pop();
       expect(completed?.boundTo.head).toBe(git(cwd, 'rev-parse', 'HEAD'));
     });
   });
@@ -151,7 +151,7 @@ describe('ultragoal final gate bound to the commit and the tree', () => {
       reviewThroughHooks(cwd);
       await withEnv({ OMC_ULTRAGOAL_STRICT_GATE: '1' }, () => finalCheckpoint(cwd, final));
 
-      const completed = (await ledgerEvents(cwd)).find((event) => event.event === 'goal_completed');
+      const completed = (await ledgerEvents(cwd)).filter((event) => event.event === 'goal_completed').pop();
       expect(completed?.event).toBe('goal_completed');
       expect(completed?.boundTo.head).toBe(git(cwd, 'rev-parse', 'HEAD'));
     });

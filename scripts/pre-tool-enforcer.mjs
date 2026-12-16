@@ -3108,20 +3108,48 @@ function planWritePathAllowed(filePath, cwd) {
     && planEntryAllowed(walkKernelPath(target, cwd, false), nativePlansDir);
 }
 
-function appendPlanWriteGuardRow(data, toolName, stateDir, row) {
+function appendGuardRow(point, data, toolName, stateDir, row) {
   try {
     const logDir = process.env.OMC_JEV_LOG_DIR || join(stateDir, 'jev');
     mkdirSync(logDir, { recursive: true });
-    const logPath = join(logDir, 'plan-write-guard.jsonl');
+    const logPath = join(logDir, `${point}.jsonl`);
     rotateJevLog(logPath, resolveJevLogMaxBytes(process.env));
     appendRegularFile(logPath, JSON.stringify({
       ts: new Date().toISOString(),
-      point: 'plan-write-guard',
+      point,
       ...jevLogContextOf(data),
       tool_name: toolName,
       ...row,
     }) + '\n');
   } catch { /* logging never breaks the hook */ }
+}
+
+function appendPlanWriteGuardRow(data, toolName, stateDir, row) {
+  appendGuardRow('plan-write-guard', data, toolName, stateDir, row);
+}
+
+// Opt-in review records guard (OMC_ULTRAGOAL_STRICT_GATE=1): review-records.jsonl is written by the SubagentStop hook only,
+// so no file-writing tool may write it, for any agent. Each denial is one row in review-records-guard.jsonl.
+const REVIEW_RECORDS_FILE = 'review-records.jsonl';
+
+function evaluateReviewRecordsGuard(toolName, data, directory, stateDir) {
+  if (process.env.OMC_ULTRAGOAL_STRICT_GATE !== '1' || !PLAN_WRITE_TOOLS.has(toolName)) return null;
+  const cwd = typeof data.cwd === 'string' && data.cwd !== '' ? data.cwd : directory;
+  const filePaths = [data.tool_input, data.toolInput]
+    .filter((input) => input !== null && typeof input === 'object' && !Array.isArray(input))
+    .flatMap((input) => PLAN_WRITE_PATH_FIELDS.map((field) => input[field]))
+    .filter((value) => typeof value === 'string' && value.trim() !== '');
+  const recordsPath = filePaths.find((candidate) => basename(resolve(cwd, candidate)) === REVIEW_RECORDS_FILE);
+  if (recordsPath === undefined) return null;
+  appendGuardRow('review-records-guard', data, toolName, stateDir, { decision: 'deny', path: recordsPath.slice(0, 300) });
+  return {
+    continue: true,
+    hookSpecificOutput: {
+      hookEventName: 'PreToolUse',
+      permissionDecision: 'deny',
+      permissionDecisionReason: `[REVIEW RECORDS GUARD] ${REVIEW_RECORDS_FILE} is written only by the SubagentStop hook (denied: "${recordsPath.slice(0, 200)}").`,
+    },
+  };
 }
 
 function evaluatePlanWriteGuard(toolName, data, directory, stateDir) {
@@ -3205,6 +3233,12 @@ async function main() {
 
     // Opt-in plan write guard (OMC_PLANNER_WRITE_GUARD=1): the planner may write only plan files.
     if (PLAN_WRITE_TOOLS.has(toolName)) {
+      const reviewRecordsDeny = evaluateReviewRecordsGuard(toolName, data, directory, stateDir);
+      if (reviewRecordsDeny) {
+        reviewRecordsDeny.hookSpecificOutput.permissionDecisionReason = denialReasonWithCounter('review-records-guard', reviewRecordsDeny.hookSpecificOutput.permissionDecisionReason, data, stateDir);
+        emitPreToolUseOutput(reviewRecordsDeny, data);
+        return;
+      }
       const planWriteDeny = evaluatePlanWriteGuard(toolName, data, directory, stateDir);
       if (planWriteDeny) {
         planWriteDeny.hookSpecificOutput.permissionDecisionReason = denialReasonWithCounter('plan-write-guard', planWriteDeny.hookSpecificOutput.permissionDecisionReason, data, stateDir);

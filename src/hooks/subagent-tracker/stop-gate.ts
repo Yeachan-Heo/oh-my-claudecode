@@ -20,19 +20,64 @@ export const STOP_GATE_MAX_REMINDERS = 3;
 /** A final report shorter than this (after trimming whitespace) is treated as missing. */
 export const MIN_FINAL_REPORT_LENGTH = 40;
 
+export interface FinalReportContract {
+  /** Section the role's Final_Response_Contract requires, taken from its Output_Format block in agents/<role>.md. */
+  marker: string;
+  /** Verdict the report ends with, for the roles whose verdict is recorded; absent otherwise. */
+  verdict?: (report: string) => string | null;
+}
+
+/** The last line that matches the pattern; its first capture group, or null. */
+function lastCapture(report: string, pattern: RegExp): string | null {
+  let found: string | null = null;
+  for (const line of report.split("\n")) {
+    const match = pattern.exec(line);
+    if (match) found = match[1];
+  }
+  return found;
+}
+
 /**
- * Section each OMC role's Final_Response_Contract requires, taken from the first heading of its
- * Output_Format block in agents/<role>.md. A report starting with SUCCESS or FAILED: is exempt.
+ * The Recommendation value of a code-reviewer report: the first non-empty line after its last
+ * `### Recommendation` heading, when it is one of the three values of the contract.
  */
-export const FINAL_REPORT_MARKERS: Readonly<Record<string, string>> = {
-  analyst: "## Analyst Review:",
-  architect: "## Summary",
-  "code-reviewer": "## Code Review Summary",
-  critic: "**VERDICT:",
-  debugger: "## Bug Report",
-  "security-reviewer": "# Security Review Report",
-  tracer: "## Trace Report",
-  verifier: "## Verification Report",
+function recommendationVerdict(report: string): string | null {
+  const lines = report.split("\n");
+  let heading = -1;
+  lines.forEach((line, index) => {
+    if (/^###\s+Recommendation\s*$/.test(line)) heading = index;
+  });
+  if (heading === -1) return null;
+  for (const line of lines.slice(heading + 1)) {
+    const value = line.trim();
+    if (value === "") continue;
+    return value === "APPROVE" || value === "REQUEST CHANGES" || value === "COMMENT" ? value : null;
+  }
+  return null;
+}
+
+/**
+ * Section each OMC role's Final_Response_Contract requires. A report starting with SUCCESS or FAILED: is exempt.
+ * The rows of the roles with a recorded verdict also carry the rule that reads it.
+ */
+export const FINAL_REPORT_CONTRACTS: Readonly<Record<string, FinalReportContract>> = {
+  analyst: { marker: "## Analyst Review:" },
+  architect: {
+    marker: "## Summary",
+    verdict: (report) => lastCapture(report, /^architectStatus:\s*(CLEAR|WATCH|BLOCK)\b/),
+  },
+  "code-reviewer": {
+    marker: "## Code Review Summary",
+    verdict: recommendationVerdict,
+  },
+  critic: {
+    marker: "**VERDICT:",
+    verdict: (report) => lastCapture(report, /VERDICT:\s*(APPROVE|ITERATE|REJECT)/),
+  },
+  debugger: { marker: "## Bug Report" },
+  "security-reviewer": { marker: "# Security Review Report" },
+  tracer: { marker: "## Trace Report" },
+  verifier: { marker: "## Verification Report" },
 };
 
 const OMC_AGENT_PREFIX = "oh-my-claudecode:";
@@ -64,6 +109,22 @@ export function roleOfAgentType(agentType: string | undefined): string | undefin
 }
 
 /**
+ * Role of an agent type whose verdict is recorded (code-reviewer, architect, critic); undefined otherwise.
+ */
+export function verdictRoleOf(agentType: string | undefined): string | undefined {
+  const role = roleOfAgentType(agentType);
+  return role !== undefined && FINAL_REPORT_CONTRACTS[role]?.verdict !== undefined ? role : undefined;
+}
+
+/**
+ * Verdict a report of the role ends with, or null when the report has no verdict the contract accepts.
+ * A null verdict is never approval.
+ */
+export function reviewVerdictOf(role: string, report: string): string | null {
+  return FINAL_REPORT_CONTRACTS[role]?.verdict?.(report) ?? null;
+}
+
+/**
  * Decide whether a SubagentStop may complete the agent.
  *
  * Criteria in order: an abnormal termination passes; a host agent passes; the reminder limit passes;
@@ -87,7 +148,7 @@ export function evaluateStopGate(input: {
     return remind(`Your final report is empty or shorter than ${MIN_FINAL_REPORT_LENGTH} characters. ${EXIT_OPTIONS}`);
   }
 
-  const marker = FINAL_REPORT_MARKERS[role];
+  const marker = FINAL_REPORT_CONTRACTS[role]?.marker;
   if (marker !== undefined && !/^(SUCCESS|FAILED:)/.test(text) && !input.report.includes(marker)) {
     return remind(`Your final report lacks the required "${marker}" section. ${EXIT_OPTIONS}`);
   }
