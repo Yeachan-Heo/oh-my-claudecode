@@ -26,7 +26,7 @@ interface HookCommand {
 interface HooksJson {
   hooks: Record<string, Array<{ matcher?: string; hooks: HookCommand[] }>>;
 }
-type Seed = 'project-memory' | 'rules' | 'wiki' | 'learned' | 'update-cache';
+type Seed = 'project-memory' | 'rules' | 'learned' | 'update-cache';
 interface Scenario {
   id: string;
   script: string;
@@ -79,10 +79,6 @@ const SEEDS: Record<Seed, (home: string, proj: string) => void> = {
     })),
   rules: (_home, proj) =>
     write(join(proj, '.claude', 'rules', 'ts.md'), '---\npaths:\n  - "src/**/*.ts"\n---\n\nAlways use strict equality.\n'),
-  wiki: (_home, proj) => {
-    write(join(proj, '.omc', 'wiki', 'index.md'), '# Wiki Index\n\n- [auth](auth.md) how login works\n');
-    write(join(proj, '.omc', 'wiki', 'auth.md'), '---\ntitle: auth\ntags: [auth]\ncategory: architecture\n---\n\nLogin uses sessions.\n');
-  },
   learned: (home, proj) => {
     write(join(home, '.claude', 'skills', 'omc-learned', 'flaky-vitest', 'SKILL.md'),
       '---\nname: flaky-vitest\ndescription: Fix flaky vitest timers\ntriggers:\n  - flaky vitest\n  - fake timers\n---\n\nUse vi.useFakeTimers().\n');
@@ -122,8 +118,6 @@ const SCENARIOS: Scenario[] = [
   { id: 'sa-start', script: 'subagent-tracker.mjs', args: ['start'], payload: { hook_event_name: 'SubagentStart', agent_id: 'agent-abc123', agent_type: 'oh-my-claudecode:executor' } },
   { id: 'sa-stop', script: 'subagent-tracker.mjs', args: ['stop'], payload: { hook_event_name: 'SubagentStop', agent_id: 'agent-abc123', agent_type: 'oh-my-claudecode:executor', last_assistant_message: 'Done.', stop_hook_active: false } },
   { id: 'pc-auto', script: 'pre-compact.mjs', payload: { hook_event_name: 'PreCompact', trigger: 'auto', custom_instructions: '' } },
-  { id: 'pc-project-memory', script: 'project-memory-precompact.mjs', seed: ['project-memory'], payload: { hook_event_name: 'PreCompact', trigger: 'auto', custom_instructions: '' } },
-  { id: 'pc-wiki', script: 'wiki-pre-compact.mjs', seed: ['wiki'], payload: { hook_event_name: 'PreCompact', trigger: 'auto', custom_instructions: '' } },
   { id: 'ctx-stop-payload80', script: 'context-guard-stop.mjs', payload: stop('Done.', { context_window: { used_percentage: 80, context_window_size: 200000 } }) },
   { id: 'drift-stop', script: 'workflow-drift-guard.mjs', payload: stop('All done, everything is fixed and ready to merge.') },
   { id: 'persist-stop', script: 'persistent-mode.mjs', payload: stop('Partially done, more to do.') },
