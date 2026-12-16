@@ -792,12 +792,13 @@ Task list of a subagent. Registered only when `OMC_TASK_LIST=1` is set when the 
 
 #### `task_list`
 
-Sends the whole list as `items`, or changes it with `advance`, `done`, `drop`, and `start`, as in `update_plan`. One task is one checkable result. The task in progress carries a `note` that says what is being done and why. `drop` marks the numbered tasks `abandoned`: a task that will not be done counts neither as open nor as done. A number beyond the list refuses the whole call, and the answer says why. A task may carry a `phase` (up to 80 characters, e.g. `Auth`); the answer then starts with the phase of the task in progress and how many of its tasks are done.
+Sends the whole list as `items`, or changes it with `advance`, `done`, `drop`, and `start`, as in `update_plan`. One task is one checkable result. The task in progress carries a `note` that says what is being done and why. `drop` marks the tasks `abandoned`: a task that will not be done counts neither as open nor as done. A task may carry a `phase` (up to 80 characters, e.g. `Auth`); the answer then starts with the phase of the task in progress and how many of its tasks are done. `done`, `drop` and `start` name a task by its 1-based number or by the text of its content (up to 2000 characters); a number beyond the list, or a text that names no task or more than one, refuses the whole call, and the answer says why.
 
 ```
 task_list(items=[{"content": "Write tests", "status": "in_progress", "note": "Covering the parser edge cases"}])
 task_list(done=[1], advance=true)
 task_list(drop=[2])
+task_list(done=["Write tests"])
 ```
 
 ---

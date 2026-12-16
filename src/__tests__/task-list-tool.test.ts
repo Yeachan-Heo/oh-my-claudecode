@@ -50,8 +50,8 @@ describe('task_list registration', () => {
     expect(props.items.items.properties.note).toBeDefined();
     expect(props.items.items.required).toEqual(['content', 'status']);
     expect(props.advance.type).toBe('boolean');
-    expect(props.done.items.type).toBe('integer');
-    expect(props.start.type).toBe('integer');
+    expect(props.done.items.type).toEqual(['integer', 'string']);
+    expect(props.start.type).toEqual(['integer', 'string']);
     expect(listed!.inputSchema.required).toEqual([]);
   });
 
@@ -175,8 +175,8 @@ describe('task_list in the public tool aggregate (allCustomTools) and the capabi
     expect(props.items.type).toBe('array');
     expect(props.items.items.properties.status.enum).toEqual(['pending', 'in_progress', 'completed', 'abandoned']);
     expect(props.items.items.required).toEqual(['content', 'status']);
-    expect(props.done.items.type).toBe('integer');
-    expect(props.start.type).toBe('integer');
+    expect(props.done.items.type).toEqual(['integer', 'string']);
+    expect(props.start.type).toEqual(['integer', 'string']);
     expect(props.advance.type).toBe('boolean');
     expect(entry!.inputSchema.required).toEqual([]);
     // the deterministic fixtures that name a tool find it, and its arguments are checked against its schema
@@ -184,7 +184,7 @@ describe('task_list in the public tool aggregate (allCustomTools) and the capabi
       [
         { id: 'task-list-selection', kind: 'tool_selection', description: 'the opt-in tool is selectable', expectedOutcome: 'pass', toolName: 'task_list', expectedToolName: 'task_list' },
         { id: 'task-list-args', kind: 'arg_validity', description: 'valid args', expectedOutcome: 'pass', toolName: 'task_list', args: { done: [1] } },
-        { id: 'task-list-bad-args', kind: 'arg_validity', description: 'invalid args', expectedOutcome: 'fail', toolName: 'task_list', args: { done: ['x'] } },
+        { id: 'task-list-bad-args', kind: 'arg_validity', description: 'invalid args', expectedOutcome: 'fail', toolName: 'task_list', args: { done: [0] } },
       ],
       on,
     );
@@ -246,6 +246,19 @@ describe('task_list replies', () => {
     for (const args of bad) {
       const r = await call(args);
       expect(r.isError, JSON.stringify(args)).toBe(true);
+    }
+  });
+
+  it('accepts a task named by its text in done, start and drop, and refuses an empty or over-long text', async () => {
+    for (const args of [{ done: ['Apply fix'] }, { start: 'Run tests' }, { drop: ['Run tests'] }, { done: ['x'.repeat(2000)] }, { done: ['1.5'] }]) {
+      expect((await call(args)).isError, JSON.stringify(args).slice(0, 40)).toBeUndefined();
+    }
+    for (const args of [{ done: [''] }, { done: [' '] }, { done: ['x'.repeat(2001)] }, { start: '' }, { drop: ['x'.repeat(2001)] }]) {
+      expect((await call(args)).isError, JSON.stringify(args).slice(0, 40)).toBe(true);
+    }
+    // digits are a number or nothing: a number out of 1 to 50, or a digit text longer than 16 characters, is refused as text too
+    for (const args of [{ done: ['99'] }, { done: ['0'] }, { drop: ['1'.repeat(17)] }]) {
+      expect((await call(args)).isError, JSON.stringify(args).slice(0, 40)).toBe(true);
     }
   });
 
