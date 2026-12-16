@@ -31,4 +31,3 @@ export declare function runFactcheck(claims: Record<string, unknown>, options?: 
     runtimeCwd?: string;
     workspace?: string;
 }): FactcheckResult;
-//# sourceMappingURL=index.d.ts.map

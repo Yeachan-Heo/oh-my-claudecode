@@ -2,7 +2,7 @@
  * Template Interpolation Engine
  *
  * Lightweight {{variable}} interpolation with {{#if var}}...{{/if}} conditionals.
- * No external dependencies. Produces output matching current formatter.ts functions.
+ * No external dependencies.
  */
 import { parseTmuxTail } from "./formatter.js";
 import { basename } from "path";
@@ -191,40 +191,6 @@ export function interpolateTemplate(template, payload) {
     result = postProcess(result);
     return result;
 }
-function interpolateJsonStringToken(token, vars) {
-    const contents = token.slice(1, -1);
-    let value = "";
-    let cursor = 0;
-    for (const match of contents.matchAll(/\{\{(\w+)\}\}/g)) {
-        const start = match.index;
-        value += JSON.parse(`"${contents.slice(cursor, start)}"`);
-        value += vars[match[1]] ?? "";
-        cursor = start + match[0].length;
-    }
-    value += JSON.parse(`"${contents.slice(cursor)}"`);
-    return JSON.stringify(value);
-}
-/** Interpolate JSON string values without injecting payload text into JSON syntax. */
-export function interpolateJsonTemplate(template, payload) {
-    const vars = computeTemplateVariables(payload);
-    const conditioned = processConditionals(template, vars);
-    let result = "";
-    let cursor = 0;
-    // Decode only quoted tokens: numeric literals must retain their exact bytes,
-    // and raw placeholders outside strings keep their existing numeric behavior.
-    for (const match of conditioned.matchAll(/"(?:\\[\s\S]|[^"\\])*"/g)) {
-        const start = match.index;
-        result += replaceVariables(conditioned.slice(cursor, start), vars);
-        try {
-            result += interpolateJsonStringToken(match[0], vars);
-        }
-        catch {
-            result += replaceVariables(match[0], vars);
-        }
-        cursor = start + match[0].length;
-    }
-    return result + replaceVariables(conditioned.slice(cursor), vars);
-}
 /**
  * Validate a template string for unknown variables.
  * Returns { valid, unknownVars }.
@@ -245,55 +211,3 @@ export function validateTemplate(template) {
     }
     return { valid: unknownVars.length === 0, unknownVars };
 }
-/**
- * Default templates that produce output identical to formatter.ts functions.
- *
- * These use self-contained conditionals: each {{#if}} block includes its own
- * leading \n so that false conditionals leave zero residual whitespace.
- * No post-processing collapsing is needed.
- */
-const DEFAULT_TEMPLATES = {
-    "session-start": "# Session Started\n\n" +
-        "**Session:** `{{sessionId}}`\n" +
-        "**Project:** `{{projectDisplay}}`\n" +
-        "**Time:** {{time}}" +
-        "{{#if tmuxSession}}\n**tmux:** `{{tmuxSession}}`{{/if}}",
-    "session-stop": "# Session Continuing\n" +
-        "{{#if activeMode}}\n**Mode:** {{activeMode}}{{/if}}" +
-        "{{#if iterationDisplay}}\n**Iteration:** {{iterationDisplay}}{{/if}}" +
-        "{{#if incompleteTasks}}\n**Incomplete tasks:** {{incompleteTasks}}{{/if}}" +
-        "\n\n{{footer}}",
-    "session-end": "# Session Ended\n\n" +
-        "**Session:** `{{sessionId}}`\n" +
-        "**Duration:** {{duration}}\n" +
-        "**Reason:** {{reasonDisplay}}" +
-        "{{#if agentDisplay}}\n**Agents:** {{agentDisplay}}{{/if}}" +
-        "{{#if modesDisplay}}\n**Modes:** {{modesDisplay}}{{/if}}" +
-        "{{#if contextSummary}}\n\n**Summary:** {{contextSummary}}{{/if}}" +
-        "{{tmuxTailBlock}}" +
-        "\n\n{{footer}}",
-    "session-idle": "# Session Idle\n\n" +
-        "Claude has finished and is waiting for input.\n" +
-        "{{#if reason}}\n**Reason:** {{reason}}{{/if}}" +
-        "{{#if modesDisplay}}\n**Modes:** {{modesDisplay}}{{/if}}" +
-        "{{tmuxTailBlock}}" +
-        "\n\n{{footer}}",
-    "ask-user-question": "# Input Needed\n" +
-        "{{#if question}}\n**Question:** {{question}}\n{{/if}}" +
-        "\nClaude is waiting for your response.\n\n{{footer}}",
-    "agent-call": "# Agent Spawned\n" +
-        "{{#if agentName}}\n**Agent:** `{{agentName}}`{{/if}}" +
-        "{{#if agentType}}\n**Type:** `{{agentType}}`{{/if}}" +
-        "\n\n{{footer}}",
-    "approval-request": "# 🔔 Approval Required\n" +
-        "{{#if question}}\n{{question}}\n{{/if}}" +
-        "\nReply or run `omc graph approvals decide` to approve/deny.\n\n{{footer}}",
-};
-/**
- * Get the default template for an event type.
- * When interpolated, produces output identical to formatter.ts functions.
- */
-export function getDefaultTemplate(event) {
-    return DEFAULT_TEMPLATES[event] || `Event: {{event}}`;
-}
-//# sourceMappingURL=template-engine.js.map

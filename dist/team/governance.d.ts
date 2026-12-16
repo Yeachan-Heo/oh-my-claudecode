@@ -23,7 +23,4 @@ export declare function getConfigGovernance(config: TeamConfig | null | undefine
  * Manifest takes precedence over config; defaults to 'default'.
  */
 export declare function resolveLifecycleProfile(config?: Pick<TeamConfig, 'lifecycle_profile'> | null, manifest?: Pick<TeamManifestV2, 'lifecycle_profile'> | null): LifecycleProfile;
-/** Returns true when the effective lifecycle profile is 'linked_ralph' */
-export declare function isLinkedRalphProfile(config?: Pick<TeamConfig, 'lifecycle_profile'> | null, manifest?: Pick<TeamManifestV2, 'lifecycle_profile'> | null): boolean;
 export {};
-//# sourceMappingURL=governance.d.ts.map

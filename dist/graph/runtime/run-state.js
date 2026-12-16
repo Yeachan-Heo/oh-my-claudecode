@@ -110,4 +110,3 @@ export function classifyRunFiles(runId, files, epochCeiling = Number.MAX_SAFE_IN
         approvalPending: state === "in_progress" && listReadyApprovalActivations(descriptor, projection).length > 0,
     };
 }
-//# sourceMappingURL=run-state.js.map

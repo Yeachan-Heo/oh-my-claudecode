@@ -1,3 +1,4 @@
+/** @deprecated no replacement; removal in the next major */
 export function isNonInteractive() {
     if (process.env.CI === "true" || process.env.CI === "1") {
         return true;
@@ -13,4 +14,3 @@ export function isNonInteractive() {
     }
     return false;
 }
-//# sourceMappingURL=detector.js.map

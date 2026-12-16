@@ -24,4 +24,3 @@ export const HOOK_EVENTS = [
     'Stop',
     'SessionEnd',
 ];
-//# sourceMappingURL=types.js.map

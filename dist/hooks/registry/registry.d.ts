@@ -35,4 +35,3 @@ export declare function buildHookRegistry(hooksJson: HooksJson): HookRegistryEnt
 export declare function validateRegistryAgainstHooksJson(hooksJson: HooksJson): RegistryDriftIssue[];
 /** Registry entries applicable to one event+matcher input, in execution order. */
 export declare function selectApplicableEntries(registry: readonly HookRegistryEntry[], event: HookEvent, matcherInput: string | undefined): HookRegistryEntry[];
-//# sourceMappingURL=registry.d.ts.map

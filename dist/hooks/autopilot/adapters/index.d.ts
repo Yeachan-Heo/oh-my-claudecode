@@ -19,4 +19,3 @@ export declare const ALL_ADAPTERS: readonly PipelineStageAdapter[];
  * Look up an adapter by stage ID.
  */
 export declare function getAdapterById(id: string): PipelineStageAdapter | undefined;
-//# sourceMappingURL=index.d.ts.map

@@ -68,4 +68,3 @@ export function extendLeaderBootstrapPrompt(teamName, cwd) {
         : `.omc/state/team/${safe}/leader/inbox.md`;
     return `Runtime notifications appear at ${path} — check this file periodically and after long-running operations.`;
 }
-//# sourceMappingURL=leader-inbox.js.map

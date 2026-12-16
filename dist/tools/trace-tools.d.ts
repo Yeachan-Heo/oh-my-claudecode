@@ -37,4 +37,3 @@ export declare const traceTools: (ToolDefinition<{
     sessionId: z.ZodOptional<z.ZodString>;
     workingDirectory: z.ZodOptional<z.ZodString>;
 }>)[];
-//# sourceMappingURL=trace-tools.d.ts.map

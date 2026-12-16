@@ -225,6 +225,9 @@ const CONTRACTS = {
             const args = ['--always-approve'];
             if (model)
                 args.push('--model', model);
+            if (reasoningEffort) {
+                args.push('--reasoning-effort', reasoningEffort);
+            }
             return [...args, ...extraFlags];
         },
         parseOutput(rawOutput) {
@@ -293,6 +296,10 @@ export function getContract(agentType) {
             `Only Claude workers are allowed in the current security configuration.`);
     }
     return contract;
+}
+/** Return the provider's executable name without applying runtime policy gates. */
+export function getCliBinaryName(agentType) {
+    return CONTRACTS[agentType].binary;
 }
 function validateBinaryRef(binary) {
     if (isAbsolute(binary))
@@ -631,4 +638,3 @@ export function getPromptModeArgs(agentType, instruction) {
     }
     return [instruction];
 }
-//# sourceMappingURL=model-contract.js.map

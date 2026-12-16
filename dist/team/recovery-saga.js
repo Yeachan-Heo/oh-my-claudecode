@@ -93,4 +93,3 @@ export async function runRecoverySaga(input, deps) {
     const result = { outcome: 'recovered', committed: true, oldPaneId: input.originalPaneId, newPaneId: pane.paneId, requeuedTaskIds: tasks.map(task => task.id), continuationSequenceByTask: sequences, stateRevision: persisted.stateRevision, activation: services === 'synced' ? 'active' : 'services_pending', manifestSync: persisted.manifestSync, servicesSync: services, warnings: services === 'synced' ? [] : ['services_pending'], requestId: input.requestId, recoveryId: input.recoveryId, teamName: input.teamName, workerName: input.workerName, updatedAt: new Date().toISOString() };
     return finalize(result, tasks.length ? 'adopted' : 'none', tasks.length ? 'adopted' : 'not_started', services);
 }
-//# sourceMappingURL=recovery-saga.js.map
