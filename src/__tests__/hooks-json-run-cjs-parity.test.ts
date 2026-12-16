@@ -179,6 +179,12 @@ function readText(path: string): string | undefined {
   try { return readFileSync(path, 'utf-8'); } catch (error) { if (isGone(error)) return undefined; throw error; }
 }
 
+// The state mutation lock database and its SQLite sidecars contain process-specific
+// lock owner rows and SQLite page metadata, so their bytes differ between two
+// equivalent runs. Compare the database's presence only; the lock row lifecycle is
+// covered by the state-lock tests.
+const isSqliteLockArtifact = (path: string) => path.includes('.state-mutation-locks.db');
+
 function snapshot(root: string): Map<string, string> {
   const files = new Map<string, string>();
   const walk = (dir: string): void => {
@@ -187,8 +193,13 @@ function snapshot(root: string): Map<string, string> {
       const path = join(dir, entry.name);
       if (entry.isDirectory()) walk(path);
       else if (entry.isFile()) {
+        const rel = normalize(relative(root, path), root);
+        if (isSqliteLockArtifact(rel)) {
+          if (rel.endsWith('.state-mutation-locks.db')) files.set(rel, '<sqlite-lock-db>');
+          continue;
+        }
         const text = readText(path);
-        if (text !== undefined) files.set(normalize(relative(root, path), root), normalize(text, root));
+        if (text !== undefined) files.set(rel, normalize(text, root));
       }
     }
   };
