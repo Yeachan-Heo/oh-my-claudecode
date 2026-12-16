@@ -58,6 +58,7 @@ import { fileURLToPath } from 'node:url';
 
 import { parseJevEnv, resolveJevLogMaxBytes, rotateJevLog } from '../jev-resolve.mjs';
 import { atomicWriteFileSync } from './atomic-write.mjs';
+import { renderBinding } from './jev-binding.mjs';
 import { maskSecrets } from './jev-mask.mjs';
 import { cleanForJevLong } from './jev-series-mask.mjs';
 
@@ -506,31 +507,12 @@ function claim(entries, data, now) {
 
 // The owner's prohibitions a SessionStart after a compaction puts back into the context (the module writes them, see hooks/jev-compaction.mjs keepBinding).
 const bindingOn = (env) => String(env.OMC_JEV_COMPACT_BINDING ?? '').trim() === 'active';
-const BINDING_HEADER = '[OMC: instructions of the user from before the compaction, word for word; a newer message of the user overrides an older one]';
-const BINDING_CHARS = 1500;
-
-/** The text of the saved blocks: the newest that fit BINDING_CHARS, in conversation order, one line each; '' for none. */
-function renderBinding(blocks) {
-  if (!Array.isArray(blocks)) return '';
-  const lines = [];
-  let size = BINDING_HEADER.length;
-  for (let k = blocks.length - 1; k >= 0; k--) {
-    const b = blocks[k];
-    if (!b || typeof b.text !== 'string' || !Number.isInteger(b.row)) continue;
-    const line = `- (message ${b.row + 1}) ${b.text}`;
-    if (size + line.length + 1 > BINDING_CHARS) break;
-    lines.unshift(line);
-    size += line.length + 1;
-  }
-  return lines.length ? [BINDING_HEADER, ...lines].join('\n') : '';
-}
-
 // The binding file of the claimed record: read and removed here, whatever it holds; its blocks count only when its ts is the record's.
 function takeBinding(sessionId, record, env) {
   const path = bindingPath(sessionId, record.agent_id, env);
   const saved = readJson(path, undefined);
   try { rmSync(path, { force: true }); } catch { /* the startup sweep removes it */ }
-  return saved && saved.ts === record.ts ? renderBinding(saved.blocks) : '';
+  return saved && saved.ts === record.ts ? renderBinding(saved.blocks).text : '';
 }
 
 /**

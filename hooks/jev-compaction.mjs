@@ -270,6 +270,7 @@ import { RESIDUAL_SECRET, archiveMaskedLong, cleanForJevLong, maskResidualLines 
 import { BREAKER_MAX_SECONDS, BREAKER_SECONDS, JEV_POINTS, POINT_DEFAULT_EXCERPT_CHARS, PRIORITY_SHARE } from '../scripts/lib/jev-points.mjs';
 import { holdsPartOfKey, withheldText } from '../scripts/lib/jev-key-check.mjs';
 import { noulProbability, scoreOf as answerScore } from '../scripts/lib/jev-answers.mjs';
+import { BINDING_HEADER, renderBinding } from '../scripts/lib/jev-binding.mjs';
 
 const POINT = 'compaction';
 // The last messages stay whole: the work in flight.
@@ -512,10 +513,13 @@ const NOT_USER_PREFIXES = [
   'Base directory for this skill:', 'Caveat:', '[Request interrupted', 'This session is being continued from a previous conversation',
   '<side-sessions-event>', '<ci-monitor-event>', '<scheduled-task', '<cross-session-message', 'Another Claude session sent a message:',
 ];
+// BINDING_INLINE: the owner's prohibitions go into the host summary's messages as a user row, not into the binding file the next SessionStart reads (keepBinding).
+// It stays off until a host probe shows that such a row survives a compaction; while it is off no row carries the header, so the header is not listed.
+const BINDING_INLINE = false;
 // The traces the module's own stages leave in a user row (an agent's message moved to a file, a removed item) are not the user's words either, but
 // only while one of those stages is on (OMC_JEV_COMPACT_AGENT_TRIM, _NOTIFICATIONS, _LONG_REPLIES, _PASTES): without them a row that opens with
 // one of these is the user's text, as before. The stages themselves always count them; readConfig adds them to the list userTask reads.
-const STAGE_NOT_USER_PREFIXES = ['[agent message moved at compaction', '[compacted] '];
+const STAGE_NOT_USER_PREFIXES = ['[agent message moved at compaction', '[compacted] ', ...(BINDING_INLINE ? [BINDING_HEADER] : [])];
 const STAGE_NOT_USER = [...NOT_USER_PREFIXES, ...STAGE_NOT_USER_PREFIXES];
 // While the blocks act (readConfig: `blockTraces`) a row that opens with a moved block or the header of the trace files is no user's text either.
 const STAGE_NOT_USER_BLOCKS = [...STAGE_NOT_USER, '[block moved at compaction', '[compaction trace files: '];
@@ -942,6 +946,7 @@ export async function readConfig($) {
   // The lines of moved blocks and the header of the trace files are read as traces of the module (the long replies, the direct replies, the estimate of tokens, the user's words) only while
   // the blocks act (`active`, with the point active); `shadow` only counts and every other value leaves them as plain text, as in the module without the blocks.
   const blockTraces = blocks === 'active' && mode === 'active';
+  const binding = String(env.OMC_JEV_COMPACT_BINDING ?? '').trim() === 'active';
   return {
     mode,
     key: env.TYPESAFE_API_KEY,
@@ -978,7 +983,7 @@ export async function readConfig($) {
     // removed with a trace) instead of staying word for word.
     notifications,
     // The user's-words check reads the stages' trace prefixes only while one of the four stages is on (STAGE_NOT_USER_PREFIXES).
-    notUserPrefixes: blockTraces ? STAGE_NOT_USER_BLOCKS : agentTrim || notifications || pastes !== 'off' || replies !== 'off' ? STAGE_NOT_USER : NOT_USER_PREFIXES,
+    notUserPrefixes: blockTraces ? STAGE_NOT_USER_BLOCKS : agentTrim || notifications || pastes !== 'off' || replies !== 'off' || (binding && BINDING_INLINE) ? STAGE_NOT_USER : NOT_USER_PREFIXES,
     autoCompactWindow: env.CLAUDE_CODE_AUTO_COMPACT_WINDOW,
     configDir: env.CLAUDE_CONFIG_DIR ? slash(env.CLAUDE_CONFIG_DIR) : undefined,
     home: homeForState ? slash(homeForState) : undefined,
@@ -993,7 +998,7 @@ export async function readConfig($) {
     pasteYes: fraction(env.OMC_JEV_COMPACT_PASTE_YES, PASTE_YES, 0.01, 1),
     ownerMarkers: ownerMarkerTexts(env.OMC_JEV_COMPACT_OWNER_MARKERS),
     // The owner's prohibitions a host summary would replace (`active` only; see bindingBlocks). Their markers default to the prohibition words.
-    binding: String(env.OMC_JEV_COMPACT_BINDING ?? '').trim() === 'active',
+    binding,
     bindingMarkers: bindingMarkerTexts(env.OMC_JEV_COMPACT_BINDING_MARKERS),
     // Row prefixes of the paste and reply stages: the built-in ones, then the comma separated list of OMC_JEV_COMPACT_HOOK_ROW_PREFIXES.
     hookRowPrefixes: [...HOOK_ROW_PREFIXES, ...String(env.OMC_JEV_COMPACT_HOOK_ROW_PREFIXES ?? '').split(',').map((x) => x.trim()).filter(Boolean)],
@@ -4448,16 +4453,24 @@ function bindingBlocks(messages, cfg) {
 }
 
 // Before the host's summary runs (a fallback, or the shadow mode), the blocks go to the binding file of the session and agent, which the next SessionStart reads
-// back (scripts/lib/jev-compaction-state.mjs). record.binding_saved counts the blocks in the file, 0 when nothing was written; the compaction goes on either way.
+// back (scripts/lib/jev-compaction-state.mjs). With BINDING_INLINE they go to the text returned instead, which compact appends to the summary's messages as a user row.
+// record.binding_saved counts the blocks kept (in the file, or in the text), 0 when none; the compaction goes on either way.
 async function keepBinding($, cfg, record, messages) {
   record.binding_saved = 0;
   try {
     const blocks = bindingBlocks(messages, cfg);
-    if (!blocks.length || !cfg.bindingDir || !record.session_id) return;
+    if (!blocks.length) return '';
+    if (BINDING_INLINE) {
+      const { text, kept } = renderBinding(blocks);
+      record.binding_saved = kept;
+      return text;
+    }
+    if (!cfg.bindingDir || !record.session_id) return '';
     const path = `${cfg.bindingDir}/${safeName(record.session_id)}--${record.agent_id ? safeName(record.agent_id) : 'main'}.json`;
     const settled = await withDeadline($, $.fs.write(path, JSON.stringify({ ts: record.ts, blocks })), HOST_MS);
     if ('value' in settled) record.binding_saved = blocks.length;
   } catch { /* the summary runs without the file */ }
+  return '';
 }
 
 // The tags to ask about, the largest PASTE_MAX_ASKS that pass every check: [{row, tag, text, inner}]. What stays, and why, is counted in
@@ -8110,7 +8123,8 @@ async function compact($, e, next) {
     if (decision.fallback) Object.assign(record, { result: 'fallback', reason: decision.fallback });
     else record.result = cfg.mode === 'active' ? 'jev' : 'shadow';
     // The host's summary runs unless the active point answers with a skip; then the owner's prohibitions it would replace go to the binding file first.
-    if (cfg.binding && (decision.fallback || cfg.mode !== 'active') && !(decision.skip && cfg.mode === 'active')) await keepBinding($, cfg, record, e.messages);
+    let bindingText = '';
+    if (cfg.binding && (decision.fallback || cfg.mode !== 'active') && !(decision.skip && cfg.mode === 'active')) bindingText = await keepBinding($, cfg, record, e.messages);
     // Written before next(e): the classic SessionStart:compact hook can run while the built-in summary
     // is still being installed.
     await writeRecord($, cfg, record);
@@ -8124,7 +8138,9 @@ async function compact($, e, next) {
     if (decision.fallback || cfg.mode !== 'active') {
       // The summary of the host replaces the transcript the private paths are read through: the calls held for a copy are read before it runs.
       const copies = cfg.privatePaths.length ? await copiesBeforeSummary($, e, cfg).catch(() => undefined) : undefined;
-      const out = armGrowthGate(await next(e));
+      let out = armGrowthGate(await next(e));
+      // BINDING_INLINE: the owner's prohibitions follow the summary's messages as a user row; a summary that skips leaves the context as it was, so no row.
+      if (bindingText && Array.isArray(out?.messages) && !out.skip) out = { ...out, messages: [...out.messages, { role: 'user', text: bindingText, toolUses: [] }] };
       if (copies && !out?.skip) {
         // The summary invalidates the directory the held calls were read from; the copy holds stay, for the calls it keeps open.
         if (copies.size) session.dirCalls.set(e.agentId, { secret: new Map(), held: new Map([...copies].map((id) => [id, COPY_HOLD])) });
