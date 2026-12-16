@@ -559,6 +559,7 @@ IMPORTANT: dryRun=true (default) only previews changes. Set dryRun=false to appl
         line: number;
       }[] = [];
       let totalReplacements = 0;
+      const failed: { file: string; message: string }[] = [];
 
       for (const filePath of files) {
         try {
@@ -637,6 +638,12 @@ IMPORTANT: dryRun=true (default) only previews changes. Set dryRun=false to appl
 
           // Apply the kept edits from end to start
           let newContent = content;
+          const fileChanges: {
+            file: string;
+            before: string;
+            after: string;
+            line: number;
+          }[] = [];
           for (const edit of keptEdits.reverse()) {
             const before = newContent.slice(edit.start, edit.end);
             newContent =
@@ -644,24 +651,35 @@ IMPORTANT: dryRun=true (default) only previews changes. Set dryRun=false to appl
               edit.replacement +
               newContent.slice(edit.end);
 
-            changes.push({
+            fileChanges.push({
               file: filePath,
               before,
               after: edit.replacement,
               line: edit.line,
             });
-            totalReplacements++;
           }
 
           if (!dryRun && edits.length > 0) {
-            writeFileSync(filePath, newContent, "utf-8");
+            try {
+              writeFileSync(filePath, newContent, "utf-8");
+            } catch (error) {
+              // A write failure is reported, not counted as a replacement.
+              failed.push({
+                file: filePath,
+                message: error instanceof Error ? error.message : String(error),
+              });
+              continue;
+            }
           }
+
+          changes.push(...fileChanges);
+          totalReplacements += fileChanges.length;
         } catch {
           // Skip files that fail to parse
         }
       }
 
-      if (changes.length === 0) {
+      if (changes.length === 0 && failed.length === 0) {
         return {
           content: [
             {
@@ -685,6 +703,10 @@ IMPORTANT: dryRun=true (default) only previews changes. Set dryRun=false to appl
           ? `\n\n... and ${changes.length - 50} more changes`
           : "";
 
+      const failureText = failed
+        .map((f) => `Failed to write ${f.file}: ${f.message}`)
+        .join("\n");
+
       return {
         content: [
           {
@@ -693,6 +715,7 @@ IMPORTANT: dryRun=true (default) only previews changes. Set dryRun=false to appl
               header +
               changeList +
               footer +
+              (failureText ? `\n\n${failureText}` : "") +
               (dryRun ? "\n\nTo apply changes, run with dryRun: false" : ""),
           },
         ],
