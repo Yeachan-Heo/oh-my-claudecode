@@ -7,6 +7,7 @@
 import type { RecoveryResult } from './types.js';
 /**
  * Check if an output contains an edit error pattern
+ * @deprecated no replacement; removal in the next major
  */
 export declare function detectEditError(output: string): boolean;
 /**
@@ -15,10 +16,11 @@ export declare function detectEditError(output: string): boolean;
 export declare function injectEditErrorRecovery(output: string): string;
 /**
  * Handle edit error recovery
+ * @deprecated no replacement; removal in the next major
  */
 export declare function handleEditErrorRecovery(toolName: string, output: string): RecoveryResult;
 /**
  * Process edit tool output and inject recovery if needed.
+ * @deprecated no replacement; removal in the next major
  */
 export declare function processEditOutput(toolName: string, output: string): string;
-//# sourceMappingURL=edit-error.d.ts.map

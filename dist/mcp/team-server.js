@@ -40,104 +40,6 @@ import { canonicalTeamCwd } from '../team/state-paths.js';
 import { getGlobalOmcStatePath } from '../utils/paths.js';
 hardenWindowsExeSearch();
 const OMC_JOBS_DIR = process.env.OMC_JOBS_DIR || getGlobalOmcStatePath('team-jobs');
-const DEPRECATION_CODE = 'deprecated_cli_only';
-const TEAM_CLI_REPLACEMENT_HINTS = {
-    omc_run_team_start: 'omc team start',
-    omc_run_team_status: 'omc team status <job_id>',
-    omc_run_team_wait: 'omc team wait <job_id>',
-    omc_run_team_cleanup: 'omc team cleanup <job_id>',
-};
-function isDeprecatedTeamToolName(name) {
-    return Object.prototype.hasOwnProperty.call(TEAM_CLI_REPLACEMENT_HINTS, name);
-}
-export function createDeprecatedCliOnlyEnvelope(toolName) {
-    return createDeprecatedCliOnlyEnvelopeWithArgs(toolName);
-}
-function quoteCliValue(value) {
-    return JSON.stringify(value);
-}
-function buildCliReplacement(toolName, args) {
-    const hasArgsObject = typeof args === 'object' && args !== null;
-    if (!hasArgsObject) {
-        return TEAM_CLI_REPLACEMENT_HINTS[toolName];
-    }
-    const parsed = (typeof args === 'object' && args !== null) ? args : {};
-    if (toolName === 'omc_run_team_start') {
-        const teamName = typeof parsed.teamName === 'string' ? parsed.teamName.trim() : '';
-        const cwd = typeof parsed.cwd === 'string' ? parsed.cwd.trim() : '';
-        const newWindow = parsed.newWindow === true;
-        const agentTypes = Array.isArray(parsed.agentTypes)
-            ? parsed.agentTypes.filter((item) => typeof item === 'string' && item.trim().length > 0)
-            : [];
-        const tasks = Array.isArray(parsed.tasks)
-            ? parsed.tasks
-                .map((task) => (typeof task === 'object' && task !== null && typeof task.description === 'string')
-                ? task.description.trim()
-                : '')
-                .filter(Boolean)
-            : [];
-        const flags = ['omc', 'team', 'start'];
-        if (teamName)
-            flags.push('--name', quoteCliValue(teamName));
-        if (cwd)
-            flags.push('--cwd', quoteCliValue(cwd));
-        if (newWindow)
-            flags.push('--new-window');
-        if (agentTypes.length > 0) {
-            const uniqueAgentTypes = new Set(agentTypes);
-            if (uniqueAgentTypes.size === 1) {
-                flags.push('--agent', quoteCliValue(agentTypes[0]), '--count', String(agentTypes.length));
-            }
-            else {
-                flags.push('--agent', quoteCliValue(agentTypes.join(',')));
-            }
-        }
-        else {
-            flags.push('--agent', '"claude"');
-        }
-        if (tasks.length > 0) {
-            for (const task of tasks) {
-                flags.push('--task', quoteCliValue(task));
-            }
-        }
-        else {
-            flags.push('--task', '"<task>"');
-        }
-        return flags.join(' ');
-    }
-    const jobId = typeof parsed.job_id === 'string' ? parsed.job_id.trim() : '<job_id>';
-    if (toolName === 'omc_run_team_status') {
-        return `omc team status --job-id ${quoteCliValue(jobId)}`;
-    }
-    if (toolName === 'omc_run_team_wait') {
-        const timeoutMs = typeof parsed.timeout_ms === 'number' && Number.isFinite(parsed.timeout_ms)
-            ? ` --timeout-ms ${Math.floor(parsed.timeout_ms)}`
-            : '';
-        return `omc team wait --job-id ${quoteCliValue(jobId)}${timeoutMs}`;
-    }
-    if (toolName === 'omc_run_team_cleanup') {
-        const graceMs = typeof parsed.grace_ms === 'number' && Number.isFinite(parsed.grace_ms)
-            ? ` --grace-ms ${Math.floor(parsed.grace_ms)}`
-            : '';
-        return `omc team cleanup --job-id ${quoteCliValue(jobId)}${graceMs}`;
-    }
-    return TEAM_CLI_REPLACEMENT_HINTS[toolName];
-}
-export function createDeprecatedCliOnlyEnvelopeWithArgs(toolName, args) {
-    const cliReplacement = buildCliReplacement(toolName, args);
-    return {
-        content: [{
-                type: 'text',
-                text: JSON.stringify({
-                    code: DEPRECATION_CODE,
-                    tool: toolName,
-                    message: 'Legacy team MCP runtime tools are deprecated. Use the omc team CLI instead.',
-                    cli_replacement: cliReplacement,
-                }),
-            }],
-        isError: true,
-    };
-}
 function persistJob(jobId, job) {
     try {
         withProcessIdentityFileLockSync(jobLockPath(jobId), () => persistJobUnlocked(jobId, job));
@@ -912,7 +814,7 @@ export async function handleCleanup(args) {
 const TOOLS = [
     {
         name: 'omc_run_team_start',
-        description: '[DEPRECATED] CLI-only migration required. This tool no longer executes; use `omc team start`.',
+        description: '[DEPRECATED] Still runs; prefer `omc team [N:agent-type] --task "<task>"`.',
         inputSchema: {
             type: 'object',
             properties: {
@@ -938,7 +840,7 @@ const TOOLS = [
     },
     {
         name: 'omc_run_team_status',
-        description: '[DEPRECATED] CLI-only migration required. This tool no longer executes; use `omc team status <job_id>`.',
+        description: '[DEPRECATED] Still runs; prefer `omc team status <team-name>`.',
         inputSchema: {
             type: 'object',
             properties: {
@@ -949,7 +851,7 @@ const TOOLS = [
     },
     {
         name: 'omc_run_team_wait',
-        description: '[DEPRECATED] CLI-only migration required. This tool no longer executes; use `omc team wait <job_id>`.',
+        description: '[DEPRECATED] Still runs; prefer monitoring with `omc team status <team-name>`.',
         inputSchema: {
             type: 'object',
             properties: {
@@ -964,7 +866,7 @@ const TOOLS = [
     },
     {
         name: 'omc_run_team_cleanup',
-        description: '[DEPRECATED COMPAT] Prefer `omc team cleanup <job_id>`; this compatibility cleanup surface preserves team state when worker liveness or worktree cleanup is not proven safe.',
+        description: '[DEPRECATED COMPAT] This compatibility cleanup surface preserves team state when worker liveness or worktree cleanup is not proven safe.',
         inputSchema: {
             type: 'object',
             properties: {
@@ -979,10 +881,6 @@ const server = new Server({ name: 'team', version: '1.0.0' }, { capabilities: { 
 server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: TOOLS }));
 server.setRequestHandler(CallToolRequestSchema, async (request) => {
     const { name, arguments: args } = request.params;
-    // Dispatch live handlers first. The deprecation guard below currently overlaps
-    // with these same tool names but is kept as a safety net for future tool
-    // renames — if a tool name is removed from this dispatch block, the
-    // deprecation guard will catch stale callers and return a migration hint.
     try {
         if (name === 'omc_run_team_start')
             return await handleStart(args ?? {});
@@ -995,9 +893,6 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
     }
     catch (error) {
         return { content: [{ type: 'text', text: `Error: ${error instanceof Error ? error.message : String(error)}` }], isError: true };
-    }
-    if (isDeprecatedTeamToolName(name)) {
-        return createDeprecatedCliOnlyEnvelopeWithArgs(name, args);
     }
     return { content: [{ type: 'text', text: `Unknown tool: ${name}` }], isError: true };
 });
@@ -1012,4 +907,3 @@ if (process.env.OMC_TEAM_SERVER_DISABLE_AUTOSTART !== '1' && process.env.NODE_EN
         process.exit(1);
     });
 }
-//# sourceMappingURL=team-server.js.map

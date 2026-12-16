@@ -660,7 +660,7 @@ require matching instance and worker-launch evidence; `--force` skips graceful
 waits but does not bypass ownership checks. Missing or corrupt evidence preserves
 resources, and an old job cannot clean up a newer same-name team. Keep external
 cleanup receipts when retrying a partial state removal. See
-[Team Instance Ownership](MIGRATION.md#unreleased-team-instance-ownership).
+[Team Instance Ownership](MIGRATION.md#v590-team-instance-ownership).
 API `cleanup` and `orphan-cleanup` follow the same evidence rules. SessionEnd
 validates Claude-session ownership from config `leader_session_id` before
 delegating instance-bound shutdown.

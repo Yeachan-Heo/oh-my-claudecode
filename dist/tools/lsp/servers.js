@@ -235,7 +235,7 @@ export function commandExists(command) {
     if (isAbsolute(command))
         return existsSync(command);
     const checkCommand = process.platform === 'win32' ? 'where' : 'which';
-    const result = spawnSync(checkCommand, [command], { stdio: 'ignore' });
+    const result = spawnSync(checkCommand, [command], { stdio: 'ignore', windowsHide: true });
     return result.status === 0;
 }
 /**
@@ -325,4 +325,3 @@ export function getServerForLanguage(language) {
     }
     return null;
 }
-//# sourceMappingURL=servers.js.map

@@ -30,4 +30,3 @@ export declare function getPhaseTransitionLog(prev: TeamPhase, next: TeamPhase):
  * Check if a phase is terminal (no further transitions expected).
  */
 export declare function isTerminalPhase(phase: TeamPhase): boolean;
-//# sourceMappingURL=phase-controller.d.ts.map

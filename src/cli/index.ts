@@ -1195,6 +1195,7 @@ sessionCmd
   .option('-s, --session <id>', 'Restrict search to a specific session id')
   .option('--since <duration|date>', 'Only include matches since a duration (e.g. 7d, 24h) or absolute date')
   .option('--project <scope>', 'Project scope. Defaults to current project. Use "all" to search all local projects')
+  .option('--workspace-only', 'Search only the active workspace history without parent or legacy fallback')
   .option('--json', 'Output results as JSON')
   .option('--case-sensitive', 'Match query case-sensitively')
   .option('--context <chars>', 'Approximate snippet context on each side of a match', integerOption(0), 120)
@@ -1208,6 +1209,7 @@ sessionCmd
       caseSensitive: options.caseSensitive,
       context: options.context,
       workingDirectory: process.cwd(),
+      workspaceOnly: options.workspaceOnly,
     });
   });
 
@@ -1618,7 +1620,7 @@ program
  * Writes plan/ledger artifacts under .omc/ultragoal/ and prints model-facing
  * handoff text that tells the active Claude agent when to invoke /goal,
  * checkpoint progress, and gate final completion behind ai-slop-cleaner +
- * verification + $code-review evidence. The shell cannot mutate the Claude
+ * verification + final review evidence. The shell cannot mutate the Claude
  * session /goal directive; this command only persists durable state.
  */
 program

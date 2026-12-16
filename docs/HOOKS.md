@@ -282,7 +282,7 @@ Fires immediately before context compaction.
 |--------|------|---------|
 | `pre-compact.mjs` | Preserves state before compaction | 10s |
 
-Saves important state and memory before compaction runs because the context window is full. The checkpoint captures active mode states, TODO counts, background job status, and durable plan anchors (PRD/boulder references). After compaction, the `SessionStart` hook (`source: "compact"`) restores the newest matching checkpoint into context so OMC-owned plan detail survives compaction (issue #3730).
+Saves the state checkpoint before compaction runs because the context window is full. The checkpoint captures active mode states, TODO counts, background job status, and durable plan anchors (PRD/boulder references). After compaction, the `SessionStart` hook (`source: "compact"`) restores the newest matching checkpoint into context so OMC-owned plan detail survives compaction (issue #3730). `PreCompact` does not send the project memory or wiki index to the compaction summarizer; `SessionStart` injects them from disk on every source, including `compact`.
 
 ### Stop
 
@@ -290,10 +290,14 @@ Fires when Claude finishes a response.
 
 | Script | Role | Timeout |
 |--------|------|---------|
-| `context-guard-stop.mjs` | Monitors context usage | 5s |
+| `context-guard-stop.mjs` | Blocks Stop to suggest `/compact` at `OMC_CONTEXT_GUARD_THRESHOLD` (default 75%) | 5s |
 | `workflow-drift-guard.mjs` | Blocks narrow structured-question and fake-completion drift | 3s |
 | `persistent-mode.mjs` | Maintains active mode state (ralph, team, etc.) | 20s |
 | `code-simplifier.mjs` | Auto-simplifies modified files (opt-in) | 10s |
+
+The Stop guard is independent of `omcHud.thresholds` and `omcHud.contextLimitWarning` in `settings.json`. Set `OMC_CONTEXT_GUARD_THRESHOLD` to an integer from 1 to 94. Invalid values, including 95 and above, fall back to 75. The guard blocks at most twice per session and allows Stop at 95% usage or higher to avoid a compaction deadlock.
+
+To disable only this guard, set `OMC_SKIP_HOOKS=context-guard-stop` or append `context-guard-stop` to your existing comma-separated `OMC_SKIP_HOOKS` list.
 
 `persistent-mode` injects a reinforcement message like "The boulder never stops" when an active execution mode is running, prompting continued work. A fresh unconfirmed ultragoal is exempt while Claude `/goal` confirmation is pending; confirmed runs remain fail-closed.
 
@@ -646,9 +650,8 @@ Session Start
     → Update project-memory
       → [Compaction fires]
       → pre-compact preserves state
-      → project-memory preserved
         → [After compaction]
-        → Restored via notepad / project-memory
+        → Restored via notepad / project-memory / wiki index
 ```
 
 ---
@@ -675,7 +678,7 @@ The text that a hook writes is cleaned in one place, where the hook emits it, so
 - `runs-reconciler.mjs` (SessionStart advisory): the run and the session id are identifiers, written exactly (a written form over 200 characters as the notice); the time is cleaned to one line and cut to 200 characters; the whole message is cut to 20000 characters.
 - `stale-run-reporter.mjs` (SessionStart advisory): the mode and the session id are identifiers, written exactly (over 200 characters as the notice), and so is the state file path (over 500 characters as the notice); the other fields are cleaned and cut to 200 characters; the whole message is cut to 20000 characters.
 
-Left as cleaned text, with the reason. The text of documents is prose: the README and AGENTS text, the rules text and the notepad. The titles and summaries in the wiki index are display text: `wiki_read` takes the page file or its slug, not the title. The name and the scope of a learned skill in its heading are labels: the model loads the skill by its path, which is exact, and the triggers in the metadata are exact too. The `last updated` time of the wiki pre-compact message is a time. The objective of a /goal and the Ralph task are prose the user wrote; the /goal objective that the model has to type is neither cleaned nor cut in the deny reason, and the guard compares the objectives in their cleaned form (see `pre-tool-enforcer.mjs`). The tool, error text and git lines of the compaction registry describe past calls.
+Left as cleaned text, with the reason. The text of documents is prose: the README and AGENTS text, the rules text and the notepad. The titles and summaries in the wiki index are display text: `wiki_read` takes the page file or its slug, not the title. The name and the scope of a learned skill in its heading are labels: the model loads the skill by its path, which is exact, and the triggers in the metadata are exact too. The `Last updated` time of the wiki index is a time. The objective of a /goal and the Ralph task are prose the user wrote; the /goal objective that the model has to type is neither cleaned nor cut in the deny reason, and the guard compares the objectives in their cleaned form (see `pre-tool-enforcer.mjs`). The tool, error text and git lines of the compaction registry describe past calls.
 
 The hooks share one loader, `scripts/lib/context-text-loader.mjs`, which imports the module only when the switch is on and returns `null` on a failed import (the text is then written unchanged).
 

@@ -15,4 +15,3 @@ export declare function getTopHotPaths(hotPaths: HotPath[] | null | undefined, l
  * Decay old hot paths (reduce access count over time)
  */
 export declare function decayHotPaths(hotPaths: HotPath[] | null | undefined): HotPath[];
-//# sourceMappingURL=hot-path-tracker.d.ts.map

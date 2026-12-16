@@ -98,4 +98,3 @@ export interface RuleFrontmatterResult {
     /** Content body without frontmatter */
     body: string;
 }
-//# sourceMappingURL=types.d.ts.map

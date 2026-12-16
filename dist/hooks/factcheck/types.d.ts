@@ -96,4 +96,3 @@ export interface SentinelReadinessResult {
 }
 export declare const REQUIRED_FIELDS: ReadonlySet<string>;
 export declare const REQUIRED_GATES: ReadonlySet<string>;
-//# sourceMappingURL=types.d.ts.map

@@ -8,4 +8,3 @@ export interface SkillRuntimeAvailability {
 }
 export declare function detectSkillRuntimeAvailability(detector?: (agentType: CliAgentType) => boolean): SkillRuntimeAvailability;
 export declare function renderSkillRuntimeGuidance(skillName: string, availability?: SkillRuntimeAvailability): string;
-//# sourceMappingURL=runtime-guidance.d.ts.map

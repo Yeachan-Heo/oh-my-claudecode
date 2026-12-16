@@ -137,4 +137,3 @@ export declare function recoverPreparedCoreProducer(directory: string, sessionId
 export declare function failClosedExhaustedForegroundCleanup(directory: string, sessionId: string): SessionEndJobV1 | null;
 /** A wiki-only handoff cannot safely infer the missing core cleanup intent. */
 export declare function failClosedMissingCoreProducer(directory: string, sessionId: string): SessionEndJobV1 | null;
-//# sourceMappingURL=cleanup-manifest.d.ts.map

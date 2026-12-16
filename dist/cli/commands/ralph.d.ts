@@ -119,4 +119,3 @@ export declare function ralphVerify(options: {
     writeBaseline?: boolean;
     timeoutMs?: number;
 }, directory?: string, now?: Date): number;
-//# sourceMappingURL=ralph.d.ts.map

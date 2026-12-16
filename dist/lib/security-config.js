@@ -150,4 +150,3 @@ export function isRemoteMcpDisabled() {
 export function isExternalLLMDisabled() {
     return getSecurityConfig().disableExternalLLM;
 }
-//# sourceMappingURL=security-config.js.map
