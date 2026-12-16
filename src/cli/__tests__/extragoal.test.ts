@@ -116,12 +116,13 @@ function readState(root: string): { round: number; rounds: Array<{ round: number
   return JSON.parse(readFileSync(join(root, BRANCH_STATE), 'utf8'));
 }
 
-// One disposition per concern of every counted round: fixed with the current HEAD.
-function writeDispositions(root: string, file = 'dispositions.json'): string {
+// One disposition per concern of every counted round: fixed with the current HEAD. The file lives outside the repository,
+// as a user's file would: a file in the tree would itself make the work tree dirty.
+function writeDispositions(root: string): string {
   const head = git(root, 'rev-parse', 'HEAD');
   const state = existsSync(join(root, BRANCH_STATE)) ? readState(root) : { rounds: [] };
   const entries = state.rounds.flatMap((r) => r.concerns.map((c) => ({ id: c.id, fixed: head })));
-  const path = join(root, file);
+  const path = join(mkdtempSync(join(tmpdir(), 'omc-extragoal-disp-')), 'dispositions.json');
   writeFileSync(path, JSON.stringify(entries), 'utf8');
   return path;
 }
@@ -286,4 +287,14 @@ describe('omc extragoal review', () => {
       expect(JSON.parse(result.stdout)).toMatchObject({ branch: 'feature', base: 'main', round: 1 });
     });
   }, REVIEW_TIMEOUT_MS);
+});
+
+describe('extragoal skill', () => {
+  const skillPath = join(REPO_ROOT, 'skills', 'extragoal', 'SKILL.md');
+
+  it('stays within 6000 bytes and is invoked by the user only', () => {
+    const source = readFileSync(skillPath, 'utf8');
+    expect(Buffer.byteLength(source)).toBeLessThanOrEqual(6000);
+    expect(source).toMatch(/^disable-model-invocation: true$/m);
+  });
 });
