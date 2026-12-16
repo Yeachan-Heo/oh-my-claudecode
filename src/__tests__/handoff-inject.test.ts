@@ -40,6 +40,8 @@ function baseEnv(home: string, extra: Record<string, string>): Record<string, st
     HOME: home,
     USERPROFILE: home,
     OMC_NOTIFY: "0",
+    // Marks the hook as a background child, so it does not start detached cleanup that races the temp-dir removal.
+    OMC_HOOK_BACKGROUND_CHILD: "1",
     OMC_SESSION_OWNER_PID: HOST_PID,
     ...extra,
   };
@@ -152,7 +154,7 @@ describe("on-request handoff (OMC_HANDOFF=1)", () => {
     const lines = readFileSync(fx.handoff, "utf-8").split("\n");
     const takeover = lines.find((line) => line.startsWith(TAKEOVER));
     expect(takeover).toBeDefined();
-    expect(takeover?.split(/\s+/)[1]).toBe("dst-2");
+    expect(takeover?.slice(TAKEOVER.length).trim().split(/\s+/)[0]).toBe("dst-2");
     expect(readMarker(fx).claimed_by).toBe("dst-2");
   });
 
