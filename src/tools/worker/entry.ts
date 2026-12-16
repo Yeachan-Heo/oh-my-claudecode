@@ -4,6 +4,9 @@
  * Tasks are internal: no tool handler exposes them by name.
  */
 import { parentPort, workerData } from 'worker_threads';
+import { hardenWindowsExeSearch } from '../../utils/windows-search.js';
+
+hardenWindowsExeSearch();
 
 type Task = (payload: unknown) => unknown;
 
