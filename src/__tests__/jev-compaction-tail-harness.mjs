@@ -174,17 +174,32 @@ export async function outcomeOfScenario(scenario, extraEnv = {}) {
 // own and its relative imports are rewritten to the absolute URLs of the real files, so the copy loads anywhere. The anchor must match exactly one
 // place; a missing or repeated match fails the run that asked for the copy.
 export async function moduleCopy(anchor, injection, before = false, more = []) {
+  return await loadEdited((source) => {
+    // `more` adds further edits of the same copy, as [anchor, injection, before] triples with the rules of the first one.
+    for (const [at, text, first] of [[anchor, injection, before], ...more]) {
+      const hits = source.split(at).length - 1;
+      if (hits !== 1) throw new Error(`the anchor of the injected throw matches ${hits} places, not one`);
+      source = source.replace(at, first ? `${text}\n${at}` : `${at}${text}`);
+    }
+    return source;
+  });
+}
+
+/** A copy of the module with one line of its source replaced (a constant of the module, for the tests of its other value); the line must be there once. */
+export async function moduleWithLine(line, replacement) {
+  return await loadEdited((source) => {
+    const hits = source.split(line).length - 1;
+    if (hits !== 1) throw new Error(`the line to replace matches ${hits} places, not one`);
+    return source.replace(line, replacement);
+  });
+}
+
+// Loads the edited source of the module from a fresh temporary directory, with its relative imports named by absolute URL so the copy loads anywhere.
+async function loadEdited(edit) {
   let source = readFileSync(new NodeUrl('../../hooks/jev-compaction.mjs', import.meta.url), 'utf8');
-  // The copy keeps its relative imports resolvable by naming the real files by their absolute URL.
   source = source.replace(/(from\s+')(\.[^']+)(')/g, (_m, head, spec, tail) => head + new NodeUrl(spec, new NodeUrl('../../hooks/jev-compaction.mjs', import.meta.url)).href + tail);
-  // `more` adds further edits of the same copy, as [anchor, injection, before] triples with the rules of the first one.
-  for (const [at, text, first] of [[anchor, injection, before], ...more]) {
-    const hits = source.split(at).length - 1;
-    if (hits !== 1) throw new Error(`the anchor of the injected throw matches ${hits} places, not one`);
-    source = source.replace(at, first ? `${text}\n${at}` : `${at}${text}`);
-  }
   const dir = mkdtempSync(join(tmpdir(), 'jev-compaction-usage-'));
   const path = join(dir, 'jev-compaction.mjs');
-  writeFileSync(path, source);
+  writeFileSync(path, edit(source));
   return await import(pathToFileURL(path).href);
 }
