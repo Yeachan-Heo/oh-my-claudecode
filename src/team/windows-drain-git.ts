@@ -162,8 +162,8 @@ $job = [DrainJob]::CreateJobObjectW([IntPtr]::Zero, [IntPtr]::Zero)
 $limits = New-Object DrainJob+Limits
 $limits.flags = 0x2000 # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
 $size = [Runtime.InteropServices.Marshal]::SizeOf($limits)
-if (![DrainJob]::SetInformationJobObject($job, 9, [ref]$limits, $size)) { throw 'Cannot configure drain job' }
-if (![DrainJob]::AssignProcessToJobObject($job, [Diagnostics.Process]::GetCurrentProcess().Handle)) { throw 'Cannot join drain job' }
+if (![DrainJob]::SetInformationJobObject($job, 9, [ref]$limits, $size)) { [Console]::Error.WriteLine('Cannot configure drain job'); [Console]::Error.Flush(); exit 1 }
+if (![DrainJob]::AssignProcessToJobObject($job, [Diagnostics.Process]::GetCurrentProcess().Handle)) { [Console]::Error.WriteLine('Cannot join drain job'); [Console]::Error.Flush(); exit 1 }
 [DrainJob]::Job = $job
 [DrainJob]::WatchStop('OMC_DRAIN_STOP_PIPE')
 [DrainJob]::WatchRuntime(${process.pid})
