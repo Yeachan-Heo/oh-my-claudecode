@@ -372,3 +372,36 @@ describe('Directory Context Injector - AGENTS.md support (issue #613)', () => {
     });
   });
 });
+
+describe('Directory Context Injector - node_modules', () => {
+  let root: string;
+
+  beforeEach(() => {
+    root = join(tmpdir(), `omc-test-node-modules-${Date.now()}-${Math.random().toString(36).slice(2)}`);
+    mkdirSync(join(root, 'node_modules', 'x', 'lib'), { recursive: true });
+    mkdirSync(join(root, 'src'), { recursive: true });
+    writeFileSync(join(root, 'node_modules', 'x', 'README.md'), 'dependency readme');
+    writeFileSync(join(root, 'node_modules', 'x', 'lib', 'index.js'), 'module.exports = {};');
+    writeFileSync(join(root, 'src', 'README.md'), 'project readme');
+    writeFileSync(join(root, 'src', 'a.ts'), 'export {};');
+  });
+
+  afterEach(() => {
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  it('injects nothing for a file under node_modules', () => {
+    const hook = createDirectoryReadmeInjectorHook(root);
+    expect(hook.processToolExecution('read', join(root, 'node_modules', 'x', 'lib', 'index.js'), `nm-${Date.now()}`)).toBe('');
+  });
+
+  it('still injects the project README for a file outside node_modules', () => {
+    const hook = createDirectoryReadmeInjectorHook(root);
+    expect(hook.processToolExecution('read', join(root, 'src', 'a.ts'), `nm-${Date.now()}`)).toContain('project readme');
+  });
+
+  it('injects for a working directory that itself lies under a node_modules directory', () => {
+    const hook = createDirectoryReadmeInjectorHook(join(root, 'node_modules', 'x'));
+    expect(hook.processToolExecution('read', join(root, 'node_modules', 'x', 'lib', 'index.js'), `nm-${Date.now()}`)).toContain('dependency readme');
+  });
+});

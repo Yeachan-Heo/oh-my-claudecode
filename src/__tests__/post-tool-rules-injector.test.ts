@@ -160,6 +160,28 @@ it('packs sanitized rules within the registered Worker deadline and advances the
   }
 }, 15000);
 
+it('injects no rules for a file under node_modules and still injects for a project file', () => {
+  const root = mkdtempSync(join(tmpdir(), 'rules-node-modules-'));
+  try {
+    writeFileSync(join(root, 'package.json'), '{"name":"app"}');
+    mkdirSync(join(root, '.github'), { recursive: true });
+    writeFileSync(join(root, '.github', 'copilot-instructions.md'), 'PROJECT RULE');
+    mkdirSync(join(root, 'node_modules', 'x', '.github'), { recursive: true });
+    writeFileSync(join(root, 'node_modules', 'x', 'package.json'), '{"name":"x"}');
+    writeFileSync(join(root, 'node_modules', 'x', 'index.js'), 'module.exports = {};');
+    writeFileSync(join(root, 'node_modules', 'x', '.github', 'copilot-instructions.md'), 'DEPENDENCY RULE');
+    const env = { HOME: root, USERPROFILE: root, CLAUDE_CONFIG_DIR: join(root, 'config') };
+    const read = (file: string) => runHook(
+      { cwd: root, session_id: 'node-modules-rules', tool_name: 'Read', tool_input: { file_path: file } },
+      env,
+    );
+    expect(read(join(root, 'node_modules', 'x', 'index.js')).hookSpecificOutput).toBeUndefined();
+    expect(read(join(root, 'index.js')).hookSpecificOutput?.additionalContext).toContain('PROJECT RULE');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 describe('post-tool-rules-injector.mjs skip guards (DISABLE_OMC / OMC_SKIP_HOOKS)', () => {
   // A payload with a file_path drives the hook into its rules-processing path, so a
   // hook that ignores the kill switch would NOT emit the bare `{ continue: true }`
