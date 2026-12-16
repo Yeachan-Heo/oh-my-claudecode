@@ -317,6 +317,59 @@ describe('task list: one switch (the PostToolUse verifier saves the list)', () =
   });
 });
 
+describe('task list: the verifier answers a list call with the list', () => {
+  const outputText = (w) => JSON.parse(w.stdout).hookSpecificOutput?.updatedToolOutput?.[0]?.text;
+
+  it('a list call answers with the list as the tool output: open tasks by number, done ones counted', async () => {
+    const sid = session();
+    await hook('post-tool-verifier.mjs', postToolUse(sid, LIST_TOOL, { items: [{ content: 'Alpha', status: 'in_progress' }, { content: 'Beta', status: 'pending' }, { content: 'Gamma', status: 'pending' }] }));
+    const w = await hook('post-tool-verifier.mjs', postToolUse(sid, LIST_TOOL, { done: [1] }));
+    const hso = JSON.parse(w.stdout).hookSpecificOutput;
+    expect(hso.hookEventName).toBe('PostToolUse');
+    expect(hso.updatedToolOutput).toHaveLength(1);
+    expect(hso.updatedToolOutput[0].type).toBe('text');
+    const text = outputText(w);
+    expect(text.startsWith('Tasks 1/3 done. In progress: 2. Beta\nPending: 3. Gamma')).toBe(true);
+    expect(text).not.toContain('Alpha');
+  });
+
+  it('a list that is all done answers with the count and no open task', async () => {
+    const sid = session();
+    await hook('post-tool-verifier.mjs', postToolUse(sid, LIST_TOOL, { items: [{ content: 'Alpha', status: 'pending' }, { content: 'Beta', status: 'pending' }] }));
+    const w = await hook('post-tool-verifier.mjs', postToolUse(sid, LIST_TOOL, { done: [1, 2] }));
+    expect(outputText(w)).toBe('Tasks 2/2 done. All tasks completed.');
+  });
+
+  it('the host plan tool and TodoWrite keep their own output: only the task list tool gets the list', async () => {
+    const sid = session();
+    const todo = await hook('post-tool-verifier.mjs', postToolUse(sid, 'TodoWrite', { todos: [{ content: 'Alpha', status: 'in_progress' }] }));
+    const plan = await hook('post-tool-verifier.mjs', postToolUse(sid, 'mcp__ccd_turn__update_plan', { items: [{ content: 'Alpha', status: 'in_progress' }] }));
+    expect(JSON.parse(todo.stdout).hookSpecificOutput?.updatedToolOutput).toBeUndefined();
+    expect(JSON.parse(plan.stdout).hookSpecificOutput?.updatedToolOutput).toBeUndefined();
+  });
+
+  it('a long list is cut to at most 1200 characters and says how many tasks it leaves out', async () => {
+    const sid = session();
+    const items = Array.from({ length: 50 }, (_, i) => ({ content: `${i}${'x'.repeat(499)}`, status: 'pending' }));
+    const w = await hook('post-tool-verifier.mjs', postToolUse(sid, LIST_TOOL, { items }));
+    const text = outputText(w);
+    expect(text.length).toBeLessThanOrEqual(1200);
+    expect(text).toContain('more');
+  });
+});
+
+describe('task list: rendering of the list', () => {
+  it('no task in progress is written as none, and a list without open tasks as completed', () => {
+    expect(L.renderList({ items: [{ content: 'Alpha', status: 'pending' }, { content: 'Beta', status: 'completed' }] })).toBe('Tasks 1/2 done. In progress: none\nPending: 1. Alpha');
+    expect(L.renderList({ items: [{ content: 'Alpha', status: 'completed' }] })).toBe('Tasks 1/1 done. All tasks completed.');
+  });
+
+  it('a list without tasks renders nothing', () => {
+    expect(L.renderList({ items: [] })).toBeNull();
+    expect(L.renderList(null)).toBeNull();
+  });
+});
+
 describe('task list: batch hook (not registered)', () => {
   it('writes one row per batch for the main thread and a subagent, through the runner', async () => {
     const sid = session();
