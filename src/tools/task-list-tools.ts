@@ -10,7 +10,7 @@
 
 import { z } from 'zod';
 
-const TASK_LIST_STATUSES = ['pending', 'in_progress', 'completed'] as const;
+const TASK_LIST_STATUSES = ['pending', 'in_progress', 'completed', 'abandoned'] as const;
 
 const taskListArray = (value: unknown): unknown[] | null => {
   if (Array.isArray(value)) return value;
@@ -52,13 +52,14 @@ const taskListSchema = {
   })).optional().describe('The whole list in order; replaces the previous one'),
   advance: z.boolean().optional().describe('Complete the task in progress and start the next pending one'),
   done: z.array(z.number().int().min(1).max(TASK_LIST_MAX)).max(TASK_LIST_MAX).optional().describe('1-based numbers of tasks to mark completed'),
+  drop: z.array(z.number().int().min(1).max(TASK_LIST_MAX)).max(TASK_LIST_MAX).optional().describe('1-based numbers of tasks to mark abandoned'),
   start: z.number().int().min(1).max(TASK_LIST_MAX).optional().describe('1-based number of the task to mark in_progress'),
 };
 
 type TaskListItem = { content?: unknown; status?: unknown; note?: unknown };
 
 // An item as the schema declares it, checked here because the standalone server hands over the raw arguments: content a non-empty
-// string, status one of the three, note absent or a string. The PostToolUse hook (updateShape in scripts/lib/jev-task-list.mjs)
+// string, status one of the four, note absent or a string. The PostToolUse hook (updateShape in scripts/lib/jev-task-list.mjs)
 // applies the same rule, so a call that is accepted here is saved as sent.
 const taskListItemOk = (x: TaskListItem | null | undefined): boolean =>
   !!x &&
@@ -70,20 +71,22 @@ const taskListItemOk = (x: TaskListItem | null | undefined): boolean =>
 
 export const taskListTool = {
   name: 'task_list',
-  description: 'Task list of a subagent. Send the whole list as items, or advance/done/start as in update_plan. One task = one checkable result; in_progress before the work, completed after it; when none is in progress, the first pending task starts by itself; the task in progress gets a note: what you are doing and why.',
+  description: 'Task list of a subagent. Send the whole list as items, or advance/done/drop/start as in update_plan. One task = one checkable result; in_progress before the work, completed after it; drop marks tasks abandoned (a task you will not do); when none is in progress, the first pending task starts by itself; the task in progress gets a note: what you are doing and why.',
   schema: taskListSchema,
   handler: async (args: unknown) => {
     const input = (args ?? {}) as Record<string, unknown>;
     const fail = (text: string) => ({ content: [{ type: 'text' as const, text }], isError: true });
     const items = input.items === undefined ? undefined : taskListArray(input.items);
     if (input.items !== undefined && (!items || items.length === 0 || items.length > 50 || !(items as TaskListItem[]).every(taskListItemOk))) {
-      return fail('items: 1-50 tasks, each with a non-empty content, a status pending, in_progress or completed, and a note that, when present, is a string of at most 2000 characters (content too).');
+      return fail('items: 1-50 tasks, each with a non-empty content, a status pending, in_progress, completed or abandoned, and a note that, when present, is a string of at most 2000 characters (content too).');
     }
     const done = input.done === undefined ? undefined : taskListArray(input.done);
     if (input.done !== undefined && (!done || done.length > TASK_LIST_MAX || !done.every(taskListPositive))) return fail('done: a list of at most 50 task numbers, each from 1 to 50.');
+    const drop = input.drop === undefined ? undefined : taskListArray(input.drop);
+    if (input.drop !== undefined && (!drop || drop.length > TASK_LIST_MAX || !drop.every(taskListPositive))) return fail('drop: a list of at most 50 task numbers, each from 1 to 50.');
     if (input.start !== undefined && !taskListPositive(input.start)) return fail('start: a task number from 1 to 50.');
     if (input.advance !== undefined && typeof input.advance !== 'boolean') return fail('advance: true or false.');
-    if (!items && !done && input.start === undefined && input.advance !== true) return fail('Send items, or advance, done or start.');
+    if (!items && !done && !drop && input.start === undefined && input.advance !== true) return fail('Send items, or advance, done, drop or start.');
     // the saved list starts its first pending task when none is in progress, so that is the task named here
     const active = items
       ? (items as TaskListItem[]).find((x) => x.status === 'in_progress') ?? (items as TaskListItem[]).find((x) => x.status === 'pending')

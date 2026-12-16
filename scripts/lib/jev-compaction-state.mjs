@@ -259,12 +259,20 @@ export function foldRegistry(sessionId, agentId, env = process.env, budgets = RE
 
 const STATUS_LABEL = { in_progress: 'in progress', pending: 'pending' };
 
+/** The open tasks of a registry as one line; abandoned tasks are not open. null when no task is open. */
+export function openTasksLine(tasks) {
+  const open = tasks.filter((x) => x.status !== 'abandoned');
+  if (open.length === 0) return null;
+  return 'Open tasks: ' + open.map((x) => `[${STATUS_LABEL[x.status] || x.status || '?'}] ${x.text}`).join('; ');
+}
+
 /** The registry as text for the model, at most `budgets.chars` characters (REGISTRY_CHARS by default); '' when there is nothing to say. */
 export function renderRegistry(sessionId, agentId, env = process.env, writers, budgets = REFERENCE_BUDGETS) {
   const reg = foldRegistry(sessionId, agentId, env, budgets);
   if (!reg) return '';
   const lines = [];
-  if (reg.tasks.length) lines.push('Open tasks: ' + reg.tasks.map((x) => `[${STATUS_LABEL[x.status] || x.status || '?'}] ${x.text}`).join('; '));
+  const tasksLine = openTasksLine(reg.tasks);
+  if (tasksLine) lines.push(tasksLine);
   if (reg.error) lines.push(`Last tool error with no later successful call of the same: ${reg.error.tool}(${reg.error.input}): ${reg.error.text}`);
   if (reg.git.length) lines.push('Recent git changes: ' + reg.git.join(' | '));
   // With the cleaning writers of the SessionStart hook a changed file is written exactly (escaped, not cleaned), and a text over
