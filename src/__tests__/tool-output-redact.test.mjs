@@ -9,6 +9,7 @@ import { execFileSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import process from 'node:process';
 
 import { composeToolOutput } from '../../scripts/post-tool-verifier.mjs';
 import { NO_REPLACE, WITHHELD_MARKER, appendRedactRows, redactToolResponse } from '../../scripts/lib/tool-output-redact.mjs';
