@@ -133,6 +133,9 @@ describe.each([SCRIPT_PATH, join(root, 'templates', 'hooks', 'keyword-detector.m
     'Пожалуйста, stopomc?', 'Пожалуйста, cancelomc?',
     'Пожалуйста, stopomc, почему ты продолжаешь?',
     'Пожалуйста, cancelomc, а что дальше?',
+    'stopomc — почему ты продолжаешь?',
+    'cancelomc – а что дальше?',
+    'stopomc - почему ты продолжаешь?',
     'stopomc и исправь тесты и объясни, что было не так',
     'cancelomc и почини сборку и расскажи, почему она упала',
     'Не нужно объяснять, stopomc',
@@ -398,8 +401,19 @@ describe.each([SCRIPT_PATH, join(root, 'templates', 'hooks', 'keyword-detector.m
     expect(detectedModes('Review this quote:\n‘Node 20’s startup instructions.\nнужно запустить autopilot\nWait for completion.’', script)).toEqual([]);
   });
 
+  it('ignores escaped quote literals when scanning quotes', () => {
+    expect(detectedModes('The parser currently emits \\".\nUse autopilot to fix the escaping.\nThe expected token is also \\".', script)).toEqual(['AUTOPILOT']);
+    expect(detectedModes("The parser currently emits \\'.\nUse autopilot to fix the escaping.\nThe expected token is also \\'.", script)).toEqual(['AUTOPILOT']);
+    expect(detectedModes('The parser currently emits \\". Use autopilot to fix the escaping. The expected token is also \\".', script)).toEqual(['AUTOPILOT']);
+  });
+
   it('finds a final cancellation after repeated informational mentions', () => {
     expect(detectedModes('Что такое stopomc?\n'.repeat(6000) + '$stopomc', script)).toEqual(['CANCEL']);
+  }, 8000);
+
+  it('bounds the Russian cancellation-prefix check', () => {
+    const prompt = 'пожалуйста,' + ' '.repeat(400000) + 'Что такое stopomc?\n'.repeat(6000) + '$stopomc';
+    expect(detectedModes(prompt, script)).toEqual(['CANCEL']);
   }, 8000);
 
   it('skips unmatched prefixed apostrophes without retrying the entire suffix', () => {
@@ -473,6 +487,7 @@ describe.each([SCRIPT_PATH, join(root, 'templates', 'hooks', 'keyword-detector.m
     ['Please run cancelomc и расскажи, что произошло?', ['CANCEL']],
     ['Объясни фразу: Use stopomc и объясни, что происходит?', []],
     ['Explain these instructions:\n1. Установи зависимости\n2. нужно запустить autopilot перед npm run build', []],
+    ['Explain these instructions:\n- Установи зависимости\n- нужно запустить autopilot перед npm run build', []],
     ['Давай ralph выключим, он больше не нужен', []],
     ['Давайте «ralph» остановим', []],
     ['Давай ralph отменим', []],
