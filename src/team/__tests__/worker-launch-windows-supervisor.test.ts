@@ -7,6 +7,22 @@ import { describe, expect, it } from 'vitest';
 
 import { buildWindowsSupervisorSource } from '../worker-launch-ack.js';
 
+const RETRYABLE_RM_CODES = new Set(['EBUSY', 'ENOTEMPTY', 'EPERM']);
+
+async function removeRoot(root: string): Promise<void> {
+  const deadline = Date.now() + 15_000;
+  for (;;) {
+    try {
+      await rm(root, { recursive: true, force: true });
+      return;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (!code || !RETRYABLE_RM_CODES.has(code) || Date.now() >= deadline) throw error;
+      await new Promise(resolve => setTimeout(resolve, 250));
+    }
+  }
+}
+
 describe('generated Windows worker supervisor', () => {
   it('keeps PowerShell line endings and C# literals valid across JavaScript generation', () => {
     const source = buildWindowsSupervisorSource();
@@ -113,7 +129,7 @@ $rejections = @(@('a', ('x' + [char]0x1A + 'y')), @('a', ('A' * 8000))) | ForEac
       expect(JSON.parse(await readFile(outputPath, 'utf8'))).toEqual({ argv: payload, leaked: false });
       expect(existsSync(canaryPath)).toBe(false);
     } finally {
-      await rm(root, { recursive: true, force: true });
+      await removeRoot(root);
     }
   }, 65_000);
 
@@ -172,7 +188,7 @@ if (-not [H]::CreateProcessW($app, (New-Object Text.StringBuilder $cmd), [IntPtr
       expect(existsSync(canaryPath)).toBe(false);
       expect(await readFile(outputPath, 'utf8')).toBe('real');
     } finally {
-      await rm(root, { recursive: true, force: true });
+      await removeRoot(root);
     }
   }, 65_000);
 
@@ -188,7 +204,7 @@ if (-not [H]::CreateProcessW($app, (New-Object Text.StringBuilder $cmd), [IntPtr
       expect(await readFile(donePath, 'utf8')).toBe('done');
       expect(existsSync(canaryPath)).toBe(false);
     } finally {
-      await rm(root, { recursive: true, force: true });
+      await removeRoot(root);
     }
   }, 65_000);
 
@@ -211,7 +227,7 @@ if (-not [H]::CreateProcessW($app, (New-Object Text.StringBuilder $cmd), [IntPtr
       expect(await readFile(donePath, 'utf8')).toBe('done');
       expect(existsSync(canaryPath)).toBe(!libuvHonorsNoCwdSearch);
     } finally {
-      await rm(root, { recursive: true, force: true });
+      await removeRoot(root);
     }
   }, 65_000);
 
@@ -228,7 +244,7 @@ if (-not [H]::CreateProcessW($app, (New-Object Text.StringBuilder $cmd), [IntPtr
       expect((await readFile(batchOut, 'utf8')).trim()).toBe('[1]');
       expect(await readFile(exeOut, 'utf8')).toBe('1');
     } finally {
-      await rm(root, { recursive: true, force: true });
+      await removeRoot(root);
     }
   }, 65_000);
 
