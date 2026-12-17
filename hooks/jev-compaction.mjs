@@ -363,6 +363,10 @@ const RATE_SIG = 0.2575;
 // Non-ASCII characters (by code point) of a text: each costs RATE_NON_ASCII tokens more than an ASCII one.
 const nonAscii = (s) => { let n = 0; for (const ch of String(s ?? '')) if (ch.codePointAt(0) > 127) n++; return n; };
 const SHORT_CHARS = 300;
+// With OMC_JEV_COMPACT_SHORT_TAIL the short copy of a Bash or PowerShell result, or of an error, keeps its head and its tail (SHORT_HEAD_CHARS + SHORT_TAIL_CHARS = SHORT_CHARS).
+const SHORT_HEAD_CHARS = 180;
+const SHORT_TAIL_CHARS = 120;
+const SHORT_TAIL_TOOLS = new Set(['Bash', 'PowerShell']);
 const TRACE_INPUT_CHARS = 200;
 const STATE_INPUT_CHARS = 300;
 const STATE_HEAD_CHARS = 1000;
@@ -851,6 +855,7 @@ export async function readConfig($) {
     OMC_JEV_COMPACT_AGENT_TRIM: await $.env.get('OMC_JEV_COMPACT_AGENT_TRIM'),
     OMC_JEV_COMPACT_AGENT_STATES: await $.env.get('OMC_JEV_COMPACT_AGENT_STATES'),
     OMC_JEV_COMPACT_NOTIFICATIONS: await $.env.get('OMC_JEV_COMPACT_NOTIFICATIONS'),
+    OMC_JEV_COMPACT_SHORT_TAIL: await $.env.get('OMC_JEV_COMPACT_SHORT_TAIL'),
     CLAUDE_CODE_AUTO_COMPACT_WINDOW: await $.env.get('CLAUDE_CODE_AUTO_COMPACT_WINDOW'),
     CLAUDE_CONFIG_DIR: await $.env.get('CLAUDE_CONFIG_DIR'),
     OMC_JEV_COMPACT_PRIVATE_PATHS: await $.env.get('OMC_JEV_COMPACT_PRIVATE_PATHS'),
@@ -946,6 +951,7 @@ export async function readConfig($) {
   const model = String(env.OMC_JEV_MODEL ?? '').trim() || JEV_MODEL;
   const agentTrim = ['1', 'active'].includes(String(env.OMC_JEV_COMPACT_AGENT_TRIM ?? '').trim());
   const notifications = ['1', 'active'].includes(String(env.OMC_JEV_COMPACT_NOTIFICATIONS ?? '').trim());
+  const shortTail = ['1', 'active'].includes(String(env.OMC_JEV_COMPACT_SHORT_TAIL ?? '').trim());
   const pastes = pasteMode(env.OMC_JEV_COMPACT_PASTES);
   const replies = pasteMode(env.OMC_JEV_COMPACT_LONG_REPLIES);
   const blocks = pasteMode(env.OMC_JEV_COMPACT_BLOCKS);
@@ -986,6 +992,8 @@ export async function readConfig($) {
     // OMC_JEV_COMPACT_NOTIFICATIONS=1: a background task notification row before the tail is a candidate of the compaction (scored by Jev, kept, cut or
     // removed with a trace) instead of staying word for word.
     notifications,
+    // OMC_JEV_COMPACT_SHORT_TAIL=1: a short copy of a Bash or PowerShell result, or of an error, keeps its tail (see shortText), and a copy is never cut again.
+    shortTail,
     // The user's-words check reads the stages' trace prefixes only while one of the four stages is on (STAGE_NOT_USER_PREFIXES).
     notUserPrefixes: blockTraces ? STAGE_NOT_USER_BLOCKS : agentTrim || notifications || pastes !== 'off' || replies !== 'off' ? STAGE_NOT_USER : NOT_USER_PREFIXES,
     autoCompactWindow: env.CLAUDE_CODE_AUTO_COMPACT_WINDOW,
@@ -2784,7 +2792,9 @@ function traceLine(c) {
 // A notification's cut keeps its summary and the first SHORT_CHARS of its <result> body (the part before it is the same fixed text in every
 // notification); without a <result>, the first SHORT_CHARS of the text. The kept text stays inside the notification's own tag, as in the host's row: the tag
 // makes it one quote to every reading of the row (a delivery the result quotes is no delivery), and the row is the notification it was at the next compaction.
-function shortText(c) {
+export function shortText(c) {
+  // A copy with headTail (set by findCandidates) keeps the first SHORT_HEAD_CHARS and the last SHORT_TAIL_CHARS: the summary of a test run or the error of a build come last.
+  if (c.headTail) return `${c.res.text.slice(0, SHORT_HEAD_CHARS)}\n[...]\n${c.res.text.slice(-SHORT_TAIL_CHARS)}\n[result shortened at compaction: kept ${SHORT_CHARS} of ${c.resultChars} chars, first ${SHORT_HEAD_CHARS} and last ${SHORT_TAIL_CHARS}${archiveSuffix(c.archivePath)}]`;
   if (c.note) {
     const body = /<result>([\s\S]*?)(?:<\/result>|$)/.exec(c.res.text);
     // The summary stays a <summary> field, after the source: the next compaction reads it from there (noteSummary), not the first line it finds, which is the source.
@@ -2964,7 +2974,7 @@ export function noteSummary(text) {
 
 // Candidates: tool results outside the first message and before `tailFrom` (unset: before the last KEEP_LAST messages) whose call is
 // in an earlier assistant message. The options stand in one object, so that a parameter added after it cannot take their place.
-function findCandidates(messages, privatePaths, notifications = false, { blockTraces = false, tailFrom, marks, errorDigest = false } = {}) {
+function findCandidates(messages, privatePaths, notifications = false, { blockTraces = false, tailFrom, marks, shortTail = false, errorDigest = false } = {}) {
   const outputs = backgroundOutputFiles(messages, privatePaths, marks);
   const uses = new Map();
   messages.forEach((m, i) => { if (m.role === 'assistant') for (const u of m.toolUses || []) uses.set(u.tool_use_id, { i, u }); });
@@ -3021,12 +3031,16 @@ function findCandidates(messages, privatePaths, notifications = false, { blockTr
       c.why = shell ? SHELL_HOLD_WHY : !c.privateCause ? ''
         : mark === DIRECTORY_HOLD ? DIRECTORY_HOLD_WHY : mark === START_HOLD ? START_HOLD_WHY : mark === COPY_HOLD ? COPY_HOLD_WHY
           : named ? (PROSE_TOOLS.has(found.u.tool) ? PROSE_HOLD_WHY : HOLD_WHY) : marks?.secret.has(r.tool_use_id) || mark !== undefined ? LISTS_WHY : OUTPUT_HOLD_WHY;
+      // With shortTail a copy of a Bash or PowerShell result, or of an error, keeps its tail too. A copy that already is one (a line that opens with the marker of
+      // shortText) is not cut again: its short copy would cost as much as the copy itself, so the result stays whole or becomes a trace.
+      c.headTail = shortTail && (SHORT_TAIL_TOOLS.has(found.u.tool) || Boolean(r.isError));
+      c.shortDone = shortTail && /^\[result shortened at compaction: /m.test(r.text || '');
       // The digest of an error that may be sent as it is and is withheld for no reason of its own: a task output is never sent to Jev, so it gets none.
       c.digest = errorDigest && c.res.isError && c.textOnly && !c.secret && !c.proseSecret && !c.taskOutput && !c.why ? errorDigestOf(c.res.text, privatePaths) : '';
       c.trace = traceLine(c);
       c.fullCost = c.inputChars + c.resultChars;
       c.traceCost = c.trace.length + 1; // the newline that joins it to the assistant text
-      c.shortCost = c.resultChars > SHORT_CHARS ? c.inputChars + shortText(c).length : c.fullCost;
+      c.shortCost = c.resultChars > SHORT_CHARS && !c.shortDone ? c.inputChars + shortText(c).length : c.fullCost;
       c.task = TASK_STEP.test(c.use.tool || '');
       out.push(c);
     }
@@ -3321,7 +3335,7 @@ function itemTokens(c, rates = DEFAULT_RATES) {
   const call = RATE_IN * ((c.use.tool || '').length + json.length) + RATE_NON_ASCII * nonAscii(json);
   const cost = (text) => RATE_OUT * text.length + RATE_NON_ASCII * nonAscii(text);
   const full = call + cost(c.res.text || '') + RATE_IMAGE * imagesOf(c.res);
-  const short = c.resultChars > SHORT_CHARS ? call + cost(shortText(c)) : full;
+  const short = c.resultChars > SHORT_CHARS && !c.shortDone ? call + cost(shortText(c)) : full;
   return { full, short, trace: RATE_TRACE * c.trace.length, drop: 0, call };
 }
 
@@ -5904,7 +5918,7 @@ function inputStrings(input) {
 // scored). Returns {texts, copyHeld (the ids of the calls held), marks (`marks` with those calls among the held ones, for the candidates of the caller)}, or undefined when
 // `deadline` passed before the copies were all found.
 export function withheldWithCopies(messages, cfg, marks, deadline) {
-  const search = { blockTraces: cfg.blockTraces, tailFrom: messages.length, errorDigest: cfg.errorDigest };
+  const search = { blockTraces: cfg.blockTraces, tailFrom: messages.length, shortTail: cfg.shortTail, errorDigest: cfg.errorDigest };
   const base = marks ?? { secret: new Map(), held: new Map(), moves: new Map() };
   // A call an earlier compaction held for a copy stays held for it (an unfinished call whose result still comes, after a second summary as well).
   const copyHeld = new Set([...base.held].filter(([, why]) => why === COPY_HOLD).map(([id]) => id));
@@ -6894,7 +6908,7 @@ function archivePlannedPath(cfg, sessionId, c) {
 function archiveCosts(c) {
   c.trace = traceLine(c);
   c.traceCost = c.note ? c.trace.length : c.trace.length + 1;
-  c.shortCost = c.resultChars > SHORT_CHARS ? (c.note ? 0 : c.inputChars) + shortText(c).length : c.fullCost;
+  c.shortCost = c.resultChars > SHORT_CHARS && !c.shortDone ? (c.note ? 0 : c.inputChars) + shortText(c).length : c.fullCost;
 }
 
 // One candidate: {id, path?, reused?, rewritten?, skipped?, error?, bytes}. `existing` maps the file names already in the session directory to their sizes; `lim` = {writeBy, hardEnd, gate}:
@@ -7726,7 +7740,7 @@ async function decide($, e, cfg, record, started, pending, regretPins = []) {
   // The candidates with the copies among the held calls: a call held for a copy is held like a prose call that names a secret path, never archived (archiveSkip remembers
   // its first answer), and its trace names no input, since a trace is text that a series of traces may send and write; what it started is held with it.
   // With the tail by the open loop every row is looked at; the filter below leaves the loop out.
-  const candidates = findCandidates(messages, cfg.privatePaths, cfg.notifications, { blockTraces: cfg.blockTraces, tailFrom: cfg.tailByLoop ? messages.length : undefined, marks: heldMarks, errorDigest: cfg.errorDigest }).filter((c) => (c.note ? c.resIdx : c.useIdx) < keepFrom);
+  const candidates = findCandidates(messages, cfg.privatePaths, cfg.notifications, { blockTraces: cfg.blockTraces, tailFrom: cfg.tailByLoop ? messages.length : undefined, marks: heldMarks, shortTail: cfg.shortTail, errorDigest: cfg.errorDigest }).filter((c) => (c.note ? c.resIdx : c.useIdx) < keepFrom);
   record.candidates = candidates.length;
   // Archive: the planned path goes into every trace and cut before the floor and the cascade count their lengths (active only).
   const archMode = archiveModeIn(cfg, record);
@@ -8360,7 +8374,7 @@ async function ownThreshold($, e, next) {
     session.lastAttempt = session.turnCount;
     const messages = await $.session.messages();
     let before = messages.reduce((s, m) => s + messageChars(m), 0);
-    const candidates = findCandidates(messages, cfg.privatePaths, cfg.notifications, { blockTraces: cfg.blockTraces, tailFrom: cfg.tailByLoop ? openLoopStart(messages, groupsOf(messages, undefined)) : undefined, errorDigest: cfg.errorDigest });
+    const candidates = findCandidates(messages, cfg.privatePaths, cfg.notifications, { blockTraces: cfg.blockTraces, tailFrom: cfg.tailByLoop ? openLoopStart(messages, groupsOf(messages, undefined)) : undefined, shortTail: cfg.shortTail, errorDigest: cfg.errorDigest });
     // The blocks and messages that the cuts take off the list count with the costs of the candidates, as in decide (shapeOf), from the API form once it is read.
     const shapeIn = (apiForm, rows) => {
       const group = groupsOf(messages, apiForm);
