@@ -67,6 +67,11 @@
  * blocks are masked), and a line cut at a head or tail edge that does not end within LINE_EDGE_CHARS as
  * LONG_LINE.
  *
+ * Binding prohibitions (OMC_JEV_COMPACT_BINDING=active; any mode). When the built-in summary runs, the blocks of the user's rows that carry a prohibition marker
+ * (OMC_JEV_COMPACT_BINDING_MARKERS; default: do not, don't, never, must not) are written before it runs to <state dir>/compaction-binding/<session>--<agent or main>.json:
+ * the newest 40, each cut to 300 characters, none that secret masking would change. scripts/lib/jev-compaction-state.mjs puts them into the context of the next
+ * SessionStart and removes the file. The record gets `binding_saved` (the count of blocks written).
+ *
  * Pasted text (OMC_JEV_COMPACT_PASTES=off|shadow|active; off when unset or anything else; main loop only). A
  * `<pasted_content>` tag in an older user message can move to a file and leave a trace: its length, the path, and its first
  * PASTE_TRACE_HEAD and last PASTE_TRACE_TAIL characters word for word. The tag says that the user pasted the text, not who wrote
@@ -965,6 +970,7 @@ export async function readConfig($) {
     model,
     shared: mode === 'off' ? undefined : await sharedSettings(env, endpoint, homeForState),
     spoolDir: stateDir ? `${stateDir}/compaction-spool` : undefined,
+    bindingDir: stateDir ? `${stateDir}/compaction-binding` : undefined,
     maxRequests: positiveInt(env.OMC_JEV_MAX_REQUESTS, 0),
     // OMC_JEV_COMPACT_MAX_PARALLEL: at most this many requests of the module waiting for an answer at once in this process (a positive number; 0, an empty or a wrong value, and no variable all mean no limit, as before it existed).
     maxParallel: positiveInt(env.OMC_JEV_COMPACT_MAX_PARALLEL, 0),
@@ -4627,6 +4633,40 @@ function ownerRows(messages, prefixes, blockTraces = false) {
   return rows;
 }
 
+// The owner's prohibitions a host summary would replace (OMC_JEV_COMPACT_BINDING=active). The blocks of the owner's rows that bindingMarked, newest first up to
+// BINDING_MAX_BLOCKS, each cut to BINDING_CHARS. A block that secretCheck does not pass (a secret, a private path, a text beyond the scan) is left out whole.
+// Returns {row, text} in conversation order; `row` is the index in messages.
+const BINDING_MAX_BLOCKS = 40;
+const BINDING_CHARS = 300;
+function bindingBlocks(messages, cfg) {
+  const budget = { left: SCAN_BUDGET_CHARS };
+  const rows = ownerRows(messages, cfg.hookRowPrefixes, cfg.blockTraces);
+  const picked = [];
+  for (let k = rows.length - 1; k >= 0 && picked.length < BINDING_MAX_BLOCKS; k--) {
+    const text = cutHostBlocks(messages[rows[k]].text);
+    const blocks = splitBlocks(text);
+    for (let b = blocks.length - 1; b >= 0 && picked.length < BINDING_MAX_BLOCKS; b--) {
+      const body = text.slice(blocks[b].start, blocks[b].end);
+      if (!bindingMarked(body, cfg) || secretCheck(body, cfg.privatePaths, budget) !== '') continue;
+      picked.push({ row: rows[k], text: body.slice(0, BINDING_CHARS) });
+    }
+  }
+  return picked.reverse();
+}
+
+// Before the host's summary runs (a fallback, or the shadow mode), the blocks go to the binding file of the session and agent, which the next SessionStart reads
+// back (scripts/lib/jev-compaction-state.mjs). record.binding_saved counts the blocks in the file, 0 when nothing was written; the compaction goes on either way.
+async function keepBinding($, cfg, record, messages) {
+  record.binding_saved = 0;
+  try {
+    const blocks = bindingBlocks(messages, cfg);
+    if (!blocks.length || !cfg.bindingDir || !record.session_id) return;
+    const path = `${cfg.bindingDir}/${safeName(record.session_id)}--${record.agent_id ? safeName(record.agent_id) : 'main'}.json`;
+    const settled = await withDeadline($, $.fs.write(path, JSON.stringify({ ts: record.ts, blocks })), HOST_MS);
+    if ('value' in settled) record.binding_saved = blocks.length;
+  } catch { /* the summary runs without the file */ }
+}
+
 // The tags to ask about, the largest PASTE_MAX_ASKS that pass every check: [{row, tag, text, inner}]. What stays, and why, is counted in
 // `stats`; a reason says that nothing can move. A tag that quotes a result a private path withholds (`quotes`, the comparison a block undergoes)
 // stays like one that names a secret path. A row that holds tool results or that a delivered block is anchored to is never rebuilt here: the
@@ -8284,6 +8324,8 @@ async function compact($, e, next) {
     record.duration_ms = Date.now() - started;
     if (decision.fallback) Object.assign(record, { result: 'fallback', reason: decision.fallback });
     else record.result = cfg.mode === 'active' ? 'jev' : 'shadow';
+    // The host's summary runs unless the active point answers with a skip; then the owner's prohibitions it would replace go to the binding file first.
+    if (cfg.binding && (decision.fallback || cfg.mode !== 'active') && !(decision.skip && cfg.mode === 'active')) await keepBinding($, cfg, record, e.messages);
     // Written before next(e): the classic SessionStart:compact hook can run while the built-in summary
     // is still being installed.
     await writeRecord($, cfg, record);
