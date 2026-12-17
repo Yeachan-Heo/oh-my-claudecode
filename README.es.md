@@ -195,8 +195,6 @@ Habilita los equipos nativos de Claude Code en `~/.claude/settings.json`:
 }
 ```
 
-> Si los equipos están desactivados, OMC te avisará y hará fallback a ejecución sin Team cuando sea posible.
-
 ### Trabajadores CLI tmux — Codex, Gemini y Antigravity (v4.4.0+)
 
 **v4.4.0 elimina los servidores MCP de Codex/Gemini** (proveedores `x`, `g`). Usa el runtime Team orientado a CLI (`omc team ...`) para lanzar procesos reales en paneles de tmux:

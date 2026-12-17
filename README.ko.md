@@ -196,8 +196,6 @@ Team은 단계별 파이프라인으로 실행됩니다:
 }
 ```
 
-> 팀 기능이 꺼져 있으면 OMC가 경고를 띄우고, 가능한 경우 팀 없이 실행하는 방식으로 대체합니다.
-
 ### tmux CLI 워커 — Codex, Gemini & Antigravity (v4.4.0+)
 
 **v4.4.0에서 Codex/Gemini MCP 서버(`x`, `g` 프로바이더)가 제거되었습니다.** CLI 우선 Team 런타임(`omc team ...`)으로 실제 tmux 워커 창을 띄우세요:

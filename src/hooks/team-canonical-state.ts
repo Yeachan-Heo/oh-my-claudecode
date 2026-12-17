@@ -28,10 +28,6 @@ function readJson<T>(path: string): T | null {
   }
 }
 
-function isTerminalCanonicalPhase(phase: string): boolean {
-  return phase === 'completed' || phase === 'failed';
-}
-
 function mapCanonicalPhaseToStage(phase: string): TeamPipelinePhase | null {
   switch (phase) {
     case 'initializing':
@@ -136,8 +132,4 @@ export function readCanonicalTeamStateCandidate(
   }
 
   return null;
-}
-
-export function canonicalTeamStateIsTerminal(candidate: CanonicalTeamStateCandidate | null): boolean {
-  return !candidate ? false : isTerminalCanonicalPhase(candidate.stage);
 }

@@ -21,7 +21,7 @@
  */
 
 import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
-import { writeFileSync, mkdirSync, existsSync, unlinkSync, readFileSync } from 'fs';
+import { mkdirSync, existsSync, unlinkSync, readFileSync } from 'fs';
 import { stripLeadingUtf8Bom } from './lib/utf8-bom.mjs';
 import { join, dirname, resolve, isAbsolute } from 'path';
 import { homedir } from 'os';
@@ -1381,39 +1381,6 @@ async function activateWorkflowProfile(directory, sessionId, task, workflow, tra
   }
 }
 
-
-/**
- * Link ralph and team state files for composition.
- * Updates both state files to reference each other.
- */
-async function linkRalphTeam(directory, sessionId) {
-  const safeSessionId = sessionId && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,255}$/.test(sessionId) ? sessionId : undefined;
-  const getStatePath = async (modeName) => {
-    const { writePath } = await resolveSessionStatePathsForHook(directory, modeName, safeSessionId);
-    return writePath;
-  };
-
-  // Update ralph state with linked_team
-  try {
-    const ralphPath = await getStatePath('ralph');
-    if (existsSync(ralphPath)) {
-      const state = JSON.parse(readFileSync(ralphPath, 'utf-8'));
-      state.linked_team = true;
-      writeFileSync(ralphPath, JSON.stringify(state, null, 2), { mode: 0o600 });
-    }
-  } catch { /* silent */ }
-
-  // Update team state with linked_ralph
-  try {
-    const teamPath = await getStatePath('team');
-    if (existsSync(teamPath)) {
-      const state = JSON.parse(readFileSync(teamPath, 'utf-8'));
-      state.linked_ralph = true;
-      writeFileSync(teamPath, JSON.stringify(state, null, 2), { mode: 0o600 });
-    }
-  } catch { /* silent */ }
-}
-
 /**
  * Create a compact skill invocation guide without inlining SKILL.md bodies.
  * Full skill text remains available by path, avoiding UserPromptSubmit token blowups.
@@ -1516,33 +1483,6 @@ function createHookOutput(additionalContext) {
       additionalContext
     }
   };
-}
-
-/**
- * Check if the team feature is enabled in Claude Code settings.
- * Reads settings.json from [$CLAUDE_CONFIG_DIR|~/.claude] and checks for
- * CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS env var.
- * @returns {boolean} true if team feature is enabled
- */
-function isTeamEnabled() {
-  try {
-    // Check settings.json first (authoritative, user-controlled)
-    const cfgDir = getClaudeConfigDir();
-    const settingsPath = join(cfgDir, 'settings.json');
-    if (existsSync(settingsPath)) {
-      const settings = JSON.parse(readFileSync(settingsPath, 'utf-8'));
-      if (settings.env?.CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS === '1' ||
-          settings.env?.CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS === 'true') {
-        return true;
-      }
-    }
-    // Fallback: check env var (for dev/CI environments)
-    if (process.env.CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS === '1' ||
-        process.env.CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS === 'true') {
-      return true;
-    }
-    return false;
-  } catch { return false; }
 }
 
 /**
