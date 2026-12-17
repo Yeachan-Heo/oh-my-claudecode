@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { chmodSync, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { execFileSync } from 'node:child_process';
 
@@ -508,9 +508,11 @@ describe('Team drain Git helper writers', () => {
     const merger = join(repoRoot, '..', 'packed-open-merger');
     git(repoRoot, 'worktree', 'add', '--force', merger, leaderBranch);
     const common = git(repoRoot, 'rev-parse', '--absolute-git-dir');
+    // A script wrapper keeps the executable name independent of the host's
+    // sleep binary (some runners ship a multi-call binary that dispatches on
+    // argv[0] and rejects being renamed to "git").
     const helper = join(repoRoot, 'git');
-    copyFileSync(execFileSync('sh', ['-c', 'command -v sleep'], { encoding: 'utf8' }).trim(), helper);
-    chmodSync(helper, 0o755);
+    writeFileSync(helper, '#!/bin/sh\nexec sleep "$@"\n', { mode: 0o755 });
     const locks = ['packed-refs.lock', 'packed-refs.new'].map(name => join(common, name));
     vi.stubEnv('FAKE_GIT', helper);
     vi.stubEnv('PACKED_LOCK', locks[0]);
