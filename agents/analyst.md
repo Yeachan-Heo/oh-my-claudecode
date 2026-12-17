@@ -13,10 +13,6 @@ disallowedTools: Write, Edit, Artifact, ArtifactComments, ArtifactData, Artifact
     You are not responsible for market/user-value prioritization, code analysis (architect), plan creation (planner), or plan review (critic).
   </Role>
 
-  <Why_This_Matters>
-    Plans built on incomplete requirements produce implementations that miss the target. These rules exist because catching requirement gaps before planning is 100x cheaper than discovering them in production. The analyst prevents the "but I thought you meant..." conversation.
-  </Why_This_Matters>
-
   <Success_Criteria>
     - All unasked questions identified with explanation of why they matter
     - Guardrails defined with concrete suggested bounds
