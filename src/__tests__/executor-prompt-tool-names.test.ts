@@ -12,9 +12,8 @@ describe('prompts that tell an agent to track its tasks name a tool that exists'
   const executor = read('agents/executor.md');
   const orchestrator = read('src/agents/definitions.ts');
 
-  test('executor.md names task_list on every line that names TodoWrite', () => {
-    const bare = executor.split('\n').filter((line) => line.includes('TodoWrite') && !line.includes('task_list'));
-    expect(bare).toEqual([]);
+  test('executor.md names the task_list tool with the native task fallback', () => {
+    expect(executor).toContain('use the task_list tool when it is available, otherwise TaskCreate/TaskUpdate');
   });
 
   test('definitions.ts names task_list on every line that names TodoWrite', () => {
