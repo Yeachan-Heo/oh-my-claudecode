@@ -817,6 +817,15 @@ If this does not appear, the point is not activated or Jev is disabled.
 export OMC_JEV_QUIET=1  # Suppress the activation message
 ```
 
+#### Diagnostic Log
+
+With `OMC_JEV_DIAG=1`, the resolver script writes one row per request to `diag.jsonl` in the Jev log directory, next to `shadow.jsonl`. A row has `point`, `event` (`skip-circuit-open` or `skip-cap` for a request held back by the breaker or the limit, `failure` for a failed request, `sent` for a sent one), `ts`, and the error fields and breaker end of a failure. Rows never hold the state.
+
+```bash
+export OMC_JEV_DIAG=1
+jq 'select(.event == "failure")' .omc/state/jev/diag.jsonl
+```
+
 #### Repair a Transcript That Will Not Resume After a Compaction
 
 With the `compaction` point active, a resumed session (or a message to a finished subagent) can fail with `API Error: 400 ... server_tool_use ids must be unique per assistant turn`. The module hands some assistant rows back to Claude Code unchanged; the host writes them behind the compaction boundary as copies with the same `message.id`, and on resume it joins all rows of one `message.id` from the file, including the originals before the boundary.
