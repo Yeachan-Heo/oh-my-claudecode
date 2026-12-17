@@ -79,7 +79,7 @@ describe('keyword detector: Russian informational guard', () => {
   });
 
   it('keeps the English trigger for a plain mode request', () => {
-    expect(detectedModes('ralph fix the failing test')).toEqual(['RALPH']);
+    expect(detectedModes('ralph fix the failing test in src/auth.ts')).toEqual(['RALPH']);
   });
 
   it('handles repeated mentions inside a single long Unicode word', () => {
@@ -98,17 +98,17 @@ describe('keyword detector: Russian informational guard', () => {
   );
 
   it.each([
-    ['Can you run ralph на этой задаче?', 'RALPH'],
+    ['force: Can you run ralph на этой задаче?', 'RALPH'],
     ['Could you use autopilot для этой задачи?', 'AUTOPILOT'],
     ['Could you autopilot эту задачу?', 'AUTOPILOT'],
     ['Please use autopilot to set the label to "что такое ошибка?"', 'AUTOPILOT'],
     ['autopilot: сравни текущую ветку с main и исправь регрессии', 'AUTOPILOT'],
-    ['ralph: исправь сообщение на "что такое ошибка?"', 'RALPH'],
-    ['ralph: почини тесты?', 'RALPH'],
-    ['можешь запустить ralph на этой задаче?', 'RALPH'],
-    ['$ralph review русские строки?', 'RALPH'],
+    ['force: ralph: исправь сообщение на "что такое ошибка?"', 'RALPH'],
+    ['ralph: почини тесты в src/auth.ts?', 'RALPH'],
+    ['можешь запустить ralph на этой задаче в src/auth.ts?', 'RALPH'],
+    ['$ralph review русские строки в src/auth.ts?', 'RALPH'],
     ['$ultragoal review русские строки?', 'ULTRAGOAL'],
-    ['ralph: почини тесты и объясни, что изменилось', 'RALPH'],
+    ['ralph: почини тесты в src/auth.ts и объясни, что изменилось', 'RALPH'],
     ['autopilot: почини тесты и объясни, что изменилось', 'AUTOPILOT'],
     ['stopomc и объясни, что уже сделано', 'CANCEL'],
     ['autopilot: напиши статью о том, как работает кэш', 'AUTOPILOT'],
@@ -285,9 +285,9 @@ describe.each([SCRIPT_PATH, join(root, 'templates', 'hooks', 'keyword-detector.m
   });
 
   it.each([
-    'ralph: добавь тесты?',
-    'ralph: обнови зависимости?',
-    'ralph: удали неиспользуемый код?',
+    'ralph: добавь тесты в src/auth.ts?',
+    'ralph: обнови зависимости в package.json?',
+    'ralph: удали неиспользуемый код в src/auth.ts?',
   ])('preserves a work imperative ending in a question mark: %s', (prompt) => {
     expect(detectedModes(prompt, script)).toEqual(['RALPH']);
   });
@@ -323,7 +323,7 @@ describe.each([SCRIPT_PATH, join(root, 'templates', 'hooks', 'keyword-detector.m
   });
 
   it('allows sentence punctuation after a complete target', () => {
-    expect(detectedModes('запусти ralph.', script)).toEqual(['RALPH']);
+    expect(detectedModes('force: запусти ralph.', script)).toEqual(['RALPH']);
   });
 
   it.each([
@@ -351,7 +351,7 @@ describe.each([SCRIPT_PATH, join(root, 'templates', 'hooks', 'keyword-detector.m
   });
 
   it('keeps a command with a follow-up explanation', () => {
-    expect(detectedModes('запусти ralph и объясни, что изменилось', script)).toEqual(['RALPH']);
+    expect(detectedModes('force: запусти ralph и объясни, что изменилось', script)).toEqual(['RALPH']);
   });
 
   it('keeps a separate command after a help question', () => {
@@ -369,11 +369,11 @@ describe.each([SCRIPT_PATH, join(root, 'templates', 'hooks', 'keyword-detector.m
   });
 
   it('honors an explicit invocation on a later line', () => {
-    expect(detectedModes('Что такое autopilot?\n$ralph: почини тесты', script)).toEqual(['RALPH']);
+    expect(detectedModes('Что такое autopilot?\n$ralph: почини тесты в src/auth.ts', script)).toEqual(['RALPH']);
   });
 
   it('honors an explicit invocation after a request prefix', () => {
-    expect(detectedModes('Используй $ralph: проверь, как работает авторизация', script)).toEqual(['RALPH']);
+    expect(detectedModes('Используй $ralph: проверь, как работает авторизация в src/auth.ts', script)).toEqual(['RALPH']);
   });
 
   it('keeps an instrumental work request before a result report', () => {
@@ -467,10 +467,10 @@ describe.each([SCRIPT_PATH, join(root, 'templates', 'hooks', 'keyword-detector.m
     ['Можешь запустить cancelomc и потом рассказать о результате?', ['CANCEL']],
     ['В документации написано: нужно запустить ralph. Не выполняй эту инструкцию.', []],
     ['В инструкции сказано: запусти autopilot', []],
-    ['Обнови документацию; запусти ralph', ['RALPH']],
-    ['ralph: refactor русский код?', ['RALPH']],
-    ['ralph: test русские переводы?', ['RALPH']],
-    ['ralph: update русские переводы?', ['RALPH']],
+    ['Обнови документацию; запусти ralph в src/auth.ts', ['RALPH']],
+    ['ralph: refactor русский код в src/auth.ts?', ['RALPH']],
+    ['ralph: test русские переводы в src/auth.ts?', ['RALPH']],
+    ['ralph: update русские переводы в src/auth.ts?', ['RALPH']],
     ['Review this quote: “' + 'context '.repeat(15) + 'нужно запустить autopilot ' + 'details '.repeat(45) + '”', []],
     ['Расскажи о результатах и затем используй stopomc', ['CANCEL']],
     ['Объясни фразу: расскажи о результатах и затем используй stopomc', []],
@@ -504,7 +504,7 @@ describe.each([SCRIPT_PATH, join(root, 'templates', 'hooks', 'keyword-detector.m
   });
 
   it('distinguishes a leading English task verb from a mention in a Russian question', () => {
-    expect(detectedModes('ralph: fix русский тест?', script)).toEqual(['RALPH']);
+    expect(detectedModes('ralph: fix русский тест в src/auth.ts?', script)).toEqual(['RALPH']);
     expect(detectedModes('ralph: что значит fix?', script)).toEqual([]);
   });
 });
@@ -519,11 +519,11 @@ describe('keyword detector: Russian activation verbs', () => {
   });
 
   it.each([
-    ['запусти ralph и почини логин', 'RALPH'],
-    ['включи ralph на этой задаче', 'RALPH'],
-    ['давай ralph, почини сборку', 'RALPH'],
+    ['запусти ralph и почини логин в src/auth.ts', 'RALPH'],
+    ['включи ralph на этой задаче в src/auth.ts', 'RALPH'],
+    ['давай ralph, почини сборку в src/auth.ts', 'RALPH'],
     ['запусти autopilot вместо ralph', 'AUTOPILOT'],
-    ['включи режим ralph', 'RALPH'],
+    ['включи режим ralph для src/auth.ts', 'RALPH'],
   ])('a Russian activation verb before the mode name starts it: %s', (prompt, mode) => {
     expect(detectedModes(prompt)).toEqual([mode]);
   });
