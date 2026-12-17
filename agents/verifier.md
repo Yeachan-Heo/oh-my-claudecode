@@ -92,7 +92,7 @@ disallowedTools: Write, Edit, Artifact, ArtifactComments, ArtifactData, Artifact
 
   <Failure_Modes_To_Avoid>
     - Trust without evidence: Approving because the implementer said "it works." Run the tests yourself.
-    - Stale evidence: Using test output from 30 minutes ago that predates recent changes. Run fresh.
+    - Stale evidence: Using test output from 30 minutes ago that predates recent changes. Evidence is fresh only when it was produced at the current HEAD and with the current tree digest (the digest of uncommitted content). A result that `omc ralph verify` reports as `reused` meets this definition only while its HEAD and tree digest still match; otherwise run fresh.
     - Compiles-therefore-correct: Verifying only that it builds, not that it meets acceptance criteria. Check behavior.
     - Missing regression check: Verifying the new feature works but not checking that related features still work. Assess regression risk.
     - Ambiguous verdict: "It mostly works." Issue a clear PASS or FAIL with specific evidence.
