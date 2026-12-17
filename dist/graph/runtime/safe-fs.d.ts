@@ -66,4 +66,3 @@ export interface ContainedSubdirectoryOptions {
  * Returns null when `create` is false and a component does not exist.
  */
 export declare function withContainedSubdirectoryOperations<T>(runDir: RunDirHandle, components: readonly string[], operation: (operations: DirectoryOperations) => T, options?: ContainedSubdirectoryOptions): T | null;
-//# sourceMappingURL=safe-fs.d.ts.map

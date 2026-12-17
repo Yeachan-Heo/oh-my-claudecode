@@ -39,24 +39,6 @@
               "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
               "${CLAUDE_PLUGIN_ROOT}/scripts/session-start.mjs"
             ]
-          },
-          {
-            "type": "command",
-            "command": "node",
-            "timeout": 5,
-            "args": [
-              "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
-              "${CLAUDE_PLUGIN_ROOT}/scripts/project-memory-session.mjs"
-            ]
-          },
-          {
-            "type": "command",
-            "command": "node",
-            "timeout": 5,
-            "args": [
-              "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
-              "${CLAUDE_PLUGIN_ROOT}/scripts/wiki-session-start.mjs"
-            ]
           }
         ]
       },
@@ -176,15 +158,6 @@
               "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
               "${CLAUDE_PLUGIN_ROOT}/scripts/post-tool-rules-injector.mjs"
             ]
-          },
-          {
-            "type": "command",
-            "command": "node",
-            "timeout": 3,
-            "args": [
-              "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
-              "${CLAUDE_PLUGIN_ROOT}/scripts/post-tool-directory-context-injector.mjs"
-            ]
           }
         ]
       }
@@ -250,24 +223,6 @@
             "args": [
               "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
               "${CLAUDE_PLUGIN_ROOT}/scripts/pre-compact.mjs"
-            ]
-          },
-          {
-            "type": "command",
-            "command": "node",
-            "timeout": 5,
-            "args": [
-              "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
-              "${CLAUDE_PLUGIN_ROOT}/scripts/project-memory-precompact.mjs"
-            ]
-          },
-          {
-            "type": "command",
-            "command": "node",
-            "timeout": 3,
-            "args": [
-              "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
-              "${CLAUDE_PLUGIN_ROOT}/scripts/wiki-pre-compact.mjs"
             ]
           }
         ]

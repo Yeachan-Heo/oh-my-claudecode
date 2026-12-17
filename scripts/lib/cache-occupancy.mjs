@@ -42,25 +42,43 @@ function identity(pid, probeTimeoutMs = 3000) {
   return null;
 }
 
-function identities(pids, probeTimeoutMs = 3000) {
+function identities(pids, probeTimeoutMs = 3000, records = []) {
   const validPids = [...new Set(pids.filter(pid => Number.isSafeInteger(pid) && pid > 0))];
-  if (validPids.length === 0 || probeTimeoutMs <= 0) return new Map();
+  if (probeTimeoutMs <= 0) return new Map();
   if (process.platform === 'win32') {
     try {
-      const filter = validPids.join(',');
-      const command = `$items=Get-Process -Id ${filter} -ErrorAction SilentlyContinue | Select-Object Id,@{Name='StartTicks';Expression={[string]$_.StartTime.ToUniversalTime().Ticks}}; $items | ConvertTo-Json -Compress`;
+      // #5499: read MachineGuid inside the existing host. Pass registry data
+      // as data, not script, and select local PIDs only after knowing the GUID.
+      const candidates = records.map(({ record }) => ({ host: record.host, id: record.pid }))
+        .filter(({ host, id }) => typeof host === 'string' && /^Windows_NT:[a-f0-9-]+\|$/i.test(host) && id > 0 && id <= 2147483647);
+      if (!validPids.length && !candidates.length) return new Map();
+      const command = `
+        $guid = $null
+        try { $guid = [Microsoft.Win32.Registry]::GetValue('HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Cryptography','MachineGuid',$null) } catch {}
+        $ids = @(${validPids.join(',')})
+        $records = ConvertFrom-Json -InputObject ([Console]::In.ReadToEnd())
+        foreach ($record in $records) {
+          if ($guid -and $record.host -ceq ('Windows_NT:' + $guid + '|')) { $ids += $record.id }
+        }
+        $items = if ($ids.Count) { Get-Process -Id ($ids | Select-Object -Unique) -ErrorAction SilentlyContinue | Select-Object Id,@{Name='StartTicks';Expression={[string]$_.StartTime.ToUniversalTime().Ticks}} }
+        @{MachineGuid=$guid;Items=@($items)} | ConvertTo-Json -Depth 3 -Compress`;
       const timeout = Math.max(1, Math.min(3000, Math.floor(probeTimeoutMs)));
-      const result = spawnSync('powershell', ['-NoProfile', '-NonInteractive', '-Command', command], { encoding: 'utf8', timeout, windowsHide: true });
+      const shell = join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+      const result = spawnSync(shell, ['-NoProfile', '-NonInteractive', '-Command', command], { input: JSON.stringify(candidates), encoding: 'utf8', timeout, windowsHide: true });
       if (result.status !== 0) return new Map();
-      const parsed = JSON.parse(result.stdout?.trim() || 'null');
-      const items = Array.isArray(parsed) ? parsed : parsed ? [parsed] : [];
-      return new Map(items
+      const { MachineGuid, Items } = JSON.parse(result.stdout);
+      if (typeof MachineGuid === 'string' && /^[a-f0-9-]+$/i.test(MachineGuid)) {
+        systemMachine = `Windows_NT:${MachineGuid}`;
+        for (const { host, id } of candidates) if (host === `${systemMachine}|`) validPids.push(id);
+      }
+      return new Map(Items
         .map(item => [Number(item?.Id), item?.StartTicks])
         .filter(([pid, ticks]) => validPids.includes(pid) && typeof ticks === 'string' && /^\d+$/.test(ticks))
         .map(([pid, ticks]) => [pid, `ticks:${ticks}`]));
     } catch { return new Map(); }
   }
 
+  if (!validPids.length) return new Map();
   if (process.platform === 'darwin') {
     // One `ps` for every pid instead of one spawn per registry record. ps prints
     // the live pids and exits 1 when none of them exist (some BSD builds also
@@ -213,6 +231,8 @@ export function readOccupiedPluginRoots(configDir, options = {}) {
   catch (error) { if (error?.code !== 'ENOENT' || runsThroughDanglingLink(dir)) unavailable = true; }
   const roots = new Set();
   const records = [];
+  const windows = process.platform === 'win32';
+  const stale = record => !isForeignOwner(record) && (Date.now() - Date.parse(record.updatedAt) < -300000 || !alive(record.pid));
   for (const name of names) {
     const path = join(dir, name);
     let regularFile;
@@ -230,8 +250,7 @@ export function readOccupiedPluginRoots(configDir, options = {}) {
       continue;
     }
     try { record = JSON.parse(content); } catch { try { unlinkSync(path); } catch { /* best effort */ } continue; }
-    const age = Date.now() - Date.parse(record?.updatedAt);
-    if (record?.version !== 1 || !Number.isSafeInteger(record?.pid) || !record?.processStartIdentity || !record?.pluginRoot || !Number.isFinite(Date.parse(record?.updatedAt)) || (age < -300000 && !isForeignOwner(record)) || (!isForeignOwner(record) && !alive(record.pid))) {
+    if (record?.version !== 1 || !Number.isSafeInteger(record?.pid) || !record?.processStartIdentity || !record?.pluginRoot || !Number.isFinite(Date.parse(record?.updatedAt)) || (!windows && stale(record))) {
       try { unlinkSync(path); } catch {}
       continue;
     }
@@ -239,17 +258,20 @@ export function readOccupiedPluginRoots(configDir, options = {}) {
   }
   // A precomputed map (same-process reuse, issue #3995) verifies records
   // without a second PowerShell host; the fresh batched probe runs otherwise.
+  // Don't fall back to a second, cold reg.exe on a failed or expired probe.
+  if (windows && systemMachine === undefined && !options.identities && (records.length || options.includePids?.length)) systemMachine = '';
   const currentIdentities = Array.isArray(options.identities)
     ? new Map(options.identities)
     : (options.identities instanceof Map
       ? options.identities
       : identities(
-        [...(Array.isArray(options.includePids) ? options.includePids : []), ...records.filter(({ record }) => !isForeignOwner(record)).map(({ record }) => record.pid)],
+        [...(Array.isArray(options.includePids) ? options.includePids : []), ...records.filter(({ record }) => !windows && !isForeignOwner(record)).map(({ record }) => record.pid)],
         remainingProbeMs(),
+        records,
       ));
   for (const { path, record } of records) {
     const current = currentIdentities.get(record.pid);
-    if (current && current !== record.processStartIdentity && !isForeignOwner(record)) {
+    if ((windows && stale(record)) || (current && current !== record.processStartIdentity && !isForeignOwner(record))) {
       try { unlinkSync(path); } catch {}
       continue;
     }

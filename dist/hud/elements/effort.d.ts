@@ -9,4 +9,3 @@
  * @returns "effort:<level>" label, or null when stdin has no effort level
  */
 export declare function renderEffort(level: string | null | undefined): string | null;
-//# sourceMappingURL=effort.d.ts.map

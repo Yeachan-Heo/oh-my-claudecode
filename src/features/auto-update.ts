@@ -625,6 +625,8 @@ export interface OMCConfig {
   setupCompleted?: string;
   /** Version of setup wizard that was completed */
   setupVersion?: string;
+  /** Whether installer-detected legacy migration is pending */
+  pendingLegacyMigration?: boolean;
   /**
    * Stop hook callback configuration (legacy, use notifications instead)
    *
@@ -668,6 +670,7 @@ export function getOMCConfig(): OMCConfig {
       taskToolConfig: config.taskToolConfig,
       setupCompleted: config.setupCompleted,
       setupVersion: config.setupVersion,
+      pendingLegacyMigration: config.pendingLegacyMigration,
       stopHookCallbacks: config.stopHookCallbacks,
       notifications: config.notifications,
       notificationProfiles: config.notificationProfiles,

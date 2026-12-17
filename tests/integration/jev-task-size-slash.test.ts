@@ -20,14 +20,14 @@ const RALPH_INVOCATION = "[MAGIC KEYWORD: RALPH]";
 // Prompts some tests below expect to lose ralph; the control test checks that
 // keyword detection finds ralph in each of them.
 const PROMPTS_WITH_RALPH = [
-  "use ralph to fix the typo in a/ralph",
-  "use ralph to fix the typo in /ralph.md",
-  "use ralph to fix the typo in /ralph.\u00e9",
-  "use ralph to fix the typo in /ralph.\u914d\u7f6e",
-  "use ralph to fix the typo\n```\n/ralph\n```",
-  "use ralph to fix the typo\n> /ralph was run before",
-  "fix the typo and run /oh-my-claudecode:ralph now",
-  "/omc:ralph fix the typo",
+  "use ralph to fix the typo in src/app.ts in a/ralph",
+  "use ralph to fix the typo in src/app.ts in /ralph.md",
+  "use ralph to fix the typo in src/app.ts in /ralph.\u00e9",
+  "use ralph to fix the typo in src/app.ts in /ralph.\u914d\u7f6e",
+  "use ralph to fix the typo in src/app.ts\n```\n/ralph\n```",
+  "use ralph to fix the typo in src/app.ts\n> /ralph was run before",
+  "fix the typo in src/app.ts and run /oh-my-claudecode:ralph now",
+  "/omc:ralph fix the typo in src/app.ts",
 ];
 
 /**
@@ -205,22 +205,22 @@ describe("keyword-detector.mjs: OMC_JEV_TASK_SIZE_SLASH_ANYWHERE", () => {
     });
 
     it("a slash command after the start of the prompt does not keep ralph", async () => {
-      expect(await run("fix the typo and run /oh-my-claudecode:ralph now")).toEqual(SUPPRESSED);
+      expect(await run("fix the typo in src/app.ts and run /oh-my-claudecode:ralph now")).toEqual(SUPPRESSED);
       expectJevAnswered();
     });
 
     it("the /omc: alias at the start of the prompt does not keep ralph", async () => {
-      expect(await run("/omc:ralph fix the typo")).toEqual(SUPPRESSED);
+      expect(await run("/omc:ralph fix the typo in src/app.ts")).toEqual(SUPPRESSED);
       expectJevAnswered();
     });
 
     it("OMC_JEV_TASK_SIZE_SLASH_ANYWHERE=0 is the same as unset", async () => {
-      expect(await run("fix the typo and run /oh-my-claudecode:ralph now", { OMC_JEV_TASK_SIZE_SLASH_ANYWHERE: "0" })).toEqual(SUPPRESSED);
+      expect(await run("fix the typo in src/app.ts and run /oh-my-claudecode:ralph now", { OMC_JEV_TASK_SIZE_SLASH_ANYWHERE: "0" })).toEqual(SUPPRESSED);
       expectJevAnswered();
     });
 
     it("a slash command at the start of the prompt is the confirmation of the ralph state", async () => {
-      expectConfirmedBySlash(await run("/oh-my-claudecode:ralph fix the typo"));
+      expectConfirmedBySlash(await run("/oh-my-claudecode:ralph fix the typo in src/app.ts"));
       expectJevAnswered();
     });
 
@@ -230,7 +230,7 @@ describe("keyword-detector.mjs: OMC_JEV_TASK_SIZE_SLASH_ANYWHERE", () => {
     ])("a slash command that leads only after inline code is removed still awaits confirmation (%s)", async (_label, jev) => {
       // Keyword detection reads the prompt without the inline code and finds ralph; the
       // confirmation is read from the raw prompt, which does not start with the command.
-      expectAwaitingConfirmation(await run("`reference.txt` /ralph fix this", { OMC_JEV: jev }));
+      expectAwaitingConfirmation(await run("`reference.txt` /ralph fix this in src/app.ts", { OMC_JEV: jev }));
     });
   });
 
@@ -238,36 +238,36 @@ describe("keyword-detector.mjs: OMC_JEV_TASK_SIZE_SLASH_ANYWHERE", () => {
     const SLASH_ANYWHERE = { OMC_JEV_TASK_SIZE_SLASH_ANYWHERE: "1" };
 
     it.each([
-      ["after the start of the prompt", "fix the typo and run /oh-my-claudecode:ralph now"],
-      ["followed by punctuation", "fix the typo and run /ralph."],
-      ["in brackets", "use ralph to fix the typo (/ralph)"],
-      ["through the /omc: alias", "/omc:ralph fix the typo"],
+      ["after the start of the prompt", "fix the typo in src/app.ts and run /oh-my-claudecode:ralph now"],
+      ["followed by punctuation", "fix the typo in src/app.ts and run /ralph."],
+      ["in brackets", "use ralph to fix the typo in src/app.ts (/ralph)"],
+      ["through the /omc: alias", "/omc:ralph fix the typo in src/app.ts"],
     ])("a slash command %s keeps ralph", async (_label, prompt) => {
       expectConfirmedBySlash(await run(prompt, SLASH_ANYWHERE));
       expectJevAnswered();
     });
 
     it.each([
-      ["autopilot", "fix the typo and run /autopilot now"],
-      ["ralplan", "fix the typo and run /omc:ralplan now"],
+      ["autopilot", "fix the typo in src/app.ts and run /autopilot now"],
+      ["ralplan", "fix the typo in src/app.ts and run /omc:ralplan now"],
     ])("a slash command after the start keeps %s", async (mode, prompt) => {
       expectKept(await run(prompt, SLASH_ANYWHERE), mode);
       expectJevAnswered();
     });
 
     it("a slash command that leads only after inline code is removed confirms ralph", async () => {
-      expectConfirmedBySlash(await run("`reference.txt` /ralph fix this", SLASH_ANYWHERE));
+      expectConfirmedBySlash(await run("`reference.txt` /ralph fix this in src/app.ts", SLASH_ANYWHERE));
       expectJevAnswered();
     });
 
     it("accepts true as well as 1", async () => {
-      expectConfirmedBySlash(await run("fix the typo and run /oh-my-claudecode:ralph now", { OMC_JEV_TASK_SIZE_SLASH_ANYWHERE: "true" }));
+      expectConfirmedBySlash(await run("fix the typo in src/app.ts and run /oh-my-claudecode:ralph now", { OMC_JEV_TASK_SIZE_SLASH_ANYWHERE: "true" }));
       expectJevAnswered();
     });
 
     it("a ralph mention in prose kept for a medium answer still awaits confirmation", async () => {
       choice = "medium";
-      const context = (await run("use ralph to fix the typo", SLASH_ANYWHERE)).hookSpecificOutput?.additionalContext ?? "";
+      const context = (await run("use ralph to fix the typo in src/app.ts", SLASH_ANYWHERE)).hookSpecificOutput?.additionalContext ?? "";
       expectModeKept(context, "ralph");
       if (context.includes("No ralph state was activated.")) return;
       const state = persistedRalphState();
@@ -277,12 +277,12 @@ describe("keyword-detector.mjs: OMC_JEV_TASK_SIZE_SLASH_ANYWHERE", () => {
     });
 
     it.each([
-      ["a mode name inside a path", "use ralph to fix the typo in a/ralph"],
-      ["a file name that starts with the mode", "use ralph to fix the typo in /ralph.md"],
-      ["a file name with a non-ASCII letter after the dot", "use ralph to fix the typo in /ralph.\u00e9"],
-      ["a file name with a non-ASCII script after the dot", "use ralph to fix the typo in /ralph.\u914d\u7f6e"],
-      ["a slash command inside a code block", "use ralph to fix the typo\n```\n/ralph\n```"],
-      ["a slash command inside a quote", "use ralph to fix the typo\n> /ralph was run before"],
+      ["a mode name inside a path", "use ralph to fix the typo in src/app.ts in a/ralph"],
+      ["a file name that starts with the mode", "use ralph to fix the typo in src/app.ts in /ralph.md"],
+      ["a file name with a non-ASCII letter after the dot", "use ralph to fix the typo in src/app.ts in /ralph.\u00e9"],
+      ["a file name with a non-ASCII script after the dot", "use ralph to fix the typo in src/app.ts in /ralph.\u914d\u7f6e"],
+      ["a slash command inside a code block", "use ralph to fix the typo in src/app.ts\n```\n/ralph\n```"],
+      ["a slash command inside a quote", "use ralph to fix the typo in src/app.ts\n> /ralph was run before"],
     ])("%s does not keep ralph", async (_label, prompt) => {
       expect(await run(prompt, SLASH_ANYWHERE)).toEqual(SUPPRESSED);
       expectJevAnswered();
@@ -290,7 +290,7 @@ describe("keyword-detector.mjs: OMC_JEV_TASK_SIZE_SLASH_ANYWHERE", () => {
 
     it("does not make a size prefix win on its own", async () => {
       choice = "medium";
-      expectKept(await run("quick: use ralph to fix this", SLASH_ANYWHERE));
+      expectKept(await run("quick: use ralph to fix this in src/app.ts", SLASH_ANYWHERE));
       expectJevAnswered();
     });
   });
@@ -300,7 +300,7 @@ describe("keyword-detector.mjs: OMC_JEV_TASK_SIZE_SLASH_ANYWHERE", () => {
       ["shadow mode", "task-size"],
       ["Jev off", "off"],
     ])("a mid-prompt slash command does not confirm ralph in %s", async (_label, jev) => {
-      expectAwaitingConfirmation(await run("fix the typo and run /ralph now", {
+      expectAwaitingConfirmation(await run("fix the typo in src/app.ts and run /ralph now", {
         OMC_JEV_TASK_SIZE_SLASH_ANYWHERE: "1",
         OMC_JEV: jev,
       }));
@@ -312,13 +312,13 @@ describe("keyword-detector.mjs: OMC_JEV_TASK_SIZE_SLASH_ANYWHERE", () => {
 
     it("a slash command keeps ralph although a size prefix wins over a medium answer", async () => {
       choice = "medium";
-      expectKept(await run("quick: fix the typo and run /ralph now", BOTH));
+      expectKept(await run("quick: fix the typo in src/app.ts and run /ralph now", BOTH));
       expectJevAnswered();
     });
 
     it("without a slash command the size prefix still drops ralph", async () => {
       choice = "medium";
-      expect(await run("quick: use ralph to fix this", BOTH)).toEqual(SUPPRESSED);
+      expect(await run("quick: use ralph to fix this in src/app.ts", BOTH)).toEqual(SUPPRESSED);
       expectJevAnswered();
     });
   });
@@ -328,7 +328,7 @@ describe("keyword-detector.mjs: OMC_JEV_TASK_SIZE_SLASH_ANYWHERE", () => {
 
     it("the notice says that a slash command anywhere keeps its mode", async () => {
       choice = "medium";
-      const context = (await run("quick: use ralph to fix this", ALL)).hookSpecificOutput?.additionalContext ?? "";
+      const context = (await run("quick: use ralph to fix this in src/app.ts", ALL)).hookSpecificOutput?.additionalContext ?? "";
       expect(context).toContain("[TASK-SIZE: SMALL] Heavy orchestration mode(s) suppressed: ralph.");
       expect(context).toContain('Reason: size prefix "quick:" (Jev active-mode classification: medium, confidence 0.99)');
       expect(context).toContain("type its slash command anywhere in the prompt");
@@ -337,14 +337,14 @@ describe("keyword-detector.mjs: OMC_JEV_TASK_SIZE_SLASH_ANYWHERE", () => {
 
     it("does not say Jev rated the task small when a size prefix won over a medium answer", async () => {
       choice = "medium";
-      const context = (await run("quick: fix the typo and run /oh-my-claudecode:ralph now", ALL)).hookSpecificOutput?.additionalContext ?? "";
+      const context = (await run("quick: fix the typo in src/app.ts and run /oh-my-claudecode:ralph now", ALL)).hookSpecificOutput?.additionalContext ?? "";
       expect(context).toContain("[TASK-SIZE] Heavy mode(s) kept: ralph (slash command).");
       expect(context).not.toContain("rated this task small");
       expectModeKept(context, "ralph");
     });
 
     it("names a mode kept by a slash command after the start of the prompt", async () => {
-      const context = (await run("fix the typo and run /oh-my-claudecode:ralph now", ALL)).hookSpecificOutput?.additionalContext ?? "";
+      const context = (await run("fix the typo in src/app.ts and run /oh-my-claudecode:ralph now", ALL)).hookSpecificOutput?.additionalContext ?? "";
       expect(context).toContain("[TASK-SIZE] Heavy mode(s) kept although Jev rated this task small: ralph (slash command).");
       expectModeKept(context, "ralph");
     });

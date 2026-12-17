@@ -12,7 +12,7 @@ Ultragoal breaks a brief into an ordered set of goals, records start/checkpoint/
 <Use_When>
 - The user wants a durable, repo-native way to track an ultragoal across multiple Claude sessions or worktrees
 - The work is large enough to warrant multiple ordered "stories" with attempt counts and per-story evidence
-- The user wants the final completion gated behind ai-slop-cleaner + verification + $code-review
+- The user wants the final completion gated behind ai-slop-cleaner + verification + final review
 - The user wants the active Claude `/goal` directive coordinated with the ledger so that a session restart does not lose progress
 </Use_When>
 
@@ -73,7 +73,9 @@ the commands below and in generated handoffs with `oh-my-claudecode.js`, or use
      --evidence "tests/files/PR evidence" \
      --claude-goal-json '{"goal":{"objective":"...","status":"active"}}'
    ```
-   For the final story, also pass `--quality-gate-json` containing
+   For the final story, run `ai-slop-cleaner`, rerun verification, then run
+   the code-reviewer agent (`recommendation`) and the architect agent
+   (`architectStatus`), and pass `--quality-gate-json` containing
    `aiSlopCleaner`, `verification`, and `codeReview` evidence (all clean).
 
 4. If the final review is not clean, do NOT mark complete. Record blockers:

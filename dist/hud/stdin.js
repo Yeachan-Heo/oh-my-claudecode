@@ -413,4 +413,3 @@ export function getModelName(stdin) {
     const displayName = stdin.model?.display_name?.trim();
     return displayName || getModelId(stdin);
 }
-//# sourceMappingURL=stdin.js.map

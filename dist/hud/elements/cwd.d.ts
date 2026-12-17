@@ -14,4 +14,3 @@ import type { CwdFormat } from '../types.js';
  * @returns Formatted path string or null if empty
  */
 export declare function renderCwd(cwd: string | undefined, format?: CwdFormat, useHyperlinks?: boolean): string | null;
-//# sourceMappingURL=cwd.d.ts.map

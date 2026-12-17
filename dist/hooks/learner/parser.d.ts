@@ -27,4 +27,3 @@ export declare function parseArrayValue(rawValue: string, lines: string[], curre
  * Generate YAML frontmatter for a skill.
  */
 export declare function generateSkillFrontmatter(metadata: SkillMetadata): string;
-//# sourceMappingURL=parser.d.ts.map

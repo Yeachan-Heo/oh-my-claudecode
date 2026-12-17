@@ -128,6 +128,13 @@ function loadConfigForUpdate(): OMCConfig {
   }
 }
 
+// Deprecated commands stay runnable until the next major release; each run says so on stderr.
+const DEPRECATED_COMMAND_SUFFIX = ' (deprecated; removed in the next major)';
+function warnDeprecatedCommand(name: string, replacement?: string): void {
+  const instead = replacement ? ` Use \`${replacement}\` instead.` : '';
+  console.error(chalk.yellow(`[omc] \`omc ${name}\` is deprecated and will be removed in the next major.${instead}`));
+}
+
 const program = new Command();
 
 // Win32 platform warning - OMC requires tmux which is not available on native Windows
@@ -693,11 +700,12 @@ Examples:
  */
 program
   .command('info', { hidden: true })
-  .description('Show system and agent information')
+  .description(`Show system and agent information${DEPRECATED_COMMAND_SUFFIX}`)
   .addHelpText('after', `
 Examples:
   $ omc info                     Show agents, features, and MCP servers`)
   .action(async () => {
+    warnDeprecatedCommand('info');
     const { createOmcSessionAsync } = await import('../index.js');
     const session = await createOmcSessionAsync();
 
@@ -740,12 +748,13 @@ Examples:
  */
 program
   .command('test-prompt <prompt>', { hidden: true })
-  .description('Test how a prompt would be enhanced')
+  .description(`Test how a prompt would be enhanced${DEPRECATED_COMMAND_SUFFIX}`)
   .addHelpText('after', `
 Examples:
   $ omc test-prompt "analyze this code"     See how magic keywords are detected
   $ omc test-prompt "analyze this code"     Test prompt enhancement`)
   .action(async (prompt: string) => {
+    warnDeprecatedCommand('test-prompt');
     const { createOmcSessionAsync } = await import('../index.js');
     const session = await createOmcSessionAsync();
 
@@ -920,7 +929,7 @@ function printPluginSetupHints(): void {
  */
 program
   .command('install')
-  .description('Install OMC agents and commands to Claude Code config directory (default: ~/.claude/)')
+  .description(`Install OMC agents and commands to Claude Code config directory (default: ~/.claude/)${DEPRECATED_COMMAND_SUFFIX}`)
   .option('-f, --force', 'Overwrite existing files')
   .option('-q, --quiet', 'Suppress output except for errors')
   .option('--skip-claude-check', 'Skip checking if Claude Code is installed')
@@ -932,7 +941,7 @@ Examples:
   $ CLAUDE_CONFIG_DIR=$HOME/.claude-isolated-workspace omc install  Isolated config directory`)
   .action(async (options) => {
     if (!options.quiet) {
-      console.error(chalk.yellow('Deprecated: "omc install" will be removed in the next major release. Use "omc setup" instead.'));
+      warnDeprecatedCommand('install', 'omc setup');
       console.log(chalk.blue('╔═══════════════════════════════════════════════════════════╗'));
       console.log(chalk.blue('║         Oh-My-ClaudeCode Installer                        ║'));
       console.log(chalk.blue('║   Multi-Agent Orchestration for Claude Code               ║'));
@@ -1186,6 +1195,7 @@ sessionCmd
   .option('-s, --session <id>', 'Restrict search to a specific session id')
   .option('--since <duration|date>', 'Only include matches since a duration (e.g. 7d, 24h) or absolute date')
   .option('--project <scope>', 'Project scope. Defaults to current project. Use "all" to search all local projects')
+  .option('--workspace-only', 'Search only the active workspace history without parent or legacy fallback')
   .option('--json', 'Output results as JSON')
   .option('--case-sensitive', 'Match query case-sensitively')
   .option('--context <chars>', 'Approximate snippet context on each side of a match', integerOption(0), 120)
@@ -1199,6 +1209,7 @@ sessionCmd
       caseSensitive: options.caseSensitive,
       context: options.context,
       workingDirectory: process.cwd(),
+      workspaceOnly: options.workspaceOnly,
     });
   });
 
@@ -1609,7 +1620,7 @@ program
  * Writes plan/ledger artifacts under .omc/ultragoal/ and prints model-facing
  * handoff text that tells the active Claude agent when to invoke /goal,
  * checkpoint progress, and gate final completion behind ai-slop-cleaner +
- * verification + $code-review evidence. The shell cannot mutate the Claude
+ * verification + final review evidence. The shell cannot mutate the Claude
  * session /goal directive; this command only persists durable state.
  */
 program
@@ -1662,12 +1673,22 @@ export function buildProgram(): Command {
   return program;
 }
 
-// Parse arguments — skipped only when an importing test explicitly opts out
-// via OMC_CLI_SKIP_PARSE. We do NOT key off process.env.VITEST because the
-// CLI is also spawned as a child process from tests (e.g. cli-boot.test.ts),
-// and child processes inherit VITEST from the parent vitest worker, which
-// would cause the CLI to silently exit with no output.
-if (!process.env.OMC_CLI_SKIP_PARSE) {
+// `--hook=<type>` goes to the hook bridge before Commander runs, so it works
+// without OMC_CLI_SKIP_PARSE, also inside a Claude Code session (where launch
+// refuses to run). The symbol tells the bridge not to auto-start main() again.
+const hookArg = process.argv[2]?.startsWith('--hook=') ? process.argv[2] : undefined;
+if (hookArg) {
+  (globalThis as unknown as Record<symbol, unknown>)[Symbol.for('omc.hookViaCli')] = true;
+  import('../hooks/bridge.js').then((m) => m.main()).catch((e) => {
+    console.error('[hook-bridge] Fatal error:', e);
+    process.exit(1);
+  });
+} else if (!process.env.OMC_CLI_SKIP_PARSE) {
+  // Parse arguments — skipped only when an importing test explicitly opts out
+  // via OMC_CLI_SKIP_PARSE. We do NOT key off process.env.VITEST because the
+  // CLI is also spawned as a child process from tests (e.g. cli-boot.test.ts),
+  // and child processes inherit VITEST from the parent vitest worker, which
+  // would cause the CLI to silently exit with no output.
   try {
     program.parse();
   } catch (error) {

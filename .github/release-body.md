@@ -1,30 +1,49 @@
-# oh-my-claudecode v5.8.4: Hooks improvements, Jev enhancements, Teleport fix
+# oh-my-claudecode v5.10.0: run Lean inside, run the lint
 
 ## Release Notes
 
-v5.8.4 is a patch release that adds opt-in shell command checks, improves Jev model routing, fixes worktree teleport for projects without package.json, and hardens Windows plugin hook spawning.
+Release with **2 new features**, **9 bug fixes**, **1 other change** across **24 merged PRs**.
 
 ### Highlights
 
-- **feat(hooks): opt-in shell command checks for Bash and PowerShell** (#4925) — enable with `OMC_SHELL_CHECKS=1`
-- **feat(jev): let a use marker pin the model and effort of a model-routing call** (#4924)
-- **fix(teleport): skip the dependency step when the new worktree has no package.json** (#4919)
+- **feat(statechart): run Lean inside the existing statechart command** (#5497)
+- **perf(ci): run the lint and path-gate jobs on Node 24** (#5353)
 
-### Features
+### New Features
 
-- **feat(hooks): opt-in shell command checks for Bash and PowerShell** (#4925)
-- **feat(jev): let a use marker pin the model and effort of a model-routing call** (#4924)
+- **feat(statechart): run Lean inside the existing statechart command** (#5497)
+- **perf(ci): run the lint and path-gate jobs on Node 24** (#5353)
 
 ### Bug Fixes
 
-- **fix(jev): Stop completion output, Noul probabilities, loop-continuation excerpt, parent-message notices** (#4923)
-- **fix(teleport): skip the dependency step when the new worktree has no package.json** (#4919)
-- **fix(types): add TypeScript declarations for hook-command-normalizer module**
-- **fix(hooks): spawn plugin hooks without a shell on Windows**
+- **fix(release): keep docs/jev/evidence out of the npm package** (#5533)
+- **fix(ultragoal): point the final gate at an existing review path** (#5524)
+- **fix(skills): keep loop stop rules within the first 19,000 bytes** (#5521)
+- **fix(hooks): skip node_modules in rules and directory README injectors** (#5526)
+- **fix(hooks): treat Agent like Task in post-tool-verifier** (#5527)
+- **fix(hooks): remove PreCompact entries whose systemMessage Claude Code discards** (#5528)
+- **fix(hooks): record project-memory hot paths when run through run.cjs** (#5522)
+- **fix(hooks): support opting out of context-guard-stop** (#5360)
+- **fix(session-start): read MachineGuid in the Windows occupancy batch** (#5500)
+
+### Refactoring
+
+- **refactor(state): resolve state paths through resolveSessionStatePaths** (#5516)
+- **refactor(team): keep binary resolver un-deprecated and drop v1 runtime types from runtime-cli** (#5515)
+- **refactor(installer): read hook settings from HOOKS_SETTINGS_CONFIG_NODE** (#5514)
+- **refactor(team): stop building the unused second team CLI (src/cli/team.ts)** (#5242)
+
+### Documentation
+
+- **docs(agents): fix dead reference and contradiction in executor and git-master prompts** (#5525)
+
+### Other Changes
+
+- **chore(project-memory): mark three uncalled helpers @deprecated** (#5523)
 
 ### Stats
 
-- **5 PRs merged** | **2 new features** | **4 bug fixes** | **0 security/hardening improvements** | **0 other changes**
+- **24 PRs merged** | **2 new features** | **9 bug fixes** | **0 security/hardening improvements** | **1 other change**
 
 ### Install / Update
 
@@ -33,7 +52,7 @@ The npm CLI and the Claude Code marketplace/plugin are separate install tracks, 
 **CLI / runtime:**
 
 ```bash
-npm install -g oh-my-claude-sisyphus@5.8.4
+npm install -g oh-my-claude-sisyphus@5.10.0
 ```
 
 **Claude Code plugin:**
@@ -42,4 +61,10 @@ npm install -g oh-my-claude-sisyphus@5.8.4
 /plugin marketplace update omc
 ```
 
-**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-claudecode/compare/v5.8.3...v5.8.4
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-claudecode/compare/v5.9.0...v5.10.0
+
+## Contributors
+
+Thank you to all contributors who made this release possible!
+
+@iyoda @maciejdrazkowski @pangpang778 @seunggabi @Yeachan-Heo

@@ -44,4 +44,3 @@ export declare function createContextInjectorHook(collector: ContextCollector): 
      */
     clear: (sessionId: string) => void;
 };
-//# sourceMappingURL=injector.d.ts.map

@@ -8,4 +8,3 @@
 import type { AgentConfig, AgentPromptMetadata } from './types.js';
 export declare const DOCUMENT_WRITER_PROMPT_METADATA: AgentPromptMetadata;
 export declare const writerAgent: AgentConfig;
-//# sourceMappingURL=writer.d.ts.map

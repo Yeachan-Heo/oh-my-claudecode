@@ -13,7 +13,7 @@ export const DEFAULT_HUD_LABELS = {
     ralph: 'ralph',
     background: 'bg',
     thinking: 'thinking',
-    model: 'Model',
+    model: 'model',
     staged: '+',
     modified: '!',
     untracked: '?',
@@ -72,7 +72,7 @@ export const DEFAULT_ELEMENT_ORDER = {
         'omcLabel', 'model', 'effort', 'claudeLabel', 'enterpriseCost', 'rateLimits', 'customBuckets', 'permission', 'thinking',
         'promptTime', 'session', 'tokens', 'ralph', 'autopilot', 'prd',
         'skills', 'lastSkill', 'contextBar', 'agents', 'background',
-        'callCounts', 'lastTool', 'sessionSummary',
+        'callCounts', 'lastTool', 'sessionSummary', 'jev',
     ],
     detail: ['missionBoard', 'agents', 'contextWarning', 'payloadWarning', 'updateHint', 'todos'],
 };
@@ -124,6 +124,7 @@ export const DEFAULT_HUD_CONFIG = {
         callCountsFormat: 'auto', // Preserve platform-based emoji/ASCII defaults unless explicitly overridden
         showLastTool: false,
         sessionSummary: false, // Disabled by default - opt-in AI-generated session summary
+        jev: true, // Renders nothing while Jev is off
         maxOutputLines: 4,
         safeMode: true, // Enabled by default to prevent terminal rendering corruption (Issue #346)
     },
@@ -169,6 +170,7 @@ export const PRESET_CONFIGS = {
         backgroundTasks: false,
         todos: true,
         permissionStatus: false,
+        jev: true,
         thinking: false,
         thinkingFormat: 'text',
         apiKeySource: false,
@@ -214,6 +216,7 @@ export const PRESET_CONFIGS = {
         backgroundTasks: true,
         todos: true,
         permissionStatus: false,
+        jev: true,
         thinking: true,
         thinkingFormat: 'text',
         apiKeySource: false,
@@ -259,6 +262,7 @@ export const PRESET_CONFIGS = {
         backgroundTasks: true,
         todos: true,
         permissionStatus: false,
+        jev: true,
         thinking: true,
         thinkingFormat: 'text',
         apiKeySource: true,
@@ -304,6 +308,7 @@ export const PRESET_CONFIGS = {
         backgroundTasks: false,
         todos: true,
         permissionStatus: false,
+        jev: true,
         thinking: true,
         thinkingFormat: 'text',
         apiKeySource: false,
@@ -349,6 +354,7 @@ export const PRESET_CONFIGS = {
         backgroundTasks: true,
         todos: true,
         permissionStatus: false,
+        jev: true,
         thinking: true,
         thinkingFormat: 'text',
         apiKeySource: true,
@@ -369,4 +375,3 @@ export const PRESET_CONFIGS = {
         safeMode: true,
     },
 };
-//# sourceMappingURL=types.js.map

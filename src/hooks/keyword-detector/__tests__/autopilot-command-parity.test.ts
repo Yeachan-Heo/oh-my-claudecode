@@ -127,6 +127,18 @@ const COMMANDS = [
   'How do I use autopilot?\n/oh-my-claudecode:autopilot fix the bug',
   `${'How do I use autopilot?\n'.repeat(25)}/oh-my-claudecode:autopilot fix the bug`,
   `${'please autopilot? what is it?\n'.repeat(25)}Then do the work.\n$autopilot fix the bug`,
+  // Creation requirements behind a conditional, pseudo-cleft, or commit revision are declarative requests
+  'Build me a CLI: should it support local files?',
+  'Build me a CLI with the prompt "Continue? 1: Yes; 2: No".',
+  'When you are ready, build me a CLI for invoices.',
+  'When ready build me a CLI for invoices.',
+  'Where applicable, build me a CLI for invoices.',
+  'Implement this request: "When ready build me a CLI for invoices."',
+  '- When you are ready, build me a CLI for invoices.',
+  '1. What I need is for you to build me a CLI for invoices.',
+  'What I need is for you to build me a CLI for invoices.',
+  'Based on commit abc1234 build me a CLI for invoices.',
+  'Implement this request: "build me a dashboard with heading What changed?"',
   // Parenthesized clause tests: keyword outside parens
   'autopilot fix the parser (why it fails)',
   'Use autopilot to implement error handling (what to do on timeout)',
@@ -141,6 +153,9 @@ const COMMANDS = [
 ];
 
 const NON_COMMANDS = [
+  'What if you build me a CLI that reads invoices from CSV, validates customers and line items, applies tax and discounts, reconciles partial payments, retries transient errors, writes an audit log and reconciliation report, includes tests for duplicates, malformed rows, rounding, and output formatting, and also provides sample config, status/help commands, and separate staging/production endpoints?',
+  'Where should I build me a CLI?',
+  'Do I want a dashboard?',
   'Fix the cron first.\nautopilot: waiting for a task',
   'Fix the cron first.\nautopilot: complete',
   'Fix the cron first.\nautopilot test suite is red',

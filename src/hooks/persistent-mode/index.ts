@@ -1,7 +1,7 @@
 /**
  * Persistent Mode Hook
  *
- * Unified handler for persistent work modes: ralph and todo-continuation.
+ * Unified handler for persistent work modes (ralph, autopilot, autoresearch, ralplan, team, skill-active).
  * This hook intercepts Stop events and enforces work continuation based on:
  * 1. Active ralph loop (until cancelled via /oh-my-claudecode:cancel)
  * 2. Any pending todos (general enforcement)
@@ -16,7 +16,7 @@ import { join } from 'path';
 import { getHardMaxIterations } from '../../lib/security-config.js';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
 import { getGlobalOmcConfigCandidates } from '../../utils/paths.js';
-import { resolveToWorktreeRoot, resolveSessionStatePath, resolveSessionStatePaths, resolveStatePath, getOmcRoot } from '../../lib/worktree-paths.js';
+import { resolveToWorktreeRoot, resolveSessionStatePaths, getOmcRoot } from '../../lib/worktree-paths.js';
 import {
   captureModeStateCleanup,
   captureStateFileGeneration,
@@ -60,8 +60,7 @@ import {
 } from '../ralph/index.js';
 import { applyRalphVerdictShadow } from '../ralph/jev-shadow.js';
 import type { UserStory } from '../ralph/prd.js';
-import { checkIncompleteTodos, getNextPendingTodo, StopContext, isUserAbort, isContextLimitStop, isRateLimitStop, isExplicitCancelCommand, isAuthenticationError, isScheduledWakeupStop, isOversizeToolResultRedirectStop } from '../todo-continuation/index.js';
-import { TODO_CONTINUATION_PROMPT } from '../../installer/hooks.js';
+import { StopContext, isUserAbort, isContextLimitStop, isRateLimitStop, isExplicitCancelCommand, isAuthenticationError, isScheduledWakeupStop, isOversizeToolResultRedirectStop } from '../todo-continuation/index.js';
 import {
   isAutopilotActive,
 } from '../autopilot/index.js';
@@ -89,7 +88,10 @@ export interface PersistentModeResult {
   shouldBlock: boolean;
   /** Message to inject into context */
   message: string;
-  /** Which mode triggered the block */
+  /**
+   * Which mode triggered the block.
+   * @deprecated 'todo-continuation' is no longer produced (the todo gate was unreachable from every entry point); the member is removed in the next major.
+   */
   mode: 'ralph' | 'todo-continuation' | 'autopilot' | 'autoresearch' | 'team' | 'ralplan' | 'skill-active' | 'none';
   /** Additional metadata */
   metadata?: {
@@ -97,6 +99,7 @@ export interface PersistentModeResult {
     iteration?: number;
     maxIterations?: number;
     reinforcementCount?: number;
+    /** @deprecated No longer set; removed in the next major. */
     todoContinuationAttempts?: number;
     phase?: string;
     tasksCompleted?: number;
@@ -105,8 +108,6 @@ export interface PersistentModeResult {
   };
 }
 
-/** Maximum todo-continuation attempts before giving up (prevents infinite loops) */
-const MAX_TODO_CONTINUATION_ATTEMPTS = 5;
 const CANCEL_SIGNAL_TTL_MS = 30_000;
 const CANCEL_SIGNAL_CLOCK_SKEW_MS = 5_000;
 const STALE_STATE_THRESHOLD_MS = 2 * 60 * 60 * 1000;
@@ -149,7 +150,7 @@ function forceTerminalCleanupReplacementForTest(): void {
 
 function resolveVerificationStatePath(workingDir: string, sessionId?: string): string {
   return sessionId
-    ? resolveSessionStatePath('ralph-verification', sessionId, workingDir)
+    ? resolveSessionStatePaths('ralph-verification', sessionId, workingDir).sessionScoped
     : join(getOmcRoot(workingDir), 'ralph-verification.json');
 }
 
@@ -189,8 +190,6 @@ function isEnforceableNamedAutopilotState(
   }
 }
 
-/** Track todo-continuation attempts per session to prevent infinite loops */
-const todoContinuationAttempts = new Map<string, number>();
 
 export function shouldWriteStateBack(statePath: string | null | undefined): boolean {
   return Boolean(statePath && existsSync(statePath));
@@ -209,8 +208,8 @@ interface SessionCancelCheck {
 
 function resolveAutopilotTargetPath(directory: string, sessionId?: string): string {
   return sessionId
-    ? resolveSessionStatePath('autopilot', sessionId, directory)
-    : resolveStatePath('autopilot', directory);
+    ? resolveSessionStatePaths('autopilot', sessionId, directory).sessionScoped
+    : resolveSessionStatePaths('autopilot', undefined, directory).legacy;
 }
 
 function readAutopilotTarget(directory: string, sessionId?: string): LoadedAutopilotTarget | null {
@@ -283,7 +282,7 @@ function isSessionCancelInProgress(directory: string, sessionId?: string): Sessi
   let cancelSignalSessionId: string | undefined;
   if (sessionId) {
     try {
-      cancelSignalPath = resolveSessionStatePath('cancel-signal', sessionId, directory);
+      cancelSignalPath = resolveSessionStatePaths('cancel-signal', sessionId, directory).sessionScoped;
       cancelSignalSessionId = sessionId;
     } catch {
       // Fall through to the legacy path.
@@ -585,19 +584,6 @@ export function readLastToolError(directory: string, sessionId?: string): ToolEr
   }
 }
 
-/**
- * Clear tool error state file atomically.
- */
-export function clearToolErrorState(directory: string, sessionId?: string): void {
-  try {
-    const errorPath = resolveToolErrorStatePath(directory, sessionId);
-    if (existsSync(errorPath)) {
-      unlinkSync(errorPath);
-    }
-  } catch {
-    // Ignore errors - file may have been removed already
-  }
-}
 
 /**
  * Generate retry guidance message for tool errors.
@@ -641,23 +627,7 @@ Do NOT skip this step. Do NOT move on without fixing the error.
 `;
 }
 
-/**
- * Get or increment todo-continuation attempt counter
- */
-function trackTodoContinuationAttempt(sessionId: string): number {
-  if (todoContinuationAttempts.size > 200) todoContinuationAttempts.clear();
-  const current = todoContinuationAttempts.get(sessionId) || 0;
-  const next = current + 1;
-  todoContinuationAttempts.set(sessionId, next);
-  return next;
-}
 
-/**
- * Reset todo-continuation attempt counter (call when todos actually change)
- */
-export function resetTodoContinuationAttempts(sessionId: string): void {
-  todoContinuationAttempts.delete(sessionId);
-}
 
 /**
  * Read the session-idle notification cooldown in seconds from global OMC config.
@@ -1284,8 +1254,8 @@ async function checkRalphLoop(
   const workingDir = resolveToWorktreeRoot(directory);
   const state = readRalphState(workingDir, sessionId);
   const ralphStatePath = sessionId
-    ? resolveSessionStatePath('ralph', sessionId, workingDir)
-    : resolveStatePath('ralph', workingDir);
+    ? resolveSessionStatePaths('ralph', sessionId, workingDir).sessionScoped
+    : resolveSessionStatePaths('ralph', undefined, workingDir).legacy;
 
   if (!state || !state.active || isStaleState(state)) {
     return null;
@@ -2353,75 +2323,6 @@ When done, run \`/oh-my-claudecode:cancel\` to cleanly exit.
 }
 
 
-/**
- * Check for incomplete todos (baseline enforcement)
- * Includes max-attempts counter to prevent infinite loops when agent is stuck
- */
-async function _checkTodoContinuation(
-  sessionId?: string,
-  directory?: string
-): Promise<PersistentModeResult | null> {
-  const result = await checkIncompleteTodos(sessionId, directory);
-
-  if (result.count === 0) {
-    // Reset counter when todos are cleared
-    if (sessionId) {
-      resetTodoContinuationAttempts(sessionId);
-    }
-    return null;
-  }
-
-  // Track continuation attempts to prevent infinite loops
-  const attemptCount = sessionId ? trackTodoContinuationAttempt(sessionId) : 1;
-
-  // Use dynamic label based on source (Tasks vs todos)
-  const _sourceLabel = result.source === 'task' ? 'Tasks' : 'todos';
-  const sourceLabelLower = result.source === 'task' ? 'tasks' : 'todos';
-
-  if (attemptCount > MAX_TODO_CONTINUATION_ATTEMPTS) {
-    // Too many attempts - agent appears stuck, allow stop but warn
-    return {
-      shouldBlock: false,
-      message: `[TODO CONTINUATION LIMIT] Attempted ${MAX_TODO_CONTINUATION_ATTEMPTS} continuations without progress. ${result.count} ${sourceLabelLower} remain incomplete. Consider reviewing the stuck ${sourceLabelLower} or asking the user for guidance.`,
-      mode: 'none',
-      metadata: {
-        todoCount: result.count,
-        todoContinuationAttempts: attemptCount
-      }
-    };
-  }
-
-  const nextTodo = getNextPendingTodo(result);
-  const nextTaskInfo = nextTodo
-    ? `\n\nNext ${result.source === 'task' ? 'Task' : 'todo'}: "${nextTodo.content}" (${nextTodo.status})`
-    : '';
-
-  const attemptInfo = attemptCount > 1
-    ? `\n[Continuation attempt ${attemptCount}/${MAX_TODO_CONTINUATION_ATTEMPTS}]`
-    : '';
-
-  const message = `<todo-continuation>
-
-${TODO_CONTINUATION_PROMPT}
-
-[Status: ${result.count} of ${result.total} ${sourceLabelLower} remaining]${nextTaskInfo}${attemptInfo}
-
-</todo-continuation>
-
----
-
-`;
-
-  return {
-    shouldBlock: true,
-    message,
-    mode: 'todo-continuation',
-    metadata: {
-      todoCount: result.count,
-      todoContinuationAttempts: attemptCount
-    }
-  };
-}
 
 /**
  * Main persistent mode checker.

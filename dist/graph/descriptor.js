@@ -617,4 +617,3 @@ export function isGraphDescriptor(input) {
         return false;
     }
 }
-//# sourceMappingURL=descriptor.js.map

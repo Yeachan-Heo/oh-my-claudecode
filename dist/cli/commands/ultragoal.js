@@ -42,8 +42,12 @@ Claude /goal integration:
   New plans default to aggregate mode: one Claude /goal covers the whole ultragoal run
   while OMC checkpoints G001/G002 stories in the durable ledger.
   Final completion is mandatory-gated: run ai-slop-cleaner, rerun verification,
-  run $code-review, and pass --quality-gate-json with APPROVE + CLEAR evidence.
+  run the code-reviewer and architect agents, and pass --quality-gate-json with APPROVE + CLEAR evidence.
   Non-clean final review must use record-review-blockers before clearing the /goal.
+
+Environment:
+  OMC_ULTRAGOAL_MAX_CANDIDATES=<n>  create-goals without --goal refuses a brief whose loose
+    list yields more than <n> goals (unset or 0: no limit). Explicit --goal values are not limited.
 `;
 function hasFlag(args, flag) {
     return args.includes(flag);
@@ -317,4 +321,3 @@ export async function ultragoalCommand(args) {
         throw error;
     }
 }
-//# sourceMappingURL=ultragoal.js.map

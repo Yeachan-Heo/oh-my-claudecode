@@ -5,7 +5,6 @@
  *
  * Bundled as CJS via esbuild (scripts/build-runtime-cli.mjs).
  */
-import type { TeamRuntime } from './runtime.js';
 import type { TeamConfig as PersistedTeamConfig } from './types.js';
 import type { TeamSnapshotV2 } from './runtime-v2.js';
 import { type RecoverDeadWorkerOwnerInput } from './runtime-owner-client.js';
@@ -20,10 +19,11 @@ export interface RuntimeWorkerPaneRefresh {
  * Retain startup panes for explicit cleanup, but include committed recovery
  * replacements from the revisioned config before publishing cleanup evidence.
  */
-export declare function refreshRuntimeWorkerPaneIds(runtime: Pick<TeamRuntime, 'workerPaneIds'>, teamName: string, cwd: string, instanceId: string): Promise<RuntimeWorkerPaneRefresh | null>;
+export declare function refreshRuntimeWorkerPaneIds(runtime: {
+    workerPaneIds: string[];
+}, teamName: string, cwd: string, instanceId: string): Promise<RuntimeWorkerPaneRefresh | null>;
 export type AllDeadRecoveryEvidence = 'all_dead' | 'alive' | 'unknown' | 'clear';
 export declare function classifyAllDeadRecoveryEvidence(refresh: RuntimeWorkerPaneRefresh, workers: TeamSnapshotV2['workers'], hasOutstanding: boolean): AllDeadRecoveryEvidence;
-export declare function areAllAuthoritativeWorkersDead(refresh: RuntimeWorkerPaneRefresh, workers: TeamSnapshotV2['workers']): boolean;
 /** Private owner dispatch entry point used by durable recovery admission. */
 export declare function handleRecoverDeadWorkerV2Owner(input: RecoverDeadWorkerOwnerInput, execute?: (ownerInput: RecoverDeadWorkerOwnerInput) => Promise<RecoverDeadWorkerV2Result>): Promise<RecoverDeadWorkerV2Result>;
 export declare function processPendingRecoveryIntents(teamName: string, cwd: string, execute: ((input: RecoverDeadWorkerOwnerInput) => Promise<RecoverDeadWorkerV2Result>) | undefined, expectedInstanceId: string): Promise<void>;
@@ -74,13 +74,6 @@ export interface TerminalCliResult {
     exitCode: number;
     notice: string;
 }
-type TerminalStatus = 'completed' | 'failed' | null;
-export declare function getTerminalStatus(taskCounts: {
-    pending: number;
-    inProgress: number;
-    completed: number;
-    failed: number;
-}, expectedTaskCount: number): TerminalStatus;
 export declare function writeResultArtifact(output: CliOutput, finishedAt: string, jobId?: string | undefined, omcJobsDir?: string | undefined): Promise<void>;
 export declare function buildCliOutput(stateRoot: string, teamName: string, status: 'completed' | 'failed', workerCount: number, startTimeMs: number, instanceId: string): CliOutput;
 export declare function buildTerminalCliResult(stateRoot: string, teamName: string, phase: TerminalPhaseResult, workerCount: number, startTimeMs: number, instanceId: string): TerminalCliResult;
@@ -132,4 +125,3 @@ export interface TmuxServerIdentityGuardInput {
 export declare function parseTmuxServerIdentityGuardArgs(argv?: readonly string[]): TmuxServerIdentityGuardInput;
 export declare function runTmuxServerIdentityGuardFromArgs(argv?: readonly string[]): 0 | 1;
 export declare function selectRuntimeCliMode(argv?: readonly string[], env?: NodeJS.ProcessEnv): RuntimeCliMode;
-//# sourceMappingURL=runtime-cli.d.ts.map

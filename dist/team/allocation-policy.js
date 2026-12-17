@@ -89,4 +89,3 @@ function pickBestWorker(task, workers, loadMap) {
     scored.sort((a, b) => b.score - a.score);
     return scored[0].worker;
 }
-//# sourceMappingURL=allocation-policy.js.map

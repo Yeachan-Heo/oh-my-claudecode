@@ -94,9 +94,6 @@ export function classifyAllDeadRecoveryEvidence(refresh, workers, hasOutstanding
         return 'unknown';
     return 'all_dead';
 }
-export function areAllAuthoritativeWorkersDead(refresh, workers) {
-    return classifyAllDeadRecoveryEvidence(refresh, workers, true) === 'all_dead';
-}
 function validateCanonicalRecoveryIntent(teamName, cwd, pathRecoveryId, path) {
     const intent = parseRecoveryIntent(readFileSync(path, 'utf8'));
     if (intent.team_name !== teamName || intent.recovery_id !== pathRecoveryId)
@@ -623,13 +620,6 @@ export async function runPersistentRecoveryOwnerLoop(input, options = {}) {
         await sleep(options.pollIntervalMs ?? 250);
     }
 }
-export function getTerminalStatus(taskCounts, expectedTaskCount) {
-    const active = taskCounts.pending + taskCounts.inProgress;
-    const terminal = taskCounts.completed + taskCounts.failed;
-    if (active !== 0 || terminal !== expectedTaskCount)
-        return null;
-    return taskCounts.failed > 0 ? 'failed' : 'completed';
-}
 export async function writeResultArtifact(output, finishedAt, jobId = process.env.OMC_JOB_ID, omcJobsDir = process.env.OMC_JOBS_DIR) {
     if (!jobId || !omcJobsDir)
         return;
@@ -910,15 +900,6 @@ async function main() {
     const { teamName, agentTypes, tasks, cwd, newWindow = false, pollIntervalMs = 5000, sentinelGateTimeoutMs = 30_000, sentinelGatePollIntervalMs = 250, autoMerge = false, } = input;
     const workerCount = input.workerCount ?? agentTypes.length;
     const stateRoot = teamStateRoot(cwd, teamName);
-    const config = {
-        teamName,
-        instance_id: instanceId,
-        workerCount,
-        agentTypes: agentTypes,
-        tasks,
-        cwd,
-        newWindow,
-    };
     if (!isRuntimeV2Enabled()) {
         process.stderr.write('[runtime-cli] team_start_unsafe_runtime_v1: instance-bound provider cleanup requires runtime v2; set OMC_RUNTIME_V2=1\n');
         process.exit(1);
@@ -1017,12 +998,8 @@ async function main() {
             sessionName: v2Runtime.sessionName,
             leaderPaneId: v2Runtime.config.leader_pane_id || '',
             ownsWindow: v2Runtime.ownsWindow,
-            config,
-            workerNames: v2Runtime.config.workers.map(w => w.name),
             workerPaneIds: v2PaneIds,
-            activeWorkers: new Map(),
             cwd,
-            instanceId,
         };
         setRuntimeOwnerDispatch(handleRecoverDeadWorkerV2Owner);
     }
@@ -1355,4 +1332,3 @@ if (require.main === module) {
         process.exit(1);
     });
 }
-//# sourceMappingURL=runtime-cli.js.map

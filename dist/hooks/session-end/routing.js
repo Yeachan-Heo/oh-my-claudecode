@@ -72,4 +72,3 @@ export function gradeGate(gate, facts) {
         return { kind: 'human', criterion: '机械验证项未全部通过' };
     return { kind: 'auto-pass', signerFact: '分级判据均未触发，机械验证项全部通过，自动过' };
 }
-//# sourceMappingURL=routing.js.map

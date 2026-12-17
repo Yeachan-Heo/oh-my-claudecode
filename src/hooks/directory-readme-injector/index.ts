@@ -8,7 +8,7 @@
  * Adapted for Claude Code's shell hook system.
  */
 
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import {
   loadInjectedPaths,
@@ -16,11 +16,23 @@ import {
   clearInjectedPaths,
 } from './storage.js';
 import { CONTEXT_FILENAMES, TRACKED_TOOLS } from './constants.js';
+import { packContext } from '../context-limit-notice.js';
 
 // Re-export submodules
 export * from './types.js';
 export * from './constants.js';
 export * from './storage.js';
+
+/**
+ * Resolve symlinks safely with fallback to original path.
+ */
+function safeRealpath(path: string): string {
+  try {
+    return realpathSync(path);
+  } catch {
+    return path;
+  }
+}
 
 /**
  * Simple token estimation (4 chars per token)
@@ -91,6 +103,30 @@ export function createDirectoryReadmeInjectorHook(workingDirectory: string) {
   }
 
   /**
+   * True when `candidate` lies under `base` and has a `node_modules` segment in between. Segment matching is
+   * case-insensitive on every platform.
+   */
+  function hasNodeModulesSegment(base: string, candidate: string): boolean {
+    return relative(base, candidate)
+      .split(/[\\/]/)
+      .some(segment => segment.toLowerCase() === 'node_modules');
+  }
+
+  /**
+   * True when the path has a `node_modules` directory below the working directory. The README and AGENTS files there
+   * belong to a dependency, so they are not project context. The path is checked as given, then its realpath is checked
+   * against the real working directory, so a symlinked working directory does not make ancestors count as below it.
+   */
+  function isInNodeModules(path: string): boolean {
+    if (hasNodeModulesSegment(workingDirectory, path)) return true;
+    try {
+      return hasNodeModulesSegment(safeRealpath(workingDirectory), realpathSync(path));
+    } catch {
+      return false;
+    }
+  }
+
+  /**
    * Find context files (README.md, AGENTS.md) by walking up the directory tree.
    * Returns paths in order from root to leaf.
    */
@@ -131,23 +167,23 @@ export function createDirectoryReadmeInjectorHook(workingDirectory: string) {
   }
 
   /**
-   * Process a file path and return context file content to inject.
+   * Process a file path and return context file content to inject within maxChars.
    * Finds both README.md and AGENTS.md files walking up the directory tree.
+   * A file that does not fit is not marked as injected, so a later tool call can still inject it.
    */
   function processFilePathForContextFiles(
     filePath: string,
-    sessionID: string
+    sessionID: string,
+    maxChars: number,
+    measure: (text: string) => number,
   ): string {
     const resolved = resolveFilePath(filePath);
-    if (!resolved) return '';
+    if (!resolved || isInNodeModules(resolved)) return '';
 
     const dir = dirname(resolved);
     const cache = getSessionCache(sessionID);
-    const contextPaths = findContextFilesUp(dir);
-
-    let output = '';
-
-    for (const contextPath of contextPaths) {
+    const entries = [];
+    for (const contextPath of findContextFilesUp(dir)) {
       // Track by full file path to allow both README.md and AGENTS.md
       // from the same directory to be independently injected
       if (cache.has(contextPath)) continue;
@@ -161,18 +197,20 @@ export function createDirectoryReadmeInjectorHook(workingDirectory: string) {
           : '';
 
         const label = getContextLabel(contextPath);
-        output += `\n\n[${label}: ${contextPath}]\n${result}${truncationNotice}`;
-        cache.add(contextPath);
+        const block = `\n\n[${label}: ${contextPath}]\n${result}${truncationNotice}`;
+        entries.push({ path: contextPath, block });
       } catch {
         // Skip files that can't be read
       }
     }
 
-    if (output) {
+    const { text, accepted } = packContext(entries, maxChars, measure);
+    if (accepted.length) {
+      for (const entry of accepted) cache.add(entry.path);
       saveInjectedPaths(sessionID, cache);
     }
 
-    return output;
+    return text;
   }
 
   return {
@@ -182,13 +220,15 @@ export function createDirectoryReadmeInjectorHook(workingDirectory: string) {
     processToolExecution: (
       toolName: string,
       filePath: string,
-      sessionID: string
+      sessionID: string,
+      maxChars: number = Infinity,
+      measure: (text: string) => number = text => text.length,
     ): string => {
       if (!TRACKED_TOOLS.includes(toolName.toLowerCase())) {
         return '';
       }
 
-      return processFilePathForContextFiles(filePath, sessionID);
+      return processFilePathForContextFiles(filePath, sessionID, maxChars, measure);
     },
 
     /**
@@ -196,7 +236,7 @@ export function createDirectoryReadmeInjectorHook(workingDirectory: string) {
      */
     getContextFilesForFile: (filePath: string): string[] => {
       const resolved = resolveFilePath(filePath);
-      if (!resolved) return [];
+      if (!resolved || isInNodeModules(resolved)) return [];
 
       const dir = dirname(resolved);
       return findContextFilesUp(dir);
@@ -207,7 +247,7 @@ export function createDirectoryReadmeInjectorHook(workingDirectory: string) {
      */
     getReadmesForFile: (filePath: string): string[] => {
       const resolved = resolveFilePath(filePath);
-      if (!resolved) return [];
+      if (!resolved || isInNodeModules(resolved)) return [];
 
       const dir = dirname(resolved);
       return findContextFilesUp(dir);

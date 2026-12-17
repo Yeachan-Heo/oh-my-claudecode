@@ -177,14 +177,14 @@ describe("keyword-detector.mjs: OMC_JEV_TASK_SIZE_NOTICE", () => {
 
   describe("without the variable (unchanged)", () => {
     it("suppresses silently", async () => {
-      const output = await run("Please use ralph and autopilot to fix this.");
+      const output = await run("Please use ralph and autopilot to fix this in src/app.ts.");
       expect(output).toEqual({ continue: true, suppressOutput: true });
       expectJevAnswered();
     });
 
     it("keeps a low-confidence small answer's heavy mode without a note", async () => {
       confidence = 0.5;
-      const output = await run("Please use ralph to fix this.");
+      const output = await run("Please use ralph to fix this in src/app.ts.");
       expectModeKept(output.hookSpecificOutput?.additionalContext ?? "", "ralph");
       expect(output.hookSpecificOutput?.additionalContext).not.toContain("[TASK-SIZE");
       expectJevAnswered();
@@ -192,13 +192,13 @@ describe("keyword-detector.mjs: OMC_JEV_TASK_SIZE_NOTICE", () => {
 
     it("ignores the taskSizeDetection word limits", async () => {
       writeProjectConfig({ smallWordLimit: 3 });
-      const output = await run("Please use ralph to fix this.");
+      const output = await run("Please use ralph to fix this in src/app.ts.");
       expect(output).toEqual({ continue: true, suppressOutput: true });
       expect(taskSizeLog().map((entry) => entry.heuristic)).toEqual(["small"]);
     });
 
     it("OMC_JEV_TASK_SIZE_NOTICE=0 is the same as unset", async () => {
-      const output = await run("Please use ralph and autopilot to fix this.", { OMC_JEV_TASK_SIZE_NOTICE: "0" });
+      const output = await run("Please use ralph and autopilot to fix this in src/app.ts.", { OMC_JEV_TASK_SIZE_NOTICE: "0" });
       expect(output).toEqual({ continue: true, suppressOutput: true });
       expectJevAnswered();
     });
@@ -208,10 +208,10 @@ describe("keyword-detector.mjs: OMC_JEV_TASK_SIZE_NOTICE", () => {
     const NOTICE = { OMC_JEV_TASK_SIZE_NOTICE: "1" };
 
     it("announces suppressed heavy modes with the reason", async () => {
-      const output = await run("Please use ralph and autopilot to fix this.", NOTICE);
+      const output = await run("Please use ralph and autopilot to fix this in src/app.ts.", NOTICE);
       const context = output.hookSpecificOutput?.additionalContext ?? "";
       expect(context).toContain(`${SUPPRESSED_NOTE} ralph, autopilot.`);
-      expect(context).toContain("Reason: Jev active-mode classification: small (confidence 0.99); heuristic: Prompt length (8 words) is within small task threshold (50)");
+      expect(context).toContain("Reason: Jev active-mode classification: small (confidence 0.99); heuristic: Prompt length (10 words) is within small task threshold (50)");
       expect(context).toContain("`/oh-my-claudecode:ralph`");
       expect(context).not.toContain(KEPT_NOTE);
       expect(context).not.toContain(RALPH_INVOCATION);
@@ -225,7 +225,7 @@ describe("keyword-detector.mjs: OMC_JEV_TASK_SIZE_NOTICE", () => {
     });
 
     it("keeps the other parts of the context next to the note", async () => {
-      const output = await run("Please use ralph and tdd to fix this.", NOTICE);
+      const output = await run("Please use ralph and tdd to fix this in src/app.ts.", NOTICE);
       const context = output.hookSpecificOutput?.additionalContext ?? "";
       expect(context).toContain(`${SUPPRESSED_NOTE} ralph.`);
       expect(context).toContain("[TDD MODE ACTIVATED]");
@@ -233,13 +233,13 @@ describe("keyword-detector.mjs: OMC_JEV_TASK_SIZE_NOTICE", () => {
     });
 
     it("accepts true as well as 1", async () => {
-      const output = await run("Please use ralph and autopilot to fix this.", { OMC_JEV_TASK_SIZE_NOTICE: "true" });
+      const output = await run("Please use ralph and autopilot to fix this in src/app.ts.", { OMC_JEV_TASK_SIZE_NOTICE: "true" });
       expect(output.hookSpecificOutput?.additionalContext).toContain(`${SUPPRESSED_NOTE} ralph, autopilot.`);
     });
 
     it("names a heavy mode kept because Jev's confidence is below 0.9", async () => {
       confidence = 0.5;
-      const output = await run("Please use ralph to fix this.", NOTICE);
+      const output = await run("Please use ralph to fix this in src/app.ts.", NOTICE);
       const context = output.hookSpecificOutput?.additionalContext ?? "";
       expect(context).toContain(`${KEPT_NOTE} ralph (Jev confidence 0.5 is below 0.9).`);
       expectModeKept(context, "ralph");
@@ -248,12 +248,12 @@ describe("keyword-detector.mjs: OMC_JEV_TASK_SIZE_NOTICE", () => {
 
     it("names a heavy mode kept because Jev gave no confidence", async () => {
       confidence = undefined;
-      const output = await run("Please use ralph to fix this.", NOTICE);
+      const output = await run("Please use ralph to fix this in src/app.ts.", NOTICE);
       expect(output.hookSpecificOutput?.additionalContext).toContain(`${KEPT_NOTE} ralph (Jev gave no confidence).`);
     });
 
     it("names a heavy mode kept because it was invoked as a slash command", async () => {
-      const output = await run("/oh-my-claudecode:ralph fix typo", NOTICE);
+      const output = await run("/oh-my-claudecode:ralph fix typo in src/app.ts", NOTICE);
       expect(output.hookSpecificOutput?.additionalContext).toContain(`${KEPT_NOTE} ralph (slash command).`);
     });
 
@@ -267,7 +267,7 @@ describe("keyword-detector.mjs: OMC_JEV_TASK_SIZE_NOTICE", () => {
 
     it("uses the taskSizeDetection word limits for the classifier check, not for the logged heuristic", async () => {
       writeProjectConfig({ smallWordLimit: 3 });
-      const output = await run("Please use ralph to fix this.", NOTICE);
+      const output = await run("Please use ralph to fix this in src/app.ts.", NOTICE);
       expect(taskSizeLog().map((entry) => entry.heuristic)).toEqual(["small"]);
       expect(output.hookSpecificOutput?.additionalContext).toContain(
         `${KEPT_NOTE} ralph (the heuristic rates the task medium and the prompt has no size prefix).`,
@@ -294,7 +294,7 @@ describe("keyword-detector.mjs: OMC_JEV_TASK_SIZE_NOTICE", () => {
 
     it("adds no note when Jev does not rate the task small", async () => {
       choice = "large";
-      const output = await run("Please use ralph to fix this.", NOTICE);
+      const output = await run("Please use ralph to fix this in src/app.ts.", NOTICE);
       const context = output.hookSpecificOutput?.additionalContext ?? "";
       expectModeKept(context, "ralph");
       expect(context).not.toContain("[TASK-SIZE");
@@ -306,7 +306,7 @@ describe("keyword-detector.mjs: OMC_JEV_TASK_SIZE_NOTICE", () => {
       ["enabled: false", { enabled: false }],
     ])("adds no note with %s in the config", async (_label, config) => {
       writeProjectConfig(config);
-      const output = await run("Please use ralph to fix this.", NOTICE);
+      const output = await run("Please use ralph to fix this in src/app.ts.", NOTICE);
       const context = output.hookSpecificOutput?.additionalContext ?? "";
       expectModeKept(context, "ralph");
       expect(context).not.toContain("[TASK-SIZE");
@@ -314,7 +314,7 @@ describe("keyword-detector.mjs: OMC_JEV_TASK_SIZE_NOTICE", () => {
     });
 
     it("adds no note in shadow mode", async () => {
-      const output = await run("Please use ralph to fix this.", { ...NOTICE, OMC_JEV: "task-size" });
+      const output = await run("Please use ralph to fix this in src/app.ts.", { ...NOTICE, OMC_JEV: "task-size" });
       const context = output.hookSpecificOutput?.additionalContext ?? "";
       expectModeKept(context, "ralph");
       expect(context).not.toContain("[TASK-SIZE");
@@ -324,7 +324,7 @@ describe("keyword-detector.mjs: OMC_JEV_TASK_SIZE_NOTICE", () => {
 
     it("adds no note when the Jev call degrades", async () => {
       status = 500;
-      const output = await run("Please use ralph to fix this.", NOTICE);
+      const output = await run("Please use ralph to fix this in src/app.ts.", NOTICE);
       const context = output.hookSpecificOutput?.additionalContext ?? "";
       expectModeKept(context, "ralph");
       expect(context).not.toContain("[TASK-SIZE");
@@ -332,7 +332,7 @@ describe("keyword-detector.mjs: OMC_JEV_TASK_SIZE_NOTICE", () => {
     });
 
     it("adds no note when the task-size point is not opted in", async () => {
-      const output = await run("Please use ralph and autopilot to fix this.", { ...NOTICE, OMC_JEV: "" });
+      const output = await run("Please use ralph and autopilot to fix this in src/app.ts.", { ...NOTICE, OMC_JEV: "" });
       const context = output.hookSpecificOutput?.additionalContext ?? "";
       expectModeKept(context, "ralph");
       expectModeKept(context, "autopilot");
