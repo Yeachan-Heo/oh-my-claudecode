@@ -148,6 +148,26 @@ describe('executor and git-master agent prompts: dead reference and contradictio
   });
 });
 
+// The marker `verification: parent` is the only trigger that hands the build and the full suite to the parent. Without it the
+// executor verifies as before. Each unconditional verification line carries the exception on the same line.
+describe('executor verification handed to the parent by the verification: parent marker', () => {
+  const executor = read('agents/executor.md');
+
+  test('executor names the marker, the delegated output format and the exact commands it leaves to the parent', () => {
+    expect(executor).toContain('verification: parent');
+    expect(executor).toContain('Verification: delegated to parent');
+    expect(executor).toContain('Do not run the full build or the full test suite.');
+  });
+
+  test('the three unconditional verification lines carry the marker exception on the same line', () => {
+    for (const phrase of ['full verification suite', 'always show fresh build/test output', 'Did I verify with fresh build/test output']) {
+      const lines = executor.split('\n').filter((l) => l.includes(phrase));
+      expect(lines).toHaveLength(1);
+      expect(lines[0]).toContain('verification: parent');
+    }
+  });
+});
+
 describe('reviewer and architect agent prompts', () => {
   test('architect defines the architectStatus values CLEAR, WATCH and BLOCK', () => {
     const text = read('agents/architect.md');
@@ -413,6 +433,21 @@ describe('omc-doctor skill', () => {
     expect(legacy).toContain('An `agents/` or `skills/` root that holds a custom file is only reported, as stated above: nothing in it is moved.');
     // The per-file move is no longer stated for every root.
     expect(legacy).not.toMatch(/with any custom \(non-OMC\) file present, move only/);
+  });
+});
+
+// Parallel executors that share one tree get the marker and leave one build and test run to the parent. Skills whose
+// candidates or executors each own a worktree say the marker is not used there.
+describe('verification: parent marker in the parallel execution skills', () => {
+  test.each(['ralph', 'autopilot', 'team'])('%s gives the marker to its parallel executors and runs the build and tests once', (skill) => {
+    const lines = read(`skills/${skill}/SKILL.md`).split('\n');
+    expect(lines.some((l) => l.includes('verification: parent') && /\bonce\b/.test(l))).toBe(true);
+  });
+
+  test.each(['arena', 'self-improve'])('%s says the marker is not used, since each executor owns a worktree', (skill) => {
+    const lines = read(`skills/${skill}/SKILL.md`).split('\n').filter((l) => l.includes('verification: parent'));
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toMatch(/not used/);
   });
 });
 

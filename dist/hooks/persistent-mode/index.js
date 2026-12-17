@@ -15,7 +15,7 @@ import { join } from 'path';
 import { getHardMaxIterations } from '../../lib/security-config.js';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
 import { getGlobalOmcConfigCandidates } from '../../utils/paths.js';
-import { resolveToWorktreeRoot, resolveSessionStatePath, resolveSessionStatePaths, resolveStatePath, getOmcRoot } from '../../lib/worktree-paths.js';
+import { resolveToWorktreeRoot, resolveSessionStatePaths, getOmcRoot } from '../../lib/worktree-paths.js';
 import { captureModeStateCleanup, captureStateFileGeneration, clearModeStateFile, clearStateFileLockedIf, canClearStateForSession, readModeState, readModeStateWithMeta, recoverEmergencyStateFile, writeModeState, withStateFileMutationLock, } from '../../lib/mode-state-io.js';
 import { readRalphState, writeRalphState, restoreRalphStateIfAbsent, incrementRalphIteration, clearRalphState, findPrdPath, getPrdCompletionStatus, getRalphContext, readPrd, getStory, markStoryIncomplete, consumeStoryArchitectApproval, consumeCompletionArchitectApproval, getPrdGoverningCriteriaRevision, readVerificationState, startVerification, recordArchitectFeedback, getArchitectVerificationPrompt, getArchitectRejectionContinuationPrompt, detectArchitectApproval, detectArchitectRejection, hasRejectionSignal, clearVerificationState, consumeVerificationRequest, restoreVerificationRequestIfAbsent, } from '../ralph/index.js';
 import { applyRalphVerdictShadow } from '../ralph/jev-shadow.js';
@@ -65,7 +65,7 @@ function forceTerminalCleanupReplacementForTest() {
 }
 function resolveVerificationStatePath(workingDir, sessionId) {
     return sessionId
-        ? resolveSessionStatePath('ralph-verification', sessionId, workingDir)
+        ? resolveSessionStatePaths('ralph-verification', sessionId, workingDir).sessionScoped
         : join(getOmcRoot(workingDir), 'ralph-verification.json');
 }
 function hasNamedWorkflowMarkers(state) {
@@ -97,8 +97,8 @@ export function shouldWriteStateBack(statePath) {
 }
 function resolveAutopilotTargetPath(directory, sessionId) {
     return sessionId
-        ? resolveSessionStatePath('autopilot', sessionId, directory)
-        : resolveStatePath('autopilot', directory);
+        ? resolveSessionStatePaths('autopilot', sessionId, directory).sessionScoped
+        : resolveSessionStatePaths('autopilot', undefined, directory).legacy;
 }
 function readAutopilotTarget(directory, sessionId) {
     const path = resolveAutopilotTargetPath(directory, sessionId);
@@ -156,7 +156,7 @@ function isSessionCancelInProgress(directory, sessionId) {
     let cancelSignalSessionId;
     if (sessionId) {
         try {
-            cancelSignalPath = resolveSessionStatePath('cancel-signal', sessionId, directory);
+            cancelSignalPath = resolveSessionStatePaths('cancel-signal', sessionId, directory).sessionScoped;
             cancelSignalSessionId = sessionId;
         }
         catch {
@@ -926,8 +926,8 @@ async function checkRalphLoop(sessionId, directory, cancelInProgress, transcript
     const workingDir = resolveToWorktreeRoot(directory);
     const state = readRalphState(workingDir, sessionId);
     const ralphStatePath = sessionId
-        ? resolveSessionStatePath('ralph', sessionId, workingDir)
-        : resolveStatePath('ralph', workingDir);
+        ? resolveSessionStatePaths('ralph', sessionId, workingDir).sessionScoped
+        : resolveSessionStatePaths('ralph', undefined, workingDir).legacy;
     if (!state || !state.active || isStaleState(state)) {
         return null;
     }

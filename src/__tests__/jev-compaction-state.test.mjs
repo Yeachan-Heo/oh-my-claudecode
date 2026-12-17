@@ -16,7 +16,7 @@ import { afterAll, describe, expect, it } from 'vitest';
 import { archiveSegment } from '../../hooks/jev-compaction.mjs';
 import { maskSecrets } from '../../scripts/lib/jev-mask.mjs';
 import {
-  afterSessionStart, archiveDays, foldRegistry, MISSING_MESSAGE, pastesDays, recordCompactionState, REGISTRY_CHARS, registryBudgets, registryByWindowOn, registryPath, renderRegistry, sweepArchive,
+  afterSessionStart, archiveDays, bindingPath, foldRegistry, MISSING_MESSAGE, pastesDays, recordCompactionState, REGISTRY_CHARS, registryBudgets, registryByWindowOn, registryPath, renderRegistry, sweepArchive,
   sweepPastes,
 } from '../../scripts/lib/jev-compaction-state.mjs';
 import * as writers from '../../scripts/lib/context-text-sanitize.mjs';
@@ -195,6 +195,38 @@ describe('jev-compaction-state: SessionStart', () => {
     expect(afterSessionStart({ session_id: sid, source: 'compact' }, {}, env)).toEqual({});
     expect(logRows(log)).toEqual([expect.objectContaining({ result: 'jev', reduction: 0.5 })]);
     expect(readdirSync(spool)).toEqual([]);
+  });
+
+  it('after a Jev compaction that removed calls or merged traces: adds the registry without the task list', () => {
+    for (const record of [{ result: 'jev', cascade_dropped: 3 }, { result: 'jev', cascade_dropped: 0, series: { installed: true } }, { result: 'jev', checkpoint: { installed: true } }]) {
+      const { env, sid, spool, log } = setup();
+      post(env, sid, 'Write', { file_path: '/repo/a.ts' });
+      post(env, sid, 'TodoWrite', { todos: [{ content: 'A', status: 'in_progress' }] });
+      spoolRecord(spool, sid, record);
+      const out = afterSessionStart({ session_id: sid, source: 'compact' }, {}, env);
+      expect(out.context).toMatch(/^\[OMC: work state from before the compaction/);
+      expect(out.context).toContain('/repo/a.ts');
+      expect(out.context).not.toContain('Open tasks');
+      expect(logRows(log)).toHaveLength(1);
+    }
+  });
+
+  it('after a Jev compaction that removed nothing: adds no context', () => {
+    const { env, sid, spool } = setup();
+    post(env, sid, 'Write', { file_path: '/repo/a.ts' });
+    post(env, sid, 'TodoWrite', { todos: [{ content: 'A', status: 'in_progress' }] });
+    spoolRecord(spool, sid, { result: 'jev', cascade_dropped: 0 });
+    expect(afterSessionStart({ session_id: sid, source: 'compact' }, {}, env)).toEqual({});
+  });
+
+  it('after the built-in summary: adds the registry with the task list', () => {
+    const { env, sid, spool } = setup();
+    post(env, sid, 'Write', { file_path: '/repo/a.ts' });
+    post(env, sid, 'TodoWrite', { todos: [{ content: 'A', status: 'in_progress' }] });
+    spoolRecord(spool, sid, { result: 'fallback' });
+    const { context } = afterSessionStart({ session_id: sid, source: 'compact' }, {}, env);
+    expect(context).toContain('Open tasks: [in progress] A');
+    expect(context).toContain('/repo/a.ts');
   });
 
   it('after the built-in summary (fallback or shadow): adds the registry as context', () => {
@@ -822,5 +854,139 @@ describe('jev-compaction-state: registry limits by window (OMC_JEV_COMPACT_REGIS
     spoolRecord(join(home, '.omc', 'state', 'jev', 'compaction-spool'), sid, { result: 'fallback', reason: 'timeout', window: 1_000_000 });
     const out = JSON.parse(run('session-start.mjs', { session_id: sid, cwd, source: 'compact', hook_event_name: 'SessionStart' }).trim().split('\n').pop());
     expect(out.hookSpecificOutput.additionalContext).toContain('[pending] task 030');
+  });
+});
+
+describe('jev-compaction-state: the owner\'s prohibitions come back after a compaction (OMC_JEV_COMPACT_BINDING)', () => {
+  const HEADER = '[OMC: instructions of the user from before the compaction, word for word; a newer message of the user overrides an older one]';
+  const withBinding = (base) => ({ ...base, OMC_JEV_COMPACT_BINDING: 'active' });
+  // The file the module writes before the summary, and the record it wrote with the same ts.
+  const saveBinding = (env, sid, ts, blocks) => {
+    const path = bindingPath(sid, undefined, env);
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, JSON.stringify({ ts, blocks }));
+    return path;
+  };
+  const fallbackSpool = (spool, sid, ts) => spoolRecord(spool, sid, { ts, result: 'fallback', reason: 'jev_error', window: 1_000_000 });
+
+  it('puts the saved prohibitions after the registry text of the same compaction and removes the file', () => {
+    const { env: base, sid, spool } = setup();
+    const env = withBinding(base);
+    const ts = new Date().toISOString();
+    fallbackSpool(spool, sid, ts);
+    const path = saveBinding(env, sid, ts, [{ row: 1, text: 'Do not commit to main.' }]);
+    const context = afterSessionStart({ session_id: sid, source: 'compact' }, {}, env).context;
+    expect(context).toContain(`${HEADER}\n- (message 2) Do not commit to main.`);
+    expect(existsSync(path)).toBe(false);
+  });
+
+  it('uses the file only when its ts is the record\'s, and removes it either way', () => {
+    const { env: base, sid, spool } = setup();
+    const env = withBinding(base);
+    const ts = new Date().toISOString();
+    fallbackSpool(spool, sid, ts);
+    const path = saveBinding(env, sid, new Date(Date.now() - 60_000).toISOString(), [{ row: 1, text: 'Do not commit to main.' }]);
+    const context = afterSessionStart({ session_id: sid, source: 'compact' }, {}, env).context ?? '';
+    expect(context).not.toContain(HEADER);
+    expect(existsSync(path)).toBe(false);
+  });
+
+  it('gives nothing for a compaction that the module ran itself', () => {
+    const { env: base, sid, spool } = setup();
+    const env = withBinding(base);
+    const ts = new Date().toISOString();
+    spoolRecord(spool, sid, { ts, result: 'jev', window: 1_000_000 });
+    saveBinding(env, sid, ts, [{ row: 1, text: 'Do not commit to main.' }]);
+    const context = afterSessionStart({ session_id: sid, source: 'compact' }, {}, env).context ?? '';
+    expect(context).not.toContain(HEADER);
+  });
+
+  it('keeps the text within 1 500 characters, the newest blocks first and in conversation order', () => {
+    const { env: base, sid, spool } = setup();
+    const env = withBinding(base);
+    const ts = new Date().toISOString();
+    fallbackSpool(spool, sid, ts);
+    const blocks = Array.from({ length: 30 }, (_, k) => ({ row: 2 * k, text: `Never ${String(k).padStart(3, '0')}. ${'w'.repeat(290)}` }));
+    saveBinding(env, sid, ts, blocks);
+    const context = afterSessionStart({ session_id: sid, source: 'compact' }, {}, env).context;
+    const part = context.slice(context.indexOf(HEADER));
+    expect(part.length).toBeLessThanOrEqual(1500);
+    expect(part).toContain('- (message 59) Never 029. ');
+    expect(part).not.toContain('Never 000. ');
+    const numbers = part.split('\n').filter((line) => line.startsWith('- (message ')).map((line) => Number(line.match(/message (\d+)/)[1]));
+    expect(numbers.length).toBeGreaterThan(1);
+    expect(numbers).toEqual([...numbers].sort((a, b) => a - b));
+  });
+
+  it('does nothing without the switch: no text, and the file stays where it is', () => {
+    const { env: base, sid, spool } = setup();
+    const ts = new Date().toISOString();
+    fallbackSpool(spool, sid, ts);
+    const path = saveBinding(base, sid, ts, [{ row: 1, text: 'Do not commit to main.' }]);
+    const context = afterSessionStart({ session_id: sid, source: 'compact' }, {}, base).context ?? '';
+    expect(context).not.toContain(HEADER);
+    expect(existsSync(path)).toBe(true);
+  });
+
+  it('removes a binding file older than seven days at the session startup and keeps a fresh one', () => {
+    const { env: base, sid } = setup();
+    const env = withBinding(base);
+    const old = saveBinding(env, 'sess-old', new Date().toISOString(), [{ row: 1, text: 'Never push.' }]);
+    const fresh = saveBinding(env, 'sess-fresh', new Date().toISOString(), [{ row: 1, text: 'Never push.' }]);
+    const aged = (Date.now() - 8 * 24 * 3600_000) / 1000;
+    utimesSync(old, aged, aged);
+    afterSessionStart({ session_id: sid, source: 'startup' }, {}, env);
+    expect(existsSync(old)).toBe(false);
+    expect(existsSync(fresh)).toBe(true);
+  });
+});
+
+describe('jev-compaction-state: the task list of OMC_TASK_LIST goes to the registry', () => {
+  const LIST = 'mcp__plugin_oh-my-claudecode_t__task_list';
+  const registryLines = (path) => (existsSync(path) ? readFileSync(path, 'utf8').trim().split('\n').map((line) => JSON.parse(line)) : []);
+  const listRecord = { items: [{ content: 'Alpha', status: 'completed' }, { content: 'Gamma', status: 'in_progress', note: 'Writing it.' }] };
+
+  it('a list record adds one tasks event with the open tasks, and the registry shows them', () => {
+    const { env, sid } = setup();
+    recordCompactionState('post', { session_id: sid, tool_name: LIST, tool_input: { done: [2] } }, env, listRecord);
+    expect(registryLines(registryPath(sid, undefined, env))).toEqual([{ t: 'tasks', v: [{ text: 'Gamma', status: 'in_progress' }] }]);
+    expect(renderRegistry(sid, undefined, env)).toContain('Open tasks: [in progress] Gamma');
+  });
+
+  it('a task_list call without its list record writes nothing about the tasks', () => {
+    const { env, sid } = setup();
+    recordCompactionState('post', { session_id: sid, tool_name: LIST, tool_input: { done: [2] } }, env);
+    expect(existsSync(registryPath(sid, undefined, env))).toBe(false);
+  });
+
+  it('PostToolUse adds the open tasks of a list call with the point, and writes no registry without it', () => {
+    for (const enabled of [true, false]) {
+      const { dir, sid } = setup();
+      const home = join(dir, 'home');
+      mkdirSync(home, { recursive: true });
+      execFileSync('git', ['init', '-q'], { cwd: dir });
+      const base = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^(OMC_|TYPESAFE_|CLAUDE|ANTHROPIC_|CODEX|DISABLE_OMC)/i.test(k)));
+      const env = { ...base, HOME: home, USERPROFILE: home, OMC_TASK_LIST: '1', OMC_TASK_LIST_LOG_DIR: join(dir, 'tasks'), OMC_JEV_LOG_DIR: join(dir, 'jev'), ...(enabled ? { OMC_JEV: 'compaction:active', TYPESAFE_API_KEY: 'k' } : {}) };
+      const call = (tool_input, tool_use_id) => execFileSync(NODE, [join(root, 'scripts', 'post-tool-verifier.mjs')], {
+        cwd: dir,
+        input: JSON.stringify({ session_id: sid, cwd: dir, hook_event_name: 'PostToolUse', tool_name: LIST, tool_input, tool_use_id, tool_response: { content: [{ type: 'text', text: 'ok' }] } }),
+        encoding: 'utf8',
+        env,
+        timeout: 60_000,
+        windowsHide: true,
+      });
+      call({ items: [{ content: 'Alpha', status: 'completed' }, { content: 'Beta', status: 'pending' }, { content: 'Gamma', status: 'in_progress', note: 'Writing it.' }] }, 'tu1');
+      const path = registryPath(sid, undefined, env);
+      if (!enabled) {
+        expect(existsSync(path)).toBe(false);
+        continue;
+      }
+      const before = registryLines(path).length;
+      call({ done: [2] }, 'tu2');
+      const lines = registryLines(path);
+      expect(lines).toHaveLength(before + 1);
+      expect(lines.at(-1)).toEqual({ t: 'tasks', v: [{ text: 'Gamma', status: 'in_progress' }] });
+      expect(renderRegistry(sid, undefined, env)).toContain('Open tasks: [in progress] Gamma');
+    }
   });
 });

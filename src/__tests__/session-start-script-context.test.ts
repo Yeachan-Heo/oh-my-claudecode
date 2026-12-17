@@ -1,7 +1,6 @@
 import { describe, expect, it, beforeEach, afterEach } from 'vitest';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { chmodSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync, existsSync, symlinkSync } from 'node:fs';
-import { rm } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -194,10 +193,28 @@ describe('session-start.mjs regression #1386', () => {
   });
 
   afterEach(async () => {
-    // Detached session-start children (for example the update-cache refresh)
-    // can still write under tempDir; retry ENOTEMPTY/EBUSY until they exit.
-    await rm(tempDir, { recursive: true, force: true, maxRetries: 40, retryDelay: 25 });
-  });
+    // Detached session-start helpers (update-cache refresh, cleanup) may still
+    // write under fakeHome briefly. rmSync's maxRetries only retries the final
+    // rmdir after one recursive pass, so an entry a helper recreates during
+    // that pass keeps the directory non-empty for every retry. Re-run the full
+    // removal until the helpers exit, without masking a persistent error.
+    const deadline = Date.now() + 15_000;
+    for (;;) {
+      try {
+        rmSync(tempDir, { recursive: true, force: true });
+        return;
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (
+          (code !== 'ENOTEMPTY' && code !== 'EBUSY' && code !== 'EPERM')
+          || Date.now() >= deadline
+        ) {
+          throw error;
+        }
+        await new Promise(resolve => setTimeout(resolve, 100));
+      }
+    }
+  }, 20_000);
 
   it('does not restore retired ultrawork state', () => {
     writeFileSync(

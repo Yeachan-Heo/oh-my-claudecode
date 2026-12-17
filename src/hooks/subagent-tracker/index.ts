@@ -13,8 +13,11 @@
  */
 
 import {
+  closeSync,
   existsSync,
+  openSync,
   readFileSync,
+  readSync,
   writeFileSync,
   mkdirSync,
   unlinkSync,
@@ -24,10 +27,11 @@ import { dirname, join } from "path";
 import { getOmcRoot, resolveSessionStatePaths } from '../../lib/worktree-paths.js';
 import { resolveSessionId } from '../../lib/session-id.js';
 import { withFileLockSync, lockPathFor } from '../../lib/file-lock.js';
-import { recordAgentStart, recordAgentStop } from './session-replay.js';
+import { recordAgentStart, recordAgentStop, type AgentStopReplayMetadata } from './session-replay.js';
 import { recordMissionAgentStart, recordMissionAgentStop } from '../../hud/mission-board.js';
 import {
   collectWorktreeDirtyEvidence,
+  EVIDENCE_DEADLINE_MS,
   isAbnormalTermination,
   type WorktreeDirtyEvidence,
 } from './worktree-evidence.js';
@@ -53,6 +57,8 @@ export interface SubagentInfo {
   output_summary?: string;
   tool_usage?: ToolUsageEntry[];
   token_usage?: TokenUsage;
+  /** Set on stop when the transcript total is above OMC_SUBAGENT_TOKEN_LIMIT. */
+  token_limit_exceeded?: boolean;
   model?: string;
   synthetic?: boolean;
   telemetry_status?: "unmatched_stop";
@@ -88,7 +94,12 @@ export interface TokenUsage {
   input_tokens: number;
   output_tokens: number;
   cache_read_tokens: number;
+  /** Written by the transcript total; absent on records from older state. */
+  cache_creation_tokens?: number;
   cost_usd: number;
+  /** The total is a lower bound: a budget, size cap or missing usage cut the transcript read short. */
+  partial?: boolean;
+  partial_reason?: "deadline" | "size-cap" | "no-usage-records";
 }
 
 export interface SubagentTrackingState {
@@ -126,6 +137,15 @@ export interface SubagentStopInput {
   output?: string;
   /** @deprecated The SDK does not provide a success field. Use inferred status instead. */
   success?: boolean;
+  /** Transcript of the stopped subagent; its assistant rows carry the token usage. */
+  agent_transcript_path?: string;
+  last_assistant_message?: string;
+  stop_hook_active?: boolean;
+}
+
+export interface SubagentStopOptions {
+  /** Clock in ms (test seam). Defaults to Date.now. */
+  now?: () => number;
 }
 
 export interface HookOutput {
@@ -137,6 +157,7 @@ export interface HookOutput {
     stale_agents?: string[];
   };
   suppressOutput?: boolean;
+  systemMessage?: string;
 }
 
 export interface AgentIntervention {
@@ -164,6 +185,15 @@ const FLUSH_RETRY_BASE_MS = 50;
 const UNTRACKED_NATIVE_FORK_AGENT_TYPE = "untracked-native-fork";
 const UNMATCHED_STOP_TELEMETRY_NOTE =
   "SubagentStop arrived without a matching SubagentStart; native Agent/Task start telemetry was not observed.";
+
+// Budget of the stages that run before the state lock (dirty-worktree evidence, transcript usage),
+// counted from the start of processSubagentStop. The hook is declared at 5 s in hooks/hooks.json;
+// run.cjs stops it 500 ms early on POSIX and 1500 ms early on Windows, and the lock (LOCK_OPTS) and the
+// durable write come after this budget.
+const SUBAGENT_STOP_PRE_LOCK_BUDGET_MS = process.platform === "win32" ? 2500 : 3500;
+const TRANSCRIPT_USAGE_BUDGET_MS = 800;
+const TRANSCRIPT_USAGE_MAX_BYTES = 20 * 1024 * 1024;
+const TRANSCRIPT_READ_CHUNK_BYTES = 64 * 1024;
 
 // Lock options — short timeout for hot-path writes; stale detection generous
 // so healthy writers aren't mistakenly treated as abandoned.
@@ -703,6 +733,7 @@ export function processSubagentStart(input: SubagentStartInput): HookOutput {
           // stop cannot surface stale dirty state/counts that belong to an
           // older lifecycle.
           existingAgent.worktree_evidence = undefined;
+          existingAgent.token_limit_exceeded = undefined;
           state.total_spawned++;
         }
         trackedAgent = existingAgent;
@@ -815,10 +846,151 @@ function reapStaleRunningAgents(
   return reaped;
 }
 
+function usageCount(value: unknown): number {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : 0;
+}
+
+/**
+ * Sum the token usage of a subagent transcript (JSONL). Synchronous and bounded:
+ * the file is read in chunks until it ends, TRANSCRIPT_USAGE_MAX_BYTES is reached,
+ * or budgetMs is spent. An assistant row carries `message.usage`; rows that repeat
+ * a `message.id` (streamed chunks of one response) count once, with the last row.
+ * Rows without a `message.id` count individually. The transcript is written
+ * asynchronously, so the last response may be missing and the sum can be low.
+ * Returns undefined when the file cannot be read.
+ */
+function sumTranscriptUsage(
+  path: string,
+  budgetMs: number,
+  now: () => number,
+): TokenUsage | undefined {
+  const deadline = now() + budgetMs;
+  const byMessage = new Map<string, number[]>();
+  const unkeyed: number[][] = [];
+  let partialReason: TokenUsage["partial_reason"];
+
+  const takeRow = (line: Buffer): void => {
+    let row: { message?: { id?: unknown; usage?: Record<string, unknown> } } | null;
+    try {
+      row = JSON.parse(line.toString("utf8"));
+    } catch {
+      return;
+    }
+    const usage = row?.message?.usage;
+    if (!usage || typeof usage !== "object") return;
+    const bucket = [
+      usageCount(usage.input_tokens),
+      usageCount(usage.output_tokens),
+      usageCount(usage.cache_read_input_tokens),
+      usageCount(usage.cache_creation_input_tokens),
+    ];
+    const id = row?.message?.id;
+    if (typeof id === "string" && id !== "") byMessage.set(id, bucket);
+    else unkeyed.push(bucket);
+  };
+
+  let fd: number;
+  try {
+    fd = openSync(path, "r");
+  } catch {
+    return undefined;
+  }
+  try {
+    const chunk = Buffer.alloc(TRANSCRIPT_READ_CHUNK_BYTES);
+    let pending: Buffer[] = [];
+    let bytesRead = 0;
+    for (;;) {
+      if (now() >= deadline) {
+        partialReason = "deadline";
+        break;
+      }
+      const want = Math.min(chunk.length, TRANSCRIPT_USAGE_MAX_BYTES - bytesRead);
+      if (want <= 0) {
+        // Only a transcript with bytes left beyond the cap is partial.
+        partialReason = readSync(fd, chunk, 0, 1, null) > 0 ? "size-cap" : undefined;
+        break;
+      }
+      const count = readSync(fd, chunk, 0, want, null);
+      if (count === 0) break;
+      bytesRead += count;
+      const data = chunk.subarray(0, count);
+      let start = 0;
+      for (let nl = data.indexOf(0x0a); nl !== -1; nl = data.indexOf(0x0a, start)) {
+        pending.push(Buffer.from(data.subarray(start, nl)));
+        takeRow(Buffer.concat(pending));
+        pending = [];
+        start = nl + 1;
+      }
+      if (start < count) pending.push(Buffer.from(data.subarray(start, count)));
+    }
+    // A line cut off by the deadline or the cap is not a complete row.
+    if (partialReason === undefined && pending.length > 0) takeRow(Buffer.concat(pending));
+  } catch {
+    return undefined;
+  } finally {
+    closeSync(fd);
+  }
+
+  const totals: TokenUsage = {
+    input_tokens: 0,
+    output_tokens: 0,
+    cache_read_tokens: 0,
+    cache_creation_tokens: 0,
+    cost_usd: 0,
+  };
+  const buckets = [...byMessage.values(), ...unkeyed];
+  for (const bucket of buckets) {
+    totals.input_tokens += bucket[0];
+    totals.output_tokens += bucket[1];
+    totals.cache_read_tokens += bucket[2];
+    totals.cache_creation_tokens = (totals.cache_creation_tokens ?? 0) + bucket[3];
+  }
+  const reason = partialReason ?? (buckets.length === 0 ? "no-usage-records" : undefined);
+  if (reason) {
+    totals.partial = true;
+    totals.partial_reason = reason;
+  }
+  return totals;
+}
+
+/** Sum of the four token buckets: the figure OMC_SUBAGENT_TOKEN_LIMIT is compared with. */
+function tokenTotal(usage: TokenUsage): number {
+  return (
+    usage.input_tokens +
+    usage.output_tokens +
+    usage.cache_read_tokens +
+    (usage.cache_creation_tokens ?? 0)
+  );
+}
+
+function replayTokens(usage: TokenUsage): NonNullable<AgentStopReplayMetadata["tokens"]> {
+  return {
+    input_tokens: usage.input_tokens,
+    output_tokens: usage.output_tokens,
+    cache_read_tokens: usage.cache_read_tokens,
+    cache_creation_tokens: usage.cache_creation_tokens ?? 0,
+    total_tokens: tokenTotal(usage),
+    ...(usage.partial ? { partial: true } : {}),
+  };
+}
+
+/** Token limit per SubagentStop; 0 (the default) disables the check. */
+function subagentTokenLimit(): number {
+  const value = Number(process.env.OMC_SUBAGENT_TOKEN_LIMIT);
+  return Number.isFinite(value) && value > 0 ? value : 0;
+}
+
 /**
  * Process SubagentStop event
  */
-export function processSubagentStop(input: SubagentStopInput): HookOutput {
+export function processSubagentStop(
+  input: SubagentStopInput,
+  options: SubagentStopOptions = {},
+): HookOutput {
+  const now = options.now ?? Date.now;
+  // Deadline of the stages before the state lock; every such stage gets the
+  // smaller of its own limit and what is left of this budget.
+  const preLockDeadline = now() + SUBAGENT_STOP_PRE_LOCK_BUDGET_MS;
   const sessionId = resolveSessionId({ context: 'hook', hookPayload: input });
   const writePath = resolveWritePath(input.cwd, sessionId);
   ensureParentDir(writePath);
@@ -835,9 +1007,23 @@ export function processSubagentStop(input: SubagentStopInput): HookOutput {
   let abnormalEvidence: WorktreeDirtyEvidence | undefined;
   if (isAbnormalTermination(input)) {
     try {
-      abnormalEvidence = collectWorktreeDirtyEvidence(input.cwd);
+      abnormalEvidence = collectWorktreeDirtyEvidence(input.cwd, {
+        deadlineMs: Math.min(EVIDENCE_DEADLINE_MS, preLockDeadline - now()),
+      });
     } catch { /* evidence is best-effort; never break the stop hook */ }
   }
+
+  // Token total of the stopped subagent, read from its transcript before the lock.
+  const tokenUsage = input.agent_transcript_path
+    ? sumTranscriptUsage(
+        input.agent_transcript_path,
+        Math.min(TRANSCRIPT_USAGE_BUDGET_MS, preLockDeadline - now()),
+        now,
+      )
+    : undefined;
+  const tokenLimit = subagentTokenLimit();
+  const tokenLimitExceeded =
+    tokenUsage !== undefined && tokenLimit > 0 && tokenTotal(tokenUsage) > tokenLimit;
 
   try {
     return withFileLockSync(lockPath, () => {
@@ -928,6 +1114,16 @@ export function processSubagentStop(input: SubagentStopInput): HookOutput {
         stoppedAgent.worktree_evidence = abnormalEvidence;
       }
 
+      // Token total read before the lock; the record is written with the state.
+      if (stoppedAgent && tokenUsage) {
+        stoppedAgent.token_usage = tokenUsage;
+        stoppedAgent.token_limit_exceeded = tokenLimitExceeded || undefined;
+      }
+      const overLimitMessage =
+        tokenLimitExceeded && tokenUsage && stoppedAgent
+          ? `Subagent ${stoppedAgent.agent_type} used ${tokenUsage.partial ? "at least " : ""}${tokenTotal(tokenUsage)} tokens, over the OMC_SUBAGENT_TOKEN_LIMIT of ${tokenLimit}.`
+          : undefined;
+
       // B3 (#3663): synthetic native-fork stops must increment the replay dirty
       // counter BEFORE the replay write (which is the last statement before the
       // hook returns). If the state write is durable and the replay write
@@ -981,9 +1177,8 @@ export function processSubagentStop(input: SubagentStopInput): HookOutput {
             ? { synthetic: true, telemetry_status: stoppedAgent.telemetry_status, reason: stoppedAgent.telemetry_note }
             : undefined;
           const evidence = stoppedAgent?.worktree_evidence;
-          const stopMetadata = evidence && evidence.kind === "dirty"
+          const dirtyMetadata = evidence && evidence.kind === "dirty"
             ? {
-                ...(baseStopMetadata ?? {}),
                 dirty_worktree: {
                   tracked: evidence.trackedCount,
                   untracked: evidence.untrackedCount,
@@ -992,7 +1187,14 @@ export function processSubagentStop(input: SubagentStopInput): HookOutput {
                   truncated: evidence.truncated,
                 },
               }
-            : baseStopMetadata;
+            : undefined;
+          const tokenMetadata = stoppedAgent?.token_usage
+            ? {
+                tokens: replayTokens(stoppedAgent.token_usage),
+                ...(stoppedAgent.token_limit_exceeded ? { token_limit_exceeded: true } : {}),
+              }
+            : undefined;
+          const stopMetadata = { ...(baseStopMetadata ?? {}), ...dirtyMetadata, ...tokenMetadata };
           recordAgentStop(input.cwd, input.session_id, input.agent_id, agentType, succeeded, stoppedAgent?.duration_ms, stopMetadata);
         } catch { /* best-effort */ }
 
@@ -1013,6 +1215,9 @@ export function processSubagentStop(input: SubagentStopInput): HookOutput {
       // on a synthetic native-fork stop whose dirty worktree is recorded, the
       // replay's dirty counter is incremented BEFORE the hook's fail-open
       // return path, so a slow replay write can never swallow the evidence.
+      if (overLimitMessage) {
+        return { continue: true, systemMessage: overLimitMessage };
+      }
       return {
         continue: true,
         suppressOutput: true,
@@ -1630,6 +1835,9 @@ export function updateTokenUsage(
           agent.token_usage.output_tokens += tokens.output_tokens;
         if (tokens.cache_read_tokens !== undefined)
           agent.token_usage.cache_read_tokens += tokens.cache_read_tokens;
+        if (tokens.cache_creation_tokens !== undefined)
+          agent.token_usage.cache_creation_tokens =
+            (agent.token_usage.cache_creation_tokens ?? 0) + tokens.cache_creation_tokens;
         if (tokens.cost_usd !== undefined) agent.token_usage.cost_usd += tokens.cost_usd;
         writeTrackingState(directory, state, sessionId);
       }
