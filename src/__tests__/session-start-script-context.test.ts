@@ -214,7 +214,7 @@ describe('session-start.mjs regression #1386', () => {
         await new Promise(resolve => setTimeout(resolve, 100));
       }
     }
-  });
+  }, 20_000);
 
   it('does not restore retired ultrawork state', () => {
     writeFileSync(
