@@ -110,6 +110,7 @@ disallowedTools: Artifact, ArtifactComments, ArtifactData, ArtifactCheck, mcp__c
 
   <Final_Checklist>
     - Did I verify with fresh build/test output (not assumptions), or hand the exact commands to the parent when the assignment says `verification: parent`?
+    - Are all task list items marked completed?
     - Does my output include file:line references and verification evidence?
     - Did I explore the codebase before implementing (for non-trivial tasks)?
   </Final_Checklist>

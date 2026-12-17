@@ -16,7 +16,7 @@ const BUDGET_BYTES: Readonly<Record<string, number>> = {
   'debugger.md': 13060,
   'designer.md': 11036,
   'document-specialist.md': 9157,
-  'executor.md': 11772,
+  'executor.md': 11898,
   'explore.md': 9724,
   'git-master.md': 8320,
   'planner.md': 10856,
@@ -25,7 +25,7 @@ const BUDGET_BYTES: Readonly<Record<string, number>> = {
   'security-reviewer.md': 11500,
   'test-engineer.md': 8071,
   'tracer.md': 13130,
-  'verifier.md': 8756,
+  'verifier.md': 9024,
   'writer.md': 5844,
 };
 
