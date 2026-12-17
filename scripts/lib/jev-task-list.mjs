@@ -1,6 +1,6 @@
 /* global process, console, Buffer */
 // Task lists of agents: storage, update semantics and the PostToolUse entry point.
-// Opt-in: the state hooks do nothing unless OMC_TASK_LIST=1 (see scripts/jev-task-list-state.mjs).
+// Opt-in: the hooks do nothing unless OMC_TASK_LIST=1 (see scripts/post-tool-verifier.mjs and scripts/jev-task-list-state.mjs).
 // The list of every agent is what the agent itself sent to a list tool (source of truth: the tool_input of a call that ran, as the
 // PostToolUse hook gets it); nothing here judges the work.
 //   <logdir>/lists/<session_id>/<agent_id|main>.json   the list of one agent (main = the main thread, no agent_id in the hook input)
@@ -919,7 +919,14 @@ export function foldEvents(start, events, key, env, now = Date.now()) {
   let settled = 0;
   while (settled < ordered.length && eventMs(ordered[settled].name) + LATE_EVENT_MS < horizon) settled += 1;
   const toBase = late.length ? ordered : ordered.slice(0, settled);
+  // Two hooks that see one call (post-tool-verifier and jev-task-list-state) write two events for it, without a lock: the fold applies the
+  // first and skips the rest. A call with no tool_use_id is never a repeat. `seen` covers this whole fold, and the last applied call of the base.
+  const seen = new Set(initial?.tool_use_id ? [initial.tool_use_id] : []);
   const step = (state, { event }) => {
+    if (event.tool_use_id) {
+      if (seen.has(event.tool_use_id)) return state;
+      seen.add(event.tool_use_id);
+    }
     const record = applyEvent(state.record, event, key, env, state.broken);
     return record === state.record ? state : { record, broken: false };
   };
