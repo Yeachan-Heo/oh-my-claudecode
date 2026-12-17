@@ -253,6 +253,8 @@ Fires when a subagent completes.
 |--------|------|---------|
 | `subagent-tracker.mjs stop` | Tracks subagent completion | 5s |
 
+When the stop carries `agent_transcript_path`, the hook sums the token usage of the subagent's transcript into `token_usage` (input, output, cache read, cache creation), keeping the last row of a repeated `message.id`. The read is bounded: 800 ms and 20 MB at most, and the stages before the state lock end within 3.5 s of the start of the hook (2.5 s on Windows). A cut-off read or a transcript without usage records is marked `partial`; the transcript is written asynchronously, so the total can miss the last response. `OMC_SUBAGENT_TOKEN_LIMIT` (default unset, check off) sets a limit on that total: above it the agent is marked `token_limit_exceeded`, the hook returns a `systemMessage`, and `trace_summary` lists the agent. The token total is also written to the replay as `tokens`.
+
 With `OMC_JEV_POOL=1`, `subagent-tracker.mjs stop` also releases the agent-pool reservation of the stopped agent: the alive one that carries its `agent_id`, else the oldest alive one of the session that has no `agent_id` recorded, else the oldest alive one, else the oldest pending one; also when the tracker is skipped.
 
 ### PreCompact
