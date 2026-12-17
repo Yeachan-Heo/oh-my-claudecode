@@ -23,5 +23,4 @@ export const HOOK_EVENTS = [
     'PreCompact',
     'Stop',
     'SessionEnd',
-    'InstructionsLoaded',
 ];
