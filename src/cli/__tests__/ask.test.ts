@@ -1519,6 +1519,211 @@ describe('run-provider-advisor script contract', () => {
   });
 });
 
+describe('omc ask read-only mode (per call, --read-only)', () => {
+  function writeArgvEchoStub(dir: string): string {
+    const stubPath = join(dir, 'argv-echo-stub.js');
+    writeFileSync(stubPath, 'process.stdout.write(JSON.stringify(process.argv.slice(2)));\n', 'utf8');
+    return stubPath;
+  }
+
+  it('parses --read-only before the prompt and leaves args unchanged without it', () => {
+    expect(parseAskArgs(['codex', '--read-only', 'review', 'this'])).toEqual({
+      provider: 'codex', prompt: 'review this', readOnly: true,
+    });
+    expect(parseAskArgs(['codex', 'review', 'this'])).toEqual({ provider: 'codex', prompt: 'review this' });
+    expect(parseAskArgs(['codex', 'review', 'this'])).not.toHaveProperty('readOnly');
+  });
+
+  it('forwards --read-only to the advisor as the first argument, only when given', () => {
+    const wd = mkdtempSync(join(tmpdir(), 'omc-ask-readonly-forward-'));
+    try {
+      const stubPath = writeArgvEchoStub(wd);
+      const withFlag = runCli(['ask', 'codex', '--read-only', 'review this'], wd, { OMC_ASK_ADVISOR_SCRIPT: stubPath });
+      expect(withFlag.status).toBe(0);
+      expect(JSON.parse(withFlag.stdout)).toEqual(['--read-only', 'codex', 'review this']);
+
+      const withoutFlag = runCli(['ask', 'codex', 'review this'], wd, { OMC_ASK_ADVISOR_SCRIPT: stubPath });
+      expect(withoutFlag.status).toBe(0);
+      expect(JSON.parse(withoutFlag.stdout)).toEqual(['codex', 'review this']);
+    } finally {
+      rmSync(wd, { recursive: true, force: true });
+    }
+  });
+
+  it('runs codex read-only with --sandbox read-only instead of bypassing the sandbox', () => {
+    const wd = mkdtempSync(join(tmpdir(), 'omc-ask-codex-readonly-'));
+    try {
+      const capturePath = join(wd, 'spawn-sync-calls.json');
+      const preludePath = writeSpawnSyncCapturePreludeNative(wd);
+      const result = runAdvisorScriptWithPrelude(
+        preludePath,
+        ['--read-only', 'codex', 'review this'],
+        wd,
+        { SPAWN_CAPTURE_PATH: capturePath },
+      );
+      expect(result.status).toBe(0);
+
+      const calls = JSON.parse(readFileSync(capturePath, 'utf8')) as Array<{ command: string; args: string[] }>;
+      expect(calls[1]).toMatchObject({
+        command: 'codex',
+        args: ['exec', '--sandbox', 'read-only', 'review this'],
+      });
+      expect(calls[1].args).not.toContain('--dangerously-bypass-approvals-and-sandbox');
+    } finally {
+      rmSync(wd, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps codex args unchanged without --read-only', () => {
+    const wd = mkdtempSync(join(tmpdir(), 'omc-ask-codex-noreadonly-'));
+    try {
+      const capturePath = join(wd, 'spawn-sync-calls.json');
+      const preludePath = writeSpawnSyncCapturePreludeNative(wd);
+      const result = runAdvisorScriptWithPrelude(
+        preludePath,
+        ['codex', 'review this'],
+        wd,
+        { SPAWN_CAPTURE_PATH: capturePath },
+      );
+      expect(result.status).toBe(0);
+
+      const calls = JSON.parse(readFileSync(capturePath, 'utf8')) as Array<{ command: string; args: string[] }>;
+      expect(calls[1]).toMatchObject({
+        command: 'codex',
+        args: ['exec', '--dangerously-bypass-approvals-and-sandbox', 'review this'],
+      });
+    } finally {
+      rmSync(wd, { recursive: true, force: true });
+    }
+  });
+
+  it('pipes a multiline codex read-only prompt over stdin with the read-only sandbox', () => {
+    const wd = mkdtempSync(join(tmpdir(), 'omc-ask-codex-readonly-stdin-'));
+    const multilinePrompt = 'line one\nline two';
+    try {
+      const capturePath = join(wd, 'spawn-sync-calls.json');
+      const preludePath = writeSpawnSyncCapturePreludeNative(wd);
+      const result = runAdvisorScriptWithPrelude(
+        preludePath,
+        ['--read-only', 'codex', multilinePrompt],
+        wd,
+        { SPAWN_CAPTURE_PATH: capturePath },
+      );
+      expect(result.status).toBe(0);
+
+      const calls = JSON.parse(readFileSync(capturePath, 'utf8')) as Array<{
+        command: string;
+        args: string[];
+        options: { input: string | null };
+      }>;
+      expect(calls[1]).toMatchObject({
+        command: 'codex',
+        args: ['exec', '--sandbox', 'read-only', '-'],
+        options: { input: multilinePrompt },
+      });
+    } finally {
+      rmSync(wd, { recursive: true, force: true });
+    }
+  });
+
+  it('runs gemini read-only with --approval-mode plan instead of --yolo', () => {
+    const wd = mkdtempSync(join(tmpdir(), 'omc-ask-gemini-readonly-'));
+    try {
+      const capturePath = join(wd, 'spawn-sync-calls.json');
+      const preludePath = writeSpawnSyncCapturePreludeNative(wd);
+      const result = runAdvisorScriptWithPrelude(
+        preludePath,
+        ['--read-only', 'gemini', 'review this'],
+        wd,
+        { SPAWN_CAPTURE_PATH: capturePath },
+      );
+      expect(result.status).toBe(0);
+
+      const calls = JSON.parse(readFileSync(capturePath, 'utf8')) as Array<{ command: string; args: string[] }>;
+      expect(calls[1]).toMatchObject({
+        command: 'gemini',
+        args: ['-p', 'review this', '--approval-mode', 'plan'],
+      });
+    } finally {
+      rmSync(wd, { recursive: true, force: true });
+    }
+  });
+
+  it('runs claude read-only with plan permission mode and read-only tools, prompt before the variadic --tools', () => {
+    const wd = mkdtempSync(join(tmpdir(), 'omc-ask-claude-readonly-'));
+    try {
+      const capturePath = join(wd, 'spawn-sync-calls.json');
+      const preludePath = writeSpawnSyncCapturePreludeNative(wd);
+      const result = runAdvisorScriptWithPrelude(
+        preludePath,
+        ['--read-only', 'claude', 'review this'],
+        wd,
+        { SPAWN_CAPTURE_PATH: capturePath },
+      );
+      expect(result.status).toBe(0);
+
+      const calls = JSON.parse(readFileSync(capturePath, 'utf8')) as Array<{ command: string; args: string[] }>;
+      expect(calls[1]).toMatchObject({
+        command: 'claude',
+        args: ['-p', 'review this', '--permission-mode', 'plan', '--tools', 'Read,Grep,Glob'],
+      });
+    } finally {
+      rmSync(wd, { recursive: true, force: true });
+    }
+  });
+
+  it('pipes a multiline claude read-only prompt over stdin with the same read-only options', () => {
+    const wd = mkdtempSync(join(tmpdir(), 'omc-ask-claude-readonly-stdin-'));
+    const multilinePrompt = 'line one\nline two';
+    try {
+      const capturePath = join(wd, 'spawn-sync-calls.json');
+      const preludePath = writeSpawnSyncCapturePreludeNative(wd);
+      const result = runAdvisorScriptWithPrelude(
+        preludePath,
+        ['--read-only', 'claude', multilinePrompt],
+        wd,
+        { SPAWN_CAPTURE_PATH: capturePath },
+      );
+      expect(result.status).toBe(0);
+
+      const calls = JSON.parse(readFileSync(capturePath, 'utf8')) as Array<{
+        command: string;
+        args: string[];
+        options: { input: string | null };
+      }>;
+      expect(calls[1]).toMatchObject({
+        command: 'claude',
+        args: ['-p', '--permission-mode', 'plan', '--tools', 'Read,Grep,Glob'],
+        options: { input: multilinePrompt },
+      });
+    } finally {
+      rmSync(wd, { recursive: true, force: true });
+    }
+  });
+
+  it('fails a provider without a read-only mode before launching it', () => {
+    const wd = mkdtempSync(join(tmpdir(), 'omc-ask-grok-readonly-'));
+    try {
+      const capturePath = join(wd, 'spawn-sync-calls.json');
+      const preludePath = writeSpawnSyncCapturePreludeNative(wd);
+      const result = runAdvisorScriptWithPrelude(
+        preludePath,
+        ['--read-only', 'grok', 'review this'],
+        wd,
+        { SPAWN_CAPTURE_PATH: capturePath },
+      );
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain('--read-only is not supported for grok');
+      expect(result.stderr).toContain('supported providers: claude, codex, gemini');
+
+      const calls = JSON.parse(readFileSync(capturePath, 'utf8')) as Array<{ args: string[] }>;
+      expect(calls.some((call) => call.args.includes('--always-approve'))).toBe(false);
+    } finally {
+      rmSync(wd, { recursive: true, force: true });
+    }
+  });
+});
+
 describe('resolveAskAdvisorScriptPath', () => {
   it('resolves canonical env and supports package-root relative paths', () => {
     const packageRoot = '/tmp/pkg-root';
