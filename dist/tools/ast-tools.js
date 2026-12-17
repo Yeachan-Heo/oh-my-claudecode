@@ -12,6 +12,7 @@ import { join, extname, resolve, normalize, relative, isAbsolute } from "path";
 import { createRequire } from "module";
 import { probeGitTopLevel } from "../lib/worktree-paths.js";
 import { isToolPathRestricted } from "../lib/security-config.js";
+import { safeRealpath } from "../lib/safe-realpath.js";
 // Dynamic import for @ast-grep/napi
 // Graceful degradation: if the module is not available (e.g., in bundled/plugin context),
 // tools will return a helpful error message instead of crashing
@@ -76,6 +77,24 @@ export function validateToolPath(inputPath) {
     const rel = relative(normalizedRoot, normalizedPath);
     if (rel.startsWith("..") || isAbsolute(rel)) {
         throw new Error(`Path restricted: '${inputPath}' is outside the project root '${projectRoot}'. ` +
+            `Disable via security.restrictToolPaths in .claude/omc.jsonc or unset OMC_SECURITY.`);
+    }
+    // The lexical check does not follow symlinks. Compare real paths as well, so a
+    // link under the root cannot reach a file outside it. A path that cannot be
+    // resolved (for example a dangling link) is refused.
+    let realRoot;
+    let realPath;
+    try {
+        realRoot = safeRealpath(normalizedRoot, { strict: true });
+        realPath = safeRealpath(normalizedPath, { strict: true });
+    }
+    catch (error) {
+        throw new Error(`Path restricted: '${inputPath}' cannot be resolved (${error.message}). ` +
+            `Disable via security.restrictToolPaths in .claude/omc.jsonc or unset OMC_SECURITY.`);
+    }
+    const realRel = relative(realRoot, realPath);
+    if (realRel.startsWith("..") || isAbsolute(realRel)) {
+        throw new Error(`Path restricted: '${inputPath}' resolves outside the project root '${projectRoot}'. ` +
             `Disable via security.restrictToolPaths in .claude/omc.jsonc or unset OMC_SECURITY.`);
     }
     return resolved;
