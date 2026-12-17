@@ -20,7 +20,8 @@
  * 3. After a compaction (SessionStart, source `compact`) the newest unclaimed module record of the
  *    session explains it. When the record says the built-in summary ran (fallback, shadow) or there is
  *    no record (`module_missing`), the registry goes to the model as additional context (at most
- *    REGISTRY_CHARS characters); after a Jev compaction the messages stayed verbatim, so it is left
+ *    REGISTRY_CHARS characters). After a Jev compaction the messages stayed verbatim, so the registry goes in only when that
+ *    compaction removed something (see removedAfterJev), and then without the open tasks, which stay in the conversation.
  *    out. MISSING_TO_NOTIFY `module_missing` within a day give one systemMessage. With
  *    OMC_JEV_COMPACT_REGISTRY_BY_WINDOW=1 the limits of that text (characters, changed files, git
  *    lines, tasks) are multiplied by window / REFERENCE_WINDOW, `window` being that of the claimed
@@ -264,19 +265,25 @@ export function foldRegistry(sessionId, agentId, env = process.env, budgets = RE
 
 const STATUS_LABEL = { in_progress: 'in progress', pending: 'pending' };
 
-/** The registry as text for the model, at most `budgets.chars` characters (REGISTRY_CHARS by default); '' when there is nothing to say. */
-export function renderRegistry(sessionId, agentId, env = process.env, writers, budgets = REFERENCE_BUDGETS) {
+/**
+ * The registry as text for the model, at most `budgets.chars` characters (REGISTRY_CHARS by default); '' when there is nothing to say.
+ * `options.afterJev`: the text follows a Jev compaction that removed something, so the open tasks are left out (see afterSessionStart).
+ */
+export function renderRegistry(sessionId, agentId, env = process.env, writers, budgets = REFERENCE_BUDGETS, options = {}) {
   const reg = foldRegistry(sessionId, agentId, env, budgets);
   if (!reg) return '';
   const lines = [];
-  if (reg.tasks.length) lines.push('Open tasks: ' + reg.tasks.map((x) => `[${STATUS_LABEL[x.status] || x.status || '?'}] ${x.text}`).join('; '));
+  // After a Jev compaction (options.afterJev) the tasks stay in the conversation, so they are not written again.
+  if (reg.tasks.length && !options.afterJev) lines.push('Open tasks: ' + reg.tasks.map((x) => `[${STATUS_LABEL[x.status] || x.status || '?'}] ${x.text}`).join('; '));
   if (reg.error) lines.push(`Last tool error with no later successful call of the same: ${reg.error.tool}(${reg.error.input}): ${reg.error.text}`);
   if (reg.git.length) lines.push('Recent git changes: ' + reg.git.join(' | '));
   // With the cleaning writers of the SessionStart hook a changed file is written exactly (escaped, not cleaned), and a text over
   // the limit is cut by whole lines.
   const files = writers ? reg.files.map((file) => writers.escapeIdentifier(file, 250)) : [...reg.files];
   if (!lines.length && !files.length) return '';
-  const head = '[OMC: work state from before the compaction that the summary may have left out]';
+  const head = options.afterJev
+    ? '[OMC: work state from before the compaction; the calls that changed these files were removed from the conversation]'
+    : '[OMC: work state from before the compaction that the summary may have left out]';
   let text;
   for (;;) { // drop the oldest changed files first until the text fits
     const fileLine = files.length ? [`Changed files (newest last): ${files.join('; ')}`] : [];
@@ -533,6 +540,9 @@ function takeBinding(sessionId, record, env) {
   return saved && saved.ts === record.ts ? renderBinding(saved.blocks) : '';
 }
 
+// A Jev compaction that cut calls from the conversation (cascade_dropped), merged traces (series) or left a checkpoint: the files those calls changed are then named only by the registry.
+const removedAfterJev = (record) => record.cascade_dropped > 0 || Boolean(record.series?.installed) || Boolean(record.checkpoint?.installed);
+
 /**
  * SessionStart: move the session's module records to compaction.jsonl; after a compaction return
  * {context?, systemMessage?} for the hook output. `logDir` is the Jev log directory of the session's
@@ -564,9 +574,9 @@ export function afterSessionStart(data, { logDir, writers } = {}, env = process.
         rows.push({ ts: new Date(now).toISOString(), point: POINT, event: 'module_missing', session_id: sessionId, agent_id: data.agent_id ?? null, agent_type: data.agent_type ?? null });
         if (noteMissing(stateDir, now)) out.systemMessage = MISSING_MESSAGE;
       }
-      if (!claimed || claimed.record.result !== 'jev') {
+      if (!claimed || claimed.record.result !== 'jev' || removedAfterJev(claimed.record)) {
         const budgets = registryByWindowOn(env) && claimed ? registryBudgets(claimed.record.window) : undefined;
-        const text = renderRegistry(sessionId, agent, env, writers, budgets);
+        const text = renderRegistry(sessionId, agent, env, writers, budgets, { afterJev: claimed?.record.result === 'jev' });
         // The owner's prohibitions go after the registry text, in the same context, after an empty line.
         const binding = claimed && bindingOn(env) ? takeBinding(sessionId, claimed.record, env) : '';
         const context = [text, binding].filter(Boolean).join('\n\n');

@@ -197,6 +197,38 @@ describe('jev-compaction-state: SessionStart', () => {
     expect(readdirSync(spool)).toEqual([]);
   });
 
+  it('after a Jev compaction that removed calls or merged traces: adds the registry without the task list', () => {
+    for (const record of [{ result: 'jev', cascade_dropped: 3 }, { result: 'jev', cascade_dropped: 0, series: { installed: true } }, { result: 'jev', checkpoint: { installed: true } }]) {
+      const { env, sid, spool, log } = setup();
+      post(env, sid, 'Write', { file_path: '/repo/a.ts' });
+      post(env, sid, 'TodoWrite', { todos: [{ content: 'A', status: 'in_progress' }] });
+      spoolRecord(spool, sid, record);
+      const out = afterSessionStart({ session_id: sid, source: 'compact' }, {}, env);
+      expect(out.context).toMatch(/^\[OMC: work state from before the compaction/);
+      expect(out.context).toContain('/repo/a.ts');
+      expect(out.context).not.toContain('Open tasks');
+      expect(logRows(log)).toHaveLength(1);
+    }
+  });
+
+  it('after a Jev compaction that removed nothing: adds no context', () => {
+    const { env, sid, spool } = setup();
+    post(env, sid, 'Write', { file_path: '/repo/a.ts' });
+    post(env, sid, 'TodoWrite', { todos: [{ content: 'A', status: 'in_progress' }] });
+    spoolRecord(spool, sid, { result: 'jev', cascade_dropped: 0 });
+    expect(afterSessionStart({ session_id: sid, source: 'compact' }, {}, env)).toEqual({});
+  });
+
+  it('after the built-in summary: adds the registry with the task list', () => {
+    const { env, sid, spool } = setup();
+    post(env, sid, 'Write', { file_path: '/repo/a.ts' });
+    post(env, sid, 'TodoWrite', { todos: [{ content: 'A', status: 'in_progress' }] });
+    spoolRecord(spool, sid, { result: 'fallback' });
+    const { context } = afterSessionStart({ session_id: sid, source: 'compact' }, {}, env);
+    expect(context).toContain('Open tasks: [in progress] A');
+    expect(context).toContain('/repo/a.ts');
+  });
+
   it('after the built-in summary (fallback or shadow): adds the registry as context', () => {
     for (const record of [{ result: 'fallback', reason: 'jev_error' }, { result: 'shadow', mode: 'shadow' }]) {
       const { env, sid, spool, log } = setup();
