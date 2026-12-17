@@ -56,6 +56,21 @@ export function readCloseout(path: string): RalphCloseout | null {
   }
 }
 
+function markSiblingStateInactive(closeoutFile: string, now: Date): void {
+  try {
+    const statePath = join(closeoutFile, '..', 'ralph-state.json');
+    if (!fs.existsSync(statePath)) return;
+    const parsed: unknown = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return;
+    const state = parsed as Record<string, unknown>;
+    if (state.active !== true) return;
+    const updated = { ...state, active: false, completed_at: now.toISOString() };
+    fs.writeFileSync(statePath, `${JSON.stringify(updated, null, 2)}\n`, 'utf8');
+  } catch {
+    // Best-effort: the closeout record itself is still valid.
+  }
+}
+
 export function writeCloseout(
   path: string,
   record: Omit<RalphCloseout, 'version' | 'recordedAt'>,
@@ -65,10 +80,11 @@ export function writeCloseout(
     fs.mkdirSync(join(path, '..'), { recursive: true });
     const payload: RalphCloseout = { version: 1, ...record, recordedAt: now.toISOString() };
     fs.writeFileSync(path, `${JSON.stringify(payload, null, 2)}\n`, 'utf8');
-    return true;
   } catch {
     return false;
   }
+  markSiblingStateInactive(path, now);
+  return true;
 }
 
 /**

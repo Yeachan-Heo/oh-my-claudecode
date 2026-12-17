@@ -95,4 +95,93 @@ describe('ralph closeout record', () => {
     expect(stored.criteriaRevision).toBe(revision);
     expect(existsSync(path)).toBe(true);
   });
+
+  it('marks an active sibling ralph state inactive and preserves its other fields', () => {
+    const root = tempRoot();
+    const sessionDir = join(root, 'state', 'sessions', 'session-g');
+    mkdirSync(sessionDir, { recursive: true });
+    const statePath = join(sessionDir, 'ralph-state.json');
+    writeFileSync(statePath, JSON.stringify({
+      active: true,
+      session_id: 'session-g',
+      project_path: '/repo',
+      prompt: 'finish the task',
+      iteration: 2,
+      max_iterations: 10,
+    }));
+    const now = new Date('2026-11-03T12:34:56.000Z');
+
+    expect(writeCloseout(closeoutPath(root, 'session-g'), {
+      sessionId: 'session-g',
+      deslop: 'completed',
+      criteriaRevision: 'sha256:abc',
+    }, now)).toBe(true);
+
+    const stored = JSON.parse(readFileSync(statePath, 'utf8'));
+    expect(stored).toMatchObject({
+      active: false,
+      completed_at: '2026-11-03T12:34:56.000Z',
+      session_id: 'session-g',
+      project_path: '/repo',
+      prompt: 'finish the task',
+      iteration: 2,
+      max_iterations: 10,
+    });
+  });
+
+  it('does not create a sibling ralph state file when none exists', () => {
+    const root = tempRoot();
+    const sessionDir = join(root, 'state', 'sessions', 'session-h');
+
+    expect(writeCloseout(closeoutPath(root, 'session-h'), {
+      sessionId: 'session-h',
+      deslop: 'skipped',
+      criteriaRevision: 'sha256:abc',
+    })).toBe(true);
+
+    expect(existsSync(join(sessionDir, 'ralph-closeout.json'))).toBe(true);
+    expect(existsSync(join(sessionDir, 'ralph-state.json'))).toBe(false);
+  });
+
+  it('leaves an inactive sibling ralph state untouched and is idempotent', () => {
+    const root = tempRoot();
+    const sessionDir = join(root, 'state', 'sessions', 'session-i');
+    mkdirSync(sessionDir, { recursive: true });
+    const statePath = join(sessionDir, 'ralph-state.json');
+    const original = `${JSON.stringify({
+      active: false,
+      completed_at: '2026-11-01T00:00:00.000Z',
+      session_id: 'session-i',
+    }, null, 2)}\n`;
+    writeFileSync(statePath, original);
+    const path = closeoutPath(root, 'session-i');
+
+    expect(writeCloseout(path, { sessionId: 'session-i', deslop: 'completed', criteriaRevision: 'sha256:one' }, new Date('2026-11-03T00:00:00.000Z'))).toBe(true);
+    expect(readFileSync(statePath, 'utf8')).toBe(original);
+
+    writeFileSync(statePath, JSON.stringify({ active: true, session_id: 'session-i' }));
+    expect(writeCloseout(path, { sessionId: 'session-i', deslop: 'completed', criteriaRevision: 'sha256:two' }, new Date('2026-11-03T01:00:00.000Z'))).toBe(true);
+    const first = JSON.parse(readFileSync(statePath, 'utf8'));
+    expect(first.active).toBe(false);
+    expect(first.completed_at).toBe('2026-11-03T01:00:00.000Z');
+
+    expect(writeCloseout(path, { sessionId: 'session-i', deslop: 'completed', criteriaRevision: 'sha256:three' }, new Date('2026-11-03T02:00:00.000Z'))).toBe(true);
+    expect(JSON.parse(readFileSync(statePath, 'utf8'))).toEqual(first);
+  });
+
+  it('still records closeout when the sibling ralph state is unreadable', () => {
+    const root = tempRoot();
+    const sessionDir = join(root, 'state', 'sessions', 'session-j');
+    mkdirSync(sessionDir, { recursive: true });
+    const statePath = join(sessionDir, 'ralph-state.json');
+    writeFileSync(statePath, '{not json');
+
+    expect(writeCloseout(closeoutPath(root, 'session-j'), {
+      sessionId: 'session-j',
+      deslop: 'completed',
+      criteriaRevision: 'sha256:abc',
+    })).toBe(true);
+    expect(readCloseout(closeoutPath(root, 'session-j'))?.deslop).toBe('completed');
+    expect(readFileSync(statePath, 'utf8')).toBe('{not json');
+  });
 });
