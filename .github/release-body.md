@@ -1,47 +1,51 @@
-# oh-my-claudecode v5.11.0: keep prohibitions through, show the agent, keep the tail
+# oh-my-claudecode v5.12.0: add the inline, let parallel executors, add tools allowlist
 
 ## Release Notes
 
-Release with **12 new features**, **5 bug fixes** across **18 merged PRs**.
+Release with **7 new features**, **1 security improvement**, **3 bug fixes** across **15 merged PRs**.
 
 ### Highlights
 
-- **feat(jev-compaction): keep prohibitions through the host summary** (#5547)
-- **feat(hud): show the agent task list when the transcript has no todos** (#5559)
-- **feat(jev): keep the tail of short copies of shell results and errors** (#5581)
-- **feat(task-list): open tasks go back into the context after compact and resume** (#5560)
-- **feat(memory): add write-quality rules and remember-negative-claim eval** (#5566)
+- **feat(jev-compaction): add the inline binding row behind a default-off constant** (#5583)
+- **feat(agents): let parallel executors hand build and test runs to the parent** (#5579)
+- **feat(agents): add tools allowlist to read-only agents** (#5575)
+- **feat(ralph): reuse verify results for an unchanged tree behind OMC_RALPH_VERIFY_REUSE** (#5572)
+- **feat(subagent-tracker): count subagent transcript tokens at stop** (#5570)
+- **fix(security): project omc.jsonc can only tighten user security settings** (#5587)
 
 ### New Features
 
-- **feat(jev-compaction): keep prohibitions through the host summary** (#5547)
-- **feat(hud): show the agent task list when the transcript has no todos** (#5559)
-- **feat(jev): keep the tail of short copies of shell results and errors** (#5581)
-- **feat(task-list): open tasks go back into the context after compact and resume** (#5560)
-- **feat(memory): add write-quality rules and remember-negative-claim eval** (#5566)
-- **feat(jev): record calls that repeat a result cut by compaction** (#5564)
-- **feat(ask): add per-call --read-only mode for codex, gemini and claude** (#5562)
-- **feat(evals): add plugin eval suite for skill triggering** (#5561)
-- **feat(jev): keep marked owner blocks word for word behind a switch** (#5546)
-- **feat(jev): add error digest to compaction traces (default off)** (#5544)
-- **feat(jev): task state for compaction scoring requests behind OMC_JEV_COMPACT_TASK_STATE** (#5542)
-- **feat(task-list): save list calls from the PostToolUse verifier under OMC_TASK_LIST** (#5548)
+- **feat(jev-compaction): add the inline binding row behind a default-off constant** (#5583)
+- **feat(agents): let parallel executors hand build and test runs to the parent** (#5579)
+- **feat(agents): add tools allowlist to read-only agents** (#5575)
+- **feat(ralph): reuse verify results for an unchanged tree behind OMC_RALPH_VERIFY_REUSE** (#5572)
+- **feat(subagent-tracker): count subagent transcript tokens at stop** (#5570)
+- **feat(skills): flag suspicious autoresearch iterations** (#5577)
+- **feat(jev): trace superseded stop-hook rows behind OMC_JEV_COMPACT_HOOK_ROWS** (#5582)
+
+### Security & Hardening
+
+- **fix(security): project omc.jsonc can only tighten user security settings** (#5587)
 
 ### Bug Fixes
 
-- **fix(prompts): name the task_list tool in the executor and orchestrator prompts** (#5565)
-- **fix(project-memory): key project memory by directory outside git** (#5563)
-- **fix(tools): resolve symlinks before checking the tool path root** (#5549)
-- **fix(jev): keep the work-state registry after compactions that removed calls** (#5545)
-- **fix(compaction): keep task_list calls with the task list** (#5543)
+- **fix(agents): restore the executor task list step and update prompt budgets** (#5588)
+- **fix(tools): report and refuse unsafe ast_grep_replace writes** (#5573)
+- **fix(ultragoal): name the status output as the aggregate /goal completion proof** (#5569)
+
+### Refactoring
+
+- **refactor(agents): cap agent prompt size and drop motivational prose** (#5580)
+- **refactor(skills): split deep-interview into core and helper files** (#5567)
 
 ### Documentation
 
-- **docs(readme): add Star History rank and trending badges** (#5538)
+- **docs(skills): move rarely used omc-doctor and team sections out of SKILL.md** (#5576)
+- **docs(skills): add re-review round rules to plan, ralplan and ultragoal** (#5568)
 
 ### Stats
 
-- **18 PRs merged** | **12 new features** | **5 bug fixes** | **0 security/hardening improvements** | **0 other changes**
+- **15 PRs merged** | **7 new features** | **3 bug fixes** | **1 security/hardening improvement** | **0 other changes**
 
 ### Install / Update
 
@@ -50,7 +54,7 @@ The npm CLI and the Claude Code marketplace/plugin are separate install tracks, 
 **CLI / runtime:**
 
 ```bash
-npm install -g oh-my-claude-sisyphus@5.11.0
+npm install -g oh-my-claude-sisyphus@5.12.0
 ```
 
 **Claude Code plugin:**
@@ -59,7 +63,7 @@ npm install -g oh-my-claude-sisyphus@5.11.0
 /plugin marketplace update omc
 ```
 
-**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-claudecode/compare/v5.10.0...v5.11.0
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-claudecode/compare/v5.11.0...v5.12.0
 
 ## Contributors
 
