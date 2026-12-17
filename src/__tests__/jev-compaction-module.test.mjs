@@ -2983,6 +2983,8 @@ describe('jev-compaction module: settings fallback for the options of the stages
     ['OMC_JEV_COMPACT_BLOCKS', 'active', (c) => c.blocks, 'active', 'off'],
     ['OMC_JEV_COMPACT_VERDICTS', 'off', (c) => c.verdicts, 'off', 'active'],
     ['OMC_JEV_COMPACT_BLOCK_QUESTIONS', 'shared', (c) => c.blockQuestions, 'shared', 'full'],
+    ['OMC_JEV_COMPACT_BINDING', 'active', (c) => c.binding, true, false],
+    ['OMC_JEV_COMPACT_BINDING_MARKERS', 'nigdy,nie wolno', (c) => c.bindingMarkers, ['nigdy', 'nie wolno'], ['do not', "don't", 'don\u2019t', 'never', 'must not']],
     ['OMC_JEV_COMPACT_WINDOW_CHARS', '9000', (c) => c.windowChars, 9000, undefined],
     ['OMC_JEV_COMPACT_MAX_PARALLEL', '2', (c) => c.maxParallel, 2, 0],
     ['OMC_JEV_COMPACT_BLOCK_RETRY_MS', '123000', (c) => c.blockRetryMs, 123000, 600000],
@@ -2991,15 +2993,15 @@ describe('jev-compaction module: settings fallback for the options of the stages
     ['OMC_JEV_COMPACT_JEV_STAGES', 'active', (c) => c.jevStages, true, false],
     ['OMC_JEV_COMPACT_OWNER_LAST', 'active', (c) => c.ownerLast, true, false],
     ['OMC_JEV_COMPACT_ARCHIVE', 'active', (c) => c.archive, 'active', 'off'],
+    ['OMC_JEV_COMPACT_ERROR_DIGEST', '1', (c) => c.errorDigest, true, false],
     ['OMC_JEV_COMPACT_JEV_USAGE', '1', (c) => c.jevUsage, true, false],
     ['OMC_JEV_COMPACT_TAIL_BY_LOOP', 'active', (c) => c.tailByLoop, true, false],
+    ['OMC_JEV_COMPACT_TASK_STATE', '1', (c) => c.taskState, true, false],
     ['OMC_JEV_COMPACT_HOST_ATTACHMENTS', '1', (c) => c.hostAttachments, true, false],
     ['OMC_JEV_COMPACT_OWNER_TAIL', 'active', (c) => c.ownerTail, true, false],
     ['OMC_JEV_COMPACT_OWNER_TAIL_CROSS_SESSION', 'on', (c) => c.ownerTailCrossSession, 'on', 'fallback'],
     ['OMC_JEV_COMPACT_OWNER_TAIL_AGENTS', 'active', (c) => c.ownerTailAgents, true, false],
     ['OMC_JEV_COMPACT_OWNER_TAIL_OVERFLOW', 'keep', (c) => c.ownerTailOverflow, 'keep', 'revert'],
-    ['OMC_JEV_COMPACT_BINDING', 'active', (c) => c.binding, true, false],
-    ['OMC_JEV_COMPACT_BINDING_MARKERS', 'nigdy', (c) => c.bindingMarkers, ['nigdy'], ['do not', "don't", 'don\u2019t', 'never', 'must not']],
   ];
   // The keys readConfig read before those options (the other keys of its environment table).
   const READ_BEFORE = ['OMC_JEV', 'TYPESAFE_API_KEY', 'OMC_JEV_ENDPOINT', 'OMC_JEV_MODEL', 'OMC_JEV_LOG_DIR', 'OMC_JEV_MAX_REQUESTS', 'OMC_JEV_EXCERPT_CHARS_COMPACTION', 'OMC_JEV_COMPACT_AT_PERCENT', 'OMC_JEV_COMPACT_TARGET', 'OMC_JEV_COMPACT_TOAST', 'OMC_JEV_COMPACT_PRIVATE_PATHS', 'OMC_JEV_BREAKER', 'OMC_JEV_MAX_RPM', 'OMC_JEV_BREAKER_DIR', 'OS', 'USERPROFILE', 'HOME'];
