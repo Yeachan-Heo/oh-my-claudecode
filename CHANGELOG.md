@@ -1,3 +1,21 @@
+# oh-my-claudecode v5.13.0: run advisor roles
+
+## Release Notes
+
+Release with **1 new feature** across **1 merged PR**.
+
+### Highlights
+
+- **feat(ask): run advisor roles read-only by default** (#5578)
+
+### New Features
+
+- **feat(ask): run advisor roles read-only by default** (#5578)
+
+### Stats
+
+- **1 PR merged** | **1 new feature** | **0 bug fixes** | **0 security/hardening improvements** | **0 other changes**
+
 # oh-my-claudecode v5.12.0: add the inline, let parallel executors, add tools allowlist
 
 ## Release Notes
