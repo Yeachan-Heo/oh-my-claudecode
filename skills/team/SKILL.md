@@ -94,6 +94,7 @@ Each pipeline stage uses **specialized agents** -- not just executors. The lead 
 - **team-verify**
   - Entry: execution pass finishes.
   - Agents: `verifier` + task-appropriate reviewers (see routing table).
+  - Runs the full build and test suite once for the team, since workers carry `verification: parent` (see Agent Preamble).
   - Exit (pass): verification gates pass with no required follow-up.
   - Exit (fail): fix tasks are generated and control moves to `team-fix`.
 - **team-fix**
@@ -404,6 +405,9 @@ When the task verifies or measures commits, the brief names the exact SHAs.
 A measurement brief also names the method (sample count, what one sample is,
 order). Record both in your result. When you write files, write only your
 exclusive output.
+
+== VERIFICATION ==
+This preamble carries `verification: parent`: all workers share one tree. Run only `lsp_diagnostics` and the tests of the files you changed. Do not run the full build or the full test suite; the team-verify stage runs them once for the team. List the exact commands for team-verify in your result.
 
 == BLOCKED TASKS ==
 If a task has blockedBy dependencies, skip it until those tasks are completed.

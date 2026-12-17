@@ -1,11 +1,11 @@
 /**
  * Task List Tool
  *
- * MCP tool `task_list`: the task list of a subagent. Registered only when OMC_TASK_LIST=1, in the standalone registry
+ * MCP tool `task_list`: the task list of this agent. Registered only when OMC_TASK_LIST=1, in the standalone registry
  * (tool-registry.ts), in the in-process server (omc-tools-server.ts) and in the public aggregate `allCustomTools` (index.ts), which
  * `omc capabilities` reads.
  * The server does not know which agent calls it, so the tool checks the shape of the call and confirms it; the PostToolUse hook
- * scripts/jev-task-list-state.mjs saves the list per agent_id.
+ * scripts/post-tool-verifier.mjs saves the list per agent_id.
  */
 
 import { z } from 'zod';
@@ -70,7 +70,7 @@ const taskListItemOk = (x: TaskListItem | null | undefined): boolean =>
 
 export const taskListTool = {
   name: 'task_list',
-  description: 'Task list of a subagent. Send the whole list as items, or advance/done/start as in update_plan. One task = one checkable result; in_progress before the work, completed after it; the task in progress gets a note: what you are doing and why.',
+  description: 'Task list of this agent. Send the whole list as items, or advance/done/start as in update_plan. One task = one checkable result; in_progress before the work, completed after it; the task in progress gets a note: what you are doing and why.',
   schema: taskListSchema,
   handler: async (args: unknown) => {
     const input = (args ?? {}) as Record<string, unknown>;

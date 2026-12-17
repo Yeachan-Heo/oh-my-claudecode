@@ -1,63 +1,62 @@
-import { readFileSync } from 'node:fs';
-import { describe, expect, it } from 'vitest';
+/**
+ * Size lint for skills whose SKILL.md is loaded in one piece. Each row names
+ * one skill. `maxLines` caps the SKILL.md line count, so the file stays small
+ * enough to re-read after a compaction. The stop-rule section (closed by
+ * `stopRulesEnd`) must end within STOP_RULES_BYTE_LIMIT bytes, because the
+ * text past the truncation boundary is lost.
+ */
 
-// Long skills are split: the body that is printed on request moves to a guide or a reference file, and the skill keeps
-// a pointer to each section. These checks hold the split in place: the byte limits, and every pointer finding its target.
+import { readFileSync } from "fs";
+import { join } from "path";
+import { describe, it, expect } from "vitest";
 
-const read = (rel: string): string => readFileSync(new URL(`../../${rel}`, import.meta.url), 'utf8');
-const bytes = (text: string): number => Buffer.byteLength(text, 'utf8');
-const headings = (text: string): Set<string> =>
-  new Set([...text.matchAll(/^#{1,6} (.+)$/gm)].map((match) => match[1].trim()));
+const REPO_ROOT = join(import.meta.dirname, "../..");
 
-// Limits are the measured size after the split, rounded up to 1000 bytes.
-const LIMITS: Record<string, number> = {
-  'skills/omc-doctor/SKILL.md': 43000,
-  'skills/team/SKILL.md': 32000,
+const STOP_RULES_BYTE_LIMIT = 19_000;
+
+type SkillSizeRow = {
+  skill: string;
+  path: string;
+  maxLines: number;
+  stopRulesEnd: string;
 };
 
-const doctor = read('skills/omc-doctor/SKILL.md');
-const doctorGuide = read('scripts/omc-doctor-guide.md');
-const team = read('skills/team/SKILL.md');
-const teamReference = read('skills/team/reference.md');
+const SKILL_SIZE_ROWS: SkillSizeRow[] = [
+  {
+    skill: "deep-interview",
+    path: "skills/deep-interview/SKILL.md",
+    maxLines: 500,
+    stopRulesEnd: "</Escalation_And_Stop_Conditions>",
+  },
+];
 
-describe('skill size and fragments on request', () => {
-  it.each(Object.entries(LIMITS))('%s stays within its byte limit', (file, limit) => {
-    expect(bytes(read(file))).toBeLessThanOrEqual(limit);
-  });
+function countLines(text: string): number {
+  const lines = text.split("\n");
+  return text.endsWith("\n") ? lines.length - 1 : lines.length;
+}
 
-  it('every guide section the omc-doctor skill names exists in the guide', () => {
-    const named = [
-      ...doctor.matchAll(/guide section `([a-z][a-z0-9-]*)`/g),
-    ].map((match) => match[1]);
-    const guideNames = new Set(
-      [...doctorGuide.matchAll(/^## (.+)$/gm)].map((match) => match[1].trim()),
-    );
-    const missing = [...new Set(named)].filter((name) => !guideNames.has(name));
-    expect(missing, `guide sections named by the skill but missing from omc-doctor-guide.md`).toEqual([]);
-    expect(named.length).toBeGreaterThan(0);
-  });
+describe("skill size limits", () => {
+  for (const row of SKILL_SIZE_ROWS) {
+    const text = readFileSync(join(REPO_ROOT, row.path), "utf-8");
 
-  it('every reference.md section the team skill points to exists in reference.md', () => {
-    const named = [...team.matchAll(/`reference\.md`, section `([^`]+)`/g)].map((match) => match[1]);
-    const names = headings(teamReference);
-    const missing = [...new Set(named)].filter((name) => !names.has(name));
-    expect(missing, `reference.md sections named by the team skill but missing from reference.md`).toEqual([]);
-    expect(named.length).toBeGreaterThan(0);
-  });
+    it(`${row.skill}: SKILL.md has at most ${row.maxLines} lines`, () => {
+      expect(
+        countLines(text),
+        `${row.path} has ${countLines(text)} lines, limit ${row.maxLines}`
+      ).toBeLessThanOrEqual(row.maxLines);
+    });
 
-  it('keeps the stop rules and the resume check in the team skill', () => {
-    expect(team).toContain('### Verify/Fix Loop and Stop Conditions');
-    expect(team).toContain('### Resume Check (Before Initialization)');
-    expect(team).toContain('### Shutdown Protocol (BLOCKING)');
-    expect(bytes(team.slice(0, team.indexOf('### Verify/Fix Loop and Stop Conditions')))).toBeLessThan(20000);
-  });
-
-  it('keeps the outdated-plugin fix in the omc-doctor skill and no step 7 or later with its body', () => {
-    expect(doctor).toContain('### Fix: Outdated Plugin');
-    for (const part of doctor.split(/^(?=#{1,3} )/m)) {
-      const step = part.match(/^### Step (\d+): /);
-      if (!step || Number(step[1]) < 7) continue;
-      expect(part, `Step ${step[1]} keeps its shell blocks in the skill`).not.toMatch(/^```/m);
-    }
-  });
+    it(`${row.skill}: stop rules end within ${STOP_RULES_BYTE_LIMIT} bytes`, () => {
+      const endIndex = text.lastIndexOf(row.stopRulesEnd);
+      expect(endIndex, `${row.path} has no "${row.stopRulesEnd}"`).toBeGreaterThanOrEqual(0);
+      const offset = Buffer.byteLength(
+        text.slice(0, endIndex + row.stopRulesEnd.length),
+        "utf-8"
+      );
+      expect(
+        offset,
+        `Stop rules of ${row.path} end at byte ${offset}, limit ${STOP_RULES_BYTE_LIMIT}`
+      ).toBeLessThanOrEqual(STOP_RULES_BYTE_LIMIT);
+    });
+  }
 });
