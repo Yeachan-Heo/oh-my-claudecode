@@ -705,7 +705,7 @@ This is especially useful when the task scope is unclear and benefits from exter
 
 ## Team + Ralph Composition
 
-When the user invokes `/team ralph`, says "team ralph", or combines both keywords, team mode wraps itself in Ralph's persistence loop. This provides:
+When the user invokes `/team ralph`, team mode wraps itself in Ralph's persistence loop. This provides:
 
 - **Team orchestration** -- multi-agent staged pipeline with specialized agents per stage
 - **Ralph persistence** -- retry on failure, architect verification before completion, iteration tracking
@@ -715,8 +715,9 @@ When the user invokes `/team ralph`, says "team ralph", or combines both keyword
 Team+Ralph activates when:
 
 1. User invokes `/team ralph "task"` or `/oh-my-claudecode:team ralph "task"`
-2. Keyword detector finds both `team` and `ralph` in the prompt
-3. Hook detects `MAGIC KEYWORD: RALPH` alongside team context
+2. Hook detects `MAGIC KEYWORD: RALPH` alongside team context
+
+Team itself is explicit-only: the keyword detector never starts it from the word "team" in a prompt.
 
 ### State Linkage
 
