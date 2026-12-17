@@ -55,7 +55,7 @@
  * module_rev, the sha256 of the module file the process loaded (null when it cannot be read).
  *
  * What goes to the endpoint: the /compact instructions and the last USER_MESSAGES user messages
- * (together USER_CHARS characters), and for each scored result its tool, its input (STATE_INPUT_CHARS)
+ * (together USER_CHARS characters; with OMC_JEV_COMPACT_TASK_STATE=1 the goal of the session comes first and the open tasks last, see userTask), and for each scored result its tool, its input (STATE_INPUT_CHARS)
  * and the result's first STATE_HEAD_CHARS and last STATE_TAIL_CHARS characters, all after secret
  * masking, with every string bounded by OMC_JEV_EXCERPT_CHARS_COMPACTION (default: the point default of the
  * registry, POINT_DEFAULT_EXCERPT_CHARS.compaction). Results of calls on secret paths (and on OMC_JEV_COMPACT_PRIVATE_PATHS, which a call also reaches through
@@ -861,6 +861,7 @@ export async function readConfig($) {
     OMC_JEV_COMPACT_ARCHIVE: await $.env.get('OMC_JEV_COMPACT_ARCHIVE'),
     OMC_JEV_COMPACT_JEV_USAGE: await $.env.get('OMC_JEV_COMPACT_JEV_USAGE'),
     OMC_JEV_COMPACT_TAIL_BY_LOOP: await $.env.get('OMC_JEV_COMPACT_TAIL_BY_LOOP'),
+    OMC_JEV_COMPACT_TASK_STATE: await $.env.get('OMC_JEV_COMPACT_TASK_STATE'),
     OMC_JEV_COMPACT_HOST_ATTACHMENTS: await $.env.get('OMC_JEV_COMPACT_HOST_ATTACHMENTS'),
     OMC_JEV_COMPACT_OWNER_TAIL: await $.env.get('OMC_JEV_COMPACT_OWNER_TAIL'),
     OMC_JEV_COMPACT_OWNER_TAIL_CROSS_SESSION: await $.env.get('OMC_JEV_COMPACT_OWNER_TAIL_CROSS_SESSION'),
@@ -1008,6 +1009,8 @@ export async function readConfig($) {
     jevUsage: ['1', 'active'].includes(String(env.OMC_JEV_COMPACT_JEV_USAGE ?? '').trim()),
     // The tail kept whole is the open tool loop alone, not also the last KEEP_LAST rows (off unless active).
     tailByLoop: String(env.OMC_JEV_COMPACT_TAIL_BY_LOOP ?? '').trim() === 'active',
+    // Task state (only exactly 1): the goal of the session and the open tasks join the task of a request, and the hook rows leave its last messages.
+    taskState: String(env.OMC_JEV_COMPACT_TASK_STATE ?? '').trim() === '1',
     // Host attachments (off unless 1 or true): the user rows of text lose their handle, so the host's old attachments in their groups do not come back.
     hostAttachments: ['1', 'true'].includes(String(env.OMC_JEV_COMPACT_HOST_ATTACHMENTS ?? '').trim().toLowerCase()),
     // Owner tail (off unless active): the newest message of the user and the text of the answers after it stay word for word. The three options act only with it.
@@ -2607,12 +2610,23 @@ function queuedOf(messages, api) {
   return { rows, ...counts };
 }
 
+// The prefixes the task reads: with OMC_JEV_COMPACT_TASK_STATE the hook rows (HOOK_ROW_PREFIXES, the host's rows for a stop hook, a goal, a loop) are not the user's words either.
+const taskPrefixesOf = (cfg) => (cfg.taskState ? [...cfg.notUserPrefixes, ...cfg.hookRowPrefixes] : cfg.notUserPrefixes);
+// The state the task reads with OMC_JEV_COMPACT_TASK_STATE (undefined while it is off): the row prefixes and the block traces that tell the owner rows.
+const taskStateOf = (cfg) => (cfg.taskState ? { rowPrefixes: cfg.hookRowPrefixes, blockTraces: cfg.blockTraces } : undefined);
+const GOAL_CHARS = 800;
+const TASK_LINE_CHARS = 400;
+const TASK_ITEM_CHARS = 150;
+
 // The task for the state: the /compact instructions first, then the last USER_MESSAGES user
 // messages, together USER_CHARS characters. A message the user typed during a tool turn (queuedOf)
 // counts as one, after its row; other delivered messages do not. The part of each that is cleaned, as written
 // (`mention`, in lower case; an omitted line can let a later line into the budget), is only matched against the
 // results the user names (markMentioned) and is never sent.
-function userTask(messages, instructions, queued = new Map(), privatePaths = [], notUserPrefixes = NOT_USER_PREFIXES, limits = { chars: USER_CHARS, messages: USER_MESSAGES }) {
+// With `state` (taskStateOf, OMC_JEV_COMPACT_TASK_STATE) the task also has the goal and the open tasks, which take their budget before the messages.
+// The goal is the first message of the user while it is an owner row; it is left out when the loop picks that row, so no message is in the task twice.
+// A row marked meta gives the loop no words of its own with `state`.
+function userTask(messages, instructions, queued = new Map(), privatePaths = [], notUserPrefixes = NOT_USER_PREFIXES, limits = { chars: USER_CHARS, messages: USER_MESSAGES }, state = undefined) {
   let left = limits.chars;
   const clean = (text) => maskSecrets(omitSecretLines(text, privatePaths));
   const mention = [];
@@ -2622,18 +2636,33 @@ function userTask(messages, instructions, queued = new Map(), privatePaths = [],
     mention.push(raw);
     left -= instr.length;
   }
+  let goal = '';
+  let tasks = '';
+  if (state) {
+    const words = ownerRows(messages.slice(0, 1), state.rowPrefixes, state.blockTraces).length ? userWords(messages[0], notUserPrefixes) : [];
+    if (words.length) goal = clip(clean(headPart(words[0], GOAL_CHARS + MASK_SLACK_CHARS)), Math.min(GOAL_CHARS, left));
+    left -= goal.length;
+    const line = openTasksLine(messages, privatePaths);
+    if (line) tasks = clip(line, Math.min(TASK_LINE_CHARS, left));
+    left -= tasks.length;
+  }
   const picked = [];
+  let goalRowPicked = false;
   for (let i = messages.length - 1; i >= 0 && picked.length < limits.messages && left > 0; i--) {
-    const words = [...userWords(messages[i], notUserPrefixes), ...(queued.get(i) || []).flatMap(blockWords)];
+    const own = state && messages[i].isMeta === true ? [] : userWords(messages[i], notUserPrefixes);
+    const words = [...own, ...(queued.get(i) || []).flatMap(blockWords)];
     for (let k = words.length - 1; k >= 0 && picked.length < limits.messages && left > 0; k--) {
       const part = headPart(words[k], left + MASK_SLACK_CHARS);
       const text = clip(clean(part), left);
       picked.unshift(text);
       mention.push(part);
       left -= text.length;
+      if (i === 0) goalRowPicked = true;
     }
   }
-  return { task: picked, instructions: instr, mention: mention.join('\n').toLowerCase() };
+  const head = goal && !goalRowPicked ? [goal] : [];
+  const foot = tasks ? [tasks] : [];
+  return { task: [...head, ...picked, ...foot], instructions: instr, mention: mention.join('\n').toLowerCase() };
 }
 // The task and the instructions a request sends (userTask): a part that quotes a result a private path withholds (quoteIndex) drops out, as a block that quotes one is never asked about and a line that names a secret path is omitted. `withheld` gives their texts (withheldTexts); without it, or without a quotation, the task goes out as userTask read it.
 async function userTaskWithoutWithheldQuotes(user, withheld, privatePaths = []) {
@@ -2720,6 +2749,45 @@ function shortText(c) {
 // (`todos`, `items`), and every later call of that tool (a plan tool also takes incremental calls).
 const TASK_STEP = /^(?:TaskCreate|TaskUpdate)$/;
 const TASK_LIST = /^TodoWrite$|(?:^|__)(?:update_plan|task_list)$/;
+
+// The open tasks as one line of the history (OMC_JEV_COMPACT_TASK_STATE), in the folding of the registry of the compaction state
+// (scripts/lib/jev-compaction-state.mjs), over the calls in order whose result is not an error. A TASK_LIST call that carries a list (`todos` or `items`)
+// replaces the list of its tool with the entries that are not completed; a call of that tool without a list clears that list. TaskCreate adds a pending task
+// with the id its result names (the pattern of taskIdOf there); TaskUpdate with status completed or deleted removes the task of that id, another status changes it.
+// Texts go through the masks and one line, cut to TASK_ITEM_CHARS. Undefined when no task is open.
+const TASK_STATUS_LABEL = new Map([['in_progress', 'in progress'], ['pending', 'pending']]);
+function openTasksLine(messages, privatePaths) {
+  const text = (value) => clip(oneLine(maskSecrets(omitSecretLines(String(value ?? ''), privatePaths))), TASK_ITEM_CHARS);
+  const results = new Map();
+  for (const m of messages) for (const r of m.toolResults || []) results.set(r.tool_use_id, r);
+  const lists = new Map();
+  let tasks = [];
+  for (const m of messages) {
+    for (const u of m.toolUses || []) {
+      const r = results.get(u.tool_use_id);
+      if (!r || r.isError) continue;
+      const tool = u.tool || '';
+      const input = u.input && typeof u.input === 'object' ? u.input : {};
+      if (TASK_LIST.test(tool)) {
+        const items = Array.isArray(input.todos) ? input.todos : Array.isArray(input.items) ? input.items : undefined;
+        if (items) lists.set(tool, items.filter((x) => x && x.status !== 'completed').map((x) => ({ text: text(x.content ?? x.activeForm), status: String(x.status ?? '') })));
+        else lists.delete(tool);
+      } else if (tool === 'TaskCreate' && (input.subject || input.description)) {
+        const found = /#\s*(\w+)|\btask\s+(?:id\s*)?[:#]?\s*(\w+)/i.exec(String(r.text ?? ''));
+        const id = found ? found[1] || found[2] : undefined;
+        tasks = tasks.filter((x) => !id || x.id !== id).concat({ id, text: text(input.subject || input.description), status: 'pending' });
+      } else if (tool === 'TaskUpdate' && input.taskId !== undefined) {
+        const id = String(input.taskId);
+        const status = String(input.status ?? '');
+        if (status === 'completed' || status === 'deleted') tasks = tasks.filter((x) => x.id !== id);
+        else tasks = tasks.map((x) => (x.id === id ? { ...x, ...(status ? { status } : {}), ...(input.subject ? { text: text(input.subject) } : {}) } : x));
+      }
+    }
+  }
+  const entries = [...[...lists.values()].flat(), ...tasks];
+  if (!entries.length) return undefined;
+  return `Open tasks: ${entries.map((x) => `[${TASK_STATUS_LABEL.get(x.status) ?? (x.status || '?')}] ${x.text}`).join('; ')}`;
+}
 
 // --- background task notifications as candidates (OMC_JEV_COMPACT_NOTIFICATIONS) ---------------------------------------------------------------
 // A notification row is a user row without results that carries a notification marker and either opens with it or is made only of <system-reminder> and
@@ -5929,7 +5997,7 @@ async function fillBlockVerdicts($, cfg, messages, ctx) {
         return found.texts;
       })())
       : undefined;
-    const user = await userTaskWithoutWithheldQuotes(userTask(messages, undefined, queued, cfg.privatePaths, cfg.notUserPrefixes, ownerLimitsOf(cfg)), withheld, cfg.privatePaths);
+    const user = await userTaskWithoutWithheldQuotes(userTask(messages, undefined, queued, cfg.privatePaths, taskPrefixesOf(cfg), ownerLimitsOf(cfg), taskStateOf(cfg)), withheld, cfg.privatePaths);
     let prefix = 0;
     let limit = null;
     const detail = early ? early.detail : await hostValue($, () => $.session.usage({ breakdown: 'summary' }), ctx.deadline);
@@ -7669,7 +7737,7 @@ async function decide($, e, cfg, record, started, pending) {
   let asked = askable.slice(0, BATCH * Math.min(MAX_REQUESTS, left));
   record.asked = asked.length;
 
-  const user = await userTaskWithoutWithheldQuotes(userTask(messages, typeof e.instructions === 'string' && e.instructions.trim() ? e.instructions : undefined, queued, cfg.privatePaths, cfg.notUserPrefixes), withheld, cfg.privatePaths);
+  const user = await userTaskWithoutWithheldQuotes(userTask(messages, typeof e.instructions === 'string' && e.instructions.trim() ? e.instructions : undefined, queued, cfg.privatePaths, taskPrefixesOf(cfg), undefined, taskStateOf(cfg)), withheld, cfg.privatePaths);
   // Agent messages to files run next to the scoring requests (no request of their own); their result comes before the plan.
   const agentsRun = agentOpts ? moveAgentMessages($, cfg, trimmed, { ...agentOpts, write: cfg.mode === 'active', deadline }) : undefined;
   const runs = [];
@@ -7726,7 +7794,7 @@ async function decide($, e, cfg, record, started, pending) {
   let blockUser = user;
   // The results the private paths withhold in this conversation are read once above: the verdict pass compares its blocks with them, and moveBlocks re-compares the blocks it moves by verdicts left by an earlier pass.
   if (blockPlan) {
-    blockUser = cfg.fullInput ? await userTaskWithoutWithheldQuotes(userTask(messages, typeof e.instructions === 'string' && e.instructions.trim() ? e.instructions : undefined, queued, cfg.privatePaths, cfg.notUserPrefixes, ownerLimitsOf(cfg)), withheld, cfg.privatePaths) : user;
+    blockUser = cfg.fullInput ? await userTaskWithoutWithheldQuotes(userTask(messages, typeof e.instructions === 'string' && e.instructions.trim() ? e.instructions : undefined, queued, cfg.privatePaths, taskPrefixesOf(cfg), ownerLimitsOf(cfg), taskStateOf(cfg)), withheld, cfg.privatePaths) : user;
     const prefix = known?.detail ? prefixTokens(known.detail) : 0;
     const extra = blockSignals(cfg.rates, tokens ? tokens.tokens : prefix + listTokens(api, cfg.rates), blockPlan.items, prefix, ruleTarget ?? null);
     blocksAsk = blockOn
