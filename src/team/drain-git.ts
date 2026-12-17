@@ -283,7 +283,6 @@ function captureOpenLocks(scratch: string, group: number): void {
       if (!/^\d+$/.test(id)) continue;
       const proc = `/proc/${id}`;
       try {
-        if (readFileSync(`${proc}/comm`, 'utf8').trim() !== 'git') continue;
         const stat = readFileSync(`${proc}/stat`, 'utf8');
         if (Number(stat.slice(stat.lastIndexOf(')') + 2).split(' ')[2]) !== group &&
             !hasReservationMarker(id, scratch)) continue;
