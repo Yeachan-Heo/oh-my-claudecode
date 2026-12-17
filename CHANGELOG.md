@@ -1,19 +1,20 @@
-# oh-my-claudecode v5.11.0: show the agent, keep the tail, open tasks go
+# oh-my-claudecode v5.11.0: keep prohibitions through, show the agent, keep the tail
 
 ## Release Notes
 
-Release with **11 new features**, **5 bug fixes** across **17 merged PRs**.
+Release with **12 new features**, **5 bug fixes** across **18 merged PRs**.
 
 ### Highlights
 
+- **feat(jev-compaction): keep prohibitions through the host summary** (#5547)
 - **feat(hud): show the agent task list when the transcript has no todos** (#5559)
 - **feat(jev): keep the tail of short copies of shell results and errors** (#5581)
 - **feat(task-list): open tasks go back into the context after compact and resume** (#5560)
 - **feat(memory): add write-quality rules and remember-negative-claim eval** (#5566)
-- **feat(jev): record calls that repeat a result cut by compaction** (#5564)
 
 ### New Features
 
+- **feat(jev-compaction): keep prohibitions through the host summary** (#5547)
 - **feat(hud): show the agent task list when the transcript has no todos** (#5559)
 - **feat(jev): keep the tail of short copies of shell results and errors** (#5581)
 - **feat(task-list): open tasks go back into the context after compact and resume** (#5560)
@@ -40,4 +41,4 @@ Release with **11 new features**, **5 bug fixes** across **17 merged PRs**.
 
 ### Stats
 
-- **17 PRs merged** | **11 new features** | **5 bug fixes** | **0 security/hardening improvements** | **0 other changes**
+- **18 PRs merged** | **12 new features** | **5 bug fixes** | **0 security/hardening improvements** | **0 other changes**
