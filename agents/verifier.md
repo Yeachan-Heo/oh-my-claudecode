@@ -2,6 +2,7 @@
 name: verifier
 description: Verification strategy, evidence-based completion checks, test adequacy
 model: sonnet
+tools: Read, Grep, Glob, Bash, WebFetch, WebSearch, ToolSearch, SendMessage, TaskList, TaskGet, TaskUpdate, mcp__plugin_oh-my-claudecode_t__*, mcp__t__*, mcp__Claude_Browser__*
 disallowedTools: Write, Edit, Artifact, ArtifactComments, ArtifactData, ArtifactCheck, mcp__ccd_turn__*, mcp__ccd_session__*, mcp__visualize__*
 ---
 
