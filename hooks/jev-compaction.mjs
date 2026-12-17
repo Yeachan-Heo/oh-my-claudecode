@@ -310,6 +310,15 @@ const FLOOR_MARGIN = 0.2;
 const HOST_MIN_CUT = 0.3;
 // The text of the skip the module answers its own request with (ownThreshold tells it from another mod's skip).
 const OWN_SKIP_PREFIX = 'jev-compaction:';
+// The regret watch (OMC_JEV_COMPACT_REGRET): the input fields that make up the key of a call, per tool. The names are the tool's input fields as the host
+// hands them on the tool.call event; a host that names them otherwise changes this map only. Only these five tools are watched.
+const REGRET_FIELDS = Object.freeze({
+  Read: ['file_path', 'offset', 'limit'], Grep: ['pattern', 'path', 'glob'], Glob: ['pattern', 'path'], Bash: ['command'], WebFetch: ['url'],
+});
+const REGRET_TOOLS = Object.keys(REGRET_FIELDS);
+const REGRET_KEEP = new Set(['short', 'trace', 'drop']); // the keeps that cut a result
+const REGRET_CALLS = 30; // calls of the main loop after a compaction that the watch follows
+const REGRET_CUT_MAX = 500; // cut results per compaction that the watch keeps keys for, the newest first
 // The usual target of the token cascade's rule: the share of the window (OMC_JEV_COMPACT_TARGET_PERCENT), capped at 75 % of the threshold, then
 // 85 % of that. A compaction at or below it is manual: only the scores decide (manualPlan), and the floor is not checked.
 const TARGET_OF_THRESHOLD = 0.75;
@@ -354,6 +363,10 @@ const RATE_SIG = 0.2575;
 // Non-ASCII characters (by code point) of a text: each costs RATE_NON_ASCII tokens more than an ASCII one.
 const nonAscii = (s) => { let n = 0; for (const ch of String(s ?? '')) if (ch.codePointAt(0) > 127) n++; return n; };
 const SHORT_CHARS = 300;
+// With OMC_JEV_COMPACT_SHORT_TAIL the short copy of a Bash or PowerShell result, or of an error, keeps its head and its tail (SHORT_HEAD_CHARS + SHORT_TAIL_CHARS = SHORT_CHARS).
+const SHORT_HEAD_CHARS = 180;
+const SHORT_TAIL_CHARS = 120;
+const SHORT_TAIL_TOOLS = new Set(['Bash', 'PowerShell']);
 const TRACE_INPUT_CHARS = 200;
 const STATE_INPUT_CHARS = 300;
 const STATE_HEAD_CHARS = 1000;
@@ -794,6 +807,7 @@ function freshState() {
     turnCount: 0, lastAttempt: -Infinity, hostCannot: false, compactWindow: undefined, windowTurn: -Infinity,
     cachedConfig: undefined, cachedAt: -Infinity, growthArmed: false, growthBase: undefined, skipBase: undefined, ownCompactInFlight: false,
     batchRefusedUntil: new Map(), pendingAfter: undefined, moduleRev: undefined, agentChecked: undefined,
+    regret: undefined, regretPins: [], // the regret watch of the last compaction, and the keys it pinned for the next one (regretWatch)
     blockVerdicts: new Map(), blockHeld: new Map(), blockBackground: { busy: false, at: -Infinity, run: undefined, stop: false },
     blockAsk: new Map(), // per session and per block: the failed attempts of the question and when the block may be asked about again (the host process keeps the module for the whole session, so no file is needed)
   };
@@ -842,6 +856,7 @@ export async function readConfig($) {
     OMC_JEV_COMPACT_AGENT_STATES: await $.env.get('OMC_JEV_COMPACT_AGENT_STATES'),
     OMC_JEV_COMPACT_NOTIFICATIONS: await $.env.get('OMC_JEV_COMPACT_NOTIFICATIONS'),
     OMC_JEV_COMPACT_HOOK_ROWS: await $.env.get('OMC_JEV_COMPACT_HOOK_ROWS'),
+    OMC_JEV_COMPACT_SHORT_TAIL: await $.env.get('OMC_JEV_COMPACT_SHORT_TAIL'),
     CLAUDE_CODE_AUTO_COMPACT_WINDOW: await $.env.get('CLAUDE_CODE_AUTO_COMPACT_WINDOW'),
     CLAUDE_CONFIG_DIR: await $.env.get('CLAUDE_CONFIG_DIR'),
     OMC_JEV_COMPACT_PRIVATE_PATHS: await $.env.get('OMC_JEV_COMPACT_PRIVATE_PATHS'),
@@ -874,6 +889,7 @@ export async function readConfig($) {
     OMC_JEV_COMPACT_OWNER_TAIL_AGENTS: await $.env.get('OMC_JEV_COMPACT_OWNER_TAIL_AGENTS'),
     OMC_JEV_COMPACT_OWNER_TAIL_OVERFLOW: await $.env.get('OMC_JEV_COMPACT_OWNER_TAIL_OVERFLOW'),
     OMC_JEV_COMPACT_JEV_STAGES: await $.env.get('OMC_JEV_COMPACT_JEV_STAGES'),
+    OMC_JEV_COMPACT_REGRET: await $.env.get('OMC_JEV_COMPACT_REGRET'),
     OMC_JEV_BREAKER: await $.env.get('OMC_JEV_BREAKER'),
     OMC_JEV_MAX_RPM: await $.env.get('OMC_JEV_MAX_RPM'),
     OMC_JEV_BREAKER_DIR: await $.env.get('OMC_JEV_BREAKER_DIR'),
@@ -938,6 +954,7 @@ export async function readConfig($) {
   const notifications = ['1', 'active'].includes(String(env.OMC_JEV_COMPACT_NOTIFICATIONS ?? '').trim());
   // OMC_JEV_COMPACT_HOOK_ROWS=1 (or active): superseded stop-hook and goal rows are traced (findCandidates); undefined when off.
   const hookRows = ['1', 'active'].includes(String(env.OMC_JEV_COMPACT_HOOK_ROWS ?? '').trim()) ? HOOK_ROW_TRACES : undefined;
+  const shortTail = ['1', 'active'].includes(String(env.OMC_JEV_COMPACT_SHORT_TAIL ?? '').trim());
   const pastes = pasteMode(env.OMC_JEV_COMPACT_PASTES);
   const replies = pasteMode(env.OMC_JEV_COMPACT_LONG_REPLIES);
   const blocks = pasteMode(env.OMC_JEV_COMPACT_BLOCKS);
@@ -979,6 +996,8 @@ export async function readConfig($) {
     // removed with a trace) instead of staying word for word.
     notifications,
     hookRows,
+    // OMC_JEV_COMPACT_SHORT_TAIL=1: a short copy of a Bash or PowerShell result, or of an error, keeps its tail (see shortText), and a copy is never cut again.
+    shortTail,
     // The user's-words check reads the stages' trace prefixes only while one of the four stages is on (STAGE_NOT_USER_PREFIXES).
     notUserPrefixes: blockTraces ? STAGE_NOT_USER_BLOCKS : agentTrim || notifications || hookRows || pastes !== 'off' || replies !== 'off' ? STAGE_NOT_USER : NOT_USER_PREFIXES,
     autoCompactWindow: env.CLAUDE_CODE_AUTO_COMPACT_WINDOW,
@@ -1015,6 +1034,8 @@ export async function readConfig($) {
     jevStages: String(env.OMC_JEV_COMPACT_JEV_STAGES ?? '').trim() === 'active',
     // In the second round the owner's blocks that Jev kept (level 2-3) go after every other candidate; they come down only when nothing else is left (default off).
     ownerLast: String(env.OMC_JEV_COMPACT_OWNER_LAST ?? '').trim() === 'active',
+    // Regret watch (off unless shadow or active): a call after a compaction that repeats a call the compaction just cut is recorded; active also keeps its result in the next compaction.
+    regret: regretModeOf(env.OMC_JEV_COMPACT_REGRET),
     // Archive of calls and results (off unless OMC_JEV_COMPACT_ARCHIVE says shadow or active): the files of the cut results go to <state dir>/compaction-archive.
     archive: archiveModeOf(env.OMC_JEV_COMPACT_ARCHIVE),
     archiveDir: stateDir ? `${stateDir}/compaction-archive` : undefined,
@@ -2775,7 +2796,9 @@ function traceLine(c) {
 // A notification's cut keeps its summary and the first SHORT_CHARS of its <result> body (the part before it is the same fixed text in every
 // notification); without a <result>, the first SHORT_CHARS of the text. The kept text stays inside the notification's own tag, as in the host's row: the tag
 // makes it one quote to every reading of the row (a delivery the result quotes is no delivery), and the row is the notification it was at the next compaction.
-function shortText(c) {
+export function shortText(c) {
+  // A copy with headTail (set by findCandidates) keeps the first SHORT_HEAD_CHARS and the last SHORT_TAIL_CHARS: the summary of a test run or the error of a build come last.
+  if (c.headTail) return `${c.res.text.slice(0, SHORT_HEAD_CHARS)}\n[...]\n${c.res.text.slice(-SHORT_TAIL_CHARS)}\n[result shortened at compaction: kept ${SHORT_CHARS} of ${c.resultChars} chars, first ${SHORT_HEAD_CHARS} and last ${SHORT_TAIL_CHARS}${archiveSuffix(c.archivePath)}]`;
   if (c.note) {
     const body = /<result>([\s\S]*?)(?:<\/result>|$)/.exec(c.res.text);
     // The summary stays a <summary> field, after the source: the next compaction reads it from there (noteSummary), not the first line it finds, which is the source.
@@ -2977,7 +3000,7 @@ function hookRowSummary(text, privatePaths) {
 
 // Candidates: tool results outside the first message and before `tailFrom` (unset: before the last KEEP_LAST messages) whose call is
 // in an earlier assistant message. The options stand in one object, so that a parameter added after it cannot take their place.
-function findCandidates(messages, privatePaths, notifications = false, { blockTraces = false, tailFrom, marks, hookRows, errorDigest = false } = {}) {
+function findCandidates(messages, privatePaths, notifications = false, { blockTraces = false, tailFrom, marks, hookRows, shortTail = false, errorDigest = false } = {}) {
   const outputs = backgroundOutputFiles(messages, privatePaths, marks);
   const uses = new Map();
   messages.forEach((m, i) => { if (m.role === 'assistant') for (const u of m.toolUses || []) uses.set(u.tool_use_id, { i, u }); });
@@ -3052,12 +3075,16 @@ function findCandidates(messages, privatePaths, notifications = false, { blockTr
       c.why = shell ? SHELL_HOLD_WHY : !c.privateCause ? ''
         : mark === DIRECTORY_HOLD ? DIRECTORY_HOLD_WHY : mark === START_HOLD ? START_HOLD_WHY : mark === COPY_HOLD ? COPY_HOLD_WHY
           : named ? (PROSE_TOOLS.has(found.u.tool) ? PROSE_HOLD_WHY : HOLD_WHY) : marks?.secret.has(r.tool_use_id) || mark !== undefined ? LISTS_WHY : OUTPUT_HOLD_WHY;
+      // With shortTail a copy of a Bash or PowerShell result, or of an error, keeps its tail too. A copy that already is one (a line that opens with the marker of
+      // shortText) is not cut again: its short copy would cost as much as the copy itself, so the result stays whole or becomes a trace.
+      c.headTail = shortTail && (SHORT_TAIL_TOOLS.has(found.u.tool) || Boolean(r.isError));
+      c.shortDone = shortTail && /^\[result shortened at compaction: /m.test(r.text || '');
       // The digest of an error that may be sent as it is and is withheld for no reason of its own: a task output is never sent to Jev, so it gets none.
       c.digest = errorDigest && c.res.isError && c.textOnly && !c.secret && !c.proseSecret && !c.taskOutput && !c.why ? errorDigestOf(c.res.text, privatePaths) : '';
       c.trace = traceLine(c);
       c.fullCost = c.inputChars + c.resultChars;
       c.traceCost = c.trace.length + 1; // the newline that joins it to the assistant text
-      c.shortCost = c.resultChars > SHORT_CHARS ? c.inputChars + shortText(c).length : c.fullCost;
+      c.shortCost = c.resultChars > SHORT_CHARS && !c.shortDone ? c.inputChars + shortText(c).length : c.fullCost;
       c.task = TASK_STEP.test(c.use.tool || '');
       out.push(c);
     }
@@ -3352,7 +3379,7 @@ function itemTokens(c, rates = DEFAULT_RATES) {
   const call = RATE_IN * ((c.use.tool || '').length + json.length) + RATE_NON_ASCII * nonAscii(json);
   const cost = (text) => RATE_OUT * text.length + RATE_NON_ASCII * nonAscii(text);
   const full = call + cost(c.res.text || '') + RATE_IMAGE * imagesOf(c.res);
-  const short = c.resultChars > SHORT_CHARS ? call + cost(shortText(c)) : full;
+  const short = c.resultChars > SHORT_CHARS && !c.shortDone ? call + cost(shortText(c)) : full;
   return { full, short, trace: RATE_TRACE * c.trace.length, drop: 0, call };
 }
 
@@ -4406,6 +4433,87 @@ async function* firstRequest($, e, next) {
 function sessionStart($, e, next) {
   session.startCwd ??= e?.cwd;
   return next(e);
+}
+
+// OMC_JEV_COMPACT_REGRET: `shadow` or `active` (case and surrounding spaces do not matter); any other value is off.
+function regretModeOf(raw) {
+  const mode = String(raw ?? '').trim().toLowerCase();
+  return mode === 'shadow' || mode === 'active' ? mode : 'off';
+}
+
+// The key of a call for the regret watch: the tool and its input fields (REGRET_FIELDS). A part of a file read at another offset is another call.
+function regretKey(tool, input) {
+  const i = input && typeof input === 'object' ? input : {};
+  return contentHash(JSON.stringify([tool, (REGRET_FIELDS[tool] ?? []).map((f) => i[f] ?? null)]));
+}
+
+// The calls the compaction cut (kept as a trace, shortened or removed), by key, the newest first. Notifications and the other tools are not watched.
+function regretCut(candidates) {
+  const cut = new Map();
+  for (let i = candidates.length - 1; i >= 0 && cut.size < REGRET_CUT_MAX; i--) {
+    const c = candidates[i];
+    if (c.note || !REGRET_KEEP.has(c.keep) || !REGRET_TOOLS.includes(c.use?.tool)) continue;
+    const key = regretKey(c.use.tool, c.use.input);
+    if (!cut.has(key)) cut.set(key, { tool: c.use.tool, keep: c.keep, score: c.score });
+  }
+  return cut;
+}
+
+// The newest result of each pinned key keeps a score of one, as a result the owner named does (markMentioned). Returns how many results it held.
+function pinRegret(candidates, keys) {
+  let pinned = 0;
+  for (const key of keys) {
+    const c = candidates.findLast((x) => !x.note && REGRET_TOOLS.includes(x.use?.tool) && !x.secret && x.textOnly && regretKey(x.use.tool, x.use.input) === key);
+    if (!c) continue;
+    c.score = Math.max(c.score, 1);
+    c.asked = true;
+    pinned++;
+  }
+  return pinned;
+}
+
+// The watch of the calls a compaction of the main loop cut. It stays armed until the next exchange of the main loop replaces the conversation again
+// (armGrowthGate, passThrough), or REGRET_CALLS calls of the main loop have passed.
+function armRegret(cfg, record, decision, e) {
+  if (cfg.regret === 'off' || e.agentId !== undefined || !record.session_id || !decision.cut?.size) return;
+  session.regret = { cfg, sessionId: record.session_id, ts: record.ts, cut: decision.cut, calls: 0 };
+}
+
+// tool.call of the five watched tools (register). While a watch is armed, a call whose key is a cut call is recorded once; active also pins the key for the
+// next compaction. Without the switch no watch is armed, so the call goes on at once and nothing of $ is read. The watch never breaks a call.
+function regretWatch($, e, next) {
+  const watch = session.regret;
+  if (!watch || !REGRET_TOOLS.includes(e?.tool)) return next(e);
+  try {
+    // A call of a subagent is not the main loop's, when the host names its agent on the event (the record says when it does not: agent_unknown).
+    if (e.agentId !== undefined) return next(e);
+    watch.calls++;
+    if (watch.calls > REGRET_CALLS) { session.regret = undefined; return next(e); }
+    const key = regretKey(e.tool, e);
+    const hit = watch.cut.get(key);
+    if (hit) {
+      watch.cut.delete(key);
+      void regretHit($, watch, key, hit, watch.calls);
+    }
+  } catch { /* the watch never breaks a call */ }
+  return next(e);
+}
+
+// The record of a hit, written only while the session is still the one the compaction ran in (else the watch ends). Active pins the key for the next compaction.
+async function regretHit($, watch, key, hit, calls) {
+  try {
+    if ((await sessionIdOf($)) !== watch.sessionId) {
+      if (session.regret === watch) session.regret = undefined;
+      return;
+    }
+    if (watch.cfg.regret === 'active') session.regretPins.push({ key, sessionId: watch.sessionId });
+    await writeRecord($, watch.cfg, {
+      ts: isoNow(), point: POINT, event: 'regret', session_id: watch.sessionId, compact_ts: watch.ts, mode: watch.cfg.regret,
+      tool: hit.tool, keep: hit.keep, score: hit.score, calls_after: calls,
+      // Set until the host's tool.call event is known to name its agent: then a subagent's call in the window may have counted too.
+      agent_unknown: true,
+    });
+  } catch { /* the watch never breaks a call */ }
 }
 
 function noteFailures(failures, now) {
@@ -5854,7 +5962,7 @@ function inputStrings(input) {
 // scored). Returns {texts, copyHeld (the ids of the calls held), marks (`marks` with those calls among the held ones, for the candidates of the caller)}, or undefined when
 // `deadline` passed before the copies were all found.
 export function withheldWithCopies(messages, cfg, marks, deadline) {
-  const search = { blockTraces: cfg.blockTraces, tailFrom: messages.length, hookRows: cfg.hookRows, errorDigest: cfg.errorDigest };
+  const search = { blockTraces: cfg.blockTraces, tailFrom: messages.length, hookRows: cfg.hookRows, shortTail: cfg.shortTail, errorDigest: cfg.errorDigest };
   const base = marks ?? { secret: new Map(), held: new Map(), moves: new Map() };
   // A call an earlier compaction held for a copy stays held for it (an unfinished call whose result still comes, after a second summary as well).
   const copyHeld = new Set([...base.held].filter(([, why]) => why === COPY_HOLD).map(([id]) => id));
@@ -6845,7 +6953,7 @@ function archivePlannedPath(cfg, sessionId, c) {
 function archiveCosts(c) {
   c.trace = traceLine(c);
   c.traceCost = c.note ? c.trace.length : c.trace.length + 1;
-  c.shortCost = c.resultChars > SHORT_CHARS && !c.hook ? (c.note ? 0 : c.inputChars) + shortText(c).length : c.fullCost;
+  c.shortCost = c.resultChars > SHORT_CHARS && !c.hook && !c.shortDone ? (c.note ? 0 : c.inputChars) + shortText(c).length : c.fullCost;
 }
 
 // One candidate: {id, path?, reused?, rewritten?, skipped?, error?, bytes}. `existing` maps the file names already in the session directory to their sizes; `lim` = {writeBy, hardEnd, gate}:
@@ -7596,7 +7704,7 @@ function ownerProtectedCfg(cfg, messages, early) {
 }
 // --- end of the owner tail ----------------------------------------------------------------------------------------------------------------------
 
-async function decide($, e, cfg, record, started, pending) {
+async function decide($, e, cfg, record, started, pending, regretPins = []) {
   cfg = { ...cfg, usageRecord: record, usagePending: pending }; // every request of this decision adds to its record
   const messages = Array.isArray(e.messages) ? e.messages : [];
   let before = messages.reduce((s, m) => s + messageChars(m), 0);
@@ -7677,7 +7785,7 @@ async function decide($, e, cfg, record, started, pending) {
   // The candidates with the copies among the held calls: a call held for a copy is held like a prose call that names a secret path, never archived (archiveSkip remembers
   // its first answer), and its trace names no input, since a trace is text that a series of traces may send and write; what it started is held with it.
   // With the tail by the open loop every row is looked at; the filter below leaves the loop out.
-  const candidates = findCandidates(messages, cfg.privatePaths, cfg.notifications, { blockTraces: cfg.blockTraces, tailFrom: cfg.tailByLoop ? messages.length : undefined, marks: heldMarks, hookRows: cfg.hookRows, errorDigest: cfg.errorDigest }).filter((c) => (c.note ? c.resIdx : c.useIdx) < keepFrom);
+  const candidates = findCandidates(messages, cfg.privatePaths, cfg.notifications, { blockTraces: cfg.blockTraces, tailFrom: cfg.tailByLoop ? messages.length : undefined, marks: heldMarks, hookRows: cfg.hookRows, shortTail: cfg.shortTail, errorDigest: cfg.errorDigest }).filter((c) => (c.note ? c.resIdx : c.useIdx) < keepFrom);
   record.candidates = candidates.length;
   // Archive: the planned path goes into every trace and cut before the floor and the cascade count their lengths (active only).
   const archMode = archiveModeIn(cfg, record);
@@ -7953,6 +8061,7 @@ async function decide($, e, cfg, record, started, pending) {
     if (cfg.mode === 'active' && run.rows.size) { agentMoved = run.rows; agentTokens = movedTokens(run.stats); }
   }
   record.mentioned = markMentioned(candidates, user);
+  if (cfg.regret === 'active' && regretPins.length) record.regret_pinned = pinRegret(candidates, regretPins);
   let replyEdits;
   let pasteSwaps;
   let stageTokens = 0;
@@ -8148,7 +8257,7 @@ async function decide($, e, cfg, record, started, pending) {
   const heldCalls = new Map(marks?.held);
   for (const id of copyHeld) if (!heldCalls.has(id)) heldCalls.set(id, COPY_HOLD);
   const followed = marks && { secret: marks.secret, held: heldCalls };
-  return { messages: built, before, after, predicted: record.tokens_after_pred, tokensBefore: tokens?.tokens, tokensAfter: record.tokens_after_pred, followed };
+  return { messages: built, before, after, predicted: record.tokens_after_pred, tokensBefore: tokens?.tokens, tokensAfter: record.tokens_after_pred, followed, cut: cfg.regret === 'off' ? undefined : regretCut(candidates) };
 }
 
 async function compact($, e, next) {
@@ -8156,7 +8265,7 @@ async function compact($, e, next) {
   // wait for the measurement of an earlier compaction of this module, or the next request would be measured against that one.
   const passThrough = async () => {
     const out = await next(e);
-    if (e.agentId === undefined && e.trigger !== 'precompute' && !out?.skip) session.pendingAfter = undefined;
+    if (e.agentId === undefined && e.trigger !== 'precompute' && !out?.skip) { session.pendingAfter = undefined; session.regret = undefined; }
     return out;
   };
   let cfg;
@@ -8171,7 +8280,7 @@ async function compact($, e, next) {
   // was, so the gate stays as it was too. The same holds for the measurement still waiting for the request after an earlier compaction
   // of this module: it ends only when the messages were really replaced.
   const armGrowthGate = (out) => {
-    if (e.agentId === undefined && !out?.skip) { session.growthArmed = true; session.growthBase = undefined; session.skipBase = undefined; session.pendingAfter = undefined; }
+    if (e.agentId === undefined && !out?.skip) { session.growthArmed = true; session.growthBase = undefined; session.skipBase = undefined; session.pendingAfter = undefined; session.regret = undefined; }
     return out;
   };
   session.compacting++;
@@ -8184,13 +8293,16 @@ async function compact($, e, next) {
       chars_before: 0, target: cfg.target,
       ...(cfg.shared?.unavailable ? { shared_unavailable: true } : {}),
     };
+    // The keys the regret watch pinned for this session: the next compaction of the main loop takes them once.
+    const regretPins = e.agentId === undefined ? session.regretPins.filter((p) => p.sessionId === record.session_id).map((p) => p.key) : [];
+    if (e.agentId === undefined) session.regretPins = [];
     let decision;
     const initial = { ...record }; // the record a repeated decision starts from
     const abandoned = []; // the usage of the requests of the decisions that were repeated
     let reported = false;
     const pending = newJevUsagePending(); // the requests whose entries are not in the record yet
     try {
-      decision = await decide($, e, cfg, record, started, pending);
+      decision = await decide($, e, cfg, record, started, pending, regretPins);
       // Owner tail: the floor or the plan with the protected text (nothing of it can be lowered) is over the bound of the host. The compaction is decided again with the
       // next boundary, down to the overflow (no protection, or with `keep` the text kept and the gates off), instead of going to the host's summary, which takes the text too.
       for (let again = 0; again < 3 && (decision.fallback === 'floor_above_threshold' || decision.fallback === 'text_above_threshold') && record.owner_tail_applied === true && !record.owner_tail.overflow; again++) {
@@ -8201,7 +8313,7 @@ async function compact($, e, next) {
         }
         for (const key of Object.keys(record)) delete record[key];
         Object.assign(record, initial);
-        decision = await decide($, e, { ...cfg, ownerTailDemote: demote }, record, started, pending);
+        decision = await decide($, e, { ...cfg, ownerTailDemote: demote }, record, started, pending, regretPins);
       }
     } catch (error) {
       decision = { fallback: 'exception' };
@@ -8237,6 +8349,7 @@ async function compact($, e, next) {
         if (copies.size) session.dirCalls.set(e.agentId, { secret: new Map(), held: new Map([...copies].map((id) => [id, COPY_HOLD])) });
         else session.dirCalls.delete(e.agentId);
       }
+      if (!out?.skip) armRegret(cfg, record, decision, e);
       return out;
     }
     if (decision.followed) session.dirCalls.set(e.agentId, decision.followed);
@@ -8246,6 +8359,7 @@ async function compact($, e, next) {
     const installed = armGrowthGate(cfg.handoff && decision.tokensAfter !== undefined ? { messages: decision.messages, tokensBefore: decision.tokensBefore, tokensAfter: decision.tokensAfter } : { messages: decision.messages });
     // The measurement of this compaction replaces any still waiting for an earlier one (armGrowthGate cleared it).
     if (e.agentId === undefined && record.session_id) session.pendingAfter = { cfg, ts: record.ts, sessionId: record.session_id, charsAfter: decision.after, predicted: decision.predicted };
+    armRegret(cfg, record, decision, e);
     return installed;
   } finally {
     session.compacting--;
@@ -8306,7 +8420,7 @@ async function ownThreshold($, e, next) {
     session.lastAttempt = session.turnCount;
     const messages = await $.session.messages();
     let before = messages.reduce((s, m) => s + messageChars(m), 0);
-    const candidates = findCandidates(messages, cfg.privatePaths, cfg.notifications, { blockTraces: cfg.blockTraces, hookRows: cfg.hookRows, tailFrom: cfg.tailByLoop ? openLoopStart(messages, groupsOf(messages, undefined)) : undefined, errorDigest: cfg.errorDigest });
+    const candidates = findCandidates(messages, cfg.privatePaths, cfg.notifications, { blockTraces: cfg.blockTraces, hookRows: cfg.hookRows, tailFrom: cfg.tailByLoop ? openLoopStart(messages, groupsOf(messages, undefined)) : undefined, shortTail: cfg.shortTail, errorDigest: cfg.errorDigest });
     // The blocks and messages that the cuts take off the list count with the costs of the candidates, as in decide (shapeOf), from the API form once it is read.
     const shapeIn = (apiForm, rows) => {
       const group = groupsOf(messages, apiForm);
@@ -8413,4 +8527,6 @@ export function register(on) {
   // A host without the event only loses the measurement.
   try { on('turn.step', firstRequest); } catch { /* no turn.step */ }
   try { on('session.start', sessionStart); } catch { /* no session.start */ }
+  // Only the five watched tools reach the watch, through the matcher; a host without tool.call only loses the regret records.
+  try { on('tool.call', { tool: REGRET_TOOLS }, regretWatch); } catch { /* no tool.call */ }
 }

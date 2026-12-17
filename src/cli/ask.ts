@@ -20,6 +20,7 @@ export type AskProvider = (typeof ASK_PROVIDERS)[number];
 const ASK_PROVIDER_SET = new Set<string>(ASK_PROVIDERS);
 
 const ASK_AGENT_PROMPT_FLAG = '--agent-prompt';
+const ASK_READ_ONLY_FLAG = '--read-only';
 const SAFE_ROLE_PATTERN = /^[a-z][a-z0-9-]*$/;
 const ASK_ADVISOR_SCRIPT_ENV = 'OMC_ASK_ADVISOR_SCRIPT';
 const ASK_ADVISOR_SCRIPT_ENV_ALIAS = 'OMX_ASK_ADVISOR_SCRIPT';
@@ -29,6 +30,7 @@ export interface ParsedAskArgs {
   provider: AskProvider;
   prompt: string;
   agentPromptRole?: string;
+  readOnly?: boolean;
 }
 
 function askUsageError(reason: string): Error {
@@ -131,10 +133,16 @@ export function parseAskArgs(args: readonly string[]): ParsedAskArgs {
   }
 
   let agentPromptRole: string | undefined;
+  let readOnly = false;
   let prompt = '';
 
   for (let i = 0; i < rest.length; i += 1) {
     const token = rest[i];
+    if (token === ASK_READ_ONLY_FLAG) {
+      readOnly = true;
+      continue;
+    }
+
     if (token === ASK_AGENT_PROMPT_FLAG) {
       const role = rest[i + 1]?.trim();
       if (!role || role.startsWith('-')) {
@@ -177,6 +185,7 @@ export function parseAskArgs(args: readonly string[]): ParsedAskArgs {
     provider: provider as AskProvider,
     prompt,
     ...(agentPromptRole ? { agentPromptRole } : {}),
+    ...(readOnly ? { readOnly } : {}),
   };
 }
 
@@ -235,7 +244,7 @@ export async function askCommand(args: string[]): Promise<void> {
 
   const child = spawnSync(
     process.execPath,
-    [advisorScriptPath, parsed.provider, finalPrompt],
+    [advisorScriptPath, ...(parsed.readOnly ? [ASK_READ_ONLY_FLAG] : []), parsed.provider, finalPrompt],
     {
       cwd: process.cwd(),
       env: {
