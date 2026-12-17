@@ -2971,6 +2971,7 @@ describe('jev-compaction module: settings fallback for the options of the stages
     ['OMC_JEV_COMPACT_AGENT_TRIM', '1', (c) => c.agentTrim, true, false],
     ['OMC_JEV_COMPACT_AGENT_STATES', 'standing by', (c) => c.agentStates.test('standing by'), true, false],
     ['OMC_JEV_COMPACT_NOTIFICATIONS', '1', (c) => c.notifications, true, false],
+    ['OMC_JEV_COMPACT_HOOK_ROWS', '1', (c) => Boolean(c.hookRows), true, false],
     ['OMC_JEV_COMPACT_SHORT_TAIL', '1', (c) => c.shortTail, true, false],
     ['CLAUDE_CODE_AUTO_COMPACT_WINDOW', '150000', (c) => c.autoCompactWindow, '150000', undefined],
     ['CLAUDE_CONFIG_DIR', '/cfg/claude', (c) => c.configDir, '/cfg/claude', undefined],
