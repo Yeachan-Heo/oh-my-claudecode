@@ -475,6 +475,7 @@ Opt-in task lists of agents: an MCP tool the agent sends its list to, and the `P
 ### Rules
 
 - The list is what the agent itself sent to a list tool; nothing here judges the work.
+- The HUD reads the main thread's list (read only, `src/lib/task-list-read.ts`) when the transcript has no todos. It is off unless `OMC_TASK_LIST=1` is set in the process environment or the env block of `settings.json`.
 - Details, the event journal, retention and the log files: [HOOKS.md](./HOOKS.md#task-list-scriptslibjev-task-listmjs). Tool and enablement: [REFERENCE.md](./REFERENCE.md).
 
 ---

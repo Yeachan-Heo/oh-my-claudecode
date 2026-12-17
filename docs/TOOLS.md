@@ -786,7 +786,7 @@ wiki_delete(page="deploy-checklist")
 
 ## Task List
 
-Task list of a subagent. Registered only when `OMC_TASK_LIST=1` is set when the MCP server starts.
+Task list of this agent. Registered only when `OMC_TASK_LIST=1` is set when the MCP server starts.
 
 ### Tool
 

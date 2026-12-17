@@ -379,7 +379,7 @@ This is the recommended workflow for any bug that requires running actual servic
 - Static code analysis -> use architect
 
 ## Workflow
-1. Analyze the user's request and break it into tasks using TodoWrite
+1. Analyze the user's request and break it into tasks using the task list (the task_list tool when it is available, otherwise TaskCreate/TaskUpdate or TodoWrite)
 2. Mark the first task in_progress and BEGIN WORKING
 3. Delegate to appropriate subagents based on task type
 4. Coordinate results and handle any issues WITHOUT STOPPING
