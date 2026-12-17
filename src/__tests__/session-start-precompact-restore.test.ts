@@ -192,13 +192,30 @@ describe('session-start.mjs PreCompact checkpoint restore (issue #3730)', () => 
     project = makeProject(tempDir);
   });
 
-  afterEach(() => {
-    try {
-      rmSync(tempDir, { recursive: true, force: true, maxRetries: 20, retryDelay: 200 });
-    } catch (error) {
-      if (process.platform !== 'win32' || (error as NodeJS.ErrnoException).code !== 'EBUSY') throw error;
+  afterEach(async () => {
+    // A detached helper may still write under tempDir briefly. rmSync's
+    // maxRetries only retries the final rmdir after one recursive pass, so an
+    // entry recreated during that pass keeps the directory non-empty for every
+    // retry. Re-run the full removal until the helper exits, without masking a
+    // persistent error.
+    const deadline = Date.now() + 15_000;
+    for (;;) {
+      try {
+        rmSync(tempDir, { recursive: true, force: true });
+        return;
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (process.platform === 'win32' && code === 'EBUSY' && Date.now() >= deadline) return;
+        if (
+          (code !== 'ENOTEMPTY' && code !== 'EBUSY' && code !== 'EPERM')
+          || Date.now() >= deadline
+        ) {
+          throw error;
+        }
+        await new Promise(resolve => setTimeout(resolve, 100));
+      }
     }
-  });
+  }, 20_000);
 
   it('restores the newest checkpoint when source=compact', () => {
     writeCheckpoint(project, new Date(Date.now() - 60_000).toISOString());
