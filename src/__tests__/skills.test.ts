@@ -522,7 +522,8 @@ describe('Builtin Skills', () => {
     });
 
     it('preserves non-OMC hooks when fixing legacy settings hooks (issue #4277)', () => {
-      const raw = readFileSync(join(originalCwd, 'skills', 'omc-doctor', 'SKILL.md'), 'utf-8');
+      // The fix for a legacy hook is a guide section of the skill (printed on request), so the rules are read from both.
+      const raw = readFileSync(join(originalCwd, 'skills', 'omc-doctor', 'SKILL.md'), 'utf-8') + readFileSync(join(originalCwd, 'scripts', 'omc-doctor-guide.md'), 'utf-8');
       const fingerprintIndex: {
         schemaVersion: number;
         provenance: { algorithm: string; tagCount: number };
@@ -898,11 +899,15 @@ describe('Builtin Skills', () => {
     it('should accept native Windows psmux before emitting WSL-required team guidance', () => {
       const skill = getBuiltinSkill('team');
       expect(skill).toBeDefined();
-      expect(skill?.template).toContain('Windows psmux tmux-compatible gate');
-      expect(skill?.template).toContain('do **not** tell users that `/team` requires WSL');
-      expect(skill?.template).toContain('Treat a successful psmux-backed `tmux -V` as tmux available');
-      expect(skill?.template).toContain('continue the normal Team flow; do not emit WSL-required guidance');
-      expect(skill?.template).toContain('Only when no tmux-compatible binary is available');
+      // The psmux gate is a section of the team skill's reference.md, which SKILL.md points to.
+      const skillPath = getBuiltinSkillPath('team');
+      expect(skillPath).toBeDefined();
+      const doc = `${skill?.template}\n${readFileSync(join(skillPath!, '..', 'reference.md'), 'utf8')}`;
+      expect(doc).toContain('Windows psmux tmux-compatible gate');
+      expect(doc).toContain('do **not** tell users that `/team` requires WSL');
+      expect(doc).toContain('Treat a successful psmux-backed `tmux -V` as tmux available');
+      expect(doc).toContain('continue the normal Team flow; do not emit WSL-required guidance');
+      expect(doc).toContain('Only when no tmux-compatible binary is available');
     });
 
     it('documents fail-closed provider preflight instead of implicit Claude fallback', () => {
