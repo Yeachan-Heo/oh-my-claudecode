@@ -76657,7 +76657,8 @@ var init_types10 = __esm({
       "SubagentStop",
       "PreCompact",
       "Stop",
-      "SessionEnd"
+      "SessionEnd",
+      "InstructionsLoaded"
     ];
   }
 });
