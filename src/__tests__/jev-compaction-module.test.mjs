@@ -2948,8 +2948,8 @@ describe('jev-compaction module: mirrors and mods API', () => {
     const envReads = [...source.matchAll(/\$\.env\.get\(([^)]*)\)/g)].map((m) => m[1].trim());
     expect(envReads.length).toBeGreaterThan(5);
     for (const arg of envReads) expect(arg).toMatch(/^'[A-Z_]+'$/);
-    expect([...source.matchAll(/^\s*import\s.*from\s+'([^']+)'/gm)].map((m) => m[1])).toEqual(['../scripts/lib/jev-mask.mjs', '../scripts/lib/jev-series-mask.mjs', '../scripts/lib/jev-points.mjs', '../scripts/lib/jev-key-check.mjs', '../scripts/lib/jev-answers.mjs']);
-    for (const lib of ['jev-mask.mjs', 'jev-series-mask.mjs', 'jev-points.mjs', 'jev-key-check.mjs', 'jev-answers.mjs']) expect(readFileSync(join(root, 'scripts', 'lib', lib), 'utf8')).not.toMatch(/^\s*import\s/m);
+    expect([...source.matchAll(/^\s*import\s.*from\s+'([^']+)'/gm)].map((m) => m[1])).toEqual(['../scripts/lib/jev-mask.mjs', '../scripts/lib/jev-series-mask.mjs', '../scripts/lib/jev-points.mjs', '../scripts/lib/jev-key-check.mjs', '../scripts/lib/jev-answers.mjs', '../scripts/lib/jev-binding.mjs']);
+    for (const lib of ['jev-mask.mjs', 'jev-series-mask.mjs', 'jev-points.mjs', 'jev-key-check.mjs', 'jev-answers.mjs', 'jev-binding.mjs']) expect(readFileSync(join(root, 'scripts', 'lib', lib), 'utf8')).not.toMatch(/^\s*import\s/m);
     expect(source).not.toMatch(/\bimport\s*\(|\brequire\s*\(|\bprocess\.(?:env|argv|cwd|exit|platform)\b/);
     expect(source).not.toMatch(/\$\.ui\.log\s*\(|\$\.clock\.sleep\s*\(/);
   });
@@ -2971,6 +2971,7 @@ describe('jev-compaction module: settings fallback for the options of the stages
     ['OMC_JEV_COMPACT_AGENT_TRIM', '1', (c) => c.agentTrim, true, false],
     ['OMC_JEV_COMPACT_AGENT_STATES', 'standing by', (c) => c.agentStates.test('standing by'), true, false],
     ['OMC_JEV_COMPACT_NOTIFICATIONS', '1', (c) => c.notifications, true, false],
+    ['OMC_JEV_COMPACT_HOOK_ROWS', '1', (c) => Boolean(c.hookRows), true, false],
     ['OMC_JEV_COMPACT_SHORT_TAIL', '1', (c) => c.shortTail, true, false],
     ['CLAUDE_CODE_AUTO_COMPACT_WINDOW', '150000', (c) => c.autoCompactWindow, '150000', undefined],
     ['CLAUDE_CONFIG_DIR', '/cfg/claude', (c) => c.configDir, '/cfg/claude', undefined],
