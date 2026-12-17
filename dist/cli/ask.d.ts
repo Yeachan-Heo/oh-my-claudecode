@@ -5,6 +5,7 @@ export interface ParsedAskArgs {
     provider: AskProvider;
     prompt: string;
     agentPromptRole?: string;
+    readOnly?: boolean;
 }
 export declare function parseAskArgs(args: readonly string[]): ParsedAskArgs;
 export declare function resolveAskAdvisorScriptPath(packageRoot?: string, env?: NodeJS.ProcessEnv): string;

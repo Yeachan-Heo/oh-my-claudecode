@@ -16,6 +16,7 @@ export const ASK_USAGE = [
 const ASK_PROVIDERS = ['claude', 'codex', 'gemini', 'antigravity', 'grok', 'cursor', 'muse'];
 const ASK_PROVIDER_SET = new Set(ASK_PROVIDERS);
 const ASK_AGENT_PROMPT_FLAG = '--agent-prompt';
+const ASK_READ_ONLY_FLAG = '--read-only';
 const SAFE_ROLE_PATTERN = /^[a-z][a-z0-9-]*$/;
 const ASK_ADVISOR_SCRIPT_ENV = 'OMC_ASK_ADVISOR_SCRIPT';
 const ASK_ADVISOR_SCRIPT_ENV_ALIAS = 'OMX_ASK_ADVISOR_SCRIPT';
@@ -101,9 +102,14 @@ export function parseAskArgs(args) {
         throw askUsageError('Missing prompt text.');
     }
     let agentPromptRole;
+    let readOnly = false;
     let prompt = '';
     for (let i = 0; i < rest.length; i += 1) {
         const token = rest[i];
+        if (token === ASK_READ_ONLY_FLAG) {
+            readOnly = true;
+            continue;
+        }
         if (token === ASK_AGENT_PROMPT_FLAG) {
             const role = rest[i + 1]?.trim();
             if (!role || role.startsWith('-')) {
@@ -140,6 +146,7 @@ export function parseAskArgs(args) {
         provider: provider,
         prompt,
         ...(agentPromptRole ? { agentPromptRole } : {}),
+        ...(readOnly ? { readOnly } : {}),
     };
 }
 export function resolveAskAdvisorScriptPath(packageRoot = getPackageRoot(), env = process.env) {
@@ -180,7 +187,7 @@ export async function askCommand(args) {
         const agentPromptContent = await resolveAgentPromptContent(parsed.agentPromptRole, promptsDir);
         finalPrompt = `${agentPromptContent}\n\n${parsed.prompt}`;
     }
-    const child = spawnSync(process.execPath, [advisorScriptPath, parsed.provider, finalPrompt], {
+    const child = spawnSync(process.execPath, [advisorScriptPath, ...(parsed.readOnly ? [ASK_READ_ONLY_FLAG] : []), parsed.provider, finalPrompt], {
         cwd: process.cwd(),
         env: {
             ...process.env,
