@@ -90,9 +90,14 @@ export function fakeDollar({ env = ACTIVE_ENV, settingsEnv, respond = jev, messa
 /** A usage of the host with a window of 200000 tokens, a threshold of 167000 and `tokens` in the context. */
 export const hostUsage = (tokens) => (opts) => ({ context: { tokens, window: 200000, ...(opts?.breakdown ? { breakdown: { rawMaxTokens: 200000, autoCompactThreshold: 167000 } } : {}) } });
 
+/** The matchers the module registered with `on(event, matcher, hook)`, by event: read as `handlers[MATCHERS]['tool.call'].tool`. */
+export const MATCHERS = Symbol('matchers');
 export function load(mod) {
-  const handlers = {};
-  (mod?.register ?? register)((event, hook) => { handlers[event] = hook; });
+  const handlers = { [MATCHERS]: {} };
+  (mod?.register ?? register)((event, a, b) => {
+    handlers[event] = b ?? a;
+    if (b) handlers[MATCHERS][event] = a;
+  });
   return handlers;
 }
 export async function compactOnce(messages, options = {}, event = {}) {

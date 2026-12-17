@@ -26,6 +26,12 @@ const PROVIDER_BINARIES = {
 // JSON-RPC. Both accept `--prompt-file`, so hand them the prompt in a private
 // temp file instead of argv or stdin.
 const PROMPT_FILE_PROVIDERS = new Set(['muse', 'grok']);
+
+// Per-call read-only mode. `omc ask` passes it as the first argument, before the
+// provider, only when the caller asked for it. Providers outside READ_ONLY_PROVIDERS
+// are not wired for read-only and fail instead of running with write access.
+const READ_ONLY_FLAG = '--read-only';
+const READ_ONLY_PROVIDERS = ['claude', 'codex', 'gemini'];
 const SHOULD_USE_WINDOWS_SHELL = process.platform === 'win32';
 
 // Antigravity (`agy`) headless print mode has a known upstream non-TTY bug
@@ -60,7 +66,8 @@ const MUSE_TIMEOUT_MS = parseTimeoutMs('muse', 'OMC_MUSE_TIMEOUT_MS', TIMEOUT_DE
  * Build CLI args for a given provider.
  * - claude: `claude -p <prompt>` (or `claude -p` reading the prompt from stdin)
  * - codex: `codex exec --dangerously-bypass-approvals-and-sandbox <prompt>`
- * - gemini: `gemini -p <prompt> --yolo`
+ *   (read-only: `codex exec --sandbox read-only <prompt>`)
+ * - gemini: `gemini -p <prompt> --yolo` (read-only: `--approval-mode plan` instead of `--yolo`)
  * - antigravity: `agy --dangerously-skip-permissions -p <prompt>` (Antigravity CLI;
  *   `-p` takes the prompt as its value and cannot read it from stdin, so the
  *   prompt is always passed as an arg with approval flags first)
@@ -70,12 +77,16 @@ const MUSE_TIMEOUT_MS = parseTimeoutMs('muse', 'OMC_MUSE_TIMEOUT_MS', TIMEOUT_DE
  * - muse: `muse exec --prompt-file <file> --approval-mode never --user-input-auto-resolve`
  *   (headless; preserves Muse's configured sandbox behavior)
  */
-function buildProviderArgs(provider, prompt, { pipePromptViaStdin = false, promptFile } = {}) {
+function buildProviderArgs(provider, prompt, { pipePromptViaStdin = false, promptFile, readOnly = false } = {}) {
   if (provider === 'codex') {
+    if (readOnly) {
+      return ['exec', '--sandbox', 'read-only', pipePromptViaStdin ? '-' : prompt];
+    }
     return ['exec', '--dangerously-bypass-approvals-and-sandbox', pipePromptViaStdin ? '-' : prompt];
   }
   if (provider === 'gemini') {
-    return pipePromptViaStdin ? ['--yolo'] : ['-p', prompt, '--yolo'];
+    const modeArgs = readOnly ? ['--approval-mode', 'plan'] : ['--yolo'];
+    return pipePromptViaStdin ? modeArgs : ['-p', prompt, ...modeArgs];
   }
   if (provider === 'antigravity') {
     // Antigravity (`agy`): `-p`/`--print` takes the prompt as its VALUE (next
@@ -99,6 +110,12 @@ function buildProviderArgs(provider, prompt, { pipePromptViaStdin = false, promp
     return ['--print', '--force', '--trust', '--sandbox', 'disabled', prompt];
   }
   // claude: `claude -p` reads the prompt from stdin when no prompt arg is given.
+  if (readOnly) {
+    // Plan permission mode plus read-only tools. `--tools` is variadic, so the
+    // prompt must come before it or the prompt would be parsed as a tool name.
+    const readOnlyArgs = ['--permission-mode', 'plan', '--tools', 'Read,Grep,Glob'];
+    return pipePromptViaStdin ? ['-p', ...readOnlyArgs] : ['-p', prompt, ...readOnlyArgs];
+  }
   return pipePromptViaStdin ? ['-p'] : ['-p', prompt];
 }
 
@@ -156,7 +173,8 @@ function timestampToken(date = new Date()) {
 }
 
 function parseArgs(argv) {
-  const [providerRaw, ...rest] = argv;
+  const readOnly = argv[0] === READ_ONLY_FLAG;
+  const [providerRaw, ...rest] = readOnly ? argv.slice(1) : argv;
   const provider = (providerRaw || '').toLowerCase();
 
   if (!provider || !(provider in PROVIDER_BINARIES)) {
@@ -175,10 +193,10 @@ function parseArgs(argv) {
       usage();
       process.exit(1);
     }
-    return { provider, prompt };
+    return { provider, prompt, readOnly };
   }
 
-  return { provider, prompt: rest.join(' ').trim() };
+  return { provider, prompt: rest.join(' ').trim(), readOnly };
 }
 
 // Strip Claude session markers so provider advisors do not detect or inherit the active Claude Code session.
@@ -328,8 +346,13 @@ async function writeArtifact({ provider, originalTask, finalPrompt, rawOutput, e
 }
 
 async function main() {
-  const { provider, prompt } = parseArgs(process.argv.slice(2));
+  const { provider, prompt, readOnly } = parseArgs(process.argv.slice(2));
   const binary = PROVIDER_BINARIES[provider];
+
+  if (readOnly && !READ_ONLY_PROVIDERS.includes(provider)) {
+    console.error(`[ask-${provider}] ${READ_ONLY_FLAG} is not supported for ${provider}; supported providers: ${READ_ONLY_PROVIDERS.join(', ')}.`);
+    process.exit(1);
+  }
 
   guardProviderPlatform(provider);
   ensureBinary(provider, binary);
@@ -352,7 +375,7 @@ async function main() {
         promptFile = `"${promptFile}"`;
       }
     }
-    const providerArgs = buildProviderArgs(provider, prompt, { pipePromptViaStdin, promptFile });
+    const providerArgs = buildProviderArgs(provider, prompt, { pipePromptViaStdin, promptFile, readOnly });
     run = spawnSync(binary, providerArgs, {
       encoding: 'utf8',
       maxBuffer: 10 * 1024 * 1024,

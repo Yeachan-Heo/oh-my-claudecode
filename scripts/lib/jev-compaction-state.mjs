@@ -62,6 +62,7 @@ import { atomicWriteFileSync } from './atomic-write.mjs';
 import { renderBinding } from './jev-binding.mjs';
 import { maskSecrets } from './jev-mask.mjs';
 import { cleanForJevLong } from './jev-series-mask.mjs';
+import { transcriptAgent } from './jev-task-list.mjs';
 
 export const POINT = 'compaction';
 export const REGISTRY_CHARS = 1500;
@@ -201,8 +202,11 @@ export function errorKey(tool, input) {
   return `${tool} ${responseText(i).slice(0, 100)}`;
 }
 
-/** Registry events of one PostToolUse ("post") or PostToolUseFailure ("failure") input. */
-export function recordCompactionState(kind, data, env = process.env) {
+/**
+ * Registry events of one PostToolUse ("post") or PostToolUseFailure ("failure") input. `listRecord` is the task list of the agent after a
+ * list call (see recordListCall in jev-task-list.mjs), or null: the open tasks of that list are the tasks event of the call.
+ */
+export function recordCompactionState(kind, data, env = process.env, listRecord = null) {
   try {
     const sessionId = data?.session_id || data?.sessionId;
     if (!sessionId || !compactionEnabled(env)) return;
@@ -231,6 +235,8 @@ export function recordCompactionState(kind, data, env = process.env) {
         events.push({ t: 'tasks', v: input.todos.filter((x) => x && x.status !== 'completed').slice(0, taskRecordCap(env)).map((x) => ({ text: taskText(x.content ?? x.activeForm, env), status: String(x.status ?? '') })) });
       } else if (/(^|__)update_plan$/.test(tool) && Array.isArray(input.items)) {
         events.push({ t: 'tasks', v: input.items.filter((x) => x && x.status !== 'completed').slice(0, taskRecordCap(env)).map((x) => ({ text: taskText(x.content, env), status: String(x.status ?? '') })) });
+      } else if (/(^|__)task_list$/.test(tool) && Array.isArray(listRecord?.items)) {
+        events.push({ t: 'tasks', v: listRecord.items.filter((x) => x && x.status !== 'completed').slice(0, taskRecordCap(env)).map((x) => ({ text: taskText(x.content, env), status: String(x.status ?? '') })) });
       } else if (tool === 'TaskCreate' && (input.subject || input.description)) {
         events.push({ t: 'task+', id: taskIdOf(data.tool_response) ?? null, text: taskText(input.subject || input.description, env) });
       } else if (tool === 'TaskUpdate' && input.taskId !== undefined) {
@@ -307,9 +313,6 @@ function appendRows(logDir, rows, env = process.env) {
     return true;
   } catch { return false; }
 }
-
-// The agent whose transcript a SessionStart names (<session>/subagents/agent-<id>.jsonl), else undefined.
-const agentOfTranscript = (path) => { const m = /[\\/]subagents[\\/]agent-([^\\/]+)\.jsonl$/.exec(String(path ?? '')); return m ? m[1] : undefined; };
 
 // A session that started before the module file was installed runs the classic hooks of the new
 // version but not the module (mods load at session start), so its compactions say nothing about it.
@@ -504,7 +507,7 @@ function claim(entries, data, now) {
   const fresh = entries
     .filter((x) => x.record?.event === 'compact' && now - Date.parse(x.record.ts) < RECORD_MATCH_MS)
     .sort((a, b) => Date.parse(b.record.ts) - Date.parse(a.record.ts));
-  const agent = agentOfTranscript(data.transcript_path);
+  const agent = transcriptAgent(data.transcript_path);
   if (agent) {
     const exact = fresh.find((x) => x.record.agent_id === agent || x.record.agent_id === `agent-${agent}`);
     if (exact) return exact;
@@ -547,7 +550,7 @@ export function afterSessionStart(data, { logDir, writers } = {}, env = process.
     const rows = merged.map((x) => x.record ?? { ts: new Date(now).toISOString(), point: POINT, event: 'bad_module_file', session_id: sessionId, agent_id: null, file: x.name });
     const out = {};
     if (data.source === 'compact') {
-      const agent = claimed ? claimed.record.agent_id : (agentOfTranscript(data.transcript_path) ?? data.agent_id ?? null);
+      const agent = claimed ? claimed.record.agent_id : (transcriptAgent(data.transcript_path) ?? data.agent_id ?? null);
       if (!claimed && startedBeforeModule(data.transcript_path)) {
         // The session started before the module was installed: not a missing module, but the built-in
         // summary ran, so the registry still goes in.
