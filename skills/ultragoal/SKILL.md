@@ -94,6 +94,7 @@ the commands below and in generated handoffs with `oh-my-claudecode.js`, or use
    ```
    omc ultragoal status
    ```
+   Once every story is resolved, the output ends with the line `ultragoal: DONE (all stories resolved)`. The aggregate `/goal` condition of new plans names that line as its completion proof.
 
 </How_To_Use>
 
