@@ -2983,6 +2983,8 @@ describe('jev-compaction module: settings fallback for the options of the stages
     ['OMC_JEV_COMPACT_BLOCKS', 'active', (c) => c.blocks, 'active', 'off'],
     ['OMC_JEV_COMPACT_VERDICTS', 'off', (c) => c.verdicts, 'off', 'active'],
     ['OMC_JEV_COMPACT_BLOCK_QUESTIONS', 'shared', (c) => c.blockQuestions, 'shared', 'full'],
+    ['OMC_JEV_COMPACT_BINDING', 'active', (c) => c.binding, true, false],
+    ['OMC_JEV_COMPACT_BINDING_MARKERS', 'nigdy,nie wolno', (c) => c.bindingMarkers, ['nigdy', 'nie wolno'], ['do not', "don't", 'don\u2019t', 'never', 'must not']],
     ['OMC_JEV_COMPACT_WINDOW_CHARS', '9000', (c) => c.windowChars, 9000, undefined],
     ['OMC_JEV_COMPACT_MAX_PARALLEL', '2', (c) => c.maxParallel, 2, 0],
     ['OMC_JEV_COMPACT_BLOCK_RETRY_MS', '123000', (c) => c.blockRetryMs, 123000, 600000],
