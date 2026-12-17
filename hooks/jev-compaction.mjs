@@ -310,6 +310,15 @@ const FLOOR_MARGIN = 0.2;
 const HOST_MIN_CUT = 0.3;
 // The text of the skip the module answers its own request with (ownThreshold tells it from another mod's skip).
 const OWN_SKIP_PREFIX = 'jev-compaction:';
+// The regret watch (OMC_JEV_COMPACT_REGRET): the input fields that make up the key of a call, per tool. The names are the tool's input fields as the host
+// hands them on the tool.call event; a host that names them otherwise changes this map only. Only these five tools are watched.
+const REGRET_FIELDS = Object.freeze({
+  Read: ['file_path', 'offset', 'limit'], Grep: ['pattern', 'path', 'glob'], Glob: ['pattern', 'path'], Bash: ['command'], WebFetch: ['url'],
+});
+const REGRET_TOOLS = Object.keys(REGRET_FIELDS);
+const REGRET_KEEP = new Set(['short', 'trace', 'drop']); // the keeps that cut a result
+const REGRET_CALLS = 30; // calls of the main loop after a compaction that the watch follows
+const REGRET_CUT_MAX = 500; // cut results per compaction that the watch keeps keys for, the newest first
 // The usual target of the token cascade's rule: the share of the window (OMC_JEV_COMPACT_TARGET_PERCENT), capped at 75 % of the threshold, then
 // 85 % of that. A compaction at or below it is manual: only the scores decide (manualPlan), and the floor is not checked.
 const TARGET_OF_THRESHOLD = 0.75;
@@ -794,6 +803,7 @@ function freshState() {
     turnCount: 0, lastAttempt: -Infinity, hostCannot: false, compactWindow: undefined, windowTurn: -Infinity,
     cachedConfig: undefined, cachedAt: -Infinity, growthArmed: false, growthBase: undefined, skipBase: undefined, ownCompactInFlight: false,
     batchRefusedUntil: new Map(), pendingAfter: undefined, moduleRev: undefined, agentChecked: undefined,
+    regret: undefined, regretPins: [], // the regret watch of the last compaction, and the keys it pinned for the next one (regretWatch)
     blockVerdicts: new Map(), blockHeld: new Map(), blockBackground: { busy: false, at: -Infinity, run: undefined, stop: false },
     blockAsk: new Map(), // per session and per block: the failed attempts of the question and when the block may be asked about again (the host process keeps the module for the whole session, so no file is needed)
   };
@@ -873,6 +883,7 @@ export async function readConfig($) {
     OMC_JEV_COMPACT_OWNER_TAIL_AGENTS: await $.env.get('OMC_JEV_COMPACT_OWNER_TAIL_AGENTS'),
     OMC_JEV_COMPACT_OWNER_TAIL_OVERFLOW: await $.env.get('OMC_JEV_COMPACT_OWNER_TAIL_OVERFLOW'),
     OMC_JEV_COMPACT_JEV_STAGES: await $.env.get('OMC_JEV_COMPACT_JEV_STAGES'),
+    OMC_JEV_COMPACT_REGRET: await $.env.get('OMC_JEV_COMPACT_REGRET'),
     OMC_JEV_BREAKER: await $.env.get('OMC_JEV_BREAKER'),
     OMC_JEV_MAX_RPM: await $.env.get('OMC_JEV_MAX_RPM'),
     OMC_JEV_BREAKER_DIR: await $.env.get('OMC_JEV_BREAKER_DIR'),
@@ -1011,6 +1022,8 @@ export async function readConfig($) {
     jevStages: String(env.OMC_JEV_COMPACT_JEV_STAGES ?? '').trim() === 'active',
     // In the second round the owner's blocks that Jev kept (level 2-3) go after every other candidate; they come down only when nothing else is left (default off).
     ownerLast: String(env.OMC_JEV_COMPACT_OWNER_LAST ?? '').trim() === 'active',
+    // Regret watch (off unless shadow or active): a call after a compaction that repeats a call the compaction just cut is recorded; active also keeps its result in the next compaction.
+    regret: regretModeOf(env.OMC_JEV_COMPACT_REGRET),
     // Archive of calls and results (off unless OMC_JEV_COMPACT_ARCHIVE says shadow or active): the files of the cut results go to <state dir>/compaction-archive.
     archive: archiveModeOf(env.OMC_JEV_COMPACT_ARCHIVE),
     archiveDir: stateDir ? `${stateDir}/compaction-archive` : undefined,
@@ -4364,6 +4377,87 @@ function sessionStart($, e, next) {
   return next(e);
 }
 
+// OMC_JEV_COMPACT_REGRET: `shadow` or `active` (case and surrounding spaces do not matter); any other value is off.
+function regretModeOf(raw) {
+  const mode = String(raw ?? '').trim().toLowerCase();
+  return mode === 'shadow' || mode === 'active' ? mode : 'off';
+}
+
+// The key of a call for the regret watch: the tool and its input fields (REGRET_FIELDS). A part of a file read at another offset is another call.
+function regretKey(tool, input) {
+  const i = input && typeof input === 'object' ? input : {};
+  return contentHash(JSON.stringify([tool, (REGRET_FIELDS[tool] ?? []).map((f) => i[f] ?? null)]));
+}
+
+// The calls the compaction cut (kept as a trace, shortened or removed), by key, the newest first. Notifications and the other tools are not watched.
+function regretCut(candidates) {
+  const cut = new Map();
+  for (let i = candidates.length - 1; i >= 0 && cut.size < REGRET_CUT_MAX; i--) {
+    const c = candidates[i];
+    if (c.note || !REGRET_KEEP.has(c.keep) || !REGRET_TOOLS.includes(c.use?.tool)) continue;
+    const key = regretKey(c.use.tool, c.use.input);
+    if (!cut.has(key)) cut.set(key, { tool: c.use.tool, keep: c.keep, score: c.score });
+  }
+  return cut;
+}
+
+// The newest result of each pinned key keeps a score of one, as a result the owner named does (markMentioned). Returns how many results it held.
+function pinRegret(candidates, keys) {
+  let pinned = 0;
+  for (const key of keys) {
+    const c = candidates.findLast((x) => !x.note && REGRET_TOOLS.includes(x.use?.tool) && !x.secret && x.textOnly && regretKey(x.use.tool, x.use.input) === key);
+    if (!c) continue;
+    c.score = Math.max(c.score, 1);
+    c.asked = true;
+    pinned++;
+  }
+  return pinned;
+}
+
+// The watch of the calls a compaction of the main loop cut. It stays armed until the next exchange of the main loop replaces the conversation again
+// (armGrowthGate, passThrough), or REGRET_CALLS calls of the main loop have passed.
+function armRegret(cfg, record, decision, e) {
+  if (cfg.regret === 'off' || e.agentId !== undefined || !record.session_id || !decision.cut?.size) return;
+  session.regret = { cfg, sessionId: record.session_id, ts: record.ts, cut: decision.cut, calls: 0 };
+}
+
+// tool.call of the five watched tools (register). While a watch is armed, a call whose key is a cut call is recorded once; active also pins the key for the
+// next compaction. Without the switch no watch is armed, so the call goes on at once and nothing of $ is read. The watch never breaks a call.
+function regretWatch($, e, next) {
+  const watch = session.regret;
+  if (!watch || !REGRET_TOOLS.includes(e?.tool)) return next(e);
+  try {
+    // A call of a subagent is not the main loop's, when the host names its agent on the event (the record says when it does not: agent_unknown).
+    if (e.agentId !== undefined) return next(e);
+    watch.calls++;
+    if (watch.calls > REGRET_CALLS) { session.regret = undefined; return next(e); }
+    const key = regretKey(e.tool, e);
+    const hit = watch.cut.get(key);
+    if (hit) {
+      watch.cut.delete(key);
+      void regretHit($, watch, key, hit, watch.calls);
+    }
+  } catch { /* the watch never breaks a call */ }
+  return next(e);
+}
+
+// The record of a hit, written only while the session is still the one the compaction ran in (else the watch ends). Active pins the key for the next compaction.
+async function regretHit($, watch, key, hit, calls) {
+  try {
+    if ((await sessionIdOf($)) !== watch.sessionId) {
+      if (session.regret === watch) session.regret = undefined;
+      return;
+    }
+    if (watch.cfg.regret === 'active') session.regretPins.push({ key, sessionId: watch.sessionId });
+    await writeRecord($, watch.cfg, {
+      ts: isoNow(), point: POINT, event: 'regret', session_id: watch.sessionId, compact_ts: watch.ts, mode: watch.cfg.regret,
+      tool: hit.tool, keep: hit.keep, score: hit.score, calls_after: calls,
+      // Set until the host's tool.call event is known to name its agent: then a subagent's call in the window may have counted too.
+      agent_unknown: true,
+    });
+  } catch { /* the watch never breaks a call */ }
+}
+
 function noteFailures(failures, now) {
   for (const f of failures) {
     if (f.pauseMs && now + f.pauseMs > session.pausedUntil) { session.pausedUntil = now + f.pauseMs; session.pauseReason = f.kind; }
@@ -7551,7 +7645,7 @@ function ownerProtectedCfg(cfg, messages, early) {
 }
 // --- end of the owner tail ----------------------------------------------------------------------------------------------------------------------
 
-async function decide($, e, cfg, record, started, pending) {
+async function decide($, e, cfg, record, started, pending, regretPins = []) {
   cfg = { ...cfg, usageRecord: record, usagePending: pending }; // every request of this decision adds to its record
   const messages = Array.isArray(e.messages) ? e.messages : [];
   let before = messages.reduce((s, m) => s + messageChars(m), 0);
@@ -7907,6 +8001,7 @@ async function decide($, e, cfg, record, started, pending) {
     if (cfg.mode === 'active' && run.rows.size) { agentMoved = run.rows; agentTokens = movedTokens(run.stats); }
   }
   record.mentioned = markMentioned(candidates, user);
+  if (cfg.regret === 'active' && regretPins.length) record.regret_pinned = pinRegret(candidates, regretPins);
   let replyEdits;
   let pasteSwaps;
   let stageTokens = 0;
@@ -8102,7 +8197,7 @@ async function decide($, e, cfg, record, started, pending) {
   const heldCalls = new Map(marks?.held);
   for (const id of copyHeld) if (!heldCalls.has(id)) heldCalls.set(id, COPY_HOLD);
   const followed = marks && { secret: marks.secret, held: heldCalls };
-  return { messages: built, before, after, predicted: record.tokens_after_pred, tokensBefore: tokens?.tokens, tokensAfter: record.tokens_after_pred, followed };
+  return { messages: built, before, after, predicted: record.tokens_after_pred, tokensBefore: tokens?.tokens, tokensAfter: record.tokens_after_pred, followed, cut: cfg.regret === 'off' ? undefined : regretCut(candidates) };
 }
 
 async function compact($, e, next) {
@@ -8110,7 +8205,7 @@ async function compact($, e, next) {
   // wait for the measurement of an earlier compaction of this module, or the next request would be measured against that one.
   const passThrough = async () => {
     const out = await next(e);
-    if (e.agentId === undefined && e.trigger !== 'precompute' && !out?.skip) session.pendingAfter = undefined;
+    if (e.agentId === undefined && e.trigger !== 'precompute' && !out?.skip) { session.pendingAfter = undefined; session.regret = undefined; }
     return out;
   };
   let cfg;
@@ -8125,7 +8220,7 @@ async function compact($, e, next) {
   // was, so the gate stays as it was too. The same holds for the measurement still waiting for the request after an earlier compaction
   // of this module: it ends only when the messages were really replaced.
   const armGrowthGate = (out) => {
-    if (e.agentId === undefined && !out?.skip) { session.growthArmed = true; session.growthBase = undefined; session.skipBase = undefined; session.pendingAfter = undefined; }
+    if (e.agentId === undefined && !out?.skip) { session.growthArmed = true; session.growthBase = undefined; session.skipBase = undefined; session.pendingAfter = undefined; session.regret = undefined; }
     return out;
   };
   session.compacting++;
@@ -8138,13 +8233,16 @@ async function compact($, e, next) {
       chars_before: 0, target: cfg.target,
       ...(cfg.shared?.unavailable ? { shared_unavailable: true } : {}),
     };
+    // The keys the regret watch pinned for this session: the next compaction of the main loop takes them once.
+    const regretPins = e.agentId === undefined ? session.regretPins.filter((p) => p.sessionId === record.session_id).map((p) => p.key) : [];
+    if (e.agentId === undefined) session.regretPins = [];
     let decision;
     const initial = { ...record }; // the record a repeated decision starts from
     const abandoned = []; // the usage of the requests of the decisions that were repeated
     let reported = false;
     const pending = newJevUsagePending(); // the requests whose entries are not in the record yet
     try {
-      decision = await decide($, e, cfg, record, started, pending);
+      decision = await decide($, e, cfg, record, started, pending, regretPins);
       // Owner tail: the floor or the plan with the protected text (nothing of it can be lowered) is over the bound of the host. The compaction is decided again with the
       // next boundary, down to the overflow (no protection, or with `keep` the text kept and the gates off), instead of going to the host's summary, which takes the text too.
       for (let again = 0; again < 3 && (decision.fallback === 'floor_above_threshold' || decision.fallback === 'text_above_threshold') && record.owner_tail_applied === true && !record.owner_tail.overflow; again++) {
@@ -8155,7 +8253,7 @@ async function compact($, e, next) {
         }
         for (const key of Object.keys(record)) delete record[key];
         Object.assign(record, initial);
-        decision = await decide($, e, { ...cfg, ownerTailDemote: demote }, record, started, pending);
+        decision = await decide($, e, { ...cfg, ownerTailDemote: demote }, record, started, pending, regretPins);
       }
     } catch (error) {
       decision = { fallback: 'exception' };
@@ -8191,6 +8289,7 @@ async function compact($, e, next) {
         if (copies.size) session.dirCalls.set(e.agentId, { secret: new Map(), held: new Map([...copies].map((id) => [id, COPY_HOLD])) });
         else session.dirCalls.delete(e.agentId);
       }
+      if (!out?.skip) armRegret(cfg, record, decision, e);
       return out;
     }
     if (decision.followed) session.dirCalls.set(e.agentId, decision.followed);
@@ -8200,6 +8299,7 @@ async function compact($, e, next) {
     const installed = armGrowthGate(cfg.handoff && decision.tokensAfter !== undefined ? { messages: decision.messages, tokensBefore: decision.tokensBefore, tokensAfter: decision.tokensAfter } : { messages: decision.messages });
     // The measurement of this compaction replaces any still waiting for an earlier one (armGrowthGate cleared it).
     if (e.agentId === undefined && record.session_id) session.pendingAfter = { cfg, ts: record.ts, sessionId: record.session_id, charsAfter: decision.after, predicted: decision.predicted };
+    armRegret(cfg, record, decision, e);
     return installed;
   } finally {
     session.compacting--;
@@ -8367,4 +8467,6 @@ export function register(on) {
   // A host without the event only loses the measurement.
   try { on('turn.step', firstRequest); } catch { /* no turn.step */ }
   try { on('session.start', sessionStart); } catch { /* no session.start */ }
+  // Only the five watched tools reach the watch, through the matcher; a host without tool.call only loses the regret records.
+  try { on('tool.call', { tool: REGRET_TOOLS }, regretWatch); } catch { /* no tool.call */ }
 }
