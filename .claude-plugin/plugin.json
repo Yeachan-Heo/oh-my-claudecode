@@ -31,6 +31,7 @@
     "./skills/bro/",
     "./skills/cancel/",
     "./skills/configure-notifications/",
+    "./skills/contribute-fix/",
     "./skills/correct/",
     "./skills/create-formal-verification-skill/",
     "./skills/create-verification-skill/",
