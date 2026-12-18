@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+/* global process */
 /**
  * Reviewer recommendation and review request for one pull request (manual skill pr-reviewers).
  *
