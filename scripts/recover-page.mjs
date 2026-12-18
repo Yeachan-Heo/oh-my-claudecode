@@ -6,7 +6,7 @@
  * Port of hermes-agent skills/web/blocked-page-recovery/scripts/recover_page.py
  * (MIT, Copyright (c) 2025 Nous Research). The routes, body validation and the
  * fake-success rules follow that file. Additions here: the API-first pivot
- * (discoverFeeds) and a time budget across routes.
+ * (pivotCandidates) and a time budget across routes.
  *
  * Usage: node scripts/recover-page.mjs <http(s) url> [--json]
  * Exit codes: 0 recovered, 2 bad invocation, 3 no route produced a usable body.
@@ -198,25 +198,41 @@ function attribute(tag, name) {
   return match ? match[1].trim() : null;
 }
 
-/**
- * Feed addresses for the API-first pivot: <link rel="alternate"> RSS and Atom
- * links in the HTML, then the same-host feed, RSS and sitemap candidates.
- */
-export function discoverFeeds(html, baseUrl) {
-  const found = new Set();
+/** RSS and Atom <link rel="alternate"> addresses in the HTML that point at the page's own https host. */
+function alternateFeeds(html, page) {
+  const found = [];
   for (const tag of String(html).match(/<link\b[^>]*>/gi) ?? []) {
     const rel = attribute(tag, 'rel');
     const type = attribute(tag, 'type');
     const href = attribute(tag, 'href');
     if (!rel || !/\balternate\b/i.test(rel) || !href || !FEED_TYPES.includes(type?.toLowerCase())) continue;
+    let target;
     try {
-      found.add(new URL(href, baseUrl).href);
+      target = new URL(href, page);
     } catch {
-      // A malformed href is not a feed address.
+      continue; // A malformed href is not a feed address.
     }
+    if (target.protocol === 'https:' && target.host === page.host) found.push(target.href);
   }
-  for (const path of FEED_CANDIDATES) found.add(new URL(path, baseUrl).href);
-  return [...found];
+  return found;
+}
+
+/**
+ * Same-host https addresses to try when the page itself is blocked, in order:
+ * the API form of the path, the .json form, GraphQL (reported, never queried),
+ * alternate feeds from the HTML of a recovered copy, then the feed, RSS and
+ * sitemap guesses. Duplicates are removed.
+ */
+export function pivotCandidates(url, html = '') {
+  const page = new URL(url);
+  const origin = `https://${page.host}`;
+  const trimmed = page.pathname.replace(/\/+$/, '');
+  const found = [`${origin}/api${page.pathname}`];
+  if (trimmed) found.push(`${origin}${trimmed}.json`);
+  found.push(`${origin}/graphql`);
+  found.push(...alternateFeeds(html, page));
+  for (const path of FEED_CANDIDATES) found.push(`${origin}${path}`);
+  return [...new Set(found)];
 }
 
 function provenanceNote(result) {
@@ -234,9 +250,8 @@ async function main(argv) {
     return 2;
   }
   const result = await recoverPage(url);
-  const feeds = discoverFeeds(result.text, url);
   if (json) {
-    process.stdout.write(`${JSON.stringify({ ...result, feeds }, null, 2)}\n`);
+    process.stdout.write(`${JSON.stringify({ ...result, pivot: pivotCandidates(url, result.text) }, null, 2)}\n`);
   } else if (result.ok) {
     process.stdout.write(result.text);
     process.stderr.write(provenanceNote(result));
