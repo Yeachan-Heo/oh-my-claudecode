@@ -94,7 +94,6 @@ import {
   buildValidatedWorkerLaunchDescriptor,
   validateWorkerLaunchDescriptor,
   getWorkerEnv as getModelWorkerEnv,
-  cliHomeEnv,
   isPromptModeAgent,
   getPromptModeArgs,
   resolveDefaultWorkerModel,
@@ -184,6 +183,7 @@ import { loadConfig } from "../config/loader.js";
 import {
   buildResolvedRoutingSnapshot,
   getRoleRoutingSpec,
+  cliHomeEnv,
 } from "./stage-router.js";
 import { routeTaskToRole } from "./role-router.js";
 import { normalizeDelegationRole } from "../features/delegation-routing/types.js";

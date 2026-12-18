@@ -200,6 +200,14 @@ export function resolveRoleAssignment(
   return { provider, model, agent, reasoningEffort, ...(cliHome ? { cliHome } : {}) };
 }
 
+/**
+ * Env of the worker of a role that names a CLI account: its CLI home variable only. The launch allow-lists do not carry it,
+ * so a role without an account never inherits one.
+ */
+export function cliHomeEnv(home: CliHome | undefined): Record<string, string> {
+  return home ? { [home.variable]: home.dir } : {};
+}
+
 // The CLI home of the account that a role names. loadConfig validates the same rules; this guards a config built in code.
 function cliHomeOf(role: string, provider: TeamRoleProvider, account: string, cfg: PluginConfig): CliHome {
   const variable = CLI_HOME_VARIABLE_BY_PROVIDER[provider];

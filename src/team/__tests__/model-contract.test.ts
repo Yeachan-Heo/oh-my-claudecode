@@ -21,8 +21,8 @@ import {
   _testInternals,
   buildValidatedWorkerLaunchDescriptor,
   validateWorkerLaunchDescriptor,
-  cliHomeEnv,
 } from '../model-contract.js';
+import { cliHomeEnv } from '../stage-router.js';
 import type { CliAgentType } from '../model-contract.js';
 
 vi.mock('child_process', async (importOriginal) => {

@@ -18,7 +18,6 @@ import {
   buildWorkerArgv,
   clearResolvedPathCache,
   getWorkerEnv as getModelWorkerEnv,
-  cliHomeEnv,
   resolveDefaultWorkerModel,
   assertHeadlessSupported,
   resolveValidatedBinaryPath,
@@ -27,6 +26,7 @@ import {
 } from "./model-contract.js";
 import { CANONICAL_TEAM_ROLES } from "../shared/types.js";
 import type { CanonicalTeamRole, CliHome } from "../shared/types.js";
+import { cliHomeEnv } from "./stage-router.js";
 import { normalizeDelegationRole } from "../features/delegation-routing/types.js";
 import { routeTaskToRole } from "./role-router.js";
 import {
