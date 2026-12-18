@@ -179,7 +179,11 @@ export type WikiLintIssueType =
   | 'broken-ref'
   | 'low-confidence'
   | 'oversized'
-  | 'structural-contradiction';
+  | 'structural-contradiction'
+  | 'relation-invalid'
+  | 'relation-dead'
+  | 'alias-shared'
+  | 'relation-vocab-drift';
 
 /** A single lint issue. */
 export interface WikiLintIssue {
