@@ -153,7 +153,7 @@ describe('oc_path tool', () => {
   it('set on a Markdown list item field changes only that field', async () => {
     const md = '# Title\n\n## Tasks\n\n- owner: alice\n- owner: bob\n';
     writeFileSync(join(root, 'plan.md'), md);
-    const result = await call({ action: 'set', address: 'oc://plan.md/tasks/alice/owner', value: 'carol' });
+    const result = await call({ action: 'set', address: 'oc://plan.md/tasks/#0/owner', value: 'carol' });
     expect(result.isError).toBeUndefined();
     expect(readFileSync(join(root, 'plan.md'), 'utf8')).toBe(md.replace('- owner: alice', '- owner: carol'));
   });

@@ -276,7 +276,23 @@ function resolveYamlInsertion(ast: YamlAst, info: InsertionInfo): InsertionMatch
   return { kind: "insertion-point", container: `yaml-${m.kind}`, line: yamlLine(ast, m.node) };
 }
 
-export function setOcPath(ast: OcAst, path: OcPath, value: string): OcAst {
+type SetOcPathOptions = {
+  /** Parse the value as JSON for a JSON, JSONC or JSONL leaf; without it the value is coerced to the leaf's type. */
+  readonly valueJson?: boolean;
+};
+
+export function setOcPath(
+  ast: OcAst,
+  path: OcPath,
+  value: string,
+  options: SetOcPathOptions = {},
+): OcAst {
+  if (options.valueJson === true && (ast.kind === "md" || ast.kind === "yaml")) {
+    throw new OcPathEditError(
+      "not-writable",
+      "valueJson only applies to JSON, JSONC and JSONL; pass a plain value for Markdown or YAML",
+    );
+  }
   if (isPattern(path)) {
     throw new OcPathEditError(
       "wildcard-not-allowed",
@@ -313,7 +329,7 @@ export function setOcPath(ast: OcAst, path: OcPath, value: string): OcAst {
   if (ast.kind === "yaml") {
     return setYamlLeaf(ast, path, value);
   }
-  return setStructuredLeaf(ast, path, value);
+  return setStructuredLeaf(ast, path, value, options);
 }
 
 function setMdInsertion(ast: MdAst, info: InsertionInfo, value: string): OcAst {
@@ -441,7 +457,12 @@ function setJsoncInsertion(ast: JsoncAst, info: InsertionInfo, value: string): O
   return insertJsoncOcPath(ast, info.parentPath, info.marker.key, parsed);
 }
 
-function setStructuredLeaf(ast: JsoncAst | JsonlAst, path: OcPath, value: string): OcAst {
+function setStructuredLeaf(
+  ast: JsoncAst | JsonlAst,
+  path: OcPath,
+  value: string,
+  options: SetOcPathOptions,
+): OcAst {
   const existing =
     ast.kind === "jsonc" ? resolveJsoncOcPath(ast, path) : resolveJsonlOcPath(ast, path);
   if (existing === null) {
@@ -458,11 +479,26 @@ function setStructuredLeaf(ast: JsoncAst | JsonlAst, path: OcPath, value: string
     return set(parseJsonInput(value, "line replacement"));
   }
   const leafValue = existing.kind === "object-entry" ? existing.node.value : existing.node;
-  const coerced = coerceJsoncLeaf(value, leafValue);
+  const coerced =
+    options.valueJson === true
+      ? parseJsoncReplacement(value, leafValue)
+      : coerceJsoncLeaf(value, leafValue);
   if (coerced === null) {
     throw new OcPathEditError("parse-error", `cannot coerce "${value}" to ${leafValue.kind}`);
   }
   return set(coerced);
+}
+
+function parseJsoncReplacement(valueText: string, existing: JsoncValue): JsoncValue | null {
+  const parsed = tryParseJson(valueText);
+  if (parsed === undefined) {
+    return null;
+  }
+  const parsedValue = jsonToJsoncValue(parsed);
+  if (parsedValue === null) {
+    return null;
+  }
+  return existing.line === undefined ? parsedValue : { ...parsedValue, line: existing.line };
 }
 
 function setYamlLeaf(ast: YamlAst, path: OcPath, value: string): OcAst {
