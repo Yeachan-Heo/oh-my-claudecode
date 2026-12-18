@@ -910,7 +910,7 @@ archive_read(path="dist/build.zip", entry="docs/readme.txt", offset=200, limit=5
 
 #### `document_read`
 
-Reads the text of a docx, xlsx, pptx, odt, ods or odp file without unpacking it to disk. A file is read from its zip package: each part is checked against the archive limits, and a part that declares more than 16 MB is refused before it is read. Headings `Heading1` to `Heading6` become `#` to `######`, and tables become Markdown tables. Each sheet of a workbook or spreadsheet is a table under its name, and each slide is a section with its text and its notes. Ruby annotations of an odt are left out. The text is capped at 32 KB.
+Reads the text of a docx, xlsx, pptx, odt, ods, odp or epub file without unpacking it to disk. A file is read from its zip package: each part is checked against the archive limits, and a part that declares more than 16 MB is refused before it is read. Headings `Heading1` to `Heading6` become `#` to `######`, and tables become Markdown tables. Each sheet of a workbook or spreadsheet is a table under its name, and each slide is a section with its text and its notes. Ruby annotations of an odt are left out. An epub is read chapter by chapter in spine order. The text is capped at 32 KB.
 
 ```
 document_read(path="reports/q4.docx")
