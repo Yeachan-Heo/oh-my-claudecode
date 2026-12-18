@@ -49,6 +49,12 @@ const taskListSchema = {
     content: z.string().max(TASK_LIST_TEXT_MAX).describe('One checkable result'),
     status: z.enum(TASK_LIST_STATUSES),
     note: z.string().max(TASK_LIST_TEXT_MAX).optional().describe('Task in progress: 1-2 sentences, what you are doing now and why'),
+    gate: z.object({
+      type: z.enum(['timer', 'gh_run', 'gh_pr']),
+      until: z.string().max(64).optional().describe('timer: ISO time the task is unblocked at'),
+      id: z.string().max(18).optional().describe('gh_run: GitHub Actions run number'),
+      number: z.number().int().min(1).max(2147483647).optional().describe('gh_pr: pull request number'),
+    }).optional().describe('Blocks the task until the event happens; a gated task is not open work for the Stop reminder'),
   })).optional().describe('The whole list in order; replaces the previous one'),
   advance: z.boolean().optional().describe('Complete the task in progress and start the next pending one'),
   done: z.array(z.number().int().min(1).max(TASK_LIST_MAX)).max(TASK_LIST_MAX).optional().describe('1-based numbers of tasks to mark completed'),
@@ -56,7 +62,18 @@ const taskListSchema = {
   start: z.number().int().min(1).max(TASK_LIST_MAX).optional().describe('1-based number of the task to mark in_progress'),
 };
 
-type TaskListItem = { content?: unknown; status?: unknown; note?: unknown };
+type TaskListItem = { content?: unknown; status?: unknown; note?: unknown; gate?: unknown };
+
+// A gate as the task list accepts it: a timer with its time, a run with its number, or a pull request with its number (the state is never taken from a call).
+const gateOk = (gate: unknown): boolean => {
+  if (gate === undefined) return true;
+  if (typeof gate !== 'object' || gate === null) return false;
+  const g = gate as { type?: unknown; until?: unknown; id?: unknown; number?: unknown };
+  if (g.type === 'timer') return typeof g.until === 'string' && g.until.length <= 64;
+  if (g.type === 'gh_run') return typeof g.id === 'string' && /^\d{1,18}$/.test(g.id);
+  if (g.type === 'gh_pr') return Number.isInteger(g.number) && (g.number as number) >= 1;
+  return false;
+};
 
 // An item as the schema declares it, checked here because the standalone server hands over the raw arguments: content a non-empty
 // string, status one of the four, note absent or a string. The PostToolUse hook (updateShape in scripts/lib/jev-task-list.mjs)
@@ -67,7 +84,8 @@ const taskListItemOk = (x: TaskListItem | null | undefined): boolean =>
   x.content.length <= TASK_LIST_TEXT_MAX &&
   x.content.trim() !== '' &&
   TASK_LIST_STATUSES.includes(x.status as typeof TASK_LIST_STATUSES[number]) &&
-  (x.note === undefined || (typeof x.note === 'string' && x.note.length <= TASK_LIST_TEXT_MAX));
+  (x.note === undefined || (typeof x.note === 'string' && x.note.length <= TASK_LIST_TEXT_MAX)) &&
+  gateOk(x.gate);
 
 export const taskListTool = {
   name: 'task_list',

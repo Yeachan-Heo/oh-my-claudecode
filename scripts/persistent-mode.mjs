@@ -1972,6 +1972,8 @@ async function taskListStopReminder(data, sessionId) {
   let native = null;
   for (const [index, item] of record.items.entries()) {
     if (item.status !== "pending" && item.status !== "in_progress") continue;
+    // A task behind a gate waits for an outside event: it is not open work until the gate is satisfied.
+    if (item.gate !== undefined && item.gate.state !== "satisfied") continue;
     if (item.id !== undefined) {
       native ??= await nativeIncompleteTaskIds(sessionId);
       if (!native.has(item.id)) continue;

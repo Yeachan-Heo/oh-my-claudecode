@@ -333,12 +333,24 @@ const intOf = (value) => {
 };
 
 // One item: { content, status, note?, id? } or null when the content is missing.
+// The gate of a task, in the form the task list tool takes: a timer until a time, a GitHub Actions run, or a pull request (graph gate nodes).
+// The state a gate gets from `omc gate check --tasks` is not read from a call, so an agent cannot mark its own gate satisfied.
+export function gateOf(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  if (raw.type === 'timer' && typeof raw.until === 'string' && raw.until.length <= 64) return { type: 'timer', until: raw.until };
+  if (raw.type === 'gh_run' && typeof raw.id === 'string' && /^\d{1,18}$/.test(raw.id)) return { type: 'gh_run', id: raw.id };
+  if (raw.type === 'gh_pr' && Number.isInteger(raw.number) && raw.number >= 1) return { type: 'gh_pr', number: raw.number };
+  return null;
+}
+
 function itemOf(raw, noteField) {
   if (!raw || typeof raw !== 'object') return null;
   const content = cut(raw.content ?? raw.subject ?? '', CONTENT_MAX);
   if (!content) return null;
   const status = STATUSES.has(raw.status) ? raw.status : 'pending';
   const item = { content, status };
+  const gate = gateOf(raw.gate);
+  if (gate) item.gate = gate;
   const note = noteField ? raw[noteField] : undefined;
   if (typeof note === 'string' && note.trim()) item.note = cut(note, NOTE_MAX);
   return item;
