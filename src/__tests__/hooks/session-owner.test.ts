@@ -1,4 +1,4 @@
-import { spawn, spawnSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -195,5 +195,118 @@ describe('releaseSession', () => {
 
   it('does nothing when there is no file', () => {
     expect(releaseSession(SESSION, process.pid)).toBe(false);
+  });
+});
+
+const SESSION_START = fileURLToPath(new URL('../../../scripts/session-start.mjs', import.meta.url));
+const KEYWORD_DETECTOR = fileURLToPath(new URL('../../../scripts/keyword-detector.mjs', import.meta.url));
+
+// A process that stays alive until the test ends: a host PID that is live and has its own start identity.
+let hosts: ReturnType<typeof spawn>[] = [];
+
+function liveHost(): number {
+  const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], { stdio: 'ignore' });
+  hosts.push(child);
+  return child.pid as number;
+}
+
+afterEach(() => {
+  for (const child of hosts) child.kill();
+  hosts = [];
+});
+
+function runHook(script: string, input: Record<string, unknown>, env: Record<string, string>): Record<string, unknown> {
+  const stdout = execFileSync(process.execPath, [script], {
+    input: JSON.stringify(input),
+    encoding: 'utf-8',
+    env: {
+      PATH: process.env.PATH ?? '',
+      HOME: sandbox,
+      XDG_STATE_HOME: join(sandbox, 'state'),
+      CLAUDE_CONFIG_DIR: join(sandbox, '.claude'),
+      OMC_HOME: join(sandbox, 'omc-home'),
+      OMC_NOTIFY: '0',
+      OMC_SESSION_OWNERSHIP: '',
+      OMC_SESSION_OWNER_PID: '',
+      ...env,
+    },
+    cwd: sandbox,
+    timeout: 30_000,
+  }).trim();
+  return stdout ? JSON.parse(stdout) : {};
+}
+
+describe('session owner at SessionStart (scripts/session-start.mjs)', () => {
+  it('records the host PID as owner when the switch is enforce', () => {
+    const host = liveHost();
+    runHook(SESSION_START, { hook_event_name: 'SessionStart', session_id: SESSION, cwd: sandbox, source: 'startup' }, {
+      OMC_SESSION_OWNERSHIP: 'enforce',
+      OMC_SESSION_OWNER_PID: String(host),
+    });
+    expect(readOwner().pid).toBe(host);
+  });
+
+  it('leaves a file of a live other host unchanged and prints no ownership warning', () => {
+    const first = liveHost();
+    const second = liveHost();
+    const env = { OMC_SESSION_OWNERSHIP: 'enforce' };
+    runHook(SESSION_START, { hook_event_name: 'SessionStart', session_id: SESSION, cwd: sandbox, source: 'startup' }, { ...env, OMC_SESSION_OWNER_PID: String(first) });
+    const out = runHook(SESSION_START, { hook_event_name: 'SessionStart', session_id: SESSION, cwd: sandbox, source: 'resume' }, { ...env, OMC_SESSION_OWNER_PID: String(second) });
+    expect(readOwner().pid).toBe(first);
+    expect(JSON.stringify(out)).not.toContain('fork-session');
+  });
+
+  it('claims the session for a clear with a new session id', () => {
+    const host = liveHost();
+    runHook(SESSION_START, { hook_event_name: 'SessionStart', session_id: 'session-owner-clear', cwd: sandbox, source: 'clear' }, {
+      OMC_SESSION_OWNERSHIP: 'enforce',
+      OMC_SESSION_OWNER_PID: String(host),
+    });
+    const owner = JSON.parse(readFileSync(join(sandbox, 'omc-home', 'state', 'session-owners', 'session-owner-clear.json'), 'utf8'));
+    expect(owner.pid).toBe(host);
+  });
+
+  it('writes no owner file with the switch off', () => {
+    runHook(SESSION_START, { hook_event_name: 'SessionStart', session_id: SESSION, cwd: sandbox, source: 'startup' }, {
+      OMC_SESSION_OWNER_PID: String(liveHost()),
+    });
+    expect(existsSync(ownerFile)).toBe(false);
+  });
+});
+
+describe('session owner at UserPromptSubmit (scripts/keyword-detector.mjs)', () => {
+  const prompt = { hook_event_name: 'UserPromptSubmit', session_id: SESSION, cwd: sandbox, prompt: 'hello there' };
+
+  it('blocks a prompt of a second live host under enforce, naming the fork command', () => {
+    const first = liveHost();
+    const second = liveHost();
+    runHook(SESSION_START, { hook_event_name: 'SessionStart', session_id: SESSION, cwd: sandbox, source: 'startup' }, {
+      OMC_SESSION_OWNERSHIP: 'enforce',
+      OMC_SESSION_OWNER_PID: String(first),
+    });
+    const out = runHook(KEYWORD_DETECTOR, prompt, { OMC_SESSION_OWNERSHIP: 'enforce', OMC_SESSION_OWNER_PID: String(second) });
+    expect(out.decision).toBe('block');
+    expect(String(out.reason)).toContain(`claude --resume ${SESSION} --fork-session`);
+  });
+
+  it('passes the prompt and adds the same text as a system message under observe', () => {
+    const first = liveHost();
+    const second = liveHost();
+    runHook(SESSION_START, { hook_event_name: 'SessionStart', session_id: SESSION, cwd: sandbox, source: 'startup' }, {
+      OMC_SESSION_OWNERSHIP: 'observe',
+      OMC_SESSION_OWNER_PID: String(first),
+    });
+    const out = runHook(KEYWORD_DETECTOR, prompt, { OMC_SESSION_OWNERSHIP: 'observe', OMC_SESSION_OWNER_PID: String(second) });
+    expect(out.continue).toBe(true);
+    expect(String(out.systemMessage)).toContain('--fork-session');
+  });
+
+  it('takes the session over when the owner has exited', () => {
+    const dead = deadPid();
+    writeOwner(dead, 'start');
+    const host = liveHost();
+    const out = runHook(KEYWORD_DETECTOR, prompt, { OMC_SESSION_OWNERSHIP: 'enforce', OMC_SESSION_OWNER_PID: String(host) });
+    expect(out.decision).toBeUndefined();
+    expect(readOwner().pid).toBe(host);
   });
 });
