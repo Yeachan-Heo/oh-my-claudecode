@@ -293,17 +293,22 @@ describe('the memory section of the system prompt (OMC_COMPACT_MEMORY_PROMPT)', 
 
   it('a changed text of the pinned section is left as the host sent it, and one section_changed row is written per session', async () => {
     const fake = fakeDollar({ env: { ...HOME, OMC_COMPACT_MEMORY_PROMPT: '1' } });
-    const changed = `M${HOST_TEXT.slice(1)}`;
+    const changed = `X${HOST_TEXT.slice(1)}`;
     expect(await ask(fake, SECTION, changed)).toEqual(hostAnswer({ text: changed }));
     expect(await ask(fake, SECTION, changed)).toEqual(hostAnswer({ text: changed }));
     expect(rowsOf(fake)).toEqual([{ event: 'section_changed', id: SECTION, bytes: 3200, sha256: sha(changed) }]);
   });
 
-  it('another section, or the switch off, leaves the host text and writes nothing', async () => {
-    const on = fakeDollar({ env: { ...HOME, OMC_COMPACT_MEMORY_PROMPT: '1' } });
-    const off = fakeDollar({ env: HOME });
-    expect([await ask(on, 'env_info', HOST_TEXT), await ask(off, SECTION, HOST_TEXT)]).toEqual([hostAnswer({ text: HOST_TEXT }), hostAnswer({ text: HOST_TEXT })]);
-    expect([on.files.size, off.files.size]).toEqual([0, 0]);
+  it('another section leaves the host text and writes nothing', async () => {
+    const fake = fakeDollar({ env: { ...HOME, OMC_COMPACT_MEMORY_PROMPT: '1' } });
+    expect(await ask(fake, 'env_info', HOST_TEXT)).toEqual(hostAnswer({ text: HOST_TEXT }));
+    expect(fake.files.size).toBe(0);
+  });
+
+  it('with the switch off, the pinned section is left as the host sent it and nothing is written', async () => {
+    const fake = fakeDollar({ env: HOME });
+    expect(await ask(fake, SECTION, HOST_TEXT)).toEqual(hostAnswer({ text: HOST_TEXT }));
+    expect(fake.files.size).toBe(0);
   });
 
   it('probe writes one row per section with its name, size and SHA-256, never its text, and leaves every section as the host sent it', async () => {
