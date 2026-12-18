@@ -77,7 +77,9 @@ export function partitionFindings(findings: readonly StoredFinding[], floor: Rev
   for (const finding of findings) {
     const axisDeferred = isBlockingFinding(finding) && finding.direction === 'fails-closed' && finding.baseline === 'new-surface';
     if (!isSevere(finding) || axisDeferred) {
-      const tags = [finding.direction, finding.baseline].filter((tag): tag is string => tag !== undefined);
+      const tags: string[] = [];
+      if (finding.direction !== undefined) tags.push(finding.direction);
+      if (finding.baseline !== undefined) tags.push(finding.baseline);
       deferred.push({ ...finding, tags });
     } else {
       publish.push(finding);
