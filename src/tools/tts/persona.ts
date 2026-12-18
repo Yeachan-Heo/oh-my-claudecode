@@ -1,6 +1,7 @@
 /**
  * Personas of tts: a named set of voice and model per speech provider, read from `voice.personas` of .omc-config.json
  * (the file of the voice settings). A call names a persona, or takes `voice.persona` from the same file.
+ * The persona model follows the TTS personas page of openclaw (docs/tools/tts/personas.md, MIT licence).
  */
 
 import { readVoiceConfig } from '../../voice/config.js';

@@ -266,6 +266,7 @@ function applyDirective(body: string, overrides: TtsOverrides): void {
  * The `[[tts:...]]` directives of a reply. `[[tts:key=value ...]]` sets speech overrides (voice, model, speed,
  * language; other keys are skipped with a warning). `[[tts:text]]...[[/tts:text]]` gives the text that is spoken.
  * A line that held only directives or blocks is dropped from the visible text. Code blocks are kept as they are.
+ * The directive syntax follows the TTS commands page of openclaw (docs/tools/tts/commands.md, MIT licence).
  */
 export function parseTtsDirectives(text: string): TtsDirectives {
   const overrides: TtsOverrides = {};
