@@ -96,8 +96,9 @@ describe.skipIf(!isWin)('hardenWindowsExeSearch / childEnv with real processes (
 describe('every Node entry point hardens the Windows executable search', () => {
   const read = (rel: string) => readFileSync(join(ROOT, rel), 'utf8');
   const hardens = (rel: string) => /windows-search\.(js|mjs|cjs)['"]/.test(read(rel)) && /^\s*hardenWindowsExeSearch\(\);/m.test(read(rel));
-  // A bundled library, not a process: skill-bridge.cjs is require()d by skill-injector.mjs.
-  const LIBRARY_BUNDLES = new Set(['src/hooks/learner/bridge.ts']);
+  // Bundled libraries, not processes: skill-bridge.cjs is require()d by skill-injector.mjs and
+  // memory-recall-bridge.cjs by memory-recall.mjs.
+  const LIBRARY_BUNDLES = new Set(['src/hooks/learner/bridge.ts', 'src/hooks/memory-recall/bridge.ts']);
 
   function entryPoints(): string[] {
     const found = new Set<string>();
