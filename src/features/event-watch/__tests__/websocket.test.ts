@@ -1,15 +1,74 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type Server } from 'node:http';
-import type { AddressInfo } from 'node:net';
+import { connect, type AddressInfo, type Socket } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { Duplex } from 'node:stream';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { WatchEvent } from '../types.js';
-import { startSubscription } from '../websocket.js';
+import { type WsLike, startSubscription } from '../websocket.js';
 
-const hasGlobalWebSocket = typeof (globalThis as { WebSocket?: unknown }).WebSocket === 'function';
+/**
+ * Test-only client with the WebSocket surface the subscriptions use, over
+ * node:net, so the subscription path runs on every Node version in CI.
+ * Server frames are read as unmasked text frames; the client sends no frames.
+ */
+class TestWebSocket implements WsLike {
+  onopen: ((event: unknown) => void) | null = null;
+  onmessage: ((event: { data: unknown }) => void) | null = null;
+  onclose: ((event: unknown) => void) | null = null;
+  onerror: ((event: unknown) => void) | null = null;
+  private readonly socket: Socket;
+
+  constructor(url: string) {
+    const target = new URL(url);
+    const key = randomBytes(16).toString('base64');
+    this.socket = connect(Number(target.port), target.hostname);
+    let handshakeDone = false;
+    let buffer = Buffer.alloc(0);
+    this.socket.on('connect', () => {
+      this.socket.write([
+        `GET ${target.pathname || '/'} HTTP/1.1`,
+        `Host: ${target.host}`,
+        'Upgrade: websocket',
+        'Connection: Upgrade',
+        `Sec-WebSocket-Key: ${key}`,
+        'Sec-WebSocket-Version: 13',
+        '',
+        '',
+      ].join('\r\n'));
+    });
+    this.socket.on('data', (chunk: Buffer) => {
+      buffer = Buffer.concat([buffer, chunk]);
+      if (!handshakeDone) {
+        const end = buffer.indexOf('\r\n\r\n');
+        if (end < 0) return;
+        handshakeDone = true;
+        buffer = buffer.subarray(end + 4);
+        this.onopen?.({});
+      }
+      while (buffer.length >= 2) {
+        const short = buffer[1] & 0x7f;
+        const headerLength = short === 126 ? 4 : 2;
+        if (buffer.length < headerLength) break;
+        const length = short === 126 ? buffer.readUInt16BE(2) : short;
+        if (buffer.length < headerLength + length) break;
+        const opcode = buffer[0] & 0x0f;
+        const payload = buffer.subarray(headerLength, headerLength + length);
+        buffer = buffer.subarray(headerLength + length);
+        if (opcode === 0x1) this.onmessage?.({ data: payload.toString('utf8') });
+        if (opcode === 0x8) this.socket.end();
+      }
+    });
+    this.socket.on('close', () => this.onclose?.({}));
+    this.socket.on('error', () => this.onerror?.({}));
+  }
+
+  close(): void {
+    this.socket.destroy();
+  }
+}
 
 const ADAPTER_SOURCE = `import { readFileSync, appendFileSync } from 'node:fs';
 const seenFile = process.argv[2];
@@ -82,7 +141,7 @@ describe('event-watch websocket subscriptions', () => {
     subscription.close();
   });
 
-  it.skipIf(!hasGlobalWebSocket)('passes only filtered frames, projected, to an adapter with a cleared environment', async () => {
+  it('passes only filtered frames, projected, to an adapter with a cleared environment', async () => {
     const port = await serveFrames([
       JSON.stringify({ type: 'noise', id: 0 }),
       JSON.stringify({ type: 'gate', id: 1, token: 'do-not-forward' }),
@@ -105,7 +164,7 @@ describe('event-watch websocket subscriptions', () => {
         projection: ['/id'],
         adapter: [process.execPath, adapterFile, seenFile],
       },
-      { env: { GATE_WS_URL: `ws://127.0.0.1:${port}/` }, emit },
+      { env: { GATE_WS_URL: `ws://127.0.0.1:${port}/` }, emit, WebSocketCtor: TestWebSocket },
     );
 
     await vi.waitFor(() => expect(events).toHaveLength(1), { timeout: 15_000 });
