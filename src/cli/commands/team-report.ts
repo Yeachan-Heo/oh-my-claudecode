@@ -18,6 +18,7 @@ import type { IntakeRunner } from './intake.js';
 import { generateTeamReport } from '../../team-report/generate.js';
 import { REPORT_PERIODS, type ReportPeriod } from '../../team-report/collect-github.js';
 import { currentMissionBoard, type MissionBoardSection } from '../../team-report/mission-board.js';
+import { scheduleTeamReport } from '../../team-report/schedule.js';
 import { renderTeamReport } from '../../team-report/template.js';
 import { TeamReportStore } from '../../team-report/store.js';
 
@@ -130,6 +131,36 @@ export function teamReportCommand(overrides: Partial<TeamReportDeps> = {}): Comm
         if (!stored) throw new Error(`no team report with id ${idText}`);
         process.stdout.write(renderTeamReport(stored.id, stored.data, stored.summary));
       });
+    });
+
+  cmd
+    .command('schedule')
+    .description('Register a periodic report with omc cron: writes .omc/cron-scripts/team-report-<period>.sh and installs its schedule')
+    .requiredOption('--period <period>', 'day, week or month')
+    .option('--cron <expr>', 'five-field cron expression (default: 08:00 daily, Monday 08:00, 1st of the month 08:00)')
+    .option('--org <org>', 'GitHub organisation to count (repeatable)', collect, [] as string[])
+    .option('--repo <owner/name>', 'one repository to count (repeatable)', collect, [] as string[])
+    .option('--discord-channel <id>', 'also count this Discord channel')
+    .action((options: { period: string; cron?: string; org: string[]; repo: string[]; discordChannel?: string }) => {
+      try {
+        const result = scheduleTeamReport({
+          cwd: process.cwd(),
+          period: parsePeriod(options.period),
+          cron: options.cron,
+          orgs: options.org,
+          repos: options.repo,
+          discordChannel: options.discordChannel,
+        });
+        const note = process.env.OMC_CRON === '1'
+          ? ''
+          : '\nnote: the scheduled entry runs omc cron run, which is registered only with OMC_CRON=1; set it in the crontab environment.';
+        if (result.exitCode === 0) console.log(`${result.message}${note}`);
+        else console.error(result.message);
+        process.exitCode = result.exitCode;
+      } catch (error) {
+        console.error(error instanceof Error ? error.message : String(error));
+        process.exitCode = 1;
+      }
     });
 
   cmd
