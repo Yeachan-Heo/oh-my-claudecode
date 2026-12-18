@@ -68,8 +68,10 @@ export function questionLabels(question) {
     return { type, keys: null, labels: checkLabels(values) };
   }
   if (type === 'noul') {
-    if (!isRecord(criteria) || typeof criteria.true !== 'string' || typeof criteria.false !== 'string') {
-      throw new JevOnnxInputError('a noul needs criteria "true" and "false"');
+    const names = isRecord(criteria) ? Object.keys(criteria).sort() : [];
+    if (names.length !== 2 || names[0] !== 'false' || names[1] !== 'true'
+      || typeof criteria.true !== 'string' || typeof criteria.false !== 'string') {
+      throw new JevOnnxInputError('a noul needs exactly the criteria "true" and "false"');
     }
     return { type, keys: ['true', 'false'], labels: checkLabels([criteria.true, criteria.false]) };
   }
