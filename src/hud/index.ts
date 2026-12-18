@@ -19,6 +19,7 @@ import {
   stabilizeContextPercent,
 } from "./stdin.js";
 import { parseTranscript } from "./transcript.js";
+import { hudTodos } from "../lib/task-list-read.js";
 import {
   readHudState,
   readHudConfig,
@@ -382,6 +383,9 @@ async function mainImpl(watchMode = false, skipInit = false): Promise<void> {
       callCountStatePath: getCallCountStatePath(cwd, currentSessionId),
     });
 
+    // Todos fall back to the agent's task list when the transcript has none (opt-in: OMC_TASK_LIST=1)
+    const todos = await hudTodos(transcriptData.todos, cwd, currentSessionId, settings);
+
     // Initialize HUD state (cleanup stale/orphaned tasks)
     // Must happen after cwd resolution so cleanup targets the correct project directory
     if (!skipInit) {
@@ -554,7 +558,7 @@ async function mainImpl(watchMode = false, skipInit = false): Promise<void> {
       prd,
       autopilot,
       activeAgents: transcriptData.agents.filter((a) => a.status === "running"),
-      todos: transcriptData.todos,
+      todos,
       backgroundTasks: getRunningTasks(hudState),
       cwd,
       missionBoard,
