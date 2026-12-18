@@ -4,6 +4,8 @@
  */
 
 import { z } from 'zod';
+import { runClaimWrite, type ClaimWriteInput } from '../hooks/wiki/claims.js';
+import { claimView, searchClaims } from '../hooks/wiki/claims-query.js';
 import {
   attachEvidence,
   evidenceState,
@@ -80,5 +82,115 @@ export const wikiEvidenceTool: ToolDefinition<typeof wikiEvidenceSchema> = {
   },
 };
 
+const wikiClaimSchema = {
+  action: z.enum(['add', 'annotate', 'correct', 'withdraw', 'get']).describe('add: a new claim; annotate: a claim that reaffirms, updates or contradicts another; correct: replace a claim; withdraw: stop serving a claim; get: read a claim with the state of its evidence'),
+  requestId: z.string().max(128).optional().describe('Required for add, annotate, correct and withdraw; a repeat returns the same receipt'),
+  id: z.string().max(128).optional().describe('annotate, correct, withdraw, get: the claim id'),
+  subject: z.string().max(200).optional().describe('add: filename or slug of the wiki page the claim is about'),
+  text: z.string().max(2000).optional().describe('add, annotate, correct: the statement'),
+  claimKind: z.string().max(40).optional().describe('add: kind from the ontology (default kinds: fact, decision, preference, constraint, hypothesis, event, task, relation)'),
+  assertionOrigin: z.enum(['source', 'user_belief', 'agent_inference']).optional().describe('add: where the statement comes from'),
+  attribution: z.string().max(200).optional().describe('add: who said it'),
+  confidence: z.enum(['high', 'medium', 'low']).optional().describe('add: confidence in the statement'),
+  occurredAt: z.string().max(40).optional().describe('add: when the event happened (ISO)'),
+  dueAt: z.string().max(40).optional().describe('add: when the task is due (ISO)'),
+  validFrom: z.string().max(40).optional().describe('add: start of validity (ISO)'),
+  validUntil: z.string().max(40).optional().describe('add: end of validity (ISO)'),
+  expiresAt: z.string().max(40).optional().describe('add: when the claim should be checked again (ISO)'),
+  evidence: z.array(z.string().max(128)).max(20).optional().describe('Evidence ids from wiki_evidence attach; add and annotate need at least one'),
+  to: z.string().max(200).optional().describe('add, relation: the page the relation points to'),
+  relationType: z.string().max(60).optional().describe('add, relation: relation type from the SCHEMA.md Relations table'),
+  relation: z.enum(['reaffirms', 'updates', 'contradicts']).optional().describe('annotate: how the new claim relates to the old one'),
+  recallSummary: z.string().max(500).optional().describe('add: short text for recall'),
+  recallTriggers: z.array(z.string().max(100)).max(20).optional().describe('add: words that make the claim relevant'),
+  recallImportance: z.number().min(0).max(5).optional().describe('add: importance for recall, 0 to 5'),
+  recallProjects: z.array(z.string().max(100)).max(20).optional().describe('add: projects the claim belongs to'),
+  expectedRevision: z.number().int().min(1).optional().describe('correct, withdraw: revision the claim must be at; annotate: optional'),
+  expectedOntologyFingerprint: z.string().max(80).optional().describe('Required while ontology.json exists: its fingerprint from wiki_status'),
+  reason: z.string().max(500).optional().describe('Why the change is made; kept in the receipt'),
+  workingDirectory: z.string().optional().describe('Working directory (defaults to cwd)'),
+};
+
+type WikiClaimArgs = z.infer<z.ZodObject<typeof wikiClaimSchema>>;
+
+function claimWriteInput(args: WikiClaimArgs, requestId: string): ClaimWriteInput {
+  return {
+    action: args.action as ClaimWriteInput['action'],
+    requestId,
+    id: args.id,
+    subject: args.subject,
+    text: args.text,
+    claimKind: args.claimKind,
+    assertionOrigin: args.assertionOrigin,
+    attribution: args.attribution,
+    confidence: args.confidence,
+    occurredAt: args.occurredAt,
+    dueAt: args.dueAt,
+    validFrom: args.validFrom,
+    validUntil: args.validUntil,
+    expiresAt: args.expiresAt,
+    evidence: args.evidence,
+    to: args.to,
+    relationType: args.relationType,
+    relation: args.relation,
+    recallSummary: args.recallSummary,
+    recallTriggers: args.recallTriggers,
+    recallImportance: args.recallImportance,
+    recallProjects: args.recallProjects,
+    expectedRevision: args.expectedRevision,
+    expectedOntologyFingerprint: args.expectedOntologyFingerprint,
+    reason: args.reason,
+  };
+}
+
+/** wiki_claim: write a claim (add, annotate, correct, withdraw) or read one (get). */
+export const wikiClaimTool: ToolDefinition<typeof wikiClaimSchema> = {
+  name: 'wiki_claim',
+  description: 'A statement about a wiki page, backed by evidence from wiki_evidence. add writes a claim (it refuses a claim without evidence, and returns reuse:<id> instead of a duplicate). annotate adds a claim that reaffirms, updates or contradicts another; contradicts keeps both active. correct replaces a claim and marks the old one superseded. withdraw stops serving a claim. get returns a claim with the state of its evidence. Writes need expectedRevision (correct, withdraw) and a requestId; a repeat returns the same receipt.',
+  schema: wikiClaimSchema,
+  handler: async (args) => {
+    try {
+      const resolved = resolveWikiRoot(args.workingDirectory);
+      if (!resolved.ok) return errorResult('Error in wiki claim', resolved.error);
+      const root = resolved.root;
+      if (args.action === 'get') {
+        if (!args.id) throw new Error('get needs id');
+        const view = claimView(root, args.id);
+        if (!view) throw new Error(`claim not found: ${args.id}`);
+        return jsonResult(view);
+      }
+      if (!args.requestId) throw new Error(`${args.action} needs requestId`);
+      const outcome = runClaimWrite(root, claimWriteInput(args, args.requestId));
+      return outcome.status === 'reused'
+        ? { content: [{ type: 'text' as const, text: `reuse:${outcome.id}` }] }
+        : jsonResult(outcome.receipt);
+    } catch (error) {
+      return errorResult('Error in wiki claim', error);
+    }
+  },
+};
+
+const wikiClaimsSchema = {
+  query: z.string().max(500).describe('Words to look for; every word must match'),
+  mode: z.enum(['auto', 'raw-claim', 'source-evidence', 'find-person', 'route-question']).optional().describe('auto (default): statements or evidence; raw-claim: statements; source-evidence: evidence; find-person: attribution on a person page; route-question: subjects with hit counts only'),
+  workingDirectory: z.string().optional().describe('Working directory (defaults to cwd)'),
+};
+
+/** wiki_claims: search the active claims. Each hit names the claim and the evidence it rests on. */
+export const wikiClaimsTool: ToolDefinition<typeof wikiClaimsSchema> = {
+  name: 'wiki_claims',
+  description: 'Search the active wiki claims. Each hit has matchedClaimId, the subject page and evidenceSourceIds. route-question returns only the subjects with their hit counts.',
+  schema: wikiClaimsSchema,
+  handler: async (args) => {
+    try {
+      const resolved = resolveWikiRoot(args.workingDirectory);
+      if (!resolved.ok) return errorResult('Error searching wiki claims', resolved.error);
+      return jsonResult(searchClaims(resolved.root, args.query, args.mode ?? 'auto'));
+    } catch (error) {
+      return errorResult('Error searching wiki claims', error);
+    }
+  },
+};
+
 /** The claim tools of a server with OMC_WIKI_CLAIMS=1 (wikiToolsFor adds them). */
-export const wikiClaimTools = [wikiEvidenceTool];
+export const wikiClaimTools = [wikiEvidenceTool, wikiClaimTool, wikiClaimsTool];

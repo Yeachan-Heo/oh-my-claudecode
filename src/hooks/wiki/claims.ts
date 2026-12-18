@@ -6,10 +6,14 @@
  * The frontmatter is read by this module's own reader (parseClaim), not by the page parser.
  */
 
+import { randomUUID } from 'crypto';
 import { existsSync, mkdirSync, readFileSync, readdirSync } from 'fs';
 import { join } from 'path';
 import { atomicWriteFileSync } from '../../lib/atomic-write.js';
-import { getWikiDir } from './storage.js';
+import { readEvidence } from './evidence.js';
+import { canonical, RECEIPTS_DIR, REQUEST_ID_PATTERN } from './lifecycle.js';
+import { requireClaimKind, requireOntologyFingerprint, requireRelationType } from './ontology.js';
+import { getWikiDir, readPage, withWikiLock } from './storage.js';
 
 const CLAIMS_DIR = 'claims';
 /** Claim and evidence ids are file names, so they use only letters, digits, dots, dashes and underscores. */
@@ -262,4 +266,301 @@ export function writeClaimUnsafe(root: string, claim: Claim): void {
   const dir = join(getWikiDir(root), CLAIMS_DIR);
   mkdirSync(dir, { recursive: true });
   atomicWriteFileSync(claimPath(root, claim.frontmatter.id), serializeClaim(claim));
+}
+
+// ============================================================================
+// Writes
+// ============================================================================
+
+/** One write request. A field that the action does not use is ignored; the checks name the ones it needs. */
+export interface ClaimWriteInput {
+  action: 'add' | 'annotate' | 'correct' | 'withdraw';
+  requestId: string;
+  /** annotate, correct, withdraw: the claim the request changes */
+  id?: string;
+  /** add: filename or slug of the page the claim is about */
+  subject?: string;
+  /** add, annotate, correct: the statement */
+  text?: string;
+  claimKind?: string;
+  assertionOrigin?: AssertionOrigin;
+  attribution?: string;
+  confidence?: ClaimConfidence;
+  occurredAt?: string;
+  dueAt?: string;
+  validFrom?: string;
+  validUntil?: string;
+  expiresAt?: string;
+  /** Evidence ids. add and annotate need at least one; correct keeps the old ones when none are given */
+  evidence?: string[];
+  /** relation claims: the page the relation points to */
+  to?: string;
+  relationType?: string;
+  /** annotate: how the new claim relates to the claim it annotates */
+  relation?: ClaimRelation;
+  recallSummary?: string;
+  recallTriggers?: string[];
+  recallImportance?: number;
+  recallProjects?: string[];
+  /** correct, withdraw: the revision the claim must be at. annotate: optional. */
+  expectedRevision?: number;
+  /** Required while ontology.json exists: its fingerprint from wiki_status */
+  expectedOntologyFingerprint?: string;
+  /** Why the change is made; kept in the receipt */
+  reason?: string;
+}
+
+/** What a write did. A repeated request id returns the receipt it wrote the first time. */
+export interface ClaimReceipt {
+  requestId: string;
+  action: ClaimWriteInput['action'];
+  request: ClaimWriteInput;
+  recordedAt: string;
+  /** The claims the request wrote: the new one first, then the one it changed */
+  claimIds: string[];
+}
+
+export type ClaimWriteOutcome =
+  | { status: 'written'; receipt: ClaimReceipt }
+  | { status: 'replayed'; receipt: ClaimReceipt }
+  | { status: 'reused'; id: string };
+
+type Applied = { claimIds: string[] } | { reused: string };
+
+/** Lowercase words and numbers only, so one statement written two ways compares equal. */
+export function normalizeClaimText(text: string): string {
+  return text.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+}
+
+function nowIso(): string {
+  return new Date().toISOString();
+}
+
+function requireString(value: string | undefined, field: string): string {
+  const text = value?.trim();
+  if (!text) throw new Error(`${field} is needed`);
+  return text;
+}
+
+/** The filename of an existing page named by a filename or slug. */
+function requirePage(root: string, value: string | undefined, field: string, code: string): string {
+  const named = requireString(value, field);
+  const filename = named.endsWith('.md') ? named : `${named}.md`;
+  if (!readPage(root, filename)) throw new Error(`${code}: no wiki page ${filename}`);
+  return filename;
+}
+
+function requireEvidence(root: string, ids: string[] | undefined): string[] {
+  if (ids === undefined || ids.length === 0) {
+    throw new Error('evidence_required: a claim needs at least one evidence id from wiki_evidence attach');
+  }
+  const unique = [...new Set(ids)];
+  for (const id of unique) {
+    if (!readEvidence(root, id)) throw new Error(`evidence_not_found: ${id}`);
+  }
+  return unique;
+}
+
+function requireClaimRecord(root: string, id: string | undefined): Claim {
+  const claim = id === undefined ? null : readClaim(root, id);
+  if (!claim) throw new Error(`claim not found: ${id ?? ''}`);
+  return claim;
+}
+
+function requireActiveClaim(claim: Claim): void {
+  if (claim.frontmatter.lifecycle !== 'active') {
+    throw new Error(`${claim.frontmatter.id} is ${claim.frontmatter.lifecycle}, not active`);
+  }
+}
+
+function requireRevisionOf(claim: Claim, expected: number | undefined): void {
+  if (expected !== undefined && claim.frontmatter.revision !== expected) {
+    throw new Error(`revision_mismatch: ${claim.frontmatter.id} is at revision ${claim.frontmatter.revision}, expected ${expected}`);
+  }
+}
+
+function receiptPath(root: string, requestId: string): string {
+  return join(getWikiDir(root), RECEIPTS_DIR, `${requestId}.json`);
+}
+
+function readReceiptFile(root: string, requestId: string): ClaimReceipt | null {
+  const path = receiptPath(root, requestId);
+  return existsSync(path) ? (JSON.parse(readFileSync(path, 'utf-8')) as ClaimReceipt) : null;
+}
+
+function writeReceiptFile(root: string, receipt: ClaimReceipt): void {
+  mkdirSync(join(getWikiDir(root), RECEIPTS_DIR), { recursive: true });
+  atomicWriteFileSync(receiptPath(root, receipt.requestId), `${JSON.stringify(receipt, null, 2)}\n`);
+}
+
+/** The fields a new claim takes from an add request. */
+function copyAddFields(fm: ClaimFrontmatter, input: ClaimWriteInput): void {
+  if (input.attribution !== undefined) fm.attribution = input.attribution;
+  if (input.confidence !== undefined) fm.confidence = input.confidence;
+  if (input.occurredAt !== undefined) fm.occurred_at = input.occurredAt;
+  if (input.dueAt !== undefined) fm.due_at = input.dueAt;
+  if (input.validFrom !== undefined) fm.valid_from = input.validFrom;
+  if (input.validUntil !== undefined) fm.valid_until = input.validUntil;
+  if (input.expiresAt !== undefined) fm.expires_at = input.expiresAt;
+  if (input.recallSummary !== undefined) fm.recall_summary = input.recallSummary;
+  if (input.recallTriggers !== undefined) fm.recall_triggers = input.recallTriggers;
+  if (input.recallImportance !== undefined) fm.recall_importance = input.recallImportance;
+  if (input.recallProjects !== undefined) fm.recall_projects = input.recallProjects;
+}
+
+/** A new active claim that carries the fields of `base`, without the links of the claim it came from. */
+function successor(base: ClaimFrontmatter, id: string, now: string, evidence: string[]): ClaimFrontmatter {
+  const fm: ClaimFrontmatter = { ...base, id, revision: 1, lifecycle: 'active', evidence, recorded_at: now, updated_at: now };
+  delete fm.supersedes;
+  delete fm.superseded_by;
+  delete fm.annotates;
+  delete fm.relation;
+  return fm;
+}
+
+/** Mark a claim superseded by another one. MUST be called inside withWikiLock. */
+function markSuperseded(root: string, target: Claim, by: string, now: string): void {
+  writeClaimUnsafe(root, {
+    frontmatter: {
+      ...target.frontmatter,
+      lifecycle: 'superseded',
+      superseded_by: [...(target.frontmatter.superseded_by ?? []), by],
+      revision: target.frontmatter.revision + 1,
+      updated_at: now,
+    },
+    text: target.text,
+  });
+}
+
+function addClaim(root: string, input: ClaimWriteInput): Applied {
+  const subject = requirePage(root, input.subject, 'subject', 'subject_not_found');
+  const text = requireString(input.text, 'text');
+  const claimKind = requireString(input.claimKind, 'claimKind');
+  if (input.assertionOrigin === undefined) {
+    throw new Error('assertionOrigin is needed: source, user_belief or agent_inference');
+  }
+  requireOntologyFingerprint(root, input.expectedOntologyFingerprint);
+  requireClaimKind(root, claimKind);
+  const evidence = requireEvidence(root, input.evidence);
+  const isRelation = claimKind === 'relation';
+  const to = isRelation ? requirePage(root, input.to, 'to', 'relation_target_not_found') : undefined;
+  if (isRelation) requireRelationType(root, input.relationType);
+
+  const normalized = normalizeClaimText(text);
+  const existing = listClaims(root).find(claim =>
+    claim.frontmatter.lifecycle === 'active' &&
+    claim.frontmatter.subject === subject &&
+    claim.frontmatter.claim_kind === claimKind &&
+    normalizeClaimText(claim.text) === normalized);
+  if (existing) return { reused: existing.frontmatter.id };
+
+  const now = nowIso();
+  const frontmatter: ClaimFrontmatter = {
+    format: 1,
+    id: randomUUID(),
+    revision: 1,
+    lifecycle: 'active',
+    subject,
+    claim_kind: claimKind,
+    assertion_origin: input.assertionOrigin,
+    evidence,
+    recorded_at: now,
+    updated_at: now,
+  };
+  copyAddFields(frontmatter, input);
+  if (to !== undefined) {
+    frontmatter.from = subject;
+    frontmatter.to = to;
+    frontmatter.relation_type = input.relationType;
+  }
+  writeClaimUnsafe(root, { frontmatter, text });
+  return { claimIds: [frontmatter.id] };
+}
+
+function withdrawClaim(root: string, target: Claim): Applied {
+  writeClaimUnsafe(root, {
+    frontmatter: {
+      ...target.frontmatter,
+      lifecycle: 'withdrawn',
+      revision: target.frontmatter.revision + 1,
+      updated_at: nowIso(),
+    },
+    text: target.text,
+  });
+  return { claimIds: [target.frontmatter.id] };
+}
+
+function correctClaim(root: string, target: Claim, input: ClaimWriteInput): Applied {
+  const text = requireString(input.text, 'text');
+  const evidence = input.evidence === undefined ? target.frontmatter.evidence : requireEvidence(root, input.evidence);
+  const now = nowIso();
+  const id = randomUUID();
+  const replacement = successor(target.frontmatter, id, now, evidence);
+  replacement.supersedes = [target.frontmatter.id];
+  writeClaimUnsafe(root, { frontmatter: replacement, text });
+  markSuperseded(root, target, id, now);
+  return { claimIds: [id, target.frontmatter.id] };
+}
+
+function annotateClaim(root: string, target: Claim, input: ClaimWriteInput): Applied {
+  if (input.relation === undefined) throw new Error('annotate needs relation: reaffirms, updates or contradicts');
+  requireRevisionOf(target, input.expectedRevision);
+  if (input.relation === 'updates' && input.text === undefined) {
+    throw new Error('updates needs text: the statement that replaces the claim');
+  }
+  const text = input.text === undefined ? target.text : requireString(input.text, 'text');
+  const evidence = requireEvidence(root, input.evidence);
+  const now = nowIso();
+  const id = randomUUID();
+  const frontmatter = successor(target.frontmatter, id, now, evidence);
+  frontmatter.annotates = target.frontmatter.id;
+  frontmatter.relation = input.relation;
+  if (input.relation !== 'updates') {
+    writeClaimUnsafe(root, { frontmatter, text });
+    return { claimIds: [id] };
+  }
+  frontmatter.supersedes = [target.frontmatter.id];
+  writeClaimUnsafe(root, { frontmatter, text });
+  markSuperseded(root, target, id, now);
+  return { claimIds: [id, target.frontmatter.id] };
+}
+
+function changeClaim(root: string, input: ClaimWriteInput): Applied {
+  const target = requireClaimRecord(root, input.id);
+  requireActiveClaim(target);
+  if (input.action === 'annotate') return annotateClaim(root, target, input);
+  if (input.expectedRevision === undefined) throw new Error(`${input.action} needs expectedRevision`);
+  requireRevisionOf(target, input.expectedRevision);
+  return input.action === 'correct' ? correctClaim(root, target, input) : withdrawClaim(root, target);
+}
+
+/**
+ * Run one claim write under the wiki lock and return its outcome. A request id used before returns the stored
+ * receipt when the request is the same, and is refused when it is not. An add whose text the subject already
+ * has as an active claim writes nothing and returns that claim.
+ */
+export function runClaimWrite(root: string, input: ClaimWriteInput): ClaimWriteOutcome {
+  if (!REQUEST_ID_PATTERN.test(input.requestId)) {
+    throw new Error('requestId: use 1 to 128 letters, digits, dots, dashes or underscores');
+  }
+  return withWikiLock<ClaimWriteOutcome>(root, () => {
+    const stored = readReceiptFile(root, input.requestId);
+    if (stored) {
+      if (canonical(stored.request) !== canonical(input)) {
+        throw new Error(`requestId ${input.requestId} was already used for a different request`);
+      }
+      return { status: 'replayed', receipt: stored };
+    }
+    const applied = input.action === 'add' ? addClaim(root, input) : changeClaim(root, input);
+    if ('reused' in applied) return { status: 'reused', id: applied.reused };
+    const receipt: ClaimReceipt = {
+      requestId: input.requestId,
+      action: input.action,
+      request: input,
+      recordedAt: nowIso(),
+      claimIds: applied.claimIds,
+    };
+    writeReceiptFile(root, receipt);
+    return { status: 'written', receipt };
+  });
 }

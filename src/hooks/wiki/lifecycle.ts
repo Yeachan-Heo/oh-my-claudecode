@@ -32,11 +32,13 @@ import {
 } from './storage.js';
 import { WIKI_SCHEMA_VERSION, type WikiCategory, type WikiPage } from './types.js';
 
-const RECEIPTS_DIR = '.receipts';
+/** Directory of request receipts under the wiki directory; claim writes share it. */
+export const RECEIPTS_DIR = '.receipts';
 const ARCHIVE_DIR = 'archive';
 /** Most pages one supersede operation may replace. */
 export const MAX_SUPERSEDED_PAGES = 25;
-const REQUEST_ID_PATTERN = /^[A-Za-z0-9._-]{1,128}$/;
+/** The shape of a request id; a receipt is stored under it. */
+export const REQUEST_ID_PATTERN = /^[A-Za-z0-9._-]{1,128}$/;
 
 export type WikiLifecycleInput =
   | {
@@ -88,7 +90,8 @@ function unique(items: string[]): string[] {
   return [...new Set(items)];
 }
 
-function canonical(value: unknown): string {
+/** JSON with the keys of every object sorted: equal requests have equal text. */
+export function canonical(value: unknown): string {
   return JSON.stringify(value, (_key, item: unknown) => {
     if (item && typeof item === 'object' && !Array.isArray(item)) {
       return Object.fromEntries(Object.entries(item).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)));
