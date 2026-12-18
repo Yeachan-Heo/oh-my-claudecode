@@ -10,9 +10,9 @@ import {
 import { platformAdapter } from "../../platforms/registry.js";
 import type { InboundMessage } from "../../inbound-router.js";
 import type { NotificationPayload } from "../../types.js";
-import { startWsStub, type WsStub } from "../helpers/ws-stub.js";
 
 const TOKEN = "tk_x";
+const SERVER = "https://mm.example";
 const BOT = { id: "bot1", username: "hermes" };
 const CHANNEL = "c-main";
 
@@ -61,32 +61,61 @@ async function waitFor(condition: () => boolean, timeoutMs = 3000): Promise<void
   }
 }
 
-/** A stub that serves /api/v4/users/me for the token and acknowledges the authentication challenge. */
-function startStub(): Promise<WsStub> {
-  return startWsStub({
-    onRequest(request, response) {
-      const authorized = request.url === "/api/v4/users/me" && request.headers.authorization === `Bearer ${TOKEN}`;
-      response.statusCode = authorized ? 200 : 401;
-      response.setHeader("Content-Type", "application/json");
-      response.end(authorized ? JSON.stringify({ id: BOT.id, username: BOT.username }) : "{}");
-    },
-    onMessage(connection, text) {
-      const frame = JSON.parse(text) as { action?: string; seq?: number };
-      if (frame.action === "authentication_challenge") {
-        connection.send(JSON.stringify({ status: "OK", seq_reply: frame.seq }));
-      }
-    },
-  });
+interface FakeEvent {
+  data?: unknown;
 }
 
-function startRunner(stub: WsStub, settingsOverride: Partial<MattermostSettings> = {}) {
+/** A WebSocket stand-in: records the frames the adapter sends and lets the test emit server events. */
+class FakeSocket {
+  readonly sent: string[] = [];
+  private readonly listeners = new Map<string, Array<(event: FakeEvent) => void>>();
+
+  constructor(readonly url: string) {}
+
+  addEventListener(type: string, listener: (event: FakeEvent) => void): void {
+    this.listeners.set(type, [...(this.listeners.get(type) ?? []), listener]);
+  }
+
+  send(data: string): void {
+    this.sent.push(data);
+  }
+
+  close(): void {
+    this.emit("close", {});
+  }
+
+  emit(type: string, event: FakeEvent): void {
+    for (const listener of this.listeners.get(type) ?? []) listener(event);
+  }
+}
+
+/** Serves /api/v4/users/me for the token; any other request fails the test. */
+function fakeFetch(): typeof fetch {
+  return (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input);
+    if (url !== `${SERVER}/api/v4/users/me`) throw new Error(`unexpected request ${url}`);
+    const authorization = (init?.headers as Record<string, string>).Authorization;
+    if (authorization !== `Bearer ${TOKEN}`) return new Response("{}", { status: 401 });
+    return new Response(JSON.stringify({ id: BOT.id, username: BOT.username }), { status: 200 });
+  }) as unknown as typeof fetch;
+}
+
+/** Open the socket and acknowledge the authentication challenge, as the server does. */
+function connect(socket: FakeSocket): void {
+  socket.emit("open", {});
+  socket.emit("message", { data: JSON.stringify({ status: "OK", seq_reply: 1 }) });
+}
+
+/** Start one inbound run; every connection the adapter opens is recorded in `sockets`. */
+function startRunner(settingsOverride: Partial<MattermostSettings> = {}, fetchImpl: typeof fetch = fakeFetch()) {
   const settings: MattermostSettings = {
-    serverUrl: stub.url,
+    serverUrl: SERVER,
     token: TOKEN,
     channelId: CHANNEL,
     channelPrompts: new Map(),
     ...settingsOverride,
   };
+  const sockets: FakeSocket[] = [];
   const controller = new AbortController();
   const received: InboundMessage[] = [];
   const logs: string[] = [];
@@ -96,11 +125,18 @@ function startRunner(stub: WsStub, settingsOverride: Partial<MattermostSettings>
     onMessage: (message) => received.push(message),
     signal: controller.signal,
     log: (message) => logs.push(message),
+    fetchImpl,
     sleep: async (ms) => {
       delays.push(ms);
     },
+    webSocketImpl: class extends FakeSocket {
+      constructor(url: string) {
+        super(url);
+        sockets.push(this);
+      }
+    },
   });
-  return { controller, received, logs, delays, done };
+  return { controller, received, logs, delays, sockets, done };
 }
 
 describe("mattermost publish", () => {
@@ -166,135 +202,119 @@ describe("mattermost settings", () => {
 
 describe("mattermost inbound", () => {
   it("delivers a channel post that mentions the bot, with the mention removed", async () => {
-    const stub = await startStub();
-    try {
-      const run = startRunner(stub);
-      await waitFor(() => (stub.connections[0]?.received.length ?? 0) >= 1);
-      const auth = JSON.parse(stub.connections[0].received[0]) as { action: string; data: { token: string } };
-      expect(auth).toMatchObject({ action: "authentication_challenge", data: { token: TOKEN } });
-      stub.connections[0].send(postedEvent({ id: "p1", message: "@hermes ping" }));
-      await waitFor(() => run.received.length === 1);
-      expect(run.received[0]).toMatchObject({
-        platform: "mattermost",
-        chat: CHANNEL,
-        senderId: "u-alice",
-        sender: "alice",
-        messageId: "p1",
-        text: "ping",
-        replyToBot: true,
-      });
-      run.controller.abort();
-      await run.done;
-    } finally {
-      await stub.close();
-    }
+    const run = startRunner();
+    await waitFor(() => run.sockets.length === 1);
+    expect(run.sockets[0].url).toBe("wss://mm.example/api/v4/websocket");
+    connect(run.sockets[0]);
+    const auth = JSON.parse(run.sockets[0].sent[0]) as { action: string; data: { token: string } };
+    expect(auth).toMatchObject({ action: "authentication_challenge", data: { token: TOKEN } });
+    run.sockets[0].emit("message", { data: postedEvent({ id: "p1", message: "@hermes ping" }) });
+    await waitFor(() => run.received.length === 1);
+    expect(run.received[0]).toMatchObject({
+      platform: "mattermost",
+      chat: CHANNEL,
+      senderId: "u-alice",
+      sender: "alice",
+      messageId: "p1",
+      text: "ping",
+      replyToBot: true,
+    });
+    expect(run.logs).toEqual(["Mattermost WebSocket authenticated"]);
+    run.controller.abort();
+    await run.done;
   });
 
   it("does not deliver a channel post without a mention", async () => {
-    const stub = await startStub();
-    try {
-      const run = startRunner(stub);
-      await waitFor(() => (stub.connections[0]?.received.length ?? 0) >= 1);
-      stub.connections[0].send(postedEvent({ id: "p2", message: "ping without a mention" }));
-      stub.connections[0].send(postedEvent({ id: "p3", message: "@hermes again" }));
-      await waitFor(() => run.received.length === 1);
-      expect(run.received.map((message) => message.messageId)).toEqual(["p3"]);
-      run.controller.abort();
-      await run.done;
-    } finally {
-      await stub.close();
-    }
+    const run = startRunner();
+    await waitFor(() => run.sockets.length === 1);
+    connect(run.sockets[0]);
+    run.sockets[0].emit("message", { data: postedEvent({ id: "p2", message: "ping without a mention" }) });
+    run.sockets[0].emit("message", { data: postedEvent({ id: "p3", message: "@hermes again" }) });
+    await waitFor(() => run.received.length === 1);
+    expect(run.received.map((message) => message.messageId)).toEqual(["p3"]);
+    run.controller.abort();
+    await run.done;
   });
 
   it("delivers a direct message without a mention", async () => {
-    const stub = await startStub();
-    try {
-      const run = startRunner(stub);
-      await waitFor(() => (stub.connections[0]?.received.length ?? 0) >= 1);
-      stub.connections[0].send(postedEvent({ id: "p4", message: "hello", channelId: "d-1", channelType: "D" }));
-      await waitFor(() => run.received.length === 1);
-      expect(run.received[0]).toMatchObject({ chat: "d-1", messageId: "p4", text: "hello" });
-      run.controller.abort();
-      await run.done;
-    } finally {
-      await stub.close();
-    }
+    const run = startRunner();
+    await waitFor(() => run.sockets.length === 1);
+    connect(run.sockets[0]);
+    run.sockets[0].emit("message", {
+      data: postedEvent({ id: "p4", message: "hello", channelId: "d-1", channelType: "D" }),
+    });
+    await waitFor(() => run.received.length === 1);
+    expect(run.received[0]).toMatchObject({ chat: "d-1", messageId: "p4", text: "hello" });
+    run.controller.abort();
+    await run.done;
   });
 
   it("ignores the bot's own posts and system posts", async () => {
-    const stub = await startStub();
-    try {
-      const run = startRunner(stub);
-      await waitFor(() => (stub.connections[0]?.received.length ?? 0) >= 1);
-      stub.connections[0].send(postedEvent({ id: "p5", message: "@hermes echo", userId: BOT.id }));
-      stub.connections[0].send(postedEvent({ id: "p6", message: "@hermes joined", type: "system_join_channel" }));
-      stub.connections[0].send(postedEvent({ id: "p7", message: "@hermes real" }));
-      await waitFor(() => run.received.length === 1);
-      expect(run.received.map((message) => message.messageId)).toEqual(["p7"]);
-      run.controller.abort();
-      await run.done;
-    } finally {
-      await stub.close();
-    }
+    const run = startRunner();
+    await waitFor(() => run.sockets.length === 1);
+    connect(run.sockets[0]);
+    run.sockets[0].emit("message", { data: postedEvent({ id: "p5", message: "@hermes echo", userId: BOT.id }) });
+    run.sockets[0].emit("message", { data: postedEvent({ id: "p6", message: "@hermes joined", type: "system_join_channel" }) });
+    run.sockets[0].emit("message", { data: postedEvent({ id: "p7", message: "@hermes real" }) });
+    await waitFor(() => run.received.length === 1);
+    expect(run.received.map((message) => message.messageId)).toEqual(["p7"]);
+    run.controller.abort();
+    await run.done;
   });
 
   it("appends the channel prompt to the text of that channel", async () => {
-    const stub = await startStub();
-    try {
-      const run = startRunner(stub, { channelPrompts: new Map([[CHANNEL, "Answer  briefly.\n"]]) });
-      await waitFor(() => (stub.connections[0]?.received.length ?? 0) >= 1);
-      stub.connections[0].send(postedEvent({ id: "p8", message: "@hermes ping" }));
-      await waitFor(() => run.received.length === 1);
-      expect(run.received[0].text).toBe("[Channel instructions: Answer briefly.] ping");
-      run.controller.abort();
-      await run.done;
-    } finally {
-      await stub.close();
-    }
+    const run = startRunner({ channelPrompts: new Map([[CHANNEL, "Answer  briefly.\n"]]) });
+    await waitFor(() => run.sockets.length === 1);
+    connect(run.sockets[0]);
+    run.sockets[0].emit("message", { data: postedEvent({ id: "p8", message: "@hermes ping" }) });
+    await waitFor(() => run.received.length === 1);
+    expect(run.received[0].text).toBe("[Channel instructions: Answer briefly.] ping");
+    run.controller.abort();
+    await run.done;
   });
 
   it("reconnects after a dropped connection with the first 2 s pause", async () => {
-    const stub = await startStub();
-    try {
-      const run = startRunner(stub);
-      await waitFor(() => stub.connections.length === 1 && stub.connections[0].received.length >= 1);
-      stub.connections[0].destroy();
-      await waitFor(() => stub.connections.length === 2 && stub.connections[1].received.length >= 1);
-      stub.connections[1].send(postedEvent({ id: "p9", message: "@hermes back" }));
-      await waitFor(() => run.received.length === 1);
-      expect(run.received[0].messageId).toBe("p9");
-      expect(run.delays).toEqual([2000]);
-      run.controller.abort();
-      await run.done;
-    } finally {
-      await stub.close();
-    }
+    const run = startRunner();
+    await waitFor(() => run.sockets.length === 1);
+    connect(run.sockets[0]);
+    run.sockets[0].emit("close", {});
+    await waitFor(() => run.sockets.length === 2);
+    connect(run.sockets[1]);
+    run.sockets[1].emit("message", { data: postedEvent({ id: "p9", message: "@hermes back" }) });
+    await waitFor(() => run.received.length === 1);
+    expect(run.received[0].messageId).toBe("p9");
+    expect(run.delays).toEqual([2000]);
+    run.controller.abort();
+    await run.done;
   });
 
   it("stops at 401 after one log line and never connects", async () => {
-    const stub = await startWsStub({
-      onRequest(_request, response) {
-        response.statusCode = 401;
-        response.end("{}");
-      },
-    });
+    const fetchImpl = vi.fn(async () => new Response("{}", { status: 401 })) as unknown as typeof fetch;
+    const run = startRunner({}, fetchImpl);
+    await run.done;
+    expect(run.logs).toEqual(["ERROR: Mattermost authentication failed: HTTP 401"]);
+    expect(run.sockets).toHaveLength(0);
+    expect(run.delays).toEqual([]);
+  });
+
+  it("warns and returns without connecting when the runtime has no WebSocket", async () => {
+    const fetchImpl = vi.fn(async () => new Response("{}", { status: 200 })) as unknown as typeof fetch;
+    const logs: string[] = [];
+    vi.stubGlobal("WebSocket", undefined);
     try {
-      const logs: string[] = [];
       await runMattermostInbound({
-        settings: { serverUrl: stub.url, token: TOKEN, channelPrompts: new Map() },
+        settings: { serverUrl: SERVER, token: TOKEN, channelPrompts: new Map() },
         onMessage: () => {
           throw new Error("no message expected");
         },
         signal: new AbortController().signal,
         log: (message) => logs.push(message),
-        sleep: async () => {
-          throw new Error("a stopped subscription must not retry");
-        },
+        fetchImpl,
       });
-      expect(logs).toHaveLength(1);
-      expect(stub.connections).toHaveLength(0);
     } finally {
-      await stub.close();
+      vi.unstubAllGlobals();
     }
+    expect(logs).toEqual(["WARN: WebSocket not available, Mattermost input requires Node 20.10+"]);
+    expect(fetchImpl).not.toHaveBeenCalled();
   });
 });
