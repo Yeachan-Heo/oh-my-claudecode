@@ -5,6 +5,7 @@
 
 import { existsSync, statSync } from 'fs';
 import { z } from 'zod';
+import { ensureDirSync } from '../../lib/atomic-write.js';
 import { capToolText, frameUntrusted, resolveToolFile } from '../tool-output.js';
 import { GhidraWorker } from './worker.js';
 import { currentProject, projectOf, setCurrentProject, type BinaryProject } from './project.js';
@@ -75,6 +76,8 @@ export function createBinaryTools(worker: GhidraWorker) {
         const binary = resolveToolFile(path, { insideProject: false });
         if (!existsSync(binary) || !statSync(binary).isFile()) return fail(`Binary not found: ${path}`);
         const project = projectOf(binary);
+        // The worker writes the project files into the location, so the directory exists before the request.
+        ensureDirSync(project.projectLocation);
         const value = (await worker.request('open', projectFields(project), OPEN_TIMEOUT_MS)) as OpenValue;
         await setCurrentProject(project);
         return ok(binaryText(`Opened ${value.program}: ${value.functions} functions (project ${project.id}).`, 'binary_open'));
