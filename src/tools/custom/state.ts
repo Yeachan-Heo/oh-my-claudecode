@@ -11,6 +11,8 @@ export interface CustomToolsConfig {
   cwd: string;
   reserved: ReadonlySet<string>;
   log: (line: string) => void;
+  /** Called after a reload that the host should hear about (the tool list changed). */
+  onChange?: () => void;
 }
 
 let config: CustomToolsConfig | null = null;
@@ -35,4 +37,9 @@ export async function reloadCustomTools(): Promise<string[]> {
   version += 1;
   loaded = await loadCustomTools({ ...config, version });
   return loaded.map((tool) => tool.name);
+}
+
+/** Tells the host that the custom tool list changed, when a host is listening. */
+export function notifyCustomToolsChanged(): void {
+  config?.onChange?.();
 }

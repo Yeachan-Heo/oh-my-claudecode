@@ -38,6 +38,12 @@ type StandaloneCallToolRequestRegistrar = (
 
 // Opt-in groups add one instructions line each; the default server sends no instructions.
 const instructions = optInInstructions(process.env);
+// The custom group can change the tool list while the server runs, so it announces list changes.
+const customToolsEnabled = isToolGroupEnabled(
+  TOOL_CATEGORIES.CUSTOM,
+  process.env.OMC_ENABLE_TOOLS,
+  process.env.OMC_DISABLE_TOOLS,
+);
 
 // Create the MCP server
 const server = new Server(
@@ -47,7 +53,7 @@ const server = new Server(
   },
   {
     capabilities: {
-      tools: {},
+      tools: customToolsEnabled ? { listChanged: true } : {},
     },
     ...(instructions ? { instructions } : {}),
   }
@@ -128,12 +134,18 @@ async function main() {
   if (unknownGroups.length > 0) {
     console.error(`OMC_ENABLE_TOOLS: unknown tool group(s) ignored: ${unknownGroups.join(', ')}`);
   }
-  if (isToolGroupEnabled(TOOL_CATEGORIES.CUSTOM, process.env.OMC_ENABLE_TOOLS, process.env.OMC_DISABLE_TOOLS)) {
+  if (customToolsEnabled) {
     configureCustomTools({
       env: process.env,
       cwd: process.cwd(),
       reserved: builtinToolNames(),
       log: (line) => console.error(`OMC custom tools: ${line}`),
+      onChange: () => {
+        serverTools = buildAllTools();
+        server.sendToolListChanged().catch((error: unknown) => {
+          console.error(`OMC custom tools: list change not sent: ${error instanceof Error ? error.message : String(error)}`);
+        });
+      },
     });
     await reloadCustomTools();
     serverTools = buildAllTools();
