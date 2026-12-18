@@ -254,3 +254,66 @@ export class InboundBatcher {
     return true;
   }
 }
+
+const COMMAND_ACTIVATION = /^\/activation (mention|always)$/;
+
+function isMention(message: InboundMessage, route: ReplyRoute): boolean {
+  return message.replyToBot === true || route.mentionPatterns.some((pattern) => new RegExp(pattern).test(message.text));
+}
+
+/**
+ * The text injected for one mention: the messages since the last injection as context, then the mention. The oldest
+ * context is dropped until the text fits maxChars; the mention itself is kept.
+ */
+function withContext(history: readonly InboundMessage[], current: InboundMessage, maxChars: number): string {
+  const currentLine = `${current.sender}: ${current.text}`;
+  for (let first = 0; ; first++) {
+    const entries = history.slice(first).map((message) => `${message.sender}: ${message.text}`);
+    const parts: string[] = [];
+    if (entries.length > 0) parts.push(`[Chat messages since your last reply - for context] ${entries.join(" | ")}`);
+    parts.push(`[Current message - respond to this] ${currentLine}`);
+    const text = parts.join(" ");
+    if (text.length <= maxChars || first >= history.length) return text.slice(0, maxChars);
+  }
+}
+
+/**
+ * Decides, per conversation, what of a delivered batch is injected. An "always" conversation injects every batch. A
+ * "mention" conversation injects only the messages that mention the bot (or reply to its message) and keeps the rest
+ * as context, which is cleared after each injection. The owner (first allowFrom id) changes the mode with
+ * "/activation mention" or "/activation always"; the change lasts until the daemon restarts.
+ */
+export class ChatActivation {
+  private readonly history = new Map<string, InboundMessage[]>();
+  private readonly modes = new Map<string, ReplyRoute["activation"]>();
+
+  /** The texts to inject for one delivered batch; empty when the batch is only kept as context or is a command. */
+  consider(match: RouteMatch, messages: readonly InboundMessage[]): string[] {
+    const { route, key } = match;
+    const [first] = messages;
+    const command = messages.length === 1 ? COMMAND_ACTIVATION.exec(first.text) : null;
+    if (command) {
+      if (first.senderId === route.allowFrom[0]) this.modes.set(key, command[1] as ReplyRoute["activation"]);
+      return [];
+    }
+
+    const mode = this.modes.get(key) ?? route.activation;
+    if (mode === "always") {
+      return [messages.map((message) => message.text).join(" / ").slice(0, route.maxInjectChars)];
+    }
+
+    const history = this.history.get(key) ?? [];
+    const injections: string[] = [];
+    for (const message of messages) {
+      if (isMention(message, route)) {
+        injections.push(withContext(history, message, route.maxInjectChars));
+        history.length = 0;
+      } else {
+        history.push(message);
+        if (history.length > route.historyLimit) history.shift();
+      }
+    }
+    this.history.set(key, history);
+    return injections;
+  }
+}
