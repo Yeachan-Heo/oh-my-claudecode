@@ -7,7 +7,7 @@ export function inferKind(filename: string): OcKind | null {
   if (lower.endsWith(".md")) {
     return "md";
   }
-  if (lower.endsWith(".jsonl")) {
+  if (lower.endsWith(".jsonl") || lower.endsWith(".ndjson")) {
     return "jsonl";
   }
   if (lower.endsWith(".jsonc") || lower.endsWith(".json")) {

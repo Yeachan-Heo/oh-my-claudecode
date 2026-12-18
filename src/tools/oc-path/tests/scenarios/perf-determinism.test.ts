@@ -6,9 +6,10 @@ import { resolveMdOcPath as resolveOcPath } from "../../resolve.js";
 const cpuBudgetMultiplier = process.env.CI ? 4 : 1;
 
 function expectWithinCpuBudget(run: () => void, localCpuBudgetMs: number) {
-  const start = process.threadCpuUsage();
+  // process.cpuUsage is process-wide CPU time, a superset of the thread's; process.threadCpuUsage needs a newer Node.
+  const start = process.cpuUsage();
   run();
-  const { user, system } = process.threadCpuUsage(start);
+  const { user, system } = process.cpuUsage(start);
   expect((user + system) / 1000).toBeLessThan(localCpuBudgetMs * cpuBudgetMultiplier);
 }
 

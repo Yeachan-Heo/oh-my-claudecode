@@ -185,8 +185,11 @@ describe("setOcPath", () => {
       );
       expect(md).toEqual(before);
     }
-    const result = edit(md, `oc://X.md/[frontmatter]/+${REDACTED_SENTINEL}`, "safe");
-    expect(result.raw).toBe(`---\n${REDACTED_SENTINEL}: safe\n---\n## Tools\n- keep: stable\n`);
+    // The masking marker is not a valid frontmatter key (it has no letters), so the key is refused by the key rule.
+    expect(() => edit(md, `oc://X.md/[frontmatter]/+${REDACTED_SENTINEL}`, "safe")).toThrow(
+      expect.objectContaining({ reason: "not-writable" }),
+    );
+    expect(md).toEqual(before);
   });
 
   it.each([
