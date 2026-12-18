@@ -179,7 +179,8 @@ describe('worktree-paths', () => {
 
     it('getWorktreeProjectMemoryPath returns correct path', () => {
       const result = getWorktreeProjectMemoryPath(TEST_DIR);
-      expect(result).toBe(join(TEST_DIR, '.omc', 'project-memory.json'));
+      expect(dirname(result)).toBe(join(TEST_DIR, '.omc', 'project-memory'));
+      expect(basename(result)).toMatch(/^worktree-paths-test-\w+-[0-9a-f]{16}\.json$/);
     });
 
     it('getOmcRoot returns correct path', () => {
@@ -695,7 +696,7 @@ describe('worktree-paths', () => {
     it('getWorktreeProjectMemoryPath should resolve under centralized dir', () => {
       const result = getWorktreeProjectMemoryPath(TEST_DIR);
       const projectId = 'non-git';
-      expect(result).toBe(join(stateDir, projectId, 'project-memory.json'));
+      expect(dirname(result)).toBe(join(stateDir, projectId, 'project-memory'));
     });
 
     it('ensureOmcDir should create dir under centralized path', () => {
