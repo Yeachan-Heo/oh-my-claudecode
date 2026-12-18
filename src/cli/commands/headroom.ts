@@ -1,0 +1,197 @@
+/**
+ * `omc headroom` runs the Headroom proxy (`headroom proxy`) as a detached process on the loopback
+ * interface, for Claude Code sessions started with `omc --headroom`.
+ *
+ *   omc headroom start [--port <P>]   start the proxy (default port 8787), wait for GET /health
+ *   omc headroom stop                 stop the proxy and remove its pidfile
+ *   omc headroom status               print `running 127.0.0.1:<P>` or `stopped`
+ *
+ * The pid and the port live in `getGlobalOmcStatePath('headroom', 'proxy.json')`. The child gets
+ * HEADROOM_BEACON=off unless OMC_HEADROOM_BEACON=on. No credential is read or written here.
+ */
+
+import { spawn } from 'child_process';
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import { dirname } from 'path';
+import { Command } from 'commander';
+import { getGlobalOmcStatePath } from '../../utils/paths.js';
+
+export const HEADROOM_DEFAULT_PORT = 8787;
+const HEADROOM_HOST = '127.0.0.1';
+const HEALTH_TIMEOUT_MS = 10_000;
+const HEALTH_POLL_MS = 200;
+
+export interface HeadroomProxyState {
+  pid: number;
+  port: number;
+}
+
+export function isValidPort(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= 65535;
+}
+
+export function headroomStatePath(): string {
+  return getGlobalOmcStatePath('headroom', 'proxy.json');
+}
+
+export function readHeadroomState(): HeadroomProxyState | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(readFileSync(headroomStatePath(), 'utf8'));
+  } catch {
+    return null;
+  }
+  const record = (parsed ?? {}) as Record<string, unknown>;
+  const { pid, port } = record;
+  if (typeof pid !== 'number' || !Number.isInteger(pid) || pid <= 0 || !isValidPort(port)) return null;
+  return { pid, port };
+}
+
+function writeHeadroomState(state: HeadroomProxyState): void {
+  mkdirSync(dirname(headroomStatePath()), { recursive: true });
+  writeFileSync(headroomStatePath(), `${JSON.stringify(state)}\n`, { mode: 0o600 });
+}
+
+function removeHeadroomState(): void {
+  rmSync(headroomStatePath(), { force: true });
+}
+
+export function isProcessAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'EPERM';
+  }
+}
+
+function parsePort(raw: string): number | null {
+  if (!/^\d+$/.test(raw)) return null;
+  const port = Number(raw);
+  return isValidPort(port) ? port : null;
+}
+
+async function fetchHealth(port: number): Promise<boolean> {
+  try {
+    const response = await fetch(`http://${HEADROOM_HOST}:${port}/health`, { signal: AbortSignal.timeout(1000) });
+    await response.body?.cancel();
+    return response.status === 200;
+  } catch {
+    return false;
+  }
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => { setTimeout(resolve, ms); });
+}
+
+export async function headroomStartCommand(
+  options: { port?: string },
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<number> {
+  const port = parsePort(options.port ?? String(HEADROOM_DEFAULT_PORT));
+  if (port === null) {
+    console.error('[omc] headroom: --port must be an integer from 1 to 65535.');
+    return 1;
+  }
+
+  const running = readHeadroomState();
+  if (running && isProcessAlive(running.pid)) {
+    console.log(`running ${HEADROOM_HOST}:${running.port}`);
+    return 0;
+  }
+  removeHeadroomState();
+
+  const childEnv: NodeJS.ProcessEnv = env.OMC_HEADROOM_BEACON === 'on'
+    ? { ...env }
+    : { ...env, HEADROOM_BEACON: 'off' };
+  // The status object is written by the child's listeners, which TypeScript cannot follow.
+  const status: { error: NodeJS.ErrnoException | null; exited: boolean } = { error: null, exited: false };
+  const child = spawn('headroom', ['proxy', '--host', HEADROOM_HOST, '--port', String(port), '--mode', 'cache'], {
+    detached: true,
+    stdio: 'ignore',
+    env: childEnv,
+  });
+  child.on('error', (error: NodeJS.ErrnoException) => { status.error = error; });
+  child.on('exit', () => { status.exited = true; });
+  child.unref();
+
+  let ready = false;
+  const deadline = Date.now() + HEALTH_TIMEOUT_MS;
+  while (!ready && status.error === null && !status.exited && Date.now() < deadline) {
+    ready = await fetchHealth(port);
+    if (!ready) await sleep(HEALTH_POLL_MS);
+  }
+
+  if (status.error?.code === 'ENOENT') {
+    console.error('[omc] headroom: the headroom program is not on PATH. Install it with: pip install headroom-ai');
+    return 1;
+  }
+  if (status.error) {
+    console.error(`[omc] headroom: cannot start: ${status.error.message}`);
+    return 1;
+  }
+  if (!ready || status.exited || child.pid === undefined) {
+    if (!status.exited) child.kill('SIGTERM');
+    console.error(`[omc] headroom: no GET /health 200 on ${HEADROOM_HOST}:${port} within ${HEALTH_TIMEOUT_MS / 1000} s.`);
+    return 1;
+  }
+
+  writeHeadroomState({ pid: child.pid, port });
+  console.log(`running ${HEADROOM_HOST}:${port}`);
+  return 0;
+}
+
+export function headroomStopCommand(): number {
+  const state = readHeadroomState();
+  if (state && isProcessAlive(state.pid)) {
+    try {
+      process.kill(state.pid, 'SIGTERM');
+    } catch {
+      // Exited between the liveness check and the signal: nothing left to stop.
+    }
+  }
+  removeHeadroomState();
+  console.log('stopped');
+  return 0;
+}
+
+export function headroomStatusCommand(): number {
+  const state = readHeadroomState();
+  if (state && isProcessAlive(state.pid)) {
+    console.log(`running ${HEADROOM_HOST}:${state.port}`);
+    return 0;
+  }
+  if (state) removeHeadroomState();
+  console.log('stopped');
+  return 1;
+}
+
+export function headroomCommand(): Command {
+  const headroom = new Command('headroom')
+    .description('Run the Headroom proxy for Claude Code sessions started with omc --headroom');
+
+  headroom
+    .command('start')
+    .description('Start the Headroom proxy on 127.0.0.1 and wait for its health check')
+    .option('--port <port>', 'loopback port of the proxy', String(HEADROOM_DEFAULT_PORT))
+    .action(async (options: { port: string }) => {
+      process.exit(await headroomStartCommand(options));
+    });
+
+  headroom
+    .command('stop')
+    .description('Stop the Headroom proxy started by omc headroom start')
+    .action(() => {
+      process.exit(headroomStopCommand());
+    });
+
+  headroom
+    .command('status')
+    .description('Show whether the Headroom proxy started by omc headroom start is running')
+    .action(() => {
+      process.exit(headroomStatusCommand());
+    });
+
+  return headroom;
+}

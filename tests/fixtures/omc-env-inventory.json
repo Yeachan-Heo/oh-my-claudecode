@@ -186,6 +186,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_HEADROOM_BEACON",
+      "class": "public"
+    },
+    {
       "name": "OMC_HOME",
       "class": "internal"
     },
