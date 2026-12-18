@@ -25,6 +25,7 @@ import { resolveOmcStateRoot, resolveSessionStatePathsForHook } from './lib/stat
 import { readStdin } from './lib/stdin.mjs';
 import { appendRegularFile } from './lib/regular-file.mjs';
 import { resolveConfiguredAgentModel } from './lib/agent-model-config.mjs';
+import { isModelOverlayEnabled, rememberAgentCallModel, sessionDirFor } from './lib/model-overlay.mjs';
 import { BOUNDED_GIT_TIMEOUT_MS } from './lib/bounded-git-timeout.mjs';
 import { isSkillVisibleToUser } from './lib/skill-entitlements.mjs';
 import { isJevAppliedLogEnabled, isJevShadowOptedIn, jevModeFor, jevNoulOf, recordJevApplied, recordJevShadow, setJevHookContext, setJevSessionId } from './lib/jev-shadow.mjs';
@@ -3593,6 +3594,14 @@ async function main() {
       // OMC_JEV_MAX_EFFORT_ALWAYS=1: the cap holds whether or not Jev set the effort.
       const effortCapped = capExplicitEffort(updatedToolInput || toolInput);
       if (effortCapped) updatedToolInput = effortCapped;
+      // model-overlay (opt-in OMC_MODEL_OVERLAY=1): record the model of this Agent call for the subagent overlay.
+      if (isModelOverlayEnabled() && toolInput.subagent_type) {
+        try {
+          const agentModel = (updatedToolInput || toolInput).model;
+          const agentSessionDir = sessionDirFor(await resolveOmcStateRoot(directory), data.session_id || data.sessionId || '');
+          if (agentSessionDir && agentModel) rememberAgentCallModel(agentSessionDir, toolInput.subagent_type, agentModel);
+        } catch { /* best-effort */ }
+      }
     }
 
     // Send notification when AskUserQuestion is about to execute (user input needed)
