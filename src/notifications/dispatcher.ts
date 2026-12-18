@@ -6,6 +6,7 @@
  * blocking hooks.
  */
 
+import { randomUUID } from "node:crypto";
 import { request as httpsRequest, type RequestOptions } from "https";
 import { connect as netConnect } from "net";
 import { connect as tlsConnect } from "tls";
@@ -31,6 +32,12 @@ import {
   validateSlackChannel,
   validateSlackUsername,
 } from "./config.js";
+import {
+  isAcceptedWebhookUrl,
+  outboxEnabled,
+  queueDelivery,
+  REQUEST_ID_HEADER,
+} from "./outbox.js";
 
 /** Per-request timeout for individual platform sends */
 const SEND_TIMEOUT_MS = 10_000;
@@ -295,15 +302,11 @@ function validateSlackUrl(webhookUrl: string): boolean {
 }
 
 /**
- * Validate generic webhook URL. Must be HTTPS.
+ * Validate generic webhook URL. Must be HTTPS, or plain http to a loopback
+ * literal when OMC_NOTIFY_OUTBOX=1.
  */
 function validateWebhookUrl(url: string): boolean {
-  try {
-    const parsed = new URL(url);
-    return parsed.protocol === "https:";
-  } catch {
-    return false;
-  }
+  return isAcceptedWebhookUrl(url);
 }
 
 /**
@@ -665,37 +668,45 @@ export async function sendWebhook(
     };
   }
 
+  const outbox = outboxEnabled();
+  const requestId = randomUUID();
+  const body = {
+    event: payload.event,
+    session_id: payload.sessionId,
+    message: payload.message,
+    timestamp: payload.timestamp,
+    tmux_session: payload.tmuxSession,
+    project_name: payload.projectName,
+    project_path: payload.projectPath,
+    modes_used: payload.modesUsed,
+    duration_ms: payload.durationMs,
+    reason: payload.reason,
+    active_mode: payload.activeMode,
+    question: payload.question,
+    ask_user_question_prompts: payload.askUserQuestionPrompts,
+    ...(payload.replyChannel && { channel: payload.replyChannel }),
+    ...(payload.replyTarget && { to: payload.replyTarget }),
+    ...(payload.replyThread && { thread_id: payload.replyThread }),
+  };
+
   try {
     const headers: Record<string, string> = {
       "Content-Type": "application/json",
       ...config.headers,
     };
+    if (outbox) headers[REQUEST_ID_HEADER] = requestId;
 
     const response = await fetch(config.url, {
       method: config.method || "POST",
       headers,
-      body: JSON.stringify({
-        event: payload.event,
-        session_id: payload.sessionId,
-        message: payload.message,
-        timestamp: payload.timestamp,
-        tmux_session: payload.tmuxSession,
-        project_name: payload.projectName,
-        project_path: payload.projectPath,
-        modes_used: payload.modesUsed,
-        duration_ms: payload.durationMs,
-        reason: payload.reason,
-        active_mode: payload.activeMode,
-        question: payload.question,
-        ask_user_question_prompts: payload.askUserQuestionPrompts,
-        ...(payload.replyChannel && { channel: payload.replyChannel }),
-        ...(payload.replyTarget && { to: payload.replyTarget }),
-        ...(payload.replyThread && { thread_id: payload.replyThread }),
-      }),
+      body: JSON.stringify(body),
       signal: AbortSignal.timeout(SEND_TIMEOUT_MS),
     });
 
     if (!response.ok) {
+      if (outbox && shouldQueueWebhookStatus(response.status)) {
+        queueWebhook(requestId, config, body);
+      }
       return {
         platform: "webhook",
         success: false,
@@ -705,12 +716,32 @@ export async function sendWebhook(
 
     return { platform: "webhook", success: true };
   } catch (error) {
+    if (outbox) queueWebhook(requestId, config, body);
     return {
       platform: "webhook",
       success: false,
       error: error instanceof Error ? error.message : "Unknown error",
     };
   }
+}
+
+/** Failures worth a later retry: 401, 403 and 5xx. Other 4xx answers would fail again. */
+function shouldQueueWebhookStatus(status: number): boolean {
+  return status === 401 || status === 403 || status >= 500;
+}
+
+function queueWebhook(
+  requestId: string,
+  config: WebhookNotificationConfig,
+  body: Record<string, unknown>,
+): void {
+  queueDelivery(requestId, {
+    kind: "notify",
+    url: config.url,
+    method: config.method === "PUT" ? "PUT" : "POST",
+    secretEnv: null,
+    body,
+  });
 }
 
 /**
