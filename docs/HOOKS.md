@@ -533,6 +533,22 @@ The denial text names the file and the marker that matched, and asks for the cha
 
 Limits, by design. The guard covers only the four write tools: a write through a `Bash` command (for example `sed -i` or a redirect) is not checked.
 
+#### File Edit Claims (`pre-tool-enforcer.mjs`, `omc locks`)
+
+Opt-in claims that give one owner per file to parallel agents. With `OMC_FILE_LOCKS=1`, a `Write`, `Edit`, `MultiEdit` or `NotebookEdit` call claims its target (the same path fields as the guards above) for the agent that made the call, or for the main thread when the call has no `agent_id`. The claim is a record under `<state directory>/file-claims/`, named by the hash of the target's real path. A write to a file that another live owner claimed is denied, and the reason names the owner, the time of the claim and the way out.
+
+An owner is live while its lease is fresh and, for an agent, while the agent is `running` in the subagent tracking state of its session. A claim of an owner that is no longer live is taken over, and the takeover appends one `file_lock_incident_v0` row to `file-claims/incidents.jsonl`. The claim of an agent is removed when its SubagentStop is processed; the main thread's claims of a session are removed at session end. A taken claim is also recorded as the agent's file ownership in the subagent tracker.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `OMC_FILE_LOCKS` | (unset) | Only `1` enables the claims. Any other value leaves them off, and no claims directory is written. |
+| `OMC_FILE_LOCK_LEASE_SEC` | `600` | Seconds a claim stays live without a new write by its owner. |
+| `OMC_FILE_LOCK_WAIT_MS` | `2000` | Milliseconds to wait for the lock of one claim record. A lock that is not obtained lets the write through. |
+
+`omc locks list` shows every claim with its owner and whether it is live. `omc locks release <path>` removes a claim; a live owner keeps it (exit code 1) unless `--force` is given.
+
+A `Bash` command claims the write targets that the Bash scanner reads (redirects, `tee`, `cp`, `mv`, `sed -i` and the other forms listed under the TDD guard). Limits, by design: a write that the scanner cannot read to its end, and a write made by interpreter code (`python3 -c`, `node -e`), is not claimed.
+
 #### TDD Guard (`pre-tool-enforcer.mjs`, `post-tool-verifier.mjs`, `post-tool-use-failure.mjs`)
 
 Opt-in guard for test-first work (`scripts/lib/tdd-guard.mjs`). A write to a source file is refused until the session shows the test step that comes first. Source files are the common source extensions (`.ts`, `.js`, `.py`, `.go`, `.rs`, and so on); test files (a `.test.` or `.spec.` name, or a `test`, `tests`, `__tests__`, `spec`, `e2e`, `__mocks__` or `fixtures` directory), configuration files (`*.config.*`), declaration files (`*.d.ts`), Markdown and files under `.omc/` are never refused. A file outside the project directory is not refused. The project's rules file replaces these lists field by field (see Rules below).

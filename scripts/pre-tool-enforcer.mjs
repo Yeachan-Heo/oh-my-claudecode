@@ -3176,21 +3176,30 @@ async function recordAgentFileOwnership(directory, agentId, target, sessionId) {
   } catch { /* the claim record is the gate; the tracker entry is best-effort */ }
 }
 
+// The files a call writes: the target of a write tool, or the write targets that the Bash scanner reads in a command.
+function fileEditTargets(toolName, data, directory) {
+  if (toolName === 'Bash') return absoluteWriteTargets('Bash', data, directory);
+  const target = writeTargetPath(toolName, data, directory);
+  return target === null ? [] : [target];
+}
+
 async function evaluateFileEditClaim(toolName, data, directory, stateDir) {
   if (!fileLocksOn(process.env)) return null;
-  const target = writeTargetPath(toolName, data, directory);
-  if (target === null) return null;
+  const targets = fileEditTargets(toolName, data, directory);
+  if (targets.length === 0) return null;
   try {
     const rawAgent = data.agent_id ?? data.agentId;
     const agentId = typeof rawAgent === 'string' && rawAgent !== '' ? rawAgent : 'main';
     const sessionId = String(data.session_id || data.sessionId || '');
-    const claim = claimFile({ stateDir, filePath: target, agentId, sessionId, tool: toolName, env: process.env });
-    if (claim.status === 'held_by_other') {
-      const holder = claim.record;
-      const who = holder.owner.agent_id === 'main' ? 'the main thread' : `agent ${holder.owner.agent_id}`;
-      return `[FILE LOCK] "${target.slice(0, 300)}" is claimed by ${who} since ${new Date(holder.claimed_at).toISOString()}. Wait for it to finish, or release the claim with "omc locks release <path>" (a live owner needs --force).`;
+    for (const target of targets) {
+      const claim = claimFile({ stateDir, filePath: target, agentId, sessionId, tool: toolName, env: process.env });
+      if (claim.status === 'held_by_other') {
+        const holder = claim.record;
+        const who = holder.owner.agent_id === 'main' ? 'the main thread' : `agent ${holder.owner.agent_id}`;
+        return `[FILE LOCK] "${target.slice(0, 300)}" is claimed by ${who} since ${new Date(holder.claimed_at).toISOString()}. Wait for it to finish, or release the claim with "omc locks release <path>" (a live owner needs --force).`;
+      }
+      if (agentId !== 'main' && claim.status !== 'unavailable') await recordAgentFileOwnership(directory, agentId, target, sessionId);
     }
-    if (agentId !== 'main' && claim.status !== 'unavailable') await recordAgentFileOwnership(directory, agentId, target, sessionId);
     return null;
   } catch { return null; }
 }
