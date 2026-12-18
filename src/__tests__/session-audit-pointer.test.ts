@@ -1,13 +1,13 @@
 // The /clear pointer to the last premise audit (D2-14, sub-step 7): a start with source `clear` shows the verdict once.
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { resolveOmcStateRoot } from '../../scripts/lib/state-root.mjs';
 
 const SESSION_START = fileURLToPath(new URL('../../scripts/session-start.mjs', import.meta.url));
+const STATE_ROOT = fileURLToPath(new URL('../../scripts/lib/state-root.mjs', import.meta.url));
 
 let tempDir: string;
 let home: string;
@@ -49,7 +49,7 @@ function startSession(source: string | undefined): string {
   return parsed.hookSpecificOutput?.additionalContext ?? '';
 }
 
-beforeAll(async () => {
+beforeAll(() => {
   tempDir = mkdtempSync(join(tmpdir(), 'audit-pointer-'));
   home = join(tempDir, 'home');
   project = join(tempDir, 'project');
@@ -57,15 +57,13 @@ beforeAll(async () => {
   mkdirSync(home, { recursive: true });
   mkdirSync(project, { recursive: true });
   execFileSync('git', ['init', '-q'], { cwd: project });
-  // The state root the hook resolves for this project (same environment, same resolver).
-  const saved = process.env.OMC_STATE_DIR;
-  process.env.OMC_STATE_DIR = stateDir;
-  try {
-    auditsRoot = join(await resolveOmcStateRoot(project), 'audits');
-  } finally {
-    if (saved === undefined) delete process.env.OMC_STATE_DIR;
-    else process.env.OMC_STATE_DIR = saved;
-  }
+  // The state root the hook resolves for this project: the same resolver, run with the same OMC_STATE_DIR.
+  const resolved = spawnSync(process.execPath, ['-e', `import(${JSON.stringify(STATE_ROOT)}).then((m) => m.resolveOmcStateRoot(${JSON.stringify(project)})).then((root) => process.stdout.write(root));`], {
+    encoding: 'utf-8',
+    env: { PATH: process.env.PATH ?? '', HOME: home, USERPROFILE: home, OMC_STATE_DIR: stateDir },
+    timeout: 20000,
+  });
+  auditsRoot = join(resolved.stdout.trim(), 'audits');
 });
 
 afterAll(() => {
