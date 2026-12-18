@@ -398,6 +398,61 @@ function runPreviousHook(name, previousDir, args, input) {
   return result.status ?? 1;
 }
 
+/** The window in `root` at `now`: whether it is installed, its config, whether it blocks now, and the pending changes. */
+export function windowStatus(root, now) {
+  const installed = readLocator(root) !== null;
+  const config = readConfig(root);
+  const pending = readLedger(root).filter((entry) => entry.state === 'pending').length;
+  const blocked = config !== null && isBlocked(now, config);
+  return {
+    installed,
+    config,
+    blocked,
+    nextEligibleAt: blocked ? nextEligibleAt(now, config) : null,
+    pending,
+  };
+}
+
+/** Records the current checkout's commit as a pending change, the same entry a blocked commit would leave. */
+export function recordCurrentChange(root, now) {
+  return recordChange(root, 'commit', commitIdentity(root), now);
+}
+
+function writeLedger(root, entries) {
+  mkdirSync(stateDirOf(root), { recursive: true });
+  atomicWriteFileSync(ledgerOf(root), entries.map((entry) => `${JSON.stringify(entry)}\n`).join(''));
+}
+
+// The tree is reachable from the branch when one of the commits of the branch has it.
+function branchHoldsTree(root, branch, tree) {
+  const trees = gitOptional(root, ['log', '--format=%T', `refs/heads/${branch}`, '--']);
+  return trees !== null && trees.split('\n').includes(tree);
+}
+
+/** Marks each pending change whose index tree a local branch holds as landed. Returns the counts. */
+export function reconcileLedger(root, now) {
+  let landed = 0;
+  const entries = readLedger(root).map((entry) => {
+    if (entry.state !== 'pending' || !entry.branch || !entry.indexTree || !branchHoldsTree(root, entry.branch, entry.indexTree)) {
+      return entry;
+    }
+    landed += 1;
+    return { ...entry, state: 'landed', resolvedAt: formatInstant(now) };
+  });
+  if (landed > 0) writeLedger(root, entries);
+  return { landed, pending: entries.filter((entry) => entry.state === 'pending').length };
+}
+
+/** Closes one pending change as `landed` or `dropped`. Returns the entry, or throws when the id is not in the ledger. */
+export function resolveChange(root, id, state, now) {
+  const entries = readLedger(root);
+  const index = entries.findIndex((entry) => entry.change_id === id);
+  if (index === -1) throw new ChangeWindowError(`no change ${id} in the ledger`);
+  entries[index] = { ...entries[index], state, resolvedAt: formatInstant(now) };
+  writeLedger(root, entries);
+  return entries[index];
+}
+
 // The hooks that check the window. reference-transaction checks only in strict mode.
 const GUARDED_HOOKS = ['pre-commit', 'pre-push', 'reference-transaction'];
 

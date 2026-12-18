@@ -59,7 +59,16 @@ import { finalizeCheck, finalizeInit, finalizeRecordReview, finalizeRequire, fin
 import { teamCommand } from './commands/team.js';
 import { ralphthonCommand } from './commands/ralphthon.js';
 import { ultragoalCommand, ULTRAGOAL_HELP } from './commands/ultragoal.js';
-import { changeWindowInstall, changeWindowUninstall, changeWindowVerify } from './commands/change-window.js';
+import {
+  changeWindowInstall,
+  changeWindowList,
+  changeWindowRecord,
+  changeWindowReconcile,
+  changeWindowResolve,
+  changeWindowStatus,
+  changeWindowUninstall,
+  changeWindowVerify,
+} from './commands/change-window.js';
 import { aliasRetirementCommand, ALIAS_RETIREMENT_HELP } from './commands/alias-retirement.js';
 import {
   teleportCommand,
@@ -1733,6 +1742,44 @@ changeWindowCmd
   .description('Check the installed wrappers, core.hooksPath, the config and the locator; exit 1 on any problem')
   .action(() => {
     process.exitCode = changeWindowVerify({ cwd: process.cwd() });
+  });
+
+changeWindowCmd
+  .command('status')
+  .description('Show the schedule, whether it blocks now, and the number of pending changes')
+  .action(() => {
+    process.exitCode = changeWindowStatus({ cwd: process.cwd() });
+  });
+
+changeWindowCmd
+  .command('list')
+  .description('List the ledger of changes')
+  .option('--state <state>', 'pending, landed, dropped or all', 'all')
+  .action((options) => {
+    process.exitCode = changeWindowList({ cwd: process.cwd(), state: options.state });
+  });
+
+changeWindowCmd
+  .command('record')
+  .description('Record the current commit as a pending change')
+  .action(() => {
+    process.exitCode = changeWindowRecord({ cwd: process.cwd() });
+  });
+
+changeWindowCmd
+  .command('reconcile')
+  .description('Mark pending changes landed when a local branch holds their tree')
+  .action(() => {
+    process.exitCode = changeWindowReconcile({ cwd: process.cwd() });
+  });
+
+changeWindowCmd
+  .command('resolve')
+  .description('Close a pending change as landed or dropped')
+  .requiredOption('--id <change-id>', 'the change id from omc change-window list')
+  .requiredOption('--as <outcome>', 'landed or dropped')
+  .action((options) => {
+    process.exitCode = changeWindowResolve({ cwd: process.cwd(), id: options.id, as: options.as });
   });
 
 /**

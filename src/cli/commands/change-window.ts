@@ -1,10 +1,18 @@
 // @ts-expect-error the change window core is a standalone hook-safe JavaScript module
-import { installChangeWindow, normalizeConfig, parseWindowSpec, readConfig, repoRoot, uninstallChangeWindow, verifyChangeWindow } from "../../../scripts/lib/change-window.mjs";
+import { changeWindowNow, formatInstant, installChangeWindow, normalizeConfig, parseWindowSpec, readConfig, readLedger, reconcileLedger, recordCurrentChange, repoRoot, resolveChange, uninstallChangeWindow, verifyChangeWindow, windowStatus } from "../../../scripts/lib/change-window.mjs";
 
 export interface ChangeWindowConfig {
   tz: string;
   windows: Array<{ days: string[]; from: string; to: string }>;
   mode: "hooks" | "strict";
+}
+
+export interface ChangeWindowEntry {
+  change_id: string;
+  kind: "commit" | "push";
+  branch: string | null;
+  state: "pending" | "landed" | "dropped";
+  at: string;
 }
 
 type Out = (line: string) => void;
@@ -14,12 +22,15 @@ function failure(out: Out, command: string, error: unknown): number {
   return 1;
 }
 
-export interface ChangeWindowInstallOptions {
+export interface ChangeWindowCommonOptions {
   cwd: string;
+  out?: Out;
+}
+
+export interface ChangeWindowInstallOptions extends ChangeWindowCommonOptions {
   windows?: string[];
   tz?: string;
   mode?: string;
-  out?: Out;
 }
 
 /**
@@ -45,11 +56,6 @@ export function changeWindowInstall({ cwd, windows = [], tz, mode, out = console
   }
 }
 
-export interface ChangeWindowCommonOptions {
-  cwd: string;
-  out?: Out;
-}
-
 export function changeWindowUninstall({ cwd, out = console.log }: ChangeWindowCommonOptions): number {
   try {
     const removed = uninstallChangeWindow(repoRoot(cwd));
@@ -72,5 +78,93 @@ export function changeWindowVerify({ cwd, out = console.log }: ChangeWindowCommo
     return 1;
   } catch (error) {
     return failure(out, "verify", error);
+  }
+}
+
+/** Prints the window state: the schedule, whether it blocks now, and the number of pending changes. */
+export function changeWindowStatus({ cwd, out = console.log }: ChangeWindowCommonOptions): number {
+  try {
+    const status = windowStatus(repoRoot(cwd), changeWindowNow()) as {
+      installed: boolean;
+      config: ChangeWindowConfig | null;
+      blocked: boolean;
+      nextEligibleAt: number | null;
+      pending: number;
+    };
+    if (status.config === null) {
+      out("change window: not configured");
+      return 0;
+    }
+    const { config } = status;
+    out(`change window: ${status.installed ? "installed" : "not installed"}, ${config.mode} mode, timezone ${config.tz}`);
+    for (const window of config.windows) out(`  blocked ${window.days.join(",")} ${window.from}-${window.to}`);
+    if (status.blocked) {
+      const until = status.nextEligibleAt === null ? "no end date" : formatInstant(status.nextEligibleAt);
+      out(`window: blocked until ${until}`);
+    } else {
+      out("window: open");
+    }
+    out(`pending changes: ${status.pending}`);
+    return 0;
+  } catch (error) {
+    return failure(out, "status", error);
+  }
+}
+
+export interface ChangeWindowListOptions extends ChangeWindowCommonOptions {
+  state?: string;
+}
+
+/** Lists the ledger entries, optionally only those in one state. */
+export function changeWindowList({ cwd, state = "all", out = console.log }: ChangeWindowListOptions): number {
+  try {
+    const entries = readLedger(repoRoot(cwd)) as ChangeWindowEntry[];
+    const shown = entries.filter((entry) => state === "all" || entry.state === state);
+    for (const entry of shown) {
+      out(`${entry.change_id} ${entry.state} ${entry.kind} ${entry.branch ?? "detached"} ${entry.at}`);
+    }
+    if (shown.length === 0) out("no changes");
+    return 0;
+  } catch (error) {
+    return failure(out, "list", error);
+  }
+}
+
+/** Records the current commit as a pending change, as a blocked commit does. */
+export function changeWindowRecord({ cwd, out = console.log }: ChangeWindowCommonOptions): number {
+  try {
+    const entry = recordCurrentChange(repoRoot(cwd), changeWindowNow()) as ChangeWindowEntry;
+    out(`change ${entry.change_id} recorded (${entry.state})`);
+    return 0;
+  } catch (error) {
+    return failure(out, "record", error);
+  }
+}
+
+/** Marks pending changes landed when a local branch holds their index tree. */
+export function changeWindowReconcile({ cwd, out = console.log }: ChangeWindowCommonOptions): number {
+  try {
+    const result = reconcileLedger(repoRoot(cwd), changeWindowNow()) as { landed: number; pending: number };
+    out(`reconciled: ${result.landed} landed, ${result.pending} pending`);
+    return 0;
+  } catch (error) {
+    return failure(out, "reconcile", error);
+  }
+}
+
+export interface ChangeWindowResolveOptions extends ChangeWindowCommonOptions {
+  id: string;
+  as: string;
+}
+
+/** Closes one pending change as `landed` or `dropped`. */
+export function changeWindowResolve({ cwd, id, as, out = console.log }: ChangeWindowResolveOptions): number {
+  try {
+    if (as !== "landed" && as !== "dropped") throw new Error("--as must be landed or dropped");
+    const entry = resolveChange(repoRoot(cwd), id, as, changeWindowNow()) as ChangeWindowEntry;
+    out(`change ${entry.change_id} is ${entry.state}`);
+    return 0;
+  } catch (error) {
+    return failure(out, "resolve", error);
   }
 }
