@@ -5,6 +5,10 @@
  */
 
 import { searchBrave } from './providers/brave.js';
+import { searchExa } from './providers/exa.js';
+import { searchPerplexity } from './providers/perplexity.js';
+import { searchSearxng } from './providers/searxng.js';
+import { searchTavily } from './providers/tavily.js';
 import { WebSearchError, type ProviderContext, type WebEnv, type WebProviderId, type WebRow, type WebSearchRequest } from './types.js';
 
 export interface WebProvider {
@@ -20,6 +24,15 @@ const hasValue = (value: string | undefined): boolean => (value ?? '').trim() !=
 // In priority order: the lower the place, the earlier the provider is tried.
 const PROVIDERS: readonly WebProvider[] = [
   { id: 'brave', setup: 'BRAVE_API_KEY', configured: (env) => hasValue(env.BRAVE_API_KEY), search: searchBrave },
+  {
+    id: 'perplexity',
+    setup: 'PERPLEXITY_API_KEY or OPENROUTER_API_KEY',
+    configured: (env) => hasValue(env.PERPLEXITY_API_KEY) || hasValue(env.OPENROUTER_API_KEY),
+    search: searchPerplexity,
+  },
+  { id: 'exa', setup: 'EXA_API_KEY', configured: (env) => hasValue(env.EXA_API_KEY), search: searchExa },
+  { id: 'tavily', setup: 'TAVILY_API_KEY', configured: (env) => hasValue(env.TAVILY_API_KEY), search: searchTavily },
+  { id: 'searxng', setup: 'SEARXNG_BASE_URL', configured: (env) => hasValue(env.SEARXNG_BASE_URL), search: searchSearxng },
 ];
 
 export interface WebSearchResult {

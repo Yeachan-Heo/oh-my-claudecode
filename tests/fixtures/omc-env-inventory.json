@@ -894,6 +894,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_WEB_SEARCH_ALLOW_PRIVATE",
+      "class": "public"
+    },
+    {
       "name": "OMC_WEB_SEARCH_CACHE_MINUTES",
       "class": "public"
     },
