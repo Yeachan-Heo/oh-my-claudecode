@@ -1,3 +1,4 @@
+/* global process, URL, require, module */
 'use strict';
 // Provider profile: loads the JSONC profile file, applies OMC_PROVIDER_* overrides,
 // validates the result and derives state paths. Nothing here reads a key file or
