@@ -44,16 +44,31 @@ afterAll(() => {
 });
 
 describe('text_read', () => {
-  it('shows a header with the detected encoding, line ends and BOM, then the numbered lines', async () => {
+  // chardet gives a text of 10 or fewer double-byte characters a confidence of 10, so this sample needs the encoding named.
+  it('shows a header with the named encoding, line ends and BOM, then the numbered lines', async () => {
     const path = fileWith(sjis('こんにちは\r\nabc\r\n'));
-    const result = await read({ path });
+    const result = await read({ path, encoding: 'shift_jis' });
     expect(result.isError).toBeFalsy();
     const lines = result.content[0].text.split('\n');
-    expect(lines[0]).toContain('encoding=Shift_JIS');
+    expect(lines[0]).toContain('encoding=shift_jis');
     expect(lines[0]).toContain('eol=CRLF');
     expect(lines[0]).toContain('bom=no');
     expect(lines[1]).toBe('1\tこんにちは');
     expect(lines[2]).toBe('2\tabc');
+  });
+
+  it('refuses the short sample without an encoding, because its detection confidence is below 0.6', async () => {
+    const result = await read({ path: fileWith(sjis('こんにちは\r\nabc\r\n')) });
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain('pass encoding');
+  });
+
+  it('detects Shift_JIS from a longer sample', async () => {
+    const path = fileWith(sjis('これは日本語のテキストです。\r\n改行を含みます。\r\n'));
+    const result = await read({ path });
+    expect(result.isError).toBeFalsy();
+    expect(result.content[0].text).toContain('encoding=Shift_JIS');
+    expect(result.content[0].text).toContain('eol=CRLF');
   });
 
   it('reads UTF-16BE with a byte order mark and reports the BOM', async () => {
@@ -96,11 +111,11 @@ describe('text_read', () => {
 });
 
 describe('text_edit', () => {
-  it('replaces the text and keeps every other byte of a Shift_JIS file, including CRLF', async () => {
-    const path = fileWith(sjis('こんにちは\r\nabc\r\n'));
+  it('replaces the text and keeps every other byte of a detected Shift_JIS file, including CRLF', async () => {
+    const path = fileWith(sjis('これは日本語のテキストです。\r\nabc\r\n'));
     const result = await edit({ path, old_string: 'abc', new_string: 'xyz' });
     expect(result.isError).toBeFalsy();
-    expect(readFileSync(path).equals(sjis('こんにちは\r\nxyz\r\n'))).toBe(true);
+    expect(readFileSync(path).equals(sjis('これは日本語のテキストです。\r\nxyz\r\n'))).toBe(true);
   });
 
   it('keeps Windows-1251 when the edit is next to a Cyrillic word', async () => {
@@ -127,7 +142,7 @@ describe('text_edit', () => {
   it('refuses a new_string with a character Shift_JIS cannot hold, and leaves the bytes unchanged', async () => {
     const original = sjis('こんにちは\r\nabc\r\n');
     const path = fileWith(original);
-    const result = await edit({ path, old_string: 'abc', new_string: 'a\u{1F600}c' });
+    const result = await edit({ path, old_string: 'abc', new_string: 'a\u{1F600}c', encoding: 'shift_jis' });
     expect(result.isError).toBe(true);
     expect(readFileSync(path).equals(original)).toBe(true);
   });
@@ -161,7 +176,7 @@ describe('text_edit', () => {
 
   it('matches an LF old_string against CRLF lines and keeps the CRLF line ends', async () => {
     const path = fileWith(sjis('こんにちは\r\nabc\r\n'));
-    const result = await edit({ path, old_string: 'こんにちは\nabc', new_string: 'hello\nxyz' });
+    const result = await edit({ path, old_string: 'こんにちは\nabc', new_string: 'hello\nxyz', encoding: 'shift_jis' });
     expect(result.isError).toBeFalsy();
     expect(readFileSync(path).equals(sjis('hello\r\nxyz\r\n'))).toBe(true);
   });
