@@ -193,7 +193,6 @@ describe('reviewer-plan domain evidence', () => {
   writeFileSync(domainFilesPath, 'src/slash/a.ts\nsrc/slash/b.ts\n');
 
   let repo;
-  let base;
   beforeAll(() => {
     // Dan is the checkout's user.email, so he must never be recommended.
     repo = join(tmp, 'domain');
@@ -242,7 +241,6 @@ describe('reviewer-plan domain evidence', () => {
     }
     write('src/auth/c.ts', 'export const c = 1;\n');
     commit('eve', 'eve auth', ['src/auth/c.ts']);
-    base = gitIn(repo, ['rev-parse', 'HEAD']);
     // The branch changes lines 12 to 14 of a.ts.
     gitIn(repo, ['checkout', '-q', '-b', 'feat']);
     const lines = readFileSync(join(repo, 'src/slash/a.ts'), 'utf8').split('\n');
