@@ -33,6 +33,7 @@ import { JEV_POINTS } from "./lib/jev-points.mjs";
 import { isYesProbability } from "./lib/jev-answers.mjs";
 import { loadContextText } from './lib/context-text-loader.mjs';
 import { denialLogDir, keyHash, writeDenialRow } from "./lib/jev-denial-counter.mjs";
+import { stalledWaiters, stalledWaitersNotice } from "./lib/stalled-waiters.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -825,12 +826,30 @@ function hasRunningSubagent(trackingPath) {
   });
 }
 
-function hasPendingOwnedAsyncWork(stateDir, sessionId, subagentTrackingPath) {
+function hasPendingOwnedAsyncWork(stateDir, sessionId, subagentTrackingPath, data) {
+  // OMC_BG_JOBS_GATE=1: when the host lists its background jobs or session crons, the host decides. The HUD and the
+  // tracker are read only when the host lists neither.
+  if (process.env.OMC_BG_JOBS_GATE === "1" && (Array.isArray(data.background_tasks) || Array.isArray(data.session_crons))) {
+    return hostListsPendingWork(data);
+  }
   return (
     hasPendingBackgroundTask(stateDir, sessionId) ||
     hasRunningSubagent(subagentTrackingPath) ||
     hasPendingScheduledWakeup(stateDir, sessionId)
   );
+}
+
+function hostListsPendingWork(data) {
+  const jobs = Array.isArray(data.background_tasks) ? data.background_tasks : [];
+  const crons = Array.isArray(data.session_crons) ? data.session_crons : [];
+  return jobs.some((job) => job?.status === "running") || crons.length > 0;
+}
+
+// Team loop (OMC_BG_JOBS_GATE=1): the block reason names the teammates still waiting on the leader.
+function teamWaitersNote(directory, sessionId) {
+  if (process.env.OMC_BG_JOBS_GATE !== "1") return "";
+  const notice = stalledWaitersNotice(stalledWaiters(directory, sessionId));
+  return notice ? `\n\n${notice}` : "";
 }
 
 function normalizeTeamPhase(state) {
@@ -2033,7 +2052,7 @@ async function main() {
       return;
     }
 
-    if (hasPendingOwnedAsyncWork(stateDir, sessionId, subagentTrackingPath)) {
+    if (hasPendingOwnedAsyncWork(stateDir, sessionId, subagentTrackingPath, data)) {
       emit({ continue: true, suppressOutput: true });
       return;
     }
@@ -2692,6 +2711,7 @@ async function main() {
             if (errorGuidance) {
               reason = errorGuidance + reason;
             }
+            reason += teamWaitersNote(directory, sessionIdRaw);
 
             emit({
               decision: "block",
@@ -2728,6 +2748,7 @@ async function main() {
             if (errorGuidance) {
               reason = errorGuidance + reason;
             }
+            reason += teamWaitersNote(directory, sessionIdRaw);
 
             emit({ decision: "block", reason });
             return;

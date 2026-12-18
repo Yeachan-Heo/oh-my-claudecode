@@ -3,7 +3,7 @@
 // Stop scenarios run scripts/persistent-mode.mjs as a child process, as Claude Code does.
 import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { homedir, tmpdir } from "node:os";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -61,9 +61,13 @@ function agentStatus(agentId: string): string | undefined {
   return readTrackingState(testDir, SESSION).agents.find((a) => a.agent_id === agentId)?.status;
 }
 
+// The HUD is read only inside the trusted root, which for the test runner is the repository: the directory lives
+// under its .omc/ and the session state it writes is removed afterwards.
+const REPO_OMC = join(process.cwd(), ".omc");
+
 describe("SubagentStop: jobs the agent owns (OMC_BG_JOBS_GATE=1, OMC_SUBAGENT_STOP_GATE=1)", () => {
   beforeEach(() => {
-    testDir = mkdtempSync(join(homedir(), "bg-jobs-gate-"));
+    testDir = mkdtempSync(join(REPO_OMC, "bg-jobs-gate-"));
     mkdirSync(join(testDir, ".omc", "state"), { recursive: true });
     previousGate = process.env.OMC_SUBAGENT_STOP_GATE;
     previousBgGate = process.env.OMC_BG_JOBS_GATE;
@@ -74,6 +78,7 @@ describe("SubagentStop: jobs the agent owns (OMC_BG_JOBS_GATE=1, OMC_SUBAGENT_ST
   afterEach(() => {
     flushPendingWrites();
     rmSync(testDir, { recursive: true, force: true });
+    rmSync(join(REPO_OMC, "state", "sessions", SESSION), { recursive: true, force: true });
     if (previousGate === undefined) delete process.env.OMC_SUBAGENT_STOP_GATE;
     else process.env.OMC_SUBAGENT_STOP_GATE = previousGate;
     if (previousBgGate === undefined) delete process.env.OMC_BG_JOBS_GATE;
