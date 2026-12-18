@@ -4,6 +4,8 @@
  *
  * Ported from loopx (Apache-2.0): the authority order, the CODEOWNERS common subset, the reason
  * codes and the weights come from loopx/capabilities/issue_fix/docs/protocols/issue-fix-reviewer-recommendation-v0.md.
+ * The domain history, line blame and the current-user rule come from
+ * cline/.clinerules/workflows/find-pr-reviewers.md (Apache-2.0).
  * The request rules come from loopx/capabilities/issue_fix/docs/protocols/issue-fix-reviewer-request-v0.md:
  * excluded identities, one reviewer, a comment only after a confirmed HTTP 403 or 404, and a readback
  * before any success is reported. The code is written for this repository.
@@ -28,11 +30,14 @@ const HISTORY_LIMIT = 500;
 const PR_URL_PATTERN = /^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/pull\/\d+$/;
 const LOGIN_PATTERN = /^[a-z0-9](?:[a-z0-9-]{0,38})$/;
 
-// Dominant CODEOWNERS weight, then the maintainer map, then history; a fallback contact ranks last.
+// Dominant CODEOWNERS weight, then the maintainer map, then domain history (per commit), path history
+// (per changed file), line blame (per blamed line), module history; a fallback contact ranks last.
 const WEIGHTS = {
   repository_codeowners_match: 1000,
   repository_declared_primary_contact: 800,
+  domain_history: 12,
   changed_path_git_history: 10,
+  line_blame: 7,
   module_git_history: 5,
   repository_declared_cross_module_fallback: 1,
 };
@@ -43,6 +48,7 @@ const OPTIONS = {
   'exclude-reviewer': { type: 'string', multiple: true },
   'identity-map-json': { type: 'string' },
   'maintainers-json': { type: 'string' },
+  'domain-files': { type: 'string' },
   pr: { type: 'string' },
   execute: { type: 'boolean' },
 };
@@ -166,6 +172,8 @@ function loadIdentityMap(file) {
   const data = readJsonFile(file, '--identity-map-json');
   if (!isPlainObject(data)) throw new ReviewerPlanError('--identity-map-json must map e-mail addresses to GitHub logins');
   for (const [email, login] of Object.entries(data)) {
+    // Bot accounts such as dependabot[bot] are never candidates.
+    if (typeof login === 'string' && /\[bot\]$/i.test(login.trim())) continue;
     const normalized = normalizeLogin(login);
     if (normalized === null) throw new ReviewerPlanError('--identity-map-json has an invalid GitHub login');
     identities.set(email.trim().toLowerCase(), normalized);
@@ -197,14 +205,84 @@ function loadMaintainerRoutes(file) {
   });
 }
 
-function historyLogins(repoPath, pathspec, identities) {
+function currentUserEmail(repoPath) {
+  const result = spawnSync('git', ['-C', repoPath, 'config', '--get', 'user.email'], { encoding: 'utf8' });
+  return result.status === 0 ? result.stdout.trim().toLowerCase() : '';
+}
+
+function currentBranch(repoPath) {
+  const result = spawnSync('git', ['-C', repoPath, 'symbolic-ref', '--quiet', '--short', 'HEAD'], { encoding: 'utf8' });
+  return result.status === 0 ? result.stdout.trim() : null;
+}
+
+// The checkout's own user is always skipped, so they are never recommended for their own work.
+function loginForEmail(email, identities, self) {
+  const normalized = email.trim().toLowerCase();
+  if (normalized === '' || normalized === self) return undefined;
+  return identities.get(normalized);
+}
+
+function historyLogins(repoPath, pathspec, identities, self) {
   const logins = new Set();
   const emails = git(repoPath, ['log', `--max-count=${HISTORY_LIMIT}`, '--format=%aE', '--', `:(literal)${pathspec}`]);
   for (const email of emails.split('\n')) {
-    const login = identities.get(email.trim().toLowerCase());
+    const login = loginForEmail(email, identities, self);
     if (login !== undefined) logins.add(login);
   }
   return logins;
+}
+
+// Commits by each author that touch any of the domain files, counted once per commit.
+function domainCommitCounts(repoPath, domainFiles, identities, self) {
+  const counts = new Map();
+  const pathspecs = domainFiles.map((file) => `:(literal)${file}`);
+  const emails = git(repoPath, ['log', '--use-mailmap', `--max-count=${HISTORY_LIMIT}`, '--format=%aE', '--', ...pathspecs]);
+  for (const email of emails.split('\n')) {
+    const login = loginForEmail(email, identities, self);
+    if (login !== undefined) counts.set(login, (counts.get(login) ?? 0) + 1);
+  }
+  return counts;
+}
+
+// Old-side line ranges that the branch changes in a file, from the hunk headers of the diff against the base.
+function changedBaseRanges(repoPath, baseRef, file) {
+  const diff = git(repoPath, ['diff', '--unified=0', '--no-color', '--no-ext-diff', `${baseRef}...HEAD`, '--', `:(literal)${file}`]);
+  const ranges = [];
+  for (const line of diff.split('\n')) {
+    const match = /^@@ -(\d+)(?:,(\d+))? \+/.exec(line);
+    if (match === null) continue;
+    const count = match[2] === undefined ? 1 : Number(match[2]);
+    if (count > 0) ranges.push([Number(match[1]), Number(match[1]) + count - 1]);
+  }
+  return ranges;
+}
+
+// Lines of the file at the merge base that the branch changes, counted per author.
+function blamedLines(repoPath, blameRev, file, ranges, identities, self) {
+  const lines = new Map();
+  for (const [start, end] of ranges) {
+    const porcelain = git(repoPath, ['blame', '--line-porcelain', '-L', `${start},${end}`, blameRev, '--', file]);
+    for (const header of porcelain.split('\n')) {
+      if (!header.startsWith('author-mail ')) continue;
+      const email = header.slice('author-mail '.length).replace(/^</, '').replace(/>$/, '');
+      const login = loginForEmail(email, identities, self);
+      if (login !== undefined) lines.set(login, (lines.get(login) ?? 0) + 1);
+    }
+  }
+  return lines;
+}
+
+function loadDomainFiles(file) {
+  if (file === undefined) return undefined;
+  let text;
+  try {
+    text = readFileSync(file, 'utf8');
+  } catch {
+    throw new ReviewerPlanError('--domain-files: cannot read the file');
+  }
+  const paths = text.split(/\r?\n/).map((line) => line.trim()).filter((line) => line !== '');
+  if (paths.length === 0) throw new ReviewerPlanError('--domain-files lists no paths');
+  return paths;
 }
 
 function excludedLogins(values) {
@@ -217,12 +295,27 @@ function excludedLogins(values) {
   );
 }
 
-function recommend({ repoPath, baseRef, excluded, identities, routes }) {
+function recommend({ repoPath, baseRef, excluded, identities, routes, domainFiles }) {
   git(repoPath, ['rev-parse', '--verify', '--end-of-options', `${baseRef}^{commit}`]);
+  if (currentBranch(repoPath) === baseRef) {
+    throw new ReviewerPlanError(`the checkout is on the base branch ${baseRef}; check out the pull request branch first`);
+  }
   const files = git(repoPath, ['diff', '--name-only', '-z', `${baseRef}...HEAD`, '--']).split('\0').filter((file) => file !== '');
   const codeowners = readCodeowners(repoPath);
-  // login -> reason code -> number of changed files that gave this reason
+  const self = currentUserEmail(repoPath);
+  // login -> reason code -> evidence amount (files, commits or blamed lines, by reason)
   const evidence = new Map();
+  const add = (login, code, amount) => {
+    if (!evidence.has(login)) evidence.set(login, new Map());
+    const counts = evidence.get(login);
+    counts.set(code, (counts.get(code) ?? 0) + amount);
+  };
+
+  // The domain evidence is opt-in with --domain-files; without it the ranking is the path ranking.
+  const blameRev = domainFiles === undefined ? undefined : git(repoPath, ['merge-base', baseRef, 'HEAD']).trim();
+  if (domainFiles !== undefined) {
+    for (const [login, commits] of domainCommitCounts(repoPath, domainFiles, identities, self)) add(login, 'domain_history', commits);
+  }
 
   for (const file of files) {
     // Per file, each login counts once for each reason.
@@ -241,19 +334,24 @@ function recommend({ repoPath, baseRef, excluded, identities, routes }) {
       route.fallback.forEach((login) => note(login, 'repository_declared_cross_module_fallback'));
     }
 
-    let history = historyLogins(repoPath, file, identities);
+    let history = historyLogins(repoPath, file, identities, self);
     let historyCode = 'changed_path_git_history';
     const directory = posix.dirname(file);
     if (history.size === 0 && directory !== '.') {
-      history = historyLogins(repoPath, directory, identities);
+      history = historyLogins(repoPath, directory, identities, self);
       historyCode = 'module_git_history';
     }
     history.forEach((login) => note(login, historyCode));
 
     for (const [login, codes] of found) {
-      if (!evidence.has(login)) evidence.set(login, new Map());
-      const counts = evidence.get(login);
-      for (const code of codes) counts.set(code, (counts.get(code) ?? 0) + 1);
+      for (const code of codes) add(login, code, 1);
+    }
+
+    if (blameRev !== undefined) {
+      const ranges = changedBaseRanges(repoPath, baseRef, file);
+      if (ranges.length > 0) {
+        for (const [login, lines] of blamedLines(repoPath, blameRev, file, ranges, identities, self)) add(login, 'line_blame', lines);
+      }
     }
   }
 
@@ -303,7 +401,7 @@ function fallbackCommentBody(login) {
   return `@${login} please review this pull request. A review request could not be added with the current account, so this comment asks for the review directly.`;
 }
 
-function requestReviewer({ prUrl, execute, repoPath, baseRef, excluded, identities, routes }) {
+function requestReviewer({ prUrl, execute, repoPath, baseRef, excluded, identities, routes, domainFiles }) {
   const before = pullRequest(prUrl);
   const author = loginOf(before.author);
   const isOtherPerson = (login) => login !== null && login !== author && !login.endsWith('[bot]');
@@ -317,7 +415,7 @@ function requestReviewer({ prUrl, execute, repoPath, baseRef, excluded, identiti
 
   const excludedAll = new Set(excluded);
   if (author !== null) excludedAll.add(author);
-  const plan = recommend({ repoPath, baseRef, excluded: excludedAll, identities, routes });
+  const plan = recommend({ repoPath, baseRef, excluded: excludedAll, identities, routes, domainFiles });
   if (plan.candidates.length === 0) return { data: { schema: REQUEST_SCHEMA, status: 'no_candidates', pr: prUrl }, exitCode: 0 };
 
   const top = plan.candidates[0];
@@ -368,10 +466,11 @@ function run(argv, env) {
   const identities = loadIdentityMap(values['identity-map-json']);
   const routes = loadMaintainerRoutes(values['maintainers-json']);
   const excluded = excludedLogins(values['exclude-reviewer'] ?? []);
+  const domainFiles = loadDomainFiles(values['domain-files']);
 
   if (command === 'plan') {
     if (values.pr !== undefined || values.execute) throw usage('plan takes no --pr and no --execute');
-    return { data: recommend({ repoPath, baseRef, excluded, identities, routes }), exitCode: 0 };
+    return { data: recommend({ repoPath, baseRef, excluded, identities, routes, domainFiles }), exitCode: 0 };
   }
   if (values.pr === undefined) throw usage('request needs --pr <URL>');
   return requestReviewer({
@@ -382,6 +481,7 @@ function run(argv, env) {
     excluded,
     identities,
     routes,
+    domainFiles,
   });
 }
 

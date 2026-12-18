@@ -54,6 +54,7 @@ are summarized once per upstream source here rather than file-by-file.
 | `fix-merge-conflicts` skill | idea | pstack fix-merge-conflicts | both-intent-preserving non-interactive resolution |
 | `get-pr-comments` skill | idea | pstack get-pr-comments | review-thread dedupe and fix/dismiss/ask triage |
 | `pr-reviewers` skill | mechanism | loopx issue-fix reviewer-recommendation and reviewer-request protocols (Apache-2.0) | CODEOWNERS common subset, reason codes, weights, one-reviewer rule and comment fallback, reimplemented in `scripts/reviewer-plan.mjs` |
+| `pr-reviewers` domain ranking | mechanism | cline `find-pr-reviewers` workflow (Apache-2.0), `.clinerules/workflows/find-pr-reviewers.md` | domain expertise from related files, line blame of changed lines, exclusion of the current user; reimplemented in `scripts/reviewer-plan.mjs` |
 | `ai-slop-cleaner` branch-delta focus | idea | pstack deslop | cleanup surface defaults to the slop the branch itself introduced |
 | `src/features/watch-pr/policy.ts` | mechanism | pstack watch-pr | gate ordering, mergeability-unknown wait, no-checks confirmation window; pure reimplementation |
 | `src/features/verification-ledger/ledger.ts` | mechanism | pstack orch ledger | verdict vocabulary, append-only TSV shape, formula-cell guard |

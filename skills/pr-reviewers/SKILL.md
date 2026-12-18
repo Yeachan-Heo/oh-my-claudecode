@@ -1,11 +1,12 @@
 ---
 name: pr-reviewers
-description: "Rank reviewers for a pull request from CODEOWNERS, maintainer routes and path history, then request one reviewer only after the user agrees. Manual; needs OMC_PR_REVIEWERS=1 and an authenticated gh."
+description: "Rank reviewers for a pull request from CODEOWNERS, maintainer routes, domain expertise and path history, then request one reviewer only after the user agrees. Manual; needs OMC_PR_REVIEWERS=1 and an authenticated gh."
 argument-hint: "[PR URL]"
 aliases: []
 metadata:
   credits:
     reviewer-ranking: loopx
+    domain-ranking: cline
     license: Apache-2.0
 disable-model-invocation: true
 ---
@@ -18,29 +19,35 @@ Recommend who should review a pull request and, with consent, request exactly on
 
 - The script refuses to run unless `OMC_PR_REVIEWERS=1` is set. If it is not set, say so and stop.
 - `gh` must be installed and authenticated, with permission to request reviewers on the repository.
+- The checkout must be on the pull request branch, not on the base branch. The script stops otherwise.
 
 ## Procedure
 
-1. Rank from the local checkout. This only reads:
+1. Find the domain. This only reads, and asks the user nothing:
+   - From `git diff <base>...HEAD --name-only` and `git diff <base>...HEAD`, name the feature area of the change in a short phrase, for example "slash commands".
+   - Find the files that belong to that area, including files the pull request does not touch, with Grep and Glob. For example, every slash-command file in the repository.
+   - Write one path per line to a file made with `mktemp`, and keep its path in a variable, for example `domain_files=$(mktemp)`. Remove that file when you are done.
+2. Rank from the local checkout. This only reads:
 
    ```sh
    node "${CLAUDE_PLUGIN_ROOT:-${OMC_PLUGIN_ROOT}}/scripts/reviewer-plan.mjs" plan \
-     --repo-path <checkout> --base-ref <base> \
+     --repo-path <checkout> --base-ref <base> --domain-files "$domain_files" \
      [--exclude-reviewer <login>]... [--identity-map-json <file>] [--maintainers-json <file>]
    ```
 
+   - `--domain-files`: the file from step 1, one path per line. It adds the `domain_history` and `line_blame` reasons. Without it the ranking is only CODEOWNERS, maintainer routes and path history.
    - `--identity-map-json`: a JSON object from commit e-mail to GitHub login. Only mapped history authors can be recommended.
    - `--maintainers-json`: `{"routes":[{"path_prefix":"src/","primary":["login"],"fallback":["login"]}]}`. The most specific prefix applies; an empty prefix is the repository-wide fallback.
 
-2. Show the user the candidates with their score and reason codes. Report any `codeowners_pattern_unsupported` diagnostic: that CODEOWNERS line was skipped, so its owners are not in the ranking.
-3. Preview the request. This makes no write:
+3. Show the user the candidates with their score and reason codes. Report any `codeowners_pattern_unsupported` diagnostic: that CODEOWNERS line was skipped, so its owners are not in the ranking.
+4. Preview the request. This makes no write:
 
    ```sh
    node "${CLAUDE_PLUGIN_ROOT:-${OMC_PLUGIN_ROOT}}/scripts/reviewer-plan.mjs" request --pr <PR URL> \
      --repo-path <checkout> --base-ref <base> [same options as plan]
    ```
 
-4. Ask the user to confirm the named reviewer. Run the same command with `--execute` only after a clear yes in this conversation.
+5. Ask the user to confirm the named reviewer. Run the same command with `--execute` only after a clear yes in this conversation.
 
 ## Results
 
@@ -55,4 +62,5 @@ Recommend who should review a pull request and, with consent, request exactly on
 - One reviewer per pull request. Do not add more.
 - The comment is posted only after a confirmed 403 or 404. Network errors and unknown errors never trigger it.
 - Ranking is evidence about ownership and familiarity. Commit count alone is not authority to review or consent to review; say so when the user asks why someone ranks first.
+- Domain expertise is read from the files, not from the pull request text. Do not ask the user questions to pick the domain; decide it from the diff.
 - This skill grants no publishing rights. Each request needs the user's agreement above.
