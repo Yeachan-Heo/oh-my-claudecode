@@ -19,7 +19,7 @@ import { choiceOf, scoreOf } from './lib/jev-answers.mjs';
 import { encodeProjectPath } from './lib/encode-project-path.mjs';
 import { resolveOmcStateRoot } from './lib/state-root.mjs';
 import { readStdin } from './lib/stdin.mjs';
-import { resolveContextPercent } from './lib/context-usage.mjs';
+import { resolveAutoCompactAnchor, resolveContextPercent } from './lib/context-usage.mjs';
 import { BOUNDED_GIT_TIMEOUT_MS } from './lib/bounded-git-timeout.mjs';
 import { recordJevApplied, recordJevShadow, setJevHookContext, setJevSessionId } from './lib/jev-shadow.mjs';
 import { initializeRalphStateForSkill } from './lib/ralph-startup.mjs';
@@ -28,6 +28,7 @@ import { loadContextText } from './lib/context-text-loader.mjs';
 import { maskHighConfidenceSecrets } from './lib/jev-mask.mjs';
 import { NO_REPLACE, REDACT_BUDGET_MS, appendRedactRows, redactToolResponse } from './lib/tool-output-redact.mjs';
 import { compressToolOutput, compressedMarker, storeOriginal } from './lib/tool-output-compress.mjs';
+import { acceptedTokensOf, autoCompactPercent, fitToBudget, pressureBudgetChars, pressureStaticChars, readAcceptedTokens, recordAcceptedTokens } from './lib/pressure-output.mjs';
 import { appendSavingsRows, savingsLogPath } from './lib/compress-savings-log.mjs';
 import { appendToolResponseProbe } from './lib/tool-response-probe.mjs';
 
@@ -1265,6 +1266,40 @@ function compressResult(composed, toolName, value, data, mode, stateRoot) {
 }
 
 /**
+ * The pressure stage (OMC_PRESSURE_OUTPUT=1, after the cut): a Bash result longer than the budget that the free share of the context
+ * window leaves is cut to it. The full text goes to the store of the compression and the cut keeps the head with a marker that
+ * names that file. Every result the stage passes adds to the accepted count of the session. Only Bash results are cut.
+ */
+function pressureStage(composed, data, pressure, stateRoot) {
+  const session = data.session_id || data.sessionId || 'unknown';
+  const base = composed.updatedToolOutput !== undefined ? composed.updatedToolOutput : data.tool_response || data.toolOutput || '';
+  const shape = resultText('Bash', base);
+  if (!shape) return;
+  const { totalInputTokens, windowTokens } = pressure;
+  const accepted = readAcceptedTokens(stateRoot, session, totalInputTokens);
+  const budget = pressureBudgetChars({ totalInputTokens, windowTokens, autoCompactPct: autoCompactPercent(), acceptedTokens: accepted });
+  let text = shape.text;
+  if (budget < pressureStaticChars() && text.length > budget) {
+    const { path } = storeOriginal(stateRoot, session, shape.text);
+    const before = Buffer.byteLength(shape.text, 'utf8');
+    text = fitToBudget(shape.text, budget, path);
+    composed.updatedToolOutput = shape.key === null ? text : { ...base, [shape.key]: text };
+    composed.savings.push({
+      ts: new Date().toISOString(),
+      session,
+      agent: data.agent_id || data.agentId || null,
+      tool: 'Bash',
+      kind: 'pressure',
+      rule: 'pressure',
+      before,
+      after: Buffer.byteLength(text, 'utf8'),
+      shadow: false,
+    });
+  }
+  recordAcceptedTokens(stateRoot, session, totalInputTokens, accepted + acceptedTokensOf(text));
+}
+
+/**
  * Composes what the hook returns beside its analysis. With OMC_REDACT_TOOL_OUTPUT=1 the message is masked with the profile of
  * the result, and the replacement of the tool result is present only when masking changed something. With OMC_COMPRESS_OUTPUT
  * the masked result is cut (see compressResult) after masking. Each part is skipped on its own failure, with a notice and a
@@ -1272,11 +1307,12 @@ function compressResult(composed, toolName, value, data, mode, stateRoot) {
  * rows, savings }`; `rows` are the redaction log rows and `savings` the savings log rows, both written by the caller. A tool in
  * NO_REPLACE keeps its result and gets a notice instead. `stateRoot` is the OMC state root, needed by `on` mode.
  */
-export function composeToolOutput(data, message = '', { budgetMs = REDACT_BUDGET_MS, stateRoot = null } = {}) {
+export function composeToolOutput(data, message = '', { budgetMs = REDACT_BUDGET_MS, stateRoot = null, pressure = null } = {}) {
   const composed = { message, updatedToolOutput: undefined, rows: [], savings: [] };
   const redactOn = process.env.OMC_REDACT_TOOL_OUTPUT === '1';
   const mode = compressMode();
-  if (!redactOn && !mode) return composed;
+  const pressureOn = process.env.OMC_PRESSURE_OUTPUT === '1' && pressure !== null && Boolean(stateRoot);
+  if (!redactOn && !mode && !pressureOn) return composed;
 
   const toolName = data.tool_name || data.toolName || '';
   const rawResponse = data.tool_response || data.toolOutput || '';
@@ -1307,6 +1343,14 @@ export function composeToolOutput(data, message = '', { budgetMs = REDACT_BUDGET
       compressResult(composed, toolName, masked.value, data, mode, stateRoot);
     } catch {
       // fail-open: the result stays as it was, with the masking replacement if masking changed it
+    }
+  }
+
+  if (pressureOn && masked && !NO_REPLACE.has(toolName) && toolName === 'Bash') {
+    try {
+      pressureStage(composed, data, pressure, stateRoot);
+    } catch {
+      // fail-open: the result stays as it was
     }
   }
 
@@ -1449,7 +1493,9 @@ async function main() {
     }
 
     // Generate contextual message, then compose it with the tool result (masking and cutting, see composeToolOutput)
-    const stateRootForCompose = compressMode() ? await resolveOmcStateRoot(directory).catch(() => null) : null;
+    const pressureOn = process.env.OMC_PRESSURE_OUTPUT === '1';
+    const stateRootForCompose = compressMode() || pressureOn ? await resolveOmcStateRoot(directory).catch(() => null) : null;
+    const pressure = pressureOn ? await resolveAutoCompactAnchor(data, directory) : null;
     const composed = composeToolOutput(
       data,
       combineMessages(
@@ -1462,7 +1508,7 @@ async function main() {
         }),
         await maybeBuildPreemptiveCompactionMessage(toolName, data, directory),
       ),
-      { stateRoot: stateRootForCompose },
+      { stateRoot: stateRootForCompose, pressure },
     );
 
     // Build response - use hookSpecificOutput.additionalContext for PostToolUse
