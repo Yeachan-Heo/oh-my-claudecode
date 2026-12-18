@@ -22,10 +22,11 @@ async function callModel(profile, tier, request, { env = process.env, fetchImpl 
     path = prepared.path;
     payload = prepared.body;
   }
+  payload = { ...payload, ...profile.extraBody };
 
   const response = await fetchImpl(`${profile.baseUrl.replace(/\/+$/, '')}${path}`, {
     method: 'POST',
-    headers: { 'content-type': 'application/json', authorization: `Bearer ${keyResult.key}` },
+    headers: { 'content-type': 'application/json', ...profile.extraHeaders, authorization: `Bearer ${keyResult.key}` },
     body: JSON.stringify(payload),
     signal: AbortSignal.timeout(profile.requestTimeoutMs),
   });

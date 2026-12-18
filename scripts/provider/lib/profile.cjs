@@ -20,6 +20,9 @@ class ProfileError extends Error {
 
 const LOOPBACK_HOSTS = Object.freeze(['127.0.0.1', 'localhost', '[::1]']);
 const URL_RULE = 'an https URL, or an http URL for a loopback host (127.0.0.1, localhost or [::1])';
+// Headers and body fields that the gateway sets itself: a profile's extra values may not replace them.
+const GATEWAY_HEADERS = Object.freeze(['authorization', 'x-api-key', 'host', 'content-length']);
+const GATEWAY_BODY_FIELDS = Object.freeze(['model', 'messages', 'stream']);
 // IPv4 of a private network (RFC 1918). Only a profile without a key may send plain http there.
 function isPrivateNetworkHost(hostname) {
   const match = /^(\d{1,3})\.(\d{1,3})\.\d{1,3}\.\d{1,3}$/.exec(hostname);
@@ -105,6 +108,8 @@ const PROFILE_DEFAULTS = Object.freeze({
     limits: Object.freeze({ perTask: 4, perGroup: 4, topSlots: 2, queueWaitMs: 15000 }),
   }),
   rescue: Object.freeze({ mode: 'off', threshold: 2, advisorLimit: 2 }),
+  extraHeaders: Object.freeze({}),
+  extraBody: Object.freeze({}),
   accountPool: Object.freeze({
     transport: 'gateway',
     quotaRetryAfterSeconds: 60,
@@ -170,6 +175,26 @@ const rule = {
     }
     return [...v];
   },
+  // Extra request headers and body fields of the profile, sent with each provider request (openclaw docs/concepts/model-providers/custom-providers.md).
+  extraHeaders: (v, p) => {
+    if (!isPlain(v)) fail(p, 'an object of header names to strings');
+    const out = {};
+    for (const [name, value] of Object.entries(v)) {
+      const lower = name.toLowerCase();
+      if (!/^[a-z0-9!#$%&'*+.^_`|~-]+$/.test(lower)) fail(`${p}.${name}`, 'a valid header name');
+      if (GATEWAY_HEADERS.includes(lower)) fail(`${p}.${name}`, 'a header the gateway sets itself (authorization, x-api-key, host, content-length) is not allowed here');
+      if (typeof value !== 'string' || /[\r\n\0]/.test(value)) fail(`${p}.${name}`, 'a string without line breaks');
+      out[lower] = value;
+    }
+    return out;
+  },
+  extraBody: (v, p) => {
+    if (!isPlain(v)) fail(p, 'an object');
+    for (const name of Object.keys(v)) {
+      if (GATEWAY_BODY_FIELDS.includes(name)) fail(`${p}.${name}`, 'a field the gateway sets itself (model, messages, stream) is not allowed here');
+    }
+    return { ...v };
+  },
   apiKey: (v, p) => {
     const shape = 'an object with exactly one of file, env, command, or none: true';
     if (!isPlain(v)) fail(p, shape);
@@ -234,6 +259,8 @@ const SCHEMA = {
   baseUrl: rule.url,
   apiKey: rule.apiKey,
   accounts: rule.accounts,
+  extraHeaders: rule.extraHeaders,
+  extraBody: rule.extraBody,
   shimNames: rule.strs,
   claudeBinary: rule.nullableStr,
   stateDir: rule.nullableStr,

@@ -169,6 +169,19 @@ export function buildUpstreamHeaders(clientHeaders, upstreamHost, key, bodyLengt
   return out;
 }
 
+// The profile's extraBody merged into a /v1/messages request body. Other requests, and bodies that are not a JSON object, pass unchanged.
+function withExtraBody(method, pathOnly, payload, extra) {
+  if (method !== 'POST' || pathOnly !== '/v1/messages' || Object.keys(extra).length === 0) return payload;
+  let parsed;
+  try {
+    parsed = JSON.parse(payload.toString('utf8'));
+  } catch {
+    return payload;
+  }
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return payload;
+  return Buffer.from(JSON.stringify({ ...parsed, ...extra }));
+}
+
 // Flat [name, value, ...] list of provider response headers without hop-by-hop headers.
 export function filterResponseHeaders(rawHeaders) {
   let named = new Set();
@@ -917,6 +930,8 @@ function startServer(opts, key, clientToken, onReady) {
     return ids;
   };
   const models = opts.profile ? opts.profile.models : null;
+  const extraBody = opts.profile ? opts.profile.extraBody : {};
+  const extraHeaders = opts.profile ? opts.profile.extraHeaders : {};
 
   const allowedHosts = () => new Set([`127.0.0.1:${port}`, `localhost:${port}`, `[::1]:${port}`]);
 
@@ -998,9 +1013,9 @@ function startServer(opts, key, clientToken, onReady) {
         sendJson(res, error.status, wireErrorBody(error.status, error.message));
         return;
       }
-      const payload = route ? route.body : body.body;
+      const payload = withExtraBody(req.method, pathOnly, route ? route.body : body.body, extraBody);
       const ctx = { upstream: opts.upstream, opts, path: opts.upstream.basePath + (route ? route.path : target), method: req.method };
-      const headers = buildUpstreamHeaders(req.headers, opts.upstream.url.host, key, payload.length, req.method);
+      const headers = { ...buildUpstreamHeaders(req.headers, opts.upstream.url.host, key, payload.length, req.method), ...extraHeaders };
 
       let retries = 0;
       let wasRetried = false;
