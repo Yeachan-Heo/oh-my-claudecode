@@ -1,5 +1,6 @@
 import { describe, it, expect, afterEach, beforeEach, vi } from 'vitest';
 import { randomUUID } from 'crypto';
+import { spawnSync } from 'child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
@@ -129,6 +130,8 @@ beforeEach(() => {
   previousCwd = process.cwd();
   bin = tempDir();
   project = tempDir();
+  // A non-git directory keeps its OMC state in a shared fallback root; a repository keeps it in <project>/.omc, where the fake claude looks.
+  expect(spawnSync('git', ['init', '-q'], { cwd: project }).status).toBe(0);
   logPath = join(bin, 'claude-calls.jsonl');
   process.env.FAKE_CLAUDE_LOG = logPath;
   verify.mockReset();
