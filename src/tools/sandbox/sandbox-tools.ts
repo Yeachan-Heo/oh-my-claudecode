@@ -175,7 +175,8 @@ const sandboxRunTool = {
     if (rawSource !== undefined && parsed.data.source === undefined) {
       return reply('sandbox_run: source needs OMC_STORED_SOURCE=1 in the environment the server starts with.', true);
     }
-    return runAndAnswer(parsed.data.language, parsed.data.code, parsed.data.intent, parsed.data.source);
+    const source = typeof parsed.data.source === 'string' ? parsed.data.source : undefined;
+    return runAndAnswer(parsed.data.language, parsed.data.code, parsed.data.intent, source);
   },
 };
 
