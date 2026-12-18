@@ -10,6 +10,10 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import { pathToFileURL } from 'node:url';
 import { callCoordinatorTool, coordinatorToolDefinitions } from '../coordinator/tools.js';
+import { deliverWebhookEvents, webhookTargetOf } from '../coordinator/webhook.js';
+import { readRegistry } from '../coordinator/registry.js';
+
+const WEBHOOK_INTERVAL_MS = 2_000;
 
 export function listToolsResponse(env: NodeJS.ProcessEnv = process.env) {
   return { tools: coordinatorToolDefinitions({ mutations: env.OMC_COORDINATOR_MCP_MUTATIONS === '1' }) };
@@ -33,6 +37,13 @@ export function createSessionCoordinatorServer(): Server {
 export async function runSessionCoordinatorServer(): Promise<void> {
   const server = createSessionCoordinatorServer();
   await server.connect(new StdioServerTransport());
+  const webhook = webhookTargetOf(process.env);
+  if (webhook) {
+    // Every new event of a registered session goes to the webhook once; the poll runs while the server runs.
+    setInterval(() => {
+      void deliverWebhookEvents(webhook, readRegistry().map((entry) => entry.key));
+    }, WEBHOOK_INTERVAL_MS).unref();
+  }
   console.error('OMC session coordinator running on stdio');
 }
 
