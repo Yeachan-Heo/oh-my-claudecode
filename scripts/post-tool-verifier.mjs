@@ -23,6 +23,7 @@ import { recordJevApplied, recordJevShadow, setJevHookContext, setJevSessionId }
 import { initializeRalphStateForSkill } from './lib/ralph-startup.mjs';
 import { JEV_POINTS } from './lib/jev-points.mjs';
 import { loadContextText } from './lib/context-text-loader.mjs';
+import { advisorEnabled, onMainToolCall } from './lib/advisor.mjs';
 
 const SKIP_HOOKS = (process.env.OMC_SKIP_HOOKS || '').split(',').map(s => s.trim());
 
@@ -1261,6 +1262,18 @@ async function main() {
 
     // Update session statistics
     const toolCount = updateStats(toolName, sessionId);
+
+    // Opt-in advisor (OMC_ADVISOR=1): a main-session tool call counts toward a detached review of the transcript (scripts/lib/advisor.mjs).
+    if (advisorEnabled() && !data.agent_id && !data.agentId) {
+      try {
+        onMainToolCall({
+          stateDir: join(await resolveOmcStateRoot(directory), 'state'),
+          directory,
+          transcriptPath: data.transcript_path,
+          sessionId: data.session_id || data.sessionId || '',
+        });
+      } catch { /* the advisor never breaks the hook */ }
+    }
 
     // Append Bash commands to ~/.bash_history for terminal recall
     if ((toolName === 'Bash' || toolName === 'bash') && getBashHistoryConfig()) {
