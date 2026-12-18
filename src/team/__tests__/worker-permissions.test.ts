@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { resolveWorkerPermission } from '../worker-permissions.js';
+import { readOnlyAgentRoles, resolveWorkerPermission } from '../worker-permissions.js';
 import { buildLaunchArgs } from '../model-contract.js';
 import type { CliAgentType } from '../model-contract.js';
 import { loadConfig } from '../../config/loader.js';
@@ -159,6 +159,90 @@ describe('guarded profile in buildLaunchArgs', () => {
         '--approval-mode',
         'yolo',
       ]);
+    });
+  });
+});
+
+describe('read profile for roles without Write and Edit', () => {
+  beforeEach(() => {
+    vi.mocked(loadConfig).mockReturnValue({ team: {} } as unknown as ReturnType<typeof loadConfig>);
+  });
+  afterEach(() => {
+    vi.mocked(loadConfig).mockReset();
+  });
+
+  it('lists the read-only roles counted from the agent frontmatter', () => {
+    expect([...readOnlyAgentRoles()].sort()).toEqual([
+      'analyst',
+      'architect',
+      'code-reviewer',
+      'critic',
+      'document-specialist',
+      'explore',
+      'security-reviewer',
+    ]);
+  });
+
+  it('claude architect: dontAsk with Read, Grep, Glob and team api, and no Edit', () => {
+    withEnv(GUARDED_ENV, () => {
+      expect(
+        buildLaunchArgs('claude', { teamName: 't', workerName: 'w', cwd: '/tmp', role: 'architect', stateRoot: '/s' }),
+      ).toEqual([
+        '--permission-mode',
+        'dontAsk',
+        '--allowedTools',
+        'Read',
+        'Grep',
+        'Glob',
+        'Bash(omc team api:*)',
+        '--add-dir',
+        '/s',
+      ]);
+    });
+  });
+
+  it('claude critic with a verdict file may edit that file only', () => {
+    withEnv(GUARDED_ENV, () => {
+      const args = buildLaunchArgs('claude', {
+        teamName: 't',
+        workerName: 'w',
+        cwd: '/tmp',
+        role: 'critic',
+        stateRoot: '/s',
+        output_file: '/s/out/w.json',
+      });
+      expect(args).toContain('dontAsk');
+      expect(args.filter((arg) => arg.startsWith('Edit'))).toEqual(['Edit(//s/out/w.json)']);
+    });
+  });
+
+  it('claude planner and test-engineer, which may write, keep the guarded profile', () => {
+    withEnv(GUARDED_ENV, () => {
+      for (const role of ['planner', 'test-engineer']) {
+        const args = buildLaunchArgs('claude', { teamName: 't', workerName: 'w', cwd: '/tmp', role, stateRoot: '/s' });
+        expect(args.slice(0, 2), role).toEqual(['--permission-mode', 'acceptEdits']);
+      }
+    });
+  });
+
+  it('claude read role without omc on the PATH falls back to the guarded profile', () => {
+    const permission = resolveWorkerPermission({
+      agentType: 'claude',
+      role: 'architect',
+      env: { OMC_TEAM_WORKER_PERMISSIONS: 'guarded', CLAUDE_PLUGIN_ROOT: '/plugin' },
+      cwd: '/tmp',
+      stateRoot: '/s',
+      omcAvailable: false,
+    });
+    expect(permission.flags.slice(0, 2)).toEqual(['--permission-mode', 'acceptEdits']);
+    expect(permission.flags).toContain('Bash(node "$CLAUDE_PLUGIN_ROOT"/bridge/cli.cjs team api:*)');
+  });
+
+  it('codex read role keeps workspace-write with approval never asked', () => {
+    withEnv(GUARDED_ENV, () => {
+      expect(
+        buildLaunchArgs('codex', { teamName: 't', workerName: 'w', cwd: '/tmp', role: 'architect', stateRoot: '/s' }),
+      ).toEqual(['-s', 'workspace-write', '-a', 'never', '--add-dir', '/s']);
     });
   });
 });
