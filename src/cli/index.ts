@@ -56,7 +56,7 @@ import { sessionSearchCommand } from './commands/session-search.js';
 import { sessionFrictionReportCommand } from './commands/session-friction-report.js';
 import { qualityGatesListCommand } from './commands/quality-gates.js';
 import { finalizeCheck, finalizeInit, finalizeRecordReview, finalizeRequire, finalizeRun } from './commands/finalize.js';
-import { ciEvidenceChallenge, ciEvidenceCollect, ciEvidenceSign } from '../lib/ci-evidence/commands.js';
+import { ciEvidenceChallenge, ciEvidenceCollect, ciEvidenceSign, ciEvidenceVerify } from '../lib/ci-evidence/commands.js';
 import { teamCommand } from './commands/team.js';
 import { ralphthonCommand } from './commands/ralphthon.js';
 import { ultragoalCommand, ULTRAGOAL_HELP } from './commands/ultragoal.js';
@@ -1384,6 +1384,20 @@ ciEvidenceCmd
       keyPath: options.key,
       policyPath: options.policy,
       outPath: options.out,
+    });
+  });
+
+ciEvidenceCmd
+  .command('verify')
+  .description('Verify a signed evidence record against its bundle and the public key; exit 0 only when it matches')
+  .requiredOption('--bundle <path>', 'evidence bundle')
+  .requiredOption('--signature <path>', 'signed evidence record from ci-evidence sign')
+  .requiredOption('--public-key <path>', 'Ed25519 public key, PEM')
+  .action((options) => {
+    process.exitCode = ciEvidenceVerify({
+      bundlePath: options.bundle,
+      signedPath: options.signature,
+      publicKeyPath: options.publicKey,
     });
   });
 

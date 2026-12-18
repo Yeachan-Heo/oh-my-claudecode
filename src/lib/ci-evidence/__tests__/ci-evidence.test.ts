@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { readBundle, sealBundle, type CiBundleBody } from '../bundle.js';
 import { canonicalJson, CiEvidenceError, sha256Hex } from '../canonical.js';
 import { nonceState } from '../challenge.js';
-import { ciEvidenceChallenge, ciEvidenceCollect, ciEvidenceSign } from '../commands.js';
+import { ciEvidenceChallenge, ciEvidenceCollect, ciEvidenceSign, ciEvidenceVerify } from '../commands.js';
 import { parseCiPolicy, readCiPolicy } from '../policy.js';
 
 const COMMIT = 'a'.repeat(40);
@@ -400,5 +400,52 @@ describe('ci sign', () => {
     writeFileSync(join(dir, 'fixtures.json'), JSON.stringify(fixtures));
     expect(signWith(bundlePath, challengePath)).toBe(2);
     expect(() => statSync(join(dir, 's.json'))).toThrow();
+  });
+
+  describe('verify', () => {
+    let pubPath: string;
+    let bundlePath: string;
+    let signedPath: string;
+
+    beforeEach(() => {
+      pubPath = join(dir, 'pub.pem');
+      writeFileSync(pubPath, publicKeyPem);
+      const challenged = bundleAndChallenge();
+      bundlePath = challenged.bundlePath;
+      expect(signWith(bundlePath, challenged.challengePath)).toBe(0);
+      signedPath = join(dir, 's.json');
+    });
+
+    function verifyWith(publicKeyPath: string = pubPath): number {
+      return ciEvidenceVerify({ bundlePath, signedPath, publicKeyPath, log: () => {} });
+    }
+
+    function editSigned(change: (record: Record<string, unknown>) => void): void {
+      const record = JSON.parse(readFileSync(signedPath, 'utf8'));
+      change(record);
+      writeFileSync(signedPath, JSON.stringify(record));
+    }
+
+    it('accepts the signed record for its bundle', () => {
+      expect(verifyWith()).toBe(0);
+    });
+
+    it('rejects a bundle changed by one byte after signing', () => {
+      writeFileSync(bundlePath, readFileSync(bundlePath, 'utf8').replace('owner', 'Owner'));
+      expect(verifyWith()).toBe(1);
+    });
+
+    it('rejects a signature made with another key', () => {
+      const other = generateKeyPairSync('ed25519');
+      writeFileSync(pubPath, other.publicKey.export({ type: 'spki', format: 'pem' }) as string);
+      expect(verifyWith()).toBe(1);
+    });
+
+    it('rejects a record whose commit or signature was changed', () => {
+      editSigned((record) => { record.commit = 'e'.repeat(40); });
+      expect(verifyWith()).toBe(1);
+      editSigned((record) => { record.commit = SHA; record.signature = Buffer.alloc(64).toString('base64'); });
+      expect(verifyWith()).toBe(1);
+    });
   });
 });

@@ -10,6 +10,7 @@ import { collectCiBundle } from './collect.js';
 import { readDocument, readOwnerOnlyFile, writeOwnerOnlyFile } from './files.js';
 import { readCiPolicy } from './policy.js';
 import { loadSigningKey, readChallenge, signChallenge } from './sign.js';
+import { verifySignedEvidence } from './verify.js';
 import { getOmcRoot } from '../worktree-paths.js';
 
 export type CiEvidenceLog = (line: string) => void;
@@ -78,6 +79,31 @@ export function ciEvidenceSign(options: SignOptions): number {
     return 0;
   } catch (error) {
     return report(log, 'sign', error);
+  }
+}
+
+export interface VerifyOptions {
+  bundlePath: string;
+  signedPath: string;
+  publicKeyPath: string;
+  log?: CiEvidenceLog;
+}
+
+/** `omc ci-evidence verify`: exit 0 when the signed record verifies for the bundle, 1 otherwise. */
+export function ciEvidenceVerify(options: VerifyOptions): number {
+  const log = options.log ?? defaultLog;
+  try {
+    verifySignedEvidence(
+      readDocument(options.bundlePath, 'ci bundle'),
+      readDocument(options.signedPath, 'signed evidence'),
+      readDocument(options.publicKeyPath, 'public key'),
+    );
+    log('omc ci-evidence verify: the bundle digest, the record fields and the signature match');
+    return 0;
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    log(`omc ci-evidence verify: ${message}`);
+    return 1;
   }
 }
 
