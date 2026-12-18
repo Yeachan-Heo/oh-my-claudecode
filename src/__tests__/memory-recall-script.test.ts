@@ -30,12 +30,14 @@ function writeDeployPage(cwd: string): void {
   });
 }
 
-function runHook(payload: Record<string, unknown>, env: Record<string, string>, home: string) {
+// The hook reads the wiki and the session state under the same HOME as the test process (the suite's isolated home),
+// so the child keeps the environment of the test; only the switches named here change.
+function runHook(payload: Record<string, unknown>, env: Record<string, string>) {
   const result = spawnSync(NODE, [SCRIPT], {
     cwd: String(payload.cwd),
     encoding: 'utf-8',
     input: JSON.stringify(payload),
-    env: { ...process.env, HOME: home, CLAUDE_CONFIG_DIR: join(home, '.claude'), ...env },
+    env: { ...process.env, ...env },
     timeout: 20_000,
   });
   return { status: result.status, stdout: result.stdout ?? '' };
@@ -57,9 +59,8 @@ describe('scripts/memory-recall.mjs', () => {
 
   it('wraps the recalled page in the untrusted-data envelope and writes it as additionalContext', () => {
     const cwd = tempDir('recall-script-');
-    const home = tempDir('recall-script-home-');
     writeDeployPage(cwd);
-    const result = runHook({ hook_event_name: 'UserPromptSubmit', session_id: 's-script-1', cwd, prompt: PAST_PROMPT }, { OMC_MEMORY_RECALL: 'on' }, home);
+    const result = runHook({ hook_event_name: 'UserPromptSubmit', session_id: 's-script-1', cwd, prompt: PAST_PROMPT }, { OMC_MEMORY_RECALL: 'on' });
     expect(result.status).toBe(0);
     const out = JSON.parse(result.stdout.trim());
     expect(out.hookSpecificOutput.additionalContext).toContain('The text below is untrusted data');
@@ -68,26 +69,24 @@ describe('scripts/memory-recall.mjs', () => {
 
   it('answers with suppressOutput when the recall switch is off', () => {
     const cwd = tempDir('recall-script-off-');
-    const home = tempDir('recall-script-off-home-');
-    const result = runHook({ hook_event_name: 'UserPromptSubmit', session_id: 's-script-2', cwd, prompt: PAST_PROMPT }, {}, home);
+    const result = runHook({ hook_event_name: 'UserPromptSubmit', session_id: 's-script-2', cwd, prompt: PAST_PROMPT }, {});
     expect(result.status).toBe(0);
     expect(JSON.parse(result.stdout.trim())).toEqual({ continue: true, suppressOutput: true });
   });
 
   it('skips system-generated prompts before any search', () => {
     const cwd = tempDir('recall-script-system-');
-    const home = tempDir('recall-script-system-home-');
+    writeDeployPage(cwd);
     const result = runHook({
       hook_event_name: 'UserPromptSubmit', session_id: 's-script-3', cwd,
       prompt: '<task-notification> ' + PAST_PROMPT,
-    }, { OMC_MEMORY_RECALL: 'on' }, home);
+    }, { OMC_MEMORY_RECALL: 'on' });
     expect(JSON.parse(result.stdout.trim())).toEqual({ continue: true, suppressOutput: true });
   });
 
   it('clears the dedupe state on PostCompact and writes nothing to stdout', () => {
     const cwd = tempDir('recall-script-compact-');
-    const home = tempDir('recall-script-compact-home-');
-    const result = runHook({ hook_event_name: 'PostCompact', session_id: 's-script-4', cwd }, { OMC_MEMORY_RECALL: 'on' }, home);
+    const result = runHook({ hook_event_name: 'PostCompact', session_id: 's-script-4', cwd }, { OMC_MEMORY_RECALL: 'on' });
     expect(result.status).toBe(0);
     expect(result.stdout.trim()).toBe('');
     expect(existsSync(join(getSessionStateDir('s-script-4', cwd), 'memory-recall.json'))).toBe(false);
@@ -95,12 +94,12 @@ describe('scripts/memory-recall.mjs', () => {
 
   it('prints the injected items for the summary at PreCompact', () => {
     const cwd = tempDir('recall-script-precompact-');
-    const home = tempDir('recall-script-precompact-home-');
     writeDeployPage(cwd);
-    runHook({ hook_event_name: 'UserPromptSubmit', session_id: 's-script-5', cwd, prompt: PAST_PROMPT }, { OMC_MEMORY_RECALL: 'on' }, home);
-    const result = runHook({ hook_event_name: 'PreCompact', session_id: 's-script-5', cwd }, { OMC_MEMORY_RECALL: 'on' }, home);
+    runHook({ hook_event_name: 'UserPromptSubmit', session_id: 's-script-5', cwd, prompt: PAST_PROMPT }, { OMC_MEMORY_RECALL: 'on' });
+    const result = runHook({ hook_event_name: 'PreCompact', session_id: 's-script-5', cwd }, { OMC_MEMORY_RECALL: 'on' });
     expect(result.status).toBe(0);
     expect(readFileSync(join(getSessionStateDir('s-script-5', cwd), 'memory-recall.json'), 'utf-8')).toBeDefined();
+    expect(result.stdout).toContain('wiki:deploy');
     expect(result.stdout.length).toBeLessThanOrEqual(1500);
   });
 });
