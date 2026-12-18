@@ -91,7 +91,7 @@ async function runJob(id: string, resource: TranscriptResource, deps: Transcript
       text = vtt;
     } else {
       // No transcript: fall back to the recording and speech-to-text.
-      const transcript = await transcribeRecording({ graph: deps.graph, meetingId, dir, env: deps.env });
+      const transcript = await transcribeRecording(deps.graph, meetingId, dir, deps.env);
       transcriptPath = transcript.path;
       saveJob(deps.omcRoot, id, { state: 'stt', meetingId, transcriptPath });
       text = transcript.text;

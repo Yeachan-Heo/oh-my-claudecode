@@ -14,22 +14,21 @@ const execFileAsync = promisify(execFile);
 const TOOL_TIMEOUT_MS = 10 * 60_000;
 const TOOL_MAX_BUFFER_BYTES = 16 * 1024 * 1024;
 
-export interface RecordingTranscriptInput {
-  graph: GraphClient;
-  meetingId: string;
-  /** Folder for the recording, the WAV file and the transcript. */
-  dir: string;
-  env: NodeJS.ProcessEnv;
-}
-
 export interface RecordingTranscript {
   path: string;
   text: string;
 }
 
-/** Downloads the first recording of the meeting, converts it and returns the text the command printed. */
-export async function transcribeRecording(input: RecordingTranscriptInput): Promise<RecordingTranscript> {
-  const { graph, meetingId, dir, env } = input;
+/**
+ * Downloads the first recording of the meeting, converts it and returns the text the command printed. `dir` holds the
+ * recording, the WAV file and the transcript.
+ */
+export async function transcribeRecording(
+  graph: GraphClient,
+  meetingId: string,
+  dir: string,
+  env: NodeJS.ProcessEnv,
+): Promise<RecordingTranscript> {
   const template = env.OMC_MSGRAPH_STT_CMD;
   if (!template) throw new Error('OMC_MSGRAPH_STT_CMD is not set');
   if (!template.includes('{wav}')) throw new Error('OMC_MSGRAPH_STT_CMD must contain {wav}');

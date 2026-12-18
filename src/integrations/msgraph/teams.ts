@@ -17,7 +17,10 @@ export interface TeamsDeliveryDeps {
 
 /** Sends one text message to Teams and returns a short result. A failure never prints the webhook URL. */
 export async function sendTeamsMessage(text: string, deps: TeamsDeliveryDeps): Promise<string> {
-  const env = deps.env ?? process.env;
+  return deliver(text, deps.env ?? process.env, deps);
+}
+
+async function deliver(text: string, env: NodeJS.ProcessEnv, deps: TeamsDeliveryDeps): Promise<string> {
   const mode = env.OMC_TEAMS_DELIVERY_MODE;
   if (mode === 'incoming_webhook') return postWebhook(text, env, deps.http);
   if (mode === 'graph') return postChat(text, env, deps.fetch);
