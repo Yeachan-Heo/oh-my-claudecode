@@ -882,6 +882,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_TRUST_PROJECT_SKILLS",
+      "class": "public"
+    },
+    {
       "name": "OMC_ULTRAGOAL_GOAL_MAX_TURNS",
       "class": "internal"
     },
