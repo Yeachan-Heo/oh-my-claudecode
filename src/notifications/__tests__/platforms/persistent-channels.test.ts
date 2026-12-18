@@ -186,7 +186,10 @@ describe("twitch", () => {
   });
 
   it("sends one PRIVMSG per part on a short session and quits", async () => {
-    const irc = await startIrc(() => undefined);
+    // Twitch echoes the JOIN; the send waits for it before any PRIVMSG.
+    const irc = await startIrc((line, write) => {
+      if (line.startsWith("JOIN ")) write(":omcbot!omcbot@omcbot.tmi.twitch.tv JOIN #chan");
+    });
     servers.push(irc);
     const env = { OMC_TWITCH_TOKEN: "oauth:tok", OMC_TWITCH_NICK: "omcbot", OMC_TWITCH_CHANNEL: "#chan" };
     const result = await sendTwitch(

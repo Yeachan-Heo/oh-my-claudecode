@@ -97,6 +97,9 @@ export async function runNostrInbound(options: NostrInboundOptions): Promise<voi
           url: relay,
           connect: options.connect,
           signal,
+          onOpen: (client) => {
+            client.send(JSON.stringify(["REQ", "omc-dm", { kinds: [DIRECT_MESSAGE_KIND], "#p": [ownPublicKey], since: Math.floor(Date.now() / 1000) - 60 }]));
+          },
           onMessage: (frame) => {
             const inbound = parseInbound(frame);
             if (!inbound || seen.has(inbound.event.id)) return;
@@ -106,16 +109,13 @@ export async function runNostrInbound(options: NostrInboundOptions): Promise<voi
             void onMessage(inbound.message);
           },
           onClose: resolve,
-        })
-          .then(
-            (client: WsClient) => {
-              client.send(JSON.stringify(["REQ", "omc-dm", { kinds: [DIRECT_MESSAGE_KIND], "#p": [ownPublicKey], since: Math.floor(Date.now() / 1000) - 60 }]));
-            },
-            (error: unknown) => {
-              log(`WARN: Nostr relay ${relay} failed: ${String(error)}`);
-              resolve();
-            },
-          );
+        }).then(
+          () => undefined,
+          (error: unknown) => {
+            log(`WARN: Nostr relay ${relay} failed: ${String(error)}`);
+            resolve();
+          },
+        );
       });
       if (signal.aborted) return;
       await new Promise<void>((resolve) => {

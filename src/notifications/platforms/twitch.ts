@@ -129,7 +129,15 @@ export async function runTwitchInbound(options: TwitchInboundOptions): Promise<v
   }
 }
 
-/** Sends the notification to the channel on a short session: login, join, one PRIVMSG per part, quit. */
+/** True for the server's echo of our own JOIN to the channel. Sending before it can lose the message. */
+function isOwnJoin(line: string, nick: string, channel: string): boolean {
+  return line.startsWith(`:${nick}!`) && line.endsWith(` JOIN #${channel}`);
+}
+
+/**
+ * Sends the notification to the channel on a short session: login, join, wait for the JOIN echo, one PRIVMSG per part,
+ * then QUIT. The session is bounded by REQUEST_TIMEOUT_MS.
+ */
 export function sendTwitch(
   payload: NotificationPayload,
   env: NodeJS.ProcessEnv = process.env,
@@ -143,8 +151,11 @@ export function sendTwitch(
       error: "OMC_TWITCH_TOKEN, OMC_TWITCH_NICK and OMC_TWITCH_CHANNEL must be set",
     });
   }
+  const nick: string = settings.nick;
+  const channel: string = settings.channel;
   return new Promise<NotificationResult>((resolve) => {
     let finished = false;
+    let sent = false;
     let session: ReturnType<typeof openSession> | undefined;
     const finish = (result: NotificationResult): void => {
       if (finished) return;
@@ -158,16 +169,22 @@ export function sendTwitch(
       () => finish({ platform: "twitch", success: false, error: "Twitch send timed out" }),
       REQUEST_TIMEOUT_MS,
     );
-    session = openSession(settings, connect, () => undefined);
-    session.socket.on("error", (error) => finish({ platform: "twitch", success: false, error: `Twitch send failed: ${String(error)}` }));
-    session.socket.on("close", () => finish({ platform: "twitch", success: false, error: "Twitch connection closed before the send" }));
     const sendParts = (): void => {
-      if (!session) return;
-      for (const part of splitForIrc(payload.message)) session.write(`PRIVMSG #${settings.channel} :${part}`);
+      if (sent || !session) return;
+      sent = true;
+      for (const part of splitForIrc(payload.message)) session.write(`PRIVMSG #${channel} :${part}`);
       session.write("QUIT");
       finish({ platform: "twitch", success: true });
     };
-    session.socket.once(session.socket instanceof TLSSocket ? "secureConnect" : "connect", () => setImmediate(sendParts));
+    session = openSession(settings, connect, (line) => {
+      if (line.startsWith("PING")) {
+        session?.write(`PONG${line.slice(4)}`);
+        return;
+      }
+      if (isOwnJoin(line, nick, channel)) sendParts();
+    });
+    session.socket.on("error", (error) => finish({ platform: "twitch", success: false, error: `Twitch send failed: ${String(error)}` }));
+    session.socket.on("close", () => finish({ platform: "twitch", success: false, error: "Twitch connection closed before the send" }));
   });
 }
 

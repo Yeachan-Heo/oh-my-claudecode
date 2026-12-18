@@ -10,6 +10,8 @@ import { connect as connectTls, TLSSocket } from "node:tls";
 
 const GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const MAX_MESSAGE_BYTES = 1024 * 1024;
+/** After a close frame, a peer that does not close its side is dropped after this long. */
+const CLOSE_GRACE_MS = 1000;
 
 const OP_CONTINUATION = 0x0;
 const OP_TEXT = 0x1;
@@ -26,6 +28,8 @@ export interface WsOptions {
   connect?: (host: string, port: number, secure: boolean) => Socket;
   /** Aborting closes the connection. */
   signal?: AbortSignal;
+  /** Called once the handshake succeeds, before the first message is read, so a reply can be sent from here. */
+  onOpen?: (client: WsClient) => void;
   /** Called with each complete text or binary message, decoded as UTF-8. */
   onMessage?: (text: string) => void;
   /** Called once after the connection closes, whether or not the handshake completed. */
@@ -104,18 +108,22 @@ export function openWebSocket(options: WsOptions): Promise<WsClient> {
     let fragments: Buffer[] = [];
     let fragmentBytes = 0;
 
+    let closing = false;
     const client: WsClient = {
       send(text) {
-        if (upgraded && !socket.destroyed) socket.write(encodeClientFrame(OP_TEXT, Buffer.from(text, "utf-8")));
+        if (upgraded && !closing && !socket.destroyed) socket.write(encodeClientFrame(OP_TEXT, Buffer.from(text, "utf-8")));
       },
       close() {
-        if (socket.destroyed) return;
+        if (closing || socket.destroyed) return;
+        closing = true;
         if (!upgraded) {
           socket.destroy();
           return;
         }
-        socket.write(encodeClientFrame(OP_CLOSE, Buffer.alloc(0)));
-        socket.end();
+        socket.end(encodeClientFrame(OP_CLOSE, Buffer.alloc(0)));
+        const timer = setTimeout(() => socket.destroy(), CLOSE_GRACE_MS);
+        timer.unref();
+        socket.once("close", () => clearTimeout(timer));
       },
     };
 
@@ -188,6 +196,7 @@ export function openWebSocket(options: WsOptions): Promise<WsClient> {
           return;
         }
         upgraded = true;
+        options.onOpen?.(client);
         resolve(client);
       }
       readFrames();

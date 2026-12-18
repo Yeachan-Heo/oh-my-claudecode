@@ -144,10 +144,13 @@ export async function runQqBotInbound(options: QqBotInboundOptions): Promise<voi
           client?.close();
           resolve();
         };
-        client = await openWebSocket({
+        await openWebSocket({
           url,
           connect: options.connect,
           signal,
+          onOpen: (opened) => {
+            client = opened;
+          },
           onMessage: (text) => {
             let frame: GatewayFrame;
             try {
