@@ -56,6 +56,7 @@ import { sessionSearchCommand } from './commands/session-search.js';
 import { sessionFrictionReportCommand } from './commands/session-friction-report.js';
 import { memoryDirectivesListCommand, memoryDirectivesRemoveCommand } from './commands/memory-directives.js';
 import { runAutoMemoryCommand } from './commands/memory-auto.js';
+import { sessionImportCommand } from './commands/session-import.js';
 import { qualityGatesListCommand } from './commands/quality-gates.js';
 import { teamCommand } from './commands/team.js';
 import { ralphthonCommand } from './commands/ralphthon.js';
@@ -1213,6 +1214,26 @@ sessionCmd
       workingDirectory: process.cwd(),
       workspaceOnly: options.workspaceOnly,
     });
+  });
+
+sessionCmd
+  .command('import [file]')
+  .description('Import a Codex rollout or Claude transcript/export into a bounded, redacted context document')
+  .addOption(new Option('--provider <provider>', 'Source provider; omitted = detected from the file').choices(['codex', 'claude', 'claude-ai']))
+  .addOption(new Option('--discover <kind>', 'List importable sessions of this directory instead of importing a file').choices(['codex', 'claude']))
+  .option('--conversation <id>', 'Conversation to import from a claude.ai export with several conversations')
+  .option('--next-session', 'Point the next session start at this import (read once, then removed)')
+  .option('--json', 'Output the result as JSON')
+  .action(async (file: string | undefined, options) => {
+    const exitCode = await sessionImportCommand(file, {
+      cwd: process.cwd(),
+      provider: options.provider,
+      conversationId: options.conversation,
+      discover: options.discover,
+      nextSession: options.nextSession,
+      json: options.json,
+    });
+    if (exitCode !== 0) process.exit(exitCode);
   });
 
 sessionCmd
