@@ -22,8 +22,8 @@ export const STEP_SUMMARY_SYSTEM = [
 
 const TASK = (count, notes) => [
   `Reply with exactly ${count} line${count === 1 ? '' : 's'}, one for each step in order${notes ? ', and the note lines asked for below' : ''}, and nothing else.`,
-  'Each line: plain English, at most 12 words, no subject, no markdown, no quotes, no trailing period.',
-  'Lead with the outcome, named concretely: the file, test, command, error, or number.',
+  'Each step line: plain English, at most 12 words, no subject, no markdown, no quotes, no trailing period.',
+  'Lead each step line with the outcome, named concretely: the file, test, command, error, or number.',
 ].join('\n');
 
 const TIMED_OUT = Symbol('timed-out');
