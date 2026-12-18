@@ -331,3 +331,65 @@ function mentionOpenId(mention: unknown): string | undefined {
   }
   return undefined;
 }
+
+/** One reply of a document comment. The first reply is the comment itself. */
+export interface DocCommentReply {
+  reply_id: string;
+  user_id?: string;
+  create_time?: string;
+  content?: { elements?: Array<{ type?: string; text_run?: { text?: string } }> };
+}
+
+/** A comment of a cloud document (`GET /open-apis/drive/v1/files/:file_token/comments`). */
+export interface DocComment {
+  comment_id: string;
+  user_id?: string;
+  reply_list?: { replies?: DocCommentReply[] };
+}
+
+/** All comments of one document, following the pages. `fileType` is the Drive type, for example "docx". */
+export async function listDocComments(options: {
+  domain: FeishuDomain;
+  token: string;
+  fileToken: string;
+  fileType: string;
+}): Promise<DocComment[]> {
+  const { domain, token, fileToken, fileType } = options;
+  const comments: DocComment[] = [];
+  let pageToken: string | undefined;
+  do {
+    const params = new URLSearchParams({ file_type: fileType, page_size: String(PAGE_SIZE) });
+    if (pageToken) params.set("page_token", pageToken);
+    const body = await callFeishu(
+      `${FEISHU_BASE_URL[domain]}/open-apis/drive/v1/files/${encodeURIComponent(fileToken)}/comments?${params}`,
+      { method: "GET", headers: { Authorization: `Bearer ${token}` } },
+    );
+    const data = (body.data ?? {}) as { items?: DocComment[]; has_more?: boolean; page_token?: string };
+    comments.push(...(data.items ?? []));
+    pageToken = data.has_more === true ? data.page_token : undefined;
+  } while (pageToken);
+  return comments;
+}
+
+/** Adds a reply to a document comment. Returns the id of the reply when Lark gives one. */
+export async function replyDocComment(options: {
+  domain: FeishuDomain;
+  token: string;
+  fileToken: string;
+  fileType: string;
+  commentId: string;
+  text: string;
+}): Promise<string | undefined> {
+  const { domain, token, fileToken, fileType, commentId, text } = options;
+  const params = new URLSearchParams({ file_type: fileType });
+  const body = await callFeishu(
+    `${FEISHU_BASE_URL[domain]}/open-apis/drive/v1/files/${encodeURIComponent(fileToken)}/comments/${encodeURIComponent(commentId)}/replies?${params}`,
+    {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ content: { elements: [{ type: "text_run", text_run: { text } }] } }),
+    },
+  );
+  const replyId = (body.data as { reply_id?: unknown } | undefined)?.reply_id;
+  return typeof replyId === "string" ? replyId : undefined;
+}

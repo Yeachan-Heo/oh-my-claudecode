@@ -5,6 +5,7 @@
 
 import { getOmcRoot } from "../../lib/worktree-paths.js";
 import { getTenantToken, type FeishuDomain } from "../../notifications/feishu.js";
+import { replyDocCommentVerified, syncDocComments } from "../../notifications/lark-doc-comments.js";
 import { ackItem, catchUpInbox, listItems, replyItem } from "../../notifications/lark-inbox.js";
 import { larkProviderEnabled, resolveLarkProfiles } from "../../notifications/lark-profiles.js";
 
@@ -117,6 +118,55 @@ export async function larkInboxCatchUpCommand(options: { route: string; chat: st
     });
     process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
     return 0;
+  } catch (error) {
+    return fail(error);
+  }
+}
+
+/** The open_ids allowed to write into the owner inbox: OMC_FEISHU_AUTHORIZED_OPEN_IDS, comma separated. */
+function authorizedOpenIds(): string[] {
+  return (process.env.OMC_FEISHU_AUTHORIZED_OPEN_IDS ?? "")
+    .split(",")
+    .map((id) => id.trim())
+    .filter((id) => id !== "");
+}
+
+/** omc lark docs sync --route <name> --file-token <token>: the new replies of one document by authorized open_ids. */
+export async function larkDocsSyncCommand(options: { route: string; fileToken: string; fileType?: string }): Promise<number> {
+  try {
+    const runtime = larkRuntime();
+    const authorized = authorizedOpenIds();
+    if (authorized.length === 0) throw new LarkCliError("OMC_FEISHU_AUTHORIZED_OPEN_IDS is empty; no comment is read");
+    const captured = await syncDocComments({
+      stateDir: runtime.stateDir,
+      route: options.route,
+      domain: runtime.domain,
+      token: await tokenOf(runtime),
+      fileToken: options.fileToken,
+      fileType: options.fileType ?? "docx",
+      authorizedOpenIds: authorized,
+    });
+    process.stdout.write(`${captured} new comment reply(ies) in ${options.route}\n`);
+    return 0;
+  } catch (error) {
+    return fail(error);
+  }
+}
+
+/** omc lark docs reply --file-token <token> --comment <id> --text <text>: reply to a comment and read it back. */
+export async function larkDocsReplyCommand(options: { fileToken: string; fileType?: string; comment: string; text: string }): Promise<number> {
+  try {
+    const runtime = larkRuntime();
+    const result = await replyDocCommentVerified({
+      domain: runtime.domain,
+      token: await tokenOf(runtime),
+      fileToken: options.fileToken,
+      fileType: options.fileType ?? "docx",
+      commentId: options.comment,
+      text: options.text,
+    });
+    process.stdout.write(`${JSON.stringify(result)}\n`);
+    return result.verified ? 0 : 1;
   } catch (error) {
     return fail(error);
   }

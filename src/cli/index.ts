@@ -56,7 +56,7 @@ import { consentGrantCommand, consentListCommand, consentRevokeCommand } from '.
 import { sessionSearchCommand } from './commands/session-search.js';
 import { sessionFrictionReportCommand } from './commands/session-friction-report.js';
 import { reviewNotifyDrainCommand, reviewNotifySendCommand, reviewNotifyStatusCommand } from './commands/review-notify.js';
-import { larkInboxAckCommand, larkInboxCatchUpCommand, larkInboxListCommand, larkInboxReplyCommand } from './commands/lark.js';
+import { larkDocsReplyCommand, larkDocsSyncCommand, larkInboxAckCommand, larkInboxCatchUpCommand, larkInboxListCommand, larkInboxReplyCommand } from './commands/lark.js';
 import { qualityGatesListCommand } from './commands/quality-gates.js';
 import { teamCommand } from './commands/team.js';
 import { ralphthonCommand } from './commands/ralphthon.js';
@@ -1461,6 +1461,31 @@ larkInboxCmd
   .requiredOption('--message <id>', 'Lark message id of the item')
   .action(async (options) => {
     process.exit(await larkInboxAckCommand(options));
+  });
+
+const larkDocsCmd = larkCmd
+  .command('docs')
+  .description('Cloud document comments: replies by authorized open_ids as inbox events');
+
+larkDocsCmd
+  .command('sync')
+  .description('Read the replies of one document into the inbox route')
+  .requiredOption('--route <name>', 'Inbox route name')
+  .requiredOption('--file-token <token>', 'Drive token of the document')
+  .option('--file-type <type>', 'Drive file type', 'docx')
+  .action(async (options) => {
+    process.exit(await larkDocsSyncCommand(options));
+  });
+
+larkDocsCmd
+  .command('reply')
+  .description('Reply to a document comment and read the reply back')
+  .requiredOption('--file-token <token>', 'Drive token of the document')
+  .requiredOption('--comment <id>', 'Comment id')
+  .requiredOption('--text <text>', 'Reply text')
+  .option('--file-type <type>', 'Drive file type', 'docx')
+  .action(async (options) => {
+    process.exit(await larkDocsReplyCommand(options));
   });
 
 /**
