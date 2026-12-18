@@ -4,7 +4,7 @@
  * stored as it was given.
  */
 
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createHash } from 'node:crypto';
 import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -72,7 +72,7 @@ describe('compressToolOutput: log results', () => {
     expect(compressToolOutput({ toolName: 'Bash', text: cut })).toBeNull();
   });
 
-  it('returns null when the saving is under 1 KiB, even at 23% of the input', () => {
+  it('returns null when the saving is under 1 KiB, at about 22% of the input', () => {
     // 65 lines: 20 first and 30 last are kept, 15 are omitted (about 970 B saved).
     expect(compressToolOutput({ toolName: 'Bash', text: fixedLines(65) })).toBeNull();
   });
@@ -85,7 +85,7 @@ describe('compressToolOutput: log results', () => {
     expect(result!.text).toContain('[... 30 lines omitted]');
   });
 
-  it('returns null when the saving is under 20%, even above the 1 KiB floor', () => {
+  it('returns null when the saving is under 20%, with the 1 KiB floor switched off', () => {
     // 60 lines of 70 bytes (4 259 B): 10 lines are omitted, about 15% of the input.
     const text = fixedLines(60, 70);
 
@@ -197,6 +197,16 @@ describe('compressToolOutput: refusals', () => {
 
   it('returns null when the time budget is already spent', () => {
     expect(compressToolOutput({ toolName: 'Bash', text: readFixture('pytest-log.txt'), limits: { budgetMs: 0 } })).toBeNull();
+  });
+
+  it('returns null when the compressor runs past its 2 s budget', () => {
+    const now = vi.spyOn(Date, 'now');
+    try {
+      now.mockReturnValueOnce(1_000).mockReturnValue(3_500);
+      expect(compressToolOutput({ toolName: 'Bash', text: readFixture('pytest-log.txt') })).toBeNull();
+    } finally {
+      now.mockRestore();
+    }
   });
 });
 
