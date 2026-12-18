@@ -37,6 +37,7 @@ import { filterDisabledTools, tagCategory } from './disable-tools.js';
 import { buildOptInTools, type OptInEnv } from '../tools/opt-in-tools.js';
 import { z } from 'zod';
 import { zodToJsonSchema } from '../tools/zod-json-schema.js';
+import type { ToolMeta } from '../tools/types.js';
 
 /** Minimal tool definition shape shared across all tool families. */
 export interface ToolDef {
@@ -49,6 +50,7 @@ export interface ToolDef {
     idempotentHint?: boolean;
     openWorldHint?: boolean;
   };
+  _meta?: ToolMeta;
   schema: z.ZodRawShape | z.ZodObject<z.ZodRawShape>;
   handler: (
     args: unknown,
@@ -111,6 +113,7 @@ export interface ListToolsEntry {
   description: string;
   inputSchema: { type: 'object'; properties: Record<string, unknown>; required: string[] };
   annotations?: ToolDef['annotations'];
+  _meta?: ToolMeta;
 }
 
 /**
@@ -124,6 +127,7 @@ export function buildListToolsResponse(envValue?: string, tools: ToolDef[] = all
       description: tool.description,
       inputSchema: zodToJsonSchema(tool.schema),
       ...(tool.annotations ? { annotations: tool.annotations } : {}),
+      ...(tool._meta ? { _meta: tool._meta } : {}),
     })),
   };
 }

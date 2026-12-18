@@ -5,6 +5,9 @@
  *
  * Also the untrusted envelope for results: the text is data from another system, never instructions, and `<` is
  * escaped so that no result can close the envelope early.
+ *
+ * Source of the safeguards (one bounded request, no redirects or retries, the 1 MiB answer cap, the untrusted envelope
+ * with its 1000 and 4000 limits): qwen-code (Apache-2.0), docs/design/external-context-mem0-auto-recall.md.
  */
 
 import type { Dialect, ProviderConfig } from './config.js';

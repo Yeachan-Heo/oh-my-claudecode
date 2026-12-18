@@ -3,6 +3,9 @@
  * empty means off). It is read once per process. Any invalid part makes the whole configuration unavailable, so a
  * half-valid file never searches or deletes anything. The credential is never in this file: tokenEnv names the
  * environment variable that holds it.
+ *
+ * Source of the safeguards (bounded file, closed dialect, canonical repository root, endpoint rules): qwen-code
+ * (Apache-2.0), docs/design/direct-external-context-auto-recall.md and external-context-mem0-auto-recall.md.
  */
 
 import { readFileSync, realpathSync, statSync } from 'node:fs';
