@@ -270,6 +270,34 @@
       "class": "internal"
     },
     {
+      "name": "OMC_IRC_CHANNEL",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_IRC_NICK",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_IRC_NICKSERV_PASSWORD",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_IRC_PORT",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_IRC_SERVER",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_IRC_SERVER_PASSWORD",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_IRC_TLS",
+      "class": "internal"
+    },
+    {
       "name": "OMC_JEV",
       "class": "public"
     },
