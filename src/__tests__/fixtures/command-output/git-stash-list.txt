@@ -1,5 +1,0 @@
-stash@{0}: WIP on feature/compress: 9f3c2a1 feat: add the command filter registry for the Bash output
-stash@{1}: WIP on main: 4b1e0c8 test: pin the 20% gate on every fixture before the filters exist
-stash@{2}: On feature/wiring: keep the hook wiring draft until the registry lands in main
-stash@{3}: WIP on feature/docs: 7a6b5c4 docs: describe the switch and the default filter list for the hook
-stash@{4}: WIP on main: 1cb3c11 feat: compress JSON tool results as a lossless table and a 15-item cut
