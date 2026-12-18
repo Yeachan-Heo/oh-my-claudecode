@@ -9,9 +9,12 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { getConfigPaths } from '../../config/loader.js';
 import {
+  checkRestoreDestination,
   collectBackupFiles,
   encodeBackup,
   parseBackup,
+  restoreBackupFiles,
+  restoreState,
   type BackupLocations,
 } from '../../features/backup/index.js';
 import { getRuntimePackageVersion } from '../../lib/version.js';
@@ -92,4 +95,40 @@ export async function backupVerifyCommand(file: string, options: BackupVerifyOpt
     console.error(`backup verify failed: ${errorMessage(error)}`);
     return 1;
   }
+}
+
+export interface BackupRestoreOptions extends BackupScope {
+  destination: string;
+  execute?: boolean;
+}
+
+/**
+ * `omc backup restore <file> --destination <dir>`: the archive is checked first. Without --execute
+ * only the plan is printed; nothing is written.
+ */
+export async function backupRestoreCommand(file: string, options: BackupRestoreOptions): Promise<number> {
+  try {
+    const parsed = parseBackup(readFileSync(resolve(file), 'utf8'));
+    const destination = resolve(options.destination);
+    checkRestoreDestination(destination, resolveBackupLocations(options).omcRoot);
+    if (options.execute !== true) {
+      for (const entry of parsed.files) console.log(`would restore ${entry.path} (${entry.data.length} bytes)`);
+      console.log(`dry run: nothing written to ${destination}; add --execute to restore`);
+      return 0;
+    }
+    restoreBackupFiles(destination, parsed);
+    console.log(`restored ${parsed.files.length} files to ${destination}`);
+    console.log('verified');
+    return 0;
+  } catch (error) {
+    console.error(`backup restore failed: ${errorMessage(error)}`);
+    return 1;
+  }
+}
+
+/** `omc backup receipt <dir>`: prints verified, incomplete or absent; the exit code is 0 only for verified. */
+export async function backupReceiptCommand(directory: string): Promise<number> {
+  const state = restoreState(resolve(directory));
+  console.log(state);
+  return state === 'verified' ? 0 : 1;
 }

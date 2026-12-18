@@ -54,7 +54,7 @@ import { jevStatusCommand } from './commands/jev-status.js';
 import { capabilitiesCheckCommand, capabilitiesLockCommand } from './commands/capabilities.js';
 import { sessionSearchCommand } from './commands/session-search.js';
 import { sessionFrictionReportCommand } from './commands/session-friction-report.js';
-import { backupExportCommand, backupVerifyCommand } from './commands/backup.js';
+import { backupExportCommand, backupReceiptCommand, backupRestoreCommand, backupVerifyCommand } from './commands/backup.js';
 import { qualityGatesListCommand } from './commands/quality-gates.js';
 import { teamCommand } from './commands/team.js';
 import { ralphthonCommand } from './commands/ralphthon.js';
@@ -1404,6 +1404,22 @@ backupCmd
   .option('--expected-sha256 <hex>', 'Also require this archive_sha256')
   .action(async (file, options) => {
     process.exit(await backupVerifyCommand(file, { expectedSha256: options.expectedSha256 }));
+  });
+
+backupCmd
+  .command('restore <file>')
+  .description('Restore an archive into a new empty directory (a dry run unless --execute is given)')
+  .requiredOption('--destination <dir>', 'Directory to restore into: absent or empty, never the active state root')
+  .option('--execute', 'Write the files; without it only the plan is printed')
+  .action(async (file, options) => {
+    process.exit(await backupRestoreCommand(file, { destination: options.destination, execute: options.execute }));
+  });
+
+backupCmd
+  .command('receipt <dir>')
+  .description('Print whether a restore into a directory is verified, incomplete or absent (exit 0 only when verified)')
+  .action(async (dir) => {
+    process.exit(await backupReceiptCommand(dir));
   });
 
 // Headless AFK ralph launcher (factory AFK profile + declared verify commands).
