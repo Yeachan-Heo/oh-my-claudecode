@@ -548,6 +548,8 @@ Opt-in rules for `Bash` calls, default off. `OMC_BASH_INTERCEPT` is a comma-sepa
 | `OMC_BASH_INTERCEPT` | unset (off) | `cat`, `sed`, `tail`, `tail-strip`, `head`, `search`. The suggested starting set is `cat,sed,tail`. |
 | `OMC_JEV_LOG_DIR` | `<state root>/state/jev` | Log directory of `bash-intercept.jsonl`. |
 
+The sandbox guard (always on for the `sandbox_run` and `sandbox_batch` tools, which exist only with `OMC_ENABLE_TOOLS=sandbox`) refuses a python or node program that imports a module on its deny list (`subprocess`, `socket`, `ctypes`, `pty`, `multiprocessing`, `shutil` for python; `child_process`, `cluster`, `worker_threads`, `net`, `dgram`, `tls` for node). The check reads the program text only, so it is a best-effort check and not a sandbox boundary. A bash run is judged by the Bash intercept rules above and by the role profile of the calling agent, as the same command would be. Each refusal writes one row with point `sandbox-guard` to the guard log.
+
 Refusing rules stop the call with a reason that names the tool to use instead:
 
 - `cat`: `cat FILE`, `head -N FILE`, `head -n N FILE`, `tail -N FILE` and `tail -n N FILE` as the whole command, with no redirection. The reason says `Use the Read tool`. Paths under `/dev/` and `/proc/` pass.

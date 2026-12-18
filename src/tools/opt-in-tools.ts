@@ -25,7 +25,7 @@ const GROUP_INSTRUCTIONS: Record<string, string> = {
   [TOOL_CATEGORIES.RESEARCH]: 'research: research_start, research_ledger, research_exec, research_complete.',
   [TOOL_CATEGORIES.SSH]: 'ssh: ssh_exec runs a command on a registered host.',
   [TOOL_CATEGORIES.IMAGE]: 'image: generate_image creates and edits images.',
-  [TOOL_CATEGORIES.SANDBOX]: 'sandbox: sandbox_run runs python, node or bash code; a large output comes back as its best chunks and a sha.',
+  [TOOL_CATEGORIES.SANDBOX]: 'sandbox: run code and commands with sandbox_run and sandbox_batch; for a large output pass intent to sandbox_run instead of printing it, and index files or URLs with store_add.',
 };
 
 /**
