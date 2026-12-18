@@ -281,8 +281,8 @@ describe("escalation settings", () => {
 
     const settings = esc.getEscalationSettings();
 
-    expect(settings.routes.high).toEqual(["webhook"]);
-    expect(settings.routes.medium).toEqual(["inbox"]);
+    expect(settings.routes.HIGH).toEqual(["webhook"]);
+    expect(settings.routes.MEDIUM).toEqual(["inbox"]);
     expect(settings.stale_threshold_minutes).toBe(60);
     expect(settings.max_reescalations).toBe(2);
   });
