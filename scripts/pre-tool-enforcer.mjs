@@ -40,6 +40,8 @@ import { loadContextText } from './lib/context-text-loader.mjs';
 import { evaluateRoleToolCall, roleBashAllowedSummary, roleBashGuardMode, roleBashGuardRoles, roleGuardsTool } from './lib/role-bash-guard.mjs';
 import { bashInterceptRules, denyBashCommand, interceptCoveredCommands, rewriteBashCommand } from './lib/bash-intercept.mjs';
 import { openContentRules, preToolContentDecision } from './lib/content-rules.mjs';
+import { injectionScanEnabled, injectionVerdict } from './lib/injection-scan.mjs';
+import { securityPatternDenial, securityPatternsBlocking } from './lib/security-patterns.mjs';
 import { generatedFileMarker } from './lib/generated-file-guard.mjs';
 
 // Inlined from src/config/models.ts — avoids a dist/ import so the hook works
@@ -3847,6 +3849,54 @@ async function main() {
         return;
       }
       contentRuleContext = contentDecision.remind;
+    }
+
+    // Opt-in injection scan (OMC_INJECTION_SCAN=on, injection-scan.mjs): a call whose text scores at or above the threshold is asked about,
+    // or denied in bypassPermissions and dontAsk, where no question reaches anyone. The log keeps the identifier, never the text.
+    if (injectionScanEnabled()) {
+      const verdict = await injectionVerdict({
+        toolName,
+        toolInput: data.toolInput || data.tool_input || {},
+        permissionMode: data.permission_mode,
+      });
+      if (verdict) {
+        appendGuardLogRow(data, toolName, stateDir, 'injection-scan', {
+          decision: verdict.decision,
+          id: verdict.id,
+          source: verdict.source,
+          score: verdict.score,
+          error: verdict.error,
+        });
+        if (verdict.decision !== 'pass') {
+          emitPreToolUseOutput({
+            continue: true,
+            hookSpecificOutput: {
+              hookEventName: 'PreToolUse',
+              permissionDecision: verdict.decision,
+              permissionDecisionReason: verdict.reason,
+            },
+          }, data);
+          return;
+        }
+      }
+    }
+
+    // Opt-in security patterns (OMC_SECURITY_PATTERNS=block, security-patterns.mjs): a write whose new text or path trips a rule is denied
+    // with the rule name and its fix hint.
+    if (securityPatternsBlocking()) {
+      const securityHit = securityPatternDenial(toolName, data.toolInput || data.tool_input || {});
+      if (securityHit) {
+        appendGuardLogRow(data, toolName, stateDir, 'security-patterns', { decision: 'deny', rule: securityHit.name });
+        emitPreToolUseOutput({
+          continue: true,
+          hookSpecificOutput: {
+            hookEventName: 'PreToolUse',
+            permissionDecision: 'deny',
+            permissionDecisionReason: `[SECURITY PATTERN ${securityHit.name}] ${securityHit.hint}`,
+          },
+        }, data);
+        return;
+      }
     }
 
     if (toolName === 'Task' || toolName === 'Agent') {
