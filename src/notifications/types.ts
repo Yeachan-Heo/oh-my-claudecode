@@ -269,4 +269,28 @@ export interface ReplyConfig {
   authorizedDiscordUserIds: string[];
   /** Authorized Slack user IDs (empty = all channel users allowed) */
   authorizedSlackUserIds: string[];
+  /** Chat routes for messages that are not replies (read only when OMC_REPLY_ROUTES=1) */
+  routes?: ReplyRoute[];
+}
+
+/** A chat route: messages in a listed chat that are not replies go to its pane or session. */
+export interface ReplyRoute {
+  platform: "telegram" | "discord-bot" | "slack-bot";
+  /** Telegram chat id, Discord channel id or Slack channel id */
+  chat: string;
+  /** Telegram forum topic, Discord thread or Slack thread id */
+  thread?: string;
+  /** Exactly one of: a pane id, or a session id resolved to the pane of its latest registry entry */
+  target: { pane?: string; session?: string };
+  /** chat: one conversation per chat; thread: one per thread; sender: one per thread and sender */
+  scope: "chat" | "thread" | "sender";
+  /** Sender ids allowed to write into the route. The first id is the owner who may change activation. */
+  allowFrom: string[];
+  activation: "mention" | "always";
+  /** Regular expressions (source strings) that count as a mention in a conversation */
+  mentionPatterns: string[];
+  /** Messages kept for context while waiting for a mention */
+  historyLimit: number;
+  /** Maximum length of one injected text */
+  maxInjectChars: number;
 }

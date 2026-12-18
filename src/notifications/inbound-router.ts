@@ -1,0 +1,160 @@
+/**
+ * Chat routes for reply listening. A message in a routed chat that is not a reply to a notification goes to the
+ * pane (or session) its route names. This module is pure: no network, no tmux, and no clock except the injected one.
+ */
+
+import type { ReplyRoute } from "./types.js";
+
+const ROUTE_PLATFORMS: readonly ReplyRoute["platform"][] = ["telegram", "discord-bot", "slack-bot"];
+const DEFAULT_HISTORY_LIMIT = 50;
+const DEFAULT_MAX_INJECT_CHARS = 4000;
+
+/** One chat message as the listener sees it, after the platform specific parsing. */
+export interface InboundMessage {
+  platform: ReplyRoute["platform"];
+  chat: string;
+  thread?: string;
+  senderId: string;
+  /** Display name of the sender, used in the injected text */
+  sender: string;
+  messageId: string;
+  text: string;
+  /** The message replies to a message the bot sent; in a conversation this counts as a mention */
+  replyToBot?: boolean;
+}
+
+/** A message matched to the route that covers it. */
+export interface RouteMatch {
+  route: ReplyRoute;
+  /** Conversation key: the unit of activation, history and debounce */
+  key: string;
+  /** Pane that receives the injection */
+  paneId: string;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function idString(value: unknown, field: string): string {
+  if (typeof value === "string" && value.trim() !== "") return value;
+  if (typeof value === "number" && Number.isSafeInteger(value)) return String(value);
+  throw new Error(`${field} must be a non-empty id`);
+}
+
+function idList(value: unknown, field: string): string[] {
+  if (value === undefined) return [];
+  if (!Array.isArray(value)) throw new Error(`${field} must be an array`);
+  return value.map((item, index) => idString(item, `${field}[${index}]`));
+}
+
+function positiveInt(value: unknown, fallback: number, field: string): number {
+  if (value === undefined) return fallback;
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 1) {
+    throw new Error(`${field} must be a positive integer`);
+  }
+  return value;
+}
+
+function parseRoute(entry: unknown, index: number): ReplyRoute {
+  const field = `notifications.reply.routes[${index}]`;
+  if (!isRecord(entry)) throw new Error(`${field} must be an object`);
+
+  const platform = entry.platform as ReplyRoute["platform"];
+  if (!ROUTE_PLATFORMS.includes(platform)) {
+    throw new Error(`${field}.platform must be one of ${ROUTE_PLATFORMS.join(", ")}`);
+  }
+
+  if (!isRecord(entry.target)) throw new Error(`${field}.target must be an object`);
+  const { pane, session } = entry.target;
+  if ((pane === undefined) === (session === undefined)) {
+    throw new Error(`${field}.target needs exactly one of pane or session`);
+  }
+  const target = pane !== undefined
+    ? { pane: idString(pane, `${field}.target.pane`) }
+    : { session: idString(session, `${field}.target.session`) };
+
+  const scope = entry.scope ?? "chat";
+  if (scope !== "chat" && scope !== "thread" && scope !== "sender") {
+    throw new Error(`${field}.scope must be chat, thread or sender`);
+  }
+
+  const thread = entry.thread === undefined ? undefined : idString(entry.thread, `${field}.thread`);
+  if (scope === "thread" && thread === undefined) {
+    throw new Error(`${field}: scope "thread" needs a thread`);
+  }
+
+  // Every route needs a sender check: an empty allowFrom would open the chat to anyone who can write to it.
+  const allowFrom = idList(entry.allowFrom, `${field}.allowFrom`);
+  if (allowFrom.length === 0) throw new Error(`${platform} route needs allowFrom (${field})`);
+
+  const activation = entry.activation ?? "mention";
+  if (activation !== "mention" && activation !== "always") {
+    throw new Error(`${field}.activation must be mention or always`);
+  }
+
+  const mentionPatterns = entry.mentionPatterns === undefined ? [] : entry.mentionPatterns;
+  if (!Array.isArray(mentionPatterns) || !mentionPatterns.every((item) => typeof item === "string")) {
+    throw new Error(`${field}.mentionPatterns must be an array of strings`);
+  }
+  mentionPatterns.forEach((pattern, patternIndex) => {
+    try {
+      new RegExp(pattern);
+    } catch {
+      throw new Error(`${field}.mentionPatterns[${patternIndex}] is not a valid regular expression`);
+    }
+  });
+
+  return {
+    platform,
+    chat: idString(entry.chat, `${field}.chat`),
+    thread,
+    target,
+    scope,
+    allowFrom,
+    activation,
+    mentionPatterns: mentionPatterns as string[],
+    historyLimit: positiveInt(entry.historyLimit, DEFAULT_HISTORY_LIMIT, `${field}.historyLimit`),
+    maxInjectChars: positiveInt(entry.maxInjectChars, DEFAULT_MAX_INJECT_CHARS, `${field}.maxInjectChars`),
+  };
+}
+
+/**
+ * Validate the `notifications.reply.routes` array of .omc-config.json. Throws on the first invalid route, so a
+ * misconfigured route never runs with a weaker check than the one written.
+ */
+export function parseReplyRoutes(raw: unknown): ReplyRoute[] {
+  if (raw === undefined || raw === null) return [];
+  if (!Array.isArray(raw)) throw new Error("notifications.reply.routes must be an array");
+  return raw.map((entry, index) => parseRoute(entry, index));
+}
+
+/** Key of the conversation a message belongs to, for the scope of its route. */
+export function conversationKey(message: InboundMessage, scope: ReplyRoute["scope"]): string {
+  let key = `${message.platform}:${message.chat}`;
+  if (scope !== "chat" && message.thread !== undefined) key += `:thread:${message.thread}`;
+  if (scope === "sender") key += `:sender:${message.senderId}`;
+  return key;
+}
+
+/**
+ * The first route that covers the message: same platform and chat, same thread when the route names one, and the
+ * sender is in its allowFrom. `paneOfSession` resolves a session target to the pane of its latest registry entry.
+ * Returns null when no route covers the message, which leaves the message to the reply path.
+ */
+export function resolveRoute(
+  message: InboundMessage,
+  routes: readonly ReplyRoute[],
+  paneOfSession: (sessionId: string) => string | undefined,
+): RouteMatch | null {
+  for (const route of routes) {
+    if (route.platform !== message.platform || route.chat !== message.chat) continue;
+    if (route.thread !== undefined && route.thread !== message.thread) continue;
+    if (!route.allowFrom.includes(message.senderId)) continue;
+
+    const paneId = route.target.pane ?? paneOfSession(route.target.session ?? "");
+    if (!paneId) continue;
+    return { route, key: conversationKey(message, route.scope), paneId };
+  }
+  return null;
+}
