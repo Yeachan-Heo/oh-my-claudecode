@@ -1,0 +1,52 @@
+import { describe, it, expect, vi, afterEach } from 'vitest';
+import { existsSync, mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+vi.mock('../../../team/cli-detection.js', async (importOriginal) => ({
+  ...await importOriginal<typeof import('../../../team/cli-detection.js')>(),
+  resolvePreflightBinaryPath: (agentType: string) => ({ path: `/fake/bin/${agentType}` }),
+}));
+
+import { parseTeamArgs, teamCommand } from '../team.js';
+
+afterEach(() => {
+  vi.restoreAllMocks();
+});
+
+describe('parseTeamArgs --dry-run', () => {
+  it('sets dryRun only when the flag is present', () => {
+    expect(parseTeamArgs(['2:codex:executor', '--dry-run', '--task', 'fix sql migration']).dryRun).toBe(true);
+    expect(parseTeamArgs(['2:codex:executor', '--task', 'fix sql migration']).dryRun).toBe(false);
+  });
+});
+
+describe('omc team --dry-run', () => {
+  it('prints the launch plan as JSON without starting workers or writing team state', async () => {
+    const cwd = mkdtempSync(join(tmpdir(), 'omc-team-dry-run-'));
+    vi.spyOn(process, 'cwd').mockReturnValue(cwd);
+    const logs: string[] = [];
+    vi.spyOn(console, 'log').mockImplementation((...args: unknown[]) => {
+      logs.push(args.map(String).join(' '));
+    });
+
+    await teamCommand(['2:codex:executor', '--dry-run', '--json', '--task', 'fix sql migration']);
+
+    const preview = JSON.parse(logs.join('\n'));
+    expect(preview.configured_agents).toHaveLength(2);
+    expect(preview.configured_agents[0]).toMatchObject({
+      worker: 'worker-1',
+      agent_type: 'codex',
+      role: 'executor',
+      binary_path: '/fake/bin/codex',
+      binary_error: null,
+    });
+    expect(preview.launch_preview).toEqual({
+      process_started: false,
+      tmux_session_created: false,
+      state_written: false,
+      provider_called: false,
+    });
+    expect(existsSync(join(cwd, '.omc'))).toBe(false);
+  });
+});
