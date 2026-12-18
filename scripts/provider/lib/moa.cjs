@@ -5,6 +5,8 @@
 // and the listing; the proxy owns the requests. Idea from the MIT-licensed Hermes Agent documentation
 // (hermes-agent/apps/docs/content/en/user-guide/features/mixture-of-agents.md); no code was copied.
 
+const { createHash } = require('node:crypto');
+
 const PRESET_NAME = /^[a-z0-9-]+$/;
 const FANOUT_EVERY = /^every_n:[1-9][0-9]*$/;
 const SECTION_KEYS = ['default_preset', 'presets'];
@@ -108,4 +110,129 @@ function describePresets(profile, env = process.env) {
   };
 }
 
-module.exports = { normalizeMoa, describePresets };
+// --- requests ---------------------------------------------------------------------------------------
+
+const MODEL_PREFIX = 'claude-moa-';
+const ADVICE_CACHE_SIZE = 32;
+
+// Preset name of a request model id, or null when the model is not a mixture-of-agents id.
+function presetOfModel(model) {
+  if (typeof model !== 'string' || !model.startsWith(MODEL_PREFIX)) return null;
+  return model.slice(MODEL_PREFIX.length);
+}
+
+const isToolResultMessage = (message) => Array.isArray(message.content) && message.content.some((block) => block && block.type === 'tool_result');
+
+// Text of a message content: a string as it is, or the text blocks joined by a line break.
+function textOf(content) {
+  if (typeof content === 'string') return content;
+  if (!Array.isArray(content)) return '';
+  return content.filter((block) => block && block.type === 'text' && typeof block.text === 'string').map((block) => block.text).join('\n');
+}
+
+// Key of the turn a request belongs to: a hash of the text of its opening user message (a user message without
+// tool_result) and the number of user turns up to it. Tool iterations of one turn share the key. Null without a user turn.
+function turnKeyOf(messages) {
+  let turns = 0;
+  let opening = null;
+  for (const message of messages) {
+    if (message.role !== 'user' || isToolResultMessage(message)) continue;
+    turns++;
+    opening = message;
+  }
+  if (opening === null) return null;
+  const digest = createHash('sha256').update(textOf(opening.content)).digest('hex');
+  return `${digest}:${turns}`;
+}
+
+const lastUserIsToolResult = (messages) => {
+  const last = messages.filter((message) => message.role === 'user').at(-1);
+  return last !== undefined && isToolResultMessage(last);
+};
+
+// Whether this request runs the reference models. `count` is the number of requests of the turn, this one included.
+function runsReferences(fanout, count, messages) {
+  if (fanout === 'per_iteration') return true;
+  if (fanout.startsWith('every_n:')) return (count - 1) % Number(fanout.slice('every_n:'.length)) === 0;
+  return !lastUserIsToolResult(messages); // user_turn
+}
+
+// Body of a reference call: user and assistant messages reduced to their text, no tools, no system, not streamed.
+function referenceBody(body, reference, temperature) {
+  const messages = [];
+  for (const message of body.messages ?? []) {
+    if (message.role !== 'user' && message.role !== 'assistant') continue;
+    const text = textOf(message.content);
+    if (text !== '') messages.push({ role: message.role, content: text });
+  }
+  const out = { model: reference.model, max_tokens: body.max_tokens, messages, stream: false };
+  if (temperature !== null) out.temperature = temperature;
+  return out;
+}
+
+// Body of the aggregator call: the client request with the model replaced and the advice block appended as the last block
+// of the last user message. Other fields, system and earlier messages stay as the client sent them, so the prompt cache prefix holds.
+function aggregatorBody(body, preset, advice) {
+  const out = { ...body, model: preset.aggregator.model };
+  if (preset.aggregator_temperature !== null) out.temperature = preset.aggregator_temperature;
+  const index = (body.messages ?? []).map((message) => message.role).lastIndexOf('user');
+  if (advice !== null && index >= 0) {
+    const messages = body.messages.slice();
+    const message = messages[index];
+    const blocks = typeof message.content === 'string' ? [{ type: 'text', text: message.content }] : [...message.content];
+    messages[index] = { ...message, content: [...blocks, { type: 'text', text: advice }] };
+    out.messages = messages;
+  }
+  return out;
+}
+
+// The advice block: the answers of the reference models that succeeded, in preset order.
+function adviceBlock(answers) {
+  const parts = answers.map((answer) => `[${answer.model}]\n${answer.text}`);
+  return `<moa-advice>\nAnswers of reference models to the same request. Weigh them, then answer yourself and call tools as needed.\n\n${parts.join('\n\n')}\n</moa-advice>`;
+}
+
+// Advice of recent turns, keyed by turn key. Least recently used entries leave first.
+class AdviceCache {
+  constructor(size = ADVICE_CACHE_SIZE) {
+    this.size = size;
+    this.map = new Map();
+  }
+
+  get(key) {
+    if (!this.map.has(key)) return undefined;
+    const value = this.map.get(key);
+    this.map.delete(key);
+    this.map.set(key, value);
+    return value;
+  }
+
+  set(key, value) {
+    this.map.delete(key);
+    this.map.set(key, value);
+    if (this.map.size > this.size) this.map.delete(this.map.keys().next().value);
+  }
+}
+
+// Model list entries of the enabled presets, appended to the upstream list.
+function presetModels(profile) {
+  return Object.entries(profile.moa.presets).filter(([, preset]) => preset.enabled).map(([name, preset]) => ({
+    id: `${MODEL_PREFIX}${name}`,
+    display_name: `MoA ${name}`,
+    description: `Mixture of agents: ${preset.reference_models.length} reference model(s) advise, ${preset.aggregator.model} answers.`,
+  }));
+}
+
+module.exports = {
+  normalizeMoa,
+  describePresets,
+  presetOfModel,
+  textOf,
+  turnKeyOf,
+  runsReferences,
+  referenceBody,
+  aggregatorBody,
+  adviceBlock,
+  AdviceCache,
+  presetModels,
+};

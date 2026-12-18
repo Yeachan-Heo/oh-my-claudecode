@@ -59,6 +59,7 @@ const require = createRequire(import.meta.url);
 const { mask } = require('./lib/redact.cjs');
 const { ProfileError, accountsOf, loadProfile, stateDirOf, expandHome, LOOPBACK_HOSTS } = require('./lib/profile.cjs');
 const proxyState = require('./lib/proxy-state.cjs');
+const moa = require('./lib/moa.cjs');
 
 const SELF = fileURLToPath(import.meta.url);
 
@@ -323,6 +324,33 @@ function resolveStateDir(parsed, env, profile) {
   throw new OptionError('no state directory: use --profile, --state-dir or OMC_PROVIDER_PROXY_DIR');
 }
 
+function keySourcesOf(profile) {
+  const key = accountsOf(profile)[0].key;
+  return { command: key.command ?? null, file: key.file ?? null, env: key.env ?? null };
+}
+
+// Upstream and key of every profile that a mixture-of-agents reference names. Read only with OMC_MOA=1.
+function resolveMoaTargets(profile, env) {
+  const targets = new Map();
+  if (!profile || env.OMC_MOA !== '1') return targets;
+  for (const preset of Object.values(profile.moa.presets)) {
+    for (const slot of preset.reference_models) {
+      if (!slot.profile || targets.has(slot.profile)) continue;
+      let other;
+      try {
+        other = loadProfile(env, { name: slot.profile }).profile;
+      } catch (error) {
+        if (error instanceof ProfileError) throw new OptionError(error.message);
+        throw error;
+      }
+      const key = obtainKey(keySourcesOf(other), env);
+      if (key.error) throw new OptionError(`moa reference profile "${slot.profile}": ${key.error}`);
+      targets.set(slot.profile, { upstream: parseUpstream(other.baseUrl), key: key.key });
+    }
+  }
+  return targets;
+}
+
 // Complete server options. Layers: command line, environment, profile, defaults.
 function resolveOptions(parsed, env) {
   const profile = loadProfileOption(parsed, env);
@@ -400,6 +428,8 @@ function resolveOptions(parsed, env) {
   opts.clientTokenFile = nonEmpty(parsed.flags.clientTokenFile);
   const recordHeaders = nonEmpty(parsed.flags.recordHeadersFile) ?? nonEmpty(env[`${ENV_PREFIX}RECORD_HEADERS_FILE`]);
   opts.recordHeadersFile = recordHeaders ? resolve(expandHome(recordHeaders)) : null;
+  opts.moaEnabled = env.OMC_MOA === '1';
+  opts.moaTargets = resolveMoaTargets(profile, env);
   return opts;
 }
 
@@ -746,7 +776,7 @@ function startServer(opts, key, clientToken, onReady) {
   const secrets = [key, clientToken];
   const logger = createLogger(stateDir, opts.logMaxBytes, secrets);
   const gate = createGate(opts.maxConcurrency);
-  const counters = { total_requests: 0, retry_attempts: 0, retry_successes: 0, rate_limit_429: 0 };
+  const counters = { total_requests: 0, retry_attempts: 0, retry_successes: 0, rate_limit_429: 0, moa_reference_calls: 0, moa_degraded: 0 };
   const startedAt = new Date();
   let port = 0;
   let inflight = 0;
@@ -763,6 +793,8 @@ function startServer(opts, key, clientToken, onReady) {
     retry_attempts: counters.retry_attempts,
     retry_successes: counters.retry_successes,
     rate_limit_429: counters.rate_limit_429,
+    moa_reference_calls: counters.moa_reference_calls,
+    moa_degraded: counters.moa_degraded,
   });
   const writeCounters = () => {
     try {
@@ -796,6 +828,91 @@ function startServer(opts, key, clientToken, onReady) {
       if (inflight === 0 && gate.queued === 0) void shutdown('idle');
       else armIdle();
     }, opts.idleTimeoutSeconds * 1000);
+  }
+
+  // Mixture of agents. A claude-moa-<preset> request asks the reference models (text only, no tools, no system) and gives
+  // their answers to the aggregator as one advice block. Only the aggregator's request goes on to the upstream as the client's request.
+  const advice = new moa.AdviceCache();
+
+  // One reference call with no retry. Returns the answer text, or null with the reason; a failed reference is left out.
+  async function askReference(req, body, slot, target, signal) {
+    const ctx = { upstream: target.upstream, opts, path: `${target.upstream.basePath}/v1/messages`, method: 'POST' };
+    const payload = Buffer.from(JSON.stringify(body));
+    const headers = buildUpstreamHeaders(req.headers, target.upstream.url.host, target.key, payload.length, 'POST');
+    const result = await attemptOnce(ctx, headers, payload, signal);
+    if (!result.res) return { model: slot.model, text: null, reason: result.failure ?? 'aborted' };
+    const res = result.res;
+    const read = await readHeld(res, opts.maxBufferedBodyBytes, opts.responseHeaderTimeoutMs);
+    if (!read.complete) {
+      res.destroy();
+      return { model: slot.model, text: null, reason: 'body not read' };
+    }
+    if (res.statusCode !== 200) return { model: slot.model, text: null, reason: `status ${res.statusCode}` };
+    let text = '';
+    try {
+      const json = JSON.parse(decodeBody(Buffer.concat(read.chunks), res.headers['content-encoding']) ?? '');
+      text = moa.textOf(json.content);
+    } catch { /* an unreadable answer is left out below */ }
+    return text === '' ? { model: slot.model, text: null, reason: 'no text answer' } : { model: slot.model, text };
+  }
+
+  // Runs the references of a preset in parallel. Returns the advice block, or null when no reference answered.
+  async function referenceAdvice(req, parsed, preset, signal) {
+    const calls = preset.reference_models.map((slot) => {
+      const target = slot.profile ? opts.moaTargets.get(slot.profile) : { upstream: opts.upstream, key };
+      return askReference(req, moa.referenceBody(parsed, slot, preset.reference_temperature), slot, target, signal);
+    });
+    const outcomes = await Promise.all(calls);
+    counters.moa_reference_calls += outcomes.length;
+    for (const outcome of outcomes) {
+      if (outcome.text === null) logger.line(`moa reference ${outcome.model} left out: ${outcome.reason}`);
+    }
+    if (outcomes.some((outcome) => outcome.text === null)) counters.moa_degraded++;
+    const answers = outcomes.filter((outcome) => outcome.text !== null);
+    return answers.length > 0 ? moa.adviceBlock(answers) : null;
+  }
+
+  // The body to send for a claude-moa-<preset> request: the aggregator's body, or an error answer for the client.
+  // Requests for other models return null and go on unchanged.
+  async function prepareMoa(req, raw, signal) {
+    if (raw.indexOf('claude-moa-') === -1) return null;
+    let parsed = null;
+    try {
+      parsed = JSON.parse(raw.toString('utf8'));
+    } catch {
+      return null;
+    }
+    const name = moa.presetOfModel(parsed && parsed.model);
+    if (name === null) return null;
+    if (!opts.moaEnabled) return { status: 400, message: 'claude-moa-* models need OMC_MOA=1 on the provider proxy' };
+    const preset = opts.profile && Object.hasOwn(opts.profile.moa.presets, name) ? opts.profile.moa.presets[name] : null;
+    if (preset === null || !preset.enabled) return { status: 400, message: `no enabled mixture-of-agents preset named ${name}` };
+    const messages = Array.isArray(parsed.messages) ? parsed.messages : [];
+    const turn = moa.turnKeyOf(messages);
+    const entry = (turn === null ? null : advice.get(turn)) ?? { count: 0, block: null };
+    entry.count++;
+    if (turn !== null) {
+      if (moa.runsReferences(preset.fanout, entry.count, messages)) entry.block = await referenceAdvice(req, parsed, preset, signal);
+      advice.set(turn, entry);
+    }
+    return { body: Buffer.from(JSON.stringify(moa.aggregatorBody(parsed, preset, entry.block))) };
+  }
+
+  // The model list of the upstream. An empty list when the upstream fails, so the presets are still offered.
+  async function upstreamModelList(ctx, headers, signal) {
+    const result = await attemptOnce(ctx, headers, Buffer.alloc(0), signal);
+    if (!result.res) return [];
+    const read = await readHeld(result.res, opts.maxBufferedBodyBytes, opts.responseHeaderTimeoutMs);
+    if (result.res.statusCode !== 200 || !read.complete) {
+      result.res.destroy();
+      return [];
+    }
+    try {
+      const json = JSON.parse(decodeBody(Buffer.concat(read.chunks), result.res.headers['content-encoding']) ?? '');
+      return Array.isArray(json.data) ? json.data : [];
+    } catch {
+      return [];
+    }
   }
 
   const allowedHosts = () => new Set([`127.0.0.1:${port}`, `localhost:${port}`, `[::1]:${port}`]);
@@ -864,13 +981,32 @@ function startServer(opts, key, clientToken, onReady) {
       // Per-request context: the path and method must travel with this request alone, because a
       // retry resumes after a sleep while other requests run through the same handler.
       const ctx = { upstream: opts.upstream, opts, path: opts.upstream.basePath + target, method: req.method };
-      const headers = buildUpstreamHeaders(req.headers, opts.upstream.url.host, key, body.body.length, req.method);
+      if (opts.moaEnabled && opts.profile && req.method === 'GET' && requestPath === '/v1/models') {
+        const headers = buildUpstreamHeaders(req.headers, opts.upstream.url.host, key, 0, req.method);
+        status = 200;
+        sendJson(res, 200, { data: [...await upstreamModelList(ctx, headers, abort.signal), ...moa.presetModels(opts.profile)] });
+        return;
+      }
+      let upstreamBody = body.body;
+      let headers = buildUpstreamHeaders(req.headers, opts.upstream.url.host, key, body.body.length, req.method);
+      if (req.method === 'POST' && requestPath === '/v1/messages') {
+        const prepared = await prepareMoa(req, body.body, abort.signal);
+        if (prepared && prepared.status) {
+          status = prepared.status;
+          sendJson(res, prepared.status, errorBody(prepared.message));
+          return;
+        }
+        if (prepared) {
+          upstreamBody = prepared.body;
+          headers = buildUpstreamHeaders(req.headers, opts.upstream.url.host, key, upstreamBody.length, req.method);
+        }
+      }
 
       let retries = 0;
       let wasRetried = false;
       for (;;) {
         attempts++;
-        const result = await attemptOnce(ctx, headers, body.body, abort.signal);
+        const result = await attemptOnce(ctx, headers, upstreamBody, abort.signal);
         if (result.aborted) return;
 
         let held = null;
