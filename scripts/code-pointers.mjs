@@ -1,18 +1,46 @@
 #!/usr/bin/env node
 
 /**
- * Code pointers hook (UserPromptSubmit). With OMC_CODE_POINTERS=1 the index pointers of a task prompt go into the
- * context as additionalContext. The block comes from dist/lib/code-index/pointers.js and is bounded to 2.5 s; any
- * failure, a prompt without a block, or the switch off gives no block, and the prompt goes on unchanged.
+ * Code pointers hook. With OMC_CODE_POINTERS=1, UserPromptSubmit adds the index pointers of a task prompt to the context as
+ * additionalContext. With OMC_CODE_POINTERS_AGENTS=1, PreToolUse on the Agent and Task tools adds the same block to the
+ * subagent prompt through updatedInput, which replaces the whole tool input: the other fields are copied back unchanged.
+ * The block comes from dist/lib/code-index/pointers.js and is bounded to 2.5 s; any failure, no block, or a switch that is
+ * off leaves the prompt unchanged.
  */
 
 import { readStdin } from './lib/stdin.mjs';
 
 const SILENT = { continue: true, suppressOutput: true };
+const SUBAGENT_TOOLS = new Set(['Agent', 'Task']);
 
 const skipHooks = (process.env.OMC_SKIP_HOOKS || '').split(',').map((token) => token.trim());
 const isDisabled =
   process.env.DISABLE_OMC === '1' || process.env.DISABLE_OMC === 'true' || skipHooks.includes('code-pointers');
+
+async function promptOutput(pointers, payload) {
+  if (!pointers.codePointersEnabled()) return SILENT;
+  const block = await pointers.pointerBlockWithin(payload.cwd || process.cwd(), String(payload.prompt ?? ''));
+  if (block === '') return SILENT;
+  return { continue: true, hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext: block } };
+}
+
+async function subagentOutput(pointers, payload) {
+  const toolInput = payload.tool_input ?? {};
+  if (!pointers.codePointersAgentsEnabled() || !SUBAGENT_TOOLS.has(payload.tool_name)) return SILENT;
+  const prompt = typeof toolInput.prompt === 'string' ? toolInput.prompt : '';
+  if (prompt === '') return SILENT;
+  const block = await pointers.pointerBlockWithin(payload.cwd || process.cwd(), prompt);
+  if (block === '') return SILENT;
+  return {
+    continue: true,
+    hookSpecificOutput: {
+      hookEventName: 'PreToolUse',
+      permissionDecision: 'allow',
+      permissionDecisionReason: 'Index pointers added to the subagent prompt.',
+      updatedInput: { ...toolInput, prompt: `${prompt}\n\n${block}` },
+    },
+  };
+}
 
 async function main() {
   if (isDisabled) return SILENT;
@@ -23,13 +51,9 @@ async function main() {
     return SILENT;
   }
   const pointers = await import('../dist/lib/code-index/pointers.js');
-  if (payload.hook_event_name !== 'UserPromptSubmit' || !pointers.codePointersEnabled()) return SILENT;
-  const block = await pointers.pointerBlockWithin(payload.cwd || process.cwd(), String(payload.prompt ?? ''));
-  if (block === '') return SILENT;
-  return {
-    continue: true,
-    hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext: block },
-  };
+  if (payload.hook_event_name === 'UserPromptSubmit') return promptOutput(pointers, payload);
+  if (payload.hook_event_name === 'PreToolUse') return subagentOutput(pointers, payload);
+  return SILENT;
 }
 
 main().then(

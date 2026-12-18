@@ -62,6 +62,14 @@
       "class": "public"
     },
     {
+      "name": "OMC_CODE_POINTERS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_CODE_POINTERS_AGENTS",
+      "class": "public"
+    },
+    {
       "name": "OMC_CONFIG_PATH",
       "class": "internal"
     },
