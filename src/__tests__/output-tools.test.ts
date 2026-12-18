@@ -9,7 +9,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { add, closeStore, openStore } from '../../scripts/lib/fts-store.mjs';
-import { compressedMarker } from '../../scripts/lib/tool-output-compress.mjs';
+import { compressedMarker } from '../../scripts/lib/tool-output-cut.mjs';
 // @ts-expect-error Standalone hook runtime source is intentionally JavaScript-only.
 import { composeToolOutput } from '../../scripts/post-tool-verifier.mjs';
 import { buildAllTools, getEnabledTools, type ToolDef } from '../mcp/tool-registry.js';

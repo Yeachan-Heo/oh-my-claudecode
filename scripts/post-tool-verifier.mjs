@@ -27,7 +27,8 @@ import { JEV_POINTS } from './lib/jev-points.mjs';
 import { loadContextText } from './lib/context-text-loader.mjs';
 import { maskHighConfidenceSecrets } from './lib/jev-mask.mjs';
 import { NO_REPLACE, REDACT_BUDGET_MS, appendRedactRows, redactToolResponse } from './lib/tool-output-redact.mjs';
-import { compressToolOutput, compressedMarker, indexOriginal, storeOriginal } from './lib/tool-output-compress.mjs';
+import { compressToolOutput, indexOriginal, storeOriginal } from './lib/tool-output-compress.mjs';
+import { compressedMarker } from './lib/tool-output-cut.mjs';
 import { appendSavingsRows, savingsLogPath } from './lib/compress-savings-log.mjs';
 import { appendToolResponseProbe } from './lib/tool-response-probe.mjs';
 
