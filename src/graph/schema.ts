@@ -12,6 +12,7 @@
 
 import { z } from "zod";
 
+import { WHEN_MAX_LENGTH } from "./when.js";
 import type {
   GraphApprovalDecision,
   GraphDescriptor,
@@ -55,6 +56,9 @@ const executableNodeBase = {
   timeout_ms: z.number().int().min(100).max(86_400_000),
   max_attempts: z.number().int().min(1).max(20),
   effect_policy: graphEffectPolicySchema,
+  when: z.string().min(1).max(WHEN_MAX_LENGTH).optional(),
+  on_unavailable: z.enum(["run", "skip"]).optional(),
+  skip_route: idSchema.optional(),
 };
 
 export const graphAgentNodeSchema = z
