@@ -16,7 +16,8 @@ export type NotificationEvent =
   | "session-idle"
   | "ask-user-question"
   | "agent-call"
-  | "approval-request";
+  | "approval-request"
+  | "agent-stuck";
 
 /** Supported notification platforms */
 export type NotificationPlatform =
@@ -165,6 +166,8 @@ export interface NotificationConfig {
     "ask-user-question"?: EventNotificationConfig;
     "agent-call"?: EventNotificationConfig;
     "approval-request"?: EventNotificationConfig;
+    /** Sent only when explicitly enabled: a report_stuck call (OMC_REPORT_STUCK=1). */
+    "agent-stuck"?: EventNotificationConfig;
   };
 }
 
@@ -225,6 +228,8 @@ export interface NotificationPayload {
   agentName?: string;
   /** Agent type for agent-call events (e.g., "oh-my-claudecode:executor") */
   agentType?: string;
+  /** Category and detail of an agent-stuck event (report_stuck) */
+  stuckReport?: { category: string; detail: string };
   /** Captured tmux pane content (last N lines) */
   tmuxTail?: string;
   /** Max meaningful lines to display from tmux tail */

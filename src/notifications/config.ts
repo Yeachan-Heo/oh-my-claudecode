@@ -419,6 +419,8 @@ const SESSION_EVENTS: ReadonlySet<NotificationEvent> = new Set([
   // Approval requests gate a blocked pipeline; like ask-user-question they
   // must never be silently dropped by a coarse verbosity setting.
   "approval-request",
+  // Like approval requests: sent only when the agent-stuck event is explicitly enabled, so it is never dropped by verbosity.
+  "agent-stuck",
 ]);
 
 /**

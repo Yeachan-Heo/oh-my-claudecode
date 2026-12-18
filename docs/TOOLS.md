@@ -814,6 +814,8 @@ An agent that is blocked and cannot make progress on its own calls `report_stuck
 
 Takes `category` (`looping`, `cannot_do_request`, `invalid_tool_or_credential`, `missing_context`, `repeated_tool_failure` or `task_failure`) and an optional `detail`: one factual sentence, cut to 300 characters at a word boundary. Answers `Recorded.` and appends one row to `<state root>/state/sessions/<session id>/stuck-reports.jsonl`. The session id comes from `OMC_SESSION_ID`; without it the call fails. The report never changes the work or a decision.
 
+The owner is notified only when the `agent-stuck` event is enabled under `events` in the notification config (`{"events": {"agent-stuck": {"enabled": true}}}`); an enabled platform alone does not send it. The event is sent at every verbosity level, because it is explicit.
+
 ```
 report_stuck(category="looping", detail="The same grep ran three times with no new result.")
 ```

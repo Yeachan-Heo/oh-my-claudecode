@@ -199,6 +199,10 @@ export async function notify(
       incompleteTasks: data.incompleteTasks,
       agentName: data.agentName,
       agentType: data.agentType,
+      // The detail is text written by the agent and leaves the machine: redact it like the other texts.
+      stuckReport: data.stuckReport
+        ? { category: data.stuckReport.category, detail: redactTokens(data.stuckReport.detail) }
+        : undefined,
       replyChannel: data.replyChannel ?? process.env.OPENCLAW_REPLY_CHANNEL ?? undefined,
       replyTarget: data.replyTarget ?? process.env.OPENCLAW_REPLY_TARGET ?? undefined,
       replyThread: data.replyThread ?? process.env.OPENCLAW_REPLY_THREAD ?? undefined,

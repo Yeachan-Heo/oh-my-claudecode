@@ -57,17 +57,26 @@ export const stuckReportTool = {
     if (!parsed.success) return fail(`category: one of ${STUCK_CATEGORIES.join(', ')}.`);
     const sessionId = resolveSessionId({ context: 'cli' });
     if (!sessionId) return fail('Not recorded: no session id. Set OMC_SESSION_ID.');
+    const { category } = parsed.data;
+    const detail = cutStuckDetail(parsed.data.detail ?? '');
     try {
       const dir = getSessionStateDir(sessionId);
       mkdirSync(dir, { recursive: true });
-      const row = {
-        ts: new Date().toISOString(),
-        category: parsed.data.category,
-        detail: cutStuckDetail(parsed.data.detail ?? ''),
-      };
+      const row = { ts: new Date().toISOString(), category, detail };
       appendFileSync(join(dir, 'stuck-reports.jsonl'), `${JSON.stringify(row)}\n`);
     } catch (error) {
       return fail(`Not recorded: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    // The owner hears about the report only when the agent-stuck event is enabled explicitly in the notification config.
+    // The report is already recorded, so a notification failure never changes the answer.
+    try {
+      const { getNotificationConfig } = await import('../notifications/config.js');
+      if (getNotificationConfig()?.events?.['agent-stuck']?.enabled === true) {
+        const { notify } = await import('../notifications/index.js');
+        await notify('agent-stuck', { sessionId, stuckReport: { category, detail } });
+      }
+    } catch {
+      // fail-open: see above
     }
     return { content: [{ type: 'text' as const, text: 'Recorded.' }] };
   },

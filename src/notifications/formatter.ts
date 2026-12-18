@@ -425,6 +425,26 @@ export function formatApprovalRequest(payload: NotificationPayload): string {
 }
 
 /**
+ * Format agent-stuck notification message.
+ * Sent when an agent reports with report_stuck and the agent-stuck event is enabled.
+ */
+export function formatAgentStuck(payload: NotificationPayload): string {
+  const lines = [`# Agent Stuck`, ""];
+
+  if (payload.stuckReport) {
+    lines.push(`**Category:** \`${payload.stuckReport.category}\``);
+    if (payload.stuckReport.detail) {
+      lines.push(`**Detail:** ${payload.stuckReport.detail}`);
+    }
+    lines.push("");
+  }
+
+  lines.push(buildFooter(payload, true));
+
+  return lines.join("\n");
+}
+
+/**
  * Format ask-user-question notification message.
  * Notifies the user that Claude is waiting for input.
  */
@@ -480,6 +500,8 @@ export function formatNotification(payload: NotificationPayload): string {
       return formatApprovalRequest(payload);
     case "agent-call":
       return formatAgentCall(payload);
+    case "agent-stuck":
+      return formatAgentStuck(payload);
     default:
       return payload.message || `Event: ${payload.event}`;
   }
