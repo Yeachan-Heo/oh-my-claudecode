@@ -3,6 +3,7 @@ import { startSession, stopSession } from './start.js';
 import { readEvents, watchEvents } from './events.js';
 import { readTail, readTurn, registerSession, sendPrompt, waitTurn } from './turns.js';
 import { decidePermission, listPermissionRequests, listQuestions, submitAnswer } from './gates.js';
+import { readArtifacts, reportStatus } from './artifacts.js';
 import { isCoordinatorKey } from '../../scripts/lib/coordinator-events.mjs';
 import { CoordinatorError, failResult, failureFrom, okResult, type CoordinatorResult } from './envelope.js';
 import { findEntry, readRegistry, type RegistryEntry } from './registry.js';
@@ -281,6 +282,24 @@ const SPECS: Record<string, ToolSpec> = {
       },
     },
     handler: (args) => decidePermission(args),
+  },
+  read_artifacts: {
+    kind: 'read',
+    definition: {
+      name: 'omc_coordinator_read_artifacts',
+      description: 'List the artifacts and plans of a session (no path), or read one file under artifacts or plans (path, relative, at most 256 KiB).',
+      inputSchema: { type: 'object', properties: { session: SESSION_PROP, path: { type: 'string', description: 'For example plans/plan.md' } }, required: ['session'] },
+    },
+    handler: (args) => readArtifacts(requireString(args, 'session'), typeof args.path === 'string' ? args.path : undefined),
+  },
+  report_status: {
+    kind: 'change',
+    definition: {
+      name: 'omc_coordinator_report_status',
+      description: 'Write a status note from the controller into the session event log.',
+      inputSchema: { type: 'object', properties: { session: SESSION_PROP, note: { type: 'string' } }, required: ['session', 'note'] },
+    },
+    handler: (args) => reportStatus(requireString(args, 'session'), args.note),
   },
 };
 
