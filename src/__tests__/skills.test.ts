@@ -196,6 +196,7 @@ describe('Builtin Skills', () => {
         'sharpen',
         'stacked-delivery',
         'statechart',
+        'stuck',
         'show-me-your-work',
         'skill',
         'skillify',
@@ -1057,7 +1058,8 @@ describe('Builtin Skills', () => {
       expect(names).toContain('verify');
       expect(names).toContain('debug');
       expect(names).toContain('skillify');
-      expect(names).not.toContain('stuck');
+      // stuck is an ungated manual skill: every user sees it, ant or not.
+      expect(names).toContain('stuck');
       expect(names).not.toContain('lorem-ipsum');
     });
   });
