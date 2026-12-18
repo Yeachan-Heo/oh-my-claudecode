@@ -2,7 +2,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import type { Notification } from '@modelcontextprotocol/sdk/types.js';
 import { request as httpRequest } from 'node:http';
-import { createServer, type AddressInfo } from 'node:net';
+import { connect, createServer, type AddressInfo } from 'node:net';
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -46,6 +46,24 @@ function postNotification(port: number, id: string): Promise<number> {
     req.on('error', reject);
     req.end(body);
   });
+}
+
+/** The source starts its factory after the server connects, so the listener may bind a moment later. */
+async function waitForListener(port: number): Promise<void> {
+  const deadline = Date.now() + 3000;
+  for (;;) {
+    const open = await new Promise<boolean>((resolve) => {
+      const socket = connect({ host: '127.0.0.1', port });
+      socket.once('connect', () => {
+        socket.destroy();
+        resolve(true);
+      });
+      socket.once('error', () => resolve(false));
+    });
+    if (open) return;
+    if (Date.now() > deadline) throw new Error('the receiver did not listen');
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
 }
 
 async function waitFor(predicate: () => boolean, timeoutMs = 3000): Promise<void> {
@@ -123,6 +141,7 @@ describe('msgraph source, end to end on fakes', () => {
     runtime = startChannelSources(server, plan, { allowedSenders: new Set() });
 
     const port = Number(process.env.OMC_MSGRAPH_PORT);
+    await waitForListener(port);
     expect(await postNotification(port, 'note-1')).toBe(202);
     await waitFor(() => received.length === 1);
 
