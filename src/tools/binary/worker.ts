@@ -106,12 +106,16 @@ export class GhidraWorker {
     // A write to a worker that has exited fails here; its exit rejects the request, so the error is not raised again.
     child.stdin.on('error', () => undefined);
     createInterface({ input: child.stdout }).on('line', (line) => this.onLine(child, line));
+    // A worker that was stopped on purpose is no longer this.child, so its late events fail nothing: the request in progress,
+    // if any, belongs to the worker that replaced it.
     child.on('error', (error) => {
-      if (this.child === child) this.child = null;
+      if (this.child !== child) return;
+      this.child = null;
       this.fail(new Error(`Ghidra worker could not start: ${error.message}`));
     });
     child.on('exit', (code, signal) => {
-      if (this.child === child) this.child = null;
+      if (this.child !== child) return;
+      this.child = null;
       this.fail(new Error(`Ghidra worker exited with code ${code ?? signal} before it returned a result`));
     });
     return child;
