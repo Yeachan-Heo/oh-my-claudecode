@@ -78,6 +78,11 @@ interface TelegramReply {
   description?: string;
 }
 
+/** Slack text with the characters its mrkdwn parser reads as markup or as a mention escaped. */
+export function slackEscape(text: string): string {
+  return text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+
 /** A Telegram destination for one chat. Drafts are sent silently; the chat is not pinged for each edit. */
 export function telegramDestination(config: { botToken: string; chatId: string }, http: HttpClient): ChannelDestination {
   const call = async (method: string, payload: Record<string, unknown>): Promise<unknown> => {
@@ -118,6 +123,80 @@ export function telegramDestination(config: { botToken: string; chatId: string }
     },
     async typing() {
       await call('sendChatAction', { chat_id: config.chatId, action: 'typing' });
+    },
+  };
+}
+
+/** A Discord destination for one channel. Mentions in the text never ping. */
+export function discordDestination(config: { botToken: string; channelId: string }, http: HttpClient): ChannelDestination {
+  const base = `https://discord.com/api/v10/channels/${config.channelId}`;
+  const send = async (method: HttpRequest['method'], url: string, payload?: Record<string, unknown>): Promise<HttpResponse> => {
+    const response = await http({
+      method,
+      url,
+      headers: { Authorization: `Bot ${config.botToken}`, 'Content-Type': 'application/json' },
+      body: payload === undefined ? undefined : JSON.stringify(payload),
+    });
+    if (response.status < 200 || response.status >= 300) throw new ChannelApiError(`discord ${method}: HTTP ${response.status}`);
+    return response;
+  };
+
+  return {
+    platform: 'discord-bot',
+    async sendText(text) {
+      const response = await send('POST', `${base}/messages`, { content: text, allowed_mentions: { parse: [] } });
+      return String((JSON.parse(response.body) as { id: string }).id);
+    },
+    async editText(messageId, text) {
+      await send('PATCH', `${base}/messages/${messageId}`, { content: text, allowed_mentions: { parse: [] } });
+    },
+    async deleteText(messageId) {
+      await send('DELETE', `${base}/messages/${messageId}`);
+    },
+    async typing() {
+      await send('POST', `${base}/typing`);
+    },
+  };
+}
+
+interface SlackReply {
+  ok?: boolean;
+  error?: string;
+  ts?: string;
+}
+
+/** A Slack destination for one channel. Slack has no typing action here, so none is sent. */
+export function slackDestination(config: { botToken: string; channelId: string }, http: HttpClient): ChannelDestination {
+  const call = async (method: string, payload: Record<string, unknown>): Promise<SlackReply> => {
+    const response = await http({
+      method: 'POST',
+      url: `https://slack.com/api/${method}`,
+      headers: { Authorization: `Bearer ${config.botToken}`, 'Content-Type': 'application/json; charset=utf-8' },
+      body: JSON.stringify(payload),
+    });
+    let reply: SlackReply;
+    try {
+      reply = JSON.parse(response.body) as SlackReply;
+    } catch {
+      throw new ChannelApiError(`slack ${method}: HTTP ${response.status}`);
+    }
+    if (response.status < 200 || response.status >= 300 || reply.ok !== true) {
+      throw new ChannelApiError(`slack ${method}: ${reply.error ?? `HTTP ${response.status}`}`);
+    }
+    return reply;
+  };
+
+  return {
+    platform: 'slack-bot',
+    async sendText(text) {
+      const reply = await call('chat.postMessage', { channel: config.channelId, text: slackEscape(text) });
+      return String(reply.ts);
+    },
+    async editText(messageId, text) {
+      await call('chat.update', { channel: config.channelId, ts: messageId, text: slackEscape(text) });
+    },
+    async deleteText(messageId) {
+      await call('chat.delete', { channel: config.channelId, ts: messageId });
     },
   };
 }

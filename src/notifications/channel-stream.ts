@@ -9,7 +9,14 @@
 import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, statSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { getGlobalOmcStateRoot } from '../utils/paths.js';
-import { type ChannelDestination, type ChannelPlatform, defaultChannelHttp, telegramDestination } from './channel-transports.js';
+import {
+  type ChannelDestination,
+  type ChannelPlatform,
+  defaultChannelHttp,
+  discordDestination,
+  slackDestination,
+  telegramDestination,
+} from './channel-transports.js';
 import { formatProgressDraft, type ProgressRow } from './progress-draft.js';
 import { registerMessage } from './session-registry.js';
 import { redactTokens } from './redact.js';
@@ -36,6 +43,10 @@ const FLAGS = ['progress', 'blocks', 'typing'];
 export interface ChannelStreamConfig {
   telegramBotToken?: string;
   telegramChatId?: string;
+  discordBotToken?: string;
+  discordChannelId?: string;
+  slackBotToken?: string;
+  slackChannelId?: string;
 }
 
 export interface ChannelStreamOptions {
@@ -359,6 +370,12 @@ export function createDaemonChannelStream(
   const destinations: ChannelDestination[] = [];
   if (config.telegramBotToken && config.telegramChatId) {
     destinations.push(telegramDestination({ botToken: config.telegramBotToken, chatId: config.telegramChatId }, defaultChannelHttp));
+  }
+  if (config.discordBotToken && config.discordChannelId) {
+    destinations.push(discordDestination({ botToken: config.discordBotToken, channelId: config.discordChannelId }, defaultChannelHttp));
+  }
+  if (config.slackBotToken && config.slackChannelId) {
+    destinations.push(slackDestination({ botToken: config.slackBotToken, channelId: config.slackChannelId }, defaultChannelHttp));
   }
   if (destinations.length === 0) return null;
   return new ChannelStream({
