@@ -23,6 +23,8 @@ import { resolveSessionStatePathsForHook } from './lib/state-root.mjs';
 
 const LINT_OUTPUT_LINES = 40;
 const CONTEXT_BYTES = 1800;
+const TEST_OUTPUT_LINES = 60;
+const TEST_REASON_BYTES = 6000;
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 
 function emit(output) {
@@ -129,6 +131,35 @@ async function postToolUse(data) {
   return emitContext(boundedBytes(text, CONTEXT_BYTES));
 }
 
+// The test step on Stop: one run of autoCheck.test after an edit since the last run. A failure blocks the Stop with the last
+// 60 lines of output, up to maxFixRounds times in a row; a passing run clears the count.
+async function stop(data) {
+  const cwd = data.cwd || process.cwd();
+  const statePath = await stateFileFor(cwd, data.session_id || data.sessionId || '');
+  const state = readState(statePath);
+  const config = readAutoCheckConfig(cwd);
+  if (!config.test || !state.dirty) return emitContinue();
+
+  state.dirty = false;
+  const run = runArgv(config.test, cwd, config.testTimeoutMs);
+  if (!run.failed) {
+    state.testFailures = 0;
+    writeState(statePath, state);
+    return emitContinue();
+  }
+
+  state.testFailures += 1;
+  writeState(statePath, state);
+  const rounds = state.testFailures;
+  if (rounds > config.maxFixRounds + 1) return emitContinue();
+  if (rounds === config.maxFixRounds + 1) {
+    emit({ continue: true, systemMessage: `[AUTO CHECK] The tests still fail after ${config.maxFixRounds} fix rounds; the fix rounds stop here, report the remaining failures.` });
+    return;
+  }
+  const reason = `[AUTO CHECK] The tests fail after your last edit (fix round ${rounds} of ${config.maxFixRounds}). Fix the failures below, then stop again.\n${lastLines(run.output, TEST_OUTPUT_LINES)}`;
+  emit({ decision: 'block', reason: boundedBytes(reason, TEST_REASON_BYTES) });
+}
+
 async function main() {
   if (process.env.OMC_AUTO_CHECK !== '1') {
     emit({ continue: true });
@@ -142,7 +173,8 @@ async function main() {
     } catch {
       return emitContinue();
     }
-    await postToolUse(data);
+    if (process.argv[2] === 'stop') await stop(data);
+    else await postToolUse(data);
   } catch {
     // A failing check never blocks the edit: the hook continues.
     emitContinue();

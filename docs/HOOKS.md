@@ -602,6 +602,28 @@ A test run is one runner command (`npm test`, `npx vitest`, `vitest`, `jest`, `p
 
 The model check (`OMC_TDD_GUARD_MODEL=1`) asks one claude call, with no tools and no user or project settings, whether the change implements more than the failing test requires, implements behaviour without a failing test, or adds more than one new test at once. It has a time limit of 20 seconds. Any failure, timeout or unclear answer lets the write through.
 
+#### Auto Check (`auto-check.mjs`)
+
+Opt-in lint and test loop, default off. With `OMC_AUTO_CHECK=1`, a `Write`, `Edit` or `MultiEdit` call runs the lint command of the edited file's extension after the edit (PostToolUse, timeout 30 s). The command runs without a shell, with the absolute file path in place of `{file}`. A failure gives the model the last 40 lines of its output, bounded to 1800 bytes, and asks for a fix. After `maxFixRounds` failures of one file, one note says that the fix rounds stop there; a passing run clears the count. Without a lint command for the extension, the hook reports the parse errors of the file (the line, and the function, method or class around it) when ast-grep loads.
+
+On Stop (timeout 130 s) the test command runs once if the session edited a file since its last run. A failure blocks the stop with the last 60 lines of output. This repeats at most `maxFixRounds` times in a row; a passing run clears the count.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `OMC_AUTO_CHECK` | unset (off) | Only `1` turns the hook on. With any other value the hook exits at once and starts no child process. |
+
+The settings are the `autoCheck` section of `.omc/config.json` in the project, or of the user config file in the Claude config directory; the first of the two files that exists and parses is used.
+
+| Key | Default | Description |
+|-----|---------|-------------|
+| `lint` | none | Object from file extension to argv, for example `{".ts": ["npx", "--no-install", "eslint", "{file}"]}`. |
+| `preset` | none | `eslint`, `golangci-lint`, `rubocop` or `ruff`: the lint command of that linter for its languages. An explicit `lint` entry for the same extension wins. |
+| `test` | none | argv of the test command run on Stop. |
+| `testTimeoutMs` | `120000` | Timeout of the test command in milliseconds; the value is capped at `120000`. |
+| `maxFixRounds` | `3` | Fix rounds per file for lint, and in a row for the test step. |
+
+The hook runs the commands you configure; it ships no linter or test runner of its own. Like every hook, it starts one Node process for each edit and each Stop, whatever the switch, and those processes count in the process budget of `hooks/hooks.json`.
+
 #### Team Runtime Variables
 
 One opt-in variable of the team runtime (`src/team/`). It leaves behavior unchanged when unset.
