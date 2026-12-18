@@ -6,11 +6,16 @@
  * Without a target a run stays local, as before. Everything here sits behind the switch.
  */
 import { execFileSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
 import { join, resolve } from "node:path";
 
 import { atomicWriteFileSync } from "../../lib/atomic-write.js";
-import { isContainerImageReference } from "../../team/container-launch.js";
+import {
+  buildContainerRemoveArgv,
+  buildContainerRunArgv,
+  isContainerImageReference,
+} from "../../team/container-launch.js";
 import { resolveRunDirHandle } from "./run-dir.js";
 
 export const GRAPH_TARGETS_SWITCH = "OMC_GRAPH_TARGETS";
@@ -202,4 +207,94 @@ export function prepareGraphTarget(options: PrepareGraphTargetOptions): Resolved
   }
 
   return { name: targetName, target, revision, workspace, archive };
+}
+
+/** Where the run workspace is mounted, or extracted, and where every command node starts. */
+export const CONTAINER_WORKDIR = "/work";
+
+/** Pod script: unpack the revision archive from stdin, then run the command with `sh -c`. */
+const KUBERNETES_SCRIPT = `mkdir -p ${CONTAINER_WORKDIR} && tar -x -C ${CONTAINER_WORKDIR} && cd ${CONTAINER_WORKDIR} && sh -c "$1"`;
+
+/** Deterministic-looking, unique name of one node attempt: docker container or Kubernetes pod. */
+export function graphNodeName(runId: string, nodeId: string): string {
+  const slug = (value: string): string => value.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
+  const head = `omc-graph-${slug(runId)}-${slug(nodeId)}`.slice(0, 54).replace(/-+$/, "");
+  return `${head}-${randomBytes(4).toString("hex")}`;
+}
+
+/** The client process of one command node on a target, and the runtime call that removes what it started. */
+export interface TargetCommandLaunch {
+  /** docker, podman or kubectl; resolved through PATH. */
+  readonly binary: string;
+  readonly argv: readonly string[];
+  /** Runtime call that removes the container or pod when the client is stopped by a timeout. */
+  readonly removeArgv: readonly string[];
+  /** Revision archive streamed to the client's stdin (kubernetes), or undefined. */
+  readonly stdinArchive: string | undefined;
+}
+
+export interface TargetCommandOptions {
+  readonly runId: string;
+  readonly nodeId: string;
+  readonly command: string;
+  /** Environment variable names forwarded into a container with `-e NAME`; values never enter argv. */
+  readonly envNames: readonly string[];
+}
+
+/** Builds the launch of one `command` node on a container or Kubernetes target. */
+export function graphTargetCommandLaunch(
+  target: ResolvedGraphTarget,
+  options: TargetCommandOptions,
+): TargetCommandLaunch {
+  const name = graphNodeName(options.runId, options.nodeId);
+  const spec = target.target;
+  if (spec.kind === "kubernetes") {
+    const scope = ["--context", spec.context, "-n", spec.namespace];
+    return {
+      binary: "kubectl",
+      argv: [
+        ...scope,
+        "run",
+        name,
+        "--rm",
+        "-i",
+        "--restart=Never",
+        `--image=${spec.image}`,
+        "--command",
+        "--",
+        "sh",
+        "-c",
+        KUBERNETES_SCRIPT,
+        "sh",
+        options.command,
+      ],
+      removeArgv: [...scope, "delete", "pod", name, "--ignore-not-found", "--wait=false"],
+      stdinArchive: target.archive,
+    };
+  }
+  if (/[:,]/.test(target.workspace)) {
+    throw new GraphTargetError("the run directory path must not contain ':' or ',' for a container target");
+  }
+  const uid = process.getuid?.();
+  const gid = process.getgid?.();
+  if (uid === undefined || gid === undefined) {
+    throw new GraphTargetError("container targets need POSIX user and group ids");
+  }
+  return {
+    binary: spec.kind,
+    argv: buildContainerRunArgv({
+      name,
+      image: spec.image,
+      workspace: target.workspace,
+      workdir: CONTAINER_WORKDIR,
+      envNames: options.envNames,
+      mounts: [],
+      maskGit: false,
+      uid,
+      gid,
+      providerArgv: ["sh", "-c", options.command],
+    }),
+    removeArgv: buildContainerRemoveArgv(name),
+    stdinArchive: undefined,
+  };
 }

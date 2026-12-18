@@ -104,8 +104,10 @@ export function containerNameFor(teamName: string, workerName: string): string {
 export interface ContainerRunOptions {
   name: string;
   image: string;
-  /** Worker worktree (or leader cwd): mounted read-write at the same path. */
+  /** Worker worktree (or leader cwd): mounted read-write at the same path, or at `workdir` when given. */
   workspace: string;
+  /** Mount point and working directory of the workspace inside the container. Defaults to the workspace path. */
+  workdir?: string;
   /** Shared git directory: read-write at the same path, so workers can commit. */
   gitCommonDir?: string;
   envNames: readonly string[];
@@ -123,6 +125,7 @@ export interface ContainerRunOptions {
 export function buildContainerRunArgv(options: ContainerRunOptions): string[] {
   const [provider] = options.providerArgv;
   if (!provider) throw new Error('Container provider argv is empty');
+  const mountAt = options.workdir ?? options.workspace;
   const argv = [
     'run', '--rm', '--init',
     '--name', options.name,
@@ -131,8 +134,8 @@ export function buildContainerRunArgv(options: ContainerRunOptions): string[] {
     '--security-opt', 'no-new-privileges',
     '--tmpfs', '/tmp',
     '-e', 'HOME=/tmp/home',
-    '-v', `${options.workspace}:${options.workspace}:rw`,
-    '-w', options.workspace,
+    '-v', `${options.workspace}:${mountAt}:rw`,
+    '-w', mountAt,
   ];
   if (options.gitCommonDir) {
     if (options.maskGit) argv.push('--tmpfs', `${options.gitCommonDir}:ro,noexec,nosuid,size=1m`);

@@ -42,8 +42,10 @@ import {
   assertGraphTargetsEnabled,
   graphTargetRegistryPath,
   listGraphTargets,
+  prepareGraphTarget,
   removeGraphTarget,
 } from '../graph/runtime/targets.js';
+import type { ResolvedGraphTarget } from '../graph/runtime/targets.js';
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -141,6 +143,7 @@ async function runAction(
     approvalTimeout?: number;
     approvalTimeoutPolicy: string;
     checkpoint: boolean;
+    target?: string;
   } = { approvalMode: 'stdin', approvalTimeoutPolicy: 'deny', checkpoint: false },
 ): Promise<void> {
   try {
@@ -154,6 +157,22 @@ async function runAction(
   }
   const sealed = await loadSealedDescriptor(descriptorPath, runsRoot);
   if (sealed === null) return;
+
+  // A named target runs command nodes on the committed revision; without one the run is local.
+  let resolvedTarget: ResolvedGraphTarget | undefined;
+  try {
+    resolvedTarget = prepareGraphTarget({
+      env: process.env,
+      ...(approvalOptions.target === undefined ? {} : { targetName: approvalOptions.target }),
+      runsRoot,
+      runId: sealed.run_id,
+      repoDir: process.cwd(),
+      registryPath: graphTargetRegistryPath(process.cwd()),
+    });
+  } catch (error) {
+    fail(errorMessage(error), 1);
+    return;
+  }
 
   // Optional pre-run safety net: snapshot the working tree so a denied or
   // failed run can be rolled back. Best-effort — a checkpoint failure must
@@ -219,7 +238,7 @@ async function runAction(
   const signal = installGraphSignalCleanup();
   const options: RunOptions = {
     runsRoot,
-    executors: [new CommandNodeExecutor(), new AgentNodeExecutor()],
+    executors: [new CommandNodeExecutor(resolvedTarget), new AgentNodeExecutor()],
     prompter,
     reporter: createAsciiProgressReporter(),
     // AbortSignal only when OMC_GRAPH_SIGNAL_CLEANUP=1 (see installGraphSignalCleanup).
@@ -276,6 +295,10 @@ export function graphCommand(): Command {
       'Snapshot the working tree before the run (restore with omc checkpoint rollback)',
       false,
     )
+    .option(
+      '--target <name>',
+      'Run command nodes on a named graph target at the committed revision (requires OMC_GRAPH_TARGETS=1)',
+    )
     .addHelpText(
       'after',
       `
@@ -301,6 +324,7 @@ Exit codes:
           approvalTimeout?: number;
           approvalTimeoutPolicy: string;
           checkpoint: boolean;
+          target?: string;
         },
       ) => {
         if (!['stdin', 'remote'].includes(options.approvalMode)) {
