@@ -1,0 +1,191 @@
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { snapshotTag } from '../../../scripts/lib/edit-apply.mjs';
+import { recordHashlineView } from '../../../scripts/lib/hashline-state.mjs';
+import { getSgModule } from '../ast-tools.js';
+import { editTools } from '../edit-tools.js';
+
+const sandbox = vi.hoisted(() => ({ root: '' }));
+
+vi.mock('../../lib/worktree-paths.js', async () => {
+  const actual = await vi.importActual<typeof import('../../lib/worktree-paths.js')>('../../lib/worktree-paths.js');
+  return { ...actual, validateWorkingDirectory: vi.fn(() => sandbox.root) };
+});
+
+vi.mock('../ast-tools.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../ast-tools.js')>();
+  return { ...actual, getSgModule: vi.fn(actual.getSgModule) };
+});
+
+let outside = '';
+
+beforeEach(() => {
+  sandbox.root = mkdtempSync(join(tmpdir(), 'edit-tools-'));
+  outside = mkdtempSync(join(tmpdir(), 'edit-outside-'));
+});
+
+afterEach(() => {
+  delete process.env.OMC_SESSION_ID;
+  rmSync(sandbox.root, { recursive: true, force: true });
+  rmSync(outside, { recursive: true, force: true });
+});
+
+async function edit(input: string, dry_run?: boolean): Promise<{ text: string; isError: boolean }> {
+  const tool = editTools.find((t) => t.name === 'edit_file');
+  if (!tool) throw new Error('edit_file is not registered');
+  const result = await tool.handler({ input, dry_run });
+  return { text: result.content[0].text, isError: result.isError === true };
+}
+
+const file = (name: string) => join(sandbox.root, name);
+
+describe('edit_file', () => {
+  it('is one tool named edit_file', () => {
+    expect(editTools.map((t) => t.name)).toEqual(['edit_file']);
+  });
+
+  it('writes a hashline edit and returns the fresh tag', async () => {
+    writeFileSync(file('a.txt'), '1\n2\n3\n');
+    const tag = snapshotTag('1\n2\n3\n');
+    const result = await edit(`[a.txt#${tag}]\nPUT 2.=2:\n+dwa`);
+    expect(result.isError).toBe(false);
+    expect(readFileSync(file('a.txt'), 'utf8')).toBe('1\ndwa\n3\n');
+    expect(result.text).toContain(`[a.txt#${snapshotTag('1\ndwa\n3\n')}]`);
+  });
+
+  it('refuses a stale tag and names the current tag, without writing', async () => {
+    writeFileSync(file('a.txt'), '1\n2\n3\n');
+    const tag = snapshotTag('1\n2\n3\n');
+    writeFileSync(file('a.txt'), '1\nchanged\n3\n');
+    const result = await edit(`[a.txt#${tag}]\nPUT 2.=2:\n+dwa`);
+    expect(result.isError).toBe(true);
+    expect(result.text).toContain('stale_tag');
+    expect(result.text).toContain(snapshotTag('1\nchanged\n3\n'));
+    expect(readFileSync(file('a.txt'), 'utf8')).toBe('1\nchanged\n3\n');
+  });
+
+  it('writes nothing when a later section fails', async () => {
+    writeFileSync(file('a.txt'), 'x\n');
+    writeFileSync(file('b.txt'), 'y\n');
+    const result = await edit(
+      `[a.txt#${snapshotTag('x\n')}]\nPUT 1.=1:\n+changed\n[b.txt#${snapshotTag('y\n')}]\nPUT 9.=9:\n+z`,
+    );
+    expect(result.isError).toBe(true);
+    expect(result.text).toContain('out_of_range');
+    expect(readFileSync(file('a.txt'), 'utf8')).toBe('x\n');
+  });
+
+  it('shows the result and writes nothing with dry_run', async () => {
+    writeFileSync(file('a.txt'), '1\n2\n');
+    const result = await edit(`[a.txt#${snapshotTag('1\n2\n')}]\nPUT 2.=2:\n+dwa`, true);
+    expect(result.isError).toBe(false);
+    expect(readFileSync(file('a.txt'), 'utf8')).toBe('1\n2\n');
+  });
+
+  it('applies the find format to a file', async () => {
+    writeFileSync(file('a.txt'), '1\n2\n3\n');
+    const result = await edit('@@:open a.txt\n@@:find\n2\n@@:rep\ndwa');
+    expect(result.isError).toBe(false);
+    expect(readFileSync(file('a.txt'), 'utf8')).toBe('1\ndwa\n3\n');
+  });
+
+  it('refuses a file outside the project', async () => {
+    const result = await edit('[/etc/hostname#AAAA]\nPUT 1.=1:\n+x');
+    expect(result.isError).toBe(true);
+  });
+
+  it('refuses a symbolic link that points outside the project', async () => {
+    writeFileSync(join(outside, 'secret.txt'), 'secret\n');
+    symlinkSync(join(outside, 'secret.txt'), file('link.txt'));
+    const result = await edit(`[link.txt#${snapshotTag('secret\n')}]\nPUT 1.=1:\n+x`);
+    expect(result.isError).toBe(true);
+    expect(readFileSync(join(outside, 'secret.txt'), 'utf8')).toBe('secret\n');
+  });
+
+  it('refuses a named pipe', async () => {
+    execFileSync('mkfifo', [file('pipe')]);
+    const result = await edit('[pipe#AAAA]\nPUT 1.=1:\n+x');
+    expect(result.isError).toBe(true);
+  });
+
+  it('refuses a file that is not UTF-8 with invalid_utf8', async () => {
+    writeFileSync(file('bin.dat'), Buffer.from([0xff, 0xfe, 0x00, 0x41]));
+    const result = await edit('[bin.dat#AAAA]\nPUT 1.=1:\n+x');
+    expect(result.isError).toBe(true);
+    expect(result.text).toContain('invalid_utf8');
+  });
+
+  it('refuses an edit that makes a TypeScript file unparsable, with BEFORE and AFTER', async () => {
+    writeFileSync(file('a.ts'), 'export const a = 1;\n');
+    const result = await edit(`[a.ts#${snapshotTag('export const a = 1;\n')}]\nPUT 1.=1:\n+export const a = 1;}`);
+    expect(result.isError).toBe(true);
+    expect(result.text).toContain('parse');
+    expect(result.text).toContain('BEFORE');
+    expect(result.text).toContain('AFTER');
+    expect(readFileSync(file('a.ts'), 'utf8')).toBe('export const a = 1;\n');
+  });
+
+  it('skips the parse check with a note when the parser is missing', async () => {
+    writeFileSync(file('a.ts'), 'export const a = 1;\n');
+    vi.mocked(getSgModule).mockResolvedValueOnce(null);
+    const result = await edit(`[a.ts#${snapshotTag('export const a = 1;\n')}]\nPUT 1.=1:\n+export const a = 1;}`);
+    expect(result.isError).toBe(false);
+    expect(result.text).toContain('parse check skipped');
+  });
+
+  it('deletes a markdown block from a heading to the next heading of the same or higher level', async () => {
+    const text = '# A\nx\n## B\ny\n# C\n';
+    writeFileSync(file('doc.md'), text);
+    const result = await edit(`[doc.md#${snapshotTag(text)}]\nCUT 3*`);
+    expect(result.isError).toBe(false);
+    expect(readFileSync(file('doc.md'), 'utf8')).toBe('# A\nx\n# C\n');
+  });
+
+  it('replaces a markdown block with a body', async () => {
+    const text = '# A\nx\n## B\ny\n# C\n';
+    writeFileSync(file('doc.md'), text);
+    const result = await edit(`[doc.md#${snapshotTag(text)}]\nPUT 1*:\n+# Z`);
+    expect(result.isError).toBe(false);
+    expect(readFileSync(file('doc.md'), 'utf8')).toBe('# Z\n# C\n');
+  });
+
+  it('refuses a block on a line that is not a heading with ambiguous_boundary', async () => {
+    const text = '# A\nx\n';
+    writeFileSync(file('doc.md'), text);
+    const result = await edit(`[doc.md#${snapshotTag(text)}]\nCUT 2*`);
+    expect(result.isError).toBe(true);
+    expect(result.text).toContain('ambiguous_boundary');
+  });
+
+  it('deletes a TypeScript block that starts on the line with the opener', async () => {
+    const text = 'function f() {\n  return 1;\n}\nconst y = 2;\n';
+    writeFileSync(file('a.ts'), text);
+    const result = await edit(`[a.ts#${snapshotTag(text)}]\nCUT 1*`);
+    expect(result.isError).toBe(false);
+    expect(readFileSync(file('a.ts'), 'utf8')).toBe('const y = 2;\n');
+  });
+
+  it('refuses a line that has no block to take with ambiguous_boundary', async () => {
+    const text = 'const y = 2;\n\n';
+    writeFileSync(file('a.ts'), text);
+    const result = await edit(`[a.ts#${snapshotTag(text)}]\nCUT 1*`);
+    expect(result.isError).toBe(true);
+    expect(result.text).toContain('ambiguous_boundary');
+  });
+
+  it('refuses an anchor on a line the model has not seen with unseen_lines', async () => {
+    const text = '1\n2\n3\n';
+    writeFileSync(file('a.txt'), text);
+    process.env.OMC_SESSION_ID = 'edit-tools-session';
+    recordHashlineView({ cwd: sandbox.root, sessionId: 'edit-tools-session', filePath: file('a.txt'), offset: 1, limit: 2 });
+    const refused = await edit(`[a.txt#${snapshotTag(text)}]\nPUT 3.=3:\n+x`);
+    expect(refused.isError).toBe(true);
+    expect(refused.text).toContain('unseen_lines');
+    const allowed = await edit(`[a.txt#${snapshotTag(text)}]\nPUT 2.=2:\n+x`);
+    expect(allowed.isError).toBe(false);
+  });
+
+});
