@@ -10,13 +10,22 @@ import { matrixAdapter } from "./matrix.js";
 import { mattermostAdapter } from "./mattermost.js";
 import { ntfyAdapter } from "./ntfy.js";
 import { raftAdapter } from "./raft.js";
+import { sendConfiguredRelay, startConfiguredRelay } from "./relay.js";
 import { signalAdapter } from "./signal.js";
 import { simplexAdapter } from "./simplex.js";
 import { smsAdapter } from "./sms.js";
 import { wecomAdapter } from "./wecom.js";
 import { weixinAdapter } from "./weixin.js";
 
+/** The relay connector adapter: switch OMC_RELAY=1, settings in adapters.relay (see relay.ts). */
+const relayAdapter: PlatformAdapter = {
+  id: "relay",
+  send: sendConfiguredRelay,
+  startInbound: startConfiguredRelay,
+};
+
 export const BUILTIN_PLATFORM_ADAPTERS: readonly PlatformAdapter[] = [
+  relayAdapter,
   ntfyAdapter,
   ircAdapter,
   mattermostAdapter,
