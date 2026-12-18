@@ -60,6 +60,7 @@ export interface HookNotificationConfig {
     "approval-request"?: HookEventConfig;
     "ask-user-question"?: HookEventConfig;
     "agent-call"?: HookEventConfig;
+    escalation?: HookEventConfig;
   };
   /** Global default template (fallback when event has no template) */
   defaultTemplate?: string;
