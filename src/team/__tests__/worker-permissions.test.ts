@@ -1,6 +1,9 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import { tmpdir } from 'os';
+import { join } from 'path';
 import { readOnlyAgentRoles, resolveWorkerPermission } from '../worker-permissions.js';
-import { buildLaunchArgs } from '../model-contract.js';
+import { buildLaunchArgs, getContract } from '../model-contract.js';
 import type { CliAgentType } from '../model-contract.js';
 import { loadConfig } from '../../config/loader.js';
 
@@ -244,5 +247,93 @@ describe('read profile for roles without Write and Edit', () => {
         buildLaunchArgs('codex', { teamName: 't', workerName: 'w', cwd: '/tmp', role: 'architect', stateRoot: '/s' }),
       ).toEqual(['-s', 'workspace-write', '-a', 'never', '--add-dir', '/s']);
     });
+  });
+});
+
+describe('probe profile', () => {
+  const DENY_SETTINGS = '{"permissions":{"denyInsteadOfPrompting":true}}';
+  let root: string;
+  let cwd: string;
+  let stateRoot: string;
+  let evidence: { claudeConfigDir: string; managedRoot: string; claudeJsonPath: string };
+  let env: Record<string, string>;
+
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), 'worker-permissions-probe-'));
+    cwd = join(root, 'repo');
+    stateRoot = join(root, 'state');
+    mkdirSync(join(cwd, '.claude'), { recursive: true });
+    mkdirSync(join(root, 'config'), { recursive: true });
+    mkdirSync(join(root, 'managed'), { recursive: true });
+    mkdirSync(join(root, 'codex'), { recursive: true });
+    evidence = {
+      claudeConfigDir: join(root, 'config'),
+      managedRoot: join(root, 'managed'),
+      claudeJsonPath: join(root, 'claude.json'),
+    };
+    env = { OMC_TEAM_WORKER_PERMISSIONS: 'probe', CLAUDE_PLUGIN_ROOT: '', CODEX_HOME: join(root, 'codex') };
+  });
+  afterEach(() => {
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  function probeClaude() {
+    return resolveWorkerPermission({ agentType: 'claude', role: 'executor', env, cwd, stateRoot, evidence });
+  }
+
+  it('claude: a project permission setting keeps the host mode with denied prompts only', () => {
+    writeFileSync(join(cwd, '.claude', 'settings.json'), '{"permissions":{"defaultMode":"acceptEdits"}}');
+    const permission = probeClaude();
+    expect(permission.mode).toBe('native');
+    expect(permission.flags).toEqual(['--settings', DENY_SETTINGS]);
+    expect(getContract('claude').buildLaunchArgs(undefined, undefined, [], permission)).toEqual([
+      '--settings',
+      DENY_SETTINGS,
+    ]);
+  });
+
+  it('claude: a managed permission setting counts as a configured policy', () => {
+    writeFileSync(join(root, 'managed', 'managed-settings.json'), '{"permissions":{"deny":["Bash(rm:*)"]}}');
+    expect(probeClaude().flags).toEqual(['--settings', DENY_SETTINGS]);
+  });
+
+  it('claude: no permission setting anywhere keeps the provider bypass', () => {
+    const permission = probeClaude();
+    expect(permission.mode).toBe('bypass');
+    expect(getContract('claude').buildLaunchArgs(undefined, undefined, [], permission)).toContain(
+      '--dangerously-skip-permissions',
+    );
+  });
+
+  it('claude: an unparseable settings file gives no bypass and one log line without its content', () => {
+    writeFileSync(join(cwd, '.claude', 'settings.json'), '{invalid');
+    const permission = probeClaude();
+    expect(permission.mode).toBe('native');
+    expect(permission.flags).toEqual([]);
+    const lines = readFileSync(join(stateRoot, 'permission-probe.log'), 'utf8').split('\n').filter(Boolean);
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toContain('claude');
+    expect(lines[0]).not.toContain('invalid');
+  });
+
+  it('codex: a configured approval policy keeps the host mode without a bypass flag', () => {
+    writeFileSync(join(root, 'codex', 'config.toml'), 'model = "gpt-5"\napproval_policy = "on-request"\n');
+    const permission = resolveWorkerPermission({ agentType: 'codex', role: 'executor', env, cwd, stateRoot, evidence });
+    expect(permission.mode).toBe('native');
+    expect(permission.flags).toEqual([]);
+  });
+
+  it('codex: no configuration keeps the provider bypass', () => {
+    writeFileSync(join(root, 'codex', 'config.toml'), 'model = "gpt-5"\n[profiles.review]\napproval_policy = "never"\n');
+    const permission = resolveWorkerPermission({ agentType: 'codex', role: 'executor', env, cwd, stateRoot, evidence });
+    expect(permission.mode).toBe('bypass');
+  });
+
+  it('codex: a config line outside the key form gives no bypass and a log line', () => {
+    writeFileSync(join(root, 'codex', 'config.toml'), 'this is not toml\n');
+    const permission = resolveWorkerPermission({ agentType: 'codex', role: 'executor', env, cwd, stateRoot, evidence });
+    expect(permission.mode).toBe('native');
+    expect(permission.flags).toEqual([]);
+    expect(readFileSync(join(stateRoot, 'permission-probe.log'), 'utf8')).toContain('codex');
   });
 });
