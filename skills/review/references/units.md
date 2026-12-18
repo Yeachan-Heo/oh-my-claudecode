@@ -32,4 +32,4 @@ Report each problem with its evidence. Do not report formatting or preferences t
 
 ## Reporting
 
-Report the unit's error review and its design review separately, and keep both apart from the standards and intent axes. Do not rank them against each other.
+A unit's error review and its design review are reported separately, and both are kept apart from the standards and intent axes. Do not rank them against each other.
