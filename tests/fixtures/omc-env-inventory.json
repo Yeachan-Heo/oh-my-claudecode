@@ -434,6 +434,26 @@
       "class": "internal"
     },
     {
+      "name": "OMC_NTFY_MARKDOWN",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_NTFY_PUBLISH_TOPIC",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_NTFY_SERVER_URL",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_NTFY_TOKEN",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_NTFY_TOPIC",
+      "class": "internal"
+    },
+    {
       "name": "OMC_OPENCLAW",
       "class": "public"
     },
