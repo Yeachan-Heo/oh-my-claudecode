@@ -82,6 +82,8 @@ const BUDGET_BYTES: Record<string, number> = {
   research: 3100,
   ssh: 1900,
   image: 2600,
+  // The group's built-in entries only: the user's tools are read at start-up and are not part of the fixed budget.
+  custom: 0,
 };
 
 let savedHome: string | undefined;

@@ -18,10 +18,12 @@ import {
 import type { CallToolRequest, CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import { registerStandaloneShutdownHandlers } from './standalone-shutdown.js';
 import { cleanupOwnedBridgeSessions } from '../tools/python-repl/bridge-manager.js';
-import { buildListToolsResponse, getEnabledTools } from './tool-registry.js';
+import { allTools, buildAllTools, buildListToolsResponse, builtinToolNames, getEnabledTools, type ToolDef } from './tool-registry.js';
 import { disconnectAll as disconnectAllLsp } from '../tools/lsp/index.js';
 import { optInInstructions } from '../tools/opt-in-tools.js';
-import { parseEnabledGroups } from '../../scripts/lib/tool-groups.mjs';
+import { configureCustomTools, reloadCustomTools } from '../tools/custom/state.js';
+import { isToolGroupEnabled, parseEnabledGroups } from '../../scripts/lib/tool-groups.mjs';
+import { TOOL_CATEGORIES } from '../constants/index.js';
 
 hardenWindowsExeSearch();
 
@@ -51,9 +53,12 @@ const server = new Server(
   }
 );
 
+// The built-in tools, and the custom tools once main() has loaded them.
+let serverTools: ToolDef[] = allTools;
+
 // List available tools — delegates to tool-registry so tests exercise the same path.
-server.setRequestHandler(ListToolsRequestSchema, async () => buildListToolsResponse());
-const getStandaloneTools = () => getEnabledTools();
+server.setRequestHandler(ListToolsRequestSchema, async () => buildListToolsResponse(undefined, serverTools));
+const getStandaloneTools = () => getEnabledTools(undefined, serverTools);
 
 // Handle tool calls
 const setStandaloneCallToolRequestHandler =
@@ -122,6 +127,16 @@ async function main() {
   const unknownGroups = parseEnabledGroups(process.env.OMC_ENABLE_TOOLS).unknown;
   if (unknownGroups.length > 0) {
     console.error(`OMC_ENABLE_TOOLS: unknown tool group(s) ignored: ${unknownGroups.join(', ')}`);
+  }
+  if (isToolGroupEnabled(TOOL_CATEGORIES.CUSTOM, process.env.OMC_ENABLE_TOOLS, process.env.OMC_DISABLE_TOOLS)) {
+    configureCustomTools({
+      env: process.env,
+      cwd: process.cwd(),
+      reserved: builtinToolNames(),
+      log: (line) => console.error(`OMC custom tools: ${line}`),
+    });
+    await reloadCustomTools();
+    serverTools = buildAllTools();
   }
   const transport = new StdioServerTransport();
   await server.connect(transport);

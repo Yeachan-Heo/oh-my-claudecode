@@ -31,6 +31,7 @@ import { taskListTool } from '../tools/task-list-tools.js';
 import { isSharedMemoryEnabled } from '../lib/shared-memory.js';
 import { TOOL_CATEGORIES, type ToolCategory } from '../constants/index.js';
 import { filterDisabledTools, tagCategory } from './disable-tools.js';
+import { OPT_IN_GROUPS } from '../../scripts/lib/tool-groups.mjs';
 import { buildOptInTools, type OptInEnv } from '../tools/opt-in-tools.js';
 import { z } from 'zod';
 import { zodToJsonSchema } from '../tools/zod-json-schema.js';
@@ -83,6 +84,19 @@ export function buildAllTools(env: OptInEnv = process.env): ToolDef[] {
 
 /** All tools of the standalone server, read from process.env when the module loads. */
 export const allTools: ToolDef[] = buildAllTools();
+
+/**
+ * Names of the built-in tools: every opt-in group and the task list included, custom tools left out. A custom tool may
+ * not take one of these names.
+ */
+export function builtinToolNames(): Set<string> {
+  const env = { OMC_ENABLE_TOOLS: OPT_IN_GROUPS.join(','), OMC_TASK_LIST: '1' };
+  return new Set(
+    buildAllTools(env)
+      .filter((tool) => tool.category !== TOOL_CATEGORIES.CUSTOM)
+      .map((tool) => tool.name),
+  );
+}
 
 /** Tools currently enabled for standalone ListTools after OMC_DISABLE_TOOLS filtering. */
 export function getEnabledTools(envValue?: string, tools: ToolDef[] = allTools): ToolDef[] {
