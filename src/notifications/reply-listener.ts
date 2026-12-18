@@ -1247,13 +1247,12 @@ function enqueueInjection(payload: IngressPayload): void {
 /** Confirmation reaction and channel notice after a Discord reply was injected (non-critical). */
 async function acknowledgeDiscordInjection(
   config: ReplyListenerDaemonConfig,
-  messageId: string,
-  messageText: string,
+  msg: { id: string; content: string },
 ): Promise<void> {
   // Send confirmation reaction (non-critical)
   try {
     await fetch(
-      `https://discord.com/api/v10/channels/${config.discordChannelId}/messages/${messageId}/reactions/%E2%9C%85/@me`,
+      `https://discord.com/api/v10/channels/${config.discordChannelId}/messages/${msg.id}/reactions/%E2%9C%85/@me`,
       {
         method: "PUT",
         headers: { Authorization: `Bot ${config.discordBotToken}` },
@@ -1279,8 +1278,8 @@ async function acknowledgeDiscordInjection(
           "Content-Type": "application/json",
         },
         body: JSON.stringify({
-          content: `${mentionPrefix}${replyConfirmationText(messageText)}`,
-          message_reference: { message_id: messageId },
+          content: `${mentionPrefix}${replyConfirmationText(msg.content)}`,
+          message_reference: { message_id: msg.id },
           allowed_mentions: feedbackAllowedMentions,
         }),
         signal: AbortSignal.timeout(5000),
@@ -1390,7 +1389,7 @@ async function acknowledgeIngress(
   payload: IngressPayload,
 ): Promise<void> {
   if (payload.platform === "discord") {
-    await acknowledgeDiscordInjection(config, payload.messageRef, payload.text);
+    await acknowledgeDiscordInjection(config, { id: payload.messageRef, content: payload.text });
   } else if (payload.platform === "telegram") {
     await acknowledgeTelegramInjection(config, Number(payload.messageRef), payload.text);
   } else if (config.slackBotToken && config.slackChannelId) {
@@ -1674,7 +1673,7 @@ async function pollDiscord(
       );
       if (success) {
         state.messagesInjected++;
-        await acknowledgeDiscordInjection(config, msg.id, msg.content);
+        await acknowledgeDiscordInjection(config, msg);
       } else {
         state.errors++;
       }
