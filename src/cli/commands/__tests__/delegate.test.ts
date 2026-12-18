@@ -46,7 +46,7 @@ describe('omc delegate init (sub-step 1)', () => {
     expect(code).toBe(0);
     const written = JSON.parse(readFileSync(join(root, '.omc', 'delegate.jsonc'), 'utf8'));
     expect(written).toMatchObject({ level: 1, tools: { read: ['mcp__gmail__search*'], send: ['mcp__gmail__send*'] }, audit: true });
-    const fragment = JSON.parse(logged.join('\n'));
+    const fragment = JSON.parse(logged[0]);
     expect(fragment.permissions.deny).toEqual(['mcp__gmail__send*']);
   });
 
