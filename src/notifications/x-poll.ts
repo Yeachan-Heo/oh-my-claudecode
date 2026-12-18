@@ -124,6 +124,8 @@ function runAgent(options: XPollOptions, state: XPollState, authorId: string, pr
       { cwd, timeout: CLAUDE_TIMEOUT_MS, maxBuffer: 1024 * 1024 },
       (error, stdout) => {
         if (guest) rmSync(cwd, { recursive: true, force: true });
+        // A session that never started cannot be resumed, so a failed first run leaves no session behind.
+        if (error && known === undefined) delete state.sessions[authorId];
         resolve(error ? "" : stdout.trim());
       },
     );
@@ -152,7 +154,9 @@ export async function pollXMentions(options: XPollOptions): Promise<void> {
   const state = readState(options.stateFile, options.now());
   if (state.reads >= options.dailyReadLimit) return;
 
+  // Counted before the request: X charges every read, a failed one included.
   state.reads++;
+  writeState(options.stateFile, state);
   const params = new URLSearchParams({
     "tweet.fields": "author_id,conversation_id,referenced_tweets",
     expansions: "referenced_tweets.id",
@@ -163,7 +167,6 @@ export async function pollXMentions(options: XPollOptions): Promise<void> {
     data?: XTweet[];
     includes?: { tweets?: XTweet[] };
   };
-  writeState(options.stateFile, state);
 
   const included = new Map((feed.includes?.tweets ?? []).map((tweet) => [tweet.id, tweet]));
   for (const tweet of [...(feed.data ?? [])].reverse()) {
@@ -175,6 +178,8 @@ export async function pollXMentions(options: XPollOptions): Promise<void> {
       if (runs >= options.guests.perAuthorPerDay) continue;
       state.guestRuns[tweet.author_id] = runs + 1;
     }
+    // The count is written before the agent runs, so a crash in the run cannot leave it uncounted.
+    writeState(options.stateFile, state);
 
     const answer = await runAgent(options, state, tweet.author_id, contextOf(tweet, included), !owner);
     writeState(options.stateFile, state);
