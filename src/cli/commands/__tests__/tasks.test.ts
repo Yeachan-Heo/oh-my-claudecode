@@ -96,7 +96,8 @@ describe('tasksCommand', () => {
     const lists = JSON.parse((await run({ json: true })).stdout);
 
     expect(lists.map((list: { session_id: string }) => list.session_id)).toEqual([newer]);
-    expect(lists[0].items).toEqual([{ content: 'New', status: 'pending' }]);
+    // The first pending task auto-starts when a task_list call arrives and nothing is in progress.
+    expect(lists[0].items).toEqual([{ content: 'New', status: 'in_progress' }]);
   });
 
   it('prints an empty JSON array and exits 0 when there is no list', async () => {
