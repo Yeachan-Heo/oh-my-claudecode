@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { emitWatchEvent, type NotifyLike } from '../emit.js';
 import { checkDeployDrift, observeDeployDrift } from '../deploy-drift.js';
 import type { WatchEvent } from '../types.js';
 
@@ -23,9 +24,14 @@ function makeRepo(dir: string, version: string, message: string): void {
   git(dir, ['-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', '-c', 'commit.gpgsign=false', 'commit', '-q', '-m', message]);
 }
 
+/** The sink the watcher uses: events go through the id register, then to the fake notification. */
 function collector(): { events: WatchEvent[]; emit: (event: WatchEvent) => Promise<unknown> } {
   const events: WatchEvent[] = [];
-  return { events, emit: async (event) => { events.push(event); return true; } };
+  const notify: NotifyLike = async (event, data) => {
+    events.push({ event, eventId: data.eventId, projectName: data.projectName, detail: data.contextSummary });
+    return null;
+  };
+  return { events, emit: (event) => emitWatchEvent(event, notify) };
 }
 
 beforeEach(() => {

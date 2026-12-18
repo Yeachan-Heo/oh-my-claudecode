@@ -138,7 +138,7 @@ export function startSubscription(config: SubscriptionConfig, deps: Subscription
 
   let state: SubscriptionState = 'connecting';
   let socket: WsLike | null = null;
-  let timer: ReturnType<typeof setTimeout> | null = null;
+  let timer: NodeJS.Timeout | null = null;
   let attempts = 0;
   let closed = false;
 
