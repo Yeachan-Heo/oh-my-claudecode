@@ -12,6 +12,8 @@ import {
   processPermissionRequest,
 } from '../index.js';
 import type { PermissionRequestInput } from '../index.js';
+import { acquireFileLockSync, lockPathFor, releaseFileLockSync } from '../../../lib/file-lock.js';
+import { grantConsent, projectRootOf } from '../../../lib/standing-consents.js';
 
 // Whitespace other than space, tab and newline: bash keeps it inside a word.
 const NON_BASH_WHITESPACE = ['\u00a0', '\ufeff', '\u2028', '\u2029', '\u3000', '\v', '\f', '\r'];
@@ -779,6 +781,122 @@ describe('permission-handler', () => {
         const catResult = processPermissionRequest(createInput('cat /etc/passwd'));
         expect(catResult.continue).toBe(true);
         expect(catResult.hookSpecificOutput?.decision?.behavior).not.toBe('allow');
+      });
+    });
+
+    describe('standing consents (OMC_STANDING_CONSENTS=1)', () => {
+      const COMMAND = 'git push origin dev';
+      const otherDir = path.join(testDir, 'other-project');
+      let previousConfigDir: string | undefined;
+      let previousSwitch: string | undefined;
+
+      const consentLog = () => path.join(testDir, 'claude-config', 'consents.jsonl');
+      const usesRecorded = () =>
+        fs.existsSync(consentLog()) ? (fs.readFileSync(consentLog(), 'utf8').match(/"type":"use"/g) ?? []).length : 0;
+
+      beforeEach(() => {
+        previousConfigDir = process.env.CLAUDE_CONFIG_DIR;
+        previousSwitch = process.env.OMC_STANDING_CONSENTS;
+        process.env.CLAUDE_CONFIG_DIR = path.join(testDir, 'claude-config');
+        process.env.OMC_STANDING_CONSENTS = '1';
+        fs.mkdirSync(testDir, { recursive: true });
+      });
+
+      afterEach(() => {
+        if (previousConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+        else process.env.CLAUDE_CONFIG_DIR = previousConfigDir;
+        if (previousSwitch === undefined) delete process.env.OMC_STANDING_CONSENTS;
+        else process.env.OMC_STANDING_CONSENTS = previousSwitch;
+      });
+
+      const grantHere = (overrides: { maxUses?: number; expiresAt?: Date; projectRoot?: string } = {}) =>
+        grantConsent({
+          kind: 'bash',
+          subject: COMMAND,
+          granularity: 'project',
+          projectRoot: overrides.projectRoot ?? projectRootOf(testDir),
+          maxUses: overrides.maxUses ?? 2,
+          expiresAt: overrides.expiresAt,
+          now: new Date(),
+        });
+
+      it('allows the granted command up to max_uses and then leaves it to the normal flow', () => {
+        grantHere({ maxUses: 2 });
+
+        expect(processPermissionRequest(createInput(COMMAND)).hookSpecificOutput?.decision).toEqual({ behavior: 'allow' });
+        expect(processPermissionRequest(createInput(COMMAND)).hookSpecificOutput?.decision).toEqual({ behavior: 'allow' });
+        expect(processPermissionRequest(createInput(COMMAND))).toEqual({ continue: true });
+        expect(usesRecorded()).toBe(2);
+      });
+
+      it('does nothing without the switch, and records no use', () => {
+        grantHere({ maxUses: 2 });
+        delete process.env.OMC_STANDING_CONSENTS;
+
+        expect(processPermissionRequest(createInput(COMMAND))).toEqual({ continue: true });
+        expect(usesRecorded()).toBe(0);
+      });
+
+      it('gives no decision once the term has passed', () => {
+        grantHere({ expiresAt: new Date(Date.now() - 1000) });
+
+        expect(processPermissionRequest(createInput(COMMAND)).hookSpecificOutput).toBeUndefined();
+      });
+
+      it('matches the whole command text only', () => {
+        grantHere({ maxUses: 5 });
+
+        expect(processPermissionRequest(createInput(`${COMMAND}; rm -rf x`)).hookSpecificOutput).toBeUndefined();
+        expect(usesRecorded()).toBe(0);
+      });
+
+      it('does not apply a project grant in another project', () => {
+        fs.mkdirSync(otherDir, { recursive: true });
+        grantHere({ maxUses: 5 });
+
+        const fromOther = { ...createInput(COMMAND), cwd: otherDir };
+        expect(processPermissionRequest(fromOther).hookSpecificOutput).toBeUndefined();
+        expect(usesRecorded()).toBe(0);
+      });
+
+      it('applies an edit consent to the exact path of an Edit, Write, MultiEdit or NotebookEdit', () => {
+        const file = path.join(testDir, 'src', 'notes.md');
+        grantConsent({ kind: 'edit', subject: file, granularity: 'project', projectRoot: projectRootOf(testDir), maxUses: 4, now: new Date() });
+
+        const calls: [string, Record<string, string>][] = [
+          ['proxy_Edit', { file_path: file }],
+          ['Write', { file_path: file }],
+          ['MultiEdit', { file_path: file }],
+          ['NotebookEdit', { notebook_path: file }],
+        ];
+        for (const [tool_name, tool_input] of calls) {
+          const input = { ...createInput(''), tool_name, tool_input };
+          expect(processPermissionRequest(input).hookSpecificOutput?.decision, tool_name).toEqual({ behavior: 'allow' });
+        }
+        const other = { ...createInput(''), tool_name: 'Edit', tool_input: { file_path: path.join(testDir, 'src', 'other.md') } };
+        expect(processPermissionRequest(other)).toEqual({ continue: true });
+      });
+
+      it('applies a WebFetch consent to the granted host only', () => {
+        grantConsent({ kind: 'webfetch', subject: 'example.com', granularity: 'global', projectRoot: projectRootOf(testDir), maxUses: 2, now: new Date() });
+
+        const fetch = (url: string) => ({ ...createInput(''), tool_name: 'proxy_WebFetch', tool_input: { url } });
+        expect(processPermissionRequest(fetch('https://Example.com/docs')).hookSpecificOutput?.decision).toEqual({ behavior: 'allow' });
+        expect(processPermissionRequest(fetch('https://evil.example.org/')).hookSpecificOutput).toBeUndefined();
+        expect(processPermissionRequest(fetch('not a url')).hookSpecificOutput).toBeUndefined();
+      });
+
+      it('gives no decision and does not throw while the consent log is locked', () => {
+        grantHere({ maxUses: 1 });
+        const held = acquireFileLockSync(lockPathFor(consentLog()));
+        expect(held).not.toBeNull();
+        try {
+          expect(() => processPermissionRequest(createInput(COMMAND))).not.toThrow();
+          expect(processPermissionRequest(createInput(COMMAND))).toEqual({ continue: true });
+        } finally {
+          releaseFileLockSync(held!);
+        }
+        expect(usesRecorded()).toBe(0);
       });
     });
 

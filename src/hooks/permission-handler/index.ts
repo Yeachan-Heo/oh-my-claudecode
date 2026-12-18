@@ -2,6 +2,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { getOmcRoot, probeGitTopLevel } from '../../lib/worktree-paths.js';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
+import { consumeConsent, projectRootOf, type ConsentKind } from '../../lib/standing-consents.js';
 import { tokenizeBash, wordValue } from '../../../scripts/lib/shell-parse.mjs';
 
 export interface PermissionRequestInput {
@@ -550,11 +551,11 @@ export function isActiveModeRunning(directory: string): boolean {
  * Process permission request and decide whether to auto-allow
  */
 export function processPermissionRequest(input: PermissionRequestInput): HookOutput {
-  // Only process Bash tool for command auto-approval
+  // Bash commands get safe auto-approval and standing consents; edits and WebFetch get standing consents only
   // Normalize tool name - handle both proxy_ prefixed and unprefixed versions
   const toolName = input.tool_name.replace(/^proxy_/, '');
   if (toolName !== 'Bash') {
-    return { continue: true };
+    return processStandingConsentForTool(toolName, input);
   }
 
   const command = input.tool_input.command;
@@ -577,8 +578,72 @@ export function processPermissionRequest(input: PermissionRequestInput): HookOut
     };
   }
 
+  // Standing consent: the user approved this exact command in advance
+  if (standingConsentAllows('bash', command, input.cwd)) {
+    return {
+      continue: true,
+      hookSpecificOutput: {
+        hookEventName: 'PermissionRequest',
+        decision: {
+          behavior: 'allow',
+        },
+      },
+    };
+  }
+
   // Default: let normal permission flow handle it
   return { continue: true };
+}
+
+const EDIT_TOOLS = new Set(['Edit', 'Write', 'MultiEdit', 'NotebookEdit']);
+
+// An edit consent covers the resolved path of the call; a WebFetch consent covers the host of its URL.
+function processStandingConsentForTool(toolName: string, input: PermissionRequestInput): HookOutput {
+  let kind: ConsentKind | null = null;
+  let subject: string | null = null;
+  if (EDIT_TOOLS.has(toolName)) {
+    const filePath = input.tool_input.file_path ?? input.tool_input.notebook_path;
+    if (typeof filePath === 'string' && filePath !== '') {
+      kind = 'edit';
+      subject = path.resolve(input.cwd, filePath);
+    }
+  } else if (toolName === 'WebFetch') {
+    kind = 'webfetch';
+    subject = webFetchHost(input.tool_input.url);
+  }
+  if (kind === null || subject === null || !standingConsentAllows(kind, subject, input.cwd)) {
+    return { continue: true };
+  }
+  return {
+    continue: true,
+    hookSpecificOutput: {
+      hookEventName: 'PermissionRequest',
+      decision: {
+        behavior: 'allow',
+      },
+    },
+  };
+}
+
+function webFetchHost(url: unknown): string | null {
+  if (typeof url !== 'string') return null;
+  try {
+    const host = new URL(url).hostname.toLowerCase();
+    return host === '' ? null : host;
+  } catch {
+    return null;
+  }
+}
+
+// Opt-in standing consents (OMC_STANDING_CONSENTS=1, src/lib/standing-consents.ts). A use is recorded before the decision.
+// A log that cannot be read or locked in time decides nothing, so the normal permission flow asks.
+function standingConsentAllows(kind: ConsentKind, subject: string, cwd: string): boolean {
+  if (process.env.OMC_STANDING_CONSENTS !== '1') return false;
+  try {
+    return consumeConsent({ kind, subject, projectRoot: projectRootOf(cwd), now: new Date() }) !== null;
+  } catch {
+    return false;
+  }
 }
 
 /**

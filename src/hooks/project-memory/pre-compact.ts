@@ -54,7 +54,7 @@ export async function processPreCompact(input: PreCompactInput): Promise<PreComp
     }
 
     // Format memory for re-injection
-    // Opt-in (OMC_PROJECT_MEMORY_FRAME=1 or true): framed summary and the matching wording.
+    // On by default (OMC_PROJECT_MEMORY_FRAME=0 or false turns it off): framed summary and the matching wording.
     // With the switch off the message is the same as before.
     const frameOn = projectMemoryFrameEnabled();
     const contextSummary = frameOn

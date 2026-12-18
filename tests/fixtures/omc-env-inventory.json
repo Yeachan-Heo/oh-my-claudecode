@@ -118,6 +118,18 @@
       "class": "internal"
     },
     {
+      "name": "OMC_ENABLE_TOOLS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_GITHUB_CACHE_SOFT_TTL_SEC",
+      "class": "public"
+    },
+    {
+      "name": "OMC_GITHUB_CACHE_HARD_TTL_SEC",
+      "class": "public"
+    },
+    {
       "name": "OMC_ESCALATION_ENABLED",
       "class": "internal"
     },
@@ -462,6 +474,14 @@
       "class": "internal"
     },
     {
+      "name": "OMC_PRESERVE_DIRTY",
+      "class": "public"
+    },
+    {
+      "name": "OMC_PRESERVE_MAX_BYTES",
+      "class": "public"
+    },
+    {
       "name": "OMC_PROJECT_MEMORY_FRAME",
       "class": "public"
     },
@@ -570,6 +590,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_RULES_NATIVE_DEDUPE",
+      "class": "public"
+    },
+    {
       "name": "OMC_RUNTIME_CLI_PATH",
       "class": "internal"
     },
@@ -628,6 +652,10 @@
     {
       "name": "OMC_SLACK_WEBHOOK_URL",
       "class": "internal"
+    },
+    {
+      "name": "OMC_STANDING_CONSENTS",
+      "class": "public"
     },
     {
       "name": "OMC_STATE_DIR",
@@ -851,6 +879,10 @@
     },
     {
       "name": "OMC_TRUSTED_CLI_DIRS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_TRUST_PROJECT_SKILLS",
       "class": "public"
     },
     {

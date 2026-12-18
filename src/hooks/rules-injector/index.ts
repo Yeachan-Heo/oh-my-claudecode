@@ -9,7 +9,8 @@
  */
 
 import { readFileSync, realpathSync } from 'fs';
-import { isAbsolute, relative, resolve } from 'path';
+import { homedir } from 'os';
+import { isAbsolute, join, relative, resolve, sep } from 'path';
 import { findProjectRoot, findRuleFiles } from './finder.js';
 import {
   createContentHash,
@@ -24,8 +25,10 @@ import {
   loadInjectedRules,
   saveInjectedRules,
 } from './storage.js';
-import { TRACKED_TOOLS } from './constants.js';
-import type { RuleToInject } from './types.js';
+import { isNativeDedupeEnabled, loadInstructionsLoadedRealPaths } from './instructions-loaded.js';
+import { CONTENT_RULE_PROJECT_SUBDIRS, TRACKED_TOOLS } from './constants.js';
+import { getClaudeConfigDir } from '../../utils/config-dir.js';
+import type { ContentRule, ContentRuleFile, RuleToInject } from './types.js';
 
 // Re-export all submodules
 export * from './types.js';
@@ -34,6 +37,7 @@ export * from './finder.js';
 export * from './parser.js';
 export * from './matcher.js';
 export * from './storage.js';
+export { clearInstructionsLoaded, recordInstructionsLoaded } from './instructions-loaded.js';
 
 /**
  * Resolve symlinks safely with fallback to original path.
@@ -116,6 +120,9 @@ export function createRulesInjectorHook(workingDirectory: string) {
 
     const projectRoot = findProjectRoot(resolved);
     const cache = getSessionCache(sessionId);
+    // Files that Claude Code loaded natively are not injected again. Kept apart from cache.realPaths, which is
+    // persisted: a compaction clears the journal, and the files must then be injectable again.
+    const nativeRealPaths = isNativeDedupeEnabled() ? loadInstructionsLoadedRealPaths(sessionId) : new Set<string>();
 
     const ruleFileCandidates = findRuleFiles(projectRoot, resolved);
     const relativePathOf = (path: string) => (projectRoot ? relative(projectRoot, path) : path);
@@ -123,6 +130,7 @@ export function createRulesInjectorHook(workingDirectory: string) {
 
     for (const candidate of ruleFileCandidates) {
       if (isDuplicateByRealPath(candidate.realPath, cache.realPaths)) continue;
+      if (nativeRealPaths.has(candidate.realPath)) continue;
 
       try {
         const rawContent = readFileSync(candidate.path, 'utf-8');
@@ -255,6 +263,86 @@ export function createRulesInjectorHook(workingDirectory: string) {
      */
     isTrackedTool: (toolName: string): boolean => {
       return TRACKED_TOOLS.includes(toolName.toLowerCase());
+    },
+  };
+}
+
+/**
+ * Rule files that may carry a content condition: the working directory up to the project root, and the user rule
+ * directories ([$CLAUDE_CONFIG_DIR|~/.claude]/rules and ~/.omc/rules). Single-file rules are not content rules. The
+ * search starts at `cwd` (findRuleFiles searches from the directory of the file it is given).
+ */
+export function collectContentRuleFiles(cwd: string): ContentRuleFile[] {
+  const projectRoot = findProjectRoot(cwd);
+  const hostRuleDir = join(getClaudeConfigDir(), 'rules');
+  const displayBase = projectRoot ?? cwd;
+  return findRuleFiles(projectRoot, join(cwd, 'content-rule-search'), {
+    subdirs: CONTENT_RULE_PROJECT_SUBDIRS,
+    userDirs: [hostRuleDir, join(homedir(), '.omc', 'rules')],
+    singleFiles: false,
+  }).map((candidate) => {
+    const rel = relative(displayBase, candidate.path);
+    return {
+      path: candidate.path,
+      realPath: candidate.realPath,
+      relativePath: rel && !rel.startsWith('..') && !isAbsolute(rel) ? rel : candidate.path,
+      projectRoot,
+      // The host loads these directories itself and keeps every file in its context: a condition cannot hold back a file there.
+      hostLoaded: /[\\/]\.claude[\\/]rules[\\/]/.test(candidate.path) || candidate.path.startsWith(hostRuleDir + sep),
+    };
+  });
+}
+
+/** Why a content rule file is not loaded. */
+export type ContentRuleSkipReason = 'unreadable' | 'host-loaded-dir' | 'invalid-field' | 'invalid-condition' | 'unsafe-condition';
+
+/** Options of loadContentRule: `isSafe` decides whether a condition can take long on a long text (safe-regex in the runtime). */
+export interface ContentRuleLoadOptions {
+  isSafe?: (regex: RegExp) => boolean;
+}
+
+/**
+ * Read one content rule file. Returns null for a file without a `condition` (a path rule), a rule, or the reason the
+ * file is skipped. A condition is checked here: a field with an invalid value, a pattern that does not compile, and a
+ * pattern that `isSafe` refuses all skip the rule.
+ */
+export function loadContentRule(
+  file: ContentRuleFile,
+  options: ContentRuleLoadOptions = {},
+): { rule: ContentRule } | { skip: ContentRuleSkipReason } | null {
+  let raw: string;
+  try {
+    raw = readFileSync(file.path, 'utf-8');
+  } catch {
+    return { skip: 'unreadable' };
+  }
+  const { metadata, body } = parseRuleFrontmatter(raw);
+  if (metadata.condition === undefined) return null;
+  if (file.hostLoaded) return { skip: 'host-loaded-dir' };
+  if (metadata.invalidFields?.length) return { skip: 'invalid-field' };
+
+  const patterns = Array.isArray(metadata.condition) ? metadata.condition : [metadata.condition];
+  const flags = metadata.conditionFlags ?? 'i';
+  if (patterns.length === 0 || patterns.some((pattern) => pattern === '')) return { skip: 'invalid-condition' };
+  for (const pattern of patterns) {
+    let regex: RegExp;
+    try {
+      regex = new RegExp(pattern, flags);
+    } catch {
+      return { skip: 'invalid-condition' };
+    }
+    if (options.isSafe && !options.isSafe(regex)) return { skip: 'unsafe-condition' };
+  }
+
+  const content = body.trim();
+  return {
+    rule: {
+      path: file.path,
+      relativePath: file.relativePath,
+      content,
+      contentHash: createContentHash(content),
+      metadata,
+      projectRoot: file.projectRoot,
     },
   };
 }

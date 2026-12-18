@@ -78,6 +78,11 @@ async function main() {
       result = await processSubagentStart(data);
     } else if (action === 'stop') {
       result = await processSubagentStop(data);
+      // Content rules (OMC_CONTENT_RULES=1) run on SubagentStop too; the module is loaded only then.
+      if (process.env.OMC_CONTENT_RULES === '1') {
+        const { stopContentBlock } = await import('./lib/content-rules.mjs');
+        result = (await stopContentBlock(data)) ?? result;
+      }
     } else {
       console.error(`[subagent-tracker] Unknown action: ${action}`);
       console.log(JSON.stringify({ continue: true, suppressOutput: true }));
