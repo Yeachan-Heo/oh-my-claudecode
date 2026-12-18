@@ -16,6 +16,7 @@ import { runWikiGraph } from '../graph.js';
 import { deletePage, readLog } from '../storage.js';
 import { runWikiRelationAudit } from '../audit.js';
 import { runWikiMerge } from '../merge.js';
+import { getBuiltinSkill } from '../../../features/builtin-skills/skills.js';
 
 const FRONTMATTER_BASE = {
   title: 'Alice',
@@ -890,5 +891,14 @@ describe('wiki_merge propose and approval gate (sub-step g)', () => {
       op: 'apply',
       approved: [{ a: 'seu.md', b: 'southeast-university.md' }],
     })).toThrow(/wiki_lifecycle merge/);
+  });
+});
+
+describe('wiki skill graph reference (sub-step h)', () => {
+  it('surfaces graph.md as a bundled resource of the wiki skill, with a rule to read it only on request', () => {
+    const template = getBuiltinSkill('wiki')?.template ?? '';
+
+    expect(template).toContain('graph.md');
+    expect(template).toMatch(/only when the user asks for (a )?graph/i);
   });
 });
