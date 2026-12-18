@@ -6,6 +6,7 @@
 import type { Command } from "commander";
 import { readVoiceConfig, updateVoiceConfig } from "../../voice/config.js";
 import { listenOnce } from "../../voice/listen.js";
+import { INJECT_EXIT_CODES, SWABBLE_HOOK_FRAGMENT, injectVoiceText } from "../../voice/inject.js";
 import { normalizeTriggers, readWakeTriggers, runWakeDetector, writeWakeTriggers } from "../../voice/wake.js";
 import { describeEngine } from "../../voice/tts.js";
 import {
@@ -67,6 +68,33 @@ export function registerVoiceCommand(program: Command): void {
         const pane = options.pane ?? process.env.TMUX_PANE;
         if (!pane) throw new Error("no pane: run inside tmux or pass --pane <id>");
         console.log(`voice: ${await listenOnce(pane)}`);
+      }),
+    );
+
+  voice
+    .command("inject [text]")
+    .description("Type text from a speech-to-text hook into a pane (exit 0 sent, 2 OMC_VOICE is not 1, 3 rejected by a wake trigger, 4 no pane)")
+    .option("--text <text>", "text to type when SWABBLE_TEXT is unset")
+    .option("--pane <id>", "tmux pane id (default: OMC_VOICE_PANE, the current pane, then the last registered pane)")
+    .option("--json", "print the outcome as JSON")
+    .action((text: string | undefined, options: { text?: string; pane?: string; json?: boolean }) =>
+      runAction(async () => {
+        const result = injectVoiceText({ argument: text, text: options.text, pane: options.pane });
+        const code = INJECT_EXIT_CODES[result.outcome];
+        process.exitCode = code;
+        if (options.json) console.log(JSON.stringify({ outcome: result.outcome, code, pane: result.pane }));
+        else console.log(`voice: ${result.outcome}`);
+      }),
+    );
+
+  voice
+    .command("setup")
+    .description("Print the configuration fragment for a speech-to-text daemon")
+    .option("--swabble", "print the fragment for ~/.config/swabble/config.json")
+    .action((options: { swabble?: boolean }) =>
+      runAction(async () => {
+        if (!options.swabble) throw new Error("choose a daemon: --swabble");
+        console.log(JSON.stringify(SWABBLE_HOOK_FRAGMENT, null, 2));
       }),
     );
 

@@ -432,6 +432,8 @@ Read assistant replies aloud, speak requests into a tmux pane, and start a turn 
 - `omc voice listen [--pane <id>]`: records one utterance and types its text into the pane (`TMUX_PANE` by default) with Enter. The stop phrase (`voice.stopPhrase`, default `stop`) only interrupts speech.
 - `omc voice wake get|set <words...>`: trigger words, default `hey omc`; at most 32, 64 characters each.
 - `omc voice wake run [--pane <id>]`: runs `OMC_VOICE_WAKE_CMD`; each wake line runs one `listen` turn.
+- `omc voice inject [--text <text>] [--pane <id>] [--json] [text]`: types text from a speech-to-text hook into the pane with Enter. Text comes from `SWABBLE_TEXT`, then `--text`, then the last argument without `SWABBLE_PREFIX`. Text without `SWABBLE_TEXT` must contain a wake trigger. Exit codes: 0 sent, 2 `OMC_VOICE` is not 1, 3 rejected by a wake trigger, 4 no pane, 1 other errors.
+- `omc voice setup --swabble`: prints the `hook` fragment for `~/.config/swabble/config.json` (`{"command":"omc","args":["voice","inject"]}`).
 
 ### Variables
 
@@ -442,6 +444,7 @@ Read assistant replies aloud, speak requests into a tmux pane, and start a turn 
 | `OMC_VOICE_REWRITE` | deterministic | `model` rewrites the reply with `claude -p --model haiku`; any failure or 8 seconds falls back to the deterministic text. |
 | `OMC_VOICE_TTS_CMD` | platform engine | Argv template with `{text_path}`, `{audio_path}`, `{voice}`; run without a shell. Default: `say` on macOS, `espeak-ng` on Linux. |
 | `OMC_VOICE_LIST_CMD` | platform list | Prints one voice per line: `id<TAB>name`. |
+| `OMC_VOICE_PANE` | none | tmux pane for `omc voice inject` when `--pane` is not given. |
 | `OMC_VOICE_REC_CMD` | SoX `rec`, else ffmpeg | Argv template with `{audio_path}`; runs until it exits. |
 | `OMC_VOICE_STT_CMD` | none | Argv template with `{audio_path}`; prints the text on stdout. |
 | `OMC_VOICE_STT_URL` | none | OpenAI-compatible `/v1/audio/transcriptions` endpoint. |
@@ -452,7 +455,7 @@ The speech engine runs without `OMC_*` variables and without credential variable
 
 ### Implementation
 
-- Modules: `src/voice/` (`speech-text.ts`, `tts.ts`, `stt.ts`, `record.ts`, `listen.ts`, `wake.ts`, `voices.ts`, `config.ts`, `pending.ts`); CLI: `src/cli/commands/voice.ts`.
+- Modules: `src/voice/` (`speech-text.ts`, `tts.ts`, `stt.ts`, `record.ts`, `listen.ts`, `wake.ts`, `voices.ts`, `config.ts`, `pending.ts`, `inject.ts`); CLI: `src/cli/commands/voice.ts`.
 - Hooks: the Stop path of `scripts/persistent-mode.mjs` calls `scripts/lib/voice-speak.mjs`; the prompt hook calls `scripts/lib/voice-pending.mjs`. Neither adds a hook entry; both load the compiled `dist/voice` modules only while `OMC_VOICE=1`.
 - Speech and wake need a built `dist/` (`npx tsc -p tsconfig.build.json`).
 
