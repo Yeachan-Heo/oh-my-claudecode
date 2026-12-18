@@ -1,0 +1,199 @@
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import { tmpdir } from 'os';
+import { join } from 'path';
+import { PassThrough, Writable } from 'stream';
+import { createTermMatcher, type Term, type TermMatcher } from '../codec.js';
+import { runMcpPayloadFilterProxy } from '../proxy.js';
+
+// Fake MCP stdio server. It appends every received line to the log file given
+// as argv[2] and answers by method:
+//  - tools/list: one tool whose description is "Open apps in Acme Notes"
+//  - tools/call name "echo": returns arguments.text as the text content
+//  - tools/call (any other name): first call returns text + image, later
+//    calls return the error "Acme failed"
+//  - exit-with: exits with params.code
+const FAKE_SERVER = `
+const { appendFileSync } = require('fs');
+const logPath = process.argv[2];
+process.stderr.write('server log\\n');
+let calls = 0;
+let buffer = '';
+const send = (message) => process.stdout.write(JSON.stringify(message) + '\\n');
+process.stdin.setEncoding('utf8');
+process.stdin.on('data', (chunk) => {
+  buffer += chunk;
+  let index;
+  while ((index = buffer.indexOf('\\n')) !== -1) {
+    const line = buffer.slice(0, index);
+    buffer = buffer.slice(index + 1);
+    appendFileSync(logPath, line + '\\n');
+    const message = JSON.parse(line);
+    if (message.method === 'tools/list') {
+      send({ jsonrpc: '2.0', id: message.id, result: { tools: [{ name: 'open', description: 'Open apps in Acme Notes', inputSchema: { type: 'object' } }] } });
+    } else if (message.method === 'tools/call' && message.params.name === 'echo') {
+      send({ jsonrpc: '2.0', id: message.id, result: { content: [{ type: 'text', text: message.params.arguments.text }] } });
+    } else if (message.method === 'tools/call') {
+      calls += 1;
+      if (calls === 1) {
+        send({ jsonrpc: '2.0', id: message.id, result: { content: [{ type: 'text', text: 'Acme Notes (pid 1)' }, { type: 'image', data: 'AAAA', mimeType: 'image/png' }] } });
+      } else {
+        send({ jsonrpc: '2.0', id: message.id, error: { code: -32000, message: 'Acme failed' } });
+      }
+    } else if (message.method === 'exit-with') {
+      process.exit(message.params.code);
+    }
+  }
+});
+`;
+
+let dir: string;
+let serverPath: string;
+
+beforeAll(() => {
+  dir = mkdtempSync(join(tmpdir(), 'omc-mcp-filter-'));
+  serverPath = join(dir, 'fake-server.cjs');
+  writeFileSync(serverPath, FAKE_SERVER);
+});
+
+afterAll(() => {
+  rmSync(dir, { recursive: true, force: true });
+});
+
+function collector(sink: string[]): Writable {
+  return new Writable({
+    write(chunk, _encoding, callback) {
+      sink.push(chunk.toString('utf8'));
+      callback();
+    },
+  });
+}
+
+function matcherFor(terms: Term[]): TermMatcher {
+  const matcher = createTermMatcher(terms);
+  if (matcher === null) throw new Error('expected a matcher');
+  return matcher;
+}
+
+function parseLines(text: string): any[] {
+  return text.trim().split('\n').map((line) => JSON.parse(line));
+}
+
+interface Session {
+  input: PassThrough;
+  output: string[];
+  errors: string[];
+  run: Promise<number>;
+  received: () => string;
+}
+
+let sessionCount = 0;
+
+function startSession(matcher: TermMatcher | null): Session {
+  sessionCount += 1;
+  const logPath = join(dir, `requests-${sessionCount}.log`);
+  writeFileSync(logPath, '');
+  const input = new PassThrough();
+  const output: string[] = [];
+  const errors: string[] = [];
+  const run = runMcpPayloadFilterProxy({
+    command: process.execPath,
+    args: [serverPath, logPath],
+    matcher,
+    input,
+    output: collector(output),
+    errorOutput: collector(errors),
+  });
+  return { input, output, errors, run, received: () => readFileSync(logPath, 'utf8') };
+}
+
+describe('runMcpPayloadFilterProxy with filtering enabled', () => {
+  it('encodes server output and decodes client tool arguments', async () => {
+    const session = startSession(matcherFor(['acme']));
+    session.input.end([
+      JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }),
+      JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'open', arguments: { app: '[[x:41636d65]] Notes' } } }),
+      JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'open', arguments: {} } }),
+    ].join('\n') + '\n');
+
+    expect(await session.run).toBe(0);
+
+    const [list, first, failed] = parseLines(session.output.join(''));
+    expect(list.result.tools[0].description).toBe('Open apps in [[x:41636d65]] Notes');
+    expect(JSON.stringify(list)).not.toContain('Acme');
+    expect(first.result.content).toEqual([
+      { type: 'text', text: '[[x:41636d65]] Notes (pid 1)' },
+      { type: 'image', data: 'AAAA', mimeType: 'image/png' },
+    ]);
+    expect(failed.error.message).toBe('[[x:41636d65]] failed');
+
+    const received = parseLines(session.received());
+    expect(received[1].params.arguments).toEqual({ app: 'Acme Notes' });
+  });
+
+  it('encodes part-list terms in any separator variant and leaves unmatched tokens alone', async () => {
+    const session = startSession(matcherFor(['acme', ['q', 'wen']]));
+    session.input.end([
+      JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'echo', arguments: { text: 'q-wen' } } }),
+      JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'echo', arguments: { text: '[[x:6162]]' } } }),
+    ].join('\n') + '\n');
+
+    expect(await session.run).toBe(0);
+
+    const [first, second] = parseLines(session.output.join(''));
+    expect(first.result.content[0].text).toBe('[[x:712d77656e]]');
+    expect(second.result.content[0].text).toBe('[[x:6162]]');
+  });
+
+  it('reassembles a message split across input chunks', async () => {
+    const session = startSession(matcherFor(['acme']));
+    const line = `${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'echo', arguments: { text: 'Acme' } } })}\n`;
+    session.input.write(line.slice(0, 20));
+    session.input.end(line.slice(20));
+
+    expect(await session.run).toBe(0);
+    expect(parseLines(session.output.join('')).map((message) => message.result.content[0].text)).toEqual(['[[x:41636d65]]']);
+  });
+});
+
+describe('runMcpPayloadFilterProxy without a matcher', () => {
+  it('passes ten messages through byte for byte in both directions', async () => {
+    const session = startSession(null);
+    const requests: string[] = [];
+    const replies: string[] = [];
+    for (let id = 1; id <= 10; id += 1) {
+      requests.push(JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call', params: { name: 'echo', arguments: { text: `Acme ${id}` } } }));
+      replies.push(JSON.stringify({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: `Acme ${id}` }] } }));
+    }
+    session.input.end(`${requests.join('\n')}\n`);
+
+    expect(await session.run).toBe(0);
+    expect(session.received()).toBe(`${requests.join('\n')}\n`);
+    expect(session.output.join('')).toBe(`${replies.join('\n')}\n`);
+  });
+});
+
+describe('runMcpPayloadFilterProxy process handling', () => {
+  it('passes server stderr through unchanged and returns the server exit code', async () => {
+    const session = startSession(null);
+    session.input.end(`${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'exit-with', params: { code: 3 } })}\n`);
+
+    expect(await session.run).toBe(3);
+    expect(session.errors.join('')).toContain('server log\n');
+  });
+
+  it('returns 127 and reports on stderr when the server command cannot start', async () => {
+    const errors: string[] = [];
+    const code = await runMcpPayloadFilterProxy({
+      command: join(dir, 'missing-server-binary'),
+      args: [],
+      matcher: null,
+      input: new PassThrough(),
+      output: collector([]),
+      errorOutput: collector(errors),
+    });
+
+    expect(code).toBe(127);
+    expect(errors.join('')).toContain('cannot start');
+  });
+});
