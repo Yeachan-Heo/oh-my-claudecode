@@ -10,6 +10,7 @@
 import { Command } from 'commander';
 import { readFileSync } from 'fs';
 import { resolve } from 'path';
+import { BISECT_LABEL, rankCandidates, type BisectCandidate } from '../../lib/tracker/bisect.js';
 import { calibrate, loadModel, type LogisticModel } from '../../lib/tracker/calibrate.js';
 import { dupcheck, type DupcheckInput, type DupcheckResult } from '../../lib/tracker/dupcheck.js';
 import { GH_INSTALL_HINT, GhMissingError, defaultGhRunner, type GhRunner } from '../../lib/tracker/gh.js';
@@ -26,6 +27,14 @@ export interface TrackerDeps {
   cwd: string;
   env: NodeJS.ProcessEnv;
   run: GhRunner;
+}
+
+export interface BisectCliOptions {
+  good: string;
+  bad: string;
+  frames?: string;
+  component?: string;
+  json?: boolean;
 }
 
 export interface DupcheckCliOptions {
@@ -106,6 +115,29 @@ export async function runCalibrateCommand(deps: TrackerDeps): Promise<CliResult>
   }
 }
 
+function renderBisect(candidates: BisectCandidate[]): string {
+  const lines = [BISECT_LABEL];
+  candidates.forEach((candidate, index) => {
+    lines.push(`${index + 1}. ${candidate.sha.slice(0, 12)} score ${candidate.score} ${candidate.subject} (files: ${candidate.files.join(', ')})`);
+  });
+  return `${lines.join('\n')}\n`;
+}
+
+export async function runBisectCommand(options: BisectCliOptions, deps: Omit<TrackerDeps, 'run'>): Promise<CliResult> {
+  if (deps.env[TRACKER_SWITCH] !== '1') return SWITCH_OFF;
+  try {
+    const frames = options.frames ? readLines(resolve(deps.cwd, options.frames)) : [];
+    const candidates = await rankCandidates({ cwd: deps.cwd, good: options.good, bad: options.bad, frames, component: options.component });
+    return {
+      exitCode: 0,
+      stdout: options.json ? `${JSON.stringify({ label: BISECT_LABEL, candidates }, null, 2)}\n` : renderBisect(candidates),
+      stderr: '',
+    };
+  } catch (error) {
+    return { exitCode: 1, stdout: '', stderr: `omc tracker bisect: ${message(error)}\n` };
+  }
+}
+
 function emit(result: CliResult): void {
   if (result.stdout) process.stdout.write(result.stdout);
   if (result.stderr) process.stderr.write(result.stderr);
@@ -127,6 +159,18 @@ export function trackerCommand(): Command {
     .option('--json', 'print the result as JSON')
     .action(async (options: DupcheckCliOptions) => {
       emit(await runDupcheckCommand(options, { cwd: process.cwd(), env: process.env, run: defaultGhRunner }));
+    });
+
+  cmd
+    .command('bisect')
+    .description('Rank the first-parent commits between two refs by the frames of a report; a ranking, not a reproduction')
+    .requiredOption('--good <ref>', 'a ref where the problem is absent')
+    .requiredOption('--bad <ref>', 'a ref where the problem is present')
+    .option('--frames <file>', 'stack frames, one per line, most important first')
+    .option('--component <name>', 'component directory name')
+    .option('--json', 'print the ranking as JSON')
+    .action(async (options: BisectCliOptions) => {
+      emit(await runBisectCommand(options, { cwd: process.cwd(), env: process.env }));
     });
 
   cmd
