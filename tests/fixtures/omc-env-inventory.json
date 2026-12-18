@@ -198,6 +198,18 @@
       "class": "public"
     },
     {
+      "name": "OMC_GOOGLE_CHAT_SERVICE_ACCOUNT_FILE",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_GOOGLE_CHAT_SPACE",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_GOOGLE_CHAT_SUBSCRIPTION",
+      "class": "internal"
+    },
+    {
       "name": "OMC_GRAPH_GC",
       "class": "public"
     },
