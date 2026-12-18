@@ -47,6 +47,9 @@ import {
   waitDetectCommand
 } from './commands/wait.js';
 import { doctorConflictsCommand } from './commands/doctor-conflicts.js';
+import { acpCommand } from './commands/acp.js';
+import { serveCommand } from './commands/serve.js';
+import { notifyCommand } from './commands/notify.js';
 import { ralphCommand } from './commands/ralph.js';
 import { doctorTeamRoutingCommand } from './commands/doctor-team-routing.js';
 import { doctorJevCommand } from './commands/doctor-jev.js';
@@ -55,6 +58,7 @@ import { capabilitiesCheckCommand, capabilitiesLockCommand } from './commands/ca
 import { sessionSearchCommand } from './commands/session-search.js';
 import { registerVoiceCommand } from './commands/voice.js';
 import { sessionFrictionReportCommand } from './commands/session-friction-report.js';
+import { sessionImportCommand } from './commands/session-import.js';
 import { sessionTimelineCommand } from './commands/session-timeline.js';
 import { sessionTurnsCommand } from './commands/session-turns.js';
 import { sessionUsageCommand } from './commands/session-usage.js';
@@ -74,6 +78,7 @@ import {
 import { getRuntimePackageVersion } from '../lib/version.js';
 import { resolvePluginDirArg } from '../lib/plugin-dir.js';
 import { launchCommand } from './launch.js';
+import { describeActiveModelProfile, runModelProfileCommand } from './model-profile.js';
 import { interopCommand } from './interop.js';
 import { askCommand, ASK_USAGE } from './ask.js';
 import { graphCommand } from './graph.js';
@@ -81,6 +86,8 @@ import { checkpointCommand } from './checkpoint.js';
 import { lookoutCommand } from './lookout.js';
 import { intakeCommand } from './commands/intake.js';
 import { factoryCommand } from './commands/factory.js';
+import { watchCommand } from './commands/watch.js';
+import { channelCommand } from './commands/channel.js';
 import { warnIfWin32 } from './win32-warning.js';
 import { autoresearchCommand } from './autoresearch.js';
 import { parseHudWatchInterval, runHudWatchLoop } from './hud-watch.js';
@@ -291,6 +298,8 @@ Examples:
     }
 
     console.log(chalk.blue('Current configuration:\n'));
+    const activeProfile = describeActiveModelProfile(config);
+    if (activeProfile) console.log(chalk.gray(`${activeProfile}\n`));
     console.log(JSON.stringify(config, null, 2));
   });
 
@@ -702,6 +711,58 @@ Examples:
     }
   });
 
+
+/**
+ * Config star-reminder subcommand - Turn the one-time GitHub star request at session start on or off
+ */
+program
+  .command('config-star-reminder <state>')
+  .description('Turn the one-time GitHub star request at session start on or off (default: off)')
+  .addHelpText('after', `
+Examples:
+  $ omc config-star-reminder on
+  $ omc config-star-reminder off`)
+  .action((state: string) => {
+    if (state !== 'on' && state !== 'off') {
+      console.error(chalk.red(`Expected "on" or "off", got "${state}"`));
+      process.exit(1);
+    }
+    const config = loadConfigForUpdate();
+    config.starReminder = state === 'on';
+    try {
+      writeFileSync(CONFIG_FILE, JSON.stringify(config, null, 2), 'utf-8');
+    } catch (error) {
+      console.error(chalk.red('Failed to write configuration:'), error);
+      process.exit(1);
+    }
+    console.log(chalk.green(`\u2713 Star request ${state === 'on' ? 'enabled' : 'disabled'}`));
+  });
+
+/**
+ * Model-profile subcommand - list, show, and activate named model profiles
+ */
+program
+  .command('model-profile [name]')
+  .description('Manage named model profiles for agent roles')
+  .option('--list', 'List profiles; the active one is marked with *')
+  .option('--show', 'Show a profile (default: the active one)')
+  .option('--use', 'Make the named profile active in the user config')
+  .option('--project', 'With --use, write the active profile to the project config')
+  .addHelpText('after', `
+Examples:
+  $ omc model-profile --list
+  $ omc model-profile eco --show
+  $ omc model-profile eco --use
+  $ omc model-profile eco --use --project
+
+  # One launch only (sets the profile and the main model):
+  $ omc launch --model-profile eco`)
+  .action((name: string | undefined, options) => {
+    const result = runModelProfileCommand(name, options);
+    result.stdout.forEach((line) => console.log(line));
+    result.stderr.forEach((line) => console.error(chalk.red(line)));
+    process.exitCode = result.exitCode;
+  });
 
 /**
  * Info command - Show system information
@@ -1222,6 +1283,26 @@ sessionCmd
   });
 
 sessionCmd
+  .command('import [file]')
+  .description('Import a Codex rollout or Claude transcript/export into a bounded, redacted context document')
+  .addOption(new Option('--provider <provider>', 'Source provider; omitted = detected from the file').choices(['codex', 'claude', 'claude-ai']))
+  .addOption(new Option('--discover <kind>', 'List importable sessions of this directory instead of importing a file').choices(['codex', 'claude']))
+  .option('--conversation <id>', 'Conversation to import from a claude.ai export with several conversations')
+  .option('--next-session', 'Point the next session start at this import (read once, then removed)')
+  .option('--json', 'Output the result as JSON')
+  .action(async (file: string | undefined, options) => {
+    const exitCode = await sessionImportCommand(file, {
+      cwd: process.cwd(),
+      provider: options.provider,
+      conversationId: options.conversation,
+      discover: options.discover,
+      nextSession: options.nextSession,
+      json: options.json,
+    });
+    if (exitCode !== 0) process.exit(exitCode);
+  });
+
+sessionCmd
   .command('friction')
   .description('Report local session context-bloat and operator-friction signals')
   .command('report')
@@ -1680,6 +1761,20 @@ program
   });
 
 /**
+ * Session coordinator command - an MCP server that drives background sessions for an external controller
+ */
+program
+  .command('session-coordinator [subcommand] [args...]')
+  .description('Session coordinator: serve | status (see docs/COORDINATOR.md)')
+  .helpOption(false)
+  .allowUnknownOption(true)
+  .allowExcessArguments(true)
+  .action(async (subcommand: string | undefined, args: string[] | undefined) => {
+    const { sessionCoordinatorCommand } = await import('./commands/session-coordinator.js');
+    process.exitCode = await sessionCoordinatorCommand(subcommand, args ?? []);
+  });
+
+/**
  * Autoresearch command - hard-deprecated shim preserved only for migration messaging
  */
 program
@@ -1755,6 +1850,11 @@ program.addCommand(checkpointCommand());
 program.addCommand(lookoutCommand());
 program.addCommand(intakeCommand());
 program.addCommand(factoryCommand());
+program.addCommand(acpCommand());
+program.addCommand(serveCommand());
+program.addCommand(notifyCommand());
+program.addCommand(watchCommand());
+program.addCommand(channelCommand());
 
 /**
  * Returns the fully-configured commander program.

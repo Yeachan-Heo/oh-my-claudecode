@@ -14,14 +14,25 @@ import { homedir } from 'os';
 import { fileURLToPath, pathToFileURL } from 'url';
 import { getClaudeConfigDir, getUpdateCheckCachePath } from './lib/config-dir.mjs';
 import { resolveOmcStateRoot } from './lib/state-root.mjs';
-import { pathIdentity, publishCacheOccupancy, readOccupiedPluginRoots } from './lib/cache-occupancy.mjs';
-import { loadContextText } from './lib/context-text-loader.mjs';
+import { identity, pathIdentity, publishCacheOccupancy, readOccupiedPluginRoots } from './lib/cache-occupancy.mjs';
+import { SESSION_OWNER_PROBE_MS, claimSession, ownershipMode, resolveHostPid } from './lib/session-owner.mjs';
+import { loadContextText, loadEnvelope } from './lib/context-text-loader.mjs';
 import { isTruthyProviderFlag } from './lib/provider-env-helpers.mjs';
 import { resolveInnerTimeoutMs } from './lib/hook-timeout.cjs';
+import { clearPendingImport, importPointer, readPendingImport } from './lib/session-import-pointer.mjs';
+import {
+  markStarReminderShown,
+  readStarReminderState,
+  refreshStarReminderState,
+  starReminderNeedsCheck,
+  STAR_REMINDER_MESSAGE,
+} from './lib/star-reminder.mjs';
 
 // Detached update-cache refresh: argv flag and the child's overall deadline.
 const REFRESH_UPDATE_CACHE_FLAG = '--refresh-update-cache';
 const REFRESH_UPDATE_CACHE_DEADLINE_MS = 3000;
+// Detached star-reminder check: argv flag. The gh call inside has its own 10 s limit.
+const CHECK_STAR_REMINDER_FLAG = '--check-star-reminder';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -350,8 +361,7 @@ function hasActiveOlderPluginRoot(lifetimeDeadline = Infinity) {
 
 function resolveSessionPluginOccupancy(deadline) {
   if (!process.env.CLAUDE_PLUGIN_ROOT) return null;
-  const configuredOwnerPid = Number(process.env.OMC_SESSION_OWNER_PID);
-  const ownerPid = Number.isSafeInteger(configuredOwnerPid) && configuredOwnerPid > 1 ? configuredOwnerPid : process.ppid;
+  const ownerPid = resolveHostPid(process.env);
   const probeTimeoutMs = Math.max(
     0,
     Math.min(
@@ -695,8 +705,9 @@ function reconcileAbandonedSessionStarts(omcRoot, currentSessionId) {
   }
 }
 
+// On by default; OMC_PROJECT_MEMORY_FRAME=0 or false turns it off.
 function projectMemoryFrameEnabled() {
-  return ['1', 'true'].includes(String(process.env.OMC_PROJECT_MEMORY_FRAME ?? '').trim().toLowerCase());
+  return !['0', 'false'].includes(String(process.env.OMC_PROJECT_MEMORY_FRAME ?? '').trim().toLowerCase());
 }
 
 function getRuntimeBaseDir() {
@@ -718,7 +729,7 @@ async function loadProjectMemoryModules() {
 
     return {
       loadProjectMemory: projectMemoryStorage.loadProjectMemory,
-      // Opt-in (OMC_PROJECT_MEMORY_FRAME=1 or true): framed summary. Falls back to the bare summary when the
+      // On by default (OMC_PROJECT_MEMORY_FRAME=0 or false turns it off): framed summary. Falls back to the bare summary when the
       // built formatter does not export the framed variant (dist is rebuilt by release, not by feature commits).
       formatContextSummary: (projectMemoryFrameEnabled()
         ? projectMemoryFormatter.formatContextSummaryWithFrame
@@ -1063,7 +1074,12 @@ function buildSessionStartAdditionalContext(messages) {
         // With the text cleaning switch or the memory frame on, the section is cut by whole lines (see compactBudgetedLines);
         // otherwise by characters, as it always was.
         const omission = () => compactBudgetedText(sessionStartOmissionNotice(budget), remainingBudget);
-        if (remainingBudget <= 120) selected.push(omission());
+        if (indivisibleMessages.has(message)) {
+          // An untrusted-data envelope is never cut: its start without its closing marker would leave the rest unframed.
+          // It is left out whole, with the omission notice when the notice fits.
+          const notice = sessionStartOmissionNotice(budget);
+          if (remainingBudget >= notice.length) selected.push(notice);
+        } else if (remainingBudget <= 120) selected.push(omission());
         else if (contextText || projectMemoryFrameEnabled()) selected.push(compactBudgetedLines(message, remainingBudget) ?? omission());
         else selected.push(compactBudgetedText(message, remainingBudget));
       }
@@ -1462,6 +1478,28 @@ async function refreshUpdateCacheAndExit() {
   process.exit(0);
 }
 
+// Star-reminder check: the GitHub lookup is blocking, so it runs in a detached child, never in the hook.
+function checkStarReminderAndExit() {
+  try { refreshStarReminderState(Date.now()); } catch {}
+  process.exit(0);
+}
+
+function checkStarReminderInBackground() {
+  if (process.env.OMC_HOOK_BACKGROUND_CHILD === '1') return;
+  try {
+    const child = spawn(process.execPath, [__filename, CHECK_STAR_REMINDER_FLAG], {
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: true,
+      env: { ...process.env, OMC_HOOK_BACKGROUND_CHILD: '1' },
+    });
+    child.on('error', () => {});
+    child.unref();
+  } catch {
+    // The star request is advisory and must never affect hook output.
+  }
+}
+
 // Check if HUD is properly installed (with retry for race conditions)
 async function checkHudInstallation(retryCount = 0) {
   const hudDir = join(configDir, 'hud');
@@ -1652,6 +1690,12 @@ async function absorbedAdvisoryMessages(location, sessionId) {
   return results.flatMap((result) => (result.status === 'fulfilled' && result.value ? [result.value] : []));
 }
 
+// Opt-in untrusted-data envelope (OMC_UNTRUSTED_ENVELOPE=1 or true), loaded in main(). Only the wiki index is framed: the project
+// memory has its own frame (OMC_PROJECT_MEMORY_FRAME) and the notepad is the user's own words.
+let envelopeText = null;
+// Messages that are left out whole when they do not fit the aggregate budget (see buildSessionStartAdditionalContext).
+const indivisibleMessages = new Set();
+
 // Workspace advisories absorbed from the standalone SessionStart hooks, in message order: the wiki index and the project memory
 // summary, then the run advisories. The project memory rescan saves what the wiki index and the summary read, so both run after
 // it. The rescan is a child step with its own budget; the save is atomic (atomicWriteJson), so when the rescan is skipped or cut
@@ -1663,7 +1707,9 @@ async function workspaceAdvisoryMessages({ directory, omcRoot, data, sessionId, 
     settledStep(runAbsorbedStep('wiki', { data })),
     projectMemoryModules ? projectMemorySummaryMessage(directory, projectMemoryModules) : null,
   ]);
-  return [wiki, summary, ...(await runs)].filter(Boolean);
+  const wikiMessage = wiki && envelopeText ? envelopeText.untrustedEnvelopeAround(wiki, 'file-content') : wiki;
+  if (wikiMessage && envelopeText) indivisibleMessages.add(wikiMessage);
+  return [wikiMessage, summary, ...(await runs)].filter(Boolean);
 }
 
 function settledStep(step) {
@@ -1694,6 +1740,7 @@ async function main() {
   const sessionStartDeadline = Date.now() + SESSION_START_HOOK_TIMEOUT_MS;
   try {
     contextText = await loadContextText();
+    envelopeText = await loadEnvelope();
     const input = await readStdin();
     let data = {};
     try { data = JSON.parse(input); } catch {}
@@ -1796,13 +1843,32 @@ async function main() {
       if (pointer) messages.push(`<session-restore>\n\n${cleanBlock(pointer)}\n\n</session-restore>\n\n---\n`);
     }
     // Opt-in task list (OMC_TASK_LIST=1): after a compaction or a resume the open tasks of this agent go back into the context, once.
-    if (process.env.OMC_TASK_LIST === '1' && (data.source === 'compact' || data.source === 'resume') && sessionId && !(compaction.context || '').includes('Open tasks: ')) {
+    let listLineAdded = (compaction.context || '').includes('Open tasks: ');
+    if (process.env.OMC_TASK_LIST === '1' && (data.source === 'compact' || data.source === 'resume') && sessionId && !listLineAdded) {
       try {
         const lib = await import(pathToFileURL(join(__dirname, 'lib', 'jev-task-list.mjs')).href);
         const key = lib.agentKey({ agent_id: lib.transcriptAgent(data.transcript_path) ?? data.agent_id });
         const line = lib.openTasksLine(lib.readList(sessionId, key, await lib.hookEnv(data)));
-        if (line) messages.push(`<session-restore>\n\n${cleanBlock(line)}\n\n</session-restore>\n\n---\n`);
+        if (line) {
+          messages.push(`<session-restore>\n\n${cleanBlock(line)}\n\n</session-restore>\n\n---\n`);
+          listLineAdded = true;
+        }
       } catch { /* the list line is advisory: session start goes on without it */ }
+    }
+    // A session imported with `omc session import --next-session` is pointed to once, at startup. The document itself is
+    // not put in the context; the marker is removed only after the output that names the document is written.
+    let pendingImport = null;
+    if (data.source === 'startup') {
+      try {
+        const queued = readPendingImport(join(omcRoot, 'imports'));
+        const pointer = queued ? importPointer(queued.documentPath) : null;
+        if (queued && pointer) {
+          pendingImport = { ...queued, pointer };
+          messages.push(pointer);
+        }
+      } catch {
+        // The pointer is advisory: session start goes on without it.
+      }
     }
     if (compaction.systemMessage) userMessages.push(cleanBlock(compaction.systemMessage));
     const guardMessage = await jevDeliveryGuardAtSessionStart(data);
@@ -1835,6 +1901,17 @@ async function main() {
       // the configured owner even before its own record exists.
       occupancyResolution = resolveSessionPluginOccupancy(sessionStartDeadline);
     }
+    // Session ownership (OMC_SESSION_OWNERSHIP, default off): this host claims the session. SessionStart never warns or
+    // blocks: an older host of a session that moved to the background is still alive at this point.
+    try {
+      if (ownershipMode(process.env) !== 'off' && sessionId) {
+        const hostPid = resolveHostPid(process.env);
+        const startIdentity = occupancyResolution
+          ? occupancyResolution.identities.get(hostPid) ?? null
+          : identity(hostPid, SESSION_OWNER_PROBE_MS);
+        claimSession(sessionId, hostPid, startIdentity);
+      }
+    } catch { /* ownership is advisory: session start goes on */ }
     reconcileAbandonedSessionStarts(omcRoot, sessionId);
     reconcileSessionEndJobsInBackground(getRuntimeBaseDir(), directory);
 
@@ -1855,6 +1932,24 @@ async function main() {
     // Check npm registry for available updates (with 24h cache)
     const updateNotice = await runUpdateChecks();
     if (updateNotice) userMessages.push(cleanBlock(updateNotice));
+
+    // Star request (opt-in, default off): one line per install, at the startup of a top-level session with a workspace.
+    // The state is read here; a due check runs in a detached child, so this path never waits on GitHub.
+    let starReminderLine = null;
+    try {
+      const starConfig = readJsonFile(join(configDir, '.omc-config.json'));
+      const topLevel = !data.agent_id && !data.agentId && !process.env.OMC_TEAM_WORKER;
+      if (starConfig?.starReminder === true && data.source === 'startup' && topLevel) {
+        const starState = readStarReminderState();
+        if (starReminderNeedsCheck(starState, Date.now())) checkStarReminderInBackground();
+        if (starState.starred === false && !starState.shownAt) {
+          starReminderLine = STAR_REMINDER_MESSAGE;
+          userMessages.push(starReminderLine);
+        }
+      }
+    } catch {
+      // The star request is advisory and must never affect hook output.
+    }
 
     // Warn if silentAutoUpdate is enabled but running in plugin mode (#1773)
     if (process.env.CLAUDE_PLUGIN_ROOT) {
@@ -1944,7 +2039,7 @@ Treat this as prior-session context only. Prioritize the user's newest request, 
       }
     }
 
-    if (incompleteCount > 0) {
+    if (incompleteCount > 0 && !listLineAdded) {
       messages.push(`<session-restore>
 
 [PENDING TASKS DETECTED]
@@ -2220,6 +2315,11 @@ ${contextText ? cleanBlock(cleanContent.replace(/\r\n/g, '\n')) : cleanContent}
         };
       }
       console.log(JSON.stringify(output));
+      if (pendingImport && additionalContext.includes(pendingImport.pointer)) clearPendingImport(pendingImport.pendingPath);
+      // Recorded only after the line reached the output: a cut line is asked again at the next startup.
+      if (starReminderLine && output.systemMessage?.includes(starReminderLine)) {
+        try { markStarReminderShown(Date.now()); } catch { /* the request repeats next session */ }
+      }
       if (hudReminder && additionalContext.includes(hudReminder)) {
         try {
           mkdirSync(dirname(hudReminderMarker), { recursive: true });
@@ -2249,6 +2349,8 @@ if (process.argv.includes(REFRESH_UPDATE_CACHE_FLAG)) {
   purgeLegacyToolFailureState(omcRoot, waitMs)
     .catch(() => {})
     .finally(() => process.exit(0));
+} else if (process.argv[2] === CHECK_STAR_REMINDER_FLAG) {
+  checkStarReminderAndExit();
 } else if (process.argv[2] === STABILIZE_TOOL_FAILURE_CLEANUP_FLAG) {
   const omcRoot = process.argv[3];
   if (!omcRoot) {

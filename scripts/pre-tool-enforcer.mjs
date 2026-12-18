@@ -1933,8 +1933,19 @@ async function getAgentTrackingInfo(stateDir, directory, sessionId = '') {
   return { running: 0, total: 0 };
 }
 
-// Get todo status from project-local todos only
-async function getTodoStatus(directory) {
+// Get todo status. With OMC_TASK_LIST=1 and a list for the calling agent (agent_id, else the main thread) the counts come from
+// that list only; otherwise from project-local todos only.
+async function getTodoStatus(directory, data) {
+  if (process.env.OMC_TASK_LIST === '1' && isValidSessionId(data?.session_id)) {
+    const lib = await import('./lib/jev-task-list.mjs');
+    const record = lib.readList(data.session_id, lib.agentKey(data), await lib.hookEnv(data));
+    if (record) {
+      const pending = record.items.filter(item => item.status === 'pending').length;
+      const inProgress = record.items.filter(item => item.status === 'in_progress').length;
+      return pending + inProgress > 0 ? `[${inProgress} active, ${pending} pending] ` : '';
+    }
+  }
+
   let pending = 0;
   let inProgress = 0;
 
@@ -3164,6 +3175,47 @@ function evaluatePlanWriteGuard(toolName, data, directory, stateDir) {
   } catch { return null; }
 }
 
+// acp_run (the MCP tool of the acp group) runs an external agent with that agent's own permissions. It is refused in plan
+// mode, and for an agent type whose definition disallows both Write and Edit, so such an agent cannot write through ACP.
+const ACP_RUN_TOOL_RE = /(?:^|__)acp_run$/;
+
+function agentDisallowedTools(subagentType) {
+  const agentType = String(subagentType ?? '').trim().replace(/^oh-my-claudecode:/, '');
+  if (!/^[a-zA-Z0-9_-]+$/.test(agentType)) return [];
+  const agentFile = getPluginAgentDirs().map((dir) => join(dir, `${agentType}.md`)).find((file) => existsSync(file));
+  if (!agentFile) return [];
+  try {
+    const content = readFileSync(agentFile, 'utf-8').replace(/^\uFEFF/, '');
+    const frontmatter = /^---\r?\n([\s\S]*?)\r?\n---/.exec(content)?.[1] ?? '';
+    const line = /^disallowedTools:[ \t]*(.*)$/m.exec(frontmatter)?.[1] ?? '';
+    return line.split(',').map((name) => name.trim()).filter(Boolean);
+  } catch {
+    return [];
+  }
+}
+
+function evaluateAcpRunGuard(toolName, data, stateDir) {
+  if (!ACP_RUN_TOOL_RE.test(toolName ?? '')) return null;
+  let reason = null;
+  if (data?.permission_mode === 'plan') {
+    reason = 'plan mode';
+  } else {
+    const disallowed = agentDisallowedTools(data?.agent_type ?? data?.agentType);
+    if (disallowed.includes('Write') && disallowed.includes('Edit')) {
+      reason = `agent type "${data.agent_type ?? data.agentType}" disallows Write and Edit`;
+    }
+  }
+  if (!reason) return null;
+  return {
+    continue: true,
+    hookSpecificOutput: {
+      hookEventName: 'PreToolUse',
+      permissionDecision: 'deny',
+      permissionDecisionReason: denialReasonWithCounter('acp-run', `[ACP RUN] acp_run is not allowed here (${reason}); an ACP run works with the agent's own permissions.`, data, stateDir),
+    },
+  };
+}
+
 async function main() {
   // Skip guard: check OMC_SKIP_HOOKS env var (see issue #838)
   const _skipHooks = (process.env.OMC_SKIP_HOOKS || '').split(',').map(s => s.trim());
@@ -3211,6 +3263,13 @@ async function main() {
         emitPreToolUseOutput(planWriteDeny, data);
         return;
       }
+    }
+
+    // acp_run: refused in plan mode and for agent types that may not write (see evaluateAcpRunGuard).
+    const acpRunDeny = evaluateAcpRunGuard(toolName, data, stateDir);
+    if (acpRunDeny) {
+      emitPreToolUseOutput(acpRunDeny, data);
+      return;
     }
 
     // Opt-in shell checks (OMC_SHELL_CHECKS=1) for Bash and PowerShell commands, and for the file writers whose path field
@@ -3498,7 +3557,7 @@ async function main() {
       }
     }
 
-    const todoStatus = await getTodoStatus(directory);
+    const todoStatus = await getTodoStatus(directory, data);
 
     // Force-agent-delegation: symmetric to evaluateAgentHeavyPreflight. Where
     // preflight blocks Task/Agent spawning when context is exhausted, this

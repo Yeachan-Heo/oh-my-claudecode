@@ -34,6 +34,8 @@ import {
   validateSlackChannel,
   validateSlackUsername,
 } from "./config.js";
+import { handoffAllows } from "./platforms/handoff.js";
+import { isAdapterActivated, platformAdapters } from "./platforms/registry.js";
 
 /** Per-request timeout for individual platform sends */
 const SEND_TIMEOUT_MS = 10_000;
@@ -222,10 +224,8 @@ export function telegramApiRequestOptions(
 export function telegramRequestOptions(
   bodyLength: number,
   botToken: string,
-  method: "sendMessage" | "sendDocument" | "sendVoice" = "sendMessage",
-  contentType = "application/json",
 ): RequestOptions {
-  return telegramApiRequestOptions(`/bot${botToken}/${method}`, bodyLength, contentType);
+  return telegramApiRequestOptions(`/bot${botToken}/sendMessage`, bodyLength);
 }
 
 /**
@@ -610,10 +610,9 @@ async function uploadTelegramFile(
 
   return new Promise<NotificationResult>((resolve) => {
     const req = httpsRequest(
-      telegramRequestOptions(
+      telegramApiRequestOptions(
+        `/bot${config.botToken}/${upload.method}`,
         head.length + size + tail.length,
-        config.botToken,
-        upload.method,
         `multipart/form-data; boundary=${boundary}`,
       ),
       (res) => {
@@ -927,8 +926,12 @@ export async function dispatchNotifications(
   event: NotificationEvent,
   payload: NotificationPayload,
   platformMessages?: Map<NotificationPlatform, string>,
+  only?: string[],
 ): Promise<DispatchResult> {
   const promises: Promise<NotificationResult>[] = [];
+
+  /** Whether a platform takes part: every platform, unless the `only` list names some. */
+  const selected = (platform: NotificationPlatform): boolean => !only || only.includes(platform);
 
   /** Get payload for a platform, using per-platform message if available. */
   const payloadFor = (platform: NotificationPlatform): NotificationPayload =>
@@ -942,7 +945,7 @@ export async function dispatchNotifications(
     config,
     event,
   );
-  if (discordConfig?.enabled) {
+  if (discordConfig?.enabled && selected("discord")) {
     promises.push(sendDiscord(discordConfig, payloadFor("discord")));
   }
 
@@ -952,7 +955,7 @@ export async function dispatchNotifications(
     config,
     event,
   );
-  if (telegramConfig?.enabled) {
+  if (telegramConfig?.enabled && selected("telegram")) {
     promises.push(sendTelegram(telegramConfig, payloadFor("telegram")));
   }
 
@@ -962,7 +965,7 @@ export async function dispatchNotifications(
     config,
     event,
   );
-  if (slackConfig?.enabled) {
+  if (slackConfig?.enabled && selected("slack")) {
     promises.push(sendSlack(slackConfig, payloadFor("slack")));
   }
 
@@ -972,7 +975,7 @@ export async function dispatchNotifications(
     config,
     event,
   );
-  if (webhookConfig?.enabled) {
+  if (webhookConfig?.enabled && selected("webhook")) {
     promises.push(sendWebhook(webhookConfig, payloadFor("webhook")));
   }
 
@@ -983,7 +986,7 @@ export async function dispatchNotifications(
       config,
       event,
     );
-  if (discordBotConfig?.enabled) {
+  if (discordBotConfig?.enabled && selected("discord-bot")) {
     promises.push(sendDiscordBot(discordBotConfig, payloadFor("discord-bot")));
   }
 
@@ -994,8 +997,15 @@ export async function dispatchNotifications(
       config,
       event,
     );
-  if (slackBotConfig?.enabled) {
+  if (slackBotConfig?.enabled && selected("slack-bot")) {
     promises.push(sendSlackBot(slackBotConfig, payloadFor("slack-bot")));
+  }
+
+  // Chat adapters (platforms/): each one whose OMC_<ID>=1 switch is set sends the payload, unless its handoff gate
+  // holds it (the screen is unlocked, or locked for less than the idle time).
+  for (const adapter of platformAdapters()) {
+    if (!selected(adapter.id) || !isAdapterActivated(adapter.id) || !handoffAllows(adapter.id)) continue;
+    promises.push(adapter.send(payloadFor(adapter.id)));
   }
 
   if (promises.length === 0) {
