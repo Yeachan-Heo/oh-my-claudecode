@@ -1,10 +1,10 @@
 /* global process, Buffer */
-// Probe for image input in provider sessions (plan step E10-04, probe a). Owner-run: it needs a logged-in Claude Code session,
+// Probe for image input in provider sessions (owner-run). It needs a logged-in Claude Code session,
 // so it is not part of the test suite. The script is a recorder, not the gateway. Start it, point a Claude Code session at it
 // with ANTHROPIC_BASE_URL=http://127.0.0.1:<port>, paste a PNG into the session and ask the session to read the file with Read.
 // For every /v1/messages request the recorder prints how many image blocks the host sent at the top level and inside
 // tool_result. A request with image blocks means the host sends image bytes, and the gateway can route them. A request
-// without any means the image gets no block, and the vision tool bridge (E15-08) has to carry it. Bodies are not stored.
+// without any means the image gets no block, and the host has to read the file another way. Bodies are not stored.
 // Usage: node scripts/provider/probe-vision.mjs [port]   (port 0 or omitted: a free port, printed at start)
 
 import http from 'node:http';
