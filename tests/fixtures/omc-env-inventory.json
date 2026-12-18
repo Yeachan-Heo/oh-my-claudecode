@@ -974,6 +974,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_WECOM_ALLOWED_USERS",
+      "class": "internal"
+    },
+    {
       "name": "OMC_WECOM_CORP_ID",
       "class": "internal"
     },
@@ -991,6 +995,10 @@
     },
     {
       "name": "OMC_WECOM_TOKEN",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_WEIXIN_ALLOWED_USERS",
       "class": "internal"
     },
     {
