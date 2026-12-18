@@ -2,6 +2,7 @@
 name: tracker-triage
 description: "Triage a draft issue or a regression window with omc tracker. dupcheck finds a duplicate, a related issue, or a fix already in flight; bisect ranks the commits between two refs. Needs gh logged in and OMC_TRACKER=1. The output is evidence for a person, not a decision."
 argument-hint: "dupcheck --title <title> --body-file <file> [--frames <file>] [--component <name>] [--path <path>] | bisect --good <ref> --bad <ref> [--frames <file>]"
+disable-model-invocation: true
 ---
 
 # Tracker triage

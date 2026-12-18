@@ -13,6 +13,7 @@ const SKILLS_DIR = join(REPO_ROOT, 'skills');
 
 export const MANUAL_SKILLS: Array<{ name: string; maxBytes: number }> = [
   { name: 'contribute-fix', maxBytes: 6000 },
+  { name: 'tracker-triage', maxBytes: 4096 },
 ];
 
 const RELATIVE_LINK = /(?<![\w./-])(?:references|scripts)\/[A-Za-z0-9._/-]+/g;

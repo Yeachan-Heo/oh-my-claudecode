@@ -48,6 +48,11 @@ export interface DupcheckCliOptions {
   json?: boolean;
 }
 
+/** The switch is read from the environment passed in, so tests can set it without touching process.env. */
+export function trackerSwitchOn(env: NodeJS.ProcessEnv): boolean {
+  return env[TRACKER_SWITCH] === '1';
+}
+
 const SWITCH_OFF: CliResult = { exitCode: 2, stdout: '', stderr: `omc tracker is off. Set ${TRACKER_SWITCH}=1 to use it.\n` };
 
 const message = (error: unknown): string => (error instanceof Error ? error.message : String(error));
@@ -75,7 +80,7 @@ function renderText(result: DupcheckResult): string {
 }
 
 export async function runDupcheckCommand(options: DupcheckCliOptions, deps: TrackerDeps): Promise<CliResult> {
-  if (deps.env[TRACKER_SWITCH] !== '1') return SWITCH_OFF;
+  if (!trackerSwitchOn(deps.env)) return SWITCH_OFF;
   let input: DupcheckInput;
   try {
     input = {
@@ -103,7 +108,7 @@ export async function runDupcheckCommand(options: DupcheckCliOptions, deps: Trac
 }
 
 export async function runCalibrateCommand(deps: TrackerDeps): Promise<CliResult> {
-  if (deps.env[TRACKER_SWITCH] !== '1') return SWITCH_OFF;
+  if (!trackerSwitchOn(deps.env)) return SWITCH_OFF;
   try {
     const result = await calibrate(deps.run, deps.cwd);
     return {
@@ -126,7 +131,7 @@ function renderBisect(candidates: BisectCandidate[]): string {
 }
 
 export async function runBisectCommand(options: BisectCliOptions, deps: Omit<TrackerDeps, 'run'>): Promise<CliResult> {
-  if (deps.env[TRACKER_SWITCH] !== '1') return SWITCH_OFF;
+  if (!trackerSwitchOn(deps.env)) return SWITCH_OFF;
   try {
     const frames = options.frames ? readLines(resolve(deps.cwd, options.frames)) : [];
     const candidates = await rankCandidates({ cwd: deps.cwd, good: options.good, bad: options.bad, frames, component: options.component });
