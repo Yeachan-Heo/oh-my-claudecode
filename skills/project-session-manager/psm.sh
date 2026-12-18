@@ -374,6 +374,7 @@ cmd_review() {
 
     # Create session metadata
     local metadata
+    printf 'DEBUG pr_number=[%s] title=[%s] author=[%s] url=[%s]\n' "$pr_number" "$pr_title" "$pr_author" "$pr_url" >&2
     metadata=$(jq -n \
       --argjson pr_number "$pr_number" \
       --arg pr_title "$pr_title" \
