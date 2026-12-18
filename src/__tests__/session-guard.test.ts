@@ -161,7 +161,7 @@ describe('session guard: careful mode for Bash', () => {
     expect(decisionOf(callTool('Bash', { command }))).toBe('allow');
   });
 
-  it('asks in bypassPermissions mode as well (the probe fallback variant)', () => {
+  it('asks in bypassPermissions mode too, the default until the probe is run', () => {
     setState(SESSION, { careful: true, freeze: null });
     expect(decisionOf(callTool('Bash', { command: 'rm -rf build' }, { permissionMode: 'bypassPermissions' }))).toBe('ask');
   });
