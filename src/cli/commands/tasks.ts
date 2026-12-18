@@ -7,6 +7,7 @@
 import { readFileSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { ITEMS_MAX, MAIN, PHASE_MAX, listPath, pruneJournal, readJournal, recordListCall, updateRejection } from '../../../scripts/lib/jev-task-list.mjs';
+import { startTaskEventsServer } from '../../lib/task-events-server.js';
 import type { TaskListItem, TaskListRecord } from '../../../scripts/lib/jev-task-list.mjs';
 import {
   listSessionKeys,
@@ -25,6 +26,8 @@ export interface TasksOptions {
   since?: string;
   /** events tail: at most this many records per read (1 to 10000, default 1000). */
   limit?: string;
+  /** events serve: the loopback port (0 picks a free one, default 0). */
+  port?: string;
   /** events tail: keep reading new records every second. */
   follow?: boolean;
   /** events tail with follow: stop once this stream ends. */
@@ -253,7 +256,7 @@ export async function tasksCommand(argv: string[], options: TasksOptions = {}): 
   return { code: 1, stdout: USAGE };
 }
 
-const EVENTS_USAGE = 'Usage: omc tasks events [tail [--since N] [--limit N] [--follow] [--exit-on-stdin-eof] | export [file] | prune]';
+const EVENTS_USAGE = 'Usage: omc tasks events [tail [--since N] [--limit N] [--follow] [--exit-on-stdin-eof] | export [file] | prune | serve [--port N]]';
 const FOLLOW_MS = 1000;
 const LIMIT_DEFAULT = 1000;
 const LIMIT_MAX = 10000;
@@ -276,11 +279,27 @@ const windowRefused = (window: { since: number; floor: number; head: number }): 
 /** `omc tasks events tail|export|prune`: the event journal of the task lists (opt-in: OMC_TASK_JOURNAL=1). */
 async function eventsCommand(words: string[], cwd: string, env: NodeJS.ProcessEnv, options: TasksOptions): Promise<TasksResult> {
   const [sub, ...rest] = words;
-  if (sub !== 'tail' && sub !== 'export' && sub !== 'prune') return { code: 1, stdout: EVENTS_USAGE };
+  if (sub !== 'tail' && sub !== 'export' && sub !== 'prune' && sub !== 'serve') return { code: 1, stdout: EVENTS_USAGE };
+  if (sub === 'serve') return serveJournal(options, env);
   if (env.OMC_TASK_JOURNAL !== '1') return { code: 1, stdout: '', stderr: JSON.stringify({ code: 'events_journal_disabled' }) };
   if (sub === 'prune') return { code: 0, stdout: `Pruned ${pruneJournal(env)} records` };
   if (sub === 'export') return exportJournal(rest.join(' ').trim(), cwd, env);
   return tailJournal(options, env);
+}
+
+/** `omc tasks events serve`: the journal on 127.0.0.1 until the process gets SIGINT or SIGTERM. The address it listens on is printed first. */
+async function serveJournal(options: TasksOptions, env: NodeJS.ProcessEnv): Promise<TasksResult> {
+  const port = numberOption(options.port, 0, 0, 65535);
+  if (port === null) return { code: 1, stdout: EVENTS_USAGE };
+  const server = await startTaskEventsServer({ env, port });
+  const write = options.write ?? ((text: string) => { process.stdout.write(text); });
+  write(`Listening on http://${server.host}:${server.port}\n`);
+  await new Promise<void>((resolve) => {
+    const stop = () => { void server.close().then(resolve); };
+    process.once('SIGINT', stop);
+    process.once('SIGTERM', stop);
+  });
+  return { code: 0, stdout: '' };
 }
 
 /** The records after the checkpoint, oldest first. --follow keeps reading once a second, until stdin ends when --exit-on-stdin-eof is set. */
