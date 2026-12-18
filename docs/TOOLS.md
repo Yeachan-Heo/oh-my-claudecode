@@ -869,7 +869,7 @@ Used internally by the `deepinit` skill (`/oh-my-claudecode:deepinit`) to enable
 
 ## Secrets (opt-in group `secrets`)
 
-Secrets kept outside the conversation. The agent asks for a secret by name; the person types the value on a terminal with `omc secret set NAME`, which does not echo it. The agent gets metadata only. The group is off by default: set `OMC_ENABLE_TOOLS=secrets` to enable it and the `omc secret` commands. The store is `~/.omc/secrets/store.json` (or `$OMC_HOME/secrets/store.json`), mode 0600 in a 0700 directory.
+Secrets kept outside the conversation. The agent asks for a secret by name; the person types the value on a terminal with `omc secret set NAME`, which does not echo it. The agent gets metadata only. The group is off by default: set `OMC_ENABLE_TOOLS=secrets` to enable the tools and the `omc secret` commands, and the hook substitution. The store is `~/.omc/secrets/store.json` (or `$OMC_HOME/secrets/store.json`), mode 0600 in a 0700 directory, written atomically.
 
 No tool here takes or returns a value.
 
@@ -888,6 +888,23 @@ Delete a stored secret by `name`.
 A subagent cannot call `secret_request`: the PreToolUse hook refuses it while the group is enabled. Name validation: `^[A-Z][A-Z0-9_]{1,63}$`.
 
 CLI: `omc secret set NAME [--kind protected|env] [--host HOST]... [--value-file FILE]`, `omc secret list`, `omc secret delete NAME`. `set` reads the value from the terminal unless `--value-file` is given. `protected` is the default kind.
+
+### Kinds
+
+- `env`: a plain value. The hook replaces `{{omc-secret:NAME}}` in a Bash command with `"$(omc secret get NAME --nonce N)"`. The nonce is one use and valid for 60 seconds. A command the model writes with `omc secret get` is refused. The host check reads the text of the command: every `http(s)://host` in it must be in `allowedHosts`, and at least one must be there. It is a guard, not a sandbox.
+- `protected`: the command runs as `omc secret proxy --names NAME -- bash -c '<command>'`. The command sees `NAME=__omc_secret_NAME__`, never the value. `omc secret proxy` starts an egress proxy on `127.0.0.1` for that one command. The proxy ends TLS with a leaf certificate from a local CA in `~/.omc/secrets/ca/` (made with `openssl`), and puts the value into headers and bodies only for a host in `allowedHosts`. Any other host gets 403. Each decision is one row in `~/.omc/secrets/egress.jsonl` with names and hosts, never a value. The command's environment trusts the CA through `SSL_CERT_FILE`, `CURL_CA_BUNDLE`, `REQUESTS_CA_BUNDLE` and `NODE_EXTRA_CA_CERTS`.
+
+`omc secret proxy doctor` checks `openssl`, the CA certificate and the system CA bundle. Protected secrets need openssl and a system CA bundle; `env` secrets need neither.
+
+Limits: the hook rewrite runs only for Claude Code Bash calls, not in auto permission mode (an input changed without a decision may be rejected there, which fails closed). A marker inside single quotes is not expanded. `protected` secrets are not reachable by a command that does not go through the proxy.
+
+### Masking
+
+While the group is on, the value of every stored secret and its base64, base64url, hex and URL-encoded forms are replaced with `[REDACTED]` in the output of tools (PostToolUse). Values shorter than four characters are not masked. `OMC_REDACT_TOOL_OUTPUT=1` adds the credential patterns on top.
+
+### Owner probe
+
+`OMC_SECRETS_PROBE=1` makes the standalone server record the capabilities that the client declares at initialize, in `~/.omc/state/secret-probe.json`. `node scripts/secret-probe.mjs capabilities` prints the record. `node scripts/secret-probe.mjs transcript FILE VALUE` counts how often a probe value appears in a session transcript. The probe needs a logged-in Claude Code session and is run by the owner.
 
 ## Enabling Tool Groups
 
