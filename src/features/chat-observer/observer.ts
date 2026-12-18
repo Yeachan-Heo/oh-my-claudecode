@@ -24,19 +24,23 @@ export class ChatObserver {
   private readonly collector: WindowCollector;
   private readonly queue: WindowQueue;
   private readonly clock: () => number;
+  /** The latest time the observer was given. The queue is timed on it, so a replay and a live run use one clock. */
+  private lastSeen: number;
   private pumping = false;
   private idleWaiters: Array<() => void> = [];
 
   constructor(private readonly options: ChatObserverOptions) {
     this.collector = new WindowCollector(options.windows);
     this.clock = options.now ?? Date.now;
+    this.lastSeen = this.clock();
     this.queue = new WindowQueue(QUEUE_LIMIT, QUEUE_MAX_WAIT_MS, message => options.log(`${options.sourceId}: ${message}`));
   }
 
   /** Add one event, after the direct-chat and chat-list filters. A chat without a known name is not written. */
   accept(event: ChatEvent, now: number = this.clock()): void {
+    this.lastSeen = now;
     if (!event.chatName) {
-      this.options.log(`${this.options.sourceId}: skipped a chat without a known name`);
+      this.options.log(`${this.options.sourceId}: skipped a chat with no known name`);
       return;
     }
     if (event.direct && !this.options.includeDirect) return;
@@ -46,12 +50,15 @@ export class ChatObserver {
 
   /** Check the open windows against the clock. Call this every few seconds while the source runs. */
   tick(now: number = this.clock()): void {
+    this.lastSeen = now;
     this.enqueue(this.collector.tick(now), now);
   }
 
   /** Hand over every open window, for a clean shutdown. */
   drain(): void {
-    this.enqueue(this.collector.drain(), this.clock());
+    const now = this.clock();
+    this.lastSeen = now;
+    this.enqueue(this.collector.drain(), now);
   }
 
   /** Resolves once the queue is empty and no window is being handled. */
@@ -78,7 +85,7 @@ export class ChatObserver {
   private async pump(): Promise<void> {
     try {
       for (;;) {
-        const window = this.queue.take(this.clock());
+        const window = this.queue.take(this.lastSeen);
         if (!window) return;
         try {
           await this.options.handle(window);
