@@ -1,3 +1,4 @@
+/* global Buffer */
 /**
  * Marker reader of the generated-file guard. A file is generated when its name matches a known generator output, or when
  * its leading header comment carries a generator marker. The header is the comment lines before the first code line,
