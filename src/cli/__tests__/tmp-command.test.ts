@@ -37,7 +37,7 @@ describe('omc tmp', () => {
     const testFile = makeFile('test_a.py');
     trackTempFile({ stateDir, sessionId: 'sA', filePath: testFile });
 
-    const out = runTmpCommand('status', { cwd: project });
+    const out = runTmpCommand('status', { cwd: project }).output;
 
     expect(out).toContain(`[test] ${realpathSync(testFile)}`);
   });
@@ -46,7 +46,7 @@ describe('omc tmp', () => {
     const old = makeFile('tmp_old.txt');
     trackTempFile({ stateDir, sessionId: 'sA', filePath: old, now: new Date(Date.now() - 8 * DAY_MS) });
 
-    const out = runTmpCommand('dry-run', { cwd: project });
+    const out = runTmpCommand('dry-run', { cwd: project }).output;
 
     expect(out).toContain('tmp_old.txt');
     expect(existsSync(old)).toBe(true);
@@ -68,10 +68,10 @@ describe('omc tmp', () => {
     const file = makeFile('test_f.py');
     trackTempFile({ stateDir, sessionId: 'sA', filePath: file });
 
-    const out = runTmpCommand('forget', { cwd: project, filePath: file });
+    const out = runTmpCommand('forget', { cwd: project, filePath: file }).output;
 
     expect(out).toContain('Forgot 1');
     expect(existsSync(file)).toBe(true);
-    expect(runTmpCommand('status', { cwd: project })).not.toContain('test_f.py');
+    expect(runTmpCommand('status', { cwd: project }).output).not.toContain('test_f.py');
   });
 });
