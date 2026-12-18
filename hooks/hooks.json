@@ -276,6 +276,15 @@
               "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
               "${CLAUDE_PLUGIN_ROOT}/scripts/code-simplifier.mjs"
             ]
+          },
+          {
+            "type": "command",
+            "command": "node",
+            "timeout": 25,
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
+              "${CLAUDE_PLUGIN_ROOT}/scripts/stop-dispatch.mjs"
+            ]
           }
         ]
       }
