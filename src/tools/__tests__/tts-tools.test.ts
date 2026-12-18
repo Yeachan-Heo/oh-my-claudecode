@@ -94,9 +94,9 @@ beforeEach(() => {
   engineDir = mkdtempSync(join(tmpdir(), 'omc-tts-engine-'));
   // An empty configuration directory: no voice section, so no persona, unless a test writes one.
   configDir = mkdtempSync(join(tmpdir(), 'omc-tts-config-'));
-  process.env.CLAUDE_CONFIG_DIR = join(configDir, 'claude');
   // The routes under test are the OpenAI-compatible one alone unless a test names a chain.
   setEnv({ OMC_TTS_API_KEY: KEY, OMC_TTS_BASE_URL: BASE, OMC_TTS_MODEL: 'speech-model-1', OMC_TTS_CHAIN: 'openai' });
+  process.env.CLAUDE_CONFIG_DIR = join(configDir, 'claude');
   fetchMock = vi.fn(async () => audioReply(Buffer.alloc(1000, 7)));
   vi.stubGlobal('fetch', fetchMock);
   vi.mocked(isExternalLLMDisabled).mockReturnValue(false);
