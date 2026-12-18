@@ -7,6 +7,8 @@ import { LOG_FILE, SCOPES, loadToolPolicyConfig, scopePath, setPolicyEnabled, su
 import { POLICIES } from "../../../scripts/lib/tool-policy-catalog.mjs";
 // @ts-expect-error the tool policy core is a standalone hook-safe JavaScript module
 import { trustPolicyFile } from "../../../scripts/lib/tool-policy-custom.mjs";
+// @ts-expect-error the tool policy core is a standalone hook-safe JavaScript module
+import { addPack, removePack, showPack } from "../../../scripts/lib/tool-policy-packs.mjs";
 // @ts-expect-error the state root resolver is a standalone hook-safe JavaScript module
 import { resolveOmcStateRoot } from "../../../scripts/lib/state-root.mjs";
 
@@ -77,6 +79,76 @@ export function toolPolicyTrust(file: string, ctx: ToolPolicyContext): number {
   try {
     const { path, sha256 } = trustPolicyFile({ path: resolve(ctx.cwd, file), home: homeOf(ctx) }) as { path: string; sha256: string };
     out(`trusted ${path} (sha256 ${sha256})`);
+    return 0;
+  } catch (error) {
+    out(`omc tool-policy: ${error instanceof Error ? error.message : String(error)}`);
+    return 1;
+  }
+}
+
+export interface PackAddOptions {
+  all?: boolean;
+  policies?: string[];
+  categories?: string[];
+}
+
+interface PackPolicyInfo {
+  name: string;
+  category: string;
+  description: string;
+  tools: string[];
+  safeUnattended: boolean;
+}
+
+/** Installs a pack from a directory, a .tar.gz archive or an http(s) URL, and enables the selected policies. */
+export async function toolPolicyPackAdd(source: string, options: PackAddOptions, ctx: ToolPolicyContext): Promise<number> {
+  const out = printerOf(ctx);
+  try {
+    const result = (await addPack({
+      source,
+      cwd: ctx.cwd,
+      home: homeOf(ctx),
+      all: options.all === true,
+      policies: options.policies ?? [],
+      categories: options.categories ?? [],
+    })) as { name: string; enabled: string[] };
+    out(`added pack ${result.name}; enabled: ${result.enabled.join(", ") || "none"}`);
+    return 0;
+  } catch (error) {
+    out(`omc tool-policy: ${error instanceof Error ? error.message : String(error)}`);
+    return 1;
+  }
+}
+
+/** Prints the manifest of a pack and whether its checksums hold. No policy file is loaded. */
+export async function toolPolicyPackShow(source: string, ctx: ToolPolicyContext): Promise<number> {
+  const out = printerOf(ctx);
+  try {
+    const pack = (await showPack({ source })) as {
+      name: string;
+      version: string;
+      minOmcVersion?: string;
+      checksums: string;
+      policies: PackPolicyInfo[];
+    };
+    out(`${pack.name} ${pack.version} (minOmcVersion ${pack.minOmcVersion ?? "none"}); checksums ${pack.checksums}`);
+    for (const policy of pack.policies) {
+      const safe = policy.safeUnattended ? "safeUnattended" : "not safeUnattended";
+      out(`  ${policy.name}  (${policy.category}; ${policy.tools.join(", ")}; ${safe}) ${policy.description}`);
+    }
+    return 0;
+  } catch (error) {
+    out(`omc tool-policy: ${error instanceof Error ? error.message : String(error)}`);
+    return 1;
+  }
+}
+
+/** Deletes an installed pack and disables its policies. */
+export function toolPolicyPackRemove(name: string, ctx: ToolPolicyContext): number {
+  const out = printerOf(ctx);
+  try {
+    removePack({ name, home: homeOf(ctx), cwd: ctx.cwd });
+    out(`removed pack ${name}`);
     return 0;
   } catch (error) {
     out(`omc tool-policy: ${error instanceof Error ? error.message : String(error)}`);

@@ -56,7 +56,17 @@ import { sessionSearchCommand } from './commands/session-search.js';
 import { sessionFrictionReportCommand } from './commands/session-friction-report.js';
 import { qualityGatesListCommand } from './commands/quality-gates.js';
 import { finalizeCheck, finalizeInit, finalizeRecordReview, finalizeRequire, finalizeRun } from './commands/finalize.js';
-import { toolPolicyList, toolPolicyReview, toolPolicySetEnabled, toolPolicyShow, toolPolicyStatus, toolPolicyTrust } from './commands/tool-policy.js';
+import {
+  toolPolicyList,
+  toolPolicyPackAdd,
+  toolPolicyPackRemove,
+  toolPolicyPackShow,
+  toolPolicyReview,
+  toolPolicySetEnabled,
+  toolPolicyShow,
+  toolPolicyStatus,
+  toolPolicyTrust,
+} from './commands/tool-policy.js';
 import { teamCommand } from './commands/team.js';
 import { ralphthonCommand } from './commands/ralphthon.js';
 import { ultragoalCommand, ULTRAGOAL_HELP } from './commands/ultragoal.js';
@@ -1347,6 +1357,38 @@ toolPolicyCmd
   .description('Record the SHA-256 of a custom policy file in ~/.omc/tool-policy-trust.json, so the hook runs it until it changes')
   .action((file: string) => {
     process.exitCode = toolPolicyTrust(file, { cwd: process.cwd() });
+  });
+
+toolPolicyCmd
+  .command('add <source>')
+  .description('Install a pack from a directory, a .tar.gz archive or an http(s) URL, after its SHA256SUMS check')
+  .option('--all', 'enable every policy of the pack')
+  .option('--policy <names>', 'enable these policies, comma-separated, instead of the safeUnattended ones')
+  .option('--category <names>', 'enable the policies of these categories, comma-separated')
+  .action(async (source: string, options: { all?: boolean; policy?: string; category?: string }) => {
+    process.exitCode = await toolPolicyPackAdd(
+      source,
+      {
+        all: options.all,
+        policies: options.policy?.split(',').filter(Boolean),
+        categories: options.category?.split(',').filter(Boolean),
+      },
+      { cwd: process.cwd() },
+    );
+  });
+
+toolPolicyCmd
+  .command('show <source>')
+  .description('Print the manifest of a pack and whether its checksums hold; no policy file is loaded')
+  .action(async (source: string) => {
+    process.exitCode = await toolPolicyPackShow(source, { cwd: process.cwd() });
+  });
+
+toolPolicyCmd
+  .command('remove <name>')
+  .description('Delete an installed pack and disable its policies')
+  .action((name: string) => {
+    process.exitCode = toolPolicyPackRemove(name, { cwd: process.cwd() });
   });
 
 toolPolicyCmd
