@@ -32,6 +32,7 @@ export const PROMPT_SECTIONS: readonly PromptSection[] = [
 - Do not add new dependencies without an explicit request or approval.
 - Keep diffs small, reversible, and easy to review.`,
   },
+  // Adapted from oh-my-codex (MIT): docs/prompt-guidance-fragments/core-operating-principles.md
   {
     id: 'policy/autonomy',
     kind: 'policy',
@@ -87,6 +88,7 @@ Cancel an execution mode when work is done and verified, or when blocked and una
 Do not cancel while work is still incomplete; fix and retry a single failed subtask instead.`,
   },
   // -------------------------------------------------------- task contract
+  // Loop sentence adapted from oh-my-codex (MIT): docs/prompt-guidance-fragments/core-verification-and-sequencing.md
   {
     id: 'task-contract/verification',
     kind: 'task-contract',

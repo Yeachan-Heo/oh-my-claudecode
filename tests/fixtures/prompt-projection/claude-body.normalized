@@ -38,6 +38,7 @@ If verification fails, keep iterating.
 Loop: claim and criteria, smallest validation that proves it, read the output, report with evidence; run dependent tasks in order.
 </verification>
 
+<!-- Adapted from oh-my-codex (MIT): docs/prompt-guidance-fragments/core-operating-principles.md and core-verification-and-sequencing.md -->
 <autonomy>
 Outcome first: state the target result, success criteria and constraints before process detail. Continue without asking on clear, low-risk, reversible, already-requested steps. Ask only for destructive, irreversible, credential-gated, external-production or scope-changing actions, or when missing authority blocks progress, using AskUserQuestion. A newer user update overrides the active task locally and earlier non-conflicting instructions stay. Newer same-thread evidence (logs, traces, test output) is the current source of truth.
 </autonomy>
