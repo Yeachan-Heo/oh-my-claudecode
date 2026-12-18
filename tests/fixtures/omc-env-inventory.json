@@ -886,6 +886,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_WIKI_HISTORY",
+      "class": "public"
+    },
+    {
       "name": "OMC_WORKER_LAUNCH_ATTEMPT_ID",
       "class": "internal"
     },
