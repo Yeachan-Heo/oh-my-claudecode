@@ -5,11 +5,13 @@
  * Targets are registered in `.omc/graph-targets.json` and selected per run with `--target NAME`.
  * Without a target a run stays local, as before. Everything here sits behind the switch.
  */
-import { existsSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
+import { join, resolve } from "node:path";
 
 import { atomicWriteFileSync } from "../../lib/atomic-write.js";
 import { isContainerImageReference } from "../../team/container-launch.js";
+import { resolveRunDirHandle } from "./run-dir.js";
 
 export const GRAPH_TARGETS_SWITCH = "OMC_GRAPH_TARGETS";
 
@@ -32,6 +34,8 @@ export class GraphTargetError extends Error {
   }
 }
 
+const GIT_TIMEOUT_MS = 60_000;
+const TAR_TIMEOUT_MS = 120_000;
 const TARGET_NAME = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/;
 const KUBE_NAMESPACE = /^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$/;
 const KUBE_CONTEXT = /^[A-Za-z0-9][A-Za-z0-9_.:@/-]{0,255}$/;
@@ -121,4 +125,81 @@ export function removeGraphTarget(registryPath: string, name: string): void {
   }
   delete targets[name];
   writeRegistry(registryPath, targets);
+}
+
+/** The target a run uses, with the revision it executes and the run-local copy of that revision. */
+export interface ResolvedGraphTarget {
+  readonly name: string;
+  readonly target: GraphTarget;
+  /** Full commit id of the committed HEAD that the run executes. */
+  readonly revision: string;
+  /** Run-local extraction of the revision: container nodes mount it, the agent SDK reads it. */
+  readonly workspace: string;
+  /** `git archive` of the revision: extracted into the workspace, streamed to kubectl. */
+  readonly archive: string;
+}
+
+export interface PrepareGraphTargetOptions {
+  readonly env: NodeJS.ProcessEnv;
+  /** Named target from the registry; undefined keeps the run local. */
+  readonly targetName?: string;
+  readonly runsRoot: string;
+  readonly runId: string;
+  /** Repository whose committed HEAD the run executes. */
+  readonly repoDir: string;
+  readonly registryPath: string;
+}
+
+function gitOutput(cwd: string, args: readonly string[]): string {
+  try {
+    return execFileSync("git", args, {
+      cwd,
+      encoding: "utf8",
+      windowsHide: true,
+      timeout: GIT_TIMEOUT_MS,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+  } catch (error) {
+    throw new GraphTargetError(`git ${args[0]} failed: ${error instanceof Error ? error.message : String(error)}`);
+  }
+}
+
+/**
+ * Resolves the target of one run and materializes its revision. Returns undefined for a local run.
+ * A target run needs a clean tree: the node executes the committed HEAD, not the working copy.
+ */
+export function prepareGraphTarget(options: PrepareGraphTargetOptions): ResolvedGraphTarget | undefined {
+  const { targetName } = options;
+  if (targetName === undefined) return undefined;
+  assertGraphTargetsEnabled(options.env);
+
+  const registry = listGraphTargets(options.registryPath);
+  if (!Object.prototype.hasOwnProperty.call(registry, targetName)) {
+    throw new GraphTargetError(`unknown graph target ${JSON.stringify(targetName)}`);
+  }
+  const target = registry[targetName]!;
+
+  const repoDir = resolve(options.repoDir);
+  const revision = gitOutput(repoDir, ["rev-parse", "--verify", "HEAD"]).trim();
+  if (gitOutput(repoDir, ["status", "--porcelain", "--untracked-files=normal"]).trim() !== "") {
+    throw new GraphTargetError("working tree has uncommitted changes: commit them or use the local target");
+  }
+
+  const runDir = resolveRunDirHandle(resolve(options.runsRoot), options.runId).path;
+  const workspace = join(runDir, "workspace");
+  const archive = join(runDir, "source.tar");
+  rmSync(workspace, { recursive: true, force: true });
+  mkdirSync(workspace, { recursive: true });
+  gitOutput(repoDir, ["archive", "--format=tar", `--output=${archive}`, revision]);
+  try {
+    execFileSync("tar", ["-x", "--no-same-owner", "-f", archive, "-C", workspace], {
+      windowsHide: true,
+      timeout: TAR_TIMEOUT_MS,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+  } catch (error) {
+    throw new GraphTargetError(`cannot extract the revision: ${error instanceof Error ? error.message : String(error)}`);
+  }
+
+  return { name: targetName, target, revision, workspace, archive };
 }
