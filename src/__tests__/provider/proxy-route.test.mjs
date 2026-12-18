@@ -50,16 +50,22 @@ describe.skipIf(process.platform === 'win32')('gateway request routing (router.*
     });
   }
 
-  // Fake provider: records every request it gets and answers 200 with a small JSON body.
-  function fakeProvider() {
+  // Fake provider: records every request it gets and answers with answer(record, res). The default answer is a 200 JSON
+  // message that names the model acme-small.
+  function fakeProvider(answer = null) {
     const seen = [];
     const server = http.createServer((req, res) => {
       const chunks = [];
       req.on('data', (c) => chunks.push(c));
       req.on('end', () => {
-        seen.push({ method: req.method, url: req.url, headers: req.headers, body: Buffer.concat(chunks).toString('utf8') });
+        const record = { method: req.method, url: req.url, headers: req.headers, body: Buffer.concat(chunks).toString('utf8') };
+        seen.push(record);
+        if (answer !== null) {
+          answer(record, res);
+          return;
+        }
         res.writeHead(200, { 'content-type': 'application/json' });
-        res.end('{"type":"message","content":[{"type":"text","text":"ok"}]}');
+        res.end('{"type":"message","model":"acme-small","content":[{"type":"text","text":"ok"}]}');
       });
     });
     return new Promise((done) => {
@@ -279,5 +285,48 @@ describe.skipIf(process.platform === 'win32')('gateway request routing (router.*
     for (const file of walk(c.stateDir)) {
       expect(readFileSync(file, 'utf8')).not.toContain('SECRET-PROMPT');
     }
+  });
+  it('(f) a routed answer names the virtual model id to the client: a JSON answer, and the message_start of a stream; other events stay', async () => {
+    const json = await fakeProvider();
+    const jsonCase = newCase('answers-json', {});
+    setRoute(jsonCase, { model: 'acme-small' });
+    const jsonPort = await startGateway(jsonCase, json.url);
+    const plain = await post(jsonPort, JSON.stringify(text('json')), 'sess-f');
+    expect(plain.status).toBe(200);
+    expect(JSON.parse(plain.text)).toEqual({ type: 'message', model: VIRTUAL, content: [{ type: 'text', text: 'ok' }] });
+
+    const stream = await fakeProvider((record, res) => {
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.write('event: message_start\ndata: {"type":"message_start","message":{"id":"m1","model":"acme-small","content":[]}}\n\n');
+      res.end('event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}\n\n');
+    });
+    const sseCase = newCase('answers-sse', {});
+    setRoute(sseCase, { model: 'acme-small' });
+    const ssePort = await startGateway(sseCase, stream.url);
+    const sse = await post(ssePort, JSON.stringify(text('stream')), 'sess-f2');
+    expect(sse.status).toBe(200);
+    const events = sse.text.split('\n\n').filter(Boolean);
+    expect(events[0]).toBe('event: message_start\ndata: {"type":"message_start","message":{"id":"m1","model":"omc-auto","content":[]}}');
+    expect(events[1]).toBe('event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}');
+  });
+
+  it('(f) an error answer of the provider to a routed request is passed on unchanged; a request that is not routed keeps the model of the answer', async () => {
+    const fake = await fakeProvider((record, res) => {
+      if (record.body.includes('"max_tokens":16')) {
+        res.writeHead(400, { 'content-type': 'application/json' });
+        res.end('{"type":"error","error":{"type":"invalid_request_error","message":"bad"}}');
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end('{"type":"message","model":"acme-small"}');
+    });
+    const c = newCase('errpass', {});
+    setRoute(c, { model: 'acme-small' });
+    const port = await startGateway(c, fake.url);
+    const failed = await post(port, JSON.stringify(text('error')), 'sess-e2');
+    expect(failed.status).toBe(400);
+    expect(failed.text).toBe('{"type":"error","error":{"type":"invalid_request_error","message":"bad"}}');
+    const direct = await post(port, JSON.stringify({ model: 'acme-large', max_tokens: 8, messages: [{ role: 'user', content: 'x' }] }), 'sess-e3');
+    expect(direct.text).toBe('{"type":"message","model":"acme-small"}');
   });
 });
