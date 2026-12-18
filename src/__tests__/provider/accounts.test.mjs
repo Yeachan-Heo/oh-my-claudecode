@@ -112,7 +112,7 @@ describe.skipIf(process.platform === 'win32')('account pool core', () => {
     expect(accounts.select(f.profile, f.env, { session: 's1', now: T0 })).toEqual({ ok: true, account: 'b', reason: 'pinned' });
     accounts.markFailure(f.profile, f.env, { session: 's1', account: 'b', reason: 'quota', resetAt: T0 + HOUR, now: T0 });
     expect(accounts.select(f.profile, f.env, { session: 's1', now: T0 + 1 })).toEqual({ ok: true, account: 'a', reason: 'pinned_benched' });
-    expect(accounts.select(f.profile, f.env, { session: 's1', now: T0 + 2 * HOUR })).toEqual({ ok: true, account: 'b', reason: 'pinned' });
+    expect(accounts.select(f.profile, f.env, { session: 's1', now: T0 + 2 * HOUR })).toEqual({ ok: true, account: 'b', reason: 'returned' });
     const rows = readJournal(f.dir).filter((r) => r.session === 's1');
     expect(rows.map((r) => r.reason)).toEqual(['pin', 'pinned', 'quota', 'pinned_benched', 'returned']);
   });
@@ -248,9 +248,9 @@ describe.skipIf(process.platform === 'win32')('account pool core', () => {
     expect(statSync(pathsOf(f.dir).journal).size).toBeLessThanOrEqual(400 + 300);
   });
 
-  it('rejects strict pinning, pinning to an unknown account, and session names that are not plain names', () => {
+  it('rejects a strict flag that is not true or false, pinning to an unknown account, and session names that are not plain names', () => {
     const f = fixture(join(tmp.dir, 'reject'));
-    expect(() => accounts.pin(f.profile, f.env, { session: 's1', account: 'a', strict: true, now: T0 })).toThrow(/not available yet/);
+    expect(codeOf(() => accounts.pin(f.profile, f.env, { session: 's1', account: 'a', strict: 'yes', now: T0 }))).toBe('bad_argument');
     expect(codeOf(() => accounts.pin(f.profile, f.env, { session: 's1', account: 'zz', now: T0 }))).toBe('bad_argument');
     for (const bad of ['../x', '__proto__', '.', '', 'a/b']) {
       expect(codeOf(() => accounts.markSuccess(f.profile, f.env, { session: bad, account: 'a', now: T0 })), bad).toBe('bad_argument');

@@ -1134,13 +1134,17 @@ function startServer(opts, auth, clientToken, onReady) {
     }
   }
 
-  // No free account: the last quota answer of the account whose bench ends first, with retry-after counted from now. Without
-  // a kept answer a plain rate_limit_error. No provider request is made. Returns the status sent.
+  // No free account: the last quota answer of the account whose bench ends first (the pinned account for a strict pin), with
+  // retry-after counted from now. Without a kept answer a plain rate_limit_error. No provider request is made. Returns the
+  // status sent.
   function answerExhausted(res, pick) {
     const seconds = retryAfterSecondsUntil(pick.resetAt, Date.now());
     const record = pick.account ? accountsLib.lastQuota(pool.view(), env, pick.account) : null;
     if (!record) {
-      const text = JSON.stringify({ type: 'error', error: { type: 'rate_limit_error', message: 'every account is rate limited' } });
+      const message = pick.reason === 'pinned_exhausted'
+        ? `the session is pinned to ${pick.account}, which is rate limited; remove the pin with the accounts command (auto)`
+        : 'every account is rate limited';
+      const text = JSON.stringify({ type: 'error', error: { type: 'rate_limit_error', message } });
       res.writeHead(429, { 'content-type': 'application/json', 'retry-after': String(seconds), 'content-length': Buffer.byteLength(text) });
       res.end(text);
       return 429;

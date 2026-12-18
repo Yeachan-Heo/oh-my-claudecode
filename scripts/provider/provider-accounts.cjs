@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Account command of the provider pool: lists the accounts and the pins, pins and unpins a session, clears the benches of
+// Account command of the provider pool: lists the accounts and the pins, pins and unpins a session or every session (global), clears the benches of
 // an account, prints the account a session would get next, and adds or removes an account of a profile.
 // A slash command runs this from inside a session, so its output goes into the model's context. Output from a session
 // carries ids, types, states, reset times and reasons only: no labels, no key paths, no tokens. Labels print with --labels,
@@ -26,8 +26,8 @@ const NAME = 'provider-accounts';
 const USAGE = [
   'usage: provider-accounts.cjs <command> [options]',
   '  list | status [--json] [--labels]     accounts with state, reset and last reason (status adds the pins)',
-  '  pin <id> [--session <id>]             pin a session to an account (soft pin)',
-  '  auto [--session <id>]                 remove the pin of a session',
+  '  pin <id> [--session <id> | --global] [--strict]   pin a session, or every session without a pin (--global, terminal only)',
+  '  auto [--session <id> | --global]     remove the pin of a session, or the global pin',
   '  reset <id>                            clear the benches of an account',
   '  next [--session <id>]                 print the account a session would get; change nothing',
   '  add <id> --type api-key|oauth-token [--label <text>] [--priority <n>]   terminal only',
@@ -39,8 +39,8 @@ const USAGE = [
 const OPTIONS = {
   list: ['profile', 'json', 'labels'],
   status: ['profile', 'json', 'labels'],
-  pin: ['profile', 'session'],
-  auto: ['profile', 'session'],
+  pin: ['profile', 'session', 'global', 'strict'],
+  auto: ['profile', 'session', 'global'],
   reset: ['profile'],
   next: ['profile', 'session'],
   add: ['profile', 'type', 'label', 'priority'],
@@ -81,7 +81,7 @@ function listing(command, flags, profile, env, inSession) {
     return row;
   });
   if (flags.json) {
-    out(`${JSON.stringify(command === 'status' ? { accounts: rows, pins: status.pins } : { accounts: rows })}\n`);
+    out(`${JSON.stringify(command === 'status' ? { accounts: rows, pins: status.pins, globalPin: status.globalPin } : { accounts: rows })}\n`);
     return EXIT.OK;
   }
   const columns = [
@@ -94,7 +94,10 @@ function listing(command, flags, profile, env, inSession) {
   if (flags.labels) columns.push({ key: 'label', title: 'LABEL' });
   out(table(rows, columns));
   if (command === 'status') {
-    out(status.pins.length === 0 ? 'pins: none\n' : `pins:\n${table(status.pins, [{ key: 'session', title: 'SESSION' }, { key: 'account', title: 'ACCOUNT' }])}`);
+    const mode = (pin) => (pin.strict ? 'strict' : 'soft');
+    const pins = status.pins.map((pin) => ({ session: pin.session, account: pin.account, mode: mode(pin) }));
+    out(pins.length === 0 ? 'pins: none\n' : `pins:\n${table(pins, [{ key: 'session', title: 'SESSION' }, { key: 'account', title: 'ACCOUNT' }, { key: 'mode', title: 'MODE' }])}`);
+    out(status.globalPin ? `global pin: ${status.globalPin.account} (${mode(status.globalPin)})\n` : 'global pin: none\n');
   }
   return EXIT.OK;
 }
@@ -102,6 +105,19 @@ function listing(command, flags, profile, env, inSession) {
 // The command a session prints for the human: no label and no key path, because the output is model context.
 function terminalCommand(parts, profileName) {
   return [process.execPath, __filename, ...parts, ...(profileName ? ['--profile', profileName] : [])].map(quote).join(' ');
+}
+
+// The session that pin or auto acts on: the selector, or null for --global. A global pin reaches the sessions of other
+// windows, so it is a terminal command only; --global and --session do not go together.
+function scopeOf(command, flags, inSession, selector) {
+  if (!flags.global) {
+    const session = selector();
+    if (session === null) throw new UsageError(`${command} needs --session <id> or --global in a terminal`);
+    return session;
+  }
+  if (flags.session !== undefined) throw new UsageError('--global and --session do not go together');
+  if (inSession) throw new UsageError('--global needs a terminal: a session pins only itself');
+  return null;
 }
 
 // The type and the priority of an add, checked the same way in a session and in a terminal.
@@ -135,6 +151,8 @@ function run(argv, env) {
       options: {
         profile: { type: 'string' },
         session: { type: 'string' },
+        global: { type: 'boolean' },
+        strict: { type: 'boolean' },
         json: { type: 'boolean' },
         labels: { type: 'boolean' },
         type: { type: 'string' },
@@ -183,17 +201,15 @@ function run(argv, env) {
     case 'status':
       return listing(command, flags, profile, env, inSession);
     case 'pin': {
-      const session = selector();
-      if (session === null) throw new UsageError('pin needs --session <id> in a terminal');
-      accounts.pin(profile, env, { session, account: id, source: sourceOf('pin') });
-      out(`pinned ${id}\n`);
+      const session = scopeOf(command, flags, inSession, selector);
+      accounts.pin(profile, env, { session, account: id, strict: flags.strict === true, source: sourceOf('pin') });
+      out(`pinned ${id}${flags.strict === true ? ' (strict)' : ''}${session === null ? ' for every session' : ''}\n`);
       return EXIT.OK;
     }
     case 'auto': {
-      const session = selector();
-      if (session === null) throw new UsageError('auto needs --session <id> in a terminal');
+      const session = scopeOf(command, flags, inSession, selector);
       accounts.unpin(profile, env, { session, source: sourceOf('unpin') });
-      out('auto\n');
+      out(session === null ? 'auto for every session\n' : 'auto\n');
       return EXIT.OK;
     }
     case 'reset':

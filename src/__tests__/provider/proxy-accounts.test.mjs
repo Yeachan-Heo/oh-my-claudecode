@@ -454,6 +454,7 @@ describe.skipIf(process.platform === 'win32')('gateway account pool', () => {
     accounts.markFailure(profile, c.env, { session: 'strict-1', account: 'alpha', reason: 'quota', resetAt: Date.now() + HOUR });
     const results = await Promise.all(Array.from({ length: 13 }, () => call(c, { session: 'strict-1' })));
     expect(results.map((r) => r.status)).toEqual(Array(13).fill(429));
+    expect(results[0].text).toContain('pinned to alpha');
     expect(fake.seen).toHaveLength(0);
     expect(journal(c).filter((row) => row.reason === 'pinned_exhausted')).toHaveLength(1);
 

@@ -368,8 +368,8 @@ Two small opt-in changes outside `scripts/provider/` let a provider session work
 
 ```
 provider-accounts.cjs list | status [--json] [--labels]
-provider-accounts.cjs pin <id> [--session <id>]
-provider-accounts.cjs auto [--session <id>]
+provider-accounts.cjs pin <id> [--session <id> | --global] [--strict]
+provider-accounts.cjs auto [--session <id> | --global]
 provider-accounts.cjs reset <id>
 provider-accounts.cjs next [--session <id>]
 provider-accounts.cjs add <id> --type api-key|oauth-token [--label <text>] [--priority <n>]
@@ -377,7 +377,7 @@ provider-accounts.cjs remove <id>
 ```
 
 - The output of `list` and `status` has the id, type, state, reset time and last reason of each account. It has no labels, key paths or tokens. `--labels` adds the labels; a session cannot use it (exit 2).
-- The session selector is `CLAUDE_CODE_SESSION_ID` inside a session and `--session <id>` in a terminal. A session takes no `--session`. `pin`, `auto`, `reset` and `next` run from a session; their journal rows carry the source `session`.
+- The session selector is `CLAUDE_CODE_SESSION_ID` inside a session and `--session <id>` in a terminal. A session takes no `--session`. `pin`, `auto`, `reset` and `next` run from a session; their journal rows carry the source `session`. `pin --global` and `auto --global` need a terminal: the global pin reaches every session without a pin of its own.
 - `add` and `remove` need a terminal. Inside a session they exit with code 2 and print the command to run in a separate terminal. `add` in a terminal prints one command: it reads the token without echo into a 0600 file in a 0700 directory (`keys/<profile>/<id>/token` next to the profiles file), and then adds the account to the profile. The profile file must not contain comments (a rewrite would lose them) and must have an accounts list, not a single `apiKey`. `remove` deletes the account from the profile and leaves its key file. Adding an account whose key file another account already reads prints a warning.
 - Changes reach a running gateway on its next request: `pin`, `auto`, `reset` and `next` through `accounts/state.json`, `add` and `remove` through the profile file mtime. No restart is needed.
 
@@ -484,6 +484,7 @@ With `accountPool.enabled` set to `true` and the proxy started with `--profile`,
 - 429 without such a reset: retried on the same account with a delay. After `throttleBenchAfter` in a row (default 3) the account is benched for 30 seconds, then 2 minutes, then 5 minutes (reason `throttle_limit`).
 - 403: answered to the client. The third in a row benches the account for 10 minutes (reason `forbidden`).
 - 5xx or a transport failure: retried twice on the account, then once on the next account, then answered.
+- Pins. A session pin (`pin <id>`) is soft: while its account is benched the session moves to another account (journal reason `pinned_benched`) and goes back to the pinned account after the reset (reason `returned`). `pin <id> --strict` never moves: while the pinned account is benched, the client gets that account's last quota answer with retry-after counted from now, no request reaches the provider, and the journal gets one `pinned_exhausted` row per reset. `pin <id> --global` applies to every session without a pin of its own; a session pin overrides it. `auto` removes the session pin and `auto --global` the global pin.
 - Every account benched: the client gets the last quota answer of the account whose bench ends first, with `retry-after` counted from now. No request goes to the provider.
 - Concurrency is limited per account (`maxConcurrencyPerAccount`, default 16); the total is that limit times the number of accounts. Changing the limit needs `stop` and `start`.
 - `/health` without a token shows counters only (`rotations`), never account ids or labels. Benches are written to the journal `accounts/journal.jsonl` of the profile state directory, with ids and reasons only.
