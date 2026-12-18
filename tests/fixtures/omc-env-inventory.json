@@ -514,6 +514,14 @@
       "class": "internal"
     },
     {
+      "name": "OMC_PRESERVE_DIRTY",
+      "class": "public"
+    },
+    {
+      "name": "OMC_PRESERVE_MAX_BYTES",
+      "class": "public"
+    },
+    {
       "name": "OMC_PROJECT_MEMORY_FRAME",
       "class": "public"
     },
@@ -618,6 +626,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_REVIEW_NOTIFY",
+      "class": "internal"
+    },
+    {
       "name": "OMC_ROUTING_DEFAULT_TIER",
       "class": "internal"
     },
@@ -692,6 +704,10 @@
     {
       "name": "OMC_SLACK_WEBHOOK_URL",
       "class": "internal"
+    },
+    {
+      "name": "OMC_STANDING_CONSENTS",
+      "class": "public"
     },
     {
       "name": "OMC_STATE_DIR",

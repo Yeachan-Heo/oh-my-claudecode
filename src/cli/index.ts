@@ -52,8 +52,10 @@ import { doctorTeamRoutingCommand } from './commands/doctor-team-routing.js';
 import { doctorJevCommand } from './commands/doctor-jev.js';
 import { jevStatusCommand } from './commands/jev-status.js';
 import { capabilitiesCheckCommand, capabilitiesLockCommand } from './commands/capabilities.js';
+import { consentGrantCommand, consentListCommand, consentRevokeCommand } from './commands/consent.js';
 import { sessionSearchCommand } from './commands/session-search.js';
 import { sessionFrictionReportCommand } from './commands/session-friction-report.js';
+import { reviewNotifyDrainCommand, reviewNotifySendCommand, reviewNotifyStatusCommand } from './commands/review-notify.js';
 import { qualityGatesListCommand } from './commands/quality-gates.js';
 import { teamCommand } from './commands/team.js';
 import { ralphthonCommand } from './commands/ralphthon.js';
@@ -1339,6 +1341,76 @@ capabilitiesCmd
   .action(async (options) => {
     const exitCode = await capabilitiesCheckCommand(options);
     process.exit(exitCode);
+  });
+
+/**
+ * Consent command - standing consents, granted by the user in a terminal
+ */
+const consentCmd = program
+  .command('consent')
+  .description('Grant, list and revoke standing consents for exact Bash commands')
+  .addHelpText('after', `
+Examples:
+  $ omc consent grant --bash "git push origin dev" --max-uses 2 --ttl 2h
+  $ omc consent list
+  $ omc consent revoke <id>`);
+
+consentCmd
+  .command('grant')
+  .description('Grant a standing consent after typing yes in a terminal')
+  .option('--bash <command>', 'The exact Bash command to allow')
+  .option('--edit <path>', 'One file to allow an edit of')
+  .option('--webfetch <host>', 'One host to allow WebFetch of')
+  .option('--max-uses <n>', 'How many times the command may run (default: 1)')
+  .option('--ttl <duration>', 'How long the consent lasts, for example 2h, 30m or 1d')
+  .option('--global', 'Allow the command in every project, not only this one')
+  .action(async (options) => {
+    process.exit(await consentGrantCommand(options));
+  });
+
+consentCmd
+  .command('list')
+  .description('List the standing consents and their status')
+  .action(async () => {
+    process.exit(await consentListCommand());
+  });
+
+consentCmd
+  .command('revoke <id>')
+  .description('Revoke a standing consent by id')
+  .action(async (id: string) => {
+    process.exit(await consentRevokeCommand(id));
+  });
+
+/**
+ * Review-notify command - a Lark/Feishu mention of the reviewer GitHub has just been asked (OMC_REVIEW_NOTIFY=1)
+ */
+const reviewNotifyCmd = program
+  .command('review-notify')
+  .description('Send a verified Lark/Feishu mention to the reviewer that GitHub has just been asked')
+  .addHelpText('after', `\nExamples:\n  $ omc review-notify send --request-result result.json --reviewer-summary "Checks the parser"\n  $ omc review-notify drain\n  $ omc review-notify status`);
+
+reviewNotifyCmd
+  .command('send')
+  .description('Send the notification for a reviewer-plan request result ("-" reads stdin)')
+  .requiredOption('--request-result <file>', 'Result of reviewer-plan.mjs request --execute')
+  .option('--reviewer-summary <text>', 'Short summary of the change for the reviewer')
+  .action(async (options) => {
+    process.exit(await reviewNotifySendCommand(options));
+  });
+
+reviewNotifyCmd
+  .command('drain')
+  .description('Send the queued notifications whose delivery window is open')
+  .action(async () => {
+    process.exit(await reviewNotifyDrainCommand());
+  });
+
+reviewNotifyCmd
+  .command('status')
+  .description('Show the latest status of every recorded notification')
+  .action(() => {
+    process.exit(reviewNotifyStatusCommand());
   });
 
 /**
