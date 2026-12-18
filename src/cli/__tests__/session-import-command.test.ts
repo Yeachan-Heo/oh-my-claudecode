@@ -1,0 +1,82 @@
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import { tmpdir } from 'os';
+import { join } from 'path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { sessionImportCommand } from '../commands/session-import.js';
+
+const ROLLOUT = [
+  { type: 'session_meta', payload: { id: 'rollout-cli', cwd: '/work/app', title: 'CLI import' } },
+  { type: 'event_msg', payload: { type: 'user_message', message: 'hello from the rollout' } },
+  { type: 'event_msg', payload: { type: 'agent_message', message: 'hi back' } },
+]
+  .map((record) => JSON.stringify(record))
+  .join('\n');
+
+describe('omc session import command', () => {
+  let root: string;
+  let previousStateDir: string | undefined;
+  let logs: string[];
+  let errors: string[];
+
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), 'omc-session-import-cli-'));
+    previousStateDir = process.env.OMC_STATE_DIR;
+    process.env.OMC_STATE_DIR = join(root, 'state');
+    logs = [];
+    errors = [];
+    vi.spyOn(console, 'log').mockImplementation((...args: unknown[]) => {
+      logs.push(args.map(String).join(' '));
+    });
+    vi.spyOn(console, 'error').mockImplementation((...args: unknown[]) => {
+      errors.push(args.map(String).join(' '));
+    });
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    if (previousStateDir === undefined) delete process.env.OMC_STATE_DIR;
+    else process.env.OMC_STATE_DIR = previousStateDir;
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  it('exits 2 with a usage message when neither a file nor --discover is given', async () => {
+    const code = await sessionImportCommand(undefined, { cwd: root });
+
+    expect(code).toBe(2);
+    expect(errors.join('\n')).toContain('Usage: omc session import');
+  });
+
+  it('imports a file into the OMC imports directory under OMC_STATE_DIR and prints the document path', async () => {
+    const source = join(root, 'rollout.jsonl');
+    writeFileSync(source, `${ROLLOUT}\n`);
+
+    const code = await sessionImportCommand(source, { cwd: root });
+
+    expect(code).toBe(0);
+    const documentLine = logs.find((line) => line.startsWith('Document: '));
+    expect(documentLine).toBeDefined();
+    const documentPath = documentLine!.slice('Document: '.length);
+    expect(documentPath.startsWith(process.env.OMC_STATE_DIR!)).toBe(true);
+    expect(readFileSync(documentPath, 'utf8')).toContain('hello from the rollout');
+  });
+
+  it('prints the result as one JSON object with --json', async () => {
+    const source = join(root, 'rollout.jsonl');
+    writeFileSync(source, `${ROLLOUT}\n`);
+
+    const code = await sessionImportCommand(source, { cwd: root, json: true });
+
+    expect(code).toBe(0);
+    expect(JSON.parse(logs.join('\n'))).toMatchObject({ provider: 'codex', messages: 2, quarantined: 0 });
+  });
+
+  it('exits 2 for a file of an unsupported format and names the supported ones', async () => {
+    const source = join(root, 'other.json');
+    writeFileSync(source, '{"hello":"world"}\n');
+
+    const code = await sessionImportCommand(source, { cwd: root });
+
+    expect(code).toBe(2);
+    expect(errors.join('\n')).toContain('Supported:');
+  });
+});
