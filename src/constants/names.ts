@@ -33,6 +33,7 @@ export const TOOL_CATEGORIES = {
   IMAGE: 'image',
   MEDIA: 'media',
   TTS: 'tts',
+  MUSIC: 'music',
 } as const;
 export type ToolCategory = typeof TOOL_CATEGORIES[keyof typeof TOOL_CATEGORIES];
 

@@ -10,6 +10,7 @@ import { OPT_IN_GROUPS, isToolGroupEnabled } from '../../scripts/lib/tool-groups
 import { hindsightTools } from './hindsight-tools.js';
 import { imageTools } from './image/tool.js';
 import { mediaToolsFor } from './media/tool.js';
+import { musicTools } from './media/music.js';
 import { ttsTools } from './tts/tool.js';
 import { telegramTools } from './telegram-tools.js';
 
@@ -31,6 +32,7 @@ const GROUP_INSTRUCTIONS: Record<string, string> = {
   [TOOL_CATEGORIES.IMAGE]: 'image: generate_image creates and edits images.',
   [TOOL_CATEGORIES.MEDIA]: 'media: video_generate and music_generate run in the background; read them with status.',
   [TOOL_CATEGORIES.TTS]: 'tts: tts writes speech audio to a file.',
+  [TOOL_CATEGORIES.MUSIC]: 'music: generate_music writes a song to a file.',
 };
 
 /**
@@ -52,6 +54,9 @@ export function buildOptInTools(env: OptInEnv = process.env): ToolDef[] {
       : []),
     ...(isToolGroupEnabled(TOOL_CATEGORIES.TTS, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory(ttsTools, TOOL_CATEGORIES.TTS)
+      : []),
+    ...(isToolGroupEnabled(TOOL_CATEGORIES.MUSIC, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
+      ? tagCategory(musicTools, TOOL_CATEGORIES.MUSIC)
       : []),
     ...(isToolGroupEnabled(TOOL_CATEGORIES.TELEGRAM, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory(telegramTools, TOOL_CATEGORIES.TELEGRAM)
