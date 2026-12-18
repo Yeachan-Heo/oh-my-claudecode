@@ -159,16 +159,17 @@ describe("chat routes in the reply listener", () => {
 });
 
 describe("pane titles for routed sessions", () => {
+  // Panes %8 and %9 are used by no other case, so an earlier case does not name them first.
   const ROUTES_TWO = parseReplyRoutes([
-    { platform: "telegram", chat: "123", target: { pane: "%7" }, allowFrom: ["42"], activation: "always" },
     { platform: "telegram", chat: "124", target: { pane: "%8" }, allowFrom: ["42"], activation: "always" },
+    { platform: "telegram", chat: "125", target: { pane: "%9" }, allowFrom: ["42"], activation: "always" },
   ]);
   const configWithTwoRoutes = (): ReplyListenerDaemonConfig => ({ ...daemonConfig(), routes: ROUTES_TWO });
   const settle = () => new Promise((resolve) => setImmediate(resolve));
 
   it("names an empty pane after the first sentence of the first routed request, at most 40 characters", async () => {
     vi.mocked(tmuxExec).mockImplementation((args: string[]) => (args[0] === "display-message" ? "" : ""));
-    telegram.updates.push(update(4, 503, "Run the whole test suite now. Then report the result.", 42, 123));
+    telegram.updates.push(update(4, 503, "Run the whole test suite now. Then report the result.", 42, 124));
     const state = daemonState();
 
     await pollTelegram(configWithTwoRoutes(), state, rateLimiter);
@@ -176,14 +177,14 @@ describe("pane titles for routed sessions", () => {
     await settle();
 
     expect(tmuxExec).toHaveBeenCalledWith(
-      ["select-pane", "-t", "%7", "-T", "Run the whole test suite now"],
+      ["select-pane", "-t", "%8", "-T", "Run the whole test suite now"],
       expect.anything(),
     );
   });
 
   it("keeps a pane title that is already set", async () => {
     vi.mocked(tmuxExec).mockImplementation((args: string[]) => (args[0] === "display-message" ? "my work" : ""));
-    telegram.updates.push(update(5, 504, "a second request", 42, 124));
+    telegram.updates.push(update(5, 504, "a second request", 42, 125));
     const state = daemonState();
 
     await pollTelegram(configWithTwoRoutes(), state, rateLimiter);
