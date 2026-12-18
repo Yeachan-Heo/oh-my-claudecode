@@ -38,6 +38,11 @@ describe('star reminder state (scripts/lib/star-reminder.mjs)', () => {
     expect(starReminderStatePath()).toBe(join(sandbox, 'state', 'omc', 'star-reminder.json'));
   });
 
+  it('keeps the state under OMC_HOME when it is set', () => {
+    vi.stubEnv('OMC_HOME', join(sandbox, 'omc-home'));
+    expect(starReminderStatePath()).toBe(join(sandbox, 'omc-home', 'state', 'star-reminder.json'));
+  });
+
   it('reads defaults when no state file exists', () => {
     expect(readStarReminderState()).toEqual({ checkedAt: null, starred: null, shownAt: null });
   });
