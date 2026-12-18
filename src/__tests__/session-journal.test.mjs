@@ -1,4 +1,4 @@
-/* global process */
+/* global process, Buffer */
 /**
  * Session journal (scripts/lib/session-journal.mjs): the events of a session kept per session and agent, the block that
  * SessionStart adds after a compaction with OMC_COMPACT_STATE=1, the session_resume tool that reads a row back, and the

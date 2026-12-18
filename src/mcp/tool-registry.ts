@@ -29,6 +29,7 @@ import { wikiTools } from '../tools/wiki-tools.js';
 import { skillsTools } from '../tools/skills-tools.js';
 import { taskListTool } from '../tools/task-list-tools.js';
 import { outputTools } from '../tools/output-tools.js';
+import { sessionResumeTool } from '../tools/session-history-tools.js';
 import { isSharedMemoryEnabled } from '../lib/shared-memory.js';
 import { TOOL_CATEGORIES, type ToolCategory } from '../constants/index.js';
 import { filterDisabledTools, tagCategory } from './disable-tools.js';
@@ -80,6 +81,10 @@ export function buildAllTools(env: OptInEnv = process.env): ToolDef[] {
     // Opt-in: the output tools are registered only when OMC_OUTPUT_INDEX=1 is set when the server starts.
     ...(env.OMC_OUTPUT_INDEX === '1'
       ? tagCategory(outputTools as unknown as ToolDef[], TOOL_CATEGORIES.OUTPUT)
+      : []),
+    // Opt-in: session_resume is registered only when OMC_COMPACT_STATE=1 is set when the server starts (the session journal).
+    ...(env.OMC_COMPACT_STATE === '1'
+      ? tagCategory([sessionResumeTool] as unknown as ToolDef[], TOOL_CATEGORIES.OUTPUT)
       : []),
     // Opt-in groups (OMC_ENABLE_TOOLS): off unless named.
     ...buildOptInTools(env),
