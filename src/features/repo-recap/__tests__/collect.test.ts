@@ -22,7 +22,7 @@ function fakeGh(routes: Array<[string, GhExecResult]>) {
   return { runner, calls };
 }
 
-function pr(number: number, author: string, additions: number, changedFiles: number, files: string[], extra: Record<string, unknown> = {}): OpenPr {
+function pr(number: number, author: string, additions: number, changedFiles: number, files: string[], extra: Partial<OpenPr> = {}): OpenPr {
   return {
     number,
     title: `PR ${number}`,
@@ -197,14 +197,14 @@ describe('collectRepoRecap', () => {
   });
 
   it('reports a failing list call with the gh stderr', () => {
-    const { runner } = fakeGh(fullRoutes().map(([p, r]) => (p === 'issue list --state open' ? [p, fail('rate limited')] : [p, r])));
+    const { runner } = fakeGh(fullRoutes().map(([p, r]): [string, GhExecResult] => (p === 'issue list --state open' ? [p, fail('rate limited')] : [p, r])));
     const result = collectRepoRecap({ cwd: '/tmp' }, runner);
     expect(result.ok).toBe(false);
     if (!result.ok) expect(result.reason).toMatch(/rate limited/);
   });
 
   it('rejects malformed JSON from gh instead of guessing', () => {
-    const { runner } = fakeGh(fullRoutes().map(([p, r]) => (p === 'pr list --state open' ? [p, ok('not json')] : [p, r])));
+    const { runner } = fakeGh(fullRoutes().map(([p, r]): [string, GhExecResult] => (p === 'pr list --state open' ? [p, ok('not json')] : [p, r])));
     const result = collectRepoRecap({ cwd: '/tmp' }, runner);
     expect(result.ok).toBe(false);
     if (!result.ok) expect(result.reason).toMatch(/cannot parse gh pr list output/);

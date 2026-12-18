@@ -149,3 +149,227 @@ export function classifyPrs(prs: OpenPr[], ownAuthors: ReadonlySet<string>): PrC
 
   return { prs: classified, clusters };
 }
+
+export interface RepoRef {
+  nameWithOwner: string;
+  url: string;
+}
+
+export interface IssueItem {
+  number: number;
+  title: string;
+  author: string;
+  createdAt: string;
+  url: string;
+  labels: string[];
+  assignees: string[];
+}
+
+export interface ReleaseItem {
+  tagName: string;
+  name: string;
+  publishedAt: string;
+  isPrerelease: boolean;
+}
+
+export interface MergedPrItem {
+  number: number;
+  title: string;
+  author: string;
+  mergedAt: string;
+  url: string;
+}
+
+export interface OwnAuthors {
+  source: 'collaborators' | 'merged-authors';
+  logins: string[];
+  /** Set when the collaborators list was unavailable and the fallback was used. */
+  note?: string;
+}
+
+export interface RepoRecapData {
+  repo: RepoRef;
+  pullRequests: PrClassification;
+  issues: IssueItem[];
+  releases: ReleaseItem[];
+  mergedPullRequests: MergedPrItem[];
+  ownAuthors: OwnAuthors;
+}
+
+export type RepoRecapResult = { ok: true; data: RepoRecapData } | { ok: false; reason: string };
+
+export interface RepoRecapOptions {
+  cwd: string;
+  /** `owner/repo`; defaults to the repository of `cwd`. */
+  repo?: string;
+}
+
+class RecapError extends Error {}
+
+/** Reads the recap through gh. Any failed or unparsable call stops the run with its reason. */
+export function collectRepoRecap(options: RepoRecapOptions, runner: GhRunner = defaultGhRunner): RepoRecapResult {
+  try {
+    return { ok: true, data: readRecap(options, runner) };
+  } catch (error) {
+    if (error instanceof RecapError) return { ok: false, reason: error.message };
+    throw error;
+  }
+}
+
+function readRecap(options: RepoRecapOptions, runner: GhRunner): RepoRecapData {
+  const run = (args: string[]): GhExecResult => runner(args, options.cwd);
+
+  const auth = run(['auth', 'status']);
+  if (auth.status !== 0) {
+    throw new RecapError(`gh auth status failed; run "gh auth login" if you are not logged in:\n${auth.stderr.trim().slice(0, 400)}`);
+  }
+
+  const repo = parseRepo(must(run(['repo', 'view', ...(options.repo ? [options.repo] : []), '--json', 'nameWithOwner,url']), 'repo view'));
+  const scope = ['--repo', repo.nameWithOwner];
+
+  const openPrs = parseArray<RawPr>(
+    must(run(['pr', 'list', '--state', 'open', '--limit', String(OPEN_PR_LIMIT), '--json', 'number,title,author,createdAt,url,additions,changedFiles,reviewDecision,isDraft,files', ...scope]), 'pr list'),
+    'pr list',
+  ).map(toOpenPr);
+  const issues = parseArray<RawIssue>(
+    must(run(['issue', 'list', '--state', 'open', '--limit', String(ISSUE_LIMIT), '--json', 'number,title,author,createdAt,url,labels,assignees', ...scope]), 'issue list'),
+    'issue list',
+  ).map(toIssue);
+  const releases = parseArray<RawRelease>(
+    must(run(['release', 'list', '--limit', String(RELEASE_LIMIT), '--json', 'tagName,name,publishedAt,isPrerelease', ...scope]), 'release list'),
+    'release list',
+  ).map((raw) => ({ tagName: raw.tagName, name: raw.name, publishedAt: raw.publishedAt, isPrerelease: raw.isPrerelease }));
+  const mergedRaw = parseArray<RawMergedPr>(
+    must(run(['pr', 'list', '--state', 'merged', '--limit', String(MERGED_PR_LIMIT), '--json', 'number,title,author,mergedAt,url', ...scope]), 'merged pr list'),
+    'merged pr list',
+  );
+  const mergedPullRequests = mergedRaw.map(toMergedPr);
+
+  const collaborators = run(['api', `repos/${repo.nameWithOwner}/collaborators`, '--paginate', '--jq', '.[].login']);
+  const ownAuthors: OwnAuthors = collaborators.status === 0
+    ? { source: 'collaborators', logins: lines(collaborators.stdout) }
+    : {
+        source: 'merged-authors',
+        logins: [...new Set(mergedPullRequests.map((pr) => pr.author))],
+        note: `collaborators unavailable (${firstLine(collaborators.stderr)}); own PRs are authors of recently merged PRs`,
+      };
+
+  return {
+    repo,
+    pullRequests: classifyPrs(openPrs, new Set(ownAuthors.logins)),
+    issues,
+    releases,
+    mergedPullRequests,
+    ownAuthors,
+  };
+}
+
+interface RawAuthor {
+  login?: string | null;
+}
+
+interface RawPr {
+  number: number;
+  title: string;
+  author?: RawAuthor | null;
+  createdAt: string;
+  url: string;
+  additions: number;
+  changedFiles: number;
+  reviewDecision?: string | null;
+  isDraft: boolean;
+  files?: Array<{ path: string }> | null;
+}
+
+interface RawIssue {
+  number: number;
+  title: string;
+  author?: RawAuthor | null;
+  createdAt: string;
+  url: string;
+  labels?: Array<{ name: string }> | null;
+  assignees?: RawAuthor[] | null;
+}
+
+interface RawRelease {
+  tagName: string;
+  name: string;
+  publishedAt: string;
+  isPrerelease: boolean;
+}
+
+interface RawMergedPr {
+  number: number;
+  title: string;
+  author?: RawAuthor | null;
+  mergedAt: string;
+  url: string;
+}
+
+function toOpenPr(raw: RawPr): OpenPr {
+  return {
+    number: raw.number,
+    title: raw.title,
+    author: raw.author?.login ?? '',
+    createdAt: raw.createdAt,
+    url: raw.url,
+    additions: raw.additions,
+    changedFiles: raw.changedFiles,
+    reviewDecision: raw.reviewDecision || null,
+    isDraft: raw.isDraft,
+    files: (raw.files ?? []).map((file) => file.path),
+  };
+}
+
+function toIssue(raw: RawIssue): IssueItem {
+  return {
+    number: raw.number,
+    title: raw.title,
+    author: raw.author?.login ?? '',
+    createdAt: raw.createdAt,
+    url: raw.url,
+    labels: (raw.labels ?? []).map((label) => label.name),
+    assignees: (raw.assignees ?? []).map((assignee) => assignee.login ?? '').filter((login) => login !== ''),
+  };
+}
+
+function toMergedPr(raw: RawMergedPr): MergedPrItem {
+  return { number: raw.number, title: raw.title, author: raw.author?.login ?? '', mergedAt: raw.mergedAt, url: raw.url };
+}
+
+function must(result: GhExecResult, what: string): string {
+  if (result.status !== 0) {
+    throw new RecapError(`cannot read ${what}:\n${result.stderr.trim().slice(0, 400)}`);
+  }
+  return result.stdout;
+}
+
+function parseJson(stdout: string, what: string): unknown {
+  try {
+    return JSON.parse(stdout);
+  } catch {
+    throw new RecapError(`cannot parse gh ${what} output`);
+  }
+}
+
+function parseArray<T>(stdout: string, what: string): T[] {
+  const value = parseJson(stdout, what);
+  if (!Array.isArray(value)) throw new RecapError(`cannot parse gh ${what} output`);
+  return value as T[];
+}
+
+function parseRepo(stdout: string): RepoRef {
+  const value = parseJson(stdout, 'repo view') as Partial<RepoRef> | null;
+  if (!value || typeof value.nameWithOwner !== 'string' || typeof value.url !== 'string') {
+    throw new RecapError('cannot parse gh repo view output');
+  }
+  return { nameWithOwner: value.nameWithOwner, url: value.url };
+}
+
+function lines(text: string): string[] {
+  return text.split('\n').map((line) => line.trim()).filter((line) => line !== '');
+}
+
+function firstLine(text: string): string {
+  return lines(text)[0] ?? 'no details';
+}
