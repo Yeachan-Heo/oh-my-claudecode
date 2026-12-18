@@ -40,6 +40,7 @@ export interface BashCall {
   resultBytes: number;
   isError: boolean;
   agent: string | null;
+  ts: string | null;
 }
 
 export function readTranscript(file: string, options?: { agent?: string | null }): Promise<TranscriptRead>;

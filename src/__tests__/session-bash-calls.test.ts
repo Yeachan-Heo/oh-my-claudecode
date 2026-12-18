@@ -48,8 +48,8 @@ describe('readBashCalls', () => {
       toolResult('toolu_2', 'boom', true),
     ]);
     expect(await readBashCalls(file)).toEqual([
-      { command: 'git status', resultBytes: 300, isError: false, agent: null },
-      { command: 'false', resultBytes: 4, isError: true, agent: null },
+      { command: 'git status', resultBytes: 300, isError: false, agent: null, ts: '2026-12-18T10:00:00.000Z' },
+      { command: 'false', resultBytes: 4, isError: true, agent: null, ts: '2026-12-18T10:00:00.000Z' },
     ]);
   });
 
@@ -86,7 +86,9 @@ describe('readBashCalls', () => {
 
   it('gives a call without a result zero bytes and no error', async () => {
     const file = writeJsonl('s.jsonl', [toolUse('m1', 'toolu_1', 'Bash', { command: 'sleep 1' })]);
-    expect(await readBashCalls(file)).toEqual([{ command: 'sleep 1', resultBytes: 0, isError: false, agent: null }]);
+    expect(await readBashCalls(file)).toEqual([
+      { command: 'sleep 1', resultBytes: 0, isError: false, agent: null, ts: '2026-12-18T10:00:00.000Z' },
+    ]);
   });
 
   it('names the subagent of a subagent transcript', async () => {
@@ -95,7 +97,7 @@ describe('readBashCalls', () => {
       toolResult('toolu_1', 'x'),
     ]);
     expect(await readBashCalls(file, { agent: 'agent-1' })).toEqual([
-      { command: 'ls', resultBytes: 1, isError: false, agent: 'agent-1' },
+      { command: 'ls', resultBytes: 1, isError: false, agent: 'agent-1', ts: '2026-12-18T10:00:00.000Z' },
     ]);
   });
 });

@@ -14,6 +14,7 @@ export const CLASSIFY_LIMIT = 500;
 // Exit codes of `rtk rewrite` that mean the command is rewritable (see scripts/lib/rtk-rewrite.mjs).
 const REWRITABLE_CODES: ReadonlySet<number | null> = new Set([0, 3]);
 const RTK_COMMAND = /^\s*rtk(\s|$)/;
+const FAMILY_LIMIT = 10;
 
 const ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/;
 const SEPARATORS: ReadonlySet<string> = new Set([';', ';;', ';&', ';;&', '&&', '||', '|', '|&', '&', '(', ')', '\n']);
@@ -77,6 +78,89 @@ export function rewritableVerdicts(calls: ReadonlyArray<{ command: string; resul
     verdicts.set(command, REWRITABLE_CODES.has(code));
   }
   return verdicts;
+}
+
+export interface FamilyTotal {
+  name: string;
+  // Simple commands of this family; a joined command counts once per segment.
+  commands: number;
+  // Result bytes of the calls whose first segment is this family.
+  bytes: number;
+}
+
+export interface DiscoverTotals {
+  commands: number;
+  resultBytes: number;
+  rewritable: number | null;
+  rewritableBytes: number | null;
+  // Share of the calls whose command already starts with rtk.
+  adoption: number;
+  families: FamilyTotal[];
+}
+
+export interface DiscoverReport extends DiscoverTotals {
+  sessions: number;
+  podagenci: { commands: number; resultBytes: number };
+}
+
+// Totals of the Bash calls of the main transcripts. rewritable counts the calls whose command has a true verdict; both rewritable fields
+// are null when verdicts is null (rtk was not asked).
+export function discoverTotals(
+  calls: ReadonlyArray<{ command: string; resultBytes: number }>,
+  verdicts: Map<string, boolean> | null,
+): DiscoverTotals {
+  let resultBytes = 0;
+  let adopted = 0;
+  let rewritable = 0;
+  let rewritableBytes = 0;
+  const families = new Map<string, FamilyTotal>();
+  for (const call of calls) {
+    resultBytes += call.resultBytes;
+    if (RTK_COMMAND.test(call.command)) adopted += 1;
+    if (verdicts?.get(call.command) === true) {
+      rewritable += 1;
+      rewritableBytes += call.resultBytes;
+    }
+    const names = commandFamilies(call.command);
+    for (let index = 0; index < names.length; index += 1) {
+      const total = families.get(names[index]) ?? { name: names[index], commands: 0, bytes: 0 };
+      total.commands += 1;
+      if (index === 0) total.bytes += call.resultBytes;
+      families.set(names[index], total);
+    }
+  }
+  return {
+    commands: calls.length,
+    resultBytes,
+    rewritable: verdicts === null ? null : rewritable,
+    rewritableBytes: verdicts === null ? null : rewritableBytes,
+    adoption: calls.length === 0 ? 0 : adopted / calls.length,
+    families: [...families.values()]
+      .sort((a, b) => b.bytes - a.bytes || (a.name < b.name ? -1 : 1))
+      .slice(0, FAMILY_LIMIT),
+  };
+}
+
+function formatBytes(count: number): string {
+  return `${count} ${count === 1 ? 'byte' : 'bytes'}`;
+}
+
+export function formatDiscover(report: DiscoverReport): string {
+  const rewritable = report.rewritable === null
+    ? 'not checked (rtk not on PATH or --no-rtk)'
+    : `${report.rewritable} commands, ${formatBytes(report.rewritableBytes ?? 0)}`;
+  const lines = [
+    `sessions: ${report.sessions}`,
+    `commands: ${report.commands}, result ${formatBytes(report.resultBytes)}`,
+    `rewritable by rtk: ${rewritable}`,
+    `adoption (commands starting with rtk): ${Math.round(report.adoption * 100)}%`,
+    `subagents: ${report.podagenci.commands} commands, result ${formatBytes(report.podagenci.resultBytes)}`,
+    'families by result bytes:',
+  ];
+  for (const family of report.families) {
+    lines.push(`  ${family.name}: ${family.commands} commands, ${formatBytes(family.bytes)}`);
+  }
+  return lines.join('\n');
 }
 
 // One family per simple command of a Bash text, in order. A text the tokenizer cannot read gives the unparsed family.

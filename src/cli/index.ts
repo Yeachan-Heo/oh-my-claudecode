@@ -59,6 +59,7 @@ import { sessionTurnsCommand } from './commands/session-turns.js';
 import { sessionUsageCommand } from './commands/session-usage.js';
 import { sessionCompareCommand } from './commands/session-compare.js';
 import { sessionExportCommand } from './commands/session-export.js';
+import { sessionDiscoverCommand } from './commands/session-discover.js';
 import { qualityGatesListCommand } from './commands/quality-gates.js';
 import { teamCommand } from './commands/team.js';
 import { ralphthonCommand } from './commands/ralphthon.js';
@@ -1191,7 +1192,8 @@ Examples:
   $ omc session search notify-hook --since 7d
   $ omc session search provider-routing --project all --json
   $ omc session friction report --since 24h
-  $ omc session friction report --json`);
+  $ omc session friction report --json
+  $ omc session discover --since 7d --json`);
 
 sessionCmd
   .command('search <query>')
@@ -1301,6 +1303,26 @@ sessionCmd
     const code = await sessionCompareCommand(idA, idB, {
       project: options.project,
       subagents: options.subagents,
+      json: options.json,
+      workingDirectory: process.cwd(),
+    });
+    if (code !== 0) process.exit(code);
+  });
+
+sessionCmd
+  .command('discover')
+  .description('Count the Bash command families of local sessions and the commands rtk would rewrite (no command text is printed)')
+  .option('-s, --session <id>', 'Restrict to one session id')
+  .option('--since <duration|date>', 'Only include calls since a duration (e.g. 7d, 24h) or absolute date')
+  .option('--project <scope>', 'Project scope: current (default) or all')
+  .option('--no-rtk', 'Do not ask rtk which commands it would rewrite')
+  .option('--json', 'Output the report as JSON')
+  .action(async (options) => {
+    const code = await sessionDiscoverCommand({
+      session: options.session,
+      since: options.since,
+      project: options.project,
+      rtk: options.rtk,
       json: options.json,
       workingDirectory: process.cwd(),
     });

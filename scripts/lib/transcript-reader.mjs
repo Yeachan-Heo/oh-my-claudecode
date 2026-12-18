@@ -95,7 +95,7 @@ export async function readTranscript(file, { agent = null } = {}) {
   return { entries, skipped, records };
 }
 
-// Bash calls of one transcript file in file order: { command, resultBytes, isError, agent }. resultBytes is the UTF-8 size of the
+// Bash calls of one transcript file in file order: { command, resultBytes, isError, agent, ts }. resultBytes is the UTF-8 size of the
 // paired tool_result (0 when there is none). A call is counted once per tool_use id, so a row repeated after a compaction boundary
 // (or written again under the same message id) adds nothing, while two calls of one message keep their own ids and both count.
 export async function readBashCalls(file, { agent = null } = {}) {
@@ -118,6 +118,7 @@ export async function readBashCalls(file, { agent = null } = {}) {
       resultBytes: result ? Buffer.byteLength(result.text ?? '', 'utf8') : 0,
       isError: result ? result.isError : false,
       agent: entry.agent,
+      ts: entry.ts,
     });
   }
   return calls;
