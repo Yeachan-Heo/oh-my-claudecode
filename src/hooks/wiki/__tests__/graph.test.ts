@@ -4,6 +4,7 @@
 
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import fsp from 'fs/promises';
+import { existsSync } from 'fs';
 import path from 'path';
 import os from 'os';
 import { ingestKnowledge } from '../ingest.js';
@@ -884,13 +885,18 @@ describe('wiki_merge propose and approval gate (sub-step g)', () => {
     })).toThrow(/requires OMC_WIKI_HISTORY/);
   });
 
-  it('reports that apply needs the wiki_lifecycle merge when OMC_WIKI_HISTORY is set', () => {
+  it('merges an approved pair when OMC_WIKI_HISTORY is set, archiving the second page into the first', () => {
     process.env.OMC_WIKI_HISTORY = '1';
 
-    expect(() => runWikiMerge(tempDir, {
+    const text = runWikiMerge(tempDir, {
       op: 'apply',
       approved: [{ a: 'seu.md', b: 'southeast-university.md' }],
-    })).toThrow(/wiki_lifecycle merge/);
+    });
+
+    expect(text).toContain('southeast-university.md');
+    expect(readPage(tempDir, 'southeast-university.md')).toBeNull();
+    expect(existsSync(path.join(tempDir, '.omc', 'wiki', 'archive', 'southeast-university.md'))).toBe(true);
+    expect(readPage(tempDir, 'seu.md')?.frontmatter.merged_from).toEqual(['southeast-university.md']);
   });
 });
 
