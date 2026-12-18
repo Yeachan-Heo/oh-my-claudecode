@@ -3773,7 +3773,7 @@ describe('jev-compaction module: refused batches, unrated results, well-formed b
   it('a host that rejects the turn.step registration still gets the other handlers', () => {
     const seen = [];
     register((event) => { if (event === 'turn.step') throw new Error('unknown event'); seen.push(event); });
-    expect(seen).toEqual(['session.compact', 'turn.complete', 'session.start', 'tool.call']);
+    expect(seen).toEqual(['session.compact', 'turn.complete', 'session.start', 'ui.render', 'tool.call']);
   });
 
   it('without String.prototype.toWellFormed the regular expression gives the same result as the native method', () => {
