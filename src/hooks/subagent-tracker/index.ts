@@ -37,6 +37,7 @@ import {
   type WorktreeDirtyEvidence,
 } from './worktree-evidence.js';
 import { resolveSubagentReport } from './report-source.js';
+import { parseNeed, recordSubagentNeed } from '../../../scripts/lib/subagent-need.mjs';
 import { evaluateStopGate } from './stop-gate.js';
 
 // ============================================================================
@@ -1087,6 +1088,13 @@ export function processSubagentStop(
           writeTrackingStateLocked(input.cwd, state, sessionId);
           return { continue: true, decision: "block", reason: verdict.reason };
         }
+      }
+
+      // Question of the agent (OMC_SUBAGENT_QUESTIONS=1): the next PostToolUse of the main conversation hands it over.
+      if (sessionId && input.agent_id && process.env.OMC_SUBAGENT_QUESTIONS === "1") {
+        const omcRoot = getOmcRoot(input.cwd);
+        const need = parseNeed(resolveSubagentReport(omcRoot, sessionId, input.agent_id, input).text);
+        if (need) recordSubagentNeed(omcRoot, sessionId, input.agent_id, need);
       }
 
       if (agentIndex !== -1) {

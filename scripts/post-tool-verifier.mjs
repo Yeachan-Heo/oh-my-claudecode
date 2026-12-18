@@ -27,7 +27,7 @@ import { loadContextText } from './lib/context-text-loader.mjs';
 import { maskHighConfidenceSecrets } from './lib/jev-mask.mjs';
 import { NO_REPLACE, REDACT_BUDGET_MS, appendRedactRows, redactToolResponse } from './lib/tool-output-redact.mjs';
 import { appendToolResponseProbe } from './lib/tool-response-probe.mjs';
-import { needReminder, parseNeed } from './lib/subagent-need.mjs';
+import { needReminder, parseNeed, takeSubagentNeeds } from './lib/subagent-need.mjs';
 
 const SKIP_HOOKS = (process.env.OMC_SKIP_HOOKS || '').split(',').map(s => s.trim());
 
@@ -1208,6 +1208,15 @@ function foregroundNeedMessage(toolName, toolInput, rawResponse) {
   return need ? needReminder({ agentId: rawResponse.agentId, ...need }) : '';
 }
 
+// The questions of background agents that ended since the last PostToolUse of the main conversation. Each is handed
+// over once; a PostToolUse of an agent leaves them for the parent.
+async function pendingSubagentNeedMessage(data, directory) {
+  const sessionId = data.session_id || data.sessionId;
+  if (typeof sessionId !== 'string' || sessionId === '' || data.agent_id || data.agentId) return '';
+  const pending = takeSubagentNeeds(await resolveOmcStateRoot(directory), sessionId);
+  return pending.map((need) => needReminder(need)).join(' | ');
+}
+
 const REDACT_FAILED_NOTICE = '[REDACT] masking failed';
 
 /**
@@ -1371,6 +1380,7 @@ async function main() {
         }),
         await maybeBuildPreemptiveCompactionMessage(toolName, data, directory),
         process.env.OMC_SUBAGENT_QUESTIONS === '1' ? foregroundNeedMessage(toolName, toolInput, rawResponse) : '',
+        process.env.OMC_SUBAGENT_QUESTIONS === '1' ? await pendingSubagentNeedMessage(data, directory) : '',
       ),
     );
 
