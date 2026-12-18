@@ -42,13 +42,15 @@ export interface Sdk2ServerOptions {
 }
 
 /** Accepts any params: each handler reads the fields it needs. */
-const anyParams = {
-  '~standard': {
-    version: 1,
-    vendor: 'omc',
-    validate: (value: unknown) => ({ value }),
-  },
-} as unknown as StandardSchemaV1;
+const anySchemas = {
+  params: {
+    '~standard': {
+      version: 1,
+      vendor: 'omc',
+      validate: (value: unknown) => ({ value }),
+    },
+  } as unknown as StandardSchemaV1,
+};
 
 export function createSdk2Server(options: Sdk2ServerOptions): McpServer {
   const policy = options.tasks;
@@ -73,9 +75,9 @@ export function createSdk2Server(options: Sdk2ServerOptions): McpServer {
   );
   const server = mcp.server;
 
-  server.setRequestHandler('tools/list', anyParams, async () => options.listTools());
+  server.setRequestHandler('tools/list', anySchemas, async () => options.listTools());
 
-  server.setRequestHandler('tools/call', anyParams, async (params, ctx) => {
+  server.setRequestHandler('tools/call', anySchemas, async (params, ctx) => {
     const { name, arguments: args } = params as { name: string; arguments?: unknown };
     if (store && tasks && policy && declaresTasksExtension(ctx)) {
       const context = policy.taskContext(name, args);
@@ -90,8 +92,8 @@ export function createSdk2Server(options: Sdk2ServerOptions): McpServer {
 
   const resources = options.sessionResources;
   if (resources) {
-    server.setRequestHandler('resources/list', anyParams, async () => ({ resources: await resources.list() }));
-    server.setRequestHandler('resources/read', anyParams, async (params) => {
+    server.setRequestHandler('resources/list', anySchemas, async () => ({ resources: await resources.list() }));
+    server.setRequestHandler('resources/read', anySchemas, async (params) => {
       const { uri } = params as { uri: string };
       try {
         const text = await resources.read(uri);

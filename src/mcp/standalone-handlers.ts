@@ -8,10 +8,10 @@ import { buildListToolsResponse, getEnabledTools, type ToolDef } from './tool-re
 
 export const PYTHON_TOOL_NAME = 'python_repl';
 
-export interface StandaloneToolResult {
+export type StandaloneToolResult = {
   content: Array<{ type: 'text'; text: string }>;
   isError: boolean;
-}
+};
 
 /** The `tools/list` payload for the given tool list. */
 export function listStandaloneTools(tools: ToolDef[]): { tools: ReturnType<typeof buildListToolsResponse>['tools'] } {
