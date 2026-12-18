@@ -1,5 +1,5 @@
 /**
- * `omc memory` subcommands for the memory index (E03-01). Each command takes the
+ * `omc memory` subcommands for the memory index. Each command takes the
  * project root and a logger, so tests can call it without a process.
  */
 

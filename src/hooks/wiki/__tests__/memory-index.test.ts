@@ -27,7 +27,7 @@ const ENV_KEYS = [
   'OMC_EMBED_URL', 'OMC_EMBED_MODEL', 'OMC_EMBED_KEY_ENV', 'OMC_MEMORY_SCOPE', 'OMC_HOME',
 ] as const;
 
-describe('memory index: FTS5 store, folding and switch (E03-01 a)', () => {
+describe('memory index: FTS5 store, folding and switch', () => {
   let root: string;
   let originalCwd: string;
   const saved: Record<string, string | undefined> = {};
@@ -133,7 +133,7 @@ describe('memory index: FTS5 store, folding and switch (E03-01 a)', () => {
   });
 });
 
-describe('memory index: match modes, wiki_lookup and aliases (E03-01 b)', () => {
+describe('memory index: match modes, wiki_lookup and aliases', () => {
   let root: string;
   let originalCwd: string;
   const saved: Record<string, string | undefined> = {};
@@ -236,7 +236,7 @@ describe('memory index: match modes, wiki_lookup and aliases (E03-01 b)', () => 
   });
 });
 
-describe('memory index: freshness, origin weight and MMR ranking (E03-01 c)', () => {
+describe('memory index: freshness, origin weight and MMR ranking', () => {
   let root: string;
   let originalCwd: string;
   const saved: Record<string, string | undefined> = {};
@@ -357,7 +357,7 @@ describe('memory index: freshness, origin weight and MMR ranking (E03-01 c)', ()
   });
 });
 
-describe('memory index: preview, citation and wiki_read by id (E03-01 d)', () => {
+describe('memory index: preview, citation and wiki_read by id', () => {
   let root: string;
   let originalCwd: string;
   const saved: Record<string, string | undefined> = {};
@@ -443,7 +443,7 @@ describe('memory index: preview, citation and wiki_read by id (E03-01 d)', () =>
   });
 });
 
-describe('memory index: vectors behind OMC_EMBED_URL (E03-01 e)', () => {
+describe('memory index: vectors behind OMC_EMBED_URL', () => {
   let root: string;
   let originalCwd: string;
   let server: Server;
@@ -571,7 +571,7 @@ describe('memory index: vectors behind OMC_EMBED_URL (E03-01 e)', () => {
   });
 });
 
-describe('memory index: scopes project, global and project-tagged (E03-01 g)', () => {
+describe('memory index: scopes project, global and project-tagged', () => {
   let root: string;
   let globalHome: string;
   let originalCwd: string;

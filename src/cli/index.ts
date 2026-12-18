@@ -1264,7 +1264,7 @@ memoryDirectivesCmd
   });
 
 /**
- * Memory index commands (E03-01). The index is read only when OMC_MEMORY_INDEX=1;
+ * Memory index commands. The index is read only when OMC_MEMORY_INDEX=1;
  * the commands themselves work without it.
  */
 memoryCmd

@@ -1,5 +1,5 @@
 /**
- * Memory index (E03-01): a derived SQLite FTS5 database per project over wiki
+ * Memory index: a derived SQLite FTS5 database per project over wiki
  * pages, project memory notes and directives, and the notepad. With
  * OMC_EMBED_URL set, it also keeps one vector per text.
  *
@@ -24,7 +24,11 @@ import type { WikiPage } from './types.js';
 /** Bump when the table layout changes; a stored index with another version is rebuilt. */
 export const MEMORY_INDEX_SCHEMA_VERSION = 2;
 
-/** BM25 column weights in the order of the memory_fts columns: title, aliases, tags, content. */
+/**
+ * BM25 column weights in the order of the memory_fts columns: title, aliases, tags, content.
+ * Title 8, aliases 6 and content 1 follow openclaw docs/plugins/knowledge/retrieval.md (MIT);
+ * the tags weight 4 is this module's addition, as the current keyword scan also counts tags.
+ */
 const BM25_WEIGHTS = '8.0, 6.0, 4.0, 1.0';
 
 /** Candidates read from FTS and vectors before tags, category and the final limit are applied. */
@@ -42,14 +46,17 @@ const PREVIEW_BEFORE = 200;
 /** Citation snippet length from the hit. */
 const SNIPPET_CHARS = 480;
 
-/** Freshness halves every 90 days. */
+/**
+ * Freshness halves every 90 days. The origin weights below and this half-life follow the
+ * veracity and tier table in oh-my-pi docs/mnemosyne-memory-backend.md (MIT); values only.
+ */
 const FRESHNESS_HALF_LIFE_DAYS = 90;
 const DAY_MS = 86_400_000;
 
 /** MMR trade-off: 1 is pure relevance, 0 is pure diversity. */
 const MMR_LAMBDA = 0.7;
 
-/** Default weight of each origin; OMC_MEMORY_WEIGHT_<ORIGIN> overrides it. */
+/** Default weight of each origin (table: oh-my-pi docs/mnemosyne-memory-backend.md, MIT); OMC_MEMORY_WEIGHT_<ORIGIN> overrides it. */
 const DEFAULT_ORIGIN_WEIGHTS: Record<MemoryOrigin, number> = {
   stated: 1.0,
   unknown: 0.8,
@@ -542,7 +549,8 @@ function configuredEmbedding(): EmbedConfig | null {
 /**
  * Embed the documents that have no vector yet for the configured model. A stored
  * model that differs from the configured one is not re-embedded here: a model
- * change waits for `omc memory index --force`.
+ * change waits for `omc memory index --force`. This rule follows openclaw
+ * docs/concepts/memory-builtin.md (MIT).
  */
 async function fillVectors(db: FtsDatabase['db'], docs: MemoryDoc[]): Promise<void> {
   const config = configuredEmbedding();

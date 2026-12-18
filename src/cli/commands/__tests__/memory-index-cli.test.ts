@@ -39,7 +39,7 @@ function capture(): Captured {
   };
 }
 
-describe('omc memory subcommands (E03-01 f)', () => {
+describe('omc memory subcommands', () => {
   let root: string;
   let originalCwd: string;
   const saved: Record<string, string | undefined> = {};
