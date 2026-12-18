@@ -5,6 +5,10 @@ import { readTranscript, type TranscriptRead } from '../../../scripts/lib/transc
 import { atomicWriteJsonSync } from '../../lib/atomic-write.js';
 import { runGraders, type GraderOutcome, type Grader } from './graders.js';
 
+// The grading rules follow loom's guide docs/guides/grade-runs-from-ci.md (Apache-2.0): a verdict is stored per
+// session, the same verdict again changes nothing, another verdict replaces the stored one, and a session that is
+// still open is skipped.
+//
 // A grade record per session lives at <omc root>/grades/<session id>.json. It holds the last graders run
 // (with the SHA-256 of the transcript and of the grader file) and the last external verdict (CI).
 // A transcript changed within the active window is skipped: the session may still be running.
