@@ -230,8 +230,8 @@ function sameHashes(previous: Map<string, string>, next: Map<string, string>): b
   return true;
 }
 
-function parseLastEventId(value: string | undefined): number | undefined {
-  return value !== undefined && /^\d+$/.test(value) ? Number(value) : undefined;
+function parseLastEventId(value: string | string[] | undefined): number | undefined {
+  return typeof value === 'string' && /^\d+$/.test(value) ? Number(value) : undefined;
 }
 
 function sameSecret(candidate: string, expected: string): boolean {

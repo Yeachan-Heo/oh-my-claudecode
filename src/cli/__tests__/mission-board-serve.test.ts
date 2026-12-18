@@ -19,7 +19,7 @@ afterEach(() => {
 
 async function runMissionBoardServe(
   args: string[],
-): Promise<{ errors: string[]; exitCode: number | undefined }> {
+): Promise<{ errors: string[]; exitCode: typeof process.exitCode }> {
   const error = vi.spyOn(console, "error").mockImplementation(() => {});
   try {
     const { buildProgram } = await import("../index.js");
