@@ -17,7 +17,7 @@ function refuse(message: string): never {
   throw new CiEvidenceError(`ci evidence: ${message}`);
 }
 
-/** One GET through `gh api`. The reason of a failure is the error code or the exit status, never the output. */
+/** One GET through `gh api`. A failure reports the error code or exit status and the first line of gh's stderr. */
 export type GhGet = (endpoint: string) => unknown;
 
 function ghApi(ghBinary: string, endpoint: string): unknown {
@@ -25,15 +25,16 @@ function ghApi(ghBinary: string, endpoint: string): unknown {
   try {
     stdout = execFileSync(ghBinary, ['api', endpoint], {
       encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'ignore'],
+      stdio: ['ignore', 'pipe', 'pipe'],
       timeout: GH_TIMEOUT_MS,
       maxBuffer: GH_MAX_BUFFER,
       windowsHide: true,
     });
   } catch (error) {
-    const { code, status } = error as { code?: unknown; status?: unknown };
+    const { code, status, stderr } = error as { code?: unknown; status?: unknown; stderr?: unknown };
     const reason = typeof code === 'string' ? code : `exit ${String(status)}`;
-    throw new CiEvidenceError(`gh api ${endpoint} failed (${reason})`);
+    const firstLine = String(stderr ?? '').split('\n')[0].trim().slice(0, 200);
+    throw new CiEvidenceError(`gh api ${endpoint} failed (${reason})${firstLine ? `: ${firstLine}` : ''}`);
   }
   try {
     return JSON.parse(stdout);
