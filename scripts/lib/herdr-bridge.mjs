@@ -1,3 +1,4 @@
+/* global Buffer, clearTimeout, process, setTimeout */
 /**
  * Herdr status bridge: reports OMC lifecycle to the Herdr pane that hosts the
  * session, so the Herdr sidebar shows working, blocked or idle as OMC knows it.

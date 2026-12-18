@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+/* global process */
 
 /**
  * Herdr status hook for PermissionRequest and Notification. Those events arrive
