@@ -1,0 +1,98 @@
+import { createHash } from 'crypto';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'fs';
+import { basename, join, parse } from 'path';
+import { parseCodexRollout } from './codex.js';
+import { detectSessionFormat } from './detect.js';
+import { renderImportDocument } from './render.js';
+import { SessionImportError, type ImportedConversation, type ImportProviderOption, type ParsedImport } from './types.js';
+
+export interface SessionImportOptions {
+  /** Directory the document, provenance and quarantine files are written to (the OMC `imports/` directory). */
+  importsDir: string;
+  provider?: ImportProviderOption;
+  conversationId?: string;
+}
+
+export interface SessionImportResult {
+  provider: ImportedConversation['provider'];
+  format: ImportedConversation['format'];
+  documentPath: string;
+  provenancePath: string;
+  quarantinePath?: string;
+  messages: number;
+  redactions: number;
+  quarantined: number;
+  sourceSha256: string;
+}
+
+export { SessionImportError } from './types.js';
+
+const sha256 = (bytes: Buffer | string): string => createHash('sha256').update(bytes).digest('hex');
+
+function slugFor(conversation: ImportedConversation, sourcePath: string): string {
+  const seed = conversation.title || conversation.sourceSessionId || parse(basename(sourcePath)).name;
+  const slug = seed.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40);
+  return slug || 'session';
+}
+
+function parseSource(text: string, options: SessionImportOptions): ParsedImport {
+  const detected = detectSessionFormat(text, options.provider);
+  if (detected.format === 'codex-rollout-jsonl') return parseCodexRollout(text);
+  throw new SessionImportError('unsupported_format', `Import of ${detected.format} is not available yet.`);
+}
+
+/**
+ * Import one explicit user-selected transcript into `importsDir`. The source is only read. Writes
+ * `<slug>-<sha8>.md` (the document), `<slug>-<sha8>.provenance.json` and, when records were quarantined,
+ * `<slug>-<sha8>.quarantine.jsonl` (redacted records only).
+ */
+export function importSessionFile(sourcePath: string, options: SessionImportOptions): SessionImportResult {
+  if (!existsSync(sourcePath)) throw new SessionImportError('source_not_found', `No such file: ${basename(sourcePath)}`);
+  const bytes = readFileSync(sourcePath);
+  const sourceSha256 = sha256(bytes);
+  const parsed = parseSource(bytes.toString('utf8'), options);
+  const { conversation } = parsed;
+
+  const base = `${slugFor(conversation, sourcePath)}-${sourceSha256.slice(0, 8)}`;
+  mkdirSync(options.importsDir, { recursive: true, mode: 0o700 });
+  const documentPath = join(options.importsDir, `${base}.md`);
+  const provenancePath = join(options.importsDir, `${base}.provenance.json`);
+  writeFileSync(documentPath, renderImportDocument(conversation), { mode: 0o600 });
+
+  const provenance = {
+    schemaVersion: 1,
+    customType: 'session-import',
+    provider: conversation.provider,
+    format: conversation.format,
+    sourceFileName: basename(sourcePath),
+    ...(conversation.sourceSessionId ? { sourceSessionId: conversation.sourceSessionId } : {}),
+    ...(conversation.title ? { sourceTitle: conversation.title } : {}),
+    sourceSha256,
+    sourceBytes: bytes.length,
+    importedAt: new Date().toISOString(),
+    messages: conversation.messages.length,
+    redactions: parsed.redactions,
+    quarantined: parsed.quarantined,
+    documentFile: basename(documentPath),
+  };
+  writeFileSync(provenancePath, `${JSON.stringify(provenance, null, 2)}\n`, { mode: 0o600 });
+
+  let quarantinePath: string | undefined;
+  if (parsed.quarantined > 0) {
+    quarantinePath = join(options.importsDir, `${base}.quarantine.jsonl`);
+    const lines = parsed.quarantine.map((record) => JSON.stringify(record));
+    writeFileSync(quarantinePath, `${lines.join('\n')}\n`, { mode: 0o600 });
+  }
+
+  return {
+    provider: conversation.provider,
+    format: conversation.format,
+    documentPath,
+    provenancePath,
+    ...(quarantinePath ? { quarantinePath } : {}),
+    messages: conversation.messages.length,
+    redactions: parsed.redactions,
+    quarantined: parsed.quarantined,
+    sourceSha256,
+  };
+}
