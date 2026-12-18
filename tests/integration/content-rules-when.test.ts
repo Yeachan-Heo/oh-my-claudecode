@@ -15,7 +15,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vites
 vi.unmock('child_process');
 vi.unmock('node:child_process');
 
-import { spawn } from 'child_process';
+import { spawn, spawnSync } from 'child_process';
 
 const PRE_SCRIPT = join(process.cwd(), 'scripts', 'pre-tool-enforcer.mjs');
 const POST_SCRIPT = join(process.cwd(), 'scripts', 'post-tool-verifier.mjs');
@@ -218,6 +218,8 @@ describe('content rules, call conditions (when) on tool output', () => {
     expect(await postAdditionalContext('ls', CLEAN_OUTPUT, {}, { transcript_path: transcript })).toContain('The user asked about login');
 
     writeRule('.omc/rules/parser-goal.md', ['on: tool-output', 'when: { goal: "parser" }'].join('\n'), 'The active goal is the parser.');
+    // The runtime anchors the plan at the git top level, so the project is a repository for this test.
+    spawnSync('git', ['init', '-q'], { cwd: projectDir });
     const goalsDir = join(projectDir, '.omc', 'ultragoal');
     mkdirSync(goalsDir, { recursive: true });
     writeFileSync(join(goalsDir, 'goals.json'), JSON.stringify({
@@ -251,9 +253,11 @@ describe('content rules, call conditions (when) on tool output', () => {
 describe('content rules, judges (classifier) on tool output', () => {
   beforeEach(() => resetRules());
 
+  // The request carries the question of the classifier block, not the point name.
+  const QUESTION = 'Does this call touch production data?';
   const RISKY_RULE = [
     'on: tool-output',
-    'classifier.risky: { type: noul, question: "Does this call touch production data?" }',
+    `classifier.risky: { type: noul, question: "${QUESTION}" }`,
     'when: { "noul.risky": ">=0.7" }',
   ].join('\n');
 
@@ -262,7 +266,7 @@ describe('content rules, judges (classifier) on tool output', () => {
     judgeAnswers = { risky: { type: 'noul', noul: 0.9, confidence: 0.9 } };
     const context = await postAdditionalContext(`echo ${SECRET}`, CLEAN_OUTPUT, { OMC_JEV: 'content-rule-judge:active', OMC_JEV_ENDPOINT: endpoint });
     expect(context).toContain('Confirm the target before touching production.');
-    expect(judgeRequests.some((body) => body.includes('content-rule-judge'))).toBe(true);
+    expect(judgeRequests.some((body) => body.includes(QUESTION))).toBe(true);
     expect(judgeRequests.join('\n')).not.toContain(SECRET_BODY);
   }, 60000);
 
@@ -275,7 +279,7 @@ describe('content rules, judges (classifier) on tool output', () => {
     while (judgeRequests.length === 0 && Date.now() < deadline) {
       await new Promise((resolve) => setTimeout(resolve, 100));
     }
-    expect(judgeRequests.some((body) => body.includes('content-rule-judge'))).toBe(true);
+    expect(judgeRequests.some((body) => body.includes(QUESTION))).toBe(true);
   }, 60000);
 
   it('does not fire and logs judge-error when the judge answers with HTTP 500', async () => {
