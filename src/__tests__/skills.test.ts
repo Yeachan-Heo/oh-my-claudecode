@@ -69,10 +69,10 @@ describe('Builtin Skills', () => {
   });
 
   describe('createBuiltinSkills()', () => {
-    it('should return correct number of skills (86 canonical + 2 aliases)', () => {
+    it('should return correct number of skills (88 canonical + 2 aliases)', () => {
       const skills = createBuiltinSkills();
-      // 88 entries: 86 canonical skills + 2 aliases (cancel-ralph, psm)
-      expect(skills).toHaveLength(88);
+      // 90 entries: 88 canonical skills + 2 aliases (cancel-ralph, psm)
+      expect(skills).toHaveLength(90);
     });
 
     it('should return an array of BuiltinSkill objects', () => {
@@ -126,11 +126,13 @@ describe('Builtin Skills', () => {
       const expectedSkills = [
         'agent-doc-discipline',
         'ai-slop-cleaner',
+        'api-debug',
         'architect',
         'architecture-survey',
         'arena',
         'ask',
         'ask-navigator',
+        'attach-debugger',
         'autopilot',
         'autoresearch',
         'babysit',
@@ -957,7 +959,7 @@ describe('Builtin Skills', () => {
     it('should return canonical skill names by default', () => {
       const names = listBuiltinSkillNames();
 
-      expect(names).toHaveLength(86);
+      expect(names).toHaveLength(88);
       expect(names).toContain('ai-slop-cleaner');
       expect(names).toContain('minimal-code-discipline');
       expect(names).toContain('launch');
