@@ -54,7 +54,7 @@ describe('agent_yield rules', () => {
 
   it('accumulates sections, finalizes them with the result type, and refuses a result with no section', () => {
     expect(applyYield(EMPTY, { type: 'result' }).refusal).toContain('no section was sent');
-    const sectioned = applyYield(EMPTY, { type: ['summary'], data: { summary: 's' } }).record;
+    const sectioned = applyYield(EMPTY, { type: ['summary'], data: 's' }).record;
     const finalized = applyYield(sectioned, { type: 'result' }).record;
     expect(structuredOf(finalized)).toEqual({ data: { summary: 's' }, schema_overridden: false });
   });

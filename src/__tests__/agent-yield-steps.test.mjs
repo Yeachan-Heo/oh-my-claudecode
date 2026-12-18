@@ -99,19 +99,19 @@ describe('subagent hooks with a declared agent (OMC_AGENT_YIELD=1, OMC_SUBAGENT_
     return JSON.parse(stdout.trim());
   }
 
-  const base = { session_id: SESSION, cwd: home, transcript_path: join(home, 'transcript.jsonl'), permission_mode: 'default' };
+  const base = () => ({ session_id: SESSION, cwd: home, transcript_path: join(home, 'transcript.jsonl'), permission_mode: 'default' });
   const stateDir = () => join(home, '.omc', 'state', 'sessions', SESSION);
 
   // The Agent call with its declaration, then the subagent start that takes it.
   function declareAndStart(prompt, env = {}) {
     run('pre-tool-enforcer.mjs', {
-      ...base,
+      ...base(),
       hook_event_name: 'PreToolUse',
       tool_name: 'Agent',
       tool_input: { subagent_type: 'verifier', description: 'verify', prompt },
     }, env);
     run('subagent-tracker.mjs', {
-      ...base,
+      ...base(),
       __args: ['start'],
       hook_event_name: 'SubagentStart',
       agent_id: AGENT,
@@ -121,7 +121,7 @@ describe('subagent hooks with a declared agent (OMC_AGENT_YIELD=1, OMC_SUBAGENT_
   }
 
   const stop = (env = {}, extra = {}) => run('subagent-tracker.mjs', {
-    ...base,
+    ...base(),
     __args: ['stop'],
     hook_event_name: 'SubagentStop',
     agent_id: AGENT,
@@ -155,7 +155,7 @@ describe('subagent hooks with a declared agent (OMC_AGENT_YIELD=1, OMC_SUBAGENT_
   it('lets the stop through once the schema-valid result is yielded, and saves it as structured', () => {
     declareAndStart('Verify the change.\n```omc-yield\n{"type": "object", "required": ["files"]}\n```', { OMC_AGENT_RESULT: '1' });
     run('pre-tool-enforcer.mjs', {
-      ...base,
+      ...base(),
       agent_id: AGENT,
       agent_type: 'oh-my-claudecode:verifier',
       hook_event_name: 'PreToolUse',
