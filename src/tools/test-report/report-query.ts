@@ -193,7 +193,7 @@ function listText(snapshot: ReportSnapshot, input: ListQuery): string {
       [item.path, item.fullName, item.title, item.diagnostics].some((field) => terminalText(field).includes(needle))
     );
   });
-  const window = matched.slice(input.offset, input.offset + input.limit);
+  const candidates = matched.slice(input.offset, input.offset + input.limit);
   const build = (page: ReportItem[]) =>
     render(
       `${input.collection}: ${matched.length} matching entries; returned ${page.length} at offset ${input.offset}.`,
@@ -209,8 +209,8 @@ function listText(snapshot: ReportSnapshot, input: ListQuery): string {
         items: page.map(itemHeader),
       },
     );
-  const { text, count } = fitPage(window, build);
-  if (window.length > 0 && count === 0) {
+  const { text, count } = fitPage(candidates, build);
+  if (candidates.length > 0 && count === 0) {
     throw new ExplorerError('REPORT_TOO_LARGE', 'A list entry cannot fit the result budget.');
   }
   return refuseIfTooLarge(text, 'A list entry cannot fit the result budget.');
