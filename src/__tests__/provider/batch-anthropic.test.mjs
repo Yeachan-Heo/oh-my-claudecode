@@ -4,7 +4,7 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { spawn } from 'node:child_process';
 import { createServer } from 'node:http';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { makeTmp, writeProfile } from './_helpers.mjs';
@@ -263,5 +263,76 @@ describe.skipIf(process.platform === 'win32')('batch engine, Anthropic Message B
     const out = await run(['run', ctx.abc, '--dry-run'], { cwd: project, env: { ...env, OMC_PROVIDER_PROFILES_FILE: file } });
     expect(out.status).toBe(2);
     expect(out.stderr).toContain('unknown batch.wireApi: x');
+  });
+
+  // Delivery safety and the task's lifecycle: a conflict, a changed source, a symlinked target, cancel and clean.
+  const lastBatch = () => Object.keys(state.batches).at(-1);
+  const finish = (id, lines) => {
+    const succeeded = lines.filter((line) => line.result.type === 'succeeded').length;
+    Object.assign(state.batches[id], { processing_status: 'ended', lines, request_counts: counts(0, succeeded, lines.length - succeeded) });
+  };
+  const answer = (customId, text) => ({ custom_id: customId, result: { type: 'succeeded', message: { content: [{ type: 'text', text }], stop_reason: 'end_turn' } } });
+  const submitPlan = async (name, body) => {
+    writePlan(name, body);
+    const dry = await run(['run', name, '--dry-run'], { cwd: project, env });
+    const real = await run(['run', name, '--expect', digestOf(dry.stdout)], { cwd: project, env });
+    expect(real.status).toBe(0);
+    return taskOf(real.stdout);
+  };
+
+  it('a target that already holds other content is held and never overwritten', async () => {
+    mkdirSync(join(project, 'conf'), { recursive: true });
+    writeFileSync(join(project, 'conf/a.md'), 'OTHER\n');
+    const task = await submitPlan('plan-conflict.json', plan([{ id: 'a', source: 'a.md', target: 'conf/a.md' }]));
+    finish(lastBatch(), [answer('a__1', 'NEW')]);
+    const out = await run(['collect', task, '--wait'], { cwd: project, env });
+    expect(out.stdout).toContain('target-conflict');
+    expect(readFileSync(join(project, 'conf/a.md'), 'utf8')).toBe('OTHER\n');
+  });
+
+  it('a source changed after submission is held; retry resubmits it against the new source', async () => {
+    writeFileSync(join(project, 'd.md'), 'draft one\n');
+    const task = await submitPlan('plan-source.json', plan([{ id: 'd', source: 'd.md', target: 'out/d.md' }]));
+    writeFileSync(join(project, 'd.md'), 'draft two\n');
+    finish(lastBatch(), [answer('d__1', 'D-OUT')]);
+    const held = await run(['collect', task], { cwd: project, env });
+    expect(held.stdout).toContain('source-changed');
+    expect(existsSync(join(project, 'out/d.md'))).toBe(false);
+
+    const before = postsOf(state).length;
+    const out = await run(['retry', task], { cwd: project, env });
+    expect(out.status).toBe(0);
+    const posts = postsOf(state).slice(before);
+    expect(posts).toHaveLength(1);
+    expect(posts[0].body.requests[0].custom_id).toBe('d__2');
+    expect(posts[0].body.requests[0].params.messages[0].content).toBe('draft two\n');
+    ctx.taskD = task;
+  });
+
+  it('cancel asks the provider to stop the open batch; clean refuses while it may be open and deletes with --force', async () => {
+    const cancel = await run(['cancel', ctx.taskD], { cwd: project, env });
+    expect(cancel.status).toBe(0);
+    expect(cancel.stdout).toContain('canceling');
+    expect(state.hits.some((h) => h.method === 'POST' && h.path.endsWith('/cancel'))).toBe(true);
+
+    const refused = await run(['clean', ctx.taskD], { cwd: project, env });
+    expect(refused.status).toBe(2);
+    expect(refused.stderr).toContain('--force');
+
+    const removed = await run(['clean', ctx.taskD, '--force'], { cwd: project, env });
+    expect(removed.status).toBe(0);
+    const gone = await run(['collect', ctx.taskD], { cwd: project, env });
+    expect(gone.status).toBe(2);
+  });
+
+  it('a target path that crosses a symlink is held and nothing is written outside the project', async () => {
+    const outside = join(tmp.dir, 'outside');
+    mkdirSync(outside, { recursive: true });
+    symlinkSync(outside, join(project, 'linked'));
+    const task = await submitPlan('plan-link.json', plan([{ id: 'l', source: 'a.md', target: 'linked/x.md' }]));
+    finish(lastBatch(), [answer('l__1', 'L-OUT')]);
+    const out = await run(['collect', task, '--wait'], { cwd: project, env });
+    expect(out.stdout).toContain('unsafe-target');
+    expect(existsSync(join(outside, 'x.md'))).toBe(false);
   });
 });

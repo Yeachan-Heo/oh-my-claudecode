@@ -95,6 +95,7 @@ const PROFILE_DEFAULTS = Object.freeze({
     limits: Object.freeze({ perTask: 4, perGroup: 4, topSlots: 2, queueWaitMs: 15000 }),
   }),
   rescue: Object.freeze({ mode: 'off', threshold: 2, advisorLimit: 2 }),
+  batch: Object.freeze({ baseUrl: null, wireApi: null, apiKeyEnv: null }),
 });
 
 const isPlain = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
@@ -277,6 +278,12 @@ const SCHEMA = {
     mode: rule.oneOf('off', 'shadow', 'active'),
     threshold: rule.int(0),
     advisorLimit: rule.int(0),
+  },
+  // Batch engine (provider-batch): the endpoint, the wire name (absent: the default wire) and the name of the environment variable that holds its key.
+  batch: {
+    baseUrl: (v, p) => (v === null ? null : rule.url(v, p)),
+    wireApi: rule.nullableStr,
+    apiKeyEnv: rule.nullableStr,
   },
 };
 
