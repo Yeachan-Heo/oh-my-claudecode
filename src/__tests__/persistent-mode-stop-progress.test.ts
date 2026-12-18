@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { createHash } from "crypto";
 import { spawnSync } from "child_process";
 import * as fs from "fs";
@@ -422,6 +422,10 @@ describe("persistent-mode Stop progress with ultragoal steering", () => {
 
 describe("persistent-mode Stop with a blocker classification", () => {
   const SWITCH: Record<string, string> = { OMC_JEV_STOP_PROGRESS: "1" };
+  // The plans written here must not leak into the other Stop tests of this file.
+  afterEach(async () => {
+    fs.rmSync(path.join(await stateRoot(), "ultragoal"), { recursive: true, force: true });
+  });
   const journalRows = (sid: string): Record<string, unknown>[] => {
     const file = path.join(TMP, "logs", "denials.jsonl");
     if (!fs.existsSync(file)) return [];
