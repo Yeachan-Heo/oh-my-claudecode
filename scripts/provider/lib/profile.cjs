@@ -30,6 +30,7 @@ const PROFILE_DEFAULTS = Object.freeze({
   stateDir: null,
   models: Object.freeze({ default: 'sonnet' }),
   extraModels: Object.freeze({}),
+  vision: Object.freeze({ timeoutMs: 30000 }),
   modelIdPrefixes: Object.freeze([]),
   contextWindow: 200000,
   requestTimeoutMs: 3000000,
@@ -267,6 +268,9 @@ const SCHEMA = {
     default: rule.oneOf('opus', 'sonnet', 'haiku'),
   },
   extraModels: rule.extraModels,
+  vision: {
+    timeoutMs: rule.int(1, 2 ** 31),
+  },
   modelIdPrefixes: rule.strs,
   contextWindow: rule.int(1),
   requestTimeoutMs: rule.int(1),

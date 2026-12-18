@@ -1237,7 +1237,7 @@ function startServer(opts, auth, clientToken, onReady) {
       if (opts.profile && opts.profile.router.visionModel) {
         let turn = null;
         try {
-          turn = await vision.prepareTurn(clientBody, opts.profile);
+          turn = await vision.prepareTurn(clientBody, opts.profile, { env });
         } catch (error) {
           if (!(error instanceof vision.VisionError)) throw error;
           logger.line(`vision refused: status=${error.status}`);

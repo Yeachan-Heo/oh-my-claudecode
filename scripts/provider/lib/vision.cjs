@@ -6,8 +6,14 @@
 // The main model reads images when its tier has vision true, or when it is a vision extra model; requests to a model id
 // that the profile does not know are treated as text-only.
 
+const { callModel } = require('./model-call.cjs');
+
 const PLACEHOLDER = '[image omitted: handled by the vision model in an earlier turn]';
 const TIER_NAMES = ['opus', 'sonnet', 'haiku'];
+// Bridge: one description per image, at most DESCRIPTION_LIMIT characters; a failed call is retried once.
+const DESCRIPTION_LIMIT = 6000;
+const BRIDGE_ATTEMPTS = 2;
+const DESCRIBE_PROMPT = 'Describe this image in plain text: visible text, numbers, paths and layout. Answer with the description only.';
 
 // A request the gateway cannot serve as asked; status and message go to the client, the message holds no key or body text.
 class VisionError extends Error {
@@ -82,10 +88,29 @@ function mainHasVision(profile, model) {
   return Object.values(profile.extraModels).some((entry) => entry.id === model && entry.vision === true);
 }
 
+// Text of one image from the vision model (the bridge). Throws VisionError 502 when every attempt fails.
+async function describe(profile, ref, image, { env, timeoutMs }) {
+  const request = { max_tokens: 1024, messages: [{ role: 'user', content: [image, { type: 'text', text: DESCRIBE_PROMPT }] }] };
+  for (let attempt = 0; attempt < BRIDGE_ATTEMPTS; attempt++) {
+    try {
+      const answer = await callModel(profile, ref, request, { env, timeoutMs });
+      const text = Array.isArray(answer.content)
+        ? answer.content.filter((block) => isObject(block) && block.type === 'text' && typeof block.text === 'string').map((block) => block.text).join('\n').trim()
+        : '';
+      if (text !== '') return text.slice(0, DESCRIPTION_LIMIT);
+    } catch {
+      // retried below; the error text can hold the request, so it is not kept
+    }
+  }
+  throw new VisionError(502, 'vision bridge failed');
+}
+
 // The body to send for an image request, or null when it goes as it came (no images, or a model that reads images).
 // { body, virtualModel }: virtualModel is the model the client asked for, which the answer must name again; null when none.
-// Throws VisionError when the current turn has an image and no route takes it.
-async function prepareTurn(body, profile) {
+// With a vision model that is an agent, the whole current turn goes there. Otherwise every image of the current turn is
+// described by the first vision model (the bridge) and the main model gets the text "[image N: ...]" in its place.
+// Throws VisionError when the current turn has an image and no vision model is configured, or the bridge fails.
+async function prepareTurn(body, profile, { env = process.env } = {}) {
   let parsed;
   try {
     parsed = JSON.parse(body.toString('utf8'));
@@ -103,10 +128,28 @@ async function prepareTurn(body, profile) {
     const next = { ...parsed, messages: rewriteImages(messages, start, (block) => block) };
     return { body: Buffer.from(JSON.stringify(next)), virtualModel: null };
   }
-  const agent = Object.values(profile.extraModels).find((entry) => entry.vision === true && entry.agent === true);
-  if (!agent) throw new VisionError(400, 'the request has an image and the profile has no vision model that is an agent');
-  const next = { ...parsed, model: agent.id, messages: rewriteImages(messages, start, (block) => block) };
-  return { body: Buffer.from(JSON.stringify(next)), virtualModel: requested };
+  const timeoutMs = profile.vision.timeoutMs;
+  const agent = Object.entries(profile.extraModels).find(([, entry]) => entry.vision === true && entry.agent === true);
+  if (agent) {
+    const next = { ...parsed, model: agent[1].id, messages: rewriteImages(messages, start, (block) => block) };
+    return { body: Buffer.from(JSON.stringify(next)), virtualModel: requested };
+  }
+  const bridge = Object.entries(profile.extraModels).find(([, entry]) => entry.vision === true);
+  if (!bridge) throw new VisionError(400, 'the request has an image and the profile has no vision model');
+  const [ref] = bridge;
+  const descriptions = [];
+  for (const image of imagesFrom(messages, start)) {
+    descriptions.push(await describe(profile, ref, image, { env, timeoutMs }));
+  }
+  let ordinal = 0;
+  const next = {
+    ...parsed,
+    messages: rewriteImages(messages, start, () => {
+      ordinal++;
+      return { type: 'text', text: `[image ${ordinal}: ${descriptions[ordinal - 1]}]` };
+    }),
+  };
+  return { body: Buffer.from(JSON.stringify(next)), virtualModel: null };
 }
 
 module.exports = { PLACEHOLDER, VisionError, prepareTurn, turnStart, imagesFrom, rewriteImages, mainHasVision };
