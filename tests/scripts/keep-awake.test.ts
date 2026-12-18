@@ -3,11 +3,9 @@
 // missing inhibitor is reported once. The inhibitor is a fake `systemd-inhibit` on PATH that records its argv and runs its last
 // argument, so nothing touches the real power state. The process tests run on Linux only.
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { spawn } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import {
   ensureHolder,
   graceLease,
@@ -220,8 +218,9 @@ describe.skipIf(!LINUX)('keep-awake holder (Linux, fake systemd-inhibit)', () =>
   });
 
   it('a missing inhibitor is reported once and starts no holder', () => {
-    process.env.PATH = join(base, 'empty');
-    mkdirSync(process.env.PATH, { recursive: true });
+    const empty = join(base, 'empty');
+    mkdirSync(empty, { recursive: true });
+    process.env.PATH = empty;
     const first = touchLease('s1', 900);
     expect(first).toContain('systemd-inhibit');
     expect(touchLease('s1', 900)).toBeNull();
