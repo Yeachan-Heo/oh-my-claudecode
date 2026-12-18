@@ -5,10 +5,12 @@
 import { randomUUID } from 'node:crypto';
 import { isAbsolute } from 'node:path';
 import type { Readable, Writable } from 'node:stream';
-import type { McpServerConfig } from '@anthropic-ai/claude-agent-sdk';
-import type { PermissionMode } from '@anthropic-ai/claude-agent-sdk';
+import type { McpServerConfig, PermissionMode } from '@anthropic-ai/claude-agent-sdk';
+import { loadTranscript, lookupSession } from '../../features/session-history-search/transcript.js';
 import { ACP_PROTOCOL_VERSION } from './config.js';
 import { type AgentEvent, AgentSession, type PermissionRequest } from './engine.js';
+import { historyUpdates } from './history.js';
+import { type AgentSessionRecord, findAgentSession, saveAgentSession } from './sessions.js';
 import { AcpError, JsonRpcError, JsonRpcPeer, maxMessageBytes } from '../jsonrpc.js';
 
 /** Modes an editor can pick (session/set_mode), mapped to the SDK permission modes. */
@@ -37,9 +39,15 @@ export function runAcpAgent(io: AcpAgentIo): Promise<void> {
   });
 }
 
+/** A session running in this process: its conversation and its saved record. */
+interface LiveSession {
+  session: AgentSession;
+  record: AgentSessionRecord;
+}
+
 class AcpAgentServer {
   private readonly peer: JsonRpcPeer;
-  private readonly sessions = new Map<string, AgentSession>();
+  private readonly sessions = new Map<string, LiveSession>();
 
   constructor(input: Readable, output: Writable, limit: number, onFatal: (error: AcpError) => void) {
     this.peer = new JsonRpcPeer(
@@ -60,6 +68,8 @@ class AcpAgentServer {
         return this.initialize();
       case 'session/new':
         return this.newSession(params);
+      case 'session/load':
+        return this.loadSession(params);
       case 'session/prompt':
         return this.prompt(params);
       case 'session/set_mode':
@@ -73,30 +83,66 @@ class AcpAgentServer {
     if (method !== 'session/cancel') return;
     const sessionId = recordOf(params).sessionId;
     if (typeof sessionId === 'string') {
-      this.sessions.get(sessionId)?.cancel().catch((error: unknown) => console.error(`session/cancel failed: ${String(error)}`));
+      this.sessions.get(sessionId)?.session.cancel().catch((error: unknown) => console.error(`session/cancel failed: ${String(error)}`));
     }
   }
 
   private initialize(): unknown {
     return {
       protocolVersion: ACP_PROTOCOL_VERSION,
-      agentCapabilities: { loadSession: false },
+      agentCapabilities: { loadSession: true },
       authMethods: [],
     };
   }
 
   private newSession(params: unknown): unknown {
-    const cwd = requireString(params, 'cwd');
-    if (!isAbsolute(cwd)) throw new JsonRpcError(-32602, 'cwd must be an absolute path');
+    const cwd = absoluteCwd(params);
     const mcpServers = toSdkMcpServers(recordOf(params).mcpServers);
-    const sessionId = randomUUID();
-    this.sessions.set(sessionId, new AgentSession({ cwd, mcpServers }));
-    return { sessionId };
+    const now = new Date().toISOString();
+    const record: AgentSessionRecord = { id: randomUUID(), cwd, createdAt: now, updatedAt: now };
+    this.start(record, mcpServers);
+    return { sessionId: record.id };
+  }
+
+  /**
+   * session/load: continues the Claude session saved for this id and working directory. The saved
+   * transcript is replayed as session/update; the turns are not run again.
+   */
+  private async loadSession(params: unknown): Promise<unknown> {
+    const sessionId = requireString(params, 'sessionId');
+    const cwd = absoluteCwd(params);
+    const mcpServers = toSdkMcpServers(recordOf(params).mcpServers);
+    const record = findAgentSession(cwd, sessionId);
+    if (record?.sdkSessionId === undefined) throw new JsonRpcError(-32602, `unknown session: ${sessionId}`);
+    this.sessions.get(sessionId)?.session.close();
+    this.start(record, mcpServers, record.sdkSessionId);
+    const lookup = lookupSession(record.sdkSessionId, { workingDirectory: cwd });
+    if (lookup.ok) {
+      const transcript = await loadTranscript(lookup.ref, false);
+      for (const update of historyUpdates(transcript.entries)) this.peer.notify('session/update', { sessionId, update });
+    }
+    return {};
+  }
+
+  /** Starts the conversation of a session and keeps its record current with the Claude session id. */
+  private start(record: AgentSessionRecord, mcpServers: Record<string, McpServerConfig>, resume?: string): void {
+    const session = new AgentSession({
+      cwd: record.cwd,
+      mcpServers,
+      ...(resume !== undefined ? { resume } : {}),
+      onSessionId: (sdkSessionId) => {
+        record.sdkSessionId = sdkSessionId;
+        record.updatedAt = new Date().toISOString();
+        saveAgentSession(record);
+      },
+    });
+    this.sessions.set(record.id, { session, record });
+    saveAgentSession(record);
   }
 
   private async prompt(params: unknown): Promise<unknown> {
     const sessionId = requireString(params, 'sessionId');
-    const session = this.sessionFor(sessionId);
+    const { session } = this.sessionFor(sessionId);
     const text = promptText(recordOf(params).prompt);
     const stopReason = await session.prompt(text, {
       onEvent: (event) => this.peer.notify('session/update', { sessionId, update: eventUpdate(event) }),
@@ -110,7 +156,7 @@ class AcpAgentServer {
     const modeId = requireString(params, 'modeId');
     const mode = MODES.find((candidate) => candidate === modeId);
     if (mode === undefined) throw new JsonRpcError(-32602, `unknown mode: ${modeId}`);
-    await this.sessionFor(sessionId).setMode(mode);
+    await this.sessionFor(sessionId).session.setMode(mode);
     return {};
   }
 
@@ -132,15 +178,21 @@ class AcpAgentServer {
     }
   }
 
-  private sessionFor(sessionId: string): AgentSession {
-    const session = this.sessions.get(sessionId);
-    if (!session) throw new JsonRpcError(-32602, `unknown session: ${sessionId}`);
-    return session;
+  private sessionFor(sessionId: string): LiveSession {
+    const live = this.sessions.get(sessionId);
+    if (!live) throw new JsonRpcError(-32602, `unknown session: ${sessionId}`);
+    return live;
   }
 }
 
 function recordOf(value: unknown): Record<string, unknown> {
   return value !== null && typeof value === 'object' ? (value as Record<string, unknown>) : {};
+}
+
+function absoluteCwd(params: unknown): string {
+  const cwd = requireString(params, 'cwd');
+  if (!isAbsolute(cwd)) throw new JsonRpcError(-32602, 'cwd must be an absolute path');
+  return cwd;
 }
 
 function requireString(params: unknown, key: string): string {
