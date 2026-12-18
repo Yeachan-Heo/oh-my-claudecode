@@ -8,6 +8,7 @@ import type { AutopilotStateForHud } from './elements/autopilot.js';
 import type { ApiKeySource } from './elements/api-key-source.js';
 import type { SessionSummaryState } from './elements/session-summary.js';
 import type { PayloadEstimate } from './payload-estimate.js';
+import type { CostForecastView } from './cost-forecast.js';
 import type { MissionBoardConfig, MissionBoardState } from './mission-board.js';
 import { DEFAULT_MISSION_BOARD_CONFIG } from './mission-board.js';
 import type { JevLiveState } from '../hooks/jev/live-state.js';
@@ -84,6 +85,11 @@ export interface StatuslineStdin {
       cache_creation_input_tokens?: number;
       cache_read_input_tokens?: number;
     };
+  };
+
+  /** Session cost from Claude Code statusline stdin (estimate at catalog prices; restarts at /clear) */
+  cost?: {
+    total_cost_usd?: number;
   };
 
   /** Rate limits from Claude Code statusline stdin */
@@ -408,6 +414,9 @@ export interface HudRenderContext {
   /** Todo list from transcript */
   todos: TodoItem[];
 
+  /** Cost forecast for the rest of the run; null when the element is off or has no data */
+  costForecast?: CostForecastView | null;
+
   /** Background tasks from HUD state */
   backgroundTasks: BackgroundTask[];
 
@@ -687,6 +696,7 @@ export interface HudElementConfig {
   showTokens?: boolean;           // Show last-request token usage when enabled (tok:i1.2k/o340)
   enterpriseMode?: boolean;       // Explicit override for enterprise mode (undefined = auto-detect)
   showEnterpriseCost?: boolean;   // Whether to render enterprise billing cost (default: true when enterprise)
+  showCostForecast?: boolean;     // Show the cost forecast for the rest of the run (default: false; OMC_COST_FORECAST=1 also enables it)
   useBars: boolean;           // Show visual progress bars instead of/alongside percentages
   showCallCounts?: boolean;   // Show tool/agent/skill call counts on the right of the status line (default: true)
   callCountsFormat?: CallCountsFormat; // Controls call count icon rendering: auto (platform default), emoji, or ascii
@@ -707,7 +717,8 @@ export interface HudThresholds {
   contextCritical: number;
   /** Ralph iteration that triggers warning color (default: 7) */
   ralphWarning: number;
-  /** Session cost ($) that triggers budget warning (default: 2.0) */
+  /** Session cost forecast (USD) above which the cost forecast element is flagged. Unset: no ceiling; OMC_BUDGET_CEILING overrides it. */
+  budgetWarning?: number;
 }
 
 export interface ContextLimitWarningConfig {
@@ -743,7 +754,7 @@ export interface LayoutConfig {
 export const DEFAULT_ELEMENT_ORDER: Required<LayoutConfig> = {
   line1: ['hostname', 'cwd', 'gitRepo', 'gitBranch', 'gitStatus', 'apiKeySource', 'account', 'profile'],
   main: [
-    'omcLabel', 'model', 'effort', 'claudeLabel', 'enterpriseCost', 'rateLimits', 'customBuckets', 'permission', 'thinking',
+    'omcLabel', 'model', 'effort', 'claudeLabel', 'enterpriseCost', 'costForecast', 'rateLimits', 'customBuckets', 'permission', 'thinking',
     'promptTime', 'session', 'tokens', 'ralph', 'autopilot', 'prd',
     'skills', 'lastSkill', 'contextBar', 'agents', 'background',
     'callCounts', 'lastTool', 'sessionSummary', 'jev',

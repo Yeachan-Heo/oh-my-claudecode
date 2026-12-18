@@ -37,6 +37,7 @@ import {
 import { getUsage, getSubscriptionInfo } from "./usage-api.js";
 import { executeCustomProvider } from "./custom-rate-provider.js";
 import { render } from "./render.js";
+import { resolveCostForecastSettings, updateCostForecast } from "./cost-forecast.js";
 import { detectApiKeySource } from "./elements/api-key-source.js";
 import { refreshMissionBoardState } from "./mission-board.js";
 import { sanitizeOutput } from "./sanitize.js";
@@ -573,6 +574,18 @@ async function mainImpl(watchMode = false, skipInit = false): Promise<void> {
       }
     })();
 
+    // Cost forecast for the rest of the run (opt-in: OMC_COST_FORECAST=1 or showCostForecast).
+    const costForecastSettings = resolveCostForecastSettings(process.env, config.elements, config.thresholds);
+    const costForecast = costForecastSettings.enabled
+      ? updateCostForecast({
+          directory: cwd,
+          sessionId: stdin.session_id || currentSessionId || undefined,
+          todos,
+          costUsd: stdin.cost?.total_cost_usd,
+          settings: costForecastSettings,
+        })
+      : null;
+
     // Build render context
     const context: HudRenderContext = {
       contextPercent,
@@ -622,6 +635,7 @@ async function mainImpl(watchMode = false, skipInit = false): Promise<void> {
       sessionSummary,
       lastToolName: transcriptData.lastToolName,
       jevState,
+      costForecast,
       payloadEstimate,
       sessionId: stdin.session_id,
     };

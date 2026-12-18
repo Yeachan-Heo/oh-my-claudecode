@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { mkdtempSync, rmSync, existsSync, readFileSync, writeFileSync, mkdirSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import {
@@ -12,8 +13,6 @@ import {
 } from '../cost-forecast.js';
 import { resolveSessionStatePaths } from '../../lib/worktree-paths.js';
 import type { TodoItem } from '../types.js';
-
-const SESSION = '11111111-2222-4333-8444-555555555555';
 
 const todos = (completed: number, total = 5): TodoItem[] =>
   Array.from({ length: total }, (_, i) => ({
@@ -106,23 +105,27 @@ describe('resolveCostForecastSettings', () => {
 
 describe('updateCostForecast across HUD reads', () => {
   let dir: string;
+  // Outside a git repo the state root is shared by the whole run, so each test gets its own session.
+  let sessionId: string;
   const settings = (over: Partial<CostForecastSettings> = {}): CostForecastSettings => ({
     enabled: true,
     ceilingCents: null,
     thresholdCents: 500,
     ...over,
   });
-  const statePath = (sessionId = SESSION): string =>
+  const statePath = (): string =>
     resolveSessionStatePaths('hud-cost', sessionId, dir, { fileName: 'hud-cost.json' }).sessionScoped;
   const read = (costUsd: number | undefined, done: number, s = settings(), total = 5) =>
-    updateCostForecast({ directory: dir, sessionId: SESSION, todos: todos(done, total), costUsd, settings: s });
+    updateCostForecast({ directory: dir, sessionId, todos: todos(done, total), costUsd, settings: s });
 
   beforeEach(() => {
     dir = mkdtempSync(join(tmpdir(), 'hud-cost-'));
+    sessionId = randomUUID();
   });
 
   afterEach(() => {
     rmSync(dir, { recursive: true, force: true });
+    rmSync(dirname(statePath()), { recursive: true, force: true });
   });
 
   it('forecasts the rest of the run from the cost at the last completed step', () => {
