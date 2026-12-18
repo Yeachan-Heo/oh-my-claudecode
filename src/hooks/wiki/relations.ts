@@ -8,7 +8,8 @@
 
 import { existsSync, readFileSync } from 'fs';
 import { join } from 'path';
-import { getWikiDir, SCHEMA_FILE } from './storage.js';
+import { getWikiDir, readPage, resolvePageFilename, SCHEMA_FILE } from './storage.js';
+import type { WikiPage, WikiRejectedRelation, WikiRelation, WikiRelationInput } from './types.js';
 
 export interface WikiRelationType {
   /** Relation name, uppercase, e.g. CONTRIBUTED_TO */
@@ -99,8 +100,78 @@ export function readOntologyRelationTypes(root: string): string[] | null {
 }
 
 /**
- * Graph mode for a wiki root: the OMC_WIKI_GRAPH switch is on and SCHEMA.md has a Relations section.
+ * The relation schema when graph mode is on: OMC_WIKI_GRAPH=1 and SCHEMA.md has a Relations section.
+ * Null means graph mode is off for this wiki.
  */
-export function graphModeEnabled(root: string): boolean {
-  return process.env.OMC_WIKI_GRAPH === '1' && readRelationSchema(root) !== null;
+export function readGraphSchema(root: string): WikiRelationSchema | null {
+  return process.env.OMC_WIKI_GRAPH === '1' ? readRelationSchema(root) : null;
+}
+
+/**
+ * Check proposed relations against the schema and the pages they touch.
+ * Each one is accepted or rejected with a reason; a rejection never stops the page write.
+ * `page` is the page as it will be written, so its tags and content are the merged ones.
+ */
+export function checkRelations(
+  root: string,
+  schema: WikiRelationSchema,
+  page: WikiPage,
+  inputs: WikiRelationInput[],
+  defaultSource: string | undefined,
+): { accepted: WikiRelation[]; rejected: WikiRejectedRelation[] } {
+  const accepted: WikiRelation[] = [];
+  const rejected: WikiRejectedRelation[] = [];
+  for (const input of inputs) {
+    const outcome = checkRelation(root, schema, page, input, defaultSource);
+    if (typeof outcome === 'string') rejected.push({ rel: input.rel, to: input.to, reason: outcome });
+    else accepted.push(outcome);
+  }
+  return { accepted, rejected };
+}
+
+function checkRelation(
+  root: string,
+  schema: WikiRelationSchema,
+  page: WikiPage,
+  input: WikiRelationInput,
+  defaultSource: string | undefined,
+): WikiRelation | string {
+  const type = schema.relations.find(r => r.rel === input.rel);
+  if (!type) return `relation type not in schema: ${input.rel}`;
+  if (!page.frontmatter.tags.includes(type.from)) return `domain: subject page lacks tag ${type.from}`;
+
+  const targetFilename = resolvePageFilename(root, input.to);
+  const target = readPage(root, targetFilename);
+  if (!target) return 'target page not found';
+  if (!target.frontmatter.tags.includes(type.to)) return `range: target page lacks tag ${type.to}`;
+
+  const source = input.source || defaultSource;
+  if (!input.evidence || !source) return 'missing evidence or source';
+  if (!page.content.includes(input.evidence)) return 'evidence not found';
+
+  return {
+    rel: input.rel,
+    to: targetFilename,
+    source,
+    evidence: input.evidence,
+    ...(input.since ? { since: input.since } : {}),
+    ...(input.confidence ? { confidence: input.confidence } : {}),
+  };
+}
+
+/** Add accepted relations to the existing ones, skipping exact duplicates (same rel, target and evidence). */
+export function addRelations(existing: WikiRelation[], accepted: WikiRelation[]): WikiRelation[] {
+  const keys = new Set(existing.map(relationKey));
+  const merged = [...existing];
+  for (const relation of accepted) {
+    const key = relationKey(relation);
+    if (keys.has(key)) continue;
+    keys.add(key);
+    merged.push(relation);
+  }
+  return merged;
+}
+
+function relationKey(relation: WikiRelation): string {
+  return JSON.stringify([relation.rel, relation.to, relation.evidence]);
 }

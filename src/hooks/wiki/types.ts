@@ -96,6 +96,16 @@ export interface WikiLogEntry {
   summary: string;
 }
 
+/** A relation proposed on ingest (graph mode). `to` is a page title or filename. */
+export interface WikiRelationInput {
+  rel: string;
+  to: string;
+  evidence: string;
+  source?: string;
+  since?: string;
+  confidence?: 'high' | 'medium' | 'low';
+}
+
 /** Input for the ingest operation. */
 export interface WikiIngestInput {
   /** Page title */
@@ -110,6 +120,15 @@ export interface WikiIngestInput {
   sources?: string[];
   /** Confidence level */
   confidence?: 'high' | 'medium' | 'low';
+  /** Typed relations to record on this page (graph mode only) */
+  relations?: WikiRelationInput[];
+}
+
+/** A proposed relation that was not stored, with the reason. */
+export interface WikiRejectedRelation {
+  rel: string;
+  to: string;
+  reason: string;
 }
 
 /** Result of an ingest operation. */
@@ -120,6 +139,10 @@ export interface WikiIngestResult {
   updated: string[];
   /** Total pages affected */
   totalAffected: number;
+  /** Relations that failed validation; the page is saved without them. Set only when relations were given. */
+  rejectedRelations?: WikiRejectedRelation[];
+  /** Set when relations were given but ignored, e.g. "graph mode off" */
+  notice?: string;
 }
 
 /** Options for wiki query. */

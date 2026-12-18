@@ -8,6 +8,7 @@ import path from 'path';
 import os from 'os';
 import { ingestKnowledge } from '../ingest.js';
 import { parseRelationSchema, readOntologyRelationTypes, readRelationSchema } from '../relations.js';
+import { buildAllTools, buildListToolsResponse } from '../../../mcp/tool-registry.js';
 import { parseFrontmatter, readPage, serializePage, writePage } from '../storage.js';
 import { WIKI_SCHEMA_VERSION, type WikiPage, type WikiRelation } from '../types.js';
 
@@ -286,7 +287,7 @@ describe('wiki_ingest relations are validated on write (sub-step c)', () => {
     else process.env.OMC_WIKI_GRAPH = previousGraph;
   });
 
-  function ingestAlice(relations: Array<{ rel: string; to: string; evidence: string }>, sources: string[] | undefined = ['session-1']) {
+  function ingestAlice(relations: Array<{ rel: string; to: string; evidence: string }>, sources: string[] = ['session-1']) {
     return ingestKnowledge(tempDir, {
       title: 'Alice',
       content: `${EVIDENCE}.`,
@@ -332,7 +333,7 @@ describe('wiki_ingest relations are validated on write (sub-step c)', () => {
   });
 
   it('rejects a relation with no source, when the ingest has no sources either', () => {
-    const result = ingestAlice([{ rel: 'CONTRIBUTED_TO', to: 'Billing', evidence: EVIDENCE }], undefined);
+    const result = ingestAlice([{ rel: 'CONTRIBUTED_TO', to: 'Billing', evidence: EVIDENCE }], []);
 
     expect(result.rejectedRelations).toEqual([
       { rel: 'CONTRIBUTED_TO', to: 'Billing', reason: 'missing evidence or source' },
@@ -368,7 +369,7 @@ describe('wiki_ingest relations are validated on write (sub-step c)', () => {
     const result = ingestAlice([{ rel: 'CONTRIBUTED_TO', to: 'Billing', evidence: EVIDENCE }]);
 
     expect(result.notice).toBe('graph mode off');
-    expect(result.rejectedRelations).toEqual([]);
+    expect(result.rejectedRelations).toBeUndefined();
     expect(readPage(tempDir, 'alice.md')?.frontmatter.relations).toBeUndefined();
   });
 
@@ -379,5 +380,17 @@ describe('wiki_ingest relations are validated on write (sub-step c)', () => {
 
     expect(result.notice).toBe('graph mode off');
     expect(readPage(tempDir, 'alice.md')?.frontmatter.relations).toBeUndefined();
+  });
+});
+
+describe('graph-mode tool surface (OMC_WIKI_GRAPH)', () => {
+  it('lists wiki_ingest without relations when the switch is off, and with relations when on', () => {
+    const off = buildListToolsResponse(undefined, buildAllTools({}));
+    const on = buildListToolsResponse(undefined, buildAllTools({ OMC_WIKI_GRAPH: '1' }));
+
+    const ingestOff = off.tools.find(tool => tool.name === 'wiki_ingest');
+    const ingestOn = on.tools.find(tool => tool.name === 'wiki_ingest');
+    expect(Object.keys(ingestOff!.inputSchema.properties)).not.toContain('relations');
+    expect(Object.keys(ingestOn!.inputSchema.properties)).toContain('relations');
   });
 });

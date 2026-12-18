@@ -882,6 +882,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_WIKI_GRAPH",
+      "class": "public"
+    },
+    {
       "name": "OMC_WORKER_LAUNCH_ATTEMPT_ID",
       "class": "internal"
     },
