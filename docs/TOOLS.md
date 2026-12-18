@@ -1013,6 +1013,30 @@ A persona names a voice and model per provider. It is read from `voice.personas`
 
 Spoken replies (`OMC_VOICE=1`) read the directives of the reply: `[[tts:voice=... model=... speed=... language=...]]` sets the speech settings (unknown keys are skipped with a warning; the local engine uses only `voice`), and `[[tts:text]]...[[/tts:text]]` gives the text that is spoken. Directives in a code block stay text. The spoken text is cut to `voice.maxLength` characters (default 1500, 100 to 4096) at a sentence end. `omc voice latest` reads the last reply once; `omc voice say <text>` says a text without storing it.
 
+## Media
+
+The `media` group (`OMC_ENABLE_TOOLS=media`) adds `video_generate` and `music_generate`. Each tool has three actions. `generate` takes a `prompt` and returns a `job_id` at once; a detached worker runs the request. `status` takes a `job_id` and returns the job: its state (`queued`, `running`, `succeeded`, `failed`), the provider that answered, the attempts, and `outputPath` when the file is ready. `list` shows the latest jobs of that kind. A `generate` call with the same prompt while a job for it is queued or running returns the same `job_id`; a finished `music_generate` job is returned again for 120 s.
+
+A tool is registered only when a provider exists for its kind. Providers are set in the `media` section of `.omc-config.json` in the Claude config directory:
+
+```json
+{
+  "media": {
+    "maxMb": 16,
+    "falBaseUrl": "https://queue.fal.run",
+    "models": {
+      "video": { "primary": "fal", "fallbacks": ["command"], "timeoutMs": 300000, "fal": "<fal model id>" },
+      "music": { "command": ["/path/to/executable", "--flag"], "timeoutMs": 120000 }
+    }
+  }
+}
+```
+
+- `fal` uses the public queue of fal and needs `FAL_KEY` in the environment and the model id in `fal`.
+- `command` runs the executable without a shell. It gets `{"kind", "prompt"}` as JSON on stdin and must print `{"path": "<absolute file>"}` on stdout.
+
+The provider order is the `model` argument of the call, then `primary`, then `fallbacks`; without any of them, every provider that has its settings is tried in the order `fal`, `command`. A failed attempt passes the job to the next provider. The output is written to `.omc/media/<job_id>.<ext>`; a file over `maxMb` (16 by default) fails the job with `too_large`. A `music` timeout below 120 s is raised to 120 s. A `status` or `list` call never starts a request. `disableExternalLLM` refuses `generate`.
+
 ## Enabling Tool Groups
 
 Set `OMC_ENABLE_TOOLS` to a comma-separated list of opt-in group names to register their tools on the standalone MCP server and the in-process server when the server starts. Opt-in groups are off by default, so the default tool list does not change. Names are case-insensitive. An unknown name is reported once on stderr and ignored. A group named in both `OMC_ENABLE_TOOLS` and `OMC_DISABLE_TOOLS` stays hidden.
@@ -1037,6 +1061,7 @@ While a group is enabled, the server sends one instructions line for it.
 | `ssh` | `ssh_exec` |
 | `image` | `generate_image` |
 | `tts` | `tts` |
+| `media` | `video_generate`, `music_generate` (only with a configured provider) |
 
 ## Telegram
 
