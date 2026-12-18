@@ -1,11 +1,12 @@
+/* global Buffer, URL */
 /**
  * Local Jev decision server. It answers the Jev System One request (POST {state, questions, model} -> {answers}) on a
  * loopback address, with a classifier that runs on this machine. Set OMC_JEV_ENDPOINT to
  * http://127.0.0.1:<port>/v1/systemone and the judgment points send their requests here: a loopback endpoint takes no
  * key, and a request that fails degrades to the heuristic twin as with any other endpoint.
  *
- * The classifier is injected: classify(text, labels) resolves to one probability per label, aligned with labels (see
- * lib/jev-onnx/classify.mjs for the ONNX one). The server holds no model and makes no network call of its own.
+ * The classifier is injected: classify(text, labels, modelId) resolves to one probability per label, aligned with labels
+ * (see lib/jev-onnx/classify.mjs for the ONNX one). The server holds no model and makes no network call of its own.
  */
 
 import { createServer } from 'node:http';
@@ -61,9 +62,10 @@ function readBody(req) {
 
 /**
  * The answers to one Jev request. Each question is classified on its own, against its own labels; a question that
- * cannot be scored fails the whole request with JevOnnxInputError.
+ * cannot be scored fails the whole request with JevOnnxInputError. The request's model names one of the served models
+ * when it is one; any other value (the Jev alias, for example) gets the first served model.
  */
-export async function answerJevRequest(body, { classify, modelId, maxChars }) {
+export async function answerJevRequest(body, { classify, models, maxChars }) {
   if (body === null || typeof body !== 'object' || Array.isArray(body)) {
     throw new JevOnnxInputError('the body must be a JSON object');
   }
@@ -77,15 +79,16 @@ export async function answerJevRequest(body, { classify, modelId, maxChars }) {
     throw new JevOnnxInputError(`a request needs 1-${MAX_QUESTIONS} questions, got ${names.length}`);
   }
   if (model !== undefined && typeof model !== 'string') throw new JevOnnxInputError('model must be a string');
+  const chosen = typeof model === 'string' && models.includes(model) ? model : models[0];
   const answers = Object.create(null);
   for (const name of names) {
     const question = questions[name];
     const { labels } = questionLabels(question);
     const text = classifiedText(question.instructions, body.state, maxChars);
-    const probabilities = await classify(text, labels);
+    const probabilities = await classify(text, labels, chosen);
     answers[name] = answerFor(question, probabilities);
   }
-  return { answers, model: modelId };
+  return { answers, model: chosen };
 }
 
 /**
@@ -93,8 +96,9 @@ export async function answerJevRequest(body, { classify, modelId, maxChars }) {
  * it is 405. A body over MAX_BODY_BYTES is 413, a request the classifier cannot serve is 422, and a classifier failure
  * is 500 with no detail.
  */
-export function createJevOnnxServer({ classify, modelId, maxChars = DEFAULT_MAX_CHARS }) {
+export function createJevOnnxServer({ classify, models, maxChars = DEFAULT_MAX_CHARS }) {
   if (typeof classify !== 'function') throw new JevOnnxConfigError('a classify function is required');
+  if (!Array.isArray(models) || models.length === 0) throw new JevOnnxConfigError('at least one served model is required');
   return createServer(async (req, res) => {
     try {
       const { pathname } = new URL(req.url ?? '/', 'http://127.0.0.1');
@@ -112,7 +116,7 @@ export function createJevOnnxServer({ classify, modelId, maxChars = DEFAULT_MAX_
         return send(res, 400, { error: 'the body is not JSON' });
       }
       try {
-        return send(res, 200, await answerJevRequest(body, { classify, modelId, maxChars }));
+        return send(res, 200, await answerJevRequest(body, { classify, models, maxChars }));
       } catch (error) {
         if (error instanceof JevOnnxInputError) return send(res, 422, { error: error.message });
         return send(res, 500, { error: 'classification failed' });
@@ -128,12 +132,12 @@ export function createJevOnnxServer({ classify, modelId, maxChars = DEFAULT_MAX_
  * Listen on a loopback address and resolve with the server (its port is server.address().port). Port 0 takes a free
  * port. Rejects with JevOnnxConfigError for a host that is not loopback or a port out of range, before anything listens.
  */
-export async function startJevOnnxServer({ host = '127.0.0.1', port = DEFAULT_PORT, classify, modelId, maxChars } = {}) {
+export async function startJevOnnxServer({ host = '127.0.0.1', port = DEFAULT_PORT, classify, models, maxChars } = {}) {
   assertLoopbackHost(host);
   if (!Number.isInteger(port) || port < 0 || port > 65535) {
     throw new JevOnnxConfigError(`port must be an integer 0-65535, got ${port}`);
   }
-  const server = createJevOnnxServer({ classify, modelId, maxChars });
+  const server = createJevOnnxServer({ classify, models, maxChars });
   return new Promise((resolve, reject) => {
     const onError = (error) => reject(error);
     server.once('error', onError);

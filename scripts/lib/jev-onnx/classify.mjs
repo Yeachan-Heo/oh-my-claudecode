@@ -1,0 +1,289 @@
+/* global BigInt, BigInt64Array, process */
+/**
+ * The ONNX classifier of the local decision server. It runs on CPU through onnxruntime-node and reads model tokenizers
+ * with @huggingface/tokenizers. Both packages are installed by `omc jev-onnx install-runtime` into <onnx root>/runtime/,
+ * not into OMC's own package, and they are loaded only when a classifier starts.
+ *
+ * GLiClass scores all labels in one pass: a softmax over the label logits. DeBERTa NLI scores each label as a hypothesis:
+ * a softmax over the entailment logits. GLiNER extracts entities rather than classifying, so it is refused here.
+ * Probabilities are model estimates, not calibrated guarantees; `omc jev-onnx probe` measures them on examples.
+ *
+ * Input shapes follow OpenClaw's ONNX plugin (MIT), extensions/onnx/src/model-loader.ts.
+ */
+
+import { spawnSync } from 'node:child_process';
+import { mkdirSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { join } from 'node:path';
+import { JevOnnxInputError } from './answers.mjs';
+import { findModel, readVerifiedModelFile, resolveModelFiles } from './models.mjs';
+
+export const RUNTIME_PACKAGES = Object.freeze({
+  'onnxruntime-node': '1.31.1',
+  '@huggingface/tokenizers': '0.2.0',
+});
+export const DEFAULT_THREADS = 2;
+export const DEFAULT_MAX_LOADED = 2;
+const MAX_THREADS = 8;
+const MAX_LOADED = 5;
+const DEBERTA_BATCH = 8;
+const RESERVED_MARKERS = /<<LABEL>>|<<SEP>>|<<EXAMPLE>>/;
+
+/** The runtime packages are missing or cannot load. `omc jev-onnx install-runtime` installs them. */
+export class JevOnnxRuntimeError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = 'JevOnnxRuntimeError';
+  }
+}
+
+/** A model the server cannot classify with (unknown, or an entity extractor). */
+export class JevOnnxUnsupportedModelError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = 'JevOnnxUnsupportedModelError';
+  }
+}
+
+/**
+ * Install the runtime packages, at their pinned versions, into <onnx root>/runtime/. Runs npm with its output shown; the
+ * only network use of the decision server outside `download`.
+ */
+export function installRuntime(onnxRoot, { spawnFn = spawnSync } = {}) {
+  const runtime = join(onnxRoot, 'runtime');
+  mkdirSync(runtime, { recursive: true, mode: 0o700 });
+  const specs = Object.entries(RUNTIME_PACKAGES).map(([name, version]) => `${name}@${version}`);
+  const npm = process.platform === 'win32' ? 'npm.cmd' : 'npm';
+  const run = spawnFn(npm, ['install', '--prefix', runtime, '--no-audit', '--no-fund', ...specs], {
+    stdio: 'inherit',
+    shell: process.platform === 'win32',
+  });
+  if (run.error || run.status !== 0) {
+    throw new JevOnnxRuntimeError(`npm install of the runtime failed (exit ${run.status ?? 'none'})`);
+  }
+  return runtime;
+}
+
+/** Load the two runtime packages from <onnx root>/runtime/; a missing package is a JevOnnxRuntimeError. */
+export function loadRuntime(onnxRoot) {
+  const requireFromRuntime = createRequire(join(onnxRoot, 'runtime', 'package.json'));
+  try {
+    const ort = requireFromRuntime('onnxruntime-node');
+    const tokenizers = requireFromRuntime('@huggingface/tokenizers');
+    return { ort, Tokenizer: tokenizers.Tokenizer };
+  } catch (error) {
+    throw new JevOnnxRuntimeError(
+      `the ONNX runtime is not installed or cannot load (${error.code ?? error.message}): run omc jev-onnx install-runtime`,
+    );
+  }
+}
+
+function softmax(logits) {
+  if (logits.some((value) => !Number.isFinite(value))) throw new Error('the classifier returned non-finite logits');
+  const top = Math.max(...logits);
+  const exps = logits.map((value) => Math.exp(value - top));
+  const sum = exps.reduce((total, value) => total + value, 0);
+  return exps.map((value) => value / sum);
+}
+
+function encodeModelText(tokenizer, text, options) {
+  const encoded = tokenizer.encode(text, options);
+  if (
+    !encoded
+    || !Array.isArray(encoded.ids)
+    || !Array.isArray(encoded.attention_mask)
+    || encoded.ids.length === 0
+    || encoded.ids.length !== encoded.attention_mask.length
+    || encoded.attention_mask.some((mask) => mask !== 0 && mask !== 1)
+  ) {
+    throw new Error('the tokenizer returned invalid model inputs');
+  }
+  return { ids: encoded.ids, attention_mask: encoded.attention_mask };
+}
+
+function int64(ort, values, shape) {
+  return new ort.Tensor('int64', BigInt64Array.from(values, BigInt), shape);
+}
+
+/** GLiClass: the labels and the text are packed in one input; the logits are one per label. */
+function gliclassScorer(ort, tokenizer, session, maxTokens) {
+  const labelToken = tokenizer.token_to_id('<<LABEL>>');
+  const separatorToken = tokenizer.token_to_id('<<SEP>>');
+  const exampleToken = tokenizer.token_to_id('<<EXAMPLE>>');
+  if (labelToken === undefined || separatorToken === undefined || labelToken === separatorToken) {
+    throw new Error('the GLiClass tokenizer is missing its label and separator tokens');
+  }
+  return async (text, labels) => {
+    if (labels.some((label) => !label.trim() || RESERVED_MARKERS.test(label.normalize('NFKC')))
+      || RESERVED_MARKERS.test(text.normalize('NFKC'))) {
+      throw new JevOnnxInputError('the criteria and the text must not contain the reserved GLiClass markers');
+    }
+    const packed = `${labels.map((label) => `<<LABEL>>${label}`).join('')}<<SEP>>${text}`;
+    const encoded = encodeModelText(tokenizer, packed);
+    if (encoded.ids.length > maxTokens) {
+      throw new JevOnnxInputError(`the GLiClass input exceeds its ${maxTokens}-token limit; shorten the state or the criteria`);
+    }
+    const labelCount = encoded.ids.filter((token) => token === labelToken).length;
+    const separatorCount = encoded.ids.filter((token) => token === separatorToken).length;
+    if (labelCount !== labels.length || separatorCount !== 1 || (exampleToken !== undefined && encoded.ids.includes(exampleToken))) {
+      throw new JevOnnxInputError('the GLiClass input changes the number of rubric markers');
+    }
+    const shape = [1, encoded.ids.length];
+    const output = await session.run({
+      input_ids: int64(ort, encoded.ids, shape),
+      attention_mask: int64(ort, encoded.attention_mask, shape),
+    });
+    const scores = output.logits;
+    if (!scores || scores.type !== 'float32' || scores.dims.length !== 2 || scores.dims[0] !== 1
+      || scores.dims[1] !== labels.length || scores.data.length !== labels.length) {
+      throw new Error('GLiClass returned a label-logit tensor of an unexpected shape');
+    }
+    return Array.from(scores.data);
+  };
+}
+
+/** DeBERTa NLI: each label is a hypothesis paired with the text; the entailment logit is the label's score. */
+function debertaScorer(ort, tokenizer, session, maxTokens) {
+  const pad = tokenizer.token_to_id('[PAD]');
+  if (pad === undefined) throw new Error('the DeBERTa tokenizer is missing its padding token');
+  return async (text, labels) => {
+    const pairs = labels.map((label) => {
+      const pair = encodeModelText(tokenizer, text, { text_pair: `This example is ${label}.`, add_special_tokens: true });
+      if (pair.ids.length > maxTokens) {
+        throw new JevOnnxInputError(`the DeBERTa input exceeds its ${maxTokens}-token limit; shorten the state or the criteria`);
+      }
+      return pair;
+    });
+    const logits = [];
+    for (let offset = 0; offset < pairs.length; offset += DEBERTA_BATCH) {
+      const batch = pairs.slice(offset, offset + DEBERTA_BATCH);
+      const length = Math.max(...batch.map((pair) => pair.ids.length));
+      const ids = new BigInt64Array(batch.length * length).fill(BigInt(pad));
+      const attention = new BigInt64Array(ids.length);
+      batch.forEach((pair, row) => {
+        ids.set(BigInt64Array.from(pair.ids, BigInt), row * length);
+        attention.set(BigInt64Array.from(pair.attention_mask, BigInt), row * length);
+      });
+      const shape = [batch.length, length];
+      const output = await session.run({
+        input_ids: new ort.Tensor('int64', ids, shape),
+        attention_mask: new ort.Tensor('int64', attention, shape),
+      });
+      const scores = output.logits;
+      if (!scores || scores.type !== 'float32' || scores.dims.length !== 2 || scores.dims[0] !== batch.length
+        || scores.dims[1] !== 2 || scores.data.length !== batch.length * 2) {
+        throw new Error('DeBERTa returned an entailment tensor of an unexpected shape');
+      }
+      for (let row = 0; row < batch.length; row++) logits.push(scores.data[row * 2]);
+    }
+    return logits;
+  };
+}
+
+/**
+ * A classifier for the given models. `models` lists the model ids the server answers with; the first one is the default.
+ * At most `maxLoaded` sessions stay in memory (the least recently used is released). Calls run one at a time.
+ *
+ * classify(text, labels, modelId) resolves to one probability per label, in the order of labels.
+ * warm() loads the runtime and the first `maxLoaded` models, so that a missing runtime or a bad file fails at startup.
+ */
+export function createClassifier({
+  onnxRoot,
+  models,
+  threads = DEFAULT_THREADS,
+  maxLoaded = DEFAULT_MAX_LOADED,
+  runtimeLoader = loadRuntime,
+}) {
+  if (!Array.isArray(models) || models.length === 0) throw new JevOnnxUnsupportedModelError('at least one model is required');
+  if (!Number.isInteger(threads) || threads < 1 || threads > MAX_THREADS) {
+    throw new JevOnnxUnsupportedModelError(`threads must be an integer 1-${MAX_THREADS}, got ${threads}`);
+  }
+  if (!Number.isInteger(maxLoaded) || maxLoaded < 1 || maxLoaded > MAX_LOADED) {
+    throw new JevOnnxUnsupportedModelError(`maxLoaded must be an integer 1-${MAX_LOADED}, got ${maxLoaded}`);
+  }
+  for (const id of models) {
+    const model = findModel(id);
+    if (!model) throw new JevOnnxUnsupportedModelError(`unknown model ${id}`);
+    if (model.family === 'gliner') {
+      throw new JevOnnxUnsupportedModelError(`${id} is not supported by serve: GLiNER extracts entities, it does not classify`);
+    }
+  }
+
+  const sessions = new Map();
+  let runtime;
+  let queue = Promise.resolve();
+
+  async function loadEntry(id) {
+    const model = findModel(id);
+    const files = await resolveModelFiles(onnxRoot, model);
+    const bytes = new Map();
+    for (const file of files) {
+      if (['model.onnx', 'tokenizer.json', 'tokenizer_config.json'].includes(file.name)) {
+        bytes.set(file.name, await readVerifiedModelFile(onnxRoot, model, file));
+      }
+    }
+    const tokenizerBytes = bytes.get('tokenizer.json');
+    if (!tokenizerBytes || !bytes.get('model.onnx')) throw new Error(`${id} has no model.onnx or tokenizer.json`);
+    const configBytes = bytes.get('tokenizer_config.json');
+    const tokenizer = new runtime.Tokenizer(
+      JSON.parse(tokenizerBytes.toString('utf8')),
+      configBytes ? JSON.parse(configBytes.toString('utf8')) : {},
+    );
+    const session = await runtime.ort.InferenceSession.create(bytes.get('model.onnx'), {
+      executionProviders: ['cpu'],
+      intraOpNumThreads: threads,
+      interOpNumThreads: 1,
+      logSeverityLevel: 3,
+    });
+    const scorer = model.family === 'gliclass'
+      ? gliclassScorer(runtime.ort, tokenizer, session, model.maxTokens)
+      : debertaScorer(runtime.ort, tokenizer, session, model.maxTokens);
+    return { session, scorer };
+  }
+
+  async function acquire(id) {
+    runtime ??= runtimeLoader(onnxRoot);
+    const existing = sessions.get(id);
+    if (existing) {
+      sessions.delete(id);
+      sessions.set(id, existing);
+      return existing;
+    }
+    if (sessions.size >= maxLoaded) {
+      const [oldest, entry] = sessions.entries().next().value;
+      sessions.delete(oldest);
+      await entry.session.release();
+    }
+    const entry = await loadEntry(id);
+    sessions.set(id, entry);
+    return entry;
+  }
+
+  function serialized(task) {
+    const run = queue.then(task);
+    queue = run.then(() => undefined, () => undefined);
+    return run;
+  }
+
+  return {
+    models: Object.freeze([...models]),
+    warm() {
+      return serialized(async () => {
+        for (const id of models.slice(0, maxLoaded)) await acquire(id);
+      });
+    },
+    classify(text, labels, modelId = models[0]) {
+      if (!models.includes(modelId)) throw new JevOnnxUnsupportedModelError(`${modelId} is not served`);
+      return serialized(async () => {
+        const entry = await acquire(modelId);
+        return softmax(await entry.scorer(text, labels));
+      });
+    },
+    async close() {
+      await queue;
+      const entries = [...sessions.values()];
+      sessions.clear();
+      for (const entry of entries) await entry.session.release();
+    },
+  };
+}

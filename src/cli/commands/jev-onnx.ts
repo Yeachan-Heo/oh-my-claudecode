@@ -7,6 +7,14 @@
 import { existsSync } from 'node:fs';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
 import {
+  createClassifier,
+  DEFAULT_MAX_LOADED,
+  DEFAULT_THREADS,
+  installRuntime,
+  JevOnnxRuntimeError,
+  JevOnnxUnsupportedModelError,
+} from '../../../scripts/lib/jev-onnx/classify.mjs';
+import {
   DEFAULT_MODEL_ID,
   MODELS,
   downloadModel,
@@ -17,6 +25,13 @@ import {
   verifyModel,
   type ModelPreset,
 } from '../../../scripts/lib/jev-onnx/models.mjs';
+import {
+  DEFAULT_MAX_CHARS,
+  JEV_PATH,
+  JevOnnxConfigError,
+  assertLoopbackHost,
+  startJevOnnxServer,
+} from '../../../scripts/jev-onnx-server.mjs';
 
 export interface JevOnnxIo {
   out: (line: string) => void;
@@ -106,4 +121,103 @@ export async function jevOnnxVerifyCommand(
     io.err(`verify ${model.id} failed: ${describeError(error)}`);
     return 1;
   }
+}
+
+/** `omc jev-onnx install-runtime`: install the pinned runtime packages into <onnx root>/runtime/ (the only install step). */
+export function jevOnnxInstallRuntimeCommand(options: { omcRoot?: string; io?: JevOnnxIo } = {}): number {
+  const io = options.io ?? CONSOLE_IO;
+  try {
+    installRuntime(rootOf(options.omcRoot));
+    io.out('installed the ONNX runtime packages');
+    return 0;
+  } catch (error) {
+    io.err(`install-runtime failed: ${describeError(error)}`);
+    return 1;
+  }
+}
+
+function integerFromEnv(value: string | undefined, fallback: number, min: number, max: number, name: string, io: JevOnnxIo): number | undefined {
+  if (value === undefined || value.trim() === '') return fallback;
+  const parsed = Number(value);
+  if (!Number.isInteger(parsed) || parsed < min || parsed > max) {
+    io.err(`${name} must be an integer ${min}-${max}, got ${JSON.stringify(value)}`);
+    return undefined;
+  }
+  return parsed;
+}
+
+export interface JevOnnxServeOptions {
+  host: string;
+  port: number;
+  /** Models to serve; the first is the default for requests that name none. Empty serves the default model. */
+  models: string[];
+  omcRoot?: string;
+  env?: NodeJS.ProcessEnv;
+  io?: JevOnnxIo;
+}
+
+/**
+ * `omc jev-onnx serve`: answer the Jev API on a loopback address until interrupted. The server is off unless
+ * OMC_JEV_ONNX=1 is set. Exit codes: 0 stopped by a signal; 1 a model file or the listen failed; 2 the setting, the
+ * host, a model the server cannot classify with, or the runtime is missing.
+ */
+export async function jevOnnxServeCommand(options: JevOnnxServeOptions): Promise<number> {
+  const io = options.io ?? CONSOLE_IO;
+  const { env = process.env } = options;
+  if (env.OMC_JEV_ONNX !== '1') {
+    io.err('omc jev-onnx serve is off: set OMC_JEV_ONNX=1 to run the local decision server');
+    return 2;
+  }
+  const threads = integerFromEnv(env.OMC_JEV_ONNX_THREADS, DEFAULT_THREADS, 1, 8, 'OMC_JEV_ONNX_THREADS', io);
+  const maxLoaded = integerFromEnv(env.OMC_JEV_ONNX_MAX_LOADED, DEFAULT_MAX_LOADED, 1, 5, 'OMC_JEV_ONNX_MAX_LOADED', io);
+  const maxChars = integerFromEnv(env.OMC_JEV_ONNX_MAX_CHARS, DEFAULT_MAX_CHARS, 1, 100_000, 'OMC_JEV_ONNX_MAX_CHARS', io);
+  if (threads === undefined || maxLoaded === undefined || maxChars === undefined) return 2;
+  try {
+    assertLoopbackHost(options.host);
+  } catch (error) {
+    io.err(describeError(error));
+    return 2;
+  }
+  const models = options.models.length > 0 ? options.models : [DEFAULT_MODEL_ID];
+  const onnxRoot = rootOf(options.omcRoot);
+  let classifier: ReturnType<typeof createClassifier>;
+  try {
+    classifier = createClassifier({ onnxRoot, models, threads, maxLoaded });
+  } catch (error) {
+    if (error instanceof JevOnnxUnsupportedModelError) {
+      io.err(error.message);
+      return 2;
+    }
+    throw error;
+  }
+  try {
+    await classifier.warm();
+  } catch (error) {
+    io.err(`serve failed to load the models: ${describeError(error)}`);
+    return error instanceof JevOnnxRuntimeError ? 2 : 1;
+  }
+  let server: Awaited<ReturnType<typeof startJevOnnxServer>>;
+  try {
+    server = await startJevOnnxServer({
+      host: options.host,
+      port: options.port,
+      models,
+      maxChars,
+      classify: (text, labels, modelId) => classifier.classify(text, labels, modelId),
+    });
+  } catch (error) {
+    io.err(`serve could not listen: ${describeError(error)}`);
+    return error instanceof JevOnnxConfigError ? 2 : 1;
+  }
+  const address = server.address();
+  const port = typeof address === 'object' && address !== null ? address.port : options.port;
+  io.out(`serving ${models.join(', ')} at http://${options.host}:${port}${JEV_PATH} (Ctrl+C to stop)`);
+  return new Promise<number>((resolve) => {
+    const stop = (): void => {
+      server.close();
+      classifier.close().finally(() => resolve(0));
+    };
+    process.once('SIGINT', stop);
+    process.once('SIGTERM', stop);
+  });
 }

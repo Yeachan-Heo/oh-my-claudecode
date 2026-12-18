@@ -51,7 +51,13 @@ import { ralphCommand } from './commands/ralph.js';
 import { doctorTeamRoutingCommand } from './commands/doctor-team-routing.js';
 import { doctorJevCommand } from './commands/doctor-jev.js';
 import { jevStatusCommand } from './commands/jev-status.js';
-import { jevOnnxDownloadCommand, jevOnnxModelsCommand, jevOnnxVerifyCommand } from './commands/jev-onnx.js';
+import {
+  jevOnnxDownloadCommand,
+  jevOnnxInstallRuntimeCommand,
+  jevOnnxModelsCommand,
+  jevOnnxServeCommand,
+  jevOnnxVerifyCommand,
+} from './commands/jev-onnx.js';
 import { capabilitiesCheckCommand, capabilitiesLockCommand } from './commands/capabilities.js';
 import { sessionSearchCommand } from './commands/session-search.js';
 import { sessionFrictionReportCommand } from './commands/session-friction-report.js';
@@ -1410,6 +1416,30 @@ Examples:
   $ omc jev-onnx verify gliclass-edge-v3.0      Verify the default model`)
   .action(async (model: string) => {
     process.exit(await jevOnnxVerifyCommand(model));
+  });
+
+jevOnnxCmd
+  .command('install-runtime')
+  .description('Install the ONNX runtime packages (onnxruntime-node, tokenizers) into the OMC models directory')
+  .addHelpText('after', `
+Examples:
+  $ omc jev-onnx install-runtime                Install the pinned runtime packages`)
+  .action(() => {
+    process.exit(jevOnnxInstallRuntimeCommand());
+  });
+
+jevOnnxCmd
+  .command('serve')
+  .description('Serve the Jev API on a loopback address (needs OMC_JEV_ONNX=1)')
+  .option('--host <address>', 'Loopback address to listen on (127.0.0.1 or ::1)', '127.0.0.1')
+  .option('--port <port>', 'Port to listen on', '8768')
+  .option('--model <id>', 'Model to serve; repeat for several (the first is the default)', (value: string, previous: string[]) => [...previous, value], [] as string[])
+  .addHelpText('after', `
+Examples:
+  $ OMC_JEV_ONNX=1 omc jev-onnx serve           Serve the default model on 127.0.0.1:8768
+  $ OMC_JEV_ONNX=1 omc jev-onnx serve --port 9000 --model gliclass-base-v3.0`)
+  .action(async (options: { host: string; port: string; model: string[] }) => {
+    process.exit(await jevOnnxServeCommand({ host: options.host, port: Number(options.port), models: options.model }));
   });
 
 // Headless AFK ralph launcher (factory AFK profile + declared verify commands).

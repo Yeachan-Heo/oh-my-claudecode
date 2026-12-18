@@ -1,3 +1,4 @@
+/* global Buffer, fetch, process */
 /**
  * Model catalog and model files of the local decision server. Files live in <omcRoot>/models/onnx/<model>/ under the
  * name each file has in the catalog. Nothing is fetched except by an explicit download: download pins a revision, a

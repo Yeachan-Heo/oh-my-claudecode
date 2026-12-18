@@ -1,6 +1,6 @@
 // Local Jev decision server (`omc jev-onnx serve`): answers, the HTTP contract, the model catalog and the probe.
 // The classifier is a fake in every test: no model file, no native runtime and no network is touched.
-import { afterEach, beforeEach, describe, it, expect } from 'vitest';
+import { afterEach, beforeEach, describe, it, expect, vi } from 'vitest';
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -9,6 +9,7 @@ import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { scoreOf } from '../../scripts/lib/jev-answers.mjs';
+import { createClassifier, installRuntime, JevOnnxRuntimeError, JevOnnxUnsupportedModelError } from '../../scripts/lib/jev-onnx/classify.mjs';
 import { answerFor, classifiedText, instructionsText, questionLabels, JevOnnxInputError } from '../../scripts/lib/jev-onnx/answers.mjs';
 import {
   DEFAULT_MODEL_ID,
@@ -20,7 +21,7 @@ import {
   verifyModel,
 } from '../../scripts/lib/jev-onnx/models.mjs';
 import { JEV_PATH, JevOnnxConfigError, startJevOnnxServer } from '../../scripts/jev-onnx-server.mjs';
-import { jevOnnxDownloadCommand, jevOnnxVerifyCommand } from '../../src/cli/commands/jev-onnx.js';
+import { jevOnnxDownloadCommand, jevOnnxServeCommand, jevOnnxVerifyCommand } from '../../src/cli/commands/jev-onnx.js';
 import { JevClientError, queryJev, validateJevResponse } from '../../src/hooks/jev/client.js';
 
 describe('answers of the local decision server', () => {
@@ -130,7 +131,7 @@ afterEach(stop);
 
 /** Start the server on a free loopback port and return the Jev endpoint URL. */
 async function serve(classify: (text: string, labels: string[]) => Promise<number[]>): Promise<string> {
-  server = await startJevOnnxServer({ port: 0, classify, modelId: 'gliclass-edge-v3.0' });
+  server = await startJevOnnxServer({ port: 0, classify, models: ['gliclass-edge-v3.0'] });
   return `http://127.0.0.1:${(server.address() as AddressInfo).port}${JEV_PATH}`;
 }
 
@@ -335,5 +336,68 @@ describe('model files: verify, download and export', () => {
     expect(calls).toHaveLength(1);
     expect(calls[0].slice(0, 2)).toEqual(['python3', expect.stringMatching(/export-gliclass-instruct\.py$/)]);
     expect(calls[0].slice(2)).toEqual(['--model', 'edge', '--source', '/checkpoint', '--output', join(onnxRoot, instruct.id)]);
+  });
+});
+
+describe('the classifier and the serve command', () => {
+  let root: string;
+
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), 'jev-onnx-serve-'));
+  });
+
+  afterEach(() => {
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  it('installs the pinned runtime packages into the runtime directory, and reports a failed install', () => {
+    const calls: string[][] = [];
+    const ok = (command: string, args: string[]) => {
+      calls.push([command, ...args]);
+      return { status: 0 };
+    };
+    expect(installRuntime(onnxRootOf(root), { spawnFn: ok })).toBe(join(onnxRootOf(root), 'runtime'));
+    expect(calls[0]).toEqual(expect.arrayContaining([
+      '--prefix',
+      join(onnxRootOf(root), 'runtime'),
+      'onnxruntime-node@1.31.1',
+      '@huggingface/tokenizers@0.2.0',
+    ]));
+    expect(() => installRuntime(onnxRootOf(root), { spawnFn: () => ({ status: 1 }) })).toThrow(JevOnnxRuntimeError);
+  });
+
+  it('refuses an entity extractor, an unknown model and out-of-range threads or loaded models', () => {
+    const onnx = onnxRootOf(root);
+    expect(() => createClassifier({ onnxRoot: onnx, models: ['gliner2.5-small-v1'] })).toThrow(/GLiNER extracts entities/);
+    expect(() => createClassifier({ onnxRoot: onnx, models: ['no-such-model'] })).toThrow(JevOnnxUnsupportedModelError);
+    expect(() => createClassifier({ onnxRoot: onnx, models: ['gliclass-edge-v3.0'], threads: 9 })).toThrow(/threads/);
+    expect(() => createClassifier({ onnxRoot: onnx, models: ['gliclass-edge-v3.0'], maxLoaded: 6 })).toThrow(/maxLoaded/);
+    expect(() => createClassifier({ onnxRoot: onnx, models: [] })).toThrow(/at least one model/);
+  });
+
+  it('reports a missing runtime at warm-up, before any file is read', async () => {
+    const classifier = createClassifier({ onnxRoot: onnxRootOf(root), models: [DEFAULT_MODEL_ID] });
+    await expect(classifier.warm()).rejects.toThrow(JevOnnxRuntimeError);
+    await expect(classifier.classify('text', ['a', 'b'], 'other-model')).rejects.toThrow(/not served/);
+  });
+
+  it('serve is off without OMC_JEV_ONNX=1, refuses a non-loopback host, and exits 2 without fetching when the runtime is missing', async () => {
+    const lines: string[] = [];
+    const io = { out: (line: string) => lines.push(line), err: (line: string) => lines.push(line) };
+    const fetchSpy = vi.spyOn(globalThis, 'fetch');
+    try {
+      expect(await jevOnnxServeCommand({ host: '127.0.0.1', port: 0, models: [], omcRoot: root, env: {}, io })).toBe(2);
+      expect(lines.at(-1)).toMatch(/OMC_JEV_ONNX=1/);
+
+      const on = { OMC_JEV_ONNX: '1' };
+      expect(await jevOnnxServeCommand({ host: '0.0.0.0', port: 0, models: [], omcRoot: root, env: on, io })).toBe(2);
+      expect(await jevOnnxServeCommand({ host: '127.0.0.1', port: 0, models: [], omcRoot: root, env: { ...on, OMC_JEV_ONNX_THREADS: '9' }, io })).toBe(2);
+      expect(await jevOnnxServeCommand({ host: '127.0.0.1', port: 0, models: ['gliner2.5-base-v1'], omcRoot: root, env: on, io })).toBe(2);
+      expect(await jevOnnxServeCommand({ host: '127.0.0.1', port: 0, models: [], omcRoot: root, env: on, io })).toBe(2);
+      expect(lines.join('\n')).toMatch(/runtime is not installed/);
+      expect(fetchSpy).not.toHaveBeenCalled();
+    } finally {
+      fetchSpy.mockRestore();
+    }
   });
 });
