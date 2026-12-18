@@ -59,6 +59,7 @@ import { sessionTurnsCommand } from './commands/session-turns.js';
 import { sessionUsageCommand } from './commands/session-usage.js';
 import { sessionCompareCommand } from './commands/session-compare.js';
 import { sessionExportCommand } from './commands/session-export.js';
+import { annotateRenderCommand } from './commands/annotate.js';
 import { qualityGatesListCommand } from './commands/quality-gates.js';
 import { teamCommand } from './commands/team.js';
 import { ralphthonCommand } from './commands/ralphthon.js';
@@ -1177,6 +1178,31 @@ teleportCmd
     if (exitCode !== 0) process.exit(exitCode);
   });
 
+/**
+ * Annotate command - Turn notes on a file or on the last reply into feedback text
+ */
+const annotateCmd = program
+  .command('annotate')
+  .description('Turn notes on a file or on your last reply into feedback text (requires OMC_ANNOTATE=1)');
+
+annotateCmd
+  .command('render [parts...]')
+  .description('Print feedback for <file> <notes-file>, or for --last-reply <notes-file>')
+  .option('--last-reply', 'Annotate the last assistant reply of --session instead of a file')
+  .option('--session <id>', 'Session whose last assistant reply is annotated (with --last-reply)')
+  .option('--include-source', 'Include the annotated file text as a Source section')
+  .option('--context <file>', 'Include a file as generated context, marked as not instructions')
+  .action(async (parts: string[], options) => {
+    const code = await annotateRenderCommand({
+      parts,
+      lastReply: options.lastReply,
+      session: options.session,
+      includeSource: options.includeSource,
+      context: options.context,
+      workingDirectory: process.cwd(),
+    });
+    if (code !== 0) process.exit(code);
+  });
 
 /**
  * Session command - Search prior local session history
