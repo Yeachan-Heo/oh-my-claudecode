@@ -14,7 +14,7 @@ function entryOf(profile, ref) {
   return TIER_NAMES.includes(ref) ? profile.models[ref] : profile.models.sonnet;
 }
 
-async function callModel(profile, ref, request, { env = process.env, fetchImpl = fetch } = {}) {
+async function callModel(profile, ref, request, { env = process.env, fetchImpl = fetch, timeoutMs = profile.requestTimeoutMs } = {}) {
   const entry = entryOf(profile, ref);
   const wireApi = entry.wireApi ?? 'anthropic';
   const keyResult = readKey(profile, env);
@@ -34,7 +34,7 @@ async function callModel(profile, ref, request, { env = process.env, fetchImpl =
     method: 'POST',
     headers: { 'content-type': 'application/json', authorization: `Bearer ${keyResult.key}` },
     body: JSON.stringify(payload),
-    signal: AbortSignal.timeout(profile.requestTimeoutMs),
+    signal: AbortSignal.timeout(timeoutMs),
   });
   const text = await response.text();
   if (!response.ok) {

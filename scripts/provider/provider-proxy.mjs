@@ -72,6 +72,7 @@ const accountsLib = require('./lib/accounts.cjs');
 const { responseClass } = require('./lib/failure-class.cjs');
 const { FAILURE_CLASSES, ACCOUNT_REASONS } = require('./lib/vocab.cjs');
 const { hasThinkingBlock, mapModel, parseBody, replaceModel } = require('./lib/fallback-route.cjs');
+const { SETTINGS_FILE, parseTimeoutMs, readVisionSettings } = vision;
 
 const SELF = fileURLToPath(import.meta.url);
 
@@ -98,6 +99,7 @@ const INT_OPTIONS = {
   responseHeaderTimeoutMs: ['--response-header-timeout-ms', 'RESPONSE_HEADER_TIMEOUT_MS', 1, 2 ** 31],
   stopGraceMs: ['--stop-grace-ms', 'STOP_GRACE_MS', 0, 2 ** 31],
   logMaxBytes: ['--log-max-bytes', 'LOG_MAX_BYTES', 1, 2 ** 40],
+  visionTimeoutMs: ['--vision-timeout', 'VISION_TIMEOUT', 1, 2 ** 31],
 };
 
 const DEFAULTS = Object.freeze({
@@ -115,6 +117,7 @@ const DEFAULTS = Object.freeze({
   responseHeaderTimeoutMs: 300000,
   stopGraceMs: 2000,
   logMaxBytes: 8 * MIB,
+  visionTimeoutMs: 30000,
 });
 
 const STRING_FLAGS = {
@@ -128,6 +131,8 @@ const STRING_FLAGS = {
   '--client-token-file': 'clientTokenFile',
   '--profiles-file': 'profilesFile',
   '--record-headers-file': 'recordHeadersFile',
+  '--timeout': 'timeout',
+  '--model': 'model',
 };
 const BOOLEAN_FLAGS = { '--no-host-check': 'noHostCheck', '--json': 'json' };
 const ENV_PREFIX = 'OMC_PROVIDER_PROXY_';
@@ -384,6 +389,7 @@ function resolveOptions(parsed, env) {
     responseHeaderTimeoutMs: profileProxy.responseHeaderTimeoutMs,
     stopGraceMs: profileProxy.stopGraceMs,
     logMaxBytes: profileProxy.logMaxBytes,
+    visionTimeoutMs: profile ? profile.vision.timeoutMs : undefined,
   };
   for (const [name, [flag, suffix, min, max]] of Object.entries(INT_OPTIONS)) {
     const raw = parsed.flags[name] ?? nonEmpty(env[ENV_PREFIX + suffix]);
@@ -1237,7 +1243,7 @@ function startServer(opts, auth, clientToken, onReady) {
       if (opts.profile && opts.profile.router.visionModel) {
         let turn = null;
         try {
-          turn = await vision.prepareTurn(clientBody, opts.profile, { env });
+          turn = await vision.prepareTurn(clientBody, opts.profile, { env, stateDir: opts.stateDir, fallbackTimeoutMs: opts.visionTimeoutMs });
         } catch (error) {
           if (!(error instanceof vision.VisionError)) throw error;
           logger.line(`vision refused: status=${error.status}`);
@@ -1988,6 +1994,31 @@ async function commandStart(opts, env) {
   }
 }
 
+// vision --timeout <value> [--model <extra model>]: the timeout of the vision bridge. The running gateway reads the file at each
+// bridge call, so the value applies to the next call. Without --model it is the timeout of every model; with it, of that model.
+async function commandVision(parsed, env) {
+  const profile = loadProfileOption(parsed, env);
+  const dir = resolveStateDir(parsed, env, profile);
+  const timeoutMs = parseTimeoutMs(parsed.flags.timeout);
+  if (timeoutMs === null) {
+    throw new OptionError('--timeout must be a whole number of seconds, or a whole number with s or ms, up to 2147483647 ms');
+  }
+  const model = nonEmpty(parsed.flags.model);
+  if (model !== null && !(profile && Object.hasOwn(profile.extraModels, model))) {
+    throw new OptionError('--model must name an extra model of the profile');
+  }
+  const saved = readVisionSettings(dir);
+  if (model === null) {
+    saved.timeoutMs = timeoutMs;
+  } else {
+    saved.models = { ...(saved.models ?? {}), [model]: timeoutMs };
+  }
+  mkdirSync(join(dir, 'route'), { recursive: true, mode: 0o700 });
+  writeAtomic(join(dir, 'route', SETTINGS_FILE), `${JSON.stringify(saved)}\n`);
+  process.stdout.write(`vision timeout ${timeoutMs} ms${model === null ? '' : ` for ${model}`}\n`);
+  return EXIT.OK;
+}
+
 async function commandStop(dir) {
   const state = runningServer(dir);
   if (!state) {
@@ -2025,10 +2056,11 @@ async function commandStatus(dir, json) {
 async function main(argv, env) {
   let parsed;
   try {
-    if (!['start', 'stop', 'status', '_serve'].includes(argv[0])) {
-      throw new OptionError('usage: provider-proxy.mjs start|stop|status [--json] [options]');
+    if (!['start', 'stop', 'status', 'vision', '_serve'].includes(argv[0])) {
+      throw new OptionError('usage: provider-proxy.mjs start|stop|status|vision [--json] [options]');
     }
     parsed = parseArgs(argv);
+    if (parsed.command === 'vision') return await commandVision(parsed, env);
     if (parsed.command === 'stop' || parsed.command === 'status') {
       const profile = loadProfileOption(parsed, env);
       const dir = resolveStateDir(parsed, env, profile);

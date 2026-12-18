@@ -6,6 +6,8 @@
 // The main model reads images when its tier has vision true, or when it is a vision extra model; requests to a model id
 // that the profile does not know are treated as text-only.
 
+const { readFileSync } = require('node:fs');
+const { join } = require('node:path');
 const { callModel } = require('./model-call.cjs');
 
 const PLACEHOLDER = '[image omitted: handled by the vision model in an earlier turn]';
@@ -14,6 +16,8 @@ const TIER_NAMES = ['opus', 'sonnet', 'haiku'];
 const DESCRIPTION_LIMIT = 6000;
 const BRIDGE_ATTEMPTS = 2;
 const DESCRIBE_PROMPT = 'Describe this image in plain text: visible text, numbers, paths and layout. Answer with the description only.';
+const MAX_TIMEOUT_MS = 2 ** 31 - 1;
+const SETTINGS_FILE = join('route', 'vision-settings.json');
 
 // A request the gateway cannot serve as asked; status and message go to the client, the message holds no key or body text.
 class VisionError extends Error {
@@ -25,6 +29,36 @@ class VisionError extends Error {
 }
 
 const isObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
+const validMs = (value) => Number.isSafeInteger(value) && value >= 1 && value <= MAX_TIMEOUT_MS;
+
+// Milliseconds of a timeout text: a whole number, with s (seconds, also without a suffix) or ms. null when it is not one.
+function parseTimeoutMs(text) {
+  const match = /^(\d+)(ms|s)?$/.exec(String(text ?? '').trim());
+  if (!match) return null;
+  const amount = Number(match[1]);
+  const ms = match[2] === 'ms' ? amount : amount * 1000;
+  return validMs(ms) ? ms : null;
+}
+
+// The vision settings written by `provider-proxy.mjs vision` (<stateDir>/route/vision-settings.json): {timeoutMs, models}.
+// A broken or missing file reads as no settings.
+function readVisionSettings(stateDir) {
+  try {
+    const parsed = JSON.parse(readFileSync(join(stateDir, SETTINGS_FILE), 'utf8'));
+    return isObject(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+// Timeout of the bridge call to one extra model, read at each call: the model's own value, then the global value of the
+// settings file, then the fallback (start flag, profile, default).
+function visionTimeoutFor(stateDir, ref, fallback) {
+  const saved = readVisionSettings(stateDir);
+  const own = isObject(saved.models) ? saved.models[ref] : undefined;
+  if (validMs(own)) return own;
+  return validMs(saved.timeoutMs) ? saved.timeoutMs : fallback;
+}
 
 // Index of the first message of the current turn: the last user message with text and without a tool_result.
 function turnStart(messages) {
@@ -110,7 +144,7 @@ async function describe(profile, ref, image, { env, timeoutMs }) {
 // With a vision model that is an agent, the whole current turn goes there. Otherwise every image of the current turn is
 // described by the first vision model (the bridge) and the main model gets the text "[image N: ...]" in its place.
 // Throws VisionError when the current turn has an image and no vision model is configured, or the bridge fails.
-async function prepareTurn(body, profile, { env = process.env } = {}) {
+async function prepareTurn(body, profile, { env = process.env, stateDir, fallbackTimeoutMs }) {
   let parsed;
   try {
     parsed = JSON.parse(body.toString('utf8'));
@@ -128,7 +162,6 @@ async function prepareTurn(body, profile, { env = process.env } = {}) {
     const next = { ...parsed, messages: rewriteImages(messages, start, (block) => block) };
     return { body: Buffer.from(JSON.stringify(next)), virtualModel: null };
   }
-  const timeoutMs = profile.vision.timeoutMs;
   const agent = Object.entries(profile.extraModels).find(([, entry]) => entry.vision === true && entry.agent === true);
   if (agent) {
     const next = { ...parsed, model: agent[1].id, messages: rewriteImages(messages, start, (block) => block) };
@@ -137,6 +170,7 @@ async function prepareTurn(body, profile, { env = process.env } = {}) {
   const bridge = Object.entries(profile.extraModels).find(([, entry]) => entry.vision === true);
   if (!bridge) throw new VisionError(400, 'the request has an image and the profile has no vision model');
   const [ref] = bridge;
+  const timeoutMs = visionTimeoutFor(stateDir, ref, fallbackTimeoutMs);
   const descriptions = [];
   for (const image of imagesFrom(messages, start)) {
     descriptions.push(await describe(profile, ref, image, { env, timeoutMs }));
@@ -152,4 +186,6 @@ async function prepareTurn(body, profile, { env = process.env } = {}) {
   return { body: Buffer.from(JSON.stringify(next)), virtualModel: null };
 }
 
-module.exports = { PLACEHOLDER, VisionError, prepareTurn, turnStart, imagesFrom, rewriteImages, mainHasVision };
+module.exports = {
+  PLACEHOLDER, VisionError, prepareTurn, turnStart, imagesFrom, rewriteImages, mainHasVision, parseTimeoutMs, readVisionSettings, visionTimeoutFor, SETTINGS_FILE,
+};
