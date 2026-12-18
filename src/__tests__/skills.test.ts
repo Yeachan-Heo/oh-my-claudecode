@@ -184,6 +184,7 @@ describe('Builtin Skills', () => {
         'ralph',
         'ralplan',
         'recall',
+        'refactor',
         'reframe',
         'reflect',
         'refit',
