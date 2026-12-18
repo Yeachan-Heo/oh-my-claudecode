@@ -2,13 +2,17 @@
  * Permission profiles of team workers, selected by OMC_TEAM_WORKER_PERMISSIONS.
  *
  * `bypass` (the default, and the value when the variable is unset) keeps each provider's own approval-bypass
- * flag, so existing launches are unchanged. `guarded` and `probe` replace that flag with a profile that never
- * waits for a human answer and refuses what the profile does not allow. Only Claude and Codex have profiles;
- * the other providers keep their bypass.
+ * flag, so existing launches are unchanged. `guarded` replaces that flag with a profile that never waits for a
+ * human answer and refuses what the profile does not allow. `probe` keeps the bypass only when the host has no
+ * permission policy configured; with a policy it drops the bypass and leaves the host's own mode in place.
+ * Only Claude and Codex have profiles; the other providers keep their bypass.
  */
-import { resolve } from 'path';
+import { appendFileSync, existsSync, mkdirSync, readFileSync } from 'fs';
+import { homedir } from 'os';
+import { join, resolve } from 'path';
 import { loadConfig } from '../config/loader.js';
 import { listAgentNames, parseDisallowedTools } from '../agents/utils.js';
+import { collectEvidence, settingValues, type EvidenceOptions } from '../policy/evidence.js';
 import { resolveOmcCliPrefix } from '../utils/omc-cli-rendering.js';
 import { CONTRACT_ROLES } from './cli-worker-contract.js';
 import type { CliAgentType } from './model-contract.js';
@@ -23,6 +27,8 @@ export interface WorkerPermissionRequest {
   outputFile?: string;
   env?: NodeJS.ProcessEnv;
   omcAvailable?: boolean;
+  /** Where the probe reads the Claude Code settings from; the defaults are the platform and config directory locations. */
+  evidence?: EvidenceOptions;
 }
 
 /** `bypass` keeps the provider's bypass flag. `profile` and `native` drop it and launch with `flags`. */
@@ -39,8 +45,19 @@ export interface WorkerPermission {
  */
 const DENY_INSTEAD_OF_PROMPTING_SETTINGS = '{"permissions":{"denyInsteadOfPrompting":true}}';
 
+/** Claude settings that set how a session asks for permission. Any one of them configures a policy. */
+const CLAUDE_PERMISSION_PATHS: readonly (readonly string[])[] = [
+  ['permissions', 'allow'],
+  ['permissions', 'deny'],
+  ['permissions', 'ask'],
+  ['permissions', 'defaultMode'],
+];
+
 /** The CLI name that `resolveOmcCliPrefix` returns when the `omc` binary is the team API command. */
 const OMC_CLI_BINARY = 'omc';
+
+/** Name of the log that records an unreadable permission policy, in the team state root. */
+const PERMISSION_PROBE_LOG = 'permission-probe.log';
 
 let readOnlyRoles: ReadonlySet<string> | undefined;
 
@@ -77,9 +94,7 @@ export function resolveWorkerPermission(request: WorkerPermissionRequest): Worke
   if (switchValue === 'bypass' || (request.agentType !== 'claude' && request.agentType !== 'codex')) {
     return { mode: 'bypass', flags: [], reason: 'provider bypass (OMC_TEAM_WORKER_PERMISSIONS is unset, bypass, or the provider has no profile)' };
   }
-  if (switchValue === 'probe') {
-    throw new Error(`OMC_TEAM_WORKER_PERMISSIONS=probe is not implemented for ${request.agentType} workers`);
-  }
+  if (switchValue === 'probe') return probeProfile(request, env);
   return guardedProfile(request, env);
 }
 
@@ -124,6 +139,78 @@ function readOnlyClaudeProfile(request: WorkerPermissionRequest, addDir: string[
     flags: ['--permission-mode', 'dontAsk', '--allowedTools', ...allowed, ...addDir],
     reason: 'read profile claude worker: dontAsk, read tools and team api only',
   };
+}
+
+type ProbeOutcome =
+  | { status: 'unconfigured' }
+  | { status: 'configured' }
+  | { status: 'unreadable'; reason: string };
+
+/**
+ * `probe`: the bypass is kept only when no permission policy is configured. A configured policy drops the bypass and
+ * keeps the host's mode, with denied prompts for Claude. An unreadable policy gives no bypass and one log line.
+ */
+function probeProfile(request: WorkerPermissionRequest, env: NodeJS.ProcessEnv): WorkerPermission {
+  const outcome = request.agentType === 'claude' ? probeClaudeSettings(request) : probeCodexConfig(env);
+  if (outcome.status === 'unreadable') {
+    logUnreadablePolicy(request, outcome.reason);
+    return { mode: 'native', flags: [], reason: `permission policy unreadable (${outcome.reason}): no bypass, host mode kept` };
+  }
+  if (outcome.status === 'configured') {
+    return {
+      mode: 'native',
+      flags: request.agentType === 'claude' ? ['--settings', DENY_INSTEAD_OF_PROMPTING_SETTINGS] : [],
+      reason: 'permission policy configured: no bypass, host mode kept',
+    };
+  }
+  return { mode: 'bypass', flags: [], reason: 'no permission policy configured: provider bypass' };
+}
+
+function probeClaudeSettings(request: WorkerPermissionRequest): ProbeOutcome {
+  try {
+    const evidence = collectEvidence({ cwd: request.cwd, ...request.evidence });
+    const configured = CLAUDE_PERMISSION_PATHS.some((path) => settingValues(evidence, path).length > 0);
+    return configured ? { status: 'configured' } : { status: 'unconfigured' };
+  } catch (error) {
+    // The evidence error names the file and the reason, never the content of a rule.
+    return { status: 'unreadable', reason: error instanceof Error ? error.message.slice(0, 200) : 'unknown error' };
+  }
+}
+
+/**
+ * Reads the top-level keys of `$CODEX_HOME/config.toml`. Tables are skipped, so an approval key in a profile table does
+ * not count. A line that is neither a comment, a table header nor a `key = value` line makes the file unreadable here.
+ */
+function probeCodexConfig(env: NodeJS.ProcessEnv): ProbeOutcome {
+  const home = env.CODEX_HOME?.trim() || join(homedir(), '.codex');
+  const file = join(home, 'config.toml');
+  if (!existsSync(file)) return { status: 'unconfigured' };
+  let text: string;
+  try {
+    text = readFileSync(file, 'utf8');
+  } catch {
+    return { status: 'unreadable', reason: 'codex config.toml could not be read' };
+  }
+  let topLevel = true;
+  for (const raw of text.split(/\r?\n/)) {
+    const line = raw.trim();
+    if (line === '' || line.startsWith('#')) continue;
+    if (line.startsWith('[')) {
+      topLevel = false;
+      continue;
+    }
+    if (!topLevel) continue;
+    const key = /^([A-Za-z0-9_-]+)\s*=/.exec(line)?.[1];
+    if (key === undefined) return { status: 'unreadable', reason: 'codex config.toml has a line outside the key form' };
+    if (key === 'approval_policy' || key === 'sandbox_mode') return { status: 'configured' };
+  }
+  return { status: 'unconfigured' };
+}
+
+function logUnreadablePolicy(request: WorkerPermissionRequest, reason: string): void {
+  if (!request.stateRoot) return;
+  mkdirSync(request.stateRoot, { recursive: true });
+  appendFileSync(join(request.stateRoot, PERMISSION_PROBE_LOG), `${new Date().toISOString()} ${request.agentType} ${reason.slice(0, 200)}\n`);
 }
 
 function readWorkerAllow(cwd: string | undefined): string[] {

@@ -345,6 +345,8 @@ Events go to `<stateDir>/workers.jsonl`: a start row (role, name, team, provider
 
 A role whose agent definition denies both `Write` and `Edit` (today analyst, architect, code-reviewer, critic, document-specialist, explore and security-reviewer; the list is read from the agent files) gets a read profile on Claude: `--permission-mode dontAsk` with `Read`, `Grep`, `Glob` and `Bash(omc team api:*)` only. The verdict roles (critic, code-reviewer, security-reviewer) may also edit their own verdict file. Codex keeps `workspace-write` for these roles. Without `omc` on the `PATH` the team API runs through the plugin bridge, which the read profile does not allow, so those roles keep the guarded profile.
 
+`probe` keeps the bypass only when no permission policy is configured. For Claude a policy is `permissions.allow`, `permissions.deny`, `permissions.ask` or `permissions.defaultMode` in the managed, user, project or worker settings (read with the policy evidence reader). For Codex it is a top-level `approval_policy` or `sandbox_mode` in `$CODEX_HOME/config.toml`. A configured policy drops the bypass: Claude gets `--settings` with denyInsteadOfPrompting, Codex gets no flag, and the host mode stays. A policy that cannot be read gives no bypass and one line in `<team state root>/permission-probe.log` that names the provider and the reason, never the content of a rule.
+
 Gemini, cursor, grok and antigravity workers keep their bypass. Under a profile the caller's `extraFlags` lose the flags that widen permissions (`--dangerously-skip-permissions`, `--dangerously-bypass-approvals-and-sandbox`, `--yolo`).
 
 ## Advisor consultations
