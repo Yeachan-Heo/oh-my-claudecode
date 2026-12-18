@@ -10,7 +10,7 @@
  * <global OMC state root>/channel-stream/<id>.json names that progress file,
  * the project and the pane, so the daemon finds a session it was never told of.
  */
-import { appendFileSync, existsSync, mkdirSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
@@ -100,6 +100,15 @@ function writePointer(pointerPath, pointer) {
   renameSync(tmp, pointerPath);
 }
 
+/** The pointer a turn left, or null when there is none. */
+function readPointer(pointerPath) {
+  try {
+    return JSON.parse(readFileSync(pointerPath, 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
 /** The pane that the replies to the chat go to: a tmux pane id, or nothing outside tmux. */
 function currentPane(env) {
   const pane = env.TMUX_PANE;
@@ -119,16 +128,20 @@ export function recordChannelStreamRow(event, data, directory, env = process.env
   if (typeof sessionId !== 'string' || !SESSION_ID.test(sessionId)) return false;
 
   const progressPath = join(getOmcRoot(directory), 'state', 'sessions', sessionId, 'progress.jsonl');
-  appendRow(progressPath, buildRow(kind, data));
+  const row = buildRow(kind, data);
+  appendRow(progressPath, row);
 
-  const pointer = {
+  // The turn keeps the start time of its start row; the daemon removes the pointer only while that time is still its own.
+  const pointerPath = join(getGlobalOmcStateRoot(), 'channel-stream', `${sessionId}.json`);
+  const turnStartedAt = kind === 'start' ? row.ts : (readPointer(pointerPath)?.turnStartedAt ?? row.ts);
+  writePointer(pointerPath, {
     sessionId,
     projectPath: directory,
     progressPath,
     tmuxPaneId: currentPane(env),
     transcriptPath: typeof data.transcript_path === 'string' ? data.transcript_path : null,
-    updatedAt: new Date().toISOString(),
-  };
-  writePointer(join(getGlobalOmcStateRoot(), 'channel-stream', `${sessionId}.json`), pointer);
+    turnStartedAt,
+    updatedAt: row.ts,
+  });
   return true;
 }

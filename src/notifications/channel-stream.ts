@@ -1,0 +1,342 @@
+/**
+ * Channel stream, daemon side (E20-08). The hooks record each turn as rows in
+ * the session's progress.jsonl and leave a pointer (scripts/lib/progress-draft.mjs).
+ * This reads the pointers, follows each turn's rows and sends the progress
+ * draft to every configured chat: sent after the first tool call, edited when
+ * it changes, deleted when the turn ends or goes silent. Time is passed to
+ * tick(), so tests drive the clock.
+ */
+import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, statSync, unlinkSync } from 'node:fs';
+import { join } from 'node:path';
+import { getGlobalOmcStateRoot } from '../utils/paths.js';
+import { type ChannelDestination, type ChannelPlatform, defaultChannelHttp, telegramDestination } from './channel-transports.js';
+import { formatProgressDraft, type ProgressRow } from './progress-draft.js';
+import { registerMessage } from './session-registry.js';
+import { redactTokens } from './redact.js';
+
+/** How often the daemon checks the pointers and the rows. */
+export const CHANNEL_TICK_MS = 500;
+/** A draft is sent this long after the turn's first tool call. */
+export const DRAFT_DELAY_MS = 1500;
+/** A draft is edited at most this often. */
+export const DRAFT_EDIT_INTERVAL_MS = 2000;
+/** A draft is deleted after this long without a row of its turn. */
+export const DRAFT_SILENCE_MS = 20000;
+
+const RETRY_MS = 5000;
+const TURN_ROWS_MAX = 200;
+const READ_CHUNK_MAX = 1024 * 1024;
+const FLAGS = ['progress', 'blocks', 'typing'];
+
+/** The config fields the channel stream reads; the reply daemon config has them all. */
+export interface ChannelStreamConfig {
+  telegramBotToken?: string;
+  telegramChatId?: string;
+}
+
+export interface ChannelStreamOptions {
+  flags: ReadonlySet<string>;
+  destinations: readonly ChannelDestination[];
+  /** Called once per draft that was sent, with the id the chat gave it. */
+  onDraftSent?: (platform: ChannelPlatform, messageId: string, sessionId: string, tmuxPaneId: string | null) => void;
+  /** Directory of the pointers; default: the channel-stream directory under the global OMC state root. */
+  pointerDir?: string;
+  log?: (message: string) => void;
+}
+
+interface Pointer {
+  sessionId: string;
+  projectPath: string;
+  progressPath: string;
+  tmuxPaneId: string | null;
+  turnStartedAt: string;
+}
+
+interface Draft {
+  messageId: string | null;
+  text: string;
+  editedAt: number;
+  retryAt: number;
+  closed: boolean;
+}
+
+interface Turn {
+  sessionId: string;
+  pointerPath: string;
+  pointer: Pointer;
+  /** Bytes of the progress file read so far; null until the first read. */
+  offset: number | null;
+  rows: ProgressRow[];
+  ended: 'end' | 'interrupt' | 'error' | null;
+  firstToolAt: number | null;
+  lastRowAt: number;
+  drafts: Map<ChannelDestination, Draft>;
+}
+
+/** The message of a failure, with any token masked, for the log. */
+function reasonOf(error: unknown): string {
+  return redactTokens(error instanceof Error ? error.message : String(error));
+}
+
+function readPointer(pointerPath: string): Pointer | null {
+  try {
+    const pointer = JSON.parse(readFileSync(pointerPath, 'utf8')) as Pointer;
+    return typeof pointer.progressPath === 'string' && typeof pointer.turnStartedAt === 'string' ? pointer : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Byte offset of the last start row, so a turn that began before the daemon saw
+ * its pointer is read from its beginning and an old turn is never replayed.
+ * Without a start row the offset is the end of the file.
+ */
+function startOffset(path: string): number {
+  const bytes = readFileSync(path);
+  let offset = bytes.length;
+  let position = 0;
+  while (position < bytes.length) {
+    const newline = bytes.indexOf(0x0a, position);
+    const end = newline === -1 ? bytes.length : newline + 1;
+    if (bytes.toString('utf8', position, end).includes('"kind":"start"')) offset = position;
+    position = end;
+  }
+  return offset;
+}
+
+/** The rows written since the turn's last read, complete lines only. */
+function readNewRows(turn: Turn): ProgressRow[] {
+  const path = turn.pointer.progressPath;
+  let size: number;
+  try {
+    size = statSync(path).size;
+  } catch {
+    return [];
+  }
+  if (turn.offset === null) turn.offset = startOffset(path);
+  if (size < turn.offset) turn.offset = 0; // the file was rotated
+  if (size === turn.offset) return [];
+
+  const chunk = Buffer.alloc(Math.min(size - turn.offset, READ_CHUNK_MAX));
+  const fd = openSync(path, 'r');
+  let read: number;
+  try {
+    read = readSync(fd, chunk, 0, chunk.length, turn.offset);
+  } finally {
+    closeSync(fd);
+  }
+  const lastNewline = chunk.subarray(0, read).lastIndexOf(0x0a);
+  if (lastNewline === -1) return [];
+  turn.offset += lastNewline + 1;
+
+  const rows: ProgressRow[] = [];
+  for (const line of chunk.subarray(0, lastNewline).toString('utf8').split('\n')) {
+    if (!line) continue;
+    try {
+      const row = JSON.parse(line) as ProgressRow;
+      if (typeof row.kind === 'string') rows.push(row);
+    } catch {
+      // A malformed row is skipped; the rows around it still count.
+    }
+  }
+  return rows;
+}
+
+/** Parses the flags of OMC_CHANNEL_STREAM, keeping the known ones. */
+export function parseChannelStreamFlags(raw: string | undefined): Set<string> {
+  const flags = new Set<string>();
+  for (const name of (raw ?? '').split(',')) {
+    const flag = name.trim();
+    if (FLAGS.includes(flag)) flags.add(flag);
+  }
+  return flags;
+}
+
+export class ChannelStream {
+  private readonly turns = new Map<string, Turn>();
+  private readonly pointerDir: string;
+  private readonly log: (message: string) => void;
+  private running = false;
+
+  constructor(private readonly options: ChannelStreamOptions) {
+    this.pointerDir = options.pointerDir ?? join(getGlobalOmcStateRoot(), 'channel-stream');
+    this.log = options.log ?? (() => undefined);
+  }
+
+  /** One pass at time `now` (ms): new pointers, new rows, draft sends, edits and deletes. Never rejects. */
+  async tick(now: number): Promise<void> {
+    if (this.running) return;
+    this.running = true;
+    try {
+      this.discover(now);
+      for (const turn of [...this.turns.values()]) await this.advance(turn, now);
+    } catch (error) {
+      this.log(`channel stream: ${reasonOf(error)}`);
+    } finally {
+      this.running = false;
+    }
+  }
+
+  private discover(now: number): void {
+    if (!existsSync(this.pointerDir)) return;
+    for (const name of readdirSync(this.pointerDir)) {
+      if (!name.endsWith('.json')) continue;
+      const sessionId = name.slice(0, -'.json'.length);
+      if (this.turns.has(sessionId)) continue;
+      const pointerPath = join(this.pointerDir, name);
+      const pointer = readPointer(pointerPath);
+      if (!pointer) continue;
+      this.turns.set(sessionId, {
+        sessionId,
+        pointerPath,
+        pointer,
+        offset: null,
+        rows: [],
+        ended: null,
+        firstToolAt: null,
+        lastRowAt: now,
+        drafts: new Map(),
+      });
+    }
+  }
+
+  private async advance(turn: Turn, now: number): Promise<void> {
+    const rows = readNewRows(turn);
+    if (rows.some((row) => row.kind === 'start') && turn.drafts.size > 0) {
+      // A new turn began while the old one never ended: its draft is closed before the new rows.
+      await this.closeDrafts(turn);
+    }
+    for (const row of rows) this.apply(turn, row, now);
+
+    if (turn.ended === null) {
+      await this.syncDrafts(turn, now);
+      return;
+    }
+    // An error keeps the draft in the chat; a reply to it still reaches the pane.
+    if (turn.ended !== 'error') await this.closeDrafts(turn);
+    this.turns.delete(turn.sessionId);
+    this.removePointer(turn);
+  }
+
+  private apply(turn: Turn, row: ProgressRow, now: number): void {
+    switch (row.kind) {
+      case 'start':
+        turn.rows = [];
+        turn.ended = null;
+        turn.firstToolAt = null;
+        turn.drafts.clear();
+        break;
+      case 'tool':
+        turn.rows.push(row);
+        if (turn.rows.length > TURN_ROWS_MAX) turn.rows.splice(0, turn.rows.length - TURN_ROWS_MAX);
+        turn.firstToolAt ??= now;
+        break;
+      case 'end':
+      case 'interrupt':
+      case 'error':
+        turn.ended = row.kind;
+        break;
+      default:
+        return;
+    }
+    turn.lastRowAt = now;
+  }
+
+  /** Sends, edits and silence-deletes the draft of each destination while the turn runs. */
+  private async syncDrafts(turn: Turn, now: number): Promise<void> {
+    if (!this.options.flags.has('progress')) return;
+    const text = formatProgressDraft(turn.rows);
+    for (const destination of this.options.destinations) {
+      const draft = turn.drafts.get(destination) ?? { messageId: null, text: '', editedAt: 0, retryAt: 0, closed: false };
+      if (draft.closed) continue;
+      turn.drafts.set(destination, draft);
+
+      if (draft.messageId === null) {
+        if (text === '' || turn.firstToolAt === null || now - turn.firstToolAt < DRAFT_DELAY_MS || now < draft.retryAt) continue;
+        try {
+          draft.messageId = await destination.sendText(text);
+          draft.text = text;
+          draft.editedAt = now;
+          this.options.onDraftSent?.(destination.platform, draft.messageId, turn.sessionId, turn.pointer.tmuxPaneId);
+        } catch (error) {
+          draft.retryAt = now + RETRY_MS;
+          this.log(`channel draft ${destination.platform}: ${reasonOf(error)}`);
+        }
+        continue;
+      }
+
+      if (text !== draft.text && now - draft.editedAt >= DRAFT_EDIT_INTERVAL_MS) {
+        draft.editedAt = now;
+        try {
+          await destination.editText(draft.messageId, text);
+          draft.text = text;
+        } catch (error) {
+          this.log(`channel draft edit ${destination.platform}: ${reasonOf(error)}`);
+        }
+      }
+      if (now - turn.lastRowAt >= DRAFT_SILENCE_MS) await this.deleteDraft(destination, draft);
+    }
+  }
+
+  /** Deletes the sent drafts of a turn that ended or was cut off. */
+  private async closeDrafts(turn: Turn): Promise<void> {
+    for (const [destination, draft] of turn.drafts) {
+      if (!draft.closed) await this.deleteDraft(destination, draft);
+    }
+  }
+
+  private async deleteDraft(destination: ChannelDestination, draft: Draft): Promise<void> {
+    draft.closed = true;
+    if (draft.messageId === null) return;
+    try {
+      await destination.deleteText(draft.messageId);
+    } catch (error) {
+      this.log(`channel draft delete ${destination.platform}: ${reasonOf(error)}`);
+    }
+  }
+
+  /** Removes the pointer only while it still names this turn; a newer turn may have written its own. */
+  private removePointer(turn: Turn): void {
+    const current = readPointer(turn.pointerPath);
+    if (current?.turnStartedAt !== turn.pointer.turnStartedAt) return;
+    try {
+      unlinkSync(turn.pointerPath);
+    } catch {
+      // Already gone.
+    }
+  }
+}
+
+/** The stream the reply daemon runs, or null when no flag is set or no chat is configured. */
+export function createDaemonChannelStream(
+  config: ChannelStreamConfig,
+  env: NodeJS.ProcessEnv = process.env,
+  log?: (message: string) => void,
+): ChannelStream | null {
+  const flags = parseChannelStreamFlags(env.OMC_CHANNEL_STREAM);
+  if (flags.size === 0) return null;
+  const destinations: ChannelDestination[] = [];
+  if (config.telegramBotToken && config.telegramChatId) {
+    destinations.push(telegramDestination({ botToken: config.telegramBotToken, chatId: config.telegramChatId }, defaultChannelHttp));
+  }
+  if (destinations.length === 0) return null;
+  return new ChannelStream({
+    flags,
+    destinations,
+    onDraftSent: (platform, messageId, sessionId, tmuxPaneId) => {
+      // Only a draft shown in a pane can take replies; without a pane there is nowhere to route them.
+      if (!tmuxPaneId) return;
+      registerMessage({
+        platform,
+        messageId,
+        sessionId,
+        tmuxPaneId,
+        tmuxSessionName: '',
+        event: 'channel-draft',
+        createdAt: new Date().toISOString(),
+      });
+    },
+    log,
+  });
+}
