@@ -8,12 +8,20 @@
  */
 
 import { Command } from 'commander';
+import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { atomicWriteFileSync } from '../../lib/atomic-write.js';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
 import { runAgentReachDoctor } from '../../connectors/agent-reach.js';
 import { githubMaturityScore, KNOWN_ROUTES, routeBoundary, routeGate, type Boundary } from '../../connectors/routes.js';
 import { appendEvidenceCards, type EvidenceCard } from '../../connectors/evidence-card.js';
-import { GhError, searchRepositories } from '../../connectors/github.js';
+import {
+  commentsSince,
+  GhError,
+  issueMetadata,
+  parseGithubIssueUrl,
+  searchRepositories,
+} from '../../connectors/github.js';
 
 export interface CommandResult {
   exitCode: number;
@@ -81,6 +89,94 @@ export async function installCheck(options: { json?: boolean; env?: NodeJS.Proce
   return ok(`${lines.join('\n')}\n`);
 }
 
+/** A failed gh call: a missing binary exits 2 like a missing agent-reach, anything else exits 1. */
+function ghFailure(error: unknown): CommandResult {
+  if (error instanceof GhError && error.missing) return fail(error.message, 2);
+  return fail(error instanceof Error ? error.message : String(error));
+}
+
+export async function githubPublicProbe(options: {
+  url: string;
+  json?: boolean;
+  env?: NodeJS.ProcessEnv;
+}): Promise<CommandResult> {
+  const env = options.env ?? process.env;
+  const off = switchOffResult(env);
+  if (off) return off;
+  const ref = parseGithubIssueUrl(options.url);
+  if (!ref) return fail('probe needs an https://github.com/<owner>/<repo>/issues/<n> or /pull/<n> URL');
+  try {
+    const meta = await issueMetadata(ref, env);
+    if (options.json) return ok(`${JSON.stringify({ ok: true, boundary: 'logged_in_read', ...meta }, null, 2)}\n`);
+    return ok(
+      `${meta.kind} #${meta.number} ${meta.title} [${meta.state}] comments: ${meta.comments} updated: ${meta.updated_at}\n${meta.html_url}\n`,
+    );
+  } catch (error) {
+    return ghFailure(error);
+  }
+}
+
+/** The cursor of a reply monitor: the newest updated_at it has reported, or null before the first run. */
+function readCursor(file: string): string | null {
+  if (!existsSync(file)) return null;
+  let value: { since?: unknown };
+  try {
+    value = JSON.parse(readFileSync(file, 'utf8'));
+  } catch {
+    throw new Error(`cursor file is not valid JSON: ${file}`);
+  }
+  if (typeof value.since !== 'string' || Number.isNaN(Date.parse(value.since))) {
+    throw new Error(`cursor file has no valid since time: ${file}`);
+  }
+  return value.since;
+}
+
+/**
+ * Comments of an issue or pull request updated after the cursor. The cursor wins over --since; --since only starts
+ * the first run. The cursor moves to the newest reported comment and is saved after every run.
+ */
+export async function githubReplyMonitor(options: {
+  issueUrl: string;
+  since?: string;
+  json?: boolean;
+  env?: NodeJS.ProcessEnv;
+}): Promise<CommandResult> {
+  const env = options.env ?? process.env;
+  const off = switchOffResult(env);
+  if (off) return off;
+  const ref = parseGithubIssueUrl(options.issueUrl);
+  if (!ref) return fail('monitor needs an https://github.com/<owner>/<repo>/issues/<n> or /pull/<n> URL');
+  const cursorFile = join(connectorsRoot(env), 'cursors', `${ref.owner}__${ref.repo}__${ref.number}.json`);
+  let since: string | null;
+  try {
+    since = readCursor(cursorFile) ?? options.since ?? null;
+  } catch (error) {
+    return fail(error instanceof Error ? error.message : String(error));
+  }
+  if (since === null) return fail('no cursor yet: pass --since <ISO time> on the first run');
+  if (Number.isNaN(Date.parse(since))) return fail('--since must be an ISO time, for example 2026-12-01T00:00:00Z');
+  const start = since;
+  try {
+    const comments = await commentsSince(ref, start, env);
+    const newComments = comments.filter((comment) => Date.parse(comment.updated_at) > Date.parse(start));
+    const cursor = newComments.reduce(
+      (latest, comment) => (Date.parse(comment.updated_at) > Date.parse(latest) ? comment.updated_at : latest),
+      start,
+    );
+    atomicWriteFileSync(cursorFile, `${JSON.stringify({ issue: options.issueUrl, since: cursor })}\n`);
+    if (options.json) {
+      return ok(`${JSON.stringify({ ok: true, issue: options.issueUrl, since: start, cursor, newComments }, null, 2)}\n`);
+    }
+    const lines = [
+      `${newComments.length} new comment(s) since ${start}; cursor ${cursor}`,
+      ...newComments.map((comment) => `${comment.updated_at} ${comment.author ?? 'unknown'} ${comment.url}`),
+    ];
+    return ok(`${lines.join('\n')}\n`);
+  } catch (error) {
+    return ghFailure(error);
+  }
+}
+
 export interface SourceMapRoute {
   channel: string;
   boundary: Boundary;
@@ -127,8 +223,7 @@ export async function sourceMap(options: { query: string; json?: boolean; env?: 
       maturity_reason: `${repo.stargazers_count} stars`,
     }));
   } catch (error) {
-    if (error instanceof GhError && error.missing) return fail(error.message, 2);
-    return fail(error instanceof Error ? error.message : String(error));
+    return ghFailure(error);
   }
   const cardsFile = join(connectorsRoot(env), 'cards', `${observed.slice(0, 10)}.jsonl`);
   try {
@@ -169,5 +264,20 @@ export function connectorsCommand(): Command {
     .requiredOption('--query <query>', 'Search query')
     .option('--json', 'Output as JSON')
     .action(async (options: { query: string; json?: boolean }) => print(await sourceMap(options)));
+  cmd
+    .command('github-public-probe')
+    .description('Read title, state and counts of a GitHub issue or PR (metadata only, gh api GET)')
+    .requiredOption('--url <url>', 'https://github.com/<owner>/<repo>/issues/<n> or /pull/<n>')
+    .option('--json', 'Output as JSON')
+    .action(async (options: { url: string; json?: boolean }) => print(await githubPublicProbe(options)));
+  cmd
+    .command('github-reply-monitor')
+    .description('List issue comments updated since the saved cursor (gh api GET; the cursor moves after each run)')
+    .requiredOption('--issue-url <url>', 'https://github.com/<owner>/<repo>/issues/<n> or /pull/<n>')
+    .option('--since <iso>', 'Start time for the first run, ISO 8601')
+    .option('--json', 'Output as JSON')
+    .action(async (options: { issueUrl: string; since?: string; json?: boolean }) =>
+      print(await githubReplyMonitor({ issueUrl: options.issueUrl, since: options.since, json: options.json })),
+    );
   return cmd;
 }
