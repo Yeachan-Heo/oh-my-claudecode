@@ -111,7 +111,7 @@ async function main() {
         result = await processSubagentStop(data);
       } finally {
         // A blocked stop keeps the agent working, so its reservation stays; a failed stop still releases it.
-        if (result?.decision !== 'block' && !verdictBlock) await runAgentPool(data);
+        if (result?.decision !== 'block' && verdictBlock?.decision !== 'block') await runAgentPool(data);
       }
     } else {
       console.error(`[subagent-tracker] Unknown action: ${action}`);
