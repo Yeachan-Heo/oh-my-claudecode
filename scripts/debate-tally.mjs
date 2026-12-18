@@ -9,6 +9,7 @@
 // 3 invalid_panel, 4 unverified_panel.
 
 import { readFileSync } from 'node:fs';
+import process from 'node:process';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
