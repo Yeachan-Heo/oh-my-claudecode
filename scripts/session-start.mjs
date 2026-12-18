@@ -15,6 +15,7 @@ import { fileURLToPath, pathToFileURL } from 'url';
 import { getClaudeConfigDir, getUpdateCheckCachePath } from './lib/config-dir.mjs';
 import { resolveOmcStateRoot } from './lib/state-root.mjs';
 import { commitDeliveredStartBlocks, fitStartBlocks } from './lib/start-blocks.mjs';
+import { refreshRepoMapInBackground, repoMapStartBudgetChars, repoMapStartEnabled, repoMapStartTokens } from './lib/repo-map-start.mjs';
 import { pathIdentity, publishCacheOccupancy, readOccupiedPluginRoots } from './lib/cache-occupancy.mjs';
 import { loadContextText } from './lib/context-text-loader.mjs';
 import { isTruthyProviderFlag } from './lib/provider-env-helpers.mjs';
@@ -868,11 +869,12 @@ const DEFAULT_SESSION_START_CONTEXT_BUDGET = 6000;
 // Aggregate character budget shared by everything SessionStart injects.
 // Override with OMC_SESSION_START_CONTEXT_BUDGET (positive integer). Any other
 // value falls back to the default so a bad setting can never blank the context.
+// With OMC_REPO_MAP_START on, the default grows by the repo map budget; an explicit budget is used as it is.
 function resolveSessionStartContextBudget() {
   const raw = (process.env.OMC_SESSION_START_CONTEXT_BUDGET || '').trim();
-  if (!raw) return DEFAULT_SESSION_START_CONTEXT_BUDGET;
   const parsed = Number(raw);
-  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : DEFAULT_SESSION_START_CONTEXT_BUDGET;
+  if (raw && Number.isSafeInteger(parsed) && parsed > 0) return parsed;
+  return DEFAULT_SESSION_START_CONTEXT_BUDGET + repoMapStartBudgetChars();
 }
 
 function sessionStartOmissionNotice(budget) {
@@ -1045,6 +1047,7 @@ function buildSessionStartAdditionalContext(messages) {
     /\[RALPH LOOP RESTORED\]/,
     /\[PROJECT MEMORY\]/,
     /\[NOTEPAD - Priority Context\]/,
+    /<repo-map>/,
     /\[PENDING TASKS DETECTED\]/,
     /<handoff-context/,
     /<session-restore kind="plan"/,
@@ -1665,17 +1668,22 @@ async function absorbedAdvisoryMessages(location, sessionId) {
 // summary, then the run advisories. The project memory rescan saves what the wiki index and the summary read, so both run after
 // it. The rescan is a child step with its own budget; the save is atomic (atomicWriteJson), so when the rescan is skipped or cut
 // off the two read the memory that is saved. The run advisories do not read the memory and run alongside the rescan.
-// The workspace layout block (opt-in, see workspaceTreeBlock) is returned apart: the main path fits it after the advisories.
+// The workspace layout block (opt-in, see workspaceTreeBlock) and the repo map block (opt-in, see repoMapStartEnabled) are
+// returned apart: the main path fits them after the advisories.
 async function workspaceAdvisoryMessages({ directory, omcRoot, data, sessionId, projectMemoryModules }) {
   const runs = absorbedAdvisoryMessages({ stateRoot: omcRoot }, sessionId);
   await settledStep(runAbsorbedStep('rescan', { directory, sessionId }));
   const treeEnabled = workspaceTreeEnabled(data.source);
-  const [wiki, summary, tree] = await Promise.all([
+  const repoMapEnabled = repoMapStartEnabled();
+  // The background refresh writes the cache the block reads, so the next session has the map. It starts on every session.
+  if (repoMapEnabled) refreshRepoMapInBackground(directory, getRuntimeBaseDir());
+  const [wiki, summary, tree, repoMap] = await Promise.all([
     settledStep(runAbsorbedStep('wiki', { data })),
     projectMemoryModules ? projectMemorySummaryMessage(directory, projectMemoryModules) : null,
     treeEnabled ? settledStep(workspaceTreeBlock(directory, projectMemoryModules)) : null,
+    repoMapEnabled ? settledStep(runAbsorbedStep('repo-map', { directory, budgetTokens: repoMapStartTokens() })) : null,
   ]);
-  return { advisories: [wiki, summary, ...(await runs)].filter(Boolean), tree };
+  return { advisories: [wiki, summary, ...(await runs)].filter(Boolean), tree, repoMap };
 }
 
 // Opt-in (OMC_WORKSPACE_TREE=1 or true): the workspace layout block, at startup and clear only.
@@ -2252,7 +2260,7 @@ ${contextText ? cleanBlock(cleanContent.replace(/\r\n/g, '\n')) : cleanContent}
     // Advisories absorbed from the standalone SessionStart hooks (see workspaceAdvisoryMessages). They run after the
     // restore is claimed, so a slow advisory cannot delay the publisher work. Their text is kept only when the whole
     // context, restore included, still fits, so a slow or failing step drops only its own text.
-    const { advisories, tree } = await workspaceAdvisoryMessages({ directory, omcRoot, data, sessionId, projectMemoryModules });
+    const { advisories, tree, repoMap } = await workspaceAdvisoryMessages({ directory, omcRoot, data, sessionId, projectMemoryModules });
     if (advisories.length > 0) {
       const withAdvisories = [...messages, ...advisories];
       const withAdvisoriesContext = buildSessionStartAdditionalContext(withAdvisories);
@@ -2261,6 +2269,13 @@ ${contextText ? cleanBlock(cleanContent.replace(/\r\n/g, '\n')) : cleanContent}
         messages = withAdvisories;
         additionalContext = withAdvisoriesContext;
       }
+    }
+
+    // The repo map block is kept only whole and only when the final context, advisories included, still fits.
+    const repoMapDelivered = repoMap ? fitStartBlocks(messages, [repoMap], resolveSessionStartContextBudget()) : [];
+    if (repoMapDelivered.length > 0) {
+      messages = [...messages, ...repoMapDelivered];
+      additionalContext = buildSessionStartAdditionalContext(messages);
     }
 
     // The workspace layout block is the lowest-priority start block: it is kept only whole (full or short form) and only when

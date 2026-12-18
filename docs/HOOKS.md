@@ -188,6 +188,15 @@ Opt-in with `OMC_HANDOFF=1` (off by default). The `handoff` skill writes `HANDOF
 - **Claim.** Once the block is in the final context, the hook appends a takeover line (`TAKEN OVER: <session id> <ISO time>`, using `OMC_JEV_HANDOFF_MARKER`) to the file and sets `claimed_by` in the marker. A second clear injects nothing.
 - **Refusals.** A clear from another host process, a `startup` or `resume` source, or a file that changed after the marker was written does nothing to the marker and the file. A changed file adds one `systemMessage` line.
 
+### Repo map at session start (`scripts/lib/repo-map-start.mjs`)
+
+Opt-in with `OMC_REPO_MAP_START=1` (off by default; without it the start context is unchanged). The block is `<repo-map>`: the ranked definitions of the working directory, the same map the `repo_map` tool prints, cut to `OMC_REPO_MAP_START_TOKENS` tokens (default `1024`, at most `4096`; other values fall back to the default). Focus is the files changed in the recent git commits.
+
+- **Source.** The block is read from the cache that `repo_map` writes (`<state root>/state/repo-map/<hash>.json`). No source file is parsed at start. A cached file whose path, mtime or size no longer matches the disk is left out.
+- **Refresh.** Every start with the switch on runs one detached child that calls `repo_map` over the directory from `dist/tools/repo-map-tools.js`, so the next session has the current map. Without `dist` the refresh does nothing and the block keeps the cache it has.
+- **Cold start.** With no cache the session gets no map block; the first session after the switch is turned on has none.
+- **Budget.** With the switch on the default context budget (`OMC_SESSION_START_CONTEXT_BUDGET`, 6000 characters) grows by the map budget plus 32 characters for the tags. An explicit `OMC_SESSION_START_CONTEXT_BUDGET` is used as it is. The block is kept only whole, after the advisories and before the workspace tree (`OMC_WORKSPACE_TREE`), and it sorts after the project memory and the notepad.
+
 ### PermissionRequest
 
 Fires when a permission request arises during Bash tool execution.
