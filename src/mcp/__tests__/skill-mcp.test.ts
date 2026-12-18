@@ -1,0 +1,127 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import { tmpdir } from 'os';
+import { dirname, join } from 'path';
+import { fileURLToPath } from 'url';
+import { closeAllSkillMcp, skillMcpTools } from '../skill-mcp.js';
+import type { ToolDef } from '../tool-registry.js';
+
+const FIXTURE = join(dirname(fileURLToPath(import.meta.url)), '..', '..', '..', 'tests', 'fixtures', 'skill-mcp', 'echo-server.mjs');
+
+function toolNamed(name: string): ToolDef {
+  const tool = skillMcpTools.find((candidate) => candidate.name === name);
+  if (!tool) throw new Error(`tool ${name} is not defined`);
+  return tool;
+}
+
+function textOf(result: { content: Array<{ type: 'text'; text: string }> }): string {
+  return result.content.map((part) => part.text).join('\n');
+}
+
+function writeSkill(dir: string, name: string, servers: Record<string, unknown>): void {
+  mkdirSync(join(dir, name), { recursive: true });
+  writeFileSync(
+    join(dir, name, 'SKILL.md'),
+    `---\nname: ${name}\ndescription: Test skill ${name}.\nmcp-servers: '${JSON.stringify(servers)}'\n---\n\nBody of ${name}.\n`,
+  );
+}
+
+describe('skill MCP servers', () => {
+  let root: string;
+  let startsFile: string;
+  let originalConfigDir: string | undefined;
+  let originalTrust: string | undefined;
+
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), 'omc-skill-mcp-'));
+    startsFile = join(root, 'starts.log');
+    mkdirSync(join(root, 'project'), { recursive: true });
+    originalConfigDir = process.env.CLAUDE_CONFIG_DIR;
+    originalTrust = process.env.OMC_TRUST_PROJECT_TOOLS;
+    process.env.CLAUDE_CONFIG_DIR = join(root, 'claude');
+    delete process.env.OMC_TRUST_PROJECT_TOOLS;
+    vi.spyOn(process, 'cwd').mockReturnValue(join(root, 'project'));
+  });
+
+  afterEach(async () => {
+    await closeAllSkillMcp();
+    vi.restoreAllMocks();
+    if (originalConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+    else process.env.CLAUDE_CONFIG_DIR = originalConfigDir;
+    if (originalTrust === undefined) delete process.env.OMC_TRUST_PROJECT_TOOLS;
+    else process.env.OMC_TRUST_PROJECT_TOOLS = originalTrust;
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  const userSkills = () => join(root, 'claude', 'skills');
+  const projectSkills = () => join(root, 'project', '.omc', 'skills');
+  const echoServer = (extraArgs: string[] = []) => ({
+    type: 'stdio',
+    command: process.execPath,
+    args: [FIXTURE, '--starts', startsFile, ...extraArgs],
+  });
+  const startCount = () => (existsSync(startsFile) ? readFileSync(startsFile, 'utf-8').trim().split('\n').length : 0);
+
+  it('calls a tool of a skill server and returns its text inside the untrusted frame', async () => {
+    writeSkill(userSkills(), 'fx', { echo: echoServer() });
+    const result = await toolNamed('skill_mcp_call').handler({
+      skill: 'fx',
+      server: 'echo',
+      tool: 'echo',
+      arguments: { text: 'hi' },
+    });
+    expect(result.isError).toBeFalsy();
+    expect(textOf(result)).toContain('hi');
+  });
+
+  it('starts the server once when two first calls arrive together', async () => {
+    writeSkill(userSkills(), 'fx', { echo: echoServer() });
+    const call = toolNamed('skill_mcp_call');
+    const [first, second] = await Promise.all([
+      call.handler({ skill: 'fx', server: 'echo', tool: 'pid', arguments: {} }),
+      call.handler({ skill: 'fx', server: 'echo', tool: 'pid', arguments: {} }),
+    ]);
+    expect(first.isError).toBeFalsy();
+    expect(second.isError).toBeFalsy();
+    expect(startCount()).toBe(1);
+  });
+
+  it('does not use a project skill without OMC_TRUST_PROJECT_TOOLS=1', async () => {
+    writeSkill(projectSkills(), 'fx', { echo: echoServer() });
+    const result = await toolNamed('skill_mcp_call').handler({
+      skill: 'fx',
+      server: 'echo',
+      tool: 'echo',
+      arguments: { text: 'hi' },
+    });
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toContain('project skill not trusted');
+    expect(startCount()).toBe(0);
+  });
+
+  it('uses a project skill when OMC_TRUST_PROJECT_TOOLS=1', async () => {
+    process.env.OMC_TRUST_PROJECT_TOOLS = '1';
+    writeSkill(projectSkills(), 'fx', { echo: echoServer() });
+    const result = await toolNamed('skill_mcp_call').handler({
+      skill: 'fx',
+      server: 'echo',
+      tool: 'echo',
+      arguments: { text: 'hi' },
+    });
+    expect(result.isError).toBeFalsy();
+    expect(textOf(result)).toContain('hi');
+  });
+
+  it('reports an unknown skill, an unknown server, and a name that is not a plain name', async () => {
+    writeSkill(userSkills(), 'fx', { echo: echoServer() });
+    const call = toolNamed('skill_mcp_call');
+    const unknownSkill = await call.handler({ skill: 'nope', server: 'echo', tool: 'echo', arguments: { text: 'x' } });
+    expect(unknownSkill.isError).toBe(true);
+    const unknownServer = await call.handler({ skill: 'fx', server: 'other', tool: 'echo', arguments: { text: 'x' } });
+    expect(unknownServer.isError).toBe(true);
+    expect(textOf(unknownServer)).toContain('other');
+    const badName = await call.handler({ skill: '../fx', server: 'echo', tool: 'echo', arguments: { text: 'x' } });
+    expect(badName.isError).toBe(true);
+    expect(startCount()).toBe(0);
+  });
+});
