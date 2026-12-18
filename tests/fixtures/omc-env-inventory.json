@@ -490,6 +490,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_PROVIDER_PROXY_DIR",
+      "class": "public"
+    },
+    {
       "name": "OMC_PYTHON_LSP",
       "class": "internal"
     },

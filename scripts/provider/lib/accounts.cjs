@@ -341,6 +341,16 @@ function select(profile, env, { session, model = null, avoid = [], now = Date.no
   });
 }
 
+// The account a selection would give now, as select does, but nothing is written (a session keeps its account only when
+// select writes it). Same result shape as select.
+function next(profile, env, { session = null, model = null, now = Date.now() } = {}) {
+  const name = session === null ? null : checkName(session, 'session');
+  checkModel(model);
+  checkNow(now);
+  const pick = choose(profile, readState(accountsDir(profile, env)), { session: name, model, now, avoid: [] });
+  return pick.account === null ? exhaustedOf(pick) : { ok: true, account: pick.account, reason: pick.reason };
+}
+
 // Writes one bench of an account (or of one of its models) and returns its journal rows. While a bench with the same
 // reason still stands, nothing is written: the first reset holds until it ends.
 function benchAccount(state, at, { session, account, model, reason, until, source }) {
@@ -454,11 +464,44 @@ function markSuccess(profile, env, { session = null, account, usedPercent, now =
   });
 }
 
+// Reasons that name no account: pins and leases are session and worker bookkeeping, a release is not an account's reason.
+const NOT_ACCOUNT_REASONS = new Set(['pin', 'unpin', 'lease', 'release']);
+
+// The last reason of each account, read from the journal, newest row first (the rotated file is the older one). A row names
+// its account in `to`, and a bench row, which has no `to`, names it in `from`.
+function lastReasons(dir) {
+  const found = new Map();
+  for (const name of [JOURNAL_FILE, `${JOURNAL_FILE}.1`]) {
+    let text;
+    try {
+      text = readFileSync(join(dir, name), 'utf8');
+    } catch (error) {
+      if (error && error.code === 'ENOENT') continue;
+      throw error;
+    }
+    const lines = text.split('\n');
+    for (let i = lines.length - 1; i >= 0; i -= 1) {
+      if (!lines[i]) continue;
+      let row;
+      try {
+        row = JSON.parse(lines[i]);
+      } catch {
+        continue; // a partly written last line
+      }
+      if (!row || NOT_ACCOUNT_REASONS.has(row.reason)) continue;
+      const id = row.to ?? row.from;
+      if (typeof id === 'string' && !found.has(id)) found.set(id, row.reason);
+    }
+  }
+  return found;
+}
+
 // The state of the pool for the status command: benches still in force, usage, counters, leases per account, and the pins.
 // Ids and reasons only.
 function status(profile, env, { now = Date.now() } = {}) {
   checkNow(now);
   const state = readState(accountsDir(profile, env));
+  const last = lastReasons(accountsDir(profile, env));
   const accounts = accountOrder(profile).map((id) => {
     const benched = [];
     const accountBench = own(state.bench.accounts, id);
@@ -470,6 +513,7 @@ function status(profile, env, { now = Date.now() } = {}) {
     const counter = own(state.counters, id);
     return {
       id,
+      last: last.get(id) ?? null,
       benched,
       usedPercent: usage ? usage.percent : null,
       usedAt: usage ? usage.at : null,
@@ -484,10 +528,18 @@ function status(profile, env, { now = Date.now() } = {}) {
   return { accounts, pins, sessions: Object.keys(state.sessions).length };
 }
 
+// Journal source of a change: the operation's name (markFailure, clearBench, ...), or 'session' when a session runs it.
+const SOURCE_RE = /^[A-Za-z_]{1,32}$/;
+function checkSource(source) {
+  if (typeof source !== 'string' || !SOURCE_RE.test(source)) throw new AccountsError('bad_argument', 'source must be a word of letters and _');
+  return source;
+}
+
 // Pins a session to an account. Only the soft pin exists here: strict pinning comes later and is refused.
-function pin(profile, env, { session, account, strict = false, now = Date.now() } = {}) {
+function pin(profile, env, { session, account, strict = false, source = 'pin', now = Date.now() } = {}) {
   checkName(session, 'session');
   checkAccount(profile, account);
+  checkSource(source);
   checkNow(now);
   if (strict === true) throw new AccountsError('bad_argument', 'strict pinning is not available yet; pin with strict false');
   if (strict !== false) throw new AccountsError('bad_argument', 'strict must be false');
@@ -496,32 +548,34 @@ function pin(profile, env, { session, account, strict = false, now = Date.now() 
     const previous = entry.pin ? entry.pin.account : null;
     if (previous === account) return { result: null, rows: [] };
     entry.pin = { account, strict: false };
-    return { result: null, rows: [journalRow(at, { session, from: previous, to: account, reason: 'pin', source: 'pin' })] };
+    return { result: null, rows: [journalRow(at, { session, from: previous, to: account, reason: 'pin', source })] };
   });
 }
 
 // Removes the pin of a session. The journal row's from and to are the pinned account before and after (null after).
-function unpin(profile, env, { session, now = Date.now() } = {}) {
+function unpin(profile, env, { session, source = 'unpin', now = Date.now() } = {}) {
   checkName(session, 'session');
+  checkSource(source);
   checkNow(now);
   transact(profile, env, now, (state, at) => {
     const entry = own(state.sessions, session);
     if (!entry || !entry.pin) return { result: null, rows: [] };
     const previous = entry.pin.account;
     delete entry.pin;
-    return { result: null, rows: [journalRow(at, { session, from: previous, to: null, reason: 'unpin', source: 'unpin' })] };
+    return { result: null, rows: [journalRow(at, { session, from: previous, to: null, reason: 'unpin', source })] };
   });
 }
 
 // Clears benches: of one account (its account bench and every model bench), of one model of one account, or of all
 // accounts when no account is given. Each cleared bench is a journal row with the account in `to`.
-function clearBench(profile, env, { account = null, model = null, now = Date.now() } = {}) {
+function clearBench(profile, env, { account = null, model = null, source = 'clearBench', now = Date.now() } = {}) {
   if (account !== null) checkAccount(profile, account);
   checkModel(model);
+  checkSource(source);
   checkNow(now);
   transact(profile, env, now, (state, at) => {
     const rows = [];
-    const cleared = (id, name, entry) => journalRow(at, { to: id, model: name, reason: 'bench_cleared', reset: entry.reset, source: 'clearBench' });
+    const cleared = (id, name, entry) => journalRow(at, { to: id, model: name, reason: 'bench_cleared', reset: entry.reset, source });
     const ids = account !== null
       ? [account]
       : [...new Set([...Object.keys(state.bench.accounts), ...Object.keys(state.bench.models)])];
@@ -590,6 +644,7 @@ module.exports = {
   AccountsError,
   sessionName,
   select,
+  next,
   markFailure,
   refuse,
   bodyPatternHits,

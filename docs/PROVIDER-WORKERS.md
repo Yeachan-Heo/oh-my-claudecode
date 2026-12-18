@@ -371,6 +371,8 @@ The launcher also starts the gateway, so the account launcher is the one excepti
 
 A profile with a subscription account (`type: "oauth-token"`) is never started without the gateway: `provider-launch.cjs` and the provider worker exit with code 3 before a key is read, because a key in a settings copy is visible to every child process of the session.
 
+Account notices (`scripts/accounts-notice.mjs`, hooks `Stop`, `UserPromptSubmit` and `StopFailure`). They run only when `OMC_ACCOUNTS_STATE_DIR` is set, and end with no output otherwise. `Stop` and `UserPromptSubmit` return a `systemMessage` with each account change of the session once (a cursor per session in `accounts/cursors/`), in ids only, for example `account changed from a to b, reason: limit, reset: <time>`. `UserPromptSubmit` restarts the gateway when it is down (`provider-proxy.mjs start --profile <OMC_ACCOUNTS_PROFILE>`; the port is fixed, so the session address stays valid) and says so. `StopFailure` appends one row to `accounts/failures.jsonl` under the pool lock and returns only a `terminalSequence` (OSC 777, OSC 9 and BEL) with a fixed text, because Claude Code drops any other output of that event. The status line shows the account of the session, its mode (`auto`, `pinned (soft)`, `pinned (hard)`), its bench, the last change and `account gateway down` when `proxy.pid` names no running process. In an account session the status line does not call the usage API, does not read or write the credential file, does not use the `rate_limits` of stdin and does not show the login account label.
+
 The Bash guard applies to an account session when `OMC_ACCOUNT_POOL` is set and `OMC_PROVIDER` is not. It applies only the credential rules: reading the key and profile files, the accounts directory (`OMC_ACCOUNTS_STATE_DIR`, also written as `~` or `$HOME`), the environment of processes (`env`, `printenv`, `/proc/*/environ`, and the token name). The executor rules (launching `claude`, stopping processes, `git push`, the task directory and the supervision files) do not apply to the session the user runs.
 
 A loopback gateway counts as Anthropic (no non-Claude provider, no forced inherit, no stderr line) only when the session carries `OMC_ACCOUNT_POOL=anthropic`, the port in `OMC_ALLOW_LOOPBACK_PROXY_PORT`, and `ANTHROPIC_BASE_URL` equal to `http://127.0.0.1:<that port>`. The same rule is in `src/config/models.ts`, `scripts/pre-tool-enforcer.mjs`, `scripts/session-start.mjs`, `templates/hooks/session-start.mjs` and `scripts/provider/lib/env.cjs`.
@@ -397,6 +399,25 @@ Two small opt-in changes outside `scripts/provider/` let a provider session work
 
 - `OMC_PROVIDER_MODEL_PREFIXES` (comma-separated, case-insensitive): model ids that start with a listed prefix and end with an optional context suffix such as `[1m]` are accepted by the model gate of `scripts/pre-tool-enforcer.mjs` under forceInherit when the process talks to a non-Claude provider other than Bedrock and Vertex. The session settings set it from `modelIdPrefixes`. Without it the gate is unchanged.
 - `OMC_ALLOW_LOOPBACK_PROXY_PORT` (integer 1-65535): `src/config/models.ts` accepts `http://127.0.0.1:<port>` or `http://localhost:<port>` with exactly that port as `ANTHROPIC_BASE_URL` without the SSRF Guard line on stderr. The session settings set it while the local proxy is used. Other loopback addresses, other ports, `https`, credentials in the URL and metadata paths stay blocked; `validateUrlForSSRF` is unchanged.
+
+## Account command
+
+`scripts/provider/provider-accounts.cjs` manages the accounts of the `accounts` list of a profile. The `/oh-my-claudecode:accounts` slash command runs it from a session.
+
+```
+provider-accounts.cjs list | status [--json] [--labels]
+provider-accounts.cjs pin <id> [--session <id>]
+provider-accounts.cjs auto [--session <id>]
+provider-accounts.cjs reset <id>
+provider-accounts.cjs next [--session <id>]
+provider-accounts.cjs add <id> --type api-key|oauth-token [--label <text>] [--priority <n>]
+provider-accounts.cjs remove <id>
+```
+
+- The output of `list` and `status` has the id, type, state, reset time and last reason of each account. It has no labels, key paths or tokens. `--labels` adds the labels; a session cannot use it (exit 2).
+- The session selector is `CLAUDE_CODE_SESSION_ID` inside a session and `--session <id>` in a terminal. A session takes no `--session`. `pin`, `auto`, `reset` and `next` run from a session; their journal rows carry the source `session`.
+- `add` and `remove` need a terminal. Inside a session they exit with code 2 and print the command to run in a separate terminal. `add` in a terminal prints one command: it reads the token without echo into a 0600 file in a 0700 directory (`keys/<profile>/<id>/token` next to the profiles file), and then adds the account to the profile. The profile file must not contain comments (a rewrite would lose them) and must have an accounts list, not a single `apiKey`. `remove` deletes the account from the profile and leaves its key file. Adding an account whose key file another account already reads prints a warning.
+- Changes reach a running gateway on its next request: `pin`, `auto`, `reset` and `next` through `accounts/state.json`, `add` and `remove` through the profile file mtime. No restart is needed.
 
 ## Security notes
 
