@@ -87,7 +87,7 @@ const taskListItemOk = (x: TaskListItem | null | undefined): boolean =>
 
 export const taskListTool = {
   name: 'task_list',
-  description: 'Task list of a subagent. Send the whole list as items, or advance/done/drop/start as in update_plan. One task = one checkable result; in_progress before the work, completed after it; drop marks tasks abandoned (a task you will not do); when none is in progress, the first pending task starts by itself; the task in progress gets a note: what you are doing and why.',
+  description: 'Task list of this agent. Send the whole list as items, or advance/done/drop/start as in update_plan. One task = one checkable result; in_progress before the work, completed after it; drop marks tasks abandoned (a task you will not do); when none is in progress, the first pending task starts by itself; the task in progress gets a note: what you are doing and why.',
   schema: taskListSchema,
   handler: async (args: unknown) => {
     const input = (args ?? {}) as Record<string, unknown>;
