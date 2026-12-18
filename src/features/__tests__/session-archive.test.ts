@@ -74,7 +74,7 @@ function logger() {
   return { log: vi.fn(), error: vi.fn() };
 }
 
-describe('omc session archive, archived, restore (E11-05a, E11-05b)', () => {
+describe('omc session archive, archived, restore', () => {
   it('copies an old transcript to a gzip archive with metadata and keeps the original', () => {
     const original = writeTranscript(SESSION, 25);
     expect(sessionArchiveCommand([], { olderThan: '23d' }, logger())).toBe(0);
@@ -194,7 +194,7 @@ describe('omc session archive, archived, restore (E11-05a, E11-05b)', () => {
   });
 });
 
-describe('omc session search --include-archived (E11-05d)', () => {
+describe('omc session search --include-archived', () => {
   it('finds a needle only inside the archive when the flag is given', async () => {
     writeTranscript(SESSION, 25, 'needle');
     expect(sessionArchiveCommand([SESSION], { move: true }, logger())).toBe(0);
@@ -208,7 +208,7 @@ describe('omc session search --include-archived (E11-05d)', () => {
   });
 });
 
-describe('omc session prune (E11-05e)', () => {
+describe('omc session prune', () => {
   it('plans deletions by archivedAt and deletes only with --yes', () => {
     writeTranscript(SESSION, 25);
     writeTranscript(OTHER, 25);
@@ -231,7 +231,7 @@ describe('omc session prune (E11-05e)', () => {
   });
 });
 
-describe('session archive hook (E11-05c)', () => {
+describe('session archive hook', () => {
   it('archives transcripts older than the retention minus 7 days when the switch is on', () => {
     writeSettings(30);
     writeTranscript(SESSION, 25);
