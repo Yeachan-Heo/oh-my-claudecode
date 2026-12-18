@@ -635,7 +635,7 @@ Top personal non-fork, non-archived repos from all-time OMC contributors (100+ G
 - [@Yeachan-Heo](https://github.com/Yeachan-Heo) — [oh-my-claudecode](https://github.com/Yeachan-Heo/oh-my-claudecode) (⭐ 41k)
 - [@junhoyeo](https://github.com/junhoyeo) — [tokscale](https://github.com/junhoyeo/tokscale) (⭐ 6k)
 - [@psmux](https://github.com/psmux) — [psmux](https://github.com/psmux/psmux) (⭐ 4k)
-- [@HaD0Yun](https://github.com/HaD0Yun) — [CozyClay](https://github.com/HaD0Yun/CozyClay) (⭐ 1.7k)
+- [@HaD0Yun](https://github.com/HaD0Yun) — [CozyClay](https://github.com/HaD0Yun/CozyClay) (⭐ 1.8k)
 - [@MeroZemory](https://github.com/MeroZemory) — [ida-multi-mcp](https://github.com/MeroZemory/ida-multi-mcp) (⭐ 482)
 - [@devswha](https://github.com/devswha) — [patina](https://github.com/devswha/patina) (⭐ 400)
 - [@GeiserX](https://github.com/GeiserX) — [awesome-spain](https://github.com/GeiserX/awesome-spain) (⭐ 377)
