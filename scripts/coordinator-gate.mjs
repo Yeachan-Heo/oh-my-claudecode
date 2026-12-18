@@ -129,7 +129,8 @@ async function main() {
   return 0;
 }
 
+// exitCode, not process.exit: a process.exit after a write to a pipe can cut the hook output short.
 if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
-  main().then((code) => process.exit(code), () => process.exit(0));
+  main().then((code) => { process.exitCode = code; }, () => { process.exitCode = 0; });
 }
 

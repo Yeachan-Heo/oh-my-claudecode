@@ -70,11 +70,16 @@ function maskDeep(value) {
   return value;
 }
 
+// Identifiers and paths are written as they are: a masked id would not match the record it names, and a masked session_id
+// would be read back as a session. Free text (messages, tool input, questions, errors) is masked.
+const UNMASKED_FIELDS = new Set(['id', 'type', 'session_id', 'cwd']);
+
 /** Appends one event row to the log of the key and returns the row as written. */
 export function appendCoordinatorEvent(key, event) {
   const path = coordinatorEventsPath(key);
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
-  const row = { event_id: randomUUID(), created_at: new Date().toISOString(), ...maskDeep(event) };
+  const fields = Object.fromEntries(Object.entries(event).map(([name, value]) => [name, UNMASKED_FIELDS.has(name) ? value : maskDeep(value)]));
+  const row = { event_id: randomUUID(), created_at: new Date().toISOString(), ...fields };
   appendFileSync(path, `${JSON.stringify(row)}\n`, { encoding: 'utf8', mode: 0o600 });
   return row;
 }

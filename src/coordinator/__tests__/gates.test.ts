@@ -9,15 +9,15 @@ import { callCoordinatorTool } from '../tools.js';
 import { coordinatorStateDir } from '../paths.js';
 
 // The approval gates run as real processes (scripts/coordinator-gate.mjs question|permission), as the --settings hook of
-// a coordinated session runs them. The test answers through the tools, as a controller would.
+// a coordinated session runs them. The test answers through the tools, as a controller would. A gate process starts
+// slower on a loaded machine, so the test waits for the gate's event instead of a fixed time.
 const GATE = join(process.cwd(), 'scripts', 'coordinator-gate.mjs');
 const KEY = 'gate-test-key';
 const CALL = { mutations: true };
 let omcHome: string;
-const saved: Record<string, string | undefined> = {};
+let savedOmcHome: string | undefined;
 
 interface GateRun {
-  code: number | null;
   stdout: string;
   done: Promise<number | null>;
 }
@@ -30,8 +30,11 @@ function runGate(mode: 'question' | 'permission', input: unknown, env: Record<st
   let stdout = '';
   child.stdout.on('data', (chunk: Buffer) => { stdout += chunk.toString('utf8'); });
   child.stdin.end(typeof input === 'string' ? input : JSON.stringify(input));
-  const run: GateRun = { code: null, stdout: '', done: new Promise((resolve) => child.on('exit', (code) => resolve(code))) };
-  void run.done.then((code) => { run.code = code; run.stdout = stdout; });
+  const run: GateRun = {
+    get stdout() { return stdout; },
+    // 'close' comes after the last stdout chunk; 'exit' can come before it.
+    done: new Promise((resolve) => child.on('close', (code) => resolve(code))),
+  };
   return run;
 }
 
@@ -53,9 +56,22 @@ function latest(type: string): Record<string, unknown> | undefined {
   return readEvents(KEY, 0, 500).reverse().find((event) => event.type === type) as Record<string, unknown> | undefined;
 }
 
+const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** The event of the type, once the gate process has written it (up to 15 s). */
+async function until(type: string): Promise<Record<string, unknown>> {
+  const end = Date.now() + 15_000;
+  for (;;) {
+    const found = latest(type);
+    if (found) return found;
+    if (Date.now() >= end) throw new Error(`no ${type} event within 15 s`);
+    await wait(50);
+  }
+}
+
 beforeAll(() => {
   omcHome = mkdtempSync(join(tmpdir(), 'coordinator-gates-'));
-  saved.OMC_HOME = process.env.OMC_HOME;
+  savedOmcHome = process.env.OMC_HOME;
   process.env.OMC_HOME = omcHome;
 });
 
@@ -64,21 +80,17 @@ beforeEach(() => {
 });
 
 afterAll(() => {
-  if (saved.OMC_HOME === undefined) delete process.env.OMC_HOME;
-  else process.env.OMC_HOME = saved.OMC_HOME;
+  if (savedOmcHome === undefined) delete process.env.OMC_HOME;
+  else process.env.OMC_HOME = savedOmcHome;
   rmSync(omcHome, { recursive: true, force: true });
 });
-
-const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 describe('question gate (AskUserQuestion)', () => {
   it('records the question, then allows it with the answer the controller submits', async () => {
     const run = runGate('question', questionInput());
-    await wait(150);
-    const asked = latest('question');
+    const asked = await until('question');
     expect(asked).toMatchObject({ type: 'question' });
-    const id = String(asked?.id);
-    const answered = await callCoordinatorTool('submit_answer', { question_id: id, answers: { 'Which?': 'A' } }, CALL);
+    const answered = await callCoordinatorTool('submit_answer', { question_id: String(asked.id), answers: { 'Which?': 'A' } }, CALL);
     expect(answered).toMatchObject({ ok: true, data: { accepted: true } });
     await run.done;
     const output = JSON.parse(run.stdout) as { hookSpecificOutput: Record<string, unknown> };
@@ -91,8 +103,7 @@ describe('question gate (AskUserQuestion)', () => {
 
   it('refuses a label that is not an option, and a second answer to the same question', async () => {
     const run = runGate('question', questionInput('Pick one?'));
-    await wait(150);
-    const id = String(latest('question')?.id);
+    const id = String((await until('question')).id);
     expect(await callCoordinatorTool('submit_answer', { question_id: id, answers: { 'Pick one?': 'Z' } }, CALL)).toMatchObject({ error: { code: 'invalid_option' } });
     expect(await callCoordinatorTool('submit_answer', { question_id: id, answers: { 'Pick one?': 'B' } }, CALL)).toMatchObject({ ok: true });
     expect(await callCoordinatorTool('submit_answer', { question_id: id, answers: { 'Pick one?': 'A' } }, CALL)).toMatchObject({ error: { code: 'already_resolved' } });
@@ -101,37 +112,35 @@ describe('question gate (AskUserQuestion)', () => {
 
   it('with no answer before its deadline the gate exits 0 without a decision, and a late answer is question_expired', async () => {
     const run = runGate('question', questionInput('Late?'), { OMC_COORDINATOR_GATE_DEADLINE_MS: '300' });
-    const code = await run.done;
-    expect(code).toBe(0);
+    expect(await run.done).toBe(0);
     expect(run.stdout).toBe('');
-    const id = String(latest('question_expired')?.id ?? latest('question')?.id);
-    expect(latest('question_expired')).toBeDefined();
+    const expired = await until('question_expired');
+    const id = String(expired.id);
     expect(await callCoordinatorTool('submit_answer', { question_id: id, answers: { 'Late?': 'A' } }, CALL)).toMatchObject({ error: { code: 'question_expired' } });
   });
 
   it('list_questions shows only the open questions', async () => {
     const run = runGate('question', questionInput('Open?'));
-    await wait(150);
+    await until('question');
     const listed = await callCoordinatorTool('list_questions', { session: KEY }, CALL);
     expect(listed).toMatchObject({ ok: true });
     const questions = (listed as { data: { questions: Array<{ question_id: string }> } }).data.questions;
-    expect(questions.length).toBeGreaterThan(0);
+    expect(questions).toHaveLength(1);
     await callCoordinatorTool('submit_answer', { question_id: questions[0].question_id, answers: { 'Open?': 'A' } }, CALL);
     await run.done;
     const after = await callCoordinatorTool('list_questions', { session: KEY }, CALL);
-    expect((after as { data: { questions: unknown[] } }).data.questions.length).toBe(questions.length - 1);
+    expect((after as { data: { questions: unknown[] } }).data.questions).toHaveLength(0);
   });
 });
 
 describe('permission gate (PermissionRequest)', () => {
   it('allows the request when the controller decides allow, and writes the masked tool input to the log', async () => {
     const run = runGate('permission', permissionInput());
-    await wait(150);
-    const asked = latest('permission_request');
+    const asked = await until('permission_request');
     expect(asked).toMatchObject({ type: 'permission_request', tool_name: 'Bash' });
     expect(JSON.stringify(asked)).not.toContain('sk-abcdefghijklmnopqrstuvwxyz123456');
-    expect(latest('action_needed')).toBeDefined();
-    const decided = await callCoordinatorTool('decide_permission', { request_id: String(asked?.id), decision: 'allow' }, CALL);
+    await until('action_needed');
+    const decided = await callCoordinatorTool('decide_permission', { request_id: String(asked.id), decision: 'allow' }, CALL);
     expect(decided).toMatchObject({ ok: true });
     await run.done;
     expect(JSON.parse(run.stdout)).toEqual({ hookSpecificOutput: { hookEventName: 'PermissionRequest', decision: { behavior: 'allow' } } });
@@ -139,8 +148,7 @@ describe('permission gate (PermissionRequest)', () => {
 
   it('a deny carries its message to the host', async () => {
     const run = runGate('permission', permissionInput());
-    await wait(150);
-    const id = String(latest('permission_request')?.id);
+    const id = String((await until('permission_request')).id);
     await callCoordinatorTool('decide_permission', { request_id: id, decision: 'deny', message: 'not today' }, CALL);
     await run.done;
     expect(JSON.parse(run.stdout)).toEqual({ hookSpecificOutput: { hookEventName: 'PermissionRequest', decision: { behavior: 'deny', message: 'not today' } } });
@@ -150,7 +158,7 @@ describe('permission gate (PermissionRequest)', () => {
     const run = runGate('permission', permissionInput(), { OMC_COORDINATOR_GATE_DEADLINE_MS: '300' });
     expect(await run.done).toBe(0);
     expect(run.stdout).toBe('');
-    expect(latest('permission_expired')).toBeDefined();
+    expect(await until('permission_expired')).toBeDefined();
     expect(await callCoordinatorTool('list_permission_requests', { session: KEY }, CALL)).toMatchObject({ ok: true, data: { requests: [] } });
   });
 

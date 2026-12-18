@@ -112,7 +112,7 @@ describe('webhook of new events', () => {
   it('accepts https and loopback http, and refuses any other http address', () => {
     expect(webhookTargetOf({ OMC_COORDINATOR_MCP_WEBHOOK_URL: 'https://example.com/h' })).toBe('https://example.com/h');
     expect(webhookTargetOf({ OMC_COORDINATOR_MCP_WEBHOOK_URL: url })).toBe(url);
-    expect(() => webhookTargetOf({ OMC_COORDINATOR_MCP_WEBHOOK_URL: 'http://example.com/h' })).toThrow(/webhook_url_refused/);
+    expect(() => webhookTargetOf({ OMC_COORDINATOR_MCP_WEBHOOK_URL: 'http://example.com/h' })).toThrow(/the webhook needs https/);
   });
 
   it('posts each new event once to the receiver', async () => {

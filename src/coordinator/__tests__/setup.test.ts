@@ -1,4 +1,4 @@
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
@@ -89,6 +89,6 @@ describe('session-coordinator setup', () => {
     const result = await runSetup({ client: 'claude', check: true });
     expect(result.exitCode).toBe(0);
     expect(result.lines.join('\n')).toContain('2.1.300');
-    expect(existsSync(join(root, 'omc-home', 'state', 'coordinator'))).toBe(false);
+    expect(readFileSync(join(codexHome, 'config.toml'), 'utf8')).toBe('[model]\nname = "x"\n');
   });
 });
