@@ -7,6 +7,7 @@
 // packages/catalog/src/wire/kiro-cli.ts (service headers). Pure functions and a stream translator: no I/O, no key, no timers.
 
 const { randomUUID } = require('node:crypto');
+const { PassThrough } = require('node:stream');
 const wire = require('./wire.cjs');
 
 const KIRO_API_KEY_PREFIX = 'ksk_';
@@ -189,9 +190,10 @@ function parsePayload(bytes) {
 const isExceptionFrame = (frame) => frame.headers[':message-type'] === 'exception' || frame.headers[':message-type'] === 'error';
 
 // Reads the first frames of a 200 answer before any byte reaches the client. A Kiro exception frame there is a failed
-// request, so the caller answers with its status and the retry loop sees it. Resolves { error: { status, message } } for
-// such a frame or a stream that breaks before its first frame; otherwise resolves null after the bytes are handed back.
-function peekException(stream) {
+// request: the result carries its { status, message }, and the caller answers with that status so the retry loop sees it.
+// A stream that breaks before its first frame fails the same way with 502. Otherwise the result carries a relay (see
+// relayOf) that replays the bytes already read, followed by the rest of the provider response.
+function peekException(upstream) {
   return new Promise((done) => {
     const decoder = new EventStreamDecoder();
     const chunks = [];
@@ -199,9 +201,9 @@ function peekException(stream) {
     const finish = (value) => {
       if (settled) return;
       settled = true;
-      stream.removeListener('data', onData);
-      stream.removeListener('end', onEnd);
-      stream.removeListener('error', onError);
+      upstream.removeListener('data', onData);
+      upstream.removeListener('end', onEnd);
+      upstream.removeListener('error', onError);
       done(value);
     };
     const onData = (chunk) => {
@@ -210,24 +212,39 @@ function peekException(stream) {
       try {
         frames = decoder.push(chunk);
       } catch (error) {
-        stream.pause();
+        upstream.pause();
         finish({ error: { status: 502, message: error.message } });
         return;
       }
       if (frames.length === 0) return;
-      stream.pause();
+      upstream.pause();
       if (isExceptionFrame(frames[0])) finish({ error: exceptionOf(frames[0]) });
-      else {
-        stream.unshift(Buffer.concat(chunks));
-        finish(null);
-      }
+      else finish({ error: null, relay: relayOf(upstream, chunks) });
     };
     const onEnd = () => finish({ error: { status: 502, message: 'Kiro answered without events' } });
     const onError = () => finish({ error: { status: 502, message: 'Kiro stream failed before its first event' } });
-    stream.on('data', onData);
-    stream.once('end', onEnd);
-    stream.once('error', onError);
+    upstream.on('data', onData);
+    upstream.once('end', onEnd);
+    upstream.once('error', onError);
   });
+}
+
+// A response for the consumers of the proxy (status, headers, stream, destroy): it replays the bytes already read, then
+// pipes the rest of the provider response. Attaching a consumer resumes it, as it does for a response that was never read.
+function relayOf(upstream, chunks) {
+  const relay = new PassThrough();
+  relay.statusCode = upstream.statusCode;
+  relay.statusMessage = upstream.statusMessage;
+  relay.headers = upstream.headers;
+  relay.rawHeaders = upstream.rawHeaders;
+  relay.destroy = (error) => {
+    upstream.destroy();
+    return PassThrough.prototype.destroy.call(relay, error);
+  };
+  for (const chunk of chunks) relay.write(chunk);
+  upstream.on('error', (error) => relay.destroy(error));
+  upstream.pipe(relay);
+  return relay;
 }
 
 // The body an exception answer carries to the retry loop and the client: the Anthropic error text the classifier reads.

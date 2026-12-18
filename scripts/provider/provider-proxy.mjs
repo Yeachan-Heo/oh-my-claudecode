@@ -873,10 +873,11 @@ function translatorFor(route) {
   return wire.createStreamTranslator(route.wireApi, { model: route.model, ids: route.ids });
 }
 
-// The first-frame failure of a Kiro answer (a 200 whose first frame is an exception), or null.
-async function kiroFailure(upstreamRes) {
-  const peeked = await kiroWire.peekException(upstreamRes);
-  return peeked && peeked.error ? peeked.error : null;
+// A Kiro 200 answer read to its first frame: its failure (null when the answer is fine) and the response to answer with.
+async function kiroAnswer(real) {
+  const peeked = await kiroWire.peekException(real);
+  if (peeked.error) return { failure: peeked.error, upstreamRes: kiroFailureResponse(real, peeked.error) };
+  return { failure: null, upstreamRes: peeked.relay };
 }
 
 // Stands in for a Kiro answer that failed inside its 200 stream: the failure's status, no headers, and the real response's destroy.
@@ -1265,14 +1266,15 @@ function startServer(opts, auth, clientToken, onReady) {
         if (result.res) {
           const real = result.res;
           // A Kiro answer can carry its failure in its first frame, behind a 200: that failure is answered with its own status.
-          const failure = route && route.wireApi === 'kiro' && real.statusCode < 300 ? await kiroFailure(real) : null;
+          const kiroCheck = route && route.wireApi === 'kiro' && real.statusCode < 300 ? await kiroAnswer(real) : null;
+          const failure = kiroCheck ? kiroCheck.failure : null;
           if (failure && !retryableStatus(failure.status)) {
             real.destroy();
             status = failure.status;
             sendTranslatedError(res, { statusCode: failure.status, headers: {} }, kiroWire.exceptionBody(failure), secrets);
             return;
           }
-          const upstreamRes = failure ? kiroFailureResponse(real, failure) : real;
+          const upstreamRes = kiroCheck ? kiroCheck.upstreamRes : real;
           const code = upstreamRes.statusCode;
           if (opts.recordHeadersFile && req.method === 'POST' && requestPath === '/v1/messages') {
             recordAnswer(opts.recordHeadersFile, secrets, logger, req.headers, code, upstreamRes.headers);
@@ -1371,8 +1373,9 @@ function startServer(opts, auth, clientToken, onReady) {
       return { kind: 'infra', status: timedOut ? 504 : 502, held: null, timedOut };
     }
     const real = result.res;
-    const failure = ctx.route && ctx.route.wireApi === 'kiro' && real.statusCode < 300 ? await kiroFailure(real) : null;
-    const upstreamRes = failure ? kiroFailureResponse(real, failure) : real;
+    const kiroCheck = ctx.route && ctx.route.wireApi === 'kiro' && real.statusCode < 300 ? await kiroAnswer(real) : null;
+    const failure = kiroCheck ? kiroCheck.failure : null;
+    const upstreamRes = kiroCheck ? kiroCheck.upstreamRes : real;
     const code = upstreamRes.statusCode;
     if (code >= 200 && code < 400) {
       const usage = accountsLib.usageFromHeaders(upstreamRes.headers);
