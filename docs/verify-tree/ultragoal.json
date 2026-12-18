@@ -1,0 +1,52 @@
+{
+  "version": 1,
+  "root": "A goal's status moves only along the transitions that the ultragoal tests pin.",
+  "nodes": [
+    {
+      "id": "create-plan",
+      "from": "none",
+      "to": "pending",
+      "owner": "src/ultragoal/artifacts.ts#createUltragoalPlan",
+      "evidence": [
+        { "type": "test", "ref": "src/ultragoal/__tests__/artifacts.test.ts::creates brief, goals, and ledger artifacts under .omc/ultragoal" }
+      ]
+    },
+    {
+      "id": "add-goal",
+      "from": "none",
+      "to": "pending",
+      "owner": "src/ultragoal/artifacts.ts#appendGoalToPlan",
+      "evidence": [
+        { "type": "test", "ref": "src/ultragoal/__tests__/artifacts.test.ts::appends goals without changing the stored aggregate objective" }
+      ]
+    },
+    {
+      "id": "start",
+      "from": ["pending", "failed"],
+      "to": "in_progress",
+      "owner": "src/ultragoal/artifacts.ts#startNextUltragoal",
+      "evidence": [
+        { "type": "test", "ref": "src/ultragoal/__tests__/artifacts.test.ts::starts one story at a time and emits an aggregate Claude /goal handoff by default" },
+        { "type": "test", "ref": "src/ultragoal/__tests__/artifacts.test.ts::requires explicit retry for a named failed goal" }
+      ]
+    },
+    {
+      "id": "checkpoint",
+      "from": "in_progress",
+      "to": ["complete", "failed"],
+      "owner": "src/ultragoal/artifacts.ts#checkpointUltragoal",
+      "evidence": [
+        { "type": "test", "ref": "src/ultragoal/__tests__/artifacts.test.ts::checkpoints success, advances, and supports failed-goal retry" }
+      ]
+    },
+    {
+      "id": "review-blockers",
+      "from": "in_progress",
+      "to": "review_blocked",
+      "owner": "src/ultragoal/artifacts.ts#recordFinalReviewBlockers",
+      "evidence": [
+        { "type": "test", "ref": "src/ultragoal/__tests__/artifacts.test.ts::records final aggregate review blockers atomically and starts the blocker next" }
+      ]
+    }
+  ]
+}
