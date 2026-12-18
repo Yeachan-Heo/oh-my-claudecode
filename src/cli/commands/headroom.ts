@@ -167,6 +167,42 @@ export function headroomStatusCommand(): number {
   return 1;
 }
 
+export type HeadroomLaunchResolution =
+  | { ok: true; env: Record<string, string>; notice: string }
+  | { ok: false; message: string };
+
+/**
+ * Decide whether `omc --headroom` may start, and which variables route the session through the
+ * proxy. Refusals are one sentence each. The proxy port comes from the running proxy's pidfile.
+ */
+export function resolveHeadroomLaunch(env: NodeJS.ProcessEnv): HeadroomLaunchResolution {
+  if (env.OMC_HEADROOM !== '1') {
+    return { ok: false, message: '--headroom needs OMC_HEADROOM=1 in the environment.' };
+  }
+  if (env.ANTHROPIC_BASE_URL) {
+    return { ok: false, message: '--headroom cannot be combined with ANTHROPIC_BASE_URL; unset it first.' };
+  }
+  if (!env.ANTHROPIC_API_KEY) {
+    return {
+      ok: false,
+      message: '--headroom works only with an API key (ANTHROPIC_API_KEY); a subscription login is refused until the owner probe confirms the proxy keeps it working.',
+    };
+  }
+  const state = readHeadroomState();
+  if (!state || !isProcessAlive(state.pid)) {
+    return { ok: false, message: 'the Headroom proxy is not running; start it with omc headroom start.' };
+  }
+  return {
+    ok: true,
+    env: {
+      ANTHROPIC_BASE_URL: `http://${HEADROOM_HOST}:${state.port}`,
+      OMC_ALLOW_LOOPBACK_PROXY_PORT: String(state.port),
+      OMC_PROXY_TRANSPARENT: '1',
+    },
+    notice: 'Remote Control is unavailable while the session goes through the Headroom proxy.',
+  };
+}
+
 export function headroomCommand(): Command {
   const headroom = new Command('headroom')
     .description('Run the Headroom proxy for Claude Code sessions started with omc --headroom');

@@ -185,6 +185,8 @@ Options:
   --notify <bool>   Enable/disable CCNotifier events. false sets OMC_NOTIFY=0
                     and suppresses all stop/session-start/session-idle notifications.
                     Default: true
+  --headroom        Route this session through the local Headroom proxy (omc headroom start).
+                    Needs OMC_HEADROOM=1 and ANTHROPIC_API_KEY; disables Remote Control.
 
 Environment:
   OMC_NOTIFY=0              Suppress all notifications (set by --notify false)
