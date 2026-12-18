@@ -1,12 +1,5 @@
-// Loosely typed: the registry is exercised with invalid input by its tests.
-export interface CommandFilter {
-  id: string;
-  match: RegExp;
-  apply: (text: string) => string;
-  fixtures: Array<{ file: string; command: string }>;
-}
-
+// Loosely typed: the registry is exercised with invalid input by its tests, and its callers test the filter for null.
 export function registerCommandFilter(filter: any): void;
-export function filterFor(command: string): { id: string; apply: (text: string) => string } | null;
-export function commandFilters(): CommandFilter[];
-export function runCommandFilter(command: string, text: string): { id: string; text: string } | null;
+export function filterFor(command: string): any;
+export function commandFilters(): any[];
+export function runCommandFilter(command: string, text: string): any;

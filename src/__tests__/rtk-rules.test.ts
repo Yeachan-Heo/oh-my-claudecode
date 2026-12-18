@@ -117,7 +117,7 @@ describe('stage order of the rtk methods', () => {
       { source: 'user', file: 'rules.json' },
     );
     const out = applyCompressRules([rule0], { tool: 'Bash', command: 'x', text: 'noise\nabcdefgh\nkeep' });
-    expect(out.text).toBe('abcde\nkeep');
+    expect(out?.text).toBe('abcde\nkeep');
   });
 });
 
