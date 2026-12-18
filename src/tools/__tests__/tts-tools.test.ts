@@ -3,7 +3,7 @@
  * engine candidate and the guards around them. `fetch` is replaced by a stub, so no request leaves the test. The
  * local engine is a shell script set in OMC_VOICE_TTS_CMD. The keys used here are made-up values.
  */
-import { chmodSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync, existsSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -13,6 +13,7 @@ import { ttsTool } from '../tts/tool.js';
 
 let projectRoot = '';
 let engineDir = '';
+let configDir = '';
 
 vi.mock('../../lib/worktree-paths.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../lib/worktree-paths.js')>();
@@ -31,6 +32,7 @@ const ENV_KEYS = [
   'OMC_TTS_CHAIN',
   'XAI_API_KEY',
   'OMC_VOICE_TTS_CMD',
+  'CLAUDE_CONFIG_DIR',
 ];
 const KEY = 'tts-test-key-0123456789abcdef';
 const XAI_KEY = 'xai-test-key-0123456789abcdef';
@@ -90,6 +92,9 @@ afterAll(() => {
 beforeEach(() => {
   projectRoot = mkdtempSync(join(tmpdir(), 'omc-tts-tools-'));
   engineDir = mkdtempSync(join(tmpdir(), 'omc-tts-engine-'));
+  // An empty configuration directory: no voice section, so no persona, unless a test writes one.
+  configDir = mkdtempSync(join(tmpdir(), 'omc-tts-config-'));
+  process.env.CLAUDE_CONFIG_DIR = join(configDir, 'claude');
   // The routes under test are the OpenAI-compatible one alone unless a test names a chain.
   setEnv({ OMC_TTS_API_KEY: KEY, OMC_TTS_BASE_URL: BASE, OMC_TTS_MODEL: 'speech-model-1', OMC_TTS_CHAIN: 'openai' });
   fetchMock = vi.fn(async () => audioReply(Buffer.alloc(1000, 7)));
@@ -101,6 +106,7 @@ afterEach(() => {
   vi.unstubAllGlobals();
   rmSync(projectRoot, { recursive: true, force: true });
   rmSync(engineDir, { recursive: true, force: true });
+  rmSync(configDir, { recursive: true, force: true });
 });
 
 describe('tts: registration', () => {
@@ -342,5 +348,71 @@ describe('tts: candidate chain', () => {
     expect(result.isError).toBe(true);
     expect(textOf(result)).not.toContain(XAI_KEY);
     expect(textOf(result)).toContain('[redacted]');
+  });
+});
+
+/** Writes the voice section of .omc-config.json in the test configuration directory. */
+function writeVoiceSection(voice: unknown): void {
+  mkdirSync(join(configDir, 'claude'), { recursive: true });
+  writeFileSync(join(configDir, 'claude', '.omc-config.json'), JSON.stringify({ voice }));
+}
+
+const NARR = {
+  narr: { label: 'Narrator', provider: 'openai', providers: { openai: { voice: 'alloy' } } },
+};
+
+describe('tts: personas', () => {
+  it('sends the voice bound to the persona for the provider', async () => {
+    writeVoiceSection({ personas: NARR });
+    const result = await run({ text: 'hi', output_path: 'p.mp3', persona: 'narr' });
+    expect(result.isError).toBeUndefined();
+    expect(bodyOf(0)).toMatchObject({ voice: 'alloy' });
+  });
+
+  it('lets an explicit voice_id win over the persona voice', async () => {
+    writeVoiceSection({ personas: NARR });
+    await run({ text: 'hi', output_path: 'p.mp3', persona: 'narr', voice_id: 'echo' });
+    expect(bodyOf(0)).toMatchObject({ voice: 'echo' });
+  });
+
+  it('takes the model from the persona binding over OMC_TTS_MODEL', async () => {
+    writeVoiceSection({
+      personas: { narr: { label: 'Narrator', provider: 'openai', providers: { openai: { voice: 'alloy', model: 'narr-model' } } } },
+    });
+    await run({ text: 'hi', output_path: 'p.mp3', persona: 'narr' });
+    expect(bodyOf(0)).toMatchObject({ model: 'narr-model' });
+  });
+
+  it('uses voice.persona from the configuration when the call names no persona', async () => {
+    writeVoiceSection({ persona: 'narr', personas: NARR });
+    await run({ text: 'hi', output_path: 'p.mp3' });
+    expect(bodyOf(0)).toMatchObject({ voice: 'alloy' });
+  });
+
+  it('refuses an unknown persona before any request', async () => {
+    writeVoiceSection({ personas: NARR });
+    const result = await run({ text: 'hi', output_path: 'p.mp3', persona: 'nope' });
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toContain('nope');
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('refuses a persona whose providers entry is not an object', async () => {
+    writeVoiceSection({ personas: { bad: { label: 'Bad', provider: 'openai', providers: 'openai' } } });
+    const result = await run({ text: 'hi', output_path: 'p.mp3', persona: 'bad' });
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toContain('bad');
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('tries the persona provider first among the candidates, with its own voice', async () => {
+    process.env.OMC_TTS_CHAIN = 'openai,xai';
+    process.env.XAI_API_KEY = XAI_KEY;
+    writeVoiceSection({
+      personas: { rex: { label: 'Rex', provider: 'xai', providers: { xai: { voice: 'rex' } } } },
+    });
+    await run({ text: 'hi', output_path: 'p.mp3', persona: 'rex' });
+    expect(urls()[0]).toBe('https://api.x.ai/v1/tts');
+    expect(bodyOf(0)).toMatchObject({ voice_id: 'rex' });
   });
 });
