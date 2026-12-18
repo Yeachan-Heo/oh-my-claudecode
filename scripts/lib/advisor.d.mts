@@ -34,6 +34,17 @@ export function updateAdvisorState(
 ): AdvisorStateRecord;
 export function capBytes(text: string, maxBytes: number): string;
 export function appendInboxEntry(dir: string, entry: Record<string, unknown>): void;
+export interface AdvisorInboxEntry {
+  id: string;
+  at: string;
+  sessionId: string;
+  severity: string;
+  note: string;
+  read: boolean;
+  stopBlocked: boolean;
+}
+
+export function readAdvisorInbox(dir: string): AdvisorInboxEntry[];
 export function isRunDue(state: AdvisorStateRecord, now: number, config: AdvisorConfig): boolean;
 export function runInProgress(dir: string, now?: number): boolean;
 export function releaseRunLock(dir: string): void;

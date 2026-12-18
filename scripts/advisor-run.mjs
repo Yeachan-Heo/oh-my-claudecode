@@ -192,8 +192,6 @@ async function runReview(job, dir) {
       sessionId: job.sessionId,
       severity: verdict.severity,
       note: capBytes(maskSecrets(verdict.note), NOTE_MAX_BYTES),
-      read: false,
-      stopBlocked: false,
     });
   }
   updateAdvisorState(dir, (current) => ({

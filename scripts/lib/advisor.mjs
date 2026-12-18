@@ -2,8 +2,9 @@
  * The session advisor (OMC_ADVISOR=1). A detached `claude -p` run reads the increment of the main session transcript and
  * writes its verdict to an inbox; the next PostToolUse of that session shows a CORRECTION, and a blocker holds one Stop.
  *
- * Everything lives under <stateDir>/advisor/: state.json (counters, offset, last error), run.lock (one run at a time) and
- * inbox.jsonl (the verdicts). Nothing is created while the switch is off.
+ * Everything lives under <stateDir>/advisor/: state.json (counters, offset, last error), run.lock (one run at a time),
+ * inbox.jsonl (the verdicts, appended by the run only) and delivered.jsonl (which notes were shown or held a Stop, appended by
+ * the hooks only, so no file is rewritten by two writers). Nothing is created while the switch is off.
  */
 
 import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'fs';
@@ -27,6 +28,7 @@ export const VERDICTS = Object.freeze(['NO_CHANGE', 'CORRECTION']);
 const LOCK_FILE = 'run.lock';
 const STATE_FILE = 'state.json';
 const INBOX_FILE = 'inbox.jsonl';
+const DELIVERED_FILE = 'delivered.jsonl';
 
 const EMPTY_STATE = Object.freeze({
   toolsSinceRun: 0,
@@ -105,37 +107,63 @@ function readInbox(dir) {
   return entries;
 }
 
-function writeInbox(dir, entries) {
-  writeAtomic(join(dir, INBOX_FILE), entries.map((entry) => `${JSON.stringify(entry)}\n`).join(''));
+/** The keys of the deliveries so far: `note <id>` once a PostToolUse showed the note, `stop <id>` once a Stop was held by it. */
+function readDelivered(dir) {
+  let text;
+  try {
+    text = readFileSync(join(dir, DELIVERED_FILE), 'utf8');
+  } catch {
+    return new Set();
+  }
+  return new Set(text.split('\n').map((line) => line.trim()).filter(Boolean));
 }
 
-/** The session's unread notes, each shown once: returns their lines and marks them read, or null when there is none. */
+/** The inbox with the delivery flags: read (shown on a PostToolUse) and stopBlocked (held a Stop). */
+export function readAdvisorInbox(dir) {
+  const delivered = readDelivered(dir);
+  return readInbox(dir).map((entry) => ({
+    ...entry,
+    read: delivered.has(`note ${entry.id}`),
+    stopBlocked: delivered.has(`stop ${entry.id}`),
+  }));
+}
+
+/** Appends delivery keys; the inbox itself is never rewritten, so a run that appends a note cannot lose it. */
+function markDelivered(dir, keys) {
+  appendFileSync(join(dir, DELIVERED_FILE), keys.map((key) => `${key}\n`).join(''));
+}
+
+/** The session's notes not shown yet, each shown once: returns their lines and records them as shown, or null when there is none. */
 export function takeAdvisorNotes(stateDir, sessionId) {
   const dir = advisorDir(stateDir);
-  const entries = readInbox(dir);
+  const delivered = readDelivered(dir);
+  const keys = [];
   const lines = [];
-  for (const entry of entries) {
-    if (entry.read || entry.sessionId !== sessionId) continue;
-    entry.read = true;
+  for (const entry of readInbox(dir)) {
+    const key = `note ${entry.id}`;
+    if (delivered.has(key) || entry.sessionId !== sessionId) continue;
+    keys.push(key);
     lines.push(`[ADVISOR ${entry.severity}] ${capBytes(entry.note, NOTE_MAX_BYTES)}`);
   }
-  if (lines.length === 0) return null;
-  writeInbox(dir, entries);
+  if (keys.length === 0) return null;
+  markDelivered(dir, keys);
   return lines.join('\n');
 }
 
-/** The session's blocker notes, each holding one Stop: returns the Stop reason and marks them, or null when there is none. */
+/** The session's blockers not holding a Stop yet, each holding one: returns the Stop reason and records them, or null when there is none. */
 export function takeAdvisorStopBlock(stateDir, sessionId) {
   const dir = advisorDir(stateDir);
-  const entries = readInbox(dir);
+  const delivered = readDelivered(dir);
+  const keys = [];
   const lines = [];
-  for (const entry of entries) {
-    if (entry.severity !== 'blocker' || entry.stopBlocked || entry.sessionId !== sessionId) continue;
-    entry.stopBlocked = true;
+  for (const entry of readInbox(dir)) {
+    const key = `stop ${entry.id}`;
+    if (entry.severity !== 'blocker' || delivered.has(key) || entry.sessionId !== sessionId) continue;
+    keys.push(key);
     lines.push(`[ADVISOR blocker] ${capBytes(entry.note, NOTE_MAX_BYTES)}`);
   }
-  if (lines.length === 0) return null;
-  writeInbox(dir, entries);
+  if (keys.length === 0) return null;
+  markDelivered(dir, keys);
   return `${lines.join('\n')}\nAddress the review note before ending the turn.`;
 }
 

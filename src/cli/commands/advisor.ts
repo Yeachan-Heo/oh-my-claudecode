@@ -7,10 +7,10 @@
  */
 
 import { Command } from 'commander';
-import { existsSync, readFileSync } from 'fs';
+import { existsSync } from 'fs';
 import { join } from 'path';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
-import { advisorDir, advisorEnabled, readAdvisorState } from '../../../scripts/lib/advisor.mjs';
+import { advisorDir, advisorEnabled, readAdvisorInbox, readAdvisorState } from '../../../scripts/lib/advisor.mjs';
 
 export interface AdvisorNote {
   id?: string;
@@ -42,27 +42,13 @@ export interface AdvisorView {
 
 const RECENT_NOTES = 5;
 
-function readNotes(dir: string): AdvisorNote[] {
-  const path = join(dir, 'inbox.jsonl');
-  if (!existsSync(path)) return [];
-  const notes: AdvisorNote[] = [];
-  for (const line of readFileSync(path, 'utf8').split('\n')) {
-    if (!line.trim()) continue;
-    try {
-      notes.push(JSON.parse(line) as AdvisorNote);
-    } catch {
-      // A line that does not parse is not a note.
-    }
-  }
-  return notes;
-}
-
 export function readAdvisorView(cwd: string, env: NodeJS.ProcessEnv = process.env): AdvisorView {
   const dir = advisorDir(join(getOmcRoot(cwd), 'state'));
+  const present = existsSync(dir);
   return {
     enabled: advisorEnabled(env),
-    state: existsSync(dir) ? (readAdvisorState(dir) as AdvisorState) : null,
-    notes: existsSync(dir) ? readNotes(dir) : [],
+    state: present ? (readAdvisorState(dir) as AdvisorState) : null,
+    notes: present ? readAdvisorInbox(dir) : [],
   };
 }
 
