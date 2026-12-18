@@ -8,8 +8,12 @@ import {
   reconcileClaudeGoalSnapshot,
 } from '../goal-workflows/claude-goal-snapshot.js';
 import { getOmcRoot } from '../lib/worktree-paths.js';
+import { loadConfig } from '../config/loader.js';
+import { buildValidationPlan, type ValidationLane } from './validation-policy.js';
 // @ts-expect-error the finalize core is a standalone hook-safe JavaScript module
 import { gitHead, recordReview } from '../../scripts/lib/finalize-receipts.mjs';
+// @ts-expect-error the finalize core is a standalone hook-safe JavaScript module
+import { missingCommandReceipts } from '../../scripts/lib/finalize-verdict.mjs';
 
 export const ULTRAGOAL_DIR = '.omc/ultragoal';
 export const ULTRAGOAL_BRIEF = 'brief.md';
@@ -682,6 +686,23 @@ export async function startNextUltragoal(cwd: string, options: StartNextOptions 
   return { plan, goal: next, resumed: false, done: false };
 }
 
+// Lanes of the working tree against its base, or undefined when no base can be resolved (then every command counts).
+function checkpointLanes(cwd: string): ValidationLane[] | undefined {
+  try {
+    return buildValidationPlan(cwd, {}).lanes;
+  } catch {
+    return undefined;
+  }
+}
+
+function assertFinalizeReceipts(cwd: string): void {
+  const commands = loadConfig(cwd).finalize?.commands ?? [];
+  if (commands.length === 0) return;
+  const missing = missingCommandReceipts(cwd, getOmcRoot(cwd), commands, checkpointLanes(cwd)) as Array<{ reason: string }>;
+  if (missing.length === 0) return;
+  throw new UltragoalError(`Final completion needs finalize receipts for HEAD: ${missing.map((entry) => entry.reason).join('; ')}. Run omc finalize run.`);
+}
+
 export async function checkpointUltragoal(cwd: string, options: CheckpointOptions): Promise<UltragoalPlan> {
   const plan = await readUltragoalPlan(cwd, options.planId);
   const goal = plan.goals.find((candidate) => candidate.id === options.goalId);
@@ -771,6 +792,8 @@ export async function checkpointUltragoal(cwd: string, options: CheckpointOption
     }
     if (finalGateCheckpoint) goal.evidence = options.evidence;
   }
+  // With the finalize switch on, the final story completes only when its finalize commands have valid receipts for HEAD.
+  if (options.status === 'complete' && finalRunCheckpoint && process.env.OMC_FINALIZE === '1') assertFinalizeReceipts(cwd);
   const qualityGate = options.status === 'complete' && (aggregateCompletion !== undefined || finalGateCheckpoint)
     ? validateQualityGate(options.qualityGate)
     : undefined;
