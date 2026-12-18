@@ -942,21 +942,39 @@ export function resolveJevProfile(env, registryText, breakerOpen) {
 // The overlay of the chosen profile on the mode's variables (undefined when no profile is chosen). The shared breaker of the
 // primary is read at the scope of the primary endpoint and key, as the resolver script does.
 async function hookJevProfile($, env) {
-  if (!nonBlank(env.OMC_JEV_ENDPOINT_PROFILE) && !nonBlank(env.OMC_JEV_FALLBACK_PROFILE)) return undefined;
-  const explicit = String(env.OMC_ENDPOINT_PROFILES_FILE ?? '').trim();
-  const path = explicit || `${String(env.XDG_CONFIG_HOME ?? '').trim() || `${env.HOME}/.config`}/claude-omc/endpoints.jsonc`;
+  const primaryName = await $.env.get('OMC_JEV_ENDPOINT_PROFILE');
+  const fallbackName = await $.env.get('OMC_JEV_FALLBACK_PROFILE');
+  if (!nonBlank(primaryName) && !nonBlank(fallbackName)) return undefined;
+  // The variables the selection reads (the keys by slot, the registry file location); read only when a profile is named.
+  const profileEnv = {
+    ...env,
+    OMC_JEV_ENDPOINT_PROFILE: primaryName,
+    OMC_JEV_FALLBACK_PROFILE: fallbackName,
+    OMC_ENDPOINT_PROFILES_FILE: await $.env.get('OMC_ENDPOINT_PROFILES_FILE'),
+    XDG_CONFIG_HOME: await $.env.get('XDG_CONFIG_HOME'),
+    OMC_ENDPOINT_KEY_1: await $.env.get('OMC_ENDPOINT_KEY_1'),
+    OMC_ENDPOINT_KEY_2: await $.env.get('OMC_ENDPOINT_KEY_2'),
+    OMC_ENDPOINT_KEY_3: await $.env.get('OMC_ENDPOINT_KEY_3'),
+    OMC_ENDPOINT_KEY_4: await $.env.get('OMC_ENDPOINT_KEY_4'),
+    OMC_ENDPOINT_KEY_5: await $.env.get('OMC_ENDPOINT_KEY_5'),
+    OMC_ENDPOINT_KEY_6: await $.env.get('OMC_ENDPOINT_KEY_6'),
+    OMC_ENDPOINT_KEY_7: await $.env.get('OMC_ENDPOINT_KEY_7'),
+    OMC_ENDPOINT_KEY_8: await $.env.get('OMC_ENDPOINT_KEY_8'),
+  };
+  const explicit = String(profileEnv.OMC_ENDPOINT_PROFILES_FILE ?? '').trim();
+  const path = explicit || `${String(profileEnv.XDG_CONFIG_HOME ?? '').trim() || `${env.HOME}/.config`}/claude-omc/endpoints.jsonc`;
   let text;
   try {
     text = String(await $.fs.read(path));
   } catch {
     text = undefined;
   }
-  let chosen = resolveJevProfile(env, text, false);
-  if (nonBlank(env.OMC_JEV_FALLBACK_PROFILE)) {
-    const home = env.OS === 'Windows_NT' ? env.USERPROFILE || env.HOME : env.HOME;
-    const primaryEnv = { ...env, OMC_JEV_ENDPOINT: chosen.endpoint, TYPESAFE_API_KEY: chosen.key ?? '' };
+  let chosen = resolveJevProfile(profileEnv, text, false);
+  if (nonBlank(fallbackName)) {
+    const home = profileEnv.OS === 'Windows_NT' ? profileEnv.USERPROFILE || profileEnv.HOME : profileEnv.HOME;
+    const primaryEnv = { ...profileEnv, OMC_JEV_ENDPOINT: chosen.endpoint, TYPESAFE_API_KEY: chosen.key ?? '' };
     const shared = await sharedSettings(primaryEnv, chosen.endpoint, home);
-    if (await readSharedBreaker($, shared, Date.now())) chosen = resolveJevProfile(env, text, true);
+    if (await readSharedBreaker($, shared, Date.now())) chosen = resolveJevProfile(profileEnv, text, true);
   }
   if (!chosen.profile) return undefined;
   return { OMC_JEV_ENDPOINT: chosen.endpoint, OMC_JEV_MODEL: chosen.model, TYPESAFE_API_KEY: chosen.key ?? '' };
@@ -968,18 +986,6 @@ export async function readConfig($) {
     TYPESAFE_API_KEY: await $.env.get('TYPESAFE_API_KEY'),
     OMC_JEV_ENDPOINT: await $.env.get('OMC_JEV_ENDPOINT'),
     OMC_JEV_MODEL: await $.env.get('OMC_JEV_MODEL'),
-    OMC_JEV_ENDPOINT_PROFILE: await $.env.get('OMC_JEV_ENDPOINT_PROFILE'),
-    OMC_JEV_FALLBACK_PROFILE: await $.env.get('OMC_JEV_FALLBACK_PROFILE'),
-    OMC_ENDPOINT_PROFILES_FILE: await $.env.get('OMC_ENDPOINT_PROFILES_FILE'),
-    OMC_ENDPOINT_KEY_1: await $.env.get('OMC_ENDPOINT_KEY_1'),
-    OMC_ENDPOINT_KEY_2: await $.env.get('OMC_ENDPOINT_KEY_2'),
-    OMC_ENDPOINT_KEY_3: await $.env.get('OMC_ENDPOINT_KEY_3'),
-    OMC_ENDPOINT_KEY_4: await $.env.get('OMC_ENDPOINT_KEY_4'),
-    OMC_ENDPOINT_KEY_5: await $.env.get('OMC_ENDPOINT_KEY_5'),
-    OMC_ENDPOINT_KEY_6: await $.env.get('OMC_ENDPOINT_KEY_6'),
-    OMC_ENDPOINT_KEY_7: await $.env.get('OMC_ENDPOINT_KEY_7'),
-    OMC_ENDPOINT_KEY_8: await $.env.get('OMC_ENDPOINT_KEY_8'),
-    XDG_CONFIG_HOME: await $.env.get('XDG_CONFIG_HOME'),
     OMC_JEV_LOG_DIR: await $.env.get('OMC_JEV_LOG_DIR'),
     OMC_JEV_MAX_REQUESTS: await $.env.get('OMC_JEV_MAX_REQUESTS'),
     OMC_JEV_EXCERPT_CHARS_COMPACTION: await $.env.get('OMC_JEV_EXCERPT_CHARS_COMPACTION'),

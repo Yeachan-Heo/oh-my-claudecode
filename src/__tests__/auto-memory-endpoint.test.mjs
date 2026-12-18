@@ -85,7 +85,7 @@ function endpoint(options = {}) {
       res.end(JSON.stringify({ choices: [{ message: { content } }], model: 'm1' }));
     });
   });
-  return new Promise((resolve) => srv.listen(0, '127.0.0.1', () => resolve({ port: srv.address().port, hits, close: () => new Promise((done) => srv.close(done)) })));
+  return new Promise((resolve) => srv.listen(0, 'localhost', () => resolve({ port: srv.address().port, hits, close: () => new Promise((done) => srv.close(done)) })));
 }
 
 function profilesFile(box, profile) {
@@ -125,7 +125,7 @@ describe('auto memory with the endpoint backend', () => {
     for (const sid of ['s1', 's2', 's3']) writeSession(box, sid, 20 * HOUR);
     const srv = await endpoint();
     try {
-      const file = profilesFile(box, { baseUrl: `http://127.0.0.1:${srv.port}/v1`, model: 'm1', keySlots: [1], batchSize: 2 });
+      const file = profilesFile(box, { baseUrl: `http://localhost:${srv.port}/v1`, model: 'm1', keySlots: [1], batchSize: 2 });
       const result = await rebuild(box, [], { OMC_BACKGROUND_BACKEND: 'endpoint', OMC_ENDPOINT_PROFILES_FILE: file });
       expect(result.status).toBe(0);
       expect(extractRequests(srv)).toHaveLength(2);
@@ -144,7 +144,7 @@ describe('auto memory with the endpoint backend', () => {
     writeSession(box, 'leak', 20 * HOUR, 'The token is sk-ant-abc123def456 in the config.');
     const srv = await endpoint();
     try {
-      const file = profilesFile(box, { baseUrl: `http://127.0.0.1:${srv.port}/v1`, model: 'm1', keySlots: [1] });
+      const file = profilesFile(box, { baseUrl: `http://localhost:${srv.port}/v1`, model: 'm1', keySlots: [1] });
       expect((await rebuild(box, [], { OMC_BACKGROUND_BACKEND: 'endpoint', OMC_ENDPOINT_PROFILES_FILE: file })).status).toBe(0);
       expect(srv.hits.some((hit) => hit.raw.includes('abc123def456'))).toBe(false);
       expect(existsSync(join(storeOf(box), 'raw', 'leak.md'))).toBe(true);
@@ -172,7 +172,7 @@ describe('auto memory with the endpoint backend', () => {
     writeSession(box, 'busy', 20 * HOUR);
     const srv = await endpoint({ status: 429 });
     try {
-      const file = profilesFile(box, { baseUrl: `http://127.0.0.1:${srv.port}/v1`, model: 'm1', keySlots: [1] });
+      const file = profilesFile(box, { baseUrl: `http://localhost:${srv.port}/v1`, model: 'm1', keySlots: [1] });
       expect((await rebuild(box, [], { OMC_BACKGROUND_BACKEND: 'endpoint', OMC_ENDPOINT_PROFILES_FILE: file })).status).toBe(0);
       const jobs = JSON.parse(readFileSync(join(storeOf(box), 'jobs.json'), 'utf8'));
       expect(jobs.busy.state).toBe('pending');
@@ -197,7 +197,7 @@ describe('auto memory with the endpoint backend', () => {
     writeSession(box, 'claude-only', 20 * HOUR);
     const srv = await endpoint();
     try {
-      const file = profilesFile(box, { baseUrl: `http://127.0.0.1:${srv.port}/v1`, model: 'm1', keySlots: [1], batchSize: 2 });
+      const file = profilesFile(box, { baseUrl: `http://localhost:${srv.port}/v1`, model: 'm1', keySlots: [1], batchSize: 2 });
       expect((await rebuild(box, [], { OMC_ENDPOINT_PROFILES_FILE: file })).status).toBe(0);
       expect(srv.hits).toHaveLength(0);
       const calls = readFileSync(box.log, 'utf8').trim().split('\n');

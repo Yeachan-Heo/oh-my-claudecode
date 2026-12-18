@@ -30,7 +30,7 @@ function server(respond) {
     });
   });
   return new Promise((resolve) => {
-    srv.listen(0, '127.0.0.1', () => resolve({
+    srv.listen(0, 'localhost', () => resolve({
       port: srv.address().port,
       hits,
       close: () => new Promise((done) => srv.close(done)),
@@ -50,8 +50,8 @@ function registryOf(port, main = {}, fallback = {}) {
     primary: 'main',
     fallback: 'fallback',
     profiles: {
-      main: { baseUrl: `http://127.0.0.1:${port}/v1`, model: 'm-main', keySlots: [1], ...main },
-      fallback: { baseUrl: `http://127.0.0.1:${port}/fb/v1`, model: 'm-fb', ...fallback },
+      main: { baseUrl: `http://localhost:${port}/v1`, model: 'm-main', keySlots: [1], ...main },
+      fallback: { baseUrl: `http://localhost:${port}/fb/v1`, model: 'm-fb', ...fallback },
     },
   }));
 }
@@ -135,7 +135,7 @@ describe('chat client: failover and holds', () => {
     });
     const now = { t: 1 };
     try {
-      await expect(complete(callOf(srv.port, KEYS, now, b.hold, { fallback: { baseUrl: `http://127.0.0.1:${srv.port}/v1` } }))).rejects.toMatchObject({ kind: 'retriable' });
+      await expect(complete(callOf(srv.port, KEYS, now, b.hold, { fallback: { baseUrl: `http://localhost:${srv.port}/v1` } }))).rejects.toMatchObject({ kind: 'retriable' });
       expect(srv.hits.map((hit) => hit.url)).toEqual(['/v1/chat/completions']);
     } finally {
       await srv.close();
@@ -150,7 +150,7 @@ describe('chat client: failover and holds', () => {
     });
     const now = { t: 1 };
     try {
-      await expect(complete(callOf(srv.port, KEYS, now, b.hold, { fallback: { baseUrl: `http://127.0.0.1:${srv.port}/fb/v1` } }))).rejects.toMatchObject({ kind: 'fatal' });
+      await expect(complete(callOf(srv.port, KEYS, now, b.hold, { fallback: { baseUrl: `http://localhost:${srv.port}/fb/v1` } }))).rejects.toMatchObject({ kind: 'fatal' });
       const body = srv.hits[0].body;
       expect(body).toMatchObject({ model: 'm-main', stream: false, messages: MESSAGES });
     } finally {
@@ -163,9 +163,9 @@ describe('chat client: failover and holds', () => {
     const srv = await server((entry, res) => reply(res, 429, { error: 'busy' }, { 'retry-after': '60' }));
     const now = { t: 1_000 };
     try {
-      await expect(complete(callOf(srv.port, KEYS, now, b.hold, { fallback: { baseUrl: `http://127.0.0.1:${srv.port}/fb/v1` } }))).rejects.toMatchObject({ kind: 'exhausted' });
+      await expect(complete(callOf(srv.port, KEYS, now, b.hold, { fallback: { baseUrl: `http://localhost:${srv.port}/fb/v1` } }))).rejects.toMatchObject({ kind: 'exhausted' });
       const before = srv.hits.length;
-      const again = await complete(callOf(srv.port, KEYS, now, b.hold, { fallback: { baseUrl: `http://127.0.0.1:${srv.port}/fb/v1` } })).catch((error) => error);
+      const again = await complete(callOf(srv.port, KEYS, now, b.hold, { fallback: { baseUrl: `http://localhost:${srv.port}/fb/v1` } })).catch((error) => error);
       expect(again.kind).toBe('exhausted');
       expect(again.retryAt).toBe(1_000 + 60_000);
       expect(srv.hits.length).toBe(before);
@@ -178,7 +178,7 @@ describe('chat client: failover and holds', () => {
     const registry = parseEndpointRegistry(JSON.stringify({
       profiles: {
         host: { preset: 'openrouter', model: ['a', 'b', 'c'], reasoningEffort: 'low' },
-        local: { preset: 'openrouter', model: ['a', 'b', 'c'], baseUrl: 'http://127.0.0.1:9/v1' },
+        local: { preset: 'openrouter', model: ['a', 'b', 'c'], baseUrl: 'http://localhost:9/v1' },
       },
     }));
     expect(requestBodyOf(registry.profiles.host, MESSAGES)).toMatchObject({ model: 'a', models: ['b', 'c'], reasoning_effort: 'low', stream: false });
@@ -190,7 +190,7 @@ describe('chat client: failover and holds', () => {
     const srv = await server((entry, res) => reply(res, 200, answer('OK')));
     const now = { t: 1 };
     try {
-      const registry = parseEndpointRegistry(JSON.stringify({ primary: 'p', profiles: { p: { preset: 'openrouter', baseUrl: `http://127.0.0.1:${srv.port}/v1`, model: 'a' } } }));
+      const registry = parseEndpointRegistry(JSON.stringify({ primary: 'p', profiles: { p: { preset: 'openrouter', baseUrl: `http://localhost:${srv.port}/v1`, model: 'a' } } }));
       await complete({ pool: poolOf(registry), messages: MESSAGES, env: KEYS, holdFile: b.hold, now: () => now.t, timeoutMs: 5000 });
       expect(srv.hits[0].headers['x-title']).toBeTruthy();
       expect(srv.hits[0].headers['http-referer']).toBeTruthy();
