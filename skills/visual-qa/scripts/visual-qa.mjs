@@ -15,7 +15,27 @@ const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0
 const CHANNELS = { 0: 1, 2: 3, 4: 2, 6: 4 };
 const GRID = 8;
 const TOP_HOTSPOTS = 5;
-const USAGE = 'usage: visual-qa.mjs image-diff <a.png> <b.png> [--threshold N] [--json]';
+const IMAGE_DIFF_USAGE = 'usage: visual-qa.mjs image-diff <a.png> <b.png> [--threshold N] [--json]';
+const TUI_CHECK_USAGE = 'usage: visual-qa.mjs tui-check <terminal.txt> [--cols N] [--json]';
+const FRAME_CHARS = new Set(['│', '┃', '║']);
+const REPLACEMENT_CHAR = '\uFFFD';
+// East Asian Wide and Fullwidth ranges, plus emoji blocks: two terminal cells each.
+const WIDE_RANGES = [
+  [0x1100, 0x115f],
+  [0x2e80, 0x303e],
+  [0x3041, 0x33ff],
+  [0x3400, 0x4dbf],
+  [0x4e00, 0x9fff],
+  [0xa000, 0xa4cf],
+  [0xac00, 0xd7a3],
+  [0xf900, 0xfaff],
+  [0xfe30, 0xfe4f],
+  [0xff00, 0xff60],
+  [0xffe0, 0xffe6],
+  [0x1f300, 0x1f64f],
+  [0x1f900, 0x1f9ff],
+  [0x20000, 0x3fffd],
+];
 
 class UsageError extends Error {}
 class InputError extends Error {}
@@ -233,19 +253,78 @@ function parseArgs(argv, valueOptions) {
 
 function imageDiffCommand(argv) {
   const { positional, options } = parseArgs(argv, ['--threshold']);
-  if (positional.length !== 2) throw new UsageError(USAGE);
+  if (positional.length !== 2) throw new UsageError(IMAGE_DIFF_USAGE);
   const report = compareImages(loadPng(positional[0]), loadPng(positional[1]), options.threshold);
   process.stdout.write(options.json ? `${JSON.stringify(report)}\n` : formatDiff(report));
   return report.dimensionsMatch && report.diffPixels === 0 ? 0 : 1;
 }
 
-const COMMANDS = new Map([['image-diff', imageDiffCommand]]);
+// Terminal cell width: 0 for combining marks, 2 for wide characters, 1 otherwise.
+function cellWidth(codePoint) {
+  if (codePoint >= 0x300 && codePoint <= 0x36f) return 0;
+  return WIDE_RANGES.some(([low, high]) => codePoint >= low && codePoint <= high) ? 2 : 1;
+}
+
+// Width of one line in terminal cells, and the starting cell of every frame character on it.
+function scanLine(line) {
+  let width = 0;
+  const frame = new Set();
+  for (const char of line) {
+    if (FRAME_CHARS.has(char)) frame.add(width);
+    width += cellWidth(char.codePointAt(0));
+  }
+  return { width, frame };
+}
+
+// Heuristic checks for a saved TUI pane. A frame column that was present on the previous line and is
+// missing on a framed line is reported once per line as a misaligned border.
+function tuiFindings(text, cols) {
+  const findings = [];
+  let previous = new Set();
+  text.split('\n').forEach((raw, index) => {
+    const line = raw.endsWith('\r') ? raw.slice(0, -1) : raw;
+    const number = index + 1;
+    const { width, frame } = scanLine(line);
+    if (cols !== null && width > cols) findings.push({ line: number, rule: 'overflow' });
+    if (line.includes(REPLACEMENT_CHAR)) findings.push({ line: number, rule: 'replacement-char' });
+    if (previous.size > 0 && frame.size > 0 && [...previous].some((column) => !frame.has(column))) {
+      findings.push({ line: number, rule: 'border-misaligned' });
+    }
+    previous = frame;
+  });
+  return findings;
+}
+
+function tuiCheckCommand(argv) {
+  const { positional, options } = parseArgs(argv, ['--cols']);
+  if (positional.length !== 1) throw new UsageError(TUI_CHECK_USAGE);
+  let text;
+  try {
+    text = readFileSync(positional[0], 'utf-8');
+  } catch (error) {
+    throw new InputError(`${positional[0]}: ${error.code ?? error.message}`);
+  }
+  const findings = tuiFindings(text, options.cols);
+  if (options.json) {
+    process.stdout.write(`${JSON.stringify({ findings })}\n`);
+  } else if (findings.length === 0) {
+    process.stdout.write('no findings\n');
+  } else {
+    findings.forEach((finding) => process.stdout.write(`line ${finding.line}: ${finding.rule}\n`));
+  }
+  return findings.length === 0 ? 0 : 1;
+}
+
+const COMMANDS = new Map([
+  ['image-diff', imageDiffCommand],
+  ['tui-check', tuiCheckCommand],
+]);
 
 function main(argv) {
   const [command, ...rest] = argv;
   try {
     const run = COMMANDS.get(command);
-    if (!run) throw new UsageError(USAGE);
+    if (!run) throw new UsageError(`${IMAGE_DIFF_USAGE}\n${TUI_CHECK_USAGE}`);
     return run(rest);
   } catch (error) {
     if (error instanceof UsageError || error instanceof InputError) {
