@@ -50,6 +50,7 @@ const EXPECTED_LINUX: Record<string, number> = {
   PreCompact: 1,
   Stop: 7,
   SessionEnd: 1,
+  ConfigChange: 2,
 };
 
 const EXPECTED_WINDOWS: Record<string, number> = {
@@ -64,6 +65,7 @@ const EXPECTED_WINDOWS: Record<string, number> = {
   PreCompact: 1,
   Stop: 9,
   SessionEnd: 1,
+  ConfigChange: 3,
 };
 
 // Mirrors the branch order of run.cjs main (Worker, SessionEnd, spawned child). Keep in sync with run.cjs.
