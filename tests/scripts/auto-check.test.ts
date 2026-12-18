@@ -41,9 +41,18 @@ function sandbox(autoCheck?: unknown): Sandbox {
   return sb;
 }
 
+interface HookOutput {
+  continue?: boolean;
+  suppressOutput?: boolean;
+  systemMessage?: string;
+  decision?: string;
+  reason?: string;
+  hookSpecificOutput?: { hookEventName?: string; additionalContext?: string };
+}
+
 interface HookRun {
   status: number | null;
-  json: Record<string, any> | undefined;
+  json: HookOutput | undefined;
   additionalContext: string;
   reason: string;
   decision: string | undefined;
@@ -66,7 +75,7 @@ function runHook(sb: Sandbox, args: string[], payload: Record<string, unknown>, 
   });
   if (result.status === null) throw new Error(`auto-check did not exit: ${result.error?.message ?? result.signal}`);
   const stdout = result.stdout.trim();
-  const json = stdout ? JSON.parse(stdout) as Record<string, any> : undefined;
+  const json = stdout ? JSON.parse(stdout) as HookOutput : undefined;
   return {
     status: result.status,
     json,
