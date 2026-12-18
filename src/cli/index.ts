@@ -1318,12 +1318,14 @@ hookIntegrityCmd
   .command('verify')
   .description('Compare every hook script with its baseline (exit 1 when one is tampered)')
   .option('--json', 'Output as JSON')
+  .option('--root <path>', 'Hook directory to check, e.g. ~/.claude/hooks for a standalone install (default: the plugin root)')
   .addHelpText('after', `
 Examples:
   $ omc hook-integrity verify
-  $ omc hook-integrity verify --json`)
+  $ omc hook-integrity verify --json
+  $ omc hook-integrity verify --root ~/.claude/hooks`)
   .action(async (options) => {
-    const exitCode = await hookIntegrityVerifyCommand({ json: options.json === true });
+    const exitCode = await hookIntegrityVerifyCommand({ json: options.json === true, root: options.root });
     process.exit(exitCode);
   });
 

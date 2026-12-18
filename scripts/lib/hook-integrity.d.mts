@@ -21,7 +21,7 @@ export interface HookIntegrityEntry {
 export function hookIntegrityMode(env?: NodeJS.ProcessEnv): 'warn' | 'enforce' | null;
 export function listHookFiles(pluginRoot: string): HookFile[];
 export function readBaseline(stateRoot: string, pluginRoot: string): HookBaseline | null;
-export function storeBaseline(pluginRoot: string, stateRoot: string, rels?: string[]): string;
+export function storeBaseline(pluginRoot: string, stateRoot: string, rels?: string[], version?: string): string;
 export function ensureBaseline(pluginRoot: string, stateRoot: string): { stored: boolean };
 export function checkFile(pluginRoot: string, rel: string, stateRoot: string): HookIntegrityState;
 export function verifyHookIntegrity(pluginRoot: string, stateRoot: string): HookIntegrityEntry[];

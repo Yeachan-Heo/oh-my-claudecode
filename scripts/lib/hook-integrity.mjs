@@ -82,10 +82,15 @@ function baselinePath(stateRoot, pluginRoot) {
 }
 
 /**
- * Stores the baseline of a plugin root: the hash of every file in `rels` (default: listHookFiles) that exists now. The file is
- * written atomically and then set to 0444.
+ * Stores the baseline of a plugin root: the hash of every file in `rels` (default: listHookFiles) that exists now. `version`
+ * defaults to the version of the plugin manifest. The file is written atomically and then set to 0444.
  */
-export function storeBaseline(pluginRoot, stateRoot, rels = listHookFiles(pluginRoot).map((entry) => entry.rel)) {
+export function storeBaseline(
+  pluginRoot,
+  stateRoot,
+  rels = listHookFiles(pluginRoot).map((entry) => entry.rel),
+  version = pluginVersion(pluginRoot),
+) {
   const real = realpathSync(pluginRoot);
   const files = {};
   for (const rel of rels) {
@@ -93,7 +98,7 @@ export function storeBaseline(pluginRoot, stateRoot, rels = listHookFiles(plugin
     if (existsSync(abs)) files[rel] = sha256(readFileSync(abs));
   }
   const file = baselinePath(stateRoot, pluginRoot);
-  atomicWriteFileSync(file, `${JSON.stringify({ version: pluginVersion(pluginRoot), files }, null, 2)}\n`);
+  atomicWriteFileSync(file, `${JSON.stringify({ version, files }, null, 2)}\n`);
   chmodSync(file, 0o444);
   return file;
 }
@@ -119,10 +124,13 @@ export function checkFile(pluginRoot, rel, stateRoot) {
 /**
  * Every hook script of the plugin root against its baseline, sorted by path: [{ rel, state }]. A script with no baseline is
  * NoBaseline; a baseline entry with no script in hooks.json is OrphanedHash; a listed script missing on disk is NotInstalled.
+ * A directory without hooks.json (a standalone install) lists the files its baseline names.
  */
 export function verifyHookIntegrity(pluginRoot, stateRoot) {
-  const listed = listHookFiles(pluginRoot).map((entry) => entry.rel);
   const baseline = readBaseline(stateRoot, pluginRoot);
+  const listed = existsSync(join(pluginRoot, 'hooks', 'hooks.json'))
+    ? listHookFiles(pluginRoot).map((entry) => entry.rel)
+    : Object.keys(baseline?.files ?? {});
   const orphaned = Object.keys(baseline?.files ?? {}).filter((rel) => !listed.includes(rel));
   return [...new Set([...listed, ...orphaned])].sort().map((rel) => ({
     rel,

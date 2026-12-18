@@ -88,9 +88,9 @@ With `OMC_HOOK_INTEGRITY` set to `warn` or `enforce` (any other value leaves the
 
 The model cannot write the baseline directory while the check is on: a write tool call or a Bash command that targets it is refused.
 
-`omc hook-integrity verify [--json]` prints `PASS`, `FAIL`, `WARN` or `SKIP` for each script and exits 1 when one is tampered. `omc hook-integrity store` replaces the baseline; use it after a deliberate change of a script within the same version.
+`omc hook-integrity verify [--json] [--root <dir>]` prints `PASS`, `FAIL`, `WARN` or `SKIP` for each script and exits 1 when one is tampered. `omc hook-integrity store` replaces the baseline; use it after a deliberate change of a script within the same version.
 
-Limits: the check protects a script changed after the first start of a version. It does not stop a malicious package, nor a process that also rewrites the baseline outside a session. It does not cover hooks of a standalone install (`~/.claude/hooks`), which have no `hooks.json`.
+Limits: the check protects a script changed after the first start of a version. It does not stop a malicious package, nor a process that also rewrites the baseline outside a session. A standalone install (`~/.claude/hooks`) has no `hooks.json`. With the switch on, the installer stores a baseline of the files it copies there, and `omc hook-integrity verify --root ~/.claude/hooks` checks them against that baseline. Those hooks do not go through `scripts/run.cjs`, so a tampered standalone hook is reported but not blocked. The baseline is stored for the state root of the directory the installer runs in, so verify must run from the same directory.
 
 ## Disabling Hooks
 
