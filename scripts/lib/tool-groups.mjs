@@ -32,6 +32,7 @@ const DISABLE_TOOLS_GROUP_MAP = {
   'research': 'research',
   'ssh': 'ssh',
   'image': 'image',
+  'media': 'media',
 };
 
 // Groups that are off until OMC_ENABLE_TOOLS names them.
