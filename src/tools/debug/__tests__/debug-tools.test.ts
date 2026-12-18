@@ -144,6 +144,7 @@ beforeAll(() => {
   writeFileSync(fakePath, FAKE_ADAPTER);
   writeFileSync(join(project, 'prog.py'), 'print(1 + 1)\n');
   writeFileSync(join(project, 'noisy.py'), 'print(1)\n');
+  writeFileSync(join(project, 'prog.js'), 'console.log(1 + 1)\n');
   mkdirSync(join(project, 'pkg'), { recursive: true });
   // The user file may define any adapter; the fake is started with the Node that runs the tests.
   writeFileSync(
@@ -222,6 +223,12 @@ describe('debug tool lifecycle', () => {
     expect(continued.isError).toBeFalsy();
     expect(text(continued)).toContain('timedOut: true');
     expect(Date.now() - started).toBeGreaterThanOrEqual(4_000);
+    const scoped = await call({ action: 'scopes' });
+    expect(scoped.isError).toBe(true);
+    expect(text(scoped)).toContain('No active stack frame. Run stack_trace first or supply frame_id.');
+    const variables = await call({ action: 'variables' });
+    expect(variables.isError).toBe(true);
+    expect(text(variables)).toContain('variables requires variable_ref or scope_id');
     await call({ action: 'terminate' });
   }, 30_000);
 
