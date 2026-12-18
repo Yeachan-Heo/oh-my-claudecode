@@ -12,6 +12,8 @@
  */
 
 import { z } from 'zod';
+import { resolve } from 'path';
+import { pathToFileURL } from 'url';
 import {
   lspClientManager,
   getAllServers,
@@ -25,7 +27,14 @@ import {
   formatWorkspaceEdit,
   countEdits
 } from './lsp/index.js';
-import type { LspClient, WorkspaceEdit } from './lsp/index.js';
+import type {
+  Diagnostic,
+  DocumentSymbol,
+  LspClient,
+  Range,
+  SymbolInformation,
+  WorkspaceEdit
+} from './lsp/index.js';
 import { applyWorkspaceEdit, lspApplyEnabled } from './lsp/apply-edit.js';
 import { runDirectoryDiagnostics } from './diagnostics/index.js';
 import { ToolDefinition } from './types.js';
@@ -98,6 +107,21 @@ async function applyEditToDisk(client: LspClient, edit: WorkspaceEdit): Promise<
   }
   const list = applied.files.map((filePath) => `  ${filePath}`).join('\n');
   return `applied ${applied.files.length} file(s), ${applied.edits} edit(s)${list ? `:\n${list}` : ''}`;
+}
+
+interface NamedRange {
+  name: string;
+  range: Range;
+}
+
+/** Every symbol in the outline, nested children included. */
+function flattenSymbols(symbols: Array<DocumentSymbol | SymbolInformation>): NamedRange[] {
+  return symbols.flatMap((symbol): NamedRange[] => {
+    if ('location' in symbol) {
+      return [{ name: symbol.name, range: symbol.location.range }];
+    }
+    return [{ name: symbol.name, range: symbol.range }, ...flattenSymbols(symbol.children ?? [])];
+  });
 }
 
 /**
@@ -375,6 +399,68 @@ export const lspRenameTool: ToolDefinition<{
 };
 
 /**
+ * LSP Replace Symbol Tool - Replace the full range of one named symbol and write the file
+ */
+export const lspReplaceSymbolTool: ToolDefinition<{
+  file: z.ZodString;
+  symbol: z.ZodString;
+  new_body: z.ZodString;
+}> = {
+  name: 'lsp_replace_symbol',
+  description: 'Replace the full range of one named symbol (declaration included) with new_body and write the file. Requires OMC_LSP_APPLY=1. Fails unless exactly one symbol in the file has that name. Returns diagnostics for the file after the write.',
+  annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
+  schema: {
+    file: z.string().describe('Path to the source file'),
+    symbol: z.string().min(1).describe('Exact name of the symbol; must match exactly one symbol in the file'),
+    new_body: z.string().describe('Replacement text for the symbol range, including its declaration')
+  },
+  handler: async (args) => {
+    const { file, symbol, new_body } = args;
+    if (!lspApplyEnabled()) {
+      return {
+        isError: true as const,
+        content: [{
+          type: 'text' as const,
+          text: 'lsp_replace_symbol is disabled. Set OMC_LSP_APPLY=1 to let LSP tools write edits to disk.'
+        }]
+      };
+    }
+    return withLspClient(file, 'replace symbol', async (client) => {
+      const outline = flattenSymbols((await client!.documentSymbols(file)) ?? []);
+      const matches = outline.filter((candidate) => candidate.name === symbol);
+      if (matches.length === 0) {
+        const names = [...new Set(outline.map((candidate) => candidate.name))].slice(0, 50);
+        throw new Error(`symbol "${symbol}" not found in ${file}. Symbols: ${names.join(', ') || 'none'}`);
+      }
+      if (matches.length > 1) {
+        const lines = matches.map((candidate) => candidate.range.start.line + 1).join(', ');
+        throw new Error(`symbol "${symbol}" matches ${matches.length} symbols in ${file} (lines ${lines}); the name must be unique`);
+      }
+
+      const edit: WorkspaceEdit = {
+        changes: {
+          [pathToFileURL(resolve(file)).href]: [{ range: matches[0].range, newText: new_body }]
+        }
+      };
+      const summary = await applyEditToDisk(client!, edit);
+
+      await client!.openDocument(file);
+      let diagnostics: Diagnostic[];
+      if (client!.supportsPullDiagnostics) {
+        diagnostics = await client!.pullDiagnostics(file);
+      } else {
+        await client!.waitForDiagnostics(file, 30_000);
+        diagnostics = client!.getDiagnostics(file);
+      }
+      if (diagnostics.length === 0) {
+        return `${summary}\n\nNo diagnostics in ${file}`;
+      }
+      return `${summary}\n\nFound ${diagnostics.length} diagnostic(s):\n\n${formatDiagnostics(diagnostics, file)}`;
+    });
+  }
+};
+
+/**
  * LSP Code Actions Tool - Get available refactoring and quick-fix actions
  */
 export const lspCodeActionsTool: ToolDefinition<{
@@ -524,5 +610,7 @@ export const lspTools = [
   lspPrepareRenameTool,
   lspRenameTool,
   lspCodeActionsTool,
-  lspCodeActionResolveTool
+  lspCodeActionResolveTool,
+  // Registered only when writes are switched on, so the default tool list is unchanged.
+  ...(lspApplyEnabled() ? [lspReplaceSymbolTool] : [])
 ];
