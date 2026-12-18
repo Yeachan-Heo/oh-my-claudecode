@@ -2,7 +2,7 @@
  * generate_music: a song from a prompt or a composition plan, streamed by Letta Cloud into a MP3 file in the project. It is
  * registered only with the `music` group (OMC_ENABLE_TOOLS, see tools/opt-in-tools.ts). The call is synchronous: the reply
  * comes when the file is written, and the audio never goes into the model context. The request follows the music-generation
- * skill of letta-code (docs/CREDITS.md holds the notice).
+ * skill of letta-code (src/skills/builtin/shared/music-generation/SKILL.md, MIT; the notice is in docs/CREDITS.md).
  */
 
 import { extname } from 'node:path';

@@ -57,3 +57,8 @@ are summarized once per upstream source here rather than file-by-file.
 | `src/features/watch-pr/policy.ts` | mechanism | pstack watch-pr | gate ordering, mergeability-unknown wait, no-checks confirmation window; pure reimplementation |
 | `src/features/verification-ledger/ledger.ts` | mechanism | pstack orch ledger | verdict vocabulary, append-only TSV shape, formula-cell guard |
 | `scripts/check-omc-playbooks.mjs` | mechanism | pstack check-playbooks | extends/anchor validation for project playbook extensions |
+| `skills/media-gen/references/speech.md` | text | letta-code `speech-generation` skill, MIT, Copyright (c) 2024 ElevenLabs (its `LICENSE`) | adapted wording: models, premade voices, delivery cues, errors |
+| `skills/media-gen/references/music.md` | text | letta-code `music-generation` skill, MIT, Copyright (c) 2024 ElevenLabs (its `LICENSE`) | adapted wording: prompting, composition plan limits, errors |
+| `src/tools/tts/providers/letta.ts` | mechanism | letta-code `speech-generation` skill, MIT, Copyright (c) 2024 ElevenLabs | request fields, output formats, error policy; no text copied |
+| `src/tools/media/music.ts` | mechanism | letta-code `music-generation` skill, MIT, Copyright (c) 2024 ElevenLabs | stream route, format query parameter, plan limits; no text copied |
+| `scripts/lib/media-letta.mjs` | mechanism | letta-code `video-generation` skill | API routes and fields only; the skill's own text and licence were not used |

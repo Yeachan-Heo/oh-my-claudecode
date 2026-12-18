@@ -104,8 +104,7 @@ async function handleCall(kind: MediaKind, args: unknown): Promise<ToolResult> {
   }
   const { action, prompt, job_id: jobId, model, idempotency_key: idempotencyKey } = input.data;
   const { duration, resolution, aspect_ratio: aspectRatio } = input.data;
-  const videoParams = { duration, resolution, aspect_ratio: aspectRatio };
-  const hasVideoParams = Object.values(videoParams).some((value) => value !== undefined);
+  const hasVideoParams = duration !== undefined || resolution !== undefined || aspectRatio !== undefined;
   const omcRoot = getOmcRoot(validateWorkingDirectory());
 
   if (action === 'list') {
@@ -127,7 +126,7 @@ async function handleCall(kind: MediaKind, args: unknown): Promise<ToolResult> {
   if (kind === 'music' && hasVideoParams) {
     return fail('duration, resolution and aspect_ratio apply to video_generate only.');
   }
-  const params = hasVideoParams ? Object.fromEntries(Object.entries(videoParams).filter(([, value]) => value !== undefined)) : undefined;
+  const params = hasVideoParams ? { duration, resolution, aspect_ratio: aspectRatio } : undefined;
 
   let candidates;
   try {
