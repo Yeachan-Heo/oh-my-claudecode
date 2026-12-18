@@ -4,6 +4,11 @@ description: Compress one prompt, skill, or spec file for a model reader, then p
 disable-model-invocation: true
 argument-hint: "<file>"
 allowed-tools: 'Bash("${CLAUDE_SKILL_DIR}/scripts/compress-check.mjs" *)'
+metadata:
+  credits:
+    compression-rules: oh-my-pi
+    license: MIT
+    url: "https://github.com/can1357/oh-my-pi"
 ---
 
 # Compress File
