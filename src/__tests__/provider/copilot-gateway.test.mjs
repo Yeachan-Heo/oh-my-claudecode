@@ -1,4 +1,4 @@
-/* global process, Buffer */
+/* global process, Buffer, URL */
 // Copilot provider gateway (scripts/provider/provider-copilot.mjs): the commands, the loopback gateway that speaks OpenAI
 // Chat Completions, and the provider profile that login writes. The Python adapter is replaced by a fake interpreter (a
 // Node script named by OMC_COPILOT_PYTHON) that answers from a scripted file and records every request; no test reaches
