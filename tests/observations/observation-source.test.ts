@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { indexMemSources, openMemStore, searchMem } from '../features/mem-search/index.js';
+import { indexMemSources, openMemStore, searchMem } from '../../src/features/mem-search/index.js';
 import { closeEvents, insertObservation, openEvents } from '../../scripts/lib/observation-store.mjs';
 
 describe('observation source of the mem index', () => {
