@@ -16,6 +16,7 @@ import { atomicWriteFileSync } from './atomic-write.mjs';
 import { rotateJevLog } from '../jev-resolve.mjs';
 import { appendRegularFile, openRegularFile, readRegularFile } from './regular-file.mjs';
 import { resolveOmcStateRoot } from './state-root.mjs';
+import { maskSplitValues } from './jev-mask.mjs';
 
 export const LIST_TOOL_RE = /^mcp__(?:plugin_oh-my-claudecode_)?t__task_list$/; // also the bare server name without the plugin prefix
 export const MAIN = 'main';
@@ -261,18 +262,19 @@ function publishJson(path, value, stillCurrent, env = process.env) {
 // and the value after "=" or ":" only when a segment of the name (split by _ . -) is KEY, TOKEN, SECRET, PASS (PASSWD, PASSWORD) or PWD.
 const LIST_SECRET_RULES = [
   [/(-{4,5} ?BEGIN (?:[A-Z0-9]+[ -])*PRIVATE KEY(?: BLOCK)? ?-{4,5})[\s\S]*?(-{4,5} ?END (?:[A-Z0-9]+[ -])*PRIVATE KEY(?: BLOCK)? ?-{4,5}|$)/g, '$1***'],
-  [/\b(sk-(?:ant-)?)[A-Za-z0-9_-]{8,}/g, '$1***'],
-  [/\b(gh[pousr]_)[A-Za-z0-9_]{8,}/g, '$1***'],
-  [/\b(glpat-)[A-Za-z0-9_-]{8,}/g, '$1***'],
-  [/\b((?:sk|rk|pk)_(?:live|test)_|hf_|npm_)[A-Za-z0-9]{16,}/g, '$1***'],
+  // The prefixes below are read behind an underscore too (`env_<key>`): a word boundary sees no start there, a character that is no letter or digit does.
+  [/(?<![A-Za-z0-9])(sk-(?:ant-)?)[A-Za-z0-9_-]{8,}/g, '$1***'],
+  [/(?<![A-Za-z0-9])(gh[pousr]_)[A-Za-z0-9_]{8,}/g, '$1***'],
+  [/(?<![A-Za-z0-9])(glpat-)[A-Za-z0-9_-]{8,}/g, '$1***'],
+  [/(?<![A-Za-z0-9])((?:sk|rk|pk)_(?:live|test)_|hf_|npm_)[A-Za-z0-9]{16,}/g, '$1***'],
   [/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g, 'eyJ***'],
-  [/\b(github_pat_)[A-Za-z0-9_]{8,}/g, '$1***'],
-  [/\b(xox[a-z]-)[A-Za-z0-9-]{8,}/g, '$1***'], // also xoxe- and the other letters
-  [/\b(AKIA)[0-9A-Z]{12,}/g, '$1***'],
+  [/(?<![A-Za-z0-9])(github_pat_)[A-Za-z0-9_]{8,}/g, '$1***'],
+  [/(?<![A-Za-z0-9])(xox[a-z]-)[A-Za-z0-9-]{8,}/g, '$1***'], // also xoxe- and the other letters
+  [/(?<![A-Za-z0-9])(AKIA)[0-9A-Z]{12,}/g, '$1***'],
   // Temporary AWS keys. The whole key shape only: "ASIA" also starts ordinary words in capitals.
-  [/\b(ASIA)[0-9A-Z]{16}\b/g, '$1***'],
+  [/(?<![A-Za-z0-9])(ASIA)[0-9A-Z]{16}(?![A-Za-z0-9])/g, '$1***'],
   // `gsk_` also starts the functions of GTK's GSK library and `xai-` ordinary package names: a key has 20 letters and digits.
-  [/\b(gsk_|xai-)[A-Za-z0-9]{20}[A-Za-z0-9_-]*/g, '$1***'],
+  [/(?<![A-Za-z0-9])(gsk_|xai-)[A-Za-z0-9]{20}[A-Za-z0-9_-]*/g, '$1***'],
   [/\b(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi, '$1***'],
 ];
 // "name = value" pairs. The head is matched only where a name starts (the character before is not a name character), so the work
@@ -305,7 +307,8 @@ function maskAssignments(text) {
   return out + text.slice(from);
 }
 export function maskListText(text) {
-  let s = String(text ?? '');
+  // A value on the line after its name is read before the other rules, as the shared mask reads it (scripts/lib/jev-mask.mjs).
+  let s = maskSplitValues(String(text ?? ''));
   for (const [re, to] of LIST_SECRET_RULES) s = s.replace(re, to);
   return maskAssignments(s);
 }
