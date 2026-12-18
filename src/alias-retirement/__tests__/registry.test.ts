@@ -102,11 +102,12 @@ describe('alias-retirement registry', () => {
     // Raised 85 -> 86 canonical when handoff shipped as a real skill
     // directory; this is an addition, not an alias retirement.
     // Raised to 89 canonical (and 91 in total) when knowledge-agent shipped as a real skill directory.
+    // Raised to 90 canonical (and 92 in total) when screenpipe shipped as a real skill directory.
     const all = createBuiltinSkills();
-    expect(all).toHaveLength(91);
+    expect(all).toHaveLength(92);
     const canonical = all.filter((s) => !s.aliasOf);
     const aliases = all.filter((s) => !!s.aliasOf);
-    expect(canonical).toHaveLength(89);
+    expect(canonical).toHaveLength(90);
     expect(aliases).toHaveLength(2);
     expect(aliases.map((s) => s.name).sort()).toEqual(['cancel-ralph', 'psm'].sort());
   });

@@ -83,6 +83,7 @@ Read the selected recipe before following it. Report its named unavailable-host 
 | A measured target needs climbing over multiple rounds | `hillclimb` |
 | A long session's lessons should be banked as skill edits | `reflect`; extraction: `skillify` |
 | A cross-project personal behavior profile is wanted | `personal-mode`; single facts: `remember` |
+| The user asks what was on screen or heard earlier | `screenpipe`; a note to keep: `remember` |
 
 ## Rules
 
