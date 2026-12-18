@@ -73,6 +73,7 @@ import { interopCommand } from './interop.js';
 import { askCommand, ASK_USAGE } from './ask.js';
 import { graphCommand } from './graph.js';
 import { checkpointCommand } from './checkpoint.js';
+import { sandboxCommand } from './sandbox.js';
 import { lookoutCommand } from './lookout.js';
 import { intakeCommand } from './commands/intake.js';
 import { factoryCommand } from './commands/factory.js';
@@ -1582,6 +1583,23 @@ program
     console.log(lines.length > 0 ? lines.join('\n') : '(no active missions)');
   });
 
+program
+  .command('tasks')
+  .description('Show the task lists of the agents of a session (opt-in: OMC_TASK_LIST=1)')
+  .option('-s, --session <id>', 'Show the lists of one session (default: the newest session with a list)')
+  .option('--agent <key>', 'Show the list of one agent only (main or an agent id)')
+  .option('--json', 'Print the lists as JSON')
+  .action(async (options) => {
+    const { tasksCommand } = await import('./commands/tasks.js');
+    const result = await tasksCommand({
+      session: options.session,
+      agent: options.agent,
+      json: options.json ?? false,
+    });
+    console.log(result.stdout);
+    process.exitCode = result.code;
+  });
+
 /**
  * Team command - CLI API for team worker lifecycle operations
  * Exposes OMC's `omc team api` interface.
@@ -1673,6 +1691,7 @@ program
  */
 program.addCommand(graphCommand());
 program.addCommand(checkpointCommand());
+program.addCommand(sandboxCommand());
 program.addCommand(lookoutCommand());
 program.addCommand(intakeCommand());
 program.addCommand(factoryCommand());

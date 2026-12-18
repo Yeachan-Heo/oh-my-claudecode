@@ -400,6 +400,96 @@ describe("persistent-mode Stop rows and the provider process", () => {
   });
 });
 
+describe("persistent-mode Stop background wait and context output", () => {
+  const journalRows = (sid: string): Record<string, unknown>[] => {
+    const file = path.join(TMP, "logs", "denials.jsonl");
+    if (!fs.existsSync(file)) return [];
+    return fs.readFileSync(file, "utf8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line) as Record<string, unknown>).filter((row) => row.session_id === sid);
+  };
+  const WAIT: Record<string, string> = { OMC_JEV_STOP_PROGRESS: "1", OMC_JEV_STOP_BACKGROUND_WAIT: "1" };
+  const CONTEXT: Record<string, string> = { OMC_JEV_STOP_CONTEXT_OUTPUT: "1" };
+
+  it("releases a Stop that waits on background tasks without spending the block counter, and writes the release row", async () => {
+    const sid = "wait-tasks";
+    const root = await writeState(sid);
+    const o = json(runHook(WAIT, sid, { transcript_path: writeTranscript(sid), background_tasks: [{ id: "bg-1" }] }));
+    expect(o.continue).toBe(true);
+    expect(o.decision).toBeUndefined();
+    expect(String(o.systemMessage ?? "")).toMatch(/waits on its own background work/);
+    const state = readState(root, sid);
+    expect(state.reinforcement_count).toBeUndefined();
+    expect(state.stopProgress).toBeUndefined();
+    const rows = journalRows(sid);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ kind: "release", guard: "ultragoal-stop", action: "stop-background-wait", reason_code: "stop_release", result: "passed" });
+    const { validateRow } = await import(pathToFileURL(path.join(WORKTREE, "tools", "diagnostics", "denial_log_summary.mjs")).href);
+    expect(validateRow(rows[0])).toEqual({ ok: true, errors: [] });
+  });
+
+  it("reads session_crons as an array, an object or a count, and treats an empty wait as no wait", async () => {
+    const waiting: Record<string, unknown>[] = [{ session_crons: [{ id: "c1" }] }, { session_crons: { c1: {} } }, { session_crons: 2 }, { background_tasks: { t1: {} } }];
+    for (const [i, extra] of waiting.entries()) {
+      const sid = "wait-shape-" + i;
+      await writeState(sid);
+      const o = json(runHook(WAIT, sid, { transcript_path: writeTranscript(sid), ...extra }));
+      expect(o.continue, JSON.stringify(extra)).toBe(true);
+      expect(o.decision).toBeUndefined();
+    }
+    for (const [i, extra] of ([{ background_tasks: [], session_crons: 0 }, {}] as Record<string, unknown>[]).entries()) {
+      const sid = "wait-empty-" + i;
+      await writeState(sid);
+      const o = json(runHook(WAIT, sid, { transcript_path: writeTranscript(sid), ...extra }));
+      expect(o.decision, JSON.stringify(extra)).toBe("block");
+      expect(String(o.reason ?? "")).toMatch(/\[ULTRAGOAL #1\/50\]/);
+    }
+  });
+
+  it("blocks as before while the wait switch is off or the progress switch is off", async () => {
+    for (const [i, scenario] of ([{ OMC_JEV_STOP_PROGRESS: "1" }, { OMC_JEV_STOP_PROGRESS: "1", OMC_JEV_STOP_BACKGROUND_WAIT: "0" }, { OMC_JEV_STOP_BACKGROUND_WAIT: "1" }] as Record<string, string>[]).entries()) {
+      const sid = "wait-off-" + i;
+      const root = await writeState(sid);
+      const o = json(runHook(scenario, sid, { transcript_path: writeTranscript(sid), background_tasks: [{ id: "bg-1" }] }));
+      expect(o.decision, JSON.stringify(scenario)).toBe("block");
+      expect(String(o.reason ?? "")).toMatch(/\[ULTRAGOAL #1\/50\]/);
+      expect(readState(root, sid).reinforcement_count).toBe(1);
+      expect(journalRows(sid)).toEqual([]);
+    }
+  });
+
+  it("emits the continuation as hookSpecificOutput.additionalContext with the context switch on", async () => {
+    const sid = "context-on";
+    await writeState(sid);
+    const o = json(runHook(CONTEXT, sid, { transcript_path: writeTranscript(sid) }));
+    expect(o.decision).toBe("block");
+    expect(o.reason).toBeUndefined();
+    const specific = o.hookSpecificOutput as Record<string, unknown>;
+    expect(specific.hookEventName).toBe("Stop");
+    expect(String(specific.additionalContext ?? "")).toMatch(/^\[ULTRAGOAL #1\/50\]/);
+  });
+
+  it("keeps the reason field with the context switch unset or set to anything but 1", async () => {
+    for (const [i, scenario] of ([{}, { OMC_JEV_STOP_CONTEXT_OUTPUT: "0" }] as Record<string, string>[]).entries()) {
+      const sid = "context-off-" + i;
+      await writeState(sid);
+      const o = json(runHook(scenario, sid, { transcript_path: writeTranscript(sid) }));
+      expect(o.decision).toBe("block");
+      expect(String(o.reason ?? "")).toMatch(/^\[ULTRAGOAL #1\/50\]/);
+      expect(o.hookSpecificOutput).toBeUndefined();
+    }
+  });
+
+  it("carries the blocked text of a provider process on additionalContext with the context switch on", async () => {
+    const sid = "context-blocked";
+    await writeState(sid);
+    const scenario = { OMC_JEV_STOP_PROGRESS: "1", OMC_JEV_STOP_CONTEXT_OUTPUT: "1", OMC_PROVIDER: "acme" };
+    let o: Record<string, unknown> = {};
+    for (let i = 1; i <= 7; i++) o = json(runHook(scenario, sid, { transcript_path: writeTranscript(sid) }));
+    expect(o.decision).toBe("block");
+    expect(o.reason).toBeUndefined();
+    expect(String((o.hookSpecificOutput as Record<string, unknown>).additionalContext ?? "")).toMatch(/^\[ULTRAGOAL: BLOCKED\] 7 Stop blocks without progress/);
+  });
+});
+
 describe("persistent-mode Stop progress with tool errors", () => {
   it("includes tool error retry guidance in the reason when a tool error is recorded", async () => {
     const sid = "tool-error-guidance";

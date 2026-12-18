@@ -1,3 +1,47 @@
+# oh-my-claudecode v5.15.0: checkpoint stage replaces, read the agent
+
+## Release Notes
+
+Release with **2 new features**, **1 other change** across **3 merged PRs**.
+
+### Highlights
+
+- **feat(jev): checkpoint stage replaces the summary when the text alone is over the threshold** (#5608)
+- **feat(task-list): read the agent task list and native tasks in compact, resume and PreToolUse** (#5574)
+
+### New Features
+
+- **feat(jev): checkpoint stage replaces the summary when the text alone is over the threshold** (#5608)
+- **feat(task-list): read the agent task list and native tasks in compact, resume and PreToolUse** (#5574)
+
+### Other Changes
+
+- **Read team task claim lease length from OMC_TEAM_TASK_LEASE_MS** (#5609)
+
+### Stats
+
+- **3 PRs merged** | **2 new features** | **0 bug fixes** | **0 security/hardening improvements** | **1 other change**
+
+# oh-my-claudecode v5.14.0: bound scoring requests, skip rule and
+
+## Release Notes
+
+Release with **2 new features** across **2 merged PRs**.
+
+### Highlights
+
+- **feat(jev): bound scoring requests to the Jev window under OMC_JEV_COMPACT_FULL_INPUT=active** (#5594)
+- **feat(hooks): skip rule and AGENTS files that Claude Code loads natively** (#5571)
+
+### New Features
+
+- **feat(jev): bound scoring requests to the Jev window under OMC_JEV_COMPACT_FULL_INPUT=active** (#5594)
+- **feat(hooks): skip rule and AGENTS files that Claude Code loads natively** (#5571)
+
+### Stats
+
+- **2 PRs merged** | **2 new features** | **0 bug fixes** | **0 security/hardening improvements** | **0 other changes**
+
 # oh-my-claudecode v5.13.0: run advisor roles
 
 ## Release Notes

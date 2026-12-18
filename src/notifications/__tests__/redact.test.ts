@@ -782,3 +782,29 @@ describe('redactTokens key-shape masking (OMC_REDACT_KEY_SHAPES=1)', () => {
     });
   });
 });
+
+describe('redactTokens keyShapes option', () => {
+  const SWITCH = 'OMC_REDACT_KEY_SHAPES';
+  let saved: string | undefined;
+
+  beforeEach(() => {
+    saved = process.env[SWITCH];
+    delete process.env[SWITCH];
+  });
+
+  afterEach(() => {
+    if (saved === undefined) delete process.env[SWITCH];
+    else process.env[SWITCH] = saved;
+  });
+
+  it('masks a key shape when keyShapes is set, without the environment switch', () => {
+    const key = 'sk-' + 'Q7vLm2Xp9Rt4Wz8Yc3Bn';
+    const result = redactTokens(`api key ${key} in use`, { keyShapes: true });
+    expect(result).toBe('api key sk-**** in use');
+  });
+
+  it('keeps a key shape unmasked without the option and without the switch', () => {
+    const text = 'api key sk-Q7vLm2Xp9Rt4Wz8Yc3Bn in use';
+    expect(redactTokens(text)).toBe(text);
+  });
+});
