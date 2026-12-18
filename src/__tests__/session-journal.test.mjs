@@ -33,7 +33,7 @@ const BLOCK_MAX_BYTES = 2048;
 const bytes = (text) => Buffer.byteLength(text, 'utf8');
 
 // Longer than 640 bytes: the journal keeps it whole, and the block names it with a pointer.
-const PROMPT_A = 'Please refactor the parser module and keep the old tests green. Note the commit ' + SHA + ' in the summary. '.repeat(8).trim();
+const PROMPT_A = ('Please refactor the parser module and keep the old tests green. Note the commit ' + SHA + ' in the summary. ').repeat(8).trim();
 const PROMPT_B = 'Now fix the failing test in parser.ts please.';
 
 let root;
