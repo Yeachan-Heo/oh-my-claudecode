@@ -522,6 +522,14 @@
       "class": "internal"
     },
     {
+      "name": "OMC_RECOVER",
+      "class": "public"
+    },
+    {
+      "name": "OMC_RECOVER_BOOT_TIME",
+      "class": "public"
+    },
+    {
       "name": "OMC_RECOVERY_GATE_SPEC",
       "class": "internal"
     },

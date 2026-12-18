@@ -1,0 +1,168 @@
+/**
+ * `omc recover`: list and resume the sessions a restart interrupted (E11-02c).
+ *
+ * A resume starts `claude --resume <sid>` in a detached tmux session in the cwd the session ran in. The host does not
+ * restore the plugin dir or the bypass-permissions mode on resume, so the plugin dir is passed again here and the bypass
+ * flag only with --allow-bypass. A session resumed three times within five minutes is not resumed again (exit 3).
+ */
+
+import { existsSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join, resolve, sep } from 'node:path';
+import {
+  appendJsonLine,
+  bootTimeNow,
+  globalStateRoot,
+  readJsonLinesFile,
+  resumeLogPath,
+} from '../../../scripts/lib/session-recover.mjs';
+import { type RecoverCandidate, scanRecoverableSessions } from '../../features/session-recovery/scan.js';
+import { buildTmuxShellCommand, isClaudeAvailable, isTmuxAvailable, tmuxExec } from '../tmux-utils.js';
+
+export const RESUME_WINDOW_MS = 5 * 60_000;
+export const RESUMES_PER_WINDOW = 3;
+export const DEFAULT_MAX_RESUMES = 10;
+export const DEFAULT_RESUME_PROMPT = 'Check the state of the active mode and continue; do not repeat work that is already finished.';
+
+type Out = (line: string) => void;
+
+export interface ScanSettings {
+  globalRoot?: string;
+  bootTime?: number;
+}
+
+export interface ResumeOptions extends ScanSettings {
+  max?: number;
+  prompt?: string;
+  allowBypass?: boolean;
+  dryRun?: boolean;
+}
+
+function settings(options: ScanSettings): { globalRoot: string; bootTime: number } {
+  const bootOverride = Number(process.env.OMC_RECOVER_BOOT_TIME);
+  return {
+    globalRoot: options.globalRoot ?? globalStateRoot(),
+    bootTime: options.bootTime ?? (Number.isFinite(bootOverride) && bootOverride > 0 ? bootOverride : bootTimeNow()),
+  };
+}
+
+function scan(options: ScanSettings): RecoverCandidate[] {
+  const { globalRoot, bootTime } = settings(options);
+  return scanRecoverableSessions({ globalRoot, bootTime });
+}
+
+export async function recoverListCommand(options: ScanSettings & { json?: boolean } = {}, out: Out = console.log): Promise<number> {
+  const found = scan(options);
+  if (options.json) {
+    out(JSON.stringify(found));
+    return 0;
+  }
+  if (found.length === 0) out('no interrupted sessions');
+  for (const candidate of found) out(`${candidate.sessionId}  ${candidate.kind}  ${candidate.reason}  ${candidate.cwd}`);
+  return 0;
+}
+
+/** The host's own plugin folder is found again by the host; any other saved plugin root is passed explicitly. */
+function isHostPluginDir(root: string): boolean {
+  const hostPlugins = resolve(join(homedir(), '.claude', 'plugins'));
+  const target = resolve(root);
+  return target === hostPlugins || target.startsWith(`${hostPlugins}${sep}`);
+}
+
+function sessionName(sid: string): string {
+  return `omc-recover-${sid.replace(/[^A-Za-z0-9]/g, '').slice(0, 8)}`;
+}
+
+function resumesWithin(globalRoot: string, sid: string, nowMs: number): number {
+  return readJsonLinesFile(resumeLogPath(globalRoot)).filter((row) => {
+    const entry = row as { sessionId?: unknown; event?: unknown; ts?: unknown };
+    return entry.sessionId === sid
+      && entry.event === 'resume'
+      && typeof entry.ts === 'string'
+      && nowMs - Date.parse(entry.ts) < RESUME_WINDOW_MS;
+  }).length;
+}
+
+function resumeOne(
+  sid: string,
+  candidate: RecoverCandidate | undefined,
+  globalRoot: string,
+  options: ResumeOptions,
+  out: Out,
+): number {
+  if (!candidate) {
+    out(`${sid}: not an interrupted session`);
+    return 2;
+  }
+  if (candidate.kind === 'degraded_history') {
+    out(`${sid}: degraded_history (transcript missing or unreadable); not resumed`);
+    return 2;
+  }
+  if (!existsSync(candidate.cwd)) {
+    out(`${sid}: saved cwd ${candidate.cwd} does not exist; not resumed`);
+    return 2;
+  }
+
+  const argv = ['--resume', sid];
+  if (candidate.pluginRoot && !isHostPluginDir(candidate.pluginRoot)) argv.push('--plugin-dir', candidate.pluginRoot);
+  if (candidate.permissionMode === 'bypassPermissions') {
+    if (options.allowBypass) argv.push('--dangerously-skip-permissions');
+    else out(`${sid}: permission mode not restored (bypassPermissions); pass --allow-bypass to pass the skip flag`);
+  }
+  argv.push(options.prompt ?? DEFAULT_RESUME_PROMPT);
+  const command = buildTmuxShellCommand('claude', argv);
+  if (options.dryRun) {
+    out(`${sid}: ${command}`);
+    return 0;
+  }
+
+  if (resumesWithin(globalRoot, sid, Date.now()) >= RESUMES_PER_WINDOW) {
+    appendJsonLine(resumeLogPath(globalRoot), { ts: new Date().toISOString(), sessionId: sid, event: 'operator_required' });
+    out(`${sid}: resumed ${RESUMES_PER_WINDOW} times in five minutes; operator required`);
+    return 3;
+  }
+
+  try {
+    tmuxExec(['new-session', '-d', '-s', sessionName(sid), '-c', candidate.cwd, command], { stripTmux: true });
+  } catch (error) {
+    out(`${sid}: tmux did not start the session: ${error instanceof Error ? error.message : String(error)}`);
+    return 1;
+  }
+  appendJsonLine(resumeLogPath(globalRoot), { ts: new Date().toISOString(), sessionId: sid, event: 'resume' });
+  out(`${sid}: resumed in tmux session ${sessionName(sid)} (cwd ${candidate.cwd})`);
+  return 0;
+}
+
+export async function recoverResumeCommand(sids: string[], options: ResumeOptions = {}, out: Out = console.log): Promise<number> {
+  const { globalRoot, bootTime } = settings(options);
+  const max = options.max ?? DEFAULT_MAX_RESUMES;
+  for (const sid of sids.slice(max)) out(`${sid}: skipped, over --max ${max}`);
+
+  if (!options.dryRun && (!isTmuxAvailable() || !isClaudeAvailable())) {
+    out('omc recover resume needs tmux and claude on PATH');
+    return 1;
+  }
+
+  const byId = new Map(scanRecoverableSessions({ globalRoot, bootTime }).map((candidate) => [candidate.sessionId, candidate]));
+  let code = 0;
+  for (const sid of sids.slice(0, max)) {
+    code = Math.max(code, resumeOne(sid, byId.get(sid), globalRoot, options, out));
+  }
+  return code;
+}
+
+/** Resumes every session a restart interrupted, after the boot time changed. Needs OMC_RECOVER=1. */
+export async function recoverAutoCommand(
+  options: ScanSettings & { max?: number; prompt?: string; allowBypass?: boolean } = {},
+  out: Out = console.log,
+): Promise<number> {
+  if (process.env.OMC_RECOVER !== '1') {
+    out('omc recover auto needs OMC_RECOVER=1');
+    return 1;
+  }
+  const sids = scan(options)
+    .filter((candidate) => candidate.reason === 'boot-changed' && candidate.kind !== 'degraded_history')
+    .map((candidate) => candidate.sessionId);
+  if (sids.length === 0) return 0;
+  return recoverResumeCommand(sids, options, out);
+}

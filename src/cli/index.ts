@@ -56,6 +56,7 @@ import { jevStatusCommand } from './commands/jev-status.js';
 import { capabilitiesCheckCommand, capabilitiesLockCommand } from './commands/capabilities.js';
 import { sessionSearchCommand } from './commands/session-search.js';
 import { sessionFrictionReportCommand } from './commands/session-friction-report.js';
+import { recoverAutoCommand, recoverListCommand, recoverResumeCommand } from './commands/recover.js';
 import { qualityGatesListCommand } from './commands/quality-gates.js';
 import { finalizeCheck, finalizeInit, finalizeRecordReview, finalizeRequire, finalizeRun } from './commands/finalize.js';
 import { operateObserve, operateResume, operateStart, operateStatus, operateStop } from './commands/operate.js';
@@ -1238,6 +1239,44 @@ sessionCmd
       json: options.json,
       workingDirectory: process.cwd(),
     });
+  });
+
+/**
+ * Recover command - list and resume sessions a restart interrupted (OMC_RECOVER=1 writes the records).
+ */
+const recoverCmd = program
+  .command('recover')
+  .description('List and resume sessions that a restart interrupted');
+
+recoverCmd
+  .command('list')
+  .description('List sessions a restart interrupted')
+  .option('--json', 'Output as JSON')
+  .action(async (options) => {
+    process.exitCode = await recoverListCommand({ json: options.json });
+  });
+
+recoverCmd
+  .command('resume <sessionIds...>')
+  .description('Resume sessions in detached tmux sessions (claude --resume)')
+  .option('--max <number>', 'Maximum sessions to resume in one call', integerOption(1), 10)
+  .option('--prompt <text>', 'Prompt sent with the resume')
+  .option('--allow-bypass', 'Pass --dangerously-skip-permissions when the session ran in bypassPermissions mode')
+  .option('--dry-run', 'Print the commands without starting them')
+  .action(async (sessionIds: string[], options) => {
+    process.exitCode = await recoverResumeCommand(sessionIds, {
+      max: options.max,
+      prompt: options.prompt,
+      allowBypass: options.allowBypass,
+      dryRun: options.dryRun,
+    });
+  });
+
+recoverCmd
+  .command('auto')
+  .description('Resume every session a boot change interrupted (needs OMC_RECOVER=1)')
+  .action(async () => {
+    process.exitCode = await recoverAutoCommand({});
   });
 
 /**
