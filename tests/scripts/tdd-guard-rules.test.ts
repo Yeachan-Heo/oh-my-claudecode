@@ -136,3 +136,34 @@ describe('omc tdd-guard init', () => {
     expect(readFileSync(join(ws, '.omc', 'tdd-guard', 'rules.json'), 'utf8')).toBe(JSON.stringify({ ignore: ['gen/**'] }));
   });
 });
+
+describe('TDD guard, Bash writes (OMC_TDD_GUARD=always): a write to a source file by a command is refused like an Edit', () => {
+  const PRE_BASH = (command: string) => runHook('pre-tool-enforcer.mjs', { tool_name: 'Bash', tool_input: { command } }, TDD_ALWAYS);
+
+  it.each([
+    ['a redirect', 'echo x > src/a.ts'],
+    ['sed -i', 'sed -i s/a/b/ src/a.ts'],
+    ['tee', 'echo x | tee src/a.ts'],
+    ['cp to the file', 'cp new.ts src/a.ts'],
+    ['a nested bash -c', 'bash -c "echo x > src/a.ts"'],
+  ])('refuses %s to a source file before any test edit', (_label, command) => {
+    const run = PRE_BASH(command);
+    expect(run.denied, `${command} is refused; ${run.detail}`).toBe(true);
+    expect(run.reason).toContain(ORDER_REFUSAL);
+  });
+
+  it.each([
+    ['a redirect to a test file', 'echo x > src/a.test.ts'],
+    ['a redirect to a file that is no source', 'ls > out.txt'],
+    ['a read of a source file', 'cat src/a.ts'],
+    ['an interpreter that writes (not read by the scanner)', "python3 -c \"open('src/a.ts','w')\""],
+    ['a text the scanner cannot read to its end (unread passes)', 'echo $(( 1 + '],
+  ])('passes %s', (_label, command) => {
+    expect(PRE_BASH(command).denied, `${command} passes`).toBe(false);
+  });
+
+  it('a source write by a command passes after a test edit', () => {
+    POST_EDIT_OK('src/a.test.ts');
+    expect(PRE_BASH('echo x > src/a.ts').denied, 'the test edit opens the way').toBe(false);
+  });
+});
