@@ -13,6 +13,7 @@ import { renderTodos, renderTodosWithCurrent } from '../hud/elements/todos.js';
 import {
   hudTodos,
   listSessionKeys,
+  newestListSession,
   openListItems,
   readAgentList,
   taskListEnv,
