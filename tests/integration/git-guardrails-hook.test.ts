@@ -661,6 +661,15 @@ describe('git-guardrails hook', () => {
     ["cat <<EOF\ndon't\nEOF\na=(x $(git push origin main)", 'git push'],
     // A nest deeper than the tokenizer limit is refused: the guard cannot read its end. The label names the reason.
     [`cat <<EOF\ndon't\nEOF\necho ${'$('.repeat(65)}git push origin main${')'.repeat(65)}`, 'nest too deep to inspect'],
+    // The omc commands that roll back or undo the work: a checkpoint rollback with --force, and undo (a reset of HEAD).
+    ['omc checkpoint rollback abc123 --force', 'omc checkpoint rollback --force'],
+    ['npx omc undo --yes', 'omc undo'],
+    ['npx -y oh-my-claudecode checkpoint rollback abc123 --force', 'omc checkpoint rollback --force'],
+    ['npx --package=oh-my-claudecode omc undo', 'omc undo'],
+    ['sudo omc undo', 'omc undo'],
+    ["bash -c 'omc undo'", 'omc undo'],
+    ['npx -c "omc checkpoint rollback abc123 --force"', 'omc checkpoint rollback --force'],
+    ['xargs omc checkpoint rollback abc123', 'omc checkpoint rollback --force'],
   ];
 
   it.each(destructive)('blocks %s', async (command, label) => {
@@ -885,6 +894,12 @@ describe('git-guardrails hook', () => {
     "cat <<\"EOF\"\n${x:-$'$(git push origin main)'}\nEOF",
     // Outside a here-document and quotes, an ANSI-C word is an argument as before.
     "echo $'a\\nb'",
+    // The omc commands that only list, or roll back a path without --force (the dirty-tree refusal of the command stays): not blocked.
+    'omc checkpoint list',
+    'omc checkpoint rollback abc123',
+    'npx omc checkpoint list',
+    'npx -y oh-my-claudecode checkpoint rollback abc123',
+    'echo omc undo',
   ];
 
   it.each(allowed)('allows %s', async (command) => {
@@ -1315,6 +1330,14 @@ describe('git-guardrails hook', () => {
         });
         expect(result.code, command).toBe(2);
         expect(result.stderr, command).toContain('Git guardrail: blocked "git push"');
+      }
+    });
+
+    it('omc rollback and undo pass without the switch or an active mode', async () => {
+      for (const command of ['omc checkpoint rollback abc123 --force', 'npx omc undo --yes']) {
+        const result = await runHook(command, {});
+        expect(result.code, command).toBe(0);
+        expect(result.stderr, command).toBe('');
       }
     });
 
