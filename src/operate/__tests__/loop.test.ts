@@ -93,13 +93,16 @@ afterEach(() => {
   rmSync(ctx.repo, { recursive: true, force: true });
 });
 
-/** Captured panes come from `frames`, one per observation; the last frame repeats. */
+/**
+ * Captured panes come from `frames`, one per capture; the last frame repeats. A frame's transcript is written on its
+ * first use only: rewriting it would move the transcript mtime and restart its quiet window.
+ */
 function scriptPanes(frames: Frame[]): void {
   let next = 0;
   vi.mocked(capturePaneContent).mockImplementation(() => {
     const frame = frames[Math.min(next, frames.length - 1)];
+    if (frame.transcript && next < frames.length) writeTranscript(ctx.transcript, frame.transcript);
     next += 1;
-    if (frame.transcript) writeTranscript(ctx.transcript, frame.transcript);
     return frame.content;
   });
 }
@@ -278,7 +281,8 @@ describe('pane_dead restart with a receipt first', () => {
   it('writes the receipt, verifies it, respawns the pane with --resume and continues', async () => {
     writeTranscript(ctx.transcript, [TOOL_RESULT_LINE]);
     vi.mocked(isPaneAlive).mockReturnValueOnce(false).mockReturnValue(true);
-    scriptPanes([{ content: '' }, { content: IDLE_SCREEN }]);
+    // A dead pane is not captured, so the first capture is the resumed session.
+    scriptPanes([{ content: IDLE_SCREEN }]);
     const done = await run(newState({ maxIterations: 2, restart: true }));
 
     expect(done.status).toBe('window_closed');
