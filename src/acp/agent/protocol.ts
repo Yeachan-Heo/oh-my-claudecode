@@ -6,9 +6,13 @@ import { randomUUID } from 'node:crypto';
 import { isAbsolute } from 'node:path';
 import type { Readable, Writable } from 'node:stream';
 import type { McpServerConfig } from '@anthropic-ai/claude-agent-sdk';
+import type { PermissionMode } from '@anthropic-ai/claude-agent-sdk';
 import { ACP_PROTOCOL_VERSION } from './config.js';
-import { type AgentEvent, AgentSession } from './engine.js';
+import { type AgentEvent, AgentSession, type PermissionRequest } from './engine.js';
 import { AcpError, JsonRpcError, JsonRpcPeer, maxMessageBytes } from '../jsonrpc.js';
+
+/** Modes an editor can pick (session/set_mode), mapped to the SDK permission modes. */
+const MODES: readonly PermissionMode[] = ['default', 'acceptEdits', 'plan'];
 
 export interface AcpAgentIo {
   input: Readable;
@@ -43,7 +47,7 @@ class AcpAgentServer {
       output,
       {
         onRequest: (method, params) => this.dispatch(method, params),
-        onNotification: () => undefined,
+        onNotification: (method, params) => this.notification(method, params),
         onFatal,
       },
       limit,
@@ -58,8 +62,18 @@ class AcpAgentServer {
         return this.newSession(params);
       case 'session/prompt':
         return this.prompt(params);
+      case 'session/set_mode':
+        return this.setMode(params);
       default:
         throw new JsonRpcError(-32601, `method not found: ${method}`);
+    }
+  }
+
+  private notification(method: string, params: unknown): void {
+    if (method !== 'session/cancel') return;
+    const sessionId = recordOf(params).sessionId;
+    if (typeof sessionId === 'string') {
+      this.sessions.get(sessionId)?.cancel().catch((error: unknown) => console.error(`session/cancel failed: ${String(error)}`));
     }
   }
 
@@ -86,9 +100,36 @@ class AcpAgentServer {
     const text = promptText(recordOf(params).prompt);
     const stopReason = await session.prompt(text, {
       onEvent: (event) => this.peer.notify('session/update', { sessionId, update: eventUpdate(event) }),
-      onPermission: () => Promise.resolve(false),
+      onPermission: (request) => this.requestPermission(sessionId, request),
     });
     return { stopReason };
+  }
+
+  private async setMode(params: unknown): Promise<unknown> {
+    const sessionId = requireString(params, 'sessionId');
+    const modeId = requireString(params, 'modeId');
+    const mode = MODES.find((candidate) => candidate === modeId);
+    if (mode === undefined) throw new JsonRpcError(-32602, `unknown mode: ${modeId}`);
+    await this.sessionFor(sessionId).setMode(mode);
+    return {};
+  }
+
+  /** Asks the editor (session/request_permission). Anything but allow_once, or no answer, denies the tool. */
+  private async requestPermission(sessionId: string, request: PermissionRequest): Promise<boolean> {
+    try {
+      const response = await this.peer.request('session/request_permission', {
+        sessionId,
+        toolCall: { toolCallId: request.toolUseId, title: request.toolName, rawInput: request.input, status: 'pending' },
+        options: [
+          { optionId: 'allow_once', name: 'Allow once', kind: 'allow_once' },
+          { optionId: 'reject_once', name: 'Reject once', kind: 'reject_once' },
+        ],
+      });
+      const outcome = recordOf(recordOf(response).outcome);
+      return outcome.outcome === 'selected' && outcome.optionId === 'allow_once';
+    } catch {
+      return false;
+    }
   }
 
   private sessionFor(sessionId: string): AgentSession {
