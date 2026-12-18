@@ -870,6 +870,22 @@
       "class": "internal"
     },
     {
+      "name": "OMC_WEBCHAT",
+      "class": "public"
+    },
+    {
+      "name": "OMC_WEBCHAT_COPY_CMD",
+      "class": "public"
+    },
+    {
+      "name": "OMC_WEBCHAT_MAP_BYTES",
+      "class": "public"
+    },
+    {
+      "name": "OMC_WEBCHAT_PASTE_CMD",
+      "class": "public"
+    },
+    {
       "name": "OMC_WEBHOOK",
       "class": "internal"
     },
