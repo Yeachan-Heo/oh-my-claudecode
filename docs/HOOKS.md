@@ -598,6 +598,20 @@ Limits: the text is cut to 65 536 characters before matching. Each condition may
 
 The log `content-rules.jsonl` (in `OMC_JEV_LOG_DIR`, or the `jev` state directory) holds the rule path, the reason and the session: no rule text, no matched text.
 
+#### Plan Phase Write Guard (`pre-tool-enforcer.mjs`)
+
+Opt-in guard for the main session while it plans. With `OMC_PLAN_PHASE_WRITE_GUARD=1`, a `Write`, `Edit`, `MultiEdit` or `NotebookEdit` call without an `agent_type` is denied while a `ralplan` state, or a `deep-interview` state in its `deep-interview` phase, is live for the session. A state is live when it is `active`, the newest of its `last_checked_at`, `updated_at` and `started_at` is at most 2 hours old, and it is not awaiting confirmation. The guard stays silent while a live state of any other mode in the mode-state list, or of `autoresearch`, runs in the same session.
+
+While the guard applies, the call may write only inside these roots: the OMC state root (`OMC_STATE_DIR`, or `<project>/.omc`), the plan directories (`<cwd>/.omc/plans/`, the `plansDirectory` setting when it is set, and the shared `~/.claude/plans`; any file type), and the `memory` directory of each existing project entry under the Claude config directory. Links are followed the way the kernel follows them, and both the raw and the normalized path must end inside a root. Subagent calls are not checked here; the planner guard above covers the planner.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `OMC_PLAN_PHASE_WRITE_GUARD` | (unset) | Only `1` enables the guard. Any other value leaves it off. |
+
+The denial text names the active mode, the plans directory, and the `/oh-my-claudecode:cancel` command that ends planning. Each own denial adds one row with `point` `plan-phase-write-guard` to `plan-write-guard.jsonl` (`OMC_JEV_LOG_DIR`, or `<state root>/state/jev`). With `OMC_JEV_DENIAL_COUNTER=1` the refusal also goes through the [denial counter](#denial-counter) under the guard name `plan-phase-write-guard`.
+
+Limits: the guard checks only the four write tools, so a `Bash` command can still write. A memory directory of a project that has no entry under `projects/` yet is not in the roots.
+
 #### Team Runtime Variables
 
 One opt-in variable of the team runtime (`src/team/`). It leaves behavior unchanged when unset.
