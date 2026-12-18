@@ -9,7 +9,13 @@ import { validateWorkingDirectory } from '../../lib/worktree-paths.js';
 import { getGlobalOmcConfigRoot } from '../../utils/paths.js';
 import { capToolText, frameUntrusted, resolveToolFile } from '../tool-output.js';
 import { DapTimeoutError, type DapSpawnSpec } from './dap-client.js';
-import { loadAdapterConfig, resolveAdapter, type AdapterConfig, type ResolvedAdapter } from './adapters.js';
+import {
+  loadAdapterConfig,
+  resolveAdapter,
+  resolveAdapterForProgram,
+  type AdapterConfig,
+  type ResolvedAdapter,
+} from './adapters.js';
 import {
   DebugSession,
   assertNoLiveSession,
@@ -129,17 +135,20 @@ function spawnSpec(adapter: ResolvedAdapter, cwd: string): DapSpawnSpec {
   };
 }
 
-/** The program path, checked: it exists, and it is a file unless the adapter takes a directory. */
-function resolveProgram(program: string, cwd: string, adapter: ResolvedAdapter): string {
+/** The launch program, resolved against cwd. It must exist. */
+function resolveProgramPath(program: string, cwd: string): string {
   const path = resolve(cwd, program);
   if (!existsSync(path)) throw new Error(`launch program does not exist: ${path}`);
-  const real = resolveToolFile(path, { insideProject: false });
-  if (statSync(real).isDirectory() && !adapter.acceptsDirectoryProgram) {
+  return resolveToolFile(path, { insideProject: false });
+}
+
+/** A directory is launched only by an adapter that takes one (dlv for a Go package). */
+function checkProgramKind(programPath: string, adapter: ResolvedAdapter): void {
+  if (statSync(programPath).isDirectory() && !adapter.acceptsDirectoryProgram) {
     throw new Error(
-      `launch program resolves to a directory: ${real}. Adapter ${adapter.name} does not accept a directory; name a file.`,
+      `launch program resolves to a directory: ${programPath}. Adapter ${adapter.name} does not accept a directory; name a file.`,
     );
   }
-  return real;
 }
 
 /** initialize, then the launch or attach request, then configurationDone, as the DAP handshake asks. */
@@ -177,12 +186,13 @@ async function launch(args: DebugArgs): Promise<string> {
   assertNoLiveSession();
   const program = requireText(args.program, 'program is required for launch');
   const cwd = resolve(args.cwd ?? process.cwd());
-  const adapter = resolveAdapter(
-    requireText(args.adapter, 'launch requires an adapter name'),
-    cwd,
-    loadDebugConfig(),
-  );
-  const programPath = resolveProgram(program, cwd, adapter);
+  const programPath = resolveProgramPath(program, cwd);
+  const config = loadDebugConfig();
+  const adapter =
+    args.adapter !== undefined && args.adapter.trim() !== ''
+      ? resolveAdapter(args.adapter, cwd, config)
+      : resolveAdapterForProgram(programPath, cwd, config);
+  checkProgramKind(programPath, adapter);
   const session = await DebugSession.open(spawnSpec(adapter, cwd));
   setActiveSession(session);
   try {
