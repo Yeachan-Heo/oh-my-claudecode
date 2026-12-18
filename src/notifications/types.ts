@@ -112,6 +112,13 @@ export interface WebhookNotificationConfig {
   headers?: Record<string, string>;
   /** Optional HTTP method override (default: POST) */
   method?: "POST" | "PUT";
+  /**
+   * Name of the environment variable that holds the HMAC secret for the
+   * X-Hub-Signature-256 header (OMC_NOTIFY_OUTBOX=1 only). The secret itself is never stored in the config.
+   */
+  secretEnv?: string;
+  /** Queue failed deliveries for a later retry (OMC_NOTIFY_OUTBOX=1 only). Default true; false disables the queue for this webhook. */
+  retry?: boolean;
 }
 
 /** Platform config union */
@@ -174,6 +181,8 @@ export interface NotificationPayload {
   event: NotificationEvent;
   /** Session identifier */
   sessionId: string;
+  /** Caller-supplied event identifier; the event ledger dedupes on it when set */
+  eventId?: string;
   /** Pre-formatted message text */
   message: string;
   /** ISO timestamp */
@@ -188,6 +197,8 @@ export interface NotificationPayload {
   modesUsed?: string[];
   /** Context summary of what was done */
   contextSummary?: string;
+  /** Text of the last assistant reply (session-idle, shown only at a verbosity that includes the pane tail) */
+  lastAssistantMessage?: string;
   /** Session duration in milliseconds */
   durationMs?: number;
   /** Number of agents spawned */

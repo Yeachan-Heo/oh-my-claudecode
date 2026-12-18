@@ -10,6 +10,7 @@ import { OPT_IN_GROUPS, isToolGroupEnabled } from '../../scripts/lib/tool-groups
 import { isAcpEnabled } from '../acp/config.js';
 import { acpTools } from './acp-tools.js';
 import { secretTools } from './secret-tools.js';
+import { memTools } from './mem-tools.js';
 
 /** The environment the registry reads: passed in, so tests do not change process.env. */
 export type OptInEnv = Record<string, string | undefined>;
@@ -29,11 +30,12 @@ const GROUP_INSTRUCTIONS: Record<string, string> = {
   [TOOL_CATEGORIES.IMAGE]: 'image: generate_image creates and edits images.',
   [TOOL_CATEGORIES.ACP]: 'acp: acp_run sends one prompt to an external coding agent and returns its reply.',
   [TOOL_CATEGORIES.SECRETS]: 'secrets: secret_request, secret_list and secret_delete manage stored secrets; no tool returns a value.',
+  [TOOL_CATEGORIES.MEM]: 'mem: mem_search, mem_timeline and mem_get search prior transcripts in three steps.',
 };
 
 /**
  * Tools of the enabled opt-in groups, each tagged with its category. With the default environment the list is empty.
- * Each group step adds one row, for example:
+ * Each group adds one row, for example:
  *   ...(isToolGroupEnabled(TOOL_CATEGORIES.SQLITE, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
  *     ? tagCategory(sqliteTools, TOOL_CATEGORIES.SQLITE) : []),
  */
@@ -42,6 +44,8 @@ export function buildOptInTools(env: OptInEnv = process.env): ToolDef[] {
     ...(groupOn(TOOL_CATEGORIES.ACP, env) ? tagCategory(acpTools, TOOL_CATEGORIES.ACP) : []),
     ...(groupOn(TOOL_CATEGORIES.SECRETS, env)
       ? tagCategory(secretTools as unknown as ToolDef[], TOOL_CATEGORIES.SECRETS) : []),
+    ...(groupOn(TOOL_CATEGORIES.MEM, env)
+      ? tagCategory(memTools as unknown as ToolDef[], TOOL_CATEGORIES.MEM) : []),
   ];
 }
 

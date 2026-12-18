@@ -23,8 +23,10 @@ import { disconnectAll as disconnectAllLsp } from '../tools/lsp/index.js';
 import { optInInstructions } from '../tools/opt-in-tools.js';
 import { parseEnabledGroups } from '../../scripts/lib/tool-groups.mjs';
 import { recordClientCapabilities } from '../secrets/probe.js';
+import { installCrashHandlers } from '../../scripts/lib/crash-log.cjs';
 
 hardenWindowsExeSearch();
+installCrashHandlers('mcp');
 
 type StandaloneCallToolHandler = (
   request: CallToolRequest,

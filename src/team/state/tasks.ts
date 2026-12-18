@@ -38,6 +38,19 @@ const logCompletionMarkerFailure = createSwallowedErrorLogger(
 /** Lease window granted by claim, renewal, and recovery adoption. */
 export const TASK_CLAIM_LEASE_MS = 15 * 60 * 1000;
 
+/** Upper bound for OMC_TEAM_TASK_LEASE_MS. */
+const TASK_LEASE_CAP_MS = 4 * 60 * 60 * 1000;
+
+/**
+ * Lease window for claim, renewal, and recovery adoption. OMC_TEAM_TASK_LEASE_MS
+ * overrides the default; values that are not a positive number fall back to
+ * TASK_CLAIM_LEASE_MS, and larger values are capped at 4 h.
+ */
+export function taskLeaseMs(): number {
+  const ms = Number(String(process.env.OMC_TEAM_TASK_LEASE_MS ?? '').trim());
+  return Number.isFinite(ms) && ms > 0 ? Math.min(ms, TASK_LEASE_CAP_MS) : TASK_CLAIM_LEASE_MS;
+}
+
 export interface TaskDependencyFields {
   id?: unknown;
   depends_on?: unknown;
@@ -226,7 +239,7 @@ export async function claimTask(
       claim: {
         owner: workerName,
         token: claimToken,
-        leased_until: new Date(Date.now() + TASK_CLAIM_LEASE_MS).toISOString(),
+        leased_until: new Date(Date.now() + taskLeaseMs()).toISOString(),
         ...(deps.launchAttemptId ? { launch_attempt_id: deps.launchAttemptId } : {}),
       },
       version: v.version + 1,
@@ -483,7 +496,7 @@ export async function renewTaskClaim(
       ...v,
       claim: {
         ...v.claim,
-        leased_until: new Date(Date.now() + TASK_CLAIM_LEASE_MS).toISOString(),
+        leased_until: new Date(Date.now() + taskLeaseMs()).toISOString(),
       },
     };
     await deps.writeAtomic(deps.taskFilePath(deps.teamName, taskId, deps.cwd), JSON.stringify(updated, null, 2));
@@ -691,7 +704,7 @@ export async function adoptRecoveryReservations(taskIds: string[], workerName: s
       const updated: TeamTaskV2 = { ...task, status: 'in_progress', owner: workerName, claim: {
         owner: workerName,
         token: claimToken,
-        leased_until: new Date(Date.now() + TASK_CLAIM_LEASE_MS).toISOString(),
+        leased_until: new Date(Date.now() + taskLeaseMs()).toISOString(),
         ...(deps.launchAttemptId ? { launch_attempt_id: deps.launchAttemptId } : {}),
       }, version: task.version + 1, recovery_reservation: undefined, recovery_adoption: { recovery_id: reservation.recovery_id, request_id: reservation.request_id, continuation_sequence: reservation.continuation_sequence, checkpoint_path: reservation.checkpoint_path, checkpoint_hash: reservation.checkpoint_hash, replacement_worker: workerName, replacement_generation: reservation.replacement_generation, adopted_at: adoptedAt } };
       await deps.writeAtomic(deps.taskFilePath(deps.teamName, taskId, deps.cwd), JSON.stringify(updated, null, 2));

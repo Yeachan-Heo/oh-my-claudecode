@@ -9,6 +9,7 @@
 
 import { mkdirSync, existsSync, readFileSync, writeFileSync } from 'fs';
 import { dirname } from 'path';
+import { getGlobalOmcStatePath } from '../utils/paths.js';
 import { fetchAgentCard } from './card.js';
 import { runAuthorizationCodeFlow, writeStoredTokens } from './oauth.js';
 import { rpcMethods } from './rpc.js';
@@ -20,23 +21,42 @@ import {
   userAgentsFile,
   type A2aAgentEntry,
 } from './registry.js';
+import {
+  addPendingPeer,
+  cardOf,
+  createIdentity,
+  decodeCard,
+  encodeCard,
+  readIdentity,
+  readTrust,
+  setPeerStatus,
+  writeTrust,
+  type PeerStatus,
+} from './trust.js';
 
 export interface A2aCommandContext {
   cwd: string;
   /** Directory holding the user file; defaults to the OMC config dir. */
   userConfigDir?: string;
+  /** Directory holding identity.json and trust.json; defaults to the global OMC state dir's a2a folder. */
+  stateDir?: string;
   env: NodeJS.ProcessEnv;
   out: (line: string) => void;
   err: (line: string) => void;
 }
 
 export const A2A_SWITCH_MESSAGE = 'omc a2a is off. Set OMC_A2A=1 to use it.';
+export const A2A_PEERS_SWITCH_MESSAGE = 'omc a2a peers is off. Set OMC_A2A=1 and OMC_A2A_PEERS=1 to use it.';
 
 const AGENT_NAME = /^[a-z0-9_-]+$/;
 const DISCOVER_TIMEOUT_MS = 30_000;
 
 export function a2aSwitchOn(env: NodeJS.ProcessEnv): boolean {
   return env.OMC_A2A === '1';
+}
+
+export function a2aPeersSwitchOn(env: NodeJS.ProcessEnv): boolean {
+  return a2aSwitchOn(env) && env.OMC_A2A_PEERS === '1';
 }
 
 function describeAuth(agent: A2aAgentEntry): string {
@@ -229,4 +249,90 @@ export async function discoverAgent(ctx: A2aCommandContext, url: string, addName
   writeFileSync(file, `${JSON.stringify(entries, null, 2)}\n`, 'utf8');
   ctx.out(`added ${addName} to ${file}`);
   return 0;
+}
+
+function messageOf(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+/** Reports the peers switch; returns the state dir, or undefined when the switch is off. */
+function peersStateDirOrRefuse(ctx: A2aCommandContext): string | undefined {
+  if (!a2aPeersSwitchOn(ctx.env)) {
+    ctx.err(A2A_PEERS_SWITCH_MESSAGE);
+    return undefined;
+  }
+  return ctx.stateDir ?? getGlobalOmcStatePath('a2a');
+}
+
+/** Prints this instance's card. The identity is created on first use; its name and address are fixed after that. */
+export async function identityCommand(
+  ctx: A2aCommandContext,
+  options: { name?: string; address?: string },
+): Promise<number> {
+  const stateDir = peersStateDirOrRefuse(ctx);
+  if (!stateDir) return 1;
+  try {
+    const existing = readIdentity(stateDir);
+    if (existing && (options.name !== undefined || options.address !== undefined)) {
+      ctx.err('the identity already exists; its name and address are fixed after the first run');
+      return 1;
+    }
+    const identity = existing ?? createIdentity(stateDir, { name: options.name ?? 'omc', address: options.address });
+    ctx.out(encodeCard(cardOf(identity)));
+    return 0;
+  } catch (error) {
+    ctx.err(`identity failed: ${messageOf(error)}`);
+    return 1;
+  }
+}
+
+/** Adds a peer from its card. The peer stays pending until `peers accept`. */
+export async function addPeerCommand(ctx: A2aCommandContext, cardText: string): Promise<number> {
+  const stateDir = peersStateDirOrRefuse(ctx);
+  if (!stateDir) return 1;
+  try {
+    const identity = readIdentity(stateDir);
+    if (!identity) {
+      ctx.err('no identity in this state dir; run omc a2a id first');
+      return 1;
+    }
+    const card = decodeCard(cardText);
+    writeTrust(stateDir, addPendingPeer(readTrust(stateDir), card, identity));
+    ctx.out(`added ${card.name} as pending`);
+    return 0;
+  } catch (error) {
+    ctx.err(`peers add failed: ${messageOf(error)}`);
+    return 1;
+  }
+}
+
+/** Sets a peer to accepted or revoked. */
+export async function setPeerStatusCommand(ctx: A2aCommandContext, name: string, status: PeerStatus): Promise<number> {
+  const stateDir = peersStateDirOrRefuse(ctx);
+  if (!stateDir) return 1;
+  try {
+    writeTrust(stateDir, setPeerStatus(readTrust(stateDir), name, status));
+    ctx.out(`${name} ${status}`);
+    return 0;
+  } catch (error) {
+    ctx.err(`peers failed: ${messageOf(error)}`);
+    return 1;
+  }
+}
+
+/** Lists peers as name, status and address. */
+export async function listPeersCommand(ctx: A2aCommandContext): Promise<number> {
+  const stateDir = peersStateDirOrRefuse(ctx);
+  if (!stateDir) return 1;
+  try {
+    const { peers } = readTrust(stateDir);
+    if (peers.length === 0) ctx.out('no peers');
+    for (const peer of peers) {
+      ctx.out(`${peer.name}\t${peer.status}\t${peer.address ?? '-'}`);
+    }
+    return 0;
+  } catch (error) {
+    ctx.err(`peers failed: ${messageOf(error)}`);
+    return 1;
+  }
 }
