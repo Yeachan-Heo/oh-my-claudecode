@@ -207,7 +207,8 @@ describe('operate loop with a fake pane', () => {
     scriptPanes([{ content: IDLE_SCREEN }]);
     const resumed = readOperateState(ctx.omcRoot, 'a1b2c3d4');
     expect(resumed?.promptSent).toBe(true);
-    const second = await run({ ...resumed!, maxIterations: 2 }, clock);
+    if (!resumed) throw new Error('the first run did not save its state');
+    const second = await run({ ...resumed, maxIterations: 2 }, clock);
     expect(second.status).toBe('completed_unverified');
     expect(sentTexts()).toEqual([startPrompt('Ship the parser fix')]);
   });
@@ -327,7 +328,7 @@ describe('repair prompts and keyword detection', () => {
         env: { ...process.env, HOME: cwd },
         timeout: 30000,
       }).trim();
-      const output = raw ? (JSON.parse(raw) as { hookSpecificOutput?: { additionalContext?: string } }) : {};
+      const output: { hookSpecificOutput?: { additionalContext?: string } } = raw ? JSON.parse(raw) : {};
       const context = output.hookSpecificOutput?.additionalContext ?? '';
       expect(context, prompt).not.toMatch(/<[a-z-]+-mode>|MAGIC KEYWORD/);
     }
