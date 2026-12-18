@@ -16,7 +16,7 @@ The plugin ships agents, skills, command files, and one configured MCP server. A
 - [Legacy MCP Team Runtime Tools (Deprecated)](#legacy-mcp-team-runtime-tools-deprecated-opt-in-only)
 - [Agents (19 Total)](#agents-19-total)
 - [Goal Workflow UX: `/goal`, Ralph, Team, Ultragoal](#goal-workflow-ux-goal-ralph-team-ultragoal)
-|- [Skills (85 Total)](#skills-85-total)
+|- [Skills (86 Total)](#skills-86-total)
 - [Slash Commands](#slash-commands)
 - [Shipyard Methodology](./shipyard.md) — governed delivery & shared harness map
 - [Claude Code `/goal` Adapter Design](#claude-code-goal-adapter-design)
@@ -715,6 +715,25 @@ omc checkpoint rollback <id> --force
 - `rollback` refuses to discard uncommitted changes unless `--force` is passed
 - Requires a git repository; no external storage is involved
 
+### `omc integration-branch`
+
+Rebuilds one local integration branch from an ordered list of source branches. Opt-in: the command is registered only when `OMC_INTEGRATION_BRANCH=1`.
+
+```bash
+export OMC_INTEGRATION_BRANCH=1
+omc integration-branch configure --base-ref main --integration-branch integration --source-branch feat-a --source-branch feat-b
+omc integration-branch status --refresh-remotes
+omc integration-branch sync            # preview: candidate commit only
+omc integration-branch sync --execute  # move the local integration branch
+```
+
+- The plan and the sync receipt are local state in `.omc/integration-branch.json`; the file must be git-ignored
+- `sync` merges the exact source heads in order in a temporary worktree; the integration branch moves only after every merge succeeded
+- `status` reports `drifted` with `drift_reasons` when the base, a source, or the integration head moved since the last sync
+- `--refresh-remotes` fetches only the configured remote-tracking refs; the command never pushes or changes source branches
+- Output is JSON; exit codes: `0` success, `1` a sync that did not finish (for example a merge conflict), `2` invalid state
+- Requires Git 2.36 or later
+
 ### `omc lookout`
 
 Pre-flight danger scan for autonomous runs. Before an unattended effort starts (graph run, autopilot, launch, a multi-agent team), lookout scans the task briefing and the workspace state and reports machine-readable findings. Advisory by design: it never blocks, never mutates, and has no skip-file backdoor.
@@ -985,7 +1004,7 @@ Autopilot continues to own cancel, resume, cleanup, state inspection, HUD, and S
 
 V1 deliberately defers `stageModels` and all model/provider/role routing, inline/no-spawn execution, dynamic commands/modes/state files, arbitrary stages/prompts/plugins and control-flow extensions, and the separate custom-skill inline-array frontmatter parser mismatch. See [ADR 03487](./adr/03487-named-autopilot-stage-profiles.md) for the decision record.
 
-## Skills (85 Total)
+## Skills (86 Total)
 
 Includes bundled workflow, utility, domain, and compatibility skills. Runtime truth comes from the builtin skill loader scanning `skills/*/SKILL.md` and expanding aliases declared in frontmatter.
 
@@ -1031,6 +1050,7 @@ Marketplace/plugin installs compact the native plugin `skills/*/SKILL.md` files 
 | `harbor`                  | Shipyard intake gate: verify external issues and PRs, hand a signature docket  | `/oh-my-claudecode:harbor`                  |
 | `how`                     | Two-pass subsystem walkthrough: explore, then explain with file:line citations | `/oh-my-claudecode:how`                     |
 | `hud`                     | Configure HUD/statusline                                                        | `/oh-my-claudecode:hud`                     |
+| `integration-branch`      | Rebuild one local integration branch from ordered source branches (opt-in)      | `/oh-my-claudecode:integration-branch`      |
 | `intent`                  | Internal requirements intake for non-engineer contributors                      | `/oh-my-claudecode:intent`                  |
 | `interrogate`             | Adversarial three-reviewer panel over a diff or design; run-proven findings, severity-merged verdict | `/oh-my-claudecode:interrogate`             |
 | `in-your-own-words`       | Play back the goal, problem, and success check before work starts              | `/oh-my-claudecode:in-your-own-words`       |
