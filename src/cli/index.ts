@@ -87,6 +87,7 @@ import { intakeCommand } from './commands/intake.js';
 import { factoryCommand } from './commands/factory.js';
 import { watchCommand } from './commands/watch.js';
 import { channelCommand } from './commands/channel.js';
+import { msgraphCommand } from './commands/msgraph.js';
 import { warnIfWin32 } from './win32-warning.js';
 import { autoresearchCommand } from './autoresearch.js';
 import { parseHudWatchInterval, runHudWatchLoop } from './hud-watch.js';
@@ -1852,6 +1853,7 @@ program.addCommand(serveCommand());
 program.addCommand(notifyCommand());
 program.addCommand(watchCommand());
 program.addCommand(channelCommand());
+program.addCommand(msgraphCommand());
 
 /**
  * Returns the fully-configured commander program.
