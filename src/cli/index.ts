@@ -56,7 +56,7 @@ import { sessionSearchCommand } from './commands/session-search.js';
 import { sessionFrictionReportCommand } from './commands/session-friction-report.js';
 import { qualityGatesListCommand } from './commands/quality-gates.js';
 import { finalizeCheck, finalizeInit, finalizeRecordReview, finalizeRequire, finalizeRun } from './commands/finalize.js';
-import { ciEvidenceChallenge, ciEvidenceCollect } from '../lib/ci-evidence/commands.js';
+import { ciEvidenceChallenge, ciEvidenceCollect, ciEvidenceSign } from '../lib/ci-evidence/commands.js';
 import { teamCommand } from './commands/team.js';
 import { ralphthonCommand } from './commands/ralphthon.js';
 import { ultragoalCommand, ULTRAGOAL_HELP } from './commands/ultragoal.js';
@@ -1367,6 +1367,24 @@ ciEvidenceCmd
   .requiredOption('--out <path>', 'challenge file to write (mode 0600)')
   .action((options) => {
     process.exitCode = ciEvidenceChallenge({ bundlePath: options.bundle, outPath: options.out });
+  });
+
+ciEvidenceCmd
+  .command('sign')
+  .description('Sign a challenged bundle with an Ed25519 key after collecting the run again')
+  .requiredOption('--bundle <path>', 'evidence bundle')
+  .requiredOption('--challenge <path>', 'challenge from ci-evidence challenge')
+  .requiredOption('--key <path>', 'Ed25519 private key, PEM, mode 0600')
+  .requiredOption('--policy <path>', 'CI evidence policy the bundle was collected with')
+  .requiredOption('--out <path>', 'signed evidence file to write (mode 0600)')
+  .action((options) => {
+    process.exitCode = ciEvidenceSign({
+      bundlePath: options.bundle,
+      challengePath: options.challenge,
+      keyPath: options.key,
+      policyPath: options.policy,
+      outPath: options.out,
+    });
   });
 
 /**

@@ -1,3 +1,4 @@
+import { generateKeyPairSync, verify } from 'node:crypto';
 import { chmodSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
@@ -5,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { readBundle, sealBundle, type CiBundleBody } from '../bundle.js';
 import { canonicalJson, CiEvidenceError, sha256Hex } from '../canonical.js';
 import { nonceState } from '../challenge.js';
-import { ciEvidenceChallenge, ciEvidenceCollect } from '../commands.js';
+import { ciEvidenceChallenge, ciEvidenceCollect, ciEvidenceSign } from '../commands.js';
 import { parseCiPolicy, readCiPolicy } from '../policy.js';
 
 const COMMIT = 'a'.repeat(40);
@@ -277,5 +278,127 @@ describe('ci challenge', () => {
     expect(() => statSync(outPath)).toThrow();
     writeFileSync(bundlePath, `${JSON.stringify(BUNDLE_BODY, null, 2)}\n`);
     expect(ciEvidenceChallenge({ bundlePath, outPath, omcRoot, now: NOW, log: () => {} })).toBe(2);
+  });
+});
+
+/** Puts the fake gh first on PATH; returns the function that restores PATH and removes it. */
+function installFakeGh(): () => void {
+  const binDir = mkdtempSync(join(tmpdir(), 'ci-evidence-gh-'));
+  writeFileSync(join(binDir, 'gh'), FAKE_GH, { mode: 0o755 });
+  chmodSync(join(binDir, 'gh'), 0o755);
+  const originalPath = process.env.PATH;
+  process.env.PATH = `${binDir}${delimiter}${originalPath ?? ''}`;
+  return () => {
+    if (originalPath === undefined) delete process.env.PATH;
+    else process.env.PATH = originalPath;
+    rmSync(binDir, { recursive: true, force: true });
+  };
+}
+
+describe('ci sign', () => {
+  let dir: string;
+  let omcRoot: string;
+  let keyPath: string;
+  let policyPath: string;
+  let publicKeyPem: string;
+  let restoreGh: () => void;
+  let originalFixtures: string | undefined;
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), 'ci-evidence-sign-'));
+    omcRoot = join(dir, '.omc');
+    restoreGh = installFakeGh();
+    originalFixtures = process.env.FAKE_GH_FIXTURES;
+    writeFileSync(join(dir, 'fixtures.json'), JSON.stringify(successFixtures()));
+    process.env.FAKE_GH_FIXTURES = join(dir, 'fixtures.json');
+    policyPath = join(dir, 'ci-policy.json');
+    writeFileSync(policyPath, JSON.stringify(policyFor()));
+    const pair = generateKeyPairSync('ed25519');
+    keyPath = join(dir, 'key.pem');
+    writeFileSync(keyPath, pair.privateKey.export({ type: 'pkcs8', format: 'pem' }) as string, { mode: 0o600 });
+    chmodSync(keyPath, 0o600);
+    publicKeyPem = pair.publicKey.export({ type: 'spki', format: 'pem' }) as string;
+  });
+
+  afterEach(() => {
+    restoreGh();
+    if (originalFixtures === undefined) delete process.env.FAKE_GH_FIXTURES;
+    else process.env.FAKE_GH_FIXTURES = originalFixtures;
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  /** Collects the bundle and issues its challenge; the challenge is issued at `challengeNow`. */
+  function bundleAndChallenge(challengeNow: number = NOW): { bundlePath: string; challengePath: string } {
+    const bundlePath = join(dir, 'b.json');
+    const challengePath = join(dir, 'c.json');
+    expect(ciEvidenceCollect({ policyPath, run: '123', attempt: '1', outPath: bundlePath, now: NOW, log: () => {} })).toBe(0);
+    expect(ciEvidenceChallenge({ bundlePath, outPath: challengePath, omcRoot, now: challengeNow, log: () => {} })).toBe(0);
+    return { bundlePath, challengePath };
+  }
+
+  function signWith(bundlePath: string, challengePath: string, log: string[] = []): number {
+    return ciEvidenceSign({
+      bundlePath, challengePath, keyPath, policyPath, omcRoot,
+      outPath: join(dir, 's.json'), now: NOW, log: (line) => log.push(line),
+    });
+  }
+
+  it('signs the challenge fields with the key and marks the nonce used', () => {
+    const { bundlePath, challengePath } = bundleAndChallenge();
+    expect(signWith(bundlePath, challengePath)).toBe(0);
+    const signed = JSON.parse(readFileSync(join(dir, 's.json'), 'utf8'));
+    expect(statSync(join(dir, 's.json')).mode & 0o777).toBe(0o600);
+    const { signature, ...challenge } = signed;
+    const message = canonicalJson({
+      nonce: challenge.nonce,
+      artifact_sha256: challenge.artifact_sha256,
+      commit: challenge.commit,
+      run_id: challenge.run_id,
+      attempt: challenge.attempt,
+    });
+    expect(Buffer.from(signature, 'base64')).toHaveLength(64);
+    expect(verify(null, Buffer.from(message), publicKeyPem, Buffer.from(signature, 'base64'))).toBe(true);
+    expect(nonceState(omcRoot, challenge.nonce)).toBe('used');
+  });
+
+  it('refuses a key that is not mode 0600, with exit code 2 and no output', () => {
+    const { bundlePath, challengePath } = bundleAndChallenge();
+    chmodSync(keyPath, 0o644);
+    const log: string[] = [];
+    expect(signWith(bundlePath, challengePath, log)).toBe(2);
+    expect(log.join('\n')).toMatch(/mode 0600/);
+    expect(() => statSync(join(dir, 's.json'))).toThrow();
+  });
+
+  it('refuses a challenge whose artifact digest is not the bundle digest', () => {
+    const { bundlePath, challengePath } = bundleAndChallenge();
+    const challenge = JSON.parse(readFileSync(challengePath, 'utf8'));
+    writeFileSync(challengePath, JSON.stringify({ ...challenge, artifact_sha256: 'e'.repeat(64) }), { mode: 0o600 });
+    expect(signWith(bundlePath, challengePath)).toBe(2);
+    expect(() => statSync(join(dir, 's.json'))).toThrow();
+  });
+
+  it('refuses a second signature with the same challenge', () => {
+    const { bundlePath, challengePath } = bundleAndChallenge();
+    expect(signWith(bundlePath, challengePath)).toBe(0);
+    const log: string[] = [];
+    expect(signWith(bundlePath, challengePath, log)).toBe(2);
+    expect(log.join('\n')).toMatch(/challenge already used/);
+  });
+
+  it('refuses a challenge issued two hours earlier', () => {
+    const { bundlePath, challengePath } = bundleAndChallenge(NOW - 2 * 60 * 60 * 1000);
+    const log: string[] = [];
+    expect(signWith(bundlePath, challengePath, log)).toBe(2);
+    expect(log.join('\n')).toMatch(/expired/);
+  });
+
+  it('refuses when a fresh collection no longer reproduces the bundle digest', () => {
+    const { bundlePath, challengePath } = bundleAndChallenge();
+    const fixtures = successFixtures();
+    fixtures[`${REPO}/actions/runs/123/attempts/1`].completed_at = new Date(NOW - 30 * 60 * 1000).toISOString();
+    writeFileSync(join(dir, 'fixtures.json'), JSON.stringify(fixtures));
+    expect(signWith(bundlePath, challengePath)).toBe(2);
+    expect(() => statSync(join(dir, 's.json'))).toThrow();
   });
 });

@@ -7,8 +7,9 @@ import { readBundle, sealBundle } from './bundle.js';
 import { CiEvidenceError } from './canonical.js';
 import { issueChallenge } from './challenge.js';
 import { collectCiBundle } from './collect.js';
-import { readDocument, writeOwnerOnlyFile } from './files.js';
+import { readDocument, readOwnerOnlyFile, writeOwnerOnlyFile } from './files.js';
 import { readCiPolicy } from './policy.js';
+import { loadSigningKey, readChallenge, signChallenge } from './sign.js';
 import { getOmcRoot } from '../worktree-paths.js';
 
 export type CiEvidenceLog = (line: string) => void;
@@ -48,6 +49,35 @@ export function ciEvidenceChallenge(options: ChallengeOptions): number {
     return 0;
   } catch (error) {
     return report(log, 'challenge', error);
+  }
+}
+
+export interface SignOptions {
+  bundlePath: string;
+  challengePath: string;
+  keyPath: string;
+  /** Policy of the bundle; the evidence is collected again with it before signing. */
+  policyPath: string;
+  outPath: string;
+  omcRoot?: string;
+  now?: number;
+  log?: CiEvidenceLog;
+}
+
+/** `omc ci-evidence sign`: signs a challenged bundle after a fresh collection reproduces its digest. */
+export function ciEvidenceSign(options: SignOptions): number {
+  const log = options.log ?? defaultLog;
+  try {
+    const bundle = readBundle(readDocument(options.bundlePath, 'ci bundle'));
+    const challenge = readChallenge(readOwnerOnlyFile(options.challengePath, 'ci challenge'));
+    const privateKey = loadSigningKey(readOwnerOnlyFile(options.keyPath, 'ci signing key'));
+    const policy = readCiPolicy(options.policyPath);
+    const omcRoot = options.omcRoot ?? getOmcRoot(process.cwd());
+    const signed = signChallenge({ bundle, challenge, privateKey, policy, omcRoot, now: options.now ?? Date.now() });
+    writeOwnerOnlyFile(options.outPath, signed);
+    return 0;
+  } catch (error) {
+    return report(log, 'sign', error);
   }
 }
 
