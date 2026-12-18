@@ -364,3 +364,245 @@ export function summarizeProfile(profile, { top = 15 } = {}) {
     root_cause_proven: false,
   };
 }
+
+// Heap snapshots (V8 .heapsnapshot). The layout comes from snapshot.meta, so
+// field offsets are looked up by name, never assumed. The whole file is parsed
+// into memory; the caller enforces the size limit before reading.
+
+const HEAP_CLASS_TYPES = new Set(['object', 'closure']);
+const RETAINER_DEPTH = 6;
+const ZERO_TOTAL = Object.freeze({ count: 0, size: 0 });
+
+function metaIndex(fields, name) {
+  const index = fields.indexOf(name);
+  if (index < 0) fail(`not a V8 heap snapshot: meta lacks ${name}`);
+  return index;
+}
+
+function parseHeapGraph(text) {
+  let json;
+  try {
+    json = JSON.parse(text);
+  } catch {
+    fail('not a V8 heap snapshot: file is not valid JSON');
+  }
+  const meta = json?.snapshot?.meta;
+  if (!meta || typeof meta !== 'object' || !Array.isArray(json.nodes) || !Array.isArray(json.edges)
+    || !Array.isArray(json.strings)) {
+    fail('not a V8 heap snapshot: missing snapshot.meta, nodes, edges or strings');
+  }
+  const { node_fields: nodeFields, edge_fields: edgeFields } = meta;
+  const nodeTypes = meta.node_types?.[0];
+  const edgeTypes = meta.edge_types?.[0];
+  if (!Array.isArray(nodeFields) || !Array.isArray(edgeFields)
+    || !Array.isArray(nodeTypes) || !Array.isArray(edgeTypes)) {
+    fail('not a V8 heap snapshot: meta lacks field or type lists');
+  }
+  const graph = {
+    nodes: json.nodes,
+    edges: json.edges,
+    strings: json.strings,
+    nodeTypes,
+    edgeTypes,
+    nf: nodeFields.length,
+    ef: edgeFields.length,
+    iType: metaIndex(nodeFields, 'type'),
+    iName: metaIndex(nodeFields, 'name'),
+    iSize: metaIndex(nodeFields, 'self_size'),
+    iEdgeCount: metaIndex(nodeFields, 'edge_count'),
+    eType: metaIndex(edgeFields, 'type'),
+    eName: metaIndex(edgeFields, 'name_or_index'),
+    eTo: metaIndex(edgeFields, 'to_node'),
+    nodeCount: 0,
+    edgeCount: 0,
+  };
+  if (json.nodes.length % graph.nf || json.edges.length % graph.ef) {
+    fail('heap snapshot is malformed: array lengths do not match meta');
+  }
+  graph.nodeCount = json.nodes.length / graph.nf;
+  graph.edgeCount = json.edges.length / graph.ef;
+  let declared = 0;
+  for (let i = 0; i < graph.nodeCount; i++) declared += json.nodes[i * graph.nf + graph.iEdgeCount];
+  if (declared !== graph.edgeCount) fail('heap snapshot is malformed: edge_count does not match edges');
+  return graph;
+}
+
+const nodeTypeName = (graph, i) => graph.nodeTypes[graph.nodes[i * graph.nf + graph.iType]];
+const nodeName = (graph, i) => String(graph.strings[graph.nodes[i * graph.nf + graph.iName]]);
+const nodeSize = (graph, i) => graph.nodes[i * graph.nf + graph.iSize];
+const edgeTypeName = (graph, flat) => graph.edgeTypes[graph.edges[flat * graph.ef + graph.eType]];
+
+function edgeLabel(graph, flat) {
+  const type = edgeTypeName(graph, flat);
+  const raw = graph.edges[flat * graph.ef + graph.eName];
+  // element and hidden edges store a numeric index, not a string.
+  const name = type === 'element' || type === 'hidden' ? `[${raw}]` : String(graph.strings[raw]);
+  return `${type}:${name}`;
+}
+
+function classTotals(graph) {
+  const totals = new Map();
+  for (let i = 0; i < graph.nodeCount; i++) {
+    if (!HEAP_CLASS_TYPES.has(nodeTypeName(graph, i))) continue;
+    const name = nodeName(graph, i);
+    const row = totals.get(name) ?? { count: 0, size: 0 };
+    row.count += 1;
+    row.size += nodeSize(graph, i);
+    totals.set(name, row);
+  }
+  return totals;
+}
+
+const byText = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
+
+function singleRows(totals, top) {
+  return [...totals]
+    .map(([name, row]) => ({ name, count: row.count, selfSize: row.size }))
+    .sort((a, b) => b.selfSize - a.selfSize || byText(a.name, b.name))
+    .slice(0, top);
+}
+
+function diffRows(before, after, top) {
+  const names = new Set([...before.keys(), ...after.keys()]);
+  const rows = [...names].map((name) => {
+    const b = before.get(name) ?? ZERO_TOTAL;
+    const a = after.get(name) ?? ZERO_TOTAL;
+    return {
+      name,
+      countDelta: a.count - b.count,
+      sizeDelta: a.size - b.size,
+      countBefore: b.count,
+      countAfter: a.count,
+    };
+  });
+  return rows
+    .sort((a, b) => b.countDelta - a.countDelta || b.sizeDelta - a.sizeDelta || byText(a.name, b.name))
+    .slice(0, top);
+}
+
+/**
+ * Per-class rows. One snapshot: count and self size. Two snapshots (before,
+ * after): growth between them, largest count increase first.
+ */
+export function summarizeHeap(texts, { top = 15 } = {}) {
+  if (!Number.isInteger(top) || top < 1 || top > 50) fail('top must be an integer from 1 to 50');
+  if (!Array.isArray(texts) || texts.length < 1 || texts.length > 2) fail('heap needs one or two snapshots');
+  const graphs = texts.map(parseHeapGraph);
+  if (graphs.length === 1) return singleRows(classTotals(graphs[0]), top);
+  return diffRows(classTotals(graphs[0]), classTotals(graphs[1]), top);
+}
+
+// Reverse index of strong edges: head[node] starts a list of edges that point
+// at node, and from[flat] is the node holding that edge. Weak edges do not keep
+// an object alive, so they are left out.
+function retainerIndex(graph) {
+  const head = new Int32Array(graph.nodeCount).fill(-1);
+  const next = new Int32Array(graph.edgeCount);
+  const from = new Int32Array(graph.edgeCount);
+  let flat = 0;
+  for (let i = 0; i < graph.nodeCount; i++) {
+    const count = graph.nodes[i * graph.nf + graph.iEdgeCount];
+    for (let k = 0; k < count; k++, flat++) {
+      if (edgeTypeName(graph, flat) === 'weak') continue;
+      const to = graph.edges[flat * graph.ef + graph.eTo] / graph.nf;
+      if (!Number.isInteger(to) || to < 0 || to >= graph.nodeCount) {
+        fail('heap snapshot is malformed: edge target out of range');
+      }
+      from[flat] = i;
+      next[flat] = head[to];
+      head[to] = flat;
+    }
+  }
+  return { head, next, from };
+}
+
+// Breadth-first search from the instance toward a synthetic root (GC roots),
+// so the first chain found is a shortest one. Only the first RETAINER_DEPTH hops
+// are searched. When no root is found, the chain ends at the deepest node reached.
+function retainerChain(graph, index, target) {
+  const toward = new Map([[target, null]]); // node -> { child, label } toward the target
+  const depth = new Map([[target, 0]]);
+  const queue = [target];
+  let root;
+  let deepest = target;
+  let truncated = false;
+  search: for (let next = 0; next < queue.length; next++) {
+    const node = queue[next];
+    for (let flat = index.head[node]; flat !== -1; flat = index.next[flat]) {
+      const parent = index.from[flat];
+      if (toward.has(parent)) continue;
+      const hops = depth.get(node) + 1;
+      toward.set(parent, { child: node, label: edgeLabel(graph, flat) });
+      if (nodeTypeName(graph, parent) === 'synthetic') {
+        root = parent;
+        break search;
+      }
+      if (hops < RETAINER_DEPTH) {
+        depth.set(parent, hops);
+        queue.push(parent);
+        deepest = parent;
+      } else {
+        truncated = true;
+      }
+    }
+  }
+  const chain = [];
+  let node = root ?? deepest;
+  while (node !== target) {
+    const step = toward.get(node);
+    chain.push({ name: nodeName(graph, node), edge: step.label });
+    node = step.child;
+  }
+  chain.push({ name: nodeName(graph, target) });
+  let end = 'no_strong_retainer';
+  if (root !== undefined) end = 'root';
+  else if (truncated) end = 'depth_limit';
+  return { chain, end };
+}
+
+/**
+ * Retainer chains for the first three instances of `className`, root-first.
+ * Each entry except the last carries `edge`, the edge from it to the next entry.
+ * `end` is root, depth_limit (no root within six hops; chain is partial) or
+ * no_strong_retainer (only weak edges or no edges reach the instance).
+ */
+export function retainerReport(text, className) {
+  requireText(className, 'class');
+  const graph = parseHeapGraph(text);
+  const index = retainerIndex(graph);
+  const samples = [];
+  for (let i = 0; i < graph.nodeCount && samples.length < 3; i++) {
+    if (HEAP_CLASS_TYPES.has(nodeTypeName(graph, i)) && nodeName(graph, i) === className) {
+      samples.push(retainerChain(graph, index, i));
+    }
+  }
+  return { class: className, samples };
+}
+
+function formatTable(header, rows) {
+  const table = [header, ...rows];
+  const widths = header.map((_, column) => Math.max(...table.map((row) => row[column].length)));
+  return table.map((row) => row.map((cell, column) => cell.padEnd(widths[column])).join('  ').trimEnd()).join('\n');
+}
+
+/** Human-readable text for the result of summarizeHeap or retainerReport. */
+export function formatHeapText(result) {
+  if (!Array.isArray(result)) {
+    if (!result.samples.length) return `no object or closure named ${result.class}\n`;
+    return `${result.samples.map(({ chain, end }) => {
+      const path = chain.map((entry) => (entry.edge === undefined ? entry.name : `${entry.name} --${entry.edge}-->`));
+      return `${path.join(' ')}  [end: ${end}]`;
+    }).join('\n')}\n`;
+  }
+  if (!result.length) return 'no object or closure classes\n';
+  if ('countDelta' in result[0]) {
+    return `${formatTable(
+      ['countDelta', 'sizeDelta', 'name'],
+      result.map((row) => [String(row.countDelta), String(row.sizeDelta), row.name]),
+    )}\n`;
+  }
+  return `${formatTable(
+    ['count', 'selfSize', 'name'],
+    result.map((row) => [String(row.count), String(row.selfSize), row.name]),
+  )}\n`;
+}

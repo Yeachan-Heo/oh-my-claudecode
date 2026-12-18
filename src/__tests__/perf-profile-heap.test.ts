@@ -191,7 +191,8 @@ describe('perf-profile heap: refusals', () => {
   });
 
   it('exits 2 and names the limit when a file exceeds --max-mb', () => {
-    const a = writeSnapshot(after);
+    // Trailing whitespace keeps the file valid JSON and above 0.001 MB.
+    const a = writeSnapshot(`${after}${' '.repeat(4096)}`);
     const result = runCli(['heap', a, '--max-mb', '0.001']);
 
     expect(result.status).toBe(2);
