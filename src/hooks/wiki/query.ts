@@ -15,6 +15,7 @@ import {
 import {
   readAllPages,
   appendLog,
+  isActivePage,
 } from './storage.js';
 import { pagesAt } from './past-time.js';
 
@@ -81,10 +82,11 @@ export function queryWiki(
   queryText: string,
   options: WikiQueryOptions = {},
 ): WikiQueryMatch[] {
-  const { tags: filterTags, category, limit = 20, knownAsOf, asOf } = options;
-  const pages = knownAsOf !== undefined || asOf !== undefined
+  const { tags: filterTags, category, limit = 20, knownAsOf, asOf, includeInactive = false } = options;
+  const selected = knownAsOf !== undefined || asOf !== undefined
     ? pagesAt(root, { knownAsOf, asOf })
     : readAllPages(root);
+  const pages = includeInactive ? selected : selected.filter(isActivePage);
   const queryLower = queryText.toLowerCase();
   const queryTerms = tokenize(queryText);
 

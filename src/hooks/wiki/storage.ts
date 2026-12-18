@@ -429,7 +429,13 @@ export function deletePageUnsafe(root: string, filename: string): boolean {
  */
 export function updateIndexUnsafe(root: string): void {
   const wikiDir = ensureWikiDir(root);
-  atomicWriteFileSync(join(wikiDir, INDEX_FILE), renderIndex(readAllPages(root), new Date().toISOString()));
+  const active = readAllPages(root).filter(isActivePage);
+  atomicWriteFileSync(join(wikiDir, INDEX_FILE), renderIndex(active, new Date().toISOString()));
+}
+
+/** True for a page that is served by default: not superseded and not withdrawn. */
+export function isActivePage(page: WikiPage): boolean {
+  return page.frontmatter.lifecycle === undefined || page.frontmatter.lifecycle === 'active';
 }
 
 /** The index.md text for these pages, grouped by category. */

@@ -6,7 +6,9 @@
  * Merges are never automatic.
  */
 
+import { randomUUID } from 'crypto';
 import { readGraphSchema } from './relations.js';
+import { runWikiLifecycle } from './lifecycle.js';
 import { readAllPages, resolveStoredLinks } from './storage.js';
 import type { WikiPage } from './types.js';
 
@@ -130,9 +132,21 @@ function neighbourSet(page: WikiPage, byFilename: Map<string, WikiPage>): Set<st
   return names;
 }
 
-/** apply: only the approved pairs, and only with OMC_WIKI_HISTORY=1. */
+/**
+ * apply: merges each approved pair with the wiki lifecycle merge. The first page of a pair
+ * survives and the second is archived. Only with OMC_WIKI_HISTORY=1.
+ */
 function applyApproved(root: string, approved: WikiMergePair[]): string {
   if (approved.length === 0) throw new Error('not approved: list the pairs to merge in approved');
   if (process.env.OMC_WIKI_HISTORY !== '1') throw new Error('requires OMC_WIKI_HISTORY=1');
-  throw new Error('apply needs the wiki_lifecycle merge, which this build does not have yet');
+  return approved.map(pair => {
+    const receipt = runWikiLifecycle(root, {
+      action: 'merge',
+      page: pair.a,
+      other: pair.b,
+      requestId: `merge-${randomUUID()}`,
+      reason: 'approved merge',
+    });
+    return `merged ${pair.b} into ${pair.a} (receipt ${receipt.requestId})`;
+  }).join('\n');
 }
