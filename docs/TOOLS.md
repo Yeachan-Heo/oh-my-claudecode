@@ -867,6 +867,16 @@ Used internally by the `deepinit` skill (`/oh-my-claudecode:deepinit`) to enable
 
 ---
 
+## Meetings
+
+### Tool
+
+The `meetings` tool is in the `meetings` opt-in group. It is registered only with `OMC_ENABLE_TOOLS` naming `meetings` and `OMC_MEETINGS=1`. Its actions add a spoken line to a meeting transcript, report the line count and whether the meeting ended, stop the meeting, and return the notes so far.
+
+#### `meetings`
+
+Actions: `add` (speaker, text), `status`, `stop`, `notes`. The meeting id is letters, digits, `-` or `_`. Recording runs in `omc meet transcript start <id>`, which writes the notes every five minutes until `omc meet transcript stop <id>`.
+
 ## Enabling Tool Groups
 
 Set `OMC_ENABLE_TOOLS` to a comma-separated list of opt-in group names to register their tools on the standalone MCP server and the in-process server when the server starts. Opt-in groups are off by default, so the default tool list does not change. Names are case-insensitive. An unknown name is reported once on stderr and ignored. A group named in both `OMC_ENABLE_TOOLS` and `OMC_DISABLE_TOOLS` stays hidden.
@@ -890,6 +900,7 @@ While a group is enabled, the server sends one instructions line for it.
 | `research` | `research_start`, `research_ledger`, `research_exec`, `research_complete` |
 | `ssh` | `ssh_exec` |
 | `image` | `generate_image` |
+| `meetings` | `meetings` (also needs `OMC_MEETINGS=1`) |
 
 ## Disabling Tool Groups
 
@@ -914,6 +925,7 @@ export OMC_DISABLE_TOOLS="lsp,python-repl,project-memory"
 | `wiki` | all `wiki_*` tools |
 | `task-list` | `task_list` |
 | `interop` | interop tools of the in-process server (registered with `OMC_INTEROP_TOOLS_ENABLED=1`) |
+| `meetings` | `meetings` |
 
 The opt-in groups of [Enabling Tool Groups](#enabling-tool-groups) accept the same names here, and this setting wins over `OMC_ENABLE_TOOLS`.
 
