@@ -1,0 +1,54 @@
+# Standalone MCP server on SDK 2.x (`OMC_MCP_SDK=2`)
+
+`OMC_MCP_SDK=2` serves the standalone MCP server (`src/mcp/standalone-server.ts`) on `@modelcontextprotocol/server`
+2.x. The switch is off by default; without it the server runs on `@modelcontextprotocol/sdk` 1.x as before.
+The team server and the channel servers stay on SDK 1.x.
+
+## Probe S1: package contents (static, nothing installed)
+
+Method: `npm view @modelcontextprotocol/server` and `npm pack` of `@modelcontextprotocol/server@2.6.0` and
+`@modelcontextprotocol/core@2.6.0` into a temporary directory with a temporary `HOME`. The tarballs were unpacked and read.
+Nothing was installed or built.
+
+| Question | Result |
+|---|---|
+| Latest version | 2.6.0 (Apache-2.0, `engines.node >=20`) |
+| Dependencies | `zod ^4.2.0`, `@opentelemetry/api ~1.9.0`, `@modelcontextprotocol/core 2.6.0` |
+| Module format | `type: module`; `main` `./dist/index.cjs`; `import` and `require` exports |
+| `ext/tasks` and `TasksExtension` | present (`dist/ext/tasks/index.mjs`) |
+| Task methods | `TasksExtension.setup` registers `tasks/get`, `tasks/update`, `tasks/cancel` and the `tools/call` middleware |
+| Stdio entry | `@modelcontextprotocol/server/stdio` exports `serveStdio` and `StdioServerTransport` |
+| zod | the SDK needs `zod/v4`; OMC keeps `zod ^3.23.8`, so zod 4.6.7 is installed nested under the two SDK 2.x packages |
+
+Outcome: the opening result holds. The SDK packs and has `TasksExtension`, so tasks go through the SDK. The task store
+is ours: `src/mcp/sdk2/task-store.ts` implements the SDK's `TaskStore` interface on JSON files.
+
+Not checked here: the esbuild bundle (`scripts/build-mcp-server.mjs`, target `node18`) and the lockfile install. Both are
+checked by the `omc-pliki` run. The SDK 2.x module is loaded with a dynamic import only when `OMC_MCP_SDK=2` is set, so
+the default bundle path does not load it.
+
+## Probe S2: live host (owner)
+
+Not run. It needs an interactive Claude Code session of 2.1.304 or later, signed in. The script
+`scripts/probe-mcp-sdk2-live.mjs` covers the local part (tools list and a plain python call over stdio) and prints the
+manual steps.
+
+Expected in the live session with `OMC_MCP_SDK=2`: a `python_repl` execute of `time.sleep(5)` shows `1 MCP task` in the
+footer and the line `MCP task ... completed`. If the host returns a plain result instead, keep the switch and record the
+Claude Code version here.
+
+## Behaviour with the switch on
+
+- Tool list, instructions, capabilities and session resources come from the same handlers as the SDK 1.x path
+  (`src/mcp/standalone-handlers.ts`), so both paths answer the same bytes for the same tool list.
+- Negotiation is done by the SDK: 2025-era clients (`initialize`, 2025-03-26 to 2025-11-25) and 2026-07-28 clients
+  (per-request envelope) are served by the same server.
+- A `python_repl` `execute` with a `researchSessionID`, from a client that declares the
+  `io.modelcontextprotocol/tasks` extension in its 2026-07-28 envelope, returns a task at once. Its state is in
+  `<OMC state>/mcp-tasks/<taskId>.json`, written atomically. `tasks/get` returns the result when the work completes.
+- `tasks/cancel` sends the python `interrupt` action for the task's session. The session stays usable.
+- A task still working when its server process has gone is settled as `failed` with the message
+  `Server restarted while the task was running` when the next server starts.
+- Without the extension, and for every other tool, the call runs as it does on SDK 1.x.
+
+Not in this change: the team server (`omc_run_team_start` and the task mapping of its job id) stays on SDK 1.x.
