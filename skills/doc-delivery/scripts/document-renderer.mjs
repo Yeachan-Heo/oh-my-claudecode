@@ -1,0 +1,174 @@
+// Selects the renderer for the doc-delivery skill from the skills advertised in the session, a saved choice, or the
+// omc docs export fallback. The selection order and the refusal to switch renderers silently are ported from
+// claude-octopus scripts/helpers/document-renderer.py (MIT). This script only selects: it never runs a renderer,
+// installs a skill or writes the configuration file.
+//
+// Usage: node document-renderer.mjs --format pptx|docx|xlsx|pdf [--available-skill NAME]... [--renderer NAME]
+//          [--template FILE] [--config FILE] [--out FILE] <file.md>
+// Exit codes: 0 selected (JSON on stdout), 1 error, 2 several advertised renderers need a choice.
+import { existsSync, readFileSync, statSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { basename, dirname, extname, join, resolve } from 'node:path';
+
+const FORMATS = ['pptx', 'docx', 'xlsx', 'pdf'];
+// Formats that omc docs export renders when no skill is advertised for them.
+const BUILTIN_FORMATS = ['pptx', 'docx', 'pdf'];
+const BUILTIN_RENDERER = 'omc-docs-export';
+const SKILL_NAME = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/;
+const VALUE_OPTIONS = new Set(['format', 'renderer', 'template', 'config', 'out']);
+
+class RendererError extends Error {
+  constructor(message, exitCode = 1) {
+    super(message);
+    this.exitCode = exitCode;
+  }
+}
+
+function parseArgs(argv) {
+  const options = new Map();
+  const available = [];
+  const positional = [];
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (!arg.startsWith('--')) {
+      positional.push(arg);
+      continue;
+    }
+    const name = arg.slice(2);
+    if (name !== 'available-skill' && !VALUE_OPTIONS.has(name)) throw new RendererError(`unknown option ${arg}`);
+    i += 1;
+    if (i >= argv.length) throw new RendererError(`${arg} requires a value`);
+    const value = argv[i];
+    if (name === 'available-skill') {
+      if (!SKILL_NAME.test(value)) throw new RendererError(`Invalid skill name: ${value}`);
+      available.push(value);
+    } else {
+      if (options.has(name)) throw new RendererError(`duplicate option ${arg}`);
+      options.set(name, value);
+    }
+  }
+  const format = options.get('format');
+  if (!FORMATS.includes(format)) throw new RendererError(`--format must be one of ${FORMATS.join(', ')}`);
+  if (positional.length !== 1) throw new RendererError('Give exactly one Markdown file');
+  return {
+    format,
+    available,
+    renderer: options.get('renderer'),
+    template: options.get('template'),
+    config: options.get('config'),
+    out: options.get('out'),
+    markdown: positional[0],
+  };
+}
+
+function resolvePath(value) {
+  if (value === '~') return homedir();
+  if (value.startsWith('~/')) return resolve(homedir(), value.slice(2));
+  return resolve(value);
+}
+
+// The project's .omc directory sits at the nearest git root above the working directory (or the directory itself).
+function defaultConfigPath() {
+  const start = process.cwd();
+  let dir = start;
+  while (!existsSync(join(dir, '.git'))) {
+    const parent = dirname(dir);
+    if (parent === dir) return join(start, '.omc', 'document-renderers.json');
+    dir = parent;
+  }
+  return join(dir, '.omc', 'document-renderers.json');
+}
+
+function isObject(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+// Returns the saved entry for the format, or null. A malformed file is an error; the caller skips it for an explicit renderer.
+function readEntry(configPath, format) {
+  if (!existsSync(configPath)) return null;
+  let config;
+  try {
+    config = JSON.parse(readFileSync(configPath, 'utf8'));
+  } catch (error) {
+    throw new RendererError(`Renderer config ${configPath} is not valid JSON: ${error.message}`);
+  }
+  if (!isObject(config)) throw new RendererError('Renderer config must be a JSON object');
+  if (!Object.hasOwn(config, format)) return null;
+  const entry = config[format];
+  if (!isObject(entry)) throw new RendererError(`Renderer entry for ${format} must be an object`);
+  if (typeof entry.skill !== 'string') throw new RendererError(`Renderer entry for ${format} needs a skill name`);
+  return entry;
+}
+
+// Explicit choices win; then the saved choice; then document-skills:<format>; then the only advertised candidate.
+// Returns null when no advertised skill renders the format.
+function chooseSkill(format, available, renderer, entry) {
+  if (renderer !== undefined) return { skill: renderer, selection: 'request' };
+  if (entry) return { skill: entry.skill, selection: 'config' };
+  if (available.includes(`document-skills:${format}`)) return { skill: `document-skills:${format}`, selection: 'default' };
+  const candidates = [...new Set(available)]
+    .filter((name) => name === format || name.endsWith(`:${format}`))
+    .sort();
+  if (candidates.length > 1) {
+    throw new RendererError(
+      `Multiple advertised ${format} renderers: ${candidates.join(', ')}. Choose one with --renderer.`,
+      2,
+    );
+  }
+  if (candidates.length === 1) return { skill: candidates[0], selection: 'discovered' };
+  return null;
+}
+
+function resolveTemplate(value) {
+  if (value === undefined) return null;
+  if (typeof value !== 'string' || value.trim() === '') throw new RendererError('Template must be a nonempty file path');
+  const path = resolvePath(value);
+  if (!isFile(path)) throw new RendererError(`Template must name an existing file: ${path}`);
+  return path;
+}
+
+function isFile(path) {
+  try {
+    return statSync(path).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function selectRenderer({ format, available, renderer, template, entry, markdown, out }) {
+  const choice = chooseSkill(format, available, renderer, entry);
+  const templatePath = resolveTemplate(choice?.selection === 'config' && template === undefined ? entry.template : template);
+
+  if (choice === null) {
+    if (!BUILTIN_FORMATS.includes(format)) {
+      throw new RendererError(`No renderer for ${format}: no advertised skill renders it, and omc docs export does not`);
+    }
+    const outPath = out ?? join(dirname(markdown), `${basename(markdown, extname(markdown))}.${format}`);
+    const command = ['omc', 'docs', 'export', markdown, '--to', format, '--out', outPath];
+    if (templatePath !== null) command.push('--reference-doc', templatePath);
+    return { format, renderer: BUILTIN_RENDERER, template: templatePath, selection: 'builtin', command };
+  }
+
+  // An explicit or saved choice that is not advertised is an error: the renderer is never replaced silently.
+  if (!SKILL_NAME.test(choice.skill)) throw new RendererError('Renderer skill name is invalid');
+  if (!available.includes(choice.skill)) {
+    throw new RendererError(`Renderer ${choice.skill} is unavailable: it is not advertised in this session (${choice.selection} choice)`);
+  }
+  return { format, skill: choice.skill, template: templatePath, selection: choice.selection };
+}
+
+function main(argv) {
+  const args = parseArgs(argv);
+  // An explicit renderer ignores the saved configuration, including a malformed file.
+  const configPath = args.config === undefined ? defaultConfigPath() : resolvePath(args.config);
+  const entry = args.renderer === undefined ? readEntry(configPath, args.format) : null;
+  return selectRenderer({ ...args, entry });
+}
+
+try {
+  process.stdout.write(`${JSON.stringify(main(process.argv.slice(2)))}\n`);
+} catch (error) {
+  const message = error instanceof Error ? error.message : String(error);
+  process.stderr.write(`document-renderer: ${message}\n`);
+  process.exitCode = error instanceof RendererError ? error.exitCode : 1;
+}
