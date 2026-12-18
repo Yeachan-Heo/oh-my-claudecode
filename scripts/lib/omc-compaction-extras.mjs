@@ -5,7 +5,7 @@
  * imports this file, and a hooks module may import only plain files of its plugin. The memory section follows the idea of qwen-code's
  * compact inline memory prompt (Apache-2.0, docs/design/auto-memory/compact-inline-memory-prompt.md); no text is copied from it.
  */
-/* global TextEncoder, crypto */
+/* global TextEncoder */
 
 export const MEMORY_FLUSH_MAX_CHARS = 1200;
 export const MEMORY_FLUSH_MAX_BYTES = 1200;
@@ -62,12 +62,6 @@ export function promptSectionModeOf(raw) {
 // The pinned memory sections: { name, sha256, markers, text }. `name` is the id of the section in the host, `sha256` the SHA-256 of the host
 // text the entry was written for, `markers` the clauses the short `text` must keep. Until an entry exists, OMC_COMPACT_MEMORY_PROMPT=1 changes nothing.
 export const PROMPT_SECTION_PINS = [];
-
-/** SHA-256 of a text as lowercase hex (Web Crypto, as the hooks module uses it for the module revision). */
-export async function sha256Hex(text) {
-  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
-  return [...new Uint8Array(digest)].map((x) => x.toString(16).padStart(2, '0')).join('');
-}
 
 /** The UTF-8 length of a text in bytes. */
 export function utf8Length(text) {

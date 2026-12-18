@@ -279,7 +279,7 @@ import { BREAKER_MAX_SECONDS, BREAKER_SECONDS, JEV_POINTS, POINT_DEFAULT_EXCERPT
 import { holdsPartOfKey, withheldText } from '../scripts/lib/jev-key-check.mjs';
 import { noulProbability, scoreOf as answerScore } from '../scripts/lib/jev-answers.mjs';
 import { BINDING_HEADER, renderBinding } from '../scripts/lib/jev-binding.mjs';
-import { compactMemorySection, memoryFlushDue, memoryFlushFileName, memoryFlushModeOf, memoryFlushPrompt, memoryFlushText, PROMPT_SECTION_PINS, promptSectionModeOf, sha256Hex, utf8Length } from '../scripts/lib/omc-compaction-extras.mjs';
+import { compactMemorySection, memoryFlushDue, memoryFlushFileName, memoryFlushModeOf, memoryFlushPrompt, memoryFlushText, PROMPT_SECTION_PINS, promptSectionModeOf, utf8Length } from '../scripts/lib/omc-compaction-extras.mjs';
 
 const POINT = 'compaction';
 // The last messages stay whole: the work in flight.
