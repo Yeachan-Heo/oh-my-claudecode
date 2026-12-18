@@ -6,9 +6,15 @@ import { join } from 'path';
 import { wikiAddIndexTool, wikiAddTool, wikiLookupTool, wikiQueryIndexTool, wikiQueryTool, wikiToolsFor } from '../../../tools/wiki-tools.js';
 import { clearWorktreeCache } from '../../../lib/worktree-paths.js';
 import { ingestKnowledge } from '../ingest.js';
-import { readPage, resolvePageFilename } from '../storage.js';
+import { readPage, resolvePageFilename, writePage } from '../storage.js';
+import { WIKI_SCHEMA_VERSION } from '../types.js';
+import { collectMemoryDocs } from '../memory-index.js';
+import { saveProjectMemory } from '../../project-memory/storage.js';
 
-const ENV_KEYS = ['OMC_MEMORY_INDEX', 'OMC_TEST_SQLITE_NO_FTS5', 'OMC_TEST_BETTER_SQLITE3_LOAD_FAILURE', 'OMC_STATE_DIR'] as const;
+const ENV_KEYS = [
+  'OMC_MEMORY_INDEX', 'OMC_TEST_SQLITE_NO_FTS5', 'OMC_TEST_BETTER_SQLITE3_LOAD_FAILURE', 'OMC_STATE_DIR',
+  'OMC_MEMORY_MMR', 'OMC_MEMORY_WEIGHT_STATED', 'OMC_MEMORY_WEIGHT_UNKNOWN',
+] as const;
 
 describe('memory index: FTS5 store, folding and switch (E03-01 a)', () => {
   let root: string;
@@ -216,5 +222,126 @@ describe('memory index: match modes, wiki_lookup and aliases (E03-01 b)', () => 
     const queryTool = wikiToolsFor(false, true).find(tool => tool.name === 'wiki_query');
     expect(Object.keys(queryTool?.schema ?? {})).toContain('mode');
     expect(Object.keys(wikiQueryTool.schema)).not.toContain('mode');
+  });
+});
+
+describe('memory index: freshness, origin weight and MMR ranking (E03-01 c)', () => {
+  let root: string;
+  let originalCwd: string;
+  const saved: Record<string, string | undefined> = {};
+
+  beforeEach(() => {
+    originalCwd = process.cwd();
+    for (const key of ENV_KEYS) {
+      saved[key] = process.env[key];
+      delete process.env[key];
+    }
+    process.env.OMC_MEMORY_INDEX = '1';
+    root = realpathSync(mkdtempSync(join(tmpdir(), 'memory-index-c-')));
+    execFileSync('git', ['init', '-q'], { cwd: root });
+    process.chdir(root);
+    clearWorktreeCache();
+  });
+
+  afterEach(() => {
+    process.chdir(originalCwd);
+    clearWorktreeCache();
+    for (const key of ENV_KEYS) {
+      if (saved[key] === undefined) delete process.env[key];
+      else process.env[key] = saved[key];
+    }
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  const files = (text: string) => [...text.matchAll(/\*\*File:\*\* (\S+)/g)].map(m => m[1]);
+  const query = (text: string, limit?: number) =>
+    wikiQueryIndexTool.handler({ query: text, limit, workingDirectory: root });
+  const DAY = 86_400_000;
+
+  it('ranks a page updated 400 days ago below an identical page updated now', async () => {
+    const body = 'Rollout checklist for the billing service.';
+    const now = new Date().toISOString();
+    const old = new Date(Date.now() - 400 * DAY).toISOString();
+    const page = (filename: string, updated: string) => ({
+      filename,
+      frontmatter: {
+        title: 'Rollout checklist', tags: [], created: updated, updated, sources: [], links: [],
+        category: 'reference' as const, confidence: 'medium' as const, schemaVersion: WIKI_SCHEMA_VERSION,
+      },
+      content: `\n# Rollout checklist\n\n${body}\n`,
+    });
+    // The old page sorts first by name, so the order can only come from the ranking.
+    writePage(root, page('a-old-checklist.md', old));
+    writePage(root, page('z-new-checklist.md', now));
+
+    expect(files((await query('rollout')).content[0].text)).toEqual(['z-new-checklist.md', 'a-old-checklist.md']);
+  });
+
+  it('ranks an auto-captured page below an identical hand-written page, and an env weight can flip it', async () => {
+    await wikiAddIndexTool.handler({ title: 'Hand notes', content: 'Cache eviction order.', workingDirectory: root });
+    await wikiAddIndexTool.handler({
+      title: 'Captured notes', content: 'Cache eviction order.', tags: ['auto-captured'], workingDirectory: root,
+    });
+
+    const byDefault = files((await query('eviction')).content[0].text);
+    process.env.OMC_MEMORY_WEIGHT_UNKNOWN = '1.5';
+    const withOverride = files((await query('eviction')).content[0].text);
+
+    expect(byDefault[0]).toBe('hand-notes.md');
+    expect(withOverride[0]).toBe('captured-notes.md');
+  });
+
+  it('keeps one of two near-identical pages and the different page at limit 2, and both near-identical pages with MMR off', async () => {
+    await wikiAddIndexTool.handler({
+      title: 'Retry backoff policy',
+      content: 'Retry with exponential backoff and jitter for each outbound payment call made by the service.',
+      workingDirectory: root,
+    });
+    await wikiAddIndexTool.handler({
+      title: 'Retry backoff policies',
+      content: 'Retry with exponential backoff and jitter for each outbound payment call made by this service.',
+      workingDirectory: root,
+    });
+    await wikiAddIndexTool.handler({
+      title: 'Retry budget',
+      content: 'Retry budget limits how many retries a client may spend on outbound payment calls within each rolling window of traffic, so a slow dependency cannot multiply the load.',
+      workingDirectory: root,
+    });
+
+    const backoff = (list: string[]) => list.filter(f => f.startsWith('retry-backoff-policy')).length;
+    const withMmr = files((await query('retry', 2)).content[0].text);
+    expect(withMmr).toHaveLength(2);
+    expect(backoff(withMmr)).toBe(1);
+    expect(withMmr.some(f => f.startsWith('retry-budget'))).toBe(true);
+
+    process.env.OMC_MEMORY_MMR = '0';
+    const withoutMmr = files((await query('retry', 2)).content[0].text);
+    expect(backoff(withoutMmr)).toBe(2);
+  });
+
+  it('gives a manual note and a directive stated weight and a learned note inferred weight in the index', async () => {
+    await saveProjectMemory(root, {
+      version: '1.0.0',
+      lastScanned: Date.now(),
+      projectRoot: root,
+      techStack: { languages: [], frameworks: [], packageManager: null, runtime: null },
+      build: { buildCommand: null, testCommand: null, lintCommand: null, devCommand: null, scripts: {} },
+      conventions: { namingStyle: null, importStyle: null, testPattern: null, fileOrganization: null },
+      structure: { isMonorepo: false, workspaces: [], mainDirectories: [], gitBranches: null },
+      customNotes: [
+        { timestamp: 1, source: 'manual', category: 'env', content: 'Use pnpm.' },
+        { timestamp: 2, source: 'learned', category: 'env', content: 'Tests need Node 20.' },
+      ],
+      directoryMap: {},
+      hotPaths: [],
+      userDirectives: [{ timestamp: 3, directive: 'Keep the API stable', context: '', source: 'explicit', priority: 'high' }],
+    } as never);
+
+    const docs = await collectMemoryDocs(root);
+    const origin = (id: string) => docs.find(doc => doc.id === id)?.origin;
+
+    expect(origin('note:1')).toBe('stated');
+    expect(origin('note:2')).toBe('inferred');
+    expect(origin('directive:3')).toBe('stated');
   });
 });
