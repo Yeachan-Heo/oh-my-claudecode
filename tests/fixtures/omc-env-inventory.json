@@ -46,6 +46,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_AUTO_MEMORY",
+      "class": "public"
+    },
+    {
       "name": "OMC_BRIDGE_SCRIPT",
       "class": "public"
     },
@@ -468,6 +472,10 @@
     {
       "name": "OMC_PRECOMPACT_PUBLISHER_IMPORT",
       "class": "internal"
+    },
+    {
+      "name": "OMC_PRIVATE_TAGS",
+      "class": "public"
     },
     {
       "name": "OMC_PROJECT_MEMORY_FRAME",

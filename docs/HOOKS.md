@@ -721,6 +721,12 @@ Set `OMC_COMPRESS_OUTPUT` to `1` to have the PostToolUse hook cut a long tool re
 | `OMC_COMPRESS_OUTPUT` | (unset, off) | `1` replaces the cut results as described above; `shadow` only writes the savings log. Any other value leaves the results unchanged. |
 | `OMC_COMPRESS_TOOLS` | (unset) | Comma-separated tool names cut in addition to the default tools (`mcp__` tools only by this list). |
 
+## Private tags (`OMC_PRIVATE_TAGS`)
+
+Set `OMC_PRIVATE_TAGS=1` to remove text wrapped in `<private>...</private>` before OMC stores or sends text it captured automatically. Tags are case-insensitive, may span lines and may nest. An opening tag without a closing one removes the rest of the text; a closing tag without an opening one stays. Without the variable nothing changes.
+
+The filter covers the prompt that the mode state files keep (`keyword-detector`), the project memory (tool paths, tool output and user directives), the session audit bundle and the autonomous memory extraction. Explicit saves (`remember`, the notepad and custom notes) are not filtered. The filter does not touch the Claude Code transcript on disk, which keeps the full text; it only affects the copies that OMC writes.
+
 ## Magic Keywords
 
 Magic keywords automatically activate OMC skills or execution modes when specific words or patterns are detected in the user's natural language prompt. No slash command is needed — include a keyword in your prompt and the feature activates automatically.
