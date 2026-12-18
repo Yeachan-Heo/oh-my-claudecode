@@ -18,6 +18,7 @@
   "skills": [
     "./skills/agent-doc-discipline/",
     "./skills/ai-slop-cleaner/",
+    "./skills/api-design/",
     "./skills/architect/",
     "./skills/architecture-survey/",
     "./skills/arena/",
@@ -89,6 +90,7 @@
     "./skills/skillify/",
     "./skills/stacked-delivery/",
     "./skills/statechart/",
+    "./skills/string-review/",
     "./skills/tdd/",
     "./skills/teach/",
     "./skills/team/",

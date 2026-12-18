@@ -77,6 +77,8 @@ Read the selected recipe before following it. Report its named unavailable-host 
 | The user missed the session | `ketchup`; as a subtitled video: `ketchup-video`; after a break or crash: `recall` |
 | A brief is vague | `sharpen`; playback before starting: `in-your-own-words` |
 | A reply was too dense | `bro` |
+| An API needs review against its rules | `api-design`; types, boundaries and state: `architect` |
+| User-facing strings need a clarity review | `string-review` |
 | Shipping prose needs the standard | `technical-writing`; TS type discipline: `typescript-best-practices` |
 | The period's authored work needs summarizing | `what-did-i-get-done` |
 | A queue must land as one stacked PR chain | `stacked-delivery`; watch state: `babysit` |
