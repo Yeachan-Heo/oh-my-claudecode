@@ -68,6 +68,12 @@ import {
 import { pollXMentions } from "./x-poll.js";
 import { larkRouteName, captureItem, markProcessing, reactProcessing } from "./lark-inbox.js";
 import { larkProviderEnabled } from "./lark-profiles.js";
+import {
+  BoundedWorkQueue,
+  feishuMessageFromEvent,
+  startLarkEventConsumer,
+  type LarkConsumerHandle,
+} from "./lark-consume.js";
 import { getOmcRoot } from "../lib/worktree-paths.js";
 import { writeApprovalDecision } from "../graph/runtime/remote-approval.js";
 
@@ -1571,6 +1577,9 @@ export async function pollFeishu(
     return;
   }
 
+  // The realtime consumer delivers the events instead of polling
+  if (larkRealtime !== null) return;
+
   const target: FeishuTarget = {
     appId: feishuAppId,
     appSecret: feishuAppSecret,
@@ -1657,6 +1666,53 @@ async function fetchFeishuMessages(
     invalidateTenantToken(target.appId, target.domain);
     return readAll();
   }
+}
+
+/** The realtime consumer of the assistant app, while it runs pollFeishu does not poll */
+let larkRealtime: LarkConsumerHandle | null = null;
+
+/** Handlers of realtime Lark events that run at the same time, and the events that may wait */
+const LARK_CONSUME_CONCURRENCY = 4;
+const LARK_CONSUME_CAPACITY = 64;
+
+/**
+ * Start `lark-cli event consume im.message.receive_v1` for the assistant app instead of polling it. It needs
+ * OMC_FEISHU_PROVIDER=1, OMC_FEISHU_CONSUME=1 and the Feishu chat; OMC_LARK_CLI names the binary (default lark-cli).
+ * Each event goes to the same handler as a polled message, so the route and the inbox treat both alike.
+ */
+function startLarkRealtime(config: ReplyListenerDaemonConfig, state: ReplyListenerState, rateLimiter: RateLimiter): void {
+  if (larkRealtime !== null || !larkProviderEnabled(process.env) || process.env.OMC_FEISHU_CONSUME !== "1") return;
+  if (!config.feishuAppId || !config.feishuAppSecret || !config.feishuChatId) return;
+  const target: FeishuTarget = {
+    appId: config.feishuAppId,
+    appSecret: config.feishuAppSecret,
+    chatId: config.feishuChatId,
+    domain: config.feishuDomain ?? "feishu",
+  };
+  const queue = new BoundedWorkQueue<FeishuMessage>({
+    concurrency: LARK_CONSUME_CONCURRENCY,
+    capacity: LARK_CONSUME_CAPACITY,
+    run: (msg) => handleFeishuMessage(msg, config, target, state, rateLimiter),
+    onError: (error) => {
+      state.errors++;
+      log(`WARN: Lark event failed: ${redactTokens(error instanceof Error ? error.message : String(error))}`);
+    },
+  });
+  const consumer = startLarkEventConsumer({
+    command: process.env.OMC_LARK_CLI?.trim() || "lark-cli",
+    args: ["event", "consume", "im.message.receive_v1"],
+    onEvent: (event) => {
+      const msg = feishuMessageFromEvent(event);
+      if (!msg || msg.chat_id !== target.chatId) return;
+      if (!queue.push(msg)) log(`WARN: Lark event queue full; dropped ${queue.dropped} event(s) so far`);
+    },
+    onError: (error) => log(`WARN: lark-cli consumer: ${redactTokens(error instanceof Error ? error.message : String(error))}`),
+  });
+  larkRealtime = consumer;
+  void consumer.closed.then((code) => {
+    larkRealtime = null;
+    log(`lark-cli consumer exited with code ${code}`);
+  });
 }
 
 /** Confirmation text sent to the Feishu chat after a reply was injected */
@@ -1862,6 +1918,7 @@ async function pollLoop(): Promise<void> {
   state.pid = process.pid;
 
   const rateLimiter = new RateLimiter(config.rateLimitPerMinute);
+  startLarkRealtime(config, state, rateLimiter);
   let lastPruneAt = Date.now();
 
   // Start Slack Socket Mode listener if configured
