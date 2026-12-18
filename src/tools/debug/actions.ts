@@ -33,7 +33,25 @@ export async function runDebugAction(args: DebugArgs): Promise<string> {
     case 'launch':
       return launch(args);
     case 'continue':
-      return resume(args);
+      return runUntilStop(args, 'continue');
+    case 'step_over':
+      return runUntilStop(args, 'next');
+    case 'step_in':
+      return runUntilStop(args, 'stepIn');
+    case 'step_out':
+      return runUntilStop(args, 'stepOut');
+    case 'pause':
+      return runUntilStop(args, 'pause');
+    case 'threads':
+      return threadList(args);
+    case 'stack_trace':
+      return stackTrace(args);
+    case 'scopes':
+      return scopes(args);
+    case 'variables':
+      return variables(args);
+    case 'evaluate':
+      return evaluate(args);
     case 'terminate':
       return terminate();
     case 'sessions':
@@ -208,13 +226,96 @@ function stopReport(session: DebugSession, outcome: 'stopped' | 'terminated' | '
   return `state: ${session.state}\ntimedOut: true`;
 }
 
-async function resume(args: DebugArgs): Promise<string> {
+/** A request that runs the program (continue, a step, or pause), then waits for the next stop or termination. */
+async function runUntilStop(
+  args: DebugArgs,
+  command: 'continue' | 'next' | 'stepIn' | 'stepOut' | 'pause',
+): Promise<string> {
   const session = requireSession();
   const limit = timeoutMs(args);
   const threadId = await threadFor(session, limit);
   session.client.discardEvents(STOP_EVENTS);
-  await session.client.request('continue', { threadId }, limit);
+  await session.client.request(command, { threadId }, limit);
   return stopReport(session, await waitForStop(session, limit));
+}
+
+async function threadList(args: DebugArgs): Promise<string> {
+  const session = requireSession();
+  const body = (await session.client.request('threads', {}, timeoutMs(args))) as
+    | { threads?: Array<{ id: number; name: string }> }
+    | undefined;
+  const lines = (body?.threads ?? []).map((thread) => `#${thread.id} ${thread.name}`);
+  return adapterText(lines.join('\n') || 'No threads.', 'threads');
+}
+
+interface StackFrameBody {
+  id: number;
+  name: string;
+  line: number;
+  source?: { name?: string; path?: string };
+  instructionPointerReference?: string;
+}
+
+async function stackTrace(args: DebugArgs): Promise<string> {
+  const session = requireSession();
+  const limit = timeoutMs(args);
+  const threadId = await threadFor(session, limit);
+  const body = (await session.client.request(
+    'stackTrace',
+    { threadId, startFrame: 0, levels: 20 },
+    limit,
+  )) as { stackFrames?: StackFrameBody[] } | undefined;
+  const frames = body?.stackFrames ?? [];
+  session.frames = frames.map((frame) => ({
+    id: frame.id,
+    ...(frame.instructionPointerReference !== undefined
+      ? { instructionPointerReference: frame.instructionPointerReference }
+      : {}),
+  }));
+  const lines = frames.map(
+    (frame) => `#${frame.id} ${frame.name} ${frame.source?.path ?? frame.source?.name ?? '?'}:${frame.line}`,
+  );
+  return adapterText(lines.join('\n') || 'No frames.', 'stack_trace');
+}
+
+async function scopes(args: DebugArgs): Promise<string> {
+  const session = requireSession();
+  const frameId = args.frame_id ?? (session.frames.length > 0 ? session.frames[0].id : undefined);
+  if (frameId === undefined) {
+    throw new Error('No active stack frame. Run stack_trace first or supply frame_id.');
+  }
+  const body = (await session.client.request('scopes', { frameId }, timeoutMs(args))) as
+    | { scopes?: Array<{ name: string; variablesReference: number }> }
+    | undefined;
+  const lines = (body?.scopes ?? []).map((scope) => `${scope.name} scope_id=${scope.variablesReference}`);
+  return adapterText(lines.join('\n') || 'No scopes.', 'scopes');
+}
+
+async function variables(args: DebugArgs): Promise<string> {
+  const session = requireSession();
+  const reference = args.variable_ref ?? args.scope_id;
+  if (reference === undefined) throw new Error('variables requires variable_ref or scope_id');
+  const body = (await session.client.request('variables', { variablesReference: reference }, timeoutMs(args))) as
+    | { variables?: Array<{ name: string; value: string; type?: string; variablesReference: number }> }
+    | undefined;
+  const lines = (body?.variables ?? []).map((variable) => {
+    const type = variable.type !== undefined ? ` (${variable.type})` : '';
+    const nested = variable.variablesReference > 0 ? ` [variable_ref=${variable.variablesReference}]` : '';
+    return `${variable.name} = ${variable.value}${type}${nested}`;
+  });
+  return adapterText(lines.join('\n') || 'No variables.', 'variables');
+}
+
+async function evaluate(args: DebugArgs): Promise<string> {
+  const session = requireSession();
+  const expression = requireText(args.expression, 'evaluate requires expression');
+  const frameId = args.frame_id ?? (session.frames.length > 0 ? session.frames[0].id : undefined);
+  const body = (await session.client.request(
+    'evaluate',
+    { expression, context: 'repl', ...(frameId !== undefined ? { frameId } : {}) },
+    timeoutMs(args),
+  )) as { result?: string } | undefined;
+  return adapterText(body?.result ?? '', 'evaluate');
 }
 
 async function terminate(): Promise<string> {

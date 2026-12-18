@@ -10,10 +10,19 @@ import { runDebugAction } from './actions.js';
 export const DEBUG_ACTIONS = [
   'launch',
   'continue',
+  'step_over',
+  'step_in',
+  'step_out',
+  'pause',
   'terminate',
   'sessions',
   'set_breakpoint',
   'remove_breakpoint',
+  'threads',
+  'stack_trace',
+  'scopes',
+  'variables',
+  'evaluate',
   'output',
 ] as const;
 
@@ -27,6 +36,10 @@ export const debugShape = {
   line: z.number().int().optional().describe('Line, 1-indexed'),
   function: z.string().optional().describe('Function name for a breakpoint'),
   condition: z.string().optional().describe('Breakpoint condition'),
+  expression: z.string().optional().describe('Expression for evaluate'),
+  frame_id: z.number().int().optional().describe('Frame id from stack_trace'),
+  scope_id: z.number().int().optional().describe('Scope reference from scopes'),
+  variable_ref: z.number().int().optional().describe('Variables reference'),
   timeout: z.number().optional().describe('Seconds, 5 to 300; default 30'),
 };
 
