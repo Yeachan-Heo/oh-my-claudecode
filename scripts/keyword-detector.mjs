@@ -31,6 +31,7 @@ import { readStdin } from './lib/stdin.mjs';
 import { resolveOmcStateRoot, resolveSessionStatePathsForHook } from './lib/state-root.mjs';
 import { parseWorkflowInvocation, selectWorkflowProfile, createWorkflowState, isValidWorkflowTrackingState, isWorkflowRuntimeSupported, resolveWorkflowStagePrompt, takeWorkflowTranscriptFailure } from './lib/workflow-profile-runtime.mjs';
 import { JEV_POINTS } from './lib/jev-points.mjs';
+import { detectWorkContext, readWorkContextMode, scanProjectFiles, workContextNoteFor } from './lib/work-context.mjs';
 import { isJevShadowOptedIn, recordJevApplied, recordJevShadow, setJevHookContext, setJevSessionId } from './lib/jev-shadow.mjs';
 import { choiceOf } from './lib/jev-answers.mjs';
 import { createPrdScaffold } from './lib/ralph-startup.mjs';
@@ -2442,6 +2443,17 @@ async function main() {
     const taskSizeDetectionConfig = loadTaskSizeDetectionConfig(directory);
     const taskSizeNotice = isTaskSizeNoticeEnabled();
     const taskSizeNotes = [];
+
+    // Knowledge Work context (OMC_KNOWLEDGE_MODE=1): a note for document work, given once per session and context change.
+    if (process.env.OMC_KNOWLEDGE_MODE === '1') {
+      const workContext = detectWorkContext({
+        prompt: cleanPrompt,
+        files: scanProjectFiles(directory),
+        state: readWorkContextMode(omcRoot),
+      });
+      const workContextNote = workContextNoteFor(omcRoot, sessionId, workContext);
+      if (workContextNote) taskSizeNotes.push(workContextNote);
+    }
 
     // RALPLAN gate (issue #997), applied before task-size suppression as in the TypeScript
     // bridge: an underspecified ralph prompt is redirected to ralplan, and the heavy-mode

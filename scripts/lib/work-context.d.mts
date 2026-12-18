@@ -55,3 +55,19 @@ export function readWorkContextMode(omcRoot: string): WorkContextMode;
 
 /** Store the mode atomically. Throws when the mode is unknown or the file cannot be written. */
 export function writeWorkContextMode(omcRoot: string, mode: WorkContextMode): void;
+
+/** The hook note for knowledge work, without its trailing blank line. At most 520 bytes. */
+export const KNOWLEDGE_WORK_NOTE: string;
+
+/**
+ * Project file paths relative to the project root, with forward slashes. Two directory levels at most, at most `limit`
+ * files; dot directories and node_modules are skipped. A directory that cannot be read contributes nothing.
+ */
+export function scanProjectFiles(directory: string, limit?: number): string[];
+
+/**
+ * The hook note with its trailing blank line, or '' when none is due: the result is knowledge with high or medium
+ * confidence, and the session has not had the note since the context last changed. Records the last result in
+ * <omcRoot>/state/sessions/<sessionId>/work-context-seen.json when the session id is valid.
+ */
+export function workContextNoteFor(omcRoot: string, sessionId: string | undefined, result: WorkContextResult): string;

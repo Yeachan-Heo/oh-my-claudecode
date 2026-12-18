@@ -4,15 +4,26 @@
 // override first, then the terms in the prompt, then the project files, and dev when nothing points the other way.
 // The term lists are written here. detectWorkContext reads and writes nothing; it only decides from its arguments.
 //
-// Exports: detectWorkContext (pure), and the stored mode: workContextStatePath, readWorkContextMode and
-// writeWorkContextMode. Their types are in work-context.d.mts.
+// Exports: detectWorkContext (pure); the stored mode (workContextStatePath, readWorkContextMode, writeWorkContextMode);
+// the project file scan (scanProjectFiles); the hook note (KNOWLEDGE_WORK_NOTE, workContextNoteFor). Types are in
+// work-context.d.mts.
 
-import { readFileSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { atomicWriteFileSync } from './atomic-write.mjs';
 
 const MODES = new Set(['dev', 'knowledge', 'auto']);
+const SESSION_ID = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,255}$/;
 const EXPLICIT_MODES = new Set(['dev', 'knowledge']);
+
+// The hook note for knowledge work. The block is at most 520 bytes.
+export const KNOWLEDGE_WORK_NOTE = [
+  '[OMC WORK CONTEXT: knowledge]',
+  'This task is document work (research, writing, analysis), not code. Use these agent roles:',
+  'executor -> writer, code-reviewer -> critic, test-engineer -> verifier, debugger -> analyst,',
+  'explore -> document-specialist, data work -> scientist.',
+  'Answer with a summary, the sources you used (file paths or URLs), and the open questions.',
+].join('\n');
 
 // Word stems, matched at the start of a word (so 'api' matches 'api' but not 'capital').
 const KNOWLEDGE_TERMS = [
@@ -79,6 +90,67 @@ export function readWorkContextMode(omcRoot) {
 export function writeWorkContextMode(omcRoot, mode) {
   if (!MODES.has(mode)) throw new TypeError(`unknown work context mode: ${mode}`);
   atomicWriteFileSync(workContextStatePath(omcRoot), `${JSON.stringify({ mode }, null, 2)}\n`);
+}
+
+/**
+ * Project file paths relative to the project root, with forward slashes. Two directory levels at most, at most 500 files;
+ * dot directories and node_modules are skipped.
+ */
+export function scanProjectFiles(directory, limit = 500) {
+  const files = [];
+  const visit = (dir, prefix, depth) => {
+    let entries;
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (files.length >= limit) return;
+      if (entry.name.startsWith('.') || entry.name === 'node_modules') continue;
+      const path = prefix ? `${prefix}/${entry.name}` : entry.name;
+      if (entry.isFile()) files.push(path);
+      else if (entry.isDirectory() && depth < 2) visit(join(dir, entry.name), path, depth + 1);
+    }
+  };
+  visit(directory, '', 0);
+  return files;
+}
+
+function seenPath(omcRoot, sessionId) {
+  return join(omcRoot, 'state', 'sessions', sessionId, 'work-context-seen.json');
+}
+
+function readSeen(path) {
+  try {
+    const context = JSON.parse(readFileSync(path, 'utf8')).context;
+    return context === 'knowledge' || context === 'other' ? context : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The hook note for this prompt, with its trailing blank line, or '' when none is due.
+ * The note is due when the result is knowledge with high or medium confidence and the session has not had it since the
+ * context last changed. The session file records the last result (knowledge or other), so a dev reading in between
+ * gives the note again. Without a valid session id nothing is recorded, and the note is given on every due prompt.
+ */
+export function workContextNoteFor(omcRoot, sessionId, result) {
+  const due = result.context === 'knowledge' && result.confidence !== 'low';
+  const note = `${KNOWLEDGE_WORK_NOTE}\n\n`;
+  if (typeof sessionId !== 'string' || !SESSION_ID.test(sessionId)) return due ? note : '';
+  const path = seenPath(omcRoot, sessionId);
+  const previous = readSeen(path);
+  const recorded = due ? 'knowledge' : 'other';
+  if (previous !== recorded) {
+    try {
+      atomicWriteFileSync(path, `${JSON.stringify({ context: recorded })}\n`);
+    } catch {
+      // The hook fails open: without a record the note can repeat, which is bounded by the block size.
+    }
+  }
+  return due && previous !== 'knowledge' ? note : '';
 }
 
 function confidenceFor(lead) {
