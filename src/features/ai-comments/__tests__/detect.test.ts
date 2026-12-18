@@ -50,7 +50,7 @@ describe('detectAiComments', () => {
     const comments = detectAiComments('m.py', content);
     expect(buildAiCommentPrompt([{ file: 'm.py', content, comments }])).toBe([
       'The lines marked █ are AI comments in the files shared with you.',
-      '`AI!` asks for a change, `AI?` asks a question, and other AI comments are notes.',
+      'An "AI!" comment asks for a change, an "AI?" comment asks a question, and other AI comments are notes.',
       'Act on them, then remove these AI comments from the code.',
       '',
       'm.py:',

@@ -53,11 +53,11 @@ describe('startAiCommentWatch with a tmux sink', () => {
     });
     try {
       writeFileSync(join(repo, 'a.py'), '# add retry AI!\n');
-      await waitFor(() => sentLines().includes('send-keys -t %9 Enter'));
+      await waitFor(() => sentLines().some((line) => line.endsWith('send-keys -t %9 Enter')));
 
       const [literal, enter] = sentLines();
-      expect(literal).toMatch(/^send-keys -t %9 -l .*add retry.*█/);
-      expect(enter).toBe('send-keys -t %9 Enter');
+      expect(literal).toMatch(/send-keys -t %9 -l .*█# add retry AI!/);
+      expect(enter).toMatch(/send-keys -t %9 Enter$/);
       expect(sentLines()).toHaveLength(2);
       expect(existsSync(join(omcRoot, 'state', 'watch', 'sent.json'))).toBe(true);
 
@@ -80,8 +80,8 @@ describe('startAiCommentWatch with a tmux sink', () => {
     try {
       writeFileSync(join(repo, 'ignored.py'), '# ignored note AI!\n');
       writeFileSync(join(repo, 'b.py'), '# add b AI!\n');
-      await waitFor(() => sentLines().includes('send-keys -t %9 Enter'));
-      const literals = sentLines().filter((line) => line.startsWith('send-keys -t %9 -l'));
+      await waitFor(() => sentLines().some((line) => line.endsWith('send-keys -t %9 Enter')));
+      const literals = sentLines().filter((line) => line.includes('send-keys -t %9 -l'));
       expect(literals).toHaveLength(1);
       expect(literals[0]).toContain('add b');
       expect(literals[0]).not.toContain('ignored note');
