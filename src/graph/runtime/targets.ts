@@ -69,24 +69,24 @@ export function parseGraphTarget(value: unknown): GraphTarget {
   }
   const record = value as Record<string, unknown>;
   const kind = record.kind;
+  if (kind !== "docker" && kind !== "podman" && kind !== "kubernetes") {
+    throw new GraphTargetError(`unknown target kind ${JSON.stringify(kind)}`);
+  }
   const image = record.image;
   if (typeof image !== "string" || !isContainerImageReference(image)) {
     throw new GraphTargetError(`invalid image reference ${JSON.stringify(image)}`);
   }
-  if (kind === "docker" || kind === "podman") {
+  if (kind !== "kubernetes") {
     return { kind, image };
   }
-  if (kind === "kubernetes") {
-    const { namespace, context } = record;
-    if (typeof namespace !== "string" || !KUBE_NAMESPACE.test(namespace)) {
-      throw new GraphTargetError(`invalid kubernetes namespace ${JSON.stringify(namespace)}`);
-    }
-    if (typeof context !== "string" || !KUBE_CONTEXT.test(context)) {
-      throw new GraphTargetError(`invalid kubectl context ${JSON.stringify(context)}`);
-    }
-    return { kind: "kubernetes", image, namespace, context };
+  const { namespace, context } = record;
+  if (typeof namespace !== "string" || !KUBE_NAMESPACE.test(namespace)) {
+    throw new GraphTargetError(`invalid kubernetes namespace ${JSON.stringify(namespace)}`);
   }
-  throw new GraphTargetError(`unknown target kind ${JSON.stringify(kind)}`);
+  if (typeof context !== "string" || !KUBE_CONTEXT.test(context)) {
+    throw new GraphTargetError(`invalid kubectl context ${JSON.stringify(context)}`);
+  }
+  return { kind, image, namespace, context };
 }
 
 /** Named targets in the registry file; a missing file is an empty registry. */
