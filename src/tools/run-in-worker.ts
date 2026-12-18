@@ -10,6 +10,14 @@ import { Worker } from 'worker_threads';
 
 type WorkerMessage = { ok: true; value: unknown } | { ok: false; error: string };
 
+/** A tool task that ran past its time limit. Its worker is terminated. */
+export class ToolTaskTimeoutError extends Error {
+  constructor(task: string, timeoutMs: number) {
+    super(`Tool task ${task} timed out after ${timeoutMs} ms`);
+    this.name = 'ToolTaskTimeoutError';
+  }
+}
+
 /**
  * The worker script. It is <package root>/bridge/tool-worker.cjs when this module is in the package, or the file next
  * to this module when it is inside the bundled bridge script. Built by `npm run build:tool-worker`.
@@ -34,7 +42,7 @@ export async function runInWorker(task: string, payload: unknown, timeoutMs: num
     const worker = new Worker(script, { workerData: { task, payload } });
     const timer = setTimeout(() => {
       void worker.terminate();
-      reject(new Error(`Tool task ${task} timed out after ${timeoutMs} ms`));
+      reject(new ToolTaskTimeoutError(task, timeoutMs));
     }, timeoutMs);
     worker.once('message', (message: WorkerMessage) => {
       clearTimeout(timer);

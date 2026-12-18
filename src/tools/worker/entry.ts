@@ -5,6 +5,7 @@
  */
 import { parentPort, workerData } from 'worker_threads';
 import { hardenWindowsExeSearch } from '../../utils/windows-search.js';
+import { runJqTask, type JqTaskPayload } from './jq-task.js';
 
 hardenWindowsExeSearch();
 
@@ -12,6 +13,8 @@ type Task = (payload: unknown) => unknown;
 
 const TASKS: Record<string, Task> = {
   echo: (payload) => payload,
+  // jq run (jq_query and omc jq): the result is jq's stdout, stderr and exit code, returned as a promise.
+  jq: (payload) => runJqTask(payload as JqTaskPayload),
   // Spins for payload.ms milliseconds: lets the time limit of runInWorker be checked.
   busy: (payload) => {
     const end = Date.now() + Number((payload as { ms?: unknown }).ms);
@@ -24,11 +27,15 @@ const TASKS: Record<string, Task> = {
 
 const { task, payload } = workerData as { task: string; payload: unknown };
 
-try {
-  if (!Object.prototype.hasOwnProperty.call(TASKS, task)) {
-    throw new Error(`Unknown tool task: ${task}`);
+async function run(): Promise<void> {
+  try {
+    if (!Object.prototype.hasOwnProperty.call(TASKS, task)) {
+      throw new Error(`Unknown tool task: ${task}`);
+    }
+    parentPort?.postMessage({ ok: true, value: await TASKS[task](payload) });
+  } catch (error) {
+    parentPort?.postMessage({ ok: false, error: error instanceof Error ? error.message : String(error) });
   }
-  parentPort?.postMessage({ ok: true, value: TASKS[task](payload) });
-} catch (error) {
-  parentPort?.postMessage({ ok: false, error: error instanceof Error ? error.message : String(error) });
 }
+
+void run();
