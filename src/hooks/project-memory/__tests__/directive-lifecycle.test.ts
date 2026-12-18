@@ -5,7 +5,10 @@ import {
   isDirectiveActive,
   resolveExpiry,
 } from '../directive-lifecycle.js';
-import type { UserDirective } from '../types.js';
+import { addDirective, formatDirectivesForContext } from '../directive-detector.js';
+import { formatContextSummary } from '../formatter.js';
+import { SCHEMA_VERSION } from '../constants.js';
+import type { ProjectMemory, UserDirective } from '../types.js';
 
 const NOW = 1_000_000;
 
@@ -17,6 +20,22 @@ function directive(overrides: Partial<UserDirective> = {}): UserDirective {
     source: 'explicit',
     priority: 'normal',
     ...overrides,
+  };
+}
+
+function memoryWith(userDirectives: UserDirective[]): ProjectMemory {
+  return {
+    version: SCHEMA_VERSION,
+    lastScanned: NOW,
+    projectRoot: '/test',
+    techStack: { languages: [], frameworks: [], packageManager: null, runtime: null },
+    build: { buildCommand: null, testCommand: null, lintCommand: null, devCommand: null, scripts: {} },
+    conventions: { namingStyle: null, importStyle: null, testPattern: null, fileOrganization: null },
+    structure: { isMonorepo: false, workspaces: [], mainDirectories: [], gitBranches: null },
+    customNotes: [],
+    directoryMap: {},
+    hotPaths: [],
+    userDirectives,
   };
 }
 
@@ -82,5 +101,56 @@ describe('directiveId', () => {
     expect(directiveId(directive({ directive: 'Use pnpm' }))).not.toBe(
       directiveId(directive({ directive: 'Use npm' })),
     );
+  });
+});
+
+describe('addDirective lifecycle', () => {
+  it('gives a new directive an id and keeps its expiry', () => {
+    const [added] = addDirective([], directive({ expiresAt: NOW + 10 }), NOW);
+    expect(added.id).toMatch(/^dir-[0-9a-f]{8}$/);
+    expect(added.expiresAt).toBe(NOW + 10);
+  });
+
+  it('accepts again a directive whose earlier copy has expired', () => {
+    const expired = directive({ expiresAt: NOW - 1 });
+    const result = addDirective([expired], directive({ timestamp: NOW }), NOW);
+    expect(result).toHaveLength(1);
+    expect(result[0].expiresAt).toBeUndefined();
+    expect(isDirectiveActive(result[0], NOW)).toBe(true);
+  });
+
+  it('drops expired entries before applying the limit of 20', () => {
+    const active = Array.from({ length: 19 }, (_, i) => directive({ directive: `active ${i}`, timestamp: i }));
+    const expired = directive({ directive: 'expired', priority: 'high', timestamp: NOW + 1, expiresAt: NOW - 1 });
+    const result = addDirective([...active, expired], directive({ directive: 'new', timestamp: NOW }), NOW);
+    expect(result).toHaveLength(20);
+    expect(result.every((d) => isDirectiveActive(d, NOW))).toBe(true);
+    expect(result.some((d) => d.directive === 'new')).toBe(true);
+  });
+});
+
+describe('summary and context output skip expired directives', () => {
+  it('omits an expired directive from the summary', () => {
+    const summary = formatContextSummary(
+      memoryWith([
+        directive({ directive: 'gone entry', expiresAt: NOW - 1, priority: 'high' }),
+        directive({ directive: 'kept entry' }),
+      ]),
+      { now: NOW },
+    );
+    expect(summary).toContain('kept entry');
+    expect(summary).not.toContain('gone entry');
+  });
+
+  it('writes no directives section when every directive has expired', () => {
+    const summary = formatContextSummary(
+      memoryWith([directive({ directive: 'gone entry', expiresAt: NOW - 1 })]),
+      { now: NOW },
+    );
+    expect(summary).not.toContain('[Directives]');
+  });
+
+  it('formats no context block when every directive has expired', () => {
+    expect(formatDirectivesForContext([directive({ expiresAt: NOW - 1 })], NOW)).toBe('');
   });
 });
