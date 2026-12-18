@@ -678,6 +678,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_TEAM_CUSTOM_PROVIDERS",
+      "class": "public"
+    },
+    {
       "name": "OMC_TEAM_DISPATCH_LOCK_TIMEOUT_MS",
       "class": "internal"
     },

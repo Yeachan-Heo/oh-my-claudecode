@@ -1,4 +1,4 @@
-import { afterEach, describe, it, expect } from 'vitest';
+import { afterEach, beforeEach, describe, it, expect, vi } from 'vitest';
 import {
   buildLaunchArgs,
   getContract,
@@ -100,6 +100,14 @@ describe('custom provider contract', () => {
 });
 
 describe('team.roleRouting accepts registered custom providers', () => {
+  beforeEach(() => {
+    vi.stubEnv('OMC_TEAM_CUSTOM_PROVIDERS', '1');
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
   const withRouting = (roleRouting: unknown, customProviders: unknown) =>
     ({ team: { customProviders, roleRouting } }) as unknown as PluginConfig;
 

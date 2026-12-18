@@ -10,6 +10,7 @@ import {
   validateTeamConfig,
 } from "../loader.js";
 import type { PluginConfig } from "../../shared/types.js";
+import { registerCustomProviders } from "../../team/custom-providers.js";
 import { saveAndClear, restore } from "./test-helpers.js";
 
 const ALL_KEYS = [
@@ -1261,6 +1262,15 @@ describe("team.accounts and roleRouting account (cli accounts)", () => {
 
 describe("team.customProviders validation in loadConfig", () => {
   const config = (team: unknown) => ({ team }) as unknown as PluginConfig;
+
+  beforeEach(() => {
+    vi.stubEnv("OMC_TEAM_CUSTOM_PROVIDERS", "1");
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    registerCustomProviders(undefined, {});
+  });
 
   it("names the provider when a custom provider collides with a built-in one", () => {
     expect(() => validateTeamConfig(config({

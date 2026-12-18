@@ -24,7 +24,7 @@ import {
 } from "../shared/types.js";
 import { getConfigDir } from "../utils/paths.js";
 import { isBuiltinAgentType, isKnownProvider, listKnownProviders } from "../team/providers.js";
-import { customProviderAcceptsEffort, installCustomProviders, validateCustomProviders } from "../team/custom-providers.js";
+import { customProviderAcceptsEffort, registerCustomProviders } from "../team/custom-providers.js";
 import { parseJsonc } from "../utils/jsonc.js";
 import {
   getDefaultTierModels,
@@ -573,7 +573,7 @@ export function validateTeamConfig(config: PluginConfig): void {
     | Record<string, unknown>
     | undefined;
   // Registers the custom providers before the role and ops checks, which accept their names.
-  installCustomProviders(validateCustomProviders(team?.customProviders));
+  registerCustomProviders(team?.customProviders);
   if (!team || typeof team !== "object") return;
   const accountIds = validateTeamAccounts(team.accounts);
 

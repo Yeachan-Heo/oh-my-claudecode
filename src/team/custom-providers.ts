@@ -158,6 +158,28 @@ export function customProviderAcceptsEffort(name: string): boolean {
   return effortProviders.has(name);
 }
 
+let ignoredWarningShown = false;
+
+/**
+ * Register the `team.customProviders` section of a loaded config. Behind the
+ * switch `OMC_TEAM_CUSTOM_PROVIDERS=1` (default off): without it the section is
+ * ignored, not validated, and one warning says so.
+ */
+export function registerCustomProviders(
+  raw: unknown,
+  env: NodeJS.ProcessEnv = process.env,
+): void {
+  if (env.OMC_TEAM_CUSTOM_PROVIDERS !== '1') {
+    if (raw !== undefined && !ignoredWarningShown) {
+      ignoredWarningShown = true;
+      console.warn('[OMC] team.customProviders is ignored: set OMC_TEAM_CUSTOM_PROVIDERS=1 to enable custom CLI providers.');
+    }
+    installCustomProviders({});
+    return;
+  }
+  installCustomProviders(validateCustomProviders(raw));
+}
+
 /**
  * Validate the raw `team.customProviders` section. Throws a descriptive error
  * naming the offending provider and field. Returns an empty registry when the
