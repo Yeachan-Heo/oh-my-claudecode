@@ -16,12 +16,14 @@
 import { spawnSync } from 'child_process';
 import { mkdirSync, readFileSync, writeFileSync } from 'fs';
 import { dirname, join, relative, resolve } from 'path';
+import { fileURLToPath } from 'url';
 import { readStdin } from './lib/stdin.mjs';
 import { LINT_TIMEOUT_MS, lintArgvFor, readAutoCheckConfig } from './lib/auto-check-config.mjs';
 import { resolveSessionStatePathsForHook } from './lib/state-root.mjs';
 
 const LINT_OUTPUT_LINES = 40;
 const CONTEXT_BYTES = 1800;
+const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 
 function emit(output) {
   console.log(JSON.stringify(output));
@@ -103,7 +105,9 @@ async function postToolUse(data) {
   const argv = lintArgvFor(config, file);
   if (!argv) {
     writeState(statePath, state);
-    return emitContinue();
+    const { syntaxReport } = await import('./lib/syntax-context.mjs');
+    const report = await syntaxReport(file, { pluginRoot: process.env.CLAUDE_PLUGIN_ROOT || join(SCRIPT_DIR, '..'), cwd }).catch(() => null);
+    return report ? emitContext(boundedBytes(report, CONTEXT_BYTES)) : emitContinue();
   }
 
   const name = relative(cwd, file) || file;

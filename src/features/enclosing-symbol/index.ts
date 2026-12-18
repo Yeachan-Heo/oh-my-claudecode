@@ -159,11 +159,12 @@ function toSymbol(candidate: Candidate): EnclosingSymbol {
   return { name: candidate.name, kind: candidate.kind, startLine: candidate.startLine, endLine: candidate.endLine };
 }
 
-/**
- * The innermost symbol of each requested line (1-based) of `file`, read as one parse. Synchronous, so a
- * caller with a time budget counts the parse of a file of up to MAX_FILE_BYTES in full.
- */
-export function enclosingSymbols(file: string, lines: readonly number[]): EnclosingResult {
+type ParsedFile =
+  | { status: 'parsed'; rule: LanguageRule; root: SgNode }
+  | Exclude<EnclosingResult, { status: 'ok' }>;
+
+/** The syntax tree of `file` with its language rule; the size limit and the load rule apply to every reader of the tree. */
+function parseFile(file: string): ParsedFile {
   const rule = LANGUAGE_BY_EXTENSION[extname(file).toLowerCase()];
   if (!rule) return { status: 'skipped', reason: 'unsupported' };
 
@@ -180,14 +181,55 @@ export function enclosingSymbols(file: string, lines: readonly number[]): Enclos
 
   try {
     const source = readFileSync(file, 'utf8');
-    const root = mod.parse(mod.Lang[rule.lang], source).root();
-    const candidates = candidatesOf(root, rule);
+    return { status: 'parsed', rule, root: mod.parse(mod.Lang[rule.lang], source).root() };
+  } catch (error) {
+    return { status: 'error', reason: error instanceof Error ? error.message : String(error) };
+  }
+}
+
+/**
+ * The innermost symbol of each requested line (1-based) of `file`, read as one parse. Synchronous, so a
+ * caller with a time budget counts the parse of a file of up to MAX_FILE_BYTES in full.
+ */
+export function enclosingSymbols(file: string, lines: readonly number[]): EnclosingResult {
+  const parsed = parseFile(file);
+  if (parsed.status !== 'parsed') return parsed;
+  try {
+    const candidates = candidatesOf(parsed.root, parsed.rule);
     const symbols = new Map<number, EnclosingSymbol | null>();
     for (const line of lines) {
       const hit = innermost(candidates, line);
       symbols.set(line, hit ? toSymbol(hit) : null);
     }
     return { status: 'ok', symbols };
+  } catch (error) {
+    return { status: 'error', reason: error instanceof Error ? error.message : String(error) };
+  }
+}
+
+/** A parse error the grammar recovered from: `line` is 1-based, `column` is 0-based. */
+export interface SyntaxErrorAt {
+  line: number;
+  column: number;
+}
+
+export type SyntaxErrorResult =
+  | { status: 'ok'; errors: SyntaxErrorAt[] }
+  | Exclude<EnclosingResult, { status: 'ok' }>;
+
+/**
+ * The ERROR nodes of `file`, read as one parse with the same language table, size limit and load rule as
+ * enclosingSymbols. A file that parses cleanly gives an empty list.
+ */
+export function syntaxErrorLines(file: string): SyntaxErrorResult {
+  const parsed = parseFile(file);
+  if (parsed.status !== 'parsed') return parsed;
+  try {
+    const errors = parsed.root.findAll({ rule: { kind: 'ERROR' } }).map((node) => {
+      const start = node.range().start;
+      return { line: start.line + 1, column: start.column };
+    });
+    return { status: 'ok', errors };
   } catch (error) {
     return { status: 'error', reason: error instanceof Error ? error.message : String(error) };
   }
