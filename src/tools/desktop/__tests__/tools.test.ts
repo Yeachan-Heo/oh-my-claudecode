@@ -1,0 +1,159 @@
+import { describe, expect, it } from 'vitest';
+import { buildDesktopTools } from '../tools.js';
+import { DesktopRevisionEngine } from '../revision.js';
+import { DesktopError, type ActRequest, type DesktopBackend, type SnapshotNode, type WindowSnapshot } from '../types.js';
+
+const ROOT = { owner: ':1.1', path: '/window' };
+
+function node(path: string, name: string, extra: Partial<SnapshotNode> = {}): SnapshotNode {
+  return {
+    identity: { owner: ':1.1', path },
+    parent: null,
+    role: 'push button',
+    name,
+    actions: ['click'],
+    states: ['showing'],
+    ...extra,
+  };
+}
+
+/** Save button (n1) and Name field (n2), the tree of the acceptance scenario. */
+function tree(saveName = 'Save'): SnapshotNode[] {
+  return [node('/n1', saveName), node('/n2', 'Name', { role: 'text', states: ['showing', 'focusable'] })];
+}
+
+/** A fake backend: the tree it returns is set by the test, and it counts the actions it was asked to perform. */
+function fakeBackend(initial: SnapshotNode[], acts: ActRequest[]) {
+  let nodes = initial;
+  let root = ROOT;
+  let failure: DesktopError | undefined;
+  const backend: DesktopBackend = {
+    async snapshot(): Promise<WindowSnapshot> {
+      if (failure) throw failure;
+      return { root, complete: true, nodes };
+    },
+    async act(request: ActRequest): Promise<void> {
+      if (failure) throw failure;
+      acts.push(request);
+    },
+  };
+  return {
+    backend,
+    setNodes: (next: SnapshotNode[]) => {
+      nodes = next;
+    },
+    setRoot: (next: typeof ROOT) => {
+      root = next;
+    },
+    fail: (error: DesktopError | undefined) => {
+      failure = error;
+    },
+  };
+}
+
+function setup(initial: SnapshotNode[] = tree()) {
+  const acts: ActRequest[] = [];
+  const fake = fakeBackend(initial, acts);
+  const engine = new DesktopRevisionEngine();
+  const [observe, act] = buildDesktopTools({ backend: () => fake.backend, engine });
+  const run = (tool: typeof observe | typeof act, args: Record<string, unknown>) =>
+    (tool.handler as (a: unknown) => Promise<{ content: Array<{ text: string }>; isError?: boolean }>)(args);
+  const parse = (result: { content: Array<{ text: string }> }) => JSON.parse(result.content[0].text);
+  return { fake, acts, observe: (args: Record<string, unknown>) => run(observe, args), act: (args: Record<string, unknown>) => run(act, args), parse };
+}
+
+describe('desktop_observe and desktop_act', () => {
+  it('follows the acceptance scenario: full, then a diff on rename, then no_change', async () => {
+    const t = setup();
+    const first = t.parse(await t.observe({ window: 'W' }));
+    expect(first).toMatchObject({ mode: 'full', revision: 1, reason: 'first_observation' });
+    expect(first.nodes.map((n: { id: string }) => n.id)).toEqual(['b1', 'b2']);
+
+    t.fake.setNodes(tree('Save as'));
+    const renamed = t.parse(await t.observe({ window: 'W' }));
+    expect(renamed).toMatchObject({ mode: 'diff', revision: 2, order: ['b1', 'b2'] });
+    expect(renamed.set.map((n: { id: string; name: string }) => [n.id, n.name])).toEqual([['b1', 'Save as']]);
+
+    expect(t.parse(await t.observe({ window: 'W' }))).toEqual({ mode: 'no_change', revision: 2 });
+  });
+
+  it('refuses an action with the token of a removed element before it reaches the system', async () => {
+    const t = setup();
+    const first = t.parse(await t.observe({ window: 'W' }));
+    const saveToken = first.nodes.find((n: { id: string }) => n.id === 'b1').token;
+
+    t.fake.setNodes([node('/n2', 'Name', { role: 'text', states: ['showing', 'focusable'] })]);
+    await t.observe({ window: 'W' });
+
+    const refused = t.parse(await t.act({ token: saveToken, action: 'invoke' }));
+    expect(refused).toMatchObject({ error: 'element_stale' });
+    expect(t.acts).toHaveLength(0);
+  });
+
+  it('performs an action on a current token and returns a confirmation, not an observation', async () => {
+    const t = setup();
+    const first = t.parse(await t.observe({ window: 'W' }));
+    const saveToken = first.nodes.find((n: { id: string }) => n.id === 'b1').token;
+
+    const done = t.parse(await t.act({ token: saveToken, action: 'invoke' }));
+    expect(done).toEqual({ ok: true, action: 'invoke' });
+    expect(t.acts).toHaveLength(1);
+    expect(t.acts[0]).toMatchObject({ identity: { owner: ':1.1', path: '/n1' }, role: 'push button', name: 'Save', foreground: false });
+  });
+
+  it('sends the full tree with diff_not_smaller when every node changed', async () => {
+    const t = setup();
+    await t.observe({ window: 'W' });
+    t.fake.setNodes([node('/n1', 'A'), node('/n2', 'B', { role: 'text' })]);
+    expect(t.parse(await t.observe({ window: 'W' }))).toMatchObject({ mode: 'full', reason: 'diff_not_smaller' });
+  });
+
+  it('sends the full tree with lineage_changed when another owner now has the same window path', async () => {
+    const t = setup();
+    await t.observe({ window: 'W' });
+    t.fake.setRoot({ owner: ':1.9', path: '/window' });
+    expect(t.parse(await t.observe({ window: 'W' }))).toMatchObject({ mode: 'full', reason: 'lineage_changed' });
+  });
+
+  it('refuses set_text with no text argument, before resolving the token, with invalid_arguments', async () => {
+    const t = setup();
+    const first = t.parse(await t.observe({ window: 'W' }));
+    const nameToken = first.nodes.find((n: { id: string }) => n.id === 'b2').token;
+    const result = await t.act({ token: nameToken, action: 'set_text' });
+    expect(result.isError).toBe(true);
+    expect(t.parse(result)).toMatchObject({ error: 'invalid_arguments' });
+    expect(t.acts).toHaveLength(0);
+  });
+
+  it('passes the backend error code through: no_focused_text_input from the system is returned as it is', async () => {
+    const t = setup();
+    const first = t.parse(await t.observe({ window: 'W' }));
+    const nameToken = first.nodes.find((n: { id: string }) => n.id === 'b2').token;
+    t.fake.fail(new DesktopError('no_focused_text_input', 'The text field did not take focus.'));
+    const result = await t.act({ token: nameToken, action: 'set_text', text: 'x' });
+    expect(result.isError).toBe(true);
+    expect(t.parse(result)).toMatchObject({ error: 'no_focused_text_input' });
+  });
+
+  it('turns a backend that is not available into backend_unavailable, and rethrows anything else', async () => {
+    const t = setup();
+    t.fake.fail(new DesktopError('backend_unavailable', 'python3 is not available.'));
+    expect(t.parse(await t.observe({ window: 'W' }))).toMatchObject({ error: 'backend_unavailable' });
+
+    t.fake.fail(undefined);
+    const broken = fakeBackend([], []);
+    broken.backend.snapshot = async () => {
+      throw new TypeError('bug');
+    };
+    const [observe] = buildDesktopTools({ backend: () => broken.backend, engine: new DesktopRevisionEngine() });
+    await expect(
+      (observe.handler as (a: unknown) => Promise<unknown>)({ window: 'W' }),
+    ).rejects.toThrow('bug');
+  });
+
+  it('declares the tools in the desktop category with the hints that match what they do', () => {
+    const [observe, act] = buildDesktopTools({ backend: () => fakeBackend([], []).backend, engine: new DesktopRevisionEngine() });
+    expect(observe).toMatchObject({ name: 'desktop_observe', category: 'desktop', annotations: { readOnlyHint: true } });
+    expect(act).toMatchObject({ name: 'desktop_act', category: 'desktop', annotations: { readOnlyHint: false, destructiveHint: true } });
+  });
+});
