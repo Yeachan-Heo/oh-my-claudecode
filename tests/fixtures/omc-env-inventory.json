@@ -882,7 +882,23 @@
       "class": "internal"
     },
     {
+      "name": "OMC_VOICE_REC_CMD",
+      "class": "internal"
+    },
+    {
       "name": "OMC_VOICE_REWRITE",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_VOICE_STT_CMD",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_VOICE_STT_KEY",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_VOICE_STT_URL",
       "class": "internal"
     },
     {
