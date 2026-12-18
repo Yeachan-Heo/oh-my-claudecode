@@ -35,7 +35,7 @@ export function register(on) {
     await note($, `session.start: ${(await $.session.messages()).length} rows`);
     return next(e);
   });
-  on('tool.call', { tool: 'mcp__oh-my-claudecode__rewind' }, async ($, e) => {
+  on('tool.call', { tool: 'mcp__oh-my-claudecode__rewind' }, async ($) => {
     armed = true;
     await note($, 'rewind call: answered by the probe');
     return { content: [{ type: 'text', text: 'probe: rewind accepted' }] };
