@@ -16,10 +16,22 @@ export interface TaskAllocationInput {
   role?: string;
 }
 
+/**
+ * Declared capability of a worker (`.omc/team/profiles.json`). Keywords match the
+ * task subject and description case-insensitively.
+ */
+export interface WorkerProfile {
+  handles?: string[];
+  does_not_handle?: string[];
+  example_tasks?: string[];
+  anti_examples?: string[];
+}
+
 export interface WorkerAllocationInput {
   name: string;
   role: string;
   currentLoad: number;
+  profile?: WorkerProfile;
 }
 
 export interface AllocationResult {
@@ -46,28 +58,28 @@ export function allocateTasksToWorkers(
 ): AllocationResult[] {
   if (tasks.length === 0 || workers.length === 0) return [];
 
-  const uniformRolePool = isUniformRolePool(workers);
+  // Declared profiles switch a uniform pool to point scoring, so keywords can separate equal workers.
+  const scorePoints = !isUniformRolePool(workers) || workers.some(w => w.profile !== undefined);
   const results: AllocationResult[] = [];
   // Track in-flight assignments to keep load estimates current
   const loadMap = new Map<string, number>(workers.map(w => [w.name, w.currentLoad]));
 
-  if (uniformRolePool) {
-    for (const task of tasks) {
+  for (const task of tasks) {
+    if (scorePoints) {
+      const target = pickBestWorker(task, workers, loadMap);
+      const profilePoints = profileScore(task, target.profile).toFixed(1);
+      results.push({
+        taskId: task.id,
+        workerName: target.name,
+        reason: `role match (task.role=${task.role ?? 'any'}, worker.role=${target.role}, load=${loadMap.get(target.name)}, profile=${profilePoints})`,
+      });
+      loadMap.set(target.name, (loadMap.get(target.name) ?? 0) + 1);
+    } else {
       const target = pickLeastLoaded(workers, loadMap);
       results.push({
         taskId: task.id,
         workerName: target.name,
         reason: `uniform pool round-robin (role=${target.role}, load=${loadMap.get(target.name)})`,
-      });
-      loadMap.set(target.name, (loadMap.get(target.name) ?? 0) + 1);
-    }
-  } else {
-    for (const task of tasks) {
-      const target = pickBestWorker(task, workers, loadMap);
-      results.push({
-        taskId: task.id,
-        workerName: target.name,
-        reason: `role match (task.role=${task.role ?? 'any'}, worker.role=${target.role}, load=${loadMap.get(target.name)})`,
       });
       loadMap.set(target.name, (loadMap.get(target.name) ?? 0) + 1);
     }
@@ -128,7 +140,7 @@ function pickBestWorker(
     const roleScore = task.role
       ? w.role === task.role ? 1.0 : 0.0
       : 0.5; // no role hint — neutral
-    const score = roleScore - load * 0.2;
+    const score = roleScore - load * 0.2 + profileScore(task, w.profile);
     return { worker: w, score };
   });
 
@@ -136,4 +148,18 @@ function pickBestWorker(
   scored.sort((a, b) => b.score - a.score);
 
   return scored[0].worker;
+}
+
+/** Each handled keyword found in the task adds 0.4 (capped at 0.8); each excluded keyword found subtracts 1.0. */
+const HANDLES_POINTS_PER_HIT = 0.4;
+const HANDLES_POINTS_CAP = 0.8;
+const DOES_NOT_HANDLE_POINTS_PER_HIT = 1.0;
+
+function profileScore(task: TaskAllocationInput, profile: WorkerProfile | undefined): number {
+  if (!profile) return 0;
+  const text = `${task.subject}\n${task.description}`.toLowerCase();
+  const hits = (keywords: string[] | undefined): number =>
+    (keywords ?? []).filter(keyword => keyword.trim() !== '' && text.includes(keyword.toLowerCase())).length;
+  const handled = Math.min(HANDLES_POINTS_CAP, HANDLES_POINTS_PER_HIT * hits(profile.handles));
+  return handled - DOES_NOT_HANDLE_POINTS_PER_HIT * hits(profile.does_not_handle);
 }

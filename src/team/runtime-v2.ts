@@ -40,6 +40,11 @@ import {
 } from "./state-paths.js";
 import { getOmcRoot, validateSessionId } from "../lib/worktree-paths.js";
 import { allocateTasksToWorkers } from "./allocation-policy.js";
+import {
+  loadTeamRoutingState,
+  workerProfile,
+  type TeamRoutingState,
+} from "./routing-state.js";
 import type {
   TaskAllocationInput,
   WorkerAllocationInput,
@@ -6565,6 +6570,8 @@ export interface TeamStartupPlanDeps {
   env: NodeJS.ProcessEnv;
   resolveBinaryPath: (agentType: CliAgentType) => string;
   resolveLeaderBranch: (cwd: string) => string;
+  /** Routing inputs read from disk; `undefined` when OMC_TEAM_TRACK_RECORD is off. */
+  routing?: TeamRoutingState;
 }
 
 /** One task-to-worker startup allocation; `taskIndex` is the zero-based index into `config.tasks`. */
@@ -6732,15 +6739,19 @@ export function resolveTeamStartupPlan(
       }),
     );
     const allocationWorkers: WorkerAllocationInput[] = workerNames.map(
-      (name, i) => ({
-        name,
-        role:
-          config.workerRoles?.[i] ??
-          ((agentTypes[i % agentTypes.length] ??
-            agentTypes[0] ??
-            "claude") as string),
-        currentLoad: 0,
-      }),
+      (name, i) => {
+        const agentType = (agentTypes[i % agentTypes.length] ??
+          agentTypes[0] ??
+          "claude") as string;
+        const role = config.workerRoles?.[i] ?? agentType;
+        const profile = workerProfile(deps.routing, role, agentType);
+        return {
+          name,
+          role,
+          currentLoad: 0,
+          ...(profile ? { profile } : {}),
+        };
+      },
     );
     for (const r of allocateTasksToWorkers(
       allocationTasks,
@@ -6850,6 +6861,7 @@ export async function startTeamV2(
     env: process.env,
     resolveBinaryPath: (agentType) => resolvePreflightBinaryPath(agentType).path,
     resolveLeaderBranch,
+    routing: await loadTeamRoutingState(resolve(config.cwd)),
   });
   if (plan.missingBinaryReasons.length > 0) {
     const missing = plan.missingBinaryReasons

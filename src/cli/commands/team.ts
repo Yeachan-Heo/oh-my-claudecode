@@ -799,6 +799,7 @@ async function printTeamStartupDryRun(
   const { resolveTeamStartupPlan, resolveLeaderBranch } = await import('../../team/runtime-v2.js');
   const { resolvePreflightBinaryPath } = await import('../../team/cli-detection.js');
   const { buildTeamStartupPreview } = await import('../../team/startup-preview.js');
+  const { loadTeamRoutingState } = await import('../../team/routing-state.js');
   const config = {
     teamName,
     workerCount,
@@ -813,6 +814,7 @@ async function printTeamStartupDryRun(
     env: process.env,
     resolveBinaryPath: (agentType) => resolvePreflightBinaryPath(agentType).path,
     resolveLeaderBranch,
+    routing: await loadTeamRoutingState(cwd),
   });
   const preview = buildTeamStartupPreview(config, plan);
   console.log(parsed.json ? JSON.stringify(preview) : JSON.stringify(preview, null, 2));
