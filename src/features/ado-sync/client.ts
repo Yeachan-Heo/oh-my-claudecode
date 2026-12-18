@@ -1,20 +1,30 @@
 /**
  * The Azure DevOps REST client (api-version 7.1, the version the beads client uses: beads/internal/ado/types.go). It sends the token as
  * the basic credential of the request, and names only the method and the path of a failed request, so no error text carries the token.
+ *
+ * Retries follow beads/docs/integrations/azure-devops.md:355-361: at most three retries, and only for requests that read (GET and the
+ * WIQL query), on network errors, 429 and 5xx. The backoff starts at one second with jitter; a numeric Retry-After replaces it. A write
+ * is sent once, so a create is never doubled by a retry.
  */
 import type { AdoConnection } from './config.js';
 
 export const API_VERSION = '7.1';
 const TIMEOUT_MS = 30_000;
+const MAX_RETRIES = 3;
+const BACKOFF_MS = 1000;
+const JSON_PATCH = 'application/json-patch+json';
 
 export class AdoError extends Error {
   /** The HTTP status, or null when no response arrived. */
   readonly status: number | null;
+  /** The delay the service asked for with Retry-After, in milliseconds. */
+  readonly retryAfterMs: number | null;
 
-  constructor(message: string, status: number | null) {
+  constructor(message: string, status: number | null, retryAfterMs: number | null = null) {
     super(message);
     this.name = 'AdoError';
     this.status = status;
+    this.retryAfterMs = retryAfterMs;
   }
 }
 
@@ -28,6 +38,38 @@ export interface AdoRequest {
   contentType?: string;
 }
 
+export interface WorkItemRef {
+  id: number;
+  rev: number;
+}
+
+const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+/** Only reads are retried: a GET, and the WIQL query, which is a POST that changes nothing. */
+const readsOnly = (request: AdoRequest): boolean => request.method === 'GET' || request.path.endsWith('/wit/wiql');
+
+/** A failure worth another attempt: no response at all, 429, or a 5xx. */
+const transient = (error: AdoError): boolean => error.status === null || error.status === 429 || error.status >= 500;
+
+function backoffMs(error: AdoError, attempt: number): number {
+  if (error.retryAfterMs !== null) return error.retryAfterMs;
+  const base = BACKOFF_MS * 2 ** attempt;
+  return base + Math.floor(Math.random() * (base / 2));
+}
+
+/** The Retry-After header in milliseconds when it is a number of seconds; null otherwise. */
+function retryAfterOf(value: string | null): number | null {
+  if (value === null || !/^\d+$/.test(value.trim())) return null;
+  return Number(value.trim()) * 1000;
+}
+
+function itemRef(body: unknown, where: string): WorkItemRef {
+  const id = (body as { id?: unknown } | null)?.id;
+  const rev = (body as { rev?: unknown } | null)?.rev;
+  if (typeof id !== 'number' || typeof rev !== 'number') throw new AdoError(`unreadable work item for ${where}`, 200);
+  return { id, rev };
+}
+
 export class AdoClient {
   private readonly connection: AdoConnection;
 
@@ -35,8 +77,20 @@ export class AdoClient {
     this.connection = connection;
   }
 
-  /** One request. The body of a 2xx response is parsed as JSON; any other status is an AdoError with that status. */
+  /** A request, with the retries of its kind. The body of a 2xx response is parsed as JSON. */
   async send(request: AdoRequest): Promise<unknown> {
+    const attempts = readsOnly(request) ? MAX_RETRIES + 1 : 1;
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        return await this.once(request);
+      } catch (error) {
+        if (!(error instanceof AdoError) || attempt + 1 >= attempts || !transient(error)) throw error;
+        await sleep(backoffMs(error, attempt));
+      }
+    }
+  }
+
+  private async once(request: AdoRequest): Promise<unknown> {
     const query = new URLSearchParams({ 'api-version': API_VERSION, ...(request.query ?? {}) });
     const url = `${this.connection.baseUrl}${request.path}?${query.toString()}`;
     const headers: Record<string, string> = {
@@ -58,7 +112,9 @@ export class AdoClient {
       throw new AdoError(`request failed: ${where}: ${error instanceof Error ? error.message : String(error)}`, null);
     }
     const text = await response.text();
-    if (!response.ok) throw new AdoError(`ADO ${response.status} for ${where}`, response.status);
+    if (!response.ok) {
+      throw new AdoError(`ADO ${response.status} for ${where}`, response.status, retryAfterOf(response.headers.get('retry-after')));
+    }
     try {
       return JSON.parse(text) as unknown;
     } catch {
@@ -76,5 +132,29 @@ export class AdoClient {
       if (typeof name !== 'string') throw new AdoError('unreadable project list', 200);
       return name;
     });
+  }
+
+  /** A new Task with this title, in the initial state of the process template. */
+  async createTask(project: string, title: string): Promise<WorkItemRef> {
+    const where = `POST /${project}/_apis/wit/workitems/$Task`;
+    const body = await this.send({
+      method: 'POST',
+      path: `/${encodeURIComponent(project)}/_apis/wit/workitems/$Task`,
+      body: [{ op: 'add', path: '/fields/System.Title', value: title }],
+      contentType: JSON_PATCH,
+    });
+    return itemRef(body, where);
+  }
+
+  /** Sets the state of a work item. */
+  async setState(project: string, id: number, state: string): Promise<WorkItemRef> {
+    const where = `PATCH /${project}/_apis/wit/workitems/${id}`;
+    const body = await this.send({
+      method: 'PATCH',
+      path: `/${encodeURIComponent(project)}/_apis/wit/workitems/${id}`,
+      body: [{ op: 'add', path: '/fields/System.State', value: state }],
+      contentType: JSON_PATCH,
+    });
+    return itemRef(body, where);
   }
 }

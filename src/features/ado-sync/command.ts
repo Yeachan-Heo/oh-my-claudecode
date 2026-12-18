@@ -1,9 +1,10 @@
 /**
- * `omc tasks ado status|projects|pull|push|sync`: the task list of a session synced with Azure DevOps work items. Opt-in: nothing
- * runs unless OMC_TASK_ADO is 1 (and the list itself needs OMC_TASK_LIST=1, as every list command does).
+ * `omc tasks ado status|projects|push|pull|sync`: the main list of a session synced with Azure DevOps work items. Opt-in: nothing runs
+ * unless OMC_TASK_ADO is 1, and a sync of the list needs OMC_TASK_LIST=1, as every list command does.
  */
 import { AdoClient } from './client.js';
-import { resolveConnection, resolveProjects } from './config.js';
+import { type AdoConnection, resolveConnection, resolveProjects } from './config.js';
+import { pushList } from './sync.js';
 
 export interface AdoResult {
   code: number;
@@ -25,9 +26,12 @@ export interface AdoFlags {
 }
 
 export interface AdoCommandInput {
-  cwd: string;
   env: NodeJS.ProcessEnv;
   flags: AdoFlags;
+  /** The agent named with --agent; the sync works on the main list only. */
+  agent?: string;
+  /** The session the command works on, or the refusal to print when there is none. */
+  session: () => string | AdoResult;
 }
 
 const USAGE = 'Usage: omc tasks ado status|projects|pull|push|sync [--dry-run] [--pull-only|--push-only] [--reconcile] '
@@ -36,9 +40,11 @@ const OFF = 'ADO sync is off: OMC_TASK_ADO is not 1';
 
 export async function adoCommand(words: string[], input: AdoCommandInput): Promise<AdoResult> {
   if (input.env.OMC_TASK_ADO !== '1') return { code: 1, stdout: OFF };
+  if ((input.flags.prefer ?? []).length > 1) return { code: 1, stdout: 'Only one of --prefer-ado, --prefer-local, --prefer-newer' };
   const [action] = words;
   if (action === 'status') return status(input.env);
   if (action === 'projects') return listProjects(input.env);
+  if (action === 'push') return push(input);
   return { code: 1, stdout: USAGE };
 }
 
@@ -67,4 +73,33 @@ async function listProjects(env: NodeJS.ProcessEnv): Promise<AdoResult> {
   } catch (error) {
     return { code: 1, stdout: `Not listed: ${error instanceof Error ? error.message : String(error)}` };
   }
+}
+
+interface SyncPreconditions {
+  connection: AdoConnection;
+  project: string;
+  session: string;
+}
+
+/** The checks every sync shares: the main list only, the list switch, the connection, the project and the session. */
+function syncPreconditions(input: AdoCommandInput): SyncPreconditions | AdoResult {
+  if (input.agent !== undefined) return { code: 1, stdout: 'Only the main list can be synced' };
+  if (input.env.OMC_TASK_LIST !== '1') return { code: 1, stdout: 'Not synced: OMC_TASK_LIST is not 1' };
+  const connection = resolveConnection(input.env);
+  if (!connection.ok) return { code: 1, stdout: connection.reason };
+  const projects = resolveProjects(input.env);
+  if (!projects.ok) return { code: 1, stdout: projects.reason };
+  const session = input.session();
+  if (typeof session !== 'string') return session;
+  return { connection: connection.value, project: projects.value[0], session };
+}
+
+async function push(input: AdoCommandInput): Promise<AdoResult> {
+  const { flags } = input;
+  if (flags.pullOnly || flags.reconcile || flags.areaPath || flags.iterationPath || flags.types || flags.states || (flags.prefer ?? []).length > 0) {
+    return { code: 1, stdout: 'Not applied: --pull-only, --reconcile, --prefer-* and the filters do not apply to push' };
+  }
+  const pre = syncPreconditions(input);
+  if ('code' in pre) return pre;
+  return pushList(pre.connection, pre.project, pre.session, input.env, { dryRun: flags.dryRun === true });
 }

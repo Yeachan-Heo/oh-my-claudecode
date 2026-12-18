@@ -254,7 +254,7 @@ export async function tasksCommand(argv: string[], options: TasksOptions = {}): 
   const [action, ...words] = argv;
   const value = words.join(' ').trim();
   if (action === 'events') return eventsCommand(words, cwd, env, options);
-  if (action === 'ado') return adoCommand(words, { cwd, env, flags: options.ado ?? {} });
+  if (action === 'ado') return adoCommand(words, { env, flags: options.ado ?? {}, agent: options.agent, session: () => sessionOf(options, env) });
   if (action === 'export') return exportMainList(value, cwd, env, options);
   if (action === 'import') return importMainList(value, cwd, env, options);
   if (EDITS.includes(action) && value !== '') return editMainList(action, value, cwd, env, options);
