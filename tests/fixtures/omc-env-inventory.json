@@ -582,6 +582,26 @@
       "class": "internal"
     },
     {
+      "name": "OMC_NEXTCLOUD_TALK_BASE_URL",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_NEXTCLOUD_TALK_HOST",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_NEXTCLOUD_TALK_PORT",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_NEXTCLOUD_TALK_ROOM",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_NEXTCLOUD_TALK_SECRET",
+      "class": "internal"
+    },
+    {
       "name": "OMC_NOTIFY",
       "class": "internal"
     },
@@ -958,6 +978,22 @@
       "class": "public"
     },
     {
+      "name": "OMC_SYNOLOGY_CHAT_HOST",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_SYNOLOGY_CHAT_PORT",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_SYNOLOGY_CHAT_TOKEN",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_SYNOLOGY_CHAT_WEBHOOK_URL",
+      "class": "internal"
+    },
+    {
       "name": "OMC_TASK_LIST",
       "class": "public"
     },
@@ -1275,6 +1311,26 @@
     },
     {
       "name": "OMC_WORKSPACE",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_ZALO_BOT_HOME_CHANNEL",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_ZALO_BOT_HOST",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_ZALO_BOT_PORT",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_ZALO_BOT_SECRET",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_ZALO_BOT_TOKEN",
       "class": "internal"
     }
   ]

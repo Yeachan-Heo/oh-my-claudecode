@@ -5,6 +5,7 @@ import { buzzAdapter } from "./buzz.js";
 import { dingtalkAdapter } from "./dingtalk.js";
 import { googleChatAdapter } from "./google-chat.js";
 import { ircAdapter } from "./irc.js";
+import { nextcloudTalkAdapter } from "./nextcloud-talk.js";
 import { lineAdapter } from "./line.js";
 import { matrixAdapter } from "./matrix.js";
 import { mattermostAdapter } from "./mattermost.js";
@@ -13,8 +14,10 @@ import { raftAdapter } from "./raft.js";
 import { signalAdapter } from "./signal.js";
 import { simplexAdapter } from "./simplex.js";
 import { smsAdapter } from "./sms.js";
+import { synologyChatAdapter } from "./synology-chat.js";
 import { wecomAdapter } from "./wecom.js";
 import { weixinAdapter } from "./weixin.js";
+import { zaloBotAdapter } from "./zalo-bot.js";
 
 export const BUILTIN_PLATFORM_ADAPTERS: readonly PlatformAdapter[] = [
   ntfyAdapter,
@@ -31,4 +34,7 @@ export const BUILTIN_PLATFORM_ADAPTERS: readonly PlatformAdapter[] = [
   dingtalkAdapter,
   wecomAdapter,
   weixinAdapter,
+  nextcloudTalkAdapter,
+  synologyChatAdapter,
+  zaloBotAdapter,
 ];
