@@ -127,7 +127,7 @@ describe('offload_task handler', () => {
     const sent = seen[seen.length - 1];
     expect(sent.authorization).toBe(`Bearer ${KEY}`);
     expect(JSON.parse(sent.body).model).toBe('small-model');
-    expect(sent.body).toContain('"name"');
+    expect(JSON.parse(sent.body).messages[0].content).toContain('--- FILE package.json ---');
     const ledger = readFileSync(join(tmp, 'state', 'offload', 'ledger.jsonl'), 'utf8').trim().split('\n');
     expect(JSON.parse(ledger[ledger.length - 1])).toMatchObject({ task: 'sum', tier: 'haiku', input_tokens: 11, output_tokens: 2 });
   }, SLOW);
