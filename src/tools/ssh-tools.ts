@@ -5,13 +5,23 @@
 
 import { execFile } from 'child_process';
 import { z } from 'zod';
-import { loadSshHosts, sshTargetArgs } from '../lib/ssh-hosts.js';
+import { loadSshHosts, notifySshHostsChanged, sshTargetArgs, type SshHostEntry } from '../lib/ssh-hosts.js';
+import {
+  classifyHostInfo,
+  HOST_INFO_PROBE_COMMAND,
+  readSshHostInfo,
+  writeSshHostInfo,
+} from '../lib/ssh-host-info.js';
 import { capToolText, frameUntrusted } from './tool-output.js';
 import type { ToolDefinition } from './types.js';
 
 const OUTPUT_CAP_BYTES = 32 * 1024;
 const STDERR_CAP_BYTES = 2048;
 const MAX_BUFFER_BYTES = 8 * 1024 * 1024;
+const PROBE_TIMEOUT_MS = 10_000;
+const HOST_LIST_LIMIT = 20;
+const DESCRIPTION_LIMIT_CHARS = 4096;
+const HOST_LIST_HEADER = 'Hosts in the registry (name (host) | system/shell):';
 /** Exit status of ssh itself for a connection or authentication failure. */
 const SSH_CONNECT_FAILED = 255;
 const HOST_KEY_FAILED = 'Host key verification failed';
@@ -47,8 +57,25 @@ function quotePosix(value: string): string {
   return `'${value.replace(/'/g, "'\\''")}'`;
 }
 
-function remoteCommand(command: string, cwd: string | undefined): string {
-  return cwd ? `cd -- ${quotePosix(cwd)} && ${command}` : command;
+/** Double-quoted cmd word: an embedded double quote is doubled. */
+function quoteCmd(value: string): string {
+  return `"${value.replace(/"/g, '""')}"`;
+}
+
+/** Single-quoted PowerShell word: an embedded single quote is doubled. */
+function quotePowerShell(value: string): string {
+  return `'${value.replace(/'/g, "''")}'`;
+}
+
+/** The command with its working directory, in the shell the host runs (known after the first probe). */
+function remoteCommand(entry: SshHostEntry, command: string, cwd: string | undefined): string {
+  if (!cwd) return command;
+  const info = readSshHostInfo(entry);
+  if (info?.os === 'windows') {
+    if (info.shell === 'powershell') return `Set-Location -Path ${quotePowerShell(cwd)}; ${command}`;
+    return `cd /d ${quoteCmd(cwd)} && ${command}`;
+  }
+  return `cd -- ${quotePosix(cwd)} && ${command}`;
 }
 
 interface SshRun {
@@ -108,7 +135,16 @@ async function sshExecHandler(args: unknown): Promise<ToolResult> {
     const names = hosts.map((candidate) => candidate.name);
     return toolError(`Unknown host "${name}". Registered hosts: ${names.length > 0 ? names.join(', ') : 'none'}.`);
   }
-  const run = await runSsh([...sshTargetArgs(host), remoteCommand(command, cwd)], timeout * 1000);
+  if (readSshHostInfo(host) === undefined) {
+    const probe = await runSsh([...sshTargetArgs(host), HOST_INFO_PROBE_COMMAND], PROBE_TIMEOUT_MS);
+    if (probe.exitCode === SSH_CONNECT_FAILED) return toolError(connectFailureMessage(name, probe.stderr));
+    if (probe.exitCode === 0 && probe.stdout.trim().length > 0) {
+      writeSshHostInfo(host, classifyHostInfo(probe.stdout));
+      notifySshHostsChanged();
+    }
+  }
+
+  const run = await runSsh([...sshTargetArgs(host), remoteCommand(host, command, cwd)], timeout * 1000);
   if (run.failure !== undefined) return toolError(`ssh could not run for "${name}": ${run.failure}`);
   if (run.timedOut) return toolError(`ssh_exec timed out after ${timeout} s; the ssh process was stopped.`);
   if (run.exitCode === SSH_CONNECT_FAILED) return toolError(connectFailureMessage(name, run.stderr));
@@ -119,12 +155,40 @@ async function sshExecHandler(args: unknown): Promise<ToolResult> {
   return { content: [{ type: 'text', text: frameUntrusted(text, { tool: 'ssh_exec', source: name }) }] };
 }
 
-export const sshTools: ToolDefinition<typeof sshExecShape>[] = [
+function hostPlatform(entry: SshHostEntry): string {
+  const info = readSshHostInfo(entry);
+  return info === undefined ? 'unknown' : `${info.os}/${info.shell}`;
+}
+
+/**
+ * The host list, framed as data, then the fixed part. The list is cut so the whole description stays within
+ * DESCRIPTION_LIMIT_CHARS, and the fixed part is never cut.
+ */
+function describeSshExec(): string {
+  const hosts = loadSshHosts();
+  if (hosts.length === 0) {
+    return `No hosts are registered. Add one with \`omc ssh add\`.\n\n${SSH_EXEC_DESCRIPTION}`;
+  }
+  const lines = hosts
+    .slice(0, HOST_LIST_LIMIT)
+    .map((host) => `- ${host.name} (${host.host}) | ${hostPlatform(host)}${host.scope === 'project' ? ' [project]' : ''}`);
+  if (hosts.length > HOST_LIST_LIMIT) {
+    lines.push(`... ${hosts.length - HOST_LIST_LIMIT} more hosts are not listed`);
+  }
+  const frameMeta = { tool: 'ssh_exec', source: 'registry' };
+  const frameOverhead = frameUntrusted('', frameMeta).length;
+  const listBudget = DESCRIPTION_LIMIT_CHARS - HOST_LIST_HEADER.length - SSH_EXEC_DESCRIPTION.length - frameOverhead - 4;
+  const list = frameUntrusted(capToolText(lines.join('\n'), listBudget), frameMeta);
+  return `${HOST_LIST_HEADER}\n${list}\n\n${SSH_EXEC_DESCRIPTION}`;
+}
+
+export const sshTools: (ToolDefinition<typeof sshExecShape> & { describe: () => string })[] = [
   {
     name: 'ssh_exec',
     description: SSH_EXEC_DESCRIPTION,
     annotations: { openWorldHint: true, destructiveHint: true },
     schema: sshExecShape,
     handler: sshExecHandler,
+    describe: describeSshExec,
   },
 ];

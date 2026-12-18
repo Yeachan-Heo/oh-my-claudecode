@@ -883,7 +883,7 @@ Runs one command on a registered host. The host is the registry name, never an a
 ssh_exec(host="prod", command="uptime", cwd="/srv/app", timeout=60)
 ```
 
-The output is capped at 32 KB and returned as untrusted data. A non-zero exit code is a normal result that ends with `exit code: N`. `isError` is set for an unknown host, a timeout, or a failed connection.
+The first call to a host runs a short probe that records its system and shell. The description lists the recorded result, and a `cwd` is quoted for that shell. The output is capped at 32 KB and returned as untrusted data. A non-zero exit code is a normal result that ends with `exit code: N`. `isError` is set for an unknown host, a timeout, or a failed connection.
 
 This tool does not stop the model from running `ssh` through the Bash tool. The registry gives the list of hosts and the usage notes, not isolation.
 
