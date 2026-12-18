@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -68,6 +68,32 @@ describe('omc session import command', () => {
 
     expect(code).toBe(0);
     expect(JSON.parse(logs.join('\n'))).toMatchObject({ provider: 'codex', messages: 2, quarantined: 0 });
+  });
+
+  it('lists the Codex rollouts of the current directory with --discover codex, one per line, and imports nothing', async () => {
+    const previousCodexHome = process.env.CODEX_HOME;
+    process.env.CODEX_HOME = join(root, 'codex');
+    try {
+      const day = join(root, 'codex', 'sessions', '2026', '12', '01');
+      mkdirSync(day, { recursive: true });
+      writeFileSync(join(day, 'rollout-here.jsonl'), `${JSON.stringify({ type: 'session_meta', payload: { id: 'here', cwd: root } })}\n`);
+
+      const code = await sessionImportCommand(undefined, { cwd: root, discover: 'codex' });
+
+      expect(code).toBe(0);
+      expect(logs.join('\n')).toContain('rollout-here.jsonl');
+      expect(existsSync(join(root, 'state', 'imports'))).toBe(false);
+    } finally {
+      if (previousCodexHome === undefined) delete process.env.CODEX_HOME;
+      else process.env.CODEX_HOME = previousCodexHome;
+    }
+  });
+
+  it('exits 2 when a file and --discover are both given', async () => {
+    const code = await sessionImportCommand(join(root, 'rollout.jsonl'), { cwd: root, discover: 'claude' });
+
+    expect(code).toBe(2);
+    expect(errors.join('\n')).toContain('Usage: omc session import');
   });
 
   it('exits 2 for a file of an unsupported format and names the supported ones', async () => {
