@@ -1612,6 +1612,40 @@ rm ~/.claude/commands/{analyze,autopilot,deepsearch}.md
 
 ---
 
+## Update telemetry
+
+Off by default. Nothing is sent unless you turn it on and set an endpoint.
+
+```bash
+omc telemetry status   # show whether it is enabled
+omc telemetry on       # set telemetry.enabled in .omc-config.json
+omc telemetry off      # clear telemetry.enabled; an endpoint you set stays
+```
+
+**Endpoint.** `OMC_TELEMETRY_URL` wins over `telemetry.endpoint` in `.omc-config.json`. Only `https://` is accepted, plus `http://` to a loopback host (`127.0.0.1`, `::1`, `localhost`). Any other address sends nothing. Requests time out after 1500 ms; errors are dropped.
+
+**Switches (script-only, read by `scripts/`).**
+
+| Variable | Effect |
+|----------|--------|
+| `OMC_DISABLE_TELEMETRY=1` | Turns telemetry off whatever the config says. |
+| `OMC_TELEMETRY_URL` | Endpoint, overriding `telemetry.endpoint`. |
+
+**Events.** Each event carries exactly these fields and nothing else:
+
+| Field | Value |
+|-------|-------|
+| `schemaVersion` | `1` |
+| `event` | `update_check_started`, `update_check_completed`, `update_install_started`, `update_install_completed`, `update_install_failed` |
+| `installId` | Random UUID v4, created once under the OMC state root and kept until you delete it. |
+| `occurredAt` | ISO 8601 time in UTC. |
+| `result` | `available`, `up_to_date`, `installed`, `failed`, `blocked_plugin_session` (only on check-completed and install events). |
+| `installMethod` | `script`, `npm`, `source`, `plugin` (omitted when unknown). |
+
+A plugin session checks for updates from the SessionStart refresh child, at most once per 24 h cache window, and only when that child actually queries the npm registry. A cache hit sends nothing. Plugin installs that read the marketplace clone do not query the registry, so they send nothing.
+
+---
+
 ## Changelog
 
 See [CHANGELOG.md](../CHANGELOG.md) for version history and release notes.
