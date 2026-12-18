@@ -1730,9 +1730,12 @@ async function main() {
       // validateCwd stops before HOME, which can itself be a checkout. Resolve
       // read-only advisory roots inside the workers, without redirecting cleanup.
       const advisories = await absorbedAdvisoryMessages({ directory: rawDirectory }, data.session_id || data.sessionId || '');
+      // The beads hint only reads the directory and its git root, so it runs here too, without a workspace marker.
+      const beads = await settledStep(beadsDetectMessage({ cwd: rawDirectory, env: process.env }));
       const additionalContext = buildSessionStartAdditionalContext([
         compaction.context ? cleanBlock(compaction.context) : '',
         ...advisories,
+        beads,
       ].filter(Boolean));
       if (additionalContext || noWorkspaceMessage) {
         console.log(JSON.stringify({
