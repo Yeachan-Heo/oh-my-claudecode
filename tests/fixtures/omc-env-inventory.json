@@ -578,6 +578,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_RULES_NATIVE_DEDUPE",
+      "class": "public"
+    },
+    {
       "name": "OMC_RUNTIME_CLI_PATH",
       "class": "internal"
     },
@@ -735,6 +739,10 @@
     },
     {
       "name": "OMC_TEAM_STATE_ROOT",
+      "class": "public"
+    },
+    {
+      "name": "OMC_TEAM_TASK_LEASE_MS",
       "class": "public"
     },
     {

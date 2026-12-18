@@ -317,6 +317,129 @@ describe('task list: one switch (the PostToolUse verifier saves the list)', () =
   });
 });
 
+describe('task list: the verifier answers a list call with the list', () => {
+  const outputText = (w) => JSON.parse(w.stdout).hookSpecificOutput?.updatedToolOutput?.[0]?.text;
+
+  it('a list call answers with the list as the tool output: open tasks by number, done ones counted', async () => {
+    const sid = session();
+    await hook('post-tool-verifier.mjs', postToolUse(sid, LIST_TOOL, { items: [{ content: 'Alpha', status: 'in_progress' }, { content: 'Beta', status: 'pending' }, { content: 'Gamma', status: 'pending' }] }));
+    const w = await hook('post-tool-verifier.mjs', postToolUse(sid, LIST_TOOL, { done: [1] }));
+    const hso = JSON.parse(w.stdout).hookSpecificOutput;
+    expect(hso.hookEventName).toBe('PostToolUse');
+    expect(hso.updatedToolOutput).toHaveLength(1);
+    expect(hso.updatedToolOutput[0].type).toBe('text');
+    const text = outputText(w);
+    expect(text.startsWith('Tasks 1/3 done. In progress: 2. Beta\nPending: 3. Gamma')).toBe(true);
+    expect(text).not.toContain('Alpha');
+  });
+
+  it('a list that is all done answers with the count and no open task', async () => {
+    const sid = session();
+    await hook('post-tool-verifier.mjs', postToolUse(sid, LIST_TOOL, { items: [{ content: 'Alpha', status: 'pending' }, { content: 'Beta', status: 'pending' }] }));
+    const w = await hook('post-tool-verifier.mjs', postToolUse(sid, LIST_TOOL, { done: [1, 2] }));
+    expect(outputText(w)).toBe('Tasks 2/2 done. All tasks completed.');
+  });
+
+  it('the host plan tool and TodoWrite keep their own output: only the task list tool gets the list', async () => {
+    const sid = session();
+    const todo = await hook('post-tool-verifier.mjs', postToolUse(sid, 'TodoWrite', { todos: [{ content: 'Alpha', status: 'in_progress' }] }));
+    const plan = await hook('post-tool-verifier.mjs', postToolUse(sid, 'mcp__ccd_turn__update_plan', { items: [{ content: 'Alpha', status: 'in_progress' }] }));
+    expect(JSON.parse(todo.stdout).hookSpecificOutput?.updatedToolOutput).toBeUndefined();
+    expect(JSON.parse(plan.stdout).hookSpecificOutput?.updatedToolOutput).toBeUndefined();
+  });
+
+  it('a long list is cut to at most 1200 characters and says how many tasks it leaves out', async () => {
+    const sid = session();
+    const items = Array.from({ length: 50 }, (_, i) => ({ content: `${i}${'x'.repeat(499)}`, status: 'pending' }));
+    const w = await hook('post-tool-verifier.mjs', postToolUse(sid, LIST_TOOL, { items }));
+    const text = outputText(w);
+    expect(text.length).toBeLessThanOrEqual(1200);
+    expect(text).toContain('more');
+  });
+});
+
+describe('task list: a call the list does not take is not applied, and the answer says why', () => {
+  const outputText = (w) => JSON.parse(w.stdout).hookSpecificOutput?.updatedToolOutput?.[0]?.text;
+  const three = () => [{ content: 'Alpha', status: 'in_progress' }, { content: 'Beta', status: 'pending' }, { content: 'Gamma', status: 'pending' }];
+
+  it('a done number beyond the list refuses the call: the list and its counter stay, and the answer names the reason and the list', async () => {
+    const sid = session();
+    await hook('post-tool-verifier.mjs', postToolUse(sid, LIST_TOOL, { items: three() }));
+    const before = listOf(sid, 'main');
+    const w = await hook('post-tool-verifier.mjs', postToolUse(sid, LIST_TOOL, { done: [7] }));
+    const after = listOf(sid, 'main');
+    expect(after.updates).toBe(before.updates);
+    expect(statuses(after.items)).toBe(statuses(before.items));
+    const text = outputText(w);
+    expect(text.startsWith('Not applied: no task 7 (list has 3)')).toBe(true);
+    expect(text).toContain('Tasks 0/3 done');
+  });
+
+  it('one wrong number refuses the whole call: the right number before it is not applied either', async () => {
+    const sid = session();
+    await hook('post-tool-verifier.mjs', postToolUse(sid, LIST_TOOL, { items: three() }));
+    const w = await hook('post-tool-verifier.mjs', postToolUse(sid, LIST_TOOL, { done: [1, 7] }));
+    expect(listOf(sid, 'main').items[0].status).toBe('in_progress');
+    expect(outputText(w).startsWith('Not applied: no task 7 (list has 3)')).toBe(true);
+  });
+
+  it('a change before any list is sent is refused, and no list file is written', async () => {
+    const sid = session();
+    const w = await hook('post-tool-verifier.mjs', postToolUse(sid, LIST_TOOL, { advance: true }));
+    expect(outputText(w)).toBe('Not applied: no list yet, send items first');
+    expect(existsSync(listFile(sid, 'main'))).toBe(false);
+  });
+
+  it('a start beyond the list is refused the same way', () => {
+    expect(L.updateRejection(three(), { start: 4 })).toBe('no task 4 (list has 3)');
+    expect(L.updateRejection([], { done: [1] })).toBe('no list yet, send items first');
+    expect(L.updateRejection(three(), { done: [1, 3], start: 2 })).toBeNull();
+  });
+
+  it('drop marks the tasks abandoned: the file keeps them, the next pending task starts, and the answer counts them apart from the open ones', async () => {
+    const sid = session();
+    await hook('post-tool-verifier.mjs', postToolUse(sid, LIST_TOOL, { items: [{ content: 'Alpha', status: 'in_progress' }, { content: 'Beta', status: 'pending' }] }));
+    const w = await hook('post-tool-verifier.mjs', postToolUse(sid, LIST_TOOL, { drop: [1] }));
+    expect(statuses(listOf(sid, 'main').items)).toBe('abandoned,in_progress');
+    expect(outputText(w).startsWith('Tasks 0/1 done, 1 abandoned. In progress: 2. Beta')).toBe(true);
+  });
+
+  it('a drop beyond the list is refused like a done number, and says the list length', async () => {
+    const sid = session();
+    await hook('post-tool-verifier.mjs', postToolUse(sid, LIST_TOOL, { items: [{ content: 'Alpha', status: 'in_progress' }, { content: 'Beta', status: 'pending' }] }));
+    const w = await hook('post-tool-verifier.mjs', postToolUse(sid, LIST_TOOL, { drop: [7] }));
+    expect(statuses(listOf(sid, 'main').items)).toBe('in_progress,pending');
+    expect(outputText(w).startsWith('Not applied: no task 7 (list has 2)')).toBe(true);
+  });
+
+  it('an item with the abandoned status is accepted by the hook and saved as sent', async () => {
+    const sid = session();
+    const w = await hook('post-tool-verifier.mjs', postToolUse(sid, LIST_TOOL, { items: [{ content: 'Alpha', status: 'abandoned' }, { content: 'Beta', status: 'in_progress' }] }));
+    expect(statuses(listOf(sid, 'main').items)).toBe('abandoned,in_progress');
+    expect(outputText(w).startsWith('Tasks 0/1 done, 1 abandoned. In progress: 2. Beta')).toBe(true);
+  });
+
+  it('the host plan tool keeps the lenient rules: the right number is applied, the wrong one is skipped, and its output is not replaced', async () => {
+    const sid = session();
+    await hook('post-tool-verifier.mjs', postToolUse(sid, 'mcp__ccd_turn__update_plan', { items: three() }));
+    const w = await hook('post-tool-verifier.mjs', postToolUse(sid, 'mcp__ccd_turn__update_plan', { done: [1, 7] }));
+    expect(listOf(sid, 'main').items[0].status).toBe('completed');
+    expect(JSON.parse(w.stdout).hookSpecificOutput?.updatedToolOutput).toBeUndefined();
+  });
+});
+
+describe('task list: rendering of the list', () => {
+  it('no task in progress is written as none, and a list without open tasks as completed', () => {
+    expect(L.renderList({ items: [{ content: 'Alpha', status: 'pending' }, { content: 'Beta', status: 'completed' }] })).toBe('Tasks 1/2 done. In progress: none\nPending: 1. Alpha');
+    expect(L.renderList({ items: [{ content: 'Alpha', status: 'completed' }] })).toBe('Tasks 1/1 done. All tasks completed.');
+  });
+
+  it('a list without tasks renders nothing', () => {
+    expect(L.renderList({ items: [] })).toBeNull();
+    expect(L.renderList(null)).toBeNull();
+  });
+});
+
 describe('task list: batch hook (not registered)', () => {
   it('writes one row per batch for the main thread and a subagent, through the runner', async () => {
     const sid = session();
@@ -534,6 +657,33 @@ describe('task list: storage library', () => {
     expect(statuses(listOf(sid, 'r9').items)).toBe('pending,completed,in_progress');
   });
 
+  it('a list without a task in progress starts its first pending task; the status of a task with an id stays with the host', async () => {
+    const sid = session();
+    const a = { agent_id: 'n1' };
+    await stan(sid, LIST_TOOL, { items: [{ content: 'Alpha', status: 'in_progress' }, { content: 'Beta', status: 'pending' }, { content: 'Gamma', status: 'pending' }] }, a);
+    await stan(sid, LIST_TOOL, { done: [1] }, a);
+    expect(statuses(listOf(sid, 'n1').items)).toBe('completed,in_progress,pending');
+    await stan(sid, LIST_TOOL, { items: [{ content: 'Alpha', status: 'pending' }, { content: 'Beta', status: 'pending' }] }, a);
+    expect(statuses(listOf(sid, 'n1').items)).toBe('in_progress,pending');
+    await stan(sid, LIST_TOOL, { items: [{ content: 'Alpha', status: 'in_progress' }, { content: 'Beta', status: 'in_progress' }] }, a);
+    expect(statuses(listOf(sid, 'n1').items)).toBe('in_progress,pending');
+
+    const withIds = session();
+    await stan(withIds, 'TaskCreate', { subject: 'First' }, { agent_id: 'n2', tool_response: 'Task #1 created successfully: First' });
+    await stan(withIds, 'TaskCreate', { subject: 'Second' }, { agent_id: 'n2', tool_response: 'Task #2 created successfully: Second' });
+    await stan(withIds, LIST_TOOL, { done: [1] }, { agent_id: 'n2' });
+    expect(statuses(listOf(withIds, 'n2').items)).toBe('completed,pending');
+  });
+
+  it('TodoWrite and update_plan lists are saved as sent: no task starts by itself', async () => {
+    const sid = session();
+    const todos = [{ content: 'Alpha', status: 'pending' }, { content: 'Beta', status: 'pending' }];
+    await stan(sid, 'TodoWrite', { todos }, { agent_id: 'n3' });
+    expect(statuses(listOf(sid, 'n3').items)).toBe('pending,pending');
+    await stan(sid, 'mcp__ccd_turn__update_plan', { items: todos }, {});
+    expect(statuses(listOf(sid, 'main').items)).toBe('pending,pending');
+  });
+
   it('a note moves only to the same task still in progress; a note is dropped when the task is pending or completed', async () => {
     const sid = session();
     const a = { agent_id: 'r10' };
@@ -618,7 +768,8 @@ describe('task list: storage library', () => {
     expect(s.code).toBe(0);
     const statuses = L.readList(sid, 'j1', envFor()).items.map((x) => x.status);
     expect(statuses).toHaveLength(50);
-    expect(statuses.every((x) => (Object.keys(sent)[0] === 'done' ? x === 'completed' : x === 'pending'))).toBe(true);
+    // the first task of an items list starts, as none is in progress; a done list completes all, so no task starts
+    expect(statuses).toEqual(Object.keys(sent)[0] === 'done' ? Array(50).fill('completed') : ['in_progress', ...Array(49).fill('pending')]);
     // and the event on disk holds the array itself, not text
     const kept = eventFiles(sid, 'j1').map((f) => JSON.parse(readFileSync(join(LOGS, 'lists', sid, 'j1.events', f), 'utf8')).tool_input);
     expect(kept.some((x) => Array.isArray(x.done) && x.done.length === 50)).toBe(Object.keys(sent)[0] === 'done');
@@ -1225,7 +1376,7 @@ describe('task list: session retention sweep', () => {
         L.recordListCall(postToolUse(sid, LIST_TOOL, { done: [2] }), envFor(), now);
         sweepAgain();
         expect(existsSync(moved)).toBe(false);
-        expect(shown(sid)).toEqual(['Moved list:pending', 'Second:completed']);
+        expect(shown(sid)).toEqual(['Moved list:in_progress', 'Second:completed']); // the first open task without an id starts after the list call
         expect(rowsSince(rows)).toBe(0);
       });
 
@@ -1843,6 +1994,25 @@ describe('task list: the open tasks line of SessionStart', () => {
     mkdirSync(home, { recursive: true });
     const env = envFor({ HOME: home, USERPROFILE: home });
     const out = await sessionStart(sid, 'compact', env, join(TMP, sid, 'subagents', 'agent-a1b2.jsonl'));
-    expect(contextOf(out)).toContain('Open tasks: [pending] Sub task');
+    expect(contextOf(out)).toContain('Open tasks: [in progress] Sub task'); // the only pending task of the list starts by itself
+  });
+
+  it('a resume shows the open tasks of the list instead of the pending todos.json message; startup keeps that message', async () => {
+    const sid = session();
+    await stan(sid, LIST_TOOL, { items });
+    const project = join(TMP, 'project-todos');
+    mkdirSync(join(project, '.git'), { recursive: true });
+    mkdirSync(join(project, '.claude'), { recursive: true });
+    writeFileSync(join(project, '.claude', 'todos.json'), JSON.stringify([{ content: 'Old one', status: 'pending' }, { content: 'Old two', status: 'pending' }]));
+    const home = join(TMP, 'home-open-tasks-todos');
+    mkdirSync(home, { recursive: true });
+    const env = envFor({ HOME: home, USERPROFILE: home });
+    const input = (source) => ({ session_id: sid, cwd: project, source, transcript_path: TRANSCRIPT(), hook_event_name: 'SessionStart' });
+    const resume = await hook('session-start.mjs', input('resume'), env);
+    expect(openLines(resume)).toBe(1);
+    expect(contextOf(resume)).not.toContain('[PENDING TASKS DETECTED]');
+    const startup = await hook('session-start.mjs', input('startup'), env);
+    expect(contextOf(startup)).toContain('[PENDING TASKS DETECTED]');
+    expect(contextOf(startup)).not.toContain('Open tasks: ');
   });
 });
