@@ -2014,7 +2014,7 @@ async function commandVision(parsed, env) {
     saved.models = { ...(saved.models ?? {}), [model]: timeoutMs };
   }
   mkdirSync(join(dir, 'route'), { recursive: true, mode: 0o700 });
-  writeAtomic(join(dir, 'route', SETTINGS_FILE), `${JSON.stringify(saved)}\n`);
+  writeAtomic(join(dir, SETTINGS_FILE), `${JSON.stringify(saved)}\n`);
   process.stdout.write(`vision timeout ${timeoutMs} ms${model === null ? '' : ` for ${model}`}\n`);
   return EXIT.OK;
 }
