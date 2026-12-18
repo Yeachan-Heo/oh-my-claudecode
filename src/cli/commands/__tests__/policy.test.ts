@@ -64,12 +64,7 @@ describe('omc policy check, policy file', () => {
 
 describe('omc policy command line', () => {
   it('exits 2 for an unknown option', async () => {
-    const exits: number[] = [];
-    const command = buildPolicyCommand((code) => {
-      exits.push(code);
-      throw new Error(`exit ${code}`);
-    });
-    await expect(command.parseAsync(['check', '--bogus'], { from: 'user' })).rejects.toThrow('exit 2');
-    expect(exits).toEqual([2]);
+    const command = buildPolicyCommand();
+    await expect(command.parseAsync(['check', '--bogus'], { from: 'user' })).rejects.toMatchObject({ exitCode: 2 });
   });
 });
