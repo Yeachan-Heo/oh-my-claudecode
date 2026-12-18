@@ -25,6 +25,7 @@ import { appendRegularFile } from './lib/regular-file.mjs';
 import { resolveConfiguredAgentModel } from './lib/agent-model-config.mjs';
 import { BOUNDED_GIT_TIMEOUT_MS } from './lib/bounded-git-timeout.mjs';
 import { isSkillVisibleToUser } from './lib/skill-entitlements.mjs';
+import { bundledSkillName, resolveSkillStatesFailOpen, skillStateDenialReason, skillStateOf, skillStatesEnabled } from './lib/skill-states.mjs';
 import { isJevAppliedLogEnabled, isJevShadowOptedIn, jevModeFor, jevNoulOf, recordJevApplied, recordJevShadow, setJevHookContext, setJevSessionId } from './lib/jev-shadow.mjs';
 import { pointerSecretPath } from './lib/jev-pointer-secret-path.mjs';
 import { agentLimit, poolDir, poolEnabled, readPoolState, refusalText, reserveAgent, writePoolRow } from './lib/jev-pool.mjs';
@@ -476,7 +477,7 @@ function buildCanonicalSkillRegistry() {
     for (const entry of entries) {
       if (!entry.isDirectory()) continue;
       // Entitlement filter: hidden skills are not registered for this user.
-      if (!isSkillVisibleToUser(entry.name)) continue;
+      if (!isSkillVisibleToUser(entry.name) || isSkillOffByState(entry.name)) continue;
       const skillPath = join(skillsDir, entry.name, 'SKILL.md');
       if (!existsSync(skillPath)) continue;
       let parsed;
@@ -604,7 +605,7 @@ function resolveBundledSkill(subagentType, directory) {
   // claim (e.g. the plan/ dir whose frontmatter registers as omc-plan).
   // Fail closed: a directory that is hidden from this user must never be
   // suggested as an invocable bundled skill, even though it exists on disk.
-  if (!isSkillVisibleToUser(foldedName)) return null;
+  if (!isSkillVisibleToUser(foldedName) || isSkillOffByState(foldedName)) return null;
   for (const skillsDir of getPluginSkillsDirs()) {
     const directPath = join(skillsDir, foldedName, 'SKILL.md');
     if (existsSync(directPath)) {
@@ -2616,6 +2617,34 @@ function isForceInheritEnabled() {
   return config.routing?.forceInherit === true;
 }
 
+// Opt-in skill states (OMC_SKILL_STATES=1, scripts/lib/skill-states.mjs). A skill that is off for this user is left out of
+// the registry and denied at the Skill tool. A config that cannot be read enforces nothing.
+let cachedSkillStateLists = null;
+function skillStateListsForHook() {
+  if (!cachedSkillStateLists) cachedSkillStateLists = resolveSkillStatesFailOpen();
+  return cachedSkillStateLists;
+}
+
+function isSkillOffByState(name) {
+  return skillStatesEnabled() && skillStateOf(name, skillStateListsForHook()).state === 'off';
+}
+
+function evaluateSkillStateDeny(rawSkillName) {
+  if (!skillStatesEnabled()) return null;
+  const name = bundledSkillName(rawSkillName);
+  if (!name) return null;
+  const state = skillStateOf(name, skillStateListsForHook());
+  if (state.state !== 'off') return null;
+  return {
+    continue: true,
+    hookSpecificOutput: {
+      hookEventName: 'PreToolUse',
+      permissionDecision: 'deny',
+      permissionDecisionReason: skillStateDenialReason(name, state.by),
+    },
+  };
+}
+
 function extractSkillName(toolInput) {
   if (!toolInput || typeof toolInput !== 'object') return null;
   const rawSkill = toolInput.skill || toolInput.skill_name || toolInput.skillName || toolInput.command || null;
@@ -3248,6 +3277,16 @@ async function main() {
         // Pass rawSkillName to distinguish OMC skills from project custom skills (issue #1581)
         const rawSkill = toolInput.skill || toolInput.skill_name || toolInput.skillName || toolInput.command || '';
         const rawSkillName = typeof rawSkill === 'string' && rawSkill.trim() ? rawSkill.trim() : undefined;
+        const stateDeny = evaluateSkillStateDeny(rawSkillName);
+        if (stateDeny) {
+          const reason = denialReasonWithCounter('skill-state', stateDeny.hookSpecificOutput.permissionDecisionReason, data, stateDir);
+          // A null reason is a release by the denial counter: the call passes.
+          if (reason !== null) {
+            stateDeny.hookSpecificOutput.permissionDecisionReason = reason;
+            emitPreToolUseOutput(stateDeny, data);
+            return;
+          }
+        }
         writeSkillActiveState(stateDir, skillName, sid, rawSkillName);
         confirmSkillModeStates(stateDir, skillName, sid);
       }

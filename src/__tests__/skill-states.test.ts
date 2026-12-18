@@ -7,7 +7,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 vi.unmock('child_process');
 vi.unmock('node:child_process');
 
-// @ts-expect-error Shared hook library is a JS module loaded directly by the tests.
 import { bundledSkillName, resolveSkillStates, skillStateOf } from '../../scripts/lib/skill-states.mjs';
 import { skillStatesCommand } from '../cli/commands/skill-states.js';
 
