@@ -19,6 +19,8 @@ describe("omc commitments", () => {
   let inbox: Inbox;
   let prompts: string[];
   let answer: string;
+  let sent: Array<{ chat: string; text: string }>;
+  let delivered: boolean;
 
   beforeEach(() => {
     dir = mkdtempSync(join(tmpdir(), "omc-commitments-cli-"));
@@ -32,6 +34,8 @@ describe("omc commitments", () => {
     inbox = openInbox(":memory:");
     prompts = [];
     answer = '{"commitments":[]}';
+    sent = [];
+    delivered = true;
   });
 
   afterEach(() => {
@@ -48,6 +52,10 @@ describe("omc commitments", () => {
       runModel: async (prompt) => {
         prompts.push(prompt);
         return answer;
+      },
+      sendToChat: async (chat, text) => {
+        sent.push({ chat, text });
+        return delivered;
       },
       now: () => NOW,
       out: (line) => stdout.push(line),
@@ -120,6 +128,32 @@ describe("omc commitments", () => {
     expect(await run(["export"])).toBe(0);
     expect(JSON.parse(stdout[stdout.length - 1]).commitments).toHaveLength(1);
   });
+
+  it("accept sends exactly one confirmation to the source chat and opens the commitment", async () => {
+    const id = await proposeOne();
+    expect(await run(["accept", id])).toBe(0);
+    expect(sent).toEqual([{ chat: "tg:1", text: expect.stringContaining(id) }]);
+    expect(JSON.parse(readFileSync(path, "utf8")).commitments[0].status).toBe("open");
+  });
+
+  it("a second accept is refused and sends nothing more", async () => {
+    const id = await proposeOne();
+    await run(["accept", id]);
+    expect(await run(["accept", id])).toBe(2);
+    expect(sent).toHaveLength(1);
+  });
+
+  it("exits 4 and keeps the acceptance when the confirmation is not delivered", async () => {
+    const id = await proposeOne();
+    delivered = false;
+    expect(await run(["accept", id])).toBe(4);
+    expect(JSON.parse(readFileSync(path, "utf8")).commitments[0].status).toBe("open");
+  });
+
+  async function proposeOne(): Promise<string> {
+    expect(await run(["propose", "--source", "tg:1:42", "--text", "wyśleć raport", "--due", "2026-12-18"])).toBe(0);
+    return stdout[stdout.length - 1];
+  }
 
   it("exits 2 for an unknown id", async () => {
     expect(await run(["correct", "missing", "--due", "2026-12-19"])).toBe(2);

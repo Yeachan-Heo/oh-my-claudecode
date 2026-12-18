@@ -15,6 +15,8 @@ import { getGlobalOmcStateRoot } from "../../utils/paths.js";
 /** Exit codes shared by the CLI and the ledger. 0 is success; 1 means the switch is off (CLI only). */
 export const EXIT_REFUSED = 2;
 export const EXIT_INTAKE_PAUSED = 3;
+/** The change was saved, but the confirmation to the source chat did not reach it. */
+export const EXIT_REPLY_NOT_DELIVERED = 4;
 
 export const SOURCE_CHANNELS = ["tg", "dc", "sl"] as const;
 export type SourceChannel = (typeof SOURCE_CHANNELS)[number];

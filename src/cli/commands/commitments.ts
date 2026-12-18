@@ -2,12 +2,14 @@ import { Command } from "commander";
 import { getFollowThroughConfig } from "../../notifications/config.js";
 import { openSharedInbox, type Inbox } from "../../features/commitments/inbox.js";
 import { buildPrompt, parseAnswer, readBatch, runClaude } from "../../features/commitments/scan.js";
+import { acknowledgementText, sendToChatRef, sourceChatRef } from "../../features/commitments/reply.js";
 import {
   acceptEntry,
   commitmentsPath,
   correctEntry,
   EXIT_INTAKE_PAUSED,
   EXIT_REFUSED,
+  EXIT_REPLY_NOT_DELIVERED,
   followThroughEnabled,
   loadStore,
   pauseEntry,
@@ -30,6 +32,8 @@ export interface CommitmentsDeps {
   inbox(): Inbox;
   /** Sends one prompt to the model and returns its answer. */
   runModel(prompt: string): Promise<string>;
+  /** Sends one text to a `<channel>:<chat>` reference; false when it was not delivered. */
+  sendToChat(chatRef: string, text: string): Promise<boolean>;
   now(): Date;
   out(line: string): void;
   err(line: string): void;
@@ -41,6 +45,7 @@ const defaultDeps: CommitmentsDeps = {
   config: getFollowThroughConfig,
   inbox: openSharedInbox,
   runModel: runClaude,
+  sendToChat: sendToChatRef,
   now: () => new Date(),
   out: (line) => console.log(line),
   err: (line) => console.error(line),
@@ -138,8 +143,22 @@ export function commitmentsCommand(overrides: Partial<CommitmentsDeps> = {}): Co
 
   commitments
     .command("accept <id>")
-    .description("Accept a proposed commitment; it becomes open")
-    .action((id: string) => guarded(() => mutate((store) => acceptEntry(store, id, deps.now()))));
+    .description("Accept a proposed commitment (it becomes open) and send one confirmation to its source chat")
+    .action((id: string) =>
+      guarded(async () => {
+        const path = deps.storePath();
+        const store = loadStore(path);
+        const entry = acceptEntry(store, id, deps.now());
+        saveStore(path, store);
+        const chatRef = sourceChatRef(entry);
+        if (!(await deps.sendToChat(chatRef, acknowledgementText(entry)))) {
+          throw new CommitmentError(
+            `accepted ${id}, but the confirmation to ${chatRef} was not delivered`,
+            EXIT_REPLY_NOT_DELIVERED,
+          );
+        }
+      }),
+    );
 
   commitments
     .command("reject <id>")
