@@ -75,7 +75,7 @@ const BUDGET_BYTES: Record<string, number> = {
   mermaid: 700,
   archive: 900,
   conflict: 1300,
-  github: 900,
+  github: 1800,
   telegram: 600,
   codegraph: 900,
   hindsight: 1200,

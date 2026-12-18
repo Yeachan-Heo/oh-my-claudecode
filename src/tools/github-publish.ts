@@ -85,20 +85,17 @@ const publishInput = z.discriminatedUnion('action', [
 type PublishInput = z.infer<typeof publishInput>;
 
 const publishShape = {
-  action: z.enum(ACTIONS).describe('What to do; each action needs only the fields of its own kind'),
-  issueNumber: number.optional().describe('create_comment: the issue or pull request number'),
-  prNumber: number.optional().describe('add_assignee, ready, merge, request_review, inspect_pr: the pull request number'),
-  number: number.optional().describe('edit, close: the issue or pull request number'),
-  kind: kind.optional().describe('edit, close: issue or pr'),
-  title: z.string().optional().describe('create_issue, edit: the title'),
-  body: z.string().optional().describe('create_issue, create_comment, edit: the text'),
-  expectedHeadCommit: z
-    .string()
-    .optional()
-    .describe('add_assignee, merge: the head commit id the pull request must still have'),
-  assignees: z.array(z.string()).optional().describe('add_assignee: logins to add; existing assignees are kept'),
-  reviewers: z.array(z.string()).optional().describe('request_review: logins to ask for a review'),
-  method: mergeMethod.optional().describe('merge: merge, squash or rebase'),
+  action: z.enum(ACTIONS),
+  issueNumber: number.optional(),
+  prNumber: number.optional(),
+  number: number.optional(),
+  kind: kind.optional(),
+  title: z.string().optional(),
+  body: z.string().optional(),
+  expectedHeadCommit: z.string().optional(),
+  assignees: z.array(z.string()).optional(),
+  reviewers: z.array(z.string()).optional(),
+  method: mergeMethod.optional(),
 };
 
 /** One gh call. Its stderr is the error detail; the token is never in argv, so it cannot appear here. */
@@ -231,15 +228,14 @@ export const githubPublishTools = [
   {
     name: 'github_publish',
     description:
-      'Writes to GitHub as the configured githubIdentity profile, on the repository of the working directory: create an issue, comment, add an assignee, edit, mark ready, merge, close, request review, or inspect a pull request. A pull request write first checks the head commit given as expectedHeadCommit. Needs a pat or oauth profile; a GitHub App profile only reads.',
+      'Writes as the githubIdentity profile on the working directory repository. Fields by action: create_issue(title, body), create_comment(issueNumber, body), add_assignee(prNumber, expectedHeadCommit, assignees), edit(kind, number, title|body), ready(prNumber), merge(prNumber, expectedHeadCommit, method), close(kind, number), request_review(prNumber, reviewers), inspect_pr(prNumber). Needs a pat or oauth profile.',
     schema: publishShape,
     annotations: { destructiveHint: true, openWorldHint: true },
     handler: githubPublish,
   },
   {
     name: 'github_identity_status',
-    description:
-      'The GitHub identity the github tools act as: the profile, its kind, its gh configuration directory, the repository of the working directory. It never shows a token.',
+    description: 'The GitHub identity the github tools act as: profile, kind, gh directory, repository. Never a token.',
     schema: {},
     annotations: { readOnlyHint: true, openWorldHint: false },
     handler: githubIdentityStatus,
