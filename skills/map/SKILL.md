@@ -59,6 +59,7 @@ Read the selected recipe before following it. Report its named unavailable-host 
 | AI-generated slop needs cleanup | `ai-slop-cleaner` |
 | A measured number needs vetting before it is reported or acted on | `benchmark-checklist` |
 | A delegated brief needs cross-cutting judgment guardrails | `principles` |
+| A prompt the model reads needs rewriting, or a tool description needs measuring | `prompt-craft` |
 | An open question needs grounded answers | `research`; external docs: `external-context` |
 | Knowledge should compound across sessions | `wiki`; durable project memory: `remember` |
 | A recurring autonomous improvement loop | `self-improve`; durable goal ledger: `ultragoal` |
