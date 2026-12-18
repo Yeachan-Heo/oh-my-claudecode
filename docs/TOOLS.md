@@ -19,6 +19,7 @@ Unlike skills that users invoke directly, tools are used internally by agents du
 - [Shared Memory](#shared-memory) — Cross-agent shared memory for team coordination
 - [Wiki](#wiki) — Persistent project knowledge pages
 - [Task List](#task-list) — Subagent task list (opt-in with `OMC_TASK_LIST=1`)
+- [Stuck Report](#stuck-report) — Agent reports that it is stuck (opt-in with `OMC_REPORT_STUCK=1`)
 - [Skills](#skills) — Internal skill management tools
 - [Deepinit Manifest](#deepinit-manifest) — Incremental AGENTS.md regeneration manifest
 - [Disabling Tool Groups](#disabling-tool-groups) — Hide tool groups with `OMC_DISABLE_TOOLS`
@@ -803,6 +804,22 @@ task_list(done=[1], advance=true)
 
 ---
 
+## Stuck Report
+
+An agent that is blocked and cannot make progress on its own calls `report_stuck`. Registered only when `OMC_REPORT_STUCK=1` is set when the MCP server starts. Without it the tool does not exist.
+
+### Tool
+
+#### `report_stuck`
+
+Takes `category` (`looping`, `cannot_do_request`, `invalid_tool_or_credential`, `missing_context`, `repeated_tool_failure` or `task_failure`) and an optional `detail`: one factual sentence, cut to 300 characters at a word boundary. Answers `Recorded.` and appends one row to `<state root>/state/sessions/<session id>/stuck-reports.jsonl`. The session id comes from `OMC_SESSION_ID`; without it the call fails. The report never changes the work or a decision.
+
+```
+report_stuck(category="looping", detail="The same grep ran three times with no new result.")
+```
+
+---
+
 ## Skills
 
 Internal skill management tools used by the runtime to load and list available skills.
@@ -889,6 +906,7 @@ export OMC_DISABLE_TOOLS="lsp,python-repl,project-memory"
 | `deepinit` or `deepinit-manifest` | `deepinit_manifest` |
 | `wiki` | all `wiki_*` tools |
 | `task-list` | `task_list` |
+| `stuck-report` | `report_stuck` |
 | `interop` | interop tools of the in-process server (registered with `OMC_INTEROP_TOOLS_ENABLED=1`) |
 
 The exported `allCustomTools` aggregate is not filtered by `OMC_DISABLE_TOOLS`.

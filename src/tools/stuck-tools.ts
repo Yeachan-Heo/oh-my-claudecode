@@ -1,0 +1,74 @@
+/**
+ * MCP tool `report_stuck` (OMC_REPORT_STUCK=1, registered in src/mcp/tool-registry.ts): an agent that is blocked and cannot get
+ * out of it names a category and one factual sentence. The report is kept as one row in the session's stuck-reports.jsonl; it never
+ * changes the work or a decision. The idea and the category list come from failproofai's self reports
+ * (failproofai/docs/self-reports.mdx, MIT); the code is our own.
+ */
+
+import { appendFileSync, mkdirSync } from 'fs';
+import { join } from 'path';
+import { z } from 'zod';
+import { resolveSessionId } from '../lib/session-id.js';
+import { getSessionStateDir } from '../lib/worktree-paths.js';
+
+const STUCK_CATEGORIES = [
+  'looping',
+  'cannot_do_request',
+  'invalid_tool_or_credential',
+  'missing_context',
+  'repeated_tool_failure',
+  'task_failure',
+] as const;
+
+const STUCK_DETAIL_MAX = 300;
+
+const stuckReportInput = z.object({
+  category: z.enum(STUCK_CATEGORIES).describe(
+    'looping: you keep repeating the same or circular steps without making progress. ' +
+    'cannot_do_request: the user asked for something you cannot do here: a missing capability, tool or permission, or it is only possible by cheating. ' +
+    'invalid_tool_or_credential: a tool, MCP server, plugin, API key or token you need is broken, invalid, expired or rejected. ' +
+    'missing_context: information or access you need is missing and you cannot get it yourself. Not for normal clarifying questions. ' +
+    'repeated_tool_failure: a command or tool failed on several distinct attempts and is blocking you. A single error is not enough. ' +
+    'task_failure: you genuinely tried and could not complete the task, or something else blocks you that no other category describes. Not for refusals or policy blocks.',
+  ),
+  detail: z.string().optional().describe('One factual sentence about the block. Cut to 300 characters at a word boundary.'),
+});
+
+/**
+ * The detail cut to at most STUCK_DETAIL_MAX characters. A cut that lands inside a word drops that whole word; a single token
+ * with no space before the limit is cut at the limit.
+ */
+export function cutStuckDetail(detail: string): string {
+  const chars = [...detail];
+  if (chars.length <= STUCK_DETAIL_MAX) return detail;
+  const head = chars.slice(0, STUCK_DETAIL_MAX).join('');
+  if (/\s/.test(chars[STUCK_DETAIL_MAX])) return head.trimEnd();
+  const lastSpace = head.search(/\s\S*$/);
+  return lastSpace > 0 ? head.slice(0, lastSpace).trimEnd() : head;
+}
+
+export const stuckReportTool = {
+  name: 'report_stuck',
+  description: 'Report that you are stuck and cannot make progress on your own: one category and one factual sentence. The report is recorded for the owner; it does not change the work or any decision.',
+  schema: stuckReportInput.shape,
+  handler: async (args: unknown) => {
+    const fail = (text: string) => ({ content: [{ type: 'text' as const, text }], isError: true });
+    const parsed = stuckReportInput.safeParse(args ?? {});
+    if (!parsed.success) return fail(`category: one of ${STUCK_CATEGORIES.join(', ')}.`);
+    const sessionId = resolveSessionId({ context: 'cli' });
+    if (!sessionId) return fail('Not recorded: no session id. Set OMC_SESSION_ID.');
+    try {
+      const dir = getSessionStateDir(sessionId);
+      mkdirSync(dir, { recursive: true });
+      const row = {
+        ts: new Date().toISOString(),
+        category: parsed.data.category,
+        detail: cutStuckDetail(parsed.data.detail ?? ''),
+      };
+      appendFileSync(join(dir, 'stuck-reports.jsonl'), `${JSON.stringify(row)}\n`);
+    } catch (error) {
+      return fail(`Not recorded: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    return { content: [{ type: 'text' as const, text: 'Recorded.' }] };
+  },
+};
