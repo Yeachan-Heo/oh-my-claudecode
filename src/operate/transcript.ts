@@ -19,8 +19,9 @@ function classifyLine(line: string | undefined): TranscriptEntry {
   } catch {
     return 'other';
   }
-  if (entry.type !== 'assistant' || !Array.isArray(entry.message?.content)) return 'other';
-  const blocks = entry.message.content as Array<{ type?: unknown; text?: unknown }>;
+  const content = entry.message?.content;
+  if (entry.type !== 'assistant' || !Array.isArray(content)) return 'other';
+  const blocks = content as Array<{ type?: unknown; text?: unknown }>;
   if (blocks.some((block) => block.type === 'tool_use')) return 'other';
   return blocks.some((block) => block.type === 'text' && typeof block.text === 'string' && block.text.trim() !== '')
     ? 'assistant_text'

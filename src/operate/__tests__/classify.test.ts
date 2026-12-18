@@ -35,7 +35,7 @@ describe('pane classifier on the operate corpus', () => {
     expect(manifest.map((entry) => entry.class).sort()).toEqual([...PANE_CLASSES].sort());
   });
 
-  it.each(manifest.map((entry) => [entry.file, entry] as const))('classifies %s as its recorded class', (_file, entry) => {
+  it.each(manifest)('classifies $file as its recorded class', (entry) => {
     const content = readFileSync(join(CORPUS, entry.file), 'utf8');
     const observation = observationFor(content, {
       paneAlive: entry.alive,
