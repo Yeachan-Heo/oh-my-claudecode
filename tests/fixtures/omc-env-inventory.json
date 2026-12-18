@@ -42,6 +42,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_ARTIFACT_CF_API",
+      "class": "public"
+    },
+    {
       "name": "OMC_ARTIFACT_S3_BUCKET",
       "class": "public"
     },

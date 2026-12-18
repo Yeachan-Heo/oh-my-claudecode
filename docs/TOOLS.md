@@ -881,6 +881,8 @@ A provider is registered only when its settings are in the environment. The `pro
 
 **Vercel** (`provider="vercel"`, static sites and single-page apps). Set `VERCEL_TOKEN`, a [Vercel access token](https://vercel.com/account/settings/tokens). Optional: `VERCEL_TEAM_ID` (the team the projects belong to) and `OMC_ARTIFACT_VERCEL_API` (default `https://api.vercel.com`). Each artifact is one project named `omc-<id>`, served at its production domain `<project>.vercel.app`, which stays the same across updates. Server code is refused.
 
+**Cloudflare** (`provider="cloudflare"`, static sites and single-page apps). Set `CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_API_TOKEN`; the token needs Workers Scripts edit permission and the account needs a `workers.dev` subdomain. Optional: `OMC_ARTIFACT_CF_API` (default `https://api.cloudflare.com/client/v4`). Each artifact is one Worker named `omc-<id>` at `https://omc-<id>.<subdomain>.workers.dev`. Only the files the account does not hold yet are sent. Delete removes the Worker only. Server code, bindings and crons are refused.
+
 ### Tools
 
 #### `artifact_publish`
