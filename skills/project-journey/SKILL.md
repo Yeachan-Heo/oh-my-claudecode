@@ -45,6 +45,10 @@ One chapter per ISO week, written one after another, because each chapter carrie
 3. For each week in order, start one subagent. Its input is the week file, the carry-forward of the previous digest (`node "$H/scripts/split-weeks.mjs" --carry docs/timeline-weeks/digests/<previous>.md`, at most 350 words; none for the first week) and the length band in `references/weekly-budget.md` for the week's row count. It writes `docs/timeline-weeks/digests/<same file name>`. Every digest except the last ends with a `## Carry-forward` section. The last digest has a `## Where We Are` section instead of a carry-forward.
 4. Run `node "$H/scripts/split-weeks.mjs" .omc/journey/timeline.md --verify docs/timeline-weeks` and report its JSON line. A non-zero exit means a week file no longer matches the timeline; report the message and do not repair the file by hand.
 
+## Year mode
+
+`node "$H/scripts/year-review.mjs" [--year YYYY] [--with-titles]` reads the owner's sessions of the year and writes `.omc/journey/year-YYYY.html` in the current project, with no network access. It prints `key: value` lines (`sessions`, `prompts`, `tokens`, `cache_tokens`, `projects`, `busiest_day`, `longest_streak_days`, `commits`, `file`). Without `--with-titles` the file holds figures only; with it, the first prompt of each session is included. Report the figures and the `file` path. Do not open the HTML to summarize it, and do not include prompt text unless the owner passed `--with-titles`. When there are no sessions in the year, the output is `brak danych` and no file is written.
+
 ## Rules
 
 - Use only the files this skill wrote and the transcripts the owner asked about. Do not read other projects' transcripts for a report.
