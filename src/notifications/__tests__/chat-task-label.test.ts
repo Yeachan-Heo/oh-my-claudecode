@@ -1,7 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { mkdirSync, rmSync } from "fs";
-import { tmpdir } from "os";
-import { join } from "path";
 import { addChatTask, updateChatTasks, type ChatTaskKey } from "../chat-tasks.js";
 import { sendDiscordBot, sendSlackBot, sendTelegram } from "../dispatcher.js";
 import type { NotificationPayload } from "../types.js";

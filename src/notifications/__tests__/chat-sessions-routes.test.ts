@@ -1,7 +1,6 @@
 import { describe, it, expect, beforeAll, beforeEach, afterEach, vi } from "vitest";
 import { mkdirSync, rmSync } from "fs";
 import { join } from "path";
-import type { EventEmitter } from "events";
 import { parseReplyRoutes } from "../inbound-router.js";
 import {
   deliverRoutedMessages,
