@@ -46,6 +46,7 @@ Rules:
 - Target pass threshold is **90+**.
 - If `score < 90`, continue editing and rerun `/oh-my-claudecode:visual-verdict` before any further visual review pass.
 - Do **not** treat the visual task as complete until the next screenshot clears the threshold.
+- CJK line-break defects (semantically broken or misleading wrapping of Korean, Japanese, or Chinese copy) block a `pass` verdict even at 90+; see `ui-design-qa`.
 </Threshold_And_Loop>
 
 <Debug_Visualization>
