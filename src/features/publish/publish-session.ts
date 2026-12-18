@@ -1,0 +1,95 @@
+import { mkdtempSync, rmSync, writeFileSync } from 'fs';
+import { tmpdir } from 'os';
+import { join } from 'path';
+import { cloudflarePagesSettings, createCloudflarePagesProvider } from '../../tools/artifact/cloudflare-pages.js';
+import { publishArtifact } from '../../tools/artifact/core.js';
+import type { SessionTarget } from '../session-artifacts.js';
+import { redactSession, renderSessionPage, type PublishSession } from './render-html.js';
+import { readSessionFile } from './session.js';
+
+export interface PublishSessionInput {
+  readonly projectRoot: string;
+  readonly sessionId: string;
+  /** The session files of the project, as `listSessionArtifacts` returns them. */
+  readonly targets: readonly SessionTarget[];
+  /** `--yes`: the user accepts that the session becomes public. Without it nothing is sent. */
+  readonly confirm: boolean;
+  readonly env: NodeJS.ProcessEnv;
+  readonly fetchFn: typeof fetch;
+}
+
+export interface PublishSessionResult {
+  readonly exitCode: number;
+  readonly lines: readonly string[];
+}
+
+/** Whether the publish switch is on: OMC_PUBLISH is exactly 1. */
+function publishEnabled(env: NodeJS.ProcessEnv): boolean {
+  return env.OMC_PUBLISH === '1';
+}
+
+/** The artifact ID of a session: `session-` and the session ID in lowercase, with other characters as hyphens. */
+export function sessionArtifactId(sessionId: string): string {
+  const slug = sessionId
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 40)
+    .replace(/-+$/, '');
+  return slug ? `session-${slug}` : 'session';
+}
+
+/**
+ * Renders one session to a static page and publishes it through the artifact core. Exit codes: 0 published or
+ * recorded locally, 1 refused or failed, 2 not confirmed (nothing was sent).
+ */
+export async function publishSession(input: PublishSessionInput): Promise<PublishSessionResult> {
+  if (!publishEnabled(input.env)) {
+    return { exitCode: 1, lines: ['Publishing is off. Set OMC_PUBLISH=1 to enable omc publish.'] };
+  }
+  const target = input.targets.find((item) => item.fileSessionId === input.sessionId);
+  if (target === undefined) {
+    return { exitCode: 1, lines: [`No session ${input.sessionId} is recorded in this project.`] };
+  }
+
+  let session: PublishSession;
+  try {
+    session = readSessionFile(target);
+  } catch (error) {
+    return { exitCode: 1, lines: [`Session ${input.sessionId} cannot be read: ${error instanceof Error ? error.message : String(error)}`] };
+  }
+  const masked = redactSession(session);
+  const settings = cloudflarePagesSettings(input.env);
+  const configured = settings.accountId !== undefined && settings.apiToken !== undefined;
+  const destination = configured && settings.projectName
+    ? `https://${settings.projectName}.pages.dev`
+    : 'nothing is sent (no Cloudflare credentials; a local record is kept)';
+
+  if (!input.confirm) {
+    return {
+      exitCode: 2,
+      lines: [
+        `Publish ${input.sessionId}: ${session.messages.length} message(s), ${masked.masks} masked.`,
+        `Destination: ${destination}.`,
+        'Anyone with the link can open the page. Re-run with --yes to publish.',
+      ],
+    };
+  }
+
+  const dir = mkdtempSync(join(tmpdir(), 'omc-publish-'));
+  try {
+    for (const [name, content] of Object.entries(renderSessionPage(masked.session))) {
+      writeFileSync(join(dir, name), content);
+    }
+    const provider = createCloudflarePagesProvider({ env: input.env, fetchFn: input.fetchFn });
+    const message = await publishArtifact(
+      { dir, provider: provider.id, id: sessionArtifactId(input.sessionId), confirm_public: true },
+      { root: input.projectRoot, providers: { [provider.id]: provider } },
+    );
+    return { exitCode: 0, lines: [message] };
+  } catch (error) {
+    return { exitCode: 1, lines: [`Publish failed: ${error instanceof Error ? error.message : String(error)}`] };
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
