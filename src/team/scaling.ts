@@ -15,15 +15,15 @@ import { mkdir, readFile, rm } from "fs/promises";
 import { existsSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import {
-  buildWorkerArgv,
+  buildValidatedWorkerLaunchDescriptor,
   clearResolvedPathCache,
   getWorkerEnv as getModelWorkerEnv,
   resolveDefaultWorkerModel,
   assertHeadlessSupported,
   resolveValidatedBinaryPath,
-  validateWorkerLaunchDescriptor,
   type CliAgentType,
 } from "./model-contract.js";
+import { containerForwardedEnv } from "./container-launch.js";
 import { CANONICAL_TEAM_ROLES } from "../shared/types.js";
 import type { CanonicalTeamRole, CliHome } from "../shared/types.js";
 import { cliHomeEnv } from "./stage-router.js";
@@ -1310,33 +1310,23 @@ export async function scaleUpOwned(
             }
           }
           const workerCwd = worktree?.path ?? leaderCwd;
-          let launchArgs: string[];
-          try {
-            const [, ...args] = buildWorkerArgv(workerAgentType, {
-              teamName: sanitized,
-              workerName,
-              cwd: workerCwd,
-              resolvedBinaryPath: launchBinary,
-              ...(workerModel ? { model: workerModel } : {}),
-              ...(workerReasoningEffort
-                ? { reasoningEffort: workerReasoningEffort }
-                : {}),
-            });
-            launchArgs = args;
-          } catch (error) {
-            return await rollbackScaleUp(
-              `Failed strict provider argv construction for ${workerName} (${workerAgentType}): ${error instanceof Error ? error.message : String(error)}`,
-            );
-          }
           let launchDescriptor;
           try {
-            launchDescriptor = validateWorkerLaunchDescriptor({
-              schema_version: 1,
-              provider: workerAgentType,
-              model: workerModel ?? null,
-              binary: launchBinary,
-              args: [...launchArgs],
-            });
+            launchDescriptor = buildValidatedWorkerLaunchDescriptor(
+              workerAgentType,
+              {
+                teamName: sanitized,
+                workerName,
+                cwd: workerCwd,
+                resolvedBinaryPath: launchBinary,
+                ...(workerModel ? { model: workerModel } : {}),
+                ...(workerReasoningEffort
+                  ? { reasoningEffort: workerReasoningEffort }
+                  : {}),
+              },
+              [],
+              env,
+            );
           } catch (error) {
             return await rollbackScaleUp(
               `Invalid worker launch descriptor for ${workerName}: ${error instanceof Error ? error.message : String(error)}`,
@@ -1409,6 +1399,7 @@ export async function scaleUpOwned(
                   OMC_TEAM_WORKER_CWD: workerCwd,
                 }
               : {}),
+            ...containerForwardedEnv(env),
           };
 
           if (worktree) {

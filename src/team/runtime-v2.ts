@@ -98,9 +98,15 @@ import {
   getWorkerEnv as getModelWorkerEnv,
   isPromptModeAgent,
   getPromptModeArgs,
+  resolveContainerRuntimeBinary,
   resolveDefaultWorkerModel,
   resolveExternalModelsDefaults,
 } from "./model-contract.js";
+import {
+  containerForwardedEnv,
+  containerNameFor,
+  containerRuntimeOfDescriptor,
+} from "./container-launch.js";
 import { resolvePreflightBinaryPath } from "./cli-detection.js";
 import {
   createTeamSession,
@@ -2277,6 +2283,7 @@ async function spawnV2Worker(
     OMC_TEAM_LEADER_CWD: opts.cwd,
     ...(opts.worktreePath ? { OMC_TEAM_WORKTREE_PATH: opts.worktreePath } : {}),
     ...(opts.workerCwd ? { OMC_TEAM_WORKER_CWD: opts.workerCwd } : {}),
+    ...containerForwardedEnv(process.env),
   };
   const launchDescriptor = opts.launchDescriptor;
 
@@ -2853,9 +2860,11 @@ async function buildRecoveryPaneContext(
   paneAttemptId: string,
   instanceId: TeamInstanceId,
 ): Promise<PendingRecoveryPane> {
-  const currentProviderPath = resolvePreflightBinaryPath(
-    descriptor.provider,
-  ).path;
+  const currentProviderPath = currentLaunchBinaryPath(
+    descriptor,
+    input.teamName,
+    sagaInput.workerName,
+  );
   const sameProviderPath =
     process.platform === "win32"
       ? currentProviderPath.toLowerCase() === descriptor.binary.toLowerCase()
@@ -2872,6 +2881,7 @@ async function buildRecoveryPaneContext(
     ...(worker.worktree_path
       ? { OMC_TEAM_WORKTREE_PATH: worker.worktree_path }
       : {}),
+    ...containerForwardedEnv(process.env),
   };
   const gate: RecoveryActivationGate = {
     recoveryId: sagaInput.recoveryId,
@@ -2931,6 +2941,24 @@ async function buildRecoveryPaneContext(
     promptMode,
     ...(startupContext ? { startupContext } : {}),
   };
+}
+
+/**
+ * The binary a persisted launch must still resolve to: the runtime for a container launch,
+ * otherwise the host provider binary.
+ */
+function currentLaunchBinaryPath(
+  descriptor: { provider: CliAgentType; binary: string; args: readonly string[] },
+  teamName: string,
+  workerName: string,
+): string {
+  const runtime = containerRuntimeOfDescriptor(
+    descriptor,
+    containerNameFor(teamName, workerName),
+  );
+  return runtime
+    ? resolveContainerRuntimeBinary(runtime)
+    : resolvePreflightBinaryPath(descriptor.provider).path;
 }
 
 function recoveryError(
@@ -5371,9 +5399,11 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
         }
 
         try {
-          const currentProviderPath = resolvePreflightBinaryPath(
-            launchDescriptor.provider,
-          ).path;
+          const currentProviderPath = currentLaunchBinaryPath(
+            launchDescriptor,
+            input.teamName,
+            sagaInput.workerName,
+          );
           const sameProviderPath =
             process.platform === "win32"
               ? currentProviderPath.toLowerCase() ===

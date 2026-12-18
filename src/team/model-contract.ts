@@ -1,5 +1,5 @@
 import { spawnSync } from 'child_process';
-import { isAbsolute, normalize, sep, win32 as win32Path } from 'path';
+import { isAbsolute, normalize, resolve, sep, win32 as win32Path } from 'path';
 import { validateTeamName } from './team-name.js';
 import { normalizeToCcAlias } from '../features/delegation-enforcer.js';
 import { isBedrock, isVertexAI, isProviderSpecificModelId } from '../config/models.js';
@@ -9,6 +9,13 @@ import type { ExternalModelsDefaults } from '../shared/types.js';
 import { isBuiltinAgentType, type BuiltinAgentType, type CustomProviderName } from './providers.js';
 import { customProviderFingerprint, getCustomProviderContract } from './custom-providers.js';
 import { parseCodexJsonlOutput } from './cli-output-parsers.js';
+import {
+  buildContainerRunArgv,
+  containerNameFor,
+  readContainerTeamConfig,
+  resolveExecutionBackend,
+  type ContainerRuntime,
+} from './container-launch.js';
 
 export type CliAgentType = BuiltinAgentType | CustomProviderName;
 
@@ -493,11 +500,91 @@ export function validateWorkerLaunchDescriptor(value: unknown): WorkerLaunchDesc
   };
 }
 
+/** Host binary of a container runtime; a container launch pins this path. */
+export function resolveContainerRuntimeBinary(runtime: ContainerRuntime): string {
+  try {
+    return resolveCliBinaryPath(runtime);
+  } catch (error) {
+    throw new Error(
+      `team_container_unavailable: ${runtime} is not available: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+}
+
+function resolveGitCommonDir(cwd: string): string | undefined {
+  const result = spawnSync('git', ['rev-parse', '--git-common-dir'], {
+    cwd,
+    encoding: 'utf8',
+    timeout: 5000,
+    stdio: ['ignore', 'pipe', 'ignore'],
+  });
+  if (result.status !== 0) return undefined;
+  const commonDir = result.stdout.trim();
+  return commonDir ? resolve(cwd, commonDir) : undefined;
+}
+
+/**
+ * Launch descriptor for a worker in a container. The descriptor binary is the runtime, and the
+ * provider runs inside the image under its contract name, so no host provider path is pinned.
+ */
+function buildContainerWorkerLaunchDescriptor(
+  runtime: ContainerRuntime,
+  agentType: CliAgentType,
+  config: WorkerLaunchConfig,
+  appendedArgs: readonly string[],
+  env: NodeJS.ProcessEnv,
+): WorkerLaunchDescriptor {
+  validateTeamName(config.teamName);
+  const contract = getContract(agentType);
+  if (!/^[A-Za-z0-9._-]+$/.test(contract.binary)) {
+    throw new Error(`Invalid CLI binary name: ${contract.binary}`);
+  }
+  const containerConfig = readContainerTeamConfig(env);
+  const name = containerNameFor(config.teamName, config.workerName);
+  const uid = process.getuid?.();
+  const gid = process.getgid?.();
+  if (uid === undefined || gid === undefined) {
+    throw new Error('team_container_unavailable: container workers need POSIX user and group ids');
+  }
+  const binary = resolveContainerRuntimeBinary(runtime);
+  const gitCommonDir = resolveGitCommonDir(config.cwd);
+  const args = buildContainerRunArgv({
+    name,
+    image: containerConfig.image,
+    workspace: config.cwd,
+    ...(gitCommonDir ? { gitCommonDir } : {}),
+    envNames: containerConfig.envNames,
+    mounts: containerConfig.mounts,
+    maskGit: containerConfig.maskGit,
+    ...(containerConfig.network ? { network: containerConfig.network } : {}),
+    uid,
+    gid,
+    providerArgv: [contract.binary, ...buildLaunchArgs(agentType, config), ...appendedArgs],
+  });
+  return validateWorkerLaunchDescriptor({
+    schema_version: 1,
+    provider: agentType,
+    model: config.model ?? null,
+    binary,
+    args,
+    ...(isBuiltinAgentType(agentType) ? {} : { provider_config_sha256: customProviderFingerprint(agentType) }),
+  });
+}
+
+/**
+ * Launch descriptor for a worker. With OMC_TEAM_EXECUTION_BACKEND set to docker or podman the
+ * descriptor runs the provider in a container; otherwise it pins the host provider binary.
+ */
 export function buildValidatedWorkerLaunchDescriptor(
   agentType: CliAgentType,
   config: WorkerLaunchConfig,
   appendedArgs: readonly string[] = [],
+  env: NodeJS.ProcessEnv = process.env,
 ): WorkerLaunchDescriptor {
+  const backend = resolveExecutionBackend(env);
+  if (backend !== 'host') {
+    return buildContainerWorkerLaunchDescriptor(backend, agentType, config, appendedArgs, env);
+  }
   const [binary, ...args] = buildWorkerArgv(agentType, config);
   return validateWorkerLaunchDescriptor({
     schema_version: 1,
