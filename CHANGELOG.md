@@ -1,46 +1,86 @@
-# oh-my-claudecode v5.10.0: run Lean inside, run the lint
+# oh-my-claudecode v5.14.0: bound scoring requests, skip rule and
 
 ## Release Notes
 
-Release with **2 new features**, **9 bug fixes**, **1 other change** across **24 merged PRs**.
+Release with **2 new features** across **2 merged PRs**.
 
 ### Highlights
 
-- **feat(statechart): run Lean inside the existing statechart command** (#5497)
-- **perf(ci): run the lint and path-gate jobs on Node 24** (#5353)
+- **feat(jev): bound scoring requests to the Jev window under OMC_JEV_COMPACT_FULL_INPUT=active** (#5594)
+- **feat(hooks): skip rule and AGENTS files that Claude Code loads natively** (#5571)
 
 ### New Features
 
-- **feat(statechart): run Lean inside the existing statechart command** (#5497)
-- **perf(ci): run the lint and path-gate jobs on Node 24** (#5353)
-
-### Bug Fixes
-
-- **fix(release): keep docs/jev/evidence out of the npm package** (#5533)
-- **fix(ultragoal): point the final gate at an existing review path** (#5524)
-- **fix(skills): keep loop stop rules within the first 19,000 bytes** (#5521)
-- **fix(hooks): skip node_modules in rules and directory README injectors** (#5526)
-- **fix(hooks): treat Agent like Task in post-tool-verifier** (#5527)
-- **fix(hooks): remove PreCompact entries whose systemMessage Claude Code discards** (#5528)
-- **fix(hooks): record project-memory hot paths when run through run.cjs** (#5522)
-- **fix(hooks): support opting out of context-guard-stop** (#5360)
-- **fix(session-start): read MachineGuid in the Windows occupancy batch** (#5500)
-
-### Refactoring
-
-- **refactor(state): resolve state paths through resolveSessionStatePaths** (#5516)
-- **refactor(team): keep binary resolver un-deprecated and drop v1 runtime types from runtime-cli** (#5515)
-- **refactor(installer): read hook settings from HOOKS_SETTINGS_CONFIG_NODE** (#5514)
-- **refactor(team): stop building the unused second team CLI (src/cli/team.ts)** (#5242)
-
-### Documentation
-
-- **docs(agents): fix dead reference and contradiction in executor and git-master prompts** (#5525)
-
-### Other Changes
-
-- **chore(project-memory): mark three uncalled helpers @deprecated** (#5523)
+- **feat(jev): bound scoring requests to the Jev window under OMC_JEV_COMPACT_FULL_INPUT=active** (#5594)
+- **feat(hooks): skip rule and AGENTS files that Claude Code loads natively** (#5571)
 
 ### Stats
 
-- **24 PRs merged** | **2 new features** | **9 bug fixes** | **0 security/hardening improvements** | **1 other change**
+- **2 PRs merged** | **2 new features** | **0 bug fixes** | **0 security/hardening improvements** | **0 other changes**
+
+# oh-my-claudecode v5.13.0: run advisor roles
+
+## Release Notes
+
+Release with **1 new feature** across **1 merged PR**.
+
+### Highlights
+
+- **feat(ask): run advisor roles read-only by default** (#5578)
+
+### New Features
+
+- **feat(ask): run advisor roles read-only by default** (#5578)
+
+### Stats
+
+- **1 PR merged** | **1 new feature** | **0 bug fixes** | **0 security/hardening improvements** | **0 other changes**
+
+# oh-my-claudecode v5.12.0: add the inline, let parallel executors, add tools allowlist
+
+## Release Notes
+
+Release with **7 new features**, **1 security improvement**, **3 bug fixes** across **15 merged PRs**.
+
+### Highlights
+
+- **feat(jev-compaction): add the inline binding row behind a default-off constant** (#5583)
+- **feat(agents): let parallel executors hand build and test runs to the parent** (#5579)
+- **feat(agents): add tools allowlist to read-only agents** (#5575)
+- **feat(ralph): reuse verify results for an unchanged tree behind OMC_RALPH_VERIFY_REUSE** (#5572)
+- **feat(subagent-tracker): count subagent transcript tokens at stop** (#5570)
+- **fix(security): project omc.jsonc can only tighten user security settings** (#5587)
+
+### New Features
+
+- **feat(jev-compaction): add the inline binding row behind a default-off constant** (#5583)
+- **feat(agents): let parallel executors hand build and test runs to the parent** (#5579)
+- **feat(agents): add tools allowlist to read-only agents** (#5575)
+- **feat(ralph): reuse verify results for an unchanged tree behind OMC_RALPH_VERIFY_REUSE** (#5572)
+- **feat(subagent-tracker): count subagent transcript tokens at stop** (#5570)
+- **feat(skills): flag suspicious autoresearch iterations** (#5577)
+- **feat(jev): trace superseded stop-hook rows behind OMC_JEV_COMPACT_HOOK_ROWS** (#5582)
+
+### Security & Hardening
+
+- **fix(security): project omc.jsonc can only tighten user security settings** (#5587)
+
+### Bug Fixes
+
+- **fix(agents): restore the executor task list step and update prompt budgets** (#5588)
+- **fix(tools): report and refuse unsafe ast_grep_replace writes** (#5573)
+- **fix(ultragoal): name the status output as the aggregate /goal completion proof** (#5569)
+
+### Refactoring
+
+- **refactor(agents): cap agent prompt size and drop motivational prose** (#5580)
+- **refactor(skills): split deep-interview into core and helper files** (#5567)
+
+### Documentation
+
+- **docs(skills): move rarely used omc-doctor and team sections out of SKILL.md** (#5576)
+- **docs(skills): add re-review round rules to plan, ralplan and ultragoal** (#5568)
+
+### Stats
+
+- **15 PRs merged** | **7 new features** | **3 bug fixes** | **1 security/hardening improvement** | **0 other changes**

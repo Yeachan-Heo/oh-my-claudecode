@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { getAgentDefinitions } from '../agents/definitions.js';
-import { extractDisallowedTools, loadAgentPrompt, stripFrontmatter } from '../agents/utils.js';
+import { extractDisallowedTools, loadAgentPrompt, parseTools, stripFrontmatter } from '../agents/utils.js';
 import { loadStandingPrinciples, unwrapStandingPrinciples } from '../agents/standing-principles.js';
 import { compactPluginSkillPayload, copyPluginSyncPayload } from '../installer/index.js';
 import { writeWorkerOverlay } from '../team/worker-bootstrap.js';
@@ -168,7 +168,7 @@ describe('canonical standing principles in delegated prompts', () => {
       expect(definition.prompt.startsWith(loadAgentPrompt(name))).toBe(true);
       expect(repeated[name]).toEqual(definition);
       expect(definition.disallowedTools).toEqual(extractDisallowedTools(readFileSync(join(root, 'agents', `${name}.md`), 'utf8')));
-      expect(definition.tools).toBeUndefined();
+      expect(definition.tools).toEqual(parseTools(name));
     }
     expect(definitions.executor.model).toBe('sonnet');
     expect(definitions.architect.model).toBe('opus');
