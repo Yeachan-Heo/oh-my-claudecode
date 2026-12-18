@@ -121,14 +121,14 @@ function readRunText(open: OpenRunFile, name: string): string | null {
   }
 }
 
-interface RunFiles {
+export interface RunFiles {
   readonly descriptor: string | null;
   readonly projection: string | null;
   readonly journal: string | null;
 }
 
 // Reads the files of one run. Returns null when there is no run directory.
-function readRunFiles(runDir: string, interlock: RunStatusOptions["interlock"]): RunFiles | null {
+export function readRunFiles(runDir: string, interlock: RunStatusOptions["interlock"]): RunFiles | null {
   let before;
   try {
     before = lstatSync(runDir);

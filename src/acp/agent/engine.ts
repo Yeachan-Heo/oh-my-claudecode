@@ -17,6 +17,7 @@ import { createOmcSession } from '../../index.js';
 import { AcpError } from '../jsonrpc.js';
 import { EDITOR_SERVER, type ReadEditorFile, editorServer } from './editor.js';
 import { omcPluginRoot } from './plugin-root.js';
+import type { SessionProfile } from './profile.js';
 
 export type StopReason = 'end_turn' | 'cancelled' | 'max_turn_requests';
 
@@ -50,6 +51,8 @@ export interface AgentSessionOptions {
   onCommands?: (names: string[]) => void;
   /** Reads a file as the editor shows it. Given only when the client can read files (editor_read). */
   readEditorFile?: ReadEditorFile;
+  /** Model, permission mode and role of the session, from `omc acp agent --profile`. Unset fields keep the defaults. */
+  profile?: SessionProfile;
 }
 
 interface Turn {
@@ -74,6 +77,7 @@ export class AgentSession {
     this.onSessionId = options.onSessionId;
     this.onCommands = options.onCommands;
     const base = createOmcSession({ workingDirectory: options.cwd }).queryOptions.options;
+    const profile = options.profile ?? {};
     const editor = options.readEditorFile === undefined ? {} : { [EDITOR_SERVER]: editorServer(options.readEditorFile) };
     const sdkOptions = {
       ...base,
@@ -85,6 +89,9 @@ export class AgentSession {
       plugins: [{ type: 'local', path: omcPluginRoot() }],
       ...(options.resume !== undefined ? { resume: options.resume } : {}),
       ...(options.forkSession === true ? { forkSession: true } : {}),
+      ...(profile.model !== undefined ? { model: profile.model } : {}),
+      ...(profile.permissionMode !== undefined ? { permissionMode: profile.permissionMode } : {}),
+      ...(profile.rolePrompt !== undefined ? { systemPrompt: `${base.systemPrompt}\n\n## Role\n\n${profile.rolePrompt}` } : {}),
     } as Options;
     this.query = query({ prompt: this.queue, options: sdkOptions });
     void this.pump();

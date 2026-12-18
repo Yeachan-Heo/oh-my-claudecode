@@ -84,6 +84,23 @@ the client's own ACP documentation for the file and the keys.
 Incoming lines larger than `OMC_ACP_MAX_MESSAGE_BYTES` (default 64 MiB) end the agent with
 `ACP_MESSAGE_TOO_LARGE`.
 
+## Profiles and graph mode
+
+`omc acp agent --profile <name>` applies a model profile from `modelProfiles` to every session. Its `main`
+model is the session model. Its `permissionMode` (`default`, `acceptEdits`, `plan` or `dontAsk`) replaces the
+default `acceptEdits`. Its `role` names an OMC agent, for example `executor`, whose prompt is added to the
+system prompt. An unknown profile or role stops the agent before it serves the editor.
+
+`omc acp agent --graph <file>` runs the graph descriptor in `<file>` once per prompt. The prompt is the goal
+of the run, and the response is the output the run recorded for its last node. The output is read from the run
+journal under `.omc/graph-runs` of the session directory. An agent node's recorded output is cut to 2000
+characters, and its agent nodes run in the directory of the process. A failed run is an error of the prompt.
+A graph session has no Claude conversation: `session/set_model`, `session/set_mode`,
+`session/set_config_option`, `session/load` and `session/resume` do not apply to it, `session/cancel` does not
+stop a running graph prompt, and an approval gate is denied.
+
+Both flags need `OMC_ACP_AGENT=1`.
+
 ## omc serve
 
 `omc serve` runs the same engine behind a local HTTP API. It listens on `127.0.0.1` only. Every `/v1`
