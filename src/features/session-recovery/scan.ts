@@ -1,5 +1,5 @@
 /**
- * Read-only scan for sessions a restart interrupted (E11-02b). A session is interrupted when its run ledger has a `start`
+ * Read-only scan for sessions a restart interrupted. A session is interrupted when its run ledger has a `start`
  * edge with no `end` edge and either the machine booted again since that start, or its transcript has been idle for ten
  * minutes with no `claude --resume <sid>` process running. The kind says what the transcript ends with.
  *

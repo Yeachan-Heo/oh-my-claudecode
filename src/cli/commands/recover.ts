@@ -1,5 +1,5 @@
 /**
- * `omc recover`: list and resume the sessions a restart interrupted (E11-02c).
+ * `omc recover`: list and resume the sessions a restart interrupted.
  *
  * A resume starts `claude --resume <sid>` in a detached tmux session in the cwd the session ran in. The host does not
  * restore the plugin dir or the bypass-permissions mode on resume, so the plugin dir is passed again here and the bypass

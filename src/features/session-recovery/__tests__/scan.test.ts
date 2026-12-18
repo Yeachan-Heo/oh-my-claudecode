@@ -56,7 +56,7 @@ const NOW = Date.parse('2026-12-16T10:00:00Z');
 const FRESH = NOW - 60_000;
 const IDLE = NOW - 11 * 60_000;
 
-describe('scanRecoverableSessions (E11-02b)', () => {
+describe('scanRecoverableSessions', () => {
   it('a boot change with no end edge is interrupted_turn with reason boot-changed', () => {
     const f = fixture();
     writeLedger(f, [START]);

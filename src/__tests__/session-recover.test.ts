@@ -68,7 +68,7 @@ const QUESTION = {
   },
 };
 
-describe('session recovery records (E11-02a)', () => {
+describe('session recovery records', () => {
   it('writes one project index row and the session record, and nothing without OMC_RECOVER', () => {
     const { home, project, sessionDir } = sandbox();
     const payload = {
@@ -103,7 +103,7 @@ describe('session recovery records (E11-02a)', () => {
   });
 });
 
-describe('pending AskUserQuestion (E11-02d)', () => {
+describe('pending AskUserQuestion', () => {
   it('keeps the question until it is answered, interrupted, or resumed', () => {
     const { home, project, pendingAsk } = sandbox();
     const resume = { session_id: 's1', cwd: project, source: 'resume' };

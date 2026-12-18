@@ -100,7 +100,7 @@ function useFake(f: Fixture): void {
 
 const BOOT = 5000;
 
-describe('omc recover (E11-02b, E11-02c)', () => {
+describe('omc recover', () => {
   it('list --json prints the interrupted sessions', async () => {
     const f = fixture();
     sessionRow(f, 'abc');

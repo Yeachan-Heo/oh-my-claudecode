@@ -1819,7 +1819,7 @@ async function main() {
       }
     }
 
-    // Pending AskUserQuestion (OMC_RECOVER=1): a resumed session gets back the question it had open, once (E11-02d).
+    // Pending AskUserQuestion (OMC_RECOVER=1): a resumed session gets back the question it had open, once.
     if (data.source === 'resume' && sessionId) {
       try {
         const { pendingQuestionBlock } = await import(pathToFileURL(join(__dirname, 'lib', 'session-recover.mjs')).href);
