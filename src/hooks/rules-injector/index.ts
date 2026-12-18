@@ -35,6 +35,7 @@ export * from './finder.js';
 export * from './parser.js';
 export * from './matcher.js';
 export * from './storage.js';
+export { clearInstructionsLoaded, recordInstructionsLoaded } from './instructions-loaded.js';
 
 /**
  * Resolve symlinks safely with fallback to original path.

@@ -44,7 +44,7 @@ async function main() {
       const filePath = isAbsolute(rawPath) ? rawPath : resolve(cwd, rawPath);
       const loadReason = typeof data.load_reason === 'string' ? data.load_reason : 'unknown';
       const { recordInstructionsLoaded } = await import(
-        pathToFileURL(join(getRuntimeBaseDir(), 'dist', 'hooks', 'rules-injector', 'instructions-loaded.js')).href
+        pathToFileURL(join(getRuntimeBaseDir(), 'dist', 'hooks', 'rules-injector', 'index.js')).href
       );
       recordInstructionsLoaded(sessionId, filePath, loadReason);
     }

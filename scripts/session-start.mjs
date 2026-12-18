@@ -1757,7 +1757,7 @@ async function main() {
     if (data.source === 'compact' && sessionId) {
       try {
         const { clearInstructionsLoaded } = await import(
-          pathToFileURL(join(getRuntimeBaseDir(), 'dist', 'hooks', 'rules-injector', 'instructions-loaded.js')).href
+          pathToFileURL(join(getRuntimeBaseDir(), 'dist', 'hooks', 'rules-injector', 'index.js')).href
         );
         clearInstructionsLoaded(sessionId);
       } catch {
