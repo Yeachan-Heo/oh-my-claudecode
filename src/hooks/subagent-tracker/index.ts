@@ -37,7 +37,7 @@ import {
   type WorktreeDirtyEvidence,
 } from './worktree-evidence.js';
 import { resolveSubagentReport } from './report-source.js';
-import { parseNeed, recordSubagentNeed } from '../../../scripts/lib/subagent-need.mjs';
+import { NEED_START_HINT, parseNeed, recordSubagentNeed } from '../../../scripts/lib/subagent-need.mjs';
 import { evaluateStopGate } from './stop-gate.js';
 
 // ============================================================================
@@ -799,11 +799,14 @@ export function processSubagentStart(input: SubagentStartInput): HookOutput {
         } catch { /* advisory: the start context stays as it is */ }
       }
 
+      // With OMC_SUBAGENT_QUESTIONS=1 the agent learns that it cannot ask the user and how to send a question to the parent.
+      const questionHint = process.env.OMC_SUBAGENT_QUESTIONS === "1" ? `\n\n${NEED_START_HINT}` : "";
+
       return {
         continue: true,
         hookSpecificOutput: {
           hookEventName: "SubagentStart",
-          additionalContext: `Agent ${input.agent_type} started (${input.agent_id})${overlayContext}`,
+          additionalContext: `Agent ${input.agent_type} started (${input.agent_id})${overlayContext}${questionHint}`,
           agent_count: state.agents.filter((a) => a.status === "running").length,
           stale_agents: staleAgents.map((a) => a.agent_id),
         },
