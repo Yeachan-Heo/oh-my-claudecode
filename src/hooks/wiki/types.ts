@@ -33,6 +33,30 @@ export interface WikiPageFrontmatter {
   confidence: 'high' | 'medium' | 'low';
   /** Schema version for future migration support */
   schemaVersion: number;
+  /** Other surface forms of the page's entity (graph mode) */
+  aliases?: string[];
+  /** Typed relations asserted by this page (graph mode) */
+  relations?: WikiRelation[];
+  /** Filenames of pages merged into this one (graph mode) */
+  merged_from?: string[];
+  /** Raw frontmatter lines of keys this version does not know, written back unchanged */
+  extra?: string[];
+}
+
+/** A typed relation from a page to another page, with the sentence that states it. */
+export interface WikiRelation {
+  /** Relation name from the SCHEMA.md Relations table, e.g. CONTRIBUTED_TO */
+  rel: string;
+  /** Target page filename */
+  to: string;
+  /** Source identifier (e.g. a raw file path) */
+  source: string;
+  /** Quote from the source that states the relation */
+  evidence: string;
+  /** Optional validity start */
+  since?: string;
+  /** Optional confidence */
+  confidence?: 'high' | 'medium' | 'low';
 }
 
 /** Supported page categories. */
