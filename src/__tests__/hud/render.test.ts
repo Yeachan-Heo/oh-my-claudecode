@@ -6,6 +6,7 @@ import { renderJev } from '../../hud/elements/jev.js';
 import type { JevLiveState } from '../../hooks/jev/live-state.js';
 import { stringWidth, stripAnsi } from '../../utils/string-width.js';
 import { red, yellow } from '../../hud/colors.js';
+import type { CostForecastView } from '../../hud/cost-forecast.js';
 
 // Force non-local so the OMC banner omits the "L" local-build suffix under test.
 vi.mock('../../lib/version.js', async (importOriginal) => ({
@@ -1003,8 +1004,14 @@ describe('Jev element', () => {
     detail: DEFAULT_ELEMENT_ORDER.detail,
   };
 
-  it('adds only jev, as the last element of the default main line', () => {
-    expect(DEFAULT_ELEMENT_ORDER.main).toEqual([...beforeJevMain, 'jev']);
+  it('adds costForecast after enterpriseCost and jev as the last element of the default main line', () => {
+    const enterpriseAt = beforeJevMain.indexOf('enterpriseCost') + 1;
+    expect(DEFAULT_ELEMENT_ORDER.main).toEqual([
+      ...beforeJevMain.slice(0, enterpriseAt),
+      'costForecast',
+      ...beforeJevMain.slice(enterpriseAt),
+      'jev',
+    ]);
   });
 
   // Noon on a fixed local date: the breaker times below are literal, and only Date is faked.
@@ -1175,5 +1182,59 @@ describe('Jev element', () => {
     const low = { until: NOW + 600_000, reason: 'transient', since: NOW, scope: 'low' as const };
     const text = stripAnsi(renderJev({ points, breaker: undefined, open: low }) ?? '');
     expect(text).toMatch(/^[\x20-\x7e]+$/);
+  });
+});
+
+describe('cost forecast element', () => {
+  const forecast: CostForecastView = {
+    spentCents: 100,
+    done: 2,
+    total: 5,
+    forecastCents: 235,
+    overCeiling: false,
+    suggestCheaperModel: false,
+  };
+
+  const createCostContext = (costForecast: CostForecastView | null): HudRenderContext => ({
+    contextPercent: 50,
+    modelName: 'claude-sonnet-4-5',
+    ralph: null,
+    prd: null,
+    autopilot: null,
+    activeAgents: [],
+    todos: [],
+    backgroundTasks: [],
+    cwd: '/home/user/project',
+    lastSkill: null,
+    rateLimitsResult: null,
+    customBuckets: null,
+    pendingPermission: null,
+    thinkingState: null,
+    sessionHealth: { durationMinutes: 10, messageCount: 5, health: 'healthy' },
+    omcVersion: '4.5.4',
+    updateAvailable: null,
+    toolCallCount: 5,
+    agentCallCount: 1,
+    skillCallCount: 0,
+    promptTime: null,
+    apiKeySource: null,
+    profileName: null,
+    sessionSummary: null,
+    costForecast,
+  });
+
+  const costConfig = (): HudConfig => ({
+    ...DEFAULT_HUD_CONFIG,
+    elements: { ...DEFAULT_HUD_CONFIG.elements, omcLabel: true, rateLimits: false, ralph: false, jev: false },
+  });
+
+  it('renders the view on the main line when the context carries one', async () => {
+    const output = stripAnsi(await render(createCostContext(forecast), costConfig()));
+    expect(output).toContain('$1.00 -> ~$2.35 (2/5)');
+  });
+
+  it('renders no cost forecast when the context carries none', async () => {
+    const output = stripAnsi(await render(createCostContext(null), costConfig()));
+    expect(output).not.toContain('(2/5)');
   });
 });
