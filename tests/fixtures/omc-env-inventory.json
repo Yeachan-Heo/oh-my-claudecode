@@ -202,6 +202,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_GROUPED_OUTPUT",
+      "class": "public"
+    },
+    {
       "name": "OMC_HOME",
       "class": "internal"
     },
@@ -759,6 +763,10 @@
     },
     {
       "name": "OMC_TEAM_STATE_ROOT",
+      "class": "public"
+    },
+    {
+      "name": "OMC_TEAM_TASK_LEASE_MS",
       "class": "public"
     },
     {

@@ -143,6 +143,7 @@ Deep Interview threshold: <resolvedThresholdPercent> (source: <resolvedThreshold
     "current_ambiguity": 1.0,
     "threshold": <resolvedThreshold>,
     "threshold_source": "<resolvedThresholdSource>",
+    "frontier_mode": false,
     "codebase_context": null,
     "topology": {
       "status": "pending|confirmed|legacy_missing",
