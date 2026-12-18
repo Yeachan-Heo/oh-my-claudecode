@@ -28,6 +28,8 @@ beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), 'discipline-'));
   ws = join(dir, 'ws');
   mkdirSync(join(ws, 'src'), { recursive: true });
+  // The workspace marker lets the hooks anchor the state under ws/.omc without the session-start refusal on stderr.
+  writeFileSync(join(ws, '.omc-workspace'), '');
   writeFileSync(join(ws, 'src', 'a.ts'), 'export const a = 1;\n');
   savedHome = process.env.HOME;
   savedSwitch = process.env.OMC_DISCIPLINE;
@@ -171,7 +173,7 @@ describe('Stop gate after PostToolUse counters', () => {
   it('records the counters only while the switch is on', () => {
     POST_EDIT({ OMC_DISCIPLINE: '0' });
     expect(() => readState()).toThrow();
-    const gate = evaluateEndGates({ directory: ws, omcRoot: join(dir, '.omc'), sessionId: SID, data: { last_assistant_message: 'Fixed the bug.' } });
+    const gate = evaluateEndGates({ directory: ws, omcRoot: join(ws, '.omc'), sessionId: SID, data: { last_assistant_message: 'Fixed the bug.' } });
     expect(gate).toBeNull();
   });
 
