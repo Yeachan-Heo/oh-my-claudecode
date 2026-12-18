@@ -2,7 +2,7 @@
 
 Turn a Claude Code plan file into a beads epic with one task per phase, so the work can be tracked across sessions.
 
-Ported from `integrations/claude-code/commands/plan-to-beads.md` in the beads project (MIT). The conversion is delegated to the `executor` agent instead of `general-purpose`.
+Ported from `integrations/claude-code/commands/plan-to-beads.md` in the beads project (MIT). The conversion is delegated to the `executor` agent.
 
 ## Arguments
 
