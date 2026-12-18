@@ -15,7 +15,9 @@
  * interstitials that look like success.
  */
 
-import { pathToFileURL } from 'node:url';
+import process from 'process';
+import { pathToFileURL, URL } from 'node:url';
+import { TextDecoder } from 'node:util';
 
 const USER_AGENT =
   'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36';
@@ -61,7 +63,7 @@ async function get(fetchImpl, url, headers = {}) {
     const res = await fetchImpl(url, {
       headers: { 'user-agent': USER_AGENT, ...headers },
       redirect: 'follow',
-      signal: AbortSignal.timeout(ROUTE_TIMEOUT_MS),
+      signal: globalThis.AbortSignal.timeout(ROUTE_TIMEOUT_MS),
     });
     return { status: res.status, bytes: new Uint8Array(await res.arrayBuffer()), source: res.url || url };
   } catch {

@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import process from 'process';
 import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -15,7 +16,7 @@ function fakeWeb(handler) {
   const fetch = async (url, init = {}) => {
     calls.push({ url: String(url), headers: init.headers ?? {} });
     const reply = handler(String(url));
-    return new Response(reply?.body ?? '', { status: reply ? (reply.status ?? 200) : 404 });
+    return new globalThis.Response(reply?.body ?? '', { status: reply ? (reply.status ?? 200) : 404 });
   };
   return { fetch, calls, urls: () => calls.map((call) => call.url) };
 }
