@@ -16,6 +16,8 @@ import { readModeState } from '../../lib/mode-state-io.js';
 import { findPrdPath, getPrdStatus, readPrdFromPath } from '../ralph/prd.js';
 import { readBoulderState, getPlanProgress } from '../../features/boulder-state/index.js';
 import { loadContextText } from '../../../scripts/lib/context-text-loader.mjs';
+import { readAgentList } from '../../lib/task-list-read.js';
+import { isTaskIncomplete, readTaskFiles } from '../todo-continuation/index.js';
 // ============================================================================
 // Constants
 // ============================================================================
@@ -117,9 +119,37 @@ export async function saveModeSummary(directory, sessionId) {
     return modes;
 }
 /**
- * Read TODO counts from todos.json
+ * Read TODO counts. The main list of the task list (items without a task id, OMC_TASK_LIST=1) and the native task store of the
+ * session count first: a native task is completed, or pending or in progress while it is incomplete. Without any task, the
+ * todos.json files count.
  */
-function readTodoSummary(directory) {
+async function readTodoSummary(directory, sessionId) {
+    const summary = { pending: 0, in_progress: 0, completed: 0 };
+    if (sessionId) {
+        const record = await readAgentList(directory, sessionId);
+        for (const item of record?.items ?? []) {
+            if (item.id !== undefined)
+                continue; // a mirror of a native task: counted from the store below
+            if (item.status === 'pending')
+                summary.pending++;
+            else if (item.status === 'in_progress')
+                summary.in_progress++;
+            else if (item.status === 'completed')
+                summary.completed++;
+        }
+        for (const task of readTaskFiles(sessionId)) {
+            if (task.status === 'completed')
+                summary.completed++;
+            else if (isTaskIncomplete(task)) {
+                if (task.status === 'pending')
+                    summary.pending++;
+                else
+                    summary.in_progress++;
+            }
+        }
+        if (summary.pending + summary.in_progress + summary.completed > 0)
+            return summary;
+    }
     const todoPaths = [
         join(directory, ".claude", "todos.json"),
         join(getOmcRoot(directory), "state", "todos.json"),
@@ -206,7 +236,7 @@ export function collectPlanRefs(directory, sessionId) {
  */
 export async function createCompactCheckpoint(directory, trigger, sessionId) {
     const activeModes = await saveModeSummary(directory, sessionId);
-    const todoSummary = readTodoSummary(directory);
+    const todoSummary = await readTodoSummary(directory, sessionId);
     const planRefs = collectPlanRefs(directory, sessionId);
     return {
         created_at: new Date().toISOString(),
