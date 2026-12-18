@@ -8,13 +8,38 @@
  * The command never sends a signal. It reads /proc, so it runs on Linux only.
  */
 
-import { defaultSessionRunner, listSessions, readStat, type SessionRunner } from '../../features/session-diagnosis/collect.js';
+import { homedir } from 'os';
+import {
+  collectProcessEvidence,
+  defaultSessionRunner,
+  listSessions,
+  type ListedSession,
+  type ProcessEvidence,
+  type SessionRunner,
+} from '../../features/session-diagnosis/collect.js';
 
 export interface SessionStuckDeps {
   procRoot?: string;
   platform?: NodeJS.Platform;
   runner?: SessionRunner;
+  sleep?: (ms: number) => Promise<void>;
+  homeDir?: string;
   write?: (line: string) => void;
+}
+
+const defaultSleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+function formatEvidence(evidence: ProcessEvidence): string[] {
+  const [first, second] = evidence.samples;
+  const lines = [
+    `pid ${evidence.pid} (parent ${evidence.ppid}): state ${first.state} then ${second.state}`,
+    `  cpu: ${first.cpuPercent.toFixed(1)}% then ${second.cpuPercent.toFixed(1)}%; rss: ${second.rssKb} KB`,
+    `  children: ${evidence.children.length}`,
+  ];
+  if (evidence.connections !== null) lines.push(`  connections: ${evidence.connections}`);
+  lines.push(`  command: ${evidence.command}`);
+  if (evidence.logTail !== null) lines.push(`  debug log: last ${evidence.logTail.length} lines`);
+  return lines;
 }
 
 /** Resolves to the process exit code: 0 done, 1 the target is missing or unreadable, 2 unsupported platform. */
@@ -27,27 +52,44 @@ export async function sessionStuckCommand(target: string | undefined, deps: Sess
   }
   const procRoot = deps.procRoot ?? '/proc';
   const runner = deps.runner ?? defaultSessionRunner;
+  const sleep = deps.sleep ?? defaultSleep;
+  const homeDir = deps.homeDir ?? homedir();
+
+  const listing = listSessions(runner);
+  const listed: ListedSession[] = 'sessions' in listing ? listing.sessions : [];
 
   if (target !== undefined && /^\d+$/.test(target)) {
     const pid = Number(target);
-    if (!Number.isSafeInteger(pid) || pid < 1 || readStat(procRoot, pid) === null) {
+    if (!Number.isSafeInteger(pid) || pid < 1) {
       write(`no process with pid ${target}`);
       return 1;
     }
-    write(`pid ${pid}`);
+    const sessionId = listed.find((session) => session.pid === pid)?.sessionId;
+    const evidence = await collectProcessEvidence(pid, { procRoot, runner, sleep, homeDir, sessionId });
+    if (!evidence) {
+      write(`no process with pid ${target}`);
+      return 1;
+    }
+    for (const line of formatEvidence(evidence)) write(line);
     return 0;
   }
 
-  const listing = listSessions(runner);
   if ('error' in listing) {
     write(`cannot list sessions: ${listing.error}`);
     return 1;
   }
   if (target !== undefined) write(`symptom: ${target}`);
-  if (listing.sessions.length === 0) {
+  if (listed.length === 0) {
     write('no sessions listed');
     return 0;
   }
-  for (const session of listing.sessions) write(`pid ${session.pid}`);
+  for (const session of listed) {
+    const evidence = await collectProcessEvidence(session.pid, { procRoot, runner, sleep, homeDir, sessionId: session.sessionId });
+    if (!evidence) {
+      write(`pid ${session.pid}: gone`);
+      continue;
+    }
+    for (const line of formatEvidence(evidence)) write(line);
+  }
   return 0;
 }

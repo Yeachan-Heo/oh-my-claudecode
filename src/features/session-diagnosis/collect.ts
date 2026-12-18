@@ -6,8 +6,18 @@
  */
 
 import { spawnSync } from 'child_process';
-import { readFileSync } from 'fs';
+import { closeSync, fstatSync, openSync, readdirSync, readFileSync, readSync } from 'fs';
 import { join } from 'path';
+
+// USER_HZ: clock ticks per second in /proc. It is 100 on every Linux architecture this runs on.
+const CLK_TCK = 100;
+// Two CPU deltas, each over one interval: the samples are the two readings after the first.
+const DEFAULT_SAMPLE_MS = 1500;
+// A session that is both asleep and this idle in both samples may be waiting on the network, so its connections are read.
+export const IDLE_CPU_PERCENT = 1;
+const LOG_TAIL_LINES = 200;
+// The debug log can grow large: only its last bytes are read, enough for the last lines.
+const LOG_TAIL_BYTES = 256 * 1024;
 
 export interface SessionRunnerResult {
   status: number | null;
@@ -75,6 +85,41 @@ export interface ProcStat {
   startTicks: number;
 }
 
+export interface ProcSample {
+  state: string;
+  /** CPU over the interval that ended at this sample, in percent of one core. */
+  cpuPercent: number;
+  rssKb: number;
+}
+
+export interface ChildEvidence {
+  pid: number;
+  ageSeconds: number;
+  command: string;
+}
+
+export interface ProcessEvidence {
+  pid: number;
+  ppid: number;
+  /** The command line as the kernel holds it, arguments joined by spaces. Not yet masked. */
+  command: string;
+  samples: [ProcSample, ProcSample];
+  children: ChildEvidence[];
+  /** Established and other sockets owned by the process; null when the network check did not run or failed. */
+  connections: number | null;
+  /** The last lines of the session's debug log; null without a session id or a log file. Not yet masked. */
+  logTail: string[] | null;
+}
+
+export interface CollectOptions {
+  procRoot: string;
+  runner: SessionRunner;
+  sleep: (ms: number) => Promise<void>;
+  homeDir: string;
+  sessionId?: string;
+  sampleMs?: number;
+}
+
 /** The fields of /proc/<pid>/stat this diagnosis reads, or null when the process is gone or the line does not parse. */
 export function readStat(procRoot: string, pid: number): ProcStat | null {
   let text: string;
@@ -94,4 +139,122 @@ export function readStat(procRoot: string, pid: number): ProcStat | null {
     startTicks: Number(fields[19]),
   };
   return [stat.ppid, stat.ticks, stat.startTicks].every(Number.isFinite) ? stat : null;
+}
+
+function readRssKb(procRoot: string, pid: number): number {
+  try {
+    const match = /^VmRSS:\s+(\d+)\s+kB/m.exec(readFileSync(join(procRoot, String(pid), 'status'), 'utf8'));
+    return match ? Number(match[1]) : 0; // kernel threads have no VmRSS
+  } catch {
+    return 0;
+  }
+}
+
+function readCommand(procRoot: string, pid: number): string {
+  try {
+    return readFileSync(join(procRoot, String(pid), 'cmdline'), 'utf8').split('\0').filter((arg) => arg.length > 0).join(' ');
+  } catch {
+    return '';
+  }
+}
+
+/** System uptime in seconds, or null when /proc/uptime cannot be read. */
+function readUptimeSeconds(procRoot: string): number | null {
+  try {
+    const uptime = Number(readFileSync(join(procRoot, 'uptime'), 'utf8').split(/\s+/)[0]);
+    return Number.isFinite(uptime) ? uptime : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Direct children of a process, with the age of each. Without an uptime reading the age is 0: no claim is made. */
+function listChildren(procRoot: string, pid: number): ChildEvidence[] {
+  let entries: string[];
+  try {
+    entries = readdirSync(procRoot);
+  } catch {
+    return [];
+  }
+  const uptime = readUptimeSeconds(procRoot);
+  const children: ChildEvidence[] = [];
+  for (const entry of entries) {
+    if (!/^\d+$/.test(entry)) continue;
+    const childPid = Number(entry);
+    const stat = readStat(procRoot, childPid);
+    if (!stat || stat.ppid !== pid) continue;
+    const ageSeconds = uptime === null ? 0 : Math.max(0, Math.floor(uptime - stat.startTicks / CLK_TCK));
+    children.push({ pid: childPid, ageSeconds, command: readCommand(procRoot, childPid) });
+  }
+  return children;
+}
+
+/** Socket lines that `ss -tnp` attributes to the process, or null when `ss` fails. */
+function countConnections(runner: SessionRunner, pid: number): number | null {
+  let result: SessionRunnerResult;
+  try {
+    result = runner('ss', ['-tnp']);
+  } catch {
+    return null;
+  }
+  if (result.status !== 0) return null;
+  const marker = `pid=${pid},`;
+  return result.stdout.split('\n').filter((line) => line.includes(marker)).length;
+}
+
+/** The last lines of the session's debug log. The id is checked before it becomes a file name. */
+function readLogTail(homeDir: string, sessionId: string): string[] | null {
+  if (!SAFE_SESSION_ID.test(sessionId)) return null;
+  let text: string;
+  try {
+    const fd = openSync(join(homeDir, '.claude', 'debug', `${sessionId}.txt`), 'r');
+    try {
+      const size = fstatSync(fd).size;
+      const start = Math.max(0, size - LOG_TAIL_BYTES);
+      const buffer = Buffer.alloc(size - start);
+      readSync(fd, buffer, 0, buffer.length, start);
+      text = buffer.toString('utf8');
+      // Read from the middle of the file, the first line is partial and is dropped.
+      if (start > 0) text = text.slice(text.indexOf('\n') + 1);
+    } finally {
+      closeSync(fd);
+    }
+  } catch {
+    return null;
+  }
+  const lines = text.split('\n');
+  if (lines[lines.length - 1] === '') lines.pop();
+  return lines.slice(-LOG_TAIL_LINES);
+}
+
+/**
+ * Three readings of one process, one interval apart: two CPU deltas, each one a sample. Returns null when the
+ * process is gone at any reading. Nothing is signalled.
+ */
+export async function collectProcessEvidence(pid: number, options: CollectOptions): Promise<ProcessEvidence | null> {
+  const sampleMs = options.sampleMs ?? DEFAULT_SAMPLE_MS;
+  const readings: Array<{ stat: ProcStat; rssKb: number }> = [];
+  for (let index = 0; index < 3; index += 1) {
+    if (index > 0) await options.sleep(sampleMs);
+    const stat = readStat(options.procRoot, pid);
+    if (!stat) return null;
+    readings.push({ stat, rssKb: readRssKb(options.procRoot, pid) });
+  }
+
+  const samples = [1, 2].map((index): ProcSample => ({
+    state: readings[index].stat.state,
+    cpuPercent: ((readings[index].stat.ticks - readings[index - 1].stat.ticks) / CLK_TCK / (sampleMs / 1000)) * 100,
+    rssKb: readings[index].rssKb,
+  })) as [ProcSample, ProcSample];
+
+  const idle = samples.every((sample) => sample.state === 'S' && sample.cpuPercent < IDLE_CPU_PERCENT);
+  return {
+    pid,
+    ppid: readings[2].stat.ppid,
+    command: readCommand(options.procRoot, pid),
+    samples,
+    children: listChildren(options.procRoot, pid),
+    connections: idle ? countConnections(options.runner, pid) : null,
+    logTail: options.sessionId === undefined ? null : readLogTail(options.homeDir, options.sessionId),
+  };
 }
