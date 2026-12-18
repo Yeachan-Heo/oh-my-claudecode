@@ -9,7 +9,7 @@
 const { spawnSync } = require('node:child_process');
 const { accessSync, chmodSync, closeSync, constants, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } = require('node:fs');
 const { basename, dirname, isAbsolute, join, resolve, win32: win32Path } = require('node:path');
-const { ProfileError, stateDirOf, WORKER_TOOLS, expandHome } = require('./profile.cjs');
+const { ProfileError, accountsOf, stateDirOf, WORKER_TOOLS, expandHome } = require('./profile.cjs');
 const { providerEnv } = require('./env.cjs');
 const { canonicalPath, canonicalPattern, escapeGlob, parentOf, pathWithin, physicalPath } = require('./pathform.cjs');
 
@@ -161,6 +161,29 @@ function addProvider(settings, opts) {
     const current = next.permissions && typeof next.permissions === 'object' && !Array.isArray(next.permissions) ? next.permissions : {};
     next.permissions = { ...current, allow: [...profile.worker.tools] };
   }
+  const hooks = next.hooks && typeof next.hooks === 'object' ? next.hooks : {};
+  const existing = Array.isArray(hooks.PreToolUse) ? hooks.PreToolUse : [];
+  hooks.PreToolUse = [...existing, { matcher: GUARD_MATCHER, hooks: [{ type: 'command', command: guardCommand(guardPath), timeout: 10 }] }];
+  next.hooks = hooks;
+  return next;
+}
+
+// Adds an account session to a settings object: the env block gets exactly seven keys (the gateway address, the client token as a header, the pool
+// marker and its port, the accounts directory, the profile name, the guard configuration) and the guard hook. No model mapping, provider marker, shim
+// PATH or apiKeyHelper is set; the env keys that the file already holds stay. The account key never reaches this function.
+function addAccountsSession(settings, opts) {
+  const { profile, baseUrl, port, token, accountsDir, guardPath } = opts;
+  const next = settings && typeof settings === 'object' && !Array.isArray(settings) ? settings : {};
+  next.env = {
+    ...(next.env && typeof next.env === 'object' && !Array.isArray(next.env) ? next.env : {}),
+    ANTHROPIC_BASE_URL: baseUrl,
+    ANTHROPIC_CUSTOM_HEADERS: `x-omc-accounts-token: ${token}`,
+    OMC_ACCOUNT_POOL: 'anthropic',
+    OMC_ALLOW_LOOPBACK_PROXY_PORT: String(port),
+    OMC_ACCOUNTS_STATE_DIR: accountsDir,
+    OMC_ACCOUNTS_PROFILE: profile.name,
+    OMC_ACCOUNTS_GUARD: guardEnv(profile),
+  };
   const hooks = next.hooks && typeof next.hooks === 'object' ? next.hooks : {};
   const existing = Array.isArray(hooks.PreToolUse) ? hooks.PreToolUse : [];
   hooks.PreToolUse = [...existing, { matcher: GUARD_MATCHER, hooks: [{ type: 'command', command: guardCommand(guardPath), timeout: 10 }] }];
@@ -559,7 +582,7 @@ const escapeRegExp = (text) => String(text).replace(/[.*+?^${}()|[\]\\/]/g, '\\$
 // covered too; a key file with a very generic name also blocks commands that merely contain that name), followed by the configured patterns.
 function guardEnv(profile) {
   const derived = [];
-  for (const file of [profile.apiKey && profile.apiKey.file, profile.file]) {
+  for (const file of [...accountsOf(profile).map((entry) => entry.key.file), profile.file]) {
     if (typeof file === 'string' && file) derived.push(`(^|[^A-Za-z0-9_])${escapeRegExp(basename(file))}`);
   }
   derived.push('worker-settings', 'git-baseline'); // the copies of the session settings and the git baselines of the workers (the integrity check reads them)
@@ -583,6 +606,7 @@ module.exports = {
   readKey,
   guardCommand,
   addProvider,
+  addAccountsSession,
   sweepCopies,
   shimDir,
   installShims,
