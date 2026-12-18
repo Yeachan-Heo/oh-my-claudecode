@@ -3,7 +3,7 @@ import { join } from "path";
 import { loadConfig } from "../../config/loader.js";
 import { getOmcRoot } from "../../lib/worktree-paths.js";
 // @ts-expect-error the finalize core is a standalone hook-safe JavaScript module
-import { runCheck } from "../../../scripts/lib/finalize-receipts.mjs";
+import { gitHead, recordReview, runCheck } from "../../../scripts/lib/finalize-receipts.mjs";
 // @ts-expect-error the finalize core is a standalone hook-safe JavaScript module
 import { evaluateFinalize } from "../../../scripts/lib/finalize-verdict.mjs";
 // @ts-expect-error the finalize core is a standalone hook-safe JavaScript module
@@ -85,6 +85,35 @@ export function finalizeCheck({ cwd, lanes, json = false, out = console.log }: F
     if (result.verdict === "NOT_CONFIGURED") out("Run `omc finalize init` to propose the commands.");
   }
   return result.verdict === "COMPLETE" ? 0 : 1;
+}
+
+const REVIEW_VERDICTS = ["APPROVE", "REQUEST_CHANGES", "COMMENT", "OWNER_CONFIRMATION_REQUIRED"];
+
+export interface FinalizeRecordReviewOptions {
+  cwd: string;
+  verdict: string;
+  evidence: string;
+  out?: (line: string) => void;
+}
+
+/** Records the owner's review verdict for HEAD. Only APPROVE passes the review condition of the gate. */
+export function finalizeRecordReview({ cwd, verdict, evidence, out = console.log }: FinalizeRecordReviewOptions): number {
+  if (!REVIEW_VERDICTS.includes(verdict)) {
+    out(`omc finalize record-review: verdict must be APPROVE, REQUEST_CHANGES, COMMENT or OWNER_CONFIRMATION_REQUIRED.`);
+    return 1;
+  }
+  if (evidence.trim() === "") {
+    out("omc finalize record-review: --evidence must say what was reviewed.");
+    return 1;
+  }
+  const head = gitHead(cwd) as string | null;
+  if (!head) {
+    out("omc finalize record-review: the repository has no commit to review.");
+    return 1;
+  }
+  recordReview(getOmcRoot(cwd), { head, verdict, evidence, source: "manual" });
+  out(`Recorded ${verdict} for HEAD ${head.slice(0, 12)}.`);
+  return 0;
 }
 
 export interface FinalizeRunOptions {

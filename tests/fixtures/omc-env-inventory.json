@@ -154,6 +154,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_FINALIZE",
+      "class": "public"
+    },
+    {
       "name": "OMC_FREE_MEMORY_THRESHOLD",
       "class": "public"
     },

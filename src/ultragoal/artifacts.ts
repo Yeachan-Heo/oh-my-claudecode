@@ -8,6 +8,8 @@ import {
   reconcileClaudeGoalSnapshot,
 } from '../goal-workflows/claude-goal-snapshot.js';
 import { getOmcRoot } from '../lib/worktree-paths.js';
+// @ts-expect-error the finalize core is a standalone hook-safe JavaScript module
+import { gitHead, recordReview } from '../../scripts/lib/finalize-receipts.mjs';
 
 export const ULTRAGOAL_DIR = '.omc/ultragoal';
 export const ULTRAGOAL_BRIEF = 'brief.md';
@@ -772,6 +774,11 @@ export async function checkpointUltragoal(cwd: string, options: CheckpointOption
   const qualityGate = options.status === 'complete' && (aggregateCompletion !== undefined || finalGateCheckpoint)
     ? validateQualityGate(options.qualityGate)
     : undefined;
+  // A clean final review (validateQualityGate requires APPROVE and CLEAR) is a review receipt for HEAD.
+  if (qualityGate !== undefined && process.env.OMC_FINALIZE === '1') {
+    const head = gitHead(cwd) as string | null;
+    if (head) recordReview(getOmcRoot(cwd), { head, verdict: 'APPROVE', evidence: options.evidence, source: 'ultragoal-checkpoint' });
+  }
   if (aggregateCompletion) {
     plan.aggregateCompletion = aggregateCompletion;
     if (plan.activeGoalId === goal.id) delete plan.activeGoalId;
