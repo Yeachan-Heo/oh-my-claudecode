@@ -51,6 +51,35 @@ export function renderAttentionText(result: AttentionResult): string {
   return lines.join('\n');
 }
 
+/**
+ * Sends `text` into the panel of a session, through the injection the messenger replies use (same sanitising, same
+ * pane paths). A session with no known panel is not sent to; the answer then goes to its terminal.
+ */
+export async function attentionReply(
+  sessionId: string,
+  text: string,
+  options: AttentionOptions = {},
+): Promise<AttentionCommandResult> {
+  const env = options.env ?? process.env;
+  if (env.OMC_ATTENTION !== '1') return { code: 1, stdout: OFF_NOTICE };
+  if (text.trim() === '') return { code: 1, stdout: 'The reply is empty; nothing was sent.' };
+
+  const mapping = loadAllMappings().find((entry) => entry.sessionId === sessionId && !!entry.tmuxPaneId);
+  if (!mapping) {
+    return { code: 1, stdout: `No panel is known for session ${sessionId}. Answer in its terminal: claude attach ${sessionId}` };
+  }
+
+  const { buildDaemonConfig, injectReply } = await import('../../notifications/reply-listener.js');
+  const config = await buildDaemonConfig();
+  if (!config) {
+    return { code: 1, stdout: 'Replies are not configured: enable a reply-capable notification platform first.' };
+  }
+  const sent = await injectReply(mapping.tmuxPaneId, text, 'attention', config, mapping);
+  return sent
+    ? { code: 0, stdout: `Reply sent to session ${sessionId}.` }
+    : { code: 1, stdout: `The reply to session ${sessionId} was not delivered.` };
+}
+
 export async function attentionCommand(
   args: AttentionArgs,
   options: AttentionOptions = {},
