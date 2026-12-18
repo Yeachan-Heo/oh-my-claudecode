@@ -3,7 +3,7 @@
  * Every case runs the real state hook (scripts/jev-task-list-state.mjs) in a temporary directory; no network.
  */
 import { spawn } from 'node:child_process';
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL, URL } from 'node:url';
@@ -33,6 +33,7 @@ afterAll(() => {
 function fresh() {
   counter += 1;
   const dir = join(TMP, `case-${counter}`);
+  mkdirSync(dir, { recursive: true });
   return { dir, logs: join(dir, 'logs'), home: join(dir, 'home') };
 }
 
