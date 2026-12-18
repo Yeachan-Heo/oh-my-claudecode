@@ -44,9 +44,20 @@ interface ZipSpec {
   method?: 0 | 8;
   /** General purpose flags; bit 0 marks the entry as encrypted. */
   flags?: number;
+  /** Written in the central directory instead of the real uncompressed size. */
+  centralSize?: number;
+  /** Written in the central directory instead of the real method. */
+  centralMethod?: number;
+  /** Written in the local header instead of the name. */
+  localName?: string;
+  /** Written in the local header instead of the real CRC. */
+  localCrc?: number;
+  /** Sizes go into a ZIP64 extra field of the central record; the 32-bit fields hold 0xFFFFFFFF. */
+  zip64Sizes?: boolean;
 }
 
-function buildZip(specs: ZipSpec[]): Buffer {
+/** The ZIP64 end record, its locator, and an end record whose 16-bit and 32-bit fields are set to 0xFFFF / 0xFFFFFFFF. */
+function buildZip(specs: ZipSpec[], options: { zip64?: boolean } = {}): Buffer {
   const locals: Buffer[] = [];
   const centrals: Buffer[] = [];
   let offset = 0;
@@ -55,6 +66,7 @@ function buildZip(specs: ZipSpec[]): Buffer {
     const method = spec.method ?? 0;
     const stored = method === 8 ? deflateRawSync(raw) : raw;
     const name = Buffer.from(spec.name, 'utf8');
+    const localName = Buffer.from(spec.localName ?? spec.name, 'utf8');
     const crc = crc32(raw);
     const flags = spec.flags ?? 0;
 
@@ -63,35 +75,62 @@ function buildZip(specs: ZipSpec[]): Buffer {
     local.writeUInt16LE(20, 4);
     local.writeUInt16LE(flags, 6);
     local.writeUInt16LE(method, 8);
-    local.writeUInt32LE(crc, 14);
+    local.writeUInt32LE(spec.localCrc ?? crc, 14);
     local.writeUInt32LE(stored.length, 18);
     local.writeUInt32LE(raw.length, 22);
-    local.writeUInt16LE(name.length, 26);
-    locals.push(local, name, stored);
+    local.writeUInt16LE(localName.length, 26);
+    locals.push(local, localName, stored);
 
+    let extra = Buffer.alloc(0);
+    if (spec.zip64Sizes) {
+      extra = Buffer.alloc(20);
+      extra.writeUInt16LE(0x0001, 0);
+      extra.writeUInt16LE(16, 2);
+      extra.writeBigUInt64LE(BigInt(raw.length), 4);
+      extra.writeBigUInt64LE(BigInt(stored.length), 12);
+    }
     const central = Buffer.alloc(46);
     central.writeUInt32LE(0x02014b50, 0);
     central.writeUInt16LE(20, 4);
     central.writeUInt16LE(20, 6);
     central.writeUInt16LE(flags, 8);
-    central.writeUInt16LE(method, 10);
+    central.writeUInt16LE(spec.centralMethod ?? method, 10);
     central.writeUInt32LE(crc, 16);
-    central.writeUInt32LE(stored.length, 20);
-    central.writeUInt32LE(raw.length, 24);
+    central.writeUInt32LE(spec.zip64Sizes ? 0xffffffff : stored.length, 20);
+    central.writeUInt32LE(spec.zip64Sizes ? 0xffffffff : (spec.centralSize ?? raw.length), 24);
     central.writeUInt16LE(name.length, 28);
+    central.writeUInt16LE(extra.length, 30);
     central.writeUInt32LE(offset, 42);
-    centrals.push(central, name);
+    centrals.push(central, name, extra);
 
-    offset += 30 + name.length + stored.length;
+    offset += 30 + localName.length + stored.length;
   }
   const centralDirectory = Buffer.concat(centrals);
+  const count = specs.length;
+  const tail: Buffer[] = [];
+  if (options.zip64) {
+    const zip64End = Buffer.alloc(56);
+    zip64End.writeUInt32LE(0x06064b50, 0);
+    zip64End.writeBigUInt64LE(44n, 4);
+    zip64End.writeUInt16LE(20, 12);
+    zip64End.writeUInt16LE(20, 14);
+    zip64End.writeBigUInt64LE(BigInt(count), 24);
+    zip64End.writeBigUInt64LE(BigInt(count), 32);
+    zip64End.writeBigUInt64LE(BigInt(centralDirectory.length), 40);
+    zip64End.writeBigUInt64LE(BigInt(offset), 48);
+    const locator = Buffer.alloc(20);
+    locator.writeUInt32LE(0x07064b50, 0);
+    locator.writeBigUInt64LE(BigInt(offset + centralDirectory.length), 8);
+    locator.writeUInt32LE(1, 16);
+    tail.push(zip64End, locator);
+  }
   const end = Buffer.alloc(22);
   end.writeUInt32LE(0x06054b50, 0);
-  end.writeUInt16LE(specs.length, 8);
-  end.writeUInt16LE(specs.length, 10);
-  end.writeUInt32LE(centralDirectory.length, 12);
-  end.writeUInt32LE(offset, 16);
-  return Buffer.concat([...locals, centralDirectory, end]);
+  end.writeUInt16LE(options.zip64 ? 0xffff : count, 8);
+  end.writeUInt16LE(options.zip64 ? 0xffff : count, 10);
+  end.writeUInt32LE(options.zip64 ? 0xffffffff : centralDirectory.length, 12);
+  end.writeUInt32LE(options.zip64 ? 0xffffffff : offset, 16);
+  return Buffer.concat([...locals, centralDirectory, ...tail, end]);
 }
 
 function writeArchive(name: string, bytes: Buffer): string {
@@ -324,5 +363,72 @@ describe('archive_read on tar and tar.gz archives', () => {
     const result = await readTool({ path: evil });
     expect(result.isError).toBe(true);
     expect(result.text).toMatch(/climbs out/);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// C2-04c: ZIP64 records and the agreement of local headers with the central directory.
+// ---------------------------------------------------------------------------
+
+describe('archive_read on zip archives: ZIP64 records and local headers', () => {
+  it('lists an archive whose end record is ZIP64', async () => {
+    const zip64 = writeArchive(
+      'zip64-end.zip',
+      buildZip(
+        [
+          { name: 'a.txt', data: 'alpha\n' },
+          { name: 'dir/b.txt', data: 'gamma\n', method: 8 },
+        ],
+        { zip64: true },
+      ),
+    );
+    const listing = await readTool({ path: zip64 });
+    expect(listing.isError).toBe(false);
+    expect(listing.text).toContain('a.txt');
+    expect(listing.text).toContain('dir/');
+    const content = await readTool({ path: zip64, entry: 'dir/b.txt' });
+    expect(content.isError).toBe(false);
+    expect(content.text).toContain('gamma');
+  });
+
+  it('reads an entry whose sizes sit in its ZIP64 extra field', async () => {
+    const extra = writeArchive(
+      'zip64-extra.zip',
+      buildZip([{ name: 'big-ish.txt', data: 'sizes in extra\n', method: 8, zip64Sizes: true }]),
+    );
+    const result = await readTool({ path: extra, entry: 'big-ish.txt' });
+    expect(result.isError).toBe(false);
+    expect(result.text).toContain('sizes in extra');
+  });
+
+  it('refuses an entry whose central method differs from its local header', async () => {
+    const mismatch = writeArchive(
+      'method-mismatch.zip',
+      buildZip([{ name: 'x.txt', data: 'plain text here', method: 0, centralMethod: 8 }]),
+    );
+    const result = await readTool({ path: mismatch, entry: 'x.txt' });
+    expect(result.isError).toBe(true);
+    expect(result.text).toMatch(/does not match/);
+  });
+
+  it('refuses an entry whose local name differs from the central directory', async () => {
+    const renamed = writeArchive('name-mismatch.zip', buildZip([{ name: 'x.txt', localName: 'y.txt', data: 'z\n' }]));
+    const result = await readTool({ path: renamed, entry: 'x.txt' });
+    expect(result.isError).toBe(true);
+    expect(result.text).toMatch(/does not match/);
+  });
+
+  it('refuses an entry whose local CRC differs from the central directory', async () => {
+    const crcBad = writeArchive('crc-mismatch.zip', buildZip([{ name: 'x.txt', data: 'z\n', localCrc: 0x12345678 }]));
+    const result = await readTool({ path: crcBad, entry: 'x.txt' });
+    expect(result.isError).toBe(true);
+    expect(result.text).toMatch(/does not match/);
+  });
+
+  it('refuses an entry whose central uncompressed size is false', async () => {
+    const fake = writeArchive('fake-size.zip', buildZip([{ name: 'x.txt', data: 'hello world', centralSize: 99 }]));
+    const result = await readTool({ path: fake, entry: 'x.txt' });
+    expect(result.isError).toBe(true);
+    expect(result.text).toMatch(/does not match/);
   });
 });
