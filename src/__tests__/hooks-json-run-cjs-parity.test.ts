@@ -51,13 +51,10 @@ const RUN_TIMEOUT_MARKER = /\[run\.cjs\] Hook \S+ timed out after \d+ms/;
 const runner: RunnerExports = require('../../scripts/run.cjs');
 const HOOKS = JSON.parse(readFileSync(join(REPO_ROOT, 'hooks', 'hooks.json'), 'utf-8')) as HooksJson;
 
-// Commands that never fire on a SessionStart payload: their matchers are `init` and
-// `maintenance`, which belong to the Setup event (#5290). The event and matcher are pinned
-// so moving them to Setup fails this list and forces a real scenario.
-const KNOWN_EXCEPTIONS: Record<string, { event: string; matcher: string; reason: string }> = {
-  'setup-init.mjs': { event: 'SessionStart', matcher: 'init', reason: 'SessionStart matcher "init" belongs to Setup (#5290)' },
-  'setup-maintenance.mjs': { event: 'SessionStart', matcher: 'maintenance', reason: 'SessionStart matcher "maintenance" belongs to Setup (#5290)' },
-};
+// Commands that never fire on a SessionStart payload: their matchers belong to the Setup
+// event (#5290). The event and matcher are pinned so moving them to Setup fails this list
+// and forces a real scenario. The setup hooks now live under Setup and have real scenarios.
+const KNOWN_EXCEPTIONS: Record<string, { event: string; matcher: string; reason: string }> = {};
 
 // Hooks whose first awaited call in main is not a payload-dependent effect in any scenario.
 // For these the static check replaces the empty-stdin check.
@@ -104,6 +101,8 @@ const SCENARIOS: Scenario[] = [
   { id: 'kd-plain', script: 'keyword-detector.mjs', payload: { hook_event_name: 'UserPromptSubmit', prompt: 'what does src/a.ts do?' } },
   { id: 'si-match', script: 'skill-injector.mjs', seed: ['learned'], payload: { hook_event_name: 'UserPromptSubmit', prompt: 'I have a flaky vitest test with fake timers, help' } },
   { id: 'ss-startup', script: 'session-start.mjs', seed: ['update-cache'], env: { OMC_HOOK_BACKGROUND_CHILD: '1', OMC_NOTIFY: '0' }, payload: { hook_event_name: 'SessionStart', source: 'startup', model: 'claude-opus-4-7' } },
+  { id: 'setup-init', script: 'setup-init.mjs', payload: { hook_event_name: 'Setup', trigger: 'init' } },
+  { id: 'setup-maintenance', script: 'setup-maintenance.mjs', payload: { hook_event_name: 'Setup', trigger: 'maintenance' } },
   { id: 'pte-bash-ls', script: 'pre-tool-enforcer.mjs', payload: pre('Bash', { command: 'ls -la', description: 'list' }) },
   { id: 'pte-agent', script: 'pre-tool-enforcer.mjs', payload: pre('Agent', { subagent_type: 'oh-my-claudecode:executor', description: 'fix', prompt: 'Fix src/a.ts' }) },
   { id: 'pte-task', script: 'pre-tool-enforcer.mjs', payload: pre('Task', { subagent_type: 'oh-my-claudecode:executor', description: 'fix', prompt: 'Fix src/a.ts' }) },
