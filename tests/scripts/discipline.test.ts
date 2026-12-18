@@ -1,0 +1,197 @@
+/**
+ * Discipline mode (OMC_DISCIPLINE or ~/.omc/discipline.json). The PostToolUse hook counts each edit and each passing
+ * verification command; the Stop gate refuses a completion claim while an edit has no verification after it. The hooks run
+ * as production entries (`node scripts/run.cjs scripts/<hook>`) with the payload on stdin, in a sandbox HOME and a project
+ * directory `ws`. The gate and the switch are also called in process, with HOME pointed at the same sandbox.
+ */
+import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { spawnSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { evaluateEndGates } from '../../scripts/lib/end-gates.mjs';
+import { DISCIPLINE_DIRECTIVE, disciplineOn, isVerifyCommand } from '../../scripts/lib/discipline.mjs';
+
+const REPO = join(fileURLToPath(import.meta.url), '..', '..', '..');
+const RUN_CJS = join('scripts', 'run.cjs');
+const CHILD_TIMEOUT_MS = 30000;
+const SID = 'discipline-session';
+const ON = { OMC_DISCIPLINE: '1' };
+
+let dir: string;
+let ws: string;
+let savedHome: string | undefined;
+let savedSwitch: string | undefined;
+
+beforeEach(() => {
+  dir = mkdtempSync(join(tmpdir(), 'discipline-'));
+  ws = join(dir, 'ws');
+  mkdirSync(join(ws, 'src'), { recursive: true });
+  writeFileSync(join(ws, 'src', 'a.ts'), 'export const a = 1;\n');
+  savedHome = process.env.HOME;
+  savedSwitch = process.env.OMC_DISCIPLINE;
+  process.env.HOME = dir;
+  delete process.env.OMC_DISCIPLINE;
+});
+
+afterEach(() => {
+  if (savedHome === undefined) delete process.env.HOME; else process.env.HOME = savedHome;
+  if (savedSwitch === undefined) delete process.env.OMC_DISCIPLINE; else process.env.OMC_DISCIPLINE = savedSwitch;
+  rmSync(dir, { recursive: true, force: true });
+});
+
+/** One hook run on stdin in the project `ws`, with the sandbox HOME. Returns the stdout of the hook as text. */
+function runHook(script: string, payload: Record<string, unknown>, env: Record<string, string>): string {
+  const run = spawnSync(process.execPath, [RUN_CJS, join('scripts', script)], {
+    cwd: REPO,
+    encoding: 'utf8',
+    input: JSON.stringify({ session_id: SID, cwd: ws, ...payload }),
+    env: { PATH: process.env.PATH ?? '', HOME: dir, OMC_JEV_LOG_DIR: dir, OMC_JEV_QUIET: '1', ...env },
+    timeout: CHILD_TIMEOUT_MS,
+  });
+  expect(run.error?.message ?? run.stderr, 'the hook ends cleanly').toBe('');
+  return run.stdout;
+}
+
+const POST_EDIT = (env: Record<string, string>) => runHook('post-tool-verifier.mjs', {
+  hook_event_name: 'PostToolUse',
+  tool_name: 'Edit',
+  tool_input: { file_path: 'src/a.ts', old_string: 'a', new_string: 'b' },
+  tool_response: { success: true },
+}, env);
+
+const POST_BASH = (command: string, env: Record<string, string>) => runHook('post-tool-verifier.mjs', {
+  hook_event_name: 'PostToolUse',
+  tool_name: 'Bash',
+  tool_input: { command },
+  tool_response: { stdout: 'ok', stderr: '' },
+}, env);
+
+/** The Stop gate for one assistant message, in process. The omc root is the one the hooks wrote into. */
+function stop(message: string) {
+  return evaluateEndGates({ directory: ws, omcRoot: omcRootOfState(), sessionId: SID, data: { last_assistant_message: message } });
+}
+
+/** The state file that the hooks wrote in the sandbox, and the omc root above it. */
+function omcRootOfState(): string {
+  const found: string[] = [];
+  const walk = (path: string): void => {
+    for (const entry of readdirSync(path, { withFileTypes: true })) {
+      const child = join(path, entry.name);
+      if (entry.isDirectory()) walk(child);
+      else if (entry.name === 'discipline.json') found.push(child);
+    }
+  };
+  walk(dir);
+  expect(found, 'exactly one discipline.json in the sandbox').toHaveLength(1);
+  return resolve(found[0], '..', '..', '..', '..');
+}
+
+function readState(): Record<string, unknown> {
+  return JSON.parse(readFileSync(join(omcRootOfState(), 'state', 'sessions', SID, 'discipline.json'), 'utf8')) as Record<string, unknown>;
+}
+
+describe('discipline switch', () => {
+  it('is off by default', () => {
+    expect(disciplineOn({})).toBe(false);
+  });
+
+  it('OMC_DISCIPLINE=1 turns it on and OMC_DISCIPLINE=0 turns it off, even when the config file enables it', () => {
+    mkdirSync(join(dir, '.omc'), { recursive: true });
+    writeFileSync(join(dir, '.omc', 'discipline.json'), JSON.stringify({ enabled: true, since: '2026-12-18T00:00:00.000Z' }));
+    expect(disciplineOn({})).toBe(true);
+    expect(disciplineOn({ OMC_DISCIPLINE: '0' })).toBe(false);
+    expect(disciplineOn({ OMC_DISCIPLINE: '1' })).toBe(true);
+  });
+});
+
+describe('isVerifyCommand', () => {
+  it.each([
+    'npx vitest run',
+    'npm test',
+    'pytest -q',
+    'cargo test',
+    'go test ./...',
+    'npx tsc --noEmit',
+    'eslint src',
+    'ruff check .',
+    'make test',
+    'FOO=1 npx vitest run',
+  ])('counts %s as a verification', (command) => {
+    expect(isVerifyCommand(command)).toBe(true);
+  });
+
+  it.each([
+    'npx vitest run | tail -5',
+    'npm run build',
+    'ls -la',
+    'echo tsc',
+    '',
+  ])('does not count %j', (command) => {
+    expect(isVerifyCommand(command)).toBe(false);
+  });
+});
+
+describe('discipline directive', () => {
+  it('is one <discipline> block of at most 2000 bytes that names the skills of the gates', () => {
+    expect(DISCIPLINE_DIRECTIVE.startsWith('<discipline>')).toBe(true);
+    expect(DISCIPLINE_DIRECTIVE.endsWith('</discipline>')).toBe(true);
+    expect(Buffer.byteLength(DISCIPLINE_DIRECTIVE, 'utf8')).toBeLessThanOrEqual(2000);
+    for (const skill of ['deep-interview', 'verify', 'review', 'trace', 'remember']) {
+      expect(DISCIPLINE_DIRECTIVE).toContain(skill);
+    }
+  });
+});
+
+describe('Stop gate after PostToolUse counters', () => {
+  it('blocks a completion claim after an unverified edit, releases a claim after a passing check, and ignores non-claims', () => {
+    process.env.OMC_DISCIPLINE = '1';
+    POST_EDIT(ON);
+
+    expect(stop('Fixed the bug.')).toMatchObject({ decision: 'block' });
+    expect(stop('Готово.')).toMatchObject({ decision: 'block' });
+    expect(stop('не готово')).toBeNull();
+
+    POST_BASH('npx vitest run', ON);
+    expect(stop('Fixed the bug.')).toBeNull();
+    expect(stop('Here is the analysis')).toBeNull();
+
+    POST_EDIT(ON);
+    expect(stop('Fixed the bug.')).toMatchObject({ decision: 'block' });
+  });
+
+  it('does not block when a check is run with a pipe, because its exit code is not the check', () => {
+    process.env.OMC_DISCIPLINE = '1';
+    POST_EDIT(ON);
+    POST_BASH('npx vitest run | tail -5', ON);
+    expect(stop('Fixed the bug.')).toMatchObject({ decision: 'block' });
+  });
+
+  it('records the counters only while the switch is on', () => {
+    POST_EDIT({ OMC_DISCIPLINE: '0' });
+    expect(() => readState()).toThrow();
+    expect(stop('Fixed the bug.')).toBeNull();
+  });
+
+  it('keeps the counters in the session state, not in the directive', () => {
+    POST_EDIT(ON);
+    expect(readState().lastEditSeq).toBe(1);
+    expect(readState().lastVerifySeq).toBeUndefined();
+  });
+});
+
+describe('session start', () => {
+  function sessionStart(env: Record<string, string>): string {
+    const stdout = runHook('session-start.mjs', { hook_event_name: 'SessionStart', source: 'startup' }, env);
+    const lines = stdout.trim().split('\n').filter(Boolean);
+    if (lines.length === 0) return '';
+    return String((JSON.parse(lines[lines.length - 1]) as { hookSpecificOutput?: { additionalContext?: string } })
+      .hookSpecificOutput?.additionalContext ?? '');
+  }
+
+  it('injects the directive when discipline mode is on and nothing when it is off', () => {
+    expect(sessionStart(ON)).toContain('<discipline>');
+    expect(sessionStart({ OMC_DISCIPLINE: '0' })).not.toContain('<discipline>');
+  });
+});
