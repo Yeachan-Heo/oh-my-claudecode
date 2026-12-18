@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { execFileSync } from 'child_process';
 import { createHash } from 'crypto';
 import { createServer, type Server } from 'node:http';
-import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import {
@@ -16,7 +16,7 @@ import {
 } from '../../../tools/wiki-tools.js';
 import { clearWorktreeCache } from '../../../lib/worktree-paths.js';
 import { ingestKnowledge } from '../ingest.js';
-import { readPage, resolvePageFilename, writePage } from '../storage.js';
+import { readPage, resolvePageFilename, serializePage, writePage } from '../storage.js';
 import { WIKI_SCHEMA_VERSION } from '../types.js';
 import { collectMemoryDocs } from '../memory-index.js';
 import { saveProjectMemory } from '../../project-memory/storage.js';
@@ -24,7 +24,7 @@ import { saveProjectMemory } from '../../project-memory/storage.js';
 const ENV_KEYS = [
   'OMC_MEMORY_INDEX', 'OMC_TEST_SQLITE_NO_FTS5', 'OMC_TEST_BETTER_SQLITE3_LOAD_FAILURE', 'OMC_STATE_DIR',
   'OMC_MEMORY_MMR', 'OMC_MEMORY_WEIGHT_STATED', 'OMC_MEMORY_WEIGHT_UNKNOWN',
-  'OMC_EMBED_URL', 'OMC_EMBED_MODEL', 'OMC_EMBED_KEY_ENV',
+  'OMC_EMBED_URL', 'OMC_EMBED_MODEL', 'OMC_EMBED_KEY_ENV', 'OMC_MEMORY_SCOPE', 'OMC_HOME',
 ] as const;
 
 describe('memory index: FTS5 store, folding and switch (E03-01 a)', () => {
@@ -568,5 +568,93 @@ describe('memory index: vectors behind OMC_EMBED_URL (E03-01 e)', () => {
     expect(titles(result.content[0].text)).toEqual(['Release plan']);
     expect(requests).toBe(0);
     expect(warn.mock.calls.map(call => String(call[0])).some(line => line.includes('https'))).toBe(true);
+  });
+});
+
+describe('memory index: scopes project, global and project-tagged (E03-01 g)', () => {
+  let root: string;
+  let globalHome: string;
+  let originalCwd: string;
+  const saved: Record<string, string | undefined> = {};
+
+  beforeEach(() => {
+    originalCwd = process.cwd();
+    for (const key of ENV_KEYS) {
+      saved[key] = process.env[key];
+      delete process.env[key];
+    }
+    process.env.OMC_MEMORY_INDEX = '1';
+    globalHome = realpathSync(mkdtempSync(join(tmpdir(), 'memory-index-g-home-')));
+    process.env.OMC_HOME = globalHome;
+    root = realpathSync(mkdtempSync(join(tmpdir(), 'memory-index-g-')));
+    execFileSync('git', ['init', '-q'], { cwd: root });
+    process.chdir(root);
+    clearWorktreeCache();
+    writePage(root, {
+      filename: 'project-note.md',
+      frontmatter: {
+        title: 'Project note', tags: [], created: new Date().toISOString(), updated: new Date().toISOString(),
+        sources: [], links: [], category: 'reference', confidence: 'medium', schemaVersion: WIKI_SCHEMA_VERSION,
+      },
+      content: '\nLocal deploy steps for this repository.\n',
+    });
+  });
+
+  afterEach(() => {
+    process.chdir(originalCwd);
+    clearWorktreeCache();
+    for (const key of ENV_KEYS) {
+      if (saved[key] === undefined) delete process.env[key];
+      else process.env[key] = saved[key];
+    }
+    vi.restoreAllMocks();
+    rmSync(root, { recursive: true, force: true });
+    rmSync(globalHome, { recursive: true, force: true });
+  });
+
+  /** A page in the global library, written by hand: the library is read-only for OMC. */
+  function addGlobalPage(filename: string, title: string, body: string): void {
+    const dir = join(globalHome, 'global-memory', 'wiki');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, filename), serializePage({
+      filename,
+      frontmatter: {
+        title, tags: [], created: new Date().toISOString(), updated: new Date().toISOString(),
+        sources: [], links: [], category: 'reference', confidence: 'medium', schemaVersion: WIKI_SCHEMA_VERSION,
+      },
+      content: `\n${body}\n`,
+    }));
+  }
+
+  const files = (text: string) => [...text.matchAll(/\*\*File:\*\* (\S+)/g)].map(m => m[1]);
+  const query = (text: string) => wikiQueryIndexTool.handler({ query: text, workingDirectory: root });
+
+  it('finds a global-library page with project-tagged, and does not find it with project', async () => {
+    addGlobalPage('shared-runbook.md', 'Shared runbook', 'Rotate the shared gateway token quarterly.');
+
+    process.env.OMC_MEMORY_SCOPE = 'project-tagged';
+    expect(files((await query('gateway')).content[0].text)).toEqual(['shared-runbook.md']);
+
+    process.env.OMC_MEMORY_SCOPE = 'project';
+    expect((await query('gateway')).content[0].text).toContain('No wiki pages match "gateway".');
+    delete process.env.OMC_MEMORY_SCOPE;
+    expect((await query('gateway')).content[0].text).toContain('No wiki pages match "gateway".');
+  });
+
+  it('with global, returns only the library page; the project page is left out', async () => {
+    addGlobalPage('shared-runbook.md', 'Shared runbook', 'Rotate the shared gateway token quarterly.');
+    process.env.OMC_MEMORY_SCOPE = 'global';
+
+    expect(files((await query('gateway')).content[0].text)).toEqual(['shared-runbook.md']);
+    expect((await query('deploy')).content[0].text).toContain('No wiki pages match "deploy".');
+  });
+
+  it('sees a library page added after the index was built, because the fingerprint covers the library', async () => {
+    process.env.OMC_MEMORY_SCOPE = 'project-tagged';
+    expect((await query('gateway')).content[0].text).toContain('No wiki pages match "gateway".');
+
+    addGlobalPage('late-runbook.md', 'Late runbook', 'The gateway was moved to the new cluster.');
+
+    expect(files((await query('gateway')).content[0].text)).toEqual(['late-runbook.md']);
   });
 });
