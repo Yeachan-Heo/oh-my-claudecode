@@ -16,6 +16,7 @@ import { redactProviderText } from './guard.js';
 import { resolveImageOptions } from './options.js';
 import { buildPrompt } from './prompt.js';
 import { imageInput, imageShape } from './schema.js';
+import { resolveInputImages } from './inputs.js';
 import { openaiImageProvider } from './providers/openai.js';
 import type { ImageProvider, InlineImage } from './types.js';
 
@@ -48,7 +49,7 @@ function saveImage(image: InlineImage): string {
 export const generateImageTool: ToolDef = {
   name: 'generate_image',
   description:
-    'Generate an image from a prompt with the provider that OMC_IMAGE_PROVIDER names. Each image is saved under .omc/artifacts/images and its path is returned.',
+    'Generate an image from a prompt, or edit input_images, with the provider that OMC_IMAGE_PROVIDER names. Each image is saved under .omc/artifacts/images and its path is returned.',
   annotations: { openWorldHint: true },
   schema: imageShape,
   handler: async (args) => {
@@ -72,12 +73,14 @@ export const generateImageTool: ToolDef = {
       apiKey = config.apiKey;
       const options = resolveImageOptions(input.data);
       const provider = providerFor(config.provider);
+      const inputImages = await resolveInputImages(input.data.input_images ?? [], controller.signal);
       const result = await provider.generate(
         {
           model: config.model,
           apiKey: config.apiKey,
           baseUrl: config.baseUrl ?? provider.defaultBaseUrl,
           prompt: buildPrompt(input.data),
+          inputImages,
           options,
         },
         controller.signal,

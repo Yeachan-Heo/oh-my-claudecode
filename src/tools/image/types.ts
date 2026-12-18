@@ -17,6 +17,8 @@ export interface ProviderCall {
   /** The base URL with no trailing slash: the configured one or the provider's default. */
   baseUrl: string;
   prompt: string;
+  /** The source images of an edit. Empty for a new image. */
+  inputImages: InlineImage[];
   options: ImageOptions;
 }
 

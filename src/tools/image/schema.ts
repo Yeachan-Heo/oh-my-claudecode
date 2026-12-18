@@ -20,6 +20,10 @@ export const imageShape = {
   lighting: z.string().optional().describe('Lighting setup'),
   style: z.string().optional().describe('Artistic style'),
   text: z.string().optional().describe('Text to render in the image'),
+  input_images: z
+    .array(z.string())
+    .optional()
+    .describe('Source images to edit: project file paths or https URLs, up to 35 MiB each'),
   changes: z.array(z.string()).optional().describe('Changes to make to the input images'),
   aspect_ratio: z.enum(ASPECT_RATIOS).optional().describe('1:1, 3:4, 4:3, 9:16 or 16:9'),
   image_size: z.enum(IMAGE_SIZES).optional().describe('1024x1024, 1536x1024 or 1024x1536; wins over aspect_ratio'),
