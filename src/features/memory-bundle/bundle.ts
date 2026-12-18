@@ -139,11 +139,14 @@ function renderIndex(data: Record<string, unknown>, title: string, lines: string
   return `${header}# ${title}\n\n${lines.map((line) => `- ${line}\n`).join('')}`;
 }
 
-/** The SHA-256 of the concept files, by path in sorted order. The root index holds it. */
+/**
+ * The SHA-256 of the concept files, by path in sorted order, without their generated time: an export of an unchanged memory set has the
+ * same digest. The root index holds it.
+ */
 export function corpusDigest(files: Map<string, string>): string {
   const hash = createHash('sha256');
   for (const path of [...files.keys()].filter(isConceptPath).sort()) {
-    hash.update(`${path}\n${files.get(path) ?? ''}\n`);
+    hash.update(`${path}\n${withoutGenerated(files.get(path) ?? '')}\n`);
   }
   return hash.digest('hex');
 }
