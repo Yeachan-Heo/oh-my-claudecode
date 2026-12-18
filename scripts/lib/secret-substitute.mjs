@@ -27,10 +27,18 @@ export function hostsIn(command) {
   return [...command.matchAll(URL_HOST)].map((match) => match[1].toLowerCase());
 }
 
+// Single quotes around a string for sh: a quote inside it closes, escapes and reopens the quoting.
+function shellQuote(text) {
+  return `'${text.replace(/'/g, `'\\''`)}'`;
+}
+
 /**
  * Replaces the markers of a command. Returns null when the command has no marker; `{ command }` with every marker replaced;
- * or `{ deny }` with the reason, when a marker names no stored secret, a secret the command may not use, or a kind that is not
- * available. Each replacement issues its own nonce.
+ * or `{ deny }` with the reason, when a marker names no stored secret, or a secret the command may not use.
+ *
+ * An env marker becomes a nonce read. A protected marker becomes the variable `$NAME`, and the whole command runs under
+ * `omc secret proxy --names NAME -- bash -c '<command>'`, which starts the egress proxy for that command only. The host text check
+ * applies to env secrets only: the proxy checks the host of every request for a protected secret.
  */
 export function rewriteSecretCommand(command, { dir = secretsDir(), now = Date.now() } = {}) {
   if (!hasSecretMarker(command)) return null;
@@ -40,7 +48,10 @@ export function rewriteSecretCommand(command, { dir = secretsDir(), now = Date.n
   for (const name of names) {
     const entry = entries.get(name);
     if (!entry) return { deny: `[SECRETS] no secret named ${name}: the person stores it with omc secret set ${name}` };
-    if (entry.kind !== 'env') return { deny: `[SECRETS] ${name} is a protected secret, which this build does not run yet` };
+    if (entry.kind === 'protected') {
+      if (entry.allowedHosts.length === 0) return { deny: `[SECRETS] ${name} has no allowed host, so no request could carry it` };
+      continue;
+    }
     if (entry.allowedHosts.length === 0) continue;
     if (hosts.length === 0) {
       return { deny: `[SECRETS] ${name} is limited to allowed hosts (${entry.allowedHosts.join(', ')}) and the command names none` };
@@ -50,6 +61,10 @@ export function rewriteSecretCommand(command, { dir = secretsDir(), now = Date.n
       return { deny: `[SECRETS] ${name} may not be sent to ${outside.join(', ')}: allowed hosts are ${entry.allowedHosts.join(', ')}` };
     }
   }
-  const replaced = command.replace(MARKER, (_, name) => `"$(omc secret get ${name} --nonce ${issueNonce(dir, name, now)})"`);
-  return { command: replaced };
+  const protectedNames = names.filter((name) => entries.get(name).kind === 'protected');
+  const replaced = command.replace(MARKER, (_, name) => (entries.get(name).kind === 'protected'
+    ? `$${name}`
+    : `"$(omc secret get ${name} --nonce ${issueNonce(dir, name, now)})"`));
+  if (protectedNames.length === 0) return { command: replaced };
+  return { command: `omc secret proxy --names ${protectedNames.join(',')} -- bash -c ${shellQuote(replaced)}` };
 }

