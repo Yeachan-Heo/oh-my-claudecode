@@ -52,15 +52,15 @@ type MaskRange = [start: number, end: number, mask: string];
  * - Telegram bot tokens standalone: 123456789:AAF-abc123...
  * - Bearer and Bot authorization values
  * - With OMC_REDACT_KEY_SHAPES=1 (opt-in): key shapes and NAME=value assignments
- *   (see keyShapeRanges)
+ *   (see keyShapeRanges). `options.keyShapes` sets it for one call (true or false) instead of the switch.
  *
  * Without the switch the regex rules run one after the other on the text, as they always did. With it, the
  * rules and the key-shape scan all look at the ORIGINAL text: a rule that has masked a part of it cannot
  * take the name, the quote or the separator of an assignment away from the scan (`ghp_PASSWORD=canary` is
  * an assignment whatever the `ghp_` rule does to its name). Every range they find is masked in one pass.
  */
-export function redactTokens(input: string): string {
-  if (!keyShapesEnabled()) {
+export function redactTokens(input: string, options: { keyShapes?: boolean } = {}): string {
+  if (!(options.keyShapes ?? keyShapesEnabled())) {
     return TOKEN_RULES.reduce((text, [pattern, replacement]) => text.replace(pattern, replacement), input);
   }
   const ranges: MaskRange[] = [];
