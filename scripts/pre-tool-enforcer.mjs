@@ -3689,6 +3689,7 @@ async function main() {
       sessionId: typeof data.session_id === 'string' ? data.session_id : '',
       agentId: typeof data.agent_id === 'string' ? data.agent_id : '',
       stateDir,
+      transcriptPath: typeof data.transcript_path === 'string' ? data.transcript_path : '',
     });
     if (contentSession) {
       const contentDecision = preToolContentDecision(contentSession, { toolName, toolInput: data.toolInput || data.tool_input || {} });

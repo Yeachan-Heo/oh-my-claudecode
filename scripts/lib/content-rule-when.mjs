@@ -1,20 +1,26 @@
 /**
  * Call conditions (`when`) of content rules, OMC_CONTENT_RULES_WHEN=1. A rule's `when` block is a flow map of keys that must
- * all hold for the call the rule is matched on. This module checks the keys and evaluates them against the call: the tool,
- * the path (a glob, as path rules use), the command, the size and the line count of the text the rule reads, and the exit
- * code of a Bash result. Keys that read the transcript, the active goal or a judge are checked here too (see below).
+ * all hold for the call the rule is matched on, after the rule's text condition (if any) matched. This module checks the keys
+ * and evaluates them against the call: the tool, the path (a glob, as path rules use), the command, the size and the line
+ * count of the text the rule reads, the exit code of a Bash result, the intent (the start of the last user message), the goal
+ * (the objective of the active ultragoal), and the recent calls (the last five tool calls of the transcript).
  */
 
 import { Buffer } from 'node:buffer';
 
+/** Characters of the last user message the `intent` key reads: its start. */
+export const INTENT_CHARS = 200;
+/** Tool calls the `recent_calls` key reads: the last ones of the transcript. */
+export const RECENT_CALLS = 5;
+
 /** Keys of a `when` block that are compared with a number: ">20000", "!=0", "3" (equal). */
 const NUMBER_KEYS = new Set(['bytes', 'lines', 'exit_code']);
 /** Keys whose value is a regular expression, case-insensitive like a condition. */
-const PATTERN_KEYS = new Set(['command']);
+const PATTERN_KEYS = new Set(['command', 'intent', 'goal']);
 /** Keys whose value is a plain string: the name of the tool, or a glob for the path. */
 const STRING_KEYS = new Set(['tool', 'path']);
 /** Every key a `when` block may hold in this module. */
-const PLAIN_KEYS = new Set([...NUMBER_KEYS, ...PATTERN_KEYS, ...STRING_KEYS]);
+const PLAIN_KEYS = new Set([...NUMBER_KEYS, ...PATTERN_KEYS, ...STRING_KEYS, 'recent_calls']);
 
 const COMPARISON = /^(>=|<=|!=|==|>|<|=)?\s*(-?\d+(?:\.\d+)?)$/;
 
@@ -58,9 +64,17 @@ function patternOf(value) {
   }
 }
 
+function recentCallsIsValid(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  return Object.keys(value).every((key) => key === 'count' || key === 'match')
+    && parseComparison(value.count) !== null
+    && (value.match === undefined || (typeof value.match === 'string' && patternOf(value.match) !== null));
+}
+
 function plainValueIsValid(key, value) {
   if (NUMBER_KEYS.has(key)) return parseComparison(value) !== null;
   if (PATTERN_KEYS.has(key)) return typeof value === 'string' && patternOf(value) !== null;
+  if (key === 'recent_calls') return recentCallsIsValid(value);
   return typeof value === 'string' && value.trim() !== '';
 }
 
@@ -75,9 +89,10 @@ export function whenIsValid(when) {
 
 /**
  * Whether every key of a usable `when` block holds for the call. `call` holds: toolName, filePath (the path the call names),
- * command (the command of a Bash-like call), text (the text the rule reads: tool input or tool response), exitCode, and the
- * rules injector (`injector`, for the path glob) with the project root of the rule (`projectRoot`). A key the call cannot
- * give (no command, no exit code, no path) does not hold.
+ * command (the command of a Bash-like call), text (the text the rule reads: tool input or tool response), exitCode, the rules
+ * injector (`injector`, for the path glob) with the project root of the rule (`projectRoot`), and the context the rules read:
+ * intent, goal (strings) and recentCalls (the targets of the recent tool calls, newest last). A key the call cannot give
+ * (no command, no exit code, no path, no intent, no goal) does not hold.
  */
 export function whenHolds(when, call) {
   return Object.entries(when).every(([key, value]) => keyHolds(key, value, call));
@@ -98,7 +113,38 @@ function keyHolds(key, value, call) {
       return compareNumber(parseComparison(value), lineCountOf(text));
     case 'exit_code':
       return compareNumber(parseComparison(value), call.exitCode);
+    case 'intent':
+      return typeof call.intent === 'string' && call.intent !== '' && patternOf(value).test(call.intent);
+    case 'goal':
+      return typeof call.goal === 'string' && call.goal !== '' && patternOf(value).test(call.goal);
+    case 'recent_calls':
+      return recentCallsHold(value, call.recentCalls ?? []);
     default:
       return false;
   }
+}
+
+function recentCallsHold(value, targets) {
+  const pattern = value.match === undefined ? null : patternOf(value.match);
+  const count = targets.filter((target) => pattern === null || pattern.test(target)).length;
+  return compareNumber(parseComparison(value.count), count);
+}
+
+/** The keys of a `when` block that need context beyond the call (the transcript or the active goal). */
+export function contextKeysOf(when) {
+  return when === undefined ? [] : Object.keys(when).filter((key) => key === 'intent' || key === 'goal' || key === 'recent_calls');
+}
+
+/** The start of the last user message of a transcript (the entries of transcript-reader.mjs), or '' when there is none. */
+export function intentOf(entries) {
+  for (let index = entries.length - 1; index >= 0; index--) {
+    const entry = entries[index];
+    if (entry.kind === 'user' && typeof entry.text === 'string') return entry.text.slice(0, INTENT_CHARS);
+  }
+  return '';
+}
+
+/** The targets (command, path or pattern) of the last RECENT_CALLS tool calls of a transcript, newest last. */
+export function recentCallsOf(entries) {
+  return entries.filter((entry) => entry.kind === 'tool_use').slice(-RECENT_CALLS).map((entry) => entry.target ?? '');
 }

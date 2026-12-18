@@ -621,8 +621,11 @@ when: { exit_code: "!=0", lines: ">3" }
 | `bytes` | the byte length of the text the rule reads (tool input or tool response) is in range |
 | `lines` | the line count of that text is in range (a final line break starts no line) |
 | `exit_code` | the `Exit code N` of a tool response is in range; a response without one does not hold |
+| `intent` | the start of the last user message of the transcript (200 characters) matches this regular expression |
+| `goal` | the objective of the active ultragoal goal matches this regular expression |
+| `recent_calls` | `{ count: "<range>", match: "<regular expression>" }`: the number of the last five tool calls of the transcript whose command, path or pattern matches is in range; `match` may be left out to count all of them |
 
-A range is a number with an optional operator: `>`, `>=`, `<`, `<=`, `!=`, `=` (a bare number is equal). A block with an unknown key, or with a value of the wrong kind, skips its rule and writes one `invalid-when` row per session. A rule file that holds a `condition` and a `when` block is never a path rule. The rule's `action: deny` rules with a `classifier` are skipped (`deny-with-judge`).
+A range is a number with an optional operator: `>`, `>=`, `<`, `<=`, `!=`, `=` (a bare number is equal). A block with an unknown key, or with a value of the wrong kind, skips its rule and writes one `invalid-when` row per session. `intent`, `goal` and `recent_calls` read the transcript or the ultragoal plan only when a loaded rule uses them. A rule file that holds a `condition` and a `when` block is never a path rule. The rule's `action: deny` rules with a `classifier` are skipped (`deny-with-judge`).
 
 #### Team Runtime Variables
 

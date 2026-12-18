@@ -18,7 +18,8 @@ import { appendRegularFile } from './regular-file.mjs';
 import { withStateFileLockSync } from './state-lock.mjs';
 import { isAuthenticationError, isContextLimitStop, isUserAbort } from './stop-reasons.mjs';
 import { resolveOmcStateRoot, resolveSessionStatePathsForHook } from './state-root.mjs';
-import { exitCodeOf, whenHolds, whenIsValid } from './content-rule-when.mjs';
+import { contextKeysOf, exitCodeOf, intentOf, recentCallsOf, whenHolds, whenIsValid } from './content-rule-when.mjs';
+import { readTranscript } from './transcript-reader.mjs';
 
 /** Bytes of one rule text in a deny reason, a Stop reason or a remind text. */
 export const CONTENT_RULE_TEXT_BYTES = 2000;
@@ -136,7 +137,7 @@ function fileStamp(path) {
  * `stateDir` is the state directory of the hook (the rule log is written under it). A missing dist/ gives an empty rule
  * list, with one `dist-missing` row per session.
  */
-export async function openContentRules({ directory, sessionId, agentId = '', stateDir }) {
+export async function openContentRules({ directory, sessionId, agentId = '', stateDir, transcriptPath = '' }) {
   if (!contentRulesEnabled() || !sessionId) return null;
   const agent = agentId || '';
   const memoryFile = `content-rules-${agent ? agent.replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 120) : 'main'}.json`;
@@ -201,8 +202,46 @@ export async function openContentRules({ directory, sessionId, agentId = '', sta
   }
 
   const disabled = readMemory(memoryPath).disabled;
-  const usable = loaded.filter((rule) => whenIsValid(rule.metadata.when));
-  return { ...base, injector, rules: usable.filter((rule) => !(rule.contentHash in disabled)) };
+  const usable = loaded.filter((rule) => whenIsValid(rule.metadata.when) && !(rule.contentHash in disabled));
+  return { ...base, injector, rules: usable, context: await readCallContext(usable, { directory, transcriptPath }) };
+}
+
+/**
+ * What the `when` keys read beyond the call: the start of the last user message (`intent`), the objective of the active
+ * ultragoal (`goal`) and the last tool calls of the transcript (`recent_calls`). Only the keys the loaded rules use are read.
+ */
+async function readCallContext(rules, { directory, transcriptPath }) {
+  const keys = new Set(rules.flatMap((rule) => contextKeysOf(rule.metadata.when)));
+  const context = {};
+  if (keys.has('intent') || keys.has('recent_calls')) {
+    const entries = await transcriptEntries(transcriptPath);
+    if (keys.has('intent')) context.intent = intentOf(entries);
+    if (keys.has('recent_calls')) context.recentCalls = recentCallsOf(entries);
+  }
+  if (keys.has('goal')) context.goal = await activeGoalObjective(directory);
+  return context;
+}
+
+async function transcriptEntries(transcriptPath) {
+  if (!transcriptPath) return [];
+  try {
+    return (await readTranscript(transcriptPath)).entries;
+  } catch {
+    return [];
+  }
+}
+
+/** The objective of the active ultragoal goal, with the runtime's own plan resolution; '' when there is none. */
+async function activeGoalObjective(directory) {
+  try {
+    const artifacts = await import(pathToFileURL(join(runtimeBase(), 'dist', 'ultragoal', 'artifacts.js')).href);
+    const planId = await artifacts.resolveActivePlanId(directory);
+    const plan = await artifacts.readUltragoalPlan(directory, planId);
+    const goal = plan.goals?.find((candidate) => candidate.id === plan.activeGoalId);
+    return typeof goal?.objective === 'string' ? goal.objective : '';
+  } catch {
+    return '';
+  }
 }
 
 /** Match the rules of a session against one text. Rules that time out are disabled for the rest of the session and logged. */
@@ -219,6 +258,7 @@ function matchRules(session, input) {
   // The `when` block of a rule is checked on the call after its text condition matched.
   return matches.filter((rule) => rule.metadata.when === undefined || whenHolds(rule.metadata.when, {
     ...input,
+    ...session.context,
     injector: session.injector,
     projectRoot: rule.projectRoot,
   }));
@@ -322,6 +362,7 @@ export async function stopContentBlock(data) {
       sessionId: data.session_id || data.sessionId || '',
       agentId: data.agent_id || data.agentId || '',
       stateDir: join(await resolveOmcStateRoot(directory), 'state'),
+      transcriptPath: data.transcript_path || data.transcriptPath || '',
     });
     const decision = session && stopContentDecision(session, {
       lastAssistantMessage: typeof data.last_assistant_message === 'string' ? data.last_assistant_message : '',
