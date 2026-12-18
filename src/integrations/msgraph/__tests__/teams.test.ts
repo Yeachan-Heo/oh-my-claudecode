@@ -76,10 +76,14 @@ describe('message_channel to Teams', () => {
     process.env.OMC_TEAMS_DELIVERY_MODE = 'graph';
     process.env.OMC_TEAMS_CHAT_ID = 'chat-1';
     Object.assign(process.env, GRAPH_ENV);
-    const fetch = vi.fn(async (url: string) => {
+    const chatBodies: string[] = [];
+    const chatUrls: string[] = [];
+    const fetch = vi.fn(async (url: string, init?: RequestInit) => {
       if (url.startsWith('https://login.microsoftonline.com/')) {
         return new Response(JSON.stringify({ access_token: 'token-1', expires_in: 3599 }), { status: 200 });
       }
+      chatUrls.push(url);
+      chatBodies.push(String(init?.body ?? ''));
       return new Response(JSON.stringify({ id: 'msg-7' }), { status: 201 });
     });
     vi.stubGlobal('fetch', fetch);
@@ -87,11 +91,8 @@ describe('message_channel to Teams', () => {
 
     expect(await runChannelAction(SEND, { config: null, http })).toBe('sent msg-7');
     expect(calls).toHaveLength(0);
-    const post = fetch.mock.calls.find(([url]) => String(url).endsWith('/chats/chat-1/messages'));
-    expect(post).toBeDefined();
-    expect(JSON.parse(String((post?.[1] as RequestInit | undefined)?.body ?? ''))).toEqual({
-      body: { contentType: 'text', content: 'Summary is ready' },
-    });
+    expect(chatUrls).toEqual([expect.stringMatching(/\/chats\/chat-1\/messages$/)]);
+    expect(JSON.parse(chatBodies[0])).toEqual({ body: { contentType: 'text', content: 'Summary is ready' } });
   });
 
   it('takes only send for Teams', async () => {
