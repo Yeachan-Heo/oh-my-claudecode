@@ -976,6 +976,7 @@ function startServer(opts, auth, clientToken, onReady) {
       if (pool) {
         const outcome = await poolRequest({
           req, res, body: body.body, ctx, abort, session: accountsLib.sessionName(req.headers['x-claude-code-session-id']),
+          agent: req.headers['x-claude-code-agent-id'],
         });
         status = outcome.status;
         attempts = outcome.attempts;
@@ -1161,8 +1162,9 @@ function startServer(opts, auth, clientToken, onReady) {
   // it and resends at once; throttle (429) retries on the account until the refusals bench it; forbidden (403) is answered
   // to the client and benches the account after three in a row; infra (5xx, transport failure) is retried twice on the
   // account, then once on the next account without a bench, then answered. Resolves { status, attempts }.
-  async function poolRequest({ req, res, body, ctx, abort, session }) {
+  async function poolRequest({ req, res, body, ctx, abort, session, agent }) {
     const tries = new Map(); // account -> attempts of this request by answer kind
+    const role = accountsLib.agentRole(pool.view(), env, session, agent); // a subagent takes an account of its role when one is free
     const avoid = [];
     let infraFirst = null;
     let final = null; // the last infra answer; sent when the request has no account left
@@ -1174,7 +1176,8 @@ function startServer(opts, auth, clientToken, onReady) {
     };
     for (;;) {
       pool.refresh();
-      const pick = accountsLib.select(pool.view(), env, { session, avoid, now: Date.now() });
+      const byRole = role === null ? null : accountsLib.select(pool.view(), env, { session: null, role, avoid, now: Date.now() });
+      const pick = byRole?.ok ? byRole : accountsLib.select(pool.view(), env, { session, avoid, now: Date.now() });
       if (!pick.ok) {
         if (final) {
           await forwardAnswer(res, final);

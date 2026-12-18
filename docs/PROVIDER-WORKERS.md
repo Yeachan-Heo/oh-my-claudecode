@@ -466,6 +466,7 @@ With `accountPool.enabled` set to `true` and the proxy started with `--profile`,
 - 403: answered to the client. The third in a row benches the account for 10 minutes (reason `forbidden`).
 - 5xx or a transport failure: retried twice on the account, then once on the next account, then answered.
 - Every account benched: the client gets the last quota answer of the account whose bench ends first, with `retry-after` counted from now. No request goes to the provider.
+- Subagents: an account may list `roles` (for example `["executor"]`). A request of a subagent whose role (`accounts/agents/<session>/<agent>.json` in the profile state directory, written by its start hook) is listed by some account takes the first free account that lists it; this writes no session entry. A subagent with no role file, or with no free account of its role, takes the session's account.
 - Concurrency is limited per account (`maxConcurrencyPerAccount`, default 16); the total is that limit times the number of accounts. Changing the limit needs `stop` and `start`.
 - `/health` without a token shows counters only (`rotations`), never account ids or labels. Benches are written to the journal `accounts/journal.jsonl` of the profile state directory, with ids and reasons only.
 

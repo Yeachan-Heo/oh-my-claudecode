@@ -4,7 +4,7 @@
 //   state.json        session -> account and soft pin, benches per account and per model, last usage, throttle and 403
 //                     counters, worker leases
 //   journal.jsonl     one row per change of a session's account, of a pin, of a bench or of a lease; rotated at journalMaxBytes
-//   agents/<session>/ per-agent files of a session, removed with the session
+//   agents/<session>/<agent>.json  role of a subagent, written by its start hook (agent-role.cjs), removed with the session
 //   last-quota/<id>.json  status, headers and body of the last quota answer of an account (mode 0600), for the local answer
 //                     that a pool with no free account gives to its clients
 // Every change runs under the slot lock (underSlotLock, slots.cjs): the state is reread under the lock, changed, and written
@@ -15,6 +15,7 @@
 const { appendFileSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } = require('node:fs');
 const { join } = require('node:path');
 const { accountsOf, statePath } = require('./profile.cjs');
+const { readAgentRole } = require('./agent-role.cjs');
 const { POLL_MS, underSlotLock } = require('./slots.cjs');
 const { ACCOUNT_REASONS } = require('./vocab.cjs');
 
@@ -213,8 +214,8 @@ function nearestReset(profile, state, model, now) {
 // session moves on (reason pinned_benched) and returns to the pin after the reset. Without a pin the session keeps its
 // account while it is free (sticky); a session with no account, or with a benched one, takes the first free account.
 // Accounts in `avoid` count as not free for this choice only (the caller saw them fail without a bench).
-function choose(profile, state, { session, model, now, avoid = [] }) {
-  const order = accountOrder(profile);
+function choose(profile, state, { session, model, now, avoid = [], only = null }) {
+  const order = accountOrder(profile).filter((id) => only === null || only.includes(id));
   const entry = session === null ? undefined : own(state.sessions, session);
   const current = entry?.account ?? null;
   const pinned = entry?.pin?.account ?? null;
@@ -318,13 +319,19 @@ const exhaustedOf = (pick) => ({ ok: false, reason: 'exhausted', resetAt: pick.r
 // The account for a session. { ok: true, account, reason } or { ok: false, reason: 'exhausted', resetAt, account } where
 // account is the one whose bench ends first. A null session asks for the first free account and writes nothing. `avoid`
 // lists accounts that the caller has just seen fail without a bench; they are skipped for this choice only.
-function select(profile, env, { session, model = null, avoid = [], now = Date.now() } = {}) {
+// A role pick (session null, `role` set) takes the first free account that declares the role (accounts[].roles) and writes
+// nothing; ok: false then means no account of the role is free, and the caller picks for the session instead.
+function select(profile, env, { session, model = null, avoid = [], now = Date.now(), role = null } = {}) {
   const name = session === null ? null : checkName(session, 'session');
   checkModel(model);
   checkNow(now);
   const skip = avoid.map((id) => checkAccount(profile, id));
+  if (role !== null && (name !== null || typeof role !== 'string' || role === '')) {
+    throw new AccountsError('bad_argument', 'a role pick takes a role name and no session');
+  }
   if (name === null) {
-    const pick = choose(profile, readState(accountsDir(profile, env)), { session: null, model, now, avoid: skip });
+    const only = role === null ? null : accountsOf(profile).filter((entry) => Array.isArray(entry.roles) && entry.roles.includes(role)).map((entry) => entry.id);
+    const pick = choose(profile, readState(accountsDir(profile, env)), { session: null, model, now, avoid: skip, only });
     return pick.account === null ? exhaustedOf(pick) : { ok: true, account: pick.account, reason: pick.reason };
   }
   return transact(profile, env, now, (state, at) => {
@@ -577,10 +584,16 @@ function releaseLease(profile, env, { owner, now = Date.now() } = {}) {
   });
 }
 
+// The role of a subagent of a session, from the file its start hook wrote; null when there is none.
+function agentRole(profile, env, session, agent) {
+  return readAgentRole(accountsDir(profile, env), session, agent);
+}
+
 module.exports = {
   AccountsError,
   sessionName,
   select,
+  agentRole,
   markFailure,
   refuse,
   bodyPatternHits,
