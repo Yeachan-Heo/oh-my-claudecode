@@ -1,0 +1,258 @@
+/**
+ * recall_search: one query over the context stores (notepad, project memory, wiki, shared memory, outputs and session
+ * history). Covers the registration behind OMC_RECALL_SEARCH=1 and OMC_DISABLE_TOOLS=recall, the labelled hits of each scope,
+ * the relevance threshold, the de-duplication by normalized text, the precedence of project scopes over session history,
+ * the partial result when a scope fails or runs past 3 s, the 3 000-byte bound of a reply, and the memory index switch.
+ */
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+
+import { addWorkingMemoryEntry } from '../hooks/notepad/index.js';
+import { encodeProjectPath } from '../features/session-history-search/index.js';
+import { buildAllTools, getEnabledTools } from '../mcp/tool-registry.js';
+import { clearWorktreeCache } from '../lib/worktree-paths.js';
+import { wikiAddTool } from '../tools/wiki-tools.js';
+
+const REPLY_MAX_BYTES = 3000;
+const SWITCHES = ['OMC_RECALL_SEARCH', 'OMC_DISABLE_TOOLS', 'OMC_MEMORY_INDEX', 'CLAUDE_CONFIG_DIR'] as const;
+const ON = { OMC_RECALL_SEARCH: '1' };
+const QUERY = 'blue green deploy';
+
+type Reply = { content: Array<{ type: 'text'; text: string }>; isError?: boolean };
+const bytes = (text: string) => Buffer.byteLength(text, 'utf8');
+const replyText = (reply: Reply) => reply.content.map((part) => part.text).join('\n');
+const recall = () => import('../tools/recall-tools.js');
+
+let tempRoot = '';
+let root = '';
+let claudeDir = '';
+let originalCwd = '';
+let saved: Record<string, string | undefined> = {};
+
+beforeEach(() => {
+  saved = Object.fromEntries(SWITCHES.map((name) => [name, process.env[name]]));
+  for (const name of SWITCHES) delete process.env[name];
+  tempRoot = mkdtempSync(join(tmpdir(), 'recall-search-'));
+  claudeDir = join(tempRoot, 'claude');
+  process.env.CLAUDE_CONFIG_DIR = claudeDir;
+  root = realpathSync(mkdtempSync(join(tempRoot, 'repo-')));
+  execFileSync('git', ['init', '-q'], { cwd: root });
+  originalCwd = process.cwd();
+  process.chdir(root);
+  clearWorktreeCache();
+});
+
+afterEach(() => {
+  process.chdir(originalCwd);
+  clearWorktreeCache();
+  for (const [name, value] of Object.entries(saved)) {
+    if (value === undefined) delete process.env[name];
+    else process.env[name] = value;
+  }
+  rmSync(tempRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+});
+
+async function recallHandler(env: Record<string, string> = ON) {
+  const tool = buildAllTools(env).find((t) => t.name === 'recall_search');
+  if (!tool) throw new Error(`recall_search is not registered with ${JSON.stringify(env)}`);
+  return tool.handler;
+}
+
+function writeTranscript(filePath: string, entries: unknown[]): void {
+  mkdirSync(dirname(filePath), { recursive: true });
+  writeFileSync(filePath, entries.map((entry) => JSON.stringify(entry)).join('\n') + '\n', 'utf-8');
+}
+
+function writeSessionLine(text: string): void {
+  writeTranscript(join(claudeDir, 'projects', encodeProjectPath(root), 'session-a.jsonl'), [{
+    sessionId: 'session-a',
+    cwd: root,
+    type: 'assistant',
+    timestamp: '2026-12-10T10:00:00.000Z',
+    message: { role: 'assistant', content: [{ type: 'text', text }] },
+  }]);
+}
+
+describe('recall_search: registration', () => {
+  it('is not registered without OMC_RECALL_SEARCH=1, or for any other value', () => {
+    for (const env of [{}, { OMC_RECALL_SEARCH: 'true' }, { OMC_RECALL_SEARCH: '0' }]) {
+      expect(buildAllTools(env).map((tool) => tool.name), JSON.stringify(env)).not.toContain('recall_search');
+    }
+  });
+
+  it('is registered with OMC_RECALL_SEARCH=1 in the recall category, and only OMC_DISABLE_TOOLS=recall hides it', () => {
+    const tools = buildAllTools(ON);
+    expect(tools.find((tool) => tool.name === 'recall_search')?.category).toBe('recall');
+    expect(getEnabledTools('recall', tools).map((tool) => tool.name)).not.toContain('recall_search');
+    expect(getEnabledTools('output', tools).map((tool) => tool.name)).toContain('recall_search');
+  });
+
+  it('reaches the in-process server and the public aggregate only with the switch', async () => {
+    const { vi } = await import('vitest');
+    vi.resetModules();
+    process.env.OMC_RECALL_SEARCH = '1';
+    try {
+      const server = await import('../mcp/omc-tools-server.js');
+      expect(server.omcToolNames).toContain('mcp__t__recall_search');
+      expect(server.getOmcToolNames({ includeRecall: false })).not.toContain('mcp__t__recall_search');
+      expect(server.getOmcToolNames()).toContain('mcp__t__recall_search');
+      const aggregate = await import('../tools/index.js');
+      expect(aggregate.allCustomTools.map((tool) => tool.name)).toContain('recall_search');
+    } finally {
+      delete process.env.OMC_RECALL_SEARCH;
+      vi.resetModules();
+    }
+    const offServer = await import('../mcp/omc-tools-server.js');
+    expect(offServer.omcToolNames).not.toContain('mcp__t__recall_search');
+  }, 60_000);
+});
+
+describe('recall_search: scopes over the real stores', () => {
+  it('answers one query from the notepad, the wiki and the session history, each hit labelled with its scope', async () => {
+    addWorkingMemoryEntry(root, 'deploy uses blue/green');
+    await wikiAddTool.handler({ title: 'deploy', content: 'Deploy with blue green rollout.', workingDirectory: root });
+    writeSessionLine('We picked the blue green deploy for the API.');
+
+    const reply = await (await recallHandler())({ query: QUERY, workingDirectory: root }) as Reply;
+    const text = replyText(reply);
+
+    expect(reply.isError).toBeUndefined();
+    for (const scope of ['notepad', 'wiki', 'sessions']) expect(text, scope).toContain(`scope=${scope} `);
+    expect(text).not.toContain('scope_errors');
+    expect(bytes(text)).toBeLessThanOrEqual(REPLY_MAX_BYTES);
+  });
+
+  it('keeps only the scopes named in scopes', async () => {
+    addWorkingMemoryEntry(root, 'deploy uses blue/green');
+    await wikiAddTool.handler({ title: 'deploy', content: 'Deploy with blue green rollout.', workingDirectory: root });
+
+    const { recallSearch } = await recall();
+    const result = await recallSearch({ query: QUERY, scopes: ['wiki'], workingDirectory: root });
+
+    expect(result.hits.length).toBeGreaterThan(0);
+    expect(result.hits.every((hit) => hit.scope === 'wiki')).toBe(true);
+    expect(result.scopeErrors).toEqual([]);
+  });
+
+  it('answers through the memory index with OMC_MEMORY_INDEX=1 and keeps the wiki label', async () => {
+    process.env.OMC_MEMORY_INDEX = '1';
+    await wikiAddTool.handler({ title: 'deploy', content: 'Deploy with blue green rollout.', workingDirectory: root });
+
+    const reply = await (await recallHandler())({ query: QUERY, scopes: ['wiki'], workingDirectory: root }) as Reply;
+
+    expect(reply.isError).toBeUndefined();
+    expect(replyText(reply)).toContain('scope=wiki ');
+  });
+});
+
+describe('recall_search: partial results', () => {
+  it('returns the other scopes and names the failed one when a reader throws', async () => {
+    const { recallSearch } = await recall();
+    const result = await recallSearch({ query: QUERY, workingDirectory: root }, {
+      readers: {
+        wiki: async () => { throw new Error('wiki index is damaged'); },
+        notepad: async () => [{ scope: 'notepad', ref: 'notepad', text: 'deploy uses blue green' }],
+      },
+    });
+
+    expect(result.scopeErrors).toEqual(['wiki']);
+    expect(result.hits.map((hit) => hit.scope)).toEqual(['notepad']);
+  });
+
+  it('gives the scope that runs past 3 s up as a scope error, and returns after about 3 s', async () => {
+    const { recallSearch } = await recall();
+    const started = Date.now();
+    const result = await recallSearch({ query: QUERY, workingDirectory: root }, {
+      readers: {
+        sessions: () => new Promise((resolve) => setTimeout(() => resolve([]), 5000)),
+        notepad: async () => [{ scope: 'notepad', ref: 'notepad', text: 'deploy uses blue green' }],
+      },
+    });
+    const elapsed = Date.now() - started;
+
+    expect(result.scopeErrors).toEqual(['sessions']);
+    expect(result.hits.map((hit) => hit.scope)).toEqual(['notepad']);
+    expect(elapsed).toBeGreaterThanOrEqual(2900);
+    expect(elapsed).toBeLessThan(4500);
+  }, 15_000);
+
+  it('reports the failed scope in the reply as scope_errors', async () => {
+    const { recallSearchReply } = await recall();
+    const reply = await recallSearchReply({ query: QUERY, workingDirectory: root }, {
+      readers: { wiki: async () => { throw new Error('boom'); } },
+    });
+    expect(replyText(reply)).toContain('scope_errors:["wiki"]');
+  });
+});
+
+describe('recall_search: ranking, threshold and de-duplication', () => {
+  it('keeps a hit only when it has at least half of the query words', async () => {
+    const { recallSearch } = await recall();
+    const result = await recallSearch({ query: QUERY, workingDirectory: root }, {
+      readers: {
+        notepad: async () => [
+          { scope: 'notepad', ref: 'notepad', text: 'deploy only here' },
+          { scope: 'notepad', ref: 'notepad', text: 'blue green rollout' },
+        ],
+      },
+    });
+    expect(result.hits.map((hit) => hit.text)).toEqual(['blue green rollout']);
+  });
+
+  it('keeps one hit for the same text found in two scopes, the one from the project scope', async () => {
+    const { recallSearch } = await recall();
+    const result = await recallSearch({ query: QUERY, workingDirectory: root }, {
+      readers: {
+        notepad: async () => [{ scope: 'notepad', ref: 'notepad', text: 'Deploy uses blue/green.' }],
+        sessions: async () => [{ scope: 'sessions', ref: 'session:a', text: 'deploy   uses BLUE/green.' }],
+      },
+    });
+    expect(result.hits.map((hit) => hit.scope)).toEqual(['notepad']);
+  });
+
+  it('lists project scopes before session history, whatever the score', async () => {
+    const { recallSearch } = await recall();
+    const result = await recallSearch({ query: QUERY, workingDirectory: root }, {
+      readers: {
+        sessions: async () => [{ scope: 'sessions', ref: 'session:a', text: 'blue green deploy blue green deploy' }],
+        wiki: async () => [{ scope: 'wiki', ref: 'wiki:deploy', text: 'blue green' }],
+      },
+    });
+    expect(result.hits.map((hit) => hit.scope)).toEqual(['wiki', 'sessions']);
+  });
+});
+
+describe('recall_search: the reply', () => {
+  it('returns the default five hits and at most limit hits, within 3 000 bytes', async () => {
+    const { recallSearchReply } = await recall();
+    const many = Array.from({ length: 10 }, (_, i) => ({
+      scope: 'notepad' as const,
+      ref: `notepad:${i}`,
+      text: `deploy blue green line ${i} ${'x'.repeat(1400)}`,
+    }));
+    const readers = { notepad: async () => many };
+
+    const defaults = replyText(await recallSearchReply({ query: QUERY, workingDirectory: root }, { readers }));
+    expect(defaults.match(/^\[\d+\] scope=/gm)?.length).toBe(5);
+    expect(bytes(defaults)).toBeLessThanOrEqual(REPLY_MAX_BYTES);
+
+    const ten = replyText(await recallSearchReply({ query: QUERY, limit: 10, workingDirectory: root }, { readers }));
+    expect(ten.match(/^\[\d+\] scope=/gm)?.length).toBe(10);
+    expect(bytes(ten)).toBeLessThanOrEqual(REPLY_MAX_BYTES);
+  });
+
+  it('refuses a query with no words in it', async () => {
+    const handler = await recallHandler();
+    const reply = await handler({ query: '!!!', workingDirectory: root }) as Reply;
+    expect(reply.isError).toBe(true);
+  });
+
+  it('refuses a limit above 10', async () => {
+    const handler = await recallHandler();
+    const reply = await handler({ query: QUERY, limit: 11, workingDirectory: root }) as Reply;
+    expect(reply.isError).toBe(true);
+  });
+});
