@@ -1,14 +1,21 @@
 'use strict';
 // Model call without the gateway, for work that runs inside OMC rather than inside a Claude Code session.
-// The Anthropic Messages request is sent to the profile's provider in the wire format of the tier
-// (models.<tier>.wireApi), with the profile's key, and the answer is returned as an Anthropic message.
-// Non-streaming only.
+// The Anthropic Messages request is sent to the profile's provider in the wire format of the model (wireApi), with the
+// profile's key, and the answer is returned as an Anthropic message. The model is a tier (opus, sonnet, haiku) or the name
+// of an extra model (profile.extraModels). Non-streaming only.
 
 const { readKey } = require('./settings.cjs');
 const wire = require('./wire.cjs');
 
-async function callModel(profile, tier, request, { env = process.env, fetchImpl = fetch } = {}) {
-  const entry = profile.models[tier] ?? profile.models.sonnet;
+const TIER_NAMES = ['opus', 'sonnet', 'haiku'];
+
+function entryOf(profile, ref) {
+  if (Object.prototype.hasOwnProperty.call(profile.extraModels ?? {}, ref)) return profile.extraModels[ref];
+  return TIER_NAMES.includes(ref) ? profile.models[ref] : profile.models.sonnet;
+}
+
+async function callModel(profile, ref, request, { env = process.env, fetchImpl = fetch } = {}) {
+  const entry = entryOf(profile, ref);
   const wireApi = entry.wireApi ?? 'anthropic';
   const keyResult = readKey(profile, env);
   if (keyResult.error) throw new Error(keyResult.error);

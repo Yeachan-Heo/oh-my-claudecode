@@ -67,6 +67,7 @@ const { ProfileError, accountsOf, loadProfile, stateDirOf, expandHome, LOOPBACK_
 const proxyState = require('./lib/proxy-state.cjs');
 const wire = require('./lib/wire.cjs');
 const routerLib = require('./lib/router.cjs');
+const vision = require('./lib/vision.cjs');
 const accountsLib = require('./lib/accounts.cjs');
 const { responseClass } = require('./lib/failure-class.cjs');
 const { FAILURE_CLASSES, ACCOUNT_REASONS } = require('./lib/vocab.cjs');
@@ -742,7 +743,10 @@ const wireErrorBody = (status, message) => ({
   error: { type: status >= 500 ? 'api_error' : status === 404 ? 'not_found_error' : 'invalid_request_error', message },
 });
 
-// --- wire translation (profile models with wireApi other than anthropic) ------------------------------
+// wire translation (profile models with wireApi other than anthropic) ------------------------------
+
+// The model entries of a profile as the wire translation reads them: the tiers and the extra models (lib/wire.cjs entriesOf).
+const routeModels = (profile) => ({ ...profile.models, extra: profile.extraModels });
 
 // The translation of one client request, or null when the request goes to the provider unchanged.
 function wireRoute(models, method, pathOnly, body, ids) {
@@ -1063,12 +1067,12 @@ function startServer(opts, auth, clientToken, onReady) {
     };
   };
   // The routes a pool request can take: the profile's own pool and, when set, the fallback profile's pool with its upstream.
-  const mainRoute = pool ? { pool, gateOf: accountGateOf(perAccount), upstream: opts.upstream, models: opts.profile.models } : null;
+  const mainRoute = pool ? { pool, gateOf: accountGateOf(perAccount), upstream: opts.upstream, models: routeModels(opts.profile) } : null;
   const fallbackRoute = fallback ? {
     pool: fallback.pool,
     gateOf: accountGateOf(fallback.profile.accountPool.maxConcurrencyPerAccount),
     upstream: fallback.upstream,
-    models: fallback.profile.models,
+    models: routeModels(fallback.profile),
     name: fallback.profile.name,
   } : null;
   // Sessions whose requests currently go to the fallback profile: the journal gets one row when a session starts going there.
@@ -1142,7 +1146,7 @@ function startServer(opts, auth, clientToken, onReady) {
     }
     return ids;
   };
-  const models = opts.profile ? opts.profile.models : null;
+  const models = opts.profile ? routeModels(opts.profile) : null;
 
   const allowedHosts = () => new Set([`127.0.0.1:${port}`, `localhost:${port}`, `[::1]:${port}`]);
 
@@ -1227,6 +1231,23 @@ function startServer(opts, auth, clientToken, onReady) {
           clientBody = routed.body;
           virtualModel = routed.from;
           counters.routes++;
+        }
+      }
+      // Image turns (router.visionModel or OMC_PROVIDER_VISION=1): the turn goes to the vision model, see lib/vision.cjs.
+      if (opts.profile && opts.profile.router.visionModel) {
+        let turn = null;
+        try {
+          turn = await vision.prepareTurn(clientBody, opts.profile);
+        } catch (error) {
+          if (!(error instanceof vision.VisionError)) throw error;
+          logger.line(`vision refused: status=${error.status}`);
+          status = error.status;
+          sendJson(res, error.status, wireErrorBody(error.status, error.message));
+          return;
+        }
+        if (turn !== null) {
+          clientBody = turn.body;
+          if (virtualModel === null) virtualModel = turn.virtualModel;
         }
       }
       // Per-request context: the path and method must travel with this request alone, because a
