@@ -34,6 +34,26 @@ const bigLog = () => {
 
 const bashResult = (stdout: string) => ({ stdout, stderr: 'warn: slow', interrupted: false, isImage: false });
 
+// `git status` with 20 modified and 20 untracked files: about 2.5 KB, so the generic compressor leaves it alone.
+const gitStatusOutput = () => {
+  const modified = Array.from({ length: 20 }, (_, i) => `\tmodified:   src/module${i % 4}/file-${i}.ts`);
+  const untracked = Array.from({ length: 20 }, (_, i) => `\tnotes/week-${i}.md`);
+  return [
+    'On branch main',
+    '',
+    'Changes not staged for commit:',
+    '  (use "git add <file>..." to update what will be committed)',
+    ...modified,
+    '',
+    'Untracked files:',
+    '  (use "git add <file>..." to include in what will be committed)',
+    ...untracked,
+    '',
+    'no changes added to commit (use "git add" and/or "git commit -a")',
+    '',
+  ].join('\n');
+};
+
 let stateDir = '';
 let home = '';
 let stateRoot = '';
@@ -153,6 +173,34 @@ describe('composeToolOutput: the replacement of a Bash result', () => {
   });
 });
 
+describe('composeToolOutput: the command filter of a Bash result', () => {
+  it('cuts a git status result with its filter and names the filter in the saving', () => {
+    const data = { tool_name: 'Bash', session_id: 'sess-filter', tool_input: { command: 'git status' }, tool_response: bashResult(gitStatusOutput()) };
+    const out = compressed(data, { OMC_COMPRESS_OUTPUT: '1' });
+
+    expect(out.updatedToolOutput.stdout).toContain('modified (20):');
+    expect(out.updatedToolOutput.stdout).toContain('kind=filter');
+    expect(out.updatedToolOutput.stdout).toContain('[omc-compressed: ');
+    expect(out.savings).toEqual([expect.objectContaining({ tool: 'Bash', kind: 'filter', rule: 'git-status', shadow: false })]);
+  });
+
+  it('keeps a piped git status as it is, because the filter is not chosen for it', () => {
+    const data = { tool_name: 'Bash', session_id: 'sess-piped', tool_input: { command: 'git status | tail -3' }, tool_response: bashResult(gitStatusOutput()) };
+    const out = compressed(data, { OMC_COMPRESS_OUTPUT: '1' });
+
+    expect(out.updatedToolOutput).toBeUndefined();
+    expect(out.savings).toEqual([]);
+  });
+
+  it('counts the filter saving in shadow mode without a replacement', () => {
+    const data = { tool_name: 'Bash', session_id: 'sess-filter-shadow', tool_input: { command: 'git status' }, tool_response: bashResult(gitStatusOutput()) };
+    const out = compressed(data, { OMC_COMPRESS_OUTPUT: 'shadow' });
+
+    expect(out.updatedToolOutput).toBeUndefined();
+    expect(out.savings).toEqual([expect.objectContaining({ kind: 'filter', rule: 'git-status', shadow: true })]);
+  });
+});
+
 describe('composeToolOutput: the other default tools and OMC_COMPRESS_TOOLS', () => {
   it('cuts a string result of WebFetch, Grep and Glob', () => {
     for (const tool_name of ['WebFetch', 'Grep', 'Glob']) {
@@ -183,6 +231,13 @@ describe('the hook process', () => {
     expect(rows.filter((row) => row.session === 'hook-shadow')).toHaveLength(1);
     expect(rows.at(-1)).toMatchObject({ session: 'hook-shadow', agent: 'a1', tool: 'Bash', kind: 'log', rule: null, shadow: true });
     expect(typeof rows.at(-1).ts).toBe('string');
+  });
+
+  it('writes the filter id as the rule of the saving row', () => {
+    runHook({ tool_name: 'Bash', session_id: 'hook-rule', tool_input: { command: 'git status' }, tool_response: bashResult(gitStatusOutput()) }, { OMC_COMPRESS_OUTPUT: 'shadow' });
+
+    const rows = readFileSync(savingsPath(), 'utf8').trim().split('\n').map((line) => JSON.parse(line));
+    expect(rows.filter((row) => row.session === 'hook-rule')).toEqual([expect.objectContaining({ kind: 'filter', rule: 'git-status' })]);
   });
 
   it('replaces stdout with the switch on and writes no row when the switch is off', () => {
