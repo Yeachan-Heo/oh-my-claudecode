@@ -11,6 +11,7 @@ import { afterAll, describe, expect, it } from 'vitest';
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const KEYWORD_SCRIPT = join(REPO_ROOT, 'scripts', 'keyword-detector.mjs');
 const RULES_SCRIPT = join(REPO_ROOT, 'scripts', 'post-tool-rules-injector.mjs');
+const SKILL_SCRIPT = join(REPO_ROOT, 'scripts', 'skill-injector.mjs');
 const HELPER_URL = pathToFileURL(join(REPO_ROOT, 'scripts', 'lib', 'hook-context-dedup.mjs')).href;
 const NODE = process.execPath;
 const HOMES: string[] = [];
@@ -142,6 +143,43 @@ describe('keyword-detector context dedup', () => {
     const { out, ms } = runHook(KEYWORD_SCRIPT, wikiInput(transcript), { OMC_CONTEXT_DEDUP: '1' });
     expect(out.hookSpecificOutput?.additionalContext).toBe(block);
     expect(ms).toBeLessThan(30000);
+  });
+});
+
+describe('skill-injector context dedup', () => {
+  // One project for the whole describe: the descriptor carries the skill file's absolute path.
+  const cwd = tempDir('dedup-skill-');
+  mkdirSync(join(cwd, '.omc', 'skills'), { recursive: true });
+  writeFileSync(join(cwd, '.omc', 'skills', 'release-notes.md'),
+    '---\nname: Release Notes\ntriggers:\n  - release notes\n---\nWrite concise release notes.');
+
+  function skillInput(transcriptPath?: string) {
+    return {
+      hook_event_name: 'UserPromptSubmit',
+      session_id: 'skill-dedup',
+      cwd,
+      prompt: 'Please prepare release notes.',
+      ...(transcriptPath ? { transcript_path: transcriptPath } : {}),
+    };
+  }
+
+  const skillBlock = (() => {
+    const { out } = runHook(SKILL_SCRIPT, skillInput());
+    const text = out.hookSpecificOutput?.additionalContext;
+    if (!text?.includes('### Release Notes (project)')) throw new Error('skill injector did not emit the learned skill');
+    return text;
+  })();
+
+  it('suppresses learned skill context that the transcript already holds', () => {
+    const transcript = writeTranscript('skill-same.jsonl', attachment(skillBlock));
+    const { out } = runHook(SKILL_SCRIPT, skillInput(transcript), { OMC_CONTEXT_DEDUP: '1' });
+    expect(out).toEqual(SUPPRESSED);
+  });
+
+  it('injects learned skill context again after a compact_boundary', () => {
+    const transcript = writeTranscript('skill-boundary.jsonl', attachment(skillBlock) + boundary);
+    const { out } = runHook(SKILL_SCRIPT, skillInput(transcript), { OMC_CONTEXT_DEDUP: '1' });
+    expect(out.hookSpecificOutput?.additionalContext).toBe(skillBlock);
   });
 });
 
