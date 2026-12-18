@@ -95,12 +95,12 @@ try {
   const fixtures = JSON.parse(readFileSync(process.env.FAKE_GH_FIXTURES, 'utf8'));
   const endpoint = process.argv[3];
   if (process.argv[2] !== 'api' || !Object.prototype.hasOwnProperty.call(fixtures, endpoint)) {
-    process.stderr.write('gh: not found: ' + process.argv.slice(2).join(' ') + '\n');
+    process.stderr.write('gh: not found: ' + process.argv.slice(2).join(' ') + '\\n');
     process.exit(1);
   }
   process.stdout.write(JSON.stringify(fixtures[endpoint]));
 } catch (error) {
-  process.stderr.write('fake gh: ' + String(error && error.stack) + '\n');
+  process.stderr.write('fake gh: ' + String(error && error.stack) + '\\n');
   process.exit(1);
 }
 `;
