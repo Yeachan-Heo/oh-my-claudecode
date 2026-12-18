@@ -438,12 +438,16 @@ export function buildLaunchArgs(agentType: CliAgentType, config: WorkerLaunchCon
 export function buildWorkerArgv(agentType: CliAgentType, config: WorkerLaunchConfig): string[] {
   validateTeamName(config.teamName);
   const contract = getContract(agentType);
+  // A custom provider's binary is trusted only through the same PATH check as the
+  // launch preflight: a binary that resolves to /tmp, /var/tmp or /dev/shm is refused.
   const binary = config.resolvedBinaryPath
     ? (() => {
         validateBinaryRef(config.resolvedBinaryPath);
         return config.resolvedBinaryPath;
       })()
-    : resolveBinaryPath(contract.binary);
+    : isBuiltinAgentType(agentType)
+      ? resolveBinaryPath(contract.binary)
+      : resolveCliBinaryPath(contract.binary);
   const args = buildLaunchArgs(agentType, config);
   return [binary, ...args];
 }
