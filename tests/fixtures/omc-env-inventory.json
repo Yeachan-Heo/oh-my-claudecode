@@ -254,6 +254,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_JEV_CHECKPOINT",
+      "class": "public"
+    },
+    {
       "name": "OMC_JEV_ENDPOINT",
       "class": "public"
     },
