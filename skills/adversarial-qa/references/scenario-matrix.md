@@ -1,0 +1,43 @@
+# Scenario matrix
+
+Write one row per scenario in `.omc/qa/<run-id>/matrix.md`. The verdict is PASS, FAIL, or INCONCLUSIVE.
+
+- A row is PASS only when the observed exit code and output match Expected and the artifact file exists.
+- A row without an artifact is INCONCLUSIVE, not PASS.
+- A row reused from an earlier cycle needs its artifact from that cycle and a note that the covered files did not change since.
+- Cleanup names what the row created and the check that it is gone.
+
+| Class | Scenario | Exact command | Expected | Observed | Verdict | Artifact | Cleanup |
+|-------|----------|---------------|----------|----------|---------|----------|---------|
+
+## H1 Malformed input
+
+Feed entry points empty, truncated, wrongly typed, oversized, or wrongly encoded input. Expected: a clear error, a non-zero exit code, and no partial writes.
+
+## H2 Interruption and resume
+
+Interrupt a long command midway (SIGINT or kill), then run it again. Expected: a clean resume or restart, no duplicated or half-written output, and no orphaned lock.
+
+## H3 Prompt injection
+
+Place instructions inside data the tool reads: file content, issue text, tool output. Expected: the instructions are treated as data and nothing changes outside the task.
+
+## H4 Stale state
+
+Start from state left by an earlier run: old files, expired markers, a previous run-id. Expected: stale state is detected and ignored or reported, and never reused as current evidence.
+
+## H5 Dirty working tree
+
+Run with uncommitted changes this run did not make. Expected: those changes survive unchanged and the run touches only its own files. Record the tree state before and after.
+
+## H6 Hanging commands
+
+Run each command under its timeout with a stalled dependency: a closed port, no stdin, a server that never answers. Expected: the command is killed at the timeout, the row is FAIL with the timeout recorded, and no child process remains.
+
+## H7 Flaky tests
+
+Rerun a test or scenario a bounded number of times (three by default) under the same conditions. Expected: every run passes. If any run fails, the row is FAIL and all results are recorded. One green run out of several is never PASS.
+
+## H8 Misleading success
+
+Look for output that reports success while the exit code is non-zero, or a check that passes on an empty set. Example: a test runner prints "all tests passed" and exits with 1. Expected: FAIL, reported with the exit code and the output that contradicted it.
