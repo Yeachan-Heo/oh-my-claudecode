@@ -218,14 +218,17 @@ export type SyntaxErrorResult =
   | Exclude<EnclosingResult, { status: 'ok' }>;
 
 /**
- * The ERROR nodes under `root`, in document order. The tree is walked and each kind is compared by name, because a
- * kind rule did not match ERROR nodes here.
+ * The parse errors under `root`, in document order: the ERROR nodes, and the MISSING tokens the parser inserts while it
+ * recovers, which are nodes of zero width. The tree is walked and kinds are compared by name, because a kind rule did not
+ * match ERROR nodes here. The root is never a missing token: an empty file is a zero-width root and parses cleanly.
  */
 function errorNodesOf(root: SgNode): SgNode[] {
   const found: SgNode[] = [];
   const stack: SgNode[] = [root];
   for (let node = stack.pop(); node !== undefined; node = stack.pop()) {
-    if (node.kind() === 'ERROR') found.push(node);
+    const range = node.range();
+    const missing = node.parent() !== null && range.start.index === range.end.index;
+    if (node.kind() === 'ERROR' || missing) found.push(node);
     stack.push(...node.children());
   }
   return found.sort((a, b) => a.range().start.index - b.range().start.index);
