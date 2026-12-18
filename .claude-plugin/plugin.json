@@ -106,6 +106,7 @@
     "./skills/visual-verdict/",
     "./skills/what-did-i-get-done/",
     "./skills/why/",
+    "./skills/web-dogfood/",
     "./skills/wiki/"
   ],
   "mcpServers": "./.mcp.json",
