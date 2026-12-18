@@ -71,3 +71,18 @@ export function scanProjectFiles(directory: string, limit?: number): string[];
  * <omcRoot>/state/sessions/<sessionId>/work-context-seen.json when the session id is valid.
  */
 export function workContextNoteFor(omcRoot: string, sessionId: string | undefined, result: WorkContextResult): string;
+
+/** A stage hint: the skill that fits the stage of a plain prompt, and its one-line note of at most 160 bytes. */
+export interface StageSuggestion {
+  skill: string;
+  note: string;
+}
+
+/** The skill that fits the stage of a plain prompt in the given work context, or null when no rule matches. */
+export function suggestStageSkill(input: { prompt?: string; context: WorkContext }): StageSuggestion | null;
+
+/**
+ * The stage hint with its trailing blank line, or '' when none is due. Each skill is hinted once per state file, so once
+ * per session when statePath is the session's stage-hints state file. A read or write error gives ''.
+ */
+export function stageHintNoteFor(statePath: string, input: { prompt?: string; context: WorkContext }): string;
