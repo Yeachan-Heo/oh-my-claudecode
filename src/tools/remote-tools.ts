@@ -6,11 +6,12 @@
 
 import { spawn } from 'child_process';
 import { randomUUID } from 'crypto';
-import { appendFileSync, mkdirSync } from 'fs';
+import { appendFileSync, mkdirSync, readFileSync } from 'fs';
 import { join } from 'path';
 import { z } from 'zod';
 import { loadSshHosts, sshTargetArgs, type SshHost } from '../lib/ssh-hosts.js';
 import { validateWorkingDirectory } from '../lib/worktree-paths.js';
+import { remoteRoot } from '../../scripts/lib/remote-runs.mjs';
 import { capToolText, frameUntrusted } from './tool-output.js';
 import type { ToolDefinition } from './types.js';
 
@@ -20,9 +21,11 @@ const DEFAULT_TIMEOUT_S = 600;
 /** Exit status of ssh itself for a connection or authentication failure. */
 const SSH_CONNECT_FAILED = 255;
 const PERMISSION_MODES = ['plan', 'default', 'acceptEdits', 'bypassPermissions'] as const;
+const POOL_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
+const STATUS_TIMEOUT_MS = 10_000;
 
 const REMOTE_TASK_DESCRIPTION = [
-  'Runs one task on another host that runs OMC, through ssh. Pass a name from the ssh registry.',
+  'Runs one task on another host that runs OMC, through ssh. Pass a name from the ssh registry, or a pool name: the first pool member with a free run slot runs it.',
   'The remote host decides: only its trusted workspaces run, and its permission ceiling can lower permission_mode.',
   'A host with no free run slot is an error, never a local run.',
   'The reply is the remote result, capped at 8000 bytes. The full event stream is in .omc/state/remote/<id>.jsonl.',
@@ -127,14 +130,82 @@ function detail(name: string, text: string): string {
   return text.trim() === '' ? '' : `\n${frameUntrusted(capToolText(text.trim(), DETAIL_CAP_BYTES), { tool: 'remote_task', source: name })}`;
 }
 
+/**
+ * Pools of registry host names from remote-pools.json in the OMC config root: { "pool": ["host", ...] }. A pool name
+ * is never a host name; a name that is both is the host.
+ */
+function loadPools(): Map<string, string[]> {
+  const pools = new Map<string, string[]>();
+  let data: unknown;
+  try {
+    data = JSON.parse(readFileSync(join(remoteRoot(), 'remote-pools.json'), 'utf8'));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+      console.error(`remote pools ignored: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    return pools;
+  }
+  if (typeof data !== 'object' || data === null || Array.isArray(data)) {
+    console.error('remote pools ignored: remote-pools.json must be a JSON object of pool names to host names');
+    return pools;
+  }
+  for (const [name, members] of Object.entries(data as Record<string, unknown>)) {
+    if (!POOL_PATTERN.test(name) || !Array.isArray(members) || members.length === 0 || !members.every((member) => typeof member === 'string')) {
+      console.error(`remote pool "${name}" skipped: it needs a valid name and a non-empty list of host names`);
+      continue;
+    }
+    pools.set(name, members as string[]);
+  }
+  return pools;
+}
+
+/** Whether the host's remote runner reports a free run slot. An unreachable host has none. */
+async function hasFreeSlot(host: SshHost): Promise<boolean> {
+  let free = 0;
+  await exchange(host, { op: 'status' }, STATUS_TIMEOUT_MS, (event) => {
+    if (event.event === 'status' && typeof event.free === 'number') free = event.free;
+    return event.event === 'status' || event.event === 'error';
+  });
+  return free > 0;
+}
+
+/**
+ * The host a name stands for: a registry host as it is, or the first member of a pool that has a free run slot. Pool
+ * members are checked in the order of remote-pools.json; a pool with no free slot is an error, never a local run.
+ */
+async function pickHost(name: string, hosts: SshHost[]): Promise<{ host: SshHost } | { error: ToolResult }> {
+  const direct = hosts.find((candidate) => candidate.name === name);
+  if (direct !== undefined) return { host: direct };
+  const pools = loadPools();
+  const names = pools.get(name);
+  if (names === undefined) {
+    const registered = hosts.map((candidate) => candidate.name);
+    return {
+      error: toolError(
+        `Unknown host "${name}". Registered hosts: ${registered.join(', ') || 'none'}. Pools: ${[...pools.keys()].join(', ') || 'none'}.`,
+      ),
+    };
+  }
+  for (const member of names) {
+    const host = hosts.find((candidate) => candidate.name === member);
+    if (host === undefined) {
+      console.error(`remote pool "${name}": "${member}" is not a registered host, skipped`);
+      continue;
+    }
+    if (await hasFreeSlot(host)) return { host };
+  }
+  return { error: toolError(`remote_pool_full: no host of pool "${name}" has a free run slot.`) };
+}
+
 async function remoteTaskHandler(args: unknown): Promise<ToolResult> {
   const parsed = remoteTaskInput.safeParse(args);
   if (!parsed.success) {
     return toolError(`Invalid arguments: ${parsed.error.issues.map((issue) => issue.message).join('; ')}`);
   }
   const { host: name, workspace, task, model, permission_mode: permissionMode, timeout = DEFAULT_TIMEOUT_S } = parsed.data;
-  const host = loadSshHosts().find((candidate) => candidate.name === name);
-  if (host === undefined) return toolError(`Unknown host "${name}". Use a name from the ssh registry (omc ssh list).`);
+  const picked = await pickHost(name, loadSshHosts());
+  if ('error' in picked) return picked.error;
+  const host = picked.host;
 
   const id = randomUUID();
   let logPath: string;
