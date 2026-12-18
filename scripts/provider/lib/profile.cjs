@@ -522,6 +522,11 @@ function accountsOf(profile) {
   return profile.accounts;
 }
 
+// True when the profile has a subscription account (type oauth-token): its token must never be copied into a settings file.
+function hasSubscriptionAccount(profile) {
+  return accountsOf(profile).some((entry) => entry.type === 'oauth-token');
+}
+
 // Test-only pair: a loopback base URL (OMC_PROVIDER_BASE_URL) is accepted only together with
 // OMC_PROVIDER_API_KEY_FILE, so a forgotten test variable cannot send a real key to a foreign address.
 function testBaseUrl(env = process.env) {
@@ -571,6 +576,7 @@ module.exports = {
   GUARD_BLOCKED,
   loadProfile,
   accountsOf,
+  hasSubscriptionAccount,
   profilesFilePath,
   stateDirOf,
   statePath,

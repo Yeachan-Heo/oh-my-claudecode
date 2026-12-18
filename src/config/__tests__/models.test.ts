@@ -715,3 +715,54 @@ describe('OMC_ALLOW_LOOPBACK_PROXY_PORT', () => {
     expect(guardLines()).toHaveLength(2);
   });
 });
+
+// ---------------------------------------------------------------------------
+// OMC_ACCOUNT_POOL: the loopback gateway of the account pool counts as Anthropic
+// ---------------------------------------------------------------------------
+describe('OMC_ACCOUNT_POOL gateway detection', () => {
+  const KEYS = [...ALL_KEYS, 'OMC_ALLOW_LOOPBACK_PROXY_PORT', 'OMC_ACCOUNT_POOL'] as const;
+  const PORT = '33177';
+  let saved: Record<string, string | undefined>;
+  let errors: ReturnType<typeof vi.spyOn>;
+
+  beforeEach(() => {
+    saved = saveAndClear(KEYS);
+    process.env.ANTHROPIC_BASE_URL = `http://127.0.0.1:${PORT}`;
+    process.env.OMC_ALLOW_LOOPBACK_PROXY_PORT = PORT;
+    errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+  });
+  afterEach(() => {
+    errors.mockRestore();
+    restore(saved);
+  });
+
+  const guardLines = () => errors.mock.calls.filter((call: unknown[]) => String(call[0]).includes('[SSRF Guard]'));
+
+  it('the gateway on the marked port is not a non-Claude provider, nothing forces inherit, no stderr line', () => {
+    process.env.OMC_ACCOUNT_POOL = 'anthropic';
+    expect(isNonClaudeProvider()).toBe(false);
+    expect(shouldAutoForceInherit()).toBe(false);
+    expect(guardLines()).toHaveLength(0);
+  });
+
+  it('without the marker the same gateway is a non-Claude provider', () => {
+    expect(isNonClaudeProvider()).toBe(true);
+    expect(shouldAutoForceInherit()).toBe(true);
+  });
+
+  it.each([
+    ['another marker value', { OMC_ACCOUNT_POOL: 'other' }, `http://127.0.0.1:${PORT}`],
+    ['the marker without the port variable', { OMC_ACCOUNT_POOL: 'anthropic', OMC_ALLOW_LOOPBACK_PROXY_PORT: undefined }, `http://127.0.0.1:${PORT}`],
+    ['another port than the variable', { OMC_ACCOUNT_POOL: 'anthropic' }, 'http://127.0.0.1:33178'],
+    ['localhost instead of 127.0.0.1', { OMC_ACCOUNT_POOL: 'anthropic' }, `http://localhost:${PORT}`],
+    ['https on the same port', { OMC_ACCOUNT_POOL: 'anthropic' }, `https://127.0.0.1:${PORT}`],
+  ])('is still a non-Claude provider with %s', (_label, extra, base) => {
+    for (const [name, value] of Object.entries(extra)) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+    process.env.ANTHROPIC_BASE_URL = base;
+    expect(isNonClaudeProvider()).toBe(true);
+    expect(shouldAutoForceInherit()).toBe(true);
+  });
+});
