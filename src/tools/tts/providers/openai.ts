@@ -1,6 +1,7 @@
 /**
  * OpenAI-compatible speech: POST <base>/audio/speech with { model, input, response_format, voice? }, the reply is the
- * audio itself. The request shape follows the OpenAI speech API; compatible endpoints accept the same body.
+ * audio itself. The request shape follows the openai-speech adapter of oh-my-pi (packages/ai/src/speech/openai-speech.ts,
+ * MIT licence); compatible endpoints accept the same body.
  */
 
 import { postForAudio } from '../http.js';
@@ -13,11 +14,7 @@ export interface OpenAiSpeechRequest {
   voice?: string;
 }
 
-export function synthesizeOpenAi(
-  config: OpenAiSpeechConfig,
-  request: OpenAiSpeechRequest,
-  signal: AbortSignal,
-): Promise<Buffer> {
+export function synthesizeOpenAi(config: OpenAiSpeechConfig, request: OpenAiSpeechRequest): Promise<Buffer> {
   const body = {
     model: config.model,
     input: request.text,
@@ -28,7 +25,6 @@ export function synthesizeOpenAi(
     `${config.baseUrl}/audio/speech`,
     { accept: 'audio/*', authorization: `Bearer ${config.apiKey}` },
     body,
-    signal,
     'OpenAI-compatible speech request',
     config.apiKey,
   );

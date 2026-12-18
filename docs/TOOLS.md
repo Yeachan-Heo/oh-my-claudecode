@@ -920,21 +920,31 @@ The options `output_format`, `quality`, `background`, `complexity`, `count`, `ou
 
 ## TTS
 
-Speech audio for a text, written to a file in the project. It is registered only when the `tts` group is named in `OMC_ENABLE_TOOLS` (see [Enabling Tool Groups](#enabling-tool-groups)). It needs `OMC_TTS_API_KEY` and `OMC_TTS_MODEL`: without them, the call returns an error that names the variable. Calls are refused when `disableExternalLLM` is set in the security configuration.
+Speech audio for a text, written to a file in the project. It is registered only when the `tts` group is named in `OMC_ENABLE_TOOLS` (see [Enabling Tool Groups](#enabling-tool-groups)). The providers are tried in the order of `OMC_TTS_CHAIN`. Calls are refused for the cloud providers when `disableExternalLLM` is set in the security configuration; the local engine still runs.
 
 ### Environment Variables
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `OMC_TTS_API_KEY` | none (required) | Key of the OpenAI-compatible speech endpoint. Masked in error text. |
-| `OMC_TTS_MODEL` | none (required) | Speech model id of the endpoint. |
-| `OMC_TTS_BASE_URL` | `https://api.openai.com/v1` | Base URL of the endpoint. `https://` for any host; `http://` only for `localhost`, `127.0.0.1` or `::1`. |
+| `OMC_TTS_CHAIN` | `openai,xai,local` | Providers in the order they are tried: `openai`, `xai`, `local`. For an MP3 request the cloud providers go before `local`; for WAV the order is kept. |
+| `OMC_TTS_API_KEY` | none | Key of the OpenAI-compatible speech endpoint (`openai`). Masked in error text. |
+| `OMC_TTS_MODEL` | none | Speech model id of the OpenAI-compatible endpoint. |
+| `OMC_TTS_BASE_URL` | `https://api.openai.com/v1` | Base URL of the OpenAI-compatible endpoint. `https://` for any host; `http://` only for `localhost`, `127.0.0.1` or `::1`. |
+| `XAI_API_KEY` | none | Key of xAI speech (`xai`, `https://api.x.ai/v1`). Masked in error text. |
+
+A candidate whose setting is missing is skipped without a request and the reason is named in the reply. The `local` candidate uses the voice engine of the voice module: `OMC_VOICE_TTS_CMD`, or the platform engine (`say` on macOS, `espeak-ng` on Linux). It always writes WAV.
 
 ### Tools
 
 #### `tts`
 
-Speaks `text` (1 to 15000 characters) with the OpenAI-compatible endpoint (`POST <base>/audio/speech`). `output_path` is resolved from the project root: a `.wav` suffix in any letter case requests WAV, any other suffix requests MP3. The output directory must exist inside the project, and a symbolic link at the file name is refused. The file is written with mode `0600`, and the reply names its path and size. The audio itself does not go into the model context. Each request has a 60 second limit, and a reply over 32 MB is refused. An HTTP error text is masked and cut to 300 characters.
+Speaks `text` (1 to 15000 characters). `output_path` is resolved from the project root: a `.wav` suffix in any letter case requests WAV, any other suffix requests MP3. The output directory must exist inside the project, and a symbolic link at the file name is refused. The file is written with mode `0600`, and the reply names its path, its size and every candidate tried.
+
+- `openai`: `POST <base>/audio/speech` with the model, the text, the format and `voice_id` when it is given. It does not take `sample_rate` or `bit_rate`, so it is skipped when either is set.
+- `xai`: `POST https://api.x.ai/v1/tts` with the text, `voice_id` (default `eve`) and `language` (default `auto`). `output_format` is sent only for WAV or for a sample rate or MP3 bit rate that is not the default.
+- `local`: the voice engine writes a WAV file. For an MP3 request the file is named after the request with the `.wav` suffix, and the reply says so. The engine's own voice is used; `voice_id`, `language`, `sample_rate` and `bit_rate` are not passed to it.
+
+Each request has a 60 second limit, and a reply over 32 MB is refused. An HTTP error text is masked and cut to 300 characters. A failing `local` engine ends the chain with the call's error.
 
 ## Enabling Tool Groups
 

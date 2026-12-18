@@ -13,7 +13,20 @@ export const ttsShape = {
     .string()
     .min(1)
     .describe('Destination file, relative to the project root. A .wav suffix in any letter case requests WAV; any other suffix requests MP3'),
-  voice_id: z.string().min(1).optional().describe('Voice id of the speech provider'),
+  voice_id: z.string().min(1).optional().describe('Voice id of the cloud provider; the local engine uses its own voice'),
+  language: z.string().min(1).optional().describe('Speech language for xai; omitted sends auto'),
+  sample_rate: z
+    .number()
+    .int()
+    .positive()
+    .optional()
+    .describe('Sample rate in Hz. xai honours it; openai is skipped; the local engine ignores it'),
+  bit_rate: z
+    .number()
+    .int()
+    .positive()
+    .optional()
+    .describe('MP3 bit rate in bit/s. xai honours it; openai is skipped; the local engine ignores it'),
 };
 
 export const ttsInput = z.object(ttsShape);
