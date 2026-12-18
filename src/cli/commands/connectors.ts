@@ -8,13 +8,20 @@
  */
 
 import { Command } from 'commander';
-import { existsSync, readFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { atomicWriteFileSync } from '../../lib/atomic-write.js';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
 import { runAgentReachDoctor } from '../../connectors/agent-reach.js';
 import { githubMaturityScore, KNOWN_ROUTES, routeBoundary, routeGate, type Boundary } from '../../connectors/routes.js';
 import { renderOpsBrief } from '../../connectors/brief.js';
+import {
+  consentMismatch,
+  parseConsent,
+  parsePublishDraft,
+  type PublishConsent,
+  type PublishDraft,
+} from '../../connectors/publish-gate.js';
 import { appendEvidenceCards, readEvidenceCards, type EvidenceCard } from '../../connectors/evidence-card.js';
 import {
   commentsSince,
@@ -194,6 +201,61 @@ export async function brief(options: { date?: string; env?: NodeJS.ProcessEnv })
   }
 }
 
+function readJsonFile(path: string): unknown {
+  try {
+    return JSON.parse(readFileSync(path, 'utf8'));
+  } catch (error) {
+    if (error instanceof SyntaxError) throw new Error(`${path} is not valid JSON`);
+    throw error;
+  }
+}
+
+/**
+ * Records an owner consent and the draft in the audit log, when the consent scope covers the draft's channel and account.
+ * Without a consent file nothing is recorded. OMC does not publish; the user or the channel tool does.
+ */
+export async function publishGate(options: {
+  draftPath: string;
+  consentPath?: string;
+  env?: NodeJS.ProcessEnv;
+}): Promise<CommandResult> {
+  const env = options.env ?? process.env;
+  const off = switchOffResult(env);
+  if (off) return off;
+  const root = connectorsRoot(env);
+  const consentFile = options.consentPath ?? join(root, 'consent.json');
+  let draft: PublishDraft;
+  try {
+    draft = parsePublishDraft(readJsonFile(options.draftPath));
+  } catch (error) {
+    return fail(error instanceof Error ? error.message : String(error));
+  }
+  if (!existsSync(consentFile)) return fail(`no owner consent file at ${consentFile}: publication is refused`);
+  let consent: PublishConsent;
+  try {
+    consent = parseConsent(readJsonFile(consentFile));
+  } catch (error) {
+    return fail(error instanceof Error ? error.message : String(error));
+  }
+  const mismatch = consentMismatch(draft, consent);
+  if (mismatch) return fail(`${mismatch}: publication is refused`);
+  const entry = {
+    at: new Date().toISOString(),
+    channel: draft.channel,
+    account: draft.account,
+    body: draft.body,
+    sources: draft.sources,
+    stop_conditions: draft.stop_conditions,
+    consent_scope: consent.scope,
+    consent_approved_at: consent.approved_at,
+    result: 'recorded',
+  };
+  mkdirSync(root, { recursive: true, mode: 0o700 });
+  const audit = join(root, 'audit.jsonl');
+  appendFileSync(audit, `${JSON.stringify(entry)}\n`, { mode: 0o600 });
+  return ok(`Recorded consent and audit entry in ${audit}. OMC does not publish; the user or the channel tool does.\n`);
+}
+
 export interface SourceMapRoute {
   channel: string;
   boundary: Boundary;
@@ -281,6 +343,13 @@ export function connectorsCommand(): Command {
     .requiredOption('--query <query>', 'Search query')
     .option('--json', 'Output as JSON')
     .action(async (options: { query: string; json?: boolean }) => print(await sourceMap(options)));
+  cmd
+    .command('publish-gate <draft>')
+    .description('Check an owner consent for the draft and record the consent and draft in the audit log')
+    .option('--consent <path>', 'Consent file (default: connectors/consent.json under the OMC state root)')
+    .action(async (draft: string, options: { consent?: string }) =>
+      print(await publishGate({ draftPath: draft, consentPath: options.consent })),
+    );
   cmd
     .command('brief')
     .description('Markdown ops brief of one day of evidence cards (default: today, UTC)')
