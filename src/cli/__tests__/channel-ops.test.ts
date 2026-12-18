@@ -65,10 +65,11 @@ describe('omc channel dead-letters', () => {
     const log = vi.spyOn(console, 'log').mockImplementation(() => {});
 
     await channelCommand().parseAsync(['dead-letters', 'resubmit', String(first)], { from: 'user' });
-    expect(process.exitCode).toBe(0);
+    expect(process.exitCode ?? 0).toBe(0);
 
     await channelCommand().parseAsync(['dead-letters', 'list', '--json'], { from: 'user' });
-    const rows = JSON.parse(String(log.mock.calls.at(-1)?.[0])) as Array<{ id: number }>;
+    const last = log.mock.calls[log.mock.calls.length - 1];
+    const rows = JSON.parse(String(last[0])) as Array<{ id: number }>;
     expect(rows.map((row) => row.id)).toEqual([second]);
   });
 
