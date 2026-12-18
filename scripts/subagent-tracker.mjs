@@ -1,6 +1,10 @@
 #!/usr/bin/env node
 /* global process, console, setTimeout, clearTimeout */
+import { createRequire } from 'module';
+import { join } from 'path';
+const require = createRequire(import.meta.url);
 import { readStdin } from './lib/stdin.mjs';
+const { roleOf, writeAgentRole } = require('./provider/lib/agent-role.cjs');
 
 function shouldSkipSubagentTracker(action) {
   if (process.env.DISABLE_OMC === '1' || process.env.DISABLE_OMC === 'true') {
@@ -27,6 +31,17 @@ const agentPoolEnabled = () => String(process.env.OMC_JEV_POOL ?? '').trim() ===
 // 0.5 s for it there.
 const AGENT_POOL_STEP_LIMIT_MS = 1000;
 let agentPoolStepTimedOut = false;
+
+// A provider session names its state directory in OMC_PROVIDER_STATE_DIR; there the account pool reads the role of each subagent
+// from the file written here. Outside a provider session the variable is unset and nothing is written. A failure is not an error
+// of the hook: the subagent then takes the account of its session.
+function recordAgentRole(data) {
+  const stateDir = process.env.OMC_PROVIDER_STATE_DIR;
+  if (!stateDir) return;
+  try {
+    writeAgentRole(join(stateDir, 'accounts'), data?.session_id, data?.agent_id, roleOf(data?.agent_type));
+  } catch { /* fail-open */ }
+}
 
 async function runAgentPool(data) {
   if (!agentPoolEnabled()) return;
@@ -56,8 +71,12 @@ async function main() {
   const action = process.argv[2]; // 'start' or 'stop'
 
   if (shouldSkipSubagentTracker(action)) {
-    if (agentPoolEnabled()) {
-      try { await runAgentPool(JSON.parse(await readStdin())); } catch { /* fail-open */ }
+    if (agentPoolEnabled() || action === 'start') {
+      try {
+        const data = JSON.parse(await readStdin());
+        if (action === 'start') recordAgentRole(data);
+        await runAgentPool(data);
+      } catch { /* fail-open */ }
     }
     console.log(JSON.stringify({ continue: true, suppressOutput: true }));
     return;
@@ -70,6 +89,7 @@ async function main() {
   let verdictBlock = null;
   try {
     const data = JSON.parse(input);
+    if (action === 'start') recordAgentRole(data);
     await runAgentPool(data);
     // The verdict gate module is imported only when its switch is on; it fails open with the rest of this hook.
     if (action === 'stop' && String(process.env.OMC_VERDICT_GATE ?? '').trim() === '1') {

@@ -14,6 +14,7 @@ import { makeTmp } from './_helpers.mjs';
 const require = createRequire(import.meta.url);
 const LIB = fileURLToPath(new URL('../../../scripts/provider/lib/', import.meta.url));
 const accounts = require(join(LIB, 'accounts.cjs'));
+const { writeAgentRole } = require(join(LIB, 'agent-role.cjs'));
 const { loadProfile } = require(join(LIB, 'profile.cjs'));
 const SCRIPT = fileURLToPath(new URL('../../../scripts/provider/provider-proxy.mjs', import.meta.url));
 
@@ -137,7 +138,7 @@ describe.skipIf(process.platform === 'win32')('gateway account pool', () => {
             shimNames: [],
             stateDir: c.stateDir,
             models: { opus: { id: 'acme-large' }, sonnet: { id: 'acme-large' }, haiku: { id: 'acme-small' }, default: 'sonnet' },
-            accounts: ids.map((id) => ({ id, label: `${id} label`, type: 'api-key', key: { file: c.keyFile(id) } })),
+            accounts: ids.map((id) => ({ id, label: `${id} label`, type: 'api-key', key: { file: c.keyFile(id) }, ...(c.roles[id] ? { roles: c.roles[id] } : {}) })),
             accountPool: { enabled: true, ...pool },
           },
         },
@@ -145,6 +146,7 @@ describe.skipIf(process.platform === 'win32')('gateway account pool', () => {
       writeFileSync(file, `${JSON.stringify(doc, null, 2)}\n`, { mode: 0o600 });
       return file;
     };
+    c.roles = {};
     c.writeProfile();
     c.env = { PATH: process.env.PATH, HOME: join(dir, 'home'), OMC_PROVIDER_PROFILES_FILE: join(dir, 'providers.jsonc') };
     return c;
@@ -401,6 +403,22 @@ describe.skipIf(process.platform === 'win32')('gateway account pool', () => {
     c.writeProfile(['beta']);
     expect((await call(c)).status).toBe(200);
     expect(fake.seen.at(-1).account).toBe('beta');
+  });
+
+  it('(15) subagents go to the account that declares their role: executor on alpha, critic on beta; an agent with no role file, or a role no account declares, takes the session account', async () => {
+    const fake = await makeFake();
+    const c = newCase(fake, 'roles');
+    c.roles = { alpha: ['executor'], beta: ['critic'] };
+    c.writeProfile();
+    writeAgentRole(c.accountsDir, 'sess-1', 'agent-exec', 'executor');
+    writeAgentRole(c.accountsDir, 'sess-1', 'agent-critic', 'critic');
+    writeAgentRole(c.accountsDir, 'sess-1', 'agent-reviewer', 'reviewer');
+    expect((await start(c)).code).toBe(0);
+    expect((await call(c, { agent: 'agent-plain' })).status).toBe(200);
+    expect((await call(c, { agent: 'agent-exec' })).status).toBe(200);
+    expect((await call(c, { agent: 'agent-critic' })).status).toBe(200);
+    expect((await call(c, { agent: 'agent-reviewer' })).status).toBe(200);
+    expect(fake.seen.map((r) => r.account)).toEqual(['alpha', 'alpha', 'beta', 'alpha']);
   });
 
   it('(14) the client token may come in x-omc-accounts-token; that header is not sent to the provider', async () => {
