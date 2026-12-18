@@ -16,16 +16,12 @@ export type NotificationEvent =
   | "session-idle"
   | "ask-user-question"
   | "agent-call"
-  | "approval-request";
+  | "approval-request"
+  | "script-message";
 
 /** Supported notification platforms */
-export type NotificationPlatform =
-  | "discord"
-  | "discord-bot"
-  | "telegram"
-  | "slack"
-  | "slack-bot"
-  | "webhook";
+/** Notification platform id: a built-in platform or an adapter registered under platforms/ */
+export type NotificationPlatform = string;
 
 /** Discord webhook configuration */
 export interface DiscordNotificationConfig {
@@ -165,6 +161,7 @@ export interface NotificationConfig {
     "ask-user-question"?: EventNotificationConfig;
     "agent-call"?: EventNotificationConfig;
     "approval-request"?: EventNotificationConfig;
+    "script-message"?: EventNotificationConfig;
   };
 }
 
@@ -188,6 +185,8 @@ export interface NotificationPayload {
   modesUsed?: string[];
   /** Context summary of what was done */
   contextSummary?: string;
+  /** Text of the last assistant reply (session-idle, shown only at a verbosity that includes the pane tail) */
+  lastAssistantMessage?: string;
   /** Session duration in milliseconds */
   durationMs?: number;
   /** Number of agents spawned */
@@ -294,7 +293,7 @@ export interface XReplyConfig {
 
 /** A chat route: messages in a listed chat that are not replies go to its pane or session. */
 export interface ReplyRoute {
-  platform: "telegram" | "discord-bot" | "slack-bot";
+  platform: string;
   /** Telegram chat id, Discord channel id or Slack channel id */
   chat: string;
   /** Telegram forum topic, Discord thread or Slack thread id */

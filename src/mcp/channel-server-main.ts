@@ -2,7 +2,10 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { channelInboxDir } from '../features/ai-comments/channel-inbox.js';
 import { getGitTopLevel, getOmcRoot } from '../lib/worktree-paths.js';
 import { hardenWindowsExeSearch } from '../utils/windows-search.js';
-import { createChannelServer, deliverChannelInbox } from './channel-server.js';
+import { createChannelServer, deliverChannelInbox, registerChannelTool } from './channel-server.js';
+import { messageChannelTool } from './channel-message-tool.js';
+import { defaultChannelHttp } from '../notifications/channel-transports.js';
+import { getNotificationConfig } from '../notifications/config.js';
 import {
   planChannelSources,
   sourceInstructions,
@@ -11,10 +14,14 @@ import {
 } from './channel-runtime.js';
 import { parseAllowedSenders } from './channel-gate.js';
 import { parseChannelSourceList, registerChannelSource } from './channel-sources.js';
+import { registerEmailSource } from './sources/email.js';
 
 const POLL_INTERVAL_MS = 1000;
 
 hardenWindowsExeSearch();
+
+// The mailbox source is registered only with OMC_EMAIL=1; without the switch, `email` in OMC_CHANNEL_SOURCES is unknown.
+if (process.env.OMC_EMAIL === '1') registerEmailSource();
 
 // The inbox is the file queue that `omc watch comments --sink channel` writes. It runs only when listed in OMC_CHANNEL_SOURCES.
 registerChannelSource('inbox', (ctx) => {
@@ -43,6 +50,9 @@ async function main(): Promise<void> {
   }
 
   const server = createChannelServer(sourceInstructions(plan));
+  if (process.env.OMC_CHANNEL_MESSAGE_TOOL === '1') {
+    registerChannelTool(server, messageChannelTool({ config: () => getNotificationConfig(), http: defaultChannelHttp }));
+  }
   const transport = new StdioServerTransport();
   // The handler is set before connect, so the protocol chains it instead of replacing it.
   const started: { runtime?: ChannelRuntime } = {};

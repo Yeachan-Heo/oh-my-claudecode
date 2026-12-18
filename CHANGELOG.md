@@ -1,3 +1,23 @@
+# oh-my-claudecode v5.14.0: bound scoring requests, skip rule and
+
+## Release Notes
+
+Release with **2 new features** across **2 merged PRs**.
+
+### Highlights
+
+- **feat(jev): bound scoring requests to the Jev window under OMC_JEV_COMPACT_FULL_INPUT=active** (#5594)
+- **feat(hooks): skip rule and AGENTS files that Claude Code loads natively** (#5571)
+
+### New Features
+
+- **feat(jev): bound scoring requests to the Jev window under OMC_JEV_COMPACT_FULL_INPUT=active** (#5594)
+- **feat(hooks): skip rule and AGENTS files that Claude Code loads natively** (#5571)
+
+### Stats
+
+- **2 PRs merged** | **2 new features** | **0 bug fixes** | **0 security/hardening improvements** | **0 other changes**
+
 # oh-my-claudecode v5.13.0: run advisor roles
 
 ## Release Notes

@@ -50,6 +50,7 @@ import {
 } from "../team/herdr-session.js";
 import { isHerdrPaneId, resolveTeamMultiplexer } from "../team/tmux-session.js";
 import { getCurrentHerdrPaneId } from "./tmux.js";
+import { CHANNEL_TICK_MS, createDaemonChannelStream } from "./channel-stream.js";
 import {
   lookupByMessageId,
   lookupBySessionId,
@@ -66,6 +67,16 @@ import {
   type InboundMessage,
 } from "./inbound-router.js";
 import { pollXMentions } from "./x-poll.js";
+import { bindMessageToAdapter, decideAdapterMessage, MessageDeduper, senderAllowed } from "./platforms/inbound.js";
+import {
+  isAdapterActivated,
+  platformAdapter,
+  platformAdapters,
+  type InboundHandler,
+  type PromptOutcome,
+} from "./platforms/registry.js";
+import { durableInbound, isAdapterInboundPayload } from "./platforms/durable-inbound.js";
+import { requestPairing } from "./platforms/pairing.js";
 import { channelOpsEnabled, ingressQueuePath } from "./channel-state.js";
 import {
   drainIngress,
@@ -134,6 +145,8 @@ const DAEMON_ENV_ALLOWLIST = [
   "TMUX_PANE",
   "HERDR_PANE_ID",
   "HERDR_BIN_PATH",
+  "OMC_CHANNEL_STREAM",
+  "OMC_CHANNEL_TYPING_INTERVAL_S",
   "TMPDIR",
   "TMP",
   "TEMP",
@@ -597,7 +610,68 @@ function routeInbound(message: InboundMessage, config: ReplyListenerDaemonConfig
   return true;
 }
 
-const ROUTE_PLATFORM_LABEL: Record<InboundMessage["platform"], string> = {
+/** Messages of the chat adapters that are already handled: a redelivered message is injected once. */
+const adapterDeduper = new MessageDeduper();
+
+/**
+ * Handle one message of a chat adapter: the sender gate, deduplication, then a reply to a registered notification
+ * (approval or injection) or the chat route. A message with no route is logged and injects nothing.
+ */
+async function handleAdapterMessage(
+  message: InboundMessage,
+  config: ReplyListenerDaemonConfig,
+  state: ReplyListenerState,
+  rateLimiter: RateLimiter,
+): Promise<PromptOutcome | "failed"> {
+  const decision = decideAdapterMessage(message, {
+    routes: config.routes ?? [],
+    allowed: (platform, senderId) => senderAllowed(platform, senderId),
+    firstSeen: (platform, messageId) => adapterDeduper.firstSeen(`${platform}:${messageId}`),
+    lookupReply: (platform, messageId) => lookupByMessageId(platform, messageId),
+    paneOfSession: (sessionId) => lookupBySessionId(sessionId)?.tmuxPaneId,
+  });
+  switch (decision.action) {
+    case "drop":
+      log(`REJECTED ${message.platform} message ${message.messageId}: ${decision.reason}`);
+      if (decision.reason === "sender-not-allowed") {
+        const adapter = platformAdapter(message.platform);
+        if (adapter) {
+          requestPairing(adapter, message.senderId).catch((error) => {
+            log(`WARN: ${message.platform} pairing request failed: ${String(error)}`);
+          });
+        }
+      }
+      return "dropped";
+    case "none":
+      log(`${message.platform} message ${message.messageId} is not a reply and has no route; not injected`);
+      return "dropped";
+    case "route": {
+      const queued = routeInbound(message, config);
+      if (!queued) log(`WARN: ${message.platform} route ${decision.match.key} was not queued`);
+      return queued ? "delivered" : "failed";
+    }
+    case "reply": {
+      const { mapping } = decision;
+      if (mapping.approvalRef) {
+        const decided = handleApprovalReply(mapping.approvalRef, message.text, message.platform) !== null;
+        if (!decided) log(`${message.platform} reply on approval message ${message.replyTo} was not a decision; ignored`);
+        return decided ? "delivered" : "dropped";
+      }
+      if (!rateLimiter.canProceed()) {
+        log(`WARN: Rate limit exceeded, dropping ${message.platform} message ${message.messageId}`);
+        state.errors++;
+        return "failed";
+      }
+      const success = await injectReply(mapping.tmuxPaneId, message.text, message.platform, config, mapping);
+      if (success) state.messagesInjected++;
+      else state.errors++;
+      writeDaemonState(state);
+      return success ? "delivered" : "failed";
+    }
+  }
+}
+
+const ROUTE_PLATFORM_LABEL: Record<string, string> = {
   telegram: "telegram",
   "discord-bot": "discord",
   "slack-bot": "slack",
@@ -621,7 +695,7 @@ export async function deliverRoutedMessages(
         state.errors++;
         continue;
       }
-      const success = await injectReply(paneId, text, ROUTE_PLATFORM_LABEL[route.platform], {
+      const success = await injectReply(paneId, text, ROUTE_PLATFORM_LABEL[route.platform] ?? route.platform, {
         ...config,
         maxMessageLength: route.maxInjectChars,
       });
@@ -1199,12 +1273,40 @@ async function acknowledgeIngress(
   }
 }
 
-/** Injects every queued reply that is due. Called once per poll cycle while OMC_CHANNELS_OPS=1. */
+/**
+ * Hands one durable inbound message to the reply path. beforePrompt may drop it. A failed reply is returned to the queue
+ * for retry, and onPromptSettled runs only once the message is delivered or dropped for good. A failing hook is logged.
+ */
+async function drainAdapterInbound(
+  message: InboundMessage,
+  config: ReplyListenerDaemonConfig,
+  state: ReplyListenerState,
+  rateLimiter: RateLimiter,
+): Promise<boolean> {
+  const adapter = platformAdapter(message.platform);
+  if (adapter?.beforePrompt && !(await adapter.beforePrompt(message))) return true;
+  const outcome = await handleAdapterMessage(message, config, state, rateLimiter);
+  if (outcome === "failed") return false;
+  if (adapter?.onPromptSettled) {
+    try {
+      await adapter.onPromptSettled(message, outcome);
+    } catch (error) {
+      log(`WARN: ${message.platform} prompt hook failed: ${String(error)}`);
+    }
+  }
+  return true;
+}
+
+/** Injects every queued reply that is due. Called once per poll cycle while OMC_CHANNELS_OPS=1 or a webhook channel runs. */
 async function drainIngressQueue(
   config: ReplyListenerDaemonConfig,
   state: ReplyListenerState,
+  rateLimiter: RateLimiter,
 ): Promise<void> {
   const result = await drainIngress(ingress(), async (row) => {
+    if (isAdapterInboundPayload(row.payload)) {
+      return drainAdapterInbound(row.payload.message, config, state, rateLimiter);
+    }
     const payload = row.payload as IngressPayload;
     const success = await injectReply(
       payload.paneId,
@@ -1920,14 +2022,38 @@ async function pollLoop(): Promise<void> {
     }
   }
 
+  // Chat adapters that take input (platforms/): each runs until shutdown.
+  const adapterAbort = new AbortController();
+  const storeInbound = durableInbound(ingress);
+  for (const adapter of platformAdapters()) {
+    if (!adapter.startInbound || !isAdapterActivated(adapter.id)) continue;
+    const onMessage: InboundHandler = adapter.durableInbound
+      ? (message) => storeInbound(bindMessageToAdapter(message, adapter.id))
+      : (message) => {
+          handleAdapterMessage(bindMessageToAdapter(message, adapter.id), config, state, rateLimiter).catch((error) => {
+            log(`ERROR: ${adapter.id} message failed: ${String(error)}`);
+          });
+        };
+    adapter
+      .startInbound(
+        onMessage,
+        adapterAbort.signal,
+        log,
+      )
+      .catch((error) => log(`ERROR: ${adapter.id} inbound stopped: ${String(error)}`));
+    log(`${adapter.id} adapter listener started`);
+  }
+
   // Graceful shutdown handlers
   const shutdown = () => {
+    adapterAbort.abort();
     log("Shutdown signal received");
     state.isRunning = false;
     if (slackSocket) {
       slackSocket.stop();
       slackSocket = null;
     }
+    if (channelStreamTimer) clearInterval(channelStreamTimer);
     writeDaemonState(state);
     removePidFile();
     process.exit(0);
@@ -1935,6 +2061,15 @@ async function pollLoop(): Promise<void> {
 
   process.on("SIGTERM", shutdown);
   process.on("SIGINT", shutdown);
+
+  // Channel stream (OMC_CHANNEL_STREAM): progress drafts for the turns the hooks record. Its own timer, so the
+  // draft timings do not wait for the reply poll.
+  const channelStream = createDaemonChannelStream(config, process.env, log);
+  const channelStreamTimer = channelStream
+    ? setInterval(() => {
+        void channelStream.tick(Date.now());
+      }, CHANNEL_TICK_MS)
+    : null;
 
   // Prune stale registry entries on startup
   try {
@@ -1944,6 +2079,9 @@ async function pollLoop(): Promise<void> {
     log(`WARN: Failed to prune stale entries: ${e}`);
   }
 
+  const durableInboundActive = platformAdapters().some(
+    (adapter) => adapter.durableInbound === true && isAdapterActivated(adapter.id),
+  );
   while (state.isRunning) {
     try {
       state.lastPollAt = new Date().toISOString();
@@ -1952,7 +2090,7 @@ async function pollLoop(): Promise<void> {
       await pollDiscord(config, state, rateLimiter);
       await pollTelegram(config, state, rateLimiter);
       await deliverRoutedMessages(config, state, rateLimiter);
-      if (channelOpsEnabled()) await drainIngressQueue(config, state);
+      if (channelOpsEnabled() || durableInboundActive) await drainIngressQueue(config, state, rateLimiter);
 
       if (startingUp) {
         startingUp = false;
