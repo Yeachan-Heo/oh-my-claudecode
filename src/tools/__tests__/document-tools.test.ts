@@ -1,5 +1,5 @@
 import { execFileSync } from 'child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'fs';
+import { mkdirSync, mkdtempSync, rmSync, truncateSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { deflateRawSync } from 'zlib';
@@ -139,8 +139,11 @@ function notesXml(text: string): string {
   return `${XML_HEAD}<p:notes ${P_NS} ${A_NS}><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>${text}</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:notes>`;
 }
 
-async function readTool(path: string): Promise<{ text: string; isError: boolean }> {
-  const result = await documentRead.handler({ path });
+async function readTool(
+  path: string,
+  args: { offset?: number; limit?: number } = {},
+): Promise<{ text: string; isError: boolean }> {
+  const result = await documentRead.handler({ path, ...args });
   return { text: result.content.map((part) => part.text).join('\n'), isError: result.isError === true };
 }
 
@@ -184,16 +187,19 @@ describe('document_read on docx files', () => {
     expect(result.text).toContain('word/document.xml');
   });
 
-  it('caps the text at 32 KB and says how many bytes were cut', async () => {
+  it('cuts a page at 40 KB and gives the offset of the next unit', async () => {
     const paragraphs = Array.from({ length: 2000 }, (_, index) => docxPara(`Line ${index} ${'x'.repeat(40)}`));
     const path = writeFile(
       'long.docx',
       buildZip([{ name: 'word/document.xml', data: docxDocument(paragraphs.join('')) }]),
     );
-    const result = await readTool(path);
-    expect(result.isError).toBe(false);
-    expect(result.text).toContain('bytes cut');
-    expect(Buffer.byteLength(result.text)).toBeLessThan(40 * 1024);
+    const first = await readTool(path);
+    expect(first.isError).toBe(false);
+    expect(Buffer.byteLength(first.text)).toBeLessThan(44 * 1024);
+    const next = /next_offset: (\d+)/.exec(first.text);
+    expect(next).not.toBeNull();
+    const second = await readTool(path, { offset: Number(next?.[1]) });
+    expect(second.text).toContain(`Line ${next?.[1]} ${'x'.repeat(40)}`);
   });
 });
 
@@ -272,11 +278,232 @@ describe('document_read limits and formats', () => {
     expect(result.text).toContain('entry too large');
   });
 
-  it('refuses a file whose extension is not docx, xlsx or pptx', async () => {
-    const path = writeFile('notes.odt', buildZip([{ name: 'content.xml', data: '<x/>' }]));
+  it('refuses a file whose extension is not a supported document format', async () => {
+    const path = writeFile('notes.pdf', buildZip([{ name: 'content.xml', data: '<x/>' }]));
     const result = await readTool(path);
     expect(result.isError).toBe(true);
     expect(result.text).toContain('Unsupported document format');
+  });
+
+  it('refuses a file over 50 MB before it reads it', async () => {
+    const path = writeFile('huge.docx', Buffer.alloc(0));
+    truncateSync(path, 51 * 1024 * 1024);
+    const result = await readTool(path);
+    expect(result.isError).toBe(true);
+    expect(result.text).toContain('too large');
+  });
+
+  it('refuses an offset past the last unit', async () => {
+    const path = writeFile('short.docx', buildZip([{ name: 'word/document.xml', data: docxDocument(docxPara('one')) }]));
+    const result = await readTool(path, { offset: 5 });
+    expect(result.isError).toBe(true);
+    expect(result.text).toContain('past the end');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// OpenDocument, epub, RTF and legacy builders
+// ---------------------------------------------------------------------------
+
+const ODF_NS = [
+  'xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"',
+  'xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"',
+  'xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0"',
+  'xmlns:draw="urn:oasis:names:tc:opendocument:xmlns:drawing:1.0"',
+  'xmlns:presentation="urn:oasis:names:tc:opendocument:xmlns:presentation:1.0"',
+].join(' ');
+
+function odfContent(body: string): string {
+  return `${XML_HEAD}<office:document-content ${ODF_NS}><office:body>${body}</office:body></office:document-content>`;
+}
+
+function xhtml(body: string): string {
+  return `${XML_HEAD}<html xmlns="http://www.w3.org/1999/xhtml"><head><title>Book</title></head><body>${body}</body></html>`;
+}
+
+const OPF_NS = 'xmlns="http://www.idpf.org/2007/opf"';
+
+/** A worksheet of `count` rows, each with one text cell `row-N`. Row 1 is the header of the table. */
+function xlsxWithRows(count: number): Buffer {
+  const rows = Array.from({ length: count }, (_, index) => {
+    const n = index + 1;
+    return `<row r="${n}"><c r="A${n}" t="inlineStr"><is><t>row-${n}</t></is></c></row>`;
+  }).join('');
+  return buildZip([
+    {
+      name: 'xl/workbook.xml',
+      data: `${XML_HEAD}<workbook ${SS_NS} ${REL_NS}><sheets><sheet name="Data" sheetId="1" r:id="rId1"/></sheets></workbook>`,
+    },
+    {
+      name: 'xl/_rels/workbook.xml.rels',
+      data: rels([{ id: 'rId1', type: `${REL_TYPE}/worksheet`, target: 'worksheets/sheet1.xml' }]),
+    },
+    { name: 'xl/worksheets/sheet1.xml', data: `${XML_HEAD}<worksheet ${SS_NS}><sheetData>${rows}</sheetData></worksheet>` },
+  ]);
+}
+
+/** A shell script named soffice: it copies `prepared` to the --outdir directory, named after the input file. */
+function fakeSoffice(prepared: string): string {
+  return `#!/bin/sh
+outdir=""
+input=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --outdir) outdir="$2"; shift 2 ;;
+    --convert-to) shift 2 ;;
+    --*) shift ;;
+    *) input="$1"; shift ;;
+  esac
+done
+base=$(basename "$input")
+base="\${base%.*}"
+cp "${prepared}" "$outdir/$base.docx"
+`;
+}
+
+// ---------------------------------------------------------------------------
+
+describe('document_read on OpenDocument files', () => {
+  it('reads an odt paragraph and leaves the phonetic ruby annotation out', async () => {
+    const content = odfContent(
+      '<office:text><text:p>Akapit <text:ruby><text:ruby-base>東京</text:ruby-base><text:ruby-text>トウキョウ</text:ruby-text></text:ruby></text:p></office:text>',
+    );
+    const path = writeFile('letter.odt', buildZip([{ name: 'content.xml', data: content }]));
+    const result = await readTool(path);
+    expect(result.isError).toBe(false);
+    expect(result.text).toContain('Akapit 東京');
+    expect(result.text).not.toContain('トウキョウ');
+  });
+
+  it('writes each sheet of an ods file as a table under its name', async () => {
+    const content = odfContent(
+      '<office:spreadsheet><table:table table:name="Dane"><table:table-row><table:table-cell><text:p>Nazwa</text:p></table:table-cell></table:table-row><table:table-row><table:table-cell office:value-type="float" office:value="3.5"><text:p>3.5</text:p></table:table-cell></table:table-row></table:table></office:spreadsheet>',
+    );
+    const path = writeFile('dane.ods', buildZip([{ name: 'content.xml', data: content }]));
+    const result = await readTool(path);
+    expect(result.isError).toBe(false);
+    expect(result.text).toContain('## Dane');
+    expect(result.text).toContain('| Nazwa |\n| --- |\n| 3.5 |');
+  });
+
+  it('writes each slide of an odp file as a section, with the notes after its text', async () => {
+    const content = odfContent(
+      '<office:presentation><draw:page draw:name="page1"><draw:frame><draw:text-box><text:p>Slajd tekst</text:p></draw:text-box></draw:frame><presentation:notes><draw:frame><draw:text-box><text:p>Notatka</text:p></draw:text-box></draw:frame></presentation:notes></draw:page></office:presentation>',
+    );
+    const path = writeFile('deck.odp', buildZip([{ name: 'content.xml', data: content }]));
+    const result = await readTool(path);
+    expect(result.isError).toBe(false);
+    expect(result.text).toContain('## Slide 1');
+    expect(result.text).toContain('Slajd tekst');
+    expect(result.text).toContain('Notes:\nNotatka');
+  });
+
+  it('refuses an odt package that has no content.xml', async () => {
+    const path = writeFile('broken.odt', buildZip([{ name: 'styles.xml', data: '<x/>' }]));
+    const result = await readTool(path);
+    expect(result.isError).toBe(true);
+    expect(result.text).toContain('content.xml');
+  });
+});
+
+describe('document_read on epub files', () => {
+  it('reads the chapters in spine order, whatever the order of the files in the package', async () => {
+    const container = `${XML_HEAD}<container xmlns="urn:oasis:names:tc:opendocument:xmlns:container" version="1.0"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>`;
+    const opf = `${XML_HEAD}<package ${OPF_NS} version="3.0"><manifest><item id="first" href="one.xhtml" media-type="application/xhtml+xml"/><item id="second" href="two.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="second"/><itemref idref="first"/></spine></package>`;
+    const path = writeFile(
+      'book.epub',
+      buildZip([
+        { name: 'META-INF/container.xml', data: container },
+        { name: 'OEBPS/content.opf', data: opf },
+        { name: 'OEBPS/one.xhtml', data: xhtml('<h1>One</h1><p>First chapter text</p>') },
+        { name: 'OEBPS/two.xhtml', data: xhtml('<p>Second chapter text</p>') },
+      ]),
+    );
+    const result = await readTool(path);
+    expect(result.isError).toBe(false);
+    expect(result.text).toContain('First chapter text');
+    expect(result.text).toContain('Second chapter text');
+    expect(result.text.indexOf('Second chapter text')).toBeLessThan(result.text.indexOf('First chapter text'));
+  });
+});
+
+describe('document_read on rtf files', () => {
+  it('decodes the bytes of the default code page, Windows-1250, into text', async () => {
+    const path = writeFile('zazolc.rtf', Buffer.from("{\\rtf1 Za\\'bf\\'f3\\'b3\\'e6}", 'latin1'));
+    const result = await readTool(path);
+    expect(result.isError).toBe(false);
+    expect(result.text).toContain('Zażółć');
+  });
+
+  it('decodes the bytes in the code page named by \\ansicpg', async () => {
+    const path = writeFile('ansi.rtf', Buffer.from("{\\rtf1\\ansi\\ansicpg1252 Za\\'e6}", 'latin1'));
+    const result = await readTool(path);
+    expect(result.text).toContain('Zaæ');
+  });
+
+  it('drops control words, the font table and the fallback of a \\u escape', async () => {
+    const rtf =
+      "{\\rtf1\\ansi\\ansicpg1250{\\fonttbl{\\f0 Arial;}}{\\*\\generator Test;}\\pard\\b Tekst\\b0\\par Drugi \\u322?\\'f3d\\par Trzeci\\par}";
+    const path = writeFile('styled.rtf', Buffer.from(rtf, 'latin1'));
+    const result = await readTool(path);
+    expect(result.isError).toBe(false);
+    expect(result.text).toContain('Tekst');
+    expect(result.text).toContain('Drugi łód');
+    expect(result.text).toContain('Trzeci');
+    expect(result.text).not.toContain('Arial');
+    expect(result.text).not.toContain('generator');
+    expect(result.text).not.toContain('\\');
+  });
+});
+
+describe('document_read pages xlsx and docx units', () => {
+  it('returns rows 1 to 50 for limit 50, then rows from 51 for offset 50', async () => {
+    const path = writeFile('rows.xlsx', xlsxWithRows(1000));
+    const first = await readTool(path, { limit: 50 });
+    expect(first.isError).toBe(false);
+    expect(first.text).toContain('| row-50 |');
+    expect(first.text).not.toContain('| row-51 |');
+    expect(first.text).toContain('next_offset: 50');
+    const second = await readTool(path, { offset: 50, limit: 50 });
+    expect(second.isError).toBe(false);
+    expect(second.text).toContain('| row-51 |');
+    expect(second.text).not.toContain('| row-50 |');
+  });
+});
+
+describe('document_read on legacy Office files', () => {
+  it('names LibreOffice when soffice is not on PATH', async () => {
+    const path = writeFile('old.doc', Buffer.from('not a real doc'));
+    const empty = mkdtempSync(join(sandbox, 'empty-path-'));
+    const saved = process.env.PATH ?? '';
+    process.env.PATH = empty;
+    try {
+      const result = await readTool(path);
+      expect(result.isError).toBe(true);
+      expect(result.text).toContain('LibreOffice');
+    } finally {
+      process.env.PATH = saved;
+    }
+  });
+
+  it('reads a .doc through a soffice on PATH that converts it to docx', async () => {
+    const prepared = writeFile(
+      'prepared.docx',
+      buildZip([{ name: 'word/document.xml', data: docxDocument(docxPara('Stary dokument')) }]),
+    );
+    const bin = join(sandbox, 'fake-bin');
+    mkdirSync(bin, { recursive: true });
+    writeFileSync(join(bin, 'soffice'), fakeSoffice(prepared), { mode: 0o755 });
+    const path = writeFile('old.doc', Buffer.from('not a real doc'));
+    const saved = process.env.PATH ?? '';
+    process.env.PATH = `${bin}:${saved}`;
+    try {
+      const result = await readTool(path);
+      expect(result.isError).toBe(false);
+      expect(result.text).toContain('Stary dokument');
+    } finally {
+      process.env.PATH = saved;
+    }
   });
 });
 
