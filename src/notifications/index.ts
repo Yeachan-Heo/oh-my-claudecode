@@ -10,8 +10,6 @@
  *   await notify('session-start', { sessionId, projectPath, ... });
  */
 
-import { platformAdapter } from "./platforms/registry.js";
-
 export type {
   NotificationEvent,
   NotificationPlatform,

@@ -5,7 +5,8 @@
  * variant of the URL, the echo check and the plain-text rules follow hermes-agent plugins/platforms/sms/adapter.py (MIT).
  * Settings: OMC_SMS_ACCOUNT_SID, OMC_SMS_AUTH_TOKEN, OMC_SMS_PHONE_NUMBER (E.164 sender, also the echo filter),
  * OMC_SMS_HOME_CHANNEL (E.164 recipient), OMC_SMS_WEBHOOK_URL, OMC_SMS_WEBHOOK_HOST, OMC_SMS_WEBHOOK_PORT,
- * OMC_SMS_INSECURE_NO_SIGNATURE=true (local development only: skips the signature check).
+ * OMC_SMS_INSECURE_NO_SIGNATURE=true (local development only: skips the signature check; refused unless the webhook
+ * host is loopback).
  */
 
 import { createHmac, timingSafeEqual } from "node:crypto";
@@ -46,6 +47,11 @@ export function smsSettings(env: NodeJS.ProcessEnv = process.env): SmsSettings {
     webhookPort: env.OMC_SMS_WEBHOOK_PORT?.trim() ? Number(env.OMC_SMS_WEBHOOK_PORT.trim()) : DEFAULT_WEBHOOK_PORT,
     insecureNoSignature: env.OMC_SMS_INSECURE_NO_SIGNATURE === "true",
   };
+}
+
+/** Loopback hosts only: the listener is then reachable from this machine alone. */
+function isLoopbackHost(host: string): boolean {
+  return host === "localhost" || host === "::1" || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host);
 }
 
 /** Keeps the country code and the last four digits; a short value is hidden completely. */
@@ -267,6 +273,9 @@ export async function startSmsWebhook(options: SmsWebhookOptions): Promise<SmsWe
   }
   let verifySignature: SignatureCheck | undefined;
   if (settings.insecureNoSignature) {
+    if (!isLoopbackHost(settings.webhookHost)) {
+      throw new Error("OMC_SMS_INSECURE_NO_SIGNATURE=true is allowed only with a loopback OMC_SMS_WEBHOOK_HOST");
+    }
     log("WARN: SMS webhook signature validation is disabled (OMC_SMS_INSECURE_NO_SIGNATURE=true)");
   } else {
     const { authToken, webhookUrl } = settings;

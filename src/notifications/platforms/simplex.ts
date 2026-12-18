@@ -5,6 +5,8 @@
  * OMC_SIMPLEX_GROUP_ALLOWED (group ids or `*`; groups are ignored without it) and OMC_SIMPLEX_FILES_FOLDER (the
  * daemon's --files-folder, where received files are reported relative to). Protocol shapes follow
  * plugins/platforms/simplex/adapter.py in hermes-agent (MIT).
+ * Bootstrap: set at least one contactId in OMC_SIMPLEX_ALLOWED_USERS first. Sending fails without a contact, so the
+ * pairing code of an unknown sender cannot reach the owner until a contact is set.
  */
 
 import { isAbsolute, relative, resolve, sep } from "node:path";

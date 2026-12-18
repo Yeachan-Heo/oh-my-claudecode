@@ -6,6 +6,8 @@
  * sendmessage), dist/src/monitor/monitor.js (long-poll loop), dist/src/messaging/send.js (message body).
  * Settings come from the environment: OMC_WEIXIN_TOKEN (bot token), OMC_WEIXIN_BASE_URL (default
  * https://ilinkai.weixin.qq.com), OMC_WEIXIN_ALLOWED_USERS (recipients of notifications).
+ * Bootstrap: set at least one user in OMC_WEIXIN_ALLOWED_USERS first. Sending fails without a recipient, so the
+ * pairing code of an unknown sender cannot reach the owner until a recipient is set.
  */
 
 import { randomBytes, randomUUID } from "node:crypto";

@@ -1158,6 +1158,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_WECOM_HOST",
+      "class": "internal"
+    },
+    {
       "name": "OMC_WECOM_PORT",
       "class": "internal"
     },

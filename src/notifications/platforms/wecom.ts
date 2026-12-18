@@ -5,11 +5,13 @@
  * Protocol: developer.work.weixin.qq.com (callback configuration; message/send; gettoken). The signature and AES
  * scheme is ported from WecomCrypto in @wecom/aibot-node-sdk (MIT), src/wecom-crypto/index.ts.
  * Settings come from the environment: OMC_WECOM_CORP_ID, OMC_WECOM_AGENT_ID, OMC_WECOM_SECRET (send),
- * OMC_WECOM_TOKEN, OMC_WECOM_ENCODING_AES_KEY and OMC_WECOM_PORT (callback listener), and OMC_WECOM_ALLOWED_USERS
- * (recipients of notifications).
+ * OMC_WECOM_TOKEN, OMC_WECOM_ENCODING_AES_KEY, OMC_WECOM_PORT and OMC_WECOM_HOST (callback listener, bound to
+ * 127.0.0.1 by default), and OMC_WECOM_ALLOWED_USERS (recipients of notifications).
+ * Bootstrap: set at least one user in OMC_WECOM_ALLOWED_USERS first. Sending fails without a recipient, so the
+ * pairing code of an unknown sender cannot reach the owner until a recipient is set.
  */
 
-import { createDecipheriv, createHash } from "node:crypto";
+import { createDecipheriv, createHash, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type Server } from "node:http";
 import type { NotificationPayload, NotificationResult } from "../types.js";
 import type { InboundMessage } from "../inbound-router.js";
@@ -22,6 +24,9 @@ export const WECOM_TEXT_LIMIT_BYTES = 2048;
 const TOKEN_MARGIN_MS = 5 * 60 * 1000;
 const PKCS7_BLOCK = 32;
 const MAX_BODY_BYTES = 1024 * 1024;
+const DEFAULT_HOST = "127.0.0.1";
+/** A POST whose timestamp is further than this from the local clock, either way, is refused: no replay of a capture. */
+const MAX_CALLBACK_SKEW_MS = 5 * 60 * 1000;
 
 export interface WecomSettings {
   corpId: string;
@@ -30,6 +35,7 @@ export interface WecomSettings {
   recipients: string[];
   token?: string;
   encodingAESKey?: string;
+  host: string;
   port?: number;
 }
 
@@ -50,6 +56,7 @@ export function wecomSettings(env: NodeJS.ProcessEnv = process.env): WecomSettin
     recipients,
     token: env.OMC_WECOM_TOKEN?.trim() || undefined,
     encodingAESKey: env.OMC_WECOM_ENCODING_AES_KEY?.trim() || undefined,
+    host: env.OMC_WECOM_HOST?.trim() || DEFAULT_HOST,
     port: Number.isInteger(port) && port > 0 ? port : undefined,
   };
 }
@@ -76,7 +83,9 @@ export class WecomCrypto {
   }
 
   verify(signature: string, timestamp: string, nonce: string, encrypt: string): boolean {
-    return this.signature(timestamp, nonce, encrypt) === signature;
+    const given = Buffer.from(signature, "utf-8");
+    const expected = Buffer.from(this.signature(timestamp, nonce, encrypt), "utf-8");
+    return given.length === expected.length && timingSafeEqual(given, expected);
   }
 
   /** Decrypt to the message text. Layout: 16 random bytes, 4-byte big-endian length, message, receiveId. */
@@ -114,6 +123,12 @@ export interface WecomResponse {
   body: string;
 }
 
+/** WeCom timestamps are Unix seconds. A non-numeric value is not fresh. */
+function isFreshTimestamp(timestamp: string, nowMs: number): boolean {
+  const seconds = Number(timestamp);
+  return Number.isFinite(seconds) && Math.abs(nowMs - seconds * 1000) <= MAX_CALLBACK_SKEW_MS;
+}
+
 function xmlField(xml: string, name: string): string | undefined {
   const cdata = new RegExp(`<${name}><!\\[CDATA\\[([\\s\\S]*?)\\]\\]></${name}>`).exec(xml);
   if (cdata) return cdata[1];
@@ -149,6 +164,7 @@ export function handleWecomCallback(
   const encrypt = xmlField(request.body, "Encrypt");
   if (!encrypt || !timestamp || !nonce || !sig) return { status: 400, body: "" };
   if (!crypto.verify(sig, timestamp, nonce, encrypt)) return { status: 403, body: "" };
+  if (!isFreshTimestamp(timestamp, Date.now())) return { status: 403, body: "" };
   let plain: string;
   try {
     plain = crypto.decrypt(encrypt);
@@ -210,10 +226,10 @@ function readBody(request: IncomingMessage): Promise<string | undefined> {
   });
 }
 
-function listen(server: Server, port: number, signal: AbortSignal): Promise<void> {
+function listen(server: Server, host: string, port: number, signal: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {
     server.once("error", reject);
-    server.listen(port, () => {
+    server.listen(port, host, () => {
       server.off("error", reject);
       signal.addEventListener("abort", () => server.close(() => resolve()), { once: true });
       if (signal.aborted) server.close(() => resolve());
@@ -299,7 +315,7 @@ export function createWecomAdapter(options: { env?: NodeJS.ProcessEnv; fetchImpl
         });
       });
       try {
-        await listen(server, settings.port, signal);
+        await listen(server, settings.host, settings.port, signal);
       } catch (error) {
         log(`ERROR: WeCom callback listener failed: ${String(error)}`);
       }

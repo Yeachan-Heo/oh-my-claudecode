@@ -4,11 +4,15 @@
  * hermes-agent (MIT): apps/docs/content/en/user-guide/messaging/irc.md.
  * Settings come from the environment: OMC_IRC_SERVER, OMC_IRC_CHANNEL (comma-separated), OMC_IRC_NICK, OMC_IRC_PORT,
  * OMC_IRC_TLS=0 for plain text (TLS is the default), OMC_IRC_SERVER_PASSWORD, OMC_IRC_NICKSERV_PASSWORD.
- * The senders are the nicks in OMC_IRC_ALLOWED_USERS, checked by the listener. A send connects as the nick plus a
- * suffix, so it does not clash with the inbound connection that holds the plain nick.
+ * The senders are the nicks in OMC_IRC_ALLOWED_USERS, checked by the listener; nicks compare without case. A nick is
+ * not proof of identity: anyone can take a nick the owner is not using. NickServ enforcement must be on for every nick
+ * in OMC_IRC_ALLOWED_USERS, or the allow list trusts whoever holds the nick. IRC has no message ids, so the message id
+ * is a digest of channel, nick and text: identical text from the same nick in the same channel within the dedup window
+ * (20 minutes) counts as a redelivery. A send connects as the nick plus a suffix, so it does not clash with the inbound
+ * connection that holds the plain nick.
  */
 
-import { randomUUID } from "node:crypto";
+import { createHash } from "node:crypto";
 import { connect as connectTcp, type Socket } from "node:net";
 import { connect as connectTls } from "node:tls";
 import type { NotificationPayload, NotificationResult } from "../types.js";
@@ -225,6 +229,11 @@ export interface IrcInboundOptions {
   sleep?: (ms: number, signal: AbortSignal) => Promise<void>;
 }
 
+/** A digest of the fields a PRIVMSG carries; a redelivered line gets the same id. */
+function ircMessageId(chat: string, sender: string, text: string): string {
+  return createHash("sha256").update(`${chat}\n${sender}\n${text}`).digest("hex");
+}
+
 /** A PRIVMSG to a configured channel from another nick becomes an inbound message; anything else is ignored. */
 function inboundMessage(settings: IrcSettings, message: IrcMessage): InboundMessage | null {
   if (message.command !== "PRIVMSG") return null;
@@ -236,7 +245,7 @@ function inboundMessage(settings: IrcSettings, message: IrcMessage): InboundMess
   if (sameName(sender, settings.nick) || sameName(sender, sendNick(settings.nick))) return null;
   const chat = settings.channels.find((channel) => sameName(target, channel));
   if (chat === undefined) return null;
-  return { platform: "irc", chat, senderId: sender, sender, messageId: randomUUID(), text };
+  return { platform: "irc", chat, senderId: sender, sender, messageId: ircMessageId(chat, sender, text), text };
 }
 
 /** Run the listener until the signal aborts. A connection that ends on its own is reopened after the first pause. */
