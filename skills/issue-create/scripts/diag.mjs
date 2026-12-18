@@ -31,6 +31,17 @@ function defaultRun(command, args) {
   return result.stdout;
 }
 
+function escapeRegExp(text) {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+// The home directory becomes `~` before the sanitizer runs: its host rule would otherwise cut a host name out of the home path first.
+function homeAsTilde(text) {
+  const home = homedir().replace(/\/+$/, '');
+  if (home.length < 2) return text;
+  return text.replace(new RegExp(`${escapeRegExp(home)}(?=[/\\s"'\`:),]|$)`, 'g'), '~');
+}
+
 // The first line of an error, without the paths it may name.
 function reasonOf(error) {
   const line = String(error instanceof Error ? error.message : error).split('\n')[0];
@@ -86,7 +97,7 @@ export function excerpt(text, around) {
   const hit = lines.findIndex((line) => pattern.test(line));
   if (hit === -1) throw new Error(`no line matches ${around}`);
   const start = Math.max(0, hit - Math.floor(EXCERPT_LINES / 2));
-  const clean = sanitizeCrashText(lines.slice(start, start + EXCERPT_LINES).join('\n'));
+  const clean = sanitizeCrashText(homeAsTilde(lines.slice(start, start + EXCERPT_LINES).join('\n')));
   if (clean.refused) throw new Error(`excerpt withheld: ${clean.reason}`);
   return clean.text;
 }
