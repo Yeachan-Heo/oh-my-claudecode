@@ -4,7 +4,7 @@
  * hook, the cleaning of the text that is saved, the writer of the file of an agent and the reader the HUD uses.
  * File: <omcRoot>/state/sessions/<session>/metrics/<agent_id|main>.json, written by one hook call at a time.
  */
-import { mkdirSync, readFileSync, readdirSync, statSync } from 'node:fs';
+import { mkdirSync, readFileSync, readdirSync, rmSync, rmdirSync, statSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { atomicWriteFileSync } from './atomic-write.mjs';
 import { resolveOmcStateRoot } from './state-root.mjs';
@@ -13,6 +13,12 @@ export const REPORT_METRIC_TITLE_MAX = 80;
 export const REPORT_METRIC_LABEL_MAX = 32;
 export const REPORT_METRIC_ROWS_MAX = 8;
 export const REPORT_METRIC_CHARTS_MAX = 4;
+const MINUTE_MS = 60_000;
+// An agent's charts leave the HUD 10 minutes after the agent completed; the main thread's 30 minutes after its last update.
+export const REPORT_METRIC_AGENT_TTL_MS = 10 * MINUTE_MS;
+export const REPORT_METRIC_MAIN_TTL_MS = 30 * MINUTE_MS;
+// Files of a session that ended, or that were last written this long ago, are removed at session end.
+export const REPORT_METRIC_RETENTION_MS = 14 * 24 * 60 * MINUTE_MS;
 export const REPORT_METRIC_RECORD_VERSION = 1;
 export const REPORT_METRIC_FILE_MAX_BYTES = 256 * 1024;
 const MAIN = 'main';
@@ -108,6 +114,51 @@ export async function recordReportMetric(data, now = Date.now()) {
   } catch {
     return false;
   }
+}
+
+// HUD side: the agents whose charts are still shown. completedAtOf(agent) gives the completion time in ms from the subagent
+// tracker, or undefined for an agent the tracker does not know or that still runs (its charts stay).
+export function selectVisibleCharts(agents, now, completedAtOf) {
+  return agents.filter((entry) => {
+    if (entry.agent === MAIN) return now - entry.updated_at <= REPORT_METRIC_MAIN_TTL_MS;
+    const completed = completedAtOf(entry.agent);
+    return completed === undefined || now - completed <= REPORT_METRIC_AGENT_TTL_MS;
+  });
+}
+
+// Session end: the metrics of the session that ends are removed with it.
+export function removeSessionReportMetrics(sessionDir) {
+  rmSync(join(sessionDir, 'metrics'), { recursive: true, force: true });
+}
+
+// Session end, every session: files not written for REPORT_METRIC_RETENTION_MS are removed, and so is the metrics directory
+// once it is empty. Returns the number of files removed.
+export function pruneReportMetricFiles(sessionDir, now = Date.now(), maxAgeMs = REPORT_METRIC_RETENTION_MS) {
+  const dir = join(sessionDir, 'metrics');
+  let removed = 0;
+  let names;
+  try {
+    names = readdirSync(dir);
+  } catch {
+    return 0;
+  }
+  for (const name of names) {
+    const path = join(dir, name);
+    try {
+      if (now - statSync(path).mtimeMs > maxAgeMs) {
+        unlinkSync(path);
+        removed += 1;
+      }
+    } catch {
+      // a file that cannot be removed is left for the next session end
+    }
+  }
+  try {
+    if (readdirSync(dir).length === 0) rmdirSync(dir);
+  } catch {
+    // the directory is not empty or is gone
+  }
+  return removed;
 }
 
 // Reader side (HUD): the charts of each agent of a session, the main thread first. Files that are too large, unreadable or
