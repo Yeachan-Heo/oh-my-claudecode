@@ -149,8 +149,8 @@ async function main() {
   // A budget plan (omc budget) is enforced under hard even without a token or USD budget.
   const budgetCapable = enforce !== 'off' && (tokenBudget !== null || usdBudget !== null || enforce === 'hard');
   // A hard spend ceiling with a launch bound stops a subagent by its own spend (without it, the launch was refused).
-  const spend = spendPolicy(process.env);
-  const spendLaunch = spend !== null && spend.mode === 'hard' && spend.bound !== null ? spend : null;
+  const ceiling = spendPolicy(process.env);
+  const spendLaunch = ceiling !== null && ceiling.mode === 'hard' && ceiling.bound !== null ? ceiling : null;
   if (!budgetCapable && maxSteps === null && loopMode === null && spendLaunch === null) process.exit(0);
 
   const raw = await readStdin(3000);
