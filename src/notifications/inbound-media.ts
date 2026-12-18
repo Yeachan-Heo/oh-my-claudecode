@@ -80,6 +80,16 @@ export function attachmentPlaceholder(text: string, fileCount: number): string {
 }
 
 /**
+ * The text a session gets for a message: its own text, or the placeholder when it has none and carries files, then the
+ * parts. A message whose audio became a transcript keeps no placeholder: the transcript is its text.
+ */
+export function messageText(text: string, fileCount: number, parts: readonly string[]): string {
+  const hasTranscript = parts.some((part) => part.startsWith("[voice"));
+  const lead = hasTranscript ? text : attachmentPlaceholder(text, fileCount);
+  return [lead, ...parts].filter((part) => part !== "").join(" ");
+}
+
+/**
  * Saves the files of one message and returns the pane parts that name them, in order. An audio file is not kept: it
  * is transcribed and its text is returned as "[voice] <text>". A file that fails to download leaves no partial file
  * and gets "[attachment: unavailable]"; a file of an unknown type gets "[attachment: type not recognized]".

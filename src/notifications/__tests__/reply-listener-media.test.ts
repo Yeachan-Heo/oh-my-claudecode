@@ -258,7 +258,8 @@ describe("Telegram photos with OMC_CHANNEL_MEDIA=1", () => {
 
     await reply.pollTelegram(daemonConfig(), daemonState(), new reply.RateLimiter(60));
 
-    expect(mockSendToPane.mock.calls[0][1]).toMatch(/^\[user sent 1 attachment\(s\)\] \[attachment: .*p1-u\.jpg\]$/);
+    expect(mockSendToPane.mock.calls[0][1]).toContain("[user sent 1 attachment(s)] [attachment: ");
+    expect(mockSendToPane.mock.calls[0][1]).toContain(join(project, ".omc", "inbox", "608", "p1-u.jpg"));
   });
 
   it("saves at most 5 photos of a six-photo album", async () => {

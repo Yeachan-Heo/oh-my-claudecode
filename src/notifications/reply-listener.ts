@@ -101,6 +101,7 @@ import {
 import {
   ATTACHMENT_DOWNLOAD_TIMEOUT_MS,
   attachmentPlaceholder,
+  messageText,
   channelMediaEnabled,
   discordInboundFiles,
   mediaLimitBytes,
@@ -1957,7 +1958,7 @@ export async function discordMessageText(
     maxBytes: mediaLimitBytes(config.mediaMaxMb),
     transcribe: transcribeChannelAudio,
   });
-  return [attachmentPlaceholder(message.content, files.length), ...parts].filter((part) => part !== "").join(" ");
+  return messageText(message.content, files.length, parts);
 }
 
 /**
@@ -1980,7 +1981,7 @@ export async function slackMessageText(
     maxBytes: mediaLimitBytes(config.mediaMaxMb),
     transcribe: transcribeChannelAudio,
   });
-  return [attachmentPlaceholder(event.text, files.length), ...parts].filter((part) => part !== "").join(" ");
+  return messageText(event.text, files.length, parts);
 }
 
 /** The parts of a Telegram message this module reads. */
@@ -2050,9 +2051,8 @@ async function handleTelegramMedia(
   state.telegramLastUpdateId = lastUpdateId;
   writeDaemonState(state);
 
-  const rawCaption = updates.map((update) => update.message.caption ?? update.message.text ?? "").find((part) => part !== "") ?? "";
+  const caption = updates.map((update) => update.message.caption ?? update.message.text ?? "").find((part) => part !== "") ?? "";
   const files = updates.flatMap((update) => telegramFiles(update.message, config.telegramBotToken ?? ""));
-  const caption = attachmentPlaceholder(rawCaption, files.length);
   let parts: string[] = [];
   if (files.length > 0) {
     if (!mapping.projectPath) {
@@ -2067,7 +2067,7 @@ async function handleTelegramMedia(
   }
   const location = updates.map((update) => locationFromTelegram(update.message)).find((found) => found !== null);
   if (location) parts.push(await locationPart(location));
-  const text = [caption, ...parts].filter((part) => part !== "").join(" ");
+  const text = messageText(caption, files.length, parts);
   if (text === "") return;
 
   if (channelOpsEnabled()) {
