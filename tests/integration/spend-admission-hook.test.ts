@@ -83,8 +83,7 @@ function runHook(fx: Fixture, env: Record<string, string>, toolUseId = 'tu-1'): 
 function hookOutput(stdout: string): { permissionDecision?: string; permissionDecisionReason?: string; additionalContext?: string } {
   const text = stdout.trim();
   if (!text) return {};
-  const last = text.split('\n').filter(Boolean).at(-1) ?? '{}';
-  return JSON.parse(last).hookSpecificOutput ?? {};
+  return JSON.parse(text).hookSpecificOutput ?? {};
 }
 
 function reservations(dir: string): Array<{ bound_tokens?: number; state: string }> {
