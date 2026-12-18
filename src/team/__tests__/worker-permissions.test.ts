@@ -193,6 +193,9 @@ describe('read profile for roles without Write and Edit', () => {
       ).toEqual([
         '--permission-mode',
         'dontAsk',
+        '--strict-mcp-config',
+        '--mcp-config',
+        '{"mcpServers":{}}',
         '--allowedTools',
         'Read',
         'Grep',
@@ -241,11 +244,41 @@ describe('read profile for roles without Write and Edit', () => {
     expect(permission.flags).toContain('Bash(node "$CLAUDE_PLUGIN_ROOT"/bridge/cli.cjs team api:*)');
   });
 
-  it('codex read role keeps workspace-write with approval never asked', () => {
+  it('codex read role keeps workspace-write with approval never asked and the restricted surface', () => {
     withEnv(GUARDED_ENV, () => {
       expect(
         buildLaunchArgs('codex', { teamName: 't', workerName: 'w', cwd: '/tmp', role: 'architect', stateRoot: '/s' }),
+      ).toEqual([
+        '-s', 'workspace-write', '-a', 'never', '--add-dir', '/s',
+        '-c', 'web_search="disabled"', '-c', 'features.multi_agent=false', '-c', 'features.multi_agent_v2=false',
+      ]);
+    });
+  });
+
+  it('codex read role switches off the MCP servers of the Codex config', () => {
+    const codexHome = mkdtempSync(join(tmpdir(), 'worker-permissions-codex-home-'));
+    try {
+      writeFileSync(join(codexHome, 'config.toml'), '[mcp_servers.github]\ncommand = "npx"\n');
+      withEnv({ ...GUARDED_ENV, CODEX_HOME: codexHome }, () => {
+        expect(buildLaunchArgs('codex', { teamName: 't', workerName: 'w', cwd: '/tmp', role: 'critic' })).toEqual([
+          '-s', 'workspace-write', '-a', 'never',
+          '-c', 'mcp_servers.github.enabled=false',
+          '-c', 'web_search="disabled"', '-c', 'features.multi_agent=false', '-c', 'features.multi_agent_v2=false',
+        ]);
+      });
+    } finally {
+      rmSync(codexHome, { recursive: true, force: true });
+    }
+  });
+
+  it('OMC_RESTRICTED_SURFACE=0 keeps the read profiles without the restricted surface', () => {
+    withEnv({ ...GUARDED_ENV, OMC_RESTRICTED_SURFACE: '0' }, () => {
+      expect(
+        buildLaunchArgs('codex', { teamName: 't', workerName: 'w', cwd: '/tmp', role: 'architect', stateRoot: '/s' }),
       ).toEqual(['-s', 'workspace-write', '-a', 'never', '--add-dir', '/s']);
+      expect(
+        buildLaunchArgs('claude', { teamName: 't', workerName: 'w', cwd: '/tmp', role: 'architect', stateRoot: '/s' }),
+      ).not.toContain('--strict-mcp-config');
     });
   });
 });

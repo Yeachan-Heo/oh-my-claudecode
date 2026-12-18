@@ -13,6 +13,9 @@ const REPO_ROOT = join(__dirname, '..', '..', '..');
 const CLI_ENTRY = join(REPO_ROOT, 'src', 'cli', 'index.ts');
 const TSX_LOADER = join(REPO_ROOT, 'node_modules', 'tsx', 'dist', 'loader.mjs');
 const ADVISOR_SCRIPT = join(REPO_ROOT, 'scripts', 'run-provider-advisor.js');
+// Codex arguments of a read-only run with no MCP server configured: the three trailing pairs of the restricted surface.
+const CODEX_RESTRICT_TAIL = ['-c', 'web_search="disabled"', '-c', 'features.multi_agent=false', '-c', 'features.multi_agent_v2=false'];
+const CLAUDE_RESTRICT_ARGS = ['--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}'];
 
 interface CliRunResult {
   status: number | null;
@@ -1567,7 +1570,7 @@ describe('omc ask read-only mode (per call, --read-only)', () => {
       const calls = JSON.parse(readFileSync(capturePath, 'utf8')) as Array<{ command: string; args: string[] }>;
       expect(calls[1]).toMatchObject({
         command: 'codex',
-        args: ['exec', '--sandbox', 'read-only', 'review this'],
+        args: ['exec', '--sandbox', 'read-only', ...CODEX_RESTRICT_TAIL, 'review this'],
       });
       expect(calls[1].args).not.toContain('--dangerously-bypass-approvals-and-sandbox');
     } finally {
@@ -1619,7 +1622,7 @@ describe('omc ask read-only mode (per call, --read-only)', () => {
       }>;
       expect(calls[1]).toMatchObject({
         command: 'codex',
-        args: ['exec', '--sandbox', 'read-only', '-'],
+        args: ['exec', '--sandbox', 'read-only', ...CODEX_RESTRICT_TAIL, '-'],
         options: { input: multilinePrompt },
       });
     } finally {
@@ -1666,7 +1669,7 @@ describe('omc ask read-only mode (per call, --read-only)', () => {
       const calls = JSON.parse(readFileSync(capturePath, 'utf8')) as Array<{ command: string; args: string[] }>;
       expect(calls[1]).toMatchObject({
         command: 'claude',
-        args: ['-p', 'review this', '--permission-mode', 'plan', '--tools', 'Read,Grep,Glob'],
+        args: ['-p', 'review this', '--permission-mode', 'plan', '--tools', 'Read,Grep,Glob', ...CLAUDE_RESTRICT_ARGS],
       });
     } finally {
       rmSync(wd, { recursive: true, force: true });
@@ -1694,7 +1697,7 @@ describe('omc ask read-only mode (per call, --read-only)', () => {
       }>;
       expect(calls[1]).toMatchObject({
         command: 'claude',
-        args: ['-p', '--permission-mode', 'plan', '--tools', 'Read,Grep,Glob'],
+        args: ['-p', '--permission-mode', 'plan', '--tools', 'Read,Grep,Glob', ...CLAUDE_RESTRICT_ARGS],
         options: { input: multilinePrompt },
       });
     } finally {
@@ -1720,6 +1723,89 @@ describe('omc ask read-only mode (per call, --read-only)', () => {
 
       const calls = JSON.parse(readFileSync(capturePath, 'utf8')) as Array<{ args: string[] }>;
       expect(calls.some((call) => call.args.includes('--always-approve'))).toBe(false);
+    } finally {
+      rmSync(wd, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('omc ask restricted surface of read-only runs', () => {
+  function writeCodexConfig(dir: string, config: string): string {
+    const codexHome = join(dir, 'codex-home');
+    mkdirSync(codexHome, { recursive: true });
+    writeFileSync(join(codexHome, 'config.toml'), config, 'utf8');
+    return codexHome;
+  }
+
+  it('switches off the MCP servers of codex in a read-only run and keeps the sandbox bypass out', () => {
+    const wd = mkdtempSync(join(tmpdir(), 'omc-ask-restricted-codex-'));
+    try {
+      const codexHome = writeCodexConfig(wd, '[mcp_servers.github]\ncommand = "npx"\n[mcp_servers.omc]\ncommand = "omc"\n');
+      const capturePath = join(wd, 'spawn-sync-calls.json');
+      const preludePath = writeSpawnSyncCapturePreludeNative(wd);
+      const result = runAdvisorScriptWithPrelude(
+        preludePath,
+        ['--read-only', 'codex', 'review this'],
+        wd,
+        { SPAWN_CAPTURE_PATH: capturePath, CODEX_HOME: codexHome },
+      );
+      expect(result.status).toBe(0);
+
+      const calls = JSON.parse(readFileSync(capturePath, 'utf8')) as Array<{ command: string; args: string[] }>;
+      expect(calls[1]).toMatchObject({
+        command: 'codex',
+        args: [
+          'exec', '--sandbox', 'read-only',
+          '-c', 'mcp_servers.github.enabled=false',
+          '-c', 'mcp_servers.omc.enabled=false',
+          ...CODEX_RESTRICT_TAIL,
+          'review this',
+        ],
+      });
+      expect(calls[1].args).not.toContain('--dangerously-bypass-approvals-and-sandbox');
+    } finally {
+      rmSync(wd, { recursive: true, force: true });
+    }
+  });
+
+  it('gives the read-only runs of claude the empty MCP configuration', () => {
+    const wd = mkdtempSync(join(tmpdir(), 'omc-ask-restricted-claude-'));
+    try {
+      const capturePath = join(wd, 'spawn-sync-calls.json');
+      const preludePath = writeSpawnSyncCapturePreludeNative(wd);
+      const result = runAdvisorScriptWithPrelude(
+        preludePath,
+        ['--read-only', 'claude', 'review this'],
+        wd,
+        { SPAWN_CAPTURE_PATH: capturePath },
+      );
+      expect(result.status).toBe(0);
+
+      const calls = JSON.parse(readFileSync(capturePath, 'utf8')) as Array<{ command: string; args: string[] }>;
+      expect(calls[1].args).toEqual(expect.arrayContaining(CLAUDE_RESTRICT_ARGS));
+    } finally {
+      rmSync(wd, { recursive: true, force: true });
+    }
+  });
+
+  it('gives the read-only runs the plain arguments when OMC_RESTRICTED_SURFACE is 0', () => {
+    const wd = mkdtempSync(join(tmpdir(), 'omc-ask-restricted-off-'));
+    try {
+      const codexHome = writeCodexConfig(wd, '[mcp_servers.github]\ncommand = "npx"\n');
+      const preludePath = writeSpawnSyncCapturePreludeNative(wd);
+      const env = { CODEX_HOME: codexHome, OMC_RESTRICTED_SURFACE: '0' };
+      const codexCapture = join(wd, 'codex-calls.json');
+      const claudeCapture = join(wd, 'claude-calls.json');
+      expect(runAdvisorScriptWithPrelude(preludePath, ['--read-only', 'codex', 'review this'], wd, { ...env, SPAWN_CAPTURE_PATH: codexCapture }).status).toBe(0);
+      expect(runAdvisorScriptWithPrelude(preludePath, ['--read-only', 'claude', 'review this'], wd, { ...env, SPAWN_CAPTURE_PATH: claudeCapture }).status).toBe(0);
+
+      const codexCalls = JSON.parse(readFileSync(codexCapture, 'utf8')) as Array<{ command: string; args: string[] }>;
+      expect(codexCalls[1]).toMatchObject({ command: 'codex', args: ['exec', '--sandbox', 'read-only', 'review this'] });
+      const claudeCalls = JSON.parse(readFileSync(claudeCapture, 'utf8')) as Array<{ command: string; args: string[] }>;
+      expect(claudeCalls[1]).toMatchObject({
+        command: 'claude',
+        args: ['-p', 'review this', '--permission-mode', 'plan', '--tools', 'Read,Grep,Glob'],
+      });
     } finally {
       rmSync(wd, { recursive: true, force: true });
     }
@@ -1838,6 +1924,18 @@ describe('scripts/lib/provider-args.mjs', () => {
     expect(buildProviderArgs('claude', 'p', { readOnly: true })).toEqual([
       '-p', 'p', '--permission-mode', 'plan', '--tools', 'Read,Grep,Glob',
     ]);
+  });
+
+  it('appends restrictArgs to the read-only codex and claude arguments only', () => {
+    const restrictArgs = ['-c', 'web_search="disabled"'];
+    expect(buildProviderArgs('codex', 'p', { readOnly: true, restrictArgs })).toEqual([
+      'exec', '--sandbox', 'read-only', '-c', 'web_search="disabled"', 'p',
+    ]);
+    expect(buildProviderArgs('claude', 'p', { readOnly: true, restrictArgs: CLAUDE_RESTRICT_ARGS })).toEqual([
+      '-p', 'p', '--permission-mode', 'plan', '--tools', 'Read,Grep,Glob', ...CLAUDE_RESTRICT_ARGS,
+    ]);
+    expect(buildProviderArgs('codex', 'p', { restrictArgs })).toEqual(['exec', '--dangerously-bypass-approvals-and-sandbox', 'p']);
+    expect(buildProviderArgs('gemini', 'p', { readOnly: true, restrictArgs })).toEqual(['-p', 'p', '--approval-mode', 'plan']);
   });
 
   it('maps each provider to its CLI binary', () => {

@@ -14,7 +14,10 @@ vi.mock('../../../team/cli-detection.js', () => ({
   probeTeamCli: mocks.probeTeamCli,
 }));
 
-import { doctorTeamRoutingCommand, permissionPostureLines } from '../doctor-team-routing.js';
+import { mkdtempSync, rmSync, writeFileSync } from 'fs';
+import { tmpdir } from 'os';
+import { join } from 'path';
+import { doctorTeamRoutingCommand, permissionPostureLines, readRoleLines } from '../doctor-team-routing.js';
 
 type Probe = {
   found: boolean;
@@ -247,6 +250,19 @@ describe('team worker permission posture', () => {
     expect(json.probes).toHaveLength(3);
     expect(json.permissions.mode).toBe('guarded');
     expect(json.permissions.lines).toContain('permissions: guarded (claude, codex); bypass: gemini, grok');
+  });
+
+  it('counts the Codex MCP servers that the read roles switch off', () => {
+    const codexHome = mkdtempSync(join(tmpdir(), 'doctor-team-routing-codex-'));
+    try {
+      writeFileSync(join(codexHome, 'config.toml'), '[mcp_servers.github]\ncommand = "npx"\n[mcp_servers.omc]\ncommand = "omc"\n');
+      expect(readRoleLines({ CODEX_HOME: codexHome }, '/nonexistent-repo')).toEqual([
+        'read roles: mcp off (2 codex servers)',
+      ]);
+      expect(readRoleLines({ CODEX_HOME: codexHome, OMC_RESTRICTED_SURFACE: '0' }, '/nonexistent-repo')).toEqual([]);
+    } finally {
+      rmSync(codexHome, { recursive: true, force: true });
+    }
   });
 
   it('fails with exit code 1 on an unknown switch value', async () => {
