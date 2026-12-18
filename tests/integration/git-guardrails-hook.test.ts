@@ -1,13 +1,16 @@
 import { execFileSync, spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import {
+  existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { afterAll, describe, expect, it } from 'vitest';
 import { resolveSessionStatePathsForHook } from '../../scripts/lib/state-root.mjs';
@@ -58,6 +61,7 @@ async function dirWithActiveMode(
 interface RunResult {
   code: number | null;
   stderr: string;
+  stdout: string;
 }
 
 function childEnvironment(env: Record<string, string>): NodeJS.ProcessEnv {
@@ -78,12 +82,16 @@ function runHookInput(
       env: childEnvironment(env),
       stdio: ['pipe', 'pipe', 'pipe'],
     });
+    let stdout = '';
     let stderr = '';
+    child.stdout.on('data', (chunk) => {
+      stdout += String(chunk);
+    });
     child.stderr.on('data', (chunk) => {
       stderr += String(chunk);
     });
     child.on('error', reject);
-    child.on('close', (code) => resolve({ code, stderr }));
+    child.on('close', (code) => resolve({ code, stderr, stdout }));
     child.stdin.write(input);
     child.stdin.end();
   });
@@ -1068,7 +1076,7 @@ describe('git-guardrails hook', () => {
     expect(result.stderr).toContain('blocked "nest too deep to inspect"');
   });
 
-  it('registers the guard script as the Bash PreToolUse hook with a five-second timeout', () => {
+  it('registers the guard script as the Bash PreToolUse hook with a twenty-second timeout', () => {
     const manifest = JSON.parse(
       readFileSync(join(root, 'hooks', 'hooks.json'), 'utf8'),
     ) as {
@@ -1090,7 +1098,7 @@ describe('git-guardrails hook', () => {
           type: 'command',
           command: 'node',
           args: expect.arrayContaining(['${CLAUDE_PLUGIN_ROOT}/scripts/git-guardrails.mjs']),
-          timeout: 5,
+          timeout: 20,
         }),
       ]),
     );
@@ -1118,7 +1126,7 @@ describe('git-guardrails hook', () => {
       (resolve, reject) => {
         child.on('error', reject);
         child.on('close', (code) =>
-          resolve({ code, stderr, elapsedMs: performance.now() - startedAt }),
+          resolve({ code, stderr, stdout: '', elapsedMs: performance.now() - startedAt }),
         );
       },
     );
@@ -1164,7 +1172,7 @@ describe('git-guardrails hook', () => {
       (resolve, reject) => {
         child.on('error', reject);
         child.on('close', (code) =>
-          resolve({ code, stderr, elapsedMs: performance.now() - startedAt }),
+          resolve({ code, stderr, stdout: '', elapsedMs: performance.now() - startedAt }),
         );
       },
     );
@@ -1395,5 +1403,188 @@ describe('git-guardrails hook', () => {
       expect(result.code).toBe(2);
       expect(result.stderr).toContain('git branch -D');
     });
+  });
+});
+
+describe('git-guardrails snapshots of a dirty worktree (OMC_PRESERVE_DIRTY)', () => {
+  const preserve = { OMC_PRESERVE_DIRTY: '1' };
+  const identity = {
+    GIT_AUTHOR_NAME: 'test',
+    GIT_AUTHOR_EMAIL: 'test@example.invalid',
+    GIT_COMMITTER_NAME: 'test',
+    GIT_COMMITTER_EMAIL: 'test@example.invalid',
+  };
+
+  function git(cwd: string, args: string[]): string {
+    return execFileSync('git', args, { cwd, encoding: 'utf8', env: { ...process.env, ...identity } });
+  }
+
+  // A repository with one commit and one tracked change, plus an untracked file.
+  function dirtyRepo(): string {
+    const dir = freshGitDir();
+    writeFileSync(join(dir, 'tracked.txt'), 'one\n');
+    git(dir, ['add', 'tracked.txt']);
+    git(dir, ['commit', '-q', '-m', 'init']);
+    writeFileSync(join(dir, 'tracked.txt'), 'two\n');
+    writeFileSync(join(dir, 'new.txt'), 'untracked\n');
+    return dir;
+  }
+
+  function snapshots(repo: string): string[] {
+    const root = join(repo, '.git', 'omc-preserve');
+    return existsSync(root) ? readdirSync(root).sort() : [];
+  }
+
+  function sha256(path: string): string {
+    return createHash('sha256').update(readFileSync(path)).digest('hex');
+  }
+
+  function manifestOf(repo: string): Record<string, unknown> {
+    const [name] = snapshots(repo);
+    return JSON.parse(readFileSync(join(repo, '.git', 'omc-preserve', name, 'manifest.json'), 'utf8'));
+  }
+
+  it('snapshots before reset --hard and lets it run when the guard is off', async () => {
+    const repo = dirtyRepo();
+    const result = await runHook('git reset --hard', preserve, repo);
+
+    expect(result.code).toBe(0);
+    expect(snapshots(repo)).toHaveLength(1);
+    expect(result.stdout).toContain(join(repo, '.git', 'omc-preserve', snapshots(repo)[0]));
+    expect(result.stdout).toContain('Dirty worktree preserved at');
+  });
+
+  it('snapshots with the guard explicitly off and never blocks', async () => {
+    const repo = dirtyRepo();
+    const result = await runHook('git reset --hard', { ...preserve, OMC_GIT_GUARDRAILS: '0' }, repo);
+
+    expect(result.code).toBe(0);
+    expect(snapshots(repo)).toHaveLength(1);
+  });
+
+  it('writes nothing without the switch', async () => {
+    const repo = dirtyRepo();
+    const result = await runHook('git reset --hard', {}, repo);
+
+    expect(result.code).toBe(0);
+    expect(snapshots(repo)).toEqual([]);
+  });
+
+  it('keeps the ignored and untracked files that git clean -fdx removes, copied with the same hashes', async () => {
+    const repo = dirtyRepo();
+    writeFileSync(join(repo, '.gitignore'), 'ignored.log\n');
+    git(repo, ['add', '.gitignore']);
+    git(repo, ['commit', '-q', '-m', 'ignore']);
+    writeFileSync(join(repo, 'ignored.log'), 'ignored\n');
+    const hashes = { 'new.txt': sha256(join(repo, 'new.txt')), 'ignored.log': sha256(join(repo, 'ignored.log')) };
+
+    const result = await runHook('git clean -fdx', preserve, repo);
+    expect(result.code).toBe(0);
+    git(repo, ['clean', '-fdx']);
+
+    const [name] = snapshots(repo);
+    expect(existsSync(join(repo, '.git', 'omc-preserve', name, 'manifest.json'))).toBe(true);
+    for (const [file, hash] of Object.entries(hashes)) {
+      expect(sha256(join(repo, '.git', 'omc-preserve', name, 'untracked', file))).toBe(hash);
+    }
+  });
+
+  it('snapshots the worktree named by git -C, not the working directory', async () => {
+    const root = freshGitDir();
+    const main = join(root, 'main');
+    const wt = join(root, 'wt');
+    mkdirSync(main);
+    mkdirSync(wt);
+    gitInit(main);
+    gitInit(wt);
+    writeFileSync(join(wt, 'tracked.txt'), 'one\n');
+    git(wt, ['add', 'tracked.txt']);
+    git(wt, ['commit', '-q', '-m', 'init']);
+    writeFileSync(join(wt, 'tracked.txt'), 'two\n');
+
+    const result = await runHook('git -C ../wt reset --hard', preserve, main);
+
+    expect(result.code).toBe(0);
+    expect(snapshots(main)).toEqual([]);
+    expect(manifestOf(wt).worktree).toBe(resolve(main, '../wt'));
+    const [name] = snapshots(wt);
+    expect(readFileSync(join(wt, '.git', 'omc-preserve', name, 'diff.patch'), 'utf8')).toContain('+two');
+  });
+
+  it('snapshots the directory of a cd before git clean -fd', async () => {
+    const root = freshGitDir();
+    const sub = join(root, 'sub');
+    mkdirSync(sub);
+    gitInit(sub);
+    writeFileSync(join(sub, 'new.txt'), 'untracked\n');
+
+    const result = await runHook('cd sub && git clean -fd', preserve, root);
+
+    expect(result.code).toBe(0);
+    expect(snapshots(sub)).toHaveLength(1);
+    expect(manifestOf(sub).worktree).toBe(sub);
+  });
+
+  it('marks a target taken from an expansion as uncertain, and refuses it under require', async () => {
+    const repo = dirtyRepo();
+    const first = await runHook('git -C "$DIR" reset --hard', preserve, repo);
+    expect(first.code).toBe(0);
+    expect(manifestOf(repo)).toMatchObject({ targetUncertain: true, snapshotComplete: false });
+
+    const required = await runHook('git -C "$DIR" reset --hard', { OMC_PRESERVE_DIRTY: 'require' }, repo);
+    expect(required.code).toBe(2);
+    expect(required.stderr).toContain('target-unknown');
+  });
+
+  it('refuses under require when an untracked file is over the byte limit', async () => {
+    const repo = dirtyRepo();
+    writeFileSync(join(repo, 'big.txt'), 'x'.repeat(200));
+    const env = { OMC_PRESERVE_DIRTY: 'require', OMC_PRESERVE_MAX_BYTES: '50' };
+
+    const result = await runHook('git reset --hard', env, repo);
+
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain('max-bytes');
+  });
+
+  it('snapshots a command whose label the guard cannot read, with the guard off', async () => {
+    const repo = dirtyRepo();
+    const result = await runHook('echo x | xargs git clean -fd', preserve, repo);
+
+    expect(result.code).toBe(0);
+    expect(snapshots(repo)).toHaveLength(1);
+    expect(manifestOf(repo)).toMatchObject({ targetUncertain: true });
+  });
+
+  it('takes one snapshot when the same blocked command runs twice', async () => {
+    const repo = dirtyRepo();
+    const env = { OMC_GIT_GUARDRAILS: '1', ...preserve };
+
+    expect((await runHook('git reset --hard', env, repo)).code).toBe(2);
+    expect((await runHook('git reset --hard', env, repo)).code).toBe(2);
+    expect(snapshots(repo)).toHaveLength(1);
+  });
+
+  it('records the tip of a branch that git branch -D deletes, without a tree snapshot', async () => {
+    const repo = dirtyRepo();
+    git(repo, ['branch', 'feature']);
+    const tip = git(repo, ['rev-parse', 'feature']).trim();
+
+    const result = await runHook('git branch -D feature', preserve, repo);
+
+    expect(result.code).toBe(0);
+    const [name] = snapshots(repo);
+    expect(JSON.parse(readFileSync(join(repo, '.git', 'omc-preserve', name, 'branch-tips.json'), 'utf8'))).toEqual({
+      feature: tip,
+    });
+    expect(existsSync(join(repo, '.git', 'omc-preserve', name, 'manifest.json'))).toBe(false);
+  });
+
+  it('takes no snapshot before git push', async () => {
+    const repo = dirtyRepo();
+    const result = await runHook('git push origin main', preserve, repo);
+
+    expect(result.code).toBe(0);
+    expect(snapshots(repo)).toEqual([]);
   });
 });
