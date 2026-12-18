@@ -11,6 +11,7 @@ import { add, ftsStoreUnavailableReason, search, type FtsStore } from '../../../
 import { withOutputIndex } from '../output-tools.js';
 import { capToolText } from '../tool-output.js';
 import { RUN_TIMEOUT_MS, runProgram, type RunResult, type SandboxLanguage } from './runner.js';
+import { storeAddTool } from './store-add.js';
 
 /** A run whose full output is at most this many bytes comes back whole. */
 const INLINE_MAX_BYTES = 4096;
@@ -217,4 +218,4 @@ const sandboxBatchTool = {
 };
 
 /** The sandbox tools, registered only with OMC_ENABLE_TOOLS=sandbox. */
-export const sandboxTools = [sandboxRunTool, sandboxBatchTool];
+export const sandboxTools = [sandboxRunTool, sandboxBatchTool, storeAddTool];

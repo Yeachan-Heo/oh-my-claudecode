@@ -3,7 +3,7 @@
  * OMC_DISABLE_TOOLS, the run of python, node and bash in a child process with a 30 s limit, and the reply of a large
  * output: its best chunks for `intent` and its sha, which output_fetch reads back from the output index.
  */
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -162,5 +162,62 @@ describe('sandbox_batch: commands in order, their outputs in the index, hits for
   it('refuses more than 10 commands and more than 5 queries', async () => {
     expect((await call('sandbox_batch', { commands: Array.from({ length: 11 }, () => 'echo x') })).isError).toBe(true);
     expect((await call('sandbox_batch', { commands: ['echo x'], queries: ['a', 'b', 'c', 'd', 'e', 'f'] })).isError).toBe(true);
+  });
+});
+
+describe('store_add: files, directories and URLs as doc: sources', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('is registered in the sandbox category with destructiveHint', () => {
+    const tool = toolNamed('store_add');
+    expect(tool.category).toBe('sandbox');
+    expect(tool.annotations?.destructiveHint).toBe(true);
+  });
+
+  it('indexes a project file and finds its words with output_search source doc:', async () => {
+    const reply = await call('store_add', { path: 'package.json', label: 'pkgjson' });
+    expect(reply.isError).toBeUndefined();
+    expect(replyText(reply)).toContain('1 document(s) under doc:pkgjson');
+    expect(replyText(reply)).toMatch(/sha=[0-9a-f]{12} package\.json/);
+    const hits = replyText(await call('output_search', { query: 'claudecode', source: 'doc:' }));
+    expect(hits).toContain('doc:pkgjson');
+  });
+
+  it('indexes the text files of a project directory', async () => {
+    const reply = await call('store_add', { path: 'src/tools/sandbox', label: 'sandboxsrc' });
+    expect(reply.isError).toBeUndefined();
+    expect(replyText(reply)).toMatch(/\d+ document\(s\) under doc:sandboxsrc/);
+    expect(replyText(reply)).toContain('store-add.ts');
+  });
+
+  it('refuses a URL in the metadata range before it requests it', async () => {
+    const fetchSpy = vi.fn();
+    vi.stubGlobal('fetch', fetchSpy);
+    const reply = await call('store_add', { url: 'http://169.254.169.254/', label: 'meta' });
+    expect(reply.isError).toBe(true);
+    expect(replyText(reply)).toContain('blocked');
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it('indexes a text URL reply, and refuses a reply that is not text', async () => {
+    vi.stubGlobal('fetch', async () => new Response('hello from the stub page', { headers: { 'content-type': 'text/plain' } }));
+    const reply = await call('store_add', { url: 'https://example.com/page', label: 'web' });
+    expect(reply.isError).toBeUndefined();
+    expect(replyText(reply)).toContain('1 document(s) under doc:web');
+    expect(replyText(await call('output_search', { query: 'stub', source: 'doc:' }))).toContain('doc:web');
+
+    vi.stubGlobal('fetch', async () => new Response('\x89PNG', { headers: { 'content-type': 'image/png' } }));
+    const image = await call('store_add', { url: 'https://example.com/image.png', label: 'web' });
+    expect(image.isError).toBe(true);
+    expect(replyText(image)).toContain('is not text');
+  });
+
+  it('refuses both path and url, a label with a space, and a path outside the project', async () => {
+    expect((await call('store_add', { path: 'README.md', url: 'https://example.com/', label: 'x' })).isError).toBe(true);
+    expect((await call('store_add', { label: 'x' })).isError).toBe(true);
+    expect((await call('store_add', { path: 'README.md', label: 'bad label' })).isError).toBe(true);
+    expect((await call('store_add', { path: '/etc/hosts', label: 'hosts' })).isError).toBe(true);
   });
 });
