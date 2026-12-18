@@ -13,6 +13,7 @@ import { createHash } from 'node:crypto';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import process from 'node:process';
 import { pathToFileURL } from 'node:url';
 import { getClaudeConfigDir } from '../../../scripts/lib/config-dir.mjs';
 import { loadPublicBoundaryRules, scanLines } from '../../../scripts/lib/public-boundary.mjs';
