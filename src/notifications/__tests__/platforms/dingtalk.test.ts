@@ -192,7 +192,7 @@ describe("DingTalk Stream adapter", () => {
       routes: [],
       allowed,
       firstSeen: () => true,
-      lookupReply: () => undefined,
+      lookupReply: () => null,
       paneOfSession: () => undefined,
     };
     const base = { platform: "dingtalk", chat: "cid-1", sender: "x", messageId: "m9", text: "hi" };
