@@ -67,17 +67,48 @@ async function agentResultTarget(data) {
   }
 }
 
-// Gives the declaration that the Agent call left pending (OMC_AGENT_YIELD=1) to the subagent that starts: its record names the declared
-// schema, steps and workpool. Imported only with the switch on; a failure leaves the subagent undeclared.
+// The state root and the session of a hook call, when OMC_AGENT_YIELD=1. The structured-result modules are imported only with the switch on.
+async function yieldContext(data) {
+  if (process.env.OMC_AGENT_YIELD !== '1') return undefined;
+  const { hookSessionId } = await import('./lib/agent-result-store.mjs');
+  const { resolveOmcStateRoot } = await import('./lib/state-root.mjs');
+  const omcRoot = await resolveOmcStateRoot(typeof data.cwd === 'string' && data.cwd ? data.cwd : process.cwd());
+  return { omcRoot, sessionId: hookSessionId(data) };
+}
+
+// Gives the declaration that the Agent call left pending to the subagent that starts: its record names the declared schema, steps and
+// workpool. A failure leaves the subagent undeclared (fail-open).
 async function adoptAgentDeclaration(data) {
-  if (process.env.OMC_AGENT_YIELD !== '1') return;
   try {
-    const { hookSessionId } = await import('./lib/agent-result-store.mjs');
+    const context = await yieldContext(data);
+    if (!context) return;
     const { adoptPendingDeclaration } = await import('./lib/agent-yield.mjs');
-    const { resolveOmcStateRoot } = await import('./lib/state-root.mjs');
-    const omcRoot = await resolveOmcStateRoot(typeof data.cwd === 'string' && data.cwd ? data.cwd : process.cwd());
-    adoptPendingDeclaration(omcRoot, hookSessionId(data), data.agent_id, data.agent_type);
+    adoptPendingDeclaration(context.omcRoot, context.sessionId, data.agent_id, data.agent_type);
   } catch { /* fail-open: the subagent runs without a declaration */ }
+}
+
+// The next step of a declared subagent that ended its turn, moved on in its record; undefined when it has no step left (fail-open).
+async function nextAgentStep(data) {
+  try {
+    const context = await yieldContext(data);
+    if (!context) return undefined;
+    const { advanceAgentStep } = await import('./lib/agent-yield.mjs');
+    return advanceAgentStep(context.omcRoot, context.sessionId, data.agent_id);
+  } catch {
+    return undefined;
+  }
+}
+
+// Whether the subagent declared a structured result that it has not submitted (fail-open: not pending).
+async function agentYieldPending(data) {
+  try {
+    const context = await yieldContext(data);
+    if (!context) return false;
+    const { yieldPendingOf } = await import('./lib/agent-yield.mjs');
+    return yieldPendingOf(context.omcRoot, context.sessionId, data.agent_id);
+  } catch {
+    return false;
+  }
 }
 
 // The value the agent yielded through agent_yield (OMC_AGENT_YIELD=1), or undefined when it yielded none. Imported only with the switch on.
@@ -124,8 +155,15 @@ async function main() {
       await adoptAgentDeclaration(data);
       result = await processSubagentStart(data);
     } else if (action === 'stop') {
+      // A declared step that is due goes to the subagent, which keeps working: the stop is not answered here and its reservation stays.
+      const step = await nextAgentStep(data);
+      if (step !== undefined) {
+        console.log(JSON.stringify({ continue: true, hookSpecificOutput: { hookEventName: 'SubagentStop', additionalContext: step } }));
+        return;
+      }
+      const yieldPending = await agentYieldPending(data);
       try {
-        result = await processSubagentStop(data);
+        result = await processSubagentStop(data, { yieldPending });
       } finally {
         // A blocked stop keeps the agent working, so its reservation stays; a failed stop still releases it.
         if (result?.decision !== 'block') await runAgentPool(data);

@@ -452,3 +452,35 @@ function readJsonFile(file) {
     return undefined;
   }
 }
+
+/**
+ * The next step of a declared agent that finished its turn: the step number moves on in its record, and the text of the step is returned.
+ * Undefined when the agent has no steps left (or no record, or the record is busy: the stop then goes to the completion gate).
+ */
+export function advanceAgentStep(omcRoot, sessionId, agentId) {
+  const file = yieldRecordFile(omcRoot, sessionId, agentId);
+  if (file === undefined || !existsSync(file)) return undefined;
+  const locked = withStateFileLockSync(file, () => {
+    const record = readYieldRecord(file);
+    const declaration = record?.declaration;
+    if (!Array.isArray(declaration?.steps) || declaration.step >= declaration.steps.length) return undefined;
+    const step = declaration.step + 1;
+    atomicWriteFileSync(file, JSON.stringify({ ...record, declaration: { ...declaration, step } }, null, 2));
+    return renderStep(declaration, step);
+  });
+  return locked.acquired ? locked.value : undefined;
+}
+
+/**
+ * Whether the agent declared a structured result that it has not submitted: a workpool with items missing, or a schema with no terminal
+ * result. An agent with no declaration, or with steps only, is never pending.
+ */
+export function yieldPendingOf(omcRoot, sessionId, agentId) {
+  const file = yieldRecordFile(omcRoot, sessionId, agentId);
+  const record = file === undefined ? undefined : readYieldRecord(file);
+  const declaration = record?.declaration;
+  if (!declaration) return false;
+  if (Array.isArray(declaration.workpool)) return remainingKeys(record).length > 0;
+  if (declaration.schema !== undefined) return !record.terminal;
+  return false;
+}

@@ -155,6 +155,8 @@ export interface SubagentStopInput {
 export interface SubagentStopOptions {
   /** Clock in ms (test seam). Defaults to Date.now. */
   now?: () => number;
+  /** The agent declared a structured result (OMC_AGENT_YIELD=1) that agent_yield has not submitted; read by the completion gate. */
+  yieldPending?: boolean;
 }
 
 export interface HookOutput {
@@ -1085,6 +1087,7 @@ export function processSubagentStop(
           attempts: gated.stop_gate_attempts ?? 0,
           abnormal: isAbnormalTermination({ success: input.success, output: input.output ?? input.last_assistant_message }),
           openTasks: [],
+          yieldPending: options.yieldPending === true,
         });
         if (verdict.decision === "remind") {
           gated.stop_gate_attempts = (gated.stop_gate_attempts ?? 0) + 1;
