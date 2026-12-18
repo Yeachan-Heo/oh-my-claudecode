@@ -8,7 +8,14 @@
 
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'fs';
 import { dirname } from 'path';
-import { SandboxError, type SandboxProviderId, type SandboxSnapshotDescriptor, type SandboxState, type FidelityTier } from './spi.js';
+import {
+  SandboxError,
+  type FidelityTier,
+  type SandboxListing,
+  type SandboxProviderId,
+  type SandboxSnapshotDescriptor,
+  type SandboxState,
+} from './spi.js';
 
 export const PARENT_HOLDER = 'parent';
 export const branchHolder = (branchIsolationId: string): string => `branch:${branchIsolationId}`;
@@ -24,6 +31,7 @@ export interface SnapshotRecord {
 export interface BranchRecord {
   readonly provider_id: SandboxProviderId;
   readonly branch_isolation_id: string;
+  readonly snapshot_id: string;
   readonly snapshot_ref: string;
   readonly location: string;
   readonly egress_policy_id: string | null;
@@ -88,4 +96,22 @@ export function dropHolder(registry: SandboxRegistry, ref: string, holder: strin
   if (record.holders.length > 0) return undefined;
   delete registry.snapshots[ref];
   return record;
+}
+
+/** The snapshots and branches one provider holds, in the shape `list` shows them. */
+export function listProvider(registry: SandboxRegistry, providerId: SandboxProviderId): SandboxListing {
+  const snapshots = Object.values(registry.snapshots)
+    .filter((record) => record.provider_id === providerId)
+    .map((record) => record.descriptor);
+  const branches = Object.values(registry.branches)
+    .filter((branch) => branch.provider_id === providerId)
+    .map((branch) => ({
+      branch_isolation_id: branch.branch_isolation_id,
+      snapshot_id: branch.snapshot_id,
+      provider_id: branch.provider_id,
+      location: branch.location,
+      egress_policy_id: branch.egress_policy_id,
+      achieved_fidelity: branch.achieved_fidelity,
+    }));
+  return { snapshots, branches };
 }

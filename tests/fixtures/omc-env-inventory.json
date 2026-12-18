@@ -590,6 +590,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_SANDBOX",
+      "class": "internal"
+    },
+    {
       "name": "OMC_SANDBOX_MODE",
       "class": "internal"
     },

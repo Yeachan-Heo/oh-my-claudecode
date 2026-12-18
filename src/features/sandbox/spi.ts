@@ -58,7 +58,6 @@ export interface SandboxBranchHandle {
 
 export interface SnapshotRequest {
   readonly target_tier: FidelityTier;
-  readonly label: string;
 }
 
 /** Stable error codes. The message is for people; the code is for callers and tests. */
@@ -79,6 +78,14 @@ export class SandboxError extends Error {
   }
 }
 
+/** A branch as listed: the handle without the child environment, which is never stored. */
+export type SandboxBranchSummary = Omit<SandboxBranchHandle, 'child_env'>;
+
+export interface SandboxListing {
+  readonly snapshots: readonly SandboxSnapshotDescriptor[];
+  readonly branches: readonly SandboxBranchSummary[];
+}
+
 export interface SandboxProvider {
   readonly id: SandboxProviderId;
   /** The most faithful tier this provider reaches. */
@@ -90,6 +97,7 @@ export interface SandboxProvider {
   destroy(branchIsolationId: string): void;
   /** Releases the parent holder of a snapshot; the snapshot goes once no holder is left. */
   release(snapshotId: string): void;
+  list(): SandboxListing;
 }
 
 const TIER_RANK: Readonly<Record<FidelityTier, number>> = {

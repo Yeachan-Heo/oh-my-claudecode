@@ -14,6 +14,7 @@ import {
   branchHolder,
   dropHolder,
   findSnapshot,
+  listProvider,
   readRegistry,
   writeRegistry,
   type SandboxRegistry,
@@ -27,6 +28,7 @@ import {
   type SandboxProvider,
   type SandboxSnapshotDescriptor,
   type SandboxBranchHandle,
+  type SandboxListing,
   type SnapshotRequest,
 } from './spi.js';
 
@@ -128,9 +130,11 @@ export function createLocalWorktreeProvider(cwd: string): SandboxProvider {
       const achieved = 'filesystem_only' as const;
       const child_env = scrubSandboxEnv(process.env).child_env;
       found.record.holders.push(branchHolder(branchIsolationId));
+      const snapshot_id = found.record.descriptor.snapshot_id;
       registry.branches[branchIsolationId] = {
         provider_id: 'local_worktree',
         branch_isolation_id: branchIsolationId,
+        snapshot_id,
         snapshot_ref: found.ref,
         location,
         egress_policy_id: null,
@@ -139,7 +143,7 @@ export function createLocalWorktreeProvider(cwd: string): SandboxProvider {
       save(registry);
       return {
         branch_isolation_id: branchIsolationId,
-        snapshot_id: found.record.descriptor.snapshot_id,
+        snapshot_id,
         provider_id: 'local_worktree',
         location,
         egress_policy_id: null,
@@ -171,6 +175,10 @@ export function createLocalWorktreeProvider(cwd: string): SandboxProvider {
       const gone = dropHolder(registry, found.ref, PARENT_HOLDER);
       save(registry);
       if (gone) removeShadowRef(root, gone.native_ref);
+    },
+
+    list(): SandboxListing {
+      return listProvider(load(), 'local_worktree');
     },
   };
 }
