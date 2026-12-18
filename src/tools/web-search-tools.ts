@@ -1,12 +1,13 @@
 /**
  * The web_search tool (group `web`, registered only when OMC_ENABLE_TOOLS names `web`). It searches through the
  * configured provider (web-search/select.ts), keeps a successful answer for the cache window (web-search/cache.ts),
- * and returns one JSON line per row after a meta line.
+ * and returns the rows framed as untrusted data (web-search/wrap.ts).
  */
 
 import { z } from 'zod';
 import type { ToolDef } from '../mcp/tool-registry.js';
 import { cacheMinutes, getCached, putCached } from './web-search/cache.js';
+import { frameWebSearch } from './web-search/wrap.js';
 import { webSearch } from './web-search/select.js';
 import { WebSearchError, type FetchLike, type WebProviderId, type WebRow, type WebSearchRequest } from './web-search/types.js';
 
@@ -27,16 +28,12 @@ interface ToolResult {
   isError?: boolean;
 }
 
-function frame(rows: WebRow[], meta: { provider?: WebProviderId; cached: boolean }): string {
-  return [JSON.stringify(meta), ...rows.map((row) => JSON.stringify(row))].join('\n');
-}
-
 function reply(text: string, isError = false): ToolResult {
   return isError ? { content: [{ type: 'text', text }], isError: true } : { content: [{ type: 'text', text }] };
 }
 
 function failure(message: string, provider?: WebProviderId): ToolResult {
-  return reply(frame([{ kind: 'error', message }], { provider, cached: false }), true);
+  return reply(frameWebSearch([{ kind: 'error', message }], { provider, cached: false }), true);
 }
 
 const defaultFetch: FetchLike = (url, init) => fetch(url, init);
@@ -60,12 +57,12 @@ export function buildWebSearchTools(env: NodeJS.ProcessEnv, fetchImpl: FetchLike
         const key = JSON.stringify([env.OMC_WEB_SEARCH_PROVIDER ?? '', req.count, req.query]);
         if (minutes > 0) {
           const hit = getCached(key);
-          if (hit !== undefined) return reply(frame(hit.rows, { provider: hit.provider, cached: true }));
+          if (hit !== undefined) return reply(frameWebSearch(hit.rows, { provider: hit.provider, cached: true }));
         }
         try {
           const result = await webSearch(req, { env, fetchImpl });
           if (minutes > 0) putCached(key, result, minutes);
-          return reply(frame(result.rows, { provider: result.provider, cached: false }));
+          return reply(frameWebSearch(result.rows, { provider: result.provider, cached: false }));
         } catch (error) {
           const message = error instanceof Error ? error.message : 'web search failed';
           const provider = error instanceof WebSearchError && error.provider !== 'select' ? error.provider : undefined;

@@ -8,3 +8,5 @@ export function cutText(value: unknown, max: number): string;
 export function capText(value: unknown, max: number, whole?: unknown): string;
 export const HOOK_OUTPUT_MAX_CHARS: number;
 export function cleanHookOutput<T>(output: T, options?: { identifiers?: unknown; substitutions?: unknown; max?: number; whole?: unknown }): T;
+export function untrustedEnvelope(value: unknown, source: unknown): string;
+export function untrustedEnvelopeAround(text: unknown, source: unknown): string;
