@@ -867,6 +867,26 @@ Used internally by the `deepinit` skill (`/oh-my-claudecode:deepinit`) to enable
 
 ---
 
+## jq
+
+Jq with the program built in: no jq binary is needed. Registered only when `OMC_ENABLE_TOOLS` names `jq`. The filter runs in a tool worker under a time limit, so a filter that does not end is stopped.
+
+### Tool
+
+#### `jq_query`
+
+Runs a jq filter on JSON text (`input`) or on a JSON file inside the project (`file`, at most 10 MB). `raw`, `compact`, and `slurp` set the jq options `-r`, `-c`, and `-s`; `args` and `argjson` set named variables (`--arg`, `--argjson`). `timeoutMs` sets the time limit (default 5000). The output is capped at 64 KB. A jq error comes back as an error result with jq's message.
+
+```
+jq_query(filter=".a | map(. * 2)", input='{"a":[1,2,3]}', compact=true)
+jq_query(filter=".name", input='{"name":"x"}', raw=true)
+jq_query(filter="$n", argjson={"n": 7}, input="null")
+```
+
+For a jq pipeline in Bash, use `omc jq` (see [REFERENCE.md](REFERENCE.md#omc-jq)).
+
+---
+
 ## Enabling Tool Groups
 
 Set `OMC_ENABLE_TOOLS` to a comma-separated list of opt-in group names to register their tools on the standalone MCP server and the in-process server when the server starts. Opt-in groups are off by default, so the default tool list does not change. Names are case-insensitive. An unknown name is reported once on stderr and ignored. A group named in both `OMC_ENABLE_TOOLS` and `OMC_DISABLE_TOOLS` stays hidden.
@@ -890,6 +910,7 @@ While a group is enabled, the server sends one instructions line for it.
 | `research` | `research_start`, `research_ledger`, `research_exec`, `research_complete` |
 | `ssh` | `ssh_exec` |
 | `image` | `generate_image` |
+| `jq` | `jq_query` |
 
 ## Disabling Tool Groups
 
