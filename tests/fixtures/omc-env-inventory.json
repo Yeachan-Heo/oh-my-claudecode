@@ -870,6 +870,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_WATCH",
+      "class": "internal"
+    },
+    {
       "name": "OMC_WEBHOOK",
       "class": "internal"
     },
