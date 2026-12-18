@@ -21,7 +21,7 @@ Examples:
 /oh-my-claudecode:ask antigravity "suggest UX improvements for this flow"
 /oh-my-claudecode:ask claude "draft an implementation plan for issue #123"
 /oh-my-claudecode:ask cursor "apply this implementation plan"
-/oh-my-claudecode:ask muse --agent-prompt critic "review this plan"
+/oh-my-claudecode:ask codex --agent-prompt critic "review this plan"
 ```
 
 ## Routing
@@ -31,6 +31,8 @@ Examples:
 ```bash
 omc ask {{ARGUMENTS}}
 ```
+
+Agent roles analyst, architect, code-reviewer, critic, document-specialist, explore and security-reviewer run read-only by default on claude, codex and gemini; pass `--allow-write` to give them write access.
 
 **Do NOT manually construct raw provider CLI commands.** Never run `codex`, `claude`, `gemini`, `agy`, `grok`, `cursor-agent`, or `muse` directly to fulfill this skill. The `omc ask` wrapper handles correct flag selection, artifact persistence, and provider-version compatibility automatically. Manually assembling provider CLI flags will produce incorrect or outdated invocations.
 
