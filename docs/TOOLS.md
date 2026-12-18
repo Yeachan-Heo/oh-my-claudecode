@@ -805,7 +805,7 @@ task_list(done=[1], advance=true)
 
 ## Output Index
 
-Search and read the outputs kept from compressed tool results. Registered only when `OMC_OUTPUT_INDEX=1` is set when the MCP server starts; the index is the `output` index (`<state root>/state/fts/output.db`), kept for 7 days. A compressed tool result (`OMC_COMPRESS_OUTPUT`) ends with a marker that names the `sha` to read with `output_fetch`.
+Search and read the outputs kept from compressed tool results. Registered only when `OMC_OUTPUT_INDEX=1` is set when the MCP server starts, or by the [compress group](#compress-on-request), which registers `output_fetch` alone; the index is the `output` index (`<state root>/state/fts/output.db`), kept for 7 days. A compressed tool result (`OMC_COMPRESS_OUTPUT`) ends with a marker that names the `sha` to read with `output_fetch`.
 
 ### Tools
 
@@ -824,6 +824,30 @@ A slice of the output of `sha` (`offset`, `limit` in characters), or the lines t
 ```
 output_fetch(sha="78cfb852edf4", pattern="FAIL", context_lines=1)
 output_fetch(sha="78cfb852edf4", offset=100, limit=50)
+```
+
+---
+
+## Compress on Request
+
+Compress a file of the project, or a text, on the model's request, and read the original back. Registered with `OMC_ENABLE_TOOLS=compress` (see [Enabling Tool Groups](#enabling-tool-groups)). The cut is the one of compressed tool results (`OMC_COMPRESS_OUTPUT`): a log, search result, diff or JSON document is cut, and a text that the cut does not shrink by 20% and 1 KiB is not returned. The masked original is kept in the `output` index for 7 days and in `<state root>/state/compress/<session>/<sha12>.txt`. Each call appends a row to `<state root>/state/compress/savings.jsonl` (30 days), which `ctx_stats` sums.
+
+### Tools
+
+#### `ctx_compress`
+
+Compresses `path` (a file of the project, read by the server, so its text does not pass through the model) or `content` (a text); give exactly one. The reply holds the compressed text, `hash` (12 characters), the token estimates (4 bytes per token; no tokenizer runs), the savings in percent, and the call `output_fetch {sha: <hash>}` that reads the original. A file outside the project is refused.
+
+```
+ctx_compress(path="logs/app.log")
+```
+
+#### `ctx_stats`
+
+Sums of `ctx_compress`: compressions and bytes before and after, for the session (`scope="session"`, the default) or for every session in the savings log (`scope="all"`). The rows of a subagent are shown apart per agent. `OMC_AGENT_ID` names the agent in those rows; OMC does not set it, so rows have no agent unless the launcher sets it. `OMC_COMPRESS_STATS=off` hides this tool; `output_fetch` stays.
+
+```
+ctx_stats(scope="all")
 ```
 
 ---
@@ -915,6 +939,7 @@ While a group is enabled, the server sends one instructions line for it.
 | `research` | `research_start`, `research_ledger`, `research_exec`, `research_complete` |
 | `ssh` | `ssh_exec` |
 | `image` | `generate_image` |
+| `compress` | `ctx_compress`, `ctx_stats`, `output_fetch` (unless `OMC_OUTPUT_INDEX=1` already registers it) |
 
 ## Disabling Tool Groups
 
@@ -939,6 +964,7 @@ export OMC_DISABLE_TOOLS="lsp,python-repl,project-memory"
 | `wiki` | all `wiki_*` tools |
 | `task-list` | `task_list` |
 | `output` | `output_search`, `output_fetch` |
+| `compress` | `ctx_compress`, `ctx_stats`, and `output_fetch` when the group registers it |
 | `interop` | interop tools of the in-process server (registered with `OMC_INTEROP_TOOLS_ENABLED=1`) |
 
 The opt-in groups of [Enabling Tool Groups](#enabling-tool-groups) accept the same names here, and this setting wins over `OMC_ENABLE_TOOLS`.

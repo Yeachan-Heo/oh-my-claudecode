@@ -118,7 +118,7 @@ const outputSearchTool = {
   },
 };
 
-const outputFetchTool = {
+export const outputFetchTool = {
   name: 'output_fetch',
   description: 'Read one output of the output index by its sha: a slice of characters (offset, limit) or the lines that match a pattern with context. The reply names next_offset (where the rest starts, null at the end) and total_lines.',
   schema: outputFetchSchema,

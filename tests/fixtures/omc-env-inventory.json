@@ -10,6 +10,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_AGENT_ID",
+      "class": "public"
+    },
+    {
       "name": "OMC_ALIAS_NO_WARNING",
       "class": "internal"
     },
@@ -62,8 +66,12 @@
       "class": "internal"
     },
     {
-      "name": "OMC_CURSOR_DEFAULT_MODEL",
+      "name": "OMC_CODEX_DEFAULT_MODEL",
       "class": "internal"
+    },
+    {
+      "name": "OMC_COMPRESS_STATS",
+      "class": "public"
     },
     {
       "name": "OMC_DAEMON_CONFIG_FILE",
