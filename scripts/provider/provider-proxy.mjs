@@ -66,6 +66,7 @@ const { mask } = require('./lib/redact.cjs');
 const { ProfileError, accountsOf, loadProfile, stateDirOf, expandHome, LOOPBACK_HOSTS } = require('./lib/profile.cjs');
 const proxyState = require('./lib/proxy-state.cjs');
 const wire = require('./lib/wire.cjs');
+const routerLib = require('./lib/router.cjs');
 const accountsLib = require('./lib/accounts.cjs');
 const { responseClass } = require('./lib/failure-class.cjs');
 const { FAILURE_CLASSES, ACCOUNT_REASONS } = require('./lib/vocab.cjs');
@@ -1009,6 +1010,11 @@ function startServer(opts, auth, clientToken, onReady) {
   // Every text the log may print is redacted against the keys of the pools in use and the client token.
   const secretsOf = () => (pool ? [...pool.secrets, ...(fallback ? fallback.pool.secrets : [])] : [key, clientToken]);
   const logger = createLogger(stateDir, opts.logMaxBytes, secretsOf);
+  // The router of the profile (router.enabled): answers the model of a virtual model request, see lib/router.cjs.
+  const router = opts.routerModule ? routerLib.createRouter({
+    stateDir, mod: opts.routerModule, virtualModels: opts.profile.router.virtualModels, timeoutMs: opts.profile.router.timeoutMs,
+    models: opts.profile.models, logger,
+  }) : null;
   // Pool: all accounts share one global limit (per-account limit times the accounts) and each account has its own limit.
   const gate = createGate(pool ? () => perAccount * Math.max(1, pool.accountCount()) : opts.maxConcurrency);
   // One gate per account of a pool, `limitPerAccount` requests at a time.
@@ -1035,7 +1041,7 @@ function startServer(opts, auth, clientToken, onReady) {
   // Sessions whose requests currently go to the fallback profile: the journal gets one row when a session starts going there.
   const onFallback = new Set();
   if (pool) pool.setLog((line) => logger.line(line));
-  const counters = { total_requests: 0, retry_attempts: 0, retry_successes: 0, rate_limit_429: 0, rotations: 0 };
+  const counters = { total_requests: 0, retry_attempts: 0, retry_successes: 0, rate_limit_429: 0, rotations: 0, routes: 0 };
   const startedAt = new Date();
   let port = 0;
   let inflight = 0;
@@ -1053,6 +1059,7 @@ function startServer(opts, auth, clientToken, onReady) {
     retry_successes: counters.retry_successes,
     rate_limit_429: counters.rate_limit_429,
     rotations: counters.rotations,
+    routes: counters.routes,
   });
   const writeCounters = () => {
     try {
@@ -1074,6 +1081,7 @@ function startServer(opts, auth, clientToken, onReady) {
     retry_successes: counters.retry_successes,
     rate_limit_429: counters.rate_limit_429,
     rotations: counters.rotations,
+    routes: counters.routes,
   });
 
   function clearIdle() {
@@ -1166,11 +1174,31 @@ function startServer(opts, auth, clientToken, onReady) {
         }
         return raw.replace(/^\/+/, '/');
       })();
+      // The router goes first: the model it names decides the account route and the wire translation below.
+      let clientBody = body.body;
+      if (router) {
+        let routed = null;
+        try {
+          routed = await router.route(body.body, {
+            method: req.method, pathOnly: target.split('?')[0],
+            session: req.headers['x-claude-code-session-id'], agentId: req.headers['x-claude-code-agent-id'],
+          });
+        } catch (error) {
+          logger.line(`route refused: ${error.code ?? 'error'}`);
+          status = 502;
+          sendJson(res, 502, wireErrorBody(502, 'the request could not be routed'));
+          return;
+        }
+        if (routed) {
+          clientBody = routed.body;
+          counters.routes++;
+        }
+      }
       // Per-request context: the path and method must travel with this request alone, because a
       // retry resumes after a sleep while other requests run through the same handler.
       if (pool) {
         const outcome = await poolRequest({
-          req, res, body: body.body, ctx: { upstream: opts.upstream, opts, method: req.method, target }, abort,
+          req, res, body: clientBody, ctx: { upstream: opts.upstream, opts, method: req.method, target }, abort,
           session: accountsLib.sessionName(req.headers['x-claude-code-session-id']), route: mainRoute,
           agent: req.headers['x-claude-code-agent-id'],
         });
@@ -1181,14 +1209,14 @@ function startServer(opts, auth, clientToken, onReady) {
       const pathOnly = target.split('?')[0];
       let route = null;
       try {
-        route = wireRoute(models, req.method, pathOnly, body.body, toolIdsFor(req.headers));
+        route = wireRoute(models, req.method, pathOnly, clientBody, toolIdsFor(req.headers));
       } catch (error) {
         if (!(error instanceof wire.WireError)) throw error;
         status = error.status;
         sendJson(res, error.status, wireErrorBody(error.status, error.message));
         return;
       }
-      const payload = route ? route.body : body.body;
+      const payload = route ? route.body : clientBody;
       const ctx = { upstream: opts.upstream, opts, path: opts.upstream.basePath + (route ? route.path : target), method: req.method };
       const headers = buildUpstreamHeaders(req.headers, opts.upstream.url.host, key, payload.length, req.method);
 
@@ -1652,6 +1680,14 @@ function serve(opts, env) {
     }
   }
   mkdirSync(opts.stateDir, { recursive: true, mode: 0o700 });
+  if (opts.profile && opts.profile.router.enabled) {
+    try {
+      opts.routerModule = routerLib.loadModule(opts.profile.router.module);
+    } catch (error) {
+      process.stderr.write(`provider-proxy: the router module cannot be loaded: ${error.code ?? 'error'}\n`);
+      return EXIT.CONFIG;
+    }
+  }
   if (opts.pool) {
     const pool = createAccountPool(opts.profile, env, token, (line) => process.stderr.write(`provider-proxy: ${line}\n`));
     if (pool.usableCount() === 0) {
