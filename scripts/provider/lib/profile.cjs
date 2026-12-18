@@ -257,6 +257,13 @@ const TIER = {
   maxOutput: rule.int(1),
   input: rule.int(1),
   wireApi: rule.oneOf('anthropic', 'chat-completions', 'responses'),
+  // USD per million tokens. The gateway does not use the prices; the cost reports read them.
+  pricing: {
+    input: rule.num(0, 1000000),
+    output: rule.num(0, 1000000),
+    cacheWrite: rule.num(0, 1000000),
+    cacheRead: rule.num(0, 1000000),
+  },
 };
 const TIERS = Object.freeze(['opus', 'sonnet', 'haiku']);
 
