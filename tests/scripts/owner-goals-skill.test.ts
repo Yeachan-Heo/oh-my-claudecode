@@ -1,0 +1,48 @@
+import { describe, it, expect } from 'vitest';
+import { existsSync, readFileSync, statSync } from 'node:fs';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const SKILL_DIR = join(fileURLToPath(import.meta.url), '..', '..', '..', 'skills', 'owner-goals');
+const skillText = readFileSync(join(SKILL_DIR, 'SKILL.md'), 'utf-8');
+const frontmatter = (skillText.match(/^---\n([\s\S]*?)\n---\n/) ?? [])[1] ?? '';
+const body = skillText.slice(skillText.indexOf('\n---\n', 4) + 5);
+
+describe('owner-goals skill: frontmatter and layout', () => {
+  it('is a manual skill with a name, a description and an argument hint', () => {
+    expect(frontmatter).toMatch(/^name: owner-goals$/m);
+    expect(frontmatter).toMatch(/^description: .+/m);
+    expect(frontmatter).toMatch(/^disable-model-invocation: true$/m);
+    expect(frontmatter).toMatch(/^argument-hint: .+/m);
+  });
+
+  it('mentions every flag of its argument hint in the body', () => {
+    const hint = (frontmatter.match(/^argument-hint: (.+)$/m) ?? [])[1] ?? '';
+    const flags = [...hint.matchAll(/--[a-z][a-z-]*/g)].map((match) => match[0]);
+
+    expect(flags.length).toBeGreaterThan(0);
+    for (const flag of flags) expect(body).toContain(flag);
+  });
+
+  it('names only scripts that exist in the skill folder', () => {
+    const scripts = ['export-owner-prompts.mjs', 'save-goals.mjs', 'request-ledger.mjs'];
+    for (const script of scripts) {
+      expect(skillText).toContain(script);
+      expect(existsSync(join(SKILL_DIR, 'scripts', script))).toBe(true);
+    }
+    expect(existsSync(join(SKILL_DIR, 'scripts', 'lib', 'owner-prompts.mjs'))).toBe(true);
+  });
+
+  it('keeps the map prompt in references with the marker format and the three classification tests', () => {
+    const mapPrompt = readFileSync(join(SKILL_DIR, 'references', 'map-prompt.md'), 'utf-8');
+
+    expect(mapPrompt).toContain('MM-DD HH:MM');
+    for (const term of ['rule', 'request', 'focus']) expect(mapPrompt.toLowerCase()).toContain(term);
+    expect(mapPrompt).toContain('dismissed-rules.json');
+  });
+
+  it('keeps SKILL.md within the size the shim budget allows', () => {
+    expect(statSync(join(SKILL_DIR, 'SKILL.md')).size).toBeLessThan(12_000);
+    expect(statSync(join(SKILL_DIR, 'references', 'map-prompt.md')).size).toBeLessThan(6_000);
+  });
+});
