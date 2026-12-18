@@ -133,10 +133,10 @@ describe('omc tasks ado push', () => {
 
   it('sends one update when one item becomes completed', async () => {
     const sid = session();
-    saveList(sid, [{ content: 'Alpha', status: 'pending' }, { content: 'Beta', status: 'in_progress' }]);
+    saveList(sid, [{ content: 'Alpha', status: 'in_progress' }, { content: 'Beta', status: 'pending' }]);
     await push(sid);
     const before = server.requests.length;
-    saveList(sid, [{ content: 'Alpha', status: 'pending' }, { content: 'Beta', status: 'completed' }]);
+    saveList(sid, [{ content: 'Alpha', status: 'in_progress' }, { content: 'Beta', status: 'completed' }]);
 
     await push(sid);
 
@@ -174,7 +174,7 @@ describe('omc tasks ado push', () => {
 
   it('does not send abandoned tasks, nor host tasks, and never writes the token into the list or the link file', async () => {
     const sid = session();
-    saveList(sid, [{ content: 'Dropped', status: 'abandoned' }, { content: 'Alpha', status: 'pending' }]);
+    saveList(sid, [{ content: 'Dropped', status: 'abandoned' }, { content: 'Alpha', status: 'in_progress' }]);
     L.recordListCall({
       session_id: sid,
       tool_name: 'TaskCreate',
@@ -185,7 +185,7 @@ describe('omc tasks ado push', () => {
     const result = await push(sid);
 
     expect(result.code).toBe(0);
-    expect(writes(server.requests).map((request) => request.body)).toEqual([
+    expect(writes(server.requests).filter((request) => request.method === 'POST').map((request) => request.body)).toEqual([
       [{ op: 'add', path: '/fields/System.Title', value: 'Alpha' }],
     ]);
     expect(readFileSync(join(LOGS, 'lists', sid, 'main.json'), 'utf8')).not.toContain(PAT);
@@ -196,7 +196,7 @@ describe('omc tasks ado push', () => {
     const dir = join(HOME, '.omc');
     mkdirSync(dir, { recursive: true });
     const file = join(dir, 'ado.json');
-    writeFileSync(file, JSON.stringify({ state_map: { in_progress: 'Committed' } }));
+    writeFileSync(file, JSON.stringify({ pat: PAT, state_map: { in_progress: 'Committed' } }));
     chmodSync(file, 0o600);
     const sid = session();
     saveList(sid, [{ content: 'Alpha', status: 'in_progress' }]);

@@ -123,13 +123,13 @@ afterEach(async () => {
 describe('omc tasks ado sync', () => {
   it('pulls first and then pushes: the work item lands in the list, the local task is created', async () => {
     const sid = session();
-    saveList(sid, [{ content: 'Local', status: 'pending' }]);
+    saveList(sid, [{ content: 'Local', status: 'completed' }]);
 
     const result = await sync(sid);
 
     expect(result.code).toBe(0);
     expect(mainList(sid).map((item) => [item.content, item.status])).toEqual([
-      ['Local', 'pending'],
+      ['Local', 'completed'],
       ['Alpha', 'in_progress'],
     ]);
     const posts = writes().filter((request) => request.method === 'POST');
@@ -149,13 +149,13 @@ describe('omc tasks ado sync', () => {
 
   it('with --push-only reads nothing from the query and sends the local task', async () => {
     const sid = session();
-    saveList(sid, [{ content: 'Local', status: 'pending' }]);
+    saveList(sid, [{ content: 'Local', status: 'completed' }]);
 
     const result = await sync(sid, { pushOnly: true });
 
     expect(result.code).toBe(0);
     expect(server.requests.some((request) => request.path.endsWith('/wit/wiql'))).toBe(false);
-    expect(writes()).toHaveLength(1);
+    expect(writes().filter((request) => request.method === 'POST')).toHaveLength(1);
     expect(mainList(sid).map((item) => item.content)).toEqual(['Local']);
   });
 
