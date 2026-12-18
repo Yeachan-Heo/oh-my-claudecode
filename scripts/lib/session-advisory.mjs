@@ -12,6 +12,10 @@ process.once('message', async ({ step, options, deadline }) => {
     } else if (step === 'wiki') {
       const { wikiIndexContext } = await import('../wiki-session-start.mjs');
       result = await wikiIndexContext(options.data);
+    } else if (step === 'batch') {
+      // The batch collect reads its own state root from the profile; it needs no state root of the advisory steps.
+      const { batchAutocollectLine } = await import('./batch-autocollect.mjs');
+      result = await batchAutocollectLine({ directory: options.directory });
     } else {
       options.stateRoot ??= await resolveOmcStateRoot(options.directory);
       if (step === 'stale') {
