@@ -99,6 +99,30 @@ If the final review is not clean, the model should call
 complete. That records the unresolved review findings, appends a blocker
 story, and keeps the Claude `/goal` active.
 
+## Review blocker ceiling
+
+`omc ultragoal record-review-blockers` refuses a round once the plan holds
+`OMC_ULTRAGOAL_MAX_REVIEW_BLOCKERS` goals in `review_blocked` status. The
+default is 3; `0` means no ceiling.
+
+- **Value**: unset or empty gives 3. The value must be digits only. Negative,
+  fractional, hexadecimal, exponent or text values are invalid: the default 3
+  applies and one warning line is printed on stderr.
+- **Cumulative**: the count is all `review_blocked` goals of the plan, not
+  consecutive rounds. The ceiling applies at once to an existing plan: a plan
+  that already has three `review_blocked` goals refuses its next round right
+  after upgrade. Raise the variable or set it to `0` before resuming such a plan.
+- **Refusal**: the round is not applied and the goal stays `in_progress`. The
+  refused findings are appended to `ledger.jsonl` as a `final_review_failed`
+  row with `"capped":true`, so they are not lost. The error names the command
+  that ends the goal: `omc ultragoal checkpoint --goal-id <id> --status failed --evidence <remaining blockers>`.
+- **Stop hook**: the Stop hook releases the turn while that capped row is the
+  latest review event of the plan and no later row resumed the work
+  (`goal_started`, `goal_resumed`, `goal_retried`, `goal_completed`,
+  `goal_added`, `goal_review_blocked`, `aggregate_completed`,
+  `steering_accepted`). `goal_failed` and `goal_blocked` do not end the release.
+  This needs no `OMC_JEV_STOP_PROGRESS` switch.
+
 ## Limitations
 
 - The Claude `/goal` slash command is a session-scoped, in-session

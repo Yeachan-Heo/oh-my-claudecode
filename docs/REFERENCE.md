@@ -353,6 +353,10 @@ Multi-plan layout, enabled by `--plan-id <id>` or `--auto-plan-id` on `omc ultra
 
 `--auto-plan-id` derives `{epochMs}-{slug}` from the brief title, so two parallel sessions running `omc ultragoal create-goals --auto-plan-id ...` never collide. Subsequent commands (`status`, `add-goal`, `complete-goals`, `checkpoint`, `record-review-blockers`) auto-resolve the plan when there is exactly one; when there are multiple, they require `--plan-id <id>`. `omc ultragoal list-plans` enumerates the available plan ids.
 
+#### Ultragoal review blocker ceiling
+
+`OMC_ULTRAGOAL_MAX_REVIEW_BLOCKERS` caps the goals a plan holds in `review_blocked` status; the default is 3 and `0` means no ceiling. The count is cumulative over the plan, not consecutive rounds, and applies at once to existing plans. Only digits are a valid value: anything else gives 3 with one warning line on stderr. A refused round is kept in `ledger.jsonl` as a `final_review_failed` row with `"capped":true`, and the Stop hook releases the turn on it. See [docs/ultragoal.md](ultragoal.md#review-blocker-ceiling).
+
 ### When to Re-run Setup
 
 - **First time**: Run after installation (choose project or global)
