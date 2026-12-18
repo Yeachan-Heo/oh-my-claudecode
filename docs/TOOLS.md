@@ -873,6 +873,8 @@ Runs commands on hosts from the ssh host registry. Registered only when `OMC_ENA
 
 Hosts come from two files: `ssh-hosts.json` in the OMC config root (user) and `.omc/ssh-hosts.json` in the project. Each entry is checked on every read. When both files name a host, the user entry wins and the project entry is skipped with a warning.
 
+While the group is enabled, the server tells the client when a registry file changes, so the next tool list shows the new hosts without a restart.
+
 ### Tool
 
 #### `ssh_exec`
