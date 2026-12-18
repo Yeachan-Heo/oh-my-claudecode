@@ -51,6 +51,7 @@ import { ralphCommand } from './commands/ralph.js';
 import { doctorTeamRoutingCommand } from './commands/doctor-team-routing.js';
 import { doctorJevCommand } from './commands/doctor-jev.js';
 import { jevStatusCommand } from './commands/jev-status.js';
+import { compressSimulateCommand, compressStatsCommand } from './commands/compress.js';
 import { capabilitiesCheckCommand, capabilitiesLockCommand } from './commands/capabilities.js';
 import { sessionSearchCommand } from './commands/session-search.js';
 import { sessionFrictionReportCommand } from './commands/session-friction-report.js';
@@ -1372,6 +1373,39 @@ Examples:
   .action(async (_options, command) => {
     const exitCode = await jevStatusCommand({ json: command.optsWithGlobals().json ?? false });
     process.exit(exitCode);
+  });
+
+// Tool-result compression: the savings log of OMC_COMPRESS_OUTPUT, and a dry run of the cut on a file.
+const compressCmd = program
+  .command('compress')
+  .description('Tool-result compression: savings log and dry run of the cut');
+
+compressCmd
+  .command('stats')
+  .description('Show the bytes saved by the tool-result compression (reads the savings log only)')
+  .option('--since <window>', 'today, or a number of days from 1d to 30d (default 7d)')
+  .option('--by <field>', 'group the totals by tool, kind, rule or agent')
+  .option('--json', 'Output as JSON')
+  .addHelpText('after', `
+Examples:
+  $ omc compress stats                          Savings of the last 7 days
+  $ omc compress stats --since today --by tool  Today's savings per tool
+  $ omc compress stats --since 30d --json       Savings of the last 30 days as JSON`)
+  .action((options) => {
+    process.exit(compressStatsCommand(options));
+  });
+
+compressCmd
+  .command('simulate <file>')
+  .description('Show what the cut would save on a file (writes nothing)')
+  .option('--tool <name>', 'tool whose result the file is (default Bash)')
+  .option('--json', 'Output as JSON')
+  .addHelpText('after', `
+Examples:
+  $ omc compress simulate build.log             Kind and sizes of the cut of a Bash result
+  $ omc compress simulate page.html --tool WebFetch --json`)
+  .action((file, options) => {
+    process.exit(compressSimulateCommand(file, options));
   });
 
 // Headless AFK ralph launcher (factory AFK profile + declared verify commands).
