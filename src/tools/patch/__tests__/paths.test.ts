@@ -1,0 +1,74 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'fs';
+import { tmpdir } from 'os';
+import { join } from 'path';
+import { resolvePatchTarget } from '../paths.js';
+
+const sandbox = vi.hoisted(() => ({ root: '' }));
+
+vi.mock('../../../lib/worktree-paths.js', async () => {
+  const actual = await vi.importActual<typeof import('../../../lib/worktree-paths.js')>('../../../lib/worktree-paths.js');
+  return { ...actual, validateWorkingDirectory: vi.fn(() => sandbox.root) };
+});
+
+let base: string;
+let outside: string;
+
+beforeEach(() => {
+  base = realpathSync(mkdtempSync(join(tmpdir(), 'omc-patch-paths-')));
+  sandbox.root = join(base, 'project');
+  outside = join(base, 'outside');
+  mkdirSync(sandbox.root);
+  mkdirSync(join(sandbox.root, '.git'));
+  mkdirSync(outside);
+  writeFileSync(join(sandbox.root, 'inside.txt'), 'inside');
+  writeFileSync(join(outside, 'secret.txt'), 'outside');
+  symlinkSync(join(outside, 'secret.txt'), join(sandbox.root, 'escape.txt'));
+  symlinkSync(outside, join(sandbox.root, 'linkdir'));
+});
+
+afterEach(() => {
+  rmSync(base, { recursive: true, force: true });
+});
+
+describe('resolvePatchTarget', () => {
+  it('resolves an existing file inside the project', () => {
+    expect(resolvePatchTarget('inside.txt', true)).toEqual({ path: join(sandbox.root, 'inside.txt'), exists: true });
+  });
+
+  it('resolves a new file, also one in directories that do not exist yet', () => {
+    expect(resolvePatchTarget('new/deep/file.txt', false)).toEqual({
+      path: join(sandbox.root, 'new', 'deep', 'file.txt'),
+      exists: false,
+    });
+  });
+
+  it('refuses a missing file when it must exist', () => {
+    expect(() => resolvePatchTarget('absent.txt', true)).toThrow('No such file: absent.txt');
+  });
+
+  it('refuses a path that climbs out of the project', () => {
+    expect(() => resolvePatchTarget('../x', false)).toThrow('Path is outside the project root: ../x');
+  });
+
+  it('refuses an absolute path outside the project', () => {
+    expect(() => resolvePatchTarget(join(outside, 'new.txt'), false)).toThrow('outside the project root');
+  });
+
+  it('refuses .git/config, also with another letter case', () => {
+    expect(() => resolvePatchTarget('.git/config', false)).toThrow('inside .git');
+    expect(() => resolvePatchTarget('.GIT/config', false)).toThrow('inside .git');
+  });
+
+  it('refuses the project root itself', () => {
+    expect(() => resolvePatchTarget('.', false)).toThrow('Path is the project root');
+  });
+
+  it('refuses an existing symlink inside the project that points outside it', () => {
+    expect(() => resolvePatchTarget('escape.txt', true)).toThrow();
+  });
+
+  it('refuses a new file under a symlinked directory that points outside the project', () => {
+    expect(() => resolvePatchTarget('linkdir/new.txt', false)).toThrow('outside the project root');
+  });
+});
