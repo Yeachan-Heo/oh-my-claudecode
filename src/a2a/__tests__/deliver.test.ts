@@ -51,11 +51,11 @@ function startFake(): Promise<Fake> {
       body += chunk.toString('utf8');
     });
     req.on('end', () => {
-      const rpc = JSON.parse(body) as { id: string; method: string; params: Record<string, any> };
+      const rpc = JSON.parse(body) as { id: string; method: string; params: { id?: string; message?: { messageId: string } } };
       let result: unknown;
       if (rpc.method === 'message/send') {
         fake.sends++;
-        const messageId = rpc.params.message.messageId as string;
+        const messageId = rpc.params.message?.messageId ?? '';
         let task = fake.tasks.get(messageId);
         if (!task) {
           task = { id: `task-${fake.tasks.size + 1}`, state: fake.nextState, artifacts: fake.artifacts };
@@ -164,7 +164,7 @@ describe('deliverOnce: delivery and idempotency key', () => {
     fake.delayMs = 600;
     const entry = agent(`${fake.baseUrl}/rpc`);
     await deliver(entry, 'hello', 'k1');
-    expect(existsSync(join(stateDir, 'effects', 'a2a:peer'))).toBe(true);
+    expect(existsSync(join(stateDir, 'effects', 'a2a.peer'))).toBe(true);
   });
 });
 

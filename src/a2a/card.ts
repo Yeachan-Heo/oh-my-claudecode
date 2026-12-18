@@ -12,6 +12,23 @@ import type { A2aAgentEntry } from './registry.js';
 
 const MAX_AUTH_RETRIES = 2;
 const AUTH_STATUSES = new Set([401, 403]);
+const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]']);
+
+/** A request that was refused before it left, with the reason code the caller reports. */
+export class A2aRefusal extends Error {
+  readonly code: 'cross_origin_redirect' | 'a2a_url_not_https';
+
+  constructor(code: 'cross_origin_redirect' | 'a2a_url_not_https', message: string) {
+    super(message);
+    this.name = 'A2aRefusal';
+    this.code = code;
+  }
+}
+
+/** HTTPS, or plain HTTP only on the loopback interface. */
+export function isAllowedEndpoint(url: URL): boolean {
+  return url.protocol === 'https:' || (url.protocol === 'http:' && LOOPBACK_HOSTS.has(url.hostname));
+}
 
 function hasAuth(agent: A2aAgentEntry): boolean {
   return agent.auth !== undefined;
