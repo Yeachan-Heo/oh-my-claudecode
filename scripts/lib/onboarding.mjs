@@ -3,7 +3,9 @@
 // The rules come from letta-code src/agent/prompts/onboarding.mdx (Apache-2.0) and ship in templates/onboarding.md. The agent
 // marks the items in that file with Edit. When no item is open, the file is removed and onboarding.done is written, so the
 // checklist is shown once.
+import { Buffer } from 'node:buffer';
 import { existsSync, readFileSync, rmSync } from 'node:fs';
+import process from 'node:process';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { atomicWriteFileSync, ensureDirSync } from './atomic-write.mjs';

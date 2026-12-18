@@ -2116,7 +2116,7 @@ ${contextText ? cleanBlock(cleanContent.replace(/\r\n/g, '\n')) : cleanContent}
     // the context and the first one the budget drops. A failure to write its files leaves session start unchanged.
     if (data.source === 'startup') {
       try {
-        const onboarding = loadOnboardingBlock(getOmcConfigDir(), process.env);
+        const onboarding = loadOnboardingBlock(getOmcConfigDir());
         if (onboarding) messages.push(onboarding);
       } catch {
         // Silently ignore onboarding file errors
