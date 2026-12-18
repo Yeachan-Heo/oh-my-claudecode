@@ -8,7 +8,10 @@
  * The private-text rules are the boundary owner's (scripts/lib/public-safe-text.mjs).
  */
 
+import { createHash } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
 import { classifyPrivateText, PUBLIC_BOUNDARY_CATEGORIES } from '../../../scripts/lib/public-safe-text.mjs';
+import { ultragoalDecisionsPath, ultragoalLedgerPath } from '../../ultragoal/artifacts.js';
 
 export const REWARD_DECISION_KIND = 'human_reward';
 export const REWARD_SOURCE_OF_TRUTH = 'run_bound_human_reward_overlay';
@@ -151,4 +154,64 @@ export function validateRewardInput(input: RewardInput, settings: PublicTextSett
   };
   if (input.followUp !== undefined) payload.follow_up = publicText(input.followUp, '--follow-up', settings);
   return payload;
+}
+
+export interface RewardOptions {
+  planId?: string;
+  settings: PublicTextSettings;
+}
+
+export type RewardPreview = RewardPayload & { preview_id: string };
+
+/** Canonical JSON: object keys sorted at every level, so the same payload always gives the same bytes. */
+function canonicalJson(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
+  if (value !== null && typeof value === 'object') {
+    const record = value as Record<string, unknown>;
+    const members = Object.keys(record)
+      .filter((key) => record[key] !== undefined)
+      .sort()
+      .map((key) => `${JSON.stringify(key)}:${canonicalJson(record[key])}`);
+    return `{${members.join(',')}}`;
+  }
+  return JSON.stringify(value);
+}
+
+/** SHA-256 of the canonical payload and the number of rows already in decisions.jsonl. */
+export function rewardPreviewId(payload: RewardPayload, decisionRows: number): string {
+  return createHash('sha256').update(canonicalJson({ payload, decision_rows: decisionRows })).digest('hex');
+}
+
+/** Non-empty lines of a JSONL file; a missing file has no lines. */
+async function readLines(path: string): Promise<string[]> {
+  try {
+    return (await readFile(path, 'utf-8')).split('\n').filter((line) => line.trim() !== '');
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
+    throw error;
+  }
+}
+
+/** The ts of every goal_started row of the goal: the targets a reward can be bound to. */
+async function goalStartTimes(cwd: string, goalId: string, planId: string | undefined): Promise<string[]> {
+  const starts: string[] = [];
+  for (const line of await readLines(ultragoalLedgerPath(cwd, planId))) {
+    const row = JSON.parse(line) as { event?: unknown; goalId?: unknown; ts?: unknown };
+    if (row.event === 'goal_started' && row.goalId === goalId && typeof row.ts === 'string') starts.push(row.ts);
+  }
+  return starts;
+}
+
+/**
+ * Checks the input and the target, and returns the payload with its preview_id. Writes nothing: `apply` recomputes the
+ * same id from the same input and refuses when the id differs (a changed payload or another decisions row).
+ */
+export async function previewHumanReward(cwd: string, input: RewardInput, options: RewardOptions): Promise<RewardPreview> {
+  const payload = validateRewardInput(input, options.settings);
+  const starts = await goalStartTimes(cwd, payload.goal_id, options.planId);
+  if (!starts.includes(payload.target_ref)) {
+    throw new RewardError('unknown_target', 'No goal_started row of this goal has that ts. Pass the ts of the goal start from the ledger.');
+  }
+  const rows = (await readLines(ultragoalDecisionsPath(cwd, options.planId))).length;
+  return { ...payload, preview_id: rewardPreviewId(payload, rows) };
 }
