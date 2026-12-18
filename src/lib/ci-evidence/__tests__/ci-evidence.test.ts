@@ -1,8 +1,11 @@
 import { generateKeyPairSync, verify } from 'node:crypto';
-import { chmodSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
+import { execFileSync } from 'node:child_process';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { finalizeRun } from '../../../cli/commands/finalize.js';
+import { getOmcRoot } from '../../worktree-paths.js';
 import { readBundle, sealBundle, type CiBundleBody } from '../bundle.js';
 import { canonicalJson, CiEvidenceError, sha256Hex } from '../canonical.js';
 import { nonceState } from '../challenge.js';
@@ -107,7 +110,7 @@ const PACKAGE = Buffer.from('{"name":"fixture"}\n');
 
 type Fixtures = Record<string, any>;
 
-function successFixtures(): Fixtures {
+function successFixtures(sha: string = SHA): Fixtures {
   return {
     [`${REPO}/actions/runs/123/attempts/1`]: {
       run_attempt: 1,
@@ -115,7 +118,7 @@ function successFixtures(): Fixtures {
       workflow_id: 7,
       path: '.github/workflows/ci.yml',
       head_branch: 'main',
-      head_sha: SHA,
+      head_sha: sha,
       event: 'push',
       status: 'completed',
       conclusion: 'success',
@@ -132,7 +135,7 @@ function successFixtures(): Fixtures {
         ],
       }],
     },
-    [`${REPO}/git/commits/${SHA}`]: { sha: SHA, tree: { sha: TREE } },
+    [`${REPO}/git/commits/${sha}`]: { sha, tree: { sha: TREE } },
     [`${REPO}/git/trees/${TREE}?recursive=1`]: {
       sha: TREE,
       truncated: false,
@@ -447,5 +450,102 @@ describe('ci sign', () => {
       editSigned((record) => { record.commit = SHA; record.signature = Buffer.alloc(64).toString('base64'); });
       expect(verifyWith()).toBe(1);
     });
+  });
+});
+
+describe('finalize with CI evidence', () => {
+  const GIT_ENV = {
+    ...process.env,
+    GIT_AUTHOR_NAME: 'test',
+    GIT_AUTHOR_EMAIL: 'test@example.invalid',
+    GIT_COMMITTER_NAME: 'test',
+    GIT_COMMITTER_EMAIL: 'test@example.invalid',
+  };
+  let dir: string;
+  let head: string;
+  let omcRoot: string;
+  let signedPath: string;
+  let bundlePath: string;
+  let publicKeyPath: string;
+  let restoreGh: () => void;
+  let originalSwitch: string | undefined;
+  let originalFixtures: string | undefined;
+
+  function commitEmpty(message: string): string {
+    execFileSync('git', ['commit', '-q', '--allow-empty', '-m', message], { cwd: dir, env: GIT_ENV });
+    return execFileSync('git', ['rev-parse', 'HEAD'], { cwd: dir, encoding: 'utf8' }).trim();
+  }
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), 'ci-evidence-finalize-'));
+    execFileSync('git', ['init', '-q', '-b', 'main'], { cwd: dir });
+    head = commitEmpty('init');
+    mkdirSync(join(dir, '.claude'), { recursive: true });
+    writeFileSync(join(dir, '.claude', 'omc.jsonc'), JSON.stringify({
+      finalize: { commands: [{ name: 'test', run: 'exit 1' }, { name: 'lint', run: 'exit 0' }] },
+    }));
+    restoreGh = installFakeGh();
+    originalSwitch = process.env.OMC_CI_EVIDENCE;
+    originalFixtures = process.env.FAKE_GH_FIXTURES;
+    writeFileSync(join(dir, 'fixtures.json'), JSON.stringify(successFixtures(head)));
+    process.env.FAKE_GH_FIXTURES = join(dir, 'fixtures.json');
+    omcRoot = getOmcRoot(dir);
+    const policyPath = join(dir, 'ci-policy.json');
+    writeFileSync(policyPath, JSON.stringify(policyFor({ commit: head })));
+    const pair = generateKeyPairSync('ed25519');
+    const keyPath = join(dir, 'key.pem');
+    writeFileSync(keyPath, pair.privateKey.export({ type: 'pkcs8', format: 'pem' }) as string, { mode: 0o600 });
+    chmodSync(keyPath, 0o600);
+    publicKeyPath = join(dir, 'pub.pem');
+    writeFileSync(publicKeyPath, pair.publicKey.export({ type: 'spki', format: 'pem' }) as string);
+    bundlePath = join(dir, 'b.json');
+    const challengePath = join(dir, 'c.json');
+    signedPath = join(dir, 's.json');
+    expect(ciEvidenceCollect({ policyPath, run: '123', attempt: '1', outPath: bundlePath, now: NOW, log: () => {} })).toBe(0);
+    expect(ciEvidenceChallenge({ bundlePath, outPath: challengePath, omcRoot, now: NOW, log: () => {} })).toBe(0);
+    expect(ciEvidenceSign({ bundlePath, challengePath, keyPath, policyPath, omcRoot, outPath: signedPath, now: NOW, log: () => {} })).toBe(0);
+  });
+
+  afterEach(() => {
+    restoreGh();
+    if (originalSwitch === undefined) delete process.env.OMC_CI_EVIDENCE;
+    else process.env.OMC_CI_EVIDENCE = originalSwitch;
+    if (originalFixtures === undefined) delete process.env.FAKE_GH_FIXTURES;
+    else process.env.FAKE_GH_FIXTURES = originalFixtures;
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  function finalize(): Promise<number> {
+    return finalizeRun({
+      cwd: dir,
+      out: () => {},
+      ciEvidence: { signedPath, bundlePath, publicKeyPath },
+    });
+  }
+
+  function receipt(name: string): Record<string, unknown> | undefined {
+    const file = join(omcRoot, 'finalize', 'receipts', `${name}.json`);
+    return existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : undefined;
+  }
+
+  it('takes the receipt of a command the CI run passed and runs the others', async () => {
+    process.env.OMC_CI_EVIDENCE = '1';
+    expect(await finalize()).toBe(0);
+    expect(receipt('test')).toMatchObject({ exitCode: 0, head, source: 'ci-evidence', runId: 123 });
+    expect(receipt('lint')).toMatchObject({ exitCode: 0, head });
+    expect(receipt('lint')?.source).toBeUndefined();
+  });
+
+  it('refuses the evidence without OMC_CI_EVIDENCE=1', async () => {
+    delete process.env.OMC_CI_EVIDENCE;
+    expect(await finalize()).toBe(1);
+    expect(receipt('test')).toBeUndefined();
+  });
+
+  it('refuses evidence that is not for HEAD', async () => {
+    process.env.OMC_CI_EVIDENCE = '1';
+    commitEmpty('later');
+    expect(await finalize()).toBe(1);
+    expect(receipt('test')).toBeUndefined();
   });
 });

@@ -103,6 +103,16 @@ export function recordReview(omcRoot, { head, verdict, evidence, source }) {
   return receipt;
 }
 
+/**
+ * Records a receipt for a finalize command that a verified CI run passed on this commit. No command runs here; the
+ * receipt names the CI run in `runId`.
+ */
+export function recordCiReceipt(omcRoot, { name, lane, head, runId }) {
+  const receipt = { name, lane: lane ?? null, head, exitCode: 0, timedOut: false, at: new Date().toISOString(), source: 'ci-evidence', runId };
+  writeReceipt(omcRoot, receipt);
+  return receipt;
+}
+
 /** A receipt is valid when its command passed on the current HEAD and the working tree is clean. */
 export function isReceiptValid(receipt, { cwd, omcRoot }) {
   if (!receipt || receipt.timedOut || receipt.exitCode !== 0) return false;

@@ -1301,8 +1301,21 @@ finalizeCmd
 finalizeCmd
   .command('run')
   .description('Run every configured finalize command and write its receipt')
-  .action(async () => {
-    process.exitCode = await finalizeRun({ cwd: process.cwd() });
+  .option('--ci-evidence <path>', 'signed CI evidence record for HEAD; needs OMC_CI_EVIDENCE=1, --ci-bundle and --ci-public-key')
+  .option('--ci-bundle <path>', 'evidence bundle that the record signs (with --ci-evidence)')
+  .option('--ci-public-key <path>', 'Ed25519 public key that verifies the record (with --ci-evidence)')
+  .action(async (options) => {
+    if (options.ciEvidence === undefined && (options.ciBundle !== undefined || options.ciPublicKey !== undefined)) {
+      console.log('omc finalize run: --ci-bundle and --ci-public-key need --ci-evidence');
+      process.exitCode = 1;
+      return;
+    }
+    process.exitCode = await finalizeRun({
+      cwd: process.cwd(),
+      ciEvidence: options.ciEvidence === undefined
+        ? undefined
+        : { signedPath: options.ciEvidence, bundlePath: options.ciBundle, publicKeyPath: options.ciPublicKey },
+    });
   });
 
 /**
