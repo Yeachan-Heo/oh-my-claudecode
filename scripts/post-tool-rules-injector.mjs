@@ -23,8 +23,9 @@
 import { isAbsolute, join, dirname } from 'path';
 import { fileURLToPath, pathToFileURL } from 'url';
 import { readStdin } from './lib/stdin.mjs';
-import { loadContextText } from './lib/context-text-loader.mjs';
+import { loadContextText, loadEnvelope } from './lib/context-text-loader.mjs';
 import { directoryContextFor } from './post-tool-directory-context-injector.mjs';
+import { historyHasContext, isContextDedupEnabled } from './lib/hook-context-dedup.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -45,6 +46,21 @@ try {
   // dist not available — skip rules injection silently
 }
 
+// The store of the injected rules (dist), used only by the context dedup path (OMC_CONTEXT_DEDUP=1).
+let ruleStore = null;
+try {
+  const ruleModules = join(getRuntimeBaseDir(), 'dist', 'hooks', 'rules-injector');
+  const storage = await import(pathToFileURL(join(ruleModules, 'storage.js')).href);
+  const matcher = await import(pathToFileURL(join(ruleModules, 'matcher.js')).href);
+  ruleStore = {
+    load: storage.loadInjectedRules,
+    save: storage.saveInjectedRules,
+    hash: matcher.createContentHash,
+  };
+} catch {
+  // dist not available — the dedup path is skipped
+}
+
 // Claude Code caps one hook's additionalContext at 10000 characters (over the cap it replaces the text with a file path).
 // Measure each candidate with identifier escaping and the decode note before marking it injected.
 const CONTEXT_LIMIT_CHARS = 9000;
@@ -55,7 +71,27 @@ const PART_SEPARATOR = '\n\n';
 // the matching globs are identifiers: they are written exactly, and the text around them is cleaned (see
 // cleanTextBlockKeeping). The module is loaded only when the switch is on; with the switch off the text is injected unchanged.
 // Stage the cache update until the combined handler has finished directory I/O.
-async function rulesContextFor({ toolName, filePath, sessionId, cwd }, maxChars) {
+// A stored rule counts as injected only while its block is in the transcript after the last compact_boundary. A stored
+// rule whose block is gone is removed from the store, so the injector writes it again. Runs before the injector reads the store.
+function forgetRulesNotInHistory(hook, filePath, sessionId, transcriptPath) {
+  if (!ruleStore || typeof hook.getRulesForFile !== 'function') return;
+  const rules = hook.getRulesForFile(filePath);
+  if (rules.length === 0) return;
+  const stored = ruleStore.load(sessionId);
+  let changed = false;
+  for (const rule of rules) {
+    const hash = ruleStore.hash(rule.content);
+    if (!stored.contentHashes.has(hash) && !stored.realPaths.has(rule.realPath)) continue;
+    const block = `[Rule: ${rule.relativePath}]\n[Match: ${rule.matchReason}]\n${rule.content}`;
+    if (historyHasContext(transcriptPath, block, { hookEvent: 'PostToolUse' })) continue;
+    stored.contentHashes.delete(hash);
+    stored.realPaths.delete(rule.realPath);
+    changed = true;
+  }
+  if (changed) ruleStore.save(sessionId, stored);
+}
+
+async function rulesContextFor({ toolName, filePath, sessionId, cwd, transcriptPath }, maxChars) {
   if (!createRulesInjectorHook) return null;
 
   // createRulesInjectorHook uses cwd only for relative-path resolution.
@@ -63,7 +99,14 @@ async function rulesContextFor({ toolName, filePath, sessionId, cwd }, maxChars)
   // determine the project boundary — so worktree isolation is maintained
   // even when cwd points to a parent repository.
   const hook = createRulesInjectorHook(cwd);
+  if (transcriptPath && hook.isTrackedTool(toolName) && isContextDedupEnabled()) {
+    // A failed check leaves the store as it is, which is the behaviour without the switch.
+    try { forgetRulesNotInHistory(hook, filePath, sessionId, transcriptPath); } catch { /* store unchanged */ }
+  }
   const sanitize = await loadContextText();
+  // Opt-in untrusted-data envelope (OMC_UNTRUSTED_ENVELOPE=1 or true): the whole rules text is framed after it is cleaned.
+  // The frame is part of what measure returns, so the packing budget counts it.
+  const envelope = await loadEnvelope();
   function ruleNames() {
     if (typeof hook.getRulesForFile !== 'function') return [];
     try {
@@ -84,13 +127,15 @@ async function rulesContextFor({ toolName, filePath, sessionId, cwd }, maxChars)
   const identifiers = () => escapedNames ??= [...new Set(ruleNames())]
     .filter(name => sanitize.escapeIdentifier(name) !== name);
   const render = text => {
-    if (!sanitize || !text) return text;
-    return sanitize.cleanTextBlockKeeping(text, identifiers());
+    if (!text || (!sanitize && !envelope)) return text;
+    const cleaned = sanitize ? sanitize.cleanTextBlockKeeping(text, identifiers()) : text;
+    return envelope ? envelope.untrustedEnvelopeAround(cleaned, 'file-content') : cleaned;
   };
   const measure = text => {
-    if (!sanitize || !text) return text.length;
-    // Plain ASCII cleaning preserves length except for structure markers.
-    if (!identifiers().length && !/[<\u0080-\uFFFF]/.test(text)) return text.length;
+    if (!sanitize && !envelope) return text.length;
+    if (!text) return text.length;
+    // Plain ASCII cleaning preserves length except for structure markers. The frame adds length, so it is measured as well.
+    if (!envelope && !identifiers().length && !/[<\u0080-\uFFFF]/.test(text)) return text.length;
     return render(text).length;
   };
   let commit;
@@ -136,7 +181,8 @@ async function main() {
 
     // Resolve relative paths against the shell CWD
     const filePath = isAbsolute(rawPath) ? rawPath : join(cwd, rawPath);
-    const args = { toolName, filePath, sessionId, cwd };
+    const transcriptPath = data.transcript_path || data.transcriptPath || '';
+    const args = { toolName, filePath, sessionId, cwd, transcriptPath };
 
     // Each part fails on its own: an error in one leaves the other part in place. Rules come first; the directory
     // context gets the budget that the rules left.
