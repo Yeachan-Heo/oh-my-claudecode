@@ -1,12 +1,15 @@
 /**
  * The Vercel provider: each artifact is one Vercel project, deployed as a Build Output API v3 tree through the REST
- * API with a bearer token. The production domain (<project>.vercel.app) stays the same across updates.
+ * API with a bearer token. The production domain (<project>.vercel.app) stays the same across updates. Server code
+ * runs as one Node.js function; each blob binding is a private Blob store connected to the project with OIDC; each
+ * cron is a Vercel Cron Job that calls its path, which answers 401 without the project's CRON_SECRET.
  *
- * Ported in part from opencode packages/plugins/vercel-artifacts/index.ts (MIT): the project per artifact, the
- * Build Output tree, the upload by digest and the poll until the production domain is assigned. Written for OMC.
+ * Ported in part from opencode packages/plugins/vercel-artifacts/index.ts (MIT): the project per artifact, the Build
+ * Output tree, the upload by digest, the Blob store connection, the CRON_SECRET, the launcher that guards cron paths,
+ * and the poll until the production domain is assigned. Written for OMC.
  */
 
-import { createHash } from 'crypto';
+import { createHash, randomBytes } from 'crypto';
 import { z } from 'zod';
 import { redactTokens } from '../../notifications/redact.js';
 import type { OptInEnv } from '../opt-in-tools.js';
@@ -25,7 +28,14 @@ const UPLOAD_PARALLEL = 16;
 /** Extensions Vercel already serves with the right Content-Type. Other files get their type in the Build Output. */
 const KNOWN_TYPES = /\.(html?|css|m?js|json|map|txt|xml|svg|png|jpe?g|gif|webp|avif|ico|woff2?|wasm|pdf|mp4|webm)$/i;
 
-const stateSchema = z.object({ project: z.string(), projectId: z.string() });
+const stateSchema = z.object({
+  project: z.string(),
+  projectId: z.string(),
+  /** Blob store IDs by binding name. */
+  stores: z.record(z.string(), z.string()).optional(),
+  /** Whether the project holds its CRON_SECRET. */
+  cron: z.boolean().optional(),
+});
 type VercelState = z.infer<typeof stateSchema>;
 
 interface Deployment {
@@ -63,7 +73,7 @@ export function vercelProvider(env: OptInEnv): ArtifactProvider | undefined {
   return {
     id: 'vercel',
     name: 'Vercel',
-    capabilities: ['static', 'spa'],
+    capabilities: ['static', 'spa', 'server', 'blob', 'cron'],
     target: async () => `vercel:${teamId ?? 'personal'}`,
     publish: (request) => publishVercel(call, request),
     remove: async (receipt: ArtifactReceipt) => {
@@ -118,16 +128,76 @@ const projectName = (artifactId: string): string => `omc-${artifactId}`;
 
 const sha1 = (bytes: Uint8Array): string => createHash('sha1').update(bytes).digest('hex');
 
-/** The Build Output API v3 tree: routes and content types in config.json, the files under static/. */
-function buildOutput(files: readonly ArtifactFile[], spa: boolean): Record<string, Uint8Array | string> {
-  const routes = [{ handle: 'filesystem' }, ...(spa ? [{ src: '/(.*)', dest: '/index.html' }] : [])];
+/** The launcher of the function. It refuses a cron path without the project's CRON_SECRET, before the server runs. */
+function launcher(cronPaths: readonly string[]): string {
+  return [
+    'import server from "./server.js";',
+    '',
+    '// Compared as the app\'s router might normalize them, so no spelling of a cron path skips the secret.',
+    'const normalize = (path) => decodeURIComponent(path).replace(/\\/+/g, "/").replace(/(.)\\/$/, "$1").toLowerCase();',
+    `const crons = new Set(${JSON.stringify(cronPaths)}.map(normalize));`,
+    '',
+    'export default {',
+    '  fetch(request) {',
+    '    const routed = new URL(request.url);',
+    '    const host = request.headers.get("x-forwarded-host") ?? request.headers.get("host");',
+    '    const url = new URL(routed.pathname + routed.search, (request.headers.get("x-forwarded-proto") ?? "https") + "://" + host);',
+    '    let path;',
+    '    try {',
+    '      path = normalize(url.pathname);',
+    '    } catch {',
+    '      return new Response("Bad request", { status: 400 });',
+    '    }',
+    '    const secret = process.env.CRON_SECRET;',
+    '    if (crons.has(path) && (!secret || request.headers.get("authorization") !== "Bearer " + secret))',
+    '      return new Response("Unauthorized", { status: 401 });',
+    '    return server.fetch(new Request(url, request), process.env);',
+    '  },',
+    '};',
+    '',
+  ].join('\n');
+}
+
+/** The Build Output API v3 tree: routes and content types in config.json, the files under static/, the server function. */
+function buildOutput(request: ArtifactPublishRequest): Record<string, Uint8Array | string> {
+  const { manifest } = request;
+  const hasServer = manifest.server !== undefined;
+  const routes = [
+    { handle: 'filesystem' },
+    ...(hasServer
+      ? [{ src: '/(.*)', dest: '/__server' }]
+      : manifest.spa
+        ? [{ src: '/(.*)', dest: '/index.html' }]
+        : []),
+  ];
   const overrides = Object.fromEntries(
-    files.filter((file) => !KNOWN_TYPES.test(file.path)).map((file) => [file.path, { contentType: file.contentType }]),
+    request.files
+      .filter((file: ArtifactFile) => !KNOWN_TYPES.test(file.path))
+      .map((file) => [file.path, { contentType: file.contentType }]),
   );
   const output: Record<string, Uint8Array | string> = {
-    'config.json': JSON.stringify({ version: 3, routes, overrides }),
+    'config.json': JSON.stringify({
+      version: 3,
+      routes,
+      overrides,
+      crons: manifest.crons.map((cron) => ({ path: cron.path, schedule: cron.schedule })),
+    }),
   };
-  for (const file of files) output[`static/${file.path}`] = file.bytes;
+  for (const file of request.files) output[`static/${file.path}`] = file.bytes;
+  if (manifest.server !== undefined) {
+    const server = request.serverFiles[manifest.server];
+    if (server === undefined) throw new Error(`The server file ${manifest.server} is not in the folder.`);
+    output['functions/__server.func/.vc-config.json'] = JSON.stringify({
+      runtime: 'nodejs22.x',
+      handler: 'index.js',
+      launcherType: 'Nodejs',
+    });
+    output['functions/__server.func/package.json'] = JSON.stringify({ type: 'module' });
+    output['functions/__server.func/index.js'] = launcher(
+      manifest.crons.flatMap((cron) => (cron.path === undefined ? [] : [cron.path])),
+    );
+    output['functions/__server.func/server.js'] = server;
+  }
   return output;
 }
 
@@ -144,18 +214,73 @@ async function settle(call: Call, deployment: Deployment, deadline: number): Pro
   return settle(call, await call<Deployment>('GET', `/v13/deployments/${deployment.id}`), deadline);
 }
 
+/**
+ * Connects a private Blob store for each blob binding that has none. A store that an earlier, failed publish connected
+ * is reused: its ID is in the project's <NAME>_STORE_ID variable, read without decrypting any value.
+ */
+async function blobStores(
+  call: Call,
+  projectId: string,
+  name: string,
+  request: ArtifactPublishRequest,
+  kept: Readonly<Record<string, string>>,
+): Promise<Record<string, string>> {
+  const stores: Record<string, string> = { ...kept };
+  const missing = request.manifest.bindings.filter((binding) => binding.kind === 'blob' && stores[binding.name] === undefined);
+  if (missing.length === 0) return stores;
+  const variables = (
+    await call<{ envs: { key: string; contentHint?: { storeId?: string } }[] }>('GET', `/v10/projects/${projectId}/env`)
+  ).envs;
+  for (const binding of missing) {
+    const connected = variables.find((item) => item.key === `${binding.name}_STORE_ID`)?.contentHint?.storeId;
+    if (connected !== undefined) {
+      stores[binding.name] = connected;
+      continue;
+    }
+    const store = (
+      await call<{ store: { id: string } }>('POST', '/v1/storage/stores/blob', {
+        body: {
+          name: `${name}-${binding.name.toLowerCase().replaceAll('_', '-')}`.slice(0, 70),
+          access: 'private',
+        },
+      })
+    ).store;
+    // OIDC, with no long-lived read-write token, as `vercel storage connect` does by default.
+    await call('POST', `/v1/storage/stores/${store.id}/connections`, {
+      headers: { 'x-vercel-use-oidc': '1' },
+      body: {
+        projectId,
+        envVarEnvironments: ['production', 'preview'],
+        envVarPrefix: binding.name,
+        skipReadWriteToken: true,
+      },
+    });
+    stores[binding.name] = store.id;
+  }
+  return stores;
+}
+
 async function publishVercel(call: Call, request: ArtifactPublishRequest): Promise<ArtifactPublishResult> {
+  const unrouted = request.manifest.crons.find((cron) => cron.path === undefined);
+  if (unrouted !== undefined) {
+    throw new Error(`Vercel runs a cron by calling its path: give the "${unrouted.schedule}" cron a path.`);
+  }
   const previous = stateSchema.safeParse(request.previous?.state);
   const name = projectName(request.id);
   const projectId = previous.success
     ? previous.data.projectId
-    : (
-        await call<{ id: string }>('POST', '/v11/projects', {
-          body: { name, framework: null, ssoProtection: null },
-        })
-      ).id;
+    : (await call<{ id: string }>('POST', '/v11/projects', { body: { name, framework: null, ssoProtection: null } })).id;
+  const stores = await blobStores(call, projectId, name, request, previous.success ? (previous.data.stores ?? {}) : {});
 
-  const files = Object.entries(buildOutput(request.files, request.manifest.spa)).map(([path, content]) => {
+  const hadCron = previous.success && previous.data.cron === true;
+  const cron = hadCron || request.manifest.crons.length > 0;
+  if (cron && !hadCron) {
+    await call('POST', `/v10/projects/${projectId}/env?upsert=true`, {
+      body: { key: 'CRON_SECRET', value: randomBytes(32).toString('hex'), type: 'encrypted', target: ['production'] },
+    });
+  }
+
+  const files = Object.entries(buildOutput(request)).map(([path, content]) => {
     const bytes = typeof content === 'string' ? Buffer.from(content, 'utf8') : content;
     return { file: `.vercel/output/${path}`, bytes, sha: sha1(bytes) };
   });
@@ -181,7 +306,7 @@ async function publishVercel(call: Call, request: ArtifactPublishRequest): Promi
   const domain = ready.alias?.[0];
   if (domain === undefined) throw new Error(`Vercel deployment ${ready.id} has no production domain.`);
   const path = request.entry === 'index.html' ? '' : request.entry.split('/').map(encodeURIComponent).join('/');
-  const state: VercelState = { project: name, projectId };
+  const state: VercelState = { project: name, projectId, stores, cron };
   return {
     url: `https://${domain}/${path}`,
     objects: request.files.map((file) => file.path),

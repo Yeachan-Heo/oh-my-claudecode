@@ -23,12 +23,14 @@ let base: string;
 let seen: Seen[];
 let deployment: 'ready' | 'failed';
 let denyProjects: boolean;
+let storeCount: number;
 
 beforeEach(async () => {
   root = mkdtempSync(join(tmpdir(), 'artifact-vercel-'));
   seen = [];
   deployment = 'ready';
   denyProjects = false;
+  storeCount = 0;
   // A fake Vercel REST API: projects, file upload by digest, deployments and their status.
   server = createServer((req, res) => {
     const chunks: Buffer[] = [];
@@ -48,6 +50,10 @@ beforeEach(async () => {
       if (method === 'POST' && path === '/v13/deployments') return send(200, deployment === 'ready' ? READY : FAILED);
       if (method === 'GET' && path.startsWith('/v13/deployments/')) return send(200, READY);
       if (method === 'DELETE' && path === '/v9/projects/prj_1') return send(200, {});
+      if (method === 'POST' && path === '/v10/projects/prj_1/env') return send(200, {});
+      if (method === 'GET' && path === '/v10/projects/prj_1/env') return send(200, { envs: [] });
+      if (method === 'POST' && path === '/v1/storage/stores/blob') return send(200, { store: { id: `store_${++storeCount}` } });
+      if (method === 'POST' && path.endsWith('/connections')) return send(200, {});
       return send(404, { error: { message: 'not found' } });
     });
   });
@@ -120,7 +126,7 @@ describe('Vercel provider: static publish', () => {
     writeFiles(join(root, 'site'), { 'index.html': 'ok' });
     await publish(vercelEnv({ VERCEL_TEAM_ID: 'team_x' }));
     expect(seen.every((request) => request.url.includes('teamId=team_x'))).toBe(true);
-    expect(readReceipt()).toContain('"target":"vercel:team_x"');
+    expect((JSON.parse(readReceipt()) as { target: string }).target).toBe('vercel:team_x');
   });
 
   it('reports a failed deployment with the Vercel message and writes no receipt', async () => {
@@ -161,3 +167,71 @@ describe('Vercel provider: delete and configuration', () => {
 function readReceipt(): string {
   return readFileSync(join(root, '.omc', 'artifacts', 'demo.json'), 'utf8');
 }
+
+describe('Vercel provider: server function, Blob stores and crons', () => {
+  const serverSite = (extra: Record<string, unknown> = {}) =>
+    writeFiles(join(root, 'site'), {
+      'index.html': 'ok',
+      'server.js': 'export default { fetch: () => new Response("hi") };',
+      'artifact.json': JSON.stringify({ server: 'server.js', ...extra }),
+    });
+  const outputBodies = () => seen.filter((request) => request.url === '/v2/files').map((request) => request.body);
+
+  it('ships the server as a Node.js function and routes every path to it', async () => {
+    serverSite();
+    const result = await publish(vercelEnv());
+    expect(result.isError).toBe(false);
+    expect(outputBodies().some((body) => body.includes('"dest":"/__server"'))).toBe(true);
+    const deploy = seen.find((request) => request.url.startsWith('/v13/deployments?'));
+    expect(deploy?.body).toContain('.vercel/output/functions/__server.func/server.js');
+    expect(deploy?.body).toContain('.vercel/output/functions/__server.func/index.js');
+  });
+
+  it('connects a private Blob store with OIDC for each blob binding', async () => {
+    serverSite({ bindings: [{ name: 'FILES', kind: 'blob' }] });
+    const result = await publish(vercelEnv());
+    expect(result.isError).toBe(false);
+    const created = seen.find((request) => request.url === '/v1/storage/stores/blob');
+    expect(JSON.parse(created?.body ?? '{}')).toMatchObject({ name: 'omc-demo-files', access: 'private' });
+    const connected = seen.find((request) => request.url === '/v1/storage/stores/store_1/connections');
+    expect(JSON.parse(connected?.body ?? '{}')).toMatchObject({ envVarPrefix: 'FILES', skipReadWriteToken: true });
+    expect((JSON.parse(readReceipt()) as { state: unknown }).state).toMatchObject({ stores: { FILES: 'store_1' } });
+  });
+
+  it('reuses the Blob store on update', async () => {
+    serverSite({ bindings: [{ name: 'FILES', kind: 'blob' }] });
+    await publish(vercelEnv());
+    seen = [];
+    await publish(vercelEnv());
+    expect(seen.some((request) => request.url === '/v1/storage/stores/blob')).toBe(false);
+  });
+
+  it('sets CRON_SECRET once and keeps the cron path in the launcher', async () => {
+    serverSite({ crons: [{ schedule: '0 0 * * *', path: '/tasks' }] });
+    const result = await publish(vercelEnv());
+    expect(result.isError).toBe(false);
+    const secret = seen.find((request) => request.url === '/v10/projects/prj_1/env?upsert=true');
+    expect(JSON.parse(secret?.body ?? '{}')).toMatchObject({ key: 'CRON_SECRET', type: 'encrypted' });
+    expect(seen.find((request) => request.url.startsWith('/v13/deployments?'))?.body).toContain('.vercel/output/functions/__server.func/index.js');
+    expect(outputBodies().some((body) => body.includes('"/tasks"'))).toBe(true);
+    seen = [];
+    await publish(vercelEnv());
+    expect(seen.some((request) => request.url.includes('upsert=true'))).toBe(false);
+  });
+
+  it('refuses a cron without a path before any request', async () => {
+    serverSite({ crons: [{ schedule: '0 0 * * *' }] });
+    const result = await publish(vercelEnv());
+    expect(result.isError).toBe(true);
+    expect(result.text).toContain('give the "0 0 * * *" cron a path');
+    expect(seen).toEqual([]);
+  });
+
+  it('refuses key-value and SQLite bindings before any request', async () => {
+    serverSite({ bindings: [{ name: 'CACHE', kind: 'kv' }] });
+    const result = await publish(vercelEnv());
+    expect(result.isError).toBe(true);
+    expect(result.text).toContain('cannot host kv');
+    expect(seen).toEqual([]);
+  });
+});
