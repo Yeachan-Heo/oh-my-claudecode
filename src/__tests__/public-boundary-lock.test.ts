@@ -212,6 +212,8 @@ describe('public boundary lock: omc public-check and the rules acceptance', () =
     vi.stubEnv('CLAUDE_CONFIG_DIR', configDir);
     vi.stubEnv('OMC_STATE_DIR', stateDir);
     vi.stubEnv('CLAUDE_PLUGIN_ROOT', '');
+    vi.stubEnv('OMC_PUBLIC_BOUNDARY_LOCK', '1');
+    vi.stubEnv('OMC_PUBLIC_BOUNDARY_CONFIG', rulesPath);
     writeRules({ orgMarkers: ['Projekt-Tajny'] });
     startSession();
     writeRules({ orgMarkers: [] });
