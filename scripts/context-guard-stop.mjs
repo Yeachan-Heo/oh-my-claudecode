@@ -23,6 +23,8 @@
  *   - { continue: true, suppressOutput: true } otherwise
  */
 
+import console from 'node:console';
+import process from 'node:process';
 import { existsSync, readFileSync, writeFileSync, mkdirSync } from 'node:fs';
 import { join, dirname, resolve, basename } from 'node:path';
 import { execFileSync } from 'node:child_process';

@@ -7,6 +7,8 @@
  * or matched text, only the rule path and the reason.
  */
 
+import { Buffer } from 'node:buffer';
+import process from 'node:process';
 import { createRequire } from 'node:module';
 import { mkdirSync, readFileSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
