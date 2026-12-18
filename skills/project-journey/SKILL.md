@@ -36,6 +36,15 @@ for H in "${CLAUDE_SKILL_DIR}" "${CLAUDE_PLUGIN_ROOT}/skills/project-journey" "$
 
 The report's token economics come from `usage.md`: the sums per ISO week for the main thread and for subagents, a repeated message id counted once. A return on those tokens is stated only when the files give one; otherwise the report says that there is no data on return.
 
+## Weekly mode
+
+One chapter per ISO week, written one after another, because each chapter carries the previous one forward.
+
+1. Run `build-timeline.mjs --out .omc/journey` as in report mode, and stop on a failure or on `needs_consent` as above.
+2. Run `node "$H/scripts/split-weeks.mjs" .omc/journey/timeline.md --out docs/timeline-weeks`. It writes one `YYYY-WNN-MonDD-to-MonDD.md` per ISO week, a `README.md` index and checks that every row is in its week. Its JSON line lists the weeks with their row counts.
+3. For each week in order, start one subagent. Its input is the week file, the carry-forward of the previous digest (`node "$H/scripts/split-weeks.mjs" --carry docs/timeline-weeks/digests/<previous>.md`, at most 350 words; none for the first week) and the length band in `references/weekly-budget.md` for the week's row count. It writes `docs/timeline-weeks/digests/<same file name>`. Every digest except the last ends with a `## Carry-forward` section. The last digest has a `## Where We Are` section instead of a carry-forward.
+4. Run `node "$H/scripts/split-weeks.mjs" .omc/journey/timeline.md --verify docs/timeline-weeks` and report its JSON line. A non-zero exit means a week file no longer matches the timeline; report the message and do not repair the file by hand.
+
 ## Rules
 
 - Use only the files this skill wrote and the transcripts the owner asked about. Do not read other projects' transcripts for a report.
