@@ -2,11 +2,11 @@
  * `omc policy check`: exit codes 0 clean, 1 findings, 2 error. Every test builds its own repository under a temp root.
  */
 
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { buildPolicyCommand, policyCheckCommand, policyCompareCommand } from '../policy.js';
+import { buildPolicyCommand, policyAcceptCommand, policyCheckCommand, policyCompareCommand, policyWatchCommand } from '../policy.js';
 
 let root = '';
 let logged: string[] = [];
@@ -138,5 +138,65 @@ describe('omc policy compare', () => {
   it('exits 2 when the base policy is missing', () => {
     writePolicy('{ "permissions": { "allowModes": ["plan"] } }');
     expect(compare('no-such-base.jsonc')).toBe(2);
+  });
+});
+
+describe('omc policy accept and watch', () => {
+  const POLICY = '{ "permissions": { "allowModes": ["default", "acceptEdits"] } }';
+
+  function evidence() {
+    return { claudeConfigDir: join(root, 'claude'), managedRoot: join(root, 'managed'), claudeJsonPath: join(root, '.claude.json') };
+  }
+
+  function accepted(): Record<string, unknown> {
+    return JSON.parse(readFileSync(join(root, '.omc', 'policy-accepted.json'), 'utf8'));
+  }
+
+  it('accept writes the attestation of a clean policy state, with the check time', async () => {
+    writePolicy(POLICY);
+    expect(policyAcceptCommand({ cwd: root, evidence: evidence() })).toBe(0);
+    const state = accepted();
+    expect(state).toEqual(
+      expect.objectContaining({
+        policyHash: expect.stringMatching(/^[0-9a-f]{64}$/),
+        evidenceHash: expect.stringMatching(/^[0-9a-f]{64}$/),
+        findingsHash: expect.stringMatching(/^[0-9a-f]{64}$/),
+        attestationHash: expect.stringMatching(/^[0-9a-f]{64}$/),
+        checkedAt: expect.any(String),
+      }),
+    );
+  });
+
+  it('accept refuses a policy state that has findings, and writes nothing', () => {
+    writePolicy('{ "chanels": {} }');
+    expect(policyAcceptCommand({ cwd: root, evidence: evidence() })).toBe(1);
+    expect(() => accepted()).toThrow();
+  });
+
+  it('watch --once exits 0 while the state is the accepted one', async () => {
+    writePolicy(POLICY);
+    policyAcceptCommand({ cwd: root, evidence: evidence() });
+    expect(await policyWatchCommand({ cwd: root, once: true, evidence: evidence() })).toBe(0);
+  });
+
+  it('watch --once exits 1 with policy/attestation-hash-mismatch after a permission mode changes', async () => {
+    writePolicy(POLICY);
+    policyAcceptCommand({ cwd: root, evidence: evidence() });
+    writeRepoFile('.claude/settings.local.json', { permissions: { defaultMode: 'bypassPermissions' } });
+    expect(await policyWatchCommand({ cwd: root, once: true, evidence: evidence() })).toBe(1);
+    expect(logged.join('\n')).toContain('policy/attestation-hash-mismatch');
+  });
+
+  it('a change of only the check time keeps the attestation', async () => {
+    writePolicy(POLICY);
+    policyAcceptCommand({ cwd: root, evidence: evidence() });
+    const state = accepted();
+    writeFileSync(join(root, '.omc', 'policy-accepted.json'), JSON.stringify({ ...state, checkedAt: '2000-01-01T00:00:00.000Z' }));
+    expect(await policyWatchCommand({ cwd: root, once: true, evidence: evidence() })).toBe(0);
+  });
+
+  it('watch --once exits 2 when nothing has been accepted', async () => {
+    writePolicy(POLICY);
+    expect(await policyWatchCommand({ cwd: root, once: true, evidence: evidence() })).toBe(2);
   });
 });
