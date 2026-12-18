@@ -12,7 +12,8 @@ export interface HttpRequest {
   method: 'POST' | 'PATCH' | 'DELETE' | 'PUT';
   url: string;
   headers: Record<string, string>;
-  body?: string;
+  /** Text, or raw bytes for a file upload. */
+  body?: string | Uint8Array;
 }
 
 export interface HttpResponse {
