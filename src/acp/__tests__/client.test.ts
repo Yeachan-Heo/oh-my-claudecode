@@ -1,0 +1,96 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { acpCommand } from '../../cli/commands/acp.js';
+
+const STUB = join(import.meta.dirname, 'fixtures', 'stub-agent.mjs');
+
+function projectWithAlias(args: string[]): { cwd: string; log: string } {
+  const cwd = mkdtempSync(join(tmpdir(), 'omc-acp-'));
+  mkdirSync(join(cwd, '.omc'), { recursive: true });
+  const log = join(cwd, 'stub.log');
+  const config = { acp: { agents: { stub: { command: process.execPath, args: [STUB, ...args, '--log', log] } } } };
+  writeFileSync(join(cwd, '.omc', 'config.json'), JSON.stringify(config));
+  return { cwd, log };
+}
+
+function jsonlEvents(cwd: string): Array<Record<string, unknown>> {
+  const dir = join(cwd, '.omc', 'state', 'acp');
+  const file = readdirSync(dir).find((name) => name.endsWith('.jsonl'));
+  if (!file) return [];
+  return readFileSync(join(dir, file), 'utf8')
+    .split('\n')
+    .filter(Boolean)
+    .map((line) => JSON.parse(line) as Record<string, unknown>);
+}
+
+function adapterPid(log: string): number {
+  const match = /^pid (\d+)/m.exec(readFileSync(log, 'utf8'));
+  if (!match) throw new Error('stub did not record its pid');
+  return Number(match[1]);
+}
+
+function isAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function runAlias(cwd: string, extra: string[] = []): Promise<string[]> {
+  const logged: string[] = [];
+  const spy = vi.spyOn(console, 'log').mockImplementation((...parts: unknown[]) => {
+    logged.push(parts.map(String).join(' '));
+  });
+  try {
+    await acpCommand().parseAsync(['run', 'stub', '--cwd', cwd, '--task', 'ping', ...extra], { from: 'user' });
+  } finally {
+    spy.mockRestore();
+  }
+  return logged;
+}
+
+describe('omc acp run (end to end through the stub agent)', () => {
+  let previousSwitch: string | undefined;
+  beforeEach(() => {
+    previousSwitch = process.env.OMC_ACP;
+    process.env.OMC_ACP = '1';
+    process.exitCode = undefined;
+  });
+  afterEach(() => {
+    if (previousSwitch === undefined) delete process.env.OMC_ACP;
+    else process.env.OMC_ACP = previousSwitch;
+  });
+
+  it('prints the agent reply, exits 0, stops the adapter and records session/update events in order', async () => {
+    const { cwd, log } = projectWithAlias(['--mode', 'pong']);
+    const output = await runAlias(cwd);
+
+    expect(output).toEqual(['pong']);
+    expect(process.exitCode ?? 0).toBe(0);
+    const methods = jsonlEvents(cwd).map((event) => event.method);
+    expect(methods).toEqual(['session/update']);
+    expect(isAlive(adapterPid(log))).toBe(false);
+  });
+
+  it('fails with ACP_MESSAGE_TOO_LARGE when an incoming message exceeds 64 MiB and stops the adapter', async () => {
+    const { cwd, log } = projectWithAlias(['--mode', 'large']);
+    await expect(runAlias(cwd)).rejects.toThrow('ACP_MESSAGE_TOO_LARGE');
+    expect(isAlive(adapterPid(log))).toBe(false);
+  }, 60_000);
+
+  it('accepts the same 70 MiB message when OMC_ACP_MAX_MESSAGE_BYTES=0 (no limit)', async () => {
+    process.env.OMC_ACP_MAX_MESSAGE_BYTES = '0';
+    try {
+      const { cwd } = projectWithAlias(['--mode', 'large']);
+      const output = await runAlias(cwd);
+      expect(output).toHaveLength(1);
+      expect(output[0]?.length ?? 0).toBeGreaterThan(70 * 1024 * 1024);
+    } finally {
+      delete process.env.OMC_ACP_MAX_MESSAGE_BYTES;
+    }
+  }, 60_000);
+});
