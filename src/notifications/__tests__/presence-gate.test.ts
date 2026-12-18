@@ -45,9 +45,9 @@ const PRESENCE_KEYS = [
   "DISPLAY",
 ] as const;
 
-describe("notify() presence gate and profile choice", () => {
-  let fetchMock: ReturnType<typeof vi.fn>;
+const fetchMock = vi.fn(async (): Promise<Response> => new Response(null, { status: 204 }));
 
+describe("notify() presence gate and profile choice", () => {
   beforeEach(() => {
     const home = mkdtempSync(join(tmpdir(), "omc-presence-gate-"));
     vi.stubEnv("HOME", home);
@@ -55,7 +55,7 @@ describe("notify() presence gate and profile choice", () => {
     for (const key of PRESENCE_KEYS) vi.stubEnv(key, "");
     mockGetNotificationConfig.mockReset();
     mockGetNotificationConfig.mockReturnValue(DISCORD_CONFIG);
-    fetchMock = vi.fn(async () => new Response(null, { status: 204 }));
+    fetchMock.mockClear();
     vi.stubGlobal("fetch", fetchMock);
   });
 
