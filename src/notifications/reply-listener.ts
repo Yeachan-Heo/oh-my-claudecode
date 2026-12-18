@@ -66,6 +66,9 @@ import {
   type InboundMessage,
 } from "./inbound-router.js";
 import { pollXMentions } from "./x-poll.js";
+import { larkRouteName, captureItem, markProcessing, reactProcessing } from "./lark-inbox.js";
+import { larkProviderEnabled } from "./lark-profiles.js";
+import { getOmcRoot } from "../lib/worktree-paths.js";
 import { writeApprovalDecision } from "../graph/runtime/remote-approval.js";
 
 import type { ReplyConfig, XReplyConfig } from "./types.js";
@@ -624,6 +627,9 @@ export async function deliverRoutedMessages(
       });
       if (success) {
         state.messagesInjected++;
+        if (route.platform === "feishu" && route.appId !== undefined) {
+          await markLarkProcessing(config, route.appId, route.chat, batch.messages);
+        }
         setImmediate(() => nameSessionPane(paneId, batch.text));
       } else {
         state.errors++;
@@ -1697,11 +1703,48 @@ async function routeFeishuMessage(
   };
   const candidates = (config.routes ?? []).filter((route) => route.platform === "feishu");
   if (!msg.parent_id || !resolveRoute(message, candidates, (sessionId) => lookupBySessionId(sessionId)?.tmuxPaneId)) {
-    return routeInbound(message, config);
+    return routeLark(message, msg, config);
   }
   const token = await getTenantToken({ fetch, appId: target.appId, appSecret: target.appSecret, domain: target.domain, now: Date.now() });
   const parent = await readFeishuMessage({ domain: target.domain, messageId: msg.parent_id, token });
-  return routeInbound({ ...message, replyToBot: parent?.senderId === target.appId }, config);
+  return routeLark({ ...message, replyToBot: parent?.senderId === target.appId }, msg, config);
+}
+
+/**
+ * Queue a Lark message for its route. With OMC_FEISHU_PROVIDER=1 the event is written to the owner inbox first; a failed
+ * write throws, so the message is not injected without its inbox record.
+ */
+function routeLark(message: InboundMessage, msg: FeishuMessage, config: ReplyListenerDaemonConfig): boolean {
+  if (!resolveRoute(message, config.routes ?? [], (sessionId) => lookupBySessionId(sessionId)?.tmuxPaneId)) return false;
+  if (larkProviderEnabled(process.env) && message.appId !== undefined) {
+    captureItem(getOmcRoot(), {
+      kind: "message",
+      messageId: msg.message_id,
+      route: larkRouteName(message.appId, message.chat),
+      chatId: message.chat,
+      senderId: message.senderId,
+      text: message.text,
+      createTimeMs: Number(msg.create_time),
+    });
+  }
+  return routeInbound(message, config);
+}
+
+/** Marks the messages of a Lark batch that was injected as processing, with a reaction. Failures are logged only. */
+async function markLarkProcessing(config: ReplyListenerDaemonConfig, appId: string, chat: string, messages: InboundMessage[]): Promise<void> {
+  if (!larkProviderEnabled(process.env) || !config.feishuAppId || !config.feishuAppSecret) return;
+  const domain = config.feishuDomain ?? "feishu";
+  try {
+    const token = await getTenantToken({ fetch, appId: config.feishuAppId, appSecret: config.feishuAppSecret, domain, now: Date.now() });
+    for (const message of messages) {
+      markProcessing(getOmcRoot(), larkRouteName(appId, chat), message.messageId);
+      await reactProcessing({ domain, messageId: message.messageId, token }).catch((error) => {
+        log(`WARN: Lark reaction failed: ${redactTokens(error instanceof Error ? error.message : String(error))}`);
+      });
+    }
+  } catch (error) {
+    log(`WARN: Lark inbox update failed: ${redactTokens(error instanceof Error ? error.message : String(error))}`);
+  }
 }
 
 async function handleFeishuMessage(

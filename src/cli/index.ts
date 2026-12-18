@@ -56,6 +56,7 @@ import { consentGrantCommand, consentListCommand, consentRevokeCommand } from '.
 import { sessionSearchCommand } from './commands/session-search.js';
 import { sessionFrictionReportCommand } from './commands/session-friction-report.js';
 import { reviewNotifyDrainCommand, reviewNotifySendCommand, reviewNotifyStatusCommand } from './commands/review-notify.js';
+import { larkInboxAckCommand, larkInboxListCommand, larkInboxReplyCommand } from './commands/lark.js';
 import { qualityGatesListCommand } from './commands/quality-gates.js';
 import { teamCommand } from './commands/team.js';
 import { ralphthonCommand } from './commands/ralphthon.js';
@@ -1411,6 +1412,44 @@ reviewNotifyCmd
   .description('Show the latest status of every recorded notification')
   .action(() => {
     process.exit(reviewNotifyStatusCommand());
+  });
+
+/**
+ * Lark command - the owner's Lark provider (OMC_FEISHU_PROVIDER=1): inbox of captured events
+ */
+const larkCmd = program
+  .command('lark')
+  .description('Lark/Feishu provider: owner inbox of captured events (OMC_FEISHU_PROVIDER=1)');
+
+const larkInboxCmd = larkCmd
+  .command('inbox')
+  .description('Captured Lark events of one route: list, reply and acknowledge');
+
+larkInboxCmd
+  .command('list')
+  .description('List the items of one route as JSON')
+  .requiredOption('--route <name>', 'Inbox route name')
+  .action(async (options) => {
+    process.exit(await larkInboxListCommand(options.route));
+  });
+
+larkInboxCmd
+  .command('reply')
+  .description('Reply to a processing item and mark it acked once the reply reads back')
+  .requiredOption('--route <name>', 'Inbox route name')
+  .requiredOption('--message <id>', 'Lark message id of the item')
+  .requiredOption('--text <text>', 'Reply text')
+  .action(async (options) => {
+    process.exit(await larkInboxReplyCommand(options));
+  });
+
+larkInboxCmd
+  .command('ack')
+  .description('Acknowledge a replied item once its reply reads back')
+  .requiredOption('--route <name>', 'Inbox route name')
+  .requiredOption('--message <id>', 'Lark message id of the item')
+  .action(async (options) => {
+    process.exit(await larkInboxAckCommand(options));
   });
 
 /**
