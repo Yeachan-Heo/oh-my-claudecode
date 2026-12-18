@@ -9,7 +9,7 @@ import { URL, fileURLToPath, pathToFileURL } from 'node:url';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 const STORE_URL = pathToFileURL(fileURLToPath(new URL('../../scripts/lib/auto-memory-store.mjs', import.meta.url))).href;
-const OMC_ROOT = '/omc/root';
+const OMC_ROOT = '/fake-omc-state';
 let root;
 
 beforeAll(() => {
