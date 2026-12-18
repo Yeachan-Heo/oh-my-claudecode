@@ -24,6 +24,11 @@ import {
   validateWorkerLaunchDescriptor,
   type CliAgentType,
 } from "./model-contract.js";
+import {
+  assertWorkerBinaryAttested,
+  attestWorkerBinary,
+  type WorkerBinaryAttestation,
+} from "./binary-attestation.js";
 import { CANONICAL_TEAM_ROLES } from "../shared/types.js";
 import type { CanonicalTeamRole } from "../shared/types.js";
 import { normalizeDelegationRole } from "../features/delegation-routing/types.js";
@@ -1274,10 +1279,12 @@ export async function scaleUpOwned(
           }
 
           let launchBinary: string;
+          let launchAttestation: WorkerBinaryAttestation | undefined;
           try {
             assertHeadlessSupported(workerAgentType);
             clearResolvedPathCache();
             launchBinary = resolveValidatedBinaryPath(workerAgentType);
+            launchAttestation = attestWorkerBinary(workerAgentType, launchBinary);
           } catch (error) {
             return await rollbackScaleUp(
               `Failed strict provider preflight for ${workerName} (${workerAgentType}): ${error instanceof Error ? error.message : String(error)}`,
@@ -1340,6 +1347,7 @@ export async function scaleUpOwned(
               model: workerModel ?? null,
               binary: launchBinary,
               args: [...launchArgs],
+              ...(launchAttestation ? { binary_attestation: launchAttestation } : {}),
             });
           } catch (error) {
             return await rollbackScaleUp(
@@ -1505,6 +1513,7 @@ export async function scaleUpOwned(
           paneOwnerships.set(paneId, ownershipResult.ownership);
           let startupContext: StartupPaneContext;
           try {
+            assertWorkerBinaryAttested(workerAgentType, launchDescriptor.binary_attestation);
             startupContext = await spawnOwnedWorkerInPane(
               config.tmux_session,
               ownershipResult.ownership,

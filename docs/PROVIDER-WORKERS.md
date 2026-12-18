@@ -283,6 +283,8 @@ Copies of settings files are named `provider-*.json`, `worker-*.json`, `doctor-*
 
 `provider-worker.cjs` is the `claude` of a worker pane. `provider-team.cjs` starts `omc team` with a directory first on `PATH` whose `claude` shim runs `provider-worker.cjs`, and with `OMC_TRUSTED_CLI_DIRS` naming that directory. Plain `omc team` is unchanged.
 
+Set `OMC_WORKER_BINARY_ATTEST=1` to record the identity of each worker CLI binary (real path, dev:ino, owner, mode, and the directories above it) at preflight and to refuse a spawn when that identity changed or a directory above it is writable by others. The default is off.
+
 Modes of `provider-worker.cjs`, chosen from the environment:
 
 1. `OMC_PROVIDER_SETTINGS_FILE` is set (a child process of a provider session): `--settings <that file>` is added at the end of the arguments (before `--` when present). A missing file exits with 3.
