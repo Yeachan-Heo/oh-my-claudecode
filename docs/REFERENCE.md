@@ -165,6 +165,7 @@ For configurable skill reviews in deep-interview, ralplan, and omc-review, see [
 | `OMC_HOST_LOAD_GATE_DISABLED` | _(unset)_ | Set to any value to disable the host load gate entirely. |
 | `OMC_TEAM_TASK_LEASE_MS` | _(unset: 15 min)_ | Team task claim lease length in milliseconds (claim, renewal, recovery adoption). Non-positive or non-numeric values use 15 min; values above 4 h are capped at 4 h. See [Team Task Claim Lease Length](FEATURES.md#team-task-claim-lease-length). |
 | `OMC_AGENT_EXTRA_DISALLOWED_TOOLS` | _(unset)_ | Comma-separated tool names or patterns appended to every agent's `disallowedTools` list, for example `mcp__server__*`; the value `desktop` expands to the eight desktop-app patterns. Unset or empty changes nothing. Reaches the SDK agent definitions and the legacy `~/.claude/agents/` copy, not agent files that Claude Code reads from the plugin; the bundled agent files already list the desktop patterns themselves. See [Extra disallowed tools](#extra-disallowed-tools-omc_agent_extra_disallowed_tools). |
+| `OMC_REFERENCES` | _(unset, off)_ | Set to `1` to list the project references (`.omc/references.json` and `references.json` in the OMC config directory) in the session context, expand `@alias` mentions in prompts, and allow read-only `Read`, `Grep` and `Glob` inside a repository reference clone. Repositories are cloned with `git` into the reference cache (needs network); `omc references sync` runs the clone by hand. Other values and unset leave it off. |
 
 #### Headless factory and AFK settings
 

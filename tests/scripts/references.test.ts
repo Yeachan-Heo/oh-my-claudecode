@@ -6,10 +6,13 @@ import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { processPermissionRequest, type PermissionRequestInput } from '../../src/hooks/permission-handler/index.js';
 import {
+  addReference,
   isInsideReferenceClone,
   referenceCacheDir,
   referenceContextBlock,
   referenceMentionNotes,
+  referenceSpecFromTarget,
+  removeReference,
   repositoryUrl,
   syncReferences,
 } from '../../scripts/lib/references.mjs';
@@ -219,5 +222,26 @@ describe('repository references: read permission inside a clone', () => {
     expect(behavior('Edit', { file_path: join(cache, 'README'), content: 'x' })).toBeUndefined();
     expect(isInsideReferenceClone(join(cache, 'README'), project)).toBe(true);
     expect(existsSync(join(cache, 'README'))).toBe(true);
+  });
+});
+
+describe('references config edits (omc references add and rm)', () => {
+  it('adds and removes an alias in the project file and keeps the other aliases', () => {
+    writeProject({ docs: { path: '../d', description: 'api docs' } });
+    addReference(project, 'project', 'sdk', referenceSpecFromTarget('anomalyco/opencode-sdk-js', { branch: 'main' }));
+    const file = join(project, '.omc', 'references.json');
+    expect(JSON.parse(readFileSync(file, 'utf8')).references).toEqual({
+      docs: { path: '../d', description: 'api docs' },
+      sdk: { repository: 'anomalyco/opencode-sdk-js', branch: 'main' },
+    });
+    expect(removeReference(project, 'project', 'sdk')).toBe(true);
+    expect(removeReference(project, 'project', 'sdk')).toBe(false);
+    expect(Object.keys(JSON.parse(readFileSync(file, 'utf8')).references)).toEqual(['docs']);
+  });
+
+  it('refuses an unsafe alias or repository and writes nothing', () => {
+    expect(() => addReference(project, 'project', 'a b', { path: '../d' })).toThrow();
+    expect(() => addReference(project, 'project', 'x', { repository: '--upload-pack=x' })).toThrow();
+    expect(existsSync(join(project, '.omc', 'references.json'))).toBe(false);
   });
 });

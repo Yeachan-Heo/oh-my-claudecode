@@ -7,6 +7,7 @@ import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync }
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { atomicWriteFileSync } from './atomic-write.mjs';
 import { getOmcConfigDir } from './config-dir.mjs';
 
 const BLOCK_MAX_BYTES = 800;
@@ -208,6 +209,57 @@ function cloneReference(entry) {
     return { alias: entry.alias, ok: false, error: error.message };
   }
   return { alias: entry.alias, ok: true, cloned: true };
+}
+
+// The config value for a command-line target: a folder path, or a repository for anything else.
+export function referenceSpecFromTarget(target, options = {}) {
+  const meta = {};
+  if (options.description) meta.description = options.description;
+  if (options.hidden) meta.hidden = true;
+  if (looksLikePath(target)) return { path: target, ...meta };
+  return { repository: target, ...(options.branch ? { branch: options.branch } : {}), ...meta };
+}
+
+// The file a command edits: the project's .omc/references.json, or the user's references.json.
+export function referenceConfigFile(cwd, scope) {
+  return scope === 'user' ? join(getOmcConfigDir(), 'references.json') : join(cwd, '.omc', 'references.json');
+}
+
+// Reads a config file for editing. A file that is not a JSON object is an error, never overwritten.
+function readConfigForEdit(file) {
+  if (!existsSync(file)) return {};
+  const data = JSON.parse(readFileSync(file, 'utf8'));
+  if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error(`not a JSON object: ${file}`);
+  const references = data.references ?? {};
+  if (typeof references !== 'object' || Array.isArray(references)) throw new Error(`references is not an object: ${file}`);
+  return { ...data, references: { ...references } };
+}
+
+function writeConfig(file, data) {
+  mkdirSync(dirname(file), { recursive: true });
+  atomicWriteFileSync(file, `${JSON.stringify(data, null, 2)}\n`);
+  return file;
+}
+
+// Adds or replaces one alias. The alias and a repository are checked the same way the readers check them.
+export function addReference(cwd, scope, alias, spec) {
+  if (!ALIAS.test(alias)) throw new Error(`invalid alias: ${alias}`);
+  if (typeof spec.repository === 'string') repositoryUrl(spec.repository);
+  if (typeof spec.branch === 'string' && spec.branch.startsWith('-')) throw new Error(`refused branch: ${spec.branch}`);
+  const file = referenceConfigFile(cwd, scope);
+  const data = readConfigForEdit(file);
+  data.references[alias] = spec;
+  return writeConfig(file, data);
+}
+
+// Removes one alias from the chosen file; false when that file does not name it.
+export function removeReference(cwd, scope, alias) {
+  const file = referenceConfigFile(cwd, scope);
+  const data = readConfigForEdit(file);
+  if (!Object.hasOwn(data.references, alias)) return false;
+  delete data.references[alias];
+  writeConfig(file, data);
+  return true;
 }
 
 // Runs the sync in a detached child so a slow network never delays the SessionStart answer. The child never starts another one.

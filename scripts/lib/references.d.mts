@@ -27,4 +27,20 @@ export function referenceContextBlock(cwd: string): string;
 export function referenceMentionNotes(prompt: string, cwd: string): string;
 export function isInsideReferenceClone(target: string, cwd: string): boolean;
 export function syncReferences(cwd: string): ReferenceSyncResult[];
+
+export interface ReferenceSpec {
+  path?: string;
+  repository?: string;
+  branch?: string;
+  description?: string;
+  hidden?: boolean;
+}
+
+export function referenceSpecFromTarget(
+  target: string,
+  options?: { branch?: string; description?: string; hidden?: boolean },
+): ReferenceSpec;
+export function referenceConfigFile(cwd: string, scope: 'project' | 'user'): string;
+export function addReference(cwd: string, scope: 'project' | 'user', alias: string, spec: ReferenceSpec): string;
+export function removeReference(cwd: string, scope: 'project' | 'user', alias: string): boolean;
 export function startReferenceSyncInBackground(cwd: string): void;
