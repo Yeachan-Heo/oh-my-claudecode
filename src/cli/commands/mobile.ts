@@ -10,6 +10,7 @@
 import { Command, Option } from 'commander';
 import chalk from 'chalk';
 import type { UnifiedMcpRegistryEntry } from '../../installer/mcp-registry.js';
+import { defaultIntakeRunner, type IntakeRunner } from './intake.js';
 import { hasMcpServer, removeMcpServer, writeMcpServer, type McpServerScope } from './mcp-registry.js';
 
 const MOBILE_PACKAGE = '@qwen-code/mobile-mcp';
@@ -42,6 +43,48 @@ function mobileServerConfig(normalized: boolean): UnifiedMcpRegistryEntry {
     config.env = { [COORDINATE_SPACE_ENV]: '1' };
   }
   return config;
+}
+
+/** Exit 0 from the runner means the tool answers on this host. */
+function toolAnswers(runner: IntakeRunner, cmd: string, args: string[]): boolean {
+  return runner(cmd, args, { cwd: process.cwd() }).status === 0;
+}
+
+/**
+ * Checks the host tools for one platform. A missing required tool exits 1. go-ios is
+ * needed only for real iOS devices, and an unresolved npm package is only a warning,
+ * because npx downloads the package on first start.
+ */
+export function runMobileDoctor(
+  options: MobileDoctorOptions,
+  runner: IntakeRunner = defaultIntakeRunner,
+  host: NodeJS.Platform = process.platform,
+): number {
+  const platform = options.platform ?? 'android';
+  if (platform === 'ios' && host !== 'darwin') {
+    console.error(chalk.red('Error: iOS checks need macOS with Xcode; nothing was checked.'));
+    return 1;
+  }
+
+  const required: Array<{ label: string; cmd: string; args: string[] }> = platform === 'android'
+    ? [{ label: 'adb', cmd: 'adb', args: ['version'] }]
+    : [{ label: 'xcrun simctl', cmd: 'xcrun', args: ['simctl', 'help'] }];
+  let missingRequired = false;
+  for (const { label, cmd, args } of required) {
+    const ok = toolAnswers(runner, cmd, args);
+    console.log(`${label}: ${ok ? 'ok' : 'missing'}`);
+    missingRequired ||= !ok;
+  }
+  if (platform === 'ios') {
+    const goIosOk = toolAnswers(runner, 'ios', ['--help']);
+    console.log(`ios: ${goIosOk ? 'ok' : 'not found (only needed for real iOS devices)'}`);
+  }
+
+  const pinned = `${MOBILE_PACKAGE}@${MOBILE_PACKAGE_VERSION}`;
+  if (!toolAnswers(runner, 'npm', ['view', pinned, 'version'])) {
+    console.log(`warning: npm cannot resolve ${pinned}; npx cannot start the mobile server.`);
+  }
+  return missingRequired ? 1 : 0;
 }
 
 function printFailure(error: unknown): number {
@@ -95,6 +138,14 @@ export function mobileCommand(): Command {
     .option('--force', 'Replace an existing mobile entry in this scope')
     .action(async (options: MobileEnableOptions) => {
       process.exitCode = await runMobileEnable(options);
+    });
+
+  mobile
+    .command('doctor')
+    .description('Check the host tools for a platform: adb for Android, xcrun simctl (and go-ios) for iOS on macOS')
+    .addOption(new Option('--platform <platform>', 'Platform to check').choices(['android', 'ios']).default('android'))
+    .action((options: MobileDoctorOptions) => {
+      process.exitCode = runMobileDoctor(options);
     });
 
   mobile
