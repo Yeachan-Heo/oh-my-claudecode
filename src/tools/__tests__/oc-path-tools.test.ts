@@ -162,6 +162,56 @@ describe('oc_path tool', () => {
     }
   });
 
+  const SESSION_JSONL = [
+    '{"event":"tool_call","name":"a"}',
+    '{"event":"start"}',
+    '{"event":"tool_call","name":"b"}',
+    '{"event":"end"}',
+    '{"event":"tool_call","name":"c"}',
+    '',
+  ].join('\n');
+
+  it('find on JSONL with a predicate lists each matching line', async () => {
+    writeFileSync(join(root, 'session.jsonl'), SESSION_JSONL);
+    const result = await call({ action: 'find', address: 'oc://session.jsonl/[event=tool_call]/name' });
+    const lines = textOf(result).split('\n');
+    expect(lines).toEqual([
+      'line 1: oc://session.jsonl/L1/name',
+      'line 3: oc://session.jsonl/L3/name',
+      'line 5: oc://session.jsonl/L5/name',
+    ]);
+  });
+
+  it('set replaces one field of one JSONL line and keeps the other lines', async () => {
+    writeFileSync(join(root, 'session.jsonl'), SESSION_JSONL);
+    const result = await call({ action: 'set', address: 'oc://session.jsonl/L3/name', value: 'z' });
+    expect(result.isError).toBeUndefined();
+    expect(readFileSync(join(root, 'session.jsonl'), 'utf8')).toBe(
+      SESSION_JSONL.replace('"name":"b"', '"name":"z"'),
+    );
+  });
+
+  it('set on JSONL refuses a value that carries the masking marker', async () => {
+    writeFileSync(join(root, 'session.jsonl'), SESSION_JSONL);
+    const result = await call({ action: 'set', address: 'oc://session.jsonl/L1/name', value: 'sk-***' });
+    expect(result.isError).toBe(true);
+    expect(readFileSync(join(root, 'session.jsonl'), 'utf8')).toBe(SESSION_JSONL);
+  });
+
+  it('set with the + address appends a JSONL line', async () => {
+    writeFileSync(join(root, 'session.jsonl'), SESSION_JSONL);
+    const result = await call({ action: 'set', address: 'oc://session.jsonl/+', value: '{"event":"end2"}' });
+    expect(result.isError).toBeUndefined();
+    expect(readFileSync(join(root, 'session.jsonl'), 'utf8')).toBe(`${SESSION_JSONL}{"event":"end2"}\n`);
+  });
+
+  it('validate reports the first JSONL line that is not JSON', async () => {
+    writeFileSync(join(root, 'bad.jsonl'), '{"a":1}\nnot json\n');
+    const result = await call({ action: 'validate', address: 'oc://bad.jsonl' });
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toContain('line 2');
+  });
+
   it('is absent from the registry unless the path group is enabled', () => {
     const names = (env: Record<string, string | undefined>) => buildAllTools(env).map((tool) => tool.name);
     expect(names({})).not.toContain('oc_path');

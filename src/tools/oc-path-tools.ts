@@ -1,5 +1,5 @@
 /**
- * MCP tool `oc_path`: resolve, find, set and validate one value in a JSON or JSONC file by its oc:// address.
+ * MCP tool `oc_path`: resolve, find, set and validate one value in a JSON, JSONC or JSONL file by its oc:// address.
  * Registered in the opt-in `path` group (OMC_ENABLE_TOOLS=path). Reads and writes stay inside the project root when
  * tool paths are restricted (validateToolPath), and a write goes through the atomic user-file replace.
  */
@@ -11,6 +11,7 @@ import { atomicReplaceUserFileSync, type UserFileSnapshot } from "../lib/atomic-
 import { safeRealpath } from "../lib/safe-realpath.js";
 import { validateToolPath } from "./ast-tools.js";
 import { parseJsonc } from "./oc-path/jsonc/parse.js";
+import { parseJsonl } from "./oc-path/jsonl/parse.js";
 import { findOcPaths } from "./oc-path/find.js";
 import { formatOcPath, parseOcPath } from "./oc-path/oc-path.js";
 import { unifiedDiff } from "./oc-path/unified-diff.js";
@@ -18,7 +19,6 @@ import { REDACTED_SENTINEL } from "./oc-path/sentinel.js";
 import { resolveOcPath, setOcPath, type OcAst } from "./oc-path/universal.js";
 
 const ACTIONS = ["resolve", "find", "set", "validate"] as const;
-const JSON_FILE_RE = /\.jsonc?$/i;
 /** The find result is capped at this many bytes; the rest is counted, not listed. */
 const FIND_OUTPUT_MAX_BYTES = 4000;
 
@@ -32,6 +32,17 @@ function fail(message: string): ToolResult {
   return { content: [{ type: "text", text: message }], isError: true };
 }
 
+/** The file kind by extension, or null for an extension the tool does not handle. */
+function fileKindOf(file: string): "jsonc" | "jsonl" | null {
+  if (/\.jsonc?$/i.test(file)) {
+    return "jsonc";
+  }
+  if (/\.jsonl$/i.test(file)) {
+    return "jsonl";
+  }
+  return null;
+}
+
 interface LoadedFile {
   readonly filePath: string;
   readonly raw: string;
@@ -40,7 +51,7 @@ interface LoadedFile {
 }
 
 /** Reads the file through a descriptor, so the identity taken here is what a later write checks the file against. */
-function loadJsonFile(file: string, addressFile: string): LoadedFile {
+function loadFile(file: string, kind: "jsonc" | "jsonl"): LoadedFile {
   const filePath = resolve(file);
   validateToolPath(safeRealpath(filePath, { strict: true }));
   const fd = openSync(filePath, "r");
@@ -53,14 +64,28 @@ function loadJsonFile(file: string, addressFile: string): LoadedFile {
   } finally {
     closeSync(fd);
   }
+  if (kind === "jsonl") {
+    return { filePath, raw, snapshot, ast: parseJsonl(raw) };
+  }
   const ast = parseJsonc(raw);
   if (ast.oversizedInputBytes !== undefined) {
-    throw new Error(`${addressFile} is too large to edit (${ast.oversizedInputBytes} bytes)`);
+    throw new Error(`${file} is too large to edit (${ast.oversizedInputBytes} bytes)`);
   }
   if (ast.root === null) {
-    throw new Error(`${addressFile} is not valid JSON or JSONC`);
+    throw new Error(`${file} is not valid JSON or JSONC`);
   }
   return { filePath, raw, snapshot, ast };
+}
+
+/** validate: a JSON or JSONC file must parse; a JSONL file must have no line that is not a JSON value. */
+function validateFile(ast: OcAst, file: string): ToolResult {
+  if (ast.kind === "jsonl") {
+    const bad = ast.lines.find((line) => line.kind === "malformed");
+    return bad === undefined
+      ? text(`${file} is valid JSONL.`)
+      : fail(`${file}: line ${bad.line} is not valid JSON.`);
+  }
+  return text(`${file} is valid JSON or JSONC.`);
 }
 
 function describeMatch(match: NonNullable<ReturnType<typeof resolveOcPath>>): string {
@@ -77,11 +102,7 @@ function describeMatch(match: NonNullable<ReturnType<typeof resolveOcPath>>): st
   return `insertion point in ${match.container} (line ${match.line})`;
 }
 
-function findOutput(
-  ast: OcAst,
-  pattern: ReturnType<typeof parseOcPath>,
-  addressFile: string,
-): string {
+function findOutput(ast: OcAst, pattern: ReturnType<typeof parseOcPath>, addressFile: string): string {
   const matches = findOcPaths(ast, pattern);
   const lines: string[] = [];
   let bytes = 0;
@@ -106,10 +127,10 @@ function findOutput(
 export const ocPathTool = {
   name: "oc_path",
   description:
-    "Read or edit one value in a JSON or JSONC file by oc:// address (oc://FILE/section/item/field). " +
+    "Read or edit one value in a JSON, JSONC or JSONL file by oc:// address (oc://FILE/section/item/field; in JSONL the section is the line, L3). " +
     "Actions: resolve (the value at the address), find (every match of a pattern with *, **, {a,b}, [key=value] or $first/$last), " +
-    "set (replace the value; dryRun returns the unified diff without writing; a value carrying the masking marker is refused), " +
-    "validate (the file parses). Only .json and .jsonc files, and only inside the project root when tool paths are restricted.",
+    "set (replace the value; dryRun returns the unified diff without writing; a value carrying the masking marker is refused; " +
+    "on JSONL, address oc://FILE/+ appends a line), validate (the file parses). Only inside the project root when tool paths are restricted.",
   annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
   schema: {
     action: z.enum(ACTIONS).describe("resolve, find, set or validate"),
@@ -127,13 +148,14 @@ export const ocPathTool = {
     }
     try {
       const pattern = parseOcPath(input.address);
-      if (!JSON_FILE_RE.test(pattern.file)) {
-        return fail(`${pattern.file}: only .json and .jsonc files are supported.`);
+      const kind = fileKindOf(pattern.file);
+      if (kind === null) {
+        return fail(`${pattern.file}: only .json, .jsonc and .jsonl files are supported.`);
       }
-      const loaded = loadJsonFile(pattern.file, pattern.file);
+      const loaded = loadFile(pattern.file, kind);
 
       if (input.action === "validate") {
-        return text(`${pattern.file} is valid JSON or JSONC.`);
+        return validateFile(loaded.ast, pattern.file);
       }
       if (input.action === "find") {
         return text(findOutput(loaded.ast, pattern, pattern.file));

@@ -1,16 +1,19 @@
 /**
  * Resolve and set an oc:// address on a parsed file. Ported from openclaw extensions/oc-path/src/oc-path/universal.ts
- * (MIT License), JSON and JSONC branches only.
+ * (MIT License): the JSON, JSONC and JSONL branches.
  */
 
 import { OcPathEditError } from "./edit-error.js";
 import type { JsoncAst, JsoncEntry, JsoncValue } from "./jsonc/ast.js";
 import { insertJsoncOcPath, setJsoncOcPath } from "./jsonc/edit.js";
 import { resolveJsoncOcPath } from "./jsonc/resolve.js";
+import type { JsonlAst } from "./jsonl/ast.js";
+import { appendJsonlOcPath as appendJsonlLine, setJsonlOcPath } from "./jsonl/edit.js";
+import { resolveJsonlOcPath } from "./jsonl/resolve.js";
 import type { OcPath } from "./oc-path.js";
 import { isPattern, OcPathError, splitOcPathSlots } from "./oc-path.js";
 
-export type OcAst = JsoncAst;
+export type OcAst = JsoncAst | JsonlAst;
 
 export type OcMatch =
   | { readonly kind: "root"; readonly ast: OcAst; readonly line: number }
@@ -27,19 +30,20 @@ type InsertionMatch = Extract<OcMatch, { kind: "insertion-point" }>;
 
 type LeafType = "string" | "number" | "boolean" | "null";
 
-type NodeDescriptor = "jsonc-object" | "jsonc-array";
+type NodeDescriptor = "jsonc-object" | "jsonc-array" | "jsonl-line";
 
-type ContainerKind = "jsonc-object" | "jsonc-array";
+type ContainerKind = "jsonc-object" | "jsonc-array" | "jsonl-file";
 
 interface InsertionInfo {
   readonly parentPath: OcPath;
   readonly marker: "+" | { kind: "keyed"; key: string } | { kind: "indexed"; index: number };
 }
 
-function detectInsertion(path: OcPath): InsertionInfo | null {
+function detectInsertion(path: OcPath, kind: OcAst["kind"]): InsertionInfo | null {
   const slot = path.field !== undefined ? "field" : path.item !== undefined ? "item" : "section";
   const raw = path[slot];
-  const segments = raw?.startsWith("+") ? [raw] : splitOcPathSlots(raw);
+  const segments: (string | undefined)[] =
+    kind === "jsonc" && !raw?.startsWith("+") ? splitOcPathSlots(raw) : [raw];
   const value = segments.pop();
   if (!value?.startsWith("+")) {
     return null;
@@ -71,21 +75,43 @@ export function resolveOcPath(ast: OcAst, path: OcPath): OcMatch | null {
       "OC_PATH_WILDCARD_IN_RESOLVE",
     );
   }
-  const insertion = detectInsertion(path);
+  const insertion = detectInsertion(path, ast.kind);
   if (insertion !== null) {
-    return resolveJsoncInsertion(ast, insertion);
+    if (ast.kind === "jsonc") {
+      return resolveJsoncInsertion(ast, insertion);
+    }
+    if (insertion.parentPath.section !== undefined) {
+      return null;
+    }
+    const lastLine = ast.lines.at(-1)?.line ?? 0;
+    return { kind: "insertion-point", container: "jsonl-file", line: lastLine + 1 };
   }
-  const m = resolveJsoncOcPath(ast, path);
-  if (m === null) {
-    return null;
+
+  if (ast.kind === "jsonc") {
+    const m = resolveJsoncOcPath(ast, path);
+    if (m === null || m.kind === "root") {
+      return resolveUniversalRoot(ast, m);
+    }
+    if (m.kind === "object-entry") {
+      return jsoncValueToMatch(m.node.value, m.node.line);
+    }
+    return jsoncValueToMatch(m.node, m.node.line ?? 1);
   }
-  if (m.kind === "root") {
-    return { kind: "root", ast, line: 1 };
+  const m = resolveJsonlOcPath(ast, path);
+  if (m === null || m.kind === "root") {
+    return resolveUniversalRoot(ast, m);
+  }
+  if (m.kind === "line") {
+    return { kind: "node", descriptor: "jsonl-line", line: m.node.line };
   }
   if (m.kind === "object-entry") {
-    return jsoncValueToMatch(m.node.value, m.node.line);
+    return jsoncValueToMatch(m.node.value, m.line);
   }
-  return jsoncValueToMatch(m.node, m.node.line ?? 1);
+  return jsoncValueToMatch(m.node, m.line);
+}
+
+function resolveUniversalRoot(ast: OcAst, match: { kind: "root" } | null): OcMatch | null {
+  return match === null ? null : { kind: "root", ast, line: 1 };
 }
 
 function jsoncValueToMatch(value: JsoncValue, line: number): OcMatch {
@@ -130,9 +156,19 @@ export function setOcPath(ast: OcAst, path: OcPath, value: string): OcAst {
       "setOcPath requires a concrete path; use findOcPaths to enumerate matches first",
     );
   }
-  const insertion = detectInsertion(path);
+  const insertion = detectInsertion(path, ast.kind);
   if (insertion !== null) {
-    return setJsoncInsertion(ast, insertion, value);
+    if (ast.kind === "jsonc") {
+      return setJsoncInsertion(ast, insertion, value);
+    }
+    if (insertion.parentPath.section !== undefined || insertion.marker !== "+") {
+      throw new OcPathEditError(
+        "not-writable",
+        "jsonl insertion only supports oc://FILE/+ append",
+      );
+    }
+    const parsed = parseJsonInput(value, "jsonl line append");
+    return appendJsonlLine(ast, parsed);
   }
   return setStructuredLeaf(ast, path, value);
 }
@@ -158,20 +194,28 @@ function setJsoncInsertion(ast: JsoncAst, info: InsertionInfo, value: string): O
   return insertJsoncOcPath(ast, info.parentPath, info.marker.key, parsed);
 }
 
-function setStructuredLeaf(ast: JsoncAst, path: OcPath, value: string): OcAst {
-  const existing = resolveJsoncOcPath(ast, path);
+function setStructuredLeaf(ast: JsoncAst | JsonlAst, path: OcPath, value: string): OcAst {
+  const existing =
+    ast.kind === "jsonc" ? resolveJsoncOcPath(ast, path) : resolveJsonlOcPath(ast, path);
   if (existing === null) {
     throw new OcPathEditError("unresolved");
   }
   if (existing.kind === "root") {
     throw new OcPathEditError("not-writable", "root replacement is not supported via setOcPath");
   }
+  const set = (replacement: JsoncValue): OcAst =>
+    ast.kind === "jsonc"
+      ? setJsoncOcPath(ast, path, replacement)
+      : setJsonlOcPath(ast, path, replacement);
+  if (existing.kind === "line") {
+    return set(parseJsonInput(value, "line replacement"));
+  }
   const leafValue = existing.kind === "object-entry" ? existing.node.value : existing.node;
   const coerced = coerceJsoncLeaf(value, leafValue);
   if (coerced === null) {
     throw new OcPathEditError("parse-error", `cannot coerce "${value}" to ${leafValue.kind}`);
   }
-  return setJsoncOcPath(ast, path, coerced);
+  return set(coerced);
 }
 
 function coerceJsoncLeaf(valueText: string, existing: JsoncValue): JsoncValue | null {

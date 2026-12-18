@@ -1,11 +1,12 @@
 /**
- * Wildcard, union, predicate and positional expansion of an oc:// pattern over a parsed JSON or JSONC file.
- * Ported from openclaw extensions/oc-path/src/oc-path/find.ts (MIT License),
- * JSONC walker only.
+ * Wildcard, union, predicate and positional expansion of an oc:// pattern over a parsed JSON, JSONC or JSONL file.
+ * Ported from openclaw extensions/oc-path/src/oc-path/find.ts (MIT License): the JSON, JSONC and JSONL walkers.
  */
 
 import type { JsoncValue } from "./jsonc/ast.js";
 import { resolveJsoncPositionalSegment } from "./jsonc/resolve-value.js";
+import type { JsonlAst, JsonlLine } from "./jsonl/ast.js";
+import { keepOnlyLineAddressInSection, pickJsonlLine } from "./jsonl/line.js";
 import type { OcPath, PredicateSpec } from "./oc-path.js";
 import {
   MAX_SUB_SEGMENTS_PER_SLOT,
@@ -22,6 +23,7 @@ import {
   parsePredicateSeg,
   parseUnionSeg,
   quoteSeg,
+  splitOcPathSlots,
   splitRespectingBrackets,
   unquoteSeg,
 } from "./oc-path.js";
@@ -45,6 +47,7 @@ type OnMatch = (subs: readonly SlotSub[]) => void;
 interface WalkContext {
   onMatch: OnMatch;
   visited: WeakMap<object, Set<string>>;
+  kind: OcAst["kind"];
 }
 
 export function findOcPaths(ast: OcAst, pattern: OcPath): readonly OcPathMatch[] {
@@ -65,16 +68,24 @@ export function findOcPaths(ast: OcAst, pattern: OcPath): readonly OcPathMatch[]
   const concretePaths: OcPath[] = [];
   const seen = new Set<string>();
   const onMatch: OnMatch = (slotSubs) => {
-    const path = repackSlotSubs(pattern, slotSubs);
-    const key = JSON.stringify(slotSubs.map(({ value }) => unquoteSeg(value)));
+    const path = repackSlotSubs(pattern, slotSubs, ast.kind);
+    const key = JSON.stringify(
+      ast.kind === "jsonc"
+        ? slotSubs.map(({ value }) => unquoteSeg(value))
+        : [path.section, splitOcPathSlots(path.item, path.field).map(unquoteSeg)],
+    );
     if (!seen.has(key)) {
       seen.add(key);
       concretePaths.push(path);
     }
   };
-  const context: WalkContext = { onMatch, visited: new WeakMap() };
-  if (ast.root !== null) {
-    jsoncOps.walk(ast.root, subs, 0, [], context);
+  const context: WalkContext = { onMatch, visited: new WeakMap(), kind: ast.kind };
+  if (ast.kind === "jsonc") {
+    if (ast.root !== null) {
+      jsoncOps.walk(ast.root, subs, 0, [], context);
+    }
+  } else {
+    walkJsonl(ast, subs, 0, [], context);
   }
 
   const out: OcPathMatch[] = [];
@@ -100,7 +111,11 @@ function patternSubs(pattern: OcPath): readonly SlotSub[] {
   return out;
 }
 
-function repackSlotSubs(pattern: OcPath, slotSubs: readonly SlotSub[]): OcPath {
+function repackSlotSubs(
+  pattern: OcPath,
+  slotSubs: readonly SlotSub[],
+  kind: OcAst["kind"],
+): OcPath {
   let runs: string[][] = [];
   let runSlot: Slot | undefined;
   for (const { slot, value } of slotSubs) {
@@ -110,9 +125,12 @@ function repackSlotSubs(pattern: OcPath, slotSubs: readonly SlotSub[]): OcPath {
     }
     runs[runs.length - 1]?.push(value);
   }
-  if (runs.some((run) => run.length > MAX_SUB_SEGMENTS_PER_SLOT)) {
-    const values = runs.flat();
-    runs = [];
+  runs = kind === "jsonl" ? keepOnlyLineAddressInSection(runs) : runs;
+  const firstValueRun = kind === "jsonl" ? 1 : 0;
+  const valueRuns = runs.slice(firstValueRun);
+  if (valueRuns.some((run) => run.length > MAX_SUB_SEGMENTS_PER_SLOT)) {
+    const values = valueRuns.flat();
+    runs = runs.slice(0, firstValueRun);
     for (let start = 0; start < values.length; start += MAX_SUB_SEGMENTS_PER_SLOT) {
       const lastSlot = runs.length === 2;
       runs.push(values.slice(start, lastSlot ? undefined : start + MAX_SUB_SEGMENTS_PER_SLOT));
@@ -170,10 +188,22 @@ function dispatchSeg<T extends object, Child extends object>(
     return;
   }
   const remaining = subs.slice(i);
-  const key = JSON.stringify([
-    remaining.map(({ value }) => value),
-    walked.map(({ value }) => unquoteSeg(value)),
-  ]);
+  let key: string;
+  if (context.kind === "jsonc") {
+    key = JSON.stringify([
+      remaining.map(({ value }) => value),
+      walked.map(({ value }) => unquoteSeg(value)),
+    ]);
+  } else {
+    const firstSlot = walked[0]?.slot;
+    const firstChange = walked.findIndex(({ slot }) => slot !== firstSlot);
+    const boundary = firstChange < 0 ? walked.length : firstChange;
+    key = JSON.stringify([
+      remaining,
+      walked.slice(0, boundary),
+      walked.slice(boundary).map(({ value }) => unquoteSeg(value)),
+    ]);
+  }
   const cycleKey = JSON.stringify(["active", remaining.map(({ value }) => value)]);
   const visited = context.visited.get(node) ?? new Set<string>();
   if (visited.has(key) || visited.has(cycleKey)) {
@@ -281,7 +311,7 @@ const jsoncOps: WalkOps<JsoncValue> = {
   },
   *predicate(node, pred) {
     yield* jsoncOps.enumerate(node, (child) =>
-      evaluatePredicate(jsoncChildFieldText(child, pred.key), pred),
+      evaluatePredicate(jsoncChildFieldText(child, pred.key, "null"), pred),
     );
   },
   walk(node, subs, i, walked, context) {
@@ -290,8 +320,71 @@ const jsoncOps: WalkOps<JsoncValue> = {
   },
 };
 
-/** The text of a scalar field of an object, for a predicate; null when the field is absent or not a scalar. */
-function jsoncChildFieldText(node: JsoncValue, key: string): string | null {
+function walkJsonl(
+  ast: JsonlAst,
+  subs: readonly SlotSub[],
+  i: number,
+  walked: readonly SlotSub[],
+  context: WalkContext,
+): void {
+  checkDepth(walked);
+  if (i >= subs.length) {
+    context.onMatch(walked);
+    return;
+  }
+  if (walked.length === 0) {
+    dispatchSeg(ast, jsonlOps, subs, i, walked, context);
+  }
+}
+
+const jsonlOps: WalkOps<JsonlAst, JsonlLine> = {
+  *enumerate(ast, matches) {
+    for (const l of ast.lines) {
+      if (l.kind === "value" && (!matches || matches(l))) {
+        yield { keySub: `L${l.line}`, child: l };
+      }
+    }
+  },
+  lookup(ast, key) {
+    const line = pickJsonlLine(ast, key);
+    if (line === null) {
+      return null;
+    }
+    const concreteAddr = line.kind === "value" ? `L${line.line}` : key;
+    return { keySub: concreteAddr, child: line };
+  },
+  positional(ast, seg) {
+    return jsonlOps.lookup(ast, seg);
+  },
+  *predicate(ast, pred) {
+    yield* jsonlOps.enumerate(ast, (line) =>
+      line.kind === "value" && evaluatePredicate(jsoncChildFieldText(line.value, pred.key, null), pred),
+    );
+  },
+  walk(child, subs, i, walked, context) {
+    if (child.kind === "jsonl") {
+      walkJsonl(child, subs, i, walked, context);
+      return;
+    }
+    if (i >= subs.length) {
+      context.onMatch(walked);
+      return;
+    }
+    if (child.kind !== "value") {
+      return;
+    }
+    jsoncOps.walk(child.value, subs, i, walked, context);
+  },
+};
+
+/**
+ * The text of a scalar field of an object, for a predicate. A null field gives nullText; an absent or non-scalar field gives null.
+ */
+function jsoncChildFieldText(
+  node: JsoncValue,
+  key: string,
+  nullText: "null" | null,
+): string | null {
   if (node.kind !== "object") {
     return null;
   }
@@ -306,5 +399,5 @@ function jsoncChildFieldText(node: JsoncValue, key: string): string | null {
   if (v.kind === "number" || v.kind === "boolean") {
     return String(v.value);
   }
-  return v.kind === "null" ? "null" : null;
+  return v.kind === "null" ? nullText : null;
 }
