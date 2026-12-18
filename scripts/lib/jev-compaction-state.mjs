@@ -83,9 +83,9 @@ const ARCHIVE_DOOMED = '.removing';
 // The file of a session directory that every compaction with the archive touches (the module's ARCHIVE_MARKER).
 const ARCHIVE_MARKER = '.compaction';
 const FILE_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit']);
-const SHELL_TOOLS = new Set(['Bash', 'PowerShell']);
+export const SHELL_TOOLS = new Set(['Bash', 'PowerShell']);
 // git subcommands that change the repository or its remote (status, log and diff are not worth a line).
-const GIT_CHANGE = /\bgit(?:\.exe)?(?:\s+(?:-C\s+(?:"[^"]*"|'[^']*'|\S+)|-c\s+\S+|--[a-z-]+(?:=\S+)?))*\s+(commit|push|pull|fetch|merge|rebase|reset|checkout|switch|restore|add|rm|mv|stash|tag|cherry-pick|revert|apply|am|worktree|clone|init|branch\s+(?:-[dDmMcC]\b|--delete|--move|[^-\s]))/;
+export const GIT_CHANGE = /\bgit(?:\.exe)?(?:\s+(?:-C\s+(?:"[^"]*"|'[^']*'|\S+)|-c\s+\S+|--[a-z-]+(?:=\S+)?))*\s+(commit|push|pull|fetch|merge|rebase|reset|checkout|switch|restore|add|rm|mv|stash|tag|cherry-pick|revert|apply|am|worktree|clone|init|branch\s+(?:-[dDmMcC]\b|--delete|--move|[^-\s]))/;
 const MODULE_FILE = join(dirname(dirname(dirname(fileURLToPath(import.meta.url)))), 'hooks', 'jev-compaction.mjs');
 
 // The context window, in tokens, at which the registry limits above apply as they are.
@@ -213,40 +213,56 @@ export function recordCompactionState(kind, data, env = process.env, listRecord 
     const tool = String(data.tool_name || data.toolName || '');
     const rawInput = data.tool_input ?? data.toolInput;
     const input = rawInput && typeof rawInput === 'object' ? rawInput : {};
+    const key = errorKey(tool, input);
     const path = registryPath(sessionId, data.agent_id || data.agentId, env);
     const marker = path.replace(/\.jsonl$/, '.open-error.json');
-    const events = [];
-    const key = errorKey(tool, input);
-    if (kind === 'failure') {
-      const what = input.command ?? input.file_path ?? input.url ?? input.pattern ?? responseText(input);
-      events.push({ t: 'error', tool, key, input: oneLine(maskSecrets(what), 160), text: oneLine(maskSecrets(data.error ?? responseText(data.tool_response)), 300) });
-      writeAtomic(marker, JSON.stringify({ tool, key }));
-    } else {
-      if (existsSync(marker)) {
-        const open = readJson(marker, null);
-        if (open && open.tool === tool && open.key === key) { events.push({ t: 'ok' }); try { rmSync(marker, { force: true }); } catch { /* resolved next time */ } }
-      }
-      if (FILE_TOOLS.has(tool)) {
-        const file = input.file_path || input.notebook_path;
-        if (typeof file === 'string' && file) events.push({ t: 'file', v: file });
-      } else if (SHELL_TOOLS.has(tool) && typeof input.command === 'string' && GIT_CHANGE.test(input.command)) {
-        events.push({ t: 'git', v: oneLine(maskSecrets(input.command, { keepGitHashes: true }), 200) });
-      } else if (tool === 'TodoWrite' && Array.isArray(input.todos)) {
-        events.push({ t: 'tasks', v: input.todos.filter((x) => x && x.status !== 'completed').slice(0, taskRecordCap(env)).map((x) => ({ text: taskText(x.content ?? x.activeForm, env), status: String(x.status ?? '') })) });
-      } else if (/(^|__)update_plan$/.test(tool) && Array.isArray(input.items)) {
-        events.push({ t: 'tasks', v: input.items.filter((x) => x && x.status !== 'completed').slice(0, taskRecordCap(env)).map((x) => ({ text: taskText(x.content, env), status: String(x.status ?? '') })) });
-      } else if (/(^|__)task_list$/.test(tool) && Array.isArray(listRecord?.items)) {
-        events.push({ t: 'tasks', v: listRecord.items.filter((x) => x && x.status !== 'completed').slice(0, taskRecordCap(env)).map((x) => ({ text: taskText(x.content, env), status: String(x.status ?? '') })) });
-      } else if (tool === 'TaskCreate' && (input.subject || input.description)) {
-        events.push({ t: 'task+', id: taskIdOf(data.tool_response) ?? null, text: taskText(input.subject || input.description, env) });
-      } else if (tool === 'TaskUpdate' && input.taskId !== undefined) {
-        events.push({ t: 'task~', id: String(input.taskId), status: String(input.status ?? ''), ...(input.subject ? { text: taskText(input.subject, env) } : {}) });
-      }
-    }
+    const open = existsSync(marker) ? readJson(marker, null) : null;
+    const events = deriveCompactionEvents(kind, data, env, listRecord, open);
+    if (kind === 'failure') writeAtomic(marker, JSON.stringify({ tool, key }));
+    else if (open && open.tool === tool && open.key === key) { try { rmSync(marker, { force: true }); } catch { /* resolved next time */ } }
     if (!events.length) return;
     mkdirSync(dirname(path), { recursive: true });
     appendRegularFile(path, events.map((ev) => JSON.stringify(ev)).join('\n') + '\n');
   } catch { /* the registry never breaks a hook */ }
+}
+
+/**
+ * The registry events of one PostToolUse ("post") or PostToolUseFailure ("failure") input, as a pure function: no file is read or
+ * written. `openError` is the open error of this input's tool and key as `{tool, key}` or null: a post that resolves it gives an `ok`
+ * event. `listRecord` is the task list of the agent after a list call (see recordListCall in jev-task-list.mjs), or null: the open
+ * tasks of that list are the tasks event of the call. The session journal (session-journal.mjs) uses the same events, so files,
+ * git and tasks count the same in both.
+ */
+export function deriveCompactionEvents(kind, data, env = process.env, listRecord = null, openError = null) {
+  if (!data) return [];
+  const tool = String(data.tool_name || data.toolName || '');
+  const rawInput = data.tool_input ?? data.toolInput;
+  const input = rawInput && typeof rawInput === 'object' ? rawInput : {};
+  const key = errorKey(tool, input);
+  const events = [];
+  if (kind === 'failure') {
+    const what = input.command ?? input.file_path ?? input.url ?? input.pattern ?? responseText(input);
+    events.push({ t: 'error', tool, key, input: oneLine(maskSecrets(what), 160), text: oneLine(maskSecrets(data.error ?? responseText(data.tool_response)), 300) });
+    return events;
+  }
+  if (openError && openError.tool === tool && openError.key === key) events.push({ t: 'ok' });
+  if (FILE_TOOLS.has(tool)) {
+    const file = input.file_path || input.notebook_path;
+    if (typeof file === 'string' && file) events.push({ t: 'file', v: file });
+  } else if (SHELL_TOOLS.has(tool) && typeof input.command === 'string' && GIT_CHANGE.test(input.command)) {
+    events.push({ t: 'git', v: oneLine(maskSecrets(input.command, { keepGitHashes: true }), 200) });
+  } else if (tool === 'TodoWrite' && Array.isArray(input.todos)) {
+    events.push({ t: 'tasks', v: input.todos.filter((x) => x && x.status !== 'completed').slice(0, taskRecordCap(env)).map((x) => ({ text: taskText(x.content ?? x.activeForm, env), status: String(x.status ?? '') })) });
+  } else if (/(^|__)update_plan$/.test(tool) && Array.isArray(input.items)) {
+    events.push({ t: 'tasks', v: input.items.filter((x) => x && x.status !== 'completed').slice(0, taskRecordCap(env)).map((x) => ({ text: taskText(x.content, env), status: String(x.status ?? '') })) });
+  } else if (/(^|__)task_list$/.test(tool) && Array.isArray(listRecord?.items)) {
+    events.push({ t: 'tasks', v: listRecord.items.filter((x) => x && x.status !== 'completed').slice(0, taskRecordCap(env)).map((x) => ({ text: taskText(x.content, env), status: String(x.status ?? '') })) });
+  } else if (tool === 'TaskCreate' && (input.subject || input.description)) {
+    events.push({ t: 'task+', id: taskIdOf(data.tool_response) ?? null, text: taskText(input.subject || input.description, env) });
+  } else if (tool === 'TaskUpdate' && input.taskId !== undefined) {
+    events.push({ t: 'task~', id: String(input.taskId), status: String(input.status ?? ''), ...(input.subject ? { text: taskText(input.subject, env) } : {}) });
+  }
+  return events;
 }
 
 /**
