@@ -928,6 +928,10 @@ Used internally by the `deepinit` skill (`/oh-my-claudecode:deepinit`) to enable
 
 ---
 
+## Repository Map
+
+Set `OMC_REPO_MAP=1` to register the `repo_map` tool on the standalone MCP server and the in-process server when the server starts. It is off by default. The tool prints the definitions of a folder (file, line, signature) ranked by how often other files use them, cut to a token budget (`budget_tokens`, default 1024, maximum 4096). Focus files and recently changed git files rank first. Parsing needs the native `@ast-grep/napi` runtime; without it the tool returns the install hint instead of an error. `OMC_DISABLE_TOOLS=repo-map` hides the tool.
+
 ## Enabling Tool Groups
 
 Set `OMC_ENABLE_TOOLS` to a comma-separated list of opt-in group names to register their tools on the standalone MCP server and the in-process server when the server starts. Opt-in groups are off by default, so the default tool list does not change. Names are case-insensitive. An unknown name is reported once on stderr and ignored. A group named in both `OMC_ENABLE_TOOLS` and `OMC_DISABLE_TOOLS` stays hidden.

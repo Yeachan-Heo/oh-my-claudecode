@@ -1,0 +1,7 @@
+oh-my-claudecode includes the following third-party work.
+
+aider (https://github.com/Aider-AI/aider), Apache License 2.0
+  The repository map in src/tools/repo-map-tools.ts follows the ranking described
+  in aider's repository map article: files are nodes of a graph linked by the
+  names they use, ranked with a personalised PageRank, cut to a token budget.
+  The code is written for this project; no code or text was copied.

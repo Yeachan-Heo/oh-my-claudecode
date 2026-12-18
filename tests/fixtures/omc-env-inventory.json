@@ -566,6 +566,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_REPO_MAP",
+      "class": "public"
+    },
+    {
       "name": "OMC_ROUTING_DEFAULT_TIER",
       "class": "internal"
     },
