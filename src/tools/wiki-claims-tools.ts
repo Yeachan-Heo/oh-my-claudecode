@@ -6,13 +6,17 @@
 import { z } from 'zod';
 import { runClaimWrite, type ClaimWriteInput } from '../hooks/wiki/claims.js';
 import { claimView, searchClaims } from '../hooks/wiki/claims-query.js';
+import { listClaims } from '../hooks/wiki/claims.js';
 import {
   attachEvidence,
   evidenceState,
+  listEvidence,
   readEvidence,
   reconcileEvidence,
   type EvidenceAttachInput,
 } from '../hooks/wiki/evidence.js';
+import { readOntology } from '../hooks/wiki/ontology.js';
+import { listPages } from '../hooks/wiki/storage.js';
 import type { ToolDefinition } from './types.js';
 import { resolveWikiRoot } from './wiki-root.js';
 
@@ -192,5 +196,42 @@ export const wikiClaimsTool: ToolDefinition<typeof wikiClaimsSchema> = {
   },
 };
 
+const wikiStatusSchema = {
+  workingDirectory: z.string().optional().describe('Working directory (defaults to cwd)'),
+};
+
+/** wiki_status: the ontology fingerprint, the counts of pages, claims and evidence, and the evidence that drifted. */
+export const wikiStatusTool: ToolDefinition<typeof wikiStatusSchema> = {
+  name: 'wiki_status',
+  description: 'Wiki state: the fingerprint of ontology.json (null without the file; writes name it while the file exists), the counts of pages, claims and evidence, and the evidence whose file drifted or went missing.',
+  schema: wikiStatusSchema,
+  handler: async (args) => {
+    try {
+      const resolved = resolveWikiRoot(args.workingDirectory);
+      if (!resolved.ok) return errorResult('Error reading wiki status', resolved.error);
+      const root = resolved.root;
+      const ontology = readOntology(root);
+      const claims = listClaims(root);
+      const evidence = listEvidence(root);
+      const drift = evidence.flatMap(descriptor => {
+        const { state } = evidenceState(root, descriptor);
+        return state === 'drift' || state === 'missing' ? [{ id: descriptor.id, state }] : [];
+      });
+      return jsonResult({
+        ontology: { present: ontology !== null, fingerprint: ontology?.fingerprint ?? null },
+        pages: listPages(root).length,
+        claims: {
+          total: claims.length,
+          active: claims.filter(claim => claim.frontmatter.lifecycle === 'active').length,
+        },
+        evidence: evidence.length,
+        drift,
+      });
+    } catch (error) {
+      return errorResult('Error reading wiki status', error);
+    }
+  },
+};
+
 /** The claim tools of a server with OMC_WIKI_CLAIMS=1 (wikiToolsFor adds them). */
-export const wikiClaimTools = [wikiEvidenceTool, wikiClaimTool, wikiClaimsTool];
+export const wikiClaimTools = [wikiEvidenceTool, wikiClaimTool, wikiClaimsTool, wikiStatusTool];
