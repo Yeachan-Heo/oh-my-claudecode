@@ -1,6 +1,8 @@
 /**
  * Content rules (OMC_CONTENT_RULES=1, default off): rule files with a `condition` that is matched against the text of a tool
- * call (PreToolUse), a tool response (PostToolUse) or the final assistant text (Stop). The discovery, the parsing and the
+ * call (PreToolUse), a tool response (PostToolUse) or the final assistant text (Stop). With OMC_CONTENT_RULES_WHEN=1 a rule may
+ * hold a `when` block (checked on the call, see content-rule-when.mjs) and classifier judges (content-rule-judge.mjs), and a
+ * rule may have a `when` block without a condition. The discovery, the parsing and the
  * matching live in the rules injector (dist/hooks/rules-injector, from src/hooks/rules-injector). This module runs them
  * for the hooks and keeps the state of one agent of one session: the parsed rule files (an index keyed by file, valid while
  * mtime and size agree), the rules that fired, and the rules disabled after a timeout. Its log rows never hold rule text
@@ -18,9 +20,9 @@ import { appendRegularFile } from './regular-file.mjs';
 import { withStateFileLockSync } from './state-lock.mjs';
 import { isAuthenticationError, isContextLimitStop, isUserAbort } from './stop-reasons.mjs';
 import { resolveOmcStateRoot, resolveSessionStatePathsForHook } from './state-root.mjs';
-import { contextKeysOf, exitCodeOf, intentOf, recentCallsOf, whenHolds, whenIsValid } from './content-rule-when.mjs';
+import { contextKeysOf, exitCodeOf, intentOf, judgeKeysHold, judgeKeysOf, recentCallsOf, whenHolds, whenIsValid } from './content-rule-when.mjs';
 import { readTranscript } from './transcript-reader.mjs';
-import { classifierIsValid } from './content-rule-judge.mjs';
+import { classifierIsValid, judgeRule } from './content-rule-judge.mjs';
 
 /** Bytes of one rule text in a deny reason, a Stop reason or a remind text. */
 export const CONTENT_RULE_TEXT_BYTES = 2000;
@@ -212,7 +214,7 @@ export async function openContentRules({ directory, sessionId, agentId = '', sta
 /** Why a loaded rule is not usable: 'invalid-classifier' or 'invalid-when', or null when it is usable. */
 function ruleFault(rule) {
   if (!Object.values(rule.metadata.classifier ?? {}).every(classifierIsValid)) return 'invalid-classifier';
-  return whenIsValid(rule.metadata.when) ? null : 'invalid-when';
+  return whenIsValid(rule.metadata.when, rule.metadata.classifier) ? null : 'invalid-when';
 }
 
 /**
@@ -264,13 +266,39 @@ function matchRules(session, input) {
       appendRow(session.stateDir, { rule: rule.relativePath, reason: 'timeout', session_id: session.sessionId, agent_id: session.agentId });
     }
   }
-  // The `when` block of a rule is checked on the call after its text condition matched.
-  return matches.filter((rule) => rule.metadata.when === undefined || whenHolds(rule.metadata.when, {
-    ...input,
-    ...session.context,
-    injector: session.injector,
-    projectRoot: rule.projectRoot,
-  }));
+  return matches.filter((rule) => ruleMatches(session, rule, input));
+}
+
+/**
+ * The `when` block of a rule, checked on the call after its text condition matched. The keys of the call go first; the judge
+ * is asked only when they hold, and then its facts decide the judge keys.
+ */
+function ruleMatches(session, rule, input) {
+  const { when } = rule.metadata;
+  if (when === undefined) return true;
+  if (!whenHolds(when, { ...input, ...session.context, injector: session.injector, projectRoot: rule.projectRoot })) return false;
+  if (judgeKeysOf(when).length === 0) return true;
+  return judgeKeysHold(when, judgeFactsOf(session, rule, input));
+}
+
+/** The judge's facts for one rule and call, or null when no answer counts. A judge error is logged with its short reason only. */
+function judgeFactsOf(session, rule, input) {
+  const outcome = judgeRule({
+    classifier: rule.metadata.classifier,
+    state: {
+      tool: input.toolName,
+      input: input.on === 'tool-input' ? input.text : input.inputText,
+      output: input.on === 'tool-input' ? undefined : input.text,
+      intent: session.context?.intent,
+    },
+    sessionId: session.sessionId,
+  });
+  if (!outcome) return null;
+  if (outcome.error) {
+    appendRow(session.stateDir, { rule: rule.relativePath, reason: 'judge-error', detail: outcome.error, session_id: session.sessionId, agent_id: session.agentId });
+    return null;
+  }
+  return outcome.facts;
 }
 
 function ruleText(rule) {
@@ -336,6 +364,7 @@ export function postToolContentDecision(session, { toolName, toolInput, toolResp
     toolName,
     filePath: typeof input.file_path === 'string' ? input.file_path : undefined,
     command: typeof input.command === 'string' ? input.command : undefined,
+    inputText: toolInputText(toolInput),
     text: toolResponseText,
     exitCode: exitCodeOf(toolResponseText),
   });

@@ -624,6 +624,9 @@ when: { exit_code: "!=0", lines: ">3" }
 | `intent` | the start of the last user message of the transcript (200 characters) matches this regular expression |
 | `goal` | the objective of the active ultragoal goal matches this regular expression |
 | `recent_calls` | `{ count: "<range>", match: "<regular expression>" }`: the number of the last five tool calls of the transcript whose command, path or pattern matches is in range; `match` may be left out to count all of them |
+| `noul.<name>` | the yes-probability (0 to 1) that the judge of the classifier block `<name>` gives is in range (the block must be `type: noul`) |
+| `score.<name>` | the score (0 to 4) that the judge of the block `<name>` gives is in range (the block must be `type: score`) |
+| `class.<name>` | the choice that the judge of the block `<name>` gives is this one (case-insensitive; the block must be `type: choice` with `choices: [...]`) |
 
 A range is a number with an optional operator: `>`, `>=`, `<`, `<=`, `!=`, `=` (a bare number is equal). A block with an unknown key, or with a value of the wrong kind, skips its rule and writes one `invalid-when` row per session. `intent`, `goal` and `recent_calls` read the transcript or the ultragoal plan only when a loaded rule uses them. A rule file that holds a `condition` and a `when` block is never a path rule. The rule's `action: deny` rules with a `classifier` are skipped (`deny-with-judge`).
 

@@ -23,6 +23,8 @@ const STRING_KEYS = new Set(['tool', 'path']);
 const PLAIN_KEYS = new Set([...NUMBER_KEYS, ...PATTERN_KEYS, ...STRING_KEYS, 'recent_calls']);
 
 const COMPARISON = /^(>=|<=|!=|==|>|<|=)?\s*(-?\d+(?:\.\d+)?)$/;
+/** Keys that read a judge's answer: `noul.<name>` and `score.<name>` compare a number, `class.<name>` a choice. */
+const JUDGE_KEY = /^(noul|score|class)\.([A-Za-z0-9_-]+)$/;
 
 /** The exit code of a Bash result, from its `Exit code N` text, or undefined when the text has none. */
 export function exitCodeOf(text) {
@@ -78,13 +80,25 @@ function plainValueIsValid(key, value) {
   return typeof value === 'string' && value.trim() !== '';
 }
 
+function judgeValueIsValid(kind, spec, value) {
+  if (!spec) return false;
+  if (kind === 'class') return spec.type === 'choice' && typeof value === 'string' && value.trim() !== '';
+  if (kind === 'noul') return spec.type === 'noul' && parseComparison(value) !== null;
+  return spec.type === 'score' && parseComparison(value) !== null;
+}
+
 /**
- * Whether a rule's `when` block is usable: a block with only known keys, each with a value of its kind. A rule without a
- * `when` block is always usable. An unusable block skips the rule (reason `invalid-when`).
+ * Whether a rule's `when` block is usable: only known keys, each with a value of its kind, and each judge key naming a
+ * classifier block of the rule with the matching type (`noul.<name>` a noul block, `score.<name>` a score block, `class.<name>`
+ * a choice block). A rule without a `when` block is always usable. An unusable block skips the rule (reason `invalid-when`).
  */
-export function whenIsValid(when) {
+export function whenIsValid(when, classifier = {}) {
   if (when === undefined) return true;
-  return Object.entries(when).every(([key, value]) => PLAIN_KEYS.has(key) && plainValueIsValid(key, value));
+  return Object.entries(when).every(([key, value]) => {
+    if (PLAIN_KEYS.has(key)) return plainValueIsValid(key, value);
+    const judge = JUDGE_KEY.exec(key);
+    return judge !== null && judgeValueIsValid(judge[1], Object.hasOwn(classifier, judge[2]) ? classifier[judge[2]] : undefined, value);
+  });
 }
 
 /**
@@ -95,7 +109,28 @@ export function whenIsValid(when) {
  * (no command, no exit code, no path, no intent, no goal) does not hold.
  */
 export function whenHolds(when, call) {
-  return Object.entries(when).every(([key, value]) => keyHolds(key, value, call));
+  return Object.entries(when).every(([key, value]) => JUDGE_KEY.test(key) || keyHolds(key, value, call));
+}
+
+/** The judge keys of a `when` block: { kind, name, value } for each `noul.<name>`, `score.<name>` or `class.<name>` key. */
+export function judgeKeysOf(when) {
+  if (when === undefined) return [];
+  return Object.entries(when).flatMap(([key, value]) => {
+    const judge = JUDGE_KEY.exec(key);
+    return judge ? [{ kind: judge[1], name: judge[2], value }] : [];
+  });
+}
+
+/**
+ * Whether the judge keys of a `when` block hold for the facts of the judge (`{ noul, score, choice }` maps from the block name
+ * to the answer, see content-rule-judge.mjs), or null when the judge gave no facts: then no judge key holds.
+ */
+export function judgeKeysHold(when, facts) {
+  return judgeKeysOf(when).every(({ kind, name, value }) => {
+    if (!facts) return false;
+    if (kind === 'class') return facts.choice[name] === value.trim().toLowerCase();
+    return compareNumber(parseComparison(value), kind === 'noul' ? facts.noul[name] : facts.score[name]);
+  });
 }
 
 function keyHolds(key, value, call) {
