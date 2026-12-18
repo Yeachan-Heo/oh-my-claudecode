@@ -13,7 +13,7 @@ export interface RpcMethods {
 const LEGACY_METHODS: RpcMethods = { send: 'message/send', get: 'tasks/get', cancel: 'tasks/cancel' };
 const V1_METHODS: RpcMethods = { send: 'SendMessage', get: 'GetTask', cancel: 'CancelTask' };
 
-export function rpcMethods(card: { protocolVersion?: unknown }): RpcMethods {
+export function rpcMethods(card: { protocolVersion?: unknown; [key: string]: unknown }): RpcMethods {
   if (card.protocolVersion === undefined) return V1_METHODS;
   if (typeof card.protocolVersion !== 'string') {
     throw new Error('agent card protocolVersion must be a string');
