@@ -1,3 +1,4 @@
+/* global setTimeout, clearTimeout */
 /**
  * Tests of scripts/lib/jev-step-summary.mjs: the one-line summary of a removed step (OMC_JEV_COMPACT_STEP_SUMMARY). The module is driven with a
  * fake `$` whose only model answer is `$.model.complete`; the compaction that reads the lines is tested in jev-compaction-module.test.mjs.
