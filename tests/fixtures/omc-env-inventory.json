@@ -806,6 +806,38 @@
       "class": "internal"
     },
     {
+      "name": "OMC_SMS_ACCOUNT_SID",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_SMS_AUTH_TOKEN",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_SMS_HOME_CHANNEL",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_SMS_INSECURE_NO_SIGNATURE",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_SMS_PHONE_NUMBER",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_SMS_WEBHOOK_HOST",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_SMS_WEBHOOK_PORT",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_SMS_WEBHOOK_URL",
+      "class": "internal"
+    },
+    {
       "name": "OMC_STATE_DIR",
       "class": "public"
     },
