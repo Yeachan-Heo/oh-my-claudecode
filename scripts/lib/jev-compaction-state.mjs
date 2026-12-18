@@ -249,6 +249,26 @@ export function recordCompactionState(kind, data, env = process.env, listRecord 
   } catch { /* the registry never breaks a hook */ }
 }
 
+/**
+ * The workflow modes of a PreCompact checkpoint (saveModeSummary) as one registry event per mode, when the compaction point is on.
+ * The checkpoint text already carries them into the context after the compaction, so these events only keep the story and the
+ * phase of the checkpoint in the registry: the same data is not written a second time to the context.
+ */
+export function recordModeCheckpoint(sessionId, activeModes, env = process.env) {
+  try {
+    if (!sessionId || !activeModes || !compactionEnabled(env)) return;
+    const events = [];
+    const ultragoal = activeModes.ultragoal;
+    if (ultragoal && typeof ultragoal === 'object') events.push({ t: 'mode', mode: 'ultragoal', id: String(ultragoal.story ?? '').slice(0, 200), artifact: String(ultragoal.artifact ?? '').slice(0, 400), cycle: Number(ultragoal.cycle) || 0 });
+    const ralplan = activeModes.ralplan;
+    if (ralplan && typeof ralplan === 'object') events.push({ t: 'mode', mode: 'ralplan', phase: String(ralplan.phase ?? '').slice(0, 100) });
+    if (!events.length) return;
+    const path = registryPath(sessionId, null, env);
+    mkdirSync(dirname(path), { recursive: true });
+    appendRegularFile(path, events.map((ev) => JSON.stringify(ev)).join('\n') + '\n');
+  } catch { /* the registry never breaks the checkpoint */ }
+}
+
 /** The registry folded from its event file: {files, git, tasks, error}, its lists within `budgets`, or undefined without a file. */
 export function foldRegistry(sessionId, agentId, env = process.env, budgets = REFERENCE_BUDGETS) {
   let text;
