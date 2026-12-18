@@ -1,4 +1,4 @@
-/* global process, console, fetch, URL */
+/* global process, console, fetch, URL, URLSearchParams */
 /*
  * Owner probe for the Lark provider. Run it by hand with the owner's own app and chat; it is never run in CI.
  *
