@@ -107,6 +107,11 @@ export function startCouncilRun(options: CouncilStartOptions): CouncilStartResul
       },
     },
     chairFallbackMax: positiveInt(env.OMC_COUNCIL_CHAIR_FALLBACK_MAX, 1),
+    grounding: {
+      quoteVerify: env.OMC_COUNCIL_QUOTE_VERIFY !== '0',
+      requireGroundedApprove: env.OMC_COUNCIL_REQUIRE_GROUNDED_APPROVE === '1',
+      diffBase: env.OMC_COUNCIL_DIFF_BASE?.trim() || 'HEAD',
+    },
   };
   writeFileSync(join(runDir, 'request.json'), `${JSON.stringify(request, null, 2)}\n`);
 

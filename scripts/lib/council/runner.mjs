@@ -1,15 +1,18 @@
 // Council runner. One round runs four phases over a roster of provider CLIs: advice, critique, revision and chair.
 // Seats are read-only provider processes. The run directory keeps summary.json, usage.jsonl and stderr/<seat>.log.
 // The phase layout and the limits follow claude-octopus docs/COUNCIL.md (MIT); the code is written for this repository.
-import { spawn } from 'child_process';
+import { spawn, spawnSync } from 'child_process';
 import { appendFileSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'fs';
 import { join } from 'path';
 import { untrustedEnvelope } from '../context-text-sanitize.mjs';
 import { PROVIDER_BINARIES, buildProviderArgs, buildProviderEnv, shouldPipePromptViaStdin } from '../provider-args.mjs';
+import { sourceFromFile, verifyGrounding } from './grounding.mjs';
 
 const SEAT_LETTERS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ';
 const QUORUM_MIN = 2;
 const DISPATCH_TIMEOUT_MS = 10 * 60 * 1000;
+const DIFF_LIMIT_BYTES = 8 * 1024 * 1024;
+const DIFF_TIMEOUT_MS = 10 * 1000;
 const CHAIR_HEADER = 'You are the council chair. Synthesize the revised answers below into one recommendation. Report only positions a seat actually took.';
 const VERDICT_LINE = 'End with one line: VERDICT: APPROVE, VERDICT: COMMENT or VERDICT: REJECT.';
 
@@ -87,6 +90,18 @@ export function dispatch({ provider, prompt, cwd, env }) {
   });
 }
 
+// Working-tree diff against the base as evidence. Null when the directory is not a repository or the diff is too large.
+function readDiff(cwd, base) {
+  const result = spawnSync('git', ['diff', '--no-ext-diff', '--no-textconv', base, '--'], {
+    cwd,
+    encoding: 'utf8',
+    maxBuffer: DIFF_LIMIT_BYTES,
+    timeout: DIFF_TIMEOUT_MS,
+    windowsHide: true,
+  });
+  return result.status === 0 ? result.stdout : null;
+}
+
 function writeJson(path, value) {
   const tmp = `${path}.tmp`;
   writeFileSync(tmp, `${JSON.stringify(value, null, 2)}\n`);
@@ -117,9 +132,11 @@ function chairPrompt(task, answers) {
   return [CHAIR_HEADER, '', 'Task:', task, '', answers, '', VERDICT_LINE].join('\n');
 }
 
-// Runs one round and writes summary.json into request.runDir. The request is the JSON the CLI wrote, plus env.
+const REJECTED = new Set(['invalid-ungrounded', 'blind']);
+
+// Runs one round and writes summary.json into request.runDir.
 export async function runCouncil(request) {
-  const { runDir, runId, command, task, roster, contextFiles, cwd, env, limits, chairFallbackMax } = request;
+  const { runDir, runId, command, task, roster, contextFiles, cwd, env, limits, chairFallbackMax, grounding } = request;
   const pool = {
     max: limits.max,
     providerMax: (provider) => limits.providerMax[provider] ?? limits.providerDefault,
@@ -129,6 +146,12 @@ export async function runCouncil(request) {
   const evidence = files.length
     ? untrustedEnvelope(files.map((file) => `--- ${file.name} ---\n${file.text}`).join('\n\n'), 'file-content')
     : '';
+  const diff = readDiff(cwd, grounding.diffBase);
+  const sources = [
+    ...files.map((file) => sourceFromFile(file.name, file.text)),
+    ...(diff === null ? [] : [{ name: 'git diff', text: diff, doc: false }]),
+  ];
+  const check = (text) => verifyGrounding(text, { sources }, grounding);
 
   const usage = [];
   const dispatchSeat = async (phase, seat, prompt) => {
@@ -193,39 +216,50 @@ export async function runCouncil(request) {
     ].join('\n'),
   ));
   const finalText = new Map(active.map((seat, i) => [seat.seat, answerOf(revisionResults[i]) ?? advice.get(seat.seat)]));
+  const grades = new Map(active.map((seat) => [seat.seat, check(finalText.get(seat.seat))]));
 
-  // Chair: the first seats with a final answer synthesize, in roster order; a failed dispatch falls back to the next one.
-  const candidates = active.filter((seat) => finalText.get(seat.seat) !== null);
+  // Chair: the first seats with a final answer synthesize, in roster order. A failed dispatch or a rejected
+  // answer moves on to the next candidate, up to 1 + chairFallbackMax dispatches.
+  const candidates = active.filter((seat) => !REJECTED.has(grades.get(seat.seat).status));
   const chairAnswers = candidates.map((seat) => `Seat ${seat.seat}:\n${finalText.get(seat.seat)}`).join('\n\n');
-  const chair = { seat: null, text: null, attempts: 0 };
+  const chair = { seat: null, text: null, grounding: null, attempts: 0 };
   for (const candidate of candidates.slice(0, 1 + chairFallbackMax)) {
     chair.attempts += 1;
-    const result = await dispatchSeat('chair', candidate, chairPrompt(task, chairAnswers));
-    const text = answerOf(result);
-    if (text !== null) {
-      chair.seat = candidate.seat;
-      chair.text = text;
-      break;
-    }
+    const text = answerOf(await dispatchSeat('chair', candidate, chairPrompt(task, chairAnswers)));
+    if (text === null) continue;
+    const grade = check(text);
+    if (REJECTED.has(grade.status)) continue;
+    Object.assign(chair, { seat: candidate.seat, text, grounding: grade });
+    break;
   }
   if (chair.text !== null) writeFileSync(join(runDir, 'chair.txt'), `${chair.text}\n`);
 
-  const seatRecords = seats.map((seat, i) => ({
-    seat: seat.seat,
-    provider: seat.provider,
-    status: adviceResults[i].ok ? 'valid' : 'failed',
-  }));
+  const seatRecords = seats.map((seat, i) => {
+    if (!adviceResults[i].ok) return { seat: seat.seat, provider: seat.provider, status: 'failed', grounding: null };
+    const grade = grades.get(seat.seat);
+    return {
+      seat: seat.seat,
+      provider: seat.provider,
+      status: REJECTED.has(grade.status) ? 'blind' : 'valid',
+      grounding: grade,
+    };
+  });
   const valid = seatRecords.filter((seat) => seat.status === 'valid').length;
   const failed = seatRecords.filter((seat) => seat.status === 'failed').map((seat) => seat.seat);
+  const blind = seatRecords.filter((seat) => seat.status === 'blind').map((seat) => seat.seat);
   const met = valid >= QUORUM_MIN;
   const summary = {
     command,
     run_id: runId,
-    status: !met ? 'failed' : failed.length > 0 ? 'partial' : 'complete',
-    quorum: { met, valid, blind_seats: [] },
+    status: !met ? 'failed' : failed.length + blind.length > 0 ? 'partial' : 'complete',
+    quorum: { met, valid, blind_seats: blind },
     failed,
     seats: seatRecords,
-    chair: { seat: chair.seat, status: chair.text !== null ? 'valid' : 'failed', attempts: chair.attempts },
+    chair: {
+      seat: chair.seat,
+      status: chair.grounding ? chair.grounding.status : 'failed',
+      attempts: chair.attempts,
+    },
     usage: usage.reduce(
       (sum, entry) => ({
         dispatches: sum.dispatches + 1,
