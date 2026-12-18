@@ -9,6 +9,7 @@
  * Behaviour and messages follow oh-my-pi docs/tools/checkpoint.md (MIT).
  */
 
+import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 import { resolveOmcStateRoot } from './state-root.mjs';
@@ -16,6 +17,9 @@ import { resolveOmcStateRoot } from './state-root.mjs';
 export const CHECKPOINT_TOOL = 'mcp__oh-my-claudecode__checkpoint';
 export const REWIND_TOOL = 'mcp__oh-my-claudecode__rewind';
 const SWITCH = 'OMC_CHECKPOINT';
+export const STOP_BLOCK_LIMIT = 3;
+const STOP_REASON = 'You are in an active checkpoint. You MUST call rewind with your investigation findings before yielding.';
+const REMINDER = '[checkpoint] A checkpoint is active: finish the exploration, then call rewind with your findings.';
 
 const safeName = (sessionId) => String(sessionId).replace(/[^A-Za-z0-9_-]/g, '_');
 const storeKey = (sessionId) => `checkpoint-${safeName(sessionId)}`;
@@ -87,6 +91,39 @@ export async function rewindCall($, e, next) {
   if (state.pendingRewind !== undefined) return fail('Rewind already accepted for this checkpoint.');
   await saveState($, sessionId, { ...state, pendingRewind: report });
   return text('Rewind accepted. The exploration since the checkpoint will be collapsed into this report when the turn ends.');
+}
+
+// The copy of the state of an open checkpoint: the state while no rewind is accepted for it; undefined otherwise or when the copy is unreadable.
+function openState(path) {
+  let state;
+  try {
+    state = JSON.parse(readFileSync(path, 'utf8'));
+  } catch {
+    return undefined;
+  }
+  return state && typeof state === 'object' && state.pendingRewind === undefined ? state : undefined;
+}
+
+/**
+ * The reason the Stop hook gives while a checkpoint is open: the turn is held up to STOP_BLOCK_LIMIT times per checkpoint, the count
+ * being kept in the copy. Undefined when nothing holds the turn (no open checkpoint, or the count is used up, or the copy cannot be written).
+ */
+export function checkpointStopReason(path) {
+  const state = openState(path);
+  if (!state) return undefined;
+  const blocks = Number.isInteger(state.blocks) ? state.blocks : 0;
+  if (blocks >= STOP_BLOCK_LIMIT) return undefined;
+  try {
+    writeFileSync(path, JSON.stringify({ ...state, blocks: blocks + 1 }));
+  } catch {
+    return undefined;
+  }
+  return STOP_REASON;
+}
+
+/** The line the UserPromptSubmit hook adds while a checkpoint is open; empty otherwise. */
+export function checkpointReminder(path) {
+  return openState(path) ? REMINDER : '';
 }
 
 /** Whether a rewind is accepted and waits for its collapse. */

@@ -13,6 +13,7 @@
 import { readStdin } from './lib/stdin.mjs';
 import { createRequire } from 'module';
 import { loadContextText } from './lib/context-text-loader.mjs';
+import { checkpointFileIn, checkpointReminder } from './lib/checkpoint-rewind.mjs';
 
 const skipHooks = (process.env.OMC_SKIP_HOOKS || '').split(',').map(token => token.trim());
 const isDisabled = process.env.DISABLE_OMC === '1' ||
@@ -224,13 +225,17 @@ async function main() {
       } catch { /* silent - trace is best-effort */ }
     }
 
-    if (matchingSkills.length > 0) {
-      const sanitize = await loadContextText();
+    // The checkpoint reminder (OMC_CHECKPOINT=1) goes in the same output while a checkpoint is open.
+    const reminder = process.env.OMC_CHECKPOINT === '1' ? checkpointReminder(await checkpointFileIn(directory, sessionId)) : '';
+    if (matchingSkills.length > 0 || reminder) {
+      const parts = [];
+      if (matchingSkills.length > 0) parts.push(formatSkillsMessage(matchingSkills, await loadContextText()));
+      if (reminder) parts.push(reminder);
       console.log(JSON.stringify({
         continue: true,
         hookSpecificOutput: {
           hookEventName: 'UserPromptSubmit',
-          additionalContext: formatSkillsMessage(matchingSkills, sanitize)
+          additionalContext: parts.join('\n\n')
         }
       }));
     } else {
