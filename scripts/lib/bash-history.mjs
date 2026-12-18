@@ -44,6 +44,25 @@ export async function listBashCalls(transcriptPaths) {
   return calls;
 }
 
+/**
+ * The calls that no rule or filter cuts (`isCut(command)` is false) and whose result is at least `minBytes`, grouped by the first
+ * two words of the command, largest first. Returns at most `limit` groups: `[{command, calls, bytes}]`.
+ */
+export function groupUncutCalls(calls, isCut, { minBytes = 1024, limit = 20 } = {}) {
+  const groups = new Map();
+  for (const call of calls) {
+    if (call.resultBytes === null || call.resultBytes < minBytes || isCut(call.command)) continue;
+    const key = call.command.trim().split(/\s+/).slice(0, 2).join(' ');
+    const group = groups.get(key) ?? { command: key, calls: 0, bytes: 0 };
+    group.calls += 1;
+    group.bytes += call.resultBytes;
+    groups.set(key, group);
+  }
+  return [...groups.values()]
+    .sort((a, b) => b.bytes - a.bytes || (a.command < b.command ? -1 : a.command > b.command ? 1 : 0))
+    .slice(0, limit);
+}
+
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const args = process.argv.slice(2);
   if (args[0] !== '--list' || args.length < 2) {

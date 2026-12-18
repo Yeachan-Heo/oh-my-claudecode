@@ -10,9 +10,7 @@ import { dirname, join } from 'node:path';
 
 import { getOmcRoot } from '../lib/worktree-paths.js';
 import { compressDiscoverCommand, compressStatsCommand } from '../cli/commands/compress.js';
-// @ts-expect-error Standalone hook runtime source is intentionally JavaScript-only.
 import { savingsLogPath } from '../../scripts/lib/compress-savings-log.mjs';
-// @ts-expect-error Standalone hook runtime source is intentionally JavaScript-only.
 import { claudeProjectDir } from '../../scripts/lib/bash-history.mjs';
 
 const NOW = Date.parse('2026-12-18T12:00:00Z');

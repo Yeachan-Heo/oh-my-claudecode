@@ -10,9 +10,7 @@ import { mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSyn
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-// @ts-expect-error Standalone hook runtime source is intentionally JavaScript-only.
 import { commandFilters, filterFor } from '../../scripts/lib/command-filters/index.mjs';
-// @ts-expect-error Standalone hook runtime source is intentionally JavaScript-only.
 import { applyCompressRules, parseRulesText } from '../../scripts/lib/compress-rules.mjs';
 // @ts-expect-error Standalone hook runtime source is intentionally JavaScript-only.
 import { composeToolOutput } from '../../scripts/post-tool-verifier.mjs';

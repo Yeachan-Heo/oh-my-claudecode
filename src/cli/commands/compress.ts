@@ -6,7 +6,9 @@
  */
 
 import { Buffer } from 'node:buffer';
-import { existsSync } from 'node:fs';
+import { existsSync, readdirSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
 import { readSavingsRows, savingsLogPath, type SavingsRow } from '../../../scripts/lib/compress-savings-log.mjs';
 import { readRegularFile } from '../../../scripts/lib/regular-file.mjs';
@@ -27,6 +29,8 @@ import {
   type RuleTest,
 } from '../../../scripts/lib/compress-rules.mjs';
 import { RTK_RULES } from '../../../scripts/lib/command-filters/rtk-rules.mjs';
+import { filterFor } from '../../../scripts/lib/command-filters/index.mjs';
+import { claudeProjectDir, groupUncutCalls, listBashCalls } from '../../../scripts/lib/bash-history.mjs';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 /** The savings log keeps 30 days of rows, so a window cannot reach further back. */
@@ -340,5 +344,68 @@ export function compressRulesTestCommand(options: CompressRulesTestOptions = {})
   }
   if (failed > 0) return 1;
   console.log(`${passed} rule test(s) passed`);
+  return 0;
+}
+
+export interface CompressDiscoverOptions {
+  json?: boolean;
+}
+
+export interface CompressDiscoverPlace {
+  /** The project directory; the working directory when omitted. */
+  cwd?: string;
+  /** The home directory that holds the transcripts; the user home when omitted. */
+  home?: string;
+}
+
+interface DiscoverGroup {
+  command: string | null;
+  calls: number;
+  bytes: number;
+}
+
+/**
+ * `omc compress stats --discover`: the Bash commands of this project's session transcripts that no rule or filter cuts and
+ * whose result is 1 KiB or more, grouped by their first two words, largest first (20 groups). When a call has no result in its
+ * transcript, the calls are counted from the savings log instead: the rows of the last 30 days with rule null, one group with
+ * no command names. Returns 1 when the transcripts or the savings log cannot be read.
+ */
+export async function compressDiscoverCommand(
+  options: CompressDiscoverOptions = {},
+  place: CompressDiscoverPlace = {},
+): Promise<number> {
+  const cwd = place.cwd ?? process.cwd();
+  const home = place.home ?? homedir();
+  const dir = claudeProjectDir(cwd, home);
+  const transcripts = existsSync(dir)
+    ? readdirSync(dir).filter((name) => name.endsWith('.jsonl')).sort().map((name) => join(dir, name))
+    : [];
+  let groups: DiscoverGroup[];
+  let header: string;
+  try {
+    const calls = await listBashCalls(transcripts);
+    if (calls.every((call) => call.resultBytes !== null)) {
+      const { rules } = loadCompressRules(ruleFilePaths({ projectDir: cwd, home }));
+      const isCut = (command: string) => filterFor(command) !== null || findCompressRule(rules, { tool: 'Bash', command }) !== null;
+      groups = groupUncutCalls(calls, isCut);
+      header = 'Bash commands with no rule or filter, result 1 KiB or more, grouped by their first two words:';
+    } else {
+      const rows = readSavingsRows(savingsLogPath(getOmcRoot(cwd)), windowStart('30d', Date.now()));
+      const uncut = rows.filter((row: SavingsRow) => row.rule === null && row.tool === 'Bash' && row.before >= 1024);
+      groups = [{ command: null, calls: uncut.length, bytes: uncut.reduce((sum: number, row: SavingsRow) => sum + row.before, 0) }];
+      header = 'Transcript calls could not be paired with their results; counts from the savings log, rule null (no command names):';
+    }
+  } catch (error) {
+    console.error(`omc compress stats: ${error instanceof Error ? error.message : String(error)}`);
+    return 1;
+  }
+  if (options.json) {
+    console.log(JSON.stringify(groups, null, 2));
+    return 0;
+  }
+  const lines = groups.map((group) => (group.command === null
+    ? `  ${group.calls} calls, ${group.bytes} B`
+    : `  ${group.command}: ${group.calls} calls, ${group.bytes} B`));
+  console.log([header, ...lines].join('\n'));
   return 0;
 }
