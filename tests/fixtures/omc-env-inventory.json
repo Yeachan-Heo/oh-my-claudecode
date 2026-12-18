@@ -438,6 +438,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_MEMORY_SELECTOR",
+      "class": "public"
+    },
+    {
       "name": "OMC_MEMORY_WEIGHT_IMPORTED",
       "class": "public"
     },

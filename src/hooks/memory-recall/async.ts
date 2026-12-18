@@ -20,7 +20,8 @@ import { recalledBlock, cpSlice, type MemoryItem } from './format.js';
 import { isPastQuestion, recallGate, recallMode, sanitizeQuery } from './gate.js';
 import { appendRecallFailed } from './log.js';
 import { dedupedRecently, MAX_ITEMS, MIN_HIT } from './recall.js';
-import { readState, writeState, type RecallState } from './state.js';
+import { readState, writeState } from './state.js';
+import { selectWithModel, selectorModel, type ModelRunner } from './selector.js';
 
 const DEFAULT_WAIT_MS = 100;
 const MAX_WAIT_MS = 5000;
@@ -173,11 +174,10 @@ export function takeRecallAnswer(root: string, sessionId: string): string | null
   return handle.context;
 }
 
-// The approved items the worker may inject: the candidates that the dedupe state does not hold, scored by shared words.
-function scoredCandidates(candidates: Candidate[], query: string, state: RecallState): Candidate[] {
+// The approved items the worker may inject without a model: the pool scored by shared words.
+function scoredCandidates(pool: Candidate[], query: string): Candidate[] {
   const words = wordsOf(query);
-  return candidates
-    .filter(candidate => !dedupedRecently(state, candidate.id))
+  return pool
     .map(candidate => ({ candidate, score: overlapScore(words, candidate) }))
     .filter(hit => hit.score >= MIN_HIT)
     .sort((a, b) => b.score - a.score)
@@ -206,6 +206,8 @@ export async function runRecallWorker(input: {
   prompt: string;
   runId: string;
   envelope: (text: string) => string;
+  /** The model of OMC_MEMORY_SELECTOR=model; without it the model selector cannot answer. */
+  runModel?: ModelRunner;
   now?: number;
 }): Promise<void> {
   const path = recallHandlePath(input.root, input.sessionId);
@@ -216,8 +218,21 @@ export async function runRecallWorker(input: {
   if (pastOK) {
     const query = sanitizeQuery(input.prompt);
     const state = readState(input.root, input.sessionId);
-    const candidates = await loadApprovedCandidates(input.root, now);
-    const items: Candidate[] = scoredCandidates(candidates, query, state);
+    const pool = (await loadApprovedCandidates(input.root, now)).filter(candidate => !dedupedRecently(state, candidate.id));
+    let items: Candidate[];
+    if (selectorModel()) {
+      const selection = input.runModel
+        ? await selectWithModel(query, pool, input.runModel)
+        : { ok: false as const, reason: 'no-answer' as const };
+      if (!selection.ok) {
+        recordRecallFailed(input.root, input.sessionId, selection.reason, now);
+        items = [];
+      } else {
+        items = selection.ids.flatMap(id => pool.filter(candidate => candidate.id === id));
+      }
+    } else {
+      items = scoredCandidates(pool, query);
+    }
     if (items.length > 0) {
       const block = recalledBlock(items.map((item): MemoryItem => ({ id: item.id, text: item.text })));
       if (block !== '') {

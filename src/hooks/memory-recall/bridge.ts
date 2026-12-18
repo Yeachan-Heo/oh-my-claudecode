@@ -11,6 +11,7 @@ import {
   takeRecallAnswer, waitForRecallWorker,
 } from './async.js';
 import { recallFailedLogPath } from './log.js';
+import type { ModelRunner } from './selector.js';
 
 /** The internal budget of one prompt turn; the hook entry in hooks/hooks.json allows 8 s. */
 export const PROMPT_BUDGET_MS = 4000;
@@ -74,10 +75,16 @@ export async function recallAsyncRun(input: HookTarget & {
   prompt: string;
   runId: string;
   envelope: (text: string) => string;
+  runModel?: ModelRunner;
 }): Promise<void> {
   try {
     await runRecallWorker({
-      root: input.cwd, sessionId: input.sessionId, prompt: input.prompt, runId: input.runId, envelope: input.envelope,
+      root: input.cwd,
+      sessionId: input.sessionId,
+      prompt: input.prompt,
+      runId: input.runId,
+      envelope: input.envelope,
+      runModel: input.runModel,
     });
   } catch {
     // A worker that fails leaves its handle unsettled; the hook already answered.
