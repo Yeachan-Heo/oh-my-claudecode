@@ -2,9 +2,11 @@
  * `omc tracker`: triage of a draft issue against the repository's issues, read with gh. Off unless OMC_TRACKER=1.
  *
  *   omc tracker dupcheck --title <text> --body-file <file> [--frames <file>] [--component <name>] [--path <path>] [--json]
+ *   omc tracker calibrate                 fit the duplicate verdict to issues labelled duplicate (.omc/tracker/fit.json)
+ *   omc tracker bisect --good <ref> --bad <ref> [--frames <file>] [--component <name>] [--json]
  *
- * Exit codes: 0 answered; 1 gh failed (a degraded result is printed); 2 switch off or unreadable input;
- * 3 gh is not installed or not on PATH.
+ * Exit codes: 0 answered; 1 gh or git failed (a degraded result is printed where there is one); 2 switch off or
+ * unreadable input; 3 gh is not installed or not on PATH.
  */
 
 import { Command } from 'commander';
