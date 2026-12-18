@@ -89,7 +89,7 @@ function compare(writes: MigrationFileWrite[]): 'add' | 'skip-identical' | 'conf
   return missing ? 'add' : 'skip-identical';
 }
 
-function fileItem(
+export function fileItem(
   base: Pick<MigrationItem, 'kind' | 'origin' | 'scope' | 'source'>,
   name: string,
   target: string,

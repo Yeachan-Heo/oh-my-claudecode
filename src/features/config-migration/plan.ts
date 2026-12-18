@@ -2,6 +2,7 @@ import { existsSync, readFileSync } from 'fs';
 
 import { getCodexConfigPath, type UnifiedMcpRegistryEntry } from '../../installer/mcp-registry.js';
 import { planFileItems } from './plan-files.js';
+import { planInstructionItems } from './plan-instructions.js';
 import { planMcpItems } from './plan-mcp.js';
 import type { MigrationItem, MigrationPlan, MigrationPlanOptions } from './types.js';
 
@@ -52,7 +53,12 @@ function planHookItems(options: MigrationPlanOptions): MigrationItem[] {
 }
 
 export function buildMigrationPlan(options: MigrationPlanOptions): MigrationPlan {
-  const items = [...planMcpItems(options), ...planFileItems(options), ...planHookItems(options)];
+  const items = [
+    ...planMcpItems(options),
+    ...planFileItems(options),
+    ...planInstructionItems(options),
+    ...planHookItems(options),
+  ];
 
   const sideEffects: string[] = [];
   if (options.scope === 'user') {

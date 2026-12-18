@@ -120,7 +120,10 @@ function stateDirFor(id: string): string {
 
 function isWritable(item: MigrationItem, options: ApplyOptions): boolean {
   const hasPayload = item.kind === 'mcp' ? item.entry !== undefined : item.writes !== undefined;
-  return hasPayload && (item.action === 'add' || (item.action === 'conflict' && options.overwrite));
+  if (!hasPayload) return false;
+  return item.action === 'add'
+    || item.action === 'add-import'
+    || (item.action === 'conflict' && options.overwrite);
 }
 
 function toApplied(item: MigrationItem, reason?: string): AppliedItem {

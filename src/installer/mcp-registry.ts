@@ -1335,7 +1335,7 @@ export function inspectUnifiedMcpRegistrySync(): UnifiedMcpRegistryStatus {
   const claudeEntries = extractClaudeMcpRegistry(claudeSettings);
   const codexRegistry = existsSync(codexConfigPath)
     ? parseCodexMcpRegistryEntries(readFileSync(codexConfigPath, 'utf-8'))
-    : { entries: {}, typeFieldsPresent: new Set<string>() };
+    : { entries: {}, typeFieldsPresent: new Set<string>(), unreadableEnv: new Set<string>() };
   const codexEntries = codexRegistry.entries;
 
   const claudeMissing: string[] = [];
