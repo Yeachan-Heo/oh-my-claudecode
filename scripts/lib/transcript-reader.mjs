@@ -1,4 +1,4 @@
-// Reader of Claude Code session transcripts (JSONL). Shared by the session audit bundle (scripts/session-audit-bundle.mjs),
+// Reader of Claude Code session transcripts (JSONL) and the list of transcripts to read. Shared by the session audit bundle (scripts/session-audit-bundle.mjs),
 // the session history commands, autonomous memory and the owner-goals skill.
 //
 // The file is streamed line by line. A line that is not a JSON object is counted in `skipped` and left out.
@@ -11,10 +11,14 @@
 // entrypoint string (or null), `isMeta` the record's meta flag, `sessionId` and `cwd` the record's session and working directory.
 // `agent` is the subagent file name (agent-<id>) for entries read from a subagent transcript, otherwise null.
 import { createReadStream } from 'node:fs';
-import { stat } from 'node:fs/promises';
-import { resolve } from 'node:path';
+import { readdir, stat } from 'node:fs/promises';
+import { homedir } from 'node:os';
+import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { pathToFileURL } from 'node:url';
+import { getClaudeConfigDir } from './config-dir.mjs';
+
+const DAY_MS = 86_400_000;
 
 const isObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
 
@@ -81,19 +85,105 @@ export function entriesOf(record, agent = null) {
 }
 
 // Reads a transcript file. Throws the file system error when the file cannot be read (ENOENT for a missing file).
-export async function readTranscript(file, { agent = null } = {}) {
+// With `dedupeUserPrompts`, a user entry with the same timestamp and text as an earlier one is left out and counted in `duplicates`:
+// host compaction rewrites the user rows of a session, so the same prompt can appear twice.
+export async function readTranscript(file, { agent = null, dedupeUserPrompts = false } = {}) {
   await stat(file);
   const entries = [];
+  const seen = new Set();
   let skipped = 0;
+  let duplicates = 0;
   const lines = createInterface({ input: createReadStream(file, { encoding: 'utf8' }), crlfDelay: Infinity });
   for await (const raw of lines) {
     if (!raw.trim()) continue;
     let record;
     try { record = JSON.parse(raw); } catch { skipped += 1; continue; }
     if (!isObject(record)) { skipped += 1; continue; }
-    entries.push(...entriesOf(record, agent));
+    for (const entry of entriesOf(record, agent)) {
+      if (dedupeUserPrompts && entry.kind === 'user') {
+        const key = `${entry.ts}\n${entry.text}`;
+        if (seen.has(key)) { duplicates += 1; continue; }
+        seen.add(key);
+      }
+      entries.push(entry);
+    }
   }
-  return { entries, skipped };
+  return { entries, skipped, duplicates };
+}
+
+function toEpochMs(value) {
+  const ms = value instanceof Date ? value.getTime() : typeof value === 'number' ? value : Date.parse(value);
+  if (!Number.isFinite(ms)) throw new TypeError(`not a date: ${value}`);
+  return ms;
+}
+
+// Names of the entries of a directory of the given kind ('file' or 'dir'); a missing directory has none.
+async function namesIn(dir, kind) {
+  let dirents;
+  try {
+    dirents = await readdir(dir, { withFileTypes: true });
+  } catch (error) {
+    if (error.code === 'ENOENT' || error.code === 'ENOTDIR') return [];
+    throw error;
+  }
+  return dirents.filter((dirent) => (kind === 'dir' ? dirent.isDirectory() : dirent.isFile())).map((dirent) => dirent.name);
+}
+
+// Claude Code transcripts: projects/<folder>/<session>.jsonl, and with `includeSubagents` projects/<folder>/<session>/subagents/*.jsonl.
+async function claudeFiles(claudeDir, includeSubagents) {
+  const files = [];
+  const projects = join(claudeDir, 'projects');
+  for (const folder of await namesIn(projects, 'dir')) {
+    const projectDir = join(projects, folder);
+    for (const name of await namesIn(projectDir, 'file')) if (name.endsWith('.jsonl')) files.push(join(projectDir, name));
+    if (!includeSubagents) continue;
+    for (const session of await namesIn(projectDir, 'dir')) {
+      const subagents = join(projectDir, session, 'subagents');
+      for (const name of await namesIn(subagents, 'file')) if (name.endsWith('.jsonl')) files.push(join(subagents, name));
+    }
+  }
+  return files.map((file) => ({ file, source: 'claude' }));
+}
+
+// Codex sessions: <codexDir>/YYYY/MM/DD/<rollout>.jsonl.
+async function codexFiles(codexDir) {
+  const files = [];
+  for (const year of await namesIn(codexDir, 'dir')) {
+    for (const month of await namesIn(join(codexDir, year), 'dir')) {
+      for (const day of await namesIn(join(codexDir, year, month), 'dir')) {
+        const dayDir = join(codexDir, year, month, day);
+        for (const name of await namesIn(dayDir, 'file')) if (name.endsWith('.jsonl')) files.push(join(dayDir, name));
+      }
+    }
+  }
+  return files.map((file) => ({ file, source: 'codex' }));
+}
+
+/**
+ * Transcripts modified inside the window, oldest first. The window starts `days` back, or at `since` when given; it ends at `until`
+ * when given (by file modification time). `claudeDir` defaults to the Claude config directory, `codexDir` to ~/.codex/sessions; pass
+ * null to leave a source out. Transcripts are not opened here: a caller reads the ones it needs.
+ */
+export async function listTranscripts({
+  days = 31,
+  since,
+  until,
+  claudeDir = getClaudeConfigDir(),
+  codexDir = join(homedir(), '.codex', 'sessions'),
+  includeSubagents = false,
+  now = Date.now(),
+} = {}) {
+  const lower = since === undefined ? now - days * DAY_MS : toEpochMs(since);
+  const upper = until === undefined ? Infinity : toEpochMs(until);
+  const candidates = [];
+  if (claudeDir) candidates.push(...await claudeFiles(claudeDir, includeSubagents));
+  if (codexDir) candidates.push(...await codexFiles(codexDir));
+  const listed = [];
+  for (const candidate of candidates) {
+    const { mtimeMs } = await stat(candidate.file);
+    if (mtimeMs >= lower && mtimeMs <= upper) listed.push({ ...candidate, mtimeMs });
+  }
+  return listed.sort((a, b) => a.mtimeMs - b.mtimeMs || (a.file < b.file ? -1 : a.file > b.file ? 1 : 0));
 }
 
 /**
