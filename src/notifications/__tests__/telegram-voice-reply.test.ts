@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeAll, beforeEach, afterAll, afterEach } from "vitest";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import type { TelegramNotificationConfig } from "../types.js";
@@ -217,6 +217,6 @@ describe("session-idle reply as a voice note", () => {
 
     expect(bodyOf("/sendVoice")).toHaveLength(0);
     expect(bodyOf("/sendMessage")).toHaveLength(1);
-    expect(consoleError.mock.calls.map((call) => String(call[0] ?? "")).join("\n")).toContain("ffmpeg is not installed");
+    expect(consoleError.mock.calls.map((call: unknown[]) => String(call[0] ?? "")).join("\n")).toContain("ffmpeg is not installed");
   });
 });

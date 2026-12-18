@@ -6,7 +6,6 @@ import {
   mkdtempSync,
   readFileSync,
   rmSync,
-  statSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -158,10 +157,12 @@ function daemonConfig(): ReplyListenerDaemonConfig {
     includePrefix: true,
     maxMessageLength: 500,
     rateLimitPerMinute: 60,
+    pollIntervalMs: 2000,
     telegramBotToken: TOKEN,
     telegramChatId: CHAT_ID,
+    authorizedDiscordUserIds: [],
     authorizedSlackUserIds: [],
-  } as ReplyListenerDaemonConfig;
+  };
 }
 
 function daemonState(): ReplyListenerState {

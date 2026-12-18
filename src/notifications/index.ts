@@ -94,6 +94,7 @@ export type {
 export { redactTokens } from "./redact.js";
 
 import type {
+  NotificationConfig,
   NotificationEvent,
   NotificationPlatform,
   NotificationPayload,
@@ -115,6 +116,30 @@ import { interpolateTemplate } from "./template-engine.js";
 import { redactTokens } from "./redact.js";
 import { basename, join } from "path";
 import { getOmcRoot } from "../lib/worktree-paths.js";
+
+/**
+ * Sends the reply as a Telegram voice note when the last incoming voice message is within the reply window.
+ * Nothing is sent without a voice message before. Failures (ffmpeg missing included) are logged, never thrown.
+ */
+async function replyByVoice(
+  telegram: NonNullable<NotificationConfig["telegram"]>,
+  text: string,
+  replyTo: string | undefined,
+): Promise<void> {
+  try {
+    const { getVoiceOriginAt } = await import("./reply-listener.js");
+    const { voiceReplyWindowOpen, sendVoiceReply } = await import("./telegram-voice.js");
+    if (!voiceReplyWindowOpen(getVoiceOriginAt())) return;
+    const result = await sendVoiceReply(telegram, text, replyTo);
+    if (!result.success) {
+      console.error(`[notifications] voice reply not sent: ${redactTokens(result.error ?? "unknown error")}`);
+    }
+  } catch (error) {
+    console.error(
+      `[notifications] voice reply not sent: ${redactTokens(error instanceof Error ? error.message : String(error))}`,
+    );
+  }
+}
 
 /**
  * High-level notification function.
@@ -315,6 +340,17 @@ export async function notify(
       } catch {
         // Non-fatal: reply correlation is best-effort
       }
+    }
+
+    // Voice note after the text message: only for a session-idle reply, and only when the switch is on
+    const telegramReply = result.results.find((r) => r.platform === "telegram" && r.success);
+    if (
+      event === "session-idle" &&
+      process.env.OMC_VOICE_TELEGRAM_REPLY === "1" &&
+      payload.lastAssistantMessage &&
+      config.telegram
+    ) {
+      await replyByVoice(config.telegram, payload.lastAssistantMessage, telegramReply?.messageId);
     }
 
     return result;

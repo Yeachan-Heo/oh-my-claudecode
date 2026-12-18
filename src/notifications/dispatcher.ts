@@ -10,6 +10,7 @@ import { request as httpsRequest, type RequestOptions } from "https";
 import { connect as netConnect } from "net";
 import { connect as tlsConnect } from "tls";
 import { createReadStream, statSync } from "fs";
+import { basename } from "path";
 import { randomBytes } from "crypto";
 import type { Socket } from "net";
 import type {
@@ -192,7 +193,7 @@ function createTelegramProxyConnection(
 function telegramRequestOptions(
   bodyLength: number,
   botToken: string,
-  method: "sendMessage" | "sendDocument" = "sendMessage",
+  method: "sendMessage" | "sendDocument" | "sendVoice" = "sendMessage",
   contentType = "application/json",
 ): RequestOptions {
   const options: RequestOptions = {
@@ -526,13 +527,37 @@ export interface TelegramDocumentInput {
 }
 
 /**
- * Send a file to a Telegram chat with sendDocument. The file is streamed from disk as multipart/form-data, so it is
- * never held in memory. Each refusal (configuration, token, not a regular file, over the Bot API limit) sends no request.
- * Error texts never contain the bot token.
+ * Send a file to a Telegram chat with sendDocument. Error texts never contain the bot token.
  */
 export async function sendTelegramDocument(
   config: TelegramNotificationConfig,
   input: TelegramDocumentInput,
+): Promise<NotificationResult> {
+  return uploadTelegramFile(config, {
+    method: "sendDocument",
+    fileField: "document",
+    filePath: input.filePath,
+    fileName: input.fileName,
+    fields: input.caption ? [["caption", input.caption]] : [],
+  });
+}
+
+/** One file of a Telegram multipart upload. `fields` are sent after chat_id, in order. */
+interface TelegramFileUpload {
+  method: "sendDocument" | "sendVoice";
+  fileField: "document" | "voice";
+  filePath: string;
+  fileName: string;
+  fields: Array<[name: string, value: string]>;
+}
+
+/**
+ * Streams a file to a Telegram method as multipart/form-data, so it is never held in memory. Each refusal
+ * (configuration, token, not a regular file, over the Bot API limit) sends no request.
+ */
+async function uploadTelegramFile(
+  config: TelegramNotificationConfig,
+  upload: TelegramFileUpload,
 ): Promise<NotificationResult> {
   const fail = (error: string): NotificationResult => ({
     platform: "telegram",
@@ -549,7 +574,7 @@ export async function sendTelegramDocument(
 
   let size: number;
   try {
-    const stats = statSync(input.filePath);
+    const stats = statSync(upload.filePath);
     if (!stats.isFile()) return fail("Not a regular file");
     if (stats.size > TELEGRAM_MAX_DOCUMENT_BYTES) return fail("File is larger than 50 MiB");
     size = stats.size;
@@ -559,13 +584,13 @@ export async function sendTelegramDocument(
   }
 
   const boundary = `omc${randomBytes(16).toString("hex")}`;
-  const safeName = input.fileName.replace(/["\r\n]/g, "_");
+  const safeName = upload.fileName.replace(/["\r\n]/g, "_");
   const fieldPart = (name: string, value: string): string =>
     `--${boundary}\r\nContent-Disposition: form-data; name="${name}"\r\n\r\n${value}\r\n`;
   const head = Buffer.from(
     fieldPart("chat_id", config.chatId) +
-      (input.caption ? fieldPart("caption", input.caption) : "") +
-      `--${boundary}\r\nContent-Disposition: form-data; name="document"; filename="${safeName}"\r\n` +
+      upload.fields.map(([name, value]) => fieldPart(name, value)).join("") +
+      `--${boundary}\r\nContent-Disposition: form-data; name="${upload.fileField}"; filename="${safeName}"\r\n` +
       "Content-Type: application/octet-stream\r\n\r\n",
     "utf-8",
   );
@@ -576,7 +601,7 @@ export async function sendTelegramDocument(
       telegramRequestOptions(
         head.length + size + tail.length,
         config.botToken,
-        "sendDocument",
+        upload.method,
         `multipart/form-data; boundary=${boundary}`,
       ),
       (res) => {
@@ -613,7 +638,7 @@ export async function sendTelegramDocument(
       resolve(fail("Request timeout"));
     });
 
-    const file = createReadStream(input.filePath);
+    const file = createReadStream(upload.filePath);
     file.on("error", (e) => {
       req.destroy();
       resolve(fail(`Cannot read file (${(e as NodeJS.ErrnoException).code ?? "unknown"})`));
@@ -621,6 +646,27 @@ export async function sendTelegramDocument(
     file.on("end", () => req.end(tail));
     req.write(head);
     file.pipe(req, { end: false });
+  });
+}
+
+export interface TelegramVoiceInput {
+  /** Absolute path of an OGG/Opus file. The caller removes it after the send. */
+  oggPath: string;
+  /** Message id of the text notification this voice note answers. */
+  replyTo?: string;
+}
+
+/** Send an OGG/Opus file to a Telegram chat with sendVoice (a voice note). Error texts never contain the bot token. */
+export async function sendTelegramVoice(
+  config: TelegramNotificationConfig,
+  input: TelegramVoiceInput,
+): Promise<NotificationResult> {
+  return uploadTelegramFile(config, {
+    method: "sendVoice",
+    fileField: "voice",
+    filePath: input.oggPath,
+    fileName: basename(input.oggPath),
+    fields: input.replyTo ? [["reply_to_message_id", input.replyTo]] : [],
   });
 }
 

@@ -447,6 +447,8 @@ Read assistant replies aloud, speak requests into a tmux pane, and start a turn 
 | `OMC_VOICE_STT_URL` | none | OpenAI-compatible `/v1/audio/transcriptions` endpoint. |
 | `OMC_VOICE_STT_KEY` | none | Bearer token for `OMC_VOICE_STT_URL`. Never printed. |
 | `OMC_VOICE_WAKE_CMD` | none | Your detector process. It gets `OMC_VOICE_WAKE_TRIGGERS` (JSON) and prints a line per detection. |
+| `OMC_VOICE_TELEGRAM` | off | `1` transcribes Telegram voice messages that reply to a registered session message and injects the text as `[voice] <text>`. Needs reply listening (`OMC_REPLY_ENABLED`), `ffmpeg` and a speech recognizer (`OMC_VOICE_STT_CMD` or `OMC_VOICE_STT_URL`). Messages over 120 seconds or 20 MB are dropped; a recognizer that takes over 60 seconds is abandoned. |
+| `OMC_VOICE_TELEGRAM_REPLY` | off | `1` sends a `session-idle` reply as a Telegram voice note (OGG/Opus, replying to the text message) when the last voice message was delivered within the previous 10 minutes. Needs `ffmpeg` and a speech engine (`OMC_VOICE_TTS_CMD` or the platform default); without `ffmpeg` nothing is sent by voice and the log says so. |
 
 The speech engine runs without `OMC_*` variables and without credential variables (`*_API_KEY`, `*_TOKEN`, `*_SECRET`, `*_PASSWORD`). Speech stops when the next reply starts, when a spoken request arrives, or on the stop phrase.
 

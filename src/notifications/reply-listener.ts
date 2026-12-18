@@ -20,7 +20,9 @@ import { childEnv } from "../utils/windows-search.js";
 import {
   existsSync,
   mkdirSync,
+  mkdtempSync,
   readFileSync,
+  rmSync,
   writeFileSync,
   unlinkSync,
   chmodSync,
@@ -28,6 +30,7 @@ import {
   appendFileSync,
   renameSync,
 } from "fs";
+import { tmpdir } from "os";
 import { join } from "path";
 import { fileURLToPath, pathToFileURL } from "url";
 import { spawn } from "child_process";
@@ -57,6 +60,13 @@ import {
   type SessionMapping,
 } from "./session-registry.js";
 import { writeApprovalDecision } from "../graph/runtime/remote-approval.js";
+import { transcribe } from "../voice/stt.js";
+import {
+  downloadTelegramFile,
+  runFfmpeg,
+  VOICE_MAX_BYTES,
+  VOICE_MAX_SECONDS,
+} from "./telegram-voice.js";
 
 import type { ReplyConfig } from "./types.js";
 import { parseMentionAllowedMentions } from "./config.js";
@@ -148,6 +158,8 @@ export interface ReplyListenerState {
   generation?: string;
   /** Platform-provided start identity that prevents PID-reuse signalling. */
   processStartIdentity?: string;
+  /** ISO time of the last Telegram voice message delivered to a session; enables voice replies for 10 minutes. */
+  voiceOriginAt?: string;
 }
 
 /** Daemon configuration (written to state file) */
@@ -285,6 +297,11 @@ function readDaemonState(): ReplyListenerState | null {
  */
 function writeDaemonState(state: ReplyListenerState): void {
   writeSecureFile(STATE_FILE_PATH, JSON.stringify(state, null, 2));
+}
+
+/** When the last Telegram voice message reached a session (ISO time), or null. */
+export function getVoiceOriginAt(): string | null {
+  return readDaemonState()?.voiceOriginAt ?? null;
 }
 
 /**
@@ -1092,7 +1109,7 @@ async function pollDiscord(
  * Poll Telegram for new replies and inject them.
  * Uses httpsRequest with family:4 to match sendTelegram() pattern.
  */
-async function pollTelegram(
+export async function pollTelegram(
   config: ReplyListenerDaemonConfig,
   state: ReplyListenerState,
   rateLimiter: RateLimiter,
@@ -1238,6 +1255,19 @@ async function pollTelegram(
 
       const text = msg.text || "";
       if (!text) {
+        const media = msg.voice ?? msg.audio;
+        if (media && process.env.OMC_VOICE_TELEGRAM === "1") {
+          await handleTelegramVoice(
+            config,
+            state,
+            rateLimiter,
+            mapping,
+            update.update_id,
+            msg.message_id,
+            media,
+          );
+          continue;
+        }
         state.telegramLastUpdateId = update.update_id;
         writeDaemonState(state);
         continue;
@@ -1318,6 +1348,81 @@ async function pollTelegram(
       error instanceof Error ? error.message : String(error),
     );
     log(`Telegram polling error: ${state.lastError}`);
+  }
+}
+
+/** Telegram voice note or audio file as the Bot API describes it. */
+interface TelegramVoiceMedia {
+  file_id: string;
+  duration?: number;
+  file_size?: number;
+}
+
+/**
+ * Transcribes one Telegram voice message and injects it as "[voice] <text>". The offset is persisted before the
+ * download (AT-MOST-ONCE). Each refusal or failure is logged and leaves nothing in the pane. The transcription
+ * runs inside the poll loop, so its 60 s limit bounds how long the loop waits.
+ */
+async function handleTelegramVoice(
+  config: ReplyListenerDaemonConfig,
+  state: ReplyListenerState,
+  rateLimiter: RateLimiter,
+  mapping: SessionMapping,
+  updateId: number,
+  messageId: number,
+  media: TelegramVoiceMedia,
+): Promise<void> {
+  if (!rateLimiter.canProceed()) {
+    log(`WARN: Rate limit exceeded, dropping Telegram voice message ${messageId}`);
+    state.telegramLastUpdateId = updateId;
+    writeDaemonState(state);
+    state.errors++;
+    return;
+  }
+
+  // AT-MOST-ONCE: persist offset BEFORE the download
+  state.telegramLastUpdateId = updateId;
+  writeDaemonState(state);
+
+  const label = `Voice message ${messageId}`;
+  if ((media.duration ?? 0) > VOICE_MAX_SECONDS) {
+    log(`${label} dropped: longer than ${VOICE_MAX_SECONDS} seconds`);
+    return;
+  }
+  if ((media.file_size ?? 0) > VOICE_MAX_BYTES) {
+    log(`${label} dropped: larger than 20 MB`);
+    return;
+  }
+
+  const workDir = mkdtempSync(join(tmpdir(), "omc-voice-telegram-"));
+  try {
+    const oggPath = join(workDir, "voice.oga");
+    const wavPath = join(workDir, "voice.wav");
+    await downloadTelegramFile(config.telegramBotToken ?? "", media.file_id, oggPath);
+    await runFfmpeg(["-i", oggPath, "-ar", "16000", "-ac", "1", wavPath]);
+    const transcript = await transcribe(wavPath);
+    if (transcript.text === "") {
+      log(`${label} produced no text; nothing injected`);
+      return;
+    }
+    const success = await injectReply(
+      mapping.tmuxPaneId,
+      `[voice] ${transcript.text}`,
+      "telegram",
+      config,
+      mapping,
+    );
+    if (success) {
+      state.messagesInjected++;
+      state.voiceOriginAt = new Date().toISOString();
+      writeDaemonState(state);
+    } else {
+      state.errors++;
+    }
+  } catch (error) {
+    log(`${label} dropped: ${error instanceof Error ? error.message : String(error)}`);
+  } finally {
+    rmSync(workDir, { recursive: true, force: true });
   }
 }
 

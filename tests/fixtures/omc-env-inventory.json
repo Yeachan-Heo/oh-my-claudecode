@@ -910,6 +910,14 @@
       "class": "public"
     },
     {
+      "name": "OMC_VOICE_TELEGRAM",
+      "class": "public"
+    },
+    {
+      "name": "OMC_VOICE_TELEGRAM_REPLY",
+      "class": "public"
+    },
+    {
       "name": "OMC_VOICE_TTS_CMD",
       "class": "public"
     },
