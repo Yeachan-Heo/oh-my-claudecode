@@ -32,8 +32,8 @@ function reply(text: string, isError = false): ToolResult {
   return isError ? { content: [{ type: 'text', text }], isError: true } : { content: [{ type: 'text', text }] };
 }
 
-function failure(message: string, provider?: WebProviderId): ToolResult {
-  return reply(frameWebSearch([{ kind: 'error', message }], { provider, cached: false }), true);
+function failure(message: string, provider?: WebProviderId, status?: number): ToolResult {
+  return reply(frameWebSearch([{ kind: 'error', message, status }], { provider, cached: false }), true);
 }
 
 const defaultFetch: FetchLike = (url, init) => fetch(url, init);
@@ -65,8 +65,8 @@ export function buildWebSearchTools(env: NodeJS.ProcessEnv, fetchImpl: FetchLike
           return reply(frameWebSearch(result.rows, { provider: result.provider, cached: false }));
         } catch (error) {
           const message = error instanceof Error ? error.message : 'web search failed';
-          const provider = error instanceof WebSearchError && error.provider !== 'select' ? error.provider : undefined;
-          return failure(message, provider);
+          if (!(error instanceof WebSearchError)) return failure(message);
+          return failure(message, error.provider === 'select' ? undefined : error.provider, error.status);
         }
       },
     },

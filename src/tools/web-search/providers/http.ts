@@ -3,13 +3,32 @@
  * readers take `unknown` and return only what has the expected shape.
  */
 
-import { WebSearchError, type FetchInit, type ProviderContext, type WebProviderId } from '../types.js';
+import { cleanHostText } from '../../../../scripts/lib/context-text-sanitize.mjs';
+import { maskSecrets } from '../secrets.js';
+import { WebSearchError, type FetchInit, type FetchResponse, type ProviderContext, type WebProviderId } from '../types.js';
 
-/** Sends one request and returns the parsed JSON body. A status outside 2xx is a WebSearchError with that status. */
+const REQUEST_TIMEOUT_MS = 15_000;
+// The part of an error body that is shown: enough to tell a bad key from a bad request, and no more.
+const DIAGNOSTIC_CHARACTERS = 200;
+
+/**
+ * Sends one request and returns the parsed JSON body. A network error, a timeout, a status outside 2xx or a body that is
+ * not JSON is a WebSearchError. The text of an error is masked and bounded: a key value never appears in it.
+ */
 export async function requestJson(provider: WebProviderId, ctx: ProviderContext, url: string, init: FetchInit): Promise<unknown> {
-  const response = await ctx.fetchImpl(url, init);
-  const text = await response.text();
-  if (!response.ok) throw new WebSearchError(provider, `HTTP ${response.status}`, response.status);
+  let response: FetchResponse;
+  let text: string;
+  try {
+    response = await ctx.fetchImpl(url, { ...init, signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
+    text = await response.text();
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    throw new WebSearchError(provider, `request failed: ${maskSecrets(reason, ctx.env)}`);
+  }
+  if (!response.ok) {
+    const detail = cleanHostText(maskSecrets(text, ctx.env), DIAGNOSTIC_CHARACTERS);
+    throw new WebSearchError(provider, detail === '' ? `HTTP ${response.status}` : `HTTP ${response.status}: ${detail}`, response.status);
+  }
   try {
     return JSON.parse(text) as unknown;
   } catch {
