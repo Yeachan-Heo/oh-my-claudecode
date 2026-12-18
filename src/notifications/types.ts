@@ -16,7 +16,16 @@ export type NotificationEvent =
   | "session-idle"
   | "ask-user-question"
   | "agent-call"
-  | "approval-request";
+  | "approval-request"
+  | "git-commit"
+  | "git-branch"
+  | "tmux-stale"
+  | "tmux-keyword"
+  | "github-pr"
+  | "github-run"
+  | "github-status"
+  | "ws-event"
+  | "deploy-drift";
 
 /** Supported notification platforms */
 export type NotificationPlatform =
