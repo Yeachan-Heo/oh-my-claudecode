@@ -61,6 +61,22 @@ export function trimTree(text, budget = TREE_BUDGET_BYTES) {
   return bytes(result) > budget ? cutToBytes(result, budget) : result;
 }
 
+// The driver's error codes for a missing window and for a permission that is not granted.
+const FAILURE_NOTES = [
+  [/window_not_found/, 'Computer use: the window was not found. List the windows again before acting.'],
+  [/permission_denied/, 'Computer use: permission was denied. Grant the accessibility or screen recording permission, or the permission mode the driver needs, then retry.'],
+];
+
+/**
+ * The state note added to the guidance after a failed computer-use call: the window is missing, or a permission is not granted.
+ * Empty for other errors and for other tools.
+ */
+export function computerFailureNote(toolName, error) {
+  if (!isComputerTool(toolName)) return '';
+  const text = String(error ?? '');
+  return FAILURE_NOTES.filter(([pattern]) => pattern.test(text)).map(([, note]) => note).join(' ');
+}
+
 /**
  * Trims the tree of a computer-use tool result. Only text blocks that hold an element tree are changed. Returns
  * `{ changed, value }`, where `value` is the result with the trimmed blocks.

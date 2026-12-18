@@ -736,6 +736,18 @@ Set `OMC_REDACT_TOOL_OUTPUT` to `1` to have the PostToolUse hook mask credential
 | `OMC_REDACT_TOOL_OUTPUT` | (unset, off) | `1` masks credential patterns in tool results and in the hook message, as described above. Any other value leaves the results unchanged. |
 | `OMC_PROBE_TOOL_RESPONSE` | (unset, off) | Set to a file path to have the PostToolUse hook append one JSON line per call to that file: the tool name, the keys of the tool input and the shape of the result (keys and types, and for a string its length and a masked sample of at most 200 characters). At most 20 lines are written per tool. A write error never changes the hook's answer. Used to record which tool results the host accepts as a replacement. |
 
+### Computer use over qwen-cua-driver (`OMC_COMPUTER=1`)
+
+Set `OMC_COMPUTER` to `1` to add three checks for the MCP tools whose name contains `cua` (for example `mcp__qwen-cua-driver__type_text`). Without it, each hook answers as before. The switch is off by default.
+
+- `computer-guard.mjs` (PreToolUse, matcher `mcp__.*cua.*`) denies `launch_app` of a terminal or a password manager (by the `name`, `launch_path` or `bundle_id` field) and `type_text` whose text holds a credential by its form (the `maskHighConfidenceSecrets` profile). The reason never repeats the text.
+- `computer-observe.mjs` (PostToolUse, through `composeToolOutput`): the text block of a snapshot that holds an element tree (`[N]` rows) is cut to 12000 bytes. The rows that carry the `focused` field are kept, and a line says how many rows were cut. Image blocks (screenshots) are not changed. The replacement follows the MCP rule of the masking above.
+- `post-tool-use-failure.mjs` (PostToolUseFailure): after a `window_not_found` error the guidance says the window was not found; after a `permission_denied` error (also the accessibility and screen recording forms) it says permission was denied.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `OMC_COMPUTER` | (unset, off) | `1` enables the three checks above. Any other value leaves the hooks unchanged. |
+
 ## Magic Keywords
 
 Magic keywords automatically activate OMC skills or execution modes when specific words or patterns are detected in the user's natural language prompt. No slash command is needed — include a keyword in your prompt and the feature activates automatically.

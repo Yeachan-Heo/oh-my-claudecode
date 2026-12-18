@@ -13,6 +13,9 @@ import { resolveOmcStateRoot } from './lib/state-root.mjs';
 // Opt-in repeated-failure series helpers (OMC_JEV_FAILURE_SERIES=1): the series key, the nudge
 // and final thresholds. Unused while the switch is off.
 import { errorSeriesKey, finalThreshold, nudgeThreshold } from './lib/jev-failure-signature.mjs';
+// Opt-in computer use (OMC_COMPUTER=1): the note after a failed call of the qwen-cua-driver tools.
+import { computerUseEnabled } from './lib/computer-use.mjs';
+import { computerFailureNote } from './computer-observe.mjs';
 
 // ============================================================================
 // Session ID resolution (mirrors src/lib/session-id.ts — inlined for .mjs)
@@ -542,6 +545,9 @@ async function main() {
     } else {
       guidance = `Tool "${toolName}" failed. Analyze the error, fix the issue, and continue working.`;
     }
+
+    const computerNote = computerUseEnabled() ? computerFailureNote(toolName, error) : '';
+    if (computerNote) guidance = `${guidance} ${computerNote}`;
 
     console.log(JSON.stringify({
       continue: true,
