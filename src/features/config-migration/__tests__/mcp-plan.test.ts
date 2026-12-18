@@ -141,4 +141,35 @@ describe('config migration plan: MCP servers', () => {
       expect.objectContaining({ kind: 'mcp', action: 'source-missing' }),
     ]);
   });
+
+  it('plans user scope against the registry and notes the managed-block side effect for Cursor servers', () => {
+    writeFileSync(join(codexDir, 'config.toml'), [
+      '[mcp_servers.alpha]',
+      'command = "alpha-bin"',
+      '',
+    ].join('\n'));
+    mkdirSync(join(projectDir, '.cursor'), { recursive: true });
+    writeFileSync(join(projectDir, '.cursor', 'mcp.json'), JSON.stringify({
+      mcpServers: { cursorOnly: { command: 'cursor-bin' } },
+    }));
+    mkdirSync(join(testRoot, '.omc'), { recursive: true });
+    writeFileSync(join(testRoot, '.omc', 'mcp-registry.json'), JSON.stringify({
+      alpha: { command: 'other-alpha' },
+    }));
+
+    const plan = buildMigrationPlan({ from: 'cursor', scope: 'user', projectRoot: projectDir });
+
+    expect(plan.items.filter(item => item.kind === 'mcp').map(item => [item.name, item.action])).toEqual([
+      ['cursorOnly', 'add'],
+    ]);
+    expect(plan.sideEffects).toEqual([
+      'Codex config.toml managed block will also list: cursorOnly',
+    ]);
+
+    const codexPlan = buildMigrationPlan({ from: 'codex', scope: 'user', projectRoot: projectDir });
+    expect(codexPlan.items.filter(item => item.kind === 'mcp').map(item => [item.name, item.action])).toEqual([
+      ['alpha', 'conflict'],
+    ]);
+    expect(codexPlan.sideEffects).toEqual([]);
+  });
 });

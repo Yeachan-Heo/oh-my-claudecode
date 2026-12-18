@@ -1,6 +1,6 @@
 import { randomBytes } from 'crypto';
 import { existsSync, readFileSync, rmSync, unlinkSync } from 'fs';
-import { dirname, join } from 'path';
+import { basename, dirname, join } from 'path';
 
 import {
   extractClaudeMcpRegistry,
@@ -438,7 +438,7 @@ export function rollbackMigration(id: string, projectRoot: string): RollbackResu
       restoreFile(file, stateDir, result);
     } else {
       remainingFiles.push(file);
-      result.refused.push({ target: file.path, reason: 'changed-since-apply' });
+      result.refused.push({ target: file.path, name: basename(file.path), reason: 'changed-since-apply' });
     }
   }
 
