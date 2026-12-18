@@ -1431,6 +1431,33 @@ stopomc
 
 ---
 
+## Tool-Result Compression Rules
+
+Rules change how the PostToolUse hook cuts a tool result before the model reads it. They run only with `OMC_COMPRESS_OUTPUT=1`, which is off by default.
+
+Two files hold rules:
+
+- `<project>/.omc/compress-rules.json` applies only after `omc compress trust`. The trust is the sha256 of the file, so one changed byte needs a new trust. Until then the rules are ignored and the model gets one notice line per session.
+- `~/.config/claude-omc/compress-rules.json` (`$XDG_CONFIG_HOME` is honored) always applies.
+
+User rules come first, and the first matching rule applies to a result. A rule matches a tool and, for Bash, a command regex:
+
+```json
+{"rules": [{"match": {"tool": "Bash", "command": "^make "}, "chain": ["ansi", "dedup", {"cap": {"head": 5, "tail": 5}}]}]}
+```
+
+Methods: `ansi` (strips colour codes), `dedup` (collapses repeated lines), `grep-group` (writes the path of a run of search hits once), `cap` (`{"head": n, "tail": n}`, keeps the first and last lines), `errors-only` (a regex; a result with no matching line stays as it is). A rule with `"passthrough": true` and no chain leaves the result unchanged.
+
+Commands:
+
+- `omc compress rules validate` checks both files. Exit 1 names the rule and the method or key that fails.
+- `omc compress rules explain "<command>"` prints the rule that a Bash command matches.
+- `omc compress trust` trusts the project file as it is now.
+
+A saving row in `savings.jsonl` names the rule in its `rule` field, for example `project#1`.
+
+---
+
 ## Performance Monitoring
 
 oh-my-claudecode includes comprehensive monitoring for agent performance, token usage, and debugging parallel workflows.
