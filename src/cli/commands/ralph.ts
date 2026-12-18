@@ -119,7 +119,7 @@ export function materializeRalphSkill(directory: string): SkillMaterialization |
   return { status: 'created', path: target };
 }
 
-function prepareRalphSkill(directory: string): SkillMaterialization | null {
+export function prepareRalphSkill(directory: string): SkillMaterialization | null {
   const materialized = materializeRalphSkill(directory);
   if (materialized?.status === 'diverged') {
     console.warn(`warning: ${materialized.path} differs from the bundled ralph skill — delete it to refresh, or keep it if the divergence is intentional`);

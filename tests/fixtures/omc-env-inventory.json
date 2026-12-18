@@ -494,6 +494,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_RALPH_WORKER_MODEL",
+      "class": "public"
+    },
+    {
       "name": "OMC_RECOVERY_GATE_SPEC",
       "class": "internal"
     },
