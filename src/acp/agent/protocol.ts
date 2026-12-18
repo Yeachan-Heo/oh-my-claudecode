@@ -99,6 +99,10 @@ class AcpAgentServer {
         return this.prompt(params);
       case 'session/set_mode':
         return this.setMode(params);
+      case 'session/set_model':
+        return this.setModel(params);
+      case 'session/set_config_option':
+        return this.setConfigOption(params);
       default:
         throw new JsonRpcError(-32601, `method not found: ${method}`);
     }
@@ -240,6 +244,35 @@ class AcpAgentServer {
     return {};
   }
 
+  /** session/set_model: the model for the following turns (the id the SDK accepts, for example a model alias). */
+  private async setModel(params: unknown): Promise<unknown> {
+    const sessionId = requireString(params, 'sessionId');
+    const modelId = requireString(params, 'modelId');
+    await this.sessionFor(sessionId).session.setModel(modelId);
+    return {};
+  }
+
+  /**
+   * session/set_config_option: `model` selects the model, `thinking` sets the thinking budget in tokens
+   * (a positive integer, or `default` for the SDK default).
+   */
+  private async setConfigOption(params: unknown): Promise<unknown> {
+    const sessionId = requireString(params, 'sessionId');
+    const configId = requireString(params, 'configId');
+    const value = requireString(params, 'value');
+    const session = this.sessionFor(sessionId).session;
+    switch (configId) {
+      case 'model':
+        await session.setModel(value);
+        return {};
+      case 'thinking':
+        await session.setThinkingTokens(thinkingTokens(value));
+        return {};
+      default:
+        throw new JsonRpcError(-32602, `unknown config option: ${configId}`);
+    }
+  }
+
   /**
    * Asks the editor (session/request_permission). allow_always and reject_always are kept for the rest
    * of the thread. A cancelled request, no answer or a closed connection denies the tool.
@@ -276,6 +309,13 @@ class AcpAgentServer {
     if (!live) throw new JsonRpcError(-32602, `unknown session: ${sessionId}`);
     return live;
   }
+}
+
+/** The thinking budget an editor sends: `default` for the SDK default, otherwise a positive token count. */
+function thinkingTokens(value: string): number | null {
+  if (value === 'default') return null;
+  if (!/^[1-9]\d*$/.test(value)) throw new JsonRpcError(-32602, 'thinking must be default or a positive token count');
+  return Number(value);
 }
 
 function recordOf(value: unknown): Record<string, unknown> {

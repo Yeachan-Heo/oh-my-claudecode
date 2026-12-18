@@ -119,6 +119,16 @@ export class AgentSession {
     await this.query.setPermissionMode(mode);
   }
 
+  /** Selects the model for the following turns. */
+  async setModel(model: string): Promise<void> {
+    await this.query.setModel(model);
+  }
+
+  /** Sets the thinking budget in tokens; null restores the SDK default. */
+  async setThinkingTokens(tokens: number | null): Promise<void> {
+    await this.query.setMaxThinkingTokens(tokens);
+  }
+
   /** Ends the input; the SDK closes the conversation once its turns finish. */
   close(): void {
     this.queue.close();
