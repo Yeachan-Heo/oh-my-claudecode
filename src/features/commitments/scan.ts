@@ -132,6 +132,8 @@ export function runClaude(prompt: string): Promise<string> {
       if (code === 0) resolve(stdout);
       else reject(new Error(`claude -p exited with code ${code}`));
     });
+    // A child that exits without reading its input fails the write with EPIPE; the exit code below decides the outcome.
+    child.stdin.on("error", () => {});
     child.stdin.end(prompt);
   });
 }
