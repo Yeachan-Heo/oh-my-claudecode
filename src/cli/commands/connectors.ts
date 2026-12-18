@@ -14,7 +14,8 @@ import { atomicWriteFileSync } from '../../lib/atomic-write.js';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
 import { runAgentReachDoctor } from '../../connectors/agent-reach.js';
 import { githubMaturityScore, KNOWN_ROUTES, routeBoundary, routeGate, type Boundary } from '../../connectors/routes.js';
-import { appendEvidenceCards, type EvidenceCard } from '../../connectors/evidence-card.js';
+import { renderOpsBrief } from '../../connectors/brief.js';
+import { appendEvidenceCards, readEvidenceCards, type EvidenceCard } from '../../connectors/evidence-card.js';
 import {
   commentsSince,
   GhError,
@@ -177,6 +178,22 @@ export async function githubReplyMonitor(options: {
   }
 }
 
+/** The ops brief of one day's cards, as Markdown. A card that fails the schema stops the brief with its line. */
+export async function brief(options: { date?: string; env?: NodeJS.ProcessEnv }): Promise<CommandResult> {
+  const env = options.env ?? process.env;
+  const off = switchOffResult(env);
+  if (off) return off;
+  const date = options.date ?? new Date().toISOString().slice(0, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return fail('--date must be YYYY-MM-DD');
+  const file = join(connectorsRoot(env), 'cards', `${date}.jsonl`);
+  if (!existsSync(file)) return fail(`no evidence cards for ${date}: run source-map first`);
+  try {
+    return ok(renderOpsBrief(date, readEvidenceCards(file)));
+  } catch (error) {
+    return fail(error instanceof Error ? error.message : String(error));
+  }
+}
+
 export interface SourceMapRoute {
   channel: string;
   boundary: Boundary;
@@ -264,6 +281,11 @@ export function connectorsCommand(): Command {
     .requiredOption('--query <query>', 'Search query')
     .option('--json', 'Output as JSON')
     .action(async (options: { query: string; json?: boolean }) => print(await sourceMap(options)));
+  cmd
+    .command('brief')
+    .description('Markdown ops brief of one day of evidence cards (default: today, UTC)')
+    .option('--date <yyyy-mm-dd>', 'Day of the cards file')
+    .action(async (options: { date?: string }) => print(await brief(options)));
   cmd
     .command('github-public-probe')
     .description('Read title, state and counts of a GitHub issue or PR (metadata only, gh api GET)')
