@@ -1,0 +1,234 @@
+#!/usr/bin/env python3
+# Helper of the desktop tools (Linux X11, AT-SPI). Reads one JSON request on stdin and writes one JSON answer on stdout.
+#
+# Commands:
+#   dump  {"window": title}                      -> {"root", "complete", "nodes"}: the tree of one top-level window
+#   act   {"identity", "role", "name", "action"} -> {"ok": true}: one action on one element, after a role and name check
+#
+# On failure the exit code is 1 and stdout is {"error": code, "message": text}; codes: element_stale, write_not_applied,
+# no_focused_text_input, target_ambiguous, backend_unavailable.
+#
+# Needs python3-gi and gir1.2-atspi-2.0 with AT-SPI enabled; xdotool for pointer and keys.
+# NOT VERIFIED against a live session: the GI calls and the identity source (_identity) are written from the AT-SPI
+# API documentation and must be checked by the owner's desktop probe before the tools are relied on.
+
+import json
+import subprocess
+import sys
+
+MAX_NODES = 2000
+STATES = ("showing", "focusable", "focused", "enabled", "editable")
+
+
+class HelperError(Exception):
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
+
+
+def _load_atspi():
+    try:
+        import gi
+        gi.require_version("Atspi", "2.0")
+        from gi.repository import Atspi
+    except (ImportError, ValueError) as error:
+        raise HelperError("backend_unavailable", "python3-gi or gir1.2-atspi-2.0 is missing: %s" % error)
+    return Atspi
+
+
+def _identity(acc):
+    # The unique D-Bus name of the application and the object path of the accessible. NOT VERIFIED (see header).
+    app = acc.get_application()
+    return {"owner": app.get_bus_name() if app is not None else "", "path": acc.get_path()}
+
+
+def _same(identity, acc):
+    current = _identity(acc)
+    return current["owner"] == identity["owner"] and current["path"] == identity["path"]
+
+
+def _states(acc, Atspi):
+    state_set = acc.get_state_set()
+    flags = {
+        "showing": Atspi.StateType.SHOWING,
+        "focusable": Atspi.StateType.FOCUSABLE,
+        "focused": Atspi.StateType.FOCUSED,
+        "enabled": Atspi.StateType.ENABLED,
+        "editable": Atspi.StateType.EDITABLE,
+    }
+    return [name for name in STATES if state_set.contains(flags[name])]
+
+
+def _actions(acc):
+    action = acc.get_action_iface()
+    if action is None:
+        return []
+    return [action.get_name(index) for index in range(action.get_n_actions())]
+
+
+def _text(acc):
+    text = acc.get_text_iface()
+    if text is None:
+        return None
+    return text.get_text(0, text.get_character_count())
+
+
+def _find_windows(Atspi, title=None):
+    # Every top-level window of every application; with a title, only the windows that have that title.
+    desktop = Atspi.get_desktop(0)
+    found = []
+    for app_index in range(desktop.get_child_count()):
+        app = desktop.get_child_at_index(app_index)
+        if app is None:
+            continue
+        for window_index in range(app.get_child_count()):
+            window = app.get_child_at_index(window_index)
+            if window is not None and (title is None or window.get_name() == title):
+                found.append(window)
+    return found
+
+
+def dump(request, Atspi):
+    windows = _find_windows(Atspi, request["window"])
+    if len(windows) == 0:
+        raise HelperError("backend_unavailable", "No window has that title.")
+    if len(windows) > 1:
+        raise HelperError("target_ambiguous", "More than one window has that title.")
+    root = windows[0]
+    nodes = []
+    complete = True
+    # Depth-first walk: a parent is listed before its children, as the revision engine expects.
+    stack = [(root, None)]
+    while stack:
+        acc, parent = stack.pop()
+        if len(nodes) >= MAX_NODES:
+            complete = False
+            break
+        identity = _identity(acc)
+        nodes.append({
+            "identity": identity,
+            "parent": parent,
+            "role": acc.get_role_name(),
+            "name": acc.get_name() or "",
+            "text": _text(acc),
+            "actions": _actions(acc),
+            "states": _states(acc, Atspi),
+        })
+        children = []
+        for index in range(acc.get_child_count()):
+            child = acc.get_child_at_index(index)
+            if child is None:
+                complete = False
+                continue
+            children.append(child)
+        for child in reversed(children):
+            stack.append((child, identity))
+    return {"root": _identity(root), "complete": complete, "nodes": nodes}
+
+
+def _find_by_identity(acc, identity):
+    stack = [acc]
+    while stack:
+        current = stack.pop()
+        if _same(identity, current):
+            return current
+        for index in range(current.get_child_count()):
+            child = current.get_child_at_index(index)
+            if child is not None:
+                stack.append(child)
+    return None
+
+
+def _xdotool(args):
+    try:
+        subprocess.run(["xdotool"] + args, check=True, timeout=10)
+    except FileNotFoundError:
+        raise HelperError("backend_unavailable", "xdotool is not installed.")
+    except subprocess.SubprocessError:
+        raise HelperError("write_not_applied", "xdotool did not perform the input.")
+
+
+def act(request, Atspi):
+    identity = request["identity"]
+    acc = None
+    for window in _find_windows(Atspi):
+        acc = _find_by_identity(window, identity)
+        if acc is not None:
+            break
+    if acc is None:
+        raise HelperError("element_stale", "The element is gone.")
+    if acc.get_role_name() != request["role"] or (acc.get_name() or "") != request["name"]:
+        raise HelperError("element_stale", "The element changed.")
+
+    kind = request["action"]["kind"]
+    if request.get("foreground"):
+        window = acc
+        while window is not None and window.get_role_name() not in ("frame", "dialog", "window"):
+            window = window.get_parent()
+        component = window.get_component_iface() if window is not None else None
+        if component is not None:
+            component.grab_focus()
+
+    if kind == "invoke":
+        action = acc.get_action_iface()
+        if action is None or action.get_n_actions() == 0:
+            raise HelperError("write_not_applied", "The element has no action.")
+        action.do_action(0)
+    elif kind == "focus":
+        component = acc.get_component_iface()
+        if component is None or not component.grab_focus():
+            raise HelperError("write_not_applied", "The element did not take focus.")
+    elif kind == "set_text":
+        editable = acc.get_editable_text_iface()
+        if editable is None:
+            raise HelperError("no_focused_text_input", "The element is not an editable text field.")
+        component = acc.get_component_iface()
+        if component is not None:
+            component.grab_focus()
+        if "focused" not in _states(acc, Atspi):
+            raise HelperError("no_focused_text_input", "The text field did not take focus.")
+        editable.set_text_contents(request["action"]["text"])
+        if _text(acc) != request["action"]["text"]:
+            raise HelperError("write_not_applied", "The text field does not hold the new text.")
+    elif kind == "click":
+        component = acc.get_component_iface()
+        if component is None:
+            raise HelperError("write_not_applied", "The element has no position.")
+        rect = component.get_extents(Atspi.CoordType.SCREEN)
+        x = rect.x + rect.width // 2
+        y = rect.y + rect.height // 2
+        _xdotool(["mousemove", "--sync", str(x), str(y), "click", "1"])
+    elif kind == "key":
+        keys = request["action"]["keys"]
+        if keys.startswith("-"):
+            raise HelperError("write_not_applied", "The keys argument looks like an option.")
+        _xdotool(["key", "--", keys])
+    else:
+        raise HelperError("write_not_applied", "Unknown action.")
+    return {"ok": True}
+
+
+def main():
+    command = sys.argv[1] if len(sys.argv) > 1 else ""
+    try:
+        request = json.loads(sys.stdin.read() or "{}")
+        Atspi = _load_atspi()
+        Atspi.init()
+        if command == "dump":
+            result = dump(request, Atspi)
+        elif command == "act":
+            result = act(request, Atspi)
+        else:
+            raise HelperError("backend_unavailable", "Unknown command.")
+    except HelperError as error:
+        sys.stdout.write(json.dumps({"error": error.code, "message": str(error)}))
+        return 1
+    except Exception as error:  # the helper must answer in JSON whatever breaks
+        sys.stdout.write(json.dumps({"error": "backend_unavailable", "message": type(error).__name__}))
+        return 1
+    sys.stdout.write(json.dumps(result))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

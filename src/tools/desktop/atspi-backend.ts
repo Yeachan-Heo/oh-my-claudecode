@@ -1,0 +1,145 @@
+/**
+ * AT-SPI backend for the desktop tools (Linux X11 only).
+ *
+ * The accessibility tree and the actions run in scripts/desktop/atspi_dump.py, which needs python3-gi and
+ * gir1.2-atspi-2.0. This module starts it with spawn (arguments and the action JSON go over stdin, not argv), reads
+ * one JSON object from stdout and turns it into a WindowSnapshot or a DesktopError. It never shells out to a string.
+ */
+
+import { spawn } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import {
+  DESKTOP_ERROR_CODES,
+  DesktopError,
+  type ActRequest,
+  type DesktopBackend,
+  type DesktopErrorCode,
+  type NativeIdentity,
+  type SnapshotNode,
+  type WindowSnapshot,
+} from './types.js';
+
+const SNAPSHOT_TIMEOUT_MS = 10_000;
+const ACT_TIMEOUT_MS = 10_000;
+const MAX_OUTPUT_BYTES = 8 * 1024 * 1024;
+
+/** Finds scripts/desktop/atspi_dump.py from both src/tools/desktop and dist/tools/desktop (both are three levels deep). */
+function dumpScriptPath(): string {
+  const here = dirname(fileURLToPath(import.meta.url));
+  const script = join(here, '..', '..', '..', 'scripts', 'desktop', 'atspi_dump.py');
+  if (!existsSync(script)) {
+    throw new DesktopError('backend_unavailable', 'The AT-SPI helper script is missing from this installation.');
+  }
+  return script;
+}
+
+function isIdentity(value: unknown): value is NativeIdentity {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    typeof (value as NativeIdentity).owner === 'string' &&
+    typeof (value as NativeIdentity).path === 'string'
+  );
+}
+
+function isStringArray(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every((item) => typeof item === 'string');
+}
+
+function parseNode(value: unknown): SnapshotNode {
+  const node = value as Record<string, unknown>;
+  if (
+    !isIdentity(node?.identity) ||
+    (node.parent !== null && !isIdentity(node.parent)) ||
+    typeof node.role !== 'string' ||
+    typeof node.name !== 'string' ||
+    !isStringArray(node.actions) ||
+    !isStringArray(node.states) ||
+    (node.text !== undefined && typeof node.text !== 'string')
+  ) {
+    throw new DesktopError('backend_unavailable', 'The AT-SPI helper returned a node of an unexpected shape.');
+  }
+  return {
+    identity: node.identity,
+    parent: node.parent as NativeIdentity | null,
+    role: node.role,
+    name: node.name,
+    ...(node.text !== undefined ? { text: node.text as string } : {}),
+    actions: node.actions,
+    states: node.states,
+  };
+}
+
+/** Checks the JSON of a dump and returns the snapshot. Exported for tests: no process is started here. */
+export function parseSnapshot(value: unknown): WindowSnapshot {
+  const dump = value as Record<string, unknown>;
+  if (!isIdentity(dump?.root) || typeof dump.complete !== 'boolean' || !Array.isArray(dump.nodes)) {
+    throw new DesktopError('backend_unavailable', 'The AT-SPI helper returned a snapshot of an unexpected shape.');
+  }
+  return { root: dump.root, complete: dump.complete, nodes: dump.nodes.map(parseNode) };
+}
+
+/** Maps the error JSON of the helper to a DesktopError. Codes outside the closed list become backend_unavailable. */
+function helperError(stdout: string, exitCode: number | null): DesktopError {
+  try {
+    const parsed = JSON.parse(stdout) as { error?: unknown; message?: unknown };
+    const code = DESKTOP_ERROR_CODES.find((candidate) => candidate === parsed.error) as DesktopErrorCode | undefined;
+    if (code !== undefined) {
+      return new DesktopError(code, typeof parsed.message === 'string' ? parsed.message : code);
+    }
+  } catch {
+    // Not JSON: the helper crashed before it could answer.
+  }
+  return new DesktopError('backend_unavailable', `The AT-SPI helper failed (exit ${exitCode ?? 'signal'}).`);
+}
+
+interface HelperResult {
+  stdout: string;
+  exitCode: number | null;
+}
+
+/** Runs the helper with one command and an optional JSON input on stdin. Resolves with the stdout text. */
+function runHelper(command: string, input: unknown, timeoutMs: number): Promise<HelperResult> {
+  return new Promise((resolve, reject) => {
+    const child = spawn('python3', [dumpScriptPath(), command], { stdio: ['pipe', 'pipe', 'ignore'], timeout: timeoutMs });
+    let stdout = '';
+    let size = 0;
+    child.stdout.setEncoding('utf8');
+    child.stdout.on('data', (chunk: string) => {
+      size += Buffer.byteLength(chunk);
+      if (size > MAX_OUTPUT_BYTES) {
+        child.kill('SIGKILL');
+        reject(new DesktopError('backend_unavailable', 'The AT-SPI helper wrote too much output.'));
+        return;
+      }
+      stdout += chunk;
+    });
+    child.on('error', () => reject(new DesktopError('backend_unavailable', 'python3 is not available.')));
+    child.on('close', (exitCode) => resolve({ stdout, exitCode }));
+    child.stdin.end(input === undefined ? '' : JSON.stringify(input));
+  });
+}
+
+/** The AT-SPI backend. Each call starts one helper process; nothing is kept between calls. */
+export function createAtspiBackend(): DesktopBackend {
+  return {
+    async snapshot(window: string): Promise<WindowSnapshot> {
+      const result = await runHelper('dump', { window }, SNAPSHOT_TIMEOUT_MS);
+      if (result.exitCode !== 0) throw helperError(result.stdout, result.exitCode);
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(result.stdout);
+      } catch {
+        throw new DesktopError('backend_unavailable', 'The AT-SPI helper returned output that is not JSON.');
+      }
+      return parseSnapshot(parsed);
+    },
+
+    async act(request: ActRequest): Promise<void> {
+      const result = await runHelper('act', request, ACT_TIMEOUT_MS);
+      if (result.exitCode !== 0) throw helperError(result.stdout, result.exitCode);
+    },
+  };
+}

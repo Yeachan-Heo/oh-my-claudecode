@@ -33,6 +33,7 @@ import { TOOL_CATEGORIES, type ToolCategory } from '../constants/index.js';
 import { filterDisabledTools, tagCategory } from './disable-tools.js';
 import { z } from 'zod';
 import { zodToJsonSchema } from '../tools/zod-json-schema.js';
+import { desktopTools, desktopToolsEnabled } from '../tools/desktop/index.js';
 
 /** Minimal tool definition shape shared across all tool families. */
 export interface ToolDef {
@@ -71,6 +72,8 @@ export const allTools: ToolDef[] = [
   ...(process.env.OMC_TASK_LIST === '1'
     ? [{ ...(taskListTool as unknown as ToolDef), category: TOOL_CATEGORIES.TASK_LIST }]
     : []),
+  // Opt-in: the desktop tools are registered only when OMC_DESKTOP=1 is set when the server starts.
+  ...(desktopToolsEnabled() ? (desktopTools as unknown as ToolDef[]) : []),
 ];
 
 /** Tools currently enabled for standalone ListTools after OMC_DISABLE_TOOLS filtering. */
