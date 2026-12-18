@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from 'vitest';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { dirname, join } from 'path';
@@ -39,7 +39,7 @@ async function waitForExit(pid: number): Promise<boolean> {
 describe('extension manager', () => {
   let root: string;
   let pidFile: string;
-  let onChange: ReturnType<typeof vi.fn>;
+  let onChange: Mock<() => void>;
   let originalRegistryPath: string | undefined;
 
   beforeEach(() => {
@@ -52,7 +52,7 @@ describe('extension manager', () => {
     }, null, 2));
     originalRegistryPath = process.env.OMC_MCP_REGISTRY_PATH;
     process.env.OMC_MCP_REGISTRY_PATH = registryPath;
-    onChange = vi.fn();
+    onChange = vi.fn<() => void>();
     configureExtManager({ onChange, log: () => undefined });
   });
 
