@@ -171,6 +171,21 @@
         ]
       },
       {
+        "matcher": "Bash|.*wiki_read|.*wiki_query|.*wiki_claims",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node",
+            "timeout": 3,
+            "async": true,
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
+              "${CLAUDE_PLUGIN_ROOT}/scripts/memory-utility-posttool.mjs"
+            ]
+          }
+        ]
+      },
+      {
         "matcher": "Read|Write|Edit|MultiEdit",
         "hooks": [
           {
