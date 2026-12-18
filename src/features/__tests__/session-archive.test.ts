@@ -199,10 +199,10 @@ describe('omc session search --include-archived', () => {
     writeTranscript(SESSION, 25, 'needle');
     expect(sessionArchiveCommand([SESSION], { move: true }, logger())).toBe(0);
 
-    const plain = await searchSessionHistory({ query: 'needle', project: 'all', workingDirectory: root });
+    const plain = await searchSessionHistory({ query: 'needle', project: 'all', workingDirectory: process.cwd() });
     expect(plain.totalMatches).toBe(0);
 
-    const withArchive = await searchSessionHistory({ query: 'needle', project: 'all', workingDirectory: root, includeArchived: true });
+    const withArchive = await searchSessionHistory({ query: 'needle', project: 'all', workingDirectory: process.cwd(), includeArchived: true });
     expect(withArchive.totalMatches).toBeGreaterThan(0);
     expect(withArchive.results[0]).toMatchObject({ sessionId: SESSION, sourceType: 'session-archive' });
   });
