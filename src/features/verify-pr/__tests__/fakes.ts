@@ -3,7 +3,7 @@
  * The scripts log every call (argv, and stdin when `--input` is used) and answer from rules that tests write.
  * `docker exec` runs the command on the host in the `-w` directory, with HOME set to the fake container home.
  */
-import { chmodSync, existsSync, mkdirSync, appendFileSync, readFileSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
 

@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { execInContainer, scanArtifacts, startContainer } from '../container.js';
+import type { PrepareContext } from '../prepare.js';
 import { installFakeTools, prependPath, readDockerCalls } from './fakes.js';
 
 let root: string;
@@ -38,7 +39,7 @@ afterEach(() => {
   rmSync(root, { recursive: true, force: true });
 });
 
-function context() {
+function context(): PrepareContext {
   return {
     schema: 1,
     repo: 'octo/repo',
