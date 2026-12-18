@@ -12,11 +12,13 @@
 
 import { randomUUID } from 'crypto';
 import { spawnSync } from 'child_process';
-import { existsSync, mkdirSync, writeFileSync } from 'fs';
-import { join } from 'path';
+import { copyFileSync, existsSync, linkSync, mkdirSync, rmSync, writeFileSync } from 'fs';
+import { dirname, join } from 'path';
 import type { Command } from 'commander';
 import { atomicWriteJsonSync } from '../../lib/atomic-write.js';
-import { getOmcRoot } from '../../lib/worktree-paths.js';
+import { getOmcRoot, getSessionStateDir } from '../../lib/worktree-paths.js';
+import { FEEDBACK_BASELINE_FILENAME } from '../../hooks/ralph/feedback-baseline.js';
+import { PRD_FILENAME } from '../../hooks/ralph/prd.js';
 
 export const RALPH_LOOP_DEFAULT_MAX_ITERATIONS = 10;
 /** Hard ceiling on iterations, whatever --max-iterations asks for. */
@@ -100,12 +102,15 @@ async function runRalphLoop(task: string, options: LoopOptions, deps: RalphLoopD
   writeFileSync(join(loopDir, 'task.md'), `${task.trim()}\n`, 'utf8');
   const blockedPath = join(loopDir, RALPH_BLOCKED_FILENAME);
   const state: LoopState = { loopId, maxIterations, workerModel: workerModel ?? null, iterations: [] };
+  let previousSession: string | null = null;
 
   for (let iteration = 1; iteration <= maxIterations; iteration += 1) {
     const sessionId = randomUUID();
     state.iterations.push(sessionId);
     atomicWriteJsonSync(join(loopDir, 'state.json'), state);
     writeFileSync(join(loopDir, 'iteration.txt'), `${iteration}\n`, 'utf8');
+    // A new session starts with an empty session directory; the PRD and the verify baseline come from the previous one.
+    if (previousSession !== null) carryLoopState(directory, previousSession, sessionId);
 
     const worker = runSession(
       options.claude,
@@ -125,9 +130,38 @@ async function runRalphLoop(task: string, options: LoopOptions, deps: RalphLoopD
       console.error(`omc ralph loop: the worker session failed in iteration ${iteration}: ${worker.failure}`);
       return 1;
     }
+    previousSession = sessionId;
   }
   console.error(`omc ralph loop: no verified SHIP within ${maxIterations} iteration(s)`);
   return 1;
+}
+
+/**
+ * Copy the PRD and the verify baseline from one session directory to another.
+ * A file the target already has is kept, never overwritten. Each copy is staged
+ * and then linked into place, so a reader never sees a partly written file.
+ */
+export function carryLoopState(directory: string, fromSessionId: string, toSessionId: string): void {
+  const from = getSessionStateDir(fromSessionId, directory);
+  const to = getSessionStateDir(toSessionId, directory);
+  for (const name of [PRD_FILENAME, FEEDBACK_BASELINE_FILENAME]) {
+    copyWithoutOverwrite(join(from, name), join(to, name));
+  }
+}
+
+function copyWithoutOverwrite(source: string, target: string): void {
+  if (!existsSync(source)) return;
+  mkdirSync(dirname(target), { recursive: true });
+  const staging = `${target}.${randomUUID()}.tmp`;
+  copyFileSync(source, staging);
+  try {
+    // linkSync fails with EEXIST when the target exists, unlike renameSync, which would replace it.
+    linkSync(staging, target);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+  } finally {
+    rmSync(staging, { force: true });
+  }
 }
 
 function parseMaxIterations(raw: string): number | null {
