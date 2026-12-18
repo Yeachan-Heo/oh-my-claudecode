@@ -175,6 +175,7 @@ describe('Builtin Skills', () => {
         'models',
         'omc-doctor',
         'omc-plan',
+        'plan-attest',
         'omc-review',
         'omc-setup',
         'pr',
