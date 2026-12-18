@@ -103,9 +103,9 @@ describe('scoreRubric', () => {
   });
 
   it('rejects scores of the wrong length or outside 0-4', () => {
-    expect(() => scoreRubric(profileRubric('plan'), [4, 4, 4])).toThrow(/five scores/);
-    expect(() => scoreRubric(profileRubric('plan'), [4, 4, 4, 4, 5])).toThrow(/between 0 and 4/);
-    expect(() => scoreRubric(profileRubric('plan'), [4, 4, 4, 4, '3'])).toThrow(/between 0 and 4/);
+    expect(() => scoreRubric(profileRubric('plan'), [4, 4, 4])).toThrow(/one score per criterion \(5\)/);
+    expect(() => scoreRubric(profileRubric('plan'), [4, 4, 4, 4, 5])).toThrow(/null or a number from 0 to 4/);
+    expect(() => scoreRubric(profileRubric('plan'), [4, 4, 4, 4, '3'])).toThrow(/null or a number from 0 to 4/);
   });
 });
 
