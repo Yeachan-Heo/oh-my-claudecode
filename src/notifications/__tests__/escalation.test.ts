@@ -1,0 +1,288 @@
+/**
+ * Escalation protocol: severity routing, acknowledgement and stale re-escalation.
+ *
+ * Sends are counted by stubbing global fetch; the webhook address is https because the
+ * dispatcher refuses any other scheme. Every write goes to a temporary directory: the
+ * Claude config dir and the OMC state dir are both redirected before the modules load.
+ */
+
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "fs";
+import { tmpdir } from "os";
+import { join } from "path";
+
+type EscalationModule = typeof import("../escalation.js");
+type CommandModule = typeof import("../../cli/commands/escalate.js");
+
+const WEBHOOK = "https://hooks.example.test/x";
+const HOUR_MS = 60 * 60 * 1000;
+
+let dir: string;
+let fetchMock: ReturnType<typeof vi.fn>;
+let logged: string[];
+const savedEnv: Record<string, string | undefined> = {};
+
+async function load(): Promise<{ esc: EscalationModule; cli: CommandModule }> {
+  vi.resetModules();
+  return {
+    esc: await import("../escalation.js"),
+    cli: await import("../../cli/commands/escalate.js"),
+  };
+}
+
+function writeConfig(escalation?: unknown): void {
+  mkdirSync(join(dir, "claude"), { recursive: true });
+  writeFileSync(
+    join(dir, "claude", ".omc-config.json"),
+    JSON.stringify({
+      notifications: { enabled: true, webhook: { enabled: true, url: WEBHOOK } },
+      ...(escalation === undefined ? {} : { escalation }),
+    }),
+  );
+}
+
+function readStore(file: string): Array<Record<string, unknown>> {
+  return (JSON.parse(readFileSync(file, "utf8")) as { escalations: Array<Record<string, unknown>> }).escalations;
+}
+
+function writeStore(file: string, escalations: Array<Record<string, unknown>>): void {
+  mkdirSync(join(file, ".."), { recursive: true });
+  writeFileSync(file, JSON.stringify({ escalations }));
+}
+
+function sentBodies(): Array<{ url: string; message: string }> {
+  return fetchMock.mock.calls.map(([url, init]) => ({
+    url: String(url),
+    message: (JSON.parse(String((init as RequestInit).body)) as { message: string }).message,
+  }));
+}
+
+async function run(cli: CommandModule, args: string[]): Promise<number> {
+  process.exitCode = 0;
+  await cli.escalateCommand().parseAsync(args, { from: "user" });
+  return Number(process.exitCode ?? 0);
+}
+
+beforeEach(() => {
+  dir = mkdtempSync(join(tmpdir(), "omc-escalation-"));
+  for (const key of ["CLAUDE_CONFIG_DIR", "OMC_STATE_DIR", "OMC_NOTIFY", "OMC_WEBHOOK", "OMC_NOTIFY_PROFILE"]) {
+    savedEnv[key] = process.env[key];
+  }
+  process.env.CLAUDE_CONFIG_DIR = join(dir, "claude");
+  process.env.OMC_STATE_DIR = join(dir, "state");
+  process.env.OMC_WEBHOOK = "1";
+  delete process.env.OMC_NOTIFY;
+  delete process.env.OMC_NOTIFY_PROFILE;
+  fetchMock = vi.fn().mockResolvedValue({ ok: true, status: 200 });
+  vi.stubGlobal("fetch", fetchMock);
+  logged = [];
+  vi.spyOn(console, "log").mockImplementation((...parts: unknown[]) => {
+    logged.push(parts.map(String).join(" "));
+  });
+  vi.spyOn(console, "error").mockImplementation(() => {});
+});
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+  for (const [key, value] of Object.entries(savedEnv)) {
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
+  process.exitCode = 0;
+  rmSync(dir, { recursive: true, force: true });
+});
+
+describe("escalate: state and commands", () => {
+  it("medium is stored as one open entry and sends nothing with the default inbox route", async () => {
+    writeConfig({ routes: { high: ["inbox", "webhook"] } });
+    const { esc, cli } = await load();
+    const file = esc.escalationStorePath();
+
+    expect(await run(cli, ["-s", "medium", "x"])).toBe(0);
+
+    expect(fetchMock).not.toHaveBeenCalled();
+    const [entry] = readStore(file);
+    expect(entry.severity).toBe("MEDIUM");
+    expect(entry.original_severity).toBe("MEDIUM");
+    expect(entry.acked_at).toBeNull();
+    expect(entry.closed_at).toBeNull();
+    expect(entry.reescalation_count).toBe(0);
+    expect(typeof entry.created_at).toBe("string");
+    expect(entry.message).toBe("x");
+
+    logged = [];
+    expect(await run(cli, ["list", "--json"])).toBe(0);
+    const listed = JSON.parse(logged.join("\n")) as Array<{ id: string }>;
+    expect(listed).toHaveLength(1);
+    expect(listed[0].id).toBe(entry.id);
+  });
+
+  it("ack hides the entry from the unacked list and close hides it from every list", async () => {
+    writeConfig();
+    const { esc, cli } = await load();
+    const file = esc.escalationStorePath();
+    await run(cli, ["-s", "medium", "a"]);
+    await run(cli, ["-s", "medium", "b"]);
+    const [first, second] = readStore(file);
+
+    expect(await run(cli, ["ack", String(first.id), "--note", "seen"])).toBe(0);
+    expect(readStore(file)[0].acked_at).not.toBeNull();
+    expect(readStore(file)[0].ack_note).toBe("seen");
+
+    logged = [];
+    await run(cli, ["list", "--unacked", "--json"]);
+    expect((JSON.parse(logged.join("\n")) as Array<{ id: string }>).map((e) => e.id)).toEqual([second.id]);
+
+    expect(await run(cli, ["close", String(second.id), "--reason", "done"])).toBe(0);
+    logged = [];
+    await run(cli, ["list", "--json"]);
+    expect(JSON.parse(logged.join("\n"))).toEqual([]);
+    expect(readStore(file)[1].closed_at).not.toBeNull();
+  });
+
+  it("acknowledging an unknown id exits non-zero and changes nothing", async () => {
+    writeConfig();
+    const { esc, cli } = await load();
+    await run(cli, ["-s", "medium", "a"]);
+    const before = readFileSync(esc.escalationStorePath(), "utf8");
+
+    expect(await run(cli, ["ack", "esc-missing"])).not.toBe(0);
+    expect(readFileSync(esc.escalationStorePath(), "utf8")).toBe(before);
+  });
+
+  it("--dry-run neither stores the entry nor sends it", async () => {
+    writeConfig({ routes: { high: ["inbox", "webhook"] } });
+    const { esc, cli } = await load();
+
+    expect(await run(cli, ["-s", "high", "--dry-run", "y"])).toBe(0);
+
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(() => readFileSync(esc.escalationStorePath(), "utf8")).toThrow();
+  });
+});
+
+describe("escalate: severity routing", () => {
+  it("high reaches the configured webhook once, and the text names the level and the ack command", async () => {
+    writeConfig({ routes: { high: ["inbox", "webhook"] } });
+    const { cli } = await load();
+
+    expect(await run(cli, ["-s", "high", "y"])).toBe(0);
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const [sent] = sentBodies();
+    expect(sent.url).toBe(WEBHOOK);
+    expect(sent.message).toContain("HIGH");
+    expect(sent.message).toContain("omc escalate ack");
+  });
+
+  it("OMC_NOTIFY=0 keeps the entry and sends nothing", async () => {
+    writeConfig({ routes: { high: ["inbox", "webhook"] } });
+    process.env.OMC_NOTIFY = "0";
+    const { esc, cli } = await load();
+
+    expect(await run(cli, ["-s", "high", "z"])).toBe(0);
+
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(readStore(esc.escalationStorePath())[0].severity).toBe("HIGH");
+  });
+});
+
+describe("escalate: stale re-escalation", () => {
+  it("raises an old unacked entry to HIGH, then CRITICAL, and stops at the limit of two", async () => {
+    writeConfig({ routes: { high: ["inbox", "webhook"] } });
+    const { esc, cli } = await load();
+    const file = esc.escalationStorePath();
+    const aged = (hours: number) => new Date(Date.now() - hours * HOUR_MS).toISOString();
+    writeStore(file, [
+      {
+        id: "esc-old",
+        severity: "MEDIUM",
+        original_severity: "MEDIUM",
+        source: "test",
+        message: "old",
+        created_at: aged(5),
+        acked_at: null,
+        reescalation_count: 0,
+        closed_at: null,
+      },
+    ]);
+
+    expect(await run(cli, ["stale"])).toBe(0);
+    expect(readStore(file)[0]).toMatchObject({ severity: "HIGH", reescalation_count: 1 });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    writeStore(file, [{ ...readStore(file)[0], created_at: aged(10) }]);
+    expect(await run(cli, ["stale"])).toBe(0);
+    expect(readStore(file)[0]).toMatchObject({ severity: "CRITICAL", reescalation_count: 2, original_severity: "MEDIUM" });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+
+    writeStore(file, [{ ...readStore(file)[0], created_at: aged(15) }]);
+    expect(await run(cli, ["stale"])).toBe(0);
+    expect(readStore(file)[0]).toMatchObject({ severity: "CRITICAL", reescalation_count: 2 });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("an acknowledged old entry is left alone and sends nothing", async () => {
+    writeConfig({ routes: { high: ["inbox", "webhook"] } });
+    const { esc, cli } = await load();
+    const file = esc.escalationStorePath();
+    writeStore(file, [
+      {
+        id: "esc-acked",
+        severity: "MEDIUM",
+        original_severity: "MEDIUM",
+        source: "test",
+        message: "acked",
+        created_at: new Date(Date.now() - 5 * HOUR_MS).toISOString(),
+        acked_at: new Date().toISOString(),
+        reescalation_count: 0,
+        closed_at: null,
+      },
+    ]);
+
+    expect(await run(cli, ["stale"])).toBe(0);
+
+    expect(readStore(file)[0]).toMatchObject({ severity: "MEDIUM", reescalation_count: 0 });
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("stale --dry-run reports the planned change without writing or sending", async () => {
+    writeConfig({ routes: { high: ["inbox", "webhook"] } });
+    const { esc, cli } = await load();
+    const file = esc.escalationStorePath();
+    writeStore(file, [
+      {
+        id: "esc-dry",
+        severity: "MEDIUM",
+        original_severity: "MEDIUM",
+        source: "test",
+        message: "dry",
+        created_at: new Date(Date.now() - 5 * HOUR_MS).toISOString(),
+        acked_at: null,
+        reescalation_count: 0,
+        closed_at: null,
+      },
+    ]);
+
+    expect(await run(cli, ["stale", "--dry-run"])).toBe(0);
+
+    expect(readStore(file)[0]).toMatchObject({ severity: "MEDIUM", reescalation_count: 0 });
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(logged.join("\n")).toContain("esc-dry");
+  });
+});
+
+describe("escalation settings", () => {
+  it("a partial escalation section merges over the defaults and drops unknown routes", async () => {
+    writeConfig({ routes: { high: ["webhook", "carrier-pigeon"] }, stale_threshold_minutes: 60 });
+    const { esc } = await load();
+
+    const settings = esc.getEscalationSettings();
+
+    expect(settings.routes.high).toEqual(["webhook"]);
+    expect(settings.routes.medium).toEqual(["inbox"]);
+    expect(settings.stale_threshold_minutes).toBe(60);
+    expect(settings.max_reescalations).toBe(2);
+  });
+});
