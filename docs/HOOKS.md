@@ -107,7 +107,7 @@ Nothing is registered by default: `hooks/hooks.json` and the hook set of the plu
 
 ## Lifecycle Events
 
-Claude Code emits events throughout a session. OMC attaches hooks to these events to extend behavior. There are 11 lifecycle events.
+Claude Code emits events throughout a session. OMC attaches hooks to these events to extend behavior. There are 12 lifecycle events.
 
 ### UserPromptSubmit
 
@@ -220,6 +220,12 @@ After a `compact` or `resume` SessionStart, the open tasks of the agent go back 
 | `OMC_TASK_LIST_LOG_DIR` | `<state root>/state/task-list` | Log directory override for the lists and the two log files. Unset, the hooks put it under the state root of the project of the call (the root the other session state uses, so `OMC_STATE_DIR`, worktrees and a workspace marker apply); `<home>/.omc` only where that root is the home directory. |
 
 Setting `OMC_SKIP_HOOKS=task-list` (or `DISABLE_OMC=1`) turns the list saving off. In the two MCP servers the tool can be hidden with `OMC_DISABLE_TOOLS=task-list`; the exported `allCustomTools` aggregate is not filtered by that variable.
+
+### InstructionsLoaded
+
+Fires when Claude Code loads a rule or instruction file natively. The load reason is `path_glob_match`, `nested_traversal`, `session_start` or `compact`. `scripts/instructions-loaded-journal.mjs` (matcher `*`, asynchronous, 3s) appends one line per load to a journal of the session, `<OMC state>/rules-injector/<session_id>.instructions-loaded.jsonl`, with the realpath of the file, the load reason and a timestamp. The journal writes no context.
+
+The rules injector (`post-tool-rules-injector.mjs`) and the directory context injector skip the files that the journal lists, so the same file is not put into the context twice: the rule file or the `AGENTS.md` that Claude Code has loaded is left out, and the other sources are injected as before. `session-start.mjs` clears the journal of a session that resumes after a compaction (`source: compact`), since the files it lists are no longer in the context. The skipping is on by default and is turned off by `OMC_RULES_NATIVE_DEDUPE=0`, which restores the injection of every source. A journal event that arrives after the injector has already injected a file cannot remove that copy; the copy then appears twice in the context.
 
 ### PostToolUseFailure
 
@@ -559,6 +565,47 @@ An invalid section (a key that is not a list of strings, or an expression that d
 Exit codes: `0` clean, `1` findings, `2` error (not a repository, unreadable file, invalid configuration, more than one source).
 
 Limits, all by design. The guard covers the commands above only; a private text sent by `curl`, another CLI or a plain `Bash` command is not checked. The `git push` check relies on the upstream (`@{push}`): a push without an upstream is not checked. The owner is pattern-based: a secret in a shape it does not know is not recognized. The guard does not depend on the other pre-tool switches.
+
+#### Generated File Guard (`pre-tool-enforcer.mjs`)
+
+Opt-in guard against editing generated files by hand. With `OMC_GENERATED_FILE_GUARD=1`, a `Write`, `Edit`, `MultiEdit` or `NotebookEdit` call is denied when its target is a generated file. The target is the first non-blank path field of the call (`file_path`, `filePath`, `notebook_path`, `path` or `file`), resolved against the call's `cwd`. A file is generated when its name matches a known generator output (for example `*.pb.go`, `*_pb2.py`, `*.g.dart`, `zz_generated*.go`), or when a comment in its leading header carries a generator marker such as `DO NOT EDIT`, `@generated` or `auto-generated`. The header is the comment lines before the first code line, within the first 1024 bytes and 40 lines; a shebang line does not end it. A marker on a later line, or after code, does not count. A file that is missing or cannot be read is not refused.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `OMC_GENERATED_FILE_GUARD` | (unset) | Only `1` enables the guard. Any other value leaves it off. |
+
+The denial text names the file and the marker that matched, and asks for the change in the generator's source. The guard does not depend on the other pre-tool switches. With `OMC_JEV_DENIAL_COUNTER=1` the refusal also goes through the [denial counter](#denial-counter) under the guard name `generated-file`.
+
+Limits, by design. The guard covers only the four write tools: a write through a `Bash` command (for example `sed -i` or a redirect) is not checked.
+
+#### TDD Guard (`pre-tool-enforcer.mjs`, `post-tool-verifier.mjs`, `post-tool-use-failure.mjs`)
+
+Opt-in guard for test-first work (`scripts/lib/tdd-guard.mjs`). A write to a source file is refused until the session shows the test step that comes first. Source files are the common source extensions (`.ts`, `.js`, `.py`, `.go`, `.rs`, and so on); test files (a `.test.` or `.spec.` name, or a `test`, `tests`, `__tests__`, `spec`, `e2e`, `__mocks__` or `fixtures` directory), configuration files (`*.config.*`), declaration files (`*.d.ts`), Markdown and files under `.omc/` are never refused. A file outside the project directory is not refused. The project's rules file replaces these lists field by field (see Rules below).
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `OMC_TDD_GUARD` | (unset) | `1` (order) and `strict` apply only after the session invoked the `tdd` skill. `always` (order) and `always-strict` apply from the start of the session. Any other value leaves the guard off. |
+| `OMC_TDD_GUARD_MODEL` | (unset) | Only `1` turns on the model check after the rule check. It runs only after the `tdd` skill was invoked. |
+| `OMC_TDD_GUARD_CLAUDE_BIN` | `claude` on `PATH` | The claude executable of the model check. Set by the test suite to a stub; use it to point the check at another binary. |
+| `OMC_TDD_GUARD_HARDEN` | (unset) | Only `1` refuses writes to the guard state (`tdd-guard*.json` in the session state directory) and to the project's guard files (`.omc/tdd-guard/**`), by a write tool or by a Bash command. Needs the guard on. Reads stay allowed. |
+
+Order mode (`1`, `always`): a source write passes when a test file was edited after the last green test run, or no green run exists. The refusal says to write the failing test first.
+
+Strict mode (`strict`, `always-strict`): a source write passes when a red test run is newer than the last test edit and the last green run. The refusal says to run the test and watch it fail, and to run it without a pipe.
+
+A test run is one runner command (`npm test`, `npx vitest`, `vitest`, `jest`, `pytest`, `python -m pytest`, `go test`, `cargo test`, `bun test`, `phpunit`, `rspec`) with no shell operator: a pipe, `||`, `&&`, `;`, `&` or a subshell records nothing. A failed run records red when the event is `PostToolUseFailure` or the output shows a failure marker. A run without a failure marker records green. The test edits are the successful `Write` and `Edit` calls to test files. The guard records the skill arming, the test edits and the runs per session in `tdd-guard.json`; a refused write is counted by the denial counter under the guard name `tdd-guard`.
+
+The model check (`OMC_TDD_GUARD_MODEL=1`) asks one claude call, with no tools and no user or project settings, whether the change implements more than the failing test requires, implements behaviour without a failing test, or adds more than one new test at once. It has a time limit of 20 seconds. Any failure, timeout or unclear answer lets the write through.
+
+Bash writes: a Bash command is judged by the paths its write targets name, in the same order as the guard reads them: redirects, `tee`, `dd of=`, `cp`, `install`, `ln`, `rsync`, `mv`, `sed -i`, `perl -i`, `find -delete` and `find -exec`, `tar` and `unzip` extraction, and the nested shells (`bash -c`, `sh -c`, `eval`, `ssh`, here-documents, `find -exec`) to a depth of 6. A target under a source file pattern is refused like an Edit. A text the scanner cannot read to its end passes. The scanner reads no interpreter code: `python3 -c "open('src/a.ts','w')"` or `node -e` writes are not detected. This is a guard against mistakes, not against the model.
+
+Rules (`<project>/.omc/tdd-guard/rules.json`): a JSON object with the lists `testPaths` (test files), `sourceExt` (source extensions) and `ignore` (never guarded). A field that the file has replaces the default field of the same name. The paths are globs over the path relative to the project; `*` is one segment and `**` any number of segments. The file is read by every decision. A file that is not valid JSON, is not an object, has an unknown field or a field that is not a list of strings gives the defaults, and each decision writes one row to `tdd-guard.jsonl` in the JEV log directory (`OMC_JEV_LOG_DIR`, else the state directory's `jev`).
+
+Model rules (`<project>/.omc/tdd-guard/instructions.md`): when the file exists and is not empty, its text replaces the three rules of the model check (the implementation beyond the test, the behaviour without a failing test, and more than one new test). The answer format stays as it is.
+
+`omc tdd-guard init` writes `rules.json` and `instructions.md` with the defaults under `.omc/tdd-guard` of the current directory. A file that exists is kept, so the command can run again without changing anything.
+
+Hardening (`OMC_TDD_GUARD_HARDEN=1`): a write to the guard state and to the project's guard files is refused with the text `tdd-guard state and rules are changed by hooks and by omc tdd-guard only`. The state file is `tdd-guard*.json` in the session state directory; the project files are everything under `.omc/tdd-guard`. The same applies to a Bash command whose write target is one of these files. Reads stay allowed, so the model can see the rule. Like the other rules, the hardening stops mistakes; a command that runs a script or an interpreter is not inspected.
 
 #### Team Runtime Variables
 

@@ -55,6 +55,7 @@ import { crashListCommand, crashReportCommand, crashShowCommand, printCrashRepor
 import { jevStatusCommand } from './commands/jev-status.js';
 import { capabilitiesCheckCommand, capabilitiesLockCommand } from './commands/capabilities.js';
 import { publicCheckCommand } from './commands/public-check.js';
+import { tddGuardInitCommand } from './commands/tdd-guard.js';
 import { sessionSearchCommand } from './commands/session-search.js';
 import { sessionFrictionReportCommand } from './commands/session-friction-report.js';
 import { qualityGatesListCommand } from './commands/quality-gates.js';
@@ -1364,6 +1365,25 @@ Examples:
   .option('--json', 'Output as JSON')
   .action((options) => {
     process.exit(publicCheckCommand(options));
+  });
+
+/**
+ * TDD guard command: writes the defaults of its rules and instructions files under .omc/tdd-guard
+ */
+const tddGuardCmd = program
+  .command('tdd-guard')
+  .description('Manage the TDD guard rules of the project');
+
+tddGuardCmd
+  .command('init')
+  .description('Write the default rules.json and instructions.md under .omc/tdd-guard (existing files are kept)')
+  .addHelpText('after', `
+Examples:
+  $ omc tdd-guard init
+`)
+  .action(async () => {
+    const exitCode = await tddGuardInitCommand();
+    process.exit(exitCode);
   });
 
 /**

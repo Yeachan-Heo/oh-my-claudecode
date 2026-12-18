@@ -16,7 +16,8 @@ import { fileURLToPath, pathToFileURL } from 'url';
 import { getClaudeConfigDir } from './lib/config-dir.mjs';
 import { choiceOf, scoreOf } from './lib/jev-answers.mjs';
 import { encodeProjectPath } from './lib/encode-project-path.mjs';
-import { resolveOmcStateRoot } from './lib/state-root.mjs';
+import { resolveOmcStateRoot, resolveSessionStatePathsForHook } from './lib/state-root.mjs';
+import { readTddRules, recordTddFields, tddFieldsOfBash, tddFieldsOfWrite, tddStateOn, TDD_STATE_FILE, TDD_STATE_NAME } from './lib/tdd-guard.mjs';
 import { readStdin } from './lib/stdin.mjs';
 import { resolveContextPercent } from './lib/context-usage.mjs';
 import { BOUNDED_GIT_TIMEOUT_MS } from './lib/bounded-git-timeout.mjs';
@@ -1330,6 +1331,20 @@ async function main() {
       if (isConsensusPlanningSkillInvocation(skillName, toolInput)) {
         deactivateRalplanState(directory, sessionId);
       }
+    }
+
+    // Opt-in TDD guard (OMC_TDD_GUARD): a successful write of a test file, and a test run (red or green), are recorded for the
+    // PreToolUse guard. A failure marker in the output of a test run makes it red; without one it is green.
+    if (tddStateOn()) {
+      try {
+        const fields = toolName === 'Bash'
+          ? tddFieldsOfBash(toolInput.command, { failed: isNonZeroExitWithOutput(clippedToolOutput) || detectBashFailure(clippedToolOutput) })
+          : (toolName === 'Write' || toolName === 'Edit') && !structuredWriteFailure ? tddFieldsOfWrite(data, directory, readTddRules(directory).rules) : [];
+        if (fields.length > 0) {
+          const { writePath } = await resolveSessionStatePathsForHook(directory, TDD_STATE_NAME, data.session_id || data.sessionId || undefined, { fileName: TDD_STATE_FILE });
+          recordTddFields(writePath, fields);
+        }
+      } catch { /* never breaks the hook */ }
     }
 
     // Generate contextual message, then compose it with the tool result (masking, see composeToolOutput)
