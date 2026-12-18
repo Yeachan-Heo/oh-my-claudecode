@@ -27,6 +27,9 @@ import {
 const ownDir = dirname(fileURLToPath(import.meta.url));
 const SESSION_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
 const KILL_GRACE_MS = 1000;
+// run.cjs stops a hook that runs past its own limit: it prints this on stderr, prints no output and exits 0.
+const RUN_CJS_TIMEOUT_RE = /timed out after \d+ms/;
+const STDERR_SCAN_BYTES = 4096;
 
 /** The time limit of each Stop hook in milliseconds: the timeout of its entry in hooks.json. */
 function stopLimitsMs(pluginRoot) {
@@ -79,6 +82,8 @@ function runSource(source, limitMs, pluginRoot, input) {
   return new Promise((settle) => {
     const detached = process.platform !== 'win32';
     const chunks = [];
+    const errChunks = [];
+    let errBytes = 0;
     let child;
     let finished = false;
     let timedOut = false;
@@ -91,13 +96,14 @@ function runSource(source, limitMs, pluginRoot, input) {
       clearTimeout(limitTimer);
       clearTimeout(graceTimer);
       child?.stdout?.destroy();
+      child?.stderr?.destroy();
       settle({ source, status, output });
     };
 
     try {
       child = spawn(process.execPath, [join(ownDir, 'run.cjs'), join(pluginRoot, 'scripts', `${source}.mjs`)], {
         env: { ...process.env, [STOP_DISPATCH_CHILD_ENV]: '1' },
-        stdio: ['pipe', 'pipe', 'ignore'],
+        stdio: ['pipe', 'pipe', 'pipe'],
         detached,
         windowsHide: true,
       });
@@ -107,6 +113,11 @@ function runSource(source, limitMs, pluginRoot, input) {
     }
 
     child.stdout.on('data', (chunk) => chunks.push(chunk));
+    child.stderr.on('data', (chunk) => {
+      if (errBytes >= STDERR_SCAN_BYTES) return;
+      errChunks.push(chunk);
+      errBytes += chunk.length;
+    });
     child.stdin.on('error', () => {});
     child.stdin.end(input);
     child.on('error', () => finish('error'));
@@ -115,6 +126,10 @@ function runSource(source, limitMs, pluginRoot, input) {
     });
     child.on('close', () => {
       if (timedOut) return;
+      if (RUN_CJS_TIMEOUT_RE.test(Buffer.concat(errChunks).toString('utf-8'))) {
+        finish('timeout');
+        return;
+      }
       const parsed = parseHookOutput(Buffer.concat(chunks).toString('utf-8'));
       finish(parsed.status, parsed.output);
     });
