@@ -100,8 +100,11 @@ export async function learnFromToolOutput(
       }
 
       try {
-        // Extract environment hints from output
-        const hints = extractEnvironmentHints(privateTags ? stripPrivate(toolOutput) : toolOutput);
+        // A result that holds a private block is not learned from, with or without OMC_PRIVATE_TAGS: the block marks text
+        // that must stay out of the memory, so the whole result is skipped rather than cut.
+        const hints = hasPrivate(toolOutput)
+          ? []
+          : extractEnvironmentHints(privateTags ? stripPrivate(toolOutput) : toolOutput);
         if (hints.length > 0) {
           memory.customNotes = Array.isArray(memory.customNotes) ? memory.customNotes : [];
           for (const hint of hints) {

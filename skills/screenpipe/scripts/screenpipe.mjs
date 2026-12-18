@@ -109,8 +109,10 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
     if (typeof result === 'string') {
       console.log(result);
     } else {
-      // Captured screen and audio text is wrapped so a reader does not treat it as instructions.
-      console.log(`<screenpipe-result untrusted="true">\n${JSON.stringify(result, null, 2)}\n</screenpipe-result>`);
+      // Captured screen and audio text is wrapped so a reader does not treat it as instructions. The JSON sits in private
+      // tags so that automatic memory capture skips it; "<" is escaped so that no tag can appear inside the block.
+      const body = JSON.stringify(result, null, 2).replace(/</g, '\\u003c');
+      console.log(`<screenpipe-result untrusted="true">\n<private>\n${body}\n</private>\n</screenpipe-result>`);
     }
   } catch (error) {
     console.error(`Screenpipe integration: ${error.message}`);
