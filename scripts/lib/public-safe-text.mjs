@@ -107,35 +107,43 @@ function maskHttpUrlPaths(text) {
   });
 }
 
-function compileOrgMarkers(orgMarkers) {
-  return orgMarkers.map((expression, index) => {
+function compileExpressions(name, expressions, flags) {
+  return expressions.map((expression, index) => {
     if (typeof expression !== 'string' || expression === '') {
-      throw new TypeError(`orgMarkers[${index}] must be a non-empty regular expression string`);
+      throw new TypeError(`${name}[${index}] must be a non-empty regular expression string`);
     }
     try {
-      return new RegExp(expression, 'gi');
+      return new RegExp(expression, flags);
     } catch {
-      throw new TypeError(`orgMarkers[${index}] is not a valid regular expression`);
+      throw new TypeError(`${name}[${index}] is not a valid regular expression`);
     }
   });
+}
+
+// A URL the caller allows (a private documentation link) is blanked before any rule runs, so no rule reads it.
+function blankAllowedUrls(text, allowed) {
+  if (allowed.length === 0) return text;
+  return text.replace(HTTP_URL, (match) => (allowed.some((pattern) => pattern.test(match)) ? ' '.repeat(match.length) : match));
 }
 
 /**
  * Recognizes private-looking text within the named categories.
  *
- * Returns the hits in rule order (categorized rules, then shape detectors, then the masking owner): one hit per
+ * Returns the hits in rule order (categorized rules, then shape detectors): one hit per
  * category per overlapping span, as `{ category, reason, index, length }`. The matched text is not returned. An empty
  * array means no hit in the requested categories.
  *
  * @param {string} text
  * @param {Set<string>} [categories=ALL_CATEGORIES]
- * @param {{ orgMarkers?: string[] }} [options] organization-marker expressions (default: none)
+ * @param {{ orgMarkers?: string[], allowedUrls?: string[] }} [options] organization-marker expressions and allowed URL
+ *   expressions (both default: none)
  */
-export function classifyPrivateText(text, categories = ALL_CATEGORIES, { orgMarkers = [] } = {}) {
-  const value = typeof text === 'string' ? text : '';
+export function classifyPrivateText(text, categories = ALL_CATEGORIES, { orgMarkers = [], allowedUrls = [] } = {}) {
+  const raw = typeof text === 'string' ? text : '';
+  const value = blankAllowedUrls(raw, compileExpressions('allowedUrls', allowedUrls, 'i'));
   if (value === '') return [];
   const masked = maskHttpUrlPaths(value);
-  const orgRules = compileOrgMarkers(orgMarkers).map((pattern) => ({
+  const orgRules = compileExpressions('orgMarkers', orgMarkers, 'gi').map((pattern) => ({
     pattern,
     category: CATEGORY_ORG_MARKER,
     reason: 'organization marker',

@@ -176,7 +176,7 @@ describe('classifyPrivateText', () => {
     expect(hits.map((m) => m.category)).toEqual(['org_marker']);
   });
 
-  it('reports a secret that the masking owner rewrites as credential', () => {
+  it('reports a PEM private key block as credential', () => {
     const pem = '-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEAabc\n-----END RSA PRIVATE KEY-----';
     expect(classifyPrivateText(pem, PUBLIC_BOUNDARY_CATEGORIES).map((m) => m.category)).toContain('credential');
   });
