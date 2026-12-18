@@ -4,7 +4,7 @@
  * the scripts import the built policy module. Every test runs in its own temporary home and repository.
  */
 
-import { spawnSync } from 'child_process';
+import { execFileSync, spawnSync } from 'child_process';
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { dirname, join } from 'path';
@@ -34,6 +34,8 @@ beforeEach(() => {
   repo = join(root, 'repo');
   mkdirSync(home, { recursive: true });
   mkdirSync(repo);
+  // Session start reports the policy only inside a workspace, which it finds through the repository marker.
+  execFileSync('git', ['init', '-q'], { cwd: repo });
   // The accepted state is written with the same default locations the hook scripts read.
   savedHome = process.env.HOME;
   savedConfigDir = process.env.CLAUDE_CONFIG_DIR;
