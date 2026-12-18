@@ -9,7 +9,8 @@ import type { ToolDef } from '../../mcp/tool-registry.js';
 
 const PROJECT_ROOT = join(import.meta.dirname, '../../..');
 const WORKER_SCRIPT = join(PROJECT_ROOT, 'bridge', 'tool-worker.cjs');
-const FLOW = 'graph LR; A --> B';
+// beautiful-mermaid reads the header alone on its line: `graph LR; A --> B` is rejected as an invalid header.
+const FLOW = 'graph LR\nA --> B';
 
 const artifacts: string[] = [];
 
@@ -141,9 +142,16 @@ describe('Mermaid renderer bundles', () => {
     expect(inputs.filter((path) => /node_modules\/(elkjs|beautiful-mermaid)\//.test(path))).toEqual([]);
   }, 60_000);
 
-  it('puts the renderer into the tool worker bundle', () => {
+  it('puts the renderer into the tool worker bundle, which stays under 6 MB (3.68 MB with elkjs 0.11.1)', () => {
     const source = readFileSync(WORKER_SCRIPT, 'utf8');
     const bytes = statSync(WORKER_SCRIPT).size;
     expect(source, `bridge/tool-worker.cjs is ${bytes} bytes`).toContain('renderMermaidASCII');
+    expect(bytes).toBeLessThan(6 * 1024 * 1024);
+  });
+
+  it('names elkjs and its Eclipse Public License 2.0 in the shipped LICENSE', () => {
+    const license = readFileSync(join(PROJECT_ROOT, 'LICENSE'), 'utf8');
+    expect(license).toContain('elkjs');
+    expect(license).toContain('Eclipse Public License 2.0');
   });
 });
