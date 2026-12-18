@@ -12,6 +12,7 @@ import { dirname } from 'path';
 import { fetchAgentCard } from './card.js';
 import { runAuthorizationCodeFlow, writeStoredTokens } from './oauth.js';
 import { rpcMethods } from './rpc.js';
+import { verifyAgentCardSignature } from './signature.js';
 import {
   findAgent,
   loadA2aRegistry,
@@ -197,6 +198,7 @@ export async function discoverAgent(ctx: A2aCommandContext, url: string, addName
       return 1;
     }
     card = body as Record<string, unknown>;
+    verifyAgentCardSignature(card, ctx.env);
     methods = rpcMethods(card);
   } catch (error) {
     ctx.err(`discover failed: ${error instanceof Error ? error.message : String(error)}`);

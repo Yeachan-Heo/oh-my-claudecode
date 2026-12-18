@@ -1472,6 +1472,8 @@ Agents come from `.omc/a2a-agents.json` in the project and from `a2a-agents.json
 
 `oauth` is the authorization code flow with PKCE: `client_id` is required; `authorization_url`, `token_url` and `scopes` are read from the agent card's `oauth2` `authorizationCode` flow when the entry does not set them. `omc a2a login <name>` opens the browser, receives the code on a loopback port and stores the tokens in `a2a-tokens/<name>.json` (mode 0600) under the OMC config directory. Tokens refresh before they expire. OAuth endpoints must be https, or plain http on loopback.
 
+Card signatures (A2A v1.0 section 8.4) are off by default. `OMC_A2A_TRUSTED_SIGNERS=<file>` names a JWKS (ES256, EdDSA or RS256 keys, matched by `kid`); every signature present on a fetched or discovered card must verify against it, and a card with no signature is still accepted. `OMC_A2A_REQUIRE_CARD_SIGNATURE=1` (with the trusted set) also refuses an unsigned card. Without the trusted set, `OMC_A2A_REQUIRE_CARD_SIGNATURE=1` is an error.
+
 ### HUD Presets
 
 Enable a supported preset for agent and context visibility in your status line:

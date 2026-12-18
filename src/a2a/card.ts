@@ -7,6 +7,7 @@
  */
 
 import { buildAuthHeaders } from './auth.js';
+import { verifyAgentCardSignature } from './signature.js';
 import type { A2aAgentEntry } from './registry.js';
 
 const MAX_AUTH_RETRIES = 2;
@@ -59,7 +60,10 @@ async function sendOnce(agent: A2aAgentEntry, url: string, init: RequestInit, en
  * 403 on that fetch leads to a retry with the configured auth.
  */
 export async function fetchAgentCard(agent: A2aAgentEntry, env: NodeJS.ProcessEnv = process.env): Promise<unknown> {
-  if (agent.agentCardJson) return agent.agentCardJson;
+  if (agent.agentCardJson) {
+    verifyAgentCardSignature(agent.agentCardJson, env);
+    return agent.agentCardJson;
+  }
   const url = agent.agentCardUrl;
   if (!url) throw new Error(`remote agent "${agent.name}" has no agent card location`);
 
@@ -72,5 +76,7 @@ export async function fetchAgentCard(agent: A2aAgentEntry, env: NodeJS.ProcessEn
   if (!response.ok) {
     throw new Error(`agent card for "${agent.name}" returned HTTP ${response.status}`);
   }
-  return response.json();
+  const card: unknown = await response.json();
+  verifyAgentCardSignature(card, env);
+  return card;
 }
