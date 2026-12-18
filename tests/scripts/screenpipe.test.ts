@@ -48,11 +48,20 @@ function runSearch(args: string[], env: Record<string, string> = {}): Promise<Ru
   });
 }
 
+interface SearchOutput {
+  records: Array<{ type: string; id: number; text: string; truncated: boolean }>;
+  returned: number;
+  omitted: number;
+  offset: number;
+  total: number | null;
+  next_offset: number | null;
+}
+
 // The printed envelope: the JSON result between the untrusted marker lines.
-function unwrap(stdout: string): any {
+function unwrap(stdout: string): SearchOutput {
   const match = /^<screenpipe-result untrusted="true">\n([\s\S]*)\n<\/screenpipe-result>\n$/.exec(stdout);
   expect(match, `stdout is not the envelope: ${stdout}`).not.toBeNull();
-  return JSON.parse(match![1]);
+  return JSON.parse(match![1]) as SearchOutput;
 }
 
 beforeAll(async () => {
