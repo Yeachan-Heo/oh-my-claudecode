@@ -14,6 +14,7 @@
 
 import { randomUUID } from 'crypto';
 import { spawnSync } from 'child_process';
+import { createInterface } from 'readline/promises';
 import { copyFileSync, existsSync, linkSync, mkdirSync, rmSync, writeFileSync } from 'fs';
 import { dirname, join } from 'path';
 import type { Command } from 'commander';
@@ -110,6 +111,7 @@ async function runRalphLoop(task: string, options: LoopOptions, deps: RalphLoopD
   }
   const workerModel = nonEmpty(options.workerModel) ?? nonEmpty(process.env.OMC_RALPH_WORKER_MODEL);
   const reviewerModel = nonEmpty(options.reviewerModel);
+  if (!(await confirmSessions(2 * maxIterations, options.yes === true))) return 1;
 
   let materialized: ReturnType<RalphLoopDeps['prepareSkill']>;
   try {
@@ -249,6 +251,27 @@ function captureConsole<T>(run: () => T): { value: T; output: string } {
   } finally {
     console.log = originalLog;
     console.error = originalError;
+  }
+}
+
+/**
+ * Names the session count before anything starts. Without a TTY only --yes
+ * lets the loop run; on a TTY the operator answers a prompt.
+ */
+async function confirmSessions(sessions: number, yes: boolean): Promise<boolean> {
+  if (yes) return true;
+  if (!(process.stdin.isTTY && process.stdout.isTTY)) {
+    console.error(`omc ralph loop refused: up to ${sessions} claude sessions would start (a worker and a reviewer per iteration); there is no TTY to confirm, so pass --yes`);
+    return false;
+  }
+  const prompt = createInterface({ input: process.stdin, output: process.stdout });
+  try {
+    const answer = await prompt.question(`omc ralph loop: up to ${sessions} claude sessions will start. Continue? [y/N] `);
+    if (/^y(es)?$/i.test(answer.trim())) return true;
+    console.error('omc ralph loop: not started');
+    return false;
+  } finally {
+    prompt.close();
   }
 }
 

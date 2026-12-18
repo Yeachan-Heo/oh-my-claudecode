@@ -46,6 +46,7 @@ import { closeoutPath, isCloseoutSatisfied, isDeslopStatus, readCloseout, writeC
 import { executePlanActions, loadMapRecords, parseMapRef, planFromMap, renderActionOutcomes, renderMapPlan } from '../../factory/map-ingest.js';
 import { composeMapPrd, criteriaItems, finalizeMapRun, launchGate, mapRunTaskPrompt, readMapRunSidecar } from '../../factory/map-run.js';
 import { defaultSpawnFn, factoryLinkArgv } from '../../hooks/session-end/spawn-next.js';
+import { ralphLoopCommand } from './ralph-loop.js';
 import { MAX_VERIFY_COMMANDS, MAX_VERIFY_COMMAND_LENGTH, VERIFY_COMMAND_PATTERN } from '../../hooks/session-end/routing.js';
 
 /** Read-only git commands ralph's stale-PRD detection and gitGrep checks need. */
@@ -182,6 +183,16 @@ Examples:
       console.log(`cwd ${process.cwd()}; verify: ${(options.verify ?? []).length > 0 ? options.verify.join(', ') : '(none declared)'}`);
       if (materialized?.status === 'created') console.log(`ralph skill materialized: ${materialized.path} (consider gitignoring .claude/)`);
     });
+
+  // Iterated ralph (worker, then read-only reviewer, SHIP gated by verify). Off unless opted in.
+  if (process.env.OMC_RALPH_LOOP === '1') {
+    ralphLoopCommand(cmd, {
+      workerArgv: (task, sessionId) => ralphAfkArgv(task, [], sessionId),
+      prepareSkill: prepareRalphSkill,
+      verify: (sessionId, directory) => ralphVerify({ session: sessionId }, directory),
+      feedbackEnv: RALPH_AFK_FEEDBACK_ENV,
+    });
+  }
 
   cmd
     .command('verify')
