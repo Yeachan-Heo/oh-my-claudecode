@@ -396,13 +396,17 @@ The state lives under `stopProgress` in `ultragoal-state.json`: the work-state h
 
 With the switch on, a Stop that arrives with `stop_hook_active` is also released with an explicit system message instead of silently.
 
-With the switch on, the ultragoal releases at 7 blocks without progress, at the reinforcement ceiling and on the acknowledged blocked exit also write a `release` row to `denials.jsonl` (see the journal of the [denial counter](#denial-counter); `guard` is `ultragoal-stop`, `result` is `passed`, `reason_code` is `timeout` for the release at 7 blocks and for the ceiling, and `stop_release` otherwise), followed by an `end` row that closes the series. Other releases, including the one for `stop_hook_active`, write no row. The `action` of the rows is `stop-progress-release`, `stop-step-limit` or `stop-acknowledged-exit` for a release, and `step-budget` or `blocked-with-reason` for the end. Rows go to `OMC_JEV_LOG_DIR`, or `<state root>/state/jev` when that is unset; a failed write never changes the Stop.
+With the switch on, the ultragoal releases at 7 blocks without progress, at the reinforcement ceiling and on the acknowledged blocked exit also write a `release` row to `denials.jsonl` (see the journal of the [denial counter](#denial-counter); `guard` is `ultragoal-stop`, `result` is `passed`, `reason_code` is `timeout` for the release at 7 blocks and for the ceiling, and `stop_release` otherwise), followed by an `end` row that closes the series. Other releases, including the one for `stop_hook_active`, write no row; the background-wait release writes only its `release` row. The `action` of the rows is `stop-progress-release`, `stop-step-limit` or `stop-acknowledged-exit` for a release, `stop-background-wait` for the background-wait release (no end row), and `step-budget` or `blocked-with-reason` for the end. Rows go to `OMC_JEV_LOG_DIR`, or `<state root>/state/jev` when that is unset; a failed write never changes the Stop.
 
 A provider process (`OMC_PROVIDER` is set, see [Provider workers](PROVIDER-WORKERS.md)) is not released at the 7th block. It gets a block whose reason starts with `[ULTRAGOAL: BLOCKED]` and asks for the `BLOCKED:` line, the series stays saved past the threshold, and every such block spends the reinforcement counter, so the series ends at the cap with the usual release message and the `stop-step-limit` and `step-budget` rows. An acknowledged blocked exit still releases the Stop.
+
+Two further switches apply to the ultragoal Stop block. `OMC_JEV_STOP_BACKGROUND_WAIT=1` works only inside the progress branch, so `OMC_JEV_STOP_PROGRESS=1` is needed too: a Stop whose payload waits on the session's own background work (`background_tasks` or `session_crons` is non-empty; an array, an object or a positive count are all read) is released with a system message, and the block counter is not spent. That release does not write the progress state and writes one `release` row with `action` `stop-background-wait` and no `end` row. `OMC_JEV_STOP_CONTEXT_OUTPUT=1` puts the text of the ultragoal Stop block (the reinforcement block and the `[ULTRAGOAL: BLOCKED]` block) in `hookSpecificOutput.additionalContext` with `hookEventName` `Stop`, instead of `reason`; the decision stays `block`. Without it the output is `{ "decision": "block", "reason": ... }` as before.
 
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `OMC_JEV_STOP_PROGRESS` | (unset) | `1` enables the acknowledged blocked exit, the progress condition and the release after 6 blocks without progress for the ultragoal Stop block. Any other value leaves the Stop block unchanged. |
+| `OMC_JEV_STOP_BACKGROUND_WAIT` | (unset) | `1` releases a Stop that waits on the session's background work without spending the block counter. Needs `OMC_JEV_STOP_PROGRESS=1`. Any other value leaves the progress branch unchanged. |
+| `OMC_JEV_STOP_CONTEXT_OUTPUT` | (unset) | `1` puts the ultragoal Stop block text in `hookSpecificOutput.additionalContext` instead of `reason`. Any other value keeps `reason`. |
 
 ### Mode State Management
 
@@ -522,6 +526,51 @@ Opt-in guard for the planner agent. With `OMC_PLANNER_WRITE_GUARD=1`, a `Write`,
 The denial text names the plans directory and asks for a Markdown file there. The guard does not depend on the other pre-tool switches. With `OMC_JEV_DENIAL_COUNTER=1` the refusal also goes through the [denial counter](#denial-counter) under the guard name `plan-write-guard`.
 
 Limits, all by design. The plans directory is always `<cwd>/.omc/plans/`. The planner agent definition asks for drafts under `.omc/drafts/`, and a plan under a centralized state directory (`OMC_STATE_DIR`) is also written elsewhere; both are denied while the guard is on. When the working directory is a subdirectory of the project, a plan written to the project root's `.omc/plans/` is denied. The guard covers only the four write tools: the planner can still write any file through a `Bash` command, and `agents/planner.md` does not disallow `Bash`. The extension match is exact and case-sensitive (`x.MD` is denied, also as the target of a link). Hard links are not detected, and a change of the filesystem between the check and the write is not covered. `agent_type` must match the list exactly; a user-defined agent has no `oh-my-claudecode:` prefix, so it is guarded only when its exact name is in `OMC_PLANNER_WRITE_GUARD_TYPES`.
+
+#### Role Bash Guard (`pre-tool-enforcer.mjs`)
+
+Opt-in guard for the agents that must not change files. With `OMC_ROLE_BASH_GUARD=shadow` the guard only writes rows to `role-bash-guard.jsonl`; with `deny` it refuses the call. A role is guarded when its `agent_type` is in the role map. The default map gives the `readonly` profile to `analyst`, `architect`, `code-reviewer`, `critic`, `document-specialist`, `explore` and `security-reviewer`, and the `verify` profile to `verifier` and `scientist` (all with the `oh-my-claudecode:` prefix).
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `OMC_ROLE_BASH_GUARD` | `off` | `off` (default, and any value other than the two below), `shadow` (one row per judged call, decision `would-deny` for a refusal) or `deny` (refuses the call). |
+| `OMC_ROLE_BASH_GUARD_ROLES` | the default map | Comma-separated `agent_type=profile` entries (`readonly` or `verify`). When set, it replaces the default map; an entry with another profile name is skipped. |
+| `OMC_JEV_LOG_DIR` | `<state root>/state/jev` | Log directory of `role-bash-guard.jsonl`. |
+
+The `readonly` profile refuses a Bash, Monitor or PowerShell call unless every simple command of the text is on the read-only list (grep, rg, ls, cat, find without its writing options, git with the read-only subcommands, and similar), with no assignment before the command and only the redirections `2>&1`, `2>/dev/null`, `>/dev/null` and `&>/dev/null`. It refuses PowerShell as a whole, and also `NotebookEdit`, `MultiEdit` and `ast_grep_replace` with `dryRun: false`. `python_repl` stays allowed: the bridge refuses `open()` for writing without `OMC_SECURITY=strict` or `OMC_PYTHON_SANDBOX`, and the test `src/tools/python-repl/__tests__/python-sandbox.test.ts` keeps that assumption in the repository.
+
+The `verify` profile is weaker by design: it lets test runners, builds and scripts run. It refuses the commands that write, move, delete or change permissions (`rm`, `mv`, `cp`, `dd`, `truncate`, `chmod`, `chown`, `ln`), `tee` and redirections that write outside `/tmp/`, `.omc/` and `/dev/null`, `sed -i` and `perl -i`, `find` with its writing options, and git subcommands outside the read-only list. It reads the text of `sh -c`, `bash -c`, `zsh -c` and `eval` again, up to three levels deep. It is not a sandbox: a file written under `/tmp/` can be run later, a variable such as `BASH_ENV` or `NODE_OPTIONS` changes how a runner starts, and the commands it lets through (python, node and the test runners) can write any file. PowerShell is refused in this profile too, because its text is not read.
+
+A refused call gets a `[ROLE BASH]` message that names the role, the profile and the reason. A call that the guard cannot read (a syntax error, a substitution, a control construct, a here-document outside python or node) is refused in `deny` mode. An unexpected error in the guard passes the call and writes an `error` row. A call without a listed `agent_type` (the main session) passes without a row. With `OMC_JEV_DENIAL_COUNTER=1` the refusal also goes through the [denial counter](#denial-counter) under the guard name `role-bash-guard`.
+
+#### Bash Intercept (`pre-tool-enforcer.mjs`)
+
+Opt-in rules for `Bash` calls, default off. `OMC_BASH_INTERCEPT` is a comma-separated list of rule names; an empty or unset value turns the intercept off, and an unknown name is ignored.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `OMC_BASH_INTERCEPT` | unset (off) | `cat`, `sed`, `tail`, `tail-strip`, `head`, `search`. The suggested starting set is `cat,sed,tail`. |
+| `OMC_JEV_LOG_DIR` | `<state root>/state/jev` | Log directory of `bash-intercept.jsonl`. |
+
+Refusing rules stop the call with a reason that names the tool to use instead:
+
+- `cat`: `cat FILE`, `head -N FILE`, `head -n N FILE`, `tail -N FILE` and `tail -n N FILE` as the whole command, with no redirection. The reason says `Use the Read tool`. Paths under `/dev/` and `/proc/` pass.
+- `sed`: `sed -i`, `sed --in-place`, `perl -i`, in any segment of the command, also through `xargs` and the wrappers that `devUnwrap` reads. The reason says `Use the Edit tool`.
+- `search`: `grep -r` (and `-R`, `--recursive`) and `rg` as the whole command, and `find` with `-name` or `-iname` and no action (`-exec`, `-delete`, `-ok` and the file-writing `-fprint` forms). The reason says `Use the Grep tool` or `Use the Glob tool`. Not in the suggested starting set: the Grep and Glob tools are not available by default on macOS, Linux and WSL, and the hook does not see the session's tool list. Enable it only where the session has both tools.
+
+Rewriting rules change the command text through `updatedInput` and add one note to `additionalContext`. Only the prefix or the last segment changes; the other fields of `tool_input` stay as they are, and the shell checks and the git guardrails read the original command.
+
+- `tail`: a pipeline of exactly two segments whose last segment is `tail`, `tail -N` or `tail -n N` gets `set -o pipefail; ` in front. The exit code of the producer then shows in the result, which is what a test run needs. The note says so.
+- `tail-strip`: a pipeline of two or more segments whose last segment is `tail`, `tail -N` or `tail -n N` with a count under 100 loses that segment. Counts of 100 and more are a request for a large end of the output and stay. The note says `Trailing "| tail" removed`.
+- `head`: the same for a last segment `head`, `head -N` or `head -n N` with a count of 50 or more. It stays when a producer ends on a signal when `head` closes the pipe (`yes`, `tail`, `journalctl`, `cat`, `find`, `kubectl` and similar) or when an earlier segment has `-f`, `-F`, `--follow`, `-w` or `--watch`.
+
+`tail` and `tail-strip` exclude each other: with both listed, `tail` is active and one warning row goes to `bash-intercept.jsonl` for each Bash call.
+
+The rewrites are not made for a multi-line command, a command with `pipefail` already in it, a command that the splitter cannot read (substitutions, control constructs), a `Monitor` call (`updatedInput` does not apply there), or `permission_mode` `auto` (an input changed without a decision may be rejected there). Codex is skipped entirely: it has no Read or Edit tool. A refusal of an earlier guard (the role guard, the ultragoal and goal guards, the shell checks) leaves no rewrite and no note behind.
+
+Risk of the `tail` rewrite: after `pipefail` a command whose producer fails returns as a failed result. Claude Code keeps only the start and the end of a failed result, up to 10 000 characters. A script that relies on the exit code 0 of a pipeline despite a failing producer will see the failure. This is the intended signal.
+
+The `readonly` role summary (`[ROLE BASH]` message) leaves out the commands that the active `cat` or `search` rule refuses: `cat`, `head` and `tail` with `cat`, and `grep`, `rg` and `find` with `search`.
 
 #### Team Runtime Variables
 
