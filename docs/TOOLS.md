@@ -881,7 +881,19 @@ A provider is registered only when its settings are in the environment. The `pro
 
 **Vercel** (`provider="vercel"`, static sites and single-page apps). Set `VERCEL_TOKEN`, a [Vercel access token](https://vercel.com/account/settings/tokens). Optional: `VERCEL_TEAM_ID` (the team the projects belong to) and `OMC_ARTIFACT_VERCEL_API` (default `https://api.vercel.com`). Each artifact is one project named `omc-<id>`, served at its production domain `<project>.vercel.app`, which stays the same across updates. Server code is refused.
 
-**Cloudflare** (`provider="cloudflare"`, static sites and single-page apps). Set `CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_API_TOKEN`; the token needs Workers Scripts edit permission and the account needs a `workers.dev` subdomain. Optional: `OMC_ARTIFACT_CF_API` (default `https://api.cloudflare.com/client/v4`). Each artifact is one Worker named `omc-<id>` at `https://omc-<id>.<subdomain>.workers.dev`. Only the files the account does not hold yet are sent. Delete removes the Worker only. Server code, bindings and crons are refused.
+**Cloudflare** (`provider="cloudflare"`, static sites and single-page apps). Set `CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_API_TOKEN`; the token needs Workers Scripts edit permission and the account needs a `workers.dev` subdomain. Optional: `OMC_ARTIFACT_CF_API` (default `https://api.cloudflare.com/client/v4`). Each artifact is one Worker named `omc-<id>` at `https://omc-<id>.<subdomain>.workers.dev`. Only the files the account does not hold yet are sent. Server code, bindings and crons are published as described under [artifact.json](#artifactjson). Secrets are set with `wrangler secret put` and survive updates. Delete removes the Worker only; its D1 databases, KV namespaces and R2 buckets stay in the account.
+
+### artifact.json
+
+An optional `artifact.json` at the top of the folder says what a publish deploys. Unknown keys are refused.
+
+- `assets`: the folder served as the public files, relative to the published folder.
+- `spa`: `true` serves `index.html` for paths that match no file.
+- `server`: one ES module with the server code. It is never public as a file.
+- `bindings`: `[{ "name": "DB", "kind": "sqlite" | "kv" | "blob", "migrations": ["migrations"] }]`. `migrations` names folders of `.sql` files, applied in name order before the new server is uploaded (Cloudflare D1 only).
+- `crons`: `[{ "schedule": "0 * * * *", "path": "/tasks" }]`. A cron needs a server file. `path` is optional.
+
+The provider must host every capability the manifest uses. A publish that needs one it lacks is refused before anything is sent.
 
 ### Tools
 

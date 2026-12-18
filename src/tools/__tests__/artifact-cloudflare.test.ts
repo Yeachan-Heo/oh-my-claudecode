@@ -8,6 +8,22 @@ import type { ArtifactProviders } from '../artifact/core.js';
 import { cloudflareProvider } from '../artifact/cloudflare.js';
 import type { OptInEnv } from '../opt-in-tools.js';
 
+const serverManifest = {
+  server: 'server.js',
+  bindings: [
+    { name: 'DB', kind: 'sqlite', migrations: ['migrations'] },
+    { name: 'CACHE', kind: 'kv' },
+    { name: 'FILES', kind: 'blob' },
+  ],
+};
+
+const serverSite = (): Record<string, string> => ({
+  'index.html': 'ok',
+  'artifact.json': JSON.stringify(serverManifest),
+  'server.js': 'export default { fetch: () => new Response("hi") };',
+  'migrations/001_init.sql': 'CREATE TABLE notes (id INTEGER);',
+});
+
 interface Seen {
   method: string;
   path: string;
@@ -23,6 +39,8 @@ let seen: Seen[];
 /** Hashes the fake holds: uploaded once, never requested again. */
 let stored: Set<string>;
 let denyScripts: boolean;
+/** Migration names the fake D1 database has recorded in d1_migrations. */
+let applied: Set<string>;
 
 const send = (
   res: { writeHead: (status: number, headers: Record<string, string>) => void; end: (body: string) => void },
@@ -37,6 +55,7 @@ beforeEach(async () => {
   root = mkdtempSync(join(tmpdir(), 'artifact-cf-'));
   seen = [];
   stored = new Set();
+  applied = new Set();
   denyScripts = false;
   // A fake of the Workers API: the subdomain, the assets session and upload, the script upload and delete.
   server = createServer((req, res) => {
@@ -67,6 +86,18 @@ beforeEach(async () => {
       }
       if (method === 'POST' && path === `${ACCOUNT}/workers/scripts/omc-demo/subdomain`) return send(res, 200, { success: true, result: {} });
       if (method === 'DELETE' && path === `${ACCOUNT}/workers/scripts/omc-demo`) return send(res, 200, { success: true, result: {} });
+      if (method === 'POST' && path === `${ACCOUNT}/d1/database`) return send(res, 200, { success: true, result: { uuid: 'db-1' } });
+      if (method === 'POST' && path === `${ACCOUNT}/d1/database/db-1/query`) {
+        const sql = (JSON.parse(body) as { sql: string }).sql;
+        if (sql.includes('BROKEN')) return send(res, 400, { success: false, errors: [{ code: 7500, message: 'syntax error' }] });
+        const record = /INSERT INTO d1_migrations \(name\) VALUES \('([^']+)'\)/.exec(sql);
+        if (record?.[1] !== undefined) applied.add(record[1]);
+        const rows = sql.startsWith('SELECT name FROM d1_migrations') ? [...applied].map((name) => ({ name })) : [];
+        return send(res, 200, { success: true, result: [{ results: rows }] });
+      }
+      if (method === 'POST' && path === `${ACCOUNT}/storage/kv/namespaces`) return send(res, 200, { success: true, result: { id: 'kv-1' } });
+      if (method === 'POST' && path === `${ACCOUNT}/r2/buckets`) return send(res, 200, { success: true, result: {} });
+      if (method === 'PUT' && path === `${ACCOUNT}/workers/scripts/omc-demo/schedules`) return send(res, 200, { success: true, result: [] });
       return send(res, 404, { success: false, errors: [{ code: 10007, message: 'not found' }] });
     });
   });
@@ -176,5 +207,78 @@ describe('Cloudflare provider: delete and configuration', () => {
   it('is not registered without an account ID or a token', () => {
     expect(cloudflareProvider({ CLOUDFLARE_ACCOUNT_ID: 'acct' })).toBeUndefined();
     expect(cloudflareProvider({ CLOUDFLARE_API_TOKEN: 'cf-token-test' })).toBeUndefined();
+  });
+});
+
+describe('Cloudflare provider: server code, bindings, migrations and crons', () => {
+  const scriptPut = () => seen.find((request) => request.method === 'PUT' && request.path === `${ACCOUNT}/workers/scripts/omc-demo`);
+
+  it('binds D1, KV and R2 and ships the server as the app module', async () => {
+    writeFiles(join(root, 'site'), serverSite());
+    const result = await publish(cfEnv());
+    expect(result.isError).toBe(false);
+    expect(scriptPut()?.body).toContain('"type":"d1"');
+    expect(scriptPut()?.body).toContain('"type":"kv_namespace"');
+    expect(scriptPut()?.body).toContain('"type":"r2_bucket"');
+    expect(scriptPut()?.body).toContain('name="app.mjs"');
+    expect(scriptPut()?.body).toContain('export default worker');
+    const receipt = JSON.parse(readFileSync(join(root, '.omc', 'artifacts', 'demo.json'), 'utf8')) as {
+      state: { bindings: Record<string, { kind: string }> };
+    };
+    expect(receipt.state.bindings.DB?.kind).toBe('sqlite');
+    expect(receipt.state.bindings.CACHE?.kind).toBe('kv');
+    expect(receipt.state.bindings.FILES?.kind).toBe('blob');
+  });
+
+  it('applies the migrations before the Worker uploads, each once', async () => {
+    writeFiles(join(root, 'site'), serverSite());
+    await publish(cfEnv());
+    const migrated = seen.findIndex((request) => request.body.includes('CREATE TABLE notes'));
+    const uploaded = seen.findIndex((request) => request.method === 'PUT' && request.path === `${ACCOUNT}/workers/scripts/omc-demo`);
+    expect(migrated).toBeGreaterThanOrEqual(0);
+    expect(migrated).toBeLessThan(uploaded);
+    expect(seen.some((request) => request.body.includes("INSERT INTO d1_migrations (name) VALUES ('001_init.sql')"))).toBe(true);
+    seen = [];
+    await publish(cfEnv());
+    expect(seen.some((request) => request.body.includes('CREATE TABLE notes'))).toBe(false);
+  });
+
+  it('stops before the upload when a migration fails', async () => {
+    writeFiles(join(root, 'site'), { ...serverSite(), 'migrations/002_bad.sql': 'BROKEN SQL;' });
+    const result = await publish(cfEnv());
+    expect(result.isError).toBe(true);
+    expect(result.text).toContain('Migration 002_bad.sql failed');
+    expect(scriptPut()).toBeUndefined();
+  });
+
+  it('keeps the previous Worker and receipt when the upload fails', async () => {
+    writeFiles(join(root, 'site'), serverSite());
+    await publish(cfEnv());
+    const before = readFileSync(join(root, '.omc', 'artifacts', 'demo.json'), 'utf8');
+    denyScripts = true;
+    writeFiles(join(root, 'site'), { 'server.js': 'export default { fetch: () => new Response("v2") };' });
+    const result = await publish(cfEnv());
+    expect(result.isError).toBe(true);
+    expect(result.text).toContain('token lacks Workers Scripts edit');
+    expect(readFileSync(join(root, '.omc', 'artifacts', 'demo.json'), 'utf8')).toBe(before);
+  });
+
+  it('turns each cron into a schedule and keeps its path inside the Worker', async () => {
+    writeFiles(join(root, 'site'), {
+      ...serverSite(),
+      'artifact.json': JSON.stringify({ ...serverManifest, crons: [{ schedule: '0 * * * *', path: '/tasks' }] }),
+    });
+    const result = await publish(cfEnv());
+    expect(result.isError).toBe(false);
+    expect(seen.find((request) => request.path.endsWith('/schedules'))?.body).toBe('[{"cron":"0 * * * *"}]');
+    expect(scriptPut()?.body).toContain('"/tasks"');
+  });
+
+  it('refuses crons without server code before any request', async () => {
+    writeFiles(join(root, 'site'), { 'index.html': 'ok', 'artifact.json': JSON.stringify({ crons: [{ schedule: '* * * * *' }] }) });
+    const result = await publish(cfEnv());
+    expect(result.isError).toBe(true);
+    expect(result.text).toContain('crons run in the server code');
+    expect(seen).toEqual([]);
   });
 });

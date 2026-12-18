@@ -353,6 +353,9 @@ export async function publishArtifact(args: ArtifactPublishArgs, deps: ArtifactD
   if (missing.length > 0) {
     throw new Error(`${provider.name} cannot host ${missing.join(', ')}; the publish was refused before any upload.`);
   }
+  if (manifest.crons.length > 0 && manifest.server === undefined) {
+    throw new Error('crons run in the server code: add a server file to artifact.json.');
+  }
   const { served, serverFiles } = splitFiles(all, manifest);
   if (served.length === 0) throw new Error('Nothing to publish: the folder has no public files.');
   const target = await provider.target();
@@ -365,7 +368,7 @@ export async function publishArtifact(args: ArtifactPublishArgs, deps: ArtifactD
       throw new Error(`Artifact ${id} is pinned to ${previous.target}; it cannot move to ${target}.`);
     }
   }
-  const sorted = [...served].sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+  const sorted = [...served].sort((a, b) => a.path.localeCompare(b.path));
   const entry = sorted.some((file) => file.path === 'index.html') ? 'index.html' : (sorted[0]?.path ?? '');
   const result = await provider.publish({ id, entry, files: sorted, serverFiles, manifest, previous });
   writeReceipt(deps.root, {
