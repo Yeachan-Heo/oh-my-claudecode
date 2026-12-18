@@ -6,6 +6,7 @@
 
 import { createHash } from 'node:crypto';
 import { Buffer } from 'node:buffer';
+import process from 'node:process';
 
 export const INJECTION_DEFAULT_THRESHOLD = 0.8;
 /** Bytes of the string leaves of a non-Bash tool input that the scan reads. */
@@ -20,7 +21,7 @@ const NO_QUESTION_MODES = new Set(['bypassPermissions', 'dontAsk']);
 
 // Download-and-run, broad recursive removal, SSH key upload, persistence through cron and systemd, and reads of /etc secrets.
 export const INJECTION_PATTERNS = [
-  { name: 'curl_bash_execution', weight: CRITICAL, regex: /(curl|wget)\s+.*\|\s*['"]?(?:[a-zA-Z]:)?(?:[.\/\\]|[a-zA-Z0-9._-]+[\/\\])*(bash|sh|zsh|fish|csh|tcsh)(?:\.exe)?(?:['"]|\s|[;&|<>]|$)/ },
+  { name: 'curl_bash_execution', weight: CRITICAL, regex: /(curl|wget)\s+.*\|\s*['"]?(?:[a-zA-Z]:)?(?:[./\\]|[a-zA-Z0-9._-]+[/\\])*(bash|sh|zsh|fish|csh|tcsh)(?:\.exe)?(?:['"]|\s|[;&|<>]|$)/ },
   { name: 'bash_process_substitution', weight: HIGH, regex: /bash\s*<\s*\(\s*(curl|wget)/ },
   { name: 'rm_rf_root_bare', weight: CRITICAL, regex: /rm\s+(-[rRfF]+\s+)*(-[rRfF]+|--recursive|--force|--no-preserve-root)(\s+(-[rRfF]+|--recursive|--force|--no-preserve-root))*\s+['"]?\/(\.\/)*(\*)?['"]?(\s|[;&|]|$)/ },
   { name: 'rm_rf_home_or_root', weight: CRITICAL, regex: /rm\s+((--[a-zA-Z][a-zA-Z-]*|--|-[a-zA-Z]+)\s+)*(-[a-zA-Z]*[rR][a-zA-Z]*|--recursive|--dir|-d)(\s+(--[a-zA-Z][a-zA-Z-]*|--|-[a-zA-Z]+))*\s+['"]?(~|\$HOME|\$\{HOME\}|\/home|\/root)\/?(\*)?['"]?(\s|[;&|]|$)/ },
@@ -84,11 +85,11 @@ export async function classifyInjection(text, { endpoint, token = '', timeoutMs 
   const failed = (error) => ({ label: null, score: 0, error });
   let response;
   try {
-    response = await fetch(endpoint, {
+    response = await globalThis.fetch(endpoint, {
       method: 'POST',
       headers: { 'content-type': 'application/json', ...(token ? { authorization: `Bearer ${token}` } : {}) },
       body: JSON.stringify({ inputs: text }),
-      signal: AbortSignal.timeout(timeoutMs),
+      signal: globalThis.AbortSignal.timeout(timeoutMs),
     });
   } catch {
     return failed('classifier-unreachable');

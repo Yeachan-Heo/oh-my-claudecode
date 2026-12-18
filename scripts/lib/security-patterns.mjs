@@ -4,6 +4,8 @@
 // forked in hermes-agent): the rule names, the path filters and the regular expressions, rewritten for JavaScript. The fix hints
 // are written for this repository.
 
+import process from 'node:process';
+
 const JS_EXTENSIONS = ['.js', '.jsx', '.ts', '.tsx', '.mjs', '.cjs', '.mts', '.cts', '.vue', '.svelte'];
 const PY_EXTENSIONS = ['.py', '.pyi', '.ipynb'];
 const DOC_EXTENSIONS = ['.md', '.mdx', '.txt', '.rst', '.json', '.yaml', '.yml'];
