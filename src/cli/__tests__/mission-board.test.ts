@@ -102,6 +102,59 @@ function expectNoProcessScopedSessionDirectories(workspace: string): void {
   expect(processScopedDirs).toEqual([]);
 }
 
+async function runMissionBoardServe(
+  workspace: string,
+  args: string[],
+): Promise<{ errors: string[]; exitCode: number | undefined }> {
+  useWorkspace(workspace);
+  process.chdir(workspace);
+  const error = vi.spyOn(console, "error").mockImplementation(() => {});
+  try {
+    const { buildProgram } = await import("../index.js");
+    await buildProgram().parseAsync(["node", "omc", "mission-board", ...args]);
+    return {
+      errors: error.mock.calls.map((call) => String(call[0])),
+      exitCode: process.exitCode,
+    };
+  } finally {
+    error.mockRestore();
+    process.exitCode = undefined;
+    process.chdir(originalCwd);
+  }
+}
+
+describe("mission-board --serve", () => {
+  it("refuses to serve unless OMC_MISSION_BOARD_SERVE=1", async () => {
+    const workspace = createWorkspace();
+    const previous = process.env.OMC_MISSION_BOARD_SERVE;
+    delete process.env.OMC_MISSION_BOARD_SERVE;
+    try {
+      const result = await runMissionBoardServe(workspace, ["--serve"]);
+      expect(result.exitCode).toBe(1);
+      expect(result.errors.join("\n")).toContain("OMC_MISSION_BOARD_SERVE=1");
+    } finally {
+      if (previous === undefined) delete process.env.OMC_MISSION_BOARD_SERVE;
+      else process.env.OMC_MISSION_BOARD_SERVE = previous;
+      rmSync(workspace, { recursive: true, force: true });
+    }
+  });
+
+  it("exits 1 for a non-loopback host without --token", async () => {
+    const workspace = createWorkspace();
+    const previous = process.env.OMC_MISSION_BOARD_SERVE;
+    process.env.OMC_MISSION_BOARD_SERVE = "1";
+    try {
+      const result = await runMissionBoardServe(workspace, ["--serve", "--host", "0.0.0.0"]);
+      expect(result.exitCode).toBe(1);
+      expect(result.errors.join("\n")).toContain("token");
+    } finally {
+      if (previous === undefined) delete process.env.OMC_MISSION_BOARD_SERVE;
+      else process.env.OMC_MISSION_BOARD_SERVE = previous;
+      rmSync(workspace, { recursive: true, force: true });
+    }
+  });
+});
+
 describe("mission-board CLI", () => {
   it("discovers team missions without persisted session snapshots", async () => {
     const workspace = createWorkspace();
