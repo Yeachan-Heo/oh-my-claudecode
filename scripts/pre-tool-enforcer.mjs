@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+/* global process */
 
 /**
  * PreToolUse Hook: OMC Reminder Enforcer (Node.js)
