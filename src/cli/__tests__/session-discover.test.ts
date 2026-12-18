@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from 'vitest';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { delimiter, dirname, join } from 'path';
 import { encodeProjectPath } from '../../utils/encode-project-path.js';
@@ -133,9 +133,13 @@ describe('omc session discover', () => {
 
   it('reports rewritable as null without rtk on PATH and keeps the families', async () => {
     writeJsonl(join(projectDir, `${SESSION}.jsonl`), mainRows());
-    const empty = join(root, 'empty');
-    mkdirSync(empty, { recursive: true });
-    process.env.PATH = empty;
+    // git stays reachable (the session lookup runs it); rtk is not on PATH.
+    const onlyGit = join(root, 'only-git');
+    mkdirSync(onlyGit, { recursive: true });
+    const gitBinary = (savedPath ?? '').split(delimiter).map((dir) => join(dir, 'git')).find((file) => existsSync(file));
+    if (gitBinary === undefined) throw new Error('git is not on PATH');
+    symlinkSync(gitBinary, join(onlyGit, 'git'));
+    process.env.PATH = onlyGit;
     const logger = newLogger();
 
     await sessionDiscoverCommand({ json: true, rtk: true, workingDirectory: repoRoot }, logger);

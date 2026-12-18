@@ -1,3 +1,4 @@
+import { basename, dirname } from 'path';
 import { readBashCalls, type BashCall } from '../../../scripts/lib/transcript-reader.mjs';
 import { parseSinceSpec } from '../../features/session-history-search/index.js';
 import {
@@ -32,7 +33,8 @@ export async function sessionDiscoverCommand(options: SessionDiscoverOptions, lo
       if (!lookup.ok) throw new Error(lookup.message);
       refs = [lookup.ref];
     } else {
-      refs = listSessionTranscripts(options);
+      // Subagent transcripts are listed as sessions too; they are read with their parent session below.
+      refs = listSessionTranscripts(options).filter((ref) => basename(dirname(ref.file)) !== 'subagents');
     }
     const main: BashCall[] = [];
     const subagents: BashCall[] = [];
