@@ -49,8 +49,9 @@ try {
 }
 const profile = loaded.profile;
 // The main session does not yet run a translated wire format: the tool-use probe for a local model (docs/PROVIDER-WORKERS.md, "Local
-// OpenAI-compatible endpoints") is not on record. Background tasks and workers keep the translation.
-if (Object.values(profile.models).some((entry) => entry && typeof entry === 'object' && entry.wireApi && entry.wireApi !== 'anthropic')) {
+// OpenAI-compatible endpoints") is not on record. Background tasks and workers keep the translation. OMC_PROVIDER_TRANSLATED_MAIN=1 is
+// the switch for that probe only; it is read here and removed from the session by the variable allow-list.
+if (process.env.OMC_PROVIDER_TRANSLATED_MAIN !== '1' && Object.values(profile.models).some((entry) => entry && typeof entry === 'object' && entry.wireApi && entry.wireApi !== 'anthropic')) {
   fail(2, 'a model with wireApi other than anthropic is not allowed in the main session until the tool-use probe is on record; start aborted');
 }
 // The model catalog refresh runs detached and is bounded by its own timeout, so it never delays the start.
