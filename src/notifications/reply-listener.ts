@@ -29,6 +29,7 @@ import {
   renameSync,
 } from "fs";
 import { join } from "path";
+import { hostname } from "os";
 import { fileURLToPath, pathToFileURL } from "url";
 import { spawn } from "child_process";
 import { randomUUID } from "crypto";
@@ -598,9 +599,38 @@ export async function deliverRoutedMessages(
         ...config,
         maxMessageLength: route.maxInjectChars,
       });
-      if (success) state.messagesInjected++;
-      else state.errors++;
+      if (success) {
+        state.messagesInjected++;
+        setImmediate(() => nameSessionPane(paneId, batch.text));
+      } else {
+        state.errors++;
+      }
     }
+  }
+}
+
+/** Panes whose title was set by a routed request: only the first request of a pane names it. */
+const namedPanes = new Set<string>();
+
+/**
+ * Name a routed pane after the first sentence of its first request, at most 40 characters. A pane whose title is
+ * set to anything but the host name keeps it, so a title set by hand is never overwritten.
+ */
+function nameSessionPane(paneId: string, requestText: string): void {
+  if (namedPanes.has(paneId)) return;
+  namedPanes.add(paneId);
+  try {
+    const current = tmuxExec(["display-message", "-p", "-t", paneId, "#{pane_title}"], {
+      stripTmux: true,
+      timeout: 2000,
+    }).trim();
+    if (current !== "" && current !== hostname()) return;
+    const sentence = requestText.split(/[.!?\n]/)[0].trim();
+    const title = Array.from(sentence).slice(0, 40).join("").trim();
+    if (title === "") return;
+    tmuxExec(["select-pane", "-t", paneId, "-T", title], { stripTmux: true, timeout: 2000 });
+  } catch {
+    // The title is cosmetic: a pane that cannot be renamed keeps its name.
   }
 }
 
