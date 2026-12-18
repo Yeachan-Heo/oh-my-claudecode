@@ -58,6 +58,7 @@ import { memoryDirectivesListCommand, memoryDirectivesRemoveCommand } from './co
 import { runAutoMemoryCommand } from './commands/memory-auto.js';
 import { registerMemoryCorpusCommand } from './commands/memory-corpus.js';
 import { registerMemoryBundleCommands } from './commands/memory-bundle.js';
+import { registerMemoryPublishCommands } from './commands/memory-publish.js';
 import { registerMemoryBackupCommands } from './commands/memory-backup.js';
 import {
   backupCompareCommand,
@@ -1310,6 +1311,7 @@ memorySkillsCmd
 
 registerMemoryCorpusCommand(memoryCmd);
 registerMemoryBundleCommands(memoryCmd);
+registerMemoryPublishCommands(memoryCmd);
 registerMemoryBackupCommands(memoryCmd);
 
 memorySkillsCmd

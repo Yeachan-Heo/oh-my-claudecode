@@ -9,6 +9,7 @@ import { mkdirSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { atomicWriteFileSync } from '../../lib/atomic-write.js';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
+import { startPublishDrain } from './drainer.js';
 
 export const PUBLISH_SINK_NAMES = ['obsidian', 'gbrain', 'notion'] as const;
 export type PublishSinkName = (typeof PUBLISH_SINK_NAMES)[number];
@@ -108,6 +109,7 @@ export function enqueuePublish(project: string, entries: Omit<PublishEntry, 'sin
       atomicWriteFileSync(join(dir, name), `${JSON.stringify({ ...entry, sinks })}\n`);
     }
     trimQueue(dir);
+    startPublishDrain(project, env);
   } catch (error) {
     console.error(`[memory-publish] could not queue ${entries.length} entries: ${error instanceof Error ? error.message : 'unknown error'}`);
   }

@@ -11,6 +11,8 @@ import { writePage } from '../../../hooks/wiki/storage.js';
 import { listPublishQueue } from '../queue.js';
 import { runMemoryPublishDrain } from '../run.js';
 
+vi.mock('../drainer.js', async importOriginal => ({ ...(await importOriginal<typeof import('../drainer.js')>()), startPublishDrain: () => {} }));
+
 let root: string;
 let home: string;
 let vault: string;

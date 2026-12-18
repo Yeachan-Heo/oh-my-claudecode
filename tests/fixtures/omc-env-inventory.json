@@ -358,6 +358,26 @@
       "class": "public"
     },
     {
+      "name": "OMC_MEMORY_PUBLISH",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MEMORY_PUBLISH_EXCLUDE",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MEMORY_PUBLISH_GBRAIN",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MEMORY_PUBLISH_NOTION",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MEMORY_PUBLISH_OBSIDIAN_VAULT",
+      "class": "public"
+    },
+    {
       "name": "OMC_MCP_REGISTRY_PATH",
       "class": "internal"
     },

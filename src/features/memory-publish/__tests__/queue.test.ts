@@ -19,6 +19,8 @@ import {
   type PublishEntry,
 } from '../queue.js';
 
+vi.mock('../drainer.js', async importOriginal => ({ ...(await importOriginal<typeof import('../drainer.js')>()), startPublishDrain: () => {} }));
+
 let project: string;
 
 function entry(key: string, overrides: Partial<PublishEntry> = {}): Omit<PublishEntry, 'sinks'> {
