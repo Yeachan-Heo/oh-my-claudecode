@@ -72,8 +72,8 @@ function chunkOutput(data: Uint8Array, index: number, root: boolean): Uint32Arra
   const start = index * CHUNK_LEN;
   const length = Math.max(0, Math.min(CHUNK_LEN, data.length - start));
   const blocks = Math.max(1, Math.ceil(length / BLOCK_LEN));
-  let cv = IV;
-  let out = new Uint32Array(16);
+  let cv: Uint32Array = IV;
+  let out: Uint32Array = new Uint32Array(16);
   for (let b = 0; b < blocks; b++) {
     const blockLen = Math.min(BLOCK_LEN, length - b * BLOCK_LEN);
     let flags = (b === 0 ? CHUNK_START : 0) | (b === blocks - 1 ? CHUNK_END : 0);
