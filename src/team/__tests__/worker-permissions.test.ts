@@ -337,3 +337,46 @@ describe('probe profile', () => {
     expect(readFileSync(join(stateRoot, 'permission-probe.log'), 'utf8')).toContain('codex');
   });
 });
+
+describe('profile name of the resolved permission', () => {
+  let root: string;
+
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), 'worker-profile-name-'));
+  });
+  afterEach(() => {
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  it('is bypass when the switch is unset, and guarded for a role that may write under the guarded switch', () => {
+    expect(resolveWorkerPermission({ agentType: 'claude', role: 'executor', env: {}, cwd: '/tmp' }).profile).toBe('bypass');
+    expect(
+      resolveWorkerPermission({
+        agentType: 'claude',
+        role: 'executor',
+        env: { OMC_TEAM_WORKER_PERMISSIONS: 'guarded', CLAUDE_PLUGIN_ROOT: '' },
+        cwd: '/tmp',
+      }).profile,
+    ).toBe('guarded');
+  });
+
+  it('is probe when the host has a configured permission policy', () => {
+    const cwd = join(root, 'repo');
+    mkdirSync(join(cwd, '.claude'), { recursive: true });
+    writeFileSync(join(cwd, '.claude', 'settings.json'), '{"permissions":{"defaultMode":"acceptEdits"}}');
+    const evidence = {
+      claudeConfigDir: join(root, 'config'),
+      managedRoot: join(root, 'managed'),
+      claudeJsonPath: join(root, 'claude.json'),
+    };
+    expect(
+      resolveWorkerPermission({
+        agentType: 'claude',
+        role: 'executor',
+        env: { OMC_TEAM_WORKER_PERMISSIONS: 'probe' },
+        cwd,
+        evidence,
+      }).profile,
+    ).toBe('probe');
+  });
+});
