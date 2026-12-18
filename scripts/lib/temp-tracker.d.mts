@@ -64,3 +64,15 @@ export declare function sweepTempCleanup(options: {
 }): { deleted: string[]; candidates: string[] };
 
 export declare function forgetTempPath(options: { stateDir: string; filePath: string }): number;
+
+export declare function listDeepCandidates(options: { stateDir: string; tmpRoot?: string; now?: Date }): {
+  dirs: string[];
+  files: string[];
+};
+
+export declare function deleteDeepCandidates(options: {
+  stateDir: string;
+  dirs: string[];
+  files: string[];
+  now?: Date;
+}): string[];

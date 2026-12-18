@@ -18,6 +18,7 @@ import {
   readFileSync,
   realpathSync,
   renameSync,
+  rmSync,
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
@@ -319,4 +320,106 @@ export function forgetTempPath({ stateDir, filePath }) {
     writeTempTracked(file, { endedAt: data.endedAt, entries });
   }
   return removed;
+}
+
+// Directories OMC creates directly under os.tmpdir(), with the place that creates each:
+// omc-jev-: scripts/lib/jev-shadow.mjs:530
+// omc-ask-: scripts/run-provider-advisor.js:299
+// provider-advisor-: scripts/provider/provider-advisor.cjs:340
+export const TEMP_DEEP_DIR_PREFIXES = ['omc-jev-', 'omc-ask-', 'provider-advisor-'];
+export const TEMP_DEEP_MAX_DIR_AGE_MS = 24 * 60 * 60 * 1000;
+export const TEMP_DEEP_LARGE_BYTES = 500 * 1024 * 1024;
+
+function isLargeFile(path) {
+  try {
+    const stat = lstatSync(path);
+    return stat.isFile() && stat.size > TEMP_DEEP_LARGE_BYTES;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Candidates for `omc tmp deep`: directories directly under tmpRoot with an OMC prefix that are plain directories owned
+ * by the current user, last modified more than 24 hours ago; and tracked regular files above TEMP_DEEP_LARGE_BYTES.
+ *
+ * @returns {{ dirs: string[], files: string[] }}
+ */
+export function listDeepCandidates({ stateDir, tmpRoot = tmpdir(), now = new Date() }) {
+  const uid = typeof process.getuid === 'function' ? process.getuid() : null;
+  let names = [];
+  try {
+    names = readdirSync(tmpRoot);
+  } catch {
+    // No temp root, no directories to list.
+  }
+  const dirs = [];
+  for (const name of names) {
+    if (!TEMP_DEEP_DIR_PREFIXES.some((prefix) => name.startsWith(prefix))) continue;
+    const path = join(tmpRoot, name);
+    let stat;
+    try {
+      stat = lstatSync(path);
+    } catch {
+      continue;
+    }
+    if (!stat.isDirectory() || (uid !== null && stat.uid !== uid)) continue;
+    if (now.getTime() - stat.mtimeMs <= TEMP_DEEP_MAX_DIR_AGE_MS) continue;
+    dirs.push(path);
+  }
+  const files = [...new Set(listTempTracked(stateDir).map((entry) => entry.path).filter(isLargeFile))];
+  return { dirs, files };
+}
+
+/**
+ * Deletes what listDeepCandidates found. Each tracked file is checked again (inode, path, size) before it is unlinked;
+ * a row that no longer matches is dropped without deleting. Every decision is appended to the cleanup log.
+ *
+ * @returns {string[]} deleted paths
+ */
+export function deleteDeepCandidates({ stateDir, dirs, files, now = new Date() }) {
+  const deleted = [];
+  for (const dir of dirs) {
+    try {
+      if (!lstatSync(dir).isDirectory()) continue;
+      rmSync(dir, { recursive: true, force: true });
+      appendLog(stateDir, now, 'DELETED', dir, 'deep=dir');
+      deleted.push(dir);
+    } catch (error) {
+      appendLog(stateDir, now, 'ERROR', dir, `rm: ${error?.code ?? 'failed'}`);
+    }
+  }
+  const large = new Set(files);
+  for (const file of listSessionFiles(stateDir)) {
+    const data = readTempTracked(file);
+    const keep = [];
+    let changed = false;
+    for (const entry of data.entries) {
+      if (!large.has(entry.path)) {
+        keep.push(entry);
+        continue;
+      }
+      const reason = dropReason(entry);
+      if (reason !== null) {
+        appendLog(stateDir, now, 'DROPPED', entry.path, reason);
+        changed = true;
+        continue;
+      }
+      if (!isLargeFile(entry.path)) {
+        keep.push(entry);
+        continue;
+      }
+      try {
+        unlinkSync(entry.path);
+        appendLog(stateDir, now, 'DELETED', entry.path, 'deep=file');
+        deleted.push(entry.path);
+        changed = true;
+      } catch (error) {
+        appendLog(stateDir, now, 'ERROR', entry.path, `unlink: ${error?.code ?? 'failed'}`);
+        keep.push(entry);
+      }
+    }
+    if (changed) writeTempTracked(file, { endedAt: data.endedAt, entries: keep });
+  }
+  return deleted;
 }

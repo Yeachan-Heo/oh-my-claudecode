@@ -1,22 +1,25 @@
 /**
  * `omc tmp` — inspect and clean the temp files tracked under OMC_TEMP_CLEANUP (scripts/lib/temp-tracker.mjs),
- * and track a file by hand.
+ * track a file by hand, and delete stale OMC temp directories with `deep`.
  */
 import { join, resolve } from 'node:path';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
 import {
+  deleteDeepCandidates,
   forgetTempPath,
+  listDeepCandidates,
   listTempTracked,
   recordTempFile,
   sweepTempCleanup,
 } from '../../../scripts/lib/temp-tracker.mjs';
 
-export type TmpAction = 'status' | 'dry-run' | 'clean' | 'forget' | 'track';
+export type TmpAction = 'status' | 'dry-run' | 'clean' | 'forget' | 'track' | 'deep';
 
 export interface TmpCommandOptions {
   cwd: string;
   filePath?: string;
   category?: string;
+  yes?: boolean;
 }
 
 export interface TmpResult {
@@ -76,6 +79,17 @@ export function runTmpCommand(action: TmpAction, options: TmpCommandOptions): Tm
       });
       if (!result.ok) return done(`Refused by rule ${result.rule}: ${path}`, 1);
       return done(result.added ? `Tracked ${result.path} as ${options.category}.` : `Already tracked: ${result.path}`);
+    }
+    case 'deep': {
+      const candidates = listDeepCandidates({ stateDir });
+      const items = [...candidates.dirs, ...candidates.files];
+      if (items.length === 0) return done('Nothing to delete.');
+      if (!options.yes) {
+        return done(`Would delete ${items.length} item(s); run with --yes to delete:\n${formatPaths(items)}`, 1);
+      }
+      const deleted = deleteDeepCandidates({ stateDir, ...candidates });
+      if (deleted.length === 0) return done('Nothing deleted; see temp-cleanup.log.', 1);
+      return done(`Deleted ${deleted.length} item(s):\n${formatPaths(deleted)}`);
     }
   }
 }

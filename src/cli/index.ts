@@ -1323,6 +1323,14 @@ tmpCmd
     printTmpResult(runTmpCommand('track', { cwd: process.cwd(), filePath, category }));
   });
 
+tmpCmd
+  .command('deep')
+  .description('Delete stale OMC temp dirs and tracked files over 500 MB; lists them only (exit 1) without --yes')
+  .option('--yes', 'delete the listed items')
+  .action((options: { yes?: boolean }) => {
+    printTmpResult(runTmpCommand('deep', { cwd: process.cwd(), yes: options.yes }));
+  });
+
 /**
  * Doctor command - Diagnostic tools
  */
