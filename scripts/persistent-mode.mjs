@@ -1202,6 +1202,36 @@ function stopProgressEnabled() {
   return String(process.env.OMC_JEV_STOP_PROGRESS ?? "").trim() === "1";
 }
 
+// OMC_JEV_STOP_BACKGROUND_WAIT=1 (inside the OMC_JEV_STOP_PROGRESS=1 branch): a Stop while the session waits on its own
+// background work is released without spending the block counter. Any other value leaves the progress branch unchanged.
+function stopBackgroundWaitEnabled() {
+  return String(process.env.OMC_JEV_STOP_BACKGROUND_WAIT ?? "").trim() === "1";
+}
+
+// OMC_JEV_STOP_CONTEXT_OUTPUT=1: the ultragoal Stop block carries its text in hookSpecificOutput.additionalContext
+// instead of reason. Any other value keeps reason.
+function stopContextOutputEnabled() {
+  return String(process.env.OMC_JEV_STOP_CONTEXT_OUTPUT ?? "").trim() === "1";
+}
+
+function nonEmptyWait(value) {
+  if (Array.isArray(value)) return value.length > 0;
+  if (value && typeof value === "object") return Object.keys(value).length > 0;
+  return typeof value === "number" && value > 0;
+}
+
+// The Stop payload waits on background work when background_tasks or session_crons is a non-empty array, a non-empty
+// object or a positive count.
+function waitsOnBackgroundWork(data) {
+  return nonEmptyWait(data?.background_tasks) || nonEmptyWait(data?.session_crons);
+}
+
+// The ultragoal Stop block output: reason by default, additionalContext with OMC_JEV_STOP_CONTEXT_OUTPUT=1.
+function stopBlockOutput(reason) {
+  if (stopContextOutputEnabled()) return { decision: "block", hookSpecificOutput: { hookEventName: "Stop", additionalContext: reason } };
+  return { decision: "block", reason };
+}
+
 // With OMC_JEV_STOP_PROGRESS=1 the Stop rows go to denials.jsonl in the Jev log directory (the writer never throws): a
 // release row and an end row for the ultragoal release at the progress threshold, at the reinforcement ceiling and on the
 // acknowledged blocked exit. The other releases of the Stop write no row.
@@ -2328,6 +2358,14 @@ async function main() {
           const maxReinforcements = ultragoal.state.max_reinforcements || 50;
           const progressState = readStopProgressState(ultragoal.state);
 
+          // Waiting on the session's own background work is neither done nor a counted block: the Stop is released
+          // and the block counter and the progress state are left as they are.
+          if (stopBackgroundWaitEnabled() && waitsOnBackgroundWork(data)) {
+            writeStopReleaseRow({ action: "stop-background-wait", totalBlocks: progressState.totalBlocks }, sessionId, stateDir, maxReinforcements);
+            emit({ continue: true, suppressOutput: true, systemMessage: "[ULTRAGOAL] Stop released: the session waits on its own background work (background_tasks/session_crons); the block counter is not spent." });
+            return;
+          }
+
           // The acknowledged blocked exit: the agent declared itself blocked
           // in the final message, the counter is not spent and the state is
           // not rewritten on this path.
@@ -2368,7 +2406,7 @@ async function main() {
                 return;
               }
               writeJsonFile(ultragoal.path, ultragoal.state);
-              emit({ decision: "block", reason: `[ULTRAGOAL: BLOCKED] ${blocksAfter} Stop blocks without progress (progress condition: work-state hash and the calls between blocks, threshold ${MAX_BLOCKS_WITHOUT_PROGRESS + 1}). End the turn with a line \`BLOCKED: <reason, at least 20 characters>\`; do not continue the loop.` });
+              emit(stopBlockOutput(`[ULTRAGOAL: BLOCKED] ${blocksAfter} Stop blocks without progress (progress condition: work-state hash and the calls between blocks, threshold ${MAX_BLOCKS_WITHOUT_PROGRESS + 1}). End the turn with a line \`BLOCKED: <reason, at least 20 characters>\`; do not continue the loop.`));
               return;
             }
             writeStopReleaseRow({ action: "stop-progress-release", blocksWithoutProgress: blocksAfter, totalBlocks: totalBlocksAfter, reasonCode: "timeout" }, sessionId, stateDir, maxReinforcements);
@@ -2405,7 +2443,7 @@ async function main() {
             reason = errorGuidance + reason;
           }
 
-          emit({ decision: "block", reason });
+          emit(stopBlockOutput(reason));
           return;
         }
         const newCount = (ultragoal.state.reinforcement_count || 0) + 1;
@@ -2439,7 +2477,7 @@ async function main() {
           reason = errorGuidance + reason;
         }
 
-        emit({ decision: "block", reason });
+        emit(stopBlockOutput(reason));
         return;
       }
     }
