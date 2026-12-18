@@ -5,7 +5,6 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { ageVersions, backupDir, codeOf, commands, digitVersions, makeCache, movedAside, PLUGIN_ID, runCommand, scriptSection, scriptText, writeRegistry } from './helpers/omc-doctor-cache-fixture.js';
 import { step1 } from './helpers/omc-doctor-step1.js';
-// @ts-expect-error Standalone hook runtime source is intentionally JavaScript-only.
 import { publishCacheOccupancy } from '../../scripts/lib/cache-occupancy.mjs';
 import { ownHost } from './helpers/omc-doctor-occupancy-fixture.js';
 

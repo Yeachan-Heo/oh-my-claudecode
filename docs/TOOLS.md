@@ -900,6 +900,14 @@ The text of a session keeps user and assistant text and one `[tool] Name: argume
 
 ---
 
+## Telegram
+
+Opt-in group `telegram`. It uses the Telegram notification settings (`OMC_TELEGRAM_BOT_TOKEN`, `OMC_TELEGRAM_CHAT_ID`), and the tool is not registered without them.
+
+#### `telegram_send_file`
+
+Sends a project file to the Telegram chat as a document, without compression. Images are sent as documents too. The path must lie inside the project; files under `.git`, `.omc` and `.claude`, `.env*` files, `*.pem` and `id_rsa*` are refused. Files over 50 MiB are refused. The bot token never appears in the result.
+
 ## Disabling Tool Groups
 
 Set `OMC_DISABLE_TOOLS` to a comma-separated list of group names to hide those tools from the standalone MCP server and from the in-process server (`omcToolsServer`, `createOmcSession()`) when the server starts. Names are case-insensitive; unknown names are ignored.

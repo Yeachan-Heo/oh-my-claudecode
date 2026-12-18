@@ -1,3 +1,4 @@
+/* global process */
 // Shared agent pool for the Jev hooks (opt-in): a machine-wide ceiling on the number of
 // agents, enforced with hard refusals of Agent/Task calls in PreToolUse, with a reservation per
 // allowed call (the reserveSubagentSpawn pattern). A ceiling on the number of main sessions is
@@ -361,6 +362,30 @@ export const refusalText = (occupied, limit) =>
   `Agent pool is full (${occupied}/${limit}). Do not delegate further: do the work yourself with the tools you have. A slot frees up when the running agents finish.`;
 
 /**
+ * Read the rows of `claude agents --json` (the reader behind the session counter and the session coordinator).
+ * The three supported shapes: a top-level array, or an object with an `agents` or a `sessions` array. The rows are returned
+ * as the host wrote them. A missing command, a non-zero exit, a non-JSON output or an unknown shape is a read error ({error}).
+ * `argv` is the command split into its arguments (default: `claude agents --json`).
+ */
+export function readClaudeAgents({ argv = ['claude', 'agents', '--json'], env = process.env } = {}) {
+  let result;
+  try {
+    result = spawnSync(argv[0], argv.slice(1), { encoding: 'utf8', timeout: 10_000, env });
+  } catch (error) {
+    return { error: `command: ${String(error?.code || error?.message || error).slice(0, 80)}` };
+  }
+  if (result.error) return { error: `command: ${String(result.error.code || result.error.message).slice(0, 80)}` };
+  if (result.status !== 0) return { error: `exit ${result.status}` };
+  try {
+    const data = JSON.parse(result.stdout);
+    const agents = Array.isArray(data) ? data : data && typeof data === 'object' ? [data.agents, data.sessions].find(Array.isArray) : undefined;
+    return agents ? { agents } : { error: 'unknown output format' };
+  } catch {
+    return { error: 'not JSON' };
+  }
+}
+
+/**
  * Count the main sessions: the output of the counter command (OMC_JEV_POOL_SESSION_COUNTER, default
  * `claude agents --json`, which lists interactive and background sessions but no subagents).
  * Processes started as `claude -p` or `--print` do not count as sessions; they belong to the agent
@@ -372,36 +397,19 @@ export const refusalText = (occupied, limit) =>
  */
 export function countSessions({ env = process.env, readCmdline = readFileSync } = {}) {
   const command = String(env?.OMC_JEV_POOL_SESSION_COUNTER ?? 'claude agents --json').trim() || 'claude agents --json';
-  const parts = command.split(/\s+/);
-  let result;
-  try {
-    result = spawnSync(parts[0], parts.slice(1), { encoding: 'utf8', timeout: 10_000, env });
-  } catch (error) {
-    return { error: `command: ${String(error?.code || error?.message || error).slice(0, 80)}` };
+  const read = readClaudeAgents({ argv: command.split(/\s+/), env });
+  if (read.error) return { error: read.error };
+  let sessions = 0;
+  for (const item of read.agents) {
+    const pid = item && typeof item === 'object' ? item.pid : undefined;
+    if (!(typeof pid === 'number' && Number.isInteger(pid) && pid > 0)) { sessions += 1; continue; } // no pid: counts
+    let cmdline;
+    try { cmdline = readCmdline(`/proc/${pid}/cmdline`, 'utf8'); } catch { sessions += 1; continue; } // unreadable: counts
+    const args = String(cmdline).split('\0');
+    if (args.includes('-p') || args.includes('--print')) continue; // headless `claude -p`: the agent pool, not sessions
+    sessions += 1;
   }
-  if (result.error) return { error: `command: ${String(result.error.code || result.error.message).slice(0, 80)}` };
-  if (result.status !== 0) return { error: `exit ${result.status}` };
-  try {
-    const data = JSON.parse(result.stdout);
-    // The three supported shapes: a top-level array, or an object with an `agents` or a `sessions` array; one counting rule for all.
-    const positions = Array.isArray(data) ? data : data && typeof data === 'object' ? [data.agents, data.sessions].find(Array.isArray) : undefined;
-    if (positions) {
-      let sessions = 0;
-      for (const item of positions) {
-        const pid = item && typeof item === 'object' ? item.pid : undefined;
-        if (!(typeof pid === 'number' && Number.isInteger(pid) && pid > 0)) { sessions += 1; continue; } // no pid: counts
-        let cmdline;
-        try { cmdline = readCmdline(`/proc/${pid}/cmdline`, 'utf8'); } catch { sessions += 1; continue; } // unreadable: counts
-        const args = String(cmdline).split('\0');
-        if (args.includes('-p') || args.includes('--print')) continue; // headless `claude -p`: the agent pool, not sessions
-        sessions += 1;
-      }
-      return { sessions };
-    }
-    return { error: 'unknown output format' };
-  } catch {
-    return { error: 'not JSON' };
-  }
+  return { sessions };
 }
 
 /**

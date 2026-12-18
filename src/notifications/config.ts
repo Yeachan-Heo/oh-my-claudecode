@@ -8,6 +8,8 @@
 import { readFileSync, existsSync } from "fs";
 import { join } from "path";
 import { getClaudeConfigDir } from "../utils/config-dir.js";
+import { parseReplyRoutes } from "./inbound-router.js";
+import { parseXReplyConfig } from "./x-poll.js";
 import type {
   NotificationConfig,
   NotificationEvent,
@@ -911,6 +913,9 @@ export function getReplyConfig(): import("./types.js").ReplyConfig | null {
     replyRaw?.authorizedSlackUserIds,
   );
 
+  // Routes are validated here, so a route without allowFrom fails when the config is read, not on first message.
+  const routes = parseReplyRoutes(replyRaw?.routes);
+
   return {
     enabled: true,
     pollIntervalMs:
@@ -925,5 +930,7 @@ export function getReplyConfig(): import("./types.js").ReplyConfig | null {
     includePrefix: process.env.OMC_REPLY_INCLUDE_PREFIX !== "false" && (replyRaw?.includePrefix !== false),
     authorizedDiscordUserIds,
     authorizedSlackUserIds,
+    routes,
+    x: parseXReplyConfig(replyRaw?.x),
   };
 }
