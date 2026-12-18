@@ -2,7 +2,7 @@ import { execFileSync } from 'child_process';
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { buildAllTools, buildListToolsResponse, builtinToolNames } from '../../mcp/tool-registry.js';
 import { configureCustomTools, reloadCustomTools } from '../custom/state.js';
 
@@ -206,3 +206,50 @@ function processesMatching(marker: string): string[] {
     return []; // pgrep exits 1 when nothing matches
   }
 }
+
+describe('custom tools: reload', () => {
+  it('loads a file added after start and notifies the host once', async () => {
+    writeModule(toolsDir, 'echo_upper.mjs', ECHO_UPPER);
+    const onChange = vi.fn();
+    configureCustomTools({
+      env: { OMC_CUSTOM_TOOLS_PATHS: toolsDir },
+      cwd: root,
+      reserved: builtinToolNames(),
+      log: (line) => logs.push(line),
+      onChange,
+    });
+    await reloadCustomTools();
+    expect(onChange).not.toHaveBeenCalled();
+
+    writeModule(toolsDir, 'second_tool.mjs', ECHO_UPPER.replace('echo_upper', 'second_tool'));
+    const env = { OMC_ENABLE_TOOLS: 'custom' };
+    const reload = buildAllTools(env).find((tool) => tool.name === 'custom_tools_reload');
+    expect(reload?.annotations).toMatchObject({ destructiveHint: false });
+
+    const result = await reload!.handler({});
+    expect(result.isError).toBeFalsy();
+    expect(result.content[0].text).toContain('second_tool');
+    expect(onChange).toHaveBeenCalledTimes(1);
+    expect(listedTools(env).map((tool) => tool.name)).toEqual(expect.arrayContaining(['echo_upper', 'second_tool']));
+  });
+
+  it('drops a tool whose file was removed on reload', async () => {
+    writeModule(toolsDir, 'echo_upper.mjs', ECHO_UPPER);
+    await load({ OMC_ENABLE_TOOLS: 'custom' });
+    expect(listedTools({ OMC_ENABLE_TOOLS: 'custom' }).map((tool) => tool.name)).toContain('echo_upper');
+
+    rmSync(join(toolsDir, 'echo_upper.mjs'));
+    await reloadCustomTools();
+    expect(listedTools({ OMC_ENABLE_TOOLS: 'custom' }).map((tool) => tool.name)).not.toContain('echo_upper');
+  });
+
+  it('keeps the reload tool reserved, so a custom tool cannot take its name', async () => {
+    writeModule(
+      toolsDir,
+      'reload_clash.mjs',
+      ECHO_UPPER.replace('echo_upper', 'custom_tools_reload'),
+    );
+    await load({ OMC_ENABLE_TOOLS: 'custom' });
+    expect(logs.join('\n')).toContain('rejected: name collides with built-in');
+  });
+});
