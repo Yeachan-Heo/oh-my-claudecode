@@ -17,6 +17,12 @@ export const BUILTIN_PLATFORM_ADAPTERS: readonly PlatformAdapter[] = [
 =======
 import { googleChatAdapter } from "./google-chat.js";
 import { ntfyAdapter } from "./ntfy.js";
+import { raftAdapter } from "./raft.js";
 
-export const BUILTIN_PLATFORM_ADAPTERS: readonly PlatformAdapter[] = [ntfyAdapter, googleChatAdapter];
->>>>>>> fork/r3/e25a-07-11
+
+
+export const BUILTIN_PLATFORM_ADAPTERS: readonly PlatformAdapter[] = [
+  ntfyAdapter,
+  googleChatAdapter,
+  raftAdapter,
+];
