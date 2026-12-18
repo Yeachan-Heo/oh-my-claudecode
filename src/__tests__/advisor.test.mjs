@@ -5,6 +5,8 @@
  */
 
 import { describe, it, expect } from 'vitest';
+import { Buffer } from 'node:buffer';
+import { setTimeout as delay } from 'node:timers/promises';
 import { execFileSync, spawnSync } from 'child_process';
 import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
@@ -112,7 +114,7 @@ async function waitFor(check, what, timeout = 90000) {
   while (Date.now() < end) {
     const value = check();
     if (value) return value;
-    await new Promise((resolve) => setTimeout(resolve, 200));
+    await delay(200);
   }
   throw new Error(`timed out waiting for ${what}`);
 }
@@ -164,7 +166,7 @@ describe('advisor trigger', () => {
     await waitForRuns(f, 1);
     expect(runArgs(f)).toHaveLength(1);
     postTool(f, env);
-    await new Promise((resolve) => setTimeout(resolve, 2000));
+    await delay(2000);
     expect(runArgs(f)).toHaveLength(1);
   }, 300000);
 
@@ -209,7 +211,7 @@ describe('advisor trigger', () => {
     const env = hookEnv(f);
     delete env.OMC_ADVISOR;
     for (let call = 0; call < 3; call += 1) postTool(f, env);
-    await new Promise((resolve) => setTimeout(resolve, 1000));
+    await delay(1000);
     expect(existsSync(f.advisorDir)).toBe(false);
     expect(runArgs(f)).toHaveLength(0);
   }, 120000);
@@ -250,7 +252,7 @@ describe('advisor notes', () => {
     expect(readState(f).lastError).not.toBeNull();
     const next = postTool(f, hookEnv(f));
     expect(context(next)).not.toContain('[ADVISOR');
-    await new Promise((resolve) => setTimeout(resolve, 1000));
+    await delay(1000);
     expect(runArgs(f)).toHaveLength(1);
   }, 300000);
 });
