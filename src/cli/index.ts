@@ -55,6 +55,7 @@ import { capabilitiesCheckCommand, capabilitiesLockCommand } from './commands/ca
 import { sessionSearchCommand } from './commands/session-search.js';
 import { sessionFrictionReportCommand } from './commands/session-friction-report.js';
 import { sessionTimelineCommand } from './commands/session-timeline.js';
+import { sessionTurnsCommand } from './commands/session-turns.js';
 import { qualityGatesListCommand } from './commands/quality-gates.js';
 import { teamCommand } from './commands/team.js';
 import { ralphthonCommand } from './commands/ralphthon.js';
@@ -1243,6 +1244,22 @@ sessionCmd
   .option('--json', 'Output events as JSON')
   .action(async (id: string, options) => {
     const code = await sessionTimelineCommand(id, {
+      project: options.project,
+      subagents: options.subagents,
+      json: options.json,
+      workingDirectory: process.cwd(),
+    });
+    if (code !== 0) process.exit(code);
+  });
+
+sessionCmd
+  .command('turns <id>')
+  .description('Summarize one line per user turn: tool calls and response characters')
+  .option('--project <scope>', 'Project scope: current (default) or all')
+  .option('--no-subagents', 'Leave out subagent transcripts')
+  .option('--json', 'Output turns as JSON')
+  .action(async (id: string, options) => {
+    const code = await sessionTurnsCommand(id, {
       project: options.project,
       subagents: options.subagents,
       json: options.json,
