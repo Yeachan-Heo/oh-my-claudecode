@@ -162,14 +162,14 @@ describe('auto memory pipeline: model call and files', () => {
     const box = sandbox();
     writeSession(box, box.project, 'first', { idleMs: 20 * HOUR });
     writeSession(box, box.project, 'second', { idleMs: 25 * HOUR });
-    const lines = Array.from({ length: 40 }, (_, i) => `L${String(i).padStart(2, '0')} ${'x'.repeat(55)}`);
+    const lines = Array.from({ length: 40 }, (_, i) => `L${String(i).padStart(2, '0')} ${'word '.repeat(10).trimEnd()}`);
     const result = rebuild(box, box.project, [], { FAKE_SUMMARY: lines.join('\n') });
     expect(result.status).toBe(0);
     const dir = storeOf(box, box.project);
     const summary = readFileSync(join(dir, 'memory_summary.md'), 'utf8');
     expect(summary.length).toBeLessThanOrEqual(1500);
     expect(summary.length).toBeGreaterThan(1000);
-    expect(summary.split('\n').every((line) => line.length === 59)).toBe(true);
+    expect(summary.split('\n').every((line) => line.length === 53)).toBe(true);
     const index = readFileSync(join(dir, 'MEMORY.md'), 'utf8');
     expect(index).toContain('first');
     expect(index).toContain('second');
