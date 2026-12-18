@@ -8,6 +8,7 @@ import {
   startBackground,
   stopBackground,
 } from '../../features/event-watch/daemon.js';
+import { readEventWatchConfig } from '../../features/event-watch/config.js';
 import { gitStateFile } from '../../features/event-watch/paths.js';
 import type { WatchOptions } from '../../features/event-watch/loop.js';
 
@@ -68,11 +69,17 @@ function parseWatchOptions(options: EventWatchOptions): WatchOptions | string {
   const minutes = Number(options.staleMin);
   if (!Number.isFinite(minutes) || minutes <= 0) return '--stale-min must be a positive number of minutes';
   if (options.gh !== undefined && !GH_SLUG.test(options.gh)) return '--gh must be owner/repo';
+  let keywords: string[];
+  try {
+    keywords = readEventWatchConfig().tmuxKeywords;
+  } catch (error) {
+    return `invalid eventWatch settings in .omc-config.json: ${error instanceof Error ? error.message : String(error)}`;
+  }
   return {
     gitRepos: options.git.length > 0 ? options.git : [process.cwd()],
     intervalMs: seconds * 1000,
     staleMs: minutes * 60_000,
-    keywords: [],
+    keywords,
   };
 }
 

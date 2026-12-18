@@ -2,12 +2,13 @@ import { resolve } from 'node:path';
 import { emitWatchEvent, type NotifyLike } from './emit.js';
 import { observeGitRepos } from './git.js';
 import { gitStateFile } from './paths.js';
+import { createTmuxState, observeTmuxPanes, sampleTmuxPanes, type PaneSample } from './tmux.js';
 import { FatalWatchError, type WatchEvent } from './types.js';
 
 export interface WatchOptions {
   /** Repositories polled for new commits and branch changes. */
   gitRepos: readonly string[];
-  /** Polling interval of the git observer. */
+  /** Polling interval of the git and tmux observers. */
   intervalMs: number;
   /** A tmux pane whose tail is unchanged this long is reported as tmux-stale. */
   staleMs: number;
@@ -18,6 +19,8 @@ export interface WatchOptions {
 export interface WatchDeps {
   /** Notification sink; defaults to the real `notify`. */
   notify?: NotifyLike;
+  /** Pane sampler; defaults to the tmux server. Returns null when tmux is not available. */
+  panes?: () => PaneSample[] | null;
   /** Diagnostic lines for failed collector runs. */
   log?: (line: string) => void;
 }
@@ -32,7 +35,7 @@ interface Collector {
   name: string;
   everyMs: number;
   nextDueMs: number;
-  run(): Promise<void>;
+  run(nowMs: number): Promise<void>;
 }
 
 /** Builds the watcher. Collectors run in the order they were added, one at a time. */
@@ -52,13 +55,26 @@ export function createWatcher(options: WatchOptions, deps: WatchDeps = {}): Watc
     });
   }
 
+  const tmuxState = createTmuxState();
+  const samplePanes = deps.panes ?? sampleTmuxPanes;
+  collectors.push({
+    name: 'tmux',
+    everyMs: options.intervalMs,
+    nextDueMs: 0,
+    run: async (nowMs) => {
+      const panes = samplePanes();
+      if (panes === null) return;
+      await observeTmuxPanes(tmuxState, panes, nowMs, { staleMs: options.staleMs, keywords: options.keywords }, emit);
+    },
+  });
+
   return {
     async tick(now: number = Date.now()): Promise<void> {
       for (const collector of collectors) {
         if (collector.nextDueMs > now) continue;
         collector.nextDueMs = now + collector.everyMs;
         try {
-          await collector.run();
+          await collector.run(now);
         } catch (error) {
           if (error instanceof FatalWatchError) throw error;
           log(`[event-watch] ${collector.name}: ${error instanceof Error ? error.message : String(error)}`);
