@@ -637,6 +637,10 @@ Probe (plan step E06-01.0): whether the `ask` reaches the user under `bypassPerm
 
 Limits, by design. The guard protects against mistakes, not against the model: a model that runs the CLI can call `off` itself. The careful `ask` goes out before the other PreToolUse guards of this hook (planner, role, Bash intercept, content rules), so those guards do not see a Bash call that gets `ask`. The freeze covers the four write tools only: a `Bash` command can still write outside the directory.
 
+#### Tool Policy Catalog (`pre-tool-enforcer.mjs`, `omc tool-policy`)
+
+Probe: whether the `ask` reaches the user under `bypassPermissions` and under `dontAsk`. Not run yet; it needs a logged-in Claude Code session. `scripts/tool-policy-probe.sh <mode>` starts that session, once per mode, in a scratch project that enables `infra-kubectl-delete`. A question labelled `[plugin:oh-my-claudecode]` keeps the `ask` variant in that mode; a command that runs without a question means the mode shows no prompt, and the policy answers `deny` there. Until the outcome is recorded here, a destructive policy answers `deny` under `bypassPermissions` and `dontAsk`.
+
 #### Generated File Guard (`pre-tool-enforcer.mjs`)
 
 Opt-in guard against editing generated files by hand. With `OMC_GENERATED_FILE_GUARD=1`, a `Write`, `Edit`, `MultiEdit` or `NotebookEdit` call is denied when its target is a generated file. The target is the first non-blank path field of the call (`file_path`, `filePath`, `notebook_path`, `path` or `file`), resolved against the call's `cwd`. A file is generated when its name matches a known generator output (for example `*.pb.go`, `*_pb2.py`, `*.g.dart`, `zz_generated*.go`), or when a comment in its leading header carries a generator marker such as `DO NOT EDIT`, `@generated` or `auto-generated`. The header is the comment lines before the first code line, within the first 1024 bytes and 40 lines; a shebang line does not end it. A marker on a later line, or after code, does not count. A file that is missing or cannot be read is not refused.
