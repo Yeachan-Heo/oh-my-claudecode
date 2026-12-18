@@ -1,0 +1,168 @@
+import { mkdirSync, mkdtempSync, rmSync, existsSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { recordChannelStreamRow } from '../../../scripts/lib/progress-draft.mjs';
+import { ChannelStream, createDaemonChannelStream } from '../channel-stream.js';
+import { telegramDestination, type HttpRequest, type HttpResponse } from '../channel-transports.js';
+
+const SAVED: Record<string, string | undefined> = {};
+const KEYS = ['OMC_CHANNEL_STREAM', 'OMC_HOME', 'OMC_STATE_DIR', 'TMUX_PANE'];
+
+let base: string;
+let proj: string;
+let calls: Array<{ method: string; path: string; body: Record<string, unknown> }>;
+let nextId: number;
+
+/** Telegram Bot API stand-in at the HTTP level: records each call and answers like the API does. */
+const fakeHttp = async (request: HttpRequest): Promise<HttpResponse> => {
+  const body = request.body ? JSON.parse(request.body) as Record<string, unknown> : {};
+  const method = new URL(request.url).pathname.split('/').pop() ?? '';
+  calls.push({ method, path: request.url, body });
+  if (method === 'sendMessage') {
+    nextId += 1;
+    return { status: 200, body: JSON.stringify({ ok: true, result: { message_id: nextId } }) };
+  }
+  return { status: 200, body: JSON.stringify({ ok: true, result: true }) };
+};
+
+const count = (method: string) => calls.filter((call) => call.method === method).length;
+
+beforeEach(() => {
+  for (const key of KEYS) SAVED[key] = process.env[key];
+  base = mkdtempSync(join(tmpdir(), 'channel-stream-'));
+  proj = join(base, 'project');
+  mkdirSync(proj);
+  process.env.OMC_HOME = join(base, 'home');
+  process.env.OMC_STATE_DIR = join(base, 'omc-state');
+  process.env.TMUX_PANE = '%9';
+  process.env.OMC_CHANNEL_STREAM = 'progress';
+  calls = [];
+  nextId = 100;
+});
+
+afterEach(() => {
+  for (const key of KEYS) {
+    if (SAVED[key] === undefined) delete process.env[key];
+    else process.env[key] = SAVED[key];
+  }
+  rmSync(base, { recursive: true, force: true });
+});
+
+const pointerPath = (sid: string) => join(process.env.OMC_HOME as string, 'state', 'channel-stream', `${sid}.json`);
+
+/** One stream over a Telegram destination, with the registration of drafts recorded. */
+function makeStream(registered: unknown[] = []) {
+  return new ChannelStream({
+    flags: new Set(['progress']),
+    destinations: [telegramDestination({ botToken: '123:TOKEN', chatId: '42' }, fakeHttp)],
+    onDraftSent: (platform, messageId, sessionId, tmuxPaneId) => {
+      registered.push({ platform, messageId, sessionId, tmuxPaneId });
+    },
+  });
+}
+
+/** The hook writes a row, then the daemon tick reads it at virtual time `at`. */
+async function feed(stream: ChannelStream, event: string, sid: string, at: number, data: Record<string, unknown> = {}) {
+  recordChannelStreamRow(event, { session_id: sid, cwd: proj, ...data }, proj);
+  await stream.tick(at);
+}
+
+describe('channel stream progress draft over Telegram', () => {
+  it('sends one draft after the first tool row, edits it on change, and deletes it at end', async () => {
+    const registered: unknown[] = [];
+    const stream = makeStream(registered);
+    await feed(stream, 'UserPromptSubmit', 's1', 0, { transcript_path: '/t/s1.jsonl' });
+    for (let i = 1; i <= 8; i += 1) {
+      await feed(stream, 'PostToolUse', 's1', i * 500, { tool_name: 'Bash', tool_input: { command: `cmd ${i}` } });
+    }
+    expect(count('sendMessage')).toBe(1);
+    const send = calls.find((call) => call.method === 'sendMessage');
+    expect(send?.body).toMatchObject({ chat_id: '42', text: 'Bash cmd 1\nBash cmd 2\nBash cmd 3\nBash cmd 4' });
+    expect(count('editMessageText')).toBe(1);
+    expect(calls.find((call) => call.method === 'editMessageText')?.body).toMatchObject({ message_id: 101 });
+
+    await feed(stream, 'Stop', 's1', 4500, { last_assistant_message: 'done' });
+    expect(count('deleteMessage')).toBe(1);
+    expect(calls.find((call) => call.method === 'deleteMessage')?.body).toEqual({ chat_id: '42', message_id: 101 });
+    expect(existsSync(pointerPath('s1'))).toBe(false);
+    expect(registered).toEqual([{ platform: 'telegram', messageId: '101', sessionId: 's1', tmuxPaneId: '%9' }]);
+  });
+
+  it('keeps the draft when the turn ends with an error', async () => {
+    const stream = makeStream();
+    await feed(stream, 'UserPromptSubmit', 's2', 0);
+    await feed(stream, 'PostToolUse', 's2', 500, { tool_name: 'Bash', tool_input: { command: 'ls' } });
+    await feed(stream, 'PostToolUse', 's2', 1000, { tool_name: 'Bash', tool_input: { command: 'ls' } });
+    await feed(stream, 'PostToolUse', 's2', 2000, { tool_name: 'Bash', tool_input: { command: 'ls' } });
+    expect(count('sendMessage')).toBe(1);
+    await feed(stream, 'StopFailure', 's2', 2500, { error: 'rate_limit' });
+    expect(count('deleteMessage')).toBe(0);
+    expect(existsSync(pointerPath('s2'))).toBe(false);
+  });
+
+  it('deletes the draft when the user interrupts the turn', async () => {
+    const stream = makeStream();
+    await feed(stream, 'UserPromptSubmit', 's3', 0);
+    await feed(stream, 'PostToolUse', 's3', 500, { tool_name: 'Bash', tool_input: { command: 'ls' } });
+    await feed(stream, 'PostToolUse', 's3', 2000, { tool_name: 'Bash', tool_input: { command: 'ls' } });
+    await feed(stream, 'Interrupt', 's3', 2500);
+    expect(count('deleteMessage')).toBe(1);
+  });
+
+  it('deletes the draft after twenty seconds without a row', async () => {
+    const stream = makeStream();
+    await feed(stream, 'UserPromptSubmit', 's4', 0);
+    await feed(stream, 'PostToolUse', 's4', 500, { tool_name: 'Bash', tool_input: { command: 'ls' } });
+    await feed(stream, 'PostToolUse', 's4', 2000, { tool_name: 'Bash', tool_input: { command: 'ls' } });
+    await stream.tick(21000);
+    expect(count('deleteMessage')).toBe(0);
+    await stream.tick(22500);
+    expect(count('deleteMessage')).toBe(1);
+  });
+
+  it('ignores a Telegram edit that reports the text as unchanged', async () => {
+    const rejectingHttp = async (request: HttpRequest): Promise<HttpResponse> => {
+      const method = new URL(request.url).pathname.split('/').pop() ?? '';
+      if (method === 'editMessageText') {
+        calls.push({ method, path: request.url, body: JSON.parse(request.body ?? '{}') as Record<string, unknown> });
+        return { status: 400, body: JSON.stringify({ ok: false, description: 'Bad Request: message is not modified' }) };
+      }
+      return fakeHttp(request);
+    };
+    const stream = new ChannelStream({
+      flags: new Set(['progress']),
+      destinations: [telegramDestination({ botToken: '123:TOKEN', chatId: '42' }, rejectingHttp)],
+    });
+    await feed(stream, 'UserPromptSubmit', 's5', 0);
+    await feed(stream, 'PostToolUse', 's5', 500, { tool_name: 'Bash', tool_input: { command: 'ls' } });
+    await feed(stream, 'PostToolUse', 's5', 2000, { tool_name: 'Bash', tool_input: { command: 'ls' } });
+    await feed(stream, 'PostToolUse', 's5', 4000, { tool_name: 'Bash', tool_input: { command: 'pwd' } });
+    await feed(stream, 'Stop', 's5', 4500, { last_assistant_message: 'done' });
+    expect(count('editMessageText')).toBe(1);
+    expect(count('deleteMessage')).toBe(1);
+  });
+});
+
+describe('channel stream switch', () => {
+  it('is not created without the progress, blocks or typing flag', () => {
+    expect(createDaemonChannelStream({ telegramBotToken: '123:TOKEN', telegramChatId: '42' }, {})).toBeNull();
+  });
+
+  it('is not created without a configured chat', () => {
+    expect(createDaemonChannelStream({}, { OMC_CHANNEL_STREAM: 'progress' })).toBeNull();
+  });
+
+  it('is created for a configured Telegram chat with the flag set', () => {
+    expect(createDaemonChannelStream({ telegramBotToken: '123:TOKEN', telegramChatId: '42' }, { OMC_CHANNEL_STREAM: 'progress' })).not.toBeNull();
+  });
+
+  it('writes no rows and sends nothing while the switch is off', async () => {
+    delete process.env.OMC_CHANNEL_STREAM;
+    const stream = makeStream();
+    expect(recordChannelStreamRow('UserPromptSubmit', { session_id: 's6', cwd: proj }, proj)).toBe(false);
+    await stream.tick(0);
+    expect(calls).toHaveLength(0);
+    expect(existsSync(pointerPath('s6'))).toBe(false);
+  });
+});
