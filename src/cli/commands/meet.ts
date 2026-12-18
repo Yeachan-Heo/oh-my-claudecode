@@ -3,11 +3,15 @@
  * notes every few minutes (an isolated `claude -p` run per pass). Errors go to stderr with exit code 1.
  */
 
+import { join } from 'path';
 import type { Command } from 'commander';
+import { openProfilePage } from '../../meetings/browser.js';
+import { joinAsGuest } from '../../meetings/guest-join.js';
 import {
   appendUtterance,
   isEnded,
   markEnded,
+  meetingsDir,
   notesPath,
   readUtterances,
   runTranscriptLoop,
@@ -85,6 +89,28 @@ export function registerMeetCommand(program: Command): void {
         requireEnabled();
         console.log(`lines: ${readUtterances(id).length}`);
         console.log(`ended: ${isEnded(id) ? 'yes' : 'no'}`);
+      }),
+    );
+
+  meet
+    .command('join <provider> <url>')
+    .description('Join a Teams or Zoom meeting as a guest in the browser profile; the browser stays open in the meeting')
+    .requiredOption('--name <name>', 'the guest name shown in the meeting')
+    .option('--mic <mode>', 'microphone when joining: on or off', 'off')
+    .action((provider: string, url: string, options: { name: string; mic: string }) =>
+      runAction(async () => {
+        requireEnabled();
+        if (provider !== 'teams' && provider !== 'zoom') throw new Error(`provider must be teams or zoom, got "${provider}"`);
+        if (!/^https:\/\//.test(url)) throw new Error('meeting url must start with https://');
+        if (options.mic !== 'on' && options.mic !== 'off') throw new Error(`--mic must be on or off, got "${options.mic}"`);
+        const page = await openProfilePage(join(meetingsDir(), 'browser-profile', provider));
+        try {
+          const result = await joinAsGuest(page, provider, { url, name: options.name, mic: options.mic });
+          console.log(JSON.stringify(result));
+        } catch (error) {
+          await page.close();
+          throw error;
+        }
       }),
     );
 }
