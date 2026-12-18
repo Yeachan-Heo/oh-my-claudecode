@@ -30,10 +30,11 @@ function openEscalations(file) {
   if (!existsSync(file)) return [];
   const parsed = JSON.parse(readFileSync(file, 'utf8'));
   const list = Array.isArray(parsed?.escalations) ? parsed.escalations : [];
-  return list.filter((entry) => entry && typeof entry.id === 'string' && !entry.closed_at && SEVERITY_ORDER.includes(entry.severity));
+  // Open means not closed and not acknowledged: an acknowledged entry is no longer waiting for the user.
+  return list.filter((entry) => entry && typeof entry.id === 'string' && !entry.closed_at && !entry.acked_at && SEVERITY_ORDER.includes(entry.severity));
 }
 
-// The block for the open (not closed) entries, grouped by severity, HIGH before MEDIUM. Null when none is open.
+// The block for the open entries, grouped by severity, HIGH before MEDIUM. Null when none is open.
 // Rows that do not fit the limit are replaced by one line that says how many more there are.
 export function escalationBlock(file) {
   const open = openEscalations(file);
@@ -42,9 +43,9 @@ export function escalationBlock(file) {
     || String(a.created_at).localeCompare(String(b.created_at)));
   const rows = sorted.map((entry) => ({
     severity: entry.severity,
-    text: `- ${oneLine(entry.id, 64)} ${oneLine(entry.message, MESSAGE_CHARS)} (source: ${oneLine(entry.source, SOURCE_CHARS)})${entry.acked_at ? ' [acked]' : ''}`,
+    text: `- ${oneLine(entry.id, 64)} ${oneLine(entry.message, MESSAGE_CHARS)} (source: ${oneLine(entry.source, SOURCE_CHARS)})`,
   }));
-  const head = `Open escalations: ${open.length}. Acknowledge with: omc escalate ack ID`;
+  const head = `Unacknowledged escalations: ${open.length}. Acknowledge with: omc escalate ack ID`;
   const render = (count) => {
     const lines = [];
     let current = null;
@@ -86,7 +87,7 @@ function reescalateInBackground(file) {
   }
 }
 
-// The SessionStart step: the block for the open escalations (null when none), and the stale re-escalation started.
+// The block for the open escalations (null when none), and the stale re-escalation started in the background.
 export function escalationStartContext({ stateRoot }) {
   const file = escalationStorePathFor(stateRoot);
   if (!existsSync(file)) return null;
