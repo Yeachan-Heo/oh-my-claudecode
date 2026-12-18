@@ -37,6 +37,8 @@ export interface InvokePolicy {
   disableEnv?: string;
   /** Names from OMC_TOOLS_HTTP_ALLOW. */
   allow: ReadonlySet<string>;
+  /** Stored results for repeated idempotency keys; without it a key does not replay. */
+  replays?: ReplayCache;
 }
 
 export type InvokeOutcome =
@@ -49,6 +51,60 @@ export const TOOLS_HTTP_MIN_TOKEN_LENGTH = 24;
 export const TOOLS_HTTP_MAX_BODY_BYTES = 1024 * 1024;
 const INVOKE_PATH = '/tools/invoke';
 const LOOPBACK_HOSTS: ReadonlySet<string> = new Set(['127.0.0.1', 'localhost', '[::1]']);
+/** Failed token attempts allowed in a sliding minute; while the limit is reached every request answers 429. */
+const AUTH_FAILURE_LIMIT = 10;
+const AUTH_FAILURE_WINDOW_MS = 60_000;
+/** A stored result replays for an idempotent tool for this long. */
+export const IDEMPOTENCY_TTL_MS = 5 * 60_000;
+
+export interface ReplayCache {
+  get(key: string): ToolResult | undefined;
+  set(key: string, result: ToolResult): void;
+}
+
+/** Results by key, kept for IDEMPOTENCY_TTL_MS. Expired entries are dropped when a new one is stored. */
+export function createReplayCache(now: () => number = Date.now): ReplayCache {
+  const entries = new Map<string, { at: number; result: ToolResult }>();
+  return {
+    get(key) {
+      const entry = entries.get(key);
+      if (entry === undefined) return undefined;
+      if (now() - entry.at >= IDEMPOTENCY_TTL_MS) {
+        entries.delete(key);
+        return undefined;
+      }
+      return entry.result;
+    },
+    set(key, result) {
+      const at = now();
+      for (const [oldKey, old] of entries) {
+        if (at - old.at < IDEMPOTENCY_TTL_MS) break;
+        entries.delete(oldKey);
+      }
+      entries.delete(key);
+      entries.set(key, { at, result });
+    },
+  };
+}
+
+/** Counts failed token attempts in a sliding minute. */
+function createFailureLimiter(): { retryAfterSeconds(now: number): number; recordFailure(now: number): void } {
+  const failures: number[] = [];
+  const prune = (now: number): void => {
+    while (failures.length > 0 && now - failures[0] >= AUTH_FAILURE_WINDOW_MS) failures.shift();
+  };
+  return {
+    retryAfterSeconds(now) {
+      prune(now);
+      if (failures.length < AUTH_FAILURE_LIMIT) return 0;
+      return Math.ceil((failures[0] + AUTH_FAILURE_WINDOW_MS - now) / 1000);
+    },
+    recordFailure(now) {
+      prune(now);
+      failures.push(now);
+    },
+  };
+}
 
 /** The names listed in OMC_TOOLS_HTTP_ALLOW, trimmed; empty entries are ignored. */
 export function parseAllowList(value: string | undefined): Set<string> {
@@ -101,8 +157,19 @@ export async function invokeTool(body: unknown, policy: InvokePolicy): Promise<I
     return { status: 404, body: { ok: false, error: `tool not found: ${request.tool}` } };
   }
 
+  // Only an idempotent tool replays; the key is scoped to the tool name, so two tools never share a stored result.
+  const replayKey =
+    request.idempotencyKey !== undefined && tool.annotations?.idempotentHint === true
+      ? `${tool.name}\u0000${request.idempotencyKey}`
+      : undefined;
+  if (replayKey !== undefined && policy.replays !== undefined) {
+    const stored = policy.replays.get(replayKey);
+    if (stored !== undefined) return { status: 200, body: { ok: true, result: stored } };
+  }
+
   try {
     const result = await tool.handler(request.args);
+    if (replayKey !== undefined && policy.replays !== undefined) policy.replays.set(replayKey, result);
     return { status: 200, body: { ok: true, result } };
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
@@ -126,9 +193,13 @@ export async function startToolsHttpServer(options: ToolsHttpOptions): Promise<S
   if (token.length < TOOLS_HTTP_MIN_TOKEN_LENGTH) {
     throw new Error(`OMC_TOOLS_HTTP_TOKEN must be at least ${TOOLS_HTTP_MIN_TOKEN_LENGTH} characters`);
   }
-  const tokenDigest = digest(token);
+  const context: ServerContext = {
+    tokenDigest: digest(token),
+    policy: { replays: createReplayCache(), ...options.policy },
+    limiter: createFailureLimiter(),
+  };
   const server = createServer((req, res) => {
-    handleRequest(req, res, tokenDigest, options.policy).catch(() => {
+    handleRequest(req, res, context).catch(() => {
       if (res.headersSent) res.end();
       else respondJson(res, 500, { ok: false, error: 'internal error' });
     });
@@ -143,12 +214,13 @@ export async function startToolsHttpServer(options: ToolsHttpOptions): Promise<S
   return server;
 }
 
-async function handleRequest(
-  req: IncomingMessage,
-  res: ServerResponse,
-  tokenDigest: Buffer,
-  policy: InvokePolicy,
-): Promise<void> {
+interface ServerContext {
+  tokenDigest: Buffer;
+  policy: InvokePolicy;
+  limiter: ReturnType<typeof createFailureLimiter>;
+}
+
+async function handleRequest(req: IncomingMessage, res: ServerResponse, context: ServerContext): Promise<void> {
   if (req.headers.origin !== undefined || !isLoopbackHost(req.headers.host)) {
     respondJson(res, 403, { ok: false, error: 'requests from a browser or a non-loopback host are refused' });
     return;
@@ -161,7 +233,14 @@ async function handleRequest(
     respondJson(res, 405, { ok: false, error: 'method not allowed' }, { allow: 'POST' });
     return;
   }
-  if (!authorized(req.headers.authorization, tokenDigest)) {
+  const now = Date.now();
+  const retryAfter = context.limiter.retryAfterSeconds(now);
+  if (retryAfter > 0) {
+    respondJson(res, 429, { ok: false, error: 'too many failed token attempts' }, { 'retry-after': String(retryAfter) });
+    return;
+  }
+  if (!authorized(req.headers.authorization, context.tokenDigest)) {
+    context.limiter.recordFailure(now);
     respondJson(res, 401, { ok: false, error: 'unauthorized' });
     return;
   }
@@ -178,7 +257,7 @@ async function handleRequest(
     respondJson(res, 400, { ok: false, error: 'invalid JSON' });
     return;
   }
-  const outcome = await invokeTool(body, policy);
+  const outcome = await invokeTool(body, context.policy);
   respondJson(res, outcome.status, outcome.body);
 }
 
