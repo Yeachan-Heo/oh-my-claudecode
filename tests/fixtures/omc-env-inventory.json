@@ -194,6 +194,18 @@
       "class": "internal"
     },
     {
+      "name": "OMC_FEISHU_PROVIDER",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_FEISHU_STEWARD_APP_ID",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_FEISHU_STEWARD_APP_SECRET",
+      "class": "internal"
+    },
+    {
       "name": "OMC_FREE_MEMORY_THRESHOLD",
       "class": "public"
     },
