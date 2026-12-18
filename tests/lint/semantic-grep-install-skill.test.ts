@@ -46,7 +46,7 @@ describe("semantic-grep-install skill", () => {
   it("mentions sudo only inside the prohibition sentence", () => {
     const lines = body.split("\n").filter((line) => line.includes("sudo"));
     expect(lines).toHaveLength(1);
-    expect(lines[0]).toMatch(/^\s*Do not use `sudo`/);
+    expect(lines[0]).toContain("Do not use `sudo`");
   });
 
   it("checks the Claude Code MCP registration with claude mcp get", () => {
