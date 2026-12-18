@@ -348,7 +348,9 @@ function makeFixture(prefix = 'context-text-sanitize-') {
 
 function hookEnv(fixture, extraEnv) {
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(OMC_|TYPESAFE_|CLAUDE|ANTHROPIC_|CODEX|DISABLE_OMC)/i.test(key)));
+  // These tests check the cleaning switch alone, so the untrusted-data envelope (on by default) is off here.
   Object.assign(env, {
+    OMC_UNTRUSTED_ENVELOPE: '0',
     HOME: fixture.home,
     USERPROFILE: fixture.home,
     APPDATA: join(fixture.home, 'AppData'),

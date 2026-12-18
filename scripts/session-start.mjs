@@ -695,8 +695,9 @@ function reconcileAbandonedSessionStarts(omcRoot, currentSessionId) {
   }
 }
 
+// On by default; OMC_PROJECT_MEMORY_FRAME=0 or false turns it off.
 function projectMemoryFrameEnabled() {
-  return ['1', 'true'].includes(String(process.env.OMC_PROJECT_MEMORY_FRAME ?? '').trim().toLowerCase());
+  return !['0', 'false'].includes(String(process.env.OMC_PROJECT_MEMORY_FRAME ?? '').trim().toLowerCase());
 }
 
 function getRuntimeBaseDir() {
@@ -718,7 +719,7 @@ async function loadProjectMemoryModules() {
 
     return {
       loadProjectMemory: projectMemoryStorage.loadProjectMemory,
-      // Opt-in (OMC_PROJECT_MEMORY_FRAME=1 or true): framed summary. Falls back to the bare summary when the
+      // On by default (OMC_PROJECT_MEMORY_FRAME=0 or false turns it off): framed summary. Falls back to the bare summary when the
       // built formatter does not export the framed variant (dist is rebuilt by release, not by feature commits).
       formatContextSummary: (projectMemoryFrameEnabled()
         ? projectMemoryFormatter.formatContextSummaryWithFrame

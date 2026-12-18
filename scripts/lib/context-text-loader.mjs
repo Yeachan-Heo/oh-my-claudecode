@@ -11,12 +11,12 @@ export async function loadContextText() {
   }
 }
 
-// The untrusted-data envelope switch: OMC_UNTRUSTED_ENVELOPE, or EVAL_OMC_UNTRUSTED_ENVELOPE (the eval harness passes only
-// EVAL_* variables) when OMC_UNTRUSTED_ENVELOPE is unset. Only 1 or true loads the module. A failed import yields null
-// (fail-open): the hook writes its text without the frame.
+// The untrusted-data envelope switch, on by default: OMC_UNTRUSTED_ENVELOPE, or EVAL_OMC_UNTRUSTED_ENVELOPE (the eval harness
+// passes only EVAL_* variables) when OMC_UNTRUSTED_ENVELOPE is unset. Only 0 or false turns it off; an unset or empty variable
+// and any other value leave it on. A failed import yields null (fail-open): the hook writes its text without the frame.
 export async function loadEnvelope() {
   const value = process.env.OMC_UNTRUSTED_ENVELOPE ?? process.env.EVAL_OMC_UNTRUSTED_ENVELOPE;
-  if (!['1', 'true'].includes(String(value ?? '').trim().toLowerCase())) return null;
+  if (['0', 'false'].includes(String(value ?? '').trim().toLowerCase())) return null;
   try {
     return await import('./context-text-sanitize.mjs');
   } catch {
