@@ -10,9 +10,9 @@
 import { Command } from 'commander';
 import { readFileSync } from 'fs';
 import { resolve } from 'path';
-import { loadModel, type LogisticModel } from '../../lib/tracker/calibrate.js';
+import { calibrate, loadModel, type LogisticModel } from '../../lib/tracker/calibrate.js';
 import { dupcheck, type DupcheckInput, type DupcheckResult } from '../../lib/tracker/dupcheck.js';
-import { defaultGhRunner, type GhRunner } from '../../lib/tracker/gh.js';
+import { GH_INSTALL_HINT, GhMissingError, defaultGhRunner, type GhRunner } from '../../lib/tracker/gh.js';
 
 export const TRACKER_SWITCH = 'OMC_TRACKER';
 
@@ -91,6 +91,21 @@ export async function runDupcheckCommand(options: DupcheckCliOptions, deps: Trac
   };
 }
 
+export async function runCalibrateCommand(deps: TrackerDeps): Promise<CliResult> {
+  if (deps.env[TRACKER_SWITCH] !== '1') return SWITCH_OFF;
+  try {
+    const result = await calibrate(deps.run, deps.cwd);
+    return {
+      exitCode: 0,
+      stdout: `calibrated on ${result.duplicatePairs} duplicate-labelled issues (${result.model.samples} samples, accuracy ${result.accuracy.toFixed(3)}); model: ${result.file}\n`,
+      stderr: '',
+    };
+  } catch (error) {
+    if (error instanceof GhMissingError) return { exitCode: 3, stdout: '', stderr: `${GH_INSTALL_HINT}\n` };
+    return { exitCode: 1, stdout: '', stderr: `omc tracker calibrate: ${message(error)}\n` };
+  }
+}
+
 function emit(result: CliResult): void {
   if (result.stdout) process.stdout.write(result.stdout);
   if (result.stderr) process.stderr.write(result.stderr);
@@ -112,6 +127,13 @@ export function trackerCommand(): Command {
     .option('--json', 'print the result as JSON')
     .action(async (options: DupcheckCliOptions) => {
       emit(await runDupcheckCommand(options, { cwd: process.cwd(), env: process.env, run: defaultGhRunner }));
+    });
+
+  cmd
+    .command('calibrate')
+    .description('Fit the duplicate verdict to issues labelled duplicate; writes .omc/tracker/fit.json')
+    .action(async () => {
+      emit(await runCalibrateCommand({ cwd: process.cwd(), env: process.env, run: defaultGhRunner }));
     });
 
   return cmd;
