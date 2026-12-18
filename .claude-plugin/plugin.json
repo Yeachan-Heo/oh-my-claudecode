@@ -40,6 +40,7 @@
     "./skills/deepinit/",
     "./skills/diagram/",
     "./skills/drydock/",
+    "./skills/eval-integrity/",
     "./skills/execute/",
     "./skills/external-context/",
     "./skills/figure-it-out/",

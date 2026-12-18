@@ -101,6 +101,8 @@ describe('alias-retirement registry', () => {
     // real skill directories; this is an addition, not an alias retirement.
     // Raised 85 -> 86 canonical when data-analysis shipped as a real skill
     // directory; this is an addition, not an alias retirement.
+    // Raised 86 -> 87 canonical when eval-integrity shipped as a real skill
+    // directory; this is an addition, not an alias retirement.
     const all = createBuiltinSkills();
     expect(all).toHaveLength(89);
     const canonical = all.filter((s) => !s.aliasOf);
