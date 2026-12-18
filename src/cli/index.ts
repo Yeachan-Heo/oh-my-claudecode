@@ -1218,11 +1218,13 @@ sessionCmd
   .command('import [file]')
   .description('Import a Codex rollout or Claude transcript/export into a bounded, redacted context document')
   .addOption(new Option('--provider <provider>', 'Source provider; omitted = detected from the file').choices(['codex', 'claude', 'claude-ai']))
+  .option('--conversation <id>', 'Conversation to import from a claude.ai export with several conversations')
   .option('--json', 'Output the import result as JSON')
   .action(async (file: string | undefined, options) => {
     const exitCode = await sessionImportCommand(file, {
       cwd: process.cwd(),
       provider: options.provider,
+      conversationId: options.conversation,
       json: options.json,
     });
     if (exitCode !== 0) process.exit(exitCode);

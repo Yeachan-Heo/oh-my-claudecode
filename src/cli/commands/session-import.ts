@@ -6,10 +6,11 @@ import type { ImportProviderOption } from '../../features/session-import/types.j
 export interface SessionImportCommandOptions {
   cwd: string;
   provider?: ImportProviderOption;
+  conversationId?: string;
   json?: boolean;
 }
 
-const USAGE = 'Usage: omc session import <file> [--provider codex|claude|claude-ai] [--json]';
+const USAGE = 'Usage: omc session import <file> [--provider codex|claude|claude-ai] [--conversation <id>] [--json]';
 
 const USAGE_CODES = new Set(['unsupported_format', 'format_mismatch', 'conversation_required', 'invalid_request']);
 
@@ -39,6 +40,7 @@ export async function sessionImportCommand(
     const result = importSessionFile(resolve(options.cwd, file), {
       importsDir: resolveOmcPath('imports', options.cwd),
       provider: options.provider,
+      conversationId: options.conversationId,
     });
     printResult(result, options.json);
     return 0;

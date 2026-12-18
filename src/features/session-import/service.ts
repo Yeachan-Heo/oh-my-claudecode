@@ -1,6 +1,7 @@
 import { createHash } from 'crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'fs';
 import { basename, join, parse } from 'path';
+import { parseClaudeCodeTranscript, parseClaudeExport } from './claude.js';
 import { parseCodexRollout } from './codex.js';
 import { detectSessionFormat } from './detect.js';
 import { renderImportDocument } from './render.js';
@@ -37,8 +38,17 @@ function slugFor(conversation: ImportedConversation, sourcePath: string): string
 
 function parseSource(text: string, options: SessionImportOptions): ParsedImport {
   const detected = detectSessionFormat(text, options.provider);
-  if (detected.format === 'codex-rollout-jsonl') return parseCodexRollout(text);
-  throw new SessionImportError('unsupported_format', `Import of ${detected.format} is not available yet.`);
+  if (options.conversationId !== undefined && detected.format !== 'claude-export-json') {
+    throw new SessionImportError('invalid_request', '--conversation applies only to a claude.ai export (conversations.json).');
+  }
+  switch (detected.format) {
+    case 'codex-rollout-jsonl':
+      return parseCodexRollout(text);
+    case 'claude-code-jsonl':
+      return parseClaudeCodeTranscript(text);
+    case 'claude-export-json':
+      return parseClaudeExport(text, options.conversationId);
+  }
 }
 
 /**
