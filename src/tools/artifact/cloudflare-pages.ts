@@ -44,11 +44,11 @@ export function cloudflarePagesAssetId(file: Pick<ArtifactFile, 'path' | 'bytes'
 }
 
 class CloudflareApiError extends Error {
-  constructor(
-    readonly status: number,
-    message: string,
-  ) {
+  readonly status: number;
+
+  constructor(status: number, message: string) {
     super(message);
+    this.status = status;
   }
 }
 
@@ -196,31 +196,35 @@ export function createCloudflarePagesProvider(options: { env: NodeJS.ProcessEnv;
       const keys = new Map(request.files.map((file) => [file, cloudflarePagesAssetId(file)] as const));
       await uploadAssets(p, request.files, keys);
       const form = new FormData();
-      const manifest = Object.fromEntries(request.files.map((file) => [`/${file.path}`, keys.get(file) ?? '']));
+      const manifest = Object.fromEntries(request.files.map((file) => [`/${file.path}`, keys.get(file) ?? ''] as const));
       form.set('manifest', JSON.stringify(manifest));
       form.set('branch', settings.branch);
       form.set('commit_dirty', 'false');
       const deployment = resultOf(await call(fetchFn, 'POST', `${projectPath(p)}/deployments`, p.apiToken, form));
-      if (typeof deployment.url !== 'string' || typeof deployment.id !== 'string') {
+      const url = deployment.url;
+      const deploymentId = deployment.id;
+      if (typeof url !== 'string' || typeof deploymentId !== 'string') {
         throw new Error('Cloudflare Pages returned no deployment URL or ID.');
       }
       return {
         status: 'published',
-        url: deployment.url,
+        url,
         objects: request.files.map((file) => file.path),
-        state: { project: p.name, deploymentId: deployment.id },
+        state: { project: p.name, deploymentId },
       };
     },
     async remove(receipt: ArtifactReceipt): Promise<void> {
-      const state = receipt.state as { project?: unknown; deploymentId?: unknown } | null;
-      if (typeof state?.project !== 'string' || typeof state.deploymentId !== 'string') {
+      const state = (receipt.state ?? {}) as { project?: unknown; deploymentId?: unknown };
+      const name = state.project;
+      const deploymentId = state.deploymentId;
+      if (typeof name !== 'string' || typeof deploymentId !== 'string') {
         throw new Error(`The receipt of ${receipt.id} does not name a Cloudflare Pages deployment.`);
       }
       const c = credentials();
       await call(
         fetchFn,
         'DELETE',
-        `/accounts/${encodeURIComponent(c.accountId)}/pages/projects/${encodeURIComponent(state.project)}/deployments/${encodeURIComponent(state.deploymentId)}`,
+        `/accounts/${encodeURIComponent(c.accountId)}/pages/projects/${encodeURIComponent(name)}/deployments/${encodeURIComponent(deploymentId)}`,
         c.apiToken,
       );
     },
