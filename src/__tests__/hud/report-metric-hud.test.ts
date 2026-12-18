@@ -126,16 +126,17 @@ describe('HUD report_metric bars and line limit', () => {
   it('with maxOutputLines 4, two charts give exactly two lines', async () => {
     const context = createContext({ metricCharts: [{ agent: 'main', updated_at: 1, charts: [THREE_ROWS, { title: 'Other', rows: [{ label: 'x', value: 1 }] }] }] });
     const config = { ...createConfig(true), elements: { ...createConfig(true).elements, maxOutputLines: 4 } };
-    expect((await render(context, config)).split('\n')).toHaveLength(2);
+    const chartLines = (await render(context, config)).split('\n').filter((line) => line.includes('Work:') || line.includes('Other:'));
+    expect(chartLines).toHaveLength(2);
   });
 
   it('the full form is used in watch mode and in the full preset, not in the others', async () => {
     const context = createContext({ metricCharts: [{ agent: 'main', updated_at: 1, charts: [THREE_ROWS] }] });
-    const compact = await render(context, createConfig(true));
-    expect(compact.split('\n')).toHaveLength(1);
-    const watch = await render({ ...context, metricsDetailed: true }, createConfig(true));
-    expect(watch.split('\n')).toHaveLength(4);
-    const fullPreset = await render(context, { ...createConfig(true), preset: 'full' });
-    expect(fullPreset.split('\n')).toHaveLength(4);
+    const chartLines = (out: string) => out.split('\n').filter((line) => line.includes('Work:') || /^ {2}[abc] /.test(line));
+    expect(chartLines(await render(context, createConfig(true)))).toHaveLength(1);
+    // The full preset allows 12 output lines; the 4-line limit of the other presets would cut the rows (the main line counts too).
+    const roomy = { ...createConfig(true), elements: { ...createConfig(true).elements, maxOutputLines: 12 } };
+    expect(chartLines(await render({ ...context, metricsDetailed: true }, roomy))).toHaveLength(4);
+    expect(chartLines(await render(context, { ...roomy, preset: 'full' }))).toHaveLength(4);
   });
 });

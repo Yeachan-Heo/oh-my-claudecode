@@ -562,9 +562,12 @@ export async function render(
   }
 
   if (enabledElements.metrics && context.metricCharts?.length) {
+    // The full form (a title and a line per row) is for the watch loop and the full preset; the other presets keep one line per chart.
     const metricLines = renderMetrics(
       context.metricCharts.flatMap((agent) => agent.charts),
       config.maxWidth,
+      enabledElements.maxOutputLines,
+      context.metricsDetailed === true || config.preset === "full",
     );
     if (metricLines.length > 0) renderedDetail.set("metrics", metricLines);
   }

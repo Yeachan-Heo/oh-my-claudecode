@@ -419,6 +419,8 @@ export interface HudRenderContext {
 
   /** report_metric charts of this session, per agent (read only when elements.metrics is on) */
   metricCharts?: AgentMetricCharts[] | null;
+  /** true in the watch loop: report_metric charts show every row, not one line per chart */
+  metricsDetailed?: boolean;
 
   /** Last activated skill from transcript */
   lastSkill: SkillInvocation | null;

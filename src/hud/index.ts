@@ -569,6 +569,7 @@ async function mainImpl(watchMode = false, skipInit = false): Promise<void> {
       cwd,
       missionBoard,
       metricCharts,
+      metricsDetailed: watchMode,
       lastSkill: transcriptData.lastActivatedSkill || null,
       rateLimitsResult,
       customBuckets,
