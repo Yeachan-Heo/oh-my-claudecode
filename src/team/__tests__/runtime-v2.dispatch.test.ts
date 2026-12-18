@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { existsSync } from 'fs';
-import { lstat, mkdtemp, mkdir, readFile, realpath, rename, rm, writeFile } from 'fs/promises';
+import { chmod, lstat, mkdtemp, mkdir, readFile, realpath, rename, rm, writeFile } from 'fs/promises';
 import { join, resolve } from 'path';
 
 import { execFileSync } from 'child_process';
@@ -5910,5 +5910,60 @@ describe('runtime v2 startup inbox dispatch', () => {
     });
     expect(runtime.config.workers[0]?.assigned_tasks).toEqual(['1']);
     expect(mocks.sendToWorker).not.toHaveBeenCalled();
+  });
+
+  describe('worker binary attestation (OMC_WORKER_BINARY_ATTEST)', () => {
+    async function startWithBinaryReplacedAfterPreflight(): Promise<Error | undefined> {
+      cwd = await mkdtempFixture('omc-runtime-v2-binary-attest-');
+      const binDir = join(cwd, 'bin');
+      const binaryPath = join(binDir, 'codex');
+      await mkdir(binDir, { recursive: true });
+      await writeFile(binaryPath, '#!/bin/sh\nexit 0\n', 'utf-8');
+      await chmod(binaryPath, 0o755);
+      await chmod(binDir, 0o755);
+      modelContractMocks.resolveValidatedBinaryPath.mockReturnValue(binaryPath);
+      // Runs after preflight and before the first worker spawn: a same-path swap.
+      mocks.applyMainVerticalLayout.mockImplementationOnce(async () => {
+        await writeFile(`${binaryPath}.new`, '#!/bin/sh\nexit 1\n', 'utf-8');
+        await chmod(`${binaryPath}.new`, 0o755);
+        await rename(`${binaryPath}.new`, binaryPath);
+      });
+      const { startTeamV2 } = await import('../runtime-v2.js');
+      try {
+        await startTeamV2({
+          teamName: 'dispatch-team',
+          workerCount: 1,
+          agentTypes: ['codex'],
+          tasks: [{ subject: 'Dispatch test', description: 'Attest the binary.' }],
+          cwd,
+        });
+        return undefined;
+      } catch (error) {
+        return error instanceof Error ? error : new Error(String(error));
+      }
+    }
+
+    it('refuses to spawn a worker whose binary was replaced after preflight', async () => {
+      vi.stubEnv('OMC_WORKER_BINARY_ATTEST', '1');
+      try {
+        const error = await startWithBinaryReplacedAfterPreflight();
+        expect(error?.message).toContain('worker_binary_attestation_failed:codex:binary_replaced');
+        expect(mocks.spawnOwnedWorkerInPane).not.toHaveBeenCalled();
+        expect(existsSync(absPath(cwd, TeamPaths.config('dispatch-team')))).toBe(false);
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
+    it('starts the same replaced binary unchanged when the switch is off', async () => {
+      vi.stubEnv('OMC_WORKER_BINARY_ATTEST', '');
+      try {
+        const error = await startWithBinaryReplacedAfterPreflight();
+        expect(error).toBeUndefined();
+        expect(mocks.spawnOwnedWorkerInPane).toHaveBeenCalled();
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
   });
 });
