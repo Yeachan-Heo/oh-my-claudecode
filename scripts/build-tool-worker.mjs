@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+/* global console */
 /**
  * Build script for the tool worker bundle (bridge/tool-worker.cjs). The worker runs tool tasks off the MCP server's
  * thread, so that a slow task can be stopped by its time limit (see src/tools/run-in-worker.ts).

@@ -1,3 +1,4 @@
+/* global process */
 // Tool groups of the standalone MCP server: the names used in OMC_DISABLE_TOOLS (every group) and in OMC_ENABLE_TOOLS
 // (the opt-in groups), mapped to the categories the registry tags tools with. Dependency-free, so the TypeScript
 // registry and the hooks read the same rules.
