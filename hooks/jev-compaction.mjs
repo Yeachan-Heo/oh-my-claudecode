@@ -49,6 +49,11 @@
  * until the context has grown by OWN_MIN_GAIN of the window from the lowest usage since it (from the
  * threshold at most).
  *
+ * Facts before a compaction (OMC_MEMORY_FLUSH=active|shadow; off when unset, and only with the point on). Once per compaction cycle, when the
+ * main loop's context reaches the host's threshold less MEMORY_FLUSH_SOFT_TOKENS, a fork of the session names at most 8 facts that the files do not
+ * hold. The answer, masked and at most 1 200 characters, goes to <state dir>/memory-flush/<session>.md, and SessionStart after the compaction adds
+ * it as one block (scripts/lib/memory-flush-restore.mjs). `shadow` writes only a record. A failed request writes no file.
+ *
  * turn.step. After a compaction of the main loop that this module installed, the first model request
  * that carries usage writes an `after` record: the input tokens the API counted for it
  * (tokens_after_real) next to chars_after of the compaction record (compact_ts). Every record carries
@@ -272,6 +277,7 @@ import { BREAKER_MAX_SECONDS, BREAKER_SECONDS, JEV_POINTS, POINT_DEFAULT_EXCERPT
 import { holdsPartOfKey, withheldText } from '../scripts/lib/jev-key-check.mjs';
 import { noulProbability, scoreOf as answerScore } from '../scripts/lib/jev-answers.mjs';
 import { BINDING_HEADER, renderBinding } from '../scripts/lib/jev-binding.mjs';
+import { memoryFlushDue, memoryFlushFileName, memoryFlushModeOf, memoryFlushPrompt, memoryFlushText } from '../scripts/lib/omc-compaction-extras.mjs';
 
 const POINT = 'compaction';
 // The last messages stay whole: the work in flight.
@@ -282,6 +288,8 @@ const tailEnd = (cfg, keepFrom, length) => (cfg.tailByLoop ? keepFrom : Math.min
 // Cap on the host call for the API form of the conversation: a call that never settles must not hold
 // the compaction.
 const HOST_MS = 2000;
+// The facts before a compaction (memoryFlush): a model request in the background, so the bound is the length of a model answer.
+const MEMORY_FLUSH_MS = 60000;
 // Cap on the host call for the session's directory, read only with a private path: it comes out of the time the compaction has for Jev.
 const CWD_MS = 200;
 // Up to BATCH * MAX_REQUESTS = 240 results are scored per compaction. A 40-question request took
@@ -846,6 +854,8 @@ function freshState() {
     // Requests of the module waiting for an answer right now, for OMC_JEV_COMPACT_MAX_PARALLEL: one slot per request, taken before the call and returned when the response promise settles or its caller's deadline passes, whichever comes first, with or without the limit (so a limit set later counts the open ones); a request over the limit waits for a slot within the deadline its caller passes (the request's own timeout capped by the deadline of the pass).
     parallelOpen: 0, parallelWake: [],
     turnCount: 0, lastAttempt: -Infinity, hostCannot: false, compactWindow: undefined, windowTurn: -Infinity,
+    // The facts before a compaction (memoryFlush): saved once per compaction cycle (a compaction of the main loop and a session start end the cycle), and the run in progress.
+    memoryFlushed: false, memoryFlushRun: undefined,
     cachedConfig: undefined, cachedAt: -Infinity, growthArmed: false, growthBase: undefined, skipBase: undefined, ownCompactInFlight: false,
     batchRefusedUntil: new Map(), pendingAfter: undefined, moduleRev: undefined, agentChecked: undefined,
     regret: undefined, regretPins: [], // the regret watch of the last compaction, and the keys it pinned for the next one (regretWatch)
@@ -881,6 +891,7 @@ export async function readConfig($) {
     OMC_JEV_ENDPOINT: await $.env.get('OMC_JEV_ENDPOINT'),
     OMC_JEV_MODEL: await $.env.get('OMC_JEV_MODEL'),
     OMC_JEV_LOG_DIR: await $.env.get('OMC_JEV_LOG_DIR'),
+    OMC_MEMORY_FLUSH: await $.env.get('OMC_MEMORY_FLUSH'),
     OMC_JEV_MAX_REQUESTS: await $.env.get('OMC_JEV_MAX_REQUESTS'),
     OMC_JEV_EXCERPT_CHARS_COMPACTION: await $.env.get('OMC_JEV_EXCERPT_CHARS_COMPACTION'),
     OMC_JEV_COMPACT_AT_PERCENT: await $.env.get('OMC_JEV_COMPACT_AT_PERCENT'),
@@ -1011,6 +1022,9 @@ export async function readConfig($) {
     shared: mode === 'off' ? undefined : await sharedSettings(env, endpoint, homeForState),
     spoolDir: stateDir ? `${stateDir}/compaction-spool` : undefined,
     bindingDir: stateDir ? `${stateDir}/compaction-binding` : undefined,
+    // OMC_MEMORY_FLUSH=active or shadow (off otherwise, and off while the point is off): the facts saved before a compaction (memoryFlush).
+    memoryFlush: mode === 'off' ? 'off' : memoryFlushModeOf(env.OMC_MEMORY_FLUSH),
+    memoryDir: stateDir ? `${stateDir}/memory-flush` : undefined,
     maxRequests: positiveInt(env.OMC_JEV_MAX_REQUESTS, 0),
     // OMC_JEV_COMPACT_MAX_PARALLEL: at most this many requests of the module waiting for an answer at once in this process (a positive number; 0, an empty or a wrong value, and no variable all mean no limit, as before it existed).
     maxParallel: positiveInt(env.OMC_JEV_COMPACT_MAX_PARALLEL, 0),
@@ -4476,6 +4490,8 @@ async function* firstRequest($, e, next) {
 // session.start: keeps the directory the session starts in; the first one is kept.
 function sessionStart($, e, next) {
   session.startCwd ??= e?.cwd;
+  // A new session starts a new cycle of the facts before a compaction.
+  session.memoryFlushed = false;
   return next(e);
 }
 
@@ -8375,7 +8391,7 @@ async function compact($, e, next) {
   // was, so the gate stays as it was too. The same holds for the measurement still waiting for the request after an earlier compaction
   // of this module: it ends only when the messages were really replaced.
   const armGrowthGate = (out) => {
-    if (e.agentId === undefined && !out?.skip) { session.growthArmed = true; session.growthBase = undefined; session.skipBase = undefined; session.pendingAfter = undefined; session.regret = undefined; }
+    if (e.agentId === undefined && !out?.skip) { session.growthArmed = true; session.growthBase = undefined; session.skipBase = undefined; session.pendingAfter = undefined; session.regret = undefined; session.memoryFlushed = false; }
     return out;
   };
   session.compacting++;
@@ -8466,6 +8482,41 @@ async function compact($, e, next) {
   }
 }
 
+// The facts before a compaction (OMC_MEMORY_FLUSH=active|shadow): once per compaction cycle, when the context of the main loop reaches the
+// threshold of the host less MEMORY_FLUSH_SOFT_TOKENS, the model names the facts of the session that the files do not hold, and the answer is
+// written for the SessionStart after the compaction (scripts/lib/memory-flush-restore.mjs). `shadow` writes only the record. The cycle is marked
+// before the request, so a failed request does not ask again in the same cycle. Runs in the background and never rejects.
+async function memoryFlush($, cfg) {
+  try {
+    const usage = await $.session.usage();
+    const tokens = usage?.context?.tokens;
+    if (!Number.isFinite(tokens) || tokens <= 0 || !cfg.memoryDir) return;
+    const detail = await $.session.usage({ breakdown: 'summary' });
+    const win = await resolveWindow($, cfg, detail, usage);
+    if (!win || !memoryFlushDue(tokens, win.threshold)) return;
+    session.memoryFlushed = true;
+    let sessionId;
+    try { sessionId = await $.session.id(); } catch { sessionId = undefined; }
+    if (typeof sessionId !== 'string' || sessionId === '') return;
+    const record = { ts: isoNow(), point: POINT, event: 'memory_flush', session_id: sessionId, agent_id: null, tokens, threshold: win.threshold };
+    if (cfg.memoryFlush === 'shadow') { await writeRecord($, cfg, { ...record, result: 'shadow' }); return; }
+    const got = await withDeadline($, Promise.resolve().then(() => $.model.fork({ prompt: memoryFlushPrompt() })), MEMORY_FLUSH_MS);
+    const reply = got.value;
+    if (reply?.isAnswered !== true) {
+      const detailText = got.timeout ? 'timeout' : String(got.error?.message ?? got.error ?? reply?.reason ?? 'unanswered');
+      await writeRecord($, cfg, { ...record, result: 'unanswered', reason: clip(oneLine(maskSecrets(detailText)), 200) });
+      return;
+    }
+    const text = memoryFlushText(omitSecretLines(maskSecrets(String(reply.text ?? '')), cfg.privatePaths));
+    if (!text) { await writeRecord($, cfg, { ...record, result: 'empty' }); return; }
+    await $.fs.write(`${cfg.memoryDir}/${memoryFlushFileName(sessionId)}`, text);
+    await writeRecord($, cfg, { ...record, result: 'saved', chars: text.length });
+  } catch { /* the facts are advisory: a failure leaves the cycle without a file */ }
+}
+
+// The settled state of the facts before a compaction, for the tests of the switch (the run is in the background, so a turn does not wait for it).
+export const memoryFlushForTests = { settled: () => session.memoryFlushRun ?? Promise.resolve() };
+
 async function ownThreshold($, e, next) {
   const result = await next(e);
   try {
@@ -8473,9 +8524,11 @@ async function ownThreshold($, e, next) {
     session.turnCount++;
     // The verdicts of the blocks of text that lived a turn, in the background and never awaited (the pass never rejects); the configuration is the one an earlier turn read.
     if (session.cachedConfig && session.cachedConfig.blocks !== 'off') void backgroundBlockVerdicts($, session.cachedConfig);
+    if (!session.cachedConfig || Date.now() - session.cachedAt > CONFIG_TTL_MS) { session.cachedConfig = await readConfig($); session.cachedAt = Date.now(); }
+    // The facts before a compaction are checked every turn until they are saved, not only every MIN_TURNS_BETWEEN turns.
+    if (session.cachedConfig.memoryFlush !== 'off' && !session.memoryFlushed && !session.memoryFlushRun) session.memoryFlushRun = memoryFlush($, session.cachedConfig).finally(() => { session.memoryFlushRun = undefined; });
     // While the growth gate is armed every turn reads the usage, not only every MIN_TURNS_BETWEEN turns.
     if (!session.growthArmed && session.turnCount - session.lastAttempt < MIN_TURNS_BETWEEN) return result;
-    if (!session.cachedConfig || Date.now() - session.cachedAt > CONFIG_TTL_MS) { session.cachedConfig = await readConfig($); session.cachedAt = Date.now(); }
     // The base of the growth gate is the lowest usage since the compaction: the first reading may still
     // count the request from before it. It is read before the pause check, so a compaction that ran
     // while requests were paused still gets its base. The first reading never asks.

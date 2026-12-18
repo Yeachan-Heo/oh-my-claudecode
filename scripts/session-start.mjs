@@ -1808,6 +1808,16 @@ async function main() {
         // The pointers are advisory.
       }
     }
+    // Facts saved before the compaction (OMC_MEMORY_FLUSH=active): the model's note of the session, one block of at most 1200 bytes. Advisory.
+    if (data.source === 'compact' && sessionId) {
+      try {
+        const { memoryFlushRestoreBlock } = await import(pathToFileURL(join(__dirname, 'lib', 'memory-flush-restore.mjs')).href);
+        const facts = memoryFlushRestoreBlock(process.env, homedir(), sessionId);
+        if (facts) messages.push(`<session-restore>\n\n${cleanBlock(facts)}\n\n</session-restore>\n\n---\n`);
+      } catch {
+        // The facts are advisory: session start goes on without them.
+      }
+    }
     // Opt-in task list (OMC_TASK_LIST=1): after a compaction or a resume the open tasks of this agent go back into the context, once.
     if (process.env.OMC_TASK_LIST === '1' && (data.source === 'compact' || data.source === 'resume') && sessionId && !(compaction.context || '').includes('Open tasks: ')) {
       try {
