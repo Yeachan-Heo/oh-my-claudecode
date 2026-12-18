@@ -8,6 +8,7 @@
 import { basename, extname } from 'node:path';
 import { isExternalLLMDisabled } from '../../lib/security-config.js';
 import { openAiSpeechConfig } from './config.js';
+import type { Persona, PersonaBinding } from './persona.js';
 import { maskSecrets } from './http.js';
 import { outputFile, writeAudio, type SpeechCodec } from './output.js';
 import { synthesizeLocal } from './providers/local.js';
@@ -36,10 +37,21 @@ export function ttsChain(raw: string | undefined = process.env.OMC_TTS_CHAIN): T
   return chain;
 }
 
-/** The order in which the candidates are tried for `codec`: MP3 puts the cloud candidates before the local one. */
-export function candidateOrder(chain: readonly TtsProviderName[], codec: SpeechCodec): TtsProviderName[] {
-  if (codec === 'wav') return [...chain];
-  return [...chain.filter((name) => CLOUD_PROVIDERS.includes(name)), ...chain.filter((name) => !CLOUD_PROVIDERS.includes(name))];
+/**
+ * The order in which the candidates are tried for `codec`: MP3 puts the cloud candidates before the local one. A
+ * preferred provider (the persona's) that is in the chain moves to the front.
+ */
+export function candidateOrder(
+  chain: readonly TtsProviderName[],
+  codec: SpeechCodec,
+  preferred?: TtsProviderName,
+): TtsProviderName[] {
+  const ordered =
+    codec === 'wav'
+      ? [...chain]
+      : [...chain.filter((name) => CLOUD_PROVIDERS.includes(name)), ...chain.filter((name) => !CLOUD_PROVIDERS.includes(name))];
+  if (preferred === undefined || !ordered.includes(preferred)) return ordered;
+  return [preferred, ...ordered.filter((name) => name !== preferred)];
 }
 
 export interface SpeechJob {
@@ -53,6 +65,8 @@ export interface SpeechJob {
   language?: string;
   sampleRate?: number;
   bitRate?: number;
+  /** The persona of the call: its voice and model per provider, and its preferred provider. */
+  persona?: Persona;
 }
 
 export interface SpeechOutcome {
@@ -78,29 +92,30 @@ interface CloudCall {
 }
 
 /** Checks a cloud candidate's settings and the request before any network call. A setting problem is a Skip. */
-function cloudCall(provider: 'openai' | 'xai', job: SpeechJob): CloudCall {
+function cloudCall(provider: 'openai' | 'xai', job: SpeechJob, binding: PersonaBinding): CloudCall {
   try {
+    const voice = job.voice ?? binding.voice;
     if (provider === 'openai') {
       if (job.sampleRate !== undefined || job.bitRate !== undefined) {
         throw new Skip('it does not take sample_rate or bit_rate');
       }
-      const config = openAiSpeechConfig();
+      const config = openAiSpeechConfig(binding.model);
       return {
         detail: `model=${config.model}`,
         secret: config.apiKey,
-        send: () => synthesizeOpenAi(config, { text: job.text, codec: job.codec, voice: job.voice }),
+        send: () => synthesizeOpenAi(config, { text: job.text, codec: job.codec, voice }),
       };
     }
     const apiKey = xaiApiKey();
     const request: XaiSpeechRequest = {
       text: job.text,
       codec: job.codec,
-      voice: job.voice,
+      voice,
       language: job.language,
       sampleRate: job.sampleRate,
       bitRate: job.bitRate,
     };
-    return { detail: `voice=${job.voice ?? 'eve'}`, secret: apiKey, send: () => synthesizeXai(apiKey, request) };
+    return { detail: `voice=${voice ?? 'eve'}`, secret: apiKey, send: () => synthesizeXai(apiKey, request) };
   } catch (error) {
     if (error instanceof Skip) throw error;
     throw new Skip(error instanceof Error ? error.message : String(error));
@@ -117,11 +132,11 @@ export function wavSiblingOf(outputPath: string): string {
   return ext === '' ? `${outputPath}.wav` : `${outputPath.slice(0, -ext.length)}.wav`;
 }
 
-async function localSpeech(job: SpeechJob, attempts: string[]): Promise<SpeechOutcome> {
+async function localSpeech(job: SpeechJob, binding: PersonaBinding, attempts: string[]): Promise<SpeechOutcome> {
   const target = job.codec === 'wav' ? job.file : outputFile(wavSiblingOf(job.outputPath));
   let bytes: number;
   try {
-    bytes = await synthesizeLocal(job.text, target);
+    bytes = await synthesizeLocal(job.text, target, binding.voice);
   } catch (error) {
     throw new Error([...attempts, `local: failed: ${messageOf(error)}`].join('; '));
   }
@@ -136,15 +151,17 @@ async function localSpeech(job: SpeechJob, attempts: string[]): Promise<SpeechOu
 /** Runs the chain for one request. Resolves with the file that was written, or throws with every attempt. */
 export async function runSpeechChain(job: SpeechJob, chain: readonly TtsProviderName[]): Promise<SpeechOutcome> {
   const attempts: string[] = [];
-  for (const provider of candidateOrder(chain, job.codec)) {
-    if (provider === 'local') return localSpeech(job, attempts);
+  const bindings = job.persona?.bindings ?? {};
+  for (const provider of candidateOrder(chain, job.codec, job.persona?.provider)) {
+    const binding = bindings[provider] ?? {};
+    if (provider === 'local') return localSpeech(job, binding, attempts);
     if (isExternalLLMDisabled()) {
       attempts.push(`${provider}: skipped (disableExternalLLM is set)`);
       continue;
     }
     let call: CloudCall;
     try {
-      call = cloudCall(provider, job);
+      call = cloudCall(provider, job, binding);
     } catch (error) {
       if (error instanceof Skip) {
         attempts.push(`${provider}: skipped (${error.message})`);

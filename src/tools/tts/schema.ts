@@ -27,6 +27,11 @@ export const ttsShape = {
     .positive()
     .optional()
     .describe('MP3 bit rate in bit/s. xai honours it; openai is skipped; the local engine ignores it'),
+  persona: z
+    .string()
+    .min(1)
+    .optional()
+    .describe('Persona from voice.personas in .omc-config.json; without it voice.persona applies'),
 };
 
 export const ttsInput = z.object(ttsShape);

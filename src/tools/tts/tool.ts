@@ -6,6 +6,7 @@
 import type { ToolDef } from '../../mcp/tool-registry.js';
 import { ttsChain, runSpeechChain } from './chain.js';
 import { maskSecrets } from './http.js';
+import { resolvePersona } from './persona.js';
 import { outputFile, requestedCodec } from './output.js';
 import { ttsShape, ttsInput, TTS_TEXT_MAX_CHARS } from './schema.js';
 
@@ -16,7 +17,7 @@ const fail = (text: string): ToolResult => ({ content: [{ type: 'text', text }],
 
 export const ttsTool: ToolDef = {
   name: 'tts',
-  description: `Speak text (1 to ${TTS_TEXT_MAX_CHARS} characters) to an audio file in the project. A .wav output_path requests WAV, any other suffix MP3. The providers are tried in the order of OMC_TTS_CHAIN (default openai, xai, local). The file is written with mode 0600, and the reply names its path, size and the candidates tried.`,
+  description: `Speak text (1 to ${TTS_TEXT_MAX_CHARS} characters) to an audio file in the project. A .wav output_path requests WAV, any other suffix MP3. The providers are tried in the order of OMC_TTS_CHAIN (default openai, xai, local); a persona can prefer one provider and gives the voice and model per provider. The file is written with mode 0600, and the reply names its path, size and the candidates tried.`,
   annotations: { openWorldHint: true },
   schema: ttsShape,
   handler: async (args) => {
@@ -32,6 +33,7 @@ export const ttsTool: ToolDef = {
       // The path and the chain are checked before any request, so a refused call costs no network call.
       const file = outputFile(outputPath);
       const chain = ttsChain();
+      const persona = resolvePersona(input.data.persona);
       const outcome = await runSpeechChain(
         {
           text,
@@ -42,6 +44,7 @@ export const ttsTool: ToolDef = {
           language: input.data.language,
           sampleRate: input.data.sample_rate,
           bitRate: input.data.bit_rate,
+          persona,
         },
         chain,
       );

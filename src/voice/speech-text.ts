@@ -11,6 +11,7 @@
  */
 
 import { spawn } from "child_process";
+import { readVoiceConfig } from "./config.js";
 
 /** Prompt for the model variant. Text from oh-my-pi speech-rewrite.md (MIT). */
 export const SPEECH_REWRITE_PROMPT = `Rewrite coding-assistant replies as words a person would say aloud. Audience: developer listening while working; written reply remains onscreen. Narrate; NEVER dictate syntax.
@@ -209,4 +210,135 @@ function rewriteWithModel(text: string, env: NodeJS.ProcessEnv, timeoutMs: numbe
     child.stdin.on("error", () => finish(null));
     child.stdin.end(text);
   });
+}
+
+/** Speech settings a reply can set with a directive. The engine uses `voice`; the others are parsed and kept. */
+export interface TtsOverrides {
+  voice?: string;
+  model?: string;
+  speed?: number;
+  language?: string;
+}
+
+export interface TtsDirectives {
+  /** The reply without the directives and the text blocks: what is shown. */
+  visible: string;
+  /** What is spoken: the text blocks when there are any, else the visible text. */
+  speech: string;
+  overrides: TtsOverrides;
+}
+
+const TEXT_BLOCK = /\[\[tts:text\]\]([\s\S]*?)\[\[\/tts:text\]\]/g;
+const DIRECTIVE = /\[\[tts:([^\]]*)\]\]/g;
+const DIRECTIVE_KEYS = ["voice", "model", "speed", "language"] as const;
+/** Stands in for a removed directive or block until its line is judged. */
+const REMOVED = "\u0000";
+
+function applyDirective(body: string, overrides: TtsOverrides): void {
+  for (const token of body.trim().split(/\s+/)) {
+    if (token === "") continue;
+    const eq = token.indexOf("=");
+    if (eq <= 0) {
+      console.warn(`[tts] directive "${token}" has no key=value form; ignored`);
+      continue;
+    }
+    const key = token.slice(0, eq);
+    const value = token.slice(eq + 1);
+    if (!(DIRECTIVE_KEYS as readonly string[]).includes(key)) {
+      console.warn(`[tts] directive key "${key}" is not supported; ignored`);
+      continue;
+    }
+    if (key === "speed") {
+      const speed = Number(value);
+      if (Number.isFinite(speed) && speed > 0) overrides.speed = speed;
+      else console.warn(`[tts] directive speed "${value}" is not a positive number; ignored`);
+      continue;
+    }
+    if (value === "") {
+      console.warn(`[tts] directive ${key} has no value; ignored`);
+      continue;
+    }
+    overrides[key as "voice" | "model" | "language"] = value;
+  }
+}
+
+/**
+ * The `[[tts:...]]` directives of a reply. `[[tts:key=value ...]]` sets speech overrides (voice, model, speed,
+ * language; other keys are skipped with a warning). `[[tts:text]]...[[/tts:text]]` gives the text that is spoken.
+ * A line that held only directives or blocks is dropped from the visible text. Code blocks are kept as they are.
+ */
+export function parseTtsDirectives(text: string): TtsDirectives {
+  const overrides: TtsOverrides = {};
+  const blocks: string[] = [];
+  const out: string[] = [];
+  let prose: string[] = [];
+  let fence: string | undefined;
+
+  const flushProse = (): void => {
+    const marked = prose
+      .join("\n")
+      .replace(TEXT_BLOCK, (_match, content: string) => {
+        blocks.push(content.trim());
+        return REMOVED;
+      })
+      .replace(DIRECTIVE, (_match, body: string) => {
+        applyDirective(body, overrides);
+        return REMOVED;
+      });
+    for (const line of marked.split("\n")) {
+      if (!line.includes(REMOVED)) {
+        out.push(line);
+        continue;
+      }
+      const rest = line.split(REMOVED).join("");
+      if (rest.trim() !== "") out.push(rest);
+    }
+    prose = [];
+  };
+
+  for (const line of text.replace(/\r\n?/g, "\n").split("\n")) {
+    if (fence !== undefined) {
+      out.push(line);
+      if (isFenceClose(line, fence)) fence = undefined;
+      continue;
+    }
+    const open = FENCE_OPEN.exec(line);
+    if (open) {
+      flushProse();
+      fence = open[1];
+      out.push(line);
+      continue;
+    }
+    prose.push(line);
+  }
+  flushProse();
+
+  const visible = out.join("\n");
+  return {
+    visible,
+    speech: blocks.length > 0 ? blocks.join("\n") : visible,
+    overrides,
+  };
+}
+
+/** Cuts speech text to `max` characters: after the last sentence end that fits, else at a word boundary. */
+export function cutSpeechText(text: string, max: number): string {
+  if (text.length <= max) return text;
+  const head = text.slice(0, max);
+  let end = -1;
+  for (const match of head.matchAll(/[.!?…](?=\s|$)/g)) end = match.index + 1;
+  if (end > 0) return head.slice(0, end);
+  const space = head.search(/\s\S*$/);
+  return space > 0 ? head.slice(0, space) : head;
+}
+
+export const DEFAULT_MAX_SPEECH_LENGTH = 1500;
+
+/** voice.maxLength from the configuration: a whole number from 100 to 4096, else the default with a warning. */
+export function maxSpeechLength(): number {
+  const value = readVoiceConfig().maxLength;
+  if (value === undefined) return DEFAULT_MAX_SPEECH_LENGTH;
+  if (typeof value === "number" && Number.isInteger(value) && value >= 100 && value <= 4096) return value;
+  console.warn(`[tts] voice.maxLength must be a whole number from 100 to 4096; using ${DEFAULT_MAX_SPEECH_LENGTH}`);
+  return DEFAULT_MAX_SPEECH_LENGTH;
 }

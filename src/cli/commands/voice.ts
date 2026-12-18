@@ -8,6 +8,7 @@ import { readVoiceConfig, updateVoiceConfig } from "../../voice/config.js";
 import { listenOnce } from "../../voice/listen.js";
 import { normalizeTriggers, readWakeTriggers, runWakeDetector, writeWakeTriggers } from "../../voice/wake.js";
 import { describeEngine } from "../../voice/tts.js";
+import { saySpeech, speakLatest } from "../../voice/reply.js";
 import {
   DEFAULT_VOICE_LIST_LIMIT,
   MAX_VOICE_LIST_LIMIT,
@@ -103,6 +104,32 @@ export function registerVoiceCommand(program: Command): void {
         await runWakeDetector(process.env, readWakeTriggers(), async () => {
           console.log(`voice: ${await listenOnce(pane)}`);
         });
+      }),
+    );
+
+  voice
+    .command("latest")
+    .description("Read the last reply aloud, once: a reply that was read before is not read again")
+    .action(() =>
+      runAction(async () => {
+        const outcome = await speakLatest(process.env);
+        const messages = {
+          spoken: "latest: spoken",
+          "already-read": "latest: already read",
+          "no-reply": "latest: no reply stored yet",
+          empty: "latest: the reply has no words to say",
+        } as const;
+        console.log(messages[outcome]);
+      }),
+    );
+
+  voice
+    .command("say <text...>")
+    .description("Say the text once; it is not stored as the last reply")
+    .action((words: string[]) =>
+      runAction(async () => {
+        const started = await saySpeech(words.join(" "), process.env);
+        console.log(started ? "say: speaking" : "say: the text has no words to say");
       }),
     );
 

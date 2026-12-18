@@ -14,11 +14,12 @@ export interface OpenAiSpeechConfig {
   baseUrl: string;
 }
 
-export function openAiSpeechConfig(): OpenAiSpeechConfig {
+/** The endpoint settings. `modelOverride` is the model of a persona; without it OMC_TTS_MODEL is used. */
+export function openAiSpeechConfig(modelOverride?: string): OpenAiSpeechConfig {
   const apiKey = process.env.OMC_TTS_API_KEY?.trim();
   if (!apiKey) throw new Error('No API key for the OpenAI-compatible speech endpoint: set OMC_TTS_API_KEY');
 
-  const model = process.env.OMC_TTS_MODEL?.trim();
+  const model = modelOverride?.trim() || process.env.OMC_TTS_MODEL?.trim();
   if (!model) throw new Error('OMC_TTS_MODEL is not set: set it to the speech model id of the endpoint');
 
   const override = process.env.OMC_TTS_BASE_URL?.trim();
