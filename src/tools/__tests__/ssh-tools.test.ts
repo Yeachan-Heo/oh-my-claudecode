@@ -4,14 +4,20 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { delimiter, join } from 'path';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { execFileSync } from 'child_process';
+import { classifyHostInfo } from '../../lib/ssh-host-info.js';
 import { buildOptInTools } from '../opt-in-tools.js';
 import { sshTools } from '../ssh-tools.js';
 
 type ToolResult = { content: Array<{ type: 'text'; text: string }>; isError?: boolean };
-type SshTool = { name: string; annotations?: Record<string, boolean>; handler: (args: unknown) => Promise<ToolResult> };
+type SshTool = {
+  name: string;
+  annotations?: Record<string, boolean>;
+  handler: (args: unknown) => Promise<ToolResult>;
+  describe?: () => string;
+};
 
 const sshExec = sshTools.find((tool) => tool.name === 'ssh_exec') as unknown as SshTool;
 const posix = process.platform !== 'win32';
@@ -158,5 +164,104 @@ describe.skipIf(!posix)('ssh_exec with a fake ssh', () => {
     const args = argv();
     expect(args).toContain('deploy@example.com');
     expect(args.join('\n')).not.toContain('evil.example');
+  });
+});
+
+describe('classifyHostInfo', () => {
+  it.each([
+    ['linux-gnu|/bin/bash|5.2', 'linux', 'bash'],
+    ['darwin23|/bin/zsh|', 'macos', 'zsh'],
+    ['linux-gnu|/bin/sh|', 'linux', 'sh'],
+    ['linux-gnu|/usr/bin/fish|', 'linux', 'unknown'],
+    ['%OS%|%COMSPEC%|', 'windows', 'cmd'],
+    ['Windows_NT|C:\\Windows\\system32\\cmd.exe|', 'windows', 'cmd'],
+    ['Windows_NT|pwsh.exe|', 'windows', 'powershell'],
+    ['$OSTYPE|$SHELL|$BASH_VERSION', 'windows', 'unknown'],
+    ['', 'unknown', 'unknown'],
+  ])('reads %j as %s/%s', (output, os, shell) => {
+    expect(classifyHostInfo(output)).toEqual({ os, shell });
+  });
+});
+
+describe.skipIf(!posix)('ssh_exec host descriptions and host info', () => {
+  /** A fake ssh that answers the probe command with `probe` and every other command with `hello`. */
+  function installProbingSsh(probe: string): void {
+    installFakeSsh(`for last in "$@"; do :; done\ncase "$last" in *OSTYPE*) printf '%s\\n' '${probe}' ;; *) printf 'hello\\n' ;; esac`);
+  }
+
+  function hostInfoFiles(): string[] {
+    const dir = join(root, 'omc-home', 'state', 'ssh-host-info');
+    return existsSync(dir) ? readdirSync(dir) : [];
+  }
+
+  function hostLines(text: string): string[] {
+    return text.split('\n').filter((line) => line.startsWith('- '));
+  }
+
+  it('lists each registered host with unknown until the first connection', () => {
+    writeUserHosts([
+      { name: 'prod', host: 'example.com' },
+      { name: 'stage', host: 'stage.example.com' },
+    ]);
+    const description = sshExec.describe?.() ?? '';
+    expect(hostLines(description)).toEqual([
+      '- prod (example.com) | unknown',
+      '- stage (stage.example.com) | unknown',
+    ]);
+  });
+
+  it('stores the probe result after a successful connection and shows it in the description', async () => {
+    installProbingSsh('linux-gnu|/bin/bash|5.2');
+    await sshExec.handler({ host: 'prod', command: 'uptime' });
+    expect(hostInfoFiles()).toHaveLength(1);
+    expect(hostLines(sshExec.describe?.() ?? '')).toEqual(['- prod (example.com) | linux/bash']);
+    const stored = JSON.parse(readFileSync(join(root, 'omc-home', 'state', 'ssh-host-info', hostInfoFiles()[0]), 'utf8'));
+    expect(stored).toEqual({ os: 'linux', shell: 'bash' });
+  });
+
+  it('keeps the command result when the probe fails, and stores nothing', async () => {
+    installFakeSsh(`for last in "$@"; do :; done\ncase "$last" in *OSTYPE*) exit 1 ;; *) printf 'hello\\n' ;; esac`);
+    const result = await sshExec.handler({ host: 'prod', command: 'uptime' });
+    expect(result.isError).toBeFalsy();
+    expect(result.content[0].text).toContain('hello');
+    expect(hostInfoFiles()).toHaveLength(0);
+  });
+
+  it('marks a project host with [project] and lists at most 20 hosts, then counts the rest', () => {
+    writeUserHosts(Array.from({ length: 20 }, (_, index) => ({ name: `user-${index}`, host: `u${index}.example.com` })));
+    writeProjectHosts(Array.from({ length: 5 }, (_, index) => ({ name: `proj-${index}`, host: `p${index}.example.com` })));
+    const description = sshExec.describe?.() ?? '';
+    expect(hostLines(description)).toHaveLength(20);
+    expect(description).toContain('5 more hosts');
+    expect(description).not.toContain('proj-0');
+    writeUserHosts([{ name: 'shared', host: 'a.example.com' }]);
+    writeProjectHosts([{ name: 'shared-project', host: 'b.example.com' }]);
+    expect(sshExec.describe?.() ?? '').toContain('- shared-project (b.example.com) | unknown [project]');
+  });
+
+  it('keeps the description within 4096 characters and frames the host list once', () => {
+    writeUserHosts(
+      Array.from({ length: 20 }, (_, index) => ({ name: `n${index}`, host: `${'h'.repeat(250)}${index}.example.com` })),
+    );
+    const description = sshExec.describe?.() ?? '';
+    expect(description.length).toBeLessThanOrEqual(4096);
+    expect(description.split('--- END UNTRUSTED CLI RESPONSE ---')).toHaveLength(2);
+    expect(description).toContain('Host keys are checked strictly');
+  });
+
+  it('quotes the remote working directory for cmd on a Windows host', async () => {
+    installProbingSsh('%OS%|%COMSPEC%|');
+    await sshExec.handler({ host: 'prod', command: 'dir' });
+    installFakeSsh('exit 0');
+    await sshExec.handler({ host: 'prod', command: 'dir', cwd: 'C:\\my dir' });
+    expect(argv().at(-1)).toBe('cd /d "C:\\my dir" && dir');
+  });
+
+  it('doubles the double quote in a cmd working directory', async () => {
+    installProbingSsh('%OS%|%COMSPEC%|');
+    await sshExec.handler({ host: 'prod', command: 'dir' });
+    installFakeSsh('exit 0');
+    await sshExec.handler({ host: 'prod', command: 'dir', cwd: 'a"b' });
+    expect(argv().at(-1)).toBe('cd /d "a""b" && dir');
   });
 });
