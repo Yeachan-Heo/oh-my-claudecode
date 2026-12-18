@@ -37,7 +37,7 @@ function runHook(input: Record<string, unknown>, enable: boolean): Record<string
     env,
     timeout: 20_000,
   });
-  return JSON.parse(out.trim().split('\n').filter(Boolean).pop() ?? '{}');
+  return JSON.parse(out);
 }
 
 describe('PreToolUse and secret_request', () => {
