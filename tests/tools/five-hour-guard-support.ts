@@ -52,6 +52,15 @@ export async function waitFor<T>(fn: () => T, ms = 20000, what = 'condition'): P
 }
 
 export const readJson = (file: string) => JSON.parse(readFileSync(file, 'utf8'));
+/** Read JSON from `file`, returning undefined only when the file is absent (a pause file may be renamed aside and replaced between an existence check and the read). Other errors are thrown. */
+export function readJsonIfPresent<T = unknown>(file: string): T | undefined {
+  try {
+    return JSON.parse(readFileSync(file, 'utf8')) as T;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+    throw error;
+  }
+}
 export const readText = (file: string) => (existsSync(file) ? readFileSync(file, 'utf8') : '');
 
 const children = new Set<ChildProcess>();
