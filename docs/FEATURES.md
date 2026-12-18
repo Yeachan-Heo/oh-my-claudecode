@@ -370,6 +370,7 @@ Off unless `OMC_OBSERVER=1`. It reads chat messages and writes what they decided
 - Chats: one-to-one chats are skipped unless `--include-direct`; `--chat <id>` (repeatable) keeps only the named chats. A chat without a known name is not written.
 - Model: one `claude -p` child per window (`scripts/provider/lib/claude-child.cjs`). Secrets are masked before the model sees the text.
 - Replay: `omc observe --replay <file.jsonl> --dry-run` prints the windows with no model call and no wiki write.
+- iMessage (Photon): `omc observe setup imessage` checks the SDK `@photon-ai/advanced-imessage` (installed under `~/.omc/observer/imessage/`) and the credentials, then saves `~/.omc/observer/imessage/config.json` (mode 0600). Secrets come from `PHOTON_PROJECT_SECRET` or `PHOTON_IMESSAGE_TOKEN`, never from the command line; `PHOTON_PROJECT_ID` and `PHOTON_IMESSAGE_ADDRESS` may also be passed as `--project-id` and `--address`. `omc observe --source imessage` listens to the saved line.
 - The project of a chat is kept in `<omcRoot>/observer/chats.json` from its first window, so renaming the group does not move its notes.
 
 ## Watch-PR Verdict Policy

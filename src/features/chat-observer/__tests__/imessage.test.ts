@@ -214,8 +214,8 @@ describe('imessage setup', () => {
     const { sdk } = fakeSdk([], groups);
     const fetch = async () => ({ ok: false, status: 401, json: async () => ({}), text: async () => '' });
     const result = await runImessageSetup({
-      env: {},
-      flags: { projectId: 'p', projectSecret: 'wrong' },
+      env: { PHOTON_PROJECT_SECRET: 'wrong' },
+      flags: { projectId: 'p' },
       configPath,
       loadSdk: async () => sdk,
       fetch,

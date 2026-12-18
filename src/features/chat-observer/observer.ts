@@ -1,5 +1,5 @@
-import { QUEUE_LIMIT, QUEUE_MAX_WAIT_MS } from './constants.js';
-import type { ChatEvent } from './types.js';
+import { QUEUE_LIMIT, QUEUE_MAX_WAIT_MS, TICK_MS } from './constants.js';
+import type { ChatEvent, ChatSource } from './types.js';
 import { WindowCollector, WindowQueue, type ChatWindow, type WindowOptions } from './windows.js';
 
 export interface ChatObserverOptions {
@@ -94,6 +94,28 @@ export class ChatObserver {
       this.idleWaiters = [];
       for (const wake of waiters) wake();
     }
+  }
+}
+
+/**
+ * Runs a live source until it stops (Ctrl+C or SIGTERM stops it). Open windows are checked every few seconds, and the
+ * windows still open at the end are handed over once.
+ */
+export async function runSource(source: ChatSource, observer: ChatObserver): Promise<void> {
+  const timer = setInterval(() => observer.tick(), TICK_MS);
+  const stop = (): void => {
+    void source.stop();
+  };
+  process.once('SIGINT', stop);
+  process.once('SIGTERM', stop);
+  try {
+    await source.start(event => observer.accept(event));
+  } finally {
+    clearInterval(timer);
+    process.off('SIGINT', stop);
+    process.off('SIGTERM', stop);
+    observer.drain();
+    await observer.settle();
   }
 }
 
