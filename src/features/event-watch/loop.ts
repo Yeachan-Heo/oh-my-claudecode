@@ -1,6 +1,7 @@
 import { resolve } from 'node:path';
 import { emitWatchEvent, type NotifyLike } from './emit.js';
 import { observeGitRepos } from './git.js';
+import { GITHUB_POLL_MS, createGithubState, observeGithub } from './github.js';
 import { gitStateFile } from './paths.js';
 import { createTmuxState, observeTmuxPanes, sampleTmuxPanes, type PaneSample } from './tmux.js';
 import { FatalWatchError, type WatchEvent } from './types.js';
@@ -14,6 +15,8 @@ export interface WatchOptions {
   staleMs: number;
   /** Words that report a new tmux tail line. */
   keywords: readonly string[];
+  /** owner/repo polled with the gh CLI for pull requests and workflow runs. */
+  github?: string;
 }
 
 export interface WatchDeps {
@@ -67,6 +70,17 @@ export function createWatcher(options: WatchOptions, deps: WatchDeps = {}): Watc
       await observeTmuxPanes(tmuxState, panes, nowMs, { staleMs: options.staleMs, keywords: options.keywords }, emit);
     },
   });
+
+  if (options.github !== undefined) {
+    const repo = options.github;
+    const githubState = createGithubState();
+    collectors.push({
+      name: 'github',
+      everyMs: GITHUB_POLL_MS,
+      nextDueMs: 0,
+      run: () => observeGithub(repo, githubState, emit),
+    });
+  }
 
   return {
     async tick(now: number = Date.now()): Promise<void> {

@@ -80,6 +80,7 @@ function parseWatchOptions(options: EventWatchOptions): WatchOptions | string {
     intervalMs: seconds * 1000,
     staleMs: minutes * 60_000,
     keywords,
+    github: options.gh,
   };
 }
 
