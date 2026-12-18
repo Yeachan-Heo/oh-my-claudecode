@@ -13,7 +13,8 @@ describe('progress draft text', () => {
   });
 
   it('cuts a 300-character line to 120 characters and keeps the end of the path', () => {
-    const path = `${'deep/'.repeat(50)}final/file.ts`;
+    const path = `${'deep/'.repeat(57)}final/file.ts`;
+    expect(`Read ${path}`.length).toBeGreaterThanOrEqual(300);
     const [line] = formatProgressDraft([{ kind: 'tool', tool: 'Read', arg: path }]).split('\n');
     expect(line).toHaveLength(120);
     expect(line.endsWith('final/file.ts')).toBe(true);
