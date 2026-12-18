@@ -1,0 +1,212 @@
+/**
+ * Tests for scripts/lib/toolprune.mjs: the proposal of tools a project never uses, the deny rules written to
+ * .claude/settings.local.json, the quiet window before SessionStart writes them, and the refusals.
+ */
+
+import { describe, expect, it } from 'vitest';
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync, existsSync } from 'fs';
+import { join } from 'path';
+import { tmpdir } from 'os';
+
+import {
+  TOOLPRUNE_CANDIDATES,
+  TOOLPRUNE_MCP_PREFIX,
+  applyTools,
+  proposeTools,
+  quietCheck,
+  restoreTools,
+  toolPruneMode,
+  toolPruneThresholds,
+} from '../../scripts/lib/toolprune.mjs';
+import { buildAllTools } from '../mcp/tool-registry.js';
+
+const PYTHON = `${TOOLPRUNE_MCP_PREFIX}python_repl`;
+const NOW = 1_800_000_000;
+
+function withTempDir(fn) {
+  const dir = mkdtempSync(join(tmpdir(), 'toolprune-test-'));
+  try {
+    return fn(dir);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+// A session of `project` with the given tool counts; `updatedAgo` seconds before NOW.
+function session(project, counts, updatedAgo = 3600) {
+  const tool_counts = { ...counts };
+  return {
+    project,
+    tool_counts,
+    last_tool: Object.keys(tool_counts)[0] ?? '',
+    total_calls: Object.values(tool_counts).reduce((sum, n) => sum + n, 0),
+    started_at: NOW - updatedAgo,
+    updated_at: NOW - updatedAgo,
+  };
+}
+
+// Every candidate except the two named ones is used, so only the named ones are unused.
+function usageExcept(excluded) {
+  const counts = { Read: 20 };
+  for (const tool of TOOLPRUNE_CANDIDATES) {
+    if (!excluded.includes(tool)) counts[tool] = 1;
+  }
+  return counts;
+}
+
+function statsOf(sessionList) {
+  return { sessions: Object.fromEntries(sessionList.map((s, i) => [`s${i}`, s])) };
+}
+
+describe('toolPruneMode and thresholds', () => {
+  it('is off unless OMC_TOOLPRUNE names propose or apply', () => {
+    expect(toolPruneMode({})).toBe('off');
+    expect(toolPruneMode({ OMC_TOOLPRUNE: 'propose' })).toBe('propose');
+    expect(toolPruneMode({ OMC_TOOLPRUNE: 'apply' })).toBe('apply');
+    expect(toolPruneMode({ OMC_TOOLPRUNE: 'yes' })).toBe('off');
+  });
+
+  it('uses the source defaults and falls back to them for values that are not positive integers', () => {
+    expect(toolPruneThresholds({})).toEqual({ sessions: 5, minCalls: 20, quietMinutes: 60 });
+    expect(
+      toolPruneThresholds({ OMC_TOOLPRUNE_SESSIONS: '3', OMC_TOOLPRUNE_MIN_CALLS: '10', OMC_TOOLPRUNE_QUIET_MINUTES: '5' }),
+    ).toEqual({ sessions: 3, minCalls: 10, quietMinutes: 5 });
+    expect(toolPruneThresholds({ OMC_TOOLPRUNE_SESSIONS: '0', OMC_TOOLPRUNE_MIN_CALLS: 'many' })).toEqual({
+      sessions: 5,
+      minCalls: 20,
+      quietMinutes: 60,
+    });
+  });
+});
+
+describe('candidates', () => {
+  it('are the built-in web and notebook tools and every MCP tool of the registry except the task list', () => {
+    const registryMcp = buildAllTools({ OMC_TASK_LIST: '1' })
+      .map((tool) => tool.name)
+      .filter((name) => name !== 'task_list')
+      .map((name) => `${TOOLPRUNE_MCP_PREFIX}${name}`)
+      .sort();
+    const mcp = TOOLPRUNE_CANDIDATES.filter((name) => name.startsWith(TOOLPRUNE_MCP_PREFIX)).sort();
+    expect(mcp).toEqual(registryMcp);
+    expect(TOOLPRUNE_CANDIDATES.filter((name) => !name.startsWith(TOOLPRUNE_MCP_PREFIX))).toEqual([
+      'NotebookEdit',
+      'WebSearch',
+      'WebFetch',
+    ]);
+  });
+
+  it('never include the tools that are never pruned', () => {
+    for (const name of ['Read', 'Edit', 'Write', 'Bash', 'Grep', 'Glob', 'Agent', 'Task', 'AskUserQuestion', 'TodoWrite']) {
+      expect(TOOLPRUNE_CANDIDATES).not.toContain(name);
+    }
+    expect(TOOLPRUNE_CANDIDATES).not.toContain(`${TOOLPRUNE_MCP_PREFIX}task_list`);
+  });
+});
+
+describe('proposeTools', () => {
+  it('proposes the candidates unused in the last five sessions of the project that have at least twenty calls each', () => {
+    const project = '/work/p';
+    const counts = usageExcept(['NotebookEdit', PYTHON]);
+    const stats = statsOf(
+      [1, 2, 3, 4, 5, 6].map((n) => session(project, { ...counts, Read: 30 }, n * 100)),
+    );
+    expect(proposeTools(stats, project, { sessions: 5, minCalls: 20 })).toEqual(['NotebookEdit', PYTHON]);
+  });
+
+  it('proposes nothing with four qualifying sessions', () => {
+    const project = '/work/p';
+    const stats = statsOf([1, 2, 3, 4].map((n) => session(project, usageExcept([]), n * 100)));
+    expect(proposeTools(stats, project, { sessions: 5, minCalls: 20 })).toEqual([]);
+  });
+
+  it('does not count sessions of another project or sessions below the call threshold', () => {
+    const project = '/work/p';
+    const stats = statsOf([
+      ...[1, 2, 3, 4].map((n) => session(project, usageExcept([]), n * 100)),
+      session('/work/other', usageExcept(['NotebookEdit'])),
+      session(project, { Read: 5 }, 900),
+    ]);
+    expect(proposeTools(stats, project, { sessions: 5, minCalls: 20 })).toEqual([]);
+  });
+
+  it('never lists Bash, and reads the thresholds it is given', () => {
+    const project = '/work/p';
+    const stats = statsOf([1, 2, 3].map((n) => session(project, { Read: 10 }, n * 100)));
+    const proposal = proposeTools(stats, project, { sessions: 3, minCalls: 10 });
+    expect(proposal).not.toContain('Bash');
+    expect(proposal).toContain('NotebookEdit');
+  });
+});
+
+describe('quietCheck', () => {
+  it('refuses while a session of the project was updated less than the quiet window ago, and names the minutes', () => {
+    const project = '/work/p';
+    const stats = statsOf([session(project, { Read: 1 }, 600)]);
+    const result = quietCheck(stats, project, { quietMinutes: 60, nowSec: NOW });
+    expect(result.ok).toBe(false);
+    expect(result.message).toContain('10 minutes ago');
+    expect(result.message).toContain('60 minutes');
+  });
+
+  it('allows the write once every session of the project is older than the window', () => {
+    const project = '/work/p';
+    const stats = statsOf([session(project, { Read: 1 }, 3600), session('/work/other', { Read: 1 }, 60)]);
+    expect(quietCheck(stats, project, { quietMinutes: 60, nowSec: NOW })).toEqual({ ok: true });
+  });
+});
+
+describe('applyTools and restoreTools', () => {
+  it('adds the deny rules next to the user entries and restores only the rules it added', () => {
+    withTempDir((repo) => {
+      mkdirSync(join(repo, '.claude'), { recursive: true });
+      const settingsPath = join(repo, '.claude', 'settings.local.json');
+      writeFileSync(
+        settingsPath,
+        JSON.stringify({ model: 'opus', permissions: { deny: ['Bash(rm -rf *)', 'WebFetch'] } }, null, 2),
+      );
+
+      const applied = applyTools(repo, ['WebFetch', 'NotebookEdit', PYTHON]);
+      expect(applied).toMatchObject({ ok: true, added: ['NotebookEdit', PYTHON] });
+      const afterApply = JSON.parse(readFileSync(settingsPath, 'utf8'));
+      expect(afterApply.model).toBe('opus');
+      expect(afterApply.permissions.deny).toEqual(['Bash(rm -rf *)', 'WebFetch', 'NotebookEdit', PYTHON]);
+      const state = JSON.parse(readFileSync(join(repo, '.omc', 'state', 'toolprune.json'), 'utf8'));
+      expect(state.tools).toEqual(['NotebookEdit', PYTHON]);
+
+      expect(restoreTools(repo)).toMatchObject({ ok: true, removed: ['NotebookEdit', PYTHON] });
+      const afterRestore = JSON.parse(readFileSync(settingsPath, 'utf8'));
+      expect(afterRestore.permissions.deny).toEqual(['Bash(rm -rf *)', 'WebFetch']);
+      expect(afterRestore.model).toBe('opus');
+      expect(existsSync(join(repo, '.omc', 'state', 'toolprune.json'))).toBe(false);
+    });
+  });
+
+  it('creates the settings file when the repository has none', () => {
+    withTempDir((repo) => {
+      expect(applyTools(repo, ['NotebookEdit']).ok).toBe(true);
+      const settings = JSON.parse(readFileSync(join(repo, '.claude', 'settings.local.json'), 'utf8'));
+      expect(settings.permissions.deny).toEqual(['NotebookEdit']);
+    });
+  });
+
+  it('refuses a settings file that is not valid JSON and leaves it byte for byte unchanged', () => {
+    withTempDir((repo) => {
+      mkdirSync(join(repo, '.claude'), { recursive: true });
+      const settingsPath = join(repo, '.claude', 'settings.local.json');
+      const broken = '{ "permissions": { "deny": [ ';
+      writeFileSync(settingsPath, broken);
+      const result = applyTools(repo, ['NotebookEdit']);
+      expect(result.ok).toBe(false);
+      expect(result.message).toContain('settings.local.json');
+      expect(readFileSync(settingsPath, 'utf8')).toBe(broken);
+      expect(existsSync(join(repo, '.omc', 'state', 'toolprune.json'))).toBe(false);
+    });
+  });
+
+  it('applies nothing when there is nothing new to add', () => {
+    withTempDir((repo) => {
+      expect(applyTools(repo, [])).toMatchObject({ ok: true, added: [] });
+      expect(existsSync(join(repo, '.claude', 'settings.local.json'))).toBe(false);
+    });
+  });
+});
