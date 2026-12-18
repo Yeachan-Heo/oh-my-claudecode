@@ -559,6 +559,7 @@ describe('run.cjs trusted hook Worker selection', () => {
   it.each([
     ['context-guard-stop.mjs', 'Stop'],
     ['workflow-drift-guard.mjs', 'Stop'],
+    ['text-toolcall-guard.mjs', 'Stop'],
     ['code-simplifier.mjs', 'Stop'],
     ['pre-compact.mjs', 'PreCompact'],
     ['permission-handler.mjs', 'PermissionRequest'],

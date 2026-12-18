@@ -147,6 +147,7 @@ const TRUSTED_WORKER_HOOKS = new Map([
   ['post-tool-rules-injector.mjs', { event: 'PostToolUse' }],
   ['context-guard-stop.mjs', { event: 'Stop' }],
   ['workflow-drift-guard.mjs', { event: 'Stop' }],
+  ['text-toolcall-guard.mjs', { event: 'Stop' }],
   ['code-simplifier.mjs', { event: 'Stop' }],
   ['pre-compact.mjs', { event: 'PreCompact' }],
   ['permission-handler.mjs', { event: 'PermissionRequest' }],
