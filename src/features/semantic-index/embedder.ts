@@ -88,6 +88,11 @@ async function embedBatch(config: SemanticConfig, batch: string[], options: Embe
   }
 }
 
+/** The text with secrets masked, as it is sent to a provider and as it is stored in the index. */
+export function maskText(text: string): string {
+  return mask(text);
+}
+
 /** One vector per input, in input order. Inputs are masked before they are sent. */
 export async function embedTexts(config: SemanticConfig, inputs: string[], options: EmbedOptions = {}): Promise<number[][]> {
   const vectors: number[][] = [];
