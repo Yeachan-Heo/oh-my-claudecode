@@ -1,0 +1,106 @@
+/**
+ * Event journal of the task lists: one numbered record per list change, written only with OMC_TASK_JOURNAL=1.
+ * Every case runs the real state hook (scripts/jev-task-list-state.mjs) in a temporary directory; no network.
+ */
+import { spawn } from 'node:child_process';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath, URL } from 'node:url';
+import process from 'node:process';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+
+const ROOT = fileURLToPath(new URL('../..', import.meta.url));
+const STATE_HOOK = join(ROOT, 'scripts', 'jev-task-list-state.mjs');
+const LIST_TOOL = 'mcp__plugin_oh-my-claudecode_t__task_list';
+const CASE_MS = 60_000;
+const RECORD = /^\d{12}\.json$/;
+
+let TMP;
+let counter = 0;
+
+beforeAll(() => {
+  TMP = mkdtempSync(join(tmpdir(), 'omc-task-journal-'));
+});
+
+afterAll(() => {
+  if (TMP) rmSync(TMP, { recursive: true, force: true });
+});
+
+/** A fresh log directory and home for one case. */
+function fresh() {
+  counter += 1;
+  const dir = join(TMP, `case-${counter}`);
+  return { dir, logs: join(dir, 'logs'), home: join(dir, 'home') };
+}
+
+/** Environment of a hook process: task lists on, the log directory of the case, the journal switch as given. */
+function envFor(c, extra = {}) {
+  const base = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^(OMC_|TYPESAFE_|ANTHROPIC_|CLAUDE|DISABLE_OMC)/i.test(k)));
+  return { ...base, HOME: c.home, USERPROFILE: c.home, OMC_TASK_LIST: '1', OMC_TASK_LIST_LOG_DIR: c.logs, ...extra };
+}
+
+/** Runs the state hook once with the given PostToolUse input. */
+function hook(c, input, environment) {
+  return new Promise((done, fail) => {
+    const child = spawn(process.execPath, [STATE_HOOK], { cwd: c.dir, env: environment, windowsHide: true });
+    let stdout = '';
+    child.stdout.on('data', (d) => { stdout += d; });
+    child.stderr.on('data', () => {});
+    child.on('error', fail);
+    child.on('close', (code) => done({ code, stdout }));
+    child.stdin.end(JSON.stringify({ hook_event_name: 'PostToolUse', cwd: c.dir, ...input }));
+  });
+}
+
+/** One list call of a session, as the PostToolUse hook gets it. */
+function listCall(sessionId, n, toolInput) {
+  return {
+    session_id: sessionId,
+    tool_name: LIST_TOOL,
+    tool_input: toolInput,
+    tool_use_id: `use-${sessionId}-${n}`,
+    tool_response: { content: [{ type: 'text', text: 'ok' }] },
+  };
+}
+
+const journalDir = (c) => join(c.logs, 'journal');
+const recordNames = (c) => (existsSync(journalDir(c)) ? readdirSync(journalDir(c)).filter((n) => RECORD.test(n)).sort() : []);
+const recordOf = (c, n) => JSON.parse(readFileSync(join(journalDir(c), `${String(n).padStart(12, '0')}.json`), 'utf8'));
+
+describe('event journal of the task lists', () => {
+  it('writes one numbered record per list change, in order, with the list after the change', async () => {
+    const c = fresh();
+    const environment = envFor(c, { OMC_TASK_JOURNAL: '1' });
+    const sid = 'journal-order';
+    await hook(c, listCall(sid, 1, { items: [{ content: 'Alpha', status: 'pending' }, { content: 'Beta', status: 'pending' }] }), environment);
+    await hook(c, listCall(sid, 2, { start: 1 }), environment);
+    await hook(c, listCall(sid, 3, { done: [1] }), environment);
+
+    expect(recordNames(c)).toEqual(['000000000001.json', '000000000002.json', '000000000003.json']);
+    const third = recordOf(c, 3);
+    expect(third).toMatchObject({ v: 1, seq: 3, session_id: sid, agent: 'main', tool: LIST_TOOL });
+    expect(third.items[0].status).toBe('completed');
+    expect(typeof third.ts).toBe('string');
+  }, CASE_MS);
+
+  it('writes nothing while OMC_TASK_JOURNAL is not 1', async () => {
+    const c = fresh();
+    await hook(c, listCall('journal-off', 1, { items: [{ content: 'Alpha', status: 'pending' }] }), envFor(c));
+    expect(existsSync(journalDir(c))).toBe(false);
+    expect(existsSync(join(c.logs, 'lists'))).toBe(true);
+  }, CASE_MS);
+
+  it('keeps two sessions writing in parallel at 40 records with no gaps and no repeats', async () => {
+    const c = fresh();
+    const environment = envFor(c, { OMC_TASK_JOURNAL: '1' });
+    const session = async (sid) => {
+      for (let n = 1; n <= 20; n += 1) await hook(c, listCall(sid, n, { append: [`${sid} task ${n}`] }), environment);
+    };
+    await Promise.all([session('parallel-a'), session('parallel-b')]);
+
+    const expected = Array.from({ length: 40 }, (_, i) => `${String(i + 1).padStart(12, '0')}.json`);
+    expect(recordNames(c)).toEqual(expected);
+    expect(recordOf(c, 40).seq).toBe(40);
+  }, CASE_MS);
+});
