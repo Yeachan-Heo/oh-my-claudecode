@@ -126,6 +126,7 @@
  * lengths stand when nothing fits), OMC_JEV_COMPACT_BLOCK_RETRY_MS (10 min) and OMC_JEV_COMPACT_BLOCK_RETRY_MAX_MS (6 h) bound the wait before a block whose request really went out and got no verdict is asked about again (the first interval is the base, then four times the last one, at most the cap; a request held back, skipped or cancelled is no attempt), and OMC_JEV_COMPACT_JEV_STAGES=active lets the verdicts decide what the stages of pasted text, long replies and agent messages to files decide by
  * fixed lengths while the verdicts run (the agent trim stays). The record gets `blocks` (counts and levels) and, with the switch set while the blocks switch is not off, `jev_stages`; the
  * background and preflight passes write a `verdicts_fill` record. See the section "verdicts of Jev on blocks of text" below for the rules.
+ * OMC_JEV_CHECKPOINT=active writes a PreCompact-shaped checkpoint with the current work before each main-loop compaction (writeJevCheckpoint).
  *
  * Second round (with the verdicts applied and the token cascade): when the prediction is still above the target after the second pass of the cascade, the results Jev rated and the
  * blocks Jev kept (level 2-3) stand in one queue in the order of Jev's ratings and come down from the lowest until the target is reached (a result to a trace and then removed, a block to
@@ -957,6 +958,7 @@ export async function readConfig($) {
     OMC_JEV_COMPACT_CHECKPOINT_MS: await $.env.get('OMC_JEV_COMPACT_CHECKPOINT_MS'),
     OMC_JEV_COMPACT_CHECKPOINT_INPUT_CHARS: await $.env.get('OMC_JEV_COMPACT_CHECKPOINT_INPUT_CHARS'),
     OMC_JEV_COMPACT_REGRET: await $.env.get('OMC_JEV_COMPACT_REGRET'),
+    OMC_JEV_CHECKPOINT: await $.env.get('OMC_JEV_CHECKPOINT'),
     OMC_JEV_BREAKER: await $.env.get('OMC_JEV_BREAKER'),
     OMC_JEV_MAX_RPM: await $.env.get('OMC_JEV_MAX_RPM'),
     OMC_JEV_BREAKER_DIR: await $.env.get('OMC_JEV_BREAKER_DIR'),
@@ -1112,6 +1114,9 @@ export async function readConfig($) {
     // Archive of calls and results (off unless OMC_JEV_COMPACT_ARCHIVE says shadow or active): the files of the cut results go to <state dir>/compaction-archive.
     archive: archiveModeOf(env.OMC_JEV_COMPACT_ARCHIVE),
     archiveDir: stateDir ? `${stateDir}/compaction-archive` : undefined,
+    // The state directory of the module (the checkpoint goes there) and the checkpoint switch (OMC_JEV_CHECKPOINT=active only; default off).
+    stateDir,
+    jevCheckpoint: String(env.OMC_JEV_CHECKPOINT ?? '').trim() === 'active',
     // The error digest of a cut error result (OMC_JEV_COMPACT_ERROR_DIGEST=1 only; see errorDigestOf).
     errorDigest: String(env.OMC_JEV_COMPACT_ERROR_DIGEST ?? '').trim() === '1',
     // Usage and model of every request of Jev in the records (off unless 1 or active).
@@ -8394,6 +8399,73 @@ async function decide($, e, cfg, record, started, pending, regretPins = []) {
   return { messages: built, before, after, predicted: record.tokens_after_pred, tokensBefore: tokens?.tokens, tokensAfter: record.tokens_after_pred, followed, cut: cfg.regret === 'off' ? undefined : regretCut(candidates) };
 }
 
+// OMC_JEV_CHECKPOINT=active: a PreCompact-shaped checkpoint written BEFORE the conversation is rebuilt. The host does not run the PreCompact hook on a
+// Jev compaction, so this module writes the checkpoint to the state dir with trigger `jev` (the fields mirror createCompactCheckpoint of
+// src/hooks/pre-compact/index.ts). scripts/lib/jev-compaction-state.mjs moves it into <omcRoot>/state/checkpoints at the next SessionStart after the
+// compaction and restores it once, with the renderer of scripts/lib/precompact-restore.mjs. The current work comes from the conversation the module
+// already has: the last user request, the last tool call and up to five recent file paths. Every text goes through the mask of the request text.
+const CURRENT_WORK_CHARS = 200;
+const CURRENT_WORK_FILES = 5;
+const CURRENT_WORK_WHERE_CHARS = 120;
+const CURRENT_WORK_FILE_TOOLS = new Set(['Edit', 'Write', 'MultiEdit', 'NotebookEdit', 'Read']);
+const isMetaText = (text) => /^(<system-reminder>|<task-notification>|\[SYSTEM NOTIFICATION)/i.test(String(text ?? '').trim());
+const pathOfInput = (input) => {
+  if (typeof input.file_path === 'string' && input.file_path) return input.file_path;
+  if (typeof input.notebook_path === 'string' && input.notebook_path) return input.notebook_path;
+  return undefined;
+};
+async function writeJevCheckpoint($, cfg, sessionId, rows) {
+  if (!cfg.jevCheckpoint || !cfg.stateDir || !sessionId) return;
+  try {
+    // The mask of the request text (userTask): a line that names a secret or private path is omitted, then the secrets are masked.
+    const clean = (text) => maskSecrets(omitSecretLines(text, cfg.privatePaths));
+    const list = Array.isArray(rows) ? rows : [];
+    let intent;
+    let action;
+    const files = [];
+    for (let i = list.length - 1; i >= 0 && (intent === undefined || action === undefined || files.length < CURRENT_WORK_FILES); i--) {
+      const m = list[i];
+      const text = typeof m?.text === 'string' ? m.text : '';
+      if (intent === undefined && m?.role === 'user' && text && !(m.toolResults || []).length && !isMetaText(text)) {
+        const masked = oneLine(clean(text));
+        intent = clip(masked, CURRENT_WORK_CHARS - 1) + (masked.length > CURRENT_WORK_CHARS - 1 ? '…' : '');
+      }
+      for (const u of m?.toolUses || []) {
+        const tool = String(u?.tool ?? '');
+        const input = u?.input && typeof u.input === 'object' ? u.input : {};
+        const file = pathOfInput(input);
+        if (action === undefined) {
+          const where = clip(oneLine(file !== undefined ? clean(file) : clean(String(input.command ?? input.pattern ?? input.url ?? ''))), CURRENT_WORK_WHERE_CHARS);
+          action = { tool, ...(where ? { where } : {}) };
+        }
+        if (file !== undefined && CURRENT_WORK_FILE_TOOLS.has(tool) && files.length < CURRENT_WORK_FILES) {
+          const path = clean(file);
+          if (path && !files.includes(path)) files.push(path);
+        }
+      }
+    }
+    const work = {};
+    if (intent) work.last_user_message = intent;
+    if (action?.tool) work.last_tool_call = action;
+    if (files.length) work.recent_files = files;
+    const created = isoNow();
+    const checkpoint = {
+      created_at: created,
+      session_id: sessionId,
+      trigger: 'jev',
+      active_modes: {},
+      todo_summary: { pending: 0, in_progress: 0, completed: 0 },
+      wisdom_exported: false,
+      background_jobs: { active: [], recent: [], stats: null },
+      ...(Object.keys(work).length ? { current_work: work } : {}),
+    };
+    await $.fs.write(`${cfg.stateDir}/checkpoint-jev-${created.replace(/[:.]/g, '-')}.json`, JSON.stringify(checkpoint, null, 2));
+  } catch (error) {
+    // The checkpoint never breaks the compaction; one record like the other errors of the module.
+    try { await writeRecord($, cfg, { ts: isoNow(), point: POINT, event: 'checkpoint_error', session_id: sessionId ?? null, agent_id: null, detail: clip(oneLine(maskSecrets(String(error?.message ?? error))), 200) }); } catch { /* quiet */ }
+  }
+}
+
 // --- checkpoint stage (OMC_JEV_COMPACT_CHECKPOINT) ---------------------------------------------------------------------------------------------------
 // When the text alone is over the threshold, the host's summary would replace the user's own messages as well. The checkpoint asks the model for a
 // summary of the rows before a cut E (the first row that stays) and puts it in one user row after row 0; the user's messages stay word for word and
@@ -8626,7 +8698,6 @@ async function checkpointRun($, e, cfg, record, decision) {
   session.checkpointTurn = session.turnCount;
   return { messages: built, before: record.chars_before, after, predicted, tokensBefore: tokens.tokens, tokensAfter: predicted, followed };
 }
-
 async function compact($, e, next) {
   // The point is off or its configuration unreadable: the built-in summary runs. One that replaces the messages of the main loop also ends the
   // wait for the measurement of an earlier compaction of this module, or the next request would be measured against that one.
@@ -8654,6 +8725,8 @@ async function compact($, e, next) {
   try {
     let sessionId;
     try { sessionId = await $.session.id(); } catch { sessionId = undefined; }
+    // The checkpoint goes out before the rebuild. The module's own request (ownThreshold, ownCompactInFlight) wrote its checkpoint there already, so it is skipped here. Main loop only.
+    if (e.agentId === undefined && !session.ownCompactInFlight) await writeJevCheckpoint($, cfg, sessionId, e.messages);
     const record = {
       ts: isoNow(), point: POINT, event: 'compact', session_id: sessionId ?? null, agent_id: e.agentId ?? null,
       trigger: e.trigger, mode: cfg.mode, messages_before: Array.isArray(e.messages) ? e.messages.length : 0,
@@ -8868,6 +8941,12 @@ async function ownThreshold($, e, next) {
     let reason;
     let detailText = '';
     // The verdicts of the blocks, so the compaction that follows finds them (a record `verdicts_fill` says what came of it).
+    // The checkpoint goes out BEFORE the host's compact call, so it exists when $.session.compact() runs (compact() skips its own via ownCompactInFlight).
+    if (cfg.jevCheckpoint) {
+      let id;
+      try { id = await $.session.id(); } catch { id = undefined; }
+      await writeJevCheckpoint($, cfg, id, messages);
+    }
     if (cfg.blocks !== 'off') await fillBeforeCompaction($, cfg, messages);
     try {
       session.ownCompactInFlight = true;
