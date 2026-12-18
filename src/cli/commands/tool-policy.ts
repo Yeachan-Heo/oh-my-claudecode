@@ -158,7 +158,7 @@ export function toolPolicyPackRemove(name: string, ctx: ToolPolicyContext): numb
 }
 
 export interface ToolPolicyTestOptions extends ToolPolicyContext {
-  event: string;
+  event?: string;
   tool: string;
   command?: string;
   path?: string;
@@ -174,8 +174,9 @@ const DECISIONS = ["allow", "ask", "deny", "instruct"];
  */
 export async function toolPolicyTest(options: ToolPolicyTestOptions): Promise<number> {
   const out = printerOf(options);
-  if (options.event !== "PreToolUse") {
-    out(`omc tool-policy: only PreToolUse is tested, not ${options.event}`);
+  const event = options.event ?? "PreToolUse";
+  if (event !== "PreToolUse") {
+    out(`omc tool-policy: only PreToolUse is tested, not ${event}`);
     return 1;
   }
   if (!DECISIONS.includes(options.expect)) {
@@ -230,12 +231,12 @@ function bashCallsOf(matches: Array<{ sourcePath: string; line: number; sessionI
       const content = (entry.message as { content?: unknown } | undefined)?.content;
       if (!Array.isArray(content)) continue;
       for (const block of content as Array<Record<string, unknown>>) {
-        const input = block.input as { command?: unknown } | undefined;
-        if (block.type !== "tool_use" || block.name !== "Bash" || typeof input?.command !== "string") continue;
+        const command = (block.input as { command?: unknown } | undefined)?.command;
+        if (block.type !== "tool_use" || block.name !== "Bash" || typeof command !== "string") continue;
         calls.push({
           sessionId: typeof entry.sessionId === "string" ? entry.sessionId : matchSession,
           timestamp: typeof entry.timestamp === "string" ? entry.timestamp : "-",
-          command: input.command,
+          command,
         });
       }
     }
@@ -265,7 +266,6 @@ export async function toolPolicyBacktest(name: string, options: ToolPolicyBackte
     limit: 100000,
     since: `${options.days ?? 7}d`,
     sessionId: options.session,
-    workingDirectory: options.cwd,
   });
   const calls = bashCallsOf(report.results);
   let hits = 0;
@@ -297,6 +297,8 @@ export async function toolPolicyStatus(ctx: ToolPolicyContext): Promise<number> 
   }
   out(`mode: ${config.mode}`);
   out(`enabled: ${[...config.enabled].join(", ") || "none"}`);
+  out(`OMC_TOOL_POLICY_TIMEOUT_MS: ${process.env.OMC_TOOL_POLICY_TIMEOUT_MS ?? "unset (3000 ms)"}`);
+  out(`OMC_TOOL_POLICY_NO_DOWNLOAD: ${process.env.OMC_TOOL_POLICY_NO_DOWNLOAD ?? "unset"}`);
   const summary = summarizeToolPolicyLog(await stateDirOf(ctx.cwd));
   out(`logged hits: ${summary.rows}`);
   return 0;
