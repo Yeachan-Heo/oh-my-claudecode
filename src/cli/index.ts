@@ -64,6 +64,7 @@ import {
   toolPolicyReview,
   toolPolicySetEnabled,
   toolPolicyShow,
+  toolPolicyBacktest,
   toolPolicyStatus,
   toolPolicyTest,
   toolPolicyTrust,
@@ -1411,6 +1412,15 @@ toolPolicyCmd
       file: options.file,
       expect: options.expect,
     });
+  });
+
+toolPolicyCmd
+  .command('backtest <policy>')
+  .description('Replay one catalog policy on the Bash calls of the local transcripts and list the calls it would refuse or ask about')
+  .option('--days <n>', 'the transcripts of the last n days', (value: string) => Number.parseInt(value, 10), 7)
+  .option('--session <id>', 'only this session')
+  .action(async (policy: string, options: { days: number; session?: string }) => {
+    process.exitCode = await toolPolicyBacktest(policy, { cwd: process.cwd(), days: options.days, session: options.session });
   });
 
 toolPolicyCmd

@@ -1,10 +1,11 @@
-import { existsSync } from "fs";
+import { existsSync, readFileSync } from "fs";
 import { homedir } from "os";
 import { join, resolve } from "path";
 // @ts-expect-error the tool policy core is a standalone hook-safe JavaScript module
 import { LOG_FILE, SCOPES, evaluateToolPolicies, loadToolPolicyConfig, scopePath, setPolicyEnabled, summarizeToolPolicyLog } from "../../../scripts/lib/tool-policy.mjs";
 // @ts-expect-error the tool policy core is a standalone hook-safe JavaScript module
-import { POLICIES } from "../../../scripts/lib/tool-policy-catalog.mjs";
+import { POLICIES, bashPipelines, maskArgv } from "../../../scripts/lib/tool-policy-catalog.mjs";
+import { searchSessionHistory } from "../../features/session-history-search/index.js";
 // @ts-expect-error the tool policy core is a standalone hook-safe JavaScript module
 import { policyTimeoutMs, testPolicyFile, trustPolicyFile } from "../../../scripts/lib/tool-policy-custom.mjs";
 // @ts-expect-error the tool policy core is a standalone hook-safe JavaScript module
@@ -191,6 +192,97 @@ export async function toolPolicyTest(options: ToolPolicyTestOptions): Promise<nu
   out(`decision: ${decision}${policy ? ` (policy ${policy})` : ""}`);
   if (verdict?.reason) out(verdict.reason);
   return decision === options.expect ? 0 : 1;
+}
+
+export interface ToolPolicyBacktestOptions extends ToolPolicyContext {
+  days?: number;
+  session?: string;
+}
+
+interface CatalogPolicy {
+  name: string;
+  tools: string[];
+  decide: (call: { toolName: string; toolInput: Record<string, unknown>; cwd: string; params: Record<string, unknown>; bash: unknown }) => {
+    decision: string;
+    reason: string;
+  };
+}
+
+/** The Bash calls in the transcript lines that a search matched: the session and the command of each. */
+function bashCallsOf(matches: Array<{ sourcePath: string; line: number; sessionId: string }>): Array<{ sessionId: string; timestamp: string; command: string }> {
+  const byFile = new Map<string, Map<number, string>>();
+  for (const match of matches) {
+    if (!match.sourcePath.endsWith(".jsonl")) continue;
+    const lines = byFile.get(match.sourcePath) ?? new Map<number, string>();
+    lines.set(match.line, match.sessionId);
+    byFile.set(match.sourcePath, lines);
+  }
+  const calls: Array<{ sessionId: string; timestamp: string; command: string }> = [];
+  for (const [path, lines] of byFile) {
+    const text = readFileSync(path, "utf8").split("\n");
+    for (const [lineNumber, matchSession] of lines) {
+      let entry: Record<string, unknown>;
+      try {
+        entry = JSON.parse(text[lineNumber - 1] ?? "") as Record<string, unknown>;
+      } catch {
+        continue;
+      }
+      const content = (entry.message as { content?: unknown } | undefined)?.content;
+      if (!Array.isArray(content)) continue;
+      for (const block of content as Array<Record<string, unknown>>) {
+        const input = block.input as { command?: unknown } | undefined;
+        if (block.type !== "tool_use" || block.name !== "Bash" || typeof input?.command !== "string") continue;
+        calls.push({
+          sessionId: typeof entry.sessionId === "string" ? entry.sessionId : matchSession,
+          timestamp: typeof entry.timestamp === "string" ? entry.timestamp : "-",
+          command: input.command,
+        });
+      }
+    }
+  }
+  return calls;
+}
+
+/**
+ * Replays one policy on the Bash calls of the local transcripts from the last --days days (or one session), and prints each call
+ * the policy refuses or asks about. The policy is a catalog name, or a policy file (a path ending in .mjs, run without trust). The
+ * transcripts are found by the session history search.
+ */
+export async function toolPolicyBacktest(name: string, options: ToolPolicyBacktestOptions): Promise<number> {
+  const out = printerOf(options);
+  const isFile = name.endsWith(".mjs");
+  const policy = isFile ? undefined : (POLICIES as CatalogPolicy[]).find((item) => item.name === name);
+  if (!isFile && !policy) {
+    out(`omc tool-policy: unknown policy ${name}`);
+    return 1;
+  }
+  if (policy && !policy.tools.includes("Bash")) {
+    out(`omc tool-policy: backtest replays Bash calls; ${name} covers ${policy.tools.join(", ")}`);
+    return 1;
+  }
+  const report = await searchSessionHistory({
+    query: "Bash",
+    limit: 100000,
+    since: `${options.days ?? 7}d`,
+    sessionId: options.session,
+    workingDirectory: options.cwd,
+  });
+  const calls = bashCallsOf(report.results);
+  let hits = 0;
+  for (const call of calls) {
+    const result = policy
+      ? policy.decide({ toolName: "Bash", toolInput: { command: call.command }, cwd: options.cwd, params: {}, bash: bashPipelines(call.command) })
+      : await testPolicyFile({
+          file: resolve(options.cwd, name),
+          call: { eventType: "PreToolUse", toolName: "Bash", toolInput: { command: call.command }, payload: {}, sessionId: call.sessionId },
+          timeoutMs: policyTimeoutMs(),
+        });
+    if (result.decision === "allow") continue;
+    hits += 1;
+    out(`${call.timestamp} ${call.sessionId} ${result.decision}: ${String(maskArgv(call.command)).slice(0, 200)}`);
+  }
+  out(`${hits} hit(s) in ${calls.length} Bash call(s)`);
+  return 0;
 }
 
 /** Prints the switch: its files, the mode, the enabled policies, and the number of logged hits. */
