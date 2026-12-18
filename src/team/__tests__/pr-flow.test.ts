@@ -1,0 +1,217 @@
+import { afterAll, afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { getOmcRoot } from '../../lib/worktree-paths.js';
+import { executeTeamApiOperation } from '../api-interop.js';
+import { ensureWorkerWorktree, cleanupTeamWorktrees } from '../git-worktree.js';
+import { getWorkerEnv } from '../model-contract.js';
+import { startTeamV2 } from '../runtime-v2.js';
+import { generateWorkerOverlay } from '../worker-bootstrap.js';
+
+const PR_FLOW = 'OMC_TEAM_PR_FLOW';
+const previousPrFlow = process.env[PR_FLOW];
+
+afterAll(() => {
+  if (previousPrFlow === undefined) delete process.env[PR_FLOW];
+  else process.env[PR_FLOW] = previousPrFlow;
+});
+
+const baseParams = {
+  teamName: 'pr-team',
+  workerName: 'worker-1',
+  agentType: 'claude' as const,
+  tasks: [{ id: '1', subject: 'Open a PR', description: 'Change one file.' }],
+  cwd: '/tmp/pr-team',
+};
+
+describe('PR flow: worker environment', () => {
+  it('passes OMC_TEAM_PR_FLOW to the worker when the leader sets it', () => {
+    expect(getWorkerEnv('pr-team', 'worker-1', 'claude', { OMC_TEAM_PR_FLOW: '1' }).OMC_TEAM_PR_FLOW).toBe('1');
+  });
+
+  it('does not add OMC_TEAM_PR_FLOW when the leader does not set it', () => {
+    expect(getWorkerEnv('pr-team', 'worker-1', 'claude', {}).OMC_TEAM_PR_FLOW).toBeUndefined();
+  });
+});
+
+describe('PR flow: worker overlay', () => {
+  it('adds the publication step with gh pr create and the merge prohibition', () => {
+    const overlay = generateWorkerOverlay({ ...baseParams, prFlowBaseBranch: 'main' });
+    expect(overlay).toContain('git push -u origin HEAD');
+    expect(overlay).toContain('gh pr view "$(git branch --show-current)"');
+    expect(overlay).toContain('gh pr create --fill --base main');
+    expect(overlay).toContain('Never run `gh pr merge`');
+    expect(overlay).toContain('PR: <url>');
+    expect(overlay).toContain('HELP: gh pr create failed: <stderr>');
+  });
+
+  it('keeps the overlay free of the publication step without the switch', () => {
+    const overlay = generateWorkerOverlay(baseParams);
+    expect(overlay).not.toContain('gh pr create');
+    expect(overlay).not.toContain('gh pr merge');
+    expect(overlay).not.toContain('PR: <url>');
+  });
+});
+
+describe('PR flow: completion requires a PR line', () => {
+  let cwd: string;
+  const teamName = 'pr-complete-team';
+
+  beforeEach(async () => {
+    cwd = await mkdtemp(join(tmpdir(), 'omc-pr-flow-complete-'));
+    process.env[PR_FLOW] = '1';
+    const base = join(getOmcRoot(cwd), 'state', 'team', teamName);
+    await mkdir(join(base, 'tasks'), { recursive: true });
+    await mkdir(join(base, 'mailbox'), { recursive: true });
+    await mkdir(join(base, 'events'), { recursive: true });
+    await writeFile(join(base, 'config.json'), JSON.stringify({
+      name: teamName,
+      task: 'pr flow',
+      agent_type: 'executor',
+      worker_count: 1,
+      max_workers: 20,
+      workers: [{ name: 'worker-1', index: 1, role: 'executor', assigned_tasks: [] }],
+      created_at: new Date().toISOString(),
+      tmux_session: 'test:0',
+      next_task_id: 2,
+    }, null, 2));
+    await writeFile(join(base, 'tasks', '1.json'), JSON.stringify({
+      id: '1',
+      subject: 'PR task',
+      description: 'open a pull request',
+      status: 'pending',
+      owner: 'worker-1',
+      created_at: new Date().toISOString(),
+      version: 1,
+    }, null, 2));
+  });
+
+  afterEach(async () => {
+    delete process.env[PR_FLOW];
+    await rm(cwd, { recursive: true, force: true });
+  });
+
+  async function claimed(): Promise<string> {
+    const claim = await executeTeamApiOperation('claim-task', {
+      team_name: teamName,
+      task_id: '1',
+      worker: 'worker-1',
+    }, cwd);
+    if (!claim.ok) throw new Error(`claim failed: ${JSON.stringify(claim.error)}`);
+    return (claim.data as { claimToken?: string }).claimToken as string;
+  }
+
+  it('rejects a completed result without a PR line', async () => {
+    const claimToken = await claimed();
+    const completed = await executeTeamApiOperation('transition-task-status', {
+      team_name: teamName,
+      task_id: '1',
+      from: 'in_progress',
+      to: 'completed',
+      claim_token: claimToken,
+      result: 'Summary: x',
+    }, cwd);
+    expect(completed.ok).toBe(false);
+    if (completed.ok) return;
+    expect(completed.error.code).toBe('invalid_input');
+    expect(completed.error.message).toBe('result must contain PR: <url> in PR flow');
+  });
+
+  it('accepts a completed result with a PR line', async () => {
+    const claimToken = await claimed();
+    const completed = await executeTeamApiOperation('transition-task-status', {
+      team_name: teamName,
+      task_id: '1',
+      from: 'in_progress',
+      to: 'completed',
+      claim_token: claimToken,
+      result: 'Summary: x\nPR: https://github.com/o/r/pull/3',
+    }, cwd);
+    expect(completed.ok).toBe(true);
+  });
+
+  it('does not require a PR line without the switch', async () => {
+    delete process.env[PR_FLOW];
+    const claimToken = await claimed();
+    const completed = await executeTeamApiOperation('transition-task-status', {
+      team_name: teamName,
+      task_id: '1',
+      from: 'in_progress',
+      to: 'completed',
+      claim_token: claimToken,
+      result: 'Summary: x',
+    }, cwd);
+    expect(completed.ok).toBe(true);
+  });
+});
+
+describe('PR flow: leader start', () => {
+  let cwd: string;
+
+  beforeEach(async () => {
+    cwd = await mkdtemp(join(tmpdir(), 'omc-pr-flow-start-'));
+    process.env[PR_FLOW] = '1';
+  });
+
+  afterEach(async () => {
+    delete process.env[PR_FLOW];
+    await rm(cwd, { recursive: true, force: true });
+  });
+
+  it('refuses to start with auto-merge', async () => {
+    await expect(startTeamV2({
+      teamName: 'pr-start-team',
+      workerCount: 1,
+      agentTypes: ['claude'],
+      tasks: [{ subject: 'Task', description: 'Do it' }],
+      cwd,
+      autoMerge: true,
+    })).rejects.toThrow('PR flow excludes auto-merge');
+  });
+});
+
+describe('ensureWorkerWorktree resumeBranch', () => {
+  let repoDir: string;
+  const teamName = 'resume-team';
+
+  beforeEach(() => {
+    repoDir = mkdtempSync(join(tmpdir(), 'omc-resume-branch-'));
+    execFileSync('git', ['init'], { cwd: repoDir, stdio: 'pipe' });
+    execFileSync('git', ['config', 'user.email', 'test@test.com'], { cwd: repoDir, stdio: 'pipe' });
+    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: repoDir, stdio: 'pipe' });
+    writeFileSync(join(repoDir, 'README.md'), '# Test\n');
+    execFileSync('git', ['add', '.'], { cwd: repoDir, stdio: 'pipe' });
+    execFileSync('git', ['commit', '-m', 'Initial commit'], { cwd: repoDir, stdio: 'pipe' });
+    execFileSync('git', ['branch', 'feature/x'], { cwd: repoDir, stdio: 'pipe' });
+  });
+
+  afterEach(() => {
+    try {
+      cleanupTeamWorktrees(teamName, repoDir);
+    } catch { /* ignore */ }
+    rmSync(repoDir, { recursive: true, force: true });
+  });
+
+  it('checks out an existing branch instead of creating the worker branch', () => {
+    const info = ensureWorkerWorktree(teamName, 'worker-1', repoDir, {
+      mode: 'named',
+      requireCleanLeader: false,
+      resumeBranch: 'feature/x',
+    });
+    expect(info?.branch).toBe('feature/x');
+    expect(info?.created).toBe(true);
+    const head = execFileSync('git', ['symbolic-ref', '--short', 'HEAD'], { cwd: info!.path, encoding: 'utf8' }).trim();
+    expect(head).toBe('feature/x');
+  });
+
+  it('refuses resumeBranch outside named mode', () => {
+    expect(() => ensureWorkerWorktree(teamName, 'worker-2', repoDir, {
+      mode: 'detached',
+      requireCleanLeader: false,
+      resumeBranch: 'feature/x',
+    })).toThrow('resume_branch_requires_named_mode');
+  });
+});
