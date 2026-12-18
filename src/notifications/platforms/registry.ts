@@ -1,0 +1,47 @@
+/**
+ * Chat platform adapters. A platform is an adapter with an id: it sends notifications, and optionally receives
+ * messages. The built-in adapters and any registered ones are looked up by id; a platform is active when its
+ * switch OMC_<ID>=1 is set (the id upper-cased, with dashes as underscores).
+ */
+
+import type { NotificationPayload, NotificationResult } from "../types.js";
+import type { InboundMessage } from "../inbound-router.js";
+import { BUILTIN_PLATFORM_ADAPTERS } from "./builtin.js";
+
+/** Receives one inbound message. The caller applies the sender gate, deduplication and routing. */
+export type InboundHandler = (message: InboundMessage) => void;
+
+export interface PlatformAdapter {
+  /** Platform id: the value of the route `platform` field and of the notification platform name. */
+  readonly id: string;
+  /** Deliver one notification. Errors are reported in the result, never thrown. */
+  send(payload: NotificationPayload): Promise<NotificationResult>;
+  /** Receive messages until `signal` aborts. Only adapters that take input implement it. */
+  startInbound?(onMessage: InboundHandler, signal: AbortSignal, log: (message: string) => void): Promise<void>;
+}
+
+const adapters = new Map<string, PlatformAdapter>();
+for (const adapter of BUILTIN_PLATFORM_ADAPTERS) adapters.set(adapter.id, adapter);
+
+/** Add an adapter under its id. A second adapter with the same id replaces the first. */
+export function registerPlatform(adapter: PlatformAdapter): void {
+  adapters.set(adapter.id, adapter);
+}
+
+export function platformAdapter(id: string): PlatformAdapter | undefined {
+  return adapters.get(id);
+}
+
+export function platformAdapters(): PlatformAdapter[] {
+  return [...adapters.values()];
+}
+
+/** The environment switch of a platform: OMC_<ID>, with dashes read as underscores. */
+export function platformSwitchName(id: string): string {
+  return `OMC_${id.toUpperCase().replace(/-/g, "_")}`;
+}
+
+/** An adapter is active when its switch is set to 1. */
+export function isAdapterActivated(id: string, env: NodeJS.ProcessEnv = process.env): boolean {
+  return platformAdapter(id) !== undefined && env[platformSwitchName(id)] === "1";
+}

@@ -33,6 +33,7 @@ import {
   validateSlackChannel,
   validateSlackUsername,
 } from "./config.js";
+import { isAdapterActivated, platformAdapters } from "./platforms/registry.js";
 
 /** Per-request timeout for individual platform sends */
 const SEND_TIMEOUT_MS = 10_000;
@@ -947,6 +948,12 @@ export async function dispatchNotifications(
     );
   if (slackBotConfig?.enabled) {
     promises.push(sendSlackBot(slackBotConfig, payloadFor("slack-bot")));
+  }
+
+  // Chat adapters (platforms/): each one whose OMC_<ID>=1 switch is set sends the payload.
+  for (const adapter of platformAdapters()) {
+    if (!isAdapterActivated(adapter.id)) continue;
+    promises.push(adapter.send(payloadFor(adapter.id)));
   }
 
   if (promises.length === 0) {

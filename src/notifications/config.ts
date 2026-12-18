@@ -10,6 +10,7 @@ import { join } from "path";
 import { getClaudeConfigDir } from "../utils/config-dir.js";
 import { parseReplyRoutes } from "./inbound-router.js";
 import { parseXReplyConfig } from "./x-poll.js";
+import { isAdapterActivated, platformAdapters } from "./platforms/registry.js";
 import type {
   NotificationConfig,
   NotificationEvent,
@@ -669,6 +670,13 @@ export function getEnabledPlatforms(
   checkPlatform("slack");
   checkPlatform("slack-bot");
   checkPlatform("webhook");
+
+  // Chat adapters are enabled by their switch alone; an event that disables notifications turns them off too.
+  if (eventConfig?.enabled !== false) {
+    for (const adapter of platformAdapters()) {
+      if (isAdapterActivated(adapter.id)) platforms.push(adapter.id);
+    }
+  }
 
   return platforms;
 }

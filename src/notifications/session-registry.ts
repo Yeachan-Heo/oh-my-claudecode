@@ -88,7 +88,7 @@ interface LockFileSnapshot {
 // ============================================================================
 
 export interface SessionMapping {
-  platform: "discord-bot" | "telegram" | "slack-bot";
+  platform: string;
   messageId: string;
   sessionId: string;
   tmuxPaneId: string;

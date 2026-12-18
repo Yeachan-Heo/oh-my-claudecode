@@ -67,6 +67,8 @@ import {
   type InboundMessage,
 } from "./inbound-router.js";
 import { pollXMentions } from "./x-poll.js";
+import { decideAdapterMessage, MessageDeduper, senderAllowed } from "./platforms/inbound.js";
+import { isAdapterActivated, platformAdapters } from "./platforms/registry.js";
 import { writeApprovalDecision } from "../graph/runtime/remote-approval.js";
 
 import type { ReplyConfig, XReplyConfig } from "./types.js";
@@ -575,7 +577,59 @@ function routeInbound(message: InboundMessage, config: ReplyListenerDaemonConfig
   return true;
 }
 
-const ROUTE_PLATFORM_LABEL: Record<InboundMessage["platform"], string> = {
+/** Messages of the chat adapters that are already handled: a redelivered message is injected once. */
+const adapterDeduper = new MessageDeduper();
+
+/**
+ * Handle one message of a chat adapter: the sender gate, deduplication, then a reply to a registered notification
+ * (approval or injection) or the chat route. A message with no route is logged and injects nothing.
+ */
+async function handleAdapterMessage(
+  message: InboundMessage,
+  config: ReplyListenerDaemonConfig,
+  state: ReplyListenerState,
+  rateLimiter: RateLimiter,
+): Promise<void> {
+  const decision = decideAdapterMessage(message, {
+    routes: config.routes ?? [],
+    allowed: (platform, senderId) => senderAllowed(platform, senderId),
+    firstSeen: (platform, messageId) => adapterDeduper.firstSeen(`${platform}:${messageId}`),
+    lookupReply: (platform, messageId) => lookupByMessageId(platform, messageId),
+    paneOfSession: (sessionId) => lookupBySessionId(sessionId)?.tmuxPaneId,
+  });
+  switch (decision.action) {
+    case "drop":
+      log(`REJECTED ${message.platform} message ${message.messageId}: ${decision.reason}`);
+      return;
+    case "none":
+      log(`${message.platform} message ${message.messageId} is not a reply and has no route; not injected`);
+      return;
+    case "route":
+      if (!routeInbound(message, config)) log(`WARN: ${message.platform} route ${decision.match.key} was not queued`);
+      return;
+    case "reply": {
+      const { mapping } = decision;
+      if (mapping.approvalRef) {
+        if (handleApprovalReply(mapping.approvalRef, message.text, message.platform) === null) {
+          log(`${message.platform} reply on approval message ${message.replyTo} was not a decision; ignored`);
+        }
+        return;
+      }
+      if (!rateLimiter.canProceed()) {
+        log(`WARN: Rate limit exceeded, dropping ${message.platform} message ${message.messageId}`);
+        state.errors++;
+        return;
+      }
+      const success = await injectReply(mapping.tmuxPaneId, message.text, message.platform, config, mapping);
+      if (success) state.messagesInjected++;
+      else state.errors++;
+      writeDaemonState(state);
+      return;
+    }
+  }
+}
+
+const ROUTE_PLATFORM_LABEL: Record<string, string> = {
   telegram: "telegram",
   "discord-bot": "discord",
   "slack-bot": "slack",
@@ -599,7 +653,7 @@ export async function deliverRoutedMessages(
         state.errors++;
         continue;
       }
-      const success = await injectReply(paneId, text, ROUTE_PLATFORM_LABEL[route.platform], {
+      const success = await injectReply(paneId, text, ROUTE_PLATFORM_LABEL[route.platform] ?? route.platform, {
         ...config,
         maxMessageLength: route.maxInjectChars,
       });
@@ -1695,8 +1749,27 @@ async function pollLoop(): Promise<void> {
     }
   }
 
+  // Chat adapters that take input (platforms/): each runs until shutdown.
+  const adapterAbort = new AbortController();
+  for (const adapter of platformAdapters()) {
+    if (!adapter.startInbound || !isAdapterActivated(adapter.id)) continue;
+    adapter
+      .startInbound(
+        (message) => {
+          handleAdapterMessage(message, config, state, rateLimiter).catch((error) => {
+            log(`ERROR: ${adapter.id} message failed: ${String(error)}`);
+          });
+        },
+        adapterAbort.signal,
+        log,
+      )
+      .catch((error) => log(`ERROR: ${adapter.id} inbound stopped: ${String(error)}`));
+    log(`${adapter.id} adapter listener started`);
+  }
+
   // Graceful shutdown handlers
   const shutdown = () => {
+    adapterAbort.abort();
     log("Shutdown signal received");
     state.isRunning = false;
     if (slackSocket) {
