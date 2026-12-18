@@ -612,6 +612,18 @@ The denial text names the active mode, the plans directory, and the `/oh-my-clau
 
 Limits: the guard checks only the four write tools, so a `Bash` command can still write. A memory directory of a project that has no entry under `projects/` yet is not in the roots.
 
+#### Generated File Guard (`pre-tool-enforcer.mjs`)
+
+Opt-in guard against editing generated files by hand. With `OMC_GENERATED_FILE_GUARD=1`, a `Write`, `Edit`, `MultiEdit` or `NotebookEdit` call is denied when its target is a generated file. The target is the first non-blank path field of the call (`file_path`, `filePath`, `notebook_path`, `path` or `file`), resolved against the call's `cwd`. A file is generated when its name matches a known generator output (for example `*.pb.go`, `*_pb2.py`, `*.g.dart`, `zz_generated*.go`), or when a comment in its leading header carries a generator marker such as `DO NOT EDIT`, `@generated` or `auto-generated`. The header is the comment lines before the first code line, within the first 1024 bytes and 40 lines; a shebang line does not end it. A marker on a later line, or after code, does not count. A file that is missing or cannot be read is not refused.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `OMC_GENERATED_FILE_GUARD` | (unset) | Only `1` enables the guard. Any other value leaves it off. |
+
+The denial text names the file and the marker that matched, and asks for the change in the generator's source. The guard does not depend on the other pre-tool switches. With `OMC_JEV_DENIAL_COUNTER=1` the refusal also goes through the [denial counter](#denial-counter) under the guard name `generated-file`.
+
+Limits, by design. The guard covers only the four write tools: a write through a `Bash` command (for example `sed -i` or a redirect) is not checked.
+
 #### Team Runtime Variables
 
 One opt-in variable of the team runtime (`src/team/`). It leaves behavior unchanged when unset.
