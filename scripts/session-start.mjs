@@ -2232,6 +2232,23 @@ ${contextText ? cleanBlock(cleanContent.replace(/\r\n/g, '\n')) : cleanContent}
       additionalContext = buildSessionStartAdditionalContext(messages);
     }
 
+    // Plan reminder (opt-in OMC_PLAN_REMINDER=1, scripts/lib/plan-reminder.mjs): on startup and clear, the project's latest plan
+    // is fitted after the handoff block and before the advisories. It is claimed once the final context carries it.
+    let planClaim = null;
+    if ((data.source === 'startup' || data.source === 'clear') && sessionId && process.env.OMC_PLAN_REMINDER === '1') {
+      try {
+        const { preparePlanReminder } = await import(pathToFileURL(join(__dirname, 'lib', 'plan-reminder.mjs')).href);
+        planClaim = preparePlanReminder({ directory, omcRoot, data, env: process.env });
+      } catch {
+        // The plan reminder is advisory: never break session start on a plan error.
+      }
+    }
+    const planDelivered = planClaim ? fitStartBlocks(messages, [planClaim], resolveSessionStartContextBudget()) : [];
+    if (planDelivered.length > 0) {
+      messages = [...messages, ...planDelivered];
+      additionalContext = buildSessionStartAdditionalContext(messages);
+    }
+
     // model-overlay: the block for the session model is fitted after the handoff block and committed with the other
     // blocks, once the final context carries it (see below).
     let overlayBlock = null;
@@ -2271,6 +2288,9 @@ ${contextText ? cleanBlock(cleanContent.replace(/\r\n/g, '\n')) : cleanContent}
     // Claim only what the final context carries (after the context is built, as the restore claim is).
     if (handoffDelivered.length > 0) {
       commitDeliveredStartBlocks([handoffClaim.block], handoffDelivered, additionalContext);
+    }
+    if (planDelivered.length > 0) {
+      commitDeliveredStartBlocks([planClaim], planDelivered, additionalContext);
     }
     if (overlayDelivered.length > 0) {
       commitDeliveredStartBlocks([overlayBlock], overlayDelivered, additionalContext);
