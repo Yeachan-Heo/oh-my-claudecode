@@ -1,0 +1,184 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { delimiter, join } from "node:path";
+
+const directories: string[] = [];
+const TOKEN = "ops_test_service_token";
+
+interface OpSandbox {
+  bin: string;
+  configDir: string;
+  counter: string;
+  envDump: string;
+}
+
+/**
+ * A fake `op` program on PATH: a real child process, not a stub in the feature code. It accepts only
+ * `op read op://V/I/f`, appends one line to `counter`, dumps its environment to `envDump` and prints 123:ABC.
+ * The service token file is written with `tokenMode`.
+ */
+function opSandbox(tokenMode = 0o600): OpSandbox {
+  const root = mkdtempSync(join(tmpdir(), "omc-secrets-op-"));
+  directories.push(root);
+  const bin = join(root, "bin");
+  const configDir = join(root, "claude");
+  const secretsDir = join(configDir, ".omc", "secrets");
+  mkdirSync(bin, { recursive: true });
+  mkdirSync(secretsDir, { recursive: true });
+  const counter = join(root, "op-runs.txt");
+  const envDump = join(root, "op-env.json");
+  const op = join(bin, "op");
+  writeFileSync(
+    op,
+    [
+      `#!${process.execPath}`,
+      'const fs = require("node:fs");',
+      'if (process.argv[2] !== "read" || process.argv[3] !== "op://V/I/f") process.exit(2);',
+      `fs.appendFileSync(${JSON.stringify(counter)}, "run\\n");`,
+      `fs.writeFileSync(${JSON.stringify(envDump)}, JSON.stringify(process.env));`,
+      'process.stdout.write("123:ABC\\n");',
+      "",
+    ].join("\n"),
+  );
+  chmodSync(op, 0o755);
+  const tokenFile = join(secretsDir, "op-token");
+  writeFileSync(tokenFile, `${TOKEN}\n`);
+  chmodSync(tokenFile, tokenMode);
+  return { bin, configDir, counter, envDump };
+}
+
+function writeConfig(sb: OpSandbox, secrets: Record<string, unknown>): void {
+  writeFileSync(join(sb.configDir, ".omc-config.json"), JSON.stringify({ secrets }));
+}
+
+function enter(sb: OpSandbox): void {
+  vi.stubEnv("CLAUDE_CONFIG_DIR", sb.configDir);
+  vi.stubEnv("PATH", `${sb.bin}${delimiter}${process.env.PATH ?? ""}`);
+}
+
+function runs(counter: string): number {
+  return existsSync(counter) ? readFileSync(counter, "utf8").split("\n").filter(Boolean).length : 0;
+}
+
+async function loadModules() {
+  vi.resetModules();
+  const config = await import("../config.js");
+  const helper = await import("../secrets-helper.js");
+  return { ...config, ...helper };
+}
+
+describe("notification secrets from 1Password (secrets.op)", () => {
+  beforeEach(() => {
+    vi.stubEnv("OMC_TELEGRAM_BOT_TOKEN", "");
+    vi.stubEnv("OMC_TELEGRAM_NOTIFIER_BOT_TOKEN", "");
+    vi.stubEnv("OMC_TELEGRAM_CHAT_ID", "1");
+    vi.stubEnv("OMC_SECRETS_HELPER", "1");
+    vi.stubEnv("OMC_SECRETS_OP", "1");
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllEnvs();
+    vi.restoreAllMocks();
+    for (const dir of directories.splice(0)) rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("fills the telegram token from an op reference", async () => {
+    const sb = opSandbox();
+    writeConfig(sb, { op: { OMC_TELEGRAM_BOT_TOKEN: "op://V/I/f" } });
+    enter(sb);
+    const { getNotificationConfig } = await loadModules();
+    expect(getNotificationConfig()?.telegram?.botToken).toBe("123:ABC");
+  });
+
+  it("runs op once within the 300 s window", async () => {
+    const sb = opSandbox();
+    writeConfig(sb, { op: { OMC_TELEGRAM_BOT_TOKEN: "op://V/I/f" } });
+    enter(sb);
+    const { getNotificationConfig } = await loadModules();
+    getNotificationConfig();
+    getNotificationConfig();
+    expect(runs(sb.counter)).toBe(1);
+  });
+
+  it("runs op again after the 300 s window", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-12-19T10:00:00Z"));
+    const sb = opSandbox();
+    writeConfig(sb, { op: { OMC_TELEGRAM_BOT_TOKEN: "op://V/I/f" } });
+    enter(sb);
+    const { getNotificationConfig } = await loadModules();
+    getNotificationConfig();
+    vi.setSystemTime(new Date("2026-12-19T10:05:01Z"));
+    getNotificationConfig();
+    expect(runs(sb.counter)).toBe(2);
+  });
+
+  it("gives op only the service token, the two desktop switches, PATH and HOME", async () => {
+    const sb = opSandbox();
+    writeConfig(sb, { op: { OMC_TELEGRAM_BOT_TOKEN: "op://V/I/f" } });
+    enter(sb);
+    const { getNotificationConfig } = await loadModules();
+    getNotificationConfig();
+    const env = JSON.parse(readFileSync(sb.envDump, "utf8")) as Record<string, string>;
+    expect(Object.keys(env).sort()).toEqual(
+      ["HOME", "OP_BIOMETRIC_UNLOCK_ENABLED", "OP_LOAD_DESKTOP_APP_SETTINGS", "OP_SERVICE_ACCOUNT_TOKEN", "PATH"].sort(),
+    );
+    expect(env.OP_LOAD_DESKTOP_APP_SETTINGS).toBe("false");
+    expect(env.OP_BIOMETRIC_UNLOCK_ENABLED).toBe("false");
+    expect(env.OP_SERVICE_ACCOUNT_TOKEN).toBe(TOKEN);
+  });
+
+  it("refuses a token file wider than 0600 without running op", async () => {
+    const sb = opSandbox(0o644);
+    writeConfig(sb, { op: { OMC_TELEGRAM_BOT_TOKEN: "op://V/I/f" } });
+    enter(sb);
+    const { getNotificationConfig, loadSecretsHelper } = await loadModules();
+    expect(getNotificationConfig()?.telegram?.botToken).toBeUndefined();
+    expect(loadSecretsHelper().status).toBe("token-unsafe");
+    expect(runs(sb.counter)).toBe(0);
+  });
+
+  it("keeps an env value unless overrideExisting is true", async () => {
+    vi.stubEnv("OMC_TELEGRAM_BOT_TOKEN", "env-token");
+    const sb = opSandbox();
+    writeConfig(sb, { op: { OMC_TELEGRAM_BOT_TOKEN: "op://V/I/f" } });
+    enter(sb);
+    expect((await loadModules()).getNotificationConfig()?.telegram?.botToken).toBe("env-token");
+    writeConfig(sb, { op: { OMC_TELEGRAM_BOT_TOKEN: "op://V/I/f" }, overrideExisting: true });
+    expect((await loadModules()).getNotificationConfig()?.telegram?.botToken).toBe("123:ABC");
+  });
+
+  it("reports the status of each op name and leaves a failed name empty", async () => {
+    const sb = opSandbox();
+    writeConfig(sb, { op: { OMC_TELEGRAM_BOT_TOKEN: "op://V/I/missing" } });
+    enter(sb);
+    const { getNotificationConfig, loadSecretsHelper } = await loadModules();
+    expect(getNotificationConfig()?.telegram?.botToken).toBeUndefined();
+    expect(loadSecretsHelper().opAttempts).toEqual([{ name: "OMC_TELEGRAM_BOT_TOKEN", status: "failed" }]);
+  });
+
+  it("rejects a name outside the helper list and a reference that is not op://", async () => {
+    const sb = opSandbox();
+    enter(sb);
+    const { loadSecretsHelper } = await loadModules();
+    writeConfig(sb, { op: { PATH: "op://V/I/f" } });
+    expect(loadSecretsHelper().status).toBe("config-error");
+    vi.resetModules();
+    writeConfig(sb, { op: { OMC_TELEGRAM_BOT_TOKEN: "https://example.com/x" } });
+    expect((await import("../secrets-helper.js")).loadSecretsHelper().status).toBe("config-error");
+    expect(runs(sb.counter)).toBe(0);
+  });
+
+  it("does not run op while both switches are off", async () => {
+    vi.stubEnv("OMC_SECRETS_HELPER", "");
+    vi.stubEnv("OMC_SECRETS_OP", "");
+    const sb = opSandbox();
+    writeConfig(sb, { op: { OMC_TELEGRAM_BOT_TOKEN: "op://V/I/f" } });
+    enter(sb);
+    const { getNotificationConfig } = await loadModules();
+    expect(getNotificationConfig()?.telegram?.botToken).toBeUndefined();
+    expect(runs(sb.counter)).toBe(0);
+  });
+});
