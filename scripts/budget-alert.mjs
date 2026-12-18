@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-/* global process, console, Buffer */
+/* global process, console */
 
 /**
  * SessionStart: token alerts over rolling windows of the usage ledger.

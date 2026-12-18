@@ -1,4 +1,4 @@
-/* global process, console, Buffer */
+/* global Buffer */
 /**
  * Session usage ledger: turns Claude Code transcripts into per-message token
  * rows and gives the sums that the budget hooks and `omc budget` read.

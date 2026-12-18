@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-/* global process, console, Buffer */
+/* global process, Buffer */
 
 /**
  * PreToolUse: run-budget gate, agent step limit and repeated-call action.
@@ -111,7 +111,7 @@ function sessionSpend(stateRoot, key, transcriptPath, usdBudget) {
   return { tokens: totals.total, costUsd };
 }
 
-async function loopAction(payload, action) {
+async function loopAction(payload) {
   const config = loopWarningConfig(process.env);
   const toolName = typeof payload.tool_name === 'string' ? payload.tool_name : '';
   const toolInput = payload.tool_input ?? {};
@@ -170,7 +170,7 @@ async function main() {
   }
 
   if (loopMode !== null) {
-    const reason = await loopAction(payload, loopMode);
+    const reason = await loopAction(payload);
     if (reason !== null) {
       decide(loopMode, reason);
       process.exit(0);

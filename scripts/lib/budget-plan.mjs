@@ -1,4 +1,3 @@
-/* global process, console, Buffer */
 /**
  * Token budget plan across ultragoal goals (`omc budget`).
  *
