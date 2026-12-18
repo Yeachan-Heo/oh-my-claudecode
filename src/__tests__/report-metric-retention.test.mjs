@@ -2,7 +2,7 @@
  * report_metric charts: which charts the HUD shows (by the agent's completion time and the main thread's last update),
  * and which files are removed at session end (the ending session's metrics, files older than 14 days elsewhere).
  */
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';

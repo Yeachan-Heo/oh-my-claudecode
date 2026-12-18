@@ -51,7 +51,7 @@ describe('report_metric shape checks', () => {
 
   it('refuses a value sent as text and a value that is not finite', async () => {
     expect((await call(chart({ rows: [{ label: 'a', value: '10' }] }))).isError).toBe(true);
-    expect((await call(chart({ rows: [{ label: 'a', value: 1e400 }] }))).isError).toBe(true);
+    expect((await call(chart({ rows: [{ label: 'a', value: Infinity }] }))).isError).toBe(true);
   });
 
   it('refuses a title of 81 characters and a label of 33 characters', async () => {

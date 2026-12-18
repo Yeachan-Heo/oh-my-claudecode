@@ -11,6 +11,7 @@ vi.mock('../../lib/version.js', async (importOriginal) => ({
 
 const CHARTS = [{
   agent: 'main',
+  updated_at: 1,
   charts: [{ title: 'Tokens by model', rows: [{ label: 'opus', value: 10 }, { label: 'haiku', value: 5 }] }],
 }];
 
