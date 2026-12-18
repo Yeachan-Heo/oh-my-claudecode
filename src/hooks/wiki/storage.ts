@@ -428,7 +428,12 @@ export function deletePageUnsafe(root: string, filename: string): boolean {
  * - [Title](filename) — first line of content
  */
 export function updateIndexUnsafe(root: string): void {
-  const pages = readAllPages(root);
+  const wikiDir = ensureWikiDir(root);
+  atomicWriteFileSync(join(wikiDir, INDEX_FILE), renderIndex(readAllPages(root), new Date().toISOString()));
+}
+
+/** The index.md text for these pages, grouped by category. */
+export function renderIndex(pages: WikiPage[], generatedAt: string): string {
   const byCategory = new Map<string, WikiPage[]>();
 
   for (const page of pages) {
@@ -440,7 +445,7 @@ export function updateIndexUnsafe(root: string): void {
   const lines: string[] = [
     '# Wiki Index',
     '',
-    `> ${pages.length} pages | Last updated: ${new Date().toISOString()}`,
+    `> ${pages.length} pages | Last updated: ${generatedAt}`,
     '',
   ];
 
@@ -456,8 +461,7 @@ export function updateIndexUnsafe(root: string): void {
     lines.push('');
   }
 
-  const wikiDir = ensureWikiDir(root);
-  atomicWriteFileSync(join(wikiDir, INDEX_FILE), lines.join('\n'));
+  return lines.join('\n');
 }
 
 /** Append a log entry to log.md. MUST be called inside withWikiLock. */

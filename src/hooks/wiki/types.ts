@@ -174,6 +174,10 @@ export interface WikiQueryOptions {
   category?: WikiCategory;
   /** Maximum results to return */
   limit?: number;
+  /** Record time: search the pages as recorded at or before this instant (OMC_WIKI_HISTORY=1) */
+  knownAsOf?: string;
+  /** World time: search the versions that hold at this instant (OMC_WIKI_HISTORY=1) */
+  asOf?: string;
 }
 
 /** A single query match. */

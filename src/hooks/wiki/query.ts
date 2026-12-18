@@ -16,6 +16,7 @@ import {
   readAllPages,
   appendLog,
 } from './storage.js';
+import { pagesAt } from './past-time.js';
 
 /**
  * Tokenize text for search, with CJK bi-gram support.
@@ -80,8 +81,10 @@ export function queryWiki(
   queryText: string,
   options: WikiQueryOptions = {},
 ): WikiQueryMatch[] {
-  const { tags: filterTags, category, limit = 20 } = options;
-  const pages = readAllPages(root);
+  const { tags: filterTags, category, limit = 20, knownAsOf, asOf } = options;
+  const pages = knownAsOf !== undefined || asOf !== undefined
+    ? pagesAt(root, { knownAsOf, asOf })
+    : readAllPages(root);
   const queryLower = queryText.toLowerCase();
   const queryTerms = tokenize(queryText);
 
