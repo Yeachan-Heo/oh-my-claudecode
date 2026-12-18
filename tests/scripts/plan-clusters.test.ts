@@ -1,0 +1,206 @@
+// Tests for skills/plan-clusters/scripts/issues-snapshot.mjs. Each case runs the script as a child process with a fake
+// `gh` first on PATH. The fake answers from a fixture file and records every call; there is no network and no account.
+import { spawnSync } from 'node:child_process';
+import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { delimiter, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { afterEach, describe, expect, it } from 'vitest';
+
+const SCRIPT = fileURLToPath(new URL('../../skills/plan-clusters/scripts/issues-snapshot.mjs', import.meta.url));
+
+// Fake gh: answers `api search/issues`, `issue view N` and `pr view N` from the fixture. The search applies the
+// `is:issue` / `is:pr` and `-label:plan` terms of the query, returns two items per page, and reports
+// `total_count` from the fixture when it is set (otherwise the number of matching items).
+const FAKE_GH = `#!/usr/bin/env node
+const { appendFileSync, readFileSync } = require('node:fs');
+const args = process.argv.slice(2);
+const fixture = JSON.parse(readFileSync(process.env.FAKE_GH_FIXTURE, 'utf8'));
+appendFileSync(process.env.FAKE_GH_LOG, JSON.stringify(args) + '\\n');
+const [cmd, sub] = args;
+if (cmd === 'api') {
+  const url = new URL(args[1], 'https://api.github.test/');
+  const q = url.searchParams.get('q') ?? '';
+  const page = Number(url.searchParams.get('page') ?? '1');
+  const matches = fixture.items.filter((item) => {
+    const isPr = Boolean(item.pull_request);
+    if (q.includes('is:pr') && !isPr) return false;
+    if (q.includes('is:issue') && isPr) return false;
+    if (q.includes('-label:plan') && item.labels.some((label) => label.name === 'plan')) return false;
+    return true;
+  });
+  const total = fixture.total_count ?? matches.length;
+  const items = matches.slice((page - 1) * 2, page * 2);
+  process.stdout.write(JSON.stringify({ total_count: total, items }));
+  process.exit(0);
+}
+if ((cmd === 'issue' || cmd === 'pr') && sub === 'view') {
+  process.stdout.write(JSON.stringify({ comments: fixture.comments[args[2]] ?? [] }));
+  process.exit(0);
+}
+process.stderr.write('fake gh: unexpected call ' + JSON.stringify(args) + '\\n');
+process.exit(2);
+`;
+
+const WRITE_VERBS = ['create', 'comment', 'close', 'edit'];
+
+function issue(number: number, labels: string[] = []) {
+  return {
+    number,
+    title: `Issue ${number}`,
+    html_url: `https://github.test/octo/demo/issues/${number}`,
+    state: 'open',
+    created_at: '2026-12-01T00:00:00Z',
+    updated_at: '2026-12-02T00:00:00Z',
+    body: `Body of ${number}`,
+    labels: labels.map((name) => ({ name })),
+    user: { login: 'reporter' },
+  };
+}
+
+function comment(body: string) {
+  return { author: { login: 'maintainer' }, createdAt: '2026-12-03T00:00:00Z', body };
+}
+
+interface Fixture {
+  items: ReturnType<typeof issue>[];
+  total_count?: number;
+  comments: Record<string, ReturnType<typeof comment>[]>;
+}
+
+const dirs: string[] = [];
+
+afterEach(() => {
+  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
+
+function run(args: string[], fixture: Fixture) {
+  const dir = mkdtempSync(join(tmpdir(), 'plan-clusters-'));
+  dirs.push(dir);
+  const bin = join(dir, 'bin');
+  const cwd = join(dir, 'work');
+  mkdirSync(bin);
+  mkdirSync(cwd);
+  const ghPath = join(bin, 'gh');
+  writeFileSync(ghPath, FAKE_GH);
+  chmodSync(ghPath, 0o755);
+  const fixturePath = join(dir, 'fixture.json');
+  writeFileSync(fixturePath, JSON.stringify(fixture));
+  const logPath = join(dir, 'gh.log');
+  writeFileSync(logPath, '');
+  const r = spawnSync(process.execPath, [SCRIPT, ...args], {
+    cwd,
+    encoding: 'utf8',
+    env: {
+      ...process.env,
+      PATH: `${bin}${delimiter}${process.env.PATH ?? ''}`,
+      FAKE_GH_FIXTURE: fixturePath,
+      FAKE_GH_LOG: logPath,
+    },
+  });
+  const calls: string[][] = readFileSync(logPath, 'utf8')
+    .split('\n')
+    .filter(Boolean)
+    .map((line) => JSON.parse(line));
+  return { status: r.status, stdout: r.stdout, stderr: r.stderr, cwd, calls };
+}
+
+function searchQueries(calls: string[][]): string[] {
+  return calls
+    .filter((c) => c[0] === 'api' && c[1].startsWith('search/issues'))
+    .map((c) => new URL(c[1], 'https://api.github.test/').searchParams.get('q') ?? '');
+}
+
+describe('plan-clusters issues-snapshot: complete snapshot', () => {
+  it('writes every open issue with its comments and queries the search API with -label:plan', () => {
+    const fixture: Fixture = {
+      items: [issue(1), issue(2, ['bug']), issue(3)],
+      comments: {
+        '1': [comment('first')],
+        '2': [comment('second')],
+        '3': [comment('third')],
+      },
+    };
+    const r = run(['--repo', 'octo/demo'], fixture);
+
+    expect(r.status, r.stderr).toBe(0);
+    expect(searchQueries(r.calls).every((q) => q.includes('is:issue') && q.includes('-label:plan'))).toBe(true);
+    const pageCalls = r.calls.filter((c) => c[0] === 'api').map((c) => new URL(c[1], 'https://api.github.test/').searchParams.get('page'));
+    expect(pageCalls).toEqual(expect.arrayContaining(['1', '2']));
+
+    const dateDirs = readdirSync(join(r.cwd, '.omc', 'plan-clusters'));
+    expect(dateDirs).toHaveLength(1);
+    const data = JSON.parse(readFileSync(join(r.cwd, '.omc', 'plan-clusters', dateDirs[0], 'issues.json'), 'utf8'));
+    expect(data.items.map((item: { number: number }) => item.number)).toEqual([1, 2, 3]);
+    for (const item of data.items) {
+      expect(Array.isArray(item.comments)).toBe(true);
+      expect(item.comments).toHaveLength(1);
+    }
+    expect(data.items[1].comments[0].body).toBe('second');
+  });
+
+  it('never calls a write verb (create, comment, close, edit)', () => {
+    const r = run(['--repo', 'octo/demo'], { items: [issue(1)], comments: { '1': [] } });
+
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.calls.filter((c) => WRITE_VERBS.includes(c[1]))).toEqual([]);
+  });
+});
+
+describe('plan-clusters issues-snapshot: incomplete snapshot', () => {
+  it('exits 1 with incomplete: X of Y and writes no file when fewer items arrive than total_count', () => {
+    const fixture: Fixture = {
+      items: [issue(1), issue(2)],
+      total_count: 3,
+      comments: {},
+    };
+    const r = run(['--repo', 'octo/demo'], fixture);
+
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain('incomplete: 2 of 3');
+    expect(existsSync(join(r.cwd, '.omc', 'plan-clusters'))).toBe(false);
+  });
+});
+
+describe('plan-clusters issues-snapshot: --check-end-state', () => {
+  it('exits 1 and lists the open issues without the plan label', () => {
+    const fixture: Fixture = {
+      items: [issue(1, ['plan']), issue(2, ['plan']), issue(5)],
+      comments: {},
+    };
+    const r = run(['--repo', 'octo/demo', '--check-end-state'], fixture);
+
+    expect(r.status).toBe(1);
+    expect(r.stdout).toContain('#5');
+    expect(r.stdout).not.toContain('#1');
+    expect(r.stdout).not.toContain('#2');
+    expect(r.calls.some((c) => c[0] === 'issue' && c[1] === 'view')).toBe(false);
+  });
+});
+
+describe('plan-clusters issues-snapshot: --prs', () => {
+  it('snapshots open pull requests with pr view and writes prs.json', () => {
+    const fixture: Fixture = {
+      items: [{ ...issue(7), pull_request: {} }, issue(8)],
+      comments: { '7': [comment('pr discussion')] },
+    };
+    const r = run(['--repo', 'octo/demo', '--prs'], fixture);
+
+    expect(r.status, r.stderr).toBe(0);
+    expect(searchQueries(r.calls).every((q) => q.includes('is:pr'))).toBe(true);
+    expect(r.calls.some((c) => c[0] === 'pr' && c[1] === 'view' && c[2] === '7')).toBe(true);
+    const dateDirs = readdirSync(join(r.cwd, '.omc', 'plan-clusters'));
+    const data = JSON.parse(readFileSync(join(r.cwd, '.omc', 'plan-clusters', dateDirs[0], 'prs.json'), 'utf8'));
+    expect(data.items.map((item: { number: number }) => item.number)).toEqual([7]);
+  });
+});
+
+describe('plan-clusters issues-snapshot: command line', () => {
+  it('refuses an unknown option before calling gh', () => {
+    const r = run(['--bogus'], { items: [], comments: {} });
+
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain('unknown option --bogus');
+    expect(r.calls).toEqual([]);
+  });
+});
