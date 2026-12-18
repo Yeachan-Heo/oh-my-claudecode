@@ -6,7 +6,7 @@
 import { execFile } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import process from 'node:process';
 import { fileURLToPath, URL } from 'node:url';
 import { afterAll, describe, expect, it } from 'vitest';
@@ -42,13 +42,30 @@ function call(project, toolName, extra = {}) {
   return delegateGuardDenial(toolName, data, { cwd: project.cwd, stateDir: project.stateDir, env: {} });
 }
 
-function auditRows(project) {
-  const path = join(project.stateDir, 'delegate', 'audit.jsonl');
+/** The journal files under a state directory: the hook derives its own state root (OMC_STATE_DIR, then the workspace id). */
+function journalFiles(dir) {
+  let entries = [];
   try {
-    return readFileSync(path, 'utf8').trim().split('\n').filter(Boolean).map((line) => JSON.parse(line));
+    entries = readdirSync(dir, { withFileTypes: true });
   } catch {
-    return null;
+    return [];
   }
+  return entries.flatMap((entry) => {
+    const path = join(dir, entry.name);
+    if (entry.isDirectory()) return journalFiles(path);
+    return entry.name === 'audit.jsonl' && basename(dir) === 'delegate' ? [path] : [];
+  });
+}
+
+function auditText(project) {
+  const files = journalFiles(project.stateDir);
+  if (files.length === 0) return null;
+  return files.map((file) => readFileSync(file, 'utf8')).join('');
+}
+
+function auditRows(project) {
+  const text = auditText(project);
+  return text === null ? null : text.trim().split('\n').filter(Boolean).map((line) => JSON.parse(line));
 }
 
 describe('delegate guard decisions (sub-step 2)', () => {
@@ -123,7 +140,7 @@ describe('delegate audit journal (sub-step 3)', () => {
         input_sha256: expect.stringMatching(/^[0-9a-f]{64}$/),
       }));
     }
-    expect(readFileSync(join(project.stateDir, 'delegate', 'audit.jsonl'), 'utf8')).not.toContain('SECRET-BODY');
+    expect(auditText(project)).not.toContain('SECRET-BODY');
   });
 
   it('keeps the decision when the journal directory cannot be written', () => {
