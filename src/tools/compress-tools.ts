@@ -1,0 +1,133 @@
+/**
+ * Compress group tools (OMC_ENABLE_TOOLS=compress). `ctx_compress` cuts a project file or a text on the model's request with
+ * the compression core of tool results (scripts/lib/tool-output-compress.mjs). The masked original is kept in the output index
+ * and in the state root, so `output_fetch` reads it back by the hash. Savings are written to the savings log, which ctx_stats
+ * sums. The cut text comes from outside the model's context, so the reply frames it as untrusted.
+ */
+
+import { readFileSync, statSync } from 'node:fs';
+import { isAbsolute, join } from 'node:path';
+import { z } from 'zod';
+import { appendSavingsRows, savingsLogPath } from '../../scripts/lib/compress-savings-log.mjs';
+import { ftsStoreUnavailableReason } from '../../scripts/lib/fts-store.mjs';
+import { compressToolOutput, indexOriginal, storeOriginal } from '../../scripts/lib/tool-output-compress.mjs';
+import { REDACT_BUDGET_MS, redactToolResponse } from '../../scripts/lib/tool-output-redact.mjs';
+import { resolveSessionId } from '../lib/session-id.js';
+import { getOmcRoot, validateWorkingDirectory } from '../lib/worktree-paths.js';
+import { capToolText, frameUntrusted, resolveToolFile } from './tool-output.js';
+
+/** The longest reply of ctx_compress, in bytes: the cut text is capped so that the frame and the lines around it fit. */
+const REPLY_MAX_BYTES = 8192;
+/** A project file larger than this is refused before it is read. */
+const FILE_MAX_BYTES = 50 * 1024 * 1024;
+/** Token counts are estimates at 4 bytes per token: the server has no tokenizer. */
+const BYTES_PER_TOKEN = 4;
+
+type Reply = { content: Array<{ type: 'text'; text: string }>; isError?: boolean };
+
+const ctxCompressSchema = {
+  path: z.string().min(1).optional().describe('A file of this project to compress. The server reads it, so its text does not pass through the model'),
+  content: z.string().optional().describe('A text to compress, for code that already holds it, such as the result of a command'),
+};
+
+function reply(text: string, isError = false): Reply {
+  const body = { content: [{ type: 'text' as const, text: capToolText(text, REPLY_MAX_BYTES) }] };
+  return isError ? { ...body, isError: true } : body;
+}
+
+const errorText = (error: unknown) => (error instanceof Error ? error.message : String(error));
+
+const invalidArguments = (error: z.ZodError) =>
+  reply(`ctx_compress: ${error.issues.map((issue) => `${issue.path.join('.') || 'arguments'}: ${issue.message}`).join('; ')}`, true);
+
+// The session of the call: OMC_SESSION_ID, as for the other CLI-side tools. The savings row and the stored original carry it.
+const currentSession = (): string => resolveSessionId({ context: 'cli' }) ?? 'unknown';
+
+// The subagent that made the call, from OMC_AGENT_ID. Null for the main agent.
+const currentAgent = (): string | null => process.env.OMC_AGENT_ID?.trim() || null;
+
+// The text of a project file. A relative path is read from the project root; the file must lie inside it.
+function readProjectFile(path: string): string {
+  const file = resolveToolFile(isAbsolute(path) ? path : join(validateWorkingDirectory(), path), { insideProject: true });
+  if (statSync(file).size > FILE_MAX_BYTES) throw new Error(`ctx_compress: ${path} is larger than 50 MiB`);
+  return readFileSync(file, 'utf8');
+}
+
+// Masks the text, cuts it, keeps the masked original in the output index and the state root, and writes the savings row.
+function compressText(label: string, raw: string): Reply {
+  const stateRoot = getOmcRoot(validateWorkingDirectory());
+  const session = currentSession();
+  const agent = currentAgent();
+
+  // Masking comes first: the reply and the stored original hold only masked text.
+  const masked = redactToolResponse('ctx_compress', raw, { budgetMs: REDACT_BUDGET_MS });
+  if (masked.unscanned > 0) return reply('ctx_compress: the text could not be masked in time; nothing was compressed', true);
+  const original = masked.value as string;
+
+  const result = compressToolOutput({ toolName: 'ctx_compress', text: original });
+  if (!result) {
+    return reply('ctx_compress: not compressed: the cut saves less than 20% and 1 KiB, or the text is under 4 KiB. No content returned.');
+  }
+
+  const sha = indexOriginal(stateRoot, { session, agent, toolName: 'ctx_compress', text: original });
+  if (sha === null) {
+    return reply(`ctx_compress: the output index is unavailable (${ftsStoreUnavailableReason() ?? 'write failed'}); output_fetch cannot read the original`, true);
+  }
+  storeOriginal(stateRoot, session, original);
+
+  const originalBytes = Buffer.byteLength(original, 'utf8');
+  const compressedBytes = Buffer.byteLength(result.text, 'utf8');
+  try {
+    appendSavingsRows(savingsLogPath(stateRoot), [{
+      ts: new Date().toISOString(),
+      session,
+      agent,
+      tool: 'ctx_compress',
+      kind: result.kind,
+      rule: null,
+      before: originalBytes,
+      after: compressedBytes,
+      shadow: false,
+    }]);
+  } catch {
+    // The savings log is advisory (see compress-savings-log.mjs): a failed write keeps the compression.
+  }
+
+  const frame = { tool: 'ctx_compress', source: label };
+  const meta = [
+    `[ctx_compress hash=${sha}`,
+    `original_tokens=${Math.ceil(originalBytes / BYTES_PER_TOKEN)}`,
+    `compressed_tokens=${Math.ceil(compressedBytes / BYTES_PER_TOKEN)}`,
+    `savings_percent=${(((originalBytes - compressedBytes) / originalBytes) * 100).toFixed(1)}`,
+    `transforms=${result.kind}]`,
+  ].join(' ');
+  const retrieve = `retrieve: output_fetch {sha: ${sha}, pattern}`;
+  // The meta and retrieve lines always fit; the cut text takes what is left of the reply.
+  const fixed = Buffer.byteLength([meta, frameUntrusted('', frame), retrieve].join('\n'), 'utf8');
+  const body = capToolText(result.text, REPLY_MAX_BYTES - fixed);
+  return reply([meta, frameUntrusted(body, frame), retrieve].join('\n'));
+}
+
+const ctxCompressTool = {
+  name: 'ctx_compress',
+  description: 'Compress a file of this project (path) or a text (content) on request. Returns the compressed text and a hash: output_fetch {sha: hash} reads the original back. A text the cut does not shrink enough is not returned.',
+  annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  schema: ctxCompressSchema,
+  handler: async (args: unknown): Promise<Reply> => {
+    const parsed = z.object(ctxCompressSchema).safeParse(args ?? {});
+    if (!parsed.success) return invalidArguments(parsed.error);
+    const { path, content } = parsed.data;
+    if ((path === undefined) === (content === undefined)) {
+      return reply('ctx_compress: give exactly one of path and content', true);
+    }
+    try {
+      return path === undefined
+        ? compressText('content', content as string)
+        : compressText(path, readProjectFile(path));
+    } catch (error) {
+      return reply(errorText(error), true);
+    }
+  },
+};
+
+export { ctxCompressTool };
