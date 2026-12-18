@@ -146,6 +146,7 @@ describe('Builtin Skills', () => {
         'debug',
         'deep-interview',
         'deepinit',
+        'discipline',
         'diagram',
         'drydock',
         'execute',
