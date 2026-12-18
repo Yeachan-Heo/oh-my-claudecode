@@ -88,7 +88,7 @@ function getClaudeWorktreeParent(projectRoot: string): string | null {
   return normalizedRoot.slice(0, idx) || null;
 }
 
-function buildCurrentProjectTargets(projectRoot: string, transcriptProjectRoots: string[] = [projectRoot]): SessionTarget[] {
+export function buildCurrentProjectTargets(projectRoot: string, transcriptProjectRoots: string[] = [projectRoot]): SessionTarget[] {
   const claudeDir = getClaudeConfigDir();
   const projectRoots = new Set<string>(transcriptProjectRoots);
   for (const root of transcriptProjectRoots) {
@@ -298,7 +298,7 @@ function stringLeaves(value: unknown, maxLeaves: number = 24): string[] {
   return leaves;
 }
 
-function extractTranscriptTexts(entry: Record<string, unknown>): string[] {
+export function extractTranscriptTexts(entry: Record<string, unknown>): string[] {
   const texts: string[] = [];
   const message = entry.message as Record<string, unknown> | undefined;
   const content = message?.content;

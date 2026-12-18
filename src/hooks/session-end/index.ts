@@ -4,6 +4,7 @@ import * as readline from 'readline';
 import { runSessionEndDeferredAction } from './callbacks.js';
 import { getOMCConfig } from '../../features/auto-update.js';
 import { buildConfigFromEnv, getEnabledPlatforms, getNotificationConfig } from '../../notifications/config.js';
+import { secretsEnvironment } from '../../notifications/secrets-helper.js';
 import type { NotificationPlatform } from '../../notifications/types.js';
 import { cleanupBridgeSessions } from '../../tools/python-repl/bridge-manager.js';
 import { resolveToWorktreeRoot, getOmcRoot, validateSessionId, isValidTranscriptPath, resolveSessionStatePaths, withProjectIdentifierScope } from '../../lib/worktree-paths.js';
@@ -13,6 +14,7 @@ import { completeForegroundCleanup, completeForegroundCleanupAndSealCore, prepar
 import { planChainEnqueue } from './chain-enqueuer.js';
 import { spawnSessionEndWorker } from './worker.js';
 import { getSessionEndStalePrdWarning } from '../ralph/stale-prd.js';
+import { isOffRecordEgress } from '../../../scripts/lib/off-record-gate.mjs';
 import { isValidTeamInstanceId, isValidLeaderSessionId } from '../../team/types.js';
 
 export interface SessionEndInput {
@@ -101,7 +103,7 @@ function hasExplicitNotificationConfig(profileName?: string): boolean {
     return true;
   }
 
-  return buildConfigFromEnv() !== null;
+  return buildConfigFromEnv(secretsEnvironment()) !== null;
 }
 
 function getLegacyPlatformsCoveredByNotifications(
@@ -935,6 +937,8 @@ function deferredSessionEndSnapshot(directory: string, sessionId: string): { met
 }
 
 export async function runSessionEndCallbacks(directory: string, sessionId: string, idempotencyKey?: string, strict = false): Promise<void> {
+  // An off-record session sends nothing at its end (OMC_OFF_RECORD=1 and the session is switched off).
+  if (await isOffRecordEgress({ directory, sessionId })) return;
   const { metrics, input } = deferredSessionEndSnapshot(directory, sessionId);
   const profileName = process.env.OMC_NOTIFY_PROFILE;
   const config = getNotificationConfig(profileName);
@@ -953,6 +957,7 @@ export async function runSessionEndNotifications(directory: string, sessionId: s
 }
 
 export async function runSessionEndOpenClaw(directory: string, sessionId: string, strict = false): Promise<void> {
+  if (await isOffRecordEgress({ directory, sessionId })) return;
   const { metrics, input } = deferredSessionEndSnapshot(directory, sessionId);
   const outcome = await runSessionEndDeferredAction({ name: 'openclaw-wake', class: 'best-effort', payload: { enabled: process.env.OMC_OPENCLAW === '1', reason: metrics.reason, sessionId }, budgetMs: 2_000 }, { directory, sessionId, transcriptPath: input.transcript_path ?? '', metrics, input, deadlineAt: new Date(Date.now() + 2_000).toISOString(), action: { name: 'openclaw-wake', class: 'best-effort', payload: {}, budgetMs: 2_000 } });
   if (strict && outcome.status !== 'completed' && outcome.status !== 'skipped') throw new Error(`openclaw-wake-${outcome.status}`);

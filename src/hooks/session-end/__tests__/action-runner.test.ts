@@ -179,18 +179,21 @@ describe('SessionEnd action runner', () => {
 
     vi.stubEnv('OMC_DISCORD_WEBHOOK_URL', 'https://discord.com/api/webhooks/secret');
     vi.stubEnv('OMC_DISCORD', '1');
+    vi.stubEnv('OMC_SECRETS_HELPER', '1');
 
     await runSessionEndAction(context(directory, 'notification'), async () => undefined);
     const notificationEnvironment = childProcess.spawn.mock.calls[0][2].env as NodeJS.ProcessEnv;
     expect(notificationEnvironment).toMatchObject({
       OMC_DISCORD: '1',
       OMC_DISCORD_WEBHOOK_URL: 'https://discord.com/api/webhooks/secret',
+      OMC_SECRETS_HELPER: '1',
     });
 
     await runSessionEndAction(context(directory, 'foreground-cleanup'), async () => undefined);
     const cleanupEnvironment = childProcess.spawn.mock.calls[1][2].env as NodeJS.ProcessEnv;
     expect(cleanupEnvironment).not.toHaveProperty('OMC_DISCORD');
     expect(cleanupEnvironment).not.toHaveProperty('OMC_DISCORD_WEBHOOK_URL');
+    expect(cleanupEnvironment).not.toHaveProperty('OMC_SECRETS_HELPER');
   });
 
   it('uses original bounded OpenClaw routing instead of a recovering session ambient environment', async () => {

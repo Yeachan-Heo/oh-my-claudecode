@@ -583,6 +583,11 @@ describe('SessionEnd durable worker', () => {
       expect(childRoot).toBe(parentRoot);
     });
 
+    it('passes the secrets helper switch so a detached worker sees it', () => {
+      vi.stubEnv('OMC_SECRETS_HELPER', '1');
+      expect(workerEnvironment()).toHaveProperty('OMC_SECRETS_HELPER', '1');
+    });
+
     it('drops unrelated env vars that are not in the allow-list', () => {
       vi.stubEnv('UNRELATED_VAR', 'should-not-pass');
       vi.stubEnv('PATH', '/usr/bin');
