@@ -21,6 +21,7 @@ import {
   ULTRAGOAL_DONE_LINE,
   UltragoalError,
 } from '../../ultragoal/artifacts.js';
+import { inspectUltragoal } from '../../ultragoal/inspect.js';
 import { buildValidationPlan, type ValidationLevel } from '../../ultragoal/validation-policy.js';
 
 export const ULTRAGOAL_HELP = `omc ultragoal - Durable repo-native multi-goal workflow with Claude Code /goal handoff
@@ -35,6 +36,7 @@ Usage:
   omc ultragoal checkpoint --goal-id <id> --status <complete|failed|blocked> [--evidence <text>] [--claude-goal-json <json-or-path>] [--quality-gate-json <json-or-path>] [--strict] [--plan-id <id>] [--json]
   omc ultragoal validation-plan [--base <ref>] [--risk <low|medium|high>] [--json]
   omc ultragoal status [--claude-goal-json <json-or-path>] [--plan-id <id>] [--json]
+  omc ultragoal inspect [--plan-id <id>] [--json]   (needs OMC_ULTRAGOAL_INSPECT=1)
   omc ultragoal list-plans [--json]
 
 Aliases:
@@ -71,6 +73,7 @@ Claude /goal integration:
 Environment:
   OMC_ULTRAGOAL_MAX_CANDIDATES=<n>  create-goals without --goal refuses a brief whose loose
     list yields more than <n> goals (unset or 0: no limit). Explicit --goal values are not limited.
+  OMC_ULTRAGOAL_INSPECT=1           enables inspect: a read-only check of goals.json against ledger.jsonl (exit 1 on findings).
   OMC_ULTRAGOAL_STRICT_GATE=1       the final checkpoint (and complete-goals handoff) requires code-reviewer
     APPROVE and architect CLEAR records bound to the committed tree; same as checkpoint --strict.
   OMC_ULTRAGOAL_GOAL_MAX_TURNS=<n>  positive <n> adds "or stop after <n> turns" to the aggregate /goal
@@ -243,6 +246,20 @@ export async function ultragoalCommand(args: string[]): Promise<void> {
         if (reconciliation && !reconciliation.ok) console.log(`claude goal warning: ${formatClaudeGoalReconciliation(reconciliation)}`);
         else if (reconciliation?.warnings.length) console.log(`claude goal warning: ${formatClaudeGoalReconciliation(reconciliation)}`);
       }
+      return;
+    }
+
+    if (command === 'inspect' && process.env.OMC_ULTRAGOAL_INSPECT === '1') {
+      const report = await inspectUltragoal(cwd, readValue(rest, '--plan-id'));
+      if (json) printJson(report);
+      else {
+        console.log(report.findings.length === 0 ? 'ultragoal inspect: none' : `ultragoal inspect: ${report.findings.length} finding(s)`);
+        for (const finding of report.findings) {
+          console.log(`${finding.code} ${finding.goalId ?? '-'}: expected ${finding.expected}, actual ${finding.actual}`);
+        }
+        console.log(`recovery: ${report.recovery_decision}`);
+      }
+      process.exitCode = report.findings.length === 0 ? 0 : 1;
       return;
     }
 
