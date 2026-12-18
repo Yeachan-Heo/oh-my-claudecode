@@ -633,7 +633,7 @@ omc ask codex "review this patch from a security perspective"
 omc ask gemini --prompt "suggest UX improvements"
 omc ask antigravity --prompt "suggest UX improvements"
 omc ask cursor --prompt "apply this implementation plan"
-omc ask muse --agent-prompt critic --prompt "review this plan"
+omc ask codex --agent-prompt critic --prompt "review this plan"
 omc ask claude --agent-prompt executor --prompt "create an implementation plan"
 ```
 

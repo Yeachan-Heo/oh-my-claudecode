@@ -108330,12 +108330,23 @@ var ASK_USAGE = [
   '   or: omc ask <claude|codex|gemini|antigravity|grok|cursor|muse> --print "<prompt>"',
   '   or: omc ask <claude|codex|gemini|antigravity|grok|cursor|muse> --prompt "<prompt>"',
   '   or: omc ask <claude|codex|gemini|antigravity|grok|cursor|muse> --agent-prompt <role> "<prompt>"',
-  '   or: omc ask <claude|codex|gemini|antigravity|grok|cursor|muse> --agent-prompt=<role> --prompt "<prompt>"'
+  '   or: omc ask <claude|codex|gemini|antigravity|grok|cursor|muse> --agent-prompt=<role> --prompt "<prompt>"',
+  "Agent roles analyst, architect, code-reviewer, critic, document-specialist, explore and security-reviewer run read-only by default on claude, codex and gemini; --allow-write gives write access."
 ].join("\n");
 var ASK_PROVIDERS = ["claude", "codex", "gemini", "antigravity", "grok", "cursor", "muse"];
 var ASK_PROVIDER_SET = new Set(ASK_PROVIDERS);
 var ASK_AGENT_PROMPT_FLAG = "--agent-prompt";
 var ASK_READ_ONLY_FLAG = "--read-only";
+var ASK_ALLOW_WRITE_FLAG = "--allow-write";
+var ASK_READ_ONLY_ROLES = /* @__PURE__ */ new Set([
+  "analyst",
+  "architect",
+  "code-reviewer",
+  "critic",
+  "document-specialist",
+  "explore",
+  "security-reviewer"
+]);
 var SAFE_ROLE_PATTERN = /^[a-z][a-z0-9-]*$/;
 var ASK_ADVISOR_SCRIPT_ENV = "OMC_ASK_ADVISOR_SCRIPT";
 var ASK_ADVISOR_SCRIPT_ENV_ALIAS = "OMX_ASK_ADVISOR_SCRIPT";
@@ -108415,12 +108426,17 @@ function parseAskArgs(args) {
     throw askUsageError("Missing prompt text.");
   }
   let agentPromptRole;
-  let readOnly = false;
+  let explicitReadOnly = false;
+  let allowWrite = false;
   let prompt = "";
   for (let i = 0; i < rest.length; i += 1) {
     const token = rest[i];
     if (token === ASK_READ_ONLY_FLAG) {
-      readOnly = true;
+      explicitReadOnly = true;
+      continue;
+    }
+    if (token === ASK_ALLOW_WRITE_FLAG) {
+      allowWrite = true;
       continue;
     }
     if (token === ASK_AGENT_PROMPT_FLAG) {
@@ -108455,6 +108471,8 @@ function parseAskArgs(args) {
   if (!prompt) {
     throw askUsageError("Missing prompt text.");
   }
+  const roleReadOnly = agentPromptRole !== void 0 && ASK_READ_ONLY_ROLES.has(agentPromptRole.toLowerCase());
+  const readOnly = !allowWrite && (explicitReadOnly || roleReadOnly);
   return {
     provider,
     prompt,
