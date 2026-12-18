@@ -1771,6 +1771,15 @@ async function main() {
     }
     const sessionId = data.session_id || data.sessionId || '';
     const omcRoot = await resolveOmcStateRoot(directory);
+    // Opt-in delta delivery of the Stop context (OMC_CONTEXT_DELTA=1): a compact or clear starts a new epoch, so the next block is in full.
+    if ((data.source === 'compact' || data.source === 'clear') && sessionId && process.env.OMC_CONTEXT_DELTA === '1') {
+      try {
+        const { bumpContextEpoch } = await import(pathToFileURL(join(__dirname, 'lib', 'context-delivery.mjs')).href);
+        bumpContextEpoch({ stateRoot: omcRoot, session: sessionId, source: data.source });
+      } catch {
+        // never breaks the hook
+      }
+    }
     await purgeLegacyToolFailureState(omcRoot);
     deferToolFailureCleanupStabilization(omcRoot);
     let messages = [];
