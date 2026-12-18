@@ -1,7 +1,7 @@
 /**
- * Chat commands for named tasks: /sessions and /session new|use|close|current|cancel. The reply listener runs them for
- * a message that a chat route covers. Pane work (launching, interrupting) is injected, so the command logic is tested
- * without tmux.
+ * Chat commands for named tasks: /sessions, /session new|use|close|current|cancel, and /approve, /deny for the
+ * selected task or an explicit task name. The reply listener runs them for a message that a chat route covers. Pane
+ * work (launching, interrupting, reading approvals) is injected, so the command logic is tested without tmux.
  */
 
 import { tmuxExec } from "../cli/tmux-utils.js";
@@ -19,11 +19,14 @@ import {
   type ChatTaskKey,
   type ChatTaskRecord,
 } from "./chat-tasks.js";
+import type { SessionMapping } from "./session-registry.js";
+
+type ApprovalRef = NonNullable<SessionMapping["approvalRef"]>;
 
 const NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$/;
 const USAGE =
   "Usage: /sessions, /session new <name> [--worktree], /session use <name>, /session close [name], " +
-  "/session current, /session cancel";
+  "/session current, /session cancel, /approve [name], /deny [name]";
 
 export type SessionCommand =
   | { kind: "sessions" }
@@ -32,6 +35,7 @@ export type SessionCommand =
   | { kind: "close"; name?: string }
   | { kind: "current" }
   | { kind: "cancel" }
+  | { kind: "decide"; decision: "approve" | "deny"; name?: string }
   | { kind: "usage" };
 
 /**
@@ -42,6 +46,12 @@ export function parseSessionCommand(text: string): SessionCommand | null {
   const words = text.trim().split(/\s+/);
   const [head] = words;
   if (head === "/sessions") return words.length === 1 ? { kind: "sessions" } : { kind: "usage" };
+  if (head === "/approve" || head === "/deny") {
+    const decision = head === "/approve" ? "approve" : "deny";
+    if (words.length === 1) return { kind: "decide", decision };
+    if (words.length === 2 && NAME_PATTERN.test(words[1])) return { kind: "decide", decision, name: words[1] };
+    return { kind: "usage" };
+  }
   if (head !== "/session") return null;
 
   const [, verb, ...rest] = words;
@@ -67,7 +77,7 @@ export function parseSessionCommand(text: string): SessionCommand | null {
   }
 }
 
-/** What the command needs from the outside: the store path and the pane work. */
+/** What the command needs from the outside: the store path, the pane work and the approval gate. */
 export interface SessionCommandDeps {
   storePath: string;
   /** Starts a session in a new pane. Resolves with the pane id, and the worktree path when one was made. */
@@ -76,6 +86,10 @@ export interface SessionCommandDeps {
   interrupt(paneId: string): Promise<boolean>;
   /** The session the registry knows for a pane, if any. */
   sessionIdOfPane(paneId: string): string | undefined;
+  /** The approval gate waiting on a pane, if any. */
+  pendingApproval(paneId: string): ApprovalRef | null;
+  /** Records the decision on the gate. Returns the decision recorded, or null when the gate is stale. */
+  decide(ref: ApprovalRef, decision: "approve" | "deny", channel: string): "approved" | "denied" | null;
 }
 
 /**
@@ -111,6 +125,10 @@ function errorText(error: unknown): string {
 }
 
 const NO_TASK_SELECTED = "No task selected (no-task).";
+
+function emptyRecord(key: ChatTaskKey): ChatTaskRecord {
+  return { channel: key.channel, chatId: key.chatId, senderId: key.senderId, tasks: [] };
+}
 
 /** Runs one command for one sender and returns the text to send back to the chat. */
 export async function runSessionCommand(
@@ -165,11 +183,7 @@ export async function runSessionCommand(
           sender,
           (record) => {
             const task = activeTasks(record).find((candidate) => candidate.name === name);
-            closeChatTask(
-              record,
-              name,
-              task && task.sessionId === undefined ? deps.sessionIdOfPane(task.paneId) : undefined,
-            );
+            closeChatTask(record, name, task && task.sessionId === undefined ? deps.sessionIdOfPane(task.paneId) : undefined);
           },
           path,
         );
@@ -186,6 +200,24 @@ export async function runSessionCommand(
         if (!selected) return NO_TASK_SELECTED;
         const sent = await deps.interrupt(selected.paneId);
         return sent ? `Interrupt sent to task ${selected.name}.` : `Could not interrupt task ${selected.name}.`;
+      }
+
+      case "decide": {
+        const record = recordNow();
+        const task = command.name === undefined
+          ? selectedChatTask(record)
+          : activeTasks(record ?? emptyRecord(sender)).find((candidate) => candidate.name === command.name);
+        if (!task) {
+          return command.name === undefined
+            ? NO_TASK_SELECTED
+            : `No such task (no-such-task): ${command.name}.`;
+        }
+        const ref = deps.pendingApproval(task.paneId);
+        if (!ref) return `Task ${task.name} has no pending approval.`;
+        const recorded = deps.decide(ref, command.decision, sender.channel);
+        return recorded
+          ? `Approval ${recorded} for task ${task.name}.`
+          : `The approval for task ${task.name} is stale and was not recorded.`;
       }
     }
   } catch (error) {

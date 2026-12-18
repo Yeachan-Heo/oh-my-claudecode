@@ -686,17 +686,21 @@ function selectedTaskPane(message: InboundMessage): string | undefined {
   return selectedChatTask(findChatTaskRecord(readChatTasks(), taskKey(message)))?.paneId;
 }
 
-/** The deps that run a chat command against the registry and the tmux panes. */
+/** The deps that run a chat command against the registry, the tmux panes and the approval gates. */
 function sessionCommandDeps(): SessionCommandDeps {
   return {
     storePath: chatTasksPath(),
     launch: launchChatTask,
     interrupt: sendInterruptToPane,
     sessionIdOfPane: (paneId) => loadAllMappings().findLast((mapping) => mapping.tmuxPaneId === paneId)?.sessionId,
+    pendingApproval: (paneId) =>
+      loadAllMappings().findLast((mapping) => mapping.tmuxPaneId === paneId && mapping.approvalRef !== undefined)
+        ?.approvalRef ?? null,
+    decide: (ref, decision, channel) => handleApprovalReply(ref, decision, channel),
   };
 }
 
-/** Runs a /session or /sessions command and sends its reply to the chat it came from. */
+/** Runs a /session, /sessions, /approve or /deny command and sends its reply to the chat it came from. */
 async function runChatCommand(
   config: ReplyListenerDaemonConfig,
   message: InboundMessage,
