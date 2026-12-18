@@ -231,9 +231,10 @@ function handleRequest(request: IncomingMessage, response: ServerResponse, conte
       respond(response, 413);
       return;
     }
+    const header = request.headers["x-twilio-signature"];
     const status = handleTwilioForm(
       Buffer.concat(chunks).toString("utf-8"),
-      request.headers["x-twilio-signature"],
+      typeof header === "string" ? header : undefined,
       context,
     );
     respond(response, status);
