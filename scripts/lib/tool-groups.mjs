@@ -31,6 +31,7 @@ const DISABLE_TOOLS_GROUP_MAP = {
   'hindsight': 'hindsight',
   'research': 'research',
   'ssh': 'ssh',
+  'remote': 'remote',
   'image': 'image',
 };
 
@@ -46,6 +47,7 @@ const OPT_IN_GROUPS = [
   'hindsight',
   'research',
   'ssh',
+  'remote',
   'image',
 ];
 

@@ -30,6 +30,7 @@ export const TOOL_CATEGORIES = {
   HINDSIGHT: 'hindsight',
   RESEARCH: 'research',
   SSH: 'ssh',
+  REMOTE: 'remote',
   IMAGE: 'image',
 } as const;
 export type ToolCategory = typeof TOOL_CATEGORIES[keyof typeof TOOL_CATEGORIES];
