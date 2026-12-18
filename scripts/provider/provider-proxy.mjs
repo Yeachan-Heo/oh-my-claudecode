@@ -1269,9 +1269,8 @@ function startServer(opts, auth, clientToken, onReady) {
           const kiroCheck = route && route.wireApi === 'kiro' && real.statusCode < 300 ? await kiroAnswer(real) : null;
           const failure = kiroCheck ? kiroCheck.failure : null;
           if (failure && !retryableStatus(failure.status)) {
-            real.destroy();
             status = failure.status;
-            sendTranslatedError(res, { statusCode: failure.status, headers: {} }, kiroWire.exceptionBody(failure), secrets);
+            sendTranslatedError(res, kiroFailureResponse(real, failure), kiroWire.exceptionBody(failure), secrets);
             return;
           }
           const upstreamRes = kiroCheck ? kiroCheck.upstreamRes : real;
