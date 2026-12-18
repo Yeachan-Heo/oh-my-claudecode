@@ -56,7 +56,8 @@ vi.mock("https", async () => {
 import { getNotificationConfig, getReplyConfig } from "../../notifications/config.js";
 import { buildAllTools } from "../../mcp/tool-registry.js";
 
-const TOKEN = "123456:ABC_def-GHI";
+// Shaped like a Telegram bot token, so the redaction rule for a bare token applies to it.
+const TOKEN = "123456789:AAHfoo-bar_BazQuxCorgeGrault123456";
 const notificationConfig: NotificationConfig = {
   enabled: true,
   telegram: { enabled: true, botToken: TOKEN, chatId: "-100" },
