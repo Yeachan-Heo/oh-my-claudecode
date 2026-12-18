@@ -387,4 +387,4 @@ function holdSlots(dir, limit) {
 }
 
 
-module.exports = { acquireSlot, tryAcquireSlot, releaseSlot, holdSlots, sessionLimit, pauseInForce, readPause, claimPause, startIdentity, startIdentities, namesAnotherLife, POLL_MS, SLOT_MAX_AGE_MS };
+module.exports = { acquireSlot, tryAcquireSlot, releaseSlot, holdSlots, sessionLimit, pauseInForce, readPause, claimPause, startIdentity, startIdentities, namesAnotherLife, underSlotLock, POLL_MS, SLOT_MAX_AGE_MS };

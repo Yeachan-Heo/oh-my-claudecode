@@ -10,6 +10,14 @@
       "class": "public"
     },
     {
+      "name": "OMC_AGENT_RESULT",
+      "class": "public"
+    },
+    {
+      "name": "OMC_AGENT_RESULT_RETENTION_DAYS",
+      "class": "public"
+    },
+    {
       "name": "OMC_ALIAS_NO_WARNING",
       "class": "internal"
     },
@@ -118,6 +126,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_ENABLE_TOOLS",
+      "class": "public"
+    },
+    {
       "name": "OMC_ESCALATION_ENABLED",
       "class": "internal"
     },
@@ -166,6 +178,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_GRAPH_OUTPUT_ROUTE",
+      "class": "public"
+    },
+    {
       "name": "OMC_GRAPH_REPAIR_TORN_WAL",
       "class": "public"
     },
@@ -183,6 +199,10 @@
     },
     {
       "name": "OMC_GROK_DEFAULT_MODEL",
+      "class": "public"
+    },
+    {
+      "name": "OMC_GROUPED_OUTPUT",
       "class": "public"
     },
     {
@@ -462,6 +482,14 @@
       "class": "internal"
     },
     {
+      "name": "OMC_PRESERVE_DIRTY",
+      "class": "public"
+    },
+    {
+      "name": "OMC_PRESERVE_MAX_BYTES",
+      "class": "public"
+    },
+    {
       "name": "OMC_PROJECT_MEMORY_FRAME",
       "class": "public"
     },
@@ -570,6 +598,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_RULES_NATIVE_DEDUPE",
+      "class": "public"
+    },
+    {
       "name": "OMC_RUNTIME_CLI_PATH",
       "class": "internal"
     },
@@ -631,6 +663,10 @@
     },
     {
       "name": "OMC_STATE_DIR",
+      "class": "public"
+    },
+    {
+      "name": "OMC_SUBAGENT_STOP_GATE",
       "class": "public"
     },
     {
@@ -727,6 +763,10 @@
     },
     {
       "name": "OMC_TEAM_STATE_ROOT",
+      "class": "public"
+    },
+    {
+      "name": "OMC_TEAM_TASK_LEASE_MS",
       "class": "public"
     },
     {
