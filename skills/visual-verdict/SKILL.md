@@ -5,7 +5,7 @@ level: 2
 ---
 
 <Purpose>
-Use this skill to compare generated UI screenshots against one or more reference images and return a strict JSON verdict that can drive the next edit iteration.
+Use this skill to compare generated UI screenshots against one or more reference images and return a strict JSON verdict that can drive the next edit iteration. For a full review against the A-to-J checklist, with two independent oracles and a verdict per item, use `visual-qa`.
 </Purpose>
 
 <Use_When>
