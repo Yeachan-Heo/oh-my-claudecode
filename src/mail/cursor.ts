@@ -41,10 +41,11 @@ export function planPoll(envelopes: readonly EmailEnvelope[], stored: MailCursor
   if (stored === undefined || stored.uidValidity !== uidValidity) {
     return { base: { uidValidity, lastUid: newest, seen: [] }, fresh: [] };
   }
+  const { lastUid, seen } = stored;
   const fresh = envelopes
-    .filter((envelope) => envelope.id > stored.lastUid)
+    .filter((envelope) => envelope.id > lastUid)
     .map((envelope) => ({ uid: envelope.id, key: mailKey(account, uidValidity, envelope.id), envelope }))
-    .filter((item) => !stored.seen.includes(item.key))
+    .filter((item) => !seen.includes(item.key))
     .sort((a, b) => a.uid - b.uid);
   return { base: stored, fresh };
 }
@@ -76,8 +77,13 @@ export function readCursor(file: string): MailCursor | undefined {
 }
 
 export function writeCursor(file: string, cursor: MailCursor): void {
+  writeJsonFile(file, cursor);
+}
+
+/** Writes a JSON file with mode 0600 through a staged file, so a crash never leaves half a file. */
+export function writeJsonFile(file: string, value: unknown): void {
   mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
   const staged = `${file}.tmp`;
-  writeFileSync(staged, `${JSON.stringify(cursor)}\n`, { mode: 0o600 });
+  writeFileSync(staged, `${JSON.stringify(value)}\n`, { mode: 0o600 });
   renameSync(staged, file);
 }
