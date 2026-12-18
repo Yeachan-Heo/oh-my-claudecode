@@ -1,5 +1,6 @@
 /**
- * Reads provider replies: the bounded body and the short, redacted message of an error reply.
+ * Requests to image providers and the reading of their replies: one POST with the status check, the bounded body, the
+ * JSON parse and the short, redacted message of an error reply.
  */
 
 import { PROVIDER_BODY_MAX_BYTES, PROVIDER_OVERSIZED_MESSAGE, redactProviderText } from './guard.js';
@@ -10,8 +11,9 @@ const ERROR_EXCERPT_CHARS = 300;
 export function providerErrorMessage(rawText: string, apiKey: string): string {
   let message: string | undefined;
   try {
-    const parsed = JSON.parse(rawText) as { error?: { message?: unknown } };
+    const parsed = JSON.parse(rawText) as { error?: { message?: unknown }; message?: unknown };
     if (typeof parsed.error?.message === 'string') message = parsed.error.message;
+    else if (typeof parsed.message === 'string') message = parsed.message;
   } catch {
     message = undefined;
   }
@@ -41,4 +43,36 @@ export async function readProviderText(response: Response): Promise<string> {
     chunks.push(value);
   }
   return Buffer.concat(chunks).toString('utf8');
+}
+
+/**
+ * One POST to a provider. A string body is sent as JSON; a FormData body keeps the content type that fetch gives it.
+ * A non-2xx reply throws `<label> failed (<status>): <provider message>`. Returns the reply text.
+ */
+export async function postRequest(
+  url: string,
+  headers: Record<string, string>,
+  body: string | FormData,
+  signal: AbortSignal,
+  label: string,
+  apiKey: string,
+): Promise<string> {
+  const response = await fetch(url, {
+    method: 'POST',
+    headers: typeof body === 'string' ? { ...headers, 'content-type': 'application/json' } : headers,
+    body,
+    signal,
+  });
+  const rawText = await readProviderText(response);
+  if (!response.ok) throw new Error(`${label} failed (${response.status}): ${providerErrorMessage(rawText, apiKey)}`);
+  return rawText;
+}
+
+/** A JSON reply of a provider. A reply that is not JSON is an error that names the provider. */
+export function parseJsonReply<T>(rawText: string, provider: string): T {
+  try {
+    return JSON.parse(rawText) as T;
+  } catch {
+    throw new Error(`${provider} returned a reply that is not JSON.`);
+  }
 }

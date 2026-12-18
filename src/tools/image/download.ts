@@ -11,7 +11,7 @@ import type { IncomingMessage } from 'node:http';
 import { isIP, type LookupFunction } from 'node:net';
 import { validatePublicHttpUrl, type AddressResolver } from '../../utils/ssrf-guard.js';
 import { IMAGE_MAX_BYTES, IMAGE_MAX_REDIRECTS } from './guard.js';
-import { MIME_BY_RASTER_FORMAT, rasterFormatOf } from './bytes.js';
+import { inlineImageOf, MIME_BY_RASTER_FORMAT, rasterFormatOf } from './bytes.js';
 import type { InlineImage } from './types.js';
 
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
@@ -68,6 +68,18 @@ async function readBounded(response: IncomingMessage): Promise<Buffer> {
     chunks.push(buffer);
   }
   return Buffer.concat(chunks);
+}
+
+const DATA_URL_PATTERN = /^data:[^;,]+;base64,([A-Za-z0-9+/=]+)$/;
+
+/**
+ * An image that a provider reply names by URL: a base64 data URL is decoded here, anything else is downloaded with the
+ * checks of downloadImage.
+ */
+export async function imageFromUrl(url: string, options: DownloadOptions = {}): Promise<InlineImage> {
+  const data = DATA_URL_PATTERN.exec(url)?.[1];
+  if (data !== undefined) return inlineImageOf(data);
+  return downloadImage(url, options);
 }
 
 /** The image at `url` as base64 data. Its MIME type comes from its bytes, not from the reply headers. */

@@ -13,7 +13,11 @@ export interface ImageOptions {
   outputFormat: ImageOutputFormat;
   quality: ImageQuality;
   count: number;
+  /** The Images API size: image_size, or the size of aspect_ratio. */
   size?: string;
+  /** The requested ratio and size class as given, for providers that take them by name. */
+  aspectRatio?: NonNullable<ImageArgs['aspect_ratio']>;
+  imageSize?: NonNullable<ImageArgs['image_size']>;
   background?: NonNullable<ImageArgs['background']>;
   complexity?: NonNullable<ImageArgs['complexity']>;
   outputCompression?: number;
@@ -75,6 +79,8 @@ export function resolveImageOptions(args: ImageArgs): ImageOptions {
     quality: args.quality ?? 'auto',
     count,
     ...(size ? { size } : {}),
+    ...(args.aspect_ratio ? { aspectRatio: args.aspect_ratio } : {}),
+    ...(args.image_size ? { imageSize: args.image_size } : {}),
     ...(args.background ? { background: args.background } : {}),
     ...(args.complexity ? { complexity: args.complexity } : {}),
     ...(args.output_compression !== undefined ? { outputCompression: args.output_compression } : {}),

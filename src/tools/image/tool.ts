@@ -12,17 +12,32 @@ import { isExternalLLMDisabled } from '../../lib/security-config.js';
 import { resolveOmcPath, validateWorkingDirectory } from '../../lib/worktree-paths.js';
 import { loadImageConfig, type ImageProviderName } from './config.js';
 import { extensionForMime } from './bytes.js';
-import { redactProviderText } from './guard.js';
+import { frameProviderText, redactProviderText } from './guard.js';
 import { resolveImageOptions } from './options.js';
 import { buildPrompt } from './prompt.js';
 import { imageInput, imageShape } from './schema.js';
 import { resolveInputImages } from './inputs.js';
 import { openaiImageProvider } from './providers/openai.js';
+import { geminiImageProvider } from './providers/gemini.js';
+import { openrouterImageProvider } from './providers/openrouter.js';
+import { alibabaImageProvider } from './providers/alibaba.js';
 import type { ImageProvider, InlineImage } from './types.js';
 
 type ToolResult = { content: Array<{ type: 'text'; text: string }>; isError?: boolean };
 
 const IMAGE_TIMEOUT_MS = 3 * 60 * 1000;
+
+/** The options that only the openai provider takes: the Images API has them, the other providers do not. */
+const OPENAI_ONLY_OPTIONS = [
+  'output_format',
+  'quality',
+  'background',
+  'complexity',
+  'count',
+  'output_compression',
+  'frame_count',
+  'frame_duration_ms',
+] as const;
 
 const ok = (text: string): ToolResult => ({ content: [{ type: 'text', text }] });
 
@@ -30,8 +45,12 @@ function providerFor(name: ImageProviderName): ImageProvider {
   switch (name) {
     case 'openai':
       return openaiImageProvider;
-    default:
-      throw new Error(`Provider "${name}" is not available in this build`);
+    case 'gemini':
+      return geminiImageProvider;
+    case 'openrouter':
+      return openrouterImageProvider;
+    case 'alibaba':
+      return alibabaImageProvider;
   }
 }
 
@@ -71,6 +90,12 @@ export const generateImageTool: ToolDef = {
       }
       const config = loadImageConfig();
       apiKey = config.apiKey;
+      if (config.provider !== 'openai') {
+        const used = OPENAI_ONLY_OPTIONS.filter((name) => input.data[name] !== undefined);
+        if (used.length > 0) {
+          throw new Error(`These options are only supported for the openai provider: ${used.join(', ')}.`);
+        }
+      }
       const options = resolveImageOptions(input.data);
       const provider = providerFor(config.provider);
       const inputImages = await resolveInputImages(input.data.input_images ?? [], controller.signal);
@@ -85,9 +110,13 @@ export const generateImageTool: ToolDef = {
         },
         controller.signal,
       );
-      if (result.images.length === 0) return ok('No image data returned.');
       const paths = result.images.map(saveImage);
-      return ok(`Generated ${paths.length} image(s) with ${config.provider} (${config.model}):\n${paths.join('\n')}`);
+      const summary =
+        paths.length === 0
+          ? 'No image data returned.'
+          : `Generated ${paths.length} image(s) with ${config.provider} (${config.model}):\n${paths.join('\n')}`;
+      const prose = result.text ? `\n\n${frameProviderText(result.text, apiKey, config.provider)}` : '';
+      return ok(summary + prose);
     } catch (error) {
       const message = controller.signal.aborted
         ? 'Image request did not finish within 3 minutes.'

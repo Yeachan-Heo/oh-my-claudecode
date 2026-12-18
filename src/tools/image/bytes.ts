@@ -3,6 +3,8 @@
  * asked for. Ported from the signature check of the source tool (gjc image-gen.ts rasterSignature, MIT licence).
  */
 
+import type { InlineImage } from './types.js';
+
 export type RasterFormat = 'png' | 'jpeg' | 'gif' | 'webp';
 
 const PNG_SIGNATURE = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
@@ -43,3 +45,14 @@ export const MIME_BY_RASTER_FORMAT: Record<RasterFormat, string> = {
   gif: 'image/gif',
   webp: 'image/webp',
 };
+
+/**
+ * A base64 image from a provider reply. Its MIME type comes from its bytes. With `expected` the bytes must have that
+ * format's signature, so a reply that is another format is an error.
+ */
+export function inlineImageOf(data: string, expected?: RasterFormat): InlineImage {
+  const detected = rasterFormatOf(Buffer.from(data, 'base64'));
+  if (!detected) throw new Error('Provider returned bytes that are not an image.');
+  if (expected && detected !== expected) throw new Error(`Provider returned a ${detected} image, not ${expected}.`);
+  return { data, mimeType: MIME_BY_RASTER_FORMAT[detected] };
+}

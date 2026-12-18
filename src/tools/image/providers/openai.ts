@@ -4,28 +4,14 @@
  * (gjc image-gen.ts, MIT licence). The Responses API route is not used.
  */
 
-import { extensionForMime, MIME_BY_RASTER_FORMAT, rasterFormatOf, type RasterFormat } from '../bytes.js';
-import { providerErrorMessage, readProviderText } from '../http.js';
+import { extensionForMime, inlineImageOf, type RasterFormat } from '../bytes.js';
+import { parseJsonReply, postRequest } from '../http.js';
 import type { ImageProvider, InlineImage, ProviderCall, ProviderResult } from '../types.js';
 
 const RASTER_FORMATS: readonly string[] = ['png', 'jpeg', 'webp', 'gif'];
 
-/** The image as the reply gives it. Its bytes must have the requested format's signature. */
-function toInlineImage(data: string, format: RasterFormat): InlineImage {
-  const detected = rasterFormatOf(Buffer.from(data, 'base64'));
-  if (detected !== format) {
-    const found = detected ? `a ${detected} image` : 'bytes that are not an image';
-    throw new Error(`Provider returned ${found}, not ${format}.`);
-  }
-  return { data, mimeType: MIME_BY_RASTER_FORMAT[format] };
-}
-
-function parseReply(rawText: string): { data?: Array<{ b64_json?: unknown }> } {
-  try {
-    return JSON.parse(rawText) as { data?: Array<{ b64_json?: unknown }> };
-  } catch {
-    throw new Error('OpenAI returned a reply that is not JSON.');
-  }
+interface ImagesReply {
+  data?: Array<{ b64_json?: unknown }>;
 }
 
 /** The request fields, shared by the JSON body of a generation and the form of an edit. */
@@ -67,30 +53,18 @@ export const openaiImageProvider: ImageProvider = {
     }
     const format = call.options.outputFormat as RasterFormat;
     const editing = call.inputImages.length > 0;
-
-    const headers = { accept: 'application/json', authorization: `Bearer ${call.apiKey}` };
-    const init: RequestInit = editing
-      ? { method: 'POST', headers, body: editForm(call, format), signal }
-      : {
-          method: 'POST',
-          headers: { ...headers, 'content-type': 'application/json' },
-          body: JSON.stringify(requestFields(call, format)),
-          signal,
-        };
     const route = editing ? 'images/edits' : 'images/generations';
-    const response = await fetch(`${call.baseUrl}/${route}`, init);
+    const headers = { accept: 'application/json', authorization: `Bearer ${call.apiKey}` };
+    const body = editing ? editForm(call, format) : JSON.stringify(requestFields(call, format));
 
-    const rawText = await readProviderText(response);
-    if (!response.ok) {
-      throw new Error(`OpenAI image request failed (${response.status}): ${providerErrorMessage(rawText, call.apiKey)}`);
-    }
-
-    const reply = parseReply(rawText);
+    const rawText = await postRequest(`${call.baseUrl}/${route}`, headers, body, signal, 'OpenAI image request', call.apiKey);
+    const reply = parseJsonReply<ImagesReply>(rawText, 'OpenAI');
     if (!Array.isArray(reply.data)) throw new Error('OpenAI image reply has no data list.');
+
     const images: InlineImage[] = [];
     for (const item of reply.data) {
       if (typeof item.b64_json === 'string' && item.b64_json.length > 0) {
-        images.push(toInlineImage(item.b64_json, format));
+        images.push(inlineImageOf(item.b64_json, format));
       }
     }
     return { images };

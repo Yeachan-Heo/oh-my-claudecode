@@ -24,6 +24,8 @@ export interface ProviderCall {
 
 export interface ProviderResult {
   images: InlineImage[];
+  /** Prose the provider wrote with the images. It is untrusted: the tool frames it before it reaches the model. */
+  text?: string;
 }
 
 export interface ImageProvider {
