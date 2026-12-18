@@ -1,0 +1,140 @@
+/**
+ * The sandbox tools (sandbox_run, sandbox_batch, store_add): their registration behind OMC_ENABLE_TOOLS=sandbox and
+ * OMC_DISABLE_TOOLS, the run of python, node and bash in a child process with a 30 s limit, and the reply of a large
+ * output: its best chunks for `intent` and its sha, which output_fetch reads back from the output index.
+ */
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+import { buildAllTools, getEnabledTools, type ToolDef } from '../mcp/tool-registry.js';
+
+const SWITCHES = ['OMC_STATE_DIR', 'OMC_ENABLE_TOOLS', 'OMC_DISABLE_TOOLS', 'OMC_OUTPUT_INDEX'] as const;
+const SANDBOX = { OMC_ENABLE_TOOLS: 'sandbox', OMC_OUTPUT_INDEX: '1' };
+const REPLY_MAX_BYTES = 3000;
+const bytes = (text: string) => Buffer.byteLength(text, 'utf8');
+
+type Reply = { content: Array<{ type: 'text'; text: string }>; isError?: boolean };
+
+let stateDir = '';
+let saved: Record<string, string | undefined> = {};
+
+beforeAll(() => {
+  stateDir = mkdtempSync(join(tmpdir(), 'omc-sandbox-tools-'));
+  saved = Object.fromEntries(SWITCHES.map((name) => [name, process.env[name]]));
+  for (const name of SWITCHES) delete process.env[name];
+  process.env.OMC_STATE_DIR = stateDir;
+});
+
+afterAll(() => {
+  for (const [name, value] of Object.entries(saved)) {
+    if (value === undefined) delete process.env[name];
+    else process.env[name] = value;
+  }
+  rmSync(stateDir, { recursive: true, force: true });
+});
+
+function toolNamed(name: string, env: Record<string, string> = SANDBOX): ToolDef {
+  const tool = buildAllTools(env).find((t) => t.name === name);
+  if (!tool) throw new Error(`${name} is not registered with ${JSON.stringify(env)}`);
+  return tool;
+}
+
+const call = (name: string, args: Record<string, unknown>): Promise<Reply> =>
+  toolNamed(name).handler(args) as Promise<Reply>;
+
+const replyText = (reply: Reply) => reply.content.map((part) => part.text).join('\n');
+
+const SHA_IN_TEXT = /sha=([0-9a-f]{12})/;
+
+describe('sandbox tools: registration', () => {
+  it('are not registered without OMC_ENABLE_TOOLS=sandbox', () => {
+    for (const env of [{}, { OMC_ENABLE_TOOLS: 'sqlite' }]) {
+      const names = buildAllTools(env).map((tool) => tool.name);
+      expect(names, JSON.stringify(env)).not.toContain('sandbox_run');
+      expect(names, JSON.stringify(env)).not.toContain('sandbox_batch');
+      expect(names, JSON.stringify(env)).not.toContain('store_add');
+    }
+  });
+
+  it('are registered with OMC_ENABLE_TOOLS=sandbox in the sandbox category, with destructiveHint', () => {
+    const tools = buildAllTools(SANDBOX).filter((tool) => ['sandbox_run', 'sandbox_batch', 'store_add'].includes(tool.name));
+    expect(tools.map((tool) => tool.name).sort()).toEqual(['sandbox_batch', 'sandbox_run', 'store_add']);
+    expect(tools.every((tool) => tool.category === 'sandbox')).toBe(true);
+    expect(tools.every((tool) => tool.annotations?.destructiveHint === true)).toBe(true);
+  });
+
+  it('are hidden by OMC_DISABLE_TOOLS=sandbox and only by it', () => {
+    const tools = buildAllTools(SANDBOX);
+    const disabled = getEnabledTools('sandbox', tools).map((tool) => tool.name);
+    expect(disabled).not.toContain('sandbox_run');
+    const other = getEnabledTools('lsp', tools).map((tool) => tool.name);
+    expect(other).toContain('sandbox_run');
+  });
+});
+
+describe('sandbox_run: a child process with a 30 s limit', () => {
+  it('returns the stdout of a short python program whole', async () => {
+    const reply = await call('sandbox_run', { language: 'python', code: 'print(1)' });
+    expect(reply.isError).toBeUndefined();
+    expect(replyText(reply)).toBe('1');
+  });
+
+  it('runs node and bash the same way', async () => {
+    expect(replyText(await call('sandbox_run', { language: 'node', code: 'console.log(1 + 1)' }))).toBe('2');
+    expect(replyText(await call('sandbox_run', { language: 'bash', code: 'echo hi' }))).toBe('hi');
+  });
+
+  it('answers the exit code of a failing program and its stderr', async () => {
+    const reply = await call('sandbox_run', { language: 'bash', code: 'echo out; echo err >&2; exit 3' });
+    expect(replyText(reply)).toContain('out');
+    expect(replyText(reply)).toContain('err');
+    expect(replyText(reply)).toContain('exit 3');
+  });
+
+  it('keeps the best chunks for intent of a large output, with its sha, within 3 000 bytes', async () => {
+    const reply = await call('sandbox_run', {
+      language: 'python',
+      code: "print('x'*100000+'NEEDLE')",
+      intent: 'NEEDLE',
+    });
+    const text = replyText(reply);
+    expect(reply.isError).toBeUndefined();
+    expect(text).toContain('NEEDLE');
+    expect(text).toMatch(SHA_IN_TEXT);
+    expect(bytes(text)).toBeLessThanOrEqual(REPLY_MAX_BYTES);
+  });
+
+  it('gives the original of a large output back with output_fetch {sha}', async () => {
+    const reply = await call('sandbox_run', { language: 'python', code: "print('y'*20000+'TAILMARK')", intent: 'TAILMARK' });
+    const sha = SHA_IN_TEXT.exec(replyText(reply))?.[1];
+    expect(sha).toBeDefined();
+    const fetched = await call('output_fetch', { sha, pattern: 'TAILMARK' });
+    expect(replyText(fetched)).toContain('TAILMARK');
+  });
+
+  it('keeps the head and the tail of a large output without intent, with its sha', async () => {
+    const reply = await call('sandbox_run', { language: 'python', code: "print('HEADMARK' + 'z'*30000 + 'ENDMARK')" });
+    const text = replyText(reply);
+    expect(text).toContain('HEADMARK');
+    expect(text).toContain('ENDMARK');
+    expect(text).toMatch(SHA_IN_TEXT);
+    expect(bytes(text)).toBeLessThanOrEqual(REPLY_MAX_BYTES);
+  });
+
+  it('stops a program that runs longer than 30 s, below 32 s', async () => {
+    const started = Date.now();
+    const reply = await call('sandbox_run', { language: 'bash', code: 'sleep 60' });
+    const elapsed = Date.now() - started;
+    expect(reply.isError).toBe(true);
+    expect(replyText(reply)).toContain('timed out after 30 s');
+    expect(elapsed).toBeLessThan(32_000);
+  }, 60_000);
+
+  it('refuses a language it does not run', () => {
+    const tool = toolNamed('sandbox_run');
+    const parsed = (tool.schema as Record<string, { safeParse: (v: unknown) => { success: boolean } }>).language;
+    expect(parsed.safeParse('ruby').success).toBe(false);
+  });
+});
