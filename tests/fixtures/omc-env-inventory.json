@@ -378,6 +378,14 @@
       "class": "public"
     },
     {
+      "name": "OMC_GBRAIN_BIN",
+      "class": "public"
+    },
+    {
+      "name": "OMC_GBRAIN_SLUG_PREFIX",
+      "class": "public"
+    },
+    {
       "name": "OMC_MCP_REGISTRY_PATH",
       "class": "internal"
     },

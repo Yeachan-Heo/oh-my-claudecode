@@ -8,6 +8,7 @@ import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { drainPublishQueue, type DrainReport, type PublishSink } from './drain.js';
 import { claimDrain, releaseDrain } from './drainer.js';
+import { gbrainSinkFromEnv } from './gbrain.js';
 import { createObsidianSink } from './obsidian.js';
 import { enabledSinks } from './queue.js';
 
@@ -40,6 +41,7 @@ export function buildPublishSinks(env: NodeJS.ProcessEnv, sourceId: string): Pub
   if (enabledSinks(env).includes('obsidian')) {
     sinks.push(createObsidianSink({ vault: (env.OMC_MEMORY_PUBLISH_OBSIDIAN_VAULT ?? '').trim(), source: sourceId }));
   }
+  if (enabledSinks(env).includes('gbrain')) sinks.push(gbrainSinkFromEnv(env, sourceId));
   return sinks;
 }
 
