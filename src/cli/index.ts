@@ -47,6 +47,7 @@ import {
   waitDetectCommand
 } from './commands/wait.js';
 import { doctorConflictsCommand } from './commands/doctor-conflicts.js';
+import { acpCommand } from './commands/acp.js';
 import { ralphCommand } from './commands/ralph.js';
 import { doctorTeamRoutingCommand } from './commands/doctor-team-routing.js';
 import { doctorJevCommand } from './commands/doctor-jev.js';
@@ -1661,6 +1662,7 @@ program.addCommand(lookoutCommand());
 program.addCommand(intakeCommand());
 program.addCommand(factoryCommand());
 program.addCommand(a2aCommand());
+program.addCommand(acpCommand());
 
 /**
  * Returns the fully-configured commander program.
