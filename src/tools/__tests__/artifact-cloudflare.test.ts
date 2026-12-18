@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { createServer, type Server } from 'http';
+import { createServer, type Server, type ServerResponse } from 'http';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
@@ -42,11 +42,7 @@ let denyScripts: boolean;
 /** Migration names the fake D1 database has recorded in d1_migrations. */
 let applied: Set<string>;
 
-const send = (
-  res: { writeHead: (status: number, headers: Record<string, string>) => void; end: (body: string) => void },
-  status: number,
-  json: unknown,
-) => {
+const send = (res: ServerResponse, status: number, json: unknown) => {
   res.writeHead(status, { 'content-type': 'application/json' });
   res.end(JSON.stringify(json));
 };

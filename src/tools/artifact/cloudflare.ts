@@ -359,7 +359,7 @@ async function publishCloudflare(cloudflare: Cloudflare, request: ArtifactPublis
   const form = new FormData();
   form.set('metadata', new Blob([JSON.stringify(metadata)], { type: 'application/json' }));
   form.set(ENTRY, new File([entryModule(server !== undefined, origin, request.manifest.crons)], ENTRY, { type: 'application/javascript+module' }));
-  if (server !== undefined) form.set(APP, new File([server], APP, { type: 'application/javascript+module' }));
+  if (server !== undefined) form.set(APP, new File([new Uint8Array(server)], APP, { type: 'application/javascript+module' }));
   await cloudflare.api('PUT', `/workers/scripts/${script}`, form);
   if (!previous.success) {
     await cloudflare.api('POST', `/workers/scripts/${script}/subdomain`, { enabled: true, previews_enabled: false });
