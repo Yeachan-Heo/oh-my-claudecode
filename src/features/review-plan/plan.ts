@@ -1,0 +1,264 @@
+/**
+ * Review plan for `omc review plan`: splits a change into review units of about 300 changed lines, leaves out the files
+ * that cannot hold reviewable content, and computes the wrapper signal that gates the 1e angle.
+ *
+ * The unit split follows the triage template of zeroshot (MIT, native_v2_templates/code_review/triage.md): a unit keeps an
+ * implementation with its test, and the rest is grouped by directory. The wrapper vocabulary and the substring match
+ * follow packages/cli/src/commands/review/lib/diff-plan.ts of qwen-code (Apache-2.0).
+ */
+
+import { execFileSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
+import { join, posix } from 'node:path';
+
+export const UNIT_LINE_TARGET = 300;
+export const DEFAULT_MAX_UNITS = 6;
+
+const WRAPPER_SIGNAL_RE = /(wrapper|proxy|decorator|adapter|delegate|facade|cached|caching)/i;
+const LOCKFILES = new Set([
+  'bun.lock',
+  'bun.lockb',
+  'Cargo.lock',
+  'composer.lock',
+  'Gemfile.lock',
+  'go.sum',
+  'npm-shrinkwrap.json',
+  'package-lock.json',
+  'pnpm-lock.yaml',
+  'poetry.lock',
+  'uv.lock',
+  'yarn.lock',
+]);
+const VENDORED_SEGMENTS = new Set(['node_modules', 'third_party', 'vendor', 'vendored']);
+const GENERATED_MARKER = '@generated';
+const GENERATED_HEADER_LINES = 5;
+const GIT_MAX_BUFFER = 64 * 1024 * 1024;
+
+export type ExclusionReason = 'lockfile' | 'binary' | 'generated' | 'vendored';
+
+/** One changed file with the facts the plan needs. `added` and `removed` count lines; `addedLines` is the added text. */
+export interface ChangedFile {
+  path: string;
+  added: number;
+  removed: number;
+  binary: boolean;
+  generated: boolean;
+  addedLines: string[];
+}
+
+export interface ReviewUnit {
+  name: string;
+  files: string[];
+  changedLines: number;
+}
+
+export interface ExcludedFile {
+  path: string;
+  reason: ExclusionReason;
+}
+
+export interface ReviewPlan {
+  head: string;
+  units: ReviewUnit[];
+  excluded: ExcludedFile[];
+  /** Included files that no unit holds. Empty by construction; a check that the split lost nothing. */
+  uncovered: string[];
+  /** True when a reviewed file's path or added line matches the wrapper vocabulary. */
+  wrapperSignal: boolean;
+}
+
+export function exclusionReason(file: ChangedFile): ExclusionReason | undefined {
+  if (LOCKFILES.has(posix.basename(file.path))) return 'lockfile';
+  if (file.binary) return 'binary';
+  if (file.generated) return 'generated';
+  if (file.path.split('/').some((segment) => VENDORED_SEGMENTS.has(segment))) return 'vendored';
+  return undefined;
+}
+
+/** `a.test.ts` and `a.ts` share the key `a`, so a test stays in the unit of its implementation. */
+function pairKey(path: string): string {
+  return path.replace(/\.(test|spec)(\.[^./]+)$/, '$2').replace(/\.[^./]+$/, '');
+}
+
+interface Chunk {
+  dir: string;
+  files: string[];
+  changedLines: number;
+}
+
+function groupChunks(files: ChangedFile[]): Chunk[] {
+  const byKey = new Map<string, Chunk>();
+  for (const file of [...files].sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0))) {
+    const key = pairKey(file.path);
+    let chunk = byKey.get(key);
+    if (chunk === undefined) {
+      chunk = { dir: posix.dirname(key), files: [], changedLines: 0 };
+      byKey.set(key, chunk);
+    }
+    chunk.files.push(file.path);
+    chunk.changedLines += file.added + file.removed;
+  }
+  // Array.prototype.sort is stable, so chunks keep their path order inside one directory.
+  return [...byKey.values()].sort((a, b) => (a.dir < b.dir ? -1 : a.dir > b.dir ? 1 : 0));
+}
+
+function packUnits(chunks: Chunk[]): Chunk[] {
+  const units: Chunk[] = [];
+  let current: Chunk | undefined;
+  for (const chunk of chunks) {
+    const startsNew =
+      current === undefined ||
+      current.dir !== chunk.dir ||
+      (current.changedLines > 0 && current.changedLines + chunk.changedLines > UNIT_LINE_TARGET);
+    if (startsNew) {
+      current = { dir: chunk.dir, files: [], changedLines: 0 };
+      units.push(current);
+    }
+    current?.files.push(...chunk.files);
+    if (current !== undefined) current.changedLines += chunk.changedLines;
+  }
+  return units;
+}
+
+function mergeSmallestAdjacent(units: Chunk[]): void {
+  let best = 0;
+  let bestSum = Number.POSITIVE_INFINITY;
+  for (let index = 0; index + 1 < units.length; index++) {
+    const sum = units[index].changedLines + units[index + 1].changedLines;
+    if (sum < bestSum) {
+      bestSum = sum;
+      best = index;
+    }
+  }
+  const [next] = units.splice(best + 1, 1);
+  units[best].files.push(...next.files);
+  units[best].changedLines += next.changedLines;
+}
+
+/** Pure planner: decides exclusions, units and the wrapper signal from the facts of each changed file. */
+export function planReview(head: string, files: ChangedFile[], maxUnits: number = DEFAULT_MAX_UNITS): ReviewPlan {
+  if (!Number.isInteger(maxUnits) || maxUnits < 1) throw new RangeError('maxUnits must be a positive whole number');
+
+  const excluded: ExcludedFile[] = [];
+  const included: ChangedFile[] = [];
+  for (const file of files) {
+    const reason = exclusionReason(file);
+    if (reason === undefined) included.push(file);
+    else excluded.push({ path: file.path, reason });
+  }
+
+  const units = packUnits(groupChunks(included));
+  while (units.length > maxUnits) mergeSmallestAdjacent(units);
+
+  const named: ReviewUnit[] = units.map((unit, index) => ({
+    name: `unit-${index + 1}`,
+    files: [...unit.files].sort(),
+    changedLines: unit.changedLines,
+  }));
+  const placed = new Set(named.flatMap((unit) => unit.files));
+  const uncovered = included.map((file) => file.path).filter((path) => !placed.has(path));
+  const wrapperSignal = included.some(
+    (file) => WRAPPER_SIGNAL_RE.test(file.path) || file.addedLines.some((line) => WRAPPER_SIGNAL_RE.test(line)),
+  );
+
+  return { head, units: named, excluded, uncovered, wrapperSignal };
+}
+
+export interface ReadReviewPlanOptions {
+  cwd: string;
+  /** Revision to diff against. `HEAD` reviews the uncommitted change. */
+  base: string;
+  maxUnits: number;
+}
+
+/** A base that starts with a dash would be read by git as an option, so it is refused before any git call. */
+export function validateBase(base: string): void {
+  if (base.length === 0 || base.startsWith('-') || /[\0\r\n]/.test(base)) {
+    throw new Error(`base ${JSON.stringify(base)}: expected a git revision that does not start with a dash`);
+  }
+}
+
+function git(cwd: string, args: string[]): string {
+  return execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: GIT_MAX_BUFFER });
+}
+
+interface NumstatRow {
+  path: string;
+  added: number;
+  removed: number;
+  binary: boolean;
+}
+
+/** Parses `git diff --numstat -z --no-renames`: one `added<TAB>removed<TAB>path<NUL>` record per file; `-` counts a binary. */
+function parseNumstat(text: string): NumstatRow[] {
+  const rows: NumstatRow[] = [];
+  for (const record of text.split('\0')) {
+    if (record === '') continue;
+    const first = record.indexOf('\t');
+    const second = record.indexOf('\t', first + 1);
+    const addedText = record.slice(0, first);
+    const removedText = record.slice(first + 1, second);
+    const binary = addedText === '-';
+    rows.push({
+      path: record.slice(second + 1),
+      added: binary ? 0 : Number(addedText),
+      removed: binary ? 0 : Number(removedText),
+      binary,
+    });
+  }
+  return rows;
+}
+
+/** Maps each file of a `git diff -U0` patch to its added lines. Header lines are read only before the first hunk. */
+function parseAddedLines(patch: string): Map<string, string[]> {
+  const addedByPath = new Map<string, string[]>();
+  let current: string[] | undefined;
+  let inHunk = false;
+  for (const line of patch.split('\n')) {
+    if (line.startsWith('diff --git ')) {
+      current = undefined;
+      inHunk = false;
+      continue;
+    }
+    if (!inHunk) {
+      if (line.startsWith('@@')) inHunk = true;
+      else if (line.startsWith('+++ b/')) {
+        current = [];
+        addedByPath.set(line.slice('+++ b/'.length), current);
+      }
+      continue;
+    }
+    if (current !== undefined && line.startsWith('+')) current.push(line.slice(1));
+  }
+  return addedByPath;
+}
+
+function hasGeneratedMarker(file: string): boolean {
+  let text: string;
+  try {
+    text = readFileSync(file, 'utf8');
+  } catch {
+    return false; // a deleted file has no current content to mark
+  }
+  return text.split('\n', GENERATED_HEADER_LINES).some((line) => line.includes(GENERATED_MARKER));
+}
+
+/** Reads the change against `base` in the repository at `cwd` and plans its review. */
+export function readReviewPlan(options: ReadReviewPlanOptions): ReviewPlan {
+  validateBase(options.base);
+  const root = git(options.cwd, ['rev-parse', '--show-toplevel']).trim();
+  const head = git(options.cwd, ['rev-parse', 'HEAD']).trim();
+  const numstat = git(options.cwd, ['diff', '--numstat', '-z', '--no-renames', options.base, '--']);
+  const patch = git(options.cwd, ['diff', '-U0', '--no-renames', options.base, '--']);
+  const addedByPath = parseAddedLines(patch);
+
+  const files: ChangedFile[] = parseNumstat(numstat).map((row) => ({
+    path: row.path,
+    added: row.added,
+    removed: row.removed,
+    binary: row.binary,
+    generated: !row.binary && hasGeneratedMarker(join(root, row.path)),
+    addedLines: addedByPath.get(row.path) ?? [],
+  }));
+  return planReview(head, files, options.maxUnits);
+}
