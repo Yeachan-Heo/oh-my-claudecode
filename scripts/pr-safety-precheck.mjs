@@ -4,7 +4,12 @@
 // authority surface (.github, .claude, .omc, hooks, scripts, skills, agents, templates, and the context and manifest file names at any
 // depth), and the qwen release-text exceptions and the qwen bot command are left out. The codes are signals for a person, not proof of safety.
 
-import { URL } from 'node:url';
+import { spawn } from 'node:child_process';
+import { realpathSync } from 'node:fs';
+import { URL, pathToFileURL } from 'node:url';
+import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
+
+hardenWindowsExeSearch();
 
 const SECRET_NAME_PATTERN = String.raw`secrets\.[A-Z0-9_]+|process\.env\.[A-Z0-9_]*(?:API_KEY|TOKEN|SECRET|PASSWORD|_PAT)|\b(?:GITHUB_TOKEN|GH_TOKEN|OPENAI_API_KEY)\b`;
 const LOGGING_SINK_PATTERN = String.raw`\b(?:console\.\w+|process\.(?:stdout|stderr)\.write)\s*\(`;
@@ -321,4 +326,152 @@ export function assessPullRequestSafety({
     head_sha: headSha,
     reason_codes: reasons,
   };
+}
+
+// The diff is read up to this many bytes; one byte more is the witness that the read was cut short.
+const DIFF_LIMIT_BYTES = 1024 * 1024;
+// Repository permissions that count as a maintainer for the trust check.
+const TRUSTED_PERMISSIONS = new Set(['admin', 'maintain', 'write']);
+
+// Runs gh and collects stdout up to limit bytes. A longer output is cut at the limit and reported as truncated; gh is stopped then.
+function runGh(args, limit = Infinity) {
+  return new Promise((resolve) => {
+    const child = spawn('gh', args, { stdio: ['ignore', 'pipe', 'pipe'] });
+    const chunks = [];
+    const errors = [];
+    let bytes = 0;
+    let truncated = false;
+    child.stdout.on('data', (chunk) => {
+      if (truncated) return;
+      bytes += chunk.length;
+      if (bytes > limit) {
+        const keep = limit - (bytes - chunk.length);
+        if (keep > 0) chunks.push(chunk.subarray(0, keep));
+        truncated = true;
+        child.kill();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    child.stderr.on('data', (chunk) => errors.push(chunk));
+    child.on('error', (error) => resolve({ code: -1, stdout: '', stderr: error.message, truncated: false }));
+    child.on('close', (code) => resolve({
+      code,
+      stdout: Buffer.concat(chunks).toString('utf8'),
+      stderr: Buffer.concat(errors).toString('utf8'),
+      truncated,
+    }));
+  });
+}
+
+// owner/repo from a pull request URL, or '' when the URL does not name one.
+function repoFromUrl(url) {
+  try {
+    const [, owner, repo] = new URL(url).pathname.split('/');
+    return owner && repo ? `${owner}/${repo}` : '';
+  } catch {
+    return '';
+  }
+}
+
+// Reads the pull request through gh and assesses it. A failed read of the pull request itself is an error, not a verdict.
+// A failed permission lookup or a missing author leaves the author untrusted and the metadata unavailable.
+export async function runPrSafetyPrecheck({ pr, repo = '' }) {
+  const repoArgs = repo ? ['--repo', repo] : [];
+  const view = await runGh(['pr', 'view', String(pr), ...repoArgs, '--json', 'headRefOid,title,body,isCrossRepository,author,url']);
+  if (view.code !== 0) throw new Error(`gh pr view failed: ${view.stderr.trim() || `exit ${view.code}`}`);
+  const data = JSON.parse(view.stdout);
+  const slug = repo || repoFromUrl(data.url);
+  const login = typeof data.author?.login === 'string' ? data.author.login : '';
+
+  let trustedAuthor = false;
+  let metadataUnavailable = false;
+  if (login && slug) {
+    const permission = await runGh(['api', `repos/${slug}/collaborators/${login}/permission`, '--jq', '.permission']);
+    if (permission.code === 0) trustedAuthor = TRUSTED_PERMISSIONS.has(permission.stdout.trim());
+    else metadataUnavailable = true;
+  } else {
+    metadataUnavailable = true;
+  }
+
+  let diff = '';
+  let diffTruncated = false;
+  if (!trustedAuthor) {
+    const diffRead = await runGh(['pr', 'diff', String(pr), ...repoArgs], DIFF_LIMIT_BYTES + 1);
+    if (diffRead.truncated) {
+      diff = diffRead.stdout;
+      diffTruncated = true;
+    } else if (diffRead.code === 0) {
+      diff = diffRead.stdout;
+    }
+  }
+
+  const result = assessPullRequestSafety({ pr: data, diff, trustedAuthor, diffTruncated, metadataUnavailable });
+  return { ...result, cross_repository: data.isCrossRepository === true };
+}
+
+// Human-readable lines for a result. The codes are signals for a person, not proof that the pull request is safe.
+export function renderPrecheck(result) {
+  const lines = [
+    `Decision: ${result.decision}`,
+    `Head SHA: ${result.head_sha || 'unknown'}`,
+  ];
+  if (result.reason_codes.length > 0) {
+    lines.push('Reasons:', ...result.reason_codes.map((code) => `- ${code}`));
+  }
+  lines.push('Reason codes are signals for a person, not proof that the pull request is safe.');
+  return lines.join('\n');
+}
+
+function parseArgs(argv) {
+  let pr = '';
+  let repo = '';
+  for (let i = 0; i < argv.length; i += 1) {
+    if (argv[i] === '--repo' && argv[i + 1]) {
+      repo = argv[i + 1];
+      i += 1;
+    } else if (!argv[i].startsWith('--') && !pr) {
+      pr = argv[i];
+    } else {
+      throw new Error(`Unexpected argument: ${argv[i]}`);
+    }
+  }
+  if (!pr) throw new Error('Usage: pr-safety-precheck.mjs <pr> [--repo owner/repo]');
+  return { pr, repo };
+}
+
+// Exit codes: 0 allow_triage, 3 manual_required, 2 the precheck could not run.
+async function main(argv) {
+  let args;
+  try {
+    args = parseArgs(argv);
+  } catch (error) {
+    console.error(error.message);
+    return 2;
+  }
+  let result;
+  try {
+    result = await runPrSafetyPrecheck(args);
+  } catch (error) {
+    console.error(error.message);
+    return 2;
+  }
+  console.log(renderPrecheck(result));
+  return result.decision === 'manual_required' ? 3 : 0;
+}
+
+// Compare resolved URLs: a path with a space or behind a symlink never matches a naive file:// string.
+function isEntryPoint() {
+  if (!process.argv[1]) return false;
+  try {
+    return import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href;
+  } catch {
+    return false;
+  }
+}
+
+if (isEntryPoint()) {
+  main(process.argv.slice(2)).then((code) => {
+    process.exitCode = code;
+  });
 }

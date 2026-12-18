@@ -17,3 +17,11 @@ export function assessPullRequestSafety(input: {
   diffTruncated?: boolean;
   metadataUnavailable?: boolean;
 }): PrSafetyResult;
+
+export interface PrPrecheckResult extends PrSafetyResult {
+  cross_repository: boolean;
+}
+
+export function runPrSafetyPrecheck(input: { pr: string | number; repo?: string }): Promise<PrPrecheckResult>;
+
+export function renderPrecheck(result: PrPrecheckResult): string;
