@@ -5937,3 +5937,79 @@ describe('jev-compaction module: the one-line summary of a removed step (OMC_JEV
     expect(fake.records().find((r) => r.event === 'step_summary')).toMatchObject({ reason: 'no_model_api', answered: 0 });
   });
 });
+
+describe('jev-compaction module: the dense note of a result that stays short (OMC_JEV_COMPACT_NOTES)', () => {
+  const NOTES = { ...ACTIVE_ENV, OMC_JEV_COMPACT_NOTES: 'active' };
+  // One result that Jev scores 3 (NEEDED): with the default target the cut keeps its short copy, which a note replaces.
+  const RESULT = 'NEEDED median 14.2 ms in src/cache.ts';
+  const ONE = [{ tool: 'Grep', input: { pattern: 'TODO', path: '/work/src' }, chars: 20000, result: RESULT }];
+  // The rows of the results, then six rows that the tail keeps.
+  const resultMessages = (steps) => {
+    const rows = [{ role: 'user', text: 'Task: check the cache timings.', toolUses: [] }];
+    steps.forEach((step, k) => {
+      rows.push({ role: 'assistant', text: `Step ${k}.`, toolUses: [{ tool_use_id: `s${k}`, tool: step.tool, input: step.input }] });
+      rows.push({ role: 'user', text: '', toolUses: [], toolResults: [{ tool_use_id: `s${k}`, text: `${step.result} ${'x'.repeat(step.chars)}`, isError: false }] });
+    });
+    for (let k = 0; k < 6; k++) rows.push({ role: k % 2 ? 'user' : 'assistant', text: `Later ${k}.`, toolUses: [] });
+    return rows;
+  };
+  // The model's reply: a step line first when given, then the note on the line of the id that the prompt names.
+  const reply = (note, line) => (opts) => {
+    const id = /Note (\w{6}):/.exec(opts.prompt)[1];
+    return { isAnswered: true, text: [...(line ? [line] : []), `${id}="${note}"`].join('\n') };
+  };
+  // The turn that made the results asks for their lines and notes, then the compaction shortens or removes them.
+  async function turnThenCompact(env, steps, model, { waitForRecord = true } = {}) {
+    const handlers = load();
+    const messages = resultMessages(steps);
+    const fake = fakeDollar({ env, messages, model });
+    await handlers['turn.complete'](fake.$, Object.freeze({}), async () => ({}));
+    if (waitForRecord) expect(await until(() => fake.records().some((r) => r.event === 'step_summary')), 'the turn writes its record').toBe(true);
+    const out = await handlers['session.compact'](fake.$, Object.freeze({ trigger: 'manual', messages }), summaryNext());
+    return { fake, texts: (out.messages ?? []).map((m) => m.text ?? '').join('\n'), record: fake.records().find((r) => r.kept_short !== undefined) };
+  }
+
+  it('a validated note replaces the short copy of a result; the record counts the note', async () => {
+    const { fake, texts, record } = await turnThenCompact(NOTES, ONE, reply('median 14.2 ms in src/cache.ts'));
+    expect(fake.calls.model).toHaveLength(1);
+    expect(texts).toContain('median 14.2 ms in src/cache.ts');
+    expect(texts).not.toContain('x'.repeat(100));
+    expect(record).toMatchObject({ kept_short: 1, notes_asked: 1, notes_used: 1, notes_rejected: 0 });
+  });
+
+  it('a note with a figure the result lacks is rejected: the short copy stays and the record counts the rejection', async () => {
+    const { texts, record } = await turnThenCompact(NOTES, ONE, reply('p99 28.9 ms'));
+    expect(texts).not.toContain('p99 28.9 ms');
+    expect(texts).toContain('NEEDED median 14.2 ms');
+    expect(record).toMatchObject({ kept_short: 1, notes_asked: 1, notes_used: 0, notes_rejected: 1 });
+  });
+
+  it('a result that holds a secret is not sent, and no note is asked for it', async () => {
+    const steps = [{ ...ONE[0], result: `${RESULT} export TOKEN=${['sk', 'live', '0123456789abcdefghijklmnop'].join('_')}` }];
+    const { fake, texts } = await turnThenCompact(NOTES, steps, reply('median 14.2 ms'), { waitForRecord: false });
+    expect(fake.calls.model).toHaveLength(0);
+    expect(texts).not.toContain('sk_live');
+  });
+
+  it('the step lines and the note lines of the same results share one request', async () => {
+    const { fake, texts } = await turnThenCompact({ ...NOTES, OMC_JEV_COMPACT_STEP_SUMMARY: 'active' }, ONE, reply('median 14.2 ms in src/cache.ts', 'Grep finds 3 TODO lines'));
+    expect(fake.calls.model).toHaveLength(1);
+    expect(fake.calls.model[0].prompt).toContain('Step 1: Grep');
+    expect(fake.calls.model[0].prompt).toContain('Note n00000: Grep');
+    expect(texts).toContain('median 14.2 ms in src/cache.ts');
+  });
+
+  it('shadow asks and counts the note; the row keeps its short copy', async () => {
+    const { texts, record } = await turnThenCompact({ ...ACTIVE_ENV, OMC_JEV_COMPACT_NOTES: 'shadow' }, ONE, reply('median 14.2 ms in src/cache.ts'));
+    expect(texts).not.toContain('median 14.2 ms in src/cache.ts');
+    expect(record).toMatchObject({ notes_asked: 1, notes_used: 1 });
+  });
+
+  it('off: no request, no note fields, and the short copy as it is', async () => {
+    const { fake, texts, record } = await turnThenCompact(ACTIVE_ENV, ONE, reply('median 14.2 ms in src/cache.ts'), { waitForRecord: false });
+    expect(fake.calls.model).toHaveLength(0);
+    expect(texts).toContain('NEEDED median 14.2 ms');
+    expect(record).toMatchObject({ kept_short: 1 });
+    expect(record).not.toHaveProperty('notes_asked');
+  });
+});
