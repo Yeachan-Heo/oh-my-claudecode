@@ -3,10 +3,13 @@
  * Everything except protocol messages goes to stderr, so stdout stays a clean protocol stream.
  */
 import { randomUUID } from 'node:crypto';
-import { isAbsolute } from 'node:path';
+import { existsSync } from 'node:fs';
+import { isAbsolute, join } from 'node:path';
 import type { Readable, Writable } from 'node:stream';
 import type { McpServerConfig, PermissionMode } from '@anthropic-ai/claude-agent-sdk';
-import { loadTranscript, lookupSession } from '../../features/session-history-search/transcript.js';
+import { readTranscript } from '../../../scripts/lib/transcript-reader.mjs';
+import { getClaudeConfigDir } from '../../utils/config-dir.js';
+import { encodeProjectPath } from '../../utils/encode-project-path.js';
 import { ACP_PROTOCOL_VERSION } from './config.js';
 import { type AgentEvent, AgentSession, type PermissionRequest } from './engine.js';
 import { historyUpdates } from './history.js';
@@ -120,12 +123,14 @@ class AcpAgentServer {
     const mcpServers = toSdkMcpServers(recordOf(params).mcpServers);
     const record = findAgentSession(cwd, sessionId);
     if (record?.sdkSessionId === undefined) throw new JsonRpcError(-32602, `unknown session: ${sessionId}`);
+    if (record.cwd !== cwd) throw new JsonRpcError(-32602, 'the session was saved for another working directory');
     this.sessions.get(sessionId)?.session.close();
     this.start(record, mcpServers, record.sdkSessionId);
-    const lookup = lookupSession(record.sdkSessionId, { workingDirectory: cwd });
-    if (lookup.ok) {
-      const transcript = await loadTranscript(lookup.ref, false);
-      for (const update of historyUpdates(transcript.entries)) this.peer.notify('session/update', { sessionId, update });
+    // Claude Code writes each transcript to projects/<encoded working directory>/<session id>.jsonl.
+    const transcript = join(getClaudeConfigDir(), 'projects', encodeProjectPath(cwd), `${record.sdkSessionId}.jsonl`);
+    if (existsSync(transcript)) {
+      const { entries } = await readTranscript(transcript);
+      for (const update of historyUpdates(entries)) this.peer.notify('session/update', { sessionId, update });
     }
     return {};
   }
