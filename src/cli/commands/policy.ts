@@ -7,10 +7,15 @@
  */
 
 import { Command } from 'commander';
-import { join, resolve } from 'path';
+import { existsSync, mkdirSync, readFileSync } from 'fs';
+import { dirname, join, resolve } from 'path';
+import { atomicWriteJsonSync } from '../../lib/atomic-write.js';
+import { clearSecurityConfigCache, getSecurityConfig } from '../../lib/security-config.js';
 import { ACCEPTED_RELATIVE_PATH, writeAcceptedState } from '../../policy/attestation.js';
+import { checkPolicy } from '../../policy/check.js';
 import { comparePolicies } from '../../policy/compare.js';
-import type { EvidenceOptions } from '../../policy/evidence.js';
+import { collectEvidence, type EvidenceOptions, type JsonObject } from '../../policy/evidence.js';
+import { applyFixChanges, describeChange, LOCAL_SETTINGS_RELATIVE_PATH, planFixes } from '../../policy/fix.js';
 import { compareWithAccepted, evaluatePolicyState } from '../../policy/state.js';
 import { POLICY_RELATIVE_PATH, readPolicyFile } from '../../policy/schema.js';
 import type { PolicyFinding } from '../../policy/types.js';
@@ -32,6 +37,13 @@ export interface PolicyWatchOptions extends PolicyStateOptions {
   /** One check, then exit; without it the check repeats every `intervalMs` until a signal. */
   once?: boolean;
   intervalMs?: number;
+}
+
+export interface PolicyFixOptions {
+  cwd?: string;
+  /** Write the repairs; without it the command only lists them. */
+  apply?: boolean;
+  evidence?: EvidenceOptions;
 }
 
 export interface PolicyCompareOptions {
@@ -156,6 +168,55 @@ export async function policyWatchCommand(options: PolicyWatchOptions): Promise<n
 }
 
 /**
+ * Runs `omc policy fix`. Lists the narrowing repairs; with `apply` writes them to .claude/settings.local.json (the only
+ * file it writes) and checks again. Exit codes: 0 no finding remains, 1 findings remain (after a dry run, the repairs
+ * are still pending), 2 error.
+ */
+export function policyFixCommand(options: PolicyFixOptions): number {
+  try {
+    const cwd = resolve(options.cwd ?? process.cwd());
+    const file = readPolicyFile(join(cwd, POLICY_RELATIVE_PATH));
+    if (!file.exists) {
+      console.error(`policy: no ${POLICY_RELATIVE_PATH} in this directory`);
+      return 2;
+    }
+    if (file.policy === null) {
+      printFindings(file.findings, false);
+      return 1;
+    }
+    const evidence = collectEvidence({ cwd, ...options.evidence });
+    clearSecurityConfigCache();
+    const findings = checkPolicy(file.policy, evidence, { security: getSecurityConfig });
+    const plan = planFixes(file.policy, findings, evidence);
+    for (const change of plan.changes) console.log(`fix: ${describeChange(change)} in ${LOCAL_SETTINGS_RELATIVE_PATH}`);
+    printFindings(plan.manual, false);
+    if (plan.changes.length === 0 && plan.manual.length === 0) {
+      console.log('policy fix: nothing to repair');
+      return 0;
+    }
+    if (!options.apply) {
+      console.log('policy fix: dry run, nothing written (add --apply to write the repairs)');
+      return 1;
+    }
+    if (plan.changes.length > 0) {
+      const localPath = join(cwd, LOCAL_SETTINGS_RELATIVE_PATH);
+      const current: JsonObject = existsSync(localPath)
+        ? (JSON.parse(readFileSync(localPath, 'utf8')) as JsonObject)
+        : {};
+      mkdirSync(dirname(localPath), { recursive: true });
+      atomicWriteJsonSync(localPath, applyFixChanges(current, plan.changes));
+      console.log(`policy fix: wrote ${LOCAL_SETTINGS_RELATIVE_PATH}`);
+    }
+    const remaining = evaluatePolicyState(cwd, options.evidence)?.findings ?? [];
+    printFindings(remaining, false);
+    return remaining.length === 0 ? 0 : 1;
+  } catch (error) {
+    console.error(`policy: ${error instanceof Error ? error.message : String(error)}`);
+    return 2;
+  }
+}
+
+/**
  * Runs `omc policy compare`: 0 when the file is at least as strict as the base, 1 when it is weaker or missing a
  * requirement (also when the file itself is invalid), 2 on error (a missing or invalid base, or a missing file).
  */
@@ -212,6 +273,13 @@ export function buildPolicyCommand(): Command {
     .argument('[file]', 'Policy file to compare (default: .omc/policy.jsonc)')
     .action((base: string, file: string | undefined) => {
       process.exitCode = policyCompareCommand({ base, file });
+    });
+  policy
+    .command('fix')
+    .description('Narrow the configuration to the policy; lists the repairs, and writes .claude/settings.local.json only with --apply')
+    .option('--apply', 'Write the repairs (default: dry run)')
+    .action((options: { apply?: boolean }) => {
+      process.exitCode = policyFixCommand({ apply: options.apply === true });
     });
   policy
     .command('accept')
