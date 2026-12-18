@@ -35,7 +35,7 @@ import { denialMarker, denialStateFileName, isDenialSwitchOn, registerDenial } f
 import { JEV_POINTS } from './lib/jev-points.mjs';
 import { loadContextText } from './lib/context-text-loader.mjs';
 import { generatedFileMarker } from './lib/generated-file-guard.mjs';
-import { isGuardedSource, isTddSkill, readTddRules, readTddState, recordTddFields, relativeWritePath, TDD_STATE_FILE, TDD_STATE_NAME, tddGuardMode, tddModelOn, tddStateOn, tddWriteRefusal } from './lib/tdd-guard.mjs';
+import { bashWriteRels, isGuardedSource, isTddSkill, readTddRules, readTddState, recordTddFields, relativeWritePath, TDD_STATE_FILE, TDD_STATE_NAME, tddGuardMode, tddModelOn, tddStateOn, tddWriteRefusal } from './lib/tdd-guard.mjs';
 
 // Inlined from src/config/models.ts — avoids a dist/ import so the hook works
 // before a build and stays consistent with the TypeScript source.
@@ -3195,24 +3195,31 @@ async function evaluateTddGuard(toolName, data, directory, stateDir) {
       if (isTddSkill(toolInput.skill || toolInput.skill_name || toolInput.skillName || toolInput.command)) recordTddFields(writePath, ['skillAt']);
       return null;
     }
-    if (!PLAN_WRITE_TOOLS.has(toolName)) return null;
+    if (toolName !== 'Bash' && !PLAN_WRITE_TOOLS.has(toolName)) return null;
     const cwd = typeof data.cwd === 'string' && data.cwd !== '' ? data.cwd : directory;
     const { rules, error: rulesError } = readTddRules(directory);
     if (rulesError !== null) appendTddGuardRow(data, stateDir, { decision: 'rules-default', reason: rulesError });
-    const rel = relativeWritePath(data, cwd);
-    if (rel === null || !isGuardedSource(rel, rules)) return null;
+    // A write tool names one path; a Bash command names every path its write targets name (the unread ones pass).
+    const toolInput = data.toolInput || data.tool_input || {};
+    const rels = toolName === 'Bash' ? bashWriteRels(toolInput.command, cwd) : [relativeWritePath(data, cwd)];
+    const guarded = rels.filter((rel) => rel !== null && isGuardedSource(rel, rules));
+    if (guarded.length === 0) return null;
     const state = readTddState(readPath);
-    let refusal = mode === null ? null : tddWriteRefusal(mode, state);
-    if (refusal === null && model) {
-      // The model check (OMC_TDD_GUARD_MODEL=1) is loaded only while it is on.
-      const { modelTddRefusal } = await import('./lib/tdd-model-guard.mjs');
-      refusal = await modelTddRefusal({ rel, data, state, projectDir: directory });
+    for (const rel of guarded) {
+      let refusal = mode === null ? null : tddWriteRefusal(mode, state);
+      if (refusal === null && model) {
+        // The model check (OMC_TDD_GUARD_MODEL=1) is loaded only while it is on.
+        const { modelTddRefusal } = await import('./lib/tdd-model-guard.mjs');
+        refusal = await modelTddRefusal({ rel, data, state, projectDir: directory });
+      }
+      if (refusal !== null) {
+        return {
+          continue: true,
+          hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: refusal },
+        };
+      }
     }
-    if (refusal === null) return null;
-    return {
-      continue: true,
-      hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: refusal },
-    };
+    return null;
   } catch { return null; }
 }
 

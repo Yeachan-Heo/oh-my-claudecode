@@ -14,6 +14,7 @@
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { atomicWriteFileSync, withStateFileLockSync } from './atomic-write.mjs';
+import { bashWriteTargets, anyPathJudge } from './bash-write-targets.mjs';
 import { tokenizeBash, wordValue } from './shell-parse.mjs';
 
 export const TDD_STATE_NAME = 'tdd-guard';
@@ -69,6 +70,22 @@ export function relativeWritePath(data, cwd) {
     }
   }
   return null;
+}
+
+/**
+ * The paths (relative to cwd, '/' separated) that a Bash command writes inside cwd, in command order. The targets the scanner cannot
+ * read to its end are not listed: they pass, as the guard reads nothing it cannot read.
+ */
+export function bashWriteRels(command, cwd) {
+  if (typeof command !== 'string' || command.trim() === '' || typeof cwd !== 'string') return [];
+  const rels = [];
+  for (const target of bashWriteTargets(tokenizeBash(command), { cwd, judge: anyPathJudge })) {
+    if (target.unread) continue;
+    const rel = relative(cwd, target.path);
+    if (rel === '' || rel === '..' || rel.startsWith('..' + sep) || isAbsolute(rel)) continue;
+    rels.push(rel.split(sep).join('/'));
+  }
+  return rels;
 }
 
 // The rules of the guard: <project>/.omc/tdd-guard/rules.json, read by every decision. A field the file has replaces the default field of
