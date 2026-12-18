@@ -81,13 +81,17 @@ describe('session-start project memory formatter selection', () => {
     expect(text).not.toContain('FRAMED-SUMMARY');
   }, 60000);
 
-  it('writes the same context as the bare formatter when the variable is not set or has another value', () => {
-    const baseline = sessionStartContext(BARE_FORMATTER, undefined);
+  it('writes the bare formatter context only when the variable is 0 or false', () => {
+    const baseline = sessionStartContext(BARE_FORMATTER, '0');
     expect(baseline).toContain('BARE-SUMMARY');
-    for (const value of [undefined, '', '0', 'false', 'yes', '2']) {
+    for (const value of ['0', 'false']) {
       const text = sessionStartContext(FRAMED_FORMATTER, value);
       expect(text, `value ${JSON.stringify(value)}`).not.toContain('FRAMED-SUMMARY');
       expect(text, `value ${JSON.stringify(value)}`).toBe(baseline);
+    }
+    // The frame is on by default: an unset variable, an empty one or any other value frames the summary.
+    for (const value of [undefined, '', 'yes', '2']) {
+      expect(sessionStartContext(FRAMED_FORMATTER, value), `value ${JSON.stringify(value)}`).toContain('FRAMED-SUMMARY');
     }
   }, 180000);
 });
@@ -95,7 +99,7 @@ describe('session-start project memory formatter selection', () => {
 describe('session-start passes the cleaning writers to the project memory formatter', () => {
   it('passes the module, and only the module, as the third argument when OMC_CONTEXT_TEXT_SANITIZE is 1 or true', () => {
     for (const value of ['1', 'true']) {
-      const text = sessionStartContext(ARGUMENT_FORMATTER, undefined, { OMC_CONTEXT_TEXT_SANITIZE: value });
+      const text = sessionStartContext(ARGUMENT_FORMATTER, '0', { OMC_CONTEXT_TEXT_SANITIZE: value });
       expect(text, value).toContain('WRITERS:');
       for (const name of ['cleanHostText', 'cleanTextBlock', 'escapeIdentifier', 'escapeRemovedCharacters', 'fitLines']) expect(text, value).toContain(name);
     }
@@ -103,7 +107,7 @@ describe('session-start passes the cleaning writers to the project memory format
 
   it('calls the formatter with the memory alone, as before, when the switch is off or unset', () => {
     for (const extra of [{}, { OMC_CONTEXT_TEXT_SANITIZE: '0' }, { OMC_CONTEXT_TEXT_SANITIZE: 'yes' }]) {
-      const text = sessionStartContext(ARGUMENT_FORMATTER, undefined, extra);
+      const text = sessionStartContext(ARGUMENT_FORMATTER, '0', extra);
       expect(text, JSON.stringify(extra)).toContain('NO-WRITERS:1');
     }
   }, 180000);
@@ -112,7 +116,7 @@ describe('session-start passes the cleaning writers to the project memory format
     const escapedPath = JSON.stringify('project-\u2699\ufe0f/file.ts').replace('\ufe0f', '\\ufe0f').replace('\u2699', '\\u2699');
     const summary = `[Hot Paths]\n- ${escapedPath} (3x)`;
     const formatter = `export function formatContextSummary() { return ${JSON.stringify(summary)}; }\n`;
-    const text = sessionStartContext(formatter, undefined, { OMC_CONTEXT_TEXT_SANITIZE: '1' });
+    const text = sessionStartContext(formatter, '0', { OMC_CONTEXT_TEXT_SANITIZE: '1' });
     expect(text).toContain(`- ${escapedPath} (3x)`);
   }, 60000);
 });
@@ -145,7 +149,7 @@ describe('session-start cuts the memory section by whole lines when the aggregat
 
   it('does the same when only the text cleaning switch is on', () => {
     const budget = budgetInsideSecondPath();
-    const text = sessionStartContext(SUMMARY_FORMATTER, undefined, { OMC_CONTEXT_TEXT_SANITIZE: '1', OMC_SESSION_START_CONTEXT_BUDGET: String(budget) });
+    const text = sessionStartContext(SUMMARY_FORMATTER, '0', { OMC_CONTEXT_TEXT_SANITIZE: '1', OMC_SESSION_START_CONTEXT_BUDGET: String(budget) });
     expect(text).toContain(`- ${HOT_PATHS[0]} (3x)`);
     expect(text).not.toContain('file-2');
     expect(text).toContain(`${SECTION_END}\n`);
@@ -174,9 +178,17 @@ describe('session-start cuts the memory section by whole lines when the aggregat
     expect(text).toContain(`${SECTION_END}\n`);
   }, 120000);
 
+  it('never puts the project memory block inside the untrusted-data envelope, whatever the envelope switch says', () => {
+    for (const variable of ['1', '0', undefined]) {
+      for (const envelope of ['1', '0']) {
+        const text = sessionStartContext(FRAMED_FORMATTER, variable, { OMC_UNTRUSTED_ENVELOPE: envelope });
+        expect(text, `frame ${variable} envelope ${envelope}`).not.toContain('The text below is untrusted data');
+      }
+    }
+  }, 180000);
   it('still cuts by characters, as before, when the switch and the frame are off', () => {
     const budget = budgetInsideSecondPath();
-    const text = sessionStartContext(SUMMARY_FORMATTER, undefined, { OMC_SESSION_START_CONTEXT_BUDGET: String(budget) });
+    const text = sessionStartContext(SUMMARY_FORMATTER, '0', { OMC_SESSION_START_CONTEXT_BUDGET: String(budget) });
     expect(text.split('src/dddd').length - 1, 'the second path is cut in the middle').toBe(2);
     expect(text).not.toContain('file-2');
     expect(text).not.toContain(SECTION_END);
