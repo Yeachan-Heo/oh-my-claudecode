@@ -15,7 +15,7 @@ import {
 import { TASKS_EXTENSION_ID } from '@modelcontextprotocol/server/ext/tasks';
 import { StdioServerTransport } from '@modelcontextprotocol/server/stdio';
 import { FileTaskStore } from '../sdk2/task-store.js';
-import { serveSdk2, type Sdk2Connection, type Sdk2ServerOptions } from '../sdk2/server.js';
+import { serveSdk2, type Sdk2ServerOptions } from '../sdk2/server.js';
 import {
   callStandaloneTool,
   listStandaloneTools,
@@ -57,12 +57,13 @@ function serverOptions(overrides: Partial<Sdk2ServerOptions> = {}): Sdk2ServerOp
   };
 }
 
-function serve(options: Sdk2ServerOptions): { pipes: Pipes; connection: Sdk2Connection } {
+/** Serves the options over fresh pipes; the server stops when the client ends its input. */
+function serve(options: Sdk2ServerOptions): Pipes {
   const pipes: Pipes = { toServer: new PassThrough(), fromServer: new PassThrough() };
-  const connection = serveSdk2(options, {
+  serveSdk2(options, {
     transport: new StdioServerTransport(pipes.toServer, pipes.fromServer),
   });
-  return { pipes, connection };
+  return pipes;
 }
 
 /** A 2025-era client: the SDK 1.x client over the same newline-delimited JSON pipes. */
@@ -140,39 +141,35 @@ describe('standalone server on the SDK 2.x (OMC_MCP_SDK=2)', () => {
   it('lists the same tools, in the same order, to a 2025-11-25 and a 2026-07-28 client', async () => {
     const legacy = serve(serverOptions());
     const client = new Client({ name: 'legacy-test-client', version: '1.0.0' });
-    await client.connect(new PipeClientTransport(legacy.pipes));
+    await client.connect(new PipeClientTransport(legacy));
     const legacyTools = (await client.listTools()).tools;
     await client.close();
-    await legacy.connection.close();
 
     const modern = serve(serverOptions());
-    const modernClient = new ModernClient(modern.pipes);
+    const modernClient = new ModernClient(modern);
     const listed = await modernClient.request('tools/list', { _meta: envelope() });
     expect(listed.result.tools.map((tool: { name: string }) => tool.name)).toEqual(
       legacyTools.map((tool) => tool.name),
     );
     expect(listed.result.tools).toEqual(legacyTools);
     expect(listed.result.tools.length).toBeGreaterThan(0);
-    await modern.connection.close();
   });
 
   it('sends the same instructions bytes to a 2025-11-25 and a 2026-07-28 client', async () => {
     const legacy = serve(serverOptions());
     const client = new Client({ name: 'legacy-test-client', version: '1.0.0' });
-    await client.connect(new PipeClientTransport(legacy.pipes));
+    await client.connect(new PipeClientTransport(legacy));
     expect(client.getInstructions()).toBe(INSTRUCTIONS);
     await client.close();
-    await legacy.connection.close();
 
     const modern = serve(serverOptions());
-    const discovered = await new ModernClient(modern.pipes).request('server/discover', { _meta: envelope() });
+    const discovered = await new ModernClient(modern).request('server/discover', { _meta: envelope() });
     expect(discovered.result.instructions).toBe(INSTRUCTIONS);
-    await modern.connection.close();
   });
 
   it('answers a 2026-07-28 python execute with a task that completes with its result', async () => {
     const stateDir = tempDir();
-    const { pipes, connection } = serve(
+    const pipes = serve(
       serverOptions({
         callTool: async () => ({ content: [{ type: 'text', text: '7' }], isError: false }),
         tasks: { stateDir, taskContext: pythonTaskContext, interrupt: async () => undefined },
@@ -197,7 +194,6 @@ describe('standalone server on the SDK 2.x (OMC_MCP_SDK=2)', () => {
     );
     expect(finished.result.status).toBe('completed');
     expect(finished.result.result.content[0].text).toBe('7');
-    await connection.close();
   });
 
   it('stops a running task with tasks/cancel and keeps the session usable', async () => {
@@ -206,7 +202,7 @@ describe('standalone server on the SDK 2.x (OMC_MCP_SDK=2)', () => {
     const interrupted = new Promise<void>((resolve) => {
       interrupt = () => resolve();
     });
-    const { pipes, connection } = serve(
+    const pipes = serve(
       serverOptions({
         callTool: async (_name, args) => {
           const action = (args as { action?: string }).action;
@@ -245,7 +241,6 @@ describe('standalone server on the SDK 2.x (OMC_MCP_SDK=2)', () => {
       _meta: envelope(TASKS_CAPABILITY),
     });
     expect(next.result.content[0].text).toBe('ran reset');
-    await connection.close();
   });
 
   it('returns a plain result, not a task, to a 2025-11-25 client calling the same tool', async () => {
@@ -257,7 +252,7 @@ describe('standalone server on the SDK 2.x (OMC_MCP_SDK=2)', () => {
       }),
     );
     const client = new Client({ name: 'legacy-test-client', version: '1.0.0' });
-    await client.connect(new PipeClientTransport(legacy.pipes));
+    await client.connect(new PipeClientTransport(legacy));
     const result = await client.callTool({
       name: 'python_repl',
       arguments: { action: 'execute', researchSessionID: 's1', code: 'print(7)' },
@@ -265,7 +260,6 @@ describe('standalone server on the SDK 2.x (OMC_MCP_SDK=2)', () => {
     expect(result.content).toEqual([{ type: 'text', text: '7' }]);
     expect(result).not.toHaveProperty('taskId');
     await client.close();
-    await legacy.connection.close();
   });
 
   it('settles a task left working by a stopped server as failed', async () => {
