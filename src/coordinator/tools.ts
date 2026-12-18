@@ -1,4 +1,5 @@
 import { readHostAgents, type HostAgent } from './agents.js';
+import { startSession, stopSession } from './start.js';
 import { CoordinatorError, failResult, failureFrom, okResult, type CoordinatorResult } from './envelope.js';
 import { findEntry, readRegistry, type RegistryEntry } from './registry.js';
 
@@ -73,6 +74,38 @@ const SPECS: Record<string, ToolSpec> = {
       const entries = readRegistry();
       return { session: { ...row, registered: registeredFlag(entries, row) } };
     },
+  },
+  start_session: {
+    kind: 'change',
+    definition: {
+      name: 'omc_coordinator_start_session',
+      description: 'Start a background session in a directory under OMC_COORDINATOR_MCP_ROOTS. Needs a prompt; the permission mode is one of default, acceptEdits, plan, auto, dontAsk.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          cwd: { type: 'string', description: 'Absolute directory under an allowed root' },
+          prompt: { type: 'string', description: 'The first prompt (required)' },
+          name: { type: 'string', description: 'Session name' },
+          model: { type: 'string', description: 'Model for the session' },
+          profile: { type: 'string', description: 'Named model profile (sets OMC_MODEL_PROFILE and its main model)' },
+          permission_mode: { type: 'string', enum: ['default', 'acceptEdits', 'plan', 'auto', 'dontAsk'] },
+          deny_instead_of_prompting: { type: 'boolean', description: 'Deny permission prompts instead of waiting for a decision' },
+          idempotency_key: { type: 'string', description: 'A repeated call with this key returns the same session' },
+          worktree: { description: 'true for a generated git worktree, or the worktree name' },
+        },
+        required: ['cwd', 'prompt'],
+      },
+    },
+    handler: (args, env) => startSession(args, env),
+  },
+  stop_session: {
+    kind: 'change',
+    definition: {
+      name: 'omc_coordinator_stop_session',
+      description: 'Stop a registered session (claude stop <short id>).',
+      inputSchema: { type: 'object', properties: { session: SESSION_PROP }, required: ['session'] },
+    },
+    handler: (args, env) => stopSession(requireString(args, 'session'), env),
   },
 };
 
