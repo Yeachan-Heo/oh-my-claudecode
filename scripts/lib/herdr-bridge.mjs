@@ -9,7 +9,7 @@
  */
 
 import { execFile } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { createConnection } from 'node:net';
 import { dirname, isAbsolute, join } from 'node:path';
 import { atomicWriteFileSync } from './atomic-write.mjs';
@@ -243,25 +243,28 @@ async function deliver(env, { method, params, cliArgs }, timeoutMs) {
 
 const WORKFLOW_MODES = ['ralph', 'autopilot', 'team', 'ultragoal'];
 
+/** True when `<mode>-state.json` is active: session-scoped when present, else the legacy file. */
+function modeActive(stateRoot, sessionId, mode) {
+  const legacy = join(stateRoot, 'state', `${mode}-state.json`);
+  const scoped = typeof sessionId === 'string' && sessionId
+    ? join(stateRoot, 'state', 'sessions', sessionId, `${mode}-state.json`)
+    : null;
+  const path = scoped && existsSync(scoped) ? scoped : legacy;
+  if (!existsSync(path)) return false;
+  try {
+    return JSON.parse(readFileSync(path, 'utf8'))?.active === true;
+  } catch {
+    // an unreadable state file counts as inactive
+    return false;
+  }
+}
+
 /**
  * True while an OMC workflow that outlives one Stop is active. The release of the
  * pane waits for those, as the state files budget-guard reads describe them.
  */
 function workflowActive(stateRoot, sessionId) {
-  for (const mode of WORKFLOW_MODES) {
-    const legacy = join(stateRoot, 'state', `${mode}-state.json`);
-    const scoped = typeof sessionId === 'string' && sessionId
-      ? join(stateRoot, 'state', 'sessions', sessionId, `${mode}-state.json`)
-      : null;
-    const path = scoped && existsSync(scoped) ? scoped : legacy;
-    if (!existsSync(path)) continue;
-    try {
-      if (JSON.parse(readFileSync(path, 'utf8'))?.active === true) return true;
-    } catch {
-      // an unreadable state file never keeps the pane claimed
-    }
-  }
-  return false;
+  return WORKFLOW_MODES.some((mode) => modeActive(stateRoot, sessionId, mode));
 }
 
 function authorityPath(stateRoot) {
@@ -318,6 +321,93 @@ export function reconcileStaleAuthority(stateRoot) {
   return true;
 }
 
+const USER_BLOCK_REASON = /(user|input|approval|permission|decision|confirm|review)/i;
+
+/** WorkerStatus.state (src/team/types.ts) in the rollup vocabulary. A draining worker still does work. */
+function workerRollupState(state) {
+  switch (state) {
+    case 'draining':
+      return 'working';
+    case 'idle':
+    case 'working':
+    case 'blocked':
+    case 'done':
+    case 'failed':
+      return state;
+    default:
+      return 'unknown';
+  }
+}
+
+/**
+ * Roll team workers into one pane state, by precedence: blocked while a worker
+ * waits on the user (a worker blocked on the system alone does not count), else
+ * working while any worker is active, else idle.
+ */
+export function rollupTeamState({ workers = [], leaderBlockedOnUser = false, runTerminal = false }) {
+  let working = 0;
+  let blockedOnUser = 0;
+  for (const worker of workers) {
+    if (worker.state === 'working') working += 1;
+    else if (worker.state === 'blocked' && worker.blockedOnUser !== false) blockedOnUser += 1;
+  }
+  if (leaderBlockedOnUser) return { state: 'blocked', reason: 'Leader is blocked on user action.' };
+  if (blockedOnUser > 0) return { state: 'blocked', reason: `${blockedOnUser} worker blocked on user action.` };
+  if (working > 0) return { state: 'working', reason: `${working} worker active.` };
+  return {
+    state: 'idle',
+    reason: runTerminal ? 'Run reached a terminal state; no active workers.' : 'No active or user-blocked workers.',
+  };
+}
+
+/** Every worker status under the team state root: state/team/<team>/workers/<worker>/status.json. */
+function readTeamWorkers(stateRoot) {
+  const teamsDir = join(stateRoot, 'state', 'team');
+  if (!existsSync(teamsDir)) return [];
+  const workers = [];
+  let teams = [];
+  try {
+    teams = readdirSync(teamsDir);
+  } catch {
+    return workers;
+  }
+  for (const team of teams) {
+    let names = [];
+    try {
+      names = readdirSync(join(teamsDir, team, 'workers'));
+    } catch {
+      continue;
+    }
+    for (const name of names) {
+      try {
+        const status = JSON.parse(readFileSync(join(teamsDir, team, 'workers', name, 'status.json'), 'utf8'));
+        workers.push({
+          id: `${team}/${name}`,
+          state: workerRollupState(status.state),
+          blockedOnUser: status.state === 'blocked' ? USER_BLOCK_REASON.test(String(status.reason ?? '')) : undefined,
+        });
+      } catch {
+        // a worker without a readable status is not counted
+      }
+    }
+  }
+  return workers;
+}
+
+/**
+ * While a team mode runs, the pane shows the team rollup for working and idle
+ * events. A permission or other blocked event keeps its own state.
+ */
+function withTeamRollup(eventState, stateRoot, sessionId) {
+  if (eventState !== 'working' && eventState !== 'idle') return eventState;
+  if (!modeActive(stateRoot, sessionId, 'team') && !modeActive(stateRoot, sessionId, 'omc-teams')) return eventState;
+  const workers = readTeamWorkers(stateRoot);
+  if (workers.length === 0) return eventState;
+  const rollup = rollupTeamState({ workers }).state;
+  // The leader is working on its own turn even when no worker is.
+  return rollup === 'idle' && eventState === 'working' ? 'working' : rollup;
+}
+
 function releaseArgs({ paneId, seq }) {
   return ['pane', 'release-agent', paneId, '--source', HERDR_BRIDGE_SOURCE, '--seq', String(seq)];
 }
@@ -359,7 +449,7 @@ export async function reportHerdrLifecycle(event, input = {}, env = process.env,
       if (released.ok) clearAuthority(stateRoot);
       return { attempted: true, ok: released.ok, skipped: false, reason: released.detail, seq, released: released.ok };
     }
-    const { state } = mapLifecycleState(event, payload);
+    const state = withTeamRollup(mapLifecycleState(event, payload).state, stateRoot, sessionId);
     const seq = nextSeq(stateRoot);
     // Only a notification carries free text; every other state is reported without a message.
     const message = event === 'Notification' ? sanitizeMessage(payload.message) : undefined;
