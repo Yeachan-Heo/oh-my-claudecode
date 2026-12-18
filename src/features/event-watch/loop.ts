@@ -1,10 +1,12 @@
 import { resolve } from 'node:path';
 import { emitWatchEvent, type NotifyLike } from './emit.js';
+import type { SubscriptionConfig } from './config.js';
 import { observeGitRepos } from './git.js';
 import { GITHUB_POLL_MS, createGithubState, observeGithub } from './github.js';
 import { GITHUB_STATUS_POLL_MS, createStatusState, observeGithubStatus } from './statuspage.js';
 import { gitStateFile } from './paths.js';
 import { createTmuxState, observeTmuxPanes, sampleTmuxPanes, type PaneSample } from './tmux.js';
+import { startSubscription } from './websocket.js';
 import { FatalWatchError, type WatchEvent } from './types.js';
 
 export interface WatchOptions {
@@ -20,6 +22,8 @@ export interface WatchOptions {
   github?: string;
   /** Poll the public GitHub status page for the Actions component. */
   githubStatus?: boolean;
+  /** Websocket subscriptions from `eventWatch.subscriptions`. */
+  subscriptions?: readonly SubscriptionConfig[];
 }
 
 export interface WatchDeps {
@@ -95,6 +99,11 @@ export function createWatcher(options: WatchOptions, deps: WatchDeps = {}): Watc
       nextDueMs: 0,
       run: () => observeGithubStatus(statusState, emit, deps.fetchFn),
     });
+  }
+
+  for (const subscription of options.subscriptions ?? []) {
+    const handle = startSubscription(subscription, { env: process.env, emit, log });
+    closers.push(() => handle.close());
   }
 
   return {

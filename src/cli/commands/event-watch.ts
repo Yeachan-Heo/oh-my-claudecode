@@ -69,9 +69,9 @@ function parseWatchOptions(options: EventWatchOptions): WatchOptions | string {
   const minutes = Number(options.staleMin);
   if (!Number.isFinite(minutes) || minutes <= 0) return '--stale-min must be a positive number of minutes';
   if (options.gh !== undefined && !GH_SLUG.test(options.gh)) return '--gh must be owner/repo';
-  let keywords: string[];
+  let config: ReturnType<typeof readEventWatchConfig>;
   try {
-    keywords = readEventWatchConfig().tmuxKeywords;
+    config = readEventWatchConfig();
   } catch (error) {
     return `invalid eventWatch settings in .omc-config.json: ${error instanceof Error ? error.message : String(error)}`;
   }
@@ -79,7 +79,8 @@ function parseWatchOptions(options: EventWatchOptions): WatchOptions | string {
     gitRepos: options.git.length > 0 ? options.git : [process.cwd()],
     intervalMs: seconds * 1000,
     staleMs: minutes * 60_000,
-    keywords,
+    keywords: config.tmuxKeywords,
+    subscriptions: config.subscriptions,
     github: options.gh,
     githubStatus: options.ghStatus === true,
   };
