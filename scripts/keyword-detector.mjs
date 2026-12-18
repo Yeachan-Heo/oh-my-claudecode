@@ -28,6 +28,7 @@ import { fileURLToPath } from 'url';
 import { getClaudeConfigDir } from './lib/config-dir.mjs';
 import { atomicWriteFileSync, getStateFileLockFailureMessage, recoverEmergencyStateFile, withStateFileLockSync } from './lib/atomic-write.mjs';
 import { readStdin } from './lib/stdin.mjs';
+import { stripPrivate } from './lib/private-tags.mjs';
 import { resolveOmcStateRoot, resolveSessionStatePathsForHook } from './lib/state-root.mjs';
 import { parseWorkflowInvocation, selectWorkflowProfile, createWorkflowState, isValidWorkflowTrackingState, isWorkflowRuntimeSupported, resolveWorkflowStagePrompt, takeWorkflowTranscriptFailure } from './lib/workflow-profile-runtime.mjs';
 import { JEV_POINTS } from './lib/jev-points.mjs';
@@ -600,10 +601,13 @@ function looksLikeSystemEcho(text) {
  * 2. Otherwise, if the raw prompt looks like a pure echo, substitute the
  *    placeholder sentinel.
  * 3. Finally, hard-truncate to MAX_STATE_PROMPT_LEN chars.
+ *
+ * With OMC_PRIVATE_TAGS=1 the text inside <private> tags is removed first.
  */
 function sanitizePromptForState(prompt) {
   if (typeof prompt !== 'string') return '';
-  const trimmed = prompt.trim();
+  const kept = process.env.OMC_PRIVATE_TAGS === '1' ? stripPrivate(prompt) : prompt;
+  const trimmed = kept.trim();
   if (!trimmed) return '';
 
   const stripped = stripSystemEchoes(trimmed).trim();

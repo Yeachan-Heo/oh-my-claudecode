@@ -466,6 +466,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_PRIVATE_TAGS",
+      "class": "public"
+    },
+    {
       "name": "OMC_PROJECT_MEMORY_FRAME",
       "class": "public"
     },
