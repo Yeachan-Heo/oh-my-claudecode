@@ -6,9 +6,15 @@
  * - <omcRoot>/state/sessions/<sid>/recover.json: where the session ran and how it was started.
  */
 
-import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { homedir, uptime } from 'os';
 import { dirname, join, resolve } from 'path';
+import { maskSecrets } from './jev-mask.mjs';
+import { resolveOmcStateRoot } from './state-root.mjs';
+
+/** The saved question is kept in this many bytes; the context block that shows it on resume is capped below. */
+export const PENDING_ASK_MAX_BYTES = 4000;
+export const PENDING_QUESTION_MAX_BYTES = 1500;
 
 export function recoverEnabled(env = process.env) {
   return env.OMC_RECOVER === '1';
@@ -34,6 +40,10 @@ export function sessionDir(omcRoot, sid) {
 
 export function recoverRecordPath(omcRoot, sid) {
   return join(sessionDir(omcRoot, sid), 'recover.json');
+}
+
+export function pendingAskPath(omcRoot, sid) {
+  return join(sessionDir(omcRoot, sid), 'pending-ask.json');
 }
 
 export function recoverIndexPath(globalRoot = globalStateRoot()) {
@@ -95,4 +105,88 @@ export function recordSessionForRecovery({ omcRoot, directory, data, sessionId, 
     model: data.model ?? null,
     pluginRoot: env.CLAUDE_PLUGIN_ROOT || null,
   }, null, 2)}\n`, 'utf8');
+}
+
+export function truncateUtf8(text, maxBytes) {
+  const bytes = Buffer.from(text, 'utf8');
+  return bytes.length <= maxBytes ? text : bytes.subarray(0, maxBytes).toString('utf8');
+}
+
+function readPendingAsk(path) {
+  try {
+    const parsed = JSON.parse(readFileSync(path, 'utf8'));
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+/** PreToolUse on AskUserQuestion: keep the questions (masked, capped) until they are answered, interrupted, or shown. */
+export function savePendingAsk(omcRoot, sid, { toolUseId, transcriptPath, questions }, env = process.env) {
+  if (!recoverEnabled(env) || !isSafeSessionId(sid)) return;
+  if (!Array.isArray(questions) || questions.length === 0) return;
+  mkdirSync(sessionDir(omcRoot, sid), { recursive: true });
+  writeFileSync(pendingAskPath(omcRoot, sid), `${JSON.stringify({
+    tool_use_id: toolUseId ?? null,
+    transcript_path: transcriptPath ?? null,
+    ts: new Date().toISOString(),
+    questions: truncateUtf8(maskSecrets(JSON.stringify(questions)), PENDING_ASK_MAX_BYTES),
+  })}\n`, 'utf8');
+}
+
+/** The question and option labels as plain lines; the raw masked text when it no longer parses (it was cut). */
+function renderPendingQuestions(field) {
+  if (typeof field !== 'string') return '';
+  let questions;
+  try {
+    questions = JSON.parse(field);
+  } catch {
+    return field;
+  }
+  if (!Array.isArray(questions)) return field;
+  return questions.map((item) => {
+    const text = typeof item?.question === 'string' ? item.question : '';
+    const labels = Array.isArray(item?.options)
+      ? item.options.map((option) => (typeof option?.label === 'string' ? option.label : '')).filter(Boolean)
+      : [];
+    return `- ${text}${labels.length > 0 ? `\n  options: ${labels.join(', ')}` : ''}`;
+  }).join('\n');
+}
+
+/**
+ * SessionStart on a resume: the question the session had open, as a context block, and the saved copy is removed so it
+ * is shown once. Null when the switch is off or nothing is saved.
+ */
+export function pendingQuestionBlock(omcRoot, sid, env = process.env) {
+  if (!recoverEnabled(env) || !isSafeSessionId(sid)) return null;
+  const path = pendingAskPath(omcRoot, sid);
+  if (!existsSync(path)) return null;
+  const pending = readPendingAsk(path);
+  rmSync(path, { force: true });
+  if (!pending) return null;
+  const text = [
+    'The question below was open when the session stopped, and its answer was not saved.',
+    'If the next user message does not settle it, ask it again.',
+    renderPendingQuestions(pending.questions),
+  ].join('\n');
+  return `<pending-question>\n${truncateUtf8(text, PENDING_QUESTION_MAX_BYTES - 2)}\n</pending-question>`;
+}
+
+/** Removes the saved question of a session: the copy whose tool use id matches, or any copy for an interrupt. */
+export function clearPendingAsk(omcRoot, sid, toolUseId) {
+  if (!isSafeSessionId(sid)) return;
+  const path = pendingAskPath(omcRoot, sid);
+  if (toolUseId !== undefined && readPendingAsk(path)?.tool_use_id !== toolUseId) return;
+  rmSync(path, { force: true });
+}
+
+/** Hook entry for PostToolUse / PostToolUseFailure (a tool use id) and Interrupt (`interrupt: true`). */
+export async function clearPendingAskForHook(data, { interrupt = false, env = process.env } = {}) {
+  if (!recoverEnabled(env)) return;
+  const sid = data?.session_id || data?.sessionId || '';
+  if (!isSafeSessionId(sid)) return;
+  const toolUseId = data?.tool_use_id ?? data?.toolUseID;
+  if (!interrupt && typeof toolUseId !== 'string') return;
+  const omcRoot = await resolveOmcStateRoot(data?.cwd || data?.directory || process.cwd());
+  clearPendingAsk(omcRoot, sid, interrupt ? undefined : toolUseId);
 }

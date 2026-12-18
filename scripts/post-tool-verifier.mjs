@@ -1202,6 +1202,16 @@ async function main() {
     contextText = await loadContextText();
     await setJevHookContext(data);
 
+    // Recovery (OMC_RECOVER=1): the answer to a pending AskUserQuestion removes its saved copy.
+    if (process.env.OMC_RECOVER === '1') {
+      try {
+        const { clearPendingAskForHook } = await import(new URL('./lib/session-recover.mjs', import.meta.url).href);
+        await clearPendingAskForHook(data);
+      } catch {
+        // Recovery is advisory.
+      }
+    }
+
     // Opt-in shell checks (OMC_SHELL_CHECKS=1): record known Bash/PowerShell error classes. Never affects the hook.
     if (process.env.OMC_SHELL_CHECKS === '1' && (data?.tool_name === 'Bash' || data?.tool_name === 'PowerShell')) {
       try {

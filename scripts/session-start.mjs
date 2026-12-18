@@ -1819,6 +1819,17 @@ async function main() {
       }
     }
 
+    // Pending AskUserQuestion (OMC_RECOVER=1): a resumed session gets back the question it had open, once (E11-02d).
+    if (data.source === 'resume' && sessionId) {
+      try {
+        const { pendingQuestionBlock } = await import(pathToFileURL(join(__dirname, 'lib', 'session-recover.mjs')).href);
+        const pendingBlock = pendingQuestionBlock(omcRoot, sessionId);
+        if (pendingBlock) messages.push(`<session-restore>\n\n${pendingBlock}\n\n</session-restore>\n\n---\n`);
+      } catch {
+        // The pending question is advisory: a read error never breaks session start.
+      }
+    }
+
     // Jev compaction (opt-in point `compaction`): move the hooks module's records to
     // compaction.jsonl; after a compaction that used the built-in summary, add the work-state registry.
     const compaction = await jevCompactionAfterSessionStart(data, () => join(omcRoot, 'state', 'jev'));

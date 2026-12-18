@@ -391,6 +391,16 @@ async function main() {
     const input = await readStdin();
     const data = JSON.parse(input);
 
+    // Recovery (OMC_RECOVER=1): a failed answer to a pending AskUserQuestion removes its saved copy.
+    if (process.env.OMC_RECOVER === '1') {
+      try {
+        const { clearPendingAskForHook } = await import(new URL('./lib/session-recover.mjs', import.meta.url).href);
+        await clearPendingAskForHook(data);
+      } catch {
+        // Recovery is advisory.
+      }
+    }
+
     await runAgentPool(data);
 
     // Opt-in shell checks (OMC_SHELL_CHECKS=1): record known Bash/PowerShell error classes. Never affects the hook.

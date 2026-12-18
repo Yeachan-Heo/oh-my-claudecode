@@ -3531,6 +3531,20 @@ async function main() {
       }
     }
 
+    // Recovery (OMC_RECOVER=1): the open question stays on disk until it is answered, interrupted, or shown on a resume.
+    if (toolName === 'AskUserQuestion') {
+      try {
+        const { savePendingAsk } = await import(new URL('./lib/session-recover.mjs', import.meta.url).href);
+        savePendingAsk(omcRoot, sessionId, {
+          toolUseId: data.tool_use_id || data.toolUseID,
+          transcriptPath: data.transcript_path || data.transcriptPath || '',
+          questions: (data.toolInput || data.tool_input || {}).questions,
+        });
+      } catch {
+        // Recovery is advisory: a failed write never blocks the question.
+      }
+    }
+
     // Send notification when AskUserQuestion is about to execute (user input needed)
     // Fires in PreToolUse so users get notified BEFORE the tool blocks for input (#597)
     if (toolName === 'AskUserQuestion') {
