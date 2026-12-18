@@ -798,9 +798,15 @@ function boundedValue(value) {
   if (Array.isArray(value)) return value.map(boundedValue);
   return value === null || typeof value !== 'object' ? value : null;
 }
-const boundedTask = (raw) => (raw && typeof raw === 'object' && !Array.isArray(raw)
-  ? Object.fromEntries(TASK_KEYS.filter((k) => raw[k] !== undefined).map((k) => [k, boundedValue(raw[k])]))
-  : boundedValue(raw));
+// A gate is an object, which boundedValue does not keep, so it is kept in the validated form gateOf gives (the same form the list stores).
+const boundedTask = (raw) => {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return boundedValue(raw);
+  const gate = gateOf(raw.gate);
+  return {
+    ...Object.fromEntries(TASK_KEYS.filter((k) => raw[k] !== undefined).map((k) => [k, boundedValue(raw[k])])),
+    ...(gate ? { gate } : {}),
+  };
+};
 
 // The input of a list call as its event keeps it, small enough for the reader (RECORD_MAX_BYTES). The call changes the list as it did
 // before: more than ITEMS_MAX items make task_list and update_plan refuse the call, so the first ITEMS_MAX + 1 are enough to refuse it
