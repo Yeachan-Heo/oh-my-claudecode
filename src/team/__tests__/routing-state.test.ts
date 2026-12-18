@@ -1,13 +1,22 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { loadTeamRoutingState, workerProfile } from '../routing-state.js';
+import { dirname, join } from 'node:path';
+import { loadTeamRoutingState, teamProfilesPath, workerProfile } from '../routing-state.js';
+import { trackRecordPath } from '../track-record.js';
+
+beforeEach(() => {
+  vi.stubEnv('OMC_STATE_DIR', mkdtempSync(join(tmpdir(), 'omc-routing-state-')));
+});
+
+afterEach(() => {
+  vi.unstubAllEnvs();
+});
 
 function workspaceWithProfiles(content: string): string {
-  const cwd = mkdtempSync(join(tmpdir(), 'omc-routing-state-'));
-  mkdirSync(join(cwd, '.omc', 'team'), { recursive: true });
-  writeFileSync(join(cwd, '.omc', 'team', 'profiles.json'), content);
+  const cwd = mkdtempSync(join(tmpdir(), 'omc-routing-cwd-'));
+  mkdirSync(dirname(teamProfilesPath(cwd)), { recursive: true });
+  writeFileSync(teamProfilesPath(cwd), content);
   return cwd;
 }
 
@@ -38,9 +47,9 @@ describe('loadTeamRoutingState', () => {
 
   it('reads the track record alongside the profiles when the switch is on', async () => {
     const cwd = mkdtempSync(join(tmpdir(), 'omc-routing-record-'));
-    mkdirSync(join(cwd, '.omc', 'state'), { recursive: true });
+    mkdirSync(dirname(trackRecordPath(cwd)), { recursive: true });
     writeFileSync(
-      join(cwd, '.omc', 'state', 'team-track-record.json'),
+      trackRecordPath(cwd),
       JSON.stringify({ 'codex:executor': { completions: 5, failures: 0, reopened: 0, total_ms: 0 } }),
     );
 

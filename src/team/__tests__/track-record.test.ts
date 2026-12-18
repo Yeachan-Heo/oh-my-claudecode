@@ -1,13 +1,21 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import {
   readTrackRecord,
   recordTrackRecordOutcome,
   trackRecordPath,
   trustLevelFor,
 } from '../track-record.js';
+
+beforeEach(() => {
+  vi.stubEnv('OMC_STATE_DIR', mkdtempSync(join(tmpdir(), 'omc-track-state-')));
+});
+
+afterEach(() => {
+  vi.unstubAllEnvs();
+});
 
 describe('trustLevelFor', () => {
   it('maps completion counts onto the four trust levels', () => {
@@ -59,7 +67,7 @@ describe('recordTrackRecordOutcome', () => {
     await expect(readTrackRecord(empty)).resolves.toEqual({});
 
     const corrupt = mkdtempSync(join(tmpdir(), 'omc-track-record-'));
-    mkdirSync(join(corrupt, '.omc', 'state'), { recursive: true });
+    mkdirSync(dirname(trackRecordPath(corrupt)), { recursive: true });
     writeFileSync(trackRecordPath(corrupt), '{not json');
     await expect(readTrackRecord(corrupt)).rejects.toThrow();
     expect(readFileSync(trackRecordPath(corrupt), 'utf-8')).toBe('{not json');
