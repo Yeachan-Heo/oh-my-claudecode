@@ -3,7 +3,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { existsSync, mkdtempSync, rmSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
-import { deliverOnce } from '../deliver.js';
+import { cancelDelivery, deliverOnce, deliveryStatus } from '../deliver.js';
 import type { A2aAgentEntry } from '../registry.js';
 
 interface FakeTask {
@@ -22,6 +22,8 @@ interface Fake {
   delayMs: number;
   nextState: string;
   artifacts: unknown[];
+  cancels: number;
+  cancelIgnored: boolean;
   redirectTo?: string;
 }
 
@@ -39,6 +41,8 @@ function startFake(): Promise<Fake> {
     delayMs: 0,
     nextState: 'submitted',
     artifacts: [],
+    cancels: 0,
+    cancelIgnored: false,
   };
   fake.server.on('request', (req: IncomingMessage, res: ServerResponse) => {
     if (fake.redirectTo) {
@@ -65,6 +69,11 @@ function startFake(): Promise<Fake> {
       } else if (rpc.method === 'tasks/get') {
         fake.gets++;
         const task = [...fake.tasks.values()].find((item) => item.id === rpc.params.id);
+        result = task ? { kind: 'task', id: task.id, contextId: 'ctx-1', status: { state: task.state }, artifacts: task.artifacts } : undefined;
+      } else if (rpc.method === 'tasks/cancel') {
+        fake.cancels++;
+        const task = [...fake.tasks.values()].find((item) => item.id === rpc.params.id);
+        if (task && !fake.cancelIgnored) task.state = 'canceled';
         result = task ? { kind: 'task', id: task.id, contextId: 'ctx-1', status: { state: task.state }, artifacts: task.artifacts } : undefined;
       }
       setTimeout(() => {
@@ -194,5 +203,82 @@ describe('deliverOnce: remote states', () => {
     fake.artifacts = [];
     const entry = agent(`${fake.baseUrl}/rpc`);
     expect(await deliver(entry, 'hello', 'k1')).toEqual({ status: 'unclosed', taskId: 'task-1' });
+  });
+});
+
+function status(entry: A2aAgentEntry, key: string) {
+  return deliveryStatus({ agent: entry, idempotencyKey: key, stateDir, env: {} });
+}
+
+function cancel(entry: A2aAgentEntry, key: string) {
+  return cancelDelivery({ agent: entry, idempotencyKey: key, stateDir, env: {} });
+}
+
+describe('deliveryStatus: read of the journal and the stored task', () => {
+  it('reports not_found for a key that was never sent, and writes nothing', async () => {
+    const fake = await startFake();
+    expect(await status(agent(`${fake.baseUrl}/rpc`), 'k9')).toEqual({ status: 'not_found' });
+    expect(fake.sends + fake.gets).toBe(0);
+    expect(existsSync(join(stateDir, 'effects'))).toBe(false);
+  });
+
+  it('reads the remote task with tasks/get and never sends the message again', async () => {
+    const fake = await startFake();
+    const entry = agent(`${fake.baseUrl}/rpc`);
+    expect(await deliver(entry, 'hello', 'k1')).toEqual({ status: 'accepted', taskId: 'task-1' });
+    const task = fake.tasks.get([...fake.tasks.keys()][0]);
+    if (!task) throw new Error('no task');
+    task.state = 'completed';
+    task.artifacts = [{ artifactId: 'a1', parts: [{ kind: 'text', text: 'done' }] }];
+    expect(await status(entry, 'k1')).toEqual({ status: 'result_ready', taskId: 'task-1' });
+    expect(fake.sends).toBe(1);
+    expect(fake.gets).toBe(1);
+  });
+
+  it('reports outcome_unknown without a task id, and does not resend even when the card declares idempotency', async () => {
+    const fake = await startFake();
+    fake.delayMs = 600;
+    const entry = agent(`${fake.baseUrl}/rpc`, {
+      agentCardJson: { name: 'Peer', protocolVersion: '0.3.0', url: `${fake.baseUrl}/rpc`, capabilities: { idempotentMessageId: true } },
+    });
+    expect((await deliver(entry, 'hello', 'k1')).status).toBe('outcome_unknown');
+    expect(await status(entry, 'k1')).toEqual({ status: 'outcome_unknown' });
+    expect(fake.sends).toBe(1);
+  });
+});
+
+describe('cancelDelivery: cancel is confirmed only by a read of the canceled state', () => {
+  it('sends tasks/cancel for the stored task and reports canceled after the read', async () => {
+    const fake = await startFake();
+    const entry = agent(`${fake.baseUrl}/rpc`);
+    expect(await deliver(entry, 'hello', 'k1')).toEqual({ status: 'accepted', taskId: 'task-1' });
+    expect(await cancel(entry, 'k1')).toEqual({ status: 'canceled', taskId: 'task-1' });
+    expect(fake.cancels).toBe(1);
+    expect(fake.sends).toBe(1);
+    expect(await status(entry, 'k1')).toEqual({ status: 'canceled', taskId: 'task-1' });
+  });
+
+  it('reports the remote state when the read after cancel does not show canceled', async () => {
+    const fake = await startFake();
+    fake.cancelIgnored = true;
+    const entry = agent(`${fake.baseUrl}/rpc`);
+    expect(await deliver(entry, 'hello', 'k1')).toEqual({ status: 'accepted', taskId: 'task-1' });
+    expect(await cancel(entry, 'k1')).toEqual({ status: 'accepted', taskId: 'task-1' });
+    expect(fake.cancels).toBe(1);
+  });
+
+  it('sends nothing and reports outcome_unknown when no task id is stored', async () => {
+    const fake = await startFake();
+    fake.delayMs = 600;
+    const entry = agent(`${fake.baseUrl}/rpc`);
+    expect((await deliver(entry, 'hello', 'k1')).status).toBe('outcome_unknown');
+    expect(await cancel(entry, 'k1')).toEqual({ status: 'outcome_unknown' });
+    expect(fake.cancels).toBe(0);
+  });
+
+  it('reports not_found for a key that was never sent', async () => {
+    const fake = await startFake();
+    expect(await cancel(agent(`${fake.baseUrl}/rpc`), 'k9')).toEqual({ status: 'not_found' });
+    expect(fake.cancels).toBe(0);
   });
 });
