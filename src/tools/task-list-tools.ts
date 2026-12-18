@@ -70,7 +70,7 @@ const taskListItemOk = (x: TaskListItem | null | undefined): boolean =>
 
 export const taskListTool = {
   name: 'task_list',
-  description: 'Task list of this agent. Send the whole list as items, or advance/done/start as in update_plan. One task = one checkable result; in_progress before the work, completed after it; the task in progress gets a note: what you are doing and why.',
+  description: 'Task list of this agent. Send the whole list as items, or advance/done/start as in update_plan. One task = one checkable result; in_progress before the work, completed after it; when none is in progress, the first pending task starts by itself; the task in progress gets a note: what you are doing and why.',
   schema: taskListSchema,
   handler: async (args: unknown) => {
     const input = (args ?? {}) as Record<string, unknown>;
@@ -84,9 +84,12 @@ export const taskListTool = {
     if (input.start !== undefined && !taskListPositive(input.start)) return fail('start: a task number from 1 to 50.');
     if (input.advance !== undefined && typeof input.advance !== 'boolean') return fail('advance: true or false.');
     if (!items && !done && input.start === undefined && input.advance !== true) return fail('Send items, or advance, done or start.');
-    const current = items ? (items as TaskListItem[]).filter((x) => x.status === 'in_progress').map((x) => String(x.content).trim()) : [];
+    // the saved list starts its first pending task when none is in progress, so that is the task named here
+    const active = items
+      ? (items as TaskListItem[]).find((x) => x.status === 'in_progress') ?? (items as TaskListItem[]).find((x) => x.status === 'pending')
+      : undefined;
     const text = items
-      ? `List accepted: ${items.length} task(s), in progress: ${current.length ? current.join('; ') : 'none'}.`
+      ? `List accepted: ${items.length} task(s), in progress: ${active ? String(active.content).trim() : 'none'}.`
       : 'Change accepted.';
     return { content: [{ type: 'text' as const, text: text.length > 400 ? `${text.slice(0, 399)}…` : text }] };
   },
