@@ -178,8 +178,6 @@ export interface HookOutput {
     stale_agents?: string[];
   };
   suppressOutput?: boolean;
-  decision?: "block";
-  reason?: string;
   systemMessage?: string;
 }
 
@@ -1013,7 +1011,7 @@ function subagentTokenLimit(): number {
  * Jobs the stopping agent still owns, confirmed by the host (see owned-jobs.ts). A HUD that cannot be read,
  * for example one outside the trusted root, yields no jobs, so the stop is never held back on a guess.
  */
-function ownedJobsAtStop(input: SubagentStopInput, sessionId: string): OwnedJob[] {
+function ownedJobsAtStop(input: SubagentStopInput, sessionId: string | undefined): OwnedJob[] {
   try {
     return confirmedOwnedJobs(readHudState(input.cwd, sessionId)?.backgroundTasks ?? [], input.agent_id, input.background_tasks);
   } catch {
