@@ -10,6 +10,10 @@ export type FloorKind = 'explicit' | 'auto' | 'auto-round-6' | 'auto-signaled';
 
 /** From this round the auto floor is critical unless a volume signal engaged it earlier. */
 export const AUTO_CRITICAL_ROUND = 6;
+/** The volume signal compares each round with the previous one from this round on. */
+export const VOLUME_SIGNAL_FROM_ROUND = 3;
+/** Flat rounds in a row that engage the critical floor. */
+export const FLAT_STREAK_TO_ENGAGE = 2;
 
 /** The value of --severity-floor: auto, suggestion or critical. */
 export function parseFloorOption(value: string): FloorOption {
@@ -42,7 +46,12 @@ export function decideFloor(input: FloorInput): FloorDecision {
   if (input.option !== 'auto') return { floor: input.option, kind: 'explicit', flatRounds: input.flatRounds, latched: input.latched };
   if (input.latched) return { floor: 'critical', kind: 'auto-signaled', flatRounds: input.flatRounds, latched: true };
   if (input.round >= AUTO_CRITICAL_ROUND) return { floor: 'critical', kind: 'auto-round-6', flatRounds: input.flatRounds, latched: false };
-  return { floor: 'suggestion', kind: 'auto', flatRounds: input.flatRounds, latched: false };
+  const previous = input.previous;
+  // A round is flat when it has at least as many fresh findings as the previous one, and both ran at the suggestion floor.
+  const flat = input.round >= VOLUME_SIGNAL_FROM_ROUND && previous?.floor === 'suggestion' && input.fresh >= previous.fresh;
+  const flatRounds = flat ? input.flatRounds + 1 : 0;
+  if (flatRounds >= FLAT_STREAK_TO_ENGAGE) return { floor: 'critical', kind: 'auto-signaled', flatRounds, latched: true };
+  return { floor: 'suggestion', kind: 'auto', flatRounds, latched: false };
 }
 
 export interface DeferredFinding extends StoredFinding {
