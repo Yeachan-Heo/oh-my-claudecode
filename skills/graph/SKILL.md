@@ -53,9 +53,17 @@ anything needing adaptive re-planning mid-run (graphs are deterministic).
 4. Run and relay progress. Exit codes (normative):
    0 succeeded | 1 terminal failed | 19 another writer owns this run (busy)
    20 corrupt/tampered journal (fail-closed) | 21 descriptor drift on resume
+   | 22 suspended: only human-ask questions wait (`--suspend-when-blocked`)
    | 70 runtime crash (unmapped error)
 5. **Resume**: rerunning the same command after a crash replays committed
    transitions and continues. Completed nodes never re-execute.
+6. **Human-ask nodes** (`"kind": "human-ask"`, only with `OMC_GRAPH_WAITS=1`):
+   a question with typed fields waits without blocking sibling branches. Answer
+   it with `omc graph approvals answer <run> <activation> --input answer.json`;
+   an invalid answer is refused with `invalid_request` and the question stays
+   open. The fixed edge takes an answer; an optional conditional edge with route
+   `timeout` takes expiry (no such edge: the run fails). Add `--suspend-when-blocked`
+   to exit 22 while only questions wait, then rerun with the same run id.
 
 ## Descriptor Schema (minimal)
 
