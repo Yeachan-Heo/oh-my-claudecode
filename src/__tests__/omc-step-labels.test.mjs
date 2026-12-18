@@ -29,7 +29,10 @@ const BATCH2 = [
 
 const first = { role: 'user', text: 'Fix the parser test.', toolUses: [] };
 const at = (index, extra = {}) => Object.freeze({ turnId: 'turn-1', index, model: 'sonnet', messageCount: 0, ...extra });
-const nextStep = async function* () { return { usage: { input_tokens: 10 } }; };
+async function* nextStep() {
+  yield* [];
+  return { usage: { input_tokens: 10 } };
+}
 // Moves the clock the module reads (Date) on; the requests here are answered at once.
 const later = (ms) => vi.setSystemTime(Date.now() + ms);
 
