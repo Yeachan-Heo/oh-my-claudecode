@@ -12,7 +12,7 @@ import {
 } from "../index.js";
 import { recordHandbackReport } from "../report-source.js";
 import {
-  FINAL_REPORT_MARKERS,
+  FINAL_REPORT_CONTRACTS,
   STOP_GATE_MAX_REMINDERS,
   evaluateStopGate,
 } from "../stop-gate.js";
@@ -88,16 +88,16 @@ describe("evaluateStopGate", () => {
   });
 });
 
-describe("FINAL_REPORT_MARKERS", () => {
+describe("FINAL_REPORT_CONTRACTS", () => {
   const roles = ["analyst", "architect", "code-reviewer", "critic", "debugger", "security-reviewer", "tracer", "verifier"];
 
   it("has one marker for each of the 8 roles with a Final_Response_Contract", () => {
-    expect(Object.keys(FINAL_REPORT_MARKERS).sort()).toEqual([...roles].sort());
+    expect(Object.keys(FINAL_REPORT_CONTRACTS).sort()).toEqual([...roles].sort());
   });
 
   it.each(roles)("%s marker is present in its agent prompt", (role) => {
     const prompt = readFileSync(join(AGENTS_DIR, `${role}.md`), "utf8");
-    expect(prompt).toContain(FINAL_REPORT_MARKERS[role]);
+    expect(prompt).toContain(FINAL_REPORT_CONTRACTS[role]?.marker);
   });
 });
 

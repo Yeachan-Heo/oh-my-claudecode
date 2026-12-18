@@ -28,6 +28,7 @@ import { deepinitManifestTool } from '../tools/deepinit-manifest.js';
 import { wikiTools } from '../tools/wiki-tools.js';
 import { skillsTools } from '../tools/skills-tools.js';
 import { taskListTool } from '../tools/task-list-tools.js';
+import { agentResultTool } from '../tools/agent-result-tools.js';
 import { isSharedMemoryEnabled } from '../lib/shared-memory.js';
 import { TOOL_CATEGORIES, type ToolCategory } from '../constants/index.js';
 import { filterDisabledTools, tagCategory } from './disable-tools.js';
@@ -70,6 +71,10 @@ export const allTools: ToolDef[] = [
   // Opt-in: the task-list tool is registered only when OMC_TASK_LIST=1 is set when the server starts.
   ...(process.env.OMC_TASK_LIST === '1'
     ? [{ ...(taskListTool as unknown as ToolDef), category: TOOL_CATEGORIES.TASK_LIST }]
+    : []),
+  // Opt-in: the agent-result tool is registered only when OMC_AGENT_RESULT=1 is set when the server starts.
+  ...(process.env.OMC_AGENT_RESULT === '1'
+    ? [{ ...(agentResultTool as unknown as ToolDef), category: TOOL_CATEGORIES.AGENT_RESULT }]
     : []),
 ];
 

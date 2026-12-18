@@ -14,6 +14,10 @@ import { buildValidationPlan, type ValidationLane } from './validation-policy.js
 import { gitHead, recordReview } from '../../scripts/lib/finalize-receipts.mjs';
 // @ts-expect-error the finalize core is a standalone hook-safe JavaScript module
 import { missingCommandReceipts } from '../../scripts/lib/finalize-verdict.mjs';
+import { currentTreeBinding, TREE_BINDING_BUDGET_MS, type TreeBinding } from '../lib/tree-binding.js';
+import { readTrackingState } from '../hooks/subagent-tracker/index.js';
+import { roleOfAgentType } from '../hooks/subagent-tracker/stop-gate.js';
+import { readReviewRecords, type ReviewRecord } from './review-records.js';
 
 export const ULTRAGOAL_DIR = '.omc/ultragoal';
 export const ULTRAGOAL_BRIEF = 'brief.md';
@@ -43,6 +47,27 @@ export const ULTRAGOAL_DONE_LINE = 'ultragoal: DONE (all stories resolved)';
 
 export type UltragoalStatus = 'pending' | 'in_progress' | 'complete' | 'failed' | 'review_blocked';
 export type UltragoalClaudeGoalMode = 'aggregate' | 'per_story';
+export type UltragoalSteeringMutationKind =
+  | 'add_subgoal'
+  | 'split_subgoal'
+  | 'reorder_pending'
+  | 'revise_pending_wording'
+  | 'mark_blocked_superseded'
+  | 'annotate_ledger';
+/** `superseded`: replaced by goals in `supersededBy`; `blocked`: no replacement, the plan cannot end. */
+export type UltragoalSteeringStatus = 'superseded' | 'blocked';
+/** Advisory triage of a blocker: `human_blocked` means only the user can clear it. */
+export type BlockerClassification = 'resolvable' | 'human_blocked';
+export const BLOCKER_CLASSIFICATIONS: readonly BlockerClassification[] = ['resolvable', 'human_blocked'];
+
+export const ULTRAGOAL_STEERING_MUTATION_KINDS: readonly UltragoalSteeringMutationKind[] = [
+  'add_subgoal',
+  'split_subgoal',
+  'reorder_pending',
+  'revise_pending_wording',
+  'mark_blocked_superseded',
+  'annotate_ledger',
+];
 
 export interface UltragoalItem {
   id: string;
@@ -59,6 +84,13 @@ export interface UltragoalItem {
   reviewBlockedAt?: string;
   evidence?: string;
   failureReason?: string;
+  steeringStatus?: UltragoalSteeringStatus;
+  /** Set on goals that steering added (counted by OMC_ULTRAGOAL_MAX_STEER_GOALS). */
+  createdBySteer?: true;
+  /** Replacement goals of a superseded goal, in schedule order. */
+  supersededBy?: string[];
+  /** The goal this one replaces, set on replacement goals. */
+  supersedes?: string[];
 }
 
 export interface UltragoalAggregateCompletion {
@@ -87,6 +119,8 @@ export interface UltragoalPlan {
   claudeObjectiveProof?: 'status-output';
   aggregateCompletion?: UltragoalAggregateCompletion;
   activeGoalId?: string;
+  /** Written by every plan save: whether the plan is done (isUltragoalDone). The Stop and /goal hooks read it first. */
+  resolved?: boolean;
   goals: UltragoalItem[];
 }
 
@@ -103,13 +137,22 @@ export interface UltragoalLedgerEntry {
     | 'aggregate_completed'
     | 'goal_added'
     | 'final_review_failed'
-    | 'goal_review_blocked';
+    | 'goal_review_blocked'
+    | 'steering_accepted'
+    | 'steering_rejected'
+    | 'blocker_classified';
   goalId?: string;
   status?: UltragoalStatus;
+  /** Set on steering entries: the mutation kind the entry records. */
+  steeringKind?: UltragoalSteeringMutationKind;
+  /** Set on blocker_classified entries. */
+  classification?: BlockerClassification;
   message?: string;
   claudeGoal?: unknown;
   evidence?: string;
   qualityGate?: UltragoalQualityGate;
+  /** Tree the final gate or the review blockers were judged on. */
+  boundTo?: TreeBinding;
 }
 
 export interface CreateUltragoalOptions {
@@ -145,6 +188,8 @@ export interface CheckpointOptions {
   claudeGoal?: unknown;
   qualityGate?: unknown;
   allowActiveFinalClaudeGoal?: boolean;
+  /** Strict final gate (also OMC_ULTRAGOAL_STRICT_GATE=1): refuse without review records bound to the tree. */
+  strict?: boolean;
   now?: Date;
   planId?: string;
 }
@@ -160,6 +205,32 @@ export interface AddUltragoalGoalOptions {
 export interface RecordFinalReviewBlockersOptions extends AddUltragoalGoalOptions {
   goalId: string;
   claudeGoal?: unknown;
+}
+
+export interface SteerUltragoalOptions {
+  /** Raw kind from the command line; validated against ULTRAGOAL_STEERING_MUTATION_KINDS. */
+  kind: string;
+  /** Target goal of split_subgoal, revise_pending_wording and mark_blocked_superseded. */
+  goalId?: string;
+  /** add_subgoal goal title, or the revised title of revise_pending_wording. */
+  title?: string;
+  /** add_subgoal goal objective, or the revised objective of revise_pending_wording. */
+  objective?: string;
+  /** Replacement goals of split_subgoal (required) and mark_blocked_superseded (optional). */
+  children?: Array<{ title?: string; objective?: string }>;
+  /** Goal ids of reorder_pending in the requested order; they fill the slots of the pending goals. */
+  order?: string[];
+  evidence?: string;
+  rationale?: string;
+  now?: Date;
+  planId?: string;
+}
+
+export interface SteerUltragoalResult {
+  plan: UltragoalPlan;
+  accepted: boolean;
+  reasons: string[];
+  goal?: UltragoalItem;
 }
 
 export interface UltragoalQualityGate {
@@ -377,16 +448,40 @@ function expectedClaudeObjective(plan: UltragoalPlan, goal: UltragoalItem): stri
     : goal.objective;
 }
 
+/** A goal the steering layer may still schedule: pending and not replaced or blocked by a steering mutation. */
+function isSchedulable(goal: UltragoalItem): boolean {
+  return goal.status === 'pending' && goal.steeringStatus === undefined;
+}
+
+/**
+ * A goal is resolved when its status is. A goal superseded by steering is resolved when every replacement is;
+ * a goal blocked by steering without a replacement is never resolved. `candidateId` is the goal being checkpointed:
+ * it counts as resolved so that the last replacement can judge the run it closes.
+ */
+function goalResolved(plan: UltragoalPlan, goal: UltragoalItem, candidateId?: string, depth = 0): boolean {
+  if (candidateId !== undefined && goal.id === candidateId) return true;
+  if (goal.steeringStatus === 'blocked') return false;
+  if (goal.steeringStatus === 'superseded') {
+    const replacements = goal.supersededBy ?? [];
+    if (replacements.length === 0 || depth > plan.goals.length) return false;
+    return replacements.every((id) => {
+      const replacement = plan.goals.find((candidate) => candidate.id === id);
+      return replacement !== undefined && goalResolved(plan, replacement, candidateId, depth + 1);
+    });
+  }
+  return isResolvedStatus(goal.status);
+}
+
 export function isFinalRunCompletionCandidate(plan: UltragoalPlan, goal: UltragoalItem): boolean {
-  return plan.goals.every((candidate) => candidate.id === goal.id || isResolvedStatus(candidate.status));
+  return plan.goals.every((candidate) => goalResolved(plan, candidate, goal.id));
 }
 
 export function isUltragoalDone(plan: UltragoalPlan): boolean {
   if (plan.aggregateCompletion?.status === 'complete') return true;
   if (plan.goals.length === 0) return true;
-  if (plan.goals.some((goal) => goal.status === 'pending' || goal.status === 'in_progress' || goal.status === 'failed')) return false;
-  if (!plan.goals.every((goal) => isResolvedStatus(goal.status))) return false;
-  const latestNonReviewBlocked = [...plan.goals].reverse().find((goal) => goal.status !== 'review_blocked');
+  if (plan.goals.some((goal) => goal.steeringStatus !== 'superseded' && (goal.status === 'pending' || goal.status === 'in_progress' || goal.status === 'failed'))) return false;
+  if (!plan.goals.every((goal) => goalResolved(plan, goal))) return false;
+  const latestNonReviewBlocked = [...plan.goals].reverse().find((goal) => goal.status !== 'review_blocked' && goal.steeringStatus !== 'superseded');
   return latestNonReviewBlocked?.status === 'complete';
 }
 
@@ -403,6 +498,35 @@ const ULTRAGOAL_GOAL_MAX_TURNS_ENV = 'OMC_ULTRAGOAL_GOAL_MAX_TURNS';
 function maxDerivedGoalCandidates(): number {
   const parsed = Number.parseInt(process.env[ULTRAGOAL_MAX_CANDIDATES_ENV] ?? '', 10);
   return Number.isInteger(parsed) && parsed > 0 ? parsed : 0;
+}
+
+/**
+ * Reads a ceiling from the environment: unset, empty or non-integer gives the fallback; 0 or a negative
+ * integer gives 0, which means no ceiling.
+ */
+function ceilingFromEnv(name: string, fallback: number): number {
+  const raw = process.env[name]?.trim() ?? '';
+  const parsed = raw === '' ? Number.NaN : Number(raw);
+  if (!Number.isInteger(parsed)) return fallback;
+  return parsed > 0 ? parsed : 0;
+}
+
+// Ceiling on goals left review_blocked by record-review-blockers, so that a review that never
+// comes back clean cannot keep appending blocker goals. The default is 3; 0 means no ceiling.
+const ULTRAGOAL_MAX_REVIEW_BLOCKERS_ENV = 'OMC_ULTRAGOAL_MAX_REVIEW_BLOCKERS';
+const DEFAULT_MAX_REVIEW_BLOCKERS = 3;
+
+function maxReviewBlockers(): number {
+  return ceilingFromEnv(ULTRAGOAL_MAX_REVIEW_BLOCKERS_ENV, DEFAULT_MAX_REVIEW_BLOCKERS);
+}
+
+// Ceiling on goals created by steering (add_subgoal, split children, mark-blocked replacements), so that
+// steering cannot grow a plan without end. The default is 10; 0 means no ceiling.
+const ULTRAGOAL_MAX_STEER_GOALS_ENV = 'OMC_ULTRAGOAL_MAX_STEER_GOALS';
+const DEFAULT_MAX_STEER_GOALS = 10;
+
+function maxSteerGoals(): number {
+  return ceilingFromEnv(ULTRAGOAL_MAX_STEER_GOALS_ENV, DEFAULT_MAX_STEER_GOALS);
 }
 
 export function deriveGoalCandidates(brief: string): Array<{ title: string; objective: string }> {
@@ -479,6 +603,7 @@ async function writePlan(cwd: string, plan: UltragoalPlan): Promise<void> {
   // so an interrupted write never leaves a truncated goals.json; a failed write removes its temporary file.
   // The permissions of an existing goals.json carry over to the new file, and the temporary file is created with them
   // (the plan is never in a file readable by more users than the one it replaces); without one the default mode applies.
+  plan.resolved = isUltragoalDone(plan);
   const goalsPath = ultragoalGoalsPath(cwd, plan.planId);
   const tmpPath = `${goalsPath}.tmp.${process.pid}.${randomUUID()}`;
   await mkdir(ultragoalDir(cwd, plan.planId), { recursive: true });
@@ -554,7 +679,7 @@ export async function createUltragoalPlan(cwd: string, options: CreateUltragoalO
   return plan;
 }
 
-export function summarizeUltragoalPlan(plan: UltragoalPlan): { total: number; pending: number; inProgress: number; complete: number; failed: number; reviewBlocked: number; aggregateComplete: boolean; activeGoalId?: string } {
+export function summarizeUltragoalPlan(plan: UltragoalPlan): { total: number; pending: number; inProgress: number; complete: number; failed: number; reviewBlocked: number; superseded: number; steeringBlocked: number; aggregateComplete: boolean; activeGoalId?: string } {
   return {
     total: plan.goals.length,
     pending: plan.goals.filter((goal) => goal.status === 'pending').length,
@@ -562,6 +687,8 @@ export function summarizeUltragoalPlan(plan: UltragoalPlan): { total: number; pe
     complete: plan.goals.filter((goal) => goal.status === 'complete').length,
     failed: plan.goals.filter((goal) => goal.status === 'failed').length,
     reviewBlocked: plan.goals.filter((goal) => goal.status === 'review_blocked').length,
+    superseded: plan.goals.filter((goal) => goal.steeringStatus === 'superseded').length,
+    steeringBlocked: plan.goals.filter((goal) => goal.steeringStatus === 'blocked').length,
     aggregateComplete: plan.aggregateCompletion?.status === 'complete',
     activeGoalId: plan.activeGoalId,
   };
@@ -644,6 +771,7 @@ export async function startNextUltragoal(cwd: string, options: StartNextOptions 
   if (options.goalId && !named) throw new UltragoalError(`Unknown ultragoal id: ${options.goalId}`);
   if (named?.status === 'complete') throw new UltragoalError(`Cannot start ultragoal ${named.id}: it is already complete.`);
   if (named?.status === 'review_blocked') throw new UltragoalError(`Cannot start ultragoal ${named.id}: it is review-blocked.`);
+  if (named?.steeringStatus) throw new UltragoalError(`Cannot start ultragoal ${named.id}: steering has ${named.steeringStatus} it.`);
   if (plan.aggregateCompletion?.status === 'complete') return { plan, goal: null, resumed: false, done: true };
   const existing = plan.goals.find((goal) => goal.status === 'in_progress');
   if (existing) {
@@ -665,7 +793,7 @@ export async function startNextUltragoal(cwd: string, options: StartNextOptions 
       throw new UltragoalError(`Cannot start ultragoal ${next.id} while it is ${next.status}.`);
     }
   } else {
-    next = plan.goals.find((goal) => goal.status === 'pending');
+    next = plan.goals.find(isSchedulable);
     if (!next && options.retryFailed) next = plan.goals.find((goal) => goal.status === 'failed');
   }
   if (next?.status === 'failed') {
@@ -701,6 +829,72 @@ function assertFinalizeReceipts(cwd: string): void {
   const missing = missingCommandReceipts(cwd, getOmcRoot(cwd), commands, checkpointLanes(cwd)) as Array<{ reason: string }>;
   if (missing.length === 0) return;
   throw new UltragoalError(`Final completion needs finalize receipts for HEAD: ${missing.map((entry) => entry.reason).join('; ')}. Run omc finalize run.`);
+}
+
+const STRICT_GATE_ENV = 'OMC_ULTRAGOAL_STRICT_GATE';
+const STRICT_REVIEWERS_ENV = 'OMC_ULTRAGOAL_STRICT_REVIEWERS';
+const BOUNDARY_REVIEW_ENV = 'OMC_ULTRAGOAL_BOUNDARY_REVIEW';
+
+/** The verdict each reviewer role's record must carry. */
+const REVIEWER_VERDICTS: ReadonlyMap<string, string> = new Map([
+  ['code-reviewer', 'APPROVE'],
+  ['architect', 'CLEAR'],
+  ['critic', 'APPROVE'],
+]);
+const DEFAULT_STRICT_REVIEWERS = 'code-reviewer,architect';
+
+/**
+ * Reviews the strict gate needs: the role, and the verdict its record must carry. OMC_ULTRAGOAL_STRICT_REVIEWERS
+ * lists the roles, comma-separated; the default is code-reviewer and architect, and critic adds the critic's verdict.
+ */
+function requiredReviews(): Array<{ role: string; verdict: string }> {
+  const listed = (process.env[STRICT_REVIEWERS_ENV]?.trim() || DEFAULT_STRICT_REVIEWERS)
+    .split(',')
+    .map((role) => role.trim())
+    .filter(Boolean);
+  return listed.map((role) => {
+    const verdict = REVIEWER_VERDICTS.get(role);
+    if (verdict === undefined) {
+      throw new UltragoalError(`${STRICT_REVIEWERS_ENV} names ${role}; expected code-reviewer, architect or critic.`);
+    }
+    return { role, verdict };
+  });
+}
+
+export function strictGateFromEnv(): boolean {
+  return process.env[STRICT_GATE_ENV] === '1';
+}
+
+/** Boundary review (OMC_ULTRAGOAL_BOUNDARY_REVIEW=1): every complete checkpoint, not only the final one, needs bound reviewer records. */
+export function boundaryReviewFromEnv(): boolean {
+  return process.env[BOUNDARY_REVIEW_ENV] === '1';
+}
+
+/**
+ * A record counts for the tree when it is valid, carries the verdict, names the same head and dirty hash,
+ * and its agent is still tracked as completed with the same type.
+ */
+function isBoundReviewRecord(cwd: string, record: ReviewRecord, tree: TreeBinding, role: string, verdict: string): boolean {
+  if (!record.valid || record.verdict !== verdict || record.head !== tree.head || record.dirtyHash !== tree.dirtyHash) return false;
+  if (roleOfAgentType(record.agent_type) !== role) return false;
+  return readTrackingState(cwd, record.session_id).agents.some((agent) =>
+    agent.agent_id === record.agent_id && agent.agent_type === record.agent_type && agent.status === 'completed');
+}
+
+function assertReviewRecordsBound(cwd: string, tree: TreeBinding): void {
+  if (tree.dirtyHash === null) {
+    throw new UltragoalError('Strict final gate: commit first. The tree cannot be bound to a review outside git or when git does not answer in time.');
+  }
+  const records = readReviewRecords(cwd);
+  const missing = requiredReviews().filter(({ role, verdict }) =>
+    !records.some((record) => isBoundReviewRecord(cwd, record, tree, role, verdict)));
+  if (missing.length === 0) return;
+  const roles = missing.map(({ role, verdict }) => `${role} (${verdict})`).join(' and ');
+  throw new UltragoalError(
+    `Strict final gate: no valid review record for ${roles} at HEAD ${tree.head} and the current tree. `
+    + 'The SubagentStop hook writes these records when the reviewer agent stops; OMC_SKIP_HOOKS=subagent-stop and DISABLE_OMC=1 disable it. '
+    + 'If the review found blockers, use record-review-blockers. Each reviewer ends its reply with the verdict section of its role.',
+  );
 }
 
 export async function checkpointUltragoal(cwd: string, options: CheckpointOptions): Promise<UltragoalPlan> {
@@ -797,6 +991,11 @@ export async function checkpointUltragoal(cwd: string, options: CheckpointOption
   const qualityGate = options.status === 'complete' && (aggregateCompletion !== undefined || finalGateCheckpoint)
     ? validateQualityGate(options.qualityGate)
     : undefined;
+  // The final gate is bound to the tree it judges; the strict gate refuses without reviews bound to that tree.
+  // The boundary review binds every complete checkpoint the same way, so a middle goal cannot pass unreviewed.
+  const boundaryReview = options.status === 'complete' && boundaryReviewFromEnv();
+  const boundTo = qualityGate === undefined && !boundaryReview ? undefined : currentTreeBinding(cwd, TREE_BINDING_BUDGET_MS);
+  if (boundTo && (options.strict === true || strictGateFromEnv() || boundaryReview)) assertReviewRecordsBound(cwd, boundTo);
   // A clean final review (validateQualityGate requires APPROVE and CLEAR) is a review receipt for HEAD.
   if (qualityGate !== undefined && process.env.OMC_FINALIZE === '1') {
     const head = gitHead(cwd) as string | null;
@@ -815,6 +1014,7 @@ export async function checkpointUltragoal(cwd: string, options: CheckpointOption
       evidence: options.evidence,
       claudeGoal: options.claudeGoal,
       qualityGate,
+      boundTo,
       message: 'Aggregate ultragoal plan completed via task-scoped Claude /goal snapshot; microgoal ledger progress remains independent.',
     }, plan.planId);
     return plan;
@@ -842,8 +1042,234 @@ export async function checkpointUltragoal(cwd: string, options: CheckpointOption
     evidence: options.evidence,
     claudeGoal: options.claudeGoal,
     qualityGate,
+    boundTo,
   }, plan.planId);
   return plan;
+}
+
+function isKnownSteeringKind(kind: string): kind is UltragoalSteeringMutationKind {
+  return ULTRAGOAL_STEERING_MUTATION_KINDS.includes(kind as UltragoalSteeringMutationKind);
+}
+
+function steeringRejections(plan: UltragoalPlan, options: SteerUltragoalOptions): string[] {
+  const reasons: string[] = [];
+  const kind = options.kind;
+  if (!isKnownSteeringKind(kind)) {
+    reasons.push(`Invalid steering kind: ${kind}; expected one of ${ULTRAGOAL_STEERING_MUTATION_KINDS.join(', ')}.`);
+  }
+  if (!options.evidence?.trim()) reasons.push('Steering requires non-empty --evidence.');
+  if (!options.rationale?.trim()) reasons.push('Steering requires a non-empty --rationale.');
+  if (plan.aggregateCompletion?.status === 'complete') reasons.push('Cannot steer an already completed aggregate ultragoal plan.');
+  const children = options.children ?? [];
+  if (children.some((child) => !child.title?.trim() || !child.objective?.trim())) {
+    reasons.push('Replacement goals require a title and an objective.');
+  }
+  const target = options.goalId ? plan.goals.find((goal) => goal.id === options.goalId) : undefined;
+  const requiresPendingTarget = kind === 'split_subgoal' || kind === 'mark_blocked_superseded' || kind === 'revise_pending_wording';
+  if (requiresPendingTarget) {
+    if (!target) reasons.push(`Unknown ultragoal id: ${options.goalId ?? '<missing --goal-id>'}.`);
+    else if (!isSchedulable(target)) reasons.push(`${kind} can only target a pending goal; ${target.id} is ${target.steeringStatus ?? target.status}.`);
+  }
+  if (kind === 'add_subgoal') {
+    if (!options.title?.trim()) reasons.push('add_subgoal requires --title.');
+    if (!options.objective?.trim()) reasons.push('add_subgoal requires --objective.');
+  }
+  if (kind === 'split_subgoal' && children.length === 0) reasons.push('split_subgoal requires at least one --child.');
+  if (kind === 'revise_pending_wording' && !options.title?.trim() && !options.objective?.trim()) {
+    reasons.push('revise_pending_wording requires --title or --objective.');
+  }
+  if (kind === 'reorder_pending') {
+    const order = options.order ?? [];
+    if (order.length === 0) reasons.push('reorder_pending requires --order with at least one goal id.');
+    if (new Set(order).size !== order.length) reasons.push('reorder_pending order repeats a goal id.');
+    for (const id of order) {
+      const goal = plan.goals.find((candidate) => candidate.id === id);
+      if (!goal) reasons.push(`Unknown ultragoal id: ${id}.`);
+      else if (!isSchedulable(goal)) reasons.push(`reorder_pending can only order pending goals; ${id} is ${goal.steeringStatus ?? goal.status}.`);
+    }
+  }
+  return reasons;
+}
+
+/**
+ * Adds replacement goals for `target` and schedules them where it was. The target keeps its pending status and
+ * gets only a steeringStatus; without replacements it is blocked and keeps the plan open.
+ */
+function applyReplacements(plan: UltragoalPlan, target: UltragoalItem, children: Array<{ title?: string; objective?: string }>, options: SteerUltragoalOptions, now: string): void {
+  const replacements = children.map((child) => appendGoalToPlan(plan, {
+    title: child.title ?? '',
+    objective: child.objective ?? '',
+    evidence: options.evidence,
+    now: options.now,
+  }, now));
+  for (const replacement of replacements) {
+    replacement.supersedes = [target.id];
+    replacement.createdBySteer = true;
+  }
+  const replacementIds = new Set(replacements.map((replacement) => replacement.id));
+  const others = plan.goals.filter((goal) => !replacementIds.has(goal.id));
+  others.splice(others.findIndex((goal) => goal.id === target.id) + 1, 0, ...replacements);
+  plan.goals = others;
+  if (replacements.length === 0) {
+    target.steeringStatus = 'blocked';
+  } else {
+    target.steeringStatus = 'superseded';
+    target.supersededBy = replacements.map((replacement) => replacement.id);
+  }
+}
+
+/** Gives the pending goals the requested order: listed goals fill the pending slots first, the others keep their order. */
+function applyPendingOrder(plan: UltragoalPlan, order: string[]): void {
+  const slots = plan.goals.flatMap((goal, index) => (isSchedulable(goal) ? [index] : []));
+  const byId = new Map(plan.goals.map((goal) => [goal.id, goal] as const));
+  const listed = order.map((id) => byId.get(id)).filter((goal): goal is UltragoalItem => goal !== undefined);
+  const listedIds = new Set(order);
+  const sequence = [...listed, ...slots.map((index) => plan.goals[index]).filter((goal): goal is UltragoalItem => goal !== undefined && !listedIds.has(goal.id))];
+  slots.forEach((slot, position) => {
+    const goal = sequence[position];
+    if (goal) plan.goals[slot] = goal;
+  });
+}
+
+/**
+ * Mutates the plan through a steering proposal. A proposal without evidence or rationale, or one that
+ * does not fit the plan, changes nothing and leaves a steering_rejected entry in the ledger.
+ */
+export async function steerUltragoal(cwd: string, options: SteerUltragoalOptions): Promise<SteerUltragoalResult> {
+  const plan = await readUltragoalPlan(cwd, options.planId);
+  const now = iso(options.now);
+  const reasons = steeringRejections(plan, options);
+  if (reasons.length > 0) {
+    await appendLedger(cwd, {
+      ts: now,
+      event: 'steering_rejected',
+      steeringKind: options.kind as UltragoalSteeringMutationKind,
+      evidence: options.evidence,
+      message: reasons.join(' '),
+    }, plan.planId);
+    return { plan, accepted: false, reasons };
+  }
+  const kind = options.kind as UltragoalSteeringMutationKind;
+  const target = options.goalId ? plan.goals.find((goal) => goal.id === options.goalId) : undefined;
+  const children = options.children ?? [];
+  const addedGoals = kind === 'add_subgoal' ? 1 : (kind === 'split_subgoal' || kind === 'mark_blocked_superseded' ? children.length : 0);
+  const ceiling = maxSteerGoals();
+  const steered = plan.goals.filter((goal) => goal.createdBySteer).length;
+  if (addedGoals > 0 && ceiling > 0 && steered + addedGoals > ceiling) {
+    throw new UltragoalError(`Cannot add ${addedGoals} steering goal(s): ${steered} goals were already created by steering and the ceiling is ${ULTRAGOAL_MAX_STEER_GOALS_ENV}=${ceiling}. Hand the remaining decision to the user instead of steering further.`);
+  }
+  let goal: UltragoalItem | undefined;
+  // annotate_ledger only records a note, so the plan is not written.
+  if (kind !== 'annotate_ledger') {
+    if (kind === 'add_subgoal') {
+      goal = appendGoalToPlan(plan, { title: options.title ?? '', objective: options.objective ?? '', evidence: options.evidence, now: options.now }, now);
+      goal.createdBySteer = true;
+    } else if (kind === 'split_subgoal' || kind === 'mark_blocked_superseded') {
+      if (target) applyReplacements(plan, target, children, options, now);
+    } else if (kind === 'revise_pending_wording') {
+      if (target) {
+        if (options.title?.trim()) target.title = options.title.trim();
+        if (options.objective?.trim()) target.objective = options.objective.trim();
+        target.updatedAt = now;
+      }
+    } else if (kind === 'reorder_pending') {
+      applyPendingOrder(plan, options.order ?? []);
+    }
+    plan.updatedAt = now;
+    await writePlan(cwd, plan);
+  }
+  await appendLedger(cwd, {
+    ts: now,
+    event: 'steering_accepted',
+    steeringKind: kind,
+    goalId: goal?.id ?? target?.id,
+    status: goal?.status,
+    evidence: options.evidence,
+    message: options.rationale,
+  }, plan.planId);
+  return { plan, accepted: true, reasons: [], goal };
+}
+
+export interface ClassifyBlockerOptions {
+  /** Raw value from the command line; validated against BLOCKER_CLASSIFICATIONS. */
+  classification: string;
+  evidence?: string;
+  now?: Date;
+  planId?: string;
+}
+
+/**
+ * Records the triage of the blocker that stops the active goal. Advisory: the plan is not changed and no hook refuses
+ * anything because of it; a human_blocked classification only lets the Stop hook release the turn when its switch is on.
+ */
+export async function classifyBlocker(cwd: string, options: ClassifyBlockerOptions): Promise<{ plan: UltragoalPlan; goal: UltragoalItem }> {
+  const plan = await readUltragoalPlan(cwd, options.planId);
+  if (!BLOCKER_CLASSIFICATIONS.includes(options.classification as BlockerClassification)) {
+    throw new UltragoalError(`Invalid --classification: ${options.classification}; expected resolvable or human_blocked.`);
+  }
+  const evidence = assertNonEmpty(options.evidence, '--evidence');
+  const goal = plan.activeGoalId ? plan.goals.find((candidate) => candidate.id === plan.activeGoalId) : undefined;
+  if (!goal || goal.status !== 'in_progress') {
+    throw new UltragoalError('classify-blocker needs an active ultragoal: start the goal that is blocked before classifying its blocker.');
+  }
+  const now = iso(options.now);
+  await appendLedger(cwd, {
+    ts: now,
+    event: 'blocker_classified',
+    goalId: goal.id,
+    status: goal.status,
+    classification: options.classification as BlockerClassification,
+    evidence,
+  }, plan.planId);
+  return { plan, goal };
+}
+
+/** Ledger events that end a blocker classification: after any of them the classification no longer describes the active goal. */
+const CLASSIFICATION_STALE_EVENTS: ReadonlySet<UltragoalLedgerEntry['event']> = new Set([
+  'goal_started',
+  'goal_resumed',
+  'goal_retried',
+  'goal_completed',
+  'goal_failed',
+  'goal_blocked',
+  'goal_review_blocked',
+  'final_review_failed',
+  'aggregate_completed',
+  'steering_accepted',
+]);
+
+/** The last blocker classification in the ledger, with `valid` set when it names the active goal and no later event ended it. */
+export async function lastBlockerClassification(cwd: string, planId?: string): Promise<{ classification: BlockerClassification; goalId: string; evidence: string; valid: boolean } | null> {
+  const plan = await readUltragoalPlan(cwd, planId);
+  let raw = '';
+  try {
+    raw = await readFile(ultragoalLedgerPath(cwd, planId), 'utf-8');
+  } catch {
+    return null;
+  }
+  let last: UltragoalLedgerEntry | undefined;
+  let stale = false;
+  for (const line of raw.split(/\r?\n/).filter(Boolean)) {
+    let entry: UltragoalLedgerEntry;
+    try {
+      entry = JSON.parse(line) as UltragoalLedgerEntry;
+    } catch {
+      continue;
+    }
+    if (entry.event === 'blocker_classified') {
+      last = entry;
+      stale = false;
+    } else if (CLASSIFICATION_STALE_EVENTS.has(entry.event)) {
+      stale = true;
+    }
+  }
+  if (!last?.classification || last.goalId === undefined) return null;
+  return {
+    classification: last.classification,
+    goalId: last.goalId,
+    evidence: last.evidence ?? '',
+    valid: !stale && last.goalId === plan.activeGoalId,
+  };
 }
 
 export async function recordFinalReviewBlockers(cwd: string, options: RecordFinalReviewBlockersOptions): Promise<{ plan: UltragoalPlan; blockedGoal: UltragoalItem; addedGoal: UltragoalItem }> {
@@ -856,6 +1282,11 @@ export async function recordFinalReviewBlockers(cwd: string, options: RecordFina
   }
   if (!isFinalRunCompletionCandidate(plan, goal)) {
     throw new UltragoalError(`Cannot record final review blockers for ${goal.id}; it is not the only unresolved ultragoal story.`);
+  }
+  const ceiling = maxReviewBlockers();
+  const reviewBlocked = plan.goals.filter((candidate) => candidate.status === 'review_blocked').length;
+  if (ceiling > 0 && reviewBlocked >= ceiling) {
+    throw new UltragoalError(`Cannot record another final review blocker round: ${reviewBlocked} goals are already review_blocked (${ULTRAGOAL_MAX_REVIEW_BLOCKERS_ENV}=${ceiling}). Hand the remaining blockers to the user instead of recording another round.`);
   }
 
   const now = iso(options.now);
@@ -885,6 +1316,7 @@ export async function recordFinalReviewBlockers(cwd: string, options: RecordFina
   if (plan.activeGoalId === goal.id) delete plan.activeGoalId;
   plan.updatedAt = now;
 
+  const boundTo = currentTreeBinding(cwd, TREE_BINDING_BUDGET_MS);
   await writePlan(cwd, plan);
   await appendLedger(cwd, {
     ts: now,
@@ -893,6 +1325,7 @@ export async function recordFinalReviewBlockers(cwd: string, options: RecordFina
     status: goal.status,
     evidence: options.evidence,
     claudeGoal: options.claudeGoal,
+    boundTo,
     message: aggregateMode
       ? 'Final aggregate code-review was not clean; blocker story was appended while Claude /goal remains active.'
       : 'Final per-story code-review was not clean; blocker story was appended and may require a fresh/available Claude /goal context.',
@@ -912,6 +1345,7 @@ export async function recordFinalReviewBlockers(cwd: string, options: RecordFina
     status: goal.status,
     evidence: options.evidence,
     claudeGoal: options.claudeGoal,
+    boundTo,
   }, plan.planId);
   return { plan, blockedGoal: goal, addedGoal };
 }
@@ -1001,6 +1435,9 @@ function buildAggregateClaudeGoalInstruction(goal: UltragoalItem, plan: Ultragoa
       : null,
     finalStory && statusOutputProof
       ? '- If the final review is clean (APPROVE + CLEAR), checkpoint with --quality-gate-json while the /goal is still active, then run `omc ultragoal status`. The /goal clears itself once that output prints the DONE line.'
+      : null,
+    finalStory && strictGateFromEnv()
+      ? '- Strict final gate (OMC_ULTRAGOAL_STRICT_GATE=1): commit the work first, then run the code-reviewer and architect agents on the committed tree, then checkpoint. A commit after the review voids its records. Each reviewer ends its reply with the verdict section of its role.'
       : null,
     `- Checkpoint this OMC story with a fresh /goal snapshot whose objective matches the aggregate payload and whose status is ${checkpointStatus}:`,
     finalStory && !statusOutputProof

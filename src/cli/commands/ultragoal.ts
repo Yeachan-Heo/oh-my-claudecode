@@ -9,6 +9,8 @@ import {
   addUltragoalGoal,
   buildClaudeGoalInstruction,
   checkpointUltragoal,
+  classifyBlocker,
+  lastBlockerClassification,
   createUltragoalPlan,
   isUltragoalDone,
   listUltragoalPlanIds,
@@ -16,6 +18,7 @@ import {
   recordFinalReviewBlockers,
   resolveActivePlanId,
   startNextUltragoal,
+  steerUltragoal,
   summarizeUltragoalPlan,
   type UltragoalItem,
   ULTRAGOAL_DONE_LINE,
@@ -32,7 +35,10 @@ Usage:
   omc ultragoal complete-goals [<goal-id>] [--retry-failed] [--plan-id <id>] [--json]
   omc ultragoal add-goal --title <title> --objective <text> [--evidence <text>] [--plan-id <id>] [--json]
   omc ultragoal record-review-blockers --goal-id <id> --title <title> --objective <text> --evidence <review-findings> --claude-goal-json <active-json-or-path> [--plan-id <id>] [--json]
-  omc ultragoal checkpoint --goal-id <id> --status <complete|failed|blocked> [--evidence <text>] [--claude-goal-json <json-or-path>] [--quality-gate-json <json-or-path>] [--plan-id <id>] [--json]
+  omc ultragoal classify-blocker --classification <resolvable|human_blocked> --evidence <text> [--plan-id <id>] [--json]
+  omc ultragoal steer --kind <add_subgoal|split_subgoal|reorder_pending|revise_pending_wording|mark_blocked_superseded|annotate_ledger> --evidence <text> --rationale <text>
+                      [--goal-id <id>] [--title <title> --objective <text>] [--child <title::objective>]... [--order <id,id,...>] [--plan-id <id>] [--json]
+  omc ultragoal checkpoint --goal-id <id> --status <complete|failed|blocked> [--evidence <text>] [--claude-goal-json <json-or-path>] [--quality-gate-json <json-or-path>] [--strict] [--plan-id <id>] [--json]
   omc ultragoal validation-plan [--base <ref>] [--risk <low|medium|high>] [--json]
   omc ultragoal status [--claude-goal-json <json-or-path>] [--plan-id <id>] [--json]
   omc ultragoal list-plans [--json]
@@ -71,6 +77,16 @@ Claude /goal integration:
 Environment:
   OMC_ULTRAGOAL_MAX_CANDIDATES=<n>  create-goals without --goal refuses a brief whose loose
     list yields more than <n> goals (unset or 0: no limit). Explicit --goal values are not limited.
+  OMC_ULTRAGOAL_MAX_REVIEW_BLOCKERS=<n>  record-review-blockers refuses once <n> goals are review_blocked
+    (unset, empty or invalid: 3; 0: no limit). Past the limit, hand the remaining blockers to the user.
+  OMC_ULTRAGOAL_MAX_STEER_GOALS=<n>  steer refuses a proposal that would take the goals created by steering past <n>
+    (unset, empty or invalid: 10; 0: no limit). Past the limit, hand the decision to the user.
+  OMC_ULTRAGOAL_STRICT_GATE=1       the final checkpoint (and complete-goals handoff) requires code-reviewer
+    APPROVE and architect CLEAR records bound to the committed tree; same as checkpoint --strict.
+  OMC_ULTRAGOAL_STRICT_REVIEWERS=<list>  roles the strict gate requires, comma-separated from code-reviewer,
+    architect and critic (default: code-reviewer,architect; critic needs VERDICT: APPROVE).
+  OMC_ULTRAGOAL_BOUNDARY_REVIEW=1   every complete checkpoint, not only the final one, requires the same reviewer
+    records bound to the committed tree; the names of the missing roles are printed.
   OMC_ULTRAGOAL_GOAL_MAX_TURNS=<n>  positive <n> adds "or stop after <n> turns" to the aggregate /goal
     condition of new plans (unset or 0: no turn clause).
 `;
@@ -114,7 +130,7 @@ async function readStdin(): Promise<string> {
 }
 
 function positionalText(args: readonly string[]): string {
-  const valueTaking = new Set(['--brief', '--brief-file', '--goal', '--goal-id', '--status', '--evidence', '--claude-goal-json', '--claude-goal-mode', '--title', '--objective', '--quality-gate-json', '--plan-id']);
+  const valueTaking = new Set(['--brief', '--brief-file', '--goal', '--goal-id', '--status', '--evidence', '--rationale', '--kind', '--child', '--order', '--classification', '--claude-goal-json', '--claude-goal-mode', '--title', '--objective', '--quality-gate-json', '--plan-id']);
   const words: string[] = [];
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
@@ -235,9 +251,14 @@ export async function ultragoalCommand(args: string[]): Promise<void> {
           requireSnapshot: false,
         })
         : null;
-      if (json) printJson({ plan, summary: summarizeUltragoalPlan(plan), reconciliation });
+      const blockerClassification = await lastBlockerClassification(cwd, planId);
+      if (json) printJson({ plan, summary: summarizeUltragoalPlan(plan), reconciliation, blockerClassification });
       else {
         printStatus(plan);
+        if (blockerClassification) {
+          const state = blockerClassification.valid ? 'current' : 'stale: a later event changed the goal';
+          console.log(`blocker classification: ${blockerClassification.classification} for ${blockerClassification.goalId} (${state}): ${blockerClassification.evidence}`);
+        }
         if (reconciliation && !reconciliation.ok) console.log(`claude goal warning: ${formatClaudeGoalReconciliation(reconciliation)}`);
         else if (reconciliation?.warnings.length) console.log(`claude goal warning: ${formatClaudeGoalReconciliation(reconciliation)}`);
       }
@@ -276,6 +297,48 @@ export async function ultragoalCommand(args: string[]): Promise<void> {
         console.log(`ultragoal final review blockers recorded: ${result.blockedGoal.id} -> review_blocked; added ${result.addedGoal.id}`);
         printStatus(result.plan);
       }
+      return;
+    }
+
+    if (command === 'classify-blocker') {
+      const classification = readValue(rest, '--classification') ?? '';
+      const evidence = readValue(rest, '--evidence');
+      const planId = await resolveActivePlanId(cwd, readValue(rest, '--plan-id'));
+      const result = await classifyBlocker(cwd, { classification, evidence, planId });
+      if (json) printJson({ ok: true, goal: result.goal, classification, summary: summarizeUltragoalPlan(result.plan) });
+      else {
+        console.log(`ultragoal blocker classified: ${result.goal.id} ${classification}`);
+        if (classification === 'human_blocked') {
+          console.log('End this turn with the line below; the Stop hook releases the turn only with OMC_JEV_STOP_PROGRESS=1.');
+          console.log(`BLOCKED: ${evidence?.trim() ?? ''}`);
+        }
+      }
+      return;
+    }
+
+    if (command === 'steer') {
+      const planId = await resolveActivePlanId(cwd, readValue(rest, '--plan-id'));
+      const kind = readValue(rest, '--kind') ?? '';
+      const orderValue = readValue(rest, '--order');
+      const result = await steerUltragoal(cwd, {
+        kind,
+        goalId: readValue(rest, '--goal-id'),
+        title: readValue(rest, '--title'),
+        objective: readValue(rest, '--objective'),
+        children: readRepeated(rest, '--child').map(parseGoalArg),
+        order: orderValue ? orderValue.split(',').map((id) => id.trim()).filter(Boolean) : undefined,
+        evidence: readValue(rest, '--evidence'),
+        rationale: readValue(rest, '--rationale'),
+        planId,
+      });
+      if (json) printJson({ ok: result.accepted, accepted: result.accepted, reasons: result.reasons, addedGoal: result.goal, plan: result.plan, summary: summarizeUltragoalPlan(result.plan) });
+      else if (result.accepted) {
+        console.log(`ultragoal steer accepted: ${kind}${result.goal ? ` -> ${result.goal.id}` : ''}`);
+        printStatus(result.plan);
+      } else {
+        console.error(`[ultragoal] steer rejected: ${result.reasons.join(' ')}`);
+      }
+      if (!result.accepted) process.exitCode = 1;
       return;
     }
 
@@ -320,7 +383,8 @@ export async function ultragoalCommand(args: string[]): Promise<void> {
       const claudeGoal = await parseClaudeGoalJson(readValue(rest, '--claude-goal-json'));
       const qualityGate = await readJsonInput(readValue(rest, '--quality-gate-json'));
       const planId = await resolveActivePlanId(cwd, readValue(rest, '--plan-id'));
-      const plan = await checkpointUltragoal(cwd, { goalId, status, evidence, claudeGoal, qualityGate, planId });
+      const strict = hasFlag(rest, '--strict');
+      const plan = await checkpointUltragoal(cwd, { goalId, status, evidence, claudeGoal, qualityGate, planId, strict });
       if (json) printJson({ ok: true, plan, summary: summarizeUltragoalPlan(plan) });
       else {
         const goal = plan.goals.find((candidate: UltragoalItem) => candidate.id === goalId);

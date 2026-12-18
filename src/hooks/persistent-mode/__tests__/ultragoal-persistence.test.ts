@@ -617,6 +617,102 @@ describe('ultragoal persistence and Claude /goal enforcement', () => {
     expect(blockers.hookSpecificOutput?.permissionDecision).not.toBe('deny');
   });
 
+  it('a plan resolved by a split and its replacements no longer blocks Stop or the /goal guard', async () => {
+    const cwd = makeTempProject('omc-ultragoal-resolved-split-');
+    writeUltragoalState(cwd);
+    const artifacts = await import('../../../ultragoal/artifacts.js');
+    await artifacts.createUltragoalPlan(cwd, {
+      brief: 'brief',
+      goals: [{ title: 'First', objective: 'Complete first milestone.' }, { title: 'Second', objective: 'Complete second milestone.' }],
+    });
+    const claudeGoal = (plan: { claudeObjective?: string }) => ({ goal: { objective: plan.claudeObjective, status: 'active' } });
+    const first = await artifacts.startNextUltragoal(cwd);
+    await artifacts.checkpointUltragoal(cwd, { goalId: first.goal!.id, status: 'complete', evidence: 'first done', claudeGoal: claudeGoal(first.plan) });
+    await artifacts.steerUltragoal(cwd, {
+      kind: 'split_subgoal',
+      goalId: 'G002-second',
+      children: [{ title: 'Second a', objective: 'Complete second a.' }, { title: 'Second b', objective: 'Complete second b.' }],
+      evidence: 'second covers two checks', rationale: 'split for review',
+    });
+    const partA = await artifacts.startNextUltragoal(cwd);
+    await artifacts.checkpointUltragoal(cwd, { goalId: partA.goal!.id, status: 'complete', evidence: 'second a done', claudeGoal: claudeGoal(partA.plan) });
+    const partB = await artifacts.startNextUltragoal(cwd);
+    await artifacts.checkpointUltragoal(cwd, {
+      goalId: partB.goal!.id,
+      status: 'complete',
+      evidence: 'second b done with validation passed',
+      claudeGoal: claudeGoal(partB.plan),
+      qualityGate: {
+        aiSlopCleaner: { status: 'passed', evidence: 'ai-slop-cleaner ran on changed files' },
+        verification: { status: 'passed', commands: ['npm test'], evidence: 'tests passed after cleaner' },
+        codeReview: { recommendation: 'APPROVE', architectStatus: 'CLEAR', evidence: 'code-reviewer approved with CLEAR architecture' },
+      },
+    });
+
+    const stop = runHook(persistentModeScript, { cwd, session_id: 'session-a' });
+    const tests = runHook(preToolScript, { cwd, session_id: 'session-a', tool_name: 'Bash', tool_input: { command: 'npm test' } });
+
+    expect(stop.decision).toBeUndefined();
+    expect(tests.hookSpecificOutput?.permissionDecision).not.toBe('deny');
+  });
+
+  it('a legacy plan without the resolved field keeps the terminal rule of its completed goals', () => {
+    const cwd = makeTempProject('omc-ultragoal-legacy-resolved-');
+    writeUltragoalState(cwd);
+    mkdirSync(join(cwd, '.omc', 'ultragoal'), { recursive: true });
+    const now = new Date().toISOString();
+    writeFileSync(join(cwd, '.omc', 'ultragoal', 'goals.json'), `${JSON.stringify({
+      version: 1,
+      createdAt: now,
+      updatedAt: now,
+      briefPath: '.omc/ultragoal/brief.md',
+      goalsPath: '.omc/ultragoal/goals.json',
+      ledgerPath: '.omc/ultragoal/ledger.jsonl',
+      goals: [{ id: 'G001-first', title: 'First', objective: 'Complete first milestone.', status: 'complete', attempt: 1, createdAt: now, updatedAt: now }],
+    }, null, 2)}\n`);
+
+    const stop = runHook(persistentModeScript, { cwd, session_id: 'session-a' });
+    const tests = runHook(preToolScript, { cwd, session_id: 'session-a', tool_name: 'Bash', tool_input: { command: 'npm test' } });
+
+    expect(stop.decision).toBeUndefined();
+    expect(tests.hookSpecificOutput?.permissionDecision).not.toBe('deny');
+  });
+
+  it('allows the single ultragoal steer command without a /goal and still denies other shell commands', () => {
+    const cwd = makeTempProject('omc-ultragoal-steer-guard-');
+    writeUltragoalState(cwd);
+
+    const steer = runHook(preToolScript, {
+      cwd,
+      session_id: 'session-a',
+      tool_name: 'Bash',
+      tool_input: { command: 'omc ultragoal steer --kind annotate_ledger --evidence "retry logged" --rationale "audit"' },
+    });
+    const tests = runHook(preToolScript, {
+      cwd,
+      session_id: 'session-a',
+      tool_name: 'Bash',
+      tool_input: { command: 'npm test' },
+    });
+
+    expect(steer.hookSpecificOutput?.permissionDecision).not.toBe('deny');
+    expect(tests.hookSpecificOutput?.permissionDecision).toBe('deny');
+  });
+
+  it('allows the single ultragoal classify-blocker command without a /goal', () => {
+    const cwd = makeTempProject('omc-ultragoal-classify-guard-');
+    writeUltragoalState(cwd);
+
+    const classify = runHook(preToolScript, {
+      cwd,
+      session_id: 'session-a',
+      tool_name: 'Bash',
+      tool_input: { command: 'omc ultragoal classify-blocker --classification human_blocked --evidence "deploy key is missing"' },
+    });
+
+    expect(classify.hookSpecificOutput?.permissionDecision).not.toBe('deny');
+  });
+
   it('does not let a checkpoint bypass smuggle a chained command (#3465 blocker 4)', () => {
     const cwd = makeTempProject('omc-ultragoal-checkpoint-chain-');
     writeUltragoalState(cwd);

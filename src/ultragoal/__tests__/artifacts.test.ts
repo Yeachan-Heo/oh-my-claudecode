@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { execSync } from 'node:child_process';
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
@@ -863,6 +863,76 @@ describe('ultragoal artifacts', () => {
             qualityGate: cleanQualityGate(),
           }),
         ).rejects.toThrow(/not complete/);
+      });
+    });
+  });
+
+  describe('final review blocker ceiling', () => {
+    const CEILING_ENV = 'OMC_ULTRAGOAL_MAX_REVIEW_BLOCKERS';
+    let originalCeiling: string | undefined;
+
+    beforeEach(() => {
+      originalCeiling = process.env[CEILING_ENV];
+      delete process.env[CEILING_ENV];
+    });
+
+    afterEach(() => {
+      if (originalCeiling === undefined) delete process.env[CEILING_ENV];
+      else process.env[CEILING_ENV] = originalCeiling;
+    });
+
+    // Starts the newest pending story and records one final-review round against it.
+    async function recordRound(cwd: string) {
+      const started = await startNextUltragoal(cwd);
+      return recordFinalReviewBlockers(cwd, {
+        goalId: started.goal!.id,
+        title: 'Resolve final code-review blockers',
+        objective: 'Fix final code-review blockers and rerun final gates.',
+        evidence: 'code-review REQUEST CHANGES',
+        claudeGoal: { goal: { objective: started.plan.claudeObjective!, status: 'active' } },
+      });
+    }
+
+    it('defaults to 3 review-blocked goals and refuses the fourth round, naming the variable', async () => {
+      await withTempRepo(async (cwd) => {
+        await createUltragoalPlan(cwd, { brief: 'brief', goals: [{ title: 'Final', objective: 'Complete final milestone.' }] });
+        for (let round = 0; round < 3; round += 1) await recordRound(cwd);
+
+        await expect(recordRound(cwd)).rejects.toThrow(/OMC_ULTRAGOAL_MAX_REVIEW_BLOCKERS/);
+        const plan = await readUltragoalPlan(cwd);
+        expect(plan.goals.filter((goal) => goal.status === 'review_blocked')).toHaveLength(3);
+        expect(plan.goals).toHaveLength(4);
+      });
+    });
+
+    it('accepts exactly the configured number of rounds and refuses one more', async () => {
+      process.env[CEILING_ENV] = '2';
+      await withTempRepo(async (cwd) => {
+        await createUltragoalPlan(cwd, { brief: 'brief', goals: [{ title: 'Final', objective: 'Complete final milestone.' }] });
+        for (let round = 0; round < 2; round += 1) await recordRound(cwd);
+
+        await expect(recordRound(cwd)).rejects.toThrow(/OMC_ULTRAGOAL_MAX_REVIEW_BLOCKERS/);
+      });
+    });
+
+    it('has no ceiling when the variable is 0', async () => {
+      process.env[CEILING_ENV] = '0';
+      await withTempRepo(async (cwd) => {
+        await createUltragoalPlan(cwd, { brief: 'brief', goals: [{ title: 'Final', objective: 'Complete final milestone.' }] });
+        for (let round = 0; round < 5; round += 1) await recordRound(cwd);
+
+        const plan = await readUltragoalPlan(cwd);
+        expect(plan.goals.filter((goal) => goal.status === 'review_blocked')).toHaveLength(5);
+      });
+    });
+
+    it.each(['', 'abc'])('falls back to the default of 3 when the variable is %j', async (value) => {
+      process.env[CEILING_ENV] = value;
+      await withTempRepo(async (cwd) => {
+        await createUltragoalPlan(cwd, { brief: 'brief', goals: [{ title: 'Final', objective: 'Complete final milestone.' }] });
+        for (let round = 0; round < 3; round += 1) await recordRound(cwd);
+
+        await expect(recordRound(cwd)).rejects.toThrow(/OMC_ULTRAGOAL_MAX_REVIEW_BLOCKERS/);
       });
     });
   });
