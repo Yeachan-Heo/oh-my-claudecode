@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+/* global process, console, Buffer */
 
 /**
  * PreToolUse: run-budget gate, agent step limit and repeated-call action.

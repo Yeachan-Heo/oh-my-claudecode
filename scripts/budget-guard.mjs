@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+/* global process, console, Buffer */
 
 /**
  * Stop Hook: run-budget guard (E2).
