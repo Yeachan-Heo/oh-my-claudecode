@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /* global process, console */
-// Owner probe of a 1Password read (E27a-01). It needs the op CLI and a service account, so the owner runs it; the tests never do.
+// Owner probe of a 1Password read. It needs the op CLI and a service account, so the owner runs it; the tests never do.
 //   1. Put the service account token in .omc/secrets/op-token under the Claude config directory (mode 0600 or narrower).
 //   2. node scripts/op-probe.mjs op://VAULT/ITEM/FIELD
 //      prints "ok: value of N characters" when op reads the reference, else the failure status. The value is never printed.
