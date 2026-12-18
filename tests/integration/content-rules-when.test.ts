@@ -138,14 +138,23 @@ function runHook(script: string, payload: Record<string, unknown>, extra: Record
   });
 }
 
-function outputOf(result: HookRun): Record<string, any> {
+/** The fields of a hook output that these tests read. */
+interface HookOutput {
+  hookSpecificOutput?: {
+    additionalContext?: string;
+    permissionDecision?: string;
+    permissionDecisionReason?: string;
+  };
+}
+
+function outputOf(result: HookRun): HookOutput {
   expect(result.status, result.stderr).toBe(0);
   const text = result.stdout.trim();
   if (!text) return {};
   try {
-    return JSON.parse(text);
+    return JSON.parse(text) as HookOutput;
   } catch {
-    return JSON.parse(text.split('\n').filter(Boolean).pop() ?? '{}');
+    return JSON.parse(text.split('\n').filter(Boolean).pop() ?? '{}') as HookOutput;
   }
 }
 
@@ -164,10 +173,15 @@ async function postAdditionalContext(command: string, response: string, extra: R
   return outputOf(await postBash(command, response, extra, payload)).hookSpecificOutput?.additionalContext ?? '';
 }
 
-function contentRows(): Array<Record<string, any>> {
+interface ContentRow {
+  rule?: string;
+  reason?: string;
+}
+
+function contentRows(): ContentRow[] {
   const path = join(logDir, 'content-rules.jsonl');
   if (!existsSync(path)) return [];
-  return readFileSync(path, 'utf8').trim().split('\n').filter(Boolean).map((line) => JSON.parse(line));
+  return readFileSync(path, 'utf8').trim().split('\n').filter(Boolean).map((line) => JSON.parse(line) as ContentRow);
 }
 
 function writeTranscript(name: string, lines: unknown[]): string {
