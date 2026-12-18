@@ -10,6 +10,7 @@ import { OPT_IN_GROUPS, isToolGroupEnabled } from '../../scripts/lib/tool-groups
 import { isAcpEnabled } from '../acp/config.js';
 import { acpTools } from './acp-tools.js';
 import { telegramTools } from './telegram-tools.js';
+import { homeassistantTools } from './homeassistant-tools.js';
 
 /** The environment the registry reads: passed in, so tests do not change process.env. */
 export type OptInEnv = Record<string, string | undefined>;
@@ -28,6 +29,7 @@ const GROUP_INSTRUCTIONS: Record<string, string> = {
   [TOOL_CATEGORIES.SSH]: 'ssh: ssh_exec runs a command on a registered host.',
   [TOOL_CATEGORIES.IMAGE]: 'image: generate_image creates and edits images.',
   [TOOL_CATEGORIES.ACP]: 'acp: acp_run sends one prompt to an external coding agent and returns its reply.',
+  [TOOL_CATEGORIES.HOMEASSISTANT]: 'homeassistant: ha_list_entities, ha_get_state, ha_list_services and ha_call_service control Home Assistant.',
 };
 
 /**
@@ -39,12 +41,22 @@ export function buildOptInTools(env: NodeJS.ProcessEnv = process.env): ToolDef[]
   return [
     ...(groupOn(TOOL_CATEGORIES.TELEGRAM, env) ? tagCategory(telegramTools, TOOL_CATEGORIES.TELEGRAM) : []),
     ...(groupOn(TOOL_CATEGORIES.ACP, env) ? tagCategory(acpTools, TOOL_CATEGORIES.ACP) : []),
+    ...(groupOn(TOOL_CATEGORIES.HOMEASSISTANT, env)
+      ? tagCategory(homeassistantTools, TOOL_CATEGORIES.HOMEASSISTANT)
+      : []),
   ];
 }
 
-/** Named in OMC_ENABLE_TOOLS and not disabled; the acp group also needs the ACP switch OMC_ACP=1. */
+/**
+ * Named in OMC_ENABLE_TOOLS and not disabled; the acp group also needs the ACP switch OMC_ACP=1. The homeassistant
+ * group is also switched on by OMC_HOMEASSISTANT=1.
+ */
 function groupOn(group: string, env: NodeJS.ProcessEnv): boolean {
-  if (!isToolGroupEnabled(group, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)) return false;
+  const enableList =
+    group === TOOL_CATEGORIES.HOMEASSISTANT && env.OMC_HOMEASSISTANT === '1'
+      ? `${env.OMC_ENABLE_TOOLS ?? ''},${group}`
+      : env.OMC_ENABLE_TOOLS;
+  if (!isToolGroupEnabled(group, enableList, env.OMC_DISABLE_TOOLS)) return false;
   return group !== TOOL_CATEGORIES.ACP || isAcpEnabled(env);
 }
 

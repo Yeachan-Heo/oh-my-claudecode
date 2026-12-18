@@ -9,7 +9,7 @@ import { request as httpsRequest } from 'https';
 import { telegramApiRequestOptions } from './dispatcher.js';
 
 export interface HttpRequest {
-  method: 'POST' | 'PATCH' | 'DELETE' | 'PUT';
+  method: 'GET' | 'POST' | 'PATCH' | 'DELETE' | 'PUT';
   url: string;
   headers: Record<string, string>;
   body?: string;

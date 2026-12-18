@@ -14,6 +14,7 @@ import {
 } from './channel-runtime.js';
 import { parseAllowedSenders } from './channel-gate.js';
 import { parseChannelSourceList, registerChannelSource } from './channel-sources.js';
+import './sources/homeassistant.js';
 
 const POLL_INTERVAL_MS = 1000;
 

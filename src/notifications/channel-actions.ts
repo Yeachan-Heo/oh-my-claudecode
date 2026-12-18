@@ -9,6 +9,7 @@ import { randomBytes } from 'crypto';
 import { readFileSync, statSync } from 'fs';
 import { basename, isAbsolute, join } from 'path';
 import { verifyPath } from '../../scripts/provider/lib/advisor-input.cjs';
+import { haConnection, haRest } from '../integrations/homeassistant.js';
 import { validateWorkingDirectory } from '../lib/worktree-paths.js';
 import { resolveToolFile } from '../tools/tool-output.js';
 import type { HttpClient, HttpResponse } from './channel-transports.js';
@@ -44,7 +45,7 @@ export interface ChannelActionDeps {
 }
 
 /** Sources whose chats take replies. Their send paths are added with the sources. */
-const SOURCE_CHANNELS: ReadonlySet<string> = new Set(['email', 'homeassistant', 'teams', 'lark']);
+const SOURCE_CHANNELS: ReadonlySet<string> = new Set(['email', 'teams', 'lark']);
 
 const emittedChats = new Set<string>();
 
@@ -69,6 +70,7 @@ interface ConfiguredChat {
 
 /** Runs one action. Errors are thrown with a message that carries no token. */
 export async function runChannelAction(request: ChannelActionRequest, deps: ChannelActionDeps): Promise<string> {
+  if (request.channel === 'homeassistant') return homeassistantNotify(request, deps.http);
   if (request.chat_id !== undefined) {
     if (request.target !== undefined) throw new Error(EXACTLY_ONE);
     return replyToSourceChat(request);
@@ -102,6 +104,16 @@ export async function runChannelAction(request: ChannelActionRequest, deps: Chan
     default:
       throw new Error(`unknown channel ${request.channel}`);
   }
+}
+
+/** Home Assistant has no chat: a reply is a persistent notification titled OMC. */
+async function homeassistantNotify(request: ChannelActionRequest, http: HttpClient): Promise<string> {
+  if (request.action !== 'send') throw new Error('homeassistant supports only send');
+  const conn = haConnection(process.env);
+  if (!conn) throw new Error('homeassistant is not configured: set HASS_TOKEN and HASS_URL');
+  const message = requireText(request.message, Number.POSITIVE_INFINITY);
+  await haRest(http, conn, 'POST', '/api/services/persistent_notification/create', { title: 'OMC', message });
+  return 'sent';
 }
 
 function replyToSourceChat(request: ChannelActionRequest): never {

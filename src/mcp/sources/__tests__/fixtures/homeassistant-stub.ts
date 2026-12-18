@@ -31,7 +31,7 @@ export interface StubRestCall {
 
 export interface HomeassistantStub {
   /** The base URL with the http scheme, as HASS_URL holds it. */
-  readonly httpUrl: string;
+  httpUrl: string;
   /** Every REST request that reached the stub, in arrival order. */
   readonly rest: StubRestCall[];
   /** Every WebSocket message a client sent, in arrival order. */

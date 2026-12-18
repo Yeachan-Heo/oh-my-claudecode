@@ -891,6 +891,7 @@ While a group is enabled, the server sends one instructions line for it.
 | `ssh` | `ssh_exec` |
 | `image` | `generate_image` |
 | `acp` | `acp_run` (also needs `OMC_ACP=1`) |
+| `homeassistant` | `ha_list_entities`, `ha_get_state`, `ha_list_services`, `ha_call_service` (also switched on by `OMC_HOMEASSISTANT=1`; needs `HASS_TOKEN`, and `HASS_URL` if not the default) |
 
 ## Session Resources
 
@@ -907,6 +908,22 @@ Opt-in group `telegram`. It uses the Telegram notification settings (`OMC_TELEGR
 #### `telegram_send_file`
 
 Sends a project file to the Telegram chat as a document, without compression. Images are sent as documents too. The path must lie inside the project; files under `.git`, `.omc` and `.claude`, `.env*` files, `*.pem` and `id_rsa*` are refused. Files over 50 MiB are refused. The bot token never appears in the result.
+
+#### `ha_list_entities`
+
+Lists Home Assistant entities with their states. Optional `domain` filters by entity domain, and optional `area` matches friendly names. Needs the `homeassistant` group and `HASS_TOKEN`.
+
+#### `ha_get_state`
+
+Returns one entity state with all its attributes. `entity_id` is required and must look like `light.kitchen`.
+
+#### `ha_list_services`
+
+Lists Home Assistant services by domain, so a model can see which actions a device accepts.
+
+#### `ha_call_service`
+
+Calls a service: `domain`, `service`, optional `entity_id` and a `data` object. The domains `shell_command`, `command_line`, `python_script`, `pyscript`, `hassio` and `rest_command` are refused, and the result never carries the token.
 
 ## Disabling Tool Groups
 

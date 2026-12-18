@@ -170,6 +170,30 @@
       "class": "public"
     },
     {
+      "name": "OMC_HA_COOLDOWN_SECONDS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_HA_IGNORE_ENTITIES",
+      "class": "public"
+    },
+    {
+      "name": "OMC_HA_WATCH_ALL",
+      "class": "public"
+    },
+    {
+      "name": "OMC_HA_WATCH_DOMAINS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_HA_WATCH_ENTITIES",
+      "class": "public"
+    },
+    {
+      "name": "OMC_HOMEASSISTANT",
+      "class": "public"
+    },
+    {
       "name": "OMC_ESCALATION_ENABLED",
       "class": "internal"
     },
