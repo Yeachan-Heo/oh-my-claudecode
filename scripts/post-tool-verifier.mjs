@@ -1379,6 +1379,14 @@ async function main() {
       } catch { /* never breaks the hook */ }
     }
 
+    // Session journal (OMC_COMPACT_STATE=1): the same events per session, kept without Jev, and the shell commands (see session-journal.mjs).
+    if (process.env.OMC_COMPACT_STATE === '1') {
+      try {
+        const journal = await import(pathToFileURL(join(__dirname, 'lib', 'session-journal.mjs')).href);
+        journal.recordToolEvent('post', data, await resolveOmcStateRoot(directory), { listRecord });
+      } catch { /* never breaks the hook */ }
+    }
+
     // Update session statistics
     const toolCount = updateStats(toolName, sessionId);
 
