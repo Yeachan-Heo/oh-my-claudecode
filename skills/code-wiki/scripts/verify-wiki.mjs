@@ -1,0 +1,217 @@
+// Verifier for a code-wiki output directory. Checks facts, not the prose of the pages.
+//
+// Usage: node verify-wiki.mjs <wiki-dir> [--root REPO]
+//
+// Checks every Markdown page at the top level and in modules/ and diagrams/: each Mermaid block has a known diagram
+// type, a closed fence, balanced brackets and at most 50 distinct node identifiers. Pages in modules/ must cite only
+// existing repository files and lines, and backticked repository paths must exist. README.md must link only existing
+// module pages. .codewiki-state.json must name the repository HEAD in `source_sha`.
+// Prints {ok, problems:[{file,line,kind}]} as JSON; exits 1 when a problem is found and 2 on a usage error. `line` is
+// 1-based; 0 means the whole file. Kinds: path_missing, line_out_of_range, mermaid_unterminated, mermaid_unknown_type,
+// mermaid_unbalanced, mermaid_too_many_nodes, module_missing, state_missing, state_invalid, head_unavailable, state_stale.
+
+import { execFileSync } from 'node:child_process';
+import { readFileSync, readdirSync } from 'node:fs';
+import { join, resolve } from 'node:path';
+import process from 'node:process';
+import {
+  citationKind,
+  citations,
+  createCitationContext,
+  isDirectory,
+  isFile,
+  resolveRepoFile,
+} from '../../../scripts/lib/citations.mjs';
+import { hardenWindowsExeSearch } from '../../../scripts/lib/windows-search.mjs';
+
+const STATE_FILE = '.codewiki-state.json';
+const MAX_NODES = 50;
+const MERMAID_OPEN = /^\s*```mermaid\s*$/;
+const FENCE = /^\s*```/;
+const DIAGRAM_TYPE = /^(flowchart|graph|sequenceDiagram|classDiagram|stateDiagram(-v2)?|erDiagram|gantt|pie|journey|gitGraph|mindmap|timeline|quadrantChart|requirementDiagram|C4Context)\b/;
+// Statements that declare or decorate a diagram but are not nodes.
+const NON_NODE_LINE = /^(subgraph|end|classDef|class|style|linkStyle|click|direction|participant|actor|note|title|loop|alt|else|opt|par|and|rect|activate|deactivate|autonumber)\b/;
+const BACKTICK = /`([^`\n]+)`/g;
+// A repository-relative path with at least one directory part and a file extension. `path:line` is left to citations().
+const PATH_TOKEN = /^[\w.@-]+(?:\/[\w.@-]+)+\.[A-Za-z0-9]+$/;
+const MODULE_LINK = /\]\((modules\/[^)\s]+\.md)\)/g;
+const PAIRS = { '(': ')', '[': ']', '{': '}' };
+const CLOSERS = new Set(Object.values(PAIRS));
+
+function usage() {
+  process.stderr.write('usage: verify-wiki.mjs <wiki-dir> [--root REPO]\n');
+  return 2;
+}
+
+function parseArgs(argv) {
+  const positional = [];
+  let root = null;
+  for (let i = 0; i < argv.length; i += 1) {
+    if (argv[i] === '--root') {
+      if (i + 1 >= argv.length) return null;
+      root = argv[i + 1];
+      i += 1;
+    } else if (argv[i].startsWith('--')) {
+      return null;
+    } else {
+      positional.push(argv[i]);
+    }
+  }
+  if (positional.length !== 1) return null;
+  return { wikiDir: resolve(positional[0]), root: resolve(root ?? process.cwd()) };
+}
+
+// Top-level pages, then modules/ and diagrams/ pages, as paths relative to the wiki directory.
+function markdownPages(wikiDir) {
+  const pages = readdirSync(wikiDir)
+    .filter((name) => name.endsWith('.md') && isFile(join(wikiDir, name)))
+    .sort();
+  for (const dir of ['modules', 'diagrams']) {
+    const full = join(wikiDir, dir);
+    if (!isDirectory(full)) continue;
+    for (const name of readdirSync(full).filter((entry) => entry.endsWith('.md')).sort()) {
+      pages.push(`${dir}/${name}`);
+    }
+  }
+  return pages;
+}
+
+// Counts distinct identifiers on node lines. Labels, edge labels, classes and message text are removed first.
+function countNodes(lines) {
+  const ids = new Set();
+  for (const { text } of lines) {
+    const code = text.trim().replace(/%%.*$/, '').trim();
+    if (code === '' || NON_NODE_LINE.test(code) || DIAGRAM_TYPE.test(code)) continue;
+    const nodes = code
+      .replace(/"[^"]*"/g, '')
+      .replace(/:.*$/, '')
+      .replace(/\|[^|]*\|/g, ' ')
+      .replace(/\[[^\]]*\]|\([^)]*\)|\{[^}]*\}/g, ' ');
+    for (const match of nodes.matchAll(/[A-Za-z_][\w-]*/g)) ids.add(match[0]);
+  }
+  return ids.size;
+}
+
+// The line of the first bracket that does not close in its own order, or of the first bracket left open; null if none.
+function unbalancedLine(lines) {
+  const stack = [];
+  for (const { text, line } of lines) {
+    const code = text.replace(/%%.*$/, '').replace(/"[^"]*"/g, '');
+    for (const ch of code) {
+      if (Object.hasOwn(PAIRS, ch)) {
+        stack.push({ ch, line });
+      } else if (CLOSERS.has(ch)) {
+        const open = stack.pop();
+        if (open === undefined || PAIRS[open.ch] !== ch) return line;
+      }
+    }
+  }
+  return stack.length > 0 ? stack[0].line : null;
+}
+
+function checkMermaidBlock(file, block, problems) {
+  const meaningful = block.body.filter(({ text }) => text.trim() !== '' && !text.trim().startsWith('%%'));
+  if (meaningful.length === 0 || !DIAGRAM_TYPE.test(meaningful[0].text.trim())) {
+    problems.push({ file, line: block.line, kind: 'mermaid_unknown_type' });
+  }
+  const unbalanced = unbalancedLine(block.body);
+  if (unbalanced !== null) problems.push({ file, line: unbalanced, kind: 'mermaid_unbalanced' });
+  if (countNodes(meaningful.slice(1)) > MAX_NODES) {
+    problems.push({ file, line: block.line, kind: 'mermaid_too_many_nodes' });
+  }
+}
+
+function checkMermaidFences(file, lines, problems) {
+  let fence = null; // the open fenced block: { line, mermaid, body }
+  lines.forEach((text, index) => {
+    if (FENCE.test(text)) {
+      if (fence === null) {
+        fence = { line: index + 1, mermaid: MERMAID_OPEN.test(text), body: [] };
+      } else {
+        if (fence.mermaid) checkMermaidBlock(file, fence, problems);
+        fence = null;
+      }
+      return;
+    }
+    if (fence?.mermaid) fence.body.push({ text, line: index + 1 });
+  });
+  if (fence?.mermaid) problems.push({ file, line: fence.line, kind: 'mermaid_unterminated' });
+}
+
+function checkModulePage(ctx, file, lines, problems) {
+  lines.forEach((text, index) => {
+    const line = index + 1;
+    for (const match of citations(text)) {
+      const kind = citationKind(ctx, match[1], match[2], match[3]);
+      if (kind === 'missing-file') problems.push({ file, line, kind: 'path_missing' });
+      if (kind === 'line-out-of-range') problems.push({ file, line, kind: 'line_out_of_range' });
+    }
+    for (const match of text.matchAll(BACKTICK)) {
+      const token = match[1];
+      if (PATH_TOKEN.test(token) && resolveRepoFile(ctx.root, token) === null) {
+        problems.push({ file, line, kind: 'path_missing' });
+      }
+    }
+  });
+}
+
+function checkModuleLinks(wikiDir, file, lines, problems) {
+  lines.forEach((text, index) => {
+    for (const match of text.matchAll(MODULE_LINK)) {
+      if (!isFile(join(wikiDir, match[1]))) problems.push({ file, line: index + 1, kind: 'module_missing' });
+    }
+  });
+}
+
+function checkState(wikiDir, root, problems) {
+  const statePath = join(wikiDir, STATE_FILE);
+  if (!isFile(statePath)) {
+    problems.push({ file: STATE_FILE, line: 0, kind: 'state_missing' });
+    return;
+  }
+  let state;
+  try {
+    state = JSON.parse(readFileSync(statePath, 'utf8'));
+  } catch {
+    problems.push({ file: STATE_FILE, line: 0, kind: 'state_invalid' });
+    return;
+  }
+  let head;
+  try {
+    head = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+  } catch {
+    problems.push({ file: STATE_FILE, line: 0, kind: 'head_unavailable' });
+    return;
+  }
+  if (state?.source_sha !== head) problems.push({ file: STATE_FILE, line: 0, kind: 'state_stale' });
+}
+
+function checkWiki(wikiDir, root, problems) {
+  const ctx = createCitationContext(root);
+  for (const file of markdownPages(wikiDir)) {
+    const lines = readFileSync(join(wikiDir, file), 'utf8').split('\n');
+    checkMermaidFences(file, lines, problems);
+    if (file.startsWith('modules/')) checkModulePage(ctx, file, lines, problems);
+    if (file === 'README.md') checkModuleLinks(wikiDir, file, lines, problems);
+  }
+  checkState(wikiDir, root, problems);
+}
+
+function main(argv) {
+  hardenWindowsExeSearch();
+  const parsed = parseArgs(argv);
+  if (parsed === null) return usage();
+  const { wikiDir, root } = parsed;
+  if (!isDirectory(wikiDir)) {
+    process.stderr.write(`wiki directory not found: ${wikiDir}\n`);
+    return 2;
+  }
+
+  const problems = [];
+  checkWiki(wikiDir, root, problems);
+  const ok = problems.length === 0;
+  process.stdout.write(`${JSON.stringify({ ok, problems })}\n`);
+  return ok ? 0 : 1;
+}
+
+process.exitCode = main(process.argv.slice(2));
