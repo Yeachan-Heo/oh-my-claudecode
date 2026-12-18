@@ -733,7 +733,7 @@ omc lookout scan --strict   # exit 1 when review is recommended (for scripts)
 
 ### `omc docs export`
 
-Converts a Markdown file with a local `pandoc`. The `doc-delivery` skill runs it after the user confirms the text.
+Converts a Markdown file with a local `pandoc`. The `doc-delivery` skill runs it after the user confirms the text. Before it, the skill runs `skills/doc-delivery/scripts/document-renderer.mjs` to choose a renderer from the skills advertised in the session, a saved choice in `.omc/document-renderers.json` or `--config`, or this command; it never runs or installs a renderer.
 
 ```bash
 omc docs export notes.md --to pptx
@@ -1034,7 +1034,7 @@ Marketplace/plugin installs compact the native plugin `skills/*/SKILL.md` files 
 | `deep-interview`          | Socratic deep interview with ambiguity gating                                  | `/oh-my-claudecode:deep-interview`                |
 | `deepinit`                | Generate hierarchical AGENTS.md documentation                                  | `/oh-my-claudecode:deepinit`                |
 | `diagram`                 | Model-invoked visual explanations — smallest view (pseudocode, tree, Mermaid, diff) that carries the point | `/oh-my-claudecode:diagram`                |
-| `doc-delivery`            | Export a Markdown document to PPTX, DOCX, PDF or Markdown with a local pandoc, after the user confirms the text | `/oh-my-claudecode:doc-delivery`           |
+| `doc-delivery`            | Export a Markdown document to PPTX, DOCX, PDF or Markdown after the user confirms the text; picks a renderer skill, else local pandoc | `/oh-my-claudecode:doc-delivery`           |
 | `drydock`                 | Shipyard harness scaffold: 4-pillar shared environment, --check drift audit    | `/oh-my-claudecode:drydock`                 |
 | `execute`                 | Carry an approved task through to working, verified code                       | `/oh-my-claudecode:execute`                |
 | `external-context`        | Parallel document-specialist research                                          | `/oh-my-claudecode:external-context`       |
