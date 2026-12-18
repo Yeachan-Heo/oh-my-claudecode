@@ -89,6 +89,7 @@ async function runSweeps(fakeEnv: NodeJS.ProcessEnv, sweeps: number, onMessage: 
     onMessage,
     signal: controller.signal,
     log,
+    env: fakeEnv,
     sleep: async () => {
       slept += 1;
       if (slept >= sweeps) controller.abort();
