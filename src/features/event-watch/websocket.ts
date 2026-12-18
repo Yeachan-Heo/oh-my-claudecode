@@ -135,6 +135,9 @@ export function startSubscription(config: SubscriptionConfig, deps: Subscription
     log(`[event-watch] subscription ${config.name}: ${config.endpointEnv} is not set`);
     return { state: () => 'missing-endpoint', close: () => undefined };
   }
+  // Bound once here: the reconnect path is a function declaration, which does not keep these narrowings.
+  const WebSocketImpl: WsCtor = ctor;
+  const endpoint: string = url;
 
   let state: SubscriptionState = 'connecting';
   let socket: WsLike | null = null;
@@ -178,7 +181,7 @@ export function startSubscription(config: SubscriptionConfig, deps: Subscription
     state = 'connecting';
     let ws: WsLike;
     try {
-      ws = new ctor(url);
+      ws = new WebSocketImpl(endpoint);
     } catch {
       log(`[event-watch] subscription ${config.name}: the endpoint could not be opened`);
       scheduleReconnect();

@@ -181,6 +181,15 @@ export interface NotificationConfig {
     "ask-user-question"?: EventNotificationConfig;
     "agent-call"?: EventNotificationConfig;
     "approval-request"?: EventNotificationConfig;
+    "git-commit"?: EventNotificationConfig;
+    "git-branch"?: EventNotificationConfig;
+    "tmux-stale"?: EventNotificationConfig;
+    "tmux-keyword"?: EventNotificationConfig;
+    "github-pr"?: EventNotificationConfig;
+    "github-run"?: EventNotificationConfig;
+    "github-status"?: EventNotificationConfig;
+    "ws-event"?: EventNotificationConfig;
+    "deploy-drift"?: EventNotificationConfig;
   };
 }
 

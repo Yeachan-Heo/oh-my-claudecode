@@ -60,6 +60,15 @@ export interface HookNotificationConfig {
     "approval-request"?: HookEventConfig;
     "ask-user-question"?: HookEventConfig;
     "agent-call"?: HookEventConfig;
+    "git-commit"?: HookEventConfig;
+    "git-branch"?: HookEventConfig;
+    "tmux-stale"?: HookEventConfig;
+    "tmux-keyword"?: HookEventConfig;
+    "github-pr"?: HookEventConfig;
+    "github-run"?: HookEventConfig;
+    "github-status"?: HookEventConfig;
+    "ws-event"?: HookEventConfig;
+    "deploy-drift"?: HookEventConfig;
   };
   /** Global default template (fallback when event has no template) */
   defaultTemplate?: string;
