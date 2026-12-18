@@ -228,11 +228,10 @@ describe('loop guard per agent type (OMC_LOOP_GUARD_AGENTS=typ=mode[:warnAt[:sto
     const dirs = lane();
     const env = { OMC_LOOP_GUARD: 'stop', OMC_LOOP_GUARD_STOP_AT: '5', OMC_LOOP_GUARD_AGENTS: 'Explore=off' };
     const explore = [1, 2, 3, 4, 5].map(() => pre(dirs, env, 's1', { agentType: 'Explore' }));
-    for (const out of explore) {
-      expect(contextOf(out)).toBe('');
-      expect(refused(out)).toBe(false);
-    }
-    const main = [1, 2, 3, 4, 5].map(() => pre(dirs, env, 's2'));
+    const unset = [1, 2, 3, 4, 5].map(() => pre(dirs, {}, 's2', { agentType: 'Explore' }));
+    expect(explore).toEqual(unset);
+    expect(explore.some(refused)).toBe(false);
+    const main = [1, 2, 3, 4, 5].map(() => pre(dirs, env, 's3'));
     expect(contextOf(main[2])).toContain('loop guard');
     expect(refused(main[4])).toBe(true);
     expect(main[4].continue).toBe(false);
