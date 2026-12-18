@@ -72,6 +72,19 @@ export function callProvider(command: string, request: unknown, timeoutMs: numbe
   });
 }
 
+/** What the provider declares about itself: its guarantees, and whether it can read back a decision. */
+export interface ProviderDescription {
+  guarantees: string[];
+  readback: boolean;
+}
+
+/** Check the shape of a describe answer. */
+export function readProviderDescription(value: unknown): ProviderDescription | undefined {
+  if (!isRecord(value) || !Array.isArray(value.guarantees) || typeof value.readback !== 'boolean') return undefined;
+  if (!value.guarantees.every((guarantee) => typeof guarantee === 'string')) return undefined;
+  return { guarantees: value.guarantees as string[], readback: value.readback };
+}
+
 /** Check the shape of an accept or query answer. Anything else is not a decision. */
 export function readProviderDecision(value: unknown): ProviderDecision | undefined {
   if (!isRecord(value)) return undefined;
