@@ -32,7 +32,8 @@ Usage:
   omc ultragoal complete-goals [<goal-id>] [--retry-failed] [--plan-id <id>] [--json]
   omc ultragoal add-goal --title <title> --objective <text> [--evidence <text>] [--plan-id <id>] [--json]
   omc ultragoal record-review-blockers --goal-id <id> --title <title> --objective <text> --evidence <review-findings> --claude-goal-json <active-json-or-path> [--plan-id <id>] [--json]
-  omc ultragoal steer --kind <add_subgoal|annotate_ledger> --evidence <text> --rationale <text> [--title <title> --objective <text>] [--plan-id <id>] [--json]
+  omc ultragoal steer --kind <add_subgoal|split_subgoal|reorder_pending|revise_pending_wording|mark_blocked_superseded|annotate_ledger> --evidence <text> --rationale <text>
+                      [--goal-id <id>] [--title <title> --objective <text>] [--child <title::objective>]... [--order <id,id,...>] [--plan-id <id>] [--json]
   omc ultragoal checkpoint --goal-id <id> --status <complete|failed|blocked> [--evidence <text>] [--claude-goal-json <json-or-path>] [--quality-gate-json <json-or-path>] [--strict] [--plan-id <id>] [--json]
   omc ultragoal status [--claude-goal-json <json-or-path>] [--plan-id <id>] [--json]
   omc ultragoal list-plans [--json]
@@ -118,7 +119,7 @@ async function readStdin(): Promise<string> {
 }
 
 function positionalText(args: readonly string[]): string {
-  const valueTaking = new Set(['--brief', '--brief-file', '--goal', '--goal-id', '--status', '--evidence', '--rationale', '--kind', '--claude-goal-json', '--claude-goal-mode', '--title', '--objective', '--quality-gate-json', '--plan-id']);
+  const valueTaking = new Set(['--brief', '--brief-file', '--goal', '--goal-id', '--status', '--evidence', '--rationale', '--kind', '--child', '--order', '--claude-goal-json', '--claude-goal-mode', '--title', '--objective', '--quality-gate-json', '--plan-id']);
   const words: string[] = [];
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
@@ -286,10 +287,14 @@ export async function ultragoalCommand(args: string[]): Promise<void> {
     if (command === 'steer') {
       const planId = await resolveActivePlanId(cwd, readValue(rest, '--plan-id'));
       const kind = readValue(rest, '--kind') ?? '';
+      const orderValue = readValue(rest, '--order');
       const result = await steerUltragoal(cwd, {
         kind,
+        goalId: readValue(rest, '--goal-id'),
         title: readValue(rest, '--title'),
         objective: readValue(rest, '--objective'),
+        children: readRepeated(rest, '--child').map(parseGoalArg),
+        order: orderValue ? orderValue.split(',').map((id) => id.trim()).filter(Boolean) : undefined,
         evidence: readValue(rest, '--evidence'),
         rationale: readValue(rest, '--rationale'),
         planId,
