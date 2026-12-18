@@ -107,7 +107,7 @@ Nothing is registered by default: `hooks/hooks.json` and the hook set of the plu
 
 ## Lifecycle Events
 
-Claude Code emits events throughout a session. OMC attaches hooks to these events to extend behavior. There are 11 lifecycle events.
+Claude Code emits events throughout a session. OMC attaches hooks to these events to extend behavior. There are 12 lifecycle events.
 
 ### UserPromptSubmit
 
@@ -220,6 +220,12 @@ After a `compact` or `resume` SessionStart, the open tasks of the agent go back 
 | `OMC_TASK_LIST_LOG_DIR` | `<state root>/state/task-list` | Log directory override for the lists and the two log files. Unset, the hooks put it under the state root of the project of the call (the root the other session state uses, so `OMC_STATE_DIR`, worktrees and a workspace marker apply); `<home>/.omc` only where that root is the home directory. |
 
 Setting `OMC_SKIP_HOOKS=task-list` (or `DISABLE_OMC=1`) turns the list saving off. In the two MCP servers the tool can be hidden with `OMC_DISABLE_TOOLS=task-list`; the exported `allCustomTools` aggregate is not filtered by that variable.
+
+### InstructionsLoaded
+
+Fires when Claude Code loads a rule or instruction file natively. The load reason is `path_glob_match`, `nested_traversal`, `session_start` or `compact`. `scripts/instructions-loaded-journal.mjs` (matcher `*`, asynchronous, 3s) appends one line per load to a journal of the session, `<OMC state>/rules-injector/<session_id>.instructions-loaded.jsonl`, with the realpath of the file, the load reason and a timestamp. The journal writes no context.
+
+The rules injector (`post-tool-rules-injector.mjs`) and the directory context injector skip the files that the journal lists, so the same file is not put into the context twice: the rule file or the `AGENTS.md` that Claude Code has loaded is left out, and the other sources are injected as before. `session-start.mjs` clears the journal of a session that resumes after a compaction (`source: compact`), since the files it lists are no longer in the context. The skipping is on by default and is turned off by `OMC_RULES_NATIVE_DEDUPE=0`, which restores the injection of every source. A journal event that arrives after the injector has already injected a file cannot remove that copy; the copy then appears twice in the context.
 
 ### PostToolUseFailure
 
