@@ -136,6 +136,7 @@ describe('Builtin Skills', () => {
         'babysit',
         'benchmark-checklist',
         'blast-radius',
+        'blocked-page-recovery',
         'bro',
         'browser',
         'cancel',
