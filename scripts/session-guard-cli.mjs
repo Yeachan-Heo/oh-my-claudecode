@@ -10,6 +10,9 @@ import { realpathSync, statSync } from 'fs';
 import { join, resolve } from 'path';
 import { readGuardState, removeGuardState, writeGuardState } from './lib/session-guard.mjs';
 import { resolveOmcStateRoot } from './lib/state-root.mjs';
+import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
+
+hardenWindowsExeSearch();
 
 const USAGE = 'usage: session-guard-cli.mjs guard <dir> | careful | freeze <dir> | unfreeze | off | status';
 
