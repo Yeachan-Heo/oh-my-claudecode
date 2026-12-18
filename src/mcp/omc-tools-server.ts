@@ -29,9 +29,10 @@ const interopTools: ToolDef[] = interopToolsEnabled
   ? tagCategory(getInteropTools() as unknown as ToolDef[], TOOL_CATEGORIES.INTEROP)
   : [];
 
-// The standalone registry's tools, with their categories and the OMC_TASK_LIST opt-in, come first.
+// The standalone registry's tools, with their categories and the OMC_TASK_LIST opt-in, come first. The extension manager
+// runs only in the standalone server, which announces the list changes it makes.
 const allTools: ToolDef[] = [
-  ...(registryTools as unknown as ToolDef[]),
+  ...(registryTools as unknown as ToolDef[]).filter((tool) => tool.category !== TOOL_CATEGORIES.EXT),
   ...interopTools,
 ];
 

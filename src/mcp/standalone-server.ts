@@ -22,6 +22,7 @@ import { allTools, buildAllTools, buildListToolsResponse, builtinToolNames, getE
 import { disconnectAll as disconnectAllLsp } from '../tools/lsp/index.js';
 import { optInInstructions } from '../tools/opt-in-tools.js';
 import { configureCustomTools, reloadCustomTools } from '../tools/custom/state.js';
+import { configureExtManager, isExtManagerEnabled } from './ext-manager.js';
 import { isToolGroupEnabled, parseEnabledGroups } from '../../scripts/lib/tool-groups.mjs';
 import { TOOL_CATEGORIES } from '../constants/index.js';
 
@@ -38,12 +39,14 @@ type StandaloneCallToolRequestRegistrar = (
 
 // Opt-in groups add one instructions line each; the default server sends no instructions.
 const instructions = optInInstructions(process.env);
-// The custom group can change the tool list while the server runs, so it announces list changes.
+// The custom group and the extension manager change the tool list while the server runs, so they announce list changes.
 const customToolsEnabled = isToolGroupEnabled(
   TOOL_CATEGORIES.CUSTOM,
   process.env.OMC_ENABLE_TOOLS,
   process.env.OMC_DISABLE_TOOLS,
 );
+const extManagerEnabled = isExtManagerEnabled(process.env);
+const announcesListChanges = customToolsEnabled || extManagerEnabled;
 
 // Create the MCP server
 const server = new Server(
@@ -53,7 +56,7 @@ const server = new Server(
   },
   {
     capabilities: {
-      tools: customToolsEnabled ? { listChanged: true } : {},
+      tools: announcesListChanges ? { listChanged: true } : {},
     },
     ...(instructions ? { instructions } : {}),
   }
@@ -65,6 +68,14 @@ let serverTools: ToolDef[] = allTools;
 // List available tools — delegates to tool-registry so tests exercise the same path.
 server.setRequestHandler(ListToolsRequestSchema, async () => buildListToolsResponse(undefined, serverTools));
 const getStandaloneTools = () => getEnabledTools(undefined, serverTools);
+
+// Sends the host the new tool list after a change to the custom tools or to the enabled extension servers.
+const notifyToolListChanged = (): void => {
+  serverTools = buildAllTools();
+  server.sendToolListChanged().catch((error: unknown) => {
+    console.error(`OMC tool list change not sent: ${error instanceof Error ? error.message : String(error)}`);
+  });
+};
 
 // Handle tool calls
 const setStandaloneCallToolRequestHandler =
@@ -140,15 +151,16 @@ async function main() {
       cwd: process.cwd(),
       reserved: builtinToolNames(),
       log: (line) => console.error(`OMC custom tools: ${line}`),
-      onChange: () => {
-        serverTools = buildAllTools();
-        server.sendToolListChanged().catch((error: unknown) => {
-          console.error(`OMC custom tools: list change not sent: ${error instanceof Error ? error.message : String(error)}`);
-        });
-      },
+      onChange: notifyToolListChanged,
     });
     await reloadCustomTools();
     serverTools = buildAllTools();
+  }
+  if (extManagerEnabled) {
+    configureExtManager({
+      onChange: notifyToolListChanged,
+      log: (line) => console.error(`OMC extension manager: ${line}`),
+    });
   }
   const transport = new StdioServerTransport();
   await server.connect(transport);

@@ -378,6 +378,14 @@ function hostRegistry(registry: UnifiedMcpRegistry): UnifiedMcpRegistry {
   return Object.fromEntries(Object.entries(registry).filter(([, entry]) => entry.dormant !== true));
 }
 
+/** The unified registry as it is on disk, without bootstrapping from the Claude config. Empty when there is no file. */
+export function loadUnifiedMcpRegistry(): UnifiedMcpRegistry {
+  for (const registryPath of getUnifiedMcpRegistryPathCandidates()) {
+    if (existsSync(registryPath)) return loadRegistryFromDisk(registryPath);
+  }
+  return {};
+}
+
 function loadOrBootstrapRegistry(settings: Record<string, unknown>): {
   registry: UnifiedMcpRegistry;
   registryExists: boolean;
