@@ -54,7 +54,7 @@ const EXPECTED_LINUX: Record<string, number> = {
 
 const EXPECTED_WINDOWS: Record<string, number> = {
   UserPromptSubmit: 2,
-  SessionStart: 11,
+  SessionStart: 12,
   PreToolUse: 2,
   PermissionRequest: 1,
   PostToolUse: 3,

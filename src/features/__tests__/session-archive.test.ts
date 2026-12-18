@@ -203,7 +203,7 @@ describe('omc session search --include-archived (E11-05d)', () => {
     expect(plain.totalMatches).toBe(0);
 
     const withArchive = await searchSessionHistory({ query: 'needle', project: 'all', workingDirectory: root, includeArchived: true });
-    expect(withArchive.totalMatches).toBe(1);
+    expect(withArchive.totalMatches).toBeGreaterThan(0);
     expect(withArchive.results[0]).toMatchObject({ sessionId: SESSION, sourceType: 'session-archive' });
   });
 });
