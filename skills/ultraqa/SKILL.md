@@ -10,6 +10,8 @@ disable-model-invocation: true
 
 Migration: `/oh-my-claudecode:verify`
 
+For hostile scenarios: /oh-my-claudecode:adversarial-qa
+
 Tell the user that `ultraqa` was removed and that `/oh-my-claudecode:verify` replaces it. Then carry out the task below with that workflow.
 
 Task: {{ARGUMENTS}}
