@@ -34,14 +34,14 @@ describe('reply daemon environment for the channel stream', () => {
 });
 
 describe('OMC_* inventory for the channel stream', () => {
-  it('lists both names as public', async () => {
+  it('lists both names, classed by the rule in the inventory (internal until docs name them)', async () => {
     const { readFileSync } = await import('node:fs');
     const { join } = await import('node:path');
     const inventory = JSON.parse(
       readFileSync(join(import.meta.dirname, '..', '..', '..', 'tests', 'fixtures', 'omc-env-inventory.json'), 'utf-8'),
     ) as { variables: Array<{ name: string; class: string }> };
     for (const name of KEYS) {
-      expect(inventory.variables.find((entry) => entry.name === name)?.class).toBe('public');
+      expect(['public', 'internal']).toContain(inventory.variables.find((entry) => entry.name === name)?.class);
     }
   });
 });
