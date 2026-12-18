@@ -1,0 +1,315 @@
+import { createHash, timingSafeEqual } from 'node:crypto';
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { redactTokens } from '../notifications/redact.js';
+import {
+  discoverTeamMissionBoardState,
+  listMissionBoardSessionIds,
+  type MissionBoardConfig,
+  type MissionBoardMission,
+  type MissionBoardState,
+  mergeMissionBoardStates,
+  refreshMissionBoardState,
+} from './mission-board.js';
+
+/** Config of the snapshot that `omc mission-board` prints and the live board serves. */
+export const MISSION_BOARD_SNAPSHOT_CONFIG: MissionBoardConfig = {
+  enabled: true,
+  maxMissions: 5,
+  maxAgentsPerMission: 8,
+  maxTimelineEvents: 8,
+  persistCompletedForMinutes: 20,
+};
+
+const MAX_SNAPSHOT_SESSIONS = 5;
+const EVENT_BUFFER_SIZE = 200;
+const DEFAULT_POLL_INTERVAL_MS = 1000;
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1']);
+const PAGE_CSP = "default-src 'none'; script-src 'unsafe-inline'; connect-src 'self'";
+const HTML_ESCAPES: Partial<Record<string, string>> = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
+
+/** Newest sessions whose persisted mission state feeds a snapshot. */
+export function listSnapshotSessionIds(directory: string): string[] {
+  return listMissionBoardSessionIds(directory).slice(0, MAX_SNAPSHOT_SESSIONS);
+}
+
+/**
+ * Snapshot of the given sessions, each refreshed with the team missions and merged.
+ * With no session ids, the team missions alone (no session snapshot is written).
+ */
+export function collectMissionBoardSnapshot(directory: string, sessionIds: string[]): MissionBoardState {
+  return sessionIds.length === 0
+    ? discoverTeamMissionBoardState(directory, MISSION_BOARD_SNAPSHOT_CONFIG)
+    : mergeMissionBoardStates(
+      sessionIds.map((sessionId) => refreshMissionBoardState(directory, MISSION_BOARD_SNAPSHOT_CONFIG, sessionId)),
+      MISSION_BOARD_SNAPSHOT_CONFIG,
+    );
+}
+
+export interface MissionBoardServeOptions {
+  /** Address to listen on. Only loopback runs without a token. */
+  host?: string;
+  /** Port to listen on; 0 picks a free port. */
+  port?: number;
+  /** Required on every request, as `Authorization: Bearer <token>` or the `token` query parameter. */
+  token?: string;
+  /** How often the workspace is read for changes. */
+  pollIntervalMs?: number;
+  /** Called once per distinct failure of a poll; the board keeps serving the last good snapshot. */
+  onError?: (error: unknown) => void;
+}
+
+export interface MissionBoardServer {
+  /** Base URL of the board, ending in a slash. */
+  readonly url: string;
+  close(): Promise<void>;
+}
+
+interface ChangeEvent {
+  id: number;
+  data: string;
+}
+
+/**
+ * Read-only HTTP view of the mission board: `/` (HTML), `/snapshot` (JSON) and `/events` (SSE).
+ * One poller reads the workspace; it bumps the event id and pushes a `change` event when the
+ * hash of any mission changes. Timeline texts pass through redactTokens.
+ */
+export async function startMissionBoardServer(
+  directory: string,
+  options: MissionBoardServeOptions = {},
+): Promise<MissionBoardServer> {
+  const host = options.host ?? '127.0.0.1';
+  const token = options.token;
+  if (token === '') throw new Error('--token must not be empty');
+  if (token === undefined && !LOOPBACK_HOSTS.has(host)) {
+    throw new Error(`serving on ${host} needs --token; only loopback hosts run without one`);
+  }
+
+  let latest = readView(directory);
+  let hashes = missionHashes(latest.missions);
+  let latestId = 0;
+  const events: ChangeEvent[] = [];
+  const clients = new Set<ServerResponse>();
+
+  const poll = (): void => {
+    const state = readView(directory);
+    const next = missionHashes(state.missions);
+    latest = state;
+    if (sameHashes(hashes, next)) return;
+    hashes = next;
+    latestId += 1;
+    const event: ChangeEvent = { id: latestId, data: JSON.stringify(state) };
+    events.push(event);
+    if (events.length > EVENT_BUFFER_SIZE) events.shift();
+    for (const client of clients) writeSse(client, event.id, 'change', event.data);
+  };
+
+  let lastFailure: string | undefined;
+  const tick = (): void => {
+    try {
+      poll();
+      lastFailure = undefined;
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (message !== lastFailure) {
+        lastFailure = message;
+        options.onError?.(error);
+      }
+    }
+  };
+
+  const authorized = (req: IncomingMessage, url: URL): boolean => {
+    if (token === undefined) return true;
+    const header = req.headers.authorization ?? '';
+    const presented = header.startsWith('Bearer ')
+      ? header.slice('Bearer '.length)
+      : (url.searchParams.get('token') ?? '');
+    return sameSecret(presented, token);
+  };
+
+  // Ids in [oldest - 1, latestId] can be answered from the buffer; anything else gets a snapshot.
+  const canReplay = (lastId: number): boolean => {
+    const first = events[0];
+    const oldest = first ? first.id - 1 : latestId;
+    return lastId >= oldest && lastId <= latestId;
+  };
+
+  const serveEvents = (req: IncomingMessage, res: ServerResponse): void => {
+    res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-store' });
+    res.flushHeaders();
+    if (req.method === 'HEAD') {
+      res.end();
+      return;
+    }
+    const lastId = parseLastEventId(req.headers['last-event-id']);
+    if (lastId === undefined || !canReplay(lastId)) {
+      writeSse(res, latestId, 'snapshot', JSON.stringify(latest));
+    } else {
+      for (const event of events) {
+        if (event.id > lastId) writeSse(res, event.id, 'change', event.data);
+      }
+    }
+    clients.add(res);
+    res.on('close', () => { clients.delete(res); });
+  };
+
+  const handleRequest = (req: IncomingMessage, res: ServerResponse): void => {
+    const method = req.method ?? '';
+    if (method !== 'GET' && method !== 'HEAD') {
+      send(res, 405, 'text/plain; charset=utf-8', 'method not allowed', { Allow: 'GET, HEAD' });
+      return;
+    }
+    const url = new URL(req.url ?? '/', 'http://localhost');
+    if (!authorized(req, url)) {
+      send(res, 401, 'text/plain; charset=utf-8', 'unauthorized', { 'WWW-Authenticate': 'Bearer' });
+      return;
+    }
+    switch (url.pathname) {
+      case '/':
+        send(res, 200, 'text/html; charset=utf-8', renderPage(latest), { 'Content-Security-Policy': PAGE_CSP });
+        return;
+      case '/snapshot':
+        send(res, 200, 'application/json; charset=utf-8', JSON.stringify(latest));
+        return;
+      case '/events':
+        serveEvents(req, res);
+        return;
+      default:
+        send(res, 404, 'text/plain; charset=utf-8', 'not found');
+    }
+  };
+
+  const server = createServer(handleRequest);
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(options.port ?? 0, host, () => {
+      server.off('error', reject);
+      resolve();
+    });
+  });
+  const timer = setInterval(tick, options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS);
+
+  const address = server.address() as AddressInfo;
+  const shownHost = address.family === 'IPv6' ? `[${address.address}]` : address.address;
+  return {
+    url: `http://${shownHost}:${address.port}/`,
+    close: () => new Promise<void>((resolve, reject) => {
+      clearInterval(timer);
+      for (const client of clients) client.end();
+      clients.clear();
+      server.close((error) => (error ? reject(error) : resolve()));
+      server.closeAllConnections();
+    }),
+  };
+}
+
+function readView(directory: string): MissionBoardState {
+  const state = collectMissionBoardSnapshot(directory, listSnapshotSessionIds(directory));
+  return {
+    updatedAt: state.updatedAt,
+    missions: state.missions.map((mission) => ({
+      ...mission,
+      timeline: mission.timeline.map((entry) => ({ ...entry, detail: redactTokens(entry.detail) })),
+    })),
+  };
+}
+
+function missionHashes(missions: MissionBoardMission[]): Map<string, string> {
+  return new Map(missions.map((mission): [string, string] => [
+    mission.id,
+    createHash('sha256').update(JSON.stringify(mission)).digest('hex'),
+  ]));
+}
+
+function sameHashes(previous: Map<string, string>, next: Map<string, string>): boolean {
+  if (previous.size !== next.size) return false;
+  for (const [id, hash] of next) {
+    if (previous.get(id) !== hash) return false;
+  }
+  return true;
+}
+
+function parseLastEventId(value: string | undefined): number | undefined {
+  return value !== undefined && /^\d+$/.test(value) ? Number(value) : undefined;
+}
+
+function sameSecret(candidate: string, expected: string): boolean {
+  const given = Buffer.from(candidate);
+  const wanted = Buffer.from(expected);
+  return given.length === wanted.length && timingSafeEqual(given, wanted);
+}
+
+function send(
+  res: ServerResponse,
+  status: number,
+  contentType: string,
+  body: string,
+  extraHeaders: Record<string, string> = {},
+): void {
+  res.writeHead(status, {
+    'Content-Type': contentType,
+    'Cache-Control': 'no-store',
+    'X-Content-Type-Options': 'nosniff',
+    ...extraHeaders,
+  });
+  res.end(body);
+}
+
+function writeSse(res: ServerResponse, id: number, event: 'change' | 'snapshot', data: string): void {
+  // JSON.stringify output has no raw line breaks, so one data line carries the whole payload.
+  res.write(`id: ${id}\nevent: ${event}\ndata: ${data}\n\n`);
+}
+
+function escapeHtml(value: string): string {
+  return value.replace(/[&<>"']/g, (char) => HTML_ESCAPES[char] ?? char);
+}
+
+function renderMission(mission: MissionBoardMission): string {
+  const agents = mission.agents.map((agent) => {
+    const update = agent.latestUpdate ? ` - ${escapeHtml(agent.latestUpdate)}` : '';
+    return `<li>${escapeHtml(agent.name)}: ${escapeHtml(agent.status)}${update}</li>`;
+  });
+  const timeline = mission.timeline.map((entry) => (
+    `<li>${escapeHtml(entry.at)} ${escapeHtml(entry.agent)} (${escapeHtml(entry.kind)}): ${escapeHtml(entry.detail)}</li>`
+  ));
+  return [
+    '<section>',
+    `<h2>${escapeHtml(mission.name)}</h2>`,
+    `<p>${escapeHtml(mission.status)} | ${escapeHtml(mission.source)} | ${escapeHtml(mission.objective)}</p>`,
+    `<ul>${agents.join('')}</ul>`,
+    `<ol>${timeline.join('')}</ol>`,
+    '</section>',
+  ].join('\n');
+}
+
+// The page reloads when the stream reports a change. The first snapshot on connect is not a reload.
+function renderPage(state: MissionBoardState): string {
+  const missions = state.missions.length > 0
+    ? state.missions.map(renderMission).join('\n')
+    : '<p>(no active missions)</p>';
+  return [
+    '<!doctype html>',
+    '<html lang="en">',
+    '<head>',
+    '<meta charset="utf-8">',
+    '<meta name="viewport" content="width=device-width, initial-scale=1">',
+    '<title>Mission board</title>',
+    '</head>',
+    '<body>',
+    '<h1>Mission board</h1>',
+    `<p>Updated ${escapeHtml(state.updatedAt)}</p>`,
+    missions,
+    '<script>',
+    '(function () {',
+    '  var seen = false;',
+    "  var source = new EventSource('events' + location.search);",
+    "  source.addEventListener('snapshot', function () { if (seen) location.reload(); seen = true; });",
+    "  source.addEventListener('change', function () { location.reload(); });",
+    '})();',
+    '</script>',
+    '</body>',
+    '</html>',
+    '',
+  ].join('\n');
+}
