@@ -3,6 +3,7 @@ import { execFileSync } from 'node:child_process';
 import { mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+// @ts-expect-error the finalize core is a standalone hook-safe JavaScript module
 import { evaluateFinalize } from '../../../scripts/lib/finalize-verdict.mjs';
 import { isDaemonRunning } from '../../features/rate-limit-wait/daemon.js';
 import {
