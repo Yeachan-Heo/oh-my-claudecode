@@ -49,7 +49,8 @@ const JSON_TEXT = JSON.stringify({ status: 'error', code: 503, detail: 'upstream
 describe('fts-store: engine', () => {
   it('the built better-sqlite3 has FTS5 compiled in', () => {
     const db = new Database(':memory:');
-    const options = db.pragma('compile_options').map((row) => (row as { compile_options: string }).compile_options);
+    const rows = db.pragma('compile_options') as Array<{ compile_options: string }>;
+    const options = rows.map((row) => row.compile_options);
     db.close();
     expect(options, 'better-sqlite3 is built without ENABLE_FTS5; run `npm rebuild better-sqlite3`').toContain('ENABLE_FTS5');
   });
