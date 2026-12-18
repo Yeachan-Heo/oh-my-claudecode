@@ -12,7 +12,7 @@
 // state lock and is atomic. Each stamp is a millisecond time that is strictly greater than every stamp already in the file,
 // so two events in the same millisecond keep their order. The decision reads the file only. Every failure lets the call through.
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { atomicWriteFileSync, withStateFileLockSync } from './atomic-write.mjs';
 import { bashWriteTargets, anyPathJudge } from './bash-write-targets.mjs';
 import { tokenizeBash, wordValue } from './shell-parse.mjs';
@@ -86,6 +86,38 @@ export function bashWriteRels(command, cwd) {
     rels.push(rel.split(sep).join('/'));
   }
   return rels;
+}
+
+/**
+ * The absolute paths that a write tool call (Write, Edit, MultiEdit, NotebookEdit) or a Bash command writes, whatever their place.
+ * The Bash targets the scanner cannot read to its end are not listed. Other tools write nothing and give no path.
+ */
+export function absoluteWriteTargets(toolName, data, cwd) {
+  if (typeof cwd !== 'string') return [];
+  if (toolName === 'Bash') {
+    const command = data?.tool_input?.command ?? data?.toolInput?.command;
+    if (typeof command !== 'string' || command.trim() === '') return [];
+    return bashWriteTargets(tokenizeBash(command), { cwd, judge: anyPathJudge }).filter((t) => !t.unread).map((t) => t.path);
+  }
+  const paths = [];
+  for (const input of [data?.tool_input, data?.toolInput]) {
+    if (input === null || typeof input !== 'object' || Array.isArray(input)) continue;
+    for (const field of WRITE_PATH_FIELDS) {
+      const value = input[field];
+      if (typeof value === 'string' && value.trim() !== '') paths.push(resolve(cwd, value));
+    }
+  }
+  return paths;
+}
+
+/**
+ * True for a path the hooks and omc tdd-guard alone change: a tdd-guard*.json file in the session state directory, or any file under
+ * <project>/.omc/tdd-guard. `stateDir` is the directory of the session state file (absolute).
+ */
+export function isTddStatePath(absolutePath, { stateDir, projectDir }) {
+  if (typeof stateDir === 'string' && dirname(absolutePath) === stateDir && /^tdd-guard.*\.json$/.test(basename(absolutePath))) return true;
+  const rel = relative(join(projectDir, '.omc', 'tdd-guard'), absolutePath);
+  return rel !== '' && rel !== '..' && !rel.startsWith('..' + sep) && !isAbsolute(rel);
 }
 
 // The rules of the guard: <project>/.omc/tdd-guard/rules.json, read by every decision. A field the file has replaces the default field of

@@ -35,7 +35,7 @@ import { denialMarker, denialStateFileName, isDenialSwitchOn, registerDenial } f
 import { JEV_POINTS } from './lib/jev-points.mjs';
 import { loadContextText } from './lib/context-text-loader.mjs';
 import { generatedFileMarker } from './lib/generated-file-guard.mjs';
-import { bashWriteRels, isGuardedSource, isTddSkill, readTddRules, readTddState, recordTddFields, relativeWritePath, TDD_STATE_FILE, TDD_STATE_NAME, tddGuardMode, tddModelOn, tddStateOn, tddWriteRefusal } from './lib/tdd-guard.mjs';
+import { absoluteWriteTargets, bashWriteRels, isGuardedSource, isTddSkill, isTddStatePath, readTddRules, readTddState, recordTddFields, relativeWritePath, TDD_STATE_FILE, TDD_STATE_NAME, tddGuardMode, tddModelOn, tddStateOn, tddWriteRefusal } from './lib/tdd-guard.mjs';
 
 // Inlined from src/config/models.ts — avoids a dist/ import so the hook works
 // before a build and stays consistent with the TypeScript source.
@@ -3194,6 +3194,22 @@ async function evaluateTddGuard(toolName, data, directory, stateDir) {
       const toolInput = data.toolInput || data.tool_input || {};
       if (isTddSkill(toolInput.skill || toolInput.skill_name || toolInput.skillName || toolInput.command)) recordTddFields(writePath, ['skillAt']);
       return null;
+    }
+    // Hardening (OMC_TDD_GUARD_HARDEN=1): the state and the rules change only by the hooks and by omc tdd-guard. Reading them stays allowed.
+    if (process.env.OMC_TDD_GUARD_HARDEN === '1' && (toolName === 'Bash' || PLAN_WRITE_TOOLS.has(toolName))) {
+      const guardCwd = typeof data.cwd === 'string' && data.cwd !== '' ? data.cwd : directory;
+      const stateDir = dirname(readPath);
+      const target = absoluteWriteTargets(toolName, data, guardCwd).find((path) => isTddStatePath(path, { stateDir, projectDir: directory }));
+      if (target !== undefined) {
+        return {
+          continue: true,
+          hookSpecificOutput: {
+            hookEventName: 'PreToolUse',
+            permissionDecision: 'deny',
+            permissionDecisionReason: `[TDD GUARD] tdd-guard state and rules are changed by hooks and by omc tdd-guard only: "${target.slice(0, 300)}" is refused. Reading it stays allowed.`,
+          },
+        };
+      }
     }
     if (toolName !== 'Bash' && !PLAN_WRITE_TOOLS.has(toolName)) return null;
     const cwd = typeof data.cwd === 'string' && data.cwd !== '' ? data.cwd : directory;
