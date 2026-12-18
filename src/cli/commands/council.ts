@@ -40,7 +40,14 @@ function fail(exitCode: number, message: string): CouncilStartResult {
   return { exitCode, message };
 }
 
+// Limits must be at least 1: a limit of 0 would never start a seat.
 function positiveInt(raw: string | undefined, fallback: number): number {
+  if (raw === undefined || raw.trim() === '') return fallback;
+  const parsed = Number(raw);
+  return Number.isInteger(parsed) && parsed >= 1 ? parsed : fallback;
+}
+
+function nonNegativeInt(raw: string | undefined, fallback: number): number {
   if (raw === undefined || raw.trim() === '') return fallback;
   const parsed = Number(raw);
   return Number.isInteger(parsed) && parsed >= 0 ? parsed : fallback;
@@ -106,7 +113,7 @@ export function startCouncilRun(options: CouncilStartOptions): CouncilStartResul
         claude: positiveInt(env.OMC_COUNCIL_MAX_PARALLEL_CLAUDE, providerDefault),
       },
     },
-    chairFallbackMax: positiveInt(env.OMC_COUNCIL_CHAIR_FALLBACK_MAX, 1),
+    chairFallbackMax: nonNegativeInt(env.OMC_COUNCIL_CHAIR_FALLBACK_MAX, 1),
     grounding: {
       quoteVerify: env.OMC_COUNCIL_QUOTE_VERIFY !== '0',
       requireGroundedApprove: env.OMC_COUNCIL_REQUIRE_GROUNDED_APPROVE === '1',

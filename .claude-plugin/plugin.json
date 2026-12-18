@@ -32,6 +32,7 @@
     "./skills/cancel/",
     "./skills/configure-notifications/",
     "./skills/correct/",
+    "./skills/council/",
     "./skills/create-formal-verification-skill/",
     "./skills/create-verification-skill/",
     "./skills/debug/",
