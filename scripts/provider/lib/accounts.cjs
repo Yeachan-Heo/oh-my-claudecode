@@ -180,6 +180,12 @@ function checkNow(now) {
   return now;
 }
 
+// The usage source of a choice: null, or a function of an account id that returns the rank of the account (lower goes first).
+function checkUsageSource(usageSource) {
+  if (usageSource !== null && typeof usageSource !== 'function') throw new AccountsError('bad_argument', 'usageSource must be a function or null');
+  return usageSource;
+}
+
 const journalRow = (at, fields) => ({
   t: new Date(at).toISOString(),
   session: null,
@@ -220,10 +226,11 @@ function nearestReset(profile, state, model, now) {
 const compare = (a, b) => (a === b ? 0 : a < b ? -1 : 1);
 
 // The free accounts in the order a new choice takes them, without `skip`. The preference list comes first: priority, and an
-// account over its own maxUsedPercent goes behind the others. Then the ranking mode: balanced takes the lowest usage,
+// account over its own maxUsedPercent goes behind the others. Then the usage source (usageSource(id), a number where lower
+// goes first; none means every account is 0). Then the ranking mode: balanced takes the lowest usage,
 // earliest-reset takes the earliest reset and then the lowest usage. Then the account whose last bench ended first, then
 // the list order. Accounts that never had a bench come after the ones that did.
-function rankFree(profile, state, { model, now, skip, avoid }) {
+function rankFree(profile, state, { model, now, skip, avoid, usageSource }) {
   const entries = new Map(accountsOf(profile).map((entry) => [entry.id, entry]));
   const byReset = profile.accountPool.ranking === 'earliest-reset';
   const rows = accountOrder(profile)
@@ -238,13 +245,14 @@ function rankFree(profile, state, { model, now, skip, avoid }) {
         index,
         over: over ? 1 : 0,
         priority: entry.priority ?? Infinity,
+        tier: usageSource ? usageSource(id) : 0,
         resetAt: usage && usage.resetAt !== null && usage.resetAt !== undefined ? usage.resetAt : Infinity,
         percent: percent ?? UNKNOWN_USED_PERCENT,
         benched: own(state.benchedUntil, id) ?? Infinity,
       };
     });
   rows.sort((x, y) =>
-    compare(x.over, y.over) || compare(x.priority, y.priority) || (byReset ? compare(x.resetAt, y.resetAt) : 0)
+    compare(x.over, y.over) || compare(x.priority, y.priority) || compare(x.tier, y.tier) || (byReset ? compare(x.resetAt, y.resetAt) : 0)
     || compare(x.percent, y.percent) || compare(x.benched, y.benched) || compare(x.index, y.index));
   return rows.map((row) => row.id);
 }
@@ -253,14 +261,14 @@ function rankFree(profile, state, { model, now, skip, avoid }) {
 // session moves on (reason pinned_benched) and returns to the pin after the reset. Without a pin the session keeps its
 // account while it is free (sticky); a session with no account, or with a benched one, takes the best ranked free account.
 // Accounts in `avoid` count as not free for this choice only (the caller saw them fail without a bench).
-function choose(profile, state, { session, model, now, avoid = [] }) {
+function choose(profile, state, { session, model, now, avoid = [], usageSource = null }) {
   const order = accountOrder(profile);
   const entry = session === null ? undefined : own(state.sessions, session);
   const current = entry?.account ?? null;
   const pinned = entry?.pin?.account ?? null;
   // An account that left the profile is never chosen, even when the session still points at it.
   const free = (id) => order.includes(id) && !avoid.includes(id) && blockOf(state, id, model, now) === null;
-  const firstFree = (skip) => rankFree(profile, state, { model, now, skip, avoid })[0] ?? null;
+  const firstFree = (skip) => rankFree(profile, state, { model, now, skip, avoid, usageSource })[0] ?? null;
   let account;
   let reason;
   if (pinned !== null) {
@@ -358,17 +366,18 @@ const exhaustedOf = (pick) => ({ ok: false, reason: 'exhausted', resetAt: pick.r
 // The account for a session. { ok: true, account, reason } or { ok: false, reason: 'exhausted', resetAt, account } where
 // account is the one whose bench ends first. A null session asks for the first free account and writes nothing. `avoid`
 // lists accounts that the caller has just seen fail without a bench; they are skipped for this choice only.
-function select(profile, env, { session, model = null, avoid = [], now = Date.now() } = {}) {
+function select(profile, env, { session, model = null, avoid = [], now = Date.now(), usageSource = null } = {}) {
   const name = session === null ? null : checkName(session, 'session');
   checkModel(model);
   checkNow(now);
+  checkUsageSource(usageSource);
   const skip = avoid.map((id) => checkAccount(profile, id));
   if (name === null) {
-    const pick = choose(profile, readState(accountsDir(profile, env)), { session: null, model, now, avoid: skip });
+    const pick = choose(profile, readState(accountsDir(profile, env)), { session: null, model, now, avoid: skip, usageSource });
     return pick.account === null ? exhaustedOf(pick) : { ok: true, account: pick.account, reason: pick.reason };
   }
   return transact(profile, env, now, (state, at) => {
-    const pick = choose(profile, state, { session: name, model, now: at, avoid: skip });
+    const pick = choose(profile, state, { session: name, model, now: at, avoid: skip, usageSource });
     if (pick.account === null) return { result: exhaustedOf(pick), rows: [] };
     const entry = ensureSession(state, name, at);
     const rows = [];
@@ -383,11 +392,12 @@ function select(profile, env, { session, model = null, avoid = [], now = Date.no
 
 // The account a selection would give now, as select does, but nothing is written (a session keeps its account only when
 // select writes it). Same result shape as select.
-function next(profile, env, { session = null, model = null, now = Date.now() } = {}) {
+function next(profile, env, { session = null, model = null, now = Date.now(), usageSource = null } = {}) {
   const name = session === null ? null : checkName(session, 'session');
   checkModel(model);
   checkNow(now);
-  const pick = choose(profile, readState(accountsDir(profile, env)), { session: name, model, now, avoid: [] });
+  checkUsageSource(usageSource);
+  const pick = choose(profile, readState(accountsDir(profile, env)), { session: name, model, now, avoid: [], usageSource });
   return pick.account === null ? exhaustedOf(pick) : { ok: true, account: pick.account, reason: pick.reason };
 }
 
