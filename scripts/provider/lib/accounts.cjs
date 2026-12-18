@@ -342,12 +342,13 @@ function select(profile, env, { session, model = null, avoid = [], now = Date.no
 }
 
 // The account a selection would give now, as select does, but nothing is written (a session keeps its account only when
-// select writes it). Same result shape as select.
-function next(profile, env, { session = null, model = null, now = Date.now() } = {}) {
+// select writes it). Same result shape as select. `avoid` lists accounts to skip for this answer only.
+function next(profile, env, { session = null, model = null, avoid = [], now = Date.now() } = {}) {
   const name = session === null ? null : checkName(session, 'session');
   checkModel(model);
   checkNow(now);
-  const pick = choose(profile, readState(accountsDir(profile, env)), { session: name, model, now, avoid: [] });
+  const skip = avoid.map((id) => checkAccount(profile, id));
+  const pick = choose(profile, readState(accountsDir(profile, env)), { session: name, model, now, avoid: skip });
   return pick.account === null ? exhaustedOf(pick) : { ok: true, account: pick.account, reason: pick.reason };
 }
 
