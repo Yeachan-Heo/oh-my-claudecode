@@ -62,6 +62,14 @@
       "class": "public"
     },
     {
+      "name": "OMC_CHANNEL_STREAM",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_CHANNEL_TYPING_INTERVAL_S",
+      "class": "internal"
+    },
+    {
       "name": "OMC_CLI_SKIP_PARSE",
       "class": "internal"
     },
@@ -620,6 +628,10 @@
     {
       "name": "OMC_SESSION_ID",
       "class": "internal"
+    },
+    {
+      "name": "OMC_SESSION_RESOURCES",
+      "class": "public"
     },
     {
       "name": "OMC_SESSION_START_CONTEXT_BUDGET",

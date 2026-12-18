@@ -1,0 +1,146 @@
+/**
+ * Channel stream, hook side. A turn leaves JSON rows for the reply daemon
+ * (src/notifications/channel-stream.ts), which draws the progress draft and
+ * sends the text blocks to the chat. Hooks only append rows here; the daemon
+ * does the sending. Everything is off unless OMC_CHANNEL_STREAM names a flag
+ * (progress, blocks, typing).
+ *
+ * Files: <project OMC root>/state/sessions/<id>/progress.jsonl, rotated to
+ * progress.jsonl.1 at 256 KB, one row at most 2 KB. The pointer
+ * <global OMC state root>/channel-stream/<id>.json names that progress file,
+ * the project and the pane, so the daemon finds a session it was never told of.
+ */
+import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+const DIST = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'dist');
+const { getOmcRoot } = await import(pathToFileURL(join(DIST, 'lib', 'worktree-paths.js')).href);
+const { getGlobalOmcStateRoot } = await import(pathToFileURL(join(DIST, 'utils', 'paths.js')).href);
+const { redactTokens } = await import(pathToFileURL(join(DIST, 'notifications', 'redact.js')).href);
+
+export const CHANNEL_STREAM_FLAGS = ['progress', 'blocks', 'typing'];
+export const PROGRESS_ROW_MAX_BYTES = 2048;
+export const PROGRESS_ROTATE_BYTES = 256 * 1024;
+
+const SESSION_ID = /^[A-Za-z0-9_-]{1,200}$/;
+const TOOL_ARG_MAX = 120;
+const TOOL_NAME_MAX = 64;
+const ERROR_MAX = 120;
+const TEXT_MAX = 1500;
+const FIELD_MAX = { tool: TOOL_NAME_MAX, arg: TOOL_ARG_MAX, text: TEXT_MAX, error: ERROR_MAX };
+const TARGET_KEYS = ['command', 'file_path', 'path', 'notebook_path', 'pattern', 'url', 'description'];
+const ROW_KINDS = new Map([
+  ['UserPromptSubmit', 'start'],
+  ['PostToolUse', 'tool'],
+  ['Stop', 'end'],
+  ['Interrupt', 'interrupt'],
+  ['StopFailure', 'error'],
+]);
+
+/** The channel stream flags named by OMC_CHANNEL_STREAM; unknown names are ignored. */
+export function channelStreamFlags(env = process.env) {
+  const flags = new Set();
+  for (const raw of String(env.OMC_CHANNEL_STREAM || '').split(',')) {
+    const flag = raw.trim();
+    if (CHANNEL_STREAM_FLAGS.includes(flag)) flags.add(flag);
+  }
+  return flags;
+}
+
+/** The first string that names what a tool call acts on, as the transcript reader picks it. */
+function toolTarget(input) {
+  if (typeof input === 'string') return input;
+  if (!input || typeof input !== 'object') return undefined;
+  for (const key of TARGET_KEYS) if (typeof input[key] === 'string') return input[key];
+  return undefined;
+}
+
+/** The fields a row keeps for each kind, before redaction and the length cuts. */
+function fieldsFor(kind, data) {
+  if (kind === 'tool') return { tool: data.tool_name ?? data.toolName, arg: toolTarget(data.tool_input ?? data.toolInput) };
+  if (kind === 'end') return { text: data.last_assistant_message };
+  if (kind === 'error') return { error: data.error };
+  return {};
+}
+
+/** A row as one JSON object: redacted, cut per field, and shortened until it fits PROGRESS_ROW_MAX_BYTES. */
+function buildRow(kind, data) {
+  const row = { ts: new Date().toISOString(), kind };
+  for (const [key, value] of Object.entries(fieldsFor(kind, data))) {
+    if (typeof value !== 'string' || value === '') continue;
+    const masked = Array.from(redactTokens(value));
+    row[key] = masked.slice(0, FIELD_MAX[key]).join('');
+    if (masked.length > FIELD_MAX[key]) row.cut = true;
+  }
+  while (Buffer.byteLength(JSON.stringify(row), 'utf8') > PROGRESS_ROW_MAX_BYTES && typeof row.text === 'string') {
+    const chars = Array.from(row.text);
+    if (chars.length === 0) break;
+    row.text = chars.slice(0, Math.max(0, chars.length - 100)).join('');
+    row.cut = true;
+  }
+  return row;
+}
+
+/** Appends one row; rotates the file first when it has reached the size limit. */
+function appendRow(progressPath, row) {
+  mkdirSync(dirname(progressPath), { recursive: true, mode: 0o700 });
+  if (existsSync(progressPath) && statSync(progressPath).size >= PROGRESS_ROTATE_BYTES) {
+    renameSync(progressPath, `${progressPath}.1`);
+  }
+  appendFileSync(progressPath, `${JSON.stringify(row)}\n`, { mode: 0o600 });
+}
+
+/** Writes the pointer through a temporary file, so the daemon never reads half of it. */
+function writePointer(pointerPath, pointer) {
+  mkdirSync(dirname(pointerPath), { recursive: true, mode: 0o700 });
+  const tmp = `${pointerPath}.${process.pid}.tmp`;
+  writeFileSync(tmp, JSON.stringify(pointer), { mode: 0o600 });
+  renameSync(tmp, pointerPath);
+}
+
+/** The pointer a turn left, or null when there is none. */
+function readPointer(pointerPath) {
+  try {
+    return JSON.parse(readFileSync(pointerPath, 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+/** The pane that the replies to the chat go to: a tmux pane id, or nothing outside tmux. */
+function currentPane(env) {
+  const pane = env.TMUX_PANE;
+  return pane && /^%\d+$/.test(pane) ? pane : null;
+}
+
+/**
+ * Records one hook event for the channel stream. `event` is the hook event name
+ * (UserPromptSubmit, PostToolUse, Stop, Interrupt, StopFailure); other events
+ * and a session id that is not a plain identifier record nothing.
+ * Returns true when a row was written.
+ */
+export function recordChannelStreamRow(event, data, directory, env = process.env) {
+  const kind = ROW_KINDS.get(event);
+  if (!kind || channelStreamFlags(env).size === 0) return false;
+  const sessionId = data?.session_id ?? data?.sessionId;
+  if (typeof sessionId !== 'string' || !SESSION_ID.test(sessionId)) return false;
+
+  const progressPath = join(getOmcRoot(directory), 'state', 'sessions', sessionId, 'progress.jsonl');
+  const row = buildRow(kind, data);
+  appendRow(progressPath, row);
+
+  // The turn keeps the start time of its start row; the daemon removes the pointer only while that time is still its own.
+  const pointerPath = join(getGlobalOmcStateRoot(), 'channel-stream', `${sessionId}.json`);
+  const turnStartedAt = kind === 'start' ? row.ts : (readPointer(pointerPath)?.turnStartedAt ?? row.ts);
+  writePointer(pointerPath, {
+    sessionId,
+    projectPath: directory,
+    progressPath,
+    tmuxPaneId: currentPane(env),
+    transcriptPath: typeof data.transcript_path === 'string' ? data.transcript_path : null,
+    turnStartedAt,
+    updatedAt: row.ts,
+  });
+  return true;
+}
