@@ -23,7 +23,7 @@
 import { isAbsolute, join, dirname } from 'path';
 import { fileURLToPath, pathToFileURL } from 'url';
 import { readStdin } from './lib/stdin.mjs';
-import { loadContextText } from './lib/context-text-loader.mjs';
+import { loadContextText, loadEnvelope } from './lib/context-text-loader.mjs';
 import { directoryContextFor } from './post-tool-directory-context-injector.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -64,6 +64,9 @@ async function rulesContextFor({ toolName, filePath, sessionId, cwd }, maxChars)
   // even when cwd points to a parent repository.
   const hook = createRulesInjectorHook(cwd);
   const sanitize = await loadContextText();
+  // Opt-in untrusted-data envelope (OMC_UNTRUSTED_ENVELOPE=1 or true): the whole rules text is framed after it is cleaned.
+  // The frame is part of what measure returns, so the packing budget counts it.
+  const envelope = await loadEnvelope();
   function ruleNames() {
     if (typeof hook.getRulesForFile !== 'function') return [];
     try {
@@ -84,13 +87,15 @@ async function rulesContextFor({ toolName, filePath, sessionId, cwd }, maxChars)
   const identifiers = () => escapedNames ??= [...new Set(ruleNames())]
     .filter(name => sanitize.escapeIdentifier(name) !== name);
   const render = text => {
-    if (!sanitize || !text) return text;
-    return sanitize.cleanTextBlockKeeping(text, identifiers());
+    if (!text || (!sanitize && !envelope)) return text;
+    const cleaned = sanitize ? sanitize.cleanTextBlockKeeping(text, identifiers()) : text;
+    return envelope ? envelope.untrustedEnvelopeAround(cleaned, 'file-content') : cleaned;
   };
   const measure = text => {
-    if (!sanitize || !text) return text.length;
-    // Plain ASCII cleaning preserves length except for structure markers.
-    if (!identifiers().length && !/[<\u0080-\uFFFF]/.test(text)) return text.length;
+    if (!sanitize && !envelope) return text.length;
+    if (!text) return text.length;
+    // Plain ASCII cleaning preserves length except for structure markers. The frame adds length, so it is measured as well.
+    if (!envelope && !identifiers().length && !/[<\u0080-\uFFFF]/.test(text)) return text.length;
     return render(text).length;
   };
   let commit;
