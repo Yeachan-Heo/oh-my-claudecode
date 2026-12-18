@@ -1,10 +1,12 @@
 /**
  * `omc ralph loop "<task>"` — iterate ralph with a fresh context per session.
  *
- * Each iteration runs a worker session (the ralph skill under the AFK
- * permission profile). The loop state lives in files under
- * `.omc/ralph-loop/<loop-id>/`. The layout follows goose's ralph-loop tutorial
- * (goose/documentation/docs/tutorials/ralph-loop.md, Apache-2.0).
+ * Each iteration runs two headless sessions: a worker (the ralph skill under
+ * the AFK permission profile), then a read-only reviewer. The loop state lives
+ * in files under `.omc/ralph-loop/<loop-id>/`. The layout follows goose's
+ * ralph-loop tutorial (goose/documentation/docs/tutorials/ralph-loop.md,
+ * Apache-2.0). The SHIP gate is an addition: a SHIP ends the loop only when
+ * `omc ralph verify` passes for the iteration's session.
  *
  * Exit codes: 0 a SHIP the gate verified, 1 iteration limit or a failed
  * session, 2 the worker wrote RALPH-BLOCKED.md.
@@ -18,14 +20,32 @@ import type { Command } from 'commander';
 import { atomicWriteJsonSync } from '../../lib/atomic-write.js';
 import { getOmcRoot, getSessionStateDir } from '../../lib/worktree-paths.js';
 import { FEEDBACK_BASELINE_FILENAME } from '../../hooks/ralph/feedback-baseline.js';
-import { PRD_FILENAME } from '../../hooks/ralph/prd.js';
+import { getSessionPrdPath, PRD_FILENAME, readPrdFromPath, type PRD } from '../../hooks/ralph/prd.js';
 
 export const RALPH_LOOP_DEFAULT_MAX_ITERATIONS = 10;
 /** Hard ceiling on iterations, whatever --max-iterations asks for. */
 export const RALPH_LOOP_MAX_ITERATIONS = 20;
 export const RALPH_BLOCKED_FILENAME = 'RALPH-BLOCKED.md';
+/** Reviewer notes handed to the next worker are capped at this many bytes. */
+const FEEDBACK_NOTE_MAX_BYTES = 2048;
 /** Headroom for the stdout of one session; a worker transcript can be long. */
 const SESSION_MAX_BUFFER_BYTES = 64 * 1024 * 1024;
+/**
+ * `--allowedTools` only approves tools without a prompt; it does not limit
+ * which tools exist. The reviewer is limited by `--tools` and `--disallowedTools`.
+ */
+const REVIEWER_TOOLS = 'Read,Glob,Grep,Bash';
+const REVIEWER_DISALLOWED_TOOLS = 'Write,Edit,NotebookEdit,mcp__*';
+const REVIEWER_ALLOWED_TOOLS = 'Bash(git diff:*),Bash(git status:*),Bash(git log:*)';
+const VERDICT_LINE = /^\s*VERDICT:\s*(SHIP|REVISE)\s*$/;
+
+type Verdict = 'SHIP' | 'REVISE';
+
+export interface ReviewJudgment {
+  verdict: Verdict;
+  /** The reviewer's output without the verdict line, or the reason a verdict was missing. */
+  notes: string;
+}
 
 /**
  * The ralph-specific pieces the loop drives. Passed in by the command
@@ -45,6 +65,7 @@ export interface RalphLoopDeps {
 interface LoopOptions {
   maxIterations: string;
   workerModel?: string;
+  reviewerModel?: string;
   claude: string;
   yes?: boolean;
 }
@@ -53,6 +74,7 @@ interface LoopState {
   loopId: string;
   maxIterations: number;
   workerModel: string | null;
+  reviewerModel: string | null;
   iterations: string[];
 }
 
@@ -64,10 +86,11 @@ interface SessionRun {
 export function ralphLoopCommand(cmd: Command, deps: RalphLoopDeps): Command {
   return cmd
     .command('loop')
-    .description('Iterate ralph in fresh headless sessions, one worker per iteration')
+    .description('Iterate ralph in fresh headless sessions: a worker, then a read-only reviewer; SHIP ends the loop only after omc ralph verify passes')
     .argument('<task>', 'task description handed to every worker session')
     .option('--max-iterations <n>', `iteration limit, from 1 to ${RALPH_LOOP_MAX_ITERATIONS}`, String(RALPH_LOOP_DEFAULT_MAX_ITERATIONS))
     .option('--worker-model <model>', 'model for worker sessions (env OMC_RALPH_WORKER_MODEL)')
+    .option('--reviewer-model <model>', 'model for reviewer sessions')
     .option('--claude <bin>', 'Claude Code CLI binary to spawn for each session', 'claude')
     .option('--yes', 'confirm the session count when there is no TTY')
     .action(async (task: string, options: LoopOptions) => {
@@ -86,6 +109,7 @@ async function runRalphLoop(task: string, options: LoopOptions, deps: RalphLoopD
     return 1;
   }
   const workerModel = nonEmpty(options.workerModel) ?? nonEmpty(process.env.OMC_RALPH_WORKER_MODEL);
+  const reviewerModel = nonEmpty(options.reviewerModel);
 
   let materialized: ReturnType<RalphLoopDeps['prepareSkill']>;
   try {
@@ -101,7 +125,8 @@ async function runRalphLoop(task: string, options: LoopOptions, deps: RalphLoopD
   mkdirSync(loopDir, { recursive: true });
   writeFileSync(join(loopDir, 'task.md'), `${task.trim()}\n`, 'utf8');
   const blockedPath = join(loopDir, RALPH_BLOCKED_FILENAME);
-  const state: LoopState = { loopId, maxIterations, workerModel: workerModel ?? null, iterations: [] };
+  const state: LoopState = { loopId, maxIterations, workerModel: workerModel ?? null, reviewerModel: reviewerModel ?? null, iterations: [] };
+  let feedback = '';
   let previousSession: string | null = null;
 
   for (let iteration = 1; iteration <= maxIterations; iteration += 1) {
@@ -114,11 +139,11 @@ async function runRalphLoop(task: string, options: LoopOptions, deps: RalphLoopD
 
     const worker = runSession(
       options.claude,
-      [...deps.workerArgv(workerPrompt(task, blockedPath), sessionId), ...modelArgs(workerModel)],
+      [...deps.workerArgv(workerPrompt(task, feedback, blockedPath), sessionId), ...modelArgs(workerModel)],
       directory,
       // The worker's own `omc ralph verify` runs no PRD-declared commands: the
-      // session can edit the PRD with its file tools, so the gate is run by the
-      // loop after SHIP, not by the worker.
+      // session can edit the PRD with its file tools, so the loop runs the gate
+      // itself after a SHIP.
       { ...process.env, OMC_SESSION_ID: sessionId, [deps.feedbackEnv]: '[]' },
     );
     writeFileSync(join(loopDir, 'work-summary.txt'), worker.stdout, 'utf8');
@@ -130,6 +155,35 @@ async function runRalphLoop(task: string, options: LoopOptions, deps: RalphLoopD
       console.error(`omc ralph loop: the worker session failed in iteration ${iteration}: ${worker.failure}`);
       return 1;
     }
+
+    const reviewerId = randomUUID();
+    const review = runSession(
+      options.claude,
+      [...reviewerArgv(reviewPrompt(task, readSessionPrd(directory, sessionId)), reviewerId), ...modelArgs(reviewerModel)],
+      directory,
+      { ...process.env, OMC_SESSION_ID: reviewerId },
+    );
+    if (review.failure !== undefined) {
+      console.error(`omc ralph loop: the reviewer session failed in iteration ${iteration}: ${review.failure}`);
+      return 1;
+    }
+    writeFileSync(join(loopDir, 'review-result.txt'), review.stdout, 'utf8');
+
+    const judged = parseReviewVerdict(review.stdout);
+    let verdict = judged.verdict;
+    let notes = judged.notes;
+    if (verdict === 'SHIP') {
+      const gate = captureConsole(() => deps.verify(sessionId, directory));
+      if (gate.value === 0) {
+        console.log(`omc ralph loop: SHIP verified by omc ralph verify in iteration ${iteration}`);
+        return 0;
+      }
+      verdict = 'REVISE';
+      notes = `SHIP refused: omc ralph verify exited ${gate.value}.\n${gate.output}`.trim();
+    }
+    feedback = notes;
+    writeFileSync(join(loopDir, 'review-feedback.txt'), `${notes}\n`, 'utf8');
+    console.log(`omc ralph loop: iteration ${iteration} ended with ${verdict}`);
     previousSession = sessionId;
   }
   console.error(`omc ralph loop: no verified SHIP within ${maxIterations} iteration(s)`);
@@ -164,6 +218,40 @@ function copyWithoutOverwrite(source: string, target: string): void {
   }
 }
 
+/**
+ * Reads the last VERDICT line of a reviewer's output; the other lines are the
+ * notes. Output without a VERDICT line is REVISE, so a silent reviewer never
+ * ends the loop.
+ */
+export function parseReviewVerdict(output: string): ReviewJudgment {
+  const lines = output.split(/\r?\n/);
+  for (let index = lines.length - 1; index >= 0; index -= 1) {
+    const match = VERDICT_LINE.exec(lines[index] ?? '');
+    if (match) {
+      return { verdict: match[1] as Verdict, notes: lines.filter((_, i) => i !== index).join('\n').trim() };
+    }
+  }
+  return { verdict: 'REVISE', notes: `The reviewer printed no VERDICT line.\n${output.trim()}`.trim() };
+}
+
+/** Runs `run` and returns what it printed to console.log or console.error, for the gate report. */
+function captureConsole<T>(run: () => T): { value: T; output: string } {
+  const lines: string[] = [];
+  const originalLog = console.log;
+  const originalError = console.error;
+  const collect = (...args: unknown[]): void => {
+    lines.push(args.map(String).join(' '));
+  };
+  console.log = collect;
+  console.error = collect;
+  try {
+    return { value: run(), output: lines.join('\n') };
+  } finally {
+    console.log = originalLog;
+    console.error = originalError;
+  }
+}
+
 function parseMaxIterations(raw: string): number | null {
   if (!/^\d+$/.test(raw)) return null;
   const value = Number(raw);
@@ -179,8 +267,48 @@ function modelArgs(model: string | undefined): string[] {
   return model ? ['--model', model] : [];
 }
 
-function workerPrompt(task: string, blockedPath: string): string {
-  return [task.trim(), `If you cannot finish without a human decision, write the reason to ${blockedPath} and stop.`].join('\n\n');
+function workerPrompt(task: string, feedback: string, blockedPath: string): string {
+  const parts = [task.trim(), `If you cannot finish without a human decision, write the reason to ${blockedPath} and stop.`];
+  if (feedback !== '') parts.push(`Notes from the reviewer of the previous iteration; address them:\n${capBytes(feedback, FEEDBACK_NOTE_MAX_BYTES)}`);
+  return parts.join('\n\n');
+}
+
+function capBytes(text: string, maxBytes: number): string {
+  const bytes = Buffer.from(text, 'utf8');
+  if (bytes.length <= maxBytes) return text;
+  // Cutting inside a multi-byte character leaves U+FFFD at the end; drop it.
+  return bytes.subarray(0, maxBytes).toString('utf8').replace(/\uFFFD$/u, '');
+}
+
+function readSessionPrd(directory: string, sessionId: string): PRD | null {
+  return readPrdFromPath(getSessionPrdPath(directory, sessionId)).prd ?? null;
+}
+
+function reviewPrompt(task: string, prd: PRD | null): string {
+  const criteria = prd
+    ? prd.userStories.flatMap((story) => [`- ${story.id} ${story.title}`, ...story.acceptanceCriteria.map((criterion) => `  - ${criterion}`)])
+    : ['- no PRD was found for this iteration; judge the work against the task'];
+  return [
+    'You review one iteration of a ralph loop. You have read-only access: do not edit, create or delete files, and do not run commands that change state.',
+    'Check the work against the task and the acceptance criteria. Use git status, git diff and git log, and read files as needed.',
+    'Print concrete notes first, one problem per line. End with exactly one line: `VERDICT: SHIP` when every criterion holds, otherwise `VERDICT: REVISE`.',
+    '',
+    `Task: ${task.trim()}`,
+    '',
+    'Acceptance criteria:',
+    ...criteria,
+  ].join('\n');
+}
+
+function reviewerArgv(prompt: string, sessionId: string): string[] {
+  return [
+    '-p', prompt,
+    '--session-id', sessionId,
+    '--tools', REVIEWER_TOOLS,
+    '--disallowedTools', REVIEWER_DISALLOWED_TOOLS,
+    '--allowedTools', REVIEWER_ALLOWED_TOOLS,
+    '--setting-sources', 'project,local',
+  ];
 }
 
 function runSession(bin: string, args: string[], directory: string, env: NodeJS.ProcessEnv): SessionRun {
