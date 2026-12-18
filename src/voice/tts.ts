@@ -167,6 +167,15 @@ export function speak(text: string, options: TtsOptions = {}): number | null {
   return child.pid;
 }
 
+/** Human-readable engine command for `omc voice status`; `none` when no engine is available. */
+export function describeEngine(env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform): string {
+  try {
+    return resolveEngine(env, platform, "", false).template.join(" ");
+  } catch {
+    return "none (set OMC_VOICE_TTS_CMD)";
+  }
+}
+
 /** Renders the text to a WAV file with the engine and resolves when the file exists. */
 export function synthesizeToFile(text: string, wavPath: string, options: TtsOptions = {}): Promise<void> {
   if (text.trim() === "") return Promise.reject(new Error("nothing to synthesize: the text is empty"));
