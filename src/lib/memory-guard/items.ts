@@ -3,10 +3,16 @@
  * (note:<timestamp>) and user directives (directive:<timestamp>).
  */
 
+import { randomUUID } from 'crypto';
 import type { CustomNote, ProjectMemory, UserDirective } from '../../hooks/project-memory/types.js';
 import type { WriteCandidate, WriteInput } from './verdict.js';
 
 export type MemoryItem = CustomNote | UserDirective;
+
+/** A request id for a wiki lifecycle operation the guard runs itself. */
+export function newRequestId(): string {
+  return `memory-guard-${randomUUID()}`;
+}
 
 export function wikiIdOf(filename: string): string {
   return `wiki:${filename.replace(/\.md$/, '')}`;
@@ -74,6 +80,24 @@ export function markConflict(memory: ProjectMemory, a: string, b: string): void 
   if (!entry) return;
   entry.item.conflicted = true;
   entry.item.conflict_with = [...new Set([...(entry.item.conflict_with ?? []), b])];
+}
+
+/** The body of a wiki page as it was written: without the heading that createPage adds. */
+export function wikiBody(content: string): string {
+  return content.replace(/^\n# [^\n]*\n\n/, '').replace(/\n$/, '');
+}
+
+/** Clear the conflict of the item `a` with `b`. The item is no longer flagged when no other conflict is left. */
+export function unmarkConflict(memory: ProjectMemory, a: string, b: string): void {
+  const entry = memoryItemsOf(memory).find(candidate => candidate.id === a);
+  if (!entry) return;
+  const remaining = (entry.item.conflict_with ?? []).filter(id => id !== b);
+  if (remaining.length > 0) {
+    entry.item.conflict_with = remaining;
+  } else {
+    delete entry.item.conflict_with;
+    delete entry.item.conflicted;
+  }
 }
 
 /** Remove a note or directive from the memory. */

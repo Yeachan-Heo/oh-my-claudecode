@@ -4,7 +4,6 @@
  * replaced (newest_wins). Every entry point returns null when the guard is off.
  */
 
-import { randomUUID } from 'crypto';
 import { historyEnabled } from '../../hooks/wiki/history.js';
 import { readPage, updateIndexUnsafe, withWikiLock, writePageUnsafe } from '../../hooks/wiki/storage.js';
 import { runWikiLifecycle } from '../../hooks/wiki/lifecycle.js';
@@ -12,6 +11,7 @@ import { loadProjectMemory, saveProjectMemory, withProjectMemoryLock } from '../
 import type { ProjectMemory } from '../../hooks/project-memory/types.js';
 import { judgeWrite, type WriteInput, type WriteJudgement } from './verdict.js';
 import { gatherCandidates } from './candidates.js';
+import { isAllowedPair } from './conflicts.js';
 import { conflictPolicy, memoryGuardEnabled, type ConflictPolicy } from './config.js';
 import {
   findMemoryItem,
@@ -19,6 +19,7 @@ import {
   isWikiId,
   markConflict,
   memoryItemsOf,
+  newRequestId,
   removeMemoryItem,
   wikiFilenameOf,
   wikiIdOf,
@@ -42,7 +43,9 @@ export async function judgeMemoryWrite(
 ): Promise<GuardDecision | null> {
   if (!memoryGuardEnabled()) return null;
   const policy = conflictPolicy();
-  const judgement = judgeWrite(input, await gatherCandidates(root, input, memory, exclude));
+  const candidates = (await gatherCandidates(root, input, memory, exclude))
+    .filter(candidate => !isAllowedPair(root, input.text, candidate.text));
+  const judgement = judgeWrite(input, candidates);
   if (input.kind !== 'notepad' && policy === 'newest_wins' && judgement.verdict === 'conflict'
     && judgement.with.some(isWikiId) && !historyEnabled()) {
     throw new Error('OMC_MEMORY_CONFLICT_POLICY=newest_wins replaces a wiki page only with OMC_WIKI_HISTORY=1');
@@ -69,10 +72,6 @@ export function flagWikiPage(root: string, filename: string, others: string[]): 
     }, { op: 'conflict' });
     updateIndexUnsafe(root);
   });
-}
-
-function newRequestId(): string {
-  return `memory-guard-${randomUUID()}`;
 }
 
 function revisionOf(root: string, id: string): number {

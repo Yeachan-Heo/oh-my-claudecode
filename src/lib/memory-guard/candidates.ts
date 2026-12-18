@@ -8,7 +8,7 @@ import { memoryIndexEnabled, searchMemoryWiki } from '../../hooks/wiki/memory-in
 import { loadProjectMemory } from '../../hooks/project-memory/storage.js';
 import type { ProjectMemory } from '../../hooks/project-memory/types.js';
 import { CANDIDATE_LIMIT, type WriteCandidate, type WriteInput } from './verdict.js';
-import { candidateOf, memoryItemsOf, wikiIdOf } from './items.js';
+import { candidateOf, memoryItemsOf, wikiBody, wikiIdOf } from './items.js';
 
 /** Active wiki pages of the project, read from disk. */
 export function wikiCandidates(root: string): WriteCandidate[] {
@@ -18,7 +18,7 @@ export function wikiCandidates(root: string): WriteCandidate[] {
       id: wikiIdOf(page.filename),
       kind: 'wiki' as const,
       title: page.frontmatter.title,
-      text: page.content,
+      text: wikiBody(page.content),
       tags: page.frontmatter.tags,
       category: page.frontmatter.category,
     }));
@@ -40,7 +40,7 @@ async function indexedWikiCandidates(root: string, input: WriteInput): Promise<W
     id: doc.id,
     kind: 'wiki' as const,
     title: doc.title,
-    text: doc.content,
+    text: wikiBody(doc.content),
     tags: doc.tags,
     category: doc.category,
   }));
