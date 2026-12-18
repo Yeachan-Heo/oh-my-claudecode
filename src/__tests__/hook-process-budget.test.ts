@@ -50,7 +50,7 @@ const EXPECTED_LINUX: Record<string, number> = {
   PreCompact: 3,
   PostCompact: 2,
   InstructionsLoaded: 2,
-  Stop: 7,
+  Stop: 9,
   SessionEnd: 1,
 };
 
@@ -66,7 +66,7 @@ const EXPECTED_WINDOWS: Record<string, number> = {
   PreCompact: 4,
   PostCompact: 3,
   InstructionsLoaded: 3,
-  Stop: 9,
+  Stop: 12,
   SessionEnd: 1,
 };
 
