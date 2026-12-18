@@ -1,14 +1,19 @@
 /**
  * document_read: reads the text of a document file without unpacking it to disk, one page at a time. The tool is in the
- * opt-in group `document`.
+ * opt-in group `document`. The read runs in the tool worker, with a time limit: a conversion by LibreOffice has its own
+ * limit inside it.
  */
 
 import { z } from 'zod';
 import { singleErrorBlock } from '../agents/prompt-helpers.js';
-import { DOCUMENT_EXTENSIONS, documentKindOf, readDocumentUnits } from './document/extract.js';
-import { pageOf } from './document/paginate.js';
+import { DOCUMENT_EXTENSIONS, documentKindOf } from './document/extract.js';
+import { readDocumentPage } from './document/read-page.js';
+import { runInWorker } from './run-in-worker.js';
 import { resolveToolFile, frameUntrusted } from './tool-output.js';
 import type { ToolDefinition } from './types.js';
+
+/** The time one read may take in the worker: the parts are inflated and parsed, and a legacy file is converted first. */
+const DOCUMENT_TIMEOUT_MS = 180_000;
 
 export const documentReadTool: ToolDefinition<{
   path: z.ZodString;
@@ -30,13 +35,16 @@ export const documentReadTool: ToolDefinition<{
       if (!kind) {
         return singleErrorBlock(`Unsupported document format: ${args.path}. Supported: ${DOCUMENT_EXTENSIONS}`);
       }
-      const doc = await readDocumentUnits(resolveToolFile(args.path, { insideProject: false }), kind);
-      const page = pageOf(doc, args.offset ?? 0, args.limit);
-      const footer = [
-        page.to > page.from ? `[units ${page.from + 1}-${page.to} of ${page.count}]` : '',
-        page.to < page.count ? `next_offset: ${page.to}` : '',
-      ].filter((line) => line !== '');
-      const text = [page.text, ...footer].filter((block) => block !== '').join('\n\n');
+      const text = (await runInWorker(
+        'document',
+        {
+          path: resolveToolFile(args.path, { insideProject: false }),
+          kind,
+          offset: args.offset ?? 0,
+          limit: args.limit,
+        },
+        DOCUMENT_TIMEOUT_MS,
+      )) as string;
       const framed = frameUntrusted(text, { tool: 'document_read', source: args.path });
       return { content: [{ type: 'text' as const, text: framed }] };
     } catch (error) {

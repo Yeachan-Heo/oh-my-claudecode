@@ -5,6 +5,7 @@
  */
 import { gunzipSync, inflateRawSync } from 'zlib';
 import { parentPort, workerData } from 'worker_threads';
+import { readDocumentPage, type DocumentPageRequest } from '../document/read-page.js';
 import { hardenWindowsExeSearch } from '../../utils/windows-search.js';
 
 hardenWindowsExeSearch();
@@ -32,15 +33,22 @@ const TASKS: Record<string, Task> = {
     }
     return null;
   },
+  // Reads one page of a document file (see document/read-page.ts). Resolves to the page text.
+  document: (payload) => readDocumentPage(payload as DocumentPageRequest),
 };
 
 const { task, payload } = workerData as { task: string; payload: unknown };
 
-try {
-  if (!Object.prototype.hasOwnProperty.call(TASKS, task)) {
-    throw new Error(`Unknown tool task: ${task}`);
+// A task may return a promise, which is awaited before its value is posted.
+async function run(): Promise<void> {
+  try {
+    if (!Object.prototype.hasOwnProperty.call(TASKS, task)) {
+      throw new Error(`Unknown tool task: ${task}`);
+    }
+    parentPort?.postMessage({ ok: true, value: await TASKS[task](payload) });
+  } catch (error) {
+    parentPort?.postMessage({ ok: false, error: error instanceof Error ? error.message : String(error) });
   }
-  parentPort?.postMessage({ ok: true, value: TASKS[task](payload) });
-} catch (error) {
-  parentPort?.postMessage({ ok: false, error: error instanceof Error ? error.message : String(error) });
 }
+
+void run();
