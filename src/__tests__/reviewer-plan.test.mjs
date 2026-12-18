@@ -167,6 +167,134 @@ describe('reviewer-plan plan', () => {
   });
 });
 
+describe('reviewer-plan domain evidence', () => {
+  const DAN_EMAIL = 'dan@example.test';
+  const BOT_EMAIL = 'dependabot@users.noreply.example.test';
+  const AUTHORS = {
+    ala: ['Ala', 'ala@example.test'],
+    bob: ['Bob', BOB_EMAIL],
+    cyd: ['Cyd', 'cyd@example.test'],
+    dan: ['Dan', DAN_EMAIL],
+    eve: ['Eve', 'eve@example.test'],
+    bot: ['dependabot[bot]', BOT_EMAIL],
+  };
+  const domainIdentityPath = join(tmp, 'domain-identity.json');
+  writeFileSync(
+    domainIdentityPath,
+    JSON.stringify({
+      'ala@example.test': 'ala',
+      [BOB_EMAIL]: 'bob',
+      'cyd@example.test': 'cyd',
+      [DAN_EMAIL]: 'dan',
+      [BOT_EMAIL]: 'dependabot[bot]',
+    }),
+  );
+  const domainFilesPath = join(tmp, 'domain-files.txt');
+  writeFileSync(domainFilesPath, 'src/slash/a.ts\nsrc/slash/b.ts\n');
+
+  let repo;
+  let base;
+  beforeAll(() => {
+    // Dan is the checkout's user.email, so he must never be recommended.
+    repo = join(tmp, 'domain');
+    mkdirSync(join(repo, 'src', 'slash'), { recursive: true });
+    mkdirSync(join(repo, 'src', 'auth'), { recursive: true });
+    execFileSync('git', ['init', '-q', '-b', 'main', repo]);
+    gitIn(repo, ['config', 'user.email', DAN_EMAIL]);
+    gitIn(repo, ['config', 'user.name', 'Dan']);
+    const write = (file, text) => writeFileSync(join(repo, file), text);
+    const commit = (who, message, files) => {
+      const [name, email] = AUTHORS[who];
+      const env = { ...process.env, GIT_AUTHOR_NAME: name, GIT_COMMITTER_NAME: name, GIT_AUTHOR_EMAIL: email, GIT_COMMITTER_EMAIL: email };
+      execFileSync('git', ['-C', repo, 'add', '--', ...files], { env });
+      execFileSync('git', ['-C', repo, '-c', 'commit.gpgsign=false', 'commit', '-q', '-m', message], { env });
+    };
+    // Ala: 5 commits, all in b.ts.
+    write('src/slash/b.ts', 'b0\n');
+    commit('ala', 'ala 1', ['src/slash/b.ts']);
+    for (let i = 1; i <= 4; i += 1) {
+      write('src/slash/b.ts', `b${i}\n`);
+      commit('ala', `ala ${i + 1}`, ['src/slash/b.ts']);
+    }
+    // A bot: 9 commits in b.ts.
+    for (let i = 0; i < 9; i += 1) {
+      write('src/slash/b.ts', `bot${i}\n`);
+      commit('bot', `bot ${i}`, ['src/slash/b.ts']);
+    }
+    // Bob: 3 commits in a.ts, writing lines 1 to 9.
+    write('src/slash/a.ts', Array.from({ length: 9 }, (_, i) => `a${i + 1}`).join('\n') + '\n');
+    commit('bob', 'bob 1', ['src/slash/a.ts']);
+    for (const [line, text] of [[1, 'x1'], [2, 'x2']]) {
+      const lines = readFileSync(join(repo, 'src/slash/a.ts'), 'utf8').split('\n');
+      lines[line - 1] = text;
+      write('src/slash/a.ts', lines.join('\n'));
+      commit('bob', `bob ${line + 1}`, ['src/slash/a.ts']);
+    }
+    // Cyd: 1 commit in a.ts, writing lines 10 to 20.
+    write('src/slash/a.ts', `${readFileSync(join(repo, 'src/slash/a.ts'), 'utf8')}${Array.from({ length: 11 }, (_, i) => `c${i + 10}`).join('\n')}\n`);
+    commit('cyd', 'cyd 1', ['src/slash/a.ts']);
+    // Dan: 4 commits in a.ts, lines 3 to 6 only.
+    for (let i = 0; i < 4; i += 1) {
+      const lines = readFileSync(join(repo, 'src/slash/a.ts'), 'utf8').split('\n');
+      lines[2 + i] = `d${i}`;
+      write('src/slash/a.ts', lines.join('\n'));
+      commit('dan', `dan ${i}`, ['src/slash/a.ts']);
+    }
+    write('src/auth/c.ts', 'export const c = 1;\n');
+    commit('eve', 'eve auth', ['src/auth/c.ts']);
+    base = gitIn(repo, ['rev-parse', 'HEAD']);
+    // The branch changes lines 12 to 14 of a.ts.
+    gitIn(repo, ['checkout', '-q', '-b', 'feat']);
+    const lines = readFileSync(join(repo, 'src/slash/a.ts'), 'utf8').split('\n');
+    for (let line = 12; line <= 14; line += 1) lines[line - 1] = `f${line}`;
+    write('src/slash/a.ts', lines.join('\n'));
+    commit('eve', 'feat change', ['src/slash/a.ts']);
+  });
+
+  function planDomain(extra) {
+    const result = runScript(['plan', '--repo-path', repo, '--base-ref', 'main', ...extra]);
+    return { ...result, json: result.status === 0 ? JSON.parse(result.stdout) : null };
+  }
+
+  it('ranks domain experts first, then path and line evidence; skips the current user and bots', () => {
+    const { status, stdout, json } = planDomain(['--domain-files', domainFilesPath, '--identity-map-json', domainIdentityPath]);
+    expect(status).toBe(0);
+    expect(json.candidates.map((candidate) => candidate.login)).toEqual(['ala', 'bob', 'cyd']);
+    expect(json.candidates[0].reasons).toEqual(['domain_history']);
+    expect(json.candidates[1].reasons).toEqual(['domain_history', 'changed_path_git_history']);
+    expect(json.candidates[2].reasons).toEqual(expect.arrayContaining(['domain_history', 'line_blame']));
+    expect(stdout).not.toContain('@example.test');
+  });
+
+  it('without --domain-files there is no domain or line evidence, and the current user stays excluded', () => {
+    const { status, json } = planDomain(['--identity-map-json', domainIdentityPath]);
+    expect(status).toBe(0);
+    expect(json.candidates.map((candidate) => candidate.login)).toEqual(['bob', 'cyd']);
+    for (const candidate of json.candidates) {
+      expect(candidate.reasons).not.toContain('domain_history');
+      expect(candidate.reasons).not.toContain('line_blame');
+    }
+  });
+
+  it('rejects an empty --domain-files list', () => {
+    const empty = join(tmp, 'empty-domain-files.txt');
+    writeFileSync(empty, '\n');
+    const { status, stdout, stderr } = planDomain(['--domain-files', empty, '--identity-map-json', domainIdentityPath]);
+    expect(status).toBe(2);
+    expect(stdout).toBe('');
+    expect(stderr).toContain('--domain-files');
+  });
+
+  it('refuses to rank on the base branch and names it', () => {
+    const onBase = makeRepo('on-base');
+    gitIn(onBase.repo, ['checkout', '-q', '-B', 'main']);
+    const result = runScript(['plan', '--repo-path', onBase.repo, '--base-ref', 'main']);
+    expect(result.status).toBe(2);
+    expect(result.stdout).toBe('');
+    expect(result.stderr).toContain('main');
+  });
+});
+
 // gh stub: a stateful script that logs each call and answers pr view, pr edit and pr comment
 // from a state file. GH_STUB_EDIT_STDERR makes pr edit fail with that stderr text.
 const GH_STUB = `import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
