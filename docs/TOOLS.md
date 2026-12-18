@@ -889,6 +889,12 @@ A subagent cannot call `secret_request`: the PreToolUse hook refuses it while th
 
 CLI: `omc secret set NAME [--kind protected|env] [--host HOST]... [--value-file FILE]`, `omc secret list`, `omc secret delete NAME`. `set` reads the value from the terminal unless `--value-file` is given. `protected` is the default kind.
 
+### 1Password items
+
+CLI: `omc secret op NAME --ref op://VAULT/ITEM/FIELD --policy auto|approve|deny [--grant-ttl-hours N] [--host HOST]...`, `omc secret approve NAME`, `omc secrets audit --op`. The store keeps the reference and the policy, not the value. The hook substitutes the marker as for an env secret, but the policy decides first: `auto` items are used, `approve` items only under a grant that the person gives on a terminal with `omc secret approve NAME` (the grant lasts `--grant-ttl-hours`, default 1), and `deny` items never. The value is read with `op read` when the command runs, through a service account token in `~/.claude/.omc/secrets/op-token` (mode 0600 or narrower). Each decision is written to `audit.sqlite` next to the store (table `secret_audit`: time, name, decision, reason; never a value or a reference). An allowed use that cannot be audited is refused. Output masking covers stored values only, so a 1Password value is not masked in tool output. The owner probe `node scripts/op-probe.mjs op://VAULT/ITEM/FIELD` runs one real read and prints only its status and length; the tests use a fake `op`.
+
+Notification secrets can come from 1Password as well: `secrets.op` in `.omc-config.json` maps a variable name (the same names as `secrets.command`) to an `op://` reference. It is read only while `OMC_SECRETS_OP=1`, and values are read again after 300 s. `omc secrets check --helper` lists each name with its status.
+
 ### Kinds
 
 - `env`: a plain value. The hook replaces `{{omc-secret:NAME}}` in a Bash command with `"$(omc secret get NAME --nonce N)"`. The nonce is one use and valid for 60 seconds. A command the model writes with `omc secret get` is refused. The host check reads the text of the command: every `http(s)://host` in it must be in `allowedHosts`, and at least one must be there. It is a guard, not a sandbox.
