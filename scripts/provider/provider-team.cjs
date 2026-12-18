@@ -14,7 +14,7 @@
 // otherwise the exit code of `omc team`.
 const { spawnSync } = require('node:child_process');
 const { join } = require('node:path');
-const { ProfileError, loadProfile } = require('./lib/profile.cjs');
+const { ProfileError, accountsOf, loadProfile } = require('./lib/profile.cjs');
 const { isForeignProvider } = require('./lib/env.cjs');
 const { mask } = require('./lib/redact.cjs');
 const settingsLib = require('./lib/settings.cjs');
@@ -47,10 +47,10 @@ const { profile } = loaded;
   for (const name of Object.keys(env)) {
     if (name.startsWith('OMC_PROVIDER_') && name !== 'OMC_PROVIDER_SETTINGS_FILE' && !passthrough.includes(name)) passthrough.push(name);
   }
-  // Forward the profile's environment key source (e.g., ACME_API_KEY when apiKey.env is set) so the worker can read it
-  const { profile: loadedProfile } = loaded;
-  if (loadedProfile?.apiKey?.env && !passthrough.includes(loadedProfile.apiKey.env)) {
-    passthrough.push(loadedProfile.apiKey.env);
+  // Forward the environment key source of every account (e.g., ACME_API_KEY when a key is read from that variable) so the worker can read it
+  for (const entry of accountsOf(loaded.profile)) {
+    const variable = entry.key.env;
+    if (variable && !passthrough.includes(variable)) passthrough.push(variable);
   }
   env.OMC_TEAM_WORKER_ENV_PASSTHROUGH = passthrough.join(',');
   // A worktree per worker is on by default: mode `named` gives every worker a branch omc-team/<team>/<worker> for review, and removal keeps unmerged commits;
