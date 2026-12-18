@@ -1,8 +1,9 @@
+import { reviewCorrections, confirmCorrection, rejectCorrection } from '../../features/tuner/preferences.js';
 import { runTuner, type RunTarget } from '../../features/tuner/run.js';
 import { revertSkill } from '../../features/tuner/skills.js';
 import { formatTunerStatus, setTunerMode } from '../../features/tuner/state.js';
 
-// The offline tuners: `omc tune status|on|off`. The tuners are off by default.
+// The offline tuners: `omc tune status|on|off|run|revert|review|confirm|reject`. The tuners are off by default.
 
 export interface TuneCommandOptions {
   cwd?: string;
@@ -11,7 +12,8 @@ export interface TuneCommandOptions {
   error?: (line: string) => void;
 }
 
-const USAGE = 'usage: omc tune status | on | off | run [all|skills] | revert <skill>';
+const USAGE = 'usage: omc tune status | on | off | run [all|skills|preferences] | revert <skill> | review [cursor] | confirm <id> | reject <id>';
+const RUN_TARGETS: readonly RunTarget[] = ['all', 'skills', 'preferences'];
 
 /**
  * Runs one `omc tune` command and returns its exit code.
@@ -21,7 +23,7 @@ export async function runTuneCommand(words: string[], options: TuneCommandOption
   const now = options.now ?? Date.now();
   const log = options.log ?? ((line: string) => console.log(line));
   const error = options.error ?? ((line: string) => console.error(line));
-  const [action] = words;
+  const [action, argument] = words;
 
   if (action === 'status') {
     for (const line of formatTunerStatus(cwd, now)) log(line);
@@ -33,12 +35,12 @@ export async function runTuneCommand(words: string[], options: TuneCommandOption
     return 0;
   }
   if (action === 'run') {
-    const target = words[1] ?? 'all';
-    if (target !== 'all' && target !== 'skills') {
+    const target = (argument ?? 'all') as RunTarget;
+    if (!RUN_TARGETS.includes(target)) {
       error(USAGE);
       return 2;
     }
-    const result = await runTuner({ directory: cwd, target: target as RunTarget, now });
+    const result = await runTuner({ directory: cwd, target, now });
     if (result.status === 'off') {
       error('tuner is off: run `omc tune on` first');
       return 1;
@@ -48,13 +50,37 @@ export async function runTuneCommand(words: string[], options: TuneCommandOption
     return 0;
   }
   if (action === 'revert') {
-    const name = words[1];
-    if (!name) {
+    if (!argument) {
       error(USAGE);
       return 2;
     }
     try {
-      log(`restored ${await revertSkill({ directory: cwd, name })}`);
+      log(`restored ${await revertSkill({ directory: cwd, name: argument })}`);
+      return 0;
+    } catch (caught) {
+      error(caught instanceof Error ? caught.message : String(caught));
+      return 1;
+    }
+  }
+  if (action === 'review') {
+    const cursor = argument === undefined ? 0 : Number(argument);
+    if (!Number.isInteger(cursor) || cursor < 0) {
+      error(USAGE);
+      return 2;
+    }
+    const page = await reviewCorrections({ directory: cwd, cursor });
+    for (const line of page.lines) log(line);
+    return 0;
+  }
+  if (action === 'confirm' || action === 'reject') {
+    if (!argument) {
+      error(USAGE);
+      return 2;
+    }
+    try {
+      const change = action === 'confirm' ? confirmCorrection : rejectCorrection;
+      await change({ directory: cwd, id: argument });
+      log(`${action === 'confirm' ? 'confirmed' : 'rejected'} ${argument}`);
       return 0;
     } catch (caught) {
       error(caught instanceof Error ? caught.message : String(caught));

@@ -717,6 +717,9 @@ async function loadProjectMemoryModules() {
       import(pathToFileURL(join(runtimeBase, 'dist', 'hooks', 'rules-injector', 'finder.js')).href),
     ]);
 
+    // The offline tuner switch: a build without the tuner module shows the directives without provisional corrections.
+    const tunerState = await import(pathToFileURL(join(runtimeBase, 'dist', 'features', 'tuner', 'state.js')).href).catch(() => null);
+
     return {
       loadProjectMemory: projectMemoryStorage.loadProjectMemory,
       // Opt-in (OMC_PROJECT_MEMORY_FRAME=1 or true): framed summary. Falls back to the bare summary when the
@@ -725,6 +728,7 @@ async function loadProjectMemoryModules() {
         ? projectMemoryFormatter.formatContextSummaryWithFrame
         : undefined) ?? projectMemoryFormatter.formatContextSummary,
       findProjectRoot: rulesFinder.findProjectRoot,
+      isTunerOn: tunerState?.isTunerOn,
     };
   } catch {
     return null;
@@ -801,6 +805,7 @@ async function resolveProjectMemorySummary(directory, projectMemoryModules) {
   const {
     findProjectRoot,
     formatContextSummary,
+    isTunerOn,
     loadProjectMemory,
   } = projectMemoryModules;
 
@@ -816,9 +821,11 @@ async function resolveProjectMemorySummary(directory, projectMemoryModules) {
     return '';
   }
 
+  // With the offline tuner on, the summary shows the provisional corrections of the directives, marked (provisional).
+  const context = { tunerOn: isTunerOn?.(projectRoot) === true };
   // With the cleaning switch on the formatter writes hot paths and commands exactly (escaped, not cleaned) and fits the summary
   // by whole lines; a built formatter without the third parameter ignores it and the summary is cleaned as a block below.
-  const summary = contextText ? await formatContextSummary(memory, undefined, contextText) : await formatContextSummary(memory);
+  const summary = contextText ? await formatContextSummary(memory, context, contextText) : await formatContextSummary(memory, context);
   return summary?.trim() || '';
 }
 

@@ -3,10 +3,11 @@
  */
 
 import { resolveProjectMemoryRoot } from '../../hooks/project-memory/root.js';
+import { tunePreferences } from './preferences.js';
 import { tuneSkills } from './skills.js';
 import { isTunerOn, readTunerState, writeTunerState } from './state.js';
 
-export type RunTarget = 'all' | 'skills';
+export type RunTarget = 'all' | 'skills' | 'preferences';
 
 export type RunResult =
   | { status: 'off' }
@@ -24,6 +25,11 @@ export async function runTuner({ directory, target, now = Date.now() }: { direct
   let calls = 0;
   if (target === 'all' || target === 'skills') {
     const report = await tuneSkills({ directory: projectRoot, now });
+    lines.push(...report.lines);
+    calls += report.calls;
+  }
+  if (target === 'all' || target === 'preferences') {
+    const report = await tunePreferences({ directory: projectRoot, now });
     lines.push(...report.lines);
     calls += report.calls;
   }

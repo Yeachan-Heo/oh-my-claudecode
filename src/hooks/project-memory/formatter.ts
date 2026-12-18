@@ -265,7 +265,9 @@ function formatHotPathsTier(
 
 function formatDirectivesTier(memory: ProjectMemory, context: ProjectMemoryContext): string[] {
   const now = context.now ?? Date.now();
-  const directives = activeDirectives(memory.userDirectives, now)
+  const active = activeDirectives(memory.userDirectives, now);
+  const pending = active.filter((directive) => directive.provisional).length;
+  const directives = [...active]
     .sort((a, b) => scoreDirective(b) - scoreDirective(a))
     .slice(0, MAX_DIRECTIVE_ITEMS);
 
@@ -276,8 +278,13 @@ function formatDirectivesTier(memory: ProjectMemory, context: ProjectMemoryConte
   const lines = ["[Directives]"];
   for (const directive of directives) {
     const priority = directive.priority === "high" ? "critical" : "note";
-    lines.push(`- ${priority}: ${directive.directive}`);
+    // A correction proposed by the preference tuner is used only while the tuner is on.
+    const text = context.tunerOn && directive.provisional
+      ? `${directive.provisional.text} (provisional)`
+      : directive.directive;
+    lines.push(`- ${priority}: ${text}`);
   }
+  if (pending > 0) lines.push(`- ${pending} corrections await review`);
   return lines;
 }
 
