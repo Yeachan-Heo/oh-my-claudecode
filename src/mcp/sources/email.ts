@@ -2,12 +2,14 @@
  * Mailbox source of the omc-channel server. Each poll lists the newest envelopes of the agent's mailbox through the
  * himalaya CLI and sends each envelope above the saved cursor as a channel event, oldest first. The first poll only
  * sets the cursor, so mail that arrived before the source started is not sent. The source runs only when OMC_EMAIL=1
- * and is a singleton: one session polls the mailbox at a time.
+ * and is a singleton: one session polls the mailbox at a time. Replies to mail the source emitted go out through
+ * himalaya too, in the thread of that mail.
  */
 import { execFile } from 'node:child_process';
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { redactTokens } from '../../notifications/redact.js';
+import { registerSourceReply } from '../../notifications/channel-actions.js';
 import { type ChannelEvent, type ChannelSourceContext, registerChannelSource } from '../channel-sources.js';
 import {
   authenticationResult,
@@ -16,6 +18,8 @@ import {
   headerValue,
   parseEnvelopeList,
   parseMessage,
+  replyMessage,
+  replySubject,
   senderAddress,
   type EmailEnvelope,
 } from './email-message.js';
@@ -26,6 +30,17 @@ const HIMALAYA_TIMEOUT_MS = 120_000;
 const HIMALAYA_MAX_BYTES = 64 * 1024 * 1024;
 
 let warnedNoAuthserv = false;
+
+/** The mail that the source emitted in this session, by chat id. A reply goes only to its sender. */
+interface EmailThread {
+  to: string;
+  subject: string;
+  messageId: string | undefined;
+  references: string;
+}
+
+const threads = new Map<string, EmailThread>();
+let ownAddress: string | undefined;
 
 export interface EmailConfig {
   /** The agent's own address, lowercase. Mail from it is never sent to the session. */
@@ -162,15 +177,39 @@ async function handleEnvelope(envelope: EmailEnvelope, poll: MailboxPoll): Promi
     }
   }
   const subject = headerValue(message.headers, 'subject') ?? '';
+  const messageId = headerValue(message.headers, 'message-id');
+  const chatId = messageId ?? `email-${envelope.id}`;
   const lines = [`From: ${sender}`, `Subject: ${subject}`];
   if (attachments !== undefined) lines.push(`Attachments: ${attachments}`);
   const event: ChannelEvent = {
     content: `${lines.join('\n')}\n\n${bodyText(raw)}`,
     sender,
     eventId: `email-${envelope.id}`,
-    meta: { chat_id: headerValue(message.headers, 'message-id') ?? `email-${envelope.id}`, email_id: envelope.id },
+    meta: { chat_id: chatId, email_id: envelope.id },
   };
-  await poll.emit(event);
+  threads.set(chatId, { to: sender, subject, messageId, references: headerValue(message.headers, 'references') ?? '' });
+  if (!(await poll.emit(event))) threads.delete(chatId);
+}
+
+/** Sends a reply in the thread of an emitted mail. The recipient is the sender of that mail, never the model's choice. */
+async function replyToEmail(chatId: string, text: string): Promise<string> {
+  const thread = threads.get(chatId);
+  if (thread === undefined || ownAddress === undefined) {
+    throw new Error(`no mail thread for chat_id ${chatId} in this session`);
+  }
+  const references = [thread.references, thread.messageId].filter((value) => value !== '').join(' ');
+  await runHimalaya(
+    ['template', 'send'],
+    replyMessage({
+      from: ownAddress,
+      to: thread.to,
+      subject: replySubject(thread.subject),
+      inReplyTo: thread.messageId,
+      references,
+      body: text,
+    }),
+  );
+  return 'sent';
 }
 
 /** Saves the attachments of one message under the state directory and returns that directory. */
@@ -184,6 +223,7 @@ async function saveAttachments(envelope: EmailEnvelope, poll: MailboxPoll): Prom
 /** The source factory: polls at once and then every pollMs until the server stops. */
 function emailSource(ctx: ChannelSourceContext): void {
   const config = readEmailConfig(process.env);
+  ownAddress = config.address;
   let running = false;
   const tick = (): void => {
     if (running) return;
@@ -210,6 +250,7 @@ function emailSource(ctx: ChannelSourceContext): void {
 /** Registers the source. Called by the server only when OMC_EMAIL=1. */
 export function registerEmailSource(): void {
   registerChannelSource('email', emailSource, { singleton: true, durable: true });
+  registerSourceReply('email', replyToEmail);
 }
 
 function readState(path: string): EmailState | undefined {

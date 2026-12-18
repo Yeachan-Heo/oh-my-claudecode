@@ -179,6 +179,31 @@ function decodeCharset(bytes: Buffer, charset: string): string {
   }
 }
 
+/** The subject of a reply: exactly one `Re:` in front of the subject, whatever the original already carries. */
+export function replySubject(subject: string): string {
+  const rest = subject.replace(/^(\s*re:\s*)+/i, '').trim();
+  return rest === '' ? 'Re:' : `Re: ${rest}`;
+}
+
+export interface ReplyInput {
+  from: string;
+  to: string;
+  subject: string;
+  /** Message-ID of the mail being answered; absent when that mail had none. */
+  inReplyTo: string | undefined;
+  references: string;
+  body: string;
+}
+
+/** The MIME message that `himalaya template send` reads. Header values come from the thread, never from the body. */
+export function replyMessage(input: ReplyInput): string {
+  const headers = [`From: ${input.from}`, `To: ${input.to}`, `Subject: ${input.subject}`];
+  if (input.inReplyTo !== undefined) headers.push(`In-Reply-To: ${input.inReplyTo}`);
+  if (input.references !== '') headers.push(`References: ${input.references}`);
+  headers.push('Content-Type: text/plain; charset=utf-8');
+  return `${headers.join('\r\n')}\r\n\r\n${input.body.replace(/\r?\n/g, '\r\n')}\r\n`;
+}
+
 export interface AuthenticationCheck {
   ok: boolean;
   reason: string;
