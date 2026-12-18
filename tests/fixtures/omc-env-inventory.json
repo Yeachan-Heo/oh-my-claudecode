@@ -118,6 +118,14 @@
       "class": "internal"
     },
     {
+      "name": "OMC_DINGTALK_CLIENT_ID",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_DINGTALK_CLIENT_SECRET",
+      "class": "internal"
+    },
+    {
       "name": "OMC_DISABLE_ALIAS_RESOLVER",
       "class": "internal"
     },
@@ -959,6 +967,38 @@
     },
     {
       "name": "OMC_WEBHOOK",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_WECOM_AGENT_ID",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_WECOM_CORP_ID",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_WECOM_ENCODING_AES_KEY",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_WECOM_PORT",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_WECOM_SECRET",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_WECOM_TOKEN",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_WEIXIN_BASE_URL",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_WEIXIN_TOKEN",
       "class": "internal"
     },
     {

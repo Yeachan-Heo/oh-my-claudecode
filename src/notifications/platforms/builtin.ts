@@ -2,5 +2,8 @@
 
 import type { PlatformAdapter } from "./registry.js";
 import { ntfyAdapter } from "./ntfy.js";
+import { dingtalkAdapter } from "./dingtalk.js";
+import { wecomAdapter } from "./wecom.js";
+import { weixinAdapter } from "./weixin.js";
 
-export const BUILTIN_PLATFORM_ADAPTERS: readonly PlatformAdapter[] = [ntfyAdapter];
+export const BUILTIN_PLATFORM_ADAPTERS: readonly PlatformAdapter[] = [ntfyAdapter, dingtalkAdapter, wecomAdapter, weixinAdapter];
