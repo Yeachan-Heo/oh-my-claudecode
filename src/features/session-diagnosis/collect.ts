@@ -205,7 +205,7 @@ function countConnections(runner: SessionRunner, pid: number): number | null {
 /** The last lines of the session's debug log. The id is checked before it becomes a file name. */
 function readLogTail(homeDir: string, sessionId: string): string[] | null {
   if (!SAFE_SESSION_ID.test(sessionId)) return null;
-  let text: string;
+  let text = '';
   try {
     const fd = openSync(join(homeDir, '.claude', 'debug', `${sessionId}.txt`), 'r');
     try {
