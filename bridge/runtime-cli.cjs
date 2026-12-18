@@ -16179,6 +16179,10 @@ var init_task_recovery_checkpoint = __esm({
 });
 
 // src/team/state/tasks.ts
+function taskLeaseMs() {
+  const ms = Number(String(process.env.OMC_TEAM_TASK_LEASE_MS ?? "").trim());
+  return Number.isFinite(ms) && ms > 0 ? Math.min(ms, TASK_LEASE_CAP_MS) : TASK_CLAIM_LEASE_MS;
+}
 function validateTaskDependencies(fields, errorMessage = "invalid_task_dependencies") {
   const taskId = fields.id;
   if (taskId !== void 0 && (typeof taskId !== "string" || !TASK_ID_SAFE_PATTERN.test(taskId) || String(Number(taskId)) !== taskId)) {
@@ -16508,7 +16512,7 @@ async function adoptRecoveryReservations(taskIds, workerName, proof, deps) {
       const updated = { ...task, status: "in_progress", owner: workerName, claim: {
         owner: workerName,
         token: claimToken,
-        leased_until: new Date(Date.now() + TASK_CLAIM_LEASE_MS).toISOString(),
+        leased_until: new Date(Date.now() + taskLeaseMs()).toISOString(),
         ...deps.launchAttemptId ? { launch_attempt_id: deps.launchAttemptId } : {}
       }, version: task.version + 1, recovery_reservation: void 0, recovery_adoption: { recovery_id: reservation.recovery_id, request_id: reservation.request_id, continuation_sequence: reservation.continuation_sequence, checkpoint_path: reservation.checkpoint_path, checkpoint_hash: reservation.checkpoint_hash, replacement_worker: workerName, replacement_generation: reservation.replacement_generation, adopted_at: adoptedAt } };
       await deps.writeAtomic(deps.taskFilePath(deps.teamName, taskId, deps.cwd), JSON.stringify(updated, null, 2));
@@ -16520,7 +16524,7 @@ async function adoptRecoveryReservations(taskIds, workerName, proof, deps) {
   }
   return results;
 }
-var import_crypto8, import_path30, import_promises11, logEventAppendFailure, logCompletionMarkerFailure, TASK_CLAIM_LEASE_MS;
+var import_crypto8, import_path30, import_promises11, logEventAppendFailure, logCompletionMarkerFailure, TASK_CLAIM_LEASE_MS, TASK_LEASE_CAP_MS;
 var init_tasks = __esm({
   "src/team/state/tasks.ts"() {
     "use strict";
@@ -16537,6 +16541,7 @@ var init_tasks = __esm({
       "team.state.tasks transitionTaskStatus completion marker failed"
     );
     TASK_CLAIM_LEASE_MS = 15 * 60 * 1e3;
+    TASK_LEASE_CAP_MS = 4 * 60 * 60 * 1e3;
   }
 });
 
