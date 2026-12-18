@@ -30,6 +30,7 @@ import { wikiGraphTools } from '../tools/wiki-graph-tools.js';
 import { skillsTools } from '../tools/skills-tools.js';
 import { taskListTool } from '../tools/task-list-tools.js';
 import { outputTools } from '../tools/output-tools.js';
+import { recallTools } from '../tools/recall-tools.js';
 import { isSharedMemoryEnabled } from '../lib/shared-memory.js';
 import { TOOL_CATEGORIES, type ToolCategory } from '../constants/index.js';
 import { filterDisabledTools, tagCategory } from './disable-tools.js';
@@ -88,6 +89,10 @@ export function buildAllTools(env: OptInEnv = process.env): ToolDef[] {
     // Opt-in: the output tools are registered only when OMC_OUTPUT_INDEX=1 is set when the server starts.
     ...(env.OMC_OUTPUT_INDEX === '1'
       ? tagCategory(outputTools as unknown as ToolDef[], TOOL_CATEGORIES.OUTPUT)
+      : []),
+    // Opt-in: the recall tool is registered only when OMC_RECALL_SEARCH=1 is set when the server starts.
+    ...(env.OMC_RECALL_SEARCH === '1'
+      ? tagCategory(recallTools as unknown as ToolDef[], TOOL_CATEGORIES.RECALL)
       : []),
     // Opt-in groups (OMC_ENABLE_TOOLS): off unless named.
     ...buildOptInTools(env),

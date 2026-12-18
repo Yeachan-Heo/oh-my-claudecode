@@ -450,6 +450,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_RECALL_SEARCH",
+      "class": "public"
+    },
+    {
       "name": "OMC_PANEL_QUOTA_END_CODES",
       "class": "public"
     },

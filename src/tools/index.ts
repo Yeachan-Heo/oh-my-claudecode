@@ -11,6 +11,7 @@ import { astTools } from './ast-tools.js';
 import { pythonReplTool } from './python-repl/index.js';
 import { taskListTool } from './task-list-tools.js';
 import { outputTools } from './output-tools.js';
+import { recallTools } from './recall-tools.js';
 import { zodToJsonSchema } from './zod-json-schema.js';
 import { buildOptInTools } from './opt-in-tools.js';
 
@@ -40,6 +41,8 @@ export const allCustomTools: GenericToolDefinition[] = [
   ...(process.env.OMC_TASK_LIST === '1' ? [taskListTool as unknown as GenericToolDefinition] : []),
   // Opt-in: the output tools are part of this aggregate only when OMC_OUTPUT_INDEX=1 is set when the module loads.
   ...(process.env.OMC_OUTPUT_INDEX === '1' ? outputTools as unknown as GenericToolDefinition[] : []),
+  // Opt-in: the recall tool is part of this aggregate only when OMC_RECALL_SEARCH=1 is set when the module loads.
+  ...(process.env.OMC_RECALL_SEARCH === '1' ? recallTools as unknown as GenericToolDefinition[] : []),
   // Opt-in groups (OMC_ENABLE_TOOLS): empty unless a group is named.
   ...(buildOptInTools(process.env) as unknown as GenericToolDefinition[]),
 ];
