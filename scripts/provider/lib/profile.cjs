@@ -258,7 +258,7 @@ const TIER = {
   contextWindow: rule.int(1),
   maxOutput: rule.int(1),
   input: rule.int(1),
-  wireApi: rule.oneOf('anthropic', 'chat-completions', 'responses'),
+  wireApi: rule.oneOf('anthropic', 'chat-completions', 'responses', 'kiro'),
   // USD per million tokens. The gateway does not use the prices; the cost reports read them.
   pricing: {
     input: rule.num(0, 1000000),
@@ -557,6 +557,10 @@ function loadProfile(env = process.env, { name, file, onWarning } = {}) {
   for (const [variable, dotted, check] of ENV_OVERRIDES) {
     const raw = nonEmpty(env[variable]);
     if (raw) setPath(profile, dotted, check(raw, variable));
+  }
+  // The Kiro wire is a switch of its own: a profile with a kiro model needs OMC_KIRO=1 (docs/PROVIDER-WORKERS.md, "Kiro").
+  if (env.OMC_KIRO !== '1' && Object.values(profile.models).some((entry) => entry && entry.wireApi === 'kiro')) {
+    throw new ProfileError('bad_field', `provider profile "${chosen}" uses wireApi kiro: set OMC_KIRO=1 to allow it`);
   }
   const keyFile = nonEmpty(env.OMC_PROVIDER_API_KEY_FILE);
   const testUrl = testBaseUrl(env);

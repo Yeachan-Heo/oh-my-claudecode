@@ -17,6 +17,7 @@ async function callModel(profile, tier, request, { env = process.env, fetchImpl 
   const body = { ...request, model: entry.id, stream: false };
   let path = '/v1/messages';
   let payload = body;
+  if (wireApi === 'kiro') throw new Error('a kiro model is served only through the provider gateway, not by this call');
   if (wireApi !== 'anthropic') {
     const prepared = wire.prepareRequest(wireApi, body, ids);
     path = prepared.path;
