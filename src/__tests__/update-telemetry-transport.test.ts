@@ -1,7 +1,7 @@
 import { createServer as createHttpServer } from 'node:http';
 import type { Server as HttpServer } from 'node:http';
 import { createServer as createTcpServer } from 'node:net';
-import type { Server as TcpServer } from 'node:net';
+import type { Server as TcpServer, Socket } from 'node:net';
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -33,6 +33,14 @@ describe('update telemetry transport', () => {
   let configDir: string;
   let receiver: HttpServer | null = null;
   let hanging: TcpServer | null = null;
+  const sockets = new Set<Socket>();
+
+  function trackSockets(server: HttpServer | TcpServer): void {
+    server.on('connection', (socket: Socket) => {
+      sockets.add(socket);
+      socket.on('close', () => sockets.delete(socket));
+    });
+  }
 
   beforeEach(() => {
     tempDir = mkdtempSync(join(tmpdir(), 'omc-telemetry-transport-'));
@@ -48,6 +56,9 @@ describe('update telemetry transport', () => {
     vi.unstubAllEnvs();
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
+    // A receiver that never answers keeps its socket open; destroy them so close() can finish.
+    for (const socket of sockets) socket.destroy();
+    sockets.clear();
     await new Promise<void>((resolve) => (receiver ? receiver.close(() => resolve()) : resolve()));
     receiver = null;
     await new Promise<void>((resolve) => (hanging ? hanging.close(() => resolve()) : resolve()));
@@ -68,6 +79,7 @@ describe('update telemetry transport', () => {
       });
     });
     receiver = server;
+    trackSockets(server);
     await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
     const address = server.address();
     if (!address || typeof address === 'string') throw new Error('no port');
@@ -121,6 +133,7 @@ describe('update telemetry transport', () => {
   it('keeps flush within the bound when the receiver accepts and never answers', async () => {
     const server = createTcpServer(() => { /* accept and never reply */ });
     hanging = server;
+    trackSockets(server);
     await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
     const address = server.address();
     if (!address || typeof address === 'string') throw new Error('no port');
