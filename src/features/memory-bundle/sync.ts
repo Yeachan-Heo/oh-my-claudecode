@@ -104,7 +104,8 @@ export async function syncMemory(options: SyncOptions): Promise<SyncReport> {
   if (options.pull) {
     for (const entry of readdirSync(shared).sort()) {
       const path = join(shared, entry);
-      if (entry === device || !statSync(path).isDirectory()) continue;
+      // Hidden entries are not devices: a sync folder holds tool state such as .git or .stfolder.
+      if (entry.startsWith('.') || entry === device || !statSync(path).isDirectory()) continue;
       let incoming: Map<string, string>;
       try {
         incoming = readBundleDir(path);

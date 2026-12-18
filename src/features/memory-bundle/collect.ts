@@ -29,9 +29,12 @@ export function isoOf(value: unknown): string {
   return Number.isFinite(ms) ? new Date(ms).toISOString() : new Date(0).toISOString();
 }
 
-/** A note keeps its identity through its time and category, so an edited note is replaced rather than duplicated. */
-export function noteId(entry: Pick<CustomNote, 'timestamp' | 'category'>): string {
-  return `note-${sha256(`${entry.timestamp}\n${entry.category}`).slice(0, 12)}`;
+/**
+ * A note's id is derived from its time, category and text, so two notes never share an id. A changed note is a new element; an import
+ * with prune removes the old one.
+ */
+export function noteId(entry: Pick<CustomNote, 'timestamp' | 'category' | 'content'>): string {
+  return `note-${sha256(`${entry.timestamp}\n${entry.category}\n${entry.content}`).slice(0, 12)}`;
 }
 
 export function directiveElementId(directive: UserDirective): string {

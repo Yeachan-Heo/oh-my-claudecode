@@ -164,7 +164,9 @@ export async function importCodexMemory(options: CodexImportOptions): Promise<Co
   const chosen = options.sections === undefined ? all : all.filter((section) => options.sections?.includes(section.number));
   if (chosen.length === 0) throw new Error('no sections to import');
 
-  if (options.condense !== true) {
+  // --retry and --cancel act on the condensing job, so they select that path too.
+  const condensing = options.condense === true || options.retry === true || options.cancel === true;
+  if (!condensing) {
     const items: ImportItem[] = chosen.map((section) => ({
       key: normalizedDigest(`codex\n${section.source}\n${section.title}\n${section.text}`),
       title: `codex ${section.source} ${section.title}`,
