@@ -398,7 +398,11 @@ describe.skipIf(process.platform === 'win32')('wire translation (OpenAI-compatib
 
   // Tool shim: a model without native tool calling. The provider gets the tools in its system prompt and no tools field;
   // a call written as <tool_call>{json}</tool_call> in its answer becomes a tool_use block for the client.
-  const SHIM_MODELS = { opus: { id: 'shim-model', wireApi: 'chat-completions', toolShim: true }, haiku: { id: 'plain-model' } };
+  const SHIM_MODELS = {
+    opus: { id: 'shim-model', wireApi: 'chat-completions', toolShim: true },
+    sonnet: { id: 'resp-model', wireApi: 'responses' },
+    haiku: { id: 'plain-model' },
+  };
   const SHIM_CALL = '<tool_call>{"name":"Read","arguments":{"file_path":"/a"}}</tool_call>';
   const SHIM_TOOLS = [{ name: 'Read', description: 'read a file', input_schema: { type: 'object', properties: { file_path: { type: 'string' } } } }];
   const shimUser = { model: 'shim-model', max_tokens: 50, messages: [{ role: 'user', content: 'read a' }], tools: SHIM_TOOLS };
