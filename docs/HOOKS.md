@@ -179,6 +179,15 @@ Opt-in with `OMC_JEV_HANDOFF=1` (off by default; without it the transcript size 
 - **Subagents** (hook input with `agent_id`) pass at a transcript over the limit.
 - **Counter and journal.** Handoff refusals go through the [denial counter](#denial-counter) under the guard name `handoff`, which is never released. Every event writes one row with `kind: "handoff"` to `denials.jsonl` (`action`: `warning`, `handoff-allowed`, `handoff-refused`, `handoff-subagent`, `handed-over-refused`). The state of a session is `<state root>/state/sessions/<session>/handoff.json`, with the path resolved by the same session path helper as the denial counter state (a session id it does not accept has no handoff state: the `/goal` refusal stays as it is). It holds `handoff_path`, `handoff_hash` and `handoff_before_hash` (the registered write, see Takeover), `last_warning_bytes`, `launcher_attempts` and `launcher_attempt_ts` (the launcher calls let through; whether one started a session is read from the launcher's journal) and `successor_started`. The admission of a launcher call (the read of the state, the check of the gate and the record of the attempt) runs under a lock file beside the state file (`handoff.json.lock`), so parallel launcher calls of one session are let through one at a time; when the lock is not obtained within 0.7 s the launcher call is refused as still in flight, and any other call is judged without it. A launcher call counts as in flight until the full time its launcher can run without writing its journal row has passed: the session counter (10 s), the query of Jev (`OMC_JEV_TIMEOUT_MS`, 10 s more for the resolver to start and finish), the start and the repeat of it without the flags of Jev's choice (120 s each), and a margin of 10 s; only after that (and without a start row) may it be repeated.
 
+### On-request handoff (`scripts/lib/handoff-inject.mjs`)
+
+Opt-in with `OMC_HANDOFF=1` (off by default). The `handoff` skill writes `HANDOFF.md` in the working directory. This is separate from the size-triggered `OMC_JEV_HANDOFF` above, and both share the file name.
+
+- **Marker.** A successful Write or Edit of the handoff file (`post-tool-verifier.mjs`) writes `<state root>/state/handoff-pending.json`: the file path, the `sha256` of its content, the time, the source session, the host process pid (`OMC_SESSION_OWNER_PID`, or the parent process when it is unset) and the boot id.
+- **Injection.** A SessionStart with `source: "clear"` in the same host process injects the file once, when the marker is under 60 minutes old and the file still has the recorded hash. The block is `<handoff-context path="...">`: the full text up to 2500 characters (a longer file keeps its headings and its beginning), or the path with a request to read the file when the full text does not fit the start budget (`OMC_SESSION_START_CONTEXT_BUDGET`). A block is shown in the start context before advisory messages.
+- **Claim.** Once the block is in the final context, the hook appends a takeover line (`TAKEN OVER: <session id> <ISO time>`, using `OMC_JEV_HANDOFF_MARKER`) to the file and sets `claimed_by` in the marker. A second clear injects nothing.
+- **Refusals.** A clear from another host process, a `startup` or `resume` source, or a file that changed after the marker was written does nothing to the marker and the file. A changed file adds one `systemMessage` line.
+
 ### PermissionRequest
 
 Fires when a permission request arises during Bash tool execution.
@@ -229,6 +238,34 @@ With `OMC_TASK_LIST=1` the answer of the task list tool is the list as it stands
 
 With `OMC_TASK_LIST=1` the user can edit the main list of a session from the shell: `omc tasks done <n|text>`, `omc tasks drop <n|text>` and `omc tasks append <text>` (`--session <id>`, default the newest session with a list; `--agent` is refused). A refused edit prints `Not applied: <reason>` and exits 1, and an accepted one prints the list. The next prompt of the main thread then carries the edited list once, as `The user edited the task list (omc tasks). Current list:` followed by the list, at most 1300 bytes, with or without a mode keyword; a later edit prints it again. Agents cannot send `append`: the list tool refuses it, and the saved list ignores it.
 
+#### Model Overlay (`scripts/model-overlay.mjs`)
+
+Set `OMC_MODEL_OVERLAY=1` to enable the model-specific behavior overlay (default: off). The overlay text comes from `templates/model-overlays/` (index in `index.json`): a `<model-overlay name="...">` block is added at SessionStart for the session model, on `startup`, `compact` and `clear`, and skipped on `resume` when the session already carries the same overlay. Subagents get the overlay for their role; the model is taken from the recent `Agent` call, or from the agent's frontmatter alias when no fresh call is recorded.
+
+A file with the same name in `~/.omc/model-overlays/` replaces the shipped text.
+
+The `PostModelSwitch` hook is not in `hooks/hooks.json`. It needs host version 2.1.251 or later. To use it, add this to the user-level `settings.json` (replace `<plugin-root>` with the absolute path of the installed plugin):
+
+```json
+{
+  "hooks": {
+    "PostModelSwitch": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"<plugin-root>/scripts/run.cjs\" \"<plugin-root>/scripts/model-overlay.mjs\"",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+Without this registration the overlay still applies from SessionStart, and a model change takes effect at the next SessionStart.
+
 ### InstructionsLoaded
 
 Fires when Claude Code loads a rule or instruction file natively. The load reason is `path_glob_match`, `nested_traversal`, `session_start` or `compact`. `scripts/instructions-loaded-journal.mjs` (matcher `*`, asynchronous, 3s) appends one line per load to a journal of the session, `<OMC state>/rules-injector/<session_id>.instructions-loaded.jsonl`, with the realpath of the file, the load reason and a timestamp. The journal writes no context.
@@ -270,6 +307,8 @@ Fires when a subagent completes.
 When the stop carries `agent_transcript_path`, the hook sums the token usage of the subagent's transcript into `token_usage` (input, output, cache read, cache creation), keeping the last row of a repeated `message.id`. The read is bounded: 800 ms and 20 MB at most, and the stages before the state lock end within 3.5 s of the start of the hook (2.5 s on Windows). A cut-off read or a transcript without usage records is marked `partial`; the transcript is written asynchronously, so the total can miss the last response. `OMC_SUBAGENT_TOKEN_LIMIT` (default unset, check off) sets a limit on that total: above it the agent is marked `token_limit_exceeded`, the hook returns a `systemMessage`, and `trace_summary` lists the agent. The token total is also written to the replay as `tokens`.
 
 With `OMC_JEV_POOL=1`, `subagent-tracker.mjs stop` also releases the agent-pool reservation of the stopped agent: the alive one that carries its `agent_id`, else the oldest alive one of the session that has no `agent_id` recorded, else the oldest alive one, else the oldest pending one; also when the tracker is skipped.
+
+With `OMC_VERDICT_GATE=1`, `subagent-tracker.mjs stop` also checks the final report of an agent whose type is listed in `OMC_VERDICT_GATE_AGENTS` (comma separated; the namespace prefix and letter case do not count; unset or empty lists nothing). When the last assistant message has no unambiguous `VERDICT` field, the hook returns `decision: "block"` once, with a request for the field. A field is `VERDICT:` at the start of a line, or `**VERDICT:**`, or a `## VERDICT` heading with the text on the next line; it must carry exactly one verdict word (`APPROVE`, `REJECT`, `ITERATE`, `PASS`, `FAIL`, `INCOMPLETE`, `REQUEST_CHANGES` or `REQUEST CHANGES`, `NEEDS_MORE_EVIDENCE`, `COMMENT`), and several fields are accepted only when they carry the same text. The second stop of the same turn (`stop_hook_active`) is released. With the switch unset or any value other than `1`, the gate module is not loaded and the stop output is unchanged.
 
 ### PreCompact
 
@@ -469,6 +508,7 @@ A PreToolUse hook (matcher: `Bash`) that checks shell command positions and bloc
 - **Blocked operations**: non-dry-run `git push`, `git reset --hard`, non-dry-run `git clean -f/--force`, forced branch deletion (`git branch -D`, `-d --force`, or `--force --delete` in either order), and `git checkout .` / `git checkout -- .` or `git restore .` (working-tree discard). The hook ignores Git option-looking arguments after `--`; those are refspecs or pathspecs, not options. A wrapper in front of git (`timeout`, `nice`, `xargs`, `eval`, `sh -c`, `env -S`, `sudo -s`, `find -exec`, and the others in `scripts/lib/shell-wrappers.mjs`) is skipped with its options or has its words read where they stand, so the destructive form behind it is blocked too. Under `xargs` and `parallel` the input can complete the command, so `reset`, `clean`, `branch`, `checkout` and `restore` are refused whatever their words, a shell with no `-c` (`xargs sh`), since the input is its script or the files it names, and a `parallel` with no command before its input, since the input is the command. A `parallel` (and its alias `sem`) is refused when any of its words holds git, as the command, a value or an option, since a value can become the subcommand or an option; with a source the guard does not read (`::::`, `-a`, `--pipe`, `--arg-sep`, or no source at all) its first word must be a plain program, and a replacement definition (`-i`, `-I`, `--replace`, `--er`) refuses a command word that the value of the definition can change.
 - **Safe operations**: `git push --dry-run` / `git push -n`, clean dry-runs (`git clean -n`, including `git clean -n -- -f`), soft resets, non-forced branch deletes (`-d`), and path-specific checkout/restore commands such as `git checkout ./path` and `git restore ./file` pass. Malformed, absent, or command-less payloads fail open. An unset guard variable outside an active mode also fails open after a bounded stdin read; explicit `=0` exits before reading stdin.
 - **Message**: the hook refuses with “You do not have authority for this operation” and names the two legitimate exits — the user runs it themselves, or explicitly sets `OMC_GIT_GUARDRAILS=0`. When auto-enabled by an active mode, the refusal names the mode.
+- **Preserve dirty worktree** (`OMC_PRESERVE_DIRTY=1`, off by default): before a destructive command runs (`reset --hard`, `clean`, `checkout .`, `restore .`), the hook copies the dirty work tree into `<git common dir>/omc-preserve/<stamp>-<random>/`: tracked changes as a stash commit under `refs/omc/preserve/`, `diff.patch`, and the untracked and ignored files the command would remove under `untracked/`. The copy lies outside the work tree and is never reset or cleaned. A branch deletion keeps the branch tips only. `OMC_PRESERVE_DIRTY=require` also refuses the command when the copy is incomplete (a file over `OMC_PRESERVE_MAX_BYTES`, the 15 s budget spent, or a target directory the hook cannot read). The hook runs with a 20 s timeout. Snapshots older than 14 days are pruned.
 - **Prove it bites**: before trusting the guardrail in a session, feed it a planted violation once and watch it block (see the `refit` skill's landing rule). An installed guardrail nobody has seen fire is decoration, not protection.
 
 #### Shell Checks (`scripts/lib/shell-checks.mjs`)
@@ -912,6 +952,7 @@ The graph runtime (`omc graph`) reads these variables. None of them changes beha
 | `OMC_GRAPH_RETENTION_DAYS` | `7` | Days a final run is kept by `omc graph gc` (positive integer; `--retention-days` overrides it). |
 | `OMC_GRAPH_REPAIR_TORN_WAL` | (unset) | `1` makes `omc graph gc` repair a torn last journal line, as `--repair-torn-wal` does. Writing the repair still needs `OMC_GRAPH_GC=1`. |
 | `OMC_GRAPH_RUNS_ROOT` | `.omc/graph-runs` | Runs root of `omc graph gc` when `--runs-root` is not given. The directory must be named `.omc/graph-runs`. |
+| `OMC_GRAPH_OUTPUT_ROUTE` | (unset) | `on` lets a succeeded node result that has no route take one from its output. The route is the name after `ROUTE:` or `SCORE:` on the first non-empty line of the result (optional leading spaces, `*` or backticks before the keyword; the name is case-insensitive). An agent node reads its whole answer; a command node reads only the stdout part of its summary, and not when that stdout tail is full (2000 characters), because its head may have been cut. The name must be a `conditional` or `back_edge` edge of that node; otherwise the node keeps no route and the scheduler rejects it with `route_required`. Any other value keeps the default: built-in executors never produce a route. |
 
 **Interrupted runs.** A run stopped by a signal (with `OMC_GRAPH_SIGNAL_CLEANUP=1`) leaves its `owner.lock` behind, with the process id of the stopped run. The signal path exits without releasing the lock. A dead owner's lock is taken over only once it is 30 s old (the stale grace period of the single-writer fence), so a rerun with the same run id is refused with exit 19 ("another writer owns this run") until then. Wait 30 s before rerunning the same run id.
 
