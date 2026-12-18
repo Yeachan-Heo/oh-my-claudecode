@@ -1573,11 +1573,11 @@ async function checkHudInstallation(retryCount = 0) {
  * mentions the opt-in point `compaction`; any failure leaves session start unchanged.
  * Returns {context?, systemMessage?}.
  */
-async function jevCompactionAfterSessionStart(data, logDirOf) {
+async function jevCompactionAfterSessionStart(data, logDirOf, omcRoot) {
   if (!(process.env.OMC_JEV || '').includes('compaction')) return {};
   try {
     const { afterSessionStart } = await import(pathToFileURL(join(__dirname, 'lib', 'jev-compaction-state.mjs')).href);
-    return afterSessionStart(data, { logDir: process.env.OMC_JEV_LOG_DIR || logDirOf(), writers: contextText ?? undefined }) || {};
+    return afterSessionStart(data, { logDir: process.env.OMC_JEV_LOG_DIR || logDirOf(), writers: contextText ?? undefined, omcRoot }) || {};
   } catch {
     return {};
   }
@@ -1740,11 +1740,7 @@ async function main() {
       }
       refreshUpdateCacheInBackground();
       // Jev compaction needs no workspace: a session outside a repository compacts too.
-      const compaction = await jevCompactionAfterSessionStart(data, () => join(
-        process.env.OMC_STATE_DIR ? resolve(process.env.OMC_STATE_DIR, 'non-git') : join(homedir(), '.omc'),
-        'state',
-        'jev',
-      ));
+      const compaction = await jevCompactionAfterSessionStart(data, () => join(unscopedOmcRoot, 'state', 'jev'), unscopedOmcRoot);
       const guardMessage = await jevDeliveryGuardAtSessionStart(data);
       const noWorkspaceMessage = boundMessages(cleanBlock([compaction.systemMessage, guardMessage].filter(Boolean).join('\n')));
       // validateCwd stops before HOME, which can itself be a checkout. Resolve
@@ -1809,7 +1805,7 @@ async function main() {
 
     // Jev compaction (opt-in point `compaction`): move the hooks module's records to
     // compaction.jsonl; after a compaction that used the built-in summary, add the work-state registry.
-    const compaction = await jevCompactionAfterSessionStart(data, () => join(omcRoot, 'state', 'jev'));
+    const compaction = await jevCompactionAfterSessionStart(data, () => join(omcRoot, 'state', 'jev'), omcRoot);
     if (compaction.context) messages.push(`<session-restore>\n\n${cleanBlock(compaction.context)}\n\n</session-restore>\n\n---\n`);
     // Opt-in task list (OMC_TASK_LIST=1): after a compaction or a resume the open tasks of this agent go back into the context, once.
     let listLineAdded = (compaction.context || '').includes('Open tasks: ');
