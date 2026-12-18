@@ -178,6 +178,22 @@ export function loadEndpointRegistry(env = process.env, { file, onWarning } = {}
   return parseEndpointRegistry(readFileSync(path, 'utf8'), { onWarning });
 }
 
+/**
+ * One named profile of a registry text, validated like parseEndpointRegistry validates it, or null when the name is not defined.
+ * Used by the Jev selection, which needs the chosen profile only; a broken profile of another name is not its concern.
+ */
+export function registryProfile(text, name, { onWarning } = {}) {
+  const warn = onWarning ?? ((message) => process.stderr.write(`${message}\n`));
+  let doc;
+  try {
+    doc = JSON.parse(stripJsoncComments(text));
+  } catch {
+    throw new EndpointProfileError('config', 'endpoint profiles file is not valid JSONC');
+  }
+  if (!isPlain(doc) || !isPlain(doc.profiles) || !Object.hasOwn(doc.profiles, name)) return null;
+  return resolveProfile(name, doc.profiles[name], warn);
+}
+
 /** A literal loopback address (127.0.0.1 or [::1]). `localhost` is not one: it is treated as a remote address. */
 export const isLoopbackEndpoint = (baseUrl) => isLoopbackJevEndpoint(baseUrl);
 
