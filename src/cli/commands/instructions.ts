@@ -4,6 +4,9 @@
  *
  * Exit codes: 0 done (nothing to change included), 2 wrong request or configuration, 3 the instruction
  * file cannot be edited safely, 1 anything else.
+ *
+ * The flow, the exit codes and the closed-PR decline follow ClickHouse/loom integrations/instructions-ci/README.md
+ * (Apache-2.0). No code was copied from it.
  */
 
 import { Command } from 'commander';
@@ -73,6 +76,7 @@ export async function instructionsPlanCommand(options: InstructionsOptions, logg
     const target = chooseInstructionTarget(root, options.target);
     const current = readTarget(root, target);
     const plan = planInstructionFile(current, await activeRules(root, target));
+    checkInstructionBytes(Buffer.from(plan.after));
     if (plan.after === current) {
       logger.log(`No change to ${target}.`);
       return 0;

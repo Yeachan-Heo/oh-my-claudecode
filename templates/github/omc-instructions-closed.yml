@@ -2,6 +2,7 @@
 # When a person closes an omc instructions PR without merging it, this job records the rules that PR
 # added as declined, so that the next `omc instructions plan` does not offer them again. The
 # instruction branch is left as it is. Pull requests from this repository only: never pull_request_target.
+# Follows ClickHouse/loom integrations/instructions-ci/README.md (Apache-2.0); no code was copied from it.
 name: omc-instructions-closed
 
 on:

@@ -5,6 +5,9 @@
  *   a person put back is accepted again.
  * - A closed PR declines the rules it added. The closed-PR workflow records them in a comment marker
  *   `<!-- omc-instructions:declined id1,id2 -->`; only a comment by the trusted login counts.
+ *
+ * Follows ClickHouse/loom integrations/instructions-ci/README.md (Apache-2.0), where the same rules are kept
+ * by hidden markers that only the workflow's identity may write. No code was copied from it.
  */
 
 import { addDeclined, readInstructionsDecisions, updateDeclinedFromReview, writeInstructionsDecisions, type InstructionsDecisions } from './decisions.js';

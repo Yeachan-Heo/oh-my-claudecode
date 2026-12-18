@@ -8,7 +8,7 @@
 import { mkdtempSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
-import { InstructionsError, instructionBlockIds } from './file.js';
+import { checkInstructionBytes, InstructionsError, instructionBlockIds } from './file.js';
 import { commentOnPr, createPr, editPrBody, listPrComments, listPrNumbers } from './github.js';
 import {
   BOT_ENV,
@@ -105,6 +105,7 @@ export function proposeInstructions(root: string, target: string, rules: Instruc
   const merged = branchExists && isAncestor(root, branchRef, baseRef);
   const startRef = branchExists && !merged ? branchRef : baseRef;
   const plan = planInstructionFile(baseContent, rules);
+  checkInstructionBytes(Buffer.from(plan.after));
   if (plan.after === (showFile(root, startRef, target) ?? '')) {
     return { status: 'unchanged', message: `Nothing to change in ${target}.` };
   }
