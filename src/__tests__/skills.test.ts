@@ -155,6 +155,7 @@ describe('Builtin Skills', () => {
         'fix-merge-conflicts',
         'get-pr-comments',
         'graph',
+        'handoff',
         'harbor',
         'hillclimb',
         'how',
