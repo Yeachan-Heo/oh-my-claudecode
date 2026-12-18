@@ -8,7 +8,7 @@
  */
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { spawn, spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { createServer as createHttpServer, type Server } from 'node:http';
 import { createServer as createNetServer } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -120,7 +120,7 @@ function launcher(sb: Sandbox, args: string[], extra: Record<string, string> = {
 
 // A long-lived `run` session. The sh wrapper gives every session its own parent pid, which is the lease key.
 function startSession(sb: Sandbox, extra: Record<string, string>) {
-  const child = spawn('sh', ['-c', '"$0" "$@"; exit $?', process.execPath, SCRIPT, 'run'], {
+  const child = spawn('/bin/sh', ['-c', '"$0" "$@"; exit $?', process.execPath, SCRIPT, 'run'], {
     cwd: sb.root,
     env: sandboxEnv(sb, extra),
     stdio: 'ignore',
@@ -242,7 +242,8 @@ describe('endpoint shapes and redaction', () => {
     const sb = makeSandbox({ chrome: true });
     expect(resolveExecutable({ env: { CHROME_PATH: join(sb.bin, 'chrome'), PATH: '' }, platform: 'linux' })).toBe(join(sb.bin, 'chrome'));
     expect(resolveExecutable({ env: { CHROME_PATH: join(sb.bin, 'absent'), PATH: sb.bin }, platform: 'linux' })).toBeNull();
-    expect(resolveExecutable({ env: { PATH: sb.bin }, platform: 'linux' })).toBe(join(sb.bin, 'chrome'));
+    writeExecutable(join(sb.bin, 'chromium'), '');
+    expect(resolveExecutable({ env: { PATH: sb.bin }, platform: 'linux' })).toBe(join(sb.bin, 'chromium'));
   });
 
   it('rejects a profile with an unknown mode', () => {
