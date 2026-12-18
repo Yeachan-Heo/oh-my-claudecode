@@ -6,6 +6,7 @@
 import { describe, expect, it } from 'vitest';
 
 import { register } from '../../hooks/jev-compaction.mjs';
+import { requestBodyOf, requestCompressFile, toolResultsOf } from '../../scripts/lib/omc-compaction-extras.mjs';
 import { ACTIVE_ENV, fakeDollar } from './jev-compaction-tail-harness.mjs';
 
 const ON = { ...ACTIVE_ENV, OMC_REQUEST_COMPRESS: '1' };
@@ -107,5 +108,36 @@ describe('request compression', () => {
     const fake = fakeDollar({ env: ON, failWrite: () => true });
     const { e, sent } = await request(hooksWith(), fake, [TASK, toolUse('t1', 'Bash'), toolResult('t1', LOG)]);
     expect(sent.init.body).toBe(e.init.body);
+  });
+});
+
+describe('the helpers of the request compression', () => {
+  it('reads a body only when it is JSON with a messages array', () => {
+    expect(requestBodyOf('{"messages":[]}')).toEqual({ messages: [] });
+    expect([requestBodyOf('not json'), requestBodyOf('{"model":"m"}'), requestBodyOf('[]'), requestBodyOf('null')]).toEqual([null, null, null, null]);
+  });
+
+  it('lists the tool results that carry text, with the name of their tool from the body', () => {
+    const body = {
+      messages: [
+        toolUse('a', 'Bash'),
+        { role: 'user', content: [
+          { type: 'tool_result', tool_use_id: 'a', content: 'plain' },
+          { type: 'tool_result', tool_use_id: 'a', content: [{ type: 'text', text: 'one' }, { type: 'text', text: 'two' }] },
+          { type: 'tool_result', tool_use_id: 'a', content: [{ type: 'image', source: {} }] },
+          { type: 'tool_result', tool_use_id: 'z', content: 'no tool named' },
+        ] },
+      ],
+    };
+    expect(toolResultsOf(body).map((r) => [r.id, r.name, r.text])).toEqual([
+      ['a', 'Bash', 'plain'],
+      ['a', 'Bash', 'one\ntwo'],
+      ['z', '', 'no tool named'],
+    ]);
+  });
+
+  it('names the original of a tool result by the session and the tool use id, with unsafe characters replaced', () => {
+    expect(requestCompressFile('sess-1', 'toolu_01A')).toBe('sess-1/toolu_01A.txt');
+    expect(requestCompressFile('a/b c', 'x.y')).toBe('a_b_c/x_y.txt');
   });
 });
