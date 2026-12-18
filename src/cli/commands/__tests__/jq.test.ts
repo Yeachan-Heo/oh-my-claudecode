@@ -1,0 +1,76 @@
+/**
+ * `omc jq` (src/cli/commands/jq.ts): the filter runs in the tool worker, so the worker script (bridge/tool-worker.cjs)
+ * is built here when it is missing. Exit codes are jq's: 3 for a filter that does not compile, 124 for the time limit.
+ */
+import { execFileSync } from 'child_process';
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
+import { tmpdir } from 'os';
+import { join } from 'path';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { jqCommand } from '../jq.js';
+
+const REPO_ROOT = join(import.meta.dirname, '../../../..');
+const WORKER_SCRIPT = join(REPO_ROOT, 'bridge', 'tool-worker.cjs');
+
+let TMP: string;
+
+const stdin = (text: string) => async () => text;
+const noStdin = async (): Promise<string> => {
+  throw new Error('stdin must not be read');
+};
+
+beforeAll(() => {
+  if (!existsSync(WORKER_SCRIPT)) {
+    execFileSync(process.execPath, ['scripts/build-tool-worker.mjs'], { cwd: REPO_ROOT, stdio: 'pipe', timeout: 60_000 });
+  }
+  TMP = mkdtempSync(join(tmpdir(), 'omc-jq-cli-'));
+  writeFileSync(join(TMP, 'data.json'), '{"a":"from file"}');
+}, 60_000);
+
+afterAll(() => {
+  if (TMP) rmSync(TMP, { recursive: true, force: true });
+});
+
+describe('omc jq', () => {
+  it('reads stdin and prints the result, with exit code 0', async () => {
+    const result = await jqCommand(['-c', '.a'], { readStdin: stdin('{"a":1}') });
+    expect(result).toEqual({ code: 0, stdout: '1\n', stderr: '' });
+  }, 30_000);
+
+  it('reads the file argument instead of stdin', async () => {
+    const result = await jqCommand(['-r', '.a', 'data.json'], { cwd: TMP, readStdin: noStdin });
+    expect(result).toEqual({ code: 0, stdout: 'from file\n', stderr: '' });
+  }, 30_000);
+
+  it('does not read stdin with -n, and passes --arg and --argjson to the filter', async () => {
+    const result = await jqCommand(['-n', '-c', '--arg', 's', 'x', '--argjson', 'n', '7', '[$s, $n]'], {
+      readStdin: noStdin,
+    });
+    expect(result).toEqual({ code: 0, stdout: '["x",7]\n', stderr: '' });
+  }, 30_000);
+
+  it('exits with jq\'s code 3 and prints jq\'s message for a filter that does not compile', async () => {
+    const result = await jqCommand(['.['], { readStdin: stdin('{}') });
+    expect(result.code).toBe(3);
+    expect(result.stdout).toBe('');
+    expect(result.stderr).toMatch(/syntax error/);
+  }, 30_000);
+
+  it('exits with 124 when the filter runs past --timeout', async () => {
+    const result = await jqCommand(['--timeout', '200', '[repeat(1)]'], { readStdin: stdin('1') });
+    expect(result.code).toBe(124);
+    expect(result.stderr).toMatch(/time limit/);
+  }, 30_000);
+
+  it('exits with 2 and the usage line when no filter is given', async () => {
+    const result = await jqCommand([], { readStdin: noStdin });
+    expect(result.code).toBe(2);
+    expect(result.stderr).toMatch(/Usage: omc jq/);
+  });
+
+  it('exits with 2 for an unknown option', async () => {
+    const result = await jqCommand(['--nosuchoption', '.'], { readStdin: noStdin });
+    expect(result.code).toBe(2);
+    expect(result.stderr).toMatch(/Unknown option/);
+  });
+});
