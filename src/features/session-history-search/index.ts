@@ -120,7 +120,7 @@ function pathKey(value: string): string {
   return process.platform === 'win32' ? normalized.toLowerCase() : normalized;
 }
 
-function isConfinedPath(filePath: string, boundary: string): boolean {
+export function isConfinedPath(filePath: string, boundary: string): boolean {
   try {
     const rel = relative(boundary, realpathSync(filePath));
     return rel === '' || (!isAbsolute(rel) && rel !== '..' && !rel.startsWith(`..${sep}`));
