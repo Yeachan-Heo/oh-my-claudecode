@@ -292,7 +292,7 @@ async function discordAction(request: ChannelActionRequest, http: HttpClient, ch
         method: 'POST',
         url: `${base}/messages`,
         headers: { Authorization: `Bot ${chat.token}`, 'Content-Type': `multipart/form-data; boundary=${boundary}` },
-        body,
+        bytes: body,
       });
       if (response.status < 200 || response.status >= 300) throw new Error(`discord upload: HTTP ${response.status}`);
       return `uploaded ${name}`;
@@ -311,7 +311,7 @@ async function slackApi(
   form = false,
 ): Promise<{ ts?: string; upload_url?: string; file_id?: string }> {
   const body = form
-    ? new URLSearchParams(Object.entries(payload).map(([key, value]) => [key, String(value)])).toString()
+    ? new URLSearchParams(Object.entries(payload).map(([key, value]): [string, string] => [key, String(value)])).toString()
     : JSON.stringify(payload);
   const response = await http({
     method: 'POST',
@@ -366,7 +366,7 @@ async function slackAction(request: ChannelActionRequest, http: HttpClient, chat
         method: 'POST',
         url: ticket.upload_url,
         headers: { 'Content-Type': 'application/octet-stream' },
-        body: bytes,
+        bytes,
       });
       if (sent.status < 200 || sent.status >= 300) throw new Error(`slack upload: HTTP ${sent.status}`);
       await slackApi(http, chat.token, 'files.completeUploadExternal', {

@@ -260,7 +260,7 @@ describe("runChannelAction: upload-file", () => {
     expect(calls[0].method).toBe("POST");
     expect(calls[0].url).toBe("https://discord.com/api/v10/channels/C1/messages");
     expect(calls[0].headers["Content-Type"]).toMatch(/^multipart\/form-data; boundary=/);
-    const body = Buffer.from(calls[0].body as Uint8Array).toString("latin1");
+    const body = Buffer.from(calls[0].bytes as Uint8Array).toString("latin1");
     expect(body).toContain('name="payload_json"');
     expect(body).toContain('name="files[0]"; filename="notes.txt"');
     expect(body).toContain("hello file");
@@ -281,7 +281,7 @@ describe("runChannelAction: upload-file", () => {
     expect(String(calls[0].body)).toContain("filename=notes.txt");
     expect(String(calls[0].body)).toContain("length=10");
     expect(calls[1].url).toBe("https://files.slack.test/u1");
-    expect(Buffer.from(calls[1].body as Uint8Array).toString("utf8")).toBe("hello file");
+    expect(Buffer.from(calls[1].bytes as Uint8Array).toString("utf8")).toBe("hello file");
     expect(calls[2].url).toBe("https://slack.com/api/files.completeUploadExternal");
     expect(jsonBody(2)).toEqual({ files: [{ id: "F1", title: "Notes" }], channel_id: "S1" });
   });
