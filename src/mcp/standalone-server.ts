@@ -23,6 +23,7 @@ import { disconnectAll as disconnectAllLsp } from '../tools/lsp/index.js';
 import { optInInstructions } from '../tools/opt-in-tools.js';
 import { configureCustomTools, reloadCustomTools } from '../tools/custom/state.js';
 import { configureExtManager, isExtManagerEnabled } from './ext-manager.js';
+import { closeAllSkillMcp } from './skill-mcp.js';
 import { isToolGroupEnabled, parseEnabledGroups } from '../../scripts/lib/tool-groups.mjs';
 import { TOOL_CATEGORIES } from '../constants/index.js';
 
@@ -124,6 +125,11 @@ async function gracefulShutdown(signal: string): Promise<void> {
   }
   try {
     await disconnectAllLsp();
+  } catch {
+    // Best-effort — do not block exit
+  }
+  try {
+    await closeAllSkillMcp();
   } catch {
     // Best-effort — do not block exit
   }

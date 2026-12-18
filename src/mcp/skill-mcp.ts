@@ -27,10 +27,17 @@ const NAME_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
 const START_LIMIT_MS = 15_000;
 const LIST_LIMIT_MS = 15_000;
 const CALL_LIMIT_MS = 60_000;
+/** A server that no call has used for this long is closed. The next call starts it again. */
+const IDLE_LIMIT_MS = 5 * 60_000;
 /** A result of a skill server is cut to this many bytes, frame included. */
 const RESULT_LIMIT_BYTES = 20 * 1024;
 
-const connections = new Map<string, { client: Client }>();
+interface Connection {
+  client: Client;
+  idleTimer?: ReturnType<typeof setTimeout>;
+}
+
+const connections = new Map<string, Connection>();
 const starting = new Map<string, Promise<Client>>();
 
 function errorResult(text: string): ToolResult {
@@ -138,6 +145,19 @@ async function startConnection(config: SkillMcpServerConfig): Promise<Client> {
   return client;
 }
 
+/** Restarts the idle timer of a running server; the timer does not keep the process alive. */
+function touch(key: string): void {
+  const connection = connections.get(key);
+  if (!connection) return;
+  if (connection.idleTimer) clearTimeout(connection.idleTimer);
+  connection.idleTimer = setTimeout(() => {
+    if (connections.get(key) !== connection) return;
+    connections.delete(key);
+    connection.client.close().catch(() => undefined);
+  }, IDLE_LIMIT_MS);
+  connection.idleTimer.unref();
+}
+
 /** The client of a skill server: the running one, the one that is starting, or a new one. */
 function connectionClient(key: string, config: SkillMcpServerConfig): Promise<Client> {
   const existing = connections.get(key);
@@ -160,9 +180,12 @@ function connectionClient(key: string, config: SkillMcpServerConfig): Promise<Cl
   return pending;
 }
 
-/** The client of a server that a skill declares, started if it is not running. */
+/** The client of a server that a skill declares, started if it is not running. Each use restarts its idle timer. */
 async function serverClient(skill: string, server: string): Promise<Client> {
-  return connectionClient(`${skill}:${server}`, resolveServer(skill, server));
+  const key = `${skill}:${server}`;
+  const client = await connectionClient(key, resolveServer(skill, server));
+  touch(key);
+  return client;
 }
 
 async function callSkillTool(
@@ -237,7 +260,12 @@ export const skillMcpTools: ToolDef[] = [skillMcpListTool, skillMcpCallTool];
 
 /** Closes every connection of a skill server. Called when the standalone server shuts down. */
 export async function closeAllSkillMcp(): Promise<void> {
-  const clients = [...connections.values()].map((connection) => connection.client);
+  const closing = [...connections.values()];
   connections.clear();
-  await Promise.all(clients.map((client) => client.close().catch(() => undefined)));
+  await Promise.all(
+    closing.map((connection) => {
+      if (connection.idleTimer) clearTimeout(connection.idleTimer);
+      return connection.client.close().catch(() => undefined);
+    }),
+  );
 }
