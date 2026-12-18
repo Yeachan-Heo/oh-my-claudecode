@@ -4,11 +4,12 @@
 // dropped; a position left without its quotes is dropped; a write that would leave nothing is refused. An update that brings a new uncovered
 // quote is refused too, and nothing is written. Rules are suggested in rules-suggested.md and never stored elsewhere by this script.
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync, copyFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, copyFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { pathToFileURL } from 'node:url';
 import { normalizeText } from './lib/owner-prompts.mjs';
+import { readJsonIfExists, writeAtomic } from './lib/store.mjs';
 
 const KINDS = ['focus_areas', 'asks', 'rules'];
 const MAXIMUM_QUOTE_CHARACTERS = 240;
@@ -113,17 +114,6 @@ function suggestedMarkdown(rules) {
     for (const quote of rule.quotes) lines.push(`  - "${quote.text}" (${quote.at})`);
   }
   return `${lines.join('\n')}\n`;
-}
-
-// Writes through a temporary file, so a reader never sees half of a file.
-function writeAtomic(file, text) {
-  const temporary = `${file}.tmp`;
-  writeFileSync(temporary, text, { mode: 0o600 });
-  renameSync(temporary, file);
-}
-
-function readJsonIfExists(file, fallback) {
-  return existsSync(file) ? JSON.parse(readFileSync(file, 'utf-8')) : fallback;
 }
 
 function parseOptions(argv) {

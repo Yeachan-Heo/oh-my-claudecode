@@ -146,7 +146,6 @@ describe('owner-goals request ledger: grouping', () => {
 
   it('refuses continue into a request of another root', () => {
     setup();
-    run(['apply', '-'], { decisions: [{ decision: 'ignore', sessions: ['s3'], reason: 'Not a goal' }] });
     run(['apply', '-'], { decisions: [{ decision: 'new', sessions: ['s1'], title: 'Build the request cards' }] });
     const requestId = firstRequestId();
 
