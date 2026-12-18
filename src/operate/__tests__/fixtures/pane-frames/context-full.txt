@@ -1,0 +1,3 @@
+Claude Code
+Prompt is too long
+❯ 

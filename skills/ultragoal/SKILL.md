@@ -78,6 +78,11 @@ the commands below and in generated handoffs with `oh-my-claudecode.js`, or use
    (`architectStatus`), and pass `--quality-gate-json` containing
    `aiSlopCleaner`, `verification`, and `codeReview` evidence (all clean).
 
+   Before the final story, run `omc ultragoal validation-plan --json`. It returns the risk level and the lanes
+   (`unit`, `types-lint`, `qa`, `code-review`, `architect-review`) for the changed paths. Run every lane it returns
+   before the final checkpoint. A docs-only change needs `qa`; a change under auth, migrations, data deletion,
+   public API or hook files needs all five. Pass `--risk` only to raise the level.
+
 4. If the final review is not clean, do NOT mark complete. Record blockers:
    ```
    omc ultragoal record-review-blockers --goal-id G00X-... \

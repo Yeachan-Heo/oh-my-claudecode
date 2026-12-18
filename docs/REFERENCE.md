@@ -716,6 +716,52 @@ omc checkpoint rollback <id> --force
 - `rollback` refuses to discard uncommitted changes unless `--force` is passed
 - Requires a git repository; no external storage is involved
 
+### `omc finalize`
+
+Completion gate with receipts. The commands work without any switch; the Stop-hook gate and the ultragoal final-checkpoint check run only with `OMC_FINALIZE=1` (default off). The project lists its checks in the `finalize` section of `.claude/omc.jsonc` (`commands` with `name`, `run`, optional `lane` and `timeoutSec`; `requirePr` and `requireReview`, both default false).
+
+```bash
+omc finalize init            # propose commands from package.json
+omc finalize init --yes      # save the proposal (after you confirm it)
+omc finalize run             # run every command and write its receipt
+omc finalize check [--lanes unit,types-lint] [--json]
+omc finalize record-review --verdict APPROVE --evidence "what was reviewed"
+omc finalize require --session <id>
+```
+
+- A receipt is valid only for the commit it was produced on, and only while the working tree is clean outside the OMC state directory. A new commit makes every receipt stale.
+- `check` exits 0 only for `COMPLETE`. `NOT_CONFIGURED` (no section) and `OWNER_CONFIRMATION_REQUIRED` exit non-zero.
+- With `OMC_FINALIZE=1` the Stop hook blocks a completion claim while receipts for HEAD are missing. It names the missing commands. It blocks at most 3 times per session and commit, and re-blocks on a stop_hook_active re-entry only when the missing set changed.
+- `omc finalize init` rewrites `.claude/omc.jsonc` as plain JSON, so comments in that file are not kept.
+
+### `omc operate`
+
+Drives a Claude session that runs in a tmux pane toward a goal. It sends nothing unless you run `start` or `resume`. The loop observes the pane, classifies it (`working`, `completed`, `stalled`, `awaiting_input`, `rate_limited`, `api_error`, `context_full`, `pane_dead`), repairs what is stuck within a budget, and lets the finalize gate decide completion.
+
+```bash
+omc operate observe --pane %7 [--json]                 # read-only: pane class and linked session
+omc operate start --goal "<text>" [--pane %7] [--max-iterations 10] [--no-finalize] [--restart] [--detach]
+omc operate status [<id>] [--json]
+omc operate resume <id>
+omc operate stop <id>
+```
+
+- A pane is linked to a session through its SessionStart marker (`tmux_pane` and `transcript_path` in `<omcRoot>/state/sessions/<id>/session-started.json`). Without `--pane`, `start` launches `claude` in a new pane and waits up to 30 s for its marker. A pane without a marker, or whose marker names another session, is `blocked`, and nothing is sent.
+- `start` needs the `finalize` section of `.claude/omc.jsonc`. Without it, run `omc finalize init` or pass `--no-finalize`; a run with `--no-finalize` ends as `completed_unverified`, never `COMPLETE`.
+- Budget: `--max-iterations` (default 10 observations), 3 repairs per class and 8 in total. A send the pane did not take is not counted.
+- Repairs are fixed texts. `awaiting_input` stops the run for you to answer in the pane. A rate limit is answered by the `omc wait` daemon when it runs; otherwise the loop sends the resume sequence once per limit screen.
+- `--restart` replaces a pane that exited with `claude --resume <session>`. A receipt (session id, transcript size and hash of its last 64 KiB, git state) is written and read back first; without it nothing is restarted.
+- State is kept in `<omcRoot>/state/operate/<id>.json`. `resume` continues any run that is not terminal (`complete`, `completed_unverified`, `budget_exhausted`, `pane_dead`).
+
+Recording the pane frames of the four classes that a live session can show (`working`, `completed`, `awaiting_input`, `stalled`) into the operate corpus needs a logged-in Claude Code session. Owner command:
+
+```bash
+node scripts/record-pane-frames.mjs record --provider claude --cwd <project dir> --step 'wait:<regex>' ...
+node scripts/record-pane-frames.mjs extract --from <frames.txt> --state <working|completed|awaiting_input|stalled> --source recorded --corpus src/operate/__tests__/fixtures/pane-frames
+```
+
+The operate manifest also needs `alive`, `pane_unchanged_ms`, `transcript_unchanged_ms` and `last_entry` for each recorded frame; `class` replaces `state`.
+
 ### `omc lookout`
 
 Pre-flight danger scan for autonomous runs. Before an unattended effort starts (graph run, autopilot, launch, a multi-agent team), lookout scans the task briefing and the workspace state and reports machine-readable findings. Advisory by design: it never blocks, never mutates, and has no skip-file backdoor.
