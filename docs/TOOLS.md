@@ -888,7 +888,7 @@ Views are stored as files with mode `0600` in `github-cache/` under `CLAUDE_PLUG
 | `OMC_GITHUB_CACHE_SOFT_TTL_SEC` | `300` | Seconds a stored view is returned without a refresh. An older view is returned and refreshed in the background. |
 | `OMC_GITHUB_CACHE_HARD_TTL_SEC` | `604800` | Seconds after which a stored view is not used any more; the next read fetches it again, and the sweep removes it (at most once an hour). |
 | `OMC_GITHUB_BOT_TOKEN` | unset | Token of a `pat` profile. Read from the environment, or from the secrets helper when `OMC_SECRETS_HELPER=1`. Never printed. |
-| `OMC_GITHUB_APP_PRIVATE_KEY` | unset | PEM private key of a `app-installation` profile's GitHub App. Same sources as the bot token. Never printed. |
+| `OMC_GITHUB_APP_PRIVATE_KEY` | unset | PEM private key of an `app-installation` profile's GitHub App. Same sources as the bot token. Never printed. |
 
 ### Identity
 
@@ -904,13 +904,13 @@ By default the github tools run `gh` with the caller's login. Name an identity i
 | `oauth` | `gh auth login` into the profile directory | yes |
 | `app-installation` | GitHub App private key in `OMC_GITHUB_APP_PRIVATE_KEY`, `appId`, `installationId`, `permissions`, optional `apiBaseUrl` | no, reads only |
 
-An `app-installation` read mints an installation token that names only the repository being read and the configured `permissions`. The reply is refused (`installation-mismatch`, `permissions-mismatch`) unless it names exactly that repository and grants no more than was asked. The token is minted for each fetch and never stored; a stored view is read without one. `apiBaseUrl` defaults to `https://api.github.com`; a loopback `http` address is accepted for tests.
+An `app-installation` read mints an installation token that names only the repository being read and the configured `permissions`. The reply is refused (`installation-mismatch`, `permissions-mismatch`) unless it names exactly that repository and grants no more than was asked. The token is minted for each fetch and never stored; a stored view is read without one. `apiBaseUrl` defaults to `https://api.github.com`; a loopback `http` address (for a local proxy) is accepted too.
 
 Without a profile, `github_publish` refuses to write, so nothing is written as the caller's own login.
 
 #### `github_publish`
 
-Writes as the profile on the repository of the working directory's `origin` remote. The input has no repository field. `action` is one of `create_issue`, `create_comment`, `add_assignee`, `edit`, `ready`, `merge`, `close`, `request_review` and `inspect_pr`; each takes the fields of its own kind, and an unknown field is an error. `add_assignee` and `merge` take `expectedHeadCommit` and write only when the pull request head is that commit (`head-moved` otherwise). `merge` takes `method`: `merge`, `squash` or `rebase`. A `app-installation` profile is refused with `app-read-only`.
+Writes as the profile on the repository of the working directory's `origin` remote. The input has no repository field. `action` is one of `create_issue`, `create_comment`, `add_assignee`, `edit`, `ready`, `merge`, `close`, `request_review` and `inspect_pr`; each takes the fields of its own kind, and an unknown field is an error. `add_assignee` and `merge` take `expectedHeadCommit` and write only when the pull request head is that commit (`head-moved` otherwise). `merge` takes `method`: `merge`, `squash` or `rebase`. An `app-installation` profile is refused with `app-read-only`.
 
 #### `github_identity_status`
 
