@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+/* global process, setTimeout */
 // Holder of the keep-awake leases (scripts/lib/keep-awake.mjs): a detached process that runs one sleep inhibitor while any lease
 // is live. Once none is, it removes its record and ends, which ends the inhibitor too. It reads no session input.
 import { spawn } from 'child_process';

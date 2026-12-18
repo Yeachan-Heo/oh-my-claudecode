@@ -1,3 +1,4 @@
+/* global process, console, URL */
 // Keeps the computer awake while an OMC session works (opt-in: OMC_KEEP_AWAKE=1).
 //
 // Each session writes a lease file with an expiry time. A detached holder (scripts/keep-awake-holder.mjs) runs one OS sleep
