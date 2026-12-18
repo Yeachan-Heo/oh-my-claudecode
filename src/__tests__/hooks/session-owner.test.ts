@@ -1,0 +1,199 @@
+import { spawn, spawnSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { pathToFileURL, fileURLToPath } from 'node:url';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { identity } from '../../../scripts/lib/cache-occupancy.mjs';
+import {
+  checkOwner,
+  claimSession,
+  ownershipMode,
+  releaseSession,
+  resolveHostPid,
+} from '../../../scripts/lib/session-owner.mjs';
+
+const OWNER_MODULE = fileURLToPath(new URL('../../../scripts/lib/session-owner.mjs', import.meta.url));
+const OCCUPANCY_MODULE = fileURLToPath(new URL('../../../scripts/lib/cache-occupancy.mjs', import.meta.url));
+const SESSION = 'session-owner-test';
+
+let sandbox: string;
+let ownerFile: string;
+
+beforeEach(() => {
+  sandbox = mkdtempSync(join(tmpdir(), 'session-owner-'));
+  vi.stubEnv('OMC_HOME', join(sandbox, 'omc-home'));
+  vi.stubEnv('OMC_SESSION_OWNER_PID', '');
+  vi.stubEnv('OMC_TEAM_WORKER', '');
+  ownerFile = join(sandbox, 'omc-home', 'state', 'session-owners', `${SESSION}.json`);
+});
+
+afterEach(() => {
+  vi.unstubAllEnvs();
+  rmSync(sandbox, { recursive: true, force: true });
+});
+
+function writeOwner(pid: number, pidStartedAt: string | null) {
+  mkdirSync(join(ownerFile, '..'), { recursive: true });
+  writeFileSync(ownerFile, `${JSON.stringify({ pid, pidStartedAt, claimedAt: new Date().toISOString() })}\n`);
+}
+
+function readOwner(): { pid: number; pidStartedAt: string | null; claimedAt: string } {
+  return JSON.parse(readFileSync(ownerFile, 'utf8'));
+}
+
+function deadPid(): number {
+  return spawnSync(process.execPath, ['-e', '']).pid as number;
+}
+
+describe('resolveHostPid', () => {
+  it('uses a valid OMC_SESSION_OWNER_PID', () => {
+    expect(resolveHostPid({ OMC_SESSION_OWNER_PID: '4321' })).toBe(4321);
+  });
+
+  it.each(['', 'x', '1', '-5', '0'])('falls back to the parent PID for %j', (value) => {
+    expect(resolveHostPid({ OMC_SESSION_OWNER_PID: value })).toBe(process.ppid);
+  });
+
+  it('falls back to the parent PID when the variable is absent', () => {
+    expect(resolveHostPid({})).toBe(process.ppid);
+  });
+});
+
+describe('ownershipMode', () => {
+  it('is off unless the switch names observe or enforce', () => {
+    expect(ownershipMode({})).toBe('off');
+    expect(ownershipMode({ OMC_SESSION_OWNERSHIP: 'on' })).toBe('off');
+    expect(ownershipMode({ OMC_SESSION_OWNERSHIP: 'off' })).toBe('off');
+  });
+
+  it('reads observe and enforce ignoring case and surrounding spaces', () => {
+    expect(ownershipMode({ OMC_SESSION_OWNERSHIP: ' Observe ' })).toBe('observe');
+    expect(ownershipMode({ OMC_SESSION_OWNERSHIP: 'ENFORCE' })).toBe('enforce');
+  });
+
+  it('is off inside a team worker whatever the switch says', () => {
+    expect(ownershipMode({ OMC_SESSION_OWNERSHIP: 'enforce', OMC_TEAM_WORKER: 'team/worker-1' })).toBe('off');
+  });
+});
+
+describe('claimSession', () => {
+  it('writes the owner file under the global state root when the session has no owner', () => {
+    expect(claimSession(SESSION, 4001, 'start-4001')).toBe('claimed');
+    const owner = readOwner();
+    expect(owner.pid).toBe(4001);
+    expect(owner.pidStartedAt).toBe('start-4001');
+    expect(Number.isNaN(Date.parse(owner.claimedAt))).toBe(false);
+  });
+
+  it('rewrites the record of its own PID', () => {
+    writeOwner(process.pid, 'old-start');
+    expect(claimSession(SESSION, process.pid, 'new-start')).toBe('claimed');
+    expect(readOwner().pidStartedAt).toBe('new-start');
+  });
+
+  it('is held by a live owner with the same start identity and leaves the file unchanged', () => {
+    const parentStart = identity(process.ppid);
+    expect(parentStart).toBeTruthy();
+    writeOwner(process.ppid, parentStart);
+    expect(claimSession(SESSION, process.pid, identity(process.pid))).toBe('held');
+    expect(readOwner().pid).toBe(process.ppid);
+  });
+
+  it('takes over a dead owner', () => {
+    writeOwner(deadPid(), 'start');
+    expect(claimSession(SESSION, process.pid, identity(process.pid))).toBe('claimed');
+    expect(readOwner().pid).toBe(process.pid);
+  });
+
+  it('takes over when the owner PID now has another start identity', () => {
+    writeOwner(process.ppid, 'an-older-start');
+    expect(claimSession(SESSION, process.pid, identity(process.pid))).toBe('claimed');
+    expect(readOwner().pid).toBe(process.pid);
+  });
+
+  it('writes nothing when the probe does not answer for a live owner', () => {
+    writeOwner(process.ppid, 'some-start');
+    expect(claimSession(SESSION, process.pid, 'start-self', { probe: () => null })).toBe('unknown');
+    expect(readOwner().pid).toBe(process.ppid);
+  });
+
+  it('refuses a session id that is not a safe file name', () => {
+    expect(claimSession('../escape', 4001, 'start')).toBe('invalid');
+    expect(claimSession('', 4001, 'start')).toBe('invalid');
+    expect(existsSync(join(sandbox, 'omc-home', 'state', 'escape.json'))).toBe(false);
+  });
+
+  it('lets exactly one of two concurrent claims win', async () => {
+    const script = join(sandbox, 'claim-child.mjs');
+    writeFileSync(script, `
+      const { claimSession } = await import(${JSON.stringify(pathToFileURL(OWNER_MODULE).href)});
+      const { identity } = await import(${JSON.stringify(pathToFileURL(OCCUPANCY_MODULE).href)});
+      console.log(claimSession(${JSON.stringify(SESSION)}, process.pid, identity(process.pid)));
+      setTimeout(() => process.exit(0), 1500);
+    `);
+    const runChild = () => new Promise<string>((resolve, reject) => {
+      const child = spawn(process.execPath, [script], {
+        env: { ...process.env, OMC_HOME: join(sandbox, 'omc-home') },
+        stdio: ['ignore', 'pipe', 'inherit'],
+      });
+      let out = '';
+      child.stdout.on('data', (chunk) => { out += chunk; });
+      child.on('error', reject);
+      child.on('close', () => resolve(out.trim()));
+    });
+    const results = await Promise.all([runChild(), runChild()]);
+    expect(results.filter((result) => result === 'claimed')).toHaveLength(1);
+    expect(results.filter((result) => result === 'held')).toHaveLength(1);
+  }, 20_000);
+});
+
+describe('checkOwner', () => {
+  it('answers own for the owner PID without calling the probe', () => {
+    writeOwner(process.pid, 'self');
+    const probe = vi.fn(() => 'never');
+    expect(checkOwner(SESSION, process.pid, { probe })).toBe('own');
+    expect(probe).not.toHaveBeenCalled();
+  });
+
+  it('answers own and claims the session when there is no file', () => {
+    expect(checkOwner(SESSION, process.pid)).toBe('own');
+    expect(readOwner().pid).toBe(process.pid);
+  });
+
+  it('answers foreign for a live owner whose identity still matches', () => {
+    writeOwner(process.ppid, identity(process.ppid));
+    expect(checkOwner(SESSION, process.pid)).toBe('foreign');
+  });
+
+  it('answers unknown when the probe gives no identity, within the 500 ms limit', () => {
+    writeOwner(process.ppid, 'some-start');
+    const probe = vi.fn(() => null);
+    expect(checkOwner(SESSION, process.pid, { probe })).toBe('unknown');
+    expect(probe).toHaveBeenCalledWith(process.ppid, 500);
+  });
+
+  it('takes over a dead owner and answers own', () => {
+    writeOwner(deadPid(), 'start');
+    expect(checkOwner(SESSION, process.pid)).toBe('own');
+    expect(readOwner().pid).toBe(process.pid);
+  });
+});
+
+describe('releaseSession', () => {
+  it('removes the file that names the own PID', () => {
+    writeOwner(process.pid, 'self');
+    expect(releaseSession(SESSION, process.pid)).toBe(true);
+    expect(existsSync(ownerFile)).toBe(false);
+  });
+
+  it('keeps the file that names another PID', () => {
+    writeOwner(process.ppid, 'other');
+    expect(releaseSession(SESSION, process.pid)).toBe(false);
+    expect(readOwner().pid).toBe(process.ppid);
+  });
+
+  it('does nothing when there is no file', () => {
+    expect(releaseSession(SESSION, process.pid)).toBe(false);
+  });
+});
