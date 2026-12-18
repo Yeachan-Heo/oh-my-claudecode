@@ -7,7 +7,6 @@
  */
 
 import { existsSync } from 'node:fs';
-import { homedir } from 'node:os';
 import { join, resolve, sep } from 'node:path';
 import {
   appendJsonLine,
@@ -17,6 +16,7 @@ import {
   resumeLogPath,
 } from '../../../scripts/lib/session-recover.mjs';
 import { type RecoverCandidate, scanRecoverableSessions } from '../../features/session-recovery/scan.js';
+import { getClaudeConfigDir } from '../../utils/config-dir.js';
 import { buildTmuxShellCommand, isClaudeAvailable, isTmuxAvailable, tmuxExec } from '../tmux-utils.js';
 
 export const RESUME_WINDOW_MS = 5 * 60_000;
@@ -64,7 +64,7 @@ export async function recoverListCommand(options: ScanSettings & { json?: boolea
 
 /** The host's own plugin folder is found again by the host; any other saved plugin root is passed explicitly. */
 function isHostPluginDir(root: string): boolean {
-  const hostPlugins = resolve(join(homedir(), '.claude', 'plugins'));
+  const hostPlugins = resolve(join(getClaudeConfigDir(), 'plugins'));
   const target = resolve(root);
   return target === hostPlugins || target.startsWith(`${hostPlugins}${sep}`);
 }

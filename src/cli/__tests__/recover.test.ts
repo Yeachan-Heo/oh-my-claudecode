@@ -68,13 +68,14 @@ function sessionRow(f: Fixture, sid: string, record: Record<string, unknown> = {
   }));
 }
 
+// tmuxExec prepends its global flags (-u), so the subcommand is searched for in the argv, not read at a fixed position.
 function calls(f: Fixture, name = 'tmux', sub = 'new-session'): string[][] {
   if (!existsSync(f.log)) return [];
   return readFileSync(f.log, 'utf-8')
     .split('\n')
     .filter((line) => line.length > 0)
     .map((line) => line.split('\t'))
-    .filter((argv) => argv[0] === name && argv[1] === sub);
+    .filter((argv) => argv[0] === name && argv.includes(sub));
 }
 
 function captured(): { lines: string[]; out: (line: string) => void } {
