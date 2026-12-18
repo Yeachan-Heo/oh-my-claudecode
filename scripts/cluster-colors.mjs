@@ -1,4 +1,3 @@
-/* global console, process */
 // Colour clustering for the design-extract skill: CIEDE2000 distance, a merge of
 // near-duplicates (delta E below 2) and k-means++ seeding (k = 8 by default).
 //
@@ -9,6 +8,7 @@
 // The CIEDE2000 formulas follow Sharma, Wu and Dalal (2005) as published by the
 // authors. The reference pair in the tests comes from that paper.
 
+import console from 'node:console';
 import { readFileSync, writeFileSync } from 'node:fs';
 import process from 'node:process';
 import { parseArgs } from 'node:util';

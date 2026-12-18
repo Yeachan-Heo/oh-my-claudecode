@@ -1,4 +1,3 @@
-/* global console, process */
 // Deterministic design-token extraction for the design-extract skill.
 //
 // Reads literal values only: custom properties declared in :root (CSS),
@@ -12,6 +11,7 @@
 // Confidence scheme adapted from claude-octopus (MIT),
 // .claude/skills/extract-skill/SKILL.md.
 
+import console from 'node:console';
 import { mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { basename, join, relative, resolve, sep } from 'node:path';
 import process from 'node:process';
