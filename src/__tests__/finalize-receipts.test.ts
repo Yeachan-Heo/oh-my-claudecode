@@ -4,9 +4,9 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 // @ts-expect-error the finalize core is a standalone hook-safe JavaScript module
-import { isReceiptValid, proposeFinalizeCommands, readReceipt, runCheck, writeFinalizeSection } from '../../scripts/lib/finalize-receipts.mjs';
+import { isReceiptValid, readReceipt, runCheck } from '../../scripts/lib/finalize-receipts.mjs';
 // @ts-expect-error the finalize core is a standalone hook-safe JavaScript module
-import { readProjectFinalizeSection } from '../../scripts/lib/finalize-config.mjs';
+import { proposeFinalizeCommands, readProjectFinalizeSection, writeFinalizeSection } from '../../scripts/lib/finalize-config.mjs';
 
 const GIT_ENV = {
   GIT_AUTHOR_NAME: 'test',

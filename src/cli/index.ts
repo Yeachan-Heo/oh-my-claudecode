@@ -55,6 +55,7 @@ import { capabilitiesCheckCommand, capabilitiesLockCommand } from './commands/ca
 import { sessionSearchCommand } from './commands/session-search.js';
 import { sessionFrictionReportCommand } from './commands/session-friction-report.js';
 import { qualityGatesListCommand } from './commands/quality-gates.js';
+import { finalizeInit, finalizeRun } from './commands/finalize.js';
 import { teamCommand } from './commands/team.js';
 import { ralphthonCommand } from './commands/ralphthon.js';
 import { ultragoalCommand, ULTRAGOAL_HELP } from './commands/ultragoal.js';
@@ -1252,6 +1253,28 @@ qualityGatesCmd
   .option('--json', 'Output as JSON')
   .action((options) => {
     console.log(qualityGatesListCommand(options.stage, options.json));
+  });
+
+/**
+ * `omc finalize` — completion gate with receipts.
+ */
+const finalizeCmd = program
+  .command('finalize')
+  .description('Completion gate: run the configured finalize commands and keep their receipts');
+
+finalizeCmd
+  .command('init')
+  .description('Propose finalize commands from package.json; --yes saves them to .claude/omc.jsonc')
+  .option('--yes', 'save the proposal to .claude/omc.jsonc')
+  .action((options) => {
+    process.exitCode = finalizeInit({ cwd: process.cwd(), yes: options.yes === true });
+  });
+
+finalizeCmd
+  .command('run')
+  .description('Run every configured finalize command and write its receipt')
+  .action(async () => {
+    process.exitCode = await finalizeRun({ cwd: process.cwd() });
   });
 
 /**

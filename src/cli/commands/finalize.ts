@@ -1,0 +1,78 @@
+import { existsSync, readFileSync } from "fs";
+import { join } from "path";
+import { loadConfig } from "../../config/loader.js";
+import { getOmcRoot } from "../../lib/worktree-paths.js";
+// @ts-expect-error the finalize core is a standalone hook-safe JavaScript module
+import { runCheck } from "../../../scripts/lib/finalize-receipts.mjs";
+// @ts-expect-error the finalize core is a standalone hook-safe JavaScript module
+import { proposeFinalizeCommands, writeFinalizeSection } from "../../../scripts/lib/finalize-config.mjs";
+
+export interface FinalizeCommand {
+  name: string;
+  run: string;
+  lane?: string;
+  timeoutSec?: number;
+}
+
+export interface FinalizeReceipt {
+  name: string;
+  lane: string | null;
+  head: string | null;
+  exitCode: number | null;
+  timedOut: boolean;
+  at: string;
+}
+
+export interface FinalizeInitOptions {
+  cwd: string;
+  yes?: boolean;
+  out?: (line: string) => void;
+}
+
+/** Proposes finalize commands from package.json. Writes `.claude/omc.jsonc` only with `yes` (the owner's confirmation). */
+export function finalizeInit({ cwd, yes = false, out = console.log }: FinalizeInitOptions): number {
+  const packagePath = join(cwd, "package.json");
+  if (!existsSync(packagePath)) {
+    out("omc finalize init: no package.json in this directory; add the commands to .claude/omc.jsonc by hand.");
+    return 1;
+  }
+  const proposal = proposeFinalizeCommands(JSON.parse(readFileSync(packagePath, "utf8"))) as FinalizeCommand[];
+  if (proposal.length === 0) {
+    out("omc finalize init: package.json has no test, lint, typecheck or build script to propose.");
+    return 1;
+  }
+  out("Proposed finalize commands:");
+  for (const command of proposal) {
+    out(`  ${command.name}: ${command.run}${command.lane ? ` (lane ${command.lane})` : ""}`);
+  }
+  if (!yes) {
+    out("Nothing written. Run `omc finalize init --yes` to save this as the finalize section of .claude/omc.jsonc.");
+    return 0;
+  }
+  writeFinalizeSection(cwd, { commands: proposal, requirePr: false, requireReview: false });
+  out("Saved the finalize section to .claude/omc.jsonc.");
+  return 0;
+}
+
+export interface FinalizeRunOptions {
+  cwd: string;
+  out?: (line: string) => void;
+}
+
+/** Runs every configured finalize command and writes its receipt. Exit code 0 only when every command passed. */
+export async function finalizeRun({ cwd, out = console.log }: FinalizeRunOptions): Promise<number> {
+  const commands = loadConfig(cwd).finalize?.commands ?? [];
+  if (commands.length === 0) {
+    out("omc finalize run: no finalize commands configured; run `omc finalize init` first.");
+    return 1;
+  }
+  const omcRoot = getOmcRoot(cwd);
+  let failed = 0;
+  for (const command of commands as FinalizeCommand[]) {
+    const receipt = (await runCheck(command, { cwd, omcRoot })) as FinalizeReceipt;
+    const result = receipt.timedOut ? "timeout" : receipt.exitCode === 0 ? "passed" : `failed (exit ${receipt.exitCode})`;
+    if (receipt.exitCode !== 0) failed += 1;
+    out(`${command.name}: ${result}`);
+  }
+  return failed === 0 ? 0 : 1;
+}
