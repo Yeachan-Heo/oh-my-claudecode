@@ -306,7 +306,9 @@ function migrationFiles(request: ArtifactPublishRequest, folders: readonly strin
 async function publishCloudflare(cloudflare: Cloudflare, request: ArtifactPublishRequest): Promise<ArtifactPublishResult> {
   const previous = stateSchema.safeParse(request.previous?.state);
   const script = previous.success ? previous.data.script : `omc-${request.id}`;
-  const pinned = previous.success ? (previous.data.bindings ?? {}) : {};
+  const pinned: Readonly<Record<string, { kind: ArtifactBinding['kind']; id: string }>> = previous.success
+    ? (previous.data.bindings ?? {})
+    : {};
   const subdomain = (await cloudflare.api<{ subdomain: string }>('GET', '/workers/subdomain')).subdomain;
   const origin = `https://${script}.${subdomain}.workers.dev`;
 
