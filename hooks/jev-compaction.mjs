@@ -273,6 +273,7 @@ import { holdsPartOfKey, withheldText } from '../scripts/lib/jev-key-check.mjs';
 import { noulProbability, scoreOf as answerScore } from '../scripts/lib/jev-answers.mjs';
 import { CHECKPOINT_SUMMARY_PROMPT, CHECKPOINT_SYSTEM, CHECKPOINT_TURN_PREFIX_PROMPT, CHECKPOINT_UPDATE_PROMPT } from '../scripts/lib/jev-checkpoint-prompts.mjs';
 import { BINDING_HEADER, renderBinding } from '../scripts/lib/jev-binding.mjs';
+import { checkpointCall, registerCheckpointTools, rewindCall } from '../scripts/lib/checkpoint-rewind.mjs';
 
 const POINT = 'compaction';
 // The last messages stay whole: the work in flight.
@@ -869,6 +870,8 @@ function freshState() {
     turnCount: 0, lastAttempt: -Infinity, hostCannot: false, compactWindow: undefined, windowTurn: -Infinity,
     checkpointTurn: undefined, checkpointInFlight: 0,
     cachedConfig: undefined, cachedAt: -Infinity, growthArmed: false, growthBase: undefined, skipBase: undefined, ownCompactInFlight: false,
+    // The checkpoint tools are on (OMC_CHECKPOINT, read at session.start): only then a rewind is collapsed at the end of its turn.
+    checkpointOn: false,
     batchRefusedUntil: new Map(), pendingAfter: undefined, moduleRev: undefined, agentChecked: undefined,
     regret: undefined, regretPins: [], // the regret watch of the last compaction, and the keys it pinned for the next one (regretWatch)
     blockVerdicts: new Map(), blockHeld: new Map(), blockBackground: { busy: false, at: -Infinity, run: undefined, stop: false },
@@ -4509,9 +4512,12 @@ async function* firstRequest($, e, next) {
   return result;
 }
 
-// session.start: keeps the directory the session starts in; the first one is kept.
-function sessionStart($, e, next) {
+// session.start: keeps the directory the session starts in; the first one is kept. The checkpoint tools are registered when OMC_CHECKPOINT=1.
+async function sessionStart($, e, next) {
   session.startCwd ??= e?.cwd;
+  try {
+    session.checkpointOn = await registerCheckpointTools($);
+  } catch { /* the checkpoint tools never break a session start */ }
   return next(e);
 }
 
@@ -8903,4 +8909,7 @@ export function register(on) {
   try { on('session.start', sessionStart); } catch { /* no session.start */ }
   // Only the five watched tools reach the watch, through the matcher; a host without tool.call only loses the regret records.
   try { on('tool.call', { tool: REGRET_TOOLS }, regretWatch); } catch { /* no tool.call */ }
+  // The checkpoint tools answer their calls (OMC_CHECKPOINT=1); a host without tool.call only loses them.
+  try { on('tool.call', { tool: 'mcp__oh-my-claudecode__checkpoint' }, checkpointCall); } catch { /* no tool.call */ }
+  try { on('tool.call', { tool: 'mcp__oh-my-claudecode__rewind' }, rewindCall); } catch { /* no tool.call */ }
 }
