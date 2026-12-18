@@ -2,6 +2,11 @@
 name: attach-debugger
 description: Attach a debugger to a running or freshly started Node or Python process when console output does not explain the bug. Manual only; loopback only; never attaches to production without consent.
 disable-model-invocation: true
+metadata:
+  credits:
+    live-session-rules: openclaw
+    url: "https://github.com/openclaw/openclaw"
+    license: MIT
 ---
 
 # Attach Debugger
@@ -38,6 +43,27 @@ node "{skill_dir}/scripts/cdp-break.mjs" --port PORT --break 'app\.js$:42' --eva
 ```
 
 `--break` takes a URL regex and a 1-based line. The output is JSON with `reason`, `frames`, `locals` (top frame, local scope), and `eval` (one value per `--eval`). The target resumes after the probe. The script refuses any host other than loopback.
+
+## Live session
+
+Use this when one probe is not enough: set a breakpoint, read a value, step, then choose the next command from each answer. `debug-session.sh` keeps the REPL in its own tmux session on a private socket, so the agent shell can drive it one command at a time.
+
+```bash
+S="{skill_dir}/scripts/debug-session.sh"
+"$S" start t1 'python3 -m pdb path/to/app.py'   # prints the session name
+"$S" send t1 'b 7' 'c' 'p total'                   # each argument is one line, then Enter
+"$S" capture t1                                    # screen of this session only
+"$S" stop t1                                       # run it even after an error; kills the session
+```
+
+The script exits 3 when `OMC_PROVIDER` is set. In a provider session use the script mode (`cdp-break.mjs`, `pdb -c`).
+
+Rules for live sessions:
+
+- Give each debugger its own port. Two inspectors on one port collide, and `NODE_OPTIONS=--inspect-brk` passes the inspector to child processes, so each child needs its own port.
+- Bind every inspector and debug server to `127.0.0.1`. Confirm the target with `/json/list` before you attach.
+- Cleanup before commit: `rg -n 'breakpoint\(|pdb\.set_trace|debugpy\.' --type py`. Remove every hit.
+- Rerun the normal test command without the debugger, with `PYTHONBREAKPOINT=0` set, so a leftover `breakpoint()` cannot pause the run.
 
 ## Checklist
 
