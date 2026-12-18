@@ -73,14 +73,20 @@ function pointerLine(item: CodeItem): string {
   return `- ${item.path}:${item.line}-${item.endLine} ${item.name ?? ''}`.trimEnd();
 }
 
-/** pointerBlock with a time limit. Any failure or a block that is not ready in time gives ''. */
+/**
+ * pointerBlock with a time limit. Any failure, or a block that is not ready within deadlineMs, gives ''. The elapsed time is
+ * checked as well as the timer: a refresh that only uses synchronous work (git ls-files, the database) never yields to the
+ * timer, so it would otherwise finish first and be used after the deadline.
+ */
 export async function pointerBlockWithin(root: string, prompt: string, deadlineMs: number = POINTER_DEADLINE_MS): Promise<string> {
+  const started = Date.now();
   let timer: ReturnType<typeof setTimeout> | undefined;
   const deadline = new Promise<string>((resolve) => {
     timer = setTimeout(() => resolve(''), deadlineMs);
   });
   try {
-    return await Promise.race([pointerBlock(root, prompt), deadline]);
+    const block = await Promise.race([pointerBlock(root, prompt), deadline]);
+    return Date.now() - started >= deadlineMs ? '' : block;
   } catch {
     return '';
   } finally {
