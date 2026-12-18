@@ -516,7 +516,7 @@ async function waitUntil(condition: () => boolean): Promise<void> {
   throw new Error('the condition did not hold');
 }
 
-describe('media gateway: start, poll, download, retries and cancel (E15-09)', { timeout: 20_000 }, () => {
+describe('media gateway: start, poll, download, retries and cancel', { timeout: 20_000 }, () => {
   it('start, poll and download through the worker: the job records the MIME type, size and SHA-256 of the saved bytes', async () => {
     const fileBytes = Buffer.alloc(3000, 9);
     const gateway = await gatewayServer({ fileBytes });
@@ -594,7 +594,7 @@ describe('media gateway: start, poll, download, retries and cancel (E15-09)', { 
 
 });
 
-describe('media tools: idempotency key (E15-09)', { timeout: 20_000 }, () => {
+describe('media tools: idempotency key', { timeout: 20_000 }, () => {
   it('two generate calls with the same idempotency_key start one provider request and answer with the same job_id', async () => {
     const gateway = await gatewayServer();
     useConfig({ media: { gatewayBaseUrl: gateway.base, models: { video: { gateway: 'm' } } } });
