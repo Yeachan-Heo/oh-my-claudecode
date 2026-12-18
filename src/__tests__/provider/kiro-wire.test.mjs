@@ -168,9 +168,10 @@ describe('kiro event stream', () => {
     const good = new PassThrough();
     const bytes = event('assistantResponseEvent', { content: 'ok' });
     good.end(bytes);
-    expect(await kiro.peekException(good)).toBeNull();
+    const peeked = await kiro.peekException(good);
+    expect(peeked.error).toBeNull();
     const chunks = [];
-    for await (const chunk of good) chunks.push(chunk);
+    for await (const chunk of peeked.relay) chunks.push(chunk);
     expect(Buffer.concat(chunks).equals(bytes)).toBe(true);
   });
 
