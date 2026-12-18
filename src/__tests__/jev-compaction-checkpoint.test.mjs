@@ -62,9 +62,9 @@ describe('the switch and the gates of the checkpoint stage', () => {
     expect(run.seen).toHaveLength(1);
   });
 
-  it('without a model API the stage gives up with no_model_api and the summary runs', async () => {
+  it('without a model API the stage reports model_rejected and the summary runs', async () => {
     const run = await compactOnce(scenario(), { env: ON, usage: hostUsage(195000) });
-    expect(compactRecord(run)).toMatchObject({ result: 'fallback', reason: 'floor_above_threshold', checkpoint: { reason: 'no_model_api' } });
+    expect(compactRecord(run)).toMatchObject({ result: 'fallback', reason: 'floor_above_threshold', checkpoint: { reason: 'model_rejected' } });
     expect(run.seen).toHaveLength(1);
   });
 
