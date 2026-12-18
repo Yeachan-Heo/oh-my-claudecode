@@ -332,4 +332,41 @@ describe("reply config", () => {
     expect(runtime.discordBotToken).toBe("top-level-token");
     expect(runtime.discordChannelId).toBe("top-level-channel");
   });
+
+  it("reads chat routes and rejects a telegram route without allowFrom when the config is read", async () => {
+    mockConfigFile({
+      notifications: {
+        enabled: true,
+        events: {
+          "ask-user-question": {
+            telegram: { enabled: true, botToken: "tg-token", chatId: "tg-chat" },
+          },
+        },
+        reply: {
+          enabled: true,
+          routes: [{ platform: "telegram", chat: "123", target: { pane: "%7" }, allowFrom: ["42"] }],
+        },
+      },
+    });
+    const { getReplyConfig } = await import("../config.js");
+    expect(getReplyConfig()?.routes?.[0]).toMatchObject({ chat: "123", target: { pane: "%7" }, allowFrom: ["42"] });
+
+    mockConfigFile({
+      notifications: {
+        enabled: true,
+        events: {
+          "ask-user-question": {
+            telegram: { enabled: true, botToken: "tg-token", chatId: "tg-chat" },
+          },
+        },
+        reply: {
+          enabled: true,
+          routes: [{ platform: "telegram", chat: "123", target: { pane: "%7" } }],
+        },
+      },
+    });
+    vi.resetModules();
+    const { getReplyConfig: readAgain } = await import("../config.js");
+    expect(() => readAgain()).toThrow("telegram route needs allowFrom");
+  });
 });
