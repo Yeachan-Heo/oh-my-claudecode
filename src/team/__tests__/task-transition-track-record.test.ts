@@ -20,7 +20,7 @@ describe('transitionTaskStatus track-record hook', () => {
       version: 1,
       created_at: createdAt,
     };
-    const recordOutcome = vi.fn(async () => {});
+    const recordOutcome = vi.fn(async (_outcome: { owner: string; outcome: string; durationMs: number }) => {});
     const deps = {
       teamName: 'track-team',
       cwd,
@@ -49,7 +49,6 @@ describe('transitionTaskStatus track-record hook', () => {
       outcome: 'completed',
       durationMs: expect.any(Number),
     });
-    const [[call]] = recordOutcome.mock.calls as unknown as Array<[{ durationMs: number }]>;
-    expect(call.durationMs).toBeGreaterThanOrEqual(60_000);
+    expect(recordOutcome.mock.calls[0]?.[0].durationMs).toBeGreaterThanOrEqual(60_000);
   });
 });

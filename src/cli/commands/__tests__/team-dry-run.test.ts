@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
-import { existsSync, mkdtempSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -11,6 +11,7 @@ vi.mock('../../../team/cli-detection.js', async (importOriginal) => ({
 import { parseTeamArgs, teamCommand } from '../team.js';
 
 afterEach(() => {
+  vi.unstubAllEnvs();
   vi.restoreAllMocks();
 });
 
@@ -48,5 +49,29 @@ describe('omc team --dry-run', () => {
       provider_called: false,
     });
     expect(existsSync(join(cwd, '.omc'))).toBe(false);
+  });
+
+  it('shows the trust level from the track record and leaves the record unchanged', async () => {
+    const cwd = mkdtempSync(join(tmpdir(), 'omc-team-dry-trust-'));
+    const recordPath = join(cwd, '.omc', 'state', 'team-track-record.json');
+    mkdirSync(join(cwd, '.omc', 'state'), { recursive: true });
+    const record = JSON.stringify({ 'codex:executor': { completions: 5, failures: 0, reopened: 0, total_ms: 0 } });
+    writeFileSync(recordPath, record);
+    vi.stubEnv('OMC_TEAM_TRACK_RECORD', '1');
+    vi.spyOn(process, 'cwd').mockReturnValue(cwd);
+    const logs: string[] = [];
+    vi.spyOn(console, 'log').mockImplementation((...args: unknown[]) => {
+      logs.push(args.map(String).join(' '));
+    });
+
+    await teamCommand(['2:codex:executor', '--dry-run', '--json', '--task', 'fix sql migration']);
+
+    const preview = JSON.parse(logs.join('\n'));
+    expect(preview.configured_agents[0]).toMatchObject({
+      agent_type: 'codex',
+      role: 'executor',
+      trust_level: 'operational',
+    });
+    expect(readFileSync(recordPath, 'utf-8')).toBe(record);
   });
 });
