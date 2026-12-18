@@ -58,6 +58,7 @@ import { qualityGatesListCommand } from './commands/quality-gates.js';
 import { teamCommand } from './commands/team.js';
 import { ralphthonCommand } from './commands/ralphthon.js';
 import { ultragoalCommand, ULTRAGOAL_HELP } from './commands/ultragoal.js';
+import { reviewCommand, REVIEW_HELP } from './commands/review.js';
 import { extragoalCommand, EXTRAGOAL_HELP } from './commands/extragoal.js';
 import { aliasRetirementCommand, ALIAS_RETIREMENT_HELP } from './commands/alias-retirement.js';
 import {
@@ -1634,6 +1635,21 @@ program
   .addHelpText('after', `\n${ULTRAGOAL_HELP}`)
   .action(async (args: string[]) => {
     await ultragoalCommand(args);
+  });
+
+/**
+ * Review command - Show a code review saved by the report_findings tool
+ */
+program
+  .command('review')
+  .description('Show a code review saved by the report_findings tool (see omc review help)')
+  .helpOption(false)
+  .allowUnknownOption(true)
+  .allowExcessArguments(true)
+  .argument('[args...]', 'review subcommand arguments')
+  .addHelpText('after', `\n${REVIEW_HELP}`)
+  .action(async (args: string[]) => {
+    await reviewCommand(args);
   });
 
 /**

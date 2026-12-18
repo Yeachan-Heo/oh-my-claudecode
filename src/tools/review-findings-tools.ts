@@ -8,12 +8,14 @@
  * qwen-code (Apache-2.0).
  */
 
+import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { z } from 'zod';
 import { atomicWriteJsonSync } from '../lib/atomic-write.js';
 import { getOmcRoot } from '../lib/worktree-paths.js';
 
-const SESSION_ID_PATTERN = /^(?!\.)[A-Za-z0-9._-]{1,200}$/;
+/** A review id is the id of the session that saved it: a file name without a path. */
+export const REVIEW_ID_PATTERN = /^(?!\.)[A-Za-z0-9._-]{1,200}$/;
 const SHORT_SUMMARY_MAX = 60;
 
 export const REVIEW_SCHEMA_VERSION = 1;
@@ -81,6 +83,50 @@ export interface StoredReview {
   verdict: ReviewVerdict;
   openQuestions: StoredFinding[];
   findings: StoredFinding[];
+  /** Absolute path of the Markdown report, attached by `omc review save-artifact`. */
+  reportPath?: string;
+}
+
+const storedFindingSchema = z.object({
+  id: z.string().optional(),
+  severity: z.enum(REVIEW_SEVERITIES),
+  confidence: z.enum(REVIEW_CONFIDENCES).optional(),
+  source: z.enum(REVIEW_SOURCES).optional(),
+  file: z.string(),
+  line: z.number().int().optional(),
+  summary: z.string(),
+  shortSummary: z.string(),
+  failureScenario: z.string(),
+  category: z.string().optional(),
+  outcome: z.enum(REVIEW_OUTCOMES).optional(),
+  outcomeNote: z.string().optional(),
+});
+
+const storedReviewSchema = z.object({
+  schemaVersion: z.literal(REVIEW_SCHEMA_VERSION),
+  reviewId: z.string(),
+  level: z.enum(REVIEW_LEVELS).optional(),
+  updatedAt: z.string(),
+  verdict: z.enum(['APPROVE', 'REQUEST CHANGES', 'COMMENT']),
+  openQuestions: z.array(storedFindingSchema),
+  findings: z.array(storedFindingSchema),
+  reportPath: z.string().optional(),
+});
+
+/** A saved review, read and checked against its schema. Throws with the file and the first problem when it is damaged. */
+export function readStoredReview(file: string): StoredReview {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(readFileSync(file, 'utf8'));
+  } catch (error) {
+    throw new Error(`${file}: cannot read the review (${error instanceof Error ? error.message : String(error)})`);
+  }
+  const result = storedReviewSchema.safeParse(parsed);
+  if (!result.success) {
+    const issue = result.error.issues[0];
+    throw new Error(`${file}: not a saved review (${issue.path.join('.') || 'root'}: ${issue.message})`);
+  }
+  return result.data as StoredReview;
 }
 
 type ToolReply = { content: Array<{ type: 'text'; text: string }>; isError?: boolean };
@@ -223,7 +269,7 @@ async function reportFindingsHandler(args: unknown): Promise<ToolReply> {
     return fail(parsed.error.issues.map((issue) => `${issue.path.join('.') || 'arguments'}: ${issue.message}`).join('; '));
   }
   const reviewId = process.env.CLAUDE_CODE_SESSION_ID;
-  if (reviewId === undefined || !SESSION_ID_PATTERN.test(reviewId)) {
+  if (reviewId === undefined || !REVIEW_ID_PATTERN.test(reviewId)) {
     return fail('report_findings needs CLAUDE_CODE_SESSION_ID: the findings are saved per session, and that id is not set.');
   }
   const problem = checkFindings(parsed.data.findings);
