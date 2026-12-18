@@ -91,6 +91,7 @@ import { validateTeamName } from "./team-name.js";
 import { TASK_ID_SAFE_PATTERN, WORKER_NAME_SAFE_PATTERN } from "./contracts.js";
 import type { CliAgentType } from "./model-contract.js";
 import { isBuiltinAgentType, type BuiltinAgentType } from "./providers.js";
+import { registerCustomProviders } from "./custom-providers.js";
 import {
   buildValidatedWorkerLaunchDescriptor,
   validateWorkerLaunchDescriptor,
@@ -6637,6 +6638,8 @@ export async function startTeamV2(
   // all read this snapshot and never re-resolve. Config edits mid-lifetime
   // do NOT change routing — user must recreate the team to pick up changes.
   const pluginCfg: PluginConfig = config.pluginConfig ?? loadConfig();
+  // An injected config skips loadConfig, so its custom providers are registered here.
+  registerCustomProviders(pluginCfg.team?.customProviders);
   const resolvedRouting = buildResolvedRoutingSnapshot(pluginCfg);
   let worktreeMode: TeamWorktreeMode = normalizeTeamWorktreeMode(
     process.env.OMC_TEAM_WORKTREE_MODE ?? pluginCfg.team?.ops?.worktreeMode,

@@ -14,6 +14,7 @@
 import { existsSync, watch as fsWatch } from 'fs';
 import { readFile, writeFile, mkdir, unlink } from 'fs/promises';
 import { join, dirname } from 'path';
+import type { CliAgentType } from './model-contract.js';
 import { exec } from 'child_process';
 
 // ---------------------------------------------------------------------------
@@ -24,7 +25,7 @@ export interface WorkerCadenceContext {
   teamName: string;
   workerName: string;
   worktreePath: string;
-  agentType: 'claude' | 'codex' | 'gemini' | 'cursor' | 'grok' | 'antigravity';
+  agentType: CliAgentType;
   enabled: boolean;
 }
 

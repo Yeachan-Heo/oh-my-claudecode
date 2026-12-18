@@ -135,13 +135,15 @@ function resolveClaudeModel(
  * an explicit non-tier model ID is passed through.
  */
 function resolveExternalModel(
-  provider: 'codex' | 'gemini' | 'grok' | 'cursor' | 'antigravity',
+  provider: Exclude<TeamRoleProvider, 'claude'>,
   raw: string | undefined,
   cfg: PluginConfig,
 ): string {
   if (typeof raw === 'string' && raw.trim().length > 0 && !isTier(raw.trim())) {
     return raw.trim();
   }
+  // A custom provider has no configured default model, so only an explicit model names one.
+  if (!isBuiltinAgentType(provider)) return '';
   const defaults = cfg.externalModels?.defaults;
   const model = (value: unknown): string | undefined => typeof value === 'string' && value.trim() ? value.trim() : undefined;
   if (provider === 'codex') {

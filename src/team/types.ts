@@ -413,7 +413,7 @@ export interface WorkerInfo {
   name: string;
   index: number;
   role: string;
-  worker_cli?: 'codex' | 'claude' | 'gemini' | 'cursor' | 'grok' | 'antigravity';
+  worker_cli?: CliAgentType;
   assigned_tasks: string[];
   pid?: number;
   pane_id?: string;
