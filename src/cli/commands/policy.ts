@@ -7,21 +7,12 @@
  */
 
 import { Command } from 'commander';
-import { existsSync, readFileSync } from 'fs';
 import { join, resolve } from 'path';
-import { clearSecurityConfigCache, getSecurityConfig } from '../../lib/security-config.js';
-import {
-  ACCEPTED_RELATIVE_PATH,
-  ATTESTATION_MISMATCH_CHECK,
-  attestPolicy,
-  readAcceptedState,
-  writeAcceptedState,
-  type PolicyAttestation,
-} from '../../policy/attestation.js';
-import { checkPolicy } from '../../policy/check.js';
+import { ACCEPTED_RELATIVE_PATH, writeAcceptedState } from '../../policy/attestation.js';
 import { comparePolicies } from '../../policy/compare.js';
-import { collectEvidence, type EvidenceOptions } from '../../policy/evidence.js';
-import { parsePolicy, POLICY_RELATIVE_PATH, readPolicyFile } from '../../policy/schema.js';
+import type { EvidenceOptions } from '../../policy/evidence.js';
+import { compareWithAccepted, evaluatePolicyState } from '../../policy/state.js';
+import { POLICY_RELATIVE_PATH, readPolicyFile } from '../../policy/schema.js';
 import type { PolicyFinding } from '../../policy/types.js';
 
 export interface PolicyCheckOptions {
@@ -55,12 +46,6 @@ const DEFAULT_INTERVAL_MS = 2000;
 const SIGINT_EXIT = 130;
 const SIGTERM_EXIT = 143;
 
-// The OMC security switches are read only when the policy requires one, so a check without it reads nothing extra.
-function omcSecurity(): ReturnType<typeof getSecurityConfig> {
-  clearSecurityConfigCache();
-  return getSecurityConfig();
-}
-
 function printFindings(findings: PolicyFinding[], json: boolean | undefined): void {
   if (json) {
     console.log(JSON.stringify({ ok: findings.length === 0, findings }, null, 2));
@@ -76,30 +61,11 @@ function printFindings(findings: PolicyFinding[], json: boolean | undefined): vo
   }
 }
 
-interface PolicyState {
-  findings: PolicyFinding[];
-  attestation: PolicyAttestation;
-}
-
-/**
- * The findings and the attestation of the policy file in `cwd`, or null when there is no policy file. An invalid file
- * gives only its own findings; the attestation covers the file as written either way.
- */
-function evaluate(cwd: string, evidence: EvidenceOptions | undefined): PolicyState | null {
-  const path = join(cwd, POLICY_RELATIVE_PATH);
-  if (!existsSync(path)) return null;
-  const policyText = readFileSync(path, 'utf8');
-  const parsed = parsePolicy(policyText);
-  const collected = collectEvidence({ cwd, ...evidence });
-  const findings = parsed.policy === null ? parsed.findings : checkPolicy(parsed.policy, collected, { security: omcSecurity });
-  return { findings, attestation: attestPolicy({ policyText, evidence: collected, findings }) };
-}
-
 /** Runs `omc policy check` and prints the findings. Returns the exit code. */
 export function policyCheckCommand(options: PolicyCheckOptions): number {
   try {
     const cwd = resolve(options.cwd ?? process.cwd());
-    const state = evaluate(cwd, options.evidence);
+    const state = evaluatePolicyState(cwd, options.evidence);
     if (state === null) {
       console.error(`policy: no ${POLICY_RELATIVE_PATH} in this directory`);
       return 2;
@@ -119,7 +85,7 @@ export function policyCheckCommand(options: PolicyCheckOptions): number {
 export function policyAcceptCommand(options: PolicyStateOptions): number {
   try {
     const cwd = resolve(options.cwd ?? process.cwd());
-    const state = evaluate(cwd, options.evidence);
+    const state = evaluatePolicyState(cwd, options.evidence);
     if (state === null) {
       console.error(`policy: no ${POLICY_RELATIVE_PATH} in this directory`);
       return 2;
@@ -138,33 +104,15 @@ export function policyAcceptCommand(options: PolicyStateOptions): number {
   }
 }
 
-/** One comparison of the current state with the accepted one: the exit code and the lines to print. */
-function compareWithAccepted(options: PolicyStateOptions): { code: number; lines: string[] } {
-  const cwd = resolve(options.cwd ?? process.cwd());
-  const state = evaluate(cwd, options.evidence);
-  if (state === null) return { code: 2, lines: [`policy: no ${POLICY_RELATIVE_PATH} in this directory`] };
-  const accepted = readAcceptedState(join(cwd, ACCEPTED_RELATIVE_PATH));
-  if (accepted === null) {
-    return { code: 2, lines: [`policy: nothing accepted yet; run omc policy accept`] };
-  }
-  if (accepted.attestationHash === state.attestation.attestationHash) return { code: 0, lines: [] };
-  return {
-    code: 1,
-    lines: [
-      `${ATTESTATION_MISMATCH_CHECK} ${ACCEPTED_RELATIVE_PATH}: the configuration differs from the accepted state`,
-      '  fix: review the change, then run omc policy accept',
-    ],
-  };
-}
-
 /**
  * Runs `omc policy watch`. With `once`, one comparison and its exit code. Otherwise the comparison repeats every
  * interval and prints each change of result, until SIGINT (130) or SIGTERM (143).
  */
 export async function policyWatchCommand(options: PolicyWatchOptions): Promise<number> {
+  const cwd = resolve(options.cwd ?? process.cwd());
   try {
     if (options.once) {
-      const result = compareWithAccepted(options);
+      const result = compareWithAccepted(cwd, options.evidence);
       for (const line of result.lines) console.log(line);
       return result.code;
     }
@@ -182,7 +130,7 @@ export async function policyWatchCommand(options: PolicyWatchOptions): Promise<n
     try {
       let last: number | null = null;
       while (loop.stopped === null) {
-        const result = compareWithAccepted(options);
+        const result = compareWithAccepted(cwd, options.evidence);
         if (result.code !== last) {
           for (const line of result.lines) console.log(line);
           last = result.code;
