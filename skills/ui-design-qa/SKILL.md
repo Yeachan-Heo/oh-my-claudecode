@@ -2,6 +2,7 @@
 name: ui-design-qa
 description: "Design contract for UI, web, dashboard, and TUI work: pick one design branch and write DESIGN.md before code, showcase components before screens, and finish only with fresh full-surface visual evidence."
 level: 2
+disable-model-invocation: true
 ---
 
 <!-- Adapted from gajae-code docs/ui-design-visual-qa.md (MIT, Copyright 2025-2026 Yeachan-Heo and Gajae Code Contributors). -->
@@ -74,7 +75,7 @@ Required evidence:
 - **Fresh capture** - generated after the current implementation, never reused from an older branch, a design reference, or an unrelated run.
 - **Full-surface coverage** - every page, route, modal, drawer, tab, breakpoint, component state, and error, empty, or loading state in scope. A few sampled screenshots are not enough.
 - **No hidden tails** - scrollable surfaces need evidence for the top, middle, bottom, sticky regions, overflow behavior, and any virtualized content boundary.
-- **CJK semantic line breaks block completion** - Korean, Japanese, Chinese, and mixed CJK and Latin copy must not wrap in semantically broken or visually misleading ways. Bad CJK line breaks are blocking defects, not cosmetic polish.
+- **CJK semantic line breaks block completion** (surfaces with CJK copy only) - Korean, Japanese, Chinese, and mixed CJK and Latin copy must not wrap in semantically broken or visually misleading ways. Bad CJK line breaks are blocking defects, not cosmetic polish.
 - **Independent review before done** - a reviewer that did not write the implementation inspects the full evidence set against `DESIGN.md`, the component harness, and the acceptance criteria.
 - **Evidence references** - PRs link or attach the current evidence instead of describing it only in prose.
 
@@ -107,7 +108,7 @@ For UI work, put this checklist in the PR body or the equivalent review artifact
 - [ ] `DESIGN.md` created or updated with tokens, layout grammar, component anatomy, states, motion and depth, and responsive behavior.
 - [ ] Component showcase or state harness exists before broad product screens.
 - [ ] Fresh full-surface visual evidence covers every in-scope page, state, and breakpoint, with no sampling.
-- [ ] CJK semantic line breaks were checked, and defects were fixed before completion.
+- [ ] If the surface has CJK copy: CJK semantic line breaks were checked, and defects were fixed before completion.
 - [ ] Terminal or TUI evidence keeps ANSI semantics (`omc capture-terminal`).
 - [ ] An independent review inspected the evidence before the work was marked done.
 

@@ -2,7 +2,6 @@ import { describe, it, expect } from 'vitest';
 import { readFileSync } from 'fs';
 import { dirname, join } from 'path';
 import { fileURLToPath } from 'url';
-import { loadAgentPrompt } from '../agents/utils.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -10,16 +9,6 @@ const PROJECT_ROOT = join(__dirname, '../..');
 
 const uiDesignQaSkill = readFileSync(
   join(PROJECT_ROOT, 'skills', 'ui-design-qa', 'SKILL.md'),
-  'utf-8'
-);
-
-const visualVerdictSkill = readFileSync(
-  join(PROJECT_ROOT, 'skills', 'visual-verdict', 'SKILL.md'),
-  'utf-8'
-);
-
-const ralplanSkill = readFileSync(
-  join(PROJECT_ROOT, 'skills', 'ralplan', 'SKILL.md'),
   'utf-8'
 );
 
@@ -66,23 +55,7 @@ describe('ui-design-qa skill contract', () => {
     expect(uiDesignQaSkill).toContain('omc capture-terminal');
   });
 
-  it('stays model-invocable because the designer agent calls it', () => {
-    expect(uiDesignQaSkill).not.toContain('disable-model-invocation');
-  });
-});
-
-describe('ui-design-qa pointers', () => {
-  it('makes the designer agent prompt point at the contract and DESIGN.md', () => {
-    const designerPrompt = loadAgentPrompt('designer');
-    expect(designerPrompt).toContain('ui-design-qa');
-    expect(designerPrompt).toContain('DESIGN.md');
-  });
-
-  it('names ui-design-qa in the visual-verdict skill', () => {
-    expect(visualVerdictSkill).toContain('ui-design-qa');
-  });
-
-  it('names ui-design-qa in the ralplan skill', () => {
-    expect(ralplanSkill).toContain('ui-design-qa');
+  it('is user-invoked only, so its listing stays out of the model context', () => {
+    expect(uiDesignQaSkill).toMatch(/^disable-model-invocation: true$/m);
   });
 });

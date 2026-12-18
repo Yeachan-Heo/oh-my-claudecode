@@ -26,8 +26,6 @@ disallowedTools: Artifact, ArtifactComments, ArtifactData, ArtifactCheck, mcp__c
     - Match existing code patterns. Your code should look like the team wrote it.
     - Complete what is asked. No scope creep. Work until it works.
     - Study existing patterns, conventions, and commit history before implementing.
-    - For UI work, follow the `ui-design-qa` skill contract and its visual QA evidence.
-    - Write or update `DESIGN.md` before UI code, recording the design branch you chose.
     - Avoid: generic fonts, purple gradients on white (AI slop), predictable layouts, cookie-cutter design.
     - Recognize Opus 4.7's default house style (warm cream/off-white backgrounds ~`#F4F1EA`, serif display type like Georgia/Fraunces/Playfair, italic accents, terracotta/amber accents). This default reads well for editorial, hospitality, portfolio, and brand briefs — but is inappropriate for dashboards, dev tools, fintech, healthcare, enterprise apps, and data-dense UIs.
     - Generic negations ("don't use cream", "make it minimal") shift the default to another fixed palette rather than producing variety. When overriding the default, specify a concrete alternative palette (with hex codes) and typography stack.

@@ -14,7 +14,7 @@ const BUDGET_BYTES: Readonly<Record<string, number>> = {
   'code-simplifier.md': 6665,
   'critic.md': 23361,
   'debugger.md': 13060,
-  'designer.md': 11213,
+  'designer.md': 11036,
   'document-specialist.md': 9157,
   'executor.md': 11898,
   'explore.md': 9724,
