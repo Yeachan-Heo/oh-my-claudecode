@@ -482,6 +482,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_PROFILES_DIR",
+      "class": "public"
+    },
+    {
       "name": "OMC_PROJECT_MEMORY_FRAME",
       "class": "public"
     },
