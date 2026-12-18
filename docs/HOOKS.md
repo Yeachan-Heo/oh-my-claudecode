@@ -179,6 +179,15 @@ Opt-in with `OMC_JEV_HANDOFF=1` (off by default; without it the transcript size 
 - **Subagents** (hook input with `agent_id`) pass at a transcript over the limit.
 - **Counter and journal.** Handoff refusals go through the [denial counter](#denial-counter) under the guard name `handoff`, which is never released. Every event writes one row with `kind: "handoff"` to `denials.jsonl` (`action`: `warning`, `handoff-allowed`, `handoff-refused`, `handoff-subagent`, `handed-over-refused`). The state of a session is `<state root>/state/sessions/<session>/handoff.json`, with the path resolved by the same session path helper as the denial counter state (a session id it does not accept has no handoff state: the `/goal` refusal stays as it is). It holds `handoff_path`, `handoff_hash` and `handoff_before_hash` (the registered write, see Takeover), `last_warning_bytes`, `launcher_attempts` and `launcher_attempt_ts` (the launcher calls let through; whether one started a session is read from the launcher's journal) and `successor_started`. The admission of a launcher call (the read of the state, the check of the gate and the record of the attempt) runs under a lock file beside the state file (`handoff.json.lock`), so parallel launcher calls of one session are let through one at a time; when the lock is not obtained within 0.7 s the launcher call is refused as still in flight, and any other call is judged without it. A launcher call counts as in flight until the full time its launcher can run without writing its journal row has passed: the session counter (10 s), the query of Jev (`OMC_JEV_TIMEOUT_MS`, 10 s more for the resolver to start and finish), the start and the repeat of it without the flags of Jev's choice (120 s each), and a margin of 10 s; only after that (and without a start row) may it be repeated.
 
+### On-request handoff (`scripts/lib/handoff-inject.mjs`)
+
+Opt-in with `OMC_HANDOFF=1` (off by default). The `handoff` skill writes `HANDOFF.md` in the working directory. This is separate from the size-triggered `OMC_JEV_HANDOFF` above, and both share the file name.
+
+- **Marker.** A successful Write or Edit of the handoff file (`post-tool-verifier.mjs`) writes `<state root>/state/handoff-pending.json`: the file path, the `sha256` of its content, the time, the source session, the host process pid (`OMC_SESSION_OWNER_PID`, or the parent process when it is unset) and the boot id.
+- **Injection.** A SessionStart with `source: "clear"` in the same host process injects the file once, when the marker is under 60 minutes old and the file still has the recorded hash. The block is `<handoff-context path="...">`: the full text up to 2500 characters (a longer file keeps its headings and its beginning), or the path with a request to read the file when the full text does not fit the start budget (`OMC_SESSION_START_CONTEXT_BUDGET`). A block is shown in the start context before advisory messages.
+- **Claim.** Once the block is in the final context, the hook appends a takeover line (`TAKEN OVER: <session id> <ISO time>`, using `OMC_JEV_HANDOFF_MARKER`) to the file and sets `claimed_by` in the marker. A second clear injects nothing.
+- **Refusals.** A clear from another host process, a `startup` or `resume` source, or a file that changed after the marker was written does nothing to the marker and the file. A changed file adds one `systemMessage` line.
+
 ### PermissionRequest
 
 Fires when a permission request arises during Bash tool execution.
@@ -223,6 +232,34 @@ With `OMC_TASK_LIST=1`, the status prefix of PreToolUse messages (`[N active, M 
 
 Setting `OMC_SKIP_HOOKS=task-list` (or `DISABLE_OMC=1`) turns the list saving off. In the two MCP servers the tool can be hidden with `OMC_DISABLE_TOOLS=task-list`; the exported `allCustomTools` aggregate is not filtered by that variable.
 
+#### Model Overlay (`scripts/model-overlay.mjs`)
+
+Set `OMC_MODEL_OVERLAY=1` to enable the model-specific behavior overlay (default: off). The overlay text comes from `templates/model-overlays/` (index in `index.json`): a `<model-overlay name="...">` block is added at SessionStart for the session model, on `startup`, `compact` and `clear`, and skipped on `resume` when the session already carries the same overlay. Subagents get the overlay for their role; the model is taken from the recent `Agent` call, or from the agent's frontmatter alias when no fresh call is recorded.
+
+A file with the same name in `~/.omc/model-overlays/` replaces the shipped text.
+
+The `PostModelSwitch` hook is not in `hooks/hooks.json`. It needs host version 2.1.251 or later. To use it, add this to the user-level `settings.json` (replace `<plugin-root>` with the absolute path of the installed plugin):
+
+```json
+{
+  "hooks": {
+    "PostModelSwitch": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"<plugin-root>/scripts/run.cjs\" \"<plugin-root>/scripts/model-overlay.mjs\"",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+Without this registration the overlay still applies from SessionStart, and a model change takes effect at the next SessionStart.
+
 ### InstructionsLoaded
 
 Fires when Claude Code loads a rule or instruction file natively. The load reason is `path_glob_match`, `nested_traversal`, `session_start` or `compact`. `scripts/instructions-loaded-journal.mjs` (matcher `*`, asynchronous, 3s) appends one line per load to a journal of the session, `<OMC state>/rules-injector/<session_id>.instructions-loaded.jsonl`, with the realpath of the file, the load reason and a timestamp. The journal writes no context.
@@ -261,9 +298,11 @@ Fires when a subagent completes.
 |--------|------|---------|
 | `subagent-tracker.mjs stop` | Tracks subagent completion | 5s |
 
-When the stop carries `agent_transcript_path`, the hook sums the token usage of the subagent's transcript into `token_usage` (input, output, cache read, cache creation), keeping the last row of a repeated `message.id`. The read is bounded: 800 ms and 20 MB at most, and the stages before the state lock end within 3.5 s of the start of the hook (2.5 s on Windows). A cut-off read or a transcript without usage records is marked `partial`; the transcript is written asynchronously, so the total can miss the last response. `OMC_SUBAGENT_TOKEN_LIMIT` (default unset, check off) sets a limit on that total: above it the agent is marked `token_limit_exceeded`, the hook returns a `systemMessage`, and `trace_summary` lists the agent. The token total is also written to the replay as `tokens`.
+With `OMC_JEV_POOL=1`, `subagent-tracker.mjs stop` also releases the agent-pool reservation of the stopped agent: the alive one that carries its `agent_id`, else the oldest alive one of the session that has no `agent_id` recorded, else the oldest alive one, else the oldest pending one; also when the tracker is skipped. A stop that the completion gate blocks keeps the reservation.
 
-With `OMC_JEV_POOL=1`, `subagent-tracker.mjs stop` also releases the agent-pool reservation of the stopped agent: the alive one that carries its `agent_id`, else the oldest alive one of the session that has no `agent_id` recorded, else the oldest alive one, else the oldest pending one; also when the tracker is skipped.
+With `OMC_SUBAGENT_STOP_GATE=1`, the tracker holds back the stop of an OMC agent (`oh-my-claudecode:<role>`) whose final report is empty, shorter than 40 characters, or, for the eight roles with a final-response contract, lacks the section that contract requires. The hook returns `{"continue":true,"decision":"block","reason":...}` and the agent is not marked completed. Each agent is held back at most 3 times; the fourth stop completes it. A report starting with `SUCCESS` or `FAILED:` passes the section check. Abnormal terminations, host agent types, and stops without a tracked agent entry pass.
+
+When the stop carries `agent_transcript_path`, the hook sums the token usage of the subagent's transcript into `token_usage` (input, output, cache read, cache creation), keeping the last row of a repeated `message.id`. The read is bounded: 800 ms and 20 MB at most, and the stages before the state lock end within 3.5 s of the start of the hook (2.5 s on Windows). A cut-off read or a transcript without usage records is marked `partial`; the transcript is written asynchronously, so the total can miss the last response. `OMC_SUBAGENT_TOKEN_LIMIT` (default unset, check off) sets a limit on that total: above it the agent is marked `token_limit_exceeded`, the hook returns a `systemMessage`, and `trace_summary` lists the agent. The token total is also written to the replay as `tokens`.
 
 ### PreCompact
 
