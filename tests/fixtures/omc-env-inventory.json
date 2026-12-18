@@ -6,6 +6,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_A2A_PEERS",
+      "class": "public"
+    },
+    {
       "name": "OMC_A2A_REQUIRE_CARD_SIGNATURE",
       "class": "public"
     },

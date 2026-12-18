@@ -121,4 +121,27 @@ describe('omc a2a identity and peers (OMC_A2A_PEERS=1)', () => {
     expect(await setPeerStatusCommand(ctx(alpha), 'nobody', 'accepted')).toBe(1);
     expect(await setPeerStatusCommand(ctx(alpha), 'nobody', 'revoked')).toBe(1);
   });
+
+  it('refuses a second peer that reuses a peer name or key already in the trust file', async () => {
+    const alpha = join(root, 'alpha');
+    const beta = join(root, 'beta');
+    const other = join(root, 'other');
+    await identityCommand(ctx(alpha), { name: 'alpha' });
+    await identityCommand(ctx(beta), { name: 'beta' });
+    const betaCard = out[1];
+    await identityCommand(ctx(other), { name: 'beta' });
+    const otherCard = out[2];
+    out = [];
+
+    expect(await addPeerCommand(ctx(alpha), betaCard)).toBe(0);
+    expect(await addPeerCommand(ctx(alpha), betaCard)).toBe(1);
+    expect(err.at(-1)).toContain('"beta" already exists');
+    expect(await addPeerCommand(ctx(alpha), otherCard)).toBe(1);
+    expect(err.at(-1)).toContain('"beta" already exists');
+    expect(await addPeerCommand(ctx(alpha), encodeCard({ ...decodeCard(betaCard), name: 'omega' }))).toBe(1);
+    expect(err.at(-1)).toContain('that key is already a peer');
+
+    expect(await listPeersCommand(ctx(alpha))).toBe(0);
+    expect(out.at(-1)).toBe('beta\tpending\t-');
+  });
 });
