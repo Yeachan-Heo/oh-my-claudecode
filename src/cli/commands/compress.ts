@@ -33,7 +33,7 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 const MAX_WINDOW_DAYS = 30;
 const DEFAULT_SINCE = '7d';
 const DEFAULT_TOOL = 'Bash';
-const GROUP_FIELDS = ['tool', 'kind', 'rule', 'agent'] as const;
+const GROUP_FIELDS = ['tool', 'kind', 'rule', 'agent', 'day', 'week', 'month'] as const;
 type GroupField = (typeof GROUP_FIELDS)[number];
 const NOTE = 'Percentages are the byte ratio of the tool results. Tokens are bytes / 4, approximate; the saving on the bill is smaller.';
 
@@ -41,6 +41,7 @@ export interface CompressStatsOptions {
   since?: string;
   by?: string;
   json?: boolean;
+  csv?: boolean;
 }
 
 export interface CompressSimulateOptions {
@@ -96,11 +97,29 @@ function totalsOf(rows: SavingsRow[]): Totals {
   return { rows: rows.length, before, after, saved, pct: percent(saved, before) };
 }
 
+const pad2 = (value: number): string => String(value).padStart(2, '0');
+
+// The local day of a row (YYYY-MM-DD), its month (YYYY-MM) or the Monday of its week (YYYY-MM-DD).
+function timeKeyOf(ts: string, field: 'day' | 'week' | 'month'): string {
+  const date = new Date(ts);
+  if (Number.isNaN(date.getTime())) return '(none)';
+  const day = `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}`;
+  if (field === 'day') return day;
+  if (field === 'month') return day.slice(0, 7);
+  const monday = new Date(date.getFullYear(), date.getMonth(), date.getDate() - ((date.getDay() + 6) % 7));
+  return `${monday.getFullYear()}-${pad2(monday.getMonth() + 1)}-${pad2(monday.getDate())}`;
+}
+
+function groupKeyOf(row: SavingsRow, field: GroupField): string {
+  if (field === 'day' || field === 'week' || field === 'month') return timeKeyOf(row.ts, field);
+  const value = row[field];
+  return value ? String(value) : '(none)';
+}
+
 function groupsOf(rows: SavingsRow[], field: GroupField): GroupTotals[] {
   const byKey = new Map<string, SavingsRow[]>();
   for (const row of rows) {
-    const value = row[field];
-    const key = value ? String(value) : '(none)';
+    const key = groupKeyOf(row, field);
     const members = byKey.get(key);
     if (members) members.push(row);
     else byKey.set(key, [row]);
@@ -109,6 +128,13 @@ function groupsOf(rows: SavingsRow[], field: GroupField): GroupTotals[] {
     .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
     .map(([key, members]) => ({ key, ...totalsOf(members) }));
 }
+
+// One CSV line: a cell with a comma, a quote or a line break is quoted, and its quotes doubled.
+const csvLine = (cells: Array<string | number>): string =>
+  cells.map((cell) => {
+    const text = String(cell);
+    return /[",\n]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
+  }).join(',');
 
 const totalsLine = (t: Totals): string =>
   `before ${t.before} B, after ${t.after} B, saved ${t.saved} B (${t.pct.toFixed(1)}%)`;
@@ -137,6 +163,13 @@ export function compressStatsCommand(
 
   if (options.json) {
     console.log(JSON.stringify({ since, ...total, ...(by === undefined ? {} : { by, groups }) }, null, 2));
+    return 0;
+  }
+  if (options.csv) {
+    const lines = by === undefined
+      ? [csvLine(['before', 'after', 'saved', 'pct']), csvLine([total.before, total.after, total.saved, total.pct])]
+      : [csvLine([by, 'before', 'after', 'saved', 'pct']), ...(groups ?? []).map((group) => csvLine([group.key, group.before, group.after, group.saved, group.pct]))];
+    console.log(lines.join('\n'));
     return 0;
   }
   const lines = [

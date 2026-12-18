@@ -1391,13 +1391,15 @@ compressCmd
   .command('stats')
   .description('Show the bytes saved by the tool-result compression (reads the savings log only)')
   .option('--since <window>', 'today, or a number of days from 1d to 30d (default 7d)')
-  .option('--by <field>', 'group the totals by tool, kind, rule or agent')
+  .option('--by <field>', 'group the totals by tool, kind, rule, agent, or by day, week or month')
+  .option('--csv', 'Output the totals as CSV (the group field, before, after, saved, pct)')
   .option('--json', 'Output as JSON')
   .addHelpText('after', `
 Examples:
   $ omc compress stats                          Savings of the last 7 days
   $ omc compress stats --since today --by tool  Today's savings per tool
-  $ omc compress stats --since 30d --json       Savings of the last 30 days as JSON`)
+  $ omc compress stats --since 30d --json       Savings of the last 30 days as JSON
+  $ omc compress stats --by day --csv          Daily savings as CSV`)
   .action((options) => {
     process.exit(compressStatsCommand(options));
   });
