@@ -18,6 +18,17 @@ export declare const TOOL_CATEGORIES: {
     readonly DEEPINIT: "deepinit";
     readonly WIKI: "wiki";
     readonly TASK_LIST: "task-list";
+    readonly SQLITE: "sqlite";
+    readonly MERMAID: "mermaid";
+    readonly ARCHIVE: "archive";
+    readonly CONFLICT: "conflict";
+    readonly GITHUB: "github";
+    readonly TELEGRAM: "telegram";
+    readonly CODEGRAPH: "codegraph";
+    readonly HINDSIGHT: "hindsight";
+    readonly RESEARCH: "research";
+    readonly SSH: "ssh";
+    readonly IMAGE: "image";
 };
 export type ToolCategory = typeof TOOL_CATEGORIES[keyof typeof TOOL_CATEGORIES];
 export declare const HOOK_EVENTS: {
