@@ -119,7 +119,8 @@ function fakeDollar({ env = ACTIVE_ENV, settingsEnv, respond = (body) => okRespo
 
 function load() {
   const handlers = {};
-  register((event, hook) => { handlers[event] = hook; });
+  // on(event, fn) or on(event, filter, fn): the handler is the last argument.
+  register((event, ...rest) => { handlers[event] = rest[rest.length - 1]; });
   return handlers;
 }
 
