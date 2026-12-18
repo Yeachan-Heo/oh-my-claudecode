@@ -4,8 +4,8 @@
  * `node scripts/run.cjs scripts/<hook>` with the payload on stdin, in a sandbox HOME and a project directory `ws`.
  */
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { spawn, spawnSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -65,6 +65,46 @@ const POST_EDIT_OK = (file: string, env: Record<string, string>) => runHook('pos
   tool_response: { success: true },
 }, env);
 
+/** The same hook run, asynchronously, so that two of them can write the state at the same time. */
+function runHookAsync(script: string, payload: Record<string, unknown>, env: Record<string, string>): Promise<HookRun> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [RUN_CJS, join('scripts', script)], {
+      cwd: REPO,
+      env: { PATH: process.env.PATH ?? '', HOME: dir, OMC_JEV_LOG_DIR: dir, OMC_JEV_QUIET: '1', ...env },
+    });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (chunk) => { stdout += chunk; });
+    child.stderr.on('data', (chunk) => { stderr += chunk; });
+    child.on('error', reject);
+    child.on('close', () => {
+      try {
+        const output = JSON.parse(stdout.trim());
+        resolve({ denied: output.hookSpecificOutput?.permissionDecision === 'deny', reason: output.hookSpecificOutput?.permissionDecisionReason ?? '', detail: stderr });
+      } catch {
+        resolve({ denied: false, reason: '', detail: `stdout: ${stdout} stderr: ${stderr}` });
+      }
+    });
+    child.stdin.end(JSON.stringify({ session_id: SID, cwd: ws, ...payload }));
+  });
+}
+
+/** A PostToolUse of a Bash command with the given tool response (a string). */
+const POST_BASH = (command: string, response: string, env: Record<string, string>) => runHook('post-tool-verifier.mjs', {
+  hook_event_name: 'PostToolUse',
+  tool_name: 'Bash',
+  tool_input: { command },
+  tool_response: response,
+}, env);
+/** A PostToolUseFailure of a Bash command: Claude Code reports a non-zero exit this way. */
+const FAIL_BASH = (command: string, env: Record<string, string>) => runHook('post-tool-use-failure.mjs', {
+  hook_event_name: 'PostToolUseFailure',
+  tool_name: 'Bash',
+  tool_input: { command },
+  error: 'Error: Exit code 1',
+  is_interrupt: false,
+}, env);
+
 const TDD_ALWAYS = { OMC_TDD_GUARD: 'always' };
 const TDD_ORDER = { OMC_TDD_GUARD: '1' };
 const ORDER_REFUSAL = 'write the failing test first';
@@ -95,6 +135,79 @@ describe('TDD guard, order mode (OMC_TDD_GUARD=always) through the production ho
     expect(PRE_EDIT('vite.config.ts').denied, 'vite.config.ts is excluded as a config file').toBe(false);
   });
 });
+
+describe('TDD guard, green and red runs recorded by the PostToolUse hooks (order mode, always)', () => {
+  const PASS = 'Test Files 1 passed (1)\n Tests 6 passed (6)';
+  const FAILED_OUTPUT = 'Error: Exit code 1\n FAIL  src/a.test.ts > a > adds\n Tests 1 failed (1)';
+  /** A test file was edited: the next code write is allowed, until a green run. */
+  const editTest = () => POST_EDIT_OK('src/a.test.ts', TDD_ALWAYS);
+
+  it('a successful test run after the test edit records green, so the next code write is refused', () => {
+    editTest();
+    expect(PRE_EDIT('src/a.ts').denied, 'before the run the source file is allowed').toBe(false);
+    POST_BASH('npx vitest run', PASS, TDD_ALWAYS);
+    const run = PRE_EDIT('src/a.ts');
+    expect(run.denied, `after the green run ${run.detail}`).toBe(true);
+    expect(run.reason).toContain(ORDER_REFUSAL);
+  });
+
+  it('the next test edit after a green run opens the way for the source file again', () => {
+    editTest();
+    POST_BASH('npx vitest run', PASS, TDD_ALWAYS);
+    editTest();
+    expect(PRE_EDIT('src/a.ts').denied, 'a new test edit allows the source file').toBe(false);
+  });
+
+  it.each([
+    ['a pipe', 'npx vitest run | tee log'],
+    ['|| true', 'npm test || true'],
+    ['a semicolon after the test command', 'npm test; echo done'],
+    ['a command that is not a test run', 'ls'],
+  ])('%s after the test edit records no green run', (_label, command) => {
+    editTest();
+    POST_BASH(command, PASS, TDD_ALWAYS);
+    expect(PRE_EDIT('src/a.ts').denied, `${command} leaves the file unmarked`).toBe(false);
+  });
+
+  it('a test run whose output shows a failure records red, not green', () => {
+    editTest();
+    POST_BASH('npx vitest run', FAILED_OUTPUT, TDD_ALWAYS);
+    expect(PRE_EDIT('src/a.ts').denied, 'no green run: the source file is still allowed').toBe(false);
+  });
+
+  it('a failed test run (PostToolUseFailure) records red, not green', () => {
+    editTest();
+    FAIL_BASH('npx vitest run', TDD_ALWAYS);
+    expect(PRE_EDIT('src/a.ts').denied, 'no green run: the source file is still allowed').toBe(false);
+  });
+
+  it('two processes that write the state at the same time leave a valid file with both stamps', async () => {
+    const [edit, green] = await Promise.all([
+      runHookAsync('post-tool-verifier.mjs', { hook_event_name: 'PostToolUse', tool_name: 'Edit', tool_input: { file_path: 'src/a.test.ts', old_string: 'a', new_string: 'b' }, tool_response: { success: true } }, TDD_ALWAYS),
+      runHookAsync('post-tool-verifier.mjs', { hook_event_name: 'PostToolUse', tool_name: 'Bash', tool_input: { command: 'npx vitest run' }, tool_response: PASS }, TDD_ALWAYS),
+    ]);
+    expect(edit.detail, 'the first process ends cleanly').toBe('');
+    expect(green.detail, 'the second process ends cleanly').toBe('');
+    const state = JSON.parse(readFileSync(findStateFile(), 'utf8')) as Record<string, unknown>;
+    expect(typeof state.lastTestEditAt, 'the test edit stamp survives').toBe('number');
+    expect(typeof state.lastGreenAt, 'the green stamp survives').toBe('number');
+  });
+});
+
+/** The one tdd-guard.json that the hooks wrote in the sandbox. */
+function findStateFile(): string {
+  const found: string[] = [];
+  const walk = (path: string): void => {
+    for (const entry of readdirSync(path, { withFileTypes: true })) {
+      const child = join(path, entry.name);
+      if (entry.isDirectory()) walk(child);
+      else if (entry.name === 'tdd-guard.json') found.push(child);
+    }
+  };
+  walk(dir);
+  expect(found, 'exactly one tdd-guard.json in the sandbox').toHaveLength(1);
+  return found[0];
+}
 
 describe('TDD guard, arming by the tdd skill (OMC_TDD_GUARD=1)', () => {
   it('allows an Edit of a source file while the tdd skill was not invoked', () => {
