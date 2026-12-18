@@ -2950,8 +2950,10 @@ describe('jev-compaction module: mirrors and mods API', () => {
     const envReads = [...source.matchAll(/\$\.env\.get\(([^)]*)\)/g)].map((m) => m[1].trim());
     expect(envReads.length).toBeGreaterThan(5);
     for (const arg of envReads) expect(arg).toMatch(/^'[A-Z_]+'$/);
-    expect([...source.matchAll(/^\s*import\s.*from\s+'([^']+)'/gm)].map((m) => m[1])).toEqual(['../scripts/lib/jev-mask.mjs', '../scripts/lib/jev-series-mask.mjs', '../scripts/lib/jev-points.mjs', '../scripts/lib/jev-key-check.mjs', '../scripts/lib/jev-answers.mjs', '../scripts/lib/jev-checkpoint-prompts.mjs', '../scripts/lib/jev-binding.mjs', '../scripts/lib/omc-compaction-extras.mjs', '../scripts/lib/jev-step-summary.mjs']);
-    for (const lib of ['jev-mask.mjs', 'jev-series-mask.mjs', 'jev-points.mjs', 'jev-key-check.mjs', 'jev-answers.mjs', 'jev-checkpoint-prompts.mjs', 'jev-binding.mjs', 'omc-compaction-extras.mjs', 'jev-step-summary.mjs']) expect(readFileSync(join(root, 'scripts', 'lib', lib), 'utf8')).not.toMatch(/^\s*import\s/m);
+    expect([...source.matchAll(/^\s*import\s.*from\s+'([^']+)'/gm)].map((m) => m[1])).toEqual(['../scripts/lib/jev-mask.mjs', '../scripts/lib/jev-series-mask.mjs', '../scripts/lib/jev-points.mjs', '../scripts/lib/jev-key-check.mjs', '../scripts/lib/jev-answers.mjs', '../scripts/lib/jev-checkpoint-prompts.mjs', '../scripts/lib/jev-binding.mjs', '../scripts/lib/omc-compaction-extras.mjs', '../scripts/lib/jev-step-summary.mjs', '../scripts/lib/compaction-notes.mjs']);
+    for (const lib of ['jev-mask.mjs', 'jev-series-mask.mjs', 'jev-points.mjs', 'jev-key-check.mjs', 'jev-answers.mjs', 'jev-checkpoint-prompts.mjs', 'jev-binding.mjs', 'omc-compaction-extras.mjs', 'compaction-notes.mjs']) expect(readFileSync(join(root, 'scripts', 'lib', lib), 'utf8')).not.toMatch(/^\s*import\s/m);
+    // The step summary is the one lib with an import: the prompt of its note cells is compaction-notes.mjs's.
+    expect([...readFileSync(join(root, 'scripts', 'lib', 'jev-step-summary.mjs'), 'utf8').matchAll(/^\s*import\s.*from\s+'([^']+)'/gm)].map((m) => m[1])).toEqual(['./compaction-notes.mjs']);
     expect(source).not.toMatch(/\bimport\s*\(|\brequire\s*\(|\bprocess\.(?:env|argv|cwd|exit|platform)\b/);
     expect(source).not.toMatch(/\$\.ui\.log\s*\(|\$\.clock\.sleep\s*\(/);
   });
@@ -2966,6 +2968,7 @@ describe('jev-compaction module: settings fallback for the options of the stages
     ['OMC_JEV_COMPACT_TOKEN_ACCOUNTING', '1', (c) => c.tokenAccounting, true, false],
     ['OMC_JEV_COMPACT_MAX_WINDOW_TOKENS', '123456', (c) => c.maxWindowTokens, 123456, undefined],
     ['OMC_JEV_COMPACT_TARGET_PERCENT', '50', (c) => c.targetPercent, 50, undefined],
+    ['OMC_JEV_COMPACT_NOTES', 'active', (c) => c.notes, 'active', 'off'],
     ['OMC_JEV_COMPACT_RATES', '{"RATE_IN":7}', (c) => c.rates.RATE_IN, 7, 0.5513],
     ['OMC_JEV_COMPACT_QUESTION_NAME', '1', (c) => c.questionNamed, true, false],
     ['OMC_JEV_COMPACT_HOST_HANDOFF', '1', (c) => c.handoff, true, false],
@@ -5966,7 +5969,9 @@ describe('jev-compaction module: the dense note of a result that stays short (OM
     await handlers['turn.complete'](fake.$, Object.freeze({}), async () => ({}));
     if (waitForRecord) expect(await until(() => fake.records().some((r) => r.event === 'step_summary')), 'the turn writes its record').toBe(true);
     const out = await handlers['session.compact'](fake.$, Object.freeze({ trigger: 'manual', messages }), summaryNext());
-    return { fake, texts: (out.messages ?? []).map((m) => m.text ?? '').join('\n'), record: fake.records().find((r) => r.kept_short !== undefined) };
+    // A short copy is the text of a result row, which the rows keep in toolResults.
+    const texts = (out.messages ?? []).map((m) => [m.text ?? '', ...(m.toolResults ?? []).map((r) => r.text ?? '')].join('\n')).join('\n');
+    return { fake, texts, record: fake.records().find((r) => r.kept_short !== undefined) };
   }
 
   it('a validated note replaces the short copy of a result; the record counts the note', async () => {

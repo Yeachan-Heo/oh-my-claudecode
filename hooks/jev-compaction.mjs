@@ -8365,7 +8365,7 @@ async function decide($, e, cfg, record, started, pending, regretPins = []) {
     if (cfg.ownSkip && plan.predicted > (1 - HOST_MIN_CUT) * tokens.tokens && e.trigger === 'plugin' && session.ownCompactInFlight) return { fallback: 'cut_below_host_min_skipped', skip: true, tokensBefore: tokens.tokens };
   }
   // The keep decisions are final here: the notes of the results that stay short go in before the rows are built (OMC_JEV_COMPACT_NOTES).
-  const noteCounts = cfg.notes === 'off' ? {} : applyNotes(candidates, cfg.notes === 'active');
+  const noteCounts = cfg.notes === 'active' || cfg.notes === 'shadow' ? applyNotes(candidates, cfg.notes === 'active') : {};
   const stats = {};
   if (blockEdits.size) rows = rows.map((m, i) => blockEdits.get(i) ?? m);
   if (seriesEdits.size) rows = rows.map((m, i) => (seriesEdits.has(i) ? { ...m, text: seriesEdits.get(i) } : m));
