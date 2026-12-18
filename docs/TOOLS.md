@@ -931,6 +931,10 @@ A run is `claude -p --output-format stream-json --verbose --permission-mode <mod
 
 `remote_task {host, workspace, task, model?, permission_mode?, timeout?}`. The reply is the remote result text, capped at 8000 bytes, and comes back as untrusted data. Every event of the run is kept in `.omc/state/remote/<id>.jsonl` in the project. A host without a free slot is an error, never a local run. `timeout` is in seconds, 1 to 3600, default 600.
 
+### Grants on the host
+
+`omc remote` manages the grants and live runs on the host that runs the tasks. `omc remote grant NAME --pubkey FILE` prints the authorized_keys line for a public key. `omc remote list` shows the live runs. `omc remote revoke NAME` stops the live runs of a grant; removing its line from `authorized_keys` stops new runs.
+
 ---
 
 ## Enabling Tool Groups

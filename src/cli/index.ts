@@ -76,6 +76,7 @@ import { lookoutCommand } from './lookout.js';
 import { intakeCommand } from './commands/intake.js';
 import { factoryCommand } from './commands/factory.js';
 import { sshCommand } from './commands/ssh.js';
+import { remoteCommand } from './commands/remote.js';
 import { warnIfWin32 } from './win32-warning.js';
 import { autoresearchCommand } from './autoresearch.js';
 import { parseHudWatchInterval, runHudWatchLoop } from './hud-watch.js';
@@ -1678,6 +1679,7 @@ program.addCommand(lookoutCommand());
 program.addCommand(intakeCommand());
 program.addCommand(factoryCommand());
 program.addCommand(sshCommand());
+program.addCommand(remoteCommand());
 
 /**
  * Returns the fully-configured commander program.
