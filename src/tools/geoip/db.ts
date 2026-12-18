@@ -26,6 +26,8 @@ const DOWNLOAD_TIMEOUT_MS = 300_000;
 /** A failed refresh of a stale copy is not retried for this long, so lookups do not wait on a broken network. */
 const REFRESH_RETRY_MS = 60 * 60 * 1000;
 const MAX_DATABASE_BYTES = 512 * 1024 * 1024;
+/** The reader is dropped this long after the last lookup; the next lookup reopens the file. */
+const READER_IDLE_MS = 60_000;
 
 export function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -65,6 +67,7 @@ export class GeoipDatabaseStore {
   private readerSource: string | null = null;
   private ensuring: Promise<string> | null = null;
   private refreshFailedAt: number | null = null;
+  private releaseTimer: NodeJS.Timeout | null = null;
 
   constructor(options: GeoipStoreOptions) {
     this.options = options;
@@ -78,6 +81,7 @@ export class GeoipDatabaseStore {
       reader = await this.parse(await readFile(source));
       this.setReader(source, reader);
     }
+    this.scheduleRelease();
     return use(reader);
   }
 
@@ -154,6 +158,16 @@ export class GeoipDatabaseStore {
       throw error;
     }
     this.setReader(file, reader);
+  }
+
+  private scheduleRelease(): void {
+    if (this.releaseTimer !== null) clearTimeout(this.releaseTimer);
+    this.releaseTimer = setTimeout(() => {
+      this.reader = null;
+      this.readerSource = null;
+      this.releaseTimer = null;
+    }, READER_IDLE_MS);
+    this.releaseTimer.unref();
   }
 
   private setReader(source: string, reader: Reader<CityResponse>): void {
