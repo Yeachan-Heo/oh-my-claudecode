@@ -2,6 +2,7 @@ import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { mkdtempSync, rmSync, readFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { commitmentsCommand, type CommitmentsDeps } from "../commitments.js";
 import type { FollowThroughPolicy } from "../../../features/commitments/store.js";
 import { captureMessage, openInbox, type Inbox } from "../../../features/commitments/inbox.js";
@@ -154,6 +155,19 @@ describe("omc commitments", () => {
     expect(await run(["propose", "--source", "tg:1:42", "--text", "wyśleć raport", "--due", "2026-12-18"])).toBe(0);
     return stdout[stdout.length - 1];
   }
+
+  it("eval prints precision and recall for the samples file", async () => {
+    const fixture = fileURLToPath(new URL("../../../features/commitments/__tests__/fixtures/eval-samples.json", import.meta.url));
+    expect(await run(["eval", fixture])).toBe(0);
+    expect(JSON.parse(stdout[stdout.length - 1])).toMatchObject({
+      samples: 4,
+      expected: 4,
+      predicted: 4,
+      truePositives: 3,
+      precision: 0.75,
+      recall: 0.75,
+    });
+  });
 
   it("exits 2 for an unknown id", async () => {
     expect(await run(["correct", "missing", "--due", "2026-12-19"])).toBe(2);

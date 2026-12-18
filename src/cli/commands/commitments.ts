@@ -1,5 +1,7 @@
+import { readFileSync } from "node:fs";
 import { Command } from "commander";
 import { getFollowThroughConfig } from "../../notifications/config.js";
+import { evaluate, loadSamples } from "../../features/commitments/eval.js";
 import { openSharedInbox, type Inbox } from "../../features/commitments/inbox.js";
 import { buildPrompt, parseAnswer, readBatch, runClaude } from "../../features/commitments/scan.js";
 import { acknowledgementText, sendToChatRef, sourceChatRef } from "../../features/commitments/reply.js";
@@ -265,6 +267,15 @@ export function commitmentsCommand(overrides: Partial<CommitmentsDeps> = {}): Co
         saveStore(path, store);
         inbox.consumeThrough(batch.lastId);
         deps.out(`${proposed} proposed, ${rejected} rejected, ${batch.messages.length} messages read`);
+      }),
+    );
+
+  commitments
+    .command("eval <file>")
+    .description("Score recorded model answers in a samples file against the expected sources (precision, recall)")
+    .action((file: string) =>
+      guarded(() => {
+        deps.out(JSON.stringify(evaluate(loadSamples(readFileSync(file, "utf8"))), null, 2));
       }),
     );
 
