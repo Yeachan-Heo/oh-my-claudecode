@@ -6,17 +6,21 @@
  */
 
 import { createInterface } from 'readline/promises';
+import { resolve } from 'path';
 import {
   consentSubject,
   grantConsent,
   listConsents,
   projectRootOf,
   revokeConsent,
+  type ConsentKind,
   type ConsentListEntry,
 } from '../../lib/standing-consents.js';
 
 export interface ConsentGrantOptions {
   bash?: string;
+  edit?: string;
+  webfetch?: string;
   maxUses?: string;
   ttl?: string;
   global?: boolean;
@@ -68,9 +72,22 @@ function parseMaxUses(text: string | undefined): number | null {
   return value >= 1 ? value : null;
 }
 
+const HOST = /^[a-z0-9.-]+$/i;
+
+// The one subject of a grant: an exact Bash command, an edited path (made absolute from the working directory) or a host.
+function grantSubject(options: ConsentGrantOptions, cwd: string): { kind: ConsentKind; subject: string } | null {
+  const given = [options.bash, options.edit, options.webfetch].filter((value) => value !== undefined);
+  if (given.length !== 1) return null;
+  if (options.bash !== undefined) return options.bash === '' ? null : { kind: 'bash', subject: options.bash };
+  if (options.edit !== undefined) return options.edit === '' ? null : { kind: 'edit', subject: resolve(cwd, options.edit) };
+  const host = options.webfetch?.toLowerCase() ?? '';
+  return HOST.test(host) ? { kind: 'webfetch', subject: host } : null;
+}
+
 export async function consentGrantCommand(options: ConsentGrantOptions, io: ConsentIo = defaultConsentIo()): Promise<number> {
-  if (!options.bash) {
-    io.printError('omc consent grant: give the command with --bash <command>');
+  const target = grantSubject(options, io.cwd);
+  if (!target) {
+    io.printError('omc consent grant: give exactly one of --bash <command>, --edit <path> or --webfetch <host>');
     return 2;
   }
   const maxUses = parseMaxUses(options.maxUses);
@@ -93,8 +110,8 @@ export async function consentGrantCommand(options: ConsentGrantOptions, io: Cons
   }
 
   const answer = await io.confirm(
-    `Grant standing consent for exactly this command, up to ${maxUses} use(s)${ttlMs ? ` within ${options.ttl}` : ''}:\n` +
-      `  ${options.bash}\nType "yes" to confirm: `,
+    `Grant standing consent (${target.kind}) for exactly this subject, up to ${maxUses} use(s)${ttlMs ? ` within ${options.ttl}` : ''}:\n` +
+      `  ${target.subject}\nType "yes" to confirm: `,
   );
   if (answer.trim() !== 'yes') {
     io.printError('not confirmed; no consent was recorded');
@@ -102,8 +119,8 @@ export async function consentGrantCommand(options: ConsentGrantOptions, io: Cons
   }
 
   const grant = grantConsent({
-    kind: 'bash',
-    subject: options.bash,
+    kind: target.kind,
+    subject: target.subject,
     granularity: options.global ? 'global' : 'project',
     projectRoot: projectRootOf(io.cwd),
     maxUses,

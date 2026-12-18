@@ -1302,7 +1302,9 @@ Examples:
 consentCmd
   .command('grant')
   .description('Grant a standing consent after typing yes in a terminal')
-  .option('--bash <command>', 'The exact command to allow')
+  .option('--bash <command>', 'The exact Bash command to allow')
+  .option('--edit <path>', 'One file to allow an edit of')
+  .option('--webfetch <host>', 'One host to allow WebFetch of')
   .option('--max-uses <n>', 'How many times the command may run (default: 1)')
   .option('--ttl <duration>', 'How long the consent lasts, for example 2h, 30m or 1d')
   .option('--global', 'Allow the command in every project, not only this one')
