@@ -30,7 +30,8 @@ export function readEvents(key: string, afterSeq = 0, limit = 100): CoordinatorE
     const seq = index + 1;
     if (seq <= afterSeq || lines[index] === '') continue;
     try {
-      rows.push({ seq, ...(JSON.parse(lines[index]) as Omit<CoordinatorEvent, 'seq'>) });
+      const row = JSON.parse(lines[index]) as Record<string, unknown>;
+      rows.push({ ...row, seq } as CoordinatorEvent);
     } catch {
       // a cut-short line: the number stays with it, the row is not returned
     }

@@ -1,6 +1,7 @@
 import { readHostAgents, type HostAgent } from './agents.js';
 import { startSession, stopSession } from './start.js';
 import { readEvents, watchEvents } from './events.js';
+import { readTail, readTurn, registerSession, sendPrompt, waitTurn } from './turns.js';
 import { isCoordinatorKey } from '../../scripts/lib/coordinator-events.mjs';
 import { CoordinatorError, failResult, failureFrom, okResult, type CoordinatorResult } from './envelope.js';
 import { findEntry, readRegistry, type RegistryEntry } from './registry.js';
@@ -29,6 +30,9 @@ interface ToolSpec {
   definition: CoordinatorToolDefinition;
   handler: Handler;
 }
+
+const WAIT_DEFAULT_MS = 300_000;
+const WAIT_MAX_MS = 3_600_000;
 
 const SESSION_PROP = { type: 'string', description: 'Session: the registry key, the short id, or the full session id' };
 
@@ -165,6 +169,67 @@ const SPECS: Record<string, ToolSpec> = {
     },
   },
 
+  send_prompt: {
+    kind: 'change',
+    definition: {
+      name: 'omc_coordinator_send_prompt',
+      description: 'Send a prompt to an idle session (state done). A prompt starting with / or ! is refused. Returns the turn_id to wait for.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          session: SESSION_PROP,
+          prompt: { type: 'string', description: 'The message (not a host command)' },
+          on_fork: { type: 'string', enum: ['adopt', 'stop'], description: 'When the host continues as a copy: adopt the copy (default) or stop it and fail' },
+        },
+        required: ['session', 'prompt'],
+      },
+    },
+    handler: (args, env) => sendPrompt(args, env),
+  },
+  wait_turn: {
+    kind: 'read',
+    definition: {
+      name: 'omc_coordinator_wait_turn',
+      description: 'Wait for the end of a turn after after_seq: completed (turn_completed and state done), blocked (state blocked), or timed_out.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          session: SESSION_PROP,
+          after_seq: { type: 'number', description: 'The turn_id from send_prompt' },
+          timeout_ms: { type: 'number', description: 'Wait at most this long (default 300000, max 3600000)' },
+        },
+        required: ['session'],
+      },
+    },
+    handler: (args, env) => waitTurn(args, env, numberArg(args, 'after_seq', 0, Number.MAX_SAFE_INTEGER), numberArg(args, 'timeout_ms', WAIT_DEFAULT_MS, WAIT_MAX_MS)),
+  },
+  read_turn: {
+    kind: 'read',
+    definition: {
+      name: 'omc_coordinator_read_turn',
+      description: 'Read the text of a completed turn by its turn_id.',
+      inputSchema: { type: 'object', properties: { session: SESSION_PROP, turn_id: { type: 'number' } }, required: ['session', 'turn_id'] },
+    },
+    handler: (args) => readTurn(args),
+  },
+  read_tail: {
+    kind: 'read',
+    definition: {
+      name: 'omc_coordinator_read_tail',
+      description: 'Read the last lines of the session log (claude logs), secrets masked, at most 64 KiB.',
+      inputSchema: { type: 'object', properties: { session: SESSION_PROP, lines: { type: 'number', description: 'Last lines to return (default 50)' } }, required: ['session'] },
+    },
+    handler: (args, env) => readTail(args, env),
+  },
+  register_session: {
+    kind: 'change',
+    definition: {
+      name: 'omc_coordinator_register_session',
+      description: 'Add a session that is already on the host to the registry, by its session id. Needs coordinator.enabled. Such a session has no approval gates.',
+      inputSchema: { type: 'object', properties: { session_id: { type: 'string', description: 'The full session id from claude agents --json' } }, required: ['session_id'] },
+    },
+    handler: (args, env) => registerSession(args, env),
+  },
 };
 
 /** Short names of the tools whose effect changes state; they need OMC_COORDINATOR_MCP_MUTATIONS=1. */

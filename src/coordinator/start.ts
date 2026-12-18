@@ -7,6 +7,7 @@ import { loadConfig } from '../config/loader.js';
 import { CoordinatorError } from './envelope.js';
 import { findEntry, readRegistry, updateRegistry, type RegistryEntry } from './registry.js';
 import { settingsDir } from './paths.js';
+import { coordinatedSessionHooks } from './gates.js';
 
 /**
  * Start and stop of background sessions on behalf of an external controller. The checks run in this order, and each
@@ -142,6 +143,7 @@ export async function startSession(args: StartArgs, env: NodeJS.ProcessEnv): Pro
         OMC_COORDINATOR_SESSION_KEY: pending.key,
         ...(profile ? { OMC_MODEL_PROFILE: profile } : {}),
       },
+      hooks: coordinatedSessionHooks(),
       permissions: args.deny_instead_of_prompting === true ? { denyInsteadOfPrompting: true } : undefined,
     });
     const started = startBackgroundSession({
