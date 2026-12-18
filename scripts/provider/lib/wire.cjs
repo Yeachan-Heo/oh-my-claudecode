@@ -6,6 +6,7 @@
 // Field names follow the public OpenAI Chat Completions and Responses formats.
 
 const { createHash, randomBytes } = require('node:crypto');
+const textShim = require('./tool-shim.cjs');
 
 const WIRE_APIS = Object.freeze(['anthropic', 'chat-completions', 'responses']);
 const TIERS = Object.freeze(['opus', 'sonnet', 'haiku']);
@@ -245,28 +246,11 @@ function toResponsesRequest(body, ids) {
 // The provider gets no tools field. The tool definitions go into the system prompt, the calls and results of the
 // turn go in as text, and a call the answer writes as <tool_call>{json}</tool_call> becomes a tool_use block.
 
-const SHIM_CALL = /<tool_call>([\s\S]*?)<\/tool_call>/g;
-
-function toolShimPrompt(tools) {
-  const lines = [
-    'You can call the tools listed below. To call one, write a line of this form and nothing else on it:',
-    '<tool_call>{"name": "<tool name>", "arguments": {<arguments as a JSON object>}}</tool_call>',
-    'The client runs the call and sends its result back in a <tool_result> block. Do not describe a call instead of making it.',
-    'Tools:',
-  ];
-  for (const tool of tools) {
-    const description = typeof tool.description === 'string' && tool.description !== '' ? `: ${tool.description}` : '';
-    const schema = isObject(tool.input_schema) ? tool.input_schema : { type: 'object', properties: {} };
-    lines.push(`- ${tool.name}${description}`, `  arguments schema: ${JSON.stringify(schema)}`);
-  }
-  return lines.join('\n');
-}
-
 // Turn history without tools: a call becomes its <tool_call> text and a result its <tool_result> text.
 function shimMessages(messages) {
   return messages.map((message) => {
     const content = blocksOf(message.content).flatMap((b) => {
-      if (b.type === 'tool_use') return [{ type: 'text', text: `<tool_call>${JSON.stringify({ name: b.name, arguments: b.input ?? {} })}</tool_call>` }];
+      if (b.type === 'tool_use') return [{ type: 'text', text: textShim.callText(b.name, b.input ?? {}) }];
       if (b.type === 'tool_result') {
         const text = { type: 'text', text: `<tool_result tool_use_id="${b.tool_use_id}">\n${resultText(b.content)}\n</tool_result>` };
         return [text, ...blocksOf(b.content).filter((x) => x.type === 'image')];
@@ -280,39 +264,8 @@ function shimMessages(messages) {
 // The request body for a model that runs the tool shim: no tools, and the tool prompt in the system text.
 function shimRequest(body) {
   const tools = Array.isArray(body.tools) ? body.tools.filter(isObject) : [];
-  const parts = [systemText(body.system), tools.length > 0 ? toolShimPrompt(tools) : ''].filter((part) => part !== '');
+  const parts = [systemText(body.system), tools.length > 0 ? textShim.toolShimPrompt(tools) : ''].filter((part) => part !== '');
   return { ...body, system: parts.join('\n\n'), messages: shimMessages(body.messages ?? []), tools: undefined, tool_choice: undefined };
-}
-
-// The calls and the text of an answer that the shim reads out of the answer text. Any call whose JSON is not an
-// object with a name and arguments makes the whole answer plain text: calls: [] and text unchanged.
-function parseToolShim(text) {
-  const calls = [];
-  let rest = '';
-  let last = 0;
-  for (const match of text.matchAll(SHIM_CALL)) {
-    let value;
-    try {
-      value = JSON.parse(match[1]);
-    } catch {
-      return { text, calls: [] };
-    }
-    if (!isObject(value) || typeof value.name !== 'string' || value.name === '') return { text, calls: [] };
-    let input = value.arguments === undefined ? {} : value.arguments;
-    if (typeof input === 'string') {
-      try {
-        input = JSON.parse(input);
-      } catch {
-        return { text, calls: [] };
-      }
-    }
-    if (!isObject(input)) return { text, calls: [] };
-    calls.push({ name: value.name, input });
-    rest += text.slice(last, match.index);
-    last = match.index + match[0].length;
-  }
-  if (calls.length === 0) return { text, calls };
-  return { text: (rest + text.slice(last)).trim(), calls };
 }
 
 function shimToolUse(call, ids) {
@@ -393,7 +346,7 @@ function responsesToAnthropic(json, model, ids) {
 // The calls of a shim answer become tool_use blocks after its text; the stop reason is tool_use when there is a call.
 function shimMessage(message, ids) {
   const text = message.content.filter((b) => b.type === 'text').map((b) => b.text).join('');
-  const parsed = parseToolShim(text);
+  const parsed = textShim.parseToolShim(text);
   if (parsed.calls.length === 0) return message;
   const content = [
     ...(parsed.text === '' ? [] : [{ type: 'text', text: parsed.text }]),
@@ -404,7 +357,7 @@ function shimMessage(message, ids) {
 }
 
 // The Anthropic message for a complete provider answer of the given wire format.
-// options.toolShim: the answer text may hold calls of the tool shim (see parseToolShim).
+// options.toolShim: the answer text may hold calls of the tool shim (see tool-shim.cjs).
 function toAnthropicResponse(wireApi, json, model, ids, { toolShim = false } = {}) {
   if (!isObject(json)) throw new WireError('upstream answer is not a JSON object', 502);
   const message = wireApi === 'responses' ? responsesToAnthropic(json, model, ids) : chatToAnthropic(json, model, ids);
@@ -452,7 +405,7 @@ function messageOf(error) {
 // Anthropic event writer shared by both stream translators. Blocks stay open until their stop: text
 // closes when a tool starts; tool blocks close at the end of the answer.
 // shim: null, or { ids } when the model runs the tool shim. A shim answer is held back as text until it is complete,
-// then sent as its text without the calls and one tool_use block per call (see parseToolShim).
+// then sent as its text without the calls and one tool_use block per call (see tool-shim.cjs).
 class AnthropicEvents {
   constructor(model, shim = null) {
     this.model = model;
@@ -531,7 +484,7 @@ class AnthropicEvents {
 
   // Sends the held shim answer and returns the stop reason of the answer.
   emitShimAnswer(stopReason) {
-    const parsed = parseToolShim(this.shimText);
+    const parsed = textShim.parseToolShim(this.shimText);
     this.shimText = null;
     if (parsed.text !== '') this.emitText(parsed.text);
     for (const call of parsed.calls) {
