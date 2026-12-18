@@ -114,6 +114,7 @@ One table lists every `OMC_PROVIDER_*` variable that the tools read or set. "Def
 | `OMC_PROVIDER_PROXY_LOG_MAX_BYTES` | 8 MiB | Proxy: size at which `proxy.log` rotates. |
 | `OMC_PROVIDER_PROXY_CLIENT_TOKEN` | `auto` | Proxy: `auto`, `none` or a token of at least 8 characters. |
 | `OMC_PROVIDER_PROXY_NON_RETRYABLE_PATTERNS` | none | Proxy: JSON array of regular expressions of bodies that are not retried. |
+| `OMC_PROVIDER_PROXY_RECORD_HEADERS_FILE` | none | Proxy: file that gets one JSON row per provider answer to `POST /v1/messages`, with the status and the retry and rate-limit headers only. |
 | `OMC_PROVIDER_PROXY_TEST_UPSTREAM` | none | Test only: upstream override, a loopback address. |
 | `OMC_PROVIDER_BASE_URL` | none | Test only: loopback base URL (`127.0.0.1`, `localhost` or `[::1]`). Requires `OMC_PROVIDER_API_KEY_FILE`. |
 | `OMC_PROVIDER_API_KEY_FILE` | none | Test only: key file read by `provider-key-helper.cjs`. Requires a loopback `OMC_PROVIDER_BASE_URL`. |
@@ -471,6 +472,7 @@ Precedence: command line, then the `OMC_PROVIDER_PROXY_*` variable of the option
 | `--response-header-timeout-ms` | `300000` | Time between sending a request and receiving response headers. Response bodies have no total timeout. |
 | `--stop-grace-ms` | `2000` | Time that requests in flight get when the server is told to stop. |
 | `--log-max-bytes` | 8 MiB | Size at which `proxy.log` is rotated (one previous file is kept). |
+| `--record-headers-file` | none | File that gets one JSON row per provider answer to `POST /v1/messages`: time, status, the request agent id, whether a session id was sent, and the `retry-after`, `x-should-retry` and `anthropic-ratelimit-*` headers of the answer. No other header and no secret is written. Off when unset. |
 | `--client-token` | `auto` | `auto`, `none`, or a token of at least 8 characters. See below. |
 | `--non-retryable-pattern` | none | Case-insensitive regular expression, repeatable. A 429/5xx body that matches is not retried. |
 | `--no-host-check` | host check on | Accept any `Host` header. |
