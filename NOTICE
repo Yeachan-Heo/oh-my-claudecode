@@ -7,6 +7,9 @@ module is written in JavaScript from that description.
   documented limitations, and the JSON array rules of SmartCrusher (scripts/lib/tool-output-compress-json.mjs).
 - rtk, licensed under the Apache License, Version 2.0: the minimum saving threshold of 20% for a compressed result.
 
+scripts/lib/code-skeleton.mjs follows the documented code compression of headroom (Apache License, Version 2.0): imports and
+signatures kept, bodies longer than five lines cut, and a syntax check after the cut. No code is copied.
+
 oh-my-claudecode includes the following third-party work.
 
 aider (https://github.com/Aider-AI/aider), Apache License 2.0
