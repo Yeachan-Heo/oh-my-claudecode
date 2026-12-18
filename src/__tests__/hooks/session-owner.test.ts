@@ -335,3 +335,55 @@ describe('session owner at SessionEnd (scripts/session-end.mjs)', () => {
     expect(readOwner().pid).toBe(owner);
   });
 });
+
+describe('session owner through the runner (scripts/run.cjs, no PID set by hand)', () => {
+  const RUN_CJS = fileURLToPath(new URL('../../../scripts/run.cjs', import.meta.url));
+  const runnerEnv = () => ({
+    PATH: process.env.PATH ?? '',
+    HOME: sandbox,
+    XDG_STATE_HOME: join(sandbox, 'state'),
+    CLAUDE_CONFIG_DIR: join(sandbox, '.claude'),
+    OMC_HOME: join(sandbox, 'omc-home'),
+    OMC_NOTIFY: '0',
+    OMC_SESSION_OWNERSHIP: 'enforce',
+    OMC_SESSION_OWNER_PID: '',
+  });
+
+  // An intermediate host: a node process that runs the runner as its child, so the runner's parent PID is this process.
+  function hostCode(script: string, input: object, keepAlive: boolean): string {
+    return `
+      const { spawnSync } = require('node:child_process');
+      const result = spawnSync(process.execPath, [${JSON.stringify(RUN_CJS)}, ${JSON.stringify(script)}], {
+        input: ${JSON.stringify(JSON.stringify(input))}, encoding: 'utf8', env: ${JSON.stringify(runnerEnv())}, cwd: ${JSON.stringify(project)},
+      });
+      process.stdout.write(result.stdout);
+      ${keepAlive ? 'setTimeout(() => {}, 60000);' : ''}
+    `;
+  }
+
+  async function waitFor(condition: () => boolean): Promise<void> {
+    const deadline = Date.now() + 20_000;
+    while (!condition() && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(condition()).toBe(true);
+  }
+
+  it('blocks the prompt of a second host while the first host lives, and lets it through after the first exits', async () => {
+    const start = { hook_event_name: 'SessionStart', session_id: SESSION, cwd: project, source: 'startup' };
+    const prompt = { hook_event_name: 'UserPromptSubmit', session_id: SESSION, cwd: project, prompt: 'hello there' };
+
+    const first = spawn(process.execPath, ['-e', hostCode(SESSION_START, start, true)], { stdio: 'ignore' });
+    hosts.push(first);
+    await waitFor(() => existsSync(ownerFile));
+    expect(readOwner().pid).toBe(first.pid);
+
+    const blocked = spawnSync(process.execPath, ['-e', hostCode(KEYWORD_DETECTOR, prompt, false)], { encoding: 'utf8' });
+    expect(JSON.parse(blocked.stdout).decision).toBe('block');
+
+    const exited = new Promise((resolve) => first.once('exit', resolve));
+    first.kill();
+    await exited;
+    const passed = spawnSync(process.execPath, ['-e', hostCode(KEYWORD_DETECTOR, prompt, false)], { encoding: 'utf8' });
+    expect(JSON.parse(passed.stdout).decision).toBeUndefined();
+    expect(readOwner().pid).toBe(passed.pid);
+  }, 60_000);
+});
