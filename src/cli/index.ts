@@ -54,6 +54,7 @@ import { jevStatusCommand } from './commands/jev-status.js';
 import { capabilitiesCheckCommand, capabilitiesLockCommand } from './commands/capabilities.js';
 import { sessionSearchCommand } from './commands/session-search.js';
 import { sessionFrictionReportCommand } from './commands/session-friction-report.js';
+import { backupExportCommand } from './commands/backup.js';
 import { qualityGatesListCommand } from './commands/quality-gates.js';
 import { teamCommand } from './commands/team.js';
 import { ralphthonCommand } from './commands/ralphthon.js';
@@ -1372,6 +1373,29 @@ Examples:
   .action(async (_options, command) => {
     const exitCode = await jevStatusCommand({ json: command.optsWithGlobals().json ?? false });
     process.exit(exitCode);
+  });
+
+// Copy of the OMC state and configuration: export, verify, restore, compare (no switch).
+const backupCmd = program
+  .command('backup')
+  .description('Export, verify, restore and compare a copy of the OMC state and configuration');
+
+backupCmd
+  .command('export')
+  .description('Write an archive of the OMC state and configuration (notification tokens masked by default)')
+  .requiredOption('--out <file>', 'Archive file to create (an existing file is not overwritten)')
+  .option('--include-logs', 'Include the logs directory')
+  .option('--include-secrets', 'Keep notification tokens and webhook URLs unmasked')
+  .addHelpText('after', `
+Examples:
+  $ omc backup export --out ~/omc-backup.ndjson
+  $ omc backup export --out ~/omc-backup.ndjson --include-logs`)
+  .action(async (options) => {
+    process.exit(await backupExportCommand({
+      out: options.out,
+      includeLogs: options.includeLogs,
+      includeSecrets: options.includeSecrets,
+    }));
   });
 
 // Headless AFK ralph launcher (factory AFK profile + declared verify commands).
