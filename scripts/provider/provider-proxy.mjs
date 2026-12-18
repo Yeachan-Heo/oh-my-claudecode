@@ -169,6 +169,12 @@ export function buildUpstreamHeaders(clientHeaders, upstreamHost, key, bodyLengt
   return out;
 }
 
+// Value of the session affinity header: the first 16 hex characters of sha256 of the Claude Code session id, so the provider's router
+// keeps one session on one backend without seeing the id. The idea follows crush docs/providers/02-custom.md (BSL): this code is our own.
+function sessionAffinityValue(sessionId) {
+  return createHash('sha256').update(sessionId).digest('hex').slice(0, 16);
+}
+
 // The profile's extraBody merged into a /v1/messages request body. Other requests, and bodies that are not a JSON object, pass unchanged.
 function withExtraBody(method, pathOnly, payload, extra) {
   if (method !== 'POST' || pathOnly !== '/v1/messages' || Object.keys(extra).length === 0) return payload;
@@ -774,6 +780,8 @@ function attemptOnce(ctx, headers, body, signal) {
     signal.addEventListener('abort', onAbort, { once: true });
     const tls = upstream.url.protocol === 'https:';
     const transport = tls ? https : http;
+    // The affinity header is set per attempt; its value is derived from the session id only.
+    const sent = ctx.affinity ? { ...headers, [ctx.affinity.name]: sessionAffinityValue(ctx.affinity.sessionId) } : headers;
     try {
       req = transport.request({
         protocol: upstream.url.protocol,
@@ -781,7 +789,7 @@ function attemptOnce(ctx, headers, body, signal) {
         port: upstream.url.port || (tls ? 443 : 80),
         path: ctx.path,
         method: ctx.method,
-        headers,
+        headers: sent,
         agent: false,
       }, (res) => {
         clear();
@@ -1014,7 +1022,11 @@ function startServer(opts, key, clientToken, onReady) {
         return;
       }
       const payload = withExtraBody(req.method, pathOnly, route ? route.body : body.body, extraBody);
-      const ctx = { upstream: opts.upstream, opts, path: opts.upstream.basePath + (route ? route.path : target), method: req.method };
+      const sessionId = String(req.headers['x-claude-code-session-id'] ?? '');
+      const ctx = {
+        upstream: opts.upstream, opts, path: opts.upstream.basePath + (route ? route.path : target), method: req.method,
+        affinity: opts.profile && opts.profile.sessionAffinityHeader && sessionId ? { name: opts.profile.sessionAffinityHeader, sessionId } : null,
+      };
       const headers = { ...buildUpstreamHeaders(req.headers, opts.upstream.url.host, key, payload.length, req.method), ...extraHeaders };
 
       let retries = 0;

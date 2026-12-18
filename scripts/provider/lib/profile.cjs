@@ -110,6 +110,7 @@ const PROFILE_DEFAULTS = Object.freeze({
   rescue: Object.freeze({ mode: 'off', threshold: 2, advisorLimit: 2 }),
   extraHeaders: Object.freeze({}),
   extraBody: Object.freeze({}),
+  sessionAffinityHeader: null,
   accountPool: Object.freeze({
     transport: 'gateway',
     quotaRetryAfterSeconds: 60,
@@ -175,14 +176,19 @@ const rule = {
     }
     return [...v];
   },
+  // A header name the profile may add or use; the gateway's own headers are not allowed.
+  headerName: (v, p) => {
+    const lower = typeof v === 'string' ? v.toLowerCase() : '';
+    if (!/^[a-z0-9!#$%&'*+.^_`|~-]+$/.test(lower)) fail(p, 'a valid header name');
+    if (GATEWAY_HEADERS.includes(lower)) fail(p, 'a header the gateway sets itself (authorization, x-api-key, host, content-length) is not allowed here');
+    return lower;
+  },
   // Extra request headers and body fields of the profile, sent with each provider request (openclaw docs/concepts/model-providers/custom-providers.md).
   extraHeaders: (v, p) => {
     if (!isPlain(v)) fail(p, 'an object of header names to strings');
     const out = {};
     for (const [name, value] of Object.entries(v)) {
-      const lower = name.toLowerCase();
-      if (!/^[a-z0-9!#$%&'*+.^_`|~-]+$/.test(lower)) fail(`${p}.${name}`, 'a valid header name');
-      if (GATEWAY_HEADERS.includes(lower)) fail(`${p}.${name}`, 'a header the gateway sets itself (authorization, x-api-key, host, content-length) is not allowed here');
+      const lower = rule.headerName(name, `${p}.${name}`);
       if (typeof value !== 'string' || /[\r\n\0]/.test(value)) fail(`${p}.${name}`, 'a string without line breaks');
       out[lower] = value;
     }
@@ -261,6 +267,7 @@ const SCHEMA = {
   accounts: rule.accounts,
   extraHeaders: rule.extraHeaders,
   extraBody: rule.extraBody,
+  sessionAffinityHeader: (v, p) => (v === null ? null : rule.headerName(v, p)),
   shimNames: rule.strs,
   claudeBinary: rule.nullableStr,
   stateDir: rule.nullableStr,
