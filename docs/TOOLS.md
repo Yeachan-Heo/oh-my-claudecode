@@ -828,6 +828,22 @@ output_fetch(sha="78cfb852edf4", offset=100, limit=50)
 
 ---
 
+## Sandbox
+
+Run code outside the context window. Registered only when `OMC_ENABLE_TOOLS` names the `sandbox` group (see [Enabling Tool Groups](#enabling-tool-groups)). The tools run in a child process of the project directory with a 30 s limit; `OMC_DISABLE_TOOLS=sandbox` hides them. A large output is kept in the output index as a `run:` source (the same index as `output_search` and `output_fetch`, kept for 7 days); `OMC_OUTPUT_INDEX=1` also registers `output_fetch` to read it back.
+
+### Tools
+
+#### `sandbox_run`
+
+Runs `code` as `python`, `node` or `bash`. An output of up to 4 KB comes back whole. A larger output comes back as its best chunks for `intent` (or its head and tail when `intent` is not given), with the `sha` of the stored output: read the rest with `output_fetch(sha=...)`. A failing program adds its exit code; a timed-out one is an error.
+
+```
+sandbox_run(language="python", code="print('x'*100000+'NEEDLE')", intent="NEEDLE")
+```
+
+---
+
 ## Skills
 
 Internal skill management tools used by the runtime to load and list available skills.
@@ -915,6 +931,7 @@ While a group is enabled, the server sends one instructions line for it.
 | `research` | `research_start`, `research_ledger`, `research_exec`, `research_complete` |
 | `ssh` | `ssh_exec` |
 | `image` | `generate_image` |
+| `sandbox` | `sandbox_run` |
 
 ## Disabling Tool Groups
 
@@ -939,6 +956,7 @@ export OMC_DISABLE_TOOLS="lsp,python-repl,project-memory"
 | `wiki` | all `wiki_*` tools |
 | `task-list` | `task_list` |
 | `output` | `output_search`, `output_fetch` |
+| `sandbox` | `sandbox_run` |
 | `interop` | interop tools of the in-process server (registered with `OMC_INTEROP_TOOLS_ENABLED=1`) |
 
 The opt-in groups of [Enabling Tool Groups](#enabling-tool-groups) accept the same names here, and this setting wins over `OMC_ENABLE_TOOLS`.

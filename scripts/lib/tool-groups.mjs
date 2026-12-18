@@ -33,6 +33,7 @@ const DISABLE_TOOLS_GROUP_MAP = {
   'research': 'research',
   'ssh': 'ssh',
   'image': 'image',
+  'sandbox': 'sandbox',
 };
 
 // Groups that are off until OMC_ENABLE_TOOLS names them.
@@ -48,6 +49,7 @@ const OPT_IN_GROUPS = [
   'research',
   'ssh',
   'image',
+  'sandbox',
 ];
 
 function parseGroupList(value) {

@@ -53,16 +53,13 @@ describe('sandbox tools: registration', () => {
     for (const env of [{}, { OMC_ENABLE_TOOLS: 'sqlite' }]) {
       const names = buildAllTools(env).map((tool) => tool.name);
       expect(names, JSON.stringify(env)).not.toContain('sandbox_run');
-      expect(names, JSON.stringify(env)).not.toContain('sandbox_batch');
-      expect(names, JSON.stringify(env)).not.toContain('store_add');
     }
   });
 
   it('are registered with OMC_ENABLE_TOOLS=sandbox in the sandbox category, with destructiveHint', () => {
-    const tools = buildAllTools(SANDBOX).filter((tool) => ['sandbox_run', 'sandbox_batch', 'store_add'].includes(tool.name));
-    expect(tools.map((tool) => tool.name).sort()).toEqual(['sandbox_batch', 'sandbox_run', 'store_add']);
-    expect(tools.every((tool) => tool.category === 'sandbox')).toBe(true);
-    expect(tools.every((tool) => tool.annotations?.destructiveHint === true)).toBe(true);
+    const tool = toolNamed('sandbox_run');
+    expect(tool.category).toBe('sandbox');
+    expect(tool.annotations?.destructiveHint).toBe(true);
   });
 
   it('are hidden by OMC_DISABLE_TOOLS=sandbox and only by it', () => {
@@ -107,7 +104,8 @@ describe('sandbox_run: a child process with a 30 s limit', () => {
   });
 
   it('gives the original of a large output back with output_fetch {sha}', async () => {
-    const reply = await call('sandbox_run', { language: 'python', code: "print('y'*20000+'TAILMARK')", intent: 'TAILMARK' });
+    const code = 'for i in range(3000):\n    print("row " + str(i))\nprint("TAILMARK")';
+    const reply = await call('sandbox_run', { language: 'python', code });
     const sha = SHA_IN_TEXT.exec(replyText(reply))?.[1];
     expect(sha).toBeDefined();
     const fetched = await call('output_fetch', { sha, pattern: 'TAILMARK' });

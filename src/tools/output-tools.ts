@@ -70,7 +70,7 @@ const invalidArguments = (tool: string, error: z.ZodError) =>
  * Runs `action` on the output index of this project. The index is opened for the call and closed after it; an index that is
  * off, or a failure, answers with the reason as an error reply.
  */
-function withOutputIndex(action: (store: FtsStore) => Reply): Reply {
+export function withOutputIndex(action: (store: FtsStore) => Reply): Reply {
   let store: FtsStore | null = null;
   try {
     store = openStore(OUTPUT_INDEX_NAME, {
