@@ -8,7 +8,7 @@
  *   node scripts/probe-follow-through.mjs
  */
 
-/* global console, process */
+/* global console, process, URL */
 
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
