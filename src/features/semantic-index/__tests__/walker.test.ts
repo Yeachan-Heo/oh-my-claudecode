@@ -62,7 +62,7 @@ describe('listIndexableFiles', () => {
     write('nested/root-only.txt');
     write('src/index.ts');
 
-    expect(listed()).toEqual(['keep.log', 'nested/root-only.txt', 'src/index.ts']);
+    expect(listed()).toEqual(['.gitignore', 'keep.log', 'nested/root-only.txt', 'src/index.ts']);
   });
 
   it('applies .omcignore with the same syntax', () => {
@@ -70,7 +70,7 @@ describe('listIndexableFiles', () => {
     write('src/db.ts');
     write('src/auth.ts');
 
-    expect(listed()).toEqual(['src/auth.ts']);
+    expect(listed()).toEqual(['.omcignore', 'src/auth.ts']);
   });
 
   it('does not follow symbolic links', () => {

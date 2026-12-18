@@ -32,7 +32,7 @@ const AST_GREP_RECOVERY_GUIDANCE =
   `Install the supported runtime with: ${AST_GREP_INSTALL_COMMAND}\n` +
   "Then restart Claude Code (or the MCP server) so @ast-grep/napi is reloaded.";
 
-async function getSgModule(): Promise<typeof import("@ast-grep/napi") | null> {
+export async function getSgModule(): Promise<typeof import("@ast-grep/napi") | null> {
   if (sgLoadFailed) {
     return null;
   }
