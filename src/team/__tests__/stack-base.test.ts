@@ -1,0 +1,181 @@
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import {
+  cleanupTeamWorktrees,
+  ensureWorkerWorktree,
+  getWorktreePath,
+} from '../git-worktree.js';
+import type { EnsureWorkerWorktreeResult } from '../git-worktree.js';
+import { teamStateRoot } from '../state-paths.js';
+import {
+  teamClaimTask,
+  teamCreateTask,
+  teamReadTask,
+  teamTransitionTaskStatus,
+} from '../team-ops.js';
+
+const teamName = 'stack-base-team';
+
+function git(cwd: string, args: string[]): string {
+  return execFileSync('git', args, { cwd, encoding: 'utf-8', stdio: 'pipe' }).trim();
+}
+
+function commitFile(cwd: string, name: string, content: string, message: string): string {
+  writeFileSync(join(cwd, name), content);
+  git(cwd, ['add', name]);
+  git(cwd, ['commit', '-m', message]);
+  return git(cwd, ['rev-parse', 'HEAD']);
+}
+
+function writeTeamConfig(repo: string, worktreeMode: 'named' | 'detached'): void {
+  const root = teamStateRoot(repo, teamName);
+  mkdirSync(root, { recursive: true });
+  writeFileSync(join(root, 'config.json'), JSON.stringify({
+    name: teamName,
+    task: 'stack base',
+    agent_type: 'claude',
+    worker_launch_mode: 'interactive',
+    worker_count: 2,
+    max_workers: 20,
+    workers: [
+      { name: 'worker-1', index: 1, role: 'executor', assigned_tasks: [] },
+      { name: 'worker-2', index: 2, role: 'executor', assigned_tasks: [] },
+    ],
+    created_at: '2026-12-18T00:00:00.000Z',
+    tmux_session: `${teamName}:0`,
+    next_task_id: 1,
+    leader_pane_id: null,
+    hud_pane_id: null,
+    resize_hook_name: null,
+    resize_hook_target: null,
+    lifecycle_state: 'active',
+    worktree_mode: worktreeMode,
+  }, null, 2), 'utf8');
+}
+
+describe('stack base (OMC_TEAM_STACK_BASE)', () => {
+  let repo: string;
+  const previousSwitch = process.env.OMC_TEAM_STACK_BASE;
+
+  beforeEach(() => {
+    repo = mkdtempSync(join(tmpdir(), 'stack-base-'));
+    git(repo, ['init', '-q']);
+    git(repo, ['config', 'user.email', 'test@test.com']);
+    git(repo, ['config', 'user.name', 'Test']);
+    commitFile(repo, 'README.md', '# Test\n', 'Initial commit');
+    process.env.OMC_TEAM_STACK_BASE = '1';
+  });
+
+  afterEach(() => {
+    try {
+      cleanupTeamWorktrees(teamName, repo);
+    } catch { /* ignore */ }
+    if (previousSwitch === undefined) delete process.env.OMC_TEAM_STACK_BASE;
+    else process.env.OMC_TEAM_STACK_BASE = previousSwitch;
+    rmSync(repo, { recursive: true, force: true });
+  });
+
+  describe('worker worktree base ref', () => {
+    it('refuses an unresolved baseRef and creates no worktree', () => {
+      expect(() => ensureWorkerWorktree(teamName, 'worker-1', repo, {
+        mode: 'named',
+        requireCleanLeader: false,
+        baseRef: 'no-such-ref',
+      })).toThrow(/stack_base_unresolved/);
+      expect(existsSync(getWorktreePath(repo, teamName, 'worker-1'))).toBe(false);
+    });
+
+    it('starts the worktree at a resolved baseRef', () => {
+      const first = git(repo, ['rev-parse', 'HEAD']);
+      commitFile(repo, 'second.txt', 'two\n', 'Second commit');
+      const info = ensureWorkerWorktree(teamName, 'worker-1', repo, {
+        mode: 'named',
+        requireCleanLeader: false,
+        baseRef: first,
+      });
+      expect(git(info!.path, ['rev-parse', 'HEAD'])).toBe(first);
+    });
+  });
+
+  describe('task base_task_id at creation', () => {
+    it('rejects base_task_id while the switch is off', async () => {
+      delete process.env.OMC_TEAM_STACK_BASE;
+      writeTeamConfig(repo, 'named');
+      await teamCreateTask(teamName, { subject: 'one', description: 'first', status: 'pending' }, repo);
+      await expect(teamCreateTask(teamName, {
+        subject: 'two', description: 'second', status: 'pending', depends_on: ['1'], base_task_id: '1',
+      }, repo)).rejects.toThrow(/stack_base_disabled/);
+    });
+
+    it('rejects base_task_id that is not in depends_on', async () => {
+      writeTeamConfig(repo, 'named');
+      await teamCreateTask(teamName, { subject: 'one', description: 'first', status: 'pending' }, repo);
+      await expect(teamCreateTask(teamName, {
+        subject: 'two', description: 'second', status: 'pending', base_task_id: '1',
+      }, repo)).rejects.toThrow(/stack_base_not_dependency/);
+    });
+
+    it('rejects base_task_id outside named worktree mode', async () => {
+      writeTeamConfig(repo, 'detached');
+      await teamCreateTask(teamName, { subject: 'one', description: 'first', status: 'pending' }, repo);
+      await expect(teamCreateTask(teamName, {
+        subject: 'two', description: 'second', status: 'pending', depends_on: ['1'], base_task_id: '1',
+      }, repo)).rejects.toThrow(/stack_base_requires_named_mode/);
+    });
+
+    it('accepts base_task_id listed in depends_on in named mode', async () => {
+      writeTeamConfig(repo, 'named');
+      await teamCreateTask(teamName, { subject: 'one', description: 'first', status: 'pending' }, repo);
+      const created = await teamCreateTask(teamName, {
+        subject: 'two', description: 'second', status: 'pending', depends_on: ['1'], base_task_id: '1',
+      }, repo);
+      expect(created).toMatchObject({ depends_on: ['1'], base_task_id: '1' });
+    });
+  });
+
+  describe('claim advances the dependent worktree to the base commit', () => {
+    async function completedBaseWithDependent(): Promise<{
+      dependent: EnsureWorkerWorktreeResult;
+      baseCommit: string;
+    }> {
+      writeTeamConfig(repo, 'named');
+      const base = ensureWorkerWorktree(teamName, 'worker-1', repo, {
+        mode: 'named',
+        requireCleanLeader: false,
+      })!;
+      const dependent = ensureWorkerWorktree(teamName, 'worker-2', repo, {
+        mode: 'named',
+        requireCleanLeader: false,
+      })!;
+      await teamCreateTask(teamName, { subject: 'base', description: 'base work', status: 'pending' }, repo);
+      const baseClaim = await teamClaimTask(teamName, '1', 'worker-1', null, repo);
+      if (!baseClaim.ok) throw new Error(`base claim failed: ${baseClaim.error}`);
+      const baseCommit = commitFile(base.path, 'base.txt', 'base\n', 'Base work');
+      await teamTransitionTaskStatus(teamName, '1', 'in_progress', 'completed', baseClaim.claimToken, repo);
+      await teamCreateTask(teamName, {
+        subject: 'dependent', description: 'layer two', status: 'pending', depends_on: ['1'], base_task_id: '1',
+      }, repo);
+      return { dependent, baseCommit };
+    }
+
+    it('checks out the base worker commit when the dependent task is claimed', async () => {
+      const { dependent, baseCommit } = await completedBaseWithDependent();
+      const claimed = await teamClaimTask(teamName, '2', 'worker-2', null, repo);
+      expect(claimed).toMatchObject({ ok: true });
+      expect(git(dependent.path, ['rev-parse', 'HEAD'])).toBe(baseCommit);
+    });
+
+    it('withdraws the claim when the dependent worktree has uncommitted changes', async () => {
+      const { dependent } = await completedBaseWithDependent();
+      const headBefore = git(dependent.path, ['rev-parse', 'HEAD']);
+      writeFileSync(join(dependent.path, 'scratch.txt'), 'uncommitted\n');
+      const claimed = await teamClaimTask(teamName, '2', 'worker-2', null, repo);
+      expect(claimed).toEqual({ ok: false, error: 'stack_base_unavailable' });
+      expect(git(dependent.path, ['rev-parse', 'HEAD'])).toBe(headBefore);
+      await expect(teamReadTask(teamName, '2', repo)).resolves.toMatchObject({ status: 'pending' });
+    });
+  });
+});
