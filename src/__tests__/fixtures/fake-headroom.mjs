@@ -39,7 +39,8 @@ const server = createServer((req, res) => {
   res.end();
 });
 
-const stop = () => server.close(() => process.exit(0));
+// Exit at once: an open keep-alive connection would otherwise hold server.close().
+const stop = () => process.exit(0);
 process.on('SIGTERM', stop);
 process.on('SIGINT', stop);
 server.listen(port, host);
