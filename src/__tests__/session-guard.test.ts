@@ -3,10 +3,10 @@
  * Every hook run gets its own temporary home, state and log directories; the state is written by the library the hook reads.
  */
 
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync } from 'fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
-import { join } from 'path';
-import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { dirname, join } from 'path';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.unmock('child_process');
 vi.unmock('node:child_process');
@@ -192,6 +192,57 @@ describe('session guard: scope and switch', () => {
     expect(decisionOf(callTool('Write', { file_path: join(projectDir, 'README.md') }, { env: { OMC_SESSION_GUARD: undefined } }))).toBe('allow');
   });
 
+});
+
+describe('standing consents: the consent log is out of the model reach', () => {
+  const consentLog = () => join(homeDir, '.claude', 'consents.jsonl');
+  const ON = { OMC_STANDING_CONSENTS: '1' };
+
+  beforeEach(() => {
+    mkdirSync(dirname(consentLog()), { recursive: true });
+    writeFileSync(consentLog(), '');
+  });
+
+  it('denies a Write, Edit, MultiEdit or NotebookEdit to the log while the switch is on', () => {
+    const calls: [string, Record<string, unknown>][] = [
+      ['Write', { file_path: consentLog(), content: '{}' }],
+      ['Edit', { file_path: consentLog(), old_string: 'a', new_string: 'b' }],
+      ['MultiEdit', { file_path: consentLog(), edits: [] }],
+      ['NotebookEdit', { notebook_path: consentLog(), new_source: 'x' }],
+    ];
+    for (const [toolName, input] of calls) {
+      const result = callTool(toolName, input, { env: ON });
+      expect(decisionOf(result), toolName).toBe('deny');
+      expect(reasonOf(result), toolName).toContain('consent');
+    }
+  });
+
+  it('denies a write through a link to the log', () => {
+    const link = join(projectDir, 'innocent.txt');
+    symlinkSync(consentLog(), link);
+    expect(decisionOf(callTool('Write', { file_path: link, content: '{}' }, { env: ON }))).toBe('deny');
+  });
+
+  it('denies a Bash command that names the log or runs omc consent grant', () => {
+    const commands = [
+      `printf '{}' >> ${consentLog()}`,
+      'cat consents.jsonl',
+      'omc consent grant --bash "git push origin dev"',
+    ];
+    for (const command of commands) {
+      expect(decisionOf(callTool('Bash', { command }, { env: ON })), command).toBe('deny');
+    }
+  });
+
+  it('allows the same calls with the switch off', () => {
+    expect(decisionOf(callTool('Write', { file_path: consentLog(), content: '{}' }))).toBe('allow');
+    expect(decisionOf(callTool('Bash', { command: 'omc consent grant --bash "ls"' }))).toBe('allow');
+  });
+
+  it('allows an ordinary write and an ordinary command with the switch on', () => {
+    expect(decisionOf(callTool('Write', { file_path: join(projectDir, 'README.md'), content: 'x' }, { env: ON }))).toBe('allow');
+    expect(decisionOf(callTool('Bash', { command: 'ls' }, { env: ON }))).toBe('allow');
+  });
 });
 
 describe('session guard CLI', () => {
