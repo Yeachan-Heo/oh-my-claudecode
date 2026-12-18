@@ -30,6 +30,8 @@
  *                           directories (the daily guard counts the openings
  *                           caused by no-response failures)
  *   notices/<id>-<n>        claim files: one outage notice per session and outage
+ *   diag.jsonl              with OMC_JEV_DIAG=1, one row per request the resolver
+ *                           held back, failed or sent (see diag)
  *   breaker.json.lock       {token, ts}: held while breaker.json is read, compared
  *                           and replaced (see takeLock)
  *
@@ -919,6 +921,27 @@ export function skipLogFields(skip) {
     return { reason: skip.breaker.reason, until: new Date(skip.breaker.until).toISOString(), ...(skip.breaker.scope === "low" ? { scope: skip.breaker.scope } : {}) };
   }
   return { reason: "rpm", priority: skip.priority, rpm: { count: skip.count, threshold: skip.threshold, limit: skip.limit } };
+}
+
+// --- diagnostic log (OMC_JEV_DIAG) -------------------------------------------
+
+/** OMC_JEV_DIAG=1 turns the diagnostic log (diag.jsonl) on. */
+export const diagEnabled = (env = process.env) => String(env?.OMC_JEV_DIAG ?? "").trim() === "1";
+
+/**
+ * One row to diag.jsonl in logDir, only with OMC_JEV_DIAG=1. rotate, when given, is called with the file's path before the
+ * append (the caller's rotation). A file created here has mode 0600. Fail-open: never throws.
+ */
+export function diag(env, logDir, row, rotate) {
+  if (!diagEnabled(env) || !logDir) return;
+  try {
+    mkdirSync(logDir, { recursive: true });
+    const path = join(logDir, "diag.jsonl");
+    if (typeof rotate === "function") rotate(path);
+    appendRegularFile(path, JSON.stringify({ ts: new Date().toISOString(), ...row }) + "\n", 0o600);
+  } catch {
+    // Diagnostics never affect a request.
+  }
 }
 
 // --- one notice per session and outage -------------------------------------

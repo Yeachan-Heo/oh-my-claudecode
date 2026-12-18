@@ -6,6 +6,7 @@
  * Cross-platform: Windows, macOS, Linux
  */
 
+import process from 'node:process';
 import { execFileSync } from 'child_process';
 import { createHash } from 'crypto';
 import { existsSync, readFileSync, writeFileSync, mkdirSync, appendFileSync, renameSync, unlinkSync } from 'fs';
@@ -23,6 +24,9 @@ import { recordJevApplied, recordJevShadow, setJevHookContext, setJevSessionId }
 import { initializeRalphStateForSkill } from './lib/ralph-startup.mjs';
 import { JEV_POINTS } from './lib/jev-points.mjs';
 import { loadContextText } from './lib/context-text-loader.mjs';
+import { maskHighConfidenceSecrets } from './lib/jev-mask.mjs';
+import { NO_REPLACE, REDACT_BUDGET_MS, appendRedactRows, redactToolResponse } from './lib/tool-output-redact.mjs';
+import { appendToolResponseProbe } from './lib/tool-response-probe.mjs';
 
 const SKIP_HOOKS = (process.env.OMC_SKIP_HOOKS || '').split(',').map(s => s.trim());
 
@@ -1190,6 +1194,46 @@ function combineMessages(...messages) {
   return messages.filter(Boolean).join(' | ');
 }
 
+const REDACT_FAILED_NOTICE = '[REDACT] masking failed';
+
+/**
+ * Composes what the hook returns beside its analysis, with OMC_REDACT_TOOL_OUTPUT=1: the message, masked with the profile of
+ * the result, and the replacement of the tool result, present only when masking changed something. Each part is skipped on its
+ * own failure, with a notice and a log row, and the other parts still apply. Returns `{ message, updatedToolOutput, rows }`;
+ * `rows` are the redaction log rows the caller writes. A tool in NO_REPLACE keeps its result and gets a notice instead.
+ */
+export function composeToolOutput(data, message = '', { budgetMs = REDACT_BUDGET_MS } = {}) {
+  const composed = { message, updatedToolOutput: undefined, rows: [] };
+  if (process.env.OMC_REDACT_TOOL_OUTPUT !== '1') return composed;
+
+  const toolName = data.tool_name || data.toolName || '';
+  const rawResponse = data.tool_response || data.toolOutput || '';
+  const notices = [];
+  try {
+    const result = redactToolResponse(toolName, rawResponse, { budgetMs });
+    if (NO_REPLACE.has(toolName)) {
+      if (result.changed) {
+        notices.push(`[REDACT] ${toolName} output contains a credential pattern and could not be masked`);
+        composed.rows.push({ tool_name: toolName, size: result.chars, reason: 'no-replace' });
+      }
+    } else {
+      if (result.unscanned > 0) composed.rows.push({ tool_name: toolName, size: result.unscanned, reason: 'budget' });
+      if (result.changed) composed.updatedToolOutput = result.value;
+    }
+  } catch {
+    notices.push(REDACT_FAILED_NOTICE);
+    composed.rows.push({ tool_name: toolName, reason: 'error' });
+  }
+
+  try {
+    composed.message = maskHighConfidenceSecrets(message);
+  } catch {
+    if (!notices.includes(REDACT_FAILED_NOTICE)) notices.push(REDACT_FAILED_NOTICE);
+  }
+  composed.message = combineMessages(composed.message, ...notices);
+  return composed;
+}
+
 async function main() {
   if (HOOK_DISABLED) {
     console.log(JSON.stringify({ continue: true }));
@@ -1199,6 +1243,8 @@ async function main() {
   try {
     const input = await readStdin();
     const data = JSON.parse(input);
+    // Opt-in shape probe of the tool result (OMC_PROBE_TOOL_RESPONSE=<file>): records the shape and never changes the answer.
+    if (process.env.OMC_PROBE_TOOL_RESPONSE) appendToolResponseProbe(process.env.OMC_PROBE_TOOL_RESPONSE, data);
     contextText = await loadContextText();
     await setJevHookContext(data);
 
@@ -1240,6 +1286,18 @@ async function main() {
       try {
         (await import(pathToFileURL(join(__dirname, 'lib', 'jev-compaction-state.mjs')).href)).recordCompactionState('post', data, process.env, listRecord);
       } catch { /* never breaks the hook */ }
+    }
+
+    // On-request handoff (opt-in OMC_HANDOFF=1): a successful write of the handoff file records the marker that a later /clear injects.
+    if (process.env.OMC_HANDOFF === '1' && structuredWriteSuccess) {
+      try {
+        const { recordHandoffWrite } = await import(pathToFileURL(join(__dirname, 'lib', 'handoff-inject.mjs')).href);
+        recordHandoffWrite(await resolveOmcStateRoot(directory), {
+          sessionId: data.session_id || data.sessionId || '',
+          directory,
+          filePath: toolInput.file_path || toolInput.path || '',
+        });
+      } catch { /* best-effort: never breaks the hook */ }
     }
 
     // Update session statistics
@@ -1286,25 +1344,36 @@ async function main() {
       }
     }
 
-    // Generate contextual message
-    const message = combineMessages(
-      generateMessage(toolName, clippedToolOutput, sessionId, toolCount, directory, {
-        wasTruncated,
-        rawLength: toolOutput.length,
-        structuredWriteSuccess,
-        structuredWriteFailure,
-        toolInput,
-      }),
-      await maybeBuildPreemptiveCompactionMessage(toolName, data, directory),
+    // Generate contextual message, then compose it with the tool result (masking, see composeToolOutput)
+    const composed = composeToolOutput(
+      data,
+      combineMessages(
+        generateMessage(toolName, clippedToolOutput, sessionId, toolCount, directory, {
+          wasTruncated,
+          rawLength: toolOutput.length,
+          structuredWriteSuccess,
+          structuredWriteFailure,
+          toolInput,
+        }),
+        await maybeBuildPreemptiveCompactionMessage(toolName, data, directory),
+      ),
     );
 
     // Build response - use hookSpecificOutput.additionalContext for PostToolUse
     const response = { continue: true };
-    if (message) {
-      response.hookSpecificOutput = {
-        hookEventName: 'PostToolUse',
-        additionalContext: message
-      };
+    const hookOutput = {};
+    if (composed.message) hookOutput.additionalContext = composed.message;
+    if (composed.updatedToolOutput !== undefined) hookOutput.updatedToolOutput = composed.updatedToolOutput;
+    if (Object.keys(hookOutput).length > 0) {
+      response.hookSpecificOutput = { hookEventName: 'PostToolUse', ...hookOutput };
+    }
+
+    // The redaction log holds names, sizes and reasons only, never the text. Its write never breaks the hook.
+    if (composed.rows.length > 0) {
+      try {
+        const stateRoot = await resolveOmcStateRoot(directory);
+        appendRedactRows(join(stateRoot, 'state', 'tool-output-redact', 'redact.jsonl'), composed.rows);
+      } catch { /* best-effort */ }
     }
 
     // With the text cleaning switch on the message is cleaned and bounded where it is emitted, whatever branch composed it.
