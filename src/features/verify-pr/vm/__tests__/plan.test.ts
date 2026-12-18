@@ -1,8 +1,8 @@
 import { describe, it, expect } from 'vitest';
 import { createHash } from 'node:crypto';
-import { buildVmmInvocation, manifestSha256, manifestText, parseManifest, parseVmConfig } from '../plan.js';
+import { buildVmmInvocation, manifestSha256, manifestText, parseManifest, parseVmConfig, type InputManifest } from '../plan.js';
 
-const manifest = () => ({
+const manifest = (): InputManifest => ({
   schemaVersion: 'verify-pr-input-v1',
   runId: 'pr7-verify-20261219-001234',
   repository: 'octo/repo',
