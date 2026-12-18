@@ -1,0 +1,229 @@
+/**
+ * scripts/beads-prime.mjs, the SessionStart hook of the beads task tracker. Every case runs the hook as a child process with
+ * a temporary HOME, config directory and project. `bd`, `npm` and `go` are fakes on PATH that record their arguments in a
+ * file. The hook builds its beads instructions from dist/, so the suite builds dist/ first when it is missing.
+ */
+import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
+const HOOK = join(REPO_ROOT, 'scripts', 'beads-prime.mjs');
+const DIST_BEADS = join(REPO_ROOT, 'dist', 'hooks', 'beads-context', 'index.js');
+const CONTEXT_LIMIT = 9500;
+const created = [];
+
+// Shell fakes. `bd prime` prints the file named by PRIME_OUTPUT; every other call is recorded in CALLS except --version.
+const FAKE_BD = `#!/bin/sh
+if [ "$1" = "--version" ]; then exit 0; fi
+echo "bd $*" >> "$CALLS"
+if [ "$1" = "prime" ]; then cat "$PRIME_OUTPUT"; fi
+exit 0
+`;
+const FAKE_NPM = `#!/bin/sh
+echo "npm $*" >> "$CALLS"
+if [ -n "$NPM_FAILS" ]; then exit 1; fi
+printf '%s\\n' '#!/bin/sh' 'if [ "$1" = "--version" ]; then exit 0; fi' 'echo "bd $*" >> "$CALLS"' 'exit 0' > "$BIN/bd"
+chmod +x "$BIN/bd"
+exit 0
+`;
+const FAKE_GO = `#!/bin/sh
+if [ "$1" = "version" ]; then exit 0; fi
+echo "go $* CGO_ENABLED=$CGO_ENABLED GOFLAGS=$GOFLAGS" >> "$CALLS"
+exit 0
+`;
+
+beforeAll(() => {
+  if (existsSync(DIST_BEADS)) return;
+  execFileSync('npx', ['tsc', '-p', 'tsconfig.build.json'], { cwd: REPO_ROOT, stdio: 'ignore', timeout: 600_000 });
+}, 600_000);
+
+afterAll(() => {
+  for (const dir of created) rmSync(dir, { recursive: true, force: true });
+});
+
+function setup({ taskTool, settings, beadsDir = false } = {}) {
+  const home = mkdtempSync(join(tmpdir(), 'omc-beads-prime-'));
+  created.push(home);
+  const ctx = {
+    home,
+    config: join(home, 'config'),
+    project: join(home, 'project'),
+    bin: join(home, 'bin'),
+    calls: join(home, 'calls.log'),
+    primeOutput: join(home, 'prime.json'),
+  };
+  for (const dir of [ctx.config, ctx.project, ctx.bin]) mkdirSync(dir, { recursive: true });
+  if (taskTool !== undefined) writeFileSync(join(ctx.config, '.omc-config.json'), JSON.stringify({ taskTool }));
+  if (settings !== undefined) {
+    mkdirSync(join(ctx.project, '.claude'), { recursive: true });
+    writeFileSync(join(ctx.project, '.claude', 'settings.json'), JSON.stringify(settings));
+  }
+  if (beadsDir) mkdirSync(join(ctx.project, '.beads'));
+  writeFileSync(ctx.primeOutput, JSON.stringify({ hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: 'BD-PRIME-STUB' } }));
+  return ctx;
+}
+
+function installFake(ctx, name, source) {
+  const path = join(ctx.bin, name);
+  writeFileSync(path, source);
+  chmodSync(path, 0o755);
+}
+
+function installFakeBd(ctx) {
+  installFake(ctx, 'bd', FAKE_BD);
+}
+
+// The hook sees only the fake bin directory and the node directory on PATH, so a real bd or npm cannot answer.
+function hookEnv(ctx, extra = {}) {
+  return {
+    PATH: `${ctx.bin}:${dirname(process.execPath)}`,
+    HOME: ctx.home,
+    USERPROFILE: ctx.home,
+    CLAUDE_CONFIG_DIR: ctx.config,
+    CLAUDE_PLUGIN_ROOT: REPO_ROOT,
+    OMC_STATE_DIR: join(ctx.home, 'state'),
+    OMC_NOTIFY: '0',
+    CALLS: ctx.calls,
+    PRIME_OUTPUT: ctx.primeOutput,
+    ...extra,
+  };
+}
+
+function runHook(ctx, { source = 'startup', env = {} } = {}) {
+  return spawnSync(process.execPath, [HOOK], {
+    cwd: ctx.project,
+    input: JSON.stringify({ hook_event_name: 'SessionStart', session_id: 's1', cwd: ctx.project, source }),
+    encoding: 'utf8',
+    timeout: 60_000,
+    env: hookEnv(ctx, env),
+  });
+}
+
+function additionalContext(result) {
+  expect(result.status, result.stderr).toBe(0);
+  return JSON.parse(result.stdout.trim()).hookSpecificOutput.additionalContext;
+}
+
+function callLines(ctx) {
+  return existsSync(ctx.calls) ? readFileSync(ctx.calls, 'utf8').split('\n').filter(Boolean) : [];
+}
+
+async function waitFor(check, timeoutMs = 30_000) {
+  const end = Date.now() + timeoutMs;
+  while (!check()) {
+    if (Date.now() > end) throw new Error('timed out waiting for the background install');
+    await new Promise(resolve => setTimeout(resolve, 100));
+  }
+}
+
+// The state root of a project outside git is <OMC_STATE_DIR>/non-git; the install log lives in its state/ directory.
+const installLog = ctx => join(ctx.home, 'state', 'non-git', 'state', 'beads-install.log');
+
+describe('beads-prime SessionStart hook: taskTool beads', () => {
+  it.each(['startup', 'resume', 'clear', 'compact'])('passes the output of bd prime --hook-json on %s', (source) => {
+    const ctx = setup({ taskTool: 'beads' });
+    installFakeBd(ctx);
+    expect(additionalContext(runHook(ctx, { source }))).toBe('BD-PRIME-STUB');
+  }, 60_000);
+
+  it('falls back to the static instructions and names the reason when bd is missing', () => {
+    const ctx = setup({ taskTool: 'beads' });
+    const text = additionalContext(runHook(ctx));
+    expect(text).toContain('Task Management: Beads');
+    expect(text).toContain('bd unavailable');
+  }, 60_000);
+
+  it('prints nothing when the user settings already run bd prime at SessionStart', () => {
+    const ctx = setup({
+      taskTool: 'beads',
+      settings: { hooks: { SessionStart: [{ matcher: '*', hooks: [{ type: 'command', command: 'bd prime' }] }] } },
+    });
+    installFakeBd(ctx);
+    const result = runHook(ctx);
+    expect(result.status).toBe(0);
+    expect(result.stdout.trim()).toBe('');
+  }, 60_000);
+
+  it('caps the injected text at 9500 characters', () => {
+    const ctx = setup({ taskTool: 'beads' });
+    installFakeBd(ctx);
+    writeFileSync(ctx.primeOutput, JSON.stringify({ hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: 'A'.repeat(20_000) } }));
+    expect(additionalContext(runHook(ctx)).length).toBe(CONTEXT_LIMIT);
+  }, 60_000);
+});
+
+describe('beads-prime SessionStart hook: other task tools', () => {
+  it('prints the beads-rust instructions for taskTool beads-rust', () => {
+    const ctx = setup({ taskTool: 'beads-rust' });
+    expect(additionalContext(runHook(ctx))).toContain('Task Management: Beads-Rust');
+  }, 60_000);
+
+  it('prints nothing for taskTool builtin without OMC_BEADS_DETECT', () => {
+    const ctx = setup({ taskTool: 'builtin', beadsDir: true });
+    const result = runHook(ctx);
+    expect(result.status).toBe(0);
+    expect(result.stdout.trim()).toBe('');
+  }, 60_000);
+
+  it('prints the .beads/ hint for taskTool builtin with OMC_BEADS_DETECT=1', () => {
+    const ctx = setup({ taskTool: 'builtin', beadsDir: true });
+    expect(additionalContext(runHook(ctx, { env: { OMC_BEADS_DETECT: '1' } }))).toContain('bd prime');
+  }, 60_000);
+
+  it('prints nothing without a config file', () => {
+    const ctx = setup({});
+    const result = runHook(ctx);
+    expect(result.status).toBe(0);
+    expect(result.stdout.trim()).toBe('');
+  }, 60_000);
+});
+
+describe('beads-prime SessionStart hook: install in a remote web session', () => {
+  it('does nothing without CLAUDE_CODE_REMOTE=true', () => {
+    const ctx = setup({ taskTool: 'beads' });
+    installFake(ctx, 'npm', FAKE_NPM);
+    const envFile = join(ctx.home, 'claude-env');
+    const result = runHook(ctx, { env: { OMC_BEADS_WEB_INSTALL: '1', CLAUDE_ENV_FILE: envFile } });
+    expect(result.status).toBe(0);
+    expect(callLines(ctx)).toEqual([]);
+    expect(existsSync(envFile)).toBe(false);
+  }, 60_000);
+
+  it('installs bd once with npm and runs bd init once across two starts', async () => {
+    const ctx = setup({ taskTool: 'beads' });
+    installFake(ctx, 'npm', FAKE_NPM);
+    const env = { OMC_BEADS_WEB_INSTALL: '1', CLAUDE_CODE_REMOTE: 'true', CLAUDE_ENV_FILE: join(ctx.home, 'claude-env') };
+    runHook(ctx, { env });
+    runHook(ctx, { env });
+    await waitFor(() => existsSync(installLog(ctx)) && readFileSync(installLog(ctx), 'utf8').includes('finished'));
+    expect(callLines(ctx).filter(line => line.startsWith('npm '))).toEqual(['npm install -g @beads/bd']);
+    expect(callLines(ctx).filter(line => line === 'bd init --quiet')).toEqual(['bd init --quiet']);
+  }, 120_000);
+
+  it('retries with go install using the no-ICU build flags when npm fails', async () => {
+    const ctx = setup({ taskTool: 'beads' });
+    installFake(ctx, 'npm', FAKE_NPM);
+    installFake(ctx, 'go', FAKE_GO);
+    runHook(ctx, { env: { OMC_BEADS_WEB_INSTALL: '1', CLAUDE_CODE_REMOTE: 'true', NPM_FAILS: '1' } });
+    await waitFor(() => existsSync(installLog(ctx)) && readFileSync(installLog(ctx), 'utf8').includes('finished'));
+    expect(callLines(ctx)).toEqual([
+      'npm install -g @beads/bd',
+      'go install github.com/steveyegge/beads/cmd/bd@latest CGO_ENABLED=1 GOFLAGS=-tags=gms_pure_go',
+    ]);
+  }, 120_000);
+
+  it('appends the Go bin directory to CLAUDE_ENV_FILE once', async () => {
+    const ctx = setup({ taskTool: 'beads' });
+    const envFile = join(ctx.home, 'claude-env');
+    const env = { OMC_BEADS_WEB_INSTALL: '1', CLAUDE_CODE_REMOTE: 'true', CLAUDE_ENV_FILE: envFile };
+    runHook(ctx, { env });
+    runHook(ctx, { env });
+    await waitFor(() => existsSync(installLog(ctx)) && readFileSync(installLog(ctx), 'utf8').includes('finished'));
+    const exported = readFileSync(envFile, 'utf8').split('\n').filter(line => line === 'export PATH="$PATH:$HOME/go/bin"');
+    expect(exported).toHaveLength(1);
+  }, 60_000);
+});
