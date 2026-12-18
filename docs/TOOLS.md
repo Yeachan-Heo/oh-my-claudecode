@@ -305,6 +305,20 @@ project_memory_add_directive(directive="Use structured logging instead of consol
 
 Use for coding rules, prohibitions, and requirements.
 
+A directive can expire. Pass `ttl` (a whole number and `s`, `m`, `h` or `d`, for example `"2h"`) or an absolute `expiresAt` in epoch milliseconds, not both. An invalid `ttl` returns `invalid ttl`.
+
+```
+project_memory_add_directive(directive="Freeze src/legacy/", ttl="2h")
+```
+
+#### `project_memory_remove_directive`
+
+Removes one directive by the id shown in `project_memory_read` with `section: "directives"`. That section lists every directive with its `id` and an `active` flag, including expired ones.
+
+```
+project_memory_remove_directive(id="dir-1a2b3c4d")
+```
+
 ### Notes vs Directives
 
 | | Notes | Directives |
@@ -783,6 +797,53 @@ Deletes one wiki page by filename.
 ```
 wiki_delete(page="deploy-checklist")
 ```
+
+### Graph mode (`OMC_WIKI_GRAPH=1`)
+
+Set `OMC_WIKI_GRAPH=1` when the MCP server starts to enable typed relations between wiki pages. The graph works only for a wiki whose `.omc/wiki/SCHEMA.md` has a `## Relations` section: a table with `Relation`, `From (tag)`, `To (tag)` and `Notes` columns. Relation names are uppercase; `RELATED_TO` is rejected.
+
+`wiki_ingest` then takes a `relations` argument. Each relation needs a `rel` from the table, a `to` page, and an `evidence` quote that appears in the content. A relation that fails a check is not stored, and the page is saved without it. Without the switch, or without the section, relations are ignored and the result says `graph mode off`.
+
+```
+wiki_ingest(title="Alice", content="Alice wrote the billing retry logic.", tags=["person"], category="reference", sources=["session-12"], relations=[{"rel": "CONTRIBUTED_TO", "to": "billing", "evidence": "Alice wrote the billing retry logic"}])
+```
+
+#### `wiki_graph`
+
+Queries the relations. `op` is `neighbors`, `backlinks` (relations and `[[links]]`), `traverse` (`hops` 1 or 2), `path` (up to 2 hops), `timeline` (relations by `since`), `communities` (connected components over relations), or `export` (`format` json, graphml or jsonld). The graph is built from the live pages on each call. A relation whose evidence is gone from its page is hidden unless `includeStale=true`. The result is cut at 4 KB.
+
+```
+wiki_graph(op="traverse", from="alice", hops=2)
+```
+
+#### `wiki_relation_audit`
+
+Without `verdicts`, returns a deterministic sample of up to 50 relations with their evidence quotes. Call again with one `{id, correct}` per sampled id; the precision goes to `log.md`, and anything below 90% is marked `below target`.
+
+#### `wiki_merge`
+
+`op="propose"` lists duplicate candidates with their evidence and a confidence; it changes nothing. `op="apply"` refuses unless the pairs are listed in `approved` and `OMC_WIKI_HISTORY=1` is set. The merge itself is not available in this build.
+
+### Memory index (`OMC_MEMORY_INDEX=1`)
+
+Set `OMC_MEMORY_INDEX=1` when the MCP server starts to answer `wiki_query` from a full-text index instead of the keyword scan. The index is a derived SQLite file at `.omc/state/index/memory.db`; it is rebuilt when the wiki, the project memory or the notepad change, and deleting it is safe. Without the switch, `wiki_query` behaves as before.
+
+With the switch on, these changes apply to the tools:
+
+| Tool | Change |
+| --- | --- |
+| `wiki_query` | `mode` takes `any` (default), `all` or `phrase`. Each hit has a `Preview` of at most 500 characters, a `Truncated` flag with the `Full length`, and a `Citation` with `path`, `line_start`, `line_end`, `offset`, a snippet of at most 480 characters, and the file's `sha256`. |
+| `wiki_read` | Takes `id` as well as `page`: `wiki:<slug>`, `global:<slug>`, `note:<timestamp>`, `directive:<timestamp>` or `notepad:main`. |
+| `wiki_lookup` | `name` finds one page by exact slug, title or alias, ignoring case. A miss or several matches are reported. |
+| `wiki_add`, `wiki_ingest` | Take `aliases`, which `wiki_lookup` also matches. |
+
+Ranking combines BM25 with freshness (halves every 90 days), an origin weight (stated 1.0, unknown 0.8, inferred 0.7, imported 0.6, tool 0.5), and MMR diversity (lambda 0.7, Jaccard over tokens). `OMC_MEMORY_WEIGHT_<ORIGIN>` (`STATED`, `UNKNOWN`, `INFERRED`, `IMPORTED`, `TOOL`) overrides a weight, and `OMC_MEMORY_MMR=0` turns MMR off. Pages whose `tags` include `auto-captured` have origin `unknown`.
+
+Scope comes from `OMC_MEMORY_SCOPE`: `project` (default), `global` (the shared library only) or `project-tagged` (the project plus the library). The library is read-only: `$OMC_HOME/global-memory/wiki`, or `~/.omc/global-memory/wiki` when `OMC_HOME` is not set.
+
+Vectors are optional. Set `OMC_EMBED_URL` (an `https` URL, or `http` on `127.0.0.1` or `[::1]` only), `OMC_EMBED_MODEL`, and `OMC_EMBED_KEY_ENV` (the name of the variable that holds the API key; the key is sent as a bearer token and never printed). The client calls `POST {url}/embeddings` in the OpenAI format; vector and keyword rankings are fused by reciprocal rank. A changed model or dimension pauses vector search (the result says `vector_paused: true`) until `omc memory index --force`. If the endpoint fails, results come from the keyword index, with one warning per process.
+
+If `better-sqlite3` or FTS5 is not available, the index is skipped with one warning and `wiki_query` uses the keyword scan. `omc memory diagnose` says which part is missing.
 
 ---
 

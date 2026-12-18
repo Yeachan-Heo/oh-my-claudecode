@@ -24,6 +24,7 @@ import {
   type WikiPage,
   type WikiPageFrontmatter,
   type WikiLogEntry,
+  type WikiRelation,
   WIKI_SCHEMA_VERSION,
 } from './types.js';
 
@@ -35,7 +36,14 @@ const WIKI_DIR = 'wiki';
 const INDEX_FILE = 'index.md';
 const LOG_FILE = 'log.md';
 const ENVIRONMENT_FILE = 'environment.md';
-const RESERVED_FILES = new Set([INDEX_FILE, LOG_FILE, ENVIRONMENT_FILE]);
+/** Graph schema. Page slugs are lowercase, so this name never collides with a page. */
+export const SCHEMA_FILE = 'SCHEMA.md';
+const RESERVED_FILES = new Set([INDEX_FILE, LOG_FILE, ENVIRONMENT_FILE, SCHEMA_FILE]);
+
+/** True for a file name that holds a wiki page: a `.md` file that is not reserved. */
+export function isPageFilename(filename: string): boolean {
+  return filename.endsWith('.md') && !RESERVED_FILES.has(filename);
+}
 
 // ============================================================================
 // Path helpers
@@ -116,6 +124,12 @@ export function parseFrontmatter(raw: string): { frontmatter: WikiPageFrontmatte
 
   try {
     const fm = parseSimpleYaml(yamlBlock);
+    const relations = parseRelations(fm.relations);
+    const aliases = parseYamlArray(fm.aliases);
+    const mergedFrom = parseYamlArray(fm.merged_from);
+    const claimed = new Set(KNOWN_FRONTMATTER_KEYS);
+    if (relations === null) claimed.delete('relations');
+    const extra = unknownFrontmatterLines(yamlBlock, claimed);
     const frontmatter: WikiPageFrontmatter = {
       title: String(fm.title || ''),
       tags: parseYamlArray(fm.tags),
@@ -126,11 +140,53 @@ export function parseFrontmatter(raw: string): { frontmatter: WikiPageFrontmatte
       category: (fm.category || 'reference') as WikiPageFrontmatter['category'],
       confidence: (fm.confidence || 'medium') as WikiPageFrontmatter['confidence'],
       schemaVersion: Number(fm.schemaVersion) || WIKI_SCHEMA_VERSION,
+      ...(aliases.length > 0 ? { aliases } : {}),
+      ...(relations && relations.length > 0 ? { relations } : {}),
+      ...(mergedFrom.length > 0 ? { merged_from: mergedFrom } : {}),
+      ...(extra.length > 0 ? { extra } : {}),
     };
     return { frontmatter, content };
   } catch {
     return null;
   }
+}
+
+/** Frontmatter keys this version reads and writes; any other key is kept as a raw line in `extra`. */
+const KNOWN_FRONTMATTER_KEYS = new Set([
+  'title', 'tags', 'created', 'updated', 'sources', 'links', 'category', 'confidence', 'schemaVersion',
+  'aliases', 'relations', 'merged_from',
+]);
+
+/**
+ * Parse the relations line: one JSON array, which is also valid YAML flow style.
+ * Returns null when the value is not a list of relations, so the line is kept as raw text.
+ */
+function parseRelations(value: string | undefined): WikiRelation[] | null {
+  if (value === undefined) return [];
+  try {
+    const parsed: unknown = JSON.parse(value);
+    return Array.isArray(parsed) && parsed.every(isWikiRelation) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function isWikiRelation(value: unknown): value is WikiRelation {
+  if (typeof value !== 'object' || value === null) return false;
+  const record = value as Record<string, unknown>;
+  return ['rel', 'to', 'source', 'evidence'].every(key => typeof record[key] === 'string');
+}
+
+/** Raw lines of the frontmatter keys that are not in `claimed`, in file order. */
+function unknownFrontmatterLines(yamlBlock: string, claimed: Set<string>): string[] {
+  const lines: string[] = [];
+  let inUnknownKey = false;
+  for (const line of yamlBlock.split('\n')) {
+    const key = /^([A-Za-z_][\w-]*)\s*:/.exec(line)?.[1];
+    if (key !== undefined) inUnknownKey = !claimed.has(key);
+    if (inUnknownKey && line.trim() !== '') lines.push(line);
+  }
+  return lines;
 }
 
 /** Simple YAML parser for frontmatter (key: value pairs, no nesting). */
@@ -185,6 +241,10 @@ export function serializePage(page: WikiPage): string {
     `category: ${fm.category}`,
     `confidence: ${fm.confidence}`,
     `schemaVersion: ${fm.schemaVersion}`,
+    ...(fm.aliases?.length ? [`aliases: [${fm.aliases.map(a => `"${escapeYamlString(a)}"`).join(', ')}]`] : []),
+    ...(fm.relations?.length ? [`relations: ${JSON.stringify(fm.relations)}`] : []),
+    ...(fm.merged_from?.length ? [`merged_from: [${fm.merged_from.map(m => `"${escapeYamlString(m)}"`).join(', ')}]`] : []),
+    ...(fm.extra ?? []),
   ].join('\n');
 
   return `---\n${yaml}\n---\n${page.content}`;
@@ -244,7 +304,7 @@ export function listPages(root: string): string[] {
   if (!existsSync(wikiDir)) return [];
 
   return readdirSync(wikiDir)
-    .filter(f => f.endsWith('.md') && !RESERVED_FILES.has(f))
+    .filter(isPageFilename)
     .sort();
 }
 
