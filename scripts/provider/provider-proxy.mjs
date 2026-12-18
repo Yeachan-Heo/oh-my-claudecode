@@ -63,6 +63,7 @@ const require = createRequire(import.meta.url);
 const { mask } = require('./lib/redact.cjs');
 const { ProfileError, accountsOf, isKeyless, isPrivateNetworkHost, loadProfile, stateDirOf, expandHome, LOOPBACK_HOSTS } = require('./lib/profile.cjs');
 const proxyState = require('./lib/proxy-state.cjs');
+const clawrouter = require('./lib/clawrouter.cjs');
 const wire = require('./lib/wire.cjs');
 const accountsLib = require('./lib/accounts.cjs');
 const { responseClass } = require('./lib/failure-class.cjs');
@@ -1081,6 +1082,8 @@ function startServer(opts, auth, clientToken, onReady) {
   const models = opts.profile ? opts.profile.models : null;
   const extraBody = opts.profile ? opts.profile.extraBody : {};
   const extraHeaders = opts.profile ? opts.profile.extraHeaders : {};
+  // ClawRouter identity headers from the client's agent and session ids; only with quota.adapter clawrouter-usage.
+  const routerHeaders = (clientHeaders) => (opts.profile && opts.profile.quota.adapter === 'clawrouter-usage' ? clawrouter.identityHeaders(clientHeaders) : {});
 
   const allowedHosts = () => new Set([`127.0.0.1:${port}`, `localhost:${port}`, `[::1]:${port}`]);
 
@@ -1176,7 +1179,7 @@ function startServer(opts, auth, clientToken, onReady) {
         attempts = outcome.attempts;
         return;
       }
-      const headers = { ...buildUpstreamHeaders(req.headers, opts.upstream.url.host, key, payload.length, req.method), ...extraHeaders };
+      const headers = { ...buildUpstreamHeaders(req.headers, opts.upstream.url.host, key, payload.length, req.method), ...extraHeaders, ...routerHeaders(req.headers) };
 
       let retries = 0;
       let wasRetried = false;
@@ -1273,7 +1276,7 @@ function startServer(opts, auth, clientToken, onReady) {
   // is held. Every other answer is read up to heldBodyCapBytes and classified (responseClass); the caller decides.
   async function oneAttempt({ req, res, body, ctx, abort, key, account, session, route }) {
     const { opts: options } = ctx;
-    const headers = { ...buildUpstreamHeaders(req.headers, options.upstream.url.host, key, body.length, req.method), ...extraHeaders };
+    const headers = { ...buildUpstreamHeaders(req.headers, options.upstream.url.host, key, body.length, req.method), ...extraHeaders, ...routerHeaders(req.headers) };
     const result = await attemptOnce(ctx, headers, body, abort.signal);
     if (result.aborted) return { kind: 'aborted' };
     if (!result.res) {

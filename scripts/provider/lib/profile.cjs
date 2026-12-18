@@ -313,7 +313,7 @@ const SCHEMA = {
     slotWaitMs: rule.int(0),
   },
   quota: {
-    adapter: rule.oneOf('monitor-limits', 'none'),
+    adapter: rule.oneOf('monitor-limits', 'clawrouter-usage', 'none'),
     url: rule.nullableStr,
     authScheme: rule.oneOf('bearer', 'raw'),
     thresholds: {

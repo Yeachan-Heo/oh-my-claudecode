@@ -4,6 +4,7 @@
 const { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } = require('node:fs');
 const { join } = require('node:path');
 const { LOOPBACK_HOSTS, stateDirOf, statePath } = require('./profile.cjs');
+const clawrouter = require('./clawrouter.cjs');
 const { mask } = require('./redact.cjs');
 const { EXIT, GATE_REASONS, QUOTA_LEVELS } = require('./vocab.cjs');
 
@@ -27,7 +28,7 @@ const formatTime = (ms) => new Date(ms).toLocaleString(undefined, { dateStyle: '
 // Reset time of a window: the provider value, or a fallback (7 days for the week, 5 hours otherwise).
 const resetOf = (limit) => (Number.isFinite(limit.nextResetTime) && limit.nextResetTime > 0
   ? limit.nextResetTime
-  : Date.now() + (limit.unit === 6 ? 7 * 86400_000 : 5 * 3600_000));
+  : Date.now() + (limit.unit === 6 ? 7 * 86400_000 : limit.unit === 5 ? 30 * 86400_000 : 5 * 3600_000));
 
 const thresholds = (profile) => profile.quota.thresholds;
 
@@ -114,12 +115,13 @@ async function readQuota(profile, env = process.env, key, { fresh = false } = {}
       auth: response.status === 401 || response.status === 403,
     };
   }
+  const normalized = profile.quota.adapter === 'clawrouter-usage' ? clawrouter.normalizeUsage(data) : data;
   try {
-    writeJsonAtomic(cachePath, { ts: Date.now(), response: data });
+    writeJsonAtomic(cachePath, { ts: Date.now(), response: normalized });
   } catch {
     // Cache write failure must not turn a successful read into a failure.
   }
-  return { data };
+  return { data: normalized };
 }
 
 // Circuit breaker: written after a refusal caused by quota, valid until its reset time.
@@ -193,8 +195,28 @@ async function gate(profile, env = process.env, key) {
   if (!Array.isArray(limits)) return { refuse: false };
   const windowLimit = limits.find((l) => l?.unit === 3 && typeof l.percentage === 'number');
   const weekLimit = limits.find((l) => l?.unit === 6 && typeof l.percentage === 'number');
-  const level = quotaLevel(windowLimit?.percentage, weekLimit?.percentage, thresholds(profile));
+  // The ClawRouter budget (quota.adapter clawrouter-usage) counts on its own: it is a cap, not a window.
+  const budgetLimit = limits.find((l) => l?.type === 'BUDGET' && typeof l.percentage === 'number');
+  const quotaOnly = quotaLevel(windowLimit?.percentage, weekLimit?.percentage, thresholds(profile));
+  const budgetLevel = budgetLimit ? levelOf(budgetLimit.percentage, thresholds(profile)) : null;
+  const level = quotaOnly === QUOTA_LEVELS.STOP || budgetLevel === QUOTA_LEVELS.STOP ? QUOTA_LEVELS.STOP : quotaOnly ?? budgetLevel;
   if (!level) return { refuse: false };
+  if (budgetLevel === level && quotaOnly !== level) {
+    const reset = resetOf(budgetLimit);
+    writeBreaker(profile, env, { limit: 'budget', percent: budgetLimit.percentage, reset, level });
+    return {
+      refuse: true,
+      code: EXIT.QUOTA_REFUSED,
+      reason: GATE_REASONS.QUOTA,
+      level,
+      limit: 'budget',
+      percent: budgetLimit.percentage,
+      reset,
+      message: `quota gate: start refused (level ${level}): budget used at ${budgetLimit.percentage}% `
+        + `(threshold ${level === QUOTA_LEVELS.STOP ? thresholds(profile).stop : thresholds(profile).pause}%), reset: ${formatTime(reset)}; `
+        + 'the cause is quota, not the code; starts are paused until the reset',
+    };
+  }
 
   const windowLevel = levelOf(windowLimit?.percentage, thresholds(profile)); // which window crossed its threshold (decides limit and reset)
   const weekLevel = levelOf(weekLimit?.percentage, thresholds(profile));
