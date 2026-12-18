@@ -17,8 +17,9 @@ async function callModel(profile, tier, request, { env = process.env, fetchImpl 
   const body = { ...request, model: entry.id, stream: false };
   let path = '/v1/messages';
   let payload = body;
+  const toolShim = entry.toolShim === true;
   if (wireApi !== 'anthropic') {
-    const prepared = wire.prepareRequest(wireApi, body, ids);
+    const prepared = wire.prepareRequest(wireApi, body, ids, { toolShim });
     path = prepared.path;
     payload = prepared.body;
   }
@@ -36,7 +37,7 @@ async function callModel(profile, tier, request, { env = process.env, fetchImpl 
   }
   const json = JSON.parse(text);
   if (wireApi === 'anthropic') return json;
-  return wire.toAnthropicResponse(wireApi, json, entry.id, ids);
+  return wire.toAnthropicResponse(wireApi, json, entry.id, ids, { toolShim });
 }
 
 module.exports = { callModel };

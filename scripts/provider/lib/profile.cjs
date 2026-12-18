@@ -218,6 +218,7 @@ const TIER = {
   name: rule.str,
   description: rule.str,
   wireApi: rule.oneOf('anthropic', 'chat-completions', 'responses'),
+  toolShim: rule.bool,
 };
 
 // Schema tree: a function validates a leaf; a nested object describes an object section.
@@ -489,6 +490,17 @@ function checkRouter(profile, name) {
   if (router.virtualModels.some((id) => ids.includes(id))) throw new ProfileError('bad_field', `provider profile field ${field}.virtualModels: expected ids that are not model ids of the profile`);
 }
 
+// The tool shim writes the calls into the answer text, so its model must be translated (a wireApi other than anthropic).
+function checkToolShim(profile, name) {
+  for (const tier of ['opus', 'sonnet', 'haiku']) {
+    const entry = profile.models[tier];
+    if (!isPlain(entry) || entry.toolShim !== true) continue;
+    if ((entry.wireApi ?? 'anthropic') === 'anthropic') {
+      throw new ProfileError('bad_field', `provider profile field profiles.${name}.models.${tier}.toolShim: expected a wireApi other than anthropic`);
+    }
+  }
+}
+
 function checkFallback(profile, name, profiles) {
   const fallback = profile.accountPool.fallbackProfile;
   if (fallback === null) return;
@@ -546,6 +558,13 @@ function loadProfile(env = process.env, { name, file, onWarning } = {}) {
   requireFields(profile, chosen);
   checkFallback(profile, chosen, doc.profiles);
   checkRouter(profile, chosen);
+  checkToolShim(profile, chosen);
+  // The tool shim is opt-in twice: models.<tier>.toolShim and OMC_PROVIDER_TOOL_SHIM=1. Without the switch every tier is off.
+  if (nonEmpty(env.OMC_PROVIDER_TOOL_SHIM) !== '1') {
+    for (const tier of ['opus', 'sonnet', 'haiku']) {
+      if (isPlain(profile.models[tier]) && profile.models[tier].toolShim === true) profile.models[tier].toolShim = false;
+    }
+  }
   profile.name = chosen;
   profile.file = path;
   profile.stateDir = profile.stateDir ? resolve(expandHome(profile.stateDir)) : null;
