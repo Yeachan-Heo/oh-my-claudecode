@@ -184,4 +184,32 @@ describe('task-list Stop reminder', () => {
     expect(r.decision).toBeUndefined();
     expect(r.continue).toBe(true);
   }, SLOW);
+
+  it('does not count a task whose gate is not satisfied as open work', () => {
+    const f = makeFixture();
+    const sid = 'stop-gated';
+    listCall(f, sid, LIST_TOOL, {
+      items: [
+        { content: 'Alpha', status: 'completed' },
+        { content: 'Merge', status: 'pending', gate: { type: 'gh_pr', number: 7 } },
+      ],
+    });
+    const r = stop(f, sid, { last: PARTIAL });
+    expect(r.decision).toBeUndefined();
+    expect(r.continue).toBe(true);
+  }, SLOW);
+
+  it('still counts an open task without a gate next to a gated one', () => {
+    const f = makeFixture();
+    const sid = 'stop-gated-open';
+    listCall(f, sid, LIST_TOOL, {
+      items: [
+        { content: 'Merge', status: 'pending', gate: { type: 'gh_pr', number: 7 } },
+        { content: 'Write notes', status: 'in_progress' },
+      ],
+    });
+    const r = String(stop(f, sid, { last: PARTIAL }).reason);
+    expect(r).toContain('1 open task (Reminder 1/3)');
+    expect(r).toContain('2. Write notes');
+  }, SLOW);
 });
