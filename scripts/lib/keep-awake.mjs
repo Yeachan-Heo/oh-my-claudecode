@@ -1,0 +1,229 @@
+// Keeps the computer awake while an OMC session works (opt-in: OMC_KEEP_AWAKE=1).
+//
+// Each session writes a lease file with an expiry time. A detached holder (scripts/keep-awake-holder.mjs) runs one OS sleep
+// inhibitor while any lease is live, and ends once none is. The behaviour follows the keep-awake setting described in the
+// kilocode docs (MIT, docs/settings/keep-awake.md); no code was copied.
+import { spawn } from 'child_process';
+import { createHash } from 'crypto';
+import { existsSync, readdirSync, readFileSync, rmSync } from 'fs';
+import { delimiter, dirname, join } from 'path';
+import { fileURLToPath } from 'url';
+import { atomicWriteFileSync, ensureDirSync } from './atomic-write.mjs';
+import { getOmcConfigDir } from './config-dir.mjs';
+import { withStateFileLockSync } from './state-lock.mjs';
+
+const DIR_NAME = 'keep-awake';
+const HOLDER_FILE = 'holder.json';
+const UNAVAILABLE_FILE = 'unavailable.json';
+const RESERVED_NAMES = new Set(['holder', 'unavailable']);
+const SAFETY_MARGIN_SEC = 60;
+const DEFAULT_POLL_MS = 5000;
+const HOLDER_SCRIPT = fileURLToPath(new URL('../keep-awake-holder.mjs', import.meta.url));
+
+export function keepAwakeDir() {
+  return join(getOmcConfigDir(), DIR_NAME);
+}
+
+export function holderPath() {
+  return join(keepAwakeDir(), HOLDER_FILE);
+}
+
+export function keepAwakePollMs(env = process.env) {
+  const ms = Number(env.OMC_KEEP_AWAKE_POLL_MS);
+  return Number.isSafeInteger(ms) && ms > 0 ? ms : DEFAULT_POLL_MS;
+}
+
+/** The program that holds the sleep inhibitor on a platform, or null when none exists there. */
+export function inhibitorProgram(platform) {
+  if (platform === 'darwin') return 'caffeinate';
+  if (platform === 'linux') return 'systemd-inhibit';
+  if (platform === 'win32') return 'powershell';
+  return null;
+}
+
+/** The argv that holds a sleep inhibitor until the process with `holderPid` ends. */
+export function inhibitorCommand(platform, holderPid) {
+  if (platform === 'darwin') return ['caffeinate', '-i', '-w', String(holderPid)];
+  if (platform === 'linux') {
+    return [
+      'systemd-inhibit',
+      '--what=sleep',
+      '--who=OMC',
+      '--why=OMC session busy',
+      '--mode=block',
+      'sh',
+      '-c',
+      `while kill -0 ${holderPid}; do sleep 5; done`,
+    ];
+  }
+  if (platform === 'win32') {
+    const script = [
+      `$t = Add-Type -MemberDefinition '[DllImport("kernel32.dll")] public static extern uint SetThreadExecutionState(uint esFlags);' -Name Power -Namespace OmcKeepAwake -PassThru`,
+      '$t::SetThreadExecutionState(0x80000001) | Out-Null',
+      `Wait-Process -Id ${holderPid}`,
+    ].join('; ');
+    return ['powershell', '-NoProfile', '-NonInteractive', '-Command', script];
+  }
+  return null;
+}
+
+/** Lease file name for a session. Ids that are not plain names, or that clash with the holder files, are hashed. */
+function leaseName(sessionId) {
+  const id = sessionId ? String(sessionId) : 'default';
+  const plain = /^[A-Za-z0-9_-]{1,128}$/.test(id) && !RESERVED_NAMES.has(id);
+  return `${plain ? id : createHash('sha256').update(id).digest('hex')}.json`;
+}
+
+function leasePath(sessionId) {
+  return join(keepAwakeDir(), leaseName(sessionId));
+}
+
+function readUntil(path) {
+  try {
+    const until = Number(JSON.parse(readFileSync(path, 'utf8')).until);
+    return Number.isFinite(until) ? until : 0;
+  } catch {
+    return 0;
+  }
+}
+
+function writeLease(path, until) {
+  ensureDirSync(dirname(path));
+  atomicWriteFileSync(path, JSON.stringify({ until }));
+}
+
+function envTtlSec(env) {
+  const sec = Number(env.OMC_KEEP_AWAKE_TTL_SEC);
+  return Number.isFinite(sec) && sec > 0 ? sec : 0;
+}
+
+/**
+ * Extends the lease of `sessionId` to `ttlSec` from now (or to OMC_KEEP_AWAKE_TTL_SEC when that is longer). The lease file is
+ * written only when less than ttlSec - 60 s of it remain, since the hooks call this on every tool use. Returns a one-time notice
+ * when no inhibitor can run here, otherwise null.
+ */
+export function touchLease(sessionId, ttlSec, env = process.env) {
+  if (env.OMC_KEEP_AWAKE !== '1') return null;
+  const ttl = Math.max(ttlSec, envTtlSec(env));
+  const path = leasePath(sessionId);
+  const now = Date.now();
+  if (readUntil(path) - now < (ttl - SAFETY_MARGIN_SEC) * 1000) writeLease(path, now + ttl * 1000);
+  return ensureHolder(env);
+}
+
+/** Extends the lease of `sessionId` to at least `sec` from now. Returns the same notice as touchLease. */
+export function graceLease(sessionId, sec, env = process.env) {
+  if (env.OMC_KEEP_AWAKE !== '1') return null;
+  const path = leasePath(sessionId);
+  writeLease(path, Math.max(readUntil(path), Date.now() + sec * 1000));
+  return ensureHolder(env);
+}
+
+/** Removes the lease of `sessionId`; the holder ends on its next poll when no other lease is live. */
+export function releaseLease(sessionId) {
+  rmSync(leasePath(sessionId), { force: true });
+}
+
+function leaseFiles(dir) {
+  let names;
+  try {
+    names = readdirSync(dir);
+  } catch {
+    return [];
+  }
+  return names
+    .filter((name) => name.endsWith('.json') && name !== HOLDER_FILE && name !== UNAVAILABLE_FILE)
+    .map((name) => join(dir, name));
+}
+
+/** True when some lease in `dir` ends after `now`. */
+export function hasLiveLease(dir = keepAwakeDir(), now = Date.now()) {
+  return leaseFiles(dir).some((file) => readUntil(file) > now);
+}
+
+/** The pid recorded in the holder file, or 0 when it is missing or unreadable. */
+export function readHolderPid(path = holderPath()) {
+  try {
+    const pid = Number(JSON.parse(readFileSync(path, 'utf8')).pid);
+    return Number.isSafeInteger(pid) ? pid : 0;
+  } catch {
+    return 0;
+  }
+}
+
+/** True when a process with `pid` exists and is not a zombie. */
+function pidAlive(pid) {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+  } catch (error) {
+    if (error?.code !== 'EPERM') return false;
+  }
+  if (process.platform !== 'linux') return true;
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+    return stat[stat.lastIndexOf(')') + 2] !== 'Z';
+  } catch {
+    return true;
+  }
+}
+
+function commandOnPath(program, env) {
+  const names = process.platform === 'win32' ? [`${program}.exe`] : [program];
+  const dirs = String(env.PATH ?? env.Path ?? '').split(delimiter).filter(Boolean);
+  return dirs.some((dir) => names.some((name) => existsSync(join(dir, name))));
+}
+
+/**
+ * Starts the detached holder unless a live one exists. The lock covers only the check of the holder file and the start, not the
+ * holder's life. Returns the notice (once, while the inhibitor stays unavailable) when no inhibitor can run here.
+ */
+export function ensureHolder(env = process.env) {
+  const dir = keepAwakeDir();
+  const program = inhibitorProgram(process.platform);
+  const marker = join(dir, UNAVAILABLE_FILE);
+  if (!program || !commandOnPath(program, env)) {
+    if (existsSync(marker)) return null;
+    ensureDirSync(dir);
+    atomicWriteFileSync(marker, JSON.stringify({ command: program ?? process.platform }));
+    const why = program ? `"${program}" was not found on PATH` : `there is no sleep inhibitor on ${process.platform}`;
+    return `[OMC KEEP AWAKE] ${why}, so the computer may sleep while the session works. Install it or unset OMC_KEEP_AWAKE.`;
+  }
+  rmSync(marker, { force: true });
+  ensureDirSync(dir);
+  const record = holderPath();
+  if (pidAlive(readHolderPid(record))) return null;
+  withStateFileLockSync(record, () => {
+    if (pidAlive(readHolderPid(record))) return;
+    const child = spawn(process.execPath, [HOLDER_SCRIPT], { detached: true, stdio: 'ignore', windowsHide: true, env });
+    child.on('error', () => {});
+    child.unref();
+    if (child.pid) atomicWriteFileSync(record, JSON.stringify({ pid: child.pid }));
+  });
+  return null;
+}
+
+/**
+ * Makes the next console.log of a hook print its JSON with `text` as systemMessage (a shown notice, not a block). The hook
+ * still prints its own output; a message that is not a JSON object passes through unchanged.
+ */
+export function deliverSystemMessage(text) {
+  const print = console.log.bind(console);
+  let pending = text;
+  console.log = (...args) => {
+    if (pending && typeof args[0] === 'string') {
+      try {
+        const output = JSON.parse(args[0]);
+        if (output && typeof output === 'object' && !Array.isArray(output)) {
+          output.systemMessage = [output.systemMessage, pending].filter(Boolean).join('\n');
+          delete output.suppressOutput;
+          args[0] = JSON.stringify(output);
+          pending = null;
+        }
+      } catch {
+        // Not a JSON hook output: printed as it is.
+      }
+    }
+    print(...args);
+  };
+}
