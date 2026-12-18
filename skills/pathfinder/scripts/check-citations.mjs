@@ -10,6 +10,7 @@
 
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
+import process from 'node:process';
 
 // `path:line` or `path:from-to`. A file extension is required so prose such as `e.g.:3` does not match.
 const CITATION = /(?<![\w./-])(\/?[A-Za-z0-9_][\w./-]*\.[A-Za-z0-9]+):(\d+)(?:-(\d+))?/g;
