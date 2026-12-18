@@ -1,5 +1,5 @@
 /**
- * Channel stream, daemon side (E20-08). The hooks record each turn as rows in
+ * Channel stream, daemon side. The hooks record each turn as rows in
  * the session's progress.jsonl and leave a pointer (scripts/lib/progress-draft.mjs).
  * This reads the pointers, follows each turn's rows and writes to every
  * configured chat: the progress draft (sent after the first tool call, edited
@@ -271,7 +271,14 @@ export class ChannelStream {
   }
 
   private async advance(turn: Turn, now: number): Promise<void> {
+    const first = turn.offset === null;
     const rows = readNewRows(turn);
+    if (first && rows.some((row) => row.kind === 'end' || row.kind === 'interrupt' || row.kind === 'error')) {
+      // The turn ended before the daemon first saw it (the daemon was down): only its pointer is cleared; nothing is sent.
+      this.turns.delete(turn.sessionId);
+      this.removePointer(turn);
+      return;
+    }
     if (rows.some((row) => row.kind === 'start') && turn.drafts.size > 0) {
       // A new turn began while the old one never ended: its draft is closed before the new rows.
       await this.closeDrafts(turn);

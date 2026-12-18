@@ -1,5 +1,5 @@
 /**
- * Chat calls for the channel stream (E20-08): what a progress draft and a text
+ * Chat calls for the channel stream: what a progress draft and a text
  * block need in one chat. Each destination wraps one configured chat. The HTTP
  * call is a parameter, so tests answer it with a fake at the HTTP level; the
  * default sends Telegram over https with the dispatcher's options (IPv4, proxy)
