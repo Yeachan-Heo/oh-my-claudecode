@@ -92,6 +92,7 @@ interface ToolNameFilterOptions {
   includeDeepinit?: boolean;
   includeWiki?: boolean;
   includeTaskList?: boolean;
+  includeEffect?: boolean;
 }
 
 function getExcludedCategories(options?: ToolNameFilterOptions): Set<ToolCategory> {
@@ -109,6 +110,7 @@ function getExcludedCategories(options?: ToolNameFilterOptions): Set<ToolCategor
     includeDeepinit = true,
     includeWiki = true,
     includeTaskList = true,
+    includeEffect = true,
   } = options || {};
 
   const excludedCategories = new Set<ToolCategory>();
@@ -125,6 +127,7 @@ function getExcludedCategories(options?: ToolNameFilterOptions): Set<ToolCategor
   if (!includeDeepinit) excludedCategories.add(TOOL_CATEGORIES.DEEPINIT);
   if (!includeWiki) excludedCategories.add(TOOL_CATEGORIES.WIKI);
   if (!includeTaskList) excludedCategories.add(TOOL_CATEGORIES.TASK_LIST);
+  if (!includeEffect) excludedCategories.add(TOOL_CATEGORIES.EFFECT);
   return excludedCategories;
 }
 
