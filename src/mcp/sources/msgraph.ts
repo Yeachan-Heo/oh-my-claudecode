@@ -8,6 +8,8 @@
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { type AddressInfo, BlockList, isIP } from 'node:net';
+import { createGraphClient, readGraphCredentials } from '../../integrations/msgraph/client.js';
+import { handleTranscriptNotification, parseTranscriptResource } from '../../integrations/msgraph/transcript.js';
 import { type ChannelSourceContext, type ChannelSourceFactory, registerChannelSource } from '../channel-sources.js';
 
 export interface MsgraphReceiverConfig {
@@ -156,23 +158,39 @@ export function startReceiver(options: MsgraphReceiverOptions): Promise<MsgraphR
 }
 
 /**
- * Registers the source. It refuses to start, with a message, unless the receiver settings are complete.
- * Events carry no sender, so the source is trusted: the clientState check is the authentication.
+ * Registers the source. It refuses to start, with a message, unless the receiver settings and the app registration are
+ * complete. Events carry no sender, so the source is trusted: the clientState check is the authentication. A transcript
+ * notification runs its transcript job; any other notification is one plain event.
  */
 export function createMsgraphSource(env: NodeJS.ProcessEnv): ChannelSourceFactory {
   return async (ctx: ChannelSourceContext) => {
+    const config = readReceiverConfig(env);
+    const graph = createGraphClient({ credentials: readGraphCredentials(env) });
+    const dispatch = async (notification: GraphNotification): Promise<void> => {
+      if (parseTranscriptResource(notification.resource)) {
+        const outcome = await handleTranscriptNotification(notification, {
+          omcRoot: ctx.omcRoot,
+          graph,
+          env,
+          emit: (eventId, event) => ctx.emit({ eventId, content: event.content, meta: event.meta }),
+        });
+        if (outcome === 'failed') {
+          console.error(`[omc-channel] msgraph transcript of notification ${notification.id} failed; see msgraph/jobs.json`);
+        }
+        return;
+      }
+      await ctx.emit({
+        eventId: notification.id,
+        content: `Microsoft Graph ${notification.changeType} notification for ${notification.resource}`,
+        meta: { change_type: notification.changeType },
+      });
+    };
     const receiver = await startReceiver({
-      config: readReceiverConfig(env),
+      config,
       onNotification: (notification) => {
-        ctx
-          .emit({
-            eventId: notification.id,
-            content: `Microsoft Graph ${notification.changeType} notification for ${notification.resource}`,
-            meta: { change_type: notification.changeType },
-          })
-          .catch((error: unknown) => {
-            console.error(`[omc-channel] msgraph event failed: ${error instanceof Error ? error.message : String(error)}`);
-          });
+        dispatch(notification).catch((error: unknown) => {
+          console.error(`[omc-channel] msgraph notification failed: ${error instanceof Error ? error.message : String(error)}`);
+        });
       },
     });
     if (ctx.signal.aborted) await receiver.close();

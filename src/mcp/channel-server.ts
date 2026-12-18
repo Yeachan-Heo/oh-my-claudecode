@@ -155,7 +155,7 @@ function errorMessage(error: unknown): string {
 }
 
 /** Cuts text to at most maxBytes of UTF-8 without splitting a character. */
-function truncateUtf8(text: string, maxBytes: number): string {
+export function truncateUtf8(text: string, maxBytes: number): string {
   const bytes = Buffer.from(text, 'utf8');
   if (bytes.length <= maxBytes) return text;
   let end = maxBytes;
