@@ -16,6 +16,7 @@ import {
   closeEscalation,
   escalationStorePath,
   listEscalations,
+  reescalateStale,
   routeEscalation,
   type EscalationRecord,
   type EscalationSeverity,
@@ -117,6 +118,21 @@ Examples:
       if (options.json) return printJson(records);
       if (records.length === 0) return console.log("No open escalations.");
       for (const record of records) console.log(formatLine(record));
+    });
+
+  command
+    .command("stale")
+    .description("Raise unacknowledged escalations older than the stale threshold by one level")
+    .option("--dry-run", "show the planned changes without writing or sending")
+    .option("--json", "output as JSON")
+    .action(async (options: { dryRun?: boolean } & JsonFlag) => {
+      const changes = await reescalateStale(escalationStorePath(), { dryRun: options.dryRun });
+      if (options.json) return printJson(changes);
+      if (changes.length === 0) return console.log("No stale escalations.");
+      const prefix = options.dryRun ? "Would raise" : "Raised";
+      for (const change of changes) {
+        console.log(`${prefix} ${change.record.id}: ${change.from} -> ${change.to} (re-escalation ${change.record.reescalation_count})`);
+      }
     });
 
   command

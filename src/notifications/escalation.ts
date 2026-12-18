@@ -191,6 +191,48 @@ export function escalationMessage(record: EscalationRecord): string {
     + `Source: ${record.source}. Id: ${record.id}. Acknowledge with: omc escalate ack ${record.id}`;
 }
 
+export interface ReescalationChange {
+  record: EscalationRecord;
+  from: EscalationSeverity;
+  to: EscalationSeverity;
+}
+
+const NEXT_SEVERITY: Partial<Record<EscalationSeverity, EscalationSeverity>> = {
+  MEDIUM: "HIGH",
+  HIGH: "CRITICAL",
+};
+
+/**
+ * Raises each open, unacknowledged entry older than the stale threshold by one level (MEDIUM to HIGH to CRITICAL),
+ * while its re-escalation count is below max_reescalations, and routes it at the new level.
+ * The state is written before anything is sent, so a send that is cut off is not repeated by the next run.
+ * With dryRun, nothing is written or sent: the planned changes are returned.
+ */
+export async function reescalateStale(
+  file: string,
+  options: { dryRun?: boolean; now?: Date } = {},
+): Promise<ReescalationChange[]> {
+  const now = options.now ?? new Date();
+  const settings = getEscalationSettings();
+  const escalations = readEscalations(file);
+  const changes: ReescalationChange[] = [];
+  escalations.forEach((record, index) => {
+    const to = NEXT_SEVERITY[record.severity];
+    if (!to || record.acked_at || record.closed_at) return;
+    if (record.reescalation_count >= settings.max_reescalations) return;
+    if (!isOlderThan(record, settings.stale_threshold_minutes, now)) return;
+    const updated: EscalationRecord = { ...record, severity: to, reescalation_count: record.reescalation_count + 1 };
+    escalations[index] = updated;
+    changes.push({ record: updated, from: record.severity, to });
+  });
+  if (options.dryRun || changes.length === 0) return changes;
+  writeEscalations(file, escalations);
+  for (const change of changes) {
+    await routeEscalation(change.record, settings);
+  }
+  return changes;
+}
+
 /**
  * Sends the entry to the platforms its severity routes to. The `inbox` route is the SessionStart view and sends nothing.
  * An entry whose route names no platform sends nothing.
