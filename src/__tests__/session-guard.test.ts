@@ -12,7 +12,9 @@ vi.unmock('child_process');
 vi.unmock('node:child_process');
 
 import { spawnSync } from 'child_process';
+// @ts-expect-error the script module has no type declarations
 import { resolveOmcStateRoot } from '../../scripts/lib/state-root.mjs';
+// @ts-expect-error the script module has no type declarations
 import { readGuardState, writeGuardState } from '../../scripts/lib/session-guard.mjs';
 
 const HOOK_PATH = join(process.cwd(), 'scripts', 'pre-tool-enforcer.mjs');
