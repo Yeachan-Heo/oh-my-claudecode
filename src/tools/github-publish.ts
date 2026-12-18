@@ -8,7 +8,13 @@
 import { execFile } from 'child_process';
 import { promisify } from 'util';
 import { z } from 'zod';
-import { ghConfigDirFor, identityEnv, identityProcessEnv, loadGithubProfile } from '../github-identity/profile.js';
+import {
+  ghConfigDirFor,
+  identityEnv,
+  identityProcessEnv,
+  loadGithubProfile,
+  type GithubProfile,
+} from '../github-identity/profile.js';
 import { secretsEnvironment } from '../notifications/secrets-helper.js';
 import { parseRemoteFromCwd } from '../providers/index.js';
 import { capToolText, frameUntrusted } from './tool-output.js';
@@ -167,7 +173,7 @@ async function githubPublish(args: unknown): Promise<ToolResult> {
   if (input.action === 'edit' && input.title === undefined && input.body === undefined) {
     return fail('github_publish: edit: give a title or a body to change');
   }
-  let profile;
+  let profile: GithubProfile | undefined;
   try {
     profile = loadGithubProfile();
   } catch (error) {
@@ -190,7 +196,7 @@ async function githubPublish(args: unknown): Promise<ToolResult> {
 }
 
 async function githubIdentityStatus(): Promise<ToolResult> {
-  let profile;
+  let profile: GithubProfile | undefined;
   try {
     profile = loadGithubProfile();
   } catch (error) {

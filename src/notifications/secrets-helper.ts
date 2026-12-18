@@ -20,11 +20,12 @@ const HOOK_BUDGET_MS = 1000;
 const DEFAULT_HELPER_TIMEOUT_SECONDS = 3;
 
 /**
- * The only variables the helper may provide: notification tokens and URLs, the factory HMAC secret, and the bot token of
+ * The only variables the helper may provide: notification tokens and URLs, the factory HMAC secret, and the credentials of
  * the GitHub identity profile.
  */
 const HELPER_NAMES = [
   "OMC_GITHUB_BOT_TOKEN",
+  "OMC_GITHUB_APP_PRIVATE_KEY",
   "OMC_DISCORD_NOTIFIER_BOT_TOKEN",
   "OMC_DISCORD_WEBHOOK_URL",
   "OMC_TELEGRAM_BOT_TOKEN",

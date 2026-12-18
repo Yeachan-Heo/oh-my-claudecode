@@ -9,6 +9,7 @@ import { execFile } from 'child_process';
 import { promisify } from 'util';
 import { z } from 'zod';
 import { formatFreshnessNote, getGithubView, type ViewKind } from '../lib/github-view-cache.js';
+import { readIdentity } from '../github-identity/read-identity.js';
 import { capToolText, frameUntrusted } from './tool-output.js';
 
 interface ToolResult {
@@ -42,9 +43,9 @@ const message = (error: unknown): string => (error instanceof Error ? error.mess
 
 const fail = (text: string): ToolResult => ({ content: [{ type: 'text', text }], isError: true });
 
-async function runGh(args: string[]): Promise<string> {
+async function runGh(args: string[], env: NodeJS.ProcessEnv = process.env): Promise<string> {
   try {
-    const { stdout } = await execFileAsync('gh', args, { timeout: GH_TIMEOUT_MS, maxBuffer: GH_MAX_BUFFER_BYTES });
+    const { stdout } = await execFileAsync('gh', args, { env, timeout: GH_TIMEOUT_MS, maxBuffer: GH_MAX_BUFFER_BYTES });
     return stdout;
   } catch (error) {
     const stderr = (error as { stderr?: unknown }).stderr;
@@ -113,20 +114,26 @@ function reviewCommentLines(pages: string): string[] {
     });
 }
 
-async function fetchGhView(kind: ViewKind, repo: string, number: number, comments: boolean): Promise<string> {
+async function fetchGhView(
+  kind: ViewKind,
+  repo: string,
+  number: number,
+  comments: boolean,
+  env: NodeJS.ProcessEnv,
+): Promise<string> {
   const n = String(number);
   const commentFlag = comments ? ['--comments'] : [];
   let text: string;
   if (kind === 'issue') {
-    text = await runGh(['issue', 'view', n, '--repo', repo, ...commentFlag]);
+    text = await runGh(['issue', 'view', n, '--repo', repo, ...commentFlag], env);
   } else if (kind === 'pr') {
-    text = await runGh(['pr', 'view', n, '--repo', repo, ...commentFlag]);
+    text = await runGh(['pr', 'view', n, '--repo', repo, ...commentFlag], env);
     if (comments) {
-      const lines = reviewCommentLines(await runGh(['api', `repos/${repo}/pulls/${n}/comments`, '--paginate']));
+      const lines = reviewCommentLines(await runGh(['api', `repos/${repo}/pulls/${n}/comments`, '--paginate'], env));
       if (lines.length > 0) text += `\n\nReview comments:\n${lines.join('\n')}`;
     }
   } else {
-    text = await runGh(['pr', 'diff', n, '--repo', repo, '--color', 'never']);
+    text = await runGh(['pr', 'diff', n, '--repo', repo, '--color', 'never'], env);
   }
   return capToolText(text, VIEW_MAX_BYTES);
 }
@@ -145,13 +152,15 @@ async function githubView(args: unknown): Promise<ToolResult> {
     return fail('github_view: gh could not resolve the repository of this directory; pass repo as owner/name.');
   }
   try {
+    const identity = readIdentity(repo);
     const view = await getGithubView({
       repo,
       kind,
       number,
       comments,
       refresh,
-      fetchView: () => fetchGhView(kind, repo, number, comments),
+      authKey: identity.authKey,
+      fetchView: async () => fetchGhView(kind, repo, number, comments, await identity.env()),
     });
     const framed = frameUntrusted(view.text, FRAME_META);
     return { content: [{ type: 'text', text: `${formatFreshnessNote(view.status, view.fetchedAt)}${framed}` }] };

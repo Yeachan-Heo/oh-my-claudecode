@@ -22,6 +22,8 @@ export interface ViewRequest {
   number: number;
   comments: boolean;
   refresh: boolean;
+  /** Names whose credentials fetched the view. undefined means no credential source: the view is not stored. */
+  authKey: string | undefined;
   /** Fetches the view text from gh. Rejects when gh fails. */
   fetchView: () => Promise<string>;
 }
@@ -68,36 +70,37 @@ function cacheDir(): string {
   return pluginData ? join(pluginData, 'github-cache') : getGlobalOmcStatePath('github-cache');
 }
 
-function ghConfigDir(): string {
-  if (process.env.GH_CONFIG_DIR) return process.env.GH_CONFIG_DIR;
-  if (process.env.XDG_CONFIG_HOME) return join(process.env.XDG_CONFIG_HOME, 'gh');
+function ghConfigDir(env: NodeJS.ProcessEnv): string {
+  if (env.GH_CONFIG_DIR) return env.GH_CONFIG_DIR;
+  if (env.XDG_CONFIG_HOME) return join(env.XDG_CONFIG_HOME, 'gh');
   return join(homedir(), '.config', 'gh');
 }
 
-function readHostsFile(): string | undefined {
+function readHostsFile(env: NodeJS.ProcessEnv): string | undefined {
   try {
-    return readFileSync(join(ghConfigDir(), 'hosts.yml'), 'utf8');
+    return readFileSync(join(ghConfigDir(env), 'hosts.yml'), 'utf8');
   } catch {
     return undefined;
   }
 }
 
 /**
- * Fingerprint of the gh credentials in use, or undefined when there is none, and then nothing is stored. It hashes the
- * host, the token variables and the gh hosts file, so a stored view is handed out only to the same credentials. The gh
- * account is not asked: that call would cost a round trip on every read from memory.
+ * Fingerprint of the gh credentials in the environment `env` (the process environment by default), or undefined when
+ * there is none, and then nothing is stored. It hashes the host, the token variables and the gh hosts file, so a stored
+ * view is handed out only to the same credentials. The gh account is not asked: that call would cost a round trip on
+ * every read from memory.
  */
-export function credentialAuthKey(): string | undefined {
-  const parts = [`host:${process.env.GH_HOST || 'github.com'}`];
+export function credentialAuthKey(env: NodeJS.ProcessEnv = process.env): string | undefined {
+  const parts = [`host:${env.GH_HOST || 'github.com'}`];
   let found = false;
   for (const name of TOKEN_VARIABLES) {
-    const value = process.env[name];
+    const value = env[name];
     if (value) {
       found = true;
       parts.push(`${name}=${value}`);
     }
   }
-  const hosts = readHostsFile();
+  const hosts = readHostsFile(env);
   if (hosts !== undefined) {
     found = true;
     parts.push(`hosts:${hosts}`);
@@ -192,7 +195,7 @@ export function formatFreshnessNote(status: ViewStatus, fetchedAt: number, now: 
  * from memory when `refresh` is set. A failed fetch rejects, and nothing is stored.
  */
 export async function getGithubView(request: ViewRequest): Promise<ViewResult> {
-  const authKey = credentialAuthKey();
+  const authKey = request.authKey;
   if (authKey === undefined) {
     return { text: await request.fetchView(), status: 'disabled', fetchedAt: Date.now() };
   }
