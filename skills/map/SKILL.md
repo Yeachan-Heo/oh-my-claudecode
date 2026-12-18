@@ -57,6 +57,7 @@ Read the selected recipe before following it. Report its named unavailable-host 
 | Tests should drive the implementation | `tdd` |
 | The codebase is getting harder to change | `architecture-survey` |
 | Docs went stale after a change shipped | `doc-sync` |
+| Docs may disagree with the code | `docs-audit` |
 | AI-generated slop needs cleanup | `ai-slop-cleaner` |
 | A measured number needs vetting before it is reported or acted on | `benchmark-checklist` |
 | A delegated brief needs cross-cutting judgment guardrails | `principles` |
