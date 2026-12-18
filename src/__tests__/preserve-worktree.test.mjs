@@ -1,0 +1,252 @@
+import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { Buffer } from 'node:buffer';
+import process from 'node:process';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterAll, describe, expect, it } from 'vitest';
+import { preserveDirtyWorktree, prunePreserved } from '../../scripts/lib/preserve-worktree.mjs';
+
+const created = [];
+afterAll(() => {
+  for (const dir of created) rmSync(dir, { recursive: true, force: true });
+});
+
+const IDENTITY = {
+  GIT_AUTHOR_NAME: 'test',
+  GIT_AUTHOR_EMAIL: 'test@example.invalid',
+  GIT_COMMITTER_NAME: 'test',
+  GIT_COMMITTER_EMAIL: 'test@example.invalid',
+};
+
+function git(cwd, args) {
+  return execFileSync('git', args, { cwd, encoding: 'utf8', env: { ...process.env, ...IDENTITY } });
+}
+
+function tempDir() {
+  const dir = mkdtempSync(join(tmpdir(), 'omc-preserve-'));
+  created.push(dir);
+  return dir;
+}
+
+function makeRepo() {
+  const dir = tempDir();
+  git(dir, ['init', '-q']);
+  writeFileSync(join(dir, 'tracked.txt'), 'one\n');
+  git(dir, ['add', 'tracked.txt']);
+  git(dir, ['commit', '-q', '-m', 'init']);
+  return dir;
+}
+
+function sha256(path) {
+  return createHash('sha256').update(readFileSync(path)).digest('hex');
+}
+
+function snapshotNames(repo) {
+  const root = join(repo, '.git', 'omc-preserve');
+  return existsSync(root) ? readdirSync(root).sort() : [];
+}
+
+function stampFor(ageDays) {
+  return new Date(Date.now() - ageDays * 24 * 60 * 60 * 1000).toISOString().replace(/[:.]/g, '-');
+}
+
+describe('preserveDirtyWorktree', () => {
+  it('records tracked and untracked changes without touching the work tree or the stash list', () => {
+    const repo = makeRepo();
+    writeFileSync(join(repo, 'tracked.txt'), 'two\n');
+    writeFileSync(join(repo, 'new.txt'), 'untracked\n');
+    const statusBefore = git(repo, ['status', '--porcelain']);
+
+    const result = preserveDirtyWorktree(repo, { commonDirOf: repo });
+
+    expect(result.dirty).toBe(true);
+    expect(result.snapshotComplete).toBe(true);
+    expect(result.incompleteReasons).toEqual([]);
+    expect(result.path.startsWith(join(repo, '.git', 'omc-preserve') + '/')).toBe(true);
+    expect(git(repo, ['status', '--porcelain'])).toBe(statusBefore);
+    expect(git(repo, ['stash', 'list'])).toBe('');
+    expect(readFileSync(join(result.path, 'untracked', 'new.txt'), 'utf8')).toBe('untracked\n');
+    expect(sha256(join(result.path, 'untracked', 'new.txt'))).toBe(
+      sha256(join(repo, 'new.txt')),
+    );
+
+    const clone = join(tempDir(), 'clone');
+    git(tempDir(), ['clone', '-q', repo, clone]);
+    git(clone, ['fetch', '-q', repo, `${result.stashRef}:${result.stashRef}`]);
+    git(clone, ['stash', 'apply', '-q', result.stashRef]);
+    expect(readFileSync(join(clone, 'tracked.txt'), 'utf8')).toBe('two\n');
+  });
+
+  it('marks the snapshot incomplete when an untracked file exceeds the byte limit', () => {
+    const repo = makeRepo();
+    writeFileSync(join(repo, 'big.bin'), Buffer.alloc(2000, 1));
+
+    const result = preserveDirtyWorktree(repo, { commonDirOf: repo, maxBytes: 1000 });
+
+    expect(result.snapshotComplete).toBe(false);
+    expect(result.incompleteReasons).toContain('max-bytes');
+  });
+
+  it('writes nothing for a clean work tree', () => {
+    const repo = makeRepo();
+
+    const result = preserveDirtyWorktree(repo, { commonDirOf: repo });
+
+    expect(result.dirty).toBe(false);
+    expect(snapshotNames(repo)).toEqual([]);
+  });
+
+  it('shares one snapshot between calls without a change and makes a second one after a change', () => {
+    const repo = makeRepo();
+    writeFileSync(join(repo, 'new.txt'), 'untracked\n');
+
+    const first = preserveDirtyWorktree(repo, { commonDirOf: repo });
+    const second = preserveDirtyWorktree(repo, { commonDirOf: repo });
+    expect(second.path).toBe(first.path);
+    expect(snapshotNames(repo)).toHaveLength(1);
+
+    writeFileSync(join(repo, 'new.txt'), 'changed!!\n');
+    const third = preserveDirtyWorktree(repo, { commonDirOf: repo });
+    expect(third.path).not.toBe(first.path);
+    expect(snapshotNames(repo)).toHaveLength(2);
+  });
+
+  it('does not copy untracked files under .omc', () => {
+    const repo = makeRepo();
+    mkdirSync(join(repo, '.omc'));
+    writeFileSync(join(repo, '.omc', 'state.json'), '{}\n');
+    writeFileSync(join(repo, 'new.txt'), 'untracked\n');
+
+    const result = preserveDirtyWorktree(repo, { commonDirOf: repo });
+
+    expect(existsSync(join(result.path, 'untracked', 'new.txt'))).toBe(true);
+    expect(existsSync(join(result.path, 'untracked', '.omc'))).toBe(false);
+  });
+
+  it('copies untracked and ignored files that a clean with -fdx would remove', () => {
+    const repo = makeRepo();
+    writeFileSync(join(repo, '.gitignore'), 'ignored.log\n');
+    git(repo, ['add', '.gitignore']);
+    git(repo, ['commit', '-q', '-m', 'ignore']);
+    writeFileSync(join(repo, 'new.txt'), 'untracked\n');
+    writeFileSync(join(repo, 'ignored.log'), 'ignored\n');
+
+    const result = preserveDirtyWorktree(repo, { commonDirOf: repo, cleanArgs: ['-fdx'] });
+
+    expect(result.snapshotComplete).toBe(true);
+    expect(readFileSync(join(result.path, 'untracked', 'new.txt'), 'utf8')).toBe('untracked\n');
+    expect(readFileSync(join(result.path, 'untracked', 'ignored.log'), 'utf8')).toBe('ignored\n');
+  });
+
+  it('treats a tree with only ignored files as dirty when a clean would remove them', () => {
+    const repo = makeRepo();
+    writeFileSync(join(repo, '.gitignore'), 'ignored.log\n');
+    git(repo, ['add', '.gitignore']);
+    git(repo, ['commit', '-q', '-m', 'ignore']);
+    writeFileSync(join(repo, 'ignored.log'), 'ignored\n');
+
+    expect(preserveDirtyWorktree(repo, { commonDirOf: repo }).dirty).toBe(false);
+    const result = preserveDirtyWorktree(repo, { commonDirOf: repo, cleanArgs: ['-fdx'] });
+    expect(result.dirty).toBe(true);
+    expect(readFileSync(join(result.path, 'untracked', 'ignored.log'), 'utf8')).toBe('ignored\n');
+  });
+
+  it('reports an exhausted budget as an incomplete snapshot', () => {
+    const repo = makeRepo();
+    writeFileSync(join(repo, 'new.txt'), 'untracked\n');
+
+    const result = preserveDirtyWorktree(repo, { commonDirOf: repo, budgetMs: -1 });
+
+    expect(result.snapshotComplete).toBe(false);
+    expect(result.incompleteReasons).toContain('budget');
+  });
+
+  it('marks an uncertain target incomplete, and writes nothing for a clean tree', () => {
+    const repo = makeRepo();
+    expect(preserveDirtyWorktree(repo, { commonDirOf: repo, targetUncertain: true })).toMatchObject({
+      dirty: false,
+      snapshotComplete: false,
+      incompleteReasons: ['target-unknown'],
+    });
+    expect(snapshotNames(repo)).toEqual([]);
+
+    writeFileSync(join(repo, 'new.txt'), 'untracked\n');
+    const result = preserveDirtyWorktree(repo, { commonDirOf: repo, targetUncertain: true });
+    expect(result.snapshotComplete).toBe(false);
+    expect(result.incompleteReasons).toContain('target-unknown');
+  });
+
+  it('copies a directory that is not a repository into plain/ under the repository of commonDirOf', () => {
+    const repo = makeRepo();
+    const plain = tempDir();
+    mkdirSync(join(plain, 'sub'));
+    writeFileSync(join(plain, 'sub', 'a.txt'), 'x\n');
+
+    const result = preserveDirtyWorktree(plain, { commonDirOf: repo });
+
+    expect(result.path.startsWith(join(repo, '.git', 'omc-preserve') + '/')).toBe(true);
+    expect(readFileSync(join(result.path, 'plain', 'sub', 'a.txt'), 'utf8')).toBe('x\n');
+    expect(result.snapshotComplete).toBe(true);
+  });
+
+  it('copies an orphaned worktree directory with a dangling .git file into plain/', () => {
+    const repo = makeRepo();
+    const orphan = join(tempDir(), 'worker');
+    mkdirSync(orphan, { recursive: true });
+    writeFileSync(join(orphan, '.git'), 'gitdir: /nonexistent/worktrees/worker\n');
+    writeFileSync(join(orphan, 'a.txt'), 'kept\n');
+
+    const result = preserveDirtyWorktree(orphan, { commonDirOf: repo });
+
+    expect(readFileSync(join(result.path, 'plain', 'a.txt'), 'utf8')).toBe('kept\n');
+    expect(result.snapshotComplete).toBe(true);
+  });
+});
+
+describe('prunePreserved', () => {
+  it('removes snapshots older than the age limit with their refs and keeps newer ones', () => {
+    const repo = makeRepo();
+    const root = join(repo, '.git', 'omc-preserve');
+    const oldName = `${stampFor(15)}-0badc0de`;
+    const recentName = `${stampFor(1)}-cafef00d`;
+    for (const name of [oldName, recentName]) {
+      mkdirSync(join(root, name), { recursive: true });
+      writeFileSync(join(root, name, 'manifest.json'), '{}\n');
+      git(repo, ['update-ref', `refs/omc/preserve/${name}`, 'HEAD']);
+    }
+
+    prunePreserved(join(repo, ".git"));
+
+    expect(existsSync(join(root, oldName))).toBe(false);
+    expect(git(repo, ['for-each-ref', 'refs/omc/preserve/'])).not.toContain(oldName);
+    expect(existsSync(join(root, recentName))).toBe(true);
+    expect(git(repo, ['for-each-ref', 'refs/omc/preserve/'])).toContain(recentName);
+  });
+
+  it('keeps directories whose name is not a snapshot stamp', () => {
+    const repo = makeRepo();
+    const stray = join(repo, '.git', 'omc-preserve', 'not-a-snapshot');
+    mkdirSync(stray, { recursive: true });
+
+    prunePreserved(join(repo, ".git"));
+
+    expect(existsSync(stray)).toBe(true);
+  });
+
+  it('prunes old snapshots when a new one is taken', () => {
+    const repo = makeRepo();
+    const root = join(repo, '.git', 'omc-preserve');
+    const oldName = `${stampFor(20)}-0badc0de`;
+    mkdirSync(join(root, oldName), { recursive: true });
+    writeFileSync(join(root, oldName, 'manifest.json'), '{}\n');
+    writeFileSync(join(repo, 'new.txt'), 'untracked\n');
+
+    const result = preserveDirtyWorktree(repo, { commonDirOf: repo });
+
+    expect(existsSync(join(root, oldName))).toBe(false);
+    expect(result.snapshotComplete).toBe(true);
+    expect(snapshotNames(repo)).toEqual([result.path.split('/').pop()]);
+  });
+});
