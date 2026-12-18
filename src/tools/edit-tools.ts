@@ -108,15 +108,77 @@ function anchorsOf(ops: Op[], count: number): Set<number> {
   for (const op of ops) {
     if (op.type === 'range') {
       for (let n = op.a + 1; n <= op.b; n++) anchors.add(n);
-    } else {
+    } else if (op.type === 'insert') {
       const gap = op.gap === 'end' ? count : op.gap;
       for (const n of [gap, gap + 1]) if (n >= 1 && n <= count) anchors.add(n);
+    } else {
+      anchors.add(op.line);
     }
   }
   return anchors;
 }
 
-function planHashline(path: string, tag: string, body: string[]): Plan {
+const HEADING = /^(#{1,6})\s/;
+
+// A markdown block: the heading on the line, down to the next heading of the same or a higher level.
+function markdownBlock(lines: string[], line: number): { a: number; b: number } {
+  const level = HEADING.exec(lines[line - 1])?.[1].length ?? 0;
+  if (level === 0) throw new EditError('ambiguous_boundary', `line ${line} is not a markdown heading`);
+  let end = lines.length;
+  for (let i = line; i < lines.length; i++) {
+    const next = HEADING.exec(lines[i])?.[1].length ?? 0;
+    if (next > 0 && next <= level) {
+      end = i;
+      break;
+    }
+  }
+  return { a: line - 1, b: end };
+}
+
+// The block of a code line: the outermost node that starts on the line and runs over more than one line. The root node is left
+// out, since it starts on the first line of any file.
+async function blockRange(path: string, text: string, line: number): Promise<{ a: number; b: number }> {
+  const lines = splitLines(text).lines;
+  const first = lines[line - 1];
+  if (first === undefined) throw new EditError('out_of_range', `line ${line} is not in ${path}`);
+  const trimmed = first.trim();
+  if (trimmed === '') throw new EditError('ambiguous_boundary', `line ${line} is blank`);
+  if (/^[)\]}]|^end\b/.test(trimmed)) throw new EditError('ambiguous_boundary', `line ${line} closes a block`);
+  const ext = extname(path).toLowerCase();
+  if (ext === '.md') return markdownBlock(lines, line);
+  const lang = EXT_TO_LANG[ext];
+  const parser = await getSgModule();
+  if (!lang || !parser) throw new EditError('parse', `${path}: block operations need a parser for this file type`);
+  const root = parser.parse(lang, text).root();
+  const starting: Array<{ start: number; end: number }> = [];
+  const visit = (node: ParsedNode): void => {
+    const range = node.range();
+    if (range.start.line === line - 1 && range.end.line > range.start.line) {
+      starting.push({ start: range.start.line, end: range.end.line });
+    }
+    for (const child of node.children()) visit(child);
+  };
+  for (const child of root.children()) visit(child);
+  if (starting.length === 0) throw new EditError('ambiguous_boundary', `no block starts on line ${line} of ${path}`);
+  const block = starting.reduce((best, next) => (next.end - next.start > best.end - best.start ? next : best));
+  return { a: block.start, b: block.end + 1 };
+}
+
+// The block operations become range operations, counted against the text before the call.
+async function resolveBlocks(path: string, text: string, ops: Op[]): Promise<Op[]> {
+  const resolved: Op[] = [];
+  for (const op of ops) {
+    if (op.type !== 'block') {
+      resolved.push(op);
+      continue;
+    }
+    const range = await blockRange(path, text, op.line);
+    resolved.push({ type: 'range', a: range.a, b: range.b, body: op.cut ? [] : op.body });
+  }
+  return resolved;
+}
+
+async function planHashline(path: string, tag: string, body: string[]): Promise<Plan> {
   const parsed = parseHashline(body);
   const target = readTarget(path);
   const current = snapshotTag(target.text);
@@ -142,7 +204,7 @@ function planHashline(path: string, tag: string, body: string[]): Plan {
   if (unseen.length > 0) {
     throw new EditError('unseen_lines', `lines ${unseen.join(', ')} were not shown by the last read of ${path}; read them again`);
   }
-  if (!parsed.rem) plan.after = joinLines(applyOps(lines, parsed.ops), trailingNewline);
+  if (!parsed.rem) plan.after = joinLines(applyOps(lines, await resolveBlocks(path, target.text, parsed.ops)), trailingNewline);
   if (parsed.mv !== null) plan.moveTo = destinationOf(parsed.mv);
   return plan;
 }
@@ -167,11 +229,11 @@ function destinationOf(path: string): string {
   return join(parent, basename(target));
 }
 
-function prepare(input: string): Plan[] {
+async function prepare(input: string): Promise<Plan[]> {
   const plans: Plan[] = [];
   const seen = new Set<string>();
   for (const section of parseInput(input)) {
-    const plan = section.format === 'find' ? planFind(section.body) : planHashline(section.path, section.tag, section.body);
+    const plan = section.format === 'find' ? planFind(section.body) : await planHashline(section.path, section.tag, section.body);
     if (seen.has(plan.real)) throw new EditError('parse', `${plan.path} appears in more than one section`);
     seen.add(plan.real);
     plans.push(plan);
@@ -212,6 +274,7 @@ function regionOf(before: string, after: string): { before: string; after: strin
 
 interface ParsedNode {
   kind(): string;
+  range(): { start: { line: number }; end: { line: number } };
   children(): ParsedNode[];
 }
 
@@ -278,7 +341,7 @@ function report(plans: Plan[], dryRun: boolean, notes: string[]): string {
 
 async function editFile(args: { input: string; dry_run?: boolean }): Promise<EditResult> {
   try {
-    const plans = prepare(args.input);
+    const plans = await prepare(args.input);
     const notes = await checkParse(plans);
     if (!args.dry_run) {
       writePlans(plans);

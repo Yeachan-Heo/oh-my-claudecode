@@ -16,6 +16,8 @@ const PUT_RANGE = /^PUT (\d+)\.=(\d+):$/;
 const PUT_BEFORE = /^PUT <(\d+):$/;
 const PUT_AFTER = /^PUT >(\d+|\$):$/;
 const CUT_RANGE = /^CUT (\d+)\.=(\d+)$/;
+const PUT_BLOCK = /^PUT (\d+)\*:$/;
+const CUT_BLOCK = /^CUT (\d+)\*$/;
 const MV = /^MV (.+)$/;
 const BODY_ROW = /^\+(.*)$/;
 const ESCAPED_HEADER = /^\\+@@:/;
@@ -127,11 +129,20 @@ export function parseHashline(body) {
       const gap = match[1] === '$' ? 'end' : Number(match[1]);
       open = { text: line, op: { type: 'insert', gap, body: [] } };
       ops.push(open.op);
+    } else if ((match = PUT_BLOCK.exec(line))) {
+      const at = Number(match[1]);
+      if (at < 1) fail('parse', `bad line in ${line}`);
+      open = { text: line, op: { type: 'block', line: at, cut: false, body: [] } };
+      ops.push(open.op);
     } else if ((match = CUT_RANGE.exec(line))) {
       const first = Number(match[1]);
       const last = Number(match[2]);
       if (first < 1 || last < first) fail('parse', `bad range in ${line}`);
       ops.push({ type: 'range', a: first - 1, b: last, body: [] });
+    } else if ((match = CUT_BLOCK.exec(line))) {
+      const at = Number(match[1]);
+      if (at < 1) fail('parse', `bad line in ${line}`);
+      ops.push({ type: 'block', line: at, cut: true, body: [] });
     } else if (line === 'REM') {
       rem = true;
     } else if ((match = MV.exec(line))) {
@@ -295,10 +306,12 @@ export function applyOps(lines, ops) {
         fail('out_of_range', `lines ${op.a + 1}..${op.b} are not in the file (${n} lines)`);
       }
       ranges.push(op);
-    } else {
+    } else if (op.type === 'insert') {
       const gap = op.gap === 'end' ? n : op.gap;
       if (!Number.isInteger(gap) || gap < 0 || gap > n) fail('out_of_range', `insert at ${op.gap} is not in the file`);
       gaps.set(gap, [...(gaps.get(gap) ?? []), ...op.body]);
+    } else {
+      fail('parse', 'a block operation must be resolved to lines first');
     }
   }
   ranges.sort((x, y) => x.a - y.a);

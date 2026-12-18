@@ -6,10 +6,14 @@ export class EditError extends Error {
   constructor(code: string, message: string);
 }
 
-/** One line operation on the original lines: a range (0-based, half-open) or an insert at a gap. */
+/**
+ * One operation on the original lines: a range (0-based, half-open), an insert at a gap, or a block (PUT N*, CUT N*) that
+ * the caller resolves to a range before applyOps.
+ */
 export type Op =
   | { type: 'range'; a: number; b: number; body: string[] }
-  | { type: 'insert'; gap: number | 'end'; body: string[] };
+  | { type: 'insert'; gap: number | 'end'; body: string[] }
+  | { type: 'block'; line: number; cut: boolean; body: string[] };
 
 export type InputSection =
   | { format: 'hashline'; path: string; tag: string; body: string[] }
