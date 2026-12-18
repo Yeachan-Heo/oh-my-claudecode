@@ -9,7 +9,20 @@ export const PROVIDER_BINARIES = {
   grok: 'grok',
   cursor: 'cursor-agent',
   muse: 'muse',
+  copilot: 'copilot',
 };
+
+/**
+ * Model for `omc ask copilot`: OMC_EXTERNAL_MODELS_DEFAULT_COPILOT_MODEL first, then
+ * OMC_COPILOT_DEFAULT_MODEL, the same order the team worker defaults use. Undefined when neither is set.
+ */
+export function resolveCopilotModel(env = process.env) {
+  for (const key of ['OMC_EXTERNAL_MODELS_DEFAULT_COPILOT_MODEL', 'OMC_COPILOT_DEFAULT_MODEL']) {
+    const value = env[key]?.trim();
+    if (value) return value;
+  }
+  return undefined;
+}
 
 /**
  * Build CLI args for a given provider.
@@ -25,8 +38,10 @@ export const PROVIDER_BINARIES = {
  * - cursor: `cursor-agent --print --force --trust --sandbox disabled <prompt>`
  * - muse: `muse exec --prompt-file <file> --approval-mode never --user-input-auto-resolve`
  *   (headless; preserves Muse's configured sandbox behavior)
+ * - copilot: `copilot -p <prompt> --no-ask-user`, plus `--model <model>` when a model is set
+ *   (GitHub Copilot CLI programmatic mode; no read-only mode)
  */
-export function buildProviderArgs(provider, prompt, { pipePromptViaStdin = false, promptFile, readOnly = false } = {}) {
+export function buildProviderArgs(provider, prompt, { pipePromptViaStdin = false, promptFile, readOnly = false, model } = {}) {
   if (provider === 'codex') {
     if (readOnly) {
       return ['exec', '--sandbox', 'read-only', pipePromptViaStdin ? '-' : prompt];
@@ -52,6 +67,11 @@ export function buildProviderArgs(provider, prompt, { pipePromptViaStdin = false
   }
   if (provider === 'muse') {
     return ['exec', '--prompt-file', promptFile, '--approval-mode', 'never', '--user-input-auto-resolve'];
+  }
+  if (provider === 'copilot') {
+    // Copilot CLI programmatic mode. --no-ask-user stops it from waiting for input.
+    const args = ['-p', prompt, '--no-ask-user'];
+    return model ? [...args, '--model', model] : args;
   }
   if (provider === 'cursor') {
     // Cursor Agent's print mode takes the prompt as a positional arg. Keep stdin

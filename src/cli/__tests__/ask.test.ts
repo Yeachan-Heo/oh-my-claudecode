@@ -1865,7 +1865,7 @@ describe('omc ask copilot', () => {
     }
   });
 
-  it.each([
+  it.each<[Record<string, string>, string]>([
     [{ OMC_COPILOT_DEFAULT_MODEL: 'gpt-x' }, 'gpt-x'],
     [{ OMC_COPILOT_DEFAULT_MODEL: 'gpt-x', OMC_EXTERNAL_MODELS_DEFAULT_COPILOT_MODEL: 'm-ext' }, 'm-ext'],
   ])('passes the configured copilot model %#', (overrides, model) => {
