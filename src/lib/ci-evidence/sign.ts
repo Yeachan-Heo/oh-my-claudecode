@@ -56,6 +56,8 @@ export interface SignInput {
   policy: CiPolicy;
   omcRoot: string;
   now: number;
+  /** The gh executable used for the fresh collection; the default looks it up on PATH. */
+  ghBinary?: string;
 }
 
 /**
@@ -63,7 +65,7 @@ export interface SignInput {
  * here, or was already used; refuses when a fresh collection does not reproduce the bundle digest. Marks the nonce used.
  * Returns the canonical signed record: the challenge fields plus the base64 signature.
  */
-export function signChallenge({ bundle, challenge, privateKey, policy, omcRoot, now }: SignInput): string {
+export function signChallenge({ bundle, challenge, privateKey, policy, omcRoot, now, ghBinary }: SignInput): string {
   if (
     challenge.artifact_sha256 !== bundle.artifact_sha256 || challenge.commit !== bundle.commit
     || challenge.run_id !== bundle.run_id || challenge.attempt !== bundle.attempt
@@ -74,7 +76,7 @@ export function signChallenge({ bundle, challenge, privateKey, policy, omcRoot, 
   const state = nonceState(omcRoot, challenge.nonce);
   if (state === undefined) refuse('the challenge was not issued by this state directory');
   if (state === 'used') refuse('challenge already used');
-  const fresh = readBundle(sealBundle(collectCiBundle(policy, bundle.run_id, bundle.attempt, now)));
+  const fresh = readBundle(sealBundle(collectCiBundle(policy, bundle.run_id, bundle.attempt, now, ghBinary)));
   if (fresh.artifact_sha256 !== bundle.artifact_sha256) refuse('a fresh collection does not reproduce the bundle digest');
   appendNonceState(omcRoot, challenge.nonce, 'used', new Date(now).toISOString());
   const signature = sign(null, signedMessage(challenge), privateKey).toString('base64');

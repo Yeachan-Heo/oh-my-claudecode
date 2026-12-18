@@ -62,6 +62,7 @@ export interface SignOptions {
   outPath: string;
   omcRoot?: string;
   now?: number;
+  ghBinary?: string;
   log?: CiEvidenceLog;
 }
 
@@ -74,7 +75,9 @@ export function ciEvidenceSign(options: SignOptions): number {
     const privateKey = loadSigningKey(readOwnerOnlyFile(options.keyPath, 'ci signing key'));
     const policy = readCiPolicy(options.policyPath);
     const omcRoot = options.omcRoot ?? getOmcRoot(process.cwd());
-    const signed = signChallenge({ bundle, challenge, privateKey, policy, omcRoot, now: options.now ?? Date.now() });
+    const signed = signChallenge({
+      bundle, challenge, privateKey, policy, omcRoot, now: options.now ?? Date.now(), ghBinary: options.ghBinary,
+    });
     writeOwnerOnlyFile(options.outPath, signed);
     return 0;
   } catch (error) {
@@ -114,6 +117,8 @@ export interface CollectOptions {
   outPath: string;
   /** Time the result age is measured from; the current time by default. */
   now?: number;
+  /** The gh executable; the default looks it up on PATH. */
+  ghBinary?: string;
   log?: CiEvidenceLog;
 }
 
@@ -124,7 +129,7 @@ export function ciEvidenceCollect(options: CollectOptions): number {
     const policy = readCiPolicy(options.policyPath);
     const run = positiveInteger(options.run, '--run');
     const attempt = positiveInteger(options.attempt, '--attempt');
-    const text = sealBundle(collectCiBundle(policy, run, attempt, options.now ?? Date.now()));
+    const text = sealBundle(collectCiBundle(policy, run, attempt, options.now ?? Date.now(), options.ghBinary));
     writeOwnerOnlyFile(options.outPath, text);
     return 0;
   } catch (error) {

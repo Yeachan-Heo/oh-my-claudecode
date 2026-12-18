@@ -17,18 +17,23 @@ function refuse(message: string): never {
   throw new CiEvidenceError(`ci evidence: ${message}`);
 }
 
-function gh(endpoint: string): unknown {
+/** One GET through `gh api`. The reason of a failure is the error code or the exit status, never the output. */
+export type GhGet = (endpoint: string) => unknown;
+
+function ghApi(ghBinary: string, endpoint: string): unknown {
   let stdout: string;
   try {
-    stdout = execFileSync('gh', ['api', endpoint], {
+    stdout = execFileSync(ghBinary, ['api', endpoint], {
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'ignore'],
       timeout: GH_TIMEOUT_MS,
       maxBuffer: GH_MAX_BUFFER,
       windowsHide: true,
     });
-  } catch {
-    throw new CiEvidenceError(`gh api ${endpoint} failed`);
+  } catch (error) {
+    const { code, status } = error as { code?: unknown; status?: unknown };
+    const reason = typeof code === 'string' ? code : `exit ${String(status)}`;
+    throw new CiEvidenceError(`gh api ${endpoint} failed (${reason})`);
   }
   try {
     return JSON.parse(stdout);
@@ -73,7 +78,7 @@ function checkAttempt(run: Record<string, unknown>, policy: CiPolicy, attempt: n
 }
 
 /** The jobs named by the policy, each with the steps it requires. A missing, duplicated or unsuccessful step refuses. */
-function collectJobs(policy: CiPolicy, attemptPath: string): CiBundleJob[] {
+function collectJobs(policy: CiPolicy, attemptPath: string, gh: GhGet): CiBundleJob[] {
   const listing = asRecord(gh(`${attemptPath}/jobs?per_page=100`), 'the job list');
   const jobs = asArray(listing.jobs, 'the job list');
   if (typeof listing.total_count !== 'number' || listing.total_count > CI_POLICY_LIMITS.jobs) {
@@ -100,7 +105,7 @@ function collectJobs(policy: CiPolicy, attemptPath: string): CiBundleJob[] {
 }
 
 /** The pinned files: each path must be a regular file in the commit tree whose content has the pinned SHA-256. */
-function collectPins(policy: CiPolicy, repo: string): CiBundlePin[] {
+function collectPins(policy: CiPolicy, repo: string, gh: GhGet): CiBundlePin[] {
   const commit = asRecord(gh(`${repo}/git/commits/${policy.commit}`), 'the commit');
   if (commit.sha !== policy.commit) refuse('the commit object differs from the policy commit');
   const treeSha = asString(asRecord(commit.tree, 'the commit tree').sha, 'the commit tree');
@@ -123,14 +128,24 @@ function collectPins(policy: CiPolicy, repo: string): CiBundlePin[] {
     });
 }
 
-/** Collects the evidence body for one attempt of one run. `now` is the time the age limit is measured from. */
-export function collectCiBundle(policy: CiPolicy, run: number, attempt: number, now: number): CiBundleBody {
+/**
+ * Collects the evidence body for one attempt of one run. `now` is the time the age limit is measured from.
+ * `ghBinary` is the gh executable; the default looks it up on PATH.
+ */
+export function collectCiBundle(
+  policy: CiPolicy,
+  run: number,
+  attempt: number,
+  now: number,
+  ghBinary: string = 'gh',
+): CiBundleBody {
+  const gh: GhGet = (endpoint) => ghApi(ghBinary, endpoint);
   const repo = `repos/${policy.repository}`;
   const attemptPath = `${repo}/actions/runs/${run}/attempts/${attempt}`;
   const attemptRun = asRecord(gh(attemptPath), 'the run attempt');
   checkAttempt(attemptRun, policy, attempt, now);
-  const jobs = collectJobs(policy, attemptPath);
-  const pins = collectPins(policy, repo);
+  const jobs = collectJobs(policy, attemptPath, gh);
+  const pins = collectPins(policy, repo, gh);
   return {
     v: 1,
     repository: policy.repository,

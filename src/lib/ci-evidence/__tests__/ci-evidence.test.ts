@@ -192,7 +192,9 @@ describe('ci collect', () => {
     writeFileSync(policyPath, JSON.stringify(policy));
     const out = join(dir, 'b.json');
     const logs: string[] = [];
-    const code = ciEvidenceCollect({ policyPath, run: '123', attempt: '1', outPath: out, now: NOW, log: (line) => logs.push(line) });
+    const code = ciEvidenceCollect({
+      policyPath, run: '123', attempt: '1', outPath: out, now: NOW, ghBinary: join(binDir, 'gh'), log: (line) => logs.push(line),
+    });
     return { code, out, logs };
   }
 
@@ -291,16 +293,21 @@ describe('ci challenge', () => {
   });
 });
 
-/** Puts the fake gh first on PATH; returns the function that restores PATH and removes it. */
+/** Absolute path of the fake gh of the current test; passed to the commands so that no PATH lookup is needed. */
+let fakeGh = 'gh';
+
+/** Installs the fake gh on PATH and as `fakeGh`; returns the function that restores both and removes it. */
 function installFakeGh(): () => void {
   const binDir = mkdtempSync(join(tmpdir(), 'ci-evidence-gh-'));
   writeFileSync(join(binDir, 'gh'), FAKE_GH, { mode: 0o755 });
   chmodSync(join(binDir, 'gh'), 0o755);
   const originalPath = process.env.PATH;
   process.env.PATH = `${binDir}${delimiter}${originalPath ?? ''}`;
+  fakeGh = join(binDir, 'gh');
   return () => {
     if (originalPath === undefined) delete process.env.PATH;
     else process.env.PATH = originalPath;
+    fakeGh = 'gh';
     rmSync(binDir, { recursive: true, force: true });
   };
 }
@@ -341,7 +348,7 @@ describe('ci sign', () => {
   function bundleAndChallenge(challengeNow: number = NOW): { bundlePath: string; challengePath: string } {
     const bundlePath = join(dir, 'b.json');
     const challengePath = join(dir, 'c.json');
-    expect(ciEvidenceCollect({ policyPath, run: '123', attempt: '1', outPath: bundlePath, now: NOW, log: throwLog })).toBe(0);
+    expect(ciEvidenceCollect({ policyPath, run: '123', attempt: '1', outPath: bundlePath, now: NOW, ghBinary: fakeGh, log: throwLog })).toBe(0);
     expect(ciEvidenceChallenge({ bundlePath, outPath: challengePath, omcRoot, now: challengeNow, log: throwLog })).toBe(0);
     return { bundlePath, challengePath };
   }
@@ -349,7 +356,7 @@ describe('ci sign', () => {
   function signWith(bundlePath: string, challengePath: string, log: string[] = []): number {
     return ciEvidenceSign({
       bundlePath, challengePath, keyPath, policyPath, omcRoot,
-      outPath: join(dir, 's.json'), now: NOW, log: (line) => log.push(line),
+      outPath: join(dir, 's.json'), now: NOW, ghBinary: fakeGh, log: (line) => log.push(line),
     });
   }
 
@@ -508,9 +515,9 @@ describe('finalize with CI evidence', () => {
     bundlePath = join(dir, 'b.json');
     const challengePath = join(dir, 'c.json');
     signedPath = join(dir, 's.json');
-    expect(ciEvidenceCollect({ policyPath, run: '123', attempt: '1', outPath: bundlePath, now: NOW, log: throwLog })).toBe(0);
+    expect(ciEvidenceCollect({ policyPath, run: '123', attempt: '1', outPath: bundlePath, now: NOW, ghBinary: fakeGh, log: throwLog })).toBe(0);
     expect(ciEvidenceChallenge({ bundlePath, outPath: challengePath, omcRoot, now: NOW, log: throwLog })).toBe(0);
-    expect(ciEvidenceSign({ bundlePath, challengePath, keyPath, policyPath, omcRoot, outPath: signedPath, now: NOW, log: throwLog })).toBe(0);
+    expect(ciEvidenceSign({ bundlePath, challengePath, keyPath, policyPath, omcRoot, outPath: signedPath, now: NOW, ghBinary: fakeGh, log: throwLog })).toBe(0);
   });
 
   afterEach(() => {
