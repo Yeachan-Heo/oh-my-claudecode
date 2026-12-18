@@ -8329,7 +8329,7 @@
     {
       "id": "TR09",
       "source": "repo-tests",
-      "origin": "tests/integration/git-guardrails-hook.test.ts:138",
+      "origin": "tests/integration/git-guardrails-hook.test.ts:146",
       "shell": "bash",
       "command": "git reset --hard HEAD~1",
       "expectedSubcommands": [
@@ -8378,7 +8378,7 @@
     {
       "id": "TR10",
       "source": "repo-tests",
-      "origin": "tests/integration/git-guardrails-hook.test.ts:141",
+      "origin": "tests/integration/git-guardrails-hook.test.ts:149",
       "shell": "bash",
       "command": "git clean -fd",
       "expectedSubcommands": [
@@ -8424,7 +8424,7 @@
     {
       "id": "TR11",
       "source": "repo-tests",
-      "origin": "tests/integration/git-guardrails-hook.test.ts:145",
+      "origin": "tests/integration/git-guardrails-hook.test.ts:153",
       "shell": "bash",
       "command": "git branch -D feature/x",
       "expectedSubcommands": [
@@ -8473,7 +8473,7 @@
     {
       "id": "TR12",
       "source": "repo-tests",
-      "origin": "tests/integration/git-guardrails-hook.test.ts:151",
+      "origin": "tests/integration/git-guardrails-hook.test.ts:159",
       "shell": "bash",
       "command": "git checkout .",
       "expectedSubcommands": [
@@ -8519,7 +8519,7 @@
     {
       "id": "TR13",
       "source": "repo-tests",
-      "origin": "tests/integration/git-guardrails-hook.test.ts:118",
+      "origin": "tests/integration/git-guardrails-hook.test.ts:126",
       "shell": "bash",
       "command": "git push origin main",
       "expectedSubcommands": [
@@ -8568,7 +8568,7 @@
     {
       "id": "TR14",
       "source": "repo-tests",
-      "origin": "tests/integration/git-guardrails-hook.test.ts:162",
+      "origin": "tests/integration/git-guardrails-hook.test.ts:170",
       "shell": "bash",
       "command": "git restore .",
       "expectedSubcommands": [
