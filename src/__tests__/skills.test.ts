@@ -178,6 +178,7 @@ describe('Builtin Skills', () => {
         'omc-review',
         'omc-setup',
         'pr',
+        'pr-reviewers',
         'personal-mode',
         'principles',
         'project-session-manager',
