@@ -1,3 +1,4 @@
+/* global process */
 // Shared agent pool for the Jev hooks (opt-in): a machine-wide ceiling on the number of
 // agents, enforced with hard refusals of Agent/Task calls in PreToolUse, with a reservation per
 // allowed call (the reserveSubagentSpawn pattern). A ceiling on the number of main sessions is

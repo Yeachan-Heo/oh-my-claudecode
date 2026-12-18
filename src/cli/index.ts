@@ -1639,6 +1639,20 @@ program
   });
 
 /**
+ * Session coordinator command - an MCP server that drives background sessions for an external controller
+ */
+program
+  .command('session-coordinator [subcommand] [args...]')
+  .description('Session coordinator: serve | status (see docs/COORDINATOR.md)')
+  .helpOption(false)
+  .allowUnknownOption(true)
+  .allowExcessArguments(true)
+  .action(async (subcommand: string | undefined) => {
+    const { sessionCoordinatorCommand } = await import('./commands/session-coordinator.js');
+    process.exitCode = await sessionCoordinatorCommand(subcommand);
+  });
+
+/**
  * Autoresearch command - hard-deprecated shim preserved only for migration messaging
  */
 program

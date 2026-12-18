@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+/* global console, process, setTimeout */
 // Host probes of the session coordinator. Run them on a machine where Claude Code is logged in:
 //   node scripts/coordinator-probe.mjs hooks [--out <dir>]    hooks from a --settings file in a --bg session
 //   node scripts/coordinator-probe.mjs timeout [--out <dir>]  hook timeout above 600 s (about 11 minutes)

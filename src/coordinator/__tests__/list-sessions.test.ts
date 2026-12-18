@@ -75,8 +75,8 @@ describe('list_sessions and read_status', () => {
 
   it('the listed tools are read-only without OMC_COORDINATOR_MCP_MUTATIONS, and a change tool is refused without it', async () => {
     const names = coordinatorToolDefinitions({ mutations: false }).map((tool) => tool.name);
-    expect(names).toEqual(expect.arrayContaining(['list_sessions', 'read_status']));
-    expect(names.every((name) => !['start_session', 'stop_session', 'send_prompt'].includes(name))).toBe(true);
+    expect(names).toEqual(expect.arrayContaining(['omc_coordinator_list_sessions', 'omc_coordinator_read_status']));
+    expect(names.every((name) => !['omc_coordinator_start_session', 'omc_coordinator_stop_session', 'omc_coordinator_send_prompt'].includes(name))).toBe(true);
     const refused = await callCoordinatorTool('start_session', { cwd: root, prompt: 'x' }, { mutations: false });
     expect(refused).toMatchObject({ ok: false, error: { code: 'mutations_disabled' } });
   });
