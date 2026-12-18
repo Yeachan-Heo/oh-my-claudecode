@@ -57,19 +57,25 @@ function makeRemote(): string {
   return `file://${bare}`;
 }
 
+let savedEnv: Record<string, string | undefined>;
+
 beforeEach(() => {
   root = mkdtempSync(join(tmpdir(), 'omc-references-'));
   project = join(root, 'project');
   mkdirSync(join(project, '.omc'), { recursive: true });
   mkdirSync(join(project, 'd'));
+  savedEnv = { CLAUDE_CONFIG_DIR: process.env.CLAUDE_CONFIG_DIR, OMC_REFERENCES: process.env.OMC_REFERENCES };
   process.env.CLAUDE_CONFIG_DIR = join(root, 'claude');
   process.env.OMC_REFERENCES = '1';
   vi.mocked(spawnSync).mockClear();
 });
 
+// Restores what each test found, so no other test file in the same worker sees a changed or removed variable.
 afterEach(() => {
-  delete process.env.CLAUDE_CONFIG_DIR;
-  delete process.env.OMC_REFERENCES;
+  for (const [name, value] of Object.entries(savedEnv)) {
+    if (value === undefined) delete process.env[name];
+    else process.env[name] = value;
+  }
   rmSync(root, { recursive: true, force: true });
 });
 
@@ -111,6 +117,8 @@ describe('project references: session block and @alias mentions', () => {
   });
 
   it('reaches the SessionStart output when the switch is on', () => {
+    // SessionStart builds the workspace advisories only inside a git repository.
+    execFileSync('git', ['init', '-q'], { cwd: project, stdio: 'ignore' });
     writeProject({ docs: { path: '../d', description: 'api docs' } });
     const result = spawnSync(process.execPath, [sessionStart], {
       cwd: project,
