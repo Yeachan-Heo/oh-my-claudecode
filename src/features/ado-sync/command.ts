@@ -40,13 +40,16 @@ const USAGE = 'Usage: omc tasks ado status|projects|pull|push|sync [--dry-run] [
   + '[--prefer-ado|--prefer-local|--prefer-newer] [--area-path <path>] [--iteration-path <path>] [--types <list>] [--states <list>]';
 const OFF = 'ADO sync is off: OMC_TASK_ADO is not 1';
 
+function adoSwitchOn(env: NodeJS.ProcessEnv): boolean {
+  return env.OMC_TASK_ADO === '1';
+}
+
 export async function adoCommand(words: string[], input: AdoCommandInput): Promise<AdoResult> {
-  const { env } = input;
-  if (env.OMC_TASK_ADO !== '1') return { code: 1, stdout: OFF };
+  if (!adoSwitchOn(input.env)) return { code: 1, stdout: OFF };
   if ((input.flags.prefer ?? []).length > 1) return { code: 1, stdout: 'Only one of --prefer-ado, --prefer-local, --prefer-newer' };
   const [action] = words;
-  if (action === 'status') return status(env);
-  if (action === 'projects') return listProjects(env);
+  if (action === 'status') return status(input.env);
+  if (action === 'projects') return listProjects(input.env);
   if (action === 'push') return push(input);
   if (action === 'pull') return pull(input);
   if (action === 'sync') return sync(input);
