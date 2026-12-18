@@ -35,3 +35,10 @@ export async function runTuner({ directory, target, now = Date.now() }: { direct
   }
   return { status: 'ran', calls, lines };
 }
+
+/**
+ * The scheduled run: every tuner of the project. Started by the scheduler in a detached child (see schedule.ts).
+ */
+export function runScheduledTuner(directory: string): Promise<RunResult> {
+  return runTuner({ directory, target: 'all' });
+}
