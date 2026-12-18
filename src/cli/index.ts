@@ -65,6 +65,7 @@ import {
   toolPolicySetEnabled,
   toolPolicyShow,
   toolPolicyStatus,
+  toolPolicyTest,
   toolPolicyTrust,
 } from './commands/tool-policy.js';
 import { teamCommand } from './commands/team.js';
@@ -1389,6 +1390,27 @@ toolPolicyCmd
   .description('Delete an installed pack and disable its policies')
   .action((name: string) => {
     process.exitCode = toolPolicyPackRemove(name, { cwd: process.cwd() });
+  });
+
+toolPolicyCmd
+  .command('test')
+  .description('Run one call through the switch, or through one policy file, and exit 1 unless the decision is the expected one')
+  .option('--event <event>', 'hook event; only PreToolUse is tested', 'PreToolUse')
+  .requiredOption('--tool <name>', 'tool name, for example Bash')
+  .option('--command <text>', 'the Bash command of the call')
+  .option('--path <path>', 'the file path of a file tool call')
+  .option('--file <policy.mjs>', 'test only this policy file; it is run without trust')
+  .requiredOption('--expect <decision>', 'the expected decision: allow, ask, deny or instruct')
+  .action(async (options: { event: string; tool: string; command?: string; path?: string; file?: string; expect: string }) => {
+    process.exitCode = await toolPolicyTest({
+      cwd: process.cwd(),
+      event: options.event,
+      tool: options.tool,
+      command: options.command,
+      path: options.path,
+      file: options.file,
+      expect: options.expect,
+    });
   });
 
 toolPolicyCmd

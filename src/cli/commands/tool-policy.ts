@@ -2,11 +2,11 @@ import { existsSync } from "fs";
 import { homedir } from "os";
 import { join, resolve } from "path";
 // @ts-expect-error the tool policy core is a standalone hook-safe JavaScript module
-import { LOG_FILE, SCOPES, loadToolPolicyConfig, scopePath, setPolicyEnabled, summarizeToolPolicyLog } from "../../../scripts/lib/tool-policy.mjs";
+import { LOG_FILE, SCOPES, evaluateToolPolicies, loadToolPolicyConfig, scopePath, setPolicyEnabled, summarizeToolPolicyLog } from "../../../scripts/lib/tool-policy.mjs";
 // @ts-expect-error the tool policy core is a standalone hook-safe JavaScript module
 import { POLICIES } from "../../../scripts/lib/tool-policy-catalog.mjs";
 // @ts-expect-error the tool policy core is a standalone hook-safe JavaScript module
-import { trustPolicyFile } from "../../../scripts/lib/tool-policy-custom.mjs";
+import { policyTimeoutMs, testPolicyFile, trustPolicyFile } from "../../../scripts/lib/tool-policy-custom.mjs";
 // @ts-expect-error the tool policy core is a standalone hook-safe JavaScript module
 import { addPack, removePack, showPack } from "../../../scripts/lib/tool-policy-packs.mjs";
 // @ts-expect-error the state root resolver is a standalone hook-safe JavaScript module
@@ -154,6 +154,43 @@ export function toolPolicyPackRemove(name: string, ctx: ToolPolicyContext): numb
     out(`omc tool-policy: ${error instanceof Error ? error.message : String(error)}`);
     return 1;
   }
+}
+
+export interface ToolPolicyTestOptions extends ToolPolicyContext {
+  event: string;
+  tool: string;
+  command?: string;
+  path?: string;
+  file?: string;
+  expect: string;
+}
+
+const DECISIONS = ["allow", "ask", "deny", "instruct"];
+
+/**
+ * Runs one call through the switch (a dry run: enforce mode, no log rows), or through one policy file when --file is given.
+ * Exits 0 when the decision is the expected one.
+ */
+export async function toolPolicyTest(options: ToolPolicyTestOptions): Promise<number> {
+  const out = printerOf(options);
+  if (options.event !== "PreToolUse") {
+    out(`omc tool-policy: only PreToolUse is tested, not ${options.event}`);
+    return 1;
+  }
+  if (!DECISIONS.includes(options.expect)) {
+    out("omc tool-policy: --expect must be allow, ask, deny or instruct");
+    return 1;
+  }
+  const toolInput = options.tool === "Bash" ? { command: options.command ?? "" } : { file_path: options.path ?? "" };
+  const call = { eventType: "PreToolUse", toolName: options.tool, toolInput, payload: {}, sessionId: "" };
+  const verdict = options.file
+    ? await testPolicyFile({ file: resolve(options.cwd, options.file), call, timeoutMs: policyTimeoutMs() })
+    : await evaluateToolPolicies({ toolName: options.tool, toolInput, cwd: options.cwd, home: homeOf(options), dryRun: true });
+  const decision: string = verdict?.decision ?? "allow";
+  const policy: string = verdict?.policy ?? "";
+  out(`decision: ${decision}${policy ? ` (policy ${policy})` : ""}`);
+  if (verdict?.reason) out(verdict.reason);
+  return decision === options.expect ? 0 : 1;
 }
 
 /** Prints the switch: its files, the mode, the enabled policies, and the number of logged hits. */
