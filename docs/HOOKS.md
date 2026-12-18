@@ -603,6 +603,27 @@ Limits: the text is cut to 65 536 characters before matching. Each condition may
 
 The log `content-rules.jsonl` (in `OMC_JEV_LOG_DIR`, or the `jev` state directory) holds the rule path, the reason and the session: no rule text, no matched text.
 
+##### Call conditions (`when`, `OMC_CONTENT_RULES_WHEN=1`)
+
+With `OMC_CONTENT_RULES_WHEN=1` a rule file may hold a `when` block, an inline flow map of keys that must all hold for the call the rule is matched on, after its `condition` (if it has one) matched the text. A rule with only a `when` block matches every call its `on`, `tools` and `globs` allow. Without the switch the key is ignored and the rule behaves as before.
+
+```yaml
+on: tool-output
+tools: Bash
+when: { exit_code: "!=0", lines: ">3" }
+```
+
+| Key | Holds when |
+|-----|------------|
+| `tool` | the tool name is this one (case-insensitive) |
+| `path` | the file the call names matches this glob (path-rule globs) |
+| `command` | the command of a Bash-like call matches this regular expression (case-insensitive) |
+| `bytes` | the byte length of the text the rule reads (tool input or tool response) is in range |
+| `lines` | the line count of that text is in range (a final line break starts no line) |
+| `exit_code` | the `Exit code N` of a tool response is in range; a response without one does not hold |
+
+A range is a number with an optional operator: `>`, `>=`, `<`, `<=`, `!=`, `=` (a bare number is equal). A block with an unknown key, or with a value of the wrong kind, skips its rule and writes one `invalid-when` row per session. A rule file that holds a `condition` and a `when` block is never a path rule. The rule's `action: deny` rules with a `classifier` are skipped (`deny-with-judge`).
+
 #### Team Runtime Variables
 
 One opt-in variable of the team runtime (`src/team/`). It leaves behavior unchanged when unset.

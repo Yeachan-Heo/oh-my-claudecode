@@ -139,7 +139,7 @@ function matchExpandedGlob(pattern: string, filePath: string): boolean {
 /**
  * The first glob of `globs` that matches the file, as `glob: <pattern>`, or undefined when none does.
  */
-function matchingGlob(globs: string | string[], currentFilePath: string, projectRoot: string | null): string | undefined {
+export function matchingGlob(globs: string | string[], currentFilePath: string, projectRoot: string | null): string | undefined {
   const patterns = Array.isArray(globs) ? globs : [globs];
   if (patterns.length === 0) return undefined;
 
@@ -160,14 +160,14 @@ function matchingGlob(globs: string | string[], currentFilePath: string, project
 
 /**
  * Check if a rule should apply to the current file based on metadata.
- * A rule with a content `condition` is never a path rule: it is matched by matchContentRules.
+ * A rule with a content `condition` or a `when` block is never a path rule: it is matched by matchContentRules.
  */
 export function shouldApplyRule(
   metadata: RuleMetadata,
   currentFilePath: string,
   projectRoot: string | null
 ): MatchResult {
-  if (metadata.condition !== undefined) {
+  if (metadata.condition !== undefined || metadata.when !== undefined) {
     return { applies: false };
   }
 
@@ -224,7 +224,9 @@ function conditionOutcome(
   sandbox: vm.Context,
   timeoutMs: number,
 ): 'match' | 'no' | 'timeout' {
-  const conditions = Array.isArray(metadata.condition) ? metadata.condition : [metadata.condition ?? ''];
+  // A rule with only a `when` block has no condition on the text: its `when` block decides, after this match.
+  if (metadata.condition === undefined) return 'match';
+  const conditions = Array.isArray(metadata.condition) ? metadata.condition : [metadata.condition];
   const flags = metadata.conditionFlags ?? 'i';
   for (const condition of conditions) {
     let regex: RegExp;

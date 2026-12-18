@@ -18,6 +18,7 @@ import { appendRegularFile } from './regular-file.mjs';
 import { withStateFileLockSync } from './state-lock.mjs';
 import { isAuthenticationError, isContextLimitStop, isUserAbort } from './stop-reasons.mjs';
 import { resolveOmcStateRoot, resolveSessionStatePathsForHook } from './state-root.mjs';
+import { exitCodeOf, whenHolds, whenIsValid } from './content-rule-when.mjs';
 
 /** Bytes of one rule text in a deny reason, a Stop reason or a remind text. */
 export const CONTENT_RULE_TEXT_BYTES = 2000;
@@ -32,6 +33,11 @@ function runtimeBase() {
 
 export function contentRulesEnabled(env = process.env) {
   return env.OMC_CONTENT_RULES === '1';
+}
+
+/** Call conditions (`when`) and judges (`classifier`) are read only with OMC_CONTENT_RULES_WHEN=1. */
+export function contentRuleWhenEnabled(env = process.env) {
+  return env.OMC_CONTENT_RULES_WHEN === '1';
 }
 
 let injectorPromise = null;
@@ -149,11 +155,14 @@ export async function openContentRules({ directory, sessionId, agentId = '', sta
     return base;
   }
 
+  const whenOn = contentRuleWhenEnabled();
   const index = readJson(indexPath, { entries: {} });
-  const entries = index.entries && typeof index.entries === 'object' ? index.entries : {};
+  // The parsed rules depend on the `when` switch, so an index written with the other setting is not reused.
+  const reusable = index.whenOn === whenOn;
+  const entries = reusable && index.entries && typeof index.entries === 'object' ? index.entries : {};
   const nextEntries = {};
   const rows = [];
-  let changed = false;
+  let changed = !reusable;
   const loaded = [];
   let isSafe; // loaded with the first rule file that has to be parsed: a valid index needs no safe-regex
   for (const file of injector.collectContentRuleFiles(directory)) {
@@ -177,11 +186,23 @@ export async function openContentRules({ directory, sessionId, agentId = '', sta
     if (entry.result?.rule) loaded.push(entry.result.rule);
   }
   if (Object.keys(entries).some((path) => !(path in nextEntries))) changed = true;
-  if (changed) writeJsonLocked(indexPath, { version: 1, entries: nextEntries });
+  if (changed) writeJsonLocked(indexPath, { version: 1, whenOn, entries: nextEntries });
   for (const row of rows) appendRow(stateDir, row);
 
+  // A rule whose `when` block is unusable is skipped; its row is written once per session, not per call.
+  for (const rule of loaded.filter((candidate) => !whenIsValid(candidate.metadata.when))) {
+    const key = `invalid-when:${rule.contentHash}`;
+    let first = false;
+    updateMemory(memoryPath, (memory) => {
+      first = !memory.logged[key];
+      memory.logged[key] = true;
+    });
+    if (first) appendRow(stateDir, { rule: rule.relativePath, reason: 'invalid-when', session_id: sessionId, agent_id: agent });
+  }
+
   const disabled = readMemory(memoryPath).disabled;
-  return { ...base, injector, rules: loaded.filter((rule) => !(rule.contentHash in disabled)) };
+  const usable = loaded.filter((rule) => whenIsValid(rule.metadata.when));
+  return { ...base, injector, rules: usable.filter((rule) => !(rule.contentHash in disabled)) };
 }
 
 /** Match the rules of a session against one text. Rules that time out are disabled for the rest of the session and logged. */
@@ -195,7 +216,12 @@ function matchRules(session, input) {
       appendRow(session.stateDir, { rule: rule.relativePath, reason: 'timeout', session_id: session.sessionId, agent_id: session.agentId });
     }
   }
-  return matches;
+  // The `when` block of a rule is checked on the call after its text condition matched.
+  return matches.filter((rule) => rule.metadata.when === undefined || whenHolds(rule.metadata.when, {
+    ...input,
+    injector: session.injector,
+    projectRoot: rule.projectRoot,
+  }));
 }
 
 function ruleText(rule) {
@@ -242,6 +268,7 @@ export function preToolContentDecision(session, { toolName, toolInput }) {
     on: 'tool-input',
     toolName,
     filePath: typeof input.file_path === 'string' ? input.file_path : undefined,
+    command: typeof input.command === 'string' ? input.command : undefined,
     text: toolInputText(toolInput),
   });
   const deny = matches.find((rule) => rule.metadata.action === 'deny');
@@ -259,7 +286,9 @@ export function postToolContentDecision(session, { toolName, toolInput, toolResp
     on: 'tool-output',
     toolName,
     filePath: typeof input.file_path === 'string' ? input.file_path : undefined,
+    command: typeof input.command === 'string' ? input.command : undefined,
     text: toolResponseText,
+    exitCode: exitCodeOf(toolResponseText),
   });
   return remindOf(session, matches);
 }
