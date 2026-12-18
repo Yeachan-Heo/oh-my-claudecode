@@ -10,6 +10,7 @@ export interface SessionSearchCommandOptions {
   since?: string;
   project?: string;
   workspaceOnly?: boolean;
+  includeArchived?: boolean;
   json?: boolean;
   caseSensitive?: boolean;
   context?: number;
@@ -71,6 +72,7 @@ export async function sessionSearchCommand(
     since: options.since,
     project: options.project,
     workspaceOnly: options.workspaceOnly,
+    includeArchived: options.includeArchived,
     caseSensitive: options.caseSensitive,
     contextChars: options.context,
     workingDirectory: options.workingDirectory,
