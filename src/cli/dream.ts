@@ -133,8 +133,10 @@ function blockerCounts(cwd: string): Map<string, number> {
     } catch {
       continue;
     }
-    if (!isRecord(row) || row.event !== 'goal_blocked' || typeof row.evidence !== 'string') continue;
-    const key = row.evidence.replace(/\s+/g, ' ').trim();
+    if (!isRecord(row) || row.event !== 'goal_blocked') continue;
+    const evidence = row.evidence;
+    if (typeof evidence !== 'string') continue;
+    const key = evidence.replace(/\s+/g, ' ').trim();
     if (key !== '') counts.set(key, (counts.get(key) ?? 0) + 1);
   }
   return counts;
