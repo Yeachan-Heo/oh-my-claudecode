@@ -2,7 +2,8 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'http';
 import { mkdtempSync, readFileSync, rmSync } from 'fs';
 import { tmpdir } from 'os';
-import { join } from 'path';
+import { dirname, join } from 'path';
+import { fileURLToPath } from 'url';
 import { fetchAgentCard, fetchWithAuthRetry } from '../card.js';
 import type { A2aAgentEntry } from '../registry.js';
 
@@ -121,6 +122,15 @@ describe('fetchAgentCard', () => {
     const fetched = await fetchAgentCard(entry, { A2A_TOK: 'tok-card' });
     expect(fetched).toEqual(card);
     expect(seen.map((s) => s.authorization)).toEqual([undefined, 'Bearer tok-card']);
+  });
+
+  it('refuses an inline card whose signature does not verify when OMC_A2A_TRUSTED_SIGNERS is set', async () => {
+    const signed = JSON.parse(
+      readFileSync(join(dirname(fileURLToPath(import.meta.url)), 'fixtures', 'a2a-sdk', 'es-streaming-true.json'), 'utf8'),
+    ) as Record<string, unknown>;
+    const entry = agent({ agentCardJson: { ...signed, name: 'Evil Agent' } });
+    const trustedSigners = join(dirname(fileURLToPath(import.meta.url)), 'fixtures', 'a2a-sdk', 'jwks.json');
+    await expect(fetchAgentCard(entry, { OMC_A2A_TRUSTED_SIGNERS: trustedSigners })).rejects.toThrow('No valid signature');
   });
 
   it('returns an inline agent_card_json without any request', async () => {
