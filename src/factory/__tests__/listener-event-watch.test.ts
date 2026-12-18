@@ -1,5 +1,5 @@
 import { createHmac } from 'node:crypto';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { AddressInfo } from 'node:net';
@@ -31,7 +31,9 @@ function sign(body: string, secret = SECRET): string {
 }
 
 function config(): ListenerConfig {
-  return { port: 0, secret: SECRET, whitelist: ['x/y'], cwd: join(root, 'cwd') };
+  const cwd = join(root, 'cwd');
+  mkdirSync(cwd, { recursive: true });
+  return { port: 0, secret: SECRET, whitelist: ['x/y'], cwd };
 }
 
 async function start(): Promise<{ port: number; server: Server }> {
