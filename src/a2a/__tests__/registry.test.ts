@@ -118,4 +118,30 @@ describe('a2a registry secret values', () => {
   it('runs a !command in the user file and uses its trimmed output', async () => {
     expect(await resolveSecret('!echo  tok  ', 'user', {})).toBe('tok');
   });
+
+  it('accepts an oauth entry with the client id and optional endpoints', () => {
+    writeJson(userAgentsFile(userDir), [
+      {
+        name: 'oauth-agent',
+        agent_card_url: 'https://a.example/card.json',
+        auth: { type: 'oauth', client_id: 'omc', scopes: ['tasks'] },
+      },
+    ]);
+    const registry = load();
+    expect(registry.diagnostics).toEqual([]);
+    expect(registry.agents[0].auth).toEqual({ type: 'oauth', client_id: 'omc', scopes: ['tasks'] });
+  });
+
+  it('rejects a !command client_secret in the project file, as it rejects every !command there', () => {
+    writeJson(projectAgentsFile(cwd), [
+      {
+        name: 'oauth-agent',
+        agent_card_url: 'https://a.example/card.json',
+        auth: { type: 'oauth', client_id: 'omc', client_secret: '!echo x' },
+      },
+    ]);
+    const registry = load();
+    expect(registry.agents).toEqual([]);
+    expect(registry.diagnostics.join('\n')).toContain('client_secret');
+  });
 });
