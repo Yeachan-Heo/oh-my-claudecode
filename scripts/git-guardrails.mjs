@@ -22,6 +22,7 @@
  * block before trusting it in a session (see refit's landing rule).
  */
 
+import process from 'node:process';
 import { existsSync, readFileSync } from 'fs';
 import { resolve } from 'path';
 import { readStdin } from './lib/stdin.mjs';

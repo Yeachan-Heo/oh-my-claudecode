@@ -11,6 +11,7 @@
  * reasons are listed in incompleteReasons.
  */
 
+import process from 'node:process';
 import { spawnSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import {
