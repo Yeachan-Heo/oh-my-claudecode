@@ -174,3 +174,47 @@ describe('parseRuleFrontmatter trailing comments', () => {
     ]);
   });
 });
+
+describe('parseRuleFrontmatter content conditions', () => {
+  const parse = (yaml: string) => parseRuleFrontmatter(`---\n${yaml}\n---\nbody`).metadata;
+
+  it('takes an unquoted or single-quoted condition literally', () => {
+    expect(parse("condition: 'rm\\s+-rf'").condition).toBe('rm\\s+-rf');
+    expect(parse('condition: rm\\s+-rf').condition).toBe('rm\\s+-rf');
+  });
+
+  it('unescapes only backslash and quote in a double-quoted condition', () => {
+    expect(parse('condition: "rm\\\\s+-rf"').condition).toBe('rm\\s+-rf');
+    expect(parse('condition: "say \\"hi\\""').condition).toBe('say "hi"');
+  });
+
+  it('does not split a condition on commas', () => {
+    expect(parse('condition: "a{1,3}, b"').condition).toBe('a{1,3}, b');
+  });
+
+  it('keeps a " #" inside quotes and drops it outside them', () => {
+    expect(parse('condition: "foo #bar"').condition).toBe('foo #bar');
+    expect(parse('condition: foo #note').condition).toBe('foo');
+  });
+
+  it('reads a list of patterns written as dash lines', () => {
+    expect(parse('condition:\n  - "git push"\n  - rm\\s+-rf').condition).toEqual(['git push', 'rm\\s+-rf']);
+  });
+
+  it('parses on, action, repeat, tools and conditionFlags', () => {
+    const metadata = parse('on: tool-output\naction: deny\nrepeat: always\ntools: [Bash, Write]\nconditionFlags: ms');
+    expect(metadata).toMatchObject({ on: 'tool-output', action: 'deny', repeat: 'always', tools: ['Bash', 'Write'], conditionFlags: 'ms' });
+  });
+
+  it('marks an enum or flag value that is not allowed as invalid, and keeps no value for it', () => {
+    const metadata = parse('on: sometimes\naction: block\nconditionFlags: g');
+    expect(metadata.invalidFields).toEqual(['on', 'action', 'conditionFlags']);
+    expect(metadata.on).toBeUndefined();
+    expect(metadata.action).toBeUndefined();
+    expect(metadata.conditionFlags).toBeUndefined();
+  });
+
+  it('leaves the metadata of a path rule without content keys unchanged', () => {
+    expect(parse('globs: "*.ts"\nalwaysApply: false')).toEqual({ globs: '*.ts', alwaysApply: false });
+  });
+});

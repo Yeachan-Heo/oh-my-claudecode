@@ -881,6 +881,45 @@ Used internally by the `deepinit` skill (`/oh-my-claudecode:deepinit`) to enable
 
 ---
 
+## Secrets (opt-in group `secrets`)
+
+Secrets kept outside the conversation. The agent asks for a secret by name; the person types the value on a terminal with `omc secret set NAME`, which does not echo it. The agent gets metadata only. The group is off by default: set `OMC_ENABLE_TOOLS=secrets` to enable the tools and the `omc secret` commands, and the hook substitution. The store is `~/.omc/secrets/store.json` (or `$OMC_HOME/secrets/store.json`), mode 0600 in a 0700 directory, written atomically.
+
+No tool here takes or returns a value.
+
+#### `secret_request`
+
+Ask for a secret by `name` with a one-line `reason` and optional `allowedHosts`. Replies `pending` with the command the person runs (`omc secret set NAME`), or `stored` with the metadata when the value is already there. The `reason` is one line of at most 500 characters.
+
+#### `secret_list`
+
+List the stored secrets: name, kind, allowed hosts and update time.
+
+#### `secret_delete`
+
+Delete a stored secret by `name`.
+
+A subagent cannot call `secret_request`: the PreToolUse hook refuses it while the group is enabled. Name validation: `^[A-Z][A-Z0-9_]{1,63}$`.
+
+CLI: `omc secret set NAME [--kind protected|env] [--host HOST]... [--value-file FILE]`, `omc secret list`, `omc secret delete NAME`. `set` reads the value from the terminal unless `--value-file` is given. `protected` is the default kind.
+
+### Kinds
+
+- `env`: a plain value. The hook replaces `{{omc-secret:NAME}}` in a Bash command with `"$(omc secret get NAME --nonce N)"`. The nonce is one use and valid for 60 seconds. A command the model writes with `omc secret get` is refused. The host check reads the text of the command: every `http(s)://host` in it must be in `allowedHosts`, and at least one must be there. It is a guard, not a sandbox.
+- `protected`: the command runs as `omc secret proxy --names NAME -- bash -c '<command>'`. The command sees `NAME=__omc_secret_NAME__`, never the value. `omc secret proxy` starts an egress proxy on `127.0.0.1` for that one command. The proxy ends TLS with a leaf certificate from a local CA in `~/.omc/secrets/ca/` (made with `openssl`), and puts the value into headers and bodies only for a host in `allowedHosts`. Any other host gets 403. Each decision is one row in `~/.omc/secrets/egress.jsonl` with names and hosts, never a value. The command's environment trusts the CA through `SSL_CERT_FILE`, `CURL_CA_BUNDLE`, `REQUESTS_CA_BUNDLE` and `NODE_EXTRA_CA_CERTS`.
+
+`omc secret proxy doctor` checks `openssl`, the CA certificate and the system CA bundle. Protected secrets need openssl and a system CA bundle; `env` secrets need neither.
+
+Limits: the hook rewrite runs only for Claude Code Bash calls, not in auto permission mode (an input changed without a decision may be rejected there, which fails closed). A marker inside single quotes is not expanded. `protected` secrets are not reachable by a command that does not go through the proxy.
+
+### Masking
+
+While the group is on, the value of every stored secret and its base64, base64url, hex and URL-encoded forms are replaced with `[REDACTED]` in the output of tools (PostToolUse). Values shorter than four characters are not masked. `OMC_REDACT_TOOL_OUTPUT=1` adds the credential patterns on top.
+
+### Owner probe
+
+`OMC_SECRETS_PROBE=1` makes the standalone server record the capabilities that the client declares at initialize, in `~/.omc/state/secret-probe.json`. `node scripts/secret-probe.mjs capabilities` prints the record. `node scripts/secret-probe.mjs transcript FILE VALUE` counts how often a probe value appears in a session transcript. The probe needs a logged-in Claude Code session and is run by the owner.
+
 ## Memory Layers (`mem` group)
 
 Set `OMC_ENABLE_TOOLS=mem` to register three tools that search prior transcripts of the current project in three steps: `mem_search` finds rows and returns their ids, `mem_timeline` shows the rows around one id in time order, and `mem_get` reads the chosen rows whole. Transcripts are indexed on each call, and only files that changed since the last call are read again. The index lives in the project's OMC state directory and does not expire. A row id is ten hexadecimal characters.
@@ -949,8 +988,20 @@ While a group is enabled, the server sends one instructions line for it.
 | `research` | `research_start`, `research_ledger`, `research_exec`, `research_complete` |
 | `ssh` | `ssh_exec` |
 | `image` | `generate_image` |
+| `acp` | `acp_run` (also needs `OMC_ACP=1`) |
 | `mem` | `mem_search`, `mem_timeline`, `mem_get` |
 | `effect` | `effect_commit` |
+| `a2a` | `a2a_send` (also needs `OMC_A2A=1`) |
+
+## A2A send and the protected channel
+
+`a2a_send` sends one message to a peer accepted with `omc a2a peers accept`, and returns its reply framed as untrusted text. Peers run `omc a2a serve` (loopback only, with `OMC_A2A=1` and `OMC_A2A_PEERS=1`).
+
+Set `OMC_A2A_GUARD=1` on both instances to turn on the protected channel. The message and the reply then travel as sealed envelopes (X25519, HKDF-SHA256, AES-256-GCM), and the guard checks each message in both directions: a secret scan, then an isolated `claude -p` run that answers allow or block. An outgoing message the guard does not pass is not sent. An incoming one is held for the owner. The guard fails closed. Accepting a peer prints a fingerprint of both instances' keys to compare outside the channel.
+
+## ACP provider keys
+
+With `OMC_ENABLE_TOOLS=secrets`, an ACP adapter gets its provider key from the secrets store: `ANTHROPIC_API_KEY` for `claude`, `OPENAI_API_KEY` for `codex`, `GEMINI_API_KEY` for `gemini`, `OPENCODE_API_KEY` for `opencode`. The store entry must be an `env` entry named like the variable, and only that provider's adapter receives it. `omc acp doctor` reports a login file of an adapter and notes that the login takes precedence over the key.
 
 ## Disabling Tool Groups
 
@@ -975,8 +1026,11 @@ export OMC_DISABLE_TOOLS="lsp,python-repl,project-memory"
 | `wiki` | all `wiki_*` tools |
 | `task-list` | `task_list` |
 | `interop` | interop tools of the in-process server (registered with `OMC_INTEROP_TOOLS_ENABLED=1`) |
+| `acp` | `acp_run` |
+| `secrets` | all `secret_*` tools |
 | `mem` | all `mem_*` tools |
 | `effect` | `effect_commit` |
+| `a2a` | `a2a_send` |
 
 The opt-in groups of [Enabling Tool Groups](#enabling-tool-groups) accept the same names here, and this setting wins over `OMC_ENABLE_TOOLS`.
 

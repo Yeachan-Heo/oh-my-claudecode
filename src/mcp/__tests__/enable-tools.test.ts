@@ -48,6 +48,7 @@ const BASELINE_REGISTRY_NAMES: string[] = [
   'project_memory_write',
   'project_memory_add_note',
   'project_memory_add_directive',
+  'project_memory_remove_directive',
   'trace_timeline',
   'trace_summary',
   'session_search',
@@ -82,8 +83,11 @@ const BUDGET_BYTES: Record<string, number> = {
   research: 3100,
   ssh: 1900,
   image: 2600,
+  acp: 900,
+  secrets: 1100,
   mem: 2400,
   effect: 1300,
+  a2a: 1000,
 };
 
 let savedHome: string | undefined;
@@ -132,7 +136,7 @@ describe('OMC_ENABLE_TOOLS budget', () => {
 
   for (const group of OPT_IN_GROUPS) {
     it(`keeps the ListTools entries of group ${group} within ${BUDGET_BYTES[group]} bytes`, () => {
-      const tools = buildAllTools({ OMC_ENABLE_TOOLS: ALL_GROUPS }).filter((tool) => tool.category === group);
+      const tools = buildAllTools({ OMC_ENABLE_TOOLS: ALL_GROUPS, OMC_ACP: '1' }).filter((tool) => tool.category === group);
       const entries = buildListToolsResponse('', tools).tools;
       const bytes = entries.reduce((sum, entry) => sum + Buffer.byteLength(JSON.stringify(entry)), 0);
       expect(bytes).toBeLessThanOrEqual(BUDGET_BYTES[group]);
@@ -140,7 +144,7 @@ describe('OMC_ENABLE_TOOLS budget', () => {
   }
 
   it('gives every opt-in tool annotations and a description within 4096 characters', () => {
-    const tools = buildAllTools({ OMC_ENABLE_TOOLS: ALL_GROUPS }).filter(
+    const tools = buildAllTools({ OMC_ENABLE_TOOLS: ALL_GROUPS, OMC_ACP: '1' }).filter(
       (tool) => tool.category !== undefined && (OPT_IN_GROUPS as string[]).includes(tool.category),
     );
     for (const tool of tools) {
@@ -150,7 +154,7 @@ describe('OMC_ENABLE_TOOLS budget', () => {
   });
 
   it('keeps the server instructions within 1000 bytes with every group enabled', () => {
-    const instructions = optInInstructions({ OMC_ENABLE_TOOLS: ALL_GROUPS });
+    const instructions = optInInstructions({ OMC_ENABLE_TOOLS: ALL_GROUPS, OMC_ACP: '1' });
     expect(instructions).toBeDefined();
     expect(Buffer.byteLength(instructions ?? '')).toBeLessThanOrEqual(1000);
   });
