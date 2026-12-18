@@ -6,7 +6,7 @@
 
 const { existsSync, readFileSync } = require('node:fs');
 const { homedir } = require('node:os');
-const { join, resolve } = require('node:path');
+const { isAbsolute, join, resolve } = require('node:path');
 const { catalogEnabled, limitsFor, loadModelCatalog } = require('./model-catalog.cjs');
 
 class ProfileError extends Error {
@@ -96,6 +96,24 @@ const PROFILE_DEFAULTS = Object.freeze({
     limits: Object.freeze({ perTask: 4, perGroup: 4, topSlots: 2, queueWaitMs: 15000 }),
   }),
   rescue: Object.freeze({ mode: 'off', threshold: 2, advisorLimit: 2 }),
+  accountPool: Object.freeze({
+    enabled: false,
+    transport: 'gateway',
+    quotaRetryAfterSeconds: 60,
+    quotaBodyPatterns: Object.freeze([]),
+    throttleBenchAfter: 3,
+    maxConcurrencyPerAccount: 16,
+    sessionTtlDays: 14,
+    journalMaxBytes: 8 * 1024 * 1024,
+    sharedDir: null,
+    fallbackProfile: null,
+  }),
+  router: Object.freeze({
+    enabled: false,
+    module: null,
+    virtualModels: Object.freeze([]),
+    timeoutMs: 2000,
+  }),
 });
 
 const isPlain = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
@@ -159,7 +177,42 @@ const rule = {
     }
     return { [keys[0]]: rule.str(v[keys[0]], `${p}.${keys[0]}`) };
   },
+  account: (v, p) => {
+    if (!isPlain(v)) fail(p, 'an object with the account fields id, label, type, key and optionally priority, maxUsedPercent, roles');
+    for (const key of Object.keys(v)) {
+      if (!ACCOUNT_FIELDS.includes(key)) fail(`${p}.${key}`, `a known account field (${ACCOUNT_FIELDS.join(', ')})`);
+    }
+    for (const key of ['id', 'label', 'type', 'key']) {
+      if (v[key] === undefined) fail(`${p}.${key}`, 'a required account field');
+    }
+    if (typeof v.id !== 'string' || !ACCOUNT_ID.test(v.id)) fail(`${p}.id`, 'an id of 1 to 64 letters, digits, _ or -');
+    const entry = {
+      id: v.id,
+      label: rule.str(v.label, `${p}.label`),
+      type: rule.oneOf(...ACCOUNT_TYPES)(v.type, `${p}.type`),
+      key: rule.apiKey(v.key, `${p}.key`),
+    };
+    if (v.priority !== undefined) entry.priority = rule.int(0)(v.priority, `${p}.priority`);
+    if (v.maxUsedPercent !== undefined) entry.maxUsedPercent = rule.num(0, 100)(v.maxUsedPercent, `${p}.maxUsedPercent`);
+    if (v.roles !== undefined) entry.roles = rule.strs(v.roles, `${p}.roles`);
+    return entry;
+  },
+  accounts: (v, p) => {
+    if (!Array.isArray(v) || v.length === 0) fail(p, 'a non-empty array of accounts');
+    const seen = new Set();
+    return v.map((entry, i) => {
+      const here = `${p}.${i}`;
+      const checked = rule.account(entry, here);
+      if (seen.has(checked.id)) fail(`${here}.id`, 'an id not used by another account');
+      seen.add(checked.id);
+      return checked;
+    });
+  },
 };
+
+const ACCOUNT_FIELDS = ['id', 'label', 'type', 'key', 'priority', 'maxUsedPercent', 'roles'];
+const ACCOUNT_TYPES = ['api-key', 'oauth-token'];
+const ACCOUNT_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 
 const TIER = {
   id: rule.str,
@@ -168,6 +221,7 @@ const TIER = {
   contextWindow: rule.int(1),
   maxOutput: rule.int(1),
   input: rule.int(1),
+  wireApi: rule.oneOf('anthropic', 'chat-completions', 'responses'),
 };
 const TIERS = Object.freeze(['opus', 'sonnet', 'haiku']);
 
@@ -175,6 +229,7 @@ const TIERS = Object.freeze(['opus', 'sonnet', 'haiku']);
 const SCHEMA = {
   baseUrl: rule.url,
   apiKey: rule.apiKey,
+  accounts: rule.accounts,
   shimNames: rule.strs,
   claudeBinary: rule.nullableStr,
   stateDir: rule.nullableStr,
@@ -282,6 +337,24 @@ const SCHEMA = {
     mode: rule.oneOf('off', 'shadow', 'active'),
     threshold: rule.int(0),
     advisorLimit: rule.int(0),
+  },
+  accountPool: {
+    enabled: rule.bool,
+    transport: rule.oneOf('gateway'),
+    quotaRetryAfterSeconds: rule.int(0),
+    quotaBodyPatterns: rule.regexes,
+    throttleBenchAfter: rule.int(1),
+    maxConcurrencyPerAccount: rule.int(1),
+    sessionTtlDays: rule.int(1),
+    journalMaxBytes: rule.int(1, 2 ** 40),
+    sharedDir: rule.nullableStr,
+    fallbackProfile: rule.nullableStr,
+  },
+  router: {
+    enabled: rule.bool,
+    module: rule.nullableStr,
+    virtualModels: rule.strs,
+    timeoutMs: rule.int(1, 2 ** 31),
   },
 };
 
@@ -400,11 +473,39 @@ function requireFields(profile, name) {
     if (!ok) throw new ProfileError('bad_field', `provider profile "${name}" lacks ${what}`);
   };
   need(typeof profile.baseUrl === 'string', 'required field baseUrl');
-  need(isPlain(profile.apiKey), 'required field apiKey (one of file, env, command)');
+  need(Array.isArray(profile.accounts) && profile.accounts.length > 0, 'required field accounts (one or more accounts, or the single key source apiKey)');
   need(isPlain(profile.models) && isPlain(profile.models.opus) && typeof profile.models.opus.id === 'string', 'required field models.opus.id');
   need(isPlain(profile.models) && isPlain(profile.models.sonnet) && typeof profile.models.sonnet.id === 'string', 'required field models.sonnet.id');
   for (const tier of ['opus', 'sonnet', 'haiku']) {
     if (profile.models[tier] !== undefined) need(typeof profile.models[tier].id === 'string' && profile.models[tier].id.trim() !== '', `models.${tier}.id`);
+  }
+}
+
+// The fallback profile serves the requests that the pool of this profile cannot serve. It needs the pool switched on, must be
+// another defined profile, and must have no fallback of its own (no chains). The chain is off while the field is null.
+// The router needs an absolute module path and at least one virtual model id, and a virtual id is not a model id of the profile.
+function checkRouter(profile, name) {
+  const router = profile.router;
+  if (!router.enabled) return;
+  const field = `profiles.${name}.router`;
+  if (router.module === null || !isAbsolute(router.module)) throw new ProfileError('bad_field', `provider profile field ${field}.module: expected an absolute path when router is enabled`);
+  if (router.virtualModels.length === 0) throw new ProfileError('bad_field', `provider profile field ${field}.virtualModels: expected at least one id when router is enabled`);
+  const ids = ['opus', 'sonnet', 'haiku'].map((tier) => profile.models[tier].id);
+  if (router.virtualModels.some((id) => ids.includes(id))) throw new ProfileError('bad_field', `provider profile field ${field}.virtualModels: expected ids that are not model ids of the profile`);
+}
+
+function checkFallback(profile, name, profiles) {
+  const fallback = profile.accountPool.fallbackProfile;
+  if (fallback === null) return;
+  const field = `profiles.${name}.accountPool.fallbackProfile`;
+  if (!profile.accountPool.enabled) throw new ProfileError('bad_field', `provider profile field ${field}: needs accountPool.enabled true`);
+  if (fallback === name || !Object.keys(profiles).includes(fallback)) {
+    throw new ProfileError('bad_field', `provider profile field ${field}: expected the name of another defined profile`);
+  }
+  const target = profiles[fallback];
+  const other = isPlain(target) && isPlain(target.accountPool) ? target.accountPool.fallbackProfile : undefined;
+  if (other !== undefined && other !== null) {
+    throw new ProfileError('bad_field', `provider profile field ${field}: the fallback profile must not have a fallback of its own`);
   }
 }
 
@@ -423,11 +524,20 @@ function loadProfile(env = process.env, { name, file, onWarning } = {}) {
   if (!names.includes(chosen)) throw new ProfileError('missing_profile', `provider profile "${chosen}" is not defined`);
   if (!isPlain(doc.profiles[chosen])) throw new ProfileError('bad_field', `provider profile "${chosen}" must be an object`);
 
+  const input = doc.profiles[chosen];
+  if (input.apiKey !== undefined && input.accounts !== undefined) {
+    throw new ProfileError('bad_field', `provider profile "${chosen}" sets both accounts and apiKey; keep the accounts list only`);
+  }
   const warnings = [];
   const base = JSON.parse(JSON.stringify(PROFILE_DEFAULTS));
-  const profile = applyShape(SCHEMA, doc.profiles[chosen], base, `profiles.${chosen}`, warnings);
+  const profile = applyShape(SCHEMA, input, base, `profiles.${chosen}`, warnings);
   // The defaults are copied before the file is applied, so only the file says whether contextWindow was set.
-  profile.contextWindowExplicit = doc.profiles[chosen].contextWindow !== undefined;
+  profile.contextWindowExplicit = input.contextWindow !== undefined;
+  // The old single key source becomes a pool of 1 account; from here on the code reads only `accounts`.
+  if (profile.apiKey !== undefined) {
+    profile.accounts = [singleAccount(profile.apiKey)];
+    delete profile.apiKey;
+  }
   for (const field of warnings) warn(`provider profile: unknown field ${field} ignored`);
 
   for (const [variable, dotted, check] of ENV_OVERRIDES) {
@@ -436,17 +546,20 @@ function loadProfile(env = process.env, { name, file, onWarning } = {}) {
   }
   const keyFile = nonEmpty(env.OMC_PROVIDER_API_KEY_FILE);
   const testUrl = testBaseUrl(env);
-  if (keyFile) profile.apiKey = { file: keyFile };
+  if (keyFile) profile.accounts = [singleAccount({ file: keyFile })];
   if (testUrl) profile.baseUrl = testUrl;
+  if (nonEmpty(env.OMC_PROVIDER_ROUTER) === '1') profile.router.enabled = true;
 
   requireFields(profile, chosen);
+  checkFallback(profile, chosen, doc.profiles);
+  checkRouter(profile, chosen);
   profile.name = chosen;
   profile.file = path;
   profile.stateDir = profile.stateDir ? resolve(expandHome(profile.stateDir)) : null;
   profile.claudeBinary = expandHome(profile.claudeBinary);
   profile.quota.pool.dir = profile.quota.pool.dir ? resolve(expandHome(profile.quota.pool.dir)) : null;
   profile.worker.ruleFile = expandHome(profile.worker.ruleFile);
-  if (profile.apiKey.file) profile.apiKey = { file: resolve(expandHome(profile.apiKey.file)) };
+  profile.accounts = profile.accounts.map((entry) => (entry.key.file ? { ...entry, key: { file: resolve(expandHome(entry.key.file)) } } : entry));
   if (catalogEnabled(env)) {
     profile.windows = resolveWindows(profile, loadModelCatalog(stateDirOf(profile, env)));
     profile.contextWindow = profile.windows[profile.models.default].contextWindow;
@@ -469,6 +582,16 @@ function resolveWindows(profile, catalogDoc) {
     };
   }
   return windows;
+}
+
+// The pool of 1 account that a single key source stands for (the old apiKey, or the test-only key file).
+function singleAccount(key) {
+  return { id: 'default', label: 'default', type: 'api-key', key };
+}
+
+// The accounts of a loaded profile. Callers read the pool through here.
+function accountsOf(profile) {
+  return profile.accounts;
 }
 
 // Test-only pair: a loopback base URL (OMC_PROVIDER_BASE_URL) is accepted only together with
@@ -519,6 +642,7 @@ module.exports = {
   WORKER_TOOLS,
   GUARD_BLOCKED,
   loadProfile,
+  accountsOf,
   profilesFilePath,
   stateDirOf,
   statePath,

@@ -29,7 +29,7 @@ const { randomUUID } = require('node:crypto');
 const { homedir } = require('node:os');
 const SIGNAL_NUMBERS = require('node:os').constants.signals;
 const { dirname, join } = require('node:path');
-const { ProfileError, loadProfile, stateDirOf, statePath } = require('./lib/profile.cjs');
+const { ProfileError, accountsOf, loadProfile, stateDirOf, statePath } = require('./lib/profile.cjs');
 const { advisorControls, configDirOf, executorEnv, isForeignProvider, stripProviderEnv } = require('./lib/env.cjs');
 const { mask } = require('./lib/redact.cjs');
 const settingsLib = require('./lib/settings.cjs');
@@ -166,13 +166,14 @@ if (!direct && !env.OMC_TEAM_WORKER) {
   const onProvider = profile.roles.includes(role);
   const maxToolCalls = profile.worker.maxToolCalls;
   const provider = onProvider ? profile.name : 'claude';
-  // The variable of an `env` key source (apiKey.env) reaches every pane, because provider-team forwards it so that a provider role can read the key; the
-  // roles that stay on Claude must not keep it (the key stays away from them). A provider role gets the key only as ANTHROPIC_AUTH_TOKEN, from the allow-list env.
-  const keyVariable = profile.apiKey && profile.apiKey.env;
+  // The variable of an `env` key source of any account reaches every pane, because provider-team forwards it so that a provider role can read the key;
+  // the roles that stay on Claude must not keep it (the key stays away from them). A provider role gets the key only as ANTHROPIC_AUTH_TOKEN, from the allow-list env.
+  const keyVariables = accountsOf(profile).map((entry) => entry.key.env).filter(Boolean);
   const withoutKeyVariable = (e) => {
-    if (!keyVariable || !(keyVariable in e)) return e;
+    const present = keyVariables.filter((name) => name in e);
+    if (present.length === 0) return e;
     const copy = { ...e };
-    delete copy[keyVariable];
+    for (const name of present) delete copy[name];
     return copy;
   };
   const childEnvFor = (authToken) => (onProvider ? executorEnv(env, { explicit: { ANTHROPIC_AUTH_TOKEN: authToken }, profile }) : withoutKeyVariable(isForeignProvider(env) ? stripProviderEnv(env) : env));

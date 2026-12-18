@@ -2986,7 +2986,7 @@ var require_compile = __commonJS({
       const schOrFunc = root.refs[ref];
       if (schOrFunc)
         return schOrFunc;
-      let _sch = resolve17.call(this, root, ref);
+      let _sch = resolve18.call(this, root, ref);
       if (_sch === void 0) {
         const schema = (_a = root.localRefs) === null || _a === void 0 ? void 0 : _a[ref];
         const { schemaId } = this.opts;
@@ -3013,7 +3013,7 @@ var require_compile = __commonJS({
     function sameSchemaEnv(s1, s2) {
       return s1.schema === s2.schema && s1.root === s2.root && s1.baseId === s2.baseId;
     }
-    function resolve17(root, ref) {
+    function resolve18(root, ref) {
       let sch;
       while (typeof (sch = this.refs[ref]) == "string")
         ref = sch;
@@ -3877,7 +3877,7 @@ var require_fast_uri = __commonJS({
       }
       return uri;
     }
-    function resolve17(baseURI, relativeURI, options) {
+    function resolve18(baseURI, relativeURI, options) {
       const schemelessOptions = options ? Object.assign({ scheme: "null" }, options) : { scheme: "null" };
       const {
         parsed: baseParsed,
@@ -4268,7 +4268,7 @@ var require_fast_uri = __commonJS({
     var fastUri = {
       SCHEMES,
       normalize: normalize4,
-      resolve: resolve17,
+      resolve: resolve18,
       resolveComponent,
       equal,
       serialize,
@@ -8833,7 +8833,7 @@ async function withProcessIdentityFileLock(lockPath, fn, timeoutMs = 1e4) {
           continue;
         }
         if (Date.now() >= deadline) throw new Error("process_identity_lock_timeout");
-        await new Promise((resolve17) => setTimeout(resolve17, 25));
+        await new Promise((resolve18) => setTimeout(resolve18, 25));
         continue;
       }
       try {
@@ -8854,7 +8854,7 @@ async function withProcessIdentityFileLock(lockPath, fn, timeoutMs = 1e4) {
           }
         }
         if (Date.now() >= deadline) throw new Error("process_identity_lock_timeout");
-        await new Promise((resolve17) => setTimeout(resolve17, 25));
+        await new Promise((resolve18) => setTimeout(resolve18, 25));
       }
     }
     return await fn();
@@ -13936,7 +13936,7 @@ async function renameWithRetry(tempPath, filePath, maxAttempts = 10, delayMs = 3
       }
       lastError = error2;
       if (attempt < maxAttempts - 1) {
-        await new Promise((resolve17) => setTimeout(resolve17, delayMs));
+        await new Promise((resolve18) => setTimeout(resolve18, delayMs));
       }
     }
   }
@@ -14265,7 +14265,7 @@ function withFileLockSync(lockPath, fn, opts) {
   }
 }
 function sleep(ms) {
-  return new Promise((resolve17) => setTimeout(resolve17, ms));
+  return new Promise((resolve18) => setTimeout(resolve18, ms));
 }
 async function acquireFileLock(lockPath, opts) {
   const staleLockMs = opts?.staleLockMs ?? DEFAULT_STALE_LOCK_MS;
@@ -14456,7 +14456,7 @@ function canonicalAuthorityDigest(input) {
   return (0, import_node_crypto5.createHash)("sha256").update(payload, "utf8").digest("hex");
 }
 function sleep2(ms) {
-  return new Promise((resolve17) => setTimeout(resolve17, ms));
+  return new Promise((resolve18) => setTimeout(resolve18, ms));
 }
 function isExactText(value) {
   return typeof value === "string" && value.length > 0 && value === value.trim();
@@ -15667,20 +15667,20 @@ function hasMatchingRecoveryPhaseTuple(phase, reservation) {
 function isValidRecoveryPhase(phase, reservation) {
   return phase?.schema_version === 1 && phase.kind === "phase" && hasMatchingRecoveryPhaseTuple(phase, reservation) && ["reserved", "elected", "requeued", "ready", "active", "services_pending", "adopted"].includes(phase.phase) && ["none", "selected", "reserved", "adopted"].includes(phase.continuation) && ["not_started", "pending", "adopted"].includes(phase.adoption) && ["not_started", "pending", "synced", "repair_required"].includes(phase.services) && ["not_started", "synced", "repair_required"].includes(phase.manifest) && typeof phase.updated_at === "string" && Number.isFinite(Date.parse(phase.updated_at)) && (phase.state_revision === void 0 || Number.isSafeInteger(phase.state_revision) && phase.state_revision >= 0);
 }
-function writeRecoveryFinal(cwd, outcome) {
-  const reservation = readRecoveryRequestReservation(cwd, outcome.request_id);
-  if (!reservation || reservation.kind !== "reservation" || reservation.recovery_id !== outcome.recovery_id || reservation.team_name !== outcome.team_name || reservation.worker_name !== outcome.worker_name) {
+function writeRecoveryFinal(cwd, outcome2) {
+  const reservation = readRecoveryRequestReservation(cwd, outcome2.request_id);
+  if (!reservation || reservation.kind !== "reservation" || reservation.recovery_id !== outcome2.recovery_id || reservation.team_name !== outcome2.team_name || reservation.worker_name !== outcome2.worker_name) {
     throw new Error("invalid_persisted_state");
   }
-  const final = { ...outcome, schema_version: 1, kind: "final" };
+  const final = { ...outcome2, schema_version: 1, kind: "final" };
   if (!isMatchingRecoveryFinal(final, {
-    requestId: outcome.request_id,
-    recoveryId: outcome.recovery_id,
-    teamName: outcome.team_name,
-    workerName: outcome.worker_name
+    requestId: outcome2.request_id,
+    recoveryId: outcome2.recovery_id,
+    teamName: outcome2.team_name,
+    workerName: outcome2.worker_name
   })) throw new Error("invalid_persisted_state");
-  const published = publishImmutable(finalPath(cwd, outcome.request_id), final);
-  const byTeam = absPath(cwd, TeamPaths.recoveryResultByTeam(reservation.workspace_hash, outcome.team_name, outcome.recovery_id));
+  const published = publishImmutable(finalPath(cwd, outcome2.request_id), final);
+  const byTeam = absPath(cwd, TeamPaths.recoveryResultByTeam(reservation.workspace_hash, outcome2.team_name, outcome2.recovery_id));
   const indexed = publishImmutable(byTeam, published);
   if (canonicalize(indexed) !== canonicalize(published)) throw new Error("immutable_recovery_record_verification_failed");
   return published;
@@ -15747,18 +15747,18 @@ function readRecoveryFinalState(cwd, requestId) {
   }
   return { kind: "valid", final };
 }
-function isMatchingRecoveryFinal(outcome, expected = {}) {
-  if (!outcome || outcome.kind !== "final" || !isValidRecoveryResult(outcome.result) || outcome.request_id !== outcome.result.requestId || outcome.recovery_id !== outcome.result.recoveryId || outcome.team_name !== outcome.result.teamName || outcome.worker_name !== outcome.result.workerName || expected.requestId !== void 0 && outcome.request_id !== expected.requestId || expected.recoveryId !== void 0 && outcome.recovery_id !== expected.recoveryId || expected.teamName !== void 0 && outcome.team_name !== expected.teamName || expected.workerName !== void 0 && outcome.worker_name !== expected.workerName || typeof outcome.completed_at !== "string" || !Number.isFinite(Date.parse(outcome.completed_at)) || typeof outcome.expires_at !== "string" || !Number.isFinite(Date.parse(outcome.expires_at)) || !["none", "selected", "reserved", "adopted"].includes(outcome.continuation) || !["not_started", "pending", "adopted"].includes(outcome.adoption) || !["synced", "repair_required", "terminal_degraded"].includes(outcome.services) || !["synced", "repair_required"].includes(outcome.manifest)) return false;
-  const succeeded = outcome.result.outcome === "recovered" || outcome.result.outcome === "already_running";
-  if (outcome.outcome !== (succeeded ? "succeeded" : outcome.result.outcome === "commit_unknown" ? "commit_unknown" : "failed")) return false;
+function isMatchingRecoveryFinal(outcome2, expected = {}) {
+  if (!outcome2 || outcome2.kind !== "final" || !isValidRecoveryResult(outcome2.result) || outcome2.request_id !== outcome2.result.requestId || outcome2.recovery_id !== outcome2.result.recoveryId || outcome2.team_name !== outcome2.result.teamName || outcome2.worker_name !== outcome2.result.workerName || expected.requestId !== void 0 && outcome2.request_id !== expected.requestId || expected.recoveryId !== void 0 && outcome2.recovery_id !== expected.recoveryId || expected.teamName !== void 0 && outcome2.team_name !== expected.teamName || expected.workerName !== void 0 && outcome2.worker_name !== expected.workerName || typeof outcome2.completed_at !== "string" || !Number.isFinite(Date.parse(outcome2.completed_at)) || typeof outcome2.expires_at !== "string" || !Number.isFinite(Date.parse(outcome2.expires_at)) || !["none", "selected", "reserved", "adopted"].includes(outcome2.continuation) || !["not_started", "pending", "adopted"].includes(outcome2.adoption) || !["synced", "repair_required", "terminal_degraded"].includes(outcome2.services) || !["synced", "repair_required"].includes(outcome2.manifest)) return false;
+  const succeeded = outcome2.result.outcome === "recovered" || outcome2.result.outcome === "already_running";
+  if (outcome2.outcome !== (succeeded ? "succeeded" : outcome2.result.outcome === "commit_unknown" ? "commit_unknown" : "failed")) return false;
   if (succeeded) {
-    const success = outcome.result;
+    const success = outcome2.result;
     const hasContinuations = success.requeuedTaskIds.length > 0;
     const servicesPending = success.servicesSync === "repair_required";
-    return outcome.error === void 0 && outcome.continuation === (hasContinuations ? "adopted" : "none") && outcome.adoption === (hasContinuations ? "adopted" : "not_started") && outcome.services === success.servicesSync && outcome.manifest === success.manifestSync && success.manifestSync === "synced" && success.activation === (servicesPending ? "services_pending" : "active") && (servicesPending ? success.warnings.length === 1 && success.warnings[0] === "services_pending" : success.warnings.length === 0);
+    return outcome2.error === void 0 && outcome2.continuation === (hasContinuations ? "adopted" : "none") && outcome2.adoption === (hasContinuations ? "adopted" : "not_started") && outcome2.services === success.servicesSync && outcome2.manifest === success.manifestSync && success.manifestSync === "synced" && success.activation === (servicesPending ? "services_pending" : "active") && (servicesPending ? success.warnings.length === 1 && success.warnings[0] === "services_pending" : success.warnings.length === 0);
   }
-  const failure = outcome.result;
-  return outcome.continuation === "none" && outcome.adoption === "not_started" && outcome.error?.code === failure.error && outcome.error?.message === failure.message && outcome.error?.commit_uncertain === (failure.outcome === "commit_unknown") && outcome.services === "terminal_degraded" && outcome.manifest === "repair_required";
+  const failure = outcome2.result;
+  return outcome2.continuation === "none" && outcome2.adoption === "not_started" && outcome2.error?.code === failure.error && outcome2.error?.message === failure.message && outcome2.error?.commit_uncertain === (failure.outcome === "commit_unknown") && outcome2.services === "terminal_degraded" && outcome2.manifest === "repair_required";
 }
 function readRecoveryOutcome(cwd, requestId) {
   const canonicalRequestId = resolveCanonicalRecoveryRequestId(cwd, requestId);
@@ -15946,8 +15946,8 @@ function providerExitErrorFromPane(agentType, attemptId, captured) {
 async function readProviderExitError(agentType, attemptId, capture, timeoutMs = PANE_READ_TIMEOUT_MS) {
   if (!PROVIDER_EXIT_ERRORS[agentType]) return void 0;
   let timer;
-  const timedOut = new Promise((resolve17) => {
-    timer = setTimeout(() => resolve17(""), timeoutMs);
+  const timedOut = new Promise((resolve18) => {
+    timer = setTimeout(() => resolve18(""), timeoutMs);
     timer.unref?.();
   });
   try {
@@ -18937,7 +18937,7 @@ async function terminatePaneProcessTree(tree, dependencies = {}) {
   try {
     const readIdentity = dependencies.processIdentity ?? currentStrictProcessStartIdentity;
     const killProcess = dependencies.killProcess ?? ((pid, signal) => process.kill(pid, signal));
-    const sleep4 = dependencies.sleep ?? ((ms) => new Promise((resolve17) => setTimeout(resolve17, ms)));
+    const sleep4 = dependencies.sleep ?? ((ms) => new Promise((resolve18) => setTimeout(resolve18, ms)));
     const ownPid = process.pid;
     const sameIncarnation = (pid) => {
       const recorded = tree.startIdentities.get(pid);
@@ -20393,7 +20393,7 @@ async function listTasks(teamName, cwd, deps) {
   tasks.sort((a, b) => Number(a.id) - Number(b.id));
   return tasks;
 }
-var import_crypto8, import_path29, import_promises10, logEventAppendFailure, logCompletionMarkerFailure, TASK_CLAIM_LEASE_MS;
+var import_crypto8, import_path29, import_promises10, logEventAppendFailure, logCompletionMarkerFailure, TASK_CLAIM_LEASE_MS, TASK_LEASE_CAP_MS;
 var init_tasks = __esm({
   "src/team/state/tasks.ts"() {
     "use strict";
@@ -20410,6 +20410,7 @@ var init_tasks = __esm({
       "team.state.tasks transitionTaskStatus completion marker failed"
     );
     TASK_CLAIM_LEASE_MS = 15 * 60 * 1e3;
+    TASK_LEASE_CAP_MS = 4 * 60 * 60 * 1e3;
   }
 });
 
@@ -20650,21 +20651,407 @@ var init_worktree_cleanup_safety = __esm({
   }
 });
 
+// scripts/lib/bounded-git-timeout.mjs
+var BOUNDED_GIT_TIMEOUT_MS;
+var init_bounded_git_timeout = __esm({
+  "scripts/lib/bounded-git-timeout.mjs"() {
+    "use strict";
+    BOUNDED_GIT_TIMEOUT_MS = 2e3;
+  }
+});
+
+// scripts/lib/preserve-worktree.mjs
+function runGit(cwd, args, env) {
+  const result = (0, import_node_child_process3.spawnSync)("git", ["-C", cwd, ...args], {
+    encoding: "buffer",
+    timeout: BOUNDED_GIT_TIMEOUT_MS,
+    maxBuffer: 256 * 1024 * 1024,
+    windowsHide: true,
+    ...env ? { env: { ...import_node_process2.default.env, ...env } } : {}
+  });
+  if (result.error || result.status !== 0) {
+    throw new Error(`git ${args[0]} failed in ${cwd}`);
+  }
+  return result.stdout;
+}
+function tryGit(cwd, args) {
+  try {
+    return runGit(cwd, args);
+  } catch {
+    return null;
+  }
+}
+function commonDirOfRepository(home) {
+  const out = tryGit(home, ["rev-parse", "--git-common-dir"]);
+  return out === null ? null : (0, import_node_path8.resolve)(home, out.toString("utf8").trim());
+}
+function topLevelOf(dir) {
+  const out = tryGit(dir, ["rev-parse", "--show-toplevel"]);
+  return out === null ? null : out.toString("utf8").trim();
+}
+function snapshotName(now = Date.now()) {
+  return `${new Date(now).toISOString().replace(/[:.]/g, "-")}-${(0, import_node_crypto6.randomBytes)(4).toString("hex")}`;
+}
+function snapshotTime(name) {
+  const match = STAMP.exec(name);
+  if (!match) return null;
+  const [y, mo, d, h, mi, s, ms] = match.slice(1).map(Number);
+  return Date.UTC(y, mo - 1, d, h, mi, s, ms);
+}
+function snapshotRoot(commonDir) {
+  return (0, import_node_path8.join)(commonDir, SNAPSHOT_ROOT);
+}
+function makeSnapshotDir(commonDir) {
+  const name = snapshotName();
+  const path5 = (0, import_node_path8.join)(snapshotRoot(commonDir), name);
+  (0, import_node_fs8.mkdirSync)(path5, { recursive: true, mode: 448 });
+  return { name, path: path5 };
+}
+function prunePreserved(commonDir, maxAgeDays = DEFAULT_MAX_AGE_DAYS) {
+  const root = snapshotRoot(commonDir);
+  let names;
+  try {
+    names = (0, import_node_fs8.readdirSync)(root);
+  } catch {
+    return;
+  }
+  const deadline = Date.now() + PRUNE_BUDGET_MS;
+  const cutoff = Date.now() - maxAgeDays * DAY_MS;
+  for (const name of names) {
+    if (Date.now() > deadline) break;
+    const time3 = snapshotTime(name);
+    if (time3 === null || time3 > cutoff) continue;
+    tryGit(commonDir, ["update-ref", "-d", `${REF_PREFIX}${name}`]);
+    try {
+      (0, import_node_fs8.rmSync)((0, import_node_path8.join)(root, name), { recursive: true, force: true });
+    } catch {
+    }
+  }
+}
+function newestManifest(commonDir) {
+  let names;
+  try {
+    names = (0, import_node_fs8.readdirSync)(snapshotRoot(commonDir)).filter((name) => STAMP.test(name)).sort().reverse();
+  } catch {
+    return null;
+  }
+  for (const name of names) {
+    try {
+      const manifest = JSON.parse((0, import_node_fs8.readFileSync)((0, import_node_path8.join)(snapshotRoot(commonDir), name, "manifest.json"), "utf8"));
+      return { name, manifest };
+    } catch {
+    }
+  }
+  return null;
+}
+function outcome({ dirty, path: path5 = null, stashRef = null, reasons = [], deduplicated = false }) {
+  const incompleteReasons = [...new Set(reasons)];
+  return {
+    dirty,
+    path: path5,
+    stashRef,
+    snapshotComplete: incompleteReasons.length === 0,
+    incompleteReasons,
+    deduplicated
+  };
+}
+function makeContext({ budgetMs, maxBytes }) {
+  const deadline = Date.now() + budgetMs;
+  const ctx = {
+    maxBytes,
+    bytes: 0,
+    reasons: /* @__PURE__ */ new Set(),
+    overBudget: () => Date.now() > deadline
+  };
+  return ctx;
+}
+function walkInto(root, rel, out, ctx) {
+  const abs = rel === "" ? root : (0, import_node_path8.join)(root, ...rel.split("/"));
+  let stat3;
+  try {
+    stat3 = (0, import_node_fs8.lstatSync)(abs);
+  } catch {
+    ctx.reasons.add("unreadable");
+    out.push({ path: rel, type: "other", reason: "unreadable" });
+    return;
+  }
+  if (stat3.isDirectory()) {
+    if (ctx.overBudget()) {
+      ctx.reasons.add("budget");
+      return;
+    }
+    let children;
+    try {
+      children = (0, import_node_fs8.readdirSync)(abs);
+    } catch {
+      ctx.reasons.add("unreadable");
+      out.push({ path: rel, type: "other", reason: "unreadable" });
+      return;
+    }
+    for (const child of children) walkInto(root, rel === "" ? child : `${rel}/${child}`, out, ctx);
+    return;
+  }
+  if (stat3.isSymbolicLink()) {
+    out.push({ path: rel, type: "symlink", abs, target: (0, import_node_fs8.readlinkSync)(abs), mtimeMs: stat3.mtimeMs });
+    return;
+  }
+  if (stat3.isFile()) {
+    out.push({ path: rel, type: "file", abs, size: stat3.size, mtimeMs: stat3.mtimeMs });
+    return;
+  }
+  ctx.reasons.add("not-regular");
+  out.push({ path: rel, type: "other", reason: "not-regular" });
+}
+function inventory(root, rels, ctx) {
+  const entries = [];
+  for (const rel of rels) walkInto(root, rel, entries, ctx);
+  for (const entry of entries) {
+    if (entry.type === "symlink") {
+      entry.sha256 = sha2562(entry.target);
+      entry.copyable = true;
+    } else if (entry.type === "file") {
+      if (ctx.overBudget()) {
+        ctx.reasons.add("budget");
+        entry.reason = "budget";
+      } else if (ctx.bytes + entry.size > ctx.maxBytes) {
+        ctx.reasons.add("max-bytes");
+        entry.reason = "max-bytes";
+      } else {
+        entry.sha256 = sha2562((0, import_node_fs8.readFileSync)(entry.abs));
+        entry.copyable = true;
+        ctx.bytes += entry.size;
+      }
+    }
+  }
+  return entries;
+}
+function copyEntries(entries, srcRoot, destRoot, ctx) {
+  for (const entry of entries) {
+    if (!entry.copyable) continue;
+    if (ctx.overBudget()) {
+      ctx.reasons.add("budget");
+      return;
+    }
+    const dest = (0, import_node_path8.join)(destRoot, ...entry.path.split("/"));
+    try {
+      (0, import_node_fs8.mkdirSync)((0, import_node_path8.dirname)(dest), { recursive: true });
+      if (entry.type === "symlink") (0, import_node_fs8.symlinkSync)(entry.target, dest);
+      else (0, import_node_fs8.copyFileSync)((0, import_node_path8.join)(srcRoot, ...entry.path.split("/")), dest);
+      entry.copied = true;
+    } catch {
+      ctx.reasons.add("copy-failed");
+    }
+  }
+}
+function manifestEntries(entries) {
+  return entries.map(({ path: path5, type, size, sha256: hash, copied, reason }) => ({
+    path: path5,
+    type,
+    ...size === void 0 ? {} : { size },
+    ...hash === void 0 ? {} : { sha256: hash },
+    copied: copied === true,
+    ...reason === void 0 ? {} : { reason }
+  }));
+}
+function cleanPaths(dir, cleanArgs) {
+  const out = runGit(dir, ["clean", "-n", ...cleanArgs]).toString("utf8");
+  const paths = [];
+  for (const line of out.split("\n")) {
+    if (!line.startsWith("Would remove ")) continue;
+    const path5 = line.slice("Would remove ".length).replace(/\/$/, "");
+    if (path5.startsWith('"')) throw new Error("quoted path in git clean output");
+    if (path5 === ".omc" || path5.startsWith(".omc/")) continue;
+    paths.push(path5);
+  }
+  return paths;
+}
+function untrackedPaths(dir) {
+  return runGit(dir, ["ls-files", "--others", "--exclude-standard", "-z"]).toString("utf8").split("\0").filter((path5) => path5 !== "" && path5 !== ".omc" && !path5.startsWith(".omc/"));
+}
+function preserveGit({ dir, commonDir, cleanArgs, targetUncertain, options }) {
+  const ctx = makeContext(options);
+  const status = runGit(dir, ["status", "--porcelain", "-z", "--untracked-files=all", "--", ".", ":(exclude).omc"]);
+  const removable = cleanArgs ? cleanPaths(dir, cleanArgs) : [];
+  const listed = cleanArgs ? removable : untrackedPaths(dir);
+  if (status.length === 0 && listed.length === 0) {
+    return outcome({ dirty: false, reasons: targetUncertain ? ["target-unknown"] : [] });
+  }
+  if (targetUncertain) ctx.reasons.add("target-unknown");
+  const head = tryGit(dir, ["rev-parse", "--verify", "-q", "HEAD"])?.toString("utf8").trim() || null;
+  const branch = tryGit(dir, ["symbolic-ref", "--short", "-q", "HEAD"])?.toString("utf8").trim() || null;
+  let diff = null;
+  if (head === null) ctx.reasons.add("no-head");
+  else diff = runGit(dir, ["diff", "HEAD", "--binary"]);
+  const diffSha256 = diff === null ? null : sha2562(diff);
+  const entries = inventory(dir, listed, ctx);
+  const dedupKey = sha2562(
+    JSON.stringify({
+      head,
+      targetUncertain: targetUncertain === true,
+      status: status.toString("latin1"),
+      diff: diffSha256,
+      entries: entries.map((e) => [e.path, e.type, e.size ?? null, e.mtimeMs ?? null, e.sha256 ?? null])
+    })
+  );
+  const existing = newestManifest(commonDir);
+  if (existing && existing.manifest.dedupKey === dedupKey) {
+    return outcome({
+      dirty: true,
+      path: (0, import_node_path8.join)(snapshotRoot(commonDir), existing.name),
+      stashRef: existing.manifest.stashRef ?? null,
+      reasons: existing.manifest.incompleteReasons ?? [],
+      deduplicated: true
+    });
+  }
+  const { name, path: path5 } = makeSnapshotDir(commonDir);
+  if (diff !== null) (0, import_node_fs8.writeFileSync)((0, import_node_path8.join)(path5, "diff.patch"), diff);
+  copyEntries(entries, dir, (0, import_node_path8.join)(path5, "untracked"), ctx);
+  let stashRef = null;
+  if (head !== null && diff.length > 0) {
+    if (ctx.overBudget()) {
+      ctx.reasons.add("budget");
+    } else {
+      try {
+        const id = runGit(dir, ["stash", "create"], SNAPSHOT_IDENTITY).toString("utf8").trim();
+        if (id === "") ctx.reasons.add("stash-empty");
+        else {
+          runGit(dir, ["update-ref", `${REF_PREFIX}${name}`, id]);
+          stashRef = `${REF_PREFIX}${name}`;
+        }
+      } catch {
+        ctx.reasons.add("stash-failed");
+      }
+    }
+  }
+  const reasons = [...ctx.reasons];
+  (0, import_node_fs8.writeFileSync)(
+    (0, import_node_path8.join)(path5, "manifest.json"),
+    `${JSON.stringify(
+      {
+        head,
+        branch,
+        worktree: dir,
+        dedupKey,
+        diffSha256,
+        stashRef,
+        untracked: manifestEntries(entries),
+        snapshotComplete: reasons.length === 0,
+        incompleteReasons: reasons,
+        targetUncertain: targetUncertain === true
+      },
+      null,
+      2
+    )}
+`
+  );
+  return outcome({ dirty: true, path: path5, stashRef, reasons });
+}
+function preservePlain({ dir, commonDir, targetUncertain, options }) {
+  const ctx = makeContext(options);
+  if (targetUncertain) ctx.reasons.add("target-unknown");
+  const entries = inventory(dir, [""], ctx);
+  if (entries.length === 0) return outcome({ dirty: false, reasons: targetUncertain ? ["target-unknown"] : [] });
+  const { path: path5 } = makeSnapshotDir(commonDir);
+  copyEntries(entries, dir, (0, import_node_path8.join)(path5, "plain"), ctx);
+  const reasons = [...ctx.reasons];
+  (0, import_node_fs8.writeFileSync)(
+    (0, import_node_path8.join)(path5, "manifest.json"),
+    `${JSON.stringify(
+      {
+        head: null,
+        branch: null,
+        worktree: dir,
+        dedupKey: null,
+        diffSha256: null,
+        stashRef: null,
+        mode: "plain",
+        untracked: manifestEntries(entries),
+        snapshotComplete: reasons.length === 0,
+        incompleteReasons: reasons,
+        targetUncertain: targetUncertain === true
+      },
+      null,
+      2
+    )}
+`
+  );
+  return outcome({ dirty: true, path: path5, reasons });
+}
+function preserveDirtyWorktree(dir, options = {}) {
+  const { cleanArgs, commonDirOf, targetUncertain = false, ...limits } = options;
+  const budgetMs = limits.budgetMs ?? DEFAULT_BUDGET_MS;
+  const maxBytes = limits.maxBytes ?? DEFAULT_MAX_BYTES;
+  const home = commonDirOf ?? dir;
+  const commonDir = commonDirOfRepository(home);
+  if (commonDir === null) {
+    return outcome({ dirty: false, reasons: ["no-repository"] });
+  }
+  prunePreserved(commonDir);
+  if (!(0, import_node_fs8.existsSync)(dir)) {
+    return outcome({ dirty: false, reasons: targetUncertain ? ["target-unknown"] : [] });
+  }
+  const shared = { dir, commonDir, cleanArgs, targetUncertain, options: { budgetMs, maxBytes } };
+  try {
+    const top = topLevelOf(dir);
+    const real = (0, import_node_fs8.realpathSync)(dir);
+    if (top !== null && top === real) return preserveGit(shared);
+    return preservePlain({ ...shared, dir: real });
+  } catch {
+    return outcome({ dirty: true, reasons: ["failed"] });
+  }
+}
+function preserveModeFromEnv(value) {
+  if (value === "1") return "on";
+  if (value === "require") return "require";
+  return "off";
+}
+function preserveMaxBytesFromEnv(value) {
+  const number3 = Number(value);
+  return Number.isSafeInteger(number3) && number3 > 0 ? number3 : DEFAULT_MAX_BYTES;
+}
+var import_node_process2, import_node_child_process3, import_node_crypto6, import_node_fs8, import_node_path8, SNAPSHOT_ROOT, REF_PREFIX, DEFAULT_BUDGET_MS, DEFAULT_MAX_BYTES, PRUNE_BUDGET_MS, DEFAULT_MAX_AGE_DAYS, DAY_MS, STAMP, SNAPSHOT_IDENTITY, sha2562;
+var init_preserve_worktree = __esm({
+  "scripts/lib/preserve-worktree.mjs"() {
+    "use strict";
+    import_node_process2 = __toESM(require("node:process"), 1);
+    import_node_child_process3 = require("node:child_process");
+    import_node_crypto6 = require("node:crypto");
+    import_node_fs8 = require("node:fs");
+    import_node_path8 = require("node:path");
+    init_bounded_git_timeout();
+    SNAPSHOT_ROOT = "omc-preserve";
+    REF_PREFIX = "refs/omc/preserve/";
+    DEFAULT_BUDGET_MS = 15e3;
+    DEFAULT_MAX_BYTES = 100 * 1024 * 1024;
+    PRUNE_BUDGET_MS = 1e3;
+    DEFAULT_MAX_AGE_DAYS = 14;
+    DAY_MS = 24 * 60 * 60 * 1e3;
+    STAMP = /^(\d{4})-(\d{2})-(\d{2})T(\d{2})-(\d{2})-(\d{2})-(\d{3})Z-[0-9a-f]{8}$/;
+    SNAPSHOT_IDENTITY = {
+      GIT_AUTHOR_NAME: "omc-preserve",
+      GIT_AUTHOR_EMAIL: "omc-preserve@localhost",
+      GIT_COMMITTER_NAME: "omc-preserve",
+      GIT_COMMITTER_EMAIL: "omc-preserve@localhost"
+    };
+    sha2562 = (data) => (0, import_node_crypto6.createHash)("sha256").update(data).digest("hex");
+  }
+});
+
 // src/team/git-worktree.ts
 function getWorktreePath(repoRoot, teamName, workerName) {
-  return (0, import_node_path8.join)(getOmcRoot(repoRoot), "team", sanitizeName(teamName), "worktrees", sanitizeName(workerName));
+  return (0, import_node_path9.join)(getOmcRoot(repoRoot), "team", sanitizeName(teamName), "worktrees", sanitizeName(workerName));
 }
 function getBranchName(teamName, workerName) {
   return `omc-team/${sanitizeName(teamName)}/${sanitizeName(workerName)}`;
 }
 function git(repoRoot, args, cwd = repoRoot) {
-  return (0, import_node_child_process3.execFileSync)("git", args, { cwd, encoding: "utf-8", stdio: "pipe", windowsHide: true }).trim();
+  return (0, import_node_child_process4.execFileSync)("git", args, { cwd, encoding: "utf-8", stdio: "pipe", windowsHide: true }).trim();
 }
 function canonicalPathForComparison(path5) {
   try {
-    return (0, import_node_fs8.realpathSync)(path5);
+    return (0, import_node_fs9.realpathSync)(path5);
   } catch {
-    return (0, import_node_path8.resolve)(path5);
+    return (0, import_node_path9.resolve)(path5);
   }
 }
 function isRegisteredWorktreePath(repoRoot, wtPath) {
@@ -20686,7 +21073,7 @@ function commitExists(repoRoot, sha) {
 }
 function hasCommitsOnlyOnWorkerRefs(repoRoot, wtPath, ownBranch, baseCommit) {
   const tips = [git(repoRoot, ["for-each-ref", "--format=%(objectname)", `refs/heads/${ownBranch}`])];
-  if ((0, import_node_fs8.existsSync)(wtPath) && isRegisteredWorktreePath(repoRoot, wtPath)) tips.push(git(repoRoot, ["rev-parse", "HEAD"], wtPath));
+  if ((0, import_node_fs9.existsSync)(wtPath) && isRegisteredWorktreePath(repoRoot, wtPath)) tips.push(git(repoRoot, ["rev-parse", "HEAD"], wtPath));
   const commits = tips.filter(Boolean);
   if (commits.length === 0) return false;
   const excludedBase = baseCommit && commitExists(repoRoot, baseCommit) ? [baseCommit] : [];
@@ -20722,7 +21109,7 @@ function statusEntryPath(line) {
 function isWorktreeDirtyExcept(wtPath, ignoredRootPaths = []) {
   try {
     const ignored = new Set(ignoredRootPaths);
-    const entries = (0, import_node_child_process3.execFileSync)("git", ["status", "--porcelain"], { cwd: wtPath, encoding: "utf-8", stdio: "pipe", windowsHide: true }).split("\n").filter((line) => line.trim().length > 0);
+    const entries = (0, import_node_child_process4.execFileSync)("git", ["status", "--porcelain"], { cwd: wtPath, encoding: "utf-8", stdio: "pipe", windowsHide: true }).split("\n").filter((line) => line.trim().length > 0);
     const relevantEntries = entries.filter((line) => !ignored.has(statusEntryPath(line)));
     return { dirty: relevantEntries.length > 0, entries: relevantEntries };
   } catch {
@@ -20730,22 +21117,22 @@ function isWorktreeDirtyExcept(wtPath, ignoredRootPaths = []) {
   }
 }
 function getMetadataPath(repoRoot, teamName) {
-  return (0, import_node_path8.join)(getOmcRoot(repoRoot), "state", "team", sanitizeName(teamName), "worktrees.json");
+  return (0, import_node_path9.join)(getOmcRoot(repoRoot), "state", "team", sanitizeName(teamName), "worktrees.json");
 }
 function getLegacyMetadataPath(repoRoot, teamName) {
-  return (0, import_node_path8.join)(getOmcRoot(repoRoot), "state", "team-bridge", sanitizeName(teamName), "worktrees.json");
+  return (0, import_node_path9.join)(getOmcRoot(repoRoot), "state", "team-bridge", sanitizeName(teamName), "worktrees.json");
 }
 function getWorkerStateDir(repoRoot, teamName, workerName) {
-  return (0, import_node_path8.join)(getOmcRoot(repoRoot), "state", "team", sanitizeName(teamName), "workers", sanitizeName(workerName));
+  return (0, import_node_path9.join)(getOmcRoot(repoRoot), "state", "team", sanitizeName(teamName), "workers", sanitizeName(workerName));
 }
 function getRootAgentsBackupPath(repoRoot, teamName, workerName) {
-  return (0, import_node_path8.join)(getWorkerStateDir(repoRoot, teamName, workerName), "worktree-root-agents.json");
+  return (0, import_node_path9.join)(getWorkerStateDir(repoRoot, teamName, workerName), "worktree-root-agents.json");
 }
 function readRootAgentsBackup(repoRoot, teamName, workerName) {
   const backupPath = getRootAgentsBackupPath(repoRoot, teamName, workerName);
-  if (!(0, import_node_fs8.existsSync)(backupPath)) return null;
+  if (!(0, import_node_fs9.existsSync)(backupPath)) return null;
   try {
-    return JSON.parse((0, import_node_fs8.readFileSync)(backupPath, "utf-8"));
+    return JSON.parse((0, import_node_fs9.readFileSync)(backupPath, "utf-8"));
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     process.stderr.write(`[omc] warning: worktree root AGENTS backup parse error: ${msg}
@@ -20763,27 +21150,27 @@ function restoreWorktreeRootAgents(teamName, workerName, repoRoot, worktreePath)
   if (!backup) return { restored: false, reason: "no_backup" };
   const resolvedWorktreePath = worktreePath ?? backup.worktreePath;
   validateResolvedPath(resolvedWorktreePath, omcRoot);
-  if (!(0, import_node_fs8.existsSync)(resolvedWorktreePath)) {
+  if (!(0, import_node_fs9.existsSync)(resolvedWorktreePath)) {
     try {
-      (0, import_node_fs8.unlinkSync)(backupPath);
+      (0, import_node_fs9.unlinkSync)(backupPath);
     } catch {
     }
     return { restored: false, reason: "worktree_missing" };
   }
-  const agentsPath = (0, import_node_path8.join)(resolvedWorktreePath, "AGENTS.md");
+  const agentsPath = (0, import_node_path9.join)(resolvedWorktreePath, "AGENTS.md");
   validateResolvedPath(agentsPath, resolvedWorktreePath);
-  const currentContent = (0, import_node_fs8.existsSync)(agentsPath) ? (0, import_node_fs8.readFileSync)(agentsPath, "utf-8") : void 0;
+  const currentContent = (0, import_node_fs9.existsSync)(agentsPath) ? (0, import_node_fs9.readFileSync)(agentsPath, "utf-8") : void 0;
   const isPartialInstallOriginal = backup.hadOriginal && currentContent === (backup.originalContent ?? "");
   if (currentContent !== void 0 && currentContent !== backup.installedContent && !isPartialInstallOriginal) {
     return { restored: false, reason: "agents_dirty" };
   }
   if (backup.hadOriginal) {
-    (0, import_node_fs8.writeFileSync)(agentsPath, backup.originalContent ?? "", "utf-8");
-  } else if ((0, import_node_fs8.existsSync)(agentsPath)) {
-    (0, import_node_fs8.unlinkSync)(agentsPath);
+    (0, import_node_fs9.writeFileSync)(agentsPath, backup.originalContent ?? "", "utf-8");
+  } else if ((0, import_node_fs9.existsSync)(agentsPath)) {
+    (0, import_node_fs9.unlinkSync)(agentsPath);
   }
   try {
-    (0, import_node_fs8.unlinkSync)(backupPath);
+    (0, import_node_fs9.unlinkSync)(backupPath);
   } catch {
   }
   return { restored: true };
@@ -20793,9 +21180,9 @@ function readMetadataResult(repoRoot, teamName) {
   const byWorker = /* @__PURE__ */ new Map();
   const issues = [];
   for (const metaPath of paths) {
-    if (!(0, import_node_fs8.existsSync)(metaPath)) continue;
+    if (!(0, import_node_fs9.existsSync)(metaPath)) continue;
     try {
-      const entries = JSON.parse((0, import_node_fs8.readFileSync)(metaPath, "utf-8"));
+      const entries = JSON.parse((0, import_node_fs9.readFileSync)(metaPath, "utf-8"));
       for (const entry of entries) byWorker.set(entry.workerName, entry);
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
@@ -20810,15 +21197,15 @@ function readMetadata(repoRoot, teamName) {
   return readMetadataResult(repoRoot, teamName).entries;
 }
 function listRootAgentsBackupIssues(repoRoot, teamName, entries) {
-  const workersDir = (0, import_node_path8.join)(getOmcRoot(repoRoot), "state", "team", sanitizeName(teamName), "workers");
-  if (!(0, import_node_fs8.existsSync)(workersDir)) return [];
+  const workersDir = (0, import_node_path9.join)(getOmcRoot(repoRoot), "state", "team", sanitizeName(teamName), "workers");
+  if (!(0, import_node_fs9.existsSync)(workersDir)) return [];
   const knownWorkers = new Set(entries.map((entry) => sanitizeName(entry.workerName)));
   const issues = [];
-  for (const workerName of (0, import_node_fs8.readdirSync)(workersDir)) {
-    const backupPath = (0, import_node_path8.join)(workersDir, workerName, "worktree-root-agents.json");
-    if (!(0, import_node_fs8.existsSync)(backupPath)) continue;
+  for (const workerName of (0, import_node_fs9.readdirSync)(workersDir)) {
+    const backupPath = (0, import_node_path9.join)(workersDir, workerName, "worktree-root-agents.json");
+    if (!(0, import_node_fs9.existsSync)(backupPath)) continue;
     try {
-      JSON.parse((0, import_node_fs8.readFileSync)(backupPath, "utf-8"));
+      JSON.parse((0, import_node_fs9.readFileSync)(backupPath, "utf-8"));
     } catch (error2) {
       const message = error2 instanceof Error ? error2.message : String(error2);
       issues.push({ path: backupPath, message: `worktree_root_agents_backup_unreadable:${workerName}:${message}` });
@@ -20835,28 +21222,28 @@ function listRootAgentsBackupIssues(repoRoot, teamName, entries) {
 }
 function writeMetadata(repoRoot, teamName, entries) {
   const metaPath = getMetadataPath(repoRoot, teamName);
-  validateResolvedPath(metaPath, (0, import_node_path8.join)(getOmcRoot(repoRoot), "state", "team"));
-  ensureDirWithMode((0, import_node_path8.join)(getOmcRoot(repoRoot), "state", "team", sanitizeName(teamName)));
+  validateResolvedPath(metaPath, (0, import_node_path9.join)(getOmcRoot(repoRoot), "state", "team"));
+  ensureDirWithMode((0, import_node_path9.join)(getOmcRoot(repoRoot), "state", "team", sanitizeName(teamName)));
   atomicWriteJson2(metaPath, entries);
 }
 function forgetMetadataUnlocked(repoRoot, teamName, workerName) {
   const existing = readMetadata(repoRoot, teamName).filter((entry) => entry.workerName !== workerName);
   writeMetadata(repoRoot, teamName, existing);
 }
-function checkWorkerWorktreeRemovalSafety(teamName, workerName, repoRoot, worktreePath) {
+function checkWorkerWorktreeRemovalSafety(teamName, workerName, repoRoot, worktreePath, options = {}) {
   const wtPath = worktreePath ?? getWorktreePath(repoRoot, teamName, workerName);
   const backup = readRootAgentsBackup(repoRoot, teamName, workerName);
-  if (!(0, import_node_fs8.existsSync)(wtPath)) return;
+  if (!(0, import_node_fs9.existsSync)(wtPath)) return;
   validateWorktreeRemovalTarget({
     candidatePath: wtPath,
-    expectedRoots: [(0, import_node_path8.join)(getOmcRoot(repoRoot), "team", sanitizeName(teamName), "worktrees")],
+    expectedRoots: [(0, import_node_path9.join)(getOmcRoot(repoRoot), "team", sanitizeName(teamName), "worktrees")],
     mainRepoRoots: [repoRoot]
   });
   let ignoreRootAgents = false;
   if (backup) {
-    const agentsPath = (0, import_node_path8.join)(wtPath, "AGENTS.md");
+    const agentsPath = (0, import_node_path9.join)(wtPath, "AGENTS.md");
     validateResolvedPath(agentsPath, wtPath);
-    const currentContent = (0, import_node_fs8.existsSync)(agentsPath) ? (0, import_node_fs8.readFileSync)(agentsPath, "utf-8") : void 0;
+    const currentContent = (0, import_node_fs9.existsSync)(agentsPath) ? (0, import_node_fs9.readFileSync)(agentsPath, "utf-8") : void 0;
     const isPartialInstallOriginal = backup.hadOriginal && currentContent === (backup.originalContent ?? "");
     if (currentContent !== void 0 && currentContent !== backup.installedContent && !isPartialInstallOriginal) {
       const error2 = new Error(`agents_dirty: preserving modified worktree root AGENTS.md at ${agentsPath}`);
@@ -20866,18 +21253,18 @@ function checkWorkerWorktreeRemovalSafety(teamName, workerName, repoRoot, worktr
     ignoreRootAgents = true;
   }
   const dirtyCheck = isWorktreeDirtyExcept(wtPath, ignoreRootAgents ? ["AGENTS.md"] : []);
-  if (dirtyCheck.dirty) {
+  if (dirtyCheck.dirty && !options.dirtyPreserved) {
     const error2 = new Error(`worktree_dirty: preserving dirty worker worktree at ${wtPath}`);
     error2.code = "worktree_dirty";
     throw error2;
   }
 }
-function prepareWorkerWorktreeForRemoval(teamName, workerName, repoRoot, worktreePath) {
+function prepareWorkerWorktreeForRemoval(teamName, workerName, repoRoot, worktreePath, options = {}) {
   const wtPath = worktreePath ?? getWorktreePath(repoRoot, teamName, workerName);
-  checkWorkerWorktreeRemovalSafety(teamName, workerName, repoRoot, wtPath);
+  checkWorkerWorktreeRemovalSafety(teamName, workerName, repoRoot, wtPath, options);
   const agentsRestore = restoreWorktreeRootAgents(teamName, workerName, repoRoot, wtPath);
   if (agentsRestore.reason === "agents_dirty") {
-    const error2 = new Error(`agents_dirty: preserving modified worktree root AGENTS.md at ${(0, import_node_path8.join)(wtPath, "AGENTS.md")}`);
+    const error2 = new Error(`agents_dirty: preserving modified worktree root AGENTS.md at ${(0, import_node_path9.join)(wtPath, "AGENTS.md")}`);
     error2.code = "agents_dirty";
     throw error2;
   }
@@ -20893,10 +21280,31 @@ function removeWorkerWorktree(teamName, workerName, repoRoot) {
       error2.code = "worktree_unmerged";
       throw error2;
     }
-    prepareWorkerWorktreeForRemoval(teamName, workerName, repoRoot, wtPath);
+    const preserveMode = preserveModeFromEnv(process.env.OMC_PRESERVE_DIRTY);
+    const preserving = preserveMode !== "off";
+    prepareWorkerWorktreeForRemoval(teamName, workerName, repoRoot, wtPath, { dirtyPreserved: preserving });
+    if (preserving) {
+      const snapshot = preserveDirtyWorktree(wtPath, {
+        commonDirOf: repoRoot,
+        maxBytes: preserveMaxBytesFromEnv(process.env.OMC_PRESERVE_MAX_BYTES)
+      });
+      if (preserveMode === "require" && !snapshot.snapshotComplete) {
+        const error2 = new Error(`worktree_preserve_incomplete: not removing ${wtPath}, its snapshot is incomplete (${snapshot.incompleteReasons.join(", ")})`);
+        error2.code = "worktree_preserve_incomplete";
+        throw error2;
+      }
+      try {
+        (0, import_node_child_process4.execFileSync)("git", ["worktree", "prune"], { cwd: repoRoot, stdio: "pipe", windowsHide: true });
+      } catch {
+      }
+    }
     const wasRegisteredWorktree = isRegisteredWorktreePath(repoRoot, wtPath);
     try {
-      (0, import_node_child_process3.execFileSync)("git", ["worktree", "remove", wtPath], { cwd: repoRoot, stdio: "pipe", windowsHide: true });
+      (0, import_node_child_process4.execFileSync)("git", preserving ? ["worktree", "remove", "--force", wtPath] : ["worktree", "remove", wtPath], {
+        cwd: repoRoot,
+        stdio: "pipe",
+        windowsHide: true
+      });
     } catch (err) {
       if (wasRegisteredWorktree) {
         const detail = err instanceof Error && err.message ? `: ${err.message}` : "";
@@ -20906,20 +21314,20 @@ function removeWorkerWorktree(teamName, workerName, repoRoot) {
       }
     }
     try {
-      (0, import_node_child_process3.execFileSync)("git", ["worktree", "prune"], { cwd: repoRoot, stdio: "pipe", windowsHide: true });
+      (0, import_node_child_process4.execFileSync)("git", ["worktree", "prune"], { cwd: repoRoot, stdio: "pipe", windowsHide: true });
     } catch {
     }
     try {
-      (0, import_node_child_process3.execFileSync)("git", ["branch", "-D", branch], { cwd: repoRoot, stdio: "pipe", windowsHide: true });
+      (0, import_node_child_process4.execFileSync)("git", ["branch", "-D", branch], { cwd: repoRoot, stdio: "pipe", windowsHide: true });
     } catch {
     }
-    if ((0, import_node_fs8.existsSync)(wtPath) && !isRegisteredWorktreePath(repoRoot, wtPath)) {
+    if ((0, import_node_fs9.existsSync)(wtPath) && !isRegisteredWorktreePath(repoRoot, wtPath)) {
       validateWorktreeRemovalTarget({
         candidatePath: wtPath,
-        expectedRoots: [(0, import_node_path8.join)(getOmcRoot(repoRoot), "team", sanitizeName(teamName), "worktrees")],
+        expectedRoots: [(0, import_node_path9.join)(getOmcRoot(repoRoot), "team", sanitizeName(teamName), "worktrees")],
         mainRepoRoots: [repoRoot]
       });
-      (0, import_node_fs8.rmSync)(wtPath, { recursive: true, force: true });
+      (0, import_node_fs9.rmSync)(wtPath, { recursive: true, force: true });
     }
     forgetMetadataUnlocked(repoRoot, teamName, workerName);
   });
@@ -20966,18 +21374,19 @@ function cleanupTeamWorktrees(teamName, repoRoot) {
   }
   return { removed, preserved };
 }
-var import_node_fs8, import_node_path8, import_node_child_process3;
+var import_node_fs9, import_node_path9, import_node_child_process4;
 var init_git_worktree = __esm({
   "src/team/git-worktree.ts"() {
     "use strict";
-    import_node_fs8 = require("node:fs");
-    import_node_path8 = require("node:path");
-    import_node_child_process3 = require("node:child_process");
+    import_node_fs9 = require("node:fs");
+    import_node_path9 = require("node:path");
+    import_node_child_process4 = require("node:child_process");
     init_fs_utils();
     init_worktree_cleanup_safety();
     init_tmux_session();
     init_file_lock();
     init_worktree_paths();
+    init_preserve_worktree();
   }
 });
 
@@ -21496,7 +21905,7 @@ async function shutdownTeamV2(teamName, cwd, options = {}) {
       const processStartedAt = currentProcessStartIdentity();
       if (!processStartedAt)
         throw new Error("process_start_identity_unavailable");
-      ownedShutdownNonce = (0, import_node_crypto6.randomUUID)();
+      ownedShutdownNonce = (0, import_node_crypto7.randomUUID)();
       const nextRevision = current.stateRevision + 1;
       const next = {
         ...current.config,
@@ -21834,8 +22243,8 @@ If you accept, exit your session. If you reject, remain active for task work and
   };
   const untilDeadline = (work) => {
     let timer;
-    const expired = new Promise((resolve17) => {
-      timer = setTimeout(() => resolve17(null), Math.max(0, deadline - Date.now()));
+    const expired = new Promise((resolve18) => {
+      timer = setTimeout(() => resolve18(null), Math.max(0, deadline - Date.now()));
     });
     return Promise.race([work, expired]).finally(() => clearTimeout(timer));
   };
@@ -22182,7 +22591,7 @@ If you accept, exit your session. If you reject, remain active for task work and
     }
   );
 }
-var import_path33, import_fs29, import_promises14, import_node_crypto6, orchestratorByTeam, cadenceByTeam, paneTreeReadOps, RECOVERY_OWNER_RETRY_DEADLINE_MS, TEAM_INSTANCE_FINAL_DISPOSAL_AUTHORIZATION;
+var import_path33, import_fs29, import_promises14, import_node_crypto7, orchestratorByTeam, cadenceByTeam, paneTreeReadOps, RECOVERY_OWNER_RETRY_DEADLINE_MS, TEAM_INSTANCE_FINAL_DISPOSAL_AUTHORIZATION;
 var init_runtime_v2 = __esm({
   "src/team/runtime-v2.ts"() {
     "use strict";
@@ -22221,7 +22630,7 @@ var init_runtime_v2 = __esm({
     init_leader_inbox();
     init_runtime_flags();
     init_worker_commit_cadence();
-    import_node_crypto6 = require("node:crypto");
+    import_node_crypto7 = require("node:crypto");
     init_recovery_request_store();
     init_runtime_owner_client();
     init_scaling();
@@ -32179,7 +32588,7 @@ var Protocol = class {
           return;
         }
         const pollInterval = task2.pollInterval ?? this._options?.defaultTaskPollInterval ?? 1e3;
-        await new Promise((resolve17) => setTimeout(resolve17, pollInterval));
+        await new Promise((resolve18) => setTimeout(resolve18, pollInterval));
         options?.signal?.throwIfAborted();
       }
     } catch (error2) {
@@ -32196,7 +32605,7 @@ var Protocol = class {
    */
   request(request, resultSchema, options) {
     const { relatedRequestId, resumptionToken, onresumptiontoken, task, relatedTask } = options ?? {};
-    return new Promise((resolve17, reject) => {
+    return new Promise((resolve18, reject) => {
       const earlyReject = (error2) => {
         reject(error2);
       };
@@ -32274,7 +32683,7 @@ var Protocol = class {
           if (!parseResult.success) {
             reject(parseResult.error);
           } else {
-            resolve17(parseResult.data);
+            resolve18(parseResult.data);
           }
         } catch (error2) {
           reject(error2);
@@ -32536,12 +32945,12 @@ var Protocol = class {
       }
     } catch {
     }
-    return new Promise((resolve17, reject) => {
+    return new Promise((resolve18, reject) => {
       if (signal.aborted) {
         reject(new McpError(ErrorCode.InvalidRequest, "Request cancelled"));
         return;
       }
-      const timeoutId = setTimeout(resolve17, interval);
+      const timeoutId = setTimeout(resolve18, interval);
       signal.addEventListener("abort", () => {
         clearTimeout(timeoutId);
         reject(new McpError(ErrorCode.InvalidRequest, "Request cancelled"));
@@ -33417,19 +33826,19 @@ var StdioServerTransport = class {
     this.onclose?.();
   }
   send(message) {
-    return new Promise((resolve17) => {
+    return new Promise((resolve18) => {
       const json = serializeMessage(message);
       if (this._stdout.write(json)) {
-        resolve17();
+        resolve18();
       } else {
-        this._stdout.once("drain", resolve17);
+        this._stdout.once("drain", resolve18);
       }
     });
   }
 };
 
 // src/mcp/team-server.ts
-var import_node_crypto7 = require("node:crypto");
+var import_node_crypto8 = require("node:crypto");
 var import_child_process9 = require("child_process");
 var import_path35 = require("path");
 var import_url5 = require("url");
@@ -33944,7 +34353,7 @@ function jobLockPath(jobId) {
 function persistJobUnlocked(jobId, job) {
   if (!(0, import_fs31.existsSync)(OMC_JOBS_DIR)) (0, import_fs31.mkdirSync)(OMC_JOBS_DIR, { recursive: true });
   const targetPath = (0, import_path35.join)(OMC_JOBS_DIR, `${jobId}.json`);
-  const tempPath = `${targetPath}.tmp.${process.pid}.${(0, import_node_crypto7.randomUUID)()}`;
+  const tempPath = `${targetPath}.tmp.${process.pid}.${(0, import_node_crypto8.randomUUID)()}`;
   try {
     (0, import_fs31.writeFileSync)(tempPath, JSON.stringify(job), { encoding: "utf-8", mode: 384 });
     (0, import_fs31.renameSync)(tempPath, targetPath);
@@ -34081,8 +34490,8 @@ async function handleStart(args) {
     );
   }
   const cwd = (0, import_path35.resolve)(input.cwd);
-  const jobId = `omc-${Date.now().toString(36)}${(0, import_node_crypto7.randomUUID)().slice(0, 8)}`;
-  const instanceId = (0, import_node_crypto7.randomUUID)();
+  const jobId = `omc-${Date.now().toString(36)}${(0, import_node_crypto8.randomUUID)().slice(0, 8)}`;
+  const instanceId = (0, import_node_crypto8.randomUUID)();
   const runtimeCliPath = (0, import_path35.join)(__ownDir, "runtime-cli.cjs");
   const job = {
     status: "running",

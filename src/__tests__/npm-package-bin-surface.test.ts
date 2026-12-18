@@ -60,15 +60,6 @@ const GENERATED_RUNTIME_ENTRYPOINTS = new Set([
   "bridge/team-mcp.cjs",
   "dist/hooks/skill-bridge.cjs",
 ]);
-// Committed outputs of the deleted src/cli/team.ts. Only the release PR
-// changes tracked dist/, so they stay committed until then, but a clean pack
-// rebuilds dist/ from src/ and lacks them. Remove an entry once the release PR
-// deletes its file.
-const RELEASE_PENDING_DIST_REMOVALS = new Set([
-  "dist/cli/team.d.ts",
-  "dist/cli/team.js",
-]);
-
 let packedPackageCache: PackedPackage | null = null;
 let packedPackageError: unknown = null;
 let packedPackageInitialized = false;
@@ -263,10 +254,6 @@ describe("npm package bin surface regression", () => {
     const extractedPackageRoot = join(packDirCache!, "package");
 
     for (const relativePath of surface.requiredPaths) {
-      if (
-        !packedPackageFixture.files.has(relativePath)
-        && RELEASE_PENDING_DIST_REMOVALS.has(relativePath)
-      ) continue;
       expect(packedPackageFixture.files.has(relativePath), relativePath).toBe(
         true,
       );
