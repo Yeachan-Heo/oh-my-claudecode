@@ -1,4 +1,5 @@
 import type { StartTeamV2Config, TeamStartupPlan } from './runtime-v2.js';
+import type { TrustLevel } from './track-record.js';
 
 /**
  * Read-only projection of the launch `startTeamV2` would perform. `launch_preview`
@@ -12,6 +13,8 @@ export interface TeamStartupPreview {
     role: string;
     binary_path: string | null;
     binary_error: string | null;
+    /** Null when the track record is not loaded (OMC_TEAM_TRACK_RECORD is off). */
+    trust_level: TrustLevel | null;
   }>;
   /** `task_index` is one-based, matching the task ids written to team state. */
   task_assignments: Array<{
@@ -56,6 +59,7 @@ export function buildTeamStartupPreview(
       role: config.workerRoles?.[index] ?? agentType,
       binary_path: plan.resolvedBinaryPaths[agentType] ?? null,
       binary_error: binaryError?.reason ?? null,
+      trust_level: plan.workerTrust.get(worker) ?? null,
     };
   });
 

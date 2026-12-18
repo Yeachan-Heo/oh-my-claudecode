@@ -45,6 +45,11 @@ import {
   workerProfile,
   type TeamRoutingState,
 } from "./routing-state.js";
+import {
+  trackRecordKey,
+  trustLevelFor,
+  type TrustLevel,
+} from "./track-record.js";
 import type {
   TaskAllocationInput,
   WorkerAllocationInput,
@@ -1436,6 +1441,8 @@ export interface StartTeamV2Config {
     depends_on?: string[];
     role?: string;
     delegation?: TeamTaskDelegationPlan;
+    /** Startup routing reads `metadata.risk`; other keys are not persisted. */
+    metadata?: Record<string, unknown>;
   }>;
   cwd: string;
   newWindow?: boolean;
@@ -6599,6 +6606,8 @@ export interface TeamStartupPlan {
   workspaceMode: "single" | "worktree";
   workerNames: string[];
   dependencyByIndex: Map<number, string[]>;
+  /** Trust level per worker; empty when routing state is not loaded. */
+  workerTrust: ReadonlyMap<string, TrustLevel>;
   startupAllocations: StartupAllocation[];
   startupByWorker: Map<string, number>;
   startupAssignments: Map<string, StartupAssignment>;
@@ -6729,6 +6738,22 @@ export function resolveTeamStartupPlan(
       unownedTaskIndices.push(i);
     }
   }
+  // Worker identity for allocation and trust: the fallback agent type and the configured role.
+  const workerIdentity = (i: number): { agentType: string; role: string } => {
+    const agentType = (agentTypes[i % agentTypes.length] ??
+      agentTypes[0] ??
+      "claude") as string;
+    return { agentType, role: config.workerRoles?.[i] ?? agentType };
+  };
+  const workerTrust = new Map<string, TrustLevel>();
+  if (deps.routing) {
+    for (let i = 0; i < workerNames.length; i++) {
+      const { agentType, role } = workerIdentity(i);
+      const completions =
+        deps.routing.trackRecord[trackRecordKey(agentType, role)]?.completions ?? 0;
+      workerTrust.set(workerNames[i]!, trustLevelFor(completions));
+    }
+  }
   if (unownedTaskIndices.length > 0) {
     const allocationTasks: TaskAllocationInput[] = unownedTaskIndices.map(
       (idx) => ({
@@ -6736,20 +6761,22 @@ export function resolveTeamStartupPlan(
         subject: config.tasks[idx].subject,
         description: config.tasks[idx].description,
         ...(config.tasks[idx].role ? { role: config.tasks[idx].role } : {}),
+        ...(typeof config.tasks[idx].metadata?.risk === "string"
+          ? { risk: config.tasks[idx].metadata!.risk as string }
+          : {}),
       }),
     );
     const allocationWorkers: WorkerAllocationInput[] = workerNames.map(
       (name, i) => {
-        const agentType = (agentTypes[i % agentTypes.length] ??
-          agentTypes[0] ??
-          "claude") as string;
-        const role = config.workerRoles?.[i] ?? agentType;
+        const { agentType, role } = workerIdentity(i);
         const profile = workerProfile(deps.routing, role, agentType);
+        const trust = workerTrust.get(name);
         return {
           name,
           role,
           currentLoad: 0,
           ...(profile ? { profile } : {}),
+          ...(trust ? { trust } : {}),
         };
       },
     );
@@ -6838,6 +6865,7 @@ export function resolveTeamStartupPlan(
     workspaceMode,
     workerNames,
     dependencyByIndex,
+    workerTrust,
     startupAllocations,
     startupByWorker,
     startupAssignments,

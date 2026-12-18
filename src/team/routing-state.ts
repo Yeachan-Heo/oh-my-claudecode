@@ -2,6 +2,7 @@ import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { getOmcRoot } from '../lib/worktree-paths.js';
 import type { WorkerProfile } from './allocation-policy.js';
+import { readTrackRecord, type TrackRecord } from './track-record.js';
 
 /**
  * Routing inputs read from disk at startup. Loaded only when OMC_TEAM_TRACK_RECORD=1;
@@ -10,6 +11,7 @@ import type { WorkerProfile } from './allocation-policy.js';
 export interface TeamRoutingState {
   /** Profiles keyed by worker role or agent type. */
   profiles: Record<string, WorkerProfile>;
+  trackRecord: TrackRecord;
 }
 
 export function isTeamRoutingEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
@@ -25,7 +27,7 @@ export async function loadTeamRoutingState(
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<TeamRoutingState | undefined> {
   if (!isTeamRoutingEnabled(env)) return undefined;
-  return { profiles: await readTeamProfiles(cwd) };
+  return { profiles: await readTeamProfiles(cwd), trackRecord: await readTrackRecord(cwd) };
 }
 
 /** Profile for a worker: the role's entry wins over the agent type's entry. */

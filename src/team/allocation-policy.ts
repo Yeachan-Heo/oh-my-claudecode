@@ -1,5 +1,7 @@
 // src/team/allocation-policy.ts
 
+import type { TrustLevel } from './track-record.js';
+
 /**
  * Task allocation policy for team worker assignment.
  *
@@ -14,6 +16,8 @@ export interface TaskAllocationInput {
   description: string;
   /** Desired role hint (from role-router or explicit assignment) */
   role?: string;
+  /** Task risk from `metadata.risk`; `critical` prefers a proven worker, `low` a tentative or operational one. */
+  risk?: string;
 }
 
 /**
@@ -32,6 +36,8 @@ export interface WorkerAllocationInput {
   role: string;
   currentLoad: number;
   profile?: WorkerProfile;
+  /** Trust level from the team track record; absent when routing state is not loaded. */
+  trust?: TrustLevel;
 }
 
 export interface AllocationResult {
@@ -58,8 +64,9 @@ export function allocateTasksToWorkers(
 ): AllocationResult[] {
   if (tasks.length === 0 || workers.length === 0) return [];
 
-  // Declared profiles switch a uniform pool to point scoring, so keywords can separate equal workers.
-  const scorePoints = !isUniformRolePool(workers) || workers.some(w => w.profile !== undefined);
+  // Profiles or trust levels switch a uniform pool to point scoring, so they can separate equal workers.
+  const scorePoints = !isUniformRolePool(workers)
+    || workers.some(w => w.profile !== undefined || w.trust !== undefined);
   const results: AllocationResult[] = [];
   // Track in-flight assignments to keep load estimates current
   const loadMap = new Map<string, number>(workers.map(w => [w.name, w.currentLoad]));
@@ -68,10 +75,13 @@ export function allocateTasksToWorkers(
     if (scorePoints) {
       const target = pickBestWorker(task, workers, loadMap);
       const profilePoints = profileScore(task, target.profile).toFixed(1);
+      const noProvenWorker = task.risk === 'critical' && !workers.some(w => w.trust === 'proven')
+        ? ', no_proven_worker'
+        : '';
       results.push({
         taskId: task.id,
         workerName: target.name,
-        reason: `role match (task.role=${task.role ?? 'any'}, worker.role=${target.role}, load=${loadMap.get(target.name)}, profile=${profilePoints})`,
+        reason: `role match (task.role=${task.role ?? 'any'}, worker.role=${target.role}, load=${loadMap.get(target.name)}, profile=${profilePoints}, trust=${target.trust ?? 'none'}${noProvenWorker})`,
       });
       loadMap.set(target.name, (loadMap.get(target.name) ?? 0) + 1);
     } else {
@@ -140,7 +150,7 @@ function pickBestWorker(
     const roleScore = task.role
       ? w.role === task.role ? 1.0 : 0.0
       : 0.5; // no role hint — neutral
-    const score = roleScore - load * 0.2 + profileScore(task, w.profile);
+    const score = roleScore - load * 0.2 + profileScore(task, w.profile) + trustScore(task, w.trust);
     return { worker: w, score };
   });
 
@@ -148,6 +158,18 @@ function pickBestWorker(
   scored.sort((a, b) => b.score - a.score);
 
   return scored[0].worker;
+}
+
+/** Critical tasks take a proven worker (+0.5); low-risk tasks take a tentative or operational one (+0.3). */
+const CRITICAL_PROVEN_POINTS = 0.5;
+const LOW_RISK_TRUSTED_POINTS = 0.3;
+
+function trustScore(task: TaskAllocationInput, trust: TrustLevel | undefined): number {
+  if (task.risk === 'critical') return trust === 'proven' ? CRITICAL_PROVEN_POINTS : 0;
+  if (task.risk === 'low') {
+    return trust === 'tentative' || trust === 'operational' ? LOW_RISK_TRUSTED_POINTS : 0;
+  }
+  return 0;
 }
 
 /** Each handled keyword found in the task adds 0.4 (capped at 0.8); each excluded keyword found subtracts 1.0. */

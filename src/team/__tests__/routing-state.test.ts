@@ -64,6 +64,7 @@ describe('workerProfile', () => {
         executor: { handles: ['css'] },
         codex: { handles: ['sql'] },
       },
+      trackRecord: {},
     };
 
     expect(workerProfile(routing, 'executor', 'codex')).toEqual({ handles: ['css'] });
