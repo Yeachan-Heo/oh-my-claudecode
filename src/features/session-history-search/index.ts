@@ -88,7 +88,7 @@ function getClaudeWorktreeParent(projectRoot: string): string | null {
   return normalizedRoot.slice(0, idx) || null;
 }
 
-function buildCurrentProjectTargets(projectRoot: string, transcriptProjectRoots: string[] = [projectRoot]): SessionTarget[] {
+export function buildCurrentProjectTargets(projectRoot: string, transcriptProjectRoots: string[] = [projectRoot]): SessionTarget[] {
   const claudeDir = getClaudeConfigDir();
   const projectRoots = new Set<string>(transcriptProjectRoots);
   for (const root of transcriptProjectRoots) {

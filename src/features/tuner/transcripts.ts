@@ -1,0 +1,59 @@
+/**
+ * Reads the Claude Code transcripts of a project through the session history targets, for the tuners.
+ */
+
+import { readFileSync } from 'node:fs';
+import { basename } from 'node:path';
+import { buildCurrentProjectTargets } from '../session-history-search/index.js';
+
+export interface TranscriptFile {
+  sessionId: string;
+  filePath: string;
+}
+
+export interface TranscriptMessage {
+  sessionId: string;
+  role: 'user' | 'assistant';
+  text: string;
+  /** Epoch ms of the record, NaN when the record has no valid timestamp. */
+  ts: number;
+}
+
+// The transcript file of each session of the project (<session>.jsonl).
+export function projectTranscriptFiles(projectRoot: string): TranscriptFile[] {
+  return buildCurrentProjectTargets(projectRoot)
+    .filter((target) => target.sourceType === 'project-transcript' && target.filePath.endsWith('.jsonl'))
+    .map((target) => ({ sessionId: basename(target.filePath, '.jsonl'), filePath: target.filePath }));
+}
+
+// The text messages of a transcript: user and assistant text blocks. Tool results and records without text are left out.
+export function readMessages({ sessionId, filePath }: TranscriptFile): TranscriptMessage[] {
+  let content: string;
+  try {
+    content = readFileSync(filePath, 'utf8');
+  } catch {
+    return [];
+  }
+  const messages: TranscriptMessage[] = [];
+  for (const line of content.split('\n')) {
+    if (!line.trim()) continue;
+    let record: { type?: unknown; timestamp?: unknown; message?: { content?: unknown } };
+    try {
+      record = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (record.type !== 'user' && record.type !== 'assistant') continue;
+    const blocks = record.message?.content;
+    const parts = typeof blocks === 'string'
+      ? [blocks]
+      : Array.isArray(blocks)
+        ? blocks.flatMap((block: { type?: unknown; text?: unknown }) => (block?.type === 'text' && typeof block.text === 'string' ? [block.text] : []))
+        : [];
+    const text = parts.join('\n').trim();
+    if (!text) continue;
+    const ts = typeof record.timestamp === 'string' ? Date.parse(record.timestamp) : NaN;
+    messages.push({ sessionId, role: record.type === 'user' ? 'user' : 'assistant', text, ts });
+  }
+  return messages;
+}

@@ -40,6 +40,17 @@ const TUNER_MODEL = 'haiku';
 export type TunerRefusal = 'off' | 'paused' | 'limit' | 'busy' | 'failed' | 'quota';
 export type TunerCall = { ok: true; text: string } | { ok: false; reason: TunerRefusal };
 
+export function describeRefusal(reason: TunerRefusal): string {
+  switch (reason) {
+    case 'off': return 'tuner is off (run `omc tune on`)';
+    case 'paused': return 'tuners paused after a provider limit error';
+    case 'limit': return 'daily call limit reached';
+    case 'busy': return 'another tuner call is running';
+    case 'quota': return 'provider limit error: tuners paused for five hours';
+    case 'failed': return 'model call failed';
+  }
+}
+
 function refusalOf(state: TunerState, tuner: TunerName, now: number): TunerRefusal | null {
   if (state.mode !== 'on') return 'off';
   if (state.pausedUntil !== undefined && state.pausedUntil > now) return 'paused';
