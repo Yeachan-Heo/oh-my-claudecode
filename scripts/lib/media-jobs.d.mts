@@ -39,4 +39,5 @@ export function createJob(
   now?: number,
 ): MediaJob;
 export function listJobs(omcRoot: string, kind?: MediaKind): MediaJob[];
+export function undeliveredSummary(omcRoot: string, limit?: number): string | null;
 export function findReusableJob(omcRoot: string, kind: MediaKind, prompt: string, now?: number): MediaJob | undefined;

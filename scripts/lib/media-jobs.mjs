@@ -90,6 +90,22 @@ export function listJobs(omcRoot, kind) {
 }
 
 /**
+ * The SessionStart notice for finished jobs whose result was not delivered yet: the newest `limit` of them, with a header
+ * line. null when there is none. A job is reported at the next session start whatever its age; delivery clears it.
+ */
+export function undeliveredSummary(omcRoot, limit = 5) {
+  const jobs = listJobs(omcRoot)
+    .filter((job) => TERMINAL_STATES.includes(job.status) && !job.delivered)
+    .slice(0, limit);
+  if (jobs.length === 0) return null;
+  const lines = jobs.map((job) => {
+    const detail = job.status === 'succeeded' ? (job.outputPath ?? 'no output path') : job.error;
+    return `- media job ${job.id} (${job.kind}) ${job.status}: ${detail}`;
+  });
+  return ['Finished media jobs not yet reported:', ...lines].join('\n');
+}
+
+/**
  * A job that answers the same request now: a queued or running one, or for music a succeeded one that finished within
  * MUSIC_REUSE_WINDOW_MS. Undefined when there is none, so the caller creates a job.
  */

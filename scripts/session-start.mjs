@@ -1642,11 +1642,12 @@ async function runAbsorbedStep(step, options) {
   }
 }
 
-// Stale-run and run-reconciliation advisories for one state root. Each has its own budget; a step that fails or times out adds nothing.
+// Stale-run, run-reconciliation and unreported media-job advisories for one state root. Each has its own budget; a step that fails or times out adds nothing.
 async function absorbedAdvisoryMessages(location, sessionId) {
   const results = await Promise.allSettled([
     runAbsorbedStep('stale', { ...location, sessionId }),
     runAbsorbedStep('reconcile', location),
+    runAbsorbedStep('media', location),
   ]);
   return results.flatMap((result) => (result.status === 'fulfilled' && result.value ? [result.value] : []));
 }
