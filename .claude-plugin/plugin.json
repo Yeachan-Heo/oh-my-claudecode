@@ -37,6 +37,7 @@
     "./skills/debug/",
     "./skills/deep-interview/",
     "./skills/deepinit/",
+    "./skills/design-lineage/",
     "./skills/diagram/",
     "./skills/drydock/",
     "./skills/execute/",
