@@ -31,7 +31,7 @@ import {
   renameSync,
 } from "fs";
 import { tmpdir } from "os";
-import { join } from "path";
+import { dirname, join } from "path";
 import { homedir, hostname } from "os";
 import { fileURLToPath, pathToFileURL } from "url";
 import { spawn } from "child_process";
@@ -1856,11 +1856,18 @@ interface TelegramFileRef {
   file_size?: number;
 }
 
+/** Converts a downloaded audio file to 16 kHz mono WAV and returns what the recognizer heard. */
+async function transcribeChannelAudio(audioPath: string): Promise<string> {
+  const wavPath = join(dirname(audioPath), "audio.wav");
+  await runFfmpeg(["-i", audioPath, "-ar", "16000", "-ac", "1", wavPath]);
+  return (await transcribe(wavPath)).text;
+}
+
 /**
  * The text of a Discord message with its attachments: the content, then one part per saved file. Its files go to the
  * inbox of the session's project under the message id.
  */
-async function discordMessageText(
+export async function discordMessageText(
   config: ReplyListenerDaemonConfig,
   mapping: SessionMapping,
   message: { id: string; content: string; attachments?: DiscordAttachment[] },
@@ -1872,6 +1879,7 @@ async function discordMessageText(
   const parts = await renderInboundParts(discordInboundFiles(message.attachments ?? []), {
     inboxDir: join(mapping.projectPath, ".omc", "inbox", message.id),
     maxBytes: mediaLimitBytes(config.mediaMaxMb),
+    transcribe: transcribeChannelAudio,
   });
   return [message.content, ...parts].filter((part) => part !== "").join(" ");
 }
@@ -1880,7 +1888,7 @@ async function discordMessageText(
  * The text of a Slack message with its files: the text, then one part per saved file. Files go to the inbox of the
  * session's project under the message timestamp. Without a project path the text is injected alone.
  */
-async function slackMessageText(
+export async function slackMessageText(
   config: ReplyListenerDaemonConfig,
   botToken: string,
   mapping: SessionMapping | undefined,
@@ -1893,6 +1901,7 @@ async function slackMessageText(
   const parts = await renderInboundParts(slackInboundFiles(event.files ?? [], botToken), {
     inboxDir: join(mapping.projectPath, ".omc", "inbox", event.ts),
     maxBytes: mediaLimitBytes(config.mediaMaxMb),
+    transcribe: transcribeChannelAudio,
   });
   return [event.text, ...parts].filter((part) => part !== "").join(" ");
 }
@@ -1971,6 +1980,7 @@ async function handleTelegramFiles(
   const parts = await renderInboundParts(files, {
     inboxDir: join(mapping.projectPath, ".omc", "inbox", String(messageId)),
     maxBytes: mediaLimitBytes(config.mediaMaxMb),
+    transcribe: transcribeChannelAudio,
   });
   const text = [caption, ...parts].filter((part) => part !== "").join(" ");
   if (text === "") return;

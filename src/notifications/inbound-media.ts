@@ -8,7 +8,8 @@
  * The attachment flow follows the idea of openclaw docs/channels/slack/media.md (MIT); no text or code is copied.
  */
 
-import { chmodSync, existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { basename, dirname, extname, join } from "node:path";
 
 /** Most files taken from one message. */
@@ -18,6 +19,7 @@ const DEFAULT_MEDIA_MAX_MB = 20;
 const MEGABYTE = 1024 * 1024;
 const DOWNLOAD_TIMEOUT_MS = 30_000;
 const NAME_MAX_CHARS = 120;
+const AUDIO_EXTENSIONS: ReadonlySet<string> = new Set([".ogg", ".oga", ".opus", ".mp3", ".m4a", ".wav", ".aac", ".flac"]);
 
 /** True when OMC_CHANNEL_MEDIA=1 turns on files and locations in chat messages. */
 export function channelMediaEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
@@ -46,17 +48,24 @@ export interface InboundOptions {
   inboxDir: string;
   /** Largest file taken, in bytes. */
   maxBytes: number;
+  /** Turns a downloaded audio file into its text; empty when nothing was said. Rejects when it cannot. */
+  transcribe(audioPath: string): Promise<string>;
 }
 
 /**
- * Saves the files of one message and returns the pane parts that name them, in order. A file that fails to download
- * leaves no partial file and gets "[attachment: unavailable]".
+ * Saves the files of one message and returns the pane parts that name them, in order. An audio file is not kept: it
+ * is transcribed and its text is returned as "[voice] <text>". A file that fails to download leaves no partial file
+ * and gets "[attachment: unavailable]".
  */
 export async function renderInboundParts(files: readonly InboundFile[], options: InboundOptions): Promise<string[]> {
   const parts: string[] = [];
   for (const file of files.slice(0, INBOUND_MAX_FILES)) {
     if (file.size !== undefined && file.size > options.maxBytes) {
       parts.push("[attachment: too-large]");
+      continue;
+    }
+    if (isAudioFile(file)) {
+      parts.push(...(await transcribeInbound(file, options)));
       continue;
     }
     const dest = uniquePath(options.inboxDir, safeFileName(file.name));
@@ -71,6 +80,26 @@ export async function renderInboundParts(files: readonly InboundFile[], options:
     }
   }
   return parts;
+}
+
+/** Audio by MIME type or by extension: such a file is transcribed, not saved. */
+function isAudioFile(file: InboundFile): boolean {
+  return file.mime?.startsWith("audio/") === true || AUDIO_EXTENSIONS.has(extname(file.name).toLowerCase());
+}
+
+/** Downloads an audio file into a temporary directory, transcribes it and removes the directory. */
+async function transcribeInbound(file: InboundFile, options: InboundOptions): Promise<string[]> {
+  const workDir = mkdtempSync(join(tmpdir(), "omc-channel-audio-"));
+  try {
+    const audioPath = join(workDir, `audio${extname(safeFileName(file.name)).toLowerCase()}`);
+    await file.download(audioPath, options.maxBytes);
+    const text = await options.transcribe(audioPath);
+    return text === "" ? [] : [`[voice] ${text}`];
+  } catch {
+    return ["[voice: unavailable]"];
+  } finally {
+    rmSync(workDir, { recursive: true, force: true });
+  }
 }
 
 /**
