@@ -64,6 +64,7 @@ Read the selected recipe before following it. Report its named unavailable-host 
 | A recurring autonomous improvement loop | `self-improve`; durable goal ledger: `ultragoal` |
 | A session needs reorientation across its pivots and outcomes | `session-flow` — run `/oh-my-claudecode:session-flow` manually |
 | Visual work needs verdicts or diagrams | `visual-verdict`; `diagram` |
+| Work touches a Figma file or Figma design | `figma` — run `/oh-my-claudecode:figma` manually |
 
 ## Utilities
 
