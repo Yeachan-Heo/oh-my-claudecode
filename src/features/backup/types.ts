@@ -37,3 +37,10 @@ export interface EncodedBackup {
   /** The number of file records, parts included. */
   records: number;
 }
+
+/** A checked archive: its header, its files with parts joined, and its `archive_sha256`. */
+export interface ParsedBackup {
+  header: BackupHeader;
+  files: BackupFile[];
+  archiveSha256: string;
+}

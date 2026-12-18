@@ -3,9 +3,10 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, wr
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { encodeBackup } from '../../../features/backup/format.js';
 import { PART_BYTES } from '../../../features/backup/constants.js';
 import { getOmcRoot } from '../../../lib/worktree-paths.js';
-import { type BackupExportOptions, backupExportCommand } from '../backup.js';
+import { type BackupExportOptions, backupExportCommand, backupVerifyCommand } from '../backup.js';
 
 /** The file records of an archive by path; the parts of a file are joined in archive order. */
 function decodeFiles(text: string): Map<string, Buffer> {
@@ -19,12 +20,26 @@ function decodeFiles(text: string): Map<string, Buffer> {
   return files;
 }
 
+/** Edits the Nth file record (1-based) of an archive text and returns the new text. */
+function editRecord(text: string, number: number, edit: (record: Record<string, unknown>) => void): string {
+  let seen = 0;
+  const lines = text.trimEnd().split('\n').map((line) => {
+    const record = JSON.parse(line) as Record<string, unknown>;
+    if (record.kind !== 'file') return line;
+    seen++;
+    if (seen !== number) return line;
+    edit(record);
+    return JSON.stringify(record);
+  });
+  return `${lines.join('\n')}\n`;
+}
+
 function write(path: string, content: string | Buffer): void {
   mkdirSync(dirname(path), { recursive: true });
   writeFileSync(path, content);
 }
 
-describe('omc backup export', () => {
+describe('omc backup', () => {
   let root: string;
   let cwd: string;
   let env: NodeJS.ProcessEnv;
@@ -69,75 +84,140 @@ describe('omc backup export', () => {
     return { code, file };
   }
 
-  it('writes a 0600 archive of the state and the masked config, without locks or rollback leftovers', async () => {
-    const { code, file } = await exportTo('backup.ndjson');
+  describe('export', () => {
+    it('writes a 0600 archive of the state and the masked config, without locks or rollback leftovers', async () => {
+      const { code, file } = await exportTo('backup.ndjson');
 
-    expect(code).toBe(0);
-    expect(statSync(file).mode & 0o777).toBe(0o600);
-    const files = decodeFiles(readFileSync(file, 'utf8'));
-    expect([...files.keys()].sort()).toEqual([
-      'notepad.md',
-      'omc-config/omc-config.json',
-      'plans/p.md',
-      'state/sessions/s1/ralph-state.json',
-    ]);
-    expect(files.get('plans/p.md')?.toString('utf8')).toBe('# plan\n');
-    const config = files.get('omc-config/omc-config.json')?.toString('utf8') ?? '';
-    expect(config).toContain('"botToken": "[redacted]"');
-    expect(config).not.toContain('123:abc');
-    expect(logged.some((line) => line.startsWith('archive_sha256 '))).toBe(true);
+      expect(code).toBe(0);
+      expect(statSync(file).mode & 0o777).toBe(0o600);
+      const files = decodeFiles(readFileSync(file, 'utf8'));
+      expect([...files.keys()].sort()).toEqual([
+        'notepad.md',
+        'omc-config/omc-config.json',
+        'plans/p.md',
+        'state/sessions/s1/ralph-state.json',
+      ]);
+      expect(files.get('plans/p.md')?.toString('utf8')).toBe('# plan\n');
+      const config = files.get('omc-config/omc-config.json')?.toString('utf8') ?? '';
+      expect(config).toContain('"botToken": "[redacted]"');
+      expect(config).not.toContain('123:abc');
+      expect(logged.some((line) => line.startsWith('archive_sha256 '))).toBe(true);
+    });
+
+    it('keeps the tokens only with --include-secrets', async () => {
+      const { code, file } = await exportTo('secrets.ndjson', { includeSecrets: true });
+
+      expect(code).toBe(0);
+      const config = decodeFiles(readFileSync(file, 'utf8')).get('omc-config/omc-config.json')?.toString('utf8') ?? '';
+      expect(config).toContain('123:abc');
+    });
+
+    it('adds the logs directory only with --include-logs', async () => {
+      const plain = await exportTo('plain.ndjson');
+      const withLogs = await exportTo('logs.ndjson', { includeLogs: true });
+
+      expect(decodeFiles(readFileSync(plain.file, 'utf8')).has('logs/run.log')).toBe(false);
+      expect(decodeFiles(readFileSync(withLogs.file, 'utf8')).get('logs/run.log')?.toString('utf8')).toBe('log line\n');
+    });
+
+    it('does not follow symbolic links', async () => {
+      symlinkSync(join(omcRoot, 'notepad.md'), join(omcRoot, 'link.md'));
+
+      const { code, file } = await exportTo('links.ndjson');
+
+      expect(code).toBe(0);
+      expect(decodeFiles(readFileSync(file, 'utf8')).has('link.md')).toBe(false);
+    });
+
+    it('refuses to overwrite an existing archive', async () => {
+      expect((await exportTo('once.ndjson')).code).toBe(0);
+
+      const second = await exportTo('once.ndjson');
+
+      expect(second.code).toBe(1);
+      expect(errored.join('\n')).toMatch(/backup export failed/);
+    });
+
+    it('refuses to export a config file that is not JSON unless secrets are included', async () => {
+      write(join(claudeDir, '.omc-config.json'), '{"notifications": botToken=123:abc');
+
+      const masked = await exportTo('invalid.ndjson');
+
+      expect(masked.code).toBe(1);
+      expect(errored.join('\n')).toMatch(/--include-secrets/);
+    });
+
+    it('splits a file larger than one part into parts that restore to the same bytes', async () => {
+      const big = randomBytes(PART_BYTES + 10);
+      write(join(omcRoot, 'big.bin'), big);
+
+      const { code, file } = await exportTo('big.ndjson');
+
+      expect(code).toBe(0);
+      expect(decodeFiles(readFileSync(file, 'utf8')).get('big.bin')?.equals(big)).toBe(true);
+    });
   });
 
-  it('keeps the tokens only with --include-secrets', async () => {
-    const { code, file } = await exportTo('secrets.ndjson', { includeSecrets: true });
+  describe('verify', () => {
+    async function exportedArchive(): Promise<string> {
+      const { code, file } = await exportTo('archive.ndjson');
+      expect(code).toBe(0);
+      return readFileSync(file, 'utf8');
+    }
 
-    expect(code).toBe(0);
-    const config = decodeFiles(readFileSync(file, 'utf8')).get('omc-config/omc-config.json')?.toString('utf8') ?? '';
-    expect(config).toContain('123:abc');
-  });
+    function archiveSha(): string {
+      return logged.find((line) => line.startsWith('archive_sha256 '))?.slice('archive_sha256 '.length) ?? '';
+    }
 
-  it('adds the logs directory only with --include-logs', async () => {
-    const plain = await exportTo('plain.ndjson');
-    const withLogs = await exportTo('logs.ndjson', { includeLogs: true });
+    function writeArchive(name: string, text: string): string {
+      const file = join(root, name);
+      writeFileSync(file, text);
+      return file;
+    }
 
-    expect(decodeFiles(readFileSync(plain.file, 'utf8')).has('logs/run.log')).toBe(false);
-    expect(decodeFiles(readFileSync(withLogs.file, 'utf8')).get('logs/run.log')?.toString('utf8')).toBe('log line\n');
-  });
+    it('accepts an untouched archive and prints its archive_sha256', async () => {
+      const { file } = await exportTo('ok.ndjson');
+      const expected = archiveSha();
 
-  it('does not follow symbolic links', async () => {
-    symlinkSync(join(omcRoot, 'notepad.md'), join(omcRoot, 'link.md'));
+      expect(await backupVerifyCommand(file)).toBe(0);
+      expect(logged).toContain(`archive_sha256 ${expected}`);
+      expect(logged).toContain('verified');
+    });
 
-    const { code, file } = await exportTo('links.ndjson');
+    it('rejects a changed record and names it', async () => {
+      const text = await exportedArchive();
+      const tampered = editRecord(text, 2, (record) => {
+        const data = String(record.data_b64);
+        record.data_b64 = `${data[0] === 'A' ? 'B' : 'A'}${data.slice(1)}`;
+      });
 
-    expect(code).toBe(0);
-    expect(decodeFiles(readFileSync(file, 'utf8')).has('link.md')).toBe(false);
-  });
+      expect(await backupVerifyCommand(writeArchive('tampered.ndjson', tampered))).toBe(1);
+      expect(errored.join('\n')).toMatch(/record 2 hash mismatch/);
+    });
 
-  it('refuses to overwrite an existing archive', async () => {
-    expect((await exportTo('once.ndjson')).code).toBe(0);
+    it('rejects an archive without its seal', async () => {
+      const lines = (await exportedArchive()).trimEnd().split('\n');
+      lines.pop();
 
-    const second = await exportTo('once.ndjson');
+      expect(await backupVerifyCommand(writeArchive('noseal.ndjson', `${lines.join('\n')}\n`))).toBe(1);
+      expect(errored.join('\n')).toMatch(/no seal/);
+    });
 
-    expect(second.code).toBe(1);
-    expect(errored.join('\n')).toMatch(/backup export failed/);
-  });
+    it('rejects an archive_sha256 that differs from the expected one', async () => {
+      const { file } = await exportTo('expect.ndjson');
 
-  it('refuses to export a config file that is not JSON unless secrets are included', async () => {
-    write(join(claudeDir, '.omc-config.json'), '{"notifications": botToken=123:abc');
+      expect(await backupVerifyCommand(file, { expectedSha256: '0'.repeat(64) })).toBe(1);
+      expect(errored.join('\n')).toMatch(/expected value/);
+    });
 
-    const masked = await exportTo('invalid.ndjson');
+    it('rejects a path that would leave the restore root', async () => {
+      const text = encodeBackup(
+        { createdAt: '2026-12-18T00:00:00.000Z', omcVersion: '0.0.0', projectId: 'p' },
+        [{ path: '../escape.txt', mode: 0o644, data: Buffer.from('x') }],
+      ).text;
 
-    expect(masked.code).toBe(1);
-    expect(errored.join('\n')).toMatch(/--include-secrets/);
-  });
-
-  it('splits a file larger than one part into parts that restore to the same bytes', async () => {
-    const big = randomBytes(PART_BYTES + 10);
-    write(join(omcRoot, 'big.bin'), big);
-
-    const { code, file } = await exportTo('big.ndjson');
-
-    expect(code).toBe(0);
-    expect(decodeFiles(readFileSync(file, 'utf8')).get('big.bin')?.equals(big)).toBe(true);
+      expect(await backupVerifyCommand(writeArchive('escape.ndjson', text))).toBe(1);
+      expect(errored.join('\n')).toMatch(/record 1 has an unsafe path/);
+    });
   });
 });

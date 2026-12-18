@@ -5,10 +5,15 @@
  * and prints the results.
  */
 
-import { writeFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
-import { collectBackupFiles, encodeBackup, type BackupLocations } from '../../features/backup/index.js';
 import { getConfigPaths } from '../../config/loader.js';
+import {
+  collectBackupFiles,
+  encodeBackup,
+  parseBackup,
+  type BackupLocations,
+} from '../../features/backup/index.js';
 import { getRuntimePackageVersion } from '../../lib/version.js';
 import { getOmcRoot, getProjectIdentifier } from '../../lib/worktree-paths.js';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
@@ -63,6 +68,28 @@ export async function backupExportCommand(options: BackupExportOptions): Promise
     return 0;
   } catch (error) {
     console.error(`backup export failed: ${errorMessage(error)}`);
+    return 1;
+  }
+}
+
+export interface BackupVerifyOptions {
+  expectedSha256?: string;
+}
+
+/** `omc backup verify <file>`: checks the chain, the seal and every record hash; exit code 1 on any failure. */
+export async function backupVerifyCommand(file: string, options: BackupVerifyOptions = {}): Promise<number> {
+  try {
+    const parsed = parseBackup(readFileSync(resolve(file), 'utf8'));
+    const expected = options.expectedSha256?.toLowerCase();
+    if (expected !== undefined && expected !== parsed.archiveSha256) {
+      throw new Error(`archive_sha256 is ${parsed.archiveSha256}, not the expected value`);
+    }
+    console.log(`archive_sha256 ${parsed.archiveSha256}`);
+    console.log(`files ${parsed.files.length}`);
+    console.log('verified');
+    return 0;
+  } catch (error) {
+    console.error(`backup verify failed: ${errorMessage(error)}`);
     return 1;
   }
 }

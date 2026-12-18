@@ -54,7 +54,7 @@ import { jevStatusCommand } from './commands/jev-status.js';
 import { capabilitiesCheckCommand, capabilitiesLockCommand } from './commands/capabilities.js';
 import { sessionSearchCommand } from './commands/session-search.js';
 import { sessionFrictionReportCommand } from './commands/session-friction-report.js';
-import { backupExportCommand } from './commands/backup.js';
+import { backupExportCommand, backupVerifyCommand } from './commands/backup.js';
 import { qualityGatesListCommand } from './commands/quality-gates.js';
 import { teamCommand } from './commands/team.js';
 import { ralphthonCommand } from './commands/ralphthon.js';
@@ -1396,6 +1396,14 @@ Examples:
       includeLogs: options.includeLogs,
       includeSecrets: options.includeSecrets,
     }));
+  });
+
+backupCmd
+  .command('verify <file>')
+  .description('Check an archive: its chain, its seal and every record hash (exit 1 on any failure)')
+  .option('--expected-sha256 <hex>', 'Also require this archive_sha256')
+  .action(async (file, options) => {
+    process.exit(await backupVerifyCommand(file, { expectedSha256: options.expectedSha256 }));
   });
 
 // Headless AFK ralph launcher (factory AFK profile + declared verify commands).
