@@ -9,7 +9,14 @@ import { existsSync, readdirSync, readFileSync, statSync, type Stats } from 'nod
 import { join } from 'node:path';
 import { getOmcRoot } from '../lib/worktree-paths.js';
 import { ultragoalLedgerPath } from '../ultragoal/artifacts.js';
-import { WISH_EVIDENCE_MAX, WISH_TEXT_MAX, openWishes } from '../../scripts/lib/wishlist.mjs';
+import {
+  WISH_EVIDENCE_MAX,
+  WISH_TEXT_MAX,
+  captureWish,
+  listWishes,
+  openWishes,
+  setWishStatus,
+} from '../../scripts/lib/wishlist.mjs';
 
 export interface DreamOptions {
   cwd?: string;
@@ -48,6 +55,7 @@ export interface DreamPreview {
 }
 
 const OFF_NOTICE = 'omc dream is off: set OMC_DREAM=1 to run the dreaming lane';
+const WISHLIST_OFF_NOTICE = 'omc dream submit, promote, reject and defer keep proposals in the wish list: set OMC_WISHLIST=1';
 const DAY_MS = 24 * 60 * 60 * 1000;
 const DEFAULT_LIMIT = 20;
 /** A file counts as a refactor warning when it changed in at least this many of the commits read. */
@@ -57,6 +65,9 @@ const BLOCKER_MIN_ROWS = 2;
 const PLAN_MAX_AGE_DAYS = 30;
 /** Wishes made from proposals start with this prefix; they are not proposals again. */
 const DREAM_WISH_PREFIX = 'dream:';
+const PROPOSAL_ID_PATTERN = /^[0-9a-f]{12}$/;
+
+export type DreamDecision = 'submit' | 'promote' | 'reject' | 'defer';
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null;
@@ -186,6 +197,59 @@ export function collectDreamProposals(options: { cwd: string; limit: number; now
   }
 
   return proposals;
+}
+
+export interface DreamDecisionOptions extends DreamOptions {
+  limit?: number;
+}
+
+/**
+ * `omc dream submit|promote|reject|defer <id>`. A proposal is kept as an idea wish under `dream:<id>`; promote, reject and
+ * defer only change that wish. Nothing here runs the proposal: promote prints its text for the user.
+ */
+export function dreamDecisionCommand(
+  action: DreamDecision,
+  id: string,
+  options: DreamDecisionOptions = {},
+): DreamCommandResult {
+  const env = options.env ?? process.env;
+  if (env.OMC_DREAM !== '1') return { code: 1, stdout: OFF_NOTICE };
+  if (env.OMC_WISHLIST !== '1') return { code: 1, stdout: WISHLIST_OFF_NOTICE };
+  if (!PROPOSAL_ID_PATTERN.test(id)) return { code: 1, stdout: `No proposal named ${id}.` };
+
+  const cwd = options.cwd ?? process.cwd();
+  const omcRoot = getOmcRoot(cwd);
+  const wishKey = `${DREAM_WISH_PREFIX}${id}`;
+
+  if (action === 'submit') {
+    const found = collectDreamProposals({ cwd, limit: options.limit ?? DEFAULT_LIMIT, now: options.now ?? new Date() }).find(
+      (item) => item.id === id,
+    );
+    if (!found) return { code: 1, stdout: `No proposal named ${id} in this dry run; run omc dream dry-run first.` };
+    const result = captureWish(omcRoot, { wish_key: wishKey, kind: 'idea', text: found.text, evidence: found.evidence });
+    switch (result.status) {
+      case 'accepted':
+        return { code: 0, stdout: `Submitted ${id}: open in omc wish list.` };
+      case 'duplicate':
+        return { code: 0, stdout: `Updated ${id}: it was already on the wish list and is open again.` };
+      case 'wish_limit_turn':
+        return { code: 1, stdout: `Another wish was recorded in this turn; submit ${id} in a later turn.` };
+      case 'wish_list_full':
+        return { code: 1, stdout: 'The wish list is full; drop or finish an open wish before submitting more.' };
+    }
+  }
+
+  const wish = listWishes(omcRoot).find((record) => record.wish_key === wishKey);
+  if (!wish) return { code: 1, stdout: `${id} was not submitted; run omc dream submit ${id} first.` };
+  if (wish.status !== 'open') return { code: 1, stdout: `${id} is ${wish.status}; nothing changed.` };
+
+  if (action === 'defer') return { code: 0, stdout: `Deferred ${id}: it stays open in omc wish list.` };
+  if (action === 'reject') {
+    setWishStatus(omcRoot, wishKey, 'dropped');
+    return { code: 0, stdout: `Rejected ${id}.` };
+  }
+  setWishStatus(omcRoot, wishKey, 'done');
+  return { code: 0, stdout: `Promoted ${id}. Nothing was run. For you to act on:\n${wish.text}\n[${wish.evidence}]` };
 }
 
 /** `omc dream dry-run`: prints the proposals of the last `limit` commits and the .omc state. Writes nothing. */

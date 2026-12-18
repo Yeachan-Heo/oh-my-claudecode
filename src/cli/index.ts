@@ -1634,6 +1634,47 @@ dream
     process.exitCode = result.code;
   });
 
+dream
+  .command('submit <id>')
+  .description('Keep a dry-run proposal as an idea wish (needs OMC_WISHLIST=1); it runs nothing')
+  .option('--limit <n>', 'Commit window the proposal was read from (1-200)', integerOption(1, 200), 20)
+  .action(async (id: string, options) => {
+    const { dreamDecisionCommand } = await import('./dream.js');
+    const result = dreamDecisionCommand('submit', id, { limit: options.limit });
+    console.log(result.stdout);
+    process.exitCode = result.code;
+  });
+
+dream
+  .command('promote <id>')
+  .description('Mark a submitted proposal promoted and print it for you to act on; runs nothing')
+  .action(async (id: string) => {
+    const { dreamDecisionCommand } = await import('./dream.js');
+    const result = dreamDecisionCommand('promote', id);
+    console.log(result.stdout);
+    process.exitCode = result.code;
+  });
+
+dream
+  .command('reject <id>')
+  .description('Drop a submitted proposal')
+  .action(async (id: string) => {
+    const { dreamDecisionCommand } = await import('./dream.js');
+    const result = dreamDecisionCommand('reject', id);
+    console.log(result.stdout);
+    process.exitCode = result.code;
+  });
+
+dream
+  .command('defer <id>')
+  .description('Keep a submitted proposal open for later')
+  .action(async (id: string) => {
+    const { dreamDecisionCommand } = await import('./dream.js');
+    const result = dreamDecisionCommand('defer', id);
+    console.log(result.stdout);
+    process.exitCode = result.code;
+  });
+
 attention
   .command('reply <sessionId> <text...>')
   .description('Send a reply into the panel of a session that waits for you')
