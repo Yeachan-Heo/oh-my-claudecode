@@ -12,6 +12,8 @@ import { existsSync, readFileSync } from 'fs';
 import { join } from 'path';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
+import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
 import { z } from 'zod';
 import { getBuiltinSkill, parseSkillMcpServers } from '../features/builtin-skills/skills.js';
 import { redactTokens } from '../notifications/redact.js';
@@ -141,14 +143,23 @@ function childEnvironment(extra: Record<string, string> | undefined): Record<str
   return { ...env, ...extra };
 }
 
-async function startConnection(config: SkillMcpServerConfig): Promise<Client> {
-  if (config.type !== 'stdio') throw new Error('only stdio servers are started yet');
-  const client = new Client({ name: 'omc-skill-mcp', version: '1.0.0' });
-  const transport = new StdioClientTransport({
-    command: config.command,
-    args: config.args ?? [],
-    env: childEnvironment(config.env),
+/** The SDK transport of a server: a stdio child process, or a streamable HTTP endpoint (the sse type is read as http). */
+function createTransport(config: SkillMcpServerConfig): Transport {
+  if (config.type === 'stdio') {
+    return new StdioClientTransport({
+      command: config.command,
+      args: config.args ?? [],
+      env: childEnvironment(config.env),
+    });
+  }
+  return new StreamableHTTPClientTransport(new URL(config.url), {
+    requestInit: config.headers ? { headers: config.headers } : undefined,
   });
+}
+
+async function startConnection(config: SkillMcpServerConfig): Promise<Client> {
+  const client = new Client({ name: 'omc-skill-mcp', version: '1.0.0' });
+  const transport = createTransport(config);
   try {
     await client.connect(transport, { timeout: START_LIMIT_MS });
   } catch (error) {
