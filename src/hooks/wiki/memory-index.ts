@@ -13,15 +13,16 @@ import { createHash, randomBytes } from 'crypto';
 import { copyFileSync, existsSync, readFileSync, readdirSync, renameSync, rmSync, statSync } from 'fs';
 import { join } from 'path';
 import { getOmcRoot, getWorktreeProjectMemoryPath } from '../../lib/worktree-paths.js';
+import { getLegacyOmcDir } from '../../utils/paths.js';
 import { FtsUnavailableError, openFtsDatabase, type FtsDatabase } from '../../lib/fts-store.js';
 import { embedTexts, readEmbedConfig, type EmbedConfig } from '../../lib/embed-client.js';
 import { getNotepadPath, readNotepad } from '../notepad/index.js';
 import { loadProjectMemory } from '../project-memory/storage.js';
-import { getWikiDir, isPageFilename, readAllPages } from './storage.js';
+import { getWikiDir, isPageFilename, parseFrontmatter, readAllPages } from './storage.js';
 import type { WikiPage } from './types.js';
 
 /** Bump when the table layout changes; a stored index with another version is rebuilt. */
-export const MEMORY_INDEX_SCHEMA_VERSION = 1;
+export const MEMORY_INDEX_SCHEMA_VERSION = 2;
 
 /** BM25 column weights in the order of the memory_fts columns: title, aliases, tags, content. */
 const BM25_WEIGHTS = '8.0, 6.0, 4.0, 1.0';
@@ -60,13 +61,16 @@ const DEFAULT_ORIGIN_WEIGHTS: Record<MemoryOrigin, number> = {
 export type MemoryKind = 'wiki' | 'note' | 'directive' | 'notepad';
 export type MemoryMatchMode = 'any' | 'all' | 'phrase';
 export type MemoryOrigin = 'stated' | 'unknown' | 'inferred' | 'imported' | 'tool';
+/** `project` is this repository's memory; `global` is the read-only library shared by all projects. */
+export type MemoryScope = 'project' | 'global';
 
 export interface MemoryDoc {
   /** Row key, unique within the index. */
   key: string;
-  /** Public id: `wiki:<slug>`, `note:<timestamp>`, `directive:<timestamp>` or `notepad:main`. */
+  /** Public id: `wiki:<slug>`, `global:<slug>`, `note:<timestamp>`, `directive:<timestamp>` or `notepad:main`. */
   id: string;
   kind: MemoryKind;
+  scope: MemoryScope;
   title: string;
   aliases: string[];
   tags: string[];
@@ -111,6 +115,8 @@ export interface MemoryWikiOptions {
   category?: string;
   /** Kinds to search; wiki pages only when omitted. */
   kinds?: MemoryKind[];
+  /** Scopes to search; read from OMC_MEMORY_SCOPE when omitted. */
+  scopes?: MemoryScope[];
   limit: number;
 }
 
@@ -181,6 +187,26 @@ export function memoryIndexEnabled(): boolean {
   return process.env.OMC_MEMORY_INDEX === '1';
 }
 
+/**
+ * Scopes searched, from OMC_MEMORY_SCOPE: `project` (default), `global`, or
+ * `project-tagged` (the project plus the global library). An unknown value warns
+ * once and falls back to `project`.
+ */
+export function memoryScopes(): MemoryScope[] {
+  const raw = process.env.OMC_MEMORY_SCOPE?.trim();
+  if (!raw || raw === 'project') return ['project'];
+  if (raw === 'global') return ['global'];
+  if (raw === 'project-tagged') return ['project', 'global'];
+  warnOnce('scope', `[omc] ignoring OMC_MEMORY_SCOPE=${raw}: use project, global or project-tagged`);
+  return ['project'];
+}
+
+/** The read-only global library: `$OMC_HOME/global-memory/wiki`, or `~/.omc/global-memory/wiki` without OMC_HOME. */
+export function globalWikiDir(): string {
+  const home = process.env.OMC_HOME?.trim() || getLegacyOmcDir();
+  return join(home, 'global-memory', 'wiki');
+}
+
 /** Path of the derived database for a project root. */
 export function memoryIndexPath(root: string): string {
   return join(getOmcRoot(root), 'state', 'index', 'memory.db');
@@ -227,15 +253,17 @@ function frontmatterLineCount(text: string): number {
   return block[0].split('\n').length - 1;
 }
 
-function wikiDoc(dir: string, page: WikiPage): MemoryDoc {
+function wikiDoc(dir: string, page: WikiPage, scope: MemoryScope): MemoryDoc {
   const slug = page.filename.replace(/\.md$/, '');
   const path = join(dir, page.filename);
   const bytes = readFileSync(path);
   const fm = page.frontmatter;
+  const id = `${scope === 'global' ? 'global' : 'wiki'}:${slug}`;
   return {
-    key: `wiki:${slug}`,
-    id: `wiki:${slug}`,
+    key: id,
+    id,
     kind: 'wiki',
+    scope,
     title: fm.title,
     aliases: fm.aliases ?? [],
     tags: fm.tags,
@@ -258,6 +286,7 @@ function notepadDoc(root: string): MemoryDoc[] {
     key: 'notepad:main',
     id: 'notepad:main',
     kind: 'notepad',
+    scope: 'project',
     title: 'Notepad',
     aliases: [],
     tags: [],
@@ -283,6 +312,7 @@ async function projectMemoryDocs(root: string): Promise<MemoryDoc[]> {
       key: `note:${note.timestamp}:${index}`,
       id: `note:${note.timestamp}`,
       kind: 'note',
+      scope: 'project',
       title: note.category,
       aliases: [],
       tags: [note.category],
@@ -301,6 +331,7 @@ async function projectMemoryDocs(root: string): Promise<MemoryDoc[]> {
       key: `directive:${directive.timestamp}:${index}`,
       id: `directive:${directive.timestamp}`,
       kind: 'directive',
+      scope: 'project',
       title: directive.directive,
       aliases: [],
       tags: [],
@@ -320,17 +351,33 @@ async function projectMemoryDocs(root: string): Promise<MemoryDoc[]> {
 /** Every document the index holds for a project root. */
 export async function collectMemoryDocs(root: string): Promise<MemoryDoc[]> {
   const wikiDir = getWikiDir(root);
-  const wiki = readAllPages(root).map(page => wikiDoc(wikiDir, page));
-  return [...wiki, ...(await projectMemoryDocs(root)), ...notepadDoc(root)];
+  const wiki = readAllPages(root).map(page => wikiDoc(wikiDir, page, 'project'));
+  return [...wiki, ...globalWikiDocs(), ...(await projectMemoryDocs(root)), ...notepadDoc(root)];
 }
 
-/** Files whose change makes the index stale. */
+/** The pages of the global library; none when the directory does not exist. */
+function globalWikiDocs(): MemoryDoc[] {
+  const dir = globalWikiDir();
+  if (!existsSync(dir)) return [];
+  return readdirSync(dir).filter(isPageFilename).flatMap((filename) => {
+    const parsed = parseFrontmatter(readFileSync(join(dir, filename), 'utf-8'));
+    return parsed ? [wikiDoc(dir, { filename, ...parsed }, 'global')] : [];
+  });
+}
+
+/** Page files of a wiki directory, as paths; none when the directory does not exist. */
+function pageFilesIn(dir: string): string[] {
+  return existsSync(dir) ? readdirSync(dir).filter(isPageFilename).map(name => join(dir, name)) : [];
+}
+
+/** Files whose change makes the index stale: both wiki directories, the project memory and the notepad. */
 function sourceFiles(root: string): string[] {
-  const wikiDir = getWikiDir(root);
-  const wikiFiles = existsSync(wikiDir)
-    ? readdirSync(wikiDir).filter(isPageFilename).map(name => join(wikiDir, name))
-    : [];
-  return [...wikiFiles, getWorktreeProjectMemoryPath(root), getNotepadPath(root)].filter(file => existsSync(file));
+  return [
+    ...pageFilesIn(getWikiDir(root)),
+    ...pageFilesIn(globalWikiDir()),
+    getWorktreeProjectMemoryPath(root),
+    getNotepadPath(root),
+  ].filter(file => existsSync(file));
 }
 
 /** Count of source files and newest mtime, so both removals and edits change it. */
@@ -389,7 +436,7 @@ function textOf(doc: MemoryDoc): string {
 
 const SCHEMA_STATEMENTS = [
   `CREATE TABLE IF NOT EXISTS documents (
-     key TEXT PRIMARY KEY, id TEXT NOT NULL, kind TEXT NOT NULL, title TEXT NOT NULL,
+     key TEXT PRIMARY KEY, id TEXT NOT NULL, kind TEXT NOT NULL, scope TEXT NOT NULL, title TEXT NOT NULL,
      aliases TEXT NOT NULL, tags TEXT NOT NULL, content TEXT NOT NULL,
      category TEXT, confidence TEXT, origin TEXT NOT NULL, sha256 TEXT NOT NULL,
      text_sha256 TEXT NOT NULL, path TEXT NOT NULL, line_start INTEGER NOT NULL, updated_at REAL NOT NULL
@@ -436,8 +483,8 @@ function setMeta(db: FtsDatabase['db'], key: string, value: string): void {
 
 function insertDocs(db: FtsDatabase['db'], docs: MemoryDoc[]): void {
   const insertDoc = db.prepare(`INSERT INTO documents
-    (key, id, kind, title, aliases, tags, content, category, confidence, origin, sha256, text_sha256, path, line_start, updated_at)
-    VALUES (@key, @id, @kind, @title, @aliases, @tags, @content, @category, @confidence, @origin, @sha256, @textSha256, @path, @lineStart, @updatedAt)`);
+    (key, id, kind, scope, title, aliases, tags, content, category, confidence, origin, sha256, text_sha256, path, line_start, updated_at)
+    VALUES (@key, @id, @kind, @scope, @title, @aliases, @tags, @content, @category, @confidence, @origin, @sha256, @textSha256, @path, @lineStart, @updatedAt)`);
   const insertFts = db.prepare(
     'INSERT INTO memory_fts (title, aliases, tags, content, doc_key) VALUES (?, ?, ?, ?, ?)',
   );
@@ -447,6 +494,7 @@ function insertDocs(db: FtsDatabase['db'], docs: MemoryDoc[]): void {
         key: doc.key,
         id: doc.id,
         kind: doc.kind,
+        scope: doc.scope,
         title: doc.title,
         aliases: JSON.stringify(doc.aliases),
         tags: JSON.stringify(doc.tags),
@@ -599,6 +647,7 @@ interface DocumentRow {
   key: string;
   id: string;
   kind: MemoryKind;
+  scope: MemoryScope;
   title: string;
   aliases: string;
   tags: string;
@@ -617,6 +666,7 @@ function docFromRow(row: DocumentRow): MemoryDoc {
     key: row.key,
     id: row.id,
     kind: row.kind,
+    scope: row.scope,
     title: row.title,
     aliases: JSON.parse(row.aliases) as string[],
     tags: JSON.parse(row.tags) as string[],
@@ -772,12 +822,13 @@ function vectorsFor(
   model: string,
   query: Float32Array,
   kinds: MemoryKind[],
+  scopes: MemoryScope[],
 ): Map<string, { cos: number; vector: Float32Array }> {
   const rows = db.prepare(`
     SELECT d.key AS key, v.vec AS vec
     FROM documents d JOIN vectors v ON v.text_sha256 = d.text_sha256 AND v.model = ?
-    WHERE d.kind IN (${kinds.map(() => '?').join(', ')})
-  `).all(model, ...kinds) as Array<{ key: string; vec: Buffer }>;
+    WHERE d.kind IN (${kinds.map(() => '?').join(', ')}) AND d.scope IN (${scopes.map(() => '?').join(', ')})
+  `).all(model, ...kinds, ...scopes) as Array<{ key: string; vec: Buffer }>;
   const result = new Map<string, { cos: number; vector: Float32Array }>();
   for (const row of rows) {
     const vector = decodeVector(row.vec);
@@ -814,16 +865,19 @@ export async function searchMemoryWiki(
     const query = await embedQuery(store.db, queryText);
 
     const kinds: MemoryKind[] = options.kinds && options.kinds.length > 0 ? options.kinds : ['wiki'];
+    const scopes = options.scopes ?? memoryScopes();
     const rows = match === null ? [] : store.db.prepare(`
       SELECT d.*, -bm25(memory_fts, ${BM25_WEIGHTS}) AS relevance
       FROM memory_fts JOIN documents d ON d.key = memory_fts.doc_key
-      WHERE memory_fts MATCH ? AND d.kind IN (${kinds.map(() => '?').join(', ')})
+      WHERE memory_fts MATCH ?
+        AND d.kind IN (${kinds.map(() => '?').join(', ')})
+        AND d.scope IN (${scopes.map(() => '?').join(', ')})
       ORDER BY relevance DESC
       LIMIT ?
-    `).all(match, ...kinds, poolSize) as Array<DocumentRow & { relevance: number }>;
+    `).all(match, ...kinds, ...scopes, poolSize) as Array<DocumentRow & { relevance: number }>;
 
     const vectors = query.vector && query.model
-      ? vectorsFor(store.db, query.model, query.vector, kinds)
+      ? vectorsFor(store.db, query.model, query.vector, kinds, scopes)
       : null;
     const relevanceByKey = new Map<string, { doc: MemoryDoc; relevance: number }>();
     if (vectors === null) {

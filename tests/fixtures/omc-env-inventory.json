@@ -358,6 +358,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_MEMORY_SCOPE",
+      "class": "public"
+    },
+    {
       "name": "OMC_MEMORY_WEIGHT_IMPORTED",
       "class": "public"
     },

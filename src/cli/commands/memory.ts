@@ -30,6 +30,7 @@ export async function memoryStatusCommand(root: string, logger: LoggerLike = con
   logger.log(`OMC_MEMORY_INDEX: ${memoryIndexEnabled() ? 'on' : 'off'}`);
   logger.log(`index: ${dbPath} (${existsSync(dbPath) ? 'present' : 'absent'})`);
   logger.log(`searched root: ${root}`);
+  logger.log(`scope: ${process.env.OMC_MEMORY_SCOPE?.trim() || 'project'}`);
   logger.log(`vectors: ${vectors.state === 'off' ? 'off'
     : vectors.state === 'paused' ? `paused (stored ${vectors.model}, configured ${vectors.configuredModel})`
       : vectors.state === 'empty' ? `empty (configured ${vectors.configuredModel})`
