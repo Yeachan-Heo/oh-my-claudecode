@@ -51,6 +51,7 @@
     "./skills/hillclimb/",
     "./skills/how/",
     "./skills/hud/",
+    "./skills/import-session/",
     "./skills/in-your-own-words/",
     "./skills/intent/",
     "./skills/interrogate/",

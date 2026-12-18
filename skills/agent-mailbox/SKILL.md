@@ -1,6 +1,6 @@
 ---
 name: agent-mailbox
-description: Give the agent its own mailbox. Set up himalaya, the email channel source with sender checks, and replies in the sender's thread. Manual: run it to set up or check the mailbox.
+description: Give the agent its own mailbox. Set up himalaya, the email channel source with sender checks, and replies in the sender's thread. Manual, run it to set up or check the mailbox.
 disable-model-invocation: true
 argument-hint: "[setup | check]"
 ---
