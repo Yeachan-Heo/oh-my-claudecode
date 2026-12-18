@@ -11,3 +11,6 @@ export interface ProviderArgsOptions {
 }
 
 export function buildProviderArgs(provider: string, prompt: string, options?: ProviderArgsOptions): string[];
+
+/** The environment a provider CLI runs with: the caller's environment without the Claude session markers. */
+export function buildProviderEnv(provider: string, env?: NodeJS.ProcessEnv): Record<string, string | undefined>;
