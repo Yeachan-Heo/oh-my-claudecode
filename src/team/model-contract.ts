@@ -511,6 +511,17 @@ export function resolveContainerRuntimeBinary(runtime: ContainerRuntime): string
   }
 }
 
+/** The image must already be present: a missing image fails the launch instead of pulling one. */
+function assertContainerImageAvailable(runtimePath: string, image: string): void {
+  const result = spawnSync(runtimePath, ['image', 'inspect', image], {
+    stdio: 'ignore',
+    timeout: 30_000,
+  });
+  if (result.error || result.status !== 0) {
+    throw new Error(`team_container_unavailable: image ${image} is not available locally`);
+  }
+}
+
 function resolveGitCommonDir(cwd: string): string | undefined {
   const result = spawnSync('git', ['rev-parse', '--git-common-dir'], {
     cwd,
@@ -547,6 +558,7 @@ function buildContainerWorkerLaunchDescriptor(
     throw new Error('team_container_unavailable: container workers need POSIX user and group ids');
   }
   const binary = resolveContainerRuntimeBinary(runtime);
+  assertContainerImageAvailable(binary, containerConfig.image);
   const gitCommonDir = resolveGitCommonDir(config.cwd);
   const args = buildContainerRunArgv({
     name,
