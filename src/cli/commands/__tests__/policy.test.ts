@@ -16,8 +16,22 @@ function writePolicy(text: string): void {
   writeFileSync(join(root, '.omc', 'policy.jsonc'), text);
 }
 
+function writeRepoFile(relPath: string, content: unknown): void {
+  mkdirSync(join(root, relPath, '..'), { recursive: true });
+  writeFileSync(join(root, relPath), JSON.stringify(content));
+}
+
 function check(json = false): number {
-  return policyCheckCommand({ cwd: root, json });
+  // The evidence paths point into the temporary root, so the real home and managed directories are never read.
+  return policyCheckCommand({
+    cwd: root,
+    json,
+    evidence: {
+      claudeConfigDir: join(root, 'claude'),
+      managedRoot: join(root, 'managed'),
+      claudeJsonPath: join(root, '.claude.json'),
+    },
+  });
 }
 
 beforeEach(() => {
@@ -59,6 +73,29 @@ describe('omc policy check, policy file', () => {
 
   it('exits 2 when there is no policy file', () => {
     expect(check()).toBe(2);
+  });
+});
+
+describe('omc policy check, configuration evidence', () => {
+  it('exits 1 with the MCP denial and its fix hint when a denied server is in .mcp.json', () => {
+    writePolicy('{ "mcp": { "servers": { "deny": ["untrusted"] } } }');
+    writeRepoFile('.mcp.json', { mcpServers: { untrusted: { command: 'run-untrusted' } } });
+    expect(check(true)).toBe(1);
+    const report = JSON.parse(logged.join('\n'));
+    expect(report.findings).toEqual([
+      expect.objectContaining({
+        checkId: 'policy/mcp-denied-server',
+        ocPath: expect.stringContaining('mcpServers.untrusted'),
+        fixHint: expect.any(String),
+      }),
+    ]);
+    expect(report.findings[0].fixHint).not.toBe('');
+  });
+
+  it('exits 0 for the same policy when no denied server is configured', () => {
+    writePolicy('{ "mcp": { "servers": { "deny": ["untrusted"] } } }');
+    writeRepoFile('.mcp.json', { mcpServers: { docs: { command: 'docs' } } });
+    expect(check()).toBe(0);
   });
 });
 
