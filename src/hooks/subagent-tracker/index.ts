@@ -27,6 +27,8 @@ import { dirname, join } from "path";
 import { getOmcRoot, resolveSessionStatePaths } from '../../lib/worktree-paths.js';
 import { resolveSessionId } from '../../lib/session-id.js';
 import { withFileLockSync, lockPathFor } from '../../lib/file-lock.js';
+// @ts-expect-error Hook runtime source is intentionally JavaScript-only.
+import { releaseOwnerClaims } from '../../../scripts/lib/file-edit-claims.mjs';
 import { recordAgentStart, recordAgentStop, type AgentStopReplayMetadata } from './session-replay.js';
 import { recordMissionAgentStart, recordMissionAgentStop } from '../../hud/mission-board.js';
 import {
@@ -992,6 +994,13 @@ export function processSubagentStop(
   // smaller of its own limit and what is left of this budget.
   const preLockDeadline = now() + SUBAGENT_STOP_PRE_LOCK_BUDGET_MS;
   const sessionId = resolveSessionId({ context: 'hook', hookPayload: input });
+  // The file edit claims of a stopped agent end with it (OMC_FILE_LOCKS=1). Best-effort: a claim left behind
+  // is taken over by the next writer once its owner stops running.
+  if (input.agent_id) {
+    try {
+      releaseOwnerClaims({ stateDir: join(getOmcRoot(input.cwd), 'state'), agentId: input.agent_id, sessionId: sessionId ?? '' });
+    } catch { /* the lease ends the claim */ }
+  }
   const writePath = resolveWritePath(input.cwd, sessionId);
   ensureParentDir(writePath);
   const lockPath = lockPathFor(writePath);
