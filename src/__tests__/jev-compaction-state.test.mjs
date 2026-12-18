@@ -941,6 +941,76 @@ describe('jev-compaction-state: the owner\'s prohibitions come back after a comp
   });
 });
 
+describe('jev-compaction-state: the Jev checkpoint restored after a compaction (OMC_JEV_CHECKPOINT=active)', () => {
+  const checkpointOf = (sid, created, extra = {}) => ({
+    created_at: created,
+    session_id: sid,
+    trigger: 'jev',
+    active_modes: {},
+    todo_summary: { pending: 0, in_progress: 0, completed: 0 },
+    wisdom_exported: false,
+    background_jobs: { active: [], recent: [], stats: null },
+    current_work: { last_user_message: 'fix the parser', last_tool_call: { tool: 'Edit', where: '/work/app/parser.ts' }, recent_files: ['/work/app/parser.ts'] },
+    ...extra,
+  });
+  const jevFiles = (dir) => readdirSync(join(dir, 'jev')).filter((n) => /^checkpoint-jev-.+\.json$/.test(n));
+  const writeCheckpoint = (dir, cp) => {
+    mkdirSync(join(dir, 'jev'), { recursive: true });
+    writeFileSync(join(dir, 'jev', `checkpoint-jev-${cp.created_at.replace(/[:.]/g, '-')}.json`), JSON.stringify(cp));
+  };
+
+  it('moves the checkpoint of the session into the omc state and puts its current work in the context, once', () => {
+    const { dir, env: base, sid, spool } = setup();
+    const env = { ...base, OMC_JEV_CHECKPOINT: 'active' };
+    const omcRoot = join(dir, 'omc');
+    mkdirSync(omcRoot, { recursive: true });
+    const created = new Date().toISOString();
+    writeCheckpoint(dir, checkpointOf(sid, created));
+    spoolRecord(spool, sid, { result: 'jev', window: 1_000_000 });
+    const out = afterSessionStart({ session_id: sid, source: 'compact' }, { omcRoot }, env);
+    expect(out.context).toContain('Current work at compaction time:');
+    expect(out.context).toContain('- Last user request: fix the parser');
+    expect(out.context).toContain('- Last action: Edit (/work/app/parser.ts)');
+    expect(out.context).toContain('- Recent files: /work/app/parser.ts');
+    expect(jevFiles(dir)).toEqual([]);
+    expect(readdirSync(join(omcRoot, 'state', 'checkpoints'))).toEqual([`checkpoint-${created.replace(/[:.]/g, '-')}.json`]);
+    spoolRecord(spool, sid, { result: 'jev', window: 1_000_000 });
+    expect(afterSessionStart({ session_id: sid, source: 'compact' }, { omcRoot }, env)).toEqual({});
+  });
+
+  it('restores nothing with the switch off: the checkpoint stays where the module wrote it', () => {
+    const { dir, env, sid, spool } = setup();
+    writeCheckpoint(dir, checkpointOf(sid, new Date().toISOString()));
+    spoolRecord(spool, sid, { result: 'jev', window: 1_000_000 });
+    const omcRoot = join(dir, 'omc');
+    mkdirSync(omcRoot, { recursive: true });
+    expect(afterSessionStart({ session_id: sid, source: 'compact' }, { omcRoot }, env)).toEqual({});
+    expect(jevFiles(dir)).toHaveLength(1);
+  });
+
+  it('leaves the checkpoint of another session alone', () => {
+    const { dir, env: base, sid, spool } = setup();
+    const env = { ...base, OMC_JEV_CHECKPOINT: 'active' };
+    writeCheckpoint(dir, checkpointOf('other-session', new Date().toISOString()));
+    spoolRecord(spool, sid, { result: 'jev', window: 1_000_000 });
+    const omcRoot = join(dir, 'omc');
+    mkdirSync(omcRoot, { recursive: true });
+    expect(afterSessionStart({ session_id: sid, source: 'compact' }, { omcRoot }, env)).toEqual({});
+    expect(jevFiles(dir)).toHaveLength(1);
+  });
+
+  it('removes a checkpoint older than a day and restores nothing from it', () => {
+    const { dir, env: base, sid, spool } = setup();
+    const env = { ...base, OMC_JEV_CHECKPOINT: 'active' };
+    writeCheckpoint(dir, checkpointOf(sid, new Date(Date.now() - 25 * 3600_000).toISOString()));
+    spoolRecord(spool, sid, { result: 'jev', window: 1_000_000 });
+    const omcRoot = join(dir, 'omc');
+    mkdirSync(omcRoot, { recursive: true });
+    expect(afterSessionStart({ session_id: sid, source: 'compact' }, { omcRoot }, env)).toEqual({});
+    expect(jevFiles(dir)).toEqual([]);
+  });
+});
+
 describe('jev-compaction-state: the task list of OMC_TASK_LIST goes to the registry', () => {
   const LIST = 'mcp__plugin_oh-my-claudecode_t__task_list';
   const registryLines = (path) => (existsSync(path) ? readFileSync(path, 'utf8').trim().split('\n').map((line) => JSON.parse(line)) : []);
