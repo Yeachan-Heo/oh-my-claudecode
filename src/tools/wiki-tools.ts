@@ -38,12 +38,12 @@ import {
 } from '../hooks/wiki/lifecycle.js';
 import { historyEnabled } from '../hooks/wiki/history.js';
 import {
+  formatPageHistory,
   listPageVersions,
   pagesAt,
   readPastPage,
   type WikiPastRead,
   type WikiTimeOptions,
-  type WikiVersionInfo,
 } from '../hooks/wiki/past-time.js';
 import type { WikiCategory, WikiIngestResult, WikiPage, WikiRelationInput } from '../hooks/wiki/types.js';
 import { basename } from 'node:path';
@@ -943,20 +943,6 @@ const wikiTimeSchema = {
   asOf: z.string().max(40).optional().describe('World time (ISO): read the versions that hold at this instant'),
 };
 
-function formatHistory(filename: string, versions: WikiVersionInfo[]): string {
-  const lines = [...versions].reverse().map(version => {
-    if (version.folded) {
-      return `- revisions ${version.folded.from}-${version.folded.to} folded out of the history: recorded ${version.recordedAt}, replaced ${version.supersededAt}`;
-    }
-    if (version.current) {
-      return `- revision ${version.revision} (current) recorded ${version.recordedAt}, sha256 ${version.sha256}`;
-    }
-    const request = version.requestId ? ` (request ${version.requestId})` : '';
-    return `- revision ${version.revision} recorded ${version.recordedAt}, replaced ${version.supersededAt} by ${version.op}${request}, sha256 ${version.sha256}`;
-  });
-  return `## History of ${filename}\n${lines.join('\n')}`;
-}
-
 /** wiki_history: the stored versions of a page. Registered only with OMC_WIKI_HISTORY=1. */
 export const wikiHistoryTool: ToolDefinition<{
   page: z.ZodString;
@@ -991,7 +977,7 @@ export const wikiHistoryTool: ToolDefinition<{
           isError: true,
         };
       }
-      return { content: [{ type: 'text' as const, text: formatHistory(filename, versions) }] };
+      return { content: [{ type: 'text' as const, text: formatPageHistory(filename, versions) }] };
     } catch (error) {
       return {
         content: [{

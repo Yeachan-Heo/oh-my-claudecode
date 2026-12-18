@@ -68,7 +68,7 @@ Duplicates are the main reason graphs give confidently wrong answers. Run this a
 
 1. `wiki_merge` with `op: "propose"` lists pairs that share a tag and a name key (same name, an alias equal to a name, or a short alias that is a subsequence of a name), with shared neighbours as evidence. Each pair has evidence and a confidence.
 2. Show the user the pairs with their evidence. Never apply a pair the user did not approve.
-3. `wiki_merge` with `op: "apply"` refuses without an approved pair and without `OMC_WIKI_HISTORY=1`. The merge itself is not available in this build: tell the user the pair is approved and merge it by hand, then log the merge in `log.md`.
+3. `wiki_merge` with `op: "apply"` refuses without an approved pair and without `OMC_WIKI_HISTORY=1`. With the switch on, it merges each approved pair: the first page stays, the second is archived, and the receipt can be undone with `wiki_lifecycle` `undo`. Report the receipt id to the user.
 
 ## 6. Graph queries
 

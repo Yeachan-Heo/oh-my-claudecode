@@ -58,6 +58,7 @@ import { memoryDirectivesListCommand, memoryDirectivesRemoveCommand } from './co
 import { resolveProjectMemoryRoot } from '../hooks/project-memory/root.js';
 import {
   memoryDiagnoseCommand,
+  memoryHistoryCommand,
   memoryForgetCommand,
   memoryIndexCommand,
   memoryResetCommand,
@@ -1324,6 +1325,20 @@ memoryCmd
   .description('Check whether the memory index can run (better-sqlite3, FTS5, vectors)')
   .action(async () => {
     const exitCode = await memoryDiagnoseCommand(resolveProjectMemoryRoot(process.cwd()));
+    if (exitCode !== 0) process.exit(exitCode);
+  });
+
+memoryCmd
+  .command('history <slug>')
+  .description('Show the stored versions of a wiki page, or the version that answers a time (needs OMC_WIKI_HISTORY=1)')
+  .option('--as-of <time>', 'World time (ISO): the version that holds at this instant')
+  .option('--known-as-of <time>', 'Record time (ISO): the version recorded at or before this instant')
+  .action(async (slug: string, options) => {
+    const exitCode = await memoryHistoryCommand(
+      resolveProjectMemoryRoot(process.cwd()),
+      slug,
+      { asOf: options.asOf, knownAsOf: options.knownAsOf },
+    );
     if (exitCode !== 0) process.exit(exitCode);
   });
 

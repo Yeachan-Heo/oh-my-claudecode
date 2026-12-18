@@ -210,7 +210,9 @@ export type WikiLintIssueType =
   | 'relation-invalid'
   | 'relation-dead'
   | 'alias-shared'
-  | 'relation-vocab-drift';
+  | 'relation-vocab-drift'
+  | 'superseded-link'
+  | 'validity-expired';
 
 /** A single lint issue. */
 export interface WikiLintIssue {

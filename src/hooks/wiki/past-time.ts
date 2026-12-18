@@ -225,3 +225,18 @@ export function pagesAt(root: string, options: WikiTimeOptions): WikiPage[] {
   }
   return pages;
 }
+
+/** The stored versions of a page, newest first, as wiki_history and `omc memory history` print them. */
+export function formatPageHistory(filename: string, versions: WikiVersionInfo[]): string {
+  const lines = [...versions].reverse().map(version => {
+    if (version.folded) {
+      return `- revisions ${version.folded.from}-${version.folded.to} folded out of the history: recorded ${version.recordedAt}, replaced ${version.supersededAt}`;
+    }
+    if (version.current) {
+      return `- revision ${version.revision} (current) recorded ${version.recordedAt}, sha256 ${version.sha256}`;
+    }
+    const request = version.requestId ? ` (request ${version.requestId})` : '';
+    return `- revision ${version.revision} recorded ${version.recordedAt}, replaced ${version.supersededAt} by ${version.op}${request}, sha256 ${version.sha256}`;
+  });
+  return `## History of ${filename}\n${lines.join('\n')}`;
+}
