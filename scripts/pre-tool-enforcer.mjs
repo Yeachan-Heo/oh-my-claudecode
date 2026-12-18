@@ -35,6 +35,7 @@ import { denialMarker, denialStateFileName, isDenialSwitchOn, registerDenial } f
 import { JEV_POINTS } from './lib/jev-points.mjs';
 import { loadContextText } from './lib/context-text-loader.mjs';
 import { generatedFileMarker } from './lib/generated-file-guard.mjs';
+import { hookIntegrityMode } from './lib/hook-integrity.mjs';
 import { absoluteWriteTargets, bashWriteRels, isGuardedSource, isTddSkill, isTddStatePath, readTddRules, readTddState, recordTddFields, relativeWritePath, TDD_STATE_FILE, TDD_STATE_NAME, tddGuardMode, tddModelOn, tddStateOn, tddWriteRefusal } from './lib/tdd-guard.mjs';
 
 // Inlined from src/config/models.ts — avoids a dist/ import so the hook works
@@ -3180,6 +3181,28 @@ function evaluateGeneratedFileGuard(toolName, data, directory) {
   } catch { return null; }
 }
 
+// Hook integrity (OMC_HOOK_INTEGRITY=warn|enforce): the baseline directory <omcRoot>/hook-integrity is written by the hooks and by
+// omc hook-integrity only. A write tool call, or a Bash command, whose target lies in that directory is refused. Fail-open: an error
+// gives no refusal.
+function evaluateHookIntegrityGuard(toolName, data, directory, omcRoot) {
+  if (!hookIntegrityMode(process.env) || (toolName !== 'Bash' && !PLAN_WRITE_TOOLS.has(toolName))) return null;
+  try {
+    const cwd = typeof data?.cwd === 'string' && data.cwd !== '' ? data.cwd : directory;
+    const baselineDir = join(omcRoot, 'hook-integrity');
+    const inside = absoluteWriteTargets(toolName, data, cwd).some((path) => path === baselineDir || path.startsWith(baselineDir + sep));
+    if (!inside) return null;
+    return {
+      hookSpecificOutput: {
+        hookEventName: 'PreToolUse',
+        permissionDecision: 'deny',
+        permissionDecisionReason: 'hook-integrity: the baseline under the OMC state directory is written by the hooks and omc hook-integrity only.',
+      },
+    };
+  } catch {
+    return null;
+  }
+}
+
 // Opt-in TDD guard (OMC_TDD_GUARD, lib/tdd-guard.mjs). The tdd skill arms it for the session; then a write to a guarded source
 // file is refused until the test step the mode needs is recorded by the PostToolUse hooks. Only the state is read here.
 // Fail-open: an error gives no refusal.
@@ -3333,6 +3356,14 @@ async function main() {
     if (generatedFileDeny) {
       generatedFileDeny.hookSpecificOutput.permissionDecisionReason = denialReasonWithCounter('generated-file', generatedFileDeny.hookSpecificOutput.permissionDecisionReason, data, stateDir);
       emitPreToolUseOutput(generatedFileDeny, data);
+      return;
+    }
+
+    // Hook integrity (OMC_HOOK_INTEGRITY=warn|enforce): the baseline directory is not written by the model.
+    const integrityDeny = evaluateHookIntegrityGuard(toolName, data, directory, omcRoot);
+    if (integrityDeny) {
+      integrityDeny.hookSpecificOutput.permissionDecisionReason = denialReasonWithCounter('hook-integrity', integrityDeny.hookSpecificOutput.permissionDecisionReason, data, stateDir);
+      emitPreToolUseOutput(integrityDeny, data);
       return;
     }
 
