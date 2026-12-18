@@ -377,3 +377,30 @@ export async function addMediaFile({ omcRoot, sessionId, filePath, deps = {} }) 
     : { ok: true, published: 0 };
   return { recognized: true, rec, created, entry, policy };
 }
+
+const HANDLE = /^media:([0-9a-f]{8})$/;
+
+/**
+ * The recall of one handle (media:<8 hex>) that this session issued: the file it names, its current version, or every
+ * version with includeHistory. A handle that matches no file, or more than one, is refused.
+ */
+export function recallMedia({ dir, handle, includeHistory = false }) {
+  const match = HANDLE.exec(handle);
+  if (!match) return { ok: false, error: 'handle must be media:<8 lowercase hex characters>' };
+  const entries = readMediaEntries(dir);
+  const named = entries.filter((entry) => entry.kind === 'metadata' && entry.sha256.startsWith(match[1]));
+  const fileIds = [...new Set(named.map((entry) => entry.fileId))];
+  if (fileIds.length === 0) return { ok: false, error: 'no media with this handle in this session' };
+  if (fileIds.length > 1) return { ok: false, error: 'handle matches more than one file in this session' };
+
+  const fileEntries = entries.filter((entry) => entry.fileId === fileIds[0]).sort((a, b) => a.seq - b.seq);
+  const current = fileEntries.at(-1).fileVersionId;
+  const selected = includeHistory ? fileEntries : fileEntries.filter((entry) => entry.fileVersionId === current);
+  const lines = [];
+  for (const versionId of [...new Set(selected.map((entry) => entry.fileVersionId))]) {
+    const version = selected.filter((entry) => entry.fileVersionId === versionId);
+    lines.push(`## ${version[0].name} media:${version[0].sha256.slice(0, 8)} ${versionId === current ? 'current' : 'earlier'}`);
+    for (const entry of version) lines.push(`${entry.kind} [${entry.coverage}] ${entry.text}`);
+  }
+  return { ok: true, text: lines.join('\n') };
+}
