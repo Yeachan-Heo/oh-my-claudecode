@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { recordChannelStreamRow } from '../../../scripts/lib/progress-draft.mjs';
-import { ChannelStream, createDaemonChannelStream } from '../channel-stream.js';
+import { ChannelStream, createDaemonChannelStream, typingIntervalMs } from '../channel-stream.js';
 import { telegramDestination, type HttpRequest, type HttpResponse } from '../channel-transports.js';
 
 const SAVED: Record<string, string | undefined> = {};
@@ -164,5 +164,63 @@ describe('channel stream switch', () => {
     await stream.tick(0);
     expect(calls).toHaveLength(0);
     expect(existsSync(pointerPath('s6'))).toBe(false);
+  });
+});
+
+describe('channel stream typing indicator over Telegram', () => {
+  const typingCalls = () => calls.filter((call) => call.method === 'sendChatAction');
+
+  /** A stream with the typing flag only, so no draft is sent and only the typing action is counted. */
+  const typingStream = (http: (request: HttpRequest) => Promise<HttpResponse> = fakeHttp) => new ChannelStream({
+    flags: new Set(['typing']),
+    destinations: [telegramDestination({ botToken: '123:TOKEN', chatId: '42' }, http)],
+  });
+
+  it('reads the typing interval in seconds and falls back to four seconds', () => {
+    expect(typingIntervalMs({ OMC_CHANNEL_TYPING_INTERVAL_S: '2' })).toBe(2000);
+    expect(typingIntervalMs({})).toBe(4000);
+    expect(typingIntervalMs({ OMC_CHANNEL_TYPING_INTERVAL_S: '0' })).toBe(4000);
+    expect(typingIntervalMs({ OMC_CHANNEL_TYPING_INTERVAL_S: 'soon' })).toBe(4000);
+  });
+
+  it('sends the action at start and every four seconds, and nothing after end', async () => {
+    const stream = typingStream();
+    recordChannelStreamRow('UserPromptSubmit', { session_id: 't1', cwd: proj }, proj);
+    await stream.tick(0);
+    expect(typingCalls()).toHaveLength(1);
+    for (let at = 500; at < 9000; at += 500) await stream.tick(at);
+    expect(typingCalls()).toHaveLength(3);
+    await feed(stream, 'Stop', 't1', 9000, { last_assistant_message: 'done' });
+    await stream.tick(13000);
+    expect(typingCalls()).toHaveLength(3);
+    expect(typingCalls()[0]?.body).toEqual({ chat_id: '42', action: 'typing' });
+  });
+
+  it('stops after five failures in a row', async () => {
+    const failing = async (request: HttpRequest): Promise<HttpResponse> => {
+      const method = new URL(request.url).pathname.split('/').pop() ?? '';
+      if (method !== 'sendChatAction') return fakeHttp(request);
+      calls.push({ method, path: request.url, body: {} });
+      return { status: 400, body: JSON.stringify({ ok: false, description: 'Bad Request: chat not found' }) };
+    };
+    const stream = typingStream(failing);
+    recordChannelStreamRow('UserPromptSubmit', { session_id: 't2', cwd: proj }, proj);
+    for (let at = 0; at <= 30000; at += 500) await stream.tick(at);
+    expect(typingCalls()).toHaveLength(5);
+  });
+
+  it('stops at an interrupt and at an error', async () => {
+    const stream = typingStream();
+    recordChannelStreamRow('UserPromptSubmit', { session_id: 't3', cwd: proj }, proj);
+    await stream.tick(0);
+    recordChannelStreamRow('Interrupt', { session_id: 't3', cwd: proj }, proj);
+    for (let at = 500; at <= 9000; at += 500) await stream.tick(at);
+    expect(typingCalls()).toHaveLength(1);
+
+    recordChannelStreamRow('UserPromptSubmit', { session_id: 't4', cwd: proj }, proj);
+    await stream.tick(10000);
+    recordChannelStreamRow('StopFailure', { session_id: 't4', cwd: proj, error: 'rate_limit' }, proj);
+    for (let at = 10500; at <= 20000; at += 500) await stream.tick(at);
+    expect(typingCalls()).toHaveLength(2);
   });
 });
