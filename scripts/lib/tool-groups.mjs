@@ -28,6 +28,7 @@ const DISABLE_TOOLS_GROUP_MAP = {
   'github': 'github',
   'telegram': 'telegram',
   'codegraph': 'codegraph',
+  'semantic': 'semantic',
   'hindsight': 'hindsight',
   'research': 'research',
   'ssh': 'ssh',
