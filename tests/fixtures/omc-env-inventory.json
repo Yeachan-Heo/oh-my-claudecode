@@ -190,6 +190,14 @@
       "class": "public"
     },
     {
+      "name": "OMC_GREP_CONTEXT",
+      "class": "public"
+    },
+    {
+      "name": "OMC_GREP_GRAPH",
+      "class": "public"
+    },
+    {
       "name": "OMC_GROK_DEFAULT_MODEL",
       "class": "public"
     },
