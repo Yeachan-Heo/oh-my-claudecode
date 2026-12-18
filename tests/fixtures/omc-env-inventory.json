@@ -918,6 +918,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_WISHLIST",
+      "class": "public"
+    },
+    {
       "name": "OMC_WORKER_LAUNCH_ATTEMPT_ID",
       "class": "internal"
     },

@@ -282,6 +282,7 @@ describe('HUD attention element', () => {
       cwd: repo,
       host: 'ok',
       items: [item({ session_id: 's1', kind: 'permission' }), item({ session_id: 's2', kind: 'blocked', severity: 'medium' })],
+      wishes: [],
     });
 
     expect(line).toContain('ATTN 2');
@@ -290,6 +291,6 @@ describe('HUD attention element', () => {
 
   it('renders nothing without items', () => {
     expect(renderAttention(null)).toBeNull();
-    expect(renderAttention({ generatedAt: NOW, cwd: repo, host: 'ok', items: [] })).toBeNull();
+    expect(renderAttention({ generatedAt: NOW, cwd: repo, host: 'ok', items: [], wishes: [] })).toBeNull();
   });
 });
