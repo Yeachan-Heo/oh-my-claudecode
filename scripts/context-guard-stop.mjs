@@ -27,6 +27,7 @@ import { getClaudeConfigDir } from './lib/config-dir.mjs';
 import { encodeProjectPath } from './lib/encode-project-path.mjs';
 import { readStdin } from './lib/stdin.mjs';
 import { resolveContextPercent } from './lib/context-usage.mjs';
+import { yieldToDispatcher } from './lib/stop-primary.mjs';
 
 const DEFAULT_THRESHOLD = 75;
 const CRITICAL_THRESHOLD = 95;
@@ -205,6 +206,7 @@ function buildStopRecoveryAdvice(contextPercent, blockCount) {
 }
 
 async function main() {
+  if (yieldToDispatcher()) return;
   try {
     if ((process.env.OMC_SKIP_HOOKS || '').split(',').some(name => name.trim() === 'context-guard-stop')) {
       console.log(JSON.stringify({ continue: true, suppressOutput: true }));

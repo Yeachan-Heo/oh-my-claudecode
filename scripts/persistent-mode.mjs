@@ -33,6 +33,7 @@ import { isYesProbability } from "./lib/jev-answers.mjs";
 import { loadContextText } from './lib/context-text-loader.mjs';
 import { denialLogDir, keyHash, writeDenialRow } from "./lib/jev-denial-counter.mjs";
 import { evaluateEndGates } from "./lib/end-gates.mjs";
+import { yieldToDispatcher } from "./lib/stop-primary.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -1915,6 +1916,7 @@ async function boundDelegated(delegated, { directory, omcRoot, sessionId, task }
 }
 
 async function main() {
+  if (yieldToDispatcher()) return;
   try {
     contextText = await loadContextText();
     if (shouldSkipPersistentModeHook()) {
