@@ -95,7 +95,8 @@ describe('local_worktree sandbox provider', () => {
     const second = provider.fork(snapshot.snapshot_id);
 
     provider.destroy(first.branch_isolation_id);
-    expect(() => provider.fork(snapshot.snapshot_id)).not.toThrow();
+    const third = provider.fork(snapshot.snapshot_id);
+    provider.destroy(third.branch_isolation_id);
 
     provider.release(snapshot.snapshot_id);
     expect(git(repo, ['for-each-ref', 'refs/omc/checkpoints/'])).not.toBe('');
