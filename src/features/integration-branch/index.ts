@@ -548,6 +548,8 @@ export function integrationBranchStatus(options: StatusOptions): StatusPayload {
 
 export interface SyncOptions {
   repoPath: string;
+  /** A manually resolved candidate commit, used instead of building one. */
+  candidateRef?: string;
   refreshRemotes?: boolean;
   execute?: boolean;
 }
@@ -703,6 +705,30 @@ function buildCandidate(repo: string, startSha: string, sources: readonly Resolv
   }
 }
 
+/**
+ * A supplied candidate is accepted only when it contains the base, every exact source head
+ * and the integration upstream as ancestors. Anything less would drop a branch's commits.
+ */
+function resolveSuppliedCandidate(repo: string, candidateRef: string, resolved: ResolvedState): string {
+  const candidateSha = resolveCommit(repo, candidateRef);
+  const required: Array<{ kind: string; ref: string; sha: string }> = [
+    { kind: 'base', ref: resolved.base.ref, sha: resolved.base.sha },
+    ...resolved.sources.map((source) => ({ kind: 'source', ref: source.ref, sha: source.sha })),
+  ];
+  const upstream = resolved.integration.upstream;
+  if (upstream !== null && upstream.sha !== null) {
+    required.push({ kind: 'integration upstream', ref: upstream.ref, sha: upstream.sha });
+  }
+  for (const input of required) {
+    if (!isAncestor(repo, input.sha, candidateSha)) {
+      throw new IntegrationBranchError(
+        `supplied candidate \`${candidateRef}\` does not contain ${input.kind} \`${input.ref}\` at \`${input.sha}\``,
+      );
+    }
+  }
+  return candidateSha;
+}
+
 /** Fail when a plan, base, source or upstream ref moved while the candidate was being built. */
 function assertInputsUnchanged(repo: string, planPath: string, plan: IntegrationPlan, resolved: ResolvedState): void {
   if (!isDeepStrictEqual(readPlan(repo, planPath), plan)) {
@@ -754,24 +780,32 @@ export function syncIntegrationBranch(options: SyncOptions): SyncPayload {
   }
 
   const resolved = status.resolved;
-  const plan = candidatePlan(repo, status.plan, resolved);
-  const built = buildCandidate(repo, plan.start, plan.sources);
-  if (!built.ok) {
-    return {
-      ok: false,
-      schema_version: SYNC_SCHEMA_VERSION,
-      status: 'merge_failed',
-      executed: false,
-      updated: false,
-      integration_unchanged: true,
-      source_ref: built.sourceRef,
-      source_sha: built.sourceSha,
-      error: built.error,
-      conflicted_files: built.conflictedFiles,
-      status_packet: status,
-    };
+  let candidateSha: string;
+  let candidateSource: CandidateSource;
+  if (options.candidateRef !== undefined) {
+    candidateSha = resolveSuppliedCandidate(repo, options.candidateRef, resolved);
+    candidateSource = 'supplied';
+  } else {
+    const plan = candidatePlan(repo, status.plan, resolved);
+    const built = buildCandidate(repo, plan.start, plan.sources);
+    if (!built.ok) {
+      return {
+        ok: false,
+        schema_version: SYNC_SCHEMA_VERSION,
+        status: 'merge_failed',
+        executed: false,
+        updated: false,
+        integration_unchanged: true,
+        source_ref: built.sourceRef,
+        source_sha: built.sourceSha,
+        error: built.error,
+        conflicted_files: built.conflictedFiles,
+        status_packet: status,
+      };
+    }
+    candidateSha = built.sha;
+    candidateSource = plan.source;
   }
-  const candidateSha = built.sha;
   const candidateTreeSha = resolveTree(repo, candidateSha);
   if (!execute) {
     return {
@@ -782,7 +816,7 @@ export function syncIntegrationBranch(options: SyncOptions): SyncPayload {
       updated: false,
       candidate_sha: candidateSha,
       candidate_tree_sha: candidateTreeSha,
-      candidate_source: plan.source,
+      candidate_source: candidateSource,
       status_packet: status,
       write_boundary: 'candidate commit only; integration and source branches unchanged',
     };
@@ -799,7 +833,7 @@ export function syncIntegrationBranch(options: SyncOptions): SyncPayload {
       base_sha: resolved.base.sha,
       integration_sha: candidateSha,
       candidate_tree_sha: candidateTreeSha,
-      candidate_source: plan.source,
+      candidate_source: candidateSource,
       sources: resolved.sources.map((source) => ({ ref: source.ref, sha: source.sha })),
     },
   });
@@ -815,7 +849,7 @@ export function syncIntegrationBranch(options: SyncOptions): SyncPayload {
     updated: branchUpdated,
     candidate_sha: candidateSha,
     candidate_tree_sha: candidateTreeSha,
-    candidate_source: plan.source,
+    candidate_source: candidateSource,
     status_packet: { ...refreshed, remote_refresh: status.remote_refresh },
     write_boundary: 'local integration branch and ignored sync receipt only; source branches and remote repositories unchanged',
   };
