@@ -1,11 +1,16 @@
 /**
- * The MMDB database behind ip_lookup: opening the file the user provides, and the reader built from it. The structure
- * and messages follow the MIT-licensed geolocation extension of openclaw (extensions/geolocation/src/database-store.ts).
- * The reader comes from the maxmind package, which is loaded on first use.
+ * The MMDB database behind ip_lookup: the file the user provides (OMC_GEOIP_DB), or the DB-IP City Lite release that is
+ * downloaded to the OMC config directory and refreshed after 30 days. The structure and messages follow the MIT-licensed
+ * geolocation extension of openclaw (extensions/geolocation/src/database-store.ts). The reader comes from the maxmind
+ * package, which is loaded on first use.
  */
-import { readFile, stat } from 'node:fs/promises';
+import { createHash, randomBytes } from 'node:crypto';
+import { mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
+import { gunzipSync } from 'node:zlib';
 import type { CityResponse, Reader } from 'maxmind';
-import type { GeoipConfig } from './config.js';
+import { validateUrlForSSRF } from '../../utils/ssrf-guard.js';
+import { REFRESH_INTERVAL_MS, type GeoipConfig } from './config.js';
 
 export type MaxmindModule = typeof import('maxmind');
 export type FetchLike = (url: string, init: { signal: AbortSignal }) => Promise<Response>;
@@ -17,14 +22,49 @@ export interface GeoipStoreOptions {
   readonly loadMaxmind: () => Promise<MaxmindModule>;
 }
 
+const DOWNLOAD_TIMEOUT_MS = 300_000;
+/** A failed refresh of a stale copy is not retried for this long, so lookups do not wait on a broken network. */
+const REFRESH_RETRY_MS = 60 * 60 * 1000;
+const MAX_DATABASE_BYTES = 512 * 1024 * 1024;
+
 export function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+/** The release URLs to try, in order: the current UTC month, then the previous one. One URL when the template has no date. */
+export function releaseUrls(template: string, nowMs: number): string[] {
+  const current = new Date(nowMs);
+  const previous = new Date(Date.UTC(current.getUTCFullYear(), current.getUTCMonth() - 1, 1));
+  const fill = (date: Date): string =>
+    template
+      .replaceAll('{yyyy}', String(date.getUTCFullYear()))
+      .replaceAll('{mm}', String(date.getUTCMonth() + 1).padStart(2, '0'));
+  return [...new Set([fill(current), fill(previous)])];
+}
+
+/** One cache file per release template, so a changed OMC_GEOIP_DB_URL never reuses another source's copy. */
+function cacheFileName(template: string): string {
+  return `ip-city-${createHash('sha256').update(template).digest('hex').slice(0, 12)}.mmdb`;
+}
+
+function isGzip(bytes: Buffer): boolean {
+  return bytes[0] === 0x1f && bytes[1] === 0x8b;
+}
+
+async function modifiedTime(file: string): Promise<number | undefined> {
+  try {
+    return (await stat(file)).mtimeMs;
+  } catch {
+    return undefined;
+  }
 }
 
 export class GeoipDatabaseStore {
   private readonly options: GeoipStoreOptions;
   private reader: Reader<CityResponse> | null = null;
   private readerSource: string | null = null;
+  private ensuring: Promise<string> | null = null;
+  private refreshFailedAt: number | null = null;
 
   constructor(options: GeoipStoreOptions) {
     this.options = options;
@@ -36,22 +76,89 @@ export class GeoipDatabaseStore {
     let reader = this.reader;
     if (reader === null || this.readerSource !== source) {
       reader = await this.parse(await readFile(source));
-      this.reader = reader;
-      this.readerSource = source;
+      this.setReader(source, reader);
     }
     return use(reader);
   }
 
-  private async ensureSource(config: GeoipConfig): Promise<string> {
-    if (config.dbPath === undefined) {
-      throw new Error('no database: set OMC_GEOIP_DB to an MMDB file.');
-    }
+  private ensureSource(config: GeoipConfig): Promise<string> {
+    if (config.dbPath !== undefined) return this.checkUserFile(config.dbPath);
+    this.ensuring ??= this.ensureStoreFile(config).finally(() => {
+      this.ensuring = null;
+    });
+    return this.ensuring;
+  }
+
+  private async checkUserFile(path: string): Promise<string> {
     try {
-      await stat(config.dbPath);
+      await stat(path);
     } catch {
       throw new Error('OMC_GEOIP_DB does not point to a readable file.');
     }
-    return config.dbPath;
+    return path;
+  }
+
+  /** The downloaded copy: downloaded when missing, refreshed when stale. A failed refresh keeps the copy. */
+  private async ensureStoreFile(config: GeoipConfig): Promise<string> {
+    const file = join(this.options.storeDir(), cacheFileName(config.databaseUrl));
+    const modifiedAt = await modifiedTime(file);
+    const now = this.options.now();
+    if (modifiedAt === undefined) {
+      if (!config.download) {
+        throw new Error(
+          'no database: set OMC_GEOIP_DB to an MMDB file, or leave OMC_GEOIP_DOWNLOAD unset to download one on first use.',
+        );
+      }
+      try {
+        await this.download(config, file);
+      } catch (error) {
+        throw new Error(`the database download failed: ${errorMessage(error)}`);
+      }
+      return file;
+    }
+    const stale = now - modifiedAt >= REFRESH_INTERVAL_MS;
+    const retryDue = this.refreshFailedAt === null || now - this.refreshFailedAt >= REFRESH_RETRY_MS;
+    if (stale && config.download && retryDue) {
+      try {
+        await this.download(config, file);
+        this.refreshFailedAt = null;
+      } catch {
+        this.refreshFailedAt = now;
+      }
+    }
+    return file;
+  }
+
+  /** Fetches the first release that is published, validates it, and replaces the file only after validation. */
+  private async download(config: GeoipConfig, file: string): Promise<void> {
+    let body: Buffer | undefined;
+    for (const url of releaseUrls(config.databaseUrl, this.options.now())) {
+      const check = validateUrlForSSRF(url);
+      if (!check.allowed) throw new Error(`the download URL is refused (${check.reason ?? 'not allowed'})`);
+      const response = await this.options.fetchImpl(url, { signal: AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS) });
+      if (response.status === 404) continue;
+      if (!response.ok) throw new Error(`HTTP ${response.status} from the download URL`);
+      body = Buffer.from(await response.arrayBuffer());
+      break;
+    }
+    if (body === undefined) throw new Error('no release is published for the current or the previous month');
+    const bytes = isGzip(body) ? gunzipSync(body, { maxOutputLength: MAX_DATABASE_BYTES }) : body;
+    const reader = await this.parse(bytes);
+    await mkdir(dirname(file), { recursive: true });
+    const staged = `${file}.${randomBytes(6).toString('hex')}.tmp`;
+    try {
+      await writeFile(staged, bytes);
+      await rename(staged, file);
+    } catch (error) {
+      await rm(staged, { force: true });
+      throw error;
+    }
+    this.setReader(file, reader);
+  }
+
+  private setReader(source: string, reader: Reader<CityResponse>): void {
+    this.reader = reader;
+    this.readerSource = source;
   }
 
   private async parse(bytes: Buffer): Promise<Reader<CityResponse>> {
