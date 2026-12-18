@@ -181,7 +181,7 @@ describe('ci collect', () => {
     rmSync(dir, { recursive: true, force: true });
   });
 
-  function run(fixtures: Fixtures, policy: Record<string, unknown> = policyFor()): { code: number; out: string } {
+  function run(fixtures: Fixtures, policy: Record<string, unknown> = policyFor()): { code: number; out: string; logs: string[] } {
     const fixturesPath = join(dir, 'fixtures.json');
     writeFileSync(fixturesPath, JSON.stringify(fixtures));
     process.env.FAKE_GH_FIXTURES = fixturesPath;
