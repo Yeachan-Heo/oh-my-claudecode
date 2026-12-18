@@ -6,8 +6,16 @@
 
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { crashLogDir, packageRepository, readCrashIndex, readCrashRows, writeCrashIndex } from '../../../scripts/lib/crash-log.cjs';
-import { CRASH_RULES, sanitizeCrashText, type CrashRule } from '../../crash/sanitize.js';
+import {
+  crashLogDir,
+  crashReportBody,
+  groupCrashRows,
+  packageRepository,
+  readCrashIndex,
+  readCrashRows,
+  writeCrashIndex,
+} from '../../../scripts/lib/crash-log.cjs';
+import { CRASH_RULES, sanitizeCrashText, type CrashRule } from '../../../scripts/lib/crash-sanitize.mjs';
 
 const SIGNATURE = /^[0-9a-f]{64}$/;
 
@@ -50,33 +58,7 @@ export type CrashReportResult =
 /** Groups every row of the journal by signature, newest group first. */
 export function listCrashGroups(env: NodeJS.ProcessEnv = process.env): CrashGroup[] {
   const dir = crashLogDir(env);
-  const index = readCrashIndex(dir);
-  const groups = new Map<string, CrashGroup>();
-  for (const row of readCrashRows(dir) as CrashRow[]) {
-    const existing = groups.get(row.signature);
-    if (existing) {
-      existing.count += 1;
-      if (row.ts < existing.first) existing.first = row.ts;
-      if (row.ts > existing.last) {
-        existing.last = row.ts;
-        existing.message = row.message;
-      }
-      continue;
-    }
-    const entry = index[row.signature];
-    groups.set(row.signature, {
-      signature: row.signature,
-      count: 1,
-      first: row.ts,
-      last: row.ts,
-      hook: row.hook,
-      kind: row.kind,
-      message: row.message,
-      reported: Boolean(entry?.issue_url),
-      ...(entry?.issue_url ? { issue_url: entry.issue_url } : {}),
-    });
-  }
-  return [...groups.values()].sort((a, b) => (a.last < b.last ? 1 : a.last > b.last ? -1 : 0));
+  return groupCrashRows(readCrashRows(dir) as CrashRow[], readCrashIndex(dir));
 }
 
 /** Every row of one signature, oldest first. Empty when the signature is unknown. */
@@ -113,20 +95,6 @@ export function crashShowCommand(signature: string, options: { json?: boolean })
   return 0;
 }
 
-function reportBody(group: CrashGroup, rows: CrashRow[]): string {
-  const last = rows[rows.length - 1];
-  return [
-    'A hook, MCP server or CLI process failed. Recorded by omc crash.',
-    `kind: ${group.kind}`,
-    `component: ${last.component}`,
-    `hook: ${group.hook}`,
-    `exit code: ${last.exit_code ?? 'none'}`,
-    `occurrences: ${group.count} (first ${group.first}, last ${group.last})`,
-    `omc version: ${last.version}, node ${last.node}, platform ${last.platform}`,
-    `message: ${group.message}`,
-  ].join('\n');
-}
-
 /** owner/repo for the issue: OMC_CRASH_REPO, otherwise the repository of package.json. */
 function reportRepository(env: NodeJS.ProcessEnv): string | undefined {
   return env.OMC_CRASH_REPO || packageRepository();
@@ -153,7 +121,7 @@ export function crashReportCommand(
   const group = listCrashGroups(env).find((candidate) => candidate.signature === signature);
   if (rows.length === 0 || !group) return { status: 'unknown-signature', exitCode: 1 };
 
-  const sanitized = sanitizeCrashText(reportBody(group, rows), { env, rules: options.rules ?? CRASH_RULES });
+  const sanitized = sanitizeCrashText(crashReportBody(group, rows), { env, rules: options.rules ?? CRASH_RULES });
   if (sanitized.refused) return { status: 'refused', reason: sanitized.reason, exitCode: 1 };
   const text = `signature: ${signature}\n${sanitized.text}`;
   const sha256 = createHash('sha256').update(text).digest('hex');

@@ -1,3 +1,4 @@
+/* global process */
 /**
  * Sanitizer for a crash report text before it leaves the machine (`omc crash report`, the optional relay).
  *
@@ -8,38 +9,34 @@
  */
 
 import { homedir, hostname } from 'node:os';
-import { maskSecrets } from '../../scripts/lib/jev-mask.mjs';
-import { privatePathMask } from '../../scripts/lib/jev-private-paths.mjs';
+import { maskSecrets } from './jev-mask.mjs';
+import { privatePathMask } from './jev-private-paths.mjs';
 
-export const CRASH_RULES = ['email', 'ipv4', 'host', 'home', 'absolute-path'] as const;
-export type CrashRule = (typeof CRASH_RULES)[number];
+export const CRASH_RULES = Object.freeze(['email', 'ipv4', 'host', 'home', 'absolute-path']);
 
-export interface SanitizeOptions {
-  env?: NodeJS.ProcessEnv;
-  /** Absolute plugin root; a path under it stays relative to it. */
-  pluginRoot?: string;
-  /** Rules to apply; the residue scan always runs. Defaults to every rule in CRASH_RULES. */
-  rules?: readonly CrashRule[];
-}
-
-export type SanitizeResult = { refused: false; text: string } | { refused: true; reason: string };
-
+// eslint-disable-next-line no-control-regex -- the control characters are what this rule removes
 const CONTROL = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g;
 const EMAIL = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
 const IPV4 = /\b(?:\d{1,3}\.){3}\d{1,3}\b/g;
 const LOCAL_HOST = /\b[a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:local|localdomain|lan|internal)\b/gi;
-// A POSIX absolute path starts a token (after a space, a quote, an opening bracket or "="), and a Windows one is a drive.
+// A POSIX absolute path starts a token (after a space, a quote, an opening bracket or "="); a Windows one starts with a drive.
 const POSIX_PATH = /(^|[\s"'`(=])(\/[^\s"'`<>|;,()]+)/g;
 const WINDOWS_PATH = /\b[A-Za-z]:\\[^\s"'`<>|;,()]*/g;
+const RESIDUE_POSIX_PATH = /(^|[\s"'`(=])\/[^\s"'`<>|;,()]+/;
+const RESIDUE_WINDOWS_PATH = /\b[A-Za-z]:\\/;
 const SECRET_TOKEN = /\b(?:sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9_]{8,}|github_pat_[A-Za-z0-9_]{8,}|glpat-[A-Za-z0-9_-]{8,}|xox[abprs]-[A-Za-z0-9-]{8,}|AKIA[0-9A-Z]{12,})/;
-// A long run of letters and digits with both kinds, which is what a token looks like once the Jev rules have not masked it.
+// A long run of letters and digits with both kinds: what a token looks like once the Jev rules have not masked it.
 const MIXED_RUN = /\b(?=[A-Za-z0-9_-]*[0-9])(?=[A-Za-z0-9_-]*[A-Za-z])[A-Za-z0-9_-]{40,}\b/;
 
-function trimSlash(path: string): string {
+function trimSlash(path) {
   return path.replace(/\/+$/, '');
 }
 
-function replacePath(path: string, pluginRoot: string | undefined): string {
+function escapeRegExp(text) {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function replacePath(path, pluginRoot) {
   if (pluginRoot) {
     const root = trimSlash(pluginRoot);
     if (path === root) return '.';
@@ -48,7 +45,7 @@ function replacePath(path: string, pluginRoot: string | undefined): string {
   return '[path]';
 }
 
-function applyRules(text: string, options: SanitizeOptions, rules: readonly CrashRule[]): string {
+function applyRules(text, { pluginRoot, rules }) {
   let out = text;
   if (rules.includes('email')) out = out.replace(EMAIL, '[email]');
   if (rules.includes('ipv4')) out = out.replace(IPV4, '[ip]');
@@ -59,29 +56,34 @@ function applyRules(text: string, options: SanitizeOptions, rules: readonly Cras
   }
   if (rules.includes('home')) {
     const home = trimSlash(homedir());
-    if (home.length >= 2) out = out.replace(new RegExp(`${home.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?=[/\\\s"'\`:),]|$)`, 'g'), '~');
+    if (home.length >= 2) out = out.replace(new RegExp(`${escapeRegExp(home)}(?=[/\\\\\\s"'\`:),]|$)`, 'g'), '~');
   }
   if (rules.includes('absolute-path')) {
-    out = out.replace(POSIX_PATH, (_match, before: string, path: string) => before + replacePath(path, options.pluginRoot));
+    out = out.replace(POSIX_PATH, (_match, before, path) => before + replacePath(path, pluginRoot));
     out = out.replace(WINDOWS_PATH, '[path]');
   }
   return out;
 }
 
-function residue(text: string): string | undefined {
-  if (/(^|[\s"'`(=])\/[^\s"'`<>|;,()]+/.test(text) || /\b[A-Za-z]:\\/.test(text)) return 'an absolute path is still in the text';
+function residue(text) {
+  if (RESIDUE_POSIX_PATH.test(text) || RESIDUE_WINDOWS_PATH.test(text)) return 'an absolute path is still in the text';
   if (SECRET_TOKEN.test(text) || MIXED_RUN.test(text)) return 'a secret-like token is still in the text';
   return undefined;
 }
 
-export function sanitizeCrashText(input: string, options: SanitizeOptions = {}): SanitizeResult {
+/**
+ * Returns { refused: false, text } or { refused: true, reason }.
+ * options: env (default process.env), pluginRoot (an absolute path under it stays relative), rules (default CRASH_RULES;
+ * the residue scan always runs).
+ */
+export function sanitizeCrashText(input, options = {}) {
   const env = options.env ?? process.env;
   const rules = options.rules ?? CRASH_RULES;
-  let text = input.replace(CONTROL, ' ');
+  let text = String(input).replace(CONTROL, ' ');
   text = maskSecrets(text);
   const privateMask = privatePathMask(env);
   if (privateMask) text = privateMask(text);
-  text = applyRules(text, options, rules);
+  text = applyRules(text, { pluginRoot: options.pluginRoot, rules });
   const reason = residue(text);
   if (reason) return { refused: true, reason };
   return { refused: false, text };

@@ -11,9 +11,9 @@ export interface CrashEntry {
 
 export interface CrashRow {
   ts: string;
-  component: CrashComponent;
+  component: string;
   hook: string;
-  kind: CrashEntry['kind'];
+  kind: string;
   exit_code: number | null;
   version: string;
   node: string;
@@ -27,6 +27,20 @@ export declare function crashLogDir(env?: NodeJS.ProcessEnv): string;
 export declare function crashSignature(input: { kind: string; hook?: string; exitCode?: number | null; stack?: string }): string;
 export declare function normalizeFrame(line: string): string;
 export declare function packageRepository(): string | undefined;
+export declare function packageVersion(): string;
+export declare function groupCrashRows(rows: CrashRow[], index?: Record<string, { issue_url?: string }>): CrashGroup[];
+export declare function crashReportBody(group: CrashGroup, rows: CrashRow[]): string;
+export interface CrashGroup {
+  signature: string;
+  count: number;
+  first: string;
+  last: string;
+  hook: string;
+  kind: string;
+  message: string;
+  reported: boolean;
+  issue_url?: string;
+}
 export declare function readCrashRows(dir: string): CrashRow[];
 export declare function readCrashIndex(dir: string): Record<string, { issue_url?: string } & Record<string, unknown>>;
 export declare function writeCrashIndex(dir: string, index: Record<string, unknown>): void;

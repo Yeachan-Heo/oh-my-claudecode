@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { CRASH_RULES, sanitizeCrashText } from '../crash/sanitize.js';
+import { CRASH_RULES, sanitizeCrashText } from '../../scripts/lib/crash-sanitize.mjs';
 
 const KEY = 'sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789ABCDEF';
 const EMAIL = 'jan@example.com';

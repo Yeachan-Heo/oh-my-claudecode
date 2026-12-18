@@ -167,6 +167,51 @@ function writeCrashIndex(dir, index) {
   fs.writeFileSync(join(dir, INDEX_FILE), `${JSON.stringify(index, null, 2)}\n`, 'utf8');
 }
 
+/** Groups rows by signature, newest group first. `index` is the parsed crash-index.json. */
+function groupCrashRows(rows, index = {}) {
+  const groups = new Map();
+  for (const row of rows) {
+    const existing = groups.get(row.signature);
+    if (existing) {
+      existing.count += 1;
+      if (row.ts < existing.first) existing.first = row.ts;
+      if (row.ts > existing.last) {
+        existing.last = row.ts;
+        existing.message = row.message;
+      }
+      continue;
+    }
+    const issueUrl = index[row.signature]?.issue_url;
+    groups.set(row.signature, {
+      signature: row.signature,
+      count: 1,
+      first: row.ts,
+      last: row.ts,
+      hook: row.hook,
+      kind: row.kind,
+      message: row.message,
+      reported: Boolean(issueUrl),
+      ...(issueUrl ? { issue_url: issueUrl } : {}),
+    });
+  }
+  return [...groups.values()].sort((a, b) => (a.last < b.last ? 1 : a.last > b.last ? -1 : 0));
+}
+
+/** The text of one crash group before sanitizing: what the report and the relay send. */
+function crashReportBody(group, rows) {
+  const last = rows[rows.length - 1];
+  return [
+    'A hook, MCP server or CLI process failed. Recorded by omc crash.',
+    `kind: ${group.kind}`,
+    `component: ${last.component}`,
+    `hook: ${group.hook}`,
+    `exit code: ${last.exit_code ?? 'none'}`,
+    `occurrences: ${group.count} (first ${group.first}, last ${group.last})`,
+    `omc version: ${last.version}, node ${last.node}, platform ${last.platform}`,
+    `message: ${group.message}`,
+  ].join('\n');
+}
+
 /**
  * The line for the user (systemMessage, not the model) when some signature has no issue yet and the last nudge is more than
  * 24 hours old. Writes the time of this nudge into the index. Undefined when there is nothing to say or the journal is off.
@@ -215,10 +260,13 @@ module.exports = {
   crashLogEnabled,
   crashLogDir,
   crashNudgeMessage,
+  crashReportBody,
   crashSignature,
+  groupCrashRows,
   installCrashHandlers,
   normalizeFrame,
   packageRepository,
+  packageVersion,
   readCrashIndex,
   readCrashRows,
   recordCrash,

@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { recordCrash } from '../../scripts/lib/crash-log.cjs';
 import { crashReportCommand, listCrashGroups } from '../cli/commands/crash.js';
-import { CRASH_RULES } from '../crash/sanitize.js';
+import { CRASH_RULES } from '../../scripts/lib/crash-sanitize.mjs';
 
 const ISSUE_URL = 'https://github.com/example/repo/issues/7';
 const SAVED = ['PATH', 'GH_STUB_LOG', 'GH_STUB_LIST', 'OMC_CRASH_LOG_DIR', 'OMC_CRASH_REPO'] as const;
