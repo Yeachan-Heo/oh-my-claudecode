@@ -19,8 +19,34 @@ import { resolveToolFile } from './tool-output.js';
 const STDERR_LIMIT_BYTES = 64 * 1024;
 const SHEET_FRAMES = 16;
 const FRAME_TIMEOUT_MS = 60_000;
+const DEFAULT_MAX_BYTES = 20 * 1024 * 1024;
+const DEFAULT_MAX_CHARS = 6000;
+const DEFAULT_DEADLINE_MS = 110_000;
 
 type ToolResult = { content: Array<{ type: 'text'; text: string }>; isError?: boolean };
+
+export interface MediaSettings {
+  /** Largest audio file that is transcribed, in bytes. */
+  maxBytes: number;
+  /** Transcript characters kept in the context for each file. */
+  maxChars: number;
+  /** Time the media understanding hook may run, in milliseconds. */
+  deadlineMs: number;
+}
+
+function positiveInteger(value: string | undefined, fallback: number): number {
+  const number = Number(value);
+  return Number.isInteger(number) && number > 0 ? number : fallback;
+}
+
+/** The limits of the media understanding hook from the environment; a missing or invalid value takes its default. */
+export function mediaSettings(env: Record<string, string | undefined> = process.env): MediaSettings {
+  return {
+    maxBytes: positiveInteger(env.OMC_MEDIA_MAX_BYTES, DEFAULT_MAX_BYTES),
+    maxChars: positiveInteger(env.OMC_MEDIA_MAX_CHARS, DEFAULT_MAX_CHARS),
+    deadlineMs: positiveInteger(env.OMC_MEDIA_DEADLINE_MS, DEFAULT_DEADLINE_MS),
+  };
+}
 
 export interface FfmpegResult {
   code: number | null;

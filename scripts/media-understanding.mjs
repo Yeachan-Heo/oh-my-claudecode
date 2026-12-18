@@ -25,15 +25,12 @@ import { findMediaPaths } from './lib/media-paths.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
-const DEFAULT_MAX_BYTES = 20 * 1024 * 1024;
-const DEFAULT_MAX_CHARS = 6000;
-const DEFAULT_DEADLINE_MS = 110_000;
 const MIN_AUDIO_BYTES = 1024;
 const VIDEO_MAX_BYTES = 50 * 1024 * 1024;
 const DEADLINE_LINE = '[Media] deadline reached';
 
 // Modules of dist are loaded through the plugin root, as the rules injector does. Each one is loaded on first use, so a
-// prompt without media does not pay for it. A missing build makes the file report its failure instead.
+// prompt without media does not pay for it. A missing build makes the hook say so instead of stopping the prompt.
 const loaded = new Map();
 async function loadDist(relativePath) {
   if (!loaded.has(relativePath)) {
@@ -47,19 +44,6 @@ async function loadDist(relativePath) {
     loaded.set(relativePath, module);
   }
   return loaded.get(relativePath);
-}
-
-function positiveInteger(value, fallback) {
-  const number = Number(value);
-  return Number.isInteger(number) && number > 0 ? number : fallback;
-}
-
-function readConfig(env) {
-  return {
-    maxBytes: positiveInteger(env.OMC_MEDIA_MAX_BYTES, DEFAULT_MAX_BYTES),
-    maxChars: positiveInteger(env.OMC_MEDIA_MAX_CHARS, DEFAULT_MAX_CHARS),
-    deadlineMs: positiveInteger(env.OMC_MEDIA_DEADLINE_MS, DEFAULT_DEADLINE_MS),
-  };
 }
 
 function oneLine(error) {
@@ -93,7 +77,7 @@ function writeCache(project, sha, text) {
 }
 
 /** One audio file: its block for the prompt context, or the deadline line when the deadline passed. */
-async function describeAudio(item, { config, deadlineAt, project }) {
+async function describeAudio(item, { settings, deadlineAt, project }) {
   if (item.size < MIN_AUDIO_BYTES) return '[Audio] (empty or corrupt file)';
   const sha = sha256(item.path);
   let text = readCache(project, sha);
@@ -101,24 +85,22 @@ async function describeAudio(item, { config, deadlineAt, project }) {
     try {
       const stt = await loadDist('voice/stt.js');
       if (!stt) throw new Error('the plugin build is missing');
-      text = (await stt.transcribeQueued(item.path, { maxBytes: config.maxBytes, deadlineAt })).text;
+      text = (await stt.transcribeQueued(item.path, { maxBytes: settings.maxBytes, deadlineAt })).text;
     } catch (error) {
       if (Date.now() >= deadlineAt) return DEADLINE_LINE;
       return `[Audio] transcription failed: ${oneLine(error)}`;
     }
     writeCache(project, sha, text);
   }
-  return `[Audio] ${item.path}\n${untrustedEnvelope(cutText(text, config.maxChars), 'file-content')}`;
+  return `[Audio] ${item.path}\n${untrustedEnvelope(cutText(text, settings.maxChars), 'file-content')}`;
 }
 
 /** One video file: its contact sheet and duration, or the reason no sheet was made. */
-async function describeVideo(item, { deadlineAt, project }) {
+async function describeVideo(item, { media, deadlineAt, project }) {
   if (item.size > VIDEO_MAX_BYTES) return `[Video] ${item.path}: file is larger than 50 MB`;
   const sheetFile = join(project, '.omc', 'artifacts', 'media', `${sha256(item.path).slice(0, 16)}.png`);
   let duration;
   try {
-    const media = await loadDist('tools/media-tools.js');
-    if (!media) throw new Error('the plugin build is missing');
     mkdirSync(dirname(sheetFile), { recursive: true });
     ({ duration } = await media.writeContactSheet(item.path, sheetFile, deadlineAt));
   } catch (error) {
@@ -132,10 +114,6 @@ async function describeVideo(item, { deadlineAt, project }) {
     `contact sheet (16 frames, 4x4): ${sheet}, read it with the Read tool`,
     'for one frame at full size, use the media_frame tool with the path and a position',
   ].join('\n');
-}
-
-function describe(item, context) {
-  return item.kind === 'video' ? describeVideo(item, context) : describeAudio(item, context);
 }
 
 function createHookOutput(additionalContext) {
@@ -168,18 +146,27 @@ async function main() {
       print({ continue: true });
       return;
     }
-    const config = readConfig(process.env);
-    const deadlineAt = Date.now() + config.deadlineMs;
+    const media = await loadDist('tools/media-tools.js');
+    if (!media) {
+      print(createHookOutput('[Media] the plugin build is missing'));
+      return;
+    }
+    const settings = media.mediaSettings(process.env);
+    const deadlineAt = Date.now() + settings.deadlineMs;
     const blocks = [];
     for (const item of items) {
       if (Date.now() >= deadlineAt) {
         blocks.push(DEADLINE_LINE);
         break;
       }
-      blocks.push(await describe(item, { config, deadlineAt, project }));
-      if (blocks.at(-1) === DEADLINE_LINE) break;
+      const block =
+        item.kind === 'video'
+          ? await describeVideo(item, { media, deadlineAt, project })
+          : await describeAudio(item, { settings, deadlineAt, project });
+      blocks.push(block);
+      if (block === DEADLINE_LINE) break;
     }
-    print(blocks.length > 0 ? createHookOutput(blocks.join('\n\n')) : { continue: true });
+    print(createHookOutput(blocks.join('\n\n')));
   } catch {
     print({ continue: true });
   }
