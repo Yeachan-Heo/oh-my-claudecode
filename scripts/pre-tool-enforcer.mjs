@@ -2794,6 +2794,23 @@ ${hookOutput.additionalContext}`
   return merged;
 }
 
+// The instruction of a tool policy in the instruct decision (lib/tool-policy.mjs) rides on the output of the call, unless it denies.
+let toolPolicyContext = '';
+function withToolPolicyContext(output) {
+  if (!toolPolicyContext || !output || typeof output !== 'object') return output;
+  const hookOutput = output.hookSpecificOutput && typeof output.hookSpecificOutput === 'object' ? output.hookSpecificOutput : {};
+  if (hookOutput.permissionDecision === 'deny') return output;
+  const context = typeof hookOutput.additionalContext === 'string' && hookOutput.additionalContext
+    ? `${toolPolicyContext}
+
+${hookOutput.additionalContext}`
+    : toolPolicyContext;
+  const merged = { ...output, hookSpecificOutput: { ...hookOutput, hookEventName: 'PreToolUse', additionalContext: context } };
+  delete merged.suppressOutput; // the instruction is meant to be seen
+  toolPolicyContext = '';
+  return merged;
+}
+
 // The note of a Bash rewrite (OMC_BASH_INTERCEPT, bash-intercept.mjs) rides on the output that carries the new command (updatedInput), unless
 // it denies. The note is set only when the rewrite is decided, after every refusal, so an output without updatedInput never takes it.
 let rewriteNote = '';
@@ -2995,6 +3012,7 @@ function emitPreToolUseOutput(output, input, space = 0) {
   output = settlePoolReservation(output, input);
   output = withHandoffContext(output);
   output = withShellCheckContext(output);
+  output = withToolPolicyContext(output);
   output = withRewriteNote(output);
   output = withContentRuleContext(output);
   // With the text cleaning switch on, every text of the output (a refusal, a model routing notice, the shell check warnings, the
@@ -3488,6 +3506,36 @@ async function main() {
           return;
         }
         if (verdict?.context) shellCheckContext = verdict.context;
+      } catch { /* fail-open */ }
+    }
+
+    // Opt-in tool policy catalog (lib/tool-policy.mjs): the policies that a .omc/tool-policies*.json file or ~/.omc/tool-policies.json
+    // enables decide the call. OMC_TOOL_POLICIES=0 turns it off. Fail-open: an error here leaves the hook as without the catalog.
+    if (process.env.OMC_TOOL_POLICIES !== '0') {
+      try {
+        const { evaluateToolPolicies } = await import('./lib/tool-policy.mjs');
+        const verdict = evaluateToolPolicies({
+          toolName,
+          toolInput: data.toolInput || data.tool_input || {},
+          cwd: typeof data.cwd === 'string' && data.cwd !== '' ? data.cwd : directory,
+          permissionMode: typeof data.permission_mode === 'string' ? data.permission_mode : '',
+          careful: sessionId !== '' && process.env.OMC_SESSION_GUARD === '1' && readGuardState(stateDir, sessionId)?.careful === true,
+          stateDir,
+        });
+        if (verdict?.decision === 'deny' || verdict?.decision === 'ask') {
+          emitPreToolUseOutput({
+            continue: true,
+            hookSpecificOutput: {
+              hookEventName: 'PreToolUse',
+              permissionDecision: verdict.decision,
+              permissionDecisionReason: verdict.decision === 'deny'
+                ? denialReasonWithCounter('tool-policy', verdict.reason, data, stateDir)
+                : verdict.reason,
+            },
+          }, data);
+          return;
+        }
+        if (verdict?.decision === 'instruct') toolPolicyContext = verdict.reason;
       } catch { /* fail-open */ }
     }
 
