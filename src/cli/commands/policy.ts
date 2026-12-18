@@ -4,14 +4,25 @@
  */
 
 import { Command } from 'commander';
-import { resolve } from 'path';
+import { join, resolve } from 'path';
+import { clearSecurityConfigCache, getSecurityConfig } from '../../lib/security-config.js';
+import { checkPolicy } from '../../policy/check.js';
+import { collectEvidence, type EvidenceOptions } from '../../policy/evidence.js';
 import { POLICY_RELATIVE_PATH, readPolicyFile } from '../../policy/schema.js';
 import type { PolicyFinding } from '../../policy/types.js';
 
 export interface PolicyCheckOptions {
-  /** Directory the policy file is resolved against; the current directory by default. */
+  /** Directory the policy file and the repository files are resolved against; the current directory by default. */
   cwd?: string;
   json?: boolean;
+  /** Locations of the configuration files; the defaults are the real ones (tests point them into a temporary root). */
+  evidence?: EvidenceOptions;
+}
+
+// The OMC security switches are read only when the policy requires one, so a check without it reads nothing extra.
+function omcSecurity(): ReturnType<typeof getSecurityConfig> {
+  clearSecurityConfigCache();
+  return getSecurityConfig();
 }
 
 function printFindings(findings: PolicyFinding[], json: boolean | undefined): void {
@@ -29,15 +40,18 @@ function printFindings(findings: PolicyFinding[], json: boolean | undefined): vo
   }
 }
 
-/** Runs `omc policy check` and prints the findings. Returns the exit code. */
+/** Runs `omc policy check` and prints the findings. Returns the exit code. An invalid policy file gives only its own findings. */
 export function policyCheckCommand(options: PolicyCheckOptions): number {
   try {
-    const file = readPolicyFile(resolve(options.cwd ?? process.cwd(), POLICY_RELATIVE_PATH));
+    const cwd = resolve(options.cwd ?? process.cwd());
+    const file = readPolicyFile(join(cwd, POLICY_RELATIVE_PATH));
     if (!file.exists) {
       console.error(`policy: no ${POLICY_RELATIVE_PATH} in this directory`);
       return 2;
     }
-    const findings = file.findings;
+    const findings = file.policy === null
+      ? file.findings
+      : checkPolicy(file.policy, collectEvidence({ cwd, ...options.evidence }), { security: omcSecurity });
     printFindings(findings, options.json);
     return findings.length === 0 ? 0 : 1;
   } catch (error) {
