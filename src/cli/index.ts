@@ -56,7 +56,7 @@ import { consentGrantCommand, consentListCommand, consentRevokeCommand } from '.
 import { sessionSearchCommand } from './commands/session-search.js';
 import { sessionFrictionReportCommand } from './commands/session-friction-report.js';
 import { reviewNotifyDrainCommand, reviewNotifySendCommand, reviewNotifyStatusCommand } from './commands/review-notify.js';
-import { larkInboxAckCommand, larkInboxListCommand, larkInboxReplyCommand } from './commands/lark.js';
+import { larkInboxAckCommand, larkInboxCatchUpCommand, larkInboxListCommand, larkInboxReplyCommand } from './commands/lark.js';
 import { qualityGatesListCommand } from './commands/quality-gates.js';
 import { teamCommand } from './commands/team.js';
 import { ralphthonCommand } from './commands/ralphthon.js';
@@ -1441,6 +1441,17 @@ larkInboxCmd
   .requiredOption('--text <text>', 'Reply text')
   .action(async (options) => {
     process.exit(await larkInboxReplyCommand(options));
+  });
+
+larkInboxCmd
+  .command('catch-up')
+  .description('Read one ascending page of a chat into the inbox; without --execute only preview')
+  .requiredOption('--route <name>', 'Inbox route name')
+  .requiredOption('--chat <id>', 'Lark chat id of the route')
+  .requiredOption('--start <time>', 'Start of the page, for example 2026-08-01T00:00:00Z')
+  .option('--execute', 'Write and read back the page, then move the route cursor')
+  .action(async (options) => {
+    process.exit(await larkInboxCatchUpCommand(options));
   });
 
 larkInboxCmd

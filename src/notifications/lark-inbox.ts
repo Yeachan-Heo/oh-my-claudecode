@@ -4,10 +4,10 @@
  * captured -> processing -> replied -> acked. A reply is acknowledged only after the sent reply reads back.
  */
 
-import { chmodSync, mkdirSync, readdirSync, readFileSync, statSync } from "fs";
+import { chmodSync, mkdirSync, readdirSync, readFileSync } from "fs";
 import { join } from "path";
 import { atomicWriteFileSync } from "../lib/atomic-write.js";
-import { addReaction, readMessage, replyText, type FeishuDomain } from "./feishu.js";
+import { addReaction, listMessages, readMessage, replyText, type FeishuDomain, type FeishuMessage } from "./feishu.js";
 
 export type LarkInboxState = "captured" | "processing" | "replied" | "acked";
 
@@ -137,6 +137,87 @@ export async function replyItem(options: {
   if (replyMessageId === undefined) throw new Error("Lark did not return the id of the reply");
   const replied = advance(stateDir, route, messageId, "processing", "replied", { replyMessageId });
   return (await verifyReplyAndAck(stateDir, route, replied, domain, token)) ?? replied;
+}
+
+/** Result of one catch-up page. Without `execute` nothing is written and `captured` stays 0. */
+export interface CatchUpResult {
+  route: string;
+  execute: boolean;
+  /** Messages on the page, oldest first */
+  pageSize: number;
+  /** Messages of the page that the inbox does not hold yet */
+  newMessageIds: string[];
+  /** Messages newly written by this call */
+  captured: number;
+  /** Create time of the newest message of the page; the cursor moves here with `execute` */
+  cursorMs: number | null;
+}
+
+function textOf(message: FeishuMessage): string {
+  if (message.msg_type !== "text") return "";
+  try {
+    const text = (JSON.parse(message.body?.content ?? "{}") as { text?: unknown }).text;
+    return typeof text === "string" ? text : "";
+  } catch {
+    return "";
+  }
+}
+
+/**
+ * Reads one ascending page of a chat from startTimeSec into the inbox of a route. Without `execute` it only reports what
+ * would be written. With `execute` it first writes every message and reads each one back, and only then moves the
+ * route cursor, so a repeated call never duplicates a message id.
+ */
+export async function catchUpInbox(options: {
+  stateDir: string;
+  route: string;
+  chatId: string;
+  domain: FeishuDomain;
+  token: string;
+  startTimeSec: number;
+  execute: boolean;
+}): Promise<CatchUpResult> {
+  const { stateDir, route, chatId, domain, token, startTimeSec, execute } = options;
+  const page = await listMessages({ domain, chatId, startTimeSec, token });
+  const events: CapturedLarkEvent[] = page.items.map((message) => ({
+    kind: "message",
+    messageId: message.message_id,
+    route,
+    chatId: message.chat_id || chatId,
+    senderId: message.sender?.id ?? "",
+    text: textOf(message),
+    createTimeMs: Number(message.create_time),
+  }));
+  const fresh = events.filter((event) => readItem(stateDir, route, event.messageId) === null);
+  const newest = events.reduce<number | null>((max, event) => (max === null || event.createTimeMs > max ? event.createTimeMs : max), null);
+  const result: CatchUpResult = {
+    route,
+    execute,
+    pageSize: events.length,
+    newMessageIds: fresh.map((event) => event.messageId),
+    captured: 0,
+    cursorMs: newest,
+  };
+  if (!execute) return result;
+
+  for (const event of events) {
+    if (captureItem(stateDir, event)) result.captured++;
+  }
+  for (const event of events) {
+    if (readItem(stateDir, route, event.messageId) === null) throw new Error(`inbox readback missed ${event.messageId}; cursor not moved`);
+  }
+  if (newest !== null) writeCursor(stateDir, route, newest);
+  return result;
+}
+
+/** The route cursor: create time (ms) of the newest message the catch-up has read back. */
+function writeCursor(stateDir: string, route: string, cursorMs: number): void {
+  inboxDir(stateDir, route);
+  const root = join(stateDir, "lark", "inbox");
+  mkdirSync(root, { recursive: true, mode: 0o700 });
+  const path = join(root, `${route}.cursor.json`);
+  atomicWriteFileSync(path, `${JSON.stringify({ lastCreateTimeMs: cursorMs })}\n`);
+  chmodSync(path, 0o600);
 }
 
 /** acked only for a replied item whose reply reads back; the caller sees the state that remains. */

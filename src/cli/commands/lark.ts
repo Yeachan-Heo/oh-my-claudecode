@@ -5,7 +5,7 @@
 
 import { getOmcRoot } from "../../lib/worktree-paths.js";
 import { getTenantToken, type FeishuDomain } from "../../notifications/feishu.js";
-import { ackItem, listItems, replyItem } from "../../notifications/lark-inbox.js";
+import { ackItem, catchUpInbox, listItems, replyItem } from "../../notifications/lark-inbox.js";
 import { larkProviderEnabled, resolveLarkProfiles } from "../../notifications/lark-profiles.js";
 
 export class LarkCliError extends Error {
@@ -94,6 +94,28 @@ export async function larkInboxAckCommand(options: { route: string; message: str
       token: await tokenOf(runtime),
     });
     process.stdout.write(`${item.messageId} ${item.state}\n`);
+    return 0;
+  } catch (error) {
+    return fail(error);
+  }
+}
+
+/** omc lark inbox catch-up --route <name> --chat <id> --start <time> [--execute]: one ascending page of the chat. */
+export async function larkInboxCatchUpCommand(options: { route: string; chat: string; start: string; execute?: boolean }): Promise<number> {
+  try {
+    const runtime = larkRuntime();
+    const startMs = Date.parse(options.start);
+    if (!Number.isFinite(startMs)) throw new LarkCliError("--start needs a time, for example 2026-08-01T00:00:00Z");
+    const result = await catchUpInbox({
+      stateDir: runtime.stateDir,
+      route: options.route,
+      chatId: options.chat,
+      domain: runtime.domain,
+      token: await tokenOf(runtime),
+      startTimeSec: Math.floor(startMs / 1000),
+      execute: options.execute === true,
+    });
+    process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
     return 0;
   } catch (error) {
     return fail(error);
