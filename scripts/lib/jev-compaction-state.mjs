@@ -20,7 +20,8 @@
  * 3. After a compaction (SessionStart, source `compact`) the newest unclaimed module record of the
  *    session explains it. When the record says the built-in summary ran (fallback, shadow) or there is
  *    no record (`module_missing`), the registry goes to the model as additional context (at most
- *    REGISTRY_CHARS characters); after a Jev compaction the messages stayed verbatim, so it is left
+ *    REGISTRY_CHARS characters). After a Jev compaction the messages stayed verbatim, so the registry goes in only when that
+ *    compaction removed something (see removedAfterJev), and then without the open tasks, which stay in the conversation.
  *    out. MISSING_TO_NOTIFY `module_missing` within a day give one systemMessage. With
  *    OMC_JEV_COMPACT_REGISTRY_BY_WINDOW=1 the limits of that text (characters, changed files, git
  *    lines, tasks) are multiplied by window / REFERENCE_WINDOW, `window` being that of the claimed
@@ -58,8 +59,10 @@ import { fileURLToPath } from 'node:url';
 
 import { parseJevEnv, resolveJevLogMaxBytes, rotateJevLog } from '../jev-resolve.mjs';
 import { atomicWriteFileSync } from './atomic-write.mjs';
+import { renderBinding } from './jev-binding.mjs';
 import { maskSecrets } from './jev-mask.mjs';
 import { cleanForJevLong } from './jev-series-mask.mjs';
+import { transcriptAgent } from './jev-task-list.mjs';
 
 export const POINT = 'compaction';
 export const REGISTRY_CHARS = 1500;
@@ -157,6 +160,11 @@ export function registryPath(sessionId, agentId, env = process.env) {
   return join(stateDirOf(env), 'compaction-registry', `${safeName(sessionId)}--${agentId ? safeName(agentId) : 'main'}.jsonl`);
 }
 
+/** The file the module writes the owner's prohibitions to before the host's summary runs (OMC_JEV_COMPACT_BINDING=active). */
+export function bindingPath(sessionId, agentId, env = process.env) {
+  return join(stateDirOf(env), 'compaction-binding', `${safeName(sessionId)}--${agentId ? safeName(agentId) : 'main'}.json`);
+}
+
 // Small whole-file state; a failed write keeps the old content (the next event writes again).
 function writeAtomic(path, text) {
   try { atomicWriteFileSync(path, text); return true; } catch { return false; }
@@ -194,8 +202,11 @@ export function errorKey(tool, input) {
   return `${tool} ${responseText(i).slice(0, 100)}`;
 }
 
-/** Registry events of one PostToolUse ("post") or PostToolUseFailure ("failure") input. */
-export function recordCompactionState(kind, data, env = process.env) {
+/**
+ * Registry events of one PostToolUse ("post") or PostToolUseFailure ("failure") input. `listRecord` is the task list of the agent after a
+ * list call (see recordListCall in jev-task-list.mjs), or null: the open tasks of that list are the tasks event of the call.
+ */
+export function recordCompactionState(kind, data, env = process.env, listRecord = null) {
   try {
     const sessionId = data?.session_id || data?.sessionId;
     if (!sessionId || !compactionEnabled(env)) return;
@@ -224,6 +235,8 @@ export function recordCompactionState(kind, data, env = process.env) {
         events.push({ t: 'tasks', v: input.todos.filter((x) => x && x.status !== 'completed').slice(0, taskRecordCap(env)).map((x) => ({ text: taskText(x.content ?? x.activeForm, env), status: String(x.status ?? '') })) });
       } else if (/(^|__)update_plan$/.test(tool) && Array.isArray(input.items)) {
         events.push({ t: 'tasks', v: input.items.filter((x) => x && x.status !== 'completed').slice(0, taskRecordCap(env)).map((x) => ({ text: taskText(x.content, env), status: String(x.status ?? '') })) });
+      } else if (/(^|__)task_list$/.test(tool) && Array.isArray(listRecord?.items)) {
+        events.push({ t: 'tasks', v: listRecord.items.filter((x) => x && x.status !== 'completed').slice(0, taskRecordCap(env)).map((x) => ({ text: taskText(x.content, env), status: String(x.status ?? '') })) });
       } else if (tool === 'TaskCreate' && (input.subject || input.description)) {
         events.push({ t: 'task+', id: taskIdOf(data.tool_response) ?? null, text: taskText(input.subject || input.description, env) });
       } else if (tool === 'TaskUpdate' && input.taskId !== undefined) {
@@ -259,19 +272,25 @@ export function foldRegistry(sessionId, agentId, env = process.env, budgets = RE
 
 const STATUS_LABEL = { in_progress: 'in progress', pending: 'pending' };
 
-/** The registry as text for the model, at most `budgets.chars` characters (REGISTRY_CHARS by default); '' when there is nothing to say. */
-export function renderRegistry(sessionId, agentId, env = process.env, writers, budgets = REFERENCE_BUDGETS) {
+/**
+ * The registry as text for the model, at most `budgets.chars` characters (REGISTRY_CHARS by default); '' when there is nothing to say.
+ * `options.afterJev`: the text follows a Jev compaction that removed something, so the open tasks are left out (see afterSessionStart).
+ */
+export function renderRegistry(sessionId, agentId, env = process.env, writers, budgets = REFERENCE_BUDGETS, options = {}) {
   const reg = foldRegistry(sessionId, agentId, env, budgets);
   if (!reg) return '';
   const lines = [];
-  if (reg.tasks.length) lines.push('Open tasks: ' + reg.tasks.map((x) => `[${STATUS_LABEL[x.status] || x.status || '?'}] ${x.text}`).join('; '));
+  // After a Jev compaction (options.afterJev) the tasks stay in the conversation, so they are not written again.
+  if (reg.tasks.length && !options.afterJev) lines.push('Open tasks: ' + reg.tasks.map((x) => `[${STATUS_LABEL[x.status] || x.status || '?'}] ${x.text}`).join('; '));
   if (reg.error) lines.push(`Last tool error with no later successful call of the same: ${reg.error.tool}(${reg.error.input}): ${reg.error.text}`);
   if (reg.git.length) lines.push('Recent git changes: ' + reg.git.join(' | '));
   // With the cleaning writers of the SessionStart hook a changed file is written exactly (escaped, not cleaned), and a text over
   // the limit is cut by whole lines.
   const files = writers ? reg.files.map((file) => writers.escapeIdentifier(file, 250)) : [...reg.files];
   if (!lines.length && !files.length) return '';
-  const head = '[OMC: work state from before the compaction that the summary may have left out]';
+  const head = options.afterJev
+    ? '[OMC: work state from before the compaction; the calls that changed these files were removed from the conversation]'
+    : '[OMC: work state from before the compaction that the summary may have left out]';
   let text;
   for (;;) { // drop the oldest changed files first until the text fits
     const fileLine = files.length ? [`Changed files (newest last): ${files.join('; ')}`] : [];
@@ -294,9 +313,6 @@ function appendRows(logDir, rows, env = process.env) {
     return true;
   } catch { return false; }
 }
-
-// The agent whose transcript a SessionStart names (<session>/subagents/agent-<id>.jsonl), else undefined.
-const agentOfTranscript = (path) => { const m = /[\\/]subagents[\\/]agent-([^\\/]+)\.jsonl$/.exec(String(path ?? '')); return m ? m[1] : undefined; };
 
 // A session that started before the module file was installed runs the classic hooks of the new
 // version but not the module (mods load at session start), so its compactions say nothing about it.
@@ -491,13 +507,26 @@ function claim(entries, data, now) {
   const fresh = entries
     .filter((x) => x.record?.event === 'compact' && now - Date.parse(x.record.ts) < RECORD_MATCH_MS)
     .sort((a, b) => Date.parse(b.record.ts) - Date.parse(a.record.ts));
-  const agent = agentOfTranscript(data.transcript_path);
+  const agent = transcriptAgent(data.transcript_path);
   if (agent) {
     const exact = fresh.find((x) => x.record.agent_id === agent || x.record.agent_id === `agent-${agent}`);
     if (exact) return exact;
   }
   return fresh.find((x) => x.record.agent_id === null || x.record.agent_id === undefined) || fresh[0];
 }
+
+// The owner's prohibitions a SessionStart after a compaction puts back into the context (the module writes them, see hooks/jev-compaction.mjs keepBinding).
+const bindingOn = (env) => String(env.OMC_JEV_COMPACT_BINDING ?? '').trim() === 'active';
+// The binding file of the claimed record: read and removed here, whatever it holds; its blocks count only when its ts is the record's.
+function takeBinding(sessionId, record, env) {
+  const path = bindingPath(sessionId, record.agent_id, env);
+  const saved = readJson(path, undefined);
+  try { rmSync(path, { force: true }); } catch { /* the startup sweep removes it */ }
+  return saved && saved.ts === record.ts ? renderBinding(saved.blocks).text : '';
+}
+
+// A Jev compaction that cut calls from the conversation (cascade_dropped), merged traces (series) or left a checkpoint: the files those calls changed are then named only by the registry.
+const removedAfterJev = (record) => record.cascade_dropped > 0 || Boolean(record.series?.installed) || Boolean(record.checkpoint?.installed);
 
 /**
  * SessionStart: move the session's module records to compaction.jsonl; after a compaction return
@@ -521,7 +550,7 @@ export function afterSessionStart(data, { logDir, writers } = {}, env = process.
     const rows = merged.map((x) => x.record ?? { ts: new Date(now).toISOString(), point: POINT, event: 'bad_module_file', session_id: sessionId, agent_id: null, file: x.name });
     const out = {};
     if (data.source === 'compact') {
-      const agent = claimed ? claimed.record.agent_id : (agentOfTranscript(data.transcript_path) ?? data.agent_id ?? null);
+      const agent = claimed ? claimed.record.agent_id : (transcriptAgent(data.transcript_path) ?? data.agent_id ?? null);
       if (!claimed && startedBeforeModule(data.transcript_path)) {
         // The session started before the module was installed: not a missing module, but the built-in
         // summary ran, so the registry still goes in.
@@ -530,10 +559,13 @@ export function afterSessionStart(data, { logDir, writers } = {}, env = process.
         rows.push({ ts: new Date(now).toISOString(), point: POINT, event: 'module_missing', session_id: sessionId, agent_id: data.agent_id ?? null, agent_type: data.agent_type ?? null });
         if (noteMissing(stateDir, now)) out.systemMessage = MISSING_MESSAGE;
       }
-      if (!claimed || claimed.record.result !== 'jev') {
+      if (!claimed || claimed.record.result !== 'jev' || removedAfterJev(claimed.record)) {
         const budgets = registryByWindowOn(env) && claimed ? registryBudgets(claimed.record.window) : undefined;
-        const text = renderRegistry(sessionId, agent, env, writers, budgets);
-        if (text) out.context = text;
+        const text = renderRegistry(sessionId, agent, env, writers, budgets, { afterJev: claimed?.record.result === 'jev' });
+        // The owner's prohibitions go after the registry text, in the same context, after an empty line.
+        const binding = claimed && bindingOn(env) ? takeBinding(sessionId, claimed.record, env) : '';
+        const context = [text, binding].filter(Boolean).join('\n\n');
+        if (context) out.context = context;
       }
     }
     if (appendRows(target, rows, env)) {
@@ -542,6 +574,7 @@ export function afterSessionStart(data, { logDir, writers } = {}, env = process.
     if (data.source === 'startup') {
       sweep(spoolDir, now);
       sweep(join(stateDir, 'compaction-registry'), now);
+      sweep(join(stateDir, 'compaction-binding'), now);
     }
     if (data.source !== 'compact') {
       sweepPastes(sessionId, now, env);

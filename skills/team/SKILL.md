@@ -46,48 +46,7 @@ The `swarm` compatibility alias was removed in #1131.
 
 ## Architecture
 
-```
-User: "/team 3:executor fix all TypeScript errors"
-              |
-              v
-      [TEAM ORCHESTRATOR (Lead)]
-              |
-              +-- Use the session's implicit Claude Code team
-              |       -> no TeamCreate call; lead remains current session
-              |
-              +-- Analyze & decompose task into subtasks
-              |       -> explore/architect produces subtask list
-              |
-              +-- Create task list entries from the implementation plan
-              |       -> TODO/task entries #1, #2, #3 with dependencies
-              |
-              +-- Update task-list entries (pre-assign owners)
-              |       -> task #1 owner=worker-1, etc.
-              |
-              +-- Task(name="worker-1") x 3
-              |       -> spawns teammates into the team
-              |
-              +-- Monitor loop
-              |       <- teammate messages (auto-delivered by the active team surface)
-              |       -> task-list/TodoWrite review for progress
-              |       -> message teammates through the active team surface to unblock/coordinate
-              |
-              +-- Completion
-                      -> request shutdown from each teammate through the active team surface
-                      <- shutdown acknowledgement from teammates
-                      -> for omc team tmux workers, verify native runtime shutdown
-                      -> state_clear(mode="team", session_id="<current_session_id>")
-                      -> preserve shared/legacy state for explicit --all cleanup
-```
-
-**Native Claude Code team model (2.1.178+):**
-
-```
-- No per-team ~/.claude/teams/<name>/ directory is created by this skill.
-- No TeamCreate/TeamDelete calls are available.
-- `team_name` is accepted by native Claude Code only as ignored legacy metadata; do not rely on it for routing.
-- Spawn teammates directly via Agent/Task with `name="worker-N"`.
-```
+The architecture diagram of the team runtime is in `reference.md`, section `Architecture`.
 
 ## Goal Workflow Relationship
 
@@ -135,6 +94,7 @@ Each pipeline stage uses **specialized agents** -- not just executors. The lead 
 - **team-verify**
   - Entry: execution pass finishes.
   - Agents: `verifier` + task-appropriate reviewers (see routing table).
+  - Runs the full build and test suite once for the team, since workers carry `verification: parent` (see Agent Preamble).
   - Exit (pass): verification gates pass with no required follow-up.
   - Exit (fail): fix tasks are generated and control moves to `team-fix`.
 - **team-fix**
@@ -155,42 +115,7 @@ Continue `team-exec -> team-verify -> team-fix` until:
 
 ### Stage Handoff Convention
 
-When transitioning between stages, important context — decisions made, alternatives rejected, risks identified — lives only in the lead's conversation history. If the lead's context compacts or agents restart, this knowledge is lost.
-
-**Each completing stage MUST produce a handoff document before transitioning.**
-
-The lead writes handoffs to `.omc/handoffs/<stage-name>.md`.
-
-#### Handoff Format
-
-```markdown
-## Handoff: <current-stage> → <next-stage>
-
-- **Decided**: [key decisions made in this stage]
-- **Rejected**: [alternatives considered and why they were rejected]
-- **Risks**: [identified risks for the next stage]
-- **Files**: [key files created or modified]
-- **Remaining**: [items left for the next stage to handle]
-```
-
-#### Handoff Rules
-
-1. **Lead reads previous handoff BEFORE spawning next stage's agents.** The handoff content is included in the next stage's agent spawn prompts, ensuring agents start with full context.
-2. **Handoffs accumulate.** The verify stage can read all prior handoffs (plan → prd → exec) for full decision history.
-3. **On team cancellation, handoffs survive** in `.omc/handoffs/` for session resume. They are not deleted by native Claude Code team cleanup; no `TeamDelete` call exists in Claude Code 2.1.178+.
-4. **Handoffs are lightweight.** 10-20 lines max. They capture decisions and rationale, not full specifications (those live in deliverable files like DESIGN.md).
-
-#### Example
-
-```markdown
-## Handoff: team-plan → team-exec
-
-- **Decided**: Microservice architecture with 3 services (auth, api, worker). PostgreSQL for persistence. JWT for auth tokens.
-- **Rejected**: Monolith (scaling concerns), MongoDB (team expertise is SQL), session cookies (API-first design).
-- **Risks**: Worker service needs Redis for job queue — not yet provisioned. Auth service has no rate limiting in initial design.
-- **Files**: DESIGN.md, TEST_STRATEGY.md
-- **Remaining**: Database migration scripts, CI/CD pipeline config, Redis provisioning.
-```
+The handoff format, its rules and an example are in `reference.md`, section `Stage Handoff Convention`.
 
 ### Resume and Cancel Semantics
 
@@ -202,14 +127,7 @@ The lead writes handoffs to `.omc/handoffs/<stage-name>.md`.
 
 ## Windows psmux tmux-compatible gate
 
-On native Windows, do **not** tell users that `/team` requires WSL or that tmux is unavailable until the actual tmux-compatible binary has been checked. Native [psmux](https://github.com/psmux/psmux) installs a `tmux`-compatible command (often `tmux` / `tmux.cmd`) and is a supported Team multiplexer.
-
-Before blocking or falling back on Windows:
-
-1. Check `tmux -V` (or the platform equivalent such as `where tmux` followed by `tmux -V`).
-2. Treat a successful psmux-backed `tmux -V` as tmux available.
-3. If psmux/tmux is available, continue the normal Team flow; do not emit WSL-required guidance.
-4. Only when no tmux-compatible binary is available, tell the user to install psmux for native Windows support or use WSL2 as an alternative.
+The native Windows check for the psmux multiplexer is in `reference.md`, section `Windows psmux tmux-compatible gate`.
 
 ## Workflow
 
@@ -488,6 +406,9 @@ A measurement brief also names the method (sample count, what one sample is,
 order). Record both in your result. When you write files, write only your
 exclusive output.
 
+== VERIFICATION ==
+This preamble carries `verification: parent`: all workers share one tree. Run only `lsp_diagnostics` and the tests of the files you changed. Do not run the full build or the full test suite; the team-verify stage runs them once for the team. List the exact commands for team-verify in your result.
+
 == BLOCKED TASKS ==
 If a task has blockedBy dependencies, skip it until those tasks are completed.
 Check TodoWrite or the active task-list surface periodically to see if blockers have been resolved.
@@ -519,37 +440,7 @@ This addendum must preserve the core rule: **worker = executor only, never leade
 
 ## Communication Patterns
 
-### Teammate to Lead (task completion report)
-
-```json
-{
-  "type": "message",
-  "recipient": "team-lead",
-  "content": "Completed task #1: Fixed 3 type errors in src/auth/login.ts and 2 in src/auth/session.ts. All files pass tsc --noEmit.",
-  "summary": "Task #1 complete"
-}
-```
-
-### Lead to Teammate (reassignment or guidance)
-
-```json
-{
-  "type": "message",
-  "recipient": "worker-2",
-  "content": "Task #3 is now unblocked. Also pick up task #5 which was originally assigned to worker-1.",
-  "summary": "New task assignment"
-}
-```
-
-### Broadcast (use sparingly -- sends N separate messages)
-
-```json
-{
-  "type": "broadcast",
-  "content": "STOP: shared types in src/types/index.ts have changed. Pull latest before continuing.",
-  "summary": "Shared types changed"
-}
-```
+The task report, reassignment and broadcast message formats are in `reference.md`, section `Communication Patterns`.
 
 ### Shutdown Protocol (BLOCKING)
 
@@ -618,134 +509,15 @@ teammates must return it, never fabricate one.
 
 ## CLI Workers (Codex and Gemini)
 
-The team skill supports **hybrid execution** combining Claude agent teammates with external CLI workers (Codex CLI and Gemini CLI). Both types can make code changes -- they differ in capabilities and cost. These are standalone CLI tools, not MCP servers.
-
-### Execution Modes
-
-Tasks are tagged with an execution mode during decomposition:
-
-| Execution Mode  | Provider               | Capabilities                                                                                                                                                                               |
-| --------------- | ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `claude_worker` | Claude agent           | Full Claude Code tool access (Read/Write/Edit/Bash/Task). Best for tasks needing Claude's reasoning + iterative tool use.                                                                  |
-| `codex_worker`  | Codex CLI (tmux pane)  | Full filesystem access in working_directory. Runs autonomously via tmux pane. Best for code review, security analysis, refactoring, architecture. Requires `npm install -g @openai/codex`. |
-| `gemini_worker`      | Gemini CLI (tmux pane)      | Full filesystem access in working_directory. Runs autonomously via tmux pane. Best for UI/design work, documentation, large-context tasks. Requires `npm install -g @google/gemini-cli` (enterprise/API-key tier). |
-| `antigravity_worker` | Antigravity CLI (tmux pane) | Full filesystem access in working_directory. Runs autonomously via tmux pane. Same strengths as gemini_worker; Google's successor to the Gemini CLI. Install per the [official instructions](https://antigravity.google) (`agy` binary). |
-
-### Explicit CLI worker syntax
-
-- `/team N:codex "<task>"`, `N:gemini`, and `N:antigravity` start the CLI workers with `omc team N:<agent> "<task>"`, for example `omc team 2:codex "review architecture"`.
-- How CLI workers run in tmux panes and their startup evidence timeouts are in [reference.md](reference.md).
-
-### When to Route Where
-
-| Task Type                        | Best Route                     | Why                                                 |
-| -------------------------------- | ------------------------------ | --------------------------------------------------- |
-| Iterative multi-step work        | Claude teammate                | Needs tool-mediated iteration + team communication  |
-| Code review / security audit     | CLI worker or specialist agent | Autonomous execution, good at structured analysis   |
-| Architecture analysis / planning | architect Claude agent         | Strong analytical reasoning with codebase access    |
-| Refactoring (well-scoped)        | CLI worker or executor agent   | Autonomous execution, good at structured transforms |
-| UI/frontend implementation       | designer Claude agent          | Design expertise, framework idioms                  |
-| Large-scale documentation        | writer Claude agent            | Writing expertise + large context for consistency   |
-| Build/test iteration loops       | Claude teammate                | Needs Bash tool + iterative fix cycles              |
-| Tasks needing team coordination  | Claude teammate                | Needs team/conversation status updates              |
-
-### Example: Hybrid Team with CLI Workers
-
-```
-/team 3:executor "refactor auth module with security review"
-
-Task decomposition:
-#1 [codex_worker] Security review of current auth code -> output to .omc/research/auth-security.md
-#2 [codex_worker] Refactor auth/login.ts and auth/session.ts (uses #1 findings)
-#3 [claude_worker:designer] Redesign auth UI components (login form, session indicator)
-#4 [claude_worker] Update auth tests + fix integration issues
-#5 [gemini_worker] Final code review of all changes
-```
-
-The lead runs #1 (Codex security analysis), then #2 and #3 in parallel (Codex refactors backend, designer agent redesigns frontend), then #4 (Claude teammate handles test iteration), then #5 (Gemini final review).
-
-### Pre-flight Analysis (Optional)
-
-For large ambiguous tasks, run analysis before team creation:
-
-1. Spawn `Task(subagent_type="oh-my-claudecode:planner", ...)` with task description + codebase context
-2. Use the analysis to produce better task decomposition
-3. Create team and tasks with enriched context
-
-This is especially useful when the task scope is unclear and benefits from external reasoning before committing to a specific decomposition.
+Usage of CLI workers, the routing table, a hybrid example and the pre-flight analysis are in `reference.md`, section `CLI Workers (Codex and Gemini)`.
 
 ## Error Handling
 
-### Teammate Fails a Task
-
-1. Teammate reports the failure to the lead through the active team/conversation surface
-2. Lead decides: retry (reassign same task to same or different worker) or skip
-3. To reassign: update the active task-list entry with the new owner, then message the new owner through the active team surface
-
-### Teammate Gets Stuck (No Messages)
-
-1. Lead detects via TodoWrite or the active task-list surface -- task stuck in `in_progress` for too long
-2. Lead messages the teammate asking for status through the active team surface
-3. If no response, consider the teammate dead
-4. Reassign the task to another worker through the active task-list surface
-
-### Dependency Blocked
-
-1. If a blocking task fails, the lead must decide whether to:
-   - Retry the blocker
-   - Remove the dependency by updating the active task-list entry's `blockedBy` metadata
-   - Skip the blocked task entirely
-2. Communicate decisions to affected teammates through the active team surface
-
-### Teammate Crashes
-
-1. Internal tracking for that teammate will show unexpected status
-2. Lead reassigns orphaned tasks to remaining workers
-3. If needed, spawn a replacement teammate with `Task(name="worker-N", subagent_type="...")`
+The failure cases (a failed task, a stuck teammate, a blocked dependency and a crashed teammate) are in `reference.md`, section `Error Handling`.
 
 ## Team + Ralph Composition
 
-When the user invokes `/team ralph`, says "team ralph", or combines both keywords, team mode wraps itself in Ralph's persistence loop. This provides:
-
-- **Team orchestration** -- multi-agent staged pipeline with specialized agents per stage
-- **Ralph persistence** -- retry on failure, architect verification before completion, iteration tracking
-
-### Activation
-
-Team+Ralph activates when:
-
-1. User invokes `/team ralph "task"` or `/oh-my-claudecode:team ralph "task"`
-2. Keyword detector finds both `team` and `ralph` in the prompt
-3. Hook detects `MAGIC KEYWORD: RALPH` alongside team context
-
-### State Linkage
-
-Both modes write their own state files with cross-references:
-
-```
-// Team state (via state_write)
-state_write(mode="team", session_id="<current_session_id>", active=true, current_phase="team-plan", state={
-  "team_name": "build-rest-api",
-  "linked_ralph": true,
-  "task": "build a complete REST API"
-})
-
-// Ralph state (via state_write)
-state_write(mode="ralph", session_id="<current_session_id>", active=true, iteration=1, max_iterations=10, current_phase="execution", state={
-  "linked_team": true,
-  "team_name": "build-rest-api"
-})
-```
-
-### Execution Flow
-
-1. Ralph outer loop starts (iteration 1)
-2. Team pipeline runs: `team-plan -> team-prd -> team-exec -> team-verify`
-3. If `team-verify` passes: Ralph runs architect verification (STANDARD tier minimum)
-4. If architect approves: both modes complete, run `/oh-my-claudecode:cancel`
-5. If `team-verify` fails OR architect rejects: team enters `team-fix`, then loops back to `team-exec -> team-verify`
-6. If fix loop exceeds `max_fix_loops`: Ralph increments iteration and retries the full pipeline
-7. If Ralph exceeds `max_iterations`: terminal `failed` state
+Activation, state linkage and the execution flow of team plus ralph are in `reference.md`, section `Team + Ralph Composition`.
 
 ## Idempotent Recovery
 
@@ -797,27 +569,7 @@ Worktree-backed workers are described in `docs/TEAM-WORKTREE-MODE.md`.
 
 ## Gotchas
 
-1. **Internal/lifecycle task entries may pollute task-list output** -- If Claude Code reports internal lifecycle entries for spawned teammates, filter them when counting real task progress. The subject of an internal task is often the teammate's name.
-
-2. **No atomic claiming** -- Native task-list/TodoWrite state does not provide transactional claiming. Two teammates could race to claim the same task. **Mitigation:** The lead should pre-assign owners before spawning teammates. Teammates should only work on tasks assigned to them.
-
-3. **Task IDs are strings when exposed by task-list tools** -- IDs may be auto-incrementing strings ("1", "2", "3"), not integers. Always pass string values to `taskId` fields when using task-list tools.
-
-4. **No TeamDelete cleanup** -- Claude Code 2.1.178+ removed `TeamDelete`; use shutdown messages plus OMC state cleanup.
-
-5. **Messages are auto-delivered** -- Teammate messages arrive to the lead as new conversation turns. No polling or inbox-checking is needed for inbound messages. However, if the lead is mid-turn (processing), messages queue and deliver when the turn ends.
-
-6. **Do not put secrets in teammate prompts** -- Prompts can be retained in logs, state, or conversation history. Keep credentials and sensitive data out of teammate prompts.
-
-7. **Shutdown acknowledgements are state/reporting events** -- After a teammate approves shutdown and terminates, track that acknowledgement in OMC state/reporting. Do not expect a Claude Code team membership config to update.
-
-8. **shutdown_response needs request_id** -- The teammate must extract the `request_id` from the incoming shutdown request JSON and pass it back. The format is `shutdown-{timestamp}@{worker-name}`. Fabricating this ID will cause the shutdown to fail silently.
-
-9. **Team name must be a valid slug** -- Use lowercase letters, numbers, and hyphens. Derive from the task description (e.g., "fix TypeScript errors" becomes "fix-ts-errors").
-
-10. **Broadcast is expensive** -- Each broadcast sends a separate message to every teammate. Use `message` (DM) by default. Only broadcast for truly team-wide critical alerts.
-
-11. **CLI worker lifetime follows the provider** -- See [reference.md](reference.md) (How CLI Workers Operate). Tmux CLI workers do not use Claude Code's native task-list or team messaging surfaces.
+The known pitfalls of the team runtime are in `reference.md`, section `Gotchas`.
 
 ## Parallel session caveats
 
