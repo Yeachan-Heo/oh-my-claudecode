@@ -134,6 +134,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_EVENT_LEDGER",
+      "class": "internal"
+    },
+    {
       "name": "OMC_EXTERNAL_MODELS_DEFAULT_ANTIGRAVITY_MODEL",
       "class": "internal"
     },
