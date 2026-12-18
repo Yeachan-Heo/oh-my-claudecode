@@ -1010,7 +1010,11 @@ While a group is enabled, the server sends one instructions line for it.
 
 ## Music
 
-Opt-in group `music`. `generate_music` writes a song to an MP3 file in the project with Letta Cloud (see [TTS](#tts) for the file rules). It takes `prompt` with `music_length_ms` (3000 to 600000), or `composition_plan` (up to 30 chunks of 3000 to 120000 ms, length is their sum), never both, and `output_path` ending in `.mp3`. The model is `music_v2_5`; the format `mp3_48000_192` is a query parameter. The call waits for the whole song (up to 15 minutes) and returns the path and size. A 402 reply names the credits and is not retried; a 500 reply is retried once. The song never enters the model context.
+Opt-in group `music` (`OMC_ENABLE_TOOLS=music`).
+
+#### `generate_music`
+
+`generate_music` writes a song to an MP3 file in the project with Letta Cloud (see [TTS](#tts) for the file rules). It takes `prompt` with `music_length_ms` (3000 to 600000), or `composition_plan` (up to 30 chunks of 3000 to 120000 ms, length is their sum), never both, and `output_path` ending in `.mp3`. The model is `music_v2_5`; the format `mp3_48000_192` is a query parameter. The call waits for the whole song (up to 15 minutes) and returns the path and size. A 402 reply names the credits and is not retried; a 500 reply is retried once. The song never enters the model context.
 
 ## Telegram
 
