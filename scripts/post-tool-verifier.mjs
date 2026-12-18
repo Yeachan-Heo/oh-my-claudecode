@@ -1381,7 +1381,13 @@ async function main() {
     const hookOutput = {};
     if (composed.message) hookOutput.additionalContext = composed.message;
     if (composed.updatedToolOutput !== undefined) hookOutput.updatedToolOutput = composed.updatedToolOutput;
-    if (listOutput) Object.assign(hookOutput, listOutput);
+    if (listOutput) {
+      const { additionalContext, ...rest } = listOutput;
+      if (additionalContext) {
+        hookOutput.additionalContext = combineMessages(hookOutput.additionalContext, additionalContext);
+      }
+      Object.assign(hookOutput, rest);
+    }
     if (Object.keys(hookOutput).length > 0) {
       response.hookSpecificOutput = { hookEventName: 'PostToolUse', ...hookOutput };
     }
