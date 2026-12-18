@@ -169,6 +169,7 @@ export function recordAssessment(options: RecordOptions): IterationRow & { judge
   if (kind === 'original' && rows.some((row) => row.kind === 'original') && !run.rescoreRequired.includes('original')) {
     throw new RefineError('duplicate-round', 'the original is already scored under this rubric');
   }
+  if (run.reviewOnly && kind !== 'original') throw new RefineError('review-only', 'this run is review-only: it scores the original and does not accept candidates');
   const incumbent = lastKept(rows);
   if (kind !== 'original' && !incumbent) throw new RefineError('no-baseline', 'score the original before any candidate');
   if (kind === 'best' && incumbent && incumbent.sha256 !== candidateSha) {
