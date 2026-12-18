@@ -184,7 +184,8 @@ export function createHubServer(options: HubServerOptions): Server {
       if (!matchesSecret(url.searchParams.get('secret') ?? undefined)) return sendError(res, 401, 'unauthorized', 'the secret is wrong');
       const cookie = `${COOKIE_NAME}=${encodeURIComponent(url.searchParams.get('secret') ?? '')}; Path=/; HttpOnly; SameSite=Strict${secureCookie ? '; Secure' : ''}`;
       res.writeHead(302, { Location: '/', 'Set-Cookie': cookie, 'Cache-Control': 'no-store' });
-      return res.end();
+      res.end();
+      return;
     }
     if (!authorized(req)) return sendError(res, 401, 'unauthorized', 'open the hub with ?secret=<OMC_HUB_SECRET> once');
     const nonce = randomBytes(16).toString('base64');
