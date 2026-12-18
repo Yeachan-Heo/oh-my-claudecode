@@ -371,6 +371,7 @@ export const lspRenameTool: ToolDefinition<{
   line: z.ZodNumber;
   character: z.ZodNumber;
   newName: z.ZodString;
+  apply: z.ZodOptional<z.ZodBoolean>;
 }> = {
   name: 'lsp_rename',
   description: 'Rename a symbol (variable, function, class, etc.) across all files in the project. Returns the list of edits that would be made. Does NOT apply the changes unless apply is true and OMC_LSP_APPLY=1.',
