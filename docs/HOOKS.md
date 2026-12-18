@@ -672,6 +672,17 @@ The hooks share one loader, `scripts/lib/context-text-loader.mjs`, which imports
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `OMC_CONTEXT_TEXT_SANITIZE` | (unset) | `1` or `true` enables the cleaning in the hooks listed above. Any other value leaves the messages unchanged. If the module cannot be loaded, the text is written uncleaned (fail-open). |
+| `OMC_CONTEXT_DEDUP` | (unset) | `1` or `true` makes the hooks below skip context that the transcript already holds (see [Context dedup](#context-dedup)). Ignored while `OMC_JEV_COMPACT_HOST_ATTACHMENTS` is `1` or `true`. |
+
+## Context dedup
+
+The host runs `UserPromptSubmit` also on turns it starts itself (scheduled tasks, `/loop`, background subagent reports), so `keyword-detector.mjs` and `skill-injector.mjs` can write the same context again on every such turn. With `OMC_CONTEXT_DEDUP=1` a part of the context is skipped when the transcript (`transcript_path` of the hook payload) holds it byte for byte, as part of a `hook_additional_context` attachment of the same hook event, written after the last `compact_boundary`. When every part is skipped the hook writes `{ "continue": true, "suppressOutput": true }`. Parts shorter than 40 characters are never skipped. The scan reads the transcript backwards and stops at the first boundary, reading at most 8 MiB from the end; a read error, a missing file or a match beyond that budget counts as not held, so the context is written.
+
+`post-tool-rules-injector.mjs` applies the same rule to the rules it has stored as injected in the session. A stored rule whose block (`[Rule: <path>]`, `[Match: ...]` and the body) is not in the transcript after the last boundary is removed from the store, so it is written again after a compaction that pushed it out of the history.
+
+The switch stays off for a session with `OMC_JEV_COMPACT_HOST_ATTACHMENTS=1` or `true`: the Jev module rebuilds the host's attachments, so the transcript on disk does not yet show what the host sent. Known limits: a rule block that the text cleaning (`OMC_CONTEXT_TEXT_SANITIZE`) or the envelope changes is not found, so that rule is written again on each call; and when the host does not record a hook's `additionalContext` as an attachment, the check never finds it and the context is written on every call, so enable the switch only after `scripts/probe-hook-context.mjs` shows that the host records it.
+
+Probe, run on a transcript the host wrote in a session with the hooks on: `node scripts/probe-hook-context.mjs <transcript.jsonl> [<text-file>]` prints the number of `hook_additional_context` attachments per hook event and of `compact_boundary` records, and with a text file whether an attachment holds that text byte for byte.
 
 ## Magic Keywords
 
