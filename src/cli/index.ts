@@ -51,6 +51,7 @@ import { ralphCommand } from './commands/ralph.js';
 import { doctorTeamRoutingCommand } from './commands/doctor-team-routing.js';
 import { doctorJevCommand } from './commands/doctor-jev.js';
 import { jevStatusCommand } from './commands/jev-status.js';
+import { docsExportCommand } from './commands/docs-export.js';
 import { capabilitiesCheckCommand, capabilitiesLockCommand } from './commands/capabilities.js';
 import { sessionSearchCommand } from './commands/session-search.js';
 import { sessionFrictionReportCommand } from './commands/session-friction-report.js';
@@ -217,6 +218,23 @@ program
   .addHelpText('after', `\n${ASK_USAGE}`)
   .action(async (args: string[]) => {
     await askCommand(args || []);
+  });
+
+// Document export: renders a Markdown file with a local pandoc (the doc-delivery skill runs it after the user confirms the text).
+const docsCmd = program
+  .command('docs')
+  .description('Document tools');
+
+docsCmd
+  .command('export <file>')
+  .description('Export a Markdown file to PPTX, DOCX, PDF or Markdown with a local pandoc')
+  .requiredOption('--to <format>', 'Output format: pptx, docx, pdf or md')
+  .option('--out <path>', 'Output file; its extension must match --to (default: next to the input)')
+  .option('--reference-doc <file>', 'Reference document for the pptx or docx styles')
+  .option('--force', 'Replace an existing output file')
+  .addHelpText('after', `\nRequires pandoc on PATH. PDF also needs typst (preferred) or xelatex.\nExamples:\n  $ omc docs export notes.md --to pptx\n  $ omc docs export notes.md --to pdf --out out/notes.pdf --force`)
+  .action((file: string, options: { to: string; out?: string; referenceDoc?: string; force?: boolean }) => {
+    process.exit(docsExportCommand(file, options));
   });
 
 
