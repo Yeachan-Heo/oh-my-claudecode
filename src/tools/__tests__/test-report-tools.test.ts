@@ -224,7 +224,7 @@ describe('test_report_query', () => {
   it('filters the list by text', async () => {
     const payload = payloadOf(await query(reportId, { kind: 'list', collection: 'failures', text: 'timeout' }));
     expect(payload.matchedCount).toBe(1);
-    expect(payload.items[0].title).toContain('timeout waits');
+    expect(payload.items[0].title.text).toContain('timeout waits');
   });
 
   it('lists the file errors in their own collection', async () => {
