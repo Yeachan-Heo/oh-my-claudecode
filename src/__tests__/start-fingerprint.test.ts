@@ -111,6 +111,9 @@ beforeEach(() => {
   writeNotepad(NOTE_ONE);
   process.env.CLAUDE_CONFIG_DIR = claudeDir;
   delete process.env.OMC_STATE_DIR;
+  // The first run of a fixture shows a one-time HUD reminder; the warm-up run takes it, and the file is started empty.
+  runStart();
+  rmSync(startFingerprintPath(omcRoot), { force: true });
 });
 
 afterEach(() => {
