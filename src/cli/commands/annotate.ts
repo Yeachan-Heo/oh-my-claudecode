@@ -8,15 +8,19 @@
  */
 import { readFileSync } from 'fs';
 import { basename, resolve } from 'path';
-import { messageOf, type LoggerLike } from '../../features/session-history-search/transcript.js';
+import { lastAssistantText } from '../../features/session-history-search/slim.js';
+import { lookupSession, messageOf, type LoggerLike } from '../../features/session-history-search/transcript.js';
 
 const SWITCH = 'OMC_ANNOTATE';
 const ANNOTATION_MARKER = /^@(\*|[1-9]\d*):(.*)$/;
 const MIN_FENCE = 3;
 
 export interface AnnotateRenderOptions {
-  /** `<source> <notes>`: the file to annotate and the notes file. */
+  /** `<source> <notes>`: the file to annotate and the notes file; with `lastReply`, only `<notes>`. */
   parts: string[];
+  /** Annotate the last assistant reply of `session` instead of a file. */
+  lastReply?: boolean;
+  session?: string;
   includeSource?: boolean;
   /** A file whose text is shown as generated context, marked as not instructions. */
   context?: string;
@@ -25,6 +29,12 @@ export interface AnnotateRenderOptions {
 
 /** A failure the user has to fix: printed as is, exit code 2. */
 class AnnotateError extends Error {}
+
+/** The text that notes are written against, with the label the feedback heading names it by. */
+interface SourceText {
+  label: string;
+  text: string;
+}
 
 /** A note on one source line (1-based), or a general note when `line` is null. */
 interface Annotation {
@@ -79,6 +89,21 @@ function parseNotes(text: string): Annotation[] {
   });
 }
 
+async function lastReplySource(sessionId: string | undefined, cwd: string): Promise<SourceText> {
+  if (sessionId === undefined) {
+    throw new AnnotateError('--last-reply needs --session <id>');
+  }
+  const lookup = lookupSession(sessionId, { workingDirectory: cwd });
+  if (!lookup.ok) {
+    throw new AnnotateError(lookup.message);
+  }
+  const text = await lastAssistantText(lookup.ref.file);
+  if (text === undefined) {
+    throw new AnnotateError(`no assistant reply in session ${sessionId}`);
+  }
+  return { label: 'your last reply', text };
+}
+
 function renderFeedback(input: {
   label: string;
   sourceText: string;
@@ -121,12 +146,23 @@ export async function annotateRenderCommand(
     if (process.env[SWITCH] !== '1') {
       throw new AnnotateError(`omc annotate is off: set ${SWITCH}=1 to enable it`);
     }
-    const [sourcePath, notesPath, ...rest] = options.parts;
-    if (sourcePath === undefined || notesPath === undefined || rest.length > 0) {
-      throw new AnnotateError('usage: omc annotate render <file> <notes-file>');
-    }
     const cwd = options.workingDirectory ?? process.cwd();
-    const sourceText = readFileSync(resolve(cwd, sourcePath), 'utf-8');
+    let source: SourceText;
+    let notesPath: string;
+    if (options.lastReply === true) {
+      if (options.parts.length !== 1) {
+        throw new AnnotateError('usage: omc annotate render --last-reply <notes-file>');
+      }
+      [notesPath] = options.parts;
+      source = await lastReplySource(options.session, cwd);
+    } else {
+      if (options.parts.length !== 2) {
+        throw new AnnotateError('usage: omc annotate render <file> <notes-file>');
+      }
+      const [sourcePath, notes] = options.parts;
+      notesPath = notes;
+      source = { label: basename(sourcePath), text: readFileSync(resolve(cwd, sourcePath), 'utf-8') };
+    }
     const annotations = parseNotes(readFileSync(resolve(cwd, notesPath), 'utf-8'));
     if (annotations.length === 0) {
       throw new AnnotateError('no annotations in the notes file');
@@ -135,8 +171,8 @@ export async function annotateRenderCommand(
       ? undefined
       : readFileSync(resolve(cwd, options.context), 'utf-8');
     const output = renderFeedback({
-      label: basename(sourcePath),
-      sourceText,
+      label: source.label,
+      sourceText: source.text,
       includeSource: options.includeSource === true,
       context,
       annotations,
