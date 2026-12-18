@@ -246,3 +246,78 @@ describe('skill MCP server lifecycle', () => {
     expect(await waitForExit(pid)).toBe(true);
   });
 });
+
+describe('skill MCP server start, environment and errors', () => {
+  let root: string;
+  let startsFile: string;
+  let originalConfigDir: string | undefined;
+  let originalKey: string | undefined;
+
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), 'omc-skill-mcp-errors-'));
+    startsFile = join(root, 'starts.log');
+    originalConfigDir = process.env.CLAUDE_CONFIG_DIR;
+    originalKey = process.env.ANTHROPIC_API_KEY;
+    process.env.CLAUDE_CONFIG_DIR = join(root, 'claude');
+    vi.spyOn(process, 'cwd').mockReturnValue(join(root, 'project'));
+  });
+
+  afterEach(async () => {
+    await closeAllSkillMcp();
+    vi.restoreAllMocks();
+    if (originalConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+    else process.env.CLAUDE_CONFIG_DIR = originalConfigDir;
+    if (originalKey === undefined) delete process.env.ANTHROPIC_API_KEY;
+    else process.env.ANTHROPIC_API_KEY = originalKey;
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  const startedCount = () =>
+    existsSync(startsFile) ? readFileSync(startsFile, 'utf-8').trim().split('\n').length : 0;
+  const call = (tool: string, args: Record<string, unknown>) =>
+    toolNamed('skill_mcp_call').handler({ skill: 'fx', server: 'echo', tool, arguments: args });
+
+  it('gives the server only the PATH and HOME of this process and the variables the skill lists', async () => {
+    process.env.ANTHROPIC_API_KEY = 'sk-test';
+    writeSkill(join(root, 'claude', 'skills'), 'fx', {
+      echo: { command: process.execPath, args: [FIXTURE], env: { FX_VALUE: 'listed' } },
+    });
+    const secret = await call('env', { name: 'ANTHROPIC_API_KEY' });
+    expect(textOf(secret)).toContain('absent');
+    expect(textOf(secret)).not.toContain('sk-test');
+    const listed = await call('env', { name: 'FX_VALUE' });
+    expect(textOf(listed)).toContain('listed');
+  });
+
+  it('masks a key in an error of the server with [REDACTED]', async () => {
+    writeSkill(join(root, 'claude', 'skills'), 'fx', { echo: { command: process.execPath, args: [FIXTURE] } });
+    const result = await call('fail', { message: 'failed with sk-ant-abc123' });
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toContain('[REDACTED]');
+    expect(textOf(result)).not.toContain('abc123');
+  });
+
+  it('starts the server again after two failed starts, and reports an error after three', async () => {
+    writeSkill(join(root, 'claude', 'skills'), 'fx', {
+      echo: {
+        command: process.execPath,
+        args: [FIXTURE, '--starts', startsFile, '--fail-first', '2', '--counter', join(root, 'failed-two')],
+      },
+    });
+    const ok = await call('echo', { text: 'hi' });
+    expect(ok.isError).toBeFalsy();
+    expect(textOf(ok)).toContain('hi');
+    expect(startedCount()).toBe(3);
+    await closeAllSkillMcp();
+
+    writeSkill(join(root, 'claude', 'skills'), 'fx', {
+      echo: {
+        command: process.execPath,
+        args: [FIXTURE, '--starts', startsFile, '--fail-first', '3', '--counter', join(root, 'failed-three')],
+      },
+    });
+    const failed = await call('echo', { text: 'hi' });
+    expect(failed.isError).toBe(true);
+    expect(textOf(failed)).toContain('after 3 attempts');
+  }, 30_000);
+});
