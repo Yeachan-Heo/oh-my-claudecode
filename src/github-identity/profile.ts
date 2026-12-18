@@ -102,7 +102,7 @@ export function identityEnv(
  * The environment for a gh run under a profile: the process environment without any gh token variable, with the
  * profile's overlay added. The caller's token therefore never reaches a profile run.
  */
-export function identityProcessEnv(overlay: Record<string, string>): NodeJS.ProcessEnv {
+export function identityProcessEnv(overlay: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...process.env };
   for (const name of TOKEN_VARIABLES) delete env[name];
   return { ...env, ...overlay };
