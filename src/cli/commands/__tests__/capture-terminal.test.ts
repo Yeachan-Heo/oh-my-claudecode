@@ -59,6 +59,30 @@ describe('captureTerminalCommand --from-file', () => {
     });
   });
 
+  it('masks secrets in every evidence file by default', async () => {
+    const dir = tempDir();
+    const fixture = join(dir, 'in.ans');
+    writeFileSync(fixture, '\x1b[31mtoken sk-abcdefghijklmnop1234\x1b[0m\n');
+    const out = join(dir, 'out');
+
+    expect(await captureTerminalCommand({ fromFile: fixture, out })).toBe(0);
+
+    for (const file of EVIDENCE_FILES) {
+      expect(readFileSync(join(out, file), 'utf8'), file).not.toContain('abcdefghijklmnop1234');
+    }
+  });
+
+  it('writes the captured text unmasked with mask: false', async () => {
+    const dir = tempDir();
+    const fixture = join(dir, 'in.ans');
+    writeFileSync(fixture, 'token sk-abcdefghijklmnop1234\n');
+    const out = join(dir, 'out');
+
+    expect(await captureTerminalCommand({ fromFile: fixture, out, mask: false })).toBe(0);
+
+    expect(readFileSync(join(out, 'terminal.txt'), 'utf8')).toContain('abcdefghijklmnop1234');
+  });
+
   it('fails with a usage error when neither --pane nor --from-file is given', async () => {
     expect(await captureTerminalCommand({ out: tempDir() })).toBe(2);
   });
