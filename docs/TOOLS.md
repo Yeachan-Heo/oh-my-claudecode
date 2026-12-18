@@ -305,6 +305,20 @@ project_memory_add_directive(directive="Use structured logging instead of consol
 
 Use for coding rules, prohibitions, and requirements.
 
+A directive can expire. Pass `ttl` (a whole number and `s`, `m`, `h` or `d`, for example `"2h"`) or an absolute `expiresAt` in epoch milliseconds, not both. An invalid `ttl` returns `invalid ttl`.
+
+```
+project_memory_add_directive(directive="Freeze src/legacy/", ttl="2h")
+```
+
+#### `project_memory_remove_directive`
+
+Removes one directive by the id shown in `project_memory_read` with `section: "directives"`. That section lists every directive with its `id` and an `active` flag, including expired ones.
+
+```
+project_memory_remove_directive(id="dir-1a2b3c4d")
+```
+
 ### Notes vs Directives
 
 | | Notes | Directives |
