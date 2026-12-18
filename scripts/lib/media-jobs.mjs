@@ -57,8 +57,11 @@ export function updateJob(omcRoot, id, patch) {
   return writeJob(omcRoot, { ...job, ...patch, updatedAt: Date.now() });
 }
 
-/** A new queued job. `candidates` is the provider chain in the order the worker tries it. */
-export function createJob(omcRoot, { kind, prompt, candidates }, now = Date.now()) {
+/**
+ * A new queued job. `candidates` is the provider chain in the order the worker tries it. `options` (duration, resolution,
+ * aspectRatio) goes to the adapters unchanged; an empty object is the default.
+ */
+export function createJob(omcRoot, { kind, prompt, candidates, options = {} }, now = Date.now()) {
   if (!MEDIA_KINDS.includes(kind)) throw new Error(`Unknown media kind: ${kind}`);
   return writeJob(omcRoot, {
     id: randomUUID(),
@@ -66,6 +69,7 @@ export function createJob(omcRoot, { kind, prompt, candidates }, now = Date.now(
     status: 'queued',
     requestHash: requestHashOf(kind, prompt),
     prompt,
+    options,
     candidates,
     provider: null,
     attempts: [],
@@ -106,13 +110,15 @@ export function undeliveredSummary(omcRoot, limit = 5) {
 }
 
 /**
- * A job that answers the same request now: a queued or running one, or for music a succeeded one that finished within
- * MUSIC_REUSE_WINDOW_MS. Undefined when there is none, so the caller creates a job.
+ * A job that answers the same request now: the same prompt and options, and either a queued or running job or, for music,
+ * a succeeded one that finished within MUSIC_REUSE_WINDOW_MS. Undefined when there is none, so the caller creates a job.
  */
-export function findReusableJob(omcRoot, kind, prompt, now = Date.now()) {
+export function findReusableJob(omcRoot, kind, prompt, now = Date.now(), options = {}) {
   const requestHash = requestHashOf(kind, prompt);
+  const optionsKey = JSON.stringify(options);
   return listJobs(omcRoot).find((job) => {
     if (job.requestHash !== requestHash) return false;
+    if (JSON.stringify(job.options ?? {}) !== optionsKey) return false;
     if (job.status === 'queued' || job.status === 'running') return true;
     return (
       kind === 'music' &&

@@ -27,7 +27,7 @@ async function runAttempt(job, name, config, attempt) {
   const env = process.env;
   let handle;
   try {
-    handle = await adapter.start({ kind: job.kind, prompt: job.prompt, config, env });
+    handle = await adapter.start({ kind: job.kind, prompt: job.prompt, options: job.options ?? {}, config, env });
     for (;;) {
       const { state, error } = await adapter.poll(handle, { env });
       if (state === 'done') break;

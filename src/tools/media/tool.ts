@@ -20,6 +20,7 @@ import {
   updateJob,
   type MediaJob,
   type MediaKind,
+  type MediaRequestOptions,
 } from '../../../scripts/lib/media-jobs.mjs';
 import { providerChain, readMediaConfig } from '../../../scripts/lib/media-providers.mjs';
 
@@ -73,6 +74,55 @@ function startWorker(omcRoot: string, jobId: string): void {
   child.unref();
 }
 
+export type GenerationOutcome =
+  | { job: MediaJob }
+  | { error: { code: 'external_llm_disabled' | 'config_error' | 'no_provider'; message: string } };
+
+/**
+ * Starts a generation: the same request returns its reusable job, otherwise a queued job is created and a detached worker
+ * runs it. The policy, the settings and the provider chain are checked before any job exists.
+ */
+export function startGeneration(
+  omcRoot: string,
+  kind: MediaKind,
+  prompt: string | undefined,
+  model: string | undefined,
+  options: MediaRequestOptions = {},
+): GenerationOutcome {
+  if (isExternalLLMDisabled()) {
+    return {
+      error: {
+        code: 'external_llm_disabled',
+        message: `${kind}_generate is refused: disableExternalLLM is set in the security configuration.`,
+      },
+    };
+  }
+  if (!prompt) return { error: { code: 'config_error', message: 'generate needs a prompt.' } };
+
+  let config;
+  try {
+    config = readMediaConfig();
+  } catch (error) {
+    return { error: { code: 'config_error', message: error instanceof Error ? error.message : String(error) } };
+  }
+  const candidates = providerChain(kind, config, process.env, model);
+  if (candidates.length === 0) {
+    return {
+      error: {
+        code: 'no_provider',
+        message: `No provider for ${kind}: set media.models.${kind}.fal with FAL_KEY, or media.models.${kind}.command.`,
+      },
+    };
+  }
+
+  const existing = findReusableJob(omcRoot, kind, prompt, Date.now(), options);
+  if (existing) return { job: existing };
+
+  const job = createJob(omcRoot, { kind, prompt, candidates, options });
+  startWorker(omcRoot, job.id);
+  return { job };
+}
+
 async function handleCall(kind: MediaKind, args: unknown): Promise<ToolResult> {
   const input = mediaInput.safeParse(args);
   if (!input.success) {
@@ -94,28 +144,9 @@ async function handleCall(kind: MediaKind, args: unknown): Promise<ToolResult> {
     return ok(view(current ?? job));
   }
 
-  if (isExternalLLMDisabled()) {
-    return fail(`${kind}_generate is refused: disableExternalLLM is set in the security configuration.`);
-  }
-  if (!prompt) return fail('generate needs a prompt.');
-
-  let config;
-  try {
-    config = readMediaConfig();
-  } catch (error) {
-    return fail(error instanceof Error ? error.message : String(error));
-  }
-  const candidates = providerChain(kind, config, process.env, model);
-  if (candidates.length === 0) {
-    return fail(`No provider for ${kind}: set media.models.${kind}.fal with FAL_KEY, or media.models.${kind}.command.`);
-  }
-
-  const existing = findReusableJob(omcRoot, kind, prompt);
-  if (existing) return ok({ job_id: existing.id, status: existing.status });
-
-  const job = createJob(omcRoot, { kind, prompt, candidates });
-  startWorker(omcRoot, job.id);
-  return ok({ job_id: job.id, status: job.status });
+  const started = startGeneration(omcRoot, kind, prompt, model);
+  if ('error' in started) return fail(started.error.message);
+  return ok({ job_id: started.job.id, status: started.job.status });
 }
 
 function mediaTool(kind: MediaKind, description: string): ToolDef {
