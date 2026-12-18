@@ -271,6 +271,21 @@ describe('read profile for roles without Write and Edit', () => {
     }
   });
 
+  it('codex read role keeps its profile when the Codex config cannot be read', () => {
+    const codexHome = mkdtempSync(join(tmpdir(), 'worker-permissions-unreadable-'));
+    try {
+      mkdirSync(join(codexHome, 'config.toml'));
+      withEnv({ ...GUARDED_ENV, CODEX_HOME: codexHome }, () => {
+        expect(buildLaunchArgs('codex', { teamName: 't', workerName: 'w', cwd: '/tmp', role: 'critic' })).toEqual([
+          '-s', 'workspace-write', '-a', 'never',
+          '-c', 'web_search="disabled"', '-c', 'features.multi_agent=false', '-c', 'features.multi_agent_v2=false',
+        ]);
+      });
+    } finally {
+      rmSync(codexHome, { recursive: true, force: true });
+    }
+  });
+
   it('OMC_RESTRICTED_SURFACE=0 keeps the read profiles without the restricted surface', () => {
     withEnv({ ...GUARDED_ENV, OMC_RESTRICTED_SURFACE: '0' }, () => {
       expect(

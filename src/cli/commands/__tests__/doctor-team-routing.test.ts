@@ -14,7 +14,7 @@ vi.mock('../../../team/cli-detection.js', () => ({
   probeTeamCli: mocks.probeTeamCli,
 }));
 
-import { mkdtempSync, rmSync, writeFileSync } from 'fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { doctorTeamRoutingCommand, permissionPostureLines, readRoleLines } from '../doctor-team-routing.js';
@@ -260,6 +260,35 @@ describe('team worker permission posture', () => {
         'read roles: mcp off (2 codex servers)',
       ]);
       expect(readRoleLines({ CODEX_HOME: codexHome, OMC_RESTRICTED_SURFACE: '0' }, '/nonexistent-repo')).toEqual([]);
+    } finally {
+      rmSync(codexHome, { recursive: true, force: true });
+    }
+  });
+
+  it('reports the Codex server names the read roles cannot switch off, and an unreadable Codex config', () => {
+    const codexHome = mkdtempSync(join(tmpdir(), 'doctor-team-routing-skipped-'));
+    try {
+      writeFileSync(join(codexHome, 'config.toml'), '[mcp_servers."a.b"]\ncommand = "x"\n[mcp_servers.omc]\ncommand = "omc"\n');
+      expect(readRoleLines({ CODEX_HOME: codexHome }, '/nonexistent-repo')).toEqual([
+        'read roles: mcp off (1 codex servers)',
+        'read roles: codex home config: server "a.b" is not switched off (name outside letters, digits, _ and -)',
+      ]);
+    } finally {
+      rmSync(codexHome, { recursive: true, force: true });
+    }
+  });
+
+  it('reports an unreadable Codex config in the doctor line, and fails only when the switch is set to 1', () => {
+    const codexHome = mkdtempSync(join(tmpdir(), 'doctor-team-routing-unreadable-'));
+    try {
+      mkdirSync(join(codexHome, 'config.toml'));
+      expect(readRoleLines({ CODEX_HOME: codexHome }, '/nonexistent-repo')).toEqual([
+        'read roles: mcp off (0 codex servers)',
+        'read roles: codex home config unreadable (EISDIR)',
+      ]);
+      expect(readRoleLines({ CODEX_HOME: codexHome, OMC_RESTRICTED_SURFACE: '1' }, '/nonexistent-repo')).toEqual([
+        expect.stringContaining('read roles: codex config unreadable (EISDIR'),
+      ]);
     } finally {
       rmSync(codexHome, { recursive: true, force: true });
     }

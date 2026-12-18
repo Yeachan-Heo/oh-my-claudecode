@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { parseCodexMcpServerNames } from '../../scripts/lib/codex-config-names.mjs';
+import { parseCodexMcpServerNames, scanCodexMcpServers } from '../../scripts/lib/codex-config-names.mjs';
 
 describe('parseCodexMcpServerNames', () => {
   it('collects the server tables and ignores their sub-tables, comments and top-level keys', () => {
@@ -27,5 +27,28 @@ describe('parseCodexMcpServerNames', () => {
 
   it('returns an empty set for an empty config', () => {
     expect(parseCodexMcpServerNames('').size).toBe(0);
+  });
+});
+
+describe('scanCodexMcpServers', () => {
+  it('reports a server name outside the simple form as skipped, with the name', () => {
+    const scan = scanCodexMcpServers('[mcp_servers."a.b"]\n[mcp_servers.ok]\n');
+
+    expect([...scan.names]).toEqual(['ok']);
+    expect(scan.skipped).toEqual(['server "a.b" is not switched off (name outside letters, digits, _ and -)']);
+  });
+
+  it('reports an mcp_servers header that cannot be parsed, by line number, without its text', () => {
+    const scan = scanCodexMcpServers('model = "x"\n[mcp_servers.broken\n[mcp_servers.ok]\n');
+
+    expect([...scan.names]).toEqual(['ok']);
+    expect(scan.skipped).toEqual(['line 2 is an mcp_servers header that cannot be parsed']);
+  });
+
+  it('does not report array tables, other sections or a bare mcp_servers table', () => {
+    const scan = scanCodexMcpServers('[[mcp_servers.listed]]\n[profiles.review]\n[mcp_servers]\n');
+
+    expect(scan.names.size).toBe(0);
+    expect(scan.skipped).toEqual([]);
   });
 });
