@@ -107,7 +107,7 @@ Nothing is registered by default: `hooks/hooks.json` and the hook set of the plu
 
 ## Lifecycle Events
 
-Claude Code emits events throughout a session. OMC attaches hooks to these events to extend behavior. There are 11 lifecycle events.
+Claude Code emits events throughout a session. OMC attaches hooks to these events to extend behavior. There are 12 lifecycle events.
 
 ### UserPromptSubmit
 
@@ -220,6 +220,12 @@ After a `compact` or `resume` SessionStart, the open tasks of the agent go back 
 | `OMC_TASK_LIST_LOG_DIR` | `<state root>/state/task-list` | Log directory override for the lists and the two log files. Unset, the hooks put it under the state root of the project of the call (the root the other session state uses, so `OMC_STATE_DIR`, worktrees and a workspace marker apply); `<home>/.omc` only where that root is the home directory. |
 
 Setting `OMC_SKIP_HOOKS=task-list` (or `DISABLE_OMC=1`) turns the list saving off. In the two MCP servers the tool can be hidden with `OMC_DISABLE_TOOLS=task-list`; the exported `allCustomTools` aggregate is not filtered by that variable.
+
+### InstructionsLoaded
+
+Fires when Claude Code loads a rule or instruction file natively. The load reason is `path_glob_match`, `nested_traversal`, `session_start` or `compact`. `scripts/instructions-loaded-journal.mjs` (matcher `*`, asynchronous, 3s) appends one line per load to a journal of the session, `<OMC state>/rules-injector/<session_id>.instructions-loaded.jsonl`, with the realpath of the file, the load reason and a timestamp. The journal writes no context.
+
+The rules injector (`post-tool-rules-injector.mjs`) and the directory context injector skip the files that the journal lists, so the same file is not put into the context twice: the rule file or the `AGENTS.md` that Claude Code has loaded is left out, and the other sources are injected as before. `session-start.mjs` clears the journal of a session that resumes after a compaction (`source: compact`), since the files it lists are no longer in the context. The skipping is on by default and is turned off by `OMC_RULES_NATIVE_DEDUPE=0`, which restores the injection of every source. A journal event that arrives after the injector has already injected a file cannot remove that copy; the copy then appears twice in the context.
 
 ### PostToolUseFailure
 
@@ -451,6 +457,7 @@ A PreToolUse hook (matcher: `Bash`) that checks shell command positions and bloc
 - **Blocked operations**: non-dry-run `git push`, `git reset --hard`, non-dry-run `git clean -f/--force`, forced branch deletion (`git branch -D`, `-d --force`, or `--force --delete` in either order), and `git checkout .` / `git checkout -- .` or `git restore .` (working-tree discard). The hook ignores Git option-looking arguments after `--`; those are refspecs or pathspecs, not options. A wrapper in front of git (`timeout`, `nice`, `xargs`, `eval`, `sh -c`, `env -S`, `sudo -s`, `find -exec`, and the others in `scripts/lib/shell-wrappers.mjs`) is skipped with its options or has its words read where they stand, so the destructive form behind it is blocked too. Under `xargs` and `parallel` the input can complete the command, so `reset`, `clean`, `branch`, `checkout` and `restore` are refused whatever their words, a shell with no `-c` (`xargs sh`), since the input is its script or the files it names, and a `parallel` with no command before its input, since the input is the command. A `parallel` (and its alias `sem`) is refused when any of its words holds git, as the command, a value or an option, since a value can become the subcommand or an option; with a source the guard does not read (`::::`, `-a`, `--pipe`, `--arg-sep`, or no source at all) its first word must be a plain program, and a replacement definition (`-i`, `-I`, `--replace`, `--er`) refuses a command word that the value of the definition can change.
 - **Safe operations**: `git push --dry-run` / `git push -n`, clean dry-runs (`git clean -n`, including `git clean -n -- -f`), soft resets, non-forced branch deletes (`-d`), and path-specific checkout/restore commands such as `git checkout ./path` and `git restore ./file` pass. Malformed, absent, or command-less payloads fail open. An unset guard variable outside an active mode also fails open after a bounded stdin read; explicit `=0` exits before reading stdin.
 - **Message**: the hook refuses with “You do not have authority for this operation” and names the two legitimate exits — the user runs it themselves, or explicitly sets `OMC_GIT_GUARDRAILS=0`. When auto-enabled by an active mode, the refusal names the mode.
+- **Preserve dirty worktree** (`OMC_PRESERVE_DIRTY=1`, off by default): before a destructive command runs (`reset --hard`, `clean`, `checkout .`, `restore .`), the hook copies the dirty work tree into `<git common dir>/omc-preserve/<stamp>-<random>/`: tracked changes as a stash commit under `refs/omc/preserve/`, `diff.patch`, and the untracked and ignored files the command would remove under `untracked/`. The copy lies outside the work tree and is never reset or cleaned. A branch deletion keeps the branch tips only. `OMC_PRESERVE_DIRTY=require` also refuses the command when the copy is incomplete (a file over `OMC_PRESERVE_MAX_BYTES`, the 15 s budget spent, or a target directory the hook cannot read). The hook runs with a 20 s timeout. Snapshots older than 14 days are pruned.
 - **Prove it bites**: before trusting the guardrail in a session, feed it a planted violation once and watch it block (see the `refit` skill's landing rule). An installed guardrail nobody has seen fire is decoration, not protection.
 
 #### Shell Checks (`scripts/lib/shell-checks.mjs`)
@@ -514,6 +521,127 @@ Opt-in guard for the planner agent. With `OMC_PLANNER_WRITE_GUARD=1`, a `Write`,
 The denial text names the plans directory and asks for a Markdown file there. The guard does not depend on the other pre-tool switches. With `OMC_JEV_DENIAL_COUNTER=1` the refusal also goes through the [denial counter](#denial-counter) under the guard name `plan-write-guard`.
 
 Limits, all by design. The plans directory is always `<cwd>/.omc/plans/`. The planner agent definition asks for drafts under `.omc/drafts/`, and a plan under a centralized state directory (`OMC_STATE_DIR`) is also written elsewhere; both are denied while the guard is on. When the working directory is a subdirectory of the project, a plan written to the project root's `.omc/plans/` is denied. The guard covers only the four write tools: the planner can still write any file through a `Bash` command, and `agents/planner.md` does not disallow `Bash`. The extension match is exact and case-sensitive (`x.MD` is denied, also as the target of a link). Hard links are not detected, and a change of the filesystem between the check and the write is not covered. `agent_type` must match the list exactly; a user-defined agent has no `oh-my-claudecode:` prefix, so it is guarded only when its exact name is in `OMC_PLANNER_WRITE_GUARD_TYPES`.
+
+#### Role Bash Guard (`pre-tool-enforcer.mjs`)
+
+Opt-in guard for the agents that must not change files. With `OMC_ROLE_BASH_GUARD=shadow` the guard only writes rows to `role-bash-guard.jsonl`; with `deny` it refuses the call. A role is guarded when its `agent_type` is in the role map. The default map gives the `readonly` profile to `analyst`, `architect`, `code-reviewer`, `critic`, `document-specialist`, `explore` and `security-reviewer`, and the `verify` profile to `verifier` and `scientist` (all with the `oh-my-claudecode:` prefix).
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `OMC_ROLE_BASH_GUARD` | `off` | `off` (default, and any value other than the two below), `shadow` (one row per judged call, decision `would-deny` for a refusal) or `deny` (refuses the call). |
+| `OMC_ROLE_BASH_GUARD_ROLES` | the default map | Comma-separated `agent_type=profile` entries (`readonly` or `verify`). When set, it replaces the default map; an entry with another profile name is skipped. |
+| `OMC_JEV_LOG_DIR` | `<state root>/state/jev` | Log directory of `role-bash-guard.jsonl`. |
+
+The `readonly` profile refuses a Bash, Monitor or PowerShell call unless every simple command of the text is on the read-only list (grep, rg, ls, cat, find without its writing options, git with the read-only subcommands, and similar), with no assignment before the command and only the redirections `2>&1`, `2>/dev/null`, `>/dev/null` and `&>/dev/null`. It refuses PowerShell as a whole, and also `NotebookEdit`, `MultiEdit` and `ast_grep_replace` with `dryRun: false`. `python_repl` stays allowed: the bridge refuses `open()` for writing without `OMC_SECURITY=strict` or `OMC_PYTHON_SANDBOX`, and the test `src/tools/python-repl/__tests__/python-sandbox.test.ts` keeps that assumption in the repository.
+
+The `verify` profile is weaker by design: it lets test runners, builds and scripts run. It refuses the commands that write, move, delete or change permissions (`rm`, `mv`, `cp`, `dd`, `truncate`, `chmod`, `chown`, `ln`), `tee` and redirections that write outside `/tmp/`, `.omc/` and `/dev/null`, `sed -i` and `perl -i`, `find` with its writing options, and git subcommands outside the read-only list. It reads the text of `sh -c`, `bash -c`, `zsh -c` and `eval` again, up to three levels deep. It is not a sandbox: a file written under `/tmp/` can be run later, a variable such as `BASH_ENV` or `NODE_OPTIONS` changes how a runner starts, and the commands it lets through (python, node and the test runners) can write any file. PowerShell is refused in this profile too, because its text is not read.
+
+A refused call gets a `[ROLE BASH]` message that names the role, the profile and the reason. A call that the guard cannot read (a syntax error, a substitution, a control construct, a here-document outside python or node) is refused in `deny` mode. An unexpected error in the guard passes the call and writes an `error` row. A call without a listed `agent_type` (the main session) passes without a row. With `OMC_JEV_DENIAL_COUNTER=1` the refusal also goes through the [denial counter](#denial-counter) under the guard name `role-bash-guard`.
+
+#### Bash Intercept (`pre-tool-enforcer.mjs`)
+
+Opt-in rules for `Bash` calls, default off. `OMC_BASH_INTERCEPT` is a comma-separated list of rule names; an empty or unset value turns the intercept off, and an unknown name is ignored.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `OMC_BASH_INTERCEPT` | unset (off) | `cat`, `sed`, `tail`, `tail-strip`, `head`, `search`. The suggested starting set is `cat,sed,tail`. |
+| `OMC_JEV_LOG_DIR` | `<state root>/state/jev` | Log directory of `bash-intercept.jsonl`. |
+
+Refusing rules stop the call with a reason that names the tool to use instead:
+
+- `cat`: `cat FILE`, `head -N FILE`, `head -n N FILE`, `tail -N FILE` and `tail -n N FILE` as the whole command, with no redirection. The reason says `Use the Read tool`. Paths under `/dev/` and `/proc/` pass.
+- `sed`: `sed -i`, `sed --in-place`, `perl -i`, in any segment of the command, also through `xargs` and the wrappers that `devUnwrap` reads. The reason says `Use the Edit tool`.
+- `search`: `grep -r` (and `-R`, `--recursive`) and `rg` as the whole command, and `find` with `-name` or `-iname` and no action (`-exec`, `-delete`, `-ok` and the file-writing `-fprint` forms). The reason says `Use the Grep tool` or `Use the Glob tool`. Not in the suggested starting set: the Grep and Glob tools are not available by default on macOS, Linux and WSL, and the hook does not see the session's tool list. Enable it only where the session has both tools.
+
+Rewriting rules change the command text through `updatedInput` and add one note to `additionalContext`. Only the prefix or the last segment changes; the other fields of `tool_input` stay as they are, and the shell checks and the git guardrails read the original command.
+
+- `tail`: a pipeline of exactly two segments whose last segment is `tail`, `tail -N` or `tail -n N` gets `set -o pipefail; ` in front. The exit code of the producer then shows in the result, which is what a test run needs. The note says so.
+- `tail-strip`: a pipeline of two or more segments whose last segment is `tail`, `tail -N` or `tail -n N` with a count under 100 loses that segment. Counts of 100 and more are a request for a large end of the output and stay. The note says `Trailing "| tail" removed`.
+- `head`: the same for a last segment `head`, `head -N` or `head -n N` with a count of 50 or more. It stays when a producer ends on a signal when `head` closes the pipe (`yes`, `tail`, `journalctl`, `cat`, `find`, `kubectl` and similar) or when an earlier segment has `-f`, `-F`, `--follow`, `-w` or `--watch`.
+
+`tail` and `tail-strip` exclude each other: with both listed, `tail` is active and one warning row goes to `bash-intercept.jsonl` for each Bash call.
+
+The rewrites are not made for a multi-line command, a command with `pipefail` already in it, a command that the splitter cannot read (substitutions, control constructs), a `Monitor` call (`updatedInput` does not apply there), or `permission_mode` `auto` (an input changed without a decision may be rejected there). Codex is skipped entirely: it has no Read or Edit tool. A refusal of an earlier guard (the role guard, the ultragoal and goal guards, the shell checks) leaves no rewrite and no note behind.
+
+Risk of the `tail` rewrite: after `pipefail` a command whose producer fails returns as a failed result. Claude Code keeps only the start and the end of a failed result, up to 10 000 characters. A script that relies on the exit code 0 of a pipeline despite a failing producer will see the failure. This is the intended signal.
+
+The `readonly` role summary (`[ROLE BASH]` message) leaves out the commands that the active `cat` or `search` rule refuses: `cat`, `head` and `tail` with `cat`, and `grep`, `rg` and `find` with `search`.
+
+#### Content Rules (`OMC_CONTENT_RULES`)
+
+Opt-in rule files that match the text of a tool call, a tool response or the final assistant message. Default off: `OMC_CONTENT_RULES=1` turns them on. The hooks read the rules from `dist/hooks/rules-injector`, so a build is needed; without `dist/` there are no content rules and one `dist-missing` row per session.
+
+Where the rules are: `.omc/rules/` in the project, `~/.omc/rules/`, `.github/instructions` and `.cursor/rules`. A rule file has a `condition`. A file in `.claude/rules` or `~/.claude/rules` with a `condition` is skipped (the host loads those directories itself; the row says `host-loaded-dir`). Project `.omc/rules/` is ignored by git in repositories that ignore `.omc/`: put a rule that the team must share in `.github/instructions` or `.cursor/rules`.
+
+```markdown
+---
+condition: 'git\s+push\s+.*--force'
+action: deny
+on: tool-input
+tools: [Bash]
+---
+Never force push. Ask the user first.
+```
+
+Fields:
+
+- `condition`: a regular expression, matched case-insensitively (`conditionFlags` sets the flags: letters `i`, `m`, `s`; default `i`), or a list of `- pattern` lines (any one matches). A value without quotes or in single quotes is taken literally; in double quotes `\\` is a backslash and `\"` a quote. A pattern is never split on commas.
+- `on`: `tool-input` (default; the text is the `command`, `file_path`, `content`, `new_string`, `old_string`, `pattern`, `prompt`, `url` and `query` fields of the tool input, or the whole input when it has none), `tool-output` (the tool response, PostToolUse) or `final-text` (the last assistant message, Stop and SubagentStop).
+- `tools`: tool names the rule applies to (default: all).
+- `globs` or `paths`: optional; the rule applies only when the `file_path` of the call matches.
+- `action`: `deny` refuses the call with `[RULE <path>] <text>` as the reason (`on: tool-input` only); `remind` (default) adds the text to the context of the call and lets it pass.
+- `repeat`: `once` (default) adds a remind text once per session and agent; `always` adds it on every match.
+
+A rule with `on: final-text` blocks the stop with its text, once per session; a turn gets one block with the texts of all matching rules. A stop is never blocked when `stop_hook_active` is set, on a context-limit stop, on a user abort or on an authentication error.
+
+Limits: the text is cut to 65 536 characters before matching. Each condition may take 100 ms and all conditions of one call 500 ms; a rule that runs out of time is disabled for the rest of the session (row `timeout`). `safe-regex` refuses a pattern that can take exponential time when the rule loads (row `unsafe-condition`); a pattern that does not compile is skipped (row `invalid-condition`); an unknown value of a field skips the rule (row `invalid-field`). A rule text is cut to 2 000 bytes, and the remind texts of one call to 4 000 bytes. A rule with `condition` is never a path rule: the path injector does not inject it.
+
+The log `content-rules.jsonl` (in `OMC_JEV_LOG_DIR`, or the `jev` state directory) holds the rule path, the reason and the session: no rule text, no matched text.
+
+#### Plan Phase Write Guard (`pre-tool-enforcer.mjs`)
+
+Opt-in guard for the main session while it plans. With `OMC_PLAN_PHASE_WRITE_GUARD=1`, a `Write`, `Edit`, `MultiEdit` or `NotebookEdit` call without an `agent_type` is denied while a `ralplan` state, or a `deep-interview` state in its `deep-interview` phase, is live for the session. A state is live when it is `active`, the newest of its `last_checked_at`, `updated_at` and `started_at` is at most 2 hours old, and it is not awaiting confirmation. The guard stays silent while a live state of any other mode in the mode-state list, or of `autoresearch`, runs in the same session.
+
+While the guard applies, the call may write only inside these roots: the OMC state root (`OMC_STATE_DIR`, or `<project>/.omc`), the plan directories (`<cwd>/.omc/plans/`, the `plansDirectory` setting when it is set, and the shared `~/.claude/plans`; any file type), and the `memory` directory of each existing project entry under the Claude config directory. Links are followed the way the kernel follows them, and both the raw and the normalized path must end inside a root. Subagent calls are not checked here; the planner guard above covers the planner.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `OMC_PLAN_PHASE_WRITE_GUARD` | (unset) | Only `1` enables the guard. Any other value leaves it off. |
+
+The denial text names the active mode, the plans directory, and the `/oh-my-claudecode:cancel` command that ends planning. Each own denial adds one row with `point` `plan-phase-write-guard` to `plan-write-guard.jsonl` (`OMC_JEV_LOG_DIR`, or `<state root>/state/jev`). With `OMC_JEV_DENIAL_COUNTER=1` the refusal also goes through the [denial counter](#denial-counter) under the guard name `plan-phase-write-guard`.
+
+Limits: the guard checks only the four write tools, so a `Bash` command can still write. A memory directory of a project that has no entry under `projects/` yet is not in the roots.
+
+#### Session Guard (`pre-tool-enforcer.mjs`, `session-guard-cli.mjs`)
+
+Opt-in guard for one Claude Code session, set with the `guard` skill (`/oh-my-claudecode:guard`), which runs `scripts/session-guard-cli.mjs`. With `OMC_SESSION_GUARD=1` and a state for the session, the hook applies two rules:
+
+- Freeze. A `Write`, `Edit`, `MultiEdit` or `NotebookEdit` call whose target the kernel does not reach inside the frozen directory is denied. Links are followed the way the kernel follows them, and a path that cannot be resolved is denied. The reason names the frozen directory.
+- Careful mode. A `Bash` call that runs a destructive command gets `ask`, and the user decides. The commands: `rm` with a recursive flag; `git push` with `--force`, `-f` or `--force-with-lease`; `git reset --hard`; `git clean` with `-f`; and SQL `DROP TABLE|DATABASE|SCHEMA`, `TRUNCATE` or `DELETE FROM` without `WHERE`, in the arguments or here-document of `psql`, `mysql`, `mariadb` or `sqlite3`. The same commands are checked inside a `sh -c` or `bash -c` text and inside a command substitution. A command the tokenizer cannot read gets `ask` too. Other Bash text, such as `echo "rm -rf x"`, is not a command.
+
+The state is `<state dir>/guard/<session id>.json` with `careful`, `freeze` and `since`. The session id is `CLAUDE_CODE_SESSION_ID`, the `session_id` of the hook input. A call of another session, or a session without a state, is not judged.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `OMC_SESSION_GUARD` | (unset) | Only `1` enables the guard. Any other value leaves it off. |
+
+The CLI (`scripts/session-guard-cli.mjs`, run as `node scripts/session-guard-cli.mjs <command>`): `guard <dir>` turns on careful mode and freezes `<dir>`; `careful`; `freeze <dir>`; `unfreeze` (lifts the freeze, keeps careful mode); `off`; `status`. It prints the resolved directory. Without `CLAUDE_CODE_SESSION_ID`, or with a missing directory, it exits 2 and leaves the state as it was.
+
+Probe (plan step E06-01.0): whether the `ask` reaches the user under `bypassPermissions` and in a background subagent. Not run yet; it needs a logged-in Claude Code session. `scripts/session-guard-probe.sh` starts that session. Until the outcome is recorded, `ask` is the variant in both places. If the probe shows no prompt in a background subagent, the variant changes to `deny` there.
+
+Limits, by design. The guard protects against mistakes, not against the model: a model that runs the CLI can call `off` itself. The careful `ask` goes out before the other PreToolUse guards of this hook (planner, role, Bash intercept, content rules), so those guards do not see a Bash call that gets `ask`. The freeze covers the four write tools only: a `Bash` command can still write outside the directory.
+
+#### Generated File Guard (`pre-tool-enforcer.mjs`)
+
+Opt-in guard against editing generated files by hand. With `OMC_GENERATED_FILE_GUARD=1`, a `Write`, `Edit`, `MultiEdit` or `NotebookEdit` call is denied when its target is a generated file. The target is the first non-blank path field of the call (`file_path`, `filePath`, `notebook_path`, `path` or `file`), resolved against the call's `cwd`. A file is generated when its name matches a known generator output (for example `*.pb.go`, `*_pb2.py`, `*.g.dart`, `zz_generated*.go`), or when a comment in its leading header carries a generator marker such as `DO NOT EDIT`, `@generated` or `auto-generated`. The header is the comment lines before the first code line, within the first 1024 bytes and 40 lines; a shebang line does not end it. A marker on a later line, or after code, does not count. A file that is missing or cannot be read is not refused.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `OMC_GENERATED_FILE_GUARD` | (unset) | Only `1` enables the guard. Any other value leaves it off. |
+
+The denial text names the file and the marker that matched, and asks for the change in the generator's source. The guard does not depend on the other pre-tool switches. With `OMC_JEV_DENIAL_COUNTER=1` the refusal also goes through the [denial counter](#denial-counter) under the guard name `generated-file`.
+
+Limits, by design. The guard covers only the four write tools: a write through a `Bash` command (for example `sed -i` or a redirect) is not checked.
 
 #### Team Runtime Variables
 
@@ -668,6 +796,24 @@ The hooks share one loader, `scripts/lib/context-text-loader.mjs`, which imports
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `OMC_CONTEXT_TEXT_SANITIZE` | (unset) | `1` or `true` enables the cleaning in the hooks listed above. Any other value leaves the messages unchanged. If the module cannot be loaded, the text is written uncleaned (fail-open). |
+
+### Tool result masking (`post-tool-verifier.mjs`)
+
+Set `OMC_REDACT_TOOL_OUTPUT` to `1` to have the PostToolUse hook mask credential patterns in the result the model sees. The hook answers with `hookSpecificOutput.updatedToolOutput`, which replaces the tool result. Without the variable the hook answers as before.
+
+- The masking uses the narrow profile `maskHighConfidenceSecrets` (`scripts/lib/jev-mask.mjs`): private key blocks, credentials in URLs, `Authorization` and `Cookie` headers, bearer tokens, password flags in commands, token prefixes (`sk-`, `ghp_` and related), AWS access key ids, JWTs and environment assignments whose upper case name holds `KEY`, `TOKEN`, `SECRET`, `PASSWORD` or `CREDENTIAL`. Ordinary text, a commit hash, a UUID and a line such as `const maxTokens = 4096` are not changed.
+- The result keeps its shape: a string stays a string, an array an array, an object keeps its keys and their types. For an MCP tool (`mcp__` name) whose result is an object with a `content` array, the replacement is the masked `content` array.
+- The data of an image (`type: "image"`) and every string of an object flagged `isImage: true` are not masked.
+- The masking of one result has a time budget of 3 seconds. A part that is not scanned in time is replaced by `[output withheld: not scanned]`, and the hook writes a row to `state/tool-output-redact/redact.jsonl` in the OMC state directory (tool name, size, reason `budget`). The log holds names, sizes and reasons, never the text. There is no size limit: a result is scanned until the budget is spent. A tool whose replacement the host rejects is listed in `NO_REPLACE` (`scripts/lib/tool-output-redact.mjs`); its result is never replaced, and a credential found in it gives the message the notice `[REDACT] <tool> output contains a credential pattern and could not be masked`.
+- The message the hook writes is masked with the same profile. If masking fails, the result is kept as it is and the message gets `[REDACT] masking failed`.
+- The hook reads the original result for its own checks (for example the write failure detection), never the masked one.
+- Known effect on editing: after a `Read` of a file that holds a secret, the model sees the masked text. An `Edit` whose `old_string` copies that text with the mask does not match the file. The host's telemetry still records the original input and output; the plugin does not change that.
+- When the host stores a large result (over 30 000 characters) in a file and gives the model a reference to it, the hook masks the text it receives, not that file. This is the expected behaviour; the probe (`OMC_PROBE_TOOL_RESPONSE`) is the way to confirm it on a live session.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `OMC_REDACT_TOOL_OUTPUT` | (unset, off) | `1` masks credential patterns in tool results and in the hook message, as described above. Any other value leaves the results unchanged. |
+| `OMC_PROBE_TOOL_RESPONSE` | (unset, off) | Set to a file path to have the PostToolUse hook append one JSON line per call to that file: the tool name, the keys of the tool input and the shape of the result (keys and types, and for a string its length and a masked sample of at most 200 characters). At most 20 lines are written per tool. A write error never changes the hook's answer. Used to record which tool results the host accepts as a replacement. |
 
 ## Magic Keywords
 

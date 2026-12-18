@@ -46,6 +46,7 @@
     "./skills/fix-merge-conflicts/",
     "./skills/get-pr-comments/",
     "./skills/graph/",
+    "./skills/guard/",
     "./skills/harbor/",
     "./skills/hillclimb/",
     "./skills/how/",
