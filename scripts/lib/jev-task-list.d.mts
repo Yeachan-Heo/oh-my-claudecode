@@ -3,7 +3,7 @@
 /** One item of a list: a task of a list tool, TodoWrite or TaskCreate. `id` is set for a task made by TaskCreate. */
 export interface TaskListItem {
   content: string;
-  status: 'pending' | 'in_progress' | 'completed';
+  status: 'pending' | 'in_progress' | 'completed' | 'abandoned';
   note?: string;
   id?: string;
 }

@@ -272,6 +272,13 @@ export function foldRegistry(sessionId, agentId, env = process.env, budgets = RE
 
 const STATUS_LABEL = { in_progress: 'in progress', pending: 'pending' };
 
+/** The open tasks of a registry as one line; abandoned tasks are not open. null when no task is open. */
+export function openTasksLine(tasks) {
+  const open = tasks.filter((x) => x.status !== 'abandoned');
+  if (open.length === 0) return null;
+  return 'Open tasks: ' + open.map((x) => `[${STATUS_LABEL[x.status] || x.status || '?'}] ${x.text}`).join('; ');
+}
+
 /**
  * The registry as text for the model, at most `budgets.chars` characters (REGISTRY_CHARS by default); '' when there is nothing to say.
  * `options.afterJev`: the text follows a Jev compaction that removed something, so the open tasks are left out (see afterSessionStart).
@@ -281,7 +288,8 @@ export function renderRegistry(sessionId, agentId, env = process.env, writers, b
   if (!reg) return '';
   const lines = [];
   // After a Jev compaction (options.afterJev) the tasks stay in the conversation, so they are not written again.
-  if (reg.tasks.length && !options.afterJev) lines.push('Open tasks: ' + reg.tasks.map((x) => `[${STATUS_LABEL[x.status] || x.status || '?'}] ${x.text}`).join('; '));
+  const tasksLine = options.afterJev ? null : openTasksLine(reg.tasks);
+  if (tasksLine) lines.push(tasksLine);
   if (reg.error) lines.push(`Last tool error with no later successful call of the same: ${reg.error.tool}(${reg.error.input}): ${reg.error.text}`);
   if (reg.git.length) lines.push('Recent git changes: ' + reg.git.join(' | '));
   // With the cleaning writers of the SessionStart hook a changed file is written exactly (escaped, not cleaned), and a text over
