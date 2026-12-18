@@ -58,6 +58,7 @@ import { sessionTimelineCommand } from './commands/session-timeline.js';
 import { sessionTurnsCommand } from './commands/session-turns.js';
 import { sessionUsageCommand } from './commands/session-usage.js';
 import { sessionCompareCommand } from './commands/session-compare.js';
+import { sessionExportCommand } from './commands/session-export.js';
 import { qualityGatesListCommand } from './commands/quality-gates.js';
 import { teamCommand } from './commands/team.js';
 import { ralphthonCommand } from './commands/ralphthon.js';
@@ -1301,6 +1302,26 @@ sessionCmd
       project: options.project,
       subagents: options.subagents,
       json: options.json,
+      workingDirectory: process.cwd(),
+    });
+    if (code !== 0) process.exit(code);
+  });
+
+sessionCmd
+  .command('export <id>')
+  .description('Export one session as markdown or JSON, without thinking blocks')
+  .option('--format <format>', 'Output format: md (default) or json', 'md')
+  .option('--out <file>', 'Write the export to a file instead of stdout')
+  .option('--force', 'Overwrite the --out file when it exists')
+  .option('--full', 'Keep tool results whole instead of cutting them at 2000 characters')
+  .option('--project <scope>', 'Project scope: current (default) or all')
+  .action(async (id: string, options) => {
+    const code = await sessionExportCommand(id, {
+      format: options.format,
+      out: options.out,
+      force: options.force,
+      full: options.full,
+      project: options.project,
       workingDirectory: process.cwd(),
     });
     if (code !== 0) process.exit(code);
