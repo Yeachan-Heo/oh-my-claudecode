@@ -1,4 +1,3 @@
-import { contextCollector } from '../../features/context-injector/index.js';
 import { getOMCConfig, type OMCConfig } from '../../features/auto-update.js';
 import { BEADS_INSTRUCTIONS, BEADS_RUST_INSTRUCTIONS } from './constants.js';
 import type { TaskTool, BeadsContextConfig, BeadsPrimeResult } from './types.js';
@@ -47,40 +46,4 @@ export function buildBeadsContext(config: BeadsContextConfig, runPrime: () => Be
   const prime = runPrime();
   if (prime.ok) return prime.context;
   return `${getBeadsInstructions('beads')}\n\nbd unavailable: ${prime.reason}`;
-}
-
-/**
- * Register beads context for a session.
- * Called from setup hook on session init.
- */
-export function registerBeadsContext(sessionId: string): boolean {
-  const config = getBeadsContextConfig();
-
-  if (config.taskTool === 'builtin' || !config.injectInstructions) {
-    return false;
-  }
-
-  // Validate taskTool is a known value
-  if (!['beads', 'beads-rust'].includes(config.taskTool)) {
-    // Unknown tool value - don't inject wrong instructions
-    return false;
-  }
-
-  const instructions = getBeadsInstructions(config.taskTool);
-
-  contextCollector.register(sessionId, {
-    id: 'beads-instructions',
-    source: 'beads',
-    content: instructions,
-    priority: 'normal',
-  });
-
-  return true;
-}
-
-/**
- * Clear beads context for a session.
- */
-export function clearBeadsContext(sessionId: string): void {
-  contextCollector.removeEntry(sessionId, 'beads', 'beads-instructions');
 }
