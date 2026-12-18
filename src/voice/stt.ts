@@ -8,8 +8,8 @@
  */
 
 import { spawn } from "child_process";
-import { readFileSync } from "fs";
-import { basename } from "path";
+import { accessSync, constants as fsConstants, readFileSync, statSync } from "fs";
+import { basename, delimiter, join } from "path";
 import { engineEnv, splitArgv } from "./tts.js";
 
 export interface TranscribeOptions {
@@ -58,6 +58,84 @@ export async function transcribe(audioPath: string, options: TranscribeOptions =
     return { text: dropSilence(await postAudio(url, audioPath, env, options.lang ?? "en", timeoutMs)) };
   }
   throw new Error("no speech recognizer: set OMC_VOICE_STT_CMD or OMC_VOICE_STT_URL");
+}
+
+/**
+ * Local recognizers, tried in this order when OMC_VOICE_STT_CMD and OMC_VOICE_STT_URL are both unset. Each one runs
+ * with its argv (no shell) and must print the transcript on stdout. A recognizer is used only when it is on the PATH.
+ */
+const LOCAL_RECOGNIZERS: ReadonlyArray<{ name: string; argv: (audioPath: string) => string[] }> = [
+  { name: "whisper-cli", argv: (audioPath) => ["-nt", "-f", audioPath] },
+  { name: "sherpa-onnx-offline", argv: (audioPath) => [audioPath] },
+  { name: "parakeet-mlx", argv: (audioPath) => [audioPath] },
+  { name: "whisper", argv: (audioPath) => [audioPath] },
+];
+
+/** The first executable file called `name` on the PATH of `env`, or undefined. */
+function findExecutable(name: string, env: NodeJS.ProcessEnv): string | undefined {
+  for (const dir of (env.PATH ?? "").split(delimiter)) {
+    if (!dir) continue;
+    const candidate = join(dir, name);
+    try {
+      if (statSync(candidate).isFile()) {
+        accessSync(candidate, fsConstants.X_OK);
+        return candidate;
+      }
+    } catch {
+      // Not in this directory: try the next one.
+    }
+  }
+  return undefined;
+}
+
+export interface QueueOptions extends TranscribeOptions {
+  /** Files over this many bytes are refused before any recognizer runs. */
+  maxBytes?: number;
+  /** Epoch milliseconds: no recognizer starts after it, and a running one is stopped at it. */
+  deadlineAt?: number;
+}
+
+/**
+ * Transcribe one file with the first recognizer that produces text: the configured one (OMC_VOICE_STT_CMD or
+ * OMC_VOICE_STT_URL) first, then the local recognizers found on the PATH. A recognizer that fails, or runs past the
+ * deadline, hands the file to the next one. Throws with every failure when none produced text.
+ */
+export async function transcribeQueued(audioPath: string, options: QueueOptions = {}): Promise<Transcript> {
+  const env = options.env ?? process.env;
+  const maxBytes = options.maxBytes ?? Number.POSITIVE_INFINITY;
+  const deadlineAt = options.deadlineAt ?? Date.now() + TRANSCRIBE_TIMEOUT_MS;
+  if (statSync(audioPath).size > maxBytes) throw new Error("file is larger than OMC_MEDIA_MAX_BYTES");
+
+  const attempts: Array<(timeoutMs: number) => Promise<string>> = [];
+  if (sttCommand(env) || sttUrl(env)) {
+    attempts.push(async (timeoutMs) => (await transcribe(audioPath, { ...options, env, timeoutMs })).text);
+  }
+  for (const recognizer of LOCAL_RECOGNIZERS) {
+    const bin = findExecutable(recognizer.name, env);
+    if (bin) {
+      attempts.push((timeoutMs) =>
+        runCommand(bin, recognizer.argv(audioPath), engineEnv(env), timeoutMs).then(dropSilence),
+      );
+    }
+  }
+  if (attempts.length === 0) {
+    throw new Error("no speech recognizer: set OMC_VOICE_STT_CMD or OMC_VOICE_STT_URL, or install whisper-cli");
+  }
+
+  const failures: string[] = [];
+  for (const attempt of attempts) {
+    const remaining = deadlineAt - Date.now();
+    if (remaining <= 0) {
+      failures.push("deadline reached");
+      break;
+    }
+    try {
+      return { text: await attempt(remaining) };
+    } catch (error) {
+      failures.push(error instanceof Error ? error.message : String(error));
+    }
+  }
+  throw new Error(failures.join("; "));
 }
 
 function runCommand(cmd: string, args: string[], env: NodeJS.ProcessEnv, timeoutMs: number): Promise<string> {

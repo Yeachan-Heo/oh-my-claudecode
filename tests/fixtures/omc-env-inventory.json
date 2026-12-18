@@ -362,6 +362,22 @@
       "class": "public"
     },
     {
+      "name": "OMC_MEDIA_DEADLINE_MS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MEDIA_MAX_BYTES",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MEDIA_MAX_CHARS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MEDIA_UNDERSTANDING",
+      "class": "public"
+    },
+    {
       "name": "OMC_MODEL_ALIAS_FABLE",
       "class": "internal"
     },
