@@ -1,5 +1,5 @@
 /**
- * `omc graph validate` (E24b-06): structural check and seal digest of a draft
+ * `omc graph validate`: structural check and seal digest of a draft
  * descriptor. Drives the commander command directly; never spawns the bin.
  */
 
