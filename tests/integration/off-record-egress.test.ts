@@ -16,6 +16,9 @@ import { register } from "../../hooks/jev-compaction.mjs";
 const PROJECT_ROOT = fileURLToPath(new URL("../../", import.meta.url));
 const SESSION = "s1";
 const TASK_SIZE_PROMPT = "omc: off-record\nuse ralph to fix this in src/app.ts";
+const NOTIFY_URL = "https://example.test/webhook";
+// Notifications sent by notify in this process (its webhook goes through the global fetch, replaced in beforeEach).
+const notified: string[] = [];
 
 interface Stub {
   server: Server;
@@ -99,11 +102,16 @@ describe("off-record egress", () => {
     home = join(cwd, "home");
     mkdirSync(join(cwd, "claude"), { recursive: true });
     mkdirSync(home, { recursive: true });
-    // Notifications: one webhook to the stub, every event enabled.
+    // Notifications: one generic webhook (https only, so the fetch of the process is replaced, see below).
     writeFileSync(join(cwd, "claude", ".omc-config.json"), JSON.stringify({
-      notifications: { enabled: true, webhook: { enabled: true, url: `${stub.url}/notify` } },
+      notifications: { enabled: true, webhook: { enabled: true, url: NOTIFY_URL } },
     }));
     stub.requests.length = 0;
+    notified.length = 0;
+    vi.stubGlobal("fetch", async (url: string | URL) => {
+      notified.push(String(url));
+      return new Response("{}", { status: 200 });
+    });
     env = {
       PATH: process.env.PATH,
       SystemRoot: process.env.SystemRoot,
@@ -121,12 +129,14 @@ describe("off-record egress", () => {
       OMC_JEV_ENDPOINT: `${stub.url}/v1/systemone`,
       OMC_JEV: "task-size:active",
       OMC_OFF_RECORD: "1",
+      OMC_WEBHOOK: "1",
     };
     process.env = { ...env };
   });
 
   afterEach(() => {
     process.env = savedEnv;
+    vi.unstubAllGlobals();
     vi.resetModules();
     rmSync(cwd, { recursive: true, force: true });
   });
@@ -140,17 +150,16 @@ describe("off-record egress", () => {
   it("notify sends nothing for an off-record session and sends once after on-record", async () => {
     await setOffRecord({ directory: cwd, sessionId: SESSION, offRecord: true }, env);
     expect(await notifySession(SESSION)).toBeNull();
-    expect(stub.requests).toHaveLength(0);
+    expect(notified).toHaveLength(0);
 
     await setOffRecord({ directory: cwd, sessionId: SESSION, offRecord: false }, env);
-    const sent = await notifySession(SESSION);
-    expect(sent).not.toBeNull();
-    expect(stub.requests).toHaveLength(1);
+    expect(await notifySession(SESSION)).not.toBeNull();
+    expect(notified).toEqual([NOTIFY_URL]);
   });
 
   it("a session that is not switched off still notifies (control)", async () => {
     expect(await notifySession(SESSION)).not.toBeNull();
-    expect(stub.requests).toHaveLength(1);
+    expect(notified).toEqual([NOTIFY_URL]);
   });
 
   it("the state is kept when the switch is unset: notify sends as before, the memory guards still read off-record", async () => {
@@ -158,7 +167,7 @@ describe("off-record egress", () => {
     delete process.env.OMC_OFF_RECORD;
     delete env.OMC_OFF_RECORD;
     expect(await notifySession(SESSION)).not.toBeNull();
-    expect(stub.requests).toHaveLength(1);
+    expect(notified).toEqual([NOTIFY_URL]);
     expect(await isOffRecord(SESSION, cwd)).toBe(true);
   });
 
@@ -205,9 +214,8 @@ describe("off-record egress", () => {
     expect(on.exitCode, on.stderr).toBe(0);
     expect(existsSync(offRecordMarkerPath(SESSION, env) as string)).toBe(false);
     expect(await isOffRecord(SESSION, cwd)).toBe(false);
-    stub.requests.length = 0;
     expect(await notifySession(SESSION)).not.toBeNull();
-    expect(stub.requests).toHaveLength(1);
+    expect(notified).toEqual([NOTIFY_URL]);
   });
 });
 
