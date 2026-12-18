@@ -47,7 +47,6 @@ export const querySchema = z.discriminatedUnion('kind', [
     .strict(),
 ]);
 
-// eslint-disable-next-line no-control-regex -- Report text must not control the terminal.
 const controls = new RegExp('[\\x00-\\x08\\x0b-\\x1f\\x7f-\\x9f]', 'g');
 
 /** Report text without terminal escape sequences or control characters. */
