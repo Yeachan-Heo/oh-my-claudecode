@@ -1,0 +1,205 @@
+import { execFileSync } from 'child_process';
+import { existsSync, mkdtempSync, rmSync, truncateSync, writeFileSync } from 'fs';
+import { tmpdir } from 'os';
+import { join } from 'path';
+import { deflateRawSync } from 'zlib';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { archiveTools } from '../archive-tools.js';
+
+const REPO_ROOT = join(import.meta.dirname, '../../..');
+const archiveRead = archiveTools[0];
+
+beforeAll(() => {
+  // The tool worker bundle is rebuilt so that the inflate task of this checkout is the one that runs.
+  execFileSync(process.execPath, ['scripts/build-tool-worker.mjs'], { cwd: REPO_ROOT, stdio: 'pipe', timeout: 60_000 });
+}, 60_000);
+
+let sandbox: string;
+
+beforeAll(() => {
+  sandbox = mkdtempSync(join(tmpdir(), 'omc-archive-read-'));
+});
+
+afterAll(() => {
+  rmSync(sandbox, { recursive: true, force: true });
+});
+
+// ---------------------------------------------------------------------------
+// Archive builders: small writers so that every test archive is spelled out in the test.
+// ---------------------------------------------------------------------------
+
+const CRC_TABLE = Array.from({ length: 256 }, (_, n) => {
+  let c = n;
+  for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+  return c >>> 0;
+});
+
+function crc32(data: Buffer): number {
+  let crc = 0xffffffff;
+  for (const byte of data) crc = CRC_TABLE[(crc ^ byte) & 0xff] ^ (crc >>> 8);
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+interface ZipSpec {
+  name: string;
+  data?: string;
+  /** 0 = stored, 8 = deflate. */
+  method?: 0 | 8;
+  /** General purpose flags; bit 0 marks the entry as encrypted. */
+  flags?: number;
+}
+
+function buildZip(specs: ZipSpec[]): Buffer {
+  const locals: Buffer[] = [];
+  const centrals: Buffer[] = [];
+  let offset = 0;
+  for (const spec of specs) {
+    const raw = Buffer.from(spec.data ?? '', 'utf8');
+    const method = spec.method ?? 0;
+    const stored = method === 8 ? deflateRawSync(raw) : raw;
+    const name = Buffer.from(spec.name, 'utf8');
+    const crc = crc32(raw);
+    const flags = spec.flags ?? 0;
+
+    const local = Buffer.alloc(30);
+    local.writeUInt32LE(0x04034b50, 0);
+    local.writeUInt16LE(20, 4);
+    local.writeUInt16LE(flags, 6);
+    local.writeUInt16LE(method, 8);
+    local.writeUInt32LE(crc, 14);
+    local.writeUInt32LE(stored.length, 18);
+    local.writeUInt32LE(raw.length, 22);
+    local.writeUInt16LE(name.length, 26);
+    locals.push(local, name, stored);
+
+    const central = Buffer.alloc(46);
+    central.writeUInt32LE(0x02014b50, 0);
+    central.writeUInt16LE(20, 4);
+    central.writeUInt16LE(20, 6);
+    central.writeUInt16LE(flags, 8);
+    central.writeUInt16LE(method, 10);
+    central.writeUInt32LE(crc, 16);
+    central.writeUInt32LE(stored.length, 20);
+    central.writeUInt32LE(raw.length, 24);
+    central.writeUInt16LE(name.length, 28);
+    central.writeUInt32LE(offset, 42);
+    centrals.push(central, name);
+
+    offset += 30 + name.length + stored.length;
+  }
+  const centralDirectory = Buffer.concat(centrals);
+  const end = Buffer.alloc(22);
+  end.writeUInt32LE(0x06054b50, 0);
+  end.writeUInt16LE(specs.length, 8);
+  end.writeUInt16LE(specs.length, 10);
+  end.writeUInt32LE(centralDirectory.length, 12);
+  end.writeUInt32LE(offset, 16);
+  return Buffer.concat([...locals, centralDirectory, end]);
+}
+
+function writeArchive(name: string, bytes: Buffer): string {
+  const path = join(sandbox, name);
+  writeFileSync(path, bytes);
+  return path;
+}
+
+async function readTool(args: { path: string; entry?: string; offset?: number; limit?: number }) {
+  const result = await archiveRead.handler(args);
+  return { text: result.content.map((part) => part.text).join('\n'), isError: result.isError === true };
+}
+
+// ---------------------------------------------------------------------------
+// C2-04a: zip, read from the central directory, with the entry checks.
+// ---------------------------------------------------------------------------
+
+describe('archive_read on a zip archive', () => {
+  const zip = writeArchive(
+    'basic.zip',
+    buildZip([
+      { name: 'a.txt', data: 'alpha\nbeta\n' },
+      { name: 'dir/b.txt', data: 'gamma delta\n', method: 8 },
+    ]),
+  );
+
+  it('lists the root: the file a.txt and the directory dir', async () => {
+    const result = await readTool({ path: zip });
+    expect(result.isError).toBe(false);
+    expect(result.text).toContain('a.txt');
+    expect(result.text).toContain('dir/');
+  });
+
+  it('reads a stored file', async () => {
+    const result = await readTool({ path: zip, entry: 'a.txt' });
+    expect(result.isError).toBe(false);
+    expect(result.text).toContain('alpha');
+    expect(result.text).toContain('beta');
+  });
+
+  it('reads a deflated file inside a directory', async () => {
+    const result = await readTool({ path: zip, entry: 'dir/b.txt' });
+    expect(result.isError).toBe(false);
+    expect(result.text).toContain('gamma delta');
+  });
+
+  it('lists a directory by its path', async () => {
+    const result = await readTool({ path: zip, entry: 'dir' });
+    expect(result.isError).toBe(false);
+    expect(result.text).toContain('b.txt');
+  });
+
+  it('returns isError for an entry that does not exist', async () => {
+    const result = await readTool({ path: zip, entry: 'missing.txt' });
+    expect(result.isError).toBe(true);
+  });
+
+  it('returns isError for an entry path that climbs out with ..', async () => {
+    const result = await readTool({ path: zip, entry: '../a.txt' });
+    expect(result.isError).toBe(true);
+  });
+
+  it('refuses an archive whose entry name is an absolute path', async () => {
+    const evil = writeArchive('absolute.zip', buildZip([{ name: '/etc/hostname', data: 'x' }]));
+    const result = await readTool({ path: evil });
+    expect(result.isError).toBe(true);
+    expect(result.text).not.toContain('/etc/hostname');
+  });
+
+  it('refuses an archive whose entry name climbs out with ..', async () => {
+    const evil = writeArchive('traversal.zip', buildZip([{ name: '../escape.txt', data: 'x' }]));
+    const result = await readTool({ path: evil });
+    expect(result.isError).toBe(true);
+  });
+
+  it('refuses to read an encrypted entry', async () => {
+    const locked = writeArchive('locked.zip', buildZip([{ name: 'secret.txt', data: 'hidden', flags: 1 }]));
+    const result = await readTool({ path: locked, entry: 'secret.txt' });
+    expect(result.isError).toBe(true);
+    expect(result.text).not.toContain('hidden');
+  });
+
+  it('returns only the size and the type of a binary entry', async () => {
+    const bin = writeArchive(
+      'binary.zip',
+      buildZip([{ name: 'image.bin', data: 'PK\u0000\u0001 not text', method: 8 }]),
+    );
+    const result = await readTool({ path: bin, entry: 'image.bin' });
+    expect(result.isError).toBe(false);
+    expect(result.text).toMatch(/binary/i);
+    expect(result.text).not.toContain('not text');
+  });
+
+  it('refuses a file over the 256 MB archive limit before reading it', async () => {
+    const huge = join(sandbox, 'huge.zip');
+    writeFileSync(huge, '');
+    truncateSync(huge, 256 * 1024 * 1024 + 1);
+    const result = await readTool({ path: huge });
+    expect(result.isError).toBe(true);
+    expect(result.text).toMatch(/too large/i);
+  });
+
+  it('returns isError for a file that is not a supported archive', async () => {
+    const plain = writeArchive('notes.rar', Buffer.from('not an archive'));
+    const result = await readTool({ path: plain });
+    expect(result.isError).toBe(true);
+  });
+});
