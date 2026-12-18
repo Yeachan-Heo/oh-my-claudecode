@@ -39,9 +39,10 @@ describe('doctorTeamRoutingCommand with a custom provider', () => {
       installCustomProviders(cfg.team.customProviders);
       return cfg;
     });
+    // claude is always probed; every provider in this config is installed.
     mocks.probeTeamCli.mockImplementation((provider: string) => provider === 'mycli'
       ? { found: true, path: '/opt/mycli-bin' }
-      : { found: false, error: `CLI binary '${provider}' not found in PATH` });
+      : { found: true, path: `/usr/bin/${provider}` });
   });
 
   afterEach(() => {

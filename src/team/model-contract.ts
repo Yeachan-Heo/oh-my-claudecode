@@ -439,7 +439,7 @@ export function buildWorkerArgv(agentType: CliAgentType, config: WorkerLaunchCon
   validateTeamName(config.teamName);
   const contract = getContract(agentType);
   // A custom provider's binary is trusted only through the same PATH check as the
-  // launch preflight: a binary that resolves to /tmp, /var/tmp or /dev/shm is refused.
+  // launch preflight: a binary that resolves into the untrusted-location list is refused.
   const binary = config.resolvedBinaryPath
     ? (() => {
         validateBinaryRef(config.resolvedBinaryPath);

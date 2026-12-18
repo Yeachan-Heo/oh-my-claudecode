@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, it, expect, vi } from 'vitest';
 import {
   buildLaunchArgs,
+  buildValidatedWorkerLaunchDescriptor,
   getContract,
   getCliBinaryName,
   getPromptModeArgs,
@@ -92,7 +93,7 @@ describe('custom provider contract', () => {
 
   it('accepts a persisted launch descriptor for a registered provider only', () => {
     register({ mycli: { binary: 'mycli' } });
-    const descriptor = { schema_version: 1, provider: 'mycli', model: null, binary: '/usr/bin/mycli', args: ['--yes'] };
+    const descriptor = buildValidatedWorkerLaunchDescriptor(mycli, { ...config, resolvedBinaryPath: '/usr/bin/mycli' });
     expect(validateWorkerLaunchDescriptor(descriptor).provider).toBe('mycli');
     register({});
     expect(() => validateWorkerLaunchDescriptor(descriptor)).toThrow('Unknown agent type');

@@ -1225,7 +1225,7 @@ Set `OMC_TEAM_CUSTOM_PROVIDERS=1` to enable `team.customProviders` (default off;
 }
 ```
 
-- `binary` (required): a bare executable name resolved on PATH. A binary that resolves under `/tmp`, `/var/tmp` or `/dev/shm` is refused.
+- `binary` (required): a bare executable name resolved on PATH. A binary that resolves into a temporary directory of the untrusted-location list is refused.
 - `installInstructions`, `launchArgs`, `modelFlag`, `effortFlag`, `promptModeFlag`, `supportsPromptMode`: how to start the CLI. A flag is one option such as `-p` or `--model`.
 - `outputFormat`: `text` (default) or `jsonl-last-message` (the last assistant message of JSON lines).
 - Names match `^[a-z][a-z0-9-]{0,30}$` and may not collide with a built-in provider.
