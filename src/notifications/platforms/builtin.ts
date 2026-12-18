@@ -6,8 +6,7 @@ import { matrixAdapter } from "./matrix.js";
 import { mattermostAdapter } from "./mattermost.js";
 import { ntfyAdapter } from "./ntfy.js";
 import { signalAdapter } from "./signal.js";
-
-
+import { simplexAdapter } from "./simplex.js";
 
 export const BUILTIN_PLATFORM_ADAPTERS: readonly PlatformAdapter[] = [
   ntfyAdapter,
@@ -15,4 +14,5 @@ export const BUILTIN_PLATFORM_ADAPTERS: readonly PlatformAdapter[] = [
   mattermostAdapter,
   matrixAdapter,
   signalAdapter,
+  simplexAdapter,
 ];
