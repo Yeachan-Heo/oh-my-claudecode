@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+/* global process, Buffer, URL, AbortController, setTimeout, clearTimeout, setInterval, clearInterval */
 // Local loopback proxy for an Anthropic-compatible provider, and the command that controls it.
 //
 //   provider-proxy.mjs start  [options]   start the shared background server (idempotent)
@@ -8,7 +9,8 @@
 // One server runs per state directory. It listens on 127.0.0.1 only, limits the number of
 // requests in flight to the provider (one global FIFO gate), replaces the client credentials
 // with the provider key that only the server holds, retries throttling (429) and 5xx answers
-// before the client sees them, and streams every other answer without buffering.
+// before the client sees them, and streams every other answer without buffering. A profile model whose
+// wireApi is chat-completions or responses gets its requests and answers translated (lib/wire.cjs).
 //
 // Options (command line wins over OMC_PROVIDER_PROXY_<NAME> environment variables, which win
 // over the profile selected with --profile, which wins over the defaults below):
@@ -50,6 +52,7 @@ import https from 'node:https';
 import { createRequire } from 'node:module';
 import { join, resolve } from 'node:path';
 import { pipeline } from 'node:stream';
+import { StringDecoder } from 'node:string_decoder';
 import { fileURLToPath } from 'node:url';
 import zlib from 'node:zlib';
 
@@ -57,12 +60,16 @@ const require = createRequire(import.meta.url);
 const { mask } = require('./lib/redact.cjs');
 const { ProfileError, loadProfile, stateDirOf, expandHome, LOOPBACK_HOSTS } = require('./lib/profile.cjs');
 const proxyState = require('./lib/proxy-state.cjs');
+const wire = require('./lib/wire.cjs');
 
 const SELF = fileURLToPath(import.meta.url);
 
 // Fixed unprivileged port: long-lived clients cache the proxy URL, so it must survive restarts.
 const DEFAULT_PORT = 33177;
 const MIB = 1024 * 1024;
+// Ping interval of a translated stream, and the number of client sessions whose tool id tables are kept.
+const PING_INTERVAL_MS = 1000;
+const MAX_TOOL_SESSIONS = 256;
 
 // name: [flag, environment suffix, minimum, maximum]; defaults in DEFAULTS.
 const INT_OPTIONS = {
@@ -572,6 +579,128 @@ function sendJson(res, status, body, headers = {}) {
 }
 
 const errorBody = (message) => ({ type: 'error', error: { type: 'proxy_error', message } });
+const wireErrorBody = (status, message) => ({ type: 'error', error: { type: status >= 500 ? 'api_error' : 'invalid_request_error', message } });
+
+// --- wire translation (profile models with wireApi other than anthropic) ------------------------------
+
+// The translation of one client request, or null when the request goes to the provider unchanged.
+function wireRoute(models, method, pathOnly, body, ids) {
+  if (method !== 'POST' || pathOnly !== '/v1/messages' || !wire.usesTranslation(models)) return null;
+  let parsed;
+  try {
+    parsed = JSON.parse(body.toString('utf8'));
+  } catch {
+    return null;
+  }
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+  const wireApi = wire.wireApiFor(models, parsed.model);
+  if (wireApi === 'anthropic') return null;
+  const prepared = wire.prepareRequest(wireApi, parsed, ids);
+  return {
+    wireApi, path: prepared.path, body: Buffer.from(JSON.stringify(prepared.body)), model: parsed.model, stream: prepared.body.stream === true, ids,
+  };
+}
+
+// Whole body of a provider answer, or null when it is larger than limit or breaks off before its end.
+function collectBody(stream, limit) {
+  return new Promise((done) => {
+    const chunks = [];
+    let size = 0;
+    stream.on('data', (chunk) => {
+      size += chunk.length;
+      if (size > limit) {
+        stream.destroy();
+        done(null);
+        return;
+      }
+      chunks.push(chunk);
+    });
+    stream.once('end', () => done(Buffer.concat(chunks)));
+    stream.once('error', () => done(null));
+    stream.once('close', () => {
+      if (!stream.complete) done(null);
+    });
+  });
+}
+
+// Sends a provider error answer in the Anthropic error envelope. The status and retry-after pass through; the text is redacted.
+function sendTranslatedError(res, upstreamRes, buffer, secrets) {
+  const failure = wire.classifyUpstreamError(upstreamRes.statusCode, buffer ?? Buffer.alloc(0));
+  failure.error.message = redactText(failure.error.message, secrets);
+  const retryAfter = upstreamRes.headers['retry-after'];
+  upstreamRes.destroy();
+  sendJson(res, failure.status, { type: 'error', error: failure.error }, retryAfter ? { 'retry-after': retryAfter } : {});
+}
+
+// Streams a translated answer event by event. A ping goes out after a second without output, and a full client
+// socket pauses the provider read until it drains.
+function streamTranslated(res, upstreamRes, translator) {
+  return new Promise((done) => {
+    res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
+    let last = Date.now();
+    let closed = false;
+    const write = (text) => {
+      if (!text || closed) return;
+      last = Date.now();
+      if (!res.write(text)) {
+        upstreamRes.pause();
+        res.once('drain', () => upstreamRes.resume());
+      }
+    };
+    const timer = setInterval(() => {
+      if (Date.now() - last >= PING_INTERVAL_MS) write(wire.PING_FRAME);
+    }, PING_INTERVAL_MS);
+    const close = () => {
+      if (closed) return;
+      closed = true;
+      clearInterval(timer);
+      res.end();
+      done();
+    };
+    const decoder = new StringDecoder('utf8');
+    write(translator.start());
+    upstreamRes.on('data', (chunk) => write(translator.push(decoder.write(chunk))));
+    upstreamRes.once('end', () => {
+      write(translator.end(decoder.end()));
+      close();
+    });
+    upstreamRes.once('error', () => {
+      write(translator.fail('upstream stream failed'));
+      close();
+    });
+    upstreamRes.once('close', () => {
+      if (!upstreamRes.complete) {
+        write(translator.fail('upstream stream ended early'));
+        close();
+      }
+    });
+    res.once('close', () => {
+      upstreamRes.destroy();
+      close();
+    });
+  });
+}
+
+// Answers a provider response to a translated request that is not retried.
+async function answerTranslated(res, upstreamRes, route, opts, secrets) {
+  const code = upstreamRes.statusCode;
+  if (code < 200 || code > 299) {
+    sendTranslatedError(res, upstreamRes, await collectBody(upstreamRes, opts.maxBufferedBodyBytes), secrets);
+    return;
+  }
+  if (route.stream) {
+    await streamTranslated(res, upstreamRes, wire.createStreamTranslator(route.wireApi, { model: route.model, ids: route.ids }));
+    return;
+  }
+  const buffer = await collectBody(upstreamRes, opts.maxBufferedBodyBytes);
+  try {
+    if (buffer === null) throw new wire.WireError('upstream answer is too large or broke off', 502);
+    sendJson(res, 200, wire.toAnthropicResponse(route.wireApi, JSON.parse(buffer.toString('utf8')), route.model, route.ids));
+  } catch (error) {
+    const message = error instanceof wire.WireError ? error.message : 'upstream answer could not be translated';
+    sendJson(res, 502, wireErrorBody(502, message));
+  }
+}
 
 function sameToken(given, expected) {
   const a = createHash('sha256').update(String(given)).digest();
@@ -765,6 +894,20 @@ function startServer(opts, key, clientToken, onReady) {
     }, opts.idleTimeoutSeconds * 1000);
   }
 
+  // Tool id tables, one per Claude Code session (header x-claude-code-session-id), kept for MAX_TOOL_SESSIONS sessions.
+  const toolSessions = new Map();
+  const toolIdsFor = (headers) => {
+    const session = String(headers['x-claude-code-session-id'] ?? '');
+    let ids = toolSessions.get(session);
+    if (ids === undefined) {
+      if (toolSessions.size >= MAX_TOOL_SESSIONS) toolSessions.delete(toolSessions.keys().next().value);
+      ids = new wire.ToolIds();
+      toolSessions.set(session, ids);
+    }
+    return ids;
+  };
+  const models = opts.profile ? opts.profile.models : null;
+
   const allowedHosts = () => new Set([`127.0.0.1:${port}`, `localhost:${port}`, `[::1]:${port}`]);
 
   async function handle(req, res) {
@@ -830,14 +973,30 @@ function startServer(opts, key, clientToken, onReady) {
       })();
       // Per-request context: the path and method must travel with this request alone, because a
       // retry resumes after a sleep while other requests run through the same handler.
-      const ctx = { upstream: opts.upstream, opts, path: opts.upstream.basePath + target, method: req.method };
-      const headers = buildUpstreamHeaders(req.headers, opts.upstream.url.host, key, body.body.length, req.method);
+      const pathOnly = target.split('?')[0];
+      if (pathOnly === '/v1/messages/count_tokens' && wire.usesTranslation(models)) {
+        status = 404;
+        sendJson(res, 404, { type: 'error', error: { type: 'not_found_error', message: 'count_tokens is not available through this provider' } });
+        return;
+      }
+      let route = null;
+      try {
+        route = wireRoute(models, req.method, pathOnly, body.body, toolIdsFor(req.headers));
+      } catch (error) {
+        if (!(error instanceof wire.WireError)) throw error;
+        status = error.status;
+        sendJson(res, error.status, wireErrorBody(error.status, error.message));
+        return;
+      }
+      const payload = route ? route.body : body.body;
+      const ctx = { upstream: opts.upstream, opts, path: opts.upstream.basePath + (route ? route.path : target), method: req.method };
+      const headers = buildUpstreamHeaders(req.headers, opts.upstream.url.host, key, payload.length, req.method);
 
       let retries = 0;
       let wasRetried = false;
       for (;;) {
         attempts++;
-        const result = await attemptOnce(ctx, headers, body.body, abort.signal);
+        const result = await attemptOnce(ctx, headers, payload, abort.signal);
         if (result.aborted) return;
 
         let held = null;
@@ -849,11 +1008,12 @@ function startServer(opts, key, clientToken, onReady) {
           if (code !== 429 && !(code >= 500 && code <= 599)) {
             status = code;
             if (wasRetried) counters.retry_successes++;
-            await forward(res, upstreamRes, [], false);
+            if (route) await answerTranslated(res, upstreamRes, route, opts, secrets);
+            else await forward(res, upstreamRes, [], false);
             return;
           }
           heldStatus = code;
-          const read = await readHeld(upstreamRes, opts.heldBodyCapBytes, opts.responseHeaderTimeoutMs);
+          const read = await readHeld(upstreamRes, route ? opts.maxBufferedBodyBytes : opts.heldBodyCapBytes, opts.responseHeaderTimeoutMs);
           if (abort.signal.aborted) {
             upstreamRes.destroy();
             return;
@@ -884,7 +1044,8 @@ function startServer(opts, key, clientToken, onReady) {
         const exhausted = opts.retryMaxAttempts !== 0 && retries >= opts.retryMaxAttempts;
         if (permanent || exhausted) {
           status = heldStatus;
-          if (held) await forward(res, held.upstreamRes, held.chunks, held.complete);
+          if (held && route) sendTranslatedError(res, held.upstreamRes, heldBuffer, secrets);
+          else if (held) await forward(res, held.upstreamRes, held.chunks, held.complete);
           else sendJson(res, heldStatus, errorBody(timedOut ? 'upstream timed out' : 'upstream unavailable'));
           return;
         }
@@ -1129,6 +1290,7 @@ function ensureClientToken(opts) {
 
 function serverArguments(opts, tokenFile) {
   const args = ['_serve', '--upstream', opts.upstream.target, '--state-dir', opts.stateDir];
+  if (opts.profile) args.push('--profile', opts.profile.name);
   for (const [name, [flag]] of Object.entries(INT_OPTIONS)) args.push(flag, String(opts[name]));
   if (opts.keySources.command) args.push('--api-key-command', opts.keySources.command);
   if (opts.keySources.file) args.push('--api-key-file', opts.keySources.file);

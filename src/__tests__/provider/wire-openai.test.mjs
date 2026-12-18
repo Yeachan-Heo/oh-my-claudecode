@@ -1,4 +1,4 @@
-/* global process, Buffer, setTimeout, clearTimeout */
+/* global process, Buffer, URL, setTimeout, clearTimeout */
 // Acceptance tests of the wire translation in the local provider proxy. A profile model whose
 // wireApi is "chat-completions" or "responses" is answered by a fake OpenAI-compatible provider on
 // 127.0.0.1; the client side always sees Anthropic Messages answers. A model without wireApi (or with
@@ -20,7 +20,6 @@ const MODELS = {
   haiku: { id: 'plain-model' },
 };
 
-const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
 const sha256 = (text) => createHash('sha256').update(text).digest('hex');
 
 describe.skipIf(process.platform === 'win32')('wire translation (OpenAI-compatible providers)', () => {
