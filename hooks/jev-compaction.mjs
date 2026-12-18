@@ -1116,7 +1116,7 @@ export async function readConfig($) {
     archiveDir: stateDir ? `${stateDir}/compaction-archive` : undefined,
     // The state directory of the module (the checkpoint goes there) and the checkpoint switch (OMC_JEV_CHECKPOINT=active only; default off).
     stateDir,
-    checkpoint: String(env.OMC_JEV_CHECKPOINT ?? '').trim() === 'active',
+    jevCheckpoint: String(env.OMC_JEV_CHECKPOINT ?? '').trim() === 'active',
     // The error digest of a cut error result (OMC_JEV_COMPACT_ERROR_DIGEST=1 only; see errorDigestOf).
     errorDigest: String(env.OMC_JEV_COMPACT_ERROR_DIGEST ?? '').trim() === '1',
     // Usage and model of every request of Jev in the records (off unless 1 or active).
@@ -8415,7 +8415,7 @@ const pathOfInput = (input) => {
   return undefined;
 };
 async function writeJevCheckpoint($, cfg, sessionId, rows) {
-  if (!cfg.checkpoint || !cfg.stateDir || !sessionId) return;
+  if (!cfg.jevCheckpoint || !cfg.stateDir || !sessionId) return;
   try {
     // The mask of the request text (userTask): a line that names a secret or private path is omitted, then the secrets are masked.
     const clean = (text) => maskSecrets(omitSecretLines(text, cfg.privatePaths));
@@ -8942,7 +8942,7 @@ async function ownThreshold($, e, next) {
     let detailText = '';
     // The verdicts of the blocks, so the compaction that follows finds them (a record `verdicts_fill` says what came of it).
     // The checkpoint goes out BEFORE the host's compact call, so it exists when $.session.compact() runs (compact() skips its own via ownCompactInFlight).
-    if (cfg.checkpoint) {
+    if (cfg.jevCheckpoint) {
       let id;
       try { id = await $.session.id(); } catch { id = undefined; }
       await writeJevCheckpoint($, cfg, id, messages);
