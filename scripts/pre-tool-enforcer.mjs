@@ -3479,6 +3479,29 @@ async function main() {
       } catch { /* fail-open */ }
     }
 
+    // Opt-in PR authority gate (OMC_PR_AUTHORITY_GATE=1): gh pr create is refused while the branch adds an allow rule or a hook to the
+    // settings files. Fail-open on an error in the gate itself, as the shell checks above.
+    if (process.env.OMC_PR_AUTHORITY_GATE === '1' && toolName === 'Bash') {
+      try {
+        const { evaluatePrAuthorityGate } = await import('./lib/pr-authority-gate.mjs');
+        const bashInput = data.toolInput || data.tool_input || {};
+        const gate = typeof bashInput.command === 'string'
+          ? evaluatePrAuthorityGate(bashInput.command, typeof data.cwd === 'string' && data.cwd !== '' ? data.cwd : directory)
+          : null;
+        if (gate) {
+          emitPreToolUseOutput({
+            continue: true,
+            hookSpecificOutput: {
+              hookEventName: 'PreToolUse',
+              permissionDecision: 'deny',
+              permissionDecisionReason: denialReasonWithCounter('pr-authority-gate', gate.reason, data, stateDir),
+            },
+          }, data);
+          return;
+        }
+      } catch { /* fail-open */ }
+    }
+
     recordToolInvocation(data, directory);
 
     // Activate skill state when Skill tool is invoked (issue #1033)

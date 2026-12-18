@@ -631,6 +631,16 @@ Probe (plan step E06-01.0): whether the `ask` reaches the user under `bypassPerm
 
 Limits, by design. The guard protects against mistakes, not against the model: a model that runs the CLI can call `off` itself. The careful `ask` goes out before the other PreToolUse guards of this hook (planner, role, Bash intercept, content rules), so those guards do not see a Bash call that gets `ask`. The freeze covers the four write tools only: a `Bash` command can still write outside the directory.
 
+#### PR Authority Gate (`pre-tool-enforcer.mjs`, `scripts/lib/pr-authority-gate.mjs`)
+
+Opt-in gate before `gh pr create`. With `OMC_PR_AUTHORITY_GATE=1` the hook reads the diff of `.claude/settings*.json` between the base and `HEAD`. A `gh pr create` is denied when an added line in those files has an `allow` or a `hooks` key, so a branch cannot widen the permissions it is reviewed under unnoticed. The base is the `--base` (or `-B`) value, else `origin/HEAD`; when the diff cannot be read, the call is denied and the reason asks for `--base`. `OMC_PR_AUTHORITY_ACK=1` in front of one command lets that command through.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `OMC_PR_AUTHORITY_GATE` | (unset) | Only `1` enables the gate. Any other value leaves it off. |
+
+Limits: the command is read with the simple-command splitter, so a `gh pr create` inside a subshell or a command substitution is not seen. The check is a line test on the keys, not a comparison of the parsed settings.
+
 #### Generated File Guard (`pre-tool-enforcer.mjs`)
 
 Opt-in guard against editing generated files by hand. With `OMC_GENERATED_FILE_GUARD=1`, a `Write`, `Edit`, `MultiEdit` or `NotebookEdit` call is denied when its target is a generated file. The target is the first non-blank path field of the call (`file_path`, `filePath`, `notebook_path`, `path` or `file`), resolved against the call's `cwd`. A file is generated when its name matches a known generator output (for example `*.pb.go`, `*_pb2.py`, `*.g.dart`, `zz_generated*.go`), or when a comment in its leading header carries a generator marker such as `DO NOT EDIT`, `@generated` or `auto-generated`. The header is the comment lines before the first code line, within the first 1024 bytes and 40 lines; a shebang line does not end it. A marker on a later line, or after code, does not count. A file that is missing or cannot be read is not refused.
