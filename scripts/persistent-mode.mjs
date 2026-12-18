@@ -32,6 +32,7 @@ import { JEV_POINTS } from "./lib/jev-points.mjs";
 import { isYesProbability } from "./lib/jev-answers.mjs";
 import { loadContextText } from './lib/context-text-loader.mjs';
 import { denialLogDir, keyHash, writeDenialRow } from "./lib/jev-denial-counter.mjs";
+import { checkResearchGate } from "./lib/research-gate.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -2687,6 +2688,16 @@ async function main() {
     }
 
 
+    // Research gate (OMC_RESEARCH_GATE=1): the last check, after every mode, so an open research run keeps the session
+    // from ending. A block returns before the child Ralph release below, as a mode block does.
+    const researchGate = data.stop_hook_active === true
+      ? null
+      : await checkResearchGate(directory, hasValidSessionId ? sessionId : undefined, process.env);
+    if (researchGate?.decision === "block") {
+      emit({ decision: "block", reason: researchGate.reason });
+      return;
+    }
+
     // No blocking needed
     if (sessionId && shouldSendIdleNotification(stateDir)) {
       if (dispatchIdleNotificationInBackground(sessionId, directory)) {
@@ -2695,7 +2706,8 @@ async function main() {
     }
     // No mode blocked: a child Ralph that Jev released was what let this Stop through.
     writeChildRalphRelease();
-    emit(await releaseOutput(directory, sessionId, hasValidSessionId));
+    const release = await releaseOutput(directory, sessionId, hasValidSessionId);
+    emit(researchGate?.decision === "release" ? { ...release, systemMessage: researchGate.systemMessage } : release);
   } catch (error) {
     // On any error, allow stop rather than blocking forever
     try {
