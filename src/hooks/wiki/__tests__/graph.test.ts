@@ -243,3 +243,141 @@ describe('SCHEMA.md Relations section (sub-step b)', () => {
     });
   });
 });
+
+describe('wiki_ingest relations are validated on write (sub-step c)', () => {
+  const SCHEMA_TEXT = [
+    '# Wiki Schema',
+    '',
+    '## Relations',
+    '',
+    '| Relation | From (tag) | To (tag) | Notes |',
+    '|---|---|---|---|',
+    '| CONTRIBUTED_TO | person | service | |',
+    '',
+  ].join('\n');
+  const EVIDENCE = 'Alice wrote the billing retry logic';
+
+  let tempDir: string;
+  let previousHome: string | undefined;
+  let previousUserProfile: string | undefined;
+  let previousGraph: string | undefined;
+
+  beforeEach(async () => {
+    tempDir = await fsp.mkdtemp(path.join(os.homedir(), 'wiki-graph-ingest-'));
+    previousHome = process.env.HOME;
+    previousUserProfile = process.env.USERPROFILE;
+    previousGraph = process.env.OMC_WIKI_GRAPH;
+    process.env.HOME = tempDir;
+    process.env.USERPROFILE = tempDir;
+    process.env.OMC_WIKI_GRAPH = '1';
+    await fsp.mkdir(path.join(tempDir, '.omc', 'wiki'), { recursive: true });
+    await fsp.writeFile(path.join(tempDir, '.omc', 'wiki', 'SCHEMA.md'), SCHEMA_TEXT);
+    ingestKnowledge(tempDir, { title: 'Billing', content: 'Billing service.', tags: ['service'], category: 'reference' });
+    ingestKnowledge(tempDir, { title: 'Cache', content: 'Cache layer.', tags: ['concept'], category: 'reference' });
+  });
+
+  afterEach(async () => {
+    await fsp.rm(tempDir, { recursive: true, force: true });
+    if (previousHome === undefined) delete process.env.HOME;
+    else process.env.HOME = previousHome;
+    if (previousUserProfile === undefined) delete process.env.USERPROFILE;
+    else process.env.USERPROFILE = previousUserProfile;
+    if (previousGraph === undefined) delete process.env.OMC_WIKI_GRAPH;
+    else process.env.OMC_WIKI_GRAPH = previousGraph;
+  });
+
+  function ingestAlice(relations: Array<{ rel: string; to: string; evidence: string }>, sources: string[] | undefined = ['session-1']) {
+    return ingestKnowledge(tempDir, {
+      title: 'Alice',
+      content: `${EVIDENCE}.`,
+      tags: ['person'],
+      category: 'reference',
+      sources,
+      relations,
+    });
+  }
+
+  it('stores a relation whose type, tags, target and evidence all check out', () => {
+    const result = ingestAlice([{ rel: 'CONTRIBUTED_TO', to: 'Billing', evidence: EVIDENCE }]);
+
+    expect(result.rejectedRelations).toEqual([]);
+    expect(readPage(tempDir, 'alice.md')?.frontmatter.relations).toEqual([
+      { rel: 'CONTRIBUTED_TO', to: 'billing.md', source: 'session-1', evidence: EVIDENCE },
+    ]);
+  });
+
+  it('rejects a target whose tags lack the To tag, and still saves the page', () => {
+    const result = ingestAlice([{ rel: 'CONTRIBUTED_TO', to: 'Cache', evidence: EVIDENCE }]);
+
+    expect(result.rejectedRelations).toEqual([
+      { rel: 'CONTRIBUTED_TO', to: 'Cache', reason: expect.stringContaining('range') },
+    ]);
+    expect(readPage(tempDir, 'alice.md')?.frontmatter.relations).toBeUndefined();
+  });
+
+  it('rejects evidence that is not in the ingested content or the page', () => {
+    const result = ingestAlice([{ rel: 'CONTRIBUTED_TO', to: 'Billing', evidence: 'Alice ran the cache warmup' }]);
+
+    expect(result.rejectedRelations).toEqual([
+      { rel: 'CONTRIBUTED_TO', to: 'Billing', reason: 'evidence not found' },
+    ]);
+  });
+
+  it('rejects a relation type that is not in the schema table', () => {
+    const result = ingestAlice([{ rel: 'OWNS', to: 'Billing', evidence: EVIDENCE }]);
+
+    expect(result.rejectedRelations).toEqual([
+      { rel: 'OWNS', to: 'Billing', reason: expect.stringContaining('OWNS') },
+    ]);
+  });
+
+  it('rejects a relation with no source, when the ingest has no sources either', () => {
+    const result = ingestAlice([{ rel: 'CONTRIBUTED_TO', to: 'Billing', evidence: EVIDENCE }], undefined);
+
+    expect(result.rejectedRelations).toEqual([
+      { rel: 'CONTRIBUTED_TO', to: 'Billing', reason: 'missing evidence or source' },
+    ]);
+  });
+
+  it('rejects a subject page whose tags lack the From tag', () => {
+    const result = ingestKnowledge(tempDir, {
+      title: 'Dave',
+      content: `${EVIDENCE}.`,
+      tags: ['tool'],
+      category: 'reference',
+      sources: ['session-1'],
+      relations: [{ rel: 'CONTRIBUTED_TO', to: 'Billing', evidence: EVIDENCE }],
+    });
+
+    expect(result.rejectedRelations).toEqual([
+      { rel: 'CONTRIBUTED_TO', to: 'Billing', reason: expect.stringContaining('domain') },
+    ]);
+  });
+
+  it('rejects a target page that does not exist', () => {
+    const result = ingestAlice([{ rel: 'CONTRIBUTED_TO', to: 'Ghost', evidence: EVIDENCE }]);
+
+    expect(result.rejectedRelations).toEqual([
+      { rel: 'CONTRIBUTED_TO', to: 'Ghost', reason: 'target page not found' },
+    ]);
+  });
+
+  it('ignores relations with a graph mode notice when the wiki has no Relations section', async () => {
+    await fsp.writeFile(path.join(tempDir, '.omc', 'wiki', 'SCHEMA.md'), '# Wiki Schema\n');
+
+    const result = ingestAlice([{ rel: 'CONTRIBUTED_TO', to: 'Billing', evidence: EVIDENCE }]);
+
+    expect(result.notice).toBe('graph mode off');
+    expect(result.rejectedRelations).toEqual([]);
+    expect(readPage(tempDir, 'alice.md')?.frontmatter.relations).toBeUndefined();
+  });
+
+  it('ignores relations with a graph mode notice when the switch is off', () => {
+    delete process.env.OMC_WIKI_GRAPH;
+
+    const result = ingestAlice([{ rel: 'CONTRIBUTED_TO', to: 'Billing', evidence: EVIDENCE }]);
+
+    expect(result.notice).toBe('graph mode off');
+    expect(readPage(tempDir, 'alice.md')?.frontmatter.relations).toBeUndefined();
+  });
+});
