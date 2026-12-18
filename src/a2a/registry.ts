@@ -50,7 +50,17 @@ const rawHttpAuth = z.object({
 
 const googleCredentialsAuth = z.object({ type: z.literal('google-credentials') });
 
-const authSchema = z.union([apiKeyAuth, bearerAuth, basicAuth, rawHttpAuth, googleCredentialsAuth]);
+/** Authorization code flow with PKCE. The endpoints come from the card when they are not set here. */
+const oauthAuth = z.object({
+  type: z.literal('oauth'),
+  client_id: z.string().min(1),
+  client_secret: z.string().min(1).optional(),
+  scopes: z.array(z.string()).optional(),
+  authorization_url: z.string().url().optional(),
+  token_url: z.string().url().optional(),
+});
+
+const authSchema = z.union([apiKeyAuth, bearerAuth, basicAuth, rawHttpAuth, googleCredentialsAuth, oauthAuth]);
 
 const entrySchema = z
   .object({
@@ -67,6 +77,7 @@ const entrySchema = z
   });
 
 export type A2aAuth = z.infer<typeof authSchema>;
+export type OAuthAuth = Extract<A2aAuth, { type: 'oauth' }>;
 
 export interface A2aAgentEntry {
   name: string;
@@ -100,6 +111,7 @@ function secretFields(auth: A2aAuth | undefined): Array<[string, string]> {
   if (!auth) return [];
   const fields: Array<[string, string | undefined]> = [];
   if (auth.type === 'apiKey') fields.push(['key', auth.key]);
+  else if (auth.type === 'oauth') fields.push(['client_secret', auth.client_secret]);
   else if (auth.type === 'http') {
     if ('token' in auth) fields.push(['token', auth.token]);
     if ('username' in auth) fields.push(['username', auth.username], ['password', auth.password]);

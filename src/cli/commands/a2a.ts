@@ -8,6 +8,7 @@ import { Command } from 'commander';
 import {
   discoverAgent,
   listAgents,
+  loginAgent,
   setAgentEnabledByName,
   showAgent,
   type A2aCommandContext,
@@ -56,6 +57,13 @@ export function a2aCommand(): Command {
     .description('Set enabled to false in the file that defines the agent')
     .action(async (name: string) => {
       process.exitCode = await setAgentEnabledByName(commandContext(), name, false);
+    });
+
+  cmd
+    .command('login <name>')
+    .description('Sign in to an oauth remote agent in the browser; the tokens are stored with mode 0600')
+    .action(async (name: string) => {
+      process.exitCode = await loginAgent(commandContext(), name);
     });
 
   cmd

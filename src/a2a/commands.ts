@@ -9,6 +9,8 @@
 
 import { mkdirSync, existsSync, readFileSync, writeFileSync } from 'fs';
 import { dirname } from 'path';
+import { fetchAgentCard } from './card.js';
+import { runAuthorizationCodeFlow, writeStoredTokens } from './oauth.js';
 import { rpcMethods } from './rpc.js';
 import {
   findAgent,
@@ -84,6 +86,59 @@ export async function showAgent(ctx: A2aCommandContext, name: string): Promise<n
   ctx.out(`card: ${describeCard(agent)}`);
   ctx.out(`auth: ${describeAuth(agent)}`);
   ctx.out(`timeout: ${agent.timeoutSeconds}s`);
+  return 0;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/** One endpoint of the card's oauth2 authorizationCode flow, for an entry that does not set it. */
+function oauthEndpointFromCard(card: unknown, field: 'authorizationUrl' | 'tokenUrl', name: string): string {
+  const schemes = isRecord(card) && isRecord(card.securitySchemes) ? Object.values(card.securitySchemes) : [];
+  for (const scheme of schemes) {
+    if (!isRecord(scheme) || scheme.type !== 'oauth2' || !isRecord(scheme.flows)) continue;
+    const flow = scheme.flows.authorizationCode;
+    if (isRecord(flow) && typeof flow[field] === 'string') return flow[field];
+  }
+  throw new Error(`the agent card of "${name}" has no oauth2 authorizationCode flow with ${field}; set it in the entry`);
+}
+
+/** `omc a2a login <name>`: sign in through the browser and store the tokens. */
+export async function loginAgent(ctx: A2aCommandContext, name: string): Promise<number> {
+  const registry = registryOrRefuse(ctx);
+  if (!registry) return 1;
+  const agent = findAgent(registry, name);
+  if (!agent) {
+    ctx.err(`no remote agent named "${name}"`);
+    return 1;
+  }
+  if (!agent.enabled) {
+    ctx.err(`"${name}" is disabled; enable it before logging in`);
+    return 1;
+  }
+  const auth = agent.auth;
+  if (auth?.type !== 'oauth') {
+    ctx.err(`"${name}" does not use oauth`);
+    return 1;
+  }
+  try {
+    const card = auth.authorization_url && auth.token_url ? undefined : await fetchAgentCard(agent, ctx.env);
+    const tokens = await runAuthorizationCodeFlow({
+      name,
+      auth,
+      source: agent.source,
+      authorizationUrl: auth.authorization_url ?? oauthEndpointFromCard(card, 'authorizationUrl', name),
+      tokenUrl: auth.token_url ?? oauthEndpointFromCard(card, 'tokenUrl', name),
+      env: ctx.env,
+      onAuthorizationUrl: (url) => ctx.out(`Open this address to sign in if no browser opens: ${url}`),
+    });
+    writeStoredTokens(name, tokens);
+  } catch (error) {
+    ctx.err(`login failed: ${error instanceof Error ? error.message : String(error)}`);
+    return 1;
+  }
+  ctx.out(`logged in to ${name}`);
   return 0;
 }
 

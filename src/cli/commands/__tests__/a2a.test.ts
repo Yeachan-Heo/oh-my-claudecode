@@ -9,6 +9,11 @@ describe('omc a2a command tree', () => {
     expect(agents?.commands.map((c) => c.name()).sort()).toEqual(['disable', 'enable', 'list', 'show']);
   });
 
+  it('has login with a name argument', () => {
+    const login = cmd.commands.find((c) => c.name() === 'login');
+    expect(login?.registeredArguments.map((a) => a.name())).toEqual(['name']);
+  });
+
   it('has discover with an --add option and takes a URL argument', () => {
     const discover = cmd.commands.find((c) => c.name() === 'discover');
     expect(discover?.registeredArguments.map((a) => a.name())).toEqual(['url']);

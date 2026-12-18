@@ -4,6 +4,7 @@
  */
 
 import { execFile } from 'child_process';
+import { oauthAccessToken } from './oauth.js';
 import { resolveSecret, type A2aAgentEntry } from './registry.js';
 
 const GCLOUD_TIMEOUT_MS = 30_000;
@@ -71,6 +72,9 @@ export async function buildAuthHeaders(
         throw new Error(`google-credentials is only sent to *.googleapis.com and *.run.app, not to ${hostname}`);
       }
       return { Authorization: `Bearer ${await runGcloudAccessToken(env)}` };
+    }
+    case 'oauth': {
+      return { Authorization: `Bearer ${await oauthAccessToken(agent.name, auth, source, env)}` };
     }
   }
 }
