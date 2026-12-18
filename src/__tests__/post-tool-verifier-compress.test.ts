@@ -13,7 +13,9 @@ import { join } from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
 
+// @ts-expect-error Standalone hook runtime source is intentionally JavaScript-only.
 import { composeToolOutput } from '../../scripts/post-tool-verifier.mjs';
+// @ts-expect-error Standalone hook runtime source is intentionally JavaScript-only.
 import { resolveOmcStateRoot } from '../../scripts/lib/state-root.mjs';
 
 const HOOK_PATH = fileURLToPath(new URL('../../scripts/post-tool-verifier.mjs', import.meta.url));
@@ -110,7 +112,7 @@ describe('composeToolOutput: the replacement of a Bash result', () => {
   });
 
   it('stores the original with the key masked, under the session of the call', () => {
-    composeToolOutput({ tool_name: 'Bash', session_id: 'sess-store', tool_response: bashResult(bigLog()) }, '', { stateRoot });
+    compressed({ tool_name: 'Bash', session_id: 'sess-store', tool_response: bashResult(bigLog()) }, { OMC_COMPRESS_OUTPUT: '1' });
     const dir = join(stateRoot, 'state', 'compress', 'sess-store');
     const files = readdirSync(dir).filter((name) => name.endsWith('.txt'));
 
