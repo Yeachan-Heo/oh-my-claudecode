@@ -590,6 +590,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_SECRETS_HELPER",
+      "class": "public"
+    },
+    {
       "name": "OMC_SECURITY",
       "class": "internal"
     },

@@ -25,6 +25,7 @@ import { INTAKE_ROUTE_TABLE, startListener, stopListener } from '../../factory/l
 import { readChainStatus, type ChainStatus } from '../../factory/status.js';
 import { type RouteTable } from '../../hooks/session-end/routing.js';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
+import { secretsEnvironment } from '../../notifications/secrets-helper.js';
 
 function renderChainStatus(status: ChainStatus): string {
   const lines: string[] = [];
@@ -57,7 +58,7 @@ export function factoryCommand(): Command {
     .requiredOption('--repo <names>', 'repository whitelist, comma-separated owner/name')
     .option('--cwd <dir>', 'repository whose .omc state root the daemon writes to', process.cwd())
     .action((options: { port: number; host: string; repo: string; cwd: string }) => {
-      const secret = process.env.OMC_FACTORY_HMAC_SECRET;
+      const secret = secretsEnvironment().OMC_FACTORY_HMAC_SECRET;
       if (!secret) {
         console.error(chalk.red('refused: no HMAC secret. Set OMC_FACTORY_HMAC_SECRET.'));
         process.exitCode = 1;
