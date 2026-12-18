@@ -27,8 +27,7 @@ import {
 } from './lsp/index.js';
 import { runDirectoryDiagnostics } from './diagnostics/index.js';
 import { ToolDefinition } from './types.js';
-import { callLspDaemon, isLspDaemonEnabled } from './lsp/daemon/ensure.js';
-import { LspDaemonUnavailableError } from './lsp/daemon/client.js';
+import { LspDaemonUnavailableError, isLspDaemonEnabled } from './lsp/daemon/client.js';
 import type { LspToolResult } from './lsp/daemon/protocol.js';
 
 /**
@@ -520,6 +519,8 @@ function routeThroughDaemon<T extends { name: string; handler: (args: any) => Pr
     ...tool,
     handler: async (args: Record<string, unknown>): Promise<LspToolResult> => {
       try {
+        // Loaded on first use: the daemon's ensure module pulls in the session lock, which local tools do not need.
+        const { callLspDaemon } = await import('./lsp/daemon/ensure.js');
         return await callLspDaemon(tool.name, args, process.cwd());
       } catch (error) {
         if (!(error instanceof LspDaemonUnavailableError)) throw error;

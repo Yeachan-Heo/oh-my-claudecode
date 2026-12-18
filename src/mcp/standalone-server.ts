@@ -20,7 +20,8 @@ import { registerStandaloneShutdownHandlers } from './standalone-shutdown.js';
 import { cleanupOwnedBridgeSessions } from '../tools/python-repl/bridge-manager.js';
 import { buildListToolsResponse, getEnabledTools } from './tool-registry.js';
 import { disconnectAll as disconnectAllLsp } from '../tools/lsp/index.js';
-import { closeLspDaemonConnection, isLspDaemonEnabled } from '../tools/lsp/daemon/ensure.js';
+import { closeLspDaemonConnection } from '../tools/lsp/daemon/ensure.js';
+import { isLspDaemonEnabled } from '../tools/lsp/daemon/client.js';
 
 hardenWindowsExeSearch();
 

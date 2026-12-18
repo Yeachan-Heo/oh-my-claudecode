@@ -48,10 +48,6 @@ function messageOf(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-export function isLspDaemonEnabled(): boolean {
-  return process.env.OMC_LSP_DAEMON === '1';
-}
-
 /**
  * Socket and pid paths for this user. The file name carries the protocol version and a hash of the uid
  * and of the OMC_LSP_* and OMC_DEVCONTAINER* settings, so clients with different settings use different daemons.
