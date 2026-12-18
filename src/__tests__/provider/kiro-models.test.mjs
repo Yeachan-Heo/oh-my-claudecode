@@ -1,4 +1,3 @@
-/* global Buffer, Response */
 // Kiro model roster: ListAvailableModels paged by nextToken, cached per key and region. The fetch is replaced in-process.
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { createRequire } from 'node:module';
@@ -11,7 +10,7 @@ const require = createRequire(import.meta.url);
 const PROVIDER_DIR = join(dirname(fileURLToPath(import.meta.url)), '..', '..', '..', 'scripts', 'provider');
 const models = require(join(PROVIDER_DIR, 'provider-models.cjs'));
 
-const json = (body) => new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } });
+const json = (body) => ({ ok: true, status: 200, json: async () => body });
 
 describe('Kiro model discovery', () => {
   let dir;

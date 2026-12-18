@@ -1,4 +1,3 @@
-/* global Buffer, Response */
 // Kiro device login with an injected fetch: the device grant, the 0600 token file, and a definitive refresh refusal.
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createRequire } from 'node:module';
@@ -11,7 +10,7 @@ const require = createRequire(import.meta.url);
 const PROVIDER_DIR = join(dirname(fileURLToPath(import.meta.url)), '..', '..', '..', 'scripts', 'provider');
 const login = require(join(PROVIDER_DIR, 'provider-kiro-login.cjs'));
 
-const reply = (status, body) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
+const reply = (status, body) => ({ ok: status >= 200 && status < 300, status, json: async () => body });
 const noSleep = async () => {};
 
 describe('Kiro device login', () => {

@@ -1,8 +1,9 @@
-/* global Buffer, Response */
 // Kiro through the gateway: a scripted fake Kiro runtime answers the proxy, which translates the Anthropic request and the
 // binary answer. No real endpoint and no account: the fake is the only upstream.
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { spawn } from 'node:child_process';
+import { Buffer } from 'node:buffer';
+import process from 'node:process';
 import { createRequire } from 'node:module';
 import http from 'node:http';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
