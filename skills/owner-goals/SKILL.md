@@ -5,6 +5,9 @@ argument-hint: "goals [--days N] [--since \"YYYY-MM-DD HH:MM\"] | requests [--da
 disable-model-invocation: true
 metadata:
   short_description: "Owner goals map and request progress ledger from the owner's own prompts; manual, reads transcripts on request."
+  credits:
+    owner-goals: claude-mem
+    url: "https://github.com/thedotmack/claude-mem"
 ---
 
 # Owner Goals

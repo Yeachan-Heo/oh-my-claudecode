@@ -50,6 +50,7 @@ are summarized once per upstream source here rather than file-by-file.
 | `ketchup` skill | idea | pstack ketchup | session catch-up with executive summary and status lines |
 | `ketchup-video` skill | idea | pstack ketchup-video | session catch-up as a short subtitled slide video |
 | `what-did-i-get-done` skill | idea | pstack what-did-i-get-done | authored-commit summaries grouped by theme |
+| `owner-goals` skill | port (Apache-2.0) | claude-mem owner-goals export and request-progress | owner-typed prompt export with provenance check; quote-checked goal store; request ledger with progress bands |
 | `fix-ci` skill | idea | pstack fix-ci | real/flaky/environmental CI failure classification |
 | `fix-merge-conflicts` skill | idea | pstack fix-merge-conflicts | both-intent-preserving non-interactive resolution |
 | `get-pr-comments` skill | idea | pstack get-pr-comments | review-thread dedupe and fix/dismiss/ask triage |
