@@ -2409,6 +2409,7 @@ async function processHookImpl(hookType, rawInput) {
                     agent_id: normalizedStop.agent_id,
                     agent_type: normalizedStop.agent_type,
                     transcript_path: normalizedStop.transcript_path,
+                    agent_transcript_path: normalizedStop.agent_transcript_path,
                     permission_mode: normalizedStop.permission_mode,
                     hook_event_name: "SubagentStop",
                     output: normalizedStop.output,

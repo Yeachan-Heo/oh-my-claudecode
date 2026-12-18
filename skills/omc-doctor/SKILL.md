@@ -14,7 +14,7 @@ You are the OMC Doctor - diagnose and fix installation issues.
 
 ### Guide: the details on request
 
-This text leaves out the details of the rarer cases. They are in `scripts/omc-doctor-guide.md`, beside the script, one section per name: `channel-unknown`, `channel-plugin-dir`, `latest-grammar`, `versions-order` and `paths-and-locator` (read one when a rule below sends you there and you need the reason or the exact rule) and `cache-guard` (read before every cache repair command, see "Fix: Outdated Plugin"). Print a section by running this block with the name in place of `SECTION`; it ends with exit code 1 and a message when the file is missing, and with exit code 2 for a name that is no section:
+This text leaves out the details of the rarer cases. They are in `scripts/omc-doctor-guide.md`, beside the script, one section per name: `channel-unknown`, `channel-plugin-dir`, `latest-grammar`, `versions-order`, `paths-and-locator` and `cache-guard` (read one when a rule below sends you there and you need the reason or the exact rule; the cache guard is read before every cache repair command, see "Fix: Outdated Plugin"). The steps and fixes below that say to print a section by name are sections too: `step-7`, `step-8`, `fix-legacy-hooks`, `fix-legacy-script-files`, `fix-stale-cache`, `fix-missing-claude-md` and `fix-legacy-curl-content`. Print a section by running this block with the name in place of `SECTION`; it ends with exit code 1 and a message when the file is missing, and with exit code 2 for a name that is no section:
 
 ```bash
 # Print one section of the guide (cross-platform)
@@ -188,35 +188,7 @@ node "$S" cache-versions
 
 ### Step 7: Check for Legacy Curl-Installed Content
 
-Check for legacy agents, commands, and skills installed via curl (before plugin system).
-**Important**: Only flag files whose names match actual plugin-provided names. Do NOT flag user's custom agents/commands/skills that are unrelated to OMC.
-
-```bash
-for H in "${CLAUDE_SKILL_DIR}" "${CLAUDE_PLUGIN_ROOT}/skills/omc-doctor" "${OMC_PLUGIN_ROOT:-}/skills/omc-doctor"; do [ -f "$H/config-dir.sh" ] && break; H=; done; [ -n "$H" ] || { N=$(node -p '(require("child_process").spawnSync("npm root -g",{encoding:"utf8",timeout:5000,shell:true}).stdout||"").trim()' 2>/dev/null); [ -n "$N" ] || exit 1; H="$N/oh-my-claude-sisyphus/skills/omc-doctor"; }; . "$H/config-dir.sh" || exit 1
-# Check for legacy agents directory
-ls -la "$C"/agents/ 2>/dev/null
-
-# Check for legacy commands directory
-ls -la "$C"/commands/ 2>/dev/null
-
-# Check for legacy skills directory
-ls -la "$C"/skills/ 2>/dev/null
-```
-
-**Diagnosis**:
-- If `~/.claude/agents/` exists with files matching plugin agent names: WARN - legacy agents (now provided by plugin)
-- If `~/.claude/commands/` exists with files matching plugin command names: WARN - legacy commands (now provided by plugin)
-- If `~/.claude/skills/` exists with files matching plugin skill names: WARN - legacy skills (now provided by plugin)
-- If custom files exist that do NOT match plugin names: OK - these are user custom content, do not flag them
-
-**Known plugin agent names** (check agents/ for these):
-`architect.md`, `document-specialist.md`, `explore.md`, `executor.md`, `debugger.md`, `planner.md`, `analyst.md`, `critic.md`, `verifier.md`, `test-engineer.md`, `designer.md`, `writer.md`, `qa-tester.md`, `scientist.md`, `security-reviewer.md`, `code-reviewer.md`, `git-master.md`, `code-simplifier.md`
-
-**Known plugin skill names** (check skills/ for these):
-`ai-slop-cleaner`, `ask`, `autopilot`, `cancel`, `configure-notifications`, `deep-interview`, `deepinit`, `external-context`, `hud`, `omc-doctor`, `omc-setup`, `plan`, `project-session-manager`, `ralph`, `ralplan`, `release`, `skill`, `team`, `visual-verdict`, `wiki`
-
-**Known plugin command names** (check commands/ for these):
-`deepsearch.md`
+Print guide section `step-7` with the Guide block above, then run the checks of that section and apply its diagnosis.
 
 ---
 
@@ -224,17 +196,7 @@ ls -la "$C"/skills/ 2>/dev/null
 
 Run this step only when the user asks about Jev, or when `OMC_JEV` or `TYPESAFE_API_KEY` is set and the user reports a Jev problem. Jev is the judgment service: `OMC_JEV` switches its points, and `TYPESAFE_API_KEY` is its key. If the `omc` command is not on `PATH`, report that Jev was not checked and why.
 
-Run `omc jev status --json` first: it reads the state of the points, the breaker, the request count and the last error from local files (the shadow log and its rotated archives, at most 256 KiB read in all) and sends no request. Then run `omc doctor jev --json`: it reads the same configuration and sends one probe request to the configured endpoint, with a fixed question and no user data. It sends nothing when Jev is off, no point is enabled, the endpoint is not https (plain http is probed only for localhost, 127.0.0.1 and [::1]), or the key is missing and the endpoint is not a literal loopback address (127.0.0.1 or [::1]; localhost needs the key). If either `--json` command prints the literal `null` instead of an object, a field name of its output holds part of the key: report that the output is withheld and do not report the points or the checks as missing.
-
-Report what the commands print and nothing more:
-- A check with status `warn` is a WARN with its message. A rejected key (HTTP 401 or 403) is a WARN; never repeat the key.
-- A check with status `info` is INFO with its message (a calibration version the registry does not record, or a body that is not read).
-- A check with status `skip` is INFO with the reason it was not sent.
-- Every check `ok` is OK.
-
-The variables are read from the process environment first, then from the `env` block of the settings file of the configuration directory; project settings are not read. Say so when a key is reported missing. If `omc doctor jev` exits 1 with `[OMC] Failed to load Jev configuration: settings file ...`, that settings file cannot be read or is not a JSON object: report it as a WARN naming the file, and do not report the key or the points as missing.
-
-Never print the key, a part of it, or the body of an endpoint response, and never write the key into a file. The served model name that `omc doctor jev` shows is the only part of an endpoint response it prints; it is shown only when the command shows it as a plain name. Jev has no automatic fix: changing `OMC_JEV`, the key or the endpoint is the user's decision. State the change; do not make it.
+Print guide section `step-8` with the Guide block above, then run the Jev commands of that section and report what they print, as it says.
 
 ---
 
@@ -281,22 +243,10 @@ If issues found, ask user: "Would you like me to fix these issues automatically?
 If yes, apply fixes. For each affected profile-level, project-level, or project-local settings file, approval of this general question is not enough to authorize removing hooks: show the exact matching hook objects and the non-OMC entries/groups that will remain, then ask for explicit confirmation of that scoped change. Include every applicable project-local file in the proposal, including main-checkout, Windows side-by-side, and legacy starting-directory files when present; changes to the main checkout's local file affect its linked worktrees. Before writing, verify the target is a regular non-symlink file. Create a timestamped backup beside the original with exclusive, no-follow semantics (for example, an `open` using `wx`), without overwriting an existing path. Give the backup permissions no broader than the source (for example, use `0600` for a `0600` source, and retain any stricter mode or ACL); do not rely on the process umask or default file mode. Write the replacement through a same-directory exclusive/no-follow temporary file and atomic replacement, preserving the original mode and restrictive ACLs or applying stricter protections. On Windows, preserve the source ACLs using platform-appropriate operations. If the backup or replacement cannot be kept no broader than the original, leave the settings file untouched and do not apply cleanup. Never edit managed settings or MDM/server policy. If no legacy entries match, leave the file untouched.
 
 ### Fix: Legacy Hooks in settings.json
-For each affected profile-level, project-level, or project-local settings file:
-1. Remove a hook only when all Step 2 checks pass: the command is a plain direct invocation (including the direct executable-path form only when the target has execute permission), the active plugin provides the payload's canonical or specifically verified equivalent handler under the registration's event, and the target file matches a shipped or trusted versioned OMC payload. A same-event handler that implements unrelated behavior does not qualify. Do not match other scripts merely because they are under a `hooks/` directory, plugin-root commands, or similarly named scripts in other directories.
-2. Remove only those matching objects from their `hooks.<event>[].hooks[]` arrays. Preserve every unmatched hook object and every matcher group that still has hooks, including user and third-party hooks. If a command is composite or ambiguous, leave it unchanged and report it for manual cleanup. If removing matched objects leaves a matcher group with no hooks, remove that now-empty group; remove an event key when no groups remain and remove the top-level `"hooks"` key when no events remain. Leave all other settings unchanged.
+Print guide section `fix-legacy-hooks` with the Guide block above when Step 2 reports a legacy hook in a settings file, and apply that section to each affected file.
 
 ### Fix: Legacy Script Files
-Before deleting any script, inspect active session-scoped hook references in skill and subagent frontmatter, enabled plugin manifests, and settings sources. Skill frontmatter hooks remain active for the rest of the session after invocation; subagent frontmatter hooks remain active while that subagent runs. Inspect the source frontmatter of every active skill and running subagent for commands referencing the candidate script. If an active hook references the script, keep it until that skill or subagent is no longer active, then repeat the reference check. If active skill/subagent sources cannot be conclusively enumerated or read, leave the script in place.
-
-Also enumerate every enabled or loaded plugin root, including marketplace plugins and local/inline plugins supplied through `--plugin-dir`, `--plugin-url`, or `CLAUDE_CODE_PLUGIN_DIRS`. Resolve marketplace installs through the effective plugin registry (for example, `${CLAUDE_CONFIG_DIR:-~/.claude}/plugins/installed_plugins.json` and its recorded install paths), and include active `@skills-dir` plugin roots under user or project `.claude/skills/`. Read each plugin's `.claude-plugin/plugin.json` and `hooks/hooks.json` read-only. Parse the manifest's optional `hooks` field as a `.json` path, an inline hooks object, or an array mixing paths and inline objects; resolve every declared file path relative to that plugin root and inspect the command handlers from every declared source and the default `hooks/hooks.json` for references to the candidate script, resolving config/home environment variables and platform path separators. A registry entry under any plugin ID, also an unrelated one, that is not an object, has neither a `version` nor an `installPath`, or has one that is not a non-blank string cannot be read, so it counts as not conclusively enumerated (an entry with only a `version` names no root to read). If any enabled/loaded plugin root, manifest, or declared hook source cannot be conclusively enumerated, resolved, or read, leave the script in place; if any source references it, leave the script in place.
-
-Claude Code retains the current session's hook snapshot after a settings file is edited. If this session removes a matching hook registration, keep its script in place until the user restarts Claude Code; never delete a target in the same session that removed its settings hook. In a later session, repeat the complete reference scan and final checks below before deleting the script.
-
-The canonical event and equivalent-handler requirements from Step 2 also gate script deletion; an unrelated plugin handler under the same event cannot justify deleting a standalone payload.
-
-The settings scan alone does not establish that no references remain; the active skill/subagent and enabled-plugin manifest scans above must also be complete and clean before deleting the target. A plugin manifest reference blocks deletion even when its command is registered under a different event.
-
-After handling every relevant user/project settings file, re-check `${CLAUDE_CONFIG_DIR:-~/.claude}/settings.json`, the primary working directory's `.claude/settings.json`, every applicable project-local `.claude/settings.local.json` path resolved above (main-checkout, Windows side-by-side, and legacy starting-directory paths where applicable), for references to each legacy script, including references in composite or ambiguous commands. Also inspect managed hook sources read-only: `/etc/claude-code/managed-settings.json` on Linux/WSL, `/Library/Application Support/ClaudeCode/managed-settings.json` on macOS, `C:\Program Files\ClaudeCode\managed-settings.json` on Windows, and any applicable MDM, server-managed, or command-line `--settings` sources (see [Claude Code managed-settings locations](https://code.claude.com/docs/en/managed-settings#deploy-a-managed-settings-file)). Never edit those sources. Remove a script only when no configured hook references remain in any source, the active plugin provides the same event, and its content matches the shipped OMC payload already verified in Step 2. If any applicable project-local path, main checkout root, managed source, or command-line source cannot be resolved or inspected, if any source references the script, the user declined the relevant settings change, a file could not be updated, no shipped payload exists, or verification is inconclusive, leave the corresponding script in place. Never run an unconditional `rm -f` based on basename.
+Print guide section `fix-legacy-script-files` with the Guide block above when Step 3 reports a legacy bash hook script, and apply that section before any deletion.
 
 ### Fix: Outdated Plugin
 **Update first**: moving cache directories does not update the plugin, and the installed version is normally pinned in `installed_plugins.json`, so the command below often has nothing to move. Tell the user to run the `Updater:` line that Step 1 printed for the active plugin ID, then restart Claude Code. The line is derived from the registry entry of that install (for a marketplace install it refreshes the marketplace clone named in the entry and then updates that plugin ID; for a `Channel: npm` install it is `omc update`), so do not substitute a fixed marketplace or plugin ID. If Step 1 printed `Channel: unknown`, say so and do not guess an updater; for `Channel: plugin-dir` there is no updater line to run, so tell the user to update and rebuild that checkout and run `omc setup --plugin-dir-mode`, and the cache command cannot update it (it only cleans up the other cached versions and keeps that directory when it lies in the cache); if it listed several plugin IDs, update the one that is enabled (resolved with the precedence rules of Step 2). Do not report the plugin as fixed until a later run of Step 1 shows INSTALLED equal to that channel's `Latest:`. The cache command below is only the cleanup of old cached versions afterwards.
@@ -310,42 +260,15 @@ node "$S" cache-outdated
 ```
 
 ### Fix: Stale Cache (multiple versions)
-**Stale cache guard**: Diagnostics do not authorize removal or setup changes. Do not prune cache versions by age, lexical/version order, or presence of a newer version. Everything the **Cache guard** of "Fix: Outdated Plugin" above says applies to the command below unchanged: the protection sources (the pins in `installed_plugins.json`, the `installPath` of other plugins, the plugin root variables, the occupancy records, every link on the way), the fail-closed refusals with exit code 1, the 10-minute freshness rule with its other limits, the unreadable and missing cache directories, the names that are not versions and the backups in `plugins/backups/oh-my-claudecode/`, outside `plugins/cache/` and resolved before the first move. Move aside only unprotected versions, and report the protected versions kept. Before the command below, run the Guide block above with `cache-guard` in place of `SECTION`, as for the command of "Fix: Outdated Plugin", and do not run the command below if that block fails.
-```bash
-# Keep protected versions; never prune by age, lexical/version order, or presence of a newer version; move only unprotected versions to plugins/backups
-for H in "${CLAUDE_SKILL_DIR}" "${CLAUDE_PLUGIN_ROOT}/skills/omc-doctor" "${OMC_PLUGIN_ROOT:-}/skills/omc-doctor"; do [ -f "$H/locate.sh" ] && break; H=; done; [ -n "$H" ] || { N=$(node -p '(require("child_process").spawnSync("npm root -g",{encoding:"utf8",timeout:5000,shell:true}).stdout||"").trim()' 2>/dev/null); [ -n "$N" ] || exit 1; H="$N/oh-my-claude-sisyphus/skills/omc-doctor"; }; . "$H/locate.sh" "${CLAUDE_PLUGIN_ROOT}" || exit 1
-node "$S" guide cache-guard >/dev/null || exit 1
-node "$S" cache-stale
-```
+Print guide section `fix-stale-cache` with the Guide block above when Step 6 reports several cached versions, and apply that section, whose cache guard is the one of "Fix: Outdated Plugin" above.
 
 ### Fix: Missing/Outdated CLAUDE.md
 Skip this fix unless Step 4 printed `CLAUDE.md management enabled`: skip it when Step 4 reported `CLAUDE.md management disabled by claudeMdEnabled: false` or could not check the opt-out, and when it printed `Could not read CLAUDE.md` or the version `(unreadable)`: write nothing through a file that cannot be read.
 
-Fetch latest from GitHub and write to `${CLAUDE_CONFIG_DIR:-~/.claude}/CLAUDE.md`. If CLAUDE.md is a link that leads into `plugins/cache` or `plugins/marketplaces` of the configuration directory, write nothing and say where it leads: the cache cleanup and the marketplace update remove or replace what lies there. When that file exists, first copy it (`cp -n -p`) to a new `CLAUDE.md.bak-<UTC time>-<pid>` beside it and write only after the copy succeeded; if it fails, leave CLAUDE.md as it is and say so. The copy is a new regular file in the configuration directory itself, also when CLAUDE.md is a link:
-```
-WebFetch(url: "https://raw.githubusercontent.com/Yeachan-Heo/oh-my-claudecode/main/docs/CLAUDE.md", prompt: "Return the complete raw markdown content exactly as-is")
-```
+Print guide section `fix-missing-claude-md` with the Guide block above and apply that section.
 
 ### Fix: Legacy Curl-Installed Content
-
-**Legacy content guard**: Diagnostics do not authorize deletion or setup changes. Before moving anything, record the exact target, its ownership evidence, and its contents (a file list of what is being moved and why).
-Do not move entire `agents/`, `commands/`, or `skills/` roots to resolve a mixed installation. Never touch `agents/` or `skills/` roots containing any file that is not a verified OMC payload (those roots hold user custom agents and skills); with any such file present, report the mixed installation instead of fixing it.
-The only allowed cleanup is a reversible move (`mv`) to a sibling backup that does not exist yet, `<name>.bak-<UTC time>-<pid>`, made by `K` below, which stops when that name exists (a fixed `.bak` name is replaced or nested into by a second run); deletion (`rm -rf`, `rm`) is never allowed. Move a whole root only when every file inside matches a name shipped in the active plugin's own `agents/`, `commands/`, or `skills/` directory. A `commands/` root that also holds a custom (non-OMC) file is not moved as a whole: move only the individually verified OMC-owned files into one new backup directory (`K commands <file>...`) and leave every other file in place. An `agents/` or `skills/` root that holds a custom file is only reported, as stated above: nothing in it is moved.
-
-```bash
-for H in "${CLAUDE_SKILL_DIR}" "${CLAUDE_PLUGIN_ROOT}/skills/omc-doctor" "${OMC_PLUGIN_ROOT:-}/skills/omc-doctor"; do [ -f "$H/config-dir.sh" ] && break; H=; done; [ -n "$H" ] || { N=$(node -p '(require("child_process").spawnSync("npm root -g",{encoding:"utf8",timeout:5000,shell:true}).stdout||"").trim()' 2>/dev/null); [ -n "$N" ] || exit 1; H="$N/oh-my-claude-sisyphus/skills/omc-doctor"; }; . "$H/config-dir.sh" || exit 1
-# Backup first (optional - ask user): K moves "$C/<name>", or only the files listed after it, to a new "$C/<name>.bak-<UTC time>-<pid>" (a name that is a link is moved as the link, and refused when files are listed)
-K() { D="$C/$1.bak-$(date -u +%Y%m%d%H%M%S)-$$"; [ ! -e "$D" ] && [ ! -L "$D" ] || { echo "Nothing moved: $D exists" >&2; return 1; }; if [ $# -eq 1 ]; then mv -- "$C/$1" "$D"; else N=$1; shift; [ ! -L "$C/$N" ] || { echo "Nothing moved: $C/$N is a link, so the files in it are not in this configuration directory" >&2; return 1; }; mkdir -- "$D" && ( cd -- "$C/$N" && mv -n -- "$@" "$D"/ ); fi; }
-# K agents
-# K commands
-# K skills
-# K commands deepsearch.md
-# Never rm -rf here: the only allowed form is the reversible move above, after the guards above
-```
-
-**Note**: Only move (never delete) if these contain oh-my-claudecode-related files. If user has custom agents/commands/skills, warn them and ask before moving.
-
----
+Print guide section `fix-legacy-curl-content` with the Guide block above when Step 7 reports legacy content, and apply that section, whose legacy content guard comes before any move.
 
 ## Post-Fix
 
