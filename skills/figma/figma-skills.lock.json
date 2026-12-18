@@ -1,0 +1,386 @@
+{
+  "repository": "https://github.com/figma/mcp-server-guide.git",
+  "revision": "f0493295acf5f7cbdebcbcc483c06de814420cb1",
+  "skills": [
+    "figma-code-connect",
+    "figma-create-new-file",
+    "figma-design-to-code",
+    "figma-generate-design",
+    "figma-generate-diagram",
+    "figma-generate-library",
+    "figma-generative-plugins",
+    "figma-implement-motion",
+    "figma-shaders",
+    "figma-swiftui",
+    "figma-use",
+    "figma-use-figjam",
+    "figma-use-motion",
+    "figma-use-slides"
+  ],
+  "files": [
+    {
+      "path": "figma-code-connect/SKILL.md",
+      "sha256": "87af3996edb167d6aa3c044cb1bbb6a0d8e2d631c731bb896b1e1e8669640415"
+    },
+    {
+      "path": "figma-code-connect/references/advanced-patterns.md",
+      "sha256": "ac2cb232aca4e43b75169f47f5550d6e7e48a8df0eb55aa1adbfb1a2ab0aa1b4"
+    },
+    {
+      "path": "figma-code-connect/references/api.md",
+      "sha256": "40c1dcae2db387fb93ffbf4eba8ae81362e204bdfa5be7018f743b8ac24d4252"
+    },
+    {
+      "path": "figma-create-new-file/SKILL.md",
+      "sha256": "bb7bc48c487f0ad7e738c23d0685bad5ec0bbbca8f5b5bb6295dc0666cc9ddf1"
+    },
+    {
+      "path": "figma-design-to-code/SKILL.md",
+      "sha256": "a6e852421e4db72260b2ca641929b1f84684e5b067aead081e35111f5b5feee4"
+    },
+    {
+      "path": "figma-generate-design/SKILL.md",
+      "sha256": "7d85ad33118ae73f714ff9cb4250c40d6c1c179ea29343aabe17ea75ca8d640e"
+    },
+    {
+      "path": "figma-generate-design/references/componentization.md",
+      "sha256": "20cb544a638c12723f653eda19de274cc713292a51c311e76cb9010271f666d7"
+    },
+    {
+      "path": "figma-generate-design/references/discover-product-font.md",
+      "sha256": "87858089c77f71d478d0233b89498e3589ff14556b0cd503f6a3faf5941f643a"
+    },
+    {
+      "path": "figma-generate-diagram/SKILL.md",
+      "sha256": "7297638dbf2130d1b37bfd85df65d290a4dd0b11a11b54abafcf7d07565922b5"
+    },
+    {
+      "path": "figma-generate-diagram/references/architecture.md",
+      "sha256": "a7c26be020e5736a6df3c069b01b54f11b647f486d6acce063ed0d133a25a7b5"
+    },
+    {
+      "path": "figma-generate-diagram/references/erd.md",
+      "sha256": "a71270515061f0dfe7b4a934422796706d472feaead68bc010fcbfe2ad42cecf"
+    },
+    {
+      "path": "figma-generate-diagram/references/flowchart.md",
+      "sha256": "88f2e7f98ffcc98cf8312066ad52195f865670390cbea01522002879d763cdac"
+    },
+    {
+      "path": "figma-generate-diagram/references/gantt.md",
+      "sha256": "2dc379c99eaa1bf72310be28505aab75f587c5f614bdfa43e0427c2cc97f2a0f"
+    },
+    {
+      "path": "figma-generate-diagram/references/sequence.md",
+      "sha256": "23d7d67a4ea4e19dc843ae80aa5920b1f6174cbcfb137f4b18eda401c8df6dd6"
+    },
+    {
+      "path": "figma-generate-diagram/references/state.md",
+      "sha256": "8b66ae6d74eb71df77e69ab55f184253d4311d7cfc0a85bc3dc81b65b1eda31b"
+    },
+    {
+      "path": "figma-generate-diagram/references/workflow.md",
+      "sha256": "bb252be5139791acd425e08f3300415153b2f738ae2ce77447dbab9137924741"
+    },
+    {
+      "path": "figma-generate-library/SKILL.md",
+      "sha256": "b5277050191d1985f59e162e0acc82523a0a39a8cf614069a3d63753d5990f27"
+    },
+    {
+      "path": "figma-generate-library/references/code-connect-setup.md",
+      "sha256": "6662c3f0d68e9b81bc2e8d766a40fc526a055b4c2acfaab36947a56c38f660fe"
+    },
+    {
+      "path": "figma-generate-library/references/component-creation.md",
+      "sha256": "dbb955c20d4d041832369c0e086ef31352f9b46c92d12ea2a449695a83166ba9"
+    },
+    {
+      "path": "figma-generate-library/references/discovery-phase.md",
+      "sha256": "0eb558e1c24c267a2cb880376a5aaff1d74865ea1e2b46477a715e68f6604685"
+    },
+    {
+      "path": "figma-generate-library/references/documentation-creation.md",
+      "sha256": "16559b87b5922d249611087e3063f0e64c7b593e34d353f63979630f0bb5c932"
+    },
+    {
+      "path": "figma-generate-library/references/error-recovery.md",
+      "sha256": "d78ff587d288391ad0811024f9ea0db25bc411c5ba83a0a8cea3ba65f423abfc"
+    },
+    {
+      "path": "figma-generate-library/references/naming-conventions.md",
+      "sha256": "16810f87eab00ea93644035dca95e2d927b266b9fcbf5460c1712dab30638442"
+    },
+    {
+      "path": "figma-generate-library/references/token-creation.md",
+      "sha256": "15b3d4c84d2c677ff6a340e232b8142b7553962ccaf9664226b4b2e64d7118f4"
+    },
+    {
+      "path": "figma-generate-library/scripts/bindVariablesToComponent.js",
+      "sha256": "f6492ad075b38bab0ae9a7a0dfb60c58e23a4258f67261f1b166098df58f115c"
+    },
+    {
+      "path": "figma-generate-library/scripts/cleanupOrphans.js",
+      "sha256": "525583dc4a560cfd7f725685140210e649dd1c73c7fd076a5ce03fe9e17fddaa"
+    },
+    {
+      "path": "figma-generate-library/scripts/createComponentWithVariants.js",
+      "sha256": "3a97251335e4bb5dd833acdd86c1a158d1e4ad2b6780587f1bc453d88aa53d31"
+    },
+    {
+      "path": "figma-generate-library/scripts/createDocumentationPage.js",
+      "sha256": "28cb9b86c2c26ed91b3fdb688d18e07928c7abc073e1b72dd6c0f0995225381d"
+    },
+    {
+      "path": "figma-generate-library/scripts/createSemanticTokens.js",
+      "sha256": "e390eb77e996cddcf62fb889eb146cb37f83407c4c83659297d4d1a34c26020f"
+    },
+    {
+      "path": "figma-generate-library/scripts/createVariableCollection.js",
+      "sha256": "7fed413cd2d09acdb80e9a92e20a9afd581aeba4d4754d605862926df8b146d0"
+    },
+    {
+      "path": "figma-generate-library/scripts/inspectFileStructure.js",
+      "sha256": "d4c73a074cfef2bfe6dc31998b3e9fb4861bfd4e0ae61bcda6165ab05c9f3118"
+    },
+    {
+      "path": "figma-generate-library/scripts/validateCreation.js",
+      "sha256": "dae970b4d80c4d0994f14c89ad01c04115604444b916a0b8fc342ed262fdfa97"
+    },
+    {
+      "path": "figma-generative-plugins/SKILL.md",
+      "sha256": "b97eb184a1f6b6545f3b8266a4d1a1e29304888904db7daed2864b9fd036b124"
+    },
+    {
+      "path": "figma-generative-plugins/references/authoring.md",
+      "sha256": "a3e4438413504c8d2aed5ca955955f87f7bb476c3c2834e6d6809a634d2e08f1"
+    },
+    {
+      "path": "figma-implement-motion/SKILL.md",
+      "sha256": "2e26e67284d47c6a74aedf9dca7543f4c8817dafc59a11abb156d4f7feedb2c2"
+    },
+    {
+      "path": "figma-implement-motion/references/examples-and-anti-examples.md",
+      "sha256": "879c7d77e48573f863b7b52be04c56b1e6c0a9cd5e236274699e86b50ffd3a72"
+    },
+    {
+      "path": "figma-implement-motion/references/framework-recommendations.md",
+      "sha256": "985fc9a7a390d9c7389b0191a2660ed12da8af3508ae1ba613323cca3fe19c18"
+    },
+    {
+      "path": "figma-implement-motion/references/gotchas.md",
+      "sha256": "f970e4ab6ecb6e99ad27de6a770ddbbe1a799d9effd6b41f1e85bbd821675876"
+    },
+    {
+      "path": "figma-implement-motion/references/motion-lint-rules.md",
+      "sha256": "017029d2c0872a6316b5b1594adc97062bab3f7efb1ca340f00fa6cd265f6316"
+    },
+    {
+      "path": "figma-implement-motion/references/svg-and-path-motion.md",
+      "sha256": "a283d0a875e94edc30d8021b6f8b47cd26547c770f53420ac3f56df0966054ad"
+    },
+    {
+      "path": "figma-implement-motion/references/unsupported-and-fallbacks.md",
+      "sha256": "e12c6985e5fd88d37a5cc7cf219fd738a5102debd4e9f0943515900cf8c62000"
+    },
+    {
+      "path": "figma-shaders/SKILL.md",
+      "sha256": "c7e34c5a4eb316cfe84768cb419fe71b3ce840b29561ecd0f90eb402a72e1adf"
+    },
+    {
+      "path": "figma-shaders/references/authoring.md",
+      "sha256": "4ed8fb1fa1afed7092d338786a16a70e848f2e2e3d3ef1f5a4e1d5c65a746401"
+    },
+    {
+      "path": "figma-swiftui/SKILL.md",
+      "sha256": "868c4defe2c0854f5a3e27594d3fa0f20347c86a9b15d103483b7488bfa8affe"
+    },
+    {
+      "path": "figma-swiftui/references/code-to-design.md",
+      "sha256": "ecbef130da18583465a57236dcf422a8287cf6b242b9fd9392d13acf57c50807"
+    },
+    {
+      "path": "figma-swiftui/references/design-to-code.md",
+      "sha256": "4a1224ad17dd59ca540ed8c020c7fcfb28743407e91724b0eea585726f0847c0"
+    },
+    {
+      "path": "figma-use-figjam/SKILL.md",
+      "sha256": "8d566444a1aaf31c122682a5fbe3d6f14c6a844a4e05164cda3de872752cea24"
+    },
+    {
+      "path": "figma-use-figjam/references/batch-modify.md",
+      "sha256": "35f5067406699a7d91cbcb51c567dfec37f46ccd856dc0a00db6d1bb97386323"
+    },
+    {
+      "path": "figma-use-figjam/references/create-code-block.md",
+      "sha256": "a7e4dbf31d8f0310dc5d1aa56de24ca66de34cb95031c60fbe6cf9d8b7ce878e"
+    },
+    {
+      "path": "figma-use-figjam/references/create-connector.md",
+      "sha256": "5b64b05a50bcdf0831d9f56b64dfa5398e12dbac21cb97137aaf2b875749f87a"
+    },
+    {
+      "path": "figma-use-figjam/references/create-label.md",
+      "sha256": "aa682240fb4713617975d3d7af90419ae09363d75c834aba17fdf798c582ed07"
+    },
+    {
+      "path": "figma-use-figjam/references/create-section.md",
+      "sha256": "49ce969c599204190e7cb54c93b96447ba74d855b92b7d64a39dc7295540ec74"
+    },
+    {
+      "path": "figma-use-figjam/references/create-shape-with-text.md",
+      "sha256": "bd92fd1a406babdceff480a6dbce459bd8397d31c3a56710bd6f3806876b03f8"
+    },
+    {
+      "path": "figma-use-figjam/references/create-sticky.md",
+      "sha256": "8e3afc40db5aba563a228e3488f76db9840bf3a50d836980e1c722a9e3334f2b"
+    },
+    {
+      "path": "figma-use-figjam/references/create-table.md",
+      "sha256": "71877bd8a987d893f5352d6bc202cd155705193faf4efd49a5ff7f7aea49eb48"
+    },
+    {
+      "path": "figma-use-figjam/references/create-text.md",
+      "sha256": "2cfdd1329d913b227d2cdc33e20c92276e95b23f3b731e44600ddb30007988ee"
+    },
+    {
+      "path": "figma-use-figjam/references/edit-text.md",
+      "sha256": "99fb4f65a3aa07599250409a633f41ab28726248bacb39c14a13220f4814a7c8"
+    },
+    {
+      "path": "figma-use-figjam/references/figjam-colors.md",
+      "sha256": "4610c00dd720309656c484fcf37612b56249cf800fe6d8dcb3f4cc65a112037e"
+    },
+    {
+      "path": "figma-use-figjam/references/plan-board-content.md",
+      "sha256": "1a951719d4a8934da2c0324298c0982b4612dfe788ba1f0237c94d715f139925"
+    },
+    {
+      "path": "figma-use-figjam/references/position-figjam-nodes.md",
+      "sha256": "5355af8a1bf7711f065c667251b9290959d63a831bef9a096b40f8d276053023"
+    },
+    {
+      "path": "figma-use-motion/SKILL.md",
+      "sha256": "d74fa8c9435a5260f8a61e3a8fbf11c068f940ae3423e9be2efde8b5e785d78c"
+    },
+    {
+      "path": "figma-use-motion/references/motion-easing.md",
+      "sha256": "bb687254ab222747d385e1604ead72a439a444dec8aa0a51ef8a2189a9f45637"
+    },
+    {
+      "path": "figma-use-motion/references/motion-patterns.md",
+      "sha256": "429a4be590898acd025dffa18c9ce2b9a2bd1a7c6a065d96cec7f55eb86762f1"
+    },
+    {
+      "path": "figma-use-slides/SKILL.md",
+      "sha256": "0a69a65e686dcc223581afb409a4d31cf318716e2c65cc9c926839a8737e71a4"
+    },
+    {
+      "path": "figma-use-slides/references/slide-content.md",
+      "sha256": "feeae39f1cdf12d25d00ac67258025bf94628bf6dbe0418c18b1f4aa02c186f3"
+    },
+    {
+      "path": "figma-use-slides/references/slide-design.md",
+      "sha256": "6d8e56017ef49ee9f66332e6f6093b8fabac8dabd68e81101512e11751820224"
+    },
+    {
+      "path": "figma-use-slides/references/slide-gotchas.md",
+      "sha256": "8d28df88e7aee9ab5895835932b54a5a70998d896ff7dc7f3aef1edb7ddd1bdc"
+    },
+    {
+      "path": "figma-use-slides/references/slide-grid.md",
+      "sha256": "982f6c1ce3b3e487817273c5840e0121fd1abf61f42e37a6bf9b06d9fe924d48"
+    },
+    {
+      "path": "figma-use-slides/references/slide-lifecycle.md",
+      "sha256": "880e80bd9a4ed0ff30648ac609cf0337c167706613f438333289fce5164cd1cb"
+    },
+    {
+      "path": "figma-use-slides/references/slide-properties.md",
+      "sha256": "1755322fdeb262014b341ef456392dc1c7dd602d8416dba549d2543fc1cba10c"
+    },
+    {
+      "path": "figma-use/SKILL.md",
+      "sha256": "ac385b80a05c850b5abc6bcae7c56625c4576318510545453a568aa5f21b8a95"
+    },
+    {
+      "path": "figma-use/references/api-reference.md",
+      "sha256": "8b4ce4c3066ccd22d3fd50fd2188dcfc4751a42164336a974662a77f88b7245e"
+    },
+    {
+      "path": "figma-use/references/common-patterns.md",
+      "sha256": "0a7baa19a250964ddb8dd4716f9b70fc894c6e265947684486f3d2b4ff47eb2d"
+    },
+    {
+      "path": "figma-use/references/component-patterns.md",
+      "sha256": "e7c826c718e94356ded58c3be99264d114a2ccfc54851624075c4c1a3e1f04fc"
+    },
+    {
+      "path": "figma-use/references/effect-style-patterns.md",
+      "sha256": "36340c4d5f9462ff797f907d2e6b822f8a9239831b82319270fe5f0cf298a15e"
+    },
+    {
+      "path": "figma-use/references/gotchas.md",
+      "sha256": "0e6b0031e957768b3e1eb8fec549e2397a0f643ef349387c93d2e813968398b3"
+    },
+    {
+      "path": "figma-use/references/plugin-api-patterns.md",
+      "sha256": "4755ada5d8e80e339945e26c3fabfd32ebd31df370c3fcae89dd03c64f6becf2"
+    },
+    {
+      "path": "figma-use/references/plugin-api-standalone.d.ts",
+      "sha256": "88988a41c31d1f7180c50dce8aa295599ab42d05083e2aac7d3ab2f890aff3cd"
+    },
+    {
+      "path": "figma-use/references/plugin-api-standalone.index.md",
+      "sha256": "8dda6b014891d16fa99b41baf3d9e5c223116d3753d678ab63494d1ffcbac882"
+    },
+    {
+      "path": "figma-use/references/text-style-patterns.md",
+      "sha256": "2f0ff8d78938e8a3a6b9a1aaa9b47d8ab895bf3c38624b2361abeaf86548e5d5"
+    },
+    {
+      "path": "figma-use/references/validation-and-recovery.md",
+      "sha256": "95fa6b77b4382c1350fd76aa65ec13f8353e91241cdc5dd6e520c2fd68a85049"
+    },
+    {
+      "path": "figma-use/references/variable-patterns.md",
+      "sha256": "cab86c964d75e6e5a3ab80a59275de137828e92e989873852c9775a22a5584e3"
+    },
+    {
+      "path": "figma-use/references/working-with-design-systems/wwds-components--creating.md",
+      "sha256": "f383ea109e48c335c5855a8c7be15402e0ba72d5313c34cde6cebf550a6443ff"
+    },
+    {
+      "path": "figma-use/references/working-with-design-systems/wwds-components--using.md",
+      "sha256": "ffaf10a09ca7f773aa5a3f08397fdc18dc35f7c2ee9c1db1d917927056bc39f6"
+    },
+    {
+      "path": "figma-use/references/working-with-design-systems/wwds-components.md",
+      "sha256": "fe8d988d5ed545410a9536f57b8f7fc6c2acea62e46ee97cb7afca8bebf149fd"
+    },
+    {
+      "path": "figma-use/references/working-with-design-systems/wwds-effect-styles.md",
+      "sha256": "d0b9b409fda5e22a9095420c606224a2c9b166abbeda6e8b284a820b6d9d7907"
+    },
+    {
+      "path": "figma-use/references/working-with-design-systems/wwds-text-styles.md",
+      "sha256": "0e3a259a2f2c3280bedac02e40b3a901d08e8c4cde45a90b4ca367da5c3ee40e"
+    },
+    {
+      "path": "figma-use/references/working-with-design-systems/wwds-variables--creating.md",
+      "sha256": "3a2f9796aac9d419705ca02b9fab29a46282f0921c4c0a01704cec7e43d8ccf2"
+    },
+    {
+      "path": "figma-use/references/working-with-design-systems/wwds-variables--using.md",
+      "sha256": "3a328d9f2a176a4086ee7c3e14ca83ee730f4d44b5c1b2276247481fdab6a5e7"
+    },
+    {
+      "path": "figma-use/references/working-with-design-systems/wwds-variables.md",
+      "sha256": "51e2e13658a80ebd1683890cba656b48caf1da670b53b7945dd3cad6b2796958"
+    },
+    {
+      "path": "figma-use/references/working-with-design-systems/wwds.md",
+      "sha256": "e514da78a7eed6a55c95d6b52a600bd38252bb28ad1dde689a7c72f30c99a9f8"
+    }
+  ]
+}
