@@ -112,7 +112,7 @@ export async function tuneSkills({ directory, now = Date.now() }: { directory: s
   }
   for (const skill of loadAllSkills(projectRoot)) {
     const name = skill.metadata.name;
-    const lastTuned = readTunerState(projectRoot).skillTunedAt[name];
+    const lastTuned: number | undefined = readTunerState(projectRoot).skillTunedAt[name];
     if (lastTuned !== undefined && now - lastTuned < DAY_MS) continue;
     const sessions = activatedSessions(projectRoot, name, lastTuned ?? 0);
     if (sessions.size === 0) continue;

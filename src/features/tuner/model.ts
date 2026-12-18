@@ -17,8 +17,8 @@ import {
   type TunerState,
 } from './state.js';
 
-const require = createRequire(import.meta.url);
-const { runClaudeChild } = require('../../../scripts/provider/lib/claude-child.cjs') as {
+const requireFromHere = createRequire(import.meta.url);
+const { runClaudeChild } = requireFromHere('../../../scripts/provider/lib/claude-child.cjs') as {
   runClaudeChild: (options: {
     env: NodeJS.ProcessEnv;
     role: string;
@@ -27,11 +27,11 @@ const { runClaudeChild } = require('../../../scripts/provider/lib/claude-child.c
     maxTurns: number;
   }) => Promise<{ code: number | null; stdout: string; stderr: string; timedOut: boolean; error: string | null }>;
 };
-const { mask } = require('../../../scripts/provider/lib/redact.cjs') as { mask: (text: string) => string };
-const { failureClass } = require('../../../scripts/provider/lib/failure-class.cjs') as {
+const { mask } = requireFromHere('../../../scripts/provider/lib/redact.cjs') as { mask: (text: string) => string };
+const { failureClass } = requireFromHere('../../../scripts/provider/lib/failure-class.cjs') as {
   failureClass: (input: { text?: string }) => string;
 };
-const { FAILURE_CLASSES } = require('../../../scripts/provider/lib/vocab.cjs') as {
+const { FAILURE_CLASSES } = requireFromHere('../../../scripts/provider/lib/vocab.cjs') as {
   FAILURE_CLASSES: { QUOTA: string };
 };
 
