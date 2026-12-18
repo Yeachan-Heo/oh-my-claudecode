@@ -1,4 +1,4 @@
-/* global process, console */
+/* global process, console, URL */
 /**
  * Owner probe for the SDK 2.x standalone server (OMC_MCP_SDK=2). Not run by CI.
  *
