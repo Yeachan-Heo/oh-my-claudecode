@@ -17,6 +17,7 @@ Turn an existing product into first-party design and product records. Every clai
    ```sh
    node "${CLAUDE_PLUGIN_ROOT}/scripts/extract-tokens.mjs" --project <repo> --out design-extract
    ```
+   With computed colours from a browser MCP (optional), save them as a JSON array to `colors.json` and run `node "${CLAUDE_PLUGIN_ROOT}/scripts/cluster-colors.mjs" --in colors.json --out design-extract/10_design/clusters.json`.
 3. **Components.** Follow `${CLAUDE_SKILL_DIR}/references/components.md`.
 4. **Product and architecture.** Follow `${CLAUDE_SKILL_DIR}/references/product.md`.
 5. **Layout and evidence.** Write files as `${CLAUDE_SKILL_DIR}/references/output-layout.md` says.
