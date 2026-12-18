@@ -8,11 +8,14 @@
 // One server runs per state directory. It listens on 127.0.0.1 only, limits the number of
 // requests in flight to the provider (one global FIFO gate), replaces the client credentials
 // with the provider key that only the server holds, retries throttling (429) and 5xx answers
-// before the client sees them, and streams every other answer without buffering.
+// before the client sees them, and streams every other answer without buffering. With the account
+// pool enabled in the profile, the key is that of the account chosen for the session, and an
+// exhausted pool answers locally (see "Account pool" in docs/PROVIDER-WORKERS.md).
 //
 // Options (command line wins over OMC_PROVIDER_PROXY_<NAME> environment variables, which win
 // over the profile selected with --profile, which wins over the defaults below):
-//   --profile NAME            take baseUrl, apiKey and proxy.* from this provider profile
+//   --profile NAME            take baseUrl, accounts and proxy.* from this provider profile
+//   --profiles-file PATH      profile file that --profile reads (the control command passes it to the server)
 //   --upstream URL            provider base URL (https, or http on a loopback host)
 //   --api-key-command PATH    executable that prints the key (no shell, 10 s limit)
 //   --api-key-file PATH       file that holds the key
@@ -59,6 +62,9 @@ const require = createRequire(import.meta.url);
 const { mask } = require('./lib/redact.cjs');
 const { ProfileError, accountsOf, loadProfile, stateDirOf, expandHome, LOOPBACK_HOSTS } = require('./lib/profile.cjs');
 const proxyState = require('./lib/proxy-state.cjs');
+const accountsLib = require('./lib/accounts.cjs');
+const { responseClass } = require('./lib/failure-class.cjs');
+const { FAILURE_CLASSES, ACCOUNT_REASONS } = require('./lib/vocab.cjs');
 
 const SELF = fileURLToPath(import.meta.url);
 
@@ -110,6 +116,7 @@ const STRING_FLAGS = {
   '--state-dir': 'stateDir',
   '--client-token': 'clientToken',
   '--client-token-file': 'clientTokenFile',
+  '--profiles-file': 'profilesFile',
   '--record-headers-file': 'recordHeadersFile',
 };
 const BOOLEAN_FLAGS = { '--no-host-check': 'noHostCheck', '--json': 'json' };
@@ -122,6 +129,9 @@ const LOCK_WAIT_MS = 5000;
 const STOP_WAIT_MS = 3000;
 const STOP_POLL_MS = 100;
 const HEALTH_TIMEOUT_MS = 1000;
+// Benches the account pool sets when the provider names no reset: a rejected key, and a billing refusal.
+const AUTH_REJECTED_BENCH_MS = 60 * 60 * 1000;
+const BILLING_BENCH_MS = 24 * 60 * 60 * 1000;
 const DECODE_LIMIT_BYTES = MIB;
 const LOG_BODY_BYTES = 512;
 const EXIT = Object.freeze({ OK: 0, FAILURE: 1, CONFIG: 2, MISSING: 3 });
@@ -139,7 +149,7 @@ const HOP_BY_HOP = new Set([
 // proxy itself before the body is read, so it is not forwarded.
 const REQUEST_DROPPED = new Set([
   ...HOP_BY_HOP, 'host', 'content-length', 'cookie', 'authorization', 'x-api-key', 'x-forwarded-for',
-  'x-forwarded-host', 'x-forwarded-proto', 'forwarded', 'via', 'expect',
+  'x-forwarded-host', 'x-forwarded-proto', 'forwarded', 'via', 'expect', 'x-omc-accounts-token',
 ]);
 
 function connectionTokens(value) {
@@ -160,6 +170,17 @@ export function buildUpstreamHeaders(clientHeaders, upstreamHost, key, bodyLengt
   out.authorization = `Bearer ${key}`;
   if (Object.keys(clientHeaders).some((name) => name.toLowerCase() === 'x-api-key')) out['x-api-key'] = key;
   if (bodyLength > 0 || ['POST', 'PUT', 'PATCH'].includes(method)) out['content-length'] = String(bodyLength);
+  return out;
+}
+
+// Provider headers kept with a quota answer for the local replay. The replay sends the decoded text, so the encoding and
+// length headers are left out.
+function keptHeaders(rawHeaders) {
+  const flat = filterResponseHeaders(rawHeaders);
+  const out = [];
+  for (let i = 0; i < flat.length; i += 2) {
+    if (!['content-encoding', 'content-length'].includes(flat[i].toLowerCase())) out.push(flat[i], flat[i + 1]);
+  }
   return out;
 }
 
@@ -201,6 +222,12 @@ export function retryAfterDelayMs(value, capMs, nowMs = Date.now()) {
     ms = at - nowMs;
   }
   return Math.min(Math.max(ms, 0), capMs);
+}
+
+// Whole seconds from now until resetAt (rounded up, never negative); 60 when there is no reset to wait for.
+export function retryAfterSecondsUntil(resetAt, nowMs = Date.now()) {
+  if (resetAt === null || resetAt === undefined) return 60;
+  return Math.max(0, Math.ceil((resetAt - nowMs) / 1000));
 }
 
 // Text of a held provider body for pattern matching, or null when it cannot be decoded.
@@ -309,7 +336,7 @@ function loadProfileOption(parsed, env) {
   const name = nonEmpty(parsed.flags.profile) ?? nonEmpty(env[`${ENV_PREFIX}PROFILE`]);
   if (!name) return null;
   try {
-    return loadProfile(env, { name }).profile;
+    return loadProfile(env, { name, file: nonEmpty(parsed.flags.profilesFile) ?? undefined }).profile;
   } catch (error) {
     if (error instanceof ProfileError) throw new OptionError(error.message);
     throw error;
@@ -328,6 +355,8 @@ function resolveOptions(parsed, env) {
   const profile = loadProfileOption(parsed, env);
   const opts = { profile };
   opts.stateDir = resolveStateDir(parsed, env, profile);
+  // The account pool serves the profile's accounts; without it the single key source below is used.
+  opts.pool = Boolean(profile && profile.accountPool.enabled);
 
   const profileProxy = profile ? profile.proxy : {};
   const profileValues = {
@@ -365,7 +394,7 @@ function resolveOptions(parsed, env) {
   opts.upstream = upstream;
 
   // Key sources, resolved independently. The server tries command, file, environment variable.
-  // The key of the first account stands for the pool until the gateway takes accounts per request.
+  // Used without the account pool only; the pool reads the key of every account from its own source.
   const fromProfile = profile ? accountsOf(profile)[0].key : {};
   opts.keySources = {
     command: nonEmpty(parsed.flags.apiKeyCommand) ?? nonEmpty(env[`${ENV_PREFIX}API_KEY_COMMAND`]) ?? fromProfile.command ?? null,
@@ -447,6 +476,98 @@ function obtainKey(sources, env) {
   }
   if (failures.length === 0) failures.push('no key source is configured');
   return { error: `no usable API key: ${failures.join('; ')}` };
+}
+
+const keySourcesOf = (key) => ({ command: key.command ?? null, file: key.file ?? null, env: key.env ?? null });
+
+// Keys of the accounts, read once from each account's source: { keys: Map(id -> key), failed: [{ id }] }.
+function readAccountKeys(accounts, env) {
+  const keys = new Map();
+  const failed = [];
+  for (const account of accounts) {
+    const result = obtainKey(keySourcesOf(account.key), env);
+    if (result.key) keys.set(account.id, result.key);
+    else failed.push({ id: account.id });
+  }
+  return { keys, failed };
+}
+
+function fileStamp(file) {
+  try {
+    const st = statSync(file, { bigint: true });
+    return `${st.ino}:${st.size}:${st.mtimeNs}`;
+  } catch {
+    return '';
+  }
+}
+
+// The accounts of a pool profile, with their keys in memory only. The profile file is reread before a selection when its
+// inode, size or mtime changed: a removed account is dropped, a new one or one with a changed key source is read, and the
+// keys of the others stay. A file that cannot be reread keeps the accounts it had. secrets lists every key and the client
+// token for redactText. Failures are reported by account id only.
+function createAccountPool(profile, env, clientToken, log) {
+  const keys = new Map();
+  const sources = new Map();
+  const secrets = [];
+  let loaded = profile;
+  let view = null;
+  let note = log;
+  let stamp = fileStamp(profile.file);
+
+  const publish = () => {
+    secrets.splice(0, secrets.length, ...keys.values(), ...(clientToken ? [clientToken] : []));
+    view = { ...loaded, accounts: accountsOf(loaded).filter((account) => keys.has(account.id)) };
+  };
+  const adopt = (next) => {
+    const defs = new Map(accountsOf(next).map((account) => [account.id, JSON.stringify(account.key)]));
+    for (const id of [...keys.keys()]) {
+      if (sources.get(id) !== defs.get(id)) keys.delete(id);
+    }
+    for (const id of [...sources.keys()]) {
+      if (!defs.has(id)) sources.delete(id);
+    }
+    for (const account of accountsOf(next)) {
+      if (keys.has(account.id)) continue;
+      const result = obtainKey(keySourcesOf(account.key), env);
+      if (result.key) keys.set(account.id, result.key);
+      else note(`account ${account.id} has no usable key: ${result.error}`);
+      sources.set(account.id, defs.get(account.id));
+    }
+    loaded = next;
+    publish();
+  };
+  adopt(profile);
+
+  return {
+    secrets,
+    setLog(logFn) {
+      note = logFn;
+    },
+    usableCount: () => keys.size,
+    accountCount: () => (view ? view.accounts.length : 0),
+    view: () => view,
+    key: (id) => keys.get(id),
+    refresh() {
+      const now = fileStamp(loaded.file);
+      if (now === stamp) return;
+      stamp = now;
+      try {
+        adopt(loadProfile(env, { name: loaded.name, file: loaded.file, onWarning: () => {} }).profile);
+      } catch (error) {
+        note(`account profile not reloaded: ${error.code ?? 'error'}`);
+      }
+    },
+    // Reads the key of one account again from its source (after a rejection). Returns whether a key was read.
+    reread(id) {
+      const account = accountsOf(loaded).find((entry) => entry.id === id);
+      if (!account) return false;
+      keys.delete(id);
+      const result = obtainKey(keySourcesOf(account.key), env);
+      if (result.key) keys.set(id, result.key);
+      publish();
+      return Boolean(result.key);
+    },
+  };
 }
 
 // --- files ---------------------------------------------------------------------------------------
@@ -536,7 +657,9 @@ function createLogger(dir, maxBytes, secrets) {
 
 // Global FIFO gate. acquire() resolves with a release function (safe to call twice) or rejects
 // when the signal aborts while the request is still queued.
+// limit: a number, or a function that returns the current limit.
 function createGate(limit) {
+  const maxActive = typeof limit === 'function' ? limit : () => limit;
   let active = 0;
   const queue = [];
   const makeRelease = () => {
@@ -549,7 +672,7 @@ function createGate(limit) {
     };
   };
   function pump() {
-    while (active < limit && queue.length > 0) {
+    while (active < maxActive() && queue.length > 0) {
       const waiter = queue.shift();
       active++;
       waiter.resolve(makeRelease());
@@ -560,7 +683,7 @@ function createGate(limit) {
     get queued() { return queue.length; },
     acquire(signal) {
       if (signal.aborted) return Promise.reject(new Error('aborted'));
-      if (active < limit && queue.length === 0) {
+      if (active < maxActive() && queue.length === 0) {
         active++;
         return Promise.resolve(makeRelease());
       }
@@ -620,6 +743,7 @@ function presentedTokens(headers) {
     tokens.push(match ? match[1].trim() : auth.trim());
   }
   if (typeof headers['x-api-key'] === 'string') tokens.push(headers['x-api-key'].trim());
+  if (typeof headers['x-omc-accounts-token'] === 'string') tokens.push(headers['x-omc-accounts-token'].trim());
   return tokens;
 }
 
@@ -741,12 +865,27 @@ function forward(res, upstreamRes, heldChunks, complete) {
   });
 }
 
-function startServer(opts, key, clientToken, onReady) {
+// auth: { key } for a single key source, or { pool, env } for the account pool (opts.pool).
+function startServer(opts, auth, clientToken, onReady) {
   const { stateDir } = opts;
-  const secrets = [key, clientToken];
+  const { key = null, pool = null, env = {} } = auth;
+  const perAccount = pool ? opts.profile.accountPool.maxConcurrencyPerAccount : null;
+  const limit = perAccount ?? opts.maxConcurrency;
+  const secrets = pool ? pool.secrets : [key, clientToken];
   const logger = createLogger(stateDir, opts.logMaxBytes, secrets);
-  const gate = createGate(opts.maxConcurrency);
-  const counters = { total_requests: 0, retry_attempts: 0, retry_successes: 0, rate_limit_429: 0 };
+  // Pool: all accounts share one global limit (per-account limit times the accounts) and each account has its own limit.
+  const gate = createGate(pool ? () => perAccount * Math.max(1, pool.accountCount()) : opts.maxConcurrency);
+  const accountGates = new Map();
+  const gateOf = (id) => {
+    let accountGate = accountGates.get(id);
+    if (!accountGate) {
+      accountGate = createGate(perAccount);
+      accountGates.set(id, accountGate);
+    }
+    return accountGate;
+  };
+  if (pool) pool.setLog((line) => logger.line(line));
+  const counters = { total_requests: 0, retry_attempts: 0, retry_successes: 0, rate_limit_429: 0, rotations: 0 };
   const startedAt = new Date();
   let port = 0;
   let inflight = 0;
@@ -757,12 +896,13 @@ function startServer(opts, key, clientToken, onReady) {
   const snapshot = () => ({
     ts: new Date().toISOString(),
     started_at: startedAt.toISOString(),
-    limit: opts.maxConcurrency,
+    limit,
     total_requests: counters.total_requests,
     active: gate.active,
     retry_attempts: counters.retry_attempts,
     retry_successes: counters.retry_successes,
     rate_limit_429: counters.rate_limit_429,
+    rotations: counters.rotations,
   });
   const writeCounters = () => {
     try {
@@ -775,7 +915,7 @@ function startServer(opts, key, clientToken, onReady) {
     status: 'ok',
     port,
     upstream: opts.upstream.target,
-    limit: opts.maxConcurrency,
+    limit,
     active: gate.active,
     queued: gate.queued,
     total_requests: counters.total_requests,
@@ -783,6 +923,7 @@ function startServer(opts, key, clientToken, onReady) {
     retry_attempts: counters.retry_attempts,
     retry_successes: counters.retry_successes,
     rate_limit_429: counters.rate_limit_429,
+    rotations: counters.rotations,
   });
 
   function clearIdle() {
@@ -864,6 +1005,14 @@ function startServer(opts, key, clientToken, onReady) {
       // Per-request context: the path and method must travel with this request alone, because a
       // retry resumes after a sleep while other requests run through the same handler.
       const ctx = { upstream: opts.upstream, opts, path: opts.upstream.basePath + target, method: req.method };
+      if (pool) {
+        const outcome = await poolRequest({
+          req, res, body: body.body, ctx, abort, session: accountsLib.sessionName(req.headers['x-claude-code-session-id']),
+        });
+        status = outcome.status;
+        attempts = outcome.attempts;
+        return;
+      }
       const headers = buildUpstreamHeaders(req.headers, opts.upstream.url.host, key, body.body.length, req.method);
 
       let retries = 0;
@@ -950,6 +1099,205 @@ function startServer(opts, key, clientToken, onReady) {
         if (idleWaiter) idleWaiter();
         armIdle();
       }
+    }
+  }
+
+  const jittered = (n) => {
+    const delay = backoffDelayMs(n, opts.retryBaseDelayMs, opts.retryMaxDelayMs);
+    return opts.retryJitterMs > 0 ? delay + Math.floor(Math.random() * opts.retryJitterMs) : delay;
+  };
+
+  // One request to the provider with the key of `account`. Answers 2xx and 3xx are forwarded here, while the account slot
+  // is held. Every other answer is read up to heldBodyCapBytes and classified (responseClass); the caller decides.
+  async function oneAttempt({ req, res, body, ctx, abort, key, account, session }) {
+    const { opts: options } = ctx;
+    const headers = buildUpstreamHeaders(req.headers, options.upstream.url.host, key, body.length, req.method);
+    const result = await attemptOnce(ctx, headers, body, abort.signal);
+    if (result.aborted) return { kind: 'aborted' };
+    if (!result.res) {
+      const timedOut = result.failure === 'timeout';
+      logger.line(`held status=${timedOut ? 504 : 502} account=${account} transport failure`);
+      return { kind: 'infra', status: timedOut ? 504 : 502, held: null, timedOut };
+    }
+    const upstreamRes = result.res;
+    const code = upstreamRes.statusCode;
+    if (code >= 200 && code < 400) {
+      accountsLib.markSuccess(pool.view(), env, { session, account, now: Date.now() });
+      await forward(res, upstreamRes, [], false);
+      return { kind: 'success', status: code };
+    }
+    if (code === 429) counters.rate_limit_429 += 1;
+    const read = await readHeld(upstreamRes, options.heldBodyCapBytes, options.responseHeaderTimeoutMs);
+    if (abort.signal.aborted) {
+      upstreamRes.destroy();
+      return { kind: 'aborted' };
+    }
+    if (read.broken) {
+      upstreamRes.destroy();
+      return { kind: 'infra', status: read.timeout ? 504 : 502, held: null, timedOut: Boolean(read.timeout) };
+    }
+    const held = { upstreamRes, chunks: read.chunks, complete: read.complete };
+    const decoded = decodeBody(Buffer.concat(read.chunks), upstreamRes.headers['content-encoding']);
+    const text = decoded ?? '';
+    const view = pool.view();
+    const cls = responseClass({
+      status: code, headers: upstreamRes.headers, body: text, bodyHits: accountsLib.bodyPatternHits(view, env, account), now: Date.now(),
+    }, view);
+    const preview = decoded === null ? '[undecodable body]' : Buffer.from(text, 'utf8').subarray(0, LOG_BODY_BYTES).toString('utf8');
+    logger.line(`held status=${code} account=${account} class=${cls.class}${cls.reason ? ` reason=${cls.reason}` : ''} body=${JSON.stringify(preview)}`);
+    const answer = {
+      status: code,
+      held,
+      text,
+      kept: keptHeaders(upstreamRes.rawHeaders),
+      retryAfterMs: retryAfterDelayMs(upstreamRes.headers['retry-after'], options.retryAfterCapMs),
+    };
+    if (cls.class === FAILURE_CLASSES.AUTH) return { ...answer, kind: 'auth' };
+    if (cls.class === FAILURE_CLASSES.QUOTA) return { ...answer, kind: 'quota', cls };
+    if (cls.class === FAILURE_CLASSES.THROTTLE) return { ...answer, kind: 'throttle' };
+    if (cls.class === FAILURE_CLASSES.INFRA) return { ...answer, kind: 'infra', timedOut: false };
+    if (cls.reason === ACCOUNT_REASONS.FORBIDDEN) return { ...answer, kind: 'forbidden' };
+    return { ...answer, kind: 'other' };
+  }
+
+  // Sends a held answer (or the proxy's own error when the provider gave none) to the client.
+  async function forwardAnswer(res, answer) {
+    if (answer.held) {
+      await forward(res, answer.held.upstreamRes, answer.held.chunks, answer.held.complete);
+    } else {
+      sendJson(res, answer.status, errorBody(answer.timedOut ? 'upstream timed out' : 'upstream unavailable'));
+    }
+  }
+
+  // No free account: the last quota answer of the account whose bench ends first, with retry-after counted from now. Without
+  // a kept answer a plain rate_limit_error. No provider request is made. Returns the status sent.
+  function answerExhausted(res, pick) {
+    const seconds = retryAfterSecondsUntil(pick.resetAt, Date.now());
+    const record = pick.account ? accountsLib.lastQuota(pool.view(), env, pick.account) : null;
+    if (!record) {
+      const text = JSON.stringify({ type: 'error', error: { type: 'rate_limit_error', message: 'every account is rate limited' } });
+      res.writeHead(429, { 'content-type': 'application/json', 'retry-after': String(seconds), 'content-length': Buffer.byteLength(text) });
+      res.end(text);
+      return 429;
+    }
+    const headers = [];
+    for (let i = 0; i < record.headers.length; i += 2) {
+      const name = record.headers[i].toLowerCase();
+      if (name !== 'retry-after' && name !== 'content-length') headers.push(record.headers[i], record.headers[i + 1]);
+    }
+    headers.push('retry-after', String(seconds), 'content-length', String(Buffer.byteLength(record.body)));
+    res.writeHead(record.status, headers);
+    res.end(record.body);
+    return record.status;
+  }
+
+  // A request through the account pool. Every attempt uses the key of the account the pool picks for the session. The answer
+  // decides the next step: auth (401) rereads the key once and then benches the account; quota (402, 429 with a reset) benches
+  // it and resends at once; throttle (429) retries on the account until the refusals bench it; forbidden (403) is answered
+  // to the client and benches the account after three in a row; infra (5xx, transport failure) is retried twice on the
+  // account, then once on the next account without a bench, then answered. Resolves { status, attempts }.
+  async function poolRequest({ req, res, body, ctx, abort, session }) {
+    const tries = new Map(); // account -> attempts of this request by answer kind
+    const avoid = [];
+    let infraFirst = null;
+    let final = null; // the last infra answer; sent when the request has no account left
+    let previous = null;
+    let attempts = 0;
+    const dropFinal = () => {
+      if (final && final.held) final.held.upstreamRes.destroy();
+      final = null;
+    };
+    for (;;) {
+      pool.refresh();
+      const pick = accountsLib.select(pool.view(), env, { session, avoid, now: Date.now() });
+      if (!pick.ok) {
+        if (final) {
+          await forwardAnswer(res, final);
+          return { status: final.status, attempts };
+        }
+        return { status: answerExhausted(res, pick), attempts };
+      }
+      const account = pick.account;
+      if (previous !== null && previous !== account) counters.rotations += 1;
+      previous = account;
+      const count = tries.get(account) ?? { auth: 0, throttle: 0, infra: 0 };
+      tries.set(account, count);
+
+      const slot = await gateOf(account).acquire(abort.signal).catch(() => null);
+      if (!slot) return { status: '-', attempts };
+      attempts += 1;
+      let outcome;
+      try {
+        outcome = await oneAttempt({ req, res, body, ctx, abort, key: pool.key(account), account, session });
+      } finally {
+        slot();
+      }
+      const now = Date.now();
+      const retryDelay = (n) => (outcome.retryAfterMs ?? jittered(n));
+
+      if (outcome.kind === 'aborted') return { status: '-', attempts };
+      if (outcome.kind === 'success') {
+        dropFinal();
+        return { status: outcome.status, attempts };
+      }
+      if (outcome.kind === 'other') {
+        await forwardAnswer(res, outcome);
+        return { status: outcome.status, attempts };
+      }
+      if (outcome.kind === 'forbidden') {
+        accountsLib.refuse(pool.view(), env, { session, account, reason: 'forbidden', now });
+        await forwardAnswer(res, outcome);
+        return { status: outcome.status, attempts };
+      }
+      // The held answer is dropped unless it is the one sent to the client (the final infra answer).
+      const drop = () => {
+        if (outcome.held) outcome.held.upstreamRes.destroy();
+      };
+      if (outcome.kind === 'auth') {
+        drop();
+        if (count.auth === 0) {
+          count.auth = 1;
+          counters.retry_attempts += 1;
+          if (pool.reread(account)) continue;
+        }
+        if (pool.view().accounts.some((entry) => entry.id === account)) {
+          accountsLib.markFailure(pool.view(), env, { session, account, reason: ACCOUNT_REASONS.AUTH_REJECTED, resetAt: now + AUTH_REJECTED_BENCH_MS, now });
+        }
+        continue;
+      }
+      if (outcome.kind === 'quota') {
+        drop();
+        const current = pool.view();
+        const resetAt = outcome.cls.resetAt ?? now + BILLING_BENCH_MS;
+        accountsLib.markFailure(current, env, { session, account, reason: outcome.cls.reason, resetAt, now });
+        accountsLib.saveLastQuota(current, env, account, { status: outcome.status, headers: outcome.kept, body: outcome.text, resetAt });
+        continue;
+      }
+      if (outcome.kind === 'throttle') {
+        drop();
+        if (accountsLib.refuse(pool.view(), env, { session, account, reason: 'throttle', now }).benched) continue;
+        count.throttle += 1;
+        counters.retry_attempts += 1;
+        if (!(await sleep(retryDelay(count.throttle - 1), abort.signal))) return { status: '-', attempts };
+        continue;
+      }
+      // infra: one attempt and two retries on the first account of the request, one attempt on the next account
+      infraFirst = infraFirst ?? account;
+      count.infra += 1;
+      if (count.infra < (account === infraFirst ? 3 : 1)) {
+        drop();
+        counters.retry_attempts += 1;
+        if (!(await sleep(retryDelay(count.infra - 1), abort.signal))) return { status: '-', attempts };
+        continue;
+      }
+      dropFinal();
+      final = outcome;
+      if (account === infraFirst) {
+        avoid.push(account);
+        continue;
+      }
+      await forwardAnswer(res, final);
+      return { status: final.status, attempts };
     }
   }
 
@@ -1042,10 +1390,14 @@ function readBody(req, maxBytes, signal) {
 }
 
 function serve(opts, env) {
-  const result = obtainKey(opts.keySources, env);
-  if (result.error) {
-    process.stderr.write(`provider-proxy: ${redactText(result.error)}\n`);
-    return EXIT.MISSING;
+  let key = null;
+  if (!opts.pool) {
+    const result = obtainKey(opts.keySources, env);
+    if (result.error) {
+      process.stderr.write(`provider-proxy: ${redactText(result.error)}\n`);
+      return EXIT.MISSING;
+    }
+    key = result.key;
   }
   let token = null;
   if (opts.clientTokenFile) {
@@ -1060,7 +1412,16 @@ function serve(opts, env) {
     }
   }
   mkdirSync(opts.stateDir, { recursive: true, mode: 0o700 });
-  startServer(opts, result.key, token, () => {});
+  if (opts.pool) {
+    const pool = createAccountPool(opts.profile, env, token, (line) => process.stderr.write(`provider-proxy: ${line}\n`));
+    if (pool.usableCount() === 0) {
+      process.stderr.write('provider-proxy: no account has a usable API key\n');
+      return EXIT.MISSING;
+    }
+    startServer(opts, { pool, env }, token, () => {});
+  } else {
+    startServer(opts, { key, env }, token, () => {});
+  }
   return null; // keeps running
 }
 
@@ -1163,12 +1524,17 @@ function ensureClientToken(opts) {
   return file;
 }
 
+// The pool gets the profile name and the profile file, never a key: the server reads the keys itself.
 function serverArguments(opts, tokenFile) {
   const args = ['_serve', '--upstream', opts.upstream.target, '--state-dir', opts.stateDir];
   for (const [name, [flag]] of Object.entries(INT_OPTIONS)) args.push(flag, String(opts[name]));
-  if (opts.keySources.command) args.push('--api-key-command', opts.keySources.command);
-  if (opts.keySources.file) args.push('--api-key-file', opts.keySources.file);
-  if (opts.keySources.env) args.push('--api-key-env', opts.keySources.env);
+  if (opts.pool) {
+    args.push('--profile', opts.profile.name, '--profiles-file', opts.profile.file);
+  } else {
+    if (opts.keySources.command) args.push('--api-key-command', opts.keySources.command);
+    if (opts.keySources.file) args.push('--api-key-file', opts.keySources.file);
+    if (opts.keySources.env) args.push('--api-key-env', opts.keySources.env);
+  }
   for (const pattern of opts.patternSources) args.push('--non-retryable-pattern', pattern);
   if (!opts.hostCheck) args.push('--no-host-check');
   if (tokenFile) args.push('--client-token-file', tokenFile);
@@ -1192,12 +1558,29 @@ async function waitReady(dir, child, exited) {
 
 const normalizeTarget = (text) => String(text ?? '').trim().replace(/\/+$/, '');
 
-async function commandStart(opts, env) {
-  const keyResult = obtainKey(opts.keySources, env);
-  if (keyResult.error) {
-    process.stderr.write(`provider-proxy: ${redactText(keyResult.error)}\n`);
-    return EXIT.MISSING;
+// Concurrency limit of the server: per account with the pool, otherwise the global limit.
+const limitOf = (opts) => (opts.pool ? opts.profile.accountPool.maxConcurrencyPerAccount : opts.maxConcurrency);
+
+// Start check. Without the pool one key source must yield a key. With the pool at least one account must; accounts
+// without a usable key are named by id and left out of the pool.
+function checkKeys(opts, env) {
+  if (!opts.pool) {
+    const keyResult = obtainKey(opts.keySources, env);
+    if (keyResult.error) process.stderr.write(`provider-proxy: ${redactText(keyResult.error)}\n`);
+    return !keyResult.error;
   }
+  const { keys, failed } = readAccountKeys(accountsOf(opts.profile), env);
+  const unusable = failed.map((entry) => entry.id).join(', ');
+  if (keys.size === 0) {
+    process.stderr.write(`provider-proxy: no account has a usable API key (${unusable})\n`);
+    return false;
+  }
+  if (failed.length > 0) process.stderr.write(`provider-proxy: accounts without a usable API key are left out: ${unusable}\n`);
+  return true;
+}
+
+async function commandStart(opts, env) {
+  if (!checkKeys(opts, env)) return EXIT.MISSING;
   const dir = opts.stateDir;
   mkdirSync(dir, { recursive: true, mode: 0o700 });
 
@@ -1208,7 +1591,7 @@ async function commandStart(opts, env) {
     }
     const health = await proxyState.probeHealth(state.port, HEALTH_TIMEOUT_MS);
     const limit = health ? health.limit : '?';
-    const note = health && limit !== opts.maxConcurrency ? '; changing the limit requires stop and start' : '';
+    const note = health && limit !== limitOf(opts) ? '; changing the limit requires stop and start' : '';
     process.stdout.write(`already running pid=${state.pid} port=${state.port} limit=${limit}${note}\n`);
     return true;
   };
