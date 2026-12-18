@@ -357,7 +357,9 @@ export async function publishArtifact(args: ArtifactPublishArgs, deps: ArtifactD
     throw new Error('crons run in the server code: add a server file to artifact.json.');
   }
   const { served, serverFiles } = splitFiles(all, manifest);
-  if (served.length === 0) throw new Error('Nothing to publish: the folder has no public files.');
+  if (served.length === 0 && manifest.server === undefined) {
+    throw new Error('Nothing to publish: the folder has no public files and no server file.');
+  }
   const target = await provider.target();
   const previous = readReceipt(deps.root, id);
   if (previous !== undefined) {

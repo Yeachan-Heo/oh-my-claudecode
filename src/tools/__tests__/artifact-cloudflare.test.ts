@@ -282,3 +282,16 @@ describe('Cloudflare provider: server code, bindings, migrations and crons', () 
     expect(seen).toEqual([]);
   });
 });
+
+describe('Cloudflare provider: server-only artifact', () => {
+  it('publishes an API with no static files and returns the Worker URL', async () => {
+    writeFiles(join(root, 'site'), {
+      'artifact.json': JSON.stringify({ server: 'server.js' }),
+      'server.js': 'export default { fetch: () => new Response("api") };',
+    });
+    const result = await publish(cfEnv());
+    expect(result.isError).toBe(false);
+    expect(result.text).toContain('https://omc-demo.acme.workers.dev/');
+    expect(seen.some((request) => request.path === `${ACCOUNT}/workers/assets/upload`)).toBe(false);
+  });
+});
