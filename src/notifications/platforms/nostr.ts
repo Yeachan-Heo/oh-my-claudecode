@@ -82,6 +82,14 @@ export async function runNostrInbound(options: NostrInboundOptions): Promise<voi
   const { settings, onMessage, signal, log, senderAllowed } = options;
   const ownPublicKey = schnorrPublicKey(settings.secretKey).toString("hex");
   const seen = new Set<string>();
+  // A frame that is not JSON, or not a direct message to this key, is dropped without an error.
+  const parseInbound = (frame: string): ReturnType<typeof nostrInbound> => {
+    try {
+      return nostrInbound(frame, ownPublicKey, settings.secretKey);
+    } catch {
+      return null;
+    }
+  };
   const serve = async (relay: string): Promise<void> => {
     while (!signal.aborted) {
       await new Promise<void>((resolve) => {
@@ -90,12 +98,7 @@ export async function runNostrInbound(options: NostrInboundOptions): Promise<voi
           connect: options.connect,
           signal,
           onMessage: (frame) => {
-            let inbound: ReturnType<typeof nostrInbound>;
-            try {
-              inbound = nostrInbound(frame, ownPublicKey, settings.secretKey);
-            } catch {
-              return;
-            }
+            const inbound = parseInbound(frame);
             if (!inbound || seen.has(inbound.event.id)) return;
             if (!senderAllowed(inbound.message.senderId)) return;
             seen.add(inbound.event.id);
