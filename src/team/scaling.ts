@@ -112,18 +112,12 @@ import {
   TeamInstanceError,
   withTeamInstanceLifecycleLock,
 } from "./team-instance.js";
+import { BUILTIN_AGENT_TYPES } from "./providers.js";
 
 // ── Environment gate ──────────────────────────────────────────────────────────
 
 const OMC_TEAM_SCALING_ENABLED_ENV = "OMC_TEAM_SCALING_ENABLED";
-const CLI_AGENT_TYPES = new Set<CliAgentType>([
-  "claude",
-  "codex",
-  "gemini",
-  "grok",
-  "cursor",
-  "antigravity",
-]);
+const CLI_AGENT_TYPES = new Set<CliAgentType>(BUILTIN_AGENT_TYPES);
 
 /** The read of the pane process tree for a cleanup that signals it (see capturePaneProcessTreeOfWorkerPane for what it requires of the pane). */
 const paneTreeReadOps = {

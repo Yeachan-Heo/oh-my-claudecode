@@ -24,6 +24,7 @@ import {
   KNOWN_AGENT_NAMES,
 } from "../shared/types.js";
 import { getConfigDir } from "../utils/paths.js";
+import { BUILTIN_AGENT_TYPES } from "../team/providers.js";
 import { parseJsonc } from "../utils/jsonc.js";
 import {
   getDefaultTierModels,
@@ -515,7 +516,7 @@ function warnOnDeprecatedDelegationRouting(config: PluginConfig): void {
 const CANONICAL_TEAM_ROLE_SET = new Set<string>(CANONICAL_TEAM_ROLES);
 const KNOWN_AGENT_NAME_SET = new Set<string>(KNOWN_AGENT_NAMES);
 // /team CLI workers — codex/gemini/grok/cursor here are CLI integrations, NOT the deprecated MCP delegationRouting providers.
-const TEAM_ROLE_PROVIDERS = new Set(["claude", "codex", "gemini", "grok", "cursor", "antigravity"]);
+const TEAM_ROLE_PROVIDERS = new Set<string>(BUILTIN_AGENT_TYPES);
 const TEAM_ROLE_TIERS = new Set(["HIGH", "MEDIUM", "LOW"]);
 // Only providers whose CLI has a verified effort flag (see model-contract.ts buildLaunchArgs).
 // Grok lists its CLI-wide levels; each grok model accepts a subset and grok rejects the rest at launch.
@@ -696,14 +697,7 @@ export function validateTeamConfig(config: PluginConfig): void {
 
 const AUTOPILOT_EXECUTION_BACKENDS = new Set(["team", "solo"]);
 const AUTOPILOT_PLANNING_MODES = new Set(["ralplan", "direct"]);
-const AUTOPILOT_TEAM_AGENT_TYPES = new Set([
-  "claude",
-  "codex",
-  "gemini",
-  "grok",
-  "cursor",
-  "antigravity",
-]);
+const AUTOPILOT_TEAM_AGENT_TYPES = new Set<string>(BUILTIN_AGENT_TYPES);
 
 const AUTOPILOT_WORKFLOW_NAME = /^[a-z][a-z0-9-]{0,62}$/;
 const AUTOPILOT_WORKFLOW_RESERVED_NAMES = new Set([

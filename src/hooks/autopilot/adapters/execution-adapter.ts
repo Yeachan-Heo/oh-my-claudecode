@@ -13,10 +13,13 @@ import type {
   PipelineContext,
 } from "../pipeline-types.js";
 import { resolveAutopilotPlanPath } from "../../../config/plan-output.js";
+import { BUILTIN_AGENT_TYPES } from "../../../team/providers.js";
 
 export const EXECUTION_COMPLETION_SIGNAL = "PIPELINE_EXECUTION_COMPLETE";
 
-const CLI_TEAM_AGENT_TYPES = new Set(["codex", "gemini", "grok", "cursor", "antigravity"]);
+const CLI_TEAM_AGENT_TYPES = new Set<string>(
+  BUILTIN_AGENT_TYPES.filter((agentType) => agentType !== "claude"),
+);
 
 function uniqueRequestedAgentTypes(
   agentTypes: readonly string[] | undefined,
