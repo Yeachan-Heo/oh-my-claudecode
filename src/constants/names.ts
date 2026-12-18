@@ -34,6 +34,7 @@ export const TOOL_CATEGORIES = {
   IMAGE: 'image',
   CUSTOM: 'custom',
   SANDBOX: 'sandbox',
+  EXT: 'ext',
 } as const;
 export type ToolCategory = typeof TOOL_CATEGORIES[keyof typeof TOOL_CATEGORIES];
 

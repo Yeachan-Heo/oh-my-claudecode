@@ -326,6 +326,23 @@ describe('unified MCP registry sync', () => {
     expect(codexConfig).not.toContain('startup_timeout_sec = 15');
   });
 
+  it('keeps dormant registry servers out of the Claude and Codex config', () => {
+    writeFileSync(getUnifiedMcpRegistryPath(), JSON.stringify({
+      echo: { command: 'node', args: ['echo.mjs'], dormant: true },
+      gitnexus: { command: 'gitnexus', args: ['mcp'], dormant: false },
+    }, null, 2));
+
+    const { result } = syncUnifiedMcpRegistryTargets({ theme: 'dark' });
+
+    expect(result.serverNames).toEqual(['gitnexus']);
+    expect(JSON.parse(readFileSync(getClaudeMcpConfigPath(), 'utf-8'))).toEqual({
+      mcpServers: { gitnexus: { command: 'gitnexus', args: ['mcp'] } },
+    });
+    expect(readFileSync(getCodexConfigPath(), 'utf-8')).not.toContain('echo');
+    expect(inspectUnifiedMcpRegistrySync().claudeMissing).toEqual([]);
+    expect(inspectUnifiedMcpRegistrySync().codexMissing).toEqual([]);
+  });
+
   it('removes legacy mcpServers from settings.json while preserving unrelated Claude settings', () => {
     const existingSettings = {
       theme: 'dark',
