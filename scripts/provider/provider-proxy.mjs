@@ -170,7 +170,7 @@ export function buildUpstreamHeaders(clientHeaders, upstreamHost, key, bodyLengt
 }
 
 // Value of the session affinity header: the first 16 hex characters of sha256 of the Claude Code session id, so the provider's router
-// keeps one session on one backend without seeing the id. The idea follows crush docs/providers/02-custom.md (BSL): this code is our own.
+// keeps one session on one backend without seeing the id. The idea comes from crush (BSL); this code is our own.
 function sessionAffinityValue(sessionId) {
   return createHash('sha256').update(sessionId).digest('hex').slice(0, 16);
 }
