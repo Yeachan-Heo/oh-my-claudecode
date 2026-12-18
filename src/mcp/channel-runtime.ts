@@ -1,12 +1,30 @@
 import type { Server } from '@modelcontextprotocol/sdk/server/index.js';
+import { join } from 'node:path';
 import { ChannelGate } from './channel-gate.js';
-import { sendChannelEvent, registerChannelTool } from './channel-server.js';
-import { getChannelSource, type ChannelSourceContext, type RegisteredChannelSource } from './channel-sources.js';
+import {
+  acquireLease,
+  LEASE_REFRESH_MS,
+  type LeaseOwner,
+  processLeaseOwner,
+  refreshLease,
+  releaseLease,
+} from './channel-lease.js';
+import { registerChannelTool, sendChannelEvent } from './channel-server.js';
+import {
+  type ChannelSourceContext,
+  getChannelSource,
+  type RegisteredChannelSource,
+} from './channel-sources.js';
 
 /** Which registered sources this process starts. Built before the server exists, so the instructions can name them. */
 export interface ChannelSourcePlan {
   readonly omcRoot: string;
+  readonly owner: LeaseOwner;
   readonly started: readonly RegisteredChannelSource[];
+  /** Singleton sources whose lease a live session already holds. */
+  readonly heldElsewhere: readonly string[];
+  /** Singleton sources this process holds the lease of. */
+  readonly leases: readonly { name: string; path: string }[];
   readonly unknown: readonly string[];
 }
 
@@ -16,19 +34,44 @@ export interface ChannelRuntime {
   close(): void;
 }
 
-export function planChannelSources(names: readonly string[], options: { omcRoot: string }): ChannelSourcePlan {
+export function planChannelSources(
+  names: readonly string[],
+  options: { omcRoot: string; owner?: LeaseOwner },
+): ChannelSourcePlan {
+  const owner = options.owner ?? processLeaseOwner;
   const started: RegisteredChannelSource[] = [];
+  const heldElsewhere: string[] = [];
+  const leases: { name: string; path: string }[] = [];
   const unknown: string[] = [];
   for (const name of names) {
     const source = getChannelSource(name);
-    if (source) started.push(source);
-    else unknown.push(name);
+    if (!source) {
+      unknown.push(name);
+      continue;
+    }
+    if (source.singleton) {
+      const path = join(options.omcRoot, 'state', 'channel', `${name}.lease`);
+      if (!acquireLease(path, owner)) {
+        heldElsewhere.push(name);
+        continue;
+      }
+      leases.push({ name, path });
+    }
+    started.push(source);
   }
-  return { omcRoot: options.omcRoot, started, unknown };
+  return { omcRoot: options.omcRoot, owner, started, heldElsewhere, leases, unknown };
+}
+
+/** Instruction lines for the server that describe sources this process does not start. */
+export function sourceInstructions(plan: ChannelSourcePlan): string[] {
+  return plan.heldElsewhere.map(
+    (name) => `Source "${name}" runs in another session and is not started here.`,
+  );
 }
 
 /**
- * Runs the factory of each planned source. Call after the server is connected: events are sent as they come.
+ * Runs the factory of each planned source and keeps the leases of singleton sources.
+ * Call after the server is connected: events are sent as they come.
  * `allowedSenders` holds the OMC_CHANNEL_ALLOWED_SENDERS entries.
  */
 export function startChannelSources(
@@ -37,10 +80,10 @@ export function startChannelSources(
   options: { allowedSenders: ReadonlySet<string> },
 ): ChannelRuntime {
   const gate = new ChannelGate(options.allowedSenders);
-  const controllers: AbortController[] = [];
+  const controllers = new Map<string, AbortController>();
   for (const source of plan.started) {
     const controller = new AbortController();
-    controllers.push(controller);
+    controllers.set(source.name, controller);
     const ctx: ChannelSourceContext = {
       omcRoot: plan.omcRoot,
       server,
@@ -61,10 +104,23 @@ export function startChannelSources(
         console.error(`[omc-channel] source ${source.name} failed: ${error instanceof Error ? error.message : String(error)}`);
       });
   }
+
+  const refreshTimers = plan.leases.map((lease) => {
+    const timer = setInterval(() => {
+      if (refreshLease(lease.path, plan.owner)) return;
+      console.error(`[omc-channel] lost the lease of source ${lease.name}; stopping it`);
+      controllers.get(lease.name)?.abort();
+    }, LEASE_REFRESH_MS);
+    timer.unref();
+    return timer;
+  });
+
   return {
     dropped: () => gate.dropped,
     close: () => {
-      for (const controller of controllers) controller.abort();
+      for (const timer of refreshTimers) clearInterval(timer);
+      for (const controller of controllers.values()) controller.abort();
+      for (const lease of plan.leases) releaseLease(lease.path, plan.owner);
     },
   };
 }

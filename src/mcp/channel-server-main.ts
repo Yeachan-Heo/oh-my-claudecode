@@ -3,7 +3,12 @@ import { channelInboxDir } from '../features/ai-comments/channel-inbox.js';
 import { getGitTopLevel, getOmcRoot } from '../lib/worktree-paths.js';
 import { hardenWindowsExeSearch } from '../utils/windows-search.js';
 import { createChannelServer, deliverChannelInbox } from './channel-server.js';
-import { planChannelSources, startChannelSources, type ChannelRuntime } from './channel-runtime.js';
+import {
+  planChannelSources,
+  sourceInstructions,
+  startChannelSources,
+  type ChannelRuntime,
+} from './channel-runtime.js';
 import { parseAllowedSenders } from './channel-gate.js';
 import { parseChannelSourceList, registerChannelSource } from './channel-sources.js';
 
@@ -37,7 +42,7 @@ async function main(): Promise<void> {
     console.error(`[omc-channel] unknown channel source: ${name}`);
   }
 
-  const server = createChannelServer();
+  const server = createChannelServer(sourceInstructions(plan));
   const transport = new StdioServerTransport();
   let runtime: ChannelRuntime | undefined;
   transport.onclose = () => {
