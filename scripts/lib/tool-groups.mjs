@@ -33,6 +33,7 @@ const DISABLE_TOOLS_GROUP_MAP = {
   'ssh': 'ssh',
   'image': 'image',
   'custom': 'custom',
+  'info': 'info',
 };
 
 // Groups that are off until OMC_ENABLE_TOOLS names them.
@@ -49,6 +50,7 @@ const OPT_IN_GROUPS = [
   'ssh',
   'image',
   'custom',
+  'info',
 ];
 
 function parseGroupList(value) {
