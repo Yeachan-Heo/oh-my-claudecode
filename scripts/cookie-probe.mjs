@@ -54,7 +54,10 @@ export function main(argv, { env = process.env, out = (line) => console.log(line
     out(`cookie-probe: ${options.name} length=${cookie.value.length} sha256_16=${digest}`);
     return 0;
   } catch (error) {
-    if (!(error instanceof CookieExportError)) throw error;
+    if (!(error instanceof CookieExportError)) {
+      err(`cookie-probe: failed: ${error.message}`);
+      return 1;
+    }
     err(`cookie-probe: ${error.code}: ${error.message}`);
     return error.exitCode;
   }

@@ -255,7 +255,10 @@ export function main(argv, { env = process.env, out = (line) => console.log(line
     out(`cookie-export: wrote ${file}`);
     return 0;
   } catch (error) {
-    if (!(error instanceof CookieExportError)) throw error;
+    if (!(error instanceof CookieExportError)) {
+      err(`cookie-export: failed: ${error.message}`);
+      return 1;
+    }
     err(`cookie-export: ${error.code}: ${error.message}`);
     if (error.code === 'usage') err(USAGE);
     return error.exitCode;
