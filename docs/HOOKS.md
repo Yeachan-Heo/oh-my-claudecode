@@ -374,9 +374,22 @@ Enforces `OMC_RUN_BUDGET_TOKENS` for unattended sessions: when an active unatten
 On a Stop re-entry (`stop_hook_active` or `stopHookActive`), it records a pass and never blocks again, avoiding a self-reinforcing loop.
 
 - **Event**: Stop
-- **Token accounting**: sums the latest usage snapshot for each assistant message in a bounded tail (2 MB) of the session transcript, including cache tokens. Repeated records are deduplicated by `message.id`, falling back to `requestId`; records without either ID are counted individually. The bounded tail can undercount a long session. A missing or unreadable transcript degrades to a logged pass; the hook never blocks on absent evidence.
-- **Rollout (tri-state, mirrors the jev off/shadow/active protocol)**: `OMC_BUDGET_ENFORCE=off` does nothing; `shadow` (default) logs judgments to `.omc/state/enforcement/shadow.jsonl` and never blocks or warns; `active` warns at 90% (system message) and blocks at 100% (exit 2, budget-report contract in the refusal).
+- **Token accounting**: reads the session's usage ledger `.omc/usage/<session>.jsonl` after an incremental scan of the transcript (byte offset and inode cursor, so no window bounds the count). Each assistant message counts once, with its latest usage snapshot, including cache tokens. The ledger is kept for every session, whether or not a budget is set. A missing or unreadable transcript degrades to a logged pass; the hook never blocks on absent evidence.
+- **Rollout (tri-state, mirrors the jev off/shadow/active protocol)**: `OMC_BUDGET_ENFORCE=off` does nothing; `shadow` (default) logs judgments to `.omc/state/enforcement/shadow.jsonl` and never blocks or warns; `active` warns at 90% (system message) and blocks at 100% (exit 2, budget-report contract in the refusal); `hard` blocks like `active` here and adds the tool gate below.
 - **Evidence**: every judgment is appended to the shadow log (`{ts, rule, mode, outcome, detail, latencyMs}`) — the promotion evidence for moving the default from shadow to active. A rule promotes only after enough samples with zero false blocks.
+
+#### budget-gate (`budget-gate.mjs`)
+
+A PreToolUse hook, so the limit applies while the model works, not only at Stop. Every switch is off by default.
+
+- **Hard run budget**: `OMC_BUDGET_ENFORCE=hard` with `OMC_RUN_BUDGET_TOKENS` and/or `OMC_RUN_BUDGET_USD` (USD needs `OMC_PRICING_FILE`: JSON mapping a model to `input`, `output`, `cacheWrite`, `cacheRead` per million tokens). In an active unattended mode, at 90% the model gets one `additionalContext` per session; at 100% every tool is denied except Read, Glob, Grep and a Write of `.omc/state/budget-report.md`. `shadow` only logs the would-deny judgments.
+- **Budget plan**: with a plan from `omc budget plan`, `hard` also denies while the running goal's share is spent, the plan is paused, or the goal is blocked.
+- **Subagent step limit**: `OMC_AGENT_MAX_STEPS=N` denies the (N+1)th tool call of one subagent (`agent_id`); the main session is not limited.
+- **Repeated call**: `OMC_LOOP_ACTION=ask|deny` answers a call that repeats the last one when the repeat counter of the PostToolUse warning hook reached its threshold. The PostToolUse warning hook must be registered for it to have state.
+
+#### budget-alert (`budget-alert.mjs`)
+
+A SessionStart hook. `OMC_SPEND_ALERT_TOKENS_24H`, `_7D` and `_30D` set token limits over rolling windows of the project's usage ledger; one `systemMessage` lists the windows over their limit.
 
 #### Ultragoal Stop progress release (`scripts/lib/jev-progress.mjs`)
 
