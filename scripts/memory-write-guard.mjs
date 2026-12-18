@@ -109,7 +109,8 @@ async function main() {
     id: `wiki:${page.filename.replace(/\.md$/, '')}`,
     kind: 'wiki',
     title: page.frontmatter.title,
-    text: page.content,
+    // The body only: the heading that createPage adds is not part of what was written.
+    text: page.content.replace(/^\n# [^\n]*\n\n/, '').replace(/\n$/, ''),
     tags: page.frontmatter.tags,
     category: page.frontmatter.category,
   }));
