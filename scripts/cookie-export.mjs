@@ -1,0 +1,268 @@
+#!/usr/bin/env node
+/* global process, console, Buffer */
+/**
+ * Export the cookies of one domain from a dedicated automation browser profile into a Playwright
+ * storage state file. The controlled browser (scripts/browser-mcp.mjs) reads that file through the
+ * profile field `storageState`.
+ *
+ *   node scripts/cookie-export.mjs --browser <firefox|chromium> --profile <dir> --domain <domain>
+ *
+ * Opt-in: OMC_COOKIE_EXPORT=1. The output holds a live session, so it is written with mode 0600 to
+ * ${XDG_STATE_HOME:-~/.local/state}/omc/cookies/<domain>.json and never inside a repository.
+ * A profile inside the user's own browser data directory is refused: attach to that browser over CDP.
+ *
+ * Chromium values are read on Linux only. Their encryption is decrypted with the v10 key (fixed) or
+ * the v11 key (keyring); a value that does not decrypt to printable ASCII is refused, not guessed.
+ * Exit codes: 0 written, 2 usage error, 3 refused, 1 other failure.
+ */
+import { spawnSync } from 'node:child_process';
+import { createDecipheriv, pbkdf2Sync } from 'node:crypto';
+import { existsSync, mkdirSync, writeFileSync, chmodSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join, resolve, sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import Database from 'better-sqlite3';
+
+const SCRIPT_PATH = fileURLToPath(import.meta.url);
+const SAME_SITE = ['None', 'Lax', 'Strict'];
+const DOMAIN = /^[a-z0-9-]+(\.[a-z0-9-]+)*$/;
+const WEBKIT_EPOCH_OFFSET_SECONDS = 11644473600;
+const CHROMIUM_SALT = 'saltysalt';
+const CHROMIUM_IV = Buffer.alloc(16, 0x20);
+const CHROMIUM_V10_PASSWORD = 'peanuts';
+const EXIT_CODES = {
+  usage: 2,
+  invalid_browser: 2,
+  invalid_domain: 2,
+  invalid_profile: 2,
+  disabled: 3,
+  live_profile: 3,
+  unsupported_encryption: 3,
+  unsupported_platform: 3,
+  keyring_unavailable: 3,
+};
+const DEFAULT_FS = { existsSync, mkdirSync, writeFileSync, chmodSync };
+const DEFAULT_CRYPTO = { createDecipheriv, pbkdf2Sync };
+
+export class CookieExportError extends Error {
+  constructor(code, message) {
+    super(message);
+    this.name = 'CookieExportError';
+    this.code = code;
+    this.exitCode = EXIT_CODES[code] ?? 1;
+  }
+}
+
+function defaultRun(command, args) {
+  const result = spawnSync(command, args, { encoding: 'utf8', timeout: 10_000, stdio: ['ignore', 'pipe', 'ignore'] });
+  if (result.error || result.status !== 0) throw new Error(`${command} failed`);
+  return result.stdout;
+}
+
+function normalizeDomain(domain) {
+  const name = String(domain ?? '').replace(/^\./, '').toLowerCase();
+  if (!DOMAIN.test(name)) throw new CookieExportError('invalid_domain', 'domain must be a host name such as ex.com');
+  return name;
+}
+
+function inDomain(host, domain) {
+  const name = String(host).replace(/^\./, '').toLowerCase();
+  return name === domain || name.endsWith(`.${domain}`);
+}
+
+function homeDir(env) {
+  return env.HOME || homedir();
+}
+
+// Directories of the user's own browsers: a profile inside them is the live profile and is refused.
+function liveRoots(browser, env) {
+  const home = homeDir(env);
+  if (browser === 'firefox') return [join(home, '.mozilla', 'firefox')];
+  return [join(env.XDG_CONFIG_HOME || join(home, '.config'), 'chromium'), join(home, '.config', 'google-chrome')];
+}
+
+function isLiveProfile(browser, profileDir, env) {
+  const target = resolve(profileDir);
+  return liveRoots(browser, env).some((root) => target === root || target.startsWith(root + sep));
+}
+
+function readFirefox(profileDir, domain, fs) {
+  const dbPath = join(profileDir, 'cookies.sqlite');
+  if (!fs.existsSync(dbPath)) throw new CookieExportError('no_database', 'no cookies.sqlite in the profile directory');
+  const db = new Database(dbPath, { readonly: true, fileMustExist: true });
+  try {
+    const rows = db.prepare('SELECT host, name, value, path, expiry, isSecure, isHttpOnly, sameSite FROM moz_cookies').all();
+    return rows.filter((row) => inDomain(row.host, domain)).map((row) => ({
+      name: row.name,
+      value: row.value,
+      domain: row.host,
+      path: row.path,
+      expires: row.expiry > 0 ? row.expiry : -1,
+      httpOnly: Boolean(row.isHttpOnly),
+      secure: Boolean(row.isSecure),
+      sameSite: SAME_SITE[row.sameSite] ?? 'Lax',
+    }));
+  } finally {
+    db.close();
+  }
+}
+
+function chromiumDatabase(profileDir, fs) {
+  for (const candidate of [join(profileDir, 'Network', 'Cookies'), join(profileDir, 'Cookies')]) {
+    if (fs.existsSync(candidate)) return candidate;
+  }
+  throw new CookieExportError('no_database', 'no Cookies database in the profile directory');
+}
+
+// One key per prefix, derived on first use. The keyring is queried only when a v11 value exists.
+function chromiumKeys(crypto, run) {
+  const cache = new Map();
+  return (prefix) => {
+    if (!cache.has(prefix)) {
+      let password = CHROMIUM_V10_PASSWORD;
+      if (prefix === 'v11') password = keyringPassword(run);
+      cache.set(prefix, crypto.pbkdf2Sync(password, CHROMIUM_SALT, 1, 16, 'sha1'));
+    }
+    return cache.get(prefix);
+  };
+}
+
+function keyringPassword(run) {
+  let secret = '';
+  try {
+    secret = run('secret-tool', ['lookup', 'application', 'chromium']).trim();
+  } catch {
+    secret = '';
+  }
+  if (!secret) throw new CookieExportError('keyring_unavailable', 'the system keyring has no Chromium Safe Storage key');
+  return secret;
+}
+
+function chromiumValue(row, keyFor, crypto) {
+  const encrypted = row.encrypted_value ? Buffer.from(row.encrypted_value) : Buffer.alloc(0);
+  if (encrypted.length === 0) return row.value ?? '';
+  const prefix = encrypted.subarray(0, 3).toString('latin1');
+  if (prefix !== 'v10' && prefix !== 'v11') {
+    throw new CookieExportError('unsupported_encryption', `cookie ${row.name} uses an unknown encryption prefix`);
+  }
+  const key = keyFor(prefix);
+  let plain;
+  try {
+    const decipher = crypto.createDecipheriv('aes-128-cbc', key, CHROMIUM_IV);
+    plain = Buffer.concat([decipher.update(encrypted.subarray(3)), decipher.final()]);
+  } catch {
+    throw new CookieExportError('unsupported_encryption', `cookie ${row.name} does not decrypt with the known scheme`);
+  }
+  // RFC 6265 cookie values are printable ASCII. Other bytes mean the scheme differs from the one above.
+  const text = plain.toString('latin1');
+  if (!/^[\x20-\x7e]*$/.test(text)) {
+    throw new CookieExportError('unsupported_encryption', `cookie ${row.name} decrypts to bytes that are not text`);
+  }
+  return text;
+}
+
+function chromiumExpires(expiresUtc) {
+  if (!expiresUtc) return -1;
+  return Math.floor(Number(expiresUtc) / 1e6 - WEBKIT_EPOCH_OFFSET_SECONDS);
+}
+
+function readChromium(profileDir, domain, { fs, crypto, run, platform }) {
+  if (platform !== 'linux') {
+    throw new CookieExportError('unsupported_platform', 'Chromium cookies are read on Linux only; macOS and Windows schemes are not supported yet');
+  }
+  const dbPath = chromiumDatabase(profileDir, fs);
+  const db = new Database(dbPath, { readonly: true, fileMustExist: true });
+  try {
+    const rows = db.prepare('SELECT host_key, name, value, encrypted_value, path, expires_utc, is_secure, is_httponly, samesite FROM cookies').all();
+    const keyFor = chromiumKeys(crypto, run);
+    return rows.filter((row) => inDomain(row.host_key, domain)).map((row) => ({
+      name: row.name,
+      value: chromiumValue(row, keyFor, crypto),
+      domain: row.host_key,
+      path: row.path,
+      expires: chromiumExpires(row.expires_utc),
+      httpOnly: Boolean(row.is_httponly),
+      secure: Boolean(row.is_secure),
+      sameSite: SAME_SITE[row.samesite] ?? 'Lax',
+    }));
+  } finally {
+    db.close();
+  }
+}
+
+/**
+ * Read the cookies of `domain` (and its subdomains) from a browser profile. Returns Playwright cookie objects.
+ * Throws CookieExportError; nothing is read before the switch, the domain and the live-profile checks pass.
+ */
+export function readCookies({
+  browser,
+  profileDir,
+  domain,
+  env = process.env,
+  platform = process.platform,
+  fs = DEFAULT_FS,
+  crypto = DEFAULT_CRYPTO,
+  run = defaultRun,
+}) {
+  if (env.OMC_COOKIE_EXPORT !== '1') throw new CookieExportError('disabled', 'cookie export is off: set OMC_COOKIE_EXPORT=1');
+  if (browser !== 'firefox' && browser !== 'chromium') throw new CookieExportError('invalid_browser', 'browser must be firefox or chromium');
+  const name = normalizeDomain(domain);
+  if (typeof profileDir !== 'string' || profileDir === '') throw new CookieExportError('invalid_profile', '--profile is required');
+  if (isLiveProfile(browser, profileDir, env)) {
+    throw new CookieExportError(
+      'live_profile',
+      'the profile is a live browser profile of this user; use a dedicated automation profile, or attach to the running browser over CDP (browser.profiles mode "attach")',
+    );
+  }
+  return browser === 'firefox'
+    ? readFirefox(profileDir, name, fs)
+    : readChromium(profileDir, name, { fs, crypto, run, platform });
+}
+
+/** Read the cookies and write them as a Playwright storage state (0600). Returns the file path. */
+export function exportCookies(options) {
+  const { env = process.env, fs = DEFAULT_FS } = options;
+  const cookies = readCookies(options);
+  const name = normalizeDomain(options.domain);
+  const stateHome = env.XDG_STATE_HOME || join(homeDir(env), '.local', 'state');
+  const dir = join(stateHome, 'omc', 'cookies');
+  const file = join(dir, `${name}.json`);
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  fs.writeFileSync(file, `${JSON.stringify({ cookies, origins: [] }, null, 2)}\n`, { mode: 0o600 });
+  fs.chmodSync(file, 0o600);
+  return file;
+}
+
+const USAGE = 'usage: cookie-export.mjs --browser <firefox|chromium> --profile <dir> --domain <domain>';
+const FLAGS = new Map([['--browser', 'browser'], ['--profile', 'profile'], ['--domain', 'domain']]);
+
+function parseArgs(argv) {
+  const options = { browser: undefined, profile: undefined, domain: undefined };
+  for (let index = 0; index < argv.length; index++) {
+    const key = FLAGS.get(argv[index]);
+    if (!key) throw new CookieExportError('usage', `unknown argument: ${argv[index]}`);
+    if (argv[index + 1] === undefined) throw new CookieExportError('usage', `${argv[index]} needs a value`);
+    options[key] = argv[++index];
+  }
+  if (!options.browser || !options.profile || !options.domain) throw new CookieExportError('usage', 'browser, profile and domain are required');
+  return options;
+}
+
+export function main(argv, { env = process.env, out = (line) => console.log(line), err = (line) => console.error(line) } = {}) {
+  try {
+    const options = parseArgs(argv);
+    const file = exportCookies({ browser: options.browser, profileDir: options.profile, domain: options.domain, env });
+    out(`cookie-export: wrote ${file}`);
+    return 0;
+  } catch (error) {
+    if (!(error instanceof CookieExportError)) throw error;
+    err(`cookie-export: ${error.code}: ${error.message}`);
+    if (error.code === 'usage') err(USAGE);
+    return error.exitCode;
+  }
+}
+
+const invokedDirectly = process.argv[1] && resolve(process.argv[1]) === SCRIPT_PATH;
+if (invokedDirectly) {
+  process.exitCode = main(process.argv.slice(2));
+}
