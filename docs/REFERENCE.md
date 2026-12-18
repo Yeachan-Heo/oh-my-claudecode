@@ -746,6 +746,25 @@ omc mcp search github --limit 5 --json
 - `--json` prints the full result list; exit code `1` when the registry answers with an error
 - `OMC_SMITHERY_API_KEY` (optional) is sent as `Authorization: Bearer <key>`
 
+### `omc mcp add`
+
+Add a Smithery server after showing its configuration and asking for confirmation.
+
+```bash
+omc mcp add @owner/server                                   # user scope, asks first
+omc mcp add @owner/server --input apiKey=... --yes          # required input, no prompt
+omc mcp add @owner/server --scope project --yes             # Claude Code project scope
+```
+
+- `--scope user` (default) adds the entry to the OMC MCP registry and syncs Claude and Codex config from it
+- `--scope project` runs `claude mcp add-json --scope project <name> <json>`
+- The name is the server name in lowercase with dashes (`@Owner/My Server` becomes `owner-my-server`)
+- A server with inputs always runs over stdio; its input values are passed as the `--config` JSON of the Smithery CLI
+- `--input key=value` is repeatable. A missing required input, an unknown key, or a value that does not match its type (number, true/false) stops the command before anything is written
+- Sensitive input values are never printed; they are removed from error output of `claude`
+- Refused while `disableRemoteMcp` is on (`OMC_SECURITY=strict` or the config file)
+- Without `--yes`, a `y` answer is required; any other answer leaves everything unchanged and exits `1`
+
 ### Graph approval gates (remote approvals)
 
 Graph runtime `human-approval` nodes support two gate styles via `omc graph run`:
