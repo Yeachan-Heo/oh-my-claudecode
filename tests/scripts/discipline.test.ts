@@ -171,7 +171,8 @@ describe('Stop gate after PostToolUse counters', () => {
   it('records the counters only while the switch is on', () => {
     POST_EDIT({ OMC_DISCIPLINE: '0' });
     expect(() => readState()).toThrow();
-    expect(stop('Fixed the bug.')).toBeNull();
+    const gate = evaluateEndGates({ directory: ws, omcRoot: join(dir, '.omc'), sessionId: SID, data: { last_assistant_message: 'Fixed the bug.' } });
+    expect(gate).toBeNull();
   });
 
   it('keeps the counters in the session state, not in the directive', () => {
