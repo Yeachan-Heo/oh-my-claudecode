@@ -2,11 +2,11 @@
  * `omc policy check`: exit codes 0 clean, 1 findings, 2 error. Every test builds its own repository under a temp root.
  */
 
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { buildPolicyCommand, policyAcceptCommand, policyCheckCommand, policyCompareCommand, policyWatchCommand } from '../policy.js';
+import { buildPolicyCommand, policyAcceptCommand, policyCheckCommand, policyCompareCommand, policyFixCommand, policyWatchCommand } from '../policy.js';
 
 let root = '';
 let logged: string[] = [];
@@ -198,5 +198,36 @@ describe('omc policy accept and watch', () => {
   it('watch --once exits 2 when nothing has been accepted', async () => {
     writePolicy(POLICY);
     expect(await policyWatchCommand({ cwd: root, once: true, evidence: evidence() })).toBe(2);
+  });
+});
+
+describe('omc policy fix', () => {
+  function evidence() {
+    return { claudeConfigDir: join(root, 'claude'), managedRoot: join(root, 'managed'), claudeJsonPath: join(root, '.claude.json') };
+  }
+
+  it('dry run lists the change and writes nothing', () => {
+    writePolicy('{ "mcp": { "servers": { "deny": ["untrusted"] } } }');
+    writeRepoFile('.mcp.json', { mcpServers: { untrusted: { command: 'run-untrusted' } } });
+    expect(policyFixCommand({ cwd: root, apply: false, evidence: evidence() })).toBe(1);
+    expect(existsSync(join(root, '.claude', 'settings.local.json'))).toBe(false);
+    expect(logged.join('\n')).toContain('disabledMcpjsonServers');
+  });
+
+  it('apply writes settings.local.json, and a following check exits 0', () => {
+    writePolicy('{ "mcp": { "servers": { "deny": ["untrusted"] } } }');
+    writeRepoFile('.mcp.json', { mcpServers: { untrusted: { command: 'run-untrusted' } } });
+    expect(policyFixCommand({ cwd: root, apply: true, evidence: evidence() })).toBe(0);
+    const local = JSON.parse(readFileSync(join(root, '.claude', 'settings.local.json'), 'utf8'));
+    expect(local.disabledMcpjsonServers).toEqual(['untrusted']);
+    expect(policyCheckCommand({ cwd: root, evidence: evidence() })).toBe(0);
+  });
+
+  it('apply leaves a denied server from ~/.claude.json to the user and writes nothing', () => {
+    writePolicy('{ "mcp": { "servers": { "deny": ["untrusted"] } } }');
+    writeFileSync(join(root, '.claude.json'), JSON.stringify({ mcpServers: { untrusted: { command: 'run-untrusted' } } }));
+    expect(policyFixCommand({ cwd: root, apply: true, evidence: evidence() })).toBe(1);
+    expect(existsSync(join(root, '.claude', 'settings.local.json'))).toBe(false);
+    expect(logged.join('\n')).toContain('policy/mcp-denied-server');
   });
 });
