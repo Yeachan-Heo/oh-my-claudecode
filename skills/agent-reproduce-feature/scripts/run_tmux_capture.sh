@@ -8,6 +8,13 @@
 
 set -euo pipefail
 
+# A provider session (OMC_PROVIDER set) is refused: the provider Bash guard
+# (scripts/provider/provider-bash-guard.cjs) does not allow tmux sessions there.
+if [[ -n "${OMC_PROVIDER:-}" ]]; then
+  echo "run_tmux_capture.sh: refused in a provider session (OMC_PROVIDER is set); run it from the main session." >&2
+  exit 3
+fi
+
 if [[ $# -lt 2 ]]; then
   echo "Usage: $0 OUT_DIR COMMAND [ARG...]" >&2
   exit 2

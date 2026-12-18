@@ -83,6 +83,8 @@ captures manually with tmux so each side can receive the same keystrokes. Use
 `REPRO_REFERENCE_STATE_ROOT=/tmp/some-root` only for tests or custom state
 directories.
 
+`run_pair_capture.sh` refuses to run inside a provider session (`OMC_PROVIDER` set) with exit code 3. Run it from the main session.
+
 ## Comparison Rules
 
 - Compare contracts before wording. Exact prompt text is usually implementation detail.

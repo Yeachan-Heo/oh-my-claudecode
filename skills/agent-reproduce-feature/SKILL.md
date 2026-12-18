@@ -100,6 +100,8 @@ For interactive slash commands or terminal rendering, use tmux:
   codex
 ```
 
+`run_tmux_capture.sh` refuses to run inside a provider session (`OMC_PROVIDER` set) with exit code 3. Run it from the main session.
+
 Generated files for tmux are listed in `references/capture-workflow.md`. The mitm script sets common proxy and CA variables for Node, Python, and curl-based CLIs. If TLS fails, read the certificate notes in `references/capture-workflow.md` and fix trust before interpreting missing traffic as product behavior.
 
 Capture reference-agent state before and after a run:

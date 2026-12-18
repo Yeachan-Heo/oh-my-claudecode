@@ -8,6 +8,14 @@
 
 set -euo pipefail
 
+# A provider session (OMC_PROVIDER set) is refused: the provider Bash guard
+# (scripts/provider/provider-bash-guard.cjs) does not allow tmux sessions there,
+# and the paired runner is meant to drive the same captures from the main session.
+if [[ -n "${OMC_PROVIDER:-}" ]]; then
+  echo "run_pair_capture.sh: refused in a provider session (OMC_PROVIDER is set); run it from the main session." >&2
+  exit 3
+fi
+
 if [[ $# -ne 3 ]]; then
   echo "Usage: $0 OUT_DIR REFERENCE_SHELL_COMMAND TARGET_SHELL_COMMAND" >&2
   exit 2
