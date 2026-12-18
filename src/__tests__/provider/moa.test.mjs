@@ -1,11 +1,11 @@
-/* global process, Buffer, setTimeout, clearTimeout */
+/* global process, Buffer, URL, setTimeout, clearTimeout */
 // Acceptance tests of the mixture-of-agents presets in the local provider proxy. Each case
 // starts a real detached server against a fake provider on 127.0.0.1 and talks to it over HTTP.
 // The fake provider records every request; reference models, the aggregator and the model list
 // are answered by the fake, so no test needs a live endpoint or an account.
 import { describe, expect, it, beforeAll, afterAll, afterEach } from 'vitest';
 import { spawn } from 'node:child_process';
-import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
