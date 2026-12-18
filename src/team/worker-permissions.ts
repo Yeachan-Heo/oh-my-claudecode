@@ -59,16 +59,23 @@ const OMC_CLI_BINARY = 'omc';
 /** Name of the log that records an unreadable permission policy, in the team state root. */
 const PERMISSION_PROBE_LOG = 'permission-probe.log';
 
+/**
+ * Roles that deny Write and Edit but run commands: verifier runs the tests and scientist runs the analyses. The read
+ * profile refuses every command except the team API, so these two keep the guarded profile.
+ */
+const COMMAND_RUNNING_ROLES: ReadonlySet<string> = new Set(['scientist', 'verifier']);
+
 let readOnlyRoles: ReadonlySet<string> | undefined;
 
 /**
- * Roles whose agent definition denies both Write and Edit, counted from the agent files on first use. A role
- * outside this set is not read-only, so it keeps the guarded profile.
+ * Roles whose agent definition denies both Write and Edit, counted from the agent files on first use, except the
+ * roles that must run commands. A role outside this set keeps the guarded profile.
  */
 export function readOnlyAgentRoles(): ReadonlySet<string> {
   if (!readOnlyRoles) {
     readOnlyRoles = new Set(
       listAgentNames().filter((name) => {
+        if (COMMAND_RUNNING_ROLES.has(name)) return false;
         const denied = parseDisallowedTools(name) ?? [];
         return denied.includes('Write') && denied.includes('Edit');
       }),
