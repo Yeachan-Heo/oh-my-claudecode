@@ -27,6 +27,7 @@ import { loadContextText } from './lib/context-text-loader.mjs';
 import { maskHighConfidenceSecrets } from './lib/jev-mask.mjs';
 import { NO_REPLACE, REDACT_BUDGET_MS, appendRedactRows, redactToolResponse } from './lib/tool-output-redact.mjs';
 import { appendToolResponseProbe } from './lib/tool-response-probe.mjs';
+import { needReminder, parseNeed } from './lib/subagent-need.mjs';
 
 const SKIP_HOOKS = (process.env.OMC_SKIP_HOOKS || '').split(',').map(s => s.trim());
 
@@ -1194,6 +1195,19 @@ function combineMessages(...messages) {
   return messages.filter(Boolean).join(' | ');
 }
 
+// The reminder of a foreground agent result whose first line is `NEED: ...` (OMC_SUBAGENT_QUESTIONS=1). A background
+// launch has no report yet; its question comes with the SubagentStop of the agent.
+function foregroundNeedMessage(toolName, toolInput, rawResponse) {
+  if (!isAgentDelegationTool(toolName) || isBackgroundToolInvocation(toolInput)) return '';
+  if (!isRecord(rawResponse) || rawResponse.status === 'async_launched') return '';
+  if (typeof rawResponse.agentId !== 'string' || rawResponse.agentId === '') return '';
+  const block = Array.isArray(rawResponse.content)
+    ? rawResponse.content.find((item) => isRecord(item) && item.type === 'text' && typeof item.text === 'string')
+    : undefined;
+  const need = parseNeed(block?.text);
+  return need ? needReminder({ agentId: rawResponse.agentId, ...need }) : '';
+}
+
 const REDACT_FAILED_NOTICE = '[REDACT] masking failed';
 
 /**
@@ -1356,6 +1370,7 @@ async function main() {
           toolInput,
         }),
         await maybeBuildPreemptiveCompactionMessage(toolName, data, directory),
+        process.env.OMC_SUBAGENT_QUESTIONS === '1' ? foregroundNeedMessage(toolName, toolInput, rawResponse) : '',
       ),
     );
 
