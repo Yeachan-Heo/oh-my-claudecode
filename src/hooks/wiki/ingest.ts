@@ -96,6 +96,7 @@ function createPage(slug: string, input: WikiIngestInput, links: string[], now: 
     category: input.category,
     confidence: input.confidence || 'medium',
     schemaVersion: WIKI_SCHEMA_VERSION,
+    ...(input.aliases?.length ? { aliases: [...new Set(input.aliases)] } : {}),
   };
 
   return {
@@ -116,6 +117,7 @@ function mergePage(existing: WikiPage, input: WikiIngestInput, links: string[], 
   const mergedTags = [...new Set([...existing.frontmatter.tags, ...input.tags])];
   const mergedSources = [...new Set([...existing.frontmatter.sources, ...(input.sources || [])])];
   const mergedLinks = [...new Set([...existing.frontmatter.links, ...links])];
+  const mergedAliases = [...new Set([...(existing.frontmatter.aliases ?? []), ...(input.aliases ?? [])])];
 
   const confidenceRank = { high: 3, medium: 2, low: 1 };
   const existingRank = confidenceRank[existing.frontmatter.confidence] || 2;
@@ -136,6 +138,7 @@ function mergePage(existing: WikiPage, input: WikiIngestInput, links: string[], 
       sources: mergedSources,
       links: mergedLinks,
       confidence: mergedConfidence,
+      ...(mergedAliases.length > 0 ? { aliases: mergedAliases } : {}),
     },
     content: appendedContent,
   };

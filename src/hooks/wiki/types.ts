@@ -120,6 +120,8 @@ export interface WikiIngestInput {
   sources?: string[];
   /** Confidence level */
   confidence?: 'high' | 'medium' | 'low';
+  /** Other names of the page's entity; merged into the existing aliases on a later ingest */
+  aliases?: string[];
   /** Typed relations to record on this page (graph mode only) */
   relations?: WikiRelationInput[];
 }

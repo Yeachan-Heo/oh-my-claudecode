@@ -15,6 +15,7 @@ import {
 import {
   readPage,
   listPages,
+  readAllPages,
   readIndex,
   deletePage,
   appendLog,
@@ -23,9 +24,9 @@ import {
 } from '../hooks/wiki/index.js';
 import { ingestKnowledge } from '../hooks/wiki/ingest.js';
 import { queryWiki } from '../hooks/wiki/query.js';
-import { memoryIndexEnabled, searchMemoryWiki } from '../hooks/wiki/memory-index.js';
+import { memoryIndexEnabled, searchMemoryWiki, type MemoryMatchMode } from '../hooks/wiki/memory-index.js';
 import { lintWiki } from '../hooks/wiki/lint.js';
-import type { WikiCategory, WikiIngestResult, WikiRelationInput } from '../hooks/wiki/types.js';
+import type { WikiCategory, WikiIngestResult, WikiPage, WikiRelationInput } from '../hooks/wiki/types.js';
 import { basename } from 'node:path';
 import { ToolDefinition } from './types.js';
 
@@ -193,6 +194,16 @@ export const wikiIngestGraphTool: ToolDefinition<typeof wikiIngestGraphSchema> =
 // wiki_query
 // ============================================================================
 
+/** Arguments of wiki_query. `mode` is only in the tool surface when OMC_MEMORY_INDEX=1. */
+interface WikiQueryArgs {
+  query: string;
+  tags?: string[];
+  category?: string;
+  limit?: number;
+  workingDirectory?: string;
+  mode?: MemoryMatchMode;
+}
+
 export const wikiQueryTool: ToolDefinition<{
   query: z.ZodString;
   tags: z.ZodOptional<z.ZodArray<z.ZodString>>;
@@ -209,7 +220,7 @@ export const wikiQueryTool: ToolDefinition<{
     limit: z.number().int().min(1).max(50).optional().describe('Max results (default: 20)'),
     workingDirectory: z.string().optional().describe('Working directory (defaults to cwd)'),
   },
-  handler: async (args) => {
+  handler: async (args: WikiQueryArgs) => {
     try {
       const resolved = resolveWikiRoot(args.workingDirectory);
       if (!resolved.ok) {
@@ -228,6 +239,7 @@ export const wikiQueryTool: ToolDefinition<{
           tags: args.tags,
           category: args.category as WikiCategory | undefined,
           limit: args.limit ?? 20,
+          mode: args.mode,
         })
         : null;
       const matches: QueryRow[] = indexed
@@ -285,6 +297,19 @@ export const wikiQueryTool: ToolDefinition<{
       };
     }
   },
+};
+
+const wikiQueryIndexSchema = {
+  ...wikiQueryTool.schema,
+  mode: z.enum(['any', 'all', 'phrase']).optional().describe(
+    'Match mode with the memory index: any term (default), every term, or the exact phrase',
+  ),
+};
+
+/** wiki_query with the match-mode argument; registered only when OMC_MEMORY_INDEX=1. */
+export const wikiQueryIndexTool: ToolDefinition<typeof wikiQueryIndexSchema> = {
+  ...wikiQueryTool,
+  schema: wikiQueryIndexSchema,
 };
 
 // ============================================================================
@@ -370,7 +395,7 @@ export const wikiAddTool: ToolDefinition<{
     category: z.enum(WIKI_CATEGORIES).optional().describe('Category (default: reference)'),
     workingDirectory: z.string().optional().describe('Working directory (defaults to cwd)'),
   },
-  handler: async (args) => {
+  handler: async (args: WikiAddArgs) => {
     try {
       const resolved = resolveWikiRoot(args.workingDirectory);
       if (!resolved.ok) {
@@ -402,6 +427,7 @@ export const wikiAddTool: ToolDefinition<{
         content: args.content,
         tags: args.tags || [],
         category: (args.category || 'reference') as WikiCategory,
+        aliases: args.aliases,
       });
 
       return {
@@ -485,9 +511,45 @@ export const wikiListTool: ToolDefinition<{
   },
 };
 
+/** Arguments of wiki_add. `aliases` is only in the tool surface when OMC_MEMORY_INDEX=1. */
+interface WikiAddArgs {
+  title: string;
+  content: string;
+  tags?: string[];
+  category?: string;
+  workingDirectory?: string;
+  aliases?: string[];
+}
+
+const wikiAddIndexSchema = {
+  ...wikiAddTool.schema,
+  aliases: z.array(z.string().max(200)).max(20).optional().describe('Other names of the page (default: none)'),
+};
+
+/** wiki_add with the aliases argument; registered only when OMC_MEMORY_INDEX=1. */
+export const wikiAddIndexTool: ToolDefinition<typeof wikiAddIndexSchema> = {
+  ...wikiAddTool,
+  schema: wikiAddIndexSchema,
+};
+
 // ============================================================================
 // wiki_read
 // ============================================================================
+
+/** A page as wiki_read shows it: a header with the metadata, then the content. */
+function formatPageText(root: string, page: WikiPage): string {
+  const fm = page.frontmatter;
+  const links = resolveStoredLinks(page, linked => readPage(root, linked));
+  const header = [
+    `## ${fm.title}`,
+    `**Category:** ${fm.category} | **Confidence:** ${fm.confidence} | **Updated:** ${fm.updated}`,
+    `**Tags:** ${fm.tags.join(', ')}`,
+    links.length > 0 ? `**Links:** ${links.join(', ')}` : '',
+    fm.sources.length > 0 ? `**Sources:** ${fm.sources.join(', ')}` : '',
+    '',
+  ].filter(Boolean).join('\n');
+  return `${header}\n${page.content}`;
+}
 
 export const wikiReadTool: ToolDefinition<{
   page: z.ZodString;
@@ -525,21 +587,10 @@ export const wikiReadTool: ToolDefinition<{
         };
       }
 
-      const fm = page.frontmatter;
-      const links = resolveStoredLinks(page, linked => readPage(root, linked));
-      const header = [
-        `## ${fm.title}`,
-        `**Category:** ${fm.category} | **Confidence:** ${fm.confidence} | **Updated:** ${fm.updated}`,
-        `**Tags:** ${fm.tags.join(', ')}`,
-        links.length > 0 ? `**Links:** ${links.join(', ')}` : '',
-        fm.sources.length > 0 ? `**Sources:** ${fm.sources.join(', ')}` : '',
-        '',
-      ].filter(Boolean).join('\n');
-
       return {
         content: [{
           type: 'text' as const,
-          text: `${header}\n${page.content}`,
+          text: formatPageText(root, page),
         }],
       };
     } catch (error) {
@@ -547,6 +598,76 @@ export const wikiReadTool: ToolDefinition<{
         content: [{
           type: 'text' as const,
           text: `Error reading wiki page: ${error instanceof Error ? error.message : String(error)}`,
+        }],
+        isError: true,
+      };
+    }
+  },
+};
+
+// ============================================================================
+// wiki_lookup
+// ============================================================================
+
+/** Registered only when OMC_MEMORY_INDEX=1: exact name lookup, without the search index. */
+export const wikiLookupTool: ToolDefinition<{
+  name: z.ZodString;
+  workingDirectory: z.ZodOptional<z.ZodString>;
+}> = {
+  name: 'wiki_lookup',
+  description: 'Find a wiki page by its exact slug, title or alias. Titles and aliases match without regard to case. Returns the page when exactly one matches.',
+  schema: {
+    name: z.string().max(200).describe('Exact slug, title or alias of the page'),
+    workingDirectory: z.string().optional().describe('Working directory (defaults to cwd)'),
+  },
+  handler: async (args) => {
+    try {
+      const resolved = resolveWikiRoot(args.workingDirectory);
+      if (!resolved.ok) {
+        return {
+          content: [{
+            type: 'text' as const,
+            text: `Error looking up wiki page: ${resolved.error.message}`,
+          }],
+          isError: true,
+        };
+      }
+      const root = resolved.root;
+      const wanted = args.name.trim().toLowerCase().replace(/\.md$/, '');
+      const found = readAllPages(root).filter(page => {
+        const fm = page.frontmatter;
+        return page.filename.replace(/\.md$/, '').toLowerCase() === wanted
+          || fm.title.toLowerCase() === wanted
+          || (fm.aliases ?? []).some(alias => alias.toLowerCase() === wanted);
+      });
+
+      if (found.length === 0) {
+        return {
+          content: [{
+            type: 'text' as const,
+            text: `No wiki page matches "${args.name}".`,
+          }],
+        };
+      }
+      if (found.length > 1) {
+        return {
+          content: [{
+            type: 'text' as const,
+            text: `${found.length} wiki pages match "${args.name}": ${found.map(page => page.filename).join(', ')}. Use the slug to pick one.`,
+          }],
+        };
+      }
+      return {
+        content: [{
+          type: 'text' as const,
+          text: formatPageText(root, found[0]),
+        }],
+      };
+    } catch (error) {
+      return {
+        content: [{
+          type: 'text' as const,
+          text: `Error looking up wiki page: ${error instanceof Error ? error.message : String(error)}`,
         }],
         isError: true,
       };
@@ -633,9 +754,22 @@ export const wikiTools = [
   wikiDeleteTool,
 ];
 
-/** The wiki tools for a server: wiki_ingest takes relations only in graph mode. */
-export function wikiToolsFor(graphMode: boolean) {
-  return graphMode
+/**
+ * The wiki tools for a server. wiki_ingest takes relations only in graph mode.
+ * With the memory index (OMC_MEMORY_INDEX=1) wiki_query takes a match mode, wiki_add takes aliases,
+ * and wiki_lookup is added.
+ */
+export function wikiToolsFor(graphMode: boolean, memoryIndex = false) {
+  const base = graphMode
     ? [wikiIngestGraphTool, ...wikiTools.filter(tool => tool !== wikiIngestTool)]
     : wikiTools;
+  if (!memoryIndex) return base;
+  return [
+    ...base.map(tool => {
+      if (tool === wikiQueryTool) return wikiQueryIndexTool;
+      if (tool === wikiAddTool) return wikiAddIndexTool;
+      return tool;
+    }),
+    wikiLookupTool,
+  ];
 }
