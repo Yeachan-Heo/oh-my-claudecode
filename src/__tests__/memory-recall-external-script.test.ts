@@ -11,7 +11,6 @@ const PACKAGE_ROOT = process.cwd();
 const SCRIPT = join(PACKAGE_ROOT, 'scripts', 'memory-recall.mjs');
 const NODE = process.execPath;
 const PAST_PROMPT = 'jak ustaliliśmy wcześniej, kiedy robimy deploy?';
-const SILENT = JSON.stringify({ continue: true, suppressOutput: true });
 const tempDirs: string[] = [];
 let service: FakeService | null = null;
 
@@ -88,7 +87,7 @@ describe('scripts/memory-recall.mjs with an external memory source', () => {
     expect(context).toContain('\\u003cb>bold');
   });
 
-  it('answers silently and in time when the service never responds', async () => {
+  it('answers in time and adds no external context when the service never responds', async () => {
     const cwd = tempDir('recall-external-hang-');
     service = await startFakeService(() => 'hang');
     const result = await runHook(
@@ -96,7 +95,11 @@ describe('scripts/memory-recall.mjs with an external memory source', () => {
       { OMC_MEMORY_RECALL: 'on', ...writeProviderFiles(cwd, service.origin, { autoRecall: { repositoryRoot: cwd, timeoutMs: 300 } }) },
     );
     expect(result.status).toBe(0);
-    expect(result.stdout.trim()).toBe(SILENT);
+    // The state root is shared by the subprocesses of the suite, so other approved items may still be injected; the
+    // check is that no external item is, and that the hook finishes within its timeout.
+    const out = JSON.parse(result.stdout.trim());
+    const context: string = out.hookSpecificOutput?.additionalContext ?? '';
+    expect(context).not.toContain('untrusted_external_context');
     expect(result.elapsedMs).toBeLessThan(300 + 3000);
   });
 });
