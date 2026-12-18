@@ -787,6 +787,28 @@ describe.skipIf(process.platform === 'win32')('provider proxy', () => {
     expect(viaFlag.out).toContain('limit=5');
   });
 
+  it('(32) a keyless profile (apiKey none) on a private network address: the gateway starts without a key and sends no credential upstream', async () => {
+    const dir = join(tmp.dir, 'keyless-case');
+    mkdirSync(dir, { recursive: true });
+    const fake = await makeFake();
+    const { env } = writeProfile(dir, { baseUrl: fake.url, apiKey: { none: true }, proxy: { clientToken: 'none' } });
+    const started = await run(['start', '--profile', 'acme', '--port', '0'], { env });
+    expect(started.code, started.err).toBe(0);
+    const info = JSON.parse((await run(['status', '--json', '--profile', 'acme'], { env })).out);
+    const answer = await new Promise((done) => {
+      const req = http.request({ host: '127.0.0.1', port: info.port, method: 'POST', path: '/v1/messages', headers: { authorization: 'Bearer client-credential', 'x-api-key': 'client-credential' } }, (res) => {
+        res.resume();
+        res.on('end', () => done(res.statusCode));
+      });
+      req.end('{}');
+    });
+    expect(answer).toBe(200);
+    expect(fake.requests).toHaveLength(1);
+    expect(fake.requests[0].headers.authorization).toBeUndefined();
+    expect(fake.requests[0].headers['x-api-key']).toBeUndefined();
+    expect((await run(['stop', '--profile', 'acme'], { env })).code).toBe(0);
+  });
+
   it('(33) retry parameters from the profile apply: a limit of one retry gives two upstream requests and the last 429 is passed on', async () => {
     const dir = join(tmp.dir, 'profile-retry');
     mkdirSync(dir, { recursive: true });

@@ -58,7 +58,7 @@ import zlib from 'node:zlib';
 
 const require = createRequire(import.meta.url);
 const { mask } = require('./lib/redact.cjs');
-const { ProfileError, accountsOf, loadProfile, stateDirOf, expandHome, LOOPBACK_HOSTS } = require('./lib/profile.cjs');
+const { ProfileError, accountsOf, isKeyless, isPrivateNetworkHost, loadProfile, stateDirOf, expandHome, LOOPBACK_HOSTS } = require('./lib/profile.cjs');
 const proxyState = require('./lib/proxy-state.cjs');
 const wire = require('./lib/wire.cjs');
 
@@ -151,7 +151,7 @@ function connectionTokens(value) {
 }
 
 // Headers for the upstream request: client headers minus the dropped ones, the upstream Host,
-// the real key as Authorization (and as x-api-key only when the client used that header).
+// the real key as Authorization (and as x-api-key only when the client used that header). Without a key (apiKey none) no credential is sent.
 export function buildUpstreamHeaders(clientHeaders, upstreamHost, key, bodyLength, method) {
   const named = new Set(connectionTokens(clientHeaders.connection));
   const out = {};
@@ -161,8 +161,10 @@ export function buildUpstreamHeaders(clientHeaders, upstreamHost, key, bodyLengt
     out[lower] = value;
   }
   out.host = upstreamHost;
-  out.authorization = `Bearer ${key}`;
-  if (Object.keys(clientHeaders).some((name) => name.toLowerCase() === 'x-api-key')) out['x-api-key'] = key;
+  if (key) {
+    out.authorization = `Bearer ${key}`;
+    if (Object.keys(clientHeaders).some((name) => name.toLowerCase() === 'x-api-key')) out['x-api-key'] = key;
+  }
   if (bodyLength > 0 || ['POST', 'PUT', 'PATCH'].includes(method)) out['content-length'] = String(bodyLength);
   return out;
 }
@@ -258,9 +260,9 @@ export function redactText(text, secrets = []) {
 
 const isLoopbackHostname = (hostname) => LOOPBACK_HOSTS.includes(hostname) || hostname === '::1';
 
-// Parsed upstream URL. https is required, except http on a loopback host. A URL from the
-// environment must be loopback so a stray exported variable cannot redirect the real key.
-export function parseUpstream(value, { fromEnv = false } = {}) {
+// Parsed upstream URL. https is required, except http on a loopback host, or on a private network host when no key is sent (noKey).
+// A URL from the environment must be loopback so a stray exported variable cannot redirect the real key.
+export function parseUpstream(value, { fromEnv = false, noKey = false } = {}) {
   let url;
   try {
     url = new URL(String(value).trim());
@@ -270,8 +272,9 @@ export function parseUpstream(value, { fromEnv = false } = {}) {
   if (url.username || url.password) throw new OptionError('upstream must not contain credentials');
   if (url.search || url.hash) throw new OptionError('upstream must not contain a query or a fragment');
   const loopback = isLoopbackHostname(url.hostname);
-  if (url.protocol !== 'https:' && !(url.protocol === 'http:' && loopback)) {
-    throw new OptionError('upstream must use https (http is allowed only for a loopback host)');
+  const plainOk = loopback || (noKey && isPrivateNetworkHost(url.hostname));
+  if (url.protocol !== 'https:' && !(url.protocol === 'http:' && plainOk)) {
+    throw new OptionError('upstream must use https (http is allowed only for a loopback host, or for a private network host without a key)');
   }
   if (fromEnv && !loopback) throw new OptionError('an upstream given through the environment must be a loopback address');
   const basePath = url.pathname.replace(/\/+$/, '');
@@ -357,14 +360,18 @@ function resolveOptions(parsed, env) {
   }
   if (opts.retryMaxDelayMs < opts.retryBaseDelayMs) opts.retryMaxDelayMs = opts.retryBaseDelayMs;
 
+  // No key is sent when the profile is keyless (apiKey none) and no key source is given on the command line or in the environment.
+  const keyOverride = [parsed.flags.apiKeyCommand, parsed.flags.apiKeyFile, parsed.flags.apiKeyEnv, env[`${ENV_PREFIX}API_KEY_COMMAND`], env[`${ENV_PREFIX}API_KEY_FILE`], env[`${ENV_PREFIX}API_KEY_ENV`]].some(nonEmpty);
+  const noKey = Boolean(profile) && isKeyless(profile) && !keyOverride;
+
   // Upstream: command line, then the environment (loopback only), then the profile.
   const testUpstream = nonEmpty(env[`${ENV_PREFIX}TEST_UPSTREAM`]);
   const envUpstream = nonEmpty(env[`${ENV_PREFIX}UPSTREAM`]);
   let upstream;
-  if (nonEmpty(parsed.flags.upstream)) upstream = parseUpstream(parsed.flags.upstream);
+  if (nonEmpty(parsed.flags.upstream)) upstream = parseUpstream(parsed.flags.upstream, { noKey });
   else if (testUpstream) upstream = parseUpstream(testUpstream, { fromEnv: true });
   else if (envUpstream) upstream = parseUpstream(envUpstream, { fromEnv: true });
-  else if (profile) upstream = parseUpstream(profile.baseUrl);
+  else if (profile) upstream = parseUpstream(profile.baseUrl, { noKey });
   else throw new OptionError('no upstream: use --upstream, OMC_PROVIDER_PROXY_UPSTREAM or --profile');
   opts.upstream = upstream;
 
@@ -375,6 +382,7 @@ function resolveOptions(parsed, env) {
     command: nonEmpty(parsed.flags.apiKeyCommand) ?? nonEmpty(env[`${ENV_PREFIX}API_KEY_COMMAND`]) ?? fromProfile.command ?? null,
     file: nonEmpty(parsed.flags.apiKeyFile) ?? nonEmpty(env[`${ENV_PREFIX}API_KEY_FILE`]) ?? fromProfile.file ?? null,
     env: nonEmpty(parsed.flags.apiKeyEnv) ?? nonEmpty(env[`${ENV_PREFIX}API_KEY_ENV`]) ?? fromProfile.env ?? null,
+    none: noKey,
   };
 
   let patterns = parsed.patterns;
@@ -416,6 +424,7 @@ function cleanKey(text) {
 
 // First source that yields a non-empty key wins. Failure messages name the source, never the key or its path.
 function obtainKey(sources, env) {
+  if (sources.none) return { key: null };
   const failures = [];
   if (sources.command) {
     const run = spawnSync(expandHome(sources.command), [], {

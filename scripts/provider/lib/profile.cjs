@@ -19,6 +19,15 @@ class ProfileError extends Error {
 }
 
 const LOOPBACK_HOSTS = Object.freeze(['127.0.0.1', 'localhost', '[::1]']);
+const URL_RULE = 'an https URL, or an http URL for a loopback host (127.0.0.1, localhost or [::1])';
+// IPv4 of a private network (RFC 1918). Only a profile without a key may send plain http there.
+function isPrivateNetworkHost(hostname) {
+  const match = /^(\d{1,3})\.(\d{1,3})\.\d{1,3}\.\d{1,3}$/.exec(hostname);
+  if (!match) return false;
+  const first = Number(match[1]);
+  const second = Number(match[2]);
+  return first === 10 || (first === 172 && second >= 16 && second <= 31) || (first === 192 && second === 168);
+}
 const WORKER_TOOLS = Object.freeze(['Bash', 'Read', 'Edit', 'Write', 'Grep', 'Glob']);
 const GUARD_BLOCKED = Object.freeze(['claude', 'claude-code', 'provider-launch', 'provider-worker', 'provider-team', 'provider-task', 'provider-slot-hold']);
 
@@ -127,8 +136,7 @@ const rule = {
     if (typeof v !== 'string') fail(p, 'a URL string');
     let parsed;
     try { parsed = new URL(v); } catch { fail(p, 'a URL string'); }
-    // https, or plain http only for a loopback host: the key is sent to this address, so it must not travel in clear text to a remote host.
-    if (parsed.protocol !== 'https:' && !(parsed.protocol === 'http:' && LOOPBACK_HOSTS.includes(parsed.hostname))) fail(p, 'an https URL, or an http URL for a loopback host (127.0.0.1, localhost or [::1])');
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') fail(p, URL_RULE);
     return v;
   },
   int: (min, max = Number.MAX_SAFE_INTEGER) => (v, p) => {
@@ -163,10 +171,13 @@ const rule = {
     return [...v];
   },
   apiKey: (v, p) => {
-    if (!isPlain(v)) fail(p, 'an object with exactly one of file, env, command');
+    const shape = 'an object with exactly one of file, env, command, or none: true';
+    if (!isPlain(v)) fail(p, shape);
     const keys = Object.keys(v);
-    if (keys.length !== 1 || !['file', 'env', 'command'].includes(keys[0])) {
-      fail(p, 'an object with exactly one of file, env, command');
+    if (keys.length !== 1 || !['file', 'env', 'command', 'none'].includes(keys[0])) fail(p, shape);
+    if (keys[0] === 'none') {
+      if (v.none !== true) fail(`${p}.none`, 'true');
+      return { none: true };
     }
     return { [keys[0]]: rule.str(v[keys[0]], `${p}.${keys[0]}`) };
   },
@@ -508,6 +519,7 @@ function loadProfile(env = process.env, { name, file, onWarning } = {}) {
   if (testUrl) profile.baseUrl = testUrl;
 
   requireFields(profile, chosen);
+  checkEndpoint(profile, chosen);
   profile.name = chosen;
   profile.file = path;
   profile.stateDir = profile.stateDir ? resolve(expandHome(profile.stateDir)) : null;
@@ -547,6 +559,25 @@ function singleAccount(key) {
 // The accounts of a loaded profile. Callers read the pool through here.
 function accountsOf(profile) {
   return profile.accounts;
+}
+
+// True when no account of the profile carries a key (apiKey none): the gateway then sends no credential.
+function isKeyless(profile) {
+  return accountsOf(profile).every((entry) => entry.key.none === true);
+}
+
+// Where the key goes: an https address, or a loopback address over http. A keyless profile (apiKey none) may also use a private network
+// address over http, because no secret travels there. The rule follows claw-code docs/local-openai-compatible-providers.md (MIT).
+function checkEndpoint(profile, chosen) {
+  const url = new URL(profile.baseUrl);
+  const loopback = LOOPBACK_HOSTS.includes(url.hostname);
+  if (isKeyless(profile)) {
+    if (!loopback && !isPrivateNetworkHost(url.hostname)) {
+      fail(`profiles.${chosen}.apiKey`, 'none only with a base URL on a loopback or private network host (127.0.0.1, localhost, [::1], 10/8, 172.16/12, 192.168/16)');
+    }
+    return;
+  }
+  if (url.protocol !== 'https:' && !(url.protocol === 'http:' && loopback)) fail(`profiles.${chosen}.baseUrl`, URL_RULE);
 }
 
 // Test-only pair: a loopback base URL (OMC_PROVIDER_BASE_URL) is accepted only together with
@@ -598,6 +629,8 @@ module.exports = {
   GUARD_BLOCKED,
   loadProfile,
   accountsOf,
+  isKeyless,
+  isPrivateNetworkHost,
   profilesFilePath,
   stateDirOf,
   statePath,
