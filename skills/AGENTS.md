@@ -82,6 +82,7 @@ Skills are reusable workflow templates that can be invoked via `/oh-my-claudecod
 | `configure-notifications/SKILL.md` | configure-notifications | Configure notification integrations (Telegram, Discord, Slack) via natural language |
 | `debug/SKILL.md` | debug | Diagnose the current OMC session or repo state using logs, traces, state, and focused reproduction |
 | `graph/SKILL.md` | graph | Deterministic orchestration graph runtime — declarative DAG pipelines with journal-based crash recovery |
+| `test-failures/SKILL.md` | test-failures | Explore a Vitest JSON report's failures through the testreport tools; manual invocation only |
 | `remember/SKILL.md` | remember | Review reusable project knowledge and decide what belongs in project memory, notepad, or durable docs |
 | `self-improve/SKILL.md` | self-improve | Autonomous evolutionary code improvement engine with tournament selection |
 | `wiki/SKILL.md` | wiki | LLM Wiki — persistent markdown knowledge base that compounds across sessions |
