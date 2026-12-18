@@ -69,6 +69,7 @@ import {
   teleportListCommand,
   teleportRemoveCommand
 } from './commands/teleport.js';
+import { publishCommand } from './commands/publish.js';
 
 import { getRuntimePackageVersion } from '../lib/version.js';
 import { resolvePluginDirArg } from '../lib/plugin-dir.js';
@@ -1175,6 +1176,19 @@ teleportCmd
   .action(async (path: string, options, command) => {
     const exitCode = await teleportRemoveCommand(path, { ...options, json: command.optsWithGlobals().json });
     if (exitCode !== 0) process.exit(exitCode);
+  });
+
+/**
+ * `omc publish <session-id> --yes` publishes a session as a static Cloudflare Pages site. It needs OMC_PUBLISH=1;
+ * without --yes nothing is sent and the exit code is 2.
+ */
+program
+  .command('publish <session-id>')
+  .description('Publish a session as a static page (needs OMC_PUBLISH=1; --yes confirms it becomes public)')
+  .option('--yes', 'Confirm that the session becomes public')
+  .action(async (sessionId: string, options: { yes?: boolean }) => {
+    // Set the exit code instead of exiting, so the output reaches a pipe in full.
+    process.exitCode = await publishCommand(sessionId, options);
   });
 
 
