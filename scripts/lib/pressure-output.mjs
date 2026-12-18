@@ -1,3 +1,4 @@
+/* global process */
 /**
  * Budget of a tool result by the occupancy of the context window (the pressure stage of the PostToolUse hook, OMC_PRESSURE_OUTPUT=1).
  * The free share of the auto-compaction window, less the input tokens and the tokens this session already accepted, bounds

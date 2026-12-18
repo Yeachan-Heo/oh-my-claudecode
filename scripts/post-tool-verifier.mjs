@@ -1305,7 +1305,8 @@ function pressureStage(composed, data, pressure, stateRoot) {
  * the masked result is cut (see compressResult) after masking. Each part is skipped on its own failure, with a notice and a
  * log row, and the other parts still apply: a failed cut keeps the result as it was. Returns `{ message, updatedToolOutput,
  * rows, savings }`; `rows` are the redaction log rows and `savings` the savings log rows, both written by the caller. A tool in
- * NO_REPLACE keeps its result and gets a notice instead. `stateRoot` is the OMC state root, needed by `on` mode.
+ * NO_REPLACE keeps its result and gets a notice instead. `stateRoot` is the OMC state root, needed by `on` mode. `pressure` is the
+ * window anchor of OMC_PRESSURE_OUTPUT (see pressureStage); without it the result is not cut by pressure.
  */
 export function composeToolOutput(data, message = '', { budgetMs = REDACT_BUDGET_MS, stateRoot = null, pressure = null } = {}) {
   const composed = { message, updatedToolOutput: undefined, rows: [], savings: [] };
