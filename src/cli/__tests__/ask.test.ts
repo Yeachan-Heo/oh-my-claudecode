@@ -1925,7 +1925,7 @@ describe('omc ask copilot', () => {
       );
 
       expect(result.status).toBe(1);
-      expect(result.stderr).toContain('--allow-write');
+      expect(result.stderr).toContain('--read-only is not supported for copilot');
       expect(existsSync(argvPath)).toBe(false);
     } finally {
       rmSync(wd, { recursive: true, force: true });
