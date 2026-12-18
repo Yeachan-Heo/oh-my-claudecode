@@ -565,10 +565,26 @@ export interface TeamCliAccount {
   key: { dir: string };
 }
 
+/** One user-defined CLI provider in `team.customProviders`, keyed by provider name. */
+export interface TeamCustomProviderConfig {
+  /** Bare executable name resolved on PATH. */
+  binary: string;
+  installInstructions?: string;
+  /** Arguments placed before the model, effort and prompt flags. */
+  launchArgs?: string[];
+  modelFlag?: string;
+  effortFlag?: string;
+  promptModeFlag?: string;
+  supportsPromptMode?: boolean;
+  /** `jsonl-last-message`: the last assistant message is read from JSON lines, as the codex parser does. */
+  outputFormat?: 'text' | 'jsonl-last-message';
+}
+
 /** `team` config block in PluginConfig. */
 export interface TeamConfigBlock {
   ops?: TeamOpsConfig;
   accounts?: TeamCliAccount[];
+  customProviders?: Record<string, TeamCustomProviderConfig>;
   roleRouting?: Partial<Record<CanonicalTeamRole, TeamRoleAssignmentSpec>> & {
     orchestrator?: OrchestratorSpec;
   };

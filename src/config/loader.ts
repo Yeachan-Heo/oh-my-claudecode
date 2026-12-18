@@ -25,6 +25,7 @@ import {
 } from "../shared/types.js";
 import { getConfigDir } from "../utils/paths.js";
 import { BUILTIN_AGENT_TYPES } from "../team/providers.js";
+import { validateCustomProviders } from "../team/custom-providers.js";
 import { parseJsonc } from "../utils/jsonc.js";
 import {
   getDefaultTierModels,
@@ -575,6 +576,7 @@ export function validateTeamConfig(config: PluginConfig): void {
     | undefined;
   if (!team || typeof team !== "object") return;
   const accountIds = validateTeamAccounts(team.accounts);
+  validateCustomProviders(team.customProviders);
 
   const ops = team.ops as Record<string, unknown> | undefined;
   if (ops && typeof ops === "object") {
