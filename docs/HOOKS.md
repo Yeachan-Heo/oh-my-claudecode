@@ -179,6 +179,15 @@ Opt-in with `OMC_JEV_HANDOFF=1` (off by default; without it the transcript size 
 - **Subagents** (hook input with `agent_id`) pass at a transcript over the limit.
 - **Counter and journal.** Handoff refusals go through the [denial counter](#denial-counter) under the guard name `handoff`, which is never released. Every event writes one row with `kind: "handoff"` to `denials.jsonl` (`action`: `warning`, `handoff-allowed`, `handoff-refused`, `handoff-subagent`, `handed-over-refused`). The state of a session is `<state root>/state/sessions/<session>/handoff.json`, with the path resolved by the same session path helper as the denial counter state (a session id it does not accept has no handoff state: the `/goal` refusal stays as it is). It holds `handoff_path`, `handoff_hash` and `handoff_before_hash` (the registered write, see Takeover), `last_warning_bytes`, `launcher_attempts` and `launcher_attempt_ts` (the launcher calls let through; whether one started a session is read from the launcher's journal) and `successor_started`. The admission of a launcher call (the read of the state, the check of the gate and the record of the attempt) runs under a lock file beside the state file (`handoff.json.lock`), so parallel launcher calls of one session are let through one at a time; when the lock is not obtained within 0.7 s the launcher call is refused as still in flight, and any other call is judged without it. A launcher call counts as in flight until the full time its launcher can run without writing its journal row has passed: the session counter (10 s), the query of Jev (`OMC_JEV_TIMEOUT_MS`, 10 s more for the resolver to start and finish), the start and the repeat of it without the flags of Jev's choice (120 s each), and a margin of 10 s; only after that (and without a start row) may it be repeated.
 
+### On-request handoff (`scripts/lib/handoff-inject.mjs`)
+
+Opt-in with `OMC_HANDOFF=1` (off by default). The `handoff` skill writes `HANDOFF.md` in the working directory. This is separate from the size-triggered `OMC_JEV_HANDOFF` above, and both share the file name.
+
+- **Marker.** A successful Write or Edit of the handoff file (`post-tool-verifier.mjs`) writes `<state root>/state/handoff-pending.json`: the file path, the `sha256` of its content, the time, the source session, the host process pid (`OMC_SESSION_OWNER_PID`, or the parent process when it is unset) and the boot id.
+- **Injection.** A SessionStart with `source: "clear"` in the same host process injects the file once, when the marker is under 60 minutes old and the file still has the recorded hash. The block is `<handoff-context path="...">`: the full text up to 2500 characters (a longer file keeps its headings and its beginning), or the path with a request to read the file when the full text does not fit the start budget (`OMC_SESSION_START_CONTEXT_BUDGET`). A block is shown in the start context before advisory messages.
+- **Claim.** Once the block is in the final context, the hook appends a takeover line (`TAKEN OVER: <session id> <ISO time>`, using `OMC_JEV_HANDOFF_MARKER`) to the file and sets `claimed_by` in the marker. A second clear injects nothing.
+- **Refusals.** A clear from another host process, a `startup` or `resume` source, or a file that changed after the marker was written does nothing to the marker and the file. A changed file adds one `systemMessage` line.
+
 ### PermissionRequest
 
 Fires when a permission request arises during Bash tool execution.
@@ -222,6 +231,34 @@ With `OMC_TASK_LIST=1`, the status prefix of PreToolUse messages (`[N active, M 
 | `OMC_TASK_LIST_LOG_DIR` | `<state root>/state/task-list` | Log directory override for the lists and the two log files. Unset, the hooks put it under the state root of the project of the call (the root the other session state uses, so `OMC_STATE_DIR`, worktrees and a workspace marker apply); `<home>/.omc` only where that root is the home directory. |
 
 Setting `OMC_SKIP_HOOKS=task-list` (or `DISABLE_OMC=1`) turns the list saving off. In the two MCP servers the tool can be hidden with `OMC_DISABLE_TOOLS=task-list`; the exported `allCustomTools` aggregate is not filtered by that variable.
+
+#### Model Overlay (`scripts/model-overlay.mjs`)
+
+Set `OMC_MODEL_OVERLAY=1` to enable the model-specific behavior overlay (default: off). The overlay text comes from `templates/model-overlays/` (index in `index.json`): a `<model-overlay name="...">` block is added at SessionStart for the session model, on `startup`, `compact` and `clear`, and skipped on `resume` when the session already carries the same overlay. Subagents get the overlay for their role; the model is taken from the recent `Agent` call, or from the agent's frontmatter alias when no fresh call is recorded.
+
+A file with the same name in `~/.omc/model-overlays/` replaces the shipped text.
+
+The `PostModelSwitch` hook is not in `hooks/hooks.json`. It needs host version 2.1.251 or later. To use it, add this to the user-level `settings.json` (replace `<plugin-root>` with the absolute path of the installed plugin):
+
+```json
+{
+  "hooks": {
+    "PostModelSwitch": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"<plugin-root>/scripts/run.cjs\" \"<plugin-root>/scripts/model-overlay.mjs\"",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+Without this registration the overlay still applies from SessionStart, and a model change takes effect at the next SessionStart.
 
 ### InstructionsLoaded
 
@@ -526,6 +563,18 @@ Opt-in guard for the planner agent. With `OMC_PLANNER_WRITE_GUARD=1`, a `Write`,
 The denial text names the plans directory and asks for a Markdown file there. The guard does not depend on the other pre-tool switches. With `OMC_JEV_DENIAL_COUNTER=1` the refusal also goes through the [denial counter](#denial-counter) under the guard name `plan-write-guard`.
 
 Limits, all by design. The plans directory is always `<cwd>/.omc/plans/`. The planner agent definition asks for drafts under `.omc/drafts/`, and a plan under a centralized state directory (`OMC_STATE_DIR`) is also written elsewhere; both are denied while the guard is on. When the working directory is a subdirectory of the project, a plan written to the project root's `.omc/plans/` is denied. The guard covers only the four write tools: the planner can still write any file through a `Bash` command, and `agents/planner.md` does not disallow `Bash`. The extension match is exact and case-sensitive (`x.MD` is denied, also as the target of a link). Hard links are not detected, and a change of the filesystem between the check and the write is not covered. `agent_type` must match the list exactly; a user-defined agent has no `oh-my-claudecode:` prefix, so it is guarded only when its exact name is in `OMC_PLANNER_WRITE_GUARD_TYPES`.
+
+#### Generated File Guard (`pre-tool-enforcer.mjs`)
+
+Opt-in guard against editing generated files by hand. With `OMC_GENERATED_FILE_GUARD=1`, a `Write`, `Edit`, `MultiEdit` or `NotebookEdit` call is denied when its target is a generated file. The target is the first non-blank path field of the call (`file_path`, `filePath`, `notebook_path`, `path` or `file`), resolved against the call's `cwd`. A file is generated when its name matches a known generator output (for example `*.pb.go`, `*_pb2.py`, `*.g.dart`, `zz_generated*.go`), or when a comment in its leading header carries a generator marker such as `DO NOT EDIT`, `@generated` or `auto-generated`. The header is the comment lines before the first code line, within the first 1024 bytes and 40 lines; a shebang line does not end it. A marker on a later line, or after code, does not count. A file that is missing or cannot be read is not refused.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `OMC_GENERATED_FILE_GUARD` | (unset) | Only `1` enables the guard. Any other value leaves it off. |
+
+The denial text names the file and the marker that matched, and asks for the change in the generator's source. The guard does not depend on the other pre-tool switches. With `OMC_JEV_DENIAL_COUNTER=1` the refusal also goes through the [denial counter](#denial-counter) under the guard name `generated-file`.
+
+Limits, by design. The guard covers only the four write tools: a write through a `Bash` command (for example `sed -i` or a redirect) is not checked.
 
 #### Team Runtime Variables
 
