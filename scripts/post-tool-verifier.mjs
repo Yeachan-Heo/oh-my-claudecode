@@ -15,7 +15,8 @@ import { fileURLToPath, pathToFileURL } from 'url';
 import { getClaudeConfigDir } from './lib/config-dir.mjs';
 import { choiceOf, scoreOf } from './lib/jev-answers.mjs';
 import { encodeProjectPath } from './lib/encode-project-path.mjs';
-import { resolveOmcStateRoot } from './lib/state-root.mjs';
+import { resolveOmcStateRoot, resolveSessionStatePathsForHook } from './lib/state-root.mjs';
+import { recordTddFields, tddFieldsOfWrite, TDD_STATE_FILE, TDD_STATE_NAME, tddGuardMode } from './lib/tdd-guard.mjs';
 import { readStdin } from './lib/stdin.mjs';
 import { resolveContextPercent } from './lib/context-usage.mjs';
 import { BOUNDED_GIT_TIMEOUT_MS } from './lib/bounded-git-timeout.mjs';
@@ -1284,6 +1285,17 @@ async function main() {
       if (isConsensusPlanningSkillInvocation(skillName, toolInput)) {
         deactivateRalplanState(directory, sessionId);
       }
+    }
+
+    // Opt-in TDD guard (OMC_TDD_GUARD): a successful write of a test file is recorded for the PreToolUse guard.
+    if (tddGuardMode(process.env) !== null && (toolName === 'Write' || toolName === 'Edit') && !structuredWriteFailure) {
+      try {
+        const fields = tddFieldsOfWrite(data, directory);
+        if (fields.length > 0) {
+          const { writePath } = await resolveSessionStatePathsForHook(directory, TDD_STATE_NAME, data.session_id || data.sessionId || undefined, { fileName: TDD_STATE_FILE });
+          recordTddFields(writePath, fields);
+        }
+      } catch { /* never breaks the hook */ }
     }
 
     // Generate contextual message
