@@ -7,6 +7,7 @@ import fsp from 'fs/promises';
 import path from 'path';
 import os from 'os';
 import { ingestKnowledge } from '../ingest.js';
+import { parseRelationSchema, readOntologyRelationTypes, readRelationSchema } from '../relations.js';
 import { parseFrontmatter, readPage, serializePage, writePage } from '../storage.js';
 import { WIKI_SCHEMA_VERSION, type WikiPage, type WikiRelation } from '../types.js';
 
@@ -148,5 +149,97 @@ describe('wiki page writes keep graph fields and unknown keys', () => {
       { rel: 'CONTRIBUTED_TO', to: 'billing.md', source: 'raw/retry.md', evidence: 'Alice wrote it' },
     ]);
     expect(page?.frontmatter.extra).toEqual(['foo: bar']);
+  });
+});
+
+describe('SCHEMA.md Relations section (sub-step b)', () => {
+  const SCHEMA = [
+    '# Wiki Schema',
+    '',
+    '## Relations',
+    '<!-- Graph mode. -->',
+    'Competency questions:',
+    '- Which engineers contributed to services?',
+    '',
+    '| Relation | From (tag) | To (tag) | Notes |',
+    '|---|---|---|---|',
+    '| CONTRIBUTED_TO | person | service | |',
+    '| AFFECTED | incident | service | attrs: severity |',
+    '| RELATED_TO | person | person | |',
+    '| owns | person | service | |',
+    '',
+    'Candidate relations:',
+    '- MENTORS',
+    '',
+    '## Taxonomy',
+    '',
+    '| Relation | From | To |',
+    '|---|---|---|',
+    '| NOT_THIS | a | b |',
+    '',
+  ].join('\n');
+
+  it('keeps only uppercase table rows other than RELATED_TO, with domain and range tags', () => {
+    const schema = parseRelationSchema(SCHEMA);
+
+    expect(schema?.relations).toEqual([
+      { rel: 'CONTRIBUTED_TO', from: 'person', to: 'service', notes: '' },
+      { rel: 'AFFECTED', from: 'incident', to: 'service', notes: 'attrs: severity' },
+    ]);
+  });
+
+  it('reads competency questions and candidates without turning candidates into relations', () => {
+    const schema = parseRelationSchema(SCHEMA);
+
+    expect(schema?.competencyQuestions).toEqual(['Which engineers contributed to services?']);
+    expect(schema?.candidates).toEqual(['MENTORS']);
+    expect(schema?.relations.map(r => r.rel)).not.toContain('MENTORS');
+  });
+
+  it('returns null when the file has no Relations section', () => {
+    expect(parseRelationSchema('# Wiki Schema\n\n## Taxonomy\n\n| Relation |\n|---|\n| X |\n')).toBeNull();
+  });
+
+  describe('files on disk', () => {
+    let tempDir: string;
+    let previousHome: string | undefined;
+    let previousUserProfile: string | undefined;
+
+    beforeEach(async () => {
+      tempDir = await fsp.mkdtemp(path.join(os.homedir(), 'wiki-graph-schema-'));
+      previousHome = process.env.HOME;
+      previousUserProfile = process.env.USERPROFILE;
+      process.env.HOME = tempDir;
+      process.env.USERPROFILE = tempDir;
+    });
+
+    afterEach(async () => {
+      await fsp.rm(tempDir, { recursive: true, force: true });
+      if (previousHome === undefined) delete process.env.HOME;
+      else process.env.HOME = previousHome;
+      if (previousUserProfile === undefined) delete process.env.USERPROFILE;
+      else process.env.USERPROFILE = previousUserProfile;
+    });
+
+    it('reads .omc/wiki/SCHEMA.md and reports no schema when the file is missing', async () => {
+      expect(readRelationSchema(tempDir)).toBeNull();
+
+      await fsp.mkdir(path.join(tempDir, '.omc', 'wiki'), { recursive: true });
+      await fsp.writeFile(path.join(tempDir, '.omc', 'wiki', 'SCHEMA.md'), SCHEMA);
+
+      expect(readRelationSchema(tempDir)?.relations.map(r => r.rel)).toEqual(['CONTRIBUTED_TO', 'AFFECTED']);
+    });
+
+    it('reads relation_types from ontology.json when it exists, and nothing otherwise', async () => {
+      expect(readOntologyRelationTypes(tempDir)).toBeNull();
+
+      await fsp.mkdir(path.join(tempDir, '.omc', 'wiki'), { recursive: true });
+      await fsp.writeFile(
+        path.join(tempDir, '.omc', 'wiki', 'ontology.json'),
+        JSON.stringify({ relation_types: ['OWNS'] }),
+      );
+
+      expect(readOntologyRelationTypes(tempDir)).toEqual(['OWNS']);
+    });
   });
 });
