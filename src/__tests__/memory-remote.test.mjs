@@ -1,5 +1,5 @@
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -83,6 +83,22 @@ function bashPayload(cwd, sessionId, toolUseId, command) {
     session_id: sessionId, cwd, tool_name: 'Bash', tool_use_id: toolUseId,
     tool_input: { command }, tool_response: { stdout: 'ok', exit_code: 0 },
   };
+}
+
+// Everything the hook left under the project's state root, for a failure message.
+function stateDump(cwd) {
+  const root = bridge.remoteSpoolPath(cwd).replace(/[\\/]state[\\/]memory-remote[\\/]spool\.jsonl$/, '');
+  const files = [];
+  const walk = (dir) => {
+    if (!existsSync(dir)) return;
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const full = join(dir, entry.name);
+      if (entry.isDirectory()) walk(full);
+      else files.push(full);
+    }
+  };
+  walk(root);
+  return `root=${root} files=${JSON.stringify(files)}`;
 }
 
 function spoolLines(cwd) {
@@ -181,7 +197,7 @@ describe('remote event spool (OMC_MEMORY_REMOTE_INGEST=1)', () => {
       ingestEnv(server.url),
     );
     expect(hook.status).toBe(0);
-    expect(server.requests.length, `hook stderr: ${hook.stderr}`).toBe(1);
+    expect(server.requests.length, `hook stderr: ${hook.stderr} stdout: ${hook.stdout} ${stateDump(cwd)}`).toBe(1);
     const post = server.requests[0];
     expect(post.method).toBe('POST');
     expect(post.url).toBe('/api/hooks/ingest');
