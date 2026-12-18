@@ -89,7 +89,8 @@ describe('Kiro through the gateway', () => {
     const model = { id: 'auto', wireApi: 'kiro' };
     const profilesFile = join(dir, 'providers.json');
     writeFileSync(profilesFile, JSON.stringify({ defaultProfile: 'kiro', profiles: { kiro: { baseUrl: upstreamUrl, apiKey: { file: keyFile }, models: { opus: model, sonnet: model, haiku: model, default: 'sonnet' } } } }), { mode: 0o600 });
-    const started = await runProxy(['start', '--profiles-file', profilesFile, '--profile', 'kiro', '--state-dir', stateDir, '--port', '0', '--client-token', 'none', '--idle-timeout', '120', '--retry-base-delay-ms', '5', '--retry-max-delay-ms', '20'], { OMC_KIRO: '1' });
+    // A profile without a pool is read by the server from OMC_PROVIDER_PROFILES_FILE (the server env), as the launcher does.
+    const started = await runProxy(['start', '--profile', 'kiro', '--state-dir', stateDir, '--port', '0', '--client-token', 'none', '--idle-timeout', '120', '--retry-base-delay-ms', '5', '--retry-max-delay-ms', '20'], { OMC_KIRO: '1', OMC_PROVIDER_PROFILES_FILE: profilesFile });
     expect(started.code, started.err).toBe(0);
   });
 
