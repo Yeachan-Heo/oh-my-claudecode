@@ -2,7 +2,7 @@
  * Shared types for Oh-My-ClaudeCode
  */
 
-import type { BuiltinAgentType } from "../team/providers.js";
+import type { BuiltinAgentType, CustomProviderName } from "../team/providers.js";
 
 export type ModelType = "sonnet" | "opus" | "haiku" | "fable" | "inherit";
 
@@ -20,13 +20,7 @@ export interface AgentConfig {
 
 export type AutopilotExecutionBackend = "team" | "solo";
 export type AutopilotPlanningMode = "ralplan" | "direct" | false;
-export type AutopilotTeamAgentType =
-  | "claude"
-  | "codex"
-  | "gemini"
-  | "grok"
-  | "cursor"
-  | "antigravity";
+export type AutopilotTeamAgentType = TeamRoleProvider;
 
 /** Built-in stages admitted by version 1 named autopilot workflows. */
 export type AutopilotWorkflowStage = "ralplan" | "execution" | "ralph" | "qa";
@@ -488,7 +482,7 @@ export const CANONICAL_TEAM_ROLES = [
 export type CanonicalTeamRole = typeof CANONICAL_TEAM_ROLES[number];
 
 /** Provider for /team role routing. */
-export type TeamRoleProvider = BuiltinAgentType;
+export type TeamRoleProvider = BuiltinAgentType | CustomProviderName;
 
 /** Tier name accepted in role-assignment `model` field. */
 export type TeamRoleTier = 'HIGH' | 'MEDIUM' | 'LOW';
@@ -554,7 +548,7 @@ export interface TeamOpsConfig {
 }
 
 /** Environment variable that points a CLI provider at its home directory, per provider. Only these providers accept a role `account`. */
-export const CLI_HOME_VARIABLE_BY_PROVIDER: Partial<Record<TeamRoleProvider, string>> = {
+export const CLI_HOME_VARIABLE_BY_PROVIDER: Partial<Record<BuiltinAgentType, string>> = {
   codex: 'CODEX_HOME',
 };
 

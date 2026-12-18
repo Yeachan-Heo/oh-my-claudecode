@@ -6,7 +6,9 @@
  */
 
 import type { TeamCustomProviderConfig } from '../shared/types.js';
-import { isBuiltinAgentType } from './providers.js';
+import type { CliAgentContract } from './model-contract.js';
+import { parseCodexJsonlOutput } from './cli-output-parsers.js';
+import { isBuiltinAgentType, setCustomProviderNames, type CustomProviderName } from './providers.js';
 
 const CUSTOM_PROVIDER_NAME = /^[a-z][a-z0-9-]{0,30}$/;
 const BARE_BINARY_NAME = /^[A-Za-z0-9._-]+$/;
@@ -89,6 +91,54 @@ function validateEntry(name: string, raw: unknown): TeamCustomProviderConfig {
   }
 
   return entry;
+}
+
+const contracts = new Map<string, CliAgentContract>();
+const effortProviders = new Set<string>();
+
+function buildCustomProviderContract(name: string, entry: TeamCustomProviderConfig): CliAgentContract {
+  const launchArgs = [...(entry.launchArgs ?? [])];
+  return {
+    agentType: name as CustomProviderName,
+    binary: entry.binary,
+    installInstructions: entry.installInstructions
+      ?? `Install the ${name} CLI so that "${entry.binary}" is on PATH (team.customProviders.${name}).`,
+    supportsPromptMode: entry.supportsPromptMode ?? false,
+    promptModeFlag: entry.promptModeFlag,
+    buildLaunchArgs(model?: string, reasoningEffort?: string, extraFlags: string[] = []): string[] {
+      const args = [...launchArgs];
+      if (model && entry.modelFlag) args.push(entry.modelFlag, model);
+      if (reasoningEffort && entry.effortFlag) args.push(entry.effortFlag, reasoningEffort);
+      return [...args, ...extraFlags];
+    },
+    parseOutput: entry.outputFormat === 'jsonl-last-message'
+      ? parseCodexJsonlOutput
+      : (rawOutput: string) => rawOutput.trim(),
+  };
+}
+
+/**
+ * Replace the registry with validated entries. Each entry becomes a contract
+ * that `getContract` resolves and that the provider names in routing accept.
+ */
+export function installCustomProviders(entries: Record<string, TeamCustomProviderConfig>): void {
+  contracts.clear();
+  effortProviders.clear();
+  for (const [name, entry] of Object.entries(entries)) {
+    contracts.set(name, buildCustomProviderContract(name, entry));
+    if (entry.effortFlag !== undefined) effortProviders.add(name);
+  }
+  setCustomProviderNames([...contracts.keys()]);
+}
+
+/** Contract of a registered custom provider, or undefined for any other name. */
+export function getCustomProviderContract(name: string): CliAgentContract | undefined {
+  return contracts.get(name);
+}
+
+/** True when the registered custom provider names its effort flag, so it takes a reasoning effort. */
+export function customProviderAcceptsEffort(name: string): boolean {
+  return effortProviders.has(name);
 }
 
 /**

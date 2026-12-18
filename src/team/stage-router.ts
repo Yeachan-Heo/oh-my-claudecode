@@ -22,6 +22,7 @@ import type {
   TeamRoleTier,
 } from '../shared/types.js';
 import { CANONICAL_TEAM_ROLES, CLI_HOME_VARIABLE_BY_PROVIDER } from '../shared/types.js';
+import { isBuiltinAgentType } from './providers.js';
 import { normalizeDelegationRole } from '../features/delegation-routing/types.js';
 import {
   BUILTIN_EXTERNAL_MODEL_DEFAULTS,
@@ -210,7 +211,7 @@ export function cliHomeEnv(home: CliHome | undefined): Record<string, string> {
 
 // The CLI home of the account that a role names. loadConfig validates the same rules; this guards a config built in code.
 function cliHomeOf(role: string, provider: TeamRoleProvider, account: string, cfg: PluginConfig): CliHome {
-  const variable = CLI_HOME_VARIABLE_BY_PROVIDER[provider];
+  const variable = isBuiltinAgentType(provider) ? CLI_HOME_VARIABLE_BY_PROVIDER[provider] : undefined;
   if (variable === undefined) {
     throw new Error(`[OMC] team.roleRouting.${role}.account: provider "${provider}" has no CLI home variable`);
   }

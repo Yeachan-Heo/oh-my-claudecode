@@ -6,9 +6,11 @@ import { isBedrock, isVertexAI, isProviderSpecificModelId } from '../config/mode
 import { isExternalLLMDisabled } from '../lib/security-config.js';
 import type { WorkerLaunchDescriptor } from './types.js';
 import type { ExternalModelsDefaults } from '../shared/types.js';
-import type { BuiltinAgentType } from './providers.js';
+import { isBuiltinAgentType, type BuiltinAgentType, type CustomProviderName } from './providers.js';
+import { getCustomProviderContract } from './custom-providers.js';
+import { parseCodexJsonlOutput } from './cli-output-parsers.js';
 
-export type CliAgentType = BuiltinAgentType;
+export type CliAgentType = BuiltinAgentType | CustomProviderName;
 
 export interface CliAgentContract {
   agentType: CliAgentType;
@@ -203,7 +205,7 @@ export function shouldUseClaudeBareMode(env: NodeJS.ProcessEnv = process.env): b
   return typeof env.ANTHROPIC_API_KEY === 'string' && env.ANTHROPIC_API_KEY.trim().length > 0;
 }
 
-const CONTRACTS: Record<CliAgentType, CliAgentContract> = {
+const CONTRACTS: Record<BuiltinAgentType, CliAgentContract> = {
   claude: {
     agentType: 'claude',
     binary: 'claude',
@@ -246,24 +248,8 @@ const CONTRACTS: Record<CliAgentType, CliAgentContract> = {
       }
       return [...args, ...extraFlags];
     },
-    parseOutput(rawOutput: string): string {
-      // Codex outputs JSONL — extract the last assistant message
-      const lines = rawOutput.trim().split('\n').filter(Boolean);
-      for (let i = lines.length - 1; i >= 0; i--) {
-        try {
-          const parsed = JSON.parse(lines[i]);
-          if (parsed.type === 'message' && parsed.role === 'assistant') {
-            return parsed.content ?? rawOutput;
-          }
-          if (parsed.type === 'result' || parsed.output) {
-            return parsed.output ?? parsed.result ?? rawOutput;
-          }
-        } catch {
-          // not JSON, skip
-        }
-      }
-      return rawOutput.trim();
-    },
+    // Codex outputs JSONL — extract the last assistant message
+    parseOutput: parseCodexJsonlOutput,
   },
   gemini: {
     agentType: 'gemini',
@@ -349,8 +335,13 @@ const CONTRACTS: Record<CliAgentType, CliAgentContract> = {
   },
 };
 
+/** Contract of a built-in provider or of a registered custom provider; undefined for any other name. */
+function contractFor(agentType: CliAgentType): CliAgentContract | undefined {
+  return isBuiltinAgentType(agentType) ? CONTRACTS[agentType] : getCustomProviderContract(agentType);
+}
+
 export function getContract(agentType: CliAgentType): CliAgentContract {
-  const contract = CONTRACTS[agentType];
+  const contract = contractFor(agentType);
   if (!contract) {
     throw new Error(`Unknown agent type: ${agentType}. Supported: ${Object.keys(CONTRACTS).join(', ')}`);
   }
@@ -365,7 +356,11 @@ export function getContract(agentType: CliAgentType): CliAgentContract {
 
 /** Return the provider's executable name without applying runtime policy gates. */
 export function getCliBinaryName(agentType: CliAgentType): string {
-  return CONTRACTS[agentType].binary;
+  const contract = contractFor(agentType);
+  if (!contract) {
+    throw new Error(`Unknown agent type: ${agentType}`);
+  }
+  return contract.binary;
 }
 
 function validateBinaryRef(binary: string): void {
@@ -657,7 +652,9 @@ export function resolveDefaultWorkerModel(
   defaults?: ExternalModelsDefaults,
 ): string | undefined {
   if (agentType === 'claude') return resolveClaudeWorkerModel(env);
-  const providerConfigKeys: Record<Exclude<CliAgentType, 'claude'>, keyof ExternalModelsDefaults> = {
+  // A custom provider has no configured default model; its model comes from the role routing.
+  if (!isBuiltinAgentType(agentType)) return undefined;
+  const providerConfigKeys: Record<Exclude<BuiltinAgentType, 'claude'>, keyof ExternalModelsDefaults> = {
     codex: 'codexModel',
     gemini: 'geminiModel',
     antigravity: 'antigravityModel',

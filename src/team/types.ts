@@ -7,6 +7,7 @@
  */
 
 import type { TeamTaskStatus } from './contracts.js';
+import type { CliAgentType } from './model-contract.js';
 import type { TeamPhase } from './phase-controller.js';
 import type { TeamLeaderNextAction } from './leader-nudge-guidance.js';
 import type { CanonicalTeamRole, CliHome, ExternalModelsDefaults, RoleAssignment } from '../shared/types.js';
@@ -317,7 +318,7 @@ export interface TeamRecoveryAttempt {
 
 export interface WorkerLaunchDescriptor {
   schema_version: 1;
-  provider: 'claude' | 'codex' | 'gemini' | 'cursor' | 'grok' | 'antigravity';
+  provider: CliAgentType;
   model: string | null;
   binary: string;
   args: string[];
