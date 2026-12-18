@@ -26,13 +26,14 @@ async function runVoice(args: string[]): Promise<void> {
 
 describe("omc voice listen", () => {
   let dir: string;
-  const names = ["OMC_HOME", "OMC_VOICE_REC_CMD", "OMC_VOICE_STT_CMD", "PATH", "TMUX_PANE"] as const;
+  const names = ["CLAUDE_CONFIG_DIR", "OMC_HOME", "OMC_VOICE_REC_CMD", "OMC_VOICE_STT_CMD", "PATH", "TMUX_PANE"] as const;
   const saved: Record<string, string | undefined> = {};
 
   beforeEach(() => {
     dir = mkdtempSync(join(tmpdir(), "omc-voice-listen-"));
     for (const name of names) saved[name] = process.env[name];
     process.env.OMC_HOME = join(dir, "omc-home");
+    process.env.CLAUDE_CONFIG_DIR = join(dir, "claude");
     process.env.PATH = `${dir}:${saved.PATH ?? ""}`;
     process.env.TMUX_PANE = "%7";
     process.exitCode = undefined;
