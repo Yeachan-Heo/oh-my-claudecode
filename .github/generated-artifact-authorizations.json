@@ -4,6 +4,74 @@
   "owner": "Yeachan-Heo",
   "authorizations": [
     {
+      "pullNumber": 5612,
+      "targetRef": "dev",
+      "mergeBaseSha": "e87c62ed2352108d193ee8d426f6b0890113af60",
+      "headSha": "59df21ae97195eec12db14809dc5d533e4188584",
+      "owner": "Yeachan-Heo",
+      "expiresAt": "2026-12-31T23:59:59.999Z",
+      "generatedDelta": {
+        "count": 9,
+        "sha256": "93ed9f098c65b0195219a0ccf5f933a4e9583263ecd32d4e2119988d8aa0bc6a"
+      },
+      "generatedFiles": [
+        {
+          "status": "modified",
+          "filename": "bridge/claude-md-coordinator.cjs",
+          "sha": "8577058867594e613c851c880aaf9623e699ccf4",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "bridge/cli.cjs",
+          "sha": "562315bc632414b8890a5f1920812cbd2adb35cc",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/hooks/directory-readme-injector/index.js",
+          "sha": "dc3cc10791f41da3adad79de72215e512a2f9ade",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/hooks/registry/types.d.ts",
+          "sha": "412dd0f8ee1b80c9fc3c8605d551538d1f08bab3",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/hooks/registry/types.js",
+          "sha": "12a8dca54294f82cb1cad3235c304b087c523d06",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/hooks/rules-injector/index.d.ts",
+          "sha": "850d06c8400636ca3356bd856103731797cc27dc",
+          "previousFilename": null
+        },
+        {
+          "status": "modified",
+          "filename": "dist/hooks/rules-injector/index.js",
+          "sha": "5668a7d45e7cfc03439fc59f19bcb277c6ce757a",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/hooks/rules-injector/instructions-loaded.d.ts",
+          "sha": "92b5cbcd2b96df4c577298093cc01a005a7d5706",
+          "previousFilename": null
+        },
+        {
+          "status": "added",
+          "filename": "dist/hooks/rules-injector/instructions-loaded.js",
+          "sha": "a3427bf0f9e09e03bc1a1b8612e023deb240f60d",
+          "previousFilename": null
+        }
+      ]
+    },
+    {
       "pullNumber": 5142,
       "targetRef": "main",
       "mergeBaseSha": "074d348979836693321c72fc0ff99cdc0a895289",
