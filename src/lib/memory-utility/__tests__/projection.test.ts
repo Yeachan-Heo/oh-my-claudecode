@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { execFileSync } from 'child_process';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
@@ -11,6 +12,8 @@ describe('memory utility projection file', () => {
 
   beforeEach(() => {
     root = mkdtempSync(join(tmpdir(), 'utility-projection-'));
+    // A git root keeps the state under the root itself; a non-git root would share $HOME/.omc.
+    execFileSync('git', ['init', '-q'], { cwd: root });
   });
 
   afterEach(() => {

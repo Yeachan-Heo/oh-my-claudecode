@@ -12,8 +12,10 @@ const TEST_COMMAND = 'npm test';
 const WIKI_QUERY = 'mcp__plugin_oh-my-claudecode_t__wiki_query';
 const tempDirs: string[] = [];
 
+// A git root keeps the OMC state under the root itself (a non-git root shares $HOME/.omc).
 function tempDir(prefix: string): string {
   const dir = mkdtempSync(join(tmpdir(), prefix));
+  execFileSync('git', ['init', '-q'], { cwd: dir });
   tempDirs.push(dir);
   return dir;
 }
