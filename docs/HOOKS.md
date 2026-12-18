@@ -623,6 +623,9 @@ Manages permanent project-level memory.
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `OMC_PROJECT_MEMORY_FRAME` | (unset) | `1` or `true` adds the `[REFERENCE ONLY]` frame to the memory summary. Any other value leaves it unchanged. |
+| `OMC_START_STABLE_FIRST` | (unset) | `1` or `true` prints the start-context sections whose hash held for the last five runs before the others. It orders the sections the budget already selected, so the set of sections is the same either way. |
+
+Every SessionStart run that prints context appends one line to `<state>/state/start-fingerprints.jsonl`: for each section, its marker (the first line when it is a bracketed heading or an opening tag), its byte count, its sha256 and its position. No section text is written, and the last 50 runs are kept. `omc doctor cache [--json] [--runs n] [--sessions n]` reads the file and reports which sections change between runs, and the share of the first turn of recent sessions that is read from the prompt cache.
 
 Two types of data are stored in project-memory:
 

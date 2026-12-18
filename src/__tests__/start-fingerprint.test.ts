@@ -70,11 +70,16 @@ function threeRuns(): void {
   runStart();
 }
 
-async function doctorReport(): Promise<Record<string, any>> {
+interface DoctorOutput {
+  sections: Array<{ marker: string; changed: number; windowRuns: number }>;
+  firstTurns: Array<{ session: string; share: number | null }>;
+}
+
+async function doctorReport(): Promise<DoctorOutput> {
   const log = vi.spyOn(console, 'log').mockImplementation(() => {});
   try {
     expect(await doctorCacheCommand({ json: true }, project)).toBe(0);
-    return JSON.parse(String(log.mock.calls.at(-1)?.[0])) as Record<string, any>;
+    return JSON.parse(String(log.mock.calls.at(-1)?.[0])) as DoctorOutput;
   } finally {
     log.mockRestore();
   }
@@ -156,7 +161,7 @@ describe('omc doctor cache: report', () => {
   it('shows the section that changed as variable in 1 of 3 runs and the others as stable', async () => {
     threeRuns();
     const report = await doctorReport();
-    const variable = (report.sections as Array<{ changed: number; windowRuns: number }>).filter((section) => section.changed > 0);
+    const variable = report.sections.filter((section) => section.changed > 0);
     expect(variable).toHaveLength(1);
     expect(variable[0].changed).toBe(1);
     expect(variable[0].windowRuns).toBe(3);
@@ -173,7 +178,7 @@ describe('omc doctor cache: report', () => {
     writeFileSync(join(dir, 'aaaaaaaa-0000-4000-8000-000000000002.jsonl'), `${JSON.stringify(assistantRow('m3', 0, 10000))}\n`);
 
     const report = await doctorReport();
-    const byId = new Map((report.firstTurns as Array<{ session: string; share: number | null }>).map((turn) => [turn.session, turn]));
+    const byId = new Map(report.firstTurns.map((turn) => [turn.session, turn]));
     expect(byId.get('aaaaaaaa-0000-4000-8000-000000000001')?.share).toBeCloseTo(0.9, 6);
     expect(byId.get('aaaaaaaa-0000-4000-8000-000000000002')?.share).toBe(0);
   });

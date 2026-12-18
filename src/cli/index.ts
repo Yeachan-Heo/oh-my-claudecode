@@ -50,6 +50,7 @@ import { doctorConflictsCommand } from './commands/doctor-conflicts.js';
 import { ralphCommand } from './commands/ralph.js';
 import { doctorTeamRoutingCommand } from './commands/doctor-team-routing.js';
 import { doctorJevCommand } from './commands/doctor-jev.js';
+import { doctorCacheCommand } from './commands/doctor-cache.js';
 import { jevStatusCommand } from './commands/jev-status.js';
 import { capabilitiesCheckCommand, capabilitiesLockCommand } from './commands/capabilities.js';
 import { sessionSearchCommand } from './commands/session-search.js';
@@ -1446,6 +1447,25 @@ Examples:
   $ omc doctor jev --json                       Output the checks as JSON`)
   .action(async (_options, command) => {
     const exitCode = await doctorJevCommand({ json: command.optsWithGlobals().json ?? false });
+    process.exit(exitCode);
+  });
+
+doctorCmd
+  .command('cache')
+  .description('Start context fingerprint: which sections change between runs, and the first-turn prompt cache read share')
+  .option('--json', 'Output as JSON')
+  .option('--runs <n>', 'How many of the last start runs to cover', '10')
+  .option('--sessions <n>', 'How many of the last sessions of this project to cover', '10')
+  .addHelpText('after', `
+Examples:
+  $ omc doctor cache                            Show the section table and the first-turn cache share
+  $ omc doctor cache --runs 20 --json          Cover 20 start runs, output as JSON`)
+  .action(async (options, command) => {
+    const exitCode = await doctorCacheCommand({
+      json: command.optsWithGlobals().json ?? false,
+      runs: Number(options.runs),
+      sessions: Number(options.sessions),
+    });
     process.exit(exitCode);
   });
 
