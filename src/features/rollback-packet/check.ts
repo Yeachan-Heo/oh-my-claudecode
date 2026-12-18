@@ -1,7 +1,7 @@
 /**
  * Checks of a rollback_packet_v0 document. Returns findings; an empty array means the packet passes.
  *
- * Text fields are read by the public/private text owner (E06-03): a finding names a category and a reason,
+ * Text fields are read by the public/private text owner (scripts/lib/public-safe-text.mjs): a finding names a category and a reason,
  * never the matched text.
  */
 
