@@ -8,6 +8,7 @@ import { join } from 'path';
 import process from 'process';
 import { resolveOmcStateRoot } from './lib/state-root.mjs';
 import { PROVIDER_BINARIES, buildProviderArgs } from './lib/provider-args.mjs';
+import { readOnlyRestrictArgs } from './lib/restricted-surface.mjs';
 
 hardenWindowsExeSearch();
 
@@ -309,7 +310,12 @@ async function main() {
         promptFile = `"${promptFile}"`;
       }
     }
-    const providerArgs = buildProviderArgs(provider, prompt, { pipePromptViaStdin, promptFile, readOnly });
+    const providerArgs = buildProviderArgs(provider, prompt, {
+      pipePromptViaStdin,
+      promptFile,
+      readOnly,
+      restrictArgs: readOnly ? readOnlyRestrictArgs(provider) : [],
+    });
     run = spawnSync(binary, providerArgs, {
       encoding: 'utf8',
       maxBuffer: 10 * 1024 * 1024,

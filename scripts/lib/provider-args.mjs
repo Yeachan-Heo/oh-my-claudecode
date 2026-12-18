@@ -25,11 +25,12 @@ export const PROVIDER_BINARIES = {
  * - cursor: `cursor-agent --print --force --trust --sandbox disabled <prompt>`
  * - muse: `muse exec --prompt-file <file> --approval-mode never --user-input-auto-resolve`
  *   (headless; preserves Muse's configured sandbox behavior)
+ * `restrictArgs` (from scripts/lib/restricted-surface.mjs) is added to the read-only codex and claude arguments only.
  */
-export function buildProviderArgs(provider, prompt, { pipePromptViaStdin = false, promptFile, readOnly = false } = {}) {
+export function buildProviderArgs(provider, prompt, { pipePromptViaStdin = false, promptFile, readOnly = false, restrictArgs = [] } = {}) {
   if (provider === 'codex') {
     if (readOnly) {
-      return ['exec', '--sandbox', 'read-only', pipePromptViaStdin ? '-' : prompt];
+      return ['exec', '--sandbox', 'read-only', ...restrictArgs, pipePromptViaStdin ? '-' : prompt];
     }
     return ['exec', '--dangerously-bypass-approvals-and-sandbox', pipePromptViaStdin ? '-' : prompt];
   }
@@ -62,7 +63,7 @@ export function buildProviderArgs(provider, prompt, { pipePromptViaStdin = false
   if (readOnly) {
     // Plan permission mode plus read-only tools. `--tools` is variadic, so the
     // prompt must come before it or the prompt would be parsed as a tool name.
-    const readOnlyArgs = ['--permission-mode', 'plan', '--tools', 'Read,Grep,Glob'];
+    const readOnlyArgs = ['--permission-mode', 'plan', '--tools', 'Read,Grep,Glob', ...restrictArgs];
     return pipePromptViaStdin ? ['-p', ...readOnlyArgs] : ['-p', prompt, ...readOnlyArgs];
   }
   return pipePromptViaStdin ? ['-p'] : ['-p', prompt];

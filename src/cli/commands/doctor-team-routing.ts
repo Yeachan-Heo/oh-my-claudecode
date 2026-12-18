@@ -5,6 +5,7 @@ import { loadConfig } from '../../config/loader.js';
 import { probeTeamCli } from '../../team/cli-detection.js';
 import { getCliBinaryName } from '../../team/model-contract.js';
 import { parseWorkerPermissionSwitch, type WorkerPermissionSwitch } from '../../team/worker-permissions.js';
+import { codexHomeDir, codexMcpServerNames, restrictedSurfaceEnabled } from '../../../scripts/lib/restricted-surface.mjs';
 import type { TeamRoleProvider } from '../../shared/types.js';
 
 interface ProviderProbe {
@@ -35,6 +36,20 @@ export function permissionPostureLines(
   const bypassed = [...providers].filter((provider) => !PROFILE_PROVIDERS.includes(provider)).sort();
   const line = `permissions: ${mode} (${PROFILE_PROVIDERS.join(', ')})${bypassed.length > 0 ? `; bypass: ${bypassed.join(', ')}` : ''}`;
   return mode === 'guarded' ? [line, 'claude guarded: acceptEdits, auto mode not probed'] : [line];
+}
+
+/**
+ * Restricted surface of the read roles: one line with the Codex MCP servers that a read-only run switches off. Empty
+ * when OMC_RESTRICTED_SURFACE=0. An unreadable Codex config is reported, not thrown.
+ */
+export function readRoleLines(env: NodeJS.ProcessEnv = process.env, cwd: string = process.cwd()): string[] {
+  if (!restrictedSurfaceEnabled(env)) return [];
+  try {
+    const count = codexMcpServerNames({ codexHome: codexHomeDir(env), cwd }).length;
+    return [`read roles: mcp off (${count} codex servers)`];
+  } catch (err) {
+    return [`read roles: codex config unreadable (${err instanceof Error ? err.message : String(err)})`];
+  }
 }
 
 function collectConfiguredProviders(): Set<TeamRoleProvider> {
@@ -72,7 +87,7 @@ export async function doctorTeamRoutingCommand(options: { json?: boolean }): Pro
 
   const probes = [...providers].map(probeProvider);
   const missing = probes.filter((p) => !p.found);
-  const permissionLines = permissionPostureLines(mode, providers);
+  const permissionLines = [...permissionPostureLines(mode, providers), ...readRoleLines()];
 
   if (options.json) {
     console.log(

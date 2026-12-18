@@ -14,6 +14,7 @@ import { loadConfig } from '../config/loader.js';
 import { listAgentNames, parseDisallowedTools } from '../agents/utils.js';
 import { collectEvidence, settingValues, type EvidenceOptions } from '../policy/evidence.js';
 import { resolveOmcCliPrefix } from '../utils/omc-cli-rendering.js';
+import { claudeRestrictArgs, codexHomeDir, codexRestrictArgs, restrictedSurfaceEnabled } from '../../scripts/lib/restricted-surface.mjs';
 import { CONTRACT_ROLES } from './cli-worker-contract.js';
 import type { CliAgentType } from './model-contract.js';
 
@@ -107,16 +108,21 @@ export function resolveWorkerPermission(request: WorkerPermissionRequest): Worke
 
 function guardedProfile(request: WorkerPermissionRequest, env: NodeJS.ProcessEnv): WorkerPermission {
   const addDir = request.stateRoot ? ['--add-dir', request.stateRoot] : [];
+  const readOnly = request.role !== undefined && readOnlyAgentRoles().has(request.role);
   if (request.agentType === 'codex') {
+    // A read role keeps its MCP servers, web search and native subagents out (the restricted surface).
+    const restrict = readOnly && restrictedSurfaceEnabled(env)
+      ? codexRestrictArgs({ codexHome: codexHomeDir(env), cwd: request.cwd })
+      : [];
     return {
       mode: 'profile',
-      flags: ['-s', 'workspace-write', '-a', 'never', ...addDir],
+      flags: ['-s', 'workspace-write', '-a', 'never', ...addDir, ...restrict],
       reason: 'guarded codex worker: workspace-write, approval never asked',
     };
   }
   const prefix = resolveOmcCliPrefix({ env, omcAvailable: request.omcAvailable });
-  if (request.role !== undefined && readOnlyAgentRoles().has(request.role)) {
-    if (prefix === OMC_CLI_BINARY) return readOnlyClaudeProfile(request, addDir);
+  if (readOnly) {
+    if (prefix === OMC_CLI_BINARY) return readOnlyClaudeProfile(request, addDir, env);
     // Without omc on the PATH the team API runs through the plugin bridge, which the read profile does not allow.
   }
   const allowed = [`Bash(${prefix} team api:*)`, ...readWorkerAllow(request.cwd)];
@@ -135,15 +141,16 @@ function guardedProfile(request: WorkerPermissionRequest, env: NodeJS.ProcessEnv
   };
 }
 
-function readOnlyClaudeProfile(request: WorkerPermissionRequest, addDir: string[]): WorkerPermission {
+function readOnlyClaudeProfile(request: WorkerPermissionRequest, addDir: string[], env: NodeJS.ProcessEnv): WorkerPermission {
   const allowed = ['Read', 'Grep', 'Glob', `Bash(${OMC_CLI_BINARY} team api:*)`];
   // A contract role writes its verdict to one file and may edit that file only.
   if (request.outputFile && (CONTRACT_ROLES as ReadonlySet<string>).has(request.role ?? '')) {
     allowed.push(`Edit(/${resolve(request.outputFile)})`);
   }
+  const restrict = restrictedSurfaceEnabled(env) ? claudeRestrictArgs() : [];
   return {
     mode: 'profile',
-    flags: ['--permission-mode', 'dontAsk', '--allowedTools', ...allowed, ...addDir],
+    flags: ['--permission-mode', 'dontAsk', ...restrict, '--allowedTools', ...allowed, ...addDir],
     reason: 'read profile claude worker: dontAsk, read tools and team api only',
   };
 }

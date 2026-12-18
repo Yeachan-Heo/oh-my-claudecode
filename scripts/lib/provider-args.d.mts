@@ -8,6 +8,7 @@ export interface ProviderArgsOptions {
   pipePromptViaStdin?: boolean;
   promptFile?: string;
   readOnly?: boolean;
+  restrictArgs?: readonly string[];
 }
 
 export function buildProviderArgs(provider: string, prompt: string, options?: ProviderArgsOptions): string[];

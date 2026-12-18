@@ -651,7 +651,8 @@ omc ask claude --agent-prompt executor --prompt "create an implementation plan"
 
 - Provider matrix: `claude | codex | gemini | antigravity | grok | cursor | muse`
 - Artifacts: `.omc/artifacts/ask/{provider}-{slug}-{timestamp}.md`
-- Canonical env vars: `OMC_ASK_ADVISOR_SCRIPT`, `OMC_ASK_ORIGINAL_TASK`
+- Canonical env vars: `OMC_ASK_ADVISOR_SCRIPT`, `OMC_ASK_ORIGINAL_TASK`, `OMC_RESTRICTED_SURFACE` (`0` turns off the restricted surface below)
+- Read-only runs (`--read-only`, and the read-only roles without `--allow-write`) keep the provider's own tools but switch off the MCP servers and, for codex, web search and native subagents. Claude gets an empty MCP configuration (`--strict-mcp-config`). The codex run keeps `--sandbox read-only` and never gets the sandbox bypass.
 - Phase-1 aliases (deprecated warning): `OMX_ASK_ADVISOR_SCRIPT`, `OMX_ASK_ORIGINAL_TASK`
 - Skill entrypoint: `/oh-my-claudecode:ask <claude|codex|gemini|antigravity|grok|cursor|muse> <prompt>` routes to this command
 - Muse and Grok require CLI versions supporting `--prompt-file`; role prompts are passed through a private temporary file. Muse disables approval prompts while preserving its configured sandbox behavior.
