@@ -1,0 +1,286 @@
+/**
+ * The compress group (OMC_ENABLE_TOOLS=compress): ctx_compress compresses a project file or a text on request and keeps the
+ * masked original in the output index, so output_fetch reads it back by the hash; ctx_stats sums the savings log of
+ * ctx_compress for the session and for each subagent; OMC_COMPRESS_STATS=off hides ctx_stats.
+ */
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+import { savingsLogPath } from '../../scripts/lib/compress-savings-log.mjs';
+import { buildAllTools, getEnabledTools, type ToolDef } from '../mcp/tool-registry.js';
+import { ctxCompressTool, ctxStatsTool } from '../tools/compress-tools.js';
+import { getOmcRoot, validateWorkingDirectory } from '../lib/worktree-paths.js';
+
+const sandbox = vi.hoisted(() => ({ root: '' }));
+
+vi.mock('../lib/worktree-paths.js', async () => {
+  const actual = await vi.importActual<typeof import('../lib/worktree-paths.js')>('../lib/worktree-paths.js');
+  return { ...actual, validateWorkingDirectory: vi.fn(() => sandbox.root) };
+});
+
+type Reply = { content: Array<{ type: 'text'; text: string }>; isError?: boolean };
+
+const SWITCHES = ['OMC_STATE_DIR', 'OMC_SESSION_ID', 'OMC_AGENT_ID', 'OMC_OUTPUT_INDEX', 'OMC_COMPRESS_STATS', 'OMC_ENABLE_TOOLS'] as const;
+const SESSION = 'sess-compress';
+let base = '';
+let outside = '';
+let saved: Record<string, string | undefined> = {};
+
+beforeAll(() => {
+  base = realpathSync(mkdtempSync(join(tmpdir(), 'omc-compress-tools-')));
+  sandbox.root = join(base, 'project');
+  outside = join(base, 'outside');
+  mkdirSync(sandbox.root);
+  mkdirSync(outside);
+  saved = Object.fromEntries(SWITCHES.map((name) => [name, process.env[name]]));
+  for (const name of SWITCHES) delete process.env[name];
+  process.env.OMC_STATE_DIR = join(base, 'state');
+  process.env.OMC_SESSION_ID = SESSION;
+});
+
+afterAll(() => {
+  for (const [name, value] of Object.entries(saved)) {
+    if (value === undefined) delete process.env[name];
+    else process.env[name] = value;
+  }
+  rmSync(base, { recursive: true, force: true });
+});
+
+const bytes = (text: string) => Buffer.byteLength(text, 'utf8');
+const replyText = (reply: Reply) => reply.content.map((part) => part.text).join('\n');
+
+// 5000 lines: 4997 `GET /health` lines that differ in their timing and 3 ERROR lines.
+const logWithErrors = (lines = 5000) => {
+  const out = Array.from({ length: lines }, (_, i) => `GET /health 200 ${3 + (i % 7)}ms`);
+  out[1000] = 'ERROR db pool exhausted at step 1000';
+  out[2500] = 'ERROR upstream timeout at step 2500';
+  out[4000] = 'ERROR disk full at step 4000';
+  return `${out.join('\n')}\n`;
+};
+
+// A project file under the sandbox root, written where the tool reads it.
+function writeProjectFile(name: string, text: string): string {
+  const file = join(sandbox.root, name);
+  mkdirSync(join(sandbox.root, name, '..'), { recursive: true });
+  writeFileSync(file, text);
+  return name;
+}
+
+const withEnv = async <T>(env: Record<string, string>, fn: () => Promise<T>): Promise<T> => {
+  const before = Object.fromEntries(Object.keys(env).map((name) => [name, process.env[name]]));
+  Object.assign(process.env, env);
+  try {
+    return await fn();
+  } finally {
+    for (const [name, value] of Object.entries(before)) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  }
+};
+
+const compress = (args: Record<string, unknown>): Promise<Reply> => ctxCompressTool.handler(args) as Promise<Reply>;
+const stats = (args: Record<string, unknown> = {}): Promise<Reply> => ctxStatsTool.handler(args) as Promise<Reply>;
+const fetchOutput = (args: Record<string, unknown>): Promise<Reply> => {
+  const tool = buildAllTools({ OMC_OUTPUT_INDEX: '1' }).find((t) => t.name === 'output_fetch');
+  if (!tool) throw new Error('output_fetch is not registered with OMC_OUTPUT_INDEX=1');
+  return tool.handler(args) as Promise<Reply>;
+};
+
+const hashOf = (text: string): string => {
+  const match = /hash=([0-9a-f]+)/.exec(text);
+  if (!match) throw new Error(`no hash in: ${text.slice(0, 200)}`);
+  return match[1];
+};
+
+describe('ctx_compress: a project file', () => {
+  it('keeps the 3 ERROR lines and a line with the omitted count, at most 25% of the bytes, and a 12-character hash', async () => {
+    const original = logWithErrors();
+    const name = writeProjectFile('logs/app.log', original);
+    const reply = await compress({ path: name });
+    const text = replyText(reply);
+
+    expect(reply.isError).toBeUndefined();
+    expect((text.match(/ERROR/g) ?? []).length).toBe(3);
+    expect(text).toMatch(/\[\.\.\. \d+ lines omitted\]/);
+    expect(bytes(text)).toBeLessThanOrEqual(bytes(original) * 0.25);
+    expect(hashOf(text)).toMatch(/^[0-9a-f]{12}$/);
+  });
+
+  it('names output_fetch with the hash in the retrieve line', async () => {
+    const name = writeProjectFile('logs/retrieve.log', logWithErrors());
+    const text = replyText(await compress({ path: name }));
+    expect(text).toContain(`retrieve: output_fetch {sha: ${hashOf(text)}, pattern}`);
+  });
+
+  it('gives the same hash for the same text as path or as content', async () => {
+    const original = logWithErrors();
+    const name = writeProjectFile('logs/same.log', original);
+    const byPath = hashOf(replyText(await compress({ path: name })));
+    const byContent = hashOf(replyText(await compress({ content: original })));
+    expect(byContent).toBe(byPath);
+  });
+
+  it('says that a text the core does not compress is not compressed, and returns no content', async () => {
+    const reply = await compress({ content: 'a short text' });
+    const text = replyText(reply);
+    expect(reply.isError).toBeUndefined();
+    expect(text).toContain('not compressed');
+    expect(text).not.toContain('hash=');
+  });
+
+  it('refuses a path and a content given together, and a call with neither', async () => {
+    const both = await compress({ path: 'logs/app.log', content: 'x' });
+    expect(both.isError).toBe(true);
+    const neither = await compress({});
+    expect(neither.isError).toBe(true);
+  });
+
+  it('refuses a path outside the project', async () => {
+    const outsideFile = join(outside, 'secret.log');
+    writeFileSync(outsideFile, logWithErrors());
+    const reply = await compress({ path: outsideFile });
+    expect(reply.isError).toBe(true);
+    expect(replyText(reply)).toContain('outside the project');
+  });
+});
+
+describe('output_fetch reads the original of ctx_compress back', () => {
+  it('returns the start of the original unchanged, and a pattern returns the 3 ERROR lines', async () => {
+    const original = logWithErrors();
+    const name = writeProjectFile('logs/fetch.log', original);
+    const hash = hashOf(replyText(await compress({ path: name })));
+
+    const head = replyText(await fetchOutput({ sha: hash }));
+    const rest = head.slice(head.indexOf('\n') + 1);
+    expect(rest.length).toBeGreaterThan(2000);
+    expect(original.startsWith(rest)).toBe(true);
+
+    const errors = replyText(await fetchOutput({ sha: hash, pattern: 'ERROR' }));
+    expect(errors.match(/ERROR/g)?.length).toBe(3);
+  });
+
+  it('never holds a key of the xai- form, in the reply or in the stored original', async () => {
+    const key = `xai-${'A'.repeat(20)}`;
+    const lines = logWithErrors(3000).split('\n');
+    lines[10] = `request used key ${key} for the batch`;
+    const name = writeProjectFile('logs/secret.log', lines.join('\n'));
+
+    const text = replyText(await compress({ path: name }));
+    expect(text).not.toContain(key);
+    const hash = hashOf(text);
+
+    const fetched = replyText(await fetchOutput({ sha: hash, pattern: 'batch' }));
+    expect(fetched).not.toContain(key);
+
+    const stored = join(getOmcRoot(sandbox.root), 'state', 'compress', SESSION, `${hash}.txt`);
+    expect(existsSync(stored)).toBe(true);
+    expect(readFileSync(stored, 'utf8')).not.toContain(key);
+  });
+});
+
+describe('ctx_compress writes a savings row', () => {
+  it('appends one row with tool ctx_compress, the session, no agent and the sizes', async () => {
+    const original = logWithErrors();
+    const name = writeProjectFile('logs/row.log', original);
+    const file = savingsLogPath(getOmcRoot(sandbox.root));
+    const before = existsSync(file) ? readFileSync(file, 'utf8').split('\n').filter(Boolean).length : 0;
+
+    await compress({ path: name });
+
+    const rows = readFileSync(file, 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line));
+    const added = rows.slice(before);
+    expect(added).toHaveLength(1);
+    expect(added[0]).toMatchObject({ tool: 'ctx_compress', session: SESSION, agent: null, shadow: false });
+    expect(added[0].before).toBe(bytes(original));
+    expect(added[0].after).toBeLessThan(added[0].before);
+  });
+});
+
+describe('ctx_stats: sums of ctx_compress', () => {
+  let statsBase = '';
+  let savedState: string | undefined;
+
+  beforeAll(() => {
+    // A fresh state root, so the rows of the other tests do not count here.
+    statsBase = mkdtempSync(join(tmpdir(), 'omc-compress-stats-'));
+    savedState = process.env.OMC_STATE_DIR;
+    process.env.OMC_STATE_DIR = statsBase;
+  });
+
+  afterAll(() => {
+    if (savedState === undefined) delete process.env.OMC_STATE_DIR;
+    else process.env.OMC_STATE_DIR = savedState;
+    rmSync(statsBase, { recursive: true, force: true });
+  });
+
+  it('reports zero compressions when nothing was compressed in the session', async () => {
+    const text = replyText(await withEnv({ OMC_SESSION_ID: 'sess-empty' }, () => stats({})));
+    expect(text).toContain('scope=session: compressions=0');
+  });
+
+  it('sums the session, and shows the subagent rows apart from the main agent', async () => {
+    await withEnv({ OMC_SESSION_ID: 'sess-sum' }, async () => {
+      await compress({ content: logWithErrors(3000) });
+      await compress({ content: logWithErrors(3001) });
+      // A second writer (another server process) with an agent id.
+      await withEnv({ OMC_AGENT_ID: 'agent-7' }, () => compress({ content: logWithErrors(3002) }));
+    });
+
+    const text = replyText(await withEnv({ OMC_SESSION_ID: 'sess-sum' }, () => stats({ scope: 'session' })));
+    expect(text).toContain('scope=session: compressions=3');
+    expect(text).toContain('main: compressions=2');
+    expect(text).toContain('agent agent-7: compressions=1');
+  });
+
+  it('scope all counts the rows of every session, scope session only its own', async () => {
+    await withEnv({ OMC_SESSION_ID: 'sess-other' }, () => compress({ content: logWithErrors(3003) }));
+
+    const all = replyText(await withEnv({ OMC_SESSION_ID: 'sess-sum' }, () => stats({ scope: 'all' })));
+    expect(all).toContain('scope=all: compressions=4');
+
+    const own = replyText(await withEnv({ OMC_SESSION_ID: 'sess-sum' }, () => stats({})));
+    expect(own).toContain('scope=session: compressions=3');
+  });
+
+  it('is not registered with OMC_COMPRESS_STATS=off', () => {
+    const names = buildAllTools({ OMC_ENABLE_TOOLS: 'compress', OMC_COMPRESS_STATS: 'off' }).map((tool) => tool.name);
+    expect(names).toContain('ctx_compress');
+    expect(names).not.toContain('ctx_stats');
+  });
+});
+
+describe('the compress group', () => {
+  const tools = (env: Record<string, string>): ToolDef[] => buildAllTools(env);
+
+  it('is off by default', () => {
+    expect(tools({}).map((tool) => tool.name)).not.toContain('ctx_compress');
+  });
+
+  it('registers ctx_compress, ctx_stats and output_fetch without OMC_OUTPUT_INDEX', () => {
+    const names = tools({ OMC_ENABLE_TOOLS: 'compress' }).map((tool) => tool.name);
+    expect(names).toEqual(expect.arrayContaining(['ctx_compress', 'ctx_stats', 'output_fetch']));
+    expect(names).not.toContain('output_search');
+  });
+
+  it('registers output_fetch once when OMC_OUTPUT_INDEX=1 already does', () => {
+    const names = tools({ OMC_ENABLE_TOOLS: 'compress', OMC_OUTPUT_INDEX: '1' }).map((tool) => tool.name);
+    expect(names.filter((name) => name === 'output_fetch')).toHaveLength(1);
+  });
+
+  it('keeps output_fetch in the output category, so OMC_DISABLE_TOOLS=output hides it and the rest stays', () => {
+    const all = tools({ OMC_ENABLE_TOOLS: 'compress' });
+    const enabled = getEnabledTools('output', all).map((tool) => tool.name);
+    expect(enabled).not.toContain('output_fetch');
+    expect(enabled).toContain('ctx_compress');
+    expect(all.find((tool) => tool.name === 'output_fetch')?.category).toBe('output');
+  });
+
+  it('is hidden by OMC_DISABLE_TOOLS=compress', () => {
+    const enabled = getEnabledTools('compress', tools({ OMC_ENABLE_TOOLS: 'compress' })).map((tool) => tool.name);
+    expect(enabled).not.toContain('ctx_compress');
+    expect(enabled).not.toContain('ctx_stats');
+  });
+});
