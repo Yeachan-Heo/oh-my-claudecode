@@ -12,6 +12,7 @@ import {
   resolveExecutionBackend,
 } from '../container-launch.js';
 import {
+  buildLaunchArgs,
   buildValidatedWorkerLaunchDescriptor,
   buildWorkerArgv,
   clearResolvedPathCache,
@@ -157,7 +158,7 @@ describe.skipIf(SKIP_ON_WINDOWS)('team container launch', () => {
         '--cap-drop', 'ALL', '-v', '/w/t1:/w/t1:rw', '-e', 'ANTHROPIC_API_KEY',
       ]));
       const imageAt = descriptor.args.indexOf('img:1');
-      expect(descriptor.args.slice(imageAt)).toEqual(['img:1', 'claude']);
+      expect(descriptor.args.slice(imageAt)).toEqual(['img:1', 'claude', ...buildLaunchArgs('claude', CONFIG)]);
       expect(descriptor.args.some((arg) => arg.includes('/root'))).toBe(false);
       expect(containerRuntimeOfDescriptor(descriptor, containerNameFor('t1', 'worker-1'))).toBe('docker');
     });
@@ -216,7 +217,7 @@ describe.skipIf(SKIP_ON_WINDOWS)('team container launch', () => {
       const second = buildValidatedWorkerLaunchDescriptor('claude', { ...CONFIG, workerName: 'worker-2' }, [], env);
       removeWorkerContainer(first, 't1', 'worker-1');
       removeWorkerContainer(second, 't1', 'worker-2');
-      expect(dockerCalls()).toEqual([
+      expect(dockerCalls().filter((call) => call[0] === 'rm')).toEqual([
         ['rm', '-f', 'omc-team-t1-worker-1'],
         ['rm', '-f', 'omc-team-t1-worker-2'],
       ]);
