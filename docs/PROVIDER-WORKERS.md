@@ -380,6 +380,17 @@ Open decisions for the owner (not decided by the code):
 - The client token of the gateway is in the settings copy in plain text, and every child process of the session sees it in `ANTHROPIC_CUSTOM_HEADERS`. Anyone who can read it reaches all accounts of the pool through the gateway, from any local process. The copy is 0600 under the accounts state directory, and the gateway listens on 127.0.0.1 only. Whether this is acceptable on one user's machine is the owner's decision; a live check of whether the host keeps the variable in the child environment (`CLAUDE_CODE_SUBPROCESS_ENV_SCRUB`) has not been run.
 - Whether a subscription login may be routed through the gateway and rotated between accounts is a question of the provider's terms, not of the code.
 
+## Claude workers of the account pool
+
+When the profile has `accountPool.enabled` set to `true`, every Claude role of an `omc team` started by `provider-team` (a role not listed in `roles`) takes part in the pool. A provider role does not. For the run of its `claude` child the worker holds a lease of one account, recorded in `accounts/state.json` under the worker's id: the account with the fewest leases among the accounts that are not benched, then the order of the pool. A lease whose process has ended counts for nothing at the next choice, and the lease is released when the child ends. When every account is benched the worker start is refused with exit 3 and the event `aborted-no-account`.
+
+`accountPool.transport` chooses how the account reaches the child:
+
+- `gateway` (the default). The lead must run as an account session (`provider-accounts-launch.cjs`): the seven gateway keys of its environment reach the worker through the worker allow-list (`ANTHROPIC_BASE_URL`, `ANTHROPIC_CUSTOM_HEADERS`, `OMC_ACCOUNT_POOL`, `OMC_ALLOW_LOOPBACK_PROXY_PORT`, `OMC_ACCOUNTS_STATE_DIR`, `OMC_ACCOUNTS_PROFILE`, `OMC_ACCOUNTS_GUARD`). The gateway picks the account for each request, so the lease records the choice but does not pin the requests to it. Without a session on the gateway the start is refused with exit 3, because a subscription account must not run outside it.
+- `process`. The wrapper reads the key of the leased account into memory and gives it to the child only, as `CLAUDE_CODE_OAUTH_TOKEN`. The worker start is refused with exit 2 when `ANTHROPIC_AUTH_TOKEN` or `ANTHROPIC_API_KEY` is set in the environment, or when the worker settings file (`<config directory>/settings.json`) names an `apiKeyHelper`: any of them would take precedence over the account token. The token is written to no file, argument or log. This transport is off by default and needs the owner's probe of the token handoff before it is used.
+
+Both transports set `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1` for the child. The scrub drops `CLAUDE_CONFIG_DIR`, so the wrapper also sets `OMC_CLAUDE_CONFIG_DIR` to the config directory of the child, and the hooks of the child read that directory (`scripts/lib/config-dir.mjs`, `src/utils/config-dir.ts`: `CLAUDE_CONFIG_DIR`, then `OMC_CLAUDE_CONFIG_DIR`, then `~/.claude`).
+
 ## Model gate and loopback proxy port
 
 Two small opt-in changes outside `scripts/provider/` let a provider session work with the rest of OMC:
