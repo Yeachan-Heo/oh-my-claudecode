@@ -673,6 +673,42 @@ The hooks share one loader, `scripts/lib/context-text-loader.mjs`, which imports
 |----------|---------|-------------|
 | `OMC_CONTEXT_TEXT_SANITIZE` | (unset) | `1` or `true` enables the cleaning in the hooks listed above. Any other value leaves the messages unchanged. If the module cannot be loaded, the text is written uncleaned (fail-open). |
 
+### Tool result masking (`post-tool-verifier.mjs`)
+
+Set `OMC_REDACT_TOOL_OUTPUT` to `1` to have the PostToolUse hook mask credential patterns in the result the model sees. The hook answers with `hookSpecificOutput.updatedToolOutput`, which replaces the tool result. Without the variable the hook answers as before.
+
+- The masking uses the narrow profile `maskHighConfidenceSecrets` (`scripts/lib/jev-mask.mjs`): private key blocks, credentials in URLs, `Authorization` and `Cookie` headers, bearer tokens, password flags in commands, token prefixes (`sk-`, `ghp_` and related), AWS access key ids, JWTs and environment assignments whose upper case name holds `KEY`, `TOKEN`, `SECRET`, `PASSWORD` or `CREDENTIAL`. Ordinary text, a commit hash, a UUID and a line such as `const maxTokens = 4096` are not changed.
+- The result keeps its shape: a string stays a string, an array an array, an object keeps its keys and their types. For an MCP tool (`mcp__` name) whose result is an object with a `content` array, the replacement is the masked `content` array.
+- The data of an image (`type: "image"`) and every string of an object flagged `isImage: true` are not masked.
+- The masking of one result has a time budget of 3 seconds. A part that is not scanned in time is replaced by `[output withheld: not scanned]`, and the hook writes a row to `state/tool-output-redact/redact.jsonl` in the OMC state directory (tool name, size, reason `budget`). The log holds names, sizes and reasons, never the text. There is no size limit: a result is scanned until the budget is spent. A tool whose replacement the host rejects is listed in `NO_REPLACE` (`scripts/lib/tool-output-redact.mjs`); its result is never replaced, and a credential found in it gives the message the notice `[REDACT] <tool> output contains a credential pattern and could not be masked`.
+- The message the hook writes is masked with the same profile. If masking fails, the result is kept as it is and the message gets `[REDACT] masking failed`.
+- The hook reads the original result for its own checks (for example the write failure detection), never the masked one.
+- Known effect on editing: after a `Read` of a file that holds a secret, the model sees the masked text. An `Edit` whose `old_string` copies that text with the mask does not match the file. The host's telemetry still records the original input and output; the plugin does not change that.
+- When the host stores a large result (over 30 000 characters) in a file and gives the model a reference to it, the hook masks the text it receives, not that file. This is the expected behaviour; the probe (`OMC_PROBE_TOOL_RESPONSE`) is the way to confirm it on a live session.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `OMC_REDACT_TOOL_OUTPUT` | (unset, off) | `1` masks credential patterns in tool results and in the hook message, as described above. Any other value leaves the results unchanged. |
+| `OMC_PROBE_TOOL_RESPONSE` | (unset, off) | Set to a file path to have the PostToolUse hook append one JSON line per call to that file: the tool name, the keys of the tool input and the shape of the result (keys and types, and for a string its length and a masked sample of at most 200 characters). At most 20 lines are written per tool. A write error never changes the hook's answer. Used to record which tool results the host accepts as a replacement. |
+
+### Tool result compression (`post-tool-verifier.mjs`)
+
+Set `OMC_COMPRESS_OUTPUT` to `1` to have the PostToolUse hook cut a long tool result before the model sees it, or to `shadow` to only count the savings. Without the variable the hook answers as before.
+
+- The steps per call: masking (as above), then the cut of `scripts/lib/tool-output-compress.mjs`: a log, a search result or a diff keeps its first and last lines and the error and summary lines with their neighbours; a JSON result is a lossless table, minified text or a cut of items. A result that saves less than 20% and less than 1 KiB is left as it is, and so is a cut that runs past 2 seconds.
+- Default tools: `Bash`, `WebFetch`, `Grep`, `Glob`. For Bash only `stdout` is cut. For the other tools only a string result is cut; an object result of a shape that is not known is left as it is. `OMC_COMPRESS_TOOLS` adds tool names (comma-separated); an `mcp__` tool is cut only when it is named there. `Read`, `Edit`, `Write` and `NotebookEdit` are never cut.
+- `1`: the masked original is stored under `<state root>/state/compress/<session>/<sha12>.txt`, and the cut text ends with the marker `[omc-compressed: <before>→<after> B, kind=<kind>, original: <path>]`. The hook answers with `hookSpecificOutput.updatedToolOutput`, which replaces the tool result. A JSON result that is cut by items carries its marker and its original itself. A result that already carries the marker is never cut again.
+- `shadow`: nothing is replaced and nothing is stored. The savings are counted and logged.
+- The text is masked before it is cut and stored, also when `OMC_REDACT_TOOL_OUTPUT` is unset: the stored original and the replacement must not hold credentials.
+- Savings log: `<state root>/state/compress/savings.jsonl`, one JSON line per compressed call with `ts`, `session`, `agent`, `tool`, `kind`, `rule`, `before`, `after` and `shadow` (sizes in bytes). The log holds names and sizes, never the text. Rows older than 30 days are dropped when the log is written. `rule` is `null` until the command filters and rule files name the rule that cut the result. If the log is locked by another write, the rows of that call are not written.
+- Fail-open: a failure to store the original or any exception in the cut leaves the result as it was. The message of the hook is still written.
+- The host must accept a replacement of the result for each tool. Bash is the tool whose shape is documented; for WebFetch, Grep and Glob the shape probe (`OMC_PROBE_TOOL_RESPONSE`) has to confirm it on a live session. Until then the replacement for those tools is not verified.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `OMC_COMPRESS_OUTPUT` | (unset, off) | `1` replaces the cut results as described above; `shadow` only writes the savings log. Any other value leaves the results unchanged. |
+| `OMC_COMPRESS_TOOLS` | (unset) | Comma-separated tool names cut in addition to the default tools (`mcp__` tools only by this list). |
+
 ## Magic Keywords
 
 Magic keywords automatically activate OMC skills or execution modes when specific words or patterns are detected in the user's natural language prompt. No slash command is needed — include a keyword in your prompt and the feature activates automatically.
