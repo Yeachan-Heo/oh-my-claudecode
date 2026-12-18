@@ -5,11 +5,12 @@
  * sums. The cut text comes from outside the model's context, so the reply frames it as untrusted.
  */
 
-import { readFileSync, statSync } from 'node:fs';
+import { existsSync, readFileSync, statSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
 import { z } from 'zod';
 import { appendSavingsRows, savingsLogPath } from '../../scripts/lib/compress-savings-log.mjs';
 import { ftsStoreUnavailableReason } from '../../scripts/lib/fts-store.mjs';
+import { readRegularFile } from '../../scripts/lib/regular-file.mjs';
 import { compressToolOutput, indexOriginal, storeOriginal } from '../../scripts/lib/tool-output-compress.mjs';
 import { REDACT_BUDGET_MS, redactToolResponse } from '../../scripts/lib/tool-output-redact.mjs';
 import { resolveSessionId } from '../lib/session-id.js';
@@ -26,8 +27,12 @@ const BYTES_PER_TOKEN = 4;
 type Reply = { content: Array<{ type: 'text'; text: string }>; isError?: boolean };
 
 const ctxCompressSchema = {
-  path: z.string().min(1).optional().describe('A file of this project to compress. The server reads it, so its text does not pass through the model'),
-  content: z.string().optional().describe('A text to compress, for code that already holds it, such as the result of a command'),
+  path: z.string().min(1).optional().describe('Project file to compress; the server reads it, so its text does not pass through the model'),
+  content: z.string().optional().describe('Text to compress, for example a command result that code already holds'),
+};
+
+const ctxStatsSchema = {
+  scope: z.enum(['session', 'all']).optional().describe('session (default) or all'),
 };
 
 function reply(text: string, isError = false): Reply {
@@ -37,8 +42,8 @@ function reply(text: string, isError = false): Reply {
 
 const errorText = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
-const invalidArguments = (error: z.ZodError) =>
-  reply(`ctx_compress: ${error.issues.map((issue) => `${issue.path.join('.') || 'arguments'}: ${issue.message}`).join('; ')}`, true);
+const invalidArguments = (tool: string, error: z.ZodError) =>
+  reply(`${tool}: ${error.issues.map((issue) => `${issue.path.join('.') || 'arguments'}: ${issue.message}`).join('; ')}`, true);
 
 // The session of the call: OMC_SESSION_ID, as for the other CLI-side tools. The savings row and the stored original carry it.
 const currentSession = (): string => resolveSessionId({ context: 'cli' }) ?? 'unknown';
@@ -115,7 +120,7 @@ const ctxCompressTool = {
   schema: ctxCompressSchema,
   handler: async (args: unknown): Promise<Reply> => {
     const parsed = z.object(ctxCompressSchema).safeParse(args ?? {});
-    if (!parsed.success) return invalidArguments(parsed.error);
+    if (!parsed.success) return invalidArguments('ctx_compress', parsed.error);
     const { path, content } = parsed.data;
     if ((path === undefined) === (content === undefined)) {
       return reply('ctx_compress: give exactly one of path and content', true);
@@ -130,4 +135,64 @@ const ctxCompressTool = {
   },
 };
 
-export { ctxCompressTool };
+type Totals = { compressions: number; before: number; after: number };
+
+const num = (value: unknown): number => (typeof value === 'number' && Number.isFinite(value) ? value : 0);
+
+// The rows of the savings log that ctx_compress wrote. A line that does not parse is skipped, as the log is advisory.
+function compressRows(stateRoot: string): Array<Record<string, unknown>> {
+  const file = savingsLogPath(stateRoot);
+  if (!existsSync(file)) return [];
+  const rows: Array<Record<string, unknown>> = [];
+  for (const line of readRegularFile(file).split('\n')) {
+    if (line === '') continue;
+    try {
+      const row = JSON.parse(line) as Record<string, unknown>;
+      if (row?.tool === 'ctx_compress') rows.push(row);
+    } catch {
+      // a line that does not parse is left out
+    }
+  }
+  return rows;
+}
+
+function totalsOf(rows: Array<Record<string, unknown>>): Totals {
+  return rows.reduce<Totals>(
+    (sum, row) => ({ compressions: sum.compressions + 1, before: sum.before + num(row.before), after: sum.after + num(row.after) }),
+    { compressions: 0, before: 0, after: 0 },
+  );
+}
+
+function summary(label: string, totals: Totals): string {
+  const saved = totals.before > 0 ? (((totals.before - totals.after) / totals.before) * 100).toFixed(1) : '0.0';
+  return `${label}: compressions=${totals.compressions} before=${totals.before} B after=${totals.after} B savings_percent=${saved}`;
+}
+
+const ctxStatsTool = {
+  name: 'ctx_stats',
+  description: 'Sums of ctx_compress: compressions and bytes before and after, for the session (default) or for all sessions kept in the savings log (30 days); subagent rows are shown apart.',
+  annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  schema: ctxStatsSchema,
+  handler: async (args: unknown): Promise<Reply> => {
+    const parsed = z.object(ctxStatsSchema).safeParse(args ?? {});
+    if (!parsed.success) return invalidArguments('ctx_stats', parsed.error);
+    const scope = parsed.data.scope ?? 'session';
+    const session = currentSession();
+    try {
+      const rows = compressRows(getOmcRoot(validateWorkingDirectory())).filter((row) => scope === 'all' || row.session === session);
+      const main = rows.filter((row) => row.agent === undefined || row.agent === null);
+      const agents = new Map<string, Array<Record<string, unknown>>>();
+      for (const row of rows) {
+        if (typeof row.agent !== 'string') continue;
+        agents.set(row.agent, [...(agents.get(row.agent) ?? []), row]);
+      }
+      const lines = [summary(`ctx_stats scope=${scope}`, totalsOf(rows)), summary('main', totalsOf(main))];
+      for (const agent of [...agents.keys()].sort()) lines.push(summary(`agent ${agent}`, totalsOf(agents.get(agent) ?? [])));
+      return reply(lines.join('\n'));
+    } catch (error) {
+      return reply(errorText(error), true);
+    }
+  },
+};
+
+export { ctxCompressTool, ctxStatsTool };
