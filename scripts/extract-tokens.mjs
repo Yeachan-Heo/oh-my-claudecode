@@ -71,13 +71,13 @@ function matchAt(re, src, index) {
   return re.exec(src);
 }
 
-function unescape(text) {
+function unescapeText(text) {
   return text.replace(/\\(.)/g, '$1');
 }
 
 function unquote(text) {
   const first = text[0];
-  return first === "'" || first === '"' ? unescape(text.slice(1, -1)) : text;
+  return first === "'" || first === '"' ? unescapeText(text.slice(1, -1)) : text;
 }
 
 function skipTrivia(src, index) {
@@ -163,7 +163,7 @@ function parseObject(src, start) {
     } else {
       const str = matchAt(STRING, src, j);
       if (str) {
-        entry = { key: unquote(key[0]), value: unescape(str[1] ?? str[2]) };
+        entry = { key: unquote(key[0]), value: unescapeText(str[1] ?? str[2]) };
         next = j + str[0].length;
       }
     }
