@@ -469,7 +469,10 @@ function tarExtractDir(args, name) {
 
 // Commands the scanner reads by one argument pattern each (disk tools, archives, in-place awk, line editors): undefined when `name` is none of them, else a finding or null.
 function extraCommand(name, args) {
-  const hit = (path) => (typeof path === 'string' ? take({ what: name, path }) : path ?? null); // a path is a finding; a finding already taken passes
+  const hit = (path) => { // a path is a finding; a finding already taken passes
+    if (typeof path === 'string') return path === '' ? null : take({ what: name, path });
+    return path ?? null;
+  };
   const firstChanged = (list, follow = true) => {
     for (const p of list) {
       const d = changed(p, follow, true);
@@ -537,7 +540,10 @@ const shellOf = (text, depth) => {
 
 // A finding { what, path } when the command `name args` changes a path under /dev; fed: scripts fed to it on stdin.
 function writeCommand(name, args, fed, depth) {
-  const hit = (path) => (typeof path === 'string' ? take({ what: name, path }) : path ?? null); // a path is a finding; a finding already taken passes
+  const hit = (path) => { // a path is a finding; a finding already taken passes
+    if (typeof path === 'string') return path === '' ? null : take({ what: name, path });
+    return path ?? null;
+  };
   const firstChanged = (list, follow = true) => {
     for (const p of list) {
       const d = changed(p, follow, true);
