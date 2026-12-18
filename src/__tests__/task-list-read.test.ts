@@ -150,7 +150,7 @@ describe('hudTodos', () => {
 
     const fromTranscript = [{ content: 'From transcript', status: 'in_progress' as const }];
     expect(await hudTodos(fromTranscript, CWD, sid, null, processEnv)).toEqual(fromTranscript);
-    // the list starts its first pending task when none is in progress (normalizeInProgress), so the HUD gets it in progress
+    // The list call auto-starts the first pending task, so it is in progress.
     expect(await hudTodos([], CWD, sid, null, processEnv)).toEqual([{ content: 'From list', status: 'in_progress' }]);
     expect(await hudTodos([], CWD, null, null, processEnv)).toEqual([]);
   });
