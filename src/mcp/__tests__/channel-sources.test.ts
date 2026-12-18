@@ -1,0 +1,80 @@
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import type { Notification } from '@modelcontextprotocol/sdk/types.js';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { createChannelServer } from '../channel-server.js';
+import { planChannelSources, startChannelSources } from '../channel-runtime.js';
+import { getChannelSource, parseChannelSourceList, registerChannelSource } from '../channel-sources.js';
+
+const owner = { pid: 1001, now: () => 0, isAlive: () => true };
+
+async function waitFor(predicate: () => boolean, timeoutMs = 3000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!predicate()) {
+    if (Date.now() > deadline) throw new Error('timed out waiting for the channel notification');
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+}
+
+describe('channel source registry', () => {
+  it('registers a named source and refuses a duplicate or a name outside the lowercase form', () => {
+    registerChannelSource('registry-probe', () => {});
+    expect(getChannelSource('registry-probe')?.name).toBe('registry-probe');
+    expect(() => registerChannelSource('registry-probe', () => {})).toThrow(/already registered/);
+    expect(() => registerChannelSource('Bad_Name', () => {})).toThrow(/invalid channel source name/);
+  });
+
+  it('parses the comma list and drops empty entries', () => {
+    expect(parseChannelSourceList(' inbox, fake ,,')).toEqual(['inbox', 'fake']);
+    expect(parseChannelSourceList(undefined)).toEqual([]);
+    expect(parseChannelSourceList('')).toEqual([]);
+  });
+});
+
+describe('channel source emit', () => {
+  let dir: string;
+
+  beforeAll(() => {
+    registerChannelSource(
+      'fake',
+      (ctx) => {
+        void ctx.emit({ content: 'hello from fake', meta: { 'chat-id': '1', chat_id: '2' } });
+      },
+      { trusted: true },
+    );
+  });
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), 'omc-channel-src-'));
+  });
+
+  afterEach(() => {
+    rmSync(dir, { recursive: true, force: true });
+    vi.restoreAllMocks();
+  });
+
+  it('sends only the meta keys that match the key rule and warns once on stderr', async () => {
+    const warn = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const plan = planChannelSources(['fake'], { omcRoot: dir, owner });
+    const server = createChannelServer();
+    const client = new Client({ name: 'channel-test', version: '1.0.0' });
+    const received: Notification[] = [];
+    client.fallbackNotificationHandler = async (notification) => {
+      received.push(notification);
+    };
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await server.connect(serverTransport);
+    await client.connect(clientTransport);
+
+    startChannelSources(server, plan, { allowedSenders: new Set() });
+    await waitFor(() => received.length === 1);
+
+    const params = received[0].params as { content: string; meta: Record<string, unknown> };
+    expect(params.meta).toEqual({ chat_id: '2' });
+    expect(params.content).toContain('hello from fake');
+    expect(warn).toHaveBeenCalledTimes(1);
+  });
+});

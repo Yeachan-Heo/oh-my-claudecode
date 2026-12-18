@@ -51,7 +51,7 @@ it.each(['rules', 'directory'])('retains healthy context when %s processing thro
         });`);
     }
     const out = runHook({ cwd: root, tool_name: 'Read', tool_input: { file_path: 'a.js' } },
-      { CLAUDE_PLUGIN_ROOT: root });
+      { CLAUDE_PLUGIN_ROOT: root, OMC_UNTRUSTED_ENVELOPE: '0' });
     expect(out.hookSpecificOutput?.additionalContext).toBe(failing === 'rules' ? 'healthy directory' : 'healthy rules');
     expect(existsSync(marker)).toBe(failing === 'directory');
   } finally {
@@ -85,7 +85,7 @@ it('delivers the fitting mirror once when the first rule header is too long', ()
       writeFileSync(join(dir, `${name}.md`), '---\nalwaysApply: true\n---\n' + 'a'.repeat(8900));
     }
     const input = { cwd: root, tool_name: 'Read', tool_input: { file_path: 'a.js' }, session_id: 'mirror' };
-    const env = { HOME: root, USERPROFILE: root, CLAUDE_CONFIG_DIR: join(root, 'config') };
+    const env = { HOME: root, USERPROFILE: root, CLAUDE_CONFIG_DIR: join(root, 'config'), OMC_UNTRUSTED_ENVELOPE: '0' };
     const text = runHook(input, env).hookSpecificOutput?.additionalContext;
     expect(text).toContain('style.md');
     expect(text).toContain('a'.repeat(8900));

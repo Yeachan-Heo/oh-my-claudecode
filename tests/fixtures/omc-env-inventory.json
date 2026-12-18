@@ -62,6 +62,18 @@
       "class": "public"
     },
     {
+      "name": "OMC_CHANNEL",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_CHANNEL_ALLOWED_SENDERS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_CHANNEL_SOURCES",
+      "class": "public"
+    },
+    {
       "name": "OMC_CHANNEL_STREAM",
       "class": "internal"
     },
@@ -942,6 +954,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_TRUST_PROJECT_SKILLS",
+      "class": "public"
+    },
+    {
       "name": "OMC_ULTRAGOAL_GOAL_MAX_TURNS",
       "class": "internal"
     },
@@ -955,6 +971,10 @@
     },
     {
       "name": "OMC_UPDATE_RECONCILE",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_WATCH",
       "class": "internal"
     },
     {
