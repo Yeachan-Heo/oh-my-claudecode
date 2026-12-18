@@ -330,6 +330,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_MCP_CALL",
+      "class": "public"
+    },
+    {
       "name": "OMC_MCP_REGISTRY_PATH",
       "class": "internal"
     },

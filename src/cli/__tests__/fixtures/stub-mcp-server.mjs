@@ -5,6 +5,7 @@
  * the same tool over HTTP.
  */
 
+import process from 'node:process';
 import { pathToFileURL } from 'node:url';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';

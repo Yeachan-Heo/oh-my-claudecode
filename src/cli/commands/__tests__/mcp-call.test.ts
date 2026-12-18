@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from 'vitest';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import type { AddressInfo } from 'node:net';
@@ -68,8 +68,8 @@ describe('omc mcp servers, tools and call', () => {
   let root: string;
   let projectDir: string;
   let previousCwd: string;
-  let logSpy: ReturnType<typeof vi.spyOn>;
-  let errorSpy: ReturnType<typeof vi.spyOn>;
+  let logSpy: MockInstance<typeof console.log>;
+  let errorSpy: MockInstance<typeof console.error>;
   const servers: Array<{ close: () => Promise<void> }> = [];
 
   function writeUserConfig(mcpServers: Record<string, unknown>): void {
@@ -230,7 +230,7 @@ describe('omc mcp servers, tools and call', () => {
           await stub.createStubServer().connect(transport);
           return;
         }
-        if (req.method === 'POST' && req.url === '/messages' && transport) {
+        if (req.method === 'POST' && req.url?.startsWith('/messages') && transport) {
           await transport.handlePostMessage(req, res);
           return;
         }
