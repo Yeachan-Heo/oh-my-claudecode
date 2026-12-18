@@ -1,0 +1,290 @@
+/**
+ * Letta Cloud routes: the speech provider of tts, the video provider of video_generate (OMC_VIDEO_PROVIDER=letta) and the
+ * generate_music tool of the `music` group. `fetch` is replaced by a stub, so no request leaves the test. The keys used here
+ * are made-up values.
+ */
+import { mkdtempSync, readFileSync, rmSync, statSync, existsSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { buildOptInTools } from '../opt-in-tools.js';
+import { ttsTool } from '../tts/tool.js';
+import { generateMusicTool } from '../media/music.js';
+import { lettaVideoAdapter } from '../../../scripts/lib/media-letta.mjs';
+import { providerChain, readMediaConfig } from '../../../scripts/lib/media-providers.mjs';
+
+let projectRoot = '';
+let emptyConfigDir = '';
+
+vi.mock('../../lib/worktree-paths.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../lib/worktree-paths.js')>();
+  return { ...actual, validateWorkingDirectory: () => projectRoot };
+});
+
+vi.mock('../../lib/security-config.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../lib/security-config.js')>();
+  return { ...actual, isExternalLLMDisabled: vi.fn(() => false) };
+});
+
+const ENV_KEYS = [
+  'OMC_TTS_CHAIN',
+  'OMC_ENABLE_TOOLS',
+  'OMC_VIDEO_PROVIDER',
+  'LETTA_BASE_URL',
+  'LETTA_API_KEY',
+  'CLAUDE_CONFIG_DIR',
+];
+const BASE = 'https://x.test/';
+const KEY = 'letta-test-key-0123456789abcdef';
+const VOICE = 'JBFqnCBsd6RMkjVDRZzb';
+
+let saved: Record<string, string | undefined>;
+let fetchMock: ReturnType<typeof vi.fn>;
+
+type ToolResult = { content: Array<{ type: 'text'; text: string }>; isError?: boolean };
+
+function run(tool: { handler: (args: Record<string, unknown>) => unknown }, args: Record<string, unknown>): Promise<ToolResult> {
+  return tool.handler(args) as Promise<ToolResult>;
+}
+
+function textOf(result: ToolResult): string {
+  return result.content.map((part) => part.text).join('\n');
+}
+
+function setEnv(values: Record<string, string>): void {
+  for (const key of ENV_KEYS) delete process.env[key];
+  Object.assign(process.env, values);
+}
+
+function bodyOf(call: number): Record<string, unknown> {
+  return JSON.parse(String(fetchMock.mock.calls[call][1].body)) as Record<string, unknown>;
+}
+
+function urls(): string[] {
+  return fetchMock.mock.calls.map((call) => String(call[0]));
+}
+
+function audioReply(bytes: Buffer, status = 200): Response {
+  return new Response(bytes, { status, headers: { 'content-type': 'audio/mpeg' } });
+}
+
+function jsonReply(value: unknown, status = 200): Response {
+  return new Response(JSON.stringify(value), { status, headers: { 'content-type': 'application/json' } });
+}
+
+function chunk(index: number) {
+  return {
+    text: `[Verse]\nline ${index}`,
+    duration_ms: 3000,
+    positive_styles: ['pop'],
+    negative_styles: [],
+    context_adherence: 'high',
+  };
+}
+
+beforeAll(() => {
+  saved = Object.fromEntries(ENV_KEYS.map((key) => [key, process.env[key]]));
+  emptyConfigDir = mkdtempSync(join(tmpdir(), 'letta-media-config-'));
+});
+
+afterAll(() => {
+  for (const key of ENV_KEYS) {
+    if (saved[key] === undefined) delete process.env[key];
+    else process.env[key] = saved[key];
+  }
+  rmSync(emptyConfigDir, { recursive: true, force: true });
+});
+
+beforeEach(() => {
+  projectRoot = mkdtempSync(join(tmpdir(), 'letta-media-project-'));
+  setEnv({ LETTA_BASE_URL: BASE, LETTA_API_KEY: KEY, OMC_TTS_CHAIN: 'letta', CLAUDE_CONFIG_DIR: emptyConfigDir });
+  fetchMock = vi.fn();
+  vi.stubGlobal('fetch', fetchMock);
+});
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+  rmSync(projectRoot, { recursive: true, force: true });
+});
+
+describe('letta speech provider of tts', () => {
+  it('posts the text to the speech route and writes the audio with mode 0600', async () => {
+    fetchMock.mockResolvedValueOnce(audioReply(Buffer.from('ID3-audio')));
+
+    const result = await run(ttsTool, { text: 'Hello', output_path: 'a.mp3', voice_id: VOICE });
+
+    expect(result.isError).toBeUndefined();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(urls()[0]).toBe('https://x.test/v1/audio/speech');
+    expect(fetchMock.mock.calls[0][1].headers.authorization).toBe(`Bearer ${KEY}`);
+    expect(bodyOf(0)).toMatchObject({ text: 'Hello', voice_id: VOICE, model_id: 'eleven_v4', output_format: 'mp3_44100_128' });
+    const file = join(projectRoot, 'a.mp3');
+    expect(readFileSync(file, 'utf8')).toBe('ID3-audio');
+    expect(statSync(file).mode & 0o777).toBe(0o600);
+  });
+
+  it('refuses a 402 reply about credits without a retry', async () => {
+    fetchMock.mockResolvedValueOnce(new Response(JSON.stringify({ message: 'no credits' }), { status: 402 }));
+
+    const result = await run(ttsTool, { text: 'Hello', output_path: 'a.mp3', voice_id: VOICE });
+
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toMatch(/credits/i);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('retries a 500 reply once and then reports the failure', async () => {
+    fetchMock.mockImplementation(async () => new Response('{"message":"boom"}', { status: 500 }));
+
+    const result = await run(ttsTool, { text: 'Hello', output_path: 'a.mp3', voice_id: VOICE });
+
+    expect(result.isError).toBe(true);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it('sends no request without LETTA_API_KEY and names the sign-in step', async () => {
+    delete process.env.LETTA_API_KEY;
+
+    const result = await run(ttsTool, { text: 'Hello', output_path: 'a.mp3', voice_id: VOICE });
+
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toMatch(/Authenticate with Letta Cloud/);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('writes the word timings next to the audio when with_timestamps is set', async () => {
+    const words = [{ text: 'Hello', type: 'word', start: 0, end: 0.5 }];
+    fetchMock.mockResolvedValueOnce(
+      jsonReply({
+        audio_base64: Buffer.from('abc').toString('base64'),
+        alignment: {},
+        normalized_alignment: {},
+        words,
+      }),
+    );
+
+    const result = await run(ttsTool, { text: 'Hello', output_path: 'a.mp3', voice_id: VOICE, with_timestamps: true });
+
+    expect(result.isError).toBeUndefined();
+    expect(urls()[0]).toBe('https://x.test/v1/audio/speech/with-timestamps');
+    expect(readFileSync(join(projectRoot, 'a.mp3'), 'utf8')).toBe('abc');
+    expect(JSON.parse(readFileSync(join(projectRoot, 'a.json'), 'utf8')).words).toEqual(words);
+    expect(existsSync(join(projectRoot, 'a.json'))).toBe(true);
+  });
+});
+
+describe('generate_music in the music group', () => {
+  it('is registered only when the music group is named in OMC_ENABLE_TOOLS', () => {
+    expect(buildOptInTools({ OMC_ENABLE_TOOLS: 'music' }).map((tool) => tool.name)).toContain('generate_music');
+    expect(buildOptInTools({}).map((tool) => tool.name)).not.toContain('generate_music');
+  });
+
+  it('refuses a length under 3 seconds before any request', async () => {
+    const result = await run(generateMusicTool, { prompt: 'lofi', music_length_ms: 2000, output_path: 'm.mp3' });
+
+    expect(result.isError).toBe(true);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('streams the song to the file with the format in the query and not in the body', async () => {
+    fetchMock.mockResolvedValueOnce(audioReply(Buffer.from('song')));
+
+    const result = await run(generateMusicTool, { prompt: 'lofi', music_length_ms: 30000, output_path: 'm.mp3' });
+
+    expect(result.isError).toBeUndefined();
+    expect(urls()[0]).toBe('https://x.test/v1/audio/music/stream?output_format=mp3_48000_192');
+    expect(bodyOf(0)).toMatchObject({ prompt: 'lofi', music_length_ms: 30000, model_id: 'music_v2_5' });
+    expect(bodyOf(0)).not.toHaveProperty('output_format');
+    expect(readFileSync(join(projectRoot, 'm.mp3'), 'utf8')).toBe('song');
+  });
+
+  it('refuses a plan with 31 chunks, or a prompt together with a plan, before any request', async () => {
+    const tooMany = await run(generateMusicTool, {
+      composition_plan: { chunks: Array.from({ length: 31 }, (_, index) => chunk(index)) },
+      output_path: 'm.mp3',
+    });
+    const both = await run(generateMusicTool, {
+      prompt: 'lofi',
+      composition_plan: { chunks: [chunk(0)] },
+      output_path: 'm.mp3',
+    });
+
+    expect(tooMany.isError).toBe(true);
+    expect(both.isError).toBe(true);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+});
+
+describe('letta video provider of video_generate', () => {
+  const config = readMediaConfig(emptyConfigDir);
+  const env = () => ({ OMC_VIDEO_PROVIDER: 'letta', LETTA_BASE_URL: BASE, LETTA_API_KEY: KEY });
+  const models = {
+    data: [
+      {
+        id: 'bytedance/seedance-2.5',
+        supported_durations: [4, 6, 8],
+        supported_resolutions: ['720p'],
+        supported_aspect_ratios: ['16:9'],
+      },
+    ],
+  };
+
+  it('refuses a duration outside the model set before POST /v1/videos', async () => {
+    fetchMock.mockResolvedValueOnce(jsonReply(models));
+
+    await expect(
+      lettaVideoAdapter.start({ kind: 'video', prompt: 'a fox', params: { duration: 7 }, config, env: env() }),
+    ).rejects.toThrow(/duration/);
+    expect(urls()).toEqual(['https://x.test/v1/videos/models']);
+  });
+
+  it('submits a job with the values the model lists', async () => {
+    fetchMock.mockResolvedValueOnce(jsonReply(models));
+    fetchMock.mockResolvedValueOnce(jsonReply({ id: 'vid1', polling_url: 'https://x.test/v1/videos/vid1', status: 'pending' }));
+
+    const handle = await lettaVideoAdapter.start({ kind: 'video', prompt: 'a fox', params: { duration: 6 }, config, env: env() });
+
+    expect(urls()[1]).toBe('https://x.test/v1/videos');
+    expect(bodyOf(1)).toMatchObject({ model: 'bytedance/seedance-2.5', prompt: 'a fox', duration: 6 });
+    expect(handle).toMatchObject({ id: 'vid1' });
+  });
+
+  it('polls until completed and downloads the content with the auth header', async () => {
+    const handle = { base: BASE, id: 'vid1' };
+    fetchMock.mockResolvedValueOnce(jsonReply({ status: 'pending' }));
+    fetchMock.mockResolvedValueOnce(jsonReply({ status: 'in_progress' }));
+    fetchMock.mockResolvedValueOnce(jsonReply({ status: 'completed' }));
+
+    const states = [];
+    for (let i = 0; i < 3; i += 1) states.push((await lettaVideoAdapter.poll(handle, { env: env() })).state);
+    const download = await lettaVideoAdapter.download(handle, { env: env(), kind: 'video', config });
+
+    expect(states).toEqual(['running', 'running', 'done']);
+    expect(download).toMatchObject({
+      url: 'https://x.test/v1/videos/vid1/content?index=0',
+      trustedBase: BASE,
+      headers: { authorization: `Bearer ${KEY}` },
+    });
+  });
+
+  it('reports an expired job with its error text', async () => {
+    fetchMock.mockResolvedValueOnce(jsonReply({ status: 'expired', error: 'x' }));
+
+    const result = await lettaVideoAdapter.poll({ base: BASE, id: 'vid1' }, { env: env() });
+
+    expect(result).toEqual({ state: 'failed', error: 'x' });
+  });
+
+  it('is refused without LETTA_API_KEY and sends no request', async () => {
+    await expect(
+      lettaVideoAdapter.start({ kind: 'video', prompt: 'a fox', config, env: { OMC_VIDEO_PROVIDER: 'letta', LETTA_BASE_URL: BASE } }),
+    ).rejects.toThrow(/Authenticate with Letta Cloud/);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('is chosen only by OMC_VIDEO_PROVIDER=letta and never for music', () => {
+    expect(providerChain('video', config, env(), undefined)[0]).toBe('letta');
+    expect(providerChain('video', config, { LETTA_BASE_URL: BASE, LETTA_API_KEY: KEY }, undefined)).not.toContain('letta');
+    expect(providerChain('music', config, env(), undefined)).not.toContain('letta');
+  });
+});
