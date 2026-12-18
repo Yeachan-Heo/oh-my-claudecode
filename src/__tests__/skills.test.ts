@@ -189,6 +189,7 @@ describe('Builtin Skills', () => {
         'refit',
         'release',
         'remember',
+        'repo-recap',
         'research',
         'sdd',
         'self-improve',
