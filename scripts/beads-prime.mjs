@@ -5,22 +5,30 @@
  *
  * - taskTool beads: the output of `bd prime --hook-json`. Without bd: the static instructions and the reason.
  *   Nothing is printed when the user's settings already run `bd prime` at SessionStart.
+ *   With OMC_BEADS_WEB_INSTALL=1 in a remote session (CLAUDE_CODE_REMOTE=true) and no bd on PATH, bd is installed by a
+ *   detached child: npm first, then go install, then `bd init --quiet` when the project has no .beads/ directory.
  * - taskTool beads-rust: the static instructions.
  * - any other value, builtin included: the .beads/ hint when OMC_BEADS_DETECT=1.
  *
  * The output is capped at 9500 characters. Every failure exits 0 without output.
  */
-import { spawnSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { spawn, spawnSync } from 'node:child_process';
+import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, statSync, unlinkSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { getClaudeConfigDir } from './lib/config-dir.mjs';
 import { beadsDetectMessage } from './lib/beads-detect.mjs';
 import { readStdin } from './lib/stdin.mjs';
+import { resolveOmcStateRoot } from './lib/state-root.mjs';
 
-const PLUGIN_ROOT = process.env.CLAUDE_PLUGIN_ROOT || join(dirname(fileURLToPath(import.meta.url)), '..');
+const SELF = fileURLToPath(import.meta.url);
+const PLUGIN_ROOT = process.env.CLAUDE_PLUGIN_ROOT || join(dirname(SELF), '..');
 const CONTEXT_LIMIT = 9500;
 const BD_PRIME_TIMEOUT_MS = 7000;
+const INSTALL_TIMEOUT_MS = 600_000;
+const INSTALL_FLAG = '--install-beads';
+const INSTALL_LOCK_STALE_MS = 10 * 60 * 1000;
+const GO_BIN_PATH_LINE = 'export PATH="$PATH:$HOME/go/bin"';
 
 function parseObject(text) {
   try {
@@ -49,6 +57,10 @@ function userRunsBdPrime(settingsPaths) {
   });
 }
 
+function bdAvailable(cwd) {
+  return spawnSync('bd', ['--version'], { cwd, stdio: 'ignore', timeout: 5000, windowsHide: true }).status === 0;
+}
+
 function runBdPrime(cwd) {
   const result = spawnSync('bd', ['prime', '--hook-json'], {
     cwd,
@@ -65,6 +77,104 @@ function runBdPrime(cwd) {
   const context = parseObject(result.stdout).hookSpecificOutput?.additionalContext;
   if (typeof context === 'string') return { ok: true, context };
   return { ok: false, reason: 'bd prime printed no additionalContext' };
+}
+
+// Remote sessions start with a fresh PATH; the Go install location is added through CLAUDE_ENV_FILE once.
+function ensureGoBinOnPath(envFile) {
+  if (!envFile) return;
+  try {
+    const current = existsSync(envFile) ? readFileSync(envFile, 'utf8') : '';
+    if (!current.split('\n').includes(GO_BIN_PATH_LINE)) appendFileSync(envFile, `${GO_BIN_PATH_LINE}\n`);
+  } catch {
+    // The install still works through an absolute path when the variable file is unavailable.
+  }
+}
+
+// One install at a time: the lock is created exclusively, and a lock older than the stale limit is replaced.
+function acquireInstallLock(lock) {
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      closeSync(openSync(lock, 'wx'));
+      return true;
+    } catch (error) {
+      if (error?.code !== 'EEXIST') return false;
+      try {
+        if (Date.now() - statSync(lock).mtimeMs < INSTALL_LOCK_STALE_MS) return false;
+        unlinkSync(lock);
+      } catch {
+        return false;
+      }
+    }
+  }
+  return false;
+}
+
+function startBeadsInstall(cwd, omcRoot) {
+  try {
+    const child = spawn(process.execPath, [SELF, INSTALL_FLAG, cwd, omcRoot], {
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: true,
+      env: process.env,
+    });
+    child.on('error', () => {});
+    child.unref();
+  } catch {
+    // Installing is best-effort; the session continues with the static instructions.
+  }
+}
+
+// Runs in the detached child. The log records outcomes and exit codes only, never the environment.
+function installBeads(cwd, omcRoot) {
+  const stateDir = join(omcRoot, 'state');
+  const lock = join(stateDir, 'beads-install.lock');
+  const log = join(stateDir, 'beads-install.log');
+  try {
+    mkdirSync(stateDir, { recursive: true });
+  } catch {
+    return;
+  }
+  const note = (line) => {
+    try {
+      appendFileSync(log, `${new Date().toISOString()} ${line}\n`);
+    } catch {
+      // A missing log does not change the install.
+    }
+  };
+  if (!acquireInstallLock(lock)) return;
+  try {
+    if (bdAvailable(cwd)) return;
+    const npm = spawnSync('npm', ['install', '-g', '@beads/bd'], { cwd, stdio: 'ignore', timeout: INSTALL_TIMEOUT_MS, windowsHide: true });
+    note(`npm install -g @beads/bd: exit ${npm.status}`);
+    if (npm.status !== 0 && spawnSync('go', ['version'], { stdio: 'ignore', windowsHide: true }).status === 0) {
+      const go = spawnSync('go', ['install', 'github.com/steveyegge/beads/cmd/bd@latest'], {
+        cwd,
+        stdio: 'ignore',
+        timeout: INSTALL_TIMEOUT_MS,
+        windowsHide: true,
+        env: { ...process.env, CGO_ENABLED: '1', GOFLAGS: '-tags=gms_pure_go' },
+      });
+      note(`go install github.com/steveyegge/beads/cmd/bd@latest: exit ${go.status}`);
+    }
+    if (bdAvailable(cwd) && !existsSync(join(cwd, '.beads'))) {
+      const init = spawnSync('bd', ['init', '--quiet'], { cwd, stdio: 'ignore', timeout: INSTALL_TIMEOUT_MS, windowsHide: true });
+      note(`bd init --quiet: exit ${init.status}`);
+    }
+  } finally {
+    try {
+      unlinkSync(lock);
+    } catch {
+      // The lock is already gone.
+    }
+    note('finished');
+  }
+}
+
+async function maybeInstallBeads(cwd) {
+  if (process.env.OMC_BEADS_WEB_INSTALL !== '1' || process.env.CLAUDE_CODE_REMOTE !== 'true') return;
+  if (bdAvailable(cwd)) return;
+  ensureGoBinOnPath(process.env.CLAUDE_ENV_FILE);
+  startBeadsInstall(cwd, await resolveOmcStateRoot(cwd));
 }
 
 async function loadBeadsContext() {
@@ -84,6 +194,7 @@ async function main() {
 
   let context = null;
   if (taskTool === 'beads' || taskTool === 'beads-rust') {
+    if (taskTool === 'beads') await maybeInstallBeads(cwd);
     const beads = await loadBeadsContext();
     if (!beads) return;
     const userPrime = taskTool === 'beads' && userRunsBdPrime([
@@ -104,4 +215,8 @@ async function main() {
   }));
 }
 
-main().catch(() => {});
+if (process.argv[2] === INSTALL_FLAG) {
+  installBeads(process.argv[3], process.argv[4]);
+} else {
+  main().catch(() => {});
+}
