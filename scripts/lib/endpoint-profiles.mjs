@@ -60,6 +60,7 @@ export function endpointProfilesFilePath(env = process.env) {
 }
 
 const isPlain = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
+const hasControlCharacter = (text) => [...text].some((ch) => ch.charCodeAt(0) < 32 || ch.charCodeAt(0) === 127);
 
 // The address rule: https, or http for a loopback name only; no user info. The same names are accepted for http, not for keys.
 function checkBaseUrl(name, text) {
@@ -159,7 +160,7 @@ export function parseEndpointRegistry(text, { onWarning } = {}) {
   if (names.length > MAX_PROFILES) throw new EndpointProfileError('limit', `at most ${MAX_PROFILES} endpoint profiles (found ${names.length})`);
   const profiles = {};
   for (const name of names) {
-    if (name.length === 0 || name.length > MAX_NAME_LENGTH || /[\s\u0000-\u001f\u007f]/.test(name)) {
+    if (name.length === 0 || name.length > MAX_NAME_LENGTH || /\s/.test(name) || hasControlCharacter(name)) {
       throw new EndpointProfileError('bad_field', `endpoint profile name must be 1 to ${MAX_NAME_LENGTH} characters without spaces or control characters`);
     }
     profiles[name] = resolveProfile(name, doc.profiles[name], warn);
