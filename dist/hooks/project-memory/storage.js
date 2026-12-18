@@ -6,7 +6,8 @@ import fs from 'fs/promises';
 import path from 'path';
 import { CACHE_EXPIRY_MS } from './constants.js';
 import { atomicWriteJson } from '../../lib/atomic-write.js';
-import { getWorktreeProjectMemoryPath } from '../../lib/worktree-paths.js';
+import { realpathSync } from 'fs';
+import { findWorkspaceRoot, getGitTopLevel, getOmcRoot, getWorktreeProjectMemoryPath } from '../../lib/worktree-paths.js';
 import { lockPathFor, withFileLock } from '../../lib/file-lock.js';
 /**
  * Get the path to the project memory file
@@ -33,8 +34,18 @@ export function normalizeProjectMemory(memory) {
  */
 export async function loadProjectMemory(projectRoot) {
     const memoryPath = getMemoryPath(projectRoot);
+    let content;
     try {
-        const content = await fs.readFile(memoryPath, 'utf-8');
+        content = await fs.readFile(memoryPath, 'utf-8');
+    }
+    catch (_error) {
+        return loadLegacySharedMemory(projectRoot);
+    }
+    return parseProjectMemory(content);
+}
+/** Parse and validate persisted project memory. Returns null when invalid. */
+function parseProjectMemory(content) {
+    try {
         const memory = JSON.parse(content);
         // Basic validation
         if (!memory.version || !memory.projectRoot || !memory.lastScanned) {
@@ -43,9 +54,37 @@ export async function loadProjectMemory(projectRoot) {
         return normalizeProjectMemory(memory);
     }
     catch (_error) {
-        // File doesn't exist or invalid JSON
         return null;
     }
+}
+function canonicalPath(p) {
+    const resolved = path.resolve(p);
+    try {
+        return realpathSync(resolved);
+    }
+    catch {
+        return resolved;
+    }
+}
+/**
+ * Directories outside git used to share one <anchor>/.omc/project-memory.json.
+ * Adopt that file only for the project it names, and only while the
+ * per-directory file is missing. The shared file stays on disk.
+ */
+async function loadLegacySharedMemory(projectRoot) {
+    if (getGitTopLevel(projectRoot) || findWorkspaceRoot(projectRoot))
+        return null;
+    let memory;
+    try {
+        const legacyPath = path.join(getOmcRoot(projectRoot), 'project-memory.json');
+        memory = parseProjectMemory(await fs.readFile(legacyPath, 'utf-8'));
+    }
+    catch {
+        return null;
+    }
+    if (!memory)
+        return null;
+    return canonicalPath(String(memory.projectRoot)) === canonicalPath(projectRoot) ? memory : null;
 }
 /**
  * Save project memory to disk
