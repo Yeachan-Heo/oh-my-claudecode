@@ -60,6 +60,8 @@ interface LiveSession {
 class AcpAgentServer {
   private readonly peer: JsonRpcPeer;
   private readonly sessions = new Map<string, LiveSession>();
+  /** Set by initialize: the editor reads files (fs/read_text_file), so sessions get editor_read. */
+  private readsFiles = false;
 
   constructor(input: Readable, output: Writable, limit: number, onFatal: (error: AcpError) => void) {
     this.peer = new JsonRpcPeer(
@@ -82,7 +84,7 @@ class AcpAgentServer {
   private async dispatch(method: string, params: unknown): Promise<unknown> {
     switch (method) {
       case 'initialize':
-        return this.initialize();
+        return this.initialize(params);
       case 'session/new':
         return this.newSession(params);
       case 'session/load':
@@ -116,7 +118,8 @@ class AcpAgentServer {
     }
   }
 
-  private initialize(): unknown {
+  private initialize(params: unknown): unknown {
+    this.readsFiles = recordOf(recordOf(recordOf(params).clientCapabilities).fs).readTextFile === true;
     return {
       protocolVersion: ACP_PROTOCOL_VERSION,
       agentCapabilities: {
@@ -209,6 +212,7 @@ class AcpAgentServer {
       cwd: record.cwd,
       mcpServers,
       ...(conversation ?? {}),
+      ...(this.readsFiles ? { readEditorFile: (path: string) => this.readEditorFile(record.id, path) } : {}),
         onSessionId: (sdkSessionId) => {
         record.sdkSessionId = sdkSessionId;
         record.updatedAt = new Date().toISOString();
@@ -302,6 +306,13 @@ class AcpAgentServer {
     } catch {
       return false;
     }
+  }
+
+  /** The text of a file as the editor has it (fs/read_text_file, unsaved changes included). */
+  private async readEditorFile(sessionId: string, path: string): Promise<string> {
+    const content = recordOf(await this.peer.request('fs/read_text_file', { sessionId, path })).content;
+    if (typeof content !== 'string') throw new Error(`the editor returned no text for ${path}`);
+    return content;
   }
 
   private sessionFor(sessionId: string): LiveSession {

@@ -15,6 +15,7 @@ import {
 } from '@anthropic-ai/claude-agent-sdk';
 import { createOmcSession } from '../../index.js';
 import { AcpError } from '../jsonrpc.js';
+import { EDITOR_SERVER, type ReadEditorFile, editorServer } from './editor.js';
 import { omcPluginRoot } from './plugin-root.js';
 
 export type StopReason = 'end_turn' | 'cancelled' | 'max_turn_requests';
@@ -47,6 +48,8 @@ export interface AgentSessionOptions {
   onSessionId?: (sessionId: string) => void;
   /** Called with the slash command names the SDK reports at startup (system/init). */
   onCommands?: (names: string[]) => void;
+  /** Reads a file as the editor shows it. Given only when the client can read files (editor_read). */
+  readEditorFile?: ReadEditorFile;
 }
 
 interface Turn {
@@ -71,12 +74,13 @@ export class AgentSession {
     this.onSessionId = options.onSessionId;
     this.onCommands = options.onCommands;
     const base = createOmcSession({ workingDirectory: options.cwd }).queryOptions.options;
+    const editor = options.readEditorFile === undefined ? {} : { [EDITOR_SERVER]: editorServer(options.readEditorFile) };
     const sdkOptions = {
       ...base,
       includePartialMessages: true,
       canUseTool: (toolName: string, input: Block, extra: { toolUseID: string }) =>
         this.permit(toolName, input, extra.toolUseID),
-      mcpServers: { ...base.mcpServers, ...options.mcpServers },
+      mcpServers: { ...base.mcpServers, ...editor, ...options.mcpServers },
       // createOmcSession() does not load the plugin; without it the session has no OMC hooks or skills.
       plugins: [{ type: 'local', path: omcPluginRoot() }],
       ...(options.resume !== undefined ? { resume: options.resume } : {}),
