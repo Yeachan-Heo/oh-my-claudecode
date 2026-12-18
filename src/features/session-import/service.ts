@@ -1,11 +1,18 @@
 import { createHash } from 'crypto';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'fs';
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'fs';
 import { basename, join, parse } from 'path';
 import { parseClaudeCodeTranscript, parseClaudeExport } from './claude.js';
 import { parseCodexRollout } from './codex.js';
 import { detectSessionFormat } from './detect.js';
 import { renderImportDocument } from './render.js';
-import { SessionImportError, type ImportedConversation, type ImportProviderOption, type ParsedImport } from './types.js';
+import {
+  MAX_MESSAGES,
+  SOURCE_MAX_BYTES,
+  SessionImportError,
+  type ImportedConversation,
+  type ImportProviderOption,
+  type ParsedImport,
+} from './types.js';
 
 export interface SessionImportOptions {
   /** Directory the document, provenance and quarantine files are written to (the OMC `imports/` directory). */
@@ -23,6 +30,8 @@ export interface SessionImportResult {
   messages: number;
   redactions: number;
   quarantined: number;
+  /** True when the document was cut: a message count, a message length, or the body bounds. */
+  truncated: boolean;
   sourceSha256: string;
 }
 
@@ -58,16 +67,25 @@ function parseSource(text: string, options: SessionImportOptions): ParsedImport 
  */
 export function importSessionFile(sourcePath: string, options: SessionImportOptions): SessionImportResult {
   if (!existsSync(sourcePath)) throw new SessionImportError('source_not_found', `No such file: ${basename(sourcePath)}`);
+  const size = statSync(sourcePath).size;
+  if (size > SOURCE_MAX_BYTES) {
+    throw new SessionImportError(
+      'content_too_large',
+      `The source is ${size} bytes; the import limit is ${SOURCE_MAX_BYTES / (1024 * 1024)} MiB. Export a shorter session or trim the file.`,
+    );
+  }
   const bytes = readFileSync(sourcePath);
   const sourceSha256 = sha256(bytes);
   const parsed = parseSource(bytes.toString('utf8'), options);
   const { conversation } = parsed;
+  const rendered = renderImportDocument(conversation);
+  const messages = Math.min(conversation.messages.length, MAX_MESSAGES);
 
   const base = `${slugFor(conversation, sourcePath)}-${sourceSha256.slice(0, 8)}`;
   mkdirSync(options.importsDir, { recursive: true, mode: 0o700 });
   const documentPath = join(options.importsDir, `${base}.md`);
   const provenancePath = join(options.importsDir, `${base}.provenance.json`);
-  writeFileSync(documentPath, renderImportDocument(conversation), { mode: 0o600 });
+  writeFileSync(documentPath, rendered.text, { mode: 0o600 });
 
   const provenance = {
     schemaVersion: 1,
@@ -80,9 +98,10 @@ export function importSessionFile(sourcePath: string, options: SessionImportOpti
     sourceSha256,
     sourceBytes: bytes.length,
     importedAt: new Date().toISOString(),
-    messages: conversation.messages.length,
+    messages,
     redactions: parsed.redactions,
     quarantined: parsed.quarantined,
+    truncated: rendered.truncated,
     documentFile: basename(documentPath),
   };
   writeFileSync(provenancePath, `${JSON.stringify(provenance, null, 2)}\n`, { mode: 0o600 });
@@ -100,9 +119,10 @@ export function importSessionFile(sourcePath: string, options: SessionImportOpti
     documentPath,
     provenancePath,
     ...(quarantinePath ? { quarantinePath } : {}),
-    messages: conversation.messages.length,
+    messages,
     redactions: parsed.redactions,
     quarantined: parsed.quarantined,
+    truncated: rendered.truncated,
     sourceSha256,
   };
 }

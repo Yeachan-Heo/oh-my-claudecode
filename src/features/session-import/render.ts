@@ -2,12 +2,51 @@
  * The imported continuation document: the conversation as Markdown inside an `<imported-session>` block.
  * Adapted from gajae-code (MIT), packages/coding-agent/src/session-import/provider-service.ts (renderImportContext).
  */
-import type { ImportedConversation } from './types.js';
+import {
+  MAX_DOCUMENT_HEAD_CHARS,
+  MAX_DOCUMENT_TAIL_CHARS,
+  MAX_MESSAGE_CHARS,
+  MAX_MESSAGES,
+  type ImportedConversation,
+  type ImportedMessage,
+} from './types.js';
 
-export function renderImportDocument(conversation: ImportedConversation): string {
+const MESSAGE_NOTE = `\n[… message cut at ${MAX_MESSAGE_CHARS} characters …]`;
+
+function boundMessageText(text: string): string {
+  return text.length <= MAX_MESSAGE_CHARS ? text : `${text.slice(0, MAX_MESSAGE_CHARS - MESSAGE_NOTE.length)}${MESSAGE_NOTE}`;
+}
+
+/**
+ * Bound a body above head + tail characters to its first 20000 and last 100000 characters, with a note on what was
+ * elided between them.
+ */
+export function boundDocumentBody(body: string): { text: string; truncated: boolean } {
+  const limit = MAX_DOCUMENT_HEAD_CHARS + MAX_DOCUMENT_TAIL_CHARS;
+  if (body.length <= limit) return { text: body, truncated: false };
+  const elided = body.length - MAX_DOCUMENT_HEAD_CHARS - MAX_DOCUMENT_TAIL_CHARS;
+  const note = `\n\n[… ${elided} characters were elided to bound context; the head and the tail of the conversation are kept …]\n\n`;
+  return {
+    text: `${body.slice(0, MAX_DOCUMENT_HEAD_CHARS)}${note}${body.slice(body.length - MAX_DOCUMENT_TAIL_CHARS)}`,
+    truncated: true,
+  };
+}
+
+function renderMessage(message: ImportedMessage): string | undefined {
+  const blocks: string[] = [];
+  if (message.text) blocks.push(boundMessageText(message.text));
+  if (message.toolEvidence && message.toolEvidence.length > 0) {
+    blocks.push(['Tool/file evidence:', ...message.toolEvidence.map((line) => `  ${line}`)].join('\n'));
+  }
+  if (blocks.length === 0) return undefined;
+  const speaker = message.role === 'user' ? 'User' : 'Assistant';
+  return `### ${speaker}\n\n${blocks.join('\n\n')}\n`;
+}
+
+export function renderImportDocument(conversation: ImportedConversation): { text: string; truncated: boolean } {
   const providerName = conversation.provider === 'codex' ? 'Codex' : 'Claude';
   const titleLine = conversation.title ? ` titled "${conversation.title}"` : '';
-  const lines: string[] = [
+  const header: string[] = [
     `<imported-session provider="${conversation.provider}" format="${conversation.format}">`,
     '',
     `The conversation below was imported from an external ${providerName} session transcript${titleLine}.`,
@@ -15,18 +54,17 @@ export function renderImportDocument(conversation: ImportedConversation): string
     'Continue this conversation naturally as its current participant.',
     '',
   ];
-  if (conversation.cwd) lines.push(`Original workspace: ${conversation.cwd}`, '');
+  if (conversation.cwd) header.push(`Original workspace: ${conversation.cwd}`, '');
 
-  for (const message of conversation.messages) {
-    const speaker = message.role === 'user' ? 'User' : 'Assistant';
-    const blocks: string[] = [];
-    if (message.text) blocks.push(message.text);
-    if (message.toolEvidence && message.toolEvidence.length > 0) {
-      blocks.push(['Tool/file evidence:', ...message.toolEvidence.map((line) => `  ${line}`)].join('\n'));
-    }
-    if (blocks.length === 0) continue;
-    lines.push(`### ${speaker}`, '', blocks.join('\n\n'), '');
+  const kept = conversation.messages.slice(0, MAX_MESSAGES);
+  const parts = kept.map(renderMessage).filter((part): part is string => part !== undefined);
+  let omittedNote = '';
+  if (conversation.messages.length > MAX_MESSAGES) {
+    const omitted = conversation.messages.length - MAX_MESSAGES;
+    omittedNote = `[… ${omitted} later message${omitted === 1 ? '' : 's'} omitted: the import keeps the first ${MAX_MESSAGES} messages …]\n`;
   }
-  lines.push('</imported-session>', '');
-  return lines.join('\n');
+  const body = boundDocumentBody(parts.join('\n'));
+  const footer = ['</imported-session>', ''];
+  const text = [...header, body.text, omittedNote, ...footer].join('\n');
+  return { text, truncated: body.truncated || omittedNote !== '' };
 }
