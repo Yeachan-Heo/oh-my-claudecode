@@ -1,0 +1,202 @@
+// Tests of skills/doc-delivery/scripts/document-renderer.mjs: it selects a renderer from the skills advertised in the
+// session, a saved choice, or the omc docs export fallback. It never runs or installs a renderer, so each case runs the
+// script in a child process inside a temporary directory and checks only its output and exit code (0 selected, 1 error,
+// 2 a choice is needed).
+import { spawnSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { afterEach, describe, expect, it } from 'vitest';
+
+const SCRIPT = join(fileURLToPath(new URL('.', import.meta.url)), '..', '..', 'skills', 'doc-delivery', 'scripts', 'document-renderer.mjs');
+
+const dirs: string[] = [];
+
+function tempDir(): string {
+  const dir = mkdtempSync(join(tmpdir(), 'doc-renderer-'));
+  dirs.push(dir);
+  return dir;
+}
+
+function write(path: string, content: string): string {
+  mkdirSync(join(path, '..'), { recursive: true });
+  writeFileSync(path, content);
+  return path;
+}
+
+function run(args: string[], cwd: string = tempDir()) {
+  const r = spawnSync(process.execPath, [SCRIPT, ...args], { encoding: 'utf8', cwd });
+  return { status: r.status, stdout: r.stdout, stderr: r.stderr };
+}
+
+function json(r: { stdout: string }): Record<string, unknown> {
+  return JSON.parse(r.stdout) as Record<string, unknown>;
+}
+
+afterEach(() => {
+  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
+
+describe('document-renderer.mjs: selection of an advertised skill', () => {
+  it('selects the only advertised <namespace>:<format> skill', () => {
+    const r = run(['--format', 'pptx', '--available-skill', 'anthropic-skills:pptx', 'notes.md']);
+    expect(r.status).toBe(0);
+    expect(json(r)).toMatchObject({ format: 'pptx', skill: 'anthropic-skills:pptx', selection: 'discovered' });
+  });
+
+  it('prefers document-skills:<format> over another advertised skill for the same format', () => {
+    const r = run([
+      '--format', 'pptx',
+      '--available-skill', 'anthropic-skills:pptx',
+      '--available-skill', 'document-skills:pptx',
+      'notes.md',
+    ]);
+    expect(r.status).toBe(0);
+    expect(json(r)).toMatchObject({ skill: 'document-skills:pptx', selection: 'default' });
+  });
+
+  it('several advertised renderers for one format need a choice: exit 2, both names listed', () => {
+    const r = run(['--format', 'pptx', '--available-skill', 'a:pptx', '--available-skill', 'b:pptx', 'notes.md']);
+    expect(r.status).toBe(2);
+    expect(r.stdout).toBe('');
+    expect(r.stderr).toContain('a:pptx');
+    expect(r.stderr).toContain('b:pptx');
+  });
+
+  it('a skill name outside the allowed grammar is refused (exit 1)', () => {
+    const r = run(['--format', 'pptx', '--available-skill', 'bad name', 'notes.md']);
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain('bad name');
+  });
+
+  it('xlsx without an advertised skill has no renderer (exit 1)', () => {
+    const r = run(['--format', 'xlsx', 'notes.md']);
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain('No renderer for xlsx');
+  });
+
+  it('xlsx with an advertised skill is selected through that skill', () => {
+    const r = run(['--format', 'xlsx', '--available-skill', 'sheets:xlsx', 'notes.md']);
+    expect(r.status).toBe(0);
+    expect(json(r)).toMatchObject({ format: 'xlsx', skill: 'sheets:xlsx' });
+  });
+});
+
+describe('document-renderer.mjs: explicit and saved choices never change silently', () => {
+  it('a saved choice naming a skill that is not advertised is unavailable (exit 1)', () => {
+    const dir = tempDir();
+    const config = write(join(dir, 'renderers.json'), JSON.stringify({ pptx: { skill: 'house:slides' } }));
+    const r = run(['--format', 'pptx', '--available-skill', 'anthropic-skills:pptx', '--config', config, 'notes.md'], dir);
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain('unavailable');
+    expect(r.stdout).toBe('');
+  });
+
+  it('an explicit renderer that is not advertised is unavailable and is not replaced by the fallback', () => {
+    const r = run(['--format', 'docx', '--renderer', 'docx', '--available-skill', 'anthropic-skills:docx', 'notes.md']);
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain('unavailable');
+  });
+
+  it('an explicit renderer ignores a malformed config file', () => {
+    const dir = tempDir();
+    const config = write(join(dir, 'renderers.json'), '{ not json');
+    const r = run(['--format', 'docx', '--renderer', 'docx', '--available-skill', 'docx', '--config', config, 'notes.md'], dir);
+    expect(r.status).toBe(0);
+    expect(json(r)).toMatchObject({ skill: 'docx', selection: 'request' });
+  });
+
+  it('without an explicit renderer, a malformed config file is an error (exit 1)', () => {
+    const dir = tempDir();
+    const config = write(join(dir, 'renderers.json'), '{ not json');
+    const r = run(['--format', 'docx', '--available-skill', 'docx', '--config', config, 'notes.md'], dir);
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain('not valid JSON');
+  });
+
+  it('a saved choice is used together with its template', () => {
+    const dir = tempDir();
+    const template = write(join(dir, 'Board template.pptx'), 'template');
+    const config = write(join(dir, 'renderers.json'), JSON.stringify({ pptx: { skill: 'house:slides', template } }));
+    const r = run(['--format', 'pptx', '--available-skill', 'house:slides', '--config', config, 'notes.md'], dir);
+    expect(r.status).toBe(0);
+    expect(json(r)).toMatchObject({ skill: 'house:slides', template: resolve(template), selection: 'config' });
+  });
+
+  it('the project config under the git root is read when --config is absent', () => {
+    const root = tempDir();
+    mkdirSync(join(root, '.git'));
+    write(join(root, '.omc', 'document-renderers.json'), JSON.stringify({ pptx: { skill: 'house:slides' } }));
+    const nested = join(root, 'a', 'b');
+    mkdirSync(nested, { recursive: true });
+    const r = run(['--format', 'pptx', '--available-skill', 'house:slides', 'notes.md'], nested);
+    expect(r.status).toBe(0);
+    expect(json(r)).toMatchObject({ skill: 'house:slides', selection: 'config' });
+  });
+});
+
+describe('document-renderer.mjs: templates and the omc docs export fallback', () => {
+  it('an explicit template that names no file is an error (exit 1)', () => {
+    const r = run(['--format', 'pptx', '--available-skill', 'a:pptx', '--template', join(tempDir(), 'missing.pptx'), 'notes.md']);
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain('existing file');
+  });
+
+  it('with no advertised docx skill and an existing template, docx falls back to omc docs export with the template', () => {
+    const dir = tempDir();
+    const template = write(join(dir, 'brand.docx'), 'template');
+    const r = run(['--format', 'docx', '--template', template, 'notes.md'], dir);
+    expect(r.status).toBe(0);
+    expect(json(r)).toMatchObject({
+      format: 'docx',
+      renderer: 'omc-docs-export',
+      selection: 'builtin',
+      command: ['omc', 'docs', 'export', 'notes.md', '--to', 'docx', '--out', 'notes.docx', '--reference-doc', resolve(template)],
+    });
+  });
+
+  it('the fallback command has no --reference-doc when no template is given', () => {
+    const r = run(['--format', 'pdf', 'notes.md']);
+    expect(r.status).toBe(0);
+    expect(json(r).command).toEqual(['omc', 'docs', 'export', 'notes.md', '--to', 'pdf', '--out', 'notes.pdf']);
+  });
+
+  it('an explicit --out is passed through to the fallback command', () => {
+    const r = run(['--format', 'pdf', '--out', 'out/notes.pdf', 'notes.md']);
+    expect(r.status).toBe(0);
+    expect(json(r).command).toEqual(['omc', 'docs', 'export', 'notes.md', '--to', 'pdf', '--out', 'out/notes.pdf']);
+  });
+
+  it('an advertised skill for another format does not block the fallback for pptx', () => {
+    const r = run(['--format', 'pptx', '--available-skill', 'anthropic-skills:docx', 'notes.md']);
+    expect(r.status).toBe(0);
+    expect(json(r)).toMatchObject({ format: 'pptx', renderer: 'omc-docs-export' });
+  });
+});
+
+describe('document-renderer.mjs: command line', () => {
+  it('an unknown option is refused (exit 1)', () => {
+    const r = run(['--format', 'pptx', '--bogus', 'x', 'notes.md']);
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain('unknown option --bogus');
+  });
+
+  it('a value option without a value is refused (exit 1)', () => {
+    const r = run(['--format', 'pptx', '--renderer']);
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain('--renderer requires a value');
+  });
+
+  it('a missing --format or Markdown file is refused (exit 1)', () => {
+    expect(run(['notes.md']).status).toBe(1);
+    expect(run(['--format', 'pptx']).status).toBe(1);
+  });
+
+  it('the script creates nothing in the working directory', () => {
+    const dir = tempDir();
+    run(['--format', 'pdf', 'notes.md'], dir);
+    expect(existsSync(join(dir, 'notes.pdf'))).toBe(false);
+    expect(existsSync(join(dir, '.omc'))).toBe(false);
+  });
+});
