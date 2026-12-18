@@ -94,6 +94,16 @@ import {
 import { writeApprovalDecision } from "../graph/runtime/remote-approval.js";
 import { transcribe } from "../voice/stt.js";
 import {
+  channelMediaEnabled,
+  discordInboundFiles,
+  mediaLimitBytes,
+  renderInboundParts,
+  slackInboundFiles,
+  type DiscordAttachment,
+  type InboundFile,
+  type SlackFile,
+} from "./inbound-media.js";
+import {
   downloadTelegramFile,
   runFfmpeg,
   VOICE_MAX_BYTES,
@@ -1422,6 +1432,7 @@ async function pollDiscord(
       author: { id: string; username?: string };
       content: string;
       message_reference?: { message_id: string };
+      attachments?: DiscordAttachment[];
     }>;
 
     if (!Array.isArray(messages) || messages.length === 0) return;
@@ -1533,10 +1544,14 @@ async function pollDiscord(
       state.discordLastMessageId = msg.id;
       writeDaemonState(state);
 
+      const withFiles = channelMediaEnabled() && (msg.attachments?.length ?? 0) > 0;
+      const text = withFiles ? await discordMessageText(config, mapping, msg) : msg.content;
+      if (withFiles && text === "") continue;
+
       if (channelOpsEnabled()) {
         enqueueInjection({
           paneId: mapping.tmuxPaneId,
-          text: msg.content,
+          text,
           platform: "discord",
           mapping,
           messageRef: msg.id,
@@ -1547,7 +1562,7 @@ async function pollDiscord(
       // Inject reply
       const success = await injectReply(
         mapping.tmuxPaneId,
-        msg.content,
+        text,
         "discord",
         config,
         mapping,
@@ -1631,6 +1646,7 @@ export async function pollTelegram(
       req.end();
     });
 
+    const handledAlbums = new Set<string>();
     for (const update of updates) {
       const msg = update.message;
       if (!msg) {
@@ -1638,6 +1654,19 @@ export async function pollTelegram(
         state.telegramLastUpdateId = update.update_id;
         writeDaemonState(state);
         continue;
+      }
+
+      // An album is one update per photo, all with one media_group_id. The first update of the album handles it all.
+      const albumId: string | undefined = channelMediaEnabled() ? msg.media_group_id : undefined;
+      if (albumId !== undefined) {
+        if (handledAlbums.has(albumId)) {
+          if ((state.telegramLastUpdateId ?? 0) < update.update_id) {
+            state.telegramLastUpdateId = update.update_id;
+            writeDaemonState(state);
+          }
+          continue;
+        }
+        handledAlbums.add(albumId);
       }
 
       // Chat routes: a message that is not a reply to a registered notification goes to the route that covers it
@@ -1738,6 +1767,12 @@ export async function pollTelegram(
         continue;
       }
 
+      if (channelMediaEnabled() && (albumId !== undefined || telegramHasFiles(msg))) {
+        const members = albumId === undefined ? [update] : updates.filter((u) => u.message?.media_group_id === albumId);
+        await handleTelegramFiles(config, state, rateLimiter, mapping, members);
+        continue;
+      }
+
       const text = msg.text || "";
       if (!text) {
         const media = msg.voice ?? msg.audio;
@@ -1809,6 +1844,149 @@ export async function pollTelegram(
     if (message === "HTTP 401" || message === "HTTP 403") {
       noteStartupFailure(state, "telegram", message);
     }
+  }
+}
+
+/** A file of a Telegram message: a photo size or a document, as the Bot API describes it. */
+interface TelegramFileRef {
+  file_id: string;
+  file_unique_id?: string;
+  file_name?: string;
+  mime_type?: string;
+  file_size?: number;
+}
+
+/**
+ * The text of a Discord message with its attachments: the content, then one part per saved file. Its files go to the
+ * inbox of the session's project under the message id.
+ */
+async function discordMessageText(
+  config: ReplyListenerDaemonConfig,
+  mapping: SessionMapping,
+  message: { id: string; content: string; attachments?: DiscordAttachment[] },
+): Promise<string> {
+  if (!mapping.projectPath) {
+    log(`Discord files of message ${message.id} dropped: the session has no project path`);
+    return message.content;
+  }
+  const parts = await renderInboundParts(discordInboundFiles(message.attachments ?? []), {
+    inboxDir: join(mapping.projectPath, ".omc", "inbox", message.id),
+    maxBytes: mediaLimitBytes(config.mediaMaxMb),
+  });
+  return [message.content, ...parts].filter((part) => part !== "").join(" ");
+}
+
+/**
+ * The text of a Slack message with its files: the text, then one part per saved file. Files go to the inbox of the
+ * session's project under the message timestamp. Without a project path the text is injected alone.
+ */
+async function slackMessageText(
+  config: ReplyListenerDaemonConfig,
+  botToken: string,
+  mapping: SessionMapping | undefined,
+  event: { ts: string; text: string; files?: SlackFile[] },
+): Promise<string> {
+  if (!mapping?.projectPath) {
+    log(`Slack files of message ${event.ts} dropped: the session has no project path`);
+    return event.text;
+  }
+  const parts = await renderInboundParts(slackInboundFiles(event.files ?? [], botToken), {
+    inboxDir: join(mapping.projectPath, ".omc", "inbox", event.ts),
+    maxBytes: mediaLimitBytes(config.mediaMaxMb),
+  });
+  return [event.text, ...parts].filter((part) => part !== "").join(" ");
+}
+
+/** The parts of a Telegram message this module reads. */
+interface TelegramMessageParts {
+  message_id: number;
+  text?: string;
+  caption?: string;
+  media_group_id?: string;
+  photo?: TelegramFileRef[];
+  document?: TelegramFileRef;
+}
+
+/** True when the message carries a photo or a document. */
+function telegramHasFiles(message: TelegramMessageParts): boolean {
+  return (message.photo?.length ?? 0) > 0 || message.document !== undefined;
+}
+
+/** The largest photo size and the document of a message as inbound files. Photos are JPEG. */
+function telegramFiles(message: TelegramMessageParts, botToken: string): InboundFile[] {
+  const files: InboundFile[] = [];
+  const sizes = message.photo ?? [];
+  const photo = sizes[sizes.length - 1];
+  if (photo) {
+    files.push({
+      name: `${photo.file_unique_id ?? photo.file_id}.jpg`,
+      size: photo.file_size,
+      download: (dest, maxBytes) => downloadTelegramFile(botToken, photo.file_id, dest, maxBytes),
+    });
+  }
+  const document = message.document;
+  if (document) {
+    files.push({
+      name: document.file_name ?? document.file_unique_id ?? document.file_id,
+      mime: document.mime_type,
+      size: document.file_size,
+      download: (dest, maxBytes) => downloadTelegramFile(botToken, document.file_id, dest, maxBytes),
+    });
+  }
+  return files;
+}
+
+/**
+ * Saves the photos and documents of one Telegram message, or of an album, into the project inbox and injects them
+ * with the caption: "<caption> [attachment: <path>] ...". The offset is persisted before the first download
+ * (AT-MOST-ONCE). Without a project path nothing is saved and nothing is injected.
+ */
+async function handleTelegramFiles(
+  config: ReplyListenerDaemonConfig,
+  state: ReplyListenerState,
+  rateLimiter: RateLimiter,
+  mapping: SessionMapping,
+  updates: Array<{ update_id: number; message: TelegramMessageParts }>,
+): Promise<void> {
+  const lastUpdateId = Math.max(...updates.map((update) => update.update_id));
+  const messageId = updates[0].message.message_id;
+  if (!rateLimiter.canProceed()) {
+    log(`WARN: Rate limit exceeded, dropping Telegram files of message ${messageId}`);
+    state.telegramLastUpdateId = lastUpdateId;
+    writeDaemonState(state);
+    state.errors++;
+    return;
+  }
+
+  // AT-MOST-ONCE: persist offset BEFORE the download
+  state.telegramLastUpdateId = lastUpdateId;
+  writeDaemonState(state);
+
+  const caption = updates.map((update) => update.message.caption ?? update.message.text ?? "").find((part) => part !== "") ?? "";
+  const files = updates.flatMap((update) => telegramFiles(update.message, config.telegramBotToken ?? ""));
+  if (!mapping.projectPath) {
+    log(`Telegram files of message ${messageId} dropped: the session has no project path`);
+    return;
+  }
+  const parts = await renderInboundParts(files, {
+    inboxDir: join(mapping.projectPath, ".omc", "inbox", String(messageId)),
+    maxBytes: mediaLimitBytes(config.mediaMaxMb),
+  });
+  const text = [caption, ...parts].filter((part) => part !== "").join(" ");
+  if (text === "") return;
+
+  if (channelOpsEnabled()) {
+    enqueueInjection({ paneId: mapping.tmuxPaneId, text, platform: "telegram", mapping, messageRef: String(messageId) });
+    return;
+  }
+  const success = await injectReply(mapping.tmuxPaneId, text, "telegram", config, mapping);
+  if (success) {
+    state.messagesInjected++;
+    writeDaemonState(state);
+    await acknowledgeTelegramInjection(config, messageId);
+  } else {
+    state.errors++;
+    writeDaemonState(state);
   }
 }
 
@@ -2049,10 +2227,14 @@ async function pollLoop(): Promise<void> {
               return;
             }
 
+            const withFiles = channelMediaEnabled() && (event.files?.length ?? 0) > 0;
+            const text = withFiles ? await slackMessageText(config, slackBotToken ?? "", targetMapping, event) : event.text;
+            if (withFiles && text === "") return;
+
             if (channelOpsEnabled()) {
               enqueueInjection({
                 paneId: targetPaneId,
-                text: event.text,
+                text,
                 platform: "slack",
                 mapping: targetMapping,
                 messageRef: event.ts,
@@ -2063,7 +2245,7 @@ async function pollLoop(): Promise<void> {
             // Inject reply
             const success = await injectReply(
               targetPaneId,
-              event.text,
+              text,
               "slack",
               config,
               targetMapping,

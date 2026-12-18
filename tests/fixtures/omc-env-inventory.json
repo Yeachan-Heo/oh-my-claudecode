@@ -74,6 +74,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_CHANNEL_MEDIA",
+      "class": "public"
+    },
+    {
       "name": "OMC_CHANNEL_MESSAGE_TOOL",
       "class": "public"
     },

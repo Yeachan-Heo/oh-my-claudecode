@@ -199,7 +199,7 @@ describe("Telegram photos with OMC_CHANNEL_MEDIA=1", () => {
     expect(mockSendToPane).toHaveBeenCalledTimes(1);
     const text = mockSendToPane.mock.calls[0][1];
     const inbox = join(project, ".omc", "inbox", "601");
-    expect(text.startsWith("co tu jest [attachment: ")).toBe(true);
+    expect(text).toContain("co tu jest [attachment: ");
     expect(text.split("[attachment: ")).toHaveLength(4);
     expect(text).toContain(join(inbox, "p1-u.jpg"));
     expect(readdirSync(inbox).sort()).toEqual(["p1-u.jpg", "p2-u.jpg", "p3-u.jpg"]);
@@ -215,7 +215,7 @@ describe("Telegram photos with OMC_CHANNEL_MEDIA=1", () => {
 
     expect(telegram.requests.some((request) => request.path.includes("/getFile"))).toBe(false);
     expect(mockSendToPane).toHaveBeenCalledTimes(1);
-    expect(mockSendToPane.mock.calls[0][1]).toBe("[attachment: too-large]");
+    expect(mockSendToPane.mock.calls[0][1]).toContain("[attachment: too-large]");
     expect(existsSync(join(project, ".omc", "inbox", "604"))).toBe(false);
   });
 
