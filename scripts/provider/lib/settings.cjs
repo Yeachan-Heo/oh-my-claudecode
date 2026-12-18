@@ -168,6 +168,29 @@ function addProvider(settings, opts) {
   return next;
 }
 
+// Adds an account session to a settings object: the env block gets exactly seven keys (the gateway address, the client token as a header, the pool
+// marker and its port, the accounts directory, the profile name, the guard configuration) and the guard hook. No model mapping, provider marker, shim
+// PATH or apiKeyHelper is set; the env keys that the file already holds stay. The account key never reaches this function.
+function addAccountsSession(settings, opts) {
+  const { profile, baseUrl, port, token, accountsDir, guardPath } = opts;
+  const next = settings && typeof settings === 'object' && !Array.isArray(settings) ? settings : {};
+  next.env = {
+    ...(next.env && typeof next.env === 'object' && !Array.isArray(next.env) ? next.env : {}),
+    ANTHROPIC_BASE_URL: baseUrl,
+    ANTHROPIC_CUSTOM_HEADERS: `x-omc-accounts-token: ${token}`,
+    OMC_ACCOUNT_POOL: 'anthropic',
+    OMC_ALLOW_LOOPBACK_PROXY_PORT: String(port),
+    OMC_ACCOUNTS_STATE_DIR: accountsDir,
+    OMC_ACCOUNTS_PROFILE: profile.name,
+    OMC_ACCOUNTS_GUARD: guardEnv(profile),
+  };
+  const hooks = next.hooks && typeof next.hooks === 'object' ? next.hooks : {};
+  const existing = Array.isArray(hooks.PreToolUse) ? hooks.PreToolUse : [];
+  hooks.PreToolUse = [...existing, { matcher: GUARD_MATCHER, hooks: [{ type: 'command', command: guardCommand(guardPath), timeout: 10 }] }];
+  next.hooks = hooks;
+  return next;
+}
+
 // The real `claude` binary: OMC_PROVIDER_CLAUDE_BIN (override, also used by tests), then
 // profile.claudeBinary, then the first `claude` on PATH outside the shim directories. Returns
 // null when there is none, or when it resolves to `selfPath` (the wrapper must never start itself).
@@ -583,6 +606,7 @@ module.exports = {
   readKey,
   guardCommand,
   addProvider,
+  addAccountsSession,
   sweepCopies,
   shimDir,
   installShims,

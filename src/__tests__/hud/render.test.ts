@@ -625,6 +625,17 @@ describe('layout element ordering', () => {
     elementOrder,
   });
 
+  it('renders the account pool line only when the context carries an account view', async () => {
+    const plain = stripAnsi(await render(createMockContext(), createLayoutConfig()));
+    expect(plain).not.toContain('pool:');
+
+    const inSession = stripAnsi(await render({
+      ...createMockContext(),
+      accountPool: { accountId: 'b', mode: 'soft', benched: null, lastChange: null, gatewayDown: true },
+    }, createLayoutConfig()));
+    expect(inSession).toContain('pool: b · pinned (soft) · account gateway down');
+  });
+
   it('uses DEFAULT_ELEMENT_ORDER when no layout is configured', async () => {
     const context = createMockContext();
     const config = createLayoutConfig(); // no layout
@@ -992,7 +1003,7 @@ describe('Jev element', () => {
   // The main line as it was before the Jev element existed, written out rather than derived from the current defaults.
   // The next test pins the current list to this one plus 'jev', so any other change to the defaults fails there.
   const beforeJevMain = [
-    'omcLabel', 'model', 'effort', 'claudeLabel', 'enterpriseCost', 'rateLimits', 'customBuckets', 'permission', 'thinking',
+    'omcLabel', 'model', 'effort', 'claudeLabel', 'accountPool', 'enterpriseCost', 'rateLimits', 'customBuckets', 'permission', 'thinking',
     'promptTime', 'session', 'tokens', 'ralph', 'autopilot', 'prd',
     'skills', 'lastSkill', 'contextBar', 'agents', 'background',
     'callCounts', 'lastTool', 'sessionSummary',

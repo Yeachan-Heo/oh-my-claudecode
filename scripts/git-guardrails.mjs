@@ -22,9 +22,17 @@
  * block before trusting it in a session (see refit's landing rule).
  */
 
+import process from 'node:process';
 import { existsSync, readFileSync } from 'fs';
+import { resolve } from 'path';
 import { readStdin } from './lib/stdin.mjs';
 import { resolveSessionStatePathsForHook } from './lib/state-root.mjs';
+import {
+  preserveBranchTips,
+  preserveDirtyWorktree,
+  preserveMaxBytesFromEnv,
+  preserveModeFromEnv,
+} from './lib/preserve-worktree.mjs';
 import { ansiValue, tokenizeBash, walkBashParts, walkParts, wordValue } from './lib/shell-parse.mjs';
 import { GIT_WRAPPERS, wrapperTakesValue } from './lib/shell-wrappers.mjs';
 
@@ -550,14 +558,18 @@ function gitInvocation(tokens) {
   }
   if (command.executable !== 'git') return null;
   let index = command.index + 1;
+  // The directory options in the order git reads them: -C and --work-tree, each with its value.
+  const chdirs = [];
 
   while (index < tokens.length && tokens[index].startsWith('-')) {
     if (tokens[index].includes(UNDECODED)) return { label: UNDECODED_LABEL };
     if (GIT_GLOBAL_VALUE_OPTIONS.has(tokens[index])) {
       // Under xargs the value and the subcommand after it can be the input: `git -C` with the input `. push` is `git -C . push`.
       if (index + 1 >= tokens.length) return command.xargs ? { label: XARGS_LABEL } : null;
+      if (tokens[index] === '-C' || tokens[index] === '--work-tree') chdirs.push(tokens[index + 1]);
       index += 2;
     } else {
+      if (tokens[index].startsWith('--work-tree=')) chdirs.push(tokens[index].slice('--work-tree='.length));
       index += 1;
     }
   }
@@ -566,7 +578,7 @@ function gitInvocation(tokens) {
   if (index >= tokens.length) return command.xargs ? { label: XARGS_LABEL } : null;
   if (tokens[index].includes(UNDECODED)) return { label: UNDECODED_LABEL };
   if (command.xargs && isReplaced(tokens[index], command.replace)) return { label: XARGS_LABEL };
-  return { subcommand: tokens[index], args: tokens.slice(index + 1), xargs: command.xargs };
+  return { subcommand: tokens[index], args: tokens.slice(index + 1), xargs: command.xargs, chdirs };
 }
 
 // The words of a scanned wrapper (find, strace, su, ...): its options are not read, so every word is read where it stands, and every hit is read,
@@ -928,16 +940,63 @@ function destructiveLabel(tokens) {
 // substitution in an arithmetic expansion or an array assignment) is still caught. The two verdicts only add up: a
 // command blocked today stays blocked, except a substitution after a $( or a backtick that the splitter cannot close: shellCommands
 // takes none from there, and the second detector decides them.
-function destructiveCommandLabel(command) {
+// The directory a destructive command acts on, and the arguments of its subcommand. The result is { label, dir, gitArgs, targetUncertain }:
+// dir is the directory git runs in (cwd when nothing moves it), gitArgs the arguments after the subcommand (the removal options of clean), and
+// targetUncertain is true when dir may not be the directory git acts on: a nested shell text, a label the guard cannot read, or a directory
+// that is an expansion or an empty word. The label is what the guard reports; the directory is what the snapshot of the worktree reads.
+function destructiveCommandLabel(command, cwd) {
   const commands = shellCommands(command);
+  const topLevel = commands.length;
+  // A cd or pushd before the destructive command moves the directory of the commands after it. Parentheses and pipes run a command in a
+  // subshell, which this reading does not follow: a cd in such a text makes the directory uncertain.
+  const grouped = /[()|]/.test(command);
+  let location = { dir: cwd, uncertain: false };
   for (let index = 0; index < commands.length; index += 1) {
     const tokens = commands[index];
     const nestedCommand = shellCommand(tokens);
     if (nestedCommand !== null) commands.push(...shellCommands(nestedCommand));
     const label = destructiveLabel(tokens);
-    if (label) return label;
+    if (label) {
+      return index < topLevel
+        ? destructiveTarget(label, tokens, location)
+        : { label, dir: location.dir, gitArgs: gitTarget(tokens)?.args ?? null, targetUncertain: true };
+    }
+    if (index < topLevel) location = moveLocation(location, tokens, grouped);
   }
-  return parsedDestructiveLabel(command);
+  const label = parsedDestructiveLabel(command);
+  return label ? { label, dir: cwd, gitArgs: null, targetUncertain: true } : null;
+}
+
+// A path that is read as written: no expansion, no home, no glob, not empty, and not an option of cd (cd -P, cd -).
+const LITERAL_PATH = /^[^-$`~*?[{][^$`~*?[{]*$/;
+
+function gitTarget(tokens) {
+  const invocation = gitInvocation(tokens);
+  return invocation && invocation.subcommand !== undefined ? invocation : null;
+}
+
+function destructiveTarget(label, tokens, location) {
+  const invocation = gitTarget(tokens);
+  if (invocation === null) return { label, dir: location.dir, gitArgs: null, targetUncertain: true };
+  let dir = location.dir;
+  // Under xargs the input can add words to the command (its arguments, a clean option): the arguments read here may not be the ones that run.
+  let uncertain = location.uncertain || invocation.xargs === true;
+  for (const value of invocation.chdirs) {
+    if (LITERAL_PATH.test(value)) dir = resolve(dir, value);
+    else uncertain = true;
+  }
+  return { label, dir, gitArgs: invocation.args, targetUncertain: uncertain };
+}
+
+// The directory after a top-level command: cd and pushd move it to their literal path, and anything else that moves it (popd, a cd
+// without a literal path) leaves it unknown.
+function moveLocation(location, tokens, grouped) {
+  if (tokens[0] === 'cd' || tokens[0] === 'pushd') {
+    if (grouped || tokens[1] === undefined || !LITERAL_PATH.test(tokens[1])) return { dir: location.dir, uncertain: true };
+    return { dir: resolve(location.dir, tokens[1]), uncertain: location.uncertain };
+  }
+  if (tokens[0] === 'popd') return { dir: location.dir, uncertain: true };
+  return location;
 }
 
 // A plain {name} word (no quotes, no escapes): bash reads it as a descriptor variable when a redirection follows it.
@@ -1078,8 +1137,30 @@ function parsedDestructiveLabel(command, seen = new Set()) {
   return null;
 }
 
+// The snapshot of a destructive command's target. Push changes no tree and is not snapshotted. A branch deletion keeps the tips of the
+// branches (branch-tips.json), not the tree. Any other label keeps the tree: the tracked changes, diff.patch, and the untracked files the
+// command would remove.
+function snapshotTarget(target, directory, cleanLabel) {
+  if (target.label === LABELS.forceDelete) {
+    const dir = target.targetUncertain ? directory : target.dir;
+    const branches = (target.gitArgs ?? []).filter((arg) => arg !== '--' && !arg.startsWith('-'));
+    const path = preserveBranchTips(dir, branches);
+    const reasons = [];
+    if (target.targetUncertain) reasons.push('target-unknown');
+    if (path === null) reasons.push('no-repository');
+    return { path, stashRef: null, snapshotComplete: reasons.length === 0, incompleteReasons: reasons };
+  }
+  return preserveDirtyWorktree(target.targetUncertain ? directory : target.dir, {
+    maxBytes: preserveMaxBytesFromEnv(process.env.OMC_PRESERVE_MAX_BYTES),
+    cleanArgs: cleanLabel && target.gitArgs ? target.gitArgs : undefined,
+    targetUncertain: target.targetUncertain,
+  });
+}
+
 async function main() {
-  if (process.env.OMC_GIT_GUARDRAILS === '0') process.exit(0);
+  const guard = process.env.OMC_GIT_GUARDRAILS;
+  const preserve = preserveModeFromEnv(process.env.OMC_PRESERVE_DIRTY);
+  if (guard === '0' && preserve === 'off') process.exit(0);
 
   const raw = await readStdin(3000);
   let payload = null;
@@ -1094,23 +1175,43 @@ async function main() {
   // so only pay for it when the command could actually be blocked (#4221).
   const command = commandFromPayload(payload);
   if (!command) process.exit(0);
-  const label = destructiveCommandLabel(command);
-  if (!label) process.exit(0);
+  const data = payload && typeof payload === 'object' ? payload : {};
+  const directory = typeof data.cwd === 'string' && data.cwd ? data.cwd : process.cwd();
+  const target = destructiveCommandLabel(command, directory);
+  if (!target) process.exit(0);
+  const { label } = target;
 
-  const explicit = process.env.OMC_GIT_GUARDRAILS === '1';
   let activeMode = null;
-  if (!explicit) {
-    const data = payload && typeof payload === 'object' ? payload : {};
-    const directory =
-      typeof data.cwd === 'string' && data.cwd ? data.cwd : process.cwd();
-    const sessionId =
-      typeof data.session_id === 'string' ? data.session_id : undefined;
+  if (guard === '1') activeMode = 'explicit';
+  else if (guard !== '0') {
+    const sessionId = typeof data.session_id === 'string' ? data.session_id : undefined;
     activeMode = await activeUnattendedMode(directory, sessionId);
-    if (!activeMode) process.exit(0);
   }
+  // A push is never snapshotted: it publishes history and changes no tree.
+  const snapshot = preserve === 'off' || label === LABELS.push ? null : snapshotTarget(target, directory, label === LABELS.clean);
+  const incomplete = snapshot !== null && !snapshot.snapshotComplete ? snapshot.incompleteReasons.join(', ') : null;
+  if (preserve === 'require' && incomplete !== null) {
+    process.stderr.write(
+      `Git guardrail: blocked "${label}" because its snapshot of the dirty worktree is incomplete (${incomplete}). Free the space or the time, or run it without OMC_PRESERVE_DIRTY=require.\n`,
+    );
+    process.exit(2);
+  }
+  if (activeMode !== null && guard !== '0') {
+    const note = snapshot?.path ? `\n${preservedNote(snapshot)}` : '';
+    process.stderr.write(`${guardMessage(label, activeMode === 'explicit' ? null : activeMode)}${note}\n`);
+    process.exit(2);
+  }
+  if (snapshot?.path) {
+    process.stdout.write(
+      `${JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', additionalContext: preservedNote(snapshot) } })}\n`,
+    );
+  }
+  process.exit(0);
+}
 
-  process.stderr.write(`${guardMessage(label, activeMode)}\n`);
-  process.exit(2);
+function preservedNote(snapshot) {
+  const ref = snapshot.stashRef ? ` (stash ref ${snapshot.stashRef})` : '';
+  return `Dirty worktree preserved at ${snapshot.path}${ref}.`;
 }
 
 await main();

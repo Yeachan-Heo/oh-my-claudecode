@@ -500,6 +500,16 @@ A worker that cannot go on with a team task can say so in the first line of its 
 - The marker changes nothing else: the task still ends `completed` or `failed` and the claim is released as before.
 ---
 
+## Team Task Claim Lease Length
+
+The claim lease of a team task (granted by claim, by renewal and by recovery adoption, `src/team/state/tasks.ts`, `taskLeaseMs`) defaults to 15 minutes. `OMC_TEAM_TASK_LEASE_MS` sets another length in milliseconds. It is off unless set: without it the lease stays 15 minutes.
+
+- A value that is not a positive number (empty, non-numeric, zero, negative, `Infinity`) falls back to 15 minutes.
+- A larger value is capped at 4 hours (14400000 ms).
+- Read at each claim, renewal and adoption; a lease already written keeps its end time.
+- A lease longer than the renewal interval the worker instructions give (10 minutes) still works: renewal extends it. A lease shorter than that interval is not protected by the instructions, so dead-worker recovery can requeue a live worker before its first renewal.
+---
+
 ## Provider Session Slots and the Pool Hold
 
 Machine-wide limit on concurrently running provider sessions, and the hold that keeps the pool blocked while a limit

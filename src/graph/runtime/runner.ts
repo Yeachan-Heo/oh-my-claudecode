@@ -43,6 +43,7 @@ import {
 } from "./safe-fs.js";
 
 import { EXIT_CODES, FenceError, JournalCorruptionError } from "./types.js";
+import { STREAM_TAIL_CHARS } from "./executors/command.js";
 import type {
   ApprovalRequest,
   JournalRecord,
@@ -65,6 +66,11 @@ import type {
 const DEFAULT_RUNS_ROOT_SEGMENTS = [".omc", "graph-runs"];
 const DESCRIPTOR_FILE_NAME = "descriptor.json";
 const REQUEST_FINGERPRINT_PATTERN = /^[a-f0-9]{64}$/;
+// Output route named on the first non-empty line of a node result (OMC_GRAPH_OUTPUT_ROUTE=on).
+const OUTPUT_ROUTE_LINE = /^[ \t*`]*(?:ROUTE|SCORE):[ \t]*([A-Za-z_]+)(?![A-Za-z0-9_])/;
+// Command summaries are written by executors/command.ts: `...; stdout tail: <text>; stderr tail: <text>`.
+const COMMAND_STDOUT_MARKER = "stdout tail: ";
+const COMMAND_STDERR_MARKER = "; stderr tail: ";
 
 // ---------------------------------------------------------------------------
 // Deterministic synthetic identity scheme
@@ -95,6 +101,51 @@ function sealedNode(
   nodeId: string,
 ) {
   return descriptor.nodes.find((node) => node.id === nodeId);
+}
+
+// Read on every call; only the exact value "on" enables output routing.
+function outputRouteEnabled(): boolean {
+  return String(process.env.OMC_GRAPH_OUTPUT_ROUTE ?? "").trim() === "on";
+}
+
+// The text a route may come from, or null when the result must not route.
+// Command nodes: stdout only, never stderr, and not when the stdout tail may have lost its head.
+function routeScanText(
+  node: { readonly kind: string } | undefined,
+  output: NodeExecutionOutput,
+): string | null {
+  const summary = output.output_summary ?? "";
+  if (node?.kind !== "command") return summary;
+  const start = summary.indexOf(COMMAND_STDOUT_MARKER);
+  if (start < 0) return null;
+  const body = summary.slice(start + COMMAND_STDOUT_MARKER.length);
+  const end = body.indexOf(COMMAND_STDERR_MARKER);
+  const stdout = end < 0 ? body : body.slice(0, end);
+  return stdout.length >= STREAM_TAIL_CHARS ? null : stdout;
+}
+
+// Sets output.route from the first non-empty ROUTE:/SCORE: line when the switch is on.
+// The named route must be a conditional or back_edge edge of the node; otherwise the output is returned unchanged.
+function outputWithRoute(
+  descriptor: SealedGraphDescriptor,
+  nodeId: string,
+  output: NodeExecutionOutput,
+): NodeExecutionOutput {
+  if (!outputRouteEnabled() || output.route !== undefined || output.outcome !== "succeeded") {
+    return output;
+  }
+  const edges = outgoingEdgesOf(descriptor, nodeId).filter(
+    (edge) => edge.kind === "conditional" || edge.kind === "back_edge",
+  );
+  if (edges.length === 0) return output;
+  const scanned = routeScanText(sealedNode(descriptor, nodeId), output);
+  if (scanned === null) return output;
+  const first = scanned.split("\n").find((line) => line.trim() !== "");
+  if (first === undefined) return output;
+  const match = OUTPUT_ROUTE_LINE.exec(first);
+  if (match === null) return output;
+  const name = match[1].toLowerCase();
+  return edges.some((edge) => edge.route === name) ? { ...output, route: name } : output;
 }
 
 function activationCount(
@@ -860,7 +911,7 @@ export async function runGraph(
           continue;
         }
         inflight.splice(index, 1);
-        const output =
+        const executorOutput =
           entry.settled === "threw"
             ? ({
                 outcome: "failed",
@@ -868,6 +919,8 @@ export async function runGraph(
                 evidence_refs: [],
               } satisfies NodeExecutionOutput)
             : entry.settled;
+        // The route is read before either routing path consumes output.route.
+        const output = outputWithRoute(sealed, entry.nodeId, executorOutput);
         entry.settled = undefined;
         const result: GraphNodeResult = {
           outcome: output.outcome,
