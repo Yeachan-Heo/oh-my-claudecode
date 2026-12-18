@@ -1,14 +1,18 @@
 // Project references: aliases (`@alias`) that point at a local folder or a Git repository. They feed the session
 // context, the @alias mention in a prompt and the read permission inside a clone. The config shape and the alias
 // rules follow the opencode references docs (MIT); the code is written for this repository.
+import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, readFileSync, realpathSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { getOmcConfigDir } from './config-dir.mjs';
 
 const BLOCK_MAX_BYTES = 800;
 const DESCRIPTION_MAX_CHARS = 120;
+const CLONE_TIMEOUT_MS = 120_000;
+const SYNC_SCRIPT = fileURLToPath(new URL('../references-sync.mjs', import.meta.url));
 const ALIAS = /^[^\s/`,@]+$/;
 const URL_SCHEMES = new Set(['https:', 'http:', 'ssh:', 'git:', 'file:']);
 const OWNER_REPO = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
@@ -164,4 +168,62 @@ export function isInsideReferenceClone(target, cwd) {
     const clone = realPathOrNull(entry.location);
     return clone !== null && isWithin(file, clone);
   });
+}
+
+// Clones every repository reference that has no cache yet. A cached clone is never fetched again, so a second sync is a
+// no-op. A clone goes to a staging directory first, so an interrupted clone never leaves a half-written cache.
+export function syncReferences(cwd) {
+  return loadReferences(cwd)
+    .filter((entry) => entry.kind === 'repository')
+    .map((entry) => {
+      if (entry.error) return { alias: entry.alias, ok: false, error: entry.error };
+      if (existsSync(entry.location)) return { alias: entry.alias, ok: true, cloned: false };
+      return cloneReference(entry);
+    });
+}
+
+function cloneReference(entry) {
+  const target = entry.location;
+  const staging = `${target}.staging-${process.pid}`;
+  rmSync(staging, { recursive: true, force: true });
+  mkdirSync(dirname(target), { recursive: true });
+  const args = ['clone', '--depth', '1', ...(entry.branch ? ['--branch', entry.branch] : []), '--', entry.url, staging];
+  const run = spawnSync('git', args, {
+    windowsHide: true,
+    timeout: CLONE_TIMEOUT_MS,
+    encoding: 'utf8',
+    stdio: ['ignore', 'ignore', 'pipe'],
+    env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
+  });
+  if (run.error || run.status !== 0) {
+    rmSync(staging, { recursive: true, force: true });
+    return { alias: entry.alias, ok: false, error: (run.error?.message ?? run.stderr ?? 'git clone failed').trim() };
+  }
+  try {
+    renameSync(staging, target);
+  } catch (error) {
+    rmSync(staging, { recursive: true, force: true });
+    // A concurrent sync may have finished the same clone first; that is success, not a failure.
+    if (existsSync(target)) return { alias: entry.alias, ok: true, cloned: false };
+    return { alias: entry.alias, ok: false, error: error.message };
+  }
+  return { alias: entry.alias, ok: true, cloned: true };
+}
+
+// Runs the sync in a detached child so a slow network never delays the SessionStart answer. The child never starts another one.
+export function startReferenceSyncInBackground(cwd) {
+  if (!referencesEnabled() || process.env.OMC_HOOK_BACKGROUND_CHILD === '1') return;
+  if (!loadReferences(cwd).some((entry) => entry.kind === 'repository')) return;
+  try {
+    const child = spawn(process.execPath, [SYNC_SCRIPT, cwd], {
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: true,
+      env: { ...process.env, OMC_HOOK_BACKGROUND_CHILD: '1' },
+    });
+    child.on('error', () => {});
+    child.unref();
+  } catch {
+    // Cloning is best-effort and must never affect the hook output.
+  }
 }
