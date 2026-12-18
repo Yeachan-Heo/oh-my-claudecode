@@ -6,7 +6,7 @@
  * inbox.jsonl (the verdicts). Nothing is created while the switch is off.
  */
 
-import { closeSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, writeFileSync, existsSync } from 'fs';
+import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'fs';
 import { dirname, join } from 'path';
 import { spawn } from 'child_process';
 import { fileURLToPath } from 'url';
@@ -26,6 +26,7 @@ export const VERDICTS = Object.freeze(['NO_CHANGE', 'CORRECTION']);
 
 const LOCK_FILE = 'run.lock';
 const STATE_FILE = 'state.json';
+const INBOX_FILE = 'inbox.jsonl';
 
 const EMPTY_STATE = Object.freeze({
   toolsSinceRun: 0,
@@ -65,6 +66,24 @@ function wholeNumber(value, fallback) {
 
 export function advisorDir(stateDir) {
   return join(stateDir, ADVISOR_DIR);
+}
+
+/** The longest prefix of the text that is at most maxBytes in UTF-8, cut between characters. */
+export function capBytes(text, maxBytes) {
+  let out = '';
+  let bytes = 0;
+  for (const char of String(text)) {
+    const size = Buffer.byteLength(char, 'utf8');
+    if (bytes + size > maxBytes) break;
+    out += char;
+    bytes += size;
+  }
+  return out;
+}
+
+export function appendInboxEntry(dir, entry) {
+  mkdirSync(dir, { recursive: true });
+  appendFileSync(join(dir, INBOX_FILE), `${JSON.stringify(entry)}\n`);
 }
 
 export function readAdvisorState(dir) {
