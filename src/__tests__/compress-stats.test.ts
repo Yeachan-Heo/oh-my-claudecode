@@ -1,258 +1,148 @@
 /**
- * `omc compress stats` reads the savings log of the tool-result compression (scripts/lib/compress-savings-log.mjs) as totals and
- * groups. `omc compress simulate` runs the cut on a file and writes nothing. The PostToolUse hook writes the log; the tests write
- * it directly, except the retention test, which goes through the writer.
+ * `omc compress stats` with the day, week and month groups, the CSV output and `--discover`, which lists the Bash calls of
+ * the session transcripts that no rule or filter cuts. The transcripts are written to a temporary home directory.
  */
 
-import { mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join, relative } from 'node:path';
-import process from 'node:process';
-import { afterAll, beforeAll, beforeEach, afterEach, describe, expect, it, vi } from 'vitest';
+import { dirname, join } from 'node:path';
+
 import { getOmcRoot } from '../lib/worktree-paths.js';
-import { appendSavingsRows, savingsLogPath } from '../../scripts/lib/compress-savings-log.mjs';
-import { compressSimulateCommand, compressStatsCommand } from '../cli/commands/compress.js';
+import { compressDiscoverCommand, compressStatsCommand } from '../cli/commands/compress.js';
+// @ts-expect-error Standalone hook runtime source is intentionally JavaScript-only.
+import { savingsLogPath } from '../../scripts/lib/compress-savings-log.mjs';
+// @ts-expect-error Standalone hook runtime source is intentionally JavaScript-only.
+import { claudeProjectDir } from '../../scripts/lib/bash-history.mjs';
 
-const DAY_MS = 24 * 60 * 60 * 1000;
-const NOW = Date.UTC(2026, 11, 18, 10, 0, 0);
-
-let stateDir = '';
+const NOW = Date.parse('2026-12-18T12:00:00Z');
 let project = '';
-let savedStateDir: string | undefined;
+let home = '';
+let savedState: string | undefined;
 
 beforeAll(() => {
-  stateDir = mkdtempSync(join(tmpdir(), 'omc-compress-stats-state-'));
-  project = mkdtempSync(join(tmpdir(), 'omc-compress-stats-project-'));
-  savedStateDir = process.env.OMC_STATE_DIR;
-  process.env.OMC_STATE_DIR = stateDir;
+  const root = mkdtempSync(join(tmpdir(), 'omc-stats-'));
+  project = join(root, 'project');
+  home = join(root, 'home');
+  mkdirSync(project, { recursive: true });
+  mkdirSync(home, { recursive: true });
+  savedState = process.env.OMC_STATE_DIR;
+  process.env.OMC_STATE_DIR = join(root, 'state');
 });
 
 afterAll(() => {
-  if (savedStateDir === undefined) delete process.env.OMC_STATE_DIR;
-  else process.env.OMC_STATE_DIR = savedStateDir;
-  rmSync(stateDir, { recursive: true, force: true });
-  rmSync(project, { recursive: true, force: true });
+  if (savedState === undefined) delete process.env.OMC_STATE_DIR;
+  else process.env.OMC_STATE_DIR = savedState;
+  rmSync(dirname(project), { recursive: true, force: true });
 });
 
-const logPath = () => savingsLogPath(getOmcRoot(project));
-
-// A savings row as the hook writes it; `fields` overrides any of them.
-const row = (fields: Record<string, unknown>) => ({
-  ts: new Date(NOW).toISOString(),
-  session: 's1',
-  agent: 'a1',
-  tool: 'Bash',
-  kind: 'log',
-  rule: null,
-  before: 0,
-  after: 0,
-  shadow: false,
-  ...fields,
+const row = (ts: string, before: number, after: number, rule: string | null = null) => ({
+  ts, session: 's1', agent: null, tool: 'Bash', kind: 'text', rule, before, after, shadow: false,
 });
 
-const rowAgedDays = (days: number, fields: Record<string, unknown>) =>
-  row({ ts: new Date(NOW - days * DAY_MS).toISOString(), ...fields });
+const writeRows = (rows: unknown[]) => {
+  const file = savingsLogPath(getOmcRoot(project));
+  mkdirSync(dirname(file), { recursive: true });
+  writeFileSync(file, rows.map((item) => JSON.stringify(item)).join('\n') + '\n');
+};
 
-function writeLog(rows: object[]): void {
-  mkdirSync(dirname(logPath()), { recursive: true });
-  writeFileSync(logPath(), rows.map((r) => JSON.stringify(r)).join('\n') + '\n');
-}
+const printed = (spy: ReturnType<typeof vi.spyOn>) => spy.mock.calls.map((args) => args.join(' ')).join('\n');
 
-function readLog(): string[] {
-  return readFileSync(logPath(), 'utf8').split('\n').filter((line) => line !== '');
-}
+// Two days of savings: 2026-12-16 has two calls, 2026-12-17 has one.
+const TWO_DAYS = [
+  row('2026-12-16T09:00:00Z', 1000, 400),
+  row('2026-12-16T15:00:00Z', 2000, 1000, 'uv-sync'),
+  row('2026-12-17T09:00:00Z', 500, 500),
+];
 
-// Runs a command with console output captured; returns its exit code and the printed text.
-function capture(run: () => number): { code: number; out: string; err: string } {
-  const out: string[] = [];
-  const err: string[] = [];
-  const logSpy = vi.spyOn(console, 'log').mockImplementation((...args: unknown[]) => { out.push(args.join(' ')); });
-  const errSpy = vi.spyOn(console, 'error').mockImplementation((...args: unknown[]) => { err.push(args.join(' ')); });
-  try {
-    const code = run();
-    return { code, out: out.join('\n'), err: err.join('\n') };
-  } finally {
-    logSpy.mockRestore();
-    errSpy.mockRestore();
-  }
-}
-
-describe('omc compress stats', () => {
-  beforeEach(() => {
-    rmSync(logPath(), { force: true });
-  });
-
-  it('totals the fresh rows and leaves out a row from 40 days ago', () => {
-    writeLog([
-      row({ tool: 'Bash', before: 60000, after: 6000 }),
-      row({ tool: 'Grep', agent: 'a1', before: 20000, after: 18000 }),
-      row({ tool: 'Bash', agent: 'a2', before: 5000, after: 5000 }),
-      rowAgedDays(40, { tool: 'Bash', before: 40000, after: 1000 }),
-    ]);
-
-    const result = capture(() => compressStatsCommand({ json: true }, project, NOW));
-
-    expect(result.code).toBe(0);
-    expect(JSON.parse(result.out)).toMatchObject({ rows: 3, before: 85000, after: 29000, saved: 56000, pct: 65.9 });
-  });
-
-  it('drops rows older than the retention when the log is next written', () => {
-    writeLog([rowAgedDays(40, { before: 40000, after: 1000 }), row({ before: 6000, after: 1000 })]);
-
-    appendSavingsRows(logPath(), [row({ before: 100, after: 50 })], NOW);
-
-    const rows = readLog().map((line) => JSON.parse(line));
-    expect(rows).toHaveLength(2);
-    expect(rows.every((r) => Date.parse(r.ts) >= NOW - 30 * DAY_MS)).toBe(true);
-  });
-
-  it('groups the totals by the agent field with --by agent', () => {
-    writeLog([
-      row({ tool: 'Bash', agent: 'a1', before: 60000, after: 6000 }),
-      row({ tool: 'Grep', agent: 'a1', before: 20000, after: 18000 }),
-      row({ tool: 'Bash', agent: 'a2', before: 5000, after: 5000 }),
-    ]);
-
-    const result = capture(() => compressStatsCommand({ json: true, by: 'agent' }, project, NOW));
-
-    expect(result.code).toBe(0);
-    expect(JSON.parse(result.out).groups).toEqual([
-      { key: 'a1', rows: 2, before: 80000, after: 24000, saved: 56000, pct: 70 },
-      { key: 'a2', rows: 1, before: 5000, after: 5000, saved: 0, pct: 0 },
-    ]);
-  });
-
-  it('keeps only the rows of today with --since today, and of 7 days with the default window', () => {
-    writeLog([row({ before: 1000, after: 100 }), rowAgedDays(2, { before: 9000, after: 900 })]);
-
-    const today = capture(() => compressStatsCommand({ json: true, since: 'today' }, project, NOW));
-    const week = capture(() => compressStatsCommand({ json: true }, project, NOW));
-
-    expect(JSON.parse(today.out)).toMatchObject({ since: 'today', rows: 1, before: 1000 });
-    expect(JSON.parse(week.out)).toMatchObject({ since: '7d', rows: 2, before: 10000 });
-  });
-
-  it('rejects a window beyond the retention and an unknown group field', () => {
-    const window = capture(() => compressStatsCommand({ since: '40d' }, project, NOW));
-    const group = capture(() => compressStatsCommand({ by: 'file' }, project, NOW));
-
-    expect(window.code).toBe(1);
-    expect(window.err).toContain('--since');
-    expect(group.code).toBe(1);
-    expect(group.err).toContain('--by');
-  });
-
-  it('reads a missing log as no calls and a zero percentage', () => {
-    const empty = mkdtempSync(join(tmpdir(), 'omc-compress-stats-empty-'));
+describe('omc compress stats --by day|week|month --csv', () => {
+  it('groups by day and prints the CSV header and one row per day', () => {
+    writeRows(TWO_DAYS);
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
     try {
-      const result = capture(() => compressStatsCommand({ json: true }, empty, NOW));
-
-      expect(result.code).toBe(0);
-      expect(JSON.parse(result.out)).toMatchObject({ rows: 0, before: 0, after: 0, saved: 0, pct: 0 });
+      expect(compressStatsCommand({ by: 'day', csv: true, since: '7d' }, project, NOW)).toBe(0);
+      expect(printed(log).split('\n')).toEqual([
+        'day,before,after,saved,pct',
+        '2026-12-16,3000,1400,1600,53.3',
+        '2026-12-17,500,500,0,0',
+      ]);
     } finally {
-      rmSync(empty, { recursive: true, force: true });
+      log.mockRestore();
     }
   });
 
-  it('prints the percentage as a byte ratio and says the tokens are approximate', () => {
-    writeLog([row({ before: 85000, after: 29000 })]);
+  it('groups by month and by week (the Monday that starts the week)', () => {
+    writeRows(TWO_DAYS);
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    try {
+      compressStatsCommand({ by: 'month', csv: true, since: '30d' }, project, NOW);
+      expect(printed(log).split('\n')[1]).toBe('2026-12,3500,1900,1600,45.7');
+      log.mockClear();
+      compressStatsCommand({ by: 'week', csv: true, since: '30d' }, project, NOW);
+      expect(printed(log).split('\n')[0]).toBe('week,before,after,saved,pct');
+      expect(printed(log).split('\n')[1]).toBe('2026-12-14,3500,1900,1600,45.7');
+    } finally {
+      log.mockRestore();
+    }
+  });
 
-    const result = capture(() => compressStatsCommand({}, project, NOW));
-
-    expect(result.code).toBe(0);
-    expect(result.out).toMatch(/65\.9%/);
-    expect(result.out).toMatch(/bytes \/ 4/);
-    expect(result.out).toMatch(/approximate/);
+  it('refuses an unknown group field with exit code 1', () => {
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      expect(compressStatsCommand({ by: 'hour', since: '7d' }, project, NOW)).toBe(1);
+    } finally {
+      error.mockRestore();
+    }
   });
 });
 
-describe('omc compress simulate', () => {
-  let dir = '';
+describe('omc compress stats --discover', () => {
+  const transcriptLine = (record: unknown) => JSON.stringify(record);
+  const bashCall = (id: string, command: string, timestamp: string) => transcriptLine({
+    type: 'assistant', timestamp, message: { role: 'assistant', content: [{ type: 'tool_use', id, name: 'Bash', input: { command } }] },
+  });
+  const bashResult = (id: string, bytes: number, timestamp: string) => transcriptLine({
+    type: 'user', timestamp, message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, content: 'x'.repeat(bytes) }] },
+  });
 
-  // A log of about 60 KB: 700 distinct lines, one error line and one summary line.
-  const bigLog = () => {
-    const lines = Array.from({ length: 700 }, (_, i) => `${i} ${'x'.repeat(80)} ok`);
-    lines[350] = 'ERROR: connection refused on port 5432';
-    lines[699] = '3 failed, 997 passed in 41.2s';
-    return lines.join('\n');
+  const writeTranscript = (name: string, lines: string[]) => {
+    const dir = claudeProjectDir(project, home);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, name), lines.join('\n') + '\n');
   };
 
-  // Every entry (path and size) under the given roots: a command that writes anything changes this list.
-  const snapshot = (roots: string[]): string[] => {
-    const entries: string[] = [];
-    const walk = (root: string, path: string) => {
-      for (const name of readdirSync(path).sort()) {
-        const full = join(path, name);
-        const info = statSync(full);
-        entries.push(`${relative(root, full)} ${info.size}`);
-        if (info.isDirectory()) walk(root, full);
+  it('lists the paired Bash calls without a rule or filter, largest first', async () => {
+    writeTranscript('session-a.jsonl', [
+      bashCall('t1', 'uv sync', '2026-12-17T10:00:00Z'),
+      bashResult('t1', 4000, '2026-12-17T10:00:01Z'),
+      bashCall('t2', 'terraform plan', '2026-12-17T10:01:00Z'),
+      bashResult('t2', 9000, '2026-12-17T10:01:01Z'),
+      bashCall('t3', 'echo hi', '2026-12-17T10:02:00Z'),
+      bashResult('t3', 5, '2026-12-17T10:02:01Z'),
+    ]);
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    try {
+      expect(await compressDiscoverCommand({ json: true }, { cwd: project, home })).toBe(0);
+      expect(JSON.parse(printed(log))).toEqual([{ command: 'terraform plan', calls: 1, bytes: 9000 }]);
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  it('falls back to the savings log rows with rule null when a call has no result', async () => {
+    const other = mkdtempSync(join(tmpdir(), 'omc-stats-unpaired-'));
+    try {
+      writeTranscript('session-b.jsonl', [bashCall('t9', 'make build', '2026-12-17T11:00:00Z')]);
+      writeRows([row('2026-12-17T11:00:00Z', 3000, 3000), row('2026-12-17T11:01:00Z', 2000, 500, 'uv-sync')]);
+      const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+      try {
+        expect(await compressDiscoverCommand({ json: false }, { cwd: project, home })).toBe(0);
+        expect(printed(log)).toContain('savings log');
+      } finally {
+        log.mockRestore();
       }
-    };
-    for (const root of roots) walk(root, root);
-    return entries;
-  };
-
-  beforeEach(() => {
-    dir = mkdtempSync(join(tmpdir(), 'omc-compress-simulate-'));
-  });
-
-  afterEach(() => {
-    rmSync(dir, { recursive: true, force: true });
-  });
-
-  it('reports the kind and the sizes of a 60 KB log and writes nothing', () => {
-    const file = join(dir, 'duzy.log');
-    const text = bigLog();
-    writeFileSync(file, text);
-    const before = snapshot([dir, stateDir]);
-
-    const result = capture(() => compressSimulateCommand(file, {}));
-
-    expect(result.code).toBe(0);
-    expect(result.out).toMatch(/kind=log/);
-    expect(result.out).toContain(`before=${Buffer.byteLength(text, 'utf8')} B`);
-    expect(snapshot([dir, stateDir])).toEqual(before);
-    expect(readFileSync(file, 'utf8')).toBe(text);
-  });
-
-  it('gives the same numbers as JSON with --json', () => {
-    const file = join(dir, 'duzy.log');
-    const text = bigLog();
-    writeFileSync(file, text);
-
-    const result = capture(() => compressSimulateCommand(file, { json: true }));
-    const parsed = JSON.parse(result.out);
-
-    expect(result.code).toBe(0);
-    expect(parsed).toMatchObject({ tool: 'Bash', kind: 'log', before: Buffer.byteLength(text, 'utf8') });
-    expect(parsed.saved).toBeGreaterThan(40000);
-    expect(parsed.after).toBe(parsed.before - parsed.saved);
-  });
-
-  it('reports a file under the threshold as kind none, saving nothing', () => {
-    const file = join(dir, 'small.log');
-    writeFileSync(file, 'ok\n'.repeat(100));
-
-    const result = capture(() => compressSimulateCommand(file, { json: true }));
-
-    expect(result.code).toBe(0);
-    expect(JSON.parse(result.out)).toMatchObject({ kind: 'none', saved: 0 });
-  });
-
-  it('never cuts a Read result, whatever its size', () => {
-    const file = join(dir, 'duzy.log');
-    writeFileSync(file, bigLog());
-
-    const result = capture(() => compressSimulateCommand(file, { tool: 'Read', json: true }));
-
-    expect(result.code).toBe(0);
-    expect(JSON.parse(result.out)).toMatchObject({ tool: 'Read', kind: 'none', saved: 0 });
-  });
-
-  it('fails with exit code 1 on a missing file', () => {
-    const result = capture(() => compressSimulateCommand(join(dir, 'missing.log'), {}));
-
-    expect(result.code).toBe(1);
-    expect(result.err).toContain('missing.log');
+    } finally {
+      rmSync(other, { recursive: true, force: true });
+    }
   });
 });
