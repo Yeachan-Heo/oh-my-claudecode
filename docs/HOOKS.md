@@ -515,6 +515,51 @@ The denial text names the plans directory and asks for a Markdown file there. Th
 
 Limits, all by design. The plans directory is always `<cwd>/.omc/plans/`. The planner agent definition asks for drafts under `.omc/drafts/`, and a plan under a centralized state directory (`OMC_STATE_DIR`) is also written elsewhere; both are denied while the guard is on. When the working directory is a subdirectory of the project, a plan written to the project root's `.omc/plans/` is denied. The guard covers only the four write tools: the planner can still write any file through a `Bash` command, and `agents/planner.md` does not disallow `Bash`. The extension match is exact and case-sensitive (`x.MD` is denied, also as the target of a link). Hard links are not detected, and a change of the filesystem between the check and the write is not covered. `agent_type` must match the list exactly; a user-defined agent has no `oh-my-claudecode:` prefix, so it is guarded only when its exact name is in `OMC_PLANNER_WRITE_GUARD_TYPES`.
 
+#### Public Boundary (`OMC_PUBLIC_BOUNDARY`)
+
+An opt-in guard against private text leaving the machine. It is off unless `OMC_PUBLIC_BOUNDARY=1`. The same check runs as the command `omc public-check` (see below).
+
+What it checks before a write that sends text out:
+
+- `gh issue`, `gh pr`, `gh release` and `gh gist` writes (`create`, `edit`, `comment`, `review`): the values of `--body`, `--title`, `--notes`, the file of `--body-file` and the files of `gh gist create`, read up to 256 KiB each.
+- `git push`: the added lines and the commit messages of `@{push}..HEAD`, when the remote matches `publicBoundary.publicRemotes`. The git calls are bounded by 2000 ms. A push whose upstream or diff cannot be read in time is not denied. `git commit -m` is not checked: a local commit does not leave the machine, and `git push` checks its message.
+- GitHub MCP writes (`mcp__<server>__<tool>` where the server name holds `github` and the tool name starts with `create`, `add`, `update`, `push` or `merge`): the top-level `body`, `title`, `message`, `content` and `description` values.
+
+The categories, all from the text owner `scripts/lib/public-safe-text.mjs`:
+
+| Category | What it recognizes |
+|----------|--------------------|
+| `credential` | A credential label (`Bearer`, `token`, `password`, `secret`) with a value, an `Authorization` header or assignment, a `Basic` value, a provider token shape (a `gh_`, `sk-`, `AKIA` prefix and similar), URL userinfo, a `PRIVATE KEY` block. |
+| `local_path` | An absolute path under `/Users`, `/home`, `/private`, `/tmp`, `/var`, `/etc` and similar roots, a Windows drive path or a UNC share. A home-relative `~/` path and a `path:` locator are not recognized by default. |
+| `org_marker` | A configured expression from `publicBoundary.orgMarkers`. None by default. |
+| `remote_location` | An `https://` or `file://` address. Recognized by the owner, not part of the public-boundary policy. |
+| `credential_word` | A bare `Bearer`, `password` or `secret` word. Recognized by the owner, not part of the public-boundary policy. |
+
+The policy rejects the first three categories (`credential`, `local_path`, `org_marker`). A plain URL and a bare credential word are not private here, so a documentation link is not denied.
+
+The denial reason names the category and the line, for example `[PUBLIC BOUNDARY] pushed diff of notes.md holds local_path at line 3`. It never contains the matched text.
+
+Configuration (`.omc-config.json` in the Claude config directory, section `publicBoundary`):
+
+| Key | Default | Meaning |
+|-----|---------|---------|
+| `orgMarkers` | `[]` | Regular expressions that mark organization-internal text. |
+| `allowPrivateDocUrls` | `[]` | Regular expressions of documentation URLs that are not private: a matching `http(s)` URL is not read by any rule. |
+| `publicRemotes` | `[]` | Address patterns (`*` matches any run of characters) of remotes that the `git push` check covers. An empty list covers every remote. |
+
+An invalid section (a key that is not a list of strings, or an expression that does not compile) makes every checked write deny with a reason that says so. `omc public-check` exits with code 2 instead.
+
+`omc public-check` reads the same rules without a write:
+
+- `omc public-check` (default `--tracked`): the tracked files of the repository, binary files skipped. A tracked file under `.omc/state/` is reported by its path, since OMC state is not meant to be committed.
+- `omc public-check --staged`: the added lines of the staged diff.
+- `omc public-check --range <rev>`: the added lines of the diff against a revision, including the working tree.
+- `--json` prints `{ ok, findings }` with the file, line, category and reason of each finding. Text output prints `file:line category`.
+
+Exit codes: `0` clean, `1` findings, `2` error (not a repository, unreadable file, invalid configuration, more than one source).
+
+Limits, all by design. The guard covers the commands above only; a private text sent by `curl`, another CLI or a plain `Bash` command is not checked. The `git push` check relies on the upstream (`@{push}`): a push without an upstream is not checked. The owner is pattern-based: a secret in a shape it does not know is not recognized. The guard does not depend on the other pre-tool switches.
+
 #### Team Runtime Variables
 
 One opt-in variable of the team runtime (`src/team/`). It leaves behavior unchanged when unset.
