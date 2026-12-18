@@ -1,0 +1,228 @@
+/**
+ * Review Findings Tool
+ *
+ * MCP tool `report_findings`: the findings of a code review as typed data, saved to .omc/reviews/<session>.json, so a
+ * reader takes severities, confidences and outcomes from the file and not from prose. Registered only when
+ * OMC_ENABLE_TOOLS names the review group (opt-in-tools.ts). The file belongs to the session: a later call in the same
+ * session replaces the whole list. The checks and the sort order follow packages/core/src/tools/report-findings.ts of
+ * qwen-code (Apache-2.0).
+ */
+
+import { join } from 'node:path';
+import { z } from 'zod';
+import { atomicWriteJsonSync } from '../lib/atomic-write.js';
+import { getOmcRoot } from '../lib/worktree-paths.js';
+
+const SESSION_ID_PATTERN = /^(?!\.)[A-Za-z0-9._-]{1,200}$/;
+const SHORT_SUMMARY_MAX = 60;
+
+export const REVIEW_SCHEMA_VERSION = 1;
+export const REVIEW_SEVERITIES = ['CRITICAL', 'HIGH', 'MEDIUM', 'LOW'] as const;
+export const REVIEW_CONFIDENCES = ['HIGH', 'LOW'] as const;
+export const REVIEW_OUTCOMES = ['fixed', 'skipped', 'no_change_needed'] as const;
+export const REVIEW_SOURCES = ['review', 'build', 'test', 'probe', 'lint'] as const;
+export const REVIEW_LEVELS = ['low', 'medium', 'high'] as const;
+
+export type ReviewSeverity = (typeof REVIEW_SEVERITIES)[number];
+export type ReviewConfidence = (typeof REVIEW_CONFIDENCES)[number];
+export type ReviewOutcome = (typeof REVIEW_OUTCOMES)[number];
+
+const findingSchema = z.object({
+  id: z.string().max(64).optional(),
+  severity: z.enum(REVIEW_SEVERITIES),
+  confidence: z
+    .enum(REVIEW_CONFIDENCES)
+    .optional()
+    .describe('Required for CRITICAL and HIGH. HIGH: verified; LOW: needs confirmation.'),
+  source: z.enum(REVIEW_SOURCES).optional(),
+  file: z.string().max(4096).describe('Repo-relative path of the finding.'),
+  line: z.number().int().min(1).optional(),
+  summary: z.string().max(1000).describe('One sentence stating the defect.'),
+  failureScenario: z.string().max(4000).describe('The concrete trigger and the wrong outcome.'),
+  category: z.string().max(64).optional(),
+  outcome: z
+    .enum(REVIEW_OUTCOMES)
+    .optional()
+    .describe('Only on a call after fixes. Give an outcome on every finding or on none.'),
+  outcomeNote: z.string().max(1000).optional().describe('The reason. Required for "skipped".'),
+});
+
+export type FindingInput = z.infer<typeof findingSchema>;
+
+export const reportFindingsSchema = {
+  level: z.enum(REVIEW_LEVELS).optional().describe('The review effort the findings came from.'),
+  findings: z.array(findingSchema).describe('The complete list. An empty array means nothing was found.'),
+};
+
+const reportFindingsObject = z.object(reportFindingsSchema);
+
+export interface StoredFinding {
+  id?: string;
+  severity: ReviewSeverity;
+  confidence?: ReviewConfidence;
+  source?: (typeof REVIEW_SOURCES)[number];
+  file: string;
+  line?: number;
+  summary: string;
+  shortSummary: string;
+  failureScenario: string;
+  category?: string;
+  outcome?: ReviewOutcome;
+  outcomeNote?: string;
+}
+
+export interface StoredReview {
+  schemaVersion: typeof REVIEW_SCHEMA_VERSION;
+  reviewId: string;
+  level?: (typeof REVIEW_LEVELS)[number];
+  updatedAt: string;
+  findings: StoredFinding[];
+}
+
+type ToolReply = { content: Array<{ type: 'text'; text: string }>; isError?: boolean };
+
+const ok = (text: string): ToolReply => ({ content: [{ type: 'text', text }] });
+const fail = (text: string): ToolReply => ({ content: [{ type: 'text', text }], isError: true });
+
+/** The file that holds the review of a session: <omc root>/reviews/<review id>.json. */
+export function reviewFilePath(reviewId: string, cwd = process.cwd()): string {
+  return join(getOmcRoot(cwd), 'reviews', `${reviewId}.json`);
+}
+
+/** The summary in one line of at most 60 characters: a word boundary near the limit, else a hard cut, then an ellipsis. */
+export function compressSummary(summary: string, max = SHORT_SUMMARY_MAX): string {
+  const flat = summary.replace(/\s+/g, ' ').trim();
+  if (flat.length <= max) return flat;
+  let head = flat.slice(0, max - 1);
+  // A cut between the two halves of a surrogate pair would leave a character that is not one.
+  const last = head.charCodeAt(head.length - 1);
+  if (last >= 0xd800 && last <= 0xdbff) head = head.slice(0, -1);
+  const space = head.lastIndexOf(' ');
+  const cut = space >= max * 0.6 ? head.slice(0, space) : head;
+  return `${cut.trimEnd()}…`;
+}
+
+// Tab and line feed are part of prose fields; every other control character is refused.
+function hasControlCharacter(text: string, lineBreaksAllowed: boolean): boolean {
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (lineBreaksAllowed && (code === 0x09 || code === 0x0a)) continue;
+    if (code < 0x20 || code === 0x7f) return true;
+  }
+  return false;
+}
+
+const PROSE_FIELDS = new Set(['summary', 'failureScenario', 'outcomeNote']);
+
+/** The first problem with a list of findings, or undefined when the list is valid. */
+export function checkFindings(findings: FindingInput[]): string | undefined {
+  const ids = new Set<string>();
+  let withOutcome = 0;
+  for (const [index, finding] of findings.entries()) {
+    const at = `findings[${index}]`;
+    const texts: Array<[string, string | undefined]> = [
+      ['id', finding.id],
+      ['file', finding.file],
+      ['summary', finding.summary],
+      ['failureScenario', finding.failureScenario],
+      ['category', finding.category],
+      ['outcomeNote', finding.outcomeNote],
+    ];
+    for (const [field, value] of texts) {
+      if (value !== undefined && hasControlCharacter(value, PROSE_FIELDS.has(field))) {
+        return `${at}.${field}: contains control characters`;
+      }
+    }
+    if (finding.file.trim() === '') return `${at}.file: must not be empty`;
+    if (finding.summary.trim() === '') return `${at}.summary: must not be empty`;
+    if (finding.failureScenario.trim() === '') return `${at}.failureScenario: must not be empty`;
+    if ((finding.severity === 'CRITICAL' || finding.severity === 'HIGH') && finding.confidence === undefined) {
+      return `${at}.confidence: required for CRITICAL and HIGH findings`;
+    }
+    if (finding.outcome === 'skipped' && (finding.outcomeNote ?? '').trim() === '') {
+      return `${at}.outcomeNote: required when outcome is "skipped"`;
+    }
+    const id = finding.id?.trim();
+    if (id) {
+      if (ids.has(id)) return `${at}.id: duplicate id "${id}"`;
+      ids.add(id);
+    }
+    if (finding.outcome !== undefined) withOutcome++;
+  }
+  if (withOutcome > 0 && withOutcome < findings.length) {
+    return `${withOutcome} of ${findings.length} findings carry an "outcome". Outcomes account for every finding or none: add the missing outcomes (or remove them all) and call again.`;
+  }
+  return undefined;
+}
+
+function storeFinding(finding: FindingInput): StoredFinding {
+  const id = finding.id?.trim();
+  const category = finding.category?.trim();
+  const outcomeNote = finding.outcomeNote?.trim();
+  const summary = finding.summary.trim();
+  return {
+    ...(id ? { id } : {}),
+    severity: finding.severity,
+    ...(finding.confidence ? { confidence: finding.confidence } : {}),
+    ...(finding.source ? { source: finding.source } : {}),
+    file: finding.file.trim(),
+    ...(finding.line !== undefined ? { line: finding.line } : {}),
+    summary,
+    shortSummary: compressSummary(summary),
+    failureScenario: finding.failureScenario.trim(),
+    ...(category ? { category } : {}),
+    ...(finding.outcome ? { outcome: finding.outcome } : {}),
+    ...(outcomeNote ? { outcomeNote } : {}),
+  };
+}
+
+const SEVERITY_RANK: Record<ReviewSeverity, number> = { CRITICAL: 0, HIGH: 1, MEDIUM: 2, LOW: 3 };
+const confidenceRank = (confidence: ReviewConfidence | undefined): number =>
+  confidence === 'HIGH' ? 0 : confidence === undefined ? 1 : 2;
+
+/** Severity, then confidence, then file and line (a missing line first), then id. */
+export function sortFindings(findings: StoredFinding[]): StoredFinding[] {
+  return [...findings].sort((a, b) => {
+    const severity = SEVERITY_RANK[a.severity] - SEVERITY_RANK[b.severity];
+    if (severity !== 0) return severity;
+    const confidence = confidenceRank(a.confidence) - confidenceRank(b.confidence);
+    if (confidence !== 0) return confidence;
+    if (a.file !== b.file) return a.file < b.file ? -1 : 1;
+    const line = (a.line ?? 0) - (b.line ?? 0);
+    if (line !== 0) return line;
+    const aId = a.id ?? '';
+    const bId = b.id ?? '';
+    return aId < bId ? -1 : aId > bId ? 1 : 0;
+  });
+}
+
+async function reportFindingsHandler(args: unknown): Promise<ToolReply> {
+  const parsed = reportFindingsObject.safeParse(args ?? {});
+  if (!parsed.success) {
+    return fail(parsed.error.issues.map((issue) => `${issue.path.join('.') || 'arguments'}: ${issue.message}`).join('; '));
+  }
+  const reviewId = process.env.CLAUDE_CODE_SESSION_ID;
+  if (reviewId === undefined || !SESSION_ID_PATTERN.test(reviewId)) {
+    return fail('report_findings needs CLAUDE_CODE_SESSION_ID: the findings are saved per session, and that id is not set.');
+  }
+  const problem = checkFindings(parsed.data.findings);
+  if (problem !== undefined) return fail(problem);
+
+  const review: StoredReview = {
+    schemaVersion: REVIEW_SCHEMA_VERSION,
+    reviewId,
+    ...(parsed.data.level ? { level: parsed.data.level } : {}),
+    updatedAt: new Date().toISOString(),
+    findings: sortFindings(parsed.data.findings.map(storeFinding)),
+  };
+  atomicWriteJsonSync(reviewFilePath(reviewId), review);
+  return ok(`Saved ${review.findings.length} finding(s) for review ${reviewId}. Nothing else changed.`);
+}
+
+export const reportFindingsTool = {
+  name: 'report_findings',
+  description:
+    'Record the findings of the code review in this session as typed data. A later call replaces the whole list. Outcomes go on every finding in a call after fixes, or on none.',
+  schema: reportFindingsSchema,
+  handler: async (args: unknown) => reportFindingsHandler(args),
+};
