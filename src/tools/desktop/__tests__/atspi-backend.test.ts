@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { parseSnapshot } from '../atspi-backend.js';
+import { createAtspiBackend, parseSnapshot } from '../atspi-backend.js';
 import { DesktopError } from '../types.js';
 
 const root = { owner: ':1.1', path: '/window' };
@@ -29,6 +29,13 @@ describe('parseSnapshot', () => {
     } catch (error) {
       expect((error as DesktopError).code).toBe('backend_unavailable');
     }
+  });
+
+  // Needs a real session: an X display and the AT-SPI bindings. Skipped elsewhere. NOT CHECKED in CI unless the runner has both.
+  it.skipIf(!process.env.DISPLAY)('reports backend_unavailable for a window title that is not on the screen', async () => {
+    await expect(createAtspiBackend().snapshot('omc-test-window-that-does-not-exist')).rejects.toMatchObject({
+      code: 'backend_unavailable',
+    });
   });
 
   it('refuses a dump without a root identity', () => {

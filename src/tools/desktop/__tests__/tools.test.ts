@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { buildDesktopTools } from '../tools.js';
 import { DesktopRevisionEngine } from '../revision.js';
 import { DesktopError, type ActRequest, type DesktopBackend, type SnapshotNode, type WindowSnapshot } from '../types.js';
+import { zodToJsonSchema } from '../../zod-json-schema.js';
 
 const ROOT = { owner: ':1.1', path: '/window' };
 
@@ -149,6 +150,14 @@ describe('desktop_observe and desktop_act', () => {
     await expect(
       (observe.handler as (a: unknown) => Promise<unknown>)({ window: 'W' }),
     ).rejects.toThrow('bug');
+  });
+
+  it('keeps each description within 4096 characters and each input schema within 4096 bytes of JSON', () => {
+    const [observe, act] = buildDesktopTools({ backend: () => fakeBackend([], []).backend, engine: new DesktopRevisionEngine() });
+    for (const tool of [observe, act]) {
+      expect(tool.description.length, tool.name).toBeLessThanOrEqual(4096);
+      expect(JSON.stringify(zodToJsonSchema(tool.schema)).length, tool.name).toBeLessThanOrEqual(4096);
+    }
   });
 
   it('declares the tools in the desktop category with the hints that match what they do', () => {
