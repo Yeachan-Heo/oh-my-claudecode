@@ -74,7 +74,9 @@ async function create(message: string | undefined, options: CreateOptions): Prom
 }
 
 export function escalateCommand(): Command {
+  // Options after a subcommand name belong to that subcommand: `stale --dry-run` must not reach the parent's --dry-run.
   const command = new Command("escalate")
+    .enablePositionalOptions()
     .description("Raise an escalation by severity, or acknowledge, list, and close them")
     .argument("[message]", "what needs attention")
     .option("-s, --severity <level>", "medium, high, or critical")
