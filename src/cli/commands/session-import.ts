@@ -1,10 +1,11 @@
-import { resolve } from 'path';
+import { basename, resolve } from 'path';
 import { resolveOmcPath } from '../../lib/worktree-paths.js';
 import {
   discoverClaudeSessions,
   discoverCodexSessions,
   type DiscoveredSession,
 } from '../../features/session-import/discover.js';
+import { queuePendingImport } from '../../features/session-import/pending.js';
 import { importSessionFile, SessionImportError, type SessionImportResult } from '../../features/session-import/service.js';
 import type { ImportProviderOption } from '../../features/session-import/types.js';
 
@@ -13,6 +14,7 @@ export interface SessionImportCommandOptions {
   provider?: ImportProviderOption;
   conversationId?: string;
   discover?: 'codex' | 'claude';
+  nextSession?: boolean;
   json?: boolean;
 }
 
@@ -68,12 +70,15 @@ export async function sessionImportCommand(
     return 2;
   }
   try {
+    const importsDir = resolveOmcPath('imports', options.cwd);
     const result = importSessionFile(resolve(options.cwd, file), {
-      importsDir: resolveOmcPath('imports', options.cwd),
+      importsDir,
       provider: options.provider,
       conversationId: options.conversationId,
     });
+    if (options.nextSession) queuePendingImport(importsDir, basename(result.documentPath));
     printResult(result, options.json);
+    if (options.nextSession) console.log('Queued: the next session start points to this import.');
     return 0;
   } catch (error) {
     if (error instanceof SessionImportError) {

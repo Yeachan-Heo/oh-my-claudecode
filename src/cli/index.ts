@@ -1220,6 +1220,7 @@ sessionCmd
   .addOption(new Option('--provider <provider>', 'Source provider; omitted = detected from the file').choices(['codex', 'claude', 'claude-ai']))
   .addOption(new Option('--discover <kind>', 'List importable sessions of this directory instead of importing a file').choices(['codex', 'claude']))
   .option('--conversation <id>', 'Conversation to import from a claude.ai export with several conversations')
+  .option('--next-session', 'Point the next session start at this import (read once, then removed)')
   .option('--json', 'Output the result as JSON')
   .action(async (file: string | undefined, options) => {
     const exitCode = await sessionImportCommand(file, {
@@ -1227,6 +1228,7 @@ sessionCmd
       provider: options.provider,
       conversationId: options.conversation,
       discover: options.discover,
+      nextSession: options.nextSession,
       json: options.json,
     });
     if (exitCode !== 0) process.exit(exitCode);
