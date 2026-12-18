@@ -6,7 +6,7 @@ import { execFileSync } from 'node:child_process';
 import { DEFAULT_MIRROR, JAVA_IMAGE, JavaRefusal, m2RepoDir, runBattery, seedArm, sourceDir, stripPomRepositories } from '../java.js';
 import { scanArtifacts } from '../container.js';
 import type { PrepareContext } from '../prepare.js';
-import { prependPath, readDockerCalls } from './fakes.js';
+import { prependPath } from './fakes.js';
 
 /** A docker double: logs argv and stdin; a copy out creates the destination; exec exits with FAKE_DOCKER_EXEC_EXIT. */
 const DOCKER_SCRIPT = `#!/usr/bin/env node
@@ -119,27 +119,38 @@ function seedHead() {
   return seedArm({ roundDir, context, arm: 'head', runtime: 'docker', image: JAVA_IMAGE, mirror: DEFAULT_MIRROR });
 }
 
+interface DockerCall {
+  args: string[];
+  input: string | null;
+}
+
+function readDockerCalls(): DockerCall[] {
+  const file = join(binDir, 'docker.log');
+  if (!existsSync(file)) return [];
+  return readFileSync(file, 'utf8').trim().split('\n').filter(Boolean).map((line) => JSON.parse(line) as DockerCall);
+}
+
 function dockerArgs(sub: string): string[][] {
-  return readDockerCalls(binDir).map((call) => call.args).filter((args) => args[0] === sub);
+  return readDockerCalls().map((call) => call.args).filter((args) => args[0] === sub);
 }
 
 describe('verify-pr java profile', () => {
   it('refuses an image that is not pinned by digest before any docker call', () => {
     const refusal = refusalOf(() => seedArm({ roundDir, context, arm: 'head', runtime: 'docker', image: 'maven:3.9.11-eclipse-temurin-21', mirror: DEFAULT_MIRROR }));
     expect(refusal.exitCode).toBe(2);
-    expect(readDockerCalls(binDir)).toEqual([]);
+    expect(readDockerCalls()).toEqual([]);
   });
 
   it('refuses a round that was not prepared as waived', () => {
     const refusal = refusalOf(() => seedArm({ roundDir, context: { ...context, executionApproval: { ...context.executionApproval, mode: 'host' } }, arm: 'head', runtime: 'docker', image: JAVA_IMAGE, mirror: DEFAULT_MIRROR }));
     expect(refusal.exitCode).toBe(1);
-    expect(readDockerCalls(binDir)).toEqual([]);
+    expect(readDockerCalls()).toEqual([]);
   });
 
   it('refuses a mirror that is not an https URL', () => {
     const refusal = refusalOf(() => seedArm({ roundDir, context, arm: 'head', runtime: 'docker', image: JAVA_IMAGE, mirror: 'http://mirror.example.invalid' }));
     expect(refusal.exitCode).toBe(1);
-    expect(readDockerCalls(binDir)).toEqual([]);
+    expect(readDockerCalls()).toEqual([]);
   });
 
   it('refuses to seed over a host-seeded m2repo-head and names the removal', () => {
@@ -147,7 +158,7 @@ describe('verify-pr java profile', () => {
     const refusal = refusalOf(() => seedHead());
     expect(refusal.exitCode).toBe(4);
     expect(refusal.message).toContain('rm -rf');
-    expect(readDockerCalls(binDir)).toEqual([]);
+    expect(readDockerCalls()).toEqual([]);
   });
 
   it('seeds an arm in a container with no credentials, no bind mount and only mirror settings', () => {
@@ -164,11 +175,11 @@ describe('verify-pr java profile', () => {
 
     expect(dockerArgs('cp')).toContainEqual(['cp', `${sourceDir(roundDir, 'head')}/.`, `${name}:/work`]);
     expect(dockerArgs('cp')).toContainEqual(['cp', `${name}:/root/.m2/repository`, m2RepoDir(roundDir, 'head')]);
-    const settingsWrite = readDockerCalls(binDir).find((call) => call.args[0] === 'exec' && call.args.includes('-i'));
+    const settingsWrite = readDockerCalls().find((call) => call.args[0] === 'exec' && call.args.includes('-i'));
     expect(settingsWrite?.args).toContain(name);
     expect(settingsWrite?.input).toContain('<mirrorOf>*</mirrorOf>');
     expect(settingsWrite?.input).toContain(`<url>${DEFAULT_MIRROR}</url>`);
-    const seedBuild = readDockerCalls(binDir).find((call) => call.args.includes('install'));
+    const seedBuild = readDockerCalls().find((call) => call.args.includes('install'));
     expect(seedBuild?.args).toContain('/opt/omc/settings.xml');
     expect(dockerArgs('rm')).toContainEqual(['rm', '-f', name]);
 
