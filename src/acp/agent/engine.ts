@@ -15,6 +15,7 @@ import {
 } from '@anthropic-ai/claude-agent-sdk';
 import { createOmcSession } from '../../index.js';
 import { AcpError } from '../jsonrpc.js';
+import { omcPluginRoot } from './plugin-root.js';
 
 export type StopReason = 'end_turn' | 'cancelled' | 'max_turn_requests';
 
@@ -72,6 +73,8 @@ export class AgentSession {
       canUseTool: (toolName: string, input: Block, extra: { toolUseID: string }) =>
         this.permit(toolName, input, extra.toolUseID),
       mcpServers: { ...base.mcpServers, ...options.mcpServers },
+      // createOmcSession() does not load the plugin; without it the session has no OMC hooks or skills.
+      plugins: [{ type: 'local', path: omcPluginRoot() }],
       ...(options.resume !== undefined ? { resume: options.resume } : {}),
       ...(options.forkSession === true ? { forkSession: true } : {}),
     } as Options;
