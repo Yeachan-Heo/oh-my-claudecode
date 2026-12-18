@@ -25,6 +25,7 @@ type ToolResult = Awaited<ReturnType<ToolDef['handler']>>;
 
 const NAME_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
 const START_LIMIT_MS = 15_000;
+const LIST_LIMIT_MS = 15_000;
 const CALL_LIMIT_MS = 60_000;
 /** A result of a skill server is cut to this many bytes, frame included. */
 const RESULT_LIMIT_BYTES = 20 * 1024;
@@ -159,14 +160,18 @@ function connectionClient(key: string, config: SkillMcpServerConfig): Promise<Cl
   return pending;
 }
 
+/** The client of a server that a skill declares, started if it is not running. */
+async function serverClient(skill: string, server: string): Promise<Client> {
+  return connectionClient(`${skill}:${server}`, resolveServer(skill, server));
+}
+
 async function callSkillTool(
   skill: string,
   server: string,
   tool: string,
   args: Record<string, unknown> | undefined,
 ): Promise<ToolResult> {
-  const config = resolveServer(skill, server);
-  const client = await connectionClient(`${skill}:${server}`, config);
+  const client = await serverClient(skill, server);
   const result = await client.callTool(
     { name: tool, arguments: args ?? {} },
     undefined,
@@ -188,6 +193,27 @@ const callSchema = {
   arguments: z.record(z.string(), z.unknown()).optional(),
 };
 
+const skillMcpListTool: ToolDef = {
+  name: 'skill_mcp_list',
+  description: 'Lists the tools of an MCP server that a skill declares in its mcp-servers frontmatter.',
+  schema: { skill: nameSchema, server: nameSchema },
+  annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+  handler: async (args) => {
+    const parsed = z.object({ skill: nameSchema, server: nameSchema }).safeParse(args);
+    if (!parsed.success) return invalidArgs(parsed.error);
+    const { skill, server } = parsed.data;
+    try {
+      const client = await serverClient(skill, server);
+      const listed = await client.listTools(undefined, { timeout: LIST_LIMIT_MS });
+      const tools = listed.tools.map(({ name, description, inputSchema }) => ({ name, description, inputSchema }));
+      const text = JSON.stringify({ tools }, null, 2);
+      return { content: [{ type: 'text', text: frameServerResult(text, 'skill_mcp_list') }] };
+    } catch (error) {
+      return errorResult(`Error: ${errorMessage(error)}`);
+    }
+  },
+};
+
 const skillMcpCallTool: ToolDef = {
   name: 'skill_mcp_call',
   description:
@@ -207,7 +233,7 @@ const skillMcpCallTool: ToolDef = {
 };
 
 /** The tools of the skill MCP servers. Registered by the tool registry. */
-export const skillMcpTools: ToolDef[] = [skillMcpCallTool];
+export const skillMcpTools: ToolDef[] = [skillMcpListTool, skillMcpCallTool];
 
 /** Closes every connection of a skill server. Called when the standalone server shuts down. */
 export async function closeAllSkillMcp(): Promise<void> {

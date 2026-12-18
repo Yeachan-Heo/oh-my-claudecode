@@ -34,6 +34,7 @@ import { filterDisabledTools, tagCategory } from './disable-tools.js';
 import { OPT_IN_GROUPS } from '../../scripts/lib/tool-groups.mjs';
 import { getCustomTools } from '../tools/custom/state.js';
 import { extManagerTools, getExtTools, isExtManagerEnabled } from './ext-manager.js';
+import { skillMcpTools } from './skill-mcp.js';
 import { buildOptInTools, type OptInEnv } from '../tools/opt-in-tools.js';
 import { z } from 'zod';
 import { zodToJsonSchema } from '../tools/zod-json-schema.js';
@@ -85,6 +86,8 @@ export function buildAllTools(env: OptInEnv = process.env): ToolDef[] {
     ...(isExtManagerEnabled(env)
       ? tagCategory([...extManagerTools, ...getExtTools()], TOOL_CATEGORIES.EXT)
       : []),
+    // Opt-in: the skill MCP tools are registered only when OMC_SKILL_MCP=1 is set when the server starts.
+    ...(env.OMC_SKILL_MCP === '1' ? tagCategory(skillMcpTools, TOOL_CATEGORIES.SKILL_MCP) : []),
     // Opt-in groups (OMC_ENABLE_TOOLS): off unless named.
     ...buildOptInTools(env),
   ];
@@ -98,7 +101,7 @@ export const allTools: ToolDef[] = buildAllTools();
  * tool may not take one of these names.
  */
 export function builtinToolNames(): Set<string> {
-  const env = { OMC_ENABLE_TOOLS: OPT_IN_GROUPS.join(','), OMC_TASK_LIST: '1' };
+  const env = { OMC_ENABLE_TOOLS: OPT_IN_GROUPS.join(','), OMC_TASK_LIST: '1', OMC_SKILL_MCP: '1' };
   const custom = new Set(getCustomTools().map((tool) => tool.name));
   return new Set(buildAllTools(env).map((tool) => tool.name).filter((name) => !custom.has(name)));
 }

@@ -33,6 +33,7 @@ export const TOOL_CATEGORIES = {
   IMAGE: 'image',
   CUSTOM: 'custom',
   EXT: 'ext',
+  SKILL_MCP: 'skill-mcp',
 } as const;
 export type ToolCategory = typeof TOOL_CATEGORIES[keyof typeof TOOL_CATEGORIES];
 
