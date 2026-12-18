@@ -50,7 +50,15 @@ describe('messageGroups', () => {
   });
 
   it('a call and its result in different groups lock both groups', () => {
-    const rows = [user('first'), assistant('run', [call('t1')]), user('second with result'), results(['t1', 'ok']), user('third'), assistant('end')];
+    const rows = [
+      user('first'),
+      assistant('run', [call('t1')]),
+      { role: 'user', text: 'second, with the result', toolUses: [], toolResults: [{ tool_use_id: 't1', text: 'ok', isError: false }] },
+      user('third'),
+      assistant('ok'),
+      user('fourth'),
+      assistant('end'),
+    ];
     const groups = messageGroups(rows);
     expect(groups.map((g) => g.kind)).toEqual(['locked', 'locked', 'free', 'locked']);
   });
@@ -71,14 +79,14 @@ describe('messageGroups', () => {
 describe('groupsDigest', () => {
   const rows = [user('A'), assistant('a'), user('B'), assistant('b'), user('C'), assistant('c')];
 
-  it('is a SHA-256 hex string that is the same for the same groups', () => {
-    expect(groupsDigest(messageGroups(rows))).toMatch(/^[0-9a-f]{64}$/);
-    expect(groupsDigest(messageGroups(rows))).toBe(groupsDigest(messageGroups([...rows])));
+  it('is a SHA-256 hex string that is the same for the same groups', async () => {
+    expect(await groupsDigest(messageGroups(rows))).toMatch(/^[0-9a-f]{64}$/);
+    expect(await groupsDigest(messageGroups(rows))).toBe(await groupsDigest(messageGroups([...rows])));
   });
 
-  it('changes when a group is appended or a preview changes', () => {
-    const base = groupsDigest(messageGroups(rows));
-    expect(groupsDigest(messageGroups([...rows, user('D'), assistant('d')]))).not.toBe(base);
-    expect(groupsDigest(messageGroups([user('A changed'), ...rows.slice(1)]))).not.toBe(base);
+  it('changes when a group is appended or a preview changes', async () => {
+    const base = await groupsDigest(messageGroups(rows));
+    expect(await groupsDigest(messageGroups([...rows, user('D'), assistant('d')]))).not.toBe(base);
+    expect(await groupsDigest(messageGroups([user('A changed'), ...rows.slice(1)]))).not.toBe(base);
   });
 });
