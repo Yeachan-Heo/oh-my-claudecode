@@ -9,6 +9,7 @@ import { TOOL_CATEGORIES } from '../constants/index.js';
 import { OPT_IN_GROUPS, isToolGroupEnabled } from '../../scripts/lib/tool-groups.mjs';
 import { hindsightTools } from './hindsight-tools.js';
 import { xReadTools } from './x-read-tools.js';
+import { xSearchKeyConfigured, xSearchTools } from './x-search-tools.js';
 
 /** The environment the registry reads: passed in, so tests do not change process.env. */
 export type OptInEnv = Record<string, string | undefined>;
@@ -41,7 +42,10 @@ export function buildOptInTools(env: OptInEnv = process.env): ToolDef[] {
       ? tagCategory(hindsightTools, TOOL_CATEGORIES.HINDSIGHT)
       : []),
     ...(isToolGroupEnabled(TOOL_CATEGORIES.X, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
-      ? tagCategory(xReadTools, TOOL_CATEGORIES.X)
+      ? tagCategory(
+          [...xReadTools, ...(xSearchKeyConfigured(env) ? xSearchTools : [])],
+          TOOL_CATEGORIES.X,
+        )
       : []),
   ];
 }

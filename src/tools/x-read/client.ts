@@ -1,7 +1,7 @@
 /**
- * Client of the xAI Responses API for the hosted x_search tool, used by x_read and open to other x_search tools.
- * Plain fetch with a 60 s timeout unless the call sets another, and a 4 MiB cap on the reply. The key comes from OMC_X_API_KEY or XAI_API_KEY, the
- * model from OMC_X_MODEL and the base URL from OMC_X_BASE_URL. Ported from oh-my-pi crates/web/src/sites/twitter.rs
+ * Client of the xAI Responses API for the hosted x_search tool, used by x_read and x_search.
+ * Plain fetch with a 60 s timeout unless the call sets another, and a 4 MiB cap on the reply. The key comes from
+ * OMC_X_API_KEY or XAI_API_KEY, the model from OMC_X_MODEL and the base URL from OMC_X_BASE_URL. Ported from oh-my-pi crates/web/src/sites/twitter.rs
  * (MIT): the request body (`open`) and the choice of the final answer (`answer`).
  */
 

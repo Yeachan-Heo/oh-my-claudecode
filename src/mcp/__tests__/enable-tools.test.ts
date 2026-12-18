@@ -82,7 +82,7 @@ const BUDGET_BYTES: Record<string, number> = {
   research: 3100,
   ssh: 1900,
   image: 2600,
-  x: 700,
+  x: 3000,
 };
 
 let savedHome: string | undefined;
@@ -131,7 +131,10 @@ describe('OMC_ENABLE_TOOLS budget', () => {
 
   for (const group of OPT_IN_GROUPS) {
     it(`keeps the ListTools entries of group ${group} within ${BUDGET_BYTES[group]} bytes`, () => {
-      const tools = buildAllTools({ OMC_ENABLE_TOOLS: ALL_GROUPS }).filter((tool) => tool.category === group);
+      // With a key set, the x group also registers x_search, so the budget counts it.
+      const tools = buildAllTools({ OMC_ENABLE_TOOLS: ALL_GROUPS, OMC_X_API_KEY: 'budget-probe' }).filter(
+        (tool) => tool.category === group,
+      );
       const entries = buildListToolsResponse('', tools).tools;
       const bytes = entries.reduce((sum, entry) => sum + Buffer.byteLength(JSON.stringify(entry)), 0);
       expect(bytes).toBeLessThanOrEqual(BUDGET_BYTES[group]);
