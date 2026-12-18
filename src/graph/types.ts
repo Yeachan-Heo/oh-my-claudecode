@@ -44,7 +44,7 @@ export interface GraphExecutableNodeBase extends GraphNodeBase {
   readonly when?: string;
   /** What an unreadable `when` input does: run (default) or skip. */
   readonly on_unavailable?: "run" | "skip";
-  /** Route a skipped node takes; required when the node has conditional edges. */
+  /** Route a skipped node takes; with when, required when the node has conditional edges. */
   readonly skip_route?: string;
 }
 
