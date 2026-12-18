@@ -12,6 +12,8 @@ import {
   type MissionBoardState,
 } from '../../hud/mission-board.js';
 import { getGlobalOmcStateRoot } from '../../utils/paths.js';
+import { getOmcRoot } from '../../lib/worktree-paths.js';
+import { openWishes, type WishRecord } from '../../../scripts/lib/wishlist.mjs';
 import {
   listUltragoalPlanIds,
   readUltragoalPlan,
@@ -40,9 +42,13 @@ export interface AttentionItem {
   operator_question: string | null;
 }
 
+/** An open wish (OMC_WISHLIST=1). Shown in its own section: it is not in the queue and notifies nothing. */
+export type AttentionWish = WishRecord;
+
 export interface AttentionResult {
   host: AttentionHostStatus;
   items: AttentionItem[];
+  wishes: AttentionWish[];
 }
 
 /** The HUD's copy of the last result, with the time it was written and the directory it was read for. */
@@ -271,7 +277,8 @@ function compareItems(a: AttentionItem, b: AttentionItem): number {
 /**
  * Collects the attention queue: one host read, one read of each OMC source, sorted by severity and then by start time.
  * Without `all`, only the items of the location of `cwd` are kept. A host that fails is reported in `host`; the OMC
- * items are listed either way.
+ * items are listed either way. The open wishes of the project come in `wishes` when OMC_WISHLIST=1; they do not touch
+ * the queue.
  */
 export async function collectAttention(options: CollectAttentionOptions): Promise<AttentionResult> {
   const cwd = resolve(options.cwd);
@@ -297,7 +304,8 @@ export async function collectAttention(options: CollectAttentionOptions): Promis
   const items = [...hostItems, ...ultragoal, ...missionItems(cwd, here, hasPanel)]
     .filter((entry) => options.all === true || entry.location === here)
     .sort(compareItems);
-  return { host: host.host, items };
+  const wishes = env.OMC_WISHLIST === '1' ? openWishes(getOmcRoot(cwd)) : [];
+  return { host: host.host, items, wishes };
 }
 
 export function attentionCachePath(): string {
@@ -306,7 +314,13 @@ export function attentionCachePath(): string {
 
 /** Writes the result for the HUD. The file is replaced in one rename, so a reader never sees a partial file. */
 export function writeAttentionCache(result: AttentionResult, cwd: string, now: Date = new Date()): AttentionCache {
-  const cache: AttentionCache = { generatedAt: now.toISOString(), cwd, host: result.host, items: result.items };
+  const cache: AttentionCache = {
+    generatedAt: now.toISOString(),
+    cwd,
+    host: result.host,
+    items: result.items,
+    wishes: result.wishes,
+  };
   const path = attentionCachePath();
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
   const temp = `${path}.${process.pid}.tmp`;
@@ -318,7 +332,8 @@ export function writeAttentionCache(result: AttentionResult, cwd: string, now: D
 export function readAttentionCache(): AttentionCache | null {
   try {
     const parsed = JSON.parse(readFileSync(attentionCachePath(), 'utf8')) as Partial<AttentionCache>;
-    return typeof parsed.generatedAt === 'string' && Array.isArray(parsed.items) ? (parsed as AttentionCache) : null;
+    const valid = typeof parsed.generatedAt === 'string' && Array.isArray(parsed.items) && Array.isArray(parsed.wishes);
+    return valid ? (parsed as AttentionCache) : null;
   } catch {
     return null;
   }
