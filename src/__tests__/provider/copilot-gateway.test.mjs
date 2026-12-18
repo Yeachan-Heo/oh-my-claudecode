@@ -273,7 +273,7 @@ describe('gateway: streaming, profile and start', () => {
 
   it('login writes the copilot profile that loads, with the client token file at mode 0600', async () => {
     const s = setup();
-    s.script({ login: [{ login: { url: 'https://github.com/login/device', code: 'ABCD-1234' } }], status: [SIGNED_IN] });
+    s.script({ login: [{ login: { url: 'https://github.com/login/device', code: 'ABCD-1234' } }, SIGNED_IN], status: [SIGNED_IN] });
     const run = runNode(GATEWAY, ['login', '--allow-plaintext', '--port', '33999', '--opus', 'big-one'], { env: s.env });
     expect(run.status).toBe(0);
     const profile = loadProfile(s.env, { name: 'copilot' }).profile;
@@ -292,8 +292,8 @@ describe('gateway: context window and call counter', () => {
 
   beforeAll(async () => {
     s = setup();
-    s.script({ login: [{ login: { url: 'https://github.com/login/device', code: 'ABCD-1234' } }], status: [SIGNED_IN], models: [MODELS] });
-    runNode(GATEWAY, ['login', '--allow-plaintext'], { env: s.env });
+    s.script({ login: [{ login: { url: 'https://github.com/login/device', code: 'ABCD-1234' } }, SIGNED_IN], status: [SIGNED_IN], models: [MODELS] });
+    runNode(GATEWAY, ['login', '--allow-plaintext', '--opus', 'gpt-x'], { env: s.env });
     gw = await startGateway({ dir: gatewayDir(s.env), port: 0, env: s.env, python: s.env.OMC_COPILOT_PYTHON });
   });
 

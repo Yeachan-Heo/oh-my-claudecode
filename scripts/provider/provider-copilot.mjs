@@ -22,7 +22,7 @@ import { fileURLToPath } from 'node:url';
 import { createInterface } from 'node:readline';
 
 const require = createRequire(import.meta.url);
-const { profilesFilePath, stateDirOf } = require('./lib/profile.cjs');
+const { loadProfile, profilesFilePath, stateDirOf } = require('./lib/profile.cjs');
 const { writeProfile } = require('./provider-import.cjs');
 
 const SWITCH = 'OMC_COPILOT_GATEWAY';
@@ -75,6 +75,34 @@ export function writeStatus(dir, status) {
   const temp = `${file}.${process.pid}.tmp`;
   writeFileSync(temp, `${JSON.stringify(status, null, 2)}\n`, { mode: 0o600 });
   renameSync(temp, file);
+}
+
+// Counts one answered call and keeps the window the adapter measured for its model (the last measurement wins).
+function recordCall(dir, answer, model) {
+  const status = readStatus(dir);
+  const models = { ...(status.models ?? {}) };
+  if (Number.isInteger(answer.context_window) && answer.context_window > 0) models[model] = { tokenLimit: answer.context_window };
+  writeStatus(dir, { ...status, calls: (Number(status.calls) || 0) + 1, models });
+}
+
+// One line per profile model whose contextWindow is larger than the window measured for that model.
+function contextWarnings(env, status) {
+  let profile;
+  try {
+    profile = loadProfile(env, { name: PROFILE_NAME, onWarning: () => {} }).profile;
+  } catch {
+    return [];
+  }
+  const warnings = [];
+  const seen = new Set();
+  for (const tier of ['opus', 'sonnet', 'haiku']) {
+    const id = profile.models?.[tier]?.id;
+    const measured = id ? status.models?.[id]?.tokenLimit : undefined;
+    if (!measured || seen.has(id) || profile.contextWindow <= measured) continue;
+    seen.add(id);
+    warnings.push(`profile ${PROFILE_NAME} sets contextWindow ${profile.contextWindow}, but Copilot reports ${measured} tokens for ${id}; set contextWindow to ${measured} or less`);
+  }
+  return warnings;
 }
 
 function adapterEnv(env, dir) {
@@ -243,6 +271,9 @@ async function commandStatus({ env, stdout }) {
     return EXIT.FAILURE;
   }
   stdout.write(`${answer.login}\n`);
+  const status = readStatus(dir);
+  stdout.write(`calls: ${status.calls ?? 0}\n`);
+  for (const warning of contextWarnings(env, status)) stdout.write(`warning: ${warning}\n`);
   return EXIT.OK;
 }
 
@@ -382,6 +413,7 @@ export function startGateway({ dir, port = 0, env = process.env, python }) {
     const meta = { id: `chatcmpl-${randomBytes(12).toString('hex')}`, created: Math.floor(Date.now() / 1000), model: body.model };
     if (body.stream === true) return streamTurn(res, request, meta);
     const answer = await runAdapter({ env: adapterEnvironment, dir, request });
+    recordCall(dir, answer, meta.model);
     sendJson(res, 200, {
       id: meta.id,
       object: 'chat.completion',
@@ -417,6 +449,7 @@ export function startGateway({ dir, port = 0, env = process.env, python }) {
       res.end('data: [DONE]\n\n');
       return;
     }
+    recordCall(dir, answer, meta.model);
     if (answer.tool_calls?.length) chunk({ tool_calls: toolCallsOf(answer.tool_calls, true) });
     chunk({}, finishOf(answer), { usage: usageOf(answer.usage) });
     res.end('data: [DONE]\n\n');
