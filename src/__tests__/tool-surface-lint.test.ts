@@ -10,8 +10,8 @@ import { optInInstructions } from '../tools/opt-in-tools.js';
 import { lintPromptText, type PromptLintRule } from '../lib/prompt-lint.js';
 import { OPT_IN_GROUPS } from '../../scripts/lib/tool-groups.mjs';
 
-/** Byte budget of the ListTools entries of the default surface (no opt-in group enabled). */
-const SURFACE_BUDGET_BYTES = 0;
+/** Byte budget of the ListTools entries of the default surface (no opt-in group enabled): 31172 B measured, plus 10 percent. */
+const SURFACE_BUDGET_BYTES = 34290;
 
 const ALL_GROUPS = OPT_IN_GROUPS.join(',');
 
