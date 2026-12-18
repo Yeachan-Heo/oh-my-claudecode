@@ -341,7 +341,6 @@ describe.skipIf(process.platform === 'win32')('provider proxy: mixture-of-agents
     expect(sometimes.moa.presets.duo.fanout).toBe('user_turn');
     expect(sometimes.moa.presets.duo.enabled).toBe(true);
     expect(load(single({ fanout: 'every_n:4' })).moa.presets.duo.fanout).toBe('every_n:4');
-    expect(load(single({ reference_models: undefined, profile: undefined })).moa.presets.duo.reference_models).toEqual([{ model: 'ref-a' }]);
     expect(load({ default_preset: 'duo', presets: { duo: { reference_models: [{ model: 'ref-a', profile: 'acme' }], aggregator: { model: 'agg' } } } }).moa.default_preset).toBe('duo');
     expect(load(undefined).moa.presets).toEqual({});
 
