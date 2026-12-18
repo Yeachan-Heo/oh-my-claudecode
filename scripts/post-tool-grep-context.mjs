@@ -2,12 +2,13 @@
 /* global process, console */
 // OMC grep context hook (PostToolUse on Bash and Grep). Off unless OMC_GREP_CONTEXT=1.
 // For each grep result line "path:line:text" it adds the function, method or class that holds
-// the line as additional context. The tool output is not changed. Lines without a number (grep
+// the line as additional context. With OMC_GREP_GRAPH=1 it also adds the callers and callees of those
+// symbols from the CodeGraph index. The tool output is not changed. Lines without a number (grep
 // run without -n) add nothing. The same search within 10 minutes of an annotated one adds nothing,
 // so a model that repeats it gets the raw result. The hook always exits 0 and answers with continue: true.
 
 import { createHash } from 'crypto';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'fs';
 import { basename, dirname, join, resolve } from 'path';
 import { tmpdir } from 'os';
 import { fileURLToPath, pathToFileURL } from 'url';
@@ -23,6 +24,10 @@ const SEARCH_COMMANDS = new Set(['grep', 'rg', 'ugrep']);
 const HIT_LINE = /^(.+?):([1-9]\d*):/;
 const REPEAT_NOTE = 'Powtórzone to samo zapytanie w ciągu 10 minut nie dostanie tego bloku.';
 const SESSION_ID = /^[A-Za-z0-9_-]{1,128}$/;
+const GRAPH_MAX_SYMBOLS = 3;
+const GRAPH_MAX_ITEMS = 5;
+const GRAPH_MAX_BYTES = 1500;
+const GRAPH_HEADING = '[Powiązane z grafu CodeGraph]';
 
 const hookDir = dirname(fileURLToPath(import.meta.url));
 const pluginRoot = join(hookDir, '..');
@@ -101,24 +106,33 @@ async function loadEnclosingSymbols() {
   }
 }
 
+async function loadCodegraphTools() {
+  try {
+    return await import(pathToFileURL(join(pluginRoot, 'dist', 'tools', 'codegraph-tools.js')).href);
+  } catch {
+    return null;
+  }
+}
+
 /**
  * The status of one search and one line per hit that a symbol holds. Statuses: annotated, no-symbol (every
  * readable hit is outside a symbol), skipped-unsupported, skipped-size, unavailable (ast-grep does not load),
- * error, timeout (the budget ran out; no line is kept).
+ * error, timeout (the budget ran out; no line is kept). targets: the distinct symbols of the annotated lines.
  */
 async function annotate(hits, cwd, deadline) {
   const enclosing = await loadEnclosingSymbols();
-  if (!enclosing) return { status: 'unavailable', lines: [] };
+  if (!enclosing) return { status: 'unavailable', lines: [], targets: [] };
   const linesByFile = new Map();
   for (const { file, line } of hits) {
     if (!linesByFile.has(file)) linesByFile.set(file, []);
     linesByFile.get(file).push(line);
   }
   const lines = [];
+  const targets = [];
   let skipped = null;
   let readable = false;
   for (const [file, numbers] of linesByFile) {
-    if (Date.now() > deadline) return { status: 'timeout', lines: [] };
+    if (Date.now() > deadline) return { status: 'timeout', lines: [], targets: [] };
     const result = enclosing.enclosingSymbols(resolve(cwd, file), numbers);
     if (result.status === 'skipped') {
       skipped ??= `skipped-${result.reason === 'size' ? 'size' : 'unsupported'}`;
@@ -134,15 +148,92 @@ async function annotate(hits, cwd, deadline) {
       if (!symbol) continue;
       const what = symbol.kind === 'class' ? 'w klasie' : 'w funkcji';
       lines.push(`${file}:${line} ${what} ${symbol.name} (linie ${symbol.startLine}-${symbol.endLine})`);
+      if (!targets.some((t) => t.name === symbol.name && t.file === file)) targets.push({ name: symbol.name, file });
     }
   }
-  if (lines.length > 0) return { status: 'annotated', lines };
-  if (readable) return { status: 'no-symbol', lines: [] };
-  return { status: skipped ?? 'error', lines: [] };
+  if (lines.length > 0) return { status: 'annotated', lines, targets };
+  if (readable) return { status: 'no-symbol', lines: [], targets: [] };
+  return { status: skipped ?? 'error', lines: [], targets: [] };
 }
 
-/** The block the model reads: the heading, as many lines as fit, and the note on repeats. */
-function blockOf(lines) {
+/** The CodeRef text of one graph answer: name, kind and location. */
+function refText(ref) {
+  const file = ref.filePath ?? ref.file;
+  const line = ref.startLine ?? ref.line;
+  return `${String(ref.name)} (${String(ref.kind)}) ${String(file)}:${String(line)}`;
+}
+
+/** The newest modification time of the CodeGraph index (the .codegraph directory and its entries), or null. */
+function indexTime(cwd) {
+  const dir = join(cwd, '.codegraph');
+  try {
+    let newest = statSync(dir).mtimeMs;
+    for (const entry of readdirSync(dir)) newest = Math.max(newest, statSync(join(dir, entry)).mtimeMs);
+    return newest;
+  } catch {
+    return null;
+  }
+}
+
+/** The refs of one `codegraph callers|callees --json` answer, at most GRAPH_MAX_ITEMS; null when the CLI failed. */
+async function cliRefs(tools, executable, op, name, cwd, timeoutMs) {
+  let run;
+  try {
+    run = await tools.runCodegraphCli(executable, [op, name, '--json', '--path', cwd], cwd, timeoutMs);
+  } catch {
+    return null;
+  }
+  if (run.code !== 0) return null;
+  let data;
+  try {
+    data = JSON.parse(run.stdout);
+  } catch {
+    return null;
+  }
+  if (!data || typeof data !== 'object' || !Array.isArray(data[op])) return null;
+  return data[op].slice(0, GRAPH_MAX_ITEMS).map(refText);
+}
+
+/**
+ * The graph lines for up to GRAPH_MAX_SYMBOLS targets: their callers and callees from CodeGraph. Nothing when the
+ * index is missing, the CLI is not found, or the file is newer than the index. A failed call drops only its line.
+ */
+async function graphLines(targets, cwd, deadline) {
+  const indexed = indexTime(cwd);
+  if (indexed === null) return [];
+  const tools = await loadCodegraphTools();
+  if (!tools) return [];
+  let executable;
+  try {
+    executable = tools.codegraphExecutable();
+  } catch {
+    return [];
+  }
+  const lines = [];
+  let bytes = Buffer.byteLength(GRAPH_HEADING);
+  for (const { name, file } of targets.slice(0, GRAPH_MAX_SYMBOLS)) {
+    try {
+      if (statSync(resolve(cwd, file)).mtimeMs > indexed) continue;
+    } catch {
+      continue;
+    }
+    for (const op of ['callers', 'callees']) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) break;
+      const refs = await cliRefs(tools, executable, op, name, cwd, remaining);
+      if (!refs || refs.length === 0) continue;
+      const label = op === 'callers' ? 'wywoływane przez' : 'wywołuje';
+      const line = `${name} ${label}: ${refs.join('; ')}`;
+      if (bytes + Buffer.byteLength(line) + 1 > GRAPH_MAX_BYTES) break;
+      lines.push(line);
+      bytes += Buffer.byteLength(line) + 1;
+    }
+  }
+  return lines.length > 0 ? [GRAPH_HEADING, ...lines] : [];
+}
+
+/** The block the model reads: the heading, as many annotation lines as fit, the graph lines, and the repeat note. */
+function blockOf(lines, graph) {
   const out = ['[Kontekst wyszukiwania OMC]'];
   let bytes = Buffer.byteLength(out[0]) + Buffer.byteLength(REPEAT_NOTE) + 2;
   for (const line of lines) {
@@ -151,7 +242,7 @@ function blockOf(lines) {
     out.push(line);
     bytes += size;
   }
-  out.push(REPEAT_NOTE);
+  out.push(...graph, REPEAT_NOTE);
   return out.join('\n');
 }
 
@@ -226,11 +317,13 @@ async function main() {
     return emit(null);
   }
   const cwd = typeof data.cwd === 'string' && data.cwd ? data.cwd : process.cwd();
-  const { status, lines } = await annotate(hits, cwd, now + BUDGET_MS);
+  const deadline = now + BUDGET_MS;
+  const { status, lines, targets } = await annotate(hits, cwd, deadline);
   recordLast(status, data.tool_name, now);
   if (status !== 'annotated') return emit(null);
   rememberSearch(file, search.key, now);
-  return emit(blockOf(lines));
+  const graph = switchOn('OMC_GREP_GRAPH') ? await graphLines(targets, cwd, deadline) : [];
+  return emit(blockOf(lines, graph));
 }
 
 main().catch(() => emit(null));
