@@ -40845,6 +40845,10 @@ var init_task_recovery_checkpoint = __esm({
 });
 
 // src/team/state/tasks.ts
+function taskLeaseMs() {
+  const ms = Number(String(process.env.OMC_TEAM_TASK_LEASE_MS ?? "").trim());
+  return Number.isFinite(ms) && ms > 0 ? Math.min(ms, TASK_LEASE_CAP_MS) : TASK_CLAIM_LEASE_MS;
+}
 function validateTaskDependencies(fields, errorMessage6 = "invalid_task_dependencies") {
   const taskId = fields.id;
   if (taskId !== void 0 && (typeof taskId !== "string" || !TASK_ID_SAFE_PATTERN.test(taskId) || String(Number(taskId)) !== taskId)) {
@@ -40949,7 +40953,7 @@ async function claimTask(taskId, workerName, expectedVersion, deps) {
       claim: {
         owner: workerName,
         token: claimToken,
-        leased_until: new Date(Date.now() + TASK_CLAIM_LEASE_MS).toISOString(),
+        leased_until: new Date(Date.now() + taskLeaseMs()).toISOString(),
         ...deps.launchAttemptId ? { launch_attempt_id: deps.launchAttemptId } : {}
       },
       version: v.version + 1
@@ -41109,7 +41113,7 @@ async function renewTaskClaim(taskId, claimToken, workerName, deps) {
       ...v,
       claim: {
         ...v.claim,
-        leased_until: new Date(Date.now() + TASK_CLAIM_LEASE_MS).toISOString()
+        leased_until: new Date(Date.now() + taskLeaseMs()).toISOString()
       }
     };
     await deps.writeAtomic(deps.taskFilePath(deps.teamName, taskId, deps.cwd), JSON.stringify(updated, null, 2));
@@ -41289,7 +41293,7 @@ async function adoptRecoveryReservations(taskIds, workerName, proof, deps) {
       const updated = { ...task, status: "in_progress", owner: workerName, claim: {
         owner: workerName,
         token: claimToken,
-        leased_until: new Date(Date.now() + TASK_CLAIM_LEASE_MS).toISOString(),
+        leased_until: new Date(Date.now() + taskLeaseMs()).toISOString(),
         ...deps.launchAttemptId ? { launch_attempt_id: deps.launchAttemptId } : {}
       }, version: task.version + 1, recovery_reservation: void 0, recovery_adoption: { recovery_id: reservation2.recovery_id, request_id: reservation2.request_id, continuation_sequence: reservation2.continuation_sequence, checkpoint_path: reservation2.checkpoint_path, checkpoint_hash: reservation2.checkpoint_hash, replacement_worker: workerName, replacement_generation: reservation2.replacement_generation, adopted_at: adoptedAt } };
       await deps.writeAtomic(deps.taskFilePath(deps.teamName, taskId, deps.cwd), JSON.stringify(updated, null, 2));
@@ -41301,7 +41305,7 @@ async function adoptRecoveryReservations(taskIds, workerName, proof, deps) {
   }
   return results;
 }
-var import_crypto15, import_path57, import_promises9, logEventAppendFailure, logCompletionMarkerFailure, TASK_CLAIM_LEASE_MS;
+var import_crypto15, import_path57, import_promises9, logEventAppendFailure, logCompletionMarkerFailure, TASK_CLAIM_LEASE_MS, TASK_LEASE_CAP_MS;
 var init_tasks = __esm({
   "src/team/state/tasks.ts"() {
     "use strict";
@@ -41318,6 +41322,7 @@ var init_tasks = __esm({
       "team.state.tasks transitionTaskStatus completion marker failed"
     );
     TASK_CLAIM_LEASE_MS = 15 * 60 * 1e3;
+    TASK_LEASE_CAP_MS = 4 * 60 * 60 * 1e3;
   }
 });
 
@@ -79250,7 +79255,8 @@ var init_types10 = __esm({
       "SubagentStop",
       "PreCompact",
       "Stop",
-      "SessionEnd"
+      "SessionEnd",
+      "InstructionsLoaded"
     ];
   }
 });
@@ -87971,7 +87977,25 @@ async function saveModeSummary(directory, sessionId) {
   }
   return modes;
 }
-function readTodoSummary(directory) {
+async function readTodoSummary(directory, sessionId) {
+  const summary = { pending: 0, in_progress: 0, completed: 0 };
+  if (sessionId) {
+    const record = await readAgentList(directory, sessionId);
+    for (const item of record?.items ?? []) {
+      if (item.id !== void 0) continue;
+      if (item.status === "pending") summary.pending++;
+      else if (item.status === "in_progress") summary.in_progress++;
+      else if (item.status === "completed") summary.completed++;
+    }
+    for (const task of readTaskFiles(sessionId)) {
+      if (task.status === "completed") summary.completed++;
+      else if (isTaskIncomplete(task)) {
+        if (task.status === "pending") summary.pending++;
+        else summary.in_progress++;
+      }
+    }
+    if (summary.pending + summary.in_progress + summary.completed > 0) return summary;
+  }
   const todoPaths = [
     (0, import_path135.join)(directory, ".claude", "todos.json"),
     (0, import_path135.join)(getOmcRoot(directory), "state", "todos.json")
@@ -88031,7 +88055,7 @@ function collectPlanRefs(directory, sessionId) {
 }
 async function createCompactCheckpoint(directory, trigger, sessionId) {
   const activeModes = await saveModeSummary(directory, sessionId);
-  const todoSummary = readTodoSummary(directory);
+  const todoSummary = await readTodoSummary(directory, sessionId);
   const planRefs = collectPlanRefs(directory, sessionId);
   return {
     created_at: (/* @__PURE__ */ new Date()).toISOString(),
@@ -88207,6 +88231,8 @@ var init_pre_compact = __esm({
     init_prd();
     init_boulder_state();
     init_context_text_loader();
+    init_task_list_read();
+    init_todo_continuation();
     CHECKPOINT_DIR = "checkpoints";
     inflightCompactions = /* @__PURE__ */ new Map();
     compactionQueueDepth = /* @__PURE__ */ new Map();
