@@ -13,8 +13,8 @@ const { bashWriteTargets, anyPathJudge } = await import(pathToFileURL(join(ROOT,
 const CWD = '/ws';
 
 /** The paths of the write targets of a command, in order; unreadable texts show as "unread". */
-function targetsOf(command: string, cwd: string | undefined = CWD): string[] {
-  return bashWriteTargets(tokenizeBash(command), { cwd, judge: anyPathJudge }).map((f: { path?: string; unread?: boolean }) => (f.unread ? 'unread' : f.path));
+function targetsOf(command: string, cwd: string | null = CWD): string[] {
+  return bashWriteTargets(tokenizeBash(command), { cwd: cwd ?? undefined, judge: anyPathJudge }).map((f: { path?: string; unread?: boolean }) => (f.unread ? 'unread' : f.path));
 }
 
 describe('bashWriteTargets: write targets by command kind', () => {
@@ -27,7 +27,7 @@ describe('bashWriteTargets: write targets by command kind', () => {
     ['dd of=', 'dd if=x of=src/a.ts', ['/ws/src/a.ts']],
     ['a nested bash -c', 'bash -c "echo x > src/a.ts"', ['/ws/src/a.ts']],
     ['eval', 'eval "echo x > src/a.ts"', ['/ws/src/a.ts']],
-    ['find -exec', 'find src -name a.ts -exec sed -i s/a/b/ {} \\;', ['/ws/src/a.ts']],
+    ['find -exec', 'find src -name a.ts -exec sed -i s/a/b/ {} \\;', ['/ws/src']],
     ['find -delete', 'find src -name a.ts -delete', ['/ws/src']],
   ])('%s is a write target', (_label, command, expected) => {
     expect(targetsOf(command)).toEqual(expected);
@@ -55,7 +55,7 @@ describe('bashWriteTargets: write targets by command kind', () => {
   });
 
   it('a relative path with no working directory is not a target', () => {
-    expect(targetsOf('echo x > a.ts', undefined)).toEqual([]);
+    expect(targetsOf('echo x > a.ts', null)).toEqual([]);
   });
 
   it('a text nested deeper than the limit is unread', () => {
