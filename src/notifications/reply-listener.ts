@@ -1906,20 +1906,26 @@ function reactionChat(
     if (!config.telegramBotToken || !config.telegramChatId) return null;
     return {
       target: config.telegramChatId,
-      config: { telegram: { enabled: true, botToken: config.telegramBotToken, chatId: config.telegramChatId } },
+      config: { enabled: true, telegram: { enabled: true, botToken: config.telegramBotToken, chatId: config.telegramChatId } },
     };
   }
   if (platform === "discord-bot") {
     if (!config.discordBotToken || !config.discordChannelId) return null;
     return {
       target: config.discordChannelId,
-      config: { "discord-bot": { enabled: true, botToken: config.discordBotToken, channelId: config.discordChannelId } },
+      config: {
+        enabled: true,
+        "discord-bot": { enabled: true, botToken: config.discordBotToken, channelId: config.discordChannelId },
+      },
     };
   }
   if (!config.slackBotToken || !config.slackChannelId) return null;
   return {
     target: config.slackChannelId,
-    config: { "slack-bot": { enabled: true, botToken: config.slackBotToken, channelId: config.slackChannelId } },
+    config: {
+      enabled: true,
+      "slack-bot": { enabled: true, botToken: config.slackBotToken, channelId: config.slackChannelId },
+    },
   };
 }
 
