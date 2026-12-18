@@ -1571,9 +1571,14 @@ const attention = program
   .description('List the sessions and OMC items that wait for you (opt-in: OMC_ATTENTION=1)')
   .option('--json', 'Print the queue as JSON')
   .option('--all', 'Keep the items of every directory, not only this one')
+  .addOption(new Option('--refresh-cache', 'Write the HUD cache and print nothing').hideHelp())
   .action(async (options) => {
     const { attentionCommand } = await import('./commands/attention.js');
-    const result = await attentionCommand({ json: options.json ?? false, all: options.all ?? false });
+    const result = await attentionCommand({
+      json: options.json ?? false,
+      all: options.all ?? false,
+      refreshCache: options.refreshCache ?? false,
+    });
     console.log(result.stdout);
     process.exitCode = result.code;
   });

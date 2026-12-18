@@ -64,6 +64,7 @@ import { join, basename, dirname } from "path";
 import { spawn } from "child_process";
 import { fileURLToPath } from "url";
 import { getOmcRoot } from "../lib/worktree-paths.js";
+import { readAttentionForHud } from "../features/attention/index.js";
 import { getClaudeConfigDir, getUpdateCheckCachePath } from "../utils/config-dir.js";
 
 hardenWindowsExeSearch();
@@ -262,6 +263,46 @@ function spawnSessionSummaryScript(
         error instanceof Error ? error.message : error,
       );
     }
+  }
+}
+
+/** The attention cache is refreshed at most this often, by a detached `omc attention --refresh-cache`. */
+const ATTENTION_REFRESH_MS = 10_000;
+let lastAttentionSpawnTimestamp = 0;
+let attentionProcessPid: number | null = null;
+
+/**
+ * Start the attention refresh in the background. Like the session summary, the HUD never waits for it and never starts
+ * a second one while the first is still running.
+ */
+function spawnAttentionRefresh(cwd: string): void {
+  if (attentionProcessPid !== null) {
+    try {
+      process.kill(attentionProcessPid, 0);
+      return;
+    } catch {
+      attentionProcessPid = null;
+    }
+  }
+  const now = Date.now();
+  if (now - lastAttentionSpawnTimestamp < ATTENTION_REFRESH_MS) return;
+  lastAttentionSpawnTimestamp = now;
+
+  // In compiled output: dist/hud/index.js -> ../cli/index.js
+  const cliPath = join(dirname(fileURLToPath(import.meta.url)), "..", "cli", "index.js");
+  if (!existsSync(cliPath)) return;
+
+  try {
+    const child = spawn(process.execPath, [cliPath, "attention", "--refresh-cache"], {
+      cwd,
+      stdio: "ignore",
+      detached: true,
+      env: process.env,
+    });
+    attentionProcessPid = child.pid ?? null;
+    child.unref();
+  } catch {
+    attentionProcessPid = null;
   }
 }
 
@@ -534,6 +575,9 @@ async function mainImpl(watchMode = false, skipInit = false): Promise<void> {
       ? await refreshMissionBoardState(cwd, config.missionBoard, currentSessionId ?? undefined)
       : null;
     const jevState = config.elements.jev ? readJevStateForHud(process.env, Date.now(), settings) : null;
+    const attentionOn = config.elements.attention === true;
+    if (attentionOn && process.env.OMC_ATTENTION === "1") spawnAttentionRefresh(cwd);
+    const attention = attentionOn ? readAttentionForHud(process.env) : null;
     const contextPercent = getContextPercent(stdin);
     const payloadEstimate = estimatePayloadFromTranscriptPath(resolvedTranscriptPath);
 
@@ -594,6 +638,7 @@ async function mainImpl(watchMode = false, skipInit = false): Promise<void> {
       sessionSummary,
       lastToolName: transcriptData.lastToolName,
       jevState,
+      attention,
       payloadEstimate,
       sessionId: stdin.session_id,
     };

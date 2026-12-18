@@ -3,6 +3,7 @@
  */
 import {
   collectAttention,
+  writeAttentionCache,
   type AttentionItem,
   type AttentionResult,
 } from '../../features/attention/index.js';
@@ -11,6 +12,8 @@ import { loadAllMappings } from '../../notifications/session-registry.js';
 export interface AttentionArgs {
   json?: boolean;
   all?: boolean;
+  /** Write the HUD cache and print nothing (the HUD runs this in the background). */
+  refreshCache?: boolean;
 }
 
 export interface AttentionOptions {
@@ -87,12 +90,17 @@ export async function attentionCommand(
   const env = options.env ?? process.env;
   if (env.OMC_ATTENTION !== '1') return { code: 0, stdout: OFF_NOTICE };
 
+  const cwd = options.cwd ?? process.cwd();
   const panels = panelSessions();
   const result = await collectAttention({
-    cwd: options.cwd ?? process.cwd(),
+    cwd,
     all: args.all === true,
     env,
     hasPanel: (sessionId) => panels.has(sessionId),
   });
+  if (args.refreshCache) {
+    writeAttentionCache(result, cwd);
+    return { code: 0, stdout: '' };
+  }
   return { code: 0, stdout: args.json ? JSON.stringify(result, null, 2) : renderAttentionText(result) };
 }
