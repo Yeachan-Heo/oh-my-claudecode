@@ -1,7 +1,5 @@
 #!/usr/bin/env node
-/* global process, setTimeout, clearTimeout */
-import { createRequire } from 'module';
-const require = createRequire(import.meta.url);
+/* global process, console, setTimeout, clearTimeout */
 import { readStdin } from './lib/stdin.mjs';
 
 function shouldSkipSubagentTracker(action) {
@@ -68,10 +66,17 @@ async function main() {
   // Read stdin (timeout-protected, see issue #240/#459)
   const input = await readStdin();
 
+  // Set by the opt-in verdict gate (OMC_VERDICT_GATE=1) on a stop whose final report has no VERDICT field.
+  let verdictBlock = null;
   try {
     const data = JSON.parse(input);
     // A stop releases its pool reservation only after the tracker has decided: a blocked stop keeps the agent working.
     if (action !== 'stop') await runAgentPool(data);
+    // The verdict gate module is imported only when its switch is on; it fails open with the rest of this hook.
+    if (action === 'stop' && String(process.env.OMC_VERDICT_GATE ?? '').trim() === '1') {
+      const { decideVerdictGate } = await import('./lib/verdict-gate.mjs');
+      verdictBlock = decideVerdictGate(data);
+    }
     const { processSubagentStart, processSubagentStop } = await import('../dist/hooks/subagent-tracker/index.js');
 
     let result;
@@ -82,7 +87,7 @@ async function main() {
         result = await processSubagentStop(data);
       } finally {
         // A blocked stop keeps the agent working, so its reservation stays; a failed stop still releases it.
-        if (result?.decision !== 'block') await runAgentPool(data);
+        if (result?.decision !== 'block' && verdictBlock?.decision !== 'block') await runAgentPool(data);
       }
     } else {
       console.error(`[subagent-tracker] Unknown action: ${action}`);
@@ -90,10 +95,10 @@ async function main() {
       return;
     }
 
-    console.log(JSON.stringify(result));
+    console.log(JSON.stringify(verdictBlock ? { ...result, ...verdictBlock } : result));
   } catch (error) {
     console.error('[subagent-tracker] Error:', error.message);
-    console.log(JSON.stringify({ continue: true, suppressOutput: true }));
+    console.log(JSON.stringify(verdictBlock ?? { continue: true, suppressOutput: true }));
   }
 }
 
