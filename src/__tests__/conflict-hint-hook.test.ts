@@ -125,7 +125,22 @@ describe('conflict hint of the Read hook', () => {
       writeFileSync(join(p.root, '.claude', 'rules', 'style.md'), `---\nalwaysApply: true\n---\n${'rule text '.repeat(1000)}`);
       const text = runRead(p.input(), p.home, { ...SWITCH_ON, ...GROUP_ON });
       expect(text.startsWith('Merge conflict markers: 1 conflict')).toBe(true);
-      expect(text).toContain('rule text');
+      // A rule of this length does not fit the budget, so the hook names its file instead of injecting it.
+      expect(text).toContain('style.md');
+      expect(text.length).toBeLessThanOrEqual(9000);
+    } finally {
+      rmSync(p.root, { recursive: true, force: true });
+    }
+  });
+
+  it('injects a rule that fits after the hint, and puts the hint before it', () => {
+    const p = project('conflict-hint-fit-', 'a.txt', CONFLICT_FILE);
+    try {
+      mkdirSync(join(p.root, '.claude', 'rules'), { recursive: true });
+      writeFileSync(join(p.root, '.claude', 'rules', 'style.md'), `---\nalwaysApply: true\n---\n${'rule text '.repeat(400)}`);
+      const text = runRead(p.input(), p.home, { ...SWITCH_ON, ...GROUP_ON });
+      expect(text.startsWith('Merge conflict markers: 1 conflict')).toBe(true);
+      expect(text.indexOf('rule text')).toBeGreaterThan(text.indexOf('Merge conflict markers'));
       expect(text.length).toBeLessThanOrEqual(9000);
     } finally {
       rmSync(p.root, { recursive: true, force: true });
