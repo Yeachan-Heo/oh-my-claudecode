@@ -59,13 +59,25 @@ the client's own ACP documentation for the file and the keys.
 
 ## Protocol
 
-- `initialize` returns `protocolVersion: 1` and declares `loadSession`.
+- `initialize` returns `protocolVersion: 1`, declares `loadSession` and `sessionCapabilities` (`list`, `fork`,
+  `resume`, `close`). A client that reports `clientCapabilities.fs.readTextFile` gets the `editor_read` tool:
+  the session reads files through `fs/read_text_file`, so it sees unsaved changes.
 - `session/new` takes an absolute `cwd` and the client's `mcpServers` (stdio, http or sse).
 - `session/prompt` streams `agent_message_chunk`, `tool_call` and `tool_call_update` through
   `session/update`, and ends with a `stopReason` (`end_turn`, `cancelled` or `max_turn_requests`).
 - `session/cancel` interrupts the running turn, which then ends as `cancelled`.
-- A tool that needs a decision sends `session/request_permission` with `allow_once` and `reject_once`.
+- A tool that needs a decision sends `session/request_permission` with `allow_once`, `reject_once`,
+  `allow_always` and `reject_always`. An `always` answer applies to that tool for the rest of the thread.
+  A cancelled request, no answer or a closed connection denies the tool.
 - `session/set_mode` takes `default`, `acceptEdits` or `plan`.
+- `session/set_model` takes `modelId`. `session/set_config_option` takes `configId` `model` (a model id) or
+  `thinking` (`default`, or a positive thinking budget in tokens).
+- `session/list` takes an absolute `cwd` and returns the sessions saved for it, most recent first.
+- `session/resume` continues a saved session without replaying it. `session/fork` starts a new session from
+  a saved one and leaves the original as it is. `session/close` cancels a running turn and ends the live
+  session; its saved record can still be loaded or resumed.
+- The OMC plugin is loaded into each session, and the slash commands the SDK reports are sent as
+  `available_commands_update`, without the commands that open a terminal screen.
 - `session/load` resumes a saved session. The saved transcript is replayed as `session/update`, and the
   turns are not run again. The working directory must be the one the session was saved in.
 
