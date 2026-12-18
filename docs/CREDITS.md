@@ -36,6 +36,7 @@ are summarized once per upstream source here rather than file-by-file.
 | `how` skill | idea | pstack how | explorer/explainer two-pass subsystem walkthrough |
 | `correct` skill | idea | pstack correct | repeated-mistake elimination ladder (lint > type > runtime > script > text) |
 | `blast-radius` skill | idea | pstack blast-radius | dependents mapping and classification with executed proof |
+| `brainstorm` skill | text port (MIT) | [claude-octopus](https://github.com/nyldn/claude-octopus) skill-thought-partner | four breakthrough techniques, session phases and export structure, re-expressed in OMC's words |
 | `architect` skill | idea | pstack architect | parallel design exploration with accepted-deviations register |
 | `figure-it-out` skill | idea | pstack figure-it-out | bespoke playbook designer, stored under `.omc/playbooks/` |
 | `show-me-your-work` skill | idea | pstack show-me-your-work | TSV decision trail with formula-cell guard |
