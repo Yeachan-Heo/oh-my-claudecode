@@ -985,7 +985,7 @@ Autopilot continues to own cancel, resume, cleanup, state inspection, HUD, and S
 
 V1 deliberately defers `stageModels` and all model/provider/role routing, inline/no-spawn execution, dynamic commands/modes/state files, arbitrary stages/prompts/plugins and control-flow extensions, and the separate custom-skill inline-array frontmatter parser mismatch. See [ADR 03487](./adr/03487-named-autopilot-stage-profiles.md) for the decision record.
 
-## Skills (85 Total)
+## Skills (96 Total)
 
 Includes bundled workflow, utility, domain, and compatibility skills. Runtime truth comes from the builtin skill loader scanning `skills/*/SKILL.md` and expanding aliases declared in frontmatter.
 
@@ -1082,6 +1082,17 @@ Marketplace/plugin installs compact the native plugin `skills/*/SKILL.md` files 
 | `what-did-i-get-done`     | Summarize authored commits over a period, grouped by theme                     | `/oh-my-claudecode:what-did-i-get-done`    |
 | `why`                     | Evidence-first investigation of why code is the way it is                      | `/oh-my-claudecode:why`                     |
 | `wiki`                    | Persistent markdown knowledge base that compounds across sessions              | `/oh-my-claudecode:wiki`                   |
+| `ccg`                     | Retired in 5.0.0; stub points to `ask` and `team`                              | `/oh-my-claudecode:ccg`                     |
+| `deep-dive`               | Retired in 5.0.0; stub points to `research`                                    | `/oh-my-claudecode:deep-dive`               |
+| `learner`                 | Retired in 5.0.0; stub points to `remember`                                    | `/oh-my-claudecode:learner`                 |
+| `mcp-setup`               | Retired in 5.0.0; stub points to Claude Code MCP configuration                 | `/oh-my-claudecode:mcp-setup`               |
+| `merge-readiness`         | Retired in 5.0.0; stub points to `review`                                      | `/oh-my-claudecode:merge-readiness`         |
+| `omc-reference`           | Retired in 5.0.0; stub points to `wiki`                                        | `/oh-my-claudecode:omc-reference`           |
+| `omc-teams`               | Retired in 5.0.0; stub points to `team`                                        | `/oh-my-claudecode:omc-teams`               |
+| `sciomc`                  | Retired in 5.0.0; stub points to `research`                                    | `/oh-my-claudecode:sciomc`                  |
+| `ultraqa`                 | Retired in 5.0.0; stub points to `verify`                                      | `/oh-my-claudecode:ultraqa`                 |
+| `ultrawork`               | Retired in 5.0.0; stub points to `execute`                                     | `/oh-my-claudecode:ultrawork`               |
+| `writer-memory`           | Retired in 5.0.0; stub points to `remember`                                    | `/oh-my-claudecode:writer-memory`           |
 
 
 ---
@@ -1116,6 +1127,17 @@ Most installed skills are exposed as `/oh-my-claudecode:<registered-name>`. The 
 | `/oh-my-claudecode:compact [note]`                       | Prepare an OMC-safe manual handoff telling the user to run bare `/compact [note]`              |
 | `/oh-my-claudecode:debug`                                | Diagnose the current OMC session or repository state                                          |
 | `/deep-interview <idea>`                                 | Socratic interview with ambiguity scoring before execution                                    |
+| `/oh-my-claudecode:ccg`                                  | Retired in 5.0.0; stub points to ask and team                                                  |
+| `/oh-my-claudecode:deep-dive`                            | Retired in 5.0.0; stub points to research                                                      |
+| `/oh-my-claudecode:learner`                              | Retired in 5.0.0; stub points to remember                                                      |
+| `/oh-my-claudecode:mcp-setup`                            | Retired in 5.0.0; stub points to Claude Code MCP configuration                                 |
+| `/oh-my-claudecode:merge-readiness`                      | Retired in 5.0.0; stub points to review                                                        |
+| `/oh-my-claudecode:omc-reference`                        | Retired in 5.0.0; stub points to wiki                                                          |
+| `/oh-my-claudecode:omc-teams`                            | Retired in 5.0.0; stub points to team                                                          |
+| `/oh-my-claudecode:sciomc`                               | Retired in 5.0.0; stub points to research                                                      |
+| `/oh-my-claudecode:ultraqa`                              | Retired in 5.0.0; stub points to verify                                                        |
+| `/oh-my-claudecode:ultrawork`                            | Retired in 5.0.0; stub points to execute                                                       |
+| `/oh-my-claudecode:writer-memory`                        | Retired in 5.0.0; stub points to remember                                                      |
 | `/oh-my-claudecode:deepinit [path]`                      | Index codebase with hierarchical AGENTS.md files                                              |
 | `/oh-my-claudecode:diagram`                              | Explain the current topic with the smallest visual that carries it                            |
 | `/oh-my-claudecode:execute <task>`                      | Carry an approved task through to working, verified code                                      |

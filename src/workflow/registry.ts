@@ -161,9 +161,23 @@ const SKILL_ENTRIES: readonly WorkflowEntry[] = [
   //   merge-readiness, deep-dive, sciomc, setup, mcp-setup, omc-reference,
   //   omc-teams, learner, writer-memory, ccg, local-build-reminder.
   // Their behavior lives in execute / verify / review / research / omc-setup /
-  // wiki / remember / team. Owner direction: `autopilot`, `autoresearch`,
+  // wiki / remember / team. The eleven names that were skills in 4.x ship as
+  // manual retired-name stubs: each SKILL.md only points to its successor and
+  // keeps no state. Their entries are `keep`, so they are not aliases.
+  // Owner direction: `autopilot`, `autoresearch`,
   // `ultragoal`, and `ralph` survive as directly-invocable workflows, so they
   // are `keep`.
+  entry({ name: 'ultrawork', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Retired-name stub; points to the successor, no behavior.' }),
+  entry({ name: 'ultraqa', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Retired-name stub; points to the successor, no behavior.' }),
+  entry({ name: 'merge-readiness', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Retired-name stub; points to the successor, no behavior.' }),
+  entry({ name: 'deep-dive', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Retired-name stub; points to the successor, no behavior.' }),
+  entry({ name: 'sciomc', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Retired-name stub; points to the successor, no behavior.' }),
+  entry({ name: 'ccg', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Retired-name stub; points to the successor, no behavior.' }),
+  entry({ name: 'omc-teams', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Retired-name stub; points to the successor, no behavior.' }),
+  entry({ name: 'mcp-setup', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Retired-name stub; points to the successor, no behavior.' }),
+  entry({ name: 'omc-reference', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Retired-name stub; points to the successor, no behavior.' }),
+  entry({ name: 'learner', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Retired-name stub; points to the successor, no behavior.' }),
+  entry({ name: 'writer-memory', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Retired-name stub; points to the successor, no behavior.' }),
   entry({ name: 'autopilot', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Retained as a directly-invocable end-to-end workflow alongside execute (owner direction, 5.0.0).' }),
   entry({ name: 'autoresearch', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Retained as its own research lane entrypoint alongside research (owner direction, 5.0.0).' }),
   entry({ name: 'ultragoal', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Retained as the durable multi-goal workflow with its own .omc/ultragoal artifacts (owner direction, 5.0.0).' }),

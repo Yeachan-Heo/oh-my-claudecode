@@ -279,7 +279,9 @@ surface is now four canonical workflows — `plan` → `execute` → `review` �
 
 If you use `/ultrawork`, `/ultraqa`, `/ccg`, `/sciomc`, `/deep-dive`,
 `/omc-teams`, `/setup`, `/mcp-setup`, `/learner`, or `/writer-memory`, those
-names no longer resolve. Use the replacement in the table below.
+names no longer run a workflow. Except `/setup`, each of them ships as a manual
+stub that only points to the replacement in the table below.
+Retired names ship as manual stubs that only point to the successor.
 
 ### Removed skills and commands
 
