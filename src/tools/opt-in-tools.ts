@@ -4,8 +4,11 @@
  */
 
 import type { ToolDef } from '../mcp/tool-registry.js';
+import { tagCategory } from '../mcp/disable-tools.js';
 import { TOOL_CATEGORIES } from '../constants/index.js';
 import { OPT_IN_GROUPS, isToolGroupEnabled } from '../../scripts/lib/tool-groups.mjs';
+import { isAcpEnabled } from '../acp/config.js';
+import { acpTools } from './acp-tools.js';
 
 /** The environment the registry reads: passed in, so tests do not change process.env. */
 export type OptInEnv = Record<string, string | undefined>;
@@ -23,6 +26,7 @@ const GROUP_INSTRUCTIONS: Record<string, string> = {
   [TOOL_CATEGORIES.RESEARCH]: 'research: research_start, research_ledger, research_exec, research_complete.',
   [TOOL_CATEGORIES.SSH]: 'ssh: ssh_exec runs a command on a registered host.',
   [TOOL_CATEGORIES.IMAGE]: 'image: generate_image creates and edits images.',
+  [TOOL_CATEGORIES.ACP]: 'acp: acp_run sends one prompt to an external coding agent and returns its reply.',
 };
 
 /**
@@ -32,7 +36,13 @@ const GROUP_INSTRUCTIONS: Record<string, string> = {
  *     ? tagCategory(sqliteTools, TOOL_CATEGORIES.SQLITE) : []),
  */
 export function buildOptInTools(env: OptInEnv = process.env): ToolDef[] {
-  return [];
+  return [...(groupOn(TOOL_CATEGORIES.ACP, env) ? tagCategory(acpTools, TOOL_CATEGORIES.ACP) : [])];
+}
+
+/** Named in OMC_ENABLE_TOOLS and not disabled; the acp group also needs the ACP switch OMC_ACP=1. */
+function groupOn(group: string, env: OptInEnv): boolean {
+  if (!isToolGroupEnabled(group, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)) return false;
+  return group !== TOOL_CATEGORIES.ACP || isAcpEnabled(env);
 }
 
 /**
@@ -40,8 +50,6 @@ export function buildOptInTools(env: OptInEnv = process.env): ToolDef[] {
  * undefined when no opt-in group is enabled, so the default server sends no instructions.
  */
 export function optInInstructions(env: OptInEnv = process.env): string | undefined {
-  const lines = OPT_IN_GROUPS.filter((group) =>
-    isToolGroupEnabled(group, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS),
-  ).map((group) => GROUP_INSTRUCTIONS[group]);
+  const lines = OPT_IN_GROUPS.filter((group) => groupOn(group, env)).map((group) => GROUP_INSTRUCTIONS[group]);
   return lines.length > 0 ? lines.join('\n') : undefined;
 }

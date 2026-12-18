@@ -75,7 +75,7 @@ export function loadAcpConfig(cwd: string): AcpConfig {
 export function resolveAgentSpec(config: AcpConfig, alias: string): AcpAgentSpec {
   const spec = config.agents[alias];
   if (!spec) {
-    throw new AcpError('ACP_UNKNOWN_AGENT', `Unknown ACP agent alias "${alias}" (set it under acp.agents in .omc/config.json)`);
+    throw new AcpError('ACP_UNKNOWN_AGENT', `ACP_UNKNOWN_AGENT: Unknown ACP agent alias "${alias}" (set it under acp.agents in .omc/config.json)`);
   }
   return spec;
 }
