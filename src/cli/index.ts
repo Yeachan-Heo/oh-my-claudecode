@@ -56,7 +56,8 @@ import { sessionSearchCommand } from './commands/session-search.js';
 import { sessionFrictionReportCommand } from './commands/session-friction-report.js';
 import { qualityGatesListCommand } from './commands/quality-gates.js';
 import { finalizeCheck, finalizeInit, finalizeRecordReview, finalizeRequire, finalizeRun } from './commands/finalize.js';
-import { operateObserve } from './commands/operate.js';
+import { operateObserve, operateResume, operateStart, operateStatus, operateStop } from './commands/operate.js';
+import { OPERATE_DEFAULTS } from '../operate/state.js';
 import { teamCommand } from './commands/team.js';
 import { ralphthonCommand } from './commands/ralphthon.js';
 import { ultragoalCommand, ULTRAGOAL_HELP } from './commands/ultragoal.js';
@@ -1662,6 +1663,49 @@ operateCmd
   .option('--json', 'print the observation as JSON')
   .action((options) => {
     process.exitCode = operateObserve({ cwd: process.cwd(), pane: options.pane, json: options.json === true });
+  });
+
+operateCmd
+  .command('start')
+  .description('Send a goal to a Claude session and drive it until the finalize gate passes or the budget is spent')
+  .requiredOption('--goal <text>', 'the goal the session must reach')
+  .option('--pane <id>', 'tmux pane of a running session; without it claude starts in a new pane')
+  .option('--max-iterations <n>', 'observations before the window closes', (value: string) => Number(value), OPERATE_DEFAULTS.maxIterations)
+  .option('--no-finalize', 'end a completed session as completed_unverified instead of requiring the finalize gate')
+  .option('--restart', 'restart a pane that exited, after a receipt of the session is written')
+  .option('--detach', 'run the loop in a detached process')
+  .action(async (options) => {
+    process.exitCode = await operateStart({
+      cwd: process.cwd(),
+      goal: options.goal,
+      pane: options.pane,
+      maxIterations: options.maxIterations,
+      noFinalize: options.finalize === false,
+      restart: options.restart === true,
+      detach: options.detach === true,
+    });
+  });
+
+operateCmd
+  .command('status [id]')
+  .description('Show one operate run, or every saved run')
+  .option('--json', 'print JSON')
+  .action((id: string | undefined, options) => {
+    process.exitCode = operateStatus({ cwd: process.cwd(), id, json: options.json === true });
+  });
+
+operateCmd
+  .command('resume <id>')
+  .description('Continue a run that stopped in a state that can be resumed')
+  .action(async (id: string) => {
+    process.exitCode = await operateResume({ cwd: process.cwd(), id });
+  });
+
+operateCmd
+  .command('stop <id>')
+  .description('Ask a running loop to end at its next observation')
+  .action((id: string) => {
+    process.exitCode = operateStop({ cwd: process.cwd(), id });
   });
 
 /**

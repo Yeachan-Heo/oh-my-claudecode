@@ -119,7 +119,7 @@ export function readOperateState(omcRoot: string, id: string): OperateState | nu
 }
 
 /** Writes the state through a temporary file, so a reader never sees half of it. */
-export function saveOperateState(omcRoot: string, state: OperateState): void {
+function writeOperateState(omcRoot: string, state: OperateState): void {
   if (!OPERATE_ID_PATTERN.test(state.id)) throw new Error(`invalid operate id: ${state.id}`);
   const dir = operateStateDir(omcRoot);
   mkdirSync(dir, { recursive: true });
@@ -128,6 +128,21 @@ export function saveOperateState(omcRoot: string, state: OperateState): void {
   const temporary = `${file}.${process.pid}.tmp`;
   writeFileSync(temporary, `${JSON.stringify(state, null, 2)}\n`, { mode: 0o600 });
   renameSync(temporary, file);
+}
+
+/**
+ * Saves the state a loop holds. A stop request already on disk is kept: the loop that writes its own copy must not
+ * undo `omc operate stop`. Only a resume clears the request, through writeOperateState.
+ */
+export function saveOperateState(omcRoot: string, state: OperateState): void {
+  if (readOperateState(omcRoot, state.id)?.stopRequested) state.stopRequested = true;
+  writeOperateState(omcRoot, state);
+}
+
+/** Stores a state as it is, with its stop request cleared. For `omc operate resume`. */
+export function resumeOperateState(omcRoot: string, state: OperateState): void {
+  state.stopRequested = false;
+  writeOperateState(omcRoot, state);
 }
 
 /** Every saved run, the most recently updated first. */
