@@ -68,7 +68,15 @@ export function encodeCard(card: object): string {
   return `${CARD_PREFIX}${Buffer.from(JSON.stringify(card), 'utf8').toString('base64')}`;
 }
 
-/** Parses and validates a card. Unknown fields are refused, so a card can never smuggle a private key in. */
+/** Validates a card object. Unknown fields are refused, so a card can never smuggle a private key in. */
+export function parseCard(json: unknown): PeerCard {
+  const parsed = cardSchema.safeParse(json);
+  if (!parsed.success) throw new Error('the card has a missing, unknown or invalid field');
+  if (!isEd25519PublicKey(parsed.data.publicKey)) throw new Error('the card public key is not an ed25519 key');
+  return parsed.data;
+}
+
+/** Parses and validates a card. */
 export function decodeCard(text: string): PeerCard {
   const trimmed = text.trim();
   if (!trimmed.startsWith(CARD_PREFIX)) throw new Error(`a card starts with ${CARD_PREFIX}`);
@@ -78,10 +86,7 @@ export function decodeCard(text: string): PeerCard {
   } catch {
     throw new Error('the card is not base64-encoded JSON');
   }
-  const parsed = cardSchema.safeParse(json);
-  if (!parsed.success) throw new Error('the card has a missing, unknown or invalid field');
-  if (!isEd25519PublicKey(parsed.data.publicKey)) throw new Error('the card public key is not an ed25519 key');
-  return parsed.data;
+  return parseCard(json);
 }
 
 export function cardOf(identity: Identity): PeerCard {
