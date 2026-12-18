@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { execFileSync } from 'child_process';
 import { tmpdir } from 'os';
-import { join } from 'path';
+import { delimiter, join } from 'path';
 import { fileURLToPath } from 'url';
 import {
   STAR_REMINDER_MESSAGE,
@@ -208,4 +208,173 @@ describe('star reminder background check (session-start --check-star-reminder)',
     expect(existsSync(marker)).toBe(false);
     expect(readState().shownAt).toBe('2026-12-01T00:00:00.000Z');
   });
+});
+
+describe('star reminder line at session start (session-start.mjs)', () => {
+  let root: string;
+  let project: string;
+  let claudeDir: string;
+  let stateFile: string;
+  let ghDir: string;
+  let marker: string;
+
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), 'omc-star-start-'));
+    project = join(root, 'project');
+    claudeDir = join(root, '.claude');
+    stateFile = join(root, 'state', 'omc', 'star-reminder.json');
+    marker = join(root, 'gh-called');
+    mkdirSync(join(project, '.git'), { recursive: true });
+    mkdirSync(join(claudeDir, '.omc'), { recursive: true });
+    // A fresh update-check cache with no update keeps the hook off the network.
+    writeFileSync(join(claudeDir, '.omc', 'update-check.json'), JSON.stringify({
+      timestamp: Date.now(),
+      updateAvailable: false,
+      latestVersion: '0.0.0',
+      source: 'npm',
+    }));
+    // Default gh: records each call and exits 0 (starred). Tests that need another answer use their own bin.
+    ghDir = fakeGh(root, 'gh-starred', `touch "${marker}"\nexit 0`);
+  });
+
+  afterEach(() => {
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  function setConfig(config: Record<string, unknown>): void {
+    writeFileSync(join(claudeDir, '.omc-config.json'), JSON.stringify(config));
+  }
+
+  function seedState(state: Record<string, unknown>): void {
+    mkdirSync(join(root, 'state', 'omc'), { recursive: true });
+    writeFileSync(stateFile, JSON.stringify(state));
+  }
+
+  function readState(): Record<string, unknown> {
+    return JSON.parse(readFileSync(stateFile, 'utf-8'));
+  }
+
+  function runStart(
+    input: Record<string, unknown>,
+    options: { pathDirs?: string[]; env?: Record<string, string> } = {},
+  ): { out: { systemMessage?: string }; ms: number } {
+    const pathDirs = options.pathDirs ?? [ghDir];
+    const started = Date.now();
+    const stdout = execFileSync(process.execPath, [SESSION_START], {
+      input: JSON.stringify({
+        hook_event_name: 'SessionStart',
+        session_id: 'star-reminder',
+        cwd: project,
+        source: 'startup',
+        ...input,
+      }),
+      encoding: 'utf-8',
+      env: {
+        HOME: root,
+        XDG_STATE_HOME: join(root, 'state'),
+        CLAUDE_CONFIG_DIR: claudeDir,
+        OMC_NOTIFY: '0',
+        PATH: [...pathDirs, process.env.PATH ?? ''].join(delimiter),
+        ...options.env,
+      },
+      timeout: 30_000,
+    });
+    return { out: JSON.parse(stdout), ms: Date.now() - started };
+  }
+
+  async function waitFor(check: () => boolean, timeoutMs = 15_000): Promise<void> {
+    const deadline = Date.now() + timeoutMs;
+    while (!check()) {
+      if (Date.now() > deadline) throw new Error('timed out waiting for the background check');
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+  }
+
+  const LINE = 'https://github.com/Yeachan-Heo/oh-my-claudecode';
+
+  it('shows the request once at startup and not again', () => {
+    setConfig({ starReminder: true });
+    seedState({ checkedAt: new Date().toISOString(), starred: false, shownAt: null });
+
+    const first = runStart({});
+    expect(first.out.systemMessage).toContain(LINE);
+    expect(typeof readState().shownAt).toBe('string');
+
+    const second = runStart({});
+    expect(second.out.systemMessage ?? '').not.toContain(LINE);
+    expect(existsSync(marker)).toBe(false);
+  }, 60_000);
+
+  it('does not show the request on compact', () => {
+    setConfig({ starReminder: true });
+    seedState({ checkedAt: new Date().toISOString(), starred: false, shownAt: null });
+
+    const { out } = runStart({ source: 'compact' });
+    expect(out.systemMessage ?? '').not.toContain(LINE);
+    expect(readState().shownAt).toBeNull();
+  }, 60_000);
+
+  it('does not show the request to a subagent or a team worker', () => {
+    setConfig({ starReminder: true });
+    seedState({ checkedAt: new Date().toISOString(), starred: false, shownAt: null });
+
+    expect(runStart({ agent_id: 'sub-1' }).out.systemMessage ?? '').not.toContain(LINE);
+    expect(runStart({}, { env: { OMC_TEAM_WORKER: 'team/worker-1' } }).out.systemMessage ?? '').not.toContain(LINE);
+    expect(readState().shownAt).toBeNull();
+  }, 60_000);
+
+  it('stays silent with the switch off and writes no state and no gh call', () => {
+    setConfig({ silentAutoUpdate: false });
+
+    const { out } = runStart({});
+    expect(out.systemMessage ?? '').not.toContain(LINE);
+    expect(existsSync(stateFile)).toBe(false);
+    expect(existsSync(marker)).toBe(false);
+  }, 60_000);
+
+  it('checks in the background, returns within the hook budget, and then stops asking', async () => {
+    setConfig({ starReminder: true });
+
+    const { out, ms } = runStart({});
+    expect(out.systemMessage ?? '').not.toContain(LINE);
+    expect(ms).toBeLessThan(5_000);
+
+    await waitFor(() => existsSync(stateFile) && readState().starred === true);
+    expect(existsSync(marker)).toBe(true);
+
+    rmSync(marker, { force: true });
+    runStart({});
+    await new Promise((resolve) => setTimeout(resolve, 1_000));
+    expect(existsSync(marker)).toBe(false);
+  }, 60_000);
+
+  it('keeps the hook within 5 s when gh is missing and records the check as unknown', async () => {
+    setConfig({ starReminder: true });
+    const empty = join(root, 'no-gh');
+    mkdirSync(empty, { recursive: true });
+
+    const { ms } = runStart({}, { pathDirs: [empty] });
+    expect(ms).toBeLessThan(5_000);
+
+    await waitFor(() => existsSync(stateFile));
+    const state = readState();
+    expect(state.starred).toBeNull();
+    expect(typeof state.checkedAt).toBe('string');
+  }, 60_000);
+
+  it('keeps the request and retries next start when the line does not fit the output cap', () => {
+    setConfig({ starReminder: true });
+    seedState({ checkedAt: new Date().toISOString(), starred: false, shownAt: null });
+    // A long latest version pushes the update notice past the 20000-character hook output cap.
+    writeFileSync(join(claudeDir, '.omc', 'update-check.json'), JSON.stringify({
+      timestamp: Date.now(),
+      updateAvailable: true,
+      latestVersion: `99999.${'0.'.repeat(12_000)}0`,
+      source: 'npm',
+    }));
+
+    const { out } = runStart({});
+    expect(out.systemMessage ?? '').not.toContain(LINE);
+    expect(readState().shownAt).toBeNull();
+  }, 60_000);
 });
