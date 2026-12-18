@@ -1,5 +1,7 @@
 /**
  * Borda strategy for a panel that picks between the incumbent (A), the synthesis (AB) and the challenger (B).
+ * Points, the incumbent tie rule, convergence and pass limits follow the autoreason methodology notes in hermes-agent
+ * (MIT): optional-skills/research/research-paper-writing/references/autoreason-methodology.md.
  * Each ranking gives 3 points to its first label, 2 to the second and 1 to the third. The highest sum wins; a tie
  * that includes A goes to A (the incumbent), and any other tie goes to AB. The presentation order of the labels to
  * the panel comes from a seed that is written to borda.jsonl, so the run can be replayed. The run converges when A
