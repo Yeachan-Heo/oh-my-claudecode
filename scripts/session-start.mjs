@@ -26,6 +26,8 @@ import {
   starReminderNeedsCheck,
   STAR_REMINDER_MESSAGE,
 } from './lib/star-reminder.mjs';
+import { crashNudgeMessage } from './lib/crash-log.cjs';
+import { startCrashRelayInBackground } from './lib/crash-relay.mjs';
 
 // Detached update-cache refresh: argv flag and the child's overall deadline.
 const REFRESH_UPDATE_CACHE_FLAG = '--refresh-update-cache';
@@ -1897,6 +1899,11 @@ async function main() {
     } catch {
       // The star request is advisory and must never affect hook output.
     }
+    // Crash journal nudge (OMC_CRASH_LOG=1): one line for the user when a signature has no issue, at most once a day.
+    const crashNudge = crashNudgeMessage();
+    if (crashNudge) userMessages.push(crashNudge);
+    // Sends the unsent crash signatures to the configured Sentry project, in a detached process (no DSN: nothing starts).
+    startCrashRelayInBackground();
 
     // Warn if silentAutoUpdate is enabled but running in plugin mode (#1773)
     if (process.env.CLAUDE_PLUGIN_ROOT) {
