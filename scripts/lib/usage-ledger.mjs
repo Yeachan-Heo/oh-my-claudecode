@@ -179,10 +179,12 @@ export function scanTranscript({ stateRoot, key, transcriptPath, agent = 'main' 
 
 /**
  * Rows of the ledger: the last row per message id in each session file.
+ * With `strict`, a line that is not a JSON object throws instead of being skipped (a caller that
+ * must not count a partial picture, such as the spend ceiling, reads strictly).
  * @param {string} stateRoot
- * @param {{ key?: string }} [options] restrict to one session key
+ * @param {{ key?: string, strict?: boolean }} [options] restrict to one session key
  */
-export function readUsageRows(stateRoot, { key } = {}) {
+export function readUsageRows(stateRoot, { key, strict = false } = {}) {
   const dir = usageDir(stateRoot);
   if (!existsSync(dir)) return [];
   const rows = [];
@@ -197,8 +199,10 @@ export function readUsageRows(stateRoot, { key } = {}) {
       try {
         row = JSON.parse(line);
       } catch {
+        if (strict) throw new Error(`usage ledger row is not JSON: ${name}`);
         continue;
       }
+      if (strict && (!row || typeof row !== 'object' || typeof row.id !== 'string')) throw new Error(`usage ledger row is malformed: ${name}`);
       if (row && typeof row === 'object' && typeof row.id === 'string') perMessage.set(row.id, { ...row, session });
     }
     rows.push(...perMessage.values());

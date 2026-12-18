@@ -130,7 +130,7 @@ describe('measureSpend', () => {
     const root = ledger([]);
     const policy = spendPolicy({ OMC_SPEND_CEILING_TOKENS: '1000000' });
     const missing = join(tempDir(), 'missing.jsonl');
-    expect(measureSpend({ stateRoot: root, policy, nowMs: NOW, sessionKey: 'sess-1', transcriptPath: missing })).toEqual({ error: 'spend_measurement_unreadable' });
+    expect(measureSpend({ stateRoot: root, policy, nowMs: NOW, sessionId: 'sess-1', transcriptPath: missing })).toEqual({ error: 'spend_measurement_unreadable' });
   });
 
   it('prices usd from OMC_PRICING_FILE and reports an unpriced model as spend_price_unknown', () => {
@@ -170,24 +170,24 @@ describe('subagentLaunchStop', () => {
   it('stops the agent that reached its bound and leaves the others alone', () => {
     const session = subagentFixture({ a1: 1200, a2: 200 });
     const root = join(tempDir(), '.omc');
-    const stop = subagentLaunchStop({ stateRoot: root, sessionKey: 'sess-1', transcriptPath: session, agentId: 'a1', bound: 1000 });
+    const stop = subagentLaunchStop({ stateRoot: root, sessionId: 'sess-1', transcriptPath: session, agentId: 'a1', bound: 1000 });
     expect(stop?.code).toBe('spend_launch_bound_exceeded');
     expect(stop?.reason.startsWith('[SPEND] spend_launch_bound_exceeded')).toBe(true);
-    expect(subagentLaunchStop({ stateRoot: root, sessionKey: 'sess-1', transcriptPath: session, agentId: 'a2', bound: 1000 })).toBeNull();
+    expect(subagentLaunchStop({ stateRoot: root, sessionId: 'sess-1', transcriptPath: session, agentId: 'a2', bound: 1000 })).toBeNull();
   });
 
   it('treats a subagent transcript that has not been written yet as zero spend', () => {
     const session = subagentFixture({});
     const root = join(tempDir(), '.omc');
-    expect(subagentLaunchStop({ stateRoot: root, sessionKey: 'sess-1', transcriptPath: session, agentId: 'a9', bound: 1000 })).toBeNull();
+    expect(subagentLaunchStop({ stateRoot: root, sessionId: 'sess-1', transcriptPath: session, agentId: 'a9', bound: 1000 })).toBeNull();
   });
 
   it('is unavailable without a readable transcript path', () => {
     const root = join(tempDir(), '.omc');
-    expect(subagentLaunchStop({ stateRoot: root, sessionKey: 'sess-1', transcriptPath: undefined, agentId: 'a1', bound: 1000 })?.code).toBe('spend_launch_bound_unavailable');
+    expect(subagentLaunchStop({ stateRoot: root, sessionId: 'sess-1', transcriptPath: undefined, agentId: 'a1', bound: 1000 })?.code).toBe('spend_launch_bound_unavailable');
     // A directory where the transcript should be is not a readable transcript.
     const broken = subagentFixture({});
     mkdirSync(join(broken.replace(/\.jsonl$/, ''), 'subagents', 'agent-a7.jsonl'), { recursive: true });
-    expect(subagentLaunchStop({ stateRoot: root, sessionKey: 'sess-1', transcriptPath: broken, agentId: 'a7', bound: 1000 })?.code).toBe('spend_launch_bound_unavailable');
+    expect(subagentLaunchStop({ stateRoot: root, sessionId: 'sess-1', transcriptPath: broken, agentId: 'a7', bound: 1000 })?.code).toBe('spend_launch_bound_unavailable');
   });
 });
