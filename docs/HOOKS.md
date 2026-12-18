@@ -484,6 +484,10 @@ A text the tokenizer cannot read to its end (a nest past the limit, or an ambigu
 | `OMC_SHELL_SYNTAX_TIMEOUT_MS` | `1000` | Time limit of the `bash -n` check in milliseconds (100-3000, so that a hung `bash` cannot use up the hook timeout; other values use the default). |
 | `OMC_SHELL_CHECKS_LOG_DIR` | `<state root>/state/shell-checks` | Log directory override. |
 
+#### Tool Error Class in the Session Trace (`scripts/lib/tool-error-class.mjs`)
+
+Set `OMC_TOOL_ERROR_TRACE=1` and `post-tool-use-failure.mjs` writes one `tool_error` event to the session replay file for each failed tool call, interrupts included. The event carries `tool`, `error_class` (`interrupted`, `user_rejected`, `permission_denied`, `timeout`, `not_found`, `invalid_input`, `exit_nonzero`, `mcp_error`, `other`), `error_excerpt` (the error text with secrets masked, one line, at most 200 characters) and, for a Bash or PowerShell error that a shell-checks class recognizes (`shell-checks.mjs`), `shell_class`. `trace_timeline` takes `filter: "errors"`, and `trace_summary` adds a Tool Errors section with the counts per class and per tool. Without the variable the hook writes nothing and the trace is unchanged.
+
 #### Repeated Failure Series (`scripts/lib/jev-failure-signature.mjs`)
 
 Opt-in steering for repeated tool failures in `post-tool-use-failure.mjs`. Set `OMC_JEV_FAILURE_SERIES=1` to enable. Without the variable the hook keeps its bare tool-name retry counter, its texts and its state format unchanged.
