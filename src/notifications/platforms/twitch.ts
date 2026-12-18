@@ -69,8 +69,8 @@ function openSession(settings: TwitchSettings, connect: TwitchConnect, onLine: (
   else socket.once("connect", ready);
   let pending = "";
   socket.setEncoding("utf8");
-  socket.on("data", (chunk: string) => {
-    pending += chunk;
+  socket.on("data", (chunk: Buffer | string) => {
+    pending += String(chunk);
     let end = pending.indexOf("\r\n");
     while (end >= 0) {
       onLine(pending.slice(0, end));

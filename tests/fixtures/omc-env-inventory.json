@@ -1382,6 +1382,14 @@
       "class": "internal"
     },
     {
+      "name": "OMC_WHATSAPP_AUTH_DIR",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_WHATSAPP_HOME_CHANNEL",
+      "class": "internal"
+    },
+    {
       "name": "OMC_WORKER_LAUNCH_ATTEMPT_ID",
       "class": "internal"
     },
@@ -1427,6 +1435,18 @@
     },
     {
       "name": "OMC_ZALO_BOT_TOKEN",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_ZALO_PERSONAL_AUTH_DIR",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_ZALO_PERSONAL_HOME_CHANNEL",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_ZALO_PERSONAL_HOME_TYPE",
       "class": "internal"
     }
   ]

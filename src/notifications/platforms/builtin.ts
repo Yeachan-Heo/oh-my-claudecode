@@ -22,6 +22,8 @@ import { synologyChatAdapter } from "./synology-chat.js";
 import { teamsAdapter } from "./teams.js";
 import { wecomAdapter } from "./wecom.js";
 import { weixinAdapter } from "./weixin.js";
+import { whatsAppAdapter } from "./whatsapp.js";
+import { zaloPersonalAdapter } from "./zalo-personal.js";
 import { zaloBotAdapter } from "./zalo-bot.js";
 
 export const BUILTIN_PLATFORM_ADAPTERS: readonly PlatformAdapter[] = [
@@ -47,4 +49,6 @@ export const BUILTIN_PLATFORM_ADAPTERS: readonly PlatformAdapter[] = [
   twitchAdapter,
   nostrAdapter,
   qqBotAdapter,
+  whatsAppAdapter,
+  zaloPersonalAdapter,
 ];

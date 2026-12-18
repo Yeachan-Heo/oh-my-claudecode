@@ -124,8 +124,8 @@ async function startIrc(onLine: (line: string, write: (text: string) => void) =>
     socket.on("error", () => undefined);
     socket.setEncoding("utf8");
     let pending = "";
-    socket.on("data", (chunk: string) => {
-      pending += chunk;
+    socket.on("data", (chunk: Buffer | string) => {
+      pending += String(chunk);
       let end = pending.indexOf("\r\n");
       while (end >= 0) {
         const line = pending.slice(0, end);
