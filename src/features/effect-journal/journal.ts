@@ -82,7 +82,7 @@ export function findEffectRecordsByKey(stateDir: string, key: string): EffectRec
  */
 export function beginEffect(input: { stateDir: string; scope: string; key: string; bindingSha256: string }): BeginResult {
   const path = effectRecordPath(input.stateDir, input.scope, input.key);
-  return withRecordLock(path, () => {
+  return withRecordLock<BeginResult>(path, () => {
     const existing = readRecordAt(path);
     if (existing) {
       return {
@@ -115,7 +115,7 @@ export function transitionEffect(input: {
   receipt?: EffectReceipt;
 }): TransitionResult {
   const path = effectRecordPath(input.stateDir, input.scope, input.key);
-  return withRecordLock(path, () => {
+  return withRecordLock<TransitionResult>(path, () => {
     const record = readRecordAt(path);
     if (!record) throw new Error(`effect record not found for scope ${input.scope}`);
     if (input.bindingSha256 !== undefined && record.binding_sha256 !== input.bindingSha256) {

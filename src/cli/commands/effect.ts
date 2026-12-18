@@ -3,7 +3,7 @@
  * not confirm. Only a terminal can settle it, so the command refuses anything but an interactive terminal.
  */
 
-import { resolveEffectByOwner } from './commit.js';
+import { resolveEffectByOwner } from '../../features/effect-journal/commit.js';
 
 export interface EffectResolveOptions {
   stateDir: string;

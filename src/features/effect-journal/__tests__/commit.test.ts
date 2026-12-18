@@ -11,7 +11,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { EffectRule } from '../../../../scripts/lib/effect-accept.mjs';
 import { effectCommit, resolveEffectByOwner, type EffectCommitOptions } from '../commit.js';
 import { readEffectRecord } from '../journal.js';
-import { effectResolveCommand } from '../cli.js';
+import { effectResolveCommand } from '../../../cli/commands/effect.js';
 import { buildOptInTools } from '../../../tools/opt-in-tools.js';
 import { runEffectCommitTool } from '../../../tools/effect-tools.js';
 

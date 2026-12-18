@@ -58,7 +58,7 @@ import { qualityGatesListCommand } from './commands/quality-gates.js';
 import { teamCommand } from './commands/team.js';
 import { ralphthonCommand } from './commands/ralphthon.js';
 import { ultragoalCommand, ULTRAGOAL_HELP } from './commands/ultragoal.js';
-import { effectResolveCommand } from '../features/effect-journal/cli.js';
+import { effectResolveCommand } from './commands/effect.js';
 import { getOmcRoot } from '../lib/worktree-paths.js';
 import { aliasRetirementCommand, ALIAS_RETIREMENT_HELP } from './commands/alias-retirement.js';
 import {
