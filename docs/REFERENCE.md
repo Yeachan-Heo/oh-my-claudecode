@@ -731,6 +731,21 @@ omc lookout scan --strict   # exit 1 when review is recommended (for scripts)
 - `--json` emits the full report; exit codes: `0` for every successful non-strict scan and for strict scans without a review-recommended verdict, `1` for `--strict` with a review-recommended verdict, `2` for a usage/scan error
 - High-risk verdicts pair with approval gates and checkpoints: `omc graph run --approval-mode remote --checkpoint`, `omc checkpoint create`
 
+### `omc mcp search`
+
+Search the Smithery MCP registry by server name. Read-only: it fetches results and never writes configuration.
+
+```bash
+omc mcp search github
+omc mcp search github --limit 5 --json
+```
+
+- Up to three result pages are read; results are sorted by use count, highest first
+- Each result shows the name, description, use count, connection type, input fields from the server schema (`required`/`optional`, `sensitive`), and warnings
+- Each request times out after 15 seconds; a response larger than 2 MB is rejected
+- `--json` prints the full result list; exit code `1` when the registry answers with an error
+- `OMC_SMITHERY_API_KEY` (optional) is sent as `Authorization: Bearer <key>`
+
 ### Graph approval gates (remote approvals)
 
 Graph runtime `human-approval` nodes support two gate styles via `omc graph run`:

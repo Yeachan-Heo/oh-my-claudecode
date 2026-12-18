@@ -13,6 +13,10 @@ function detailsFor(path: string): unknown {
   };
 }
 
+function entry(slug: string, useCount: number): Record<string, unknown> {
+  return { id: `id-${slug}`, qualifiedName: `acme/${slug}`, namespace: 'acme', slug, useCount };
+}
+
 function stubRegistry(options: { searchStatus?: number; searchBody?: string } = {}): ReturnType<typeof vi.fn> {
   const fetchMock = vi.fn(async (input: string | URL) => {
     const url = new URL(String(input));
@@ -20,18 +24,15 @@ function stubRegistry(options: { searchStatus?: number; searchBody?: string } = 
       if (options.searchStatus) {
         return new Response(options.searchBody ?? '', { status: options.searchStatus });
       }
+      // Page 1 is a full page (pageSize is 2 * limit = 40): 30 matching entries and 10 that do not match the keyword.
+      // Page 2 holds the two highest-use matches, so they must come first after sorting.
       const page = Number(url.searchParams.get('page') ?? '1');
-      const first = page === 1 ? 1 : 21;
-      const last = page === 1 ? 20 : 22;
       const servers = [];
-      for (let n = first; n <= last; n++) {
-        servers.push({
-          id: `id-${n}`,
-          qualifiedName: `acme/demo-${n}`,
-          namespace: 'acme',
-          slug: `demo-${n}`,
-          useCount: n,
-        });
+      if (page === 1) {
+        for (let n = 1; n <= 30; n++) servers.push(entry(`demo-${n}`, n));
+        for (let n = 1; n <= 10; n++) servers.push(entry(`other-${n}`, 1000 + n));
+      } else {
+        servers.push(entry('demo-31', 31), entry('demo-32', 32));
       }
       return new Response(JSON.stringify({ servers }), { status: 200 });
     }
@@ -54,8 +55,8 @@ describe('smithery registry search', () => {
     const searchCalls = fetchMock.mock.calls.filter(([input]) => new URL(String(input)).pathname === '/servers');
     expect(searchCalls).toHaveLength(2);
     expect(results).toHaveLength(20);
-    expect(results.map((result) => result.useCount)).toEqual([22, 21, 20, 19, 18, 17, 16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3]);
-    expect(results[0]?.name).toBe('acme/demo-22');
+    expect(results.map((result) => result.useCount)).toEqual(Array.from({ length: 20 }, (_, index) => 32 - index));
+    expect(results[0]?.name).toBe('acme/demo-32');
   });
 
   it('turns an HTTP 500 search response into a SmitheryRegistryError with the status', async () => {

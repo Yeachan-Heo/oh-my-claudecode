@@ -1,0 +1,457 @@
+/**
+ * Smithery MCP registry client: keyword search and server details.
+ *
+ * Ported from gajae-code packages/coding-agent/src/runtime-mcp/smithery-registry.ts (MIT).
+ * Requests carry a 15 s timeout, responses are capped at 2 MB, and the API key
+ * (when given) is sent only as an Authorization Bearer header.
+ */
+
+const SMITHERY_REGISTRY_BASE_URL = 'https://registry.smithery.ai';
+const REQUEST_TIMEOUT_MS = 15_000;
+const MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
+const MAX_SEARCH_PAGES = 3;
+
+type SmitherySearchEntry = {
+  id?: string;
+  qualifiedName?: string;
+  namespace?: string;
+  slug?: string;
+  displayName?: string;
+  description?: string;
+  score?: number;
+  useCount?: number;
+  homepage?: string;
+  verified?: boolean;
+  isDeployed?: boolean;
+  createdAt?: string;
+};
+
+type SmitheryConnection = {
+  type?: 'http' | 'stdio';
+  deploymentUrl?: string;
+  configSchema?: SmitheryConfigSchema;
+};
+
+type SmitheryConfigSchema = {
+  type?: string;
+  required?: string[];
+  properties?: Record<string, SmitheryConfigProperty>;
+};
+
+type SmitheryConfigProperty = {
+  type?: string;
+  description?: string;
+  default?: unknown;
+  enum?: unknown[];
+  format?: string;
+};
+
+type SmitheryServerDetails = {
+  qualifiedName?: string;
+  displayName?: string;
+  description?: string;
+  remote?: boolean;
+  connections?: SmitheryConnection[];
+  tools?: unknown;
+};
+
+type SmitheryToolDefinition = {
+  name?: string;
+  description?: string;
+  inputSchema?: {
+    properties?: Record<string, unknown>;
+  };
+};
+
+export type SmitheryInputType = 'string' | 'number' | 'boolean';
+
+export interface SmitheryRequiredInput {
+  key: string;
+  label: string;
+  type: SmitheryInputType;
+  required: boolean;
+  defaultValue?: string;
+  description?: string;
+  enumValues?: string[];
+  sensitive: boolean;
+}
+
+/** A stdio server entry in the shape the OMC MCP registry stores. */
+export interface SmitheryServerConfig {
+  command: string;
+  args: string[];
+}
+
+export interface SmitherySearchResult {
+  id: string;
+  name: string;
+  score?: number;
+  useCount: number;
+  display: {
+    displayName: string;
+    description: string;
+    useCount: number;
+    verified: boolean;
+    deployed: boolean;
+    transport: string;
+    connectionType: string;
+    createdAt?: string;
+    homepage?: string;
+    tools: Array<{ name: string; description?: string; params: string[] }>;
+  };
+  sourceType: 'remote' | 'package';
+  config: SmitheryServerConfig;
+  warnings: string[];
+  requiredInputs: SmitheryRequiredInput[];
+}
+
+export interface SmitherySearchOptions {
+  limit?: number;
+  apiKey?: string;
+  /** Called with the identity and message of an entry whose details could not be read; the entry is skipped. */
+  onDetailError?: (identity: string, message: string) => void;
+}
+
+export class SmitheryRegistryError extends Error {
+  readonly status: number;
+
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = 'SmitheryRegistryError';
+    this.status = status;
+  }
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function clampLimit(limit: number | undefined): number {
+  if (!limit || Number.isNaN(limit)) return 20;
+  if (limit < 1) return 1;
+  if (limit > 100) return 100;
+  return Math.trunc(limit);
+}
+
+function matchesIdentityQuery(query: string, entry: SmitherySearchEntry): boolean {
+  const normalizedQuery = query.trim().toLowerCase();
+  if (!normalizedQuery) return true;
+  const displayName = entry.displayName?.toLowerCase() ?? '';
+  const qualifiedName = entry.qualifiedName?.toLowerCase() ?? '';
+  return displayName.includes(normalizedQuery) || qualifiedName.includes(normalizedQuery);
+}
+
+function resolveDetailPathCandidates(entry: SmitherySearchEntry): string[] {
+  const candidates: string[] = [];
+  const pushUnique = (value: string | undefined): void => {
+    if (value && !candidates.includes(value)) candidates.push(value);
+  };
+
+  if (entry.namespace && entry.slug) {
+    pushUnique(`${entry.namespace}/${entry.slug}`);
+  }
+  if (entry.slug) {
+    pushUnique(entry.slug);
+  }
+  const qualifiedName = entry.qualifiedName?.trim();
+  if (qualifiedName) {
+    pushUnique(qualifiedName.replace(/^@/, ''));
+  }
+  return candidates;
+}
+
+function getEntryIdentityKey(entry: SmitherySearchEntry): string | null {
+  const candidates = resolveDetailPathCandidates(entry);
+  if (candidates.length > 0) return candidates[0] ?? null;
+  if (entry.id) return `id:${entry.id}`;
+  return null;
+}
+
+function normalizeQualifiedName(value: string): string {
+  return value.startsWith('@') ? value : `@${value}`;
+}
+
+function scalarToString(value: unknown): string | undefined {
+  if (typeof value === 'string') return value;
+  if (typeof value === 'number' || typeof value === 'boolean') return String(value);
+  return undefined;
+}
+
+function unknownToString(value: unknown): string | undefined {
+  if (value === null || value === undefined) return undefined;
+  if (typeof value === 'string') return value;
+  if (typeof value === 'number' || typeof value === 'boolean') return String(value);
+  try {
+    return JSON.stringify(value);
+  } catch {
+    return undefined;
+  }
+}
+
+function safeMetadataValue(value: unknown): string | undefined {
+  const raw = unknownToString(value);
+  if (!raw) return undefined;
+  const normalized = raw.replace(/\s+/g, ' ').trim();
+  return normalized.length > 0 ? normalized : undefined;
+}
+
+function toDateLabel(value: string | undefined): string | undefined {
+  if (!value) return undefined;
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return undefined;
+  return date.toISOString().slice(0, 10);
+}
+
+function getToolsList(tools: unknown): SmitherySearchResult['display']['tools'] {
+  if (!Array.isArray(tools)) return [];
+  const output: SmitherySearchResult['display']['tools'] = [];
+  for (const item of tools) {
+    const tool = item as SmitheryToolDefinition;
+    const name = safeMetadataValue(tool.name);
+    if (!name) continue;
+    const description = safeMetadataValue(tool.description);
+    const params = tool.inputSchema?.properties ? Object.keys(tool.inputSchema.properties) : [];
+    output.push({ name, description, params });
+  }
+  return output;
+}
+
+function getInputType(propertyType: string | undefined): SmitheryInputType {
+  if (propertyType === 'number' || propertyType === 'integer') return 'number';
+  if (propertyType === 'boolean') return 'boolean';
+  return 'string';
+}
+
+function isSensitiveInput(key: string, format: string | undefined): boolean {
+  if (format?.toLowerCase() === 'password') return true;
+  return /(api[_-]?key|token|secret|password)/i.test(key);
+}
+
+export function getSchemaInputs(schema: SmitheryConfigSchema | undefined): SmitheryRequiredInput[] {
+  const required = new Set(schema?.required ?? []);
+  const properties = schema?.properties ?? {};
+  const inputs: SmitheryRequiredInput[] = [];
+
+  for (const [key, property] of Object.entries(properties)) {
+    const enumValues = Array.isArray(property.enum)
+      ? property.enum.map(scalarToString).filter((value): value is string => Boolean(value))
+      : undefined;
+    inputs.push({
+      key,
+      label: key.replace(/[_-]+/g, ' '),
+      type: getInputType(property.type),
+      required: required.has(key),
+      defaultValue: scalarToString(property.default),
+      description: property.description,
+      enumValues: enumValues && enumValues.length > 0 ? enumValues : undefined,
+      sensitive: isSensitiveInput(key, property.format),
+    });
+  }
+
+  return inputs;
+}
+
+function chooseConnection(details: SmitheryServerDetails): SmitheryConnection | null {
+  const connections = details.connections ?? [];
+  const httpConnection = connections.find((connection) => connection.type === 'http' && !!connection.deploymentUrl);
+  if (httpConnection && getSchemaInputs(httpConnection.configSchema).length === 0) {
+    return httpConnection;
+  }
+  return connections.find((connection) => connection.type === 'stdio') ?? httpConnection ?? null;
+}
+
+function createStdioConfig(qualifiedName: string): SmitheryServerConfig {
+  return {
+    command: 'npx',
+    args: ['-y', '@smithery/cli', 'run', normalizeQualifiedName(qualifiedName), '--config', '{}'],
+  };
+}
+
+/** The host's JSON `error` or `message` string, passed through verbatim. */
+function hostErrorMessage(text: string): string | undefined {
+  try {
+    const parsed: unknown = JSON.parse(text);
+    if (isRecord(parsed)) {
+      const message = parsed.error ?? parsed.message;
+      if (typeof message === 'string' && message.trim().length > 0) return message.trim();
+    }
+  } catch {
+    // Not JSON: the body is not a host message.
+  }
+  return undefined;
+}
+
+async function readBodyText(response: Response): Promise<string> {
+  const reader = response.body?.getReader();
+  if (!reader) return '';
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > MAX_RESPONSE_BYTES) {
+      await reader.cancel();
+      throw new SmitheryRegistryError(`Smithery response exceeds ${MAX_RESPONSE_BYTES} bytes`, response.status);
+    }
+    chunks.push(value);
+  }
+  return Buffer.concat(chunks).toString('utf8');
+}
+
+async function requestJson(url: URL, what: string, apiKey: string | undefined): Promise<unknown> {
+  const headers = new Headers({ Accept: 'application/json' });
+  if (apiKey) headers.set('Authorization', `Bearer ${apiKey}`);
+
+  let response: Response;
+  let text: string;
+  try {
+    response = await fetch(url, { headers, signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
+    text = await readBodyText(response);
+  } catch (error) {
+    if (error instanceof SmitheryRegistryError) throw error;
+    const reason = error instanceof Error ? error.message : String(error);
+    throw new SmitheryRegistryError(`Smithery ${what} request failed: ${reason}`, 0);
+  }
+
+  if (!response.ok) {
+    throw new SmitheryRegistryError(
+      hostErrorMessage(text) ?? `Smithery ${what} failed with status ${response.status}`,
+      response.status,
+    );
+  }
+  try {
+    return JSON.parse(text) as unknown;
+  } catch {
+    throw new SmitheryRegistryError(`Smithery ${what} returned a response that is not JSON`, response.status);
+  }
+}
+
+/** Details for one server path, or null when the registry has no such server (404). */
+async function fetchServerDetails(path: string, apiKey: string | undefined): Promise<SmitheryServerDetails | null> {
+  const encoded = path.split('/').map((segment) => encodeURIComponent(segment)).join('/');
+  try {
+    const payload = await requestJson(new URL(`${SMITHERY_REGISTRY_BASE_URL}/servers/${encoded}`), 'server lookup', apiKey);
+    return isRecord(payload) ? (payload as SmitheryServerDetails) : null;
+  } catch (error) {
+    if (error instanceof SmitheryRegistryError && error.status === 404) return null;
+    throw error;
+  }
+}
+
+async function fetchServerDetailsFromEntry(
+  entry: SmitherySearchEntry,
+  apiKey: string | undefined,
+): Promise<SmitheryServerDetails | null> {
+  for (const candidate of resolveDetailPathCandidates(entry)) {
+    const details = await fetchServerDetails(candidate, apiKey);
+    if (details) return details;
+  }
+  return null;
+}
+
+/** Builds one search result, or null when the server has no usable connection. */
+export function toSearchResult(
+  entry: SmitherySearchEntry & { id: string },
+  details: SmitheryServerDetails,
+): SmitherySearchResult | null {
+  const qualifiedName = normalizeQualifiedName(
+    details.qualifiedName ?? entry.qualifiedName ?? `${entry.namespace}/${entry.slug}`,
+  );
+  const connection = chooseConnection(details);
+  if (!connection) return null;
+
+  const config = createStdioConfig(qualifiedName);
+  const requiredInputs = getSchemaInputs(connection.configSchema);
+  const warnings: string[] = ['Runs through Smithery CLI at runtime (`npx @smithery/cli run ...`).'];
+  if (requiredInputs.length > 0) {
+    warnings.push('Provider requires configuration input defined by Smithery schema.');
+  }
+  const displayName = safeMetadataValue(details.displayName ?? entry.displayName) ?? qualifiedName.replace(/^@/, '');
+  const description = safeMetadataValue(details.description ?? entry.description) ?? 'No description';
+  const connectionType = safeMetadataValue(connection.type) ?? 'unknown';
+  const useCount = entry.useCount ?? 0;
+
+  return {
+    id: entry.id,
+    name: qualifiedName.replace(/^@/, ''),
+    score: entry.score,
+    useCount,
+    display: {
+      displayName,
+      description,
+      useCount,
+      verified: entry.verified === true,
+      deployed: entry.isDeployed === true,
+      transport: 'stdio',
+      connectionType,
+      createdAt: toDateLabel(entry.createdAt),
+      homepage: safeMetadataValue(entry.homepage),
+      tools: getToolsList(details.tools),
+    },
+    sourceType: connection.type === 'http' || details.remote ? 'remote' : 'package',
+    config,
+    warnings,
+    requiredInputs,
+  };
+}
+
+/** Keyword search over up to three result pages, sorted by useCount (highest first). */
+export async function searchSmitheryRegistry(
+  keyword: string,
+  options?: SmitherySearchOptions,
+): Promise<SmitherySearchResult[]> {
+  const query = keyword.trim();
+  if (!query) return [];
+
+  const limit = clampLimit(options?.limit);
+  const pageSize = Math.max(limit * 2, 20);
+  const apiKey = options?.apiKey;
+
+  const allEntries: SmitherySearchEntry[] = [];
+  for (let page = 1; page <= MAX_SEARCH_PAGES; page++) {
+    const url = new URL(`${SMITHERY_REGISTRY_BASE_URL}/servers`);
+    url.searchParams.set('q', query);
+    url.searchParams.set('pageSize', String(pageSize));
+    if (page > 1) url.searchParams.set('page', String(page));
+    const payload = await requestJson(url, 'search', apiKey);
+    const pageEntries = isRecord(payload) && Array.isArray(payload.servers)
+      ? (payload.servers as SmitherySearchEntry[])
+      : [];
+    if (pageEntries.length === 0) break;
+    allEntries.push(...pageEntries);
+
+    // Stop early once enough entries match the query by name.
+    const matched = allEntries.filter((entry) => matchesIdentityQuery(query, entry));
+    if (matched.length >= limit * 2) break;
+    if (pageEntries.length < pageSize) break;
+  }
+
+  const entries = allEntries
+    .filter((entry) => matchesIdentityQuery(query, entry))
+    .sort((a, b) => (b.useCount ?? 0) - (a.useCount ?? 0));
+
+  const seen = new Set<string>();
+  const uniqueEntries: Array<SmitherySearchEntry & { id: string }> = [];
+  for (const entry of entries) {
+    const identity = getEntryIdentityKey(entry);
+    if (!identity || !entry.id || seen.has(identity)) continue;
+    seen.add(identity);
+    uniqueEntries.push({ ...entry, id: entry.id });
+  }
+
+  const settled = await Promise.all(
+    uniqueEntries.map(async (entry): Promise<SmitherySearchResult | null> => {
+      try {
+        const details = await fetchServerDetailsFromEntry(entry, apiKey);
+        return details ? toSearchResult(entry, details) : null;
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        options?.onDetailError?.(getEntryIdentityKey(entry) ?? entry.id, message);
+        return null;
+      }
+    }),
+  );
+
+  return settled.filter((result): result is SmitherySearchResult => result !== null).slice(0, limit);
+}
