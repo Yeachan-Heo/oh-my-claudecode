@@ -393,7 +393,7 @@ describe('memory index: preview, citation and wiki_read by id (E03-01 d)', () =>
         title: 'Long page', tags: [], created: new Date().toISOString(), updated: new Date().toISOString(),
         sources: [], links: [], category: 'reference', confidence: 'medium', schemaVersion: WIKI_SCHEMA_VERSION,
       },
-      content: `\n${content}\n`,
+      content,
     });
     const pageText = readFileSync(join(root, '.omc', 'wiki', 'long-page.md'));
     const diskSha = createHash('sha256').update(pageText).digest('hex');

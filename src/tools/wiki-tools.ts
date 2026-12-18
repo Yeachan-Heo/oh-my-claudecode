@@ -24,7 +24,12 @@ import {
 } from '../hooks/wiki/index.js';
 import { ingestKnowledge } from '../hooks/wiki/ingest.js';
 import { queryWiki } from '../hooks/wiki/query.js';
-import { memoryIndexEnabled, searchMemoryWiki, type MemoryMatchMode } from '../hooks/wiki/memory-index.js';
+import {
+  findMemoryDoc,
+  memoryIndexEnabled,
+  searchMemoryWiki,
+  type MemoryMatchMode,
+} from '../hooks/wiki/memory-index.js';
 import { lintWiki } from '../hooks/wiki/lint.js';
 import type { WikiCategory, WikiIngestResult, WikiPage, WikiRelationInput } from '../hooks/wiki/types.js';
 import { basename } from 'node:path';
@@ -68,7 +73,8 @@ interface QueryRow {
   confidence: string;
   tags: string[];
   score: number;
-  snippet: string;
+  /** Detail lines under the file line: the snippet, or the preview and citation of the memory index. */
+  lines: string[];
 }
 
 /** Searched-root suffix for empty/no-match results: basename + corpus size (#3858). */
@@ -250,7 +256,11 @@ export const wikiQueryTool: ToolDefinition<{
           confidence: m.doc.confidence ?? '',
           tags: m.doc.tags,
           score: m.score,
-          snippet: m.snippet,
+          lines: [
+            `**Preview:** ${m.preview.text}`,
+            `**Truncated:** ${m.preview.truncated} | **Full length:** ${m.preview.fullLength}`,
+            `**Citation:** ${JSON.stringify(m.citation)}`,
+          ],
         }))
         : queryWiki(root, args.query, {
           tags: args.tags,
@@ -263,7 +273,7 @@ export const wikiQueryTool: ToolDefinition<{
           confidence: m.page.frontmatter.confidence,
           tags: m.page.frontmatter.tags,
           score: m.score,
-          snippet: m.snippet,
+          lines: [`**Snippet:** ${m.snippet}`],
         }));
 
       if (matches.length === 0) {
@@ -278,7 +288,7 @@ export const wikiQueryTool: ToolDefinition<{
       const results = matches.map((m, i) =>
         `### ${i + 1}. ${m.title} (${m.category}, ${m.confidence})\n` +
         `**File:** ${m.filename} | **Tags:** ${m.tags.join(', ')} | **Score:** ${m.score}\n` +
-        `**Snippet:** ${m.snippet}`,
+        m.lines.join('\n'),
       );
 
       return {
@@ -605,6 +615,71 @@ export const wikiReadTool: ToolDefinition<{
   },
 };
 
+const wikiReadIndexSchema = {
+  page: z.string().optional().describe('Page filename or slug (e.g., "auth-architecture" or "auth-architecture.md")'),
+  id: z.string().max(200).optional().describe(
+    'Id from wiki_query: wiki:<slug>, note:<timestamp>, directive:<timestamp> or notepad:main',
+  ),
+  workingDirectory: z.string().optional().describe('Working directory (defaults to cwd)'),
+};
+
+/**
+ * wiki_read with the id argument; registered only when OMC_MEMORY_INDEX=1. A `page` is read as wiki_read
+ * reads it; an `id` reads any memory item, and its wiki page is read the same way.
+ */
+export const wikiReadIndexTool: ToolDefinition<typeof wikiReadIndexSchema> = {
+  ...wikiReadTool,
+  description: 'Read a wiki page by filename or slug, or any memory item by id (wiki:<slug>, note:<timestamp>, directive:<timestamp>, notepad:main).',
+  schema: wikiReadIndexSchema,
+  handler: async (args: { page?: string; id?: string; workingDirectory?: string }) => {
+    if (args.id === undefined) {
+      if (args.page === undefined) {
+        return {
+          content: [{ type: 'text' as const, text: 'Give a page or an id.' }],
+          isError: true,
+        };
+      }
+      return wikiReadTool.handler({ page: args.page, workingDirectory: args.workingDirectory });
+    }
+    if (args.id.startsWith('wiki:')) {
+      return wikiReadTool.handler({ page: args.id.slice('wiki:'.length), workingDirectory: args.workingDirectory });
+    }
+    try {
+      const resolved = resolveWikiRoot(args.workingDirectory);
+      if (!resolved.ok) {
+        return {
+          content: [{
+            type: 'text' as const,
+            text: `Error reading memory item: ${resolved.error.message}`,
+          }],
+          isError: true,
+        };
+      }
+      const doc = await findMemoryDoc(resolved.root, args.id);
+      if (!doc) {
+        return {
+          content: [{ type: 'text' as const, text: `Memory item not found: ${args.id}` }],
+          isError: true,
+        };
+      }
+      return {
+        content: [{
+          type: 'text' as const,
+          text: `## ${doc.title}\n**Kind:** ${doc.kind} | **Origin:** ${doc.origin} | **Updated:** ${new Date(doc.updatedAt).toISOString()}\n\n${doc.content}`,
+        }],
+      };
+    } catch (error) {
+      return {
+        content: [{
+          type: 'text' as const,
+          text: `Error reading memory item: ${error instanceof Error ? error.message : String(error)}`,
+        }],
+        isError: true,
+      };
+    }
+  },
+};
+
 // ============================================================================
 // wiki_lookup
 // ============================================================================
@@ -768,6 +843,7 @@ export function wikiToolsFor(graphMode: boolean, memoryIndex = false) {
     ...base.map(tool => {
       if (tool === wikiQueryTool) return wikiQueryIndexTool;
       if (tool === wikiAddTool) return wikiAddIndexTool;
+      if (tool === wikiReadTool) return wikiReadIndexTool;
       return tool;
     }),
     wikiLookupTool,

@@ -27,6 +27,12 @@ const BM25_WEIGHTS = '8.0, 6.0, 4.0, 1.0';
 /** Candidates read from FTS before tags, category and the final limit are applied. */
 const CANDIDATE_MINIMUM = 50;
 
+/** Preview window: at most this many characters, with this many of them before the hit. */
+const PREVIEW_CHARS = 500;
+const PREVIEW_BEFORE = 200;
+/** Citation snippet length from the hit. */
+const SNIPPET_CHARS = 480;
+
 export type MemoryKind = 'wiki' | 'note' | 'directive' | 'notepad';
 export type MemoryMatchMode = 'any' | 'all' | 'phrase';
 export type MemoryOrigin = 'stated' | 'unknown' | 'inferred' | 'imported' | 'tool';
@@ -50,10 +56,29 @@ export interface MemoryDoc {
   updatedAt: number;
 }
 
+/** A window of the content around the first hit, at most 500 characters. */
+export interface MemoryPreview {
+  text: string;
+  truncated: boolean;
+  fullLength: number;
+}
+
+/** Where a hit is: the file, its lines, the snippet from the hit and the file's sha256. */
+export interface MemoryCitation {
+  path: string;
+  line_start: number;
+  line_end: number;
+  /** Character offset of the snippet in the page content. */
+  offset: number;
+  snippet: string;
+  sha256: string;
+}
+
 export interface MemoryWikiMatch {
   doc: MemoryDoc;
   score: number;
-  snippet: string;
+  preview: MemoryPreview;
+  citation: MemoryCitation;
 }
 
 export interface MemoryWikiOptions {
@@ -127,7 +152,7 @@ interface RankCandidate {
  */
 export function rankMatches(
   candidates: RankCandidate[],
-  options: { limit: number; now: number; mmr: boolean },
+  options: { limit: number; now: number; mmr: boolean; tokens: readonly string[] },
 ): MemoryWikiMatch[] {
   const maxRelevance = candidates.reduce((max, c) => Math.max(max, c.relevance), 0);
   const scored = candidates.map(c => ({
@@ -155,11 +180,15 @@ export function rankMatches(
     }
     picked.push(rest.splice(best, 1)[0]);
   }
-  return picked.map(c => ({
-    doc: c.doc,
-    score: Math.round(c.score * 1000) / 1000,
-    snippet: firstLine(c.doc.content),
-  }));
+  return picked.map((c) => {
+    const hit = hitOffset(c.doc.content, options.tokens);
+    return {
+      doc: c.doc,
+      score: Math.round(c.score * 1000) / 1000,
+      preview: previewOf(c.doc.content, hit),
+      citation: citationOf(c.doc, hit),
+    };
+  });
 }
 
 /** True when the switch OMC_MEMORY_INDEX=1 is set. */
@@ -489,10 +518,49 @@ function docFromRow(row: DocumentRow): MemoryDoc {
   };
 }
 
-/** The first non-empty line of a document, shortened to 120 characters. */
-function firstLine(content: string): string {
-  const line = content.split('\n').find(l => l.trim().length > 0)?.trim() ?? '';
-  return line.length > 120 ? `${line.slice(0, 117)}...` : line;
+/** Character offset of the first query token in the content, or 0 when none is found. */
+function hitOffset(content: string, tokens: readonly string[]): number {
+  const { folded, starts } = foldWithOffsets(content);
+  let best = -1;
+  for (const token of tokens) {
+    const at = folded.indexOf(token);
+    if (at !== -1 && (best === -1 || at < best)) best = at;
+  }
+  return best === -1 ? 0 : starts[best];
+}
+
+/** A window of at most PREVIEW_CHARS around the hit, with `…` where the content goes on. */
+function previewOf(content: string, hit: number): MemoryPreview {
+  const length = content.length;
+  let start = Math.max(0, hit - PREVIEW_BEFORE);
+  const end = Math.min(length, start + PREVIEW_CHARS);
+  start = Math.max(0, end - PREVIEW_CHARS);
+  const body = content.slice(start, end).replace(/\s+/g, ' ').trim();
+  return {
+    text: `${start > 0 ? '…' : ''}${body}${end < length ? '…' : ''}`,
+    truncated: start > 0 || end < length,
+    fullLength: length,
+  };
+}
+
+/** Path, lines, snippet and sha256 of the file that hold the hit. */
+function citationOf(doc: MemoryDoc, hit: number): MemoryCitation {
+  const end = Math.min(doc.content.length, hit + SNIPPET_CHARS);
+  const newlinesBefore = (index: number) => doc.content.slice(0, index).split('\n').length - 1;
+  return {
+    path: doc.path,
+    line_start: doc.lineStart + newlinesBefore(hit),
+    line_end: doc.lineStart + newlinesBefore(end),
+    offset: hit,
+    snippet: doc.content.slice(hit, end),
+    sha256: doc.sha256,
+  };
+}
+
+/** The document with this public id (`wiki:<slug>`, `note:<timestamp>`, `directive:<timestamp>`, `notepad:main`), or null. */
+export async function findMemoryDoc(root: string, id: string): Promise<MemoryDoc | null> {
+  const docs = await collectMemoryDocs(root);
+  return docs.find(doc => doc.id === id) ?? null;
 }
 
 /**
@@ -519,7 +587,8 @@ export async function searchMemoryWiki(
     throw error;
   }
   try {
-    const match = matchExpression(tokensOf(foldText(queryText)), options.mode ?? 'any');
+    const queryTokens = tokensOf(foldText(queryText));
+    const match = matchExpression(queryTokens, options.mode ?? 'any');
     if (match === null) return [];
     const rows = store.db.prepare(`
       SELECT d.*, -bm25(memory_fts, ${BM25_WEIGHTS}) AS relevance
@@ -544,6 +613,7 @@ export async function searchMemoryWiki(
       limit: options.limit,
       now: Date.now(),
       mmr: process.env.OMC_MEMORY_MMR !== '0',
+      tokens: queryTokens,
     });
   } finally {
     store.close();
