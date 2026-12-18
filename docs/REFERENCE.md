@@ -1474,6 +1474,12 @@ Enable a supported preset for agent and context visibility in your status line:
 
 ---
 
+## ACP client (`omc acp`)
+
+Off unless `OMC_ACP=1`. `omc acp run <alias> --cwd <dir> --task <text> [--model <id>] [--timeout <seconds>]` starts the ACP adapter configured under `acp.agents` in `.omc/config.json` (defaults: `claude`, `codex`, `gemini`, `opencode`), runs one prompt, prints the reply, and stops the adapter's process group when the turn ends. Each run writes its `session/update` events to `.omc/state/acp/<id>.jsonl`.
+
+An incoming protocol message larger than `OMC_ACP_MAX_MESSAGE_BYTES` (default 67108864, 64 MiB) fails the run with `ACP_MESSAGE_TOO_LARGE`; `0` removes the limit.
+
 ## Troubleshooting
 
 ### Diagnose Installation Issues

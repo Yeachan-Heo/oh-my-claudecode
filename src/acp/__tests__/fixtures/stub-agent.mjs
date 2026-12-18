@@ -1,3 +1,4 @@
+/* global process, setTimeout */
 // Test fixture: a minimal ACP agent that speaks NDJSON JSON-RPC over stdio.
 // Options (argv): --proto N (protocol version, default 1), --no-load (no loadSession),
 // --mode pong|large|write|block, --kind K (tool call kind for write/block), --out FILE

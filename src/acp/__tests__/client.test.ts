@@ -3,20 +3,22 @@ import { mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { acpCommand } from '../../cli/commands/acp.js';
+import { getOmcRoot } from '../../lib/worktree-paths.js';
 
 const STUB = join(import.meta.dirname, 'fixtures', 'stub-agent.mjs');
 
 function projectWithAlias(args: string[]): { cwd: string; log: string } {
   const cwd = mkdtempSync(join(tmpdir(), 'omc-acp-'));
-  mkdirSync(join(cwd, '.omc'), { recursive: true });
+  const root = getOmcRoot(cwd);
+  mkdirSync(root, { recursive: true });
   const log = join(cwd, 'stub.log');
   const config = { acp: { agents: { stub: { command: process.execPath, args: [STUB, ...args, '--log', log] } } } };
-  writeFileSync(join(cwd, '.omc', 'config.json'), JSON.stringify(config));
+  writeFileSync(join(root, 'config.json'), JSON.stringify(config));
   return { cwd, log };
 }
 
 function jsonlEvents(cwd: string): Array<Record<string, unknown>> {
-  const dir = join(cwd, '.omc', 'state', 'acp');
+  const dir = join(getOmcRoot(cwd), 'state', 'acp');
   const file = readdirSync(dir).find((name) => name.endsWith('.jsonl'));
   if (!file) return [];
   return readFileSync(join(dir, file), 'utf8')
@@ -55,14 +57,20 @@ async function runAlias(cwd: string, extra: string[] = []): Promise<string[]> {
 
 describe('omc acp run (end to end through the stub agent)', () => {
   let previousSwitch: string | undefined;
+  let previousStateDir: string | undefined;
   beforeEach(() => {
     previousSwitch = process.env.OMC_ACP;
+    previousStateDir = process.env.OMC_STATE_DIR;
     process.env.OMC_ACP = '1';
+    // Isolates the state root: never the real ~/.omc.
+    process.env.OMC_STATE_DIR = mkdtempSync(join(tmpdir(), 'omc-acp-state-'));
     process.exitCode = undefined;
   });
   afterEach(() => {
     if (previousSwitch === undefined) delete process.env.OMC_ACP;
     else process.env.OMC_ACP = previousSwitch;
+    if (previousStateDir === undefined) delete process.env.OMC_STATE_DIR;
+    else process.env.OMC_STATE_DIR = previousStateDir;
   });
 
   it('prints the agent reply, exits 0, stops the adapter and records session/update events in order', async () => {
@@ -88,7 +96,7 @@ describe('omc acp run (end to end through the stub agent)', () => {
       const { cwd } = projectWithAlias(['--mode', 'large']);
       const output = await runAlias(cwd);
       expect(output).toHaveLength(1);
-      expect(output[0]?.length ?? 0).toBeGreaterThan(70 * 1024 * 1024);
+      expect(output[0]?.length).toBe(70 * 1024 * 1024);
     } finally {
       delete process.env.OMC_ACP_MAX_MESSAGE_BYTES;
     }
