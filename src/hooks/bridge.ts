@@ -3252,13 +3252,13 @@ async function processHookImpl(
           agent_id: normalizedStop.agent_id as string,
           agent_type: normalizedStop.agent_type as string,
           transcript_path: normalizedStop.transcript_path as string,
+          agent_transcript_path: normalizedStop.agent_transcript_path as string | undefined,
           permission_mode: normalizedStop.permission_mode as string,
           hook_event_name: "SubagentStop",
           output: normalizedStop.output as string | undefined,
           success: normalizedStop.success as boolean | undefined,
           last_assistant_message: normalizedStop.last_assistant_message as string | undefined,
           stop_hook_active: normalizedStop.stop_hook_active as boolean | undefined,
-          agent_transcript_path: normalizedStop.agent_transcript_path as string | undefined,
         };
         // recordAgentStop is already called inside processSubagentStop,
         // so we don't call it here to avoid duplicate session replay entries.
