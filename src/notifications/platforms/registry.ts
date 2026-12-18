@@ -8,8 +8,11 @@ import type { NotificationPayload, NotificationResult } from "../types.js";
 import type { InboundMessage } from "../inbound-router.js";
 import { BUILTIN_PLATFORM_ADAPTERS } from "./builtin.js";
 
-/** Receives one inbound message. The caller applies the sender gate, deduplication and routing. */
-export type InboundHandler = (message: InboundMessage) => void | Promise<void>;
+/**
+ * Receives one inbound message. The caller applies the sender gate, deduplication and routing. Synchronous: a durable
+ * handler writes to the queue before it returns, and a throw is how a webhook learns that the message was not stored.
+ */
+export type InboundHandler = (message: InboundMessage) => void;
 
 /** Final outcome of a durable inbound message. A message whose reply failed is retried by the queue and gets none. */
 export type PromptOutcome = "delivered" | "dropped";

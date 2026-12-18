@@ -57,9 +57,13 @@ export function safeEqual(left: string, right: string): boolean {
 class SeenKeys {
   private readonly seen = new Map<string, number>();
 
-  firstSeen(key: string, now: number): boolean {
+  isSeen(key: string, now: number): boolean {
     const seenAt = this.seen.get(key);
-    if (seenAt !== undefined && now - seenAt < DEDUP_TTL_MS) return false;
+    return seenAt !== undefined && now - seenAt < DEDUP_TTL_MS;
+  }
+
+  /** Called only after the message is stored, so a message that failed to store is accepted again on redelivery. */
+  markSeen(key: string, now: number): void {
     this.seen.delete(key);
     this.seen.set(key, now);
     while (this.seen.size > DEDUP_LIMIT) {
@@ -67,7 +71,6 @@ class SeenKeys {
       if (oldest === undefined) break;
       this.seen.delete(oldest);
     }
-    return true;
   }
 }
 
@@ -116,13 +119,15 @@ async function handle(
       log(`${message.platform} message from a sender outside the allow list ignored`);
       continue;
     }
-    if (!seen.firstSeen(`${message.platform}:${message.messageId}`, now)) continue;
+    const key = `${message.platform}:${message.messageId}`;
+    if (seen.isSeen(key, now)) continue;
     try {
-      await onMessage(message);
+      onMessage(message);
     } catch (error) {
       log(`ERROR: ${route.path} message could not be stored: ${String(error)}`);
       return respond(response, 500);
     }
+    seen.markSeen(key, now);
   }
   return respond(response, 200);
 }

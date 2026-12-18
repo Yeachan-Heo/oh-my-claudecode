@@ -50,7 +50,7 @@ describe("whatsapp inbound mapping", () => {
 
   it("drops own messages, non-text content and empty text", () => {
     expect(whatsAppInbound({ key: { remoteJid: "a@s.whatsapp.net", fromMe: true, id: "W3" }, message: { conversation: "mine" } })).toBeNull();
-    expect(whatsAppInbound({ key: { remoteJid: "a@s.whatsapp.net", fromMe: false, id: "W4" }, message: { imageMessage: {} } })).toBeNull();
+    expect(whatsAppInbound({ key: { remoteJid: "a@s.whatsapp.net", fromMe: false, id: "W4" }, message: { imageMessage: {} } } as never)).toBeNull();
     expect(whatsAppInbound({ key: { remoteJid: "a@s.whatsapp.net", fromMe: false, id: "W5" }, message: { conversation: "  " } })).toBeNull();
   });
 });

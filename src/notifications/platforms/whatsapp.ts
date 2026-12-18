@@ -69,9 +69,12 @@ export function whatsAppInbound(raw: RawWhatsAppMessage): InboundMessage | null 
   };
 }
 
+// The specifier is a variable so the compiler does not need the optional package's types; the shape is BaileysModule.
+const BAILEYS_PACKAGE = "baileys";
+
 async function loadBaileys(): Promise<BaileysModule> {
   try {
-    return (await import("baileys")) as unknown as BaileysModule;
+    return (await import(BAILEYS_PACKAGE)) as BaileysModule;
   } catch (error) {
     throw new Error(`the baileys package is not installed (optionalDependency): ${String(error)}`);
   }

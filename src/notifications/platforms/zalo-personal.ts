@@ -82,9 +82,12 @@ export function zaloPersonalInbound(raw: RawZaloMessage): InboundMessage | null 
   return { platform: "zalo-personal", chat: threadId, senderId: sender, sender: name, messageId, text };
 }
 
+// The specifier is a variable so the compiler does not need the optional package's types; the shape is ZcaModule.
+const ZCA_PACKAGE = "zca-js";
+
 async function loadZca(): Promise<ZcaModule> {
   try {
-    return (await import("zca-js")) as unknown as ZcaModule;
+    return (await import(ZCA_PACKAGE)) as ZcaModule;
   } catch (error) {
     throw new Error(`the zca-js package is not installed (optionalDependency): ${String(error)}`);
   }
