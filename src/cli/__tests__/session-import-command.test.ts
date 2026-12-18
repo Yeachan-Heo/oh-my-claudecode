@@ -2,6 +2,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { resolveOmcPath } from '../../lib/worktree-paths.js';
 import { sessionImportCommand } from '../commands/session-import.js';
 
 const ROLLOUT = [
@@ -87,6 +88,19 @@ describe('omc session import command', () => {
       if (previousCodexHome === undefined) delete process.env.CODEX_HOME;
       else process.env.CODEX_HOME = previousCodexHome;
     }
+  });
+
+  it('with --next-session, writes the queue marker that the next session start reads', async () => {
+    const source = join(root, 'rollout.jsonl');
+    writeFileSync(source, `${ROLLOUT}\n`);
+
+    const code = await sessionImportCommand(source, { cwd: root, nextSession: true });
+
+    expect(code).toBe(0);
+    const importsDir = resolveOmcPath('imports', root);
+    const marker = JSON.parse(readFileSync(join(importsDir, 'pending.json'), 'utf8')) as { document: string };
+    expect(marker.document).toMatch(/^rollout-cli-[0-9a-f]{8}\.md$/);
+    expect(existsSync(join(importsDir, marker.document))).toBe(true);
   });
 
   it('exits 2 when a file and --discover are both given', async () => {
